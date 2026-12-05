@@ -169,6 +169,8 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (std.mem.eql(u8, cmd, "gen")) return qwen4.gen.run(io, init.gpa, args[2..], stdout);
+
     if (std.mem.eql(u8, cmd, "inspect")) {
         if (args.len < 3) return @intFromEnum(qwen4.config.ExitCode.usage);
         qwen4.qpk.inspect(io, arena, stdout, args[2]) catch |err| {

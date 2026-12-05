@@ -160,7 +160,7 @@ pub const Model = struct {
                 var shards: std.ArrayList(Mat) = .empty;
                 var rows_per_shard: usize = 0;
                 while (true) {
-                    var sb: [48]u8 = undefined;
+                    var sb: [64]u8 = undefined;
                     const sub = try std.fmt.bufPrint(&sb, "ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{shards.items.len});
                     const t = ckpt.get(ld.name(sub)) orelse break;
                     if (t.shape.len != 2 or t.shape[1] != row_dim) return checkpoint.Error.ShapeMismatch;

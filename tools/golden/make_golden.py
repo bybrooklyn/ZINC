@@ -74,7 +74,7 @@ TEXT_CONFIG = {
     "heads_per_ngram": 2,
     "ngram_vocab_size_base": 50,
     "make_ngram_vocab_size_divisible_by": 16,
-    "split_ngram_parts": 4,
+    "split_ngram_parts": 16,
     "seed": 1234,
     "max_position_embeddings": 1048576,
     "tie_word_embeddings": False,

@@ -1,0 +1,89 @@
+const std = @import("std");
+const qwen4 = @import("../qwen4/model.zig");
+const diag = @import("../qwen4/diag.zig");
+const bpe = @import("../tok/bpe.zig");
+const sampler = @import("../tok/sampler.zig");
+
+fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
+    const ns = since.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
+    return @as(f64, @floatFromInt(ns)) / 1e9;
+}
+
+fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []const []const u8) ![]u8 {
+    for (names) |n| {
+        const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, n });
+        if (std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(256 * 1024 * 1024))) |raw| return raw else |_| {}
+    }
+    return error.FileNotFound;
+}
+
+/// `q4z gen --model <hf snapshot dir> --prompt <text> [--max-tokens N]`
+/// Greedy completion straight from the original safetensors weights.
+pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var dir: ?[]const u8 = null;
+    var prompt: []const u8 = "The capital of France is";
+    var max_tokens: usize = 32;
+    var i: usize = 0;
+    while (i + 1 < args.len) : (i += 2) {
+        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else return 1;
+    }
+    const model_dir = dir orelse {
+        try out.print("usage: q4z gen --model <dir with config.json + *.safetensors> [--prompt TEXT] [--max-tokens N]\n", .{});
+        try out.flush();
+        return 1;
+    };
+
+    var ckpt = try qwen4.Checkpoint.openDir(io, gpa, model_dir);
+    defer ckpt.deinit();
+    const cfg_json = try readFirst(io, arena, model_dir, &.{"config.json"});
+    var model = qwen4.Model.init(gpa, &ckpt, cfg_json) catch |err| {
+        try out.print("q4z gen: cannot load model: {s} ({s})\n", .{ @errorName(err), diag.last });
+        try out.flush();
+        return 4;
+    };
+    defer model.deinit();
+    var st = try qwen4.State.init(gpa, &model);
+    defer st.deinit();
+
+    const tok_json = try readFirst(io, arena, model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" });
+    var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
+    const ids = try tok.encode(arena, prompt);
+    if (ids.len == 0) return 1;
+    const im_end = tok.special_to_id.get("<|im_end|>");
+
+    try out.print("{d} layers, {d} prompt tokens:", .{ model.cfg.numLayers(), ids.len });
+    for (ids) |id| try out.print(" {d}", .{id});
+    try out.print("\n{s}", .{prompt});
+    try out.flush();
+
+    var t = std.Io.Timestamp.now(io, .awake);
+    var logits: []const f32 = &.{};
+    for (ids, 0..) |id, n| {
+        if (try model.step(&st, id, n + 1 == ids.len)) |l| logits = l;
+    }
+    const prefill_s = seconds(io, t);
+
+    t = std.Io.Timestamp.now(io, .awake);
+    var produced: usize = 0;
+    var text: std.ArrayList(u8) = .empty;
+    while (produced < max_tokens) : (produced += 1) {
+        const next = sampler.argmax(logits);
+        if (next == model.cfg.eos_token_id or (im_end != null and next == im_end.?)) break;
+        text.clearRetainingCapacity();
+        try tok.appendDecodedToken(arena, &text, next);
+        try out.writeAll(text.items);
+        try out.flush();
+        logits = (try model.step(&st, next, true)).?;
+    }
+    const gen_s = seconds(io, t);
+    try out.print("\n\nprefill {d} tok in {d:.1}s ({d:.2} tok/s), generated {d} tok in {d:.1}s ({d:.2} tok/s)\n", .{
+        ids.len,  prefill_s, @as(f64, @floatFromInt(ids.len)) / prefill_s,
+        produced, gen_s,     @as(f64, @floatFromInt(produced)) / @max(gen_s, 1e-9),
+    });
+    try out.flush();
+    return 0;
+}
