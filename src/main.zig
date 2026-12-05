@@ -80,6 +80,15 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (std.mem.eql(u8, cmd, "wizard") or std.mem.eql(u8, cmd, "devices")) {
+        var list_only = std.mem.eql(u8, cmd, "devices");
+        for (args[2..]) |a| {
+            if (std.mem.eql(u8, a, "--list")) list_only = true;
+        }
+        try qwen4.wizard.runWizard(io, arena, list_only, stdout);
+        return 0;
+    }
+
     if (std.mem.eql(u8, cmd, "status")) {
         try qwen4.launch.printStatus(8080, stdout);
         return 0;

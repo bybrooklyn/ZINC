@@ -30,6 +30,7 @@ pub const sampler = @import("tok/sampler.zig");
 pub const http = @import("server/http.zig");
 pub const launch = @import("cli/launch.zig");
 pub const pull = @import("cli/pull.zig");
+pub const wizard = @import("cli/wizard.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

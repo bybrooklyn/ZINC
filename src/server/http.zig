@@ -548,6 +548,92 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Loaded
     writeAll(fd, end_msg);
 }
 
+fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.LoadedModel, tok: *const bpe.Tokenizer, prompt: []const u8, max_tokens: usize) !void {
+    writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
+
+    const prompt_ids = try tok.encode(alloc, prompt);
+    defer alloc.free(prompt_ids);
+    const stop_id = tok.special_to_id.get("<|im_end|>");
+
+    const LiveAnt = struct {
+        fd: std.c.fd_t,
+        alloc: std.mem.Allocator,
+        tok: *const bpe.Tokenizer,
+        dec: stream_decoder.StreamDecoder,
+        block_idx: usize = 0,
+        saw_tool: bool = false,
+        fn onEvent(self: *@This(), ev: stream_decoder.Event) !void {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(self.alloc);
+            var ib: [16]u8 = undefined;
+            const is = std.fmt.bufPrint(&ib, "{d}", .{self.block_idx}) catch "0";
+            switch (ev.kind) {
+                .thinking => {
+                    try buf.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
+                    try buf.appendSlice(self.alloc, is);
+                    try buf.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+                    try buf.appendSlice(self.alloc, is);
+                    try buf.appendSlice(self.alloc, ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"");
+                    try appendJsonEscaped(self.alloc, &buf, ev.data);
+                    try buf.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
+                    try buf.appendSlice(self.alloc, is);
+                    try buf.appendSlice(self.alloc, "}\n\n");
+                    writeAll(self.fd, buf.items);
+                    self.block_idx += 1;
+                },
+                .text => {
+                    try buf.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
+                    try buf.appendSlice(self.alloc, is);
+                    try buf.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+                    try buf.appendSlice(self.alloc, is);
+                    try buf.appendSlice(self.alloc, ",\"delta\":{\"type\":\"text_delta\",\"text\":\"");
+                    try appendJsonEscaped(self.alloc, &buf, ev.data);
+                    try buf.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
+                    try buf.appendSlice(self.alloc, is);
+                    try buf.appendSlice(self.alloc, "}\n\n");
+                    writeAll(self.fd, buf.items);
+                    self.block_idx += 1;
+                },
+                .tool_call => {
+                    self.saw_tool = true;
+                    const tc = parseToolCallJson(ev.data);
+                    const safe_args = if (isValidJsonObject(self.alloc, tc.arguments)) tc.arguments else "{}";
+                    try buf.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
+                    try buf.appendSlice(self.alloc, is);
+                    try buf.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_q4z_");
+                    try buf.appendSlice(self.alloc, is);
+                    try buf.appendSlice(self.alloc, "\",\"name\":\"");
+                    try appendJsonEscaped(self.alloc, &buf, tc.name);
+                    try buf.appendSlice(self.alloc, "\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+                    try buf.appendSlice(self.alloc, is);
+                    try buf.appendSlice(self.alloc, ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"");
+                    try appendJsonEscaped(self.alloc, &buf, safe_args);
+                    try buf.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
+                    try buf.appendSlice(self.alloc, is);
+                    try buf.appendSlice(self.alloc, "}\n\n");
+                    writeAll(self.fd, buf.items);
+                    self.block_idx += 1;
+                },
+                .stop => {},
+            }
+        }
+        fn onToken(self: *@This(), id: u32) !void {
+            try self.dec.feed(self.tok.tokenBytes(id), self, onEvent);
+        }
+    };
+
+    var ctx = LiveAnt{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.init(alloc) };
+    defer ctx.dec.deinit();
+    _ = try lm.generateStream(alloc, prompt_ids, max_tokens, stop_id, .{ .temperature = 0.0 }, &ctx, LiveAnt.onToken);
+    try ctx.dec.flush(&ctx, LiveAnt.onEvent);
+
+    const stop_reason = if (ctx.saw_tool) "tool_use" else "end_turn";
+    var end_buf: [192]u8 = undefined;
+    const end_msg = std.fmt.bufPrint(&end_buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":0}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{stop_reason}) catch return;
+    writeAll(fd, end_msg);
+}
+
 pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !void {
     const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
     if (sock < 0) return error.SocketFailed;
@@ -607,15 +693,22 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
         if (req_buf.items.len == 0) continue;
         // True token-by-token live SSE streaming when OpenAI stream:true is requested
         if (isAllowedLocalOrigin(req_buf.items) and
-            std.mem.startsWith(u8, req_buf.items, "POST /v1/chat/completions") and
             wantsStream(req_buf.items) and cfg.loaded_model != null and cfg.tokenizer != null)
         {
-            const body_off = std.mem.indexOf(u8, req_buf.items, "\r\n\r\n");
-            const req_body = if (body_off) |o| req_buf.items[o + 4 ..] else "";
-            const prompt = chat_template.formatFromRequestJson(alloc, req_body) catch continue;
-            defer alloc.free(prompt);
-            streamLiveOpenAi(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, cfg.max_tokens) catch {};
-            continue;
+            const is_oai = std.mem.startsWith(u8, req_buf.items, "POST /v1/chat/completions");
+            const is_ant = std.mem.startsWith(u8, req_buf.items, "POST /v1/messages");
+            if (is_oai or is_ant) {
+                const body_off = std.mem.indexOf(u8, req_buf.items, "\r\n\r\n");
+                const req_body = if (body_off) |o| req_buf.items[o + 4 ..] else "";
+                const prompt = chat_template.formatFromRequestJson(alloc, req_body) catch continue;
+                defer alloc.free(prompt);
+                if (is_oai) {
+                    streamLiveOpenAi(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, cfg.max_tokens) catch {};
+                } else {
+                    streamLiveAnthropic(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, cfg.max_tokens) catch {};
+                }
+                continue;
+            }
         }
         const resp = handleRequest(alloc, cfg, req_buf.items) catch continue;
         defer alloc.free(resp.body);
