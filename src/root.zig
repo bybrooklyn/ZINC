@@ -16,14 +16,6 @@ pub const expert_cache = @import("sched/expert_cache.zig");
 pub const trace = @import("trace/trace.zig");
 pub const kv4 = @import("kv/kv4.zig");
 pub const prefix_store = @import("kv/store.zig");
-pub const hc = @import("model/hc.zig");
-pub const ple = @import("model/ple.zig");
-pub const gdn = @import("model/gdn.zig");
-pub const attn = @import("model/attn.zig");
-pub const layer = @import("model/layer.zig");
-pub const model = @import("model/model.zig");
-pub const mtp = @import("model/mtp.zig");
-pub const engine = @import("model/engine.zig");
 pub const qwen4 = @import("qwen4/model.zig");
 pub const bpe = @import("tok/bpe.zig");
 pub const chat_template = @import("tok/chat_template.zig");
@@ -34,6 +26,7 @@ pub const launch = @import("cli/launch.zig");
 pub const pull = @import("cli/pull.zig");
 pub const wizard = @import("cli/wizard.zig");
 pub const gen = @import("cli/gen.zig");
+pub const serve_cmd = @import("cli/serve.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

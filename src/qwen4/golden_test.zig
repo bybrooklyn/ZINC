@@ -8,13 +8,7 @@ const Model = model_zig.Model;
 const State = model_zig.State;
 const Trace = model_zig.Trace;
 
-const tiny = struct {
-    const config = @embedFile("../testdata/qwen4_tiny/config.json");
-    const model = @embedFile("../testdata/qwen4_tiny/model.safetensors");
-    const golden = @embedFile("../testdata/qwen4_tiny/golden.json");
-    const logits = @embedFile("../testdata/qwen4_tiny/logits.f32");
-    const hidden = @embedFile("../testdata/qwen4_tiny/hidden.f32");
-};
+const tiny = @import("testdata.zig");
 
 fn goldenF32(bytes: []const u8, i: usize) f32 {
     return @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));

@@ -2,7 +2,7 @@ const std = @import("std");
 const stream_decoder = @import("../tok/stream_decoder.zig");
 const chat_template = @import("../tok/chat_template.zig");
 const bpe = @import("../tok/bpe.zig");
-const engine = @import("../model/engine.zig");
+const qwen4 = @import("../qwen4/model.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 
@@ -11,9 +11,10 @@ pub const ServerConfig = struct {
     port: u16 = 8080,
     model_path: ?[]const u8 = null,
     tensors_loaded: usize = 0,
-    loaded_model: ?*engine.LoadedModel = null,
+    loaded_model: ?*qwen4.Session = null,
     tokenizer: ?*const bpe.Tokenizer = null,
     max_tokens: usize = 256,
+    default_sample: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 },
 };
 
 pub const ParsedToolCall = struct {
@@ -119,9 +120,7 @@ fn extractJsonFieldRaw(json: []const u8, key: []const u8) ?[]const u8 {
                     in_str = false;
                 }
             } else {
-                if (c == '"') in_str = true
-                else if (c == '{' or c == '[') depth += 1
-                else if (c == '}' or c == ']') {
+                if (c == '"') in_str = true else if (c == '{' or c == '[') depth += 1 else if (c == '}' or c == ']') {
                     depth -= 1;
                     if (depth == 0) return json[start .. i + 1];
                 }
@@ -491,8 +490,8 @@ const ReqGenParams = struct {
     sample: sampler.SampleParams,
 };
 
-fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize) ReqGenParams {
-    var out = ReqGenParams{ .max_tokens = default_max, .sample = .{ .temperature = 0.0 } };
+fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize, default_sample: sampler.SampleParams) ReqGenParams {
+    var out = ReqGenParams{ .max_tokens = default_max, .sample = default_sample };
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return out;
     defer parsed.deinit();
     if (parsed.value != .object) return out;
@@ -518,6 +517,9 @@ fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize
         };
         out.sample.top_p = std.math.clamp(pf, 0.05, 1.0);
     }
+    if (obj.get("top_k")) |tk| {
+        if (tk == .integer and tk.integer >= 0) out.sample.top_k = @intCast(@min(tk.integer, 1 << 20));
+    }
     return out;
 }
 
@@ -533,11 +535,10 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
     const req_line = req[0..line_end];
 
     if (std.mem.startsWith(u8, req_line, "GET /health")) {
-        const gpu_active = if (cfg.loaded_model) |lm| lm.gpu_lm != null else false;
-        const hits = if (cfg.loaded_model) |lm| lm.session.total_prefix_hits else 0;
-        const toks = if (cfg.loaded_model) |lm| lm.session.total_tokens_generated else 0;
-        const body = try std.fmt.allocPrint(alloc, "{{\"status\":\"ok\",\"engine\":\"q4z\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},\"gpu_active\":{},\"prefix_cache_hits\":{d},\"tokens_generated\":{d}}}", .{
-            model_id, cfg.model_path != null, cfg.tensors_loaded, gpu_active, hits, toks,
+        const reuses = if (cfg.loaded_model) |lm| lm.prefix_reuses else 0;
+        const toks = if (cfg.loaded_model) |lm| lm.tokens_generated else 0;
+        const body = try std.fmt.allocPrint(alloc, "{{\"status\":\"ok\",\"engine\":\"q4z\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},\"prefix_reuses\":{d},\"tokens_generated\":{d}}}", .{
+            model_id, cfg.model_path != null, cfg.tensors_loaded, reuses, toks,
         });
         return .{ .status = "200 OK", .content_type = "application/json", .body = body };
     }
@@ -552,12 +553,12 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
         const lm = cfg.loaded_model orelse return .{
             .status = "503 Service Unavailable",
             .content_type = "application/json",
-            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"No .qpk model loaded. Start with: q4z serve --model <path.qpk> --tokenizer <tokenizer.json>\"}}"),
+            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"No model loaded. Start with: q4z serve --model <checkpoint dir>\"}}"),
         };
 
         const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
         const req_body = if (body_off) |o| req[o + 4 ..] else "";
-        const gp = parseGenParams(alloc, req_body, cfg.max_tokens);
+        const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
         const prompt = try chat_template.formatFromRequestJson(alloc, req_body);
         defer alloc.free(prompt);
 
@@ -565,7 +566,14 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
             const prompt_ids = try tok.encode(alloc, prompt);
             defer alloc.free(prompt_ids);
             const stop_id = tok.special_to_id.get("<|im_end|>");
-            const gen_ids = try lm.generate(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample);
+            const gen_ids = lm.generate(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample) catch |e| switch (e) {
+                error.ContextTooLong => return .{
+                    .status = "400 Bad Request",
+                    .content_type = "application/json",
+                    .body = try std.fmt.allocPrint(alloc, "{{\"error\":{{\"type\":\"context_length_exceeded\",\"message\":\"prompt is {d} tokens; the context limit is {d} (raise it with --ctx)\"}}}}", .{ prompt_ids.len, lm.max_context }),
+                },
+                else => return e,
+            };
             defer alloc.free(gen_ids);
             break :blk try tok.decode(alloc, gen_ids);
         } else blk: {
@@ -589,7 +597,7 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
     };
 }
 
-fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.LoadedModel, tok: *const bpe.Tokenizer, prompt: []const u8, gp: ReqGenParams) !void {
+fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: []const u8, gp: ReqGenParams) !void {
     writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     const prompt_ids = try tok.encode(alloc, prompt);
     defer alloc.free(prompt_ids);
@@ -652,7 +660,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Loaded
     writeAll(fd, end_msg);
 }
 
-fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.LoadedModel, tok: *const bpe.Tokenizer, prompt: []const u8, gp: ReqGenParams) !void {
+fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: []const u8, gp: ReqGenParams) !void {
     writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
 
@@ -810,7 +818,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
                 const req_body = if (body_off) |o| req_buf.items[o + 4 ..] else "";
                 const prompt = chat_template.formatFromRequestJson(alloc, req_body) catch continue;
                 defer alloc.free(prompt);
-                const gp = parseGenParams(alloc, req_body, cfg.max_tokens);
+                const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
                 if (is_oai) {
                     streamLiveOpenAi(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, gp) catch {};
                 } else {
@@ -900,13 +908,8 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_stop") != null);
 }
 
-test "End-to-end HTTP serve pipeline: .qpk + HF tokenizer.json -> OpenAI & Anthropic + /health telemetry" {
+test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, context limit" {
     const alloc = std.testing.allocator;
-    const qpk = @import("../pack/qpk.zig");
-    const quarry_f32_to_f16 = struct {
-        extern "c" fn quarry_f32_to_f16(f: f32) u16;
-    }.quarry_f32_to_f16;
-
     const hf_tok =
         \\{"added_tokens":[{"id":4,"content":"<|im_end|>","special":true}],
         \\ "model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"hi":3},"merges":[]}}
@@ -914,32 +917,15 @@ test "End-to-end HTTP serve pipeline: .qpk + HF tokenizer.json -> OpenAI & Anthr
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(alloc, hf_tok);
     defer tok.deinit();
 
-    const vocab: usize = 5;
-    const hidden: usize = 16;
-    const emb = try alloc.alloc(u16, vocab * hidden);
-    defer alloc.free(emb);
-    for (emb, 0..) |*v, i| v.* = quarry_f32_to_f16(@sin(@as(f32, @floatFromInt(i + 1)) * 0.2));
-    const norm = try alloc.alloc(u16, hidden);
-    defer alloc.free(norm);
-    for (norm) |*v| v.* = quarry_f32_to_f16(1.0);
+    var ckpt = qwen4.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(qwen4.testdata.model);
+    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    defer model.deinit();
+    var session = try qwen4.Session.init(alloc, &model, null);
+    defer session.deinit();
 
-    const tensors = [_]qpk.WriteTensor{
-        .{ .name = "model.embed_tokens.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = vocab, .cols = hidden, .data = std.mem.sliceAsBytes(emb) },
-        .{ .name = "model.norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
-    };
-    const blob = try qpk.writeMem(alloc, @splat(1), @splat(2), 7, &tensors);
-    defer alloc.free(blob);
-    const pack = try qpk.openMem(alloc, blob, true);
-    var lm = try engine.LoadedModel.fromPackOpts(alloc, pack, .{ .cpu_only = true, .max_seq = 64 });
-    defer lm.deinit();
-
-    const cfg = ServerConfig{
-        .model_path = "mem.qpk",
-        .tensors_loaded = 2,
-        .loaded_model = &lm,
-        .tokenizer = &tok,
-        .max_tokens = 3,
-    };
+    const cfg = ServerConfig{ .model_path = "fixture", .tensors_loaded = ckpt.map.count(), .loaded_model = &session, .tokenizer = &tok, .max_tokens = 3 };
 
     const req_oai = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}";
     const r1 = try handleRequest(alloc, cfg, req_oai);
@@ -956,5 +942,11 @@ test "End-to-end HTTP serve pipeline: .qpk + HF tokenizer.json -> OpenAI & Anthr
     const h = try handleRequest(alloc, cfg, "GET /health HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
     defer alloc.free(h.body);
     try std.testing.expect(std.mem.indexOf(u8, h.body, "\"model_loaded\":true") != null);
-    try std.testing.expect(lm.session.total_tokens_generated > 0);
+    try std.testing.expect(session.tokens_generated > 0);
+
+    session.max_context = 2;
+    const r3 = try handleRequest(alloc, cfg, req_oai);
+    defer alloc.free(r3.body);
+    try std.testing.expectEqualStrings("400 Bad Request", r3.status);
+    try std.testing.expect(std.mem.indexOf(u8, r3.body, "context_length_exceeded") != null);
 }

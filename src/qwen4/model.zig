@@ -1,5 +1,4 @@
 const std = @import("std");
-const diag = @import("diag.zig");
 const config = @import("config.zig");
 const mat = @import("mat.zig");
 const checkpoint = @import("checkpoint.zig");
@@ -17,6 +16,9 @@ pub const Checkpoint = checkpoint.Checkpoint;
 pub const State = state.State;
 pub const Trace = state.Trace;
 pub const Pool = @import("pool.zig").Pool;
+pub const Session = @import("session.zig").Session;
+pub const testdata = @import("testdata.zig");
+pub const diag = @import("diag.zig");
 const Mat = mat.Mat;
 const matvec = mat.matvec;
 const Hyper = hyper.Hyper;
@@ -258,4 +260,5 @@ test {
     _ = @import("golden_test.zig");
     _ = @import("math.zig");
     _ = @import("pool.zig");
+    _ = @import("session.zig");
 }

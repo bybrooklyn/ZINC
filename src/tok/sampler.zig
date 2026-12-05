@@ -3,7 +3,8 @@ const std = @import("std");
 pub const SampleParams = struct {
     temperature: f32 = 0.0, // 0.0 -> structural greedy argmax fast path (zero FP ops on logits)
     top_p: f32 = 0.95,
-    min_p: f32 = 0.05,
+    min_p: f32 = 0.0,
+    top_k: u32 = 0, // 0 = off
 };
 
 /// Structural greedy argmax (zero expf/softmax/sort overhead).
@@ -50,6 +51,11 @@ pub fn sample(alloc: std.mem.Allocator, logits: []const f32, params: SampleParam
         }
     }.gt);
 
+    if (params.top_k > 0 and cands.items.len > params.top_k) {
+        cands.shrinkRetainingCapacity(params.top_k);
+        sum = 0.0;
+        for (cands.items) |c| sum += c.p;
+    }
     const thresh = params.top_p * sum;
     var cum: f32 = 0.0;
     var keep: usize = 0;
@@ -74,4 +80,10 @@ test "Sampler: greedy argmax and top-p/min-p sampling" {
     var prng = std.Random.DefaultPrng.init(0x5A39_1E01);
     const id = try sample(std.testing.allocator, &logits, .{ .temperature = 0.7, .top_p = 0.9, .min_p = 0.05 }, prng.random());
     try std.testing.expect(id < logits.len);
+
+    // top_k = 2 can only ever return the two largest logits
+    for (0..200) |_| {
+        const k = try sample(std.testing.allocator, &logits, .{ .temperature = 5.0, .top_p = 1.0, .top_k = 2 }, prng.random());
+        try std.testing.expect(k == 2 or k == 3);
+    }
 }

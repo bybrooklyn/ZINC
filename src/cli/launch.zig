@@ -92,7 +92,7 @@ pub fn runAgent(
 
     const sp = specFor(agent);
     if (!http.isServerAlive(port)) {
-        try out.print("q4z: server is not running on 127.0.0.1:{d}. Start it first:\n  q4z serve --model ~/.q4z/models/qwen4.qpk --tokenizer ~/.q4z/models/tokenizer.json\n", .{port});
+        try out.print("q4z: server is not running on 127.0.0.1:{d}. Start it first:\n  q4z serve --model <checkpoint dir>\n", .{port});
         try out.flush();
         if (dry_run) return 0;
     }
