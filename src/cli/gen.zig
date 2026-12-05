@@ -30,7 +30,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     var i: usize = 0;
     while (i + 1 < args.len) : (i += 2) {
-        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else return 1;
+        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else return 1;
     }
     const model_dir = dir orelse {
         try out.print("usage: q4z gen --model <dir with config.json + *.safetensors> [--prompt TEXT] [--max-tokens N]\n", .{});
@@ -59,9 +59,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (ids.len == 0) return 1;
     const im_end = tok.special_to_id.get("<|im_end|>");
 
-    try out.print("{d} layers, {d} prompt tokens:", .{ model.cfg.numLayers(), ids.len });
-    for (ids) |id| try out.print(" {d}", .{id});
-    try out.print("\n{s}", .{prompt});
+    try out.print("{d} layers, {d} prompt tokens\n", .{ model.cfg.numLayers(), ids.len });
+    if (prompt.len <= 400) try out.writeAll(prompt);
     try out.flush();
 
     var t = std.Io.Timestamp.now(io, .awake);
