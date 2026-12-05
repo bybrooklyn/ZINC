@@ -15,6 +15,31 @@ pub fn findNvcc(io: std.Io) ?[]const u8 {
     return null;
 }
 
+pub const SavedConfig = struct {
+    cpu_only: bool = false,
+    gpu_ordinal: c_int = 0,
+};
+
+/// Read ~/.q4z/config.json if saved by `q4z wizard`.
+pub fn loadDeviceConfig(io: std.Io, home: []const u8) SavedConfig {
+    var path_buf: [512]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/.q4z/config.json", .{home}) catch return .{};
+    var buf: [1024]u8 = undefined;
+    const raw = std.Io.Dir.cwd().readFile(io, path, &buf) catch return .{};
+    if (std.mem.indexOf(u8, raw, "\"cpu\"") != null) return .{ .cpu_only = true };
+    if (std.mem.indexOf(u8, raw, "\"gpu_ordinals\"")) |p| {
+        const rest = raw[p..];
+        if (std.mem.indexOf(u8, rest, ": \"")) |q| {
+            const vstart = q + 3;
+            if (std.mem.indexOfScalar(u8, rest[vstart..], '"')) |vend| {
+                const s = rest[vstart .. vstart + vend];
+                if (std.fmt.parseInt(c_int, s, 10)) |ord| return .{ .cpu_only = false, .gpu_ordinal = ord } else |_| {}
+            }
+        }
+    }
+    return .{};
+}
+
 pub fn saveDeviceConfig(io: std.Io, home: []const u8, mode: []const u8, gpus_csv: []const u8) !void {
     var dir_buf: [512]u8 = undefined;
     const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/.q4z", .{home});

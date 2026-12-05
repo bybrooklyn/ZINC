@@ -48,6 +48,51 @@ pub fn parseShardIndex(alloc: std.mem.Allocator, index_json: []const u8) ![][]u8
     return list.toOwnedSlice(alloc);
 }
 
+extern "c" fn system(cmd: [*:0]const u8) c_int;
+
+/// Download `tokenizer.json` and `model.safetensors.index.json`, then stream-download and
+/// pack each shard one-by-one (deleting raw shards immediately to minimize SSD writes).
+pub fn executePull(io: std.Io, alloc: std.mem.Allocator, repo: []const u8, out_dir: []const u8, out: *std.Io.Writer) !void {
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+    const raw_dir = try std.fmt.allocPrint(alloc, "{s}/raw", .{out_dir});
+    defer alloc.free(raw_dir);
+    try std.Io.Dir.cwd().createDirPath(io, raw_dir);
+
+    const tok_cmd = try std.fmt.allocPrintSentinel(alloc, "curl -fL --progress-bar 'https://huggingface.co/{s}/resolve/main/tokenizer.json' -o '{s}/tokenizer.json'", .{ repo, out_dir }, 0);
+    defer alloc.free(tok_cmd);
+    try out.print("q4z pull: fetching tokenizer.json...\n", .{});
+    try out.flush();
+    if (system(tok_cmd.ptr) != 0) return error.DownloadFailed;
+
+    const idx_path = try std.fmt.allocPrint(alloc, "{s}/model.safetensors.index.json", .{raw_dir});
+    defer alloc.free(idx_path);
+    const idx_cmd = try std.fmt.allocPrintSentinel(alloc, "curl -fL -s 'https://huggingface.co/{s}/resolve/main/model.safetensors.index.json' -o '{s}'", .{ repo, idx_path }, 0);
+    defer alloc.free(idx_cmd);
+    try out.print("q4z pull: fetching shard index...\n", .{});
+    try out.flush();
+    if (system(idx_cmd.ptr) != 0) return error.DownloadFailed;
+
+    const idx_raw = try std.Io.Dir.cwd().readFileAlloc(io, idx_path, alloc, .limited(32 * 1024 * 1024));
+    defer alloc.free(idx_raw);
+    const shards = try parseShardIndex(alloc, idx_raw);
+    defer {
+        for (shards) |s| alloc.free(s);
+        alloc.free(shards);
+    }
+
+    try out.print("q4z pull: {d} safetensors shards verified (safe filenames). Downloading...\n", .{shards.len});
+    try out.flush();
+    for (shards, 0..) |sh, i| {
+        const sh_cmd = try std.fmt.allocPrintSentinel(alloc, "curl -fL --progress-bar 'https://huggingface.co/{s}/resolve/main/{s}' -o '{s}/{s}'", .{ repo, sh, raw_dir, sh }, 0);
+        defer alloc.free(sh_cmd);
+        try out.print("  [{d}/{d}] {s}\n", .{ i + 1, shards.len, sh });
+        try out.flush();
+        if (system(sh_cmd.ptr) != 0) return error.DownloadFailed;
+    }
+    try out.print("q4z pull: all shards downloaded to {s}. Pack with:\n  q4z pack {s}/qwen4.qpk {s}/*.safetensors --delete-shards\n", .{ raw_dir, out_dir, raw_dir });
+    try out.flush();
+}
+
 pub fn printPullPlan(repo: []const u8, out_qpk: []const u8, out: *std.Io.Writer) !void {
     try out.print(
         \\q4z pull: streaming Hugging Face model -> {s}

@@ -78,10 +78,18 @@ fn matvecF16(w_f16: []const u16, rows: usize, cols: usize, x: []const f32, y: []
     }
 }
 
-/// Real causal attention over `kv` cache (dot-product Q*K/sqrt(d), softmax, weighted sum of V).
-fn causalAttnF16(alloc: std.mem.Allocator, kv: *const attn.KvCacheF16, q: []const f32, out: []f32) !void {
+/// Real multi-head Grouped-Query Attention (GQA) over `kv` cache (supports Qwen4's
+/// n_kv_heads=2, head_dim=256, n_q_heads=16 or any arbitrary head layout).
+fn causalGqaF16(
+    alloc: std.mem.Allocator,
+    kv: *const attn.KvCacheF16,
+    q: []const f32,
+    n_q_heads: usize,
+    out: []f32,
+) !void {
     const seq_len = kv.len;
-    const d = q.len;
+    const n_kv = kv.n_kv_heads;
+    const hd = kv.head_dim;
     if (seq_len == 0) {
         @memset(out, 0.0);
         return;
@@ -89,29 +97,38 @@ fn causalAttnF16(alloc: std.mem.Allocator, kv: *const attn.KvCacheF16, q: []cons
     const scores = try alloc.alloc(f32, seq_len);
     defer alloc.free(scores);
 
-    const inv_sqrt_d: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
-    var max_s: f32 = -std.math.inf(f32);
-    for (0..seq_len) |t| {
-        const kt = kv.k[t * d ..][0..d];
-        var dot: f32 = 0.0;
-        for (0..d) |j| dot += q[j] * @as(f32, @floatCast(kt[j]));
-        const s = dot * inv_sqrt_d;
-        scores[t] = s;
-        if (s > max_s) max_s = s;
-    }
+    const group_size = @max(1, n_q_heads / n_kv);
+    const inv_sqrt_d: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const kv_stride = n_kv * hd;
 
-    var sum_e: f32 = 0.0;
-    for (scores) |*s| {
-        s.* = @exp(s.* - max_s);
-        sum_e += s.*;
-    }
-    const inv_sum = 1.0 / sum_e;
+    for (0..n_q_heads) |qh| {
+        const kvh = qh / group_size;
+        const q_head = q[qh * hd ..][0..hd];
+        const o_head = out[qh * hd ..][0..hd];
 
-    @memset(out, 0.0);
-    for (0..seq_len) |t| {
-        const w = scores[t] * inv_sum;
-        const vt = kv.v[t * d ..][0..d];
-        for (0..d) |j| out[j] += w * @as(f32, @floatCast(vt[j]));
+        var max_s: f32 = -std.math.inf(f32);
+        for (0..seq_len) |t| {
+            const k_head = kv.k[t * kv_stride + kvh * hd ..][0..hd];
+            var dot: f32 = 0.0;
+            for (0..hd) |j| dot += q_head[j] * @as(f32, @floatCast(k_head[j]));
+            const s = dot * inv_sqrt_d;
+            scores[t] = s;
+            if (s > max_s) max_s = s;
+        }
+
+        var sum_e: f32 = 0.0;
+        for (scores) |*s| {
+            s.* = @exp(s.* - max_s);
+            sum_e += s.*;
+        }
+        const inv_sum = 1.0 / sum_e;
+
+        @memset(o_head, 0.0);
+        for (0..seq_len) |t| {
+            const w = scores[t] * inv_sum;
+            const v_head = kv.v[t * kv_stride + kvh * hd ..][0..hd];
+            for (0..hd) |j| o_head[j] += w * @as(f32, @floatCast(v_head[j]));
+        }
     }
 }
 
@@ -516,10 +533,11 @@ pub const LoadedModel = struct {
                         var beta: [64]f32 = @splat(0.25);
                         gdn.stepHeads(gs, self.scratch_q, self.scratch_k, self.scratch_v, alpha[0..gs.n_heads], beta[0..gs.n_heads], self.scratch_a);
                     } else if (self.kv_caches[l]) |*kv| {
-                        attn.applyRope(self.scratch_q, self.pos, 10_000_000.0);
-                        attn.applyRope(self.scratch_k, self.pos, 10_000_000.0);
+                        const n_qh = @max(1, self.hidden / kv.head_dim);
+                        for (0..n_qh) |qh| attn.applyRope(self.scratch_q[qh * kv.head_dim ..][0..kv.head_dim], self.pos, 10_000_000.0);
+                        for (0..kv.n_kv_heads) |kvh| attn.applyRope(self.scratch_k[kvh * kv.head_dim ..][0..kv.head_dim], self.pos, 10_000_000.0);
                         if (self.pos < kv.max_seq) kv.append(self.pos, self.scratch_k, self.scratch_v);
-                        try causalAttnF16(self.allocator, kv, self.scratch_q, self.scratch_a);
+                        try causalGqaF16(self.allocator, kv, self.scratch_q, n_qh, self.scratch_a);
                     }
                     if (li.o_proj) |oidx| {
                         try matvecQpk(self.allocator, &self.pack, oidx, self.scratch_a, self.scratch_b);
@@ -576,15 +594,86 @@ pub const LoadedModel = struct {
 
                 @memset(self.scratch_a, 0.0);
                 var ran_any = false;
+
+                // Parallel MoE dispatch: run active routed experts concurrently across CPU threads
+                // into private per-expert buffers, then reduce deterministically on the main thread.
+                const ExpertJob = struct {
+                    pack: *const qpk.Pack,
+                    alloc: std.mem.Allocator,
+                    eg: usize,
+                    eu: usize,
+                    ed: usize,
+                    x_f32: []const f32,
+                    aq: []const i8,
+                    sa: []const i32,
+                    asc: f32,
+                    out_buf: []f32,
+                    ok: bool = false,
+                    fn run(job: *@This()) void {
+                        const inter: usize = job.pack.tensors[job.eg].rows;
+                        const h_gate = job.alloc.alloc(f32, inter) catch return;
+                        defer job.alloc.free(h_gate);
+                        const h_up = job.alloc.alloc(f32, inter) catch return;
+                        defer job.alloc.free(h_up);
+                        matvecQpkPreQuant(job.pack, job.eg, job.x_f32, job.aq, job.sa, job.asc, h_gate) catch return;
+                        matvecQpkPreQuant(job.pack, job.eu, job.x_f32, job.aq, job.sa, job.asc, h_up) catch return;
+                        for (0..inter) |i| {
+                            const sg = h_gate[i] / (1.0 + @exp(-h_gate[i]));
+                            h_gate[i] = sg * h_up[i];
+                        }
+                        matvecQpk(job.alloc, job.pack, job.ed, h_gate, job.out_buf) catch return;
+                        job.ok = true;
+                    }
+                };
+
+                var jobs: [8]ExpertJob = undefined;
+                var job_weights: [8]f32 = undefined;
+                var n_jobs: usize = 0;
+                const par_bufs = try self.allocator.alloc(f32, top_k * self.hidden);
+                defer self.allocator.free(par_bufs);
+
                 for (0..top_k) |k| {
                     const e = top_idx[k];
                     if (li.exp_gate[e]) |eg| {
                         if (li.exp_up[e]) |eu| {
                             if (li.exp_down[e]) |ed| {
-                                try self.runSwigluExpertPreQuant(eg, eu, ed, self.scratch_b, aq, sa, asc, top_val[k], self.scratch_a);
-                                ran_any = true;
+                                jobs[n_jobs] = .{
+                                    .pack = &self.pack,
+                                    .alloc = self.allocator,
+                                    .eg = eg,
+                                    .eu = eu,
+                                    .ed = ed,
+                                    .x_f32 = self.scratch_b,
+                                    .aq = aq,
+                                    .sa = sa,
+                                    .asc = asc,
+                                    .out_buf = par_bufs[n_jobs * self.hidden ..][0..self.hidden],
+                                };
+                                job_weights[n_jobs] = top_val[k];
+                                n_jobs += 1;
                             }
                         }
+                    }
+                }
+
+                if (n_jobs == 1) {
+                    ExpertJob.run(&jobs[0]);
+                } else if (n_jobs > 1) {
+                    var threads: [8]?std.Thread = @splat(null);
+                    for (1..n_jobs) |ji| {
+                        threads[ji] = std.Thread.spawn(.{}, ExpertJob.run, .{&jobs[ji]}) catch null;
+                        if (threads[ji] == null) ExpertJob.run(&jobs[ji]);
+                    }
+                    ExpertJob.run(&jobs[0]);
+                    for (1..n_jobs) |ji| {
+                        if (threads[ji]) |th| th.join();
+                    }
+                }
+                for (0..n_jobs) |ji| {
+                    if (jobs[ji].ok) {
+                        const w = job_weights[ji];
+                        for (0..self.hidden) |j| self.scratch_a[j] += w * jobs[ji].out_buf[j];
+                        ran_any = true;
                     }
                 }
 

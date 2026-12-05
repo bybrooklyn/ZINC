@@ -70,6 +70,11 @@ pub fn main(init: std.process.Init) !u8 {
                 return @intFromEnum(qwen4.config.ExitCode.pack_invalid);
             };
         }
+        const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+        const dev_cfg = qwen4.wizard.loadDeviceConfig(io, home);
+        if (!dev_cfg.cpu_only and dev_cfg.gpu_ordinal > 0) {
+            _ = qwen4.gpu.Backend.setDevice(dev_cfg.gpu_ordinal);
+        }
         try qwen4.http.serve(arena, .{
             .port = port,
             .model_path = model_path,
@@ -119,6 +124,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "pull")) {
         var repo: []const u8 = qwen4.pull.default_repo;
         var out_qpk: []const u8 = "~/.q4z/models/qwen4.qpk";
+        var run_now = false;
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--repo") and i + 1 < args.len) {
@@ -127,9 +133,17 @@ pub fn main(init: std.process.Init) !u8 {
             } else if (std.mem.eql(u8, args[i], "--out") and i + 1 < args.len) {
                 i += 1;
                 out_qpk = args[i];
+            } else if (std.mem.eql(u8, args[i], "--run")) {
+                run_now = true;
             }
         }
-        try qwen4.pull.printPullPlan(repo, out_qpk, stdout);
+        if (run_now) {
+            const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+            const out_dir = try std.fmt.allocPrint(arena, "{s}/.q4z/models", .{home});
+            try qwen4.pull.executePull(io, arena, repo, out_dir, stdout);
+        } else {
+            try qwen4.pull.printPullPlan(repo, out_qpk, stdout);
+        }
         return 0;
     }
 
