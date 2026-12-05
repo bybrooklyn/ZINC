@@ -25,42 +25,21 @@ pub fn formatFromRequestJson(alloc: std.mem.Allocator, req_body: []const u8) ![]
         has_system = true;
     }
 
-    // Inject tool definitions into system prompt when `tools` array is present
+    // Inject tool definitions into system prompt in exact Qwen4 chat_template.jinja format
     if (root.get("tools")) |tools_val| {
         if (tools_val == .array and tools_val.array.items.len > 0) {
             if (!has_system) {
-                try out.appendSlice(alloc, "<|im_start|>system\nYou are a helpful coding assistant.");
+                try out.appendSlice(alloc, "<|im_start|>system\nReasoning effort is set to high.");
                 has_system = true;
             }
-            try out.appendSlice(alloc, "\n\n# Tools\nYou may call functions by wrapping JSON inside <tool_call></tool_call> tags:\n<tools>\n");
+            try out.appendSlice(alloc, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
             for (tools_val.array.items) |t| {
-                if (t == .object) {
-                    if (t.object.get("name")) |n| {
-                        if (n == .string) {
-                            try out.appendSlice(alloc, "- ");
-                            try out.appendSlice(alloc, n.string);
-                            if (t.object.get("description")) |d| {
-                                if (d == .string) {
-                                    try out.appendSlice(alloc, ": ");
-                                    try out.appendSlice(alloc, d.string);
-                                }
-                            }
-                            try out.append(alloc, '\n');
-                        }
-                    } else if (t.object.get("function")) |fn_val| {
-                        if (fn_val == .object) {
-                            if (fn_val.object.get("name")) |n| {
-                                if (n == .string) {
-                                    try out.appendSlice(alloc, "- ");
-                                    try out.appendSlice(alloc, n.string);
-                                    try out.append(alloc, '\n');
-                                }
-                            }
-                        }
-                    }
-                }
+                const tj = try std.json.Stringify.valueAlloc(alloc, t, .{});
+                defer alloc.free(tj);
+                try out.appendSlice(alloc, tj);
+                try out.append(alloc, '\n');
             }
-            try out.appendSlice(alloc, "</tools>");
+            try out.appendSlice(alloc, "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
         }
     }
     if (has_system) try out.appendSlice(alloc, "<|im_end|>\n");
@@ -122,7 +101,8 @@ test "ChatTemplate: formats OpenAI and Anthropic messages + tools into exact Qwe
     const p1 = try formatFromRequestJson(alloc, ant_req);
     defer alloc.free(p1);
     try std.testing.expect(std.mem.indexOf(u8, p1, "<|im_start|>system\nBe concise.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, p1, "- read_file: Read a file") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p1, "\"name\":\"read_file\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p1, "<function={function-name}>") != null);
     try std.testing.expect(std.mem.endsWith(u8, p1, "<|im_start|>user\nOpen main.zig<|im_end|>\n<|im_start|>assistant\n"));
 
     const oai_req =

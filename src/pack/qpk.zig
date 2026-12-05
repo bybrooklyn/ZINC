@@ -265,6 +265,181 @@ pub fn writeFile(
     try cwd.rename(tmp, cwd, path, io);
 }
 
+fn posixWriteAll(fd: std.posix.fd_t, data: []const u8) !void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = std.c.write(fd, data.ptr + off, data.len - off);
+        if (n <= 0) return error.IoFailed;
+        off += @intCast(n);
+    }
+}
+
+/// Zero-RAM-blowup streaming .qpk writer for 35B+ / 100GB+ models.
+/// Streams quantized tensor payloads directly to disk, keeping only 128B descriptors in RAM,
+/// then assembles Header + TensorDesc table + aligned payload + streaming Blake3 footer.
+pub const StreamWriter = struct {
+    alloc: std.mem.Allocator,
+    out_path: []u8,
+    payload_path: [:0]u8,
+    payload_fd: std.posix.fd_t,
+    descs: std.ArrayList(TensorDesc),
+    rel_off: u64 = 0,
+
+    pub fn init(alloc: std.mem.Allocator, out_path: []const u8) !StreamWriter {
+        const out_dup = try alloc.dupe(u8, out_path);
+        errdefer alloc.free(out_dup);
+        const payload_path = try std.fmt.allocPrintSentinel(alloc, "{s}.payload.tmp", .{out_path}, 0);
+        errdefer alloc.free(payload_path);
+
+        const fd = std.c.open(payload_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        if (fd < 0) return error.IoFailed;
+        return .{
+            .alloc = alloc,
+            .out_path = out_dup,
+            .payload_path = payload_path,
+            .payload_fd = fd,
+            .descs = .empty,
+        };
+    }
+
+    pub fn deinit(self: *StreamWriter) void {
+        if (self.payload_fd >= 0) {
+            _ = std.c.close(self.payload_fd);
+            self.payload_fd = -1;
+        }
+        _ = std.c.unlink(@ptrCast(self.payload_path.ptr));
+        self.descs.deinit(self.alloc);
+        self.alloc.free(self.payload_path);
+        self.alloc.free(self.out_path);
+    }
+
+    pub fn append(
+        self: *StreamWriter,
+        name: []const u8,
+        layout: Layout,
+        bits: u8,
+        scale_dtype: ScaleDtype,
+        group_size: u32,
+        rows: u32,
+        cols: u32,
+        data: []const u8,
+    ) !void {
+        if (self.descs.items.len >= max_tensors) return error.TooManyTensors;
+        const aligned = alignUp(self.rel_off);
+        const pad_len: usize = @intCast(aligned - self.rel_off);
+        if (pad_len > 0) {
+            const zeros: [64]u8 = @splat(0);
+            try posixWriteAll(self.payload_fd, zeros[0..pad_len]);
+            self.rel_off = aligned;
+        }
+
+        var td = std.mem.zeroes(TensorDesc);
+        const nlen = @min(name.len, name_max - 1);
+        @memcpy(td.name[0..nlen], name[0..nlen]);
+        td.layout = @intFromEnum(layout);
+        td.bits = bits;
+        td.scale_dtype = @intFromEnum(scale_dtype);
+        td.group_size = group_size;
+        td.rows = rows;
+        td.cols = cols;
+        td.offset = self.rel_off;
+        td.bytes = data.len;
+        td.xxh3 = XxHash3.hash(0, data);
+
+        try posixWriteAll(self.payload_fd, data);
+        self.rel_off += data.len;
+        try self.descs.append(self.alloc, td);
+    }
+
+    pub fn finish(self: *StreamWriter, model_hash: [32]u8, corpus_hash: [32]u8, seed: u64) !u64 {
+        const index_off: u64 = @sizeOf(Header);
+        const index_bytes: u64 = @as(u64, self.descs.items.len) * @sizeOf(TensorDesc);
+        const data_off: u64 = alignUp(index_off + index_bytes);
+        const footer_off: u64 = alignUp(data_off + self.rel_off);
+        const file_bytes: u64 = footer_off + 32;
+
+        for (self.descs.items) |*td| td.offset += data_off;
+
+        const hdr = Header{
+            .magic = magic,
+            .version = version,
+            .tensor_count = @intCast(self.descs.items.len),
+            .flags = 0,
+            .created_unix = 0,
+            .seed = seed,
+            .index_offset = index_off,
+            .data_offset = data_off,
+            .file_bytes = file_bytes,
+            .model_hash = model_hash,
+            .corpus_hash = corpus_hash,
+            .reserved = @splat(0),
+        };
+
+        const tmp_path = try std.fmt.allocPrintSentinel(self.alloc, "{s}.new", .{self.out_path}, 0);
+        defer self.alloc.free(tmp_path);
+        const out_z = try std.fmt.allocPrintSentinel(self.alloc, "{s}", .{self.out_path}, 0);
+        defer self.alloc.free(out_z);
+
+        const out_fd = std.c.open(tmp_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        if (out_fd < 0) return error.IoFailed;
+        errdefer {
+            _ = std.c.close(out_fd);
+            _ = std.c.unlink(tmp_path.ptr);
+        }
+
+        var hasher = Blake3.init(.{});
+        const hdr_bytes = std.mem.asBytes(&hdr);
+        try posixWriteAll(out_fd, hdr_bytes);
+        hasher.update(hdr_bytes);
+
+        const idx_bytes = std.mem.sliceAsBytes(self.descs.items);
+        if (idx_bytes.len > 0) {
+            try posixWriteAll(out_fd, idx_bytes);
+            hasher.update(idx_bytes);
+        }
+
+        const zeros: [64]u8 = @splat(0);
+        const pre_pad: usize = @intCast(data_off - (index_off + index_bytes));
+        if (pre_pad > 0) {
+            try posixWriteAll(out_fd, zeros[0..pre_pad]);
+            hasher.update(zeros[0..pre_pad]);
+        }
+
+        // Rewind payload temp file and stream-copy in 4 MiB chunks
+        _ = std.c.lseek(self.payload_fd, 0, std.c.SEEK.SET);
+        const copy_buf = try self.alloc.alloc(u8, 4 * 1024 * 1024);
+        defer self.alloc.free(copy_buf);
+        var rem: u64 = self.rel_off;
+        while (rem > 0) {
+            const want: usize = @intCast(@min(rem, copy_buf.len));
+            const nr = std.c.read(self.payload_fd, copy_buf.ptr, want);
+            if (nr <= 0) return error.IoFailed;
+            const got: usize = @intCast(nr);
+            try posixWriteAll(out_fd, copy_buf[0..got]);
+            hasher.update(copy_buf[0..got]);
+            rem -= got;
+        }
+
+        const post_pad: usize = @intCast(footer_off - (data_off + self.rel_off));
+        if (post_pad > 0) {
+            try posixWriteAll(out_fd, zeros[0..post_pad]);
+            hasher.update(zeros[0..post_pad]);
+        }
+
+        var file_hash: [32]u8 = undefined;
+        hasher.final(&file_hash);
+        try posixWriteAll(out_fd, &file_hash);
+        _ = std.c.close(out_fd);
+
+        _ = std.c.close(self.payload_fd);
+        self.payload_fd = -1;
+        _ = std.c.unlink(@ptrCast(self.payload_path.ptr));
+
+        if (std.c.rename(tmp_path.ptr, out_z.ptr) != 0) return error.IoFailed;
+        return file_bytes;
+    }
+};
+
 pub fn openFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, verify: bool) !Pack {
     const f = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer f.close(io);
@@ -272,16 +447,13 @@ pub fn openFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, veri
     if (st.size == 0) return error.InvalidPack;
     const len: usize = @intCast(st.size);
 
-    const mem = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    // True file-backed mmap: instant startup & lazy NVMe streaming for 35B+ models and 20GB PLE tables!
+    const mem = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
     errdefer std.posix.munmap(mem);
 
-    if (try f.readPositionalAll(io, mem[0..len], 0) != len) return error.IoFailed;
     var pk = try openMem(allocator, mem[0..len], verify);
     errdefer pk.deinit();
 
-    std.posix.madvise(mem.ptr, len, 14) catch {};
-    std.posix.madvise(mem.ptr, len, 25) catch {};
-    _ = std.c.mprotect(mem.ptr, len, @bitCast(std.c.PROT{ .READ = true }));
     pk.owned_mmap = mem;
     return pk;
 }

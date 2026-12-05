@@ -77,6 +77,18 @@ fn rmsNorm(x: []const f32, weight_f16: ?[]const u16, out: []f32) void {
     }
 }
 
+/// Qwen4 / Gemma zero-centered RMSNorm: `x * rsqrt(mean(x^2) + eps) * (1.0 + w)`.
+fn rmsNormGemma(x: []const f32, weight_f16: ?[]const u16, out: []f32) void {
+    var ss: f32 = 0.0;
+    for (x) |v| ss += v * v;
+    const inv = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(x.len)) + 1e-6);
+    if (weight_f16) |w| {
+        for (x, 0..) |v, i| out[i] = v * inv * (1.0 + quarry_f16_to_f32(w[i]));
+    } else {
+        for (x, 0..) |v, i| out[i] = v * inv;
+    }
+}
+
 fn matvecF16(w_f16: []const u16, rows: usize, cols: usize, x: []const f32, y: []f32) void {
     for (0..rows) |r| {
         const row = w_f16[r * cols ..][0..cols];
@@ -332,6 +344,8 @@ pub const LoadedModel = struct {
     embed_idx: usize,
     lm_head_idx: usize,
     norm_idx: ?usize,
+    final_hc_down: ?usize,
+    final_hc_up: ?usize,
     layers: []LayerIndex,
     ple_table: ?ple.PleTable,
     gdn_states: []?gdn.GdnState,
@@ -358,6 +372,9 @@ pub const LoadedModel = struct {
     gdn_a_buf: []f32,
     gdn_b_buf: []f32,
     hc_rank_buf: []f32,
+    hc_normed_buf: []f32,
+    hc_gate_buf: []f32,
+    qsa_gate_buf: []f32,
     attn_scores: []f32,
     moe_aq: []align(64) i8,
     moe_sa: []align(64) i32,
@@ -403,6 +420,8 @@ pub const LoadedModel = struct {
             "model.language_model.norm.weight",
             "model.norm.weight",
         });
+        const final_hc_down = pack.findTensor("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight");
+        const final_hc_up = pack.findTensor("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight");
 
         var n_layers: usize = 0;
         var nb1: [96]u8 = undefined;
@@ -447,6 +466,7 @@ pub const LoadedModel = struct {
         var max_q_dim: usize = hidden;
         var max_gdn_qkv: usize = hidden * 3;
         var max_hc_rank: usize = 1;
+        if (final_hc_down) |fhd| max_hc_rank = @max(max_hc_rank, pack.tensors[fhd].rows);
         var max_inter: usize = hidden;
         var nb: [96]u8 = undefined;
         var nb_alt: [96]u8 = undefined;
@@ -614,6 +634,8 @@ pub const LoadedModel = struct {
             .embed_idx = embed_idx,
             .lm_head_idx = lm_head_idx,
             .norm_idx = norm_idx,
+            .final_hc_down = final_hc_down,
+            .final_hc_up = final_hc_up,
             .layers = layers,
             .ple_table = ple_table,
             .gdn_states = gdn_states,
@@ -636,6 +658,9 @@ pub const LoadedModel = struct {
             .gdn_a_buf = try alloc.alloc(f32, 64),
             .gdn_b_buf = try alloc.alloc(f32, 64),
             .hc_rank_buf = try alloc.alloc(f32, max_hc_rank),
+            .hc_normed_buf = try alloc.alloc(f32, hc.num_streams * hidden),
+            .hc_gate_buf = try alloc.alloc(f32, hc.num_streams * hidden),
+            .qsa_gate_buf = try alloc.alloc(f32, max_q_dim),
             .attn_scores = try alloc.alloc(f32, opts.max_seq),
             .moe_aq = try alloc.alignedAlloc(i8, .@"64", ng_h * 128),
             .moe_sa = try alloc.alignedAlloc(i32, .@"64", ng_h),
@@ -682,6 +707,9 @@ pub const LoadedModel = struct {
         self.allocator.free(self.moe_sa);
         self.allocator.free(self.moe_aq);
         self.allocator.free(self.attn_scores);
+        self.allocator.free(self.qsa_gate_buf);
+        self.allocator.free(self.hc_gate_buf);
+        self.allocator.free(self.hc_normed_buf);
         self.allocator.free(self.hc_rank_buf);
         self.allocator.free(self.gdn_b_buf);
         self.allocator.free(self.gdn_a_buf);
@@ -752,12 +780,19 @@ pub const LoadedModel = struct {
         return @alignCast(std.mem.bytesAsSlice(u16, raw));
     }
 
+    /// Exact Qwen4-35B-A3B GatedResidual Hyper-Connection pre-mix:
+    /// - When `hc_norm` has length `4 * hidden` and `down`/`up` are `[rank, 4*H]` / `[4*H, rank]`:
+    ///   applies GroupedGemmaRMSNorm (`*(1+w)`) per stream, computes
+    ///   `gate = sigmoid(W_up(silu(W_down(normed) / 4)))`, reduces streams into `out_normed`,
+    ///   and computes `beta[s] = 2 * sigmoid((W_inj[s] . normed) / 4)`.
+    /// - Otherwise falls back cleanly to standard single-stream RMSNorm + static/low-rank HC.
     fn applyHcPreMix(
         self: *LoadedModel,
+        norm_idx: ?usize,
         down_idx: ?usize,
         up_idx: ?usize,
         inject_idx: ?usize,
-        out_in: []f32,
+        out_normed: []f32,
     ) hc.HcMix {
         const hc_id = hc.HcWeights.identity(self.hidden);
         var mix = hc.HcMix{
@@ -765,41 +800,87 @@ pub const LoadedModel = struct {
             .beta = hc_id.beta_static,
             .h_res = hc_id.h_res_static,
         };
+        const total = hc.num_streams * self.hidden;
+        const norm_w = if (norm_idx) |ni| self.tensorF16(ni) else null;
+
+        // Exact Qwen4-35B-A3B GatedResidual path: hc_norm [4*H], down [rank, 4*H], up [4*H, rank]
+        if (norm_w != null and norm_w.?.len == total) {
+            const nw = norm_w.?;
+            for (0..hc.num_streams) |s| {
+                rmsNormGemma(
+                    self.session.streams[s * self.hidden ..][0..self.hidden],
+                    nw[s * self.hidden ..][0..self.hidden],
+                    self.hc_normed_buf[s * self.hidden ..][0..self.hidden],
+                );
+            }
+            if (inject_idx) |inj_idx| {
+                const it = self.pack.tensors[inj_idx];
+                if (self.tensorF16(inj_idx)) |iw| {
+                    if (it.rows == hc.num_streams and it.cols == total and iw.len >= hc.num_streams * total) {
+                        for (0..hc.num_streams) |s| {
+                            var dot: f32 = 0.0;
+                            const row = iw[s * total ..][0..total];
+                            for (0..total) |j| dot += quarry_f16_to_f32(row[j]) * self.hc_normed_buf[j];
+                            mix.beta[s] = 2.0 / (1.0 + @exp(-dot * 0.25));
+                        }
+                    } else if (iw.len >= hc.num_streams) {
+                        for (0..hc.num_streams) |s| mix.beta[s] = quarry_f16_to_f32(iw[s]);
+                    }
+                }
+            }
+            if (down_idx) |di| {
+                if (up_idx) |ui| {
+                    const td_d = self.pack.tensors[di];
+                    const td_u = self.pack.tensors[ui];
+                    const rank: usize = td_d.rows;
+                    if (rank > 0 and rank <= self.hc_rank_buf.len and td_d.cols == total and td_u.rows == total and td_u.cols == rank) {
+                        if (self.tensorF16(di)) |wd| {
+                            if (self.tensorF16(ui)) |wu| {
+                                for (0..rank) |r| {
+                                    var acc: f32 = 0.0;
+                                    const row = wd[r * total ..][0..total];
+                                    for (0..total) |j| acc += quarry_f16_to_f32(row[j]) * self.hc_normed_buf[j];
+                                    const v = acc * 0.25;
+                                    self.hc_rank_buf[r] = v / (1.0 + @exp(-v));
+                                }
+                                for (0..total) |o| {
+                                    var acc: f32 = 0.0;
+                                    const row = wu[o * rank ..][0..rank];
+                                    for (0..rank) |r| acc += quarry_f16_to_f32(row[r]) * self.hc_rank_buf[r];
+                                    self.hc_gate_buf[o] = 1.0 / (1.0 + @exp(-acc));
+                                }
+                                for (0..self.hidden) |j| {
+                                    var sum: f32 = 0.0;
+                                    inline for (0..hc.num_streams) |s| {
+                                        sum += self.hc_normed_buf[s * self.hidden + j] * self.hc_gate_buf[s * self.hidden + j];
+                                    }
+                                    out_normed[j] = sum * 0.5;
+                                }
+                                return mix;
+                            }
+                        }
+                    }
+                }
+            }
+            // Fallback when hc_norm is [4*H] without down/up
+            for (0..self.hidden) |j| {
+                var sum: f32 = 0.0;
+                inline for (0..hc.num_streams) |s| sum += self.hc_normed_buf[s * self.hidden + j];
+                out_normed[j] = sum * 0.25;
+            }
+            return mix;
+        }
+
+        // Standard / compact HC fallback (`hc_norm` length == hidden or null)
         if (down_idx) |di| {
             if (up_idx) |ui| {
                 const td_d = self.pack.tensors[di];
                 const td_u = self.pack.tensors[ui];
                 const rank: usize = td_d.rows;
-                const total = hc.num_streams * self.hidden;
                 if (rank > 0 and rank <= self.hc_rank_buf.len and td_u.cols == rank) {
                     if (self.tensorF16(di)) |wd| {
                         if (self.tensorF16(ui)) |wu| {
-                            if (td_d.cols == total and td_u.rows == hc.num_streams * (hc.num_streams + 2)) {
-                                var norm_sq: f32 = 0.0;
-                                for (self.session.streams) |v| norm_sq += v * v;
-                                const inv_rms = 1.0 / @sqrt(norm_sq / @as(f32, @floatFromInt(total)) + 1e-6);
-                                for (0..rank) |r| {
-                                    var acc: f32 = 0.0;
-                                    const row = wd[r * total ..][0..total];
-                                    for (0..total) |j| acc += quarry_f16_to_f32(row[j]) * (self.session.streams[j] * inv_rms);
-                                    self.hc_rank_buf[r] = std.math.tanh(acc);
-                                }
-                                const out_dim = hc.num_streams * (hc.num_streams + 2);
-                                var dyn: [hc.num_streams * (hc.num_streams + 2)]f32 = undefined;
-                                for (0..out_dim) |o| {
-                                    var acc: f32 = 0.0;
-                                    const row = wu[o * rank ..][0..rank];
-                                    for (0..rank) |r| acc += quarry_f16_to_f32(row[r]) * self.hc_rank_buf[r];
-                                    dyn[o] = std.math.tanh(acc) * 0.1;
-                                }
-                                for (0..hc.num_streams) |s| mix.alpha[s] += dyn[s];
-                                for (0..hc.num_streams) |s| mix.beta[s] += dyn[hc.num_streams + s];
-                                for (0..hc.num_streams) |i| {
-                                    for (0..hc.num_streams) |j| {
-                                        mix.h_res[i][j] += dyn[2 * hc.num_streams + i * hc.num_streams + j];
-                                    }
-                                }
-                            } else if (td_d.cols == self.hidden and td_u.rows == hc.num_streams) {
+                            if (td_d.cols == self.hidden and td_u.rows == hc.num_streams) {
                                 const s0 = self.session.streams[0..self.hidden];
                                 var norm_sq: f32 = 0.0;
                                 for (s0) |v| norm_sq += v * v;
@@ -832,8 +913,10 @@ pub const LoadedModel = struct {
         for (0..self.hidden) |j| {
             var acc: f32 = 0.0;
             inline for (0..hc.num_streams) |s| acc += mix.alpha[s] * self.session.streams[s * self.hidden + j];
-            out_in[j] = acc;
+            self.scratch_a[j] = acc;
         }
+        const ln_w = if (norm_w != null and norm_w.?.len == self.hidden) norm_w else null;
+        rmsNorm(self.scratch_a, ln_w, out_normed);
         return mix;
     }
 
@@ -855,9 +938,7 @@ pub const LoadedModel = struct {
             }
 
             // 1. Sequence mixer: exact Qwen4 GDN (`linear_attn.*`) OR QSA (`self_attn.*`)
-            const mix_seq = self.applyHcPreMix(li.attn_hc_down, li.attn_hc_up, li.attn_hc_inject, self.scratch_a);
-            const ln_w = if (li.input_ln) |idx| self.tensorF16(idx) else null;
-            rmsNorm(self.scratch_a, ln_w, self.scratch_b);
+            const mix_seq = self.applyHcPreMix(li.input_ln, li.attn_hc_down, li.attn_hc_up, li.attn_hc_inject, self.scratch_b);
 
             if (li.gdn_qkv) |qkv_idx| {
                 // Exact real Qwen4-35B-A3B Gated DeltaNet (`linear_attention`) path:
@@ -980,6 +1061,7 @@ pub const LoadedModel = struct {
                     if (li.v_proj) |vidx| try matvecQpkScratch(&self.pack, vidx, self.scratch_b, self.moe_aq, self.moe_sa, v_slice) else @memcpy(v_slice, self.scratch_b[0..@min(kv_dim, self.hidden)]);
 
                     const attn_out = self.scratch_attn_out[0..q_dim];
+                    var eff_q_dim: usize = q_dim;
                     if (self.gdn_states[l]) |*gs| {
                         if (q_dim == self.hidden and kv_dim == self.hidden) {
                             if (self.conv_states[l]) |*cs| {
@@ -1007,54 +1089,62 @@ pub const LoadedModel = struct {
                             var beta: [64]f32 = @splat(0.25);
                             gdn.stepHeads(gs, q_slice, k_slice, v_slice, alpha[0..gs.n_heads], beta[0..gs.n_heads], attn_out);
                         }
-                    } else if (self.kv4_caches[l]) |*kvq| {
-                        const n_qh = @max(1, q_dim / kvq.head_dim);
+                    } else if (self.kv4_caches[l] != null or self.kv_caches[l] != null) {
+                        // Exact Qwen4 QSA Gated Attention: when `q_proj.rows == 2 * o_proj.cols` (e.g. 8192 vs 4096),
+                        // q_proj outputs interleaved per-head `[q_head, gate_head]`.
+                        const o_cols: usize = if (li.o_proj) |oi| self.pack.tensors[oi].cols else q_dim;
+                        const gated_q = (q_dim == 2 * o_cols);
+                        eff_q_dim = if (gated_q) o_cols else q_dim;
+                        const hd: usize = if (self.kv4_caches[l]) |kvq| kvq.head_dim else self.kv_caches[l].?.head_dim;
+                        const n_kv: usize = if (self.kv4_caches[l]) |kvq| kvq.n_kv_heads else self.kv_caches[l].?.n_kv_heads;
+                        const n_qh = @max(1, eff_q_dim / hd);
+
+                        if (gated_q) {
+                            for (0..n_qh) |qh| {
+                                const src_q = q_slice[qh * 2 * hd ..][0..hd];
+                                const src_g = q_slice[qh * 2 * hd + hd ..][0..hd];
+                                @memcpy(self.qsa_gate_buf[qh * hd ..][0..hd], src_g);
+                                if (qh > 0) @memcpy(q_slice[qh * hd ..][0..hd], src_q);
+                            }
+                        }
+
                         const qn_w = if (li.q_norm) |qi| self.tensorF16(qi) else null;
                         const kn_w = if (li.k_norm) |ki| self.tensorF16(ki) else null;
-                        const rope_dim: usize = if (kvq.head_dim >= 256) kvq.head_dim / 4 else kvq.head_dim;
+                        const rope_dim: usize = if (hd >= 256) hd / 4 else hd;
                         for (0..n_qh) |qh| {
-                            const h_slice = q_slice[qh * kvq.head_dim ..][0..kvq.head_dim];
+                            const h_slice = q_slice[qh * hd ..][0..hd];
                             if (qn_w) |w| {
-                                if (w.len == kvq.head_dim) rmsNorm(h_slice, w, h_slice);
+                                if (w.len == hd) rmsNormGemma(h_slice, w, h_slice);
                             }
                             attn.applyRope(h_slice[0..rope_dim], self.pos, 10_000_000.0);
                         }
-                        for (0..kvq.n_kv_heads) |kvh| {
-                            const h_slice = k_slice[kvh * kvq.head_dim ..][0..kvq.head_dim];
+                        for (0..n_kv) |kvh| {
+                            const h_slice = k_slice[kvh * hd ..][0..hd];
                             if (kn_w) |w| {
-                                if (w.len == kvq.head_dim) rmsNorm(h_slice, w, h_slice);
+                                if (w.len == hd) rmsNormGemma(h_slice, w, h_slice);
                             }
                             attn.applyRope(h_slice[0..rope_dim], self.pos, 10_000_000.0);
                         }
-                        if (self.pos < kvq.max_seq) kvq.append(self.pos, k_slice, v_slice);
-                        kvq.causalGqa(q_slice, n_qh, self.qsa_indexer_budget, self.attn_scores, attn_out);
-                    } else if (self.kv_caches[l]) |*kv| {
-                        const n_qh = @max(1, q_dim / kv.head_dim);
-                        const qn_w = if (li.q_norm) |qi| self.tensorF16(qi) else null;
-                        const kn_w = if (li.k_norm) |ki| self.tensorF16(ki) else null;
-                        // Qwen4 partial_rotary_factor = 0.25 on head_dim=256 (first 64 dims rotated)
-                        const rope_dim: usize = if (kv.head_dim >= 256) kv.head_dim / 4 else kv.head_dim;
-                        for (0..n_qh) |qh| {
-                            const h_slice = q_slice[qh * kv.head_dim ..][0..kv.head_dim];
-                            if (qn_w) |w| {
-                                if (w.len == kv.head_dim) rmsNorm(h_slice, w, h_slice);
-                            }
-                            attn.applyRope(h_slice[0..rope_dim], self.pos, 10_000_000.0);
+
+                        const eff_out = attn_out[0..eff_q_dim];
+                        if (self.kv4_caches[l]) |*kvq| {
+                            if (self.pos < kvq.max_seq) kvq.append(self.pos, k_slice, v_slice);
+                            kvq.causalGqa(q_slice[0..eff_q_dim], n_qh, self.qsa_indexer_budget, self.attn_scores, eff_out);
+                        } else if (self.kv_caches[l]) |*kv| {
+                            if (self.pos < kv.max_seq) kv.append(self.pos, k_slice, v_slice);
+                            causalGqaF16(kv, q_slice[0..eff_q_dim], n_qh, self.attn_scores, eff_out);
                         }
-                        for (0..kv.n_kv_heads) |kvh| {
-                            const h_slice = k_slice[kvh * kv.head_dim ..][0..kv.head_dim];
-                            if (kn_w) |w| {
-                                if (w.len == kv.head_dim) rmsNorm(h_slice, w, h_slice);
+                        if (gated_q) {
+                            for (0..eff_q_dim) |j| {
+                                const g = self.qsa_gate_buf[j];
+                                eff_out[j] *= 1.0 / (1.0 + @exp(-g));
                             }
-                            attn.applyRope(h_slice[0..rope_dim], self.pos, 10_000_000.0);
                         }
-                        if (self.pos < kv.max_seq) kv.append(self.pos, k_slice, v_slice);
-                        causalGqaF16(kv, q_slice, n_qh, self.attn_scores, attn_out);
                     }
                     if (li.o_proj) |oidx| {
                         const otd = self.pack.tensors[oidx];
-                        if (otd.rows == self.hidden and otd.cols == q_dim) {
-                            try matvecQpkScratch(&self.pack, oidx, attn_out, self.moe_aq, self.moe_sa, self.scratch_b);
+                        if (otd.rows == self.hidden and otd.cols == eff_q_dim) {
+                            try matvecQpkScratch(&self.pack, oidx, attn_out[0..eff_q_dim], self.moe_aq, self.moe_sa, self.scratch_b);
                             hc.postMix(self.session.streams, self.scratch_b, &mix_seq);
                         }
                     }
@@ -1069,9 +1159,7 @@ pub const LoadedModel = struct {
 
             // 2. Top-8 Softmax MoE (zero-alloc, persistent 8-core SpinBarrier dispatch) + Shared Expert
             if (li.moe_gate) |gidx| {
-                const mix_moe = self.applyHcPreMix(li.mlp_hc_down, li.mlp_hc_up, li.mlp_hc_inject, self.scratch_a);
-                const pln_w = if (li.post_ln) |idx| self.tensorF16(idx) else null;
-                rmsNorm(self.scratch_a, pln_w, self.scratch_b);
+                const mix_moe = self.applyHcPreMix(li.post_ln, li.mlp_hc_down, li.mlp_hc_up, li.mlp_hc_inject, self.scratch_b);
 
                 const n_exp: usize = @min(@as(usize, self.pack.tensors[gidx].rows), 256);
                 var r_logits: [256]f32 = undefined;
@@ -1232,9 +1320,7 @@ pub const LoadedModel = struct {
             }
         }
 
-        hc.collapseStreams(self.session.streams, self.scratch_a);
-        const norm_w = if (self.norm_idx) |idx| self.tensorF16(idx) else null;
-        rmsNorm(self.scratch_a, norm_w, self.scratch_b);
+        _ = self.applyHcPreMix(self.norm_idx, self.final_hc_down, self.final_hc_up, null, self.scratch_b);
 
         if (self.gpu_lm) |*glm| {
             try glm.run(self.scratch_b, self.logits);

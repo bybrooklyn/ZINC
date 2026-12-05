@@ -18,14 +18,70 @@ pub const ServerConfig = struct {
 
 pub const ParsedToolCall = struct {
     name: []const u8,
-    arguments: []const u8,
+    arguments: []u8,
+    owned_args: bool = false,
+
+    pub fn deinit(self: *const ParsedToolCall, alloc: std.mem.Allocator) void {
+        if (self.owned_args) alloc.free(self.arguments);
+    }
 };
 
-/// Parse Qwen4 <tool_call> JSON body: {"name":"...", "arguments":{...}}
+/// Parse Qwen4 <tool_call> body in EITHER:
+///   1) Real Qwen4 XML format: <function=name>\n<parameter=k>v</parameter>\n</function>
+///   2) JSON format: {"name":"...", "arguments":{...}}
+pub fn parseToolCallAlloc(alloc: std.mem.Allocator, raw: []const u8) !ParsedToolCall {
+    if (std.mem.indexOf(u8, raw, "<function=")) |fpos| {
+        const after_f = raw[fpos + "<function=".len ..];
+        const gt = std.mem.indexOfScalar(u8, after_f, '>') orelse return .{ .name = "unknown_tool", .arguments = @constCast("{}") };
+        const fn_name = std.mem.trim(u8, after_f[0..gt], " \t\r\n");
+        var args_buf: std.ArrayList(u8) = .empty;
+        errdefer args_buf.deinit(alloc);
+        try args_buf.append(alloc, '{');
+
+        var rest = after_f[gt + 1 ..];
+        var first = true;
+        while (std.mem.indexOf(u8, rest, "<parameter=")) |ppos| {
+            const after_p = rest[ppos + "<parameter=".len ..];
+            const pgt = std.mem.indexOfScalar(u8, after_p, '>') orelse break;
+            const pname = std.mem.trim(u8, after_p[0..pgt], " \t\r\n");
+            const val_start = after_p[pgt + 1 ..];
+            const pend = std.mem.indexOf(u8, val_start, "</parameter>") orelse break;
+            const pval = std.mem.trim(u8, val_start[0..pend], "\r\n");
+
+            if (!first) try args_buf.append(alloc, ',');
+            first = false;
+            try args_buf.append(alloc, '"');
+            try appendJsonEscaped(alloc, &args_buf, pname);
+            try args_buf.appendSlice(alloc, "\":");
+            if (isValidJsonValue(alloc, pval)) {
+                try args_buf.appendSlice(alloc, pval);
+            } else {
+                try args_buf.append(alloc, '"');
+                try appendJsonEscaped(alloc, &args_buf, pval);
+                try args_buf.append(alloc, '"');
+            }
+            rest = val_start[pend + "</parameter>".len ..];
+        }
+        try args_buf.append(alloc, '}');
+        return .{ .name = fn_name, .arguments = try args_buf.toOwnedSlice(alloc), .owned_args = true };
+    }
+    const name = extractJsonString(raw, "\"name\"") orelse "unknown_tool";
+    const args = extractJsonFieldRaw(raw, "\"arguments\"") orelse "{}";
+    return .{ .name = name, .arguments = @constCast(args), .owned_args = false };
+}
+
+fn isValidJsonValue(alloc: std.mem.Allocator, raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
+    defer parsed.deinit();
+    return true;
+}
+
+/// Backwards-compatible non-allocating helper for JSON-only callers.
 pub fn parseToolCallJson(raw: []const u8) ParsedToolCall {
     const name = extractJsonString(raw, "\"name\"") orelse "unknown_tool";
     const args = extractJsonFieldRaw(raw, "\"arguments\"") orelse "{}";
-    return .{ .name = name, .arguments = args };
+    return .{ .name = name, .arguments = @constCast(args), .owned_args = false };
 }
 
 fn extractJsonString(json: []const u8, key: []const u8) ?[]const u8 {
@@ -188,7 +244,8 @@ pub fn formatOpenAiResponse(alloc: std.mem.Allocator, raw_model_output: []const 
         try out.appendSlice(alloc, ",\"tool_calls\":[");
         for (ctx.tools.items, 0..) |raw_tc, idx| {
             if (idx > 0) try out.append(alloc, ',');
-            const tc = parseToolCallJson(raw_tc);
+            const tc = try parseToolCallAlloc(alloc, raw_tc);
+            defer tc.deinit(alloc);
             var id_buf: [24]u8 = undefined;
             const call_id = std.fmt.bufPrint(&id_buf, "call_q4z_{d}", .{idx}) catch "call_q4z";
             try out.appendSlice(alloc, "{\"id\":\"");
@@ -307,7 +364,8 @@ pub fn formatOpenAiSse(alloc: std.mem.Allocator, raw_model_output: []const u8) !
                     try self.out.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
                 },
                 .tool_call => {
-                    const tc = parseToolCallJson(ev.data);
+                    const tc = try parseToolCallAlloc(self.alloc, ev.data);
+                    defer tc.deinit(self.alloc);
                     var buf: [64]u8 = undefined;
                     const head = std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_q4z_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ self.tool_idx, self.tool_idx }) catch return;
                     self.tool_idx += 1;
@@ -373,7 +431,8 @@ pub fn formatAnthropicSse(alloc: std.mem.Allocator, raw_model_output: []const u8
                 },
                 .tool_call => {
                     self.saw_tool = true;
-                    const tc = parseToolCallJson(ev.data);
+                    const tc = try parseToolCallAlloc(self.alloc, ev.data);
+                    defer tc.deinit(self.alloc);
                     try self.out.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
                     try self.out.appendSlice(self.alloc, idx_s);
                     try self.out.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_q4z_");
@@ -559,7 +618,8 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Loaded
                     writeAll(self.fd, buf.items);
                 },
                 .tool_call => {
-                    const tc = parseToolCallJson(ev.data);
+                    const tc = try parseToolCallAlloc(self.alloc, ev.data);
+                    defer tc.deinit(self.alloc);
                     var hbuf: [128]u8 = undefined;
                     const head = std.fmt.bufPrint(&hbuf, "data: {{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_q4z_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ self.tool_idx, self.tool_idx }) catch return;
                     self.tool_idx += 1;
@@ -641,7 +701,8 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Loa
                 },
                 .tool_call => {
                     self.saw_tool = true;
-                    const tc = parseToolCallJson(ev.data);
+                    const tc = try parseToolCallAlloc(self.alloc, ev.data);
+                    defer tc.deinit(self.alloc);
                     const safe_args = if (isValidJsonObject(self.alloc, tc.arguments)) tc.arguments else "{}";
                     try buf.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
                     try buf.appendSlice(self.alloc, is);

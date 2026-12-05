@@ -178,6 +178,137 @@ pub const PackStats = struct {
     output_bytes: usize = 0,
 };
 
+/// Stream-pack a single mmap'd .safetensors shard directly into `sw` (< 256 MB peak RAM even on 50 GB shards).
+pub fn packSingleShard(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    sw: *qpk.StreamWriter,
+    sp: []const u8,
+    profile: PackProfile,
+    stats: *PackStats,
+    delete_shard: bool,
+) !void {
+    const f = try std.Io.Dir.cwd().openFile(io, sp, .{});
+    defer f.close(io);
+    const st = try f.stat(io);
+    if (st.size < 8) return error.InvalidSafetensors;
+    const file_len: usize = @intCast(st.size);
+
+    const raw = try std.posix.mmap(null, file_len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+    defer std.posix.munmap(raw);
+
+    const hdr_len = std.mem.readInt(u64, raw[0..8], .little);
+    if (8 + hdr_len > raw.len) return error.InvalidSafetensors;
+    var idx = try safetensors.parseHeader(alloc, raw[8 .. 8 + @as(usize, @intCast(hdr_len))], raw.len);
+    defer idx.deinit();
+
+    const elem_bytes_fn = struct {
+        fn sz(dt: safetensors.Dtype) usize {
+            return switch (dt) {
+                .bf16, .f16 => 2,
+                .f32 => 4,
+                else => 2,
+            };
+        }
+    }.sz;
+
+    for (idx.entries) |e| {
+        // Skip unused 27-layer multimodal vision encoder (`model.visual.*`)
+        if (isVisionTensor(e.name)) continue;
+
+        const payload_start: usize = @intCast(idx.payload_offset + e.data_start);
+        const payload_end: usize = @intCast(idx.payload_offset + e.data_end);
+        const n = e.numElements();
+        const esz = elem_bytes_fn(e.dtype);
+
+        // Real Qwen4-35B-A3B fused 3D MoE expert tensors (decoded 1 expert at a time = 4 MB scratch!):
+        if (e.shape.len == 3 and std.mem.endsWith(u8, e.name, "mlp.experts.gate_up_proj")) {
+            const layer_idx = parseLayerIndex(e.name) orelse 0;
+            const n_exp = e.shape[0];
+            const two_inter = e.shape[1];
+            const inter = two_inter / 2;
+            const hidden = e.shape[2];
+            const half_elems = try std.math.mul(usize, inter, hidden);
+            const half_bytes = try std.math.mul(usize, half_elems, esz);
+            const exp_bytes = try std.math.mul(usize, half_bytes, 2);
+            var nb: [64]u8 = undefined;
+
+            for (0..n_exp) |ei| {
+                const cls: TensorClass = if (ei >= profile.bp2_expert_cutoff) .expert_bp2 else .expert_bp3;
+                const e_off = payload_start + ei * exp_bytes;
+
+                const g_f32 = try decodeToF32(alloc, raw[e_off .. e_off + half_bytes], e.dtype, half_elems);
+                defer alloc.free(g_f32);
+                const g_packed = try packTensorBytes(alloc, g_f32, inter, hidden, cls);
+                defer alloc.free(g_packed.bytes);
+                const g_name = std.fmt.bufPrint(&nb, "L{d}.e{d}.gate", .{ layer_idx, ei }) catch continue;
+                try sw.append(g_name, g_packed.layout, g_packed.bits, g_packed.scale, g_packed.group, @intCast(inter), @intCast(hidden), g_packed.bytes);
+
+                const u_f32 = try decodeToF32(alloc, raw[e_off + half_bytes .. e_off + exp_bytes], e.dtype, half_elems);
+                defer alloc.free(u_f32);
+                const u_packed = try packTensorBytes(alloc, u_f32, inter, hidden, cls);
+                defer alloc.free(u_packed.bytes);
+                const u_name = std.fmt.bufPrint(&nb, "L{d}.e{d}.up", .{ layer_idx, ei }) catch continue;
+                try sw.append(u_name, u_packed.layout, u_packed.bits, u_packed.scale, u_packed.group, @intCast(inter), @intCast(hidden), u_packed.bytes);
+
+                stats.tensors_packed += 2;
+                if (cls == .expert_bp2) stats.bp2_tensors += 2 else stats.bp3_tensors += 2;
+            }
+            continue;
+        }
+
+        if (e.shape.len == 3 and std.mem.endsWith(u8, e.name, "mlp.experts.down_proj")) {
+            const layer_idx = parseLayerIndex(e.name) orelse 0;
+            const n_exp = e.shape[0];
+            const hidden = e.shape[1];
+            const inter = e.shape[2];
+            const exp_elems = try std.math.mul(usize, hidden, inter);
+            const exp_bytes = try std.math.mul(usize, exp_elems, esz);
+            var nb: [64]u8 = undefined;
+
+            for (0..n_exp) |ei| {
+                const e_off = payload_start + ei * exp_bytes;
+                const d_f32 = try decodeToF32(alloc, raw[e_off .. e_off + exp_bytes], e.dtype, exp_elems);
+                defer alloc.free(d_f32);
+                const d_packed = try packTensorBytes(alloc, d_f32, hidden, inter, .expert_q4);
+                defer alloc.free(d_packed.bytes);
+                const d_name = std.fmt.bufPrint(&nb, "L{d}.e{d}.down", .{ layer_idx, ei }) catch continue;
+                try sw.append(d_name, d_packed.layout, d_packed.bits, d_packed.scale, d_packed.group, @intCast(hidden), @intCast(inter), d_packed.bytes);
+                stats.tensors_packed += 1;
+                stats.q4_tensors += 1;
+            }
+            continue;
+        }
+
+        const rows: usize = if (e.shape.len >= 2) e.shape[0] else 1;
+        const cols: usize = if (e.shape.len >= 2) n / rows else n;
+        _ = std.math.mul(usize, rows, cols) catch return error.InvalidSafetensors;
+
+        const wf = try decodeToF32(alloc, raw[payload_start..payload_end], e.dtype, n);
+        defer alloc.free(wf);
+
+        const cls = if (e.shape.len >= 2 and cols >= 128) classifyTensor(e.name, profile) else .high_prec_fp16;
+        const packed_t = try packTensorBytes(alloc, wf, rows, cols, cls);
+        defer alloc.free(packed_t.bytes);
+
+        const short_name = if (e.name.len >= qpk.name_max) e.name[e.name.len - (qpk.name_max - 1) ..] else e.name;
+        try sw.append(short_name, packed_t.layout, packed_t.bits, packed_t.scale, packed_t.group, @intCast(rows), @intCast(cols), packed_t.bytes);
+
+        stats.tensors_packed += 1;
+        switch (cls) {
+            .expert_bp2 => stats.bp2_tensors += 1,
+            .expert_bp3 => stats.bp3_tensors += 1,
+            .expert_q4 => stats.q4_tensors += 1,
+            .ple_i8 => stats.ple_tensors += 1,
+            .high_prec_fp16 => stats.fp16_tensors += 1,
+        }
+    }
+    stats.shards_processed += 1;
+    if (delete_shard) {
+        std.Io.Dir.cwd().deleteFile(io, sp) catch {};
+    }
+}
+
 /// Stream-pack a sequence of .safetensors shards into a single Blake3-verified .qpk file.
 /// When `delete_shards` is true, each raw shard is deleted immediately after packing to save SSD space.
 pub fn packShards(
@@ -189,159 +320,11 @@ pub fn packShards(
     delete_shards: bool,
 ) !PackStats {
     var stats = PackStats{};
-    var write_tensors: std.ArrayList(qpk.WriteTensor) = .empty;
-    var owned_names: std.ArrayList([]u8) = .empty;
-    var owned_blobs: std.ArrayList([]u8) = .empty;
-    defer {
-        for (owned_names.items) |n| alloc.free(n);
-        owned_names.deinit(alloc);
-        for (owned_blobs.items) |b| alloc.free(b);
-        owned_blobs.deinit(alloc);
-        write_tensors.deinit(alloc);
-    }
+    var sw = try qpk.StreamWriter.init(alloc, out_qpk_path);
+    defer sw.deinit();
 
     for (shard_paths) |sp| {
-        const raw = try std.Io.Dir.cwd().readFileAlloc(io, sp, alloc, .limited(4 * 1024 * 1024 * 1024));
-        defer alloc.free(raw);
-        if (raw.len < 8) return error.InvalidSafetensors;
-
-        const hdr_len = std.mem.readInt(u64, raw[0..8], .little);
-        if (8 + hdr_len > raw.len) return error.InvalidSafetensors;
-        var idx = try safetensors.parseHeader(alloc, raw[8 .. 8 + @as(usize, @intCast(hdr_len))], raw.len);
-        defer idx.deinit();
-
-        for (idx.entries) |e| {
-            // Skip unused 27-layer multimodal vision encoder (`model.visual.*`)
-            if (isVisionTensor(e.name)) continue;
-
-            const payload_start: usize = @intCast(idx.payload_offset + e.data_start);
-            const payload_end: usize = @intCast(idx.payload_offset + e.data_end);
-            const n = e.numElements();
-
-            // Real Qwen4-35B-A3B fused 3D MoE expert tensors:
-            //   mlp.experts.gate_up_proj: [E, 2*inter, hidden] -> per-expert BP2/BP3 gate + up
-            //   mlp.experts.down_proj:    [E, hidden, inter]   -> per-expert Q4 down
-            if (e.shape.len == 3 and std.mem.endsWith(u8, e.name, "mlp.experts.gate_up_proj")) {
-                const layer_idx = parseLayerIndex(e.name) orelse 0;
-                const n_exp = e.shape[0];
-                const two_inter = e.shape[1];
-                const inter = two_inter / 2;
-                const hidden = e.shape[2];
-                const wf = try decodeToF32(alloc, raw[payload_start..payload_end], e.dtype, n);
-                defer alloc.free(wf);
-                const exp_stride = try std.math.mul(usize, two_inter, hidden);
-                const half_stride = try std.math.mul(usize, inter, hidden);
-
-                for (0..n_exp) |ei| {
-                    const cls: TensorClass = if (ei >= profile.bp2_expert_cutoff) .expert_bp2 else .expert_bp3;
-                    const g_slice = wf[ei * exp_stride ..][0..half_stride];
-                    const u_slice = wf[ei * exp_stride + half_stride ..][0..half_stride];
-
-                    const g_packed = try packTensorBytes(alloc, g_slice, inter, hidden, cls);
-                    try owned_blobs.append(alloc, g_packed.bytes);
-                    const g_name = try std.fmt.allocPrint(alloc, "L{d}.e{d}.gate", .{ layer_idx, ei });
-                    try owned_names.append(alloc, g_name);
-                    try write_tensors.append(alloc, .{
-                        .name = g_name,
-                        .layout = g_packed.layout,
-                        .bits = g_packed.bits,
-                        .scale_dtype = g_packed.scale,
-                        .group_size = g_packed.group,
-                        .rows = @intCast(inter),
-                        .cols = @intCast(hidden),
-                        .data = g_packed.bytes,
-                    });
-
-                    const u_packed = try packTensorBytes(alloc, u_slice, inter, hidden, cls);
-                    try owned_blobs.append(alloc, u_packed.bytes);
-                    const u_name = try std.fmt.allocPrint(alloc, "L{d}.e{d}.up", .{ layer_idx, ei });
-                    try owned_names.append(alloc, u_name);
-                    try write_tensors.append(alloc, .{
-                        .name = u_name,
-                        .layout = u_packed.layout,
-                        .bits = u_packed.bits,
-                        .scale_dtype = u_packed.scale,
-                        .group_size = u_packed.group,
-                        .rows = @intCast(inter),
-                        .cols = @intCast(hidden),
-                        .data = u_packed.bytes,
-                    });
-
-                    stats.tensors_packed += 2;
-                    if (cls == .expert_bp2) stats.bp2_tensors += 2 else stats.bp3_tensors += 2;
-                }
-                continue;
-            }
-
-            if (e.shape.len == 3 and std.mem.endsWith(u8, e.name, "mlp.experts.down_proj")) {
-                const layer_idx = parseLayerIndex(e.name) orelse 0;
-                const n_exp = e.shape[0];
-                const hidden = e.shape[1];
-                const inter = e.shape[2];
-                const wf = try decodeToF32(alloc, raw[payload_start..payload_end], e.dtype, n);
-                defer alloc.free(wf);
-                const exp_stride = try std.math.mul(usize, hidden, inter);
-
-                for (0..n_exp) |ei| {
-                    const d_slice = wf[ei * exp_stride ..][0..exp_stride];
-                    const d_packed = try packTensorBytes(alloc, d_slice, hidden, inter, .expert_q4);
-                    try owned_blobs.append(alloc, d_packed.bytes);
-                    const d_name = try std.fmt.allocPrint(alloc, "L{d}.e{d}.down", .{ layer_idx, ei });
-                    try owned_names.append(alloc, d_name);
-                    try write_tensors.append(alloc, .{
-                        .name = d_name,
-                        .layout = d_packed.layout,
-                        .bits = d_packed.bits,
-                        .scale_dtype = d_packed.scale,
-                        .group_size = d_packed.group,
-                        .rows = @intCast(hidden),
-                        .cols = @intCast(inter),
-                        .data = d_packed.bytes,
-                    });
-                    stats.tensors_packed += 1;
-                    stats.q4_tensors += 1;
-                }
-                continue;
-            }
-
-            const rows: usize = if (e.shape.len >= 2) e.shape[0] else 1;
-            const cols: usize = if (e.shape.len >= 2) n / rows else n;
-            _ = std.math.mul(usize, rows, cols) catch return error.InvalidSafetensors;
-
-            const wf = try decodeToF32(alloc, raw[payload_start..payload_end], e.dtype, n);
-            defer alloc.free(wf);
-
-            const cls = if (e.shape.len >= 2 and cols >= 128) classifyTensor(e.name, profile) else .high_prec_fp16;
-            const packed_t = try packTensorBytes(alloc, wf, rows, cols, cls);
-            try owned_blobs.append(alloc, packed_t.bytes);
-
-            const short_name = if (e.name.len >= qpk.name_max) e.name[e.name.len - (qpk.name_max - 1) ..] else e.name;
-            const name_dup = try alloc.dupe(u8, short_name);
-            try owned_names.append(alloc, name_dup);
-
-            try write_tensors.append(alloc, .{
-                .name = name_dup,
-                .layout = packed_t.layout,
-                .bits = packed_t.bits,
-                .scale_dtype = packed_t.scale,
-                .group_size = packed_t.group,
-                .rows = @intCast(rows),
-                .cols = @intCast(cols),
-                .data = packed_t.bytes,
-            });
-            stats.tensors_packed += 1;
-            switch (cls) {
-                .expert_bp2 => stats.bp2_tensors += 1,
-                .expert_bp3 => stats.bp3_tensors += 1,
-                .expert_q4 => stats.q4_tensors += 1,
-                .ple_i8 => stats.ple_tensors += 1,
-                .high_prec_fp16 => stats.fp16_tensors += 1,
-            }
-        }
-        stats.shards_processed += 1;
-        if (delete_shards) {
-            std.Io.Dir.cwd().deleteFile(io, sp) catch {};
-        }
+        try packSingleShard(io, alloc, &sw, sp, profile, &stats, delete_shards);
     }
 
     var model_hash: [32]u8 = @splat(0x4B);
@@ -349,10 +332,7 @@ pub fn packShards(
     model_hash[0] = @intCast(profile.bp2_expert_cutoff & 0xFF);
     corpus_hash[0] = @intCast(stats.shards_processed & 0xFF);
 
-    const blob = try qpk.writeMem(alloc, model_hash, corpus_hash, 0x9042_0001, write_tensors.items);
-    defer alloc.free(blob);
-    stats.output_bytes = blob.len;
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_qpk_path, .data = blob });
+    stats.output_bytes = @intCast(try sw.finish(model_hash, corpus_hash, 0x9042_0001));
     return stats;
 }
 
