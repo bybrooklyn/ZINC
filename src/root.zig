@@ -7,6 +7,7 @@ pub const bp2 = @import("quant/bp2.zig");
 pub const bp3 = @import("quant/bp3.zig");
 pub const q4 = @import("quant/q4.zig");
 pub const barrier = @import("cpu/barrier.zig");
+pub const cpu_pool = @import("cpu/pool.zig");
 pub const gpu = @import("gpu/hal.zig");
 pub const gpu_pool = @import("gpu/pool.zig");
 pub const gpu_kernels = @import("gpu/kernels.zig");

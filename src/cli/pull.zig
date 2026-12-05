@@ -1,4 +1,6 @@
 const std = @import("std");
+const packer = @import("../pack/packer.zig");
+const preflight = @import("../preflight.zig");
 
 pub const default_repo = "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED";
 
@@ -80,16 +82,31 @@ pub fn executePull(io: std.Io, alloc: std.mem.Allocator, repo: []const u8, out_d
         alloc.free(shards);
     }
 
-    try out.print("q4z pull: {d} safetensors shards verified (safe filenames). Downloading...\n", .{shards.len});
+    try out.print("q4z pull: {d} safetensors shards verified (safe filenames). Downloading & packing...\n", .{shards.len});
     try out.flush();
+    var shard_paths = try alloc.alloc([]const u8, shards.len);
+    defer {
+        for (shard_paths) |p| alloc.free(p);
+        alloc.free(shard_paths);
+    }
     for (shards, 0..) |sh, i| {
-        const sh_cmd = try std.fmt.allocPrintSentinel(alloc, "curl -fL --progress-bar 'https://huggingface.co/{s}/resolve/main/{s}' -o '{s}/{s}'", .{ repo, sh, raw_dir, sh }, 0);
+        const local_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ raw_dir, sh });
+        shard_paths[i] = local_path;
+        const sh_cmd = try std.fmt.allocPrintSentinel(alloc, "curl -fL --progress-bar 'https://huggingface.co/{s}/resolve/main/{s}' -o '{s}'", .{ repo, sh, local_path }, 0);
         defer alloc.free(sh_cmd);
         try out.print("  [{d}/{d}] {s}\n", .{ i + 1, shards.len, sh });
         try out.flush();
         if (system(sh_cmd.ptr) != 0) return error.DownloadFailed;
     }
-    try out.print("q4z pull: all shards downloaded to {s}. Pack with:\n  q4z pack {s}/qwen4.qpk {s}/*.safetensors --delete-shards\n", .{ raw_dir, out_dir, raw_dir });
+
+    const out_qpk = try std.fmt.allocPrint(alloc, "{s}/qwen4.qpk", .{out_dir});
+    defer alloc.free(out_qpk);
+    const ram_gib = preflight.probeTotalRamGib(io);
+    const prof = packer.planBudget(ram_gib);
+    try out.print("q4z pull: packing {d} shards ({s}, {d:.1} GiB RAM) -> {s} (deleting raw shards)...\n", .{ shards.len, prof.label, ram_gib, out_qpk });
+    try out.flush();
+    const st = try packer.packShards(io, alloc, shard_paths, out_qpk, prof, true);
+    try out.print("q4z pull: ready! {d} tensors ({d} bytes) -> {s}\n", .{ st.tensors_packed, st.output_bytes, out_qpk });
     try out.flush();
 }
 

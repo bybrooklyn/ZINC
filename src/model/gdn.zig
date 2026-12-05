@@ -1,5 +1,40 @@
 const std = @import("std");
 
+/// Causal depthwise 1D convolution state (kernel_size = 4, used in Qwen4 GDN layers).
+/// Stores the last 3 inputs per channel; snapshot-cloneable for unified KV+GDN prefix caching.
+pub const Conv1dState = struct {
+    channels: usize,
+    buf: []f32, // [3 * channels] oldest..newest
+    allocator: std.mem.Allocator,
+
+    pub fn init(alloc: std.mem.Allocator, channels: usize) !Conv1dState {
+        const b = try alloc.alloc(f32, 3 * channels);
+        @memset(b, 0.0);
+        return .{ .channels = channels, .buf = b, .allocator = alloc };
+    }
+
+    pub fn deinit(self: *Conv1dState) void {
+        self.allocator.free(self.buf);
+    }
+
+    /// Apply depthwise causal conv1d (w: [channels * 4], optional bias: [channels]) + SiLU.
+    pub fn stepSilu(self: *Conv1dState, x: []const f32, w: []const f32, bias: ?[]const f32, out: []f32) void {
+        const C = self.channels;
+        for (0..C) |c| {
+            const h0 = self.buf[0 * C + c];
+            const h1 = self.buf[1 * C + c];
+            const h2 = self.buf[2 * C + c];
+            const xc = x[c];
+            var acc = h0 * w[c * 4 + 0] + h1 * w[c * 4 + 1] + h2 * w[c * 4 + 2] + xc * w[c * 4 + 3];
+            if (bias) |b| acc += b[c];
+            out[c] = silu(acc);
+            self.buf[0 * C + c] = h1;
+            self.buf[1 * C + c] = h2;
+            self.buf[2 * C + c] = xc;
+        }
+    }
+};
+
 /// Exact Gated DeltaNet recurrent state (never quantized, per D9).
 /// Layout: state[h * head_dim * head_dim + i * head_dim + j] = S_h[i, j].
 pub const GdnState = struct {

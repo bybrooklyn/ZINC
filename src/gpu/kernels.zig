@@ -8,12 +8,16 @@ extern "c" fn quarry_f16_to_f32(h: u16) f32;
 const ptx_sm61_pascal: [:0]const u8 = @embedFile("ptx/sm61_pascal.ptx");
 const ptx_sm75_turing: [:0]const u8 = @embedFile("ptx/sm75_turing.ptx");
 const ptx_sm80_ampere: [:0]const u8 = @embedFile("ptx/sm80_ampere.ptx");
+const ptx_sm89_ada: [:0]const u8 = @embedFile("ptx/sm89_ada.ptx");
+const ptx_sm90_hopper: [:0]const u8 = @embedFile("ptx/sm90_hopper.ptx");
 
 pub fn ptxForGen(gen: pool.NvidiaGen) [:0]const u8 {
     return switch (gen) {
         .pascal_sm61, .volta_sm70, .legacy => ptx_sm61_pascal,
         .turing_sm75 => ptx_sm75_turing,
-        .ampere_sm80, .ada_sm89, .hopper_sm90, .blackwell_sm120 => ptx_sm80_ampere,
+        .ampere_sm80 => ptx_sm80_ampere,
+        .ada_sm89 => ptx_sm89_ada,
+        .hopper_sm90, .blackwell_sm120 => ptx_sm90_hopper,
     };
 }
 

@@ -7,6 +7,8 @@ const bp2 = @import("../quant/bp2.zig");
 const bp3 = @import("../quant/bp3.zig");
 const q4 = @import("../quant/q4.zig");
 const qpk = @import("../pack/qpk.zig");
+const barrier = @import("../cpu/barrier.zig");
+const cpu_pool = @import("../cpu/pool.zig");
 const gpu_hal = @import("../gpu/hal.zig");
 const gpu_kernels = @import("../gpu/kernels.zig");
 const prefix_store = @import("../kv/store.zig");
@@ -311,6 +313,9 @@ pub const LoadedModel = struct {
     gdn_states: []?gdn.GdnState,
     kv_caches: []?attn.KvCacheF16,
     gpu_lm: ?GpuLmHead,
+    workers: *cpu_pool.WorkerPool,
+    sense_start: u32 = 0,
+    sense_done: u32 = 0,
     session: Qwen4Session,
     scratch_a: []f32,
     scratch_b: []f32,
@@ -418,6 +423,11 @@ pub const LoadedModel = struct {
         var session = try Qwen4Session.init(alloc, hidden);
         errdefer session.deinit();
 
+        const n_phys: usize = @min(@max(1, (std.Thread.getCpuCount() catch 4) / 2), 8);
+        const workers = try alloc.create(cpu_pool.WorkerPool);
+        workers.* = cpu_pool.WorkerPool.init(n_phys);
+        workers.start();
+
         return .{
             .pack = pack,
             .vocab_size = vocab_size,
@@ -431,6 +441,7 @@ pub const LoadedModel = struct {
             .gdn_states = gdn_states,
             .kv_caches = kv_caches,
             .gpu_lm = gpu_lm,
+            .workers = workers,
             .session = session,
             .scratch_a = try alloc.alloc(f32, hidden),
             .scratch_b = try alloc.alloc(f32, hidden),
@@ -444,6 +455,8 @@ pub const LoadedModel = struct {
     }
 
     pub fn deinit(self: *LoadedModel) void {
+        self.workers.deinit(&self.sense_start);
+        self.allocator.destroy(self.workers);
         if (self.gpu_lm) |*g| g.deinit();
         if (self.ple_table) |*pt| pt.deinit();
         for (self.gdn_states) |*gs| {
@@ -659,15 +672,21 @@ pub const LoadedModel = struct {
                 if (n_jobs == 1) {
                     ExpertJob.run(&jobs[0]);
                 } else if (n_jobs > 1) {
-                    var threads: [8]?std.Thread = @splat(null);
-                    for (1..n_jobs) |ji| {
-                        threads[ji] = std.Thread.spawn(.{}, ExpertJob.run, .{&jobs[ji]}) catch null;
-                        if (threads[ji] == null) ExpertJob.run(&jobs[ji]);
-                    }
-                    ExpertJob.run(&jobs[0]);
-                    for (1..n_jobs) |ji| {
-                        if (threads[ji]) |th| th.join();
-                    }
+                    // Persistent zero-spawn SpinBarrier dispatch (~0.4 us overhead, 0 pthread_create!)
+                    const DispatchCtx = struct {
+                        jobs: *[8]ExpertJob,
+                        n_jobs: usize,
+                        n_workers: usize,
+                        fn work(raw: *anyopaque, wid: usize) void {
+                            const c: *@This() = @ptrCast(@alignCast(raw));
+                            var ji: usize = wid;
+                            while (ji < c.n_jobs) : (ji += c.n_workers) {
+                                ExpertJob.run(&c.jobs[ji]);
+                            }
+                        }
+                    };
+                    var dctx = DispatchCtx{ .jobs = &jobs, .n_jobs = n_jobs, .n_workers = self.workers.n_workers };
+                    self.workers.dispatch(&dctx, DispatchCtx.work, &self.sense_start, &self.sense_done);
                 }
                 for (0..n_jobs) |ji| {
                     if (jobs[ji].ok) {
