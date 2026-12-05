@@ -84,6 +84,46 @@ void quarry_gemv_bp2_avx512(const QuarryBp2Matrix *mat,
         }
     }
 }
+#elif defined(__AVX2__) && defined(__F16C__)
+#include <immintrin.h>
+
+void quarry_gemv_bp2_avx512(const QuarryBp2Matrix *mat,
+                            const int8_t * restrict aq,
+                            const int32_t * restrict sum_a,
+                            float act_scale,
+                            float * restrict out_y) {
+    const size_t ng = mat->n_groups;
+    const float default_zp = mat->ternary ? 1.0f : 1.5f;
+    const __m128i ones = _mm_set1_epi16(1);
+
+    for (size_t r = 0; r < mat->rows; r++) {
+        size_t rt = r / 8, rr = r % 8, half = rr >> 2, lr = rr & 3;
+        float acc = 0.0f;
+        for (size_t g = 0; g < ng; g++) {
+            const uint8_t *tile = mat->planes + (rt * ng + g) * QUARRY_BP2_TILE_BYTES;
+            const int8_t  *ag   = aq + g * 128;
+            __m128i vsum = _mm_setzero_si128();
+            for (size_t step = 0; step < 16; step++) {
+                const uint8_t *sub = tile + step * 16 + half * 8;
+                uint8_t p0 = sub[lr], p1 = sub[4 + lr];
+                uint8_t w8[8];
+                for (unsigned b = 0; b < 8; b++) w8[b] = (uint8_t)(((p0 >> b) & 1u) + 2u * ((p1 >> b) & 1u));
+                __m128i vw = _mm_loadl_epi64((const __m128i *)w8);
+                __m128i va = _mm_loadl_epi64((const __m128i *)(ag + step * 8));
+                __m128i prod16 = _mm_maddubs_epi16(vw, va);
+                vsum = _mm_add_epi32(vsum, _mm_madd_epi16(prod16, ones));
+            }
+            int32_t tmp[4];
+            _mm_storeu_si128((__m128i *)tmp, vsum);
+            int32_t dot = tmp[0] + tmp[1];
+            size_t si = (rt * ng + g) * 8 + rr;
+            float ws = quarry_f16_to_f32(mat->scales_f16[si]);
+            float zp = mat->zeros_f16 ? quarry_f16_to_f32(mat->zeros_f16[si]) : default_zp;
+            acc = acc + (act_scale * ws) * ((float)dot - zp * (float)sum_a[g]);
+        }
+        out_y[r] = acc;
+    }
+}
 #else
 void quarry_gemv_bp2_avx512(const QuarryBp2Matrix *mat, const int8_t *aq,
                             const int32_t *sum_a, float act_scale, float *out_y) {

@@ -587,14 +587,18 @@ pub const LoadedModel = struct {
         return self.logits;
     }
 
-    pub fn generate(
+    /// Prefill prompt (skipping unified KV+GDN cached prefix) and stream each generated
+    /// token immediately to `on_token(ctx, token_id)` for true sub-second TTFT SSE streaming.
+    pub fn generateStream(
         self: *LoadedModel,
         alloc: std.mem.Allocator,
         prompt_tokens: []const u32,
         max_tokens: usize,
         stop_id: ?u32,
         params: sampler.SampleParams,
-    ) ![]u32 {
+        ctx: anytype,
+        comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
+    ) !usize {
         const cached = self.session.restorePrefix(prompt_tokens);
         var last_tok: u32 = if (prompt_tokens.len > 0) prompt_tokens[prompt_tokens.len - 1] else 0;
         for (prompt_tokens[cached..]) |t| {
@@ -603,19 +607,39 @@ pub const LoadedModel = struct {
         }
 
         var prng = std.Random.DefaultPrng.init(0x9042_CAFE);
-        var out: std.ArrayList(u32) = .empty;
-        errdefer out.deinit(alloc);
-
+        var produced: usize = 0;
         for (0..max_tokens) |_| {
             const logits = try self.forwardToken(last_tok);
             const next_id = try sampler.sample(alloc, logits, params, prng.random());
             if (stop_id) |sid| {
                 if (next_id == sid) break;
             }
-            try out.append(alloc, next_id);
+            try on_token(ctx, next_id);
+            produced += 1;
             last_tok = next_id;
         }
-        return out.toOwnedSlice(alloc);
+        return produced;
+    }
+
+    pub fn generate(
+        self: *LoadedModel,
+        alloc: std.mem.Allocator,
+        prompt_tokens: []const u32,
+        max_tokens: usize,
+        stop_id: ?u32,
+        params: sampler.SampleParams,
+    ) ![]u32 {
+        const Ctx = struct {
+            alloc: std.mem.Allocator,
+            list: std.ArrayList(u32) = .empty,
+            fn cb(c: *@This(), id: u32) !void {
+                try c.list.append(c.alloc, id);
+            }
+        };
+        var ctx = Ctx{ .alloc = alloc };
+        errdefer ctx.list.deinit(alloc);
+        _ = try self.generateStream(alloc, prompt_tokens, max_tokens, stop_id, params, &ctx, Ctx.cb);
+        return ctx.list.toOwnedSlice(alloc);
     }
 };
 
