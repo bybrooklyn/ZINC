@@ -57,9 +57,9 @@ pub fn step(c: *const Config, st: *State, p: *const Ple, ps: *PleState, token: u
         }
     }
 
-    matvec(p.key, st.ple_emb, st.ple_a);
+    st.matvec(p.key, st.ple_emb, st.ple_a);
     groupRms(st.ple_a, p.key1p, H, c.rms_norm_eps, st.ple_a);
-    matvec(p.value, st.ple_emb, st.y[0..H]);
+    st.matvec(p.value, st.ple_emb, st.y[0..H]);
     groupRms(st.streams, p.query1p, H, c.rms_norm_eps, st.ple_b);
 
     const inv_sqrt_h = 1.0 / @sqrt(@as(f32, @floatFromInt(H)));

@@ -1,0 +1,133 @@
+const std = @import("std");
+const mat = @import("mat.zig");
+
+const spin_limit = 4000;
+
+/// Worker threads for row-parallel matvecs. Idle workers sleep on a futex.
+pub const Pool = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    threads: []std.Thread,
+    epoch: std.atomic.Value(u32) = .init(0),
+    running: std.atomic.Value(u32) = .init(0),
+    next: std.atomic.Value(usize) = .init(0),
+    n_tasks: usize = 0,
+    func: *const fn (*anyopaque, usize) void = undefined,
+    ctx: *anyopaque = undefined,
+    stop: bool = false,
+
+    /// `n_threads` counts the calling thread, so it spawns `n_threads - 1` workers.
+    pub fn create(gpa: std.mem.Allocator, io: std.Io, n_threads: usize) !*Pool {
+        const self = try gpa.create(Pool);
+        errdefer gpa.destroy(self);
+        self.* = .{ .io = io, .gpa = gpa, .threads = try gpa.alloc(std.Thread, n_threads -| 1) };
+        var started: usize = 0;
+        errdefer {
+            self.threads.len = started;
+            self.destroy();
+        }
+        for (self.threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, worker, .{self});
+            started += 1;
+        }
+        return self;
+    }
+
+    pub fn destroy(self: *Pool) void {
+        self.stop = true;
+        _ = self.epoch.fetchAdd(1, .release);
+        self.io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
+        for (self.threads) |t| t.join();
+        self.gpa.free(self.threads.ptr[0..self.threads.len]);
+        self.gpa.destroy(self);
+    }
+
+    /// Run `func(ctx, i)` for i in [0, n_tasks) across all threads; returns when all are done.
+    pub fn run(self: *Pool, n_tasks: usize, ctx: *anyopaque, func: *const fn (*anyopaque, usize) void) void {
+        if (n_tasks <= 1 or self.threads.len == 0) {
+            for (0..n_tasks) |i| func(ctx, i);
+            return;
+        }
+        self.n_tasks = n_tasks;
+        self.func = func;
+        self.ctx = ctx;
+        self.next.store(0, .release);
+        self.running.store(@intCast(self.threads.len), .release);
+        _ = self.epoch.fetchAdd(1, .release);
+        self.io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
+        self.drain();
+        var spins: u32 = 0;
+        while (true) {
+            const r = self.running.load(.acquire);
+            if (r == 0) break;
+            if (spins < spin_limit) {
+                spins += 1;
+                std.atomic.spinLoopHint();
+            } else self.io.futexWaitUncancelable(u32, &self.running.raw, r);
+        }
+    }
+
+    fn drain(self: *Pool) void {
+        while (true) {
+            const i = self.next.fetchAdd(1, .acq_rel);
+            if (i >= self.n_tasks) return;
+            self.func(self.ctx, i);
+        }
+    }
+
+    fn worker(self: *Pool) void {
+        var seen: u32 = 0;
+        while (true) {
+            var spins: u32 = 0;
+            while (self.epoch.load(.acquire) == seen) {
+                if (spins < spin_limit) {
+                    spins += 1;
+                    std.atomic.spinLoopHint();
+                } else self.io.futexWaitUncancelable(u32, &self.epoch.raw, seen);
+            }
+            seen = self.epoch.load(.acquire);
+            if (self.stop) return;
+            self.drain();
+            if (self.running.fetchSub(1, .acq_rel) == 1) self.io.futexWake(u32, &self.running.raw, 1);
+        }
+    }
+
+    pub fn matvec(self: *Pool, m: mat.Mat, x: []const f32, y: []f32) void {
+        const Job = struct {
+            m: mat.Mat,
+            x: []const f32,
+            y: []f32,
+            chunk: usize,
+            fn work(p: *anyopaque, i: usize) void {
+                const j: *@This() = @ptrCast(@alignCast(p));
+                const r0 = i * j.chunk;
+                mat.matvecRange(j.m, j.x, j.y, r0, @min(j.m.rows, r0 + j.chunk));
+            }
+        };
+        const want = @min(m.rows, (self.threads.len + 1) * 4);
+        var job: Job = .{ .m = m, .x = x, .y = y, .chunk = (m.rows + want - 1) / want };
+        self.run((m.rows + job.chunk - 1) / job.chunk, &job, Job.work);
+    }
+};
+
+test "Pool.matvec equals the serial kernel" {
+    const gpa = std.testing.allocator;
+    const pool = try Pool.create(gpa, std.testing.io, 4);
+    defer pool.destroy();
+    var prng = std.Random.DefaultPrng.init(7);
+    const rows = 37;
+    const cols = 50;
+    var w: [rows * cols]f32 = undefined;
+    var x: [cols]f32 = undefined;
+    for (&w) |*v| v.* = prng.random().floatNorm(f32);
+    for (&x) |*v| v.* = prng.random().floatNorm(f32);
+    const m: mat.Mat = .{ .enc = .f32, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(&w) };
+    var a: [rows]f32 = undefined;
+    var b: [rows]f32 = undefined;
+    mat.matvec(m, &x, &a);
+    for (0..50) |_| {
+        @memset(&b, 0);
+        pool.matvec(m, &x, &b);
+        try std.testing.expectEqualSlices(f32, &a, &b);
+    }
+}

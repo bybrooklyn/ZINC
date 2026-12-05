@@ -45,7 +45,7 @@ pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
     const qg = st.attn_qg[0 .. 2 * q_dim];
     const q = st.attn_q[0..q_dim];
     const gate = st.attn_gate[0..q_dim];
-    matvec(a.q, x, qg);
+    st.matvec(a.q, x, qg);
     for (0..nh) |h| {
         const qh = q[h * hd ..][0..hd];
         @memcpy(qh, qg[h * 2 * hd ..][0..hd]);
@@ -56,8 +56,8 @@ pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
 
     const kk = st.attn_k[0..kv_dim];
     const vv = st.attn_v[0..kv_dim];
-    matvec(a.k, x, kk);
-    matvec(a.v, x, vv);
+    st.matvec(a.k, x, kk);
+    st.matvec(a.v, x, vv);
     for (0..nkv) |h| {
         const kh = kk[h * hd ..][0..hd];
         rmsNorm(kh, a.k_norm1p, eps);
@@ -70,7 +70,7 @@ pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
     const ih = c.idx_heads;
     const gsz = c.idx_group;
     const iq = st.idx_qk[0 .. (ih + 1) * D];
-    matvec(a.idx, x, iq);
+    st.matvec(a.idx, x, iq);
     for (0..ih) |h| {
         const qh = iq[h * D ..][0..D];
         rmsNorm(qh, a.idx_q1p, eps);
@@ -164,5 +164,5 @@ pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
         }
     }
     for (attn_out, gate) |*o, g| o.* *= sigmoid(g);
-    matvec(a.o, attn_out, out);
+    st.matvec(a.o, attn_out, out);
 }

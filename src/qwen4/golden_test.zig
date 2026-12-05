@@ -110,6 +110,14 @@ test "tiny Qwen4 matches the reference on every layer, every token" {
     st.trace = null;
     for (tokens, 0..) |tok, t| _ = try model.step(&st, @intCast(tok.integer), t + 1 == T);
     try testing.expectEqualSlices(f32, last, st.logits);
+
+    // threads change nothing: rows are independent
+    const pool = try model_zig.Pool.create(gpa, testing.io, 3);
+    defer pool.destroy();
+    st.reset(&model);
+    st.pool = pool;
+    for (tokens, 0..) |tok, t| _ = try model.step(&st, @intCast(tok.integer), t + 1 == T);
+    try testing.expectEqualSlices(f32, last, st.logits);
 }
 
 test "loading rejects a checkpoint with a missing or mis-shaped tensor" {

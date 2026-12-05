@@ -3,6 +3,11 @@ const Model = @import("model.zig").Model;
 const gdn = @import("gdn.zig");
 const attn = @import("attn.zig");
 const ple = @import("ple.zig");
+const mat = @import("mat.zig");
+const Pool = @import("pool.zig").Pool;
+
+/// Matrices smaller than this many weights are not worth a dispatch.
+const par_threshold = 1 << 20;
 
 pub const LayerState = struct {
     gdn: ?gdn.GdnState = null,
@@ -21,6 +26,7 @@ pub const State = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     pos: usize = 0,
+    pool: ?*Pool = null,
     inv_freq: []const f32,
     trace: ?*const Trace = null,
     layers: []LayerState,
@@ -188,6 +194,13 @@ pub const State = struct {
                 p.next = 0;
             }
         }
+    }
+
+    pub fn matvec(self: *const State, m: mat.Mat, x: []const f32, y: []f32) void {
+        if (self.pool) |p| {
+            if (m.rows * m.cols >= par_threshold) return p.matvec(m, x, y);
+        }
+        mat.matvec(m, x, y);
     }
 
     pub fn rope(self: *const State, pos: usize, cos: []f32, sin: []f32) void {

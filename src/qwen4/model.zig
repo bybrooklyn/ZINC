@@ -16,6 +16,7 @@ pub const LayerKind = config.LayerKind;
 pub const Checkpoint = checkpoint.Checkpoint;
 pub const State = state.State;
 pub const Trace = state.Trace;
+pub const Pool = @import("pool.zig").Pool;
 const Mat = mat.Mat;
 const matvec = mat.matvec;
 const Hyper = hyper.Hyper;
@@ -248,7 +249,7 @@ pub const Model = struct {
         hyper.pre(c, st, &self.mixer, st.x[0..H], null);
         st.pos += 1;
         if (!want_logits) return null;
-        matvec(self.lm_head, st.x[0..H], st.logits);
+        st.matvec(self.lm_head, st.x[0..H], st.logits);
         return st.logits;
     }
 };
@@ -256,4 +257,5 @@ pub const Model = struct {
 test {
     _ = @import("golden_test.zig");
     _ = @import("math.zig");
+    _ = @import("pool.zig");
 }

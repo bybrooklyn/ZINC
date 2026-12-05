@@ -39,7 +39,7 @@ pub fn step(c: *const Config, st: *State, g: *const Gdn, gs: *GdnState, x: []con
 
     const raw = st.gdn_raw[0..conv_dim];
     const qkv = st.gdn_qkv[0..conv_dim];
-    matvec(g.qkv, x, raw);
+    st.matvec(g.qkv, x, raw);
 
     for (0..conv_dim) |ch| {
         var acc = g.conv[ch * K + K - 1] * raw[ch];
@@ -57,9 +57,9 @@ pub fn step(c: *const Config, st: *State, g: *const Gdn, gs: *GdnState, x: []con
     const z = st.gdn_z[0..value_dim];
     const a = st.gdn_a[0..nv];
     const b = st.gdn_b[0..nv];
-    matvec(g.z, x, z);
-    matvec(g.a, x, a);
-    matvec(g.b, x, b);
+    st.matvec(g.z, x, z);
+    st.matvec(g.a, x, a);
+    st.matvec(g.b, x, b);
 
     const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
     for (0..nk) |kh| {
@@ -109,5 +109,5 @@ pub fn step(c: *const Config, st: *State, g: *const Gdn, gs: *GdnState, x: []con
             oo.* = w * (oo.* * inv) * gate;
         }
     }
-    matvec(g.out, o_all, out);
+    st.matvec(g.out, o_all, out);
 }

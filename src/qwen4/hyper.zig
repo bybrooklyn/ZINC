@@ -22,16 +22,16 @@ pub fn pre(c: *const Config, st: *State, h: *const Hyper, mixed: []f32, inj: ?[]
     const inv_hc = 1.0 / @as(f32, @floatFromInt(hc));
 
     groupRms(st.streams, h.norm1p, H, c.rms_norm_eps, st.hc_normed);
-    matvec(h.down, st.hc_normed, st.hc_rank);
+    st.matvec(h.down, st.hc_normed, st.hc_rank);
     for (st.hc_rank) |*r| r.* = silu(r.* * inv_hc);
-    matvec(h.up, st.hc_rank, st.hc_gate);
+    st.matvec(h.up, st.hc_rank, st.hc_gate);
     for (mixed, 0..) |*m, j| {
         var sum: f32 = 0.0;
         for (0..hc) |s| sum += sigmoid(st.hc_gate[s * H + j]) * st.hc_normed[s * H + j];
         m.* = sum * inv_hc;
     }
     if (inj) |out| {
-        matvec(h.inject.?, st.hc_normed, out);
+        st.matvec(h.inject.?, st.hc_normed, out);
         for (out) |*w| w.* = 2.0 * sigmoid(w.* * inv_hc);
     }
 }

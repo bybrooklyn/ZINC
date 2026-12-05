@@ -27,9 +27,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var dir: ?[]const u8 = null;
     var prompt: []const u8 = "The capital of France is";
     var max_tokens: usize = 32;
+    var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     var i: usize = 0;
     while (i + 1 < args.len) : (i += 2) {
-        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else return 1;
+        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else return 1;
     }
     const model_dir = dir orelse {
         try out.print("usage: q4z gen --model <dir with config.json + *.safetensors> [--prompt TEXT] [--max-tokens N]\n", .{});
@@ -48,6 +49,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer model.deinit();
     var st = try qwen4.State.init(gpa, &model);
     defer st.deinit();
+    const pool = try qwen4.Pool.create(gpa, io, threads);
+    defer pool.destroy();
+    st.pool = pool;
 
     const tok_json = try readFirst(io, arena, model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" });
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);

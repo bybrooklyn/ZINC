@@ -28,7 +28,7 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
     const top_k = c.top_k;
 
     const logits = st.moe_logits[0..E];
-    matvec(m.router, x, logits);
+    st.matvec(m.router, x, logits);
     const sel = st.moe_sel[0..top_k];
     selectTopK(logits, sel);
 
@@ -57,19 +57,19 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
     const gu = st.moe_gu[0 .. 2 * I];
     const y = st.moe_y[0..H];
     for (sel, wts) |e, wt| {
-        matvec(m.gate_up.rowsView(e * 2 * I, 2 * I), x, gu);
+        st.matvec(m.gate_up.rowsView(e * 2 * I, 2 * I), x, gu);
         for (gu[0..I], gu[I..]) |*g, u| g.* = silu(g.*) * u;
-        matvec(m.down.rowsView(e * H, H), gu[0..I], y);
+        st.matvec(m.down.rowsView(e * H, H), gu[0..I], y);
         axpy(wt, y, out);
     }
 
     const sg = st.moe_sg[0..S];
     const su = st.moe_su[0..S];
-    matvec(m.sh_gate, x, sg);
-    matvec(m.sh_up, x, su);
+    st.matvec(m.sh_gate, x, sg);
+    st.matvec(m.sh_up, x, su);
     for (sg, su) |*g, u| g.* = silu(g.*) * u;
-    matvec(m.sh_down, sg, y);
+    st.matvec(m.sh_down, sg, y);
     var scale: [1]f32 = undefined;
-    matvec(m.sh_scale, x, &scale);
+    st.matvec(m.sh_scale, x, &scale);
     axpy(sigmoid(scale[0]), y, out);
 }
