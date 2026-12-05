@@ -41,12 +41,20 @@ typedef hipError_t (*pfn_hipGetDeviceCount)(int *);
 typedef hipError_t (*pfn_hipSetDevice)(int);
 typedef hipError_t (*pfn_hipGetDeviceProperties)(hipDeviceProp_t *, int);
 typedef hipError_t (*pfn_hipMemGetInfo)(size_t *, size_t *);
+typedef hipError_t (*pfn_hipMalloc)(void **, size_t);
+typedef hipError_t (*pfn_hipFree)(void *);
+typedef hipError_t (*pfn_hipMemcpy)(void *, const void *, size_t, int);
+typedef hipError_t (*pfn_hipDeviceSynchronize)(void);
 
 static void *g_hip_lib = NULL;
 static pfn_hipGetDeviceCount g_hipGetDeviceCount = NULL;
 static pfn_hipSetDevice g_hipSetDevice = NULL;
 static pfn_hipGetDeviceProperties g_hipGetDeviceProperties = NULL;
 static pfn_hipMemGetInfo g_hipMemGetInfo = NULL;
+static pfn_hipMalloc g_hipMalloc = NULL;
+static pfn_hipFree g_hipFree = NULL;
+static pfn_hipMemcpy g_hipMemcpy = NULL;
+static pfn_hipDeviceSynchronize g_hipDeviceSynchronize = NULL;
 
 static bool load_hip(void) {
     if (g_hip_lib) return true;
@@ -57,12 +65,41 @@ static bool load_hip(void) {
     g_hipSetDevice = (pfn_hipSetDevice)dlsym(g_hip_lib, "hipSetDevice");
     g_hipGetDeviceProperties = (pfn_hipGetDeviceProperties)dlsym(g_hip_lib, "hipGetDeviceProperties");
     g_hipMemGetInfo = (pfn_hipMemGetInfo)dlsym(g_hip_lib, "hipMemGetInfo");
+    g_hipMalloc = (pfn_hipMalloc)dlsym(g_hip_lib, "hipMalloc");
+    g_hipFree = (pfn_hipFree)dlsym(g_hip_lib, "hipFree");
+    g_hipMemcpy = (pfn_hipMemcpy)dlsym(g_hip_lib, "hipMemcpy");
+    g_hipDeviceSynchronize = (pfn_hipDeviceSynchronize)dlsym(g_hip_lib, "hipDeviceSynchronize");
     if (!g_hipGetDeviceCount || !g_hipSetDevice || !g_hipGetDeviceProperties || !g_hipMemGetInfo) {
         dlclose(g_hip_lib);
         g_hip_lib = NULL;
         return false;
     }
     return true;
+}
+
+void *q4z_rocm_alloc(size_t bytes) {
+    if (!load_hip() || !g_hipMalloc) return NULL;
+    void *p = NULL;
+    return (g_hipMalloc(&p, bytes) == 0) ? p : NULL;
+}
+
+void q4z_rocm_free(void *ptr) {
+    if (load_hip() && g_hipFree && ptr) g_hipFree(ptr);
+}
+
+bool q4z_rocm_upload(void *dst, const void *src, size_t bytes) {
+    if (!load_hip() || !g_hipMemcpy) return false;
+    return g_hipMemcpy(dst, src, bytes, 1 /* hipMemcpyHostToDevice */) == 0;
+}
+
+bool q4z_rocm_download(void *dst, const void *src, size_t bytes) {
+    if (!load_hip() || !g_hipMemcpy) return false;
+    return g_hipMemcpy(dst, src, bytes, 2 /* hipMemcpyDeviceToHost */) == 0;
+}
+
+bool q4z_rocm_sync(void) {
+    if (!load_hip() || !g_hipDeviceSynchronize) return false;
+    return g_hipDeviceSynchronize() == 0;
 }
 
 int q4z_rocm_device_count(void) {

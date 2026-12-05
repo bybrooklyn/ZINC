@@ -40,6 +40,8 @@ pub fn main(init: std.process.Init) !u8 {
                 return @intFromEnum(qwen4.config.ExitCode.usage);
             }
         }
+        const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+        const dev_cfg = qwen4.wizard.loadDeviceConfig(io, home);
         var loaded_model: ?qwen4.engine.LoadedModel = null;
         defer if (loaded_model) |*lm| lm.deinit();
         var tensors_loaded: usize = 0;
@@ -50,7 +52,10 @@ pub fn main(init: std.process.Init) !u8 {
                 return @intFromEnum(qwen4.config.ExitCode.pack_invalid);
             };
             tensors_loaded = pack.tensors.len;
-            loaded_model = qwen4.engine.LoadedModel.fromPack(arena, pack) catch |err| {
+            loaded_model = qwen4.engine.LoadedModel.fromPackOpts(arena, pack, .{
+                .cpu_only = dev_cfg.cpu_only,
+                .gpu_ordinal = dev_cfg.gpu_ordinal,
+            }) catch |err| {
                 try stderr.print("q4z serve: invalid Qwen4 model in '{s}' ({s})\n", .{ mp, @errorName(err) });
                 try stderr.flush();
                 return @intFromEnum(qwen4.config.ExitCode.pack_invalid);
@@ -69,11 +74,6 @@ pub fn main(init: std.process.Init) !u8 {
                 try stderr.flush();
                 return @intFromEnum(qwen4.config.ExitCode.pack_invalid);
             };
-        }
-        const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
-        const dev_cfg = qwen4.wizard.loadDeviceConfig(io, home);
-        if (!dev_cfg.cpu_only and dev_cfg.gpu_ordinal > 0) {
-            _ = qwen4.gpu.Backend.setDevice(dev_cfg.gpu_ordinal);
         }
         try qwen4.http.serve(arena, .{
             .port = port,

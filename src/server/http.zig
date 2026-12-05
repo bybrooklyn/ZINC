@@ -437,8 +437,11 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
     const req_line = req[0..line_end];
 
     if (std.mem.startsWith(u8, req_line, "GET /health")) {
-        const body = try std.fmt.allocPrint(alloc, "{{\"status\":\"ok\",\"engine\":\"q4z\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d}}}", .{
-            model_id, cfg.model_path != null, cfg.tensors_loaded,
+        const gpu_active = if (cfg.loaded_model) |lm| lm.gpu_lm != null else false;
+        const hits = if (cfg.loaded_model) |lm| lm.session.total_prefix_hits else 0;
+        const toks = if (cfg.loaded_model) |lm| lm.session.total_tokens_generated else 0;
+        const body = try std.fmt.allocPrint(alloc, "{{\"status\":\"ok\",\"engine\":\"q4z\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},\"gpu_active\":{},\"prefix_cache_hits\":{d},\"tokens_generated\":{d}}}", .{
+            model_id, cfg.model_path != null, cfg.tensors_loaded, gpu_active, hits, toks,
         });
         return .{ .status = "200 OK", .content_type = "application/json", .body = body };
     }

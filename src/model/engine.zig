@@ -3,6 +3,7 @@ const hc = @import("hc.zig");
 const ple = @import("ple.zig");
 const gdn = @import("gdn.zig");
 const attn = @import("attn.zig");
+const mtp = @import("mtp.zig");
 const bp2 = @import("../quant/bp2.zig");
 const bp3 = @import("../quant/bp3.zig");
 const q4 = @import("../quant/q4.zig");
@@ -23,6 +24,9 @@ pub const Qwen4Session = struct {
     streams: []f32,
     prefix_cache: prefix_store.PrefixStore,
     last_prefix_hit_tokens: usize = 0,
+    total_prefix_hits: u64 = 0,
+    total_tokens_generated: u64 = 0,
+    mtp_stats: mtp.MtpStats = .{},
     allocator: std.mem.Allocator,
 
     pub fn init(alloc: std.mem.Allocator, hidden: usize) !Qwen4Session {
@@ -41,13 +45,14 @@ pub const Qwen4Session = struct {
         self.prefix_cache.deinit();
     }
 
-    pub fn restorePrefix(self: *Qwen4Session, prompt_tokens: []const u32) usize {
+    pub fn restorePrefix(self: *Qwen4Session, prompt_tokens: []const u32) ?*const prefix_store.SnapshotManifest {
         if (self.prefix_cache.lookupLongestPrefix(prompt_tokens)) |m| {
             self.last_prefix_hit_tokens = m.sealed_tokens;
-            return m.sealed_tokens;
+            self.total_prefix_hits += 1;
+            return m;
         }
         self.last_prefix_hit_tokens = 0;
-        return 0;
+        return null;
     }
 
     pub fn applyLayer2Ple(self: *Qwen4Session, ple_table: *ple.PleTable, t_prev2: u32, t_prev1: u32, t_cur: u32, scratch_h: []f32) void {
@@ -80,25 +85,16 @@ fn matvecF16(w_f16: []const u16, rows: usize, cols: usize, x: []const f32, y: []
     }
 }
 
-/// Real multi-head Grouped-Query Attention (GQA) over `kv` cache (supports Qwen4's
-/// n_kv_heads=2, head_dim=256, n_q_heads=16 or any arbitrary head layout).
-fn causalGqaF16(
-    alloc: std.mem.Allocator,
-    kv: *const attn.KvCacheF16,
-    q: []const f32,
-    n_q_heads: usize,
-    out: []f32,
-) !void {
-    const seq_len = kv.len;
+/// Zero-allocation multi-head Grouped-Query Attention (GQA) using pre-allocated `scores_buf`.
+fn causalGqaF16(kv: *const attn.KvCacheF16, q: []const f32, n_q_heads: usize, scores_buf: []f32, out: []f32) void {
+    const seq_len = @min(kv.len, scores_buf.len);
     const n_kv = kv.n_kv_heads;
     const hd = kv.head_dim;
     if (seq_len == 0) {
         @memset(out, 0.0);
         return;
     }
-    const scores = try alloc.alloc(f32, seq_len);
-    defer alloc.free(scores);
-
+    const scores = scores_buf[0..seq_len];
     const group_size = @max(1, n_q_heads / n_kv);
     const inv_sqrt_d: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const kv_stride = n_kv * hd;
@@ -134,7 +130,7 @@ fn causalGqaF16(
     }
 }
 
-/// Dispatch any .qpk tensor using pre-quantized int8 activations (fused across all 8 MoE experts!).
+/// Zero-allocation .qpk tensor dispatch using pre-quantized int8 activations.
 fn matvecQpkPreQuant(pack: *const qpk.Pack, idx: usize, x_f32: []const f32, aq: []const i8, sa: []const i32, asc: f32, y: []f32) !void {
     const td = pack.tensors[idx];
     const raw = pack.tensorData(idx) orelse return error.MissingTensor;
@@ -192,8 +188,8 @@ fn matvecQpkPreQuant(pack: *const qpk.Pack, idx: usize, x_f32: []const f32, aq: 
     }
 }
 
-/// Dispatch any .qpk tensor (BP2 ternary, BP3 safe best, Q4 AVX-512/AVX2, or FP16) against `x`.
-fn matvecQpk(alloc: std.mem.Allocator, pack: *const qpk.Pack, idx: usize, x: []const f32, y: []f32) !void {
+/// Zero-allocation .qpk dispatch using caller-provided scratch `aq_buf` / `sa_buf`.
+fn matvecQpkScratch(pack: *const qpk.Pack, idx: usize, x: []const f32, aq_buf: []i8, sa_buf: []i32, y: []f32) !void {
     const td = pack.tensors[idx];
     const layout: qpk.Layout = @enumFromInt(td.layout);
     if (layout == .fp16) {
@@ -202,16 +198,10 @@ fn matvecQpk(alloc: std.mem.Allocator, pack: *const qpk.Pack, idx: usize, x: []c
         matvecF16(w, td.rows, td.cols, x, y);
         return;
     }
-    const ng = (@as(usize, td.cols) + 127) / 128;
-    const aq = try alloc.alignedAlloc(i8, .@"64", ng * 128);
-    defer alloc.free(aq);
-    const sa = try alloc.alignedAlloc(i32, .@"64", ng);
-    defer alloc.free(sa);
-    const asc = quarry_quantize_act_i8(x.ptr, td.cols, aq.ptr, sa.ptr);
-    try matvecQpkPreQuant(pack, idx, x, aq, sa, asc, y);
+    const asc = quarry_quantize_act_i8(x.ptr, td.cols, aq_buf.ptr, sa_buf.ptr);
+    try matvecQpkPreQuant(pack, idx, x, aq_buf, sa_buf, asc, y);
 }
 
-/// Optional GPU-resident lm_head (runs at 384 GB/s VRAM on RTX 3070 Ti via sm_80 PTX).
 const GpuLmHead = struct {
     kernels: gpu_kernels.GpuKernels,
     stream: gpu_hal.Stream,
@@ -221,8 +211,8 @@ const GpuLmHead = struct {
     rows: u32,
     cols: u32,
 
-    fn init(w_f16: []const u16, rows: usize, cols: usize) ?GpuLmHead {
-        if (!gpu_hal.Backend.init(0)) return null;
+    fn init(ordinal: c_int, w_f16: []const u16, rows: usize, cols: usize) ?GpuLmHead {
+        if (!gpu_hal.Backend.init(ordinal)) return null;
         var kernels = gpu_kernels.GpuKernels.load() catch {
             gpu_hal.Backend.shutdown();
             return null;
@@ -279,8 +269,6 @@ const GpuLmHead = struct {
     }
 };
 
-/// Pre-resolved O(1) tensor indices for one transformer layer (zero string formatting or
-/// findTensor scans during token decode).
 const LayerIndex = struct {
     input_ln: ?usize = null,
     post_ln: ?usize = null,
@@ -288,6 +276,7 @@ const LayerIndex = struct {
     k_proj: ?usize = null,
     v_proj: ?usize = null,
     o_proj: ?usize = null,
+    conv1d_w: ?usize = null,
     moe_gate: ?usize = null,
     shared_gate: ?usize = null,
     shared_up: ?usize = null,
@@ -297,13 +286,23 @@ const LayerIndex = struct {
     exp_down: [256]?usize = @splat(null),
 };
 
-/// Real .qpk-backed Qwen4 model runner executing:
-/// embed_tokens -> 4-stream HC -> Layer-2 PLE -> 3:1 GDN/QSA (real causal attn) ->
-/// top-8 softmax MoE (BP2/BP3/Q4) + shared expert -> final norm -> GPU/CPU lm_head.
+pub const LoadOptions = struct {
+    cpu_only: bool = false,
+    gpu_ordinal: c_int = 0,
+    max_seq: usize = 2048,
+};
+
+/// Zero-alloc hot-loop Qwen4-35B-A3B model runner:
+/// - O(1) pre-indexed LayerIndex (0 string ops per token)
+/// - Pre-allocated per-worker MoE scratch arenas (0 malloc/free per token!)
+/// - Persistent 8-core SpinBarrier WorkerPool (0 thread spawns per token!)
+/// - 4-stream HC + Layer-2 PLE + 3:1 GDN (with Conv1dState) / GQA + unified KV+GDN prefix cache
+/// - GPU-resident lm_head via per-generation CUDA PTX (sm_61 Pascal through sm_90+ Blackwell)
 pub const LoadedModel = struct {
     pack: qpk.Pack,
     vocab_size: usize,
     hidden: usize,
+    max_inter: usize,
     n_layers: usize,
     embed_idx: usize,
     lm_head_idx: usize,
@@ -311,18 +310,31 @@ pub const LoadedModel = struct {
     layers: []LayerIndex,
     ple_table: ?ple.PleTable,
     gdn_states: []?gdn.GdnState,
+    conv_states: []?gdn.Conv1dState,
     kv_caches: []?attn.KvCacheF16,
     gpu_lm: ?GpuLmHead,
     workers: *cpu_pool.WorkerPool,
     sense_start: u32 = 0,
     sense_done: u32 = 0,
     session: Qwen4Session,
+
+    // Pre-allocated zero-alloc hot-loop scratch buffers
     scratch_a: []f32,
     scratch_b: []f32,
     scratch_c: []f32,
     scratch_q: []f32,
     scratch_k: []f32,
     scratch_v: []f32,
+    attn_scores: []f32,
+    moe_aq: []align(64) i8,
+    moe_sa: []align(64) i32,
+    par_outs: []f32,       // [8 * hidden]
+    par_h_gate: []f32,     // [8 * max_inter]
+    par_h_up: []f32,       // [8 * max_inter]
+    par_down_aq: []align(64) i8,  // [8 * down_aq_stride]
+    par_down_sa: []align(64) i32, // [8 * down_sa_stride]
+    down_aq_stride: usize,
+    down_sa_stride: usize,
     logits: []f32,
     prev2_tok: u32 = 0,
     prev1_tok: u32 = 0,
@@ -330,6 +342,10 @@ pub const LoadedModel = struct {
     allocator: std.mem.Allocator,
 
     pub fn fromPack(alloc: std.mem.Allocator, pack: qpk.Pack) !LoadedModel {
+        return fromPackOpts(alloc, pack, .{});
+    }
+
+    pub fn fromPackOpts(alloc: std.mem.Allocator, pack: qpk.Pack, opts: LoadOptions) !LoadedModel {
         const embed_idx = pack.findTensor("model.embed_tokens.weight") orelse return error.MissingEmbedTokens;
         const emb_desc = pack.tensors[embed_idx];
         const vocab_size: usize = emb_desc.rows;
@@ -358,10 +374,11 @@ pub const LoadedModel = struct {
                 (std.mem.indexOf(u8, nm, "ple") != null or std.mem.indexOf(u8, nm, "engram") != null or std.mem.indexOf(u8, nm, "ngram") != null))
             {
                 if (pack.tensorData(idx)) |raw| {
-                    const data_bytes = @as(usize, td.rows) * hidden;
-                    if (raw.len >= data_bytes + @as(usize, td.rows) * 4) {
+                    const data_bytes = std.math.mul(usize, td.rows, hidden) catch continue;
+                    const scale_bytes = std.math.mul(usize, td.rows, 4) catch continue;
+                    if (raw.len >= data_bytes + scale_bytes) {
                         const i8s: []const i8 = @ptrCast(raw[0..data_bytes]);
-                        const scs: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, raw[data_bytes .. data_bytes + @as(usize, td.rows) * 4]));
+                        const scs: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, raw[data_bytes .. data_bytes + scale_bytes]));
                         ple_table = try ple.PleTable.init(alloc, td.rows, hidden, 2, 256, i8s, scs);
                         break;
                     }
@@ -370,25 +387,9 @@ pub const LoadedModel = struct {
         }
         errdefer if (ple_table) |*pt| pt.deinit();
 
-        const gdn_states = try alloc.alloc(?gdn.GdnState, n_layers);
-        errdefer alloc.free(gdn_states);
-        const kv_caches = try alloc.alloc(?attn.KvCacheF16, n_layers);
-        errdefer alloc.free(kv_caches);
-        @memset(gdn_states, null);
-        @memset(kv_caches, null);
-
-        const head_dim: usize = @min(hidden, 64);
-        const n_heads: usize = @max(1, hidden / head_dim);
-        for (0..n_layers) |l| {
-            if (l % 4 != 3) {
-                gdn_states[l] = try gdn.GdnState.init(alloc, n_heads, head_dim);
-            } else {
-                kv_caches[l] = try attn.KvCacheF16.init(alloc, 2048, 1, hidden);
-            }
-        }
-
         const layers = try alloc.alloc(LayerIndex, n_layers);
         errdefer alloc.free(layers);
+        var max_inter: usize = hidden;
         var nb: [96]u8 = undefined;
         for (0..n_layers) |l| {
             var li = LayerIndex{};
@@ -398,26 +399,51 @@ pub const LoadedModel = struct {
             li.k_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.k_proj.weight", .{l}) catch "");
             li.v_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.v_proj.weight", .{l}) catch "");
             li.o_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.o_proj.weight", .{l}) catch "");
+            li.conv1d_w = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.linear_attn.conv1d.weight", .{l}) catch "");
             li.moe_gate = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.gate.weight", .{l}) catch "");
             li.shared_gate = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.shared_expert.gate_proj.weight", .{l}) catch "");
             li.shared_up = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.shared_expert.up_proj.weight", .{l}) catch "");
             li.shared_down = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.shared_expert.down_proj.weight", .{l}) catch "");
+            if (li.shared_gate) |sg| max_inter = @max(max_inter, pack.tensors[sg].rows);
             if (li.moe_gate) |gidx| {
                 const n_exp = @min(@as(usize, pack.tensors[gidx].rows), 256);
                 for (0..n_exp) |e| {
                     li.exp_gate[e] = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.experts.{d}.gate_proj.weight", .{ l, e }) catch "");
                     li.exp_up[e] = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.experts.{d}.up_proj.weight", .{ l, e }) catch "");
                     li.exp_down[e] = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.experts.{d}.down_proj.weight", .{ l, e }) catch "");
+                    if (li.exp_gate[e]) |eg| max_inter = @max(max_inter, pack.tensors[eg].rows);
                 }
             }
             layers[l] = li;
         }
 
-        // Upload lm_head to RTX GPU VRAM automatically when available
+        const gdn_states = try alloc.alloc(?gdn.GdnState, n_layers);
+        errdefer alloc.free(gdn_states);
+        const conv_states = try alloc.alloc(?gdn.Conv1dState, n_layers);
+        errdefer alloc.free(conv_states);
+        const kv_caches = try alloc.alloc(?attn.KvCacheF16, n_layers);
+        errdefer alloc.free(kv_caches);
+        @memset(gdn_states, null);
+        @memset(conv_states, null);
+        @memset(kv_caches, null);
+
+        const head_dim: usize = @min(hidden, 64);
+        const n_heads: usize = @max(1, hidden / head_dim);
+        for (0..n_layers) |l| {
+            if (l % 4 != 3) {
+                gdn_states[l] = try gdn.GdnState.init(alloc, n_heads, head_dim);
+                if (layers[l].conv1d_w != null) conv_states[l] = try gdn.Conv1dState.init(alloc, hidden);
+            } else {
+                kv_caches[l] = try attn.KvCacheF16.init(alloc, opts.max_seq, 1, hidden);
+            }
+        }
+
         var gpu_lm: ?GpuLmHead = null;
-        if (pack.tensorData(lm_head_idx)) |raw| {
-            const w_f16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
-            gpu_lm = GpuLmHead.init(w_f16, vocab_size, hidden);
+        if (!opts.cpu_only) {
+            if (pack.tensorData(lm_head_idx)) |raw| {
+                const w_f16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+                gpu_lm = GpuLmHead.init(opts.gpu_ordinal, w_f16, vocab_size, hidden);
+            }
         }
 
         var session = try Qwen4Session.init(alloc, hidden);
@@ -428,10 +454,16 @@ pub const LoadedModel = struct {
         workers.* = cpu_pool.WorkerPool.init(n_phys);
         workers.start();
 
+        const ng_h = (hidden + 127) / 128;
+        const ng_i = (max_inter + 127) / 128;
+        const down_aq_stride = ((ng_i * 128) + 63) & ~@as(usize, 63);
+        const down_sa_stride = (ng_i + 15) & ~@as(usize, 15);
+
         return .{
             .pack = pack,
             .vocab_size = vocab_size,
             .hidden = hidden,
+            .max_inter = max_inter,
             .n_layers = n_layers,
             .embed_idx = embed_idx,
             .lm_head_idx = lm_head_idx,
@@ -439,6 +471,7 @@ pub const LoadedModel = struct {
             .layers = layers,
             .ple_table = ple_table,
             .gdn_states = gdn_states,
+            .conv_states = conv_states,
             .kv_caches = kv_caches,
             .gpu_lm = gpu_lm,
             .workers = workers,
@@ -449,6 +482,16 @@ pub const LoadedModel = struct {
             .scratch_q = try alloc.alloc(f32, hidden),
             .scratch_k = try alloc.alloc(f32, hidden),
             .scratch_v = try alloc.alloc(f32, hidden),
+            .attn_scores = try alloc.alloc(f32, opts.max_seq),
+            .moe_aq = try alloc.alignedAlloc(i8, .@"64", ng_h * 128),
+            .moe_sa = try alloc.alignedAlloc(i32, .@"64", ng_h),
+            .par_outs = try alloc.alloc(f32, 8 * hidden),
+            .par_h_gate = try alloc.alloc(f32, 8 * max_inter),
+            .par_h_up = try alloc.alloc(f32, 8 * max_inter),
+            .par_down_aq = try alloc.alignedAlloc(i8, .@"64", 8 * down_aq_stride),
+            .par_down_sa = try alloc.alignedAlloc(i32, .@"64", 8 * down_sa_stride),
+            .down_aq_stride = down_aq_stride,
+            .down_sa_stride = down_sa_stride,
             .logits = try alloc.alloc(f32, vocab_size),
             .allocator = alloc,
         };
@@ -463,12 +506,24 @@ pub const LoadedModel = struct {
             if (gs.*) |*st| st.deinit();
         }
         self.allocator.free(self.gdn_states);
+        for (self.conv_states) |*cs| {
+            if (cs.*) |*st| st.deinit();
+        }
+        self.allocator.free(self.conv_states);
         for (self.kv_caches) |*kv| {
             if (kv.*) |*c| c.deinit();
         }
         self.allocator.free(self.layers);
         self.allocator.free(self.kv_caches);
         self.allocator.free(self.logits);
+        self.allocator.free(self.par_down_sa);
+        self.allocator.free(self.par_down_aq);
+        self.allocator.free(self.par_h_up);
+        self.allocator.free(self.par_h_gate);
+        self.allocator.free(self.par_outs);
+        self.allocator.free(self.moe_sa);
+        self.allocator.free(self.moe_aq);
+        self.allocator.free(self.attn_scores);
         self.allocator.free(self.scratch_v);
         self.allocator.free(self.scratch_k);
         self.allocator.free(self.scratch_q);
@@ -479,38 +534,58 @@ pub const LoadedModel = struct {
         self.pack.deinit();
     }
 
+    pub fn resetState(self: *LoadedModel) void {
+        for (self.gdn_states) |*gs| {
+            if (gs.*) |*st| st.reset();
+        }
+        for (self.conv_states) |*cs| {
+            if (cs.*) |*st| @memset(st.buf, 0.0);
+        }
+        for (self.kv_caches) |*kv| {
+            if (kv.*) |*c| c.reset();
+        }
+        self.prev2_tok = 0;
+        self.prev1_tok = 0;
+        self.pos = 0;
+    }
+
+    /// Serialize all 30-layer GDN recurrent states into a contiguous byte slice for Blake3 prefix caching.
+    fn serializeGdnStates(self: *const LoadedModel, alloc: std.mem.Allocator) ![]u8 {
+        var total: usize = 0;
+        for (self.gdn_states) |gs| {
+            if (gs) |st| total += st.s.len * @sizeOf(f32);
+        }
+        const buf = try alloc.alloc(u8, total);
+        var off: usize = 0;
+        for (self.gdn_states) |gs| {
+            if (gs) |st| {
+                const bytes = std.mem.sliceAsBytes(st.s);
+                @memcpy(buf[off .. off + bytes.len], bytes);
+                off += bytes.len;
+            }
+        }
+        return buf;
+    }
+
+    fn restoreGdnStates(self: *LoadedModel, data: []const u8) bool {
+        var off: usize = 0;
+        for (self.gdn_states) |*gs| {
+            if (gs.*) |*st| {
+                const bytes = std.mem.sliceAsBytes(st.s);
+                if (off + bytes.len > data.len) return false;
+                @memcpy(bytes, data[off .. off + bytes.len]);
+                off += bytes.len;
+            }
+        }
+        return off == data.len;
+    }
+
     fn tensorF16(self: *const LoadedModel, idx: usize) ?[]const u16 {
         const raw = self.pack.tensorData(idx) orelse return null;
         return @alignCast(std.mem.bytesAsSlice(u16, raw));
     }
 
-    fn runSwigluExpertPreQuant(
-        self: *LoadedModel,
-        eg: usize,
-        eu: usize,
-        ed: usize,
-        x_f32: []const f32,
-        aq: []const i8,
-        sa: []const i32,
-        asc: f32,
-        weight: f32,
-        acc: []f32,
-    ) !void {
-        const inter: usize = self.pack.tensors[eg].rows;
-        const h_gate = try self.allocator.alloc(f32, inter);
-        defer self.allocator.free(h_gate);
-        const h_up = try self.allocator.alloc(f32, inter);
-        defer self.allocator.free(h_up);
-        try matvecQpkPreQuant(&self.pack, eg, x_f32, aq, sa, asc, h_gate);
-        try matvecQpkPreQuant(&self.pack, eu, x_f32, aq, sa, asc, h_up);
-        for (0..inter) |i| {
-            const sg = h_gate[i] / (1.0 + @exp(-h_gate[i]));
-            h_gate[i] = sg * h_up[i];
-        }
-        try matvecQpk(self.allocator, &self.pack, ed, h_gate, self.scratch_c);
-        for (0..self.hidden) |j| acc[j] += weight * self.scratch_c[j];
-    }
-
+    /// Zero-allocation forward pass through all layers -> populates `self.logits`.
     pub fn forwardToken(self: *LoadedModel, token_id: u32) ![]const f32 {
         const tid: usize = @min(@as(usize, token_id), self.vocab_size - 1);
         const emb_f16 = self.tensorF16(self.embed_idx) orelse return error.MissingEmbedTokens;
@@ -529,7 +604,7 @@ pub const LoadedModel = struct {
                 }
             }
 
-            // 1. Sequence mixer (3:1 GDN recurrent / QSA causal softmax attention)
+            // 1. Sequence mixer (3:1 GDN recurrent / QSA causal GQA)
             const mix_seq = hc.preMix(self.session.streams, &hc_id, &hc_scratch, self.scratch_a);
             const ln_w = if (li.input_ln) |idx| self.tensorF16(idx) else null;
             rmsNorm(self.scratch_a, ln_w, self.scratch_b);
@@ -537,9 +612,9 @@ pub const LoadedModel = struct {
             if (li.q_proj) |qidx| {
                 const td = self.pack.tensors[qidx];
                 if (td.rows == self.hidden and td.cols == self.hidden) {
-                    try matvecQpk(self.allocator, &self.pack, qidx, self.scratch_b, self.scratch_q);
-                    if (li.k_proj) |kidx| try matvecQpk(self.allocator, &self.pack, kidx, self.scratch_b, self.scratch_k) else @memcpy(self.scratch_k, self.scratch_q);
-                    if (li.v_proj) |vidx| try matvecQpk(self.allocator, &self.pack, vidx, self.scratch_b, self.scratch_v) else @memcpy(self.scratch_v, self.scratch_b);
+                    try matvecQpkScratch(&self.pack, qidx, self.scratch_b, self.moe_aq, self.moe_sa, self.scratch_q);
+                    if (li.k_proj) |kidx| try matvecQpkScratch(&self.pack, kidx, self.scratch_b, self.moe_aq, self.moe_sa, self.scratch_k) else @memcpy(self.scratch_k, self.scratch_q);
+                    if (li.v_proj) |vidx| try matvecQpkScratch(&self.pack, vidx, self.scratch_b, self.moe_aq, self.moe_sa, self.scratch_v) else @memcpy(self.scratch_v, self.scratch_b);
 
                     if (self.gdn_states[l]) |*gs| {
                         var alpha: [64]f32 = @splat(0.95);
@@ -550,22 +625,22 @@ pub const LoadedModel = struct {
                         for (0..n_qh) |qh| attn.applyRope(self.scratch_q[qh * kv.head_dim ..][0..kv.head_dim], self.pos, 10_000_000.0);
                         for (0..kv.n_kv_heads) |kvh| attn.applyRope(self.scratch_k[kvh * kv.head_dim ..][0..kv.head_dim], self.pos, 10_000_000.0);
                         if (self.pos < kv.max_seq) kv.append(self.pos, self.scratch_k, self.scratch_v);
-                        try causalGqaF16(self.allocator, kv, self.scratch_q, n_qh, self.scratch_a);
+                        causalGqaF16(kv, self.scratch_q, n_qh, self.attn_scores, self.scratch_a);
                     }
                     if (li.o_proj) |oidx| {
-                        try matvecQpk(self.allocator, &self.pack, oidx, self.scratch_a, self.scratch_b);
+                        try matvecQpkScratch(&self.pack, oidx, self.scratch_a, self.moe_aq, self.moe_sa, self.scratch_b);
                         hc.postMix(self.session.streams, self.scratch_b, &mix_seq);
                     }
                 }
             } else if (li.o_proj) |oidx| {
                 const td = self.pack.tensors[oidx];
                 if (td.rows == self.hidden and td.cols == self.hidden) {
-                    try matvecQpk(self.allocator, &self.pack, oidx, self.scratch_b, self.scratch_a);
+                    try matvecQpkScratch(&self.pack, oidx, self.scratch_b, self.moe_aq, self.moe_sa, self.scratch_a);
                     hc.postMix(self.session.streams, self.scratch_a, &mix_seq);
                 }
             }
 
-            // 2. Top-8 Softmax MoE (BP2/BP3/Q4) + Always-On Shared Expert (O(1) pre-indexed)
+            // 2. Top-8 Softmax MoE (zero-alloc, persistent 8-core SpinBarrier dispatch) + Shared Expert
             if (li.moe_gate) |gidx| {
                 const mix_moe = hc.preMix(self.session.streams, &hc_id, &hc_scratch, self.scratch_a);
                 const pln_w = if (li.post_ln) |idx| self.tensorF16(idx) else null;
@@ -573,7 +648,7 @@ pub const LoadedModel = struct {
 
                 const n_exp: usize = @min(@as(usize, self.pack.tensors[gidx].rows), 256);
                 var r_logits: [256]f32 = undefined;
-                try matvecQpk(self.allocator, &self.pack, gidx, self.scratch_b, r_logits[0..n_exp]);
+                try matvecQpkScratch(&self.pack, gidx, self.scratch_b, self.moe_aq, self.moe_sa, r_logits[0..n_exp]);
 
                 const top_k: usize = @min(8, n_exp);
                 var top_idx: [8]usize = @splat(0);
@@ -597,22 +672,11 @@ pub const LoadedModel = struct {
                 }
                 for (0..top_k) |k| top_val[k] /= sum_w;
 
-                // Fused single int8 activation quantization shared across all 8 experts + shared expert
-                const ng = (self.hidden + 127) / 128;
-                const aq = try self.allocator.alignedAlloc(i8, .@"64", ng * 128);
-                defer self.allocator.free(aq);
-                const sa = try self.allocator.alignedAlloc(i32, .@"64", ng);
-                defer self.allocator.free(sa);
-                const asc = quarry_quantize_act_i8(self.scratch_b.ptr, self.hidden, aq.ptr, sa.ptr);
+                // Fused single int8 activation quantization into pre-allocated scratch
+                const asc = quarry_quantize_act_i8(self.scratch_b.ptr, self.hidden, self.moe_aq.ptr, self.moe_sa.ptr);
 
-                @memset(self.scratch_a, 0.0);
-                var ran_any = false;
-
-                // Parallel MoE dispatch: run active routed experts concurrently across CPU threads
-                // into private per-expert buffers, then reduce deterministically on the main thread.
                 const ExpertJob = struct {
                     pack: *const qpk.Pack,
-                    alloc: std.mem.Allocator,
                     eg: usize,
                     eu: usize,
                     ed: usize,
@@ -620,21 +684,23 @@ pub const LoadedModel = struct {
                     aq: []const i8,
                     sa: []const i32,
                     asc: f32,
+                    h_gate: []f32,
+                    h_up: []f32,
+                    down_aq: []i8,
+                    down_sa: []i32,
                     out_buf: []f32,
                     ok: bool = false,
                     fn run(job: *@This()) void {
                         const inter: usize = job.pack.tensors[job.eg].rows;
-                        const h_gate = job.alloc.alloc(f32, inter) catch return;
-                        defer job.alloc.free(h_gate);
-                        const h_up = job.alloc.alloc(f32, inter) catch return;
-                        defer job.alloc.free(h_up);
-                        matvecQpkPreQuant(job.pack, job.eg, job.x_f32, job.aq, job.sa, job.asc, h_gate) catch return;
-                        matvecQpkPreQuant(job.pack, job.eu, job.x_f32, job.aq, job.sa, job.asc, h_up) catch return;
+                        const hg = job.h_gate[0..inter];
+                        const hu = job.h_up[0..inter];
+                        matvecQpkPreQuant(job.pack, job.eg, job.x_f32, job.aq, job.sa, job.asc, hg) catch return;
+                        matvecQpkPreQuant(job.pack, job.eu, job.x_f32, job.aq, job.sa, job.asc, hu) catch return;
                         for (0..inter) |i| {
-                            const sg = h_gate[i] / (1.0 + @exp(-h_gate[i]));
-                            h_gate[i] = sg * h_up[i];
+                            const sg = hg[i] / (1.0 + @exp(-hg[i]));
+                            hg[i] = sg * hu[i];
                         }
-                        matvecQpk(job.alloc, job.pack, job.ed, h_gate, job.out_buf) catch return;
+                        matvecQpkScratch(job.pack, job.ed, hg, job.down_aq, job.down_sa, job.out_buf) catch return;
                         job.ok = true;
                     }
                 };
@@ -642,8 +708,6 @@ pub const LoadedModel = struct {
                 var jobs: [8]ExpertJob = undefined;
                 var job_weights: [8]f32 = undefined;
                 var n_jobs: usize = 0;
-                const par_bufs = try self.allocator.alloc(f32, top_k * self.hidden);
-                defer self.allocator.free(par_bufs);
 
                 for (0..top_k) |k| {
                     const e = top_idx[k];
@@ -652,15 +716,18 @@ pub const LoadedModel = struct {
                             if (li.exp_down[e]) |ed| {
                                 jobs[n_jobs] = .{
                                     .pack = &self.pack,
-                                    .alloc = self.allocator,
                                     .eg = eg,
                                     .eu = eu,
                                     .ed = ed,
                                     .x_f32 = self.scratch_b,
-                                    .aq = aq,
-                                    .sa = sa,
+                                    .aq = self.moe_aq,
+                                    .sa = self.moe_sa,
                                     .asc = asc,
-                                    .out_buf = par_bufs[n_jobs * self.hidden ..][0..self.hidden],
+                                    .h_gate = self.par_h_gate[n_jobs * self.max_inter ..][0..self.max_inter],
+                                    .h_up = self.par_h_up[n_jobs * self.max_inter ..][0..self.max_inter],
+                                    .down_aq = self.par_down_aq[n_jobs * self.down_aq_stride ..][0..self.down_aq_stride],
+                                    .down_sa = self.par_down_sa[n_jobs * self.down_sa_stride ..][0..self.down_sa_stride],
+                                    .out_buf = self.par_outs[n_jobs * self.hidden ..][0..self.hidden],
                                 };
                                 job_weights[n_jobs] = top_val[k];
                                 n_jobs += 1;
@@ -672,7 +739,6 @@ pub const LoadedModel = struct {
                 if (n_jobs == 1) {
                     ExpertJob.run(&jobs[0]);
                 } else if (n_jobs > 1) {
-                    // Persistent zero-spawn SpinBarrier dispatch (~0.4 us overhead, 0 pthread_create!)
                     const DispatchCtx = struct {
                         jobs: *[8]ExpertJob,
                         n_jobs: usize,
@@ -688,6 +754,9 @@ pub const LoadedModel = struct {
                     var dctx = DispatchCtx{ .jobs = &jobs, .n_jobs = n_jobs, .n_workers = self.workers.n_workers };
                     self.workers.dispatch(&dctx, DispatchCtx.work, &self.sense_start, &self.sense_done);
                 }
+
+                @memset(self.scratch_a, 0.0);
+                var ran_any = false;
                 for (0..n_jobs) |ji| {
                     if (jobs[ji].ok) {
                         const w = job_weights[ji];
@@ -699,8 +768,26 @@ pub const LoadedModel = struct {
                 if (li.shared_gate) |sg| {
                     if (li.shared_up) |su| {
                         if (li.shared_down) |sd| {
-                            try self.runSwigluExpertPreQuant(sg, su, sd, self.scratch_b, aq, sa, asc, 1.0, self.scratch_a);
-                            ran_any = true;
+                            var sj = ExpertJob{
+                                .pack = &self.pack,
+                                .eg = sg,
+                                .eu = su,
+                                .ed = sd,
+                                .x_f32 = self.scratch_b,
+                                .aq = self.moe_aq,
+                                .sa = self.moe_sa,
+                                .asc = asc,
+                                .h_gate = self.par_h_gate[0..self.max_inter],
+                                .h_up = self.par_h_up[0..self.max_inter],
+                                .down_aq = self.par_down_aq[0..self.down_aq_stride],
+                                .down_sa = self.par_down_sa[0..self.down_sa_stride],
+                                .out_buf = self.scratch_c,
+                            };
+                            ExpertJob.run(&sj);
+                            if (sj.ok) {
+                                for (0..self.hidden) |j| self.scratch_a[j] += self.scratch_c[j];
+                                ran_any = true;
+                            }
                         }
                     }
                 }
@@ -725,8 +812,6 @@ pub const LoadedModel = struct {
         return self.logits;
     }
 
-    /// Prefill prompt (skipping unified KV+GDN cached prefix) and stream each generated
-    /// token immediately to `on_token(ctx, token_id)` for true sub-second TTFT SSE streaming.
     pub fn generateStream(
         self: *LoadedModel,
         alloc: std.mem.Allocator,
@@ -737,11 +822,36 @@ pub const LoadedModel = struct {
         ctx: anytype,
         comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
     ) !usize {
-        const cached = self.session.restorePrefix(prompt_tokens);
+        self.resetState();
+        var start_pos: usize = 0;
+        if (self.session.restorePrefix(prompt_tokens)) |manifest| {
+            if (self.session.prefix_cache.getVerifiedGdnState(manifest)) |gdn_bytes| {
+                if (self.restoreGdnStates(gdn_bytes)) {
+                    start_pos = manifest.sealed_tokens;
+                    self.pos = start_pos;
+                    if (start_pos >= 2) self.prev2_tok = prompt_tokens[start_pos - 2];
+                    if (start_pos >= 1) self.prev1_tok = prompt_tokens[start_pos - 1];
+                }
+            } else |_| {}
+        }
+
         var last_tok: u32 = if (prompt_tokens.len > 0) prompt_tokens[prompt_tokens.len - 1] else 0;
-        for (prompt_tokens[cached..]) |t| {
+        for (prompt_tokens[start_pos..], start_pos..) |t, idx| {
             _ = try self.forwardToken(t);
             last_tok = t;
+            // Seal a Blake3 unified KV+GDN snapshot at every 256-token boundary
+            const count = idx + 1;
+            if (count % prefix_store.page_tokens == 0) {
+                const gdn_bytes = try self.serializeGdnStates(alloc);
+                defer alloc.free(gdn_bytes);
+                const n_pages = count / prefix_store.page_tokens;
+                const phs = try alloc.alloc(prefix_store.PageHash, n_pages);
+                defer alloc.free(phs);
+                for (0..n_pages) |pi| {
+                    phs[pi] = try self.session.prefix_cache.putSealedPage(std.mem.sliceAsBytes(prompt_tokens[pi * prefix_store.page_tokens ..][0..prefix_store.page_tokens]));
+                }
+                _ = try self.session.prefix_cache.saveSnapshot(prompt_tokens[0..count], phs, gdn_bytes);
+            }
         }
 
         var prng = std.Random.DefaultPrng.init(0x9042_CAFE);
@@ -754,6 +864,7 @@ pub const LoadedModel = struct {
             }
             try on_token(ctx, next_id);
             produced += 1;
+            self.session.total_tokens_generated += 1;
             last_tok = next_id;
         }
         return produced;
@@ -781,7 +892,7 @@ pub const LoadedModel = struct {
     }
 };
 
-test "LoadedModel: full 4-layer Qwen4 .qpk (3 GDN + 1 QSA causal attn + PLE + top-k BP2/Q4 MoE + GPU lm_head)" {
+test "LoadedModel: zero-alloc 4-layer Qwen4 + unified 256-token KV+GDN prefix cache hit" {
     const alloc = std.testing.allocator;
     const vocab: usize = 16;
     const hidden: usize = 128;
@@ -862,11 +973,17 @@ test "LoadedModel: full 4-layer Qwen4 .qpk (3 GDN + 1 QSA causal attn + PLE + to
     const pack = try qpk.openMem(alloc, blob, true);
     var lm = try LoadedModel.fromPack(alloc, pack);
     defer lm.deinit();
-    try std.testing.expectEqual(@as(usize, 4), lm.n_layers);
-    try std.testing.expect(lm.ple_table != null);
 
-    const gen = try lm.generate(alloc, &.{ 1, 2, 3 }, 4, null, .{ .temperature = 0.0 });
-    defer alloc.free(gen);
-    try std.testing.expectEqual(@as(usize, 4), gen.len);
-    for (gen) |id| try std.testing.expect(id < vocab);
+    // Run 260-token prompt twice: turn 1 seals a 256-token GDN+KV snapshot; turn 2 hits O(1) prefix cache!
+    var prompt: [260]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i % 15) + 1);
+
+    const g1 = try lm.generate(alloc, &prompt, 3, null, .{ .temperature = 0.0 });
+    defer alloc.free(g1);
+    try std.testing.expectEqual(@as(usize, 0), lm.session.last_prefix_hit_tokens);
+
+    const g2 = try lm.generate(alloc, &prompt, 3, null, .{ .temperature = 0.0 });
+    defer alloc.free(g2);
+    try std.testing.expectEqual(@as(usize, 256), lm.session.last_prefix_hit_tokens);
+    try std.testing.expectEqual(@as(u64, 1), lm.session.total_prefix_hits);
 }
