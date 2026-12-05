@@ -272,15 +272,29 @@ const GpuLmHead = struct {
 const LayerIndex = struct {
     input_ln: ?usize = null,
     post_ln: ?usize = null,
+    // QSA (indexed_attention) projections + QK-Norm
     q_proj: ?usize = null,
     k_proj: ?usize = null,
     v_proj: ?usize = null,
     o_proj: ?usize = null,
+    q_norm: ?usize = null,
+    k_norm: ?usize = null,
+    // GDN (linear_attention) exact Qwen4 projections & learned gates
+    gdn_qkv: ?usize = null,
+    gdn_z: ?usize = null,
+    gdn_a: ?usize = null,
+    gdn_b: ?usize = null,
+    gdn_a_log: ?usize = null,
+    gdn_dt_bias: ?usize = null,
+    gdn_norm: ?usize = null,
+    gdn_out: ?usize = null,
     conv1d_w: ?usize = null,
+    // MoE router + shared expert (+ sigmoid gate) + 256 routed experts
     moe_gate: ?usize = null,
     shared_gate: ?usize = null,
     shared_up: ?usize = null,
     shared_down: ?usize = null,
+    shared_expert_gate: ?usize = null,
     exp_gate: [256]?usize = @splat(null),
     exp_up: [256]?usize = @splat(null),
     exp_down: [256]?usize = @splat(null),
@@ -347,26 +361,48 @@ pub const LoadedModel = struct {
         return fromPackOpts(alloc, pack, .{});
     }
 
+    fn findFirst(pack: *const qpk.Pack, names: []const []const u8) ?usize {
+        for (names) |nm| {
+            if (nm.len > 0) {
+                if (pack.findTensor(nm)) |idx| return idx;
+            }
+        }
+        return null;
+    }
+
     pub fn fromPackOpts(alloc: std.mem.Allocator, pack: qpk.Pack, opts: LoadOptions) !LoadedModel {
-        const embed_idx = pack.findTensor("model.embed_tokens.weight") orelse return error.MissingEmbedTokens;
+        const embed_idx = findFirst(&pack, &.{
+            "model.language_model.embed_tokens.weight",
+            "model.embed_tokens.weight",
+        }) orelse return error.MissingEmbedTokens;
         const emb_desc = pack.tensors[embed_idx];
         const vocab_size: usize = emb_desc.rows;
         const hidden: usize = emb_desc.cols;
         if (vocab_size == 0 or hidden == 0) return error.InvalidModelShape;
 
         const lm_head_idx = pack.findTensor("lm_head.weight") orelse embed_idx;
-        const norm_idx = pack.findTensor("model.norm.weight");
+        const norm_idx = findFirst(&pack, &.{
+            "model.language_model.hyper_connection_mixer.hc_norm.weight",
+            "model.language_model.norm.weight",
+            "model.norm.weight",
+        });
 
         var n_layers: usize = 0;
-        var name_buf: [64]u8 = undefined;
+        var nb1: [96]u8 = undefined;
+        var nb2: [96]u8 = undefined;
+        var nb3: [96]u8 = undefined;
+        var nb4: [96]u8 = undefined;
         while (n_layers < 128) : (n_layers += 1) {
-            const p1 = std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.q_proj.weight", .{n_layers}) catch break;
-            if (pack.findTensor(p1) != null) continue;
-            const p2 = std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.o_proj.weight", .{n_layers}) catch break;
-            if (pack.findTensor(p2) != null) continue;
-            const p3 = std.fmt.bufPrint(&name_buf, "model.layers.{d}.input_layernorm.weight", .{n_layers}) catch break;
-            if (pack.findTensor(p3) != null) continue;
-            break;
+            const found = findFirst(&pack, &.{
+                std.fmt.bufPrint(&nb1, "model.language_model.layers.{d}.attn_hyper_connection.hc_norm.weight", .{n_layers}) catch "",
+                std.fmt.bufPrint(&nb2, "model.language_model.layers.{d}.linear_attn.out_proj.weight", .{n_layers}) catch "",
+                std.fmt.bufPrint(&nb3, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{n_layers}) catch "",
+                std.fmt.bufPrint(&nb4, "model.layers.{d}.self_attn.q_proj.weight", .{n_layers}) catch "",
+            }) orelse findFirst(&pack, &.{
+                std.fmt.bufPrint(&nb1, "model.layers.{d}.self_attn.o_proj.weight", .{n_layers}) catch "",
+                std.fmt.bufPrint(&nb2, "model.layers.{d}.input_layernorm.weight", .{n_layers}) catch "",
+            });
+            if (found == null) break;
         }
 
         var ple_table: ?ple.PleTable = null;
@@ -394,27 +430,86 @@ pub const LoadedModel = struct {
         var max_q_dim: usize = hidden;
         var max_inter: usize = hidden;
         var nb: [96]u8 = undefined;
+        var nb_alt: [96]u8 = undefined;
         for (0..n_layers) |l| {
             var li = LayerIndex{};
-            li.input_ln = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.input_layernorm.weight", .{l}) catch "");
-            li.post_ln = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.post_attention_layernorm.weight", .{l}) catch "");
-            li.q_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.q_proj.weight", .{l}) catch "");
-            li.k_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.k_proj.weight", .{l}) catch "");
-            li.v_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.v_proj.weight", .{l}) catch "");
-            li.o_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.o_proj.weight", .{l}) catch "");
+            li.input_ln = findFirst(&pack, &.{
+                std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.attn_hyper_connection.hc_norm.weight", .{l}) catch "",
+                std.fmt.bufPrint(&nb_alt, "model.layers.{d}.input_layernorm.weight", .{l}) catch "",
+            });
+            li.post_ln = findFirst(&pack, &.{
+                std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp_hyper_connection.hc_norm.weight", .{l}) catch "",
+                std.fmt.bufPrint(&nb_alt, "model.layers.{d}.post_attention_layernorm.weight", .{l}) catch "",
+            });
+            li.q_proj = findFirst(&pack, &.{
+                std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{l}) catch "",
+                std.fmt.bufPrint(&nb_alt, "model.layers.{d}.self_attn.q_proj.weight", .{l}) catch "",
+            });
+            li.k_proj = findFirst(&pack, &.{
+                std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{l}) catch "",
+                std.fmt.bufPrint(&nb_alt, "model.layers.{d}.self_attn.k_proj.weight", .{l}) catch "",
+            });
+            li.v_proj = findFirst(&pack, &.{
+                std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{l}) catch "",
+                std.fmt.bufPrint(&nb_alt, "model.layers.{d}.self_attn.v_proj.weight", .{l}) catch "",
+            });
+            li.o_proj = findFirst(&pack, &.{
+                std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{l}) catch "",
+                std.fmt.bufPrint(&nb_alt, "model.layers.{d}.self_attn.o_proj.weight", .{l}) catch "",
+            });
+            li.q_norm = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.q_norm.weight", .{l}) catch "");
+            li.k_norm = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.k_norm.weight", .{l}) catch "");
+
+            // Real Qwen4 GDN (linear_attention) tensors
+            li.gdn_qkv = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.in_proj_qkv.weight", .{l}) catch "");
+            li.gdn_z = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.in_proj_z.weight", .{l}) catch "");
+            li.gdn_a = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.in_proj_a.weight", .{l}) catch "");
+            li.gdn_b = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.in_proj_b.weight", .{l}) catch "");
+            li.gdn_a_log = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.A_log", .{l}) catch "");
+            li.gdn_dt_bias = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.dt_bias", .{l}) catch "");
+            li.gdn_norm = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.norm.weight", .{l}) catch "");
+            li.gdn_out = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.out_proj.weight", .{l}) catch "");
+            li.conv1d_w = findFirst(&pack, &.{
+                std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.conv1d.weight", .{l}) catch "",
+                std.fmt.bufPrint(&nb_alt, "model.layers.{d}.linear_attn.conv1d.weight", .{l}) catch "",
+            });
             if (li.q_proj) |qi| max_q_dim = @max(max_q_dim, pack.tensors[qi].rows);
-            li.conv1d_w = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.linear_attn.conv1d.weight", .{l}) catch "");
-            li.moe_gate = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.gate.weight", .{l}) catch "");
-            li.shared_gate = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.shared_expert.gate_proj.weight", .{l}) catch "");
-            li.shared_up = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.shared_expert.up_proj.weight", .{l}) catch "");
-            li.shared_down = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.shared_expert.down_proj.weight", .{l}) catch "");
+            if (li.gdn_out) |go| max_q_dim = @max(max_q_dim, pack.tensors[go].cols);
+
+            // Real Qwen4 MoE tensors (`mlp.*` + unpacked `L{N}.e{e}.*`, fallback `block_sparse_moe.*`)
+            li.moe_gate = findFirst(&pack, &.{
+                std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.gate.weight", .{l}) catch "",
+                std.fmt.bufPrint(&nb_alt, "model.layers.{d}.block_sparse_moe.gate.weight", .{l}) catch "",
+            });
+            li.shared_gate = findFirst(&pack, &.{
+                std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj.weight", .{l}) catch "",
+                std.fmt.bufPrint(&nb_alt, "model.layers.{d}.block_sparse_moe.shared_expert.gate_proj.weight", .{l}) catch "",
+            });
+            li.shared_up = findFirst(&pack, &.{
+                std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert.up_proj.weight", .{l}) catch "",
+                std.fmt.bufPrint(&nb_alt, "model.layers.{d}.block_sparse_moe.shared_expert.up_proj.weight", .{l}) catch "",
+            });
+            li.shared_down = findFirst(&pack, &.{
+                std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert.down_proj.weight", .{l}) catch "",
+                std.fmt.bufPrint(&nb_alt, "model.layers.{d}.block_sparse_moe.shared_expert.down_proj.weight", .{l}) catch "",
+            });
+            li.shared_expert_gate = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert_gate.weight", .{l}) catch "");
             if (li.shared_gate) |sg| max_inter = @max(max_inter, pack.tensors[sg].rows);
             if (li.moe_gate) |gidx| {
                 const n_exp = @min(@as(usize, pack.tensors[gidx].rows), 256);
                 for (0..n_exp) |e| {
-                    li.exp_gate[e] = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.experts.{d}.gate_proj.weight", .{ l, e }) catch "");
-                    li.exp_up[e] = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.experts.{d}.up_proj.weight", .{ l, e }) catch "");
-                    li.exp_down[e] = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.experts.{d}.down_proj.weight", .{ l, e }) catch "");
+                    li.exp_gate[e] = findFirst(&pack, &.{
+                        std.fmt.bufPrint(&nb, "L{d}.e{d}.gate", .{ l, e }) catch "",
+                        std.fmt.bufPrint(&nb_alt, "model.layers.{d}.block_sparse_moe.experts.{d}.gate_proj.weight", .{ l, e }) catch "",
+                    });
+                    li.exp_up[e] = findFirst(&pack, &.{
+                        std.fmt.bufPrint(&nb, "L{d}.e{d}.up", .{ l, e }) catch "",
+                        std.fmt.bufPrint(&nb_alt, "model.layers.{d}.block_sparse_moe.experts.{d}.up_proj.weight", .{ l, e }) catch "",
+                    });
+                    li.exp_down[e] = findFirst(&pack, &.{
+                        std.fmt.bufPrint(&nb, "L{d}.e{d}.down", .{ l, e }) catch "",
+                        std.fmt.bufPrint(&nb_alt, "model.layers.{d}.block_sparse_moe.experts.{d}.down_proj.weight", .{ l, e }) catch "",
+                    });
                     if (li.exp_gate[e]) |eg| max_inter = @max(max_inter, pack.tensors[eg].rows);
                 }
             }
@@ -662,8 +757,24 @@ pub const LoadedModel = struct {
                         }
                     } else if (self.kv_caches[l]) |*kv| {
                         const n_qh = @max(1, q_dim / kv.head_dim);
-                        for (0..n_qh) |qh| attn.applyRope(q_slice[qh * kv.head_dim ..][0..kv.head_dim], self.pos, 10_000_000.0);
-                        for (0..kv.n_kv_heads) |kvh| attn.applyRope(k_slice[kvh * kv.head_dim ..][0..kv.head_dim], self.pos, 10_000_000.0);
+                        const qn_w = if (li.q_norm) |qi| self.tensorF16(qi) else null;
+                        const kn_w = if (li.k_norm) |ki| self.tensorF16(ki) else null;
+                        // Qwen4 partial_rotary_factor = 0.25 on head_dim=256 (first 64 dims rotated)
+                        const rope_dim: usize = if (kv.head_dim >= 256) kv.head_dim / 4 else kv.head_dim;
+                        for (0..n_qh) |qh| {
+                            const h_slice = q_slice[qh * kv.head_dim ..][0..kv.head_dim];
+                            if (qn_w) |w| {
+                                if (w.len == kv.head_dim) rmsNorm(h_slice, w, h_slice);
+                            }
+                            attn.applyRope(h_slice[0..rope_dim], self.pos, 10_000_000.0);
+                        }
+                        for (0..kv.n_kv_heads) |kvh| {
+                            const h_slice = k_slice[kvh * kv.head_dim ..][0..kv.head_dim];
+                            if (kn_w) |w| {
+                                if (w.len == kv.head_dim) rmsNorm(h_slice, w, h_slice);
+                            }
+                            attn.applyRope(h_slice[0..rope_dim], self.pos, 10_000_000.0);
+                        }
                         if (self.pos < kv.max_seq) kv.append(self.pos, k_slice, v_slice);
                         causalGqaF16(kv, q_slice, n_qh, self.attn_scores, attn_out);
                     }
@@ -828,7 +939,17 @@ pub const LoadedModel = struct {
                             };
                             ExpertJob.run(&sj);
                             if (sj.ok) {
-                                for (0..self.hidden) |j| self.scratch_a[j] += self.scratch_c[j];
+                                var sg_scale: f32 = 1.0;
+                                if (li.shared_expert_gate) |sgi| {
+                                    if (self.tensorF16(sgi)) |gw| {
+                                        if (gw.len >= self.hidden) {
+                                            var dot: f32 = 0.0;
+                                            for (0..self.hidden) |j| dot += quarry_f16_to_f32(gw[j]) * self.scratch_b[j];
+                                            sg_scale = 1.0 / (1.0 + @exp(-dot));
+                                        }
+                                    }
+                                }
+                                for (0..self.hidden) |j| self.scratch_a[j] += sg_scale * self.scratch_c[j];
                                 ran_any = true;
                             }
                         }
@@ -1080,6 +1201,67 @@ test "LoadedModel: asymmetric Qwen4 GQA shape (hidden=128, q_dim=256, kv_dim=64,
     try std.testing.expectEqual(@as(usize, 256), lm.max_q_dim);
     try std.testing.expectEqual(@as(usize, 2), lm.kv_caches[3].?.n_kv_heads);
     try std.testing.expectEqual(@as(usize, 32), lm.kv_caches[3].?.head_dim);
+
+    const out = try lm.generate(alloc, &.{ 1, 2, 3 }, 3, null, .{ .temperature = 0.0 });
+    defer alloc.free(out);
+    try std.testing.expectEqual(@as(usize, 3), out.len);
+}
+
+test "LoadedModel: exact OBLITERATUS/Qwen4-35B-A3B-OBLITERATED schema (model.language_model.*, q_norm/k_norm, shared_expert_gate, L{N}.e{e})" {
+    const alloc = std.testing.allocator;
+    const vocab: usize = 8;
+    const hidden: usize = 128;
+
+    const emb = try alloc.alloc(u16, vocab * hidden);
+    defer alloc.free(emb);
+    for (emb, 0..) |*v, i| v.* = quarry_f32_to_f16(@sin(@as(f32, @floatFromInt(i + 1)) * 0.13) * 0.4);
+    const id_f16 = try alloc.alloc(u16, hidden * hidden);
+    defer alloc.free(id_f16);
+    for (0..hidden) |r| {
+        for (0..hidden) |c| id_f16[r * hidden + c] = quarry_f32_to_f16(if (r == c) 0.3 else 0.0);
+    }
+    const norm = try alloc.alloc(u16, hidden);
+    defer alloc.free(norm);
+    @memset(norm, quarry_f32_to_f16(1.0));
+    const qk_norm = try alloc.alloc(u16, 64);
+    defer alloc.free(qk_norm);
+    @memset(qk_norm, quarry_f32_to_f16(1.0));
+    const gate_w = try alloc.alloc(u16, 2 * hidden);
+    defer alloc.free(gate_w);
+    @memset(gate_w, quarry_f32_to_f16(0.1));
+
+    const tensors = [_]qpk.WriteTensor{
+        .{ .name = "model.language_model.embed_tokens.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = vocab, .cols = hidden, .data = std.mem.sliceAsBytes(emb) },
+        .{ .name = "lm_head.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = vocab, .cols = hidden, .data = std.mem.sliceAsBytes(emb) },
+        .{ .name = "model.language_model.hyper_connection_mixer.hc_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.language_model.layers.0.mlp.gate.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 2, .cols = hidden, .data = std.mem.sliceAsBytes(gate_w) },
+        .{ .name = "L0.e0.gate", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "L0.e0.up", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "L0.e0.down", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "model.language_model.layers.0.mlp.shared_expert.up_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "model.language_model.layers.0.mlp.shared_expert.down_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "model.language_model.layers.0.mlp.shared_expert_gate.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.language_model.layers.1.attn_hyper_connection.hc_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.language_model.layers.2.attn_hyper_connection.hc_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.language_model.layers.3.self_attn.q_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "model.language_model.layers.3.self_attn.k_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "model.language_model.layers.3.self_attn.v_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "model.language_model.layers.3.self_attn.o_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "model.language_model.layers.3.self_attn.q_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = 64, .data = std.mem.sliceAsBytes(qk_norm) },
+        .{ .name = "model.language_model.layers.3.self_attn.k_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = 64, .data = std.mem.sliceAsBytes(qk_norm) },
+    };
+    const blob = try qpk.writeMem(alloc, @splat(5), @splat(6), 123, &tensors);
+    defer alloc.free(blob);
+
+    const pack = try qpk.openMem(alloc, blob, true);
+    var lm = try LoadedModel.fromPackOpts(alloc, pack, .{ .cpu_only = true, .max_seq = 64 });
+    defer lm.deinit();
+    try std.testing.expectEqual(@as(usize, 4), lm.n_layers);
+    try std.testing.expect(lm.layers[0].shared_expert_gate != null);
+    try std.testing.expect(lm.layers[3].q_norm != null);
 
     const out = try lm.generate(alloc, &.{ 1, 2, 3 }, 3, null, .{ .temperature = 0.0 });
     defer alloc.free(out);
