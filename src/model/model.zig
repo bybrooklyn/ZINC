@@ -344,8 +344,8 @@ pub const HybridStudent = struct {
             for (0..r.k) |slot| {
                 const exp = &blk.experts[r.ids[slot]];
                 const w = r.weights[slot];
-                bp3.quarry_gemv_bp3_zen5_asm(&exp.gate.mat, sc.aq_h.ptr, sc.sa_h.ptr, asc_h, sc.gate.ptr);
-                bp3.quarry_gemv_bp3_zen5_asm(&exp.up.mat, sc.aq_h.ptr, sc.sa_h.ptr, asc_h, sc.up.ptr);
+                bp3.gemvBest(&exp.gate.mat, sc.aq_h.ptr, sc.sa_h.ptr, asc_h, sc.gate.ptr);
+                bp3.gemvBest(&exp.up.mat, sc.aq_h.ptr, sc.sa_h.ptr, asc_h, sc.up.ptr);
                 for (0..self.shape.ffn) |i| sc.gate[i] = silu(sc.gate[i]) * sc.up[i];
                 const asc_f = quarry_quantize_act_i8(sc.gate.ptr, self.shape.ffn, sc.aq_f.ptr, sc.sa_f.ptr);
                 q4.qwen4_gemv_q4_avx512(&exp.down.mat, sc.aq_f.ptr, sc.sa_f.ptr, asc_f, sc.down.ptr);

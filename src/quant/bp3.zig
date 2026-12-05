@@ -135,7 +135,7 @@ pub fn runBench(alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
 
     quarry_gemv_bp3_oracle(&m.mat, aq.ptr, sa.ptr, 0.01, y_ref.ptr);
     quarry_gemv_bp3_avx512(&m.mat, aq.ptr, sa.ptr, 0.01, y_c23.ptr);
-    quarry_gemv_bp3_zen5_asm(&m.mat, aq.ptr, sa.ptr, 0.01, y_asm.ptr);
+    gemvBest(&m.mat, aq.ptr, sa.ptr, 0.01, y_asm.ptr);
     if (!std.mem.eql(u8, std.mem.sliceAsBytes(y_ref), std.mem.sliceAsBytes(y_c23))) return error.OracleMismatchC23;
     if (!std.mem.eql(u8, std.mem.sliceAsBytes(y_ref), std.mem.sliceAsBytes(y_asm))) return error.OracleMismatchAsm;
 
@@ -149,9 +149,9 @@ pub fn runBench(alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
     for (0..5000) |_| quarry_gemv_bp3_avx512(&m.mat, aq.ptr, sa.ptr, 0.01, y_c23.ptr);
     const g_c23 = (macs * 5000.0) / ((qwen4_now_sec() - c0) * 1e9);
 
-    for (0..200) |_| quarry_gemv_bp3_zen5_asm(&m.mat, aq.ptr, sa.ptr, 0.01, y_asm.ptr);
+    for (0..200) |_| gemvBest(&m.mat, aq.ptr, sa.ptr, 0.01, y_asm.ptr);
     const a0 = qwen4_now_sec();
-    for (0..5000) |_| quarry_gemv_bp3_zen5_asm(&m.mat, aq.ptr, sa.ptr, 0.01, y_asm.ptr);
+    for (0..5000) |_| gemvBest(&m.mat, aq.ptr, sa.ptr, 0.01, y_asm.ptr);
     const g_asm = (macs * 5000.0) / ((qwen4_now_sec() - a0) * 1e9);
 
     try w.print("gemv_bp3 (2048x512, core 0, bit-exact):\n", .{});

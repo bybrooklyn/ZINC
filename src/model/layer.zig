@@ -188,8 +188,8 @@ pub const MoeLayerStudent = struct {
         for (0..route.k) |slot| {
             const exp = &self.experts[route.ids[slot]];
             const w = route.weights[slot];
-            bp3.quarry_gemv_bp3_zen5_asm(&exp.gate.mat, aq_h.ptr, sa_h.ptr, asc_h, gate.ptr);
-            bp3.quarry_gemv_bp3_zen5_asm(&exp.up.mat, aq_h.ptr, sa_h.ptr, asc_h, up.ptr);
+            bp3.gemvBest(&exp.gate.mat, aq_h.ptr, sa_h.ptr, asc_h, gate.ptr);
+            bp3.gemvBest(&exp.up.mat, aq_h.ptr, sa_h.ptr, asc_h, up.ptr);
             for (0..ffn) |i| gate[i] = silu(gate[i]) * up[i];
             const asc_f = quarry_quantize_act_i8(gate.ptr, ffn, aq_f.ptr, sa_f.ptr);
             q4.qwen4_gemv_q4_avx512(&exp.down.mat, aq_f.ptr, sa_f.ptr, asc_f, down.ptr);

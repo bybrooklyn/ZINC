@@ -1,11 +1,13 @@
 #define _GNU_SOURCE
 #include "hw_probe.h"
 
+#if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
+#include <immintrin.h>
+#endif
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <immintrin.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
@@ -46,6 +48,7 @@ bool qwen4_set_high_priority(int target_nice, int *out_actual_nice) {
 
 void qwen4_probe_cpu_flags(Qwen4CpuFlags *out) {
     memset(out, 0, sizeof(*out));
+#if defined(__x86_64__) || defined(__i386__)
     unsigned a = 0, b = 0, c = 0, d = 0;
     if (__get_cpuid(1, &a, &b, &c, &d)) out->has_f16c = (c & (1u << 29)) != 0;
     if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) {
@@ -56,6 +59,7 @@ void qwen4_probe_cpu_flags(Qwen4CpuFlags *out) {
         out->has_avx512vnni  = (c & (1u << 11)) != 0;
     }
     if (__get_cpuid_count(7, 1, &a, &b, &c, &d)) out->has_avx512bf16 = (a & (1u << 5)) != 0;
+#endif
 }
 
 void qwen4_probe_hugepages(Qwen4HugepageProbe *out) {
@@ -140,6 +144,7 @@ static void *ddr_worker(void *arg) {
     for (size_t i = w->s; i < w->e; i++) w->a[i] = 0.0;
     pthread_barrier_wait(w->bar);
 
+#if defined(__AVX512F__)
     __m512d vs = _mm512_set1_pd(3.0);
     for (size_t i = w->s; i + 8 <= w->e; i += 8) {
         _mm512_stream_pd(w->a + i, _mm512_fmadd_pd(vs, _mm512_loadu_pd(w->c + i), _mm512_loadu_pd(w->b + i)));
@@ -180,6 +185,64 @@ static void *ddr_worker(void *arg) {
     double tmp[8];
     _mm512_storeu_pd(tmp, _mm512_add_pd(_mm512_add_pd(r0, r1), _mm512_add_pd(r2, r3)));
     w->sink = tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+#elif defined(__AVX2__)
+    __m256d vs = _mm256_set1_pd(3.0);
+    for (size_t i = w->s; i + 4 <= w->e; i += 4) {
+        _mm256_stream_pd(w->a + i, _mm256_add_pd(_mm256_mul_pd(vs, _mm256_loadu_pd(w->c + i)), _mm256_loadu_pd(w->b + i)));
+    }
+    _mm_sfence();
+    pthread_barrier_wait(w->bar);
+
+    double t0 = qwen4_now_sec();
+    for (int it = 0; it < w->iters; it++) {
+        for (size_t i = w->s; i + 4 <= w->e; i += 4) {
+            _mm256_stream_pd(w->a + i, _mm256_add_pd(_mm256_mul_pd(vs, _mm256_loadu_pd(w->c + i)), _mm256_loadu_pd(w->b + i)));
+        }
+        _mm_sfence();
+        pthread_barrier_wait(w->bar);
+    }
+    w->triad_sec = qwen4_now_sec() - t0;
+
+    __m256d r0 = _mm256_setzero_pd(), r1 = _mm256_setzero_pd();
+    pthread_barrier_wait(w->bar);
+    double rt0 = qwen4_now_sec();
+    for (int it = 0; it < w->iters; it++) {
+        for (size_t i = w->s; i + 8 <= w->e; i += 8) {
+            r0 = _mm256_add_pd(r0, _mm256_loadu_pd(w->b + i));
+            r1 = _mm256_add_pd(r1, _mm256_loadu_pd(w->b + i + 4));
+        }
+        for (size_t i = w->s; i + 8 <= w->e; i += 8) {
+            r0 = _mm256_add_pd(r0, _mm256_loadu_pd(w->c + i));
+            r1 = _mm256_add_pd(r1, _mm256_loadu_pd(w->c + i + 4));
+        }
+        pthread_barrier_wait(w->bar);
+    }
+    w->read_sec = qwen4_now_sec() - rt0;
+
+    double tmp[4];
+    _mm256_storeu_pd(tmp, _mm256_add_pd(r0, r1));
+    w->sink = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+#else
+    for (size_t i = w->s; i < w->e; i++) w->a[i] = w->b[i] + 3.0 * w->c[i];
+    pthread_barrier_wait(w->bar);
+
+    double t0 = qwen4_now_sec();
+    for (int it = 0; it < w->iters; it++) {
+        for (size_t i = w->s; i < w->e; i++) w->a[i] = w->b[i] + 3.0 * w->c[i];
+        pthread_barrier_wait(w->bar);
+    }
+    w->triad_sec = qwen4_now_sec() - t0;
+
+    double acc = 0.0;
+    pthread_barrier_wait(w->bar);
+    double rt0 = qwen4_now_sec();
+    for (int it = 0; it < w->iters; it++) {
+        for (size_t i = w->s; i < w->e; i++) acc += w->b[i] + w->c[i];
+        pthread_barrier_wait(w->bar);
+    }
+    w->read_sec = qwen4_now_sec() - rt0;
+    w->sink = acc;
+#endif
     return nullptr;
 }
 

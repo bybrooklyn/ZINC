@@ -302,6 +302,7 @@ pub const LoadedModel = struct {
     pack: qpk.Pack,
     vocab_size: usize,
     hidden: usize,
+    max_q_dim: usize,
     max_inter: usize,
     n_layers: usize,
     embed_idx: usize,
@@ -325,6 +326,7 @@ pub const LoadedModel = struct {
     scratch_q: []f32,
     scratch_k: []f32,
     scratch_v: []f32,
+    scratch_attn_out: []f32,
     attn_scores: []f32,
     moe_aq: []align(64) i8,
     moe_sa: []align(64) i32,
@@ -389,6 +391,7 @@ pub const LoadedModel = struct {
 
         const layers = try alloc.alloc(LayerIndex, n_layers);
         errdefer alloc.free(layers);
+        var max_q_dim: usize = hidden;
         var max_inter: usize = hidden;
         var nb: [96]u8 = undefined;
         for (0..n_layers) |l| {
@@ -399,6 +402,7 @@ pub const LoadedModel = struct {
             li.k_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.k_proj.weight", .{l}) catch "");
             li.v_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.v_proj.weight", .{l}) catch "");
             li.o_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.o_proj.weight", .{l}) catch "");
+            if (li.q_proj) |qi| max_q_dim = @max(max_q_dim, pack.tensors[qi].rows);
             li.conv1d_w = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.linear_attn.conv1d.weight", .{l}) catch "");
             li.moe_gate = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.gate.weight", .{l}) catch "");
             li.shared_gate = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.shared_expert.gate_proj.weight", .{l}) catch "");
@@ -427,14 +431,17 @@ pub const LoadedModel = struct {
         @memset(conv_states, null);
         @memset(kv_caches, null);
 
-        const head_dim: usize = @min(hidden, 64);
-        const n_heads: usize = @max(1, hidden / head_dim);
+        const gdn_hd: usize = @min(hidden, 64);
+        const gdn_nh: usize = @max(1, hidden / gdn_hd);
         for (0..n_layers) |l| {
             if (l % 4 != 3) {
-                gdn_states[l] = try gdn.GdnState.init(alloc, n_heads, head_dim);
+                gdn_states[l] = try gdn.GdnState.init(alloc, gdn_nh, gdn_hd);
                 if (layers[l].conv1d_w != null) conv_states[l] = try gdn.Conv1dState.init(alloc, hidden);
             } else {
-                kv_caches[l] = try attn.KvCacheF16.init(alloc, opts.max_seq, 1, hidden);
+                const kv_dim: usize = if (layers[l].k_proj) |ki| pack.tensors[ki].rows else hidden;
+                const qsa_hd: usize = if (kv_dim >= 512 and kv_dim % 256 == 0) 256 else if (kv_dim >= 2 and kv_dim % 2 == 0) kv_dim / 2 else kv_dim;
+                const n_kv = @max(1, kv_dim / qsa_hd);
+                kv_caches[l] = try attn.KvCacheF16.init(alloc, opts.max_seq, n_kv, qsa_hd);
             }
         }
 
@@ -463,6 +470,7 @@ pub const LoadedModel = struct {
             .pack = pack,
             .vocab_size = vocab_size,
             .hidden = hidden,
+            .max_q_dim = max_q_dim,
             .max_inter = max_inter,
             .n_layers = n_layers,
             .embed_idx = embed_idx,
@@ -479,9 +487,10 @@ pub const LoadedModel = struct {
             .scratch_a = try alloc.alloc(f32, hidden),
             .scratch_b = try alloc.alloc(f32, hidden),
             .scratch_c = try alloc.alloc(f32, hidden),
-            .scratch_q = try alloc.alloc(f32, hidden),
-            .scratch_k = try alloc.alloc(f32, hidden),
-            .scratch_v = try alloc.alloc(f32, hidden),
+            .scratch_q = try alloc.alloc(f32, max_q_dim),
+            .scratch_k = try alloc.alloc(f32, max_q_dim),
+            .scratch_v = try alloc.alloc(f32, max_q_dim),
+            .scratch_attn_out = try alloc.alloc(f32, max_q_dim),
             .attn_scores = try alloc.alloc(f32, opts.max_seq),
             .moe_aq = try alloc.alignedAlloc(i8, .@"64", ng_h * 128),
             .moe_sa = try alloc.alignedAlloc(i32, .@"64", ng_h),
@@ -524,6 +533,7 @@ pub const LoadedModel = struct {
         self.allocator.free(self.moe_sa);
         self.allocator.free(self.moe_aq);
         self.allocator.free(self.attn_scores);
+        self.allocator.free(self.scratch_attn_out);
         self.allocator.free(self.scratch_v);
         self.allocator.free(self.scratch_k);
         self.allocator.free(self.scratch_q);
@@ -611,25 +621,58 @@ pub const LoadedModel = struct {
 
             if (li.q_proj) |qidx| {
                 const td = self.pack.tensors[qidx];
-                if (td.rows == self.hidden and td.cols == self.hidden) {
-                    try matvecQpkScratch(&self.pack, qidx, self.scratch_b, self.moe_aq, self.moe_sa, self.scratch_q);
-                    if (li.k_proj) |kidx| try matvecQpkScratch(&self.pack, kidx, self.scratch_b, self.moe_aq, self.moe_sa, self.scratch_k) else @memcpy(self.scratch_k, self.scratch_q);
-                    if (li.v_proj) |vidx| try matvecQpkScratch(&self.pack, vidx, self.scratch_b, self.moe_aq, self.moe_sa, self.scratch_v) else @memcpy(self.scratch_v, self.scratch_b);
+                const q_dim: usize = td.rows;
+                if (td.cols == self.hidden and q_dim <= self.max_q_dim) {
+                    const q_slice = self.scratch_q[0..q_dim];
+                    try matvecQpkScratch(&self.pack, qidx, self.scratch_b, self.moe_aq, self.moe_sa, q_slice);
 
+                    const kv_dim: usize = if (li.k_proj) |ki| self.pack.tensors[ki].rows else q_dim;
+                    const k_slice = self.scratch_k[0..kv_dim];
+                    const v_slice = self.scratch_v[0..kv_dim];
+                    if (li.k_proj) |kidx| try matvecQpkScratch(&self.pack, kidx, self.scratch_b, self.moe_aq, self.moe_sa, k_slice) else @memcpy(k_slice, q_slice);
+                    if (li.v_proj) |vidx| try matvecQpkScratch(&self.pack, vidx, self.scratch_b, self.moe_aq, self.moe_sa, v_slice) else @memcpy(v_slice, self.scratch_b[0..@min(kv_dim, self.hidden)]);
+
+                    const attn_out = self.scratch_attn_out[0..q_dim];
                     if (self.gdn_states[l]) |*gs| {
-                        var alpha: [64]f32 = @splat(0.95);
-                        var beta: [64]f32 = @splat(0.25);
-                        gdn.stepHeads(gs, self.scratch_q, self.scratch_k, self.scratch_v, alpha[0..gs.n_heads], beta[0..gs.n_heads], self.scratch_a);
+                        if (q_dim == self.hidden and kv_dim == self.hidden) {
+                            if (self.conv_states[l]) |*cs| {
+                                if (li.conv1d_w) |cidx| {
+                                    if (self.tensorF16(cidx)) |cw_f16| {
+                                        if (cw_f16.len >= self.hidden * 4) {
+                                            var cw_tmp: [4]f32 = undefined;
+                                            for (0..self.hidden) |c| {
+                                                for (0..4) |k| cw_tmp[k] = quarry_f16_to_f32(cw_f16[c * 4 + k]);
+                                                const h0 = cs.buf[0 * self.hidden + c];
+                                                const h1 = cs.buf[1 * self.hidden + c];
+                                                const h2 = cs.buf[2 * self.hidden + c];
+                                                const xc = q_slice[c];
+                                                const acc = h0 * cw_tmp[0] + h1 * cw_tmp[1] + h2 * cw_tmp[2] + xc * cw_tmp[3];
+                                                q_slice[c] = acc / (1.0 + @exp(-acc));
+                                                cs.buf[0 * self.hidden + c] = h1;
+                                                cs.buf[1 * self.hidden + c] = h2;
+                                                cs.buf[2 * self.hidden + c] = xc;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            var alpha: [64]f32 = @splat(0.95);
+                            var beta: [64]f32 = @splat(0.25);
+                            gdn.stepHeads(gs, q_slice, k_slice, v_slice, alpha[0..gs.n_heads], beta[0..gs.n_heads], attn_out);
+                        }
                     } else if (self.kv_caches[l]) |*kv| {
-                        const n_qh = @max(1, self.hidden / kv.head_dim);
-                        for (0..n_qh) |qh| attn.applyRope(self.scratch_q[qh * kv.head_dim ..][0..kv.head_dim], self.pos, 10_000_000.0);
-                        for (0..kv.n_kv_heads) |kvh| attn.applyRope(self.scratch_k[kvh * kv.head_dim ..][0..kv.head_dim], self.pos, 10_000_000.0);
-                        if (self.pos < kv.max_seq) kv.append(self.pos, self.scratch_k, self.scratch_v);
-                        causalGqaF16(kv, self.scratch_q, n_qh, self.attn_scores, self.scratch_a);
+                        const n_qh = @max(1, q_dim / kv.head_dim);
+                        for (0..n_qh) |qh| attn.applyRope(q_slice[qh * kv.head_dim ..][0..kv.head_dim], self.pos, 10_000_000.0);
+                        for (0..kv.n_kv_heads) |kvh| attn.applyRope(k_slice[kvh * kv.head_dim ..][0..kv.head_dim], self.pos, 10_000_000.0);
+                        if (self.pos < kv.max_seq) kv.append(self.pos, k_slice, v_slice);
+                        causalGqaF16(kv, q_slice, n_qh, self.attn_scores, attn_out);
                     }
                     if (li.o_proj) |oidx| {
-                        try matvecQpkScratch(&self.pack, oidx, self.scratch_a, self.moe_aq, self.moe_sa, self.scratch_b);
-                        hc.postMix(self.session.streams, self.scratch_b, &mix_seq);
+                        const otd = self.pack.tensors[oidx];
+                        if (otd.rows == self.hidden and otd.cols == q_dim) {
+                            try matvecQpkScratch(&self.pack, oidx, attn_out, self.moe_aq, self.moe_sa, self.scratch_b);
+                            hc.postMix(self.session.streams, self.scratch_b, &mix_seq);
+                        }
                     }
                 }
             } else if (li.o_proj) |oidx| {
@@ -986,4 +1029,59 @@ test "LoadedModel: zero-alloc 4-layer Qwen4 + unified 256-token KV+GDN prefix ca
     defer alloc.free(g2);
     try std.testing.expectEqual(@as(usize, 256), lm.session.last_prefix_hit_tokens);
     try std.testing.expectEqual(@as(u64, 1), lm.session.total_prefix_hits);
+}
+
+test "LoadedModel: asymmetric Qwen4 GQA shape (hidden=128, q_dim=256, kv_dim=64, 8Q:2KV heads)" {
+    const alloc = std.testing.allocator;
+    const vocab: usize = 8;
+    const hidden: usize = 128;
+    const q_dim: usize = 256;
+    const kv_dim: usize = 64;
+
+    const emb = try alloc.alloc(u16, vocab * hidden);
+    defer alloc.free(emb);
+    for (emb, 0..) |*v, i| v.* = quarry_f32_to_f16(@sin(@as(f32, @floatFromInt(i + 1)) * 0.1) * 0.3);
+
+    const wq = try alloc.alloc(u16, q_dim * hidden);
+    defer alloc.free(wq);
+    @memset(wq, quarry_f32_to_f16(0.05));
+    const wk = try alloc.alloc(u16, kv_dim * hidden);
+    defer alloc.free(wk);
+    @memset(wk, quarry_f32_to_f16(0.05));
+    const wv = try alloc.alloc(u16, kv_dim * hidden);
+    defer alloc.free(wv);
+    @memset(wv, quarry_f32_to_f16(0.05));
+    const wo = try alloc.alloc(u16, hidden * q_dim);
+    defer alloc.free(wo);
+    @memset(wo, quarry_f32_to_f16(0.02));
+    const norm = try alloc.alloc(u16, hidden);
+    defer alloc.free(norm);
+    @memset(norm, quarry_f32_to_f16(1.0));
+
+    // 4 layers: layers 0..2 GDN, layer 3 asymmetric QSA (q_dim=256, kv_dim=64 -> 8 Q heads, 2 KV heads, head_dim=32)
+    const tensors = [_]qpk.WriteTensor{
+        .{ .name = "model.embed_tokens.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = vocab, .cols = hidden, .data = std.mem.sliceAsBytes(emb) },
+        .{ .name = "model.layers.0.input_layernorm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.layers.1.input_layernorm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.layers.2.input_layernorm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.layers.3.self_attn.q_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = q_dim, .cols = hidden, .data = std.mem.sliceAsBytes(wq) },
+        .{ .name = "model.layers.3.self_attn.k_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = kv_dim, .cols = hidden, .data = std.mem.sliceAsBytes(wk) },
+        .{ .name = "model.layers.3.self_attn.v_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = kv_dim, .cols = hidden, .data = std.mem.sliceAsBytes(wv) },
+        .{ .name = "model.layers.3.self_attn.o_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = q_dim, .data = std.mem.sliceAsBytes(wo) },
+        .{ .name = "model.norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+    };
+    const blob = try qpk.writeMem(alloc, @splat(3), @splat(4), 99, &tensors);
+    defer alloc.free(blob);
+
+    const pack = try qpk.openMem(alloc, blob, true);
+    var lm = try LoadedModel.fromPackOpts(alloc, pack, .{ .cpu_only = true, .max_seq = 64 });
+    defer lm.deinit();
+
+    try std.testing.expectEqual(@as(usize, 256), lm.max_q_dim);
+    try std.testing.expectEqual(@as(usize, 2), lm.kv_caches[3].?.n_kv_heads);
+    try std.testing.expectEqual(@as(usize, 32), lm.kv_caches[3].?.head_dim);
+
+    const out = try lm.generate(alloc, &.{ 1, 2, 3 }, 3, null, .{ .temperature = 0.0 });
+    defer alloc.free(out);
+    try std.testing.expectEqual(@as(usize, 3), out.len);
 }

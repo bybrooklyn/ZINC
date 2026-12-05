@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
         "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-fast-math", "-ffp-contract=off",
     };
     const native_flags: []const []const u8 = &.{
-        "-std=c23", "-O3", "-march=native", "-Wall", "-Wextra", "-Werror", "-fno-fast-math", "-ffp-contract=off",
+        "-std=c23", "-O3", "-Wall", "-Wextra", "-Werror", "-fno-fast-math", "-ffp-contract=off",
     };
 
     const lib = b.addModule("qwen4", .{

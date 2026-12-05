@@ -425,6 +425,43 @@ fn wantsStream(req: []const u8) bool {
         std.mem.indexOf(u8, req, "\"stream\": true") != null;
 }
 
+const sampler = @import("../tok/sampler.zig");
+
+const ReqGenParams = struct {
+    max_tokens: usize,
+    sample: sampler.SampleParams,
+};
+
+fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize) ReqGenParams {
+    var out = ReqGenParams{ .max_tokens = default_max, .sample = .{ .temperature = 0.0 } };
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return out;
+    defer parsed.deinit();
+    if (parsed.value != .object) return out;
+    const obj = parsed.value.object;
+    if (obj.get("max_tokens") orelse obj.get("max_completion_tokens")) |mt| {
+        if (mt == .integer and mt.integer > 0) {
+            out.max_tokens = @min(@as(usize, @intCast(mt.integer)), 16384);
+        }
+    }
+    if (obj.get("temperature")) |t| {
+        const tf: f32 = switch (t) {
+            .float => @floatCast(t.float),
+            .integer => @floatFromInt(t.integer),
+            else => 0.0,
+        };
+        out.sample.temperature = std.math.clamp(tf, 0.0, 2.0);
+    }
+    if (obj.get("top_p")) |tp| {
+        const pf: f32 = switch (tp) {
+            .float => @floatCast(tp.float),
+            .integer => @floatFromInt(tp.integer),
+            else => 0.95,
+        };
+        out.sample.top_p = std.math.clamp(pf, 0.05, 1.0);
+    }
+    return out;
+}
+
 pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !struct { status: []const u8, content_type: []const u8, body: []u8 } {
     if (!isAllowedLocalOrigin(req)) {
         return .{
@@ -461,6 +498,7 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
 
         const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
         const req_body = if (body_off) |o| req[o + 4 ..] else "";
+        const gp = parseGenParams(alloc, req_body, cfg.max_tokens);
         const prompt = try chat_template.formatFromRequestJson(alloc, req_body);
         defer alloc.free(prompt);
 
@@ -468,11 +506,11 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
             const prompt_ids = try tok.encode(alloc, prompt);
             defer alloc.free(prompt_ids);
             const stop_id = tok.special_to_id.get("<|im_end|>");
-            const gen_ids = try lm.generate(alloc, prompt_ids, cfg.max_tokens, stop_id, .{ .temperature = 0.0 });
+            const gen_ids = try lm.generate(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample);
             defer alloc.free(gen_ids);
             break :blk try tok.decode(alloc, gen_ids);
         } else blk: {
-            const gen_ids = try lm.generate(alloc, &.{1}, @min(cfg.max_tokens, 16), null, .{ .temperature = 0.0 });
+            const gen_ids = try lm.generate(alloc, &.{1}, @min(gp.max_tokens, 16), null, gp.sample);
             defer alloc.free(gen_ids);
             break :blk try std.fmt.allocPrint(alloc, "generated {d} tokens (pass --tokenizer tokenizer.json to decode text)<|im_end|>", .{gen_ids.len});
         };
@@ -536,7 +574,10 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Loaded
             }
         }
         fn onToken(self: *@This(), id: u32) !void {
-            try self.dec.feed(self.tok.tokenBytes(id), self, onEvent);
+            var tmp: std.ArrayList(u8) = .empty;
+            defer tmp.deinit(self.alloc);
+            try self.tok.appendDecodedToken(self.alloc, &tmp, id);
+            try self.dec.feed(tmp.items, self, onEvent);
         }
     };
 
@@ -622,7 +663,10 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Loa
             }
         }
         fn onToken(self: *@This(), id: u32) !void {
-            try self.dec.feed(self.tok.tokenBytes(id), self, onEvent);
+            var tmp: std.ArrayList(u8) = .empty;
+            defer tmp.deinit(self.alloc);
+            try self.tok.appendDecodedToken(self.alloc, &tmp, id);
+            try self.dec.feed(tmp.items, self, onEvent);
         }
     };
 

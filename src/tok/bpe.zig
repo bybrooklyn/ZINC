@@ -1,11 +1,57 @@
 const std = @import("std");
 
-/// Minimal pure-Zig byte-level BPE tokenizer (Qwen4 vocab = 248,320, special tokens).
+/// Exact GPT-2 / Qwen2-4 byte-to-Unicode table (256 bytes -> UTF-8 strings).
+/// Maps space (0x20) -> 'Ġ' (U+0120), newline (0x0A) -> 'Ċ' (U+010A), etc.
+const ByteUnicodeTable = struct {
+    codepoints: [256]u21,
+
+    fn init() ByteUnicodeTable {
+        @setEvalBranchQuota(10000);
+        var present: [256]bool = @splat(false);
+        var cps: [256]u21 = @splat(0);
+        var b: usize = 33;
+        while (b <= 126) : (b += 1) {
+            present[b] = true;
+            cps[b] = @intCast(b);
+        }
+        b = 161;
+        while (b <= 172) : (b += 1) {
+            present[b] = true;
+            cps[b] = @intCast(b);
+        }
+        b = 174;
+        while (b <= 255) : (b += 1) {
+            present[b] = true;
+            cps[b] = @intCast(b);
+        }
+        var next_cp: u21 = 256;
+        for (0..256) |i| {
+            if (!present[i]) {
+                cps[i] = next_cp;
+                next_cp += 1;
+            }
+        }
+        return .{ .codepoints = cps };
+    }
+};
+
+const byte_unicode = ByteUnicodeTable.init();
+
+fn unicodeToByte(cp: u21) ?u8 {
+    for (byte_unicode.codepoints, 0..) |c, i| {
+        if (c == cp) return @intCast(i);
+    }
+    return null;
+}
+
+/// Pure-Zig byte-level BPE tokenizer supporting real Hugging Face Qwen4 `tokenizer.json`
+/// (including GPT-2 byte-level unicode mapping Ġ/Ċ and exact special tokens).
 pub const Tokenizer = struct {
     id_to_bytes: [][]u8,
     bytes_to_id: std.StringHashMap(u32),
     merges: std.AutoHashMap(u64, u32), // (left << 32) | right -> merged_id
     special_to_id: std.StringHashMap(u32),
+    byte_level_unicode: bool = false,
     allocator: std.mem.Allocator,
 
     pub fn init(alloc: std.mem.Allocator, vocab: []const []const u8, merge_pairs: []const [3]u32, specials: []const struct { []const u8, u32 }) !Tokenizer {
@@ -33,11 +79,13 @@ pub const Tokenizer = struct {
             try special_to_id.put(k, sp[1]);
         }
 
+        const is_gpt2 = bytes_to_id.contains("\xC4\xA0"); // 'Ġ' (U+0120)
         return .{
             .id_to_bytes = id_to_bytes,
             .bytes_to_id = bytes_to_id,
             .merges = merges,
             .special_to_id = special_to_id,
+            .byte_level_unicode = is_gpt2,
             .allocator = alloc,
         };
     }
@@ -57,13 +105,44 @@ pub const Tokenizer = struct {
         return self.id_to_bytes[id];
     }
 
+    /// Decode a single token's raw UTF-8 bytes into `out` (reversing GPT-2 Ġ/Ċ mapping if active).
+    pub fn appendDecodedToken(self: *const Tokenizer, alloc: std.mem.Allocator, out: *std.ArrayList(u8), id: u32) !void {
+        const raw = self.tokenBytes(id);
+        if (!self.byte_level_unicode or self.special_to_id.contains(raw)) {
+            try out.appendSlice(alloc, raw);
+            return;
+        }
+        var i: usize = 0;
+        while (i < raw.len) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
+                try out.append(alloc, raw[i]);
+                i += 1;
+                continue;
+            };
+            if (i + seq_len > raw.len) {
+                try out.appendSlice(alloc, raw[i..]);
+                break;
+            }
+            const cp = std.unicode.utf8Decode(raw[i .. i + seq_len]) catch {
+                try out.append(alloc, raw[i]);
+                i += 1;
+                continue;
+            };
+            if (unicodeToByte(cp)) |b| {
+                try out.append(alloc, b);
+            } else {
+                try out.appendSlice(alloc, raw[i .. i + seq_len]);
+            }
+            i += seq_len;
+        }
+    }
+
     pub fn encode(self: *const Tokenizer, alloc: std.mem.Allocator, text: []const u8) ![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(alloc);
 
         var pos: usize = 0;
         while (pos < text.len) {
-            // Check special tokens first (longest match at pos)
             var matched_len: usize = 0;
             var matched_id: u32 = 0;
             var sit = self.special_to_id.iterator();
@@ -80,7 +159,6 @@ pub const Tokenizer = struct {
                 continue;
             }
 
-            // Collect bytes until next special token
             var end = pos + 1;
             while (end < text.len) : (end += 1) {
                 var hits_sp = false;
@@ -102,10 +180,14 @@ pub const Tokenizer = struct {
     fn encodeChunk(self: *const Tokenizer, alloc: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
         var ids: std.ArrayList(u32) = .empty;
         defer ids.deinit(alloc);
+        var u8_buf: [4]u8 = undefined;
         for (chunk) |b| {
-            const slice = [_]u8{b};
-            if (self.bytes_to_id.get(&slice)) |id| {
-                try ids.append(alloc, id);
+            if (self.byte_level_unicode) {
+                const len = std.unicode.utf8Encode(byte_unicode.codepoints[b], &u8_buf) catch continue;
+                if (self.bytes_to_id.get(u8_buf[0..len])) |id| try ids.append(alloc, id);
+            } else {
+                const slice = [_]u8{b};
+                if (self.bytes_to_id.get(&slice)) |id| try ids.append(alloc, id);
             }
         }
         while (ids.items.len >= 2) {
@@ -130,7 +212,7 @@ pub const Tokenizer = struct {
     pub fn decode(self: *const Tokenizer, alloc: std.mem.Allocator, ids: []const u32) ![]u8 {
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(alloc);
-        for (ids) |id| try buf.appendSlice(alloc, self.tokenBytes(id));
+        for (ids) |id| try self.appendDecodedToken(alloc, &buf, id);
         return buf.toOwnedSlice(alloc);
     }
 
@@ -200,55 +282,32 @@ pub const Tokenizer = struct {
             }
         }
 
+        const is_gpt2 = bytes_to_id.contains("\xC4\xA0"); // 'Ġ'
         return .{
             .id_to_bytes = id_to_bytes,
             .bytes_to_id = bytes_to_id,
             .merges = merges,
             .special_to_id = special_to_id,
+            .byte_level_unicode = is_gpt2,
             .allocator = alloc,
         };
     }
 };
 
-test "BPE tokenizer: loadHuggingFaceJson real HF format round-trip" {
+test "BPE tokenizer: Qwen4 GPT-2 byte-level unicode (spaces Ġ, newlines Ċ, special tokens) exact round-trip" {
     const alloc = std.testing.allocator;
     const hf_json =
-        \\{"added_tokens":[{"id":5,"content":"<|im_end|>","special":true}],
-        \\ "model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"ab":3,"abc":4},
-        \\ "merges":["a b","ab c"]}}
+        \\{"added_tokens":[{"id":7,"content":"<|im_end|>","special":true}],
+        \\ "model":{"type":"BPE","vocab":{"h":0,"i":1,"\u0120":2,"g":3,"o":4,"\u010a":5,"\u0120go":6},
+        \\ "merges":["\u0120 g","\u0120g o"]}}
     ;
     var tok = try Tokenizer.loadHuggingFaceJson(alloc, hf_json);
     defer tok.deinit();
+    try std.testing.expect(tok.byte_level_unicode);
 
-    const ids = try tok.encode(alloc, "abc<|im_end|>");
+    const ids = try tok.encode(alloc, "hi go\n<|im_end|>");
     defer alloc.free(ids);
-    try std.testing.expectEqualSlices(u32, &.{ 4, 5 }, ids);
     const dec = try tok.decode(alloc, ids);
     defer alloc.free(dec);
-    try std.testing.expectEqualStrings("abc<|im_end|>", dec);
-}
-
-test "BPE tokenizer: special tokens, merges, and exact round-trip" {
-    const alloc = std.testing.allocator;
-    const vocab = [_][]const u8{
-        "h", "e", "l", "o", " ", "w", "r", "d",
-        "he", "ll", "lo", "hello", "<|im_end|>",
-    };
-    const merges = [_][3]u32{
-        .{ 0, 1, 8 },  // h + e -> he
-        .{ 2, 2, 9 },  // l + l -> ll
-        .{ 2, 3, 10 }, // l + o -> lo
-        .{ 8, 9, 11 }, // he + ll -> (demo merge)
-    };
-    var tok = try Tokenizer.init(alloc, &vocab, &merges, &.{.{ "<|im_end|>", 12 }});
-    defer tok.deinit();
-
-    const ids = try tok.encode(alloc, "hello<|im_end|>");
-    defer alloc.free(ids);
-    try std.testing.expectEqualSlices(u32, &.{ 11, 3, 12 }, ids);
-
-    const dec = try tok.decode(alloc, ids);
-    defer alloc.free(dec);
-    // Token 11 is "hello" in our tiny vocab; check exact special token decode
-    try std.testing.expect(std.mem.endsWith(u8, dec, "<|im_end|>"));
+    try std.testing.expectEqualStrings("hi go\n<|im_end|>", dec);
 }

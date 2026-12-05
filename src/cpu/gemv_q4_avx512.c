@@ -1,4 +1,5 @@
 #include "../quant/quant_q4.h"
+#include "../quant/quant_bp3.h"
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__F16C__)
 #include <immintrin.h>
