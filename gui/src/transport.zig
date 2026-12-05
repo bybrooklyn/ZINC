@@ -44,11 +44,12 @@ pub fn chat(
     io: std.Io,
     port: u16,
     cancel: *const Cancel,
-    prompt: []const u8,
+    messages: []const protocol.Message,
+    generation: protocol.Generation,
     context: anytype,
     comptime emit: fn (@TypeOf(context), ?[]const u8, ?[]const u8) anyerror!void,
 ) !u16 {
-    const request = try protocol.chatRequest(allocator, prompt);
+    const request = try protocol.chatRequest(allocator, messages, generation);
     defer allocator.free(request);
     var response = try Response.open(io, port, cancel, "POST", "/v1/chat/completions", request, null);
     defer response.close();
@@ -256,7 +257,7 @@ test "all requests compile and observe cancellation before connecting" {
     };
     try std.testing.expectError(error.Canceled, health(allocator, io, 8080, &cancel));
     try std.testing.expectError(error.Canceled, placement(allocator, io, 8080, &cancel));
-    try std.testing.expectError(error.Canceled, chat(allocator, io, 8080, &cancel, "test", {}, Sink.emit));
+    try std.testing.expectError(error.Canceled, chat(allocator, io, 8080, &cancel, &.{}, .{}, {}, Sink.emit));
 }
 
 test "keeps bytes read with the header and honors Content-Length" {

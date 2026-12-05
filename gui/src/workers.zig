@@ -3,21 +3,11 @@ const server = @import("server.zig");
 const transport = @import("transport.zig");
 
 const allocator = std.heap.page_allocator;
-pub const port_default = "8080";
+const protocol = @import("protocol.zig");
+const settings = @import("settings.zig");
 pub const prompt_limit = 8192;
-
-pub const Settings = struct {
-    binary: [4096]u8 = field(4096, (server.Config{}).binary),
-    model: [4096]u8 = @splat(0),
-    tokenizer: [4096]u8 = @splat(0),
-    port: [5]u8 = field(5, port_default),
-
-    fn field(comptime len: usize, comptime initial: []const u8) [len]u8 {
-        var bytes: [len]u8 = @splat(0);
-        @memcpy(bytes[0..initial.len], initial);
-        return bytes;
-    }
-};
+pub const turn_limit = 24;
+pub const output_limit = 32 * 1024;
 
 pub fn Text(comptime capacity: usize) type {
     return struct {
@@ -92,7 +82,7 @@ pub const Log = struct {
     }
 };
 
-pub const Task = enum { server, health, chat, placement };
+pub const Task = enum { server, health, chat, placement, save };
 
 pub const Job = struct {
     const State = enum(u32) { idle, running, finished, closing };
@@ -112,6 +102,10 @@ pub const Job = struct {
         self.cancel.store(true, .release);
     }
 
+    pub fn wait(self: *const Job, io: std.Io) void {
+        while (self.running()) io.futexWaitUncancelable(u32, &self.state.raw, @backingInt(State.running));
+    }
+
     fn set(self: *Job, io: std.Io, state: State) void {
         self.state.store(@backingInt(state), .release);
         io.futexWake(u32, &self.state.raw, 1);
@@ -120,17 +114,26 @@ pub const Job = struct {
 
 pub const Workers = struct {
     jobs: std.EnumArray(Task, Job) = .initFill(.{}),
-    settings: Settings = .{},
+    settings: settings.Settings = .{},
+    save_settings: settings.Settings = .{},
+    config_dir: ?[]const u8 = null,
+    save_result: anyerror!void = {},
     server_port: u16 = 8080,
     health_port: u16 = 8080,
     request_port: u16 = 8080,
     placement_port: u16 = 8080,
-    prompt: [prompt_limit]u8 = @splat(0),
+    messages: [turn_limit * 2]protocol.Message = undefined,
+    message_count: usize = 0,
+    generation: protocol.Generation = .{},
+    chat_started_ms: i64 = 0,
+    chat_finished_ms: i64 = 0,
+    first_text_ms: std.atomic.Value(i64) = .init(-1),
+    chat_io: std.Io = undefined,
 
     server_listening: std.atomic.Value(bool) = .init(false),
     log: Log = .{},
-    reply: Text(32 * 1024) = .{},
-    reasoning: Text(32 * 1024) = .{},
+    reply: Text(output_limit) = .{},
+    reasoning: Text(output_limit) = .{},
 
     server_result: anyerror!server.Result = .stopped,
     health_result: ?anyerror!transport.Health = null,
@@ -166,6 +169,7 @@ pub const Workers = struct {
                     self.run(io, task, &item.cancel);
                     // Shutdown can change the state while a request is active.
                     _ = item.state.cmpxchgStrong(@backingInt(Job.State.running), @backingInt(Job.State.finished), .release, .monotonic);
+                    io.futexWake(u32, &item.state.raw, 1);
                 },
             }
         }
@@ -183,12 +187,25 @@ pub const Workers = struct {
                 }, cancel, &events, ServerEvents.emit);
             },
             .health => self.health_result = transport.health(allocator, io, self.health_port, cancel),
-            .chat => self.chat_result = transport.chat(allocator, io, self.request_port, cancel, std.mem.sliceTo(&self.prompt, 0), self, chatEvent),
+            .chat => {
+                self.chat_io = io;
+                self.chat_started_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+                self.chat_result = transport.chat(allocator, io, self.request_port, cancel, self.messages[0..self.message_count], self.generation, self, chatEvent);
+                self.chat_finished_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+            },
+            .save => self.save_result = self.saveSettings(io),
             .placement => {
                 self.freePlacement();
                 self.placement_result = transport.placement(allocator, io, self.placement_port, cancel);
             },
         }
+    }
+
+    fn saveSettings(self: *Workers, io: std.Io) !void {
+        const path = self.config_dir orelse return error.ConfigDirectoryUnavailable;
+        var dir = try std.Io.Dir.cwd().createDirPathOpen(io, path, .{});
+        defer dir.close(io);
+        try self.save_settings.save(io, dir);
     }
 
     fn freePlacement(self: *Workers) void {
@@ -236,6 +253,11 @@ pub const Workers = struct {
     };
 
     fn chatEvent(self: *Workers, reply: ?[]const u8, reasoning: ?[]const u8) !void {
+        if (self.first_text_ms.load(.monotonic) == -1 and
+            ((reply orelse @as([]const u8, "")).len != 0 or (reasoning orelse @as([]const u8, "")).len != 0))
+        {
+            self.first_text_ms.store(std.Io.Clock.awake.now(self.chat_io).toMilliseconds() - self.chat_started_ms, .release);
+        }
         if (reply) |bytes| self.reply.append(bytes);
         if (reasoning) |bytes| self.reasoning.append(bytes);
     }
@@ -244,6 +266,8 @@ pub const Workers = struct {
 test {
     _ = server;
     _ = transport;
+    _ = settings;
+    _ = @import("markdown.zig");
 }
 
 test "server logs retain recent output and recognize split readiness line" {

@@ -104,12 +104,39 @@ pub const Placement = struct {
     }
 };
 
-pub fn chatRequest(allocator: Allocator, prompt: []const u8) ![]u8 {
+pub const Generation = @import("settings.zig").Generation;
+pub const Message = struct {
+    role: enum { user, assistant },
+    content: []const u8,
+};
+
+pub fn chatRequest(allocator: Allocator, messages: []const Message, generation: Generation) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, .{
-        .model = "qwen4-35b-a3b",
         .stream = true,
-        .messages = .{.{ .role = "user", .content = prompt }},
+        .messages = messages,
+        .max_tokens = generation.max_tokens,
+        .temperature = generation.temperature,
+        .top_p = generation.top_p,
     }, .{});
+}
+
+test "chat history serializes ordered roles and escaped content with generation settings" {
+    const allocator = std.testing.allocator;
+    const messages: []const Message = &.{
+        .{ .role = .user, .content = "First\nquestion" },
+        .{ .role = .assistant, .content = "A \"quoted\" answer" },
+        .{ .role = .user, .content = "Follow-up" },
+    };
+    const body = try chatRequest(allocator, messages, .{ .max_tokens = 128, .temperature = 1.25, .top_p = 0.8 });
+    defer allocator.free(body);
+    const Request = struct { stream: bool, messages: []Message, max_tokens: u16, temperature: f32, top_p: f32 };
+    const parsed = try std.json.parseFromSlice(Request, allocator, body, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.stream);
+    try std.testing.expectEqualDeep(messages, @as([]const Message, parsed.value.messages));
+    try std.testing.expectEqual(128, parsed.value.max_tokens);
+    try std.testing.expectEqual(@as(f32, 1.25), parsed.value.temperature);
+    try std.testing.expectEqual(@as(f32, 0.8), parsed.value.top_p);
 }
 
 pub const Sse = struct {
@@ -219,14 +246,6 @@ test "placement groups layers and sums reported bytes" {
     try std.testing.expectEqual(12, report.by_layout.get("bp3").?);
     try std.testing.expectEqual(0, report.layers.items[0].id);
     try std.testing.expectEqual(null, report.layers.items[1].experts[0].expert);
-}
-
-test "chat request escapes multiline input and requests streaming" {
-    const allocator = std.testing.allocator;
-    const body = try chatRequest(allocator, "a\n\"b\"");
-    defer allocator.free(body);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"stream\":true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "a\\n\\\"b\\\"") != null);
 }
 
 test "health retains exact engine telemetry after response buffer is released" {
