@@ -117,6 +117,7 @@ pub fn chatRequest(allocator: Allocator, messages: []const Message, generation: 
         .max_tokens = generation.max_tokens,
         .temperature = generation.temperature,
         .top_p = generation.top_p,
+        .reasoning_effort = if (generation.think) @tagName(generation.effort) else "off",
     }, .{});
 }
 
@@ -129,7 +130,7 @@ test "chat history serializes ordered roles and escaped content with generation 
     };
     const body = try chatRequest(allocator, messages, .{ .max_tokens = 128, .temperature = 1.25, .top_p = 0.8 });
     defer allocator.free(body);
-    const Request = struct { stream: bool, messages: []Message, max_tokens: u16, temperature: f32, top_p: f32 };
+    const Request = struct { stream: bool, messages: []Message, max_tokens: u16, temperature: f32, top_p: f32, reasoning_effort: []const u8 };
     const parsed = try std.json.parseFromSlice(Request, allocator, body, .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.stream);
@@ -137,6 +138,28 @@ test "chat history serializes ordered roles and escaped content with generation 
     try std.testing.expectEqual(128, parsed.value.max_tokens);
     try std.testing.expectEqual(@as(f32, 1.25), parsed.value.temperature);
     try std.testing.expectEqual(@as(f32, 0.8), parsed.value.top_p);
+}
+
+test "chat request sends the selected reasoning effort or off" {
+    const allocator = std.testing.allocator;
+    for ([_]struct { generation: Generation, effort: []const u8 }{
+        .{ .generation = .{}, .effort = "high" },
+        .{ .generation = .{ .effort = .xhigh }, .effort = "xhigh" },
+        .{ .generation = .{ .effort = .low }, .effort = "low" },
+        .{ .generation = .{ .think = false, .effort = .xhigh }, .effort = "off" },
+    }) |case| {
+        const body = try chatRequest(allocator, &.{}, case.generation);
+        defer allocator.free(body);
+        const parsed = try std.json.parseFromSlice(
+            struct { reasoning_effort: []const u8, max_tokens: u16 },
+            allocator,
+            body,
+            .{ .ignore_unknown_fields = true },
+        );
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(case.effort, parsed.value.reasoning_effort);
+        try std.testing.expectEqual(8192, parsed.value.max_tokens);
+    }
 }
 
 pub const Sse = struct {

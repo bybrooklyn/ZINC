@@ -3,10 +3,14 @@ const server = @import("server.zig");
 
 pub const Theme = enum { dark, light };
 
+pub const Effort = enum { xhigh, high, low };
+
 pub const Generation = struct {
-    max_tokens: u16 = 256,
+    max_tokens: u16 = 8192,
     temperature: f32 = 0,
     top_p: f32 = 0.95,
+    think: bool = true,
+    effort: Effort = .high,
 };
 
 pub const Settings = struct {
@@ -94,13 +98,15 @@ test "settings defaults, atomic save, reload, and corrupt file recovery" {
     defer tmp.cleanup();
     const io = std.testing.io;
     try std.testing.expectEqual(Theme.dark, Settings.load(io, tmp.dir).theme);
-    var value: Settings = .{ .theme = .light, .generation = .{ .max_tokens = 123, .temperature = 1.5 } };
+    var value: Settings = .{ .theme = .light, .generation = .{ .max_tokens = 123, .temperature = 1.5, .think = false, .effort = .xhigh } };
     try Settings.pathField(&value.model, "models/a \"b\".qpk");
     try Settings.pathField(&value.port, "65535");
     try value.save(io, tmp.dir);
     try std.testing.expectEqualDeep(value, Settings.load(io, tmp.dir));
     try (Settings{}).save(io, tmp.dir);
     try std.testing.expectEqualDeep(Settings{}, Settings.load(io, tmp.dir));
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"generation\":{\"max_tokens\":256}}" });
+    try std.testing.expectEqualDeep(Generation{ .max_tokens = 256 }, Settings.load(io, tmp.dir).generation);
     for ([_][]const u8{ "{", "{\"generation\":{\"top_p\":0}}", "{\"port\":0}" }) |bytes| {
         try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = bytes });
         try std.testing.expectEqualDeep(Settings{}, Settings.load(io, tmp.dir));

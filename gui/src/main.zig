@@ -118,10 +118,15 @@ fn makeTheme(mode: config.Theme) dvui.Theme {
         .fill_press = theme.border,
     };
     theme.highlight = .{ .fill = theme.focus, .text = if (dark) .fromHex("16100e") else white };
-    theme.font_body = theme.font_body.withSize(13);
-    theme.font_heading = theme.font_heading.withSize(13);
+    theme.embedded_fonts = &.{
+        .{ .family = dvui.Font.array("Adwaita Sans"), .bytes = @embedFile("fonts/AdwaitaSans-Regular.ttf") },
+        .{ .family = dvui.Font.array("Adwaita Sans"), .weight = .bold, .bytes = @embedFile("fonts/AdwaitaSans-Bold.ttf") },
+        .{ .family = dvui.Font.array("Adwaita Mono"), .bytes = @embedFile("fonts/AdwaitaMono-Regular.ttf") },
+    };
+    theme.font_body = .find(.{ .family = "Adwaita Sans", .size = 13 });
+    theme.font_heading = .find(.{ .family = "Adwaita Sans", .size = 13, .weight = .bold });
     theme.font_title = theme.font_heading.withSize(24);
-    theme.font_mono = theme.font_mono.withSize(12);
+    theme.font_mono = .find(.{ .family = "Adwaita Mono", .size = 12 });
     theme.corner = .round(6);
     return theme;
 }
@@ -316,6 +321,17 @@ const App = struct {
             button.deinit();
             if (!wide) dvui.tooltip(@src(), .{ .active_rect = rect }, "{s}", .{@tagName(page)}, .{ .id_extra = index });
         }
+
+        _ = dvui.spacer(@src(), .{ .expand = .vertical });
+        const dark = self.settings.theme == .dark;
+        const theme_label = if (dark) "Switch to light theme" else "Switch to dark theme";
+        if (dvui.buttonIcon(@src(), theme_label, if (dark) dvui.entypo.light_up else dvui.entypo.moon, .{}, .{}, .{
+            .margin = .{},
+            .padding = .all(8),
+            .min_size_content = .{ .w = 16, .h = 16 },
+            .color_fill = .{ .color = rail() },
+            .color_text = .{ .color = muted() },
+        })) self.toggleTheme();
     }
 
     fn drawStatus(self: *App) void {
@@ -359,9 +375,6 @@ const App = struct {
                 .padding = .{ .x = 12 },
             });
         }
-        _ = dvui.spacer(@src(), .{ .expand = .horizontal });
-        const theme_label = if (self.settings.theme == .dark) "Light mode" else "Dark mode";
-        if (dvui.button(@src(), theme_label, .{}, .{ .margin = .{}, .border = .all(1) })) self.toggleTheme();
     }
 
     fn drawServer(self: *App) void {
@@ -483,6 +496,8 @@ const App = struct {
             .max_tokens = std.fmt.parseInt(u16, std.mem.sliceTo(&self.max_tokens, 0), 10) catch return null,
             .temperature = std.fmt.parseFloat(f32, std.mem.sliceTo(&self.temperature, 0)) catch return null,
             .top_p = std.fmt.parseFloat(f32, std.mem.sliceTo(&self.top_p, 0)) catch return null,
+            .think = self.settings.generation.think,
+            .effort = self.settings.generation.effort,
         };
         return if (config.validGeneration(gen)) gen else null;
     }
@@ -506,12 +521,6 @@ const App = struct {
         input(@src(), "Model path", &self.settings.model, "Optional", false);
         input(@src(), "Tokenizer path", &self.settings.tokenizer, "Optional", false);
         input(@src(), "Port", &self.settings.port, null, true);
-        if (self.work.job(.server).running()) {
-            var note = dvui.textLayout(@src(), .{}, .{ .expand = .horizontal, .padding = .{}, .background = false });
-            note.addText("Server settings apply on the next start.", .{ .color_text = .{ .color = muted() } });
-            note.deinit();
-        }
-
         _ = dvui.spacer(@src(), .{ .min_size_content = .{ .h = 16 } });
         heading(@src(), "Generation");
         input(@src(), "Maximum tokens", &self.max_tokens, null, true);
@@ -521,9 +530,17 @@ const App = struct {
         const gen = self.generationFields();
         const port = std.fmt.parseInt(u16, std.mem.sliceTo(&self.settings.port, 0), 10) catch 0;
         const valid = gen != null and port != 0 and self.settings.binary[0] != 0;
-        if (action(@src(), "Save settings", valid, true)) {
-            self.settings.generation = gen.?;
-            self.saved_settings = self.settings;
+        var updated = self.saved_settings;
+        if (self.settings.binary[0] != 0) updated.binary = self.settings.binary;
+        updated.model = self.settings.model;
+        updated.tokenizer = self.settings.tokenizer;
+        if (port != 0) updated.port = self.settings.port;
+        if (gen) |generation| {
+            self.settings.generation = generation;
+            updated.generation = generation;
+        }
+        if (!std.meta.eql(updated, self.saved_settings)) {
+            self.saved_settings = updated;
             self.save_pending = true;
             self.dispatchSave();
         }
@@ -689,23 +706,55 @@ const App = struct {
         defer footer.deinit();
         const job = self.work.job(.chat);
         const can_send = self.chatAvailable() and prompt.len != 0;
+        if (dvui.checkbox(@src(), &self.settings.generation.think, "think", .{
+            .font = dvui.themeGet().font_mono,
+            .gravity_y = 0.5,
+            .margin = .{ .w = 6 },
+            .padding = .{ .w = 4 },
+        })) self.saveReasoningSettings();
+
+        var effort: usize = @backingInt(self.settings.generation.effort);
+        if (dvui.dropdown(@src(), &.{ "effort xhigh", "effort high", "effort low" }, .{ .choice = &effort }, .{}, .{
+            .font = dvui.themeGet().font_mono,
+            .gravity_y = 0.5,
+            .margin = .{},
+            .border = .all(1),
+            .color_fill_hover = .{ .color = selected() },
+            .color_text_hover = .{ .color = dvui.themeGet().text },
+        })) {
+            self.settings.generation.effort = @fromBackingInt(@intCast(effort));
+            self.saveReasoningSettings();
+        }
         const label = if (!self.serverActive()) "Server offline" else if (self.chat_pending)
             if (job.cancel.load(.acquire)) "Canceling" else "Generating"
         else if (self.work.job(.placement).running()) "Reading model placement" else "";
-        dvui.labelNoFmt(@src(), label, .{}, .{
-            .color_text = .{ .color = muted() },
-            .font = dvui.themeGet().font_mono,
-            .gravity_y = 0.5,
-        });
-        _ = dvui.spacer(@src(), .{ .expand = .horizontal });
+        if (label.len == 0) {
+            _ = dvui.spacer(@src(), .{ .expand = .horizontal });
+        } else {
+            dvui.labelNoFmt(@src(), label, .{}, .{
+                .expand = .horizontal,
+                .max_size_content = .width(0),
+                .padding = .{ .x = 8 },
+                .color_text = .{ .color = muted() },
+                .font = dvui.themeGet().font_mono,
+                .gravity_y = 0.5,
+            });
+        }
         if (self.chat_pending) {
             if (action(@src(), "Cancel", !job.cancel.load(.acquire), false)) job.stop();
         } else {
-            if ((action(@src(), "Send", can_send, true) or enter) and can_send) {
+            if ((action(@src(), "Send ↑", can_send, true) or enter) and can_send) {
                 self.sendChat(prompt);
                 @memset(&self.prompt, 0);
             }
         }
+    }
+
+    fn saveReasoningSettings(self: *App) void {
+        self.saved_settings.generation.think = self.settings.generation.think;
+        self.saved_settings.generation.effort = self.settings.generation.effort;
+        self.save_pending = true;
+        self.dispatchSave();
     }
 
     fn drawTurn(self: *App, turn: *Turn, live: bool, resized: bool, branches: bool) bool {
@@ -730,35 +779,38 @@ const App = struct {
         message.addText(turn.prompt[0..turn.prompt_len], .{});
         message.deinit();
 
+        var reply = dvui.box(@src(), .{}, .{ .expand = .horizontal });
+        defer reply.deinit();
         const reasoning = if (live) completeUtf8(self.work.reasoning.read()) else turn.reasoning[0..turn.reasoning_len];
+        const raw_answer = if (live) self.work.reply.read() else turn.answer[0..turn.answer_len];
+        const answer = completeUtf8(raw_answer);
         if (reasoning.len != 0) {
-            var disclosure = dvui.box(@src(), .{}, .{
-                .expand = .horizontal,
-                .background = true,
-                .color_fill = .{ .color = rail() },
-                .corners = .default,
-                .margin = .{ .h = 12 },
-            });
-            defer disclosure.deinit();
-            if (dvui.button(@src(), if (turn.reasoning_open) "−  Reasoning" else "+  Reasoning", .{}, .{
+            const thinking = live and raw_answer.len == 0;
+            const header: dvui.Options = .{
                 .background = false,
                 .color_text = .{ .color = muted() },
                 .font = dvui.themeGet().font_mono,
-                .margin = .{},
-                .padding = .all(8),
-            })) turn.reasoning_open = !turn.reasoning_open;
-            if (turn.reasoning_open) {
+                .margin = .{ .h = 6 },
+                .padding = .{},
+            };
+            if (thinking) {
+                dvui.label(@src(), "−  Thinking", .{}, header);
+            } else if (dvui.button(@src(), if (turn.reasoning_open) "−  Thinking" else "+  Thinking", .{}, header)) {
+                turn.reasoning_open = !turn.reasoning_open;
+            }
+            if (thinking or turn.reasoning_open) {
                 var view = dvui.textLayout(@src(), .{}, .{
                     .expand = .horizontal,
                     .background = false,
-                    .padding = .{ .x = 8, .w = 8, .h = 10 },
+                    .margin = .{ .h = 12 },
+                    .padding = .{ .x = 12 },
+                    .font = dvui.themeGet().font_body.withSize(12),
                 });
                 view.addText(reasoning, .{ .color_text = .{ .color = muted() } });
                 view.deinit();
             }
         }
 
-        const answer = if (live) completeUtf8(self.work.reply.read()) else turn.answer[0..turn.answer_len];
         if (live) {
             drawMarkdown(answer);
             return false;
