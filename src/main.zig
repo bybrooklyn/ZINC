@@ -85,15 +85,15 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
-    if (std.mem.eql(u8, cmd, "claude")) return qwen4.launch.runAgent(io, .claude, 8080, false, stdout);
-    if (std.mem.eql(u8, cmd, "codex")) return qwen4.launch.runAgent(io, .codex, 8080, false, stdout);
-    if (std.mem.eql(u8, cmd, "hermes")) return qwen4.launch.runAgent(io, .hermes, 8080, false, stdout);
+    if (std.mem.eql(u8, cmd, "claude")) return qwen4.launch.runAgent(io, arena, .claude, 8080, false, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "codex")) return qwen4.launch.runAgent(io, arena, .codex, 8080, false, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "hermes")) return qwen4.launch.runAgent(io, arena, .hermes, 8080, false, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "pi")) {
         var persist = false;
         for (args[2..]) |a| {
             if (std.mem.eql(u8, a, "--persist")) persist = true;
         }
-        return qwen4.launch.runAgent(io, .pi, 8080, persist, stdout);
+        return qwen4.launch.runAgent(io, arena, .pi, 8080, persist, args[2..], stdout);
     }
 
     if (std.mem.eql(u8, cmd, "preflight")) {
