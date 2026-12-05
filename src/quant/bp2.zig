@@ -23,6 +23,22 @@ extern "c" fn qwen4_now_sec() f64;
 
 pub extern "c" fn quarry_gemv_bp2_oracle(mat: *const Bp2Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void;
 pub extern "c" fn quarry_gemv_bp2_avx512(mat: *const Bp2Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void;
+pub extern "c" fn quarry_gemv_bp2_zen5_asm(mat: *const Bp2Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void;
+
+pub fn gemvBest(mat: *const Bp2Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void {
+    const cpu = @import("builtin").cpu;
+    if (cpu.arch == .x86_64 and
+        std.Target.x86.featureSetHas(cpu.features, .avx512f) and
+        std.Target.x86.featureSetHas(cpu.features, .avx512bw) and
+        std.Target.x86.featureSetHas(cpu.features, .avx512vnni) and
+        std.Target.x86.featureSetHas(cpu.features, .gfni) and
+        std.Target.x86.featureSetHas(cpu.features, .f16c))
+    {
+        quarry_gemv_bp2_zen5_asm(mat, aq, sum_a, act_scale, out_y);
+    } else {
+        quarry_gemv_bp2_avx512(mat, aq, sum_a, act_scale, out_y);
+    }
+}
 
 pub fn numGroups(cols: usize) usize {
     return (cols + group_size - 1) / group_size;
@@ -118,9 +134,15 @@ pub fn runBench(alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
     for (0..20) |_| quarry_gemv_bp2_avx512(&m.mat, aq.ptr, sa.ptr, asc, y.ptr);
     const t0 = qwen4_now_sec();
     for (0..iters) |_| quarry_gemv_bp2_avx512(&m.mat, aq.ptr, sa.ptr, asc, y.ptr);
-    const dt = qwen4_now_sec() - t0;
-    const gmac = (@as(f64, @floatFromInt(iters * M * K)) / dt) / 1e9;
-    try w.print("BP2 (ternary/2-bitplane) AVX-512: {d:.2} G-MAC/s/core\n", .{gmac});
+    const dt_c = qwen4_now_sec() - t0;
+    const gmac_c = (@as(f64, @floatFromInt(iters * M * K)) / dt_c) / 1e9;
+
+    for (0..20) |_| gemvBest(&m.mat, aq.ptr, sa.ptr, asc, y.ptr);
+    const t1 = qwen4_now_sec();
+    for (0..iters) |_| gemvBest(&m.mat, aq.ptr, sa.ptr, asc, y.ptr);
+    const dt_a = qwen4_now_sec() - t1;
+    const gmac_a = (@as(f64, @floatFromInt(iters * M * K)) / dt_a) / 1e9;
+    try w.print("gemv_bp2 (ternary/2-bitplane, 2048x512, core 0, bit-exact):\n  c23 avx512:  {d:6.2} G-MAC/s\n  zen5 asm:    {d:6.2} G-MAC/s\n", .{ gmac_c, gmac_a });
     try w.flush();
 }
 
@@ -158,10 +180,15 @@ test "BP2 bit-exact parity vs C23 oracle (ternary + 4-level, tail rows)" {
             const y_simd = try alloc.alloc(f32, rows);
             defer alloc.free(y_simd);
 
+            const y_asm = try alloc.alloc(f32, rows);
+            defer alloc.free(y_asm);
+
             quarry_gemv_bp2_oracle(&m.mat, aq.ptr, sa.ptr, asc, y_ref.ptr);
             quarry_gemv_bp2_avx512(&m.mat, aq.ptr, sa.ptr, asc, y_simd.ptr);
+            gemvBest(&m.mat, aq.ptr, sa.ptr, asc, y_asm.ptr);
 
             try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(y_ref), std.mem.sliceAsBytes(y_simd));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(y_ref), std.mem.sliceAsBytes(y_asm));
         }
     }
 }

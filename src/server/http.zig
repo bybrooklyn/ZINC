@@ -793,3 +793,62 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "\"type\":\"input_json_delta\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_stop") != null);
 }
+
+test "End-to-end HTTP serve pipeline: .qpk + HF tokenizer.json -> OpenAI & Anthropic + /health telemetry" {
+    const alloc = std.testing.allocator;
+    const qpk = @import("../pack/qpk.zig");
+    const quarry_f32_to_f16 = struct {
+        extern "c" fn quarry_f32_to_f16(f: f32) u16;
+    }.quarry_f32_to_f16;
+
+    const hf_tok =
+        \\{"added_tokens":[{"id":4,"content":"<|im_end|>","special":true}],
+        \\ "model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"hi":3},"merges":[]}}
+    ;
+    var tok = try bpe.Tokenizer.loadHuggingFaceJson(alloc, hf_tok);
+    defer tok.deinit();
+
+    const vocab: usize = 5;
+    const hidden: usize = 16;
+    const emb = try alloc.alloc(u16, vocab * hidden);
+    defer alloc.free(emb);
+    for (emb, 0..) |*v, i| v.* = quarry_f32_to_f16(@sin(@as(f32, @floatFromInt(i + 1)) * 0.2));
+    const norm = try alloc.alloc(u16, hidden);
+    defer alloc.free(norm);
+    for (norm) |*v| v.* = quarry_f32_to_f16(1.0);
+
+    const tensors = [_]qpk.WriteTensor{
+        .{ .name = "model.embed_tokens.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = vocab, .cols = hidden, .data = std.mem.sliceAsBytes(emb) },
+        .{ .name = "model.norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+    };
+    const blob = try qpk.writeMem(alloc, @splat(1), @splat(2), 7, &tensors);
+    defer alloc.free(blob);
+    const pack = try qpk.openMem(alloc, blob, true);
+    var lm = try engine.LoadedModel.fromPackOpts(alloc, pack, .{ .cpu_only = true, .max_seq = 64 });
+    defer lm.deinit();
+
+    const cfg = ServerConfig{
+        .model_path = "mem.qpk",
+        .tensors_loaded = 2,
+        .loaded_model = &lm,
+        .tokenizer = &tok,
+        .max_tokens = 3,
+    };
+
+    const req_oai = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}";
+    const r1 = try handleRequest(alloc, cfg, req_oai);
+    defer alloc.free(r1.body);
+    try std.testing.expectEqualStrings("200 OK", r1.status);
+    try std.testing.expect(std.mem.indexOf(u8, r1.body, "\"object\":\"chat.completion\"") != null);
+
+    const req_ant = "POST /v1/messages HTTP/1.1\r\nHost: localhost:8080\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}";
+    const r2 = try handleRequest(alloc, cfg, req_ant);
+    defer alloc.free(r2.body);
+    try std.testing.expectEqualStrings("200 OK", r2.status);
+    try std.testing.expect(std.mem.indexOf(u8, r2.body, "\"type\":\"message\"") != null);
+
+    const h = try handleRequest(alloc, cfg, "GET /health HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+    defer alloc.free(h.body);
+    try std.testing.expect(std.mem.indexOf(u8, h.body, "\"model_loaded\":true") != null);
+    try std.testing.expect(lm.session.total_tokens_generated > 0);
+}

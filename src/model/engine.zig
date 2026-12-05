@@ -156,7 +156,7 @@ fn matvecQpkPreQuant(pack: *const qpk.Pack, idx: usize, x_f32: []const f32, aq: 
                 .scales_f16 = @constCast(@as([*]const u16, @ptrCast(@alignCast(raw.ptr + pbytes)))),
                 .zeros_f16 = null,
             };
-            bp2.quarry_gemv_bp2_avx512(&mat, aq.ptr, sa.ptr, asc, y.ptr);
+            bp2.gemvBest(&mat, aq.ptr, sa.ptr, asc, y.ptr);
         },
         .bp3 => {
             const pbytes = bp3.planesBytes(rows, cols);
