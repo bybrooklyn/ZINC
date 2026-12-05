@@ -1,0 +1,113 @@
+const std = @import("std");
+const Config = @import("config.zig").Config;
+const mat = @import("mat.zig");
+const Mat = mat.Mat;
+const matvec = mat.matvec;
+const State = @import("state.zig").State;
+const math = @import("math.zig");
+const sigmoid = math.sigmoid;
+const silu = math.silu;
+const softplus = math.softplus;
+const l2Normalize = math.l2Normalize;
+
+pub const Gdn = struct {
+    qkv: Mat, // [2*key_dim + value_dim, H]
+    z: Mat, // [value_dim, H]
+    a: Mat, // [nv, H]
+    b: Mat, // [nv, H]
+    out: Mat, // [H, value_dim]
+    conv: []const f32, // [conv_dim * K]
+    a_exp: []const f32, // [nv]  exp(A_log)
+    dt_bias: []const f32, // [nv]
+    norm: []const f32, // [dv]
+};
+
+pub const GdnState = struct {
+    s: []f32, // [nv * dk * dv] recurrent memory
+    hist: []f32, // [(K-1) * conv_dim] previous conv inputs, oldest first
+};
+
+pub fn step(c: *const Config, st: *State, g: *const Gdn, gs: *GdnState, x: []const f32, out: []f32) void {
+    const nk = c.num_k_heads;
+    const dk = c.k_head_dim;
+    const nv = c.num_v_heads;
+    const dv = c.v_head_dim;
+    const key_dim = nk * dk;
+    const value_dim = nv * dv;
+    const conv_dim = 2 * key_dim + value_dim;
+    const K = c.conv_kernel;
+
+    const raw = st.gdn_raw[0..conv_dim];
+    const qkv = st.gdn_qkv[0..conv_dim];
+    matvec(g.qkv, x, raw);
+
+    for (0..conv_dim) |ch| {
+        var acc = g.conv[ch * K + K - 1] * raw[ch];
+        for (0..K - 1) |k| acc += g.conv[ch * K + k] * gs.hist[k * conv_dim + ch];
+        qkv[ch] = silu(acc);
+    }
+    if (K > 1) {
+        std.mem.copyForwards(f32, gs.hist[0 .. (K - 2) * conv_dim], gs.hist[conv_dim..]);
+        @memcpy(gs.hist[(K - 2) * conv_dim ..], raw);
+    }
+
+    const q = qkv[0..key_dim];
+    const k = qkv[key_dim .. 2 * key_dim];
+    const v = qkv[2 * key_dim ..];
+    const z = st.gdn_z[0..value_dim];
+    const a = st.gdn_a[0..nv];
+    const b = st.gdn_b[0..nv];
+    matvec(g.z, x, z);
+    matvec(g.a, x, a);
+    matvec(g.b, x, b);
+
+    const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+    for (0..nk) |kh| {
+        l2Normalize(q[kh * dk ..][0..dk], q_scale);
+        l2Normalize(k[kh * dk ..][0..dk], 1.0);
+    }
+
+    const rep = nv / nk;
+    const o_all = st.gdn_o[0..value_dim];
+    const delta = st.gdn_delta[0..dv];
+    for (0..nv) |h| {
+        const kk = k[(h / rep) * dk ..][0..dk];
+        const qq = q[(h / rep) * dk ..][0..dk];
+        const vh = v[h * dv ..][0..dv];
+        const o = o_all[h * dv ..][0..dv];
+        const S = gs.s[h * dk * dv ..][0 .. dk * dv];
+        const decay = @exp(-g.a_exp[h] * softplus(a[h] + g.dt_bias[h]));
+        const beta = sigmoid(b[h]);
+
+        @memset(delta, 0.0);
+        for (0..dk) |i| {
+            const ki = kk[i];
+            for (S[i * dv ..][0..dv], delta) |*cell, *d| {
+                cell.* *= decay;
+                d.* += cell.* * ki;
+            }
+        }
+        for (delta, vh) |*d, vv| d.* = (vv - d.*) * beta;
+        @memset(o, 0.0);
+        for (0..dk) |i| {
+            const ki = kk[i];
+            const qi = qq[i];
+            for (S[i * dv ..][0..dv], delta, o) |*cell, d, *oo| {
+                cell.* += ki * d;
+                oo.* += cell.* * qi;
+            }
+        }
+
+        var ss: f32 = 0.0;
+        for (o) |vv| ss += vv * vv;
+        const inv = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(dv)) + c.rms_norm_eps);
+        for (o, g.norm, z[h * dv ..][0..dv]) |*oo, w, zz| {
+            const gate = switch (c.gate_act) {
+                .sigmoid => sigmoid(zz),
+                .silu => silu(zz),
+            };
+            oo.* = w * (oo.* * inv) * gate;
+        }
+    }
+    matvec(g.out, o_all, out);
+}

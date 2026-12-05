@@ -24,6 +24,7 @@ pub const layer = @import("model/layer.zig");
 pub const model = @import("model/model.zig");
 pub const mtp = @import("model/mtp.zig");
 pub const engine = @import("model/engine.zig");
+pub const qwen4 = @import("qwen4/model.zig");
 pub const bpe = @import("tok/bpe.zig");
 pub const chat_template = @import("tok/chat_template.zig");
 pub const stream_decoder = @import("tok/stream_decoder.zig");

@@ -1,0 +1,162 @@
+const std = @import("std");
+const diag = @import("diag.zig");
+const safetensors = @import("../pack/safetensors.zig");
+const mat_zig = @import("mat.zig");
+const Mat = mat_zig.Mat;
+const decode = mat_zig.decode;
+
+pub const Dtype = safetensors.Dtype;
+
+pub const Error = error{
+    MissingTensor,
+    ShapeMismatch,
+    UnsupportedDtype,
+    InvalidCheckpoint,
+};
+
+pub const Tensor = struct {
+    dtype: Dtype,
+    shape: []const usize,
+    data: []const u8,
+
+    pub fn numElements(self: Tensor) usize {
+        var n: usize = 1;
+        for (self.shape) |d| n *= d;
+        return n;
+    }
+};
+
+pub const Checkpoint = struct {
+    arena: std.heap.ArenaAllocator,
+    map: std.StringHashMapUnmanaged(Tensor) = .empty,
+    mappings: std.ArrayList([]align(std.heap.page_size_min) const u8) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator) Checkpoint {
+        return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    }
+
+    pub fn deinit(self: *Checkpoint) void {
+        for (self.mappings.items) |m| std.posix.munmap(m);
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    pub fn addSafetensors(self: *Checkpoint, bytes: []const u8) !void {
+        const alloc = self.arena.allocator();
+        if (bytes.len < 8) return Error.InvalidCheckpoint;
+        const hdr_len = std.mem.readInt(u64, bytes[0..8], .little);
+        if (hdr_len > bytes.len - 8) return Error.InvalidCheckpoint;
+        const hlen: usize = @intCast(hdr_len);
+        var idx = try safetensors.parseHeader(alloc, bytes[8 .. 8 + hlen], bytes.len);
+        const payload = bytes[8 + hlen ..];
+        for (idx.entries) |e| {
+            const t: Tensor = .{
+                .dtype = e.dtype,
+                .shape = e.shape,
+                .data = payload[@intCast(e.data_start)..@intCast(e.data_end)],
+            };
+            const elem: usize = switch (e.dtype) {
+                .bf16, .f16 => 2,
+                .f32, .i32 => 4,
+                .f64, .i64 => 8,
+                .u8 => 1,
+            };
+            if (t.data.len != t.numElements() * elem) return Error.InvalidCheckpoint;
+            try self.map.put(alloc, e.name, t);
+        }
+        _ = &idx; // entries stay alive in the arena
+    }
+
+    pub fn addFile(self: *Checkpoint, io: std.Io, path: []const u8) !void {
+        const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer f.close(io);
+        const st = try f.stat(io);
+        if (st.size < 8) return Error.InvalidCheckpoint;
+        const len: usize = @intCast(st.size);
+        const m = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+        errdefer std.posix.munmap(m);
+        try self.mappings.append(self.arena.allocator(), m);
+        try self.addSafetensors(m);
+    }
+
+    pub fn openDir(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
+        var self = Checkpoint.init(gpa);
+        errdefer self.deinit();
+        const alloc = self.arena.allocator();
+
+        const index_path = try std.fmt.allocPrint(alloc, "{s}/model.safetensors.index.json", .{dir});
+        if (std.Io.Dir.cwd().readFileAlloc(io, index_path, alloc, .limited(64 * 1024 * 1024))) |raw| {
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+            defer parsed.deinit();
+            if (parsed.value != .object) return Error.InvalidCheckpoint;
+            const wm = parsed.value.object.get("weight_map") orelse return Error.InvalidCheckpoint;
+            if (wm != .object) return Error.InvalidCheckpoint;
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            var it = wm.object.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.* != .string) return Error.InvalidCheckpoint;
+                const shard = kv.value_ptr.string;
+                if (seen.contains(shard)) continue;
+                try seen.put(alloc, try alloc.dupe(u8, shard), {});
+                const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, shard });
+                try self.addFile(io, path);
+            }
+        } else |_| {
+            const path = try std.fmt.allocPrint(alloc, "{s}/model.safetensors", .{dir});
+            try self.addFile(io, path);
+        }
+        return self;
+    }
+
+    pub fn get(self: *const Checkpoint, name: []const u8) ?Tensor {
+        return self.map.get(name);
+    }
+
+    fn floatEnc(dtype: Dtype) Error!Mat.Enc {
+        return switch (dtype) {
+            .bf16 => .bf16,
+            .f16 => .f16,
+            .f32 => .f32,
+            else => Error.UnsupportedDtype,
+        };
+    }
+
+    pub fn mat(self: *const Checkpoint, name: []const u8, shape: []const usize) Error!Mat {
+        const t = self.get(name) orelse {
+            diag.set("checkpoint is missing tensor '{s}'", .{name});
+            return Error.MissingTensor;
+        };
+        if (!std.mem.eql(usize, t.shape, shape)) {
+            diag.set("tensor '{s}' has shape {any}, expected {any}", .{ name, t.shape, shape });
+            return Error.ShapeMismatch;
+        }
+        const cols = shape[shape.len - 1];
+        return .{ .enc = try floatEnc(t.dtype), .rows = t.numElements() / cols, .cols = cols, .data = t.data };
+    }
+
+    pub fn vecF32(self: *const Checkpoint, alloc: std.mem.Allocator, name: []const u8, shape: []const usize) ![]f32 {
+        const m = try self.mat(name, shape);
+        const out = try alloc.alloc(f32, m.rows * m.cols);
+        decode(m.enc, m.data, out);
+        return out;
+    }
+
+    pub fn vecU64(self: *const Checkpoint, alloc: std.mem.Allocator, name: []const u8, len: usize) ![]u64 {
+        const t = self.get(name) orelse {
+            diag.set("checkpoint is missing tensor '{s}'", .{name});
+            return Error.MissingTensor;
+        };
+        if (t.dtype != .i64) return Error.UnsupportedDtype;
+        if (t.shape.len != 1 or t.shape[0] != len) {
+            diag.set("tensor '{s}' has shape {any}, expected {{ {d} }}", .{ name, t.shape, len });
+            return Error.ShapeMismatch;
+        }
+        const out = try alloc.alloc(u64, len);
+        for (out, 0..) |*o, i| {
+            const v = std.mem.readInt(i64, t.data[i * 8 ..][0..8], .little);
+            if (v < 0) return Error.InvalidCheckpoint;
+            o.* = @intCast(v);
+        }
+        return out;
+    }
+};

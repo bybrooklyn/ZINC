@@ -1,0 +1,168 @@
+const std = @import("std");
+const Config = @import("config.zig").Config;
+const mat = @import("mat.zig");
+const Mat = mat.Mat;
+const matvec = mat.matvec;
+const State = @import("state.zig").State;
+const math = @import("math.zig");
+const sigmoid = math.sigmoid;
+const dot = math.dot;
+const axpy = math.axpy;
+const rmsNorm = math.rmsNorm;
+const rotate = math.rotate;
+const selectTopK = math.selectTopK;
+
+pub const Attn = struct {
+    q: Mat, // [heads * 2*hd, H]   per head: [query | output gate]
+    k: Mat, // [kv_heads * hd, H]
+    v: Mat, // [kv_heads * hd, H]
+    o: Mat, // [H, heads * hd]
+    q_norm1p: []const f32, // [hd]
+    k_norm1p: []const f32, // [hd]
+    idx: Mat, // [(idx_heads + 1) * D, H]
+    idx_q1p: []const f32, // [D]
+    idx_k1p: []const f32, // [D]
+};
+
+pub const AttnState = struct {
+    k: std.ArrayList(f32) = .empty, // [tokens * kv_dim]
+    v: std.ArrayList(f32) = .empty,
+    groups: std.ArrayList(f32) = .empty, // [complete groups * D] pooled index keys
+    tail: []f32, // [D] running sum of the unfinished group
+    tail_n: usize = 0,
+};
+
+pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, x: []const f32, out: []f32) !void {
+    const nh = c.num_heads;
+    const nkv = c.num_kv_heads;
+    const hd = c.head_dim;
+    const rot = c.rotary_dim;
+    const q_dim = nh * hd;
+    const kv_dim = nkv * hd;
+    const eps = c.rms_norm_eps;
+    const alloc = st.allocator;
+
+    const qg = st.attn_qg[0 .. 2 * q_dim];
+    const q = st.attn_q[0..q_dim];
+    const gate = st.attn_gate[0..q_dim];
+    matvec(a.q, x, qg);
+    for (0..nh) |h| {
+        const qh = q[h * hd ..][0..hd];
+        @memcpy(qh, qg[h * 2 * hd ..][0..hd]);
+        @memcpy(gate[h * hd ..][0..hd], qg[h * 2 * hd + hd ..][0..hd]);
+        rmsNorm(qh, a.q_norm1p, eps);
+        rotate(qh[0..rot], st.cos, st.sin);
+    }
+
+    const kk = st.attn_k[0..kv_dim];
+    const vv = st.attn_v[0..kv_dim];
+    matvec(a.k, x, kk);
+    matvec(a.v, x, vv);
+    for (0..nkv) |h| {
+        const kh = kk[h * hd ..][0..hd];
+        rmsNorm(kh, a.k_norm1p, eps);
+        rotate(kh[0..rot], st.cos, st.sin);
+    }
+    try as.k.appendSlice(alloc, kk);
+    try as.v.appendSlice(alloc, vv);
+
+    const D = c.idx_head_dim;
+    const ih = c.idx_heads;
+    const gsz = c.idx_group;
+    const iq = st.idx_qk[0 .. (ih + 1) * D];
+    matvec(a.idx, x, iq);
+    for (0..ih) |h| {
+        const qh = iq[h * D ..][0..D];
+        rmsNorm(qh, a.idx_q1p, eps);
+        rotate(qh[0..rot], st.cos, st.sin);
+    }
+    for (as.tail, iq[ih * D ..][0..D]) |*t, kv| t.* += kv;
+    as.tail_n += 1;
+    if (as.tail_n == gsz) {
+        const inv_g = 1.0 / @as(f32, @floatFromInt(gsz));
+        for (as.tail) |*t| t.* *= inv_g;
+        rmsNorm(as.tail, a.idx_k1p, eps);
+        st.rope(st.pos + 1 - gsz, st.cos2, st.sin2);
+        rotate(as.tail[0..rot], st.cos2, st.sin2);
+        try as.groups.appendSlice(alloc, as.tail);
+        @memset(as.tail, 0.0);
+        as.tail_n = 0;
+    }
+
+    const n_tok = st.pos + 1;
+    const n_groups = n_tok / gsz;
+    const budget_groups = c.idx_budget / gsz;
+    const sel = st.idx_sel[0..@min(n_groups, budget_groups)];
+    if (n_groups <= budget_groups) {
+        for (sel, 0..) |*s, i| s.* = @intCast(i);
+    } else {
+        try st.idx_scores.resize(alloc, n_groups);
+        const scores = st.idx_scores.items;
+        const inv_sqrt_d = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+        for (scores, 0..) |*s, g| {
+            const key = as.groups.items[g * D ..][0..D];
+            var sum: f32 = 0.0;
+            for (0..ih) |h| sum += @max(dot(iq[h * D ..][0..D], key), 0.0);
+            s.* = sum * inv_sqrt_d;
+        }
+        selectTopK(scores, sel);
+    }
+    if (st.trace) |tr| {
+        if (tr.groups) |tg| {
+            const rowv = tg[li * budget_groups ..][0..budget_groups];
+            @memset(rowv, -1);
+            for (sel, 0..) |s, i| rowv[i] = @intCast(s);
+        }
+    }
+
+    const tail_start = n_groups * gsz;
+    const n_vis = sel.len * gsz + (n_tok - tail_start);
+    const w = st.attn_w[0..n_vis];
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const rep = nh / nkv;
+    const attn_out = st.attn_out[0..q_dim];
+    const K = as.k.items;
+    const V = as.v.items;
+    for (0..nh) |h| {
+        const kvh = h / rep;
+        const qh = q[h * hd ..][0..hd];
+        var max_s: f32 = -std.math.inf(f32);
+        var n: usize = 0;
+        for (sel) |g| {
+            for (g * gsz..g * gsz + gsz) |t| {
+                const s = dot(qh, K[t * kv_dim + kvh * hd ..][0..hd]) * scale;
+                w[n] = s;
+                max_s = @max(max_s, s);
+                n += 1;
+            }
+        }
+        for (tail_start..n_tok) |t| {
+            const s = dot(qh, K[t * kv_dim + kvh * hd ..][0..hd]) * scale;
+            w[n] = s;
+            max_s = @max(max_s, s);
+            n += 1;
+        }
+        var sum: f32 = 0.0;
+        for (w) |*s| {
+            s.* = @exp(s.* - max_s);
+            sum += s.*;
+        }
+        const inv_sum = 1.0 / sum;
+
+        const oh = attn_out[h * hd ..][0..hd];
+        @memset(oh, 0.0);
+        n = 0;
+        for (sel) |g| {
+            for (g * gsz..g * gsz + gsz) |t| {
+                axpy(w[n] * inv_sum, V[t * kv_dim + kvh * hd ..][0..hd], oh);
+                n += 1;
+            }
+        }
+        for (tail_start..n_tok) |t| {
+            axpy(w[n] * inv_sum, V[t * kv_dim + kvh * hd ..][0..hd], oh);
+            n += 1;
+        }
+    }
+    for (attn_out, gate) |*o, g| o.* *= sigmoid(g);
+    matvec(a.o, attn_out, out);
+}

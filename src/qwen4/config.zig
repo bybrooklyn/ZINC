@@ -1,0 +1,216 @@
+const std = @import("std");
+const diag = @import("diag.zig");
+
+pub const Error = error{
+    InvalidConfig,
+    UnsupportedConfig,
+    TokenOutOfRange,
+};
+
+pub const LayerKind = enum { linear_attention, indexed_attention };
+pub const GateAct = enum { sigmoid, silu };
+
+pub const Config = struct {
+    vocab_size: usize,
+    hidden_size: usize,
+    layer_kinds: []const LayerKind,
+    rms_norm_eps: f32,
+    eos_token_id: u32,
+    hc_count: usize,
+    hc_lowrank: usize,
+    conv_kernel: usize,
+    num_k_heads: usize,
+    k_head_dim: usize,
+    num_v_heads: usize,
+    v_head_dim: usize,
+    gate_act: GateAct,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    rope_theta: f64,
+    rotary_dim: usize,
+    idx_heads: usize,
+    idx_head_dim: usize,
+    idx_budget: usize,
+    idx_group: usize,
+    num_experts: usize,
+    top_k: usize,
+    moe_inter: usize,
+    shared_inter: usize,
+    norm_topk_prob: bool,
+    ple_layer_ids: []const usize, // one-indexed, as in the config
+    ple_embed_dim: usize,
+    ple_conv_kernel: usize,
+    ngram_size: usize,
+    heads_per_ngram: usize,
+
+    pub fn numLayers(self: *const Config) usize {
+        return self.layer_kinds.len;
+    }
+
+    fn obj(v: std.json.Value) Error!std.json.ObjectMap {
+        return if (v == .object) v.object else Error.InvalidConfig;
+    }
+
+    fn int(o: std.json.ObjectMap, key: []const u8) Error!usize {
+        const v = o.get(key) orelse {
+            diag.set("config.json: missing '{s}'", .{key});
+            return Error.InvalidConfig;
+        };
+        if (v != .integer or v.integer < 0) {
+            diag.set("config.json: '{s}' must be a non-negative integer", .{key});
+            return Error.InvalidConfig;
+        }
+        return @intCast(v.integer);
+    }
+
+    fn float(o: std.json.ObjectMap, key: []const u8) Error!f64 {
+        const v = o.get(key) orelse {
+            diag.set("config.json: missing '{s}'", .{key});
+            return Error.InvalidConfig;
+        };
+        return switch (v) {
+            .float => |f| f,
+            .integer => |i| @floatFromInt(i),
+            else => Error.InvalidConfig,
+        };
+    }
+
+    fn str(o: std.json.ObjectMap, key: []const u8) Error!?[]const u8 {
+        const v = o.get(key) orelse return null;
+        return switch (v) {
+            .string => |s| s,
+            .null => null,
+            else => Error.InvalidConfig,
+        };
+    }
+
+    pub fn parse(alloc: std.mem.Allocator, json_bytes: []const u8) !Config {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_bytes, .{});
+        defer parsed.deinit();
+        var o = try obj(parsed.value);
+        if (o.get("text_config")) |tc| o = try obj(tc);
+
+        if (try str(o, "hidden_act")) |act| {
+            if (!std.mem.eql(u8, act, "silu")) return Error.UnsupportedConfig;
+        }
+
+        const lt = o.get("layer_types") orelse return Error.InvalidConfig;
+        if (lt != .array) return Error.InvalidConfig;
+        const n_layers = try int(o, "num_hidden_layers");
+        if (lt.array.items.len < n_layers) return Error.InvalidConfig;
+        const kinds = try alloc.alloc(LayerKind, n_layers);
+        for (kinds, lt.array.items[0..n_layers]) |*k, v| {
+            if (v != .string) return Error.InvalidConfig;
+            k.* = std.meta.stringToEnum(LayerKind, v.string) orelse {
+                diag.set("config.json: unsupported layer type '{s}'", .{v.string});
+                return Error.UnsupportedConfig;
+            };
+        }
+
+        const eos: u32 = blk: {
+            const v = o.get("eos_token_id") orelse return Error.InvalidConfig;
+            const first = switch (v) {
+                .integer => v,
+                .array => |a| if (a.items.len > 0) a.items[0] else return Error.InvalidConfig,
+                else => return Error.InvalidConfig,
+            };
+            if (first != .integer or first.integer < 0) return Error.InvalidConfig;
+            break :blk @intCast(first.integer);
+        };
+
+        var ple_ids: []usize = &.{};
+        if (o.get("ple_layer_ids")) |v| {
+            if (v == .array) {
+                ple_ids = try alloc.alloc(usize, v.array.items.len);
+                for (ple_ids, v.array.items) |*d, item| {
+                    if (item != .integer or item.integer < 1 or item.integer > n_layers) return Error.InvalidConfig;
+                    d.* = @intCast(item.integer);
+                }
+            } else if (v != .null) return Error.InvalidConfig;
+        }
+
+        const rope = try obj(o.get("rope_parameters") orelse return Error.InvalidConfig);
+        const partial: f64 = if (rope.get("partial_rotary_factor") != null) try float(rope, "partial_rotary_factor") else 1.0;
+        const head_dim = try int(o, "head_dim");
+
+        const gate_act: GateAct = blk: {
+            const s = (try str(o, "output_gate_type")) orelse break :blk .silu; // falls back to hidden_act
+            break :blk std.meta.stringToEnum(GateAct, s) orelse return Error.UnsupportedConfig;
+        };
+
+        var cfg: Config = .{
+            .vocab_size = try int(o, "vocab_size"),
+            .hidden_size = try int(o, "hidden_size"),
+            .layer_kinds = kinds,
+            .rms_norm_eps = @floatCast(try float(o, "rms_norm_eps")),
+            .eos_token_id = eos,
+            .hc_count = try int(o, "hc_count"),
+            .hc_lowrank = try int(o, "hc_lowrank"),
+            .conv_kernel = try int(o, "linear_conv_kernel_dim"),
+            .num_k_heads = try int(o, "linear_num_key_heads"),
+            .k_head_dim = try int(o, "linear_key_head_dim"),
+            .num_v_heads = try int(o, "linear_num_value_heads"),
+            .v_head_dim = try int(o, "linear_value_head_dim"),
+            .gate_act = gate_act,
+            .num_heads = try int(o, "num_attention_heads"),
+            .num_kv_heads = try int(o, "num_key_value_heads"),
+            .head_dim = head_dim,
+            .rope_theta = try float(rope, "rope_theta"),
+            .rotary_dim = @intFromFloat(@as(f64, @floatFromInt(head_dim)) * partial),
+            .idx_heads = try int(o, "indexer_n_heads"),
+            .idx_head_dim = try int(o, "indexer_head_dim"),
+            .idx_budget = try int(o, "indexer_budget"),
+            .idx_group = try int(o, "indexer_compress_ratio"),
+            .num_experts = try int(o, "num_experts"),
+            .top_k = try int(o, "num_experts_per_tok"),
+            .moe_inter = try int(o, "moe_intermediate_size"),
+            .shared_inter = try int(o, "shared_expert_intermediate_size"),
+            .norm_topk_prob = blk: {
+                const v = o.get("norm_topk_prob") orelse break :blk false;
+                break :blk v == .bool and v.bool;
+            },
+            .ple_layer_ids = ple_ids,
+            .ple_embed_dim = 0,
+            .ple_conv_kernel = 0,
+            .ngram_size = 0,
+            .heads_per_ngram = 0,
+        };
+        if (ple_ids.len > 0) {
+            cfg.ple_embed_dim = try int(o, "ple_embed_dim");
+            cfg.ple_conv_kernel = try int(o, "ple_conv_kernel_size");
+            cfg.ngram_size = try int(o, "ngram_size");
+            cfg.heads_per_ngram = try int(o, "heads_per_ngram");
+        }
+        try cfg.validate(o);
+        return cfg;
+    }
+
+    fn validate(c: *const Config, o: std.json.ObjectMap) Error!void {
+        const bad = Error.InvalidConfig;
+        if (c.hidden_size == 0 or c.vocab_size == 0 or c.hc_count == 0 or c.hc_lowrank == 0) return bad;
+        if (c.conv_kernel == 0 or c.num_k_heads == 0 or c.num_v_heads % c.num_k_heads != 0) return bad;
+        if (c.k_head_dim == 0 or c.v_head_dim == 0) return bad;
+        if (c.num_kv_heads == 0 or c.num_heads % c.num_kv_heads != 0 or c.head_dim == 0) return bad;
+        if (c.rotary_dim == 0 or c.rotary_dim % 2 != 0 or c.rotary_dim > c.head_dim) return bad;
+        if (c.idx_group == 0 or c.idx_budget == 0 or c.idx_budget % c.idx_group != 0) return bad;
+        if (c.idx_heads == 0 or c.rotary_dim > c.idx_head_dim) return bad;
+        if ((try int(o, "indexer_kv_heads")) != 1) return Error.UnsupportedConfig;
+        if (c.top_k == 0 or c.top_k > c.num_experts) return bad;
+        for (c.ple_layer_ids) |id| {
+            if (c.layer_kinds[id - 1] != .linear_attention) return bad;
+        }
+        if (c.ple_layer_ids.len > 0) {
+            if (c.ngram_size < 2 or c.heads_per_ngram == 0 or c.ple_conv_kernel == 0) return bad;
+            const heads = (c.ngram_size - 1) * c.heads_per_ngram;
+            if (c.ple_embed_dim == 0 or c.ple_embed_dim % heads != 0) return bad;
+        }
+    }
+
+    pub fn pleIndex(self: *const Config, layer: usize) ?usize {
+        for (self.ple_layer_ids, 0..) |id, i| {
+            if (id == layer + 1) return i;
+        }
+        return null;
+    }
+};
