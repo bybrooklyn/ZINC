@@ -530,7 +530,7 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
     };
 }
 
-fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.LoadedModel, tok: *const bpe.Tokenizer, prompt: []const u8, max_tokens: usize) !void {
+fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.LoadedModel, tok: *const bpe.Tokenizer, prompt: []const u8, gp: ReqGenParams) !void {
     writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     const prompt_ids = try tok.encode(alloc, prompt);
     defer alloc.free(prompt_ids);
@@ -583,7 +583,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Loaded
 
     var ctx = LiveCtx{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.init(alloc) };
     defer ctx.dec.deinit();
-    _ = try lm.generateStream(alloc, prompt_ids, max_tokens, stop_id, .{ .temperature = 0.0 }, &ctx, LiveCtx.onToken);
+    _ = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveCtx.onToken);
     try ctx.dec.flush(&ctx, LiveCtx.onEvent);
 
     const finish = if (ctx.tool_idx > 0) "tool_calls" else "stop";
@@ -592,7 +592,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Loaded
     writeAll(fd, end_msg);
 }
 
-fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.LoadedModel, tok: *const bpe.Tokenizer, prompt: []const u8, max_tokens: usize) !void {
+fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.LoadedModel, tok: *const bpe.Tokenizer, prompt: []const u8, gp: ReqGenParams) !void {
     writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
 
@@ -672,12 +672,12 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Loa
 
     var ctx = LiveAnt{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.init(alloc) };
     defer ctx.dec.deinit();
-    _ = try lm.generateStream(alloc, prompt_ids, max_tokens, stop_id, .{ .temperature = 0.0 }, &ctx, LiveAnt.onToken);
+    const produced = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveAnt.onToken);
     try ctx.dec.flush(&ctx, LiveAnt.onEvent);
 
     const stop_reason = if (ctx.saw_tool) "tool_use" else "end_turn";
-    var end_buf: [192]u8 = undefined;
-    const end_msg = std.fmt.bufPrint(&end_buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":0}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{stop_reason}) catch return;
+    var end_buf: [256]u8 = undefined;
+    const end_msg = std.fmt.bufPrint(&end_buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{ stop_reason, produced }) catch return;
     writeAll(fd, end_msg);
 }
 
@@ -749,10 +749,11 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
                 const req_body = if (body_off) |o| req_buf.items[o + 4 ..] else "";
                 const prompt = chat_template.formatFromRequestJson(alloc, req_body) catch continue;
                 defer alloc.free(prompt);
+                const gp = parseGenParams(alloc, req_body, cfg.max_tokens);
                 if (is_oai) {
-                    streamLiveOpenAi(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, cfg.max_tokens) catch {};
+                    streamLiveOpenAi(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, gp) catch {};
                 } else {
-                    streamLiveAnthropic(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, cfg.max_tokens) catch {};
+                    streamLiveAnthropic(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, gp) catch {};
                 }
                 continue;
             }

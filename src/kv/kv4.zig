@@ -121,6 +121,240 @@ pub const SuperkeyIndexer = struct {
     }
 };
 
+/// 4-bit Hadamard-rotated KV cache (4x smaller than FP16) with 2-bit 4-token SuperkeyIndexer
+/// for long-context Qwen4 Sparse Attention (QSA) layers.
+pub const KvCacheQ4 = struct {
+    max_seq: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    len: usize = 0,
+    k_nib: []u8,   // [max_seq * n_kv_heads * (head_dim / 2)]
+    v_nib: []u8,   // [max_seq * n_kv_heads * (head_dim / 2)]
+    k_sc: []f16,   // [max_seq * n_kv_heads]
+    k_zp: []f16,   // [max_seq * n_kv_heads]
+    v_sc: []f16,   // [max_seq * n_kv_heads]
+    v_zp: []f16,   // [max_seq * n_kv_heads]
+    indexer: SuperkeyIndexer,
+    blk_acc: [SuperkeyIndexer.dim]f32 = @splat(0.0),
+    blk_cnt: usize = 0,
+    allocator: std.mem.Allocator,
+
+    pub fn init(alloc: std.mem.Allocator, max_seq: usize, n_kv_heads: usize, head_dim: usize) !KvCacheQ4 {
+        const nib_stride = (head_dim + 1) / 2;
+        const total_heads = max_seq * n_kv_heads;
+        const k_nib = try alloc.alloc(u8, total_heads * nib_stride);
+        errdefer alloc.free(k_nib);
+        const v_nib = try alloc.alloc(u8, total_heads * nib_stride);
+        errdefer alloc.free(v_nib);
+        const k_sc = try alloc.alloc(f16, total_heads);
+        errdefer alloc.free(k_sc);
+        const k_zp = try alloc.alloc(f16, total_heads);
+        errdefer alloc.free(k_zp);
+        const v_sc = try alloc.alloc(f16, total_heads);
+        errdefer alloc.free(v_sc);
+        const v_zp = try alloc.alloc(f16, total_heads);
+        errdefer alloc.free(v_zp);
+        const max_blocks = (max_seq + SuperkeyIndexer.block_tokens - 1) / SuperkeyIndexer.block_tokens;
+        const indexer = try SuperkeyIndexer.init(alloc, @max(1, max_blocks));
+        @memset(k_nib, 0);
+        @memset(v_nib, 0);
+        @memset(k_sc, 0);
+        @memset(k_zp, 0);
+        @memset(v_sc, 0);
+        @memset(v_zp, 0);
+        return .{
+            .max_seq = max_seq,
+            .n_kv_heads = n_kv_heads,
+            .head_dim = head_dim,
+            .k_nib = k_nib,
+            .v_nib = v_nib,
+            .k_sc = k_sc,
+            .k_zp = k_zp,
+            .v_sc = v_sc,
+            .v_zp = v_zp,
+            .indexer = indexer,
+            .allocator = alloc,
+        };
+    }
+
+    pub fn deinit(self: *KvCacheQ4) void {
+        self.indexer.deinit();
+        self.allocator.free(self.v_zp);
+        self.allocator.free(self.v_sc);
+        self.allocator.free(self.k_zp);
+        self.allocator.free(self.k_sc);
+        self.allocator.free(self.v_nib);
+        self.allocator.free(self.k_nib);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *KvCacheQ4) void {
+        self.len = 0;
+        self.indexer.n_blocks = 0;
+        @memset(&self.blk_acc, 0.0);
+        self.blk_cnt = 0;
+    }
+
+    pub fn append(self: *KvCacheQ4, pos: usize, k_f32: []const f32, v_f32: []const f32) void {
+        if (pos >= self.max_seq) return;
+        const hd = self.head_dim;
+        const nib_stride = (hd + 1) / 2;
+        const use_rot = hd <= 256 and std.math.isPowerOfTwo(hd);
+        var rot_buf: [256]f32 = undefined;
+
+        for (0..self.n_kv_heads) |h| {
+            const slot = pos * self.n_kv_heads + h;
+            const k_src = k_f32[h * hd ..][0..hd];
+            const v_src = v_f32[h * hd ..][0..hd];
+            const kn = self.k_nib[slot * nib_stride ..][0..nib_stride];
+            const vn = self.v_nib[slot * nib_stride ..][0..nib_stride];
+
+            if (use_rot) {
+                @memcpy(rot_buf[0..hd], k_src);
+                quarry_fwht_ortho_f32_inplace(&rot_buf, hd);
+                const km = quantize4Bit(rot_buf[0..hd], kn);
+                self.k_sc[slot] = km.scale;
+                self.k_zp[slot] = km.zp;
+            } else {
+                const km = quantize4Bit(k_src, kn);
+                self.k_sc[slot] = km.scale;
+                self.k_zp[slot] = km.zp;
+            }
+            const vm = quantize4Bit(v_src, vn);
+            self.v_sc[slot] = vm.scale;
+            self.v_zp[slot] = vm.zp;
+        }
+
+        // Accumulate 4-token block superkey into 2-bit indexer
+        const copy_d = @min(hd, SuperkeyIndexer.dim);
+        for (0..copy_d) |i| self.blk_acc[i] += k_f32[i] * 0.25;
+        self.blk_cnt += 1;
+        if (self.blk_cnt == SuperkeyIndexer.block_tokens) {
+            self.indexer.appendBlock(&self.blk_acc) catch {};
+            @memset(&self.blk_acc, 0.0);
+            self.blk_cnt = 0;
+        }
+        if (pos + 1 > self.len) self.len = pos + 1;
+    }
+
+    /// Zero-allocation causal GQA over 4-bit Hadamard-rotated KV cache.
+    /// When `seq_len > budget`, uses the 2-bit SuperkeyIndexer to prune to top-k blocks.
+    pub fn causalGqa(
+        self: *const KvCacheQ4,
+        q: []const f32,
+        n_q_heads: usize,
+        budget: usize,
+        scores_buf: []f32,
+        out: []f32,
+    ) void {
+        const seq_len = @min(self.len, scores_buf.len);
+        const hd = self.head_dim;
+        if (seq_len == 0 or hd > 256) {
+            @memset(out, 0.0);
+            return;
+        }
+        const nib_stride = (hd + 1) / 2;
+        const group_size = @max(1, n_q_heads / self.n_kv_heads);
+        const inv_sqrt_d: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        const use_rot = std.math.isPowerOfTwo(hd);
+
+        // Select active token indices (all tokens if <= budget, else top-k blocks via 2-bit indexer)
+        const use_sparse = seq_len > budget and self.indexer.n_blocks > 0;
+        var top_blocks: [512]SuperkeyIndexer.ScoredBlock = undefined;
+        var n_sel_blocks: usize = 0;
+        if (use_sparse) {
+            var q_idx: [SuperkeyIndexer.dim]f32 = @splat(0.0);
+            const copy_d = @min(hd, SuperkeyIndexer.dim);
+            @memcpy(q_idx[0..copy_d], q[0..copy_d]);
+            const k_blocks = @min(@max(1, budget / SuperkeyIndexer.block_tokens), top_blocks.len);
+            n_sel_blocks = self.indexer.selectTopK(&q_idx, top_blocks[0..k_blocks]);
+        }
+
+        var q_rot: [256]f32 = undefined;
+        var dq_buf: [256]f32 = undefined;
+
+        for (0..n_q_heads) |qh| {
+            const kvh = qh / group_size;
+            const q_head = q[qh * hd ..][0..hd];
+            const o_head = out[qh * hd ..][0..hd];
+            @memcpy(q_rot[0..hd], q_head);
+            if (use_rot) quarry_fwht_ortho_f32_inplace(&q_rot, hd);
+
+            if (!use_sparse) {
+                var max_s: f32 = -std.math.inf(f32);
+                for (0..seq_len) |t| {
+                    const slot = t * self.n_kv_heads + kvh;
+                    dequantize4Bit(self.k_nib[slot * nib_stride ..][0..nib_stride], self.k_sc[slot], self.k_zp[slot], dq_buf[0..hd]);
+                    var dot: f32 = 0.0;
+                    for (0..hd) |j| dot += q_rot[j] * dq_buf[j];
+                    const s = dot * inv_sqrt_d;
+                    scores_buf[t] = s;
+                    if (s > max_s) max_s = s;
+                }
+                var sum_e: f32 = 0.0;
+                for (scores_buf[0..seq_len]) |*s| {
+                    s.* = @exp(s.* - max_s);
+                    sum_e += s.*;
+                }
+                const inv_sum = 1.0 / sum_e;
+                @memset(o_head, 0.0);
+                for (0..seq_len) |t| {
+                    const w = scores_buf[t] * inv_sum;
+                    const slot = t * self.n_kv_heads + kvh;
+                    dequantize4Bit(self.v_nib[slot * nib_stride ..][0..nib_stride], self.v_sc[slot], self.v_zp[slot], dq_buf[0..hd]);
+                    for (0..hd) |j| o_head[j] += w * dq_buf[j];
+                }
+            } else {
+                var sel_toks: [2048 + 4]u32 = undefined;
+                var n_toks: usize = 0;
+                for (top_blocks[0..n_sel_blocks]) |sb| {
+                    const base: usize = @as(usize, sb.block_idx) * SuperkeyIndexer.block_tokens;
+                    for (0..SuperkeyIndexer.block_tokens) |off| {
+                        const t = base + off;
+                        if (t < seq_len and n_toks < sel_toks.len) {
+                            sel_toks[n_toks] = @intCast(t);
+                            n_toks += 1;
+                        }
+                    }
+                }
+                // Always include the latest incomplete tail tokens
+                const tail_start = self.indexer.n_blocks * SuperkeyIndexer.block_tokens;
+                var tt = tail_start;
+                while (tt < seq_len and n_toks < sel_toks.len) : (tt += 1) {
+                    sel_toks[n_toks] = @intCast(tt);
+                    n_toks += 1;
+                }
+
+                var max_s: f32 = -std.math.inf(f32);
+                for (0..n_toks) |si| {
+                    const t: usize = sel_toks[si];
+                    const slot = t * self.n_kv_heads + kvh;
+                    dequantize4Bit(self.k_nib[slot * nib_stride ..][0..nib_stride], self.k_sc[slot], self.k_zp[slot], dq_buf[0..hd]);
+                    var dot: f32 = 0.0;
+                    for (0..hd) |j| dot += q_rot[j] * dq_buf[j];
+                    const s = dot * inv_sqrt_d;
+                    scores_buf[si] = s;
+                    if (s > max_s) max_s = s;
+                }
+                var sum_e: f32 = 0.0;
+                for (scores_buf[0..n_toks]) |*s| {
+                    s.* = @exp(s.* - max_s);
+                    sum_e += s.*;
+                }
+                const inv_sum = 1.0 / sum_e;
+                @memset(o_head, 0.0);
+                for (0..n_toks) |si| {
+                    const t: usize = sel_toks[si];
+                    const w = scores_buf[si] * inv_sum;
+                    const slot = t * self.n_kv_heads + kvh;
+                    dequantize4Bit(self.v_nib[slot * nib_stride ..][0..nib_stride], self.v_sc[slot], self.v_zp[slot], dq_buf[0..hd]);
+                    for (0..hd) |j| o_head[j] += w * dq_buf[j];
+                }
+            }
+        }
+    }
+};
+
 test "M7 KV4: rotated 4-bit key quantization preserves dot product and 2-bit indexer achieves 100% needle recall" {
     const alloc = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x7007_0007);

@@ -13,6 +13,7 @@ const cpu_pool = @import("../cpu/pool.zig");
 const gpu_hal = @import("../gpu/hal.zig");
 const gpu_kernels = @import("../gpu/kernels.zig");
 const prefix_store = @import("../kv/store.zig");
+const kv4 = @import("../kv/kv4.zig");
 const sampler = @import("../tok/sampler.zig");
 
 extern "c" fn quarry_f16_to_f32(h: u16) f32;
@@ -289,6 +290,13 @@ const LayerIndex = struct {
     gdn_norm: ?usize = null,
     gdn_out: ?usize = null,
     conv1d_w: ?usize = null,
+    // 4-stream Hyper-Connection learned gates (attn & mlp)
+    attn_hc_down: ?usize = null,
+    attn_hc_up: ?usize = null,
+    attn_hc_inject: ?usize = null,
+    mlp_hc_down: ?usize = null,
+    mlp_hc_up: ?usize = null,
+    mlp_hc_inject: ?usize = null,
     // MoE router + shared expert (+ sigmoid gate) + 256 routed experts
     moe_gate: ?usize = null,
     shared_gate: ?usize = null,
@@ -304,6 +312,8 @@ pub const LoadOptions = struct {
     cpu_only: bool = false,
     gpu_ordinal: c_int = 0,
     max_seq: usize = 2048,
+    use_kv4: bool = false,
+    qsa_indexer_budget: usize = 2048,
 };
 
 /// Zero-alloc hot-loop Qwen4-35B-A3B model runner:
@@ -327,6 +337,8 @@ pub const LoadedModel = struct {
     gdn_states: []?gdn.GdnState,
     conv_states: []?gdn.Conv1dState,
     kv_caches: []?attn.KvCacheF16,
+    kv4_caches: []?kv4.KvCacheQ4,
+    qsa_indexer_budget: usize,
     gpu_lm: ?GpuLmHead,
     workers: *cpu_pool.WorkerPool,
     sense_start: u32 = 0,
@@ -341,6 +353,11 @@ pub const LoadedModel = struct {
     scratch_k: []f32,
     scratch_v: []f32,
     scratch_attn_out: []f32,
+    gdn_qkv_buf: []f32,
+    gdn_z_buf: []f32,
+    gdn_a_buf: []f32,
+    gdn_b_buf: []f32,
+    hc_rank_buf: []f32,
     attn_scores: []f32,
     moe_aq: []align(64) i8,
     moe_sa: []align(64) i32,
@@ -428,6 +445,8 @@ pub const LoadedModel = struct {
         const layers = try alloc.alloc(LayerIndex, n_layers);
         errdefer alloc.free(layers);
         var max_q_dim: usize = hidden;
+        var max_gdn_qkv: usize = hidden * 3;
+        var max_hc_rank: usize = 1;
         var max_inter: usize = hidden;
         var nb: [96]u8 = undefined;
         var nb_alt: [96]u8 = undefined;
@@ -469,12 +488,21 @@ pub const LoadedModel = struct {
             li.gdn_dt_bias = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.dt_bias", .{l}) catch "");
             li.gdn_norm = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.norm.weight", .{l}) catch "");
             li.gdn_out = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.out_proj.weight", .{l}) catch "");
+            li.attn_hc_down = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.attn_hyper_connection.input_mix_weight_down.weight", .{l}) catch "");
+            li.attn_hc_up = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.attn_hyper_connection.input_mix_weight_up.weight", .{l}) catch "");
+            li.attn_hc_inject = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.attn_hyper_connection.block_inject_weight.weight", .{l}) catch "");
+            li.mlp_hc_down = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp_hyper_connection.input_mix_weight_down.weight", .{l}) catch "");
+            li.mlp_hc_up = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp_hyper_connection.input_mix_weight_up.weight", .{l}) catch "");
+            li.mlp_hc_inject = pack.findTensor(std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp_hyper_connection.block_inject_weight.weight", .{l}) catch "");
             li.conv1d_w = findFirst(&pack, &.{
                 std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.conv1d.weight", .{l}) catch "",
                 std.fmt.bufPrint(&nb_alt, "model.layers.{d}.linear_attn.conv1d.weight", .{l}) catch "",
             });
             if (li.q_proj) |qi| max_q_dim = @max(max_q_dim, pack.tensors[qi].rows);
             if (li.gdn_out) |go| max_q_dim = @max(max_q_dim, pack.tensors[go].cols);
+            if (li.gdn_qkv) |gq| max_gdn_qkv = @max(max_gdn_qkv, pack.tensors[gq].rows);
+            if (li.attn_hc_down) |hd| max_hc_rank = @max(max_hc_rank, pack.tensors[hd].rows);
+            if (li.mlp_hc_down) |hd| max_hc_rank = @max(max_hc_rank, pack.tensors[hd].rows);
 
             // Real Qwen4 MoE tensors (`mlp.*` + unpacked `L{N}.e{e}.*`, fallback `block_sparse_moe.*`)
             li.moe_gate = findFirst(&pack, &.{
@@ -522,21 +550,36 @@ pub const LoadedModel = struct {
         errdefer alloc.free(conv_states);
         const kv_caches = try alloc.alloc(?attn.KvCacheF16, n_layers);
         errdefer alloc.free(kv_caches);
+        const kv4_caches = try alloc.alloc(?kv4.KvCacheQ4, n_layers);
+        errdefer alloc.free(kv4_caches);
         @memset(gdn_states, null);
         @memset(conv_states, null);
         @memset(kv_caches, null);
+        @memset(kv4_caches, null);
 
-        const gdn_hd: usize = @min(hidden, 64);
-        const gdn_nh: usize = @max(1, hidden / gdn_hd);
+        const enable_kv4 = opts.use_kv4 or opts.max_seq > 2048;
         for (0..n_layers) |l| {
             if (l % 4 != 3) {
+                const v_dim: usize = if (layers[l].gdn_out) |go| pack.tensors[go].cols else hidden;
+                const gdn_nh: usize = if (layers[l].gdn_a) |ga|
+                    @max(1, @as(usize, pack.tensors[ga].rows))
+                else
+                    @max(1, v_dim / @min(v_dim, 64));
+                const gdn_hd: usize = @max(1, v_dim / gdn_nh);
                 gdn_states[l] = try gdn.GdnState.init(alloc, gdn_nh, gdn_hd);
-                if (layers[l].conv1d_w != null) conv_states[l] = try gdn.Conv1dState.init(alloc, hidden);
+                if (layers[l].conv1d_w != null) {
+                    const conv_ch: usize = if (layers[l].gdn_qkv) |gq| pack.tensors[gq].rows else hidden;
+                    conv_states[l] = try gdn.Conv1dState.init(alloc, conv_ch);
+                }
             } else {
                 const kv_dim: usize = if (layers[l].k_proj) |ki| pack.tensors[ki].rows else hidden;
                 const qsa_hd: usize = if (kv_dim >= 512 and kv_dim % 256 == 0) 256 else if (kv_dim >= 2 and kv_dim % 2 == 0) kv_dim / 2 else kv_dim;
                 const n_kv = @max(1, kv_dim / qsa_hd);
-                kv_caches[l] = try attn.KvCacheF16.init(alloc, opts.max_seq, n_kv, qsa_hd);
+                if (enable_kv4) {
+                    kv4_caches[l] = try kv4.KvCacheQ4.init(alloc, opts.max_seq, n_kv, qsa_hd);
+                } else {
+                    kv_caches[l] = try attn.KvCacheF16.init(alloc, opts.max_seq, n_kv, qsa_hd);
+                }
             }
         }
 
@@ -576,6 +619,8 @@ pub const LoadedModel = struct {
             .gdn_states = gdn_states,
             .conv_states = conv_states,
             .kv_caches = kv_caches,
+            .kv4_caches = kv4_caches,
+            .qsa_indexer_budget = opts.qsa_indexer_budget,
             .gpu_lm = gpu_lm,
             .workers = workers,
             .session = session,
@@ -586,6 +631,11 @@ pub const LoadedModel = struct {
             .scratch_k = try alloc.alloc(f32, max_q_dim),
             .scratch_v = try alloc.alloc(f32, max_q_dim),
             .scratch_attn_out = try alloc.alloc(f32, max_q_dim),
+            .gdn_qkv_buf = try alloc.alloc(f32, @max(max_q_dim * 3, max_gdn_qkv)),
+            .gdn_z_buf = try alloc.alloc(f32, max_q_dim),
+            .gdn_a_buf = try alloc.alloc(f32, 64),
+            .gdn_b_buf = try alloc.alloc(f32, 64),
+            .hc_rank_buf = try alloc.alloc(f32, max_hc_rank),
             .attn_scores = try alloc.alloc(f32, opts.max_seq),
             .moe_aq = try alloc.alignedAlloc(i8, .@"64", ng_h * 128),
             .moe_sa = try alloc.alignedAlloc(i32, .@"64", ng_h),
@@ -617,7 +667,11 @@ pub const LoadedModel = struct {
         for (self.kv_caches) |*kv| {
             if (kv.*) |*c| c.deinit();
         }
+        for (self.kv4_caches) |*kv| {
+            if (kv.*) |*c| c.deinit();
+        }
         self.allocator.free(self.layers);
+        self.allocator.free(self.kv4_caches);
         self.allocator.free(self.kv_caches);
         self.allocator.free(self.logits);
         self.allocator.free(self.par_down_sa);
@@ -628,6 +682,11 @@ pub const LoadedModel = struct {
         self.allocator.free(self.moe_sa);
         self.allocator.free(self.moe_aq);
         self.allocator.free(self.attn_scores);
+        self.allocator.free(self.hc_rank_buf);
+        self.allocator.free(self.gdn_b_buf);
+        self.allocator.free(self.gdn_a_buf);
+        self.allocator.free(self.gdn_z_buf);
+        self.allocator.free(self.gdn_qkv_buf);
         self.allocator.free(self.scratch_attn_out);
         self.allocator.free(self.scratch_v);
         self.allocator.free(self.scratch_k);
@@ -647,6 +706,9 @@ pub const LoadedModel = struct {
             if (cs.*) |*st| @memset(st.buf, 0.0);
         }
         for (self.kv_caches) |*kv| {
+            if (kv.*) |*c| c.reset();
+        }
+        for (self.kv4_caches) |*kv| {
             if (kv.*) |*c| c.reset();
         }
         self.prev2_tok = 0;
@@ -690,6 +752,91 @@ pub const LoadedModel = struct {
         return @alignCast(std.mem.bytesAsSlice(u16, raw));
     }
 
+    fn applyHcPreMix(
+        self: *LoadedModel,
+        down_idx: ?usize,
+        up_idx: ?usize,
+        inject_idx: ?usize,
+        out_in: []f32,
+    ) hc.HcMix {
+        const hc_id = hc.HcWeights.identity(self.hidden);
+        var mix = hc.HcMix{
+            .alpha = hc_id.alpha_static,
+            .beta = hc_id.beta_static,
+            .h_res = hc_id.h_res_static,
+        };
+        if (down_idx) |di| {
+            if (up_idx) |ui| {
+                const td_d = self.pack.tensors[di];
+                const td_u = self.pack.tensors[ui];
+                const rank: usize = td_d.rows;
+                const total = hc.num_streams * self.hidden;
+                if (rank > 0 and rank <= self.hc_rank_buf.len and td_u.cols == rank) {
+                    if (self.tensorF16(di)) |wd| {
+                        if (self.tensorF16(ui)) |wu| {
+                            if (td_d.cols == total and td_u.rows == hc.num_streams * (hc.num_streams + 2)) {
+                                var norm_sq: f32 = 0.0;
+                                for (self.session.streams) |v| norm_sq += v * v;
+                                const inv_rms = 1.0 / @sqrt(norm_sq / @as(f32, @floatFromInt(total)) + 1e-6);
+                                for (0..rank) |r| {
+                                    var acc: f32 = 0.0;
+                                    const row = wd[r * total ..][0..total];
+                                    for (0..total) |j| acc += quarry_f16_to_f32(row[j]) * (self.session.streams[j] * inv_rms);
+                                    self.hc_rank_buf[r] = std.math.tanh(acc);
+                                }
+                                const out_dim = hc.num_streams * (hc.num_streams + 2);
+                                var dyn: [hc.num_streams * (hc.num_streams + 2)]f32 = undefined;
+                                for (0..out_dim) |o| {
+                                    var acc: f32 = 0.0;
+                                    const row = wu[o * rank ..][0..rank];
+                                    for (0..rank) |r| acc += quarry_f16_to_f32(row[r]) * self.hc_rank_buf[r];
+                                    dyn[o] = std.math.tanh(acc) * 0.1;
+                                }
+                                for (0..hc.num_streams) |s| mix.alpha[s] += dyn[s];
+                                for (0..hc.num_streams) |s| mix.beta[s] += dyn[hc.num_streams + s];
+                                for (0..hc.num_streams) |i| {
+                                    for (0..hc.num_streams) |j| {
+                                        mix.h_res[i][j] += dyn[2 * hc.num_streams + i * hc.num_streams + j];
+                                    }
+                                }
+                            } else if (td_d.cols == self.hidden and td_u.rows == hc.num_streams) {
+                                const s0 = self.session.streams[0..self.hidden];
+                                var norm_sq: f32 = 0.0;
+                                for (s0) |v| norm_sq += v * v;
+                                const inv_rms = 1.0 / @sqrt(norm_sq / @as(f32, @floatFromInt(self.hidden)) + 1e-6);
+                                for (0..rank) |r| {
+                                    var acc: f32 = 0.0;
+                                    const row = wd[r * self.hidden ..][0..self.hidden];
+                                    for (0..self.hidden) |j| acc += quarry_f16_to_f32(row[j]) * (s0[j] * inv_rms);
+                                    self.hc_rank_buf[r] = std.math.tanh(acc);
+                                }
+                                for (0..hc.num_streams) |s| {
+                                    var acc: f32 = 0.0;
+                                    const row = wu[s * rank ..][0..rank];
+                                    for (0..rank) |r| acc += quarry_f16_to_f32(row[r]) * self.hc_rank_buf[r];
+                                    mix.alpha[s] += std.math.tanh(acc) * 0.1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (inject_idx) |inj_idx| {
+            if (self.tensorF16(inj_idx)) |iw| {
+                if (iw.len >= hc.num_streams) {
+                    for (0..hc.num_streams) |s| mix.beta[s] = quarry_f16_to_f32(iw[s]);
+                }
+            }
+        }
+        for (0..self.hidden) |j| {
+            var acc: f32 = 0.0;
+            inline for (0..hc.num_streams) |s| acc += mix.alpha[s] * self.session.streams[s * self.hidden + j];
+            out_in[j] = acc;
+        }
+        return mix;
+    }
+
     /// Zero-allocation forward pass through all layers -> populates `self.logits`.
     pub fn forwardToken(self: *LoadedModel, token_id: u32) ![]const f32 {
         const tid: usize = @min(@as(usize, token_id), self.vocab_size - 1);
@@ -698,8 +845,6 @@ pub const LoadedModel = struct {
         for (0..self.hidden) |j| self.scratch_a[j] = quarry_f16_to_f32(row[j]);
 
         hc.expandStreams(self.scratch_a, self.session.streams);
-        const hc_id = hc.HcWeights.identity(self.hidden);
-        var hc_scratch: [1]f32 = .{0.0};
 
         for (0..self.n_layers) |l| {
             const li = &self.layers[l];
@@ -709,12 +854,119 @@ pub const LoadedModel = struct {
                 }
             }
 
-            // 1. Sequence mixer (3:1 GDN recurrent / QSA causal GQA)
-            const mix_seq = hc.preMix(self.session.streams, &hc_id, &hc_scratch, self.scratch_a);
+            // 1. Sequence mixer: exact Qwen4 GDN (`linear_attn.*`) OR QSA (`self_attn.*`)
+            const mix_seq = self.applyHcPreMix(li.attn_hc_down, li.attn_hc_up, li.attn_hc_inject, self.scratch_a);
             const ln_w = if (li.input_ln) |idx| self.tensorF16(idx) else null;
             rmsNorm(self.scratch_a, ln_w, self.scratch_b);
 
-            if (li.q_proj) |qidx| {
+            if (li.gdn_qkv) |qkv_idx| {
+                // Exact real Qwen4-35B-A3B Gated DeltaNet (`linear_attention`) path:
+                // supports both 1:1 heads (`qkv_dim = 3*v_dim`) and real Qwen4 16:32 heads (`qkv_dim = 2*k_dim + v_dim`)
+                const qkv_dim: usize = self.pack.tensors[qkv_idx].rows;
+                if (self.gdn_states[l]) |*gs| {
+                    const out_dim = gs.n_heads * gs.head_dim;
+                    if (qkv_dim <= self.gdn_qkv_buf.len and out_dim <= self.max_q_dim and qkv_dim > out_dim) {
+                        const qkv = self.gdn_qkv_buf[0..qkv_dim];
+                        try matvecQpkScratch(&self.pack, qkv_idx, self.scratch_b, self.moe_aq, self.moe_sa, qkv);
+
+                        // Causal depthwise conv1d (kernel=4) + SiLU over fused qkv channels
+                        if (self.conv_states[l]) |*cs| {
+                            if (li.conv1d_w) |cidx| {
+                                if (self.tensorF16(cidx)) |cw_f16| {
+                                    if (cs.channels == qkv_dim and cw_f16.len >= qkv_dim * 4) {
+                                        for (0..qkv_dim) |c| {
+                                            const h0 = cs.buf[0 * qkv_dim + c];
+                                            const h1 = cs.buf[1 * qkv_dim + c];
+                                            const h2 = cs.buf[2 * qkv_dim + c];
+                                            const xc = qkv[c];
+                                            const acc = h0 * quarry_f16_to_f32(cw_f16[c * 4 + 0]) +
+                                                h1 * quarry_f16_to_f32(cw_f16[c * 4 + 1]) +
+                                                h2 * quarry_f16_to_f32(cw_f16[c * 4 + 2]) +
+                                                xc * quarry_f16_to_f32(cw_f16[c * 4 + 3]);
+                                            qkv[c] = acc / (1.0 + @exp(-acc));
+                                            cs.buf[0 * qkv_dim + c] = h1;
+                                            cs.buf[1 * qkv_dim + c] = h2;
+                                            cs.buf[2 * qkv_dim + c] = xc;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Learned decay alpha = exp(-exp(A_log) * softplus(in_proj_a(x) + dt_bias))
+                        var alpha: [64]f32 = @splat(0.95);
+                        var beta: [64]f32 = @splat(0.25);
+                        const nh = @min(gs.n_heads, 64);
+                        if (li.gdn_a) |ai| {
+                            const na = @min(@as(usize, self.pack.tensors[ai].rows), nh);
+                            try matvecQpkScratch(&self.pack, ai, self.scratch_b, self.moe_aq, self.moe_sa, self.gdn_a_buf[0..na]);
+                            const a_log_w = if (li.gdn_a_log) |li_a| self.tensorF16(li_a) else null;
+                            const dt_w = if (li.gdn_dt_bias) |li_dt| self.tensorF16(li_dt) else null;
+                            for (0..na) |h_i| {
+                                const dt_b: f32 = if (dt_w) |dw| (if (h_i < dw.len) quarry_f16_to_f32(dw[h_i]) else 0.0) else 0.0;
+                                const a_raw = self.gdn_a_buf[h_i] + dt_b;
+                                const sp: f32 = if (a_raw > 20.0) a_raw else @log(1.0 + @exp(a_raw));
+                                const a_log_val: f32 = if (a_log_w) |aw| (if (h_i < aw.len) quarry_f16_to_f32(aw[h_i]) else 0.0) else 0.0;
+                                alpha[h_i] = @exp(-@exp(a_log_val) * sp);
+                            }
+                        }
+                        if (li.gdn_b) |bi| {
+                            const nb = @min(@as(usize, self.pack.tensors[bi].rows), nh);
+                            try matvecQpkScratch(&self.pack, bi, self.scratch_b, self.moe_aq, self.moe_sa, self.gdn_b_buf[0..nb]);
+                            for (0..nb) |h_i| beta[h_i] = 1.0 / (1.0 + @exp(-self.gdn_b_buf[h_i]));
+                        }
+
+                        const gdn_o = self.scratch_attn_out[0..out_dim];
+                        if (qkv_dim == 3 * out_dim) {
+                            const q_s = qkv[0..out_dim];
+                            const k_s = qkv[out_dim .. 2 * out_dim];
+                            const v_s = qkv[2 * out_dim .. 3 * out_dim];
+                            gdn.stepHeads(gs, q_s, k_s, v_s, alpha[0..gs.n_heads], beta[0..gs.n_heads], gdn_o);
+                        } else if ((qkv_dim - out_dim) % 2 == 0) {
+                            // Real Qwen4-35B-A3B: 16 K/Q heads repeated 2x to match 32 V heads
+                            const k_dim = (qkv_dim - out_dim) / 2;
+                            const n_kh = @max(1, k_dim / gs.head_dim);
+                            const rep = @max(1, gs.n_heads / n_kh);
+                            const q_exp = self.scratch_q[0..out_dim];
+                            const k_exp = self.scratch_k[0..out_dim];
+                            for (0..gs.n_heads) |vh| {
+                                const kh = @min(vh / rep, n_kh - 1);
+                                @memcpy(q_exp[vh * gs.head_dim ..][0..gs.head_dim], qkv[kh * gs.head_dim ..][0..gs.head_dim]);
+                                @memcpy(k_exp[vh * gs.head_dim ..][0..gs.head_dim], qkv[k_dim + kh * gs.head_dim ..][0..gs.head_dim]);
+                            }
+                            const v_s = qkv[2 * k_dim .. 2 * k_dim + out_dim];
+                            gdn.stepHeads(gs, q_exp, k_exp, v_s, alpha[0..gs.n_heads], beta[0..gs.n_heads], gdn_o);
+                        }
+
+                        // Per-head GDN RMSNorm + SiLU output gate (`in_proj_z`)
+                        if (li.gdn_norm) |ni| {
+                            if (self.tensorF16(ni)) |nw| {
+                                if (nw.len == gs.head_dim) {
+                                    for (0..gs.n_heads) |hi| {
+                                        const hs = gdn_o[hi * gs.head_dim ..][0..gs.head_dim];
+                                        rmsNorm(hs, nw, hs);
+                                    }
+                                }
+                            }
+                        }
+                        if (li.gdn_z) |zi| {
+                            const zd = @min(@as(usize, self.pack.tensors[zi].rows), out_dim);
+                            try matvecQpkScratch(&self.pack, zi, self.scratch_b, self.moe_aq, self.moe_sa, self.gdn_z_buf[0..zd]);
+                            for (0..zd) |j| {
+                                const zv = self.gdn_z_buf[j];
+                                gdn_o[j] *= zv / (1.0 + @exp(-zv));
+                            }
+                        }
+                        if (li.gdn_out) |oi| {
+                            const otd = self.pack.tensors[oi];
+                            if (otd.rows == self.hidden and otd.cols == out_dim) {
+                                try matvecQpkScratch(&self.pack, oi, gdn_o, self.moe_aq, self.moe_sa, self.scratch_a);
+                                hc.postMix(self.session.streams, self.scratch_a, &mix_seq);
+                            }
+                        }
+                    }
+                }
+            } else if (li.q_proj) |qidx| {
                 const td = self.pack.tensors[qidx];
                 const q_dim: usize = td.rows;
                 if (td.cols == self.hidden and q_dim <= self.max_q_dim) {
@@ -755,6 +1007,27 @@ pub const LoadedModel = struct {
                             var beta: [64]f32 = @splat(0.25);
                             gdn.stepHeads(gs, q_slice, k_slice, v_slice, alpha[0..gs.n_heads], beta[0..gs.n_heads], attn_out);
                         }
+                    } else if (self.kv4_caches[l]) |*kvq| {
+                        const n_qh = @max(1, q_dim / kvq.head_dim);
+                        const qn_w = if (li.q_norm) |qi| self.tensorF16(qi) else null;
+                        const kn_w = if (li.k_norm) |ki| self.tensorF16(ki) else null;
+                        const rope_dim: usize = if (kvq.head_dim >= 256) kvq.head_dim / 4 else kvq.head_dim;
+                        for (0..n_qh) |qh| {
+                            const h_slice = q_slice[qh * kvq.head_dim ..][0..kvq.head_dim];
+                            if (qn_w) |w| {
+                                if (w.len == kvq.head_dim) rmsNorm(h_slice, w, h_slice);
+                            }
+                            attn.applyRope(h_slice[0..rope_dim], self.pos, 10_000_000.0);
+                        }
+                        for (0..kvq.n_kv_heads) |kvh| {
+                            const h_slice = k_slice[kvh * kvq.head_dim ..][0..kvq.head_dim];
+                            if (kn_w) |w| {
+                                if (w.len == kvq.head_dim) rmsNorm(h_slice, w, h_slice);
+                            }
+                            attn.applyRope(h_slice[0..rope_dim], self.pos, 10_000_000.0);
+                        }
+                        if (self.pos < kvq.max_seq) kvq.append(self.pos, k_slice, v_slice);
+                        kvq.causalGqa(q_slice, n_qh, self.qsa_indexer_budget, self.attn_scores, attn_out);
                     } else if (self.kv_caches[l]) |*kv| {
                         const n_qh = @max(1, q_dim / kv.head_dim);
                         const qn_w = if (li.q_norm) |qi| self.tensorF16(qi) else null;
@@ -796,7 +1069,7 @@ pub const LoadedModel = struct {
 
             // 2. Top-8 Softmax MoE (zero-alloc, persistent 8-core SpinBarrier dispatch) + Shared Expert
             if (li.moe_gate) |gidx| {
-                const mix_moe = hc.preMix(self.session.streams, &hc_id, &hc_scratch, self.scratch_a);
+                const mix_moe = self.applyHcPreMix(li.mlp_hc_down, li.mlp_hc_up, li.mlp_hc_inject, self.scratch_a);
                 const pln_w = if (li.post_ln) |idx| self.tensorF16(idx) else null;
                 rmsNorm(self.scratch_a, pln_w, self.scratch_b);
 
@@ -1229,12 +1502,33 @@ test "LoadedModel: exact OBLITERATUS/Qwen4-35B-A3B-OBLITERATED schema (model.lan
     const gate_w = try alloc.alloc(u16, 2 * hidden);
     defer alloc.free(gate_w);
     @memset(gate_w, quarry_f32_to_f16(0.1));
+    const qkv_w = try alloc.alloc(u16, 3 * hidden * hidden);
+    defer alloc.free(qkv_w);
+    @memset(qkv_w, quarry_f32_to_f16(0.02));
+    const ab_w = try alloc.alloc(u16, 2 * hidden);
+    defer alloc.free(ab_w);
+    @memset(ab_w, quarry_f32_to_f16(0.05));
+    const a_log = try alloc.alloc(u16, 2);
+    defer alloc.free(a_log);
+    @memset(a_log, quarry_f32_to_f16(-1.0));
+    const hc_inj = try alloc.alloc(u16, 4);
+    defer alloc.free(hc_inj);
+    for (hc_inj) |*v| v.* = quarry_f32_to_f16(0.8);
 
     const tensors = [_]qpk.WriteTensor{
         .{ .name = "model.language_model.embed_tokens.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = vocab, .cols = hidden, .data = std.mem.sliceAsBytes(emb) },
         .{ .name = "lm_head.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = vocab, .cols = hidden, .data = std.mem.sliceAsBytes(emb) },
         .{ .name = "model.language_model.hyper_connection_mixer.hc_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
         .{ .name = "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = 4, .data = std.mem.sliceAsBytes(hc_inj) },
+        .{ .name = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 3 * hidden, .cols = hidden, .data = std.mem.sliceAsBytes(qkv_w) },
+        .{ .name = "model.language_model.layers.0.linear_attn.in_proj_z.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "model.language_model.layers.0.linear_attn.in_proj_a.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 2, .cols = hidden, .data = std.mem.sliceAsBytes(ab_w) },
+        .{ .name = "model.language_model.layers.0.linear_attn.in_proj_b.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 2, .cols = hidden, .data = std.mem.sliceAsBytes(ab_w) },
+        .{ .name = "model.language_model.layers.0.linear_attn.A_log", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = 2, .data = std.mem.sliceAsBytes(a_log) },
+        .{ .name = "model.language_model.layers.0.linear_attn.dt_bias", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = 2, .data = std.mem.sliceAsBytes(a_log) },
+        .{ .name = "model.language_model.layers.0.linear_attn.norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = 64, .data = std.mem.sliceAsBytes(qk_norm) },
+        .{ .name = "model.language_model.layers.0.linear_attn.out_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
         .{ .name = "model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
         .{ .name = "model.language_model.layers.0.mlp.gate.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 2, .cols = hidden, .data = std.mem.sliceAsBytes(gate_w) },
         .{ .name = "L0.e0.gate", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
@@ -1266,4 +1560,107 @@ test "LoadedModel: exact OBLITERATUS/Qwen4-35B-A3B-OBLITERATED schema (model.lan
     const out = try lm.generate(alloc, &.{ 1, 2, 3 }, 3, null, .{ .temperature = 0.0 });
     defer alloc.free(out);
     try std.testing.expectEqual(@as(usize, 3), out.len);
+}
+
+test "LoadedModel: Qwen4 2:1 GDN (k_heads < v_heads + conv1d) + learned HC down/up + 4-bit KV & 2-bit QSA indexer" {
+    const alloc = std.testing.allocator;
+    const vocab: usize = 8;
+    const hidden: usize = 128;
+    // Scaled-down exact Qwen4-35B-A3B ratio: k_dim=128 (2 heads * 64), v_dim=256 (4 heads * 64), qkv_dim=512
+    const k_dim: usize = 128;
+    const v_dim: usize = 256;
+    const qkv_dim: usize = 2 * k_dim + v_dim; // 512
+    const hc_rank: usize = 16;
+
+    const emb = try alloc.alloc(u16, vocab * hidden);
+    defer alloc.free(emb);
+    for (emb, 0..) |*v, i| v.* = quarry_f32_to_f16(@sin(@as(f32, @floatFromInt(i + 1)) * 0.19) * 0.4);
+    const norm = try alloc.alloc(u16, hidden);
+    defer alloc.free(norm);
+    @memset(norm, quarry_f32_to_f16(1.0));
+    const qkv_w = try alloc.alloc(u16, qkv_dim * hidden);
+    defer alloc.free(qkv_w);
+    @memset(qkv_w, quarry_f32_to_f16(0.02));
+    const conv_w = try alloc.alloc(u16, qkv_dim * 4);
+    defer alloc.free(conv_w);
+    @memset(conv_w, quarry_f32_to_f16(0.25));
+    const z_w = try alloc.alloc(u16, v_dim * hidden);
+    defer alloc.free(z_w);
+    @memset(z_w, quarry_f32_to_f16(0.03));
+    const ab_w = try alloc.alloc(u16, 4 * hidden);
+    defer alloc.free(ab_w);
+    @memset(ab_w, quarry_f32_to_f16(0.04));
+    const a_log = try alloc.alloc(u16, 4);
+    defer alloc.free(a_log);
+    @memset(a_log, quarry_f32_to_f16(-0.5));
+    const gdn_norm = try alloc.alloc(u16, 64);
+    defer alloc.free(gdn_norm);
+    @memset(gdn_norm, quarry_f32_to_f16(1.0));
+    const out_w = try alloc.alloc(u16, hidden * v_dim);
+    defer alloc.free(out_w);
+    @memset(out_w, quarry_f32_to_f16(0.02));
+    const hc_down = try alloc.alloc(u16, hc_rank * hidden);
+    defer alloc.free(hc_down);
+    @memset(hc_down, quarry_f32_to_f16(0.03));
+    const hc_up = try alloc.alloc(u16, 4 * hc_rank);
+    defer alloc.free(hc_up);
+    @memset(hc_up, quarry_f32_to_f16(0.05));
+    const hc_inj = try alloc.alloc(u16, 4);
+    defer alloc.free(hc_inj);
+    @memset(hc_inj, quarry_f32_to_f16(0.9));
+    const id_f16 = try alloc.alloc(u16, hidden * hidden);
+    defer alloc.free(id_f16);
+    for (0..hidden) |r| {
+        for (0..hidden) |c| id_f16[r * hidden + c] = quarry_f32_to_f16(if (r == c) 0.3 else 0.0);
+    }
+
+    const tensors = [_]qpk.WriteTensor{
+        .{ .name = "model.language_model.embed_tokens.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = vocab, .cols = hidden, .data = std.mem.sliceAsBytes(emb) },
+        .{ .name = "lm_head.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = vocab, .cols = hidden, .data = std.mem.sliceAsBytes(emb) },
+        .{ .name = "model.language_model.hyper_connection_mixer.hc_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hc_rank, .cols = hidden, .data = std.mem.sliceAsBytes(hc_down) },
+        .{ .name = "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 4, .cols = hc_rank, .data = std.mem.sliceAsBytes(hc_up) },
+        .{ .name = "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = 4, .data = std.mem.sliceAsBytes(hc_inj) },
+        .{ .name = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = qkv_dim, .cols = hidden, .data = std.mem.sliceAsBytes(qkv_w) },
+        .{ .name = "model.language_model.layers.0.linear_attn.conv1d.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = qkv_dim, .cols = 4, .data = std.mem.sliceAsBytes(conv_w) },
+        .{ .name = "model.language_model.layers.0.linear_attn.in_proj_z.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = v_dim, .cols = hidden, .data = std.mem.sliceAsBytes(z_w) },
+        .{ .name = "model.language_model.layers.0.linear_attn.in_proj_a.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 4, .cols = hidden, .data = std.mem.sliceAsBytes(ab_w) },
+        .{ .name = "model.language_model.layers.0.linear_attn.in_proj_b.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 4, .cols = hidden, .data = std.mem.sliceAsBytes(ab_w) },
+        .{ .name = "model.language_model.layers.0.linear_attn.A_log", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = 4, .data = std.mem.sliceAsBytes(a_log) },
+        .{ .name = "model.language_model.layers.0.linear_attn.dt_bias", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = 4, .data = std.mem.sliceAsBytes(a_log) },
+        .{ .name = "model.language_model.layers.0.linear_attn.norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = 64, .data = std.mem.sliceAsBytes(gdn_norm) },
+        .{ .name = "model.language_model.layers.0.linear_attn.out_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = v_dim, .data = std.mem.sliceAsBytes(out_w) },
+        .{ .name = "model.language_model.layers.1.attn_hyper_connection.hc_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.language_model.layers.2.attn_hyper_connection.hc_norm.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = 1, .cols = hidden, .data = std.mem.sliceAsBytes(norm) },
+        .{ .name = "model.language_model.layers.3.self_attn.q_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "model.language_model.layers.3.self_attn.k_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "model.language_model.layers.3.self_attn.v_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+        .{ .name = "model.language_model.layers.3.self_attn.o_proj.weight", .layout = .fp16, .bits = 16, .scale_dtype = .none, .group_size = 0, .rows = hidden, .cols = hidden, .data = std.mem.sliceAsBytes(id_f16) },
+    };
+    const blob = try qpk.writeMem(alloc, @splat(7), @splat(8), 456, &tensors);
+    defer alloc.free(blob);
+
+    const pack = try qpk.openMem(alloc, blob, true);
+    var lm = try LoadedModel.fromPackOpts(alloc, pack, .{
+        .cpu_only = true,
+        .max_seq = 64,
+        .use_kv4 = true,
+        .qsa_indexer_budget = 8,
+    });
+    defer lm.deinit();
+
+    try std.testing.expectEqual(@as(usize, 4), lm.gdn_states[0].?.n_heads);
+    try std.testing.expectEqual(@as(usize, 64), lm.gdn_states[0].?.head_dim);
+    try std.testing.expectEqual(@as(usize, qkv_dim), lm.conv_states[0].?.channels);
+    try std.testing.expect(lm.kv4_caches[3] != null);
+
+    // 24 tokens exceeds qsa_indexer_budget=8, exercising the 2-bit SuperkeyIndexer sparse top-k path!
+    var prompt: [24]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i % 7) + 1);
+    const out = try lm.generate(alloc, &prompt, 3, null, .{ .temperature = 0.0 });
+    defer alloc.free(out);
+    try std.testing.expectEqual(@as(usize, 3), out.len);
+    try std.testing.expect(lm.kv4_caches[3].?.indexer.n_blocks >= 6);
+    for (lm.logits) |v| try std.testing.expect(std.math.isFinite(v));
 }
