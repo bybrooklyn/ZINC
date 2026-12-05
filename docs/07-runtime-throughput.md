@@ -1,0 +1,87 @@
+# 07 — Runtime throughput
+
+Target: **30–50 tokens/second at 1M context.** With the VRAM expert cache working (`12`), the design point is higher — but the cache's hit rate is an assumption until the replay harness measures it, so this document gives the whole curve, not one number.
+
+## The split
+
+Per layer, the router's 8 experts are partitioned by where they live:
+
+- **hits** are resident in the 2.2 GB VRAM expert cache → one batched grouped GEMM on the GPU
+- **misses** stream from the 16.1 GB pack in host DRAM → the CPU's bitplane GEMV
+
+Both depend only on the router output, so they run **concurrently**. The critical path is `max(GPU hits, CPU misses)`, not the sum. This is the one overlap their measurements endorse (coarse, layer-granular, not per-expert).
+
+## The per-token bill at 1M, 55% cache hit
+
+| Work | Where | Bytes | Time |
+|---|---|---|---|
+| 144 expert misses | CPU → DDR5 @70 GB/s | 199 MB | **2.84 ms** |
+| 176 expert hits | GPU → VRAM @608 GB/s | 243 MB | 0.40 ms (hidden) |
+| CPU↔GPU handoff | PCIe | 40 × 4 KB | 0.50 ms |
+| Thread barriers | — | 40 × 2 | 0.30 ms |
+| Trunk, `lm_head`, indexer, attention | GPU resident | 1.40 GB | 2.36 ms |
+| MTP, amortised (1.3×) | GPU | 1.0 GB | 1.26 ms |
+| **Serial total** | | | **7.26 ms → 138 tok/s floor** |
+| **Realistic ×0.55** | | | **76 tok/s** |
+
+## The curve
+
+| VRAM cache hit rate | CPU misses | Critical path | Floor | Realistic |
+|---|---|---|---|---|
+| 0% (cache off) | 320 | 10.72 ms | 93 tok/s | **51** |
+| 40% | 192 | 8.21 ms | 122 | **67** |
+| **55% (design point)** | **144** | **7.26 ms** | **138** | **76** |
+| 70% | 96 | 6.31 ms | 158 | **87** |
+
+The 55% is not invented: their real 128-token trace measured **45–50%** with a **1 GiB** cache at 4.5 bits, holding 6% of the expert pool. Ours is 2.2 GB at 3.5 bits, holding ~16% of the pool, on a longer session. It should be better; it has not been measured on Qwen4 yet.
+
+At 32K context the indexer and attention shrink to nothing: **~7.0 ms → 78 tok/s realistic.**
+
+## Where the time goes, and what it means
+
+At 55% hit the CPU still owns the critical path (2.84 of 7.26 ms). The GPU is idle almost half the time. That is the correct shape for this machine: DRAM is the scarce resource, VRAM is a cache, and PCIe is only used for misses and handoffs.
+
+The remaining big lever is not a kernel — it is **raising the hit rate**. Every 10 points of hit rate is ~0.6 ms, which is more than all the transfer work in `11` combined.
+
+Ways to raise it, in order of evidence:
+
+1. **Longer sessions** — locality is temporal; the cache warms.
+2. **Warm-start from the previous session's trace** (2.2 GB over PCIe = 88 ms at boot).
+3. **A larger cache** — the only knob that costs something else (MTP at 3 bits frees 0.25 GB; the desktop is using 2.0).
+4. **Admission policy** — LRU, per their measurement (36% fewer bytes than LFU).
+
+## Prefill
+
+| Quantity | Value |
+|---|---|
+| Active parameters per token | ~2.2B routed+trunk, up to 3.8B per the release material |
+| Compute for 1M tokens | 4.4–7.6 PFLOP |
+| At 20–25 TFLOPS | 176–380 s |
+| Weight traffic (64 passes × 16.1 GB) | 1.0 TB → 41 s, overlapped |
+| **Time to first token at 1M** | **4–6 minutes** |
+| At 256K | ~60 s |
+| At 32K | ~8 s |
+| At 4K | < 1 s |
+
+The range is honest: the active-parameter count in the release material includes four residual streams and the PLE lookup, which do not all scale with tokens. Measure it before promising 3 minutes.
+
+**Prefill bypasses the expert cache** — a 16K chunk touches every expert, so residency is irrelevant and dedup is automatic (each expert read once, reused by ~570 rows).
+
+## The floor
+
+With zero cache, 443 MB of expert weights must cross a 70 GB/s bus: **93 tok/s is the hard ceiling**. The cache breaks that ceiling by serving part of the traffic from VRAM, which is why hit rate — not kernel quality — is the variable worth optimising.
+
+## What is worth doing later
+
+| Optimisation | Gain | Cost |
+|---|---|---|
+| Raise hit rate 55% → 70% | +11 tok/s | more VRAM, warmer sessions |
+| Zero-copy host ring (`11`) | −0.40 ms | one day |
+| Batched expert GEMV on the CPU misses | −0.45 ms | kernel rewrite |
+| CUDA graph replay | −0.25 ms | param updates per token |
+
+Explicitly not on the list: cross-layer prefetch (7% accuracy, +56% traffic — `12` R1), trace-shaped file layout (loses 16% at 4K — `12` R2), fine-grained expert pipelining (slower and changes output — `12` R3).
+
+## What we do not claim
+
+No kernel exists. The hit rate is borrowed from a different model on a different machine. The bandwidths are spec sheets. Preflight and the replay harness exist to replace all three with measurements before any of these numbers is a promise.

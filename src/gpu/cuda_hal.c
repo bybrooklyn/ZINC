@@ -1,0 +1,228 @@
+#define _GNU_SOURCE
+#include "cuda_hal.h"
+
+#include <dlfcn.h>
+#include <string.h>
+
+typedef int CUresult;
+typedef int CUdevice;
+typedef void *CUcontext;
+
+static struct {
+    void     *lib;
+    CUdevice  dev;
+    CUcontext ctx;
+    bool      ready;
+
+    CUresult (*cuInit)(unsigned);
+    CUresult (*cuDeviceGetCount)(int *);
+    CUresult (*cuDeviceGet)(CUdevice *, int);
+    CUresult (*cuDeviceGetName)(char *, int, CUdevice);
+    CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);
+    CUresult (*cuCtxCreate)(CUcontext *, unsigned, CUdevice);
+    CUresult (*cuCtxDestroy)(CUcontext);
+    CUresult (*cuMemGetInfo)(size_t *, size_t *);
+    CUresult (*cuMemAlloc)(uint64_t *, size_t);
+    CUresult (*cuMemFree)(uint64_t);
+    CUresult (*cuMemcpyHtoD)(uint64_t, const void *, size_t);
+    CUresult (*cuMemcpyHtoDAsync)(uint64_t, const void *, size_t, void *);
+    CUresult (*cuMemcpyDtoH)(void *, uint64_t, size_t);
+    CUresult (*cuMemcpyDtoHAsync)(void *, uint64_t, size_t, void *);
+    CUresult (*cuStreamCreate)(void **, unsigned);
+    CUresult (*cuStreamDestroy)(void *);
+    CUresult (*cuStreamSynchronize)(void *);
+    CUresult (*cuEventCreate)(void **, unsigned);
+    CUresult (*cuEventDestroy)(void *);
+    CUresult (*cuEventRecord)(void *, void *);
+    CUresult (*cuEventSynchronize)(void *);
+    CUresult (*cuMemHostAlloc)(void **, size_t, unsigned);
+    CUresult (*cuMemFreeHost)(void *);
+    CUresult (*cuMemHostGetDevicePointer)(uint64_t *, void *, unsigned);
+    CUresult (*cuModuleLoadData)(void **, const void *);
+    CUresult (*cuModuleUnload)(void *);
+    CUresult (*cuModuleGetFunction)(void **, void *, const char *);
+    CUresult (*cuLaunchKernel)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, void **, void **);
+} G = {0};
+
+bool qwen4_cuda_init(int device_ordinal) {
+    if (G.ready) return true;
+    G.lib = dlopen("libcuda.so.1", RTLD_LAZY);
+    if (!G.lib) G.lib = dlopen("libcuda.so", RTLD_LAZY);
+    if (!G.lib) return false;
+
+    G.cuInit                    = dlsym(G.lib, "cuInit");
+    G.cuDeviceGetCount          = dlsym(G.lib, "cuDeviceGetCount");
+    G.cuDeviceGet               = dlsym(G.lib, "cuDeviceGet");
+    G.cuDeviceGetName           = dlsym(G.lib, "cuDeviceGetName");
+    G.cuDeviceGetAttribute      = dlsym(G.lib, "cuDeviceGetAttribute");
+    G.cuCtxCreate               = dlsym(G.lib, "cuCtxCreate_v2");
+    G.cuCtxDestroy              = dlsym(G.lib, "cuCtxDestroy_v2");
+    G.cuMemGetInfo              = dlsym(G.lib, "cuMemGetInfo_v2");
+    G.cuMemAlloc                = dlsym(G.lib, "cuMemAlloc_v2");
+    G.cuMemFree                 = dlsym(G.lib, "cuMemFree_v2");
+    G.cuMemcpyHtoD              = dlsym(G.lib, "cuMemcpyHtoD_v2");
+    G.cuMemcpyHtoDAsync         = dlsym(G.lib, "cuMemcpyHtoDAsync_v2");
+    G.cuMemcpyDtoH              = dlsym(G.lib, "cuMemcpyDtoH_v2");
+    G.cuMemcpyDtoHAsync         = dlsym(G.lib, "cuMemcpyDtoHAsync_v2");
+    G.cuStreamCreate            = dlsym(G.lib, "cuStreamCreate");
+    G.cuStreamDestroy           = dlsym(G.lib, "cuStreamDestroy_v2");
+    G.cuStreamSynchronize       = dlsym(G.lib, "cuStreamSynchronize");
+    G.cuEventCreate             = dlsym(G.lib, "cuEventCreate");
+    G.cuEventDestroy            = dlsym(G.lib, "cuEventDestroy_v2");
+    G.cuEventRecord             = dlsym(G.lib, "cuEventRecord");
+    G.cuEventSynchronize        = dlsym(G.lib, "cuEventSynchronize");
+    G.cuMemHostAlloc            = dlsym(G.lib, "cuMemHostAlloc");
+    G.cuMemFreeHost             = dlsym(G.lib, "cuMemFreeHost");
+    G.cuMemHostGetDevicePointer = dlsym(G.lib, "cuMemHostGetDevicePointer_v2");
+    G.cuModuleLoadData          = dlsym(G.lib, "cuModuleLoadData");
+    G.cuModuleUnload            = dlsym(G.lib, "cuModuleUnload");
+    G.cuModuleGetFunction       = dlsym(G.lib, "cuModuleGetFunction");
+    G.cuLaunchKernel            = dlsym(G.lib, "cuLaunchKernel");
+
+    int count = 0;
+    if (!G.cuInit || !G.cuDeviceGetCount || !G.cuDeviceGet || !G.cuCtxCreate ||
+        G.cuInit(0) != 0 || G.cuDeviceGetCount(&count) != 0 || device_ordinal >= count ||
+        G.cuDeviceGet(&G.dev, device_ordinal) != 0 || G.cuCtxCreate(&G.ctx, 0x08 /* CU_CTX_MAP_HOST */, G.dev) != 0) {
+        dlclose(G.lib);
+        memset(&G, 0, sizeof(G));
+        return false;
+    }
+    G.ready = true;
+    return true;
+}
+
+void qwen4_cuda_shutdown(void) {
+    if (!G.ready) return;
+    if (G.cuCtxDestroy && G.ctx) G.cuCtxDestroy(G.ctx);
+    if (G.lib) dlclose(G.lib);
+    memset(&G, 0, sizeof(G));
+}
+
+bool qwen4_cuda_mem_info(uint64_t *out_free, uint64_t *out_total) {
+    if (!G.ready || !G.cuMemGetInfo) return false;
+    size_t f = 0, t = 0;
+    if (G.cuMemGetInfo(&f, &t) != 0) return false;
+    if (out_free) *out_free = f;
+    if (out_total) *out_total = t;
+    return true;
+}
+
+bool qwen4_cuda_dev_info(Qwen4DevInfo *out) {
+    if (!G.ready || !out) return false;
+    memset(out, 0, sizeof(*out));
+    if (G.cuDeviceGetName) G.cuDeviceGetName(out->name, (int)sizeof(out->name), G.dev);
+    qwen4_cuda_mem_info(&out->vram_free, &out->vram_total);
+    if (G.cuDeviceGetAttribute) {
+        G.cuDeviceGetAttribute(&out->warp_size, 10, G.dev); // CU_DEVICE_ATTRIBUTE_WARP_SIZE
+        G.cuDeviceGetAttribute(&out->sm_count, 16, G.dev);  // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+        G.cuDeviceGetAttribute(&out->cc_major, 75, G.dev);
+        G.cuDeviceGetAttribute(&out->cc_minor, 76, G.dev);
+    }
+    out->has_int8_dot = (out->cc_major > 6) || (out->cc_major == 6 && out->cc_minor >= 1);
+    out->has_fp16_mma = (out->cc_major >= 7);
+    return true;
+}
+
+Qwen4DevPtr qwen4_cuda_buf_alloc(size_t bytes) {
+    if (!G.ready || !G.cuMemAlloc || bytes == 0) return 0;
+    uint64_t ptr = 0;
+    return G.cuMemAlloc(&ptr, bytes) == 0 ? ptr : 0;
+}
+
+void qwen4_cuda_buf_free(Qwen4DevPtr ptr) {
+    if (G.ready && G.cuMemFree && ptr) G.cuMemFree(ptr);
+}
+
+bool qwen4_cuda_buf_upload(Qwen4DevPtr dst, const void *src, size_t bytes, Qwen4Stream stream) {
+    if (!G.ready) return false;
+    if (stream && G.cuMemcpyHtoDAsync) return G.cuMemcpyHtoDAsync(dst, src, bytes, stream) == 0;
+    return G.cuMemcpyHtoD && G.cuMemcpyHtoD(dst, src, bytes) == 0;
+}
+
+bool qwen4_cuda_buf_download(void *dst, Qwen4DevPtr src, size_t bytes, Qwen4Stream stream) {
+    if (!G.ready) return false;
+    if (stream && G.cuMemcpyDtoHAsync) return G.cuMemcpyDtoHAsync(dst, src, bytes, stream) == 0;
+    return G.cuMemcpyDtoH && G.cuMemcpyDtoH(dst, src, bytes) == 0;
+}
+
+Qwen4Stream qwen4_cuda_stream_create(void) {
+    void *s = nullptr;
+    if (!G.ready || !G.cuStreamCreate) return nullptr;
+    return G.cuStreamCreate(&s, 1 /* CU_STREAM_NON_BLOCKING */) == 0 ? s : nullptr;
+}
+
+void qwen4_cuda_stream_destroy(Qwen4Stream s) {
+    if (G.ready && G.cuStreamDestroy && s) G.cuStreamDestroy(s);
+}
+
+bool qwen4_cuda_stream_sync(Qwen4Stream s) {
+    return G.ready && G.cuStreamSynchronize && G.cuStreamSynchronize(s) == 0;
+}
+
+Qwen4Event qwen4_cuda_event_create(void) {
+    void *e = nullptr;
+    if (!G.ready || !G.cuEventCreate) return nullptr;
+    return G.cuEventCreate(&e, 2 /* CU_EVENT_DISABLE_TIMING */) == 0 ? e : nullptr;
+}
+
+void qwen4_cuda_event_destroy(Qwen4Event e) {
+    if (G.ready && G.cuEventDestroy && e) G.cuEventDestroy(e);
+}
+
+bool qwen4_cuda_event_record(Qwen4Event e, Qwen4Stream s) {
+    return G.ready && G.cuEventRecord && G.cuEventRecord(e, s) == 0;
+}
+
+bool qwen4_cuda_event_sync(Qwen4Event e) {
+    return G.ready && G.cuEventSynchronize && G.cuEventSynchronize(e) == 0;
+}
+
+bool qwen4_cuda_host_ring_alloc(size_t bytes, Qwen4HostRing *out) {
+    if (!G.ready || !out || !G.cuMemHostAlloc || !G.cuMemHostGetDevicePointer) return false;
+    memset(out, 0, sizeof(*out));
+    void *hp = nullptr;
+    uint64_t dp = 0;
+    /* CU_MEMHOSTALLOC_PORTABLE (1) | CU_MEMHOSTALLOC_DEVICEMAP (2) */
+    if (G.cuMemHostAlloc(&hp, bytes, 3) != 0) return false;
+    if (G.cuMemHostGetDevicePointer(&dp, hp, 0) != 0) {
+        G.cuMemFreeHost(hp);
+        return false;
+    }
+    memset(hp, 0, bytes);
+    out->host_ptr = hp;
+    out->dev_ptr  = dp;
+    out->bytes    = bytes;
+    return true;
+}
+
+void qwen4_cuda_host_ring_free(Qwen4HostRing *ring) {
+    if (G.ready && ring && ring->host_ptr && G.cuMemFreeHost) {
+        G.cuMemFreeHost(ring->host_ptr);
+        memset(ring, 0, sizeof(*ring));
+    }
+}
+
+Qwen4Module qwen4_cuda_load_ptx(const char *ptx_src) {
+    void *mod = nullptr;
+    if (!G.ready || !G.cuModuleLoadData || !ptx_src) return nullptr;
+    return G.cuModuleLoadData(&mod, ptx_src) == 0 ? mod : nullptr;
+}
+
+void qwen4_cuda_unload_module(Qwen4Module mod) {
+    if (G.ready && G.cuModuleUnload && mod) G.cuModuleUnload(mod);
+}
+
+Qwen4Func qwen4_cuda_get_func(Qwen4Module mod, const char *name) {
+    void *fn = nullptr;
+    if (!G.ready || !G.cuModuleGetFunction || !mod || !name) return nullptr;
+    return G.cuModuleGetFunction(&fn, mod, name) == 0 ? fn : nullptr;
+}
+
+bool qwen4_cuda_launch(Qwen4Func fn,
+                       uint32_t gx, uint32_t gy, uint32_t gz,
+                       uint32_t bx, uint32_t by, uint32_t bz,
+                       uint32_t smem_bytes, Qwen4Stream stream,
+                       void **kernel_params) {
+    if (!G.ready || !G.cuLaunchKernel || !fn) return false;
+    return G.cuLaunchKernel(fn, gx, gy, gz, bx, by, bz, smem_bytes, stream, kernel_params, nullptr) == 0;
+}

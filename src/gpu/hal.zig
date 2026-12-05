@@ -1,0 +1,217 @@
+const std = @import("std");
+
+pub const DevPtr = u64;
+pub const Stream = ?*anyopaque;
+pub const Event = ?*anyopaque;
+pub const Module = ?*anyopaque;
+pub const Func = ?*anyopaque;
+
+pub const DevInfo = extern struct {
+    name: [128]u8,
+    vram_total: u64,
+    vram_free: u64,
+    cc_major: c_int,
+    cc_minor: c_int,
+    sm_count: c_int,
+    warp_size: c_int,
+    has_int8_dot: bool,
+    has_fp16_mma: bool,
+
+    pub fn nameSlice(self: *const DevInfo) []const u8 {
+        return std.mem.sliceTo(&self.name, 0);
+    }
+};
+
+/// Zero-copy mapped host ring for 4 KB layer-boundary activations (docs/11 §4, docs/17 §6).
+pub const HostRing = extern struct {
+    host_ptr: ?*anyopaque = null,
+    dev_ptr: DevPtr = 0,
+    bytes: usize = 0,
+};
+
+extern "c" fn qwen4_cuda_init(device_ordinal: c_int) bool;
+extern "c" fn qwen4_cuda_shutdown() void;
+extern "c" fn qwen4_cuda_dev_info(out: *DevInfo) bool;
+extern "c" fn qwen4_cuda_mem_info(out_free: *u64, out_total: *u64) bool;
+extern "c" fn qwen4_cuda_buf_alloc(bytes: usize) DevPtr;
+extern "c" fn qwen4_cuda_buf_free(ptr: DevPtr) void;
+extern "c" fn qwen4_cuda_buf_upload(dst: DevPtr, src: *const anyopaque, bytes: usize, s: Stream) bool;
+extern "c" fn qwen4_cuda_buf_download(dst: *anyopaque, src: DevPtr, bytes: usize, s: Stream) bool;
+extern "c" fn qwen4_cuda_stream_create() Stream;
+extern "c" fn qwen4_cuda_stream_destroy(s: Stream) void;
+extern "c" fn qwen4_cuda_stream_sync(s: Stream) bool;
+extern "c" fn qwen4_cuda_event_create() Event;
+extern "c" fn qwen4_cuda_event_destroy(e: Event) void;
+extern "c" fn qwen4_cuda_event_record(e: Event, s: Stream) bool;
+extern "c" fn qwen4_cuda_event_sync(e: Event) bool;
+extern "c" fn qwen4_cuda_host_ring_alloc(bytes: usize, out: *HostRing) bool;
+extern "c" fn qwen4_cuda_host_ring_free(ring: *HostRing) void;
+extern "c" fn qwen4_cuda_load_ptx(ptx_src: [*:0]const u8) Module;
+extern "c" fn qwen4_cuda_unload_module(mod: Module) void;
+extern "c" fn qwen4_cuda_get_func(mod: Module, name: [*:0]const u8) Func;
+extern "c" fn qwen4_cuda_launch(fn_ptr: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
+
+pub const Backend = struct {
+    pub fn init(ordinal: c_int) bool {
+        return qwen4_cuda_init(ordinal);
+    }
+    pub fn shutdown() void {
+        qwen4_cuda_shutdown();
+    }
+    pub fn info() ?DevInfo {
+        var d: DevInfo = undefined;
+        return if (qwen4_cuda_dev_info(&d)) d else null;
+    }
+    pub fn memInfo() ?struct { free: u64, total: u64 } {
+        var f: u64 = 0;
+        var t: u64 = 0;
+        return if (qwen4_cuda_mem_info(&f, &t)) .{ .free = f, .total = t } else null;
+    }
+    pub fn alloc(bytes: usize) !DevPtr {
+        const p = qwen4_cuda_buf_alloc(bytes);
+        return if (p != 0) p else error.GpuOom;
+    }
+    pub fn free(ptr: DevPtr) void {
+        qwen4_cuda_buf_free(ptr);
+    }
+    pub fn upload(dst: DevPtr, src: []const u8, s: Stream) !void {
+        if (!qwen4_cuda_buf_upload(dst, src.ptr, src.len, s)) return error.GpuTransferFailed;
+    }
+    pub fn download(dst: []u8, src: DevPtr, s: Stream) !void {
+        if (!qwen4_cuda_buf_download(dst.ptr, src, dst.len, s)) return error.GpuTransferFailed;
+    }
+    pub fn createStream() Stream {
+        return qwen4_cuda_stream_create();
+    }
+    pub fn destroyStream(s: Stream) void {
+        qwen4_cuda_stream_destroy(s);
+    }
+    pub fn syncStream(s: Stream) !void {
+        if (!qwen4_cuda_stream_sync(s)) return error.GpuSyncFailed;
+    }
+    pub fn createEvent() Event {
+        return qwen4_cuda_event_create();
+    }
+    pub fn destroyEvent(e: Event) void {
+        qwen4_cuda_event_destroy(e);
+    }
+    pub fn recordEvent(e: Event, s: Stream) !void {
+        if (!qwen4_cuda_event_record(e, s)) return error.GpuEventFailed;
+    }
+    pub fn syncEvent(e: Event) !void {
+        if (!qwen4_cuda_event_sync(e)) return error.GpuEventFailed;
+    }
+    pub fn allocHostRing(bytes: usize) !HostRing {
+        var r = HostRing{};
+        return if (qwen4_cuda_host_ring_alloc(bytes, &r)) r else error.GpuHostRingFailed;
+    }
+    pub fn freeHostRing(ring: *HostRing) void {
+        qwen4_cuda_host_ring_free(ring);
+    }
+    pub fn loadPtx(ptx: [*:0]const u8) !Module {
+        return qwen4_cuda_load_ptx(ptx) orelse error.PtxLoadFailed;
+    }
+    pub fn unloadModule(m: Module) void {
+        qwen4_cuda_unload_module(m);
+    }
+    pub fn getFunc(m: Module, name: [*:0]const u8) !Func {
+        return qwen4_cuda_get_func(m, name) orelse error.PtxFuncNotFound;
+    }
+    pub fn launch(f: Func, grid: [3]u32, block: [3]u32, smem: u32, s: Stream, params: []?*anyopaque) !void {
+        if (!qwen4_cuda_launch(f, grid[0], grid[1], grid[2], block[0], block[1], block[2], smem, s, params.ptr)) {
+            return error.GpuLaunchFailed;
+        }
+    }
+};
+
+// Minimal sm_80+ PTX kernel: vec_add_f32(dst, a, b, n) — proves live zero-nvcc GPU kernel execution
+// directly into a zero-copy mapped host ring on RTX 3070 Ti!
+const ptx_vec_add: [:0]const u8 =
+    \\.version 7.0
+    \\.target sm_80
+    \\.address_size 64
+    \\.visible .entry vec_add_f32(
+    \\    .param .u64 p_dst,
+    \\    .param .u64 p_a,
+    \\    .param .u64 p_b,
+    \\    .param .u32 p_n
+    \\) {
+    \\    .reg .pred %p<2>;
+    \\    .reg .b32  %r<5>;
+    \\    .reg .f32  %f<4>;
+    \\    .reg .b64  %rd<8>;
+    \\    ld.param.u64 %rd1, [p_dst];
+    \\    ld.param.u64 %rd2, [p_a];
+    \\    ld.param.u64 %rd3, [p_b];
+    \\    ld.param.u32 %r1,  [p_n];
+    \\    mov.u32 %r2, %ctaid.x;
+    \\    mov.u32 %r3, %ntid.x;
+    \\    mov.u32 %r4, %tid.x;
+    \\    mad.lo.s32 %r2, %r2, %r3, %r4;
+    \\    setp.ge.u32 %p1, %r2, %r1;
+    \\    @%p1 bra DONE;
+    \\    mul.wide.u32 %rd4, %r2, 4;
+    \\    add.s64 %rd5, %rd2, %rd4;
+    \\    add.s64 %rd6, %rd3, %rd4;
+    \\    add.s64 %rd7, %rd1, %rd4;
+    \\    ld.global.f32 %f1, [%rd5];
+    \\    ld.global.f32 %f2, [%rd6];
+    \\    add.f32 %f3, %f1, %f2;
+    \\    st.global.f32 [%rd7], %f3;
+    \\DONE:
+    \\    ret;
+    \\}
+;
+
+test "M5 HAL: live CUDA Driver API, zero-copy host ring, and sm_86 PTX kernel execution" {
+    if (!Backend.init(0)) return; // Skip cleanly on CPU-only hosts
+    defer Backend.shutdown();
+
+    const info = Backend.info() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(info.vram_total > 0);
+    try std.testing.expect(info.has_int8_dot);
+    try std.testing.expect(info.has_fp16_mma);
+
+    const N: u32 = 2048;
+    const bytes = N * @sizeOf(f32);
+
+    var a_host: [N]f32 = undefined;
+    var b_host: [N]f32 = undefined;
+    for (0..N) |i| {
+        a_host[i] = @as(f32, @floatFromInt(i)) * 0.25;
+        b_host[i] = @as(f32, @floatFromInt(i)) * 0.75 + 1.0;
+    }
+
+    const d_a = try Backend.alloc(bytes);
+    defer Backend.free(d_a);
+    const d_b = try Backend.alloc(bytes);
+    defer Backend.free(d_b);
+
+    // Zero-copy mapped host ring receives GPU kernel output with ZERO cudaMemcpy D2H!
+    var ring = try Backend.allocHostRing(bytes);
+    defer Backend.freeHostRing(&ring);
+
+    const stream = Backend.createStream();
+    defer Backend.destroyStream(stream);
+
+    try Backend.upload(d_a, std.mem.sliceAsBytes(&a_host), stream);
+    try Backend.upload(d_b, std.mem.sliceAsBytes(&b_host), stream);
+
+    const mod = try Backend.loadPtx(ptx_vec_add);
+    defer Backend.unloadModule(mod);
+    const func = try Backend.getFunc(mod, "vec_add_f32");
+
+    var p_dst: u64 = ring.dev_ptr;
+    var p_a: u64 = d_a;
+    var p_b: u64 = d_b;
+    var p_n: u32 = N;
+    var params = [_]?*anyopaque{ &p_dst, &p_a, &p_b, &p_n };
+
+    try Backend.launch(func, .{ (N + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    try Backend.syncStream(stream);
+
+    const out: [*]const f32 = @ptrCast(@alignCast(ring.host_ptr.?));
+    for (0..N) |i| {
+        try std.testing.expectEqual(a_host[i] + b_host[i], out[i]);
+    }
+}

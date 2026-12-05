@@ -1,0 +1,71 @@
+const std = @import("std");
+
+pub const default_repo = "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED";
+
+/// Parse Hugging Face `model.safetensors.index.json` and return sorted unique shard filenames.
+pub fn parseShardIndex(alloc: std.mem.Allocator, index_json: []const u8) ![][]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, index_json, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidIndexJson;
+    const wm = parsed.value.object.get("weight_map") orelse return error.InvalidIndexJson;
+    if (wm != .object) return error.InvalidIndexJson;
+
+    var seen = std.StringHashMap(void).init(alloc);
+    defer seen.deinit();
+    var list: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (list.items) |s| alloc.free(s);
+        list.deinit(alloc);
+    }
+
+    var it = wm.object.iterator();
+    while (it.next()) |entry| {
+        const v = entry.value_ptr;
+        if (v.* != .string) continue;
+        if (!seen.contains(v.string)) {
+            const dup = try alloc.dupe(u8, v.string);
+            try seen.put(dup, {});
+            try list.append(alloc, dup);
+        }
+    }
+
+    std.mem.sort([]u8, list.items, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    return list.toOwnedSlice(alloc);
+}
+
+pub fn printPullPlan(repo: []const u8, out_qpk: []const u8, out: *std.Io.Writer) !void {
+    try out.print(
+        \\q4z pull: streaming Hugging Face model -> {s}
+        \\  repo:      https://huggingface.co/{s}
+        \\  tokenizer: https://huggingface.co/{s}/resolve/main/tokenizer.json
+        \\  index:     https://huggingface.co/{s}/resolve/main/model.safetensors.index.json
+        \\
+        \\Run to download & stream-pack shard-by-shard (auto-deleting raw shards):
+        \\  hf download {s} --local-dir ~/.q4z/raw && q4z pack {s} ~/.q4z/raw/*.safetensors --delete-shards
+        \\
+    , .{ out_qpk, repo, repo, repo, repo, out_qpk });
+    try out.flush();
+}
+
+test "parseShardIndex extracts sorted unique safetensors shards" {
+    const alloc = std.testing.allocator;
+    const idx =
+        \\{"weight_map":{
+        \\  "model.layers.1.norm.weight":"model-00002-of-00002.safetensors",
+        \\  "model.embed_tokens.weight":"model-00001-of-00002.safetensors",
+        \\  "model.layers.0.norm.weight":"model-00001-of-00002.safetensors"
+        \\}}
+    ;
+    const shards = try parseShardIndex(alloc, idx);
+    defer {
+        for (shards) |s| alloc.free(s);
+        alloc.free(shards);
+    }
+    try std.testing.expectEqual(@as(usize, 2), shards.len);
+    try std.testing.expectEqualStrings("model-00001-of-00002.safetensors", shards[0]);
+    try std.testing.expectEqualStrings("model-00002-of-00002.safetensors", shards[1]);
+}

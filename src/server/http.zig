@@ -1,0 +1,535 @@
+const std = @import("std");
+const stream_decoder = @import("../tok/stream_decoder.zig");
+const chat_template = @import("../tok/chat_template.zig");
+const bpe = @import("../tok/bpe.zig");
+const engine = @import("../model/engine.zig");
+
+pub const model_id = "qwen4-35b-a3b";
+
+pub const ServerConfig = struct {
+    host: [4]u8 = .{ 127, 0, 0, 1 },
+    port: u16 = 8080,
+    model_path: ?[]const u8 = null,
+    tensors_loaded: usize = 0,
+    loaded_model: ?*engine.LoadedModel = null,
+    tokenizer: ?*const bpe.Tokenizer = null,
+    max_tokens: usize = 256,
+};
+
+pub const ParsedToolCall = struct {
+    name: []const u8,
+    arguments: []const u8,
+};
+
+/// Parse Qwen4 <tool_call> JSON body: {"name":"...", "arguments":{...}}
+pub fn parseToolCallJson(raw: []const u8) ParsedToolCall {
+    const name = extractJsonString(raw, "\"name\"") orelse "unknown_tool";
+    const args = extractJsonFieldRaw(raw, "\"arguments\"") orelse "{}";
+    return .{ .name = name, .arguments = args };
+}
+
+fn extractJsonString(json: []const u8, key: []const u8) ?[]const u8 {
+    const kpos = std.mem.indexOf(u8, json, key) orelse return null;
+    var i = kpos + key.len;
+    while (i < json.len and (json[i] == ' ' or json[i] == ':' or json[i] == '\t' or json[i] == '\n')) : (i += 1) {}
+    if (i >= json.len or json[i] != '"') return null;
+    i += 1;
+    const start = i;
+    while (i < json.len) : (i += 1) {
+        if (json[i] == '\\' and i + 1 < json.len) {
+            i += 1;
+            continue;
+        }
+        if (json[i] == '"') return json[start..i];
+    }
+    return null;
+}
+
+fn extractJsonFieldRaw(json: []const u8, key: []const u8) ?[]const u8 {
+    const kpos = std.mem.indexOf(u8, json, key) orelse return null;
+    var i = kpos + key.len;
+    while (i < json.len and (json[i] == ' ' or json[i] == ':' or json[i] == '\t' or json[i] == '\n')) : (i += 1) {}
+    if (i >= json.len) return null;
+    const start = i;
+    if (json[i] == '{' or json[i] == '[') {
+        var depth: usize = 0;
+        var in_str = false;
+        while (i < json.len) : (i += 1) {
+            const c = json[i];
+            if (in_str) {
+                if (c == '\\' and i + 1 < json.len) {
+                    i += 1;
+                } else if (c == '"') {
+                    in_str = false;
+                }
+            } else {
+                if (c == '"') in_str = true
+                else if (c == '{' or c == '[') depth += 1
+                else if (c == '}' or c == ']') {
+                    depth -= 1;
+                    if (depth == 0) return json[start .. i + 1];
+                }
+            }
+        }
+    }
+    return null;
+}
+
+pub fn appendJsonEscaped(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(alloc, "\\\""),
+            '\\' => try out.appendSlice(alloc, "\\\\"),
+            '\n' => try out.appendSlice(alloc, "\\n"),
+            '\r' => try out.appendSlice(alloc, "\\r"),
+            '\t' => try out.appendSlice(alloc, "\\t"),
+            else => {
+                if (c < 0x20) {
+                    var buf: [6]u8 = undefined;
+                    const esc = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}) catch continue;
+                    try out.appendSlice(alloc, esc);
+                } else {
+                    try out.append(alloc, c);
+                }
+            },
+        }
+    }
+}
+
+/// Format decoded Qwen4 output stream into an OpenAI /v1/chat/completions JSON response.
+pub fn formatOpenAiResponse(alloc: std.mem.Allocator, raw_model_output: []const u8) ![]u8 {
+    const Ctx = struct {
+        alloc: std.mem.Allocator,
+        text: std.ArrayList(u8) = .empty,
+        think: std.ArrayList(u8) = .empty,
+        tools: std.ArrayList([]u8) = .empty,
+        fn cb(self: *@This(), ev: stream_decoder.Event) !void {
+            switch (ev.kind) {
+                .text => try self.text.appendSlice(self.alloc, ev.data),
+                .thinking => try self.think.appendSlice(self.alloc, ev.data),
+                .tool_call => try self.tools.append(self.alloc, try self.alloc.dupe(u8, ev.data)),
+                .stop => {},
+            }
+        }
+        fn deinit(self: *@This()) void {
+            self.text.deinit(self.alloc);
+            self.think.deinit(self.alloc);
+            for (self.tools.items) |t| self.alloc.free(t);
+            self.tools.deinit(self.alloc);
+        }
+    };
+
+    var dec = stream_decoder.StreamDecoder.init(alloc);
+    defer dec.deinit();
+    var ctx = Ctx{ .alloc = alloc };
+    defer ctx.deinit();
+    try dec.feed(raw_model_output, &ctx, Ctx.cb);
+    try dec.flush(&ctx, Ctx.cb);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    const finish = if (ctx.tools.items.len > 0) "tool_calls" else "stop";
+    try out.appendSlice(alloc, "{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"");
+    try appendJsonEscaped(alloc, &out, ctx.text.items);
+    try out.appendSlice(alloc, "\"");
+
+    if (ctx.think.items.len > 0) {
+        try out.appendSlice(alloc, ",\"reasoning_content\":\"");
+        try appendJsonEscaped(alloc, &out, ctx.think.items);
+        try out.appendSlice(alloc, "\"");
+    }
+
+    if (ctx.tools.items.len > 0) {
+        try out.appendSlice(alloc, ",\"tool_calls\":[");
+        for (ctx.tools.items, 0..) |raw_tc, idx| {
+            if (idx > 0) try out.append(alloc, ',');
+            const tc = parseToolCallJson(raw_tc);
+            var id_buf: [24]u8 = undefined;
+            const call_id = std.fmt.bufPrint(&id_buf, "call_q4z_{d}", .{idx}) catch "call_q4z";
+            try out.appendSlice(alloc, "{\"id\":\"");
+            try out.appendSlice(alloc, call_id);
+            try out.appendSlice(alloc, "\",\"type\":\"function\",\"function\":{\"name\":\"");
+            try appendJsonEscaped(alloc, &out, tc.name);
+            try out.appendSlice(alloc, "\",\"arguments\":\"");
+            try appendJsonEscaped(alloc, &out, tc.arguments);
+            try out.appendSlice(alloc, "\"}}");
+        }
+        try out.append(alloc, ']');
+    }
+
+    try out.appendSlice(alloc, "},\"finish_reason\":\"");
+    try out.appendSlice(alloc, finish);
+    try out.appendSlice(alloc, "\"}]}");
+    return out.toOwnedSlice(alloc);
+}
+
+/// Format decoded Qwen4 output stream into an Anthropic /v1/messages JSON response.
+pub fn formatAnthropicResponse(alloc: std.mem.Allocator, raw_model_output: []const u8) ![]u8 {
+    const Ctx = struct {
+        alloc: std.mem.Allocator,
+        text: std.ArrayList(u8) = .empty,
+        think: std.ArrayList(u8) = .empty,
+        tools: std.ArrayList([]u8) = .empty,
+        fn cb(self: *@This(), ev: stream_decoder.Event) !void {
+            switch (ev.kind) {
+                .text => try self.text.appendSlice(self.alloc, ev.data),
+                .thinking => try self.think.appendSlice(self.alloc, ev.data),
+                .tool_call => try self.tools.append(self.alloc, try self.alloc.dupe(u8, ev.data)),
+                .stop => {},
+            }
+        }
+        fn deinit(self: *@This()) void {
+            self.text.deinit(self.alloc);
+            self.think.deinit(self.alloc);
+            for (self.tools.items) |t| self.alloc.free(t);
+            self.tools.deinit(self.alloc);
+        }
+    };
+
+    var dec = stream_decoder.StreamDecoder.init(alloc);
+    defer dec.deinit();
+    var ctx = Ctx{ .alloc = alloc };
+    defer ctx.deinit();
+    try dec.feed(raw_model_output, &ctx, Ctx.cb);
+    try dec.flush(&ctx, Ctx.cb);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    const stop_reason = if (ctx.tools.items.len > 0) "tool_use" else "end_turn";
+    try out.appendSlice(alloc, "{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[");
+
+    var first = true;
+    if (ctx.think.items.len > 0) {
+        try out.appendSlice(alloc, "{\"type\":\"thinking\",\"thinking\":\"");
+        try appendJsonEscaped(alloc, &out, ctx.think.items);
+        try out.appendSlice(alloc, "\"}");
+        first = false;
+    }
+    if (ctx.text.items.len > 0 or (ctx.think.items.len == 0 and ctx.tools.items.len == 0)) {
+        if (!first) try out.append(alloc, ',');
+        try out.appendSlice(alloc, "{\"type\":\"text\",\"text\":\"");
+        try appendJsonEscaped(alloc, &out, ctx.text.items);
+        try out.appendSlice(alloc, "\"}");
+        first = false;
+    }
+    for (ctx.tools.items, 0..) |raw_tc, idx| {
+        if (!first) try out.append(alloc, ',');
+        first = false;
+        const tc = parseToolCallJson(raw_tc);
+        var id_buf: [24]u8 = undefined;
+        const call_id = std.fmt.bufPrint(&id_buf, "toolu_q4z_{d}", .{idx}) catch "toolu_q4z";
+        try out.appendSlice(alloc, "{\"type\":\"tool_use\",\"id\":\"");
+        try out.appendSlice(alloc, call_id);
+        try out.appendSlice(alloc, "\",\"name\":\"");
+        try appendJsonEscaped(alloc, &out, tc.name);
+        try out.appendSlice(alloc, "\",\"input\":");
+        try out.appendSlice(alloc, tc.arguments);
+        try out.append(alloc, '}');
+    }
+
+    try out.appendSlice(alloc, "],\"stop_reason\":\"");
+    try out.appendSlice(alloc, stop_reason);
+    try out.appendSlice(alloc, "\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}");
+    return out.toOwnedSlice(alloc);
+}
+
+fn writeAll(fd: std.c.fd_t, data: []const u8) void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = std.c.write(fd, data.ptr + off, data.len - off);
+        if (n <= 0) return;
+        off += @intCast(n);
+    }
+}
+
+/// Format decoded Qwen4 output stream into OpenAI SSE chunks (data: {...}\n\n ... data: [DONE]\n\n).
+pub fn formatOpenAiSse(alloc: std.mem.Allocator, raw_model_output: []const u8) ![]u8 {
+    const Ctx = struct {
+        alloc: std.mem.Allocator,
+        out: std.ArrayList(u8) = .empty,
+        tool_idx: usize = 0,
+        fn cb(self: *@This(), ev: stream_decoder.Event) !void {
+            switch (ev.kind) {
+                .thinking => {
+                    try self.out.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"");
+                    try appendJsonEscaped(self.alloc, &self.out, ev.data);
+                    try self.out.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
+                },
+                .text => {
+                    try self.out.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
+                    try appendJsonEscaped(self.alloc, &self.out, ev.data);
+                    try self.out.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
+                },
+                .tool_call => {
+                    const tc = parseToolCallJson(ev.data);
+                    var buf: [64]u8 = undefined;
+                    const head = std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_q4z_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ self.tool_idx, self.tool_idx }) catch return;
+                    self.tool_idx += 1;
+                    try self.out.appendSlice(self.alloc, head);
+                    try appendJsonEscaped(self.alloc, &self.out, tc.name);
+                    try self.out.appendSlice(self.alloc, "\",\"arguments\":\"");
+                    try appendJsonEscaped(self.alloc, &self.out, tc.arguments);
+                    try self.out.appendSlice(self.alloc, "\"}}]}},\"finish_reason\":null}]}\n\n");
+                },
+                .stop => {},
+            }
+        }
+    };
+
+    var dec = stream_decoder.StreamDecoder.init(alloc);
+    defer dec.deinit();
+    var ctx = Ctx{ .alloc = alloc };
+    errdefer ctx.out.deinit(alloc);
+    try dec.feed(raw_model_output, &ctx, Ctx.cb);
+    try dec.flush(&ctx, Ctx.cb);
+
+    const finish = if (ctx.tool_idx > 0) "tool_calls" else "stop";
+    try ctx.out.appendSlice(alloc, "data: {\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"");
+    try ctx.out.appendSlice(alloc, finish);
+    try ctx.out.appendSlice(alloc, "\"}]}\n\ndata: [DONE]\n\n");
+    return ctx.out.toOwnedSlice(alloc);
+}
+
+/// Format decoded Qwen4 output stream into Anthropic Messages SSE events.
+pub fn formatAnthropicSse(alloc: std.mem.Allocator, raw_model_output: []const u8) ![]u8 {
+    const Ctx = struct {
+        alloc: std.mem.Allocator,
+        out: std.ArrayList(u8) = .empty,
+        block_idx: usize = 0,
+        saw_tool: bool = false,
+        fn cb(self: *@This(), ev: stream_decoder.Event) !void {
+            var idx_buf: [16]u8 = undefined;
+            const idx_s = std.fmt.bufPrint(&idx_buf, "{d}", .{self.block_idx}) catch "0";
+            switch (ev.kind) {
+                .thinking => {
+                    try self.out.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
+                    try self.out.appendSlice(self.alloc, idx_s);
+                    try self.out.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+                    try self.out.appendSlice(self.alloc, idx_s);
+                    try self.out.appendSlice(self.alloc, ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"");
+                    try appendJsonEscaped(self.alloc, &self.out, ev.data);
+                    try self.out.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
+                    try self.out.appendSlice(self.alloc, idx_s);
+                    try self.out.appendSlice(self.alloc, "}\n\n");
+                    self.block_idx += 1;
+                },
+                .text => {
+                    try self.out.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
+                    try self.out.appendSlice(self.alloc, idx_s);
+                    try self.out.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+                    try self.out.appendSlice(self.alloc, idx_s);
+                    try self.out.appendSlice(self.alloc, ",\"delta\":{\"type\":\"text_delta\",\"text\":\"");
+                    try appendJsonEscaped(self.alloc, &self.out, ev.data);
+                    try self.out.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
+                    try self.out.appendSlice(self.alloc, idx_s);
+                    try self.out.appendSlice(self.alloc, "}\n\n");
+                    self.block_idx += 1;
+                },
+                .tool_call => {
+                    self.saw_tool = true;
+                    const tc = parseToolCallJson(ev.data);
+                    try self.out.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
+                    try self.out.appendSlice(self.alloc, idx_s);
+                    try self.out.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_q4z_");
+                    try self.out.appendSlice(self.alloc, idx_s);
+                    try self.out.appendSlice(self.alloc, "\",\"name\":\"");
+                    try appendJsonEscaped(self.alloc, &self.out, tc.name);
+                    try self.out.appendSlice(self.alloc, "\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+                    try self.out.appendSlice(self.alloc, idx_s);
+                    try self.out.appendSlice(self.alloc, ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"");
+                    try appendJsonEscaped(self.alloc, &self.out, tc.arguments);
+                    try self.out.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
+                    try self.out.appendSlice(self.alloc, idx_s);
+                    try self.out.appendSlice(self.alloc, "}\n\n");
+                    self.block_idx += 1;
+                },
+                .stop => {},
+            }
+        }
+    };
+
+    var dec = stream_decoder.StreamDecoder.init(alloc);
+    defer dec.deinit();
+    var ctx = Ctx{ .alloc = alloc };
+    errdefer ctx.out.deinit(alloc);
+    try ctx.out.appendSlice(alloc, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
+    try dec.feed(raw_model_output, &ctx, Ctx.cb);
+    try dec.flush(&ctx, Ctx.cb);
+
+    const stop_reason = if (ctx.saw_tool) "tool_use" else "end_turn";
+    try ctx.out.appendSlice(alloc, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"");
+    try ctx.out.appendSlice(alloc, stop_reason);
+    try ctx.out.appendSlice(alloc, "\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+    return ctx.out.toOwnedSlice(alloc);
+}
+
+fn sendHttp(fd: std.c.fd_t, status: []const u8, content_type: []const u8, body: []const u8) void {
+    var hdr_buf: [256]u8 = undefined;
+    const hdr = std.fmt.bufPrint(
+        &hdr_buf,
+        "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ status, content_type, body.len },
+    ) catch return;
+    writeAll(fd, hdr);
+    writeAll(fd, body);
+}
+
+fn wantsStream(req: []const u8) bool {
+    return std.mem.indexOf(u8, req, "\"stream\":true") != null or
+        std.mem.indexOf(u8, req, "\"stream\": true") != null;
+}
+
+pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !struct { status: []const u8, content_type: []const u8, body: []u8 } {
+    const line_end = std.mem.indexOf(u8, req, "\r\n") orelse req.len;
+    const req_line = req[0..line_end];
+
+    if (std.mem.startsWith(u8, req_line, "GET /health")) {
+        const body = try std.fmt.allocPrint(alloc, "{{\"status\":\"ok\",\"engine\":\"q4z\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d}}}", .{
+            model_id, cfg.model_path != null, cfg.tensors_loaded,
+        });
+        return .{ .status = "200 OK", .content_type = "application/json", .body = body };
+    }
+    if (std.mem.startsWith(u8, req_line, "GET /v1/models")) {
+        return .{
+            .status = "200 OK",
+            .content_type = "application/json",
+            .body = try alloc.dupe(u8, "{\"object\":\"list\",\"data\":[{\"id\":\"" ++ model_id ++ "\",\"object\":\"model\",\"owned_by\":\"q4z\"}]}"),
+        };
+    }
+    if (std.mem.startsWith(u8, req_line, "POST /v1/chat/completions") or std.mem.startsWith(u8, req_line, "POST /v1/messages")) {
+        const lm = cfg.loaded_model orelse return .{
+            .status = "503 Service Unavailable",
+            .content_type = "application/json",
+            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"No .qpk model loaded. Start with: q4z serve --model <path.qpk> --tokenizer <tokenizer.json>\"}}"),
+        };
+
+        const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
+        const req_body = if (body_off) |o| req[o + 4 ..] else "";
+        const prompt = try chat_template.formatFromRequestJson(alloc, req_body);
+        defer alloc.free(prompt);
+
+        const raw_out = if (cfg.tokenizer) |tok| blk: {
+            const prompt_ids = try tok.encode(alloc, prompt);
+            defer alloc.free(prompt_ids);
+            const stop_id = tok.special_to_id.get("<|im_end|>");
+            const gen_ids = try lm.generate(alloc, prompt_ids, cfg.max_tokens, stop_id, .{ .temperature = 0.0 });
+            defer alloc.free(gen_ids);
+            break :blk try tok.decode(alloc, gen_ids);
+        } else blk: {
+            const gen_ids = try lm.generate(alloc, &.{1}, @min(cfg.max_tokens, 16), null, .{ .temperature = 0.0 });
+            defer alloc.free(gen_ids);
+            break :blk try std.fmt.allocPrint(alloc, "generated {d} tokens (pass --tokenizer tokenizer.json to decode text)<|im_end|>", .{gen_ids.len});
+        };
+        defer alloc.free(raw_out);
+
+        if (std.mem.startsWith(u8, req_line, "POST /v1/chat/completions")) {
+            if (wantsStream(req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSse(alloc, raw_out) };
+            return .{ .status = "200 OK", .content_type = "application/json", .body = try formatOpenAiResponse(alloc, raw_out) };
+        }
+        if (wantsStream(req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatAnthropicSse(alloc, raw_out) };
+        return .{ .status = "200 OK", .content_type = "application/json", .body = try formatAnthropicResponse(alloc, raw_out) };
+    }
+    return .{
+        .status = "404 Not Found",
+        .content_type = "application/json",
+        .body = try alloc.dupe(u8, "{\"error\":{\"message\":\"not found\"}}"),
+    };
+}
+
+pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !void {
+    const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    if (sock < 0) return error.SocketFailed;
+    defer _ = std.c.close(sock);
+
+    var one: c_int = 1;
+    _ = std.c.setsockopt(sock, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &one, @sizeOf(c_int));
+
+    var addr: std.c.sockaddr.in = .{
+        .family = std.c.AF.INET,
+        .port = std.mem.nativeToBig(u16, cfg.port),
+        .addr = @bitCast(cfg.host),
+    };
+    if (std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) < 0) return error.BindFailed;
+    if (std.c.listen(sock, 32) < 0) return error.ListenFailed;
+
+    try out.print("q4z serve: listening on http://{d}.{d}.{d}.{d}:{d} (OpenAI /v1 + Anthropic /v1/messages)\n", .{
+        cfg.host[0], cfg.host[1], cfg.host[2], cfg.host[3], cfg.port,
+    });
+    try out.flush();
+
+    var req_buf: [65536]u8 = undefined;
+    while (true) {
+        const cfd = std.c.accept(sock, null, null);
+        if (cfd < 0) continue;
+        defer _ = std.c.close(cfd);
+
+        const n = std.c.read(cfd, &req_buf, req_buf.len);
+        if (n <= 0) continue;
+        const resp = handleRequest(alloc, cfg, req_buf[0..@intCast(n)]) catch continue;
+        defer alloc.free(resp.body);
+        sendHttp(cfd, resp.status, resp.content_type, resp.body);
+    }
+}
+
+pub fn isServerAlive(port: u16) bool {
+    const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    if (sock < 0) return false;
+    defer _ = std.c.close(sock);
+
+    var addr: std.c.sockaddr.in = .{
+        .family = std.c.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    return std.c.connect(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) == 0;
+}
+
+test "HTTP API: OpenAI & Anthropic formatting with <think> and <tool_call>" {
+    const alloc = std.testing.allocator;
+    const raw =
+        "<think>Check main.zig</think>" ++
+        "Opening file." ++
+        "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/main.zig\"}}</tool_call><|im_end|>";
+
+    const oai = try formatOpenAiResponse(alloc, raw);
+    defer alloc.free(oai);
+    try std.testing.expect(std.mem.indexOf(u8, oai, "\"reasoning_content\":\"Check main.zig\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, oai, "\"finish_reason\":\"tool_calls\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, oai, "\"name\":\"read_file\"") != null);
+
+    const ant = try formatAnthropicResponse(alloc, raw);
+    defer alloc.free(ant);
+    try std.testing.expect(std.mem.indexOf(u8, ant, "\"type\":\"thinking\",\"thinking\":\"Check main.zig\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ant, "\"type\":\"tool_use\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ant, "\"stop_reason\":\"tool_use\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ant, "\"input\":{\"path\":\"src/main.zig\"}") != null);
+}
+
+test "HTTP router: health, models, 503 without model, and SSE streaming" {
+    const alloc = std.testing.allocator;
+    const h = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(h.body);
+    try std.testing.expectEqualStrings("200 OK", h.status);
+    try std.testing.expect(std.mem.indexOf(u8, h.body, "\"engine\":\"q4z\"") != null);
+
+    const no_model = try handleRequest(alloc, .{}, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(no_model.body);
+    try std.testing.expectEqualStrings("503 Service Unavailable", no_model.status);
+
+    const m = try handleRequest(alloc, .{}, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(m.body);
+    try std.testing.expect(std.mem.indexOf(u8, m.body, model_id) != null);
+
+    const oai_sse = try formatOpenAiSse(alloc, "<think>Plan</think>Hi<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>");
+    defer alloc.free(oai_sse);
+    try std.testing.expect(std.mem.indexOf(u8, oai_sse, "\"reasoning_content\":\"Plan\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, oai_sse, "data: [DONE]") != null);
+
+    const ant_sse = try formatAnthropicSse(alloc, "<think>Plan</think>Hi<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>");
+    defer alloc.free(ant_sse);
+    try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_start") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ant_sse, "\"type\":\"input_json_delta\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_stop") != null);
+}

@@ -1,0 +1,232 @@
+const std = @import("std");
+
+pub const EventKind = enum { text, thinking, tool_call, stop };
+
+pub const Event = struct {
+    kind: EventKind,
+    data: []const u8,
+};
+
+/// Pure-Zig streaming decoder for Qwen4 coding-agent output:
+/// - Guarantees valid UTF-8 boundaries across arbitrary token/byte splits
+/// - Parses <think>...</think> into .thinking events (Anthropic thinking / OpenAI reasoning)
+/// - Parses <tool_call>...</tool_call> into complete .tool_call JSON payloads
+/// - Catches <|im_end|> / <|endoftext|> without leaking partial stop tags
+pub const StreamDecoder = struct {
+    const Mode = enum { text, thinking, tool_call, stopped };
+
+    const open_think = "<think>";
+    const close_think = "</think>";
+    const open_tool = "<tool_call>";
+    const close_tool = "</tool_call>";
+    const stop_im_end = "<|im_end|>";
+    const stop_eot = "<|endoftext|>";
+
+    mode: Mode = .text,
+    pending: std.ArrayList(u8) = .empty,
+    tool_buf: std.ArrayList(u8) = .empty,
+    allocator: std.mem.Allocator,
+
+    pub fn init(alloc: std.mem.Allocator) StreamDecoder {
+        return .{ .allocator = alloc };
+    }
+
+    pub fn deinit(self: *StreamDecoder) void {
+        self.pending.deinit(self.allocator);
+        self.tool_buf.deinit(self.allocator);
+    }
+
+    fn utf8SafeLen(s: []const u8) usize {
+        if (s.len == 0) return 0;
+        var i: usize = s.len;
+        const limit = if (s.len > 4) s.len - 4 else 0;
+        while (i > limit) {
+            i -= 1;
+            const b = s[i];
+            if (b < 0x80) return s.len;
+            if ((b & 0xC0) != 0x80) {
+                const needed: usize = if ((b & 0xE0) == 0xC0) 2 else if ((b & 0xF0) == 0xE0) 3 else 4;
+                return if (s.len - i >= needed) s.len else i;
+            }
+        }
+        return s.len;
+    }
+
+    fn partialTagSuffix(s: []const u8, tags: []const []const u8) usize {
+        var max_keep: usize = 0;
+        for (tags) |tag| {
+            const max_k = @min(s.len, tag.len - 1);
+            var k: usize = max_k;
+            while (k > max_keep) : (k -= 1) {
+                if (std.mem.eql(u8, s[s.len - k ..], tag[0..k])) {
+                    max_keep = k;
+                    break;
+                }
+            }
+        }
+        return max_keep;
+    }
+
+    /// Feed arbitrary bytes and invoke `on_event(ctx, Event)` for each clean event.
+    pub fn feed(self: *StreamDecoder, chunk: []const u8, ctx: anytype, comptime on_event: fn (@TypeOf(ctx), Event) anyerror!void) !void {
+        if (self.mode == .stopped or chunk.len == 0) return;
+        try self.pending.appendSlice(self.allocator, chunk);
+
+        while (self.pending.items.len > 0 and self.mode != .stopped) {
+            const buf = self.pending.items;
+            switch (self.mode) {
+                .text => {
+                    const tags = [_][]const u8{ open_think, open_tool, stop_im_end, stop_eot };
+                    var earliest_pos: ?usize = null;
+                    var earliest_tag: usize = 0;
+                    for (tags, 0..) |tag, ti| {
+                        if (std.mem.indexOf(u8, buf, tag)) |p| {
+                            if (earliest_pos == null or p < earliest_pos.?) {
+                                earliest_pos = p;
+                                earliest_tag = ti;
+                            }
+                        }
+                    }
+                    if (earliest_pos) |p| {
+                        if (p > 0) try on_event(ctx, .{ .kind = .text, .data = buf[0..p] });
+                        const skip = p + tags[earliest_tag].len;
+                        std.mem.copyForwards(u8, buf[0 .. buf.len - skip], buf[skip..]);
+                        self.pending.items.len -= skip;
+                        switch (earliest_tag) {
+                            0 => self.mode = .thinking,
+                            1 => {
+                                self.tool_buf.clearRetainingCapacity();
+                                self.mode = .tool_call;
+                            },
+                            else => {
+                                self.mode = .stopped;
+                                try on_event(ctx, .{ .kind = .stop, .data = "" });
+                            },
+                        }
+                    } else {
+                        const keep = partialTagSuffix(buf, &tags);
+                        const emit_len = utf8SafeLen(buf[0 .. buf.len - keep]);
+                        if (emit_len == 0) break;
+                        try on_event(ctx, .{ .kind = .text, .data = buf[0..emit_len] });
+                        std.mem.copyForwards(u8, buf[0 .. buf.len - emit_len], buf[emit_len..]);
+                        self.pending.items.len -= emit_len;
+                    }
+                },
+                .thinking => {
+                    const tags = [_][]const u8{ close_think, stop_im_end, stop_eot };
+                    if (std.mem.indexOf(u8, buf, close_think)) |p| {
+                        if (p > 0) try on_event(ctx, .{ .kind = .thinking, .data = buf[0..p] });
+                        const skip = p + close_think.len;
+                        std.mem.copyForwards(u8, buf[0 .. buf.len - skip], buf[skip..]);
+                        self.pending.items.len -= skip;
+                        self.mode = .text;
+                    } else {
+                        const keep = partialTagSuffix(buf, &tags);
+                        const emit_len = utf8SafeLen(buf[0 .. buf.len - keep]);
+                        if (emit_len == 0) break;
+                        try on_event(ctx, .{ .kind = .thinking, .data = buf[0..emit_len] });
+                        std.mem.copyForwards(u8, buf[0 .. buf.len - emit_len], buf[emit_len..]);
+                        self.pending.items.len -= emit_len;
+                    }
+                },
+                .tool_call => {
+                    const tags = [_][]const u8{close_tool};
+                    if (std.mem.indexOf(u8, buf, close_tool)) |p| {
+                        try self.tool_buf.appendSlice(self.allocator, buf[0..p]);
+                        const skip = p + close_tool.len;
+                        std.mem.copyForwards(u8, buf[0 .. buf.len - skip], buf[skip..]);
+                        self.pending.items.len -= skip;
+                        const trimmed = std.mem.trim(u8, self.tool_buf.items, " \t\r\n");
+                        try on_event(ctx, .{ .kind = .tool_call, .data = trimmed });
+                        self.tool_buf.clearRetainingCapacity();
+                        self.mode = .text;
+                    } else {
+                        const keep = partialTagSuffix(buf, &tags);
+                        const move_len = buf.len - keep;
+                        if (move_len == 0) break;
+                        try self.tool_buf.appendSlice(self.allocator, buf[0..move_len]);
+                        std.mem.copyForwards(u8, buf[0..keep], buf[move_len..]);
+                        self.pending.items.len = keep;
+                    }
+                },
+                .stopped => break,
+            }
+        }
+    }
+
+    pub fn flush(self: *StreamDecoder, ctx: anytype, comptime on_event: fn (@TypeOf(ctx), Event) anyerror!void) !void {
+        if (self.mode == .stopped or self.pending.items.len == 0) return;
+        const kind: EventKind = switch (self.mode) {
+            .thinking => .thinking,
+            .tool_call => .tool_call,
+            else => .text,
+        };
+        try on_event(ctx, .{ .kind = kind, .data = self.pending.items });
+        self.pending.clearRetainingCapacity();
+    }
+};
+
+test "StreamDecoder: split UTF-8, <think>, multi-<tool_call>, and stop tag fuzz" {
+    const alloc = std.testing.allocator;
+    const sample =
+        "<think>Plan: check file 🚀</think>" ++
+        "Running read_file now.\n" ++
+        "<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/main.zig\"}}\n</tool_call>" ++
+        "<tool_call>{\"name\":\"run\",\"arguments\":{\"cmd\":\"zig build test\"}}</tool_call>" ++
+        "Done!<|im_end|>TRAILING_GARBAGE";
+
+    const Collector = struct {
+        alloc: std.mem.Allocator,
+        text: std.ArrayList(u8) = .empty,
+        think: std.ArrayList(u8) = .empty,
+        tools: std.ArrayList([]u8) = .empty,
+        stopped: bool = false,
+
+        fn cb(self: *@This(), ev: Event) !void {
+            switch (ev.kind) {
+                .text => {
+                    try std.testing.expect(std.unicode.utf8ValidateSlice(ev.data));
+                    try self.text.appendSlice(self.alloc, ev.data);
+                },
+                .thinking => {
+                    try std.testing.expect(std.unicode.utf8ValidateSlice(ev.data));
+                    try self.think.appendSlice(self.alloc, ev.data);
+                },
+                .tool_call => try self.tools.append(self.alloc, try self.alloc.dupe(u8, ev.data)),
+                .stop => self.stopped = true,
+            }
+        }
+        fn deinit(self: *@This()) void {
+            self.text.deinit(self.alloc);
+            self.think.deinit(self.alloc);
+            for (self.tools.items) |t| self.alloc.free(t);
+            self.tools.deinit(self.alloc);
+        }
+    };
+
+    // Test every chunk size 1..17 + 200 random chunk splits
+    var prng = std.Random.DefaultPrng.init(0x57EA_3D0C);
+    const rnd = prng.random();
+    for (0..217) |trial| {
+        var dec = StreamDecoder.init(alloc);
+        defer dec.deinit();
+        var col = Collector{ .alloc = alloc };
+        defer col.deinit();
+
+        var pos: usize = 0;
+        while (pos < sample.len) {
+            const step = if (trial < 17) trial + 1 else rnd.intRangeAtMost(usize, 1, 9);
+            const end = @min(sample.len, pos + step);
+            try dec.feed(sample[pos..end], &col, Collector.cb);
+            pos = end;
+        }
+        try dec.flush(&col, Collector.cb);
+
+        try std.testing.expect(col.stopped);
+        try std.testing.expectEqualStrings("Plan: check file 🚀", col.think.items);
+        try std.testing.expectEqualStrings("Running read_file now.\nDone!", col.text.items);
+        try std.testing.expectEqual(@as(usize, 2), col.tools.items.len);
+        try std.testing.expectEqualStrings("{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/main.zig\"}}", col.tools.items[0]);
+        try std.testing.expectEqualStrings("{\"name\":\"run\",\"arguments\":{\"cmd\":\"zig build test\"}}", col.tools.items[1]);
+    }
+}

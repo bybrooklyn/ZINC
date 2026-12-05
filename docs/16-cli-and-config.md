@@ -1,0 +1,189 @@
+# 16 — CLI and configuration
+
+One binary, `quarry`, no daemon, no network, no plugin system. Every command either measures something or refuses to.
+
+## 1. Commands
+
+```
+quarry preflight [--json]
+quarry pack   --teacher <dir> --out <pack> [--tokens 1M] [--tier auto|L0|L1|L2] [--qat auto|off|force]
+quarry inspect <pack> [--tensors] [--profile]
+quarry gate   <pack> --corpus <dir> [--scope fast|full]
+quarry replay <trace> --pack <pack> [--cache-bytes N] [--slots-per-layer N] [--write-profile]
+quarry recert <pack>
+quarry run    --pack <pack> [--ctx 1m] [--snapshot auto|off] [--stats] [--trace-out <file>]
+quarry snap   ls | rm <id> | gc [--dry-run]
+```
+
+### `preflight`
+
+Measures and prints. Never writes anything except the profile it is asked to write.
+
+What it prints on **this** machine as of 2026-12-04 — i.e. it refuses today:
+
+```
+RAM          30 GiB total, 18 in use, 11 available   ✗
+SWAP         30 GiB zram, 16 in use                  ✗  refuse (failure matrix cond. 2)
+VRAM         8.0 GiB total, 3.31 in use, 4.69 free
+DDR5 triad   -- not measured yet
+PCIe H2D     -- not measured yet
+NVMe         -- not measured yet, 241 GiB free
+Huge pages   2 MiB: available
+
+tier: none
+quarry: cannot start. L0 needs 28.3 GiB free; 11 GiB is available (shortfall 17.3 GiB).
+        16 GiB of swap is already in use — resolve that first.
+        Close applications, or run with --tier L2 for a lower-quality pack.
+```
+
+A healthy run on an L0 box would look like this instead:
+
+```
+RAM          30.6 GiB usable, 3.2 in use, 27.4 available   ✓
+DDR5 triad   68.4 GB/s (8 threads, 1 GiB)
+PCIe H2D     23.9 GB/s (pinned, 256 MiB)
+VRAM         8.0 GiB total, 2.14 in use, 5.86 free
+NVMe         4.7 GB/s (4 MiB qd32), 241 GiB free
+Huge pages   2 MiB: available (MADV_COLLAPSE ok)
+
+tier: L0
+  pack          16.1 GiB  (3-bit hot experts, 4-bit down_proj)
+  context       5.7 GiB   (4-bit KV + indexer + window + GDN state)
+  engram cache  3.0 GiB
+  expert cache  2.2 GiB VRAM  -> slots_per_layer 40
+  decode        51 tok/s uncached, ~76 at 55% hit (unmeasured — see `07`)
+```
+
+Exit 0 if any tier fits, **2 if none does**, with the reservation printed. Note the two independent refusals in the sample above: low free RAM *and* live swap. Either alone stops the run.
+
+That message is the whole point of the command. Refusing with a number beats swapping for an hour.
+
+### `pack`
+
+Translation. Streams the teacher block-wise, quantizes, writes the pack, then the profile. Prints S0–S4 (`04`).
+
+`--qat auto` runs translation, evaluates the fast gate, and escalates only if the gate fails. `force` always trains; `off` never does.
+
+**Exit:** 0 pack written and fast gate passed; 3 pack written but gate failed (pack is kept, `--qat force` is the next step); 2 insufficient disk or RAM; 4 teacher hash mismatch.
+
+### `gate`
+
+`--scope fast` is the in-run KLD check (~90 s). `--scope full` adds the needle sweep and the agentic trace (~15 min).
+
+Output is a table, never a single word:
+
+```
+mean KLD      0.0381   (limit 0.040)   pass
+p99 KLD       0.3812   (limit 0.500)   pass
+top-5 agree   99.71%   (limit 99.60%)  pass
+needle@1M     0.99     (limit 0.98)    pass
+agentic 20/20 17 pass  (limit 16)      pass
+```
+
+**Exit 3 on any failure.** The pack stays on disk so the escalation can reuse it.
+
+### `run`
+
+The interactive path. Loads pack and profile, restores the newest matching snapshot, then reads prompts from stdin.
+
+```
+quarry> explain the scheduler in src/sched/scheduler.zig
+[snapshot] hit 41,728 tokens, restored in 31 ms
+[decode] 71.4 tok/s, 1M ctx, hit 58%, p99 9.1 ms
+```
+
+`--stats` prints a per-token line to stderr; `--trace-out` records routing for replay.
+
+### `recert`
+
+Re-runs every autotune measurement and rewrites the profile. Required after a CPU, driver or kernel change. ~4 minutes.
+
+## 2. `quarry.toml`
+
+Searched in `./quarry.toml`, then `$QUARRY_HOME/quarry.toml`. Every key has a defensible default; the file exists to override, not to configure from scratch.
+
+```toml
+[general]
+home = "~/.local/share/quarry"
+log_keep = 20
+threads = 8
+affinity = [0,1,2,3,4,5,6,7]      # physical cores on Ryzen 7 9700X (siblings 8..15 left for indexer/OS; auto-discovered from sysfs)
+
+[context]
+max_tokens = 1048576
+kv_bits = 4                        # 2 is an experiment behind a flag
+recent_window = 4096               # fp16 tail, always exact
+snapshot = "auto"                  # auto | off
+snapshot_dir = "~/.local/share/quarry/snap"
+
+[cache]
+mode = "auto"                      # auto | off | fixed
+bytes = 0                          # 0 = let preflight decide
+slots_per_layer = 0                # 0 = derive from bytes
+admission = "two_hit"              # lru | two_hit
+shrink_floor_bytes = 1610612736    # never smaller than this
+
+[decode]
+mtp = true
+mtp_depth = 1
+mtp_window = 64                    # hysteresis window, tokens
+mtp_enable_net = 0.12              # enable above this net benefit
+mtp_disable_net = 0.04             # disable below this (separate threshold)
+
+[prefill]
+chunk_tokens = 16384
+graph_replay = true
+
+[correctness]
+fast_math = false                  # never true on a path that feeds a metric
+deterministic = false              # true disables MTP and fixes reduction order (−25%)
+router_on_cpu = true
+router_oracle_check = true         # diff top-8 against GPU once per 100K tokens
+
+[trace]
+enabled = true
+max_bytes = 524288000              # the 500 MB ring
+include_mtp = false
+
+[gate]
+mean_kld = 0.040
+p99_kld = 0.500
+top5 = 0.996
+needle_1m = 0.98
+agentic_pass = 16
+```
+
+Two keys worth calling out. **`fast_math = false` by default** because the gate must see the same arithmetic every run (`08`). **`deterministic = false`** because MTP speculation and nondeterministic reductions are worth ~25% and the user asked for speed; flipping it is a one-line way to get reproducible output for diffing agent behaviour.
+
+## 3. Exit codes
+
+| Code | Meaning | What the caller should do |
+|---|---|---|
+| 0 | Success | — |
+| 1 | Usage error | Fix the command line |
+| 2 | **Refused: resources** | Free memory, pick a lower tier, or accept the printed reservation |
+| 3 | Gate failed | Pack is usable-but-unproven; escalate with `--qat force` |
+| 4 | Pack invalid | Checksum, magic, or version mismatch; re-run `pack` |
+| 5 | Device mismatch | Profile is for another machine; run `recert` |
+| 6 | Snapshot store corrupt | `quarry snap gc --dry-run`, then `gc`; the pack is unaffected |
+| 7 | GPU reset / driver loss | KV pages flushed; restart after GPU recovers (`18`) |
+| 8 | Engram NVMe read failure | Hardware/disk error after 2 retries; check NVMe health (`18`) |
+| 9 | Router oracle divergence | Stop-the-line correctness bug; inspect dumped routes (`18`) |
+| 10 | NaN or Inf in hidden state | Stop-the-line correctness bug; inspect reported layer (`18`) |
+
+Code 2 is the one that matters. Nothing in this system is allowed to degrade silently except the expert cache, and even that must print one line when it shrinks.
+
+## 4. The refusal contract
+
+Three rules, because a memory-hungry tool that lies about its footprint is worse than one that will not start:
+
+1. **Reserve before allocate.** A component asks the broker for bytes and either gets them or fails; there is no "allocate and check after". Same discipline TQF adopted, and it is what makes the preflight numbers enforceable.
+2. **Never touch swap.** If the pack would page, refuse at startup rather than during decode. Paging a 16 GB weight set turns 7 ms into seconds and looks like a kernel bug.
+3. **Say the number.** Every refusal names what was needed, what was available, and which tier would fit. "Out of memory" is not an error message.
+
+## 5. What there is deliberately no command for
+
+- **No `serve`.** Single user, batch 1, latency first. A server would invite batching, and batching this model buys routing overlap only (`11`).
+- **No `download`.** The teacher is local. Nothing is fetched.
+- **No `export`.** The pack is the format. If another tool wants the weights, it can read the spec.
+- **No `convert`.** No GGUF in either direction (D1).

@@ -1,0 +1,205 @@
+const std = @import("std");
+
+pub const Dtype = enum { bf16, f16, f32, f64, i64, i32, u8 };
+
+pub const TensorEntry = struct {
+    name: []u8,
+    dtype: Dtype,
+    shape: []usize,
+    data_start: u64, // relative to payload start (8 + header_len)
+    data_end: u64,
+
+    pub fn byteLen(self: *const TensorEntry) usize {
+        return @intCast(self.data_end - self.data_start);
+    }
+
+    pub fn numElements(self: *const TensorEntry) usize {
+        var n: usize = 1;
+        for (self.shape) |d| n *= d;
+        return n;
+    }
+};
+
+pub const SafetensorsIndex = struct {
+    header_len: u64,
+    payload_offset: u64,
+    file_size: u64,
+    entries: []TensorEntry,
+    allocator: std.mem.Allocator,
+
+    pub fn find(self: *const SafetensorsIndex, name: []const u8) ?*const TensorEntry {
+        for (self.entries) |*e| {
+            if (std.mem.eql(u8, e.name, name)) return e;
+        }
+        return null;
+    }
+
+    pub fn deinit(self: *SafetensorsIndex) void {
+        for (self.entries) |e| {
+            self.allocator.free(e.name);
+            self.allocator.free(e.shape);
+        }
+        self.allocator.free(self.entries);
+        self.* = undefined;
+    }
+};
+
+pub inline fn bf16ToF32(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+
+pub inline fn f32ToBf16(f: f32) u16 {
+    const bits: u32 = @bitCast(f);
+    // Round to nearest even
+    const lsb = (bits >> 16) & 1;
+    return @truncate((bits + 0x7FFF + lsb) >> 16);
+}
+
+fn parseDtype(s: []const u8) !Dtype {
+    if (std.mem.eql(u8, s, "BF16")) return .bf16;
+    if (std.mem.eql(u8, s, "F16")) return .f16;
+    if (std.mem.eql(u8, s, "F32")) return .f32;
+    if (std.mem.eql(u8, s, "F64")) return .f64;
+    if (std.mem.eql(u8, s, "I64")) return .i64;
+    if (std.mem.eql(u8, s, "I32")) return .i32;
+    if (std.mem.eql(u8, s, "U8")) return .u8;
+    return error.UnsupportedDtype;
+}
+
+/// Parse a safetensors header from raw header JSON bytes and validate all tensor offsets against `file_size`.
+pub fn parseHeader(alloc: std.mem.Allocator, header_json: []const u8, file_size: u64) !SafetensorsIndex {
+    const header_len: u64 = header_json.len;
+    const payload_offset = 8 + header_len;
+    if (payload_offset > file_size) return error.InvalidSafetensors;
+    const payload_len = file_size - payload_offset;
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, header_json, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSafetensors;
+
+    var list: std.ArrayList(TensorEntry) = .empty;
+    errdefer {
+        for (list.items) |e| {
+            alloc.free(e.name);
+            alloc.free(e.shape);
+        }
+        list.deinit(alloc);
+    }
+
+    var it = parsed.value.object.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) continue;
+        if (kv.value_ptr.* != .object) return error.InvalidSafetensors;
+        const obj = kv.value_ptr.object;
+
+        const dt_val = obj.get("dtype") orelse return error.InvalidSafetensors;
+        const sh_val = obj.get("shape") orelse return error.InvalidSafetensors;
+        const off_val = obj.get("data_offsets") orelse return error.InvalidSafetensors;
+        if (dt_val != .string or sh_val != .array or off_val != .array or off_val.array.items.len != 2) {
+            return error.InvalidSafetensors;
+        }
+
+        const dtype = try parseDtype(dt_val.string);
+        const start: u64 = @intCast(off_val.array.items[0].integer);
+        const end: u64 = @intCast(off_val.array.items[1].integer);
+        if (end < start or end > payload_len) return error.OutOfBounds;
+
+        const shape = try alloc.alloc(usize, sh_val.array.items.len);
+        errdefer alloc.free(shape);
+        for (sh_val.array.items, 0..) |dim, i| {
+            if (dim != .integer or dim.integer < 0) return error.InvalidSafetensors;
+            shape[i] = @intCast(dim.integer);
+        }
+
+        const name = try alloc.dupe(u8, kv.key_ptr.*);
+        errdefer alloc.free(name);
+        try list.append(alloc, .{
+            .name = name,
+            .dtype = dtype,
+            .shape = shape,
+            .data_start = start,
+            .data_end = end,
+        });
+    }
+
+    return .{
+        .header_len = header_len,
+        .payload_offset = payload_offset,
+        .file_size = file_size,
+        .entries = try list.toOwnedSlice(alloc),
+        .allocator = alloc,
+    };
+}
+
+/// Open a .safetensors file and parse only its header (zero weight RAM allocated).
+pub fn openIndex(io: std.Io, alloc: std.mem.Allocator, path: []const u8) !SafetensorsIndex {
+    const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    const st = try f.stat(io);
+    if (st.size < 8) return error.InvalidSafetensors;
+
+    var len_buf: [8]u8 = undefined;
+    if (try f.readPositionalAll(io, &len_buf, 0) != 8) return error.IoFailed;
+    const hlen = std.mem.readInt(u64, &len_buf, .little);
+    if (hlen == 0 or hlen > 64 * 1024 * 1024 or 8 + hlen > st.size) return error.InvalidSafetensors;
+
+    const hbuf = try alloc.alloc(u8, @intCast(hlen));
+    defer alloc.free(hbuf);
+    if (try f.readPositionalAll(io, hbuf, 8) != hbuf.len) return error.IoFailed;
+    return parseHeader(alloc, hbuf, st.size);
+}
+
+/// Convert raw tensor bytes (BF16, F16, or F32) directly into caller-owned f32 buffer.
+pub fn decodeToF32(dtype: Dtype, raw: []const u8, out: []f32) !void {
+    switch (dtype) {
+        .bf16 => {
+            if (raw.len != out.len * 2) return error.SizeMismatch;
+            const u16s = std.mem.bytesAsSlice(u16, raw);
+            for (u16s, 0..) |b, i| out[i] = bf16ToF32(b);
+        },
+        .f16 => {
+            if (raw.len != out.len * 2) return error.SizeMismatch;
+            const f16s = std.mem.bytesAsSlice(f16, raw);
+            for (f16s, 0..) |h, i| out[i] = @floatCast(h);
+        },
+        .f32 => {
+            if (raw.len != out.len * 4) return error.SizeMismatch;
+            @memcpy(std.mem.sliceAsBytes(out), raw);
+        },
+        else => return error.UnsupportedDtype,
+    }
+}
+
+/// Stream a single tensor from disk directly into `out` as f32 (peak RAM = 1 tensor).
+pub fn readTensorF32(io: std.Io, alloc: std.mem.Allocator, path: []const u8, idx: *const SafetensorsIndex, entry: *const TensorEntry, out: []f32) !void {
+    const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    const raw = try alloc.alloc(u8, entry.byteLen());
+    defer alloc.free(raw);
+    if (try f.readPositionalAll(io, raw, idx.payload_offset + entry.data_start) != raw.len) return error.IoFailed;
+    try decodeToF32(entry.dtype, raw, out);
+}
+
+test "M4 safetensors: BF16 header parsing and exact streaming decode" {
+    const alloc = std.testing.allocator;
+    const vals = [_]f32{ -1.5, 0.0, 0.25, 3.5, 12.0, -0.125, 42.0, 1.0 };
+    var bf16s: [8]u16 = undefined;
+    for (vals, 0..) |v, i| bf16s[i] = f32ToBf16(v);
+
+    const json =
+        \\{"__metadata__":{"format":"pt"},"model.layers.0.mlp.gate.weight":{"dtype":"BF16","shape":[2,4],"data_offsets":[0,16]}}
+    ;
+    const total_size: u64 = 8 + json.len + 16;
+
+    var idx = try parseHeader(alloc, json, total_size);
+    defer idx.deinit();
+
+    const e = idx.find("model.layers.0.mlp.gate.weight") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Dtype.bf16, e.dtype);
+    try std.testing.expectEqual(@as(usize, 8), e.numElements());
+    try std.testing.expectEqual(@as(usize, 16), e.byteLen());
+
+    var decoded: [8]f32 = undefined;
+    try decodeToF32(e.dtype, std.mem.sliceAsBytes(&bf16s), &decoded);
+    for (vals, 0..) |v, i| try std.testing.expectEqual(v, decoded[i]);
+}

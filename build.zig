@@ -1,0 +1,73 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{
+        .default_target = .{ .cpu_model = .native },
+    });
+    const optimize = b.standardOptimizeOption(.{
+        .preferred_optimize_mode = .ReleaseFast,
+    });
+
+    const oracle_flags: []const []const u8 = &.{
+        "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-fast-math", "-ffp-contract=off",
+    };
+    const native_flags: []const []const u8 = &.{
+        "-std=c23", "-O3", "-march=native", "-Wall", "-Wextra", "-Werror", "-fno-fast-math", "-ffp-contract=off",
+    };
+
+    const lib = b.addModule("qwen4", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    lib.addIncludePath(b.path("src"));
+    lib.linkSystemLibrary("dl", .{});
+    lib.linkSystemLibrary("m", .{});
+    lib.linkSystemLibrary("pthread", .{});
+
+    lib.addCSourceFile(.{ .file = b.path("src/oracle/gemv_bp2_oracle.c"), .flags = oracle_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/oracle/gemv_bp3_oracle.c"), .flags = oracle_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/oracle/gemv_q4_oracle.c"), .flags = oracle_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/quant/quant_bp2.c"), .flags = oracle_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/quant/quant_bp3.c"), .flags = oracle_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/quant/quant_q4.c"), .flags = oracle_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/cpu/gemv_bp2_avx512.c"), .flags = native_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/cpu/gemv_bp3_avx512.c"), .flags = native_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/cpu/gemv_q4_avx512.c"), .flags = native_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/gpu/cuda_hal.c"), .flags = native_flags });
+    if (target.result.cpu.arch == .x86_64) {
+        lib.addAssemblyFile(b.path("src/cpu/gemv_bp3_zen5.S"));
+    }
+
+    const exe = b.addExecutable(.{
+        .name = "q4z",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "qwen4", .module = lib }},
+        }),
+    });
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+    b.step("run", "Run q4z").dependOn(&run_cmd.step);
+
+    const preflight_cmd = b.addRunArtifact(exe);
+    preflight_cmd.step.dependOn(b.getInstallStep());
+    preflight_cmd.addArg("preflight");
+    b.step("preflight", "Run M0 hardware preflight").dependOn(&preflight_cmd.step);
+
+    const bench_cmd = b.addRunArtifact(exe);
+    bench_cmd.step.dependOn(b.getInstallStep());
+    bench_cmd.addArg("bench");
+    b.step("bench", "Run M2 kernel benchmarks").dependOn(&bench_cmd.step);
+
+    const tests = b.addTest(.{ .root_module = lib });
+    b.step("test", "Run unit, property, and oracle tests").dependOn(&b.addRunArtifact(tests).step);
+}

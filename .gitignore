@@ -1,0 +1,21 @@
+# Zig build artifacts
+.zig-cache/
+zig-out/
+build/
+*.o
+*.a
+*.so
+
+# Packs, traces, profiles, snapshots
+*.qpk
+*.qpk.new
+*.qprof
+*.qtrace
+*.snap
+*.bin
+
+# Editor / OS
+.DS_Store
+*.swp
+*~
+compile_commands.json
