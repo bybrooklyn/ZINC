@@ -23,3 +23,4 @@ compile_commands.json
 # Python env for tools/golden
 .venv/
 __pycache__/
+zig-pkg/
