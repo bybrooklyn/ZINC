@@ -4,13 +4,14 @@ const hal = @import("hal.zig");
 extern "c" fn quarry_f32_to_f16(f: f32) u16;
 extern "c" fn quarry_f16_to_f32(h: u16) f32;
 
-/// Production sm_80+ PTX kernels compiled zero-nvcc via CUDA Driver API (libcuda.so.1):
-/// 1. gemv_f16_f32: warp-per-row FP16-weight x FP32-act GEMV (trunk, router, shared expert, lm_head)
-/// 2. rmsnorm_f32:  block-parallel RMSNorm
-/// 3. indexer_scan2: QSA 2-bit 128-dim superkey block scorer for 1M sparse attention
+/// Production sm_61+ PTX kernels compiled zero-nvcc via CUDA Driver API (libcuda.so.1):
+/// Runs natively on Pascal (GTX 1070/1080/1080 Ti), Turing (RTX 20), Ampere (RTX 30),
+/// Ada (RTX 40), Hopper (H100), and Blackwell (RTX 50):
+/// 1. gemv_f16_f32:  warp-per-row FP16-weight x FP32-act GEMV (trunk, router, shared expert, lm_head)
+/// 2. indexer_scan2: QSA 2-bit 128-dim superkey block scorer for 1M sparse attention
 const ptx_kernels: [:0]const u8 =
-    \\.version 7.0
-    \\.target sm_80
+    \\.version 6.4
+    \\.target sm_61
     \\.address_size 64
     \\
     \\.visible .entry gemv_f16_f32(

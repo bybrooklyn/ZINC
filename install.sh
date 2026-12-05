@@ -32,9 +32,18 @@ ZIG_BIN="$(command -v zig || true)"
 if [ -z "$ZIG_BIN" ]; then
   ZIG_DIR="$Q4Z_HOME/toolchain/zig-${ZIG_ARCH}-linux-${ZIG_VER}"
   if [ ! -x "$ZIG_DIR/zig" ]; then
+    ZIG_TAR="$Q4Z_HOME/toolchain/zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz"
     ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz"
     echo "Downloading Zig $ZIG_VER to $Q4Z_HOME/toolchain ..."
-    curl -fsSL "$ZIG_URL" | tar -xJ -C "$Q4Z_HOME/toolchain"
+    curl -fsSL "$ZIG_URL" -o "$ZIG_TAR"
+    if command -v sha256sum >/dev/null 2>&1; then
+      EXPECTED_SHA="$(curl -fsSL https://ziglang.org/download/index.json | grep -A3 "zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz" | grep '"shasum"' | head -n1 | cut -d'"' -f4 || true)"
+      if [ -n "$EXPECTED_SHA" ]; then
+        echo "$EXPECTED_SHA  $ZIG_TAR" | sha256sum -c -
+      fi
+    fi
+    tar -xJf "$ZIG_TAR" -C "$Q4Z_HOME/toolchain"
+    rm -f "$ZIG_TAR"
   fi
   ZIG_BIN="$ZIG_DIR/zig"
 fi

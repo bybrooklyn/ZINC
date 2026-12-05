@@ -75,6 +75,50 @@ fn extractJsonFieldRaw(json: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
+fn isValidJsonObject(alloc: std.mem.Allocator, raw: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
+    defer parsed.deinit();
+    return parsed.value == .object;
+}
+
+fn isLocalHostValue(val: []const u8) bool {
+    const trimmed = std.mem.trim(u8, val, " \t\r\n");
+    return std.mem.startsWith(u8, trimmed, "127.0.0.1") or
+        std.mem.startsWith(u8, trimmed, "localhost") or
+        std.mem.startsWith(u8, trimmed, "[::1]");
+}
+
+/// Guard against DNS rebinding and cross-origin browser requests to localhost.
+fn isAllowedLocalOrigin(req: []const u8) bool {
+    const hdr_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
+    var lines = std.mem.splitSequence(u8, req[0..hdr_end], "\r\n");
+    _ = lines.next(); // request line
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = line[0..colon];
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "Host")) {
+            if (!isLocalHostValue(val)) return false;
+        } else if (std.ascii.eqlIgnoreCase(name, "Origin")) {
+            const rest = if (std.mem.startsWith(u8, val, "http://")) val["http://".len..] else if (std.mem.startsWith(u8, val, "https://")) val["https://".len..] else return false;
+            if (!isLocalHostValue(rest)) return false;
+        }
+    }
+    return true;
+}
+
+fn parseContentLength(req_hdrs: []const u8) usize {
+    var lines = std.mem.splitSequence(u8, req_hdrs, "\r\n");
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], "Content-Length")) {
+            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            return std.fmt.parseInt(usize, val, 10) catch 0;
+        }
+    }
+    return 0;
+}
+
 pub fn appendJsonEscaped(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
     for (s) |c| {
         switch (c) {
@@ -225,7 +269,7 @@ pub fn formatAnthropicResponse(alloc: std.mem.Allocator, raw_model_output: []con
         try out.appendSlice(alloc, "\",\"name\":\"");
         try appendJsonEscaped(alloc, &out, tc.name);
         try out.appendSlice(alloc, "\",\"input\":");
-        try out.appendSlice(alloc, tc.arguments);
+        try out.appendSlice(alloc, if (isValidJsonObject(alloc, tc.arguments)) tc.arguments else "{}");
         try out.append(alloc, '}');
     }
 
@@ -382,6 +426,13 @@ fn wantsStream(req: []const u8) bool {
 }
 
 pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !struct { status: []const u8, content_type: []const u8, body: []u8 } {
+    if (!isAllowedLocalOrigin(req)) {
+        return .{
+            .status = "403 Forbidden",
+            .content_type = "application/json",
+            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"forbidden\",\"message\":\"Non-local Host or Origin rejected\"}}"),
+        };
+    }
     const line_end = std.mem.indexOf(u8, req, "\r\n") orelse req.len;
     const req_line = req[0..line_end];
 
@@ -459,15 +510,43 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     });
     try out.flush();
 
-    var req_buf: [65536]u8 = undefined;
+    const max_req_bytes: usize = 16 * 1024 * 1024;
+    var tmp: [8192]u8 = undefined;
     while (true) {
         const cfd = std.c.accept(sock, null, null);
         if (cfd < 0) continue;
         defer _ = std.c.close(cfd);
 
-        const n = std.c.read(cfd, &req_buf, req_buf.len);
-        if (n <= 0) continue;
-        const resp = handleRequest(alloc, cfg, req_buf[0..@intCast(n)]) catch continue;
+        // 30s socket read/write timeout to block slowloris stalls
+        var tv: std.c.timeval = .{ .sec = 30, .usec = 0 };
+        _ = std.c.setsockopt(cfd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &tv, @sizeOf(std.c.timeval));
+        _ = std.c.setsockopt(cfd, std.c.SOL.SOCKET, std.c.SO.SNDTIMEO, &tv, @sizeOf(std.c.timeval));
+
+        var req_buf: std.ArrayList(u8) = .empty;
+        defer req_buf.deinit(alloc);
+        var hdr_end: ?usize = null;
+        var expected_total: usize = 0;
+
+        while (req_buf.items.len < max_req_bytes) {
+            const n = std.c.read(cfd, &tmp, tmp.len);
+            if (n <= 0) break;
+            req_buf.appendSlice(alloc, tmp[0..@intCast(n)]) catch break;
+            if (hdr_end == null) {
+                if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |p| {
+                    hdr_end = p + 4;
+                    const cl = parseContentLength(req_buf.items[0..p]);
+                    expected_total = hdr_end.? + cl;
+                    if (expected_total > max_req_bytes) {
+                        sendHttp(cfd, "413 Payload Too Large", "application/json", "{\"error\":{\"message\":\"request exceeds 16 MiB limit\"}}");
+                        req_buf.clearRetainingCapacity();
+                        break;
+                    }
+                }
+            }
+            if (hdr_end != null and req_buf.items.len >= expected_total) break;
+        }
+        if (req_buf.items.len == 0) continue;
+        const resp = handleRequest(alloc, cfg, req_buf.items) catch continue;
         defer alloc.free(resp.body);
         sendHttp(cfd, resp.status, resp.content_type, resp.body);
     }
@@ -517,6 +596,20 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
     const no_model = try handleRequest(alloc, .{}, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n");
     defer alloc.free(no_model.body);
     try std.testing.expectEqualStrings("503 Service Unavailable", no_model.status);
+
+    // Security: DNS rebinding and cross-origin browser requests must be blocked with 403
+    const rebind = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: evil.attacker.com\r\n\r\n");
+    defer alloc.free(rebind.body);
+    try std.testing.expectEqualStrings("403 Forbidden", rebind.status);
+
+    const cors = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: https://evil.com\r\n\r\n");
+    defer alloc.free(cors.body);
+    try std.testing.expectEqualStrings("403 Forbidden", cors.status);
+
+    // Security: malformed tool_call JSON must safely sanitize to {}
+    const bad_tool = try formatAnthropicResponse(alloc, "<tool_call>{\"name\":\"x\",\"arguments\":{BROKEN}}</tool_call>");
+    defer alloc.free(bad_tool);
+    try std.testing.expect(std.mem.indexOf(u8, bad_tool, "\"input\":{}") != null);
 
     const m = try handleRequest(alloc, .{}, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
     defer alloc.free(m.body);

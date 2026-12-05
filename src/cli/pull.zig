@@ -2,7 +2,17 @@ const std = @import("std");
 
 pub const default_repo = "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED";
 
+pub fn isSafeShardName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 255) return false;
+    if (std.mem.indexOf(u8, name, "..") != null) return false;
+    for (name) |c| {
+        if (c == '/' or c == '\\' or c == 0) return false;
+    }
+    return true;
+}
+
 /// Parse Hugging Face `model.safetensors.index.json` and return sorted unique shard filenames.
+/// Rejects path traversal or absolute paths to prevent unsafe writes or --delete-shards abuse.
 pub fn parseShardIndex(alloc: std.mem.Allocator, index_json: []const u8) ![][]u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, index_json, .{});
     defer parsed.deinit();
@@ -22,6 +32,7 @@ pub fn parseShardIndex(alloc: std.mem.Allocator, index_json: []const u8) ![][]u8
     while (it.next()) |entry| {
         const v = entry.value_ptr;
         if (v.* != .string) continue;
+        if (!isSafeShardName(v.string)) return error.UnsafeShardPath;
         if (!seen.contains(v.string)) {
             const dup = try alloc.dupe(u8, v.string);
             try seen.put(dup, {});
@@ -68,4 +79,8 @@ test "parseShardIndex extracts sorted unique safetensors shards" {
     try std.testing.expectEqual(@as(usize, 2), shards.len);
     try std.testing.expectEqualStrings("model-00001-of-00002.safetensors", shards[0]);
     try std.testing.expectEqualStrings("model-00002-of-00002.safetensors", shards[1]);
+
+    // Security: path traversal & absolute shard names must be rejected
+    try std.testing.expectError(error.UnsafeShardPath, parseShardIndex(alloc, "{\"weight_map\":{\"a\":\"../../etc/passwd\"}}"));
+    try std.testing.expectError(error.UnsafeShardPath, parseShardIndex(alloc, "{\"weight_map\":{\"a\":\"/tmp/evil.safetensors\"}}"));
 }

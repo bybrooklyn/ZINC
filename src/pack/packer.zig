@@ -195,11 +195,16 @@ pub fn packShards(
         defer idx.deinit();
 
         for (idx.entries) |e| {
+            // Skip unused multimodal vision encoder weights for coding-agent packs
+            if (std.mem.startsWith(u8, e.name, "visual.") or std.mem.indexOf(u8, e.name, "vision_tower") != null) {
+                continue;
+            }
             const payload_start: usize = @intCast(idx.payload_offset + e.data_start);
             const payload_end: usize = @intCast(idx.payload_offset + e.data_end);
             const n = e.numElements();
             const rows: usize = if (e.shape.len >= 2) e.shape[0] else 1;
             const cols: usize = if (e.shape.len >= 2) n / rows else n;
+            _ = std.math.mul(usize, rows, cols) catch return error.InvalidSafetensors;
 
             const wf = try decodeToF32(alloc, raw[payload_start..payload_end], e.dtype, n);
             defer alloc.free(wf);

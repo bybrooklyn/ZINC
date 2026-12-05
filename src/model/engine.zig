@@ -249,6 +249,24 @@ const GpuLmHead = struct {
     }
 };
 
+/// Pre-resolved O(1) tensor indices for one transformer layer (zero string formatting or
+/// findTensor scans during token decode).
+const LayerIndex = struct {
+    input_ln: ?usize = null,
+    post_ln: ?usize = null,
+    q_proj: ?usize = null,
+    k_proj: ?usize = null,
+    v_proj: ?usize = null,
+    o_proj: ?usize = null,
+    moe_gate: ?usize = null,
+    shared_gate: ?usize = null,
+    shared_up: ?usize = null,
+    shared_down: ?usize = null,
+    exp_gate: [256]?usize = @splat(null),
+    exp_up: [256]?usize = @splat(null),
+    exp_down: [256]?usize = @splat(null),
+};
+
 /// Real .qpk-backed Qwen4 model runner executing:
 /// embed_tokens -> 4-stream HC -> Layer-2 PLE -> 3:1 GDN/QSA (real causal attn) ->
 /// top-8 softmax MoE (BP2/BP3/Q4) + shared expert -> final norm -> GPU/CPU lm_head.
@@ -260,6 +278,7 @@ pub const LoadedModel = struct {
     embed_idx: usize,
     lm_head_idx: usize,
     norm_idx: ?usize,
+    layers: []LayerIndex,
     ple_table: ?ple.PleTable,
     gdn_states: []?gdn.GdnState,
     kv_caches: []?attn.KvCacheF16,
@@ -335,6 +354,32 @@ pub const LoadedModel = struct {
             }
         }
 
+        const layers = try alloc.alloc(LayerIndex, n_layers);
+        errdefer alloc.free(layers);
+        var nb: [96]u8 = undefined;
+        for (0..n_layers) |l| {
+            var li = LayerIndex{};
+            li.input_ln = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.input_layernorm.weight", .{l}) catch "");
+            li.post_ln = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.post_attention_layernorm.weight", .{l}) catch "");
+            li.q_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.q_proj.weight", .{l}) catch "");
+            li.k_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.k_proj.weight", .{l}) catch "");
+            li.v_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.v_proj.weight", .{l}) catch "");
+            li.o_proj = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.o_proj.weight", .{l}) catch "");
+            li.moe_gate = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.gate.weight", .{l}) catch "");
+            li.shared_gate = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.shared_expert.gate_proj.weight", .{l}) catch "");
+            li.shared_up = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.shared_expert.up_proj.weight", .{l}) catch "");
+            li.shared_down = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.shared_expert.down_proj.weight", .{l}) catch "");
+            if (li.moe_gate) |gidx| {
+                const n_exp = @min(@as(usize, pack.tensors[gidx].rows), 256);
+                for (0..n_exp) |e| {
+                    li.exp_gate[e] = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.experts.{d}.gate_proj.weight", .{ l, e }) catch "");
+                    li.exp_up[e] = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.experts.{d}.up_proj.weight", .{ l, e }) catch "");
+                    li.exp_down[e] = pack.findTensor(std.fmt.bufPrint(&nb, "model.layers.{d}.block_sparse_moe.experts.{d}.down_proj.weight", .{ l, e }) catch "");
+                }
+            }
+            layers[l] = li;
+        }
+
         // Upload lm_head to RTX GPU VRAM automatically when available
         var gpu_lm: ?GpuLmHead = null;
         if (pack.tensorData(lm_head_idx)) |raw| {
@@ -353,6 +398,7 @@ pub const LoadedModel = struct {
             .embed_idx = embed_idx,
             .lm_head_idx = lm_head_idx,
             .norm_idx = norm_idx,
+            .layers = layers,
             .ple_table = ple_table,
             .gdn_states = gdn_states,
             .kv_caches = kv_caches,
@@ -379,6 +425,7 @@ pub const LoadedModel = struct {
         for (self.kv_caches) |*kv| {
             if (kv.*) |*c| c.deinit();
         }
+        self.allocator.free(self.layers);
         self.allocator.free(self.kv_caches);
         self.allocator.free(self.logits);
         self.allocator.free(self.scratch_v);
@@ -422,8 +469,8 @@ pub const LoadedModel = struct {
         const hc_id = hc.HcWeights.identity(self.hidden);
         var hc_scratch: [1]f32 = .{0.0};
 
-        var name_buf: [96]u8 = undefined;
         for (0..self.n_layers) |l| {
+            const li = &self.layers[l];
             if (l == 2) {
                 if (self.ple_table) |*pt| {
                     self.session.applyLayer2Ple(pt, self.prev2_tok, self.prev1_tok, token_id, self.scratch_b);
@@ -432,21 +479,15 @@ pub const LoadedModel = struct {
 
             // 1. Sequence mixer (3:1 GDN recurrent / QSA causal softmax attention)
             const mix_seq = hc.preMix(self.session.streams, &hc_id, &hc_scratch, self.scratch_a);
-            const ln_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.input_layernorm.weight", .{l}) catch "";
-            const ln_w = if (self.pack.findTensor(ln_name)) |idx| self.tensorF16(idx) else null;
+            const ln_w = if (li.input_ln) |idx| self.tensorF16(idx) else null;
             rmsNorm(self.scratch_a, ln_w, self.scratch_b);
 
-            const q_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.q_proj.weight", .{l}) catch "";
-            const k_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.k_proj.weight", .{l}) catch "";
-            const v_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.v_proj.weight", .{l}) catch "";
-            const o_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.o_proj.weight", .{l}) catch "";
-
-            if (self.pack.findTensor(q_name)) |qidx| {
+            if (li.q_proj) |qidx| {
                 const td = self.pack.tensors[qidx];
                 if (td.rows == self.hidden and td.cols == self.hidden) {
                     try matvecQpk(self.allocator, &self.pack, qidx, self.scratch_b, self.scratch_q);
-                    if (self.pack.findTensor(k_name)) |kidx| try matvecQpk(self.allocator, &self.pack, kidx, self.scratch_b, self.scratch_k) else @memcpy(self.scratch_k, self.scratch_q);
-                    if (self.pack.findTensor(v_name)) |vidx| try matvecQpk(self.allocator, &self.pack, vidx, self.scratch_b, self.scratch_v) else @memcpy(self.scratch_v, self.scratch_b);
+                    if (li.k_proj) |kidx| try matvecQpk(self.allocator, &self.pack, kidx, self.scratch_b, self.scratch_k) else @memcpy(self.scratch_k, self.scratch_q);
+                    if (li.v_proj) |vidx| try matvecQpk(self.allocator, &self.pack, vidx, self.scratch_b, self.scratch_v) else @memcpy(self.scratch_v, self.scratch_b);
 
                     if (self.gdn_states[l]) |*gs| {
                         var alpha: [64]f32 = @splat(0.95);
@@ -458,12 +499,12 @@ pub const LoadedModel = struct {
                         if (self.pos < kv.max_seq) kv.append(self.pos, self.scratch_k, self.scratch_v);
                         try causalAttnF16(self.allocator, kv, self.scratch_q, self.scratch_a);
                     }
-                    if (self.pack.findTensor(o_name)) |oidx| {
+                    if (li.o_proj) |oidx| {
                         try matvecQpk(self.allocator, &self.pack, oidx, self.scratch_a, self.scratch_b);
                         hc.postMix(self.session.streams, self.scratch_b, &mix_seq);
                     }
                 }
-            } else if (self.pack.findTensor(o_name)) |oidx| {
+            } else if (li.o_proj) |oidx| {
                 const td = self.pack.tensors[oidx];
                 if (td.rows == self.hidden and td.cols == self.hidden) {
                     try matvecQpk(self.allocator, &self.pack, oidx, self.scratch_b, self.scratch_a);
@@ -471,23 +512,20 @@ pub const LoadedModel = struct {
                 }
             }
 
-            // 2. Top-8 Softmax MoE (BP2/BP3/Q4) + Always-On Shared Expert
-            const gate_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.gate.weight", .{l}) catch "";
-            if (self.pack.findTensor(gate_name)) |gidx| {
+            // 2. Top-8 Softmax MoE (BP2/BP3/Q4) + Always-On Shared Expert (O(1) pre-indexed)
+            if (li.moe_gate) |gidx| {
                 const mix_moe = hc.preMix(self.session.streams, &hc_id, &hc_scratch, self.scratch_a);
-                const post_ln = std.fmt.bufPrint(&name_buf, "model.layers.{d}.post_attention_layernorm.weight", .{l}) catch "";
-                const pln_w = if (self.pack.findTensor(post_ln)) |idx| self.tensorF16(idx) else null;
+                const pln_w = if (li.post_ln) |idx| self.tensorF16(idx) else null;
                 rmsNorm(self.scratch_a, pln_w, self.scratch_b);
 
-                const n_exp: usize = self.pack.tensors[gidx].rows;
-                const r_logits = try self.allocator.alloc(f32, n_exp);
-                defer self.allocator.free(r_logits);
-                try matvecQpk(self.allocator, &self.pack, gidx, self.scratch_b, r_logits);
+                const n_exp: usize = @min(@as(usize, self.pack.tensors[gidx].rows), 256);
+                var r_logits: [256]f32 = undefined;
+                try matvecQpk(self.allocator, &self.pack, gidx, self.scratch_b, r_logits[0..n_exp]);
 
                 const top_k: usize = @min(8, n_exp);
                 var top_idx: [8]usize = @splat(0);
                 var top_val: [8]f32 = @splat(-std.math.inf(f32));
-                for (r_logits, 0..) |val, ei| {
+                for (r_logits[0..n_exp], 0..) |val, ei| {
                     var min_pos: usize = 0;
                     for (1..top_k) |k| {
                         if (top_val[k] < top_val[min_pos]) min_pos = k;
@@ -510,12 +548,9 @@ pub const LoadedModel = struct {
                 var ran_any = false;
                 for (0..top_k) |k| {
                     const e = top_idx[k];
-                    const eg_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.experts.{d}.gate_proj.weight", .{ l, e }) catch "";
-                    const eu_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.experts.{d}.up_proj.weight", .{ l, e }) catch "";
-                    const ed_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.experts.{d}.down_proj.weight", .{ l, e }) catch "";
-                    if (self.pack.findTensor(eg_name)) |eg| {
-                        if (self.pack.findTensor(eu_name)) |eu| {
-                            if (self.pack.findTensor(ed_name)) |ed| {
+                    if (li.exp_gate[e]) |eg| {
+                        if (li.exp_up[e]) |eu| {
+                            if (li.exp_down[e]) |ed| {
                                 try self.runSwigluExpert(eg, eu, ed, self.scratch_b, top_val[k], self.scratch_a);
                                 ran_any = true;
                             }
@@ -523,13 +558,9 @@ pub const LoadedModel = struct {
                     }
                 }
 
-                // Always-on shared expert
-                const sg_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.shared_expert.gate_proj.weight", .{l}) catch "";
-                const su_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.shared_expert.up_proj.weight", .{l}) catch "";
-                const sd_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.shared_expert.down_proj.weight", .{l}) catch "";
-                if (self.pack.findTensor(sg_name)) |sg| {
-                    if (self.pack.findTensor(su_name)) |su| {
-                        if (self.pack.findTensor(sd_name)) |sd| {
+                if (li.shared_gate) |sg| {
+                    if (li.shared_up) |su| {
+                        if (li.shared_down) |sd| {
                             try self.runSwigluExpert(sg, su, sd, self.scratch_b, 1.0, self.scratch_a);
                             ran_any = true;
                         }

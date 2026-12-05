@@ -8,6 +8,7 @@ pub const bp3 = @import("quant/bp3.zig");
 pub const q4 = @import("quant/q4.zig");
 pub const barrier = @import("cpu/barrier.zig");
 pub const gpu = @import("gpu/hal.zig");
+pub const gpu_pool = @import("gpu/pool.zig");
 pub const gpu_kernels = @import("gpu/kernels.zig");
 pub const router = @import("sched/router.zig");
 pub const expert_cache = @import("sched/expert_cache.zig");
