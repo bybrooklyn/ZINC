@@ -25,6 +25,8 @@ typedef struct {
 } Qwen4HostRing;
 
 bool qwen4_cuda_init(int device_ordinal);
+int  qwen4_cuda_device_count(void);
+bool qwen4_cuda_set_device(int device_ordinal);
 void qwen4_cuda_shutdown(void);
 bool qwen4_cuda_dev_info(Qwen4DevInfo *out);
 bool qwen4_cuda_mem_info(uint64_t *out_free, uint64_t *out_total);

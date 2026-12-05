@@ -30,6 +30,22 @@ pub extern "c" fn quarry_gemv_bp3_oracle(mat: *const Bp3Matrix, aq: [*]const i8,
 pub extern "c" fn quarry_gemv_bp3_avx512(mat: *const Bp3Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void;
 pub extern "c" fn quarry_gemv_bp3_zen5_asm(mat: *const Bp3Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void;
 
+/// Dispatch to the fastest safe BP3 kernel for the target CPU (Zen 5 ASM -> AVX2 -> C23 oracle).
+pub fn gemvBest(mat: *const Bp3Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void {
+    const cpu = @import("builtin").cpu;
+    if (cpu.arch == .x86_64 and
+        std.Target.x86.featureSetHas(cpu.features, .avx512f) and
+        std.Target.x86.featureSetHas(cpu.features, .avx512bw) and
+        std.Target.x86.featureSetHas(cpu.features, .avx512vnni) and
+        std.Target.x86.featureSetHas(cpu.features, .gfni) and
+        std.Target.x86.featureSetHas(cpu.features, .f16c))
+    {
+        quarry_gemv_bp3_zen5_asm(mat, aq, sum_a, act_scale, out_y);
+    } else {
+        quarry_gemv_bp3_avx512(mat, aq, sum_a, act_scale, out_y);
+    }
+}
+
 pub fn numGroups(cols: usize) usize {
     return (cols + group_size - 1) / group_size;
 }

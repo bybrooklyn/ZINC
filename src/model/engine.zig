@@ -115,28 +115,20 @@ fn causalAttnF16(alloc: std.mem.Allocator, kv: *const attn.KvCacheF16, q: []cons
     }
 }
 
-/// Dispatch any .qpk tensor (BP2 ternary, BP3 Zen 5 ASM, Q4 AVX-512, or FP16) against `x`.
-fn matvecQpk(alloc: std.mem.Allocator, pack: *const qpk.Pack, idx: usize, x: []const f32, y: []f32) !void {
+/// Dispatch any .qpk tensor using pre-quantized int8 activations (fused across all 8 MoE experts!).
+fn matvecQpkPreQuant(pack: *const qpk.Pack, idx: usize, x_f32: []const f32, aq: []const i8, sa: []const i32, asc: f32, y: []f32) !void {
     const td = pack.tensors[idx];
     const raw = pack.tensorData(idx) orelse return error.MissingTensor;
     const rows: usize = td.rows;
     const cols: usize = td.cols;
+    const ng = (cols + 127) / 128;
     const layout: qpk.Layout = @enumFromInt(td.layout);
 
-    if (layout == .fp16) {
-        const w: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
-        matvecF16(w, rows, cols, x, y);
-        return;
-    }
-
-    const ng = (cols + 127) / 128;
-    const aq = try alloc.alignedAlloc(i8, .@"64", ng * 128);
-    defer alloc.free(aq);
-    const sa = try alloc.alignedAlloc(i32, .@"64", ng);
-    defer alloc.free(sa);
-    const asc = quarry_quantize_act_i8(x.ptr, cols, aq.ptr, sa.ptr);
-
     switch (layout) {
+        .fp16 => {
+            const w: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+            matvecF16(w, rows, cols, x_f32, y);
+        },
         .bp2 => {
             const pbytes = bp2.planesBytes(rows, cols);
             const mat = bp2.Bp2Matrix{
@@ -162,7 +154,7 @@ fn matvecQpk(alloc: std.mem.Allocator, pack: *const qpk.Pack, idx: usize, x: []c
                 .scales_f16 = @constCast(@as([*]const u16, @ptrCast(@alignCast(raw.ptr + pbytes)))),
                 .zeros_f16 = null,
             };
-            bp3.quarry_gemv_bp3_zen5_asm(&mat, aq.ptr, sa.ptr, asc, y.ptr);
+            bp3.gemvBest(&mat, aq.ptr, sa.ptr, asc, y.ptr);
         },
         .nibble4 => {
             const dbytes = q4.dataBytes(rows, cols);
@@ -179,6 +171,25 @@ fn matvecQpk(alloc: std.mem.Allocator, pack: *const qpk.Pack, idx: usize, x: []c
         },
         else => @memset(y[0..rows], 0.0),
     }
+}
+
+/// Dispatch any .qpk tensor (BP2 ternary, BP3 safe best, Q4 AVX-512/AVX2, or FP16) against `x`.
+fn matvecQpk(alloc: std.mem.Allocator, pack: *const qpk.Pack, idx: usize, x: []const f32, y: []f32) !void {
+    const td = pack.tensors[idx];
+    const layout: qpk.Layout = @enumFromInt(td.layout);
+    if (layout == .fp16) {
+        const raw = pack.tensorData(idx) orelse return error.MissingTensor;
+        const w: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+        matvecF16(w, td.rows, td.cols, x, y);
+        return;
+    }
+    const ng = (@as(usize, td.cols) + 127) / 128;
+    const aq = try alloc.alignedAlloc(i8, .@"64", ng * 128);
+    defer alloc.free(aq);
+    const sa = try alloc.alignedAlloc(i32, .@"64", ng);
+    defer alloc.free(sa);
+    const asc = quarry_quantize_act_i8(x.ptr, td.cols, aq.ptr, sa.ptr);
+    try matvecQpkPreQuant(pack, idx, x, aq, sa, asc, y);
 }
 
 /// Optional GPU-resident lm_head (runs at 384 GB/s VRAM on RTX 3070 Ti via sm_80 PTX).
@@ -443,14 +454,25 @@ pub const LoadedModel = struct {
         return @alignCast(std.mem.bytesAsSlice(u16, raw));
     }
 
-    fn runSwigluExpert(self: *LoadedModel, eg: usize, eu: usize, ed: usize, x: []const f32, weight: f32, acc: []f32) !void {
+    fn runSwigluExpertPreQuant(
+        self: *LoadedModel,
+        eg: usize,
+        eu: usize,
+        ed: usize,
+        x_f32: []const f32,
+        aq: []const i8,
+        sa: []const i32,
+        asc: f32,
+        weight: f32,
+        acc: []f32,
+    ) !void {
         const inter: usize = self.pack.tensors[eg].rows;
         const h_gate = try self.allocator.alloc(f32, inter);
         defer self.allocator.free(h_gate);
         const h_up = try self.allocator.alloc(f32, inter);
         defer self.allocator.free(h_up);
-        try matvecQpk(self.allocator, &self.pack, eg, x, h_gate);
-        try matvecQpk(self.allocator, &self.pack, eu, x, h_up);
+        try matvecQpkPreQuant(&self.pack, eg, x_f32, aq, sa, asc, h_gate);
+        try matvecQpkPreQuant(&self.pack, eu, x_f32, aq, sa, asc, h_up);
         for (0..inter) |i| {
             const sg = h_gate[i] / (1.0 + @exp(-h_gate[i]));
             h_gate[i] = sg * h_up[i];
@@ -544,6 +566,14 @@ pub const LoadedModel = struct {
                 }
                 for (0..top_k) |k| top_val[k] /= sum_w;
 
+                // Fused single int8 activation quantization shared across all 8 experts + shared expert
+                const ng = (self.hidden + 127) / 128;
+                const aq = try self.allocator.alignedAlloc(i8, .@"64", ng * 128);
+                defer self.allocator.free(aq);
+                const sa = try self.allocator.alignedAlloc(i32, .@"64", ng);
+                defer self.allocator.free(sa);
+                const asc = quarry_quantize_act_i8(self.scratch_b.ptr, self.hidden, aq.ptr, sa.ptr);
+
                 @memset(self.scratch_a, 0.0);
                 var ran_any = false;
                 for (0..top_k) |k| {
@@ -551,7 +581,7 @@ pub const LoadedModel = struct {
                     if (li.exp_gate[e]) |eg| {
                         if (li.exp_up[e]) |eu| {
                             if (li.exp_down[e]) |ed| {
-                                try self.runSwigluExpert(eg, eu, ed, self.scratch_b, top_val[k], self.scratch_a);
+                                try self.runSwigluExpertPreQuant(eg, eu, ed, self.scratch_b, aq, sa, asc, top_val[k], self.scratch_a);
                                 ran_any = true;
                             }
                         }
@@ -561,7 +591,7 @@ pub const LoadedModel = struct {
                 if (li.shared_gate) |sg| {
                     if (li.shared_up) |su| {
                         if (li.shared_down) |sd| {
-                            try self.runSwigluExpert(sg, su, sd, self.scratch_b, 1.0, self.scratch_a);
+                            try self.runSwigluExpertPreQuant(sg, su, sd, self.scratch_b, aq, sa, asc, 1.0, self.scratch_a);
                             ran_any = true;
                         }
                     }

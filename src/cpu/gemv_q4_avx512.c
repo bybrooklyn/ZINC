@@ -1,5 +1,6 @@
 #include "../quant/quant_q4.h"
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__F16C__)
 #include <immintrin.h>
 
 static inline __m256i fold8(__m512i acc) {
@@ -78,3 +79,49 @@ void qwen4_gemv_q4_avx512(const Qwen4Q4Matrix *mat,
         }
     }
 }
+#elif defined(__AVX2__) && defined(__F16C__)
+#include <immintrin.h>
+
+void qwen4_gemv_q4_avx512(const Qwen4Q4Matrix *mat,
+                          const int8_t * restrict aq,
+                          const int32_t * restrict sum_a,
+                          float act_scale,
+                          float * restrict out_y) {
+    const size_t ng = mat->n_groups;
+    const __m128i ones = _mm_set1_epi16(1);
+    for (size_t r = 0; r < mat->rows; r++) {
+        size_t rt = r / 8, rr = r % 8;
+        float acc = 0.0f;
+        for (size_t g = 0; g < ng; g++) {
+            const uint8_t *tile = mat->nibbles + (rt * ng + g) * 512;
+            const int8_t  *ag   = aq + g * 128;
+            __m128i vsum = _mm_setzero_si128();
+            for (size_t step = 0; step < 16; step++) {
+                const uint8_t *sub = tile + step * 32 + rr * 4;
+                uint8_t w8[8] = {
+                    (uint8_t)(sub[0] & 0xF), (uint8_t)(sub[0] >> 4),
+                    (uint8_t)(sub[1] & 0xF), (uint8_t)(sub[1] >> 4),
+                    (uint8_t)(sub[2] & 0xF), (uint8_t)(sub[2] >> 4),
+                    (uint8_t)(sub[3] & 0xF), (uint8_t)(sub[3] >> 4),
+                };
+                __m128i vw = _mm_loadl_epi64((const __m128i *)w8);
+                __m128i va = _mm_loadl_epi64((const __m128i *)(ag + step * 8));
+                vsum = _mm_add_epi32(vsum, _mm_madd_epi16(_mm_maddubs_epi16(vw, va), ones));
+            }
+            int32_t tmp[4];
+            _mm_storeu_si128((__m128i *)tmp, vsum);
+            int32_t dot = tmp[0] + tmp[1];
+            size_t si = (rt * ng + g) * 8 + rr;
+            float ws = quarry_f16_to_f32(mat->scales_f16[si]);
+            float zp = mat->zeros_f16 ? quarry_f16_to_f32(mat->zeros_f16[si]) : 7.5f;
+            acc = acc + (act_scale * ws) * ((float)dot - zp * (float)sum_a[g]);
+        }
+        out_y[r] = acc;
+    }
+}
+#else
+void qwen4_gemv_q4_avx512(const Qwen4Q4Matrix *mat, const int8_t *aq,
+                          const int32_t *sum_a, float act_scale, float *out_y) {
+    qwen4_gemv_q4_oracle(mat, aq, sum_a, act_scale, out_y);
+}
+#endif

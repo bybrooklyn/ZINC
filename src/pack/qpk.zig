@@ -6,7 +6,7 @@ pub const magic = "QPK1".*;
 pub const version: u32 = 1;
 pub const alignment: u64 = 64;
 pub const max_tensors: u32 = 65_536;
-pub const name_max: usize = 56;
+pub const name_max: usize = 88;
 
 pub const Layout = enum(u8) { fp16 = 0, bf16 = 1, bp3 = 2, bp2 = 3, nibble4 = 4, bundled6 = 5 };
 pub const ScaleDtype = enum(u8) { none = 0, fp16 = 1, fp32 = 2 };
@@ -38,7 +38,6 @@ pub const TensorDesc = extern struct {
     offset: u64,
     bytes: u64,
     xxh3: u64,
-    reserved1: [32]u8,
 
     pub fn nameSlice(self: *const TensorDesc) []const u8 {
         return std.mem.sliceTo(&self.name, 0);

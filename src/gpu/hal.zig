@@ -30,6 +30,8 @@ pub const HostRing = extern struct {
 };
 
 extern "c" fn qwen4_cuda_init(device_ordinal: c_int) bool;
+extern "c" fn qwen4_cuda_device_count() c_int;
+extern "c" fn qwen4_cuda_set_device(device_ordinal: c_int) bool;
 extern "c" fn qwen4_cuda_shutdown() void;
 extern "c" fn qwen4_cuda_dev_info(out: *DevInfo) bool;
 extern "c" fn qwen4_cuda_mem_info(out_free: *u64, out_total: *u64) bool;
@@ -54,6 +56,12 @@ extern "c" fn qwen4_cuda_launch(fn_ptr: Func, gx: u32, gy: u32, gz: u32, bx: u32
 pub const Backend = struct {
     pub fn init(ordinal: c_int) bool {
         return qwen4_cuda_init(ordinal);
+    }
+    pub fn deviceCount() c_int {
+        return qwen4_cuda_device_count();
+    }
+    pub fn setDevice(ordinal: c_int) bool {
+        return qwen4_cuda_set_device(ordinal);
     }
     pub fn shutdown() void {
         qwen4_cuda_shutdown();

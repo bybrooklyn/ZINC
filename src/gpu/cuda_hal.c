@@ -8,8 +8,14 @@ typedef int CUresult;
 typedef int CUdevice;
 typedef void *CUcontext;
 
+#define Q4Z_MAX_CUDA_DEVS 16
+
 static struct {
     void     *lib;
+    CUdevice  devs[Q4Z_MAX_CUDA_DEVS];
+    CUcontext ctxs[Q4Z_MAX_CUDA_DEVS];
+    int       dev_count;
+    int       cur_dev;
     CUdevice  dev;
     CUcontext ctx;
     bool      ready;
@@ -20,6 +26,7 @@ static struct {
     CUresult (*cuDeviceGetName)(char *, int, CUdevice);
     CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);
     CUresult (*cuCtxCreate)(CUcontext *, unsigned, CUdevice);
+    CUresult (*cuCtxSetCurrent)(CUcontext);
     CUresult (*cuCtxDestroy)(CUcontext);
     CUresult (*cuMemGetInfo)(size_t *, size_t *);
     CUresult (*cuMemAlloc)(uint64_t *, size_t);
@@ -45,55 +52,84 @@ static struct {
 } G = {0};
 
 bool qwen4_cuda_init(int device_ordinal) {
-    if (G.ready) return true;
-    G.lib = dlopen("libcuda.so.1", RTLD_LAZY);
-    if (!G.lib) G.lib = dlopen("libcuda.so", RTLD_LAZY);
-    if (!G.lib) return false;
+    if (device_ordinal < 0 || device_ordinal >= Q4Z_MAX_CUDA_DEVS) return false;
+    if (!G.lib) {
+        G.lib = dlopen("libcuda.so.1", RTLD_LAZY);
+        if (!G.lib) G.lib = dlopen("libcuda.so", RTLD_LAZY);
+        if (!G.lib) return false;
 
-    G.cuInit                    = dlsym(G.lib, "cuInit");
-    G.cuDeviceGetCount          = dlsym(G.lib, "cuDeviceGetCount");
-    G.cuDeviceGet               = dlsym(G.lib, "cuDeviceGet");
-    G.cuDeviceGetName           = dlsym(G.lib, "cuDeviceGetName");
-    G.cuDeviceGetAttribute      = dlsym(G.lib, "cuDeviceGetAttribute");
-    G.cuCtxCreate               = dlsym(G.lib, "cuCtxCreate_v2");
-    G.cuCtxDestroy              = dlsym(G.lib, "cuCtxDestroy_v2");
-    G.cuMemGetInfo              = dlsym(G.lib, "cuMemGetInfo_v2");
-    G.cuMemAlloc                = dlsym(G.lib, "cuMemAlloc_v2");
-    G.cuMemFree                 = dlsym(G.lib, "cuMemFree_v2");
-    G.cuMemcpyHtoD              = dlsym(G.lib, "cuMemcpyHtoD_v2");
-    G.cuMemcpyHtoDAsync         = dlsym(G.lib, "cuMemcpyHtoDAsync_v2");
-    G.cuMemcpyDtoH              = dlsym(G.lib, "cuMemcpyDtoH_v2");
-    G.cuMemcpyDtoHAsync         = dlsym(G.lib, "cuMemcpyDtoHAsync_v2");
-    G.cuStreamCreate            = dlsym(G.lib, "cuStreamCreate");
-    G.cuStreamDestroy           = dlsym(G.lib, "cuStreamDestroy_v2");
-    G.cuStreamSynchronize       = dlsym(G.lib, "cuStreamSynchronize");
-    G.cuEventCreate             = dlsym(G.lib, "cuEventCreate");
-    G.cuEventDestroy            = dlsym(G.lib, "cuEventDestroy_v2");
-    G.cuEventRecord             = dlsym(G.lib, "cuEventRecord");
-    G.cuEventSynchronize        = dlsym(G.lib, "cuEventSynchronize");
-    G.cuMemHostAlloc            = dlsym(G.lib, "cuMemHostAlloc");
-    G.cuMemFreeHost             = dlsym(G.lib, "cuMemFreeHost");
-    G.cuMemHostGetDevicePointer = dlsym(G.lib, "cuMemHostGetDevicePointer_v2");
-    G.cuModuleLoadData          = dlsym(G.lib, "cuModuleLoadData");
-    G.cuModuleUnload            = dlsym(G.lib, "cuModuleUnload");
-    G.cuModuleGetFunction       = dlsym(G.lib, "cuModuleGetFunction");
-    G.cuLaunchKernel            = dlsym(G.lib, "cuLaunchKernel");
+        G.cuInit                    = dlsym(G.lib, "cuInit");
+        G.cuDeviceGetCount          = dlsym(G.lib, "cuDeviceGetCount");
+        G.cuDeviceGet               = dlsym(G.lib, "cuDeviceGet");
+        G.cuDeviceGetName           = dlsym(G.lib, "cuDeviceGetName");
+        G.cuDeviceGetAttribute      = dlsym(G.lib, "cuDeviceGetAttribute");
+        G.cuCtxCreate               = dlsym(G.lib, "cuCtxCreate_v2");
+        G.cuCtxSetCurrent           = dlsym(G.lib, "cuCtxSetCurrent");
+        G.cuCtxDestroy              = dlsym(G.lib, "cuCtxDestroy_v2");
+        G.cuMemGetInfo              = dlsym(G.lib, "cuMemGetInfo_v2");
+        G.cuMemAlloc                = dlsym(G.lib, "cuMemAlloc_v2");
+        G.cuMemFree                 = dlsym(G.lib, "cuMemFree_v2");
+        G.cuMemcpyHtoD              = dlsym(G.lib, "cuMemcpyHtoD_v2");
+        G.cuMemcpyHtoDAsync         = dlsym(G.lib, "cuMemcpyHtoDAsync_v2");
+        G.cuMemcpyDtoH              = dlsym(G.lib, "cuMemcpyDtoH_v2");
+        G.cuMemcpyDtoHAsync         = dlsym(G.lib, "cuMemcpyDtoHAsync_v2");
+        G.cuStreamCreate            = dlsym(G.lib, "cuStreamCreate");
+        G.cuStreamDestroy           = dlsym(G.lib, "cuStreamDestroy_v2");
+        G.cuStreamSynchronize       = dlsym(G.lib, "cuStreamSynchronize");
+        G.cuEventCreate             = dlsym(G.lib, "cuEventCreate");
+        G.cuEventDestroy            = dlsym(G.lib, "cuEventDestroy_v2");
+        G.cuEventRecord             = dlsym(G.lib, "cuEventRecord");
+        G.cuEventSynchronize        = dlsym(G.lib, "cuEventSynchronize");
+        G.cuMemHostAlloc            = dlsym(G.lib, "cuMemHostAlloc");
+        G.cuMemFreeHost             = dlsym(G.lib, "cuMemFreeHost");
+        G.cuMemHostGetDevicePointer = dlsym(G.lib, "cuMemHostGetDevicePointer_v2");
+        G.cuModuleLoadData          = dlsym(G.lib, "cuModuleLoadData");
+        G.cuModuleUnload            = dlsym(G.lib, "cuModuleUnload");
+        G.cuModuleGetFunction       = dlsym(G.lib, "cuModuleGetFunction");
+        G.cuLaunchKernel            = dlsym(G.lib, "cuLaunchKernel");
 
-    int count = 0;
-    if (!G.cuInit || !G.cuDeviceGetCount || !G.cuDeviceGet || !G.cuCtxCreate ||
-        G.cuInit(0) != 0 || G.cuDeviceGetCount(&count) != 0 || device_ordinal >= count ||
-        G.cuDeviceGet(&G.dev, device_ordinal) != 0 || G.cuCtxCreate(&G.ctx, 0x08 /* CU_CTX_MAP_HOST */, G.dev) != 0) {
-        dlclose(G.lib);
-        memset(&G, 0, sizeof(G));
-        return false;
+        int count = 0;
+        if (!G.cuInit || !G.cuDeviceGetCount || !G.cuDeviceGet || !G.cuCtxCreate ||
+            G.cuInit(0) != 0 || G.cuDeviceGetCount(&count) != 0 || count <= 0) {
+            dlclose(G.lib);
+            memset(&G, 0, sizeof(G));
+            return false;
+        }
+        G.dev_count = count < Q4Z_MAX_CUDA_DEVS ? count : Q4Z_MAX_CUDA_DEVS;
     }
+
+    if (device_ordinal >= G.dev_count) return false;
+    if (!G.ctxs[device_ordinal]) {
+        if (G.cuDeviceGet(&G.devs[device_ordinal], device_ordinal) != 0 ||
+            G.cuCtxCreate(&G.ctxs[device_ordinal], 0x08 /* CU_CTX_MAP_HOST */, G.devs[device_ordinal]) != 0) {
+            return false;
+        }
+    } else if (G.cuCtxSetCurrent) {
+        if (G.cuCtxSetCurrent(G.ctxs[device_ordinal]) != 0) return false;
+    }
+    G.cur_dev = device_ordinal;
+    G.dev = G.devs[device_ordinal];
+    G.ctx = G.ctxs[device_ordinal];
     G.ready = true;
     return true;
 }
 
+int qwen4_cuda_device_count(void) {
+    if (!G.ready && !qwen4_cuda_init(0)) return 0;
+    return G.dev_count;
+}
+
+bool qwen4_cuda_set_device(int device_ordinal) {
+    return qwen4_cuda_init(device_ordinal);
+}
+
 void qwen4_cuda_shutdown(void) {
     if (!G.ready) return;
-    if (G.cuCtxDestroy && G.ctx) G.cuCtxDestroy(G.ctx);
+    if (G.cuCtxDestroy) {
+        for (int i = 0; i < Q4Z_MAX_CUDA_DEVS; i++) {
+            if (G.ctxs[i]) G.cuCtxDestroy(G.ctxs[i]);
+        }
+    }
     if (G.lib) dlclose(G.lib);
     memset(&G, 0, sizeof(G));
 }
