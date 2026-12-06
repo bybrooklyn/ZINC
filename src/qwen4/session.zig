@@ -1,6 +1,7 @@
 const std = @import("std");
 const model_zig = @import("model.zig");
 const sampler = @import("../tok/sampler.zig");
+const Snapshot = @import("snapshot.zig").Snapshot;
 
 /// One conversation's worth of model state, plus the generation loop.
 pub const Session = struct {
@@ -15,6 +16,10 @@ pub const Session = struct {
     tokens_generated: u64 = 0,
     prefix_reuses: u64 = 0,
     reused_tokens: usize = 0,
+    /// The state at the end of the last prompt, and that prompt: the next request usually
+    /// repeats it and adds a reply and a tool result, re-rendered a little differently.
+    snap: ?Snapshot = null,
+    snap_tokens: std.ArrayList(u32) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, model: *const model_zig.Model, pool: ?*model_zig.Pool) !Session {
         var st = try model_zig.State.init(gpa, model);
@@ -24,6 +29,8 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
+        if (self.snap) |*sn| sn.deinit();
+        self.snap_tokens.deinit(self.gpa);
         self.history.deinit(self.gpa);
         self.st.deinit();
     }
@@ -31,7 +38,12 @@ pub const Session = struct {
     fn forget(self: *Session) void {
         self.st.reset(self.model);
         self.history.clearRetainingCapacity();
+        self.snap_tokens.clearRetainingCapacity(); // the caches it pointed into are gone
         self.reused_tokens = 0;
+    }
+
+    fn extends(prefix: []const u32, prompt: []const u32) bool {
+        return prefix.len > 0 and prefix.len < prompt.len and std.mem.eql(u32, prefix, prompt[0..prefix.len]);
     }
 
     /// Feed `prompt`, then sample up to `max_tokens`, calling `on_token` for each.
@@ -50,16 +62,24 @@ pub const Session = struct {
         if (prompt.len >= self.max_context) return error.ContextTooLong;
         errdefer self.forget();
 
-        const seen = self.history.items;
         var start: usize = 0;
-        if (seen.len > 0 and seen.len < prompt.len and std.mem.eql(u32, seen, prompt[0..seen.len])) {
-            start = seen.len;
-            self.prefix_reuses += 1;
+        if (extends(self.history.items, prompt)) {
+            start = self.history.items.len;
+        } else if (self.snap != null and extends(self.snap_tokens.items, prompt)) {
+            self.snap.?.restore(&self.st);
+            start = self.snap_tokens.items.len;
+            self.history.clearRetainingCapacity();
+            try self.history.appendSlice(self.gpa, self.snap_tokens.items);
         } else self.forget();
+        if (start > 0) self.prefix_reuses += 1;
         self.reused_tokens = start;
 
         var logits = (try self.model.prefill(&self.st, prompt[start..], true, self.output)).?;
         try self.history.appendSlice(self.gpa, prompt[start..]);
+        if (self.snap == null) self.snap = try Snapshot.init(self.gpa, &self.st);
+        self.snap.?.save(&self.st);
+        self.snap_tokens.clearRetainingCapacity();
+        try self.snap_tokens.appendSlice(self.gpa, prompt);
 
         const budget = @min(max_tokens, self.max_context - prompt.len);
         var produced: usize = 0;
@@ -138,6 +158,22 @@ test "Session: greedy output is the argmax chain, and an extended prompt reuses 
     const c = try fresh.generate(gpa, &longer, 4, null, .{});
     defer gpa.free(c);
     try testing.expectEqualSlices(u32, c, b);
+
+    // the next turn repeats the last prompt but renders the reply differently: the state
+    // comes back from the snapshot at the end of that prompt, and the answer is unchanged
+    var next: [12 + 3]u32 = undefined;
+    @memcpy(next[0..12], &longer);
+    next[12] = 5;
+    next[13] = 6;
+    next[14] = 8;
+    const d = try s.generate(gpa, &next, 4, null, .{});
+    defer gpa.free(d);
+    try testing.expectEqual(@as(usize, 12), s.reused_tokens);
+    var fresh2 = try Session.init(gpa, &model, null);
+    defer fresh2.deinit();
+    const e = try fresh2.generate(gpa, &next, 4, null, .{});
+    defer gpa.free(e);
+    try testing.expectEqualSlices(u32, e, d);
 
     try testing.expectError(error.ContextTooLong, blk: {
         s.max_context = 8;
