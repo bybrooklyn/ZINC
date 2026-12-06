@@ -73,4 +73,8 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = lib });
     b.step("test", "Run unit, property, and oracle tests").dependOn(&b.addRunArtifact(tests).step);
+
+    const check = b.step("check", "Compile the tests and the binary without running anything");
+    check.dependOn(&tests.step);
+    check.dependOn(&exe.step);
 }
