@@ -116,6 +116,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var t = std.Io.Timestamp.now(io, .awake);
     var logits = (try model.prefill(&st, ids, true, output)).?;
     const prefill_s = seconds(io, t);
+    const gpu_prefill: u64 = if (st.gpu) |g| g.busy_ns else 0;
 
     t = std.Io.Timestamp.now(io, .awake);
     var produced: usize = 0;
@@ -134,6 +135,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     try out.print("\n\nprefill {d} tok in {d:.1}s ({d:.2} tok/s), generated {d} tok in {d:.1}s ({d:.2} tok/s)\n", .{
         ids.len,  prefill_s, @as(f64, @floatFromInt(ids.len)) / prefill_s,
         produced, gen_s,     @as(f64, @floatFromInt(produced)) / @max(gen_s, 1e-9),
+    });
+    if (st.gpu) |g| try out.print("time in GPU calls: prefill {d:.1}s, generation {d:.1}s ({d} calls)\n", .{
+        @as(f64, @floatFromInt(gpu_prefill)) / 1e9, @as(f64, @floatFromInt(g.busy_ns - gpu_prefill)) / 1e9, g.launches,
     });
     try out.flush();
     return 0;

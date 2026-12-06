@@ -25,6 +25,7 @@ pub const Gpu = struct {
     cap: usize = 0, // floats in each of dx, dy, hx, hy
     launches: u64 = 0,
     misses: u64 = 0, // matvecs on matrices not in VRAM
+    busy_ns: u64 = 0, // wall time inside GPU calls, copies and waits included
     failed: bool = false,
     kind: enum { auto, warp, block } = .auto, // tests force one kernel
 
@@ -117,6 +118,8 @@ pub const Gpu = struct {
 
     fn run(self: *Gpu, w: hal.DevPtr, m: Mat, n: usize, x: []const f32, y: []f32) !void {
         std.debug.assert(x.len == n * m.cols and y.len == n * m.rows);
+        const t0 = now();
+        defer self.busy_ns += now() - t0;
         try self.reserve(@max(x.len, y.len));
         const hx: [*]f32 = @ptrCast(@alignCast(self.hx.host_ptr.?));
         const hy: [*]f32 = @ptrCast(@alignCast(self.hy.host_ptr.?));
@@ -147,6 +150,13 @@ pub const Gpu = struct {
         try B.syncStream(self.stream);
         @memcpy(y, hy[0..y.len]);
         self.launches += 1;
+    }
+
+    fn now() u64 {
+        if (@import("builtin").os.tag != .linux) return 0;
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
     }
 
     fn reserve(self: *Gpu, n: usize) !void {
