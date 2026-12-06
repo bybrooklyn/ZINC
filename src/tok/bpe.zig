@@ -1,4 +1,5 @@
 const std = @import("std");
+const pretok = @import("pretok.zig");
 
 /// Exact GPT-2 / Qwen2-4 byte-to-Unicode table (256 bytes -> UTF-8 strings).
 /// Maps space (0x20) -> 'Ġ' (U+0120), newline (0x0A) -> 'Ċ' (U+010A), etc.
@@ -191,7 +192,17 @@ pub const Tokenizer = struct {
         return out.toOwnedSlice(alloc);
     }
 
+    /// Ordinary text: split into pieces, then BPE inside each piece.
     fn encodeChunk(self: *const Tokenizer, alloc: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
+        var i: usize = 0;
+        while (i < chunk.len) {
+            const end = pretok.pieceEnd(chunk, i);
+            try self.bpePiece(alloc, chunk[i..end], out);
+            i = end;
+        }
+    }
+
+    fn bpePiece(self: *const Tokenizer, alloc: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
         var ids: std.ArrayList(u32) = .empty;
         defer ids.deinit(alloc);
         var u8_buf: [4]u8 = undefined;

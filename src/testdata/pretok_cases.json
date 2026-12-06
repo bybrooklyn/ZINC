@@ -1,0 +1,268 @@
+[
+ {
+  "text": "Hello, world!",
+  "pieces": [
+   "Hello",
+   ",",
+   " world",
+   "!"
+  ]
+ },
+ {
+  "text": "I'm sure it's O'Neil's; they'LL've DONE'T",
+  "pieces": [
+   "I",
+   "'m",
+   " sure",
+   " it",
+   "'s",
+   " O",
+   "'Neil",
+   "'s",
+   ";",
+   " they",
+   "'LL",
+   "'ve",
+   " DONE",
+   "'T"
+  ]
+ },
+ {
+  "text": "x = 3.14159 + 42;",
+  "pieces": [
+   "x",
+   " =",
+   " ",
+   "3",
+   ".",
+   "1",
+   "4",
+   "1",
+   "5",
+   "9",
+   " +",
+   " ",
+   "4",
+   "2",
+   ";"
+  ]
+ },
+ {
+  "text": "  leading and  double  spaces  ",
+  "pieces": [
+   " ",
+   " leading",
+   " and",
+   " ",
+   " double",
+   " ",
+   " spaces",
+   "  "
+  ]
+ },
+ {
+  "text": "tabs\tand\nnewlines\r\n\r\n  indented\n\n\n",
+  "pieces": [
+   "tabs",
+   "\tand",
+   "\n",
+   "newlines",
+   "\r\n\r\n",
+   " ",
+   " indented",
+   "\n\n\n"
+  ]
+ },
+ {
+  "text": "a\n \n b",
+  "pieces": [
+   "a",
+   "\n \n",
+   " b"
+  ]
+ },
+ {
+  "text": "fn main() !void {\n    return foo(a, b)[0..n];\n}\n",
+  "pieces": [
+   "fn",
+   " main",
+   "()",
+   " !",
+   "void",
+   " {\n",
+   "   ",
+   " return",
+   " foo",
+   "(a",
+   ",",
+   " b",
+   ")[",
+   "0",
+   "..",
+   "n",
+   "];\n",
+   "}\n"
+  ]
+ },
+ {
+  "text": "naïve café — “quotes”… ok",
+  "pieces": [
+   "naïve",
+   " café",
+   " —",
+   " “",
+   "quotes",
+   "”…",
+   " ok"
+  ]
+ },
+ {
+  "text": "é combining ́alone",
+  "pieces": [
+   "é",
+   " combining",
+   " ́alone"
+  ]
+ },
+ {
+  "text": "日本語のテキスト と 中文",
+  "pieces": [
+   "日本語のテキスト",
+   " と",
+   " 中文"
+  ]
+ },
+ {
+  "text": "emoji 🎉🎉 done",
+  "pieces": [
+   "emoji",
+   " 🎉🎉",
+   " done"
+  ]
+ },
+ {
+  "text": "under_score-kebab.dot/slash\\back",
+  "pieces": [
+   "under",
+   "_score",
+   "-kebab",
+   ".dot",
+   "/slash",
+   "\\back"
+  ]
+ },
+ {
+  "text": "trailing space ",
+  "pieces": [
+   "trailing",
+   " space",
+   " "
+  ]
+ },
+ {
+  "text": " ",
+  "pieces": [
+   " "
+  ]
+ },
+ {
+  "text": "\n",
+  "pieces": [
+   "\n"
+  ]
+ },
+ {
+  "text": "",
+  "pieces": []
+ },
+ {
+  "text": "$100.50 or 50% off!!!\n\n",
+  "pieces": [
+   "$",
+   "1",
+   "0",
+   "0",
+   ".",
+   "5",
+   "0",
+   " or",
+   " ",
+   "5",
+   "0",
+   "%",
+   " off",
+   "!!!\n\n"
+  ]
+ },
+ {
+  "text": " nbsp em space　end",
+  "pieces": [
+   " nbsp",
+   " em",
+   " space",
+   "　end"
+  ]
+ },
+ {
+  "text": "١٢٣ arabic-indic and ²³ superscripts",
+  "pieces": [
+   "١",
+   "٢",
+   "٣",
+   " arabic",
+   "-indic",
+   " and",
+   " ",
+   "²",
+   "³",
+   " superscripts"
+  ]
+ },
+ {
+  "text": "<|im_end|> looks special",
+  "pieces": [
+   "<|",
+   "im",
+   "_end",
+   "|>",
+   " looks",
+   " special"
+  ]
+ },
+ {
+  "text": "CamelCaseAndUPPER lower123mixed",
+  "pieces": [
+   "CamelCaseAndUPPER",
+   " lower",
+   "1",
+   "2",
+   "3",
+   "mixed"
+  ]
+ },
+ {
+  "text": "a.b.c...d  ...  \t\t\n",
+  "pieces": [
+   "a",
+   ".b",
+   ".c",
+   "...",
+   "d",
+   " ",
+   " ...",
+   "  \t\t\n"
+  ]
+ },
+ {
+  "text": "#!/bin/sh\n# comment\n",
+  "pieces": [
+   "#!/",
+   "bin",
+   "/sh",
+   "\n",
+   "#",
+   " comment",
+   "\n"
+  ]
+ }
+]
