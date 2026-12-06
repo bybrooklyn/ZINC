@@ -33,6 +33,12 @@ pub const W = union(enum) {
             inline else => |v| v.willNeed(),
         }
     }
+    pub fn matvecRange(w: W, x: []const f32, y: []f32, r0: usize, r1: usize) void {
+        switch (w) {
+            .m => |v| mat.matvecRange(v, x, y, r0, r1),
+            .q => |v| qmat.matvecRange(v, x, y, r0, r1),
+        }
+    }
     fn row(w: W, r: usize, out: []f32) void {
         switch (w) {
             .m => |v| v.row(r, out),
@@ -90,6 +96,27 @@ pub fn run(pool: ?*Pool, w: W, n: usize, x: []const f32, y: []f32) void {
     const chunk = std.mem.alignForward(usize, (R + want - 1) / want, rb);
     var job: Job = .{ .w = w, .n = n, .x = x, .y = y, .chunk = chunk };
     p.run((R + chunk - 1) / chunk, &job, Job.work);
+}
+
+/// ys[i] = ws[i] xs[i] for several matrices in one pool dispatch (a token's experts).
+pub fn several(pool: *Pool, ws: []const W, xs: []const []const f32, ys: []const []f32) void {
+    const Job = struct {
+        ws: []const W,
+        xs: []const []const f32,
+        ys: []const []f32,
+        per: usize,
+        fn work(ctx: *anyopaque, t: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(ctx));
+            const w = j.ws[t / j.per];
+            const rows = w.rows();
+            const chunk = (rows + j.per - 1) / j.per;
+            const r0 = (t % j.per) * chunk;
+            if (r0 < rows) w.matvecRange(j.xs[t / j.per], j.ys[t / j.per], r0, @min(rows, r0 + chunk));
+        }
+    };
+    const per = @max(1, (pool.threads.len + 1) * 4 / @max(1, ws.len));
+    var job: Job = .{ .ws = ws, .xs = xs, .ys = ys, .per = per };
+    pool.run(ws.len * per, &job, Job.work);
 }
 
 test "batched multiply matches matvec for every encoding" {

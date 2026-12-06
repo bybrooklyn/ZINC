@@ -25,6 +25,8 @@ pub const Moe = struct {
     q_down: ?QMat = null,
 };
 
+const max_k = 64;
+
 /// Top-k experts for one token's router logits, and their mixing weights.
 fn route(c: *const Config, logits: []const f32, sel: []u32, wts: []f32) void {
     selectTopK(logits, sel);
@@ -74,7 +76,28 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
     const y = st.moe_y[0..H];
     const t0 = Gpu.now();
     defer st.expert_ns += Gpu.now() - t0;
-    for (sel, wts) |e, wt| {
+    if (st.pool) |pool| {
+        // every expert's gate_up in one dispatch, then every down in another
+        const W = matmat.W;
+        var ws: [max_k]W = undefined;
+        var xs: [max_k][]const f32 = undefined;
+        var ys: [max_k][]f32 = undefined;
+        for (sel, 0..) |e, i| {
+            ws[i] = if (q) .{ .q = m.q_gate_up.?.rowsView(e * 2 * I, 2 * I) } else .{ .m = m.gate_up.rowsView(e * 2 * I, 2 * I) };
+            xs[i] = x;
+            ys[i] = st.moe_gu[i * 2 * I ..][0 .. 2 * I];
+        }
+        matmat.several(pool, ws[0..top_k], xs[0..top_k], ys[0..top_k]);
+        for (sel, 0..) |e, i| {
+            const g = ys[i];
+            for (g[0..I], g[I..]) |*a, u| a.* = silu(a.*) * u;
+            ws[i] = if (q) .{ .q = m.q_down.?.rowsView(e * H, H) } else .{ .m = m.down.rowsView(e * H, H) };
+            xs[i] = g[0..I];
+            ys[i] = st.moe_y[i * H ..][0..H];
+        }
+        matmat.several(pool, ws[0..top_k], xs[0..top_k], ys[0..top_k]);
+        for (wts, 0..) |wt, i| axpy(wt, ys[i], out);
+    } else for (sel, wts) |e, wt| {
         if (q) st.qmatvec(m.q_gate_up.?.rowsView(e * 2 * I, 2 * I), x, gu) else st.matvec(m.gate_up.rowsView(e * 2 * I, 2 * I), x, gu);
         for (gu[0..I], gu[I..]) |*g, u| g.* = silu(g.*) * u;
         if (q) st.qmatvec(m.q_down.?.rowsView(e * H, H), gu[0..I], y) else st.matvec(m.down.rowsView(e * H, H), gu[0..I], y);

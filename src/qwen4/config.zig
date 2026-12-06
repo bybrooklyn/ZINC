@@ -196,7 +196,7 @@ pub const Config = struct {
         if (c.idx_group == 0 or c.idx_budget == 0 or c.idx_budget % c.idx_group != 0) return bad;
         if (c.idx_heads == 0 or c.rotary_dim > c.idx_head_dim) return bad;
         if ((try int(o, "indexer_kv_heads")) != 1) return Error.UnsupportedConfig;
-        if (c.top_k == 0 or c.top_k > c.num_experts) return bad;
+        if (c.top_k == 0 or c.top_k > c.num_experts or c.top_k > 64) return bad;
         for (c.ple_layer_ids) |id| {
             if (c.layer_kinds[id - 1] != .linear_attention) return bad;
         }

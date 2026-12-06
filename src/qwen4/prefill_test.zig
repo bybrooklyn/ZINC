@@ -83,3 +83,20 @@ test "a BF16 KV cache stays close to an f32 one" {
     }
     try testing.expect(worst > 0 and worst < 2e-2);
 }
+
+test "decode with the thread pool matches decode without it" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const pool = try model_zig.Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    var a = try model_zig.State.init(gpa, &model);
+    defer a.deinit();
+    var b = try model_zig.State.init(gpa, &model);
+    defer b.deinit();
+    b.pool = pool;
+    for ([_]u32{ 11, 22, 33, 44, 55, 66, 77 }) |t| try expectClose((try model.step(&a, t, true)).?, (try model.step(&b, t, true)).?);
+}
