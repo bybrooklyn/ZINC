@@ -1,5 +1,6 @@
 const std = @import("std");
 const model_zig = @import("model.zig");
+const spec = @import("spec.zig");
 const sampler = @import("../tok/sampler.zig");
 const Snapshot = @import("snapshot.zig").Snapshot;
 
@@ -14,6 +15,9 @@ pub const Session = struct {
     output: ?model_zig.RestrictedOutput = null,
     max_context: usize = 32768,
     tokens_generated: u64 = 0,
+    /// Optional verifier. Tracing and calibration use ordinary decoding.
+    speculative: ?spec.Options = null,
+    spec_stats: spec.Stats = .{},
     prefix_reuses: u64 = 0,
     reused_tokens: usize = 0,
     /// The state at the end of the last prompt, and that prompt: the next request usually
@@ -82,6 +86,11 @@ pub const Session = struct {
         try self.snap_tokens.appendSlice(self.gpa, prompt);
 
         const budget = @min(max_tokens, self.max_context - prompt.len);
+        if (self.speculative) |options| {
+            if (self.st.trace == null and self.st.calib == null and budget > 1) {
+                return self.generateSpeculative(alloc, logits, budget, stop_id, params, options, ctx, on_token);
+            }
+        }
         var produced: usize = 0;
         while (produced < budget) {
             const index = try sampler.sample(alloc, logits, params, self.prng.random());
@@ -98,6 +107,126 @@ pub const Session = struct {
             try self.history.append(self.gpa, next);
         }
         return produced;
+    }
+
+    fn isStop(self: *const Session, token: u32, stop_id: ?u32) bool {
+        return token == self.model.cfg.eos_token_id or token == stop_id;
+    }
+
+    fn sampleVerified(self: *Session, alloc: std.mem.Allocator, full: []const f32, params: sampler.SampleParams, draft: ?u32) !u32 {
+        if (self.output) |o| {
+            for (o.ids, o.logits) |id, *logit| logit.* = full[id];
+            const index = if (draft) |id| std.sort.binarySearch(u32, o.ids, id, struct {
+                fn order(key: u32, value: u32) std.math.Order {
+                    return std.math.order(key, value);
+                }
+            }.order) else null;
+            const compact_draft: ?u32 = if (index) |j| @intCast(j) else null;
+            return o.ids[try sampler.verify(alloc, o.logits, params, compact_draft, self.prng.random())];
+        }
+        return sampler.verify(alloc, full, params, draft, self.prng.random());
+    }
+
+    fn generateSpeculative(
+        self: *Session,
+        alloc: std.mem.Allocator,
+        first_logits: []const f32,
+        budget: usize,
+        stop_id: ?u32,
+        params: sampler.SampleParams,
+        options: spec.Options,
+        ctx: anytype,
+        comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
+    ) !usize {
+        const index = try sampler.sample(alloc, first_logits, params, self.prng.random());
+        var last = if (self.output) |o| o.ids[index] else index;
+        if (self.isStop(last, stop_id)) return 0;
+        const cap = @min(options.max_draft, budget - 2);
+        const V = self.model.cfg.vocab_size;
+        const tokens = try alloc.alloc(u32, cap + 2);
+        defer alloc.free(tokens);
+        const logits = try alloc.alloc(f32, try std.math.mul(usize, cap + 1, V));
+        defer alloc.free(logits);
+        var snapshot: ?Snapshot = null;
+        defer if (snapshot) |*snap| snap.deinit();
+
+        try on_token(ctx, last);
+        self.tokens_generated += 1;
+        var produced: usize = 1;
+        while (produced < budget) {
+            const out = tokens[1..][0..@min(cap, budget - produced - 1)];
+            const history_len = self.history.items.len;
+            try self.history.ensureUnusedCapacity(self.gpa, out.len + 1);
+            self.history.appendAssumeCapacity(last);
+            const proposed = if (out.len > 0) options.drafter.propose(options.drafter.ctx, self.history.items, out) else 0;
+            self.history.shrinkRetainingCapacity(history_len);
+            if (proposed > out.len) return error.InvalidDraftCount;
+
+            // An invalid ID cannot go through the embedding. Verify its valid
+            // prefix and sample the next token from the corresponding row.
+            var k: usize = 0;
+            while (k < proposed and out[k] < V) : (k += 1) {}
+            tokens[0] = last;
+            const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, &snapshot);
+            self.history.appendSliceAssumeCapacity(tokens[0..round.consumed]);
+            self.spec_stats.rounds += 1;
+            self.spec_stats.drafted += proposed;
+            self.spec_stats.accepted += round.accepted;
+            for (tokens[1 .. round.consumed + 1]) |token| {
+                if (self.isStop(token, stop_id)) return produced;
+                try on_token(ctx, token);
+                produced += 1;
+                self.tokens_generated += 1;
+                self.spec_stats.tokens += 1;
+                last = token;
+            }
+        }
+        return produced;
+    }
+
+    const Round = struct { consumed: usize, accepted: usize };
+
+    fn verifyRound(
+        self: *Session,
+        alloc: std.mem.Allocator,
+        params: sampler.SampleParams,
+        stop_id: ?u32,
+        tokens: []u32,
+        k: usize,
+        logits: []f32,
+        snapshot: *?Snapshot,
+    ) !Round {
+        // Save one copy of the recurrent buffers per batch. On rejection,
+        // restore them and truncate the append-only caches, then run one
+        // headless replay. Per-position recurrent snapshots could skip replay.
+        if (k > 0) {
+            if (snapshot.* == null) snapshot.* = try Snapshot.init(self.gpa, &self.st);
+            snapshot.*.?.save(&self.st);
+        }
+        const V = self.model.cfg.vocab_size;
+        try self.model.decodeBatch(&self.st, tokens[0 .. k + 1], logits[0 .. (k + 1) * V]);
+
+        var accepted: usize = 0;
+        var position: usize = 0;
+        const next = while (true) : (position += 1) {
+            const draft = if (position < k) tokens[position + 1] else null;
+            const chosen = try self.sampleVerified(alloc, logits[position * V ..][0..V], params, draft);
+            if (chosen != draft) break chosen;
+            accepted += 1;
+            if (self.isStop(chosen, stop_id)) break chosen;
+        };
+
+        // Keep the last sample pending, as in generateStream. Replay the old
+        // pending token and the accepted non-stop prefix. The replacement or
+        // bonus token enters the model at the start of the next round.
+        const consumed = position + 1;
+        if (consumed < k + 1) {
+            snapshot.*.?.restore(&self.st);
+            try self.model.decodeBatch(&self.st, tokens[0..consumed], null);
+        }
+        if (self.output == null) @memcpy(self.st.logits, logits[position * V ..][0..V]);
+        tokens[consumed] = next;
+        return .{ .consumed = consumed, .accepted = accepted };
     }
 
     pub fn generate(self: *Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, params: sampler.SampleParams) ![]u32 {
@@ -242,4 +371,136 @@ test "restricted tiny model matches full logits and masked greedy generation" {
         _ = try model.step(&full, id, true);
     }
     try testing.expectEqualSlices(f32, full.logits, session.st.logits);
+}
+
+const TestDrafter = struct {
+    continuation: []const u32,
+    prompt: []const u32,
+    vocab: u32,
+    mode: enum { right, wrong, random, partial },
+    rng: std.Random.DefaultPrng = .init(9431),
+
+    fn propose(ctx: *anyopaque, history: []const u32, out: []u32) usize {
+        const self: *TestDrafter = @ptrCast(@alignCast(ctx));
+        const offset = history.len - self.prompt.len;
+        testing.expectEqualSlices(u32, self.prompt, history[0..self.prompt.len]) catch unreachable;
+        testing.expectEqualSlices(u32, self.continuation[0..offset], history[self.prompt.len..]) catch unreachable;
+        const n = @min(out.len, self.continuation.len - offset);
+        for (out[0..n], self.continuation[offset..][0..n], 0..) |*id, want, i| {
+            id.* = switch (self.mode) {
+                .right => want,
+                .wrong => (want + 1) % self.vocab,
+                .random => self.rng.random().uintLessThan(u32, self.vocab),
+                .partial => if (i < 2) want else (want + 1) % self.vocab,
+            };
+        }
+        return n;
+    }
+};
+
+test "speculative greedy matches plain output and next logits across drafter quality and stops" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    const continuation = try plain.generate(gpa, &prompt, 20, null, .{});
+    defer gpa.free(continuation);
+    try testing.expect(continuation.len >= 9);
+
+    for ([_]?u32{ null, continuation[3] }) |stop| {
+        const expected = try plain.generate(gpa, &prompt, 20, stop, .{});
+        defer gpa.free(expected);
+        try testing.expect(expected.len > 0);
+        const next_input = expected[expected.len - 1];
+        for ([_]@FieldType(TestDrafter, "mode"){ .right, .wrong, .random, .partial }) |mode| {
+            var session = try Session.init(gpa, &model, null);
+            defer session.deinit();
+            session.st.prefill_chunk = 5;
+            var draft: TestDrafter = .{ .continuation = continuation, .prompt = &prompt, .vocab = @intCast(model.cfg.vocab_size), .mode = mode };
+            session.speculative = .{ .drafter = .{ .ctx = &draft, .propose = TestDrafter.propose } };
+
+            const got = try session.generate(gpa, &prompt, 20, stop, .{});
+            defer gpa.free(got);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(got));
+            try testing.expectEqualSlices(u32, plain.history.items, session.history.items);
+            try testing.expectEqual(plain.st.pos, session.st.pos);
+            for (plain.st.layers, session.st.layers) |reference, verified| {
+                if (reference.attn) |cache| {
+                    const actual = verified.attn.?;
+                    try testing.expectEqual(cache.k.items.len, actual.k.items.len);
+                    try testing.expectEqual(cache.v.items.len, actual.v.items.len);
+                    try testing.expectEqual(cache.groups.items.len, actual.groups.items.len);
+                    try testing.expectEqual(cache.tail_n, actual.tail_n);
+                }
+            }
+
+            const stats = session.spec_stats;
+            try testing.expectEqual(expected.len - 1, stats.tokens);
+            try testing.expect(stats.rounds > 0);
+            try testing.expect(stats.drafted > 0);
+            switch (mode) {
+                .right => try testing.expect(stats.tokensPerRound() > 1),
+                .wrong => try testing.expectEqual(@as(u64, 0), stats.accepted),
+                .partial => try testing.expect(stats.accepted > 0 and stats.accepted < stats.drafted),
+                .random => {},
+            }
+
+            var snapshot = try Snapshot.init(gpa, &plain.st);
+            defer snapshot.deinit();
+            snapshot.save(&plain.st);
+            const want = (try model.step(&plain.st, next_input, true)).?;
+            const actual = (try model.step(&session.st, next_input, true)).?;
+            for (want, actual) |x, y| try testing.expectApproxEqAbs(x, y, 2e-4);
+            snapshot.restore(&plain.st);
+        }
+    }
+}
+
+test "point-mass verification samples the filtered distribution of a tiny model step" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try Session.init(gpa, &model, null);
+    defer session.deinit();
+
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    const first = sampler.argmax((try model.prefill(&session.st, &prompt, true, null)).?);
+    var snap = try Snapshot.init(gpa, &session.st);
+    defer snap.deinit();
+    snap.save(&session.st);
+    const logits = try gpa.dupe(f32, (try model.step(&session.st, first, true)).?);
+    defer gpa.free(logits);
+    const best = sampler.argmax(logits);
+    var second: u32 = if (best == 0) 1 else 0;
+    for (logits, 0..) |value, id| {
+        if (id != best and value > logits[second]) second = @intCast(id);
+    }
+
+    snap.restore(&session.st);
+    var batch_logits: [2 * 320]f32 = undefined;
+    try model.decodeBatch(&session.st, &.{ first, second }, &batch_logits);
+
+    const params: sampler.SampleParams = .{ .temperature = 1.3, .top_k = 6, .top_p = 0.85, .min_p = 0.04 };
+    var baseline: [320]usize = @splat(0);
+    var verified: [320]usize = @splat(0);
+    const trials = 20_000;
+    var rng = std.Random.DefaultPrng.init(147);
+    for (0..trials) |_| {
+        baseline[try sampler.sample(gpa, logits, params, rng.random())] += 1;
+        verified[try session.sampleVerified(gpa, batch_logits[0..320], params, second)] += 1;
+    }
+    try testing.expect(verified[second] > trials / 20 and verified[second] < trials / 2);
+    for (baseline, verified) |want, got| {
+        if (want == 0) try testing.expectEqual(want, got);
+        try testing.expect(@max(want, got) - @min(want, got) <= trials / 50);
+    }
 }

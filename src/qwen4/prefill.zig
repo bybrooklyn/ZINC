@@ -79,11 +79,10 @@ fn row(buf: []f32, t: usize, dim: usize) []f32 {
 }
 
 /// Feed `tokens` into st; afterwards st.x holds the last token's final mix, as after `step`.
-pub fn run(m: *const Model, st: *State, tokens: []const u32) !void {
+pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits: ?[]f32) !void {
     const c = &m.cfg;
     const H = c.hidden_size;
     const H4 = H * c.hc_count;
-    const per = @max(1, st.prefill_chunk);
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
     var ch = try Chunk.init(arena.allocator(), m, @min(tokens.len, per));
@@ -114,7 +113,14 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32) !void {
             inject(H, c.hc_count, &ch, n);
         }
         st.streams = row(ch.streams, n - 1, H4);
-        hyper.pre(c, st, &m.mixer, st.x[0..H], null);
+        if (logits) |all| {
+            pre(c, st, &m.mixer, &ch, n, false);
+            const V = c.vocab_size;
+            st.matmat(m.lm_head, n, ch.xs[0 .. n * H], all[done * V ..][0 .. n * V]);
+            @memcpy(st.x[0..H], row(ch.xs, n - 1, H));
+        } else {
+            hyper.pre(c, st, &m.mixer, st.x[0..H], null);
+        }
         @memcpy(own, st.streams);
         st.pos = p0 + n;
         done += n;

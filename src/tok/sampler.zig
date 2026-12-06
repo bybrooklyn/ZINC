@@ -23,15 +23,28 @@ pub fn argmax(logits: []const f32) u32 {
 pub fn sample(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, rnd: std.Random) !u32 {
     if (params.temperature <= 0.0) return argmax(logits);
 
+    var cands: std.ArrayList(Candidate) = .empty;
+    defer cands.deinit(alloc);
+    const mass = try weights(alloc, logits, params, &cands);
+    if (cands.items.len == 0) return argmax(logits);
+
+    var r = rnd.float(f32) * mass;
+    for (cands.items) |c| {
+        r -= c.p;
+        if (r <= 0.0) return c.id;
+    }
+    return cands.items[0].id;
+}
+
+const Candidate = struct { id: u32, p: f32 };
+
+/// Retain the same unnormalized weights and order used by sample.
+fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, cands: *std.ArrayList(Candidate)) !f32 {
     const inv_t = 1.0 / params.temperature;
     var max_v = logits[0];
     for (logits[1..]) |v| {
         if (v > max_v) max_v = v;
     }
-
-    const Cand = struct { id: u32, p: f32 };
-    var cands: std.ArrayList(Cand) = .empty;
-    defer cands.deinit(alloc);
 
     // min_p filter before sorting (fast O(V) pass)
     const min_logit = if (params.min_p > 0.0) max_v + @log(params.min_p) / inv_t else -std.math.inf(f32);
@@ -44,10 +57,10 @@ pub fn sample(alloc: std.mem.Allocator, logits: []const f32, params: SampleParam
             try cands.append(alloc, .{ .id = @intCast(i), .p = p });
         }
     }
-    if (cands.items.len == 0) return argmax(logits);
+    if (cands.items.len == 0) return 0;
 
-    std.mem.sort(Cand, cands.items, {}, struct {
-        fn gt(_: void, a: Cand, b: Cand) bool {
+    std.mem.sort(Candidate, cands.items, {}, struct {
+        fn gt(_: void, a: Candidate, b: Candidate) bool {
             return a.p > b.p;
         }
     }.gt);
@@ -66,12 +79,38 @@ pub fn sample(alloc: std.mem.Allocator, logits: []const f32, params: SampleParam
         if (cum >= thresh) break;
     }
 
-    var r = rnd.float(f32) * cum;
-    for (cands.items[0..keep]) |c| {
-        r -= c.p;
-        if (r <= 0.0) return c.id;
+    cands.shrinkRetainingCapacity(keep);
+    return cum;
+}
+
+/// Verify a point-mass proposal. Partition the target distribution into the
+/// proposed token and its complement, using a single uniform draw.
+pub fn verify(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, proposal: ?u32, rnd: std.Random) !u32 {
+    if (proposal == null or params.temperature <= 0.0) return sample(alloc, logits, params, rnd);
+
+    var cands: std.ArrayList(Candidate) = .empty;
+    defer cands.deinit(alloc);
+    _ = try weights(alloc, logits, params, &cands);
+    var proposed_mass: f64 = 0;
+    var residual_mass: f64 = 0;
+    var fallback = argmax(logits);
+    for (cands.items) |c| {
+        if (c.id == proposal.?) {
+            proposed_mass = c.p;
+        } else if (c.p > 0) {
+            residual_mass += c.p;
+            fallback = c.id;
+        }
     }
-    return cands.items[0].id;
+    var r = rnd.float(f64) * (proposed_mass + residual_mass);
+    if (r < proposed_mass or (proposed_mass > 0 and residual_mass == 0)) return proposal.?;
+    r -= proposed_mass;
+    for (cands.items) |c| {
+        if (c.id == proposal.?) continue;
+        r -= c.p;
+        if (r < 0) return c.id;
+    }
+    return fallback;
 }
 
 test "Sampler: greedy argmax and top-p/min-p sampling" {
