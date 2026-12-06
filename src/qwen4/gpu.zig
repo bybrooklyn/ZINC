@@ -26,6 +26,7 @@ pub const Gpu = struct {
     launches: u64 = 0,
     misses: u64 = 0, // matvecs on matrices not in VRAM
     busy_ns: u64 = 0, // wall time inside GPU calls, copies and waits included
+    trips: u64 = 0, // upload-launch-download-wait round trips
     failed: bool = false,
     kind: enum { auto, warp, block } = .auto, // tests force one kernel
 
@@ -124,6 +125,7 @@ pub const Gpu = struct {
     fn runMany(self: *Gpu, ws: []const hal.DevPtr, ms: []const Mat, n: usize, x: []const f32, ys: []const []f32) !void {
         const t0 = now();
         defer self.busy_ns += now() - t0;
+        self.trips += 1;
         var total: usize = 0;
         for (ms, ys) |m, y| {
             std.debug.assert(x.len == n * m.cols and y.len == n * m.rows);
