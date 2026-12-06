@@ -139,6 +139,36 @@ pub const Tokenizer = struct {
         }
     }
 
+    /// Build an ascending list of model rows for ASCII output.
+    pub fn asciiOutputIds(self: *const Tokenizer, alloc: std.mem.Allocator, vocab_size: usize, eos_id: u32) ![]u32 {
+        if (eos_id >= vocab_size) return error.TokenOutOfRange;
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(alloc);
+        var decoded: std.ArrayList(u8) = .empty;
+        defer decoded.deinit(alloc);
+        for (0..vocab_size) |i| {
+            const id: u32 = @intCast(i);
+            if (id == eos_id) {
+                // Generation consumes EOS without emitting its text.
+                try ids.append(alloc, id);
+                continue;
+            }
+            const raw = self.tokenBytes(id);
+            if (raw.len == 0) continue;
+            const added = self.special_to_id.contains(raw);
+            decoded.clearRetainingCapacity();
+            try self.appendDecodedToken(alloc, &decoded, id);
+            for (decoded.items) |byte| {
+                if (added and byte <= 0x7f) continue;
+                switch (byte) {
+                    0x20...0x7e, '\n', '\r', '\t' => {},
+                    else => break,
+                }
+            } else try ids.append(alloc, id);
+        }
+        return ids.toOwnedSlice(alloc);
+    }
+
     pub fn encode(self: *const Tokenizer, alloc: std.mem.Allocator, text: []const u8) ![]u32 {
         return self.encodeRaw(alloc, text, false);
     }
@@ -364,4 +394,21 @@ test "ASCII raw input keeps existing special tokens and cannot create new ones" 
     const ids = try tok.encodeAscii(alloc, "<é><ok><o🙂k>é");
     defer alloc.free(ids);
     try std.testing.expectEqualSlices(u32, &.{ 6, 5, 0, 1, 2, 3, 4 }, ids);
+}
+
+test "ASCII output uses decoded bytes and keeps ASCII control tokens and EOS" {
+    const alloc = std.testing.allocator;
+    const json =
+        \\{"added_tokens":[{"id":8,"content":"<|im_start|>"},{"id":9,"content":"<|im_end|>"},
+        \\ {"id":10,"content":"<think>"},{"id":11,"content":"</think>"},
+        \\ {"id":12,"content":"<tool_call>"},{"id":13,"content":"</tool_call>"},
+        \\ {"id":14,"content":"\u0001"},{"id":15,"content":"é"},{"id":18,"content":"<|endoftext|>"}],
+        \\ "model":{"vocab":{"":0,"\u0120hi":1,"\u010a\u010d\u0109":2,"\u0100":3,"é":4,
+        \\ "hello":5,"\u0120":6,"\u0121":7}}}
+    ;
+    var tok = try Tokenizer.loadHuggingFaceJson(alloc, json);
+    defer tok.deinit();
+    const allowed = try tok.asciiOutputIds(alloc, 18, 16);
+    defer alloc.free(allowed);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 5, 6, 8, 9, 10, 11, 12, 13, 14, 16 }, allowed);
 }

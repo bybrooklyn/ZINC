@@ -37,7 +37,8 @@ pub fn sample(alloc: std.mem.Allocator, logits: []const f32, params: SampleParam
     const min_logit = if (params.min_p > 0.0) max_v + @log(params.min_p) / inv_t else -std.math.inf(f32);
     var sum: f32 = 0.0;
     for (logits, 0..) |v, i| {
-        if (v >= min_logit) {
+        // Masked tokens do not count toward top_k, even with min_p off.
+        if (v != -std.math.inf(f32) and v >= min_logit) {
             const p = @exp((v - max_v) * inv_t);
             sum += p;
             try cands.append(alloc, .{ .id = @intCast(i), .p = p });
@@ -85,5 +86,29 @@ test "Sampler: greedy argmax and top-p/min-p sampling" {
     for (0..200) |_| {
         const k = try sample(std.testing.allocator, &logits, .{ .temperature = 5.0, .top_p = 1.0, .top_k = 2 }, prng.random());
         try std.testing.expect(k == 2 or k == 3);
+    }
+}
+
+test "compact sampling matches full masked sampling with the same seed" {
+    const ids = [_]u32{ 1, 3, 4, 7, 10 };
+    const compact = [_]f32{ 0.7, 1.5, 1.5, 0.6, -8 };
+    var masked: [13]f32 = @splat(-std.math.inf(f32));
+    for (ids, compact) |id, logit| masked[id] = logit;
+    for ([_]SampleParams{
+        .{},
+        .{ .temperature = 0.7, .top_p = 1 },
+        .{ .temperature = 0.7, .top_p = 0.8 },
+        .{ .temperature = 0.7, .top_p = 1, .min_p = 0.35 },
+        .{ .temperature = 2.0, .top_p = 1, .top_k = 2 },
+        .{ .temperature = 2.0, .top_p = 0.9, .top_k = 8 },
+        .{ .temperature = 1.5, .top_p = 0.85, .min_p = 0.3, .top_k = 3 },
+    }) |params| {
+        var compact_prng = std.Random.DefaultPrng.init(123);
+        var masked_prng = std.Random.DefaultPrng.init(123);
+        for (0..200) |_| {
+            const index = try sample(std.testing.allocator, &compact, params, compact_prng.random());
+            const expected = try sample(std.testing.allocator, &masked, params, masked_prng.random());
+            try std.testing.expectEqual(expected, ids[index]);
+        }
     }
 }

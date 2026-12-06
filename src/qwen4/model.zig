@@ -9,6 +9,16 @@ const attn = @import("attn.zig");
 const moe = @import("moe.zig");
 const state = @import("state.zig");
 
+/// Generation scratch with token IDs in ascending order for sampling ties.
+pub const RestrictedOutput = struct {
+    ids: []const u32,
+    logits: []f32,
+
+    pub fn init(alloc: std.mem.Allocator, ids: []const u32) !RestrictedOutput {
+        return .{ .ids = ids, .logits = try alloc.alloc(f32, ids.len) };
+    }
+};
+
 pub const Config = config.Config;
 pub const Error = config.Error;
 pub const LayerKind = config.LayerKind;
@@ -246,6 +256,10 @@ pub const Model = struct {
     }
 
     pub fn step(self: *const Model, st: *State, token: u32, want_logits: bool) !?[]const f32 {
+        return self.stepWithOutput(st, token, want_logits, null);
+    }
+
+    pub fn stepWithOutput(self: *const Model, st: *State, token: u32, want_logits: bool, output: ?RestrictedOutput) !?[]const f32 {
         const c = &self.cfg;
         const H = c.hidden_size;
         if (token >= c.vocab_size) return Error.TokenOutOfRange;
@@ -276,6 +290,17 @@ pub const Model = struct {
         hyper.pre(c, st, &self.mixer, st.x[0..H], null);
         st.pos += 1;
         if (!want_logits) return null;
+        if (output) |o| {
+            const x = st.x[0..H];
+            if (st.gpu != null) {
+                // The GPU projects all rows. Keep only the allowed logits for sampling.
+                st.matvec(self.lm_head, x, st.logits);
+                for (o.ids, o.logits) |id, *logit| logit.* = st.logits[id];
+            } else if (st.pool) |pool| {
+                pool.matvecGather(self.lm_head, x, o.ids, o.logits);
+            } else mat.matvecGather(self.lm_head, x, o.ids, o.logits);
+            return o.logits;
+        }
         st.matvec(self.lm_head, st.x[0..H], st.logits);
         return st.logits;
     }

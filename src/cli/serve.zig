@@ -36,7 +36,7 @@ fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SamplePar
     return p;
 }
 
-/// `q4z serve --model <hf snapshot dir> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only]`
+/// `q4z serve --model <hf snapshot dir> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output]`
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
@@ -48,9 +48,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var ascii_only = saved.ascii_only;
     var experts: ?[]const u8 = null;
     var gpu_spec: gpu_opt.Spec = if (saved.cpu_only) .{ .mode = .off } else .{ .ordinal = saved.gpu_ordinal };
+    var ascii_output = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
+        if (std.mem.eql(u8, a, "--ascii-output")) {
+            ascii_output = true;
+            continue;
+        }
         if (std.mem.eql(u8, a, "--ascii-only")) {
             ascii_only = true;
             continue;
@@ -65,7 +70,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else return usage;
     }
     const model_dir = dir orelse {
-        try err.print("usage: q4z serve --model <dir with config.json, *.safetensors, tokenizer.json> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--gpu auto|off|N] [--experts FILE]\n", .{});
+        try err.print("usage: q4z serve --model <dir with config.json, *.safetensors, tokenizer.json> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--gpu auto|off|N] [--experts FILE]\n", .{});
         try err.flush();
         return usage;
     };
@@ -101,6 +106,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer session.deinit();
     session.max_context = ctx;
     session.st.gpu = gpu;
+    if (ascii_output) {
+        const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
+        session.output = try qwen4.RestrictedOutput.init(arena, allowed);
+        try out.print("ascii-output: {d} of {d} tokens\n", .{ allowed.len, model.cfg.vocab_size });
+        try out.flush();
+    }
 
     try out.print("q4z serve: {d} layers from {s}, {d} threads, context {d}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, if (ascii_only) ", ASCII-only input" else "" });
     try http.serve(arena, .{
