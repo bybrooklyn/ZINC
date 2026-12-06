@@ -23,7 +23,7 @@ Checked means there is a test or a measurement behind it.
 
 ## Branches
 
-`main` has run its tests, except the `q4z pull` rewrite, which was only compiled. The old `untested` branch is merged. PR #6 (`gui-pr`) adds a desktop GUI and stops generation when a client disconnects.
+`main` has run its tests, except the `q4z pull` rewrite, which was only compiled. The old `untested` branch is merged. `gui/` is a desktop GUI that talks to `q4z serve` (`cd gui && zig build run`, from PR #6); it has not been run against the real model.
 
 ## Install
 
