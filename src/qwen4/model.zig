@@ -109,6 +109,7 @@ pub const Model = struct {
         var ld: L = .{ .ckpt = ckpt, .a = a, .buf = &nb, .prefix = lm };
 
         const embed = try ld.mat("embed_tokens.weight", &.{ c.vocab_size, H });
+        embed.randomAccess();
         const mixer = try ld.hyper("hyper_connection_mixer.", &c, false);
         const lm_head = try ckpt.mat("lm_head.weight", &.{ c.vocab_size, H });
 
@@ -194,6 +195,7 @@ pub const Model = struct {
                     diag.set("checkpoint has no n-gram embedding shards for layer {d}", .{li});
                     return checkpoint.Error.MissingTensor;
                 }
+                for (shards.items) |sh| sh.randomAccess();
                 const total_rows = rows_per_shard * shards.items.len;
                 if (offs[n_heads - 1] + sizes[n_heads - 1] > total_rows) return checkpoint.Error.ShapeMismatch;
 

@@ -32,6 +32,16 @@ pub const Mat = struct {
         std.posix.madvise(@ptrFromInt(start), len, std.posix.MADV.WILLNEED) catch {};
     }
 
+    /// Rows are read one at a time from scattered places (lookup tables): turn readahead
+    /// off, or every 256-byte row pulls in a large block and pushes useful pages out.
+    pub fn randomAccess(self: Mat) void {
+        if (@import("builtin").os.tag != .linux or self.data.len == 0) return;
+        const page = std.heap.pageSize();
+        const start = @intFromPtr(self.data.ptr) & ~(page - 1);
+        const len = @intFromPtr(self.data.ptr) + self.data.len - start;
+        std.posix.madvise(@ptrFromInt(start), len, std.posix.MADV.RANDOM) catch {};
+    }
+
     /// Drop this matrix's pages from the process (it lives in VRAM now). mmap'd files only.
     pub fn dontNeed(self: Mat) void {
         if (@import("builtin").os.tag != .linux or self.data.len == 0) return;
