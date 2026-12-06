@@ -137,7 +137,12 @@ pub fn runAgent(
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const pre: []const []const u8 = if (agent == .codex) try codexArgs(io, arena.allocator(), port) else &.{};
+    // Claude Code: no MCP servers (their tool schemas would swamp a local model's context)
+    const pre: []const []const u8 = switch (agent) {
+        .codex => try codexArgs(io, arena.allocator(), port),
+        .claude => &.{"--strict-mcp-config"},
+        else => &.{},
+    };
     try passthru.insertSlice(alloc, 0, pre);
 
     if (dry_run) {

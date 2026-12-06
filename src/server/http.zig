@@ -479,10 +479,22 @@ fn generateBuffered(fd: ?std.c.fd_t, lm: *qwen4.Session, alloc: std.mem.Allocato
 const Response = struct { status: []const u8, content_type: []const u8, body: []u8 };
 
 fn chatApi(req: []const u8) ?chat.Api {
-    if (std.mem.startsWith(u8, req, "POST /v1/chat/completions ")) return .openai;
-    if (std.mem.startsWith(u8, req, "POST /v1/messages ")) return .anthropic;
-    if (std.mem.startsWith(u8, req, "POST /v1/responses ")) return .responses;
+    const routes = [_]struct { []const u8, chat.Api }{
+        .{ "POST /v1/chat/completions", .openai },
+        .{ "POST /v1/messages", .anthropic },
+        .{ "POST /v1/responses", .responses },
+    };
+    for (routes) |r| {
+        // a query string may follow (Claude Code sends /v1/messages?beta=true)
+        if (std.mem.startsWith(u8, req, r[0]) and req.len > r[0].len and (req[r[0].len] == ' ' or req[r[0].len] == '?')) return r[1];
+    }
     return null;
+}
+
+test "routes accept a query string" {
+    try std.testing.expectEqual(chat.Api.anthropic, chatApi("POST /v1/messages?beta=true HTTP/1.1").?);
+    try std.testing.expectEqual(chat.Api.openai, chatApi("POST /v1/chat/completions HTTP/1.1").?);
+    try std.testing.expectEqual(@as(?chat.Api, null), chatApi("POST /v1/messagesx HTTP/1.1"));
 }
 
 const ChatFailure = struct {
