@@ -4,6 +4,7 @@ const mat = @import("mat.zig");
 const Mat = mat.Mat;
 const QMat = @import("qmat.zig").QMat;
 const matmat = @import("matmat.zig");
+const Gpu = @import("gpu.zig").Gpu;
 const matvec = mat.matvec;
 const State = @import("state.zig").State;
 const math = @import("math.zig");
@@ -71,6 +72,8 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
     @memset(out, 0.0);
     const gu = st.moe_gu[0 .. 2 * I];
     const y = st.moe_y[0..H];
+    const t0 = Gpu.now();
+    defer st.expert_ns += Gpu.now() - t0;
     for (sel, wts) |e, wt| {
         if (q) st.qmatvec(m.q_gate_up.?.rowsView(e * 2 * I, 2 * I), x, gu) else st.matvec(m.gate_up.rowsView(e * 2 * I, 2 * I), x, gu);
         for (gu[0..I], gu[I..]) |*g, u| g.* = silu(g.*) * u;

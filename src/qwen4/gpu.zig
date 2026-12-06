@@ -152,7 +152,7 @@ pub const Gpu = struct {
         self.launches += 1;
     }
 
-    fn now() u64 {
+    pub fn now() u64 {
         if (@import("builtin").os.tag != .linux) return 0;
         var ts: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);

@@ -117,6 +117,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var logits = (try model.prefill(&st, ids, true, output)).?;
     const prefill_s = seconds(io, t);
     const gpu_prefill: u64 = if (st.gpu) |g| g.busy_ns else 0;
+    const exp_prefill = st.expert_ns;
 
     t = std.Io.Timestamp.now(io, .awake);
     var produced: usize = 0;
@@ -139,6 +140,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (st.gpu) |g| try out.print("time in GPU calls: prefill {d:.1}s, generation {d:.1}s ({d} calls)\n", .{
         @as(f64, @floatFromInt(gpu_prefill)) / 1e9, @as(f64, @floatFromInt(g.busy_ns - gpu_prefill)) / 1e9, g.launches,
     });
+    try out.print("time in routed experts during generation: {d:.1}s\n", .{@as(f64, @floatFromInt(st.expert_ns - exp_prefill)) / 1e9});
     try out.flush();
     return 0;
 }
