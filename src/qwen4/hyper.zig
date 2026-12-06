@@ -19,21 +19,35 @@ pub const Hyper = struct {
 pub fn pre(c: *const Config, st: *State, h: *const Hyper, mixed: []f32, inj: ?[]f32) void {
     const H = c.hidden_size;
     const hc = c.hc_count;
-    const inv_hc = 1.0 / @as(f32, @floatFromInt(hc));
-
     groupRms(st.streams, h.norm1p, H, c.rms_norm_eps, st.hc_normed);
     st.matvec(h.down, st.hc_normed, st.hc_rank);
-    for (st.hc_rank) |*r| r.* = silu(r.* * inv_hc);
+    rankAct(hc, st.hc_rank);
     st.matvec(h.up, st.hc_rank, st.hc_gate);
-    for (mixed, 0..) |*m, j| {
-        var sum: f32 = 0.0;
-        for (0..hc) |s| sum += sigmoid(st.hc_gate[s * H + j]) * st.hc_normed[s * H + j];
-        m.* = sum * inv_hc;
-    }
+    mix(H, hc, st.hc_normed, st.hc_gate, mixed);
     if (inj) |out| {
         st.matvec(h.inject.?, st.hc_normed, out);
-        for (out) |*w| w.* = 2.0 * sigmoid(w.* * inv_hc);
+        injectAct(hc, out);
     }
+}
+
+pub fn rankAct(hc: usize, rank: []f32) void {
+    const inv_hc = 1.0 / @as(f32, @floatFromInt(hc));
+    for (rank) |*r| r.* = silu(r.* * inv_hc);
+}
+
+/// mixed = mean over streams of sigmoid(gate) * normed.
+pub fn mix(H: usize, hc: usize, normed: []const f32, gate: []const f32, mixed: []f32) void {
+    const inv_hc = 1.0 / @as(f32, @floatFromInt(hc));
+    for (mixed, 0..) |*m, j| {
+        var sum: f32 = 0.0;
+        for (0..hc) |s| sum += sigmoid(gate[s * H + j]) * normed[s * H + j];
+        m.* = sum * inv_hc;
+    }
+}
+
+pub fn injectAct(hc: usize, w: []f32) void {
+    const inv_hc = 1.0 / @as(f32, @floatFromInt(hc));
+    for (w) |*v| v.* = 2.0 * sigmoid(v.* * inv_hc);
 }
 
 pub fn inject(streams: []f32, y: []const f32, inj: []const f32) void {

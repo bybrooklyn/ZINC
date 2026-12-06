@@ -105,10 +105,18 @@ pub const Batch = struct {
     gu: []f32, // [n][2I]
     act: []f32, // [n][I]
     ys: []f32, // [n][H]
+    logits: []f32, // [n][E]
+    sg: []f32, // [n][S]
+    su: []f32, // [n][S]
+    scale: []f32, // [n]
 
     pub fn init(a: std.mem.Allocator, c: *const Config, n: usize) !Batch {
         const k = c.top_k;
         return .{
+            .logits = try a.alloc(f32, n * c.num_experts),
+            .sg = try a.alloc(f32, n * c.shared_inter),
+            .su = try a.alloc(f32, n * c.shared_inter),
+            .scale = try a.alloc(f32, n),
             .sel = try a.alloc(u32, n * k),
             .wts = try a.alloc(f32, n * k),
             .order = try a.alloc(u32, n * k),
@@ -128,11 +136,8 @@ pub fn batch(c: *const Config, st: *State, m: *const Moe, b: *const Batch, n: us
     const E = c.num_experts;
     const I = c.moe_inter;
     const k = c.top_k;
-    const logits = st.moe_logits[0..E];
-    for (0..n) |t| {
-        st.matvec(m.router, x[t * H ..][0..H], logits);
-        route(c, logits, b.sel[t * k ..][0..k], b.wts[t * k ..][0..k]);
-    }
+    st.matmat(m.router, n, x[0 .. n * H], b.logits[0 .. n * E]);
+    for (0..n) |t| route(c, b.logits[t * E ..][0..E], b.sel[t * k ..][0..k], b.wts[t * k ..][0..k]);
 
     // group the n*k (token, expert) slots by expert
     @memset(b.start, 0);
@@ -173,5 +178,11 @@ pub fn batch(c: *const Config, st: *State, m: *const Moe, b: *const Batch, n: us
         for (slots, 0..) |slot, j| axpy(b.wts[slot], b.ys[j * H ..][0..H], out[(slot / k) * H ..][0..H]);
     }
 
-    for (0..n) |t| shared(c, st, m, x[t * H ..][0..H], st.moe_y[0..H], out[t * H ..][0..H]);
+    const S = c.shared_inter;
+    st.matmat(m.sh_gate, n, x[0 .. n * H], b.sg[0 .. n * S]);
+    st.matmat(m.sh_up, n, x[0 .. n * H], b.su[0 .. n * S]);
+    for (b.sg[0 .. n * S], b.su[0 .. n * S]) |*g, u| g.* = silu(g.*) * u;
+    st.matmat(m.sh_down, n, b.sg[0 .. n * S], b.ys[0 .. n * H]);
+    st.matmat(m.sh_scale, n, x[0 .. n * H], b.scale[0..n]);
+    for (0..n) |t| axpy(sigmoid(b.scale[t]), b.ys[t * H ..][0..H], out[t * H ..][0..H]);
 }

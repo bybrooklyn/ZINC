@@ -311,8 +311,7 @@ pub const Model = struct {
         return st.logits;
     }
 
-    /// Feed `tokens` as `step` would, but layer by layer over chunks, so each routed
-    /// expert is read once per chunk instead of once per token.
+    /// Feed `tokens` as `step` would, but a chunk at a time, layer by layer (prefill.zig).
     pub fn prefill(self: *const Model, st: *State, tokens: []const u32, want_logits: bool, output: ?RestrictedOutput) !?[]const f32 {
         if (tokens.len == 0) return null;
         if (st.trace != null or tokens.len == 1) {
@@ -320,56 +319,8 @@ pub const Model = struct {
             for (tokens, 0..) |t, i| out = try self.stepWithOutput(st, t, want_logits and i + 1 == tokens.len, output);
             return out;
         }
-        const c = &self.cfg;
-        const H = c.hidden_size;
-        const H4 = H * c.hc_count;
-        for (tokens) |t| if (t >= c.vocab_size) return Error.TokenOutOfRange;
-        const step_n = @max(1, st.prefill_chunk);
-        const n_max = @min(tokens.len, step_n);
-
-        var arena = std.heap.ArenaAllocator.init(st.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const streams = try a.alloc(f32, n_max * H4);
-        const xs = try a.alloc(f32, n_max * H);
-        const ys = try a.alloc(f32, n_max * H);
-        const injs = try a.alloc(f32, n_max * c.hc_count);
-        const mb = try moe.Batch.init(a, c, n_max);
-
-        const own = st.streams;
-        defer st.streams = own;
-        var done: usize = 0;
-        while (done < tokens.len) {
-            const chunk = tokens[done..@min(tokens.len, done + step_n)];
-            const n = chunk.len;
-            const p0 = st.pos;
-            for (chunk, 0..) |tok, t| {
-                self.embed.row(tok, st.x[0..H]);
-                for (0..c.hc_count) |s| @memcpy(streams[t * H4 + s * H ..][0..H], st.x[0..H]);
-            }
-            for (self.layers, st.layers, 0..) |*layer, *ls, li| {
-                for (chunk, 0..) |tok, t| {
-                    st.streams = streams[t * H4 ..][0..H4];
-                    st.pos = p0 + t;
-                    st.rope(st.pos, st.cos, st.sin);
-                    if (layer.ple) |*p| ple.step(c, st, p, &ls.ple.?, tok);
-                    hyper.pre(c, st, &layer.attn_hc, st.x[0..H], st.inj);
-                    switch (layer.kind) {
-                        .linear_attention => gdn.step(c, st, &layer.gdn.?, &ls.gdn.?, st.x[0..H], st.y[0..H]),
-                        .indexed_attention => try attn.step(c, st, &layer.attn.?, &ls.attn.?, li, st.x[0..H], st.y[0..H]),
-                    }
-                    hyper.inject(st.streams, st.y[0..H], st.inj);
-                    hyper.pre(c, st, &layer.mlp_hc, xs[t * H ..][0..H], injs[t * c.hc_count ..][0..c.hc_count]);
-                }
-                moe.batch(c, st, &layer.moe, &mb, n, xs[0 .. n * H], ys[0 .. n * H]);
-                for (0..n) |t| hyper.inject(streams[t * H4 ..][0..H4], ys[t * H ..][0..H], injs[t * c.hc_count ..][0..c.hc_count]);
-            }
-            st.streams = streams[(n - 1) * H4 ..][0..H4];
-            hyper.pre(c, st, &self.mixer, st.x[0..H], null);
-            @memcpy(own, st.streams);
-            st.pos = p0 + n;
-            done += n;
-        }
+        for (tokens) |t| if (t >= self.cfg.vocab_size) return Error.TokenOutOfRange;
+        try @import("prefill.zig").run(self, st, tokens);
         if (!want_logits) return null;
         return self.head(st, output);
     }

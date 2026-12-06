@@ -10,13 +10,15 @@ fn expectClose(a: []const f32, b: []const f32) !void {
     try testing.expect(worst < 2e-3);
 }
 
-fn check(gpa: std.mem.Allocator, model: *const model_zig.Model, pool: ?*model_zig.Pool, tokens: []const u32, chunk: usize) !void {
+fn check(gpa: std.mem.Allocator, model: *const model_zig.Model, pool: ?*model_zig.Pool, gpu: ?*model_zig.Gpu, tokens: []const u32, chunk: usize) !void {
     var ref = try model_zig.State.init(gpa, model);
     defer ref.deinit();
     var got = try model_zig.State.init(gpa, model);
     defer got.deinit();
     ref.pool = pool;
     got.pool = pool;
+    ref.gpu = gpu;
+    got.gpu = gpu;
     got.prefill_chunk = chunk;
     const n = tokens.len - 1;
     var want: []const f32 = undefined;
@@ -46,7 +48,15 @@ test "prefill matches step-by-step, across chunk sizes, with and without threads
     const pool = try model_zig.Pool.create(gpa, testing.io, 4);
     defer pool.destroy();
     for ([_]usize{ 512, 3, 1 }) |chunk| {
-        try check(gpa, &model, null, tokens, chunk);
-        try check(gpa, &model, pool, tokens, chunk);
+        try check(gpa, &model, null, null, tokens, chunk);
+        try check(gpa, &model, pool, null, tokens, chunk);
     }
+
+    // batched GPU kernels inside real layers (skipped without a GPU)
+    const gpu = model_zig.Gpu.init(gpa, 0) catch return;
+    defer gpu.deinit();
+    _ = try model_zig.offload.upload(gpu, &model, .{ .experts = true, .reserve = 0 });
+    for ([_]usize{ 512, 3 }) |chunk| try check(gpa, &model, pool, gpu, tokens, chunk);
+    try testing.expectEqual(@as(u64, 0), gpu.misses);
+    try testing.expect(!gpu.failed);
 }

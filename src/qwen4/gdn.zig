@@ -28,18 +28,31 @@ pub const GdnState = struct {
 };
 
 pub fn step(c: *const Config, st: *State, g: *const Gdn, gs: *GdnState, x: []const f32, out: []f32) void {
+    const nv = c.num_v_heads;
+    const value_dim = nv * c.v_head_dim;
+    const conv_dim = 2 * c.num_k_heads * c.k_head_dim + value_dim;
+    const raw = st.gdn_raw[0..conv_dim];
+    const z = st.gdn_z[0..value_dim];
+    const a = st.gdn_a[0..nv];
+    const b = st.gdn_b[0..nv];
+    st.matvec(g.qkv, x, raw);
+    st.matvec(g.z, x, z);
+    st.matvec(g.a, x, a);
+    st.matvec(g.b, x, b);
+    core(c, g, gs, raw, z, a, b, st.gdn_qkv[0..conv_dim], st.gdn_delta[0..c.v_head_dim], st.gdn_o[0..value_dim]);
+    st.matvec(g.out, st.gdn_o[0..value_dim], out);
+}
+
+/// One token's conv and recurrence from its projections (raw = qkv x, z, a, b); writes the
+/// gated, normed head outputs to o. qkv and delta are scratch.
+pub fn core(c: *const Config, g: *const Gdn, gs: *GdnState, raw: []const f32, z: []const f32, a: []const f32, b: []const f32, qkv: []f32, delta: []f32, o_all: []f32) void {
     const nk = c.num_k_heads;
     const dk = c.k_head_dim;
     const nv = c.num_v_heads;
     const dv = c.v_head_dim;
     const key_dim = nk * dk;
-    const value_dim = nv * dv;
-    const conv_dim = 2 * key_dim + value_dim;
+    const conv_dim = raw.len;
     const K = c.conv_kernel;
-
-    const raw = st.gdn_raw[0..conv_dim];
-    const qkv = st.gdn_qkv[0..conv_dim];
-    st.matvec(g.qkv, x, raw);
 
     for (0..conv_dim) |ch| {
         var acc = g.conv[ch * K + K - 1] * raw[ch];
@@ -54,12 +67,6 @@ pub fn step(c: *const Config, st: *State, g: *const Gdn, gs: *GdnState, x: []con
     const q = qkv[0..key_dim];
     const k = qkv[key_dim .. 2 * key_dim];
     const v = qkv[2 * key_dim ..];
-    const z = st.gdn_z[0..value_dim];
-    const a = st.gdn_a[0..nv];
-    const b = st.gdn_b[0..nv];
-    st.matvec(g.z, x, z);
-    st.matvec(g.a, x, a);
-    st.matvec(g.b, x, b);
 
     const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
     for (0..nk) |kh| {
@@ -68,8 +75,6 @@ pub fn step(c: *const Config, st: *State, g: *const Gdn, gs: *GdnState, x: []con
     }
 
     const rep = nv / nk;
-    const o_all = st.gdn_o[0..value_dim];
-    const delta = st.gdn_delta[0..dv];
     for (0..nv) |h| {
         const kk = k[(h / rep) * dk ..][0..dk];
         const qq = q[(h / rep) * dk ..][0..dk];
@@ -109,5 +114,4 @@ pub fn step(c: *const Config, st: *State, g: *const Gdn, gs: *GdnState, x: []con
             oo.* = w * (oo.* * inv) * gate;
         }
     }
-    st.matvec(g.out, o_all, out);
 }

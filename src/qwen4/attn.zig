@@ -33,6 +33,23 @@ pub const AttnState = struct {
 };
 
 pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, x: []const f32, out: []f32) !void {
+    const q_dim = c.num_heads * c.head_dim;
+    const kv_dim = c.num_kv_heads * c.head_dim;
+    const qg = st.attn_qg[0 .. 2 * q_dim];
+    const kk = st.attn_k[0..kv_dim];
+    const vv = st.attn_v[0..kv_dim];
+    const iq = st.idx_qk[0 .. (c.idx_heads + 1) * c.idx_head_dim];
+    st.matvec(a.q, x, qg);
+    st.matvec(a.k, x, kk);
+    st.matvec(a.v, x, vv);
+    st.matvec(a.idx, x, iq);
+    try core(c, st, a, as, li, qg, kk, vv, iq, st.attn_out[0..q_dim]);
+    st.matvec(a.o, st.attn_out[0..q_dim], out);
+}
+
+/// One token's attention at st.pos from its projections (qg = q x, kk, vv, iq = idx x;
+/// kk and iq are normed and rotated in place). Writes the gated head outputs to attn_out.
+pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, qg: []const f32, kk: []f32, vv: []const f32, iq: []f32, attn_out: []f32) !void {
     const nh = c.num_heads;
     const nkv = c.num_kv_heads;
     const hd = c.head_dim;
@@ -42,10 +59,8 @@ pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
     const eps = c.rms_norm_eps;
     const alloc = st.allocator;
 
-    const qg = st.attn_qg[0 .. 2 * q_dim];
     const q = st.attn_q[0..q_dim];
     const gate = st.attn_gate[0..q_dim];
-    st.matvec(a.q, x, qg);
     for (0..nh) |h| {
         const qh = q[h * hd ..][0..hd];
         @memcpy(qh, qg[h * 2 * hd ..][0..hd]);
@@ -54,10 +69,6 @@ pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
         rotate(qh[0..rot], st.cos, st.sin);
     }
 
-    const kk = st.attn_k[0..kv_dim];
-    const vv = st.attn_v[0..kv_dim];
-    st.matvec(a.k, x, kk);
-    st.matvec(a.v, x, vv);
     for (0..nkv) |h| {
         const kh = kk[h * hd ..][0..hd];
         rmsNorm(kh, a.k_norm1p, eps);
@@ -69,8 +80,6 @@ pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
     const D = c.idx_head_dim;
     const ih = c.idx_heads;
     const gsz = c.idx_group;
-    const iq = st.idx_qk[0 .. (ih + 1) * D];
-    st.matvec(a.idx, x, iq);
     for (0..ih) |h| {
         const qh = iq[h * D ..][0..D];
         rmsNorm(qh, a.idx_q1p, eps);
@@ -120,7 +129,6 @@ pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
     const w = st.attn_w[0..n_vis];
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const rep = nh / nkv;
-    const attn_out = st.attn_out[0..q_dim];
     const K = as.k.items;
     const V = as.v.items;
     for (0..nh) |h| {
@@ -164,5 +172,4 @@ pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
         }
     }
     for (attn_out, gate) |*o, g| o.* *= sigmoid(g);
-    st.matvec(a.o, attn_out, out);
 }

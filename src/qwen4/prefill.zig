@@ -1,0 +1,183 @@
+//! Prompt prefill: a chunk of tokens goes through the model one layer at a time. Every
+//! projection multiplies all the chunk's tokens at once, so each weight is read once per
+//! chunk (batched on the GPU when resident). Only the small sequential parts run token by
+//! token: the GDN recurrence, attention over the cache and the PLE conv ring.
+const std = @import("std");
+const Model = @import("model.zig").Model;
+const State = @import("state.zig").State;
+const hyper = @import("hyper.zig");
+const gdn = @import("gdn.zig");
+const attn = @import("attn.zig");
+const ple = @import("ple.zig");
+const moe = @import("moe.zig");
+const groupRms = @import("math.zig").groupRms;
+const Config = @import("config.zig").Config;
+
+/// Per-chunk activations, [n][dim] each.
+const Chunk = struct {
+    streams: []f32,
+    normed: []f32,
+    rank: []f32,
+    gate: []f32,
+    xs: []f32,
+    ys: []f32,
+    injs: []f32,
+    raw: []f32,
+    z: []f32,
+    ga: []f32,
+    gb: []f32,
+    o: []f32,
+    qg: []f32,
+    kk: []f32,
+    vv: []f32,
+    iq: []f32,
+    emb: []f32,
+    pkey: []f32,
+    pval: []f32,
+    mb: moe.Batch,
+
+    fn init(a: std.mem.Allocator, m: *const Model, n: usize) !Chunk {
+        const c = &m.cfg;
+        const H = c.hidden_size;
+        const H4 = H * c.hc_count;
+        const vd = c.num_v_heads * c.v_head_dim;
+        const q_dim = c.num_heads * c.head_dim;
+        const kv_dim = c.num_kv_heads * c.head_dim;
+        const f = struct {
+            fn f(al: std.mem.Allocator, k: usize) ![]f32 {
+                return al.alloc(f32, @max(1, k));
+            }
+        }.f;
+        return .{
+            .streams = try f(a, n * H4),
+            .normed = try f(a, n * H4),
+            .rank = try f(a, n * c.hc_lowrank),
+            .gate = try f(a, n * H4),
+            .xs = try f(a, n * H),
+            .ys = try f(a, n * H),
+            .injs = try f(a, n * c.hc_count),
+            .raw = try f(a, n * (2 * c.num_k_heads * c.k_head_dim + vd)),
+            .z = try f(a, n * vd),
+            .ga = try f(a, n * c.num_v_heads),
+            .gb = try f(a, n * c.num_v_heads),
+            .o = try f(a, n * @max(vd, q_dim)),
+            .qg = try f(a, n * 2 * q_dim),
+            .kk = try f(a, n * kv_dim),
+            .vv = try f(a, n * kv_dim),
+            .iq = try f(a, n * (c.idx_heads + 1) * c.idx_head_dim),
+            .emb = try f(a, n * c.ple_embed_dim),
+            .pkey = try f(a, n * H4),
+            .pval = try f(a, n * H),
+            .mb = try moe.Batch.init(a, c, n),
+        };
+    }
+};
+
+fn row(buf: []f32, t: usize, dim: usize) []f32 {
+    return buf[t * dim ..][0..dim];
+}
+
+/// Feed `tokens` into st; afterwards st.x holds the last token's final mix, as after `step`.
+pub fn run(m: *const Model, st: *State, tokens: []const u32) !void {
+    const c = &m.cfg;
+    const H = c.hidden_size;
+    const H4 = H * c.hc_count;
+    const per = @max(1, st.prefill_chunk);
+    var arena = std.heap.ArenaAllocator.init(st.allocator);
+    defer arena.deinit();
+    var ch = try Chunk.init(arena.allocator(), m, @min(tokens.len, per));
+
+    const own = st.streams;
+    defer st.streams = own;
+    var done: usize = 0;
+    while (done < tokens.len) {
+        const chunk = tokens[done..@min(tokens.len, done + per)];
+        const n = chunk.len;
+        const p0 = st.pos;
+        for (chunk, 0..) |tok, t| {
+            m.embed.row(tok, st.x[0..H]);
+            for (0..c.hc_count) |s| @memcpy(row(ch.streams, t, H4)[s * H ..][0..H], st.x[0..H]);
+        }
+        for (m.layers, st.layers, 0..) |*layer, *ls, li| {
+            if (layer.ple) |*p| plePart(c, st, p, &ls.ple.?, &ch, chunk);
+            pre(c, st, &layer.attn_hc, &ch, n, true);
+            switch (layer.kind) {
+                .linear_attention => gdnPart(c, st, &layer.gdn.?, &ls.gdn.?, &ch, n),
+                .indexed_attention => try attnPart(c, st, &layer.attn.?, &ls.attn.?, li, &ch, n, p0),
+            }
+            inject(H, c.hc_count, &ch, n);
+            pre(c, st, &layer.mlp_hc, &ch, n, true);
+            moe.batch(c, st, &layer.moe, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
+            inject(H, c.hc_count, &ch, n);
+        }
+        st.streams = row(ch.streams, n - 1, H4);
+        hyper.pre(c, st, &m.mixer, st.x[0..H], null);
+        @memcpy(own, st.streams);
+        st.pos = p0 + n;
+        done += n;
+    }
+}
+
+/// hyper.pre for every token: xs gets the mixed input, injs the inject weights.
+fn pre(cfg: *const Config, st: *State, h: *const hyper.Hyper, ch: *Chunk, n: usize, with_inject: bool) void {
+    const H = cfg.hidden_size;
+    const hc = cfg.hc_count;
+    const H4 = H * hc;
+    const R = cfg.hc_lowrank;
+    for (0..n) |t| groupRms(row(ch.streams, t, H4), h.norm1p, H, cfg.rms_norm_eps, row(ch.normed, t, H4));
+    st.matmat(h.down, n, ch.normed[0 .. n * H4], ch.rank[0 .. n * R]);
+    hyper.rankAct(hc, ch.rank[0 .. n * R]);
+    st.matmat(h.up, n, ch.rank[0 .. n * R], ch.gate[0 .. n * H4]);
+    for (0..n) |t| hyper.mix(H, hc, row(ch.normed, t, H4), row(ch.gate, t, H4), row(ch.xs, t, H));
+    if (with_inject) {
+        st.matmat(h.inject.?, n, ch.normed[0 .. n * H4], ch.injs[0 .. n * hc]);
+        hyper.injectAct(hc, ch.injs[0 .. n * hc]);
+    }
+}
+
+fn inject(H: usize, hc: usize, ch: *Chunk, n: usize) void {
+    for (0..n) |t| hyper.inject(row(ch.streams, t, H * hc), row(ch.ys, t, H), row(ch.injs, t, hc));
+}
+
+fn plePart(cfg: *const Config, st: *State, p: *const ple.Ple, ps: *ple.PleState, ch: *Chunk, chunk: []const u32) void {
+    const H = cfg.hidden_size;
+    const H4 = H * cfg.hc_count;
+    const E = cfg.ple_embed_dim;
+    const n = chunk.len;
+    for (chunk, 0..) |tok, t| ple.gather(cfg, st, p, ps, tok, row(ch.emb, t, E));
+    st.matmat(p.key, n, ch.emb[0 .. n * E], ch.pkey[0 .. n * H4]);
+    st.matmat(p.value, n, ch.emb[0 .. n * E], ch.pval[0 .. n * H]);
+    for (0..n) |t| ple.core(cfg, p, ps, row(ch.streams, t, H4), row(ch.pkey, t, H4), row(ch.pval, t, H), st.ple_b);
+}
+
+fn gdnPart(cfg: *const Config, st: *State, g: *const gdn.Gdn, gs: *gdn.GdnState, ch: *Chunk, n: usize) void {
+    const H = cfg.hidden_size;
+    const nv = cfg.num_v_heads;
+    const vd = nv * cfg.v_head_dim;
+    const cd = 2 * cfg.num_k_heads * cfg.k_head_dim + vd;
+    const xs = ch.xs[0 .. n * H];
+    st.matmat(g.qkv, n, xs, ch.raw[0 .. n * cd]);
+    st.matmat(g.z, n, xs, ch.z[0 .. n * vd]);
+    st.matmat(g.a, n, xs, ch.ga[0 .. n * nv]);
+    st.matmat(g.b, n, xs, ch.gb[0 .. n * nv]);
+    for (0..n) |t| gdn.core(cfg, g, gs, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], st.gdn_delta[0..cfg.v_head_dim], row(ch.o, t, vd));
+    st.matmat(g.out, n, ch.o[0 .. n * vd], ch.ys[0 .. n * H]);
+}
+
+fn attnPart(cfg: *const Config, st: *State, a: *const attn.Attn, as: *attn.AttnState, li: usize, ch: *Chunk, n: usize, p0: usize) !void {
+    const H = cfg.hidden_size;
+    const q_dim = cfg.num_heads * cfg.head_dim;
+    const kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    const id = (cfg.idx_heads + 1) * cfg.idx_head_dim;
+    const xs = ch.xs[0 .. n * H];
+    st.matmat(a.q, n, xs, ch.qg[0 .. n * 2 * q_dim]);
+    st.matmat(a.k, n, xs, ch.kk[0 .. n * kv_dim]);
+    st.matmat(a.v, n, xs, ch.vv[0 .. n * kv_dim]);
+    st.matmat(a.idx, n, xs, ch.iq[0 .. n * id]);
+    for (0..n) |t| {
+        st.pos = p0 + t;
+        st.rope(st.pos, st.cos, st.sin);
+        try attn.core(cfg, st, a, as, li, row(ch.qg, t, 2 * q_dim), row(ch.kk, t, kv_dim), row(ch.vv, t, kv_dim), row(ch.iq, t, id), row(ch.o, t, q_dim));
+    }
+    st.matmat(a.o, n, ch.o[0 .. n * q_dim], ch.ys[0 .. n * H]);
+}
