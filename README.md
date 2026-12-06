@@ -10,18 +10,19 @@ Checked means there is a test or a measurement behind it.
 |---|---|
 | Forward pass (`src/qwen4`) | Checked against a NumPy port of the reference `transformers` code on a tiny model, per layer and per token. Generates sensible text from the real checkpoint. The port itself has not been run against real `transformers` yet (`tools/golden/check_against_transformers.py` does that). |
 | Chat format (`src/tok/chat.zig`) | 12 request shapes render byte-identical to the base model's template, and the token ids for the vendor's example match on the real tokenizer. User and tool text cannot become control tokens. |
-| `q4z serve` (OpenAI/Anthropic API) | Runs the checked engine. On the real checkpoint a non-streaming chat completion returned the right answer with the reasoning split out. Streaming, the Anthropic route and tool calls have only run on the tiny model. Tool-call arguments are typed by the request's JSON schemas (tested on hand-written cases). |
+| `q4z serve` (OpenAI, Anthropic and Responses APIs) | Runs the checked engine. `/v1/chat/completions`, `/v1/messages` and `/v1/responses` (what Codex speaks), streaming or not; tool-call arguments are typed by the request's schemas. Each prompt's end state is snapshotted, so an agent's next turn only prefills what is new. On the real checkpoint a non-streaming chat completion returned the right answer with the reasoning split out; the streaming routes and tool calls have run on the tiny model and against captured Codex requests, not yet with the real model in a full agent session. |
 | `q4z gen` | Works, raw (`--prompt`) or chat (`--user`). |
-| Speed | 30 GB RAM, 8 cores, original BF16 weights: about 0.5 tok/s from a cold page cache, about 1.1 tok/s once the experts in use are cached. Each token reads ~2 GB of expert weights and the 112 GB checkpoint does not fit in RAM, so this is disk-bound. Too slow for the agent launchers. |
-| Long prompts | Sparse attention (past 2,048 tokens) is checked on the tiny model only; it has not been run on the real weights. |
+| Speed | RTX 3070 Ti (8 GB), 8 cores, 30 GB RAM, 3-bit experts in RAM, 1,275-token prompt: prefill 31 tok/s, generation 11 tok/s. Prefill runs chunks of up to 512 tokens layer by layer, so each weight is read once per chunk (`gen` prints where the time goes). With the original BF16 experts generation is disk-bound: 3.6 tok/s with the GPU, 2.0 without. |
+| Long prompts | Sparse attention (past 2,048 tokens) is checked on the tiny model only. The KV cache is BF16: 20 KiB a token for the real model, so 100K tokens is about 2 GB. |
 | Tokenizer | Pre-splits text like `tokenizer.json`'s regex (23 cases checked against Python `re` running that pattern), then BPE per piece. Not yet compared with the `tokenizers` library on the real vocabulary. |
 | Web UI, ASCII-only input | `GET /` serves a chat page; `--ascii-only` (or the wizard) reduces client text to ASCII (#5). Unit-tested; neither has been used against the real model. |
-| Quantized experts (#4: `q4z quant`, `--experts`) | Weight-only ternary/2/3/4-bit experts in a file beside the checkpoint (2/3/4-bit: 8.4/12.2/15.9 GiB instead of 60 GiB), f32 activations, fitted scales; `gate_up` and `down` can differ. `q4z kld` measures KL, top-token agreement and perplexity against the original weights. Kernel, quantizer and file are tested; on the tiny model (random weights) the whole path runs. One thread, real expert shapes, data in RAM: 85–134 µs per `gate_up` against 670 µs for BF16. Not yet made or measured for the real checkpoint, so no quality figure yet. |
+| Quantized experts (#4: `q4z quant`, `q4z calib`) | Weight-only 2/3/4-bit experts in a file beside the checkpoint (8.4/12.2/15.9 GiB instead of 60 GiB), fitted scales, optionally weighted by calibrated input importance (`q4z calib`, `quant --imatrix`). `serve` and `gen` load `~/.q4z/models/experts.q4x` when it exists (`--experts none` for BF16). Real model against the original weights, 511 positions of `docs/04`: calibrated 3-bit mean KL 0.110 nats (p99 0.67), same top token 84.5%, perplexity 6.25 vs 6.34; uncalibrated 3-bit 0.132; 2-bit 0.39 and 2/3-bit 0.31 are too lossy. |
 | Bitplane kernels (`BP2`/`BP3`/`Q4`) | Tests compare them bit-for-bit with C oracles. How close the oracles are to full-precision output has not been measured. Not used by the engine yet. |
 | `q4z pull --run` | Downloads the checkpoint into `~/.q4z/models/raw` (resumable, deletes nothing). Rewritten and compiled, not yet exercised. |
 | `q4z pack` / `.qpk` | Left over from the old pipeline: the engine cannot load a `.qpk`, quantization quality was never measured, and the n-gram table is mis-packed. |
-| GPU (`--gpu auto\|off\|N`) | CUDA, compute 7.5+. The weights every token reads (4.3 GiB) go to VRAM and their matvecs run there; experts and the n-gram table stay on the CPU. The kernel matches the CPU for every encoding, and the tiny model with every matrix on the GPU matches the reference (RTX 3070 Ti). `auto` is the default. `gen` and `kld` have run with `--gpu 0` on the tiny model; `serve`'s GPU wiring is only compiled. Nothing has run on the real checkpoint, so there is no speed figure yet. |
-| MTP, 4-bit KV | Not working. The checkpoint has no MTP weights (the base `Qwen/Qwen4-35B-A3B` does). |
+| GPU (`--gpu auto\|off\|N`) | CUDA, compute 7.5+. The weights every token reads (4.3 GiB) go to VRAM; matvecs and prefill's batched multiplies run there; experts and the n-gram table stay on the CPU. Kernels match the CPU for every encoding and the tiny model on the GPU matches the reference. On the real checkpoint it gives identical output to the CPU path at about 1.8x the speed. `auto` is the default. |
+| MTP, 4-bit KV | Not working. The checkpoint has no MTP weights (the base `Qwen/Qwen4-35B-A3B` does). The KV cache is BF16, not 4-bit. |
+| Agent launchers (`q4z claude`, `codex`, `pi`) | Start the agent against the local server. `q4z codex` sets q4z up as a Responses provider and turns off MCP servers, apps, memories, plugins, browser/image tools and web search (first request 806 KB -> 38 KB); `q4z claude` skips MCP servers (62 KB). Requests captured from Codex 0.174 and Claude Code parse and render; a full agent session against the real model has not been run yet. |
 
 ## Branches
 
@@ -47,10 +48,11 @@ Quantized experts (one-time conversion, then load the file each run):
 
 ```sh
 ./zig-out/bin/q4z quant --model model --measure 10                       # compare formats on one layer
-./zig-out/bin/q4z quant --model model --out experts.q4x --gate-up 3 --down 3
+./zig-out/bin/q4z calib --model model --text other.txt --out imatrix.cal  # not the KL text
+./zig-out/bin/q4z quant --model model --out ~/.q4z/models/experts.q4x --gate-up 3 --down 3 --imatrix imatrix.cal
 ./zig-out/bin/q4z kld --model model --text some.txt --save ref.logits      # original weights, once
-./zig-out/bin/q4z kld --model model --experts experts.q4x --ref ref.logits
-./zig-out/bin/q4z serve --model model --experts experts.q4x
+./zig-out/bin/q4z kld --model model --experts ~/.q4z/models/experts.q4x --ref ref.logits
+./zig-out/bin/q4z serve --model model                                     # picks up experts.q4x
 ```
 
 ## Tests
