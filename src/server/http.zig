@@ -27,16 +27,23 @@ pub const ServerConfig = struct {
 
 var model_lock: std.Io.Mutex = .init;
 
-/// Streams send an SSE comment between prefill chunks: agents drop a stream that stays
-/// silent for minutes, and a write that fails means the client left (stop working on it).
+/// Streams send a keep-alive between prefill chunks: agents drop a stream that sends no
+/// event for minutes (comments do not count for all of them), and a write that fails means
+/// the client left, so the work stops.
+const KeepAlive = struct { fd: std.c.fd_t, api: chat.Api };
+
 fn keepAlive(ctx: *anyopaque) anyerror!void {
-    const fd: *const std.c.fd_t = @ptrCast(@alignCast(ctx));
-    try checkConnection(fd.*);
-    try writeAll(fd.*, ": keep-alive\n\n");
+    const k: *const KeepAlive = @ptrCast(@alignCast(ctx));
+    try checkConnection(k.fd);
+    try writeAll(k.fd, switch (k.api) {
+        .anthropic => "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+        .responses => "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_q4z\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"" ++ model_id ++ "\",\"output\":[]}}\n\n",
+        .openai => ": keep-alive\n\n",
+    });
 }
 
-fn setHook(lm: *qwen4.Session, fd: *const std.c.fd_t) void {
-    lm.st.chunk_hook = .{ .ctx = @ptrCast(@constCast(fd)), .f = keepAlive };
+fn setHook(lm: *qwen4.Session, k: *const KeepAlive) void {
+    lm.st.chunk_hook = .{ .ctx = @ptrCast(@constCast(k)), .f = keepAlive };
 }
 
 pub const ParsedToolCall = tool_call.Parsed;
@@ -595,7 +602,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         return .{
             .status = "200 OK",
             .content_type = "application/json",
-            .body = try alloc.dupe(u8, "{\"object\":\"list\",\"data\":[{\"id\":\"" ++ model_id ++ "\",\"object\":\"model\",\"owned_by\":\"q4z\"}]}"),
+            .body = try alloc.dupe(u8, "{\"object\":\"list\",\"data\":[{\"id\":\"" ++ model_id ++ "\",\"object\":\"model\",\"owned_by\":\"q4z\"}],\"models\":[]}"),
         };
     }
     if (chatApi(req_line)) |api| {
@@ -663,7 +670,8 @@ fn toolsValue(arena: std.mem.Allocator, api: chat.Api, root: ?std.json.ObjectMap
 
 fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams, namespaces: []const []const u8) !void {
     try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-    setHook(lm, &fd);
+    const ka: KeepAlive = .{ .fd = fd, .api = .responses };
+    setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
     const Sink = struct {
         fd: std.c.fd_t,
@@ -701,7 +709,8 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
 
 fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
     try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-    setHook(lm, &fd);
+    const ka: KeepAlive = .{ .fd = fd, .api = .openai };
+    setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
     const prompt_ids = prompt.ids;
     const stop_id = tok.special_to_id.get("<|im_end|>");
@@ -767,7 +776,8 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
 
 fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
     try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-    setHook(lm, &fd);
+    const ka: KeepAlive = .{ .fd = fd, .api = .anthropic };
+    setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
     try writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
 
