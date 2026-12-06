@@ -146,8 +146,8 @@ pub fn formatOpenAiResponse(alloc: std.mem.Allocator, raw_model_output: []const 
             if (idx > 0) try out.append(alloc, ',');
             const tc = try parseToolCallAlloc(alloc, raw_tc);
             defer tc.deinit(alloc);
-            var id_buf: [24]u8 = undefined;
-            const call_id = std.fmt.bufPrint(&id_buf, "call_q4z_{d}", .{idx}) catch "call_q4z";
+            var id_buf: [48]u8 = undefined;
+            const call_id = std.fmt.bufPrint(&id_buf, "call_q4z_{x}_{d}", .{ responses.newId(), idx }) catch "call_q4z";
             try out.appendSlice(alloc, "{\"id\":\"");
             try out.appendSlice(alloc, call_id);
             try out.appendSlice(alloc, "\",\"type\":\"function\",\"function\":{\"name\":\"");
@@ -220,8 +220,8 @@ pub fn formatAnthropicResponse(alloc: std.mem.Allocator, raw_model_output: []con
         first = false;
         const tc = try parseToolCallAlloc(alloc, raw_tc);
         defer tc.deinit(alloc);
-        var id_buf: [24]u8 = undefined;
-        const call_id = std.fmt.bufPrint(&id_buf, "toolu_q4z_{d}", .{idx}) catch "toolu_q4z";
+        var id_buf: [48]u8 = undefined;
+        const call_id = std.fmt.bufPrint(&id_buf, "toolu_q4z_{x}_{d}", .{ responses.newId(), idx }) catch "toolu_q4z";
         try out.appendSlice(alloc, "{\"type\":\"tool_use\",\"id\":\"");
         try out.appendSlice(alloc, call_id);
         try out.appendSlice(alloc, "\",\"name\":\"");
@@ -698,8 +698,8 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
                 .tool_call => {
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
                     defer tc.deinit(self.alloc);
-                    var hbuf: [128]u8 = undefined;
-                    const head = std.fmt.bufPrint(&hbuf, "data: {{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_q4z_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ self.tool_idx, self.tool_idx }) catch return;
+                    var hbuf: [256]u8 = undefined;
+                    const head = std.fmt.bufPrint(&hbuf, "data: {{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_q4z_{x}_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ self.tool_idx, responses.newId(), self.tool_idx }) catch return;
                     self.tool_idx += 1;
                     try buf.appendSlice(self.alloc, head);
                     try appendJsonEscaped(self.alloc, &buf, tc.name);
@@ -745,48 +745,49 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
         tok: *const bpe.Tokenizer,
         dec: stream_decoder.StreamDecoder,
         block_idx: usize = 0,
+        open: enum { none, thinking, text } = .none,
         saw_tool: bool = false,
+
+        /// End the open thinking or text block, if any.
+        fn close(self: *@This()) !void {
+            if (self.open == .none) return;
+            var b: [96]u8 = undefined;
+            try writeAll(self.fd, std.fmt.bufPrint(&b, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{self.block_idx}) catch unreachable);
+            self.block_idx += 1;
+            self.open = .none;
+        }
+
         fn onEvent(self: *@This(), ev: stream_decoder.Event) !void {
             var buf: std.ArrayList(u8) = .empty;
             defer buf.deinit(self.alloc);
-            var ib: [16]u8 = undefined;
-            const is = std.fmt.bufPrint(&ib, "{d}", .{self.block_idx}) catch "0";
             switch (ev.kind) {
-                .thinking => {
-                    try buf.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
-                    try buf.appendSlice(self.alloc, is);
-                    try buf.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
-                    try buf.appendSlice(self.alloc, is);
-                    try buf.appendSlice(self.alloc, ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"");
+                .thinking, .text => {
+                    const want: @TypeOf(self.open) = if (ev.kind == .thinking) .thinking else .text;
+                    if (want == .text and self.open != .text and std.mem.trim(u8, ev.data, " \t\r\n").len == 0) return;
+                    if (self.open != want) {
+                        try self.close();
+                        try buf.print(self.alloc, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":", .{self.block_idx});
+                        try buf.appendSlice(self.alloc, if (want == .thinking) "{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" else "{\"type\":\"text\",\"text\":\"\"}}\n\n");
+                        self.open = want;
+                    }
+                    try buf.print(self.alloc, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":", .{self.block_idx});
+                    try buf.appendSlice(self.alloc, if (want == .thinking) "{\"type\":\"thinking_delta\",\"thinking\":\"" else "{\"type\":\"text_delta\",\"text\":\"");
                     try appendJsonEscaped(self.alloc, &buf, ev.data);
-                    try buf.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
-                    try buf.appendSlice(self.alloc, is);
-                    try buf.appendSlice(self.alloc, "}\n\n");
+                    try buf.appendSlice(self.alloc, "\"}}\n\n");
                     try writeAll(self.fd, buf.items);
-                    self.block_idx += 1;
-                },
-                .text => {
-                    try buf.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
-                    try buf.appendSlice(self.alloc, is);
-                    try buf.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
-                    try buf.appendSlice(self.alloc, is);
-                    try buf.appendSlice(self.alloc, ",\"delta\":{\"type\":\"text_delta\",\"text\":\"");
-                    try appendJsonEscaped(self.alloc, &buf, ev.data);
-                    try buf.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
-                    try buf.appendSlice(self.alloc, is);
-                    try buf.appendSlice(self.alloc, "}\n\n");
-                    try writeAll(self.fd, buf.items);
-                    self.block_idx += 1;
                 },
                 .tool_call => {
+                    try self.close();
                     self.saw_tool = true;
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
                     defer tc.deinit(self.alloc);
                     const safe_args = if (isValidJsonObject(self.alloc, tc.arguments)) tc.arguments else "{}";
+                    var ib: [16]u8 = undefined;
+                    const is = std.fmt.bufPrint(&ib, "{d}", .{self.block_idx}) catch "0";
                     try buf.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
                     try buf.appendSlice(self.alloc, is);
                     try buf.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_q4z_");
-                    try buf.appendSlice(self.alloc, is);
+                    try buf.print(self.alloc, "{x}_{s}", .{ responses.newId(), is });
                     try buf.appendSlice(self.alloc, "\",\"name\":\"");
                     try appendJsonEscaped(self.alloc, &buf, tc.name);
                     try buf.appendSlice(self.alloc, "\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
@@ -816,6 +817,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
     defer ctx.dec.deinit();
     const produced = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveAnt.onToken);
     try ctx.dec.flush(&ctx, LiveAnt.onEvent);
+    try ctx.close();
 
     const stop_reason = if (ctx.saw_tool) "tool_use" else "end_turn";
     var end_buf: [256]u8 = undefined;
