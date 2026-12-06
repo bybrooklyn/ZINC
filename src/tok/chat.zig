@@ -4,6 +4,7 @@
 const std = @import("std");
 const pyjson = @import("pyjson.zig");
 const msgs_zig = @import("chat_msgs.zig");
+const resp = @import("chat_resp.zig");
 const ascii = @import("ascii.zig");
 const Value = std.json.Value;
 const Msg = msgs_zig.Msg;
@@ -139,6 +140,13 @@ fn assistant(b: *Builder, m: Msg) !void {
     try b.sp("\n");
 }
 
+/// The request's tools; Responses tools come flattened into the chat-completions shape.
+pub fn requestTools(arena: std.mem.Allocator, api: Api, root: std.json.ObjectMap) ![]const Value {
+    if (api == .responses) return resp.tools(arena, root);
+    const tv = root.get("tools") orelse return &.{};
+    return if (tv == .array) tv.array.items else &.{};
+}
+
 /// Build the prompt for one request, ending ready for the model to answer.
 /// Everything is allocated from `arena`.
 pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Options) !Prompt {
@@ -153,6 +161,7 @@ pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Option
     const effort = switch (api) {
         .openai => try msgs_zig.fromOpenAi(arena, root, &msgs),
         .anthropic => try msgs_zig.fromAnthropic(arena, root, &msgs),
+        .responses => try resp.fromResponses(arena, root, &msgs),
     };
     try msgs_zig.reorderToolResults(arena, msgs.items);
 
@@ -164,11 +173,10 @@ pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Option
         .low => "Reasoning effort is set to low.",
         .off => "Reasoning effort is set to off.",
     });
-    if (root.get("tools")) |tv| {
-        if (tv == .array and tv.array.items.len > 0) {
-            try b.sp("\n\n");
-            try toolsBlock(&b, api, tv.array.items);
-        }
+    const tools = try requestTools(arena, api, root);
+    if (tools.len > 0) {
+        try b.sp("\n\n");
+        try toolsBlock(&b, if (api == .responses) .openai else api, tools);
     }
     try b.sp("<|im_end|>\n");
 

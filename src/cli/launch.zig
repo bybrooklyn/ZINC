@@ -62,6 +62,45 @@ pub fn printStatus(port: u16, out: *std.Io.Writer) !void {
     try out.flush();
 }
 
+/// Codex settings for q4z: our server as a Responses provider, and everything that adds
+/// tools or prompt text a local model cannot afford off (MCP servers, apps, memories, ...).
+/// MCP server names come from ~/.codex/config.toml (or $CODEX_HOME).
+fn codexArgs(io: std.Io, a: std.mem.Allocator, port: u16) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.appendSlice(a, &.{ "-m", http.model_id, "-c", "model_provider=q4z", "-c", "model_providers.q4z.name=q4z" });
+    try list.appendSlice(a, &.{ "-c", try std.fmt.allocPrint(a, "model_providers.q4z.base_url=http://127.0.0.1:{d}/v1", .{port}) });
+    try list.appendSlice(a, &.{ "-c", "model_providers.q4z.wire_api=responses", "-c", "web_search=disabled", "-c", "agents.enabled=false" });
+    for ([_][]const u8{ "apps", "memories", "goals", "plugins", "image_generation", "browser_use", "computer_use", "in_app_browser" }) |f| {
+        try list.appendSlice(a, &.{ "--disable", f });
+    }
+    const home = if (std.c.getenv("CODEX_HOME")) |h| try a.dupe(u8, std.mem.span(h)) else try std.fmt.allocPrint(a, "{s}/.codex", .{std.mem.span(std.c.getenv("HOME") orelse "/tmp")});
+    const cfg_path = try std.fmt.allocPrint(a, "{s}/config.toml", .{home});
+    const cfg = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(4 << 20)) catch return list.items;
+    for (try mcpServers(a, cfg)) |name| {
+        try list.appendSlice(a, &.{ "-c", try std.fmt.allocPrint(a, "mcp_servers.{s}.enabled=false", .{name}) });
+    }
+    return list.items;
+}
+
+/// Names of the `[mcp_servers.NAME]` tables in a Codex config.
+fn mcpServers(a: std.mem.Allocator, toml: []const u8) ![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, toml, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        const prefix = "[mcp_servers.";
+        if (!std.mem.startsWith(u8, line, prefix)) continue;
+        const rest = line[prefix.len..];
+        const end = std.mem.indexOfAny(u8, rest, ".]") orelse continue;
+        const name = rest[0..end];
+        if (name.len == 0) continue;
+        for (names.items) |n| {
+            if (std.mem.eql(u8, n, name)) break;
+        } else try names.append(a, name);
+    }
+    return names.items;
+}
+
 /// Set the exact OpenAI/Anthropic localhost env vars and execvp the real coding agent,
 /// forwarding any extra CLI arguments. Pass `--dry-run` to print without exec'ing.
 pub fn runAgent(
@@ -94,11 +133,17 @@ pub fn runAgent(
     if (!http.isServerAlive(port)) {
         try out.print("q4z: server is not running on 127.0.0.1:{d}. Start it first:\n  q4z serve --model <checkpoint dir>\n", .{port});
         try out.flush();
-        if (dry_run) return 0;
     }
 
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const pre: []const []const u8 = if (agent == .codex) try codexArgs(io, arena.allocator(), port) else &.{};
+    try passthru.insertSlice(alloc, 0, pre);
+
     if (dry_run) {
-        try out.print("q4z: {s} {s}\n", .{ sp.env_hint, sp.binary });
+        try out.print("q4z: {s} {s}", .{ sp.env_hint, sp.binary });
+        for (passthru.items) |a| try out.print(" {s}", .{a});
+        try out.writeAll("\n");
         try out.flush();
         return 0;
     }
@@ -139,4 +184,9 @@ test "LaunchSpec returns exact OpenAI/Anthropic endpoints per agent" {
     try std.testing.expect(std.mem.indexOf(u8, specFor(.codex).env_hint, "OPENAI_BASE_URL") != null);
     try std.testing.expect(std.mem.indexOf(u8, specFor(.pi).env_hint, "OPENAI_BASE_URL") != null);
     try std.testing.expect(std.mem.indexOf(u8, specFor(.hermes).env_hint, "OPENAI_BASE_URL") != null);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const names = try mcpServers(arena.allocator(), "[mcp_servers.rea]\nurl = 1\n[mcp_servers.blender]\n[mcp_servers.blender.env]\nX = 1\n[other]\n");
+    try std.testing.expectEqual(@as(usize, 2), names.len);
+    try std.testing.expectEqualStrings("blender", names[1]);
 }

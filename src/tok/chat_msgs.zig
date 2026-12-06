@@ -4,7 +4,7 @@ const pyjson = @import("pyjson.zig");
 const Value = std.json.Value;
 const Obj = std.json.ObjectMap;
 
-pub const Api = enum { openai, anthropic };
+pub const Api = enum { openai, anthropic, responses };
 pub const Effort = enum { xhigh, high, low, off };
 pub const Role = enum { system, user, assistant, tool };
 

@@ -2,6 +2,8 @@ const std = @import("std");
 const stream_decoder = @import("../tok/stream_decoder.zig");
 const chat = @import("../tok/chat.zig");
 const tool_call = @import("tool_call.zig");
+const responses = @import("responses.zig");
+const chat_resp = @import("../tok/chat_resp.zig");
 const bpe = @import("../tok/bpe.zig");
 const qwen4 = @import("../qwen4/model.zig");
 
@@ -406,7 +408,7 @@ fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize
     defer parsed.deinit();
     if (parsed.value != .object) return out;
     const obj = parsed.value.object;
-    if (obj.get("max_tokens") orelse obj.get("max_completion_tokens")) |mt| {
+    if (obj.get("max_tokens") orelse obj.get("max_completion_tokens") orelse obj.get("max_output_tokens")) |mt| {
         if (mt == .integer and mt.integer > 0) {
             out.max_tokens = @min(@as(usize, @intCast(mt.integer)), 16384);
         }
@@ -479,6 +481,7 @@ const Response = struct { status: []const u8, content_type: []const u8, body: []
 fn chatApi(req: []const u8) ?chat.Api {
     if (std.mem.startsWith(u8, req, "POST /v1/chat/completions ")) return .openai;
     if (std.mem.startsWith(u8, req, "POST /v1/messages ")) return .anthropic;
+    if (std.mem.startsWith(u8, req, "POST /v1/responses ")) return .responses;
     return null;
 }
 
@@ -488,7 +491,7 @@ const ChatFailure = struct {
 
     fn init(api: chat.Api, comptime status: []const u8, comptime openai_type: []const u8, comptime anthropic_type: []const u8, comptime message: []const u8) ChatFailure {
         return .{ .status = status, .body = switch (api) {
-            .openai => "{\"error\":{\"type\":\"" ++ openai_type ++ "\",\"message\":\"" ++ message ++ "\"}}",
+            .openai, .responses => "{\"error\":{\"type\":\"" ++ openai_type ++ "\",\"message\":\"" ++ message ++ "\"}}",
             .anthropic => "{\"type\":\"error\",\"error\":{\"type\":\"" ++ anthropic_type ++ "\",\"message\":\"" ++ message ++ "\"}}",
         } };
     }
@@ -504,7 +507,11 @@ const ChatFailure = struct {
 };
 
 fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming: bool) void {
-    std.debug.print("{s}: {s}\n", .{ if (api == .openai) "/v1/chat/completions" else "/v1/messages", @errorName(err) });
+    std.debug.print("{s}: {s}\n", .{ switch (api) {
+        .openai => "/v1/chat/completions",
+        .anthropic => "/v1/messages",
+        .responses => "/v1/responses",
+    }, @errorName(err) });
     if (err == error.ClientDisconnected or err == error.SocketWriteFailed) return;
 
     const failure = ChatFailure.fromError(api, err);
@@ -512,7 +519,12 @@ fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming: bo
         sendHttp(fd, failure.status, "application/json", failure.body);
         return;
     }
-    var buf: [256]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    if (api == .responses) {
+        const ev = std.fmt.bufPrint(&buf, "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\",\"error\":{s}}}}}\n\n", .{failure.body}) catch unreachable;
+        writeAll(fd, ev) catch {};
+        return;
+    }
     const event = std.fmt.bufPrint(&buf, "{s}data: {s}\n\n{s}", .{
         if (api == .anthropic) "event: error\n" else "",
         failure.body,
@@ -558,6 +570,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         };
     }
     if (chatApi(req_line)) |api| {
+        const api_now = api;
         const lm = cfg.loaded_model orelse return .{
             .status = "503 Service Unavailable",
             .content_type = "application/json",
@@ -569,15 +582,20 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
         var req_json = std.json.parseFromSlice(std.json.Value, alloc, req_body, .{}) catch null;
         defer if (req_json) |*j| j.deinit();
-        request_tools = if (req_json) |j| (if (j.value == .object) j.value.object.get("tools") else null) else null;
+        var tools_arena = std.heap.ArenaAllocator.init(alloc);
+        defer tools_arena.deinit();
+        const req_root: ?std.json.ObjectMap = if (req_json) |j| (if (j.value == .object) j.value.object else null) else null;
+        request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
 
+        var usage: responses.Usage = .{};
         const raw_out = if (cfg.tokenizer) |tok| blk: {
             const prompt = try promptIds(alloc, tok, api, req_body, cfg.chat);
             defer alloc.free(prompt.ids);
             const stop_id = tok.special_to_id.get("<|im_end|>");
             const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample);
             defer alloc.free(gen_ids);
+            usage = .{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = gen_ids.len };
             const text = try tok.decode(alloc, gen_ids);
             defer alloc.free(text);
             // the prompt already opened the think block, so the reply starts inside it
@@ -589,6 +607,10 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         };
         defer alloc.free(raw_out);
 
+        if (api == .responses) {
+            const ns = chat_resp.namespaces(tools_arena.allocator(), req_root orelse .empty) catch &.{};
+            return .{ .status = "200 OK", .content_type = "application/json", .body = try responses.format(alloc, raw_out, false, request_tools, ns, usage) };
+        }
         if (api == .openai) {
             if (wantsStream(req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSse(alloc, raw_out) };
             return .{ .status = "200 OK", .content_type = "application/json", .body = try formatOpenAiResponse(alloc, raw_out) };
@@ -601,6 +623,49 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         .content_type = "application/json",
         .body = try alloc.dupe(u8, "{\"error\":{\"message\":\"not found\"}}"),
     };
+}
+
+/// The request's tools as one JSON array (Responses tools flattened), for typing call arguments.
+fn toolsValue(arena: std.mem.Allocator, api: chat.Api, root: ?std.json.ObjectMap) ?std.json.Value {
+    const r = root orelse return null;
+    const list = chat.requestTools(arena, api, r) catch return null;
+    return .{ .array = std.json.Array.fromOwnedSlice(arena, arena.dupe(std.json.Value, list) catch return null) };
+}
+
+fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams, namespaces: []const []const u8) !void {
+    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    const Sink = struct {
+        fd: std.c.fd_t,
+        pub fn write(self: @This(), data: []const u8) !void {
+            try writeAll(self.fd, data);
+        }
+    };
+    const Em = responses.Emitter(Sink);
+    const Live = struct {
+        em: Em,
+        tok: *const bpe.Tokenizer,
+        dec: stream_decoder.StreamDecoder,
+        fn onToken(self: *@This(), id: u32) !void {
+            var tmp: std.ArrayList(u8) = .empty;
+            defer tmp.deinit(self.em.alloc);
+            try self.tok.appendDecodedToken(self.em.alloc, &tmp, id);
+            try self.dec.feed(tmp.items, &self.em, Em.onEvent);
+            try checkConnection(self.em.sink.?.fd);
+        }
+    };
+    var live: Live = .{
+        .em = .{ .alloc = alloc, .sink = .{ .fd = fd }, .tools = request_tools, .namespaces = namespaces, .id = responses.newId(), .model = model_id },
+        .tok = tok,
+        .dec = stream_decoder.StreamDecoder.init(alloc),
+    };
+    defer live.em.deinit();
+    defer live.dec.deinit();
+    if (prompt.thinking) live.dec.mode = .thinking;
+    try live.em.begin();
+    const produced = try lm.generateStream(alloc, prompt.ids, gp.max_tokens, tok.special_to_id.get("<|im_end|>"), gp.sample, &live, Live.onToken);
+    try live.dec.flush(&live.em, Em.onEvent);
+    const final = try live.em.finish(.{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = produced });
+    alloc.free(final);
 }
 
 fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
@@ -827,11 +892,15 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
     {
         const lm = cfg.loaded_model.?;
         const tok = cfg.tokenizer.?;
+        const api_now = api.?;
         const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
         const req_body = if (body_off) |o| req[o + 4 ..] else "";
         var req_json = std.json.parseFromSlice(std.json.Value, alloc, req_body, .{}) catch null;
         defer if (req_json) |*j| j.deinit();
-        request_tools = if (req_json) |j| (if (j.value == .object) j.value.object.get("tools") else null) else null;
+        var tools_arena = std.heap.ArenaAllocator.init(alloc);
+        defer tools_arena.deinit();
+        const req_root: ?std.json.ObjectMap = if (req_json) |j| (if (j.value == .object) j.value.object else null) else null;
+        request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
         const prompt = promptIds(alloc, tok, api.?, req_body, cfg.chat) catch |err| {
             reportChatFailure(fd, api.?, err, false);
@@ -847,6 +916,7 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
         (switch (api.?) {
             .openai => streamLiveOpenAi(fd, alloc, lm, tok, prompt, gp),
             .anthropic => streamLiveAnthropic(fd, alloc, lm, tok, prompt, gp),
+            .responses => streamLiveResponses(fd, alloc, lm, tok, prompt, gp, chat_resp.namespaces(tools_arena.allocator(), req_root orelse .empty) catch &.{}),
         }) catch |err| reportChatFailure(fd, api.?, err, true);
         return;
     }
@@ -967,6 +1037,16 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     defer alloc.free(r2.body);
     try std.testing.expectEqualStrings("200 OK", r2.status);
     try std.testing.expect(std.mem.indexOf(u8, r2.body, "\"type\":\"message\"") != null);
+
+    const req_resp = "POST /v1/responses HTTP/1.1\r\nHost: localhost:8080\r\n\r\n{\"instructions\":\"x\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"abc\"}]}]}";
+    const r4 = try handleRequest(alloc, cfg, req_resp);
+    defer alloc.free(r4.body);
+    try std.testing.expectEqualStrings("200 OK", r4.status);
+    try std.testing.expect(std.mem.indexOf(u8, r4.body, "\"object\":\"response\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r4.body, "\"status\":\"completed\"") != null);
+    const resp_stream = "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n\r\n{\"stream\":true,\"input\":\"abc\"}";
+    try expectSocketResponse(alloc, cfg, resp_stream, "200 OK", "event: response.created");
+    try expectSocketResponse(alloc, cfg, resp_stream, "200 OK", "event: response.completed");
 
     const h = try handleRequest(alloc, cfg, "GET /health HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
     defer alloc.free(h.body);
