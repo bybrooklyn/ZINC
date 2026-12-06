@@ -70,7 +70,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else return usage;
     }
     const model_dir = dir orelse {
-        try err.print("usage: q4z serve --model <dir with config.json, *.safetensors, tokenizer.json> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--gpu auto|off|N] [--experts FILE]\n", .{});
+        try err.print("usage: q4z serve --model <dir with config.json, *.safetensors, tokenizer.json> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--gpu auto|off|N] [--experts FILE|none]\n", .{});
         try err.flush();
         return usage;
     };
@@ -88,7 +88,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer model.deinit();
-    if (experts) |path| load.experts(io, &ckpt, &model, path, out) catch return @backingInt(config.ExitCode.pack_invalid);
+    if (load.expertsPath(io, arena, experts)) |path| load.experts(io, &ckpt, &model, path, out) catch return @backingInt(config.ExitCode.pack_invalid);
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
     model.preload(gpu);

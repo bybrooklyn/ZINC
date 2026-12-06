@@ -27,6 +27,16 @@ pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: 
     };
 }
 
+/// The experts file to use: `flag` if given ("none" means the original BF16 experts),
+/// else ~/.q4z/models/experts.q4x when it exists.
+pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]const u8 {
+    if (flag) |f| return if (std.mem.eql(u8, f, "none")) null else f;
+    const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+    const p = std.fmt.allocPrint(arena, "{s}/.q4z/models/experts.q4x", .{home}) catch return null;
+    std.Io.Dir.cwd().access(io, p, .{}) catch return null;
+    return p;
+}
+
 /// Map an experts file from `q4z quant` and use it for every layer.
 pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []const u8, out: *std.Io.Writer) !void {
     const bytes = ckpt.mapFile(io, path) catch |e| {

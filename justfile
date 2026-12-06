@@ -1,7 +1,7 @@
 # q4z tasks. `just` lists them. Recipes marked (real model) map the 112 GB checkpoint.
 
 model := env("Q4Z_MODEL", home_directory() / ".q4z/models/raw")
-experts := env("Q4Z_EXPERTS", home_directory() / ".q4z/models/experts-3.q4x")
+experts := env("Q4Z_EXPERTS", home_directory() / ".q4z/models/experts.q4x")
 ref := env("Q4Z_REF", home_directory() / ".q4z/ref.logits")
 imatrix := env("Q4Z_IMATRIX", home_directory() / ".q4z/imatrix.cal")
 bin := "./zig-out/bin/q4z"
@@ -52,7 +52,7 @@ gen msg="What is 17 * 3?" *flags: build
 serve *flags: build
     {{bin}} serve --model {{model}} {{flags}}
 
-# (real model) serve with quantized experts
+# (real model) serve with the experts file named explicitly (serve uses experts.q4x by default)
 serve-q *flags: build
     {{bin}} serve --model {{model}} --experts {{experts}} {{flags}}
 

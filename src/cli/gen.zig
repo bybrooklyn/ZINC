@@ -62,7 +62,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         i += 2;
     }
     const model_dir = dir orelse {
-        try out.print("usage: q4z gen --model <dir with config.json + *.safetensors> (--prompt RAW | --user MESSAGE) [--max-tokens N] [--ascii-only | --no-ascii-only] [--threads N] [--ascii-output] [--gpu auto|off|N] [--experts FILE]\n", .{});
+        try out.print("usage: q4z gen --model <dir with config.json + *.safetensors> (--prompt RAW | --user MESSAGE) [--max-tokens N] [--ascii-only | --no-ascii-only] [--threads N] [--ascii-output] [--gpu auto|off|N] [--experts FILE|none]\n", .{});
         try out.flush();
         return 1;
     };
@@ -76,7 +76,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         return 4;
     };
     defer model.deinit();
-    if (experts) |path| load.experts(io, &ckpt, &model, path, out) catch return 4;
+    if (load.expertsPath(io, arena, experts)) |path| load.experts(io, &ckpt, &model, path, out) catch return 4;
     var st = try qwen4.State.init(gpa, &model);
     defer st.deinit();
     const pool = try qwen4.Pool.create(gpa, io, threads);
