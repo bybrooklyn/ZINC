@@ -6,6 +6,7 @@ const ple = @import("ple.zig");
 const mat = @import("mat.zig");
 const Pool = @import("pool.zig").Pool;
 const Gpu = @import("gpu.zig").Gpu;
+const qmat = @import("qmat.zig");
 
 /// Matrices smaller than this many weights are not worth a dispatch.
 const par_threshold = 1 << 20;
@@ -30,6 +31,8 @@ pub const State = struct {
     pool: ?*Pool = null,
     /// Matrices resident here are multiplied on the GPU.
     gpu: ?*Gpu = null,
+    /// Use the BF16 experts even when quantized ones are attached (for comparisons).
+    bf16_experts: bool = false,
     /// Read ahead the experts a token routes to (for weights that are not all in RAM).
     prefetch: bool = false,
     inv_freq: []const f32,
@@ -209,6 +212,13 @@ pub const State = struct {
             if (m.rows * m.cols >= par_threshold) return p.matvec(m, x, y);
         }
         mat.matvec(m, x, y);
+    }
+
+    pub fn qmatvec(self: *const State, q: qmat.QMat, x: []const f32, y: []f32) void {
+        if (self.pool) |p| {
+            if (q.rows * q.cols >= par_threshold) return qmat.poolMatvec(p, q, x, y);
+        }
+        qmat.matvec(q, x, y);
     }
 
     pub fn rope(self: *const State, pos: usize, cos: []f32, sin: []f32) void {

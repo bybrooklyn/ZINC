@@ -2,6 +2,7 @@ const std = @import("std");
 const Config = @import("config.zig").Config;
 const mat = @import("mat.zig");
 const Mat = mat.Mat;
+const QMat = @import("qmat.zig").QMat;
 const matvec = mat.matvec;
 const State = @import("state.zig").State;
 const math = @import("math.zig");
@@ -18,6 +19,8 @@ pub const Moe = struct {
     sh_up: Mat, // [S, H]
     sh_down: Mat, // [H, S]
     sh_scale: Mat, // [1, H]
+    q_gate_up: ?QMat = null, // quantized copies of gate_up and down, from an experts file
+    q_down: ?QMat = null,
 };
 
 pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f32, out: []f32) void {
@@ -53,18 +56,24 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
         }
     }
 
+    const q = !st.bf16_experts and m.q_gate_up != null;
     if (st.prefetch) for (sel) |e| {
-        m.gate_up.rowsView(e * 2 * I, 2 * I).willNeed();
-        m.down.rowsView(e * H, H).willNeed();
+        if (q) {
+            m.q_gate_up.?.rowsView(e * 2 * I, 2 * I).willNeed();
+            m.q_down.?.rowsView(e * H, H).willNeed();
+        } else {
+            m.gate_up.rowsView(e * 2 * I, 2 * I).willNeed();
+            m.down.rowsView(e * H, H).willNeed();
+        }
     };
 
     @memset(out, 0.0);
     const gu = st.moe_gu[0 .. 2 * I];
     const y = st.moe_y[0..H];
     for (sel, wts) |e, wt| {
-        st.matvec(m.gate_up.rowsView(e * 2 * I, 2 * I), x, gu);
+        if (q) st.qmatvec(m.q_gate_up.?.rowsView(e * 2 * I, 2 * I), x, gu) else st.matvec(m.gate_up.rowsView(e * 2 * I, 2 * I), x, gu);
         for (gu[0..I], gu[I..]) |*g, u| g.* = silu(g.*) * u;
-        st.matvec(m.down.rowsView(e * H, H), gu[0..I], y);
+        if (q) st.qmatvec(m.q_down.?.rowsView(e * H, H), gu[0..I], y) else st.matvec(m.down.rowsView(e * H, H), gu[0..I], y);
         axpy(wt, y, out);
     }
 
