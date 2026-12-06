@@ -279,6 +279,7 @@ pub const Model = struct {
 test {
     _ = @import("golden_test.zig");
     _ = @import("gpu_test.zig");
+    _ = @import("qmat_test.zig");
     _ = @import("math.zig");
     _ = @import("pool.zig");
     _ = @import("session.zig");
