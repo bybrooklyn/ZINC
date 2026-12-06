@@ -173,6 +173,38 @@ pub fn poolMatvec(pool: *Pool, q: QMat, x: []const f32, y: []f32) void {
     pool.run((q.rows + job.chunk - 1) / job.chunk, &job, Job.work);
 }
 
+/// Row `r` as f32 into out[0..paddedCols] (vectorized; the padding is not zero).
+pub fn dequantRowPadded(q: QMat, r: usize, out: []f32) void {
+    switch (q.fmt.bits) {
+        inline 2, 3, 4 => |b| dequantFast(b, q, r, out),
+        else => unreachable,
+    }
+}
+
+fn dequantFast(comptime bits: u8, q: QMat, r: usize, out: []f32) void {
+    const pc = q.fmt.paddedCols(q.cols);
+    std.debug.assert(out.len >= pc);
+    const bb = q.fmt.blockBytes();
+    const blocks = q.fmt.group / block;
+    const off: @Vector(16, i16) = @splat(@as(i16, q.fmt.levels) - 1);
+    var p = q.data.ptr + r * q.fmt.rowBytes(q.cols);
+    var col: usize = 0;
+    while (col < pc) {
+        const d: V16f = @splat(@floatCast(@as(f16, @bitCast(std.mem.readInt(u16, p[0..2], .little)))));
+        p += 2;
+        for (0..blocks) |_| {
+            const cs = unpackBlock(bits, p);
+            p += bb;
+            inline for (0..4) |k| {
+                const c: @Vector(16, i16) = cs[k];
+                const w: V16f = @floatFromInt(c * @as(@Vector(16, i16), @splat(2)) - off);
+                out[col + 16 * k ..][0..16].* = w * d;
+            }
+            col += block;
+        }
+    }
+}
+
 /// Weights of row `r` as f32 (the first `cols` of them), for tests and checks.
 pub fn dequantRow(q: QMat, r: usize, out: []f32) void {
     std.debug.assert(out.len == q.cols);

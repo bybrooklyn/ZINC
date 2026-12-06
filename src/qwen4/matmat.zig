@@ -39,10 +39,11 @@ pub const W = union(enum) {
             .q => |v| qmat.matvecRange(v, x, y, r0, r1),
         }
     }
-    fn row(w: W, r: usize, out: []f32) void {
+    /// Row r into buf[0..cols]; buf[cols..] is left undefined (callers re-zero padding).
+    fn row(w: W, r: usize, buf: []f32) void {
         switch (w) {
-            .m => |v| v.row(r, out),
-            .q => |v| qmat.dequantRow(v, r, out),
+            .m => |v| v.row(r, buf[0..v.cols]),
+            .q => |v| qmat.dequantRowPadded(v, r, buf),
         }
     }
 };
@@ -53,14 +54,16 @@ pub fn range(w: W, n: usize, x: []const f32, y: []f32, r0: usize, r1: usize) voi
     const R = w.rows();
     const Cp = std.mem.alignForward(usize, C, 16);
     std.debug.assert(Cp <= qmat.max_cols and x.len == n * C and y.len == n * R);
-    var buf: [rb][qmat.max_cols]f32 align(64) = undefined;
-    for (&buf) |*b| @memset(b[C..Cp], 0);
+    var buf: [rb][qmat.max_cols + 256]f32 align(64) = undefined;
     var xp: [qmat.max_cols]f32 align(64) = undefined;
     @memset(xp[C..Cp], 0);
     var r = r0;
     while (r < r1) : (r += rb) {
         const k = @min(rb, r1 - r);
-        for (0..k) |i| w.row(r + i, buf[i][0..C]);
+        for (0..k) |i| {
+            w.row(r + i, &buf[i]);
+            @memset(buf[i][C..Cp], 0);
+        }
         for (0..n) |t| {
             const xs: []const f32 = if (C == Cp) x[t * C ..][0..C] else blk: {
                 @memcpy(xp[0..C], x[t * C ..][0..C]);
