@@ -68,7 +68,10 @@ pub const Gpu = struct {
         if (self.find(m) != null) return;
         const dev = try B.alloc(m.data.len);
         errdefer B.free(dev);
-        try B.upload(dev, m.data, null);
+        // On the kernels' stream, and waited for: a default-stream copy from pageable memory
+        // can return before the data lands, and a non-blocking stream does not wait for it.
+        try B.upload(dev, m.data, self.stream);
+        try B.syncStream(self.stream);
         const r: Region = .{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev };
         var i = self.regions.items.len;
         while (i > 0 and self.regions.items[i - 1].host > r.host) i -= 1;
