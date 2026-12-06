@@ -10,7 +10,7 @@ Checked means there is a test or a measurement behind it.
 |---|---|
 | Forward pass (`src/qwen4`) | Checked against a NumPy port of the reference `transformers` code on a tiny model, per layer and per token. Generates sensible text from the real checkpoint. The port itself has not been run against real `transformers` yet (`tools/golden/check_against_transformers.py` does that). |
 | Chat format (`src/tok/chat.zig`) | 12 request shapes render byte-identical to the base model's template, and the token ids for the vendor's example match on the real tokenizer. User and tool text cannot become control tokens. |
-| `q4z serve` (OpenAI/Anthropic API) | Runs the checked engine. On the real checkpoint a non-streaming chat completion returned the right answer with the reasoning split out. Streaming, the Anthropic route and tool calls are only tested on the tiny model so far. |
+| `q4z serve` (OpenAI/Anthropic API) | Runs the checked engine. On the real checkpoint a non-streaming chat completion returned the right answer with the reasoning split out. Streaming and the Anthropic route have only run on the tiny model. Tool-call replies are not right on `main`: argument types are guessed, and the non-streaming Anthropic path does not parse the format the model actually writes. |
 | `q4z gen` | Works, raw (`--prompt`) or chat (`--user`). |
 | Speed | 30 GB RAM, 8 cores, original BF16 weights: about 0.5 tok/s from a cold page cache, about 1.1 tok/s once the experts in use are cached. Each token reads ~2 GB of expert weights and the 112 GB checkpoint does not fit in RAM, so this is disk-bound. Too slow for the agent launchers. |
 | Long prompts | Sparse attention (past 2,048 tokens) is checked on the tiny model only; it has not been run on the real weights. The tokenizer is quadratic in prompt length and has no regex pre-tokenizer, so it can differ from the reference on unusual text. |
@@ -18,6 +18,10 @@ Checked means there is a test or a measurement behind it.
 | `q4z pull --run` | Downloads the checkpoint into `~/.q4z/models/raw` (resumable, deletes nothing). Rewritten and compiled, not yet exercised. |
 | `q4z pack` / `.qpk` | Left over from the old pipeline: the engine cannot load a `.qpk`, quantization quality was never measured, and the n-gram table is mis-packed. |
 | GPU, MTP, 4-bit KV | Not working. The checkpoint has no MTP weights (the base `Qwen/Qwen4-35B-A3B` does). |
+
+## Branches
+
+`main` has run its tests, with one exception: the `q4z pull` rewrite was only compiled. `untested` adds a web UI at `/`, ASCII-only input, the tokenizer pre-split and schema-typed tool calls; all of it compiles and none of it has been run. To check it: `git checkout untested && zig build test`.
 
 ## Install
 
