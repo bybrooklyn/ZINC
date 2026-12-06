@@ -149,6 +149,15 @@ pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
     if (root.get("thinking")) |t| {
         if (t == .object and std.mem.eql(u8, str(t.object, "type") orelse "", "disabled")) return .off;
     }
+    // Claude Code: "output_config": {"effort": "low" | "medium" | "high" | "max"}
+    if (root.get("output_config")) |o| {
+        if (o == .object) {
+            const map = std.StaticStringMap(Effort).initComptime(.{
+                .{ "low", .low }, .{ "medium", .high }, .{ "high", .high }, .{ "xhigh", .xhigh }, .{ "max", .xhigh },
+            });
+            if (map.get(str(o.object, "effort") orelse "")) |e| return e;
+        }
+    }
     return .high;
 }
 

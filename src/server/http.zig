@@ -763,7 +763,10 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
         /// End the open thinking or text block, if any.
         fn close(self: *@This()) !void {
             if (self.open == .none) return;
-            var b: [96]u8 = undefined;
+            var b: [160]u8 = undefined;
+            if (self.open == .thinking) { // clients expect a signature to hand back on later turns
+                try writeAll(self.fd, std.fmt.bufPrint(&b, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"q4z\"}}}}\n\n", .{self.block_idx}) catch unreachable);
+            }
             try writeAll(self.fd, std.fmt.bufPrint(&b, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{self.block_idx}) catch unreachable);
             self.block_idx += 1;
             self.open = .none;
@@ -779,7 +782,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
                     if (self.open != want) {
                         try self.close();
                         try buf.print(self.alloc, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":", .{self.block_idx});
-                        try buf.appendSlice(self.alloc, if (want == .thinking) "{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" else "{\"type\":\"text\",\"text\":\"\"}}\n\n");
+                        try buf.appendSlice(self.alloc, if (want == .thinking) "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" else "{\"type\":\"text\",\"text\":\"\"}}\n\n");
                         self.open = want;
                     }
                     try buf.print(self.alloc, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":", .{self.block_idx});
