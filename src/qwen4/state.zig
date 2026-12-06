@@ -27,6 +27,8 @@ pub const State = struct {
     arena: std.heap.ArenaAllocator,
     pos: usize = 0,
     pool: ?*Pool = null,
+    /// Read ahead the experts a token routes to (for weights that are not all in RAM).
+    prefetch: bool = false,
     inv_freq: []const f32,
     trace: ?*const Trace = null,
     layers: []LayerState,

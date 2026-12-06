@@ -22,6 +22,16 @@ pub const Mat = struct {
         return .{ .enc = self.enc, .rows = n, .cols = self.cols, .data = self.data[start * stride ..][0 .. n * stride] };
     }
 
+    /// Ask the kernel to read this matrix in now, in large requests. Page faults alone
+    /// pull a cold mapping in at ~150 MB/s here; this is what makes a cold start usable.
+    pub fn willNeed(self: Mat) void {
+        if (@import("builtin").os.tag != .linux or self.data.len == 0) return;
+        const page = std.heap.pageSize();
+        const start = @intFromPtr(self.data.ptr) & ~(page - 1);
+        const len = @intFromPtr(self.data.ptr) + self.data.len - start;
+        std.posix.madvise(@ptrFromInt(start), len, std.posix.MADV.WILLNEED) catch {};
+    }
+
     pub fn row(self: Mat, r: usize, out: []f32) void {
         std.debug.assert(r < self.rows and out.len == self.cols);
         const stride = self.cols * self.elemSize();

@@ -55,6 +55,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     const pool = try qwen4.Pool.create(gpa, io, threads);
     defer pool.destroy();
     st.pool = pool;
+    st.prefetch = true;
+    model.preload();
 
     const tok_json = try readFirst(io, arena, model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" });
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);

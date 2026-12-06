@@ -110,6 +110,7 @@ test "tiny Qwen4 matches the reference on every layer, every token" {
     defer pool.destroy();
     st.reset(&model);
     st.pool = pool;
+    st.prefetch = true;
     for (tokens, 0..) |tok, t| _ = try model.step(&st, @intCast(tok.integer), t + 1 == T);
     try testing.expectEqualSlices(f32, last, st.logits);
 }

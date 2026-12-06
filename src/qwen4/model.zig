@@ -215,6 +215,26 @@ pub const Model = struct {
         };
     }
 
+    /// Start reading in everything that every token touches (all but experts and the n-gram table).
+    pub fn preload(self: *const Model) void {
+        self.lm_head.willNeed();
+        for ([_]*const Hyper{&self.mixer}) |h| hyperWillNeed(h);
+        for (self.layers) |*l| {
+            hyperWillNeed(&l.attn_hc);
+            hyperWillNeed(&l.mlp_hc);
+            if (l.gdn) |g| for ([_]Mat{ g.qkv, g.z, g.a, g.b, g.out }) |m| m.willNeed();
+            if (l.attn) |a| for ([_]Mat{ a.q, a.k, a.v, a.o, a.idx }) |m| m.willNeed();
+            if (l.ple) |p| for ([_]Mat{ p.key, p.value }) |m| m.willNeed();
+            for ([_]Mat{ l.moe.router, l.moe.sh_gate, l.moe.sh_up, l.moe.sh_down, l.moe.sh_scale }) |m| m.willNeed();
+        }
+    }
+
+    fn hyperWillNeed(h: *const Hyper) void {
+        h.down.willNeed();
+        h.up.willNeed();
+        if (h.inject) |m| m.willNeed();
+    }
+
     pub fn deinit(self: *Model) void {
         self.arena.deinit();
         self.* = undefined;

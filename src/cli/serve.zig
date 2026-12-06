@@ -64,6 +64,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer model.deinit();
+    model.preload();
 
     const tok_json = readFirst(io, arena, model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
         try err.print("q4z serve: no tokenizer.json in '{s}'\n", .{model_dir});

@@ -18,6 +18,7 @@ pub const Session = struct {
     pub fn init(gpa: std.mem.Allocator, model: *const model_zig.Model, pool: ?*model_zig.Pool) !Session {
         var st = try model_zig.State.init(gpa, model);
         st.pool = pool;
+        st.prefetch = pool != null;
         return .{ .model = model, .st = st, .gpa = gpa };
     }
 
