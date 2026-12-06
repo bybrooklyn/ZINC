@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>q4z</title>
+<style>
+  :root { color-scheme: dark; --bg:#14161a; --panel:#1c1f25; --line:#2c313a; --text:#e6e8eb; --dim:#8b93a1; --accent:#6ea8fe; }
+  * { box-sizing: border-box; }
+  body { margin:0; height:100vh; display:grid; grid-template-columns:260px 1fr; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,sans-serif; }
+  aside { background:var(--panel); border-right:1px solid var(--line); padding:16px; overflow:auto; }
+  aside h1 { font-size:18px; margin:0 0 4px; }
+  #status { color:var(--dim); font-size:13px; margin-bottom:16px; white-space:pre-line; }
+  label { display:block; font-size:12px; color:var(--dim); margin:12px 0 4px; }
+  input, select, textarea, button { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; width:100%; }
+  textarea { resize:vertical; }
+  button { cursor:pointer; background:var(--accent); color:#0b1220; border:0; font-weight:600; }
+  button.ghost { background:transparent; color:var(--dim); border:1px solid var(--line); font-weight:400; margin-top:16px; }
+  main { display:grid; grid-template-rows:1fr auto; min-height:0; }
+  #log { overflow:auto; padding:24px; }
+  .msg { max-width:820px; margin:0 auto 18px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .msg.user { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px 14px; }
+  .who { font-size:12px; color:var(--dim); margin-bottom:2px; }
+  details { color:var(--dim); border-left:2px solid var(--line); padding-left:10px; margin-bottom:8px; }
+  summary { cursor:pointer; font-size:13px; }
+  .tool { font:13px ui-monospace,monospace; background:var(--panel); border-radius:6px; padding:6px 8px; margin-top:6px; }
+  .err { color:#ff8080; }
+  form { max-width:868px; width:100%; margin:0 auto; padding:12px 24px 20px; display:grid; grid-template-columns:1fr 96px; gap:8px; }
+  @media (max-width:700px) { body { grid-template-columns:1fr; } aside { display:none; } }
+</style>
+<aside>
+  <h1>q4z</h1>
+  <div id="status">connecting…</div>
+  <label for="model">Model</label><select id="model"></select>
+  <label for="system">System prompt</label><textarea id="system" rows="3" placeholder="optional"></textarea>
+  <label for="effort">Reasoning</label>
+  <select id="effort"><option>high</option><option>xhigh</option><option>low</option><option value="none">off</option></select>
+  <label for="max_tokens">Max tokens</label><input id="max_tokens" type="number" min="1" value="512">
+  <label for="temperature">Temperature</label><input id="temperature" type="number" min="0" max="2" step="0.1" value="1">
+  <label for="top_p">Top-p</label><input id="top_p" type="number" min="0.05" max="1" step="0.05" value="0.95">
+  <label for="top_k">Top-k (0 = off)</label><input id="top_k" type="number" min="0" value="20">
+  <button class="ghost" id="clear" type="button">New chat</button>
+</aside>
+<main>
+  <div id="log"></div>
+  <form id="form">
+    <textarea id="input" rows="2" placeholder="Message (Enter to send, Shift+Enter for a new line)" autofocus></textarea>
+    <button id="send">Send</button>
+  </form>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const settings = ['system', 'effort', 'max_tokens', 'temperature', 'top_p', 'top_k'];
+let messages = [], controller = null;
+
+for (const id of settings) {
+  const saved = localStorage.getItem('q4z.' + id);
+  if (saved !== null) $(id).value = saved;
+  $(id).addEventListener('change', () => localStorage.setItem('q4z.' + id, $(id).value));
+}
+
+async function refresh() {
+  try {
+    const h = await (await fetch('/health')).json();
+    $('status').textContent = (h.model_loaded ? 'model loaded' : 'no model loaded') +
+      `\n${h.tokens_generated} tokens generated`;
+    if (!$('model').options.length) {
+      const m = await (await fetch('/v1/models')).json();
+      for (const d of m.data) $('model').add(new Option(d.id));
+    }
+  } catch { $('status').textContent = 'server not reachable'; }
+}
+refresh();
+
+function add(cls, who) {
+  const el = document.createElement('div');
+  el.className = 'msg ' + cls;
+  el.innerHTML = `<div class="who">${who}</div>`;
+  $('log').append(el);
+  return el;
+}
+const scroll = () => { $('log').scrollTop = $('log').scrollHeight; };
+
+async function send(text) {
+  messages.push({ role: 'user', content: text });
+  add('user', 'You').append(text);
+  const el = add('assistant', 'q4z');
+  const think = document.createElement('details'), thinkBody = document.createElement('div');
+  think.innerHTML = '<summary>Thinking…</summary>'; think.open = true; think.append(thinkBody);
+  const answer = document.createElement('div');
+  const reply = { role: 'assistant', content: '', reasoning_content: '' };
+  const calls = [];
+  const body = {
+    model: $('model').value, stream: true, messages: [],
+    max_tokens: +$('max_tokens').value, temperature: +$('temperature').value,
+    top_p: +$('top_p').value, top_k: +$('top_k').value, reasoning_effort: $('effort').value,
+  };
+  if ($('system').value.trim()) body.messages.push({ role: 'system', content: $('system').value });
+  body.messages.push(...messages);
+
+  controller = new AbortController();
+  $('send').textContent = 'Stop';
+  try {
+    const res = await fetch('/v1/chat/completions', { method: 'POST', body: JSON.stringify(body), signal: controller.signal });
+    if (!res.ok) throw new Error((await res.json()).error?.message || res.statusText);
+    const reader = res.body.getReader(), dec = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let cut;
+      while ((cut = buf.indexOf('\n\n')) >= 0) {
+        const line = buf.slice(0, cut); buf = buf.slice(cut + 2);
+        if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
+        const delta = JSON.parse(line.slice(6)).choices[0].delta || {};
+        if (delta.reasoning_content) {
+          if (!think.isConnected) el.append(think);
+          reply.reasoning_content += delta.reasoning_content; thinkBody.textContent = reply.reasoning_content;
+        }
+        if (delta.content) {
+          if (!answer.isConnected) { el.append(answer); think.open = false; think.firstChild.textContent = 'Thinking'; }
+          reply.content += delta.content; answer.textContent = reply.content;
+        }
+        for (const c of delta.tool_calls || []) {
+          calls.push(c);
+          const t = document.createElement('div');
+          t.className = 'tool'; t.textContent = `${c.function.name}(${c.function.arguments})`;
+          el.append(t);
+        }
+        scroll();
+      }
+    }
+  } catch (e) {
+    if (e.name !== 'AbortError') { const d = document.createElement('div'); d.className = 'err'; d.textContent = e.message; el.append(d); }
+  }
+  // sent back verbatim next turn, so the server can reuse the conversation it already processed
+  if (calls.length) reply.tool_calls = calls;
+  messages.push(reply);
+  controller = null;
+  $('send').textContent = 'Send';
+  refresh();
+}
+
+$('form').addEventListener('submit', e => {
+  e.preventDefault();
+  if (controller) return controller.abort();
+  const text = $('input').value.trim();
+  if (!text) return;
+  $('input').value = '';
+  send(text);
+});
+$('input').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('form').requestSubmit(); }
+});
+$('clear').addEventListener('click', () => { if (!controller) { messages = []; $('log').replaceChildren(); } });
+</script>
+</html>

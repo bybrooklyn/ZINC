@@ -92,7 +92,7 @@ pub fn fromOpenAi(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Err
         if (v == .bool and !v.bool) return .off;
     }
     const map = std.StaticStringMap(Effort).initComptime(.{
-        .{ "none", .off },  .{ "off", .off },     .{ "minimal", .low }, .{ "low", .low },
+        .{ "none", .off },    .{ "off", .off },   .{ "minimal", .low }, .{ "low", .low },
         .{ "medium", .high }, .{ "high", .high }, .{ "xhigh", .xhigh },
     });
     return map.get(str(root, "reasoning_effort") orelse "high") orelse .high;

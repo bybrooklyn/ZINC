@@ -1,10 +1,12 @@
 const std = @import("std");
 const stream_decoder = @import("../tok/stream_decoder.zig");
 const chat = @import("../tok/chat.zig");
+const tool_call = @import("tool_call.zig");
 const bpe = @import("../tok/bpe.zig");
 const qwen4 = @import("../qwen4/model.zig");
 
 pub const model_id = "qwen4-35b-a3b";
+const ui_html = @embedFile("ui.html");
 
 pub const ServerConfig = struct {
     host: [4]u8 = .{ 127, 0, 0, 1 },
@@ -15,119 +17,16 @@ pub const ServerConfig = struct {
     tokenizer: ?*const bpe.Tokenizer = null,
     max_tokens: usize = 256,
     default_sample: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 },
+    chat: chat.Options = .{},
 };
 
-pub const ParsedToolCall = struct {
-    name: []const u8,
-    arguments: []u8,
-    owned_args: bool = false,
+pub const ParsedToolCall = tool_call.Parsed;
 
-    pub fn deinit(self: *const ParsedToolCall, alloc: std.mem.Allocator) void {
-        if (self.owned_args) alloc.free(self.arguments);
-    }
-};
+/// Tool schemas of the request being answered; the server handles one request at a time.
+var request_tools: ?std.json.Value = null;
 
-/// Parse Qwen4 <tool_call> body in EITHER:
-///   1) Real Qwen4 XML format: <function=name>\n<parameter=k>v</parameter>\n</function>
-///   2) JSON format: {"name":"...", "arguments":{...}}
 pub fn parseToolCallAlloc(alloc: std.mem.Allocator, raw: []const u8) !ParsedToolCall {
-    if (std.mem.indexOf(u8, raw, "<function=")) |fpos| {
-        const after_f = raw[fpos + "<function=".len ..];
-        const gt = std.mem.indexOfScalar(u8, after_f, '>') orelse return .{ .name = "unknown_tool", .arguments = @constCast("{}") };
-        const fn_name = std.mem.trim(u8, after_f[0..gt], " \t\r\n");
-        var args_buf: std.ArrayList(u8) = .empty;
-        errdefer args_buf.deinit(alloc);
-        try args_buf.append(alloc, '{');
-
-        var rest = after_f[gt + 1 ..];
-        var first = true;
-        while (std.mem.indexOf(u8, rest, "<parameter=")) |ppos| {
-            const after_p = rest[ppos + "<parameter=".len ..];
-            const pgt = std.mem.indexOfScalar(u8, after_p, '>') orelse break;
-            const pname = std.mem.trim(u8, after_p[0..pgt], " \t\r\n");
-            const val_start = after_p[pgt + 1 ..];
-            const pend = std.mem.indexOf(u8, val_start, "</parameter>") orelse break;
-            const pval = std.mem.trim(u8, val_start[0..pend], "\r\n");
-
-            if (!first) try args_buf.append(alloc, ',');
-            first = false;
-            try args_buf.append(alloc, '"');
-            try appendJsonEscaped(alloc, &args_buf, pname);
-            try args_buf.appendSlice(alloc, "\":");
-            if (isValidJsonValue(alloc, pval)) {
-                try args_buf.appendSlice(alloc, pval);
-            } else {
-                try args_buf.append(alloc, '"');
-                try appendJsonEscaped(alloc, &args_buf, pval);
-                try args_buf.append(alloc, '"');
-            }
-            rest = val_start[pend + "</parameter>".len ..];
-        }
-        try args_buf.append(alloc, '}');
-        return .{ .name = fn_name, .arguments = try args_buf.toOwnedSlice(alloc), .owned_args = true };
-    }
-    const name = extractJsonString(raw, "\"name\"") orelse "unknown_tool";
-    const args = extractJsonFieldRaw(raw, "\"arguments\"") orelse "{}";
-    return .{ .name = name, .arguments = @constCast(args), .owned_args = false };
-}
-
-fn isValidJsonValue(alloc: std.mem.Allocator, raw: []const u8) bool {
-    if (raw.len == 0) return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
-    defer parsed.deinit();
-    return true;
-}
-
-/// Backwards-compatible non-allocating helper for JSON-only callers.
-pub fn parseToolCallJson(raw: []const u8) ParsedToolCall {
-    const name = extractJsonString(raw, "\"name\"") orelse "unknown_tool";
-    const args = extractJsonFieldRaw(raw, "\"arguments\"") orelse "{}";
-    return .{ .name = name, .arguments = @constCast(args), .owned_args = false };
-}
-
-fn extractJsonString(json: []const u8, key: []const u8) ?[]const u8 {
-    const kpos = std.mem.indexOf(u8, json, key) orelse return null;
-    var i = kpos + key.len;
-    while (i < json.len and (json[i] == ' ' or json[i] == ':' or json[i] == '\t' or json[i] == '\n')) : (i += 1) {}
-    if (i >= json.len or json[i] != '"') return null;
-    i += 1;
-    const start = i;
-    while (i < json.len) : (i += 1) {
-        if (json[i] == '\\' and i + 1 < json.len) {
-            i += 1;
-            continue;
-        }
-        if (json[i] == '"') return json[start..i];
-    }
-    return null;
-}
-
-fn extractJsonFieldRaw(json: []const u8, key: []const u8) ?[]const u8 {
-    const kpos = std.mem.indexOf(u8, json, key) orelse return null;
-    var i = kpos + key.len;
-    while (i < json.len and (json[i] == ' ' or json[i] == ':' or json[i] == '\t' or json[i] == '\n')) : (i += 1) {}
-    if (i >= json.len) return null;
-    const start = i;
-    if (json[i] == '{' or json[i] == '[') {
-        var depth: usize = 0;
-        var in_str = false;
-        while (i < json.len) : (i += 1) {
-            const c = json[i];
-            if (in_str) {
-                if (c == '\\' and i + 1 < json.len) {
-                    i += 1;
-                } else if (c == '"') {
-                    in_str = false;
-                }
-            } else {
-                if (c == '"') in_str = true else if (c == '{' or c == '[') depth += 1 else if (c == '}' or c == ']') {
-                    depth -= 1;
-                    if (depth == 0) return json[start .. i + 1];
-                }
-            }
-        }
-    }
-    return null;
+    return tool_call.parse(alloc, raw, request_tools);
 }
 
 fn isValidJsonObject(alloc: std.mem.Allocator, raw: []const u8) bool {
@@ -317,7 +216,8 @@ pub fn formatAnthropicResponse(alloc: std.mem.Allocator, raw_model_output: []con
     for (ctx.tools.items, 0..) |raw_tc, idx| {
         if (!first) try out.append(alloc, ',');
         first = false;
-        const tc = parseToolCallJson(raw_tc);
+        const tc = try parseToolCallAlloc(alloc, raw_tc);
+        defer tc.deinit(alloc);
         var id_buf: [24]u8 = undefined;
         const call_id = std.fmt.bufPrint(&id_buf, "toolu_q4z_{d}", .{idx}) catch "toolu_q4z";
         try out.appendSlice(alloc, "{\"type\":\"tool_use\",\"id\":\"");
@@ -526,10 +426,10 @@ fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize
 const Prompt = struct { ids: []u32, thinking: bool };
 
 /// Request body -> prompt token ids. `thinking` says the prompt ends inside an open <think>.
-fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8) !Prompt {
+fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options) !Prompt {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const prompt = try chat.encode(arena.allocator(), api, body);
+    const prompt = try chat.encode(arena.allocator(), api, body, opts);
     return .{ .ids = try tok.encodeSegments(alloc, prompt.segments), .thinking = prompt.effort != .off };
 }
 
@@ -552,6 +452,9 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
         });
         return .{ .status = "200 OK", .content_type = "application/json", .body = body };
     }
+    if (std.mem.startsWith(u8, req_line, "GET / ") or std.mem.startsWith(u8, req_line, "GET /index.html")) {
+        return .{ .status = "200 OK", .content_type = "text/html; charset=utf-8", .body = try alloc.dupe(u8, ui_html) };
+    }
     if (std.mem.startsWith(u8, req_line, "GET /v1/models")) {
         return .{
             .status = "200 OK",
@@ -570,9 +473,13 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
         const req_body = if (body_off) |o| req[o + 4 ..] else "";
         const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
         const api: chat.Api = if (std.mem.startsWith(u8, req_line, "POST /v1/messages")) .anthropic else .openai;
+        var req_json = std.json.parseFromSlice(std.json.Value, alloc, req_body, .{}) catch null;
+        defer if (req_json) |*j| j.deinit();
+        request_tools = if (req_json) |j| (if (j.value == .object) j.value.object.get("tools") else null) else null;
+        defer request_tools = null;
 
         const raw_out = if (cfg.tokenizer) |tok| blk: {
-            const prompt = promptIds(alloc, tok, api, req_body) catch return .{
+            const prompt = promptIds(alloc, tok, api, req_body, cfg.chat) catch return .{
                 .status = "400 Bad Request",
                 .content_type = "application/json",
                 .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"could not read messages (text content only)\"}}"),
@@ -833,7 +740,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
             if (is_oai or is_ant) {
                 const body_off = std.mem.indexOf(u8, req_buf.items, "\r\n\r\n");
                 const req_body = if (body_off) |o| req_buf.items[o + 4 ..] else "";
-                const prompt = promptIds(alloc, cfg.tokenizer.?, if (is_ant) .anthropic else .openai, req_body) catch {
+                const prompt = promptIds(alloc, cfg.tokenizer.?, if (is_ant) .anthropic else .openai, req_body, cfg.chat) catch {
                     sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"could not read messages (text content only)\"}}");
                     continue;
                 };
@@ -843,6 +750,10 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
                     continue;
                 }
                 const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
+                var req_json = std.json.parseFromSlice(std.json.Value, alloc, req_body, .{}) catch null;
+                defer if (req_json) |*j| j.deinit();
+                request_tools = if (req_json) |j| (if (j.value == .object) j.value.object.get("tools") else null) else null;
+                defer request_tools = null;
                 if (is_oai) {
                     streamLiveOpenAi(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, gp) catch {};
                 } else {
@@ -875,7 +786,7 @@ test "HTTP API: OpenAI & Anthropic formatting with <think> and <tool_call>" {
     const raw =
         "<think>Check main.zig</think>" ++
         "Opening file." ++
-        "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/main.zig\"}}</tool_call><|im_end|>";
+        "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call><|im_end|>";
 
     const oai = try formatOpenAiResponse(alloc, raw);
     defer alloc.free(oai);
@@ -888,7 +799,7 @@ test "HTTP API: OpenAI & Anthropic formatting with <think> and <tool_call>" {
     try std.testing.expect(std.mem.indexOf(u8, ant, "\"type\":\"thinking\",\"thinking\":\"Check main.zig\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant, "\"type\":\"tool_use\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant, "\"stop_reason\":\"tool_use\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ant, "\"input\":{\"path\":\"src/main.zig\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ant, "\"input\":{\"path\": \"src/main.zig\"}") != null);
 }
 
 test "HTTP router: health, models, 503 without model, and SSE streaming" {
@@ -973,4 +884,13 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     defer alloc.free(r3.body);
     try std.testing.expectEqualStrings("400 Bad Request", r3.status);
     try std.testing.expect(std.mem.indexOf(u8, r3.body, "context_length_exceeded") != null);
+}
+
+test "GET / serves the web UI" {
+    const alloc = std.testing.allocator;
+    const r = try handleRequest(alloc, .{}, "GET / HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+    defer alloc.free(r.body);
+    try std.testing.expectEqualStrings("200 OK", r.status);
+    try std.testing.expect(std.mem.startsWith(u8, r.content_type, "text/html"));
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "/v1/chat/completions") != null);
 }
