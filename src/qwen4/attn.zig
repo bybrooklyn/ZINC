@@ -4,6 +4,7 @@ const mat = @import("mat.zig");
 const Mat = mat.Mat;
 const matvec = mat.matvec;
 const State = @import("state.zig").State;
+const Pool = @import("pool.zig").Pool;
 const math = @import("math.zig");
 const sigmoid = math.sigmoid;
 const dot = math.dot;
@@ -135,8 +136,7 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
 
     const tail_start = n_groups * gsz;
     const n_vis = sel.len * gsz + (n_tok - tail_start);
-    const w = st.attn_w[0..n_vis];
-    if (st.kv_f32) attend(f32, c, as.kf.items, as.vf.items, sel, n_tok, tail_start, q, w, attn_out) else attend(u16, c, as.k.items, as.v.items, sel, n_tok, tail_start, q, w, attn_out);
+    if (st.kv_f32) attend(f32, c, st.pool, as.kf.items, as.vf.items, sel, n_tok, tail_start, q, st.attn_w, n_vis, attn_out) else attend(u16, c, st.pool, as.k.items, as.v.items, sel, n_tok, tail_start, q, st.attn_w, n_vis, attn_out);
     for (attn_out, gate) |*o, g| o.* *= sigmoid(g);
 }
 
@@ -170,7 +170,30 @@ fn axpyBf16(w: f32, b: []const u16, y: []f32) void {
 }
 
 /// Softmax attention of every query head over the selected groups and the open tail.
-fn attend(comptime T: type, c: *const Config, K: []const T, V: []const T, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w: []f32, attn_out: []f32) void {
+fn attend(comptime T: type, c: *const Config, pool: ?*Pool, K: []const T, V: []const T, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w_all: []f32, n_vis: usize, attn_out: []f32) void {
+    const Ctx = struct {
+        c: *const Config,
+        K: []const T,
+        V: []const T,
+        sel: []const u32,
+        n_tok: usize,
+        tail_start: usize,
+        q: []const f32,
+        w_all: []f32,
+        n_vis: usize,
+        attn_out: []f32,
+        fn work(p: *anyopaque, h: usize) void {
+            const x: *@This() = @ptrCast(@alignCast(p));
+            attendHead(T, x.c, x.K, x.V, x.sel, x.n_tok, x.tail_start, x.q, x.w_all[h * x.n_vis ..][0..x.n_vis], x.attn_out, h);
+        }
+    };
+    var ctx: Ctx = .{ .c = c, .K = K, .V = V, .sel = sel, .n_tok = n_tok, .tail_start = tail_start, .q = q, .w_all = w_all, .n_vis = n_vis, .attn_out = attn_out };
+    // heads are independent; spread them once there is enough context to pay for it
+    if (pool != null and n_tok >= 256) pool.?.run(c.num_heads, &ctx, Ctx.work) else for (0..c.num_heads) |h| Ctx.work(&ctx, h);
+}
+
+/// One query head's softmax attention over the selected groups and the open tail.
+fn attendHead(comptime T: type, c: *const Config, K: []const T, V: []const T, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w: []f32, attn_out: []f32, h: usize) void {
     const nh = c.num_heads;
     const hd = c.head_dim;
     const nkv = c.num_kv_heads;
@@ -178,7 +201,7 @@ fn attend(comptime T: type, c: *const Config, K: []const T, V: []const T, sel: [
     const gsz = c.idx_group;
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const rep = nh / nkv;
-    for (0..nh) |h| {
+    {
         const kvh = h / rep;
         const qh = q[h * hd ..][0..hd];
         var max_s: f32 = -std.math.inf(f32);

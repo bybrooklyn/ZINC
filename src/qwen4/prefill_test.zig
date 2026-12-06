@@ -98,5 +98,9 @@ test "decode with the thread pool matches decode without it" {
     var b = try model_zig.State.init(gpa, &model);
     defer b.deinit();
     b.pool = pool;
-    for ([_]u32{ 11, 22, 33, 44, 55, 66, 77 }) |t| try expectClose((try model.step(&a, t, true)).?, (try model.step(&b, t, true)).?);
+    // past 256 tokens attention runs its heads across the pool too
+    for (0..300) |i| {
+        const t: u32 = @intCast((i * 7 + 11) % model.cfg.vocab_size);
+        try expectClose((try model.step(&a, t, true)).?, (try model.step(&b, t, true)).?);
+    }
 }
