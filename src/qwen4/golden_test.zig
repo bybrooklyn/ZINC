@@ -16,6 +16,7 @@ fn goldenF32(bytes: []const u8, i: usize) f32 {
 
 /// Run the fixture's tokens through `st` and compare every layer and logit with the reference.
 pub fn expectGolden(gpa: std.mem.Allocator, model: *const Model, st: *State) !void {
+    st.kv_f32 = true; // the reference keeps its cache in f32
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, tiny.golden, .{});
     defer parsed.deinit();
     const g = parsed.value.object;

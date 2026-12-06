@@ -36,6 +36,8 @@ pub const State = struct {
     bf16_experts: bool = false,
     /// Read ahead the experts a token routes to (for weights that are not all in RAM).
     prefetch: bool = false,
+    /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
+    kv_f32: bool = false,
     /// Tokens per prefill chunk: more reads each expert fewer times but needs more scratch.
     prefill_chunk: usize = 512,
     inv_freq: []const f32,
@@ -177,6 +179,8 @@ pub const State = struct {
             if (ls.attn) |*as| {
                 as.k.deinit(self.allocator);
                 as.v.deinit(self.allocator);
+                as.kf.deinit(self.allocator);
+                as.vf.deinit(self.allocator);
                 as.groups.deinit(self.allocator);
             }
         }
@@ -195,6 +199,8 @@ pub const State = struct {
             if (ls.attn) |*as| {
                 as.k.clearRetainingCapacity();
                 as.v.clearRetainingCapacity();
+                as.kf.clearRetainingCapacity();
+                as.vf.clearRetainingCapacity();
                 as.groups.clearRetainingCapacity();
                 @memset(as.tail, 0.0);
                 as.tail_n = 0;

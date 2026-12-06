@@ -11,6 +11,9 @@ const axpy = math.axpy;
 const rmsNorm = math.rmsNorm;
 const rotate = math.rotate;
 const selectTopK = math.selectTopK;
+const safetensors = @import("../pack/safetensors.zig");
+const f32ToBf16 = safetensors.f32ToBf16;
+const bf16ToF32 = safetensors.bf16ToF32;
 
 pub const Attn = struct {
     q: Mat, // [heads * 2*hd, H]   per head: [query | output gate]
@@ -25,8 +28,10 @@ pub const Attn = struct {
 };
 
 pub const AttnState = struct {
-    k: std.ArrayList(f32) = .empty, // [tokens * kv_dim]
-    v: std.ArrayList(f32) = .empty,
+    k: std.ArrayList(u16) = .empty, // [tokens * kv_dim] BF16, as the model was trained
+    v: std.ArrayList(u16) = .empty,
+    kf: std.ArrayList(f32) = .empty, // the same in f32 when State.kv_f32 (reference checks)
+    vf: std.ArrayList(f32) = .empty,
     groups: std.ArrayList(f32) = .empty, // [complete groups * D] pooled index keys
     tail: []f32, // [D] running sum of the unfinished group
     tail_n: usize = 0,
@@ -55,7 +60,6 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
     const hd = c.head_dim;
     const rot = c.rotary_dim;
     const q_dim = nh * hd;
-    const kv_dim = nkv * hd;
     const eps = c.rms_norm_eps;
     const alloc = st.allocator;
 
@@ -74,8 +78,13 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
         rmsNorm(kh, a.k_norm1p, eps);
         rotate(kh[0..rot], st.cos, st.sin);
     }
-    try as.k.appendSlice(alloc, kk);
-    try as.v.appendSlice(alloc, vv);
+    if (st.kv_f32) {
+        try as.kf.appendSlice(alloc, kk);
+        try as.vf.appendSlice(alloc, vv);
+    } else {
+        try appendBf16(alloc, &as.k, kk);
+        try appendBf16(alloc, &as.v, vv);
+    }
 
     const D = c.idx_head_dim;
     const ih = c.idx_heads;
@@ -127,10 +136,48 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
     const tail_start = n_groups * gsz;
     const n_vis = sel.len * gsz + (n_tok - tail_start);
     const w = st.attn_w[0..n_vis];
+    if (st.kv_f32) attend(f32, c, as.kf.items, as.vf.items, sel, n_tok, tail_start, q, w, attn_out) else attend(u16, c, as.k.items, as.v.items, sel, n_tok, tail_start, q, w, attn_out);
+    for (attn_out, gate) |*o, g| o.* *= sigmoid(g);
+}
+
+fn appendBf16(alloc: std.mem.Allocator, list: *std.ArrayList(u16), x: []const f32) !void {
+    try list.ensureUnusedCapacity(alloc, x.len);
+    for (x) |v| list.appendAssumeCapacity(f32ToBf16(v));
+}
+
+const V16 = @Vector(16, f32);
+const U16 = @Vector(16, u32);
+
+fn widen(b: *const [16]u16) V16 {
+    const u: @Vector(16, u16) = b.*;
+    return @bitCast(@as(U16, u) << @splat(16));
+}
+
+fn dotBf16(a: []const f32, b: []const u16) f32 {
+    var acc: V16 = @splat(0);
+    var i: usize = 0;
+    while (i + 16 <= a.len) : (i += 16) acc += @as(V16, a[i..][0..16].*) * widen(b[i..][0..16]);
+    var s = @reduce(.Add, acc);
+    while (i < a.len) : (i += 1) s += a[i] * bf16ToF32(b[i]);
+    return s;
+}
+
+fn axpyBf16(w: f32, b: []const u16, y: []f32) void {
+    const wv: V16 = @splat(w);
+    var i: usize = 0;
+    while (i + 16 <= y.len) : (i += 16) y[i..][0..16].* = @as(V16, y[i..][0..16].*) + wv * widen(b[i..][0..16]);
+    while (i < y.len) : (i += 1) y[i] += w * bf16ToF32(b[i]);
+}
+
+/// Softmax attention of every query head over the selected groups and the open tail.
+fn attend(comptime T: type, c: *const Config, K: []const T, V: []const T, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w: []f32, attn_out: []f32) void {
+    const nh = c.num_heads;
+    const hd = c.head_dim;
+    const nkv = c.num_kv_heads;
+    const kv_dim = nkv * hd;
+    const gsz = c.idx_group;
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const rep = nh / nkv;
-    const K = as.k.items;
-    const V = as.v.items;
     for (0..nh) |h| {
         const kvh = h / rep;
         const qh = q[h * hd ..][0..hd];
@@ -138,14 +185,14 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
         var n: usize = 0;
         for (sel) |g| {
             for (g * gsz..g * gsz + gsz) |t| {
-                const s = dot(qh, K[t * kv_dim + kvh * hd ..][0..hd]) * scale;
+                const s = dotT(T, qh, K[t * kv_dim + kvh * hd ..][0..hd]) * scale;
                 w[n] = s;
                 max_s = @max(max_s, s);
                 n += 1;
             }
         }
         for (tail_start..n_tok) |t| {
-            const s = dot(qh, K[t * kv_dim + kvh * hd ..][0..hd]) * scale;
+            const s = dotT(T, qh, K[t * kv_dim + kvh * hd ..][0..hd]) * scale;
             w[n] = s;
             max_s = @max(max_s, s);
             n += 1;
@@ -162,14 +209,21 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
         n = 0;
         for (sel) |g| {
             for (g * gsz..g * gsz + gsz) |t| {
-                axpy(w[n] * inv_sum, V[t * kv_dim + kvh * hd ..][0..hd], oh);
+                axpyT(T, w[n] * inv_sum, V[t * kv_dim + kvh * hd ..][0..hd], oh);
                 n += 1;
             }
         }
         for (tail_start..n_tok) |t| {
-            axpy(w[n] * inv_sum, V[t * kv_dim + kvh * hd ..][0..hd], oh);
+            axpyT(T, w[n] * inv_sum, V[t * kv_dim + kvh * hd ..][0..hd], oh);
             n += 1;
         }
     }
-    for (attn_out, gate) |*o, g| o.* *= sigmoid(g);
+}
+
+fn dotT(comptime T: type, a: []const f32, b: []const T) f32 {
+    return if (T == u16) dotBf16(a, b) else dot(a, b);
+}
+
+fn axpyT(comptime T: type, w: f32, b: []const T, y: []f32) void {
+    if (T == u16) axpyBf16(w, b, y) else axpy(w, b, y);
 }

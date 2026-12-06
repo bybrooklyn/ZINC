@@ -60,3 +60,26 @@ test "prefill matches step-by-step, across chunk sizes, with and without threads
     try testing.expectEqual(@as(u64, 0), gpu.misses);
     try testing.expect(!gpu.failed);
 }
+
+test "a BF16 KV cache stays close to an f32 one" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, tiny.golden, .{});
+    defer parsed.deinit();
+    var a = try model_zig.State.init(gpa, &model);
+    defer a.deinit();
+    var b = try model_zig.State.init(gpa, &model);
+    defer b.deinit();
+    a.kv_f32 = true;
+    var worst: f32 = 0;
+    for (parsed.value.object.get("tokens").?.array.items) |v| {
+        const x = (try model.step(&a, @intCast(v.integer), true)).?;
+        const y = (try model.step(&b, @intCast(v.integer), true)).?;
+        for (x, y) |p, q| worst = @max(worst, @abs(p - q) / (1 + @abs(p)));
+    }
+    try testing.expect(worst > 0 and worst < 2e-2);
+}
