@@ -131,13 +131,15 @@ pub const Batch = struct {
 
 /// `step` for n tokens at once (x and out are [n][H]): each routed expert is read once
 /// and applied to every token that chose it.
-pub fn batch(c: *const Config, st: *State, m: *const Moe, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
+pub fn batch(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
     const H = c.hidden_size;
     const E = c.num_experts;
     const I = c.moe_inter;
     const k = c.top_k;
     st.matmat(m.router, n, x[0 .. n * H], b.logits[0 .. n * E]);
     for (0..n) |t| route(c, b.logits[t * E ..][0..E], b.sel[t * k ..][0..k], b.wts[t * k ..][0..k]);
+
+    if (st.calib) |cb| for (0..n) |t| cb.addToken(li, x[t * H ..][0..H]);
 
     // group the n*k (token, expert) slots by expert
     @memset(b.start, 0);
@@ -169,10 +171,12 @@ pub fn batch(c: *const Config, st: *State, m: *const Moe, b: *const Batch, n: us
         const ne = slots.len;
         if (ne == 0) continue;
         for (slots, 0..) |slot, j| @memcpy(b.xs[j * H ..][0..H], x[(slot / k) * H ..][0..H]);
+        if (st.calib) |cb| for (0..ne) |j| cb.addGateUp(li, e, b.xs[j * H ..][0..H]);
         matmat.run(st.pool, wgu.rowsView(e * 2 * I, 2 * I), ne, b.xs[0 .. ne * H], b.gu[0 .. ne * 2 * I]);
         for (0..ne) |j| {
             const g = b.gu[j * 2 * I ..][0 .. 2 * I];
             for (b.act[j * I ..][0..I], g[0..I], g[I..]) |*a, gv, u| a.* = silu(gv) * u;
+            if (st.calib) |cb| cb.addDown(li, e, b.act[j * I ..][0..I]);
         }
         matmat.run(st.pool, wdn.rowsView(e * H, H), ne, b.act[0 .. ne * I], b.ys[0 .. ne * H]);
         for (slots, 0..) |slot, j| axpy(b.wts[slot], b.ys[j * H ..][0..H], out[(slot / k) * H ..][0..H]);

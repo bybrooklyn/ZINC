@@ -8,6 +8,7 @@ const Pool = @import("pool.zig").Pool;
 const Gpu = @import("gpu.zig").Gpu;
 const qmat = @import("qmat.zig");
 const mm = @import("matmat.zig");
+const Calib = @import("calib.zig").Calib;
 
 /// Matrices smaller than this many weights are not worth a dispatch.
 const par_threshold = 1 << 20;
@@ -36,6 +37,8 @@ pub const State = struct {
     bf16_experts: bool = false,
     /// Read ahead the experts a token routes to (for weights that are not all in RAM).
     prefetch: bool = false,
+    /// Gather expert input statistics during prefill (q4z calib).
+    calib: ?*Calib = null,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
     kv_f32: bool = false,
     /// Tokens per prefill chunk: more reads each expert fewer times but needs more scratch.

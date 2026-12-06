@@ -5,9 +5,10 @@ const Format = qwen4.qmat.Format;
 const xwrite = qwen4.xwrite;
 
 const usage =
-    \\usage: q4z quant --model DIR --out FILE [--gate-up F] [--down F] [--threads N]
+    \\usage: q4z quant --model DIR --out FILE [--gate-up F] [--down F] [--imatrix FILE] [--threads N]
     \\       q4z quant --model DIR --measure LAYER [--threads N]
     \\  F is t (ternary), 2, 3 or 4 bits, optionally /128 or /256 for the group size (default 3/64)
+    \\  --imatrix weights errors by input importance from `q4z calib`
     \\  --measure prints the weight error of each format on 32 of that layer's experts
     \\
 ;
@@ -17,6 +18,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var dir: ?[]const u8 = null;
     var path: ?[]const u8 = null;
     var measure: ?usize = null;
+    var imatrix: ?[]const u8 = null;
     var gu: Format = .{ .bits = 3, .levels = 8 };
     var dn: Format = gu;
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
@@ -32,6 +34,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             dn = load.parseFormat(v) orelse return bad(out);
         } else if (std.mem.eql(u8, a, "--threads")) {
             threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
+        } else if (std.mem.eql(u8, a, "--imatrix")) {
+            imatrix = v;
         } else return bad(out);
     }
     if (i != args.len or dir == null or (path == null) == (measure == null)) return bad(out);
@@ -47,6 +51,20 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer pool.destroy();
 
     if (measure) |li| return measureLayer(gpa, pool, &model, li, out);
+
+    const c = &model.cfg;
+    var cal: ?qwen4.calib.Calib = null;
+    defer if (cal) |*cb| cb.deinit();
+    if (imatrix) |p| {
+        const bytes = ckpt.mapFile(io, p) catch {
+            try out.print("q4z quant: cannot open '{s}'\n", .{p});
+            return fail(out);
+        };
+        cal = qwen4.calib.Calib.load(gpa, bytes, c.numLayers(), c.num_experts, c.hidden_size, c.moe_inter, qwen4.xfile.fingerprint(&model)) catch {
+            try out.print("q4z quant: '{s}' is not calibration data for this model\n", .{p});
+            return fail(out);
+        };
+    }
 
     const l = qwen4.xfile.Layout.forModel(&model, gu, dn);
     try out.print("q4z quant: gate_up {s}/{d}, down {s}/{d}: {d:.2} GiB -> {s}\n", .{ load.name(gu), gu.group, load.name(dn), dn.group, @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path.? });
@@ -66,14 +84,19 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     };
     var sink: Sink = .{ .f = f, .io = io };
     const t0 = std.Io.Timestamp.now(io, .awake);
-    const tot = try xwrite.fill(gpa, pool, &model, l, .{}, true, &sink, out);
+    const tot = try xwrite.fill(gpa, pool, &model, l, .{}, if (cal) |*cb| cb else null, true, &sink, out);
     try f.sync(io);
     try cwd.rename(tmp, cwd, path.?, io);
     ok = true;
     const secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
-    try out.print("done in {d:.0}s: relative weight error gate_up {e:.3}, down {e:.3}\n", .{ secs, tot.gate_up.rel(), tot.down.rel() });
+    try out.print("done in {d:.0}s: relative {s}error gate_up {e:.3}, down {e:.3}\n", .{ secs, if (cal != null) "importance-weighted " else "weight ", tot.gate_up.rel(), tot.down.rel() });
     try out.flush();
     return 0;
+}
+
+fn fail(out: *std.Io.Writer) !u8 {
+    try out.flush();
+    return 4;
 }
 
 fn bad(out: *std.Io.Writer) !u8 {

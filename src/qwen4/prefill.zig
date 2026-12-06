@@ -107,7 +107,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32) !void {
             }
             inject(H, c.hc_count, &ch, n);
             pre(c, st, &layer.mlp_hc, &ch, n, true);
-            moe.batch(c, st, &layer.moe, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
+            moe.batch(c, st, &layer.moe, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
             inject(H, c.hc_count, &ch, n);
         }
         st.streams = row(ch.streams, n - 1, H4);

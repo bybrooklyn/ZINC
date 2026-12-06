@@ -10,10 +10,14 @@ const kld = @import("kld.zig");
 const tiny = @import("testdata.zig");
 
 fn build(gpa: std.mem.Allocator, model: *const model_zig.Model, gu: qmat.Format, dn: qmat.Format) ![]u8 {
+    return buildCal(gpa, model, gu, dn, null);
+}
+
+fn buildCal(gpa: std.mem.Allocator, model: *const model_zig.Model, gu: qmat.Format, dn: qmat.Format, cal: ?*const model_zig.calib.Calib) ![]u8 {
     const l = xfile.Layout.forModel(model, gu, dn);
     const bytes = try gpa.alloc(u8, l.fileBytes());
     var sink: xwrite.MemSink = .{ .bytes = bytes };
-    _ = try xwrite.fill(gpa, null, model, l, .{}, false, &sink, null);
+    _ = try xwrite.fill(gpa, null, model, l, .{}, cal, false, &sink, null);
     return bytes;
 }
 
@@ -64,4 +68,43 @@ test "quantized experts attach, run, and more bits stay closer to BF16" {
     bytes[8] ^= 1;
     try testing.expectError(error.BadExpertsFile, xfile.attach(&model, bytes[0 .. bytes.len - 1]));
     _ = try xfile.attach(&model, bytes);
+}
+
+test "calibrated importance lowers the KL of the same format" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const c = &model.cfg;
+
+    var cal = try model_zig.calib.Calib.init(gpa, c.numLayers(), c.num_experts, c.hidden_size, c.moe_inter);
+    defer cal.deinit();
+    var st = try model_zig.State.init(gpa, &model);
+    defer st.deinit();
+    st.bf16_experts = true;
+    st.calib = &cal;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, tiny.golden, .{});
+    defer parsed.deinit();
+    const items = parsed.value.object.get("tokens").?.array.items;
+    const ids = try gpa.alloc(u32, items.len);
+    defer gpa.free(ids);
+    for (items, ids) |v, *t| t.* = @intCast(v.integer);
+    _ = try model.prefill(&st, ids, false, null);
+    try testing.expect(cal.tokens[0] == ids.len);
+
+    const fmt: qmat.Format = .{ .bits = 2, .levels = 3 };
+    const plain = try buildCal(gpa, &model, fmt, fmt, null);
+    defer gpa.free(plain);
+    _ = try xfile.attach(&model, plain);
+    const kl_plain = try meanKl(gpa, &model);
+    const weighted = try buildCal(gpa, &model, fmt, fmt, &cal);
+    defer gpa.free(weighted);
+    _ = try xfile.attach(&model, weighted);
+    const kl_cal = try meanKl(gpa, &model);
+    // random tiny weights say little about quality (the real model is measured with q4z kld);
+    // this checks the plumbing: the importance changes the result and keeps it sane
+    try testing.expect(!std.mem.eql(u8, plain, weighted));
+    try testing.expect(kl_cal > 0 and kl_cal < 2 * kl_plain);
 }

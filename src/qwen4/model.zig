@@ -34,6 +34,7 @@ pub const quantize = @import("quantize.zig");
 pub const xfile = @import("xfile.zig");
 pub const xwrite = @import("xwrite.zig");
 pub const kld = @import("kld.zig");
+pub const calib = @import("calib.zig");
 pub const testdata = @import("testdata.zig");
 pub const diag = @import("diag.zig");
 const Mat = mat.Mat;

@@ -5,6 +5,7 @@ const Pool = @import("pool.zig").Pool;
 const qmat = @import("qmat.zig");
 const quantize = @import("quantize.zig");
 const xfile = @import("xfile.zig");
+const Calib = @import("calib.zig").Calib;
 
 /// Squared error and energy of what was quantized; err / energy is the relative weight error.
 pub const Stats = struct {
@@ -41,7 +42,7 @@ pub fn rows(pool: ?*Pool, fmt: qmat.Format, opts: quantize.Options, m: Mat, r0: 
             for (t * j.chunk..end) |i| {
                 const row = w[0..j.m.cols];
                 j.m.row(j.r0 + i, row);
-                for (row) |v| j.stats[t].energy += v * v;
+                for (row, 0..) |v, c| j.stats[t].energy += (if (j.opts.imp) |imp| imp[c] else 1) * v * v;
                 j.stats[t].err += quantize.row(j.fmt, j.opts, row, j.out[i * rb ..][0..rb]);
             }
         }
@@ -58,12 +59,19 @@ pub const Totals = struct { gate_up: Stats = .{}, down: Stats = .{} };
 
 /// Quantize every expert into `sink`, which takes `put(offset, bytes)`. Reports per layer to `log`.
 /// `release` drops each source expert's pages when done (mmap'd checkpoints only).
-pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, l: xfile.Layout, opts: quantize.Options, release: bool, sink: anytype, log: ?*std.Io.Writer) !Totals {
+/// With `calib`, errors are weighted by each expert's input importance.
+pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, l: xfile.Layout, opts: quantize.Options, calib: ?*const Calib, release: bool, sink: anytype, log: ?*std.Io.Writer) !Totals {
     const I2 = 2 * l.inter;
     const gu_bytes = I2 * l.gate_up.rowBytes(l.hidden);
     const dn_bytes = l.hidden * l.down.rowBytes(l.inter);
     const buf = try gpa.alloc(u8, @max(gu_bytes, dn_bytes));
     defer gpa.free(buf);
+    const imp_gu = try gpa.alloc(f32, l.hidden);
+    defer gpa.free(imp_gu);
+    const imp_dn = try gpa.alloc(f32, l.inter);
+    defer gpa.free(imp_dn);
+    var o_gu = opts;
+    var o_dn = opts;
     var tot: Totals = .{};
     for (model.layers, 0..) |*layer, li| {
         const at = l.layerOffset(li);
@@ -75,9 +83,15 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, l: xfile.
                 layer.moe.gate_up.rowsView((e + 1) * I2, I2).willNeed();
                 layer.moe.down.rowsView((e + 1) * l.hidden, l.hidden).willNeed();
             }
-            layer_tot.gate_up.add(rows(pool, l.gate_up, opts, layer.moe.gate_up, e * I2, I2, buf[0..gu_bytes]));
+            if (calib) |cb| {
+                cb.importance(li, e, false, imp_gu);
+                cb.importance(li, e, true, imp_dn);
+                o_gu.imp = imp_gu;
+                o_dn.imp = imp_dn;
+            }
+            layer_tot.gate_up.add(rows(pool, l.gate_up, o_gu, layer.moe.gate_up, e * I2, I2, buf[0..gu_bytes]));
             try sink.put(at + e * gu_bytes, buf[0..gu_bytes]);
-            layer_tot.down.add(rows(pool, l.down, opts, layer.moe.down, e * l.hidden, l.hidden, buf[0..dn_bytes]));
+            layer_tot.down.add(rows(pool, l.down, o_dn, layer.moe.down, e * l.hidden, l.hidden, buf[0..dn_bytes]));
             try sink.put(at + l.gateUpBytes() + e * dn_bytes, buf[0..dn_bytes]);
             if (release) {
                 gu.dontNeed();

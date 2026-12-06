@@ -93,3 +93,34 @@ test "fitted scales beat plain rounding, and more bits mean less error" {
         try testing.expectApproxEqRel(fitted, e / energy, 1e-6);
     }
 }
+
+test "importance-weighted fitting lowers the output error when inputs differ in scale" {
+    var prng = std.Random.DefaultPrng.init(11);
+    const rnd = prng.random();
+    const cols = 256;
+    const fmt: qmat.Format = .{ .bits = 2, .levels = 3 };
+    var scale: [cols]f32 = undefined;
+    var imp: [cols]f32 = undefined;
+    for (&scale, &imp) |*s, *m| {
+        s.* = @exp(2.0 * rnd.floatNorm(f32)); // column scales spread over orders of magnitude
+        m.* = s.* * s.*;
+    }
+    var err_plain: f64 = 0;
+    var err_imp: f64 = 0;
+    var w: [cols]f32 = undefined;
+    var buf: [256]u8 = undefined;
+    var deq: [cols]f32 = undefined;
+    for (0..64) |_| {
+        for (&w) |*v| v.* = rnd.floatNorm(f32);
+        for ([_]?[]const f32{ null, &imp }, 0..) |m, k| {
+            const out = buf[0..fmt.rowBytes(cols)];
+            _ = quantize.row(fmt, .{ .imp = m }, &w, out);
+            qmat.dequantRow(.{ .fmt = fmt, .rows = 1, .cols = cols, .data = out }, 0, &deq);
+            // expected squared output error for x with independent columns of those scales
+            var e: f64 = 0;
+            for (w, deq, imp) |a, b, s2| e += s2 * (a - b) * (a - b);
+            if (k == 0) err_plain += e else err_imp += e;
+        }
+    }
+    try std.testing.expect(err_imp < 0.9 * err_plain);
+}
