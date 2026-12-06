@@ -1,0 +1,80 @@
+// y = W x for one token. W row-major [rows, cols] in bf16, f16 or f32; x, y f32.
+// Rebuild matvec.ptx with `zig build ptx`.
+#include <cuda_fp16.h>
+
+enum { BF16, F16, F32 };
+
+template <int E> __device__ __forceinline__ float elem(const void *w, size_t i) {
+    if (E == F32) return ((const float *)w)[i];
+    unsigned short b = ((const unsigned short *)w)[i];
+    if (E == BF16) return __uint_as_float((unsigned)b << 16);
+    return __half2float(__ushort_as_half(b));
+}
+
+template <int E> __device__ __forceinline__ float half2dot(unsigned v, float a, float b) {
+    if (E == BF16) return __uint_as_float(v << 16) * a + __uint_as_float(v & 0xffff0000u) * b;
+    return __half2float(__ushort_as_half((unsigned short)v)) * a +
+           __half2float(__ushort_as_half((unsigned short)(v >> 16))) * b;
+}
+
+// Partial dot of one row, threads t, t+n, t+2n, ... of a group of n.
+template <int E> __device__ float rowPart(const void *w, const float *x, size_t row, unsigned cols, unsigned t, unsigned n) {
+    float acc = 0.f;
+    size_t base = row * cols;
+    if (E != F32 && (cols & 7) == 0) {
+        const uint4 *r = (const uint4 *)((const unsigned short *)w + base);
+        for (unsigned j = t; j < cols / 8; j += n) {
+            uint4 v = r[j];
+            float4 a = ((const float4 *)x)[2 * j], b = ((const float4 *)x)[2 * j + 1];
+            acc += half2dot<E>(v.x, a.x, a.y) + half2dot<E>(v.y, a.z, a.w) +
+                   half2dot<E>(v.z, b.x, b.y) + half2dot<E>(v.w, b.z, b.w);
+        }
+    } else if (E == F32 && (cols & 3) == 0) {
+        const float4 *r = (const float4 *)((const float *)w + base);
+        for (unsigned j = t; j < cols / 4; j += n) {
+            float4 v = r[j], a = ((const float4 *)x)[j];
+            acc += v.x * a.x + v.y * a.y + v.z * a.z + v.w * a.w;
+        }
+    } else {
+        for (unsigned j = t; j < cols; j += n) acc += elem<E>(w, base + j) * x[j];
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float warpSum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    return v;
+}
+
+// One warp per row: for matrices with many rows.
+template <int E> __device__ void warpRows(const void *w, const float *x, float *y, unsigned rows, unsigned cols) {
+    unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    float s = warpSum(rowPart<E>(w, x, row, cols, lane, 32));
+    if (lane == 0) y[row] = s;
+}
+
+// One block (256 threads) per row: for matrices with few rows.
+template <int E> __device__ void blockRows(const void *w, const float *x, float *y, unsigned cols) {
+    __shared__ float part[8];
+    float s = warpSum(rowPart<E>(w, x, blockIdx.x, cols, threadIdx.x, blockDim.x));
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x / 32] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        s = threadIdx.x < blockDim.x / 32 ? part[threadIdx.x] : 0.f;
+        s = warpSum(s);
+        if (threadIdx.x == 0) y[blockIdx.x] = s;
+    }
+}
+
+#define MV(E, name)                                                                                    \
+    extern "C" __global__ void mv_warp_##name(const void *w, const float *x, float *y, unsigned r, unsigned c) { \
+        warpRows<E>(w, x, y, r, c);                                                                    \
+    }                                                                                                  \
+    extern "C" __global__ void mv_block_##name(const void *w, const float *x, float *y, unsigned r, unsigned c) { \
+        (void)r;                                                                                       \
+        blockRows<E>(w, x, y, c);                                                                      \
+    }
+MV(BF16, bf16)
+MV(F16, f16)
+MV(F32, f32)

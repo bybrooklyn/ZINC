@@ -32,6 +32,16 @@ pub const Mat = struct {
         std.posix.madvise(@ptrFromInt(start), len, std.posix.MADV.WILLNEED) catch {};
     }
 
+    /// Drop this matrix's pages from the process (it lives in VRAM now). mmap'd files only.
+    pub fn dontNeed(self: Mat) void {
+        if (@import("builtin").os.tag != .linux or self.data.len == 0) return;
+        const page = std.heap.pageSize();
+        const start = std.mem.alignForward(usize, @intFromPtr(self.data.ptr), page);
+        const end = std.mem.alignBackward(usize, @intFromPtr(self.data.ptr) + self.data.len, page);
+        if (end <= start) return;
+        std.posix.madvise(@ptrFromInt(start), end - start, std.posix.MADV.DONTNEED) catch {};
+    }
+
     pub fn row(self: Mat, r: usize, out: []f32) void {
         std.debug.assert(r < self.rows and out.len == self.cols);
         const stride = self.cols * self.elemSize();

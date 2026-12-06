@@ -1,0 +1,88 @@
+const std = @import("std");
+const testing = std.testing;
+const mat = @import("mat.zig");
+const Mat = mat.Mat;
+const Gpu = @import("gpu.zig").Gpu;
+const offload = @import("offload.zig");
+const model_zig = @import("model.zig");
+const golden = @import("golden_test.zig");
+const tiny = @import("testdata.zig");
+const safetensors = @import("../pack/safetensors.zig");
+
+fn gpuOrSkip() !*Gpu {
+    return Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+}
+
+test "GPU matvec matches the CPU kernel: every encoding, odd widths, both kernels" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    // buffers must outlive the GPU's record of their addresses
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x6b0);
+    const rnd = prng.random();
+
+    for ([_]usize{ 1, 15, 16, 17, 64, 131, 2048 }) |cols| {
+        for ([_]usize{ 3, 1030 }) |rows| {
+            const x = try a.alloc(f32, cols);
+            for (x) |*v| v.* = rnd.floatNorm(f32);
+            const want = try a.alloc(f32, rows);
+            const got = try a.alloc(f32, rows);
+            inline for (comptime std.meta.tags(Mat.Enc)) |enc| {
+                const raw = try a.alloc(u8, rows * cols * @as(usize, if (enc == .f32) 4 else 2));
+                switch (enc) {
+                    .bf16 => for (std.mem.bytesAsSlice(u16, raw)) |*v| {
+                        v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+                    },
+                    .f16 => for (std.mem.bytesAsSlice(f16, raw)) |*v| {
+                        v.* = @floatCast(rnd.floatNorm(f32));
+                    },
+                    .f32 => for (std.mem.bytesAsSlice(f32, raw)) |*v| {
+                        v.* = rnd.floatNorm(f32);
+                    },
+                }
+                const m: Mat = .{ .enc = enc, .rows = rows, .cols = cols, .data = raw };
+                try gpu.upload(m);
+                mat.matvec(m, x, want);
+                for ([_]@TypeOf(gpu.kind){ .warp, .block }) |kind| {
+                    gpu.kind = kind;
+                    @memset(got, std.math.nan(f32));
+                    try testing.expect(gpu.matvec(m, x, got));
+                    for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4 * @max(1.0, @abs(w)));
+                }
+                // a row range of a resident matrix runs on the GPU too
+                const view = m.rowsView(1, rows - 2);
+                try testing.expect(gpu.matvec(view, x, got[0 .. rows - 2]));
+                for (want[1 .. rows - 1], got[0 .. rows - 2]) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4 * @max(1.0, @abs(w)));
+            }
+        }
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "tiny Qwen4 with every matrix on the GPU matches the reference" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    var st = try model_zig.State.init(gpa, &model);
+    defer st.deinit();
+
+    const s = try offload.upload(gpu, &model, .{ .experts = true, .reserve = 0 });
+    try testing.expectEqual(@as(u64, 0), s.skipped_bytes);
+    st.gpu = gpu;
+    for ([_]@TypeOf(gpu.kind){ .warp, .block }) |kind| {
+        gpu.kind = kind;
+        st.reset(&model);
+        const before = gpu.launches;
+        try golden.expectGolden(gpa, &model, &st);
+        try testing.expect(gpu.launches > before);
+        try testing.expectEqual(@as(u64, 0), gpu.misses);
+    }
+    try testing.expect(!gpu.failed);
+}

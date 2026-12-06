@@ -1,0 +1,159 @@
+const std = @import("std");
+const hal = @import("../gpu/hal.zig");
+const B = hal.Backend;
+const Mat = @import("mat.zig").Mat;
+const diag = @import("diag.zig");
+
+const ptx: [:0]const u8 = @embedFile("../gpu/matvec.ptx");
+/// Below this many rows, a block per row keeps the card busy; above, a warp per row.
+const warp_rows_min = 1024;
+
+/// Weights copied to VRAM, and one-token matvecs over them.
+pub const Gpu = struct {
+    gpa: std.mem.Allocator,
+    mod: hal.Module,
+    warp: [3]hal.Func, // indexed by Mat.Enc
+    block: [3]hal.Func,
+    stream: hal.Stream,
+    regions: std.ArrayList(Region) = .empty, // sorted by host address
+    resident_bytes: u64 = 0,
+    dx: hal.DevPtr = 0,
+    dy: hal.DevPtr = 0,
+    hx: hal.HostRing = .{},
+    hy: hal.HostRing = .{},
+    cap: usize = 0, // floats in each of dx, dy, hx, hy
+    launches: u64 = 0,
+    misses: u64 = 0, // matvecs on matrices not in VRAM
+    failed: bool = false,
+    kind: enum { auto, warp, block } = .auto, // tests force one kernel
+
+    const Region = struct { host: usize, len: usize, dev: hal.DevPtr };
+
+    pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
+        if (!B.init(ordinal)) {
+            diag.set("no CUDA device {d} (no NVIDIA driver, or no such GPU)", .{ordinal});
+            return error.NoGpu;
+        }
+        errdefer B.shutdown();
+        const mod = B.loadPtx(ptx) catch {
+            diag.set("the driver rejected the kernels (needs compute 7.5+ and a CUDA 13.5+ driver)", .{});
+            return error.NoGpu;
+        };
+        const self = try gpa.create(Gpu);
+        errdefer gpa.destroy(self);
+        self.* = .{ .gpa = gpa, .mod = mod, .warp = undefined, .block = undefined, .stream = B.createStream() orelse return error.NoGpu };
+        inline for (comptime std.meta.tags(Mat.Enc), 0..) |enc, i| {
+            self.warp[i] = try B.getFunc(mod, "mv_warp_" ++ @tagName(enc));
+            self.block[i] = try B.getFunc(mod, "mv_block_" ++ @tagName(enc));
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Gpu) void {
+        for (self.regions.items) |r| B.free(r.dev);
+        self.regions.deinit(self.gpa);
+        self.freeScratch();
+        B.destroyStream(self.stream);
+        B.unloadModule(self.mod);
+        B.shutdown();
+        self.gpa.destroy(self);
+    }
+
+    pub fn freeVram(_: *const Gpu) u64 {
+        return if (B.memInfo()) |m| m.free else 0;
+    }
+
+    /// Copy `m` to VRAM; later matvecs on it, or on a row range of it, run on the GPU.
+    pub fn upload(self: *Gpu, m: Mat) !void {
+        if (self.find(m) != null) return;
+        const dev = try B.alloc(m.data.len);
+        errdefer B.free(dev);
+        try B.upload(dev, m.data, null);
+        const r: Region = .{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev };
+        var i = self.regions.items.len;
+        while (i > 0 and self.regions.items[i - 1].host > r.host) i -= 1;
+        try self.regions.insert(self.gpa, i, r);
+        self.resident_bytes += m.data.len;
+    }
+
+    pub fn find(self: *const Gpu, m: Mat) ?hal.DevPtr {
+        const p = @intFromPtr(m.data.ptr);
+        var lo: usize = 0;
+        var hi = self.regions.items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (self.regions.items[mid].host <= p) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0) return null;
+        const r = self.regions.items[lo - 1];
+        if (p + m.data.len > r.host + r.len) return null;
+        return r.dev + (p - r.host);
+    }
+
+    /// y = m x on the GPU when `m` is resident. False: the caller computes it.
+    pub fn matvec(self: *Gpu, m: Mat, x: []const f32, y: []f32) bool {
+        if (self.failed) return false;
+        const w = self.find(m) orelse {
+            self.misses += 1;
+            return false;
+        };
+        self.run(w, m, x, y) catch |e| {
+            self.failed = true;
+            std.debug.print("q4z: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
+            return false;
+        };
+        return true;
+    }
+
+    fn run(self: *Gpu, w: hal.DevPtr, m: Mat, x: []const f32, y: []f32) !void {
+        std.debug.assert(x.len == m.cols and y.len == m.rows);
+        try self.reserve(@max(x.len, y.len));
+        const hx: [*]f32 = @ptrCast(@alignCast(self.hx.host_ptr.?));
+        const hy: [*]f32 = @ptrCast(@alignCast(self.hy.host_ptr.?));
+        @memcpy(hx[0..x.len], x);
+        try B.upload(self.dx, std.mem.sliceAsBytes(hx[0..x.len]), self.stream);
+
+        var pw = w;
+        var px = self.dx;
+        var py = self.dy;
+        var rows: u32 = @intCast(m.rows);
+        var cols: u32 = @intCast(m.cols);
+        var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols };
+        const e = @backingInt(m.enc);
+        const use_warp = switch (self.kind) {
+            .auto => m.rows >= warp_rows_min,
+            .warp => true,
+            .block => false,
+        };
+        if (use_warp) {
+            try B.launch(self.warp[e], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, &params);
+        } else {
+            try B.launch(self.block[e], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, &params);
+        }
+        try B.download(std.mem.sliceAsBytes(hy[0..y.len]), self.dy, self.stream);
+        try B.syncStream(self.stream);
+        @memcpy(y, hy[0..y.len]);
+        self.launches += 1;
+    }
+
+    fn reserve(self: *Gpu, n: usize) !void {
+        if (n <= self.cap) return;
+        self.freeScratch();
+        const cap = std.math.ceilPowerOfTwo(usize, n) catch n;
+        self.dx = try B.alloc(cap * 4);
+        self.dy = try B.alloc(cap * 4);
+        self.hx = try B.allocHostRing(cap * 4);
+        self.hy = try B.allocHostRing(cap * 4);
+        self.cap = cap;
+    }
+
+    fn freeScratch(self: *Gpu) void {
+        if (self.dx != 0) B.free(self.dx);
+        if (self.dy != 0) B.free(self.dy);
+        if (self.hx.host_ptr != null) B.freeHostRing(&self.hx);
+        if (self.hy.host_ptr != null) B.freeHostRing(&self.hy);
+        self.dx = 0;
+        self.dy = 0;
+        self.cap = 0;
+    }
+};

@@ -172,7 +172,7 @@ const ptx_vec_add: [:0]const u8 =
 ;
 
 test "M5 HAL: live CUDA Driver API, zero-copy host ring, and sm_86 PTX kernel execution" {
-    if (!Backend.init(0)) return; // Skip cleanly on CPU-only hosts
+    if (!Backend.init(0)) return error.SkipZigTest;
     defer Backend.shutdown();
 
     const info = Backend.info() orelse return error.TestUnexpectedResult;

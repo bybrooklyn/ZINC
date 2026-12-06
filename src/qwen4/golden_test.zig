@@ -14,16 +14,8 @@ fn goldenF32(bytes: []const u8, i: usize) f32 {
     return @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));
 }
 
-test "tiny Qwen4 matches the reference on every layer, every token" {
-    const gpa = testing.allocator;
-    var ckpt = Checkpoint.init(gpa);
-    defer ckpt.deinit();
-    try ckpt.addSafetensors(tiny.model);
-    var model = try Model.init(gpa, &ckpt, tiny.config);
-    defer model.deinit();
-    var st = try State.init(gpa, &model);
-    defer st.deinit();
-
+/// Run the fixture's tokens through `st` and compare every layer and logit with the reference.
+pub fn expectGolden(gpa: std.mem.Allocator, model: *const Model, st: *State) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, tiny.golden, .{});
     defer parsed.deinit();
     const g = parsed.value.object;
@@ -54,11 +46,12 @@ test "tiny Qwen4 matches the reference on every layer, every token" {
     const n_ple_heads = (c.ngram_size - 1) * c.heads_per_ngram;
     const trace: Trace = .{ .hidden = hidden, .router = router, .groups = groups, .ple_ids = ple_ids[0..n_ple_heads] };
     st.trace = &trace;
+    defer st.trace = null;
 
     var worst_hidden: f32 = 0.0;
     var worst_logit: f32 = 0.0;
     for (tokens, 0..) |tok, t| {
-        const logits = (try model.step(&st, @intCast(tok.integer), true)).?;
+        const logits = (try model.step(st, @intCast(tok.integer), true)).?;
 
         // discrete decisions first: they localise a failure much better than a float diff
         for (want_ple[t].array.items, 0..) |want, h| {
@@ -96,12 +89,27 @@ test "tiny Qwen4 matches the reference on every layer, every token" {
         try testing.expectEqual(@as(usize, @intCast(want_argmax[t].integer)), best);
     }
     try testing.expectEqual(T, st.pos);
+}
+
+test "tiny Qwen4 matches the reference on every layer, every token" {
+    const gpa = testing.allocator;
+    var ckpt = Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    var st = try State.init(gpa, &model);
+    defer st.deinit();
+    try expectGolden(gpa, &model, &st);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, tiny.golden, .{});
+    defer parsed.deinit();
+    const tokens = parsed.value.object.get("tokens").?.array.items;
+    const T = tokens.len;
 
     // reset must return to a truly empty sequence: replaying gives identical logits
     const last = try gpa.dupe(f32, st.logits);
     defer gpa.free(last);
     st.reset(&model);
-    st.trace = null;
     for (tokens, 0..) |tok, t| _ = try model.step(&st, @intCast(tok.integer), t + 1 == T);
     try testing.expectEqualSlices(f32, last, st.logits);
 

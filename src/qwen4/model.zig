@@ -17,6 +17,8 @@ pub const State = state.State;
 pub const Trace = state.Trace;
 pub const Pool = @import("pool.zig").Pool;
 pub const Session = @import("session.zig").Session;
+pub const Gpu = @import("gpu.zig").Gpu;
+pub const offload = @import("offload.zig");
 pub const testdata = @import("testdata.zig");
 pub const diag = @import("diag.zig");
 const Mat = mat.Mat;
@@ -215,24 +217,22 @@ pub const Model = struct {
         };
     }
 
-    /// Start reading in everything that every token touches (all but experts and the n-gram table).
-    pub fn preload(self: *const Model) void {
-        self.lm_head.willNeed();
-        for ([_]*const Hyper{&self.mixer}) |h| hyperWillNeed(h);
+    /// Start reading in everything that every token touches (all but experts and the n-gram table),
+    /// except what is already in VRAM.
+    pub fn preload(self: *const Model, gpu: ?*const Gpu) void {
+        const need = struct {
+            fn f(g: ?*const Gpu, ms: []const Mat) void {
+                for (ms) |m| if (g == null or g.?.find(m) == null) m.willNeed();
+            }
+        }.f;
+        need(gpu, &.{ self.lm_head, self.mixer.down, self.mixer.up });
         for (self.layers) |*l| {
-            hyperWillNeed(&l.attn_hc);
-            hyperWillNeed(&l.mlp_hc);
-            if (l.gdn) |g| for ([_]Mat{ g.qkv, g.z, g.a, g.b, g.out }) |m| m.willNeed();
-            if (l.attn) |a| for ([_]Mat{ a.q, a.k, a.v, a.o, a.idx }) |m| m.willNeed();
-            if (l.ple) |p| for ([_]Mat{ p.key, p.value }) |m| m.willNeed();
-            for ([_]Mat{ l.moe.router, l.moe.sh_gate, l.moe.sh_up, l.moe.sh_down, l.moe.sh_scale }) |m| m.willNeed();
+            for ([_]*const Hyper{ &l.attn_hc, &l.mlp_hc }) |h| need(gpu, &.{ h.down, h.up, h.inject.? });
+            if (l.gdn) |g| need(gpu, &.{ g.qkv, g.z, g.a, g.b, g.out });
+            if (l.attn) |a| need(gpu, &.{ a.q, a.k, a.v, a.o, a.idx });
+            if (l.ple) |p| need(gpu, &.{ p.key, p.value });
+            need(gpu, &.{ l.moe.router, l.moe.sh_gate, l.moe.sh_up, l.moe.sh_down, l.moe.sh_scale });
         }
-    }
-
-    fn hyperWillNeed(h: *const Hyper) void {
-        h.down.willNeed();
-        h.up.willNeed();
-        if (h.inject) |m| m.willNeed();
     }
 
     pub fn deinit(self: *Model) void {
@@ -278,6 +278,7 @@ pub const Model = struct {
 
 test {
     _ = @import("golden_test.zig");
+    _ = @import("gpu_test.zig");
     _ = @import("math.zig");
     _ = @import("pool.zig");
     _ = @import("session.zig");

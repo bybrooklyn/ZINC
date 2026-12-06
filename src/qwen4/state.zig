@@ -5,6 +5,7 @@ const attn = @import("attn.zig");
 const ple = @import("ple.zig");
 const mat = @import("mat.zig");
 const Pool = @import("pool.zig").Pool;
+const Gpu = @import("gpu.zig").Gpu;
 
 /// Matrices smaller than this many weights are not worth a dispatch.
 const par_threshold = 1 << 20;
@@ -27,6 +28,8 @@ pub const State = struct {
     arena: std.heap.ArenaAllocator,
     pos: usize = 0,
     pool: ?*Pool = null,
+    /// Matrices resident here are multiplied on the GPU.
+    gpu: ?*Gpu = null,
     /// Read ahead the experts a token routes to (for weights that are not all in RAM).
     prefetch: bool = false,
     inv_freq: []const f32,
@@ -199,6 +202,9 @@ pub const State = struct {
     }
 
     pub fn matvec(self: *const State, m: mat.Mat, x: []const f32, y: []f32) void {
+        if (self.gpu) |g| {
+            if (g.matvec(m, x, y)) return;
+        }
         if (self.pool) |p| {
             if (m.rows * m.cols >= par_threshold) return p.matvec(m, x, y);
         }

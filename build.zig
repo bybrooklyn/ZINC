@@ -74,6 +74,12 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = lib });
     b.step("test", "Run unit, property, and oracle tests").dependOn(&b.addRunArtifact(tests).step);
 
+    // The PTX is committed so building needs no CUDA toolkit; this regenerates it.
+    const nvcc = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_75", "-O3" });
+    nvcc.addFileArg(b.path("src/gpu/matvec.cu"));
+    nvcc.addArgs(&.{ "-o", "src/gpu/matvec.ptx" });
+    b.step("ptx", "Rebuild src/gpu/matvec.ptx with nvcc (set NVCC to its path)").dependOn(&nvcc.step);
+
     const check = b.step("check", "Compile the tests and the binary without running anything");
     check.dependOn(&tests.step);
     check.dependOn(&exe.step);
