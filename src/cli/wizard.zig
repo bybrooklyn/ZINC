@@ -18,7 +18,7 @@ pub fn findNvcc(io: std.Io) ?[]const u8 {
 pub const SavedConfig = struct {
     cpu_only: bool = false,
     gpu_ordinal: c_int = 0,
-    /// Reduce prompts to printable ASCII before tokenizing (off by default).
+    /// Filter prompt text before tokenizing (off by default).
     ascii_only: bool = false,
 };
 
@@ -113,7 +113,7 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     var in_buf: [64]u8 = undefined;
     const raw = readAnswer(&in_buf);
 
-    try out.print("Strip non-ASCII characters from prompts (accents and typographic punctuation become ASCII, other scripts are dropped)? [y/N]: ", .{});
+    try out.print("Filter prompt text to ASCII (replace accents and punctuation, drop other scripts)? [y/N]: ", .{});
     try out.flush();
     var yn_buf: [16]u8 = undefined;
     const yn = readAnswer(&yn_buf);

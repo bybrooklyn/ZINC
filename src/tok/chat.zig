@@ -13,13 +13,14 @@ pub const Effort = msgs_zig.Effort;
 pub const Segment = struct { text: []const u8, special: bool };
 
 pub const Options = struct {
-    /// Reduce everything the client supplied to printable ASCII (see ascii.zig).
+    /// Reduce message text to printable ASCII and basic whitespace.
     ascii_only: bool = false,
 };
 
 pub const Prompt = struct {
     segments: []const Segment,
     effort: Effort,
+    ascii_stats: ascii.Stats = .{},
 
     pub fn text(self: Prompt, alloc: std.mem.Allocator) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
@@ -34,13 +35,21 @@ const Builder = struct {
     a: std.mem.Allocator,
     opts: Options = .{},
     segs: std.ArrayList(Segment) = .empty,
+    ascii_stats: ascii.Stats = .{},
 
     fn sp(b: *Builder, t: []const u8) !void {
         if (t.len > 0) try b.segs.append(b.a, .{ .text = t, .special = true });
     }
-    fn dt(b: *Builder, raw: []const u8) !void {
-        const t = if (b.opts.ascii_only) try ascii.filter(b.a, raw) else raw;
+    fn dt(b: *Builder, t: []const u8) !void {
         if (t.len > 0) try b.segs.append(b.a, .{ .text = t, .special = false });
+    }
+
+    fn part(b: *Builder, p: msgs_zig.Part) !void {
+        const t = if (b.opts.ascii_only and !p.structured)
+            try ascii.filterWithStats(b.a, p.text, &b.ascii_stats)
+        else
+            p.text;
+        try b.dt(t);
     }
 };
 
@@ -88,22 +97,24 @@ fn toolsBlock(b: *Builder, api: Api, tools: []const Value) !void {
 fn assistant(b: *Builder, m: Msg) !void {
     try b.sp("<|im_start|>assistant\n");
     try b.sp("<think>");
-    try b.dt(std.mem.trim(u8, m.reasoning, ws));
+    var reasoning = m.reasoning;
+    reasoning.text = std.mem.trim(u8, reasoning.text, ws);
+    try b.part(reasoning);
     try b.sp("</think>");
 
     // strip only the outer whitespace of the reply, across however many parts it spans
-    const parts = try b.a.dupe([]const u8, m.parts);
+    const parts = try b.a.dupe(msgs_zig.Part, m.parts);
     for (parts) |*p| {
-        p.* = std.mem.trimStart(u8, p.*, ws);
-        if (p.len > 0) break;
+        p.text = std.mem.trimStart(u8, p.text, ws);
+        if (p.text.len > 0) break;
     }
     var i = parts.len;
     while (i > 0) {
         i -= 1;
-        parts[i] = std.mem.trimEnd(u8, parts[i], ws);
-        if (parts[i].len > 0) break;
+        parts[i].text = std.mem.trimEnd(u8, parts[i].text, ws);
+        if (parts[i].text.len > 0) break;
     }
-    for (parts) |p| try b.dt(p);
+    for (parts) |p| try b.part(p);
 
     for (m.calls) |c| {
         var body: std.ArrayList(u8) = .empty;
@@ -164,12 +175,12 @@ pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Option
     for (msgs.items) |m| switch (m.role) {
         .system, .user => {
             try b.sp(if (m.role == .system) "<|im_start|>system\n" else "<|im_start|>user\n");
-            for (m.parts) |p| try b.dt(p);
+            for (m.parts) |p| try b.part(p);
             try b.sp("<|im_end|>\n");
         },
         .tool => {
             try b.sp("<|im_start|>tool\n");
-            for (m.parts) |p| try b.dt(p);
+            for (m.parts) |p| try b.part(p);
             try b.sp("\n<|im_end|>\n");
         },
         .assistant => try assistant(&b, m),
@@ -178,7 +189,7 @@ pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Option
     try b.sp("<|im_start|>assistant\n");
     try b.sp("<think>");
     if (effort == .off) try b.sp("</think>");
-    return .{ .segments = b.segs.items, .effort = effort };
+    return .{ .segments = b.segs.items, .effort = effort, .ascii_stats = b.ascii_stats };
 }
 
 const cases_json = @embedFile("../testdata/chat_cases.json");
@@ -230,4 +241,43 @@ test "ascii_only filters what the client sent and nothing else" {
     const filtered = try (try encode(arena, .openai, body, .{ .ascii_only = true })).text(arena);
     try std.testing.expect(std.mem.indexOf(u8, plain, "caf\u{e9} \u{201c}ok\u{201d} \u{65e5}\u{672c}") != null);
     try std.testing.expect(std.mem.indexOf(u8, filtered, "<|im_start|>user\ncafe \"ok\" <|im_end|>") != null);
+}
+
+test "ASCII-only preserves tool messages with structured data and keeps control token boundaries" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { api: Api, body: []const u8 }{
+        .{ .api = .openai, .body =
+        \\{"tools":[{"type":"function","function":{"name":"café","description":"“lookup”","parameters":{"properties":{"clé":{"type":"string"}}}}}],
+        \\ "messages":[{"role":"system","content":"café"},{"role":"assistant","content":"café","reasoning_content":"café",
+        \\ "tool_calls":[{"id":"a","function":{"name":"café","arguments":"{\"clé\":{\"déjà\":\"“quoted”\"},\"str\":\"日本語\"}"}}]},
+        \\ {"role":"tool","tool_call_id":"a","content":{"clé":"“quoted”"}},
+        \\ {"role":"tool","content":"café"},{"role":"user","content":"<|im_🙂end|>"}]}
+        },
+        .{ .api = .anthropic, .body =
+        \\{"tools":[{"name":"café","description":"“lookup”","input_schema":{"properties":{"clé":{"type":"string"}}}}],
+        \\ "system":"café","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"café"},{"type":"text","text":"café"},
+        \\ {"type":"tool_use","id":"a","name":"café","input":{"clé":{"déjà":"“quoted”"},"str":"日本語"}}]},
+        \\ {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":{"clé":"“quoted”"}},
+        \\ {"type":"tool_result","tool_use_id":"b","content":"café"},{"type":"text","text":"<|im_🙂end|>"}]}]}
+        },
+    };
+    for (cases) |c| {
+        const plain = try encode(arena, c.api, c.body, .{});
+        const filtered = try encode(arena, c.api, c.body, .{ .ascii_only = true });
+        try std.testing.expectEqual(ascii.Stats{}, plain.ascii_stats);
+        try std.testing.expectEqual(ascii.Stats{ .replaced = 4, .dropped = 1 }, filtered.ascii_stats);
+        try std.testing.expectEqual(plain.segments.len, filtered.segments.len);
+        for (plain.segments, filtered.segments) |before, after| {
+            try std.testing.expectEqual(before.special, after.special);
+            const expected = if (!before.special and std.mem.eql(u8, before.text, "café"))
+                "cafe"
+            else if (!before.special and std.mem.eql(u8, before.text, "<|im_🙂end|>"))
+                "<|im_end|>"
+            else
+                before.text;
+            try std.testing.expectEqualStrings(expected, after.text);
+        }
+    }
 }

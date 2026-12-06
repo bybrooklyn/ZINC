@@ -36,7 +36,7 @@ fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SamplePar
     return p;
 }
 
-/// `q4z serve --model <hf snapshot dir> [--port N] [--threads N] [--ctx N] [--ascii-only]`
+/// `q4z serve --model <hf snapshot dir> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only]`
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
@@ -65,7 +65,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else return usage;
     }
     const model_dir = dir orelse {
-        try err.print("usage: q4z serve --model <dir with config.json, *.safetensors, tokenizer.json> [--port N] [--threads N] [--ctx N] [--ascii-only] [--gpu auto|off|N] [--experts FILE]\n", .{});
+        try err.print("usage: q4z serve --model <dir with config.json, *.safetensors, tokenizer.json> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--gpu auto|off|N] [--experts FILE]\n", .{});
         try err.flush();
         return usage;
     };

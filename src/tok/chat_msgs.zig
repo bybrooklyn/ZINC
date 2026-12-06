@@ -10,10 +10,12 @@ pub const Role = enum { system, user, assistant, tool };
 
 pub const Call = struct { id: ?[]const u8 = null, name: []const u8, args: ?Obj = null };
 
+pub const Part = struct { text: []const u8, structured: bool = false };
+
 pub const Msg = struct {
     role: Role,
-    parts: []const []const u8 = &.{},
-    reasoning: []const u8 = "",
+    parts: []const Part = &.{},
+    reasoning: Part = .{ .text = "" },
     calls: []const Call = &.{},
     call_id: ?[]const u8 = null,
 };
@@ -26,24 +28,24 @@ fn str(o: Obj, key: []const u8) ?[]const u8 {
 }
 
 /// Message content as its text parts. Images and other media are not supported.
-fn textParts(a: std.mem.Allocator, v: ?Value) Error![]const []const u8 {
+fn textParts(a: std.mem.Allocator, v: ?Value) Error![]const Part {
     const val = v orelse return &.{};
-    var list: std.ArrayList([]const u8) = .empty;
+    var list: std.ArrayList(Part) = .empty;
     switch (val) {
         .null => {},
-        .string => |s| try list.append(a, s),
+        .string => |s| try list.append(a, .{ .text = s }),
         .array => |arr| for (arr.items) |item| switch (item) {
-            .string => |s| try list.append(a, s),
+            .string => |s| try list.append(a, .{ .text = s }),
             .object => |o| {
                 if (!std.mem.eql(u8, str(o, "type") orelse "", "text")) return Error.UnsupportedContent;
-                try list.append(a, str(o, "text") orelse "");
+                try list.append(a, .{ .text = str(o, "text") orelse "" });
             },
             else => return Error.UnsupportedContent,
         },
         else => {
             var out: std.ArrayList(u8) = .empty;
             try pyjson.dumps(a, &out, val);
-            try list.append(a, out.items);
+            try list.append(a, .{ .text = out.items, .structured = true });
         },
     }
     return list.items;
@@ -76,7 +78,12 @@ pub fn fromOpenAi(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Err
         const role: Role = if (std.mem.eql(u8, role_s, "developer")) .system else std.meta.stringToEnum(Role, role_s) orelse return Error.UnsupportedRole;
         var msg: Msg = .{ .role = role, .parts = try textParts(a, m.get("content")) };
         if (role == .assistant) {
-            msg.reasoning = try std.mem.concat(a, u8, try textParts(a, m.get("reasoning_content") orelse m.get("reasoning")));
+            var reasoning: std.ArrayList(u8) = .empty;
+            for (try textParts(a, m.get("reasoning_content") orelse m.get("reasoning"))) |part| {
+                try reasoning.appendSlice(a, part.text);
+                msg.reasoning.structured = part.structured;
+            }
+            msg.reasoning.text = reasoning.items;
             var calls: std.ArrayList(Call) = .empty;
             for (array(m, "tool_calls")) |cv| {
                 if (cv != .object) return Error.InvalidRequest;
@@ -111,18 +118,18 @@ pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
         if (mv != .object) return Error.InvalidRequest;
         const m = mv.object;
         const role = std.meta.stringToEnum(Role, str(m, "role") orelse return Error.InvalidRequest) orelse return Error.UnsupportedRole;
-        var texts: std.ArrayList([]const u8) = .empty;
+        var texts: std.ArrayList(Part) = .empty;
         var calls: std.ArrayList(Call) = .empty;
         var thinking: std.ArrayList(u8) = .empty;
         var results: usize = 0;
         switch (m.get("content") orelse Value{ .null = {} }) {
-            .string => |t| try texts.append(a, t),
+            .string => |t| try texts.append(a, .{ .text = t }),
             .array => |blocks| for (blocks.items) |bv| {
                 if (bv != .object) return Error.InvalidRequest;
                 const b = bv.object;
                 const kind = str(b, "type") orelse return Error.InvalidRequest;
                 if (std.mem.eql(u8, kind, "text")) {
-                    try texts.append(a, str(b, "text") orelse "");
+                    try texts.append(a, .{ .text = str(b, "text") orelse "" });
                 } else if (std.mem.eql(u8, kind, "thinking")) {
                     try thinking.appendSlice(a, str(b, "thinking") orelse "");
                 } else if (std.mem.eql(u8, kind, "tool_use")) {
@@ -136,7 +143,7 @@ pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
             else => return Error.InvalidRequest,
         }
         if (texts.items.len > 0 or calls.items.len > 0 or thinking.items.len > 0 or results == 0) {
-            try out.append(a, .{ .role = role, .parts = texts.items, .calls = calls.items, .reasoning = thinking.items });
+            try out.append(a, .{ .role = role, .parts = texts.items, .calls = calls.items, .reasoning = .{ .text = thinking.items } });
         }
     }
     if (root.get("thinking")) |t| {

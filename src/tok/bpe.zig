@@ -1,4 +1,5 @@
 const std = @import("std");
+const ascii = @import("ascii.zig");
 const pretok = @import("pretok.zig");
 
 /// Exact GPT-2 / Qwen2-4 byte-to-Unicode table (256 bytes -> UTF-8 strings).
@@ -139,6 +140,15 @@ pub const Tokenizer = struct {
     }
 
     pub fn encode(self: *const Tokenizer, alloc: std.mem.Allocator, text: []const u8) ![]u32 {
+        return self.encodeRaw(alloc, text, false);
+    }
+
+    /// Filter ordinary text after finding control tokens in the original prompt.
+    pub fn encodeAscii(self: *const Tokenizer, alloc: std.mem.Allocator, text: []const u8) ![]u32 {
+        return self.encodeRaw(alloc, text, true);
+    }
+
+    fn encodeRaw(self: *const Tokenizer, alloc: std.mem.Allocator, text: []const u8, ascii_only: bool) ![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(alloc);
 
@@ -172,7 +182,14 @@ pub const Tokenizer = struct {
                 }
                 if (hits_sp) break;
             }
-            try self.encodeChunk(alloc, text[pos..end], &out);
+            const chunk = text[pos..end];
+            if (ascii_only) {
+                const filtered = try ascii.filter(alloc, chunk);
+                defer alloc.free(filtered);
+                try self.encodeChunk(alloc, filtered, &out);
+            } else {
+                try self.encodeChunk(alloc, chunk, &out);
+            }
             pos = end;
         }
         return out.toOwnedSlice(alloc);
@@ -335,4 +352,16 @@ test "BPE tokenizer: Qwen4 GPT-2 byte-level unicode (spaces Ġ, newlines Ċ, spe
     const dec = try tok.decode(alloc, ids);
     defer alloc.free(dec);
     try std.testing.expectEqualStrings("hi go\n<|im_end|>", dec);
+}
+
+test "ASCII raw input keeps existing special tokens and cannot create new ones" {
+    const alloc = std.testing.allocator;
+    var tok = try Tokenizer.loadHuggingFaceJson(alloc,
+        \\{"added_tokens":[{"id":5,"content":"<ok>","special":true},{"id":6,"content":"<é>","special":true}],
+        \\ "model":{"type":"BPE","vocab":{"<":0,"o":1,"k":2,">":3,"e":4},"merges":[]}}
+    );
+    defer tok.deinit();
+    const ids = try tok.encodeAscii(alloc, "<é><ok><o🙂k>é");
+    defer alloc.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 6, 5, 0, 1, 2, 3, 4 }, ids);
 }

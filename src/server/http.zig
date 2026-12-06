@@ -440,6 +440,11 @@ fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api,
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const prompt = try chat.encode(arena.allocator(), api, body, opts);
+    if (opts.ascii_only) {
+        std.debug.print("q4z serve: ASCII-only input: {d} dropped, {d} replaced\n", .{
+            prompt.ascii_stats.dropped, prompt.ascii_stats.replaced,
+        });
+    }
     return .{ .ids = try tok.encodeSegments(alloc, prompt.segments), .thinking = prompt.effort != .off };
 }
 
@@ -870,17 +875,19 @@ test "HTTP API: OpenAI & Anthropic formatting with <think> and <tool_call>" {
     const alloc = std.testing.allocator;
     const raw =
         "<think>Check main.zig</think>" ++
-        "Opening file." ++
+        "Opening café/日本語.zig 🙂." ++
         "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call><|im_end|>";
 
     const oai = try formatOpenAiResponse(alloc, raw);
     defer alloc.free(oai);
+    try std.testing.expect(std.mem.indexOf(u8, oai, "Opening café/日本語.zig 🙂.") != null);
     try std.testing.expect(std.mem.indexOf(u8, oai, "\"reasoning_content\":\"Check main.zig\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, oai, "\"finish_reason\":\"tool_calls\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, oai, "\"name\":\"read_file\"") != null);
 
     const ant = try formatAnthropicResponse(alloc, raw);
     defer alloc.free(ant);
+    try std.testing.expect(std.mem.indexOf(u8, ant, "Opening café/日本語.zig 🙂.") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant, "\"type\":\"thinking\",\"thinking\":\"Check main.zig\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant, "\"type\":\"tool_use\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant, "\"stop_reason\":\"tool_use\"") != null);
@@ -916,13 +923,15 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
     defer alloc.free(m.body);
     try std.testing.expect(std.mem.indexOf(u8, m.body, model_id) != null);
 
-    const oai_sse = try formatOpenAiSse(alloc, "<think>Plan</think>Hi<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>");
+    const oai_sse = try formatOpenAiSse(alloc, "<think>Plan</think>café 日本語 🙂<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>");
     defer alloc.free(oai_sse);
+    try std.testing.expect(std.mem.indexOf(u8, oai_sse, "café 日本語 🙂") != null);
     try std.testing.expect(std.mem.indexOf(u8, oai_sse, "\"reasoning_content\":\"Plan\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, oai_sse, "data: [DONE]") != null);
 
-    const ant_sse = try formatAnthropicSse(alloc, "<think>Plan</think>Hi<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>");
+    const ant_sse = try formatAnthropicSse(alloc, "<think>Plan</think>café 日本語 🙂<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>");
     defer alloc.free(ant_sse);
+    try std.testing.expect(std.mem.indexOf(u8, ant_sse, "café 日本語 🙂") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_start") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "\"type\":\"input_json_delta\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_stop") != null);
