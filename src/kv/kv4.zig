@@ -128,12 +128,12 @@ pub const KvCacheQ4 = struct {
     n_kv_heads: usize,
     head_dim: usize,
     len: usize = 0,
-    k_nib: []u8,   // [max_seq * n_kv_heads * (head_dim / 2)]
-    v_nib: []u8,   // [max_seq * n_kv_heads * (head_dim / 2)]
-    k_sc: []f16,   // [max_seq * n_kv_heads]
-    k_zp: []f16,   // [max_seq * n_kv_heads]
-    v_sc: []f16,   // [max_seq * n_kv_heads]
-    v_zp: []f16,   // [max_seq * n_kv_heads]
+    k_nib: []u8, // [max_seq * n_kv_heads * (head_dim / 2)]
+    v_nib: []u8, // [max_seq * n_kv_heads * (head_dim / 2)]
+    k_sc: []f16, // [max_seq * n_kv_heads]
+    k_zp: []f16, // [max_seq * n_kv_heads]
+    v_sc: []f16, // [max_seq * n_kv_heads]
+    v_zp: []f16, // [max_seq * n_kv_heads]
     indexer: SuperkeyIndexer,
     blk_acc: [SuperkeyIndexer.dim]f32 = @splat(0.0),
     blk_cnt: usize = 0,

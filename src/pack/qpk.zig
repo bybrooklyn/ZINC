@@ -146,9 +146,9 @@ pub fn writeMem(
         var td = std.mem.zeroes(TensorDesc);
         const nlen = @min(t.name.len, name_max - 1);
         @memcpy(td.name[0..nlen], t.name[0..nlen]);
-        td.layout = @intFromEnum(t.layout);
+        td.layout = @backingInt(t.layout);
         td.bits = t.bits;
-        td.scale_dtype = @intFromEnum(t.scale_dtype);
+        td.scale_dtype = @backingInt(t.scale_dtype);
         td.group_size = t.group_size;
         td.rows = t.rows;
         td.cols = t.cols;
@@ -336,9 +336,9 @@ pub const StreamWriter = struct {
         var td = std.mem.zeroes(TensorDesc);
         const nlen = @min(name.len, name_max - 1);
         @memcpy(td.name[0..nlen], name[0..nlen]);
-        td.layout = @intFromEnum(layout);
+        td.layout = @backingInt(layout);
         td.bits = bits;
-        td.scale_dtype = @intFromEnum(scale_dtype);
+        td.scale_dtype = @backingInt(scale_dtype);
         td.group_size = group_size;
         td.rows = rows;
         td.cols = cols;
@@ -500,9 +500,16 @@ test "M1: 100,000 tensors bit-exact round-trip" {
                     v.* = h;
                 },
                 1 => @memset(u16s, if ((idx & 1) == 1) @as(u16, 0x8000) else 0),
-                2 => for (u16s, 0..) |*v, j| { v.* = if ((j & 1) == 1) 0xFBFF else 0x7BFF; },
-                3 => for (u16s, 0..) |*v, j| { v.* = (1 + (rand.int(u16) % 1023)) | (if ((j & 1) == 1) @as(u16, 0x8000) else 0); },
-                4 => { @memset(u16s, 0); u16s[rand.int(usize) % elems] = 0x3C00; },
+                2 => for (u16s, 0..) |*v, j| {
+                    v.* = if ((j & 1) == 1) 0xFBFF else 0x7BFF;
+                },
+                3 => for (u16s, 0..) |*v, j| {
+                    v.* = (1 + (rand.int(u16) % 1023)) | (if ((j & 1) == 1) @as(u16, 0x8000) else 0);
+                },
+                4 => {
+                    @memset(u16s, 0);
+                    u16s[rand.int(usize) % elems] = 0x3C00;
+                },
                 else => unreachable,
             }
             wlist[t] = .{

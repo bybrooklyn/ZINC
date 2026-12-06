@@ -4,13 +4,13 @@ const hal = @import("hal.zig");
 pub const Vendor = enum { nvidia_cuda, amd_rocm, intel_ze };
 
 pub const NvidiaGen = enum {
-    pascal_sm61,    // GTX 1060 / 1070 / 1080 / 1080 Ti (DP4A INT8, FP32 acc)
-    volta_sm70,     // Titan V / V100
-    turing_sm75,    // RTX 2060 - 2080 Ti (FP16x2 + DP4A)
-    ampere_sm80,    // RTX 3060 - 3090 Ti / A100 (cp.async + bf16)
-    ada_sm89,       // RTX 4060 - 4090 (FP8 + L2 residency)
-    hopper_sm90,    // H100 / H200
-    blackwell_sm120,// RTX 5070 - 5090 / B200 (FP4/FP8)
+    pascal_sm61, // GTX 1060 / 1070 / 1080 / 1080 Ti (DP4A INT8, FP32 acc)
+    volta_sm70, // Titan V / V100
+    turing_sm75, // RTX 2060 - 2080 Ti (FP16x2 + DP4A)
+    ampere_sm80, // RTX 3060 - 3090 Ti / A100 (cp.async + bf16)
+    ada_sm89, // RTX 4060 - 4090 (FP8 + L2 residency)
+    hopper_sm90, // H100 / H200
+    blackwell_sm120, // RTX 5070 - 5090 / B200 (FP4/FP8)
     legacy,
 
     pub fn fromComputeCap(major: c_int, minor: c_int) NvidiaGen {

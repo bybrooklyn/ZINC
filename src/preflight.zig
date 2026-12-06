@@ -326,11 +326,13 @@ fn printHuman(w: *std.Io.Writer, pf: *const Result) !void {
         @intFromBool(pf.flags.has_f16c),
     });
     try w.print("RAM          {d:.2} GiB total, {d:.2} used, {d:.2} avail   {s}\n", .{
-        gib(pf.ram_total), gib(pf.ram_used), gib(pf.ram_avail), if (pf.refuse_ram) "✗" else "✓",
+        gib(pf.ram_total), gib(pf.ram_used), gib(pf.ram_avail),
+        if (pf.refuse_ram) "✗" else "✓",
     });
     if (pf.has_zram) {
         try w.print("SWAP         {d:.2} GiB zram used ({d:.2} GiB RAM backing {d:.2} GiB)   {s}\n", .{
-            gib(pf.swap_used), gib(pf.zram_mem), gib(pf.zram_orig), if (pf.refuse_swap) "✗" else "✓",
+            gib(pf.swap_used), gib(pf.zram_mem), gib(pf.zram_orig),
+            if (pf.refuse_swap) "✗" else "✓",
         });
     } else {
         try w.print("SWAP         {d:.2} / {d:.2} GiB   {s}\n", .{ gib(pf.swap_used), gib(pf.swap_total), if (pf.refuse_swap) "✗" else "✓" });
