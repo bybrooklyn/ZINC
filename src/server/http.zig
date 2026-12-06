@@ -1,6 +1,6 @@
 const std = @import("std");
 const stream_decoder = @import("../tok/stream_decoder.zig");
-const chat_template = @import("../tok/chat_template.zig");
+const chat = @import("../tok/chat.zig");
 const bpe = @import("../tok/bpe.zig");
 const qwen4 = @import("../qwen4/model.zig");
 
@@ -523,6 +523,16 @@ fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize
     return out;
 }
 
+const Prompt = struct { ids: []u32, thinking: bool };
+
+/// Request body -> prompt token ids. `thinking` says the prompt ends inside an open <think>.
+fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8) !Prompt {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const prompt = try chat.encode(arena.allocator(), api, body);
+    return .{ .ids = try tok.encodeSegments(alloc, prompt.segments), .thinking = prompt.effort != .off };
+}
+
 pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !struct { status: []const u8, content_type: []const u8, body: []u8 } {
     if (!isAllowedLocalOrigin(req)) {
         return .{
@@ -559,12 +569,16 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
         const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
         const req_body = if (body_off) |o| req[o + 4 ..] else "";
         const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
-        const prompt = try chat_template.formatFromRequestJson(alloc, req_body);
-        defer alloc.free(prompt);
+        const api: chat.Api = if (std.mem.startsWith(u8, req_line, "POST /v1/messages")) .anthropic else .openai;
 
         const raw_out = if (cfg.tokenizer) |tok| blk: {
-            const prompt_ids = try tok.encode(alloc, prompt);
-            defer alloc.free(prompt_ids);
+            const prompt = promptIds(alloc, tok, api, req_body) catch return .{
+                .status = "400 Bad Request",
+                .content_type = "application/json",
+                .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"could not read messages (text content only)\"}}"),
+            };
+            defer alloc.free(prompt.ids);
+            const prompt_ids = prompt.ids;
             const stop_id = tok.special_to_id.get("<|im_end|>");
             const gen_ids = lm.generate(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample) catch |e| switch (e) {
                 error.ContextTooLong => return .{
@@ -575,7 +589,10 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
                 else => return e,
             };
             defer alloc.free(gen_ids);
-            break :blk try tok.decode(alloc, gen_ids);
+            const text = try tok.decode(alloc, gen_ids);
+            defer alloc.free(text);
+            // the prompt already opened the think block, so the reply starts inside it
+            break :blk try std.mem.concat(alloc, u8, &.{ if (prompt.thinking) "<think>" else "", text });
         } else blk: {
             const gen_ids = try lm.generate(alloc, &.{1}, @min(gp.max_tokens, 16), null, gp.sample);
             defer alloc.free(gen_ids);
@@ -597,10 +614,9 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
     };
 }
 
-fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: []const u8, gp: ReqGenParams) !void {
+fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
     writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-    const prompt_ids = try tok.encode(alloc, prompt);
-    defer alloc.free(prompt_ids);
+    const prompt_ids = prompt.ids;
     const stop_id = tok.special_to_id.get("<|im_end|>");
 
     const LiveCtx = struct {
@@ -650,6 +666,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
     };
 
     var ctx = LiveCtx{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.init(alloc) };
+    if (prompt.thinking) ctx.dec.mode = .thinking;
     defer ctx.dec.deinit();
     _ = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveCtx.onToken);
     try ctx.dec.flush(&ctx, LiveCtx.onEvent);
@@ -660,12 +677,11 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
     writeAll(fd, end_msg);
 }
 
-fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: []const u8, gp: ReqGenParams) !void {
+fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
     writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
 
-    const prompt_ids = try tok.encode(alloc, prompt);
-    defer alloc.free(prompt_ids);
+    const prompt_ids = prompt.ids;
     const stop_id = tok.special_to_id.get("<|im_end|>");
 
     const LiveAnt = struct {
@@ -740,6 +756,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
     };
 
     var ctx = LiveAnt{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.init(alloc) };
+    if (prompt.thinking) ctx.dec.mode = .thinking;
     defer ctx.dec.deinit();
     const produced = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveAnt.onToken);
     try ctx.dec.flush(&ctx, LiveAnt.onEvent);
@@ -816,8 +833,15 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
             if (is_oai or is_ant) {
                 const body_off = std.mem.indexOf(u8, req_buf.items, "\r\n\r\n");
                 const req_body = if (body_off) |o| req_buf.items[o + 4 ..] else "";
-                const prompt = chat_template.formatFromRequestJson(alloc, req_body) catch continue;
-                defer alloc.free(prompt);
+                const prompt = promptIds(alloc, cfg.tokenizer.?, if (is_ant) .anthropic else .openai, req_body) catch {
+                    sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"could not read messages (text content only)\"}}");
+                    continue;
+                };
+                defer alloc.free(prompt.ids);
+                if (prompt.ids.len >= cfg.loaded_model.?.max_context) {
+                    sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"type\":\"context_length_exceeded\",\"message\":\"prompt exceeds the context limit (raise it with --ctx)\"}}");
+                    continue;
+                }
                 const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
                 if (is_oai) {
                     streamLiveOpenAi(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, gp) catch {};

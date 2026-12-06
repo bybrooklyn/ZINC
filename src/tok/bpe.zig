@@ -177,6 +177,20 @@ pub const Tokenizer = struct {
         return out.toOwnedSlice(alloc);
     }
 
+    /// Encode chat segments: control tokens are recognised only in `special` ones.
+    pub fn encodeSegments(self: *const Tokenizer, alloc: std.mem.Allocator, segments: anytype) ![]u32 {
+        var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(alloc);
+        for (segments) |seg| {
+            if (seg.special) {
+                const ids = try self.encode(alloc, seg.text);
+                defer alloc.free(ids);
+                try out.appendSlice(alloc, ids);
+            } else try self.encodeChunk(alloc, seg.text, &out);
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
     fn encodeChunk(self: *const Tokenizer, alloc: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
         var ids: std.ArrayList(u32) = .empty;
         defer ids.deinit(alloc);

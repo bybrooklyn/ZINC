@@ -1,0 +1,177 @@
+//! OpenAI / Anthropic request bodies -> one message list in the model's own terms.
+const std = @import("std");
+const pyjson = @import("pyjson.zig");
+const Value = std.json.Value;
+const Obj = std.json.ObjectMap;
+
+pub const Api = enum { openai, anthropic };
+pub const Effort = enum { xhigh, high, low, off };
+pub const Role = enum { system, user, assistant, tool };
+
+pub const Call = struct { id: ?[]const u8 = null, name: []const u8, args: ?Obj = null };
+
+pub const Msg = struct {
+    role: Role,
+    parts: []const []const u8 = &.{},
+    reasoning: []const u8 = "",
+    calls: []const Call = &.{},
+    call_id: ?[]const u8 = null,
+};
+
+pub const Error = error{ InvalidRequest, UnsupportedContent, UnsupportedRole, InvalidToolArguments, OutOfMemory };
+
+fn str(o: Obj, key: []const u8) ?[]const u8 {
+    const v = o.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+/// Message content as its text parts. Images and other media are not supported.
+fn textParts(a: std.mem.Allocator, v: ?Value) Error![]const []const u8 {
+    const val = v orelse return &.{};
+    var list: std.ArrayList([]const u8) = .empty;
+    switch (val) {
+        .null => {},
+        .string => |s| try list.append(a, s),
+        .array => |arr| for (arr.items) |item| switch (item) {
+            .string => |s| try list.append(a, s),
+            .object => |o| {
+                if (!std.mem.eql(u8, str(o, "type") orelse "", "text")) return Error.UnsupportedContent;
+                try list.append(a, str(o, "text") orelse "");
+            },
+            else => return Error.UnsupportedContent,
+        },
+        else => {
+            var out: std.ArrayList(u8) = .empty;
+            try pyjson.dumps(a, &out, val);
+            try list.append(a, out.items);
+        },
+    }
+    return list.items;
+}
+
+/// Tool arguments arrive as a JSON string (OpenAI) or an object.
+fn arguments(a: std.mem.Allocator, v: ?Value) Error!?Obj {
+    switch (v orelse return null) {
+        .null => return null,
+        .object => |o| return o,
+        .string => |s| {
+            if (std.mem.trim(u8, s, " \t\r\n").len == 0) return null;
+            const parsed = std.json.parseFromSliceLeaky(Value, a, s, .{ .parse_numbers = false }) catch return Error.InvalidToolArguments;
+            return if (parsed == .object) parsed.object else Error.InvalidToolArguments;
+        },
+        else => return Error.InvalidToolArguments,
+    }
+}
+
+fn array(o: Obj, key: []const u8) []const Value {
+    const v = o.get(key) orelse return &.{};
+    return if (v == .array) v.array.items else &.{};
+}
+
+pub fn fromOpenAi(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!Effort {
+    for (array(root, "messages")) |mv| {
+        if (mv != .object) return Error.InvalidRequest;
+        const m = mv.object;
+        const role_s = str(m, "role") orelse return Error.InvalidRequest;
+        const role: Role = if (std.mem.eql(u8, role_s, "developer")) .system else std.meta.stringToEnum(Role, role_s) orelse return Error.UnsupportedRole;
+        var msg: Msg = .{ .role = role, .parts = try textParts(a, m.get("content")) };
+        if (role == .assistant) {
+            msg.reasoning = try std.mem.concat(a, u8, try textParts(a, m.get("reasoning_content") orelse m.get("reasoning")));
+            var calls: std.ArrayList(Call) = .empty;
+            for (array(m, "tool_calls")) |cv| {
+                if (cv != .object) return Error.InvalidRequest;
+                const f = if (cv.object.get("function")) |fv| (if (fv == .object) fv.object else cv.object) else cv.object;
+                try calls.append(a, .{ .id = str(cv.object, "id"), .name = str(f, "name") orelse "", .args = try arguments(a, f.get("arguments")) });
+            }
+            msg.calls = calls.items;
+        }
+        if (role == .tool) msg.call_id = str(m, "tool_call_id") orelse str(m, "id");
+        try out.append(a, msg);
+    }
+    if (root.get("enable_thinking")) |v| {
+        if (v == .bool and !v.bool) return .off;
+    }
+    const map = std.StaticStringMap(Effort).initComptime(.{
+        .{ "none", .off },  .{ "off", .off },     .{ "minimal", .low }, .{ "low", .low },
+        .{ "medium", .high }, .{ "high", .high }, .{ "xhigh", .xhigh },
+    });
+    return map.get(str(root, "reasoning_effort") orelse "high") orelse .high;
+}
+
+pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!Effort {
+    if (root.get("system")) |s| {
+        const empty = switch (s) {
+            .string => |t| t.len == 0,
+            .array => |arr| arr.items.len == 0,
+            else => true,
+        };
+        if (!empty) try out.append(a, .{ .role = .system, .parts = try textParts(a, s) });
+    }
+    for (array(root, "messages")) |mv| {
+        if (mv != .object) return Error.InvalidRequest;
+        const m = mv.object;
+        const role = std.meta.stringToEnum(Role, str(m, "role") orelse return Error.InvalidRequest) orelse return Error.UnsupportedRole;
+        var texts: std.ArrayList([]const u8) = .empty;
+        var calls: std.ArrayList(Call) = .empty;
+        var thinking: std.ArrayList(u8) = .empty;
+        var results: usize = 0;
+        switch (m.get("content") orelse Value{ .null = {} }) {
+            .string => |t| try texts.append(a, t),
+            .array => |blocks| for (blocks.items) |bv| {
+                if (bv != .object) return Error.InvalidRequest;
+                const b = bv.object;
+                const kind = str(b, "type") orelse return Error.InvalidRequest;
+                if (std.mem.eql(u8, kind, "text")) {
+                    try texts.append(a, str(b, "text") orelse "");
+                } else if (std.mem.eql(u8, kind, "thinking")) {
+                    try thinking.appendSlice(a, str(b, "thinking") orelse "");
+                } else if (std.mem.eql(u8, kind, "tool_use")) {
+                    try calls.append(a, .{ .id = str(b, "id"), .name = str(b, "name") orelse "", .args = try arguments(a, b.get("input")) });
+                } else if (std.mem.eql(u8, kind, "tool_result")) {
+                    // results go first, as their own tool turns; any text follows as the user turn
+                    try out.append(a, .{ .role = .tool, .call_id = str(b, "tool_use_id"), .parts = try textParts(a, b.get("content")) });
+                    results += 1;
+                } else if (!std.mem.eql(u8, kind, "redacted_thinking")) return Error.UnsupportedContent;
+            },
+            else => return Error.InvalidRequest,
+        }
+        if (texts.items.len > 0 or calls.items.len > 0 or thinking.items.len > 0 or results == 0) {
+            try out.append(a, .{ .role = role, .parts = texts.items, .calls = calls.items, .reasoning = thinking.items });
+        }
+    }
+    if (root.get("thinking")) |t| {
+        if (t == .object and std.mem.eql(u8, str(t.object, "type") orelse "", "disabled")) return .off;
+    }
+    return .high;
+}
+
+/// Put each run of tool results in the order of the calls they answer, when every id resolves.
+pub fn reorderToolResults(a: std.mem.Allocator, msgs: []Msg) Error!void {
+    var calls: []const Call = &.{};
+    var i: usize = 0;
+    while (i < msgs.len) {
+        if (msgs[i].role != .tool) {
+            if (msgs[i].role == .assistant) calls = msgs[i].calls;
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < msgs.len and msgs[i].role == .tool) i += 1;
+        const run = msgs[start..i];
+        const pos = try a.alloc(usize, run.len);
+        const resolved = for (run, pos) |tm, *p| {
+            const id = tm.call_id orelse break false;
+            p.* = for (calls, 0..) |c, ci| {
+                if (c.id != null and std.mem.eql(u8, c.id.?, id)) break ci;
+            } else break false;
+        } else true;
+        if (!resolved) continue;
+        for (1..run.len) |j| { // stable insertion sort
+            var k = j;
+            while (k > 0 and pos[k - 1] > pos[k]) : (k -= 1) {
+                std.mem.swap(usize, &pos[k - 1], &pos[k]);
+                std.mem.swap(Msg, &run[k - 1], &run[k]);
+            }
+        }
+    }
+}

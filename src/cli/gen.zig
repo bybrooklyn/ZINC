@@ -3,6 +3,8 @@ const qwen4 = @import("../qwen4/model.zig");
 const diag = @import("../qwen4/diag.zig");
 const bpe = @import("../tok/bpe.zig");
 const sampler = @import("../tok/sampler.zig");
+const chat = @import("../tok/chat.zig");
+const pyjson = @import("../tok/pyjson.zig");
 
 fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     const ns = since.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
@@ -17,7 +19,7 @@ fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []con
     return error.FileNotFound;
 }
 
-/// `q4z gen --model <hf snapshot dir> --prompt <text> [--max-tokens N]`
+/// `q4z gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N]`
 /// Greedy completion straight from the original safetensors weights.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -27,13 +29,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var dir: ?[]const u8 = null;
     var prompt: []const u8 = "The capital of France is";
     var max_tokens: usize = 32;
+    var user: ?[]const u8 = null;
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     var i: usize = 0;
     while (i + 1 < args.len) : (i += 2) {
-        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else return 1;
+        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else return 1;
     }
     const model_dir = dir orelse {
-        try out.print("usage: q4z gen --model <dir with config.json + *.safetensors> [--prompt TEXT] [--max-tokens N]\n", .{});
+        try out.print("usage: q4z gen --model <dir with config.json + *.safetensors> (--prompt RAW | --user MESSAGE) [--max-tokens N] [--threads N]\n", .{});
         try out.flush();
         return 1;
     };
@@ -55,11 +58,21 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 
     const tok_json = try readFirst(io, arena, model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" });
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
-    const ids = try tok.encode(arena, prompt);
+    const ids = if (user) |text| blk: {
+        var body: std.ArrayList(u8) = .empty;
+        try body.appendSlice(arena, "{\"messages\":[{\"role\":\"user\",\"content\":");
+        try pyjson.string(arena, &body, text);
+        try body.appendSlice(arena, "}]}");
+        const p = try chat.encode(arena, .openai, body.items);
+        prompt = try p.text(arena);
+        break :blk try tok.encodeSegments(arena, p.segments);
+    } else try tok.encode(arena, prompt);
     if (ids.len == 0) return 1;
     const im_end = tok.special_to_id.get("<|im_end|>");
 
-    try out.print("{d} layers, {d} prompt tokens\n", .{ model.cfg.numLayers(), ids.len });
+    try out.print("{d} layers, {d} prompt tokens", .{ model.cfg.numLayers(), ids.len });
+    if (ids.len <= 64) for (ids) |id| try out.print(" {d}", .{id});
+    try out.writeAll("\n");
     if (prompt.len <= 400) try out.writeAll(prompt);
     try out.flush();
 

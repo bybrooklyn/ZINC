@@ -1,0 +1,65 @@
+const std = @import("std");
+
+/// Python's `json.dumps(v, ensure_ascii=False)`: ", " and ": " separators, non-ASCII kept.
+/// The model saw tool schemas and arguments in exactly this form.
+pub fn dumps(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value) !void {
+    switch (v) {
+        .null => try out.appendSlice(alloc, "null"),
+        .bool => |b| try out.appendSlice(alloc, if (b) "true" else "false"),
+        .integer => |i| try out.print(alloc, "{d}", .{i}),
+        .float => |f| try out.print(alloc, "{d}", .{f}),
+        .number_string => |s| try out.appendSlice(alloc, s),
+        .string => |s| try string(alloc, out, s),
+        .array => |a| {
+            try out.append(alloc, '[');
+            for (a.items, 0..) |item, i| {
+                if (i > 0) try out.appendSlice(alloc, ", ");
+                try dumps(alloc, out, item);
+            }
+            try out.append(alloc, ']');
+        },
+        .object => |o| {
+            try out.append(alloc, '{');
+            var it = o.iterator();
+            var first = true;
+            while (it.next()) |kv| {
+                if (!first) try out.appendSlice(alloc, ", ");
+                first = false;
+                try string(alloc, out, kv.key_ptr.*);
+                try out.appendSlice(alloc, ": ");
+                try dumps(alloc, out, kv.value_ptr.*);
+            }
+            try out.append(alloc, '}');
+        },
+    }
+}
+
+pub fn string(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(alloc, '"');
+    for (s) |c| switch (c) {
+        '"' => try out.appendSlice(alloc, "\\\""),
+        '\\' => try out.appendSlice(alloc, "\\\\"),
+        '\n' => try out.appendSlice(alloc, "\\n"),
+        '\r' => try out.appendSlice(alloc, "\\r"),
+        '\t' => try out.appendSlice(alloc, "\\t"),
+        0x08 => try out.appendSlice(alloc, "\\b"),
+        0x0c => try out.appendSlice(alloc, "\\f"),
+        else => if (c < 0x20) try out.print(alloc, "\\u{x:0>4}", .{c}) else try out.append(alloc, c),
+    };
+    try out.append(alloc, '"');
+}
+
+test "dumps matches Python json.dumps(ensure_ascii=False)" {
+    const alloc = std.testing.allocator;
+    const src =
+        \\{"a":1,"b":[true,null,"x\ny"],"c":{"d":2.50,"é":"\u0001\""}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, src, .{ .parse_numbers = false });
+    defer parsed.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try dumps(alloc, &out, parsed.value);
+    try std.testing.expectEqualStrings(
+        \\{"a": 1, "b": [true, null, "x\ny"], "c": {"d": 2.50, "é": "\u0001\""}}
+    , out.items);
+}
