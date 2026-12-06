@@ -1,4 +1,4 @@
-# q4z (qwen4.zig)
+# Zinc (Zig INference Core)
 
 Local inference engine for [`OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`](https://huggingface.co/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED), written from scratch in Zig and C23. Work in progress.
 
