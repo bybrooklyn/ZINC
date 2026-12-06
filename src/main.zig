@@ -15,7 +15,7 @@ pub fn main(init: std.process.Init) !u8 {
     const stderr = &err_w.interface;
 
     if (args.len < 2) {
-        try stderr.print("usage: q4z <gen --model DIR --prompt TEXT | serve --model DIR [--port 8080] | claude | codex | pi [--persist] | hermes | status | preflight [--json] [--no-bench] | inspect <pack.qpk> | bench>\n", .{});
+        try stderr.print("usage: q4z <gen --model DIR --prompt TEXT | serve --model DIR [--port 8080] | quant | kld | claude | codex | pi [--persist] | hermes | status | preflight [--json] [--no-bench] | inspect <pack.qpk> | bench>\n", .{});
         try stderr.flush();
         return @backingInt(qwen4.config.ExitCode.usage);
     }
@@ -108,6 +108,8 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (std.mem.eql(u8, cmd, "gen")) return qwen4.gen.run(io, init.gpa, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "quant")) return qwen4.quant_cmd.run(io, init.gpa, arena, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "kld")) return qwen4.kld_cmd.run(io, init.gpa, arena, args[2..], stdout);
 
     if (std.mem.eql(u8, cmd, "inspect")) {
         if (args.len < 3) return @backingInt(qwen4.config.ExitCode.usage);

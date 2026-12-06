@@ -1,0 +1,138 @@
+const std = @import("std");
+const qwen4 = @import("../qwen4/model.zig");
+const load = @import("load.zig");
+const gpu_opt = @import("gpu_opt.zig");
+const bpe = @import("../tok/bpe.zig");
+
+const usage =
+    \\usage: q4z kld --model DIR --text FILE --save REF [--tokens N] [--threads N] [--gpu auto|off|N]
+    \\       q4z kld --model DIR --experts FILE --ref REF [--threads N] [--gpu auto|off|N]
+    \\  The first runs the original weights over the text and saves their logits (1 MB a token);
+    \\  the second runs with the experts file and reports KL, top-token agreement and perplexity.
+    \\
+;
+
+const Header = extern struct {
+    magic: [4]u8 = "Q4ZL".*,
+    version: u32 = 1,
+    tokens: u32,
+    vocab: u32,
+    fingerprint: u64,
+};
+
+pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null } = .{};
+    var tokens: usize = 256;
+    var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    var gpu_spec: gpu_opt.Spec = .{};
+    var i: usize = 0;
+    while (i + 1 < args.len) : (i += 2) {
+        const a = args[i];
+        const v = args[i + 1];
+        if (std.mem.eql(u8, a, "--model")) o.model = v else if (std.mem.eql(u8, a, "--text")) o.text = v else if (std.mem.eql(u8, a, "--save")) o.save = v else if (std.mem.eql(u8, a, "--experts")) o.experts = v else if (std.mem.eql(u8, a, "--ref")) o.ref = v else if (std.mem.eql(u8, a, "--tokens")) {
+            tokens = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (std.mem.eql(u8, a, "--threads")) {
+            threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
+        } else if (std.mem.eql(u8, a, "--gpu")) {
+            gpu_spec = gpu_opt.Spec.parse(v) orelse return bad(out);
+        } else return bad(out);
+    }
+    const saving = o.text != null and o.save != null and o.experts == null and o.ref == null;
+    const comparing = o.experts != null and o.ref != null and o.text == null and o.save == null;
+    if (i != args.len or o.model == null or saving == comparing or tokens < 2) return bad(out);
+
+    var ckpt: qwen4.Checkpoint = undefined;
+    var model = load.model(io, gpa, arena, o.model.?, &ckpt, out) catch return fail(out);
+    defer ckpt.deinit();
+    defer model.deinit();
+    const fp = qwen4.xfile.fingerprint(&model);
+
+    var ref: []const u8 = &.{};
+    var hdr: Header = undefined;
+    if (comparing) {
+        load.experts(io, &ckpt, &model, o.experts.?, out) catch return fail(out);
+        ref = ckpt.mapFile(io, o.ref.?) catch {
+            try out.print("q4z kld: cannot open '{s}'\n", .{o.ref.?});
+            return fail(out);
+        };
+        if (ref.len < @sizeOf(Header)) {
+            try out.print("q4z kld: '{s}' is too short\n", .{o.ref.?});
+            return fail(out);
+        }
+        hdr = std.mem.bytesToValue(Header, ref[0..@sizeOf(Header)]);
+        const want = @sizeOf(Header) + hdr.tokens * 4 + (hdr.tokens - 1) * @as(usize, hdr.vocab) * 4;
+        if (!std.mem.eql(u8, &hdr.magic, "Q4ZL") or hdr.vocab != model.cfg.vocab_size or hdr.fingerprint != fp or ref.len != want) {
+            try out.print("q4z kld: '{s}' is not reference logits for this model\n", .{o.ref.?});
+            return fail(out);
+        }
+    }
+
+    var st = try qwen4.State.init(gpa, &model);
+    defer st.deinit();
+    const pool = try qwen4.Pool.create(gpa, io, threads);
+    defer pool.destroy();
+    st.pool = pool;
+    st.prefetch = true;
+    const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return fail(out);
+    defer if (gpu) |g| g.deinit();
+    st.gpu = gpu;
+
+    const V = model.cfg.vocab_size;
+    if (saving) {
+        const tok_json = load.readFirst(io, arena, o.model.?, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
+        var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, o.text.?, arena, .limited(64 << 20));
+        const all = try tok.encode(arena, text);
+        if (all.len < tokens) {
+            try out.print("q4z kld: the text is only {d} tokens\n", .{all.len});
+            return fail(out);
+        }
+        const ids = all[0..tokens];
+        const f = try std.Io.Dir.cwd().createFile(io, o.save.?, .{ .truncate = true });
+        defer f.close(io);
+        const h: Header = .{ .tokens = @intCast(tokens), .vocab = @intCast(V), .fingerprint = fp };
+        try f.writePositionalAll(io, std.mem.asBytes(&h), 0);
+        try f.writePositionalAll(io, std.mem.sliceAsBytes(ids), @sizeOf(Header));
+        const base = @sizeOf(Header) + tokens * 4;
+        var nll: f64 = 0;
+        for (ids[0 .. tokens - 1], 0..) |id, t| {
+            const logits = (try model.step(&st, id, true)).?;
+            try f.writePositionalAll(io, std.mem.sliceAsBytes(logits), base + t * V * 4);
+            nll += qwen4.kld.nll(logits, ids[t + 1]);
+            try out.print("\r{d}/{d}", .{ t + 1, tokens - 1 });
+            try out.flush();
+        }
+        try out.print("\nsaved {s}; perplexity {d:.3}\n", .{ o.save.?, @exp(nll / @as(f64, @floatFromInt(tokens - 1))) });
+        try out.flush();
+        return 0;
+    }
+
+    const ids = std.mem.bytesAsSlice(u32, ref[@sizeOf(Header)..][0 .. hdr.tokens * 4]);
+    const base = @sizeOf(Header) + hdr.tokens * 4;
+    var rep: qwen4.kld.Report = .{};
+    defer rep.deinit(gpa);
+    const want_logits = try gpa.alloc(f32, V);
+    defer gpa.free(want_logits);
+    for (0..hdr.tokens - 1) |t| {
+        const logits = (try model.step(&st, ids[t], true)).?;
+        @memcpy(std.mem.sliceAsBytes(want_logits), ref[base + t * V * 4 ..][0 .. V * 4]);
+        try rep.add(gpa, want_logits, logits, ids[t + 1]);
+        try out.print("\r{d}/{d}", .{ t + 1, hdr.tokens - 1 });
+        try out.flush();
+    }
+    try out.writeAll("\n");
+    try rep.print(out);
+    try out.flush();
+    return 0;
+}
+
+fn bad(out: *std.Io.Writer) !u8 {
+    try out.writeAll(usage);
+    try out.flush();
+    return 1;
+}
+
+fn fail(out: *std.Io.Writer) !u8 {
+    try out.flush();
+    return 4;
+}

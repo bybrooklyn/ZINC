@@ -30,6 +30,8 @@ pub const pull = @import("cli/pull.zig");
 pub const wizard = @import("cli/wizard.zig");
 pub const gen = @import("cli/gen.zig");
 pub const serve_cmd = @import("cli/serve.zig");
+pub const quant_cmd = @import("cli/quant.zig");
+pub const kld_cmd = @import("cli/kld.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

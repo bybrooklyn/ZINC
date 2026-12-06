@@ -1,0 +1,63 @@
+const std = @import("std");
+const qwen4 = @import("../qwen4/model.zig");
+const Format = qwen4.qmat.Format;
+
+pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []const []const u8) ?[]u8 {
+    for (names) |n| {
+        const path = std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, n }) catch return null;
+        if (std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(256 * 1024 * 1024))) |raw| return raw else |_| {}
+    }
+    return null;
+}
+
+/// Open the checkpoint in `dir` and build the model; on failure says why on `out`.
+pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: []const u8, ckpt: *qwen4.Checkpoint, out: *std.Io.Writer) !qwen4.Model {
+    ckpt.* = qwen4.Checkpoint.openDir(io, gpa, dir) catch |e| {
+        try out.print("q4z: cannot open the checkpoint in '{s}' ({s})\n", .{ dir, @errorName(e) });
+        return e;
+    };
+    errdefer ckpt.deinit();
+    const cfg = readFirst(io, arena, dir, &.{"config.json"}) orelse {
+        try out.print("q4z: no config.json in '{s}'\n", .{dir});
+        return error.FileNotFound;
+    };
+    return qwen4.Model.init(gpa, ckpt, cfg) catch |e| {
+        try out.print("q4z: cannot load the model: {s} ({s})\n", .{ @errorName(e), qwen4.diag.last });
+        return e;
+    };
+}
+
+/// Map an experts file from `q4z quant` and use it for every layer.
+pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []const u8, out: *std.Io.Writer) !void {
+    const bytes = ckpt.mapFile(io, path) catch |e| {
+        try out.print("q4z: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
+        return e;
+    };
+    const l = qwen4.xfile.attach(m, bytes) catch |e| {
+        try out.print("q4z: cannot use '{s}': {s}\n", .{ path, qwen4.diag.last });
+        return e;
+    };
+    try out.print("q4z: experts from {s}: gate_up {s}, down {s}, {d:.2} GiB\n", .{ path, name(l.gate_up), name(l.down), @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+}
+
+/// "t" (ternary), "2", "3" or "4", optionally "/128" for the group size.
+pub fn parseFormat(s: []const u8) ?Format {
+    var it = std.mem.splitScalar(u8, s, '/');
+    const w = it.first();
+    var f: Format = if (std.mem.eql(u8, w, "t")) .{ .bits = 2, .levels = 3 } else blk: {
+        const b = std.fmt.parseInt(u8, w, 10) catch return null;
+        if (b < 2 or b > 4) return null;
+        break :blk .{ .bits = b, .levels = @as(u8, 1) << @intCast(b) };
+    };
+    if (it.next()) |g| f.group = std.fmt.parseInt(u16, g, 10) catch return null;
+    return if (f.valid()) f else null;
+}
+
+pub fn name(f: Format) []const u8 {
+    return switch (f.levels) {
+        3 => "ternary",
+        4 => "2-bit",
+        8 => "3-bit",
+        else => "4-bit",
+    };
+}

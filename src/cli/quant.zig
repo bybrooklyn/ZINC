@@ -1,0 +1,116 @@
+const std = @import("std");
+const qwen4 = @import("../qwen4/model.zig");
+const load = @import("load.zig");
+const Format = qwen4.qmat.Format;
+const xwrite = qwen4.xwrite;
+
+const usage =
+    \\usage: q4z quant --model DIR --out FILE [--gate-up F] [--down F] [--threads N]
+    \\       q4z quant --model DIR --measure LAYER [--threads N]
+    \\  F is t (ternary), 2, 3 or 4 bits, optionally /128 or /256 for the group size (default 3/64)
+    \\  --measure prints the weight error of each format on 32 of that layer's experts
+    \\
+;
+
+/// `q4z quant`: write the experts file that `--experts` loads, or compare formats on one layer.
+pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    var dir: ?[]const u8 = null;
+    var path: ?[]const u8 = null;
+    var measure: ?usize = null;
+    var gu: Format = .{ .bits = 3, .levels = 8 };
+    var dn: Format = gu;
+    var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    var i: usize = 0;
+    while (i + 1 < args.len) : (i += 2) {
+        const a = args[i];
+        const v = args[i + 1];
+        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--out")) path = v else if (std.mem.eql(u8, a, "--measure")) {
+            measure = std.fmt.parseInt(usize, v, 10) catch null;
+        } else if (std.mem.eql(u8, a, "--gate-up")) {
+            gu = load.parseFormat(v) orelse return bad(out);
+        } else if (std.mem.eql(u8, a, "--down")) {
+            dn = load.parseFormat(v) orelse return bad(out);
+        } else if (std.mem.eql(u8, a, "--threads")) {
+            threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
+        } else return bad(out);
+    }
+    if (i != args.len or dir == null or (path == null) == (measure == null)) return bad(out);
+
+    var ckpt: qwen4.Checkpoint = undefined;
+    var model = load.model(io, gpa, arena, dir.?, &ckpt, out) catch {
+        try out.flush();
+        return 4;
+    };
+    defer ckpt.deinit();
+    defer model.deinit();
+    const pool = try qwen4.Pool.create(gpa, io, threads);
+    defer pool.destroy();
+
+    if (measure) |li| return measureLayer(gpa, pool, &model, li, out);
+
+    const l = qwen4.xfile.Layout.forModel(&model, gu, dn);
+    try out.print("q4z quant: gate_up {s}/{d}, down {s}/{d}: {d:.2} GiB -> {s}\n", .{ load.name(gu), gu.group, load.name(dn), dn.group, @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path.? });
+    try out.flush();
+    const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path.?});
+    const cwd = std.Io.Dir.cwd();
+    const f = try cwd.createFile(io, tmp, .{ .truncate = true });
+    var ok = false;
+    defer if (!ok) cwd.deleteFile(io, tmp) catch {};
+    defer f.close(io);
+    const Sink = struct {
+        f: std.Io.File,
+        io: std.Io,
+        pub fn put(s: *@This(), at: usize, data: []const u8) !void {
+            try s.f.writePositionalAll(s.io, data, at);
+        }
+    };
+    var sink: Sink = .{ .f = f, .io = io };
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const tot = try xwrite.fill(gpa, pool, &model, l, .{}, true, &sink, out);
+    try f.sync(io);
+    try cwd.rename(tmp, cwd, path.?, io);
+    ok = true;
+    const secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
+    try out.print("done in {d:.0}s: relative weight error gate_up {e:.3}, down {e:.3}\n", .{ secs, tot.gate_up.rel(), tot.down.rel() });
+    try out.flush();
+    return 0;
+}
+
+fn bad(out: *std.Io.Writer) !u8 {
+    try out.writeAll(usage);
+    try out.flush();
+    return 1;
+}
+
+fn measureLayer(gpa: std.mem.Allocator, pool: *qwen4.Pool, model: *const qwen4.Model, li: usize, out: *std.Io.Writer) !u8 {
+    if (li >= model.layers.len) return bad(out);
+    const c = &model.cfg;
+    const m = &model.layers[li].moe;
+    const I2 = 2 * c.moe_inter;
+    const step = @max(1, c.num_experts / 32);
+    const candidates = [_][]const u8{ "t", "t/128", "2", "2/128", "3", "3/128", "4", "4/128" };
+    try out.print("layer {d}, experts 0, {d}, {d}, ...: relative weight error (plain rounding in brackets)\n", .{ li, step, 2 * step });
+    try out.print("format      bits/w   gate_up              down                 all experts\n", .{});
+    try out.flush();
+    for (candidates) |s| {
+        const f = load.parseFormat(s).?;
+        const buf = try gpa.alloc(u8, @max(I2 * f.rowBytes(c.hidden_size), c.hidden_size * f.rowBytes(c.moe_inter)));
+        defer gpa.free(buf);
+        var res: [2][2]xwrite.Stats = @splat(@splat(.{})); // [fitted, plain][gate_up, down]
+        var e: usize = 0;
+        while (e < c.num_experts) : (e += step) {
+            for ([_]qwen4.quantize.Options{ .{}, qwen4.quantize.rtn }, 0..) |o, k| {
+                res[k][0].add(xwrite.rows(pool, f, o, m.gate_up, e * I2, I2, buf[0 .. I2 * f.rowBytes(c.hidden_size)]));
+                res[k][1].add(xwrite.rows(pool, f, o, m.down, e * c.hidden_size, c.hidden_size, buf[0 .. c.hidden_size * f.rowBytes(c.moe_inter)]));
+            }
+        }
+        const total_w: f64 = @floatFromInt(c.numLayers() * c.num_experts * 3 * c.moe_inter * c.hidden_size);
+        try out.print("{s:<7}/{d:<3} {d:>6.3}   {e:.3} ({e:.3})  {e:.3} ({e:.3})  {d:.1} GiB\n", .{
+            load.name(f),    f.group,                                     f.bitsPerWeight(),
+            res[0][0].rel(), res[1][0].rel(),                             res[0][1].rel(),
+            res[1][1].rel(), total_w * f.bitsPerWeight() / 8 / (1 << 30),
+        });
+        try out.flush();
+    }
+    return 0;
+}

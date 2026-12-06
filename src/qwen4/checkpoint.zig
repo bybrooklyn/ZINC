@@ -67,7 +67,8 @@ pub const Checkpoint = struct {
         _ = &idx; // entries stay alive in the arena
     }
 
-    pub fn addFile(self: *Checkpoint, io: std.Io, path: []const u8) !void {
+    /// Map a file read-only for as long as the checkpoint lives.
+    pub fn mapFile(self: *Checkpoint, io: std.Io, path: []const u8) ![]const u8 {
         const f = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer f.close(io);
         const st = try f.stat(io);
@@ -76,7 +77,11 @@ pub const Checkpoint = struct {
         const m = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
         errdefer std.posix.munmap(m);
         try self.mappings.append(self.arena.allocator(), m);
-        try self.addSafetensors(m);
+        return m;
+    }
+
+    pub fn addFile(self: *Checkpoint, io: std.Io, path: []const u8) !void {
+        try self.addSafetensors(try self.mapFile(io, path));
     }
 
     pub fn openDir(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
