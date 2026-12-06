@@ -4,6 +4,7 @@ const bpe = @import("../tok/bpe.zig");
 const http = @import("../server/http.zig");
 const sampler = @import("../tok/sampler.zig");
 const config = @import("../config.zig");
+const wizard = @import("wizard.zig");
 
 fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []const []const u8) ?[]u8 {
     for (names) |n| {
@@ -33,20 +34,33 @@ fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SamplePar
     return p;
 }
 
-/// `q4z serve --model <hf snapshot dir> [--port N] [--threads N] [--ctx N]`
+/// `q4z serve --model <hf snapshot dir> [--port N] [--threads N] [--ctx N] [--ascii-only]`
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
     var port: u16 = 8080;
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     var ctx: usize = 32768;
+    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    var ascii_only = wizard.loadDeviceConfig(io, home).ascii_only;
     var i: usize = 0;
-    while (i + 1 < args.len) : (i += 2) {
-        const v = args[i + 1];
-        if (std.mem.eql(u8, args[i], "--model")) dir = v else if (std.mem.eql(u8, args[i], "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, args[i], "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else return usage;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--ascii-only")) {
+            ascii_only = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--no-ascii-only")) {
+            ascii_only = false;
+            continue;
+        }
+        if (i + 1 >= args.len) return usage;
+        i += 1;
+        const v = args[i];
+        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else return usage;
     }
     const model_dir = dir orelse {
-        try err.print("usage: q4z serve --model <dir with config.json, *.safetensors, tokenizer.json> [--port N] [--threads N] [--ctx N]\n", .{});
+        try err.print("usage: q4z serve --model <dir with config.json, *.safetensors, tokenizer.json> [--port N] [--threads N] [--ctx N] [--ascii-only]\n", .{});
         try err.flush();
         return usage;
     };
@@ -79,13 +93,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer session.deinit();
     session.max_context = ctx;
 
-    try out.print("q4z serve: {d} layers from {s}, {d} threads, context {d}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx });
+    try out.print("q4z serve: {d} layers from {s}, {d} threads, context {d}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, if (ascii_only) ", ASCII-only input" else "" });
     try http.serve(arena, .{
         .port = port,
         .model_path = model_dir,
         .tensors_loaded = ckpt.map.count(),
         .loaded_model = &session,
         .tokenizer = &tok,
+        .chat = .{ .ascii_only = ascii_only },
         .default_sample = sampleDefaults(arena, readFirst(io, arena, model_dir, &.{"generation_config.json"})),
     }, out);
     return 0;

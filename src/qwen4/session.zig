@@ -46,7 +46,8 @@ pub const Session = struct {
     ) !usize {
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.max_context) return error.ContextTooLong;
-        errdefer self.forget();
+        var consistent = false; // true while state and history agree, so an error need not reset
+        errdefer if (!consistent) self.forget();
 
         const seen = self.history.items;
         var start: usize = 0;
@@ -70,7 +71,9 @@ pub const Session = struct {
             if (stop_id) |s| {
                 if (next == s) break;
             }
+            consistent = true;
             try on_token(ctx, next);
+            consistent = false;
             produced += 1;
             self.tokens_generated += 1;
             if (produced == budget) break;

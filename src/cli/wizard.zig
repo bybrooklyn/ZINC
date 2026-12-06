@@ -18,6 +18,8 @@ pub fn findNvcc(io: std.Io) ?[]const u8 {
 pub const SavedConfig = struct {
     cpu_only: bool = false,
     gpu_ordinal: c_int = 0,
+    /// Reduce prompts to printable ASCII before tokenizing (off by default).
+    ascii_only: bool = false,
 };
 
 /// Read ~/.q4z/config.json if saved by `q4z wizard`.
@@ -26,21 +28,22 @@ pub fn loadDeviceConfig(io: std.Io, home: []const u8) SavedConfig {
     const path = std.fmt.bufPrint(&path_buf, "{s}/.q4z/config.json", .{home}) catch return .{};
     var buf: [1024]u8 = undefined;
     const raw = std.Io.Dir.cwd().readFile(io, path, &buf) catch return .{};
-    if (std.mem.indexOf(u8, raw, "\"cpu\"") != null) return .{ .cpu_only = true };
-    if (std.mem.indexOf(u8, raw, "\"gpu_ordinals\"")) |p| {
+    var cfg: SavedConfig = .{ .ascii_only = std.mem.indexOf(u8, raw, "\"ascii_only\": true") != null };
+    if (std.mem.indexOf(u8, raw, "\"cpu\"") != null) {
+        cfg.cpu_only = true;
+    } else if (std.mem.indexOf(u8, raw, "\"gpu_ordinals\"")) |p| {
         const rest = raw[p..];
         if (std.mem.indexOf(u8, rest, ": \"")) |q| {
             const vstart = q + 3;
             if (std.mem.indexOfScalar(u8, rest[vstart..], '"')) |vend| {
-                const s = rest[vstart .. vstart + vend];
-                if (std.fmt.parseInt(c_int, s, 10)) |ord| return .{ .cpu_only = false, .gpu_ordinal = ord } else |_| {}
+                cfg.gpu_ordinal = std.fmt.parseInt(c_int, rest[vstart .. vstart + vend], 10) catch 0;
             }
         }
     }
-    return .{};
+    return cfg;
 }
 
-pub fn saveDeviceConfig(io: std.Io, home: []const u8, mode: []const u8, gpus_csv: []const u8) !void {
+pub fn saveDeviceConfig(io: std.Io, home: []const u8, mode: []const u8, gpus_csv: []const u8, ascii_only: bool) !void {
     var dir_buf: [512]u8 = undefined;
     const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/.q4z", .{home});
     try std.Io.Dir.cwd().createDirPath(io, dir_path);
@@ -51,10 +54,15 @@ pub fn saveDeviceConfig(io: std.Io, home: []const u8, mode: []const u8, gpus_csv
     var json_buf: [512]u8 = undefined;
     const content = try std.fmt.bufPrint(
         &json_buf,
-        "{{\n  \"device_mode\": \"{s}\",\n  \"gpu_ordinals\": \"{s}\"\n}}\n",
-        .{ mode, gpus_csv },
+        "{{\n  \"device_mode\": \"{s}\",\n  \"gpu_ordinals\": \"{s}\",\n  \"ascii_only\": {}\n}}\n",
+        .{ mode, gpus_csv, ascii_only },
     );
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = content });
+}
+
+fn readAnswer(buf: []u8) []const u8 {
+    const n = std.c.read(0, buf.ptr, buf.len);
+    return if (n > 0) std.mem.trim(u8, buf[0..@intCast(n)], " \t\r\n") else "";
 }
 
 /// Interactive (or --list non-interactive) device wizard for choosing single GPU,
@@ -103,19 +111,24 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     try out.flush();
 
     var in_buf: [64]u8 = undefined;
-    const n = std.c.read(0, &in_buf, in_buf.len);
-    const raw = if (n > 0) std.mem.trim(u8, in_buf[0..@intCast(n)], " \t\r\n") else "";
+    const raw = readAnswer(&in_buf);
+
+    try out.print("Strip non-ASCII characters from prompts (accents and typographic punctuation become ASCII, other scripts are dropped)? [y/N]: ", .{});
+    try out.flush();
+    var yn_buf: [16]u8 = undefined;
+    const yn = readAnswer(&yn_buf);
+    const ascii_only = yn.len > 0 and (yn[0] == 'y' or yn[0] == 'Y');
 
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     if (std.mem.eql(u8, raw, "c")) {
-        try saveDeviceConfig(io, home, "cpu", "");
+        try saveDeviceConfig(io, home, "cpu", "", ascii_only);
         try out.print("q4z: saved CPU-only mode -> ~/.q4z/config.json\n", .{});
     } else if (raw.len == 0 or std.mem.eql(u8, raw, "a")) {
         const mode = if (gpus.len > 1) "multi_gpu" else if (gpus.len == 1) "single_gpu" else "cpu";
-        try saveDeviceConfig(io, home, mode, "all");
+        try saveDeviceConfig(io, home, mode, "all", ascii_only);
         try out.print("q4z: saved {s} (all GPUs) -> ~/.q4z/config.json\n", .{mode});
     } else {
-        try saveDeviceConfig(io, home, "single_gpu", raw);
+        try saveDeviceConfig(io, home, "single_gpu", raw, ascii_only);
         try out.print("q4z: saved single GPU [{s}] -> ~/.q4z/config.json\n", .{raw});
     }
     try out.flush();

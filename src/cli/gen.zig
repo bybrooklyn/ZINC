@@ -65,7 +65,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         try body.appendSlice(arena, "{\"messages\":[{\"role\":\"user\",\"content\":");
         try pyjson.string(arena, &body, text);
         try body.appendSlice(arena, "}]}");
-        const p = try chat.encode(arena, .openai, body.items);
+        const p = try chat.encode(arena, .openai, body.items, .{});
         prompt = try p.text(arena);
         break :blk try tok.encodeSegments(arena, p.segments);
     } else try tok.encode(arena, prompt);
