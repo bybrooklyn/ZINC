@@ -15,7 +15,8 @@ Checked means there is a test or a measurement behind it.
 | Speed | 30 GB RAM, 8 cores, original BF16 weights: about 0.5 tok/s from a cold page cache, about 1.1 tok/s once the experts in use are cached. Each token reads ~2 GB of expert weights and the 112 GB checkpoint does not fit in RAM, so this is disk-bound. Too slow for the agent launchers. |
 | Long prompts | Sparse attention (past 2,048 tokens) is checked on the tiny model only; it has not been run on the real weights. The tokenizer is quadratic in prompt length and has no regex pre-tokenizer, so it can differ from the reference on unusual text. |
 | Bitplane kernels (`BP2`/`BP3`/`Q4`) | Tests compare them bit-for-bit with C oracles. How close the oracles are to full-precision output has not been measured. Not used by the engine yet. |
-| `q4z pack` / `q4z pull` / `.qpk` | Left over from the old pipeline: the engine cannot load a `.qpk`, quantization quality was never measured, and the n-gram table is mis-packed. |
+| `q4z pull --run` | Downloads the checkpoint into `~/.q4z/models/raw` (resumable, deletes nothing). Rewritten and compiled, not yet exercised. |
+| `q4z pack` / `.qpk` | Left over from the old pipeline: the engine cannot load a `.qpk`, quantization quality was never measured, and the n-gram table is mis-packed. |
 | GPU, MTP, 4-bit KV | Not working. The checkpoint has no MTP weights (the base `Qwen/Qwen4-35B-A3B` does). |
 
 ## Install
