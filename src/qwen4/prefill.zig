@@ -124,6 +124,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
         @memcpy(own, st.streams);
         st.pos = p0 + n;
         done += n;
+        if (st.chunk_hook) |h| try h.f(h.ctx);
     }
 }
 

@@ -26,6 +26,11 @@ pub const Trace = struct {
     ple_ids: ?[]u64 = null,
 };
 
+pub const Hook = struct {
+    ctx: *anyopaque,
+    f: *const fn (*anyopaque) anyerror!void,
+};
+
 pub const State = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -41,6 +46,9 @@ pub const State = struct {
     expert_ns: u64 = 0,
     /// Wall time in the per-token parts of prefill: attention, GDN recurrence, PLE.
     prof: struct { attn: u64 = 0, gdn: u64 = 0, ple: u64 = 0, hyper: u64 = 0, moe: u64 = 0 } = .{},
+    /// Called after each prefill chunk (the server sends keep-alives and notices a client
+    /// that left); an error stops the prefill.
+    chunk_hook: ?Hook = null,
     /// Gather expert input statistics during prefill (q4z calib).
     calib: ?*Calib = null,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).

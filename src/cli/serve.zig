@@ -118,7 +118,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     }
 
     try out.print("q4z serve: {d} layers from {s}, {d} threads, context {d}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, if (ascii_only) ", ASCII-only input" else "" });
-    try http.serve(arena, .{
+    try http.serve(gpa, .{
+        .io = io,
+        .max_tokens = 8192, // agents often send no limit; their replies run long
         .port = port,
         .model_path = model_dir,
         .tensors_loaded = ckpt.map.count(),

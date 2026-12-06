@@ -20,7 +20,24 @@ pub const ServerConfig = struct {
     max_tokens: usize = 256,
     default_sample: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 },
     chat: chat.Options = .{},
+    /// With io, connections get their own threads and generation takes `model_lock`,
+    /// so health checks and model lists answer while a long prompt is prefilled.
+    io: ?std.Io = null,
 };
+
+var model_lock: std.Io.Mutex = .init;
+
+/// Streams send an SSE comment between prefill chunks: agents drop a stream that stays
+/// silent for minutes, and a write that fails means the client left (stop working on it).
+fn keepAlive(ctx: *anyopaque) anyerror!void {
+    const fd: *const std.c.fd_t = @ptrCast(@alignCast(ctx));
+    try checkConnection(fd.*);
+    try writeAll(fd.*, ": keep-alive\n\n");
+}
+
+fn setHook(lm: *qwen4.Session, fd: *const std.c.fd_t) void {
+    lm.st.chunk_hook = .{ .ctx = @ptrCast(@constCast(fd)), .f = keepAlive };
+}
 
 pub const ParsedToolCall = tool_call.Parsed;
 
@@ -646,6 +663,8 @@ fn toolsValue(arena: std.mem.Allocator, api: chat.Api, root: ?std.json.ObjectMap
 
 fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams, namespaces: []const []const u8) !void {
     try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    setHook(lm, &fd);
+    defer lm.st.chunk_hook = null;
     const Sink = struct {
         fd: std.c.fd_t,
         pub fn write(self: @This(), data: []const u8) !void {
@@ -682,6 +701,8 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
 
 fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
     try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    setHook(lm, &fd);
+    defer lm.st.chunk_hook = null;
     const prompt_ids = prompt.ids;
     const stop_id = tok.special_to_id.get("<|im_end|>");
 
@@ -746,6 +767,8 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
 
 fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
     try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    setHook(lm, &fd);
+    defer lm.st.chunk_hook = null;
     try writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
 
     const prompt_ids = prompt.ids;
@@ -862,44 +885,58 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     });
     try out.flush();
 
-    const max_req_bytes: usize = 16 * 1024 * 1024;
-    var tmp: [8192]u8 = undefined;
     while (true) {
         const cfd = std.c.accept(sock, null, null);
         if (cfd < 0) continue;
-        defer _ = std.c.close(cfd);
+        if (cfg.io != null) {
+            if (std.Thread.spawn(.{}, connection, .{ alloc, cfg, cfd })) |t| {
+                t.detach();
+                continue;
+            } else |_| {}
+        }
+        connection(alloc, cfg, cfd);
+    }
+}
 
-        // 30s socket read/write timeout to block slowloris stalls
-        var tv: std.c.timeval = .{ .sec = 30, .usec = 0 };
-        _ = std.c.setsockopt(cfd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &tv, @sizeOf(std.c.timeval));
-        _ = std.c.setsockopt(cfd, std.c.SOL.SOCKET, std.c.SO.SNDTIMEO, &tv, @sizeOf(std.c.timeval));
+/// Read one request from `cfd`, answer it, close it.
+fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void {
+    defer _ = std.c.close(cfd);
+    const max_req_bytes: usize = 16 * 1024 * 1024;
+    var tmp: [8192]u8 = undefined;
 
-        var req_buf: std.ArrayList(u8) = .empty;
-        defer req_buf.deinit(alloc);
-        var hdr_end: ?usize = null;
-        var expected_total: usize = 0;
+    // 30s socket read/write timeout to block slowloris stalls
+    var tv: std.c.timeval = .{ .sec = 30, .usec = 0 };
+    _ = std.c.setsockopt(cfd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &tv, @sizeOf(std.c.timeval));
+    _ = std.c.setsockopt(cfd, std.c.SOL.SOCKET, std.c.SO.SNDTIMEO, &tv, @sizeOf(std.c.timeval));
 
-        while (req_buf.items.len < max_req_bytes) {
-            const n = std.c.read(cfd, &tmp, tmp.len);
-            if (n <= 0) break;
-            req_buf.appendSlice(alloc, tmp[0..@intCast(n)]) catch break;
-            if (hdr_end == null) {
-                if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |p| {
-                    hdr_end = p + 4;
-                    const cl = parseContentLength(req_buf.items[0..p]);
-                    expected_total = hdr_end.? + cl;
-                    if (expected_total > max_req_bytes) {
-                        sendHttp(cfd, "413 Payload Too Large", "application/json", "{\"error\":{\"message\":\"request exceeds 16 MiB limit\"}}");
-                        req_buf.clearRetainingCapacity();
-                        break;
-                    }
+    var req_buf: std.ArrayList(u8) = .empty;
+    defer req_buf.deinit(alloc);
+    var hdr_end: ?usize = null;
+    var expected_total: usize = 0;
+
+    while (req_buf.items.len < max_req_bytes) {
+        const n = std.c.read(cfd, &tmp, tmp.len);
+        if (n <= 0) break;
+        req_buf.appendSlice(alloc, tmp[0..@intCast(n)]) catch break;
+        if (hdr_end == null) {
+            if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |p| {
+                hdr_end = p + 4;
+                const cl = parseContentLength(req_buf.items[0..p]);
+                expected_total = hdr_end.? + cl;
+                if (expected_total > max_req_bytes) {
+                    sendHttp(cfd, "413 Payload Too Large", "application/json", "{\"error\":{\"message\":\"request exceeds 16 MiB limit\"}}");
+                    return;
                 }
             }
-            if (hdr_end != null and req_buf.items.len >= expected_total) break;
         }
-        if (req_buf.items.len == 0) continue;
-        serveRequest(alloc, cfg, req_buf.items, cfd);
+        if (hdr_end != null and req_buf.items.len >= expected_total) break;
     }
+    if (req_buf.items.len == 0) return;
+    // generation is one at a time; everything else answers at once
+    const locked = cfg.io != null and chatApi(req_buf.items) != null;
+    if (locked) model_lock.lockUncancelable(cfg.io.?);
+    defer if (locked) model_lock.unlock(cfg.io.?);
+    serveRequest(alloc, cfg, req_buf.items, cfd);
 }
 
 fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
