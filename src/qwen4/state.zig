@@ -35,6 +35,8 @@ pub const State = struct {
     bf16_experts: bool = false,
     /// Read ahead the experts a token routes to (for weights that are not all in RAM).
     prefetch: bool = false,
+    /// Tokens per prefill chunk: more reads each expert fewer times but needs more scratch.
+    prefill_chunk: usize = 512,
     inv_freq: []const f32,
     trace: ?*const Trace = null,
     layers: []LayerState,

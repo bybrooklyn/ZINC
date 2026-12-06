@@ -58,11 +58,8 @@ pub const Session = struct {
         } else self.forget();
         self.reused_tokens = start;
 
-        var logits: []const f32 = &.{};
-        for (prompt[start..], start..) |t, i| {
-            if (try self.model.stepWithOutput(&self.st, t, i + 1 == prompt.len, self.output)) |l| logits = l;
-            try self.history.append(self.gpa, t);
-        }
+        var logits = (try self.model.prefill(&self.st, prompt[start..], true, self.output)).?;
+        try self.history.appendSlice(self.gpa, prompt[start..]);
 
         const budget = @min(max_tokens, self.max_context - prompt.len);
         var produced: usize = 0;

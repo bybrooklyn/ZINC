@@ -1,0 +1,52 @@
+//! Model.prefill must leave the same state and logits as feeding the tokens one by one.
+const std = @import("std");
+const testing = std.testing;
+const model_zig = @import("model.zig");
+const tiny = @import("testdata.zig");
+
+fn expectClose(a: []const f32, b: []const f32) !void {
+    var worst: f32 = 0;
+    for (a, b) |x, y| worst = @max(worst, @abs(x - y) / (1 + @abs(x)));
+    try testing.expect(worst < 2e-3);
+}
+
+fn check(gpa: std.mem.Allocator, model: *const model_zig.Model, pool: ?*model_zig.Pool, tokens: []const u32, chunk: usize) !void {
+    var ref = try model_zig.State.init(gpa, model);
+    defer ref.deinit();
+    var got = try model_zig.State.init(gpa, model);
+    defer got.deinit();
+    ref.pool = pool;
+    got.pool = pool;
+    got.prefill_chunk = chunk;
+    const n = tokens.len - 1;
+    var want: []const f32 = undefined;
+    for (tokens[0..n]) |t| want = (try model.step(&ref, t, true)).?;
+    const have = (try model.prefill(&got, tokens[0..n], true, null)).?;
+    try testing.expectEqual(ref.pos, got.pos);
+    try expectClose(want, have);
+    // the state carries on identically
+    try expectClose((try model.step(&ref, tokens[n], true)).?, (try model.step(&got, tokens[n], true)).?);
+}
+
+test "prefill matches step-by-step, across chunk sizes, with and without threads" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, tiny.golden, .{});
+    defer parsed.deinit();
+    const items = parsed.value.object.get("tokens").?.array.items;
+    const tokens = try gpa.alloc(u32, items.len);
+    defer gpa.free(tokens);
+    for (items, tokens) |v, *t| t.* = @intCast(v.integer);
+    try testing.expect(tokens.len >= 8);
+
+    const pool = try model_zig.Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    for ([_]usize{ 512, 3, 1 }) |chunk| {
+        try check(gpa, &model, null, tokens, chunk);
+        try check(gpa, &model, pool, tokens, chunk);
+    }
+}

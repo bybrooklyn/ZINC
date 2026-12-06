@@ -114,10 +114,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     try out.flush();
 
     var t = std.Io.Timestamp.now(io, .awake);
-    var logits: []const f32 = &.{};
-    for (ids, 0..) |id, n| {
-        if (try model.stepWithOutput(&st, id, n + 1 == ids.len, output)) |l| logits = l;
-    }
+    var logits = (try model.prefill(&st, ids, true, output)).?;
     const prefill_s = seconds(io, t);
 
     t = std.Io.Timestamp.now(io, .awake);
