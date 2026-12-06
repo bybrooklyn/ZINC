@@ -9,12 +9,14 @@ Checked means there is a test or a measurement behind it.
 | Part | State |
 |---|---|
 | Forward pass (`src/qwen4`) | Checked against a NumPy port of the reference `transformers` code on a tiny model, per layer and per token. Generates sensible text from the real checkpoint. The port itself has not been run against real `transformers` yet (`tools/golden/check_against_transformers.py` does that). |
-| `q4z gen` | Works: greedy completion from the original safetensors, including the chat format with `<think>`. About 1.1 tok/s on 8 cores of a 30 GB machine; half the CPU time is page faults because the 112 GB of weights do not fit in RAM. |
-| Bitplane kernels (`BP2`/`BP3`/`Q4`) | Tests compare them bit-for-bit with C oracles. How close the oracles are to full-precision output has not been measured. Not yet used by the new engine. |
-| `q4z serve` (OpenAI/Anthropic API) | Still runs the old engine in `src/model`, which does not match the reference. Do not trust its output. |
-| `q4z pack` / `.qpk` | Writes files, but quantization quality has never been measured and the n-gram table is mis-packed. |
-| Tokenizer | No regex pre-tokenizer yet, so it can differ from the reference on some text. |
-| GPU, MTP, prefix cache, 4-bit KV | Not working or not verified. |
+| Chat format (`src/tok/chat.zig`) | 12 request shapes render byte-identical to the base model's template, and the token ids for the vendor's example match on the real tokenizer. User and tool text cannot become control tokens. |
+| `q4z serve` (OpenAI/Anthropic API) | Runs the checked engine. On the real checkpoint a non-streaming chat completion returned the right answer with the reasoning split out. Streaming, the Anthropic route and tool calls are only tested on the tiny model so far. |
+| `q4z gen` | Works, raw (`--prompt`) or chat (`--user`). |
+| Speed | 30 GB RAM, 8 cores, original BF16 weights: about 0.5 tok/s from a cold page cache, about 1.1 tok/s once the experts in use are cached. Each token reads ~2 GB of expert weights and the 112 GB checkpoint does not fit in RAM, so this is disk-bound. Too slow for the agent launchers. |
+| Long prompts | Sparse attention (past 2,048 tokens) is checked on the tiny model only; it has not been run on the real weights. The tokenizer is quadratic in prompt length and has no regex pre-tokenizer, so it can differ from the reference on unusual text. |
+| Bitplane kernels (`BP2`/`BP3`/`Q4`) | Tests compare them bit-for-bit with C oracles. How close the oracles are to full-precision output has not been measured. Not used by the engine yet. |
+| `q4z pack` / `q4z pull` / `.qpk` | Left over from the old pipeline: the engine cannot load a `.qpk`, quantization quality was never measured, and the n-gram table is mis-packed. |
+| GPU, MTP, 4-bit KV | Not working. The checkpoint has no MTP weights (the base `Qwen/Qwen4-35B-A3B` does). |
 
 ## Install
 
@@ -25,7 +27,11 @@ Checked means there is a test or a measurement behind it.
 ```sh
 zig build --release=fast
 hf download OBLITERATUS/Qwen4-35B-A3B-OBLITERATED --local-dir model   # ~112 GB
-./zig-out/bin/q4z gen --model model --prompt "The capital of France is"
+./zig-out/bin/q4z gen --model model --user "What is 17 * 3?"
+
+./zig-out/bin/q4z serve --model model          # http://127.0.0.1:8080
+curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"What is 17 * 3?"}],"max_tokens":64}'
 ```
 
 ## Tests
