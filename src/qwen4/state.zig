@@ -7,6 +7,7 @@ const mat = @import("mat.zig");
 const Pool = @import("pool.zig").Pool;
 const Gpu = @import("gpu.zig").Gpu;
 const qmat = @import("qmat.zig");
+const mm = @import("matmat.zig");
 
 /// Matrices smaller than this many weights are not worth a dispatch.
 const par_threshold = 1 << 20;
@@ -214,6 +215,18 @@ pub const State = struct {
             if (m.rows * m.cols >= par_threshold) return p.matvec(m, x, y);
         }
         mat.matvec(m, x, y);
+    }
+
+    /// Y[t] = m X[t] for n tokens (X is [n][cols], Y is [n][rows]).
+    pub fn matmat(self: *const State, m: mat.Mat, n: usize, x: []const f32, y: []f32) void {
+        if (self.gpu) |g| {
+            if (g.matmat(m, n, x, y)) return;
+        }
+        if (std.mem.alignForward(usize, m.cols, 16) > qmat.max_cols) {
+            for (0..n) |t| self.matvec(m, x[t * m.cols ..][0..m.cols], y[t * m.rows ..][0..m.rows]);
+            return;
+        }
+        mm.run(if (n * m.rows * m.cols >= par_threshold) self.pool else null, .{ .m = m }, n, x, y);
     }
 
     pub fn qmatvec(self: *const State, q: qmat.QMat, x: []const f32, y: []f32) void {

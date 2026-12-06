@@ -14,6 +14,7 @@ pub const Gpu = struct {
     mod: hal.Module,
     warp: [3]hal.Func, // indexed by Mat.Enc
     block: [3]hal.Func,
+    batch: [3]hal.Func, // n tokens at once
     stream: hal.Stream,
     regions: std.ArrayList(Region) = .empty, // sorted by host address
     resident_bytes: u64 = 0,
@@ -41,10 +42,11 @@ pub const Gpu = struct {
         };
         const self = try gpa.create(Gpu);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .mod = mod, .warp = undefined, .block = undefined, .stream = B.createStream() orelse return error.NoGpu };
+        self.* = .{ .gpa = gpa, .mod = mod, .warp = undefined, .block = undefined, .batch = undefined, .stream = B.createStream() orelse return error.NoGpu };
         inline for (comptime std.meta.tags(Mat.Enc), 0..) |enc, i| {
             self.warp[i] = try B.getFunc(mod, "mv_warp_" ++ @tagName(enc));
             self.block[i] = try B.getFunc(mod, "mv_block_" ++ @tagName(enc));
+            self.batch[i] = try B.getFunc(mod, "mm_" ++ @tagName(enc));
         }
         return self;
     }
@@ -95,12 +97,17 @@ pub const Gpu = struct {
 
     /// y = m x on the GPU when `m` is resident. False: the caller computes it.
     pub fn matvec(self: *Gpu, m: Mat, x: []const f32, y: []f32) bool {
+        return self.matmat(m, 1, x, y);
+    }
+
+    /// Y[t] = m X[t] for n tokens (X is [n][cols], Y is [n][rows]); false as for matvec.
+    pub fn matmat(self: *Gpu, m: Mat, n: usize, x: []const f32, y: []f32) bool {
         if (self.failed) return false;
         const w = self.find(m) orelse {
             self.misses += 1;
             return false;
         };
-        self.run(w, m, x, y) catch |e| {
+        self.run(w, m, n, x, y) catch |e| {
             self.failed = true;
             std.debug.print("q4z: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
             return false;
@@ -108,8 +115,8 @@ pub const Gpu = struct {
         return true;
     }
 
-    fn run(self: *Gpu, w: hal.DevPtr, m: Mat, x: []const f32, y: []f32) !void {
-        std.debug.assert(x.len == m.cols and y.len == m.rows);
+    fn run(self: *Gpu, w: hal.DevPtr, m: Mat, n: usize, x: []const f32, y: []f32) !void {
+        std.debug.assert(x.len == n * m.cols and y.len == n * m.rows);
         try self.reserve(@max(x.len, y.len));
         const hx: [*]f32 = @ptrCast(@alignCast(self.hx.host_ptr.?));
         const hy: [*]f32 = @ptrCast(@alignCast(self.hy.host_ptr.?));
@@ -121,17 +128,20 @@ pub const Gpu = struct {
         var py = self.dy;
         var rows: u32 = @intCast(m.rows);
         var cols: u32 = @intCast(m.cols);
-        var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols };
+        var nn: u32 = @intCast(n);
+        var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &nn };
         const e = @backingInt(m.enc);
         const use_warp = switch (self.kind) {
             .auto => m.rows >= warp_rows_min,
             .warp => true,
             .block => false,
         };
-        if (use_warp) {
-            try B.launch(self.warp[e], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, &params);
+        if (n > 1) {
+            try B.launch(self.batch[e], .{ (rows + 7) / 8, (nn + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, self.stream, &params);
+        } else if (use_warp) {
+            try B.launch(self.warp[e], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, params[0..5]);
         } else {
-            try B.launch(self.block[e], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, &params);
+            try B.launch(self.block[e], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, params[0..5]);
         }
         try B.download(std.mem.sliceAsBytes(hy[0..y.len]), self.dy, self.stream);
         try B.syncStream(self.stream);

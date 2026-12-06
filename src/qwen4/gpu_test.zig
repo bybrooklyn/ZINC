@@ -61,6 +61,36 @@ test "GPU matvec matches the CPU kernel: every encoding, odd widths, both kernel
     try testing.expect(!gpu.failed);
 }
 
+test "GPU batched multiply matches matvec per token" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x6b1);
+    const rnd = prng.random();
+    for ([_]usize{ 1, 17, 64, 2048 }) |cols| {
+        for ([_]usize{ 3, 1030 }) |rows| {
+            for ([_]usize{ 2, 9, 17 }) |n| {
+                const x = try a.alloc(f32, n * cols);
+                for (x) |*v| v.* = rnd.floatNorm(f32);
+                const raw = try a.alloc(u16, rows * cols);
+                for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+                const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+                try gpu.upload(m);
+                const got = try a.alloc(f32, n * rows);
+                @memset(got, std.math.nan(f32));
+                try testing.expect(gpu.matmat(m, n, x, got));
+                const want = try a.alloc(f32, rows);
+                for (0..n) |t| {
+                    mat.matvec(m, x[t * cols ..][0..cols], want);
+                    for (want, got[t * rows ..][0..rows]) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4 * @max(1.0, @abs(w)));
+                }
+            }
+        }
+    }
+}
+
 test "tiny Qwen4 with every matrix on the GPU matches the reference" {
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();

@@ -1,4 +1,4 @@
-// y = W x for one token. W row-major [rows, cols] in bf16, f16 or f32; x, y f32.
+// y = W x for one token, or Y[t] = W X[t] for a batch. W row-major [rows, cols] in bf16, f16 or f32; x, y f32.
 // Rebuild matvec.ptx with `zig build ptx`.
 #include <cuda_fp16.h>
 
@@ -78,3 +78,65 @@ template <int E> __device__ void blockRows(const void *w, const float *x, float 
 MV(BF16, bf16)
 MV(F16, f16)
 MV(F32, f32)
+
+// Batch: one warp per row and NT tokens (grid.y covers the batch). X is [n][cols], Y [n][rows].
+// Each weight is read once per NT tokens.
+#define NT 8
+template <int E> __device__ void warpRowsN(const void *w, const float *x, float *y, unsigned rows, unsigned cols, unsigned n) {
+    unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+    unsigned t0 = blockIdx.y * NT;
+    if (row >= rows || t0 >= n) return;
+    unsigned nt = min((unsigned)NT, n - t0);
+    const float *xt = x + (size_t)t0 * cols;
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; k++) acc[k] = 0.f;
+    size_t base = (size_t)row * cols;
+    if (E != F32 && (cols & 7) == 0) {
+        const uint4 *r = (const uint4 *)((const unsigned short *)w + base);
+        for (unsigned j = lane; j < cols / 8; j += 32) {
+            uint4 v = r[j];
+            float f[8];
+            unsigned u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                if (E == BF16) {
+                    f[2 * i] = __uint_as_float(u[i] << 16);
+                    f[2 * i + 1] = __uint_as_float(u[i] & 0xffff0000u);
+                } else {
+                    f[2 * i] = __half2float(__ushort_as_half((unsigned short)u[i]));
+                    f[2 * i + 1] = __half2float(__ushort_as_half((unsigned short)(u[i] >> 16)));
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < NT; k++) {
+                if (k < nt) {
+                    const float4 *xr = (const float4 *)(xt + (size_t)k * cols);
+                    float4 a = xr[2 * j], b = xr[2 * j + 1];
+                    acc[k] += f[0] * a.x + f[1] * a.y + f[2] * a.z + f[3] * a.w +
+                              f[4] * b.x + f[5] * b.y + f[6] * b.z + f[7] * b.w;
+                }
+            }
+        }
+    } else {
+        for (unsigned j = lane; j < cols; j += 32) {
+            float wv = elem<E>(w, base + j);
+#pragma unroll
+            for (int k = 0; k < NT; k++)
+                if (k < nt) acc[k] += wv * xt[(size_t)k * cols + j];
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; k++) {
+        float s = warpSum(acc[k]);
+        if (lane == 0 && k < nt) y[(size_t)(t0 + k) * rows + row] = s;
+    }
+}
+
+#define MM(E, name)                                                                                    \
+    extern "C" __global__ void mm_##name(const void *w, const float *x, float *y, unsigned r, unsigned c, unsigned n) { \
+        warpRowsN<E>(w, x, y, r, c, n);                                                                \
+    }
+MM(BF16, bf16)
+MM(F16, f16)
+MM(F32, f32)
