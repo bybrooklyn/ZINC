@@ -45,10 +45,7 @@ pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
     const kk = st.attn_k[0..kv_dim];
     const vv = st.attn_v[0..kv_dim];
     const iq = st.idx_qk[0 .. (c.idx_heads + 1) * c.idx_head_dim];
-    st.matvec(a.q, x, qg);
-    st.matvec(a.k, x, kk);
-    st.matvec(a.v, x, vv);
-    st.matvec(a.idx, x, iq);
+    st.matvecs(&.{ a.q, a.k, a.v, a.idx }, x, &.{ qg, kk, vv, iq });
     try core(c, st, a, as, li, qg, kk, vv, iq, st.attn_out[0..q_dim]);
     st.matvec(a.o, st.attn_out[0..q_dim], out);
 }

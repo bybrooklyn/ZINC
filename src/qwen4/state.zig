@@ -230,6 +230,14 @@ pub const State = struct {
         mat.matvec(m, x, y);
     }
 
+    /// ys[i] = ms[i] x: one GPU round trip when all are resident.
+    pub fn matvecs(self: *const State, ms: []const mat.Mat, x: []const f32, ys: []const []f32) void {
+        if (self.gpu) |g| {
+            if (g.matvecs(ms, x, ys)) return;
+        }
+        for (ms, ys) |m, y| self.matvec(m, x, y);
+    }
+
     /// Y[t] = m X[t] for n tokens (X is [n][cols], Y is [n][rows]).
     pub fn matmat(self: *const State, m: mat.Mat, n: usize, x: []const f32, y: []f32) void {
         if (self.gpu) |g| {

@@ -36,10 +36,7 @@ pub fn step(c: *const Config, st: *State, g: *const Gdn, gs: *GdnState, x: []con
     const z = st.gdn_z[0..value_dim];
     const a = st.gdn_a[0..nv];
     const b = st.gdn_b[0..nv];
-    st.matvec(g.qkv, x, raw);
-    st.matvec(g.z, x, z);
-    st.matvec(g.a, x, a);
-    st.matvec(g.b, x, b);
+    st.matvecs(&.{ g.qkv, g.z, g.a, g.b }, x, &.{ raw, z, a, b });
     core(c, st.pool, g, gs, raw, z, a, b, st.gdn_qkv[0..conv_dim], st.gdn_delta[0..c.v_head_dim], st.gdn_o[0..value_dim]);
     st.matvec(g.out, st.gdn_o[0..value_dim], out);
 }

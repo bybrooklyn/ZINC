@@ -20,14 +20,13 @@ pub fn pre(c: *const Config, st: *State, h: *const Hyper, mixed: []f32, inj: ?[]
     const H = c.hidden_size;
     const hc = c.hc_count;
     groupRms(st.streams, h.norm1p, H, c.rms_norm_eps, st.hc_normed);
-    st.matvec(h.down, st.hc_normed, st.hc_rank);
+    if (inj) |out| {
+        st.matvecs(&.{ h.down, h.inject.? }, st.hc_normed, &.{ st.hc_rank, out });
+        injectAct(hc, out);
+    } else st.matvec(h.down, st.hc_normed, st.hc_rank);
     rankAct(hc, st.hc_rank);
     st.matvec(h.up, st.hc_rank, st.hc_gate);
     mix(H, hc, st.hc_normed, st.hc_gate, mixed);
-    if (inj) |out| {
-        st.matvec(h.inject.?, st.hc_normed, out);
-        injectAct(hc, out);
-    }
 }
 
 pub fn rankAct(hc: usize, rank: []f32) void {

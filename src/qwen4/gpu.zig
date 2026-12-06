@@ -117,40 +117,73 @@ pub const Gpu = struct {
     }
 
     fn run(self: *Gpu, w: hal.DevPtr, m: Mat, n: usize, x: []const f32, y: []f32) !void {
-        std.debug.assert(x.len == n * m.cols and y.len == n * m.rows);
+        try self.runMany(&.{w}, &.{m}, n, x, &.{y});
+    }
+
+    /// Several matrices over the same input: one upload, a launch each, one download, one wait.
+    fn runMany(self: *Gpu, ws: []const hal.DevPtr, ms: []const Mat, n: usize, x: []const f32, ys: []const []f32) !void {
         const t0 = now();
         defer self.busy_ns += now() - t0;
-        try self.reserve(@max(x.len, y.len));
+        var total: usize = 0;
+        for (ms, ys) |m, y| {
+            std.debug.assert(x.len == n * m.cols and y.len == n * m.rows);
+            total += y.len;
+        }
+        try self.reserve(@max(x.len, total));
         const hx: [*]f32 = @ptrCast(@alignCast(self.hx.host_ptr.?));
         const hy: [*]f32 = @ptrCast(@alignCast(self.hy.host_ptr.?));
         @memcpy(hx[0..x.len], x);
         try B.upload(self.dx, std.mem.sliceAsBytes(hx[0..x.len]), self.stream);
 
-        var pw = w;
-        var px = self.dx;
-        var py = self.dy;
-        var rows: u32 = @intCast(m.rows);
-        var cols: u32 = @intCast(m.cols);
-        var nn: u32 = @intCast(n);
-        var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &nn };
-        const e = @backingInt(m.enc);
-        const use_warp = switch (self.kind) {
-            .auto => m.rows >= warp_rows_min,
-            .warp => true,
-            .block => false,
-        };
-        if (n > 1) {
-            try B.launch(self.batch[e], .{ (rows + 7) / 8, (nn + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, self.stream, &params);
-        } else if (use_warp) {
-            try B.launch(self.warp[e], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, params[0..5]);
-        } else {
-            try B.launch(self.block[e], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, params[0..5]);
+        var off: usize = 0;
+        for (ws, ms, ys) |w, m, y| {
+            var pw = w;
+            var px = self.dx;
+            var py = self.dy + off * 4;
+            var rows: u32 = @intCast(m.rows);
+            var cols: u32 = @intCast(m.cols);
+            var nn: u32 = @intCast(n);
+            var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &nn };
+            const e = @backingInt(m.enc);
+            const use_warp = switch (self.kind) {
+                .auto => m.rows >= warp_rows_min,
+                .warp => true,
+                .block => false,
+            };
+            if (n > 1) {
+                try B.launch(self.batch[e], .{ (rows + 7) / 8, (nn + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, self.stream, &params);
+            } else if (use_warp) {
+                try B.launch(self.warp[e], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, params[0..5]);
+            } else {
+                try B.launch(self.block[e], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, params[0..5]);
+            }
+            off += y.len;
+            self.launches += 1;
         }
-        try B.download(std.mem.sliceAsBytes(hy[0..y.len]), self.dy, self.stream);
+        try B.download(std.mem.sliceAsBytes(hy[0..total]), self.dy, self.stream);
         try B.syncStream(self.stream);
-        @memcpy(y, hy[0..y.len]);
-        self.launches += 1;
+        off = 0;
+        for (ys) |y| {
+            @memcpy(y, hy[off..][0..y.len]);
+            off += y.len;
+        }
     }
+
+    /// ys[i] = ms[i] x, all on the GPU in one round trip; false (nothing done) unless every
+    /// matrix is resident.
+    pub fn matvecs(self: *Gpu, ms: []const Mat, x: []const f32, ys: []const []f32) bool {
+        if (self.failed or ms.len > max_group) return false;
+        var ws: [max_group]hal.DevPtr = undefined;
+        for (ms, 0..) |m, i| ws[i] = self.find(m) orelse return false;
+        self.runMany(ws[0..ms.len], ms, 1, x, ys) catch |e| {
+            self.failed = true;
+            std.debug.print("q4z: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
+            return false;
+        };
+        return true;
+    }
+
+    const max_group = 8;
 
     pub fn now() u64 {
         if (@import("builtin").os.tag != .linux) return 0;

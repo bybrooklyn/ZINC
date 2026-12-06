@@ -49,7 +49,10 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
     const top_k = c.top_k;
 
     const logits = st.moe_logits[0..E];
-    st.matvec(m.router, x, logits);
+    const S = c.shared_inter;
+    var scale: [1]f32 = undefined;
+    // the router and the shared expert's input projections read the same x: one GPU trip
+    st.matvecs(&.{ m.router, m.sh_gate, m.sh_up, m.sh_scale }, x, &.{ logits, st.moe_sg[0..S], st.moe_su[0..S], &scale });
     const sel = st.moe_sel[0..top_k];
     const wts = st.moe_w[0..top_k];
     route(c, logits, sel, wts);
@@ -104,21 +107,16 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
         axpy(wt, y, out);
     }
 
-    shared(c, st, m, x, y, out);
+    sharedOut(c, st, m, scale[0], y, out);
 }
 
-/// out += the shared expert's output for x (y is scratch).
-fn shared(c: *const Config, st: *State, m: *const Moe, x: []const f32, y: []f32, out: []f32) void {
+/// out += the shared expert's output, its gate/up already in moe_sg/moe_su.
+fn sharedOut(c: *const Config, st: *State, m: *const Moe, scale: f32, y: []f32, out: []f32) void {
     const S = c.shared_inter;
     const sg = st.moe_sg[0..S];
-    const su = st.moe_su[0..S];
-    st.matvec(m.sh_gate, x, sg);
-    st.matvec(m.sh_up, x, su);
-    for (sg, su) |*g, u| g.* = silu(g.*) * u;
+    for (sg, st.moe_su[0..S]) |*g, u| g.* = silu(g.*) * u;
     st.matvec(m.sh_down, sg, y);
-    var scale: [1]f32 = undefined;
-    st.matvec(m.sh_scale, x, &scale);
-    axpy(sigmoid(scale[0]), y, out);
+    axpy(sigmoid(scale), y, out);
 }
 
 /// Scratch for `batch`, sized for chunks of up to `n` tokens.
