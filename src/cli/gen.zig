@@ -119,9 +119,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     const gpu_prefill: u64 = if (st.gpu) |g| g.busy_ns else 0;
     const exp_prefill = st.expert_ns;
     const s9 = 1e9;
-    try out.print("prefill breakdown: routed experts {d:.1}s, attention {d:.1}s, GDN {d:.1}s, PLE {d:.1}s\n", .{
-        @as(f64, @floatFromInt(st.expert_ns)) / s9, @as(f64, @floatFromInt(st.prof.attn)) / s9,
-        @as(f64, @floatFromInt(st.prof.gdn)) / s9,  @as(f64, @floatFromInt(st.prof.ple)) / s9,
+    try out.print("prefill breakdown: MoE {d:.1}s (routed experts {d:.1}s), hyper-connections {d:.1}s, attention {d:.1}s, GDN {d:.1}s, PLE {d:.1}s\n", .{
+        @as(f64, @floatFromInt(st.prof.moe)) / s9,   @as(f64, @floatFromInt(st.expert_ns)) / s9,
+        @as(f64, @floatFromInt(st.prof.hyper)) / s9, @as(f64, @floatFromInt(st.prof.attn)) / s9,
+        @as(f64, @floatFromInt(st.prof.gdn)) / s9,   @as(f64, @floatFromInt(st.prof.ple)) / s9,
     });
 
     t = std.Io.Timestamp.now(io, .awake);

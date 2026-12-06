@@ -108,7 +108,9 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32) !void {
             }
             inject(H, c.hc_count, &ch, n);
             pre(c, st, &layer.mlp_hc, &ch, n, true);
+            const tm = now();
             moe.batch(c, st, &layer.moe, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
+            st.prof.moe += now() - tm;
             inject(H, c.hc_count, &ch, n);
         }
         st.streams = row(ch.streams, n - 1, H4);
@@ -119,21 +121,51 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32) !void {
     }
 }
 
+const PreCtx = struct { cfg: *const Config, h: *const hyper.Hyper, ch: *Chunk };
+
 /// hyper.pre for every token: xs gets the mixed input, injs the inject weights.
 fn pre(cfg: *const Config, st: *State, h: *const hyper.Hyper, ch: *Chunk, n: usize, with_inject: bool) void {
+    const t0 = now();
+    defer st.prof.hyper += now() - t0;
     const H = cfg.hidden_size;
     const hc = cfg.hc_count;
     const H4 = H * hc;
     const R = cfg.hc_lowrank;
-    for (0..n) |t| groupRms(row(ch.streams, t, H4), h.norm1p, H, cfg.rms_norm_eps, row(ch.normed, t, H4));
+    perToken(st, n, PreCtx{ .cfg = cfg, .h = h, .ch = ch }, struct {
+        fn f(x: PreCtx, t: usize) void {
+            const HH = x.cfg.hidden_size;
+            const W = HH * x.cfg.hc_count;
+            groupRms(row(x.ch.streams, t, W), x.h.norm1p, HH, x.cfg.rms_norm_eps, row(x.ch.normed, t, W));
+        }
+    }.f);
     st.matmat(h.down, n, ch.normed[0 .. n * H4], ch.rank[0 .. n * R]);
     hyper.rankAct(hc, ch.rank[0 .. n * R]);
     st.matmat(h.up, n, ch.rank[0 .. n * R], ch.gate[0 .. n * H4]);
-    for (0..n) |t| hyper.mix(H, hc, row(ch.normed, t, H4), row(ch.gate, t, H4), row(ch.xs, t, H));
+    perToken(st, n, PreCtx{ .cfg = cfg, .h = h, .ch = ch }, struct {
+        fn f(x: PreCtx, t: usize) void {
+            const HH = x.cfg.hidden_size;
+            const k = x.cfg.hc_count;
+            hyper.mix(HH, k, row(x.ch.normed, t, HH * k), row(x.ch.gate, t, HH * k), row(x.ch.xs, t, HH));
+        }
+    }.f);
     if (with_inject) {
         st.matmat(h.inject.?, n, ch.normed[0 .. n * H4], ch.injs[0 .. n * hc]);
         hyper.injectAct(hc, ch.injs[0 .. n * hc]);
     }
+}
+
+/// f(ctx, t) for every token of the chunk, across the pool when there is one.
+fn perToken(st: *State, n: usize, ctx: anytype, comptime f: anytype) void {
+    const C = @TypeOf(ctx);
+    const Job = struct {
+        c: C,
+        fn work(p: *anyopaque, t: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            f(j.c, t);
+        }
+    };
+    var job: Job = .{ .c = ctx };
+    if (st.pool) |pl| pl.run(n, &job, Job.work) else for (0..n) |t| Job.work(&job, t);
 }
 
 fn inject(H: usize, hc: usize, ch: *Chunk, n: usize) void {

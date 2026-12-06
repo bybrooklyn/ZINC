@@ -40,7 +40,7 @@ pub const State = struct {
     /// Wall time in routed-expert multiplies (CPU), for gen's breakdown.
     expert_ns: u64 = 0,
     /// Wall time in the per-token parts of prefill: attention, GDN recurrence, PLE.
-    prof: struct { attn: u64 = 0, gdn: u64 = 0, ple: u64 = 0 } = .{},
+    prof: struct { attn: u64 = 0, gdn: u64 = 0, ple: u64 = 0, hyper: u64 = 0, moe: u64 = 0 } = .{},
     /// Gather expert input statistics during prefill (q4z calib).
     calib: ?*Calib = null,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
