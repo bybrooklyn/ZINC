@@ -335,11 +335,21 @@ pub fn formatAnthropicResponse(alloc: std.mem.Allocator, raw_model_output: []con
     return out.toOwnedSlice(alloc);
 }
 
-fn writeAll(fd: std.c.fd_t, data: []const u8) void {
+fn ignoreSigpipe(previous: ?*std.c.Sigaction) !void {
+    const action: std.c.Sigaction = .{
+        .handler = .{ .handler = std.c.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    if (std.c.sigaction(.PIPE, &action, previous) != 0) return error.SigpipeSetupFailed;
+}
+
+fn writeAll(fd: std.c.fd_t, data: []const u8) error{SocketWriteFailed}!void {
     var off: usize = 0;
     while (off < data.len) {
         const n = std.c.write(fd, data.ptr + off, data.len - off);
-        if (n <= 0) return;
+        if (n < 0 and std.c.errno(n) == .INTR) continue;
+        if (n <= 0) return error.SocketWriteFailed;
         off += @intCast(n);
     }
 }
@@ -474,8 +484,8 @@ fn sendHttp(fd: std.c.fd_t, status: []const u8, content_type: []const u8, body: 
         "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
         .{ status, content_type, body.len },
     ) catch return;
-    writeAll(fd, hdr);
-    writeAll(fd, body);
+    writeAll(fd, hdr) catch return;
+    writeAll(fd, body) catch {};
 }
 
 fn wantsStream(req: []const u8) bool {
@@ -533,7 +543,87 @@ fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api,
     return .{ .ids = try tok.encodeSegments(alloc, prompt.segments), .thinking = prompt.effort != .off };
 }
 
-pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !struct { status: []const u8, content_type: []const u8, body: []u8 } {
+// A read EOF can be a client half-close. Only cancel on a socket error or hangup.
+fn checkConnection(fd: std.c.fd_t) !void {
+    var fds = [_]std.c.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
+    if (std.c.poll(&fds, fds.len, 0) > 0) return error.ClientDisconnected;
+}
+
+fn generateBuffered(fd: ?std.c.fd_t, lm: *qwen4.Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, sample: sampler.SampleParams) ![]u32 {
+    const socket = fd orelse return lm.generate(alloc, prompt, max_tokens, stop_id, sample);
+    try checkConnection(socket);
+    const Buffer = struct {
+        fd: std.c.fd_t,
+        alloc: std.mem.Allocator,
+        ids: std.ArrayList(u32) = .empty,
+
+        fn onToken(self: *@This(), id: u32) !void {
+            try checkConnection(self.fd);
+            try self.ids.append(self.alloc, id);
+        }
+    };
+    var buffer = Buffer{ .fd = socket, .alloc = alloc };
+    defer buffer.ids.deinit(alloc);
+    _ = try lm.generateStream(alloc, prompt, max_tokens, stop_id, sample, &buffer, Buffer.onToken);
+    try checkConnection(socket);
+    return buffer.ids.toOwnedSlice(alloc);
+}
+
+const Response = struct { status: []const u8, content_type: []const u8, body: []u8 };
+
+fn chatApi(req: []const u8) ?chat.Api {
+    if (std.mem.startsWith(u8, req, "POST /v1/chat/completions ")) return .openai;
+    if (std.mem.startsWith(u8, req, "POST /v1/messages ")) return .anthropic;
+    return null;
+}
+
+const ChatFailure = struct {
+    status: []const u8,
+    body: []const u8,
+
+    fn init(api: chat.Api, comptime status: []const u8, comptime openai_type: []const u8, comptime anthropic_type: []const u8, comptime message: []const u8) ChatFailure {
+        return .{ .status = status, .body = switch (api) {
+            .openai => "{\"error\":{\"type\":\"" ++ openai_type ++ "\",\"message\":\"" ++ message ++ "\"}}",
+            .anthropic => "{\"type\":\"error\",\"error\":{\"type\":\"" ++ anthropic_type ++ "\",\"message\":\"" ++ message ++ "\"}}",
+        } };
+    }
+
+    fn fromError(api: chat.Api, err: anyerror) ChatFailure {
+        return switch (err) {
+            error.InvalidRequest => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "could not read messages (text content only)"),
+            error.EmptyPrompt => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "prompt contains no tokens"),
+            error.ContextTooLong => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "prompt exceeds the context limit (raise it with --ctx)"),
+            else => init(api, "500 Internal Server Error", "server_error", "api_error", "chat generation failed"),
+        };
+    }
+};
+
+fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming: bool) void {
+    std.debug.print("{s}: {s}\n", .{ if (api == .openai) "/v1/chat/completions" else "/v1/messages", @errorName(err) });
+    if (err == error.ClientDisconnected or err == error.SocketWriteFailed) return;
+
+    const failure = ChatFailure.fromError(api, err);
+    if (!streaming) {
+        sendHttp(fd, failure.status, "application/json", failure.body);
+        return;
+    }
+    var buf: [256]u8 = undefined;
+    const event = std.fmt.bufPrint(&buf, "{s}data: {s}\n\n{s}", .{
+        if (api == .anthropic) "event: error\n" else "",
+        failure.body,
+        if (api == .openai) "data: [DONE]\n\n" else "",
+    }) catch unreachable;
+    writeAll(fd, event) catch {};
+}
+
+pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !Response {
+    return handleRequestWithSocket(alloc, cfg, req, null) catch |err| {
+        const failure = ChatFailure.fromError(chatApi(req) orelse return err, err);
+        return .{ .status = failure.status, .content_type = "application/json", .body = try alloc.dupe(u8, failure.body) };
+    };
+}
+
+fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: ?std.c.fd_t) !Response {
     if (!isAllowedLocalOrigin(req)) {
         return .{
             .status = "403 Forbidden",
@@ -559,7 +649,7 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
             .body = try alloc.dupe(u8, "{\"object\":\"list\",\"data\":[{\"id\":\"" ++ model_id ++ "\",\"object\":\"model\",\"owned_by\":\"q4z\"}]}"),
         };
     }
-    if (std.mem.startsWith(u8, req_line, "POST /v1/chat/completions") or std.mem.startsWith(u8, req_line, "POST /v1/messages")) {
+    if (chatApi(req_line)) |api| {
         const lm = cfg.loaded_model orelse return .{
             .status = "503 Service Unavailable",
             .content_type = "application/json",
@@ -569,38 +659,25 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
         const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
         const req_body = if (body_off) |o| req[o + 4 ..] else "";
         const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
-        const api: chat.Api = if (std.mem.startsWith(u8, req_line, "POST /v1/messages")) .anthropic else .openai;
 
         const raw_out = if (cfg.tokenizer) |tok| blk: {
-            const prompt = promptIds(alloc, tok, api, req_body) catch return .{
-                .status = "400 Bad Request",
-                .content_type = "application/json",
-                .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"could not read messages (text content only)\"}}"),
-            };
+            const prompt = try promptIds(alloc, tok, api, req_body);
             defer alloc.free(prompt.ids);
-            const prompt_ids = prompt.ids;
             const stop_id = tok.special_to_id.get("<|im_end|>");
-            const gen_ids = lm.generate(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample) catch |e| switch (e) {
-                error.ContextTooLong => return .{
-                    .status = "400 Bad Request",
-                    .content_type = "application/json",
-                    .body = try std.fmt.allocPrint(alloc, "{{\"error\":{{\"type\":\"context_length_exceeded\",\"message\":\"prompt is {d} tokens; the context limit is {d} (raise it with --ctx)\"}}}}", .{ prompt_ids.len, lm.max_context }),
-                },
-                else => return e,
-            };
+            const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample);
             defer alloc.free(gen_ids);
             const text = try tok.decode(alloc, gen_ids);
             defer alloc.free(text);
             // the prompt already opened the think block, so the reply starts inside it
             break :blk try std.mem.concat(alloc, u8, &.{ if (prompt.thinking) "<think>" else "", text });
         } else blk: {
-            const gen_ids = try lm.generate(alloc, &.{1}, @min(gp.max_tokens, 16), null, gp.sample);
+            const gen_ids = try generateBuffered(fd, lm, alloc, &.{1}, @min(gp.max_tokens, 16), null, gp.sample);
             defer alloc.free(gen_ids);
             break :blk try std.fmt.allocPrint(alloc, "generated {d} tokens (pass --tokenizer tokenizer.json to decode text)<|im_end|>", .{gen_ids.len});
         };
         defer alloc.free(raw_out);
 
-        if (std.mem.startsWith(u8, req_line, "POST /v1/chat/completions")) {
+        if (api == .openai) {
             if (wantsStream(req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSse(alloc, raw_out) };
             return .{ .status = "200 OK", .content_type = "application/json", .body = try formatOpenAiResponse(alloc, raw_out) };
         }
@@ -615,7 +692,7 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
 }
 
 fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
-    writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     const prompt_ids = prompt.ids;
     const stop_id = tok.special_to_id.get("<|im_end|>");
 
@@ -633,13 +710,13 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
                     try buf.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"");
                     try appendJsonEscaped(self.alloc, &buf, ev.data);
                     try buf.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
-                    writeAll(self.fd, buf.items);
+                    try writeAll(self.fd, buf.items);
                 },
                 .text => {
                     try buf.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
                     try appendJsonEscaped(self.alloc, &buf, ev.data);
                     try buf.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
-                    writeAll(self.fd, buf.items);
+                    try writeAll(self.fd, buf.items);
                 },
                 .tool_call => {
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
@@ -652,7 +729,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
                     try buf.appendSlice(self.alloc, "\",\"arguments\":\"");
                     try appendJsonEscaped(self.alloc, &buf, tc.arguments);
                     try buf.appendSlice(self.alloc, "\"}}]}},\"finish_reason\":null}]}\n\n");
-                    writeAll(self.fd, buf.items);
+                    try writeAll(self.fd, buf.items);
                 },
                 .stop => {},
             }
@@ -662,6 +739,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
             defer tmp.deinit(self.alloc);
             try self.tok.appendDecodedToken(self.alloc, &tmp, id);
             try self.dec.feed(tmp.items, self, onEvent);
+            try checkConnection(self.fd);
         }
     };
 
@@ -674,12 +752,12 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
     const finish = if (ctx.tool_idx > 0) "tool_calls" else "stop";
     var end_buf: [192]u8 = undefined;
     const end_msg = std.fmt.bufPrint(&end_buf, "data: {{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\ndata: [DONE]\n\n", .{finish}) catch return;
-    writeAll(fd, end_msg);
+    try writeAll(fd, end_msg);
 }
 
 fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
-    writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-    writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
+    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    try writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
 
     const prompt_ids = prompt.ids;
     const stop_id = tok.special_to_id.get("<|im_end|>");
@@ -707,7 +785,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
                     try buf.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
                     try buf.appendSlice(self.alloc, is);
                     try buf.appendSlice(self.alloc, "}\n\n");
-                    writeAll(self.fd, buf.items);
+                    try writeAll(self.fd, buf.items);
                     self.block_idx += 1;
                 },
                 .text => {
@@ -720,7 +798,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
                     try buf.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
                     try buf.appendSlice(self.alloc, is);
                     try buf.appendSlice(self.alloc, "}\n\n");
-                    writeAll(self.fd, buf.items);
+                    try writeAll(self.fd, buf.items);
                     self.block_idx += 1;
                 },
                 .tool_call => {
@@ -741,7 +819,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
                     try buf.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
                     try buf.appendSlice(self.alloc, is);
                     try buf.appendSlice(self.alloc, "}\n\n");
-                    writeAll(self.fd, buf.items);
+                    try writeAll(self.fd, buf.items);
                     self.block_idx += 1;
                 },
                 .stop => {},
@@ -752,6 +830,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
             defer tmp.deinit(self.alloc);
             try self.tok.appendDecodedToken(self.alloc, &tmp, id);
             try self.dec.feed(tmp.items, self, onEvent);
+            try checkConnection(self.fd);
         }
     };
 
@@ -764,10 +843,11 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
     const stop_reason = if (ctx.saw_tool) "tool_use" else "end_turn";
     var end_buf: [256]u8 = undefined;
     const end_msg = std.fmt.bufPrint(&end_buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{ stop_reason, produced }) catch return;
-    writeAll(fd, end_msg);
+    try writeAll(fd, end_msg);
 }
 
 pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !void {
+    try ignoreSigpipe(null);
     const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
     if (sock < 0) return error.SocketFailed;
     defer _ = std.c.close(sock);
@@ -824,37 +904,42 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
             if (hdr_end != null and req_buf.items.len >= expected_total) break;
         }
         if (req_buf.items.len == 0) continue;
-        // True token-by-token live SSE streaming when OpenAI stream:true is requested
-        if (isAllowedLocalOrigin(req_buf.items) and
-            wantsStream(req_buf.items) and cfg.loaded_model != null and cfg.tokenizer != null)
-        {
-            const is_oai = std.mem.startsWith(u8, req_buf.items, "POST /v1/chat/completions");
-            const is_ant = std.mem.startsWith(u8, req_buf.items, "POST /v1/messages");
-            if (is_oai or is_ant) {
-                const body_off = std.mem.indexOf(u8, req_buf.items, "\r\n\r\n");
-                const req_body = if (body_off) |o| req_buf.items[o + 4 ..] else "";
-                const prompt = promptIds(alloc, cfg.tokenizer.?, if (is_ant) .anthropic else .openai, req_body) catch {
-                    sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"could not read messages (text content only)\"}}");
-                    continue;
-                };
-                defer alloc.free(prompt.ids);
-                if (prompt.ids.len >= cfg.loaded_model.?.max_context) {
-                    sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"type\":\"context_length_exceeded\",\"message\":\"prompt exceeds the context limit (raise it with --ctx)\"}}");
-                    continue;
-                }
-                const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
-                if (is_oai) {
-                    streamLiveOpenAi(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, gp) catch {};
-                } else {
-                    streamLiveAnthropic(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, gp) catch {};
-                }
-                continue;
-            }
-        }
-        const resp = handleRequest(alloc, cfg, req_buf.items) catch continue;
-        defer alloc.free(resp.body);
-        sendHttp(cfd, resp.status, resp.content_type, resp.body);
+        serveRequest(alloc, cfg, req_buf.items, cfd);
     }
+}
+
+fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
+    const api = chatApi(req);
+    if (api != null and cfg.loaded_model != null and cfg.tokenizer != null and
+        isAllowedLocalOrigin(req) and wantsStream(req))
+    {
+        const lm = cfg.loaded_model.?;
+        const tok = cfg.tokenizer.?;
+        const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
+        const req_body = if (body_off) |o| req[o + 4 ..] else "";
+        const prompt = promptIds(alloc, tok, api.?, req_body) catch |err| {
+            reportChatFailure(fd, api.?, err, false);
+            return;
+        };
+        defer alloc.free(prompt.ids);
+        if (prompt.ids.len == 0 or prompt.ids.len >= lm.max_context) {
+            reportChatFailure(fd, api.?, if (prompt.ids.len == 0) error.EmptyPrompt else error.ContextTooLong, false);
+            return;
+        }
+        const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
+        // Both stream handlers write headers before any fallible generation work.
+        (switch (api.?) {
+            .openai => streamLiveOpenAi(fd, alloc, lm, tok, prompt, gp),
+            .anthropic => streamLiveAnthropic(fd, alloc, lm, tok, prompt, gp),
+        }) catch |err| reportChatFailure(fd, api.?, err, true);
+        return;
+    }
+    const resp = handleRequestWithSocket(alloc, cfg, req, fd) catch |err| {
+        if (api) |route| reportChatFailure(fd, route, err, false);
+        return;
+    };
+    defer alloc.free(resp.body);
+    sendHttp(fd, resp.status, resp.content_type, resp.body);
 }
 
 pub fn isServerAlive(port: u16) bool {
@@ -968,9 +1053,124 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     try std.testing.expect(std.mem.indexOf(u8, h.body, "\"model_loaded\":true") != null);
     try std.testing.expect(session.tokens_generated > 0);
 
+    const bad_vocab = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"x\":320},\"merges\":[]}}";
+    var bad_tok = try bpe.Tokenizer.loadHuggingFaceJson(alloc, bad_vocab);
+    defer bad_tok.deinit();
+    const bad_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]";
+    const prompt = try promptIds(alloc, &bad_tok, .openai, bad_body ++ "}");
+    defer alloc.free(prompt.ids);
+    try std.testing.expectEqualSlices(u32, &.{320}, prompt.ids);
+    try std.testing.expectError(error.TokenOutOfRange, session.generate(alloc, prompt.ids, 1, null, .{}));
+
+    var bad_cfg = cfg;
+    bad_cfg.tokenizer = &bad_tok;
+    const oai = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const ant = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const oai_error = "{\"error\":{\"type\":\"server_error\",\"message\":\"chat generation failed\"}}";
+    const ant_error = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"chat generation failed\"}}";
+    try expectSocketResponse(alloc, bad_cfg, oai ++ bad_body ++ "}", "500 Internal Server Error", "\r\n\r\n" ++ oai_error);
+    try expectSocketResponse(alloc, bad_cfg, ant ++ bad_body ++ "}", "500 Internal Server Error", "\r\n\r\n" ++ ant_error);
+    try expectSocketResponse(alloc, bad_cfg, oai ++ bad_body ++ ",\"stream\":true}", "200 OK", "data: " ++ oai_error ++ "\n\ndata: [DONE]\n\n");
+    try expectSocketResponse(alloc, bad_cfg, ant ++ bad_body ++ ",\"stream\":true}", "200 OK", "event: error\ndata: " ++ ant_error ++ "\n\n");
+    try expectSocketResponse(alloc, cfg, oai ++ "{", "400 Bad Request", "\r\n\r\n{\"error\":{\"type\":\"invalid_request_error\"");
+    try expectSocketResponse(alloc, cfg, ant ++ "{\"stream\":true,", "400 Bad Request", "\r\n\r\n{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\"");
+
     session.max_context = 2;
     const r3 = try handleRequest(alloc, cfg, req_oai);
     defer alloc.free(r3.body);
     try std.testing.expectEqualStrings("400 Bad Request", r3.status);
     try std.testing.expect(std.mem.indexOf(u8, r3.body, "context_length_exceeded") != null);
+}
+
+fn expectSocketResponse(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, status: []const u8, body_fragment: []const u8) !void {
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    serveRequest(alloc, cfg, req, fds[0]);
+    _ = std.c.close(fds[0]);
+
+    var response: std.ArrayList(u8) = .empty;
+    defer response.deinit(alloc);
+    var buf: [1024]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fds[1], &buf, buf.len);
+        if (n == 0) break;
+        if (n < 0) return error.SocketReadFailed;
+        try response.appendSlice(alloc, buf[0..@intCast(n)]);
+    }
+    try std.testing.expectStringStartsWith(response.items, "HTTP/1.1 ");
+    try std.testing.expectStringStartsWith(response.items["HTTP/1.1 ".len..], status);
+    try std.testing.expect(std.mem.indexOf(u8, response.items, body_fragment) != null);
+}
+
+test "live streams stop on peer close and the fixture session can generate again" {
+    var previous: std.c.Sigaction = undefined;
+    try ignoreSigpipe(&previous);
+    defer _ = std.c.sigaction(.PIPE, &previous, null);
+
+    const alloc = std.testing.allocator;
+    var ckpt = qwen4.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(qwen4.testdata.model);
+    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    defer model.deinit();
+    var session = try qwen4.Session.init(alloc, &model, null);
+    defer session.deinit();
+
+    var ids = [_]u32{ 11, 22, 33, 44, 55 };
+    const gp: ReqGenParams = .{ .max_tokens = 6, .sample = .{} };
+    const expected = try session.generate(alloc, &ids, gp.max_tokens, null, gp.sample);
+    defer alloc.free(expected);
+    try std.testing.expectEqual(gp.max_tokens, expected.len);
+
+    // Make the first token larger than the default socket send buffer.
+    const vocab = try alloc.alloc([]const u8, model.cfg.vocab_size);
+    defer alloc.free(vocab);
+    @memset(vocab, "Z");
+    const chunk: [512 * 1024]u8 = @splat('Z');
+    vocab[expected[0]] = &chunk;
+    var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
+    defer tok.deinit();
+
+    const Peer = struct {
+        fn closeOnContent(fd: std.c.fd_t, saw_content: *bool) void {
+            defer _ = std.c.close(fd);
+            var buf: [1024]u8 = undefined;
+            while (true) {
+                const n = std.c.read(fd, &buf, buf.len);
+                if (n <= 0) return;
+                if (std.mem.indexOfScalar(u8, buf[0..@intCast(n)], 'Z') != null) {
+                    saw_content.* = true;
+                    return;
+                }
+            }
+        }
+    };
+
+    inline for (.{ streamLiveOpenAi, streamLiveAnthropic }) |stream| {
+        // Seed a prefix so the aborted request has cached state to drop.
+        const seed = try session.generate(alloc, ids[0..2], 0, null, gp.sample);
+        alloc.free(seed);
+        const before = session.tokens_generated;
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        var saw_content = false;
+        const peer = std.Thread.spawn(.{}, Peer.closeOnContent, .{ fds[1], &saw_content }) catch |err| {
+            _ = std.c.close(fds[0]);
+            _ = std.c.close(fds[1]);
+            return err;
+        };
+        const result = stream(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = false }, gp);
+        _ = std.c.close(fds[0]);
+        peer.join();
+
+        try std.testing.expect(saw_content);
+        try std.testing.expectError(error.SocketWriteFailed, result);
+        try std.testing.expect(session.tokens_generated - before < gp.max_tokens);
+        try std.testing.expectEqual(0, session.history.items.len);
+        try std.testing.expectEqual(0, session.reused_tokens);
+        const actual = try session.generate(alloc, &ids, gp.max_tokens, null, gp.sample);
+        defer alloc.free(actual);
+        try std.testing.expectEqualSlices(u32, expected, actual);
+    }
 }
