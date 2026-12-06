@@ -16,6 +16,7 @@ Checked means there is a test or a measurement behind it.
 | Long prompts | Sparse attention (past 2,048 tokens) is checked on the tiny model only; it has not been run on the real weights. |
 | Tokenizer | Pre-splits text like `tokenizer.json`'s regex (24 cases checked against Python `re` running that pattern), then BPE per piece. Not yet compared with the `tokenizers` library on the real vocabulary. |
 | Web UI, ASCII-only input | `GET /` serves a chat page; `--ascii-only` (or the wizard) reduces client text to ASCII (#5). Unit-tested; neither has been used against the real model. |
+| Quantized experts (#4: `q4z quant`, `--experts`) | Weight-only ternary/2/3/4-bit experts in a file beside the checkpoint (2/3/4-bit: 8.4/12.2/15.9 GiB instead of 60 GiB), f32 activations, fitted scales; `gate_up` and `down` can differ. `q4z kld` measures KL, top-token agreement and perplexity against the original weights. Kernel, quantizer and file are tested; on the tiny model (random weights) the whole path runs. Not yet made or measured for the real checkpoint, so no quality or speed figure yet. |
 | Bitplane kernels (`BP2`/`BP3`/`Q4`) | Tests compare them bit-for-bit with C oracles. How close the oracles are to full-precision output has not been measured. Not used by the engine yet. |
 | `q4z pull --run` | Downloads the checkpoint into `~/.q4z/models/raw` (resumable, deletes nothing). Rewritten and compiled, not yet exercised. |
 | `q4z pack` / `.qpk` | Left over from the old pipeline: the engine cannot load a `.qpk`, quantization quality was never measured, and the n-gram table is mis-packed. |
@@ -40,6 +41,16 @@ hf download OBLITERATUS/Qwen4-35B-A3B-OBLITERATED --local-dir model   # ~112 GB
 ./zig-out/bin/q4z serve --model model          # http://127.0.0.1:8080
 curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"What is 17 * 3?"}],"max_tokens":64}'
+```
+
+Quantized experts (one-time conversion, then load the file each run):
+
+```sh
+./zig-out/bin/q4z quant --model model --measure 10                       # compare formats on one layer
+./zig-out/bin/q4z quant --model model --out experts.q4x --gate-up 3 --down 3
+./zig-out/bin/q4z kld --model model --text some.txt --save ref.logits      # original weights, once
+./zig-out/bin/q4z kld --model model --experts experts.q4x --ref ref.logits
+./zig-out/bin/q4z serve --model model --experts experts.q4x
 ```
 
 ## Tests
