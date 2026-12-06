@@ -19,7 +19,8 @@ Checked means there is a test or a measurement behind it.
 | Bitplane kernels (`BP2`/`BP3`/`Q4`) | Tests compare them bit-for-bit with C oracles. How close the oracles are to full-precision output has not been measured. Not used by the engine yet. |
 | `q4z pull --run` | Downloads the checkpoint into `~/.q4z/models/raw` (resumable, deletes nothing). Rewritten and compiled, not yet exercised. |
 | `q4z pack` / `.qpk` | Left over from the old pipeline: the engine cannot load a `.qpk`, quantization quality was never measured, and the n-gram table is mis-packed. |
-| GPU, MTP, 4-bit KV | Not working. The checkpoint has no MTP weights (the base `Qwen/Qwen4-35B-A3B` does). |
+| GPU (`--gpu auto\|off\|N`) | CUDA, compute 7.5+. The weights every token reads (4.3 GiB) go to VRAM and their matvecs run there; experts and the n-gram table stay on the CPU. The kernel matches the CPU for every encoding, and the tiny model with every matrix on the GPU matches the reference (RTX 3070 Ti). The `gen`/`serve` path is compiled but has not run on the real checkpoint, so there is no speed figure yet. |
+| MTP, 4-bit KV | Not working. The checkpoint has no MTP weights (the base `Qwen/Qwen4-35B-A3B` does). |
 
 ## Branches
 
