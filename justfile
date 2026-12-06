@@ -3,6 +3,7 @@
 model := env("Q4Z_MODEL", home_directory() / ".q4z/models/raw")
 experts := env("Q4Z_EXPERTS", home_directory() / ".q4z/models/experts-3.q4x")
 ref := env("Q4Z_REF", home_directory() / ".q4z/ref.logits")
+imatrix := env("Q4Z_IMATRIX", home_directory() / ".q4z/imatrix.cal")
 bin := "./zig-out/bin/q4z"
 
 default:
@@ -64,9 +65,13 @@ speed msg="What is 17 * 3?": build
 measure layer="10": build
     {{bin}} quant --model {{model}} --measure {{layer}}
 
-# (real model) write the experts file; reads 60 GiB, writes 8-16 GiB
+# (real model) expert input statistics for quant; never calibrate on the KL text
+calib +texts: build
+    {{bin}} calib --model {{model}} --out {{imatrix}} {{prepend("--text ", texts)}}
+
+# (real model) write the experts file; reads 60 GiB, writes 8-16 GiB (uses the imatrix if present)
 quant gate_up="3" down="3": build
-    {{bin}} quant --model {{model}} --out {{experts}} --gate-up {{gate_up}} --down {{down}}
+    {{bin}} quant --model {{model}} --out {{experts}} --gate-up {{gate_up}} --down {{down}} {{ if path_exists(imatrix) == "true" { "--imatrix " + imatrix } else { "" } }}
 
 # (real model) save the original weights' logits over a text (1 MB a token)
 kld-ref text="docs/04-quality-pipeline.md" tokens="256": build
