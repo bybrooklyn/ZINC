@@ -12,6 +12,7 @@ pub const Health = union(enum) {
 pub const Placement = union(enum) {
     ready: protocol.Placement.Report,
     no_model,
+    unsupported,
     unavailable: u16,
 };
 
@@ -30,6 +31,7 @@ pub fn placement(allocator: Allocator, io: std.Io, port: u16, cancel: *const Can
     defer response.close();
     switch (response.head.status) {
         200 => {},
+        404 => return .unsupported,
         503 => return .no_model,
         else => return .{ .unavailable = response.head.status },
     }

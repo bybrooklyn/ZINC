@@ -6,7 +6,6 @@ const c = std.c;
 pub const Config = struct {
     binary: []const u8 = "../zig-out/bin/q4z",
     model: []const u8 = "",
-    tokenizer: []const u8 = "",
     port: u16 = 8080,
 };
 
@@ -30,18 +29,13 @@ pub fn run(
     comptime emit: fn (@TypeOf(context), Event) void,
 ) !Result {
     if (stop.load(.acquire)) return .stopped;
-    if (config.binary.len == 0 or config.port == 0) return error.InvalidServerConfig;
+    if (config.binary.len == 0 or config.model.len == 0 or config.port == 0) return error.InvalidServerConfig;
 
     var port_buffer: [5]u8 = undefined;
     const port = try std.fmt.bufPrint(&port_buffer, "{d}", .{config.port});
-    var arg_buffer: [8][]const u8 = undefined;
-    var args: std.ArrayList([]const u8) = .initBuffer(&arg_buffer);
-    args.appendSliceAssumeCapacity(&.{ config.binary, "serve", "--port", port });
-    if (config.model.len != 0) args.appendSliceAssumeCapacity(&.{ "--model", config.model });
-    if (config.tokenizer.len != 0) args.appendSliceAssumeCapacity(&.{ "--tokenizer", config.tokenizer });
 
     var child = try std.process.spawn(io, .{
-        .argv = args.items,
+        .argv = &.{ config.binary, "serve", "--model", config.model, "--port", port },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -114,15 +108,16 @@ test "captures both child pipes and reads exit status" {
         }
     };
     var stop = transport.Cancel.init(false);
-    const stopped = try run(std.testing.io, .{ .binary = "/bin/true" }, &stop, &stop, StopOnStart.emit);
+    const stopped = try run(std.testing.io, .{ .binary = "/bin/true", .model = "." }, &stop, &stop, StopOnStart.emit);
     try std.testing.expect(stopped == .stopped);
 
     stop.store(false, .release);
-    const result = try run(std.testing.io, .{ .binary = "/bin/echo", .model = "one path", .tokenizer = "tok.json" }, &stop, &capture, Capture.emit);
+    const result = try run(std.testing.io, .{ .binary = "/bin/echo", .model = "one path" }, &stop, &capture, Capture.emit);
     try std.testing.expect(result.exited.success());
-    try std.testing.expectEqualStrings("serve --port 8080 --model one path --tokenizer tok.json\n", capture.stdout.items);
+    try std.testing.expectEqualStrings("serve --model one path --port 8080\n", capture.stdout.items);
     capture.stdout.clearRetainingCapacity();
-    const failed = try run(std.testing.io, .{ .binary = "/bin/ls" }, &stop, &capture, Capture.emit);
+    try std.testing.expectError(error.InvalidServerConfig, run(std.testing.io, .{}, &stop, &capture, Capture.emit));
+    const failed = try run(std.testing.io, .{ .binary = "/bin/ls", .model = "." }, &stop, &capture, Capture.emit);
     try std.testing.expect(!failed.exited.success());
     try std.testing.expect(capture.stderr.items.len != 0);
 }

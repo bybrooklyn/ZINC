@@ -381,7 +381,13 @@ const App = struct {
         const job = self.work.job(.server);
         const running = job.running();
         const port = std.fmt.parseInt(u16, std.mem.sliceTo(&self.saved_settings.port, 0), 10) catch 0;
-        const valid = port != 0 and self.saved_settings.binary[0] != 0;
+        const model = std.mem.sliceTo(&self.saved_settings.model, 0);
+        const valid_dir = !running and model.len != 0 and blk: {
+            const dir = std.Io.Dir.cwd().openDir(self.io, model, .{}) catch break :blk false;
+            dir.close(self.io);
+            break :blk true;
+        };
+        const valid = port != 0 and self.saved_settings.binary[0] != 0 and valid_dir;
         const can_start = !running and valid and !self.requestBusy() and !self.work.job(.health).running();
         const can_stop = running and !job.cancel.load(.acquire);
         {
@@ -406,7 +412,7 @@ const App = struct {
         }
         if (!running and !job.running()) {
             if (!valid) {
-                dvui.label(@src(), "Set the binary path and port in Settings.", .{}, .{});
+                dvui.label(@src(), "Set the binary path, model directory, and port in Settings.", .{}, .{});
             } else if (!can_start) {
                 dvui.label(@src(), "Closing previous server requests…", .{}, .{});
             } else if (self.server_sent) {
@@ -444,9 +450,9 @@ const App = struct {
                         .padding = .{},
                         .margin = .{ .h = 12 },
                     });
-                    details.format("Health {s}   Engine {s}   Model {s}\nTensors {d}   GPU active {}\nCache hits {d}   Tokens generated {d}", .{
-                        value.status,            value.engine,           value.model, value.tensors, value.gpu_active,
-                        value.prefix_cache_hits, value.tokens_generated,
+                    details.format("Health {s}   Engine {s}   Model {s}\nModel loaded {}   Tensors {d}\nPrefix reuses {d}   Tokens generated {d}", .{
+                        value.status,        value.engine,           value.model, value.model_loaded, value.tensors,
+                        value.prefix_reuses, value.tokens_generated,
                     }, .{
                         .font = dvui.themeGet().font_body.withSize(11),
                         .color_text = .{ .color = muted() },
@@ -518,8 +524,7 @@ const App = struct {
 
         heading(@src(), "Server");
         input(@src(), "q4z binary", &self.settings.binary, null, false);
-        input(@src(), "Model path", &self.settings.model, "Optional", false);
-        input(@src(), "Tokenizer path", &self.settings.tokenizer, "Optional", false);
+        input(@src(), "Model directory", &self.settings.model, "Required", false);
         input(@src(), "Port", &self.settings.port, null, true);
         _ = dvui.spacer(@src(), .{ .min_size_content = .{ .h = 16 } });
         heading(@src(), "Generation");
@@ -533,7 +538,6 @@ const App = struct {
         var updated = self.saved_settings;
         if (self.settings.binary[0] != 0) updated.binary = self.settings.binary;
         updated.model = self.settings.model;
-        updated.tokenizer = self.settings.tokenizer;
         if (port != 0) updated.port = self.settings.port;
         if (gen) |generation| {
             self.settings.generation = generation;
@@ -598,8 +602,12 @@ const App = struct {
         for (self.turns[0..self.turn_count], 0..) |*turn, i| {
             self.work.messages[self.work.message_count] = .{ .role = .user, .content = turn.prompt[0..turn.prompt_len] };
             self.work.message_count += 1;
-            if (i != index and turn.answer_len != 0) {
-                self.work.messages[self.work.message_count] = .{ .role = .assistant, .content = turn.answer[0..turn.answer_len] };
+            if (i != index and (turn.answer_len != 0 or turn.reasoning_len != 0)) {
+                self.work.messages[self.work.message_count] = .{
+                    .role = .assistant,
+                    .content = turn.answer[0..turn.answer_len],
+                    .reasoning_content = if (turn.reasoning_len != 0) turn.reasoning[0..turn.reasoning_len] else null,
+                };
                 self.work.message_count += 1;
             }
         }
@@ -847,13 +855,17 @@ const App = struct {
         const active = self.serverActive();
         const job = self.work.job(.placement);
         const chat_active = self.work.job(.chat).running();
+        const unsupported = active and self.model_requested and !job.running() and blk: {
+            const result = self.work.placement_result orelse break :blk false;
+            const placement = result catch break :blk false;
+            break :blk placement == .unsupported;
+        };
         const refresh = blk: {
             var header = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal, .margin = .{ .h = 12 } });
             defer header.deinit();
             dvui.label(@src(), "Placement", .{}, .{ .font = dvui.themeGet().font_heading, .padding = .{}, .gravity_y = 0.5 });
             _ = dvui.spacer(@src(), .{ .expand = .horizontal });
-            const clicked = action(@src(), "Refresh", active and !job.running() and !chat_active, false);
-            break :blk clicked;
+            break :blk !unsupported and action(@src(), "Refresh", active and !job.running() and !chat_active, false);
         };
         if (!active) {
             dvui.label(@src(), "Placement unavailable while offline.", .{}, .{ .padding = .{}, .color_text = .{ .color = muted() } });
@@ -886,6 +898,7 @@ const App = struct {
 
         if (self.work.placement_result) |result| {
             if (result) |placement| switch (placement) {
+                .unsupported => dvui.label(@src(), "Placement is not available from this server.", .{}, .{}),
                 .no_model => dvui.label(@src(), "Placement unavailable. No model is loaded.", .{}, .{}),
                 .unavailable => |status| dvui.label(@src(), "Placement unavailable (HTTP {d})", .{status}, .{}),
                 .ready => |report| self.drawReport(report),

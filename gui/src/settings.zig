@@ -16,7 +16,6 @@ pub const Generation = struct {
 pub const Settings = struct {
     binary: [4096]u8 = field(4096, (server.Config{}).binary),
     model: [4096]u8 = @splat(0),
-    tokenizer: [4096]u8 = @splat(0),
     port: [5]u8 = field(5, "8080"),
     theme: Theme = .dark,
     generation: Generation = .{},
@@ -49,7 +48,6 @@ pub const Settings = struct {
         var result: Settings = .{ .theme = value.theme, .generation = value.generation };
         try pathField(&result.binary, value.binary);
         try pathField(&result.model, value.model);
-        try pathField(&result.tokenizer, value.tokenizer);
         result.port = @splat(0);
         _ = try std.fmt.bufPrint(&result.port, "{d}", .{value.port});
         return result;
@@ -65,7 +63,6 @@ pub const Settings = struct {
         try std.json.Stringify.value(FileSettings{
             .binary = slice(&self.binary),
             .model = slice(&self.model),
-            .tokenizer = slice(&self.tokenizer),
             .port = port,
             .theme = self.theme,
             .generation = self.generation,
@@ -78,7 +75,6 @@ pub const Settings = struct {
 const FileSettings = struct {
     binary: []const u8 = (server.Config{}).binary,
     model: []const u8 = "",
-    tokenizer: []const u8 = "",
     port: u16 = 8080,
     theme: Theme = .dark,
     generation: Generation = .{},
@@ -99,14 +95,16 @@ test "settings defaults, atomic save, reload, and corrupt file recovery" {
     const io = std.testing.io;
     try std.testing.expectEqual(Theme.dark, Settings.load(io, tmp.dir).theme);
     var value: Settings = .{ .theme = .light, .generation = .{ .max_tokens = 123, .temperature = 1.5, .think = false, .effort = .xhigh } };
-    try Settings.pathField(&value.model, "models/a \"b\".qpk");
+    try Settings.pathField(&value.model, "models/a \"b\"");
     try Settings.pathField(&value.port, "65535");
     try value.save(io, tmp.dir);
     try std.testing.expectEqualDeep(value, Settings.load(io, tmp.dir));
     try (Settings{}).save(io, tmp.dir);
     try std.testing.expectEqualDeep(Settings{}, Settings.load(io, tmp.dir));
-    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"generation\":{\"max_tokens\":256}}" });
-    try std.testing.expectEqualDeep(Generation{ .max_tokens = 256 }, Settings.load(io, tmp.dir).generation);
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"obsolete_path\":\"old.json\",\"model\":\"models/checkpoint\",\"generation\":{\"max_tokens\":256}}" });
+    const migrated = Settings.load(io, tmp.dir);
+    try std.testing.expectEqualDeep(Generation{ .max_tokens = 256 }, migrated.generation);
+    try std.testing.expectEqualStrings("models/checkpoint", slice(&migrated.model));
     for ([_][]const u8{ "{", "{\"generation\":{\"top_p\":0}}", "{\"port\":0}" }) |bytes| {
         try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = bytes });
         try std.testing.expectEqualDeep(Settings{}, Settings.load(io, tmp.dir));

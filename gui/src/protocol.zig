@@ -11,8 +11,7 @@ pub const Health = struct {
     model: []const u8,
     model_loaded: bool,
     tensors: u64,
-    gpu_active: bool,
-    prefix_cache_hits: u64,
+    prefix_reuses: u64,
     tokens_generated: u64,
 
     pub fn parse(allocator: Allocator, body: []const u8) !std.json.Parsed(Health) {
@@ -108,6 +107,7 @@ pub const Generation = @import("settings.zig").Generation;
 pub const Message = struct {
     role: enum { user, assistant },
     content: []const u8,
+    reasoning_content: ?[]const u8 = null,
 };
 
 pub fn chatRequest(allocator: Allocator, messages: []const Message, generation: Generation) ![]u8 {
@@ -118,14 +118,14 @@ pub fn chatRequest(allocator: Allocator, messages: []const Message, generation: 
         .temperature = generation.temperature,
         .top_p = generation.top_p,
         .reasoning_effort = if (generation.think) @tagName(generation.effort) else "off",
-    }, .{});
+    }, .{ .emit_null_optional_fields = false });
 }
 
 test "chat history serializes ordered roles and escaped content with generation settings" {
     const allocator = std.testing.allocator;
     const messages: []const Message = &.{
         .{ .role = .user, .content = "First\nquestion" },
-        .{ .role = .assistant, .content = "A \"quoted\" answer" },
+        .{ .role = .assistant, .content = "A \"quoted\" answer", .reasoning_content = "Plan\nfirst" },
         .{ .role = .user, .content = "Follow-up" },
     };
     const body = try chatRequest(allocator, messages, .{ .max_tokens = 128, .temperature = 1.25, .top_p = 0.8 });
@@ -275,7 +275,7 @@ test "health retains exact engine telemetry after response buffer is released" {
     const allocator = std.testing.allocator;
     const body = try allocator.dupe(u8,
         \\{"status":"ok","engine":"q4z","model":"qwen4-35b-a3b","model_loaded":false,
-        \\"tensors":0,"gpu_active":false,"prefix_cache_hits":0,"tokens_generated":0}
+        \\"tensors":0,"prefix_reuses":42,"tokens_generated":0}
     );
     const parsed = Health.parse(allocator, body);
     allocator.free(body);
@@ -284,6 +284,7 @@ test "health retains exact engine telemetry after response buffer is released" {
     try std.testing.expectEqualStrings("q4z", health.value.engine);
     try std.testing.expectEqualStrings("qwen4-35b-a3b", health.value.model);
     try std.testing.expect(!health.value.model_loaded);
+    try std.testing.expectEqual(42, health.value.prefix_reuses);
 }
 
 test "SSE rejects lines above its byte limit" {

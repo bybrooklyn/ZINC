@@ -182,7 +182,6 @@ pub const Workers = struct {
                 self.server_result = server.run(io, .{
                     .binary = std.mem.sliceTo(&self.settings.binary, 0),
                     .model = std.mem.sliceTo(&self.settings.model, 0),
-                    .tokenizer = std.mem.sliceTo(&self.settings.tokenizer, 0),
                     .port = self.server_port,
                 }, cancel, &events, ServerEvents.emit);
             },
@@ -276,7 +275,7 @@ test "server logs retain recent output and recognize split readiness line" {
     var events: Workers.ServerEvents = .{ .work = &work, .io = io };
     events.emit(.started);
     events.emit(.{ .stderr = "q4z serve: listening on http://ignored\n" });
-    events.emit(.{ .stdout = "status: q4z serve: listening on http://ignored\nq4z serve: lis" });
+    events.emit(.{ .stdout = "status: q4z serve: listening on http://ignored\nq4z serve: 2 layers from models/checkpoint, 1 threads, context 32768\nq4z serve: lis" });
     try std.testing.expect(!work.server_listening.load(.acquire));
     events.emit(.{ .stdout = "tening on http://127.0.0.1:8080\n" });
     try std.testing.expect(work.server_listening.load(.acquire));
