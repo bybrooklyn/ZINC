@@ -1,0 +1,81 @@
+# q4z tasks. `just` lists them. Recipes marked (real model) map the 112 GB checkpoint.
+
+model := env("Q4Z_MODEL", home_directory() / ".q4z/models/raw")
+experts := env("Q4Z_EXPERTS", home_directory() / ".q4z/models/experts-3.q4x")
+ref := env("Q4Z_REF", home_directory() / ".q4z/ref.logits")
+bin := "./zig-out/bin/q4z"
+
+default:
+    @just --list
+
+# release build
+build:
+    zig build --release=fast
+
+# unit, oracle, golden and GPU tests (tiny model, ~200 MB)
+test:
+    zig build test --release=fast --summary all
+
+# debug tests (bounds checks on)
+test-debug:
+    zig build test --summary all
+
+# compile tests and binary without running
+check:
+    zig build check
+
+# format the sources
+fmt:
+    zig fmt src build.zig gui/src
+
+# fail if anything is not formatted
+fmt-check:
+    zig fmt --check src build.zig gui/src
+
+# rebuild src/gpu/matvec.ptx from matvec.cu
+ptx:
+    NVCC="${NVCC:-/opt/cuda/bin/nvcc}" zig build ptx
+
+# desktop GUI
+gui:
+    cd gui && zig build run
+
+# everything before a push
+ci: fmt-check check test
+
+# (real model) one chat reply; pass extra flags after the message
+gen msg="What is 17 * 3?" *flags: build
+    {{bin}} gen --model {{model}} --user "{{msg}}" {{flags}}
+
+# (real model) API server on :8080
+serve *flags: build
+    {{bin}} serve --model {{model}} {{flags}}
+
+# (real model) serve with quantized experts
+serve-q *flags: build
+    {{bin}} serve --model {{model}} --experts {{experts}} {{flags}}
+
+# (real model) GPU vs CPU on the same prompt
+speed msg="What is 17 * 3?": build
+    {{bin}} gen --model {{model}} --user "{{msg}}" --gpu off
+    {{bin}} gen --model {{model}} --user "{{msg}}" --gpu 0
+
+# (real model) weight error of each format on one layer (~200 MiB read)
+measure layer="10": build
+    {{bin}} quant --model {{model}} --measure {{layer}}
+
+# (real model) write the experts file; reads 60 GiB, writes 8-16 GiB
+quant gate_up="3" down="3": build
+    {{bin}} quant --model {{model}} --out {{experts}} --gate-up {{gate_up}} --down {{down}}
+
+# (real model) save the original weights' logits over a text (1 MB a token)
+kld-ref text="docs/04-quality-pipeline.md" tokens="256": build
+    {{bin}} kld --model {{model}} --text {{text}} --save {{ref}} --tokens {{tokens}}
+
+# (real model) KL of the experts file against the saved reference
+kld: build
+    {{bin}} kld --model {{model}} --experts {{experts}} --ref {{ref}}
+
+# launch a coding agent against a running server (claude, codex, pi, hermes)
+agent name="claude": build
+    {{bin}} {{name}}

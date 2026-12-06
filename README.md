@@ -55,6 +55,8 @@ Quantized experts (one-time conversion, then load the file each run):
 
 ## Tests
 
+`just` lists the common tasks (`just ci` before a push; recipes marked "real model" map the 112 GB checkpoint).
+
 ```sh
 zig build test --release=fast
 python3 tools/golden/make_golden.py   # regenerate the reference fixture (needs numpy)
