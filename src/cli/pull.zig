@@ -1,7 +1,5 @@
 const std = @import("std");
-const qpk = @import("../pack/qpk.zig");
-const packer = @import("../pack/packer.zig");
-const preflight = @import("../preflight.zig");
+const safetensors = @import("../pack/safetensors.zig");
 
 pub const default_repo = "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED";
 
@@ -15,7 +13,7 @@ pub fn isSafeShardName(name: []const u8) bool {
 }
 
 /// Parse Hugging Face `model.safetensors.index.json` and return sorted unique shard filenames.
-/// Rejects path traversal or absolute paths to prevent unsafe writes or --delete-shards abuse.
+/// Rejects path traversal and absolute paths.
 pub fn parseShardIndex(alloc: std.mem.Allocator, index_json: []const u8) ![][]u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, index_json, .{});
     defer parsed.deinit();
@@ -53,28 +51,47 @@ pub fn parseShardIndex(alloc: std.mem.Allocator, index_json: []const u8) ![][]u8
 
 extern "c" fn system(cmd: [*:0]const u8) c_int;
 
-/// Download `tokenizer.json` and `model.safetensors.index.json`, then stream-download and
-/// pack each shard one-by-one (deleting raw shards immediately to minimize SSD writes).
-pub fn executePull(io: std.Io, alloc: std.mem.Allocator, repo: []const u8, out_dir: []const u8, out: *std.Io.Writer) !void {
-    try std.Io.Dir.cwd().createDirPath(io, out_dir);
-    const raw_dir = try std.fmt.allocPrint(alloc, "{s}/raw", .{out_dir});
-    defer alloc.free(raw_dir);
-    try std.Io.Dir.cwd().createDirPath(io, raw_dir);
+/// Repo ids and directories end up inside a single-quoted shell word.
+fn isSafeRepo(repo: []const u8) bool {
+    if (repo.len == 0 or std.mem.indexOf(u8, repo, "..") != null) return false;
+    for (repo) |c| {
+        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "._-/", c) == null) return false;
+    }
+    return true;
+}
 
-    const tok_cmd = try std.fmt.allocPrintSentinel(alloc, "curl -fL --progress-bar 'https://huggingface.co/{s}/resolve/main/tokenizer.json' -o '{s}/tokenizer.json' || curl -fL --progress-bar 'https://huggingface.co/{s}/resolve/main/tokenizer-compat/tokenizer.json' -o '{s}/tokenizer.json'", .{ repo, out_dir, repo, out_dir }, 0);
-    defer alloc.free(tok_cmd);
-    try out.print("q4z pull: fetching tokenizer.json...\n", .{});
+fn curl(alloc: std.mem.Allocator, repo: []const u8, file: []const u8, dest: []const u8, flags: []const u8) !bool {
+    const cmd = try std.fmt.allocPrintSentinel(alloc, "curl -fL {s} 'https://huggingface.co/{s}/resolve/main/{s}' -o '{s}'", .{ flags, repo, file, dest }, 0);
+    defer alloc.free(cmd);
+    return system(cmd.ptr) == 0;
+}
+
+/// A shard is complete when its header parses and every tensor it lists fits in the file.
+fn shardComplete(io: std.Io, alloc: std.mem.Allocator, path: []const u8) bool {
+    var idx = safetensors.openIndex(io, alloc, path) catch return false;
+    idx.deinit();
+    return true;
+}
+
+/// Download the checkpoint into `dir`. Resumable; never deletes or overwrites a complete shard.
+pub fn executePull(io: std.Io, alloc: std.mem.Allocator, repo: []const u8, dir: []const u8, out: *std.Io.Writer) !void {
+    if (!isSafeRepo(repo) or std.mem.indexOfScalar(u8, dir, '\'') != null) return error.UnsafeArgument;
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+
+    try out.print("q4z pull: {s} -> {s}\n", .{ repo, dir });
     try out.flush();
-    if (system(tok_cmd.ptr) != 0) return error.DownloadFailed;
+    for ([_][]const u8{ "config.json", "generation_config.json", "model.safetensors.index.json" }) |f| {
+        const dest = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, f });
+        defer alloc.free(dest);
+        if (!try curl(alloc, repo, f, dest, "-s")) return error.DownloadFailed;
+    }
+    const tok_dest = try std.fmt.allocPrint(alloc, "{s}/tokenizer.json", .{dir});
+    defer alloc.free(tok_dest);
+    if (!try curl(alloc, repo, "tokenizer.json", tok_dest, "-s") and
+        !try curl(alloc, repo, "tokenizer-compat/tokenizer.json", tok_dest, "-s")) return error.DownloadFailed;
 
-    const idx_path = try std.fmt.allocPrint(alloc, "{s}/model.safetensors.index.json", .{raw_dir});
+    const idx_path = try std.fmt.allocPrint(alloc, "{s}/model.safetensors.index.json", .{dir});
     defer alloc.free(idx_path);
-    const idx_cmd = try std.fmt.allocPrintSentinel(alloc, "curl -fL -s 'https://huggingface.co/{s}/resolve/main/model.safetensors.index.json' -o '{s}'", .{ repo, idx_path }, 0);
-    defer alloc.free(idx_cmd);
-    try out.print("q4z pull: fetching shard index...\n", .{});
-    try out.flush();
-    if (system(idx_cmd.ptr) != 0) return error.DownloadFailed;
-
     const idx_raw = try std.Io.Dir.cwd().readFileAlloc(io, idx_path, alloc, .limited(32 * 1024 * 1024));
     defer alloc.free(idx_raw);
     const shards = try parseShardIndex(alloc, idx_raw);
@@ -83,53 +100,31 @@ pub fn executePull(io: std.Io, alloc: std.mem.Allocator, repo: []const u8, out_d
         alloc.free(shards);
     }
 
-    const out_qpk = try std.fmt.allocPrint(alloc, "{s}/qwen4.qpk", .{out_dir});
-    defer alloc.free(out_qpk);
-    const ram_gib = preflight.probeTotalRamGib(io);
-    const prof = packer.planBudget(ram_gib);
-    try out.print("q4z pull: {d} shards verified. Streaming download -> pack ({s}, {d:.1} GiB RAM) -> delete shard-by-shard...\n", .{ shards.len, prof.label, ram_gib });
-    try out.flush();
-
-    var sw = try qpk.StreamWriter.init(alloc, out_qpk);
-    defer sw.deinit();
-    var stats = packer.PackStats{};
-
     for (shards, 0..) |sh, i| {
-        const local_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ raw_dir, sh });
-        defer alloc.free(local_path);
-        const sh_cmd = try std.fmt.allocPrintSentinel(alloc, "curl -fL -C - --progress-bar 'https://huggingface.co/{s}/resolve/main/{s}' -o '{s}'", .{ repo, sh, local_path }, 0);
-        defer alloc.free(sh_cmd);
-        try out.print("  [{d}/{d}] downloading {s}...\n", .{ i + 1, shards.len, sh });
+        const local = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, sh });
+        defer alloc.free(local);
+        if (shardComplete(io, alloc, local)) {
+            try out.print("  [{d}/{d}] {s}: already complete\n", .{ i + 1, shards.len, sh });
+            try out.flush();
+            continue;
+        }
+        try out.print("  [{d}/{d}] {s}\n", .{ i + 1, shards.len, sh });
         try out.flush();
-        if (system(sh_cmd.ptr) != 0) return error.DownloadFailed;
-
-        try out.print("  [{d}/{d}] stream-packing {s} & deleting raw shard...\n", .{ i + 1, shards.len, sh });
-        try out.flush();
-        try packer.packSingleShard(io, alloc, &sw, local_path, prof, &stats, true);
+        _ = try curl(alloc, repo, sh, local, "-C - --progress-bar");
+        if (!shardComplete(io, alloc, local)) return error.DownloadFailed;
     }
-
-    var model_hash: [32]u8 = @splat(0x4B);
-    var corpus_hash: [32]u8 = @splat(0x2A);
-    model_hash[0] = @intCast(prof.bp2_expert_cutoff & 0xFF);
-    corpus_hash[0] = @intCast(stats.shards_processed & 0xFF);
-    try out.print("q4z pull: finalizing Blake3-verified .qpk ({d} tensors)...\n", .{stats.tensors_packed});
-    try out.flush();
-    stats.output_bytes = @intCast(try sw.finish(model_hash, corpus_hash, 0x9042_0001));
-    try out.print("q4z pull: ready! {d} tensors ({d} bytes) -> {s}\n", .{ stats.tensors_packed, stats.output_bytes, out_qpk });
+    try out.print("q4z pull: done. Next: q4z serve --model {s}\n", .{dir});
     try out.flush();
 }
 
-pub fn printPullPlan(repo: []const u8, out_qpk: []const u8, out: *std.Io.Writer) !void {
+pub fn printPullPlan(repo: []const u8, dir: []const u8, out: *std.Io.Writer) !void {
     try out.print(
-        \\q4z pull: streaming Hugging Face model -> {s}
-        \\  repo:      https://huggingface.co/{s}
-        \\  tokenizer: https://huggingface.co/{s}/resolve/main/tokenizer.json
-        \\  index:     https://huggingface.co/{s}/resolve/main/model.safetensors.index.json
+        \\q4z pull: would download https://huggingface.co/{s}
+        \\  into {s}  (about 112 GB for the default model; resumable, nothing is deleted)
         \\
-        \\Run to download & stream-pack shard-by-shard (auto-deleting raw shards):
-        \\  hf download {s} --local-dir ~/.q4z/raw && q4z pack {s} ~/.q4z/raw/*.safetensors --delete-shards
+        \\Run it with:  q4z pull --run
         \\
-    , .{ out_qpk, repo, repo, repo, repo, out_qpk });
+    , .{ repo, dir });
     try out.flush();
 }
 
@@ -154,4 +149,11 @@ test "parseShardIndex extracts sorted unique safetensors shards" {
     // Security: path traversal & absolute shard names must be rejected
     try std.testing.expectError(error.UnsafeShardPath, parseShardIndex(alloc, "{\"weight_map\":{\"a\":\"../../etc/passwd\"}}"));
     try std.testing.expectError(error.UnsafeShardPath, parseShardIndex(alloc, "{\"weight_map\":{\"a\":\"/tmp/evil.safetensors\"}}"));
+}
+
+test "repo ids that could break out of the shell quoting are rejected" {
+    try std.testing.expect(isSafeRepo(default_repo));
+    try std.testing.expect(!isSafeRepo("a/b'; rm -rf ~; '"));
+    try std.testing.expect(!isSafeRepo("a/../b"));
+    try std.testing.expect(!isSafeRepo(""));
 }

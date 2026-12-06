@@ -58,8 +58,9 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (std.mem.eql(u8, cmd, "pull")) {
+        const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
         var repo: []const u8 = qwen4.pull.default_repo;
-        var out_qpk: []const u8 = "~/.q4z/models/qwen4.qpk";
+        var out_dir: []const u8 = try std.fmt.allocPrint(arena, "{s}/.q4z/models/raw", .{home});
         var run_now = false;
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
@@ -68,32 +69,33 @@ pub fn main(init: std.process.Init) !u8 {
                 repo = args[i];
             } else if (std.mem.eql(u8, args[i], "--out") and i + 1 < args.len) {
                 i += 1;
-                out_qpk = args[i];
+                out_dir = args[i];
             } else if (std.mem.eql(u8, args[i], "--run")) {
                 run_now = true;
             }
         }
         if (run_now) {
-            const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
-            const out_dir = try std.fmt.allocPrint(arena, "{s}/.q4z/models", .{home});
-            try qwen4.pull.executePull(io, arena, repo, out_dir, stdout);
-        } else {
-            try qwen4.pull.printPullPlan(repo, out_qpk, stdout);
-        }
+            qwen4.pull.executePull(io, arena, repo, out_dir, stdout) catch |err| {
+                try stderr.print("q4z pull: {s}\n", .{@errorName(err)});
+                try stderr.flush();
+                return @backingInt(qwen4.config.ExitCode.usage);
+            };
+        } else try qwen4.pull.printPullPlan(repo, out_dir, stdout);
         return 0;
     }
 
     if (std.mem.eql(u8, cmd, "pack")) {
         if (args.len < 4) {
-            try stderr.print("usage: q4z pack <out.qpk> <shard1.safetensors> [shard2...] [--delete-shards]\n", .{});
+            try stderr.print("usage: q4z pack <out.qpk> <shard1.safetensors> [shard2...]   (experimental: the engine cannot load .qpk yet)\n", .{});
             try stderr.flush();
             return @backingInt(qwen4.config.ExitCode.usage);
         }
         const out_qpk = args[2];
-        var delete_shards = false;
+        const delete_shards = false;
         var shards: std.ArrayList([]const u8) = .empty;
         for (args[3..]) |a| {
-            if (std.mem.eql(u8, a, "--delete-shards")) delete_shards = true else try shards.append(arena, a);
+            // never delete inputs: the engine reads the original shards, not the .qpk
+            if (!std.mem.eql(u8, a, "--delete-shards")) try shards.append(arena, a);
         }
         const ram_gib = qwen4.preflight.probeTotalRamGib(io);
         const profile = qwen4.packer.planBudget(ram_gib);
