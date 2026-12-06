@@ -273,7 +273,7 @@ const App = struct {
         {
             var header = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal, .margin = .{ .h = 16 } });
             defer header.deinit();
-            if (dvui.buttonIcon(@src(), if (wide) "Collapse navigation" else "Expand navigation", dvui.entypo.menu, .{}, .{}, .{
+            if (dvui.buttonIcon(@src(), if (wide) "Collapse navigation" else "Expand navigation", dvui.entypo.menu, .{ .draw_focus = false }, .{}, .{
                 .margin = .{},
                 .padding = .all(10),
                 .min_size_content = .{ .w = 16, .h = 16 },
@@ -286,7 +286,7 @@ const App = struct {
         for (std.enums.values(Page), 0..) |page, index| {
             const active = self.page == page;
             var button: dvui.ButtonWidget = undefined;
-            button.init(@src(), .{}, .{
+            button.init(@src(), .{ .draw_focus = false }, .{
                 .id_extra = index,
                 .label = .{ .text = @tagName(page) },
                 .expand = .horizontal,
@@ -325,7 +325,7 @@ const App = struct {
         _ = dvui.spacer(@src(), .{ .expand = .vertical });
         const dark = self.settings.theme == .dark;
         const theme_label = if (dark) "Switch to light theme" else "Switch to dark theme";
-        if (dvui.buttonIcon(@src(), theme_label, if (dark) dvui.entypo.light_up else dvui.entypo.moon, .{}, .{}, .{
+        if (dvui.buttonIcon(@src(), theme_label, if (dark) dvui.entypo.light_up else dvui.entypo.moon, .{ .draw_focus = false }, .{}, .{
             .margin = .{},
             .padding = .all(8),
             .min_size_content = .{ .w = 16, .h = 16 },
@@ -350,8 +350,9 @@ const App = struct {
 
         var status = dvui.box(@src(), .{ .dir = .horizontal }, .{
             .expand = .horizontal,
+            .gravity_y = 1,
             .padding = .{ .x = 12, .y = 6, .w = 12, .h = 6 },
-            .border = .{ .h = 1 },
+            .border = .{ .y = 1 },
             .background = true,
             .color_fill = .{ .color = rail() },
         });
@@ -803,7 +804,7 @@ const App = struct {
             };
             if (thinking) {
                 dvui.label(@src(), "−  Thinking", .{}, header);
-            } else if (dvui.button(@src(), if (turn.reasoning_open) "−  Thinking" else "+  Thinking", .{}, header)) {
+            } else if (dvui.button(@src(), if (turn.reasoning_open) "−  Thinking" else "+  Thinking", .{ .draw_focus = false }, header)) {
                 turn.reasoning_open = !turn.reasoning_open;
             }
             if (thinking or turn.reasoning_open) {
@@ -845,10 +846,10 @@ const App = struct {
         stats.deinit();
 
         const button_style = style.override(.{ .background = false, .gravity_y = 0.5 });
-        if (dvui.button(@src(), "Copy", .{ .grayed = answer.len == 0 }, button_style) and answer.len != 0) dvui.clipboardTextSet(answer);
+        if (dvui.button(@src(), "Copy", .{ .draw_focus = false, .grayed = answer.len == 0 }, button_style) and answer.len != 0) dvui.clipboardTextSet(answer);
         const can_regenerate = self.chatAvailable();
         const label = if (branches) "Regenerate from here" else "Regenerate";
-        return dvui.button(@src(), label, .{ .grayed = !can_regenerate }, button_style) and can_regenerate;
+        return dvui.button(@src(), label, .{ .draw_focus = false, .grayed = !can_regenerate }, button_style) and can_regenerate;
     }
 
     fn drawModel(self: *App) void {
@@ -927,7 +928,7 @@ const App = struct {
                 layer.experts.len,
                 @as([]const u8, if (layer.experts.len == 1) "" else "s"),
             }) catch unreachable;
-            if (dvui.button(@src(), title, .{}, .{
+            if (dvui.button(@src(), title, .{ .draw_focus = false }, .{
                 .id_extra = layer.id,
                 .margin = .{ .h = 4 },
                 .border = .all(1),
@@ -994,7 +995,7 @@ fn action(src: std.builtin.SourceLocation, title: []const u8, enabled: bool, pri
         }));
         return false;
     }
-    return dvui.button(src, title, .{}, if (primary) options.override(.{
+    return dvui.button(src, title, .{ .draw_focus = false }, if (primary) options.override(.{
         .color_fill = .{ .color = dvui.themeGet().focus },
         .color_border = .{ .color = dvui.themeGet().focus },
         .color_fill_hover = .{ .color = dvui.themeGet().focus.lighten(8) },
@@ -1063,9 +1064,9 @@ fn pageRange(src: std.builtin.SourceLocation, page: *usize, count: usize, per_pa
     if (last > 0) {
         var row = dvui.box(src, .{ .dir = .horizontal }, .{});
         defer row.deinit();
-        if (dvui.button(@src(), "Previous", .{ .grayed = page.* == 0 }, .{})) page.* -|= 1;
+        if (dvui.button(@src(), "Previous", .{ .draw_focus = false, .grayed = page.* == 0 }, .{})) page.* -|= 1;
         dvui.label(@src(), "Page {d} of {d}", .{ page.* + 1, last + 1 }, .{});
-        if (dvui.button(@src(), "Next", .{ .grayed = page.* == last }, .{})) page.* = @min(page.* + 1, last);
+        if (dvui.button(@src(), "Next", .{ .draw_focus = false, .grayed = page.* == last }, .{})) page.* = @min(page.* + 1, last);
     }
     const start = page.* * per_page;
     return .{ .start = start, .end = @min(start + per_page, count) };
