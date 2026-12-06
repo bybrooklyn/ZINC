@@ -1,4 +1,4 @@
-//! Optional input filter (issue #5): reduce text to printable ASCII.
+//! Optional input filter (issue #5): reduce text to printable ASCII plus newline, carriage return and tab.
 //! Typographic punctuation and accented Latin letters get an ASCII stand-in; anything else
 //! outside ASCII (other scripts, emoji, combining marks) is dropped.
 const std = @import("std");
@@ -8,8 +8,29 @@ const latin_a = "AaAaAa" ++ "CcCcCcCc" ++ "Dd??" ++ "EeEeEeEeEe" ++ "GgGgGgGg" +
     "??" ++ "Jj" ++ "Kkk" ++ "LlLlLlLl??" ++ "NnNnNnn??" ++ "OoOoOo??" ++ "RrRrRr" ++ "SsSsSsSs" ++
     "TtTtTt" ++ "UuUuUuUuUuUu" ++ "WwYyY" ++ "ZzZzZzs"; // U+0100..
 
+// ASCII bases from canonical Unicode decompositions. A question mark means no match.
+const latin_b =
+    "????????????????????????????????" ++
+    "Oo?????????????Uu???????????????" ++
+    "?????????????AaIiOoUuUuUuUuUu?Aa" ++
+    "Aa????GgKkOoOo??j???Gg??NnAa????" ++
+    "AaAaEeEeIiIiOoOoRrRrUuUuSsTt??Hh" ++
+    "??????AaEeOoOoOoOoYy????????????" ++
+    "????????????????";
+
+const latin_additional =
+    "AaBbBbBbCcDdDdDdDdDdEeEeEeEeEeFf" ++
+    "GgHhHhHhHhHhIiIiKkKkKkLlLlLlLlMm" ++
+    "MmMmNnNnNnNnOoOoOoOoPpPpRrRrRrRr" ++
+    "SsSsSsSsSsTtTtTtTtUuUuUuUuUuVvVv" ++
+    "WwWwWwWwWwXxXxYyZzZzZzhtwy??????" ++
+    "AaAaAaAaAaAaAaAaAaAaAaAaEeEeEeEe" ++
+    "EeEeEeEeIiIiOoOoOoOoOoOoOoOoOoOo" ++
+    "OoOoUuUuUuUuUuUuUuYyYyYyYy??????";
+
 comptime {
     std.debug.assert(latin1.len == 64 and latin_a.len == 128);
+    std.debug.assert(latin_b.len == 0x250 - 0x180 and latin_additional.len == 256);
 }
 
 fn replacement(cp: u21) ?[]const u8 {
@@ -27,6 +48,12 @@ fn replacement(cp: u21) ?[]const u8 {
         0x2260 => "!=",
         0x2192 => "->",
         0x2190 => "<-",
+        0x2191 => "^",
+        0x2193 => "v",
+        0x2194 => "<->",
+        0x21D0 => "<=",
+        0x21D2 => "=>",
+        0x21D4 => "<=>",
         0x00AB => "<<",
         0x00BB => ">>",
         0x00C6 => "AE",
@@ -51,6 +78,8 @@ fn replacement(cp: u21) ?[]const u8 {
     if (special) |s| return s;
     if (cp >= 0xC0 and cp <= 0xFF) return base(latin1, cp - 0xC0);
     if (cp >= 0x100 and cp <= 0x17F) return base(latin_a, cp - 0x100);
+    if (cp >= 0x180 and cp < 0x250) return base(latin_b, cp - 0x180);
+    if (cp >= 0x1E00 and cp < 0x1F00) return base(latin_additional, cp - 0x1E00);
     return null;
 }
 
@@ -58,27 +87,49 @@ fn base(comptime table: []const u8, i: u21) ?[]const u8 {
     return if (table[i] == '?') null else table[i .. i + 1];
 }
 
+pub const Stats = struct {
+    dropped: usize = 0,
+    replaced: usize = 0,
+};
+
 /// Caller owns the result.
 pub fn filter(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    var stats: Stats = .{};
+    return filterWithStats(alloc, text, &stats);
+}
+
+/// Count each Unicode code point once and each malformed UTF-8 byte as one drop.
+pub fn filterWithStats(alloc: std.mem.Allocator, text: []const u8, stats: *Stats) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var i: usize = 0;
     while (i < text.len) {
         const c = text[i];
         if (c < 0x80) {
-            if ((c >= 0x20 and c != 0x7f) or c == '\n' or c == '\t' or c == '\r') try out.append(alloc, c);
+            if ((c >= 0x20 and c < 0x7f) or c == '\n' or c == '\t' or c == '\r') {
+                try out.append(alloc, c);
+            } else {
+                stats.dropped += 1;
+            }
             i += 1;
             continue;
         }
-        const len = std.unicode.utf8ByteSequenceLength(c) catch {
-            i += 1;
-            continue;
-        };
-        if (i + len > text.len) break;
-        if (std.unicode.utf8Decode(text[i..][0..len])) |cp| {
-            if (replacement(cp)) |r| try out.appendSlice(alloc, r);
-        } else |_| {}
-        i += len;
+        const len = std.unicode.utf8ByteSequenceLength(c) catch 0;
+        if (len != 0 and len <= text.len - i) {
+            if (std.unicode.utf8Decode(text[i..][0..len])) |cp| {
+                if (replacement(cp)) |r| {
+                    try out.appendSlice(alloc, r);
+                    stats.replaced += 1;
+                } else {
+                    stats.dropped += 1;
+                }
+                i += len;
+                continue;
+            } else |_| {}
+        }
+        // Resync one byte at a time so a bad lead byte cannot consume ASCII.
+        stats.dropped += 1;
+        i += 1;
     }
     return out.toOwnedSlice(alloc);
 }
@@ -99,4 +150,54 @@ test "filter keeps ASCII, transliterates punctuation and accents, drops the rest
         defer alloc.free(got);
         try std.testing.expectEqualStrings(c[1], got);
     }
+}
+
+test "all 95 printable ASCII bytes and three whitespace bytes pass unchanged" {
+    const alloc = std.testing.allocator;
+    var all: [98]u8 = undefined;
+    for (all[0..95], 0..) |*byte, i| byte.* = @intCast(0x20 + i);
+    all[95..].* = "\n\r\t".*;
+    for (&all) |*byte| {
+        const single = &[_]u8{byte.*};
+        const got = try filter(alloc, single);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(single, got);
+    }
+    var stats: Stats = .{};
+    const got = try filterWithStats(alloc, &all, &stats);
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings(&all, got);
+    try std.testing.expectEqual(Stats{}, stats);
+}
+
+test "mixed Unicode keeps ASCII code, indentation, escapes and whitespace" {
+    const alloc = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        // Zig
+        .{ "fn f() []const u8 {\r\n\treturn \"café  \\\\\"; // 日本語\r\n}\n", "fn f() []const u8 {\r\n\treturn \"cafe  \\\\\"; // \r\n}\n" },
+        // C
+        .{ "#define MASK (1u << 3) /* → */\nchar *s = \"😀\\t\";\n", "#define MASK (1u << 3) /* -> */\nchar *s = \"\\t\";\n" },
+        // Rust
+        .{ "let s = r#\"Việt—한글\"#; // Привет\n", "let s = r#\"Viet-\"#; // \n" },
+        // JSON (no comments)
+        .{ "{\n\t\"s\": \"שלום  \\\"café\\\"\", \"n\": [1, -2.5e+3]\n}", "{\n\t\"s\": \"  \\\"cafe\\\"\", \"n\": [1, -2.5e+3]\n}" },
+        // Shell
+        .{ "printf '%s\\n' \"$HOME/été\" | sed 's/#/@/g' # العربية\n", "printf '%s\\n' \"$HOME/ete\" | sed 's/#/@/g' # \n" },
+        // Extended regex
+        .{ "(?x) ^(?:[a-z_]+\\d{2}|café)/[^<>!?%&=]*$ # हिन्दी\n", "(?x) ^(?:[a-z_]+\\d{2}|cafe)/[^<>!?%&=]*$ # \n" },
+    };
+    for (cases) |c| {
+        const got = try filter(alloc, c[0]);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(c[1], got);
+    }
+}
+
+test "filter counts replacements and drops with bytewise UTF-8 recovery" {
+    const alloc = std.testing.allocator;
+    var stats: Stats = .{};
+    const got = try filterWithStats(alloc, "–“é”…←→↔🙂中日한Яعאअ\u{301}\u{200b}\u{200d}\u{feff}\xff\xe2A\xf0\x9f\t\xe2\x82", &stats);
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings("-\"e\"...<--><->A\t", got);
+    try std.testing.expectEqual(Stats{ .replaced = 8, .dropped = 18 }, stats);
 }

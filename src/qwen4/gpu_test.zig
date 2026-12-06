@@ -82,6 +82,16 @@ test "tiny Qwen4 with every matrix on the GPU matches the reference" {
         const before = gpu.launches;
         try golden.expectGolden(gpa, &model, &st);
         try testing.expect(gpu.launches > before);
+
+        const ids = [_]u32{ 1, 17, 42 };
+        var compact: [ids.len]f32 = undefined;
+        const output: model_zig.RestrictedOutput = .{ .ids = &ids, .logits = &compact };
+        st.reset(&model);
+        const logits = (try model.stepWithOutput(&st, 11, true, output)).?;
+        try testing.expectEqual(ids.len, logits.len);
+        for (ids, logits) |id, logit| {
+            try testing.expectEqual(st.logits[id], logit);
+        }
         try testing.expectEqual(@as(u64, 0), gpu.misses);
     }
     try testing.expect(!gpu.failed);

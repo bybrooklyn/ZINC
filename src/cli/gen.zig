@@ -4,6 +4,8 @@ const diag = @import("../qwen4/diag.zig");
 const bpe = @import("../tok/bpe.zig");
 const sampler = @import("../tok/sampler.zig");
 const chat = @import("../tok/chat.zig");
+const ascii = @import("../tok/ascii.zig");
+const wizard = @import("wizard.zig");
 const pyjson = @import("../tok/pyjson.zig");
 const gpu_opt = @import("gpu_opt.zig");
 const load = @import("load.zig");
@@ -21,7 +23,7 @@ fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []con
     return error.FileNotFound;
 }
 
-/// `q4z gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N]`
+/// `q4z gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--ascii-only | --no-ascii-only] [--ascii-output]`
 /// Greedy completion straight from the original safetensors weights.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -33,14 +35,34 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var max_tokens: usize = 32;
     var user: ?[]const u8 = null;
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    var ascii_only = wizard.loadDeviceConfig(io, home).ascii_only;
     var gpu_spec: gpu_opt.Spec = .{};
     var experts: ?[]const u8 = null;
+    var ascii_output = false;
     var i: usize = 0;
-    while (i + 1 < args.len) : (i += 2) {
+    while (i < args.len) {
+        if (std.mem.eql(u8, args[i], "--ascii-output")) {
+            ascii_output = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--ascii-only")) {
+            ascii_only = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--no-ascii-only")) {
+            ascii_only = false;
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= args.len) return 1;
         if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else return 1;
+        i += 2;
     }
     const model_dir = dir orelse {
-        try out.print("usage: q4z gen --model <dir with config.json + *.safetensors> (--prompt RAW | --user MESSAGE) [--max-tokens N] [--threads N] [--gpu auto|off|N] [--experts FILE]\n", .{});
+        try out.print("usage: q4z gen --model <dir with config.json + *.safetensors> (--prompt RAW | --user MESSAGE) [--max-tokens N] [--ascii-only | --no-ascii-only] [--threads N] [--ascii-output] [--gpu auto|off|N] [--experts FILE]\n", .{});
         try out.flush();
         return 1;
     };
@@ -68,15 +90,20 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 
     const tok_json = try readFirst(io, arena, model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" });
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
+    const output = if (ascii_output) blk: {
+        const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
+        break :blk try qwen4.RestrictedOutput.init(arena, allowed);
+    } else null;
     const ids = if (user) |text| blk: {
         var body: std.ArrayList(u8) = .empty;
         try body.appendSlice(arena, "{\"messages\":[{\"role\":\"user\",\"content\":");
-        try pyjson.string(arena, &body, text);
+        // Filter before JSON parsing so malformed UTF-8 in CLI input is safe.
+        try pyjson.string(arena, &body, if (ascii_only) try ascii.filter(arena, text) else text);
         try body.appendSlice(arena, "}]}");
         const p = try chat.encode(arena, .openai, body.items, .{});
         prompt = try p.text(arena);
         break :blk try tok.encodeSegments(arena, p.segments);
-    } else try tok.encode(arena, prompt);
+    } else if (ascii_only) try tok.encodeAscii(arena, prompt) else try tok.encode(arena, prompt);
     if (ids.len == 0) return 1;
     const im_end = tok.special_to_id.get("<|im_end|>");
 
@@ -89,7 +116,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var t = std.Io.Timestamp.now(io, .awake);
     var logits: []const f32 = &.{};
     for (ids, 0..) |id, n| {
-        if (try model.step(&st, id, n + 1 == ids.len)) |l| logits = l;
+        if (try model.stepWithOutput(&st, id, n + 1 == ids.len, output)) |l| logits = l;
     }
     const prefill_s = seconds(io, t);
 
@@ -97,13 +124,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var produced: usize = 0;
     var text: std.ArrayList(u8) = .empty;
     while (produced < max_tokens) : (produced += 1) {
-        const next = sampler.argmax(logits);
+        const index = sampler.argmax(logits);
+        const next = if (output) |o| o.ids[index] else index;
         if (next == model.cfg.eos_token_id or (im_end != null and next == im_end.?)) break;
         text.clearRetainingCapacity();
         try tok.appendDecodedToken(arena, &text, next);
         try out.writeAll(text.items);
         try out.flush();
-        logits = (try model.step(&st, next, true)).?;
+        logits = (try model.stepWithOutput(&st, next, true, output)).?;
     }
     const gen_s = seconds(io, t);
     try out.print("\n\nprefill {d} tok in {d:.1}s ({d:.2} tok/s), generated {d} tok in {d:.1}s ({d:.2} tok/s)\n", .{

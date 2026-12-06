@@ -134,6 +134,18 @@ pub fn matvec(m: Mat, x: []const f32, y: []f32) void {
     matvecRange(m, x, y, 0, m.rows);
 }
 
+/// Write the selected rows' dot products in the order of row_ids.
+pub fn matvecGather(m: Mat, x: []const f32, row_ids: []const u32, y: []f32) void {
+    std.debug.assert(x.len == m.cols and y.len == row_ids.len);
+    const stride = m.cols * m.elemSize();
+    switch (m.enc) {
+        inline else => |enc| for (row_ids, y) |r, *out| {
+            std.debug.assert(r < m.rows);
+            out.* = dotRow(enc, m.data.ptr + @as(usize, r) * stride, x);
+        },
+    }
+}
+
 test "dense kernels agree with a scalar loop for every encoding and odd length" {
     var prng = std.Random.DefaultPrng.init(0xD07);
     const rnd = prng.random();

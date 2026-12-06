@@ -71,6 +71,17 @@ pub fn build(b: *std.Build) void {
     bench_cmd.addArg("bench");
     b.step("bench", "Run M2 kernel benchmarks").dependOn(&bench_cmd.step);
 
+    const lm_head_bench = b.addExecutable(.{
+        .name = "bench-lm-head",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_lm_head.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    b.step("bench-lm-head", "Time full and restricted BF16 output projections").dependOn(&b.addRunArtifact(lm_head_bench).step);
+
     const tests = b.addTest(.{ .root_module = lib });
     b.step("test", "Run unit, property, and oracle tests").dependOn(&b.addRunArtifact(tests).step);
 

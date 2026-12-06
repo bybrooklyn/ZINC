@@ -10,6 +10,7 @@ pub const Session = struct {
     /// Every token the state has consumed, so a follow-up prompt that extends it skips them.
     history: std.ArrayList(u32) = .empty,
     prng: std.Random.DefaultPrng = .init(0x9042_CAFE),
+    output: ?model_zig.RestrictedOutput = null,
     max_context: usize = 32768,
     tokens_generated: u64 = 0,
     prefix_reuses: u64 = 0,
@@ -59,14 +60,15 @@ pub const Session = struct {
 
         var logits: []const f32 = &.{};
         for (prompt[start..], start..) |t, i| {
-            if (try self.model.step(&self.st, t, i + 1 == prompt.len)) |l| logits = l;
+            if (try self.model.stepWithOutput(&self.st, t, i + 1 == prompt.len, self.output)) |l| logits = l;
             try self.history.append(self.gpa, t);
         }
 
         const budget = @min(max_tokens, self.max_context - prompt.len);
         var produced: usize = 0;
         while (produced < budget) {
-            const next = try sampler.sample(alloc, logits, params, self.prng.random());
+            const index = try sampler.sample(alloc, logits, params, self.prng.random());
+            const next = if (self.output) |o| o.ids[index] else index;
             if (next == self.model.cfg.eos_token_id) break;
             if (stop_id) |s| {
                 if (next == s) break;
@@ -75,7 +77,7 @@ pub const Session = struct {
             produced += 1;
             self.tokens_generated += 1;
             if (produced == budget) break;
-            logits = (try self.model.step(&self.st, next, true)).?;
+            logits = (try self.model.stepWithOutput(&self.st, next, true, self.output)).?;
             try self.history.append(self.gpa, next);
         }
         return produced;
@@ -144,4 +146,67 @@ test "Session: greedy output is the argmax chain, and an extended prompt reuses 
         s.max_context = 8;
         break :blk s.generate(gpa, &longer, 4, null, .{});
     });
+}
+
+test "restricted tiny model matches full logits and masked greedy generation" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+
+    const pool = try model_zig.Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    var session = try Session.init(gpa, &model, pool);
+    defer session.deinit();
+    var full = try model_zig.State.init(gpa, &model);
+    defer full.deinit();
+
+    var ids: [107]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i * 3);
+    var compact: [ids.len]f32 = undefined;
+    const output: model_zig.RestrictedOutput = .{ .ids = &ids, .logits = &compact };
+    session.output = output;
+
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var logits: []const f32 = undefined;
+    for (prompt) |id| {
+        logits = (try model.step(&full, id, true)).?;
+        _ = try model.stepWithOutput(&session.st, id, true, output);
+        for (ids, compact) |row, value| {
+            try testing.expectEqual(@as(u32, @bitCast(logits[row])), @as(u32, @bitCast(value)));
+        }
+    }
+
+    var expected: [6]u32 = undefined;
+    for (&expected) |*id| {
+        var masked: [320]f32 = @splat(-std.math.inf(f32));
+        for (ids) |row| masked[row] = logits[row];
+        id.* = sampler.argmax(&masked);
+        try testing.expect(id.* != model.cfg.eos_token_id);
+        logits = (try model.step(&full, id.*, true)).?;
+    }
+    const generated = try session.generate(gpa, &prompt, expected.len, null, .{});
+    defer gpa.free(generated);
+    try testing.expectEqualSlices(u32, &expected, generated);
+
+    const stopped = try session.generate(gpa, &prompt, expected.len, expected[0], .{});
+    defer gpa.free(stopped);
+    try testing.expectEqual(@as(usize, 0), stopped.len);
+
+    const eos = [_]u32{model.cfg.eos_token_id};
+    session.output = .{ .ids = &eos, .logits = compact[0..1] };
+    const eos_stopped = try session.generate(gpa, &prompt, expected.len, null, .{});
+    defer gpa.free(eos_stopped);
+    try testing.expectEqual(@as(usize, 0), eos_stopped.len);
+
+    // A regular step still fills the entire state.logits array.
+    session.st.reset(&model);
+    full.reset(&model);
+    for (prompt) |id| {
+        _ = try model.step(&session.st, id, true);
+        _ = try model.step(&full, id, true);
+    }
+    try testing.expectEqualSlices(f32, full.logits, session.st.logits);
 }

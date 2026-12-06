@@ -93,20 +93,36 @@ pub const Pool = struct {
     }
 
     pub fn matvec(self: *Pool, m: mat.Mat, x: []const f32, y: []f32) void {
+        self.matvecOutput(m, x, null, y);
+    }
+
+    pub fn matvecGather(self: *Pool, m: mat.Mat, x: []const f32, row_ids: []const u32, y: []f32) void {
+        std.debug.assert(row_ids.len == y.len);
+        self.matvecOutput(m, x, row_ids, y);
+    }
+
+    fn matvecOutput(self: *Pool, m: mat.Mat, x: []const f32, row_ids: ?[]const u32, y: []f32) void {
         const Job = struct {
             m: mat.Mat,
             x: []const f32,
             y: []f32,
             chunk: usize,
+            n: usize,
+            row_ids: ?[]const u32,
             fn work(p: *anyopaque, i: usize) void {
                 const j: *@This() = @ptrCast(@alignCast(p));
                 const r0 = i * j.chunk;
-                mat.matvecRange(j.m, j.x, j.y, r0, @min(j.m.rows, r0 + j.chunk));
+                const r1 = @min(j.n, r0 + j.chunk);
+                if (j.row_ids) |ids| {
+                    mat.matvecGather(j.m, j.x, ids[r0..r1], j.y[r0..r1]);
+                } else mat.matvecRange(j.m, j.x, j.y, r0, r1);
             }
         };
-        const want = @min(m.rows, (self.threads.len + 1) * 4);
-        var job: Job = .{ .m = m, .x = x, .y = y, .chunk = (m.rows + want - 1) / want };
-        self.run((m.rows + job.chunk - 1) / job.chunk, &job, Job.work);
+        const n = if (row_ids) |ids| ids.len else m.rows;
+        if (n == 0) return;
+        const want = @min(n, (self.threads.len + 1) * 4);
+        var job: Job = .{ .m = m, .x = x, .y = y, .chunk = (n + want - 1) / want, .n = n, .row_ids = row_ids };
+        self.run((n + job.chunk - 1) / job.chunk, &job, Job.work);
     }
 };
 
