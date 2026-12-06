@@ -4,6 +4,7 @@ const mat = @import("mat.zig");
 const Mat = mat.Mat;
 const matvec = mat.matvec;
 const State = @import("state.zig").State;
+const Pool = @import("pool.zig").Pool;
 const math = @import("math.zig");
 const sigmoid = math.sigmoid;
 const silu = math.silu;
@@ -39,17 +40,16 @@ pub fn step(c: *const Config, st: *State, g: *const Gdn, gs: *GdnState, x: []con
     st.matvec(g.z, x, z);
     st.matvec(g.a, x, a);
     st.matvec(g.b, x, b);
-    core(c, g, gs, raw, z, a, b, st.gdn_qkv[0..conv_dim], st.gdn_delta[0..c.v_head_dim], st.gdn_o[0..value_dim]);
+    core(c, st.pool, g, gs, raw, z, a, b, st.gdn_qkv[0..conv_dim], st.gdn_delta[0..c.v_head_dim], st.gdn_o[0..value_dim]);
     st.matvec(g.out, st.gdn_o[0..value_dim], out);
 }
 
 /// One token's conv and recurrence from its projections (raw = qkv x, z, a, b); writes the
 /// gated, normed head outputs to o. qkv and delta are scratch.
-pub fn core(c: *const Config, g: *const Gdn, gs: *GdnState, raw: []const f32, z: []const f32, a: []const f32, b: []const f32, qkv: []f32, delta: []f32, o_all: []f32) void {
+pub fn core(c: *const Config, pool: ?*Pool, g: *const Gdn, gs: *GdnState, raw: []const f32, z: []const f32, a: []const f32, b: []const f32, qkv: []f32, delta: []f32, o_all: []f32) void {
     const nk = c.num_k_heads;
     const dk = c.k_head_dim;
     const nv = c.num_v_heads;
-    const dv = c.v_head_dim;
     const key_dim = nk * dk;
     const conv_dim = raw.len;
     const K = c.conv_kernel;
@@ -74,8 +74,37 @@ pub fn core(c: *const Config, g: *const Gdn, gs: *GdnState, raw: []const f32, z:
         l2Normalize(k[kh * dk ..][0..dk], 1.0);
     }
 
-    const rep = nv / nk;
-    for (0..nv) |h| {
+    const Ctx = struct {
+        c: *const Config,
+        g: *const Gdn,
+        gs: *GdnState,
+        q: []const f32,
+        k: []const f32,
+        v: []const f32,
+        z: []const f32,
+        a: []const f32,
+        b: []const f32,
+        o_all: []f32,
+        fn work(p: *anyopaque, h: usize) void {
+            const x: *@This() = @ptrCast(@alignCast(p));
+            var buf: [max_dv]f32 = undefined;
+            head(x.c, x.g, x.gs, h, x.q, x.k, x.v, x.z, x.a, x.b, x.o_all, buf[0..x.c.v_head_dim]);
+        }
+    };
+    var ctx: Ctx = .{ .c = c, .g = g, .gs = gs, .q = q, .k = k, .v = v, .z = z, .a = a, .b = b, .o_all = o_all };
+    _ = delta;
+    // the heads are independent; across the pool they take ~1/threads of the time
+    if (pool) |pl| pl.run(nv, &ctx, Ctx.work) else for (0..nv) |h| Ctx.work(&ctx, h);
+}
+
+const max_dv = 512;
+
+/// One value head's recurrence and gated norm.
+fn head(c: *const Config, g: *const Gdn, gs: *GdnState, h: usize, q: []const f32, k: []const f32, v: []const f32, z: []const f32, a: []const f32, b: []const f32, o_all: []f32, delta: []f32) void {
+    const dk = c.k_head_dim;
+    const dv = c.v_head_dim;
+    const rep = c.num_v_heads / c.num_k_heads;
+    {
         const kk = k[(h / rep) * dk ..][0..dk];
         const qq = q[(h / rep) * dk ..][0..dk];
         const vh = v[h * dv ..][0..dv];

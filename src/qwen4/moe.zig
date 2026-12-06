@@ -192,6 +192,7 @@ pub fn batch(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const B
     };
 
     @memset(out[0 .. n * H], 0);
+    const t0 = Gpu.now();
     for (0..E) |e| {
         const slots = b.order[b.start[e]..b.start[e + 1]];
         const ne = slots.len;
@@ -207,6 +208,7 @@ pub fn batch(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const B
         matmat.run(st.pool, wdn.rowsView(e * H, H), ne, b.act[0 .. ne * I], b.ys[0 .. ne * H]);
         for (slots, 0..) |slot, j| axpy(b.wts[slot], b.ys[j * H ..][0..H], out[(slot / k) * H ..][0..H]);
     }
+    st.expert_ns += Gpu.now() - t0;
 
     const S = c.shared_inter;
     st.matmat(m.sh_gate, n, x[0 .. n * H], b.sg[0 .. n * S]);

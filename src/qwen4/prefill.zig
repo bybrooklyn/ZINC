@@ -12,6 +12,7 @@ const ple = @import("ple.zig");
 const moe = @import("moe.zig");
 const groupRms = @import("math.zig").groupRms;
 const Config = @import("config.zig").Config;
+const now = @import("gpu.zig").Gpu.now;
 
 /// Per-chunk activations, [n][dim] each.
 const Chunk = struct {
@@ -144,10 +145,14 @@ fn plePart(cfg: *const Config, st: *State, p: *const ple.Ple, ps: *ple.PleState,
     const H4 = H * cfg.hc_count;
     const E = cfg.ple_embed_dim;
     const n = chunk.len;
-    for (chunk, 0..) |tok, t| ple.gather(cfg, st, p, ps, tok, row(ch.emb, t, E));
+    const t0 = now();
+    ple.gatherChunk(cfg, st, p, ps, chunk, ch.emb[0 .. n * E]);
+    st.prof.ple += now() - t0;
     st.matmat(p.key, n, ch.emb[0 .. n * E], ch.pkey[0 .. n * H4]);
     st.matmat(p.value, n, ch.emb[0 .. n * E], ch.pval[0 .. n * H]);
+    const t1 = now();
     for (0..n) |t| ple.core(cfg, p, ps, row(ch.streams, t, H4), row(ch.pkey, t, H4), row(ch.pval, t, H), st.ple_b);
+    st.prof.ple += now() - t1;
 }
 
 fn gdnPart(cfg: *const Config, st: *State, g: *const gdn.Gdn, gs: *gdn.GdnState, ch: *Chunk, n: usize) void {
@@ -160,7 +165,9 @@ fn gdnPart(cfg: *const Config, st: *State, g: *const gdn.Gdn, gs: *gdn.GdnState,
     st.matmat(g.z, n, xs, ch.z[0 .. n * vd]);
     st.matmat(g.a, n, xs, ch.ga[0 .. n * nv]);
     st.matmat(g.b, n, xs, ch.gb[0 .. n * nv]);
-    for (0..n) |t| gdn.core(cfg, g, gs, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], st.gdn_delta[0..cfg.v_head_dim], row(ch.o, t, vd));
+    const t0 = now();
+    defer st.prof.gdn += now() - t0;
+    for (0..n) |t| gdn.core(cfg, st.pool, g, gs, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], st.gdn_delta[0..cfg.v_head_dim], row(ch.o, t, vd));
     st.matmat(g.out, n, ch.o[0 .. n * vd], ch.ys[0 .. n * H]);
 }
 
@@ -174,10 +181,12 @@ fn attnPart(cfg: *const Config, st: *State, a: *const attn.Attn, as: *attn.AttnS
     st.matmat(a.k, n, xs, ch.kk[0 .. n * kv_dim]);
     st.matmat(a.v, n, xs, ch.vv[0 .. n * kv_dim]);
     st.matmat(a.idx, n, xs, ch.iq[0 .. n * id]);
+    const t0 = now();
     for (0..n) |t| {
         st.pos = p0 + t;
         st.rope(st.pos, st.cos, st.sin);
         try attn.core(cfg, st, a, as, li, row(ch.qg, t, 2 * q_dim), row(ch.kk, t, kv_dim), row(ch.vv, t, kv_dim), row(ch.iq, t, id), row(ch.o, t, q_dim));
     }
+    st.prof.attn += now() - t0;
     st.matmat(a.o, n, ch.o[0 .. n * q_dim], ch.ys[0 .. n * H]);
 }

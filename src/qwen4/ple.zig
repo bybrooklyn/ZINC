@@ -44,12 +44,24 @@ pub fn step(c: *const Config, st: *State, p: *const Ple, ps: *PleState, token: u
 
 /// The token's n-gram embedding rows into emb; then the token joins the history.
 pub fn gather(c: *const Config, st: *const State, p: *const Ple, ps: *PleState, token: u32, emb: []f32) void {
+    gatherWith(c, st, p, ps.hist, token, emb);
+    push(ps.hist, token);
+}
+
+fn push(hist: []u32, token: u32) void {
+    var i = hist.len;
+    while (i > 1) : (i -= 1) hist[i - 1] = hist[i - 2];
+    hist[0] = token;
+}
+
+/// Rows for `token` given its history (previous tokens, most recent first).
+fn gatherWith(c: *const Config, st: *const State, p: *const Ple, hist: []const u32, token: u32, emb: []f32) void {
     const eos = c.eos_token_id;
     var mixed: u64 = @as(u64, token) * p.mult[0];
     var eos_seen = false;
     var col: usize = 0;
     for (2..c.ngram_size + 1) |ngram| {
-        const prev = ps.hist[ngram - 2];
+        const prev = hist[ngram - 2];
         const tok: u32 = if (eos_seen) eos else prev;
         if (prev == eos) eos_seen = true;
         mixed ^= @as(u64, tok) * p.mult[ngram - 1];
@@ -62,9 +74,32 @@ pub fn gather(c: *const Config, st: *const State, p: *const Ple, ps: *PleState, 
             col += 1;
         }
     }
-    var i = ps.hist.len;
-    while (i > 1) : (i -= 1) ps.hist[i - 1] = ps.hist[i - 2];
-    ps.hist[0] = token;
+}
+
+const max_hist = 16;
+
+/// `gather` for a chunk of tokens (emb is [n][embed]). The rows come from a table far
+/// larger than RAM, so the tokens fault their rows in in parallel across the pool.
+pub fn gatherChunk(c: *const Config, st: *const State, p: *const Ple, ps: *PleState, tokens: []const u32, emb: []f32) void {
+    const Ctx = struct {
+        c: *const Config,
+        st: *const State,
+        p: *const Ple,
+        before: []const u32,
+        tokens: []const u32,
+        emb: []f32,
+        fn work(x: *anyopaque, t: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(x));
+            var h: [max_hist]u32 = undefined;
+            const hist = h[0..j.before.len];
+            for (hist, 0..) |*v, i| v.* = if (i < t) j.tokens[t - 1 - i] else j.before[i - t];
+            const E = j.c.ple_embed_dim;
+            gatherWith(j.c, j.st, j.p, hist, j.tokens[t], j.emb[t * E ..][0..E]);
+        }
+    };
+    var ctx: Ctx = .{ .c = c, .st = st, .p = p, .before = ps.hist, .tokens = tokens, .emb = emb };
+    if (st.pool) |pl| pl.run(tokens.len, &ctx, Ctx.work) else for (0..tokens.len) |t| Ctx.work(&ctx, t);
+    for (tokens) |t| push(ps.hist, t);
 }
 
 /// Add one token's PLE output to its streams, from key = key·emb [hc*H] (overwritten) and
