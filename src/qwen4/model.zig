@@ -26,6 +26,7 @@ pub const Checkpoint = checkpoint.Checkpoint;
 pub const State = state.State;
 pub const Trace = state.Trace;
 pub const Pool = @import("pool.zig").Pool;
+pub const spec = @import("spec.zig");
 pub const Session = @import("session.zig").Session;
 pub const Gpu = @import("gpu.zig").Gpu;
 pub const offload = @import("offload.zig");
@@ -321,9 +322,22 @@ pub const Model = struct {
             return out;
         }
         for (tokens) |t| if (t >= self.cfg.vocab_size) return Error.TokenOutOfRange;
-        try @import("prefill.zig").run(self, st, tokens);
+        try @import("prefill.zig").run(self, st, tokens, @max(1, st.prefill_chunk), null);
         if (!want_logits) return null;
         return self.head(st, output);
+    }
+
+    /// One chunk, with an optional full vocabulary row for each input token.
+    /// A null output replays the chunk without running the vocabulary head.
+    pub fn decodeBatch(self: *const Model, st: *State, tokens: []const u32, logits: ?[]f32) !void {
+        if (tokens.len == 0) return;
+        if (tokens.len == 1) {
+            const result = try self.step(st, tokens[0], logits != null);
+            if (logits) |all| @memcpy(all, result.?);
+            return;
+        }
+        for (tokens) |t| if (t >= self.cfg.vocab_size) return Error.TokenOutOfRange;
+        try @import("prefill.zig").run(self, st, tokens, tokens.len, logits);
     }
 };
 
