@@ -571,8 +571,56 @@ fn generateBuffered(fd: ?std.c.fd_t, lm: *qwen4.Session, alloc: std.mem.Allocato
 
 const Response = struct { status: []const u8, content_type: []const u8, body: []u8 };
 
+fn chatApi(req: []const u8) ?chat.Api {
+    if (std.mem.startsWith(u8, req, "POST /v1/chat/completions ")) return .openai;
+    if (std.mem.startsWith(u8, req, "POST /v1/messages ")) return .anthropic;
+    return null;
+}
+
+const ChatFailure = struct {
+    status: []const u8,
+    body: []const u8,
+
+    fn init(api: chat.Api, comptime status: []const u8, comptime openai_type: []const u8, comptime anthropic_type: []const u8, comptime message: []const u8) ChatFailure {
+        return .{ .status = status, .body = switch (api) {
+            .openai => "{\"error\":{\"type\":\"" ++ openai_type ++ "\",\"message\":\"" ++ message ++ "\"}}",
+            .anthropic => "{\"type\":\"error\",\"error\":{\"type\":\"" ++ anthropic_type ++ "\",\"message\":\"" ++ message ++ "\"}}",
+        } };
+    }
+
+    fn fromError(api: chat.Api, err: anyerror) ChatFailure {
+        return switch (err) {
+            error.InvalidRequest => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "could not read messages (text content only)"),
+            error.EmptyPrompt => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "prompt contains no tokens"),
+            error.ContextTooLong => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "prompt exceeds the context limit (raise it with --ctx)"),
+            else => init(api, "500 Internal Server Error", "server_error", "api_error", "chat generation failed"),
+        };
+    }
+};
+
+fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming: bool) void {
+    std.debug.print("{s}: {s}\n", .{ if (api == .openai) "/v1/chat/completions" else "/v1/messages", @errorName(err) });
+    if (err == error.ClientDisconnected or err == error.SocketWriteFailed) return;
+
+    const failure = ChatFailure.fromError(api, err);
+    if (!streaming) {
+        sendHttp(fd, failure.status, "application/json", failure.body);
+        return;
+    }
+    var buf: [256]u8 = undefined;
+    const event = std.fmt.bufPrint(&buf, "{s}data: {s}\n\n{s}", .{
+        if (api == .anthropic) "event: error\n" else "",
+        failure.body,
+        if (api == .openai) "data: [DONE]\n\n" else "",
+    }) catch unreachable;
+    writeAll(fd, event) catch {};
+}
+
 pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !Response {
-    return handleRequestWithSocket(alloc, cfg, req, null);
+    return handleRequestWithSocket(alloc, cfg, req, null) catch |err| {
+        const failure = ChatFailure.fromError(chatApi(req) orelse return err, err);
+        return .{ .status = failure.status, .content_type = "application/json", .body = try alloc.dupe(u8, failure.body) };
+    };
 }
 
 fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: ?std.c.fd_t) !Response {
@@ -601,7 +649,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             .body = try alloc.dupe(u8, "{\"object\":\"list\",\"data\":[{\"id\":\"" ++ model_id ++ "\",\"object\":\"model\",\"owned_by\":\"q4z\"}]}"),
         };
     }
-    if (std.mem.startsWith(u8, req_line, "POST /v1/chat/completions") or std.mem.startsWith(u8, req_line, "POST /v1/messages")) {
+    if (chatApi(req_line)) |api| {
         const lm = cfg.loaded_model orelse return .{
             .status = "503 Service Unavailable",
             .content_type = "application/json",
@@ -611,25 +659,12 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
         const req_body = if (body_off) |o| req[o + 4 ..] else "";
         const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
-        const api: chat.Api = if (std.mem.startsWith(u8, req_line, "POST /v1/messages")) .anthropic else .openai;
 
         const raw_out = if (cfg.tokenizer) |tok| blk: {
-            const prompt = promptIds(alloc, tok, api, req_body) catch return .{
-                .status = "400 Bad Request",
-                .content_type = "application/json",
-                .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"could not read messages (text content only)\"}}"),
-            };
+            const prompt = try promptIds(alloc, tok, api, req_body);
             defer alloc.free(prompt.ids);
-            const prompt_ids = prompt.ids;
             const stop_id = tok.special_to_id.get("<|im_end|>");
-            const gen_ids = generateBuffered(fd, lm, alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample) catch |e| switch (e) {
-                error.ContextTooLong => return .{
-                    .status = "400 Bad Request",
-                    .content_type = "application/json",
-                    .body = try std.fmt.allocPrint(alloc, "{{\"error\":{{\"type\":\"context_length_exceeded\",\"message\":\"prompt is {d} tokens; the context limit is {d} (raise it with --ctx)\"}}}}", .{ prompt_ids.len, lm.max_context }),
-                },
-                else => return e,
-            };
+            const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample);
             defer alloc.free(gen_ids);
             const text = try tok.decode(alloc, gen_ids);
             defer alloc.free(text);
@@ -642,7 +677,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         };
         defer alloc.free(raw_out);
 
-        if (std.mem.startsWith(u8, req_line, "POST /v1/chat/completions")) {
+        if (api == .openai) {
             if (wantsStream(req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSse(alloc, raw_out) };
             return .{ .status = "200 OK", .content_type = "application/json", .body = try formatOpenAiResponse(alloc, raw_out) };
         }
@@ -869,37 +904,42 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
             if (hdr_end != null and req_buf.items.len >= expected_total) break;
         }
         if (req_buf.items.len == 0) continue;
-        // True token-by-token live SSE streaming when OpenAI stream:true is requested
-        if (isAllowedLocalOrigin(req_buf.items) and
-            wantsStream(req_buf.items) and cfg.loaded_model != null and cfg.tokenizer != null)
-        {
-            const is_oai = std.mem.startsWith(u8, req_buf.items, "POST /v1/chat/completions");
-            const is_ant = std.mem.startsWith(u8, req_buf.items, "POST /v1/messages");
-            if (is_oai or is_ant) {
-                const body_off = std.mem.indexOf(u8, req_buf.items, "\r\n\r\n");
-                const req_body = if (body_off) |o| req_buf.items[o + 4 ..] else "";
-                const prompt = promptIds(alloc, cfg.tokenizer.?, if (is_ant) .anthropic else .openai, req_body) catch {
-                    sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"could not read messages (text content only)\"}}");
-                    continue;
-                };
-                defer alloc.free(prompt.ids);
-                if (prompt.ids.len >= cfg.loaded_model.?.max_context) {
-                    sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"type\":\"context_length_exceeded\",\"message\":\"prompt exceeds the context limit (raise it with --ctx)\"}}");
-                    continue;
-                }
-                const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
-                if (is_oai) {
-                    streamLiveOpenAi(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, gp) catch {};
-                } else {
-                    streamLiveAnthropic(cfd, alloc, cfg.loaded_model.?, cfg.tokenizer.?, prompt, gp) catch {};
-                }
-                continue;
-            }
-        }
-        const resp = handleRequestWithSocket(alloc, cfg, req_buf.items, cfd) catch continue;
-        defer alloc.free(resp.body);
-        sendHttp(cfd, resp.status, resp.content_type, resp.body);
+        serveRequest(alloc, cfg, req_buf.items, cfd);
     }
+}
+
+fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
+    const api = chatApi(req);
+    if (api != null and cfg.loaded_model != null and cfg.tokenizer != null and
+        isAllowedLocalOrigin(req) and wantsStream(req))
+    {
+        const lm = cfg.loaded_model.?;
+        const tok = cfg.tokenizer.?;
+        const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
+        const req_body = if (body_off) |o| req[o + 4 ..] else "";
+        const prompt = promptIds(alloc, tok, api.?, req_body) catch |err| {
+            reportChatFailure(fd, api.?, err, false);
+            return;
+        };
+        defer alloc.free(prompt.ids);
+        if (prompt.ids.len == 0 or prompt.ids.len >= lm.max_context) {
+            reportChatFailure(fd, api.?, if (prompt.ids.len == 0) error.EmptyPrompt else error.ContextTooLong, false);
+            return;
+        }
+        const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
+        // Both stream handlers write headers before any fallible generation work.
+        (switch (api.?) {
+            .openai => streamLiveOpenAi(fd, alloc, lm, tok, prompt, gp),
+            .anthropic => streamLiveAnthropic(fd, alloc, lm, tok, prompt, gp),
+        }) catch |err| reportChatFailure(fd, api.?, err, true);
+        return;
+    }
+    const resp = handleRequestWithSocket(alloc, cfg, req, fd) catch |err| {
+        if (api) |route| reportChatFailure(fd, route, err, false);
+        return;
+    };
+    defer alloc.free(resp.body);
+    sendHttp(fd, resp.status, resp.content_type, resp.body);
 }
 
 pub fn isServerAlive(port: u16) bool {
@@ -1013,11 +1053,54 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     try std.testing.expect(std.mem.indexOf(u8, h.body, "\"model_loaded\":true") != null);
     try std.testing.expect(session.tokens_generated > 0);
 
+    const bad_vocab = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"x\":320},\"merges\":[]}}";
+    var bad_tok = try bpe.Tokenizer.loadHuggingFaceJson(alloc, bad_vocab);
+    defer bad_tok.deinit();
+    const bad_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]";
+    const prompt = try promptIds(alloc, &bad_tok, .openai, bad_body ++ "}");
+    defer alloc.free(prompt.ids);
+    try std.testing.expectEqualSlices(u32, &.{320}, prompt.ids);
+    try std.testing.expectError(error.TokenOutOfRange, session.generate(alloc, prompt.ids, 1, null, .{}));
+
+    var bad_cfg = cfg;
+    bad_cfg.tokenizer = &bad_tok;
+    const oai = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const ant = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const oai_error = "{\"error\":{\"type\":\"server_error\",\"message\":\"chat generation failed\"}}";
+    const ant_error = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"chat generation failed\"}}";
+    try expectSocketResponse(alloc, bad_cfg, oai ++ bad_body ++ "}", "500 Internal Server Error", "\r\n\r\n" ++ oai_error);
+    try expectSocketResponse(alloc, bad_cfg, ant ++ bad_body ++ "}", "500 Internal Server Error", "\r\n\r\n" ++ ant_error);
+    try expectSocketResponse(alloc, bad_cfg, oai ++ bad_body ++ ",\"stream\":true}", "200 OK", "data: " ++ oai_error ++ "\n\ndata: [DONE]\n\n");
+    try expectSocketResponse(alloc, bad_cfg, ant ++ bad_body ++ ",\"stream\":true}", "200 OK", "event: error\ndata: " ++ ant_error ++ "\n\n");
+    try expectSocketResponse(alloc, cfg, oai ++ "{", "400 Bad Request", "\r\n\r\n{\"error\":{\"type\":\"invalid_request_error\"");
+    try expectSocketResponse(alloc, cfg, ant ++ "{\"stream\":true,", "400 Bad Request", "\r\n\r\n{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\"");
+
     session.max_context = 2;
     const r3 = try handleRequest(alloc, cfg, req_oai);
     defer alloc.free(r3.body);
     try std.testing.expectEqualStrings("400 Bad Request", r3.status);
     try std.testing.expect(std.mem.indexOf(u8, r3.body, "context_length_exceeded") != null);
+}
+
+fn expectSocketResponse(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, status: []const u8, body_fragment: []const u8) !void {
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    serveRequest(alloc, cfg, req, fds[0]);
+    _ = std.c.close(fds[0]);
+
+    var response: std.ArrayList(u8) = .empty;
+    defer response.deinit(alloc);
+    var buf: [1024]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fds[1], &buf, buf.len);
+        if (n == 0) break;
+        if (n < 0) return error.SocketReadFailed;
+        try response.appendSlice(alloc, buf[0..@intCast(n)]);
+    }
+    try std.testing.expectStringStartsWith(response.items, "HTTP/1.1 ");
+    try std.testing.expectStringStartsWith(response.items["HTTP/1.1 ".len..], status);
+    try std.testing.expect(std.mem.indexOf(u8, response.items, body_fragment) != null);
 }
 
 test "live streams stop on peer close and the fixture session can generate again" {
