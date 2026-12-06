@@ -30,6 +30,7 @@ pub const Session = struct {
     fn forget(self: *Session) void {
         self.st.reset(self.model);
         self.history.clearRetainingCapacity();
+        self.reused_tokens = 0;
     }
 
     /// Feed `prompt`, then sample up to `max_tokens`, calling `on_token` for each.

@@ -131,7 +131,10 @@ fn assistant(b: *Builder, m: Msg) !void {
 /// Build the prompt for one request, ending ready for the model to answer.
 /// Everything is allocated from `arena`.
 pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Options) !Prompt {
-    const root_v = std.json.parseFromSliceLeaky(Value, arena, body, .{ .parse_numbers = false }) catch return error.InvalidRequest;
+    const root_v = std.json.parseFromSliceLeaky(Value, arena, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidRequest,
+    };
     if (root_v != .object) return error.InvalidRequest;
     const root = root_v.object;
 
