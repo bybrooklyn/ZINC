@@ -335,11 +335,21 @@ pub fn formatAnthropicResponse(alloc: std.mem.Allocator, raw_model_output: []con
     return out.toOwnedSlice(alloc);
 }
 
-fn writeAll(fd: std.c.fd_t, data: []const u8) void {
+fn ignoreSigpipe(previous: ?*std.c.Sigaction) !void {
+    const action: std.c.Sigaction = .{
+        .handler = .{ .handler = std.c.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    if (std.c.sigaction(.PIPE, &action, previous) != 0) return error.SigpipeSetupFailed;
+}
+
+fn writeAll(fd: std.c.fd_t, data: []const u8) error{SocketWriteFailed}!void {
     var off: usize = 0;
     while (off < data.len) {
         const n = std.c.write(fd, data.ptr + off, data.len - off);
-        if (n <= 0) return;
+        if (n < 0 and std.c.errno(n) == .INTR) continue;
+        if (n <= 0) return error.SocketWriteFailed;
         off += @intCast(n);
     }
 }
@@ -474,8 +484,8 @@ fn sendHttp(fd: std.c.fd_t, status: []const u8, content_type: []const u8, body: 
         "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
         .{ status, content_type, body.len },
     ) catch return;
-    writeAll(fd, hdr);
-    writeAll(fd, body);
+    writeAll(fd, hdr) catch return;
+    writeAll(fd, body) catch {};
 }
 
 fn wantsStream(req: []const u8) bool {
@@ -533,7 +543,39 @@ fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api,
     return .{ .ids = try tok.encodeSegments(alloc, prompt.segments), .thinking = prompt.effort != .off };
 }
 
-pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !struct { status: []const u8, content_type: []const u8, body: []u8 } {
+// A read EOF can be a client half-close. Only cancel on a socket error or hangup.
+fn checkConnection(fd: std.c.fd_t) !void {
+    var fds = [_]std.c.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
+    if (std.c.poll(&fds, fds.len, 0) > 0) return error.ClientDisconnected;
+}
+
+fn generateBuffered(fd: ?std.c.fd_t, lm: *qwen4.Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, sample: sampler.SampleParams) ![]u32 {
+    const socket = fd orelse return lm.generate(alloc, prompt, max_tokens, stop_id, sample);
+    try checkConnection(socket);
+    const Buffer = struct {
+        fd: std.c.fd_t,
+        alloc: std.mem.Allocator,
+        ids: std.ArrayList(u32) = .empty,
+
+        fn onToken(self: *@This(), id: u32) !void {
+            try checkConnection(self.fd);
+            try self.ids.append(self.alloc, id);
+        }
+    };
+    var buffer = Buffer{ .fd = socket, .alloc = alloc };
+    defer buffer.ids.deinit(alloc);
+    _ = try lm.generateStream(alloc, prompt, max_tokens, stop_id, sample, &buffer, Buffer.onToken);
+    try checkConnection(socket);
+    return buffer.ids.toOwnedSlice(alloc);
+}
+
+const Response = struct { status: []const u8, content_type: []const u8, body: []u8 };
+
+pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !Response {
+    return handleRequestWithSocket(alloc, cfg, req, null);
+}
+
+fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: ?std.c.fd_t) !Response {
     if (!isAllowedLocalOrigin(req)) {
         return .{
             .status = "403 Forbidden",
@@ -580,7 +622,7 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
             defer alloc.free(prompt.ids);
             const prompt_ids = prompt.ids;
             const stop_id = tok.special_to_id.get("<|im_end|>");
-            const gen_ids = lm.generate(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample) catch |e| switch (e) {
+            const gen_ids = generateBuffered(fd, lm, alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample) catch |e| switch (e) {
                 error.ContextTooLong => return .{
                     .status = "400 Bad Request",
                     .content_type = "application/json",
@@ -594,7 +636,7 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
             // the prompt already opened the think block, so the reply starts inside it
             break :blk try std.mem.concat(alloc, u8, &.{ if (prompt.thinking) "<think>" else "", text });
         } else blk: {
-            const gen_ids = try lm.generate(alloc, &.{1}, @min(gp.max_tokens, 16), null, gp.sample);
+            const gen_ids = try generateBuffered(fd, lm, alloc, &.{1}, @min(gp.max_tokens, 16), null, gp.sample);
             defer alloc.free(gen_ids);
             break :blk try std.fmt.allocPrint(alloc, "generated {d} tokens (pass --tokenizer tokenizer.json to decode text)<|im_end|>", .{gen_ids.len});
         };
@@ -615,7 +657,7 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
 }
 
 fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
-    writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     const prompt_ids = prompt.ids;
     const stop_id = tok.special_to_id.get("<|im_end|>");
 
@@ -633,13 +675,13 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
                     try buf.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"");
                     try appendJsonEscaped(self.alloc, &buf, ev.data);
                     try buf.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
-                    writeAll(self.fd, buf.items);
+                    try writeAll(self.fd, buf.items);
                 },
                 .text => {
                     try buf.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
                     try appendJsonEscaped(self.alloc, &buf, ev.data);
                     try buf.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
-                    writeAll(self.fd, buf.items);
+                    try writeAll(self.fd, buf.items);
                 },
                 .tool_call => {
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
@@ -652,7 +694,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
                     try buf.appendSlice(self.alloc, "\",\"arguments\":\"");
                     try appendJsonEscaped(self.alloc, &buf, tc.arguments);
                     try buf.appendSlice(self.alloc, "\"}}]}},\"finish_reason\":null}]}\n\n");
-                    writeAll(self.fd, buf.items);
+                    try writeAll(self.fd, buf.items);
                 },
                 .stop => {},
             }
@@ -662,6 +704,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
             defer tmp.deinit(self.alloc);
             try self.tok.appendDecodedToken(self.alloc, &tmp, id);
             try self.dec.feed(tmp.items, self, onEvent);
+            try checkConnection(self.fd);
         }
     };
 
@@ -674,12 +717,12 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
     const finish = if (ctx.tool_idx > 0) "tool_calls" else "stop";
     var end_buf: [192]u8 = undefined;
     const end_msg = std.fmt.bufPrint(&end_buf, "data: {{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\ndata: [DONE]\n\n", .{finish}) catch return;
-    writeAll(fd, end_msg);
+    try writeAll(fd, end_msg);
 }
 
 fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
-    writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-    writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
+    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    try writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
 
     const prompt_ids = prompt.ids;
     const stop_id = tok.special_to_id.get("<|im_end|>");
@@ -707,7 +750,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
                     try buf.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
                     try buf.appendSlice(self.alloc, is);
                     try buf.appendSlice(self.alloc, "}\n\n");
-                    writeAll(self.fd, buf.items);
+                    try writeAll(self.fd, buf.items);
                     self.block_idx += 1;
                 },
                 .text => {
@@ -720,7 +763,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
                     try buf.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
                     try buf.appendSlice(self.alloc, is);
                     try buf.appendSlice(self.alloc, "}\n\n");
-                    writeAll(self.fd, buf.items);
+                    try writeAll(self.fd, buf.items);
                     self.block_idx += 1;
                 },
                 .tool_call => {
@@ -741,7 +784,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
                     try buf.appendSlice(self.alloc, "\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":");
                     try buf.appendSlice(self.alloc, is);
                     try buf.appendSlice(self.alloc, "}\n\n");
-                    writeAll(self.fd, buf.items);
+                    try writeAll(self.fd, buf.items);
                     self.block_idx += 1;
                 },
                 .stop => {},
@@ -752,6 +795,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
             defer tmp.deinit(self.alloc);
             try self.tok.appendDecodedToken(self.alloc, &tmp, id);
             try self.dec.feed(tmp.items, self, onEvent);
+            try checkConnection(self.fd);
         }
     };
 
@@ -764,10 +808,11 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
     const stop_reason = if (ctx.saw_tool) "tool_use" else "end_turn";
     var end_buf: [256]u8 = undefined;
     const end_msg = std.fmt.bufPrint(&end_buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{ stop_reason, produced }) catch return;
-    writeAll(fd, end_msg);
+    try writeAll(fd, end_msg);
 }
 
 pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !void {
+    try ignoreSigpipe(null);
     const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
     if (sock < 0) return error.SocketFailed;
     defer _ = std.c.close(sock);
@@ -851,7 +896,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
                 continue;
             }
         }
-        const resp = handleRequest(alloc, cfg, req_buf.items) catch continue;
+        const resp = handleRequestWithSocket(alloc, cfg, req_buf.items, cfd) catch continue;
         defer alloc.free(resp.body);
         sendHttp(cfd, resp.status, resp.content_type, resp.body);
     }
@@ -973,4 +1018,76 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     defer alloc.free(r3.body);
     try std.testing.expectEqualStrings("400 Bad Request", r3.status);
     try std.testing.expect(std.mem.indexOf(u8, r3.body, "context_length_exceeded") != null);
+}
+
+test "live streams stop on peer close and the fixture session can generate again" {
+    var previous: std.c.Sigaction = undefined;
+    try ignoreSigpipe(&previous);
+    defer _ = std.c.sigaction(.PIPE, &previous, null);
+
+    const alloc = std.testing.allocator;
+    var ckpt = qwen4.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(qwen4.testdata.model);
+    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    defer model.deinit();
+    var session = try qwen4.Session.init(alloc, &model, null);
+    defer session.deinit();
+
+    var ids = [_]u32{ 11, 22, 33, 44, 55 };
+    const gp: ReqGenParams = .{ .max_tokens = 6, .sample = .{} };
+    const expected = try session.generate(alloc, &ids, gp.max_tokens, null, gp.sample);
+    defer alloc.free(expected);
+    try std.testing.expectEqual(gp.max_tokens, expected.len);
+
+    // Make the first token larger than the default socket send buffer.
+    const vocab = try alloc.alloc([]const u8, model.cfg.vocab_size);
+    defer alloc.free(vocab);
+    @memset(vocab, "Z");
+    const chunk: [512 * 1024]u8 = @splat('Z');
+    vocab[expected[0]] = &chunk;
+    var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
+    defer tok.deinit();
+
+    const Peer = struct {
+        fn closeOnContent(fd: std.c.fd_t, saw_content: *bool) void {
+            defer _ = std.c.close(fd);
+            var buf: [1024]u8 = undefined;
+            while (true) {
+                const n = std.c.read(fd, &buf, buf.len);
+                if (n <= 0) return;
+                if (std.mem.indexOfScalar(u8, buf[0..@intCast(n)], 'Z') != null) {
+                    saw_content.* = true;
+                    return;
+                }
+            }
+        }
+    };
+
+    inline for (.{ streamLiveOpenAi, streamLiveAnthropic }) |stream| {
+        // Seed a prefix so the aborted request has cached state to drop.
+        const seed = try session.generate(alloc, ids[0..2], 0, null, gp.sample);
+        alloc.free(seed);
+        const before = session.tokens_generated;
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        var saw_content = false;
+        const peer = std.Thread.spawn(.{}, Peer.closeOnContent, .{ fds[1], &saw_content }) catch |err| {
+            _ = std.c.close(fds[0]);
+            _ = std.c.close(fds[1]);
+            return err;
+        };
+        const result = stream(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = false }, gp);
+        _ = std.c.close(fds[0]);
+        peer.join();
+
+        try std.testing.expect(saw_content);
+        try std.testing.expectError(error.SocketWriteFailed, result);
+        try std.testing.expect(session.tokens_generated - before < gp.max_tokens);
+        try std.testing.expectEqual(0, session.history.items.len);
+        try std.testing.expectEqual(0, session.reused_tokens);
+        const actual = try session.generate(alloc, &ids, gp.max_tokens, null, gp.sample);
+        defer alloc.free(actual);
+        try std.testing.expectEqualSlices(u32, expected, actual);
+    }
 }
