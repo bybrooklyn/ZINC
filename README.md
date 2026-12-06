@@ -10,10 +10,12 @@ Checked means there is a test or a measurement behind it.
 |---|---|
 | Forward pass (`src/qwen4`) | Checked against a NumPy port of the reference `transformers` code on a tiny model, per layer and per token. Generates sensible text from the real checkpoint. The port itself has not been run against real `transformers` yet (`tools/golden/check_against_transformers.py` does that). |
 | Chat format (`src/tok/chat.zig`) | 12 request shapes render byte-identical to the base model's template, and the token ids for the vendor's example match on the real tokenizer. User and tool text cannot become control tokens. |
-| `q4z serve` (OpenAI/Anthropic API) | Runs the checked engine. On the real checkpoint a non-streaming chat completion returned the right answer with the reasoning split out. Streaming and the Anthropic route have only run on the tiny model. Tool-call replies are not right on `main`: argument types are guessed, and the non-streaming Anthropic path does not parse the format the model actually writes. |
+| `q4z serve` (OpenAI/Anthropic API) | Runs the checked engine. On the real checkpoint a non-streaming chat completion returned the right answer with the reasoning split out. Streaming, the Anthropic route and tool calls have only run on the tiny model. Tool-call arguments are typed by the request's JSON schemas (tested on hand-written cases). |
 | `q4z gen` | Works, raw (`--prompt`) or chat (`--user`). |
 | Speed | 30 GB RAM, 8 cores, original BF16 weights: about 0.5 tok/s from a cold page cache, about 1.1 tok/s once the experts in use are cached. Each token reads ~2 GB of expert weights and the 112 GB checkpoint does not fit in RAM, so this is disk-bound. Too slow for the agent launchers. |
-| Long prompts | Sparse attention (past 2,048 tokens) is checked on the tiny model only; it has not been run on the real weights. The tokenizer is quadratic in prompt length and has no regex pre-tokenizer, so it can differ from the reference on unusual text. |
+| Long prompts | Sparse attention (past 2,048 tokens) is checked on the tiny model only; it has not been run on the real weights. |
+| Tokenizer | Pre-splits text like `tokenizer.json`'s regex (24 cases checked against Python `re` running that pattern), then BPE per piece. Not yet compared with the `tokenizers` library on the real vocabulary. |
+| Web UI, ASCII-only input | `GET /` serves a chat page; `--ascii-only` (or the wizard) reduces client text to ASCII (#5). Unit-tested; neither has been used against the real model. |
 | Bitplane kernels (`BP2`/`BP3`/`Q4`) | Tests compare them bit-for-bit with C oracles. How close the oracles are to full-precision output has not been measured. Not used by the engine yet. |
 | `q4z pull --run` | Downloads the checkpoint into `~/.q4z/models/raw` (resumable, deletes nothing). Rewritten and compiled, not yet exercised. |
 | `q4z pack` / `.qpk` | Left over from the old pipeline: the engine cannot load a `.qpk`, quantization quality was never measured, and the n-gram table is mis-packed. |
@@ -21,7 +23,7 @@ Checked means there is a test or a measurement behind it.
 
 ## Branches
 
-`main` has run its tests, with one exception: the `q4z pull` rewrite was only compiled. `untested` adds a web UI at `/`, ASCII-only input, the tokenizer pre-split and schema-typed tool calls; all of it compiles and none of it has been run. To check it: `git checkout untested && zig build test`.
+`main` has run its tests, except the `q4z pull` rewrite, which was only compiled. The old `untested` branch is merged. PR #6 (`gui-pr`) adds a desktop GUI and stops generation when a client disconnects.
 
 ## Install
 
