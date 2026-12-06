@@ -40,6 +40,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var gpu_spec: gpu_opt.Spec = .{};
     var experts: ?[]const u8 = null;
     var ascii_output = false;
+    var spec_n: usize = 0;
     var i: usize = 0;
     while (i < args.len) {
         if (std.mem.eql(u8, args[i], "--ascii-output")) {
@@ -58,11 +59,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             continue;
         }
         if (i + 1 >= args.len) return 1;
-        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else return 1;
+        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else return 1;
         i += 2;
     }
     const model_dir = dir orelse {
-        try out.print("usage: q4z gen --model <dir with config.json + *.safetensors> (--prompt RAW | --user MESSAGE) [--max-tokens N] [--ascii-only | --no-ascii-only] [--threads N] [--ascii-output] [--gpu auto|off|N] [--experts FILE|none]\n", .{});
+        try out.print("usage: q4z gen --model <dir with config.json + *.safetensors> (--prompt RAW | --user MESSAGE) [--max-tokens N] [--ascii-only | --no-ascii-only] [--threads N] [--ascii-output] [--gpu auto|off|N] [--experts FILE|none] [--spec N]\n", .{});
         try out.flush();
         return 1;
     };
@@ -77,16 +78,18 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     };
     defer model.deinit();
     if (load.expertsPath(io, arena, experts)) |path| load.experts(io, &ckpt, &model, path, out) catch return 4;
-    var st = try qwen4.State.init(gpa, &model);
-    defer st.deinit();
     const pool = try qwen4.Pool.create(gpa, io, threads);
     defer pool.destroy();
-    st.pool = pool;
-    st.prefetch = true;
+    var session = try qwen4.Session.init(gpa, &model, pool);
+    defer session.deinit();
+    session.max_context = 1 << 20;
+    const st = &session.st;
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return 4;
     defer if (gpu) |g| g.deinit();
     st.gpu = gpu;
     model.preload(gpu);
+    var lookup: qwen4.spec.Lookup = .{};
+    if (spec_n > 0) session.speculative = .{ .drafter = lookup.drafter(), .max_draft = spec_n };
 
     const tok_json = try readFirst(io, arena, model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" });
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
@@ -113,32 +116,50 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (prompt.len <= 400) try out.writeAll(prompt);
     try out.flush();
 
-    var t = std.Io.Timestamp.now(io, .awake);
-    var logits = (try model.prefill(&st, ids, true, output)).?;
-    const prefill_s = seconds(io, t);
-    const gpu_prefill: u64 = if (st.gpu) |g| g.busy_ns else 0;
-    const exp_prefill = st.expert_ns;
+    session.output = output;
+    // the session prefills, then decodes (speculatively with --spec); the first token
+    // arriving marks the end of prefill
+    const Printer = struct {
+        io: std.Io,
+        out: *std.Io.Writer,
+        tok: *bpe.Tokenizer,
+        arena: std.mem.Allocator,
+        st: *const qwen4.State,
+        text: std.ArrayList(u8) = .empty,
+        start: std.Io.Timestamp,
+        first: ?std.Io.Timestamp = null,
+        gpu_prefill: u64 = 0,
+        exp_prefill: u64 = 0,
+        fn onToken(self: *@This(), id: u32) !void {
+            if (self.first == null) {
+                self.first = std.Io.Timestamp.now(self.io, .awake);
+                self.gpu_prefill = if (self.st.gpu) |g| g.busy_ns else 0;
+                self.exp_prefill = self.st.expert_ns;
+            }
+            self.text.clearRetainingCapacity();
+            try self.tok.appendDecodedToken(self.arena, &self.text, id);
+            try self.out.writeAll(self.text.items);
+            try self.out.flush();
+        }
+    };
+    var pr: Printer = .{ .io = io, .out = out, .tok = &tok, .arena = arena, .st = st, .start = std.Io.Timestamp.now(io, .awake) };
+    const produced = try session.generateStream(arena, ids, max_tokens, im_end, .{}, &pr, Printer.onToken);
+    const end = std.Io.Timestamp.now(io, .awake);
+    const first = pr.first orelse end;
+    const prefill_s = @as(f64, @floatFromInt(pr.start.durationTo(first).nanoseconds)) / 1e9;
+    const gen_s = @as(f64, @floatFromInt(first.durationTo(end).nanoseconds)) / 1e9;
+    const gpu_prefill = pr.gpu_prefill;
+    const exp_prefill = pr.exp_prefill;
     const s9 = 1e9;
-    try out.print("prefill breakdown: MoE {d:.1}s (routed experts {d:.1}s), hyper-connections {d:.1}s, attention {d:.1}s, GDN {d:.1}s, PLE {d:.1}s\n", .{
-        @as(f64, @floatFromInt(st.prof.moe)) / s9,   @as(f64, @floatFromInt(st.expert_ns)) / s9,
+    try out.print("\nprefill breakdown: MoE {d:.1}s (routed experts {d:.1}s), hyper-connections {d:.1}s, attention {d:.1}s, GDN {d:.1}s, PLE {d:.1}s\n", .{
+        @as(f64, @floatFromInt(st.prof.moe)) / s9,   @as(f64, @floatFromInt(exp_prefill)) / s9,
         @as(f64, @floatFromInt(st.prof.hyper)) / s9, @as(f64, @floatFromInt(st.prof.attn)) / s9,
         @as(f64, @floatFromInt(st.prof.gdn)) / s9,   @as(f64, @floatFromInt(st.prof.ple)) / s9,
     });
-
-    t = std.Io.Timestamp.now(io, .awake);
-    var produced: usize = 0;
-    var text: std.ArrayList(u8) = .empty;
-    while (produced < max_tokens) : (produced += 1) {
-        const index = sampler.argmax(logits);
-        const next = if (output) |o| o.ids[index] else index;
-        if (next == model.cfg.eos_token_id or (im_end != null and next == im_end.?)) break;
-        text.clearRetainingCapacity();
-        try tok.appendDecodedToken(arena, &text, next);
-        try out.writeAll(text.items);
-        try out.flush();
-        logits = (try model.stepWithOutput(&st, next, true, output)).?;
+    if (session.speculative != null) {
+        const ss = session.spec_stats;
+        try out.print("speculative: {d} rounds, {d} drafted, {d} accepted, {d:.2} tokens a round\n", .{ ss.rounds, ss.drafted, ss.accepted, ss.tokensPerRound() });
     }
-    const gen_s = seconds(io, t);
     try out.print("\n\nprefill {d} tok in {d:.1}s ({d:.2} tok/s), generated {d} tok in {d:.1}s ({d:.2} tok/s)\n", .{
         ids.len,  prefill_s, @as(f64, @floatFromInt(ids.len)) / prefill_s,
         produced, gen_s,     @as(f64, @floatFromInt(produced)) / @max(gen_s, 1e-9),

@@ -348,6 +348,7 @@ test {
     _ = @import("xfile_test.zig");
     _ = @import("kld.zig");
     _ = @import("matmat.zig");
+    _ = @import("spec.zig");
     _ = @import("prefill_test.zig");
     _ = @import("math.zig");
     _ = @import("pool.zig");

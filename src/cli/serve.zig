@@ -47,6 +47,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const saved = wizard.loadDeviceConfig(io, home);
     var ascii_only = saved.ascii_only;
     var experts: ?[]const u8 = null;
+    var spec_n: usize = 0;
     var gpu_spec: gpu_opt.Spec = if (saved.cpu_only) .{ .mode = .off } else .{ .ordinal = saved.gpu_ordinal };
     var ascii_output = false;
     var i: usize = 0;
@@ -67,10 +68,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (i + 1 >= args.len) return usage;
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else return usage;
+        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else return usage;
     }
     const model_dir = dir orelse {
-        try err.print("usage: q4z serve --model <dir with config.json, *.safetensors, tokenizer.json> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--gpu auto|off|N] [--experts FILE|none]\n", .{});
+        try err.print("usage: q4z serve --model <dir with config.json, *.safetensors, tokenizer.json> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--gpu auto|off|N] [--experts FILE|none] [--spec N]\n", .{});
         try err.flush();
         return usage;
     };
@@ -103,6 +104,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const pool = try qwen4.Pool.create(gpa, io, threads);
     defer pool.destroy();
     var session = try qwen4.Session.init(gpa, &model, pool);
+    // --spec N: draft up to N tokens a step by prompt lookup, verified in one batched pass
+    var lookup: qwen4.spec.Lookup = .{};
+    if (spec_n > 0) session.speculative = .{ .drafter = lookup.drafter(), .max_draft = spec_n };
     defer session.deinit();
     session.max_context = ctx;
     session.st.gpu = gpu;

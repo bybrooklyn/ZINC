@@ -504,3 +504,31 @@ test "point-mass verification samples the filtered distribution of a tiny model 
         try testing.expect(@max(want, got) - @min(want, got) <= trials / 50);
     }
 }
+
+test "the prompt-lookup drafter leaves greedy output unchanged" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+
+    // every token id once (7 is coprime with the 320-token vocabulary), so each step's
+    // last token has an earlier occurrence and the drafter always proposes something
+    var prompt: [320]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 7) % 320);
+    try testing.expectEqual(@as(usize, 320), model.cfg.vocab_size);
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    const expected = try plain.generate(gpa, &prompt, 24, null, .{});
+    defer gpa.free(expected);
+
+    var lookup: spec.Lookup = .{ .min_ngram = 1 };
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    s.speculative = .{ .drafter = lookup.drafter() };
+    const got = try s.generate(gpa, &prompt, 24, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u32, expected, got);
+    try testing.expect(s.spec_stats.drafted > 0);
+}
