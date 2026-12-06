@@ -26,7 +26,11 @@ pub fn setup(gpa: std.mem.Allocator, model: *const qwen4.Model, spec: Spec, out:
     errdefer gpu.deinit();
     try out.print("q4z: copying weights to GPU {d}...\n", .{spec.ordinal});
     try out.flush();
-    const s = try qwen4.offload.upload(gpu, model, .{ .release_host = true });
+    const s = qwen4.offload.upload(gpu, model, .{ .release_host = true }) catch |e| {
+        try out.print("q4z: copying weights to the GPU failed ({s}); use --gpu off to run on the CPU\n", .{@errorName(e)});
+        try out.flush();
+        return e;
+    };
     const gib = 1024.0 * 1024.0 * 1024.0;
     const info = hal.Backend.info();
     const name = if (info) |*d| d.nameSlice() else "?";
