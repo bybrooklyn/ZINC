@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build llama.cpp's chat UI at a pinned commit into OUT (default: ui in the data directory).
+# Build the chat UI (ui/, our fork of llama.cpp's) into OUT (default: ui in the data directory).
 # `zig build -Dui=on` and `just ui` use build/ui, which zig embeds into zn.
 set -euo pipefail
 
-commit=9b2d8001a3c9a1451e5de7cc480833801b8f4b82
-source_url=https://github.com/ggml-org/llama.cpp.git
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+ui="$repo/ui"
 destination=${1:-}
 if [[ -z "$destination" ]]; then
     # same choice as config.dataDirName: creating ~/.zinc would hide an existing ~/.q4z
@@ -13,8 +13,14 @@ if [[ -z "$destination" ]]; then
     destination="$data_dir/ui"
 fi
 
-if [[ -f "$destination/.commit" && "$(cat "$destination/.commit")" == "$commit" && -f "$destination/index.html" ]]; then
-    printf 'llama.cpp chat UI up to date in %s\n' "$destination"
+# up to date: the sources (tracked or new, not ignored) hash as at the last build
+sources() {
+    git -C "$repo" ls-files -z --cached --others --exclude-standard -- ui 2>/dev/null |
+        (cd "$repo" && xargs -0 sha1sum 2>/dev/null) | sha1sum | cut -d' ' -f1
+}
+stamp=$(sources)
+if [[ -f "$destination/.stamp" && "$(cat "$destination/.stamp")" == "$stamp" && -f "$destination/index.html" ]]; then
+    printf 'chat UI up to date in %s\n' "$destination"
     exit 0
 fi
 if ! command -v node >/dev/null || ! command -v npm >/dev/null; then
@@ -26,20 +32,15 @@ if (( $(node -p 'process.versions.node.split(".")[0]') < 24 )); then
     exit 1
 fi
 
-work=$(mktemp -d)
 staging=
-trap 'rm -rf -- "$work"; if [[ -n "$staging" ]]; then rm -rf -- "$staging"; fi' EXIT
+trap 'if [[ -n "$staging" ]]; then rm -rf -- "$staging"; fi' EXIT
 
-git init --quiet "$work/repo"
-git -C "$work/repo" remote add origin "$source_url"
-git -C "$work/repo" sparse-checkout set --no-cone '/ui/'
-git -C "$work/repo" fetch --depth=1 --filter=blob:none origin "$commit"
-git -C "$work/repo" checkout --quiet --detach "$commit"
-[[ "$(git -C "$work/repo" rev-parse HEAD)" == "$commit" ]] || { echo "get-ui: checkout is not $commit" >&2; exit 1; }
-
-ui="$work/repo/ui"
-for package in lib/ui lib/voice lib/harness lib/huggingface apps/chat; do
-    (cd "$ui/$package" && npm ci)
+for package in lib/ui lib/voice lib/harness lib/huggingface lib/demo apps/chat; do
+    # npm ci again only when the lock file changed
+    if [[ ! -f "$ui/$package/node_modules/.package-lock.json" || \
+        "$ui/$package/package-lock.json" -nt "$ui/$package/node_modules/.package-lock.json" ]]; then
+        (cd "$ui/$package" && npm ci --no-audit --no-fund)
+    fi
 done
 (cd "$ui/apps/chat" && VITE_PUBLIC_AGENTIC=false npm run build)
 
@@ -48,8 +49,8 @@ mkdir -p "$parent"
 staging=$(mktemp -d "$parent/.ui.XXXXXXXX")
 cp -R "$ui/apps/chat/dist/." "$staging/"
 mkdir -p "$staging/licenses"
-git -C "$work/repo" show "$commit:LICENSE" > "$staging/licenses/llama-ui.txt"
-printf '%s' "$commit" > "$staging/.commit"
+cp "$ui/LICENSE" "$staging/licenses/llama-ui.txt"
+printf '%s' "$stamp" > "$staging/.stamp"
 
 # Keep the old copy if the final move fails. A running server holds the old
 # directory open, so restart zn serve after an update.
@@ -66,4 +67,4 @@ else
     mv -- "$staging" "$destination"
 fi
 staging=
-printf 'Installed llama.cpp chat UI in %s\n' "$destination"
+printf 'Installed the chat UI in %s\n' "$destination"

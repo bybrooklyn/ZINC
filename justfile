@@ -26,7 +26,7 @@ setup:
     if have "$nvcc" || have nvcc; then echo "nvcc  found (just ptx)"; else echo "nvcc  none (optional: the PTX is committed)"; fi
     if have node && have npm; then echo "node  $(node --version) (needs v24+ for the chat UI)"; else echo "node  none (optional: zn serves its built-in page)"; fi
 
-# build the chat UI bundle into build/ui (pinned llama.cpp commit; needs node 24 + npm)
+# build the chat UI in ui/ (our llama.cpp fork) into build/ui (needs node 24 + npm)
 ui:
     scripts/get-ui.sh build/ui
 
