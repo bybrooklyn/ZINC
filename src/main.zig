@@ -58,6 +58,18 @@ pub fn main(init: std.process.Init) !u8 {
         return @backingInt(try qwen4.preflight.run(io, stdout, bench, json));
     }
 
+    if (std.mem.eql(u8, cmd, "pull") and args.len > 2 and std.mem.eql(u8, args[2], "--mtp")) {
+        // the base model's MTP head only (q4z mtp-accept --mtp)
+        const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+        const dest = if (args.len > 3) args[3] else try std.fmt.allocPrint(arena, "{s}/.q4z/models/mtp.safetensors", .{home});
+        qwen4.pull_mtp.pull(io, arena, dest, stdout) catch |e| {
+            try stderr.print("q4z pull --mtp: {s}\n", .{@errorName(e)});
+            try stderr.flush();
+            return 1;
+        };
+        try stdout.flush();
+        return 0;
+    }
     if (std.mem.eql(u8, cmd, "pull")) {
         const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
         var repo: []const u8 = qwen4.pull.default_repo;

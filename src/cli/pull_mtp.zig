@@ -1,0 +1,137 @@
+//! `q4z pull --mtp`: only the MTP head's tensors from the base model (1.7 GB of the 9.8 GB of
+//! the shards that hold them), by HTTP range requests, into one safetensors file for
+//! `q4z mtp-accept --mtp`.
+const std = @import("std");
+
+const base_repo = "Qwen/Qwen4-35B-A3B";
+
+/// A file name that is safe inside a shell command: letters, digits, '.', '_' and '-' only.
+fn shellSafe(name: []const u8) bool {
+    if (name.len == 0 or name.len > 255 or std.mem.indexOf(u8, name, "..") != null) return false;
+    for (name) |c| if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-')) return false;
+    return true;
+}
+
+/// One tensor to copy: where it is in its shard and where it goes in the new file.
+pub const Piece = struct { name: []const u8, shard: []const u8, from: u64, len: u64, to: u64 };
+
+/// From shard headers (shard name -> header JSON and its data start), the tensors whose name
+/// starts with "mtp.", laid out back to back; returns the new header (padded to 8 bytes).
+pub fn plan(a: std.mem.Allocator, shards: []const []const u8, headers: []const []const u8, starts: []const u64, pieces: *std.ArrayList(Piece)) ![]u8 {
+    var hdr: std.ArrayList(u8) = .empty;
+    try hdr.append(a, '{');
+    var at: u64 = 0;
+    for (shards, headers, starts) |shard, hj, start| {
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, a, hj, .{});
+        var it = v.object.iterator();
+        while (it.next()) |kv| {
+            const name = kv.key_ptr.*;
+            if (!std.mem.startsWith(u8, name, "mtp.")) continue;
+            const t = kv.value_ptr.object;
+            const offs = t.get("data_offsets").?.array.items;
+            const o0: u64 = @intCast(offs[0].integer);
+            const o1: u64 = @intCast(offs[1].integer);
+            if (pieces.items.len > 0) try hdr.append(a, ',');
+            try hdr.print(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ name, t.get("dtype").?.string });
+            for (t.get("shape").?.array.items, 0..) |d, i| try hdr.print(a, "{s}{d}", .{ if (i > 0) "," else "", d.integer });
+            try hdr.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ at, at + o1 - o0 });
+            try pieces.append(a, .{ .name = name, .shard = shard, .from = start + o0, .len = o1 - o0, .to = at });
+            at += o1 - o0;
+        }
+    }
+    try hdr.append(a, '}');
+    while (hdr.items.len % 8 != 0) try hdr.append(a, ' ');
+    return hdr.toOwnedSlice(a);
+}
+
+extern "c" fn system(cmd: [*:0]const u8) c_int;
+
+/// curl one file of the base repo (or bytes `range` of it) into `dest`. Names are checked
+/// first: they go into a shell command.
+fn curl(a: std.mem.Allocator, file: []const u8, range: ?[2]u64, dest: []const u8) !void {
+    if (!shellSafe(file) or std.mem.indexOfScalar(u8, dest, '\'') != null) return error.UnsafeName;
+    const r = if (range) |g| try std.fmt.allocPrint(a, "-r {d}-{d}", .{ g[0], g[0] + g[1] - 1 }) else "";
+    const cmd = try std.fmt.allocPrintSentinel(a, "curl -fsL {s} 'https://huggingface.co/{s}/resolve/main/{s}' -o '{s}'", .{ r, base_repo, file, dest }, 0);
+    if (system(cmd.ptr) != 0) return error.DownloadFailed;
+}
+
+pub fn pull(io: std.Io, a: std.mem.Allocator, dest: []const u8, out: *std.Io.Writer) !void {
+    const cwd = std.Io.Dir.cwd();
+    const tmp = try std.fmt.allocPrint(a, "{s}.part", .{dest});
+    try curl(a, "model.safetensors.index.json", null, tmp);
+    const index = try cwd.readFileAlloc(io, tmp, a, .limited(64 << 20));
+    const iv = try std.json.parseFromSliceLeaky(std.json.Value, a, index, .{});
+    var shard_set: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var wm = iv.object.get("weight_map").?.object.iterator();
+    while (wm.next()) |kv| if (std.mem.startsWith(u8, kv.key_ptr.*, "mtp.")) try shard_set.put(a, kv.value_ptr.string, {});
+    if (shard_set.count() == 0) return error.NoMtpTensors;
+    const shards = shard_set.keys();
+    const headers = try a.alloc([]const u8, shards.len);
+    const starts = try a.alloc(u64, shards.len);
+    for (shards, headers, starts) |sh, *h, *st| {
+        try curl(a, sh, .{ 0, 8 }, tmp);
+        const n8 = try cwd.readFileAlloc(io, tmp, a, .limited(8));
+        const n = std.mem.readInt(u64, n8[0..8], .little);
+        try curl(a, sh, .{ 8, n }, tmp);
+        h.* = try cwd.readFileAlloc(io, tmp, a, .limited(@intCast(n)));
+        st.* = 8 + n;
+    }
+    var pieces: std.ArrayList(Piece) = .empty;
+    const hdr = try plan(a, shards, headers, starts, &pieces);
+    var total: u64 = 0;
+    for (pieces.items) |p| total += p.len;
+    try out.print("q4z pull --mtp: {d} tensors, {d:.2} GB from {d} shards of {s}\n", .{ pieces.items.len, @as(f64, @floatFromInt(total)) / 1e9, shards.len, base_repo });
+    try out.flush();
+    // header, then each tensor fetched to the side and copied into place
+    const f = try cwd.createFile(io, dest, .{ .truncate = true });
+    defer f.close(io);
+    var len8: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len8, hdr.len, .little);
+    try f.writePositionalAll(io, &len8, 0);
+    try f.writePositionalAll(io, hdr, 8);
+    const data0 = 8 + hdr.len;
+    const buf = try a.alloc(u8, 16 << 20);
+    for (pieces.items, 1..) |p, i| {
+        try out.print("  [{d}/{d}] {s} ({d:.1} MB)\n", .{ i, pieces.items.len, p.name, @as(f64, @floatFromInt(p.len)) / 1e6 });
+        try out.flush();
+        try curl(a, p.shard, .{ p.from, p.len }, tmp);
+        const src = try cwd.openFile(io, tmp, .{});
+        defer src.close(io);
+        var done: u64 = 0;
+        while (done < p.len) {
+            const n = try src.readPositionalAll(io, buf[0..@intCast(@min(buf.len, p.len - done))], done);
+            if (n == 0) return error.ShortDownload;
+            try f.writePositionalAll(io, buf[0..n], data0 + p.to + done);
+            done += n;
+        }
+    }
+    cwd.deleteFile(io, tmp) catch {};
+    try out.print("q4z pull --mtp: wrote {s}\n", .{dest});
+}
+
+test "shell-safe names" {
+    try std.testing.expect(shellSafe("model-00031-of-00033.safetensors"));
+    try std.testing.expect(!shellSafe("a'; rm -rf ~ '"));
+    try std.testing.expect(!shellSafe("../x"));
+}
+
+test "the MTP plan keeps only mtp tensors, back to back, with a padded header" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h1 = "{\"model.x\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,4]},\"mtp.a\":{\"dtype\":\"BF16\",\"shape\":[2,3],\"data_offsets\":[4,16]}}";
+    const h2 = "{\"__metadata__\":{\"format\":\"pt\"},\"mtp.b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,12]}}";
+    var pieces: std.ArrayList(Piece) = .empty;
+    const hdr = try plan(a, &.{ "s1", "s2" }, &.{ h1, h2 }, &.{ 100, 200 }, &pieces);
+    try std.testing.expect(hdr.len % 8 == 0);
+    try std.testing.expectEqual(@as(usize, 2), pieces.items.len);
+    const p0 = pieces.items[0];
+    try std.testing.expectEqualStrings("mtp.a", p0.name);
+    try std.testing.expectEqualStrings("s1", p0.shard);
+    try std.testing.expectEqual([3]u64{ 104, 12, 0 }, [3]u64{ p0.from, p0.len, p0.to });
+    try std.testing.expectEqualStrings("mtp.b", pieces.items[1].name);
+    try std.testing.expectEqual(@as(u64, 208), pieces.items[1].from);
+    try std.testing.expectEqual(@as(u64, 12), pieces.items[1].to);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, std.mem.trimEnd(u8, hdr, " "), .{});
+    try std.testing.expectEqual(@as(i64, 12), v.object.get("mtp.b").?.object.get("data_offsets").?.array.items[0].integer);
+}

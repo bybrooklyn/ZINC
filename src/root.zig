@@ -30,6 +30,7 @@ pub const responses = @import("server/responses.zig");
 pub const stops = @import("server/stops.zig");
 pub const launch = @import("cli/launch.zig");
 pub const pull = @import("cli/pull.zig");
+pub const pull_mtp = @import("cli/pull_mtp.zig");
 pub const wizard = @import("cli/wizard.zig");
 pub const gen = @import("cli/gen.zig");
 pub const serve_cmd = @import("cli/serve.zig");
