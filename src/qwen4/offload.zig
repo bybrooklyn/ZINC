@@ -37,7 +37,8 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
 
     var s: Summary = .{ .q8 = opts.q8 };
     for (list.items) |m| {
-        const q8 = opts.q8 and Gpu.q8Ok(m);
+        // the router decides which experts run (docs/01 D7): it stays exact
+        const q8 = opts.q8 and Gpu.q8Ok(m) and !exact(model, m);
         const size = if (q8) m.rows * Gpu.q8RowBytes(m.cols) else m.data.len;
         if (s.skipped_bytes > 0 or gpu.freeVram() < size + opts.reserve) {
             s.skipped_bytes += size;
@@ -70,4 +71,12 @@ fn collect(a: std.mem.Allocator, list: *std.ArrayList(Mat), model: *const Model,
 fn hyper(a: std.mem.Allocator, list: *std.ArrayList(Mat), h: *const Hyper) !void {
     try list.appendSlice(a, &.{ h.down, h.up });
     if (h.inject) |m| try list.append(a, m);
+}
+
+/// Matrices kept bf16 even when the rest goes int8: routers and the shared-expert gate scalar.
+fn exact(model: *const Model, m: Mat) bool {
+    for (model.layers) |*l| {
+        if (m.data.ptr == l.moe.router.data.ptr or m.data.ptr == l.moe.sh_scale.data.ptr) return true;
+    }
+    return false;
 }

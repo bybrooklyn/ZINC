@@ -66,14 +66,11 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
     }
 
     const q = !st.bf16_experts and m.q_gate_up != null;
-    if (st.prefetch and (m.bp == null or st.bf16_experts)) for (sel) |e| {
-        if (q) {
-            m.q_gate_up.?.rowsView(e * 2 * I, 2 * I).willNeed();
-            m.q_down.?.rowsView(e * H, H).willNeed();
-        } else {
-            m.gate_up.rowsView(e * 2 * I, 2 * I).willNeed();
-            m.down.rowsView(e * H, H).willNeed();
-        }
+    // only the bf16 experts stream from disk; quantized ones are meant to stay in RAM, and the
+    // 16 madvise calls a layer cost real time
+    if (st.prefetch and !q and (m.bp == null or st.bf16_experts)) for (sel) |e| {
+        m.gate_up.rowsView(e * 2 * I, 2 * I).willNeed();
+        m.down.rowsView(e * H, H).willNeed();
     };
 
     @memset(out, 0.0);

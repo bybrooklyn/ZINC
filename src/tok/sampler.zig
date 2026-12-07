@@ -49,26 +49,45 @@ fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, 
     // min_p filter before sorting (fast O(V) pass)
     const min_logit = if (params.min_p > 0.0) max_v + @log(params.min_p) / inv_t else -std.math.inf(f32);
     var sum: f32 = 0.0;
-    for (logits, 0..) |v, i| {
-        // Masked tokens do not count toward top_k, even with min_p off.
-        if (v != -std.math.inf(f32) and v >= min_logit) {
+    const k = params.top_k;
+    if (k > 0 and k <= 1024) {
+        // keep only the k best while scanning (descending): no sort of the whole vocabulary,
+        // which cost several ms a token at 248K entries
+        try cands.ensureTotalCapacity(alloc, k);
+        for (logits, 0..) |v, i| {
+            if (v == -std.math.inf(f32) or v < min_logit) continue;
             const p = @exp((v - max_v) * inv_t);
-            sum += p;
-            try cands.append(alloc, .{ .id = @intCast(i), .p = p });
+            const n = cands.items.len;
+            if (n == k and p <= cands.items[n - 1].p) continue;
+            if (n < k) cands.appendAssumeCapacity(undefined);
+            var j = cands.items.len - 1;
+            while (j > 0 and cands.items[j - 1].p < p) : (j -= 1) cands.items[j] = cands.items[j - 1];
+            cands.items[j] = .{ .id = @intCast(i), .p = p };
         }
-    }
-    if (cands.items.len == 0) return 0;
-
-    std.mem.sort(Candidate, cands.items, {}, struct {
-        fn gt(_: void, a: Candidate, b: Candidate) bool {
-            return a.p > b.p;
-        }
-    }.gt);
-
-    if (params.top_k > 0 and cands.items.len > params.top_k) {
-        cands.shrinkRetainingCapacity(params.top_k);
-        sum = 0.0;
+        if (cands.items.len == 0) return 0;
         for (cands.items) |c| sum += c.p;
+    } else {
+        for (logits, 0..) |v, i| {
+            // Masked tokens do not count toward top_k, even with min_p off.
+            if (v != -std.math.inf(f32) and v >= min_logit) {
+                const p = @exp((v - max_v) * inv_t);
+                sum += p;
+                try cands.append(alloc, .{ .id = @intCast(i), .p = p });
+            }
+        }
+        if (cands.items.len == 0) return 0;
+
+        std.mem.sort(Candidate, cands.items, {}, struct {
+            fn gt(_: void, a: Candidate, b: Candidate) bool {
+                return a.p > b.p;
+            }
+        }.gt);
+
+        if (k > 0 and cands.items.len > k) {
+            cands.shrinkRetainingCapacity(k);
+            sum = 0.0;
+            for (cands.items) |c| sum += c.p;
+        }
     }
     const thresh = params.top_p * sum;
     var cum: f32 = 0.0;
@@ -150,4 +169,44 @@ test "compact sampling matches full masked sampling with the same seed" {
             try std.testing.expectEqual(expected, ids[index]);
         }
     }
+}
+
+test "top-k selection without a full sort keeps the same candidates and weights" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(9);
+    const logits = try a.alloc(f32, 5000);
+    defer a.free(logits);
+    for (logits) |*v| v.* = prng.random().floatNorm(f32) * 3;
+    for ([_]u32{ 1, 20, 300 }) |k| {
+        var fast: std.ArrayList(Candidate) = .empty;
+        defer fast.deinit(a);
+        const pa = SampleParams{ .temperature = 0.8, .top_p = 0.9, .top_k = k };
+        const sa = try weights(a, logits, pa, &fast);
+        var slow_k: std.ArrayList(Candidate) = .empty;
+        defer slow_k.deinit(a);
+        const sc = try weightsSorted(a, logits, pa, &slow_k);
+        try std.testing.expectEqual(slow_k.items.len, fast.items.len);
+        for (slow_k.items, fast.items) |x, y| try std.testing.expectEqual(x.id, y.id);
+        try std.testing.expectApproxEqRel(sc, sa, 1e-5);
+    }
+}
+
+/// The original full-sort selection, for the test above.
+fn weightsSorted(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, cands: *std.ArrayList(Candidate)) !f32 {
+    const k = params.top_k;
+    // top_k above 1024 takes the sorting branch; then cut to k and apply top_p by hand
+    _ = try weights(alloc, logits, .{ .temperature = params.temperature, .top_p = 1.0, .min_p = params.min_p, .top_k = 4096 }, cands);
+    if (cands.items.len > k) cands.shrinkRetainingCapacity(k);
+    var sum: f32 = 0;
+    for (cands.items) |c| sum += c.p;
+    const thresh = params.top_p * sum;
+    var cum: f32 = 0;
+    var keep: usize = 0;
+    for (cands.items, 0..) |c, i| {
+        cum += c.p;
+        keep = i + 1;
+        if (cum >= thresh) break;
+    }
+    cands.shrinkRetainingCapacity(keep);
+    return cum;
 }
