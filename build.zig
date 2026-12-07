@@ -195,7 +195,10 @@ fn addUi(b: *std.Build, lib: *std.Build.Module) *std.Build.Step {
     });
     lib.addImport("ui_test_bundle", b.createModule(.{ .root_source_file = packUi(b, pack, b.path("src/testdata/ui"), null) }));
 
+    // probed from the cwd (zig build runs at the repo root); removing the bundle reconfigures,
+    // and without one every build reconfigures until it appears
     const built = if (std.Io.Dir.cwd().access(b.graph.io, "build/ui/index.html", .{})) |_| true else |_| false;
+    if (built) b.dependOnFileMetadata(b.path("build/ui/index.html")) else b.graph.poisonCache();
     const bundle = switch (mode) {
         .off => null,
         .auto => if (built) packUi(b, pack, b.path("build/ui"), null) else null,

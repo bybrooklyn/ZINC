@@ -51,11 +51,11 @@ check:
 
 # format the sources
 fmt:
-    zig fmt src build.zig gui/src
+    zig fmt src build.zig tools/uipack.zig gui/src
 
 # fail if anything is not formatted
 fmt-check:
-    zig fmt --check src build.zig gui/src
+    zig fmt --check src build.zig tools/uipack.zig gui/src
 
 # rebuild src/gpu/matvec.ptx from matvec.cu
 ptx:
