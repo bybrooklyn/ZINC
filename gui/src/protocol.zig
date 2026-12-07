@@ -118,6 +118,7 @@ pub const Message = struct {
 pub fn chatRequest(allocator: Allocator, messages: []const Message, generation: Generation) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, .{
         .stream = true,
+        .stream_options = .{ .include_usage = true },
         .messages = messages,
         .max_tokens = generation.max_tokens,
         .temperature = generation.temperature,
@@ -135,10 +136,11 @@ test "chat history serializes ordered roles and escaped content with generation 
     };
     const body = try chatRequest(allocator, messages, .{ .max_tokens = 128, .temperature = 1.25, .top_p = 0.8 });
     defer allocator.free(body);
-    const Request = struct { stream: bool, messages: []Message, max_tokens: u16, temperature: f32, top_p: f32, reasoning_effort: []const u8 };
+    const Request = struct { stream: bool, stream_options: struct { include_usage: bool }, messages: []Message, max_tokens: u16, temperature: f32, top_p: f32, reasoning_effort: []const u8 };
     const parsed = try std.json.parseFromSlice(Request, allocator, body, .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.stream);
+    try std.testing.expect(parsed.value.stream_options.include_usage);
     try std.testing.expectEqualDeep(messages, @as([]const Message, parsed.value.messages));
     try std.testing.expectEqual(128, parsed.value.max_tokens);
     try std.testing.expectEqual(@as(f32, 1.25), parsed.value.temperature);
@@ -167,6 +169,31 @@ test "chat request sends the selected reasoning effort or off" {
     }
 }
 
+pub const Usage = struct {
+    completion_tokens: u128 = 0,
+    decode_time_ns: u128 = 0,
+
+    fn parse(usage: std.json.Value, time: std.json.Value) ?Usage {
+        if (usage != .object or time != .integer or time.integer < 0) return null;
+        const tokens = usage.object.get("completion_tokens") orelse return null;
+        if (tokens != .integer or tokens.integer < 0) return null;
+        return .{ .completion_tokens = @intCast(tokens.integer), .decode_time_ns = @intCast(time.integer) };
+    }
+
+    pub fn tokensPerSecond(self: Usage) ?f64 {
+        if (self.decode_time_ns == 0 or self.completion_tokens == 0) return null;
+        return @as(f64, @floatFromInt(self.completion_tokens)) * std.time.ns_per_s /
+            @as(f64, @floatFromInt(self.decode_time_ns));
+    }
+
+    pub fn add(self: *Usage, usage: ?Usage) void {
+        if (usage) |value| {
+            self.completion_tokens += value.completion_tokens;
+            self.decode_time_ns += value.decode_time_ns;
+        }
+    }
+};
+
 pub const Sse = struct {
     const max_event_bytes = 64 * 1024;
     const Delta = struct {
@@ -175,12 +202,15 @@ pub const Sse = struct {
     };
     const Chunk = struct {
         choices: []const struct { delta: Delta },
+        usage: std.json.Value = .null,
+        decode_time_ns: std.json.Value = .null,
     };
 
     line: std.ArrayList(u8) = .empty,
     data: std.ArrayList(u8) = .empty,
     has_data: bool = false,
     done: bool = false,
+    usage: ?Usage = null,
 
     pub fn deinit(self: *Sse, allocator: Allocator) void {
         self.line.deinit(allocator);
@@ -212,6 +242,8 @@ pub const Sse = struct {
                         if (chunk.value.choices.len > 0) {
                             const delta = chunk.value.choices[0].delta;
                             try emit(context, delta.content, delta.reasoning_content);
+                        } else {
+                            self.usage = Usage.parse(chunk.value.usage, chunk.value.decode_time_ns);
                         }
                     }
                     self.data.clearRetainingCapacity();
@@ -255,8 +287,36 @@ test "stream handles split frames and keeps reasoning separate" {
         "data: [DONE]\n\n";
     for (bytes, 0..) |_, i| try stream.feed(allocator, bytes[i..][0..1], &capture, Capture.emit);
     try std.testing.expect(stream.done);
+    try std.testing.expectEqual(null, stream.usage);
     try std.testing.expectEqualStrings("Hi\n世界", capture.text.items);
     try std.testing.expectEqualStrings("Plan", capture.reasoning.items);
+}
+
+test "SSE reads exact final usage independently of text chunks" {
+    const allocator = std.testing.allocator;
+    const Sink = struct {
+        fn emit(_: void, _: ?[]const u8, _: ?[]const u8) !void {}
+    };
+    var stream: Sse = .{};
+    defer stream.deinit(allocator);
+    try stream.feed(allocator, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Plan\"}}],\"usage\":null}\n\n" ++
+        "data: {\"choices\":[],\"usage\":{\"completion_tokens\":120}}\n\n", {}, Sink.emit);
+    try std.testing.expectEqual(null, stream.usage);
+    try stream.feed(allocator, "data: {\"choices\":[],\"usage\":{\"completion_tokens\":120},\"decode_time_ns\":2000000000}\n\n" ++
+        "data: [DONE]\n\n", {}, Sink.emit);
+    try std.testing.expect(stream.done);
+    try std.testing.expectEqual(@as(?f64, 60), stream.usage.?.tokensPerSecond());
+}
+
+test "chat rate divides total tokens by total decode time" {
+    var usage: Usage = .{};
+    try std.testing.expectEqual(null, usage.tokensPerSecond());
+    usage.add(.{ .completion_tokens = 1 });
+    try std.testing.expectEqual(null, usage.tokensPerSecond());
+    usage.add(.{ .completion_tokens = 19, .decode_time_ns = 2 * std.time.ns_per_s });
+    usage.add(.{ .completion_tokens = 60, .decode_time_ns = 3 * std.time.ns_per_s });
+    usage.add(null);
+    try std.testing.expectEqual(@as(?f64, 16), usage.tokensPerSecond());
 }
 
 test "placement groups layers and sums reported bytes" {

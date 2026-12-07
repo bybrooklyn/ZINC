@@ -40,6 +40,11 @@ pub fn placement(allocator: Allocator, io: std.Io, port: u16, cancel: *const Can
     return .{ .ready = try protocol.Placement.parse(allocator, body) };
 }
 
+pub const ChatResult = struct {
+    status: u16,
+    usage: ?protocol.Usage = null,
+};
+
 /// Call from a worker. Cancellation closes this request's socket.
 pub fn chat(
     allocator: Allocator,
@@ -50,12 +55,12 @@ pub fn chat(
     generation: protocol.Generation,
     context: anytype,
     comptime emit: fn (@TypeOf(context), ?[]const u8, ?[]const u8) anyerror!void,
-) !u16 {
+) !ChatResult {
     const request = try protocol.chatRequest(allocator, messages, generation);
     defer allocator.free(request);
     var response = try Response.open(io, port, cancel, "POST", "/v1/chat/completions", request, null);
     defer response.close();
-    if (response.head.status != 200) return response.head.status;
+    if (response.head.status != 200) return .{ .status = response.head.status };
     var sse: protocol.Sse = .{};
     defer sse.deinit(allocator);
     var buffer: [8192]u8 = undefined;
@@ -64,7 +69,8 @@ pub fn chat(
         if (count == 0) return error.IncompleteStream;
         try sse.feed(allocator, buffer[0..count], context, emit);
     }
-    return response.head.status;
+    if (cancel.load(.acquire)) return error.Canceled;
+    return .{ .status = response.head.status, .usage = sse.usage };
 }
 
 const Head = struct {
