@@ -41,6 +41,8 @@ pub const Dev = struct {
     scale: Ptr,
     shy: Ptr,
     logits: Ptr,
+    proj: Ptr, // attention: [2 q_dim | kv | kv | idx], downloaded together
+    aout: Ptr, // attention core output, uploaded for the o projection
     // weights that are vectors, uploaded once
     attn_norm: []Ptr, // per layer, attn_hc then mlp_hc norm1p
     mlp_norm: []Ptr,
@@ -104,6 +106,11 @@ pub const Dev = struct {
         d.scale = try A.f(d, 1);
         d.shy = try A.f(d, H);
         d.logits = try A.f(d, c.vocab_size);
+        const q_dim = c.num_heads * c.head_dim;
+        const kv_dim = c.num_kv_heads * c.head_dim;
+        const idn = (c.idx_heads + 1) * c.idx_head_dim;
+        d.proj = try A.f(d, 2 * q_dim + 2 * kv_dim + idn);
+        d.aout = try A.f(d, q_dim);
         const L = model.layers.len;
         d.attn_norm = try gpa.alloc(Ptr, L);
         d.mlp_norm = try gpa.alloc(Ptr, L);
@@ -122,7 +129,7 @@ pub const Dev = struct {
             };
         }
         d.mixer_norm = try A.up(d, model.mixer.norm1p);
-        d.host_xl = try gpa.alloc(f32, H + c.num_experts);
+        d.host_xl = try gpa.alloc(f32, @max(H + c.num_experts, 2 * q_dim + 2 * kv_dim + idn));
         d.host_y = try gpa.alloc(f32, H);
         d.k = .{
             .rms = try gpu.func("k_group_rms"),
@@ -365,9 +372,21 @@ pub const Dev = struct {
             switch (layer.kind) {
                 .linear_attention => try d.gdnLayer(c, &layer.gdn.?, d.gdn[li].?),
                 .indexed_attention => {
-                    try gpu.get(d.host_xl[0..H], d.xl);
-                    try attn.step(c, st, &layer.attn.?, &ls.attn.?, li, d.host_xl[0..H], d.host_y);
-                    try gpu.put(d.y, d.host_y);
+                    // projections on the GPU, one download, the core on the CPU, o on the GPU
+                    const a = &layer.attn.?;
+                    const q_dim = c.num_heads * c.head_dim;
+                    const kv_dim = c.num_kv_heads * c.head_dim;
+                    const idn = (c.idx_heads + 1) * c.idx_head_dim;
+                    try gpu.mvDev(a.q, d.xl, d.proj);
+                    try gpu.mvDev(a.k, d.xl, off(d.proj, 2 * q_dim));
+                    try gpu.mvDev(a.v, d.xl, off(d.proj, 2 * q_dim + kv_dim));
+                    try gpu.mvDev(a.idx, d.xl, off(d.proj, 2 * q_dim + 2 * kv_dim));
+                    const hp = d.host_xl[0 .. 2 * q_dim + 2 * kv_dim + idn];
+                    try gpu.get(hp, d.proj);
+                    const ao = st.attn_out[0..q_dim];
+                    try attn.core(c, st, a, &ls.attn.?, li, hp[0 .. 2 * q_dim], hp[2 * q_dim ..][0..kv_dim], hp[2 * q_dim + kv_dim ..][0..kv_dim], hp[2 * q_dim + 2 * kv_dim ..][0..idn], ao);
+                    try gpu.put(d.aout, ao);
+                    try gpu.mvDev(a.o, d.aout, d.y);
                 },
             }
             try d.inject(c);
@@ -378,7 +397,7 @@ pub const Dev = struct {
             try gpu.mvDev(m.sh_gate, d.xl, d.sg);
             try gpu.mvDev(m.sh_up, d.xl, d.su);
             try gpu.mvDev(m.sh_scale, d.xl, d.scale);
-            try gpu.get(d.host_xl, d.xl);
+            try gpu.get(d.host_xl[0 .. H + E], d.xl);
             const t0 = Gpu.now();
             moe.routed(c, st, m, li, d.host_xl[0..H], d.host_xl[H..][0..E], d.host_y);
             st.step_prof.moe += Gpu.now() - t0;
