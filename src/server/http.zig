@@ -768,6 +768,9 @@ fn imageOpts(cfg: ServerConfig, hook: ?engine.Hook) engine.vision_input.Opts {
 /// Decode and resize the prompt's images: a bad one is refused here, before any encoding.
 fn planImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *const Prompt) !?engine.vision_input.Plan {
     if (prompt.images.len == 0) return null;
+    // with the scheduler, decode runs meanwhile: the image cache, pool and GPU are shared
+    if (cfg.scheduler) |s| s.pause();
+    defer if (cfg.scheduler) |s| s.unpause();
     const v = visionOf(cfg) orelse return error.NoVision;
     const pad = tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision;
     return try engine.vision_input.plan(alloc, v, prompt.ids, pad, prompt.images, imageOpts(cfg, null));
@@ -785,6 +788,8 @@ fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Token
 /// withImages after planImages; `hook` runs after each encoder layer.
 fn encodeImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt, p: *engine.vision_input.Plan, hook: ?engine.Hook) !engine.vision_input.Out {
     const pad = tok.special_to_id.get("<|image_pad|>").?;
+    if (cfg.scheduler) |s| s.pause();
+    defer if (cfg.scheduler) |s| s.unpause();
     var vis = try engine.vision_input.run(alloc, visionOf(cfg) orelse return error.NoVision, p, prompt.ids, pad, imageOpts(cfg, hook));
     errdefer vis.deinit(alloc);
     const expanded = try alloc.dupe(u32, vis.ids);

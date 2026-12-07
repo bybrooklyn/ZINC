@@ -46,6 +46,7 @@ pub const Scheduler = struct {
     seats: std.atomic.Value(usize) = .init(0),
     quit: std.atomic.Value(bool) = .init(false),
     hold: std.atomic.Value(bool) = .init(false), // tests: no ticks while set
+    work: std.atomic.Mutex = .unlocked, // held for each tick, or by `pause`
     thread: ?std.Thread = null,
     owed: i64 = 0, // decode time owed to the streams after prefill chunks (ns)
     // figures for /health
@@ -121,6 +122,16 @@ pub const Scheduler = struct {
         _ = s.seats.fetchSub(1, .acq_rel);
     }
 
+    /// Wait out the current tick and hold off the next (unpause after): the pool, the GPU
+    /// and the image cache are another thread's meanwhile (a connection's image encode).
+    pub fn pause(s: *Scheduler) void {
+        while (!s.work.tryLock()) std.Io.sleep(s.io, .fromMicroseconds(200), .awake) catch {};
+    }
+
+    pub fn unpause(s: *Scheduler) void {
+        s.work.unlock();
+    }
+
     /// Requests handed over and not yet admitted.
     pub fn waiting(s: *Scheduler) usize {
         while (!s.lock.tryLock()) std.atomic.spinLoopHint();
@@ -141,9 +152,13 @@ pub const Scheduler = struct {
     fn loop(s: *Scheduler) void {
         var idle: u6 = 0;
         while (!s.quit.load(.acquire) or s.active.items.len > 0) {
-            if (!s.hold.load(.acquire) and s.tick()) {
-                idle = 0;
-                continue;
+            if (!s.hold.load(.acquire) and s.work.tryLock()) {
+                const did = s.tick();
+                s.work.unlock();
+                if (did) {
+                    idle = 0;
+                    continue;
+                }
             }
             std.Io.sleep(s.io, .fromMicroseconds(@min(5000, @as(u64, 100) << idle)), .awake) catch {};
             idle = @min(idle + 1, 6);

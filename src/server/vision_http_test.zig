@@ -196,3 +196,54 @@ test "the default budget keeps a screenshot near 1024 image tokens; larger budge
         last = n;
     }
 }
+
+test "with the scheduler an image encode waits for its pause (pool, GPU, image cache)" {
+    const gpa = std.testing.allocator;
+    try http.ignoreSigpipe(null);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var tok = try bpe.Tokenizer.loadHuggingFaceJson(gpa, tok_json);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    const Slots = @import("slots.zig").Slots;
+    var slots = try Slots.init(gpa, &model, .{ .max_context = 4096 }, 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try @import("scheduler.zig").Scheduler.create(gpa, std.testing.io, &slots, .{});
+    defer s.destroy();
+    try s.start();
+    const vc: engine.vision.VConfig = .{ .depth = 2, .hidden = 16, .heads = 2, .inter = 24, .out = model.cfg.hidden_size, .pos_side = 4 };
+    const v = try engine.vision_rand.make(arena.allocator(), 4, vc, .f32, false);
+    var cache: engine.vision_input.Cache = .{ .a = gpa };
+    defer cache.deinit();
+    const cfg: http.ServerConfig = .{ .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 3, .vision = &v, .image_max_pixels = engine.image.min_pixels, .image_cache = &cache };
+    const b64 = try screenshot(gpa, 300, 200);
+    defer gpa.free(b64);
+    const req = try uiRequest(gpa, b64);
+    defer gpa.free(req);
+    s.pause(); // as a decode tick would hold it
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    const t = try std.Thread.spawn(.{}, http.connection, .{ gpa, cfg, fds[0] });
+    var off: usize = 0;
+    while (off < req.len) off += @intCast(std.c.write(fds[1], req[off..].ptr, req.len - off));
+    var pfd = [_]std.c.pollfd{.{ .fd = fds[1], .events = std.c.POLL.IN, .revents = 0 }};
+    const early = std.c.poll(&pfd, 1, 300); // nothing while paused, not even the headers
+    s.unpause();
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(gpa);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fds[1], &buf, buf.len);
+        if (n <= 0) break;
+        try reply.appendSlice(gpa, buf[0..@intCast(n)]);
+    }
+    t.join();
+    try std.testing.expectEqual(@as(c_int, 0), early);
+    try std.testing.expectStringStartsWith(reply.items, "HTTP/1.1 200 OK");
+    try std.testing.expect(std.mem.endsWith(u8, reply.items, "data: [DONE]\n\n"));
+}
