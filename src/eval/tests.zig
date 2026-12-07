@@ -5,4 +5,6 @@ test {
     _ = @import("math.zig");
     _ = @import("data.zig");
     _ = @import("coding.zig");
+    _ = @import("client.zig");
+    _ = @import("tools.zig");
 }
