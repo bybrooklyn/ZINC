@@ -225,6 +225,17 @@ fn isAuthorized(cfg: ServerConfig, req: []const u8) bool {
     return ok;
 }
 
+/// Whether the header block has a header called `name` (any case).
+fn hasHeader(req_hdrs: []const u8, name: []const u8) bool {
+    var lines = std.mem.splitSequence(u8, req_hdrs, "\r\n");
+    _ = lines.next(); // request line
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), name)) return true;
+    }
+    return false;
+}
+
 /// Content-Length (0 when absent). Digits only; repeats must agree; too big for usize
 /// is TooLarge.
 fn parseContentLength(req_hdrs: []const u8) error{ BadLength, TooLarge }!usize {
@@ -1549,6 +1560,11 @@ fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void
         if (hdr_end == null) {
             if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |p| {
                 hdr_end = p + 4;
+                // bodies are read by Content-Length only: a chunked one would be cut wrong
+                if (hasHeader(req_buf.items[0..p], "Transfer-Encoding")) {
+                    sendHttp(cfd, "411 Length Required", "application/json", "{\"error\":{\"message\":\"Transfer-Encoding is not supported; send Content-Length\"}}");
+                    return;
+                }
                 const cl = parseContentLength(req_buf.items[0..p]) catch |err| switch (err) {
                     error.BadLength => {
                         sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"invalid Content-Length\"}}");
@@ -1566,6 +1582,10 @@ fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void
         if (hdr_end != null and req_buf.items.len >= expected_total) break;
     }
     if (req_buf.items.len == 0) return;
+    if (hdr_end == null or req_buf.items.len < expected_total) {
+        sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"the request ended before its headers or Content-Length\"}}");
+        return;
+    }
     // generation is one at a time; everything else answers at once
     const api = chatApi(req_buf.items);
     const locked = cfg.io != null and api != null and isAuthorized(cfg, req_buf.items);
@@ -2030,6 +2050,29 @@ test "a request that drips in past the read deadline gets 408" {
     drip.join();
     try std.testing.expect(n > 0);
     try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 408");
+}
+
+test "a body cut before Content-Length gets 400, a chunked one 411" {
+    var previous: std.c.Sigaction = undefined;
+    try ignoreSigpipe(&previous);
+    defer _ = std.c.sigaction(.PIPE, &previous, null);
+    for ([_][2][]const u8{
+        .{ "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Length: 40\r\n\r\n{\"content\":\"ab", "400" },
+        .{ "GET /health HTTP/1.1\r\nHost: localhost\r\n", "400" }, // headers never end
+        .{ "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n0\r\n\r\n", "411" },
+        .{ "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "200" },
+    }) |c| {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer _ = std.c.close(fds[1]);
+        try writeAll(fds[1], c[0]);
+        _ = std.c.shutdown(fds[1], std.c.SHUT.WR); // the client sends nothing more
+        connection(std.testing.allocator, .{}, fds[0]); // closes fds[0]
+        var buf: [256]u8 = undefined;
+        const n = std.c.read(fds[1], &buf, buf.len);
+        try std.testing.expect(n > 0);
+        try std.testing.expectStringStartsWith(buf["HTTP/1.1 ".len..@intCast(n)], c[1]);
+    }
 }
 
 test "a chat request queued past queue_timeout gets 503/529 with Retry-After" {
