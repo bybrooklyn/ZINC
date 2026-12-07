@@ -246,9 +246,8 @@ pub fn format(alloc: std.mem.Allocator, raw: []const u8, thinking: bool, tools: 
     };
     var em: Emitter(Null) = .{ .alloc = alloc, .sink = null, .tools = tools, .namespaces = namespaces, .id = newId(), .model = "qwen4-35b-a3b" };
     defer em.deinit();
-    var dec = stream_decoder.StreamDecoder.init(alloc);
+    var dec = stream_decoder.StreamDecoder.initWithThinking(alloc, thinking);
     defer dec.deinit();
-    if (thinking) dec.mode = .thinking;
     try dec.feed(raw, &em, Emitter(Null).onEvent);
     try dec.flush(&em, Emitter(Null).onEvent);
     return em.finish(usage);

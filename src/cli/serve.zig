@@ -154,6 +154,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .api_key = if (api_key) |k| (if (k.len > 0) k else null) else null,
         .model_path = model_dir,
         .tensors_loaded = ckpt.map.count(),
+        .model_file_bytes = ckpt.file_bytes,
         .slots = &sessions,
         .tokenizer = &tok,
         .chat = .{ .ascii_only = ascii_only },

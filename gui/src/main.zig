@@ -908,7 +908,7 @@ const App = struct {
     }
 
     fn drawReport(self: *App, report: protocol.Placement.Report) void {
-        dvui.label(@src(), "Model pack size   {Bi:.2}", .{report.model.value.file_bytes}, .{ .padding = .{}, .margin = .{ .h = 16 } });
+        dvui.label(@src(), "Model weight files   {Bi:.2}", .{report.model.value.file_bytes}, .{ .padding = .{}, .margin = .{ .h = 16 } });
         heading(@src(), "Expert payload by placement");
         totals(@src(), report.by_placement);
         heading(@src(), "Expert tensor payload by layout");
@@ -964,8 +964,8 @@ const App = struct {
                     .font = dvui.themeGet().font_body.withSize(11),
                     .color_text = .{ .color = muted() },
                 });
-                details.format("{s}   {s}   {d} bits   {d} × {d}   {Bi:.2}", .{
-                    tensor.proj, tensor.layout, tensor.bits, tensor.rows, tensor.cols, tensor.bytes,
+                details.format("{s}   {s}   {s}   {d} bits   {d} × {d}   {Bi:.2}", .{
+                    tensor.proj, tensor.placement orelse expert.placement, tensor.layout, tensor.bits, tensor.rows, tensor.cols, tensor.bytes,
                 }, .{});
                 details.deinit();
             }
