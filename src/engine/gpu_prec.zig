@@ -16,11 +16,15 @@ pub const Prec = enum { q8, fine, bf16 };
 /// errors in the GDN gates and the hyper-connections (real-model KL, 2026-12-07).
 pub const default_exact = "gdn_ab,hyper_inj";
 pub const default_fine = "hyper_down,hyper_up";
+/// When VRAM allows (gpu_opt.setup decides): all hyper and GDN matrices bf16, which brings
+/// the int8 trunk's KL vs bf16 from ~0.027 to ~0.0015 on the real model for +1.25 GiB.
+pub const roomy_exact = "hyper,gdn";
+pub var auto_exact: []const u8 = default_exact;
 
 pub fn of(model: *const Model, m: Mat) Prec {
     const c = classOf(model, m) orelse return .q8;
     if (c == .router) return .bf16; // decides which experts run (docs/01 D7)
-    if (inList(env("ZINC_GPU_EXACT", default_exact), c)) return .bf16;
+    if (inList(env("ZINC_GPU_EXACT", auto_exact), c)) return .bf16;
     if (inList(env("ZINC_GPU_FINE", default_fine), c)) return .fine;
     return .q8;
 }

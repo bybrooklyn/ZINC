@@ -30,6 +30,18 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     const reserve: u64 = 512 << 20;
     const forced = if (std.c.getenv("ZINC_GPU_WEIGHTS")) |v| std.mem.span(v) else "auto";
     const q8 = if (std.mem.eql(u8, forced, "q8")) true else if (std.mem.eql(u8, forced, "bf16")) false else engine.offload.needed(model) + reserve > gpu.freeVram();
+    // int8 trunk with room to spare: the sensitive classes (hyper, GDN) go up bf16 first
+    if (q8) {
+        const z = engine.offload.classSizes(model);
+        var base: u64 = 0;
+        var extra: u64 = 0;
+        for (z, 0..) |c, i| {
+            const cls: engine.gpu_prec.Class = @fromBackingInt(@intCast(i));
+            base += c.q8;
+            if (engine.gpu_prec.inList(engine.gpu_prec.roomy_exact, cls)) extra += c.bf16 - c.q8;
+        }
+        if (base + extra + reserve + (700 << 20) <= gpu.freeVram()) engine.gpu_prec.auto_exact = engine.gpu_prec.roomy_exact;
+    }
     const s = engine.offload.upload(gpu, model, .{ .release_host = true, .q8 = q8, .reserve = reserve }) catch |e| {
         try out.print("zn: copying weights to the GPU failed ({s}); use --gpu off to run on the CPU\n", .{@errorName(e)});
         try out.flush();
