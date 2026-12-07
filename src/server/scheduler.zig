@@ -119,8 +119,14 @@ pub const Scheduler = struct {
     }
 
     fn loop(s: *Scheduler) void {
+        var idle: u6 = 0;
         while (!s.quit.load(.acquire) or s.active.items.len > 0) {
-            if (s.hold.load(.acquire) or !s.tick()) std.Io.sleep(s.io, .fromMicroseconds(200), .awake) catch {};
+            if (!s.hold.load(.acquire) and s.tick()) {
+                idle = 0;
+                continue;
+            }
+            std.Io.sleep(s.io, .fromMicroseconds(@min(5000, @as(u64, 100) << idle)), .awake) catch {};
+            idle = @min(idle + 1, 6);
         }
     }
 
@@ -141,7 +147,7 @@ pub const Scheduler = struct {
         }
         const t0 = now(s.io);
         if (pre != null and (decoding == 0 or s.owed <= 0)) {
-            s.prefillChunk(pre.?);
+            s.prefillChunk(pre.?, decoding == 0);
             if (decoding > 0) s.owed += @intCast(now(s.io) - t0);
             return true;
         }
@@ -153,26 +159,38 @@ pub const Scheduler = struct {
 
     fn admit(s: *Scheduler) void {
         while (!s.lock.tryLock()) std.atomic.spinLoopHint();
-        defer s.lock.unlock();
-        var i: usize = 0;
-        while (i < s.incoming.items.len) {
-            const t = s.incoming.items[i];
+        var list = s.incoming; // taken out: reuse may read the disk
+        s.incoming = .empty;
+        s.lock.unlock();
+        defer list.deinit(s.gpa);
+        var n: usize = 0; // those that wait stay at the front
+        for (list.items) |t| {
             const slot = s.slots.pickIndex(t.prompt, t.images) catch |e| {
                 if (e == error.AllBusy) { // a seat frees one soon
-                    i += 1;
-                    continue;
-                }
-                _ = s.incoming.orderedRemove(i);
-                s.done(t, e);
+                    list.items[n] = t;
+                    n += 1;
+                } else s.done(t, e);
                 continue;
             };
-            _ = s.incoming.orderedRemove(i);
             s.begin(t, slot) catch |e| {
                 s.sessionOf(slot).forget();
                 s.slots.release(slot);
                 s.done(t, e);
             };
         }
+        if (n == 0) return;
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        s.incoming.insertSlice(s.gpa, 0, list.items[0..n]) catch for (list.items[0..n]) |t| s.done(t, error.OutOfMemory);
+    }
+
+    /// After each prefill chunk: a keep-alive for the client, or stop if it left.
+    fn chunkDone(ctx: *anyopaque) anyerror!void {
+        const t: *Ticket = @ptrCast(@alignCast(ctx));
+        if (t.cancel.load(.acquire)) return error.ClientDisconnected;
+        t.take();
+        t.pings += 1;
+        t.lock.unlock();
     }
 
     fn sessionOf(s: *Scheduler, slot: usize) *Session {
@@ -216,14 +234,24 @@ pub const Scheduler = struct {
         return best;
     }
 
-    fn prefillChunk(s: *Scheduler, t: *Ticket) void {
+    /// Prefill t's next slice: opts.chunk tokens beside decoding streams, else a few of
+    /// prefill's own chunks (pings and cancel checks after each).
+    fn prefillChunk(s: *Scheduler, t: *Ticket, alone: bool) void {
         const ss = s.sessionOf(t.slot);
-        var end = @min(t.prompt.len, t.fed + @max(1, s.opts.chunk));
+        const per = if (alone) 4 * @max(1, ss.st.prefill_chunk) else @max(1, s.opts.chunk);
+        var end = @min(t.prompt.len, t.fed + per);
         const mk = s.marks.get(t) orelse 0;
         if (mk > t.fed and mk < end) end = mk;
         const last = end == t.prompt.len;
         if (s.bd) |*b| b.quiesce() catch |e| return s.fail(t, e);
-        const out = s.model.prefillFed(&ss.st, t.prompt[t.fed..end], last, null, null) catch |e| return s.fail(t, e);
+        const pos0 = ss.st.pos;
+        ss.st.chunk_hook = .{ .ctx = t, .f = chunkDone };
+        defer ss.st.chunk_hook = null;
+        const out = s.model.prefillFed(&ss.st, t.prompt[t.fed..end], last, null, null) catch |e| {
+            if (e != error.ClientDisconnected) return s.fail(t, e);
+            t.fed += ss.st.pos - pos0; // every finished chunk left a consistent state
+            return s.finish(t);
+        };
         t.fed = end;
         if (end == mk) {
             s.cache.put(&ss.st, t.prompt[0..end]) catch {};
@@ -234,6 +262,8 @@ pub const Scheduler = struct {
         t.lock.unlock();
         if (!last) return;
         ss.endPrompt(t.prompt, t.start) catch |e| return s.fail(t, e);
+        t.ended = true;
+        if (t.budget == 0) return s.finish(t);
         @memcpy(t.logits, out.?);
         if (s.bd) |*b| b.attach(&ss.st) catch |e| return s.fail(t, e);
         t.take();
@@ -342,7 +372,7 @@ pub const Scheduler = struct {
             ss.forget();
         };
         // a prompt cut short keeps the chunks done, so a retry resumes
-        if (t.fed < t.prompt.len and t.fed > t.start) ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
+        if (!t.ended and t.fed > t.start) ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
         s.retire(t);
         s.done(t, null);
     }
@@ -376,7 +406,7 @@ pub const Scheduler = struct {
 
     /// Figures as JSON fields (no braces), for /health. Read without the scheduler's lock.
     pub fn report(s: *Scheduler, alloc: std.mem.Allocator) ![]u8 {
-        return std.fmt.allocPrint(alloc, "\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d}}},\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"budget\":{d},\"hits\":{d},\"puts\":{d},\"evictions\":{d}}}", .{ s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, s.cache.entries.items.len, s.cache.held, s.cache.budget, s.cache.hits, s.cache.puts, s.cache.evictions });
+        return std.fmt.allocPrint(alloc, "\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d}}},\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"budget\":{d},\"hits\":{d},\"puts\":{d},\"evictions\":{d},\"too_large\":{d}}}", .{ s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.cache.entries.items.len, s.cache.held, s.cache.budget, s.cache.hits, s.cache.puts, s.cache.evictions, s.cache.rejected });
     }
 };
 

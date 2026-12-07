@@ -44,6 +44,7 @@ const Client = struct {
     params: sampler.SampleParams = .{},
     seed: u64 = 1,
     cancel_after: ?usize = null,
+    fail_ping: bool = false, // its keep-alive fails: it left during prefill
     // results
     got: std.ArrayList(u32) = .empty,
     err: ?anyerror = null,
@@ -57,6 +58,12 @@ const Client = struct {
     fn run(c: *Client, s: *Scheduler, m: *const engine.Model) void {
         var f = Session.front(testing.allocator, m, s.runner(), 4096);
         f.prng = .init(c.seed);
+        const Gone = struct {
+            fn hook(_: *anyopaque) anyerror!void {
+                return error.SocketWriteFailed;
+            }
+        };
+        if (c.fail_ping) f.st.chunk_hook = .{ .ctx = c, .f = Gone.hook };
         _ = f.generateStream(testing.allocator, c.prompt, c.max, null, c.params, c, onToken) catch |e| {
             c.err = e;
         };
@@ -160,6 +167,63 @@ fn check(on_gpu: bool) !void {
     }
     try testing.expect(s.cache.hits > hits);
     try testing.expect(s.cache.held <= s.cache.budget);
+
+    // a rewound state fed one token, then alone (on the device: the mirror must rebuild)
+    var p1: [21]u32 = long[0..21].*;
+    p1[20] = 77;
+    var two = [_]Client{ .{ .prompt = p1[0..20], .max = 6 }, .{ .prompt = &p1, .max = 6 } };
+    defer for (&two) |*c| c.got.deinit(gpa);
+    for (&two) |*c| try runAll(s, &rig.model, c[0..1]); // back to back: no other state between
+    for (&two) |*c| {
+        const want = try alone(gpa, &rig, c);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, c.got.items);
+    }
+    // a client gone during prefill, then its retry; no tokens asked for
+    var gone = [_]Client{.{ .prompt = &long, .fail_ping = true }};
+    defer gone[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &gone);
+    try testing.expectEqual(@as(?anyerror, error.SocketWriteFailed), gone[0].err);
+    try testing.expectEqual(@as(usize, 0), gone[0].got.items.len);
+    try expectAlone(s, &rig, .{ .prompt = &long });
+    try expectAlone(s, &rig, .{ .prompt = long[0..9], .max = 0 });
+    for (slots.busy) |b| try testing.expect(!b);
+}
+
+/// One client through the scheduler gets its reply alone.
+fn expectAlone(s: *Scheduler, rig: *Rig, c: Client) !void {
+    var one = [_]Client{c};
+    defer one[0].got.deinit(testing.allocator);
+    try runAll(s, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    const want = try alone(testing.allocator, rig, &one[0]);
+    defer testing.allocator.free(want);
+    try testing.expectEqualSlices(u32, want, one[0].got.items);
+    try testing.expectEqual(c.max > 0 and want.len == c.max, one[0].truncated);
+}
+
+test "scheduler: streams without a VRAM slot step alone, with the same replies" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    s.bd.?.margin = std.math.maxInt(u64);
+    try s.start();
+    var cs = [_]Client{ .{ .prompt = long[0..12] }, .{ .prompt = &.{ 1, 2, 3 }, .max = 20 }, .{ .prompt = long[5..9], .max = 16 } };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try runAll(s, &rig.model, &cs);
+    for (&cs) |*c| {
+        try testing.expectEqual(@as(?anyerror, null), c.err);
+        const want = try alone(gpa, &rig, c);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, c.got.items);
+    }
+    try testing.expectEqual(@as(u64, 3), s.bd.?.on_host);
+    try testing.expectEqual(@as(u64, 0), s.bd.?.steps);
 }
 
 test "scheduler: concurrent streams match sequential runs, cancel alone, share prefixes (host)" {
@@ -220,7 +284,7 @@ test "scheduler: tokens a second for 1, 2, 4 streams (ZINC_BENCH_BATCH=1)" {
         const s = try Scheduler.create(gpa, testing.io, &slots, .{});
         defer s.destroy();
         try s.start();
-        { // the session alone, without the scheduler
+        for (0..2) |rep| { // the session alone, without the scheduler (once to warm up)
             var x = try Session.init(gpa, &rig.model, null);
             defer x.deinit();
             x.st.gpu = rig.gpu;
@@ -231,7 +295,7 @@ test "scheduler: tokens a second for 1, 2, 4 streams (ZINC_BENCH_BATCH=1)" {
             const out = try x.generate(gpa, long[0..8], 400, null, .{});
             defer gpa.free(out);
             const ns: f64 = @floatFromInt(std.Io.Timestamp.now(testing.io, .awake).nanoseconds - t0);
-            std.debug.print("{s} session alone: {d} tokens, {d:.0} tok/s\n", .{ if (on_gpu) "gpu" else "host", out.len, @as(f64, @floatFromInt(out.len)) / ns * 1e9 });
+            if (rep == 1) std.debug.print("{s} session alone: {d} tokens, {d:.0} tok/s\n", .{ if (on_gpu) "gpu" else "host", out.len, @as(f64, @floatFromInt(out.len)) / ns * 1e9 });
         }
         for ([_]usize{ 1, 2, 4 }) |n| {
             var cs: [4]Client = undefined;

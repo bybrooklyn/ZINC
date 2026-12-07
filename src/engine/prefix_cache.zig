@@ -27,6 +27,7 @@ pub const Cache = struct {
     hits: u64 = 0,
     puts: u64 = 0,
     evictions: u64 = 0,
+    rejected: u64 = 0, // states larger than the whole budget
 
     pub fn init(gpa: std.mem.Allocator, budget: usize) Cache {
         return .{ .gpa = gpa, .budget = budget };
@@ -77,7 +78,10 @@ pub const Cache = struct {
         errdefer e.snap.deinit();
         try e.snap.save(st);
         e.* = .{ .tokens = e.tokens, .hash = h, .snap = e.snap, .bytes = bytesOf(&e.snap), .used = c.clock, .len = tokens.len };
-        if (e.bytes > c.budget) return error.TooLarge;
+        if (e.bytes > c.budget) {
+            c.rejected += 1;
+            return error.TooLarge;
+        }
         try c.entries.append(c.gpa, e);
         c.held += e.bytes;
         c.puts += 1;

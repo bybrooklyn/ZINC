@@ -30,6 +30,7 @@ pub const Ticket = struct {
     slot: usize = 0,
     start: usize = 0, // prompt tokens reused
     fed: usize = 0, // prompt tokens in the state
+    ended: bool = false, // the prompt is in the history (Session.endPrompt)
     produced: usize = 0,
     budget: usize = 0,
     next: u32 = 0, // the token to feed this step
@@ -64,15 +65,18 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
     var produced: usize = 0;
     var failure: ?anyerror = null;
     var last = now(q.io);
+    var prompt_seen = false;
     while (true) {
         t.take();
         std.mem.swap(std.ArrayList(u32), &got, &t.out);
         const pings = t.pings;
         t.pings = 0;
         const done = t.done;
-        if (t.prompt_ns != 0) if (s.generation_usage) |u| {
-            u.prompt_ns = t.prompt_ns;
-        };
+        if (t.prompt_ns != 0 and !prompt_seen) { // decode work starts here
+            prompt_seen = true;
+            last = now(q.io);
+            if (s.generation_usage) |u| u.prompt_ns = t.prompt_ns;
+        }
         t.lock.unlock();
         if (failure == null) {
             for (0..pings) |_| if (hook) |h| h.f(h.ctx) catch |e| {

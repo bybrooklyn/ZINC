@@ -46,6 +46,7 @@ pub const BatchDev = struct {
     logits: Ptr = 0, // [cap][vocab]
     hproj: []f32 = &.{},
     steps: u64 = 0, // batched steps run
+    on_host: u64 = 0, // streams that got no VRAM slot
     /// VRAM left free when making a slot (the desktop, scratch).
     margin: u64 = 256 << 20,
 
@@ -108,7 +109,12 @@ pub const BatchDev = struct {
         };
         s.* = .{ .gdn = s.gdn };
         s.st = st;
-        if (s.gdn.len == 0) b.makeGdn(s) catch return; // no room: host
+        // the state may have been rewound since the mirror last saw it (as Dev.push)
+        if (b.d.ad) |a| a.stale = true;
+        if (s.gdn.len == 0) b.makeGdn(s) catch {
+            b.on_host += 1; // no room: it steps alone from the host
+            return;
+        };
         for (st.layers, s.gdn) |*ls, g| if (g) |x| {
             try b.d.gpu.put(x.s, ls.gdn.?.s);
             try b.d.gpu.put(x.hist, ls.gdn.?.hist);
@@ -120,7 +126,7 @@ pub const BatchDev = struct {
         const gpu = b.d.gpu;
         var need: u64 = 0;
         for (b.d.gdn) |g| need += if (g != null) (b.slen + b.hlen) * 4 else 0;
-        if (gpu.freeVram() < need + b.margin) return error.OutOfMemory;
+        if (gpu.freeVram() < need +| b.margin) return error.OutOfMemory;
         const gdn = try b.gpa.alloc(?GdnDev, b.d.gdn.len);
         @memset(gdn, null);
         s.gdn = gdn;
