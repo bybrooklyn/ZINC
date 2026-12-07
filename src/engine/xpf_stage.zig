@@ -22,6 +22,7 @@ pub const Stager = struct {
     stop: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+    step: usize = chunk, // bytes a buffer fill (tests make it small)
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, copy: hal.Stream) !*Stager {
         const s = try gpa.create(Stager);
@@ -87,7 +88,7 @@ pub const Stager = struct {
         for (j.src, j.dst) |src, dst| {
             var off: usize = 0;
             while (off < src.len) {
-                const n = @min(chunk, src.len - off);
+                const n = @min(s.step, chunk, src.len - off);
                 try B.syncEvent(s.ev[hb.*]); // that buffer's last upload is done
                 const buf: [*]u8 = @ptrCast(s.bufs[hb.*].host_ptr.?);
                 @memcpy(buf[0..n], src[off..][0..n]);

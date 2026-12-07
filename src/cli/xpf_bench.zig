@@ -150,7 +150,7 @@ fn sleep(io: std.Io, t_ms: f64) !void {
 /// share, finish, and the next layer's wait.
 fn chunkMs(r: *Rig, x: *xpf.XPf, b: *const moe.Batch, n: usize, trunk: f64) !f64 {
     const t0 = Gpu.now();
-    try x.begin();
+    if (!try x.begin()) return error.GpuOom;
     for (0..L) |li| {
         try sleep(r.io, trunk);
         try x.launch(li, b, n, r.xd);

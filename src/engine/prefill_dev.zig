@@ -146,6 +146,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     defer d.gdn_on_dev = false;
     errdefer d.pull(st) catch {};
     const xp = streamer(m, st, d, @min(tokens.len, per));
+    defer if (xp) |x| x.release(); // its VRAM back to decode
     var warm: @import("ple_warm.zig").Warm = undefined;
     const warming = warm.begin(m, st, tokens, per);
     defer if (warming) warm.stop();
@@ -160,8 +161,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             for (0..c.hc_count) |s| @memcpy(row(ch.streams, t, H4)[s * H ..][0..H], st.x[0..H]);
         }
         try gpu.put(b.streams, ch.streams[0 .. n * H4]);
-        const on_gpu = if (xp) |x| n >= x.min_tokens else false;
-        if (on_gpu) try xp.?.begin();
+        const on_gpu = if (xp) |x| n >= x.min_tokens and try x.begin() else false;
         for (m.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
                 try gpu.get(ch.streams[0 .. n * H4], b.streams);
@@ -273,7 +273,11 @@ fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
     const o = xpf.Opts.fromEnv() orelse return null;
     if (cap < o.min_tokens) return null;
     if (d.xpf) |x| {
-        if (x.cap >= cap) return x;
+        // (experts attached again since: its spans are stale)
+        const same = for (m.layers, 0..) |*l, li| {
+            if (x.has(li)) break if (l.moe.bp) |bp| x.spans[0][0].ptr == bp.gu[0].planes else false;
+        } else false;
+        if (x.cap >= cap and same) return x;
         x.deinit();
         d.xpf = null;
     }

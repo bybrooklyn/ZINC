@@ -81,6 +81,10 @@ pub const XPf = struct {
     stager: ?*Stager = null,
     skip_copy: bool = false, // bench: compute only (the slots hold whatever they hold)
     min_tokens: usize = 0, // the caller's: chunks below run on the CPU
+    act: usize, // bytes of work buffers
+    min_r: usize, // ring slots: fewest and most
+    want_r: usize,
+    mb: ?u64,
     cap: usize,
     xq: Ptr = 0,
     xs: Ptr = 0,
@@ -112,17 +116,9 @@ pub const XPf = struct {
         const want_r = @min(2 * ppl, max_ring);
         // a ring of less than a layer leaves most copies outside the trunk: slower than the
         // CPU in the bench below 512 tokens
-        const min = act + @max(2, @min(ppl, max_ring)) * slot_bytes;
-        const want = act + want_r * slot_bytes;
-        const got: u64 = if (planner) |p| p(min, want) else if (o.mb) |mb| mb << 20 else gpu.freeVram() -| reserve;
-        if (got < min) {
-            diag.set("{d} MB of VRAM for the ring and buffers, {d} MB granted", .{ min >> 20, got >> 20 });
-            return null;
-        }
-        const R: usize = @intCast(@min(want_r, (got - act) / slot_bytes));
-
+        const min_r = @max(2, @min(ppl, max_ring));
         const x = try gpa.create(XPf);
-        x.* = .{ .gpa = gpa, .gpu = gpu, .E = E, .H = H, .I = I, .k = k, .eg = eg, .pe = pe, .ppl = ppl, .R = R, .per = per, .slot_bytes = slot_bytes, .lix = &.{}, .spans = &.{}, .seeds = &.{}, .cap = cap, .host = &.{}, .wstart = &.{}, .wmax = wmax };
+        x.* = .{ .gpa = gpa, .gpu = gpu, .E = E, .H = H, .I = I, .k = k, .eg = eg, .pe = pe, .ppl = ppl, .R = 0, .per = per, .slot_bytes = slot_bytes, .lix = &.{}, .spans = &.{}, .seeds = &.{}, .cap = cap, .host = &.{}, .wstart = &.{}, .wmax = wmax, .act = act, .min_r = min_r, .want_r = want_r, .mb = o.mb };
         errdefer x.deinit();
         x.lix = try gpa.alloc(i32, layers.len);
         var n: usize = 0;
@@ -145,22 +141,18 @@ pub const XPf = struct {
         };
         x.host = try gpa.alloc(u32, tab_words);
         x.wstart = try gpa.alloc(u32, ppl + 1);
-        x.ring = try B.alloc(R * slot_bytes);
-        x.xq = try B.alloc(cap * H);
-        x.xs = try B.alloc(cap * H / 16);
-        x.gu = try B.alloc(P * 8 * I);
-        x.aq = try B.alloc(P * I);
-        x.as = try B.alloc(P * I / 16);
-        x.yk = try B.alloc(P * 4 * H);
-        x.tab = try B.alloc(4 * tab_words);
         x.all = try gpu.allocF32(1);
         try gpu.put(x.all, &.{@bitCast(@as(u32, 0xffffffff))});
         x.copy = B.createStream() orelse return error.NoGpu;
-        for (x.ev_free[0..R], x.ev_copied[0..R]) |*a, *b| {
+        for (x.ev_free[0..want_r], x.ev_copied[0..want_r]) |*a, *b| {
             a.* = B.createEvent() orelse return error.GpuEventFailed;
             b.* = B.createEvent() orelse return error.GpuEventFailed;
         }
         inline for (.{ "k_quant_x", "k_rot_quant_xn", "k_xpf_gu", "k_xc_act", "k_xc_act_rot", "k_xpf_dn", "k_xpf_sum" }, 0..) |name, i| x.k_[i] = try gpu.func(name);
+        if (!try x.acquire()) {
+            x.deinit();
+            return null;
+        }
         if (o.pin) x.pin();
         if (x.reg == null) {
             const i = io orelse {
@@ -170,6 +162,46 @@ pub const XPf = struct {
             x.stager = try Stager.init(gpa, i, x.copy);
         }
         return x;
+    }
+
+    /// The ring and work buffers, as many slots as the budget gives (false: refused).
+    fn acquire(x: *XPf) !bool {
+        const min = x.act + x.min_r * x.slot_bytes;
+        const want = x.act + x.want_r * x.slot_bytes;
+        const got: u64 = if (planner) |p| p(min, want) else if (x.mb) |mb| mb << 20 else x.gpu.freeVram() -| reserve;
+        if (got < min) {
+            diag.set("{d} MB of VRAM for the ring and buffers, {d} MB granted", .{ min >> 20, got >> 20 });
+            return false;
+        }
+        x.R = @intCast(@min(x.want_r, (got - x.act) / x.slot_bytes));
+        errdefer x.release();
+        const P = x.cap * x.k;
+        x.ring = try B.alloc(x.R * x.slot_bytes);
+        x.xq = try B.alloc(x.cap * x.H);
+        x.xs = try B.alloc(x.cap * x.H / 16);
+        x.gu = try B.alloc(P * 8 * x.I);
+        x.aq = try B.alloc(P * x.I);
+        x.as = try B.alloc(P * x.I / 16);
+        x.yk = try B.alloc(P * 4 * x.H);
+        x.tab = try B.alloc(4 * x.host.len);
+        return true;
+    }
+
+    /// Give the VRAM back between prefills (decode's cache and attention want it); the next
+    /// begin asks again.
+    pub fn release(x: *XPf) void {
+        B.syncStream(x.gpu.stream) catch {};
+        if (x.stager) |st| {
+            const n = st.pushed.load(.acquire);
+            if (n > 0) st.wait(n - 1) catch {};
+        }
+        if (x.copy != null) B.syncStream(x.copy) catch {};
+        for ([_]*Ptr{ &x.ring, &x.xq, &x.xs, &x.gu, &x.aq, &x.as, &x.yk, &x.tab }) |p| {
+            B.free(p.*);
+            p.* = 0;
+        }
+        x.cur = 0;
+        x.issued = 0;
     }
 
     /// Page-lock the RAM every span lies in (one range: the experts file).
@@ -186,7 +218,7 @@ pub const XPf = struct {
     }
 
     pub fn deinit(x: *XPf) void {
-        B.syncStream(x.gpu.stream) catch {};
+        x.release();
         if (x.stager) |s| s.deinit();
         if (x.copy != null) {
             B.syncStream(x.copy) catch {};
@@ -197,7 +229,7 @@ pub const XPf = struct {
             if (a != null) B.destroyEvent(a);
             if (b != null) B.destroyEvent(b);
         }
-        for ([_]Ptr{ x.ring, x.xq, x.xs, x.gu, x.aq, x.as, x.yk, x.tab, x.all }) |p| B.free(p);
+        B.free(x.all);
         x.gpa.free(x.lix);
         x.gpa.free(x.spans);
         x.gpa.free(x.seeds);
@@ -211,9 +243,12 @@ pub const XPf = struct {
         return li < x.lix.len and x.lix[li] >= 0;
     }
 
-    /// At a chunk's start: get the first layer's pieces copying under the trunk.
-    pub fn begin(x: *XPf) !void {
+    /// At a chunk's start: get the first layer's pieces copying under the trunk. False: no
+    /// VRAM for it now (the chunk's experts run on the CPU).
+    pub fn begin(x: *XPf) !bool {
+        if (x.ring == 0 and !try x.acquire()) return false;
         try x.seek(0);
+        return true;
     }
 
     /// Make piece (layer ix, 0) the next to compute, and keep the ring's copies going.

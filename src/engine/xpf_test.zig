@@ -13,7 +13,7 @@ const I = 128;
 const E = 8;
 const K = 2;
 const L = 3;
-const N = 40;
+const N = 80;
 const seed = 77;
 
 const Rig = struct {
@@ -46,7 +46,8 @@ fn rig(a: std.mem.Allocator, rnd: std.Random) !Rig {
 
 const Chunk = struct { b: moe.Batch, x: []f32 };
 
-/// n tokens of random x, each routed to K distinct experts.
+/// n tokens of random x, each routed to K distinct experts: expert 2 takes most tokens
+/// (several work items), expert 5 none.
 fn chunk(a: std.mem.Allocator, rnd: std.Random, n: usize) !Chunk {
     var b: moe.Batch = undefined;
     b.sel = try a.alloc(u32, n * K);
@@ -54,9 +55,11 @@ fn chunk(a: std.mem.Allocator, rnd: std.Random, n: usize) !Chunk {
     b.order = try a.alloc(u32, n * K);
     b.start = try a.alloc(u32, E + 1);
     for (0..n) |t| {
-        const e0 = rnd.uintLessThan(u32, E);
+        const e0: u32 = if (rnd.float(f32) < 0.9) 2 else notFive(rnd);
+        var e1 = notFive(rnd);
+        while (e1 == e0) e1 = notFive(rnd);
         b.sel[t * K] = e0;
-        b.sel[t * K + 1] = (e0 + 1 + rnd.uintLessThan(u32, E - 1)) % E;
+        b.sel[t * K + 1] = e1;
         const w = rnd.float(f32);
         b.wts[t * K] = w;
         b.wts[t * K + 1] = 1 - w;
@@ -65,6 +68,11 @@ fn chunk(a: std.mem.Allocator, rnd: std.Random, n: usize) !Chunk {
     const x = try a.alloc(f32, n * H);
     for (x) |*v| v.* = rnd.floatNorm(f32);
     return .{ .b = b, .x = x };
+}
+
+fn notFive(rnd: std.Random) u32 {
+    const e = rnd.uintLessThan(u32, E - 1);
+    return if (e >= 5) e + 1 else e;
 }
 
 /// The CPU's sum over the slots whose expert is in [lo, hi).
@@ -127,10 +135,13 @@ test "streamed experts match the CPU's, plain and rotated, pinned and staged, wi
         const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .pin = pin, .cpu = cpu, .mb = 64 })).?;
         defer x.deinit();
         try testing.expectEqual(pin, x.stager == null);
-        // two chunks; the second skips layer 1 (its copies in flight go unused)
-        for (0..2) |round| {
-            const n: usize = if (round == 0) N else 17;
-            try x.begin();
+        if (x.stager) |st| st.step = 5000; // several staging buffers a span
+        // three chunks: the second skips layer 1 (its copies in flight go unused), the
+        // third comes after the VRAM was given back
+        for (0..3) |round| {
+            const n: usize = if (round == 1) 17 else N;
+            if (round == 2) x.release();
+            try testing.expect(try x.begin());
             for (0..L) |li| {
                 if (round == 1 and li == 1) continue;
                 const c = try chunk(a, rnd, n);
