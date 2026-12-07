@@ -8,7 +8,7 @@ Things that are decided enough to build on are in `01-decisions.md`. Updated **2
 
 2. **Attention and PLE on the GPU.** Decode keeps the trunk in VRAM (`devstep.zig`, ~78 round trips a token), but the attention core and the PLE layer still run on the CPU around their own copies. Moving them is the next cut in round trips; unmeasured how much it buys while routed experts dominate.
 
-3. **VRAM expert-cache hit rate.** Never measured on Qwen4 (`sched/expert_cache.zig` exists, unused). The 50–60% estimate is still borrowed from TurboQwenFare. Moot while the desktop holds ~2.7–3.3 GB of VRAM and the per-token trunk already needs int8 to fit (`21`); measure the router histogram before building anything.
+3. **VRAM expert-cache hit rate.** *Measured 2026-12-06 (`Q4Z_ROUTE_HIST=1 q4z kld`, 511 tokens of docs/04): the busiest 10% of a layer's experts take 53% of its routing choices, the busiest 25% take 81%, and 72 of 256 experts go unused. Locality within a request is high, so a cache of ~10-12% of experts should serve about half the expert work.* Earlier note: Never measured on Qwen4 (`sched/expert_cache.zig` exists, unused). The 50–60% estimate is still borrowed from TurboQwenFare. Moot while the desktop holds ~2.7–3.3 GB of VRAM and the per-token trunk already needs int8 to fit (`21`); measure the router histogram before building anything.
 
 4. **MTP from the base model's head.** The OBLITERATED checkpoint has no MTP weights; the base `Qwen/Qwen4-35B-A3B` does. PR #9 (merged 2026-12-06) adds the MTP forward pass and `q4z mtp-accept`. Open: acceptance rate with the base head on the edited trunk, and whether verify is cheap enough — lookup-draft speculation lost (10.8 -> 6.1 tok/s, `21`) because verify reads k tokens of CPU experts.
 

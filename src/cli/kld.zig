@@ -81,6 +81,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer if (dev) |d| d.deinit();
     st.dev = dev;
     if (std.c.getenv("Q4Z_MIN_EXPERT_W")) |v| st.min_expert_w = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+    if (std.c.getenv("Q4Z_ROUTE_HIST") != null) {
+        const h = try arena.alloc(u32, model.cfg.numLayers() * model.cfg.num_experts);
+        @memset(h, 0);
+        st.route_hist = h;
+    }
 
     const V = model.cfg.vocab_size;
     if (saving) {
@@ -127,6 +132,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     }
     try out.writeAll("\n");
     try rep.print(out);
+    if (st.route_hist) |h| try printHist(out, h, model.cfg.numLayers(), model.cfg.num_experts);
     if (st.min_expert_w > 0) try out.print("experts skipped below weight {d}: {d} of {d} ({d:.1}%)\n", .{ st.min_expert_w, st.experts_skipped, (hdr.tokens - 1) * model.cfg.numLayers() * model.cfg.top_k, 100.0 * @as(f64, @floatFromInt(st.experts_skipped)) / @as(f64, @floatFromInt((hdr.tokens - 1) * model.cfg.numLayers() * model.cfg.top_k)) });
     try out.flush();
     return 0;
@@ -141,4 +147,35 @@ fn bad(out: *std.Io.Writer) !u8 {
 fn fail(out: *std.Io.Writer) !u8 {
     try out.flush();
     return 4;
+}
+
+/// How concentrated routing is: per layer, the share of choices the busiest 10% / 25% of
+/// experts take, and how many experts were never chosen (decides caching and precision).
+fn printHist(out: *std.Io.Writer, h: []u32, layers: usize, experts: usize) !void {
+    var tot10: f64 = 0;
+    var tot25: f64 = 0;
+    var unused: usize = 0;
+    var buf: [1024]u32 = undefined;
+    try out.writeAll("routing: layer: busiest 10% / 25% of experts take ...% of choices, unused experts\n");
+    for (0..layers) |li| {
+        const row = buf[0..experts];
+        @memcpy(row, h[li * experts ..][0..experts]);
+        std.mem.sort(u32, row, {}, std.sort.desc(u32));
+        var all: f64 = 0;
+        for (row) |v| all += @floatFromInt(v);
+        var s10: f64 = 0;
+        var s25: f64 = 0;
+        var u: usize = 0;
+        for (row, 0..) |v, i| {
+            if (i < experts / 10) s10 += @floatFromInt(v);
+            if (i < experts / 4) s25 += @floatFromInt(v);
+            if (v == 0) u += 1;
+        }
+        tot10 += s10 / all;
+        tot25 += s25 / all;
+        unused += u;
+        if (li % 8 == 0 or li == layers - 1) try out.print("  {d:>2}: {d:.0}% / {d:.0}%, {d} unused\n", .{ li, 100 * s10 / all, 100 * s25 / all, u });
+    }
+    const L: f64 = @floatFromInt(layers);
+    try out.print("  mean: {d:.0}% / {d:.0}%, {d:.1} unused a layer (uniform would be 10% / 25%)\n", .{ 100 * tot10 / L, 100 * tot25 / L, @as(f64, @floatFromInt(unused)) / L });
 }

@@ -71,6 +71,9 @@ pub fn routed(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const
             for (sel, 0..) |e, i| r[li * top_k + i] = e;
         }
     }
+    if (st.route_hist) |h| for (sel) |e| {
+        h[li * c.num_experts + e] += 1;
+    };
     // dynamic top-k: drop experts whose weight is below the threshold (fewer bytes read)
     if (st.min_expert_w > 0) {
         var kept: usize = 0;

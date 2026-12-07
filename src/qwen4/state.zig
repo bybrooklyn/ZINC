@@ -61,6 +61,8 @@ pub const State = struct {
     /// Skip routed experts whose (normalized) weight is below this in decode (0: off).
     min_expert_w: f32 = 0,
     experts_skipped: u64 = 0,
+    /// Count of each (layer, expert) routing choice in decode, [L][E] (q4z kld --route-hist).
+    route_hist: ?[]u32 = null,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
     kv_f32: bool = false,
     /// Tokens per prefill chunk: more reads each expert fewer times but needs more scratch.
