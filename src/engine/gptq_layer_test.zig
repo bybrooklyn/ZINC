@@ -301,11 +301,11 @@ test "probe runs on the tiny model and reports every matrix" {
     st.bf16_experts = true;
     var buf: std.Io.Writer.Allocating = .init(gpa);
     defer buf.deinit();
-    try @import("gptq_probe.zig").run(gpa, null, &model, &st, ids, 2, .{ .window = 200, .chunk = 64 }, 4, &.{ 4, 8 }, &buf.writer);
+    try @import("gptq_probe.zig").run(gpa, null, &model, &st, ids, 2, .{ .window = 200, .chunk = 64 }, false, 4, &.{ 4, 8 }, &buf.writer);
     const s = buf.written();
     try testing.expect(std.mem.indexOf(u8, s, "all held out") != null and std.mem.indexOf(u8, s, "down 8-bit") != null);
     buf.clearRetainingCapacity();
-    try @import("gptq_probe.zig").run(gpa, null, &model, &st, ids, 2, .{ .window = 200, .chunk = 64, .refine = 2 }, 4, &.{4}, &buf.writer);
+    try @import("gptq_probe.zig").run(gpa, null, &model, &st, ids, 2, .{ .window = 200, .chunk = 64, .refine = 2 }, false, 4, &.{4}, &buf.writer);
     try testing.expect(std.mem.indexOf(u8, buf.written(), "GPTQ + refinement") != null);
 }
 

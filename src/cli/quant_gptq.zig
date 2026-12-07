@@ -9,14 +9,15 @@ const gl = engine.gptq_layer;
 pub const usage =
     \\usage: zn quant --gptq [--bitplane [--rotate] [--alloc PLAN] | --gate-up F --down F] --model DIR --out FILE --text FILE... [options]
     \\       zn quant --gptq --bitplane [--rotate] --errors JSON --model DIR --text FILE... [options]
-    \\       zn quant --probe LAYER --model DIR --text FILE... [--samples N] [--down-bits 4,6,8] [options]
+    \\       zn quant --probe LAYER [--rotate] [--formats] --model DIR --text FILE... [--samples N] [--down-bits 4,6,8] [options]
     \\  options: [--tokens N] [--threads N] [--gpu auto|off|N] [--damp X] [--prior X] [--min-tokens N]
     \\           [--refine] [--refine-passes N] [--scale-tune] [--gptaq] [--balance M]
     \\           [--errors JSON] [--err-samples N (32)]
     \\  GPTQ with per-expert Hessians from a teacher-forced layer-major walk over the text
     \\  (each layer's inputs come from the original weights). Never calibrate on the KL text.
     \\  --text FILE:W gives that file W shares of --tokens (default 1 each).
-    \\  --probe compares imatrix rounding with GPTQ on one layer (held-out output error).
+    \\  --probe compares imatrix rounding with GPTQ on one layer (held-out output error);
+    \\  --formats adds GPTQ on Lloyd-Max LUT levels and the 3-bit trellis (docs/30).
     \\  --refine: after GPTQ, move codes by a level and refit scales where that lowers the
     \\  output error on the calibration tokens (2 passes, or --refine-passes N).
     \\  --scale-tune: then refit each row's scales jointly, codes fixed (kept where lower).
@@ -52,8 +53,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var errors: ?[]const u8 = null;
     var balance: usize = 1;
     var rest: std.ArrayList([]const u8) = .empty;
+    var alt = false;
     for (args) |a| {
-        if (std.mem.eql(u8, a, "--bitplane")) bitplane = true else if (std.mem.eql(u8, a, "--rotate")) {
+        if (std.mem.eql(u8, a, "--bitplane")) bitplane = true else if (std.mem.eql(u8, a, "--formats")) alt = true else if (std.mem.eql(u8, a, "--rotate")) {
             o.rot_seed = engine.rot.default_seed;
         } else if (std.mem.eql(u8, a, "--scale-tune")) {
             o.scale_tune = true;
@@ -118,7 +120,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (i != argv.len or dir == null or texts.items.len == 0 or (!errs_only and (path == null) == (probe == null))) return bad(out);
     if ((alloc != null or errors != null) and (!bitplane or probe != null)) return bad(out);
     if (path != null and !bitplane and (gu == null or dn == null)) return bad(out);
-    if (o.rot_seed != null and (!bitplane or probe != null)) return bad(out);
+    if (o.rot_seed != null and !bitplane and probe == null) return bad(out);
+    if (alt and probe == null) return bad(out);
     if (down_bits.items.len == 0) try down_bits.append(arena, 4);
 
     var ckpt: engine.Checkpoint = undefined;
@@ -154,7 +157,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (probe) |li| {
         try out.print("zn quant: probe layer {d} over {d} tokens\n", .{ li, n });
         try out.flush();
-        try engine.gptq_probe.run(gpa, pool, &model, &st, ids, li, o, samples, down_bits.items, out);
+        try engine.gptq_probe.run(gpa, pool, &model, &st, ids, li, o, alt, samples, down_bits.items, out);
         try out.print("{d:.0}s\n", .{secs(io, t0)});
         try out.flush();
         return 0;
