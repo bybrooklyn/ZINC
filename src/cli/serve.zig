@@ -125,7 +125,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.flush();
     }
 
-    try out.print("q4z serve: {d} layers from {s}, {d} threads, context {d}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, if (ascii_only) ", ASCII-only input" else "" });
+    // the vision encoder, if the model has one (its weights stay mapped until an image comes)
+    var vis: ?qwen4.vision.Vision = null;
+    if (std.json.parseFromSliceLeaky(std.json.Value, arena, cfg_json, .{}) catch null) |root| {
+        if (qwen4.vision.VConfig.parse(root)) |vc| vis = qwen4.vision.Vision.init(arena, &ckpt, vc) catch blk: {
+            try out.print("q4z serve: no vision encoder ({s}); images will be refused\n", .{qwen4.diag.last});
+            break :blk null;
+        };
+    }
+    try out.print("q4z serve: {d} layers from {s}, {d} threads, context {d}{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, if (ascii_only) ", ASCII-only input" else "", if (vis != null) ", images on" else "" });
     try http.serve(gpa, .{
         .io = io,
         .max_tokens = 8192, // agents often send no limit; their replies run long
@@ -135,6 +143,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .loaded_model = &session,
         .tokenizer = &tok,
         .chat = .{ .ascii_only = ascii_only },
+        .vision = if (vis) |*v| v else null,
         .default_sample = sampleDefaults(arena, readFirst(io, arena, model_dir, &.{"generation_config.json"})),
     }, out);
     return 0;

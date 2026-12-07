@@ -25,6 +25,8 @@ pub const ServerConfig = struct {
     max_tokens: usize = 256,
     default_sample: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 },
     chat: chat.Options = .{},
+    /// The vision encoder, when the model has one and it loaded (images are refused without).
+    vision: ?*const qwen4.vision.Vision = null,
     /// With io, connections get their own threads and generation takes `model_lock`,
     /// so health checks and model lists answer while a long prompt is prefilled.
     io: ?std.Io = null,
@@ -498,7 +500,32 @@ fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize
     return out;
 }
 
-const Prompt = struct { ids: []u32, thinking: bool };
+const Prompt = struct {
+    ids: []u32,
+    thinking: bool,
+    images: [][]u8 = &.{}, // base64, one per <|image_pad|> in ids
+
+    fn deinit(p: Prompt, alloc: std.mem.Allocator) void {
+        alloc.free(p.ids);
+        for (p.images) |im| alloc.free(im);
+        alloc.free(p.images);
+    }
+};
+
+/// Encode the prompt's images (under the model lock), expand each pad to its patch count
+/// and give the session the images. Null when there are none; deinit the result after the
+/// request (the session's images point into it).
+fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: *Prompt) !?qwen4.vision_input.Out {
+    if (prompt.images.len == 0) return null;
+    const v = cfg.vision orelse return error.NoVision;
+    var vis = try qwen4.vision_input.prepare(alloc, v, lm.st.pool, prompt.ids, tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision, prompt.images);
+    errdefer vis.deinit(alloc);
+    const expanded = try alloc.dupe(u32, vis.ids);
+    alloc.free(prompt.ids);
+    prompt.ids = expanded;
+    lm.images = vis.images;
+    return vis;
+}
 
 /// Request body -> prompt token ids. `thinking` says the prompt ends inside an open <think>.
 fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options) !Prompt {
@@ -510,7 +537,9 @@ fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api,
             prompt.ascii_stats.dropped, prompt.ascii_stats.replaced,
         });
     }
-    return .{ .ids = try tok.encodeSegments(alloc, prompt.segments), .thinking = prompt.effort != .off };
+    const images = try alloc.alloc([]u8, prompt.images.len);
+    for (images, prompt.images) |*d, s| d.* = try alloc.dupe(u8, s);
+    return .{ .ids = try tok.encodeSegments(alloc, prompt.segments), .thinking = prompt.effort != .off, .images = images };
 }
 
 // A read EOF can be a client half-close. Only cancel on a socket error or hangup.
@@ -596,7 +625,10 @@ const ChatFailure = struct {
     fn fromError(api: chat.Api, err: anyerror) ChatFailure {
         return switch (err) {
             error.InvalidRequest => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "could not read messages (text content only)"),
-            error.UnsupportedContent => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "only text content is supported (no images, audio or files)"),
+            error.UnsupportedContent => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported content: images must be base64 data (no remote URLs); no audio or files"),
+            error.NoVision => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "this server was started without the vision encoder"),
+            error.InvalidImage, error.BadImage => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "the image could not be decoded (PNG or JPEG, base64)"),
+            error.ImageTooLarge => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "the image is too large"),
             error.UnsupportedRole => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported message role"),
             error.EmptyPrompt => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "prompt contains no tokens"),
             error.ContextTooLong => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "prompt exceeds the context limit (raise it with --ctx)"),
@@ -693,8 +725,11 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
 
         var usage: responses.Usage = .{};
         const raw_out = if (cfg.tokenizer) |tok| blk: {
-            const prompt = try promptIds(alloc, tok, api, req_body, cfg.chat);
-            defer alloc.free(prompt.ids);
+            var prompt = try promptIds(alloc, tok, api, req_body, cfg.chat);
+            defer prompt.deinit(alloc);
+            var vis = try withImages(alloc, cfg, lm, tok, &prompt);
+            defer if (vis) |*o| o.deinit(alloc);
+            defer lm.images = &.{};
             const stop_id = tok.special_to_id.get("<|im_end|>");
             const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample, tok, gp.stops);
             defer alloc.free(gen_ids);
@@ -1084,11 +1119,17 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
         const req_root: ?std.json.ObjectMap = if (req_json) |j| (if (j.value == .object) j.value.object else null) else null;
         request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
-        const prompt = promptIds(alloc, tok, api.?, req_body, cfg.chat) catch |err| {
+        var prompt = promptIds(alloc, tok, api.?, req_body, cfg.chat) catch |err| {
             reportChatFailure(fd, api.?, err, false);
             return;
         };
-        defer alloc.free(prompt.ids);
+        defer prompt.deinit(alloc);
+        var vis = withImages(alloc, cfg, lm, tok, &prompt) catch |err| {
+            reportChatFailure(fd, api.?, err, false);
+            return;
+        };
+        defer if (vis) |*o| o.deinit(alloc);
+        defer lm.images = &.{};
         if (prompt.ids.len == 0 or prompt.ids.len >= lm.max_context) {
             reportChatFailure(fd, api.?, if (prompt.ids.len == 0) error.EmptyPrompt else error.ContextTooLong, false);
             return;
@@ -1224,7 +1265,13 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     const ri = try handleRequest(alloc, cfg, img);
     defer alloc.free(ri.body);
     try std.testing.expectEqualStrings("400 Bad Request", ri.status);
-    try std.testing.expect(std.mem.indexOf(u8, ri.body, "only text content") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ri.body, "no remote URLs") != null);
+    // a real data URL, but this server has no vision encoder
+    const img2 = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,QUJD\"}}]}]}";
+    const ri2 = try handleRequest(alloc, cfg, img2);
+    defer alloc.free(ri2.body);
+    try std.testing.expectEqualStrings("400 Bad Request", ri2.status);
+    try std.testing.expect(std.mem.indexOf(u8, ri2.body, "without the vision encoder") != null);
 
     const req_ant = "POST /v1/messages HTTP/1.1\r\nHost: localhost:8080\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}";
     const r2 = try handleRequest(alloc, cfg, req_ant);

@@ -27,6 +27,7 @@ pub const State = state.State;
 pub const Mtp = @import("mtp.zig").Mtp;
 pub const vision = @import("vision.zig");
 pub const image = @import("image.zig");
+pub const vision_input = @import("vision_input.zig");
 pub const Trace = state.Trace;
 pub const Pool = @import("pool.zig").Pool;
 pub const spec = @import("spec.zig");
@@ -403,5 +404,6 @@ test {
     _ = Mtp;
     _ = vision;
     _ = image;
+    _ = vision_input;
     _ = @import("state.zig");
 }
