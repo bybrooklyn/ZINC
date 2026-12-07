@@ -75,6 +75,40 @@ test "governor: shrinks rung by rung under pressure, grows back when calm" {
     try t.expectEqual(@as(u64, 3), g.grows);
 }
 
+test "governor: overlapping requests (the scheduler) both get in; the governor waits for both" {
+    var f: Fake = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    var bud: Budget = .{};
+    var g = gov.Governor.init(t.io, .{ .slots_ctx = &bud, .set_budget = Budget.set, .budget = 100, .root = f.root });
+    defer g.deinit();
+    g.enter();
+    // a second request while the first decodes: it must not wait for the first to end
+    var done: std.atomic.Value(bool) = .init(false);
+    const S = struct {
+        fn run(gg: *gov.Governor, d: *std.atomic.Value(bool)) void {
+            gg.enter();
+            d.store(true, .release);
+        }
+    };
+    const th = try std.Thread.spawn(.{}, S.run, .{ &g, &done });
+    var waited: usize = 0;
+    while (!done.load(.acquire) and waited < 500) : (waited += 1) try std.Io.sleep(t.io, .fromMilliseconds(2), .awake);
+    const got_in = done.load(.acquire);
+    if (!got_in) g.leave(); // unblock it so the thread ends
+    th.join();
+    try t.expect(got_in);
+    try f.set(3, 0);
+    g.tick(true, 10_000); // critical, but one request still runs
+    g.leave();
+    g.tick(true, 12_000);
+    try t.expectEqual(@as(usize, 100), bud.b);
+    g.leave();
+    var now: u64 = 14_000;
+    while (now < 20_000 and bud.b == 100) : (now += 2000) g.tick(true, now);
+    try t.expectEqual(@as(usize, 0), bud.b);
+}
+
 test "governor: idle experts unlock under pressure and lock again on a request" {
     var f: Fake = .{ .tmp = undefined };
     try f.init();

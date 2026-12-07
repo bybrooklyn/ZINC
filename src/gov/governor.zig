@@ -49,7 +49,7 @@ pub const Governor = struct {
     prev: ?sample.Reading = null,
     psi_fd: ?std.posix.fd_t = null,
     xl: ?XLock = null,
-    gate: std.atomic.Value(u8) = .init(0), // 0 idle, 1 a request, 2 the governor
+    gate: std.atomic.Value(u32) = .init(0), // requests in flight, or gov_held: the governor
     level: std.atomic.Value(u8) = .init(0),
     idle_since: std.atomic.Value(u64) = .init(0),
     shrinks: u64 = 0,
@@ -103,19 +103,28 @@ pub const Governor = struct {
         leave(@ptrCast(@alignCast(p)));
     }
 
-    /// A request starts: wait out a governor action, then lock the experts again if needed.
+    const gov_held = std.math.maxInt(u32);
+
+    /// A request starts (others may be running: the scheduler): wait out a governor
+    /// action, then lock the experts again if needed.
     pub fn enter(g: *Governor) void {
-        while (g.gate.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.Io.sleep(g.io, .fromMilliseconds(1), .awake) catch {};
+        while (true) {
+            const n = g.gate.load(.monotonic);
+            if (n != gov_held and g.gate.cmpxchgWeak(n, n + 1, .acquire, .monotonic) == null) break;
+            if (n == gov_held) std.Io.sleep(g.io, .fromMilliseconds(1), .awake) catch {};
+        }
         if (g.xl) |*x| _ = x.relock(g.level.load(.monotonic) == @backingInt(Level.ok));
     }
 
     pub fn leave(g: *Governor) void {
         g.idle_since.store(nowMs(), .monotonic);
-        g.gate.store(0, .release);
+        var n = g.gate.load(.monotonic); // an unpaired leave must not wrap to gov_held
+        while (n != 0 and n != gov_held) n = g.gate.cmpxchgWeak(n, n - 1, .release, .monotonic) orelse break;
     }
 
+    /// No request running: hold the gate (stored back to 0 after).
     fn tryGate(g: *Governor) bool {
-        return g.gate.cmpxchgStrong(0, 2, .acquire, .monotonic) == null;
+        return g.gate.cmpxchgStrong(0, gov_held, .acquire, .monotonic) == null;
     }
 
     fn loop(g: *Governor) void {

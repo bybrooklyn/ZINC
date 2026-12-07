@@ -590,3 +590,27 @@ test "scheduler: a BF16 and an NVFP4 conversation in one batch, each as alone" {
         try testing.expectEqualSlices(u32, want, c.got.items);
     }
 }
+
+test "scheduler: overlapping requests through the governor's gate (serve's wiring)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    const gov = @import("../gov/governor.zig");
+    var g = gov.Governor.init(testing.io, .{ .psi_trigger = false });
+    defer g.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    slots.hook = g.hook();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    try s.start();
+    var cs = [_]Client{ .{ .prompt = long[0..30] }, .{ .prompt = &.{ 11, 22, 33 }, .max = 20 } };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try runAll(s, &rig.model, &cs);
+    for (&cs) |*c| try testing.expectEqual(@as(?anyerror, null), c.err);
+    try testing.expect(s.max_batch >= 2);
+    try testing.expectEqual(@as(u32, 0), g.gate.load(.acquire));
+    g.leave(); // unpaired: stays open
+    try testing.expectEqual(@as(u32, 0), g.gate.load(.acquire));
+}
