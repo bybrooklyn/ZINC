@@ -107,16 +107,22 @@ fn isAllowedLocalOrigin(req: []const u8) bool {
     return hosts == 1 and origins <= 1;
 }
 
-fn parseContentLength(req_hdrs: []const u8) usize {
+/// Content-Length (0 when absent). Digits only; repeats must agree; too big for usize
+/// is TooLarge.
+fn parseContentLength(req_hdrs: []const u8) error{ BadLength, TooLarge }!usize {
+    var found: ?usize = null;
     var lines = std.mem.splitSequence(u8, req_hdrs, "\r\n");
     while (lines.next()) |line| {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        if (std.ascii.eqlIgnoreCase(line[0..colon], "Content-Length")) {
-            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            return std.fmt.parseInt(usize, val, 10) catch 0;
-        }
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), "Content-Length")) continue;
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (val.len == 0) return error.BadLength;
+        for (val) |ch| if (!std.ascii.isDigit(ch)) return error.BadLength;
+        const n = std.fmt.parseInt(usize, val, 10) catch return error.TooLarge;
+        if (found != null and found.? != n) return error.BadLength;
+        found = n;
     }
-    return 0;
+    return found orelse 0;
 }
 
 pub fn appendJsonEscaped(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
@@ -1018,8 +1024,14 @@ fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void
         if (hdr_end == null) {
             if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |p| {
                 hdr_end = p + 4;
-                const cl = parseContentLength(req_buf.items[0..p]);
-                expected_total = hdr_end.? + cl;
+                const cl = parseContentLength(req_buf.items[0..p]) catch |err| switch (err) {
+                    error.BadLength => {
+                        sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"invalid Content-Length\"}}");
+                        return;
+                    },
+                    error.TooLarge => max_req_bytes,
+                };
+                expected_total = std.math.add(usize, hdr_end.?, cl) catch max_req_bytes + 1;
                 if (expected_total > max_req_bytes) {
                     sendHttp(cfd, "413 Payload Too Large", "application/json", "{\"error\":{\"message\":\"request exceeds 16 MiB limit\"}}");
                     return;
@@ -1280,6 +1292,31 @@ test "Host and Origin must name localhost exactly, once" {
         defer alloc.free(r.body);
         try std.testing.expectEqualStrings(if (i < ok.len) "200 OK" else "403 Forbidden", r.status);
     }
+}
+
+/// Send `req` to connection() over a socketpair; the reply must start with `status`.
+fn expectConnection(cfg: ServerConfig, req: []const u8, status: []const u8) !void {
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    try writeAll(fds[1], req);
+    _ = std.c.shutdown(fds[1], std.c.SHUT.WR);
+    connection(std.testing.allocator, cfg, fds[0]); // closes fds[0]
+    var buf: [256]u8 = undefined;
+    const n = std.c.read(fds[1], &buf, buf.len);
+    try std.testing.expect(n > 0);
+    try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 ");
+    try std.testing.expectStringStartsWith(buf["HTTP/1.1 ".len..@intCast(n)], status);
+}
+
+test "Content-Length: overflow is 413, garbage or conflicting values are 400" {
+    const get = "GET /health HTTP/1.1\r\nHost: localhost\r\n";
+    try expectConnection(.{}, get ++ "Content-Length: 0\r\n\r\n", "200 OK");
+    try expectConnection(.{}, get ++ "Content-Length: 18446744073709551615\r\n\r\n", "413");
+    try expectConnection(.{}, get ++ "Content-Length: 99999999999999999999999\r\n\r\n", "413");
+    try expectConnection(.{}, get ++ "Content-Length: abc\r\n\r\n", "400");
+    try expectConnection(.{}, get ++ "Content-Length: +0\r\n\r\n", "400");
+    try expectConnection(.{}, get ++ "Content-Length: 0\r\nContent-Length: 5\r\n\r\n", "400");
 }
 
 test "GET / serves the web UI" {
