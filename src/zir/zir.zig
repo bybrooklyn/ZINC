@@ -3,10 +3,12 @@ pub const manifest = @import("manifest.zig");
 pub const build = @import("build.zig");
 pub const verify = @import("verify.zig");
 pub const rowq = @import("../quant/rowq.zig"); // codecs of q8g128/q4g32 entries
+pub const stamp = @import("stamp.zig");
 
 test {
     _ = @import("manifest.zig");
     _ = @import("build.zig");
     _ = @import("verify.zig");
+    _ = @import("stamp.zig");
     _ = @import("zir_test.zig");
 }

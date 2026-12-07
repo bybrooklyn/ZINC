@@ -3,6 +3,7 @@ const std = @import("std");
 const mf = @import("manifest.zig");
 const diag = @import("../qwen4/diag.zig");
 const bpx = @import("../qwen4/bpx.zig");
+const stamp = @import("stamp.zig");
 
 pub const Package = struct {
     parsed: std.json.Parsed(mf.Manifest),
@@ -37,7 +38,7 @@ pub fn shardPath(buf: []u8, dir: []const u8, s: mf.Shard) ![]const u8 {
 
 pub const Report = struct { shards: usize = 0, bytes: u64 = 0, manifest_sha256: [64]u8 = undefined };
 
-/// Re-hash every shard, then check the experts header against the manifest.
+/// Re-hash every shard, check the experts header against the manifest, then write the stamp.
 pub fn verify(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, log: ?*std.Io.Writer) !Report {
     var pkg = try open(io, gpa, dir);
     defer pkg.deinit();
@@ -59,6 +60,7 @@ pub fn verify(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, log: ?*std.Io
     }
     if (log) |w| try w.writeByte('\n');
     if (mf.component(m, "experts")) |c| for (c.entries) |*e| if (e.kind == .q4zb) try checkExperts(io, dir, m, e);
+    try stamp.write(io, gpa, dir, pkg.raw, m); // loading checks this instead of the hashes
     return r;
 }
 

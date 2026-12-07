@@ -9,7 +9,7 @@ const usage =
     \\                     [--ple-codec q8g128|q4g32] [--shard-mib N] [--repo ID] [--revision SHA]
     \\       q4z zir verify DIR
     \\  build packs the raw checkpoint and a Q4ZB experts file into content-addressed shards
-    \\  and a manifest; verify re-hashes every shard. The engine cannot load a package yet.
+    \\  and a manifest; verify re-hashes every shard and writes the stamp that loading checks.
     \\
 ;
 

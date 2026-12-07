@@ -4,6 +4,7 @@ const testing = std.testing;
 const mf = @import("manifest.zig");
 const zb = @import("build.zig");
 const zv = @import("verify.zig");
+const stamp = @import("stamp.zig");
 const bpx = @import("../qwen4/bpx.zig");
 const gpu = @import("../qwen4/gpu.zig");
 const rowq = @import("../quant/rowq.zig");
@@ -214,6 +215,38 @@ test "zir: a flipped byte or a missing shard fails verification" {
     try testing.expectError(error.ShardSize, zv.verify(io, testing.allocator, f.opts.out_dir, null));
     try std.Io.Dir.cwd().deleteFile(io, s0);
     try testing.expectError(error.MissingShard, zv.verify(io, testing.allocator, f.opts.out_dir, null));
+}
+
+test "zir: verify writes a stamp; a missing, stale or damaged stamp is refused" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const dir = f.opts.out_dir;
+    _ = try zb.build(io, gpa, &f.opts, null);
+    var pkg = try zv.open(io, gpa, dir);
+    defer pkg.deinit();
+    const m = pkg.manifest();
+    try testing.expectError(error.NotVerified, stamp.check(io, gpa, dir, pkg.raw, m));
+    _ = try zv.verify(io, gpa, dir, null);
+    try stamp.check(io, gpa, dir, pkg.raw, m);
+    // another manifest than the one verified
+    const other = try std.mem.concat(gpa, u8, &.{ pkg.raw, " " });
+    defer gpa.free(other);
+    try testing.expectError(error.StaleStamp, stamp.check(io, gpa, dir, other, m));
+    // a shard touched after the verify (same size: only the mtime shows it)
+    const a = f.arena.allocator();
+    const s0 = f.path(try std.fmt.allocPrint(a, "pkg/shards/{s}", .{m.shards[2].sha256}));
+    const sf = try std.Io.Dir.cwd().openFile(io, s0, .{ .mode = .read_write });
+    const st = try sf.stat(io);
+    try sf.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = st.mtime.nanoseconds - 1_000_000_000 } } });
+    sf.close(io);
+    try testing.expectError(error.StaleStamp, stamp.check(io, gpa, dir, pkg.raw, m));
+    _ = try zv.verify(io, gpa, dir, null);
+    try stamp.check(io, gpa, dir, pkg.raw, m);
+    // a damaged stamp
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f.path("pkg/" ++ stamp.file_name), .data = "zir-stamp 1\ngarbage\n" });
+    try testing.expectError(error.StaleStamp, stamp.check(io, gpa, dir, pkg.raw, m));
 }
 
 /// Parse the built manifest, change it with `edit`, and expect mf.parse to refuse it.
