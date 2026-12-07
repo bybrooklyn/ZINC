@@ -47,6 +47,9 @@ pub const min_pixels = 65536;
 /// The reference allows 16.7M pixels; the CPU encoder's attention holds 16384 patches, so
 /// images are capped at 2048 x 2048 (4.2M pixels).
 pub const max_pixels = 2048 * 2048;
+/// The budget unless set (serve --image-max-pixels): 1024 image tokens, like a 1024 x 1024
+/// image. A screenshot at full size is 7000+ patches: tens of seconds of CPU encoding.
+pub const default_max_pixels = 1024 * 1024;
 
 /// Python's round(): halves go to the even neighbour.
 fn roundHalfEven(x: f64) f64 {
@@ -136,8 +139,8 @@ fn resampleAxis(a: std.mem.Allocator, src: []const u8, n_in: usize, n_out: usize
 
 /// RGB8 pixels (h x w x 3) -> patches [gh * gw][3 * 16 * 16] in 2x2-merge-block order, scaled
 /// to [-1, 1]. Returns gh and gw (in patches).
-pub fn patches(a: std.mem.Allocator, rgb: []const u8, h: usize, w: usize, out: *std.ArrayList(f32)) ![2]usize {
-    const t = try smartResize(h, w, max_pixels);
+pub fn patches(a: std.mem.Allocator, rgb: []const u8, h: usize, w: usize, max_px: usize, out: *std.ArrayList(f32)) ![2]usize {
+    const t = try smartResize(h, w, std.math.clamp(max_px, min_pixels, max_pixels));
     const th = t[0];
     const tw = t[1];
     // Planar RGB8, then resize rows (width) and columns (height).
@@ -371,7 +374,7 @@ test "patches: a flat image stays flat, in merge-block order, scaled to [-1, 1]"
     };
     var out: std.ArrayList(f32) = .empty;
     defer out.deinit(a);
-    const g = try patches(a, rgb, h, w, &out);
+    const g = try patches(a, rgb, h, w, max_pixels, &out);
     try std.testing.expectEqual([2]usize{ 16, 20 }, g);
     const pd = 3 * 16 * 16;
     // patch 1 is (row 0, col 1), patch 2 is (row 1, col 0), patch 4 is (row 0, col 2)
