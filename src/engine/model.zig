@@ -509,6 +509,7 @@ test {
     _ = @import("xpf_test.zig");
     _ = @import("pf_attn_test.zig");
     _ = @import("ttft_test.zig");
+    _ = @import("ple_drop_test.zig");
     _ = @import("linalg.zig");
     _ = @import("gptq.zig");
     _ = @import("refine.zig");

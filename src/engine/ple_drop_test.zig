@@ -1,0 +1,64 @@
+//! Rows taken into the row cache give their file pages back (ple.dropRow, filemap.drop),
+//! checked with mincore: a PLE table far larger than RAM must not push a mapped experts
+//! file out of the page cache.
+const std = @import("std");
+const testing = std.testing;
+const ple = @import("ple.zig");
+const Mat = @import("mat.zig").Mat;
+const Checkpoint = @import("model.zig").Checkpoint;
+
+extern "c" fn mincore(addr: *anyopaque, len: usize, vec: [*]u8) c_int;
+extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
+
+fn resident(b: []const u8) !usize {
+    const page = std.heap.pageSize();
+    const lo = @intFromPtr(b.ptr) & ~(page - 1);
+    const n = (@intFromPtr(b.ptr) + b.len - lo + page - 1) / page;
+    var vec: [64]u8 = undefined;
+    if (mincore(@ptrFromInt(lo), n * page, &vec) != 0) return error.Mincore;
+    var k: usize = 0;
+    for (vec[0..n]) |v| k += v & 1;
+    return k;
+}
+
+test "PLE rows copied into the cache leave the page cache (mincore); others stay" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cols = 2048;
+    const rows = 64; // 4 KB BF16 rows: a page each
+    const data = try a.alloc(u8, rows * cols * 2);
+    defer a.free(data);
+    @memset(data, 0x3f);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "t.bin", .data = data });
+    std.c.sync(); // clean pages, as a model file's
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/t.bin", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    // start cold, read at random (as the table is): one small page cache folio a row
+    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY });
+    defer _ = std.c.close(fd);
+    _ = posix_fadvise(fd, 0, 0, 4);
+    var ck = Checkpoint.init(a);
+    defer ck.deinit();
+    const map = try ck.mapFile(testing.io, path);
+    var p: ple.Ple = undefined;
+    p.shards = &.{Mat{ .enc = .bf16, .rows = rows, .cols = cols, .data = map }};
+    p.tables = &.{};
+    p.rows_per_shard = rows;
+    p.shards[0].randomAccess();
+    const a_row = ple.rowBytes(&p, 5);
+    const b_row = ple.rowBytes(&p, 40);
+    std.mem.doNotOptimizeAway(a_row[0] ^ a_row[a_row.len - 1] ^ b_row[0] ^ b_row[b_row.len - 1]);
+    try testing.expectEqual(@as(usize, 1), try resident(a_row));
+    ple.dropRow(&p, 5);
+    try testing.expectEqual(@as(usize, 0), try resident(a_row));
+    try testing.expectEqual(@as(usize, 1), try resident(b_row)); // not dropped
+    try testing.expectEqual(@as(u8, 0x3f), a_row[100]); // reads back from the file
+    // bytes outside any model file mapping are left alone
+    const anon = try a.alloc(u8, 3 * 4096);
+    defer a.free(anon);
+    @memset(anon, 7);
+    @import("filemap.zig").drop(anon[4096..][0..4096]);
+    try testing.expectEqual(@as(u8, 7), anon[5000]);
+}

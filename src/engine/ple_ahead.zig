@@ -75,6 +75,7 @@ pub const Ahead = struct {
             const src = ple.rowBytes(a.p, r);
             @memcpy(buf[0..src.len], src); // the slow part: the row's pages read in
             cache.put(r, buf[0..src.len]);
+            ple.dropRow(a.p, r);
         }
     }
 };

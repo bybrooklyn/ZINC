@@ -103,6 +103,7 @@ const Shards = struct {
             const mp = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
             errdefer std.posix.munmap(mp);
             try s.ck.mappings.append(s.ck.arena.allocator(), mp);
+            @import("../engine/filemap.zig").add(mp, f.handle, 0);
             s.maps[p.shard] = mp;
             s.ck.ident +%= std.hash.Wyhash.hash(0, s.m.shards[p.shard].sha256); // content-named
         }

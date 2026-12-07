@@ -82,6 +82,7 @@ pub const Warm = struct {
                         var buf: [ple.max_row_bytes]u8 = undefined;
                         @memcpy(buf[0..b.len], b); // not under the set's lock
                         cc.put(r, buf[0..b.len]);
+                        ple.dropRow(p, r);
                     }
                 }
             };

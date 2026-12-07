@@ -150,6 +150,17 @@ fn gatherWith(c: *const Config, st: *const State, p: *const Ple, hist: []const u
     }
 }
 
+/// ZINC_PLE_DROP=0 (or this, false): rows copied into the row cache keep their file pages.
+pub var drop: ?bool = null;
+
+/// Row r is in the row cache now: its file pages go back (filemap.drop), so a table far
+/// larger than RAM does not fill the page cache and push a mapped experts file out (a cold
+/// expert layer costs a short prompt ~40+ ms, zn bench prefill ZINC_BENCH_COLD).
+pub fn dropRow(p: *const Ple, r: usize) void {
+    if (drop == null) drop = if (std.c.getenv("ZINC_PLE_DROP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    if (drop.?) @import("filemap.zig").drop(rowBytes(p, r));
+}
+
 /// Global row r's stored bytes (a table's encoded row, else the BF16 row).
 pub fn rowBytes(p: *const Ple, r: usize) []const u8 {
     const s = r / p.rows_per_shard;
@@ -167,6 +178,7 @@ fn readRow(st: *const State, p: *const Ple, r: usize, out: []f32) void {
         if (!cc.get(r, raw)) {
             @memcpy(raw, rowBytes(p, r));
             cc.put(r, raw);
+            dropRow(p, r);
         }
         if (p.tables.len != 0) return rowq.decodeRow(p.tables[0].codec, raw, out);
         const one: Mat = .{ .enc = p.shards[s].enc, .rows = 1, .cols = p.row_dim, .data = raw };

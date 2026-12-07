@@ -55,7 +55,10 @@ pub const Checkpoint = struct {
     }
 
     pub fn deinit(self: *Checkpoint) void {
-        for (self.mappings.items) |m| std.posix.munmap(m);
+        for (self.mappings.items) |m| {
+            @import("filemap.zig").remove(m);
+            std.posix.munmap(m);
+        }
         self.arena.deinit();
         self.* = undefined;
     }
@@ -96,6 +99,7 @@ pub const Checkpoint = struct {
         const m = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
         errdefer std.posix.munmap(m);
         try self.mappings.append(self.arena.allocator(), m);
+        @import("filemap.zig").add(m, f.handle, 0);
         self.file_bytes += len;
         return m;
     }
