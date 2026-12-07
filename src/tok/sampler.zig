@@ -367,6 +367,7 @@ test "the nucleus from the band is the one from the best 1024, weights and all" 
     const r = prng.random();
     const xs = try a.alloc(f32, 3000);
     defer a.free(xs);
+    var compared: usize = 0;
     for (0..200) |round| {
         for (xs) |*v| v.* = if (r.uintLessThan(u8, 9) == 0) @floatFromInt(r.uintLessThan(u8, 3)) else r.floatNorm(f32) * 2;
         for (0..1 + round % 20) |_| xs[r.uintLessThan(usize, xs.len)] = 6 + r.float(f32) * 10 * @as(f32, @floatFromInt(round % 3));
@@ -393,5 +394,7 @@ test "the nucleus from the band is the one from the best 1024, weights and all" 
         } else continue; // past 1024: the full sort, as before
         try std.testing.expectEqual(cum, mg);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.items[0..n]), std.mem.sliceAsBytes(got.items));
+        compared += 1;
     }
+    try std.testing.expect(compared >= 150);
 }
