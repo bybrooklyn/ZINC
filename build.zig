@@ -115,6 +115,19 @@ pub fn build(b: *std.Build) void {
     pages_run.addPassthruArgs();
     b.step("bench-kv-pages", "Time attention over paged against contiguous KV").dependOn(&pages_run.step);
 
+    const gptq_bench = b.addExecutable(.{
+        .name = "bench-gptq",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_gptq.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    gptq_bench.root_module.addIncludePath(b.path("src"));
+    gptq_bench.root_module.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
+    b.step("bench-gptq", "Time GPTQ of synthetic experts at the real shapes").dependOn(&b.addRunArtifact(gptq_bench).step);
+
     const tests = b.addTest(.{ .root_module = lib });
     b.step("test", "Run unit, property, and oracle tests").dependOn(&b.addRunArtifact(tests).step);
 
