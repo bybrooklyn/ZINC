@@ -22,6 +22,8 @@ Things that are decided enough to build on are in `01-decisions.md`. Updated **2
 
 ## Closed
 
+- **Which chat template is right?** The base model's (`Qwen/Qwen4-35B-A3B`), which `src/tok/chat.zig` follows and `src/testdata/chat_cases.json` checks byte for byte on 12 request shapes. The OBLITERATED edit is weight-only, so the format did not change. The `chat_template.jinja` shipped in the OBLITERATED folder is a simplified rewrite (no think handling, `{%-` strips the newlines after `<|im_end|>`) and must not be used. (Audit 2026-12-06.)
+
 - ~~**Free RAM on a normal day (was 0).**~~ 30 GB with a busy desktop runs the 12.97 GiB bitplane experts; the cost is page-fault swings, not refusal. See open item 1.
 - ~~**Name (was 2).**~~ `q4z`, project Zinc (was `qwen4.zig`).
 - ~~**Domain LoRA (was 3).**~~ Out of scope.
