@@ -40,6 +40,7 @@ pub const grammar_vocab = @import("tok/grammar_vocab.zig");
 pub const grammar_fixture = @import("tok/grammar_fixture.zig");
 pub const grammar_req = @import("tok/grammar_req.zig");
 pub const http = @import("server/http.zig");
+pub const tools = @import("tools/tools.zig");
 pub const responses = @import("server/responses.zig");
 pub const stops = @import("server/stops.zig");
 pub const ui_embed = @import("server/ui_embed.zig");
