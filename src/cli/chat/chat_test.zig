@@ -87,6 +87,7 @@ test "chat turns on the tiny model reuse the prefix; retry, undo, stop, save and
     try std.testing.expect(try c.line("/max 64"));
     try std.testing.expect(try c.line("go on"));
     c.disp.poll = null;
+    const goon = eng.last;
     try std.testing.expect(eng.last.tokens <= 2);
     try std.testing.expectEqual(eng.last.tokens == 2, eng.last.interrupted);
     try std.testing.expectEqual(@as(usize, 6), c.convo.msgs.items.len);
@@ -106,6 +107,13 @@ test "chat turns on the tiny model reuse the prefix; retry, undo, stop, save and
     const loaded = try c.convo.toJson(gpa);
     defer gpa.free(loaded);
     try std.testing.expectEqualStrings(saved, loaded);
+
+    // a turn on another conversation resets the session; the saved states survive it
+    try std.testing.expect(try c.line("/clear"));
+    try std.testing.expect(try c.line("zzz"));
+    try std.testing.expect(try c.line(try std.fmt.allocPrint(arena, "/load {s}", .{path})));
+    try std.testing.expect(try c.line("more"));
+    try std.testing.expect(eng.last.reused >= goon.prompt);
 
     // without saved states a retry prefills everything again
     eng.dropMarks();

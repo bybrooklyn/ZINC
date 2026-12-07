@@ -182,6 +182,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     const color = !o.no_color and term.fancy(1);
     var c = repl.Chat.init(gpa, io, &eng, stdout, color);
     defer c.deinit();
+    if (one_shot) { // only the reply on stdout
+        c.log = stderr;
+        c.log_color = false;
+    }
     c.disp.show_thinking = o.show_thinking;
     c.disp.width = if (out_tty) term.width(1) else 80;
     c.info = .{
@@ -206,12 +210,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
 
     if (one_shot) {
         if (o.image) |path| {
-            c.disp.out = stderr;
             try c.attach(path);
-            c.disp.out = stdout;
             if (c.image == null) return @backingInt(config.ExitCode.usage);
         }
-        return loop.oneShot(&c, message, stderr);
+        return loop.oneShot(&c, message);
     }
     try c.banner();
     const hist_path = try std.fmt.allocPrint(arena, "{s}/{s}/chat_history", .{ home, config.dataDirName(io, home) });

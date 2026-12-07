@@ -8,9 +8,7 @@ const View = @import("view.zig").View;
 const Chat = @import("repl.zig").Chat;
 const History = ed_zig.History;
 
-pub fn oneShot(c: *Chat, msg: []const u8, log: *std.Io.Writer) !u8 {
-    c.log = log;
-    c.log_color = false;
+pub fn oneShot(c: *Chat, msg: []const u8) !u8 {
     c.send(msg) catch |e| {
         if (e == error.ReplyFailed) return 1;
         return e;

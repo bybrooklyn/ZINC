@@ -133,7 +133,7 @@ pub const Chat = struct {
                     try c.note("system: {s}", .{if (c.convo.system.len > 0) c.convo.system else "(none)"});
                 } else {
                     try c.convo.setSystem(if (std.mem.eql(u8, s, "-")) "" else s);
-                    try c.note("system prompt {s}", .{if (c.convo.system.len > 0) "set" else "dropped"});
+                    if (!c.quiet) try c.note("system prompt {s}", .{if (c.convo.system.len > 0) "set" else "dropped"});
                 }
             },
             .think => |t| switch (t orelse {
