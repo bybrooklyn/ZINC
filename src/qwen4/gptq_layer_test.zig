@@ -168,3 +168,24 @@ test "tiny model: GPTQ experts load and beat imatrix RTN on KL" {
     std.debug.print("tiny KL: imatrix RTN {e:.3}, GPTQ {e:.3}\n", .{ kl_rtn, kl_gptq });
     try testing.expect(kl_gptq > 0 and kl_gptq < kl_rtn);
 }
+
+test "probe runs on the tiny model and reports every matrix" {
+    const gpa = testing.allocator;
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(mz.testdata.model);
+    var model = try mz.Model.init(gpa, &ckpt, mz.testdata.config);
+    defer model.deinit();
+    var prng = std.Random.DefaultPrng.init(32);
+    const ids = try gpa.alloc(u32, 600);
+    defer gpa.free(ids);
+    for (ids) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var st = try mz.State.init(gpa, &model);
+    defer st.deinit();
+    st.bf16_experts = true;
+    var buf: std.Io.Writer.Allocating = .init(gpa);
+    defer buf.deinit();
+    try @import("gptq_probe.zig").run(gpa, null, &model, &st, ids, 2, .{ .window = 200, .chunk = 64 }, 4, &.{ 4, 8 }, &buf.writer);
+    const s = buf.written();
+    try testing.expect(std.mem.indexOf(u8, s, "all held out") != null and std.mem.indexOf(u8, s, "down 8-bit") != null);
+}

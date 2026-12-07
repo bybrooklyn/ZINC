@@ -18,7 +18,7 @@ const Stats = @import("xwrite.zig").Stats;
 pub const Options = struct {
     damp: f32 = 0.01,
     /// Pseudo-tokens of the layer-average Hessian mixed into each expert's.
-    prior: f32 = 8,
+    prior: f32 = 64,
     /// Experts with fewer tokens get imatrix RTN (diag(H) importance).
     min_tokens: usize = 8,
     window: usize = 2048,
@@ -143,6 +143,14 @@ pub fn avgGram(gpa: std.mem.Allocator, pool: ?*Pool, parts: []const []const f32,
     return out;
 }
 
+/// avgGram of the rows of x [n x d], cut in 64 slices.
+pub fn avgRows(gpa: std.mem.Allocator, pool: ?*Pool, x: []const f32, d: usize) ![]f32 {
+    var parts: [64][]const f32 = undefined;
+    const n = x.len / d;
+    for (&parts, 0..) |*p, i| p.* = x[i * n / 64 * d .. (i + 1) * n / 64 * d];
+    return avgGram(gpa, pool, &parts, d);
+}
+
 /// H for inputs x [n x d] (lower), blended with the layer average; xt gets X^T.
 fn buildH(x: []const f32, n: usize, d: usize, avg: ?[]const f32, prior: f32, xt: []f32, h: []f32) void {
     gptq.gram(x, n, d, xt, h);
@@ -260,15 +268,11 @@ pub const Totals = struct { gate_up: Stats = .{}, down: Stats = .{}, rtn: usize 
 pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usize, col: *const Collector, o: Options, target: Target, buf: []u8) !Totals {
     const c = &m.cfg;
     const E = c.num_experts;
-    const H = c.hidden_size;
-    const parts = try gpa.alloc([]const f32, @max(E, 64));
-    defer gpa.free(parts);
-    // every token's input, in 64 slices of whole rows
-    const nt = col.all.items.len / H;
-    for (parts[0..64], 0..) |*p, i| p.* = col.all.items[i * nt / 64 * H .. (i + 1) * nt / 64 * H];
-    const avg_gu = try avgGram(gpa, pool, parts[0..64], H);
+    const avg_gu = try avgRows(gpa, pool, col.all.items, c.hidden_size);
     defer gpa.free(avg_gu);
-    for (parts[0..E], col.act) |*p, a| p.* = a.items;
+    const parts = try gpa.alloc([]const f32, E);
+    defer gpa.free(parts);
+    for (parts, col.act) |*p, a| p.* = a.items;
     const avg_dn = try avgGram(gpa, pool, parts[0..E], c.moe_inter);
     defer gpa.free(avg_dn);
     const Job = struct {
