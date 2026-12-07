@@ -75,10 +75,9 @@ test "fuzz: the router, no model" {
 test "fuzz: chat over a socket through the tiny model" {
     const gpa = std.testing.allocator;
     try http.ignoreSigpipe(null);
-    var tok = try bpe.Tokenizer.loadHuggingFaceJson(gpa,
-        \\{"added_tokens":[{"id":4,"content":"<|im_end|>","special":true}],
-        \\ "model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"hi":3},"merges":[]}}
-    );
+    const tok_json = try outputTokenizer(gpa);
+    defer gpa.free(tok_json);
+    var tok = try bpe.Tokenizer.loadHuggingFaceJson(gpa, tok_json);
     defer tok.deinit();
     var ckpt = engine.Checkpoint.init(gpa);
     defer ckpt.deinit();
@@ -88,7 +87,7 @@ test "fuzz: chat over a socket through the tiny model" {
     var session = try engine.Session.init(gpa, &model, null);
     defer session.deinit();
     session.max_context = 256;
-    const cfg: http.ServerConfig = .{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = 2, .api_key = "k", .read_timeout_ms = 2000 };
+    const cfg: http.ServerConfig = .{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = 16, .api_key = "k", .read_timeout_ms = 2000 };
     const chat_fuzz = @import("../tok/chat_fuzz.zig");
     var cases = try chat_fuzz.seeds(gpa);
     defer cases.deinit();
@@ -98,22 +97,58 @@ test "fuzz: chat over a socket through the tiny model" {
     try bodies.appendSlice(gpa, &.{ "{\"stream\":true,\"max_tokens\":2,\"stop\":[\"a\"],\"seed\":1,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}", "{\"stream\":true,\"input\":\"abc\",\"stream_options\":{\"include_usage\":true}}" });
     var ctx: ModelCtx = .{ .cfg = cfg };
     try fuzz.run("http_model", bodies.items, .{ .iters = 30, .json = true }, &ctx, modelOne);
-    if (fuzz.itersFor(30) > 1000) std.debug.print("http_model: {d} of {d} replies were 200\n", .{ ctx.ok, ctx.n });
+    if (fuzz.itersFor(30) > 1000) std.debug.print("http_model: {d} of {d} replies were 200; {d} had tool calls, {d} reasoning\n", .{ ctx.ok, ctx.n, ctx.calls, ctx.think });
 }
 
-const ModelCtx = struct { cfg: http.ServerConfig, ok: usize = 0, n: usize = 0 };
+const ModelCtx = struct { cfg: http.ServerConfig, ok: usize = 0, n: usize = 0, calls: usize = 0, think: usize = 0 };
 
-/// One body to each chat route, framed by EOF.
+/// One body to each chat route, as sent and streamed, framed by EOF.
 fn modelOne(c: *ModelCtx, a: std.mem.Allocator, body: []const u8) !void {
-    for ([_][]const u8{ "/v1/chat/completions", "/v1/messages", "/v1/responses" }) |route| {
-        const req = try std.mem.concat(a, u8, &.{ "POST ", route, " HTTP/1.1\r\nHost: localhost\r\nx-api-key: k\r\n\r\n", body });
+    const streamed = if (body.len > 0 and body[0] == '{') try std.mem.concat(a, u8, &.{ "{\"stream\":true,", body[1..] }) else try a.dupe(u8, body);
+    defer a.free(streamed);
+    for (0..6) |i| {
+        const route = ([_][]const u8{ "/v1/chat/completions", "/v1/messages", "/v1/responses" })[i % 3];
+        const req = try std.mem.concat(a, u8, &.{ "POST ", route, " HTTP/1.1\r\nHost: localhost\r\nx-api-key: k\r\n\r\n", if (i < 3) body else streamed });
         defer a.free(req);
         const reply = try exchange(a, c.cfg, req);
         defer std.testing.allocator.free(reply);
         if (!std.mem.startsWith(u8, reply, "HTTP/1.1 ")) return error.Invariant;
         c.n += 1;
         c.ok += @intFromBool(std.mem.startsWith(u8, reply, "HTTP/1.1 200"));
+        // the live streams and replies build JSON by hand: each must parse
+        const split = std.mem.indexOf(u8, reply, "\r\n\r\n") orelse return error.Invariant;
+        const head = reply[0..split];
+        c.calls += @intFromBool(std.mem.indexOf(u8, reply, "\"arguments\"") != null or std.mem.indexOf(u8, reply, "tool_use") != null);
+        c.think += @intFromBool(std.mem.indexOf(u8, reply, "reasoning") != null or std.mem.indexOf(u8, reply, "thinking_delta") != null);
+        const rest = reply[split + 4 ..];
+        if (std.mem.indexOf(u8, head, "text/event-stream") != null) {
+            try expectSse(a, rest);
+        } else if (std.mem.indexOf(u8, head, "application/json") != null) try fuzz.expectJson(a, rest);
     }
+}
+
+/// A 320-token vocabulary (the tiny model's) whose random output is full of thinking,
+/// tool calls, quotes, backslashes and control bytes.
+fn outputTokenizer(gpa: std.mem.Allocator) ![]u8 {
+    // ids 8..59 are specials, tool-call tags on most, so whole calls turn up in 16 tokens
+    const specials = [_][]const u8{ "<think>", "</think>", "<tool_call>", "</tool_call>" };
+    // JSON-escaped vocabulary strings
+    const pieces = [_][]const u8{ "<function=f>\\n", "<parameter=x>\\n", "</parameter>\\n", "</function>\\n", "\\\"", "\\\\", "\\n", "\\u0001", "{\\\"name\\\":", "\\u00e6", "\\u0120" };
+    var b: std.ArrayList(u8) = .empty;
+    errdefer b.deinit(gpa);
+    try b.appendSlice(gpa, "{\"added_tokens\":[{\"id\":7,\"content\":\"<|im_end|>\",\"special\":true}");
+    for (8..60) |id| try b.print(gpa, ",{{\"id\":{d},\"content\":\"{s}\",\"special\":true}}", .{ id, specials[if (id < 10) id - 8 else 2 + id % 2] });
+    try b.appendSlice(gpa, "],\"model\":{\"vocab\":{");
+    var first = true;
+    for (0..320) |id| {
+        if (id >= 7 and id < 60) continue;
+        if (!first) try b.append(gpa, ',');
+        first = false;
+        const p = pieces[id % pieces.len]; // keys made unique by the id
+        if (id < pieces.len) try b.print(gpa, "\"{s}\":{d}", .{ p, id }) else try b.print(gpa, "\"{s}t{d}\":{d}", .{ p, id, id });
+    }
+    try b.appendSlice(gpa, "},\"merges\":[]}}");
+    return b.toOwnedSlice(gpa);
 }
 
 fn formatOne(_: void, a: std.mem.Allocator, in: []const u8) !void {
