@@ -27,6 +27,8 @@ pub fn measure(gpa: std.mem.Allocator, model: *const qwen4.Model, st: *qwen4.Sta
     }
     for (refs) |ref| {
         st.reset(model);
+        // the device keeps its own GDN state and KV mirror: send the fresh state over
+        if (st.dev) |d| try d.push(st);
         rs[n] = try kld.compare(gpa, model, st, ref, fp, progress);
         n += 1;
         if (progress) |p| try p.writeAll("\n");

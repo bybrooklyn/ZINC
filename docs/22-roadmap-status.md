@@ -55,6 +55,8 @@ listed separately; nothing below is claimed faster until measured.
 | Prefill, 8,029 tokens | 242-254 tok/s (earlier: 65 tok/s) |
 | Launch fusions (`Q4Z_NO_FUSE=1` A/B, GPU attention on) | 52.2-54.2 vs 52.6-54.1 tok/s: within noise (~0.1 ms of ~19 ms a token) |
 | Quality, `q4z kld` (511 positions vs BF16 reference) | CPU attention: KL 0.1019, top-1 86.9%, ppl 6.374; GPU attention: KL 0.1037, top-1 86.3%, ppl 6.375 (reference 6.340): same within run-to-run noise |
+| Quality gate, first real run (512 tokens a set, bitplane experts) | FAILED (exit 3). code: KL 0.063, top-1 93.7%, ppl 1.991 -> 1.974; math: KL 0.041, top-1 96.1%, ppl 1.624 -> 1.609; prose: KL 0.222, top-1 77.3%, ppl 5.084 -> 5.357; tools: KL 1.10, top-1 54.6% (see the next row). Fixed on the way: the gate did not push the device state after each reset, so later sets started from the previous set's GDN state on the GPU (prose read 0.95) |
+| Chat-format text (open) | On the tool-use set the BF16 reference itself scores ppl 1885: right after `<|im_start|>` the model predicts junk (top guesses ':' or '5'), and it never expects `<|im_start|>` after `<|im_end|>`. Prefill and the step path agree within 0.1 nats; original and quantized experts both show it; the checkpoint's special-token embedding rows look normal; ordinary chats in `gen` answer correctly. Needs a transformers reference on a few hundred tokens to decide between model behaviour and a bug |
 | Determinism | greedy output differs between identical runs after a few hundred tokens (seen with CPU attention too); suspect: VRAM expert cache fills landing at different steps |
 
 ## M2 — context capacity
