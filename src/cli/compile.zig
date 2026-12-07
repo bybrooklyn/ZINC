@@ -193,16 +193,22 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     o.texts = texts.items;
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, o.work);
-    const p = try Paths.init(arena, o);
-    if (o.texts.len == 0) try setup_steps.calibText(io, p.calib);
-    const gen = o.texts.len == 0 and o.gen_tokens > 0 and exists(io, o.seeds);
-    if (o.texts.len == 0 and o.gen_tokens > 0 and !gen and gen_set) try out.print("zn compile: no seeds file '{s}': calibrating on the built-in text only\n", .{o.seeds});
-    // the current file, unless it already is this build
-    const cur = report.resolve(io, arena, o.experts);
-    const cur_other: ?[]const u8 = if (cur) |c| (if (report.sameFile(io, c, p.final)) null else c) else null;
+    const p0 = try Paths.init(arena, o);
+    if (o.texts.len == 0) try setup_steps.calibText(io, p0.calib);
+    // the current file, if it loads with this checkpoint (else it is only moved aside)
+    const cur: ?[]const u8 = if (setup_steps.expertsOk(io, arena, o.model, o.experts)) report.resolve(io, arena, o.experts) else null;
+    // never rebuild the file experts.q4x points at: alternate with a second name
+    var p = p0;
+    if (cur) |c| if (report.sameFile(io, c, p.final)) {
+        p.final = try std.fmt.allocPrint(arena, "{s}-b.q4x", .{p.final[0 .. p.final.len - 4]});
+    };
+    // generating with BF16 experts (no experts file yet) would take hours
+    const gen = o.texts.len == 0 and o.gen_tokens > 0 and exists(io, o.seeds) and cur != null;
+    if (o.texts.len == 0 and o.gen_tokens > 0 and !gen and gen_set) try out.print("zn compile: no seeds file or no experts file to generate with: calibrating on the built-in text only\n", .{});
+
     const kl = exists(io, o.kl_text);
-    if (!kl) try out.print("zn compile: no KL text '{s}' (--kl-text FILE: any text not used for calibration): no KL check{s}\n", .{ o.kl_text, if (cur_other != null) ", so the current file stays" else "" });
-    const list = try plan(arena, o, p, gen, kl, cur_other);
+    if (!kl) try out.print("zn compile: no KL text '{s}' (--kl-text FILE: any text not used for calibration): no KL check{s}\n", .{ o.kl_text, if (cur != null) ", so the current file stays" else "" });
+    const list = try plan(arena, o, p, gen, kl, cur);
     if (dry) {
         for (list, 1..) |s, n| {
             try out.print("[{d}/{d}] {s} (~{d:.1} min{s}): zn", .{ n, list.len, s.name, s.minutes, if (steps.done(io, arena, o.work, s)) ", done" else "" });
@@ -221,7 +227,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.writeAll("zn compile: a step failed; run the same command again to resume\n");
         return fail(out);
     }
-    const r = try report.finish(io, arena, o, p, cur_other, kl, st.elapsed());
+    const r = try report.finish(io, arena, o, p, cur, kl, st.elapsed());
     st.event("report", list.len, list.len, r.verdict, 0, r.note);
     try out.print("report: {s}.json\n", .{p.final});
     try out.flush();

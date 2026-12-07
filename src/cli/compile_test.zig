@@ -112,6 +112,76 @@ test "compile plan: steps, the sensitivity branch, and the comparison" {
     try testing.expect(has_refine);
 }
 
+test "compile status: every line of the status file is JSON" {
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const f = try tmp.dir.createFile(io, "status.jsonl", .{});
+    var log: std.Io.Writer.Allocating = .init(a);
+    var st: steps.Status = .{ .io = io, .out = &log.writer, .file = f, .t0 = std.Io.Timestamp.now(io, .awake) };
+    st.event("errors", 1, 3, "start", 300, "");
+    st.event("errors", 1, 3, "done", 120, "with \"quotes\"");
+    st.event("report", 3, 3, "switched", 0, "KL 0.04");
+    f.close(io);
+    var buf: [4096]u8 = undefined;
+    const text = try tmp.dir.readFile(io, "status.jsonl", &buf);
+    var it = std.mem.tokenizeScalar(u8, text, '\n');
+    var n: usize = 0;
+    while (it.next()) |line| : (n += 1) {
+        const v = try std.json.parseFromSliceLeaky(struct { step: []const u8, i: usize, n: usize, state: []const u8, elapsed_s: f64, left_s: f64, note: []const u8 }, a, line, .{});
+        try testing.expectEqual(@as(usize, 3), v.n);
+    }
+    try testing.expectEqual(@as(usize, 3), n);
+}
+
+test "compile report: no KL, better, worse and --no-switch" {
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+    const cwd = std.Io.Dir.cwd();
+    var o: compile.Options = .{ .model = "/m", .experts = try std.fmt.allocPrint(a, "{s}/experts.q4x", .{dir}), .work = dir };
+    const p = try compile.Paths.init(a, o);
+    try cwd.writeFile(io, .{ .sub_path = p.final, .data = "new" });
+    try cwd.writeFile(io, .{ .sub_path = p.plan, .data = "{\"gate_up\":[\"bp3\"],\"down\":[\"q4\"],\"bytes\":3}" });
+    var rb: [16]u8 = undefined;
+    // no KL text, no current file: switched without a crash
+    var v = try report.finish(io, a, o, p, null, false, 1);
+    try testing.expectEqualStrings("switched", v.verdict);
+    try testing.expectEqualStrings("new", try cwd.readFile(io, o.experts, &rb));
+    const rep = try cwd.readFileAlloc(io, try std.fmt.allocPrint(a, "{s}.json", .{p.final}), a, .limited(1 << 16));
+    _ = try std.json.parseFromSliceLeaky(std.json.Value, a, rep, .{});
+    // a current file and measured KL: worse keeps it, better switches and keeps the old one
+    try cwd.deleteFile(io, o.experts);
+    try cwd.writeFile(io, .{ .sub_path = o.experts, .data = "old" });
+    try cwd.writeFile(io, .{ .sub_path = p.kl_cur, .data = "{\"kl\":0.06}" });
+    try cwd.writeFile(io, .{ .sub_path = p.kl_new, .data = "{\"kl\":0.07}" });
+    v = try report.finish(io, a, o, p, o.experts, true, 1);
+    try testing.expectEqualStrings("kept", v.verdict);
+    try testing.expectEqualStrings("old", try cwd.readFile(io, o.experts, &rb));
+    // no KL for the current file (its run failed): kept
+    try cwd.deleteFile(io, p.kl_cur);
+    v = try report.finish(io, a, o, p, o.experts, true, 1);
+    try testing.expectEqualStrings("kept", v.verdict);
+    try cwd.writeFile(io, .{ .sub_path = p.kl_cur, .data = "{\"kl\":0.06}" });
+    try cwd.writeFile(io, .{ .sub_path = p.kl_new, .data = "{\"kl\":0.05}" });
+    o.switch_ = false;
+    v = try report.finish(io, a, o, p, o.experts, true, 1);
+    try testing.expectEqualStrings("better", v.verdict);
+    try testing.expectEqualStrings("old", try cwd.readFile(io, o.experts, &rb));
+    o.switch_ = true;
+    v = try report.finish(io, a, o, p, o.experts, true, 1);
+    try testing.expectEqualStrings("switched", v.verdict);
+    try testing.expectEqualStrings("new", try cwd.readFile(io, o.experts, &rb));
+}
+
 test "compile switch: only a measured improvement, the old file kept, a link swapped in" {
     const io = testing.io;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

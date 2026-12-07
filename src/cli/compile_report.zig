@@ -50,6 +50,12 @@ pub fn switchTo(io: std.Io, a: std.mem.Allocator, experts: []const u8, final: []
     return kept;
 }
 
+fn klText(a: std.mem.Allocator, new: ?Kl, old: ?Kl) ![]const u8 {
+    const n = new orelse return "no KL measured";
+    const c = old orelse return std.fmt.allocPrint(a, "KL {d:.4}, no current file", .{n.kl});
+    return std.fmt.allocPrint(a, "KL {d:.4} (current {d:.4})", .{ n.kl, c.kl });
+}
+
 pub const Verdict = struct { verdict: []const u8, note: []const u8 };
 
 pub fn finish(io: std.Io, a: std.mem.Allocator, o: compile.Options, p: compile.Paths, cur: ?[]const u8, kl: bool, secs: f64) !Verdict {
@@ -66,11 +72,11 @@ pub fn finish(io: std.Io, a: std.mem.Allocator, o: compile.Options, p: compile.P
             try std.fmt.allocPrint(a, "no KL for both files to compare: {s} unchanged", .{o.experts});
     } else if (!o.switch_) {
         v.verdict = "better";
-        v.note = try std.fmt.allocPrint(a, "KL {d:.4} beats {d:.4}; to use it: ln -sf {s} {s}", .{ new.?.kl, if (old) |c| c.kl else -1, std.fs.path.basename(p.final), o.experts });
+        v.note = try std.fmt.allocPrint(a, "{s}; run again without --no-switch to use it (finished steps are skipped)", .{try klText(a, new, old)});
     } else {
         kept = try switchTo(io, a, o.experts, p.final);
         v.verdict = "switched";
-        v.note = try std.fmt.allocPrint(a, "KL {d:.4} (was {d:.4}): {s} -> {s}{s}{s}", .{ new.?.kl, if (old) |c| c.kl else -1, o.experts, p.final, if (kept != null) "; old file kept as " else "", kept orelse "" });
+        v.note = try std.fmt.allocPrint(a, "{s}: {s} -> {s}{s}{s}", .{ try klText(a, new, old), o.experts, p.final, if (kept != null) "; old file kept as " else "", kept orelse "" });
     }
     const rep = .{
         .file = p.final,

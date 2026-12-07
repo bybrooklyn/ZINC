@@ -527,10 +527,16 @@ test "kld batch sizes 1 and 7 agree and can read each other's reference files" {
             out.writer.end = 0;
             var result: Result = .{};
             defer result.deinit(gpa);
+            const json = try std.fs.path.join(a, &.{ dir, "kl.json" });
             try testing.expectEqual(0, try runWithResult(io, gpa, a, &.{
                 "--model", dir,  "--experts", experts, "--ref", path,
                 "--batch", size, "--threads", "1",     "--gpu", "off",
+                "--json",  json,
             }, &out.writer, &result));
+            const jr = try std.Io.Dir.cwd().readFileAlloc(io, json, a, .limited(4096));
+            const jv = try std.json.parseFromSliceLeaky(struct { positions: usize, kl: f64, top1: f64 }, a, jr, .{ .ignore_unknown_fields = true });
+            try testing.expectEqual(@as(usize, 260), jv.positions);
+            try testing.expectApproxEqRel(result.rep.mean(), jv.kl, 1e-9);
             try testing.expect(std.mem.indexOf(u8, out.written(), "260/260 positions, ") != null);
             try testing.expectEqual(260, result.rep.kls.items.len);
             if (ref_index == 0 and batch_index == 0) {

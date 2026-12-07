@@ -154,7 +154,8 @@ test "gemm matches a plain triple loop, tails included" {
     var prng = std.Random.DefaultPrng.init(1);
     const rnd = prng.random();
     const gpa = std.testing.allocator;
-    for ([_][3]usize{ .{ 7, 37, 5 }, .{ 13, 64, 300 }, .{ 1, 16, 1 } }) |s| {
+    // (n past 512: a second packed panel; 1100 = 2 x 512 + 76, a 16-wide and a scalar tail)
+    for ([_][3]usize{ .{ 7, 37, 5 }, .{ 13, 64, 300 }, .{ 1, 16, 1 }, .{ 8, 1100, 260 } }) |s| {
         const m, const n, const k = s;
         const a = try gpa.alloc(f32, m * k);
         defer gpa.free(a);

@@ -104,6 +104,8 @@ pub fn runAll(io: std.Io, a: std.mem.Allocator, dir: []const u8, steps: []const 
         }
         st.event(s.name, i, steps.len, "start", (left + s.minutes * 60) * scale, "");
         const t = st.elapsed();
+        // no stale result from an earlier run may stand in for this one
+        for (s.outputs) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
         if (!r.run(r.ctx, s.argv)) {
             st.event(s.name, i, steps.len, "fail", left * scale, if (s.optional) "optional: going on" else "");
             if (s.optional) continue;

@@ -22,7 +22,7 @@ pub const usage =
     \\  --gptaq: down from the quantized gate_up's outputs, original targets (judged on a
     \\  held-back quarter of each expert's tokens; kept where lower).
     \\  --balance M: walk M x --tokens, each expert capped at twice its mean share of
-    \\  --tokens, so rarely routed experts see more tokens (walk time x M).
+    \\  --tokens (at least hidden_size), so rare experts see more tokens (walk time x M).
     \\  --alloc: each layer's formats, a `zn alloc` plan or "GU,DN" (bp2|bp3|q4|q8) for all.
     \\  --errors: every format's held-out error per layer, for `zn alloc` (alone: no file).
     \\
@@ -131,7 +131,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (balance == 0 or balance > 16) return bad(out);
     // --balance M: M times the tokens, each expert capped at twice its mean share of --tokens
     const ids = try @import("texts.zig").load(io, arena, &tok, texts.items, tokens * balance, "quant", out) orelse return fail(out);
-    if (balance > 1) o.cap = 2 * tokens * model.cfg.top_k / model.cfg.num_experts;
+    // (at least hidden_size rows: gate_up's H keeps full rank for the busy experts)
+    if (balance > 1) o.cap = @max(2 * tokens * model.cfg.top_k / model.cfg.num_experts, model.cfg.hidden_size);
     const n = ids.len;
 
     var st = try engine.State.init(gpa, &model);

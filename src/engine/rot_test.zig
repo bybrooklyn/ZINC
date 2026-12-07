@@ -234,6 +234,17 @@ test "widened tiny model: a rotated bitplane file is close to bf16 and beats the
     }
     std.debug.print("widened tiny KL vs bf16: GPTQ plain {e:.3}, GPTQ rotated {e:.3}\n", .{ kg[0], kg[1] });
     try testing.expect(kg[1] < kg[0] and kg[1] < kr[0]);
+    // what zn compile can turn on, rotated: loads, decodes, and stays near GPTQ rotated
+    {
+        const gq = try a.alignedAlloc(u8, .@"64", l.fileBytes());
+        @memset(gq, 0);
+        var s4: Sink = .{ .bytes = gq };
+        _ = try gl.fill(gpa, null, &model, &stt, ids, .{ .window = 256, .chunk = 128, .rot_seed = rot.default_seed, .refine = 1, .scale_tune = true, .gptaq = true, .cap = 200 }, .{ .bpx = l }, &s4, null);
+        try bpx.attach(&model, gq);
+        const ko = try meanKl(gpa, &model);
+        std.debug.print("widened tiny KL vs bf16: GPTQ rotated + refine, scale tune, gptaq, cap {e:.3} (prefill vs step {e:.1})\n", .{ ko[0], ko[1] });
+        try testing.expect(ko[0] < kr[0] and ko[1] < 1e-3);
+    }
 
     // unknown rotation kinds are refused
     std.mem.writeInt(u32, rotated[32..36], 2, .little);
