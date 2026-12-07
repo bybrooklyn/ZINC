@@ -2,13 +2,13 @@
 
 One binary, `quarry`, no daemon, no network, no plugin system. Every command either measures something or refuses to.
 
-**Superseded 2026-12-06.** The binary is `q4z` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `tokenize`, `preflight`, `pull`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench` (also `bench gpu`: int8 matvec and prefill GEMM on random matrices; `bench experts`: the decode expert phase without a model), `pull --mtp` (the base model's MTP head only), `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`, `opencode`. Options are flags and environment variables (`Q4Z_*`), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below only `preflight`, `inspect` and a `.qpk`-writing `pack` were built; the exit-code table matches `src/config.zig`. Kept as the original spec.
+**Superseded 2026-12-06; status 2026-12-07.** The binary is `q4z` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `gate`, `zir build` / `zir verify` (docs/23), `tokenize`, `preflight`, `pull`, `pull --mtp` (the base model's MTP head only), `mtp-accept`, `vision-check`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench` (also `bench gpu`: int8 matvec and prefill GEMM on random matrices; `bench experts`: the expert phase without a model, decode and prefill), `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`, `opencode`. `gen`, `serve`, `kld` and `gate` take `--model` as a checkpoint directory or a verified ZIR package. Options are flags and environment variables (`Q4Z_*`); `q4z wizard` saves devices, ASCII mode and context length in `~/.q4z/config.json` (JSON, schema 2), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below, `preflight`, `inspect`, a `.qpk`-writing `pack` and a `gate` were built; `q4z gate` takes a model and reference logits, not a pack, and exits 3 on a hard fail. The exit-code table matches `src/config.zig`. Kept as the original spec.
 
-## 0. What is built: environment variables and request options (2026-12-06)
+## 0. What is built: environment variables and request options (2026-12-07)
 
 | Variable | Effect |
 |---|---|
-| `Q4Z_EXPERTS_RAM` | `0`: keep the experts file mapped; `1`: copy it into anonymous RAM even on a small machine. Default: copy when `mlock` fails and RAM >= file + 8 GB. |
+| `Q4Z_EXPERTS_RAM` | `0`: keep the experts file mapped; `1`: copy it into anonymous RAM even on a small machine. Default: copy when `mlock` fails and available RAM (cgroup limit included) >= file + 4 GB. |
 | `Q4Z_NO_MLOCK` | Do not try to lock the experts in RAM. |
 | `Q4Z_GPU_WEIGHTS` | `bf16` or `q8` for the trunk in VRAM; default int8 when bf16 does not fit. |
 | `Q4Z_GPU_ACT8` | `0`: float activations into the int8 matvecs (default int8, per 64). |
@@ -20,8 +20,16 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `Q4Z_PIN` | `1`: pin pool workers to physical cores. |
 | `Q4Z_SERIAL_SHARED`, `Q4Z_OLD_GDN_HEAD` | A/B switches: shared expert after the routed ones; two-pass GDN head kernel. |
 | `Q4Z_MIN_EXPERT_W`, `Q4Z_ROUTE_HIST` | `kld` only: dynamic top-k threshold (a dead end, `21`); routing histogram. |
+| `Q4Z_KV` | `nvfp4`: NVFP4 KV cache (opt-in, `05`); default BF16. Tests ignore it. |
+| `Q4Z_EXPERT_PARTS` | Row parts per routed expert in decode; default 2, `1` = one task an expert. |
+| `Q4Z_NO_GEMM` | Prefill uses the old batched int8 kernel (float activations), not the tiled int8 GEMM. |
+| `Q4Z_NO_GROUP` | Matrices uploaded together still run one launch each. |
+| `Q4Z_GDN_SEQ`, `Q4Z_IDX_SEQ` | `1`: the sequential GDN prefill kernel; prefill attention token by token, not the tiled chunk indexer. |
+| `Q4Z_API_KEY` | `serve`: the API key, as `--api-key` (kept out of the process list). |
 
-`serve` (OpenAI chat, Anthropic messages, Responses): `max_tokens` (default 8192), `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop` / `stop_sequences` (up to 8; the stop text is not sent; Anthropic reports `stop_reason: stop_sequence`), tools, reasoning effort. Images are refused with 400.
+`serve` (OpenAI chat, Anthropic messages, Responses): `max_tokens` (default 8192), `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop` / `stop_sequences` (up to 8; the stop text is not sent; Anthropic reports `stop_reason: stop_sequence`), tools, reasoning effort. Image parts (2026-12-07) in all three APIs as base64 data: OpenAI `image_url` data URLs, Anthropic `image` with a base64 source, Responses `input_image`; remote URLs are refused; PNG and JPEG, resized within a 2048x2048 pixel budget.
+
+`serve` flags besides `--model`, `--port`, `--threads`, `--ctx`, `--gpu`, `--experts`: `--spec N`, `--mtp FILE` (MTP drafting, depth `--spec`, default 2), `--read-timeout SECS` (whole request, default 60, then 408), `--queue-timeout SECS` (wait for the model, default 600, then 503, Anthropic 529, with Retry-After), `--api-key KEY` for `/v1` routes, `--ascii-only` / `--no-ascii-only` / `--ascii-output`. It accepts only a local Host and Origin and at most 64 connections (503 past that). Every request reseeds sampling from its `seed`, else fresh entropy.
 
 ## 1. Commands
 

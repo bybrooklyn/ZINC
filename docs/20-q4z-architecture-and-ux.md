@@ -2,6 +2,8 @@
 
 **Status 2026-12-06:** parts of this were written ahead of the code and are wrong. Corrections: no `.qpk` download or streaming pack is used (`pull` downloads the BF16 checkpoint; experts are converted by `q4z quant --bitplane`); KV is **BF16**, not 4-bit; no superkey indexer; no VRAM expert cache; no MTP in decode yet (the checkpoint has none; PR #9 merged the base-model head and `q4z mtp-accept`); PLE rows read in BF16 from the checkpoint mmap with `MADV_RANDOM`, no LRU; no per-machine bit budget or BP2 tier; no FWHT; BP3/Q4 kernels run at 176–189 GMAC/s/core; prefix cache is whole-state snapshots in memory and `~/.q4z/cache`, not Blake3 pages; `serve` also speaks the OpenAI Responses API. Inline marks below.
 
+**Status 2026-12-07:** several of those corrections are now out of date. A VRAM expert cache exists (`xcache.zig`, per-layer LRU, admitted on the second miss; 3–4 experts a layer here). MTP drafting is built, opt-in (`--mtp FILE` from `q4z pull --mtp`, on the CPU, not in VRAM); acceptance unmeasured. KV is BF16 by default, NVFP4 opt-in (`Q4Z_KV=nvfp4`), no rotation and no superkeys. KV rows sit in refcounted 256-token pages that snapshots share, in memory, not Blake3 pages. A ZIR package (docs/23) can replace the checkpoint + experts file; download is not built yet. `q4z wizard` (run by `install.sh`) does the setup; `q4z gate` is the quality gate, and the current experts fail it. Images: `serve` takes image parts (vision tower on the CPU), not yet checked against transformers. `opencode` is a fifth launcher.
+
 This document locks in the end-to-end design of **`q4z`** (the `qwen4.zig` binary) for **`OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`** (`qwen4_moe`): maximum speed on consumer hardware, mathematically verified quality, coding-agent-first UX, and zero-jank native installation.
 
 ---
@@ -21,7 +23,7 @@ What the installer does automatically (no manual flags, no GCC/Clang/Make/CMake/
 4. Acquires the model via either:
    - ~~Pre-packed `.qpk` download, or shard-by-shard streaming pack~~ *Built: `q4z pull` downloads the BF16 checkpoint (resumable, deletes nothing; not yet exercised), then `q4z quant --bitplane` writes the experts file.*
 5. *(Not built.)* **Hardware-tailored bit budget:** During packing, `q4z` automatically sizes the per-expert `BP2` / `BP3` / `Q4` mix to the user's exact RAM/VRAM budget (within strict KLD ship gates) so it never silently swaps.
-6. Wires up the user's preferred coding agent (`claude`, `codex`, `pi`, `hermes`) — with optional permanent config.
+6. Wires up the user's preferred coding agent (`claude`, `codex`, `pi`, `hermes`) — with optional permanent config. *Built as `q4z wizard` (2026-12-07): checkpoint, calibration, experts file, optional MTP head, devices, ASCII mode and context length, saved in `~/.q4z/config.json`; lists the agents it finds. Not re-tested end to end on a fresh machine.*
 
 Daily commands:
 - `q4z serve` — Local HTTP server on `127.0.0.1:8080` exposing **OpenAI** (`/v1/chat/completions`, `/v1/models`, `/v1/responses`) and **Anthropic** (`/v1/messages`) with streaming, `<think>` blocks, and `<tool_call>` JSON tool use.
@@ -41,7 +43,7 @@ Every unique architectural feature of Qwen4-35B-A3B is handled natively rather t
 | **30 GDN Linear Layers** | Fixed-size recurrent state, zero KV growth | FP32 recurrent state in VRAM; checkpointed at every 256-token page boundary. |
 | **10 QSA Sparse Attention Layers** | GQA (`2` KV heads, `head_dim=256`) + block indexer | Pre-RoPE Hadamard-rotated **4-bit KV** + **2-bit 128-dim superkey block indexer** (`M7`). |
 | **256 Routed + 1 Shared Expert** | Top-8 routed + 1 shared per layer | Routers + shared + hottest routed experts (LRU + 2-hit) in **VRAM**; cold routed experts in **DDR5 RAM** (`BP2`/`BP3`/`Q4`) overlapped on CPU Zen 5 ASM. |
-| **Native MTP Head** | Built-in speculative draft head | Packed inside `.qpk` and kept in VRAM; drafts 2–3 tokens/step verified in one batched pass. |
+| **Native MTP Head** | Built-in speculative draft head | Packed inside `.qpk` and kept in VRAM; drafts 2–3 tokens/step verified in one batched pass. *Built differently: the base model's head from its own file (`--mtp FILE`), run on the CPU; drafts `--spec N` (default 2) a round, verified in one batched pass.* |
 
 ---
 
@@ -61,7 +63,7 @@ Inspired by Hadamard-rotated low-bit formats (e.g. PrismML Bonsai's blockwise Ha
 
 ## 4. Unified Blake3 KV + GDN Prefix Cache
 
-*Not built as described. Built: the full state is snapshotted at each prompt's end in memory, and long prompts' states go to `~/.q4z/cache` keyed by their first tokens and the weights; a matching prompt prefills only the new tokens.*
+*Not built as described. Built: the full state is snapshotted at each prompt's end in memory, and long prompts' states go to `~/.q4z/cache` keyed by their first tokens and the weights; a matching prompt prefills only the new tokens. Since 2026-12-07 the in-memory snapshots share KV pages (256 tokens, refcounted, copy-on-write) instead of copying them; no content hash. The disk cache skips states with images or NVFP4 KV.*
 
 Coding agents (`claude`, `codex`, `pi`, `hermes`) resend the entire conversation + system prompt on every tool turn. On a 3:1 hybrid GDN+QSA model, caching only QSA KV pages is not enough — you must also restore the 30 GDN recurrent states.
 

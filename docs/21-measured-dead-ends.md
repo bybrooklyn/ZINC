@@ -3,6 +3,8 @@
 Ideas that were built and measured on this machine (Ryzen 9700X, RTX 3070 Ti 8 GB, 30 GB RAM)
 and did not pay. Recorded so they are not tried again blind.
 
+**Status 2026-12-07:** the rows stand. Speculation with the MTP head (built, opt-in) is a different drafter from the lookup row below and is not measured yet; prompt-lookup stays off by default.
+
 | Idea | Result | Why |
 |---|---|---|
 | Speculative decoding with prompt-lookup drafts (`--spec N`) | 10.8 -> 6.1 tok/s on an edit-this-code request, 62% of drafts accepted | Verifying k tokens reads about k tokens' worth of experts on the CPU, and each round copies the recurrent state. Needs a much cheaper verify (experts on the GPU) first. Kept, off by default. |
@@ -13,6 +15,7 @@ and did not pay. Recorded so they are not tried again blind.
 | `MADV_WILLNEED` on each routed expert's bytes before it runs (bitplane file) | MoE 4.3 -> 5.1 s and 7.9 -> 13.1 s for 120 tokens under memory pressure | Read-ahead pushes other hot expert pages out of the page cache. Removed. |
 | 2 or 4 rows a warp in the int8 x int8 matvec (x loaded once for all rows) | `q4z bench gpu`, cold weights: 8192x2048 35-39 us and 2048x4096 20-23 us either way; 4 rows slows 1024x2048 7 -> 10.5 us | The kernel already reads 430-500 GB/s; the small shapes are bound by launch and ramp. Reverted. |
 | Warp kernel instead of the block kernel for 512x2048 (int8) | 5.2 us both, cold | The 15.6 us the event profiler showed was its own launch latency. |
+| Detecting a client's clean TCP close while its request waits (`POLLRDHUP`) | Also fired for clients that half-close after sending; one such client broke | Queued requests see a reset, streams notice on their next write (`22`, API-03). Dropped. |
 | 2-bit or mixed 2/3-bit experts | KL 0.394 / 0.312 nats, 71-74% same top token | Too lossy; calibrated 3-bit gate_up is the floor (g64: 0.110; bitplane BP3 + Q4 down: 0.108). |
 
 VRAM expert cache (`xcache.zig`, built 2026-12-06): what VRAM is left after the int8 trunk
