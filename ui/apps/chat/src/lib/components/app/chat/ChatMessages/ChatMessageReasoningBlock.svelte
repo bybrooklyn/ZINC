@@ -166,7 +166,11 @@
 {#if preview}
 	<!-- ZInC: click opens the full trace, as the header does -->
 	<button
-		class="reasoning-preview -mt-1 mb-2 block w-full cursor-pointer border-l border-muted-foreground/25 pl-3 text-left text-caption leading-snug wrap-break-word whitespace-pre-wrap text-muted-foreground/70"
+		class={[
+			'reasoning-preview -mt-1 mb-2 block w-full cursor-pointer border-l border-muted-foreground/25 pl-3 text-left text-caption leading-snug wrap-break-word whitespace-pre-wrap text-muted-foreground/70',
+			// one short line needs no fade
+			(preview.includes('\n') || preview.length > 80) && 'is-faded'
+		]}
 		data-slot="zinc-reasoning-preview"
 		onclick={onToggle}
 		type="button"
@@ -183,6 +187,9 @@
 		justify-content: flex-end;
 		max-height: calc(3lh + 0.25rem);
 		overflow: hidden;
+	}
+
+	.reasoning-preview.is-faded {
 		mask-image: linear-gradient(to bottom, transparent, black 45%);
 	}
 

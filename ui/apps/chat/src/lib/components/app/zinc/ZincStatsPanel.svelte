@@ -1,5 +1,6 @@
 <script lang="ts">
 	// ZInC: the machine and the engine, from GET /zinc/stats, polled only while shown.
+	import { settingsStore } from '#lib/stores/index.ts';
 	import { getAuthHeaders } from '#lib/utils/api-headers.ts';
 	import { onDestroy, onMount } from 'svelte';
 	import type { ZincStats } from './zinc-stats';
@@ -29,6 +30,13 @@
 	onDestroy(() => {
 		stopped = true;
 		if (timer) clearTimeout(timer);
+	});
+
+	// the window this browser asks for (model settings), else the server's
+	let limit = $derived.by(() => {
+		const server = stats?.engine.context.limit ?? 0;
+		const own = Number(settingsStore.config.zincMaxContext);
+		return own > 0 && (!server || own < server) ? own : server;
 	});
 
 	const EXPERTS: Record<string, string> = {
@@ -112,8 +120,8 @@
 		{@render row('Decode', rate(e.last?.decode_tok_s))}
 		{@render row(
 			'Context',
-			`${e.context.used.toLocaleString()} / ${e.context.limit.toLocaleString()}`,
-			e.context.limit ? e.context.used / e.context.limit : 0
+			`${e.context.used.toLocaleString()} / ${limit.toLocaleString()}`,
+			limit ? e.context.used / limit : 0
 		)}
 		{#if e.experts}
 			{@render row('Experts', EXPERTS[e.experts] ?? e.experts)}
