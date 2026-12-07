@@ -69,3 +69,29 @@ test "zn alloc workflow: errors, sensitivities, plan, mixed file" {
     try cmd(kld, &out, &(.{ "--model", dir, "--experts", p(a, dir, "mixed.q4zb"), "--ref", p(a, dir, "ref") } ++ common));
     try testing.expect(std.mem.indexOf(u8, out.written(), "per-layer formats") != null);
 }
+
+test "zn alloc refuses a bad budget and an error table with no layout, saying why" {
+    const io = testing.io;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const row = "{\"gate_up\":[1,1,1,1],\"down\":[1,1,1,1],\"gate_up_rtn\":[1,1,1,1],\"down_rtn\":[1,1,1,1]}";
+    const table = "{{\"layers\":2,\"experts\":4,\"hidden\":{d},\"inter\":128,\"rotated\":false,\"samples\":1,\"rows\":[{s},{s}]}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.json", .data = try std.fmt.allocPrint(a, table, .{ 128, row, row }) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "odd.json", .data = try std.fmt.allocPrint(a, table, .{ 100, row, row }) });
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
+    const run = @import("alloc.zig").run;
+    var out: std.Io.Writer.Allocating = .init(a);
+    const ok = try std.fs.path.join(a, &.{ dir, "ok.json" });
+    for ([_][]const u8{ "-1", "nan", "inf", "1e300", "0" }) |b| {
+        out.writer.end = 0;
+        try testing.expectEqual(@as(u8, 1), try run(io, testing.allocator, a, &.{ "--errors", ok, "--budget-gib", b }, &out.writer));
+        try testing.expect(std.mem.indexOf(u8, out.written(), "--budget-gib must be a positive number") != null);
+    }
+    out.writer.end = 0;
+    const odd = try std.fs.path.join(a, &.{ dir, "odd.json" });
+    try testing.expectEqual(@as(u8, 4), try run(io, testing.allocator, a, &.{ "--errors", odd, "--budget-gib", "1" }, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "no valid layout") != null);
+}
