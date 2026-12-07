@@ -3,6 +3,7 @@ pub const preflight = @import("preflight.zig");
 pub const qpk = @import("pack/qpk.zig");
 pub const safetensors = @import("pack/safetensors.zig");
 pub const packer = @import("pack/packer.zig");
+pub const zir = @import("zir/zir.zig");
 pub const bp2 = @import("quant/bp2.zig");
 pub const bp3 = @import("quant/bp3.zig");
 pub const q4 = @import("quant/q4.zig");
