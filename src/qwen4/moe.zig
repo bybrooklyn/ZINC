@@ -318,8 +318,8 @@ fn expertBp(c: *const Config, bp: bpx.Layer, e: u32, aq: []const i8, sum: []cons
     bpx.gemvDown(&bp.dn[e], aq2[0..I], sum2[0 .. I / 128], s2, y);
 }
 
-/// Prefill: each active expert on a pool thread, its tokens one by one through the bitplane
-/// kernels (at 8-32 tokens an expert this beats a batched multiply with a slower kernel).
+/// Prefill: each active expert on a pool thread, its tokens through the bitplane kernels:
+/// batched (each tile decoded once) from bpx.gemm_min tokens, one by one below.
 fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
     const H = c.hidden_size;
     const k = c.top_k;
@@ -334,10 +334,23 @@ fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usiz
             const HH = j.c.hidden_size;
             const kk = j.c.top_k;
             const g = HH / 128 + 1;
-            var gu: [16384]f32 align(64) = undefined;
-            for (j.b.order[j.b.start[e]..j.b.start[e + 1]]) |slot| {
-                const t = slot / kk;
-                expertBp(j.c, j.bp, @intCast(e), j.b.aqx[t * HH ..][0..HH], j.b.sumx[t * g ..][0 .. HH / 128], j.b.scx[t], gu[0 .. 2 * j.c.moe_inter], j.b.slot_y[slot * HH ..][0..HH]);
+            const N = bpx.max_tokens;
+            var ap: [N][*]const i8 = undefined;
+            var sp: [N][*]const i32 = undefined;
+            var sc: [N]f32 = undefined;
+            var yp: [N][*]f32 = undefined;
+            var slots = j.b.order[j.b.start[e]..j.b.start[e + 1]];
+            while (slots.len > 0) {
+                const nt = @min(slots.len, N);
+                for (slots[0..nt], 0..) |slot, i| {
+                    const t = slot / kk;
+                    ap[i] = j.b.aqx[t * HH ..].ptr;
+                    sp[i] = j.b.sumx[t * g ..].ptr;
+                    sc[i] = j.b.scx[t];
+                    yp[i] = j.b.slot_y[slot * HH ..].ptr;
+                }
+                bpx.expertTokens(j.bp, e, ap[0..nt], sp[0..nt], sc[0..nt], j.c.moe_inter, yp[0..nt]);
+                slots = slots[nt..];
             }
         }
     };
