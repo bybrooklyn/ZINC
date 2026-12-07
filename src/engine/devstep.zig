@@ -81,6 +81,7 @@ pub const Dev = struct {
     ahead: prefetch.Slot = .{}, // routed experts read ahead into L3 (prefetch.zig)
     xpf: ?*@import("xpf.zig").XPf = null, // prefill's routed experts streamed to the GPU
     xpf_off: bool = false, // refused once: not asked again
+    pfa: ?*@import("pf_attn.zig").PfAttn = null, // prefill attention's K/V, kept while a prompt goes on
     gdn_on_dev: bool = false, // GDN state lives in VRAM for a whole prefill (gdnRun skips copies)
     kn: ?[3]hal.Func = null, // chunk GDN kernels, looked up once
     k128: ?hal.Func = null,
@@ -124,6 +125,7 @@ pub const Dev = struct {
         d.ahead = .{};
         d.xpf = null;
         d.xpf_off = false;
+        d.pfa = null;
         d.gdn_on_dev = false;
         d.kn = null;
         d.k128 = null;
@@ -248,6 +250,7 @@ pub const Dev = struct {
             x.deinit();
         }
         if (d.xpf) |x| x.deinit();
+        if (d.pfa) |x| x.deinit();
         if (d.ad) |a| a.deinit();
         d.ahead.deinit();
         if (d.vf) |v| v.deinit(d);

@@ -319,7 +319,9 @@ pub const Scheduler = struct {
             sink = .{ .ctx = o.drafter.ctx, .f = f };
         };
         const saved = s.drafts.enter(t.slot);
+        ss.st.pf_ahead = t.prompt.len - end;
         const fed = s.model.prefillFed(&ss.st, t.prompt[t.fed..end], last, null, sink);
+        ss.st.pf_ahead = 0;
         s.drafts.leave(t.slot, saved);
         const out = fed catch |e| {
             if (e != error.ClientDisconnected) return s.fail(t, e);

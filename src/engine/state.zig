@@ -129,6 +129,9 @@ pub const State = struct {
     kv_codec: KvCodec = .bf16,
     /// Tokens per prefill chunk: more reads each expert fewer times but needs more scratch.
     prefill_chunk: usize = 512,
+    /// Prompt tokens still to come after this prefill call (the scheduler's slices): GPU
+    /// prefill keeps attention's device K/V for them.
+    pf_ahead: usize = 0,
     inv_freq: []const f32,
     trace: ?*const Trace = null,
     layers: []LayerState,

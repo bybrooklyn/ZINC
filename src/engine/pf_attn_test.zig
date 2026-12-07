@@ -105,3 +105,61 @@ test "resident prefill in 1024- and 2048-token chunks matches the CPU prefill (t
     }
     try testing.expect(!gpu.failed);
 }
+
+test "a prompt fed in slices keeps attention's device K/V; rows changed under it go up again" {
+    const gpa = testing.allocator;
+    const mz = @import("model.zig");
+    const tiny = @import("testdata.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try mz.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try mz.offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const V: u32 = @intCast(model.cfg.vocab_size);
+    const toks = try gpa.alloc(u32, 400);
+    defer gpa.free(toks);
+    var prng = std.Random.DefaultPrng.init(5);
+    for (toks) |*t| t.* = prng.random().uintLessThan(u32, V);
+    var cpu = try mz.State.init(gpa, &model);
+    defer cpu.deinit();
+    const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
+    defer gpa.free(want);
+    var g = try mz.State.init(gpa, &model);
+    defer g.deinit();
+    g.gpu = gpu;
+    g.trunk = dev;
+    g.prefill_chunk = 100;
+    for (0..2) |round| {
+        // slices: the copy stays between them, given back after the last
+        const kept0 = PfAttn.kept;
+        var at: usize = 0;
+        var got: ?[]const f32 = null;
+        while (at < toks.len) : (at += 100) {
+            g.pf_ahead = toks.len - at - 100;
+            got = try model.prefill(&g, toks[at..][0..100], at + 100 == toks.len, null);
+            try testing.expectEqual(g.pf_ahead > 0, dev.pfa != null);
+        }
+        try testing.expectEqual(kept0 + 3, PfAttn.kept);
+        for (want, got.?) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+        if (round == 1) break;
+        // a wrong 200 tokens kept, then the right ones stepped in under the copy
+        g.reset(&model);
+        const bad = try gpa.dupe(u32, toks[0..200]);
+        defer gpa.free(bad);
+        for (bad[100..]) |*t| t.* = (t.* + 1) % V;
+        g.pf_ahead = 200;
+        _ = try model.prefill(&g, bad, false, null);
+        g.reset(&model);
+        for (toks[0..200]) |t| _ = try model.prefill(&g, &.{t}, false, null);
+        g.pf_ahead = 0;
+        const got2 = (try model.prefill(&g, toks[200..], true, null)).?;
+        for (want, got2) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+        g.reset(&model);
+    }
+    try testing.expect(!gpu.failed);
+}

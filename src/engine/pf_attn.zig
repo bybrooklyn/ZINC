@@ -1,7 +1,8 @@
 //! Prefill attention on the GPU (matvec.cu k_pf_attend). The CPU keeps the norms, rope,
 //! cache rows and the indexer's selection (attn.chunkSelect), so the groups are the CPU's;
 //! each chunk's new K/V rows go up into a device copy held for the prefill, and the output
-//! stays in VRAM for the o projection. ZINC_PF_ATTN=0 keeps attention on the CPU.
+//! stays in VRAM for the o projection. ZINC_PF_ATTN=0 keeps attention on the CPU. While
+//! more of a prompt follows (State.pf_ahead) the copy is kept for the next call (take).
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
@@ -30,6 +31,8 @@ pub const PfAttn = struct {
     hd: u32,
     gsz: u32,
     kb: u32,
+    owner: ?*const anyopaque = null, // the State whose rows these are (take)
+    last: []u8 = &.{}, // each layer's last K and V row up, to check they still stand
 
     /// Chunk-layers attended here (tests check the path ran).
     pub var calls: usize = 0;
@@ -69,6 +72,7 @@ pub const PfAttn = struct {
         @memset(x.kv, 0);
         x.have = try gpa.alloc(usize, n_attn);
         @memset(x.have, 0);
+        x.last = try gpa.alloc(u8, n_attn * 4 * c.num_kv_heads * c.head_dim);
         const rb = cap * c.num_kv_heads * c.head_dim * 2;
         for (x.kv) |*p| p.* = try B.alloc(rb);
         x.qd = try B.alloc(n * 8 * c.num_heads * c.head_dim);
@@ -85,7 +89,43 @@ pub const PfAttn = struct {
         x.gpa.free(x.lix);
         x.gpa.free(x.kv);
         x.gpa.free(x.have);
+        x.gpa.free(x.last);
         x.gpa.destroy(x);
+    }
+
+    /// Calls kept from (tests check the copy was reused).
+    pub var kept: usize = 0;
+
+    /// slot's copy if it is st's and holds what it needs, else a new one (or null, as init).
+    /// Rows past p0, or whose last row changed (a rewind), go up again.
+    pub fn take(slot: *?*PfAttn, gpa: std.mem.Allocator, gpu: *Gpu, c: *const Config, st: *const anyopaque, layers: anytype, p0: usize, cap: usize, n: usize) !?*PfAttn {
+        if (slot.*) |x| {
+            if (x.owner == st and x.cap >= cap and x.n_cap >= n and x.gpu == gpu) {
+                x.check(layers, p0);
+                kept += 1;
+                return x;
+            }
+            x.deinit();
+            slot.* = null;
+        }
+        const x = try init(gpa, gpu, c, cap, n) orelse return null;
+        x.owner = st;
+        slot.* = x;
+        return x;
+    }
+
+    fn check(x: *PfAttn, layers: anytype, p0: usize) void {
+        for (x.lix, 0..) |ix_, li| if (ix_ >= 0) {
+            const ix: usize = @intCast(ix_);
+            const h = x.have[ix];
+            if (h == 0) continue;
+            const as = &layers[li].attn.?;
+            const rb = as.k.row_bytes;
+            const keep = h <= p0 and h <= as.k.len and
+                std.mem.eql(u8, as.k.row(h - 1), x.last[2 * ix * rb ..][0..rb]) and
+                std.mem.eql(u8, as.v.row(h - 1), x.last[(2 * ix + 1) * rb ..][0..rb]);
+            if (!keep) x.have[ix] = 0;
+        };
     }
 
     /// Whether model layer li attends here.
@@ -101,9 +141,13 @@ pub const PfAttn = struct {
         std.debug.assert(n <= x.n_cap and p0 + n <= x.cap);
         const gpu = x.gpu;
         try gpu.segEnd();
-        try up(gpu, x.kv[2 * ix], &as.k, x.have[ix], p0 + n);
-        try up(gpu, x.kv[2 * ix + 1], &as.v, x.have[ix], p0 + n);
+        const from = @min(x.have[ix], p0);
+        try up(gpu, x.kv[2 * ix], &as.k, from, p0 + n);
+        try up(gpu, x.kv[2 * ix + 1], &as.v, from, p0 + n);
         x.have[ix] = p0 + n;
+        const rb = as.k.row_bytes;
+        @memcpy(x.last[2 * ix * rb ..][0..rb], as.k.row(p0 + n - 1));
+        @memcpy(x.last[(2 * ix + 1) * rb ..][0..rb], as.v.row(p0 + n - 1));
         const qd = x.nh * x.hd;
         try B.upload(x.qd, std.mem.sliceAsBytes(q[0 .. 2 * n * qd]), gpu.stream);
         try B.upload(x.sd, std.mem.sliceAsBytes(sel[0 .. n * x.kb]), gpu.stream);

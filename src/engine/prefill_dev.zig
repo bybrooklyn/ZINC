@@ -165,8 +165,13 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     defer d.gdn_on_dev = false;
     errdefer d.pull(st) catch {};
     // attention first: it takes more off the CPU than the streamed experts
-    const pfa = if (st.kv_f32 or st.kv_codec != .bf16 or tokens.len < PfAttn.min_tokens) null else PfAttn.init(st.allocator, gpu, c, st.pos + tokens.len, @min(tokens.len, per)) catch null;
-    defer if (pfa) |x| x.deinit();
+    const ahead = st.pf_ahead;
+    const pfa = if (st.kv_f32 or st.kv_codec != .bf16 or tokens.len + ahead < PfAttn.min_tokens) null else PfAttn.take(&d.pfa, st.allocator, gpu, c, st, st.layers, st.pos, st.pos + tokens.len + ahead, @min(tokens.len, per)) catch null;
+    // kept for the prompt's next slice, else its VRAM back to decode
+    defer if (ahead == 0 or pfa == null) if (d.pfa) |x| {
+        x.deinit();
+        d.pfa = null;
+    };
     const pq = try arena.allocator().alloc(f32, 2 * @min(tokens.len, per) * q_dim);
     const psel = try arena.allocator().alloc(u32, @min(tokens.len, per) * (c.idx_budget / @max(1, c.idx_group)));
     const xp = streamer(m, st, d, @min(tokens.len, per));
@@ -342,8 +347,9 @@ fn chunkFor(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize
     const ring = 2 * c.num_experts * expert; // two layers
     var n_attn: usize = 0;
     for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
-    const kv = PfAttn.bytes(c, n_attn, st.pos + n_tok, 0);
-    const free = d.gpu.freeVram() + d.pf.cap * buf;
+    const kv = PfAttn.bytes(c, n_attn, st.pos + n_tok + st.pf_ahead, 0);
+    const held = if (d.pfa) |x| PfAttn.bytes(c, n_attn, x.cap, x.n_cap) else 0;
+    const free = d.gpu.freeVram() + d.pf.cap * buf + held;
     for ([_]usize{ 2048, 1024 }) |cand| {
         if (cand > per and cand * tok + ring + kv + (600 << 20) <= free) return @min(cand, n_tok);
     }
