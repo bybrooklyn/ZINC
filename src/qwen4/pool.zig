@@ -5,6 +5,9 @@ const mat = @import("mat.zig");
 /// decode layer's GPU phase, so the next dispatch does not pay a futex wake.
 const spin_limit = 40000;
 
+/// Task index of a job being set up: no index is below it, so nothing can be claimed.
+const closed: u64 = std.math.maxInt(u32);
+
 extern "c" fn qwen4_pin_thread_cpu(cpu_id: c_int) void;
 
 /// Q4Z_PIN=1: worker i runs on logical CPU i (0..n-1 are separate physical cores here), so
@@ -21,9 +24,9 @@ pub const Pool = struct {
     gpa: std.mem.Allocator,
     threads: []std.Thread,
     epoch: std.atomic.Value(u32) = .init(0),
-    running: std.atomic.Value(u32) = .init(0),
-    next: std.atomic.Value(usize) = .init(0),
-    n_tasks: usize = 0,
+    done: std.atomic.Value(u32) = .init(0), // tasks finished in this job
+    next: std.atomic.Value(u64) = .init(0), // job epoch << 32 | next task index
+    n_tasks: std.atomic.Value(u32) = .init(0),
     func: *const fn (*anyopaque, usize) void = undefined,
     ctx: *anyopaque = undefined,
     stop: bool = false,
@@ -57,35 +60,48 @@ pub const Pool = struct {
     }
 
     /// Run `func(ctx, i)` for i in [0, n_tasks) across all threads; returns when all are done.
+    /// It waits for the tasks, not the workers: a worker that wakes late finds the job taken.
     pub fn run(self: *Pool, n_tasks: usize, ctx: *anyopaque, func: *const fn (*anyopaque, usize) void) void {
         if (n_tasks <= 1 or self.threads.len == 0) {
             for (0..n_tasks) |i| func(ctx, i);
             return;
         }
-        self.n_tasks = n_tasks;
+        const e = self.epoch.load(.monotonic) +% 1;
+        // Close the last job before changing n_tasks: a late worker holding its counter
+        // would otherwise check its index against the new count and claim a task again.
+        self.next.store(@as(u64, e) << 32 | closed, .release);
+        self.n_tasks.store(@intCast(n_tasks), .release);
         self.func = func;
         self.ctx = ctx;
-        self.next.store(0, .release);
-        self.running.store(@intCast(self.threads.len), .release);
-        _ = self.epoch.fetchAdd(1, .release);
-        self.io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
-        self.drain();
+        self.done.store(0, .monotonic);
+        self.next.store(@as(u64, e) << 32, .release);
+        self.epoch.store(e, .release);
+        // as many workers as there are tasks beyond the caller's own
+        self.io.futexWake(u32, &self.epoch.raw, @intCast(@min(n_tasks - 1, self.threads.len)));
+        self.drain(e);
+        const n: u32 = @intCast(n_tasks);
         var spins: u32 = 0;
         while (true) {
-            const r = self.running.load(.acquire);
-            if (r == 0) break;
+            const d = self.done.load(.acquire);
+            if (d == n) break;
             if (spins < spin_limit) {
                 spins += 1;
                 std.atomic.spinLoopHint();
-            } else self.io.futexWaitUncancelable(u32, &self.running.raw, r);
+            } else self.io.futexWaitUncancelable(u32, &self.done.raw, d);
         }
     }
 
-    fn drain(self: *Pool) void {
+    /// Take tasks of job `e` until there are none; a task is claimed by moving the counter.
+    fn drain(self: *Pool, e: u32) void {
         while (true) {
-            const i = self.next.fetchAdd(1, .acq_rel);
-            if (i >= self.n_tasks) return;
+            const v = self.next.load(.acquire);
+            if (@as(u32, @truncate(v >> 32)) != e) return; // another job
+            const i: u32 = @truncate(v);
+            const n = self.n_tasks.load(.acquire); // job e's count if the claim below succeeds
+            if (i >= n) return;
+            if (self.next.cmpxchgWeak(v, v + 1, .acq_rel, .acquire) != null) continue;
             self.func(self.ctx, i);
+            if (self.done.fetchAdd(1, .acq_rel) + 1 == n) self.io.futexWake(u32, &self.done.raw, 1);
         }
     }
 
@@ -102,8 +118,7 @@ pub const Pool = struct {
             }
             seen = self.epoch.load(.acquire);
             if (self.stop) return;
-            self.drain();
-            if (self.running.fetchSub(1, .acq_rel) == 1) self.io.futexWake(u32, &self.running.raw, 1);
+            self.drain(seen);
         }
     }
 
@@ -160,5 +175,26 @@ test "Pool.matvec equals the serial kernel" {
         @memset(&b, 0);
         pool.matvec(m, &x, &b);
         try std.testing.expectEqualSlices(f32, &a, &b);
+    }
+}
+
+test "every task of every job runs exactly once, whatever the task count" {
+    const gpa = std.testing.allocator;
+    const pool = try Pool.create(gpa, std.testing.io, 6);
+    defer pool.destroy();
+    const Job = struct {
+        hits: [40]std.atomic.Value(u32),
+        fn work(p: *anyopaque, i: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            _ = j.hits[i].fetchAdd(1, .monotonic);
+            if (i % 3 == 0) for (0..200) |_| std.atomic.spinLoopHint(); // uneven tasks
+        }
+    };
+    for (0..3000) |round| {
+        const n = 2 + round % 39;
+        var job: Job = .{ .hits = @splat(.init(0)) };
+        pool.run(n, &job, Job.work);
+        for (job.hits[0..n]) |h| try std.testing.expectEqual(@as(u32, 1), h.load(.monotonic));
+        for (job.hits[n..]) |h| try std.testing.expectEqual(@as(u32, 0), h.load(.monotonic));
     }
 }
