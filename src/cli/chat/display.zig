@@ -69,13 +69,16 @@ pub const Display = struct {
         try d.out.flush();
     }
 
+    /// The ticker: wakes every 10 ms (so stopping is quick), redraws every 80 ms.
     fn run(d: *Display) void {
-        while (true) {
-            const ts: std.c.timespec = .{ .sec = 0, .nsec = 80 * std.time.ns_per_ms };
+        var n: usize = 0;
+        while (true) : (n += 1) {
+            const ts: std.c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
             _ = std.c.nanosleep(&ts, null);
             d.lock.lockUncancelable(d.io);
             defer d.lock.unlock(d.io);
             if (!d.on) return;
+            if (n % 8 != 7) continue;
             d.tick += 1;
             if (d.tty) d.width = term.width(1);
             d.draw();
@@ -133,7 +136,7 @@ pub const Display = struct {
         }
         if (d.think == .done) return;
         for (bytes) |b| if (d.hn < d.head.len) {
-            const c: u8 = if (b == '\n' or b == '\t') ' ' else b;
+            const c: u8 = if (b < 0x20 or b == 0x7f) ' ' else b;
             if (!(c == ' ' and (d.hn == 0 or d.head[d.hn - 1] == ' '))) {
                 d.head[d.hn] = c;
                 d.hn += 1;

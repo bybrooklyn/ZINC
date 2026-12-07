@@ -13,16 +13,14 @@ pub const State = struct {
     /// prompt position and length (total 0: unknown, as from a server)
     done: usize = 0,
     total: usize = 0,
-    think_events: usize = 0,
     /// the latest reasoning, whitespace runs as one space
     tail: [1024]u8 = undefined,
     tn: usize = 0,
     dropped: bool = false,
 
     pub fn addThinking(st: *State, bytes: []const u8) void {
-        st.think_events += 1;
         for (bytes) |b| {
-            const c: u8 = if (b == '\n' or b == '\t' or b == '\r') ' ' else b;
+            const c: u8 = if (b < 0x20 or b == 0x7f) ' ' else b; // no escapes in the live area
             if (c == ' ' and (st.tn == 0 or st.tail[st.tn - 1] == ' ')) continue;
             if (st.tn == st.tail.len) { // keep the second half, from a codepoint start
                 var k = st.tail.len / 2;
@@ -50,7 +48,7 @@ pub fn frame(w: *std.Io.Writer, st: *const State, tick: usize, secs: f64, width:
             std.fmt.bufPrint(&head, "reading prompt · {s} tokens · {d:.1}s", .{ count(&a, st.total), secs })
         else
             std.fmt.bufPrint(&head, "reading prompt · {d:.1}s", .{secs}),
-        .thinking => std.fmt.bufPrint(&head, "thinking · {d:.1}s · {d} tok", .{ secs, st.think_events }),
+        .thinking => std.fmt.bufPrint(&head, "thinking · {d:.1}s", .{secs}),
     } catch "";
     var cut: [160]u8 = undefined;
     const room = @max(width, 12) - 3;
@@ -77,7 +75,7 @@ test "the thinking frame fits the width and shows the latest reasoning" {
     const n = try frame(&out.writer, &st, 3, 1.24, 30);
     try std.testing.expectEqual(@as(usize, 4), n);
     const got = out.written();
-    try std.testing.expect(std.mem.indexOf(u8, got, "thinking · 1.2s · 201 tok") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "thinking · 1.2s") != null);
     try std.testing.expect(std.mem.indexOf(u8, got, "THE END") != null);
     try std.testing.expect(std.mem.indexOf(u8, got, "…") != null);
     var it = std.mem.splitScalar(u8, got, '\n');
