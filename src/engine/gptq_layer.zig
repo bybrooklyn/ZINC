@@ -11,6 +11,7 @@ const qmat = @import("qmat.zig");
 const Format = qmat.Format;
 const gptq = @import("gptq.zig");
 const bpx = @import("bpx.zig");
+const rot = @import("rot.zig");
 const xfile = @import("xfile.zig");
 const Walk = @import("walk.zig").Walk;
 const Stats = @import("xwrite.zig").Stats;
@@ -25,6 +26,9 @@ pub const Options = struct {
     chunk: usize = 1024,
     /// Drop each layer's source pages when done (mmapped checkpoints only).
     release: bool = false,
+    /// Bitplane only: rotate every expert's inputs (rot.zig). Weights become W R^T and the
+    /// collected inputs R x, so the Hessians are R H R^T.
+    rot_seed: ?u64 = null,
 };
 
 /// Every routed expert's inputs of one layer, with token indices.
@@ -294,6 +298,7 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
         target: Target,
         buf: []u8,
         avg: [2][]const f32,
+        rot: ?rot.Rot,
         res: []Totals,
         failed: ?anyerror = null,
         fn work(p: *anyopaque, e: usize) void {
@@ -322,6 +327,7 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
                 const scales = try j.gpa.alloc(f16, rows * pc / fmt.group);
                 defer j.gpa.free(scales);
                 for (0..rows) |r| mat.row(r, w[r * d ..][0..d]);
+                if (j.rot) |ro| rot.rotateRows(if (k == 0) ro.gu else ro.dn, w[0 .. rows * d]);
                 const x = if (k == 0) j.col.xs[e].items else j.col.act[e].items;
                 const s = try quantW(j.gpa, .gptq, fmt, rows, d, w[0 .. rows * d], x, n, j.avg[k], j.o, w[rows * d ..], codes, scales);
                 const st: Stats = .{ .energy = s[0], .err = s[1] };
@@ -341,7 +347,9 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
     const res = try gpa.alloc(Totals, E);
     defer gpa.free(res);
     @memset(res, .{});
-    var job: Job = .{ .gpa = gpa, .m = m, .li = li, .col = col, .o = o, .target = target, .buf = buf, .avg = .{ avg_gu, avg_dn }, .res = res };
+    const ro: ?rot.Rot = if (o.rot_seed) |s| try rot.Rot.init(gpa, s, li, c.hidden_size, c.moe_inter) else null;
+    defer if (ro) |r| r.deinit(gpa);
+    var job: Job = .{ .gpa = gpa, .m = m, .li = li, .col = col, .o = o, .target = target, .buf = buf, .avg = .{ avg_gu, avg_dn }, .rot = ro, .res = res };
     if (pool) |p| p.run(E, &job, Job.work) else for (0..E) |e| Job.work(&job, e);
     if (job.failed) |err| return err;
     var tot: Totals = .{};
@@ -351,6 +359,25 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
         tot.rtn += r.rtn;
     }
     return tot;
+}
+
+/// The collected inputs of layer li, rotated in place (x by R1, h by R2), one expert a task.
+pub fn rotateInputs(gpa: std.mem.Allocator, pool: ?*Pool, col: *Collector, seed: u64, li: usize) !void {
+    const r = try rot.Rot.init(gpa, seed, li, col.H, col.I);
+    defer r.deinit(gpa);
+    const Job = struct {
+        col: *Collector,
+        r: rot.Rot,
+        fn work(p: *anyopaque, e: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            if (e == j.col.xs.len) return rot.rotateRows(j.r.gu, j.col.all.items);
+            rot.rotateRows(j.r.gu, j.col.xs[e].items);
+            rot.rotateRows(j.r.dn, j.col.act[e].items);
+        }
+    };
+    var job: Job = .{ .col = col, .r = r };
+    const n = col.xs.len + 1;
+    if (pool) |p| p.run(n, &job, Job.work) else for (0..n) |e| Job.work(&job, e);
 }
 
 /// Walk ids through the model (teacher-forced) and write every layer's GPTQ experts to
@@ -370,6 +397,7 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
         try walk.layer(li);
         st.collect = null;
         if (col.failed) return error.OutOfMemory;
+        if (o.rot_seed) |s| try rotateInputs(gpa, pool, &col, s, li);
         const lt = try quantLayer(gpa, pool, m, li, &col, o, target, buf);
         col.clear();
         try sink.put(target.layerOffset(li), buf);
@@ -388,7 +416,7 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
     }
     switch (target) {
         .bpx => |l| {
-            const h: bpx.Header = .{ .fingerprint = xfile.fingerprint(m), .layers = @intCast(l.layers), .experts = @intCast(l.experts), .hidden = @intCast(l.hidden), .inter = @intCast(l.inter) };
+            const h = bpx.Header.make(xfile.fingerprint(m), l, o.rot_seed);
             try sink.put(0, std.mem.asBytes(&h));
         },
         .xfile => |l| {
