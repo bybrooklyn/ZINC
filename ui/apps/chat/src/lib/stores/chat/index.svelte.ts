@@ -9,6 +9,8 @@
  * Uses ChatService for the API layer and conversationsStore for persistence.
  */
 
+// ZInC: a notification when a long reply finishes in a hidden tab
+import { replyDone, replyStarted } from '#lib/components/app/zinc/zinc-notify.ts';
 import {
 	COMPACTION,
 	CWD_CLEARED_TEXT,
@@ -24,8 +26,6 @@ import {
 	ReasoningEffort,
 	StreamConnectionState
 } from '#lib/enums/index.ts';
-// ZInC: a notification when a long reply finishes in a hidden tab
-import { replyDone, replyStarted } from '#lib/components/app/zinc/zinc-notify.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
@@ -987,6 +987,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		firstUserMessageContent?: string
 	): Promise<void> {
 		const zincStarted = replyStarted(); // ZInC
+
 		// the ::model suffix in the stream identity is only for router mode, where it routes to the
 		// owning child. in single-model mode the identity stays the bare conv id so that attach, stop
 		// and reattach all agree, regardless of fresh send vs regenerate passing a resolved model
