@@ -1,0 +1,434 @@
+//! `q4z zir build`: a ZIR package from the raw checkpoint and a Q4ZB experts file. Streams:
+//! weights are read through mmap or 4 MiB reads and written through one shard buffer.
+const std = @import("std");
+const mf = @import("manifest.zig");
+const diag = @import("../qwen4/diag.zig");
+const bpx = @import("../qwen4/bpx.zig");
+const Config = @import("../qwen4/config.zig").Config;
+const ckpt_zig = @import("../qwen4/checkpoint.zig");
+const mat = @import("../qwen4/mat.zig");
+const gpu = @import("../qwen4/gpu.zig");
+
+pub const Options = struct {
+    model_dir: []const u8,
+    experts: []const u8,
+    out_dir: []const u8,
+    mtp: ?[]const u8 = null,
+    vision: bool = true,
+    ple_q8: bool = false,
+    /// Shards close once this full; a multiple of 4096 (experts are cut into pieces this size).
+    shard_max: u64 = 1 << 30,
+    upstream_repo: []const u8 = "Qwen/Qwen4-35B-A3B",
+    /// Upstream commit; default: what `hf download` recorded in the model directory.
+    revision: ?[]const u8 = null,
+};
+
+pub const notice = "Derived from the upstream model named above, licensed under the Apache License 2.0; " ++
+    "its LICENSE and NOTICE files ship in the config component when upstream has them. " ++
+    "Modified: quantized by q4z (see 'modified'). Not endorsed by the original publisher.";
+
+const lm = "model.language_model.";
+// matrices offload.zig sends to the GPU as int8 (with lm_head); the rest stays raw
+const q8_suffixes = [_][]const u8{
+    ".input_mix_weight_down.weight",   ".input_mix_weight_up.weight",   ".block_inject_weight.weight",
+    ".in_proj_qkv.weight",             ".in_proj_z.weight",             ".in_proj_a.weight",
+    ".in_proj_b.weight",               ".out_proj.weight",              ".q_proj.weight",
+    ".k_proj.weight",                  ".v_proj.weight",                ".o_proj.weight",
+    ".index_qk_proj.weight",           ".key_proj.weight",              ".value_proj.weight",
+    ".shared_expert.gate_proj.weight", ".shared_expert.up_proj.weight", ".shared_expert.down_proj.weight",
+};
+// offload.zig's exact(): the router and the shared-expert gate scalar
+const exact_suffixes = [_][]const u8{ ".mlp.gate.weight", ".shared_expert_gate.weight" };
+
+pub const Class = struct { comp: []const u8, codec: mf.Codec = .raw, exact: bool = false };
+
+fn q8able(t: ckpt_zig.Tensor) bool {
+    return (t.dtype == .bf16 or t.dtype == .f16 or t.dtype == .f32) and t.shape.len >= 2 and t.shape[t.shape.len - 1] % 64 == 0;
+}
+
+fn endsAny(s: []const u8, list: []const []const u8) bool {
+    for (list) |x| if (std.mem.endsWith(u8, s, x)) return true;
+    return false;
+}
+
+/// Which component a checkpoint tensor goes to; null: left out (raw experts, or vision when off).
+pub fn classify(name: []const u8, t: ckpt_zig.Tensor, o: *const Options) error{UnknownTensor}!?Class {
+    const q8: mf.Codec = if (q8able(t)) .q8r64 else .raw;
+    if (std.mem.eql(u8, name, "lm_head.weight")) return .{ .comp = "lm_head", .codec = q8 };
+    if (std.mem.eql(u8, name, lm ++ "embed_tokens.weight")) return .{ .comp = "embed" };
+    if (std.mem.startsWith(u8, name, "model.visual.")) return if (o.vision) .{ .comp = "vision" } else null;
+    if (std.mem.startsWith(u8, name, "mtp.")) return .{ .comp = "mtp" };
+    if (!std.mem.startsWith(u8, name, lm)) return unknown(name);
+    if (std.mem.endsWith(u8, name, ".mlp.experts.gate_up_proj") or std.mem.endsWith(u8, name, ".mlp.experts.down_proj")) return null; // in the Q4ZB file
+    if (std.mem.indexOf(u8, name, ".ple_embedding.ngram_embedding.") != null) return .{ .comp = "ple", .codec = if (o.ple_q8) q8 else .raw };
+    if (endsAny(name, &exact_suffixes)) return .{ .comp = "trunk", .exact = true };
+    if (endsAny(name, &q8_suffixes)) return .{ .comp = "trunk", .codec = q8 };
+    return .{ .comp = "trunk" };
+}
+
+fn unknown(name: []const u8) error{UnknownTensor} {
+    diag.set("tensor '{s}' belongs to no ZIR component", .{name});
+    return error.UnknownTensor;
+}
+
+/// xfile.fingerprint() from the checkpoint alone (the Q4ZB header carries it). Keep in step.
+pub fn fingerprint(ck: *const ckpt_zig.Checkpoint, c: *const Config) !u64 {
+    var h = std.hash.Fnv1a_64.init();
+    for ([_]usize{ c.numLayers(), c.num_experts, c.hidden_size, c.moe_inter }) |v| h.update(std.mem.asBytes(&@as(u64, v)));
+    var buf: [128]u8 = undefined;
+    for (0..c.numLayers()) |li| {
+        for ([_][]const u8{ "gate_up_proj", "down_proj" }) |w| {
+            const name = try std.fmt.bufPrint(&buf, lm ++ "layers.{d}.mlp.experts.{s}", .{ li, w });
+            const t = ck.get(name) orelse {
+                diag.set("checkpoint is missing tensor '{s}'", .{name});
+                return error.MissingTensor;
+            };
+            const d = t.data;
+            if (d.len < 64) return error.MissingTensor;
+            for (0..8) |i| h.update(d[(d.len - 64) / 7 * i ..][0..64]);
+        }
+    }
+    return h.final();
+}
+
+pub const Summary = struct {
+    shards: usize = 0,
+    bytes: u64 = 0,
+    comp_bytes: [mf.components.len]u64 = @splat(0),
+};
+
+const Builder = struct {
+    io: std.Io,
+    a: std.mem.Allocator, // arena: lives as long as the manifest
+    o: *const Options,
+    shards: std.ArrayList(mf.Shard) = .empty,
+    comps: std.ArrayList(mf.Component) = .empty,
+    entries: std.ArrayList(mf.Entry) = .empty,
+    // the open shard
+    file: ?std.Io.File = null,
+    fw: std.Io.File.Writer = undefined,
+    sha: std.crypto.hash.sha2.Sha256 = undefined,
+    pos: u64 = 0,
+    buf: []u8,
+    tmp: []const u8,
+    row_f32: std.ArrayList(f32) = .empty,
+    row_q8: std.ArrayList(u8) = .empty,
+
+    fn put(b: *Builder, bytes: []const u8) !void {
+        b.sha.update(bytes);
+        try b.fw.interface.writeAll(bytes);
+        b.pos += bytes.len;
+    }
+
+    /// Room for `n` bytes, 64-aligned, in the open shard or a new one.
+    fn place(b: *Builder, n: u64) !mf.Part {
+        var at = std.mem.alignForward(u64, b.pos, mf.align_bytes);
+        if (b.file != null and b.pos > 0 and at + n > b.o.shard_max) try b.close();
+        if (b.file == null) {
+            const f = try std.Io.Dir.cwd().createFile(b.io, b.tmp, .{ .truncate = true });
+            b.file = f;
+            b.fw = .init(f, b.io, b.buf);
+            b.sha = .init(.{});
+            b.pos = 0;
+        }
+        at = std.mem.alignForward(u64, b.pos, mf.align_bytes);
+        const zeros: [64]u8 = @splat(0);
+        try b.put(zeros[0..@intCast(at - b.pos)]);
+        return .{ .shard = @intCast(b.shards.items.len), .offset = at, .bytes = n };
+    }
+
+    /// Finish the open shard: name it by its hash.
+    fn close(b: *Builder) !void {
+        const f = b.file orelse return;
+        try b.fw.interface.flush();
+        try f.sync(b.io);
+        f.close(b.io);
+        b.file = null;
+        var d: [32]u8 = undefined;
+        b.sha.final(&d);
+        const hex = try std.fmt.allocPrint(b.a, "{x}", .{d});
+        for (b.shards.items) |s| if (std.mem.eql(u8, s.sha256, hex)) return error.DuplicateShard;
+        const cwd = std.Io.Dir.cwd();
+        try cwd.rename(b.tmp, cwd, try std.fmt.allocPrint(b.a, "{s}/shards/{s}", .{ b.o.out_dir, hex }), b.io);
+        try b.shards.append(b.a, .{ .sha256 = hex, .bytes = b.pos });
+    }
+
+    fn beginComponent(b: *Builder) !void {
+        try b.close(); // components never share shards: each downloads on its own
+        b.entries = .empty;
+    }
+
+    fn endComponent(b: *Builder, name: []const u8, optional: bool) !void {
+        if (b.entries.items.len == 0) return;
+        try b.comps.append(b.a, .{ .name = name, .optional = optional, .entries = try b.entries.toOwnedSlice(b.a) });
+    }
+
+    fn addFile(b: *Builder, name: []const u8, path: []const u8) !void {
+        const f = try std.Io.Dir.cwd().openFile(b.io, path, .{});
+        defer f.close(b.io);
+        const n = (try f.stat(b.io)).size;
+        if (n == 0) return error.EmptyFile;
+        const p = try b.place(n);
+        try b.copy(f, 0, n);
+        try b.entries.append(b.a, .{ .name = name, .kind = .file, .parts = try b.a.dupe(mf.Part, &.{p}) });
+    }
+
+    fn copy(b: *Builder, f: std.Io.File, from: u64, n: u64) !void {
+        var chunk: [4 << 20]u8 = undefined;
+        var done: u64 = 0;
+        while (done < n) {
+            const want: usize = @intCast(@min(chunk.len, n - done));
+            if (try f.readPositionalAll(b.io, chunk[0..want], from + done) != want) return error.ShortRead;
+            try b.put(chunk[0..want]);
+            done += want;
+        }
+    }
+
+    fn addTensor(b: *Builder, name: []const u8, t: ckpt_zig.Tensor, c: Class) !void {
+        const shape = try b.a.alloc(u64, t.shape.len);
+        for (shape, t.shape) |*d, s| d.* = s;
+        const n = mf.tensorBytes(t.dtype, shape, c.codec) orelse return error.BadTensor;
+        const p = try b.place(n);
+        switch (c.codec) {
+            .raw => try b.put(t.data),
+            .q8r64 => {
+                const cols = t.shape[t.shape.len - 1];
+                const enc: mat.Mat.Enc = switch (t.dtype) {
+                    .bf16 => .bf16,
+                    .f16 => .f16,
+                    else => .f32,
+                };
+                const stride = cols * t.dtype.size();
+                try b.row_f32.resize(b.a, cols);
+                try b.row_q8.resize(b.a, gpu.Gpu.q8RowBytes(cols));
+                for (0..t.data.len / stride) |r| {
+                    mat.decode(enc, t.data[r * stride ..][0..stride], b.row_f32.items);
+                    @memset(b.row_q8.items, 0);
+                    gpu.quantRowQ8(b.row_f32.items, b.row_q8.items);
+                    try b.put(b.row_q8.items);
+                }
+            },
+        }
+        dontNeed(t.data);
+        try b.entries.append(b.a, .{
+            .name = name,
+            .kind = .tensor,
+            .dtype = t.dtype,
+            .shape = shape,
+            .codec = c.codec,
+            .exact = c.exact,
+            .parts = try b.a.dupe(mf.Part, &.{p}),
+        });
+    }
+};
+
+/// Drop the mapped pages behind us so a 50 GB checkpoint does not crowd out everything else.
+fn dontNeed(d: []const u8) void {
+    if (@import("builtin").os.tag != .linux or d.len == 0) return;
+    const pg = std.heap.pageSize();
+    const lo = std.mem.alignForward(usize, @intFromPtr(d.ptr), pg);
+    const hi = std.mem.alignBackward(usize, @intFromPtr(d.ptr) + d.len, pg);
+    if (hi > lo) std.posix.madvise(@ptrFromInt(lo), hi - lo, std.posix.MADV.DONTNEED) catch {};
+}
+
+fn exists(io: std.Io, path: []const u8) bool {
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+    f.close(io);
+    return true;
+}
+
+fn firstExisting(io: std.Io, a: std.mem.Allocator, dir: []const u8, names: []const []const u8) !?[]const u8 {
+    for (names) |n| {
+        const p = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, n });
+        if (exists(io, p)) return p;
+    }
+    return null;
+}
+
+fn readRevision(io: std.Io, a: std.mem.Allocator, dir: []const u8) ![]const u8 {
+    const p = try std.fmt.allocPrint(a, "{s}/.cache/huggingface/download/config.json.metadata", .{dir});
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(4096)) catch return error.NoRevision;
+    var it = std.mem.tokenizeAny(u8, raw, "\r\n");
+    const line = it.next() orelse return error.NoRevision;
+    if (!mf.isHex(line, 40)) return error.NoRevision;
+    return line;
+}
+
+/// Check the experts file's header against the config and the checkpoint's weights.
+fn checkExperts(io: std.Io, path: []const u8, c: *const Config, fp: u64) !struct { std.Io.File, mf.Q4zb, u64 } {
+    const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+    errdefer f.close(io);
+    var hb: [@sizeOf(bpx.Header)]u8 = undefined;
+    if (try f.readPositionalAll(io, &hb, 0) != hb.len) return badExperts("shorter than its header");
+    const h = std.mem.bytesToValue(bpx.Header, &hb);
+    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != 1) return badExperts("not a Q4ZB v1 bitplane experts file");
+    if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null) return badExperts("unknown header fields");
+    const l: bpx.Layout = .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter };
+    if (l.layers != c.numLayers() or l.experts != c.num_experts or l.hidden != c.hidden_size or l.inter != c.moe_inter or !l.ok())
+        return badExperts("made for another model shape");
+    if (h.fingerprint != fp) return badExperts("made from other weights (fingerprint differs)");
+    const size = (try f.stat(io)).size;
+    if (size != l.fileBytes()) return badExperts("wrong size (damaged or truncated)");
+    return .{ f, .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter, .fingerprint = "" }, size };
+}
+
+fn badExperts(why: []const u8) error{BadExperts} {
+    diag.set("experts file: {s}", .{why});
+    return error.BadExperts;
+}
+
+/// Build the package in o.out_dir (created; must not hold a manifest yet).
+pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.Io.Writer) !Summary {
+    if (o.shard_max == 0 or o.shard_max % mf.page != 0) return error.BadShardSize;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const manifest_path = try std.fmt.allocPrint(a, "{s}/manifest.json", .{o.out_dir});
+    if (exists(io, manifest_path)) {
+        diag.set("'{s}' already holds a package", .{o.out_dir});
+        return error.PackageExists;
+    }
+
+    const config_path = try std.fmt.allocPrint(a, "{s}/config.json", .{o.model_dir});
+    const cfg_raw = cwd.readFileAlloc(io, config_path, a, .limited(1 << 20)) catch |e| {
+        diag.set("cannot read '{s}'", .{config_path});
+        return e;
+    };
+    const cfg = try Config.parse(a, cfg_raw);
+    const revision = o.revision orelse readRevision(io, a, o.model_dir) catch {
+        diag.set("no upstream revision recorded in '{s}'; pass --revision", .{o.model_dir});
+        return error.NoRevision;
+    };
+
+    var ck = try ckpt_zig.Checkpoint.openDir(io, gpa, o.model_dir);
+    defer ck.deinit();
+    if (o.mtp) |p| try ck.addFile(io, p);
+    const fp = try fingerprint(&ck, &cfg);
+    const ex_file, var q4zb, const ex_size = try checkExperts(io, o.experts, &cfg, fp);
+    defer ex_file.close(io);
+    q4zb.fingerprint = try std.fmt.allocPrint(a, "{x:0>16}", .{fp});
+    try cwd.createDirPath(io, try std.fmt.allocPrint(a, "{s}/shards", .{o.out_dir})); // inputs good: write
+
+    var b: Builder = .{
+        .io = io,
+        .a = a,
+        .o = o,
+        .buf = try a.alloc(u8, 1 << 20),
+        .tmp = try std.fmt.allocPrint(a, "{s}/shards/.partial", .{o.out_dir}),
+    };
+    errdefer if (b.file) |f| {
+        f.close(io);
+        cwd.deleteFile(io, b.tmp) catch {};
+    };
+
+    // files
+    try b.beginComponent();
+    try b.addFile("config.json", config_path);
+    for ([_][]const u8{ "generation_config.json", "LICENSE", "NOTICE" }) |n| {
+        if (try firstExisting(io, a, o.model_dir, &.{n})) |p| try b.addFile(n, p);
+    }
+    try b.endComponent("config", false);
+    try b.beginComponent();
+    const tok = try firstExisting(io, a, o.model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
+        diag.set("no tokenizer.json in '{s}'", .{o.model_dir});
+        return error.NoTokenizer;
+    };
+    try b.addFile("tokenizer.json", tok);
+    for ([_][]const u8{ "tokenizer_config.json", "chat_template.jinja" }) |n| {
+        if (try firstExisting(io, a, o.model_dir, &.{n})) |p| try b.addFile(n, p);
+    }
+    try b.endComponent("tokenizer", false);
+
+    // tensors, in name order (deterministic output)
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = ck.map.keyIterator();
+    while (it.next()) |k| try names.append(a, k.*);
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn f(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.f);
+    const classes = try a.alloc(?Class, names.items.len);
+    for (names.items, classes) |n, *c| c.* = try classify(n, ck.get(n).?, o);
+
+    for (mf.components) |comp| {
+        const name, const optional = comp;
+        try b.beginComponent();
+        if (std.mem.eql(u8, name, "experts")) {
+            var off: u64 = 0;
+            var parts: std.ArrayList(mf.Part) = .empty;
+            while (off < ex_size) {
+                const n = @min(o.shard_max, ex_size - off);
+                try b.close();
+                try parts.append(a, try b.place(n));
+                try b.copy(ex_file, off, n);
+                off += n;
+            }
+            try b.entries.append(a, .{ .name = "experts", .kind = .q4zb, .q4zb = q4zb, .parts = parts.items });
+        } else for (names.items, classes) |n, c| {
+            const cl = c orelse continue;
+            if (std.mem.eql(u8, cl.comp, name)) try b.addTensor(n, ck.get(n).?, cl);
+        }
+        try b.close();
+        const n = b.entries.items.len;
+        try b.endComponent(name, optional);
+        if (log) |w| if (n > 0) {
+            try w.print("  {s}: {d} entries\n", .{ name, n });
+            try w.flush();
+        };
+    }
+
+    // requires: what this package uses
+    var caps: std.ArrayList([]const u8) = .empty;
+    try caps.appendSlice(a, &.{ "arch.qwen4_moe", "experts.q4zb1" });
+    var used_raw = false;
+    var used_q8 = false;
+    for (b.comps.items) |c| for (c.entries) |e| if (e.codec) |k| switch (k) {
+        .raw => used_raw = true,
+        .q8r64 => used_q8 = true,
+    };
+    if (used_raw) try caps.append(a, "codec.raw");
+    if (used_q8) try caps.append(a, "codec.q8r64");
+
+    const m: mf.Manifest = .{
+        .format = mf.format,
+        .schema = mf.schema,
+        .arch = "qwen4_moe",
+        .provenance = .{
+            .upstream_repo = o.upstream_repo,
+            .upstream_revision = revision,
+            .license = "Apache-2.0",
+            .notice = notice,
+            .modified = if (o.ple_q8) "trunk and lm_head int8 rows, PLE int8 rows, routed experts Q4ZB bitplanes" else "trunk and lm_head int8 rows, routed experts Q4ZB bitplanes",
+            .converter = "q4z zir build",
+        },
+        .requires = caps.items,
+        .shards = b.shards.items,
+        .components = b.comps.items,
+    };
+    try mf.validate(gpa, &m); // never publish what a reader would refuse
+
+    const tmp = try std.fmt.allocPrint(a, "{s}.partial", .{manifest_path});
+    {
+        const f = try cwd.createFile(io, tmp, .{ .truncate = true });
+        defer f.close(io);
+        var fw: std.Io.File.Writer = .init(f, io, b.buf);
+        try mf.write(&m, &fw.interface);
+        try fw.interface.flush();
+        try f.sync(io);
+    }
+    try cwd.rename(tmp, cwd, manifest_path, io);
+
+    var s: Summary = .{ .shards = m.shards.len };
+    for (m.shards) |sh| s.bytes += sh.bytes;
+    for (m.components) |c| {
+        const ci = for (mf.components, 0..) |k, i| {
+            if (std.mem.eql(u8, k[0], c.name)) break i;
+        } else unreachable;
+        for (c.entries) |e| for (e.parts) |p| {
+            s.comp_bytes[ci] += p.bytes;
+        };
+    }
+    return s;
+}

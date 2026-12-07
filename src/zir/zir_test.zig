@@ -1,0 +1,322 @@
+//! ZIR on synthetic inputs: a small checkpoint with 128-wide experts and a fake Q4ZB file.
+const std = @import("std");
+const testing = std.testing;
+const mf = @import("manifest.zig");
+const zb = @import("build.zig");
+const zv = @import("verify.zig");
+const bpx = @import("../qwen4/bpx.zig");
+const gpu = @import("../qwen4/gpu.zig");
+const model_zig = @import("../qwen4/model.zig");
+const tiny = @import("../qwen4/testdata.zig");
+const Checkpoint = @import("../qwen4/checkpoint.zig").Checkpoint;
+const Config = @import("../qwen4/config.zig").Config;
+
+const T = struct { name: []const u8, dtype: []const u8 = "BF16", shape: []const usize };
+
+fn fill(bytes: []u8, seed: u64) void {
+    var r = std.Random.DefaultPrng.init(seed);
+    for (std.mem.bytesAsSlice(u16, bytes)) |*v| {
+        // bf16 in roughly [-2, 2]: sign, exponent 120..127, any mantissa
+        v.* = @as(u16, r.random().int(u1)) << 15 | @as(u16, 120 + r.random().uintLessThan(u16, 8)) << 7 | r.random().int(u7);
+    }
+}
+
+fn safetensors(a: std.mem.Allocator, ts: []const T) ![]u8 {
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    var off: usize = 0;
+    try hdr.writer.writeByte('{');
+    for (ts, 0..) |t, i| {
+        var n: usize = if (std.mem.eql(u8, t.dtype, "I64")) 8 else 2;
+        for (t.shape) |d| n *= d;
+        if (i > 0) try hdr.writer.writeByte(',');
+        try hdr.writer.print("\"{s}\":{{\"dtype\":\"{s}\",\"shape\":", .{ t.name, t.dtype });
+        try std.json.Stringify.value(t.shape, .{}, &hdr.writer);
+        try hdr.writer.print(",\"data_offsets\":[{d},{d}]}}", .{ off, off + n });
+        off += n;
+    }
+    try hdr.writer.writeByte('}');
+    const h = hdr.written();
+    const out = try a.alloc(u8, 8 + h.len + off);
+    std.mem.writeInt(u64, out[0..8], h.len, .little);
+    @memcpy(out[8..][0..h.len], h);
+    fill(out[8 + h.len ..], 7);
+    return out;
+}
+
+const Fixture = struct {
+    arena: std.heap.ArenaAllocator,
+    tmp: testing.TmpDir,
+    root: []const u8,
+    opts: zb.Options,
+
+    fn path(f: *Fixture, sub: []const u8) []const u8 {
+        return std.fmt.allocPrint(f.arena.allocator(), "{s}/{s}", .{ f.root, sub }) catch unreachable;
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.tmp.cleanup();
+        f.arena.deinit();
+    }
+};
+
+const L = 5; // the tiny config's layer count
+const E = 4;
+
+fn fixture() !Fixture {
+    const io = testing.io;
+    var f: Fixture = .{ .arena = .init(testing.allocator), .tmp = testing.tmpDir(.{}), .root = undefined, .opts = undefined };
+    errdefer f.deinit();
+    const a = f.arena.allocator();
+    f.root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{f.tmp.sub_path});
+
+    // the tiny config with 128-wide experts, so the Q4ZB layout applies
+    var cfg = try a.dupe(u8, tiny.config);
+    for ([_][2][]const u8{
+        .{ "\"hidden_size\": 48", "\"hidden_size\": 128" },
+        .{ "\"num_experts\": 8", "\"num_experts\": 4" },
+        .{ "\"moe_intermediate_size\": 20", "\"moe_intermediate_size\": 128" },
+    }) |r| cfg = try std.mem.replaceOwned(u8, a, cfg, r[0], r[1]);
+
+    var ts: std.ArrayList(T) = .empty;
+    const lm = "model.language_model.";
+    try ts.appendSlice(a, &.{
+        .{ .name = "lm_head.weight", .shape = &.{ 8, 128 } },
+        .{ .name = lm ++ "embed_tokens.weight", .shape = &.{ 8, 128 } },
+        .{ .name = lm ++ "layers.0.linear_attn.in_proj_qkv.weight", .shape = &.{ 4, 128 } },
+        .{ .name = lm ++ "layers.0.linear_attn.A_log", .shape = &.{4} },
+        .{ .name = lm ++ "layers.0.mlp.gate.weight", .shape = &.{ E, 128 } },
+        .{ .name = lm ++ "layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", .shape = &.{ 5, 64 } },
+        .{ .name = lm ++ "layers.1.ple.ple_embedding.layer_multipliers", .dtype = "I64", .shape = &.{3} },
+        .{ .name = "model.visual.blocks.0.norm1.weight", .shape = &.{128} },
+    });
+    for (0..L) |li| {
+        try ts.append(a, .{ .name = try std.fmt.allocPrint(a, lm ++ "layers.{d}.mlp.experts.gate_up_proj", .{li}), .shape = &.{ E, 256, 128 } });
+        try ts.append(a, .{ .name = try std.fmt.allocPrint(a, lm ++ "layers.{d}.mlp.experts.down_proj", .{li}), .shape = &.{ E, 128, 128 } });
+    }
+    const st = try safetensors(a, ts.items);
+
+    // a Q4ZB file with the right header; its payload is noise
+    var ck = Checkpoint.init(testing.allocator);
+    defer ck.deinit();
+    try ck.addSafetensors(st);
+    const c = try Config.parse(a, cfg);
+    const l: bpx.Layout = .{ .layers = L, .experts = E, .hidden = 128, .inter = 128 };
+    const ex = try a.alloc(u8, l.fileBytes());
+    fill(ex, 9);
+    const h: bpx.Header = .{ .fingerprint = try zb.fingerprint(&ck, &c), .layers = L, .experts = E, .hidden = 128, .inter = 128 };
+    @memcpy(ex[0..@sizeOf(bpx.Header)], std.mem.asBytes(&h));
+
+    const d = f.tmp.dir;
+    try d.createDirPath(io, "model/tokenizer-compat");
+    try d.writeFile(io, .{ .sub_path = "model/config.json", .data = cfg });
+    try d.writeFile(io, .{ .sub_path = "model/model.safetensors", .data = st });
+    try d.writeFile(io, .{ .sub_path = "model/tokenizer-compat/tokenizer.json", .data = "{\"model\":{}}" });
+    try d.writeFile(io, .{ .sub_path = "model/chat_template.jinja", .data = "{{ messages }}" });
+    try d.writeFile(io, .{ .sub_path = "model/LICENSE", .data = "Apache License 2.0" });
+    try d.writeFile(io, .{ .sub_path = "experts.q4x", .data = ex });
+    f.opts = .{
+        .model_dir = f.path("model"),
+        .experts = f.path("experts.q4x"),
+        .out_dir = f.path("pkg"),
+        .shard_max = 64 << 10, // many shards, experts in many parts
+        .revision = "0123456789abcdef0123456789abcdef01234567",
+    };
+    return f;
+}
+
+fn readAt(f: *Fixture, m: *const mf.Manifest, p: mf.Part) ![]u8 {
+    const a = f.arena.allocator();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, f.path(try std.fmt.allocPrint(a, "pkg/shards/{s}", .{m.shards[p.shard].sha256})), a, .unlimited);
+    return bytes[@intCast(p.offset)..][0..@intCast(p.bytes)];
+}
+
+fn find(m: *const mf.Manifest, name: []const u8) ?*const mf.Entry {
+    for (m.components) |c| for (c.entries) |*e| if (std.mem.eql(u8, e.name, name)) return e;
+    return null;
+}
+
+test "zir: build, verify, and the stored bytes are what the engine would make" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const s = try zb.build(io, testing.allocator, &f.opts, null);
+    try testing.expect(s.shards > 8);
+    const r = try zv.verify(io, testing.allocator, f.opts.out_dir, null);
+    try testing.expectEqual(s.shards, r.shards);
+    try testing.expectEqual(s.bytes, r.bytes);
+
+    var pkg = try zv.open(io, testing.allocator, f.opts.out_dir);
+    defer pkg.deinit();
+    const m = pkg.manifest();
+    for (mf.components) |k| try testing.expect(mf.component(m, k[0]) != null or std.mem.eql(u8, k[0], "mtp"));
+    try testing.expect(find(m, "model.language_model.layers.0.mlp.experts.down_proj") == null);
+    try testing.expect(find(m, "model.language_model.layers.0.mlp.gate.weight").?.exact);
+    try testing.expectEqual(mf.Codec.q8r64, find(m, "model.language_model.layers.0.linear_attn.in_proj_qkv.weight").?.codec.?);
+    try testing.expectEqual(mf.Codec.raw, find(m, "model.language_model.embed_tokens.weight").?.codec.?);
+    try testing.expectEqualStrings("{{ messages }}", try readAt(&f, m, find(m, "chat_template.jinja").?.parts[0]));
+    try testing.expectEqualStrings("Apache License 2.0", try readAt(&f, m, find(m, "LICENSE").?.parts[0]));
+    try testing.expect(find(m, "model.visual.blocks.0.norm1.weight") != null);
+
+    // lm_head: gpu.zig's int8 rows, byte for byte
+    var ck = try Checkpoint.openDir(io, testing.allocator, f.opts.model_dir);
+    defer ck.deinit();
+    const src = ck.get("lm_head.weight").?.data;
+    const got = try readAt(&f, m, find(m, "lm_head.weight").?.parts[0]);
+    const rb = comptime gpu.Gpu.q8RowBytes(128);
+    for (0..8) |row| {
+        var w: [128]f32 = undefined;
+        for (&w, 0..) |*v, i| v.* = @bitCast(@as(u32, std.mem.readInt(u16, src[row * 256 + 2 * i ..][0..2], .little)) << 16);
+        var want: [rb]u8 = @splat(0);
+        gpu.quantRowQ8(&w, &want);
+        try testing.expectEqualSlices(u8, &want, got[row * rb ..][0..rb]);
+    }
+
+    // the experts parts concatenate back to the Q4ZB file
+    const ex = try std.Io.Dir.cwd().readFileAlloc(io, f.opts.experts, f.arena.allocator(), .unlimited);
+    const e = find(m, "experts").?;
+    try testing.expect(e.parts.len > 1);
+    var at: usize = 0;
+    for (e.parts) |p| {
+        const b = try readAt(&f, m, p);
+        try testing.expectEqualSlices(u8, ex[at..][0..b.len], b);
+        at += b.len;
+    }
+    try testing.expectEqual(ex.len, at);
+
+    // a second build into the same place is refused
+    try testing.expectError(error.PackageExists, zb.build(io, testing.allocator, &f.opts, null));
+}
+
+test "zir: a flipped byte or a missing shard fails verification" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    _ = try zb.build(io, testing.allocator, &f.opts, null);
+    var pkg = try zv.open(io, testing.allocator, f.opts.out_dir);
+    defer pkg.deinit();
+    const m = pkg.manifest();
+    const a = f.arena.allocator();
+    const s0 = f.path(try std.fmt.allocPrint(a, "pkg/shards/{s}", .{m.shards[3].sha256}));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, s0, a, .unlimited);
+    bytes[bytes.len / 2] ^= 1; // same size: only the hash can catch it
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = s0, .data = bytes });
+    try testing.expectError(error.HashMismatch, zv.verify(io, testing.allocator, f.opts.out_dir, null));
+    bytes[bytes.len / 2] ^= 1;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = s0, .data = bytes[0 .. bytes.len - 1] });
+    try testing.expectError(error.ShardSize, zv.verify(io, testing.allocator, f.opts.out_dir, null));
+    try std.Io.Dir.cwd().deleteFile(io, s0);
+    try testing.expectError(error.MissingShard, zv.verify(io, testing.allocator, f.opts.out_dir, null));
+}
+
+/// Parse the built manifest, change it with `edit`, and expect mf.parse to refuse it.
+fn refuse(f: *Fixture, want: anyerror, edit: *const fn (*std.json.Value, std.mem.Allocator) anyerror!void) !void {
+    const a = f.arena.allocator();
+    const raw = try std.Io.Dir.cwd().readFileAlloc(testing.io, f.path("pkg/manifest.json"), a, .unlimited);
+    var v = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+    try edit(&v, a);
+    const out = try std.json.Stringify.valueAlloc(a, v, .{});
+    try testing.expectError(want, mf.parse(testing.allocator, out));
+}
+
+fn obj(v: std.json.Value, k: []const u8) *std.json.Value {
+    return v.object.getPtr(k).?;
+}
+
+fn firstPart(v: *std.json.Value) *std.json.Value {
+    // components[2] is "embed": one tensor, one part
+    return &obj(obj(v.*, "components").array.items[2].object.getPtr("entries").?.array.items[0], "parts").array.items[0];
+}
+
+const edits = struct {
+    fn schema(v: *std.json.Value, _: std.mem.Allocator) !void {
+        obj(v.*, "schema").* = .{ .integer = 2 };
+    }
+    fn format(v: *std.json.Value, _: std.mem.Allocator) !void {
+        obj(v.*, "format").* = .{ .string = "qpk" };
+    }
+    fn offset(v: *std.json.Value, _: std.mem.Allocator) !void {
+        obj(firstPart(v).*, "offset").* = .{ .integer = 1 << 30 };
+    }
+    fn misaligned(v: *std.json.Value, _: std.mem.Allocator) !void {
+        obj(firstPart(v).*, "offset").* = .{ .integer = 1 };
+    }
+    fn shardIndex(v: *std.json.Value, _: std.mem.Allocator) !void {
+        obj(firstPart(v).*, "shard").* = .{ .integer = 9999 };
+    }
+    fn hash(v: *std.json.Value, _: std.mem.Allocator) !void {
+        obj(obj(v.*, "shards").array.items[0], "sha256").* = .{ .string = "ABCD" };
+    }
+    fn hashUpper(v: *std.json.Value, a: std.mem.Allocator) !void {
+        const s = obj(obj(v.*, "shards").array.items[0], "sha256");
+        s.* = .{ .string = try std.ascii.allocUpperString(a, s.string) };
+    }
+    fn cap(v: *std.json.Value, _: std.mem.Allocator) !void {
+        try obj(v.*, "requires").array.append(.{ .string = "codec.nvfp4" });
+    }
+    fn unused(v: *std.json.Value, a: std.mem.Allocator) !void {
+        var s: std.json.ObjectMap = .empty;
+        try s.put(a, "sha256", .{ .string = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" });
+        try s.put(a, "bytes", .{ .integer = 64 });
+        try obj(v.*, "shards").array.append(.{ .object = s });
+    }
+    fn shape(v: *std.json.Value, a: std.mem.Allocator) !void {
+        const e = &obj(v.*, "components").array.items[2].object.getPtr("entries").?.array.items[0];
+        var dims = std.json.Array.init(a);
+        try dims.appendSlice(&.{ .{ .integer = 9 }, .{ .integer = 128 } });
+        obj(e.*, "shape").* = .{ .array = dims };
+    }
+    fn fileName(v: *std.json.Value, _: std.mem.Allocator) !void {
+        const e = &obj(v.*, "components").array.items[0].object.getPtr("entries").?.array.items[0];
+        obj(e.*, "name").* = .{ .string = "../../.bashrc" };
+    }
+    fn missing(v: *std.json.Value, _: std.mem.Allocator) !void {
+        _ = obj(v.*, "components").array.orderedRemove(1); // tokenizer
+    }
+};
+
+test "zir: malformed manifests are refused" {
+    var f = try fixture();
+    defer f.deinit();
+    _ = try zb.build(testing.io, testing.allocator, &f.opts, null);
+    try refuse(&f, error.UnsupportedSchema, edits.schema);
+    try refuse(&f, error.UnsupportedFormat, edits.format);
+    try refuse(&f, error.BadOffset, edits.offset);
+    try refuse(&f, error.BadOffset, edits.misaligned);
+    try refuse(&f, error.BadOffset, edits.shardIndex);
+    try refuse(&f, error.BadHash, edits.hash);
+    try refuse(&f, error.BadHash, edits.hashUpper);
+    try refuse(&f, error.UnknownCapability, edits.cap);
+    try refuse(&f, error.UnusedShard, edits.unused);
+    try refuse(&f, error.BadEntry, edits.shape);
+    try refuse(&f, error.BadEntry, edits.fileName);
+    try refuse(&f, error.BadComponent, edits.missing);
+    try testing.expectError(error.BadManifest, mf.parse(testing.allocator, "{\"format\":\"zir\""));
+}
+
+test "zir: experts from other weights are refused at build" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const a = f.arena.allocator();
+    const ex = try std.Io.Dir.cwd().readFileAlloc(io, f.opts.experts, a, .unlimited);
+    ex[8] ^= 1; // fingerprint
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f.opts.experts, .data = ex });
+    try testing.expectError(error.BadExperts, zb.build(io, testing.allocator, &f.opts, null));
+}
+
+test "zir: every tiny-model tensor has a component; fingerprint matches xfile's" {
+    var ck = Checkpoint.init(testing.allocator);
+    defer ck.deinit();
+    try ck.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(testing.allocator, &ck, tiny.config);
+    defer model.deinit();
+    try testing.expectEqual(model_zig.xfile.fingerprint(&model), try zb.fingerprint(&ck, &model.cfg));
+    const o: zb.Options = .{ .model_dir = "", .experts = "", .out_dir = "" };
+    var it = ck.map.iterator();
+    var skipped: usize = 0;
+    while (it.next()) |kv| {
+        if (try zb.classify(kv.key_ptr.*, kv.value_ptr.*, &o) == null) skipped += 1;
+    }
+    try testing.expectEqual(2 * model.layers.len, skipped);
+    try testing.expectError(error.UnknownTensor, zb.classify("decoder.weight", ck.get("lm_head.weight").?, &o));
+}

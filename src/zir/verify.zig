@@ -1,0 +1,114 @@
+//! Open a ZIR package and check every shard against the manifest (`q4z zir verify`).
+const std = @import("std");
+const mf = @import("manifest.zig");
+const diag = @import("../qwen4/diag.zig");
+const bpx = @import("../qwen4/bpx.zig");
+
+pub const Package = struct {
+    parsed: std.json.Parsed(mf.Manifest),
+    raw: []u8,
+    gpa: std.mem.Allocator,
+
+    pub fn manifest(p: *const Package) *const mf.Manifest {
+        return &p.parsed.value;
+    }
+
+    pub fn deinit(p: *Package) void {
+        p.parsed.deinit();
+        p.gpa.free(p.raw);
+    }
+};
+
+/// Read and validate `dir/manifest.json`. Shards are not touched.
+pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Package {
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, "{s}/manifest.json", .{dir});
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(mf.max_manifest + 1)) catch |e| {
+        diag.set("cannot read '{s}' ({s})", .{ path, @errorName(e) });
+        return error.NoManifest;
+    };
+    errdefer gpa.free(raw);
+    return .{ .parsed = try mf.parse(gpa, raw), .raw = raw, .gpa = gpa };
+}
+
+pub fn shardPath(buf: []u8, dir: []const u8, s: mf.Shard) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{s}/shards/{s}", .{ dir, s.sha256 });
+}
+
+pub const Report = struct { shards: usize = 0, bytes: u64 = 0, manifest_sha256: [64]u8 = undefined };
+
+/// Re-hash every shard, then check the experts header against the manifest.
+pub fn verify(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, log: ?*std.Io.Writer) !Report {
+    var pkg = try open(io, gpa, dir);
+    defer pkg.deinit();
+    const m = pkg.manifest();
+    var r: Report = .{};
+    var d: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(pkg.raw, &d, .{});
+    _ = std.fmt.bufPrint(&r.manifest_sha256, "{x}", .{d}) catch unreachable;
+    const buf = try gpa.alloc(u8, 4 << 20);
+    defer gpa.free(buf);
+    for (m.shards, 0..) |s, i| {
+        try checkShard(io, dir, s, buf);
+        r.shards += 1;
+        r.bytes += s.bytes;
+        if (log) |w| {
+            try w.print("\r  {d}/{d} shards ok", .{ i + 1, m.shards.len });
+            try w.flush();
+        }
+    }
+    if (log) |w| try w.writeByte('\n');
+    if (mf.component(m, "experts")) |c| for (c.entries) |*e| if (e.kind == .q4zb) try checkExperts(io, dir, m, e);
+    return r;
+}
+
+fn checkShard(io: std.Io, dir: []const u8, s: mf.Shard, buf: []u8) !void {
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try shardPath(&pb, dir, s);
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch {
+        diag.set("shard {s} is missing", .{s.sha256});
+        return error.MissingShard;
+    };
+    defer f.close(io);
+    if ((try f.stat(io)).size != s.bytes) {
+        diag.set("shard {s} has the wrong size", .{s.sha256});
+        return error.ShardSize;
+    }
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var off: u64 = 0;
+    while (off < s.bytes) {
+        const want: usize = @intCast(@min(buf.len, s.bytes - off));
+        if (try f.readPositionalAll(io, buf[0..want], off) != want) return error.ShardSize;
+        h.update(buf[0..want]);
+        off += want;
+    }
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    var hex: [64]u8 = undefined;
+    _ = std.fmt.bufPrint(&hex, "{x}", .{d}) catch unreachable;
+    if (!std.mem.eql(u8, &hex, s.sha256)) {
+        diag.set("shard {s} is damaged (hash {s})", .{ s.sha256, &hex });
+        return error.HashMismatch;
+    }
+}
+
+fn checkExperts(io: std.Io, dir: []const u8, m: *const mf.Manifest, e: *const mf.Entry) !void {
+    const q = e.q4zb.?;
+    const p = e.parts[0];
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const f = try std.Io.Dir.cwd().openFile(io, try shardPath(&pb, dir, m.shards[p.shard]), .{});
+    defer f.close(io);
+    var hb: [@sizeOf(bpx.Header)]u8 = undefined;
+    if (p.bytes < hb.len or try f.readPositionalAll(io, &hb, p.offset) != hb.len) return badExperts();
+    const h = std.mem.bytesToValue(bpx.Header, &hb);
+    var fp: [16]u8 = undefined;
+    _ = std.fmt.bufPrint(&fp, "{x:0>16}", .{h.fingerprint}) catch unreachable;
+    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != 1 or std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or
+        h.layers != q.layers or h.experts != q.experts or h.hidden != q.hidden or h.inter != q.inter or
+        !std.mem.eql(u8, &fp, q.fingerprint)) return badExperts();
+}
+
+fn badExperts() error{BadExperts} {
+    diag.set("experts header does not match the manifest", .{});
+    return error.BadExperts;
+}

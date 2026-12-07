@@ -1,6 +1,11 @@
 //! ZIR: the downloadable model package (docs/23).
 pub const manifest = @import("manifest.zig");
+pub const build = @import("build.zig");
+pub const verify = @import("verify.zig");
 
 test {
     _ = @import("manifest.zig");
+    _ = @import("build.zig");
+    _ = @import("verify.zig");
+    _ = @import("zir_test.zig");
 }
