@@ -88,6 +88,7 @@ pub const Dev = struct {
     ad: ?*attn_dev.AttnDev = null, // made at the first step with gpu_attn
     ad_failed: bool = false,
     want_streams: bool = false, // step leaves the final streams in st.streams
+    bank: usize = 0, // graph banks of its steps (Gpu.stepBeginAt): bank, bank + 1
     vf: ?*@import("verify_dev.zig").Verify = null, // speculative verify buffers, made on use
 
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
@@ -116,6 +117,7 @@ pub const Dev = struct {
         d.ad = null;
         d.ad_failed = false;
         d.want_streams = false;
+        d.bank = 0;
         d.vf = null;
         // everything deinit reads, empty until made (deinit also destroys d)
         d.attn_norm = &.{};
@@ -605,15 +607,39 @@ pub const Dev = struct {
 
     /// One decode step; same result as Model.stepWithOutput.
     pub fn step(d: *Dev, model: *const Model, st: *State, token: u32, want_logits: bool, output: anytype) !?[]const f32 {
+        return d.stepFused(model, st, token, want_logits, output, null);
+    }
+
+    /// An MTP head's input: its normed embedding [H] and normed hidden streams [hc * H],
+    /// fused on the GPU as fc_e(emb) + fc_h(each stream) instead of the token's embedding.
+    pub const Fuse = struct { emb: []const f32, hid: []const f32, fc_e: Mat, fc_h: Mat };
+
+    /// step, from fused streams when `fuse` is set. Logits steps and others record their
+    /// graphs in banks d.bank and d.bank + 1.
+    pub fn stepFused(d: *Dev, model: *const Model, st: *State, token: u32, want_logits: bool, output: anytype, fuse: ?Fuse) !?[]const f32 {
         const c = &model.cfg;
         const H = c.hidden_size;
         const E = c.num_experts;
         const gpu = d.gpu;
-        gpu.stepBegin();
+        gpu.stepBeginAt(d.bank + @intFromBool(!want_logits));
         errdefer gpu.segAbort(); // no half-recorded segment outlives a failed step
-        st.embed(model.embed, token, st.pos, st.x[0..H]);
-        for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
-        try gpu.put(d.streams, st.streams);
+        if (fuse) |f| {
+            try gpu.put(d.shy, f.emb);
+            try gpu.put(d.normed, f.hid);
+            try gpu.mvDev(f.fc_e, d.shy, d.y);
+            try gpu.mmDev(f.fc_h, c.hc_count, d.normed, d.streams);
+            var streams = d.streams;
+            var y = d.y;
+            var zero = d.cnt; // zeros between launches: 2 sigmoid(0) = 1, streams += y
+            var Hu: u32 = @intCast(H);
+            var hc: u32 = @intCast(c.hc_count);
+            var p = [_]?*anyopaque{ &streams, &y, &zero, &Hu, &hc };
+            try gpu.launch(d.k.inject_raw, grid(H * c.hc_count), .{ 256, 1, 1 }, 0, &p);
+        } else {
+            st.embed(model.embed, token, st.pos, st.x[0..H]);
+            for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
+            try gpu.put(d.streams, st.streams);
+        }
         if (d.xc) |x| x.beginToken();
         st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
         const pos = st.pos;

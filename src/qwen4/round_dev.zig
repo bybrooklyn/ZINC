@@ -16,8 +16,10 @@ const moe = @import("moe.zig");
 const row = prefill.row;
 const grid = Dev.grid;
 
-/// Graph banks: a round of n tokens records in bank n, a cut back to n in cut_bank + n.
+/// Graph banks (Gpu.stepBeginAt): the device step 0 and 1, a round of n tokens 2 + n, a
+/// cut back to n cut_bank + n, an MTP head's steps head_bank and head_bank + 1.
 pub const cut_bank = 16;
+pub const head_bank = 32;
 
 pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, v: *Verify, logits: []f32, streams: ?[]f32) !void {
     const c = &m.cfg;
@@ -37,9 +39,9 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, v: *Verify
     errdefer if (ga) |a| {
         a.stale = true;
     };
-    gpu.stepBeginAt(if (n < cut_bank) n else 0);
+    gpu.stepBeginAt(2 + n);
     const graphs = gpu.graphs_on;
-    if (n >= cut_bank) gpu.graphs_on = false;
+    if (2 + n >= cut_bank) gpu.graphs_on = false;
     defer gpu.graphs_on = graphs;
     errdefer gpu.segAbort();
     d.gdn_on_dev = true;

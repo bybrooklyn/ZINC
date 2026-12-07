@@ -275,7 +275,9 @@ pub const Session = struct {
             const history_len = self.history.items.len;
             try self.history.ensureUnusedCapacity(self.gpa, out.len + 1);
             self.history.appendAssumeCapacity(last);
+            var clock = HeadClock.start(self);
             const proposed = if (out.len > 0 and gate.paused == 0) options.drafter.propose(options.drafter.ctx, self.history.items, out) else 0;
+            clock.stop(self);
             gate.paused -|= 1;
             self.history.shrinkRetainingCapacity(history_len);
             if (proposed > out.len) return error.InvalidDraftCount;
@@ -287,7 +289,9 @@ pub const Session = struct {
             tokens[0] = last;
             const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot);
             self.history.appendSliceAssumeCapacity(tokens[0..round.consumed]);
+            clock = HeadClock.start(self);
             if (d.accept) |accept| accept(d.ctx, tokens[0..round.consumed], rows[0 .. round.consumed * self.st.streams.len]);
+            clock.stop(self);
             self.spec_stats.rounds += 1;
             self.spec_stats.drafted += proposed;
             self.spec_stats.accepted += round.accepted;
@@ -305,6 +309,19 @@ pub const Session = struct {
     }
 
     const Round = struct { consumed: usize, accepted: usize };
+
+    /// Time and GPU round trips spent in the drafter (spec_stats.head_*).
+    const HeadClock = struct {
+        t: u64,
+        trips: u64,
+        fn start(self: *const Session) HeadClock {
+            return .{ .t = @import("gpu.zig").Gpu.now(), .trips = if (self.st.gpu) |g| g.trips else 0 };
+        }
+        fn stop(c: HeadClock, self: *Session) void {
+            self.spec_stats.head_ns += @import("gpu.zig").Gpu.now() - c.t;
+            if (self.st.gpu) |g| self.spec_stats.head_trips += g.trips - c.trips;
+        }
+    };
 
     /// Drafting pauses while the running share of drafts accepted is under min_accept.
     const Gate = struct {

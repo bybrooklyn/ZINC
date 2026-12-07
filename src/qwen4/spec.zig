@@ -30,6 +30,9 @@ pub const Stats = struct {
     accepted: u64 = 0,
     /// Emitted tokens from verifier rounds, excluding the initial sample and stops.
     tokens: u64 = 0,
+    /// Spent in the drafter (proposing and taking each round's streams): time, GPU trips.
+    head_ns: u64 = 0,
+    head_trips: u64 = 0,
 
     pub fn tokensPerRound(self: Stats) f64 {
         if (self.rounds == 0) return 0;

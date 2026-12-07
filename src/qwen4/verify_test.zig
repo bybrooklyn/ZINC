@@ -299,6 +299,7 @@ test "launches and round trips: a round against a device step" {
     var mtp: session_zig.TinyMtp = undefined;
     try mtp.init(gpa, &rig.model);
     defer mtp.deinit(gpa);
+    mtp.head.useGpu(rig.gpu);
     var o: session_zig.OracleMtp = .{ .inner = mtp.drafter.drafter(), .continuation = cont, .prompt_len = prompt.len, .vocab = @intCast(rig.model.cfg.vocab_size) };
     for (0..2) |_| { // the second turn replays what the first recorded
         var s = try rig.session(gpa, dev);
@@ -313,6 +314,62 @@ test "launches and round trips: a round against a device step" {
         defer gpa.free(got);
         try testing.expectEqualSlices(u32, cont, got);
         const r = s.spec_stats.rounds;
-        std.debug.print("tiny, a round of up to 3 tokens: {d} launches, {d} trips ({d} replays, {d} re-records over {d} rounds); a device step: {d} launches, {d} trips\n", .{ (g.launches - l0) / r, (g.trips - t0) / r, g.replays - r0, g.rerecords - rr, r, sl, strips });
+        const hd = s.spec_stats.head_trips;
+        std.debug.print("tiny, a round of up to 3 tokens: {d} launches, {d} trips ({d} the MTP head's; {d} replays, {d} re-records over {d} rounds); a device step: {d} launches, {d} trips\n", .{ (g.launches - l0) / r, (g.trips - t0) / r, hd / r, g.replays - r0, g.rerecords - rr, r, sl, strips });
     }
+}
+
+test "the MTP head on its own device step: after truncations, a straight-fed head's drafts" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    defer devstep.gpu_attn = false;
+    for ([_]bool{ false, true }) |ga| {
+        devstep.gpu_attn = ga;
+        var heads: [2]session_zig.TinyMtp = undefined;
+        for (&heads) |*h| {
+            try h.init(gpa, &rig.model);
+            h.head.useGpu(rig.gpu);
+            try testing.expect(h.head.dev != null);
+        }
+        defer for (&heads) |*h| h.deinit(gpa);
+        const ds = [2]@import("spec.zig").Drafter{ heads[0].drafter.drafter(), heads[1].drafter.drafter() };
+        var st = try model_zig.State.init(gpa, &rig.model);
+        defer st.deinit();
+        const W = st.streams.len;
+        var history: std.ArrayList(u32) = .empty;
+        defer history.deinit(gpa);
+        var rows: std.ArrayList(f32) = .empty; // every consumed position's streams
+        defer rows.deinit(gpa);
+        for (ds) |d| d.prompt.?(d.ctx, &.{}, false);
+        // head 0: rounds of 1..3 tokens, each after a proposal of 3 (chained, then cut)
+        var last: u32 = 3;
+        for (0..24) |i| {
+            try history.append(gpa, last);
+            var out: [3]u32 = undefined;
+            const want: usize = if (i == 0) 0 else 3; // nothing seen yet in round 0
+            try testing.expectEqual(want, ds[0].propose(ds[0].ctx, history.items, &out));
+            _ = history.pop();
+            const n = 1 + i % 3;
+            var toks: [3]u32 = undefined;
+            toks[0] = last;
+            for (1..n) |j| toks[j] = @intCast((i * 13 + 5 * j) % 320);
+            for (toks[0..n]) |x| {
+                _ = try rig.model.step(&st, x, false);
+                try rows.appendSlice(gpa, st.streams);
+            }
+            ds[0].accept.?(ds[0].ctx, toks[0..n], rows.items[rows.items.len - n * W ..]);
+            try history.appendSlice(gpa, toks[0..n]);
+            last = @intCast((i * 29 + 7) % 320);
+        }
+        // head 1: the same positions one at a time, never drafting
+        for (history.items, 0..) |x, t| ds[1].accept.?(ds[1].ctx, &.{x}, rows.items[t * W ..][0..W]);
+        try history.append(gpa, last);
+        var out: [2][3]u32 = undefined;
+        for (ds, &out) |d, *o| try testing.expectEqual(@as(usize, 3), d.propose(d.ctx, history.items, o));
+        try testing.expectEqualSlices(u32, &out[1], &out[0]);
+        try testing.expectEqualSlices(f32, heads[1].head.state.logits, heads[0].head.state.logits);
+    }
+    try testing.expect(!rig.gpu.failed);
 }

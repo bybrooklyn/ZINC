@@ -13,8 +13,10 @@ pub const Mtp = struct {
     fc_hidden: Mat,
     embedding_norm: []const f32,
     hidden_norm: []const f32,
-    // Keep the raw keys so truncation can reconstruct an unfinished QSA group.
-    index_keys: std.ArrayList(f32) = .empty,
+    // The open QSA group's sum after each entry, so truncation can put it back.
+    tails: std.ArrayList(f32) = .empty,
+    /// Its own device step on the GPU (useGpu, when every matrix fits), or null.
+    dev: ?*qwen4.devstep.Dev = null,
 
     /// The main model's embedding and head weights and both checkpoints must outlive Mtp.
     pub fn init(alloc: std.mem.Allocator, model: *const qwen4.Model, checkpoint: *const qwen4.Checkpoint) !Mtp {
@@ -42,7 +44,8 @@ pub const Mtp = struct {
     }
 
     pub fn deinit(self: *Mtp) void {
-        self.index_keys.deinit(self.state.allocator);
+        if (self.dev) |d| d.deinit();
+        self.tails.deinit(self.state.allocator);
         self.state.deinit();
         self.decoder.deinit();
     }
@@ -52,14 +55,21 @@ pub const Mtp = struct {
     }
 
     /// Run on `gpu`: the shared lm_head is resident already; the head's dense matrices go
-    /// up as int8 while VRAM allows (its experts stay on the CPU).
+    /// up as int8 while VRAM allows (its experts stay on the CPU). With all of them there,
+    /// drafts and small feeds take a device step of their own.
     pub fn useGpu(self: *Mtp, gpu: *qwen4.Gpu) void {
         self.state.gpu = gpu;
         _ = qwen4.offload.upload(gpu, &self.decoder, .{ .q8 = true }) catch return;
         for ([_]Mat{ self.fc_embedding, self.fc_hidden }) |m| {
-            if (gpu.find(m) != null or !qwen4.Gpu.q8Ok(m) or gpu.freeVram() < (512 << 20)) continue;
-            gpu.uploadQ8(m) catch return;
+            if (gpu.find(m) != null or gpu.freeVram() < (512 << 20)) continue;
+            (if (qwen4.Gpu.q8Ok(m)) gpu.uploadQ8(m) else gpu.upload(m)) catch return;
         }
+        if (std.c.getenv("Q4Z_MTP_HOST") != null or self.dev != null) return;
+        if (gpu.find(self.fc_embedding) == null or gpu.find(self.fc_hidden) == null or !qwen4.devstep.allResident(gpu, &self.decoder)) return;
+        const d = qwen4.devstep.Dev.init(self.state.allocator, gpu, &self.decoder) catch return;
+        d.want_streams = true; // chained drafts read them
+        d.bank = @import("round_dev.zig").head_bank;
+        self.dev = d;
     }
 
     pub fn reset(self: *Mtp) void {
@@ -81,12 +91,16 @@ pub const Mtp = struct {
         cache.groups.truncate(complete);
         cache.tail_n = n % c.idx_group;
         cache.tail_pos3 = self.state.pos3(complete * c.idx_group);
-        self.index_keys.items.len = n * d;
-        @memset(cache.tail, 0);
-        for (complete * c.idx_group..n) |i| {
-            math.axpy(1, self.index_keys.items[i * d ..][0..d], cache.tail);
-        }
+        self.tails.items.len = n * d;
+        if (cache.tail_n == 0) @memset(cache.tail, 0) else @memcpy(cache.tail, self.tails.items[(n - 1) * d ..][0..d]);
         self.state.pos = n;
+        // the device mirror: its rows past n are gone too, the open group goes back up
+        if (self.dev) |dv| if (dv.ad) |a| {
+            a.pos = @min(a.pos, n);
+            a.sync(&self.state) catch {
+                a.stale = true;
+            };
+        };
     }
 
     /// Final draft HC streams for chaining. Valid until the next draft call.
@@ -135,17 +149,28 @@ pub const Mtp = struct {
         }
         if (hiddens.len != n * w) return error.InvalidHiddenSize;
         for (tokens) |t| if (t >= c.vocab_size) return error.TokenOutOfRange;
+        if (self.dev != null and n <= 8) { // a round's few: device steps
+            for (tokens, 0..) |t, i| try self.feed(hiddens[i * w ..][0..w], t, st.pos);
+            return;
+        }
         const d = c.idx_head_dim;
-        try self.index_keys.ensureUnusedCapacity(st.allocator, n * d);
+        try self.tails.ensureUnusedCapacity(st.allocator, n * d);
         const p0 = st.pos;
+        const tail0 = try st.allocator.dupe(f32, st.layers[0].attn.?.tail);
+        defer st.allocator.free(tail0);
         errdefer self.rewind(p0);
         var arena = std.heap.ArenaAllocator.init(st.allocator);
         defer arena.deinit();
         var ch = try prefill.Chunk.init(arena.allocator(), &self.decoder, n);
         for (tokens, 0..) |t, i| self.fuse(hiddens[i * w ..][0..w], t, prefill.row(ch.streams, i, w));
         try prefill.layers(&self.decoder, st, &ch, tokens, p0);
+        // each entry's open-group sum, as attention's prep adds the index keys
         const id = (c.idx_heads + 1) * d;
-        for (0..n) |i| self.index_keys.appendSliceAssumeCapacity(prefill.row(ch.iq, i, id)[c.idx_heads * d ..]);
+        for (0..n) |i| {
+            math.axpy(1, prefill.row(ch.iq, i, id)[c.idx_heads * d ..], tail0);
+            if ((p0 + i + 1) % c.idx_group == 0) @memset(tail0, 0);
+            self.tails.appendSliceAssumeCapacity(tail0);
+        }
         st.pos = p0 + n;
     }
 
@@ -156,13 +181,26 @@ pub const Mtp = struct {
         if (state_hidden.len != st.streams.len) return error.InvalidHiddenSize;
         if (token >= c.vocab_size) return error.TokenOutOfRange;
 
-        try self.index_keys.ensureUnusedCapacity(st.allocator, c.idx_head_dim);
+        try self.tails.ensureUnusedCapacity(st.allocator, c.idx_head_dim);
         errdefer self.rewind(pos);
-        self.fuse(state_hidden, token, st.streams);
-        const logits = try self.decoder.stepFromStreams(st, token, want_logits, null);
-        // Attention rotates the projected index queries in place. The key is untouched.
-        self.index_keys.appendSliceAssumeCapacity(st.idx_qk[c.idx_heads * c.idx_head_dim ..]);
+        const logits = if (self.dev) |d| try self.devAppend(d, state_hidden, token, want_logits) else blk: {
+            self.fuse(state_hidden, token, st.streams);
+            break :blk try self.decoder.stepFromStreams(st, token, want_logits, null);
+        };
+        self.tails.appendSliceAssumeCapacity(st.layers[0].attn.?.tail);
         return logits;
+    }
+
+    /// append on the head's device step: the norms here, the fusion and the layer there.
+    fn devAppend(self: *Mtp, d: *qwen4.devstep.Dev, state_hidden: []const f32, token: u32, want_logits: bool) !?[]const f32 {
+        const c = &self.decoder.cfg;
+        const st = &self.state;
+        self.decoder.embed.row(token, st.x);
+        math.rmsNorm(st.x, self.embedding_norm, c.rms_norm_eps);
+        @memcpy(st.hc_normed, state_hidden);
+        math.rmsNorm(st.hc_normed, self.hidden_norm, c.rms_norm_eps);
+        if (d.ad) |a| if (!a.stale and a.pos != st.pos) try a.sync(st); // after a truncation
+        return d.stepFused(&self.decoder, st, token, want_logits, null, .{ .emb = st.x[0..c.hidden_size], .hid = st.hc_normed, .fc_e = self.fc_embedding, .fc_h = self.fc_hidden });
     }
 
     pub fn draftNext(self: *Mtp, state_hidden: []const f32, token: u32, pos: usize) !u32 {
