@@ -278,7 +278,8 @@ pub const Dev = struct {
         var normed = d.normed;
         var group = H;
         var eps: f32 = c.rms_norm_eps;
-        var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &group, &eps };
+        var wmod = hc;
+        var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &group, &eps, &wmod };
         try d.gpu.launch(d.k.rms, .{ hc, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
         try d.gpu.quantX(d.normed, H * hc);
         try d.gpu.mvDev(h.down, d.normed, d.rank);
@@ -294,12 +295,13 @@ pub const Dev = struct {
         var x = d.xl;
         var hh = H;
         var hcc = hc;
-        var p3 = [_]?*anyopaque{ &normed, &gate, &x, &hh, &hcc };
+        var one: u32 = 1;
+        var p3 = [_]?*anyopaque{ &normed, &gate, &x, &hh, &hcc, &one };
         try d.gpu.launch(d.k.mix, grid(H), .{ 256, 1, 1 }, 0, &p3);
         try d.gpu.quantX(d.xl, H);
         if (with_inject) {
             var inj = d.inj;
-            var p4 = [_]?*anyopaque{ &inj, &hcc };
+            var p4 = [_]?*anyopaque{ &inj, &hcc, &one };
             try d.gpu.launch(d.k.inj_act, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p4);
         }
     }
@@ -310,7 +312,8 @@ pub const Dev = struct {
         var inj = d.inj;
         var H: u32 = @intCast(c.hidden_size);
         var hc: u32 = @intCast(c.hc_count);
-        var p = [_]?*anyopaque{ &streams, &y, &inj, &H, &hc };
+        var one: u32 = 1;
+        var p = [_]?*anyopaque{ &streams, &y, &inj, &H, &hc, &one };
         try d.gpu.launch(d.k.inject, grid(H * hc), .{ 256, 1, 1 }, 0, &p);
     }
 
@@ -431,7 +434,8 @@ pub const Dev = struct {
             var shy = d.shy;
             var sc = d.scale;
             var Hu: u32 = @intCast(H);
-            var p2 = [_]?*anyopaque{ &y, &shy, &sc, &Hu };
+            var n1: u32 = 1;
+            var p2 = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &n1 };
             try gpu.launch(d.k.add_sig, grid(H), .{ 256, 1, 1 }, 0, &p2);
             try d.inject(c);
         }

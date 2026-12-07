@@ -239,13 +239,14 @@ __device__ float blockSum(float v) {
     return r;
 }
 
-// out = x * w / rms(x) per group of `group` (one block per group).
-extern "C" __global__ void k_group_rms(const float *x, const float *w, float *out, unsigned group, float eps) {
+// out = x * w / rms(x) per group of `group` (one block per group); w repeats every wmod groups.
+extern "C" __global__ void k_group_rms(const float *x, const float *w, float *out, unsigned group, float eps, unsigned wmod) {
     const float *g = x + (size_t)blockIdx.x * group;
+    const float *ww = w + (size_t)(blockIdx.x % wmod) * group;
     float ss = 0.f;
     for (unsigned i = threadIdx.x; i < group; i += blockDim.x) ss += g[i] * g[i];
     float inv = rsqrtf(blockSum(ss) / group + eps);
-    for (unsigned i = threadIdx.x; i < group; i += blockDim.x) out[(size_t)blockIdx.x * group + i] = g[i] * inv * w[(size_t)blockIdx.x * group + i];
+    for (unsigned i = threadIdx.x; i < group; i += blockDim.x) out[(size_t)blockIdx.x * group + i] = g[i] * inv * ww[i];
 }
 
 extern "C" __global__ void k_rank_act(float *r, unsigned n, float inv_hc) {
@@ -253,24 +254,29 @@ extern "C" __global__ void k_rank_act(float *r, unsigned n, float inv_hc) {
     if (i < n) r[i] = siluf(r[i] * inv_hc);
 }
 
-// out[j] = mean over streams of sigmoid(gate) * normed
-extern "C" __global__ void k_mix(const float *normed, const float *gate, float *out, unsigned H, unsigned hc) {
-    unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= H) return;
-    float s = 0.f;
-    for (unsigned k = 0; k < hc; k++) s += sigm(gate[k * H + j]) * normed[k * H + j];
-    out[j] = s / hc;
-}
-
-extern "C" __global__ void k_inject_act(float *w, unsigned hc) {
-    unsigned i = threadIdx.x;
-    if (i < hc) w[i] = 2.f * sigm(w[i] / hc);
-}
-
-// streams[s][j] += inj[s] * y[j]
-extern "C" __global__ void k_inject(float *streams, const float *y, const float *inj, unsigned H, unsigned hc) {
+// out[t][j] = mean over streams of sigmoid(gate) * normed, for n tokens
+extern "C" __global__ void k_mix(const float *normed, const float *gate, float *out, unsigned H, unsigned hc, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < H * hc) streams[i] += inj[i / H] * y[i % H];
+    if (i >= H * n) return;
+    unsigned t = i / H, j = i % H;
+    const float *nr = normed + (size_t)t * hc * H, *gt = gate + (size_t)t * hc * H;
+    float s = 0.f;
+    for (unsigned k = 0; k < hc; k++) s += sigm(gt[k * H + j]) * nr[k * H + j];
+    out[i] = s / hc;
+}
+
+// n tokens' inject weights (hc each)
+extern "C" __global__ void k_inject_act(float *w, unsigned hc, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < hc * n) w[i] = 2.f * sigm(w[i] / hc);
+}
+
+// streams[t][s][j] += inj[t][s] * y[t][j]
+extern "C" __global__ void k_inject(float *streams, const float *y, const float *inj, unsigned H, unsigned hc, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= H * hc * n) return;
+    unsigned t = i / (H * hc);
+    streams[i] += inj[i / H] * y[(size_t)t * H + i % H];
 }
 
 // Causal conv over the last K inputs, then SiLU; shifts the history (one thread a channel).
@@ -338,10 +344,10 @@ extern "C" __global__ void k_silu_mul(float *g, const float *u, unsigned n) {
     if (i < n) g[i] = siluf(g[i]) * u[i];
 }
 
-// y += sigmoid(scale[0]) * sh
-extern "C" __global__ void k_add_scaled_sig(float *y, const float *sh, const float *scale, unsigned n) {
+// y[t] += sigmoid(scale[t]) * sh[t] for n tokens of H
+extern "C" __global__ void k_add_scaled_sig(float *y, const float *sh, const float *scale, unsigned H, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] += sigm(scale[0]) * sh[i];
+    if (i < H * n) y[i] += sigm(scale[i / H]) * sh[i];
 }
 
 // ---- int8 weights x int8 activations (dp4a): activation traffic equals weight traffic ----
