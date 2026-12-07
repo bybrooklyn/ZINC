@@ -19,6 +19,7 @@ pub const Walk = struct {
     base: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, m: *const Model, st: *State, ids: []const u32, window: usize, per: usize) !Walk {
+        if (window == 0 or per == 0) return error.InvalidWindow; // layer() would never advance
         const c = &m.cfg;
         const H = c.hidden_size;
         const H4 = H * c.hc_count;
@@ -86,6 +87,8 @@ test "the layer-major walk gives prefill's final streams" {
         st.reset(&model);
         try prefill.run(&model, &st, ids[w0..end], per, null, want[w0 * H4 .. end * H4], null);
     }
+    try std.testing.expectError(error.InvalidWindow, Walk.init(gpa, &model, &st, &ids, 0, per));
+    try std.testing.expectError(error.InvalidWindow, Walk.init(gpa, &model, &st, &ids, window, 0));
     var w = try Walk.init(gpa, &model, &st, &ids, window, per);
     defer w.deinit();
     for (0..model.layers.len) |li| try w.layer(li);
