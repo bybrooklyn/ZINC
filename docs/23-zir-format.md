@@ -20,8 +20,9 @@ pkg/shards/<sha256 hex>    immutable shards; the file name is the SHA-256 of the
 
 All binary data is little-endian. A shard's name comes from its hash, never from a path in
 the manifest, so a manifest cannot name a file outside `shards/`. Shards hold data only: no
-code, scripts, pickles or templates that run. (`chat_template.jinja` is data that the
-tokenizer reads; q4z does not evaluate Jinja.)
+code, scripts or pickles. `chat_template.jinja` is shipped for other clients. q4z does not
+read it, because its chat format is built in (`src/tok/chat.zig`). `verify` ignores files in
+`shards/` that the manifest does not list, such as leftovers from an interrupted build.
 
 ## Manifest (schema 1)
 
@@ -44,11 +45,14 @@ tokenizer reads; q4z does not evaluate Jinja.)
   are ignored, so later versions can add optional information. Anything a reader must
   understand goes in `requires`, and a reader refuses any capability it does not know.
   Changing the meaning of an existing field means a new schema number.
-- **Provenance.** Upstream repo and commit (by default read from `hf download`'s
-  `.cache/huggingface/download/config.json.metadata`; otherwise `--revision`), the license
-  (Apache-2.0), a notice that says the package is modified and not endorsed by the publisher,
-  what was changed, and the converter. Upstream `LICENSE`/`NOTICE` files ship in `config` if
-  the model directory has them.
+- **Provenance.** Upstream repo and commit, the license (Apache-2.0), a notice that says the
+  package is modified and not endorsed by the publisher, what was changed, and the converter.
+  By default the commit comes from `hf download`'s `.cache/huggingface/download/*.metadata`,
+  but only if config.json and every weight file record the same commit. Otherwise the build
+  needs `--revision`. Today's raw directory lacks metadata for `model-00002`, so it needs
+  `--revision`. Upstream `LICENSE`/`NOTICE` files ship in `config` if the model directory has
+  them. Today's raw directory has neither, so a package built from it carries only the SPDX id
+  and the notice. Fetching the license text is a stage-3 job.
 - **Entries.** `kind` is `file` (bytes as they are), `tensor`, or `q4zb`. Only `q4zb` may have
   more than one part. Names are unique across the package. File names are bare (no `/`, `\`
   or leading `.`) because install writes them as files.
@@ -89,8 +93,10 @@ count has a fixed limit:
   and codec;
 - the Q4ZB shape forms a valid bitplane layout, its parts add up to `Layout.fileBytes()`, and
   the fingerprint is 16 hex digits;
-- component names are known, appear once, have the right `optional` flag, and none of the
-  required ones is missing.
+- component names are known, appear once, have the right `optional` flag, are not empty, and
+  none of the required ones is missing;
+- `config` and `tokenizer` hold only files, `experts` holds exactly one `q4zb` entry, and every
+  other component holds only tensors.
 
 `q4z zir verify` also re-hashes every shard in 4 MiB reads (`MissingShard`, `ShardSize`,
 `HashMismatch` are separate errors), then checks the Q4ZB header against the manifest. It
@@ -98,7 +104,11 @@ prints the manifest's SHA-256: in stage 3 that hash is what gets signed.
 
 ## Converter
 
-`zir build` reads `config.json` and the safetensors headers. It does not build a model. The
+`zir build` reads `config.json` and the safetensors headers. It does not build a model. It
+checks every input before it creates the output directory: config, revision, each tensor's
+component and storable shape, the experts header, and the tokenizer. A headers-only scan of
+today's checkpoint found every tensor mapping to a component, with no scalar or zero-size
+shapes. The
 checkpoint is memory-mapped, and the pages behind each written tensor are dropped. The experts
 file is copied in 4 MiB reads. Output goes through one 1 MiB buffer into `shards/.partial`,
 hashed as it is written, then renamed to its hash. The manifest is written last
