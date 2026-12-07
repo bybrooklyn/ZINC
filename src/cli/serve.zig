@@ -1,5 +1,5 @@
 const std = @import("std");
-const qwen4 = @import("../qwen4/model.zig");
+const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
 const http = @import("../server/http.zig");
 const sampler = @import("../tok/sampler.zig");
@@ -29,8 +29,8 @@ fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SamplePar
     return p;
 }
 
-/// `q4z serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N]`
-/// The API key may come from Q4Z_API_KEY instead (kept out of the process list).
+/// `zinc serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N]`
+/// The API key may come from ZINC_API_KEY instead (kept out of the process list).
 /// --sessions N: conversations kept at once (default 3), each with its own state, within
 /// half the RAM free after loading (at least one --ctx conversation; server/slots.zig).
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
@@ -51,7 +51,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var read_timeout_s: u32 = 60;
     var queue_timeout_s: u32 = 600;
     var n_sessions: usize = 3;
-    var api_key: ?[]const u8 = if (std.c.getenv("Q4Z_API_KEY")) |k| std.mem.span(k) else null;
+    var api_key: ?[]const u8 = if (std.c.getenv("ZINC_API_KEY")) |k| std.mem.span(k) else null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -72,19 +72,19 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         const v = args[i];
         if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else return usage;
     }
-    if (saved.mode == .multi_gpu and gpu_spec.mode != .off) try out.print("q4z: the config asks for several GPUs; serve runs on one (GPU {d})\n", .{gpu_spec.ordinal});
-    // default: where `q4z pull` puts the checkpoint
-    const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/.q4z/models/raw", .{std.mem.span(std.c.getenv("HOME") orelse "/tmp")});
+    if (saved.mode == .multi_gpu and gpu_spec.mode != .off) try out.print("zinc: the config asks for several GPUs; serve runs on one (GPU {d})\n", .{gpu_spec.ordinal});
+    // default: where `zinc pull` puts the checkpoint
+    const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
 
     var ckpt = load.open(io, gpa, model_dir) catch |e| {
-        try err.print("q4z serve: cannot open checkpoint in '{s}' ({s}) {s}\n", .{ model_dir, @errorName(e), qwen4.diag.last });
+        try err.print("zinc serve: cannot open checkpoint in '{s}' ({s}) {s}\n", .{ model_dir, @errorName(e), engine.diag.last });
         try err.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer ckpt.deinit();
     const cfg_json = load.modelFile(io, arena, model_dir, &ckpt, &.{"config.json"}) orelse return @backingInt(config.ExitCode.pack_invalid);
-    var model = qwen4.Model.init(gpa, &ckpt, cfg_json) catch |e| {
-        try err.print("q4z serve: cannot load model: {s} ({s})\n", .{ @errorName(e), qwen4.diag.last });
+    var model = engine.Model.init(gpa, &ckpt, cfg_json) catch |e| {
+        try err.print("zinc serve: cannot load model: {s} ({s})\n", .{ @errorName(e), engine.diag.last });
         try err.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
@@ -95,13 +95,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     model.preload(gpu);
 
     const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
-        try err.print("q4z serve: no tokenizer.json in '{s}'\n", .{model_dir});
+        try err.print("zinc serve: no tokenizer.json in '{s}'\n", .{model_dir});
         try err.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
 
-    const pool = try qwen4.Pool.create(gpa, io, threads);
+    const pool = try engine.Pool.create(gpa, io, threads);
     defer pool.destroy();
     var settings: slots.Settings = .{ .pool = pool, .max_context = ctx };
     // --spec N: draft up to N tokens a step by prompt lookup, verified in one batched pass
@@ -111,31 +111,31 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer mtp.deinit(gpa);
     if (mtp_path) |path| {
         settings.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n) catch |e| {
-            try err.print("q4z serve: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), qwen4.diag.last });
+            try err.print("zinc serve: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
             try err.flush();
             return @backingInt(config.ExitCode.pack_invalid);
         };
     }
-    // long prompts' states go to ~/.q4z/cache, keyed to these weights and experts file
-    var vh = std.hash.Wyhash.init(qwen4.xfile.fingerprint(&model));
+    // long prompts' states go to ~/.zinc/cache, keyed to these weights and experts file
+    var vh = std.hash.Wyhash.init(engine.xfile.fingerprint(&model));
     vh.update(xbytes[0..@min(xbytes.len, 4096)]);
-    settings.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/.q4z/cache", .{home}), .variant = vh.final() };
+    settings.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/{s}/cache", .{ home, config.dataDirName(io, home) }), .variant = vh.final() };
     settings.gpu = gpu;
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     settings.dev = dev;
     if (ascii_output) {
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
-        settings.output = try qwen4.RestrictedOutput.init(arena, allowed);
+        settings.output = try engine.RestrictedOutput.init(arena, allowed);
         try out.print("ascii-output: {d} of {d} tokens\n", .{ allowed.len, model.cfg.vocab_size });
         try out.flush();
     }
 
     // the vision encoder, if the model has one (its weights stay mapped until an image comes)
-    var vis: ?qwen4.vision.Vision = null;
+    var vis: ?engine.vision.Vision = null;
     if (std.json.parseFromSliceLeaky(std.json.Value, arena, cfg_json, .{}) catch null) |root| {
-        if (qwen4.vision.VConfig.parse(root)) |vc| vis = qwen4.vision.Vision.init(arena, &ckpt, vc) catch blk: {
-            try out.print("q4z serve: no vision encoder ({s}); images will be refused\n", .{qwen4.diag.last});
+        if (engine.vision.VConfig.parse(root)) |vc| vis = engine.vision.Vision.init(arena, &ckpt, vc) catch blk: {
+            try out.print("zinc serve: no vision encoder ({s}); images will be refused\n", .{engine.diag.last});
             break :blk null;
         };
     }
@@ -143,7 +143,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const budget = slots.defaultBudget(&model, ctx, n_sessions, slots.availableRam(io));
     var sessions = try slots.Slots.init(gpa, &model, settings, n_sessions, budget);
     defer sessions.deinit();
-    try out.print("q4z serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null) ", images on" else "" });
+    try out.print("zinc serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null) ", images on" else "" });
     try http.serve(gpa, .{
         .io = io,
         .max_tokens = 8192, // agents often send no limit; their replies run long

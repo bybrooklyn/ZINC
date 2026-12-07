@@ -13,19 +13,19 @@
 #include "wuffs-v0.4.c"
 
 /* Return codes (mirrored in image.zig). */
-enum { Q4Z_IMG_OK, Q4Z_IMG_FORMAT, Q4Z_IMG_HEADER, Q4Z_IMG_TOO_LARGE, Q4Z_IMG_ALLOC, Q4Z_IMG_DECODE };
+enum { ZINC_IMG_OK, ZINC_IMG_FORMAT, ZINC_IMG_HEADER, ZINC_IMG_TOO_LARGE, ZINC_IMG_ALLOC, ZINC_IMG_DECODE };
 
 /* Work buffer cap: progressive JPEG keeps all coefficients (~10 bytes a pixel at 4:4:4). */
 #define WORKBUF_PER_PIXEL 16u
 #define WORKBUF_SLACK (1u << 20)
 
-void q4z_image_free(uint8_t *rgb) { free(rgb); }
+void zinc_image_free(uint8_t *rgb) { free(rgb); }
 
-int q4z_image_decode(const uint8_t *data, size_t len, uint32_t max_dim, uint8_t **rgb,
+int zinc_image_decode(const uint8_t *data, size_t len, uint32_t max_dim, uint8_t **rgb,
                      uint32_t *w_out, uint32_t *h_out) {
   *rgb = NULL;
   *w_out = *h_out = 0;
-  if (!data || len == 0) return Q4Z_IMG_FORMAT;
+  if (!data || len == 0) return ZINC_IMG_FORMAT;
   wuffs_base__slice_u8 s = wuffs_base__make_slice_u8((uint8_t *)data, len);
   int32_t cc = wuffs_base__magic_number_guess_fourcc(s, true);
   wuffs_base__image_decoder *dec = NULL;
@@ -34,10 +34,10 @@ int q4z_image_decode(const uint8_t *data, size_t len, uint32_t max_dim, uint8_t 
   else if (cc == WUFFS_BASE__FOURCC__JPEG)
     dec = wuffs_jpeg__decoder__alloc_as__wuffs_base__image_decoder();
   else
-    return Q4Z_IMG_FORMAT;
-  if (!dec) return Q4Z_IMG_ALLOC;
+    return ZINC_IMG_FORMAT;
+  if (!dec) return ZINC_IMG_ALLOC;
 
-  int rc = Q4Z_IMG_HEADER;
+  int rc = ZINC_IMG_HEADER;
   uint8_t *px = NULL, *work = NULL;
   wuffs_base__io_buffer src = wuffs_base__ptr_u8__reader((uint8_t *)data, len, true);
   wuffs_base__image_config ic;
@@ -46,7 +46,7 @@ int q4z_image_decode(const uint8_t *data, size_t len, uint32_t max_dim, uint8_t 
   uint32_t w = wuffs_base__pixel_config__width(&ic.pixcfg);
   uint32_t h = wuffs_base__pixel_config__height(&ic.pixcfg);
   if (w == 0 || h == 0) goto out;
-  rc = Q4Z_IMG_TOO_LARGE;
+  rc = ZINC_IMG_TOO_LARGE;
   if (w > max_dim || h > max_dim) goto out;
 
   wuffs_base__pixel_config__set(&ic.pixcfg, WUFFS_BASE__PIXEL_FORMAT__RGBA_NONPREMUL,
@@ -56,12 +56,12 @@ int q4z_image_decode(const uint8_t *data, size_t len, uint32_t max_dim, uint8_t 
   if (n > SIZE_MAX / 4 || n > (UINT64_MAX - WORKBUF_SLACK) / WORKBUF_PER_PIXEL ||
       wl > n * WORKBUF_PER_PIXEL + WORKBUF_SLACK)
     goto out;
-  rc = Q4Z_IMG_ALLOC;
+  rc = ZINC_IMG_ALLOC;
   px = malloc((size_t)(n * 4));
   work = wl ? malloc((size_t)wl) : NULL;
   if (!px || (wl && !work)) goto out;
 
-  rc = Q4Z_IMG_DECODE;
+  rc = ZINC_IMG_DECODE;
   wuffs_base__pixel_buffer pb;
   st = wuffs_base__pixel_buffer__set_from_slice(&pb, &ic.pixcfg,
                                                 wuffs_base__make_slice_u8(px, n * 4));
@@ -79,7 +79,7 @@ int q4z_image_decode(const uint8_t *data, size_t len, uint32_t max_dim, uint8_t 
   px = NULL;
   *w_out = w;
   *h_out = h;
-  rc = Q4Z_IMG_OK;
+  rc = ZINC_IMG_OK;
 out:
   free(px);
   free(work);

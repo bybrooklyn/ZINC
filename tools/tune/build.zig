@@ -10,7 +10,7 @@ pub fn add(b: *std.Build) void {
     ptx.addFileInput(b.path("tools/tune/config.zig"));
 
     const harness = b.addExecutable(.{
-        .name = "tune",
+        .name = "zinc-tune",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/tune/main.zig"),
             .target = b.graph.host,

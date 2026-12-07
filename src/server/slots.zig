@@ -10,20 +10,20 @@
 //! push overwrites the buffers. The MTP drafter is shared too: its cache follows whichever
 //! slot ran last and resets when the prefix differs (drafts are verified either way).
 const std = @import("std");
-const qwen4 = @import("../qwen4/model.zig");
-const Session = qwen4.Session;
-const Image = @import("../qwen4/session.zig").Image;
+const engine = @import("../engine/model.zig");
+const Session = engine.Session;
+const Image = @import("../engine/session.zig").Image;
 
 /// What every slot's Session gets (serve's settings).
 pub const Settings = struct {
-    pool: ?*qwen4.Pool = null,
+    pool: ?*engine.Pool = null,
     max_context: usize = 32768,
-    speculative: ?qwen4.spec.Options = null,
+    speculative: ?engine.spec.Options = null,
     lookup_depth: usize = 0,
     disk: @FieldType(Session, "disk") = null,
-    output: ?qwen4.RestrictedOutput = null,
-    gpu: @FieldType(qwen4.State, "gpu") = null,
-    dev: @FieldType(qwen4.State, "dev") = null,
+    output: ?engine.RestrictedOutput = null,
+    gpu: @FieldType(engine.State, "gpu") = null,
+    dev: @FieldType(engine.State, "dev") = null,
     prefill_chunk: usize = 512,
 };
 
@@ -43,7 +43,7 @@ pub const Stat = struct {
 
 pub const Slots = struct {
     gpa: std.mem.Allocator,
-    model: *const qwen4.Model,
+    model: *const engine.Model,
     settings: Settings,
     sessions: []?Session,
     stats: []Stat,
@@ -55,7 +55,7 @@ pub const Slots = struct {
     retired: Stat = .{}, // counters of evicted sessions
     lock: std.atomic.Mutex = .unlocked, // guards stats, retired, evictions
 
-    pub fn init(gpa: std.mem.Allocator, model: *const qwen4.Model, settings: Settings, n: usize, budget: usize) !Slots {
+    pub fn init(gpa: std.mem.Allocator, model: *const engine.Model, settings: Settings, n: usize, budget: usize) !Slots {
         const sessions = try gpa.alloc(?Session, @max(1, n));
         errdefer gpa.free(sessions);
         @memset(sessions, null);
@@ -127,7 +127,7 @@ pub const Slots = struct {
         const c = self.settings;
         var s = try Session.init(self.gpa, self.model, c.pool);
         errdefer s.deinit();
-        if (c.lookup_depth > 0) s.lookup = try qwen4.spec.Lookup.init(self.gpa, c.lookup_depth, .{});
+        if (c.lookup_depth > 0) s.lookup = try engine.spec.Lookup.init(self.gpa, c.lookup_depth, .{});
         s.max_context = c.max_context;
         s.speculative = c.speculative;
         s.disk = c.disk;
@@ -256,7 +256,7 @@ fn stateBytes(s: *const Session) usize {
 
 /// Bytes one conversation of `ctx` tokens holds: BF16 K and V of every attention layer,
 /// plus the recurrent state twice (the snapshot's copy).
-pub fn perConversation(model: *const qwen4.Model, ctx: usize) usize {
+pub fn perConversation(model: *const engine.Model, ctx: usize) usize {
     const c = &model.cfg;
     var kv: usize = 0;
     var rec: usize = 0;
@@ -270,7 +270,7 @@ pub fn perConversation(model: *const qwen4.Model, ctx: usize) usize {
 
 /// The default budget: half the RAM free after loading, at least one full conversation,
 /// at most `n` of them.
-pub fn defaultBudget(model: *const qwen4.Model, ctx: usize, n: usize, avail: usize) usize {
+pub fn defaultBudget(model: *const engine.Model, ctx: usize, n: usize, avail: usize) usize {
     const one = perConversation(model, ctx);
     return std.math.clamp(avail / 2, one, one * @max(1, n));
 }

@@ -1,6 +1,6 @@
-//! q4z gate: KL against saved BF16 references over several sets, judged by docs/04's gates.
+//! zinc gate: KL against saved BF16 references over several sets, judged by docs/04's gates.
 const std = @import("std");
-const qwen4 = @import("../qwen4/model.zig");
+const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
 const gpu_opt = @import("gpu_opt.zig");
 const kld = @import("kld.zig");
@@ -9,16 +9,16 @@ pub const check = @import("gate_check.zig");
 pub const report = @import("gate_report.zig");
 
 const usage =
-    \\usage: q4z gate --model DIR|PACKAGE [--experts FILE|none] --refs DIR [--json OUT]
+    \\usage: zinc gate --model DIR|PACKAGE [--experts FILE|none] --refs DIR [--json OUT]
     \\                [--thresholds FILE] [--threads N] [--gpu auto|off|N]
-    \\  Compares the model with each REFS/<set>.logits (from q4z kld --save) and judges
+    \\  Compares the model with each REFS/<set>.logits (from zinc kld --save) and judges
     \\  KL, top-1 and top-5 against the thresholds (docs/04's gates by default).
     \\  Exit 0: passed (targets may be missed), 3: a hard fail, 1: usage, 4: cannot run.
     \\
 ;
 
 /// Compare the model with each reference, from a fresh state each. Caller frees the results.
-pub fn measure(gpa: std.mem.Allocator, model: *const qwen4.Model, st: *qwen4.State, fp: u64, refs: []const []const u8, progress: ?*std.Io.Writer) ![]kld.Result {
+pub fn measure(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, fp: u64, refs: []const []const u8, progress: ?*std.Io.Writer) ![]kld.Result {
     const rs = try gpa.alloc(kld.Result, refs.len);
     var n: usize = 0;
     errdefer {
@@ -42,13 +42,13 @@ pub fn freeResults(gpa: std.mem.Allocator, rs: []kld.Result) void {
 }
 
 /// The PLE rows' codec: a table codec, else bf16.
-pub fn pleCodec(model: *const qwen4.Model) []const u8 {
+pub fn pleCodec(model: *const engine.Model) []const u8 {
     for (model.layers) |*l| if (l.ple) |p| if (p.tables.len > 0) return @tagName(p.tables[0].codec);
     return "bf16";
 }
 
 /// The trunk weights in VRAM: int8 or bf16 (gpu_opt picks by free VRAM; changes KL).
-pub fn gpuWeights(gpu: ?*qwen4.Gpu) []const u8 {
+pub fn gpuWeights(gpu: ?*engine.Gpu) []const u8 {
     const g = gpu orelse return "n/a (cpu)";
     for (g.regions.items) |r| if (r.q8) return "int8";
     return "bf16";
@@ -64,7 +64,7 @@ pub fn expertsFingerprint(bytes: []const u8) u64 {
 }
 
 fn commit(io: std.Io, arena: std.mem.Allocator) []const u8 {
-    if (std.c.getenv("Q4Z_COMMIT")) |v| return std.mem.span(v);
+    if (std.c.getenv("ZINC_COMMIT")) |v| return std.mem.span(v);
     const r = std.process.run(arena, io, .{ .argv = &.{ "git", "describe", "--always", "--dirty", "--abbrev=40" } }) catch return "unknown";
     const s = std.mem.trim(u8, r.stdout, " \n");
     return if (r.term == .exited and r.term.exited == 0 and s.len > 0) s else "unknown";
@@ -92,11 +92,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         break :blk check.parseThresholds(arena, txt) catch return failMsg(out, "'{s}' is not a thresholds file", p);
     } else .{};
 
-    var ckpt: qwen4.Checkpoint = undefined;
+    var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, o.model.?, &ckpt, out) catch return fail(out);
     defer ckpt.deinit();
     defer model.deinit();
-    const fp = qwen4.xfile.fingerprint(&model);
+    const fp = engine.xfile.fingerprint(&model);
     // like kld: name the experts (or "none") unless a package brings its own
     if (o.experts == null and !load.isPackage(&ckpt)) return bad(out);
     const xb = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
@@ -124,9 +124,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (kld.refIds(r.*, model.cfg.vocab_size, fp) == null) return failMsg(out, "'{s}' is not reference logits for this model", p.*);
     }
 
-    var st = try qwen4.State.init(gpa, &model);
+    var st = try engine.State.init(gpa, &model);
     defer st.deinit();
-    const pool = try qwen4.Pool.create(gpa, io, threads);
+    const pool = try engine.Pool.create(gpa, io, threads);
     defer pool.destroy();
     st.pool = pool;
     st.prefetch = true;
@@ -180,7 +180,7 @@ fn fail(out: *std.Io.Writer) !u8 {
 }
 
 fn failMsg(out: *std.Io.Writer, comptime f: []const u8, arg: []const u8) !u8 {
-    try out.print("q4z gate: " ++ f ++ "\n", .{arg});
+    try out.print("zinc gate: " ++ f ++ "\n", .{arg});
     return fail(out);
 }
 

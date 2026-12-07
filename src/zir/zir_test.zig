@@ -5,13 +5,13 @@ const mf = @import("manifest.zig");
 const zb = @import("build.zig");
 const zv = @import("verify.zig");
 const stamp = @import("stamp.zig");
-const bpx = @import("../qwen4/bpx.zig");
-const gpu = @import("../qwen4/gpu.zig");
+const bpx = @import("../engine/bpx.zig");
+const gpu = @import("../engine/gpu.zig");
 const rowq = @import("../quant/rowq.zig");
-const model_zig = @import("../qwen4/model.zig");
-const tiny = @import("../qwen4/testdata.zig");
-const Checkpoint = @import("../qwen4/checkpoint.zig").Checkpoint;
-const Config = @import("../qwen4/config.zig").Config;
+const model_zig = @import("../engine/model.zig");
+const tiny = @import("../engine/testdata.zig");
+const Checkpoint = @import("../engine/checkpoint.zig").Checkpoint;
+const Config = @import("../engine/config.zig").Config;
 
 const T = struct { name: []const u8, dtype: []const u8 = "BF16", shape: []const usize };
 

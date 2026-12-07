@@ -1,6 +1,6 @@
 const std = @import("std");
-const mat = @import("qwen4/mat.zig");
-const Pool = @import("qwen4/pool.zig").Pool;
+const mat = @import("engine/mat.zig");
+const Pool = @import("engine/pool.zig").Pool;
 
 pub fn main(init: std.process.Init) !void {
     const rows = 248320;

@@ -8,12 +8,12 @@ typedef int CUresult;
 typedef int CUdevice;
 typedef void *CUcontext;
 
-#define Q4Z_MAX_CUDA_DEVS 16
+#define ZINC_MAX_CUDA_DEVS 16
 
 static struct {
     void     *lib;
-    CUdevice  devs[Q4Z_MAX_CUDA_DEVS];
-    CUcontext ctxs[Q4Z_MAX_CUDA_DEVS];
+    CUdevice  devs[ZINC_MAX_CUDA_DEVS];
+    CUcontext ctxs[ZINC_MAX_CUDA_DEVS];
     int       dev_count;
     int       cur_dev;
     CUdevice  dev;
@@ -66,8 +66,8 @@ static void bind(void) {
     if (G.ctx && tl_ctx != G.ctx && G.cuCtxSetCurrent && G.cuCtxSetCurrent(G.ctx) == 0) tl_ctx = G.ctx;
 }
 
-bool qwen4_cuda_init(int device_ordinal) {
-    if (device_ordinal < 0 || device_ordinal >= Q4Z_MAX_CUDA_DEVS) return false;
+bool zinc_cuda_init(int device_ordinal) {
+    if (device_ordinal < 0 || device_ordinal >= ZINC_MAX_CUDA_DEVS) return false;
     if (!G.lib) {
         G.lib = dlopen("libcuda.so.1", RTLD_LAZY);
         if (!G.lib) G.lib = dlopen("libcuda.so", RTLD_LAZY);
@@ -118,7 +118,7 @@ bool qwen4_cuda_init(int device_ordinal) {
             memset(&G, 0, sizeof(G));
             return false;
         }
-        G.dev_count = count < Q4Z_MAX_CUDA_DEVS ? count : Q4Z_MAX_CUDA_DEVS;
+        G.dev_count = count < ZINC_MAX_CUDA_DEVS ? count : ZINC_MAX_CUDA_DEVS;
     }
 
     if (device_ordinal >= G.dev_count) return false;
@@ -138,20 +138,20 @@ bool qwen4_cuda_init(int device_ordinal) {
     return true;
 }
 
-int qwen4_cuda_device_count(void) {
-    if (!G.ready && !qwen4_cuda_init(0)) return 0;
+int zinc_cuda_device_count(void) {
+    if (!G.ready && !zinc_cuda_init(0)) return 0;
     return G.dev_count;
 }
 
-bool qwen4_cuda_set_device(int device_ordinal) {
-    return qwen4_cuda_init(device_ordinal);
+bool zinc_cuda_set_device(int device_ordinal) {
+    return zinc_cuda_init(device_ordinal);
 }
 
-void qwen4_cuda_shutdown(void) {
+void zinc_cuda_shutdown(void) {
     bind();
     if (!G.ready) return;
     if (G.cuCtxDestroy) {
-        for (int i = 0; i < Q4Z_MAX_CUDA_DEVS; i++) {
+        for (int i = 0; i < ZINC_MAX_CUDA_DEVS; i++) {
             if (G.ctxs[i]) G.cuCtxDestroy(G.ctxs[i]);
         }
     }
@@ -159,7 +159,7 @@ void qwen4_cuda_shutdown(void) {
     memset(&G, 0, sizeof(G));
 }
 
-bool qwen4_cuda_mem_info(uint64_t *out_free, uint64_t *out_total) {
+bool zinc_cuda_mem_info(uint64_t *out_free, uint64_t *out_total) {
     bind();
     if (!G.ready || !G.cuMemGetInfo) return false;
     size_t f = 0, t = 0;
@@ -169,12 +169,12 @@ bool qwen4_cuda_mem_info(uint64_t *out_free, uint64_t *out_total) {
     return true;
 }
 
-bool qwen4_cuda_dev_info(Qwen4DevInfo *out) {
+bool zinc_cuda_dev_info(ZincDevInfo *out) {
     bind();
     if (!G.ready || !out) return false;
     memset(out, 0, sizeof(*out));
     if (G.cuDeviceGetName) G.cuDeviceGetName(out->name, (int)sizeof(out->name), G.dev);
-    qwen4_cuda_mem_info(&out->vram_free, &out->vram_total);
+    zinc_cuda_mem_info(&out->vram_free, &out->vram_total);
     if (G.cuDeviceGetAttribute) {
         G.cuDeviceGetAttribute(&out->warp_size, 10, G.dev); // CU_DEVICE_ATTRIBUTE_WARP_SIZE
         G.cuDeviceGetAttribute(&out->sm_count, 16, G.dev);  // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
@@ -186,55 +186,55 @@ bool qwen4_cuda_dev_info(Qwen4DevInfo *out) {
     return true;
 }
 
-Qwen4DevPtr qwen4_cuda_buf_alloc(size_t bytes) {
+ZincDevPtr zinc_cuda_buf_alloc(size_t bytes) {
     bind();
     if (!G.ready || !G.cuMemAlloc || bytes == 0) return 0;
     uint64_t ptr = 0;
     return G.cuMemAlloc(&ptr, bytes) == 0 ? ptr : 0;
 }
 
-void qwen4_cuda_buf_free(Qwen4DevPtr ptr) {
+void zinc_cuda_buf_free(ZincDevPtr ptr) {
     bind();
     if (G.ready && G.cuMemFree && ptr) G.cuMemFree(ptr);
 }
 
-bool qwen4_cuda_buf_upload(Qwen4DevPtr dst, const void *src, size_t bytes, Qwen4Stream stream) {
+bool zinc_cuda_buf_upload(ZincDevPtr dst, const void *src, size_t bytes, ZincStream stream) {
     bind();
     if (!G.ready) return false;
     if (stream && G.cuMemcpyHtoDAsync) return G.cuMemcpyHtoDAsync(dst, src, bytes, stream) == 0;
     return G.cuMemcpyHtoD && G.cuMemcpyHtoD(dst, src, bytes) == 0;
 }
 
-bool qwen4_cuda_buf_download(void *dst, Qwen4DevPtr src, size_t bytes, Qwen4Stream stream) {
+bool zinc_cuda_buf_download(void *dst, ZincDevPtr src, size_t bytes, ZincStream stream) {
     bind();
     if (!G.ready) return false;
     if (stream && G.cuMemcpyDtoHAsync) return G.cuMemcpyDtoHAsync(dst, src, bytes, stream) == 0;
     return G.cuMemcpyDtoH && G.cuMemcpyDtoH(dst, src, bytes) == 0;
 }
 
-bool qwen4_cuda_buf_copy(Qwen4DevPtr dst, Qwen4DevPtr src, size_t bytes, Qwen4Stream stream) {
+bool zinc_cuda_buf_copy(ZincDevPtr dst, ZincDevPtr src, size_t bytes, ZincStream stream) {
     if (!G.ready || !G.cuMemcpyDtoDAsync) return false;
     return G.cuMemcpyDtoDAsync(dst, src, bytes, stream) == 0;
 }
 
-Qwen4Stream qwen4_cuda_stream_create(void) {
+ZincStream zinc_cuda_stream_create(void) {
     bind();
     void *s = nullptr;
     if (!G.ready || !G.cuStreamCreate) return nullptr;
     return G.cuStreamCreate(&s, 1 /* CU_STREAM_NON_BLOCKING */) == 0 ? s : nullptr;
 }
 
-void qwen4_cuda_stream_destroy(Qwen4Stream s) {
+void zinc_cuda_stream_destroy(ZincStream s) {
     bind();
     if (G.ready && G.cuStreamDestroy && s) G.cuStreamDestroy(s);
 }
 
-bool qwen4_cuda_stream_sync(Qwen4Stream s) {
+bool zinc_cuda_stream_sync(ZincStream s) {
     bind();
     return G.ready && G.cuStreamSynchronize && G.cuStreamSynchronize(s) == 0;
 }
 
-Qwen4Event qwen4_cuda_event_create(void) {
+ZincEvent zinc_cuda_event_create(void) {
     bind();
     void *e = nullptr;
     if (!G.ready || !G.cuEventCreate) return nullptr;
@@ -242,34 +242,34 @@ Qwen4Event qwen4_cuda_event_create(void) {
 }
 
 /* an event that records time (for the kernel profiler) */
-Qwen4Event qwen4_cuda_event_create_timed(void) {
+ZincEvent zinc_cuda_event_create_timed(void) {
     bind();
     void *e = nullptr;
     if (!G.ready || !G.cuEventCreate) return nullptr;
     return G.cuEventCreate(&e, 0) == 0 ? e : nullptr;
 }
 
-bool qwen4_cuda_event_elapsed(Qwen4Event a, Qwen4Event b, float *ms) {
+bool zinc_cuda_event_elapsed(ZincEvent a, ZincEvent b, float *ms) {
     bind();
     return G.ready && G.cuEventElapsedTime && G.cuEventElapsedTime(ms, a, b) == 0;
 }
 
-void qwen4_cuda_event_destroy(Qwen4Event e) {
+void zinc_cuda_event_destroy(ZincEvent e) {
     bind();
     if (G.ready && G.cuEventDestroy && e) G.cuEventDestroy(e);
 }
 
-bool qwen4_cuda_event_record(Qwen4Event e, Qwen4Stream s) {
+bool zinc_cuda_event_record(ZincEvent e, ZincStream s) {
     bind();
     return G.ready && G.cuEventRecord && G.cuEventRecord(e, s) == 0;
 }
 
-bool qwen4_cuda_event_sync(Qwen4Event e) {
+bool zinc_cuda_event_sync(ZincEvent e) {
     bind();
     return G.ready && G.cuEventSynchronize && G.cuEventSynchronize(e) == 0;
 }
 
-bool qwen4_cuda_host_ring_alloc(size_t bytes, Qwen4HostRing *out) {
+bool zinc_cuda_host_ring_alloc(size_t bytes, ZincHostRing *out) {
     bind();
     if (!G.ready || !out || !G.cuMemHostAlloc || !G.cuMemHostGetDevicePointer) return false;
     memset(out, 0, sizeof(*out));
@@ -288,7 +288,7 @@ bool qwen4_cuda_host_ring_alloc(size_t bytes, Qwen4HostRing *out) {
     return true;
 }
 
-void qwen4_cuda_host_ring_free(Qwen4HostRing *ring) {
+void zinc_cuda_host_ring_free(ZincHostRing *ring) {
     bind();
     if (G.ready && ring && ring->host_ptr && G.cuMemFreeHost) {
         G.cuMemFreeHost(ring->host_ptr);
@@ -296,29 +296,29 @@ void qwen4_cuda_host_ring_free(Qwen4HostRing *ring) {
     }
 }
 
-Qwen4Module qwen4_cuda_load_ptx(const char *ptx_src) {
+ZincModule zinc_cuda_load_ptx(const char *ptx_src) {
     bind();
     void *mod = nullptr;
     if (!G.ready || !G.cuModuleLoadData || !ptx_src) return nullptr;
     return G.cuModuleLoadData(&mod, ptx_src) == 0 ? mod : nullptr;
 }
 
-void qwen4_cuda_unload_module(Qwen4Module mod) {
+void zinc_cuda_unload_module(ZincModule mod) {
     bind();
     if (G.ready && G.cuModuleUnload && mod) G.cuModuleUnload(mod);
 }
 
-Qwen4Func qwen4_cuda_get_func(Qwen4Module mod, const char *name) {
+ZincFunc zinc_cuda_get_func(ZincModule mod, const char *name) {
     bind();
     void *fn = nullptr;
     if (!G.ready || !G.cuModuleGetFunction || !mod || !name) return nullptr;
     return G.cuModuleGetFunction(&fn, mod, name) == 0 ? fn : nullptr;
 }
 
-bool qwen4_cuda_launch(Qwen4Func fn,
+bool zinc_cuda_launch(ZincFunc fn,
                        uint32_t gx, uint32_t gy, uint32_t gz,
                        uint32_t bx, uint32_t by, uint32_t bz,
-                       uint32_t smem_bytes, Qwen4Stream stream,
+                       uint32_t smem_bytes, ZincStream stream,
                        void **kernel_params) {
     bind();
     if (!G.ready || !G.cuLaunchKernel || !fn) return false;
@@ -326,18 +326,18 @@ bool qwen4_cuda_launch(Qwen4Func fn,
 }
 
 // CUDA graphs: record a stream's launches once, replay them with one call.
-bool qwen4_cuda_graphs_available(void) {
+bool zinc_cuda_graphs_available(void) {
     bind();
     return G.ready && G.cuStreamBeginCapture && G.cuStreamEndCapture && G.cuGraphInstantiate && G.cuGraphLaunch;
 }
 
-bool qwen4_cuda_capture_begin(Qwen4Stream stream) {
+bool zinc_cuda_capture_begin(ZincStream stream) {
     bind();
-    return qwen4_cuda_graphs_available() && G.cuStreamBeginCapture(stream, 2 /* RELAXED */) == 0;
+    return zinc_cuda_graphs_available() && G.cuStreamBeginCapture(stream, 2 /* RELAXED */) == 0;
 }
 
 // Ends the capture and instantiates it; *exec is null on failure.
-bool qwen4_cuda_capture_end(Qwen4Stream stream, void **exec) {
+bool zinc_cuda_capture_end(ZincStream stream, void **exec) {
     bind();
     *exec = nullptr;
     void *graph = nullptr;
@@ -347,12 +347,12 @@ bool qwen4_cuda_capture_end(Qwen4Stream stream, void **exec) {
     return ok;
 }
 
-bool qwen4_cuda_graph_launch(void *exec, Qwen4Stream stream) {
+bool zinc_cuda_graph_launch(void *exec, ZincStream stream) {
     bind();
     return G.cuGraphLaunch(exec, stream) == 0;
 }
 
-void qwen4_cuda_graph_destroy(void *exec) {
+void zinc_cuda_graph_destroy(void *exec) {
     bind();
     if (exec && G.cuGraphExecDestroy) G.cuGraphExecDestroy(exec);
 }

@@ -77,7 +77,7 @@ static void tokens(const __m512i *w, size_t ng, int nr, int sh5, float zp, const
     if (t < nt) TILE(1, 1, 2);
 }
 
-void qwen4_gemm_bp3(const QuarryBp3Matrix *m, size_t nt, Aq aq, Sums sum, const float *scale, Ys y) {
+void zinc_gemm_bp3(const QuarryBp3Matrix *m, size_t nt, Aq aq, Sums sum, const float *scale, Ys y) {
     alignas(64) static const uint8_t SHUF[64] = {
          8,4,0, 0x80,0x80,0x80,0x80,0x80,   9,5,1, 0x80,0x80,0x80,0x80,0x80,
         10,6,2, 0x80,0x80,0x80,0x80,0x80,  11,7,3, 0x80,0x80,0x80,0x80,0x80,
@@ -107,17 +107,17 @@ void qwen4_gemm_bp3(const QuarryBp3Matrix *m, size_t nt, Aq aq, Sums sum, const 
     }
 }
 
-void qwen4_gemm_q4(const Qwen4Q4Matrix *m, size_t nt, Aq aq, Sums sum, const float *scale, Ys y) {
+void zinc_gemm_q4(const ZincQ4Matrix *m, size_t nt, Aq aq, Sums sum, const float *scale, Ys y) {
     const size_t ng = m->n_groups, nrt = m->n_row_tiles;
     if (ng > MAXG) {
-        for (size_t t = 0; t < nt; t++) qwen4_gemv_q4_avx512(m, aq[t], sum[t], scale[t], y[t]);
+        for (size_t t = 0; t < nt; t++) zinc_gemv_q4_avx512(m, aq[t], sum[t], scale[t], y[t]);
         return;
     }
     const __m512i mask_lo = _mm512_set1_epi16(0x000F);
     alignas(64) __m512i w[2 * MAXG * 16];
     for (size_t rt = 0; rt < nrt; rt += 2) {
         const int nr = rt + 1 < nrt ? 2 : 1;
-        const uint8_t *tb = m->nibbles + rt * ng * QWEN4_Q4_TILE_BYTES;
+        const uint8_t *tb = m->nibbles + rt * ng * ZINC_Q4_TILE_BYTES;
         for (size_t i = 0; i < nr * ng * 16; i++) {
             __m512i w16 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(tb + i * 32)));
             __m512i hi  = _mm512_slli_epi16(_mm512_srli_epi16(w16, 4), 8);
@@ -129,10 +129,10 @@ void qwen4_gemm_q4(const Qwen4Q4Matrix *m, size_t nt, Aq aq, Sums sum, const flo
 }
 #else
 /* no AVX-512 + GFNI: one gemv a token (bpx.zig does not call these then) */
-void qwen4_gemm_bp3(const QuarryBp3Matrix *m, size_t nt, Aq aq, Sums sum, const float *scale, Ys y) {
+void zinc_gemm_bp3(const QuarryBp3Matrix *m, size_t nt, Aq aq, Sums sum, const float *scale, Ys y) {
     for (size_t t = 0; t < nt; t++) quarry_gemv_bp3_avx512(m, aq[t], sum[t], scale[t], y[t]);
 }
-void qwen4_gemm_q4(const Qwen4Q4Matrix *m, size_t nt, Aq aq, Sums sum, const float *scale, Ys y) {
-    for (size_t t = 0; t < nt; t++) qwen4_gemv_q4_avx512(m, aq[t], sum[t], scale[t], y[t]);
+void zinc_gemm_q4(const ZincQ4Matrix *m, size_t nt, Aq aq, Sums sum, const float *scale, Ys y) {
+    for (size_t t = 0; t < nt; t++) zinc_gemv_q4_avx512(m, aq[t], sum[t], scale[t], y[t]);
 }
 #endif

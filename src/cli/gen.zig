@@ -1,5 +1,6 @@
 const std = @import("std");
-const qwen4 = @import("../qwen4/model.zig");
+const config = @import("../config.zig");
+const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
 const sampler = @import("../tok/sampler.zig");
 const chat = @import("../tok/chat.zig");
@@ -14,7 +15,7 @@ fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
-/// `q4z gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--ascii-only | --no-ascii-only] [--ascii-output]`
+/// `zinc gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--ascii-only | --no-ascii-only] [--ascii-output]`
 /// Greedy completion from the original safetensors weights or a ZIR package.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -54,10 +55,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else return 1;
         i += 2;
     }
-    // default: where `q4z pull` puts the checkpoint
-    const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/.q4z/models/raw", .{std.mem.span(std.c.getenv("HOME") orelse "/tmp")});
+    // default: where `zinc pull` puts the checkpoint
+    const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
 
-    var ckpt: qwen4.Checkpoint = undefined;
+    var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, model_dir, &ckpt, out) catch {
         try out.flush();
         return 4;
@@ -65,9 +66,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer ckpt.deinit();
     defer model.deinit();
     _ = load.useExperts(io, arena, &ckpt, &model, experts, out) catch return 4;
-    const pool = try qwen4.Pool.create(gpa, io, threads);
+    const pool = try engine.Pool.create(gpa, io, threads);
     defer pool.destroy();
-    var session = try qwen4.Session.init(gpa, &model, pool);
+    var session = try engine.Session.init(gpa, &model, pool);
     defer session.deinit();
     session.max_context = 1 << 20;
     const st = &session.st;
@@ -83,19 +84,19 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer mtp.deinit(gpa);
     if (mtp_path) |path| {
         session.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n) catch |e| {
-            try out.print("q4z gen: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), qwen4.diag.last });
+            try out.print("zinc gen: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
             try out.flush();
             return 4;
         };
     } else if (spec_n > 0) {
-        session.lookup = try qwen4.spec.Lookup.init(gpa, spec_n, .{});
+        session.lookup = try engine.spec.Lookup.init(gpa, spec_n, .{});
     }
 
     const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return error.FileNotFound;
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
     const output = if (ascii_output) blk: {
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
-        break :blk try qwen4.RestrictedOutput.init(arena, allowed);
+        break :blk try engine.RestrictedOutput.init(arena, allowed);
     } else null;
     const ids = if (user) |text| blk: {
         var body: std.ArrayList(u8) = .empty;
@@ -124,7 +125,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         out: *std.Io.Writer,
         tok: *bpe.Tokenizer,
         arena: std.mem.Allocator,
-        st: *const qwen4.State,
+        st: *const engine.State,
         text: std.ArrayList(u8) = .empty,
         start: std.Io.Timestamp,
         first: ?std.Io.Timestamp = null,
@@ -183,20 +184,20 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 
 /// `--mtp FILE`: the MTP head drafts `--spec N` tokens a round (default 2), greedily.
 pub const Mtp = struct {
-    ckpt: ?qwen4.Checkpoint = null,
-    head: ?qwen4.Mtp = null,
-    drafter: ?qwen4.spec.MtpDrafter = null,
+    ckpt: ?engine.Checkpoint = null,
+    head: ?engine.Mtp = null,
+    drafter: ?engine.spec.MtpDrafter = null,
 
     /// With a GPU the head's dense matrices and the shared lm_head run there.
-    pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const qwen4.Model, pool: *qwen4.Pool, gpu: ?*qwen4.Gpu, path: []const u8, depth: usize) !qwen4.spec.Options {
-        self.ckpt = qwen4.Checkpoint.init(gpa);
+    pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, gpu: ?*engine.Gpu, path: []const u8, depth: usize) !engine.spec.Options {
+        self.ckpt = engine.Checkpoint.init(gpa);
         try self.ckpt.?.addFile(io, path);
-        self.head = try qwen4.Mtp.init(gpa, model, &self.ckpt.?);
+        self.head = try engine.Mtp.init(gpa, model, &self.ckpt.?);
         self.head.?.setPool(pool);
         if (gpu) |g| self.head.?.useGpu(g);
-        self.drafter = try qwen4.spec.MtpDrafter.init(gpa, &self.head.?);
-        // Q4Z_SPEC_MIN_ACCEPT=0.5: plain steps while fewer drafts are accepted (default off)
-        const min: f32 = if (std.c.getenv("Q4Z_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
+        self.drafter = try engine.spec.MtpDrafter.init(gpa, &self.head.?);
+        // ZINC_SPEC_MIN_ACCEPT=0.5: plain steps while fewer drafts are accepted (default off)
+        const min: f32 = if (std.c.getenv("ZINC_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
         return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else 2, .min_accept = min };
     }
 
@@ -211,7 +212,7 @@ test "gen --spec preserves tiny-model greedy bytes and accepts a draft" {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const testdata = @import("../qwen4/testdata.zig");
+    const testdata = @import("../engine/testdata.zig");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = testdata.config });

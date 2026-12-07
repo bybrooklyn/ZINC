@@ -1,3 +1,18 @@
+const std = @import("std");
+
+/// Use the legacy data directory only when the new directory is absent.
+pub fn dataDirName(io: std.Io, home: []const u8) []const u8 {
+    const dir = std.Io.Dir.cwd().openDir(io, home, .{}) catch return ".zinc";
+    defer dir.close(io);
+    dir.access(io, ".zinc", .{}) catch |err| {
+        if (err == error.FileNotFound) {
+            dir.access(io, ".q4z", .{}) catch return ".zinc";
+            return ".q4z";
+        }
+    };
+    return ".zinc";
+}
+
 pub const ExitCode = enum(u8) {
     ok = 0,
     usage = 1,

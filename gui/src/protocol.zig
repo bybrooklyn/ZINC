@@ -274,14 +274,14 @@ test "placement groups layers and sums reported bytes" {
 test "health retains exact engine telemetry after response buffer is released" {
     const allocator = std.testing.allocator;
     const body = try allocator.dupe(u8,
-        \\{"status":"ok","engine":"q4z","model":"qwen4-35b-a3b","model_loaded":false,
+        \\{"status":"ok","engine":"zinc","model":"qwen4-35b-a3b","model_loaded":false,
         \\"tensors":0,"prefix_reuses":42,"tokens_generated":0}
     );
     const parsed = Health.parse(allocator, body);
     allocator.free(body);
     const health = try parsed;
     defer health.deinit();
-    try std.testing.expectEqualStrings("q4z", health.value.engine);
+    try std.testing.expectEqualStrings("zinc", health.value.engine);
     try std.testing.expectEqualStrings("qwen4-35b-a3b", health.value.model);
     try std.testing.expect(!health.value.model_loaded);
     try std.testing.expectEqual(42, health.value.prefix_reuses);

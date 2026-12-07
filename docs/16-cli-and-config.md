@@ -2,30 +2,30 @@
 
 One binary, `quarry`, no daemon, no network, no plugin system. Every command either measures something or refuses to.
 
-**Superseded 2026-12-06; status 2026-12-07.** The binary is `q4z` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `gate`, `zir build` / `zir verify` (docs/23), `tokenize`, `preflight`, `pull`, `pull --mtp` (the base model's MTP head only), `mtp-accept`, `vision-check`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench` (also `bench gpu`: int8 matvec and prefill GEMM on random matrices; `bench experts`: the expert phase without a model, decode and prefill), `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`, `opencode`. `gen`, `serve`, `kld` and `gate` take `--model` as a checkpoint directory or a verified ZIR package. Options are flags and environment variables (`Q4Z_*`); `q4z wizard` saves devices, ASCII mode and context length in `~/.q4z/config.json` (JSON, schema 2), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below, `preflight`, `inspect`, a `.qpk`-writing `pack` and a `gate` were built; `q4z gate` takes a model and reference logits, not a pack, and exits 3 on a hard fail. The exit-code table matches `src/config.zig`. Kept as the original spec.
+**Superseded 2026-12-06; status 2026-12-07.** The binary is `zinc` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `gate`, `zir build` / `zir verify` (docs/23), `tokenize`, `preflight`, `pull`, `pull --mtp` (the base model's MTP head only), `mtp-accept`, `vision-check`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench` (also `bench gpu`: int8 matvec and prefill GEMM on random matrices; `bench experts`: the expert phase without a model, decode and prefill), `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`, `opencode`. `gen`, `serve`, `kld` and `gate` take `--model` as a checkpoint directory or a verified ZIR package. Options are flags and environment variables (`ZINC_*`); `zinc wizard` saves devices, ASCII mode and context length in `~/.zinc/config.json` (JSON, schema 2), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below, `preflight`, `inspect`, a `.qpk`-writing `pack` and a `gate` were built; `zinc gate` takes a model and reference logits, not a pack, and exits 3 on a hard fail. The exit-code table matches `src/config.zig`. Kept as the original spec.
 
 ## 0. What is built: environment variables and request options (2026-12-07)
 
 | Variable | Effect |
 |---|---|
-| `Q4Z_EXPERTS_RAM` | `0`: keep the experts file mapped; `1`: copy it into anonymous RAM even on a small machine. Default: copy when `mlock` fails and available RAM (cgroup limit included) >= file + 4 GB. |
-| `Q4Z_NO_MLOCK` | Do not try to lock the experts in RAM. |
-| `Q4Z_GPU_WEIGHTS` | `bf16` or `q8` for the trunk in VRAM; default int8 when bf16 does not fit. |
-| `Q4Z_GPU_ACT8` | `0`: float activations into the int8 matvecs (default int8, per 64). |
-| `Q4Z_NO_DEVSTEP` | Decode with host copies per matvec instead of the GPU-resident trunk. |
-| `Q4Z_NO_DEVPREFILL` | Prefill on the host path. |
-| `Q4Z_NO_GRAPHS` | No CUDA graphs. |
-| `Q4Z_XCACHE_MB` | VRAM expert cache size; `0` off. Default: free VRAM minus 700 MB, at most 3 GB. |
-| `Q4Z_GPU_PROF` | `1`: time every kernel (graphs off), print totals per kernel and matrix shape. |
-| `Q4Z_PIN` | `1`: pin pool workers to physical cores. |
-| `Q4Z_SERIAL_SHARED`, `Q4Z_OLD_GDN_HEAD` | A/B switches: shared expert after the routed ones; two-pass GDN head kernel. |
-| `Q4Z_MIN_EXPERT_W`, `Q4Z_ROUTE_HIST` | `kld` only: dynamic top-k threshold (a dead end, `21`); routing histogram. |
-| `Q4Z_KV` | `nvfp4`: NVFP4 KV cache (opt-in, `05`); default BF16. Tests ignore it. |
-| `Q4Z_EXPERT_PARTS` | Row parts per routed expert in decode; default 2, `1` = one task an expert. |
-| `Q4Z_NO_GEMM` | Prefill uses the old batched int8 kernel (float activations), not the tiled int8 GEMM. |
-| `Q4Z_NO_GROUP` | Matrices uploaded together still run one launch each. |
-| `Q4Z_GDN_SEQ`, `Q4Z_IDX_SEQ` | `1`: the sequential GDN prefill kernel; prefill attention token by token, not the tiled chunk indexer. |
-| `Q4Z_API_KEY` | `serve`: the API key, as `--api-key` (kept out of the process list). |
+| `ZINC_EXPERTS_RAM` | `0`: keep the experts file mapped; `1`: copy it into anonymous RAM even on a small machine. Default: copy when `mlock` fails and available RAM (cgroup limit included) >= file + 4 GB. |
+| `ZINC_NO_MLOCK` | Do not try to lock the experts in RAM. |
+| `ZINC_GPU_WEIGHTS` | `bf16` or `q8` for the trunk in VRAM; default int8 when bf16 does not fit. |
+| `ZINC_GPU_ACT8` | `0`: float activations into the int8 matvecs (default int8, per 64). |
+| `ZINC_NO_DEVSTEP` | Decode with host copies per matvec instead of the GPU-resident trunk. |
+| `ZINC_NO_DEVPREFILL` | Prefill on the host path. |
+| `ZINC_NO_GRAPHS` | No CUDA graphs. |
+| `ZINC_XCACHE_MB` | VRAM expert cache size; `0` off. Default: free VRAM minus 700 MB, at most 3 GB. |
+| `ZINC_GPU_PROF` | `1`: time every kernel (graphs off), print totals per kernel and matrix shape. |
+| `ZINC_PIN` | `1`: pin pool workers to physical cores. |
+| `ZINC_SERIAL_SHARED`, `ZINC_OLD_GDN_HEAD` | A/B switches: shared expert after the routed ones; two-pass GDN head kernel. |
+| `ZINC_MIN_EXPERT_W`, `ZINC_ROUTE_HIST` | `kld` only: dynamic top-k threshold (a dead end, `21`); routing histogram. |
+| `ZINC_KV` | `nvfp4`: NVFP4 KV cache (opt-in, `05`); default BF16. Tests ignore it. |
+| `ZINC_EXPERT_PARTS` | Row parts per routed expert in decode; default 2, `1` = one task an expert. |
+| `ZINC_NO_GEMM` | Prefill uses the old batched int8 kernel (float activations), not the tiled int8 GEMM. |
+| `ZINC_NO_GROUP` | Matrices uploaded together still run one launch each. |
+| `ZINC_GDN_SEQ`, `ZINC_IDX_SEQ` | `1`: the sequential GDN prefill kernel; prefill attention token by token, not the tiled chunk indexer. |
+| `ZINC_API_KEY` | `serve`: the API key, as `--api-key` (kept out of the process list). |
 
 `serve` (OpenAI chat, Anthropic messages, Responses): `max_tokens` (default 8192), `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop` / `stop_sequences` (up to 8; the stop text is not sent; Anthropic reports `stop_reason: stop_sequence`), tools, reasoning effort. Image parts (2026-12-07) in all three APIs as base64 data: OpenAI `image_url` data URLs, Anthropic `image` with a base64 source, Responses `input_image`; remote URLs are refused; PNG and JPEG, resized within a 2048x2048 pixel budget.
 
@@ -212,7 +212,7 @@ Three rules, because a memory-hungry tool that lies about its footprint is worse
 
 ## 5. What there is deliberately no command for
 
-- ~~**No `serve`.**~~ Built: `q4z serve` (OpenAI chat, Anthropic messages, Responses), one request generating at a time; agents need it.
-- ~~**No `download`.**~~ Built: `q4z pull` (resumable download from Hugging Face; compiled, not yet exercised).
+- ~~**No `serve`.**~~ Built: `zinc serve` (OpenAI chat, Anthropic messages, Responses), one request generating at a time; agents need it.
+- ~~**No `download`.**~~ Built: `zinc pull` (resumable download from Hugging Face; compiled, not yet exercised).
 - **No `export`.** The pack is the format. If another tool wants the weights, it can read the spec.
 - **No `convert`.** No GGUF in either direction (D1).

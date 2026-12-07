@@ -26,27 +26,27 @@
 #define MADV_COLLAPSE 25
 #endif
 
-double qwen4_now_sec(void) {
+double zinc_now_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-void qwen4_pin_thread_cpu(int cpu_id) {
+void zinc_pin_thread_cpu(int cpu_id) {
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu_id, &set);
     pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 }
 
-bool qwen4_set_high_priority(int target_nice, int *out_actual_nice) {
+bool zinc_set_high_priority(int target_nice, int *out_actual_nice) {
     bool ok = (setpriority(PRIO_PROCESS, 0, target_nice) == 0);
     errno = 0;
     if (out_actual_nice) *out_actual_nice = getpriority(PRIO_PROCESS, 0);
     return ok;
 }
 
-void qwen4_probe_cpu_flags(Qwen4CpuFlags *out) {
+void zinc_probe_cpu_flags(ZincCpuFlags *out) {
     memset(out, 0, sizeof(*out));
 #if defined(__x86_64__) || defined(__i386__)
     unsigned a = 0, b = 0, c = 0, d = 0;
@@ -62,7 +62,7 @@ void qwen4_probe_cpu_flags(Qwen4CpuFlags *out) {
 #endif
 }
 
-void qwen4_probe_hugepages(Qwen4HugepageProbe *out) {
+void zinc_probe_hugepages(ZincHugepageProbe *out) {
     memset(out, 0, sizeof(*out));
     FILE *f = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
     if (f) {
@@ -82,13 +82,13 @@ void qwen4_probe_hugepages(Qwen4HugepageProbe *out) {
     }
 }
 
-void qwen4_probe_storage(Qwen4StorageProbe *out, bool run_bench) {
+void zinc_probe_storage(ZincStorageProbe *out, bool run_bench) {
     memset(out, 0, sizeof(*out));
     struct statvfs st;
     if (statvfs(".", &st) == 0) out->disk_free_bytes = (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
     if (!run_bench) return;
 
-    const char *path = ".qwen4_nvme_probe.tmp";
+    const char *path = ".zinc_nvme_probe.tmp";
     constexpr size_t total = 128ULL << 20, blk = 4ULL << 20;
     void *buf = nullptr;
     if (posix_memalign(&buf, 4096, blk) != 0 || !buf) return;
@@ -111,14 +111,14 @@ void qwen4_probe_storage(Qwen4StorageProbe *out, bool run_bench) {
         if (rfd >= 0) posix_fadvise(rfd, 0, (off_t)total, POSIX_FADV_DONTNEED);
     }
     if (rfd >= 0) {
-        double t0 = qwen4_now_sec();
+        double t0 = zinc_now_sec();
         size_t got = 0;
         while (got < total) {
             ssize_t nr = read(rfd, buf, blk);
             if (nr <= 0) break;
             got += (size_t)nr;
         }
-        double dt = qwen4_now_sec() - t0;
+        double dt = zinc_now_sec() - t0;
         close(rfd);
         if (got == total && dt > 0.0) {
             out->nvme_read_gbs = ((double)got / dt) / 1e9;
@@ -140,7 +140,7 @@ typedef struct {
 
 static void *ddr_worker(void *arg) {
     DdrWorker *w = arg;
-    qwen4_pin_thread_cpu(w->cpu);
+    zinc_pin_thread_cpu(w->cpu);
     for (size_t i = w->s; i < w->e; i++) w->a[i] = 0.0;
     pthread_barrier_wait(w->bar);
 
@@ -152,7 +152,7 @@ static void *ddr_worker(void *arg) {
     _mm_sfence();
     pthread_barrier_wait(w->bar);
 
-    double t0 = qwen4_now_sec();
+    double t0 = zinc_now_sec();
     for (int it = 0; it < w->iters; it++) {
         for (size_t i = w->s; i + 8 <= w->e; i += 8) {
             _mm512_stream_pd(w->a + i, _mm512_fmadd_pd(vs, _mm512_loadu_pd(w->c + i), _mm512_loadu_pd(w->b + i)));
@@ -160,11 +160,11 @@ static void *ddr_worker(void *arg) {
         _mm_sfence();
         pthread_barrier_wait(w->bar);
     }
-    w->triad_sec = qwen4_now_sec() - t0;
+    w->triad_sec = zinc_now_sec() - t0;
 
     __m512d r0 = _mm512_setzero_pd(), r1 = _mm512_setzero_pd(), r2 = _mm512_setzero_pd(), r3 = _mm512_setzero_pd();
     pthread_barrier_wait(w->bar);
-    double rt0 = qwen4_now_sec();
+    double rt0 = zinc_now_sec();
     for (int it = 0; it < w->iters; it++) {
         for (size_t i = w->s; i + 32 <= w->e; i += 32) {
             r0 = _mm512_add_pd(r0, _mm512_loadu_pd(w->b + i));
@@ -180,7 +180,7 @@ static void *ddr_worker(void *arg) {
         }
         pthread_barrier_wait(w->bar);
     }
-    w->read_sec = qwen4_now_sec() - rt0;
+    w->read_sec = zinc_now_sec() - rt0;
 
     double tmp[8];
     _mm512_storeu_pd(tmp, _mm512_add_pd(_mm512_add_pd(r0, r1), _mm512_add_pd(r2, r3)));
@@ -193,7 +193,7 @@ static void *ddr_worker(void *arg) {
     _mm_sfence();
     pthread_barrier_wait(w->bar);
 
-    double t0 = qwen4_now_sec();
+    double t0 = zinc_now_sec();
     for (int it = 0; it < w->iters; it++) {
         for (size_t i = w->s; i + 4 <= w->e; i += 4) {
             _mm256_stream_pd(w->a + i, _mm256_add_pd(_mm256_mul_pd(vs, _mm256_loadu_pd(w->c + i)), _mm256_loadu_pd(w->b + i)));
@@ -201,11 +201,11 @@ static void *ddr_worker(void *arg) {
         _mm_sfence();
         pthread_barrier_wait(w->bar);
     }
-    w->triad_sec = qwen4_now_sec() - t0;
+    w->triad_sec = zinc_now_sec() - t0;
 
     __m256d r0 = _mm256_setzero_pd(), r1 = _mm256_setzero_pd();
     pthread_barrier_wait(w->bar);
-    double rt0 = qwen4_now_sec();
+    double rt0 = zinc_now_sec();
     for (int it = 0; it < w->iters; it++) {
         for (size_t i = w->s; i + 8 <= w->e; i += 8) {
             r0 = _mm256_add_pd(r0, _mm256_loadu_pd(w->b + i));
@@ -217,7 +217,7 @@ static void *ddr_worker(void *arg) {
         }
         pthread_barrier_wait(w->bar);
     }
-    w->read_sec = qwen4_now_sec() - rt0;
+    w->read_sec = zinc_now_sec() - rt0;
 
     double tmp[4];
     _mm256_storeu_pd(tmp, _mm256_add_pd(r0, r1));
@@ -226,27 +226,27 @@ static void *ddr_worker(void *arg) {
     for (size_t i = w->s; i < w->e; i++) w->a[i] = w->b[i] + 3.0 * w->c[i];
     pthread_barrier_wait(w->bar);
 
-    double t0 = qwen4_now_sec();
+    double t0 = zinc_now_sec();
     for (int it = 0; it < w->iters; it++) {
         for (size_t i = w->s; i < w->e; i++) w->a[i] = w->b[i] + 3.0 * w->c[i];
         pthread_barrier_wait(w->bar);
     }
-    w->triad_sec = qwen4_now_sec() - t0;
+    w->triad_sec = zinc_now_sec() - t0;
 
     double acc = 0.0;
     pthread_barrier_wait(w->bar);
-    double rt0 = qwen4_now_sec();
+    double rt0 = zinc_now_sec();
     for (int it = 0; it < w->iters; it++) {
         for (size_t i = w->s; i < w->e; i++) acc += w->b[i] + w->c[i];
         pthread_barrier_wait(w->bar);
     }
-    w->read_sec = qwen4_now_sec() - rt0;
+    w->read_sec = zinc_now_sec() - rt0;
     w->sink = acc;
 #endif
     return nullptr;
 }
 
-void qwen4_bench_ddr(uint32_t nt, const int *cpu_ids, double *out_triad, double *out_read) {
+void zinc_bench_ddr(uint32_t nt, const int *cpu_ids, double *out_triad, double *out_read) {
     *out_triad = *out_read = 0.0;
     if (nt < 1) nt = 1;
     if (nt > 16) nt = 16;
@@ -298,7 +298,7 @@ typedef int CUdevice;
 typedef void *CUcontext;
 typedef uint64_t CUdeviceptr;
 
-void qwen4_probe_cuda(Qwen4CudaProbe *out, bool run_bench) {
+void zinc_probe_cuda(ZincCudaProbe *out, bool run_bench) {
     memset(out, 0, sizeof(*out));
     void *lib = dlopen("libcuda.so.1", RTLD_LAZY);
     if (!lib) lib = dlopen("libcuda.so", RTLD_LAZY);
@@ -351,19 +351,19 @@ void qwen4_probe_cuda(Qwen4CudaProbe *out, bool run_bench) {
                 memset(hbuf, 0x3C, sz);
                 cuH2D(d1, hbuf, sz);
                 cuCtxSync();
-                double t0 = qwen4_now_sec();
+                double t0 = zinc_now_sec();
                 for (int i = 0; i < 10; i++) cuH2D(d1, hbuf, sz);
                 cuCtxSync();
-                double dt = qwen4_now_sec() - t0;
+                double dt = zinc_now_sec() - t0;
                 if (dt > 0) out->pcie_h2d_gbs = (10.0 * (double)sz / dt) / 1e9;
 
                 if (cuD2D && cuMemAlloc(&d2, sz) == 0) {
                     cuD2D(d2, d1, sz);
                     cuCtxSync();
-                    double s0 = qwen4_now_sec();
+                    double s0 = zinc_now_sec();
                     for (int i = 0; i < 20; i++) cuD2D(d2, d1, sz);
                     cuCtxSync();
-                    double sdt = qwen4_now_sec() - s0;
+                    double sdt = zinc_now_sec() - s0;
                     if (sdt > 0) out->vram_d2d_gbs = (40.0 * (double)sz / sdt) / 1e9;
                     cuMemFree(d2);
                 }
