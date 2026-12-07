@@ -439,6 +439,7 @@ test {
     _ = @import("linalg.zig");
     _ = @import("gptq.zig");
     _ = @import("walk.zig");
+    _ = @import("gptq_layer_test.zig");
     _ = @import("spec.zig");
     _ = @import("prefill_test.zig");
     _ = @import("math.zig");
