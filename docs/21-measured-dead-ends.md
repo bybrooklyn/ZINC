@@ -1,0 +1,15 @@
+# Measured dead ends
+
+Ideas that were built and measured on this machine (Ryzen 9700X, RTX 3070 Ti 8 GB, 30 GB RAM)
+and did not pay. Recorded so they are not tried again blind.
+
+| Idea | Result | Why |
+|---|---|---|
+| Speculative decoding with prompt-lookup drafts (`--spec N`) | 10.8 -> 6.1 tok/s on an edit-this-code request, 62% of drafts accepted | Verifying k tokens reads about k tokens' worth of experts on the CPU, and each round copies the recurrent state. Needs a much cheaper verify (experts on the GPU) first. Kept, off by default. |
+| int8 activations with AVX-512 VNNI for the expert matvec | 117 -> 124 us (3-bit 1024x2048, one thread) | The kernel is bound by unpacking the packed codes, not by the multiplies. Reverted. |
+| `MADV_POPULATE_READ` on the experts file at load | 37 -> 33 ms/token in experts (noise); 10 s or more at startup, and under memory pressure it pushed the desktop into swap | Removed. |
+| 4x4 register tiling in the batched expert multiply | 54 -> 54 GMAC/s | Row decode, not the FMAs, was the cost; a vectorized decode gave 1.7-3.2x instead. |
+| 2-bit or mixed 2/3-bit experts | KL 0.39 / 0.31 nats, 71-74% same top token | Too lossy; 3-bit with calibration (KL 0.110) is the floor. |
+
+A GPU expert cache cannot help on this machine while the desktop holds ~2.7 GB of VRAM: the
+4.3 GiB of always-used weights already do not all fit.
