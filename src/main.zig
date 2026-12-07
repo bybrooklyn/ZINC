@@ -111,6 +111,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "quant")) return qwen4.quant_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "kld")) return qwen4.kld_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "calib")) return qwen4.calib_cmd.run(io, init.gpa, arena, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "tokenize")) return qwen4.tokenize_cmd.run(io, arena, args[2..], stdout);
 
     if (std.mem.eql(u8, cmd, "inspect")) {
         if (args.len < 3) return @backingInt(qwen4.config.ExitCode.usage);
