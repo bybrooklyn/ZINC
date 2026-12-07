@@ -1,7 +1,8 @@
 //! Where the weights and caches go, decided once from free VRAM, free RAM and the model's
-//! sizes. VRAM, in order: trunk precision (bf16 > tiered > int8; real-model KL vs bf16
-//! ~0.001 / 0.0167 / 0.027), the GPU attention mirror for the context, the MTP head, whole
-//! layers of experts, then the expert cache. RAM: the experts' copy, the session slots, the
+//! sizes. VRAM, in order: the int8 trunk, the GPU attention mirror for 16K tokens, the
+//! trunk's upgrade (bf16 > tiered > int8; real-model KL vs bf16 ~0.001 / 0.0167 / 0.027),
+//! the mirror for the rest of the context, the MTP head, whole layers of experts, then the
+//! expert cache. RAM: the experts' copy, the session slots, the
 //! PLE cache.
 const std = @import("std");
 
@@ -16,6 +17,8 @@ pub const ram_margin: u64 = 4 * GiB;
 /// Fewer expert-cache slots a layer than this serve too little to pay (3-4 measured no
 /// speedup, docs/21): no cache then.
 pub const min_slots = 16;
+/// Context the attention mirror gets before the trunk goes above int8.
+pub const mirror_first = 16384;
 
 pub const Sizes = struct {
     trunk: [3]u64, // VRAM by Tier
@@ -108,15 +111,24 @@ pub fn plan(z: Sizes, free_vram: ?u64, free_ram: ?u64, w: Want) Plan {
 }
 
 fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
+    // the mirror for the first 16K tokens comes before the trunk's upgrade (CPU attention
+    // at 8K measured 37 tok/s against 50 on the GPU), the rest of the context after it
+    const mirror = w.gpu_attn and z.mirror_tok > 0;
+    const first: u64 = if (mirror) mirrorCap(@min(w.ctx, mirror_first), z.mirror_align) * z.mirror_tok else 0;
+    const fits = struct {
+        fn f(trunk: u64, more: u64, free: u64) bool {
+            return trunk + headroom + more <= free;
+        }
+    }.f;
     p.tier = switch (w.trunk) {
         .bf16 => .bf16,
-        .q8 => if (z.trunk[1] + headroom <= v) .tiered else .int8,
-        .auto => if (z.trunk[2] + headroom <= v) .bf16 else if (z.trunk[1] + headroom <= v) .tiered else .int8,
+        .q8 => if (fits(z.trunk[1], first, v)) .tiered else .int8,
+        .auto => if (fits(z.trunk[2], first, v)) .bf16 else if (fits(z.trunk[1], first, v)) .tiered else .int8,
     };
     p.trunk_bytes = z.trunk[@backingInt(p.tier)];
     p.trunk_fits = p.trunk_bytes + headroom <= v;
     var left = v -| (p.trunk_bytes + headroom);
-    if (w.gpu_attn and z.mirror_tok > 0) {
+    if (mirror) {
         const full = mirrorCap(w.ctx, z.mirror_align);
         p.attn_cap = @min(full, std.mem.alignBackward(usize, @intCast(left / z.mirror_tok), z.mirror_align));
         p.attn_full = p.attn_cap == full;
@@ -210,10 +222,14 @@ const t = std.testing;
 const owner_vram = 4400 * MiB;
 const collab_vram = 14848 * MiB;
 
-test "owner: tiered trunk, a short mirror, no expert cache; experts copied" {
+test "owner: int8 trunk, the whole mirror, no expert cache; experts copied" {
     const p = plan(qwen4, owner_vram, 20 * GiB, .{ .sessions = 3 });
-    try t.expectEqual(Tier.tiered, p.tier);
-    try t.expect(p.attn_cap > 4096 and !p.attn_full);
+    // tiered (3.46 GiB) leaves no room for 16K tokens of mirror: int8 keeps attention on the GPU
+    try t.expectEqual(Tier.int8, p.tier);
+    try t.expect(p.attn_full);
+    // with a context of 4K, tiered fits beside its mirror
+    const s = plan(qwen4, owner_vram, null, .{ .ctx = 4096 });
+    try t.expect(s.tier == .tiered and s.attn_full);
     try t.expectEqual(@as(u64, 0), p.xcache_mb);
     try t.expect(p.experts_ram);
     const one = 32768 * qwen4.conv_tok + qwen4.conv_fixed;
@@ -248,7 +264,7 @@ test "overrides: forced trunk, pinned cache, CPU attention, no GPU" {
     const big = plan(qwen4, 24 * GiB, null, .{ .ctx = 1 << 18 });
     try t.expect(big.tier == .bf16 and big.attn_full and big.xres_layers > 20);
     try t.expectEqual(@as(usize, 40), plan(qwen4, 48 * GiB, null, .{}).xres_layers);
-    try t.expectEqual(@as(usize, 0), plan(qwen4, owner_vram, null, .{}).xres_layers);
+    try t.expect(plan(qwen4, owner_vram, null, .{}).xres_layers <= 1); // what the mirror leaves
     try t.expectEqual(@as(usize, 0), f.xres_layers); // a pinned cache: none unless asked
 }
 
