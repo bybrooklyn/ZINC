@@ -237,12 +237,30 @@ pub fn encodeBf16Rows(c: Codec, cols: usize, src: []const u8, scratch: []f32, ou
     }
 }
 
+/// A hot row: kept exact in a table's side rows (BF16). Its encoded row holds the side
+/// row's index in its first 4 bytes and 0xffff (an f16 NaN, never a scale) as first scale.
+pub fn markHot(c: Codec, cols: usize, idx: u32, out: []u8) void {
+    const p = c.payload(cols);
+    std.debug.assert(p >= 4 and out.len == c.rowBytes(cols));
+    @memset(out, 0);
+    std.mem.writeInt(u32, out[0..4], idx, .little);
+    std.mem.writeInt(u16, out[p..][0..2], 0xffff, .little);
+}
+
+/// The side row index of a marked row, else null.
+pub fn hotIndex(c: Codec, cols: usize, raw: []const u8) ?u32 {
+    const p = c.payload(cols);
+    if (p < 4 or std.mem.readInt(u16, raw[p..][0..2], .little) != 0xffff) return null;
+    return std.mem.readInt(u32, raw[0..4], .little);
+}
+
 /// An encoded table, rows x cols: a Mat for row codecs. Only the rows asked for are read.
 pub const Table = struct {
     codec: Codec,
     rows: usize,
     cols: usize,
     data: []const u8,
+    hot: []const u8 = &.{}, // side rows of marked rows, BF16 (shared by a file's shards)
 
     pub fn init(codec: Codec, rows: usize, cols: usize, data: []const u8) error{BadTable}!Table {
         if (cols == 0 or data.len != rows * codec.rowBytes(cols)) return error.BadTable;
@@ -257,7 +275,21 @@ pub const Table = struct {
 
     pub fn row(t: Table, r: usize, out: []f32) void {
         std.debug.assert(out.len == t.cols);
-        decodeRow(t.codec, t.rowRaw(r), out);
+        t.decode(t.rowRaw(r), out);
+    }
+
+    /// The side row a stored row points to, if it is hot.
+    pub fn hotRow(t: Table, raw: []const u8) ?[]const u8 {
+        if (t.hot.len == 0) return null;
+        const i = hotIndex(t.codec, t.cols, raw) orelse return null;
+        const rb = 2 * t.cols;
+        return if ((@as(usize, i) + 1) * rb <= t.hot.len) t.hot[i * rb ..][0..rb] else null;
+    }
+
+    /// Decode a stored row (rowRaw's bytes, or a copy) into out.
+    pub fn decode(t: Table, raw: []const u8, out: []f32) void {
+        const h = t.hotRow(raw) orelse return decodeRow(t.codec, raw, out);
+        for (out, 0..) |*o, k| o.* = @bitCast(@as(u32, std.mem.readInt(u16, h[2 * k ..][0..2], .little)) << 16);
     }
 
     /// Start reading row r in now (it is needed soon).

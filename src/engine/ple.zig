@@ -180,7 +180,7 @@ fn readRow(st: *const State, p: *const Ple, r: usize, out: []f32) void {
             cc.put(r, raw);
             dropRow(p, r);
         }
-        if (p.tables.len != 0) return rowq.decodeRow(p.tables[0].codec, raw, out);
+        if (p.tables.len != 0) return p.tables[0].decode(raw, out);
         const one: Mat = .{ .enc = p.shards[s].enc, .rows = 1, .cols = p.row_dim, .data = raw };
         one.row(0, out);
         return recodeRow(p, out);

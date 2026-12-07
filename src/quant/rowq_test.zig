@@ -166,3 +166,29 @@ test "table reads rows; encodeBf16Rows matches encodeRow" {
         try testing.expectEqualSlices(f32, &b, &a);
     }
 }
+
+test "hot rows: marked rows decode to their BF16 side row, others as encoded" {
+    const cols = 40;
+    const c: Codec = .q8g32;
+    var x: [cols]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = bf16(@sin(@as(f32, @floatFromInt(i))));
+    var side: [3 * 2 * cols]u8 = @splat(0);
+    for (x, 0..) |v, k| std.mem.writeInt(u16, side[2 * cols + 2 * k ..][0..2], @intCast(@as(u32, @bitCast(v)) >> 16), .little);
+    var data: [2 * c.rowBytes(cols)]u8 = undefined;
+    const rb = c.rowBytes(cols);
+    rowq.encodeRow(c, &x, data[0..rb]);
+    rowq.markHot(c, cols, 1, data[rb..]);
+    try testing.expectEqual(@as(?u32, null), rowq.hotIndex(c, cols, data[0..rb]));
+    try testing.expectEqual(@as(?u32, 1), rowq.hotIndex(c, cols, data[rb..]));
+    var t = try rowq.Table.init(c, 2, cols, &data);
+    var a: [cols]f32 = undefined;
+    var b: [cols]f32 = undefined;
+    t.row(0, &a);
+    rowq.decodeRow(c, data[0..rb], &b);
+    try testing.expectEqualSlices(f32, &b, &a);
+    t.hot = &side;
+    t.row(1, &a);
+    try testing.expectEqualSlices(f32, &x, &a); // exact
+    t.hot = side[0 .. 2 * cols]; // index past the side rows: not hot
+    try testing.expect(t.hotRow(data[rb..]) == null);
+}

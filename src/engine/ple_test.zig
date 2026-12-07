@@ -208,7 +208,23 @@ test "tiny model with q8/q4 PLE tables stays close to BF16" {
         defer p.tables = &.{};
         k.* = try meanKl(gpa, &model, ref, toks);
     }
-    std.debug.print("tiny PLE tables, mean KL vs BF16: q8g128 {e:.3}, q4g32 {e:.3}, q8g32 {e:.3}\n", .{ kl[0], kl[1], kl[2] });
+    // q8g32 with the rows the first half reads most kept BF16 (5% of the tiny table)
+    const hot = try @import("ple_hot.zig").pick(gpa, &model.cfg, p, toks[0 .. toks.len / 2], p.shards.len * p.rows_per_shard / 20);
+    defer gpa.free(hot);
+    const ts = try ple.encodeTables(gpa, p, .q8g32);
+    defer ple.freeTables(gpa, ts);
+    const side = try gpa.alloc(u8, hot.len * 2 * p.row_dim);
+    defer gpa.free(side);
+    for (hot, 0..) |r, k| {
+        rowq.markHot(.q8g32, p.row_dim, @intCast(k), @constCast(ts[r / p.rows_per_shard].rowRaw(r % p.rows_per_shard)));
+        @memcpy(side[k * 2 * p.row_dim ..][0 .. 2 * p.row_dim], ple.rowBytes(p, r));
+    }
+    for (ts) |*t| t.hot = side;
+    p.tables = ts;
+    const kl_hot = try meanKl(gpa, &model, ref, toks);
+    p.tables = &.{};
+    std.debug.print("tiny PLE tables, mean KL vs BF16: q8g128 {e:.3}, q4g32 {e:.3}, q8g32 {e:.3}, q8g32 + {d} hot rows {e:.3}\n", .{ kl[0], kl[1], kl[2], hot.len, kl_hot });
+    try testing.expect(kl_hot < kl[2]);
     try testing.expect(kl[0] > 0 and kl[0] < kl[1]);
     try testing.expect(kl[0] < 1e-4 and kl[1] < 3e-2); // ~2x measured (random weights)
     try testing.expect(kl[2] > 0 and kl[2] < kl[0]);

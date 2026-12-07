@@ -76,6 +76,7 @@ pub const Ahead = struct {
             @memcpy(buf[0..src.len], src); // the slow part: the row's pages read in
             cache.put(r, buf[0..src.len]);
             ple.dropRow(a.p, r);
+            if (a.p.tables.len != 0) if (a.p.tables[0].hotRow(buf[0..src.len])) |h| std.mem.doNotOptimizeAway(h[0] +% h[h.len - 1]); // its side row read in
         }
     }
 };
