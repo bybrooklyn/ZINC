@@ -5,6 +5,7 @@ const Mat = mat.Mat;
 const Gpu = @import("gpu.zig").Gpu;
 const hal = @import("../gpu/hal.zig");
 const offload = @import("offload.zig");
+const xcache = @import("xcache.zig");
 const model_zig = @import("model.zig");
 const golden = @import("golden_test.zig");
 const tiny = @import("testdata.zig");
@@ -560,6 +561,17 @@ test "the device step's init frees exactly what it made when an allocation fails
             d.deinit();
         }
     }.f, .{ gpu, &model });
+}
+
+test "the expert cache's init frees exactly what it made when an allocation fails" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(a: std.mem.Allocator, g: *Gpu) !void {
+            const x = (try xcache.XCache.init(a, g, 2, 4, 128, 128, 4 << 20)).?;
+            x.deinit();
+        }
+    }.f, .{gpu});
 }
 
 test "a grouped upload that runs out of memory leaves no region behind" {

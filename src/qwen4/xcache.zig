@@ -60,33 +60,25 @@ pub const XCache = struct {
         const quota: usize = @intCast(@min(experts, budget / slot_bytes / layers));
         if (quota == 0) return null;
         const x = try gpa.create(XCache);
-        errdefer gpa.destroy(x);
         const n = quota * layers;
-        x.* = .{
-            .gpa = gpa,
-            .gpu = gpu,
-            .layers = layers,
-            .experts = experts,
-            .hidden = hidden,
-            .inter = inter,
-            .quota = quota,
-            .slot_bytes = slot_bytes,
-            .pool = try hal.Backend.alloc(n * slot_bytes),
-            .slot_of = try gpa.alloc(i32, layers * experts),
-            .owner = try gpa.alloc(i32, n),
-            .used = try gpa.alloc(u64, n),
-            .misses = try gpa.alloc(u8, layers * experts),
-            .table = try gpu.allocF32(1 + max_hits),
-            .wts = try gpu.allocF32(max_hits),
-            .gu = try gpu.allocF32(max_hits * 2 * inter),
-            .aq = try gpu.allocF32(max_hits * inter / 4),
-            .as = try gpu.allocF32(max_hits * inter / 64),
-            .yk = try gpu.allocF32(max_hits * hidden),
-            .yg = try gpu.allocF32(hidden),
-            .rowbuf = try gpa.alloc(u8, slot_bytes),
-            .codes = try gpa.alloc(u8, @max(hidden, inter)),
-            .k = .{ try gpu.func("k_xc_mv"), try gpu.func("k_xc_act"), try gpu.func("k_xc_sum"), try gpu.func("k_add") },
-        };
+        // empty first, so deinit can unwind a partial init (it also destroys x)
+        x.* = .{ .gpa = gpa, .gpu = gpu, .layers = layers, .experts = experts, .hidden = hidden, .inter = inter, .quota = quota, .slot_bytes = slot_bytes, .pool = 0, .slot_of = &.{}, .owner = &.{}, .used = &.{}, .misses = &.{}, .table = 0, .wts = 0, .gu = 0, .aq = 0, .as = 0, .yk = 0, .yg = 0, .rowbuf = &.{}, .codes = &.{}, .k = undefined };
+        errdefer x.deinit();
+        x.pool = try hal.Backend.alloc(n * slot_bytes);
+        x.slot_of = try gpa.alloc(i32, layers * experts);
+        x.owner = try gpa.alloc(i32, n);
+        x.used = try gpa.alloc(u64, n);
+        x.misses = try gpa.alloc(u8, layers * experts);
+        x.table = try gpu.allocF32(1 + max_hits);
+        x.wts = try gpu.allocF32(max_hits);
+        x.gu = try gpu.allocF32(max_hits * 2 * inter);
+        x.aq = try gpu.allocF32(max_hits * inter / 4);
+        x.as = try gpu.allocF32(max_hits * inter / 64);
+        x.yk = try gpu.allocF32(max_hits * hidden);
+        x.yg = try gpu.allocF32(hidden);
+        x.rowbuf = try gpa.alloc(u8, slot_bytes);
+        x.codes = try gpa.alloc(u8, @max(hidden, inter));
+        x.k = .{ try gpu.func("k_xc_mv"), try gpu.func("k_xc_act"), try gpu.func("k_xc_sum"), try gpu.func("k_add") };
         @memset(x.slot_of, -1);
         @memset(x.owner, -1);
         @memset(x.used, 0);
