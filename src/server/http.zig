@@ -34,6 +34,8 @@ pub const ServerConfig = struct {
     read_timeout_ms: u32 = 60_000,
     /// A chat request waits this long for the model before 503 (Anthropic: 529) + Retry-After.
     queue_timeout_ms: u32 = 600_000,
+    /// When set, /v1 requests need `Authorization: Bearer <key>` or `x-api-key: <key>`.
+    api_key: ?[]const u8 = null,
     /// The seed of a request that gives none (tests fix it).
     fresh_seed: *const fn (?std.Io) u64 = freshSeed,
 };
@@ -139,6 +141,32 @@ fn isAllowedLocalOrigin(req: []const u8) bool {
         }
     }
     return hosts == 1 and origins <= 1;
+}
+
+/// No key configured, a path outside /v1, or the right key in `Authorization: Bearer` or
+/// `x-api-key` (compared in constant time).
+fn isAuthorized(cfg: ServerConfig, req: []const u8) bool {
+    const key = cfg.api_key orelse return true;
+    const sp = std.mem.indexOfScalar(u8, req, ' ') orelse return false;
+    if (!std.mem.startsWith(u8, req[sp + 1 ..], "/v1/")) return true;
+    const hdr_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
+    var lines = std.mem.splitSequence(u8, req[0..hdr_end], "\r\n");
+    _ = lines.next();
+    var ok = false;
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        var val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "Authorization")) {
+            if (val.len < 7 or !std.ascii.eqlIgnoreCase(val[0..7], "Bearer ")) continue;
+            val = std.mem.trim(u8, val[7..], " \t");
+        } else if (!std.ascii.eqlIgnoreCase(name, "x-api-key")) continue;
+        if (val.len != key.len) continue;
+        var diff: u8 = 0;
+        for (val, key) |a, b| diff |= a ^ b;
+        ok = ok or diff == 0;
+    }
+    return ok;
 }
 
 /// Content-Length (0 when absent). Digits only; repeats must agree; too big for usize
@@ -742,6 +770,10 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"forbidden\",\"message\":\"Non-local Host or Origin rejected\"}}"),
         };
     }
+    if (!isAuthorized(cfg, req)) {
+        const f = ChatFailure.init(chatApi(req) orelse .openai, "401 Unauthorized", "authentication_error", "authentication_error", "missing or wrong API key");
+        return .{ .status = f.status, .content_type = "application/json", .body = try alloc.dupe(u8, f.body) };
+    }
     const line_end = std.mem.indexOf(u8, req, "\r\n") orelse req.len;
     const req_line = req[0..line_end];
 
@@ -1170,7 +1202,7 @@ fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void
     if (req_buf.items.len == 0) return;
     // generation is one at a time; everything else answers at once
     const api = chatApi(req_buf.items);
-    const locked = cfg.io != null and api != null;
+    const locked = cfg.io != null and api != null and isAuthorized(cfg, req_buf.items);
     if (locked) switch (waitForModel(cfg.io.?, cfd, cfg.queue_timeout_ms)) {
         .locked => {},
         .gone => return,
@@ -1201,7 +1233,7 @@ fn waitForModel(io: std.Io, fd: std.c.fd_t, timeout_ms: u32) enum { locked, time
 fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
     const api = chatApi(req);
     if (api != null and cfg.loaded_model != null and cfg.tokenizer != null and
-        isAllowedLocalOrigin(req) and wantsStream(req))
+        isAllowedLocalOrigin(req) and isAuthorized(cfg, req) and wantsStream(req))
     {
         const lm = cfg.loaded_model.?;
         const tok = cfg.tokenizer.?;
@@ -1773,6 +1805,33 @@ test "sampling settings do not carry over between requests" {
     try std.testing.expectEqual(@as(?u64, null), b.seed);
     try std.testing.expectEqual(@as(usize, 256), b.max_tokens);
     try std.testing.expectEqual(@as(usize, 0), b.stops.len);
+}
+
+test "--api-key: /v1 needs the key as Bearer or x-api-key" {
+    const alloc = std.testing.allocator;
+    const cfg: ServerConfig = .{ .api_key = "s3cret" };
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n", "401 Unauthorized" },
+        .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cret\r\n\r\n", "200 OK" },
+        .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nauthorization: bearer s3cret\r\n\r\n", "200 OK" },
+        .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nx-api-key: s3cret\r\n\r\n", "200 OK" },
+        .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nx-api-key: s3cre\r\n\r\n", "401 Unauthorized" },
+        .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: s3cret\r\n\r\n", "401 Unauthorized" },
+        .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cretX\r\n\r\n", "401 Unauthorized" },
+        .{ "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n{}", "401 Unauthorized" },
+        .{ "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "200 OK" },
+    };
+    for (cases) |c| {
+        const r = try handleRequest(alloc, cfg, c[0]);
+        defer alloc.free(r.body);
+        try std.testing.expectEqualStrings(c[1], r.status);
+    }
+    // without a key nothing changes
+    const r = try handleRequest(alloc, .{}, cases[0][0]);
+    defer alloc.free(r.body);
+    try std.testing.expectEqualStrings("200 OK", r.status);
+    // a streaming request is refused before it reaches the model
+    try expectSocketResponse(alloc, cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"stream\":true}", "401", "authentication_error");
 }
 
 test "GET / serves the web UI" {
