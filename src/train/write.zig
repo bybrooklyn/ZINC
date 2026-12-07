@@ -25,6 +25,11 @@ pub fn write(io: std.Io, gpa: std.mem.Allocator, net: *const head.Net, src: []co
     {
         const in = try cwd.openFile(io, src, .{});
         defer in.close(io);
+        // truncating dst would empty the source (and the head's weights may map it)
+        if (cwd.statFile(io, dst, .{})) |d| {
+            const s = try in.stat(io);
+            if (d.inode == s.inode and d.size == s.size) return error.SameFile;
+        } else |_| {}
         const out = try cwd.createFile(io, dst, .{ .truncate = true });
         defer out.close(io);
         const buf = try gpa.alloc(u8, 8 << 20);

@@ -261,6 +261,10 @@ test "train head: tuning lowers held-out KL and keeps or raises acceptance of th
     const r = try @import("tune.zig").train(gpa, null, &net, &rd, .{ .steps = 400, .lr = 1e-2, .warmup = 10 }, null);
     try testing.expect(r.after.loss < r.before.loss);
     try @import("write.zig").write(io, gpa, &net, src, dst);
+    // --out naming the source (by another path too) is refused, the source untouched
+    const again = try std.fmt.allocPrint(a, "{s}/./mtp.safetensors", .{dir});
+    try testing.expectError(error.SameFile, @import("write.zig").write(io, gpa, &net, src, again));
+    try testing.expect((try tmp.dir.statFile(io, "mtp.safetensors", .{})).size > 0);
 
     var ck = engine.Checkpoint.init(gpa);
     defer ck.deinit();
