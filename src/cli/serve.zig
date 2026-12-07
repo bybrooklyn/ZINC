@@ -11,6 +11,9 @@ const gpu_opt = @import("gpu_opt.zig");
 const load = @import("load.zig");
 const slots = @import("../server/slots.zig");
 const Scheduler = @import("../server/scheduler.zig").Scheduler;
+const gov = @import("../gov/governor.zig");
+const hal = @import("../gpu/hal.zig");
+const ple = @import("../engine/ple.zig");
 
 /// Where scripts/get-ui.sh installs the chat UI.
 fn defaultUiDir(io: std.Io, arena: std.mem.Allocator, home: []const u8) ![]const u8 {
@@ -194,6 +197,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const budget = planned orelse slots.defaultBudget(&model, ctx, n_sessions, slots.availableRam(io));
     var sessions = try slots.Slots.init(gpa, &model, settings, n_sessions, budget);
     defer sessions.deinit();
+    // the memory governor (docs/26 §5.1); ZINC_GOV=0: off
+    var g = governor(arena, io, &model, &sessions, gpu != null);
+    defer g.deinit();
+    const gov_off = if (std.c.getenv("ZINC_GOV")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    if (!gov_off) g.start();
+    if (g.thread != null) sessions.hook = g.hook();
     // continuous batching (drafts too: each slot its own MTP head, rounds batched);
     // ZINC_SERIAL=1 serves one request at a time instead
     const sched: ?*Scheduler = if (std.c.getenv("ZINC_SERIAL") == null)
@@ -225,6 +234,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .model_file_bytes = ckpt.file_bytes,
         .slots = &sessions,
         .scheduler = sched,
+        .governor = if (g.thread != null) &g else null,
         .tokenizer = &tok,
         .chat = .{ .ascii_only = ascii_only },
         .vision = if (vis) |*v| v else null,
@@ -236,6 +246,32 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
     }, out);
     return 0;
+}
+
+/// The memory governor over the PLE row caches, the slots and the experts if locked.
+fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions: *slots.Slots, has_gpu: bool) gov.Governor {
+    var caches: std.ArrayList(*ple.RowCache) = .empty;
+    for (model.layers) |*l| if (l.ple) |*p| if (ple.cacheOf(p)) |c| {
+        if (std.mem.indexOfScalar(*ple.RowCache, caches.items, c) == null) caches.append(arena, c) catch {};
+    };
+    const S = struct {
+        fn setBudget(p: *anyopaque, b: usize) void {
+            const sl: *slots.Slots = @ptrCast(@alignCast(p));
+            sl.setBudget(b);
+        }
+        fn vram() ?u64 {
+            return if (hal.Backend.memInfo()) |m| m.free else null;
+        }
+    };
+    return gov.Governor.init(io, .{
+        .caches = caches.items,
+        .slots_ctx = sessions,
+        .set_budget = S.setBudget,
+        .budget = sessions.budget,
+        .experts = if (std.mem.eql(u8, load.experts_mode, "locked")) load.experts_bytes else null,
+        .vram_free = if (has_gpu) S.vram else null,
+        .vram_keep = engine.placement.headroom + (300 << 20),
+    });
 }
 
 test "the default UI directory follows the data directory" {

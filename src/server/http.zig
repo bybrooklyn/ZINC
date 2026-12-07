@@ -15,6 +15,7 @@ const bpe = @import("../tok/bpe.zig");
 const engine = @import("../engine/model.zig");
 const Slots = @import("slots.zig").Slots;
 const Scheduler = @import("scheduler.zig").Scheduler;
+const Governor = @import("../gov/governor.zig").Governor;
 const Image = @import("../engine/session.zig").Image;
 
 pub const model_id = "qwen4-35b-a3b";
@@ -41,6 +42,8 @@ pub const ServerConfig = struct {
     slots: ?*Slots = null,
     /// Serves the slots' requests together (continuous batching) instead of one at a time.
     scheduler: ?*Scheduler = null,
+    /// The memory governor (serve): its state goes in /health as "memory".
+    governor: ?*Governor = null,
     tokenizer: ?*const bpe.Tokenizer = null,
     max_tokens: usize = 256,
     default_sample: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 },
@@ -1145,7 +1148,10 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             defer alloc.free(fields);
             const more = if (cfg.scheduler) |s| try s.report(alloc) else try alloc.dupe(u8, "");
             defer alloc.free(more);
-            const body = try std.fmt.allocPrint(alloc, head ++ "{s}{s}{s}}}", .{ model_id, cfg.model_path != null, cfg.tensors_loaded, pre, fields, if (more.len > 0) "," else "", more });
+            const mem = if (cfg.governor) |g| try g.json(alloc) else null;
+            defer if (mem) |m| alloc.free(m);
+            const mem_pre = if (mem != null) "\"memory\":" else "";
+            const body = try std.fmt.allocPrint(alloc, head ++ "{s}{s}{s}{s}{s}{s}}}", .{ model_id, cfg.model_path != null, cfg.tensors_loaded, pre, mem_pre, mem orelse "", if (mem != null) "," else "", fields, if (more.len > 0) "," else "", more });
             return .{ .status = "200 OK", .content_type = "application/json", .body = body };
         }
         const reuses = if (cfg.loaded_model) |lm| lm.prefix_reuses else 0;

@@ -1,0 +1,101 @@
+const std = @import("std");
+const t = std.testing;
+const gov = @import("governor.zig");
+const sample = @import("sample.zig");
+const xlock = @import("xlock.zig");
+const RowCache = @import("../engine/ple_cache.zig").RowCache;
+
+const Fake = struct {
+    tmp: std.testing.TmpDir,
+    buf: [256]u8 = undefined,
+    root: []const u8 = "",
+
+    fn init(f: *Fake) !void {
+        f.tmp = t.tmpDir(.{});
+        try sample.fakeRoot(t.io, f.tmp.dir);
+        f.root = try std.fmt.bufPrint(&f.buf, ".zig-cache/tmp/{s}", .{f.tmp.sub_path});
+    }
+
+    /// RAM and stall: `avail_gb` available, `some10` % stalled.
+    fn set(f: *Fake, avail_gb: u64, some10: f32) !void {
+        var b: [256]u8 = undefined;
+        const m = try std.fmt.bufPrint(&b, "MemTotal: 31876328 kB\nMemAvailable: {d} kB\nSwapFree: 0 kB\n", .{avail_gb << 20});
+        try f.tmp.dir.writeFile(t.io, .{ .sub_path = "proc/meminfo", .data = m });
+        var p: [256]u8 = undefined;
+        const s = try std.fmt.bufPrint(&p, "some avg10={d:.2} avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n", .{some10});
+        try f.tmp.dir.writeFile(t.io, .{ .sub_path = "proc/pressure/memory", .data = s });
+    }
+};
+
+const Budget = struct {
+    b: usize = 100,
+    fn set(p: *anyopaque, b: usize) void {
+        const x: *Budget = @ptrCast(@alignCast(p));
+        x.b = b;
+    }
+};
+
+test "governor: shrinks rung by rung under pressure, grows back when calm" {
+    var f: Fake = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    const c = (try RowCache.create(1 << 20, 256, 0)).?;
+    defer c.destroy();
+    var bud: Budget = .{};
+    const caches = [_]*RowCache{c};
+    var g = gov.Governor.init(t.io, .{ .caches = &caches, .slots_ctx = &bud, .set_budget = Budget.set, .budget = 100, .root = f.root });
+    defer g.deinit();
+    try t.expectEqual(@as(u8, 3), g.lad.rungs);
+    try f.set(3, 0); // tight: under the 4 GiB target
+    g.tick(false, 10_000);
+    try t.expectEqual(gov.Level.tight, g.lad.level);
+    try t.expectEqual(@as(u32, 4), c.live.load(.monotonic));
+    g.tick(true, 12_000); // the trigger: critical, next rung at once
+    try t.expectEqual(gov.Level.critical, g.lad.level);
+    try t.expectEqual(@as(u32, 1), c.live.load(.monotonic));
+    // a request holds the gate: the governor waits
+    g.enter();
+    g.tick(false, 14_000);
+    try t.expectEqual(@as(usize, 100), bud.b);
+    g.leave();
+    g.tick(false, 16_000);
+    try t.expectEqual(@as(usize, 0), bud.b);
+    const j = try g.json(t.allocator);
+    defer t.allocator.free(j);
+    try t.expect(std.mem.indexOf(u8, j, "\"level\":\"critical\"") != null);
+    try t.expect(std.mem.indexOf(u8, j, "\"rung\":3") != null);
+    try f.set(20, 0); // calm
+    var now: u64 = 18_000;
+    while (now < 400_000) : (now += 2000) g.tick(false, now);
+    try t.expectEqual(gov.Level.ok, g.lad.level);
+    try t.expectEqual(@as(u8, 0), g.lad.rung);
+    try t.expectEqual(@as(u32, 8), c.live.load(.monotonic));
+    try t.expectEqual(@as(usize, 100), bud.b);
+    try t.expectEqual(@as(u64, 3), g.shrinks);
+    try t.expectEqual(@as(u64, 3), g.grows);
+}
+
+test "governor: idle experts unlock under pressure and lock again on a request" {
+    var f: Fake = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    const len = 1 << 20;
+    const m = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(m);
+    if (!xlock.lockOnFault(m)) return error.SkipZigTest;
+    defer _ = xlock.munlock(m);
+    var g = gov.Governor.init(t.io, .{ .experts = m, .root = f.root });
+    defer g.deinit();
+    g.cfg.idle_unlock_ms = 0;
+    try f.set(20, 0); // plenty: stay locked
+    g.tick(false, 1000);
+    try t.expect(g.xl.?.locked.load(.monotonic));
+    try f.set(3, 6);
+    g.tick(false, 3000);
+    try t.expect(!g.xl.?.locked.load(.monotonic));
+    g.enter();
+    try t.expect(g.xl.?.locked.load(.monotonic));
+    g.tick(false, 5000); // busy: no unlock mid-request
+    try t.expect(g.xl.?.locked.load(.monotonic));
+    g.leave();
+}

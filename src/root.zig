@@ -82,6 +82,10 @@ pub const mtp_bench = @import("cli/mtp_bench.zig");
 pub const vision_check = @import("cli/vision_check.zig");
 pub const plan_cmd = @import("cli/plan.zig");
 pub const perf = @import("cli/perf.zig");
+pub const governor = @import("gov/governor.zig");
+pub const gov_ladder = @import("gov/ladder.zig");
+pub const gov_prio = @import("gov/prio.zig");
+pub const gov_topo = @import("gov/topo.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

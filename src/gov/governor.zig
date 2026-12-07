@@ -1,0 +1,229 @@
+//! The memory governor (docs/26 §5.1): a low-rate thread that reads PSI, MemAvailable, swap
+//! traffic, cgroup events and free VRAM, keeps a pressure level, and walks the action
+//! ladder. It changes memory only between requests: it holds the gate that serve's
+//! requests take (Slots.hook), and never blocks on it.
+const std = @import("std");
+const ladder = @import("ladder.zig");
+const sample = @import("sample.zig");
+const prio = @import("prio.zig");
+const XLock = @import("xlock.zig").XLock;
+const RowCache = @import("../engine/ple_cache.zig").RowCache;
+const ways = @import("../engine/ple_cache.zig").ways;
+
+pub const Level = ladder.Level;
+
+/// Rungs, first given first. The prefix cache (batching branch) and the VRAM expert cache
+/// have none yet: docs/26 §2 and §5.2.
+pub const Rung = enum { ple_half, ple_min, slots };
+
+pub const Options = struct {
+    caches: []const *RowCache = &.{},
+    /// Session slots: set their budget (between requests); `budget` is the full one.
+    slots_ctx: ?*anyopaque = null,
+    set_budget: ?*const fn (*anyopaque, usize) void = null,
+    budget: usize = 0,
+    /// The experts when mlocked (load.zig "locked" mode): unlocked when idle under pressure.
+    experts: ?[]const u8 = null,
+    vram_free: ?*const fn () ?u64 = null,
+    vram_keep: u64 = 1 << 30, // placement.headroom + a margin
+    root: []const u8 = "", // fake /proc (tests)
+    psi_trigger: bool = true,
+    period_ms: u32 = 2000,
+};
+
+const Snap = struct {
+    r: sample.Reading = .{},
+    x: sample.Rates = .{},
+    raw: u2 = 0,
+    vram: ?u64 = null,
+    triggers: u64 = 0,
+};
+
+pub const Governor = struct {
+    io: std.Io,
+    o: Options,
+    cfg: ladder.Config = .{},
+    lad: ladder.Ladder,
+    rungs: [3]Rung = undefined,
+    reader: sample.Reader,
+    prev: ?sample.Reading = null,
+    psi_fd: ?std.posix.fd_t = null,
+    xl: ?XLock = null,
+    gate: std.atomic.Value(u8) = .init(0), // 0 idle, 1 a request, 2 the governor
+    level: std.atomic.Value(u8) = .init(0),
+    idle_since: std.atomic.Value(u64) = .init(0),
+    shrinks: u64 = 0,
+    grows: u64 = 0,
+    mu: std.atomic.Mutex = .unlocked,
+    snap: Snap = .{},
+    stop: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    pub fn init(io: std.Io, o: Options) Governor {
+        var g: Governor = .{ .io = io, .o = o, .lad = .{ .rungs = 0 }, .reader = sample.Reader.init(io, o.root) };
+        var n: u8 = 0;
+        if (o.caches.len > 0) {
+            g.rungs[n] = .ple_half;
+            g.rungs[n + 1] = .ple_min;
+            n += 2;
+        }
+        if (o.set_budget != null) {
+            g.rungs[n] = .slots;
+            n += 1;
+        }
+        g.lad.rungs = n;
+        if (o.experts) |e| g.xl = .{ .bytes = e };
+        if (std.c.getenv("ZINC_GOV_IDLE_MIN")) |v| if (std.fmt.parseInt(u64, std.mem.span(v), 10)) |m| {
+            g.cfg.idle_unlock_ms = m * 60_000;
+        } else |_| {};
+        g.idle_since.store(nowMs(), .monotonic);
+        if (o.psi_trigger and o.root.len == 0) g.psi_fd = armTrigger();
+        return g;
+    }
+
+    pub fn start(g: *Governor) void {
+        g.thread = std.Thread.spawn(.{}, loop, .{g}) catch null;
+    }
+
+    pub fn deinit(g: *Governor) void {
+        g.stop.store(true, .release);
+        if (g.thread) |t| t.join();
+        if (g.psi_fd) |fd| _ = std.c.close(fd);
+        if (g.xl) |*x| x.deinit();
+    }
+
+    pub fn hook(g: *Governor) @import("../server/slots.zig").Slots.Hook {
+        return .{ .ctx = g, .enter = enterHook, .leave = leaveHook };
+    }
+
+    fn enterHook(p: *anyopaque) void {
+        enter(@ptrCast(@alignCast(p)));
+    }
+    fn leaveHook(p: *anyopaque) void {
+        leave(@ptrCast(@alignCast(p)));
+    }
+
+    /// A request starts: wait out a governor action, then lock the experts again if needed.
+    pub fn enter(g: *Governor) void {
+        while (g.gate.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.Io.sleep(g.io, .fromMilliseconds(1), .awake) catch {};
+        if (g.xl) |*x| _ = x.relock(g.level.load(.monotonic) == @backingInt(Level.ok));
+    }
+
+    pub fn leave(g: *Governor) void {
+        g.idle_since.store(nowMs(), .monotonic);
+        g.gate.store(0, .release);
+    }
+
+    fn tryGate(g: *Governor) bool {
+        return g.gate.cmpxchgStrong(0, 2, .acquire, .monotonic) == null;
+    }
+
+    fn loop(g: *Governor) void {
+        _ = prio.set(.helper); // not SCHED_IDLE: it must run when the desktop is busy
+        while (!g.stop.load(.acquire)) g.tick(g.wait(), nowMs());
+    }
+
+    /// Sleep a period, or less if the PSI trigger fires; whether it fired.
+    fn wait(g: *Governor) bool {
+        const fd = g.psi_fd orelse {
+            std.Io.sleep(g.io, .fromMilliseconds(g.o.period_ms), .awake) catch {};
+            return false;
+        };
+        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.PRI, .revents = 0 }};
+        const n = std.posix.poll(&pfd, @intCast(g.o.period_ms)) catch 0;
+        return n > 0 and pfd[0].revents & std.posix.POLL.PRI != 0;
+    }
+
+    /// One poll: read, classify, act. `now` in ms.
+    pub fn tick(g: *Governor, trigger: bool, now: u64) void {
+        const r = g.reader.take(now) orelse return;
+        const x = if (g.prev) |p| sample.rates(p, r) else sample.Rates{};
+        g.prev = r;
+        const unlocked = if (g.xl) |*l| !l.locked.load(.acquire) else false;
+        // unlocked experts count as available, but a request takes them back
+        const held = if (unlocked) g.xl.?.bytes.len else 0;
+        const s: ladder.Sample = .{ .now_ms = now, .avail = r.mem.avail -| held, .some10 = r.p.some10, .full10 = r.p.full10, .trigger = trigger, .swapin = x.swapin, .cg_high = x.cg_high, .cg_max = x.cg_max, .regrow = g.regrow() };
+        const a = g.lad.step(g.cfg, s);
+        g.level.store(@backingInt(g.lad.level), .monotonic);
+        if (a != .none and g.tryGate()) {
+            g.apply(a);
+            g.lad.applied(a, now);
+            g.gate.store(0, .release);
+        }
+        if (g.xl) |*l| if (!unlocked and ladder.unlockIdle(g.cfg, g.lad.level, now -| g.idle_since.load(.monotonic)) and g.tryGate()) {
+            _ = l.unlock();
+            g.gate.store(0, .release);
+        };
+        const vram = if (g.o.vram_free) |f| f() else null;
+        while (!g.mu.tryLock()) std.atomic.spinLoopHint();
+        defer g.mu.unlock();
+        g.snap = .{ .r = r, .x = x, .raw = ladder.raw(g.cfg, s), .vram = vram, .triggers = g.snap.triggers + @intFromBool(trigger) };
+    }
+
+    /// Bytes undoing the current top rung would take.
+    fn regrow(g: *const Governor) u64 {
+        if (g.lad.rung == 0) return 0;
+        var total: u64 = 0;
+        for (g.o.caches) |c| total += c.data.len;
+        return switch (g.rungs[g.lad.rung - 1]) {
+            .ple_half => total / 2,
+            .ple_min => total * 3 / ways,
+            .slots => 0, // slots refill as conversations come
+        };
+    }
+
+    fn apply(g: *Governor, a: ladder.Action) void {
+        const up = a == .shrink;
+        const rung = g.rungs[if (up) g.lad.rung else g.lad.rung - 1];
+        if (up) g.shrinks += 1 else g.grows += 1;
+        switch (rung) {
+            .ple_half => for (g.o.caches) |c| c.setWays(if (up) ways / 2 else ways),
+            .ple_min => for (g.o.caches) |c| c.setWays(if (up) 1 else ways / 2),
+            .slots => g.o.set_budget.?(g.o.slots_ctx.?, if (up) 0 else g.o.budget),
+        }
+    }
+
+    /// Free VRAM's level against `vram_keep`.
+    fn vramLevel(g: *const Governor, free: u64) Level {
+        return if (free < g.o.vram_keep) .critical else if (free < 2 * g.o.vram_keep) .tight else .ok;
+    }
+
+    /// The state as a JSON object, for /health and the stats endpoint.
+    pub fn json(g: *Governor, alloc: std.mem.Allocator) ![]u8 {
+        while (!g.mu.tryLock()) std.atomic.spinLoopHint();
+        const s = g.snap;
+        g.mu.unlock();
+        const xs = if (g.xl) |*l| (if (l.locked.load(.acquire)) "locked" else "unlocked") else "n/a";
+        const ple_ways = if (g.o.caches.len > 0) g.o.caches[0].live.load(.monotonic) else 0;
+        var vbuf: [96]u8 = undefined;
+        const vram = if (s.vram) |v| try std.fmt.bufPrint(&vbuf, "{d},\"vram_level\":\"{s}\"", .{ v, @tagName(g.vramLevel(v)) }) else "null";
+        return std.fmt.allocPrint(alloc, "{{\"level\":\"{s}\",\"raw\":{d},\"rung\":{d},\"rungs\":{d},\"shrinks\":{d},\"grows\":{d},\"mem_available\":{d},\"mem_total\":{d},\"swap_free\":{d},\"psi_some10\":{d:.2},\"psi_full10\":{d:.2},\"psi_trigger\":{},\"psi_events\":{d},\"swapin_per_s\":{d:.0},\"swapout_per_s\":{d:.0},\"majflt_per_s\":{d:.0},\"cgroup_high\":{d},\"cgroup_max\":{d},\"ple_ways\":{d},\"experts\":\"{s}\",\"idle_s\":{d},\"vram_free\":{s}}}", .{
+            @tagName(g.lad.level), s.raw,         g.lad.rung,                                        g.lad.rungs,  g.shrinks,    g.grows,
+            s.r.mem.avail,         s.r.mem.total, s.r.mem.swap_free,                                 s.r.p.some10, s.r.p.full10, g.psi_fd != null,
+            s.triggers,            s.x.swapin,    s.x.swapout,                                       s.x.majflt,   s.r.ev.high,  s.r.ev.max,
+            ple_ways,              xs,            (nowMs() -| g.idle_since.load(.monotonic)) / 1000, vram,
+        });
+    }
+};
+
+/// A PSI trigger: 500 ms stalled in a 2 s window (a 1 s window needs privilege). Null if refused.
+fn armTrigger() ?std.posix.fd_t {
+    const fd = std.c.open("/proc/pressure/memory", .{ .ACCMODE = .RDWR, .NONBLOCK = true });
+    if (fd < 0) return null;
+    const t = "some 500000 2000000";
+    if (std.c.write(fd, t, t.len + 1) < 0) {
+        _ = std.c.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+pub fn nowMs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
+
+test {
+    _ = @import("governor_test.zig");
+}
