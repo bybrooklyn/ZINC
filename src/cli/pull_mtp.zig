@@ -55,10 +55,27 @@ fn curl(a: std.mem.Allocator, file: []const u8, range: ?[2]u64, dest: []const u8
     if (system(cmd.ptr) != 0) return error.DownloadFailed;
 }
 
+/// A range download must be exactly `want` bytes: a server that ignores the range sends 200
+/// and the whole file, a cut-off transfer sends less.
+fn expectSize(io: std.Io, dir: std.Io.Dir, path: []const u8, want: u64) !void {
+    const st = try dir.statFile(io, path, .{});
+    if (st.size != want) return if (st.size < want) error.ShortDownload else error.WrongLength;
+}
+
+/// curl a byte range of `file` into `scratch` and check its length.
+fn fetchRange(io: std.Io, a: std.mem.Allocator, file: []const u8, from: u64, len: u64, scratch: []const u8) !void {
+    try curl(a, file, .{ from, len }, scratch);
+    try expectSize(io, std.Io.Dir.cwd(), scratch, len);
+}
+
+/// Assembled in `dest`.tmp and renamed into place at the end; nothing is left on failure.
 pub fn pull(io: std.Io, a: std.mem.Allocator, dest: []const u8, out: *std.Io.Writer) !void {
     const cwd = std.Io.Dir.cwd();
     if (std.fs.path.dirname(dest)) |d| try cwd.createDirPath(io, d);
     const tmp = try std.fmt.allocPrint(a, "{s}.part", .{dest});
+    const asm_path = try std.fmt.allocPrint(a, "{s}.tmp", .{dest});
+    defer cwd.deleteFile(io, tmp) catch {};
+    errdefer cwd.deleteFile(io, asm_path) catch {};
     try curl(a, "model.safetensors.index.json", null, tmp);
     const index = try cwd.readFileAlloc(io, tmp, a, .limited(64 << 20));
     const iv = try std.json.parseFromSliceLeaky(std.json.Value, a, index, .{});
@@ -70,10 +87,12 @@ pub fn pull(io: std.Io, a: std.mem.Allocator, dest: []const u8, out: *std.Io.Wri
     const headers = try a.alloc([]const u8, shards.len);
     const starts = try a.alloc(u64, shards.len);
     for (shards, headers, starts) |sh, *h, *st| {
-        try curl(a, sh, .{ 0, 8 }, tmp);
-        const n8 = try cwd.readFileAlloc(io, tmp, a, .limited(8));
-        const n = std.mem.readInt(u64, n8[0..8], .little);
-        try curl(a, sh, .{ 8, n }, tmp);
+        try fetchRange(io, a, sh, 0, 8, tmp);
+        var n8: [8]u8 = undefined;
+        _ = try cwd.readFile(io, tmp, &n8);
+        const n = std.mem.readInt(u64, &n8, .little);
+        if (n == 0 or n > 100 << 20) return error.BadHeader; // safetensors caps headers at 100 MB
+        try fetchRange(io, a, sh, 8, n, tmp);
         h.* = try cwd.readFileAlloc(io, tmp, a, .limited(@intCast(n)));
         st.* = 8 + n;
     }
@@ -83,31 +102,44 @@ pub fn pull(io: std.Io, a: std.mem.Allocator, dest: []const u8, out: *std.Io.Wri
     for (pieces.items) |p| total += p.len;
     try out.print("q4z pull --mtp: {d} tensors, {d:.2} GB from {d} shards of {s}\n", .{ pieces.items.len, @as(f64, @floatFromInt(total)) / 1e9, shards.len, base_repo });
     try out.flush();
-    // header, then each tensor fetched to the side and copied into place
-    const f = try cwd.createFile(io, dest, .{ .truncate = true });
-    defer f.close(io);
-    var len8: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len8, hdr.len, .little);
-    try f.writePositionalAll(io, &len8, 0);
-    try f.writePositionalAll(io, hdr, 8);
-    const data0 = 8 + hdr.len;
-    const buf = try a.alloc(u8, 16 << 20);
-    for (pieces.items, 1..) |p, i| {
-        try out.print("  [{d}/{d}] {s} ({d:.1} MB)\n", .{ i, pieces.items.len, p.name, @as(f64, @floatFromInt(p.len)) / 1e6 });
-        try out.flush();
-        try curl(a, p.shard, .{ p.from, p.len }, tmp);
-        const src = try cwd.openFile(io, tmp, .{});
-        defer src.close(io);
-        var done: u64 = 0;
-        while (done < p.len) {
-            const n = try src.readPositionalAll(io, buf[0..@intCast(@min(buf.len, p.len - done))], done);
-            if (n == 0) return error.ShortDownload;
-            try f.writePositionalAll(io, buf[0..n], data0 + p.to + done);
-            done += n;
+    {
+        // header, then each tensor fetched to the side and copied into place
+        const f = try cwd.createFile(io, asm_path, .{ .truncate = true });
+        defer f.close(io);
+        var len8: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len8, hdr.len, .little);
+        try f.writePositionalAll(io, &len8, 0);
+        try f.writePositionalAll(io, hdr, 8);
+        const data0 = 8 + hdr.len;
+        const buf = try a.alloc(u8, 16 << 20);
+        for (pieces.items, 1..) |p, i| {
+            try out.print("  [{d}/{d}] {s} ({d:.1} MB)\n", .{ i, pieces.items.len, p.name, @as(f64, @floatFromInt(p.len)) / 1e6 });
+            try out.flush();
+            try fetchRange(io, a, p.shard, p.from, p.len, tmp);
+            const src = try cwd.openFile(io, tmp, .{});
+            defer src.close(io);
+            var done: u64 = 0;
+            while (done < p.len) {
+                const n = try src.readPositionalAll(io, buf[0..@intCast(@min(buf.len, p.len - done))], done);
+                if (n == 0) return error.ShortDownload;
+                try f.writePositionalAll(io, buf[0..n], data0 + p.to + done);
+                done += n;
+            }
         }
+        if ((try f.stat(io)).size != data0 + total) return error.ShortDownload;
     }
-    cwd.deleteFile(io, tmp) catch {};
+    try cwd.rename(asm_path, cwd, dest, io);
     try out.print("q4z pull --mtp: wrote {s}\n", .{dest});
+}
+
+test "range downloads must have the exact length" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "r", .data = "12345678" });
+    try expectSize(io, tmp.dir, "r", 8);
+    try std.testing.expectError(error.ShortDownload, expectSize(io, tmp.dir, "r", 9));
+    try std.testing.expectError(error.WrongLength, expectSize(io, tmp.dir, "r", 4));
 }
 
 test "shell-safe names" {
