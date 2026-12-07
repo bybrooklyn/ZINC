@@ -310,7 +310,7 @@ pub fn gemmDown(m: *const q4.Q4Matrix, aq: []const [*]const i8, sum: []const [*]
 pub const max_tokens = 64;
 const max_inter = 1024; // bounds expertTokens' stack buffers (~600 KB)
 const ng2 = max_inter / G;
-pub var gemm_min: usize = 2; // zinc bench experts: batched wins from 2 tokens
+pub var gemm_min: usize = 2; // zn bench experts: batched wins from 2 tokens
 
 /// Expert e over up to max_tokens tokens (int8 inputs aq/sum/scale, outputs y[t][H]):
 /// y = down(silu(gate) * up)(x), one gemv a token below gemm_min tokens, batched from it.

@@ -22,7 +22,10 @@ pub const Api = struct {
     cuMemFree_v2: *const fn (DevicePtr) callconv(.c) Result,
     cuMemcpyHtoD_v2: *const fn (DevicePtr, *const anyopaque, usize) callconv(.c) Result,
     cuMemcpyDtoH_v2: *const fn (*anyopaque, DevicePtr, usize) callconv(.c) Result,
+    cuMemcpyDtoD_v2: *const fn (DevicePtr, DevicePtr, usize) callconv(.c) Result,
     cuMemsetD32_v2: *const fn (DevicePtr, c_uint, usize) callconv(.c) Result,
+    cuDriverGetVersion: *const fn (*c_int) callconv(.c) Result,
+    cuDeviceGetAttribute: *const fn (*c_int, c_int, c_int) callconv(.c) Result,
     cuLaunchKernel: *const fn (Function, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, ?Stream, [*]const *const anyopaque, ?[*]const *const anyopaque) callconv(.c) Result,
     cuEventCreate: *const fn (*Event, c_uint) callconv(.c) Result,
     cuEventRecord: *const fn (Event, ?Stream) callconv(.c) Result,
@@ -67,10 +70,20 @@ pub const Api = struct {
         return loaded;
     }
 
-    pub fn function(api: Api, mod: Module, name: [:0]const u8) !Function {
+    pub fn function(api: Api, mod: Module, name: []const u8) !Function {
         var func: Function = undefined;
-        try api.call("cuModuleGetFunction", .{ &func, mod, name.ptr });
+        var z: [256:0]u8 = undefined;
+        if (name.len >= z.len) return error.FunctionNameTooLong;
+        @memcpy(z[0..name.len], name);
+        z[name.len] = 0;
+        try api.call("cuModuleGetFunction", .{ &func, mod, @as([*:0]const u8, &z) });
         return func;
+    }
+
+    pub fn attribute(api: Api, attr: c_int, device: c_int) !c_int {
+        var value: c_int = undefined;
+        try api.call("cuDeviceGetAttribute", .{ &value, attr, device });
+        return value;
     }
 
     pub fn event(api: Api) !Event {

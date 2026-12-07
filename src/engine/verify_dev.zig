@@ -31,6 +31,7 @@ pub const Verify = struct {
     ch: prefill.Chunk = undefined, // host rows: x, experts, PLE, the CPU attention core
     hproj: []f32 = &.{}, // [cap][pw] the projections, for the CPU core
     owned: std.ArrayList(Ptr) = .empty,
+    prof: round_dev.Prof = .{},
     p0: usize = 0,
     n: usize = 0,
 
@@ -122,12 +123,15 @@ pub const Verify = struct {
 
 /// The made (or grown) buffers for rounds of n tokens.
 fn ensure(d: *Dev, m: *const Model, st: *const State, n: usize) !*Verify {
+    var prof: round_dev.Prof = .{};
     if (d.vf) |v| {
         if (v.cap >= n) return v;
+        prof = v.prof;
         v.deinit(d);
         d.vf = null;
     }
     d.vf = try Verify.init(d, m, st, n);
+    d.vf.?.prof = prof;
     return d.vf.?;
 }
 

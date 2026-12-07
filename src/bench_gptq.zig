@@ -1,5 +1,5 @@
 //! GPTQ time per expert at the real shapes (gate_up 1024 x 2048 3-bit, down 2048 x 512
-//! 4-bit, 128 tokens), one expert per pool thread as in `zinc quant --gptq`.
+//! 4-bit, 128 tokens), one expert per pool thread as in `zn quant --gptq`.
 const std = @import("std");
 const gl = @import("engine/gptq_layer.zig");
 const Pool = @import("engine/pool.zig").Pool;

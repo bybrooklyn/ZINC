@@ -19,7 +19,7 @@ pub const Meta = struct {
 };
 
 pub fn writeText(w: *std.Io.Writer, m: *const Meta, r: *const check.Report) !void {
-    try w.print("zinc gate  commit {s}\n", .{m.commit});
+    try w.print("zn gate  commit {s}\n", .{m.commit});
     try w.print("  model {s} ({x:0>16})\n  experts {s}", .{ m.model, m.model_fingerprint, m.experts });
     if (m.experts_fingerprint) |f| try w.print(" ({x:0>16})", .{f});
     try w.print("\n  kv {s}, ple {s}, int8 activations {s}, gpu {s} (weights {s}), {d} threads\n", .{ m.kv, m.ple, m.act8, m.gpu, m.gpu_weights, m.threads });

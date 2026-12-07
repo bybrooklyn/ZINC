@@ -7,6 +7,7 @@ const rowq = @import("../quant/rowq.zig");
 const Mat = @import("mat.zig").Mat;
 const kld = @import("kld.zig");
 const tiny = @import("testdata.zig");
+const Warm = @import("ple_warm.zig").Warm;
 
 fn pleLayer(model: *model_zig.Model) *ple.Ple {
     for (model.layers) |*l| if (l.ple) |*p| return p;
@@ -91,7 +92,79 @@ test "gather through q8/q4 tables equals decode-then-gather, chunked too" {
         ple.gatherChunk(c, &st, &pq, &sc, seq[0..40], ch[0 .. 40 * E]);
         ple.gatherChunk(c, &st, &pq, &sc, seq[40..], ch[40 * E ..]);
         try testing.expectEqualSlices(f32, a, ch);
+        // BF16 rows re-encoded as read give the tables' rows bit for bit
+        var pr = p.*;
+        try ple.setRecode(&pr, codec);
+        try testing.expectError(error.HasTables, ple.setRecode(&pq, codec));
+        var hr: [2]u32 = .{ 0, 0 };
+        var sr: ple.PleState = .{ .hist = &hr, .ring = &.{} };
+        ple.gatherChunk(c, &st, &pr, &sr, seq[0..40], ch[0 .. 40 * E]);
+        ple.gatherChunk(c, &st, &pr, &sr, seq[40..], ch[40 * E ..]);
+        try testing.expectEqualSlices(f32, a, ch);
     }
+}
+
+test "read-ahead threads stop whether blocked, mid-way or done; not for short runs" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    var st = try model_zig.State.init(gpa, &model);
+    defer st.deinit();
+    var seq: [300]u32 = undefined;
+    for (&seq, 0..) |*t, i| t.* = @intCast(i * 7 % model.cfg.vocab_size);
+    var w: Warm = undefined;
+    try testing.expect(!w.begin(&model, &st, &seq, 64)); // no pool
+    const pool = try model_zig.Pool.create(gpa, testing.io, 2);
+    defer pool.destroy();
+    st.pool = pool;
+    try testing.expect(!w.begin(&model, &st, seq[0..10], 64));
+    try testing.expect(w.begin(&model, &st, &seq, 64)); // blocked at 128 tokens
+    w.stop();
+    try testing.expect(w.begin(&model, &st, &seq, 64));
+    w.advance(100);
+    w.stop();
+    try testing.expect(w.begin(&model, &st, &seq, 64));
+    w.advance(seq.len);
+    while (w.next.load(.monotonic) < seq.len) std.atomic.spinLoopHint();
+    w.stop();
+}
+
+test "only the PLE layers gather, n_heads rows a token" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const c = &model.cfg;
+    var n_ple: usize = 0;
+    for (model.layers, 0..) |*l, li| {
+        try testing.expectEqual(c.pleIndex(li) != null, l.ple != null);
+        if (l.ple != null) n_ple += 1;
+    }
+    try testing.expectEqual(c.ple_layer_ids.len, n_ple);
+    try testing.expect(n_ple > 0 and n_ple < model.layers.len);
+    // every weightRow during a step: the token's embedding row, then the n-gram rows
+    const Count = struct {
+        n: usize = 0,
+        fn project(_: *anyopaque, _: *const model_zig.State, _: Mat, _: usize, _: []const f32, _: []f32) bool {
+            return false;
+        }
+        fn lookup(x: *anyopaque, _: Mat, _: usize, _: []f32) void {
+            const s: *@This() = @ptrCast(@alignCast(x));
+            s.n += 1;
+        }
+    };
+    var cnt: Count = .{};
+    var st = try model_zig.State.init(gpa, &model);
+    defer st.deinit();
+    st.weight_probe = .{ .ctx = &cnt, .project = Count.project, .lookup = Count.lookup };
+    for (0..5) |t| _ = try model.step(&st, @intCast(t), false);
+    const heads = (c.ngram_size - 1) * c.heads_per_ngram;
+    try testing.expectEqual(5 * (1 + n_ple * heads), cnt.n);
 }
 
 /// Mean KL against BF16 rows over the fixture's tokens.

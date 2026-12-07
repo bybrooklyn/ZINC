@@ -1,4 +1,4 @@
-//! Open a ZIR package and check every shard against the manifest (`zinc zir verify`).
+//! Open a ZIR package and check every shard against the manifest (`zn zir verify`).
 const std = @import("std");
 const mf = @import("manifest.zig");
 const diag = @import("../engine/diag.zig");

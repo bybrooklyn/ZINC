@@ -1,6 +1,6 @@
 # 02 — Hardware and budget
 
-**Status 2026-12-07:** the tier, RAM and VRAM tables below are the pre-code plan. What runs: 12.97 GiB bitplane experts in RAM (copied into anonymous memory when they cannot be locked and MemAvailable holds the file + 4 GB), BF16 KV (20 KiB a token; NVFP4 opt-in, 592 bytes a token and layer instead of 2048), trunk in VRAM as bf16 or int8 (the desktop holds ~2.7 GB), a small VRAM expert cache in what VRAM is left (3–4 experts a layer here, `21`). No tiers, no pack; the MTP head (1.7 GB, `zinc pull --mtp`) is optional and runs on the CPU. Decode best 30.9 tok/s, 10–29 on the loaded desktop; prefill 65 tok/s at 1,275 tokens (`10` C33–C37). The prefill work of 2026-12-07 (`22` M1) is not yet timed on the real model.
+**Status 2026-12-07:** the tier, RAM and VRAM tables below are the pre-code plan. What runs: 12.97 GiB bitplane experts in RAM (copied into anonymous memory when they cannot be locked and MemAvailable holds the file + 4 GB), BF16 KV (20 KiB a token; NVFP4 opt-in, 592 bytes a token and layer instead of 2048), trunk in VRAM as bf16 or int8 (the desktop holds ~2.7 GB), a small VRAM expert cache in what VRAM is left (3–4 experts a layer here, `21`). No tiers, no pack; the MTP head (1.7 GB, `zn pull --mtp`) is optional and runs on the CPU. Decode best 30.9 tok/s, 10–29 on the loaded desktop; prefill 65 tok/s at 1,275 tokens (`10` C33–C37). The prefill work of 2026-12-07 (`22` M1) is not yet timed on the real model.
 
 ## The machine
 
@@ -79,7 +79,7 @@ At L1 and below, the 4-bit KV promise is broken and the retrieval gate must be r
 | Displays + compositor | 2.0 est., **3.31 measured** | 2×1440p240 + 1080p100 plus whatever the desktop session holds. Measured 2026-12-04 on an idle-ish session; rises with browser tabs. |
 | Trunk (attention, GDN, router, shared expert) | 0.94 (built: 4.3 GiB of bf16 per-token weights incl. `lm_head`, int8 when it does not fit) | Runs every token; latency-critical |
 | `lm_head` | 0.38 | 381 MB read per token; on CPU it would cost 5.4 ms |
-| MTP head | 1.0 | Speculative decoding, ~1.3× decode. *Built differently (2026-12-07): the base model's head, fetched by `zinc pull --mtp`, drafts on the CPU when `--mtp` is given; nothing in VRAM; speed unmeasured.* |
+| MTP head | 1.0 | Speculative decoding, ~1.3× decode. *Built differently (2026-12-07): the base model's head, fetched by `zn pull --mtp`, drafts on the CPU when `--mtp` is given; nothing in VRAM; speed unmeasured.* |
 | Indexer superkeys (2-bit, 1M tokens, 4-token blocks) | 0.08 | Scanned every token; in VRAM the scan is 0.13 ms |
 | Recent-KV window (fp16, 4K tokens) | 0.08 | Exact attention for the tail |
 | Activations / workspace | 0.6 | Chunked prefill, kernel scratch |

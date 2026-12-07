@@ -219,6 +219,72 @@ extern "C" __global__ void mm_q8(const unsigned char *w, const float *x, float *
     }
 }
 
+// int8 with an f16 scale per 2^gl weights (gl 4..6), float activations: for the matrices
+// whose error the model amplifies (hyper-connections). Rows as above, cols>>gl scales.
+__device__ __forceinline__ size_t q8gRowBytes(unsigned cols, unsigned gl) { return ((size_t)cols + (cols >> gl) * 2 + 15) & ~(size_t)15; }
+
+__device__ float rowPartQ8G(const unsigned char *w, const float *x, size_t row, unsigned cols, unsigned gl, unsigned t, unsigned n) {
+    const unsigned char *r = w + row * q8gRowBytes(cols, gl);
+    const __half *sc = (const __half *)(r + cols);
+    float acc = 0.f;
+    for (unsigned j = t; j < cols / 16; j += n) {
+        int4 v = ((const int4 *)r)[j];
+        const float4 *xx = (const float4 *)x + 4 * j;
+        float part = dot4i8(v.x, xx[0]) + dot4i8(v.y, xx[1]) + dot4i8(v.z, xx[2]) + dot4i8(v.w, xx[3]);
+        acc += __half2float(sc[(j << 4) >> gl]) * part;
+    }
+    return acc;
+}
+
+extern "C" __global__ void mv_warp_q8g(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols, unsigned gl) {
+    unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    float s = warpSum(rowPartQ8G(w, x, row, cols, gl, lane, 32));
+    if (lane == 0) y[row] = s;
+}
+
+extern "C" __global__ void mv_block_q8g(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols, unsigned gl) {
+    (void)rows;
+    __shared__ float part[8];
+    float s = warpSum(rowPartQ8G(w, x, blockIdx.x, cols, gl, threadIdx.x, blockDim.x));
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x / 32] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        s = threadIdx.x < blockDim.x / 32 ? part[threadIdx.x] : 0.f;
+        s = warpSum(s);
+        if (threadIdx.x == 0) y[blockIdx.x] = s;
+    }
+}
+
+extern "C" __global__ void mm_q8g(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols, unsigned n, unsigned gl) {
+    unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+    unsigned t0 = blockIdx.y * NT;
+    if (row >= rows || t0 >= n) return;
+    unsigned nt = min((unsigned)NT, n - t0);
+    const unsigned char *r = w + row * q8gRowBytes(cols, gl);
+    const __half *sc = (const __half *)(r + cols);
+    const float *xt = x + (size_t)t0 * cols;
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; k++) acc[k] = 0.f;
+    for (unsigned j = lane; j < cols / 16; j += 32) {
+        int4 v = ((const int4 *)r)[j];
+        float s = __half2float(sc[(j << 4) >> gl]);
+#pragma unroll
+        for (int k = 0; k < NT; k++) {
+            if (k < nt) {
+                const float4 *xx = (const float4 *)(xt + (size_t)k * cols) + 4 * j;
+                acc[k] += s * (dot4i8(v.x, xx[0]) + dot4i8(v.y, xx[1]) + dot4i8(v.z, xx[2]) + dot4i8(v.w, xx[3]));
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; k++) {
+        float s = warpSum(acc[k]);
+        if (lane == 0 && k < nt) y[(size_t)(t0 + k) * rows + row] = s;
+    }
+}
+
 // ---- the trunk on the GPU (decode): hyper-connections, GDN, shared-expert glue ----
 
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x)); }

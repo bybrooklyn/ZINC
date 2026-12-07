@@ -2,7 +2,7 @@
 
 One binary, `quarry`, no daemon, no network, no plugin system. Every command either measures something or refuses to.
 
-**Superseded 2026-12-06; status 2026-12-07.** The binary is `zinc` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `gate`, `zir build` / `zir verify` (docs/23), `tokenize`, `preflight`, `pull`, `pull --mtp` (the base model's MTP head only), `mtp-accept`, `vision-check`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench` (also `bench gpu`: int8 matvec and prefill GEMM on random matrices; `bench experts`: the expert phase without a model, decode and prefill), `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`, `opencode`. `gen`, `serve`, `kld` and `gate` take `--model` as a checkpoint directory or a verified ZIR package. Options are flags and environment variables (`ZINC_*`); `zinc wizard` saves devices, ASCII mode and context length in `~/.zinc/config.json` (JSON, schema 2), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below, `preflight`, `inspect`, a `.qpk`-writing `pack` and a `gate` were built; `zinc gate` takes a model and reference logits, not a pack, and exits 3 on a hard fail. The exit-code table matches `src/config.zig`. Kept as the original spec.
+**Superseded 2026-12-06; status 2026-12-07.** The binary is `zinc` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `gate`, `zir build` / `zir verify` (docs/23), `tokenize`, `preflight`, `pull`, `pull --mtp` (the base model's MTP head only), `mtp-accept`, `vision-check`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench` (also `bench gpu`: int8 matvec and prefill GEMM on random matrices; `bench experts`: the expert phase without a model, decode and prefill), `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`, `opencode`. `gen`, `serve`, `kld` and `gate` take `--model` as a checkpoint directory or a verified ZIR package. Options are flags and environment variables (`ZINC_*`); `zn wizard` saves devices, ASCII mode and context length in `~/.zinc/config.json` (JSON, schema 2), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below, `preflight`, `inspect`, a `.qpk`-writing `pack` and a `gate` were built; `zn gate` takes a model and reference logits, not a pack, and exits 3 on a hard fail. The exit-code table matches `src/config.zig`. Kept as the original spec.
 
 ## 0. What is built: environment variables and request options (2026-12-07)
 
@@ -11,6 +11,9 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_EXPERTS_RAM` | `0`: keep the experts file mapped; `1`: copy it into anonymous RAM even on a small machine. Default: copy when `mlock` fails and available RAM (cgroup limit included) >= file + 4 GB. |
 | `ZINC_NO_MLOCK` | Do not try to lock the experts in RAM. |
 | `ZINC_GPU_WEIGHTS` | `bf16` or `q8` for the trunk in VRAM; default int8 when bf16 does not fit. |
+| `ZINC_GPU_EXACT` | With int8 weights, classes kept bf16 (default `gdn_ab,hyper_inj`; `none`). Classes: `lm_head mixer hyper_down hyper_up hyper_inj gdn_ab gdn_qkv gdn_z gdn_out attn shared ple`, groups `hyper gdn gdn_rest`. |
+| `ZINC_GPU_FINE` | Classes as int8 with a scale per `ZINC_GPU_FINE_GROUP` (16, 32 default, 64) and float activations (default `hyper_down,hyper_up`; `none`). |
+| `ZINC_GPU_SIZES` | Print each class's VRAM bytes as int8, fine int8 and bf16. |
 | `ZINC_GPU_ACT8` | `0`: float activations into the int8 matvecs (default int8, per 64). |
 | `ZINC_NO_DEVSTEP` | Decode with host copies per matvec instead of the GPU-resident trunk. |
 | `ZINC_NO_DEVPREFILL` | Prefill on the host path. |
@@ -212,7 +215,7 @@ Three rules, because a memory-hungry tool that lies about its footprint is worse
 
 ## 5. What there is deliberately no command for
 
-- ~~**No `serve`.**~~ Built: `zinc serve` (OpenAI chat, Anthropic messages, Responses), one request generating at a time; agents need it.
-- ~~**No `download`.**~~ Built: `zinc pull` (resumable download from Hugging Face; compiled, not yet exercised).
+- ~~**No `serve`.**~~ Built: `zn serve` (OpenAI chat, Anthropic messages, Responses), one request generating at a time; agents need it.
+- ~~**No `download`.**~~ Built: `zn pull` (resumable download from Hugging Face; compiled, not yet exercised).
 - **No `export`.** The pack is the format. If another tool wants the weights, it can read the spec.
 - **No `convert`.** No GGUF in either direction (D1).

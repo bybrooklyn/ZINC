@@ -119,7 +119,7 @@ pub fn formatConfig(buf: []u8, cfg: SavedConfig) ![]u8 {
     return w.buffered();
 }
 
-/// Read ~/.zinc/config.json if saved by `zinc wizard`.
+/// Read ~/.zinc/config.json if saved by `zn wizard`.
 pub fn loadDeviceConfig(io: std.Io, home: []const u8) SavedConfig {
     var path_buf: [512]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/{s}/config.json", .{ home, config.dataDirName(io, home) }) catch return .{};
@@ -210,7 +210,7 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     var in_buf: [64]u8 = undefined;
     const raw = ask.line(&in_buf);
     var cfg = parseChoice(raw, gpus.len) orelse {
-        try out.print("zinc: '{s}' is not a choice (a, c, or GPU numbers like 0 or 0,1 below {d}); nothing saved\n", .{ raw, gpus.len });
+        try out.print("zn: '{s}' is not a choice (a, c, or GPU numbers like 0 or 0,1 below {d}); nothing saved\n", .{ raw, gpus.len });
         try out.flush();
         return;
     };
@@ -228,9 +228,9 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     cfg.ctx = try setup.run(io, alloc, ask, home, data_dir, ram_gib, out);
     try saveDeviceConfig(io, home, cfg);
     if (cfg.n_ordinals == 0) {
-        try out.print("zinc: saved {t}{s} -> {s}/config.json\n", .{ cfg.mode, if (cfg.cpu_only) "" else " (all GPUs)", data_dir });
+        try out.print("zn: saved {t}{s} -> {s}/config.json\n", .{ cfg.mode, if (cfg.cpu_only) "" else " (all GPUs)", data_dir });
     } else {
-        try out.print("zinc: saved {t} {any} -> {s}/config.json\n", .{ cfg.mode, cfg.gpus(), data_dir });
+        try out.print("zn: saved {t} {any} -> {s}/config.json\n", .{ cfg.mode, cfg.gpus(), data_dir });
     }
     try setup.nextSteps(out);
 }

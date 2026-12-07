@@ -5,17 +5,17 @@ const Format = engine.qmat.Format;
 const xwrite = engine.xwrite;
 
 const usage =
-    \\usage: zinc quant [--bitplane] --model DIR --out FILE [--gate-up F] [--down F] [--imatrix FILE] [--threads N]
-    \\       zinc quant --model DIR --measure LAYER [--threads N]
+    \\usage: zn quant [--bitplane] --model DIR --out FILE [--gate-up F] [--down F] [--imatrix FILE] [--threads N]
+    \\       zn quant --model DIR --measure LAYER [--threads N]
     \\  F is t (ternary), 2, 3 or 4 bits, optionally /128 or /256 for the group size (default 3/64)
-    \\  --imatrix weights errors by input importance from `zinc calib`
+    \\  --imatrix weights errors by input importance from `zn calib`
     \\  --bitplane writes gate_up 3-bit / down 4-bit for the AVX-512 kernels (ignores --gate-up/--down)
     \\  --measure prints the weight error of each format on 32 of that layer's experts
-    \\  --gptq / --probe LAYER: see `zinc quant --gptq` (GPTQ with per-expert Hessians)
+    \\  --gptq / --probe LAYER: see `zn quant --gptq` (GPTQ with per-expert Hessians)
     \\
 ;
 
-/// `zinc quant`: write the experts file that `--experts` loads, or compare formats on one layer.
+/// `zn quant`: write the experts file that `--experts` loads, or compare formats on one layer.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     const gptq_cmd = @import("quant_gptq.zig");
     if (gptq_cmd.wants(args)) return gptq_cmd.run(io, gpa, arena, args, out);
@@ -71,18 +71,18 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer if (cal) |*cb| cb.deinit();
     if (imatrix) |p| {
         const bytes = ckpt.mapFile(io, p) catch {
-            try out.print("zinc quant: cannot open '{s}'\n", .{p});
+            try out.print("zn quant: cannot open '{s}'\n", .{p});
             return fail(out);
         };
         cal = engine.calib.Calib.load(gpa, bytes, c.numLayers(), c.num_experts, c.hidden_size, c.moe_inter, engine.xfile.fingerprint(&model)) catch {
-            try out.print("zinc quant: '{s}' is not calibration data for this model\n", .{p});
+            try out.print("zn quant: '{s}' is not calibration data for this model\n", .{p});
             return fail(out);
         };
     }
 
     if (bitplane) return writeBitplane(io, gpa, arena, pool, &model, if (cal) |*cb| cb else null, path.?, out);
     const l = engine.xfile.Layout.forModel(&model, gu, dn);
-    try out.print("zinc quant: gate_up {s}/{d}, down {s}/{d}: {d:.2} GiB -> {s}\n", .{ load.name(gu), gu.group, load.name(dn), dn.group, @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path.? });
+    try out.print("zn quant: gate_up {s}/{d}, down {s}/{d}: {d:.2} GiB -> {s}\n", .{ load.name(gu), gu.group, load.name(dn), dn.group, @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path.? });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path.?});
     const cwd = std.Io.Dir.cwd();
@@ -157,10 +157,10 @@ fn writeBitplane(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, p
     const bpx = engine.bpx;
     const l = bpx.Layout.forModel(model);
     if (!l.ok()) {
-        try out.writeAll("zinc quant: --bitplane needs hidden and expert sizes that are multiples of 128\n");
+        try out.writeAll("zn quant: --bitplane needs hidden and expert sizes that are multiples of 128\n");
         return fail(out);
     }
-    try out.print("zinc quant: bitplane experts (gate_up 3-bit, down 4-bit, groups of 128){s}: {d:.2} GiB -> {s}\n", .{ if (cal != null) ", calibrated" else "", @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path });
+    try out.print("zn quant: bitplane experts (gate_up 3-bit, down 4-bit, groups of 128){s}: {d:.2} GiB -> {s}\n", .{ if (cal != null) ", calibrated" else "", @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path});
     const cwd = std.Io.Dir.cwd();

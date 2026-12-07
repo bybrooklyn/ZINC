@@ -685,7 +685,7 @@ fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api,
     defer arena.deinit();
     const prompt = try chat.encode(arena.allocator(), api, body, opts);
     if (opts.ascii_only) {
-        std.debug.print("zinc serve: ASCII-only input: {d} dropped, {d} replaced\n", .{
+        std.debug.print("zn serve: ASCII-only input: {d} dropped, {d} replaced\n", .{
             prompt.ascii_stats.dropped, prompt.ascii_stats.replaced,
         });
     }
@@ -1015,7 +1015,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         if (!hasModel(cfg)) return .{
             .status = "503 Service Unavailable",
             .content_type = "application/json",
-            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"No model loaded. Start with: zinc serve --model <checkpoint dir>\"}}"),
+            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"No model loaded. Start with: zn serve --model <checkpoint dir>\"}}"),
         };
         request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
@@ -1429,7 +1429,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     if (std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) < 0) return error.BindFailed;
     if (std.c.listen(sock, 32) < 0) return error.ListenFailed;
 
-    try out.print("zinc serve: listening on http://{d}.{d}.{d}.{d}:{d} (OpenAI /v1 + Anthropic /v1/messages)\n", .{
+    try out.print("zn serve: listening on http://{d}.{d}.{d}.{d}:{d} (OpenAI /v1 + Anthropic /v1/messages)\n", .{
         cfg.host[0], cfg.host[1], cfg.host[2], cfg.host[3], cfg.port,
     });
     try out.flush();
@@ -2270,6 +2270,12 @@ fn expectSocketResponse(alloc: std.mem.Allocator, cfg: ServerConfig, req: []cons
     try std.testing.expect(std.mem.indexOf(u8, response.items, body_fragment) != null);
 }
 
+/// The slot the last request ran on (`active` is null again once it has finished).
+fn lastSlot(sl: anytype) usize {
+    for (sl.stats, 0..) |st, i| if (st.used == sl.clock) return i;
+    unreachable;
+}
+
 test "two clients taking turns each keep their own session, as /health shows" {
     const alloc = std.testing.allocator;
     var tok = try fixtureTokenizer(alloc);
@@ -2296,7 +2302,7 @@ test "two clients taking turns each keep their own session, as /health shows" {
         defer alloc.free(r.body);
         try std.testing.expectEqualStrings("200 OK", r.status);
         // the second turn of each conversation starts from its first turn's prompt
-        if (i >= 2) try std.testing.expect(sl.sessions[sl.active.?].?.reused_tokens > 0);
+        if (i >= 2) try std.testing.expect(sl.sessions[lastSlot(&sl)].?.reused_tokens > 0);
     }
     try std.testing.expectEqual(@as(u64, 0), sl.evictions);
     const h = try handleRequest(alloc, cfg, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -2330,7 +2336,7 @@ test "streamed turns of one conversation come back to its slot" {
         defer alloc.free(req);
         try expectSocketResponse(alloc, cfg, req, "200 OK", "event: message_stop");
     }
-    const i = sl.active.?;
+    const i = lastSlot(&sl);
     try std.testing.expect(sl.sessions[i].?.reused_tokens > 0);
     try std.testing.expectEqual(@as(u64, 2), sl.stats[i].requests);
     try std.testing.expectEqual(@as(u64, 0), sl.evictions);
