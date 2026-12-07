@@ -2,9 +2,9 @@
 //! indexer.selectChunk, on random keys in pages (kv/pages.zig, the default size) and in
 //! one contiguous slice. Args: [groups] [chunk].
 const std = @import("std");
-const indexer = @import("qwen4/indexer.zig");
-const selectTopK = @import("qwen4/math.zig").selectTopK;
-const Pool = @import("qwen4/pool.zig").Pool;
+const indexer = @import("engine/indexer.zig");
+const selectTopK = @import("engine/math.zig").selectTopK;
+const Pool = @import("engine/pool.zig").Pool;
 const Rows = @import("kv/pages.zig").Rows;
 
 pub fn main(init: std.process.Init) !void {

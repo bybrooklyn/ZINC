@@ -11,7 +11,7 @@ const Error = m.Error;
 
 /// Our reasoning goes back to the client in `encrypted_content` behind this marker,
 /// so the next request returns it verbatim.
-pub const reasoning_tag = "q4z:";
+pub const reasoning_tag = "zinc:";
 
 fn str(o: Obj, key: []const u8) ?[]const u8 {
     const v = o.get(key) orelse return null;
@@ -199,7 +199,7 @@ test "a Codex turn becomes system, user, assistant-with-calls and tool messages"
         \\  {"type":"web_search"},{"type":"namespace","name":"mcp__x","tools":[{"type":"function","name":"go","parameters":{}}]}],
         \\ "input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"rules"}]},
         \\  {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
-        \\  {"type":"reasoning","summary":[],"encrypted_content":"q4z:let me look"},
+        \\  {"type":"reasoning","summary":[],"encrypted_content":"zinc:let me look"},
         \\  {"type":"function_call","call_id":"c1","name":"exec_command","arguments":"{\"cmd\":\"ls\"}"},
         \\  {"type":"function_call","call_id":"c2","name":"exec_command","arguments":"{\"cmd\":\"pwd\"}"},
         \\  {"type":"function_call_output","call_id":"c1","output":"a b"},

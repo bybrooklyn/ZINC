@@ -1,7 +1,7 @@
 const std = @import("std");
 const barrier = @import("barrier.zig");
 
-extern "c" fn qwen4_pin_thread_cpu(cpu_id: c_int) void;
+extern "c" fn zinc_pin_thread_cpu(cpu_id: c_int) void;
 
 pub const TaskFn = *const fn (ctx: *anyopaque, worker_id: usize) void;
 
@@ -34,7 +34,7 @@ pub const WorkerPool = struct {
     }
 
     fn workerLoop(self: *WorkerPool, wid: usize) void {
-        qwen4_pin_thread_cpu(@intCast(wid));
+        zinc_pin_thread_cpu(@intCast(wid));
         var s_start: u32 = 0;
         var s_done: u32 = 0;
         while (true) {

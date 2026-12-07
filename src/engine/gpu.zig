@@ -7,9 +7,9 @@ const diag = @import("diag.zig");
 const ptx: [:0]const u8 = @embedFile("../gpu/matvec.ptx");
 /// Below this many rows, a block per row keeps the card busy; above, a warp per row.
 const warp_rows_min = 1024;
-/// Q4Z_NO_GROUP=1: matrices uploaded together still run one launch each (A/B).
+/// ZINC_NO_GROUP=1: matrices uploaded together still run one launch each (A/B).
 var group_off = false;
-/// Q4Z_NO_GEMM=1: the old batched int8 kernel (float activations) for prefill (A/B).
+/// ZINC_NO_GEMM=1: the old batched int8 kernel (float activations) for prefill (A/B).
 var gemm_off = false;
 
 /// Weights copied to VRAM, and one-token matvecs over them.
@@ -97,8 +97,8 @@ pub const Gpu = struct {
 
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
         prof.init();
-        group_off = std.c.getenv("Q4Z_NO_GROUP") != null;
-        gemm_off = std.c.getenv("Q4Z_NO_GEMM") != null;
+        group_off = std.c.getenv("ZINC_NO_GROUP") != null;
+        gemm_off = std.c.getenv("ZINC_NO_GEMM") != null;
         if (!B.init(ordinal)) {
             diag.set("no CUDA device {d} (no NVIDIA driver, or no such GPU)", .{ordinal});
             return error.NoGpu;
@@ -309,7 +309,7 @@ pub const Gpu = struct {
         };
         self.run(w, m, n, x, y) catch |e| {
             self.failed = true;
-            std.debug.print("q4z: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
+            std.debug.print("zinc: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
             return false;
         };
         return true;
@@ -383,7 +383,7 @@ pub const Gpu = struct {
         for (ms, 0..) |m, i| ws[i] = self.findHit(m) orelse return false;
         self.runMany(ws[0..ms.len], ms, n, x, ys) catch |e| {
             self.failed = true;
-            std.debug.print("q4z: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
+            std.debug.print("zinc: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
             return false;
         };
         return true;
@@ -590,7 +590,7 @@ pub const Gpu = struct {
         var cols: u32 = @intCast(m.cols);
         var nn: u32 = @intCast(n);
         var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &nn };
-        // enough 64-row x 32-token blocks to fill the GPU (q4z bench gpu: 256x8192 at 256
+        // enough 64-row x 32-token blocks to fill the GPU (zinc bench gpu: 256x8192 at 256
         // tokens 1090 -> 152 us; 4x8192 is slower on the GEMM at any count)
         const blocks = (m.rows + 63) / 64 * ((n + 31) / 32);
         if (w.q8 and self.act8 and m.cols % 64 == 0 and m.rows >= 256 and blocks >= 16 and !gemm_off) {

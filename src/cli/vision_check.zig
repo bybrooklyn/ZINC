@@ -1,8 +1,8 @@
-//! `q4z vision-check --model DIR --ref DIR [--grid GHxGW]`: the vision tower on the frame from
+//! `zinc vision-check --model DIR --ref DIR [--grid GHxGW]`: the vision tower on the frame from
 //! tools/golden/vision_ref.py, compared with transformers' output.
 const std = @import("std");
-const qwen4 = @import("../qwen4/model.zig");
-const vision = qwen4.vision;
+const engine = @import("../engine/model.zig");
+const vision = engine.vision;
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var model_dir: ?[]const u8 = null;
@@ -25,10 +25,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const cfg_raw = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/config.json", .{md}), arena, .limited(1 << 20));
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, cfg_raw, .{});
     const vc = vision.VConfig.parse(root) orelse {
-        try out.writeAll("q4z vision-check: the model has no vision_config\n");
+        try out.writeAll("zinc vision-check: the model has no vision_config\n");
         return 1;
     };
-    var ckpt = try qwen4.Checkpoint.openDir(io, gpa, md);
+    var ckpt = try engine.Checkpoint.openDir(io, gpa, md);
     defer ckpt.deinit();
     const v = try vision.Vision.init(arena, &ckpt, vc);
 
@@ -36,15 +36,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const want = try readF32(io, arena, try std.fmt.allocPrint(arena, "{s}/out.bin", .{rd}));
     const n = gh * gw;
     if (frame.len != n * vc.patchDim() or want.len != n / 4 * vc.out) {
-        try out.print("q4z vision-check: ref sizes do not match a {d}x{d} grid\n", .{ gh, gw });
+        try out.print("zinc vision-check: ref sizes do not match a {d}x{d} grid\n", .{ gh, gw });
         return 1;
     }
     const got = try arena.alloc(f32, want.len);
-    const pool = try qwen4.Pool.create(gpa, io, @max(1, (std.Thread.getCpuCount() catch 2) / 2));
+    const pool = try engine.Pool.create(gpa, io, @max(1, (std.Thread.getCpuCount() catch 2) / 2));
     defer pool.destroy();
-    const t0 = qwen4.Gpu.now();
+    const t0 = engine.Gpu.now();
     try v.encode(arena, pool, frame, gh, gw, got);
-    const ms = @as(f64, @floatFromInt(qwen4.Gpu.now() - t0)) / 1e6;
+    const ms = @as(f64, @floatFromInt(engine.Gpu.now() - t0)) / 1e6;
     var worst: f32 = 0;
     var norm: f32 = 0;
     var dot: f64 = 0;
@@ -71,7 +71,7 @@ fn readF32(io: std.Io, a: std.mem.Allocator, path: []const u8) ![]f32 {
 }
 
 fn usage(out: *std.Io.Writer) !u8 {
-    try out.writeAll("usage: q4z vision-check --model DIR --ref DIR [--grid GHxGW]\n");
+    try out.writeAll("usage: zinc vision-check --model DIR --ref DIR [--grid GHxGW]\n");
     try out.flush();
     return 1;
 }

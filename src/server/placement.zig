@@ -1,8 +1,8 @@
 //! The expert projections used by the server, grouped by layer and expert.
 const std = @import("std");
-const qwen4 = @import("../qwen4/model.zig");
-const Mat = @import("../qwen4/mat.zig").Mat;
-const QMat = qwen4.qmat.QMat;
+const engine = @import("../engine/model.zig");
+const Mat = @import("../engine/mat.zig").Mat;
+const QMat = engine.qmat.QMat;
 
 const Location = enum { cpu, gpu_vram };
 
@@ -15,7 +15,7 @@ const Tensor = struct {
     bytes: usize,
     placement: Location = .cpu,
 
-    fn dense(proj: []const u8, mat: Mat, gpu: ?*const qwen4.Gpu) Tensor {
+    fn dense(proj: []const u8, mat: Mat, gpu: ?*const engine.Gpu) Tensor {
         const resident_q8 = if (gpu) |g| g.residentQ8(mat) else null;
         const enc: Mat.Enc = if (resident_q8 == true) .q8r64 else mat.enc;
         return .{
@@ -28,7 +28,7 @@ const Tensor = struct {
             },
             .rows = mat.rows,
             .cols = mat.cols,
-            .bytes = if (resident_q8 == true) mat.rows * qwen4.Gpu.q8RowBytes(mat.cols) else mat.data.len,
+            .bytes = if (resident_q8 == true) mat.rows * engine.Gpu.q8RowBytes(mat.cols) else mat.data.len,
             .placement = if (resident_q8 != null) .gpu_vram else .cpu,
         };
     }
@@ -66,7 +66,7 @@ fn writeExpert(json: *std.json.Stringify, layer: usize, expert: ?usize, tensors:
     });
 }
 
-pub fn format(alloc: std.mem.Allocator, model: *const qwen4.Model, gpu: ?*const qwen4.Gpu, file_bytes: u64, bf16_experts: bool, bf16_down: bool) ![]u8 {
+pub fn format(alloc: std.mem.Allocator, model: *const engine.Model, gpu: ?*const engine.Gpu, file_bytes: u64, bf16_experts: bool, bf16_down: bool) ![]u8 {
     var out = std.Io.Writer.Allocating.init(alloc);
     defer out.deinit();
     var json: std.json.Stringify = .{ .writer = &out.writer };
@@ -75,7 +75,7 @@ pub fn format(alloc: std.mem.Allocator, model: *const qwen4.Model, gpu: ?*const 
     try json.write(file_bytes);
     try json.objectField("experts");
     try json.beginArray();
-    const layout = qwen4.bpx.Layout.forModel(model);
+    const layout = engine.bpx.Layout.forModel(model);
     const H = model.cfg.hidden_size;
     const I = model.cfg.moe_inter;
     for (model.layers, 0..) |*layer, li| {
@@ -110,23 +110,23 @@ pub fn format(alloc: std.mem.Allocator, model: *const qwen4.Model, gpu: ?*const 
 
 test "placement reports partial GPU offload and the active qmat down fallback" {
     const alloc = std.testing.allocator;
-    var ckpt = qwen4.Checkpoint.init(alloc);
+    var ckpt = engine.Checkpoint.init(alloc);
     defer ckpt.deinit();
-    try ckpt.addSafetensors(qwen4.testdata.model);
-    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
     defer model.deinit();
 
-    const fmt: qwen4.qmat.Format = .{ .bits = 2, .levels = 3 };
-    const layout = qwen4.xfile.Layout.forModel(&model, fmt, fmt);
+    const fmt: engine.qmat.Format = .{ .bits = 2, .levels = 3 };
+    const layout = engine.xfile.Layout.forModel(&model, fmt, fmt);
     const file = try alloc.alloc(u8, layout.fileBytes());
     defer alloc.free(file);
     @memset(file, 0);
-    const header = layout.header(qwen4.xfile.fingerprint(&model));
-    @memcpy(file[0..@sizeOf(qwen4.xfile.Header)], std.mem.asBytes(&header));
-    _ = try qwen4.xfile.attach(&model, file);
+    const header = layout.header(engine.xfile.fingerprint(&model));
+    @memcpy(file[0..@sizeOf(engine.xfile.Header)], std.mem.asBytes(&header));
+    _ = try engine.xfile.attach(&model, file);
 
     // Supply one uploaded projection without a GPU driver.
-    var gpu: qwen4.Gpu = undefined;
+    var gpu: engine.Gpu = undefined;
     gpu.regions = .empty;
     defer gpu.regions.deinit(alloc);
     const gate = model.layers[0].moe.sh_gate;

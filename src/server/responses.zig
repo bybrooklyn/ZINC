@@ -263,7 +263,7 @@ test "a reply with thinking, text and a tool call becomes three output items" {
     const items = v.value.object.get("output").?.array.items;
     try std.testing.expectEqual(@as(usize, 3), items.len);
     try std.testing.expectEqualStrings("reasoning", items[0].object.get("type").?.string);
-    try std.testing.expectEqualStrings("q4z:let me check", items[0].object.get("encrypted_content").?.string);
+    try std.testing.expectEqualStrings("zinc:let me check", items[0].object.get("encrypted_content").?.string);
     try std.testing.expectEqualStrings("Looking now.", items[1].object.get("content").?.array.items[0].object.get("text").?.string);
     try std.testing.expectEqualStrings("exec_command", items[2].object.get("name").?.string);
     try std.testing.expectEqualStrings("{\"cmd\": \"ls\"}", items[2].object.get("arguments").?.string);

@@ -8,18 +8,18 @@ static inline void q4_set_code(uint8_t *nibbles, size_t n_groups, size_t r, size
     size_t rt = r / 8, rr = r % 8;
     size_t g = c / 128, gc = c % 128;
     size_t step = gc >> 3, sub = gc & 7;
-    uint8_t *p = nibbles + (rt * n_groups + g) * QWEN4_Q4_TILE_BYTES + step * 32 + rr * 4 + (sub >> 1);
+    uint8_t *p = nibbles + (rt * n_groups + g) * ZINC_Q4_TILE_BYTES + step * 32 + rr * 4 + (sub >> 1);
     code &= 0x0Fu;
     if ((sub & 1) == 0) *p = (uint8_t)((*p & 0xF0u) | code);
     else                *p = (uint8_t)((*p & 0x0Fu) | (code << 4));
 }
 
-void qwen4_q4_quantize_matrix(const float *w, size_t rows, size_t cols, bool asym,
+void zinc_q4_quantize_matrix(const float *w, size_t rows, size_t cols, bool asym,
                               uint8_t *out_nibbles, uint16_t *out_scales, uint16_t *out_zeros) {
-    const size_t ng = qwen4_q4_num_groups(cols);
-    memset(out_nibbles, 0, qwen4_q4_data_bytes(rows, cols));
-    memset(out_scales, 0, qwen4_q4_scales_count(rows, cols) * sizeof(uint16_t));
-    if (asym && out_zeros) memset(out_zeros, 0, qwen4_q4_scales_count(rows, cols) * sizeof(uint16_t));
+    const size_t ng = zinc_q4_num_groups(cols);
+    memset(out_nibbles, 0, zinc_q4_data_bytes(rows, cols));
+    memset(out_scales, 0, zinc_q4_scales_count(rows, cols) * sizeof(uint16_t));
+    if (asym && out_zeros) memset(out_zeros, 0, zinc_q4_scales_count(rows, cols) * sizeof(uint16_t));
 
     for (size_t r = 0; r < rows; r++) {
         const float *wrow = w + r * cols;

@@ -1,9 +1,9 @@
-//! Install stamp (docs/23 stage 2): `q4z zir verify` writes it after a full verify; loading
+//! Install stamp (docs/23 stage 2): `zinc zir verify` writes it after a full verify; loading
 //! compares it with the manifest's SHA-256, the installed components and each of their
 //! shards' size and mtime instead of re-hashing every shard.
 const std = @import("std");
 const mf = @import("manifest.zig");
-const diag = @import("../qwen4/diag.zig");
+const diag = @import("../engine/diag.zig");
 
 pub const file_name = "verified.stamp";
 const version = "zir-stamp 2";
@@ -106,7 +106,7 @@ pub fn check(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, manifest_raw: 
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&pb, "{s}/" ++ file_name, .{dir});
     const have = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(32 << 20)) catch {
-        diag.set("package '{s}' is not verified; run `q4z zir verify {s}`", .{ dir, dir });
+        diag.set("package '{s}' is not verified; run `zinc zir verify {s}`", .{ dir, dir });
         return error.NotVerified;
     };
     defer gpa.free(have);
@@ -121,6 +121,6 @@ pub fn check(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, manifest_raw: 
 }
 
 fn stale(dir: []const u8) error{StaleStamp} {
-    diag.set("package '{s}' changed since it was verified; run `q4z zir verify {s}`", .{ dir, dir });
+    diag.set("package '{s}' changed since it was verified; run `zinc zir verify {s}`", .{ dir, dir });
     return error.StaleStamp;
 }

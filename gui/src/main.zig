@@ -29,7 +29,18 @@ const Turn = struct {
 
 pub fn main(init: std.process.Init) !void {
     const home = init.environ_map.get("HOME");
-    const config_dir = if (home) |path| try std.fs.path.join(init.arena.allocator(), &.{ path, ".config", "q4z-gui" }) else null;
+    const arena = init.arena.allocator();
+    const config_dir = if (home) |path| dir: {
+        const current = try std.fs.path.join(arena, &.{ path, ".config", "zinc-gui" });
+        std.Io.Dir.cwd().access(init.io, current, .{}) catch |err| {
+            if (err == error.FileNotFound) {
+                const legacy = try std.fs.path.join(arena, &.{ path, ".config", "q4z-gui" });
+                std.Io.Dir.cwd().access(init.io, legacy, .{}) catch break :dir current;
+                break :dir legacy;
+            }
+        };
+        break :dir current;
+    } else null;
     const app = try init.gpa.create(App);
     defer init.gpa.destroy(app);
     app.* = .{ .io = init.io };
@@ -57,9 +68,9 @@ pub fn main(init: std.process.Init) !void {
         .size = .{ .w = 960, .h = 720 },
         .min_size = .{ .w = 540, .h = 480 },
         .vsync = false,
-        .title = "q4z GUI",
-        .app = "q4z-gui",
-        .org = "q4z",
+        .title = "ZInC GUI",
+        .app = "zinc-gui",
+        .org = "zinc",
         .persist_window_geometry = false,
     });
     defer backend.deinit();
@@ -280,7 +291,7 @@ const App = struct {
                 .color_fill = .{ .color = rail() },
                 .color_fill_hover = .{ .color = dvui.themeGet().border },
             })) self.sidebar_open = !wide;
-            if (wide) dvui.label(@src(), "q4z", .{}, .{ .font = dvui.themeGet().font_heading.withSize(16), .margin = .{ .x = 8 }, .padding = .{}, .gravity_y = 0.5 });
+            if (wide) dvui.label(@src(), "ZInC", .{}, .{ .font = dvui.themeGet().font_heading.withSize(16), .margin = .{ .x = 8 }, .padding = .{}, .gravity_y = 0.5 });
         }
 
         for (std.enums.values(Page), 0..) |page, index| {
@@ -524,7 +535,7 @@ const App = struct {
         if (dvui.checkbox(@src(), &dark, "Dark mode", .{ .margin = .{ .h = 24 } })) self.toggleTheme();
 
         heading(@src(), "Server");
-        input(@src(), "q4z binary", &self.settings.binary, null, false);
+        input(@src(), "zinc binary", &self.settings.binary, null, false);
         input(@src(), "Model directory", &self.settings.model, "Required", false);
         input(@src(), "Port", &self.settings.port, null, true);
         _ = dvui.spacer(@src(), .{ .min_size_content = .{ .h = 16 } });

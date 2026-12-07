@@ -86,7 +86,7 @@ test "GPTQ bitplane tiles: H = I gives quantExpert's bytes; codes, scales and ke
                 try testing.expectEqualSlices(u8, codes[r * d ..][0..d], &got);
             }
             bpx.gemvDown(&qm, &aq, &sum, s, &y);
-            q4.qwen4_gemv_q4_oracle(&qm, &aq, &sum, s, &yo);
+            q4.zinc_gemv_q4_oracle(&qm, &aq, &sum, s, &yo);
         }
         for (0..rows) |r| {
             for (0..ng) |g| {
@@ -243,7 +243,7 @@ test "quantW below min_tokens falls back to diag-weighted rounding" {
     try testing.expect(!std.mem.eql(u8, &c2, &c1));
 }
 
-test "Q4Z_BF16_DOWN keeps down BF16 under a qmat experts file" {
+test "ZINC_BF16_DOWN keeps down BF16 under a qmat experts file" {
     const gpa = testing.allocator;
     var ckpt = mz.Checkpoint.init(gpa);
     defer ckpt.deinit();

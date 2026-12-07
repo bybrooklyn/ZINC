@@ -176,8 +176,8 @@ pub const Session = struct {
 
         // decode on the GPU-resident trunk: its GDN state goes over now and comes back after.
         // Speculation verifies there too (verify_dev.zig), unless traced, calibrating or
-        // Q4Z_HOST_VERIFY=1 (the host batch, for A/B).
-        const host_verify = self.st.trace != null or self.st.calib != null or std.c.getenv("Q4Z_HOST_VERIFY") != null;
+        // ZINC_HOST_VERIFY=1 (the host batch, for A/B).
+        const host_verify = self.st.trace != null or self.st.calib != null or std.c.getenv("ZINC_HOST_VERIFY") != null;
         const dev = if (self.speculative == null or !host_verify) saved_dev else null;
         self.st.dev = dev;
         if (dev) |d| try d.push(&self.st);

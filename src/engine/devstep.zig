@@ -2,7 +2,7 @@
 //! (state included) and the shared expert never leave VRAM within a token. Each layer meets
 //! the CPU once for its routed experts (x and the router logits down, the routed sum up);
 //! attention and the PLE layer still run on the CPU around their own copies (attention on
-//! the GPU unless Q4Z_GPU_ATTN=0, attn_dev.zig). About 52 waits a token instead of ~330 round
+//! the GPU unless ZINC_GPU_ATTN=0, attn_dev.zig). About 52 waits a token instead of ~330 round
 //! trips. GDN state moves to the GPU after prefill (push) and back after decode (pull), so
 //! prefill, snapshots and the disk cache are unchanged.
 const std = @import("std");
@@ -15,16 +15,16 @@ const Mat = @import("mat.zig").Mat;
 const moe = @import("moe.zig");
 const xcache = @import("xcache.zig");
 
-/// Q4Z_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
+/// ZINC_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
 var old_head = false;
-/// Q4Z_SERIAL_SHARED=1: the shared expert after the routed ones instead of beside them (A/B).
+/// ZINC_SERIAL_SHARED=1: the shared expert after the routed ones instead of beside them (A/B).
 var serial_shared = false;
-/// Q4Z_GDN_SEQ=1: prefill GDN token by token (k_gdn_head_n128), not chunkwise (A/B).
+/// ZINC_GDN_SEQ=1: prefill GDN token by token (k_gdn_head_n128), not chunkwise (A/B).
 pub var gdn_seq = false;
-/// Q4Z_NO_FUSE=1: decode's conv, head and int8 copy, and each streams update and the next
+/// ZINC_NO_FUSE=1: decode's conv, head and int8 copy, and each streams update and the next
 /// norm, as separate launches (A/B).
 pub var no_fuse = false;
-/// Decode's attention core on the GPU too (attn_dev.zig); Q4Z_GPU_ATTN=0 keeps it on the CPU.
+/// Decode's attention core on the GPU too (attn_dev.zig); ZINC_GPU_ATTN=0 keeps it on the CPU.
 pub var gpu_attn = false;
 const attn = @import("attn.zig");
 const attn_dev = @import("attn_dev.zig");
@@ -185,18 +185,18 @@ pub const Dev = struct {
         // page-locked, so the copies each token are direct, not staged through the driver
         d.host_xl = try hostBuf(gpa, &d.pinned[0], @max(H + c.num_experts, 2 * q_dim + 2 * kv_dim + idn));
         d.host_y = try hostBuf(gpa, &d.pinned[1], H);
-        // one graph per run of launches between copies (Q4Z_NO_GRAPHS=1: plain launches)
-        old_head = std.c.getenv("Q4Z_OLD_GDN_HEAD") != null;
-        serial_shared = std.c.getenv("Q4Z_SERIAL_SHARED") != null;
-        gdn_seq = std.c.getenv("Q4Z_GDN_SEQ") != null;
-        // on by default (Q4Z_GPU_ATTN=0: the CPU core); tests set gpu_attn themselves
-        if (std.c.getenv("Q4Z_GPU_ATTN")) |v| {
+        // one graph per run of launches between copies (ZINC_NO_GRAPHS=1: plain launches)
+        old_head = std.c.getenv("ZINC_OLD_GDN_HEAD") != null;
+        serial_shared = std.c.getenv("ZINC_SERIAL_SHARED") != null;
+        gdn_seq = std.c.getenv("ZINC_GDN_SEQ") != null;
+        // on by default (ZINC_GPU_ATTN=0: the CPU core); tests set gpu_attn themselves
+        if (std.c.getenv("ZINC_GPU_ATTN")) |v| {
             gpu_attn = !std.mem.eql(u8, std.mem.span(v), "0");
         } else if (!@import("builtin").is_test) gpu_attn = true;
-        gpu.graphs_on = hal.Backend.graphsAvailable() and std.c.getenv("Q4Z_NO_GRAPHS") == null;
-        // int8 activations into the int8 matvecs (Q4Z_GPU_ACT8=0: float activations)
-        gpu.act8 = if (std.c.getenv("Q4Z_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-        no_fuse = std.c.getenv("Q4Z_NO_FUSE") != null;
+        gpu.graphs_on = hal.Backend.graphsAvailable() and std.c.getenv("ZINC_NO_GRAPHS") == null;
+        // int8 activations into the int8 matvecs (ZINC_GPU_ACT8=0: float activations)
+        gpu.act8 = if (std.c.getenv("ZINC_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        no_fuse = std.c.getenv("ZINC_NO_FUSE") != null;
         d.xc = try makeCache(gpa, gpu, model);
         d.k = try kernels(gpu);
         d.cnt = try A.up(d, &@as([64]f32, @splat(0))); // zero bits: zero counts (64 key heads at most)
@@ -780,11 +780,11 @@ fn hostBuf(gpa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
 }
 
 /// The VRAM expert cache for bitplane experts: what VRAM is left after the trunk, keeping
-/// 700 MB for the desktop and scratch (Q4Z_XCACHE_MB sets the size; 0 turns it off).
+/// 700 MB for the desktop and scratch (ZINC_XCACHE_MB sets the size; 0 turns it off).
 fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.XCache {
     if (model.layers.len == 0 or model.layers[0].moe.bp == null or !gpu.act8) return null;
     const c = &model.cfg;
-    const mb: u64 = if (std.c.getenv("Q4Z_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else blk: {
+    const mb: u64 = if (std.c.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else blk: {
         const free = gpu.freeVram();
         const keep: u64 = 700 << 20;
         break :blk if (free > keep) @min((free - keep) >> 20, 3072) else 0;
