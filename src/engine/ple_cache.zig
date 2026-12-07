@@ -1,6 +1,6 @@
 //! Resident cache of PLE n-gram rows, as stored (BF16 or a row codec's bytes), keyed by
 //! global row id. 8-way set associative, a spin lock and a clock hand a set. Memory is
-//! anonymous and committed as slots fill, so the budget is a ceiling.
+//! anonymous, committed a 4 KB page at a time as slots fill, up to the budget.
 const std = @import("std");
 
 const ways = 8;
@@ -63,7 +63,10 @@ pub const RowCache = struct {
     }
 
     fn anon(len: usize) ![]align(std.heap.page_size_min) u8 {
-        return std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        const m = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        // 4 KB pages: random sets would commit 2 MB pages at once (THP "always")
+        std.posix.madvise(m.ptr, m.len, std.posix.MADV.NOHUGEPAGE) catch {};
+        return m;
     }
 
     fn setOf(c: *const RowCache, r: usize) usize {

@@ -112,8 +112,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer model.deinit();
-    load.pleSetup(io, arena, &ckpt, &model, out) catch return @backingInt(config.ExitCode.usage);
     const xbytes = (load.useExperts(io, arena, &ckpt, &model, experts, out) catch return @backingInt(config.ExitCode.pack_invalid)) orelse &.{};
+    // after the experts: the row cache's size goes by the RAM they leave
+    load.pleSetup(io, arena, &ckpt, &model, out) catch return @backingInt(config.ExitCode.usage);
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
     model.preload(gpu);

@@ -90,27 +90,20 @@ pub fn main(init: std.process.Init) !void {
     const pre = toks[0..n_pre];
     const emb = try a.alloc(f32, 512 * c.ple_embed_dim);
     std.debug.print("prefill, {d} chunks of 512 (pages dropped first), ms a chunk:\n", .{n_pre / 512});
-    for ([_][]const u8{ "no cache", "cache", "cache + read-ahead" }, 0..) |name, mode| {
-        if (mode > 0) try ple.attachCache(io, c, p, 512 << 20);
+    const Mode = struct { name: []const u8, cache: bool, ahead: bool };
+    for ([_]Mode{
+        .{ .name = "no cache", .cache = false, .ahead = false },
+        .{ .name = "cache", .cache = true, .ahead = false },
+        .{ .name = "read-ahead (main)", .cache = false, .ahead = true },
+        .{ .name = "read-ahead + cache", .cache = true, .ahead = true },
+    }) |md| {
+        if (md.cache) try ple.attachCache(io, c, p, 512 << 20);
         defer ple.release(p);
-        drop(p);
-        @memset(ps.hist, 0);
-        var w: Warm = undefined;
-        const warming = mode == 2 and w.begin(&m, &st, pre, 512);
-        defer if (warming) w.stop();
-        var total: f64 = 0;
-        var done: usize = 0;
-        while (done < pre.len) : (done += 512) {
-            if (warming) {
-                w.advance(done);
-                try std.Io.sleep(io, .fromMilliseconds(@intCast(gap * 40)), .awake); // the layers
-            }
-            const t0 = now();
-            const ch = pre[done..@min(pre.len, done + 512)];
-            ple.gatherChunk(c, &st, p, ps, ch, emb[0 .. ch.len * c.ple_embed_dim]);
-            total += since(t0);
-        }
-        std.debug.print("  {s}: {d:.1}{s}\n", .{ name, total / @as(f64, @floatFromInt(n_pre / 512)), hitNote(p) });
+        const ms = try prefill(&m, &st, p, ps, pre, emb, if (md.ahead) gap * 40 else null);
+        std.debug.print("  {s}: {d:.1}{s}\n", .{ md.name, ms, hitNote(p) });
+        if (!md.cache or !md.ahead) continue;
+        const again = try prefill(&m, &st, p, ps, pre, emb, gap * 40);
+        std.debug.print("  the same again, pages dropped, cache kept: {d:.1}{s}\n", .{ again, hitNote(p) });
     }
 
     const dec = toks[n_pre..@min(toks.len, n_pre + n_dec)];
@@ -137,6 +130,30 @@ pub fn main(init: std.process.Init) !void {
 
     const path = ext orelse return;
     try extractBench(a, p, path, ext_rows);
+}
+
+/// Mean ms a chunk gathering `pre` 512 at a time, pages dropped first; with read-ahead
+/// threads given `layers_ms` before each chunk (the layers before PLE) if not null.
+fn prefill(m: *const engine.Model, st: *engine.State, p: *ple.Ple, ps: *ple.PleState, pre: []const u32, emb: []f32, layers_ms: ?u64) !f64 {
+    const c = &m.cfg;
+    drop(p);
+    @memset(ps.hist, 0);
+    var w: Warm = undefined;
+    const warming = layers_ms != null and w.begin(m, st, pre, 512);
+    defer if (warming) w.stop();
+    var total: f64 = 0;
+    var done: usize = 0;
+    while (done < pre.len) : (done += 512) {
+        if (warming) {
+            w.advance(done);
+            try std.Io.sleep(io, .fromMilliseconds(@intCast(layers_ms.?)), .awake);
+        }
+        const t0 = now();
+        const ch = pre[done..@min(pre.len, done + 512)];
+        ple.gatherChunk(c, st, p, ps, ch, emb[0 .. ch.len * c.ple_embed_dim]);
+        total += since(t0);
+    }
+    return total / @as(f64, @floatFromInt(pre.len / 512));
 }
 
 /// Random rows below `rows` from the checkpoint and from a partial extract, cold.
