@@ -55,7 +55,7 @@ listed separately; nothing below is claimed faster until measured.
 |---|---|
 | Image input (vision tower, preprocessing, M-RoPE, server) | built, unit-tested; waiting for the transformers check (`q4z vision-check`) and a real-model run |
 | MTP | head fetched by `q4z pull --mtp` (wizard offers it); drafting waits for `q4z mtp-accept` |
-| ZIR package (M3) | not started; to be published on the owner's Hugging Face account |
+| ZIR package (M3) | stage 1 done (docs/23): manifest + content-addressed shards, strict validation, `q4z zir build` (streaming) and `q4z zir verify`; tested on synthetic inputs, not yet built from the real model. Estimated size 54.3 GiB with BF16 PLE tables, 37.6 GiB with q8 PLE (`--ple-q8`, needs a quality check); a 4-bit PLE codec would give ~27 GiB. Stage 2 (loading from a package) is planned in docs/23. To be published on the owner's Hugging Face account. |
 
 ## Licensing
 
