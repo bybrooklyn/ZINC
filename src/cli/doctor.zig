@@ -145,14 +145,20 @@ fn gpu(r: *Report, pf: *const preflight.Result) !void {
     const drv = chk.cudaVersion(&vb, pf.cuda.driver_version);
     if (!pf.cuda.gpu_available) {
         try r.line(.warn, "GPU", "no CUDA GPU found (driver {s}): the whole model runs on the CPU, much slower", .{drv});
-        try r.fix("an NVIDIA GPU with compute 7.5+ and its driver (libcuda.so.1) speeds up decode and prefill", .{});
+        try r.fix("an NVIDIA GPU with compute 6.1+ (GTX 10-series or newer) and its driver (libcuda.so.1) speeds up decode and prefill", .{});
         return;
     }
     const cc = pf.cuda.cc_major * 10 + pf.cuda.cc_minor;
-    try r.line(if (cc < 75) .warn else .ok, "GPU", "{s} (sm_{d}), {d:.1} of {d:.1} GiB VRAM free, CUDA driver {s}{s}", .{
-        pf.gpuName(), cc, gib(pf.cuda.vram_free_bytes), gib(pf.cuda.vram_total_bytes), drv, if (cc < 75) " (compute 7.5+ needed)" else "",
+    const k = chk.gpuKernels(cc, pf.cuda.driver_version);
+    try r.line(if (k == .none) .warn else .ok, "GPU", "{s} (sm_{d}), {d:.1} of {d:.1} GiB VRAM free, CUDA driver {s}{s}", .{
+        pf.gpuName(), cc, gib(pf.cuda.vram_free_bytes), gib(pf.cuda.vram_total_bytes), drv,
+        switch (k) {
+            .none => " (compute 6.1+ and CUDA 10.1+ needed)",
+            .sm61 => if (cc >= 75) " (sm_61 kernels: the driver predates CUDA 13.5; vision without tensor cores)" else " (sm_61 kernels; vision without tensor cores)",
+            .sm75 => "",
+        },
     });
-    if (cc >= 75 and pf.cuda.vram_free_bytes < 3 * GiB) try r.line(.warn, "VRAM", "under 3 GiB free: the int8 trunk needs 2.25 GiB; close GPU apps", .{});
+    if (k != .none and pf.cuda.vram_free_bytes < 3 * GiB) try r.line(.warn, "VRAM", "under 3 GiB free: the int8 trunk needs 2.25 GiB; close GPU apps", .{});
 }
 
 fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: []const u8) !void {
