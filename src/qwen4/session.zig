@@ -490,6 +490,8 @@ test "speculative greedy matches plain output and next logits across drafter qua
     defer model.deinit();
 
     const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
     const continuation = try plain.generate(gpa, &prompt, 20, null, .{});
     defer gpa.free(continuation);
     try testing.expect(continuation.len >= 9);
@@ -735,8 +737,6 @@ test "images: the same image reuses the state, a different one with the same tok
     defer gpa.free(want);
     try testing.expectEqualSlices(u32, want, b);
     // and the image matters at all: without it the logits differ
-    var plain = try Session.init(gpa, &model, null);
-    defer plain.deinit();
     var st_img = try model_zig.State.init(gpa, &model);
     defer st_img.deinit();
     var st_txt = try model_zig.State.init(gpa, &model);
