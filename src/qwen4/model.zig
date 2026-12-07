@@ -24,6 +24,7 @@ pub const Error = config.Error;
 pub const LayerKind = config.LayerKind;
 pub const Checkpoint = checkpoint.Checkpoint;
 pub const State = state.State;
+pub const Mtp = @import("mtp.zig").Mtp;
 pub const Trace = state.Trace;
 pub const Pool = @import("pool.zig").Pool;
 pub const spec = @import("spec.zig");
@@ -73,9 +74,22 @@ pub const Model = struct {
         const a = arena.allocator();
         const c = try Config.parse(a, config_json);
 
+        return initWeights(&arena, ckpt, c, "model.language_model.", null);
+    }
+
+    pub fn initMtp(gpa: std.mem.Allocator, ckpt: *const Checkpoint, base: *const Model) !Model {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        var c = base.cfg;
+        c.layer_kinds = &.{.indexed_attention};
+        c.ple_layer_ids = &.{};
+        return initWeights(&arena, ckpt, c, "mtp.", base);
+    }
+
+    fn initWeights(arena: *std.heap.ArenaAllocator, ckpt: *const Checkpoint, c: Config, prefix: []const u8, base: ?*const Model) !Model {
+        const a = arena.allocator();
         const H = c.hidden_size;
         const H4 = H * c.hc_count;
-        const lm = "model.language_model.";
         var nb: [192]u8 = undefined;
 
         const L = struct {
@@ -108,12 +122,12 @@ pub const Model = struct {
                 };
             }
         };
-        var ld: L = .{ .ckpt = ckpt, .a = a, .buf = &nb, .prefix = lm };
+        var ld: L = .{ .ckpt = ckpt, .a = a, .buf = &nb, .prefix = prefix };
 
-        const embed = try ld.mat("embed_tokens.weight", &.{ c.vocab_size, H });
-        embed.randomAccess();
+        const embed = if (base) |m| m.embed else try ld.mat("embed_tokens.weight", &.{ c.vocab_size, H });
+        if (base == null) embed.randomAccess();
         const mixer = try ld.hyper("hyper_connection_mixer.", &c, false);
-        const lm_head = try ckpt.mat("lm_head.weight", &.{ c.vocab_size, H });
+        const lm_head = if (base) |m| m.lm_head else try ckpt.mat("lm_head.weight", &.{ c.vocab_size, H });
 
         const key_dim = c.num_k_heads * c.k_head_dim;
         const value_dim = c.num_v_heads * c.v_head_dim;
@@ -124,7 +138,7 @@ pub const Model = struct {
         const layers = try a.alloc(Layer, c.numLayers());
         var pbuf: [64]u8 = undefined;
         for (layers, 0..) |*layer, li| {
-            ld.prefix = try std.fmt.bufPrint(&pbuf, "{s}layers.{d}.", .{ lm, li });
+            ld.prefix = try std.fmt.bufPrint(&pbuf, "{s}layers.{d}.", .{ prefix, li });
             layer.* = .{
                 .kind = c.layer_kinds[li],
                 .attn_hc = try ld.hyper("attn_hyper_connection.", &c, true),
@@ -228,7 +242,7 @@ pub const Model = struct {
         }
 
         return .{
-            .arena = arena,
+            .arena = arena.*,
             .cfg = c,
             .embed = embed,
             .lm_head = lm_head,
@@ -275,6 +289,13 @@ pub const Model = struct {
 
         self.embed.row(token, st.x[0..H]);
         for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
+        return self.stepFromStreams(st, token, want_logits, output);
+    }
+
+    /// Run the decoder and output mixer with input HC streams already in st.streams.
+    pub fn stepFromStreams(self: *const Model, st: *State, token: u32, want_logits: bool, output: ?RestrictedOutput) !?[]const f32 {
+        const c = &self.cfg;
+        const H = c.hidden_size;
         st.rope(st.pos, st.cos, st.sin);
 
         // the n-gram rows depend only on the tokens: start reading them before layer 0
@@ -377,4 +398,5 @@ test {
     _ = @import("math.zig");
     _ = @import("pool.zig");
     _ = @import("session.zig");
+    _ = Mtp;
 }
