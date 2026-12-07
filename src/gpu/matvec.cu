@@ -2225,3 +2225,17 @@ extern "C" __global__ void __launch_bounds__(256) k_pf_attend(const float *q, co
     for (unsigned e = 0; e < 8; e++)
         if (e < E) out[qo + e] = acc[e] / l * (1.f / (1.f + expf(-gate[qo + e])));
 }
+
+// n floats from VRAM to mapped host memory, then *flag = 1 (the host spins on it). One block.
+extern "C" __global__ void k_handoff(const float *src, float *dst, unsigned n, volatile unsigned *flag) {
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *flag = 1;
+}
+
+// n floats from mapped host memory to VRAM (an upload with no copy call).
+extern "C" __global__ void k_fetch(const float *src, float *dst, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}

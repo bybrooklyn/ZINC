@@ -17,6 +17,7 @@ var gemm_off = false;
 
 /// Weights copied to VRAM, and one-token matvecs over them.
 const prof = @import("gpu_prof.zig");
+const handoff = @import("handoff.zig");
 
 /// Byte sizes of a PTX entry's parameters (what the driver copies for a launch).
 const Params = struct { n: u8 = 0, size: [Gpu.max_params]u8 = @splat(0) };
@@ -92,6 +93,7 @@ pub const Gpu = struct {
     cache: ?*tcache.Cache = null, // the converted trunk on disk, during gpu_opt.setup
     waiting: bool = false, // segEnd called by get (profiles tell such segments apart)
     k_spin: hal.Func = null,
+    hand: handoff.Handoff = .{}, // gets and puts by kernel (handoff.zig)
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
@@ -106,6 +108,7 @@ pub const Gpu = struct {
 
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
         prof.init();
+        handoff.Handoff.init();
         group_off = std.c.getenv("ZINC_NO_GROUP") != null;
         gemm_off = std.c.getenv("ZINC_NO_GEMM") != null;
         if (!B.init(ordinal)) {
@@ -154,6 +157,7 @@ pub const Gpu = struct {
 
     pub fn deinit(self: *Gpu) void {
         prof.report();
+        self.hand.deinit();
         B.free(self.bq); // (0 is a no-op)
         B.free(self.bs);
         if (prof.on) for (self.xslots[0..self.n_xslots]) |x| std.debug.print("xslot cols {d}\n", .{x.cols});
@@ -489,6 +493,7 @@ pub const Gpu = struct {
 
     /// Host -> VRAM, ordered on the stream.
     pub fn put(self: *Gpu, d: hal.DevPtr, data: []const f32) !void {
+        if (try self.hand.put(self, d, data)) return;
         try self.segEnd();
         try B.upload(d, std.mem.sliceAsBytes(data), self.stream);
     }
@@ -571,9 +576,17 @@ pub const Gpu = struct {
     pub fn get(self: *Gpu, data: []f32, d: hal.DevPtr) !void {
         self.waiting = true;
         defer self.waiting = false;
-        try self.segEnd();
         const t0 = now();
         defer self.busy_ns += now() - t0;
+        if (try self.hand.get(self, data, d)) {
+            self.trips += 1;
+            if (prof.on or prof.segs) {
+                try B.syncStream(self.stream); // the events after the flag
+                prof.collect();
+            }
+            return;
+        }
+        try self.segEnd();
         // wait (polled, with its deadline) first: a copy into pageable memory would block
         // in the driver until the queued work is done, with no limit
         try B.syncStream(self.stream);

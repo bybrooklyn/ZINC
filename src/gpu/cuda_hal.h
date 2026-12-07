@@ -40,6 +40,7 @@ bool        zinc_cuda_buf_copy(ZincDevPtr dst, ZincDevPtr src, size_t bytes, Zin
 ZincStream zinc_cuda_stream_create(void);
 void        zinc_cuda_stream_destroy(ZincStream s);
 bool        zinc_cuda_stream_sync(ZincStream s);
+bool        zinc_cuda_wait_flag(const volatile uint32_t *f, ZincStream s);
 
 ZincEvent  zinc_cuda_event_create(void);
 ZincEvent  zinc_cuda_event_create_timed(void);

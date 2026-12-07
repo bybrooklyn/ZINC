@@ -203,6 +203,7 @@ pub const Dev = struct {
         // page-locked, so the copies each token are direct, not staged through the driver
         d.host_xl = try hostBuf(gpa, &d.pinned[0], @max(H + c.num_experts, 2 * q_dim + 2 * kv_dim + idn));
         d.host_y = try hostBuf(gpa, &d.pinned[1], H);
+        for (d.pinned) |r| gpu.hand.map(r);
         // one graph per run of launches between copies (ZINC_NO_GRAPHS=1: plain launches)
         old_head = std.c.getenv("ZINC_OLD_GDN_HEAD") != null;
         serial_shared = std.c.getenv("ZINC_SERIAL_SHARED") != null;
@@ -260,6 +261,7 @@ pub const Dev = struct {
         d.gpa.free(d.mlp_norm);
         d.gpa.free(d.gdn);
         for ([_][]f32{ d.host_xl, d.host_y }, &d.pinned) |b, *r| {
+            d.gpu.hand.unmap(r.*);
             if (r.host_ptr != null) hal.Backend.freeHostRing(r) else d.gpa.free(b);
         }
         d.gpa.destroy(d);

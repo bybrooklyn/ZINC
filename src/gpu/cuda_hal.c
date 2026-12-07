@@ -285,6 +285,34 @@ bool zinc_cuda_stream_sync(ZincStream s) {
     return G.cuStreamSynchronize && G.cuStreamSynchronize(s) == 0;
 }
 
+/* Wait for a kernel to set *f (mapped host memory): spin ~2 ms, then nap; the stream is
+   queried every 20 us for errors, and done-without-the-flag fails the call. */
+bool zinc_cuda_wait_flag(const volatile uint32_t *f, ZincStream s) {
+    bind();
+    if (!G.ready || !G.cuStreamQuery) return false;
+    double t0 = mono_s(), tq = -1;
+    for (;;) {
+        for (int i = 0; i < 64; i++) {
+            if (*f) return true;
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
+        double t = mono_s() - t0;
+        if (t > 2e-3) {
+            struct timespec nap = {0, 20000};
+            nanosleep(&nap, nullptr);
+        } else if (t - tq < 20e-6) continue;
+        tq = t;
+        CUresult r = G.cuStreamQuery(s);
+        if (r == 0) { /* done: the flag's write is visible by now */
+            for (int i = 0; i < 1000 && !*f; i++) {}
+            return *f != 0;
+        }
+        if (r != 600 || t > wait_limit_s()) return false;
+    }
+}
+
 ZincEvent zinc_cuda_event_create(void) {
     bind();
     void *e = nullptr;

@@ -497,6 +497,7 @@ test {
     _ = @import("xfile_test.zig");
     _ = @import("xcache_test.zig");
     _ = @import("determinism_test.zig");
+    _ = @import("handoff_test.zig");
     _ = @import("defer.zig");
     _ = @import("defer_run.zig");
     _ = @import("defer_test.zig");

@@ -48,6 +48,7 @@ extern "c" fn zinc_cuda_graph_launch(exec: *anyopaque, s: Stream) bool;
 extern "c" fn zinc_cuda_graph_destroy(exec: ?*anyopaque) void;
 extern "c" fn zinc_cuda_stream_destroy(s: Stream) void;
 extern "c" fn zinc_cuda_stream_sync(s: Stream) bool;
+extern "c" fn zinc_cuda_wait_flag(f: *const volatile u32, s: Stream) bool;
 extern "c" fn zinc_cuda_event_create() Event;
 extern "c" fn zinc_cuda_event_create_timed() Event;
 extern "c" fn zinc_cuda_event_elapsed(a: Event, b: Event, ms: *f32) bool;
@@ -111,6 +112,10 @@ pub const Backend = struct {
     }
     pub fn syncStream(s: Stream) !void {
         if (!zinc_cuda_stream_sync(s)) return error.GpuSyncFailed;
+    }
+    /// Wait for a kernel on s to set f (mapped host memory).
+    pub fn waitFlag(f: *const volatile u32, s: Stream) !void {
+        if (!zinc_cuda_wait_flag(f, s)) return error.GpuSyncFailed;
     }
     pub fn createEvent() Event {
         return zinc_cuda_event_create();
