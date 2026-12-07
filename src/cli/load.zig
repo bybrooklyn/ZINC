@@ -72,7 +72,7 @@ pub fn pleSetup(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, 
     try pleCache(io, m, out);
 }
 
-/// ZINC_PLE_CODEC=q8|q4 (q8g128|q4g32): BF16 PLE rows go through that row codec as read,
+/// ZINC_PLE_CODEC=q8|q8g128|q4 (q8 is q8g32): BF16 PLE rows go through that codec as read,
 /// the values a package with those tables gives (so zn kld can compare without one).
 fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
     const v = std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse return);
@@ -91,14 +91,12 @@ fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
     };
 }
 
-/// The extracts to look for, best first: ZINC_PLE_CODEC's codec (bf16: BF16 only), else
-/// q8 (q8g32), then BF16.
+/// The extracts to look for, best first: ZINC_PLE_CODEC's codec (else q8g32), then BF16
+/// (re-encoded as read when a codec was asked for). ZINC_PLE_CODEC=bf16: BF16 only.
 fn extractCodecs(buf: *[2]?rowq.Codec) []const ?rowq.Codec {
     const v = std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse "");
-    buf.* = .{ .q8g32, null };
-    if (v.len == 0) return buf;
-    buf[0] = rowq.Codec.parse(v);
-    return buf[0..1];
+    buf.* = .{ if (v.len == 0) .q8g32 else rowq.Codec.parse(v), null };
+    return if (buf[0] == null) buf[1..] else buf;
 }
 
 /// Where `zn ple-extract` writes: ~/.zinc/cache/ple.
