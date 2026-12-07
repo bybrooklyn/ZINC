@@ -25,6 +25,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_NO_GEMM` | Prefill uses the old batched int8 kernel (float activations), not the tiled int8 GEMM. |
 | `ZINC_NO_GROUP` | Matrices uploaded together still run one launch each. |
 | `ZINC_GDN_SEQ`, `ZINC_IDX_SEQ` | `1`: the sequential GDN prefill kernel; prefill attention token by token, not the tiled chunk indexer. |
+| `ZINC_PLE_CODEC` | `q8` or `q4`: BF16 PLE rows are encoded with q8g128 / q4g32 and decoded again as read, the same values as a ZIR package with those tables (to compare in `kld` without building one). `kld --save` refuses it. |
 | `ZINC_API_KEY` | `serve`: the API key, as `--api-key` (kept out of the process list). |
 
 `serve` (OpenAI chat, Anthropic messages, Responses): `max_tokens` (default 8192), `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop` / `stop_sequences` (up to 8; the stop text is not sent; Anthropic reports `stop_reason: stop_sequence`), tools, reasoning effort. Image parts (2026-12-07) in all three APIs as base64 data: OpenAI `image_url` data URLs, Anthropic `image` with a base64 source, Responses `input_image`; remote URLs are refused; PNG and JPEG, resized within a 2048x2048 pixel budget.
