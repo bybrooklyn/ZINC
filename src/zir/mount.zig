@@ -5,6 +5,7 @@ const mf = @import("manifest.zig");
 const zv = @import("verify.zig");
 const stamp = @import("stamp.zig");
 const diag = @import("../qwen4/diag.zig");
+const ple = @import("../qwen4/ple.zig");
 const ckpt_zig = @import("../qwen4/checkpoint.zig");
 const Checkpoint = ckpt_zig.Checkpoint;
 
@@ -40,13 +41,14 @@ pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
             .tensor => {
                 const shape = try a.alloc(usize, e.shape.?.len);
                 for (shape, e.shape.?) |*d, s| d.* = @intCast(s);
-                const q8 = switch (e.codec.?) {
-                    .raw => false,
-                    .q8r64 => true,
-                    // PLE row codecs need rowq tables in the model, not Tensors (docs/23)
-                    .q8g128, .q4g32 => return error.UnsupportedCodec,
-                };
-                try ck.map.put(a, name, .{ .dtype = e.dtype.?, .shape = shape, .data = try sh.bytes(e.parts[0]), .q8 = q8 });
+                const data = try sh.bytes(e.parts[0]);
+                if (e.codec.?.row()) |rc| { // PLE rows: Model.init makes the rowq tables
+                    if (shape.len != 2) return error.BadEntry;
+                    var kb: [256]u8 = undefined;
+                    try ck.files.put(a, try a.dupe(u8, try ple.tableName(&kb, rc, name)), data);
+                    continue;
+                }
+                try ck.map.put(a, name, .{ .dtype = e.dtype.?, .shape = shape, .data = data, .q8 = e.codec.? == .q8r64 });
             },
             .q4zb => ck.experts = .{
                 .bytes = try sh.experts(e),

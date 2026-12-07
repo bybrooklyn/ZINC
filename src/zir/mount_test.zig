@@ -12,6 +12,8 @@ const Mat = @import("../qwen4/mat.zig").Mat;
 const safetensors = @import("../pack/safetensors.zig");
 const load = @import("../cli/load.zig");
 const gen = @import("../cli/gen.zig");
+const ple = @import("../qwen4/ple.zig");
+const rowq = @import("../quant/rowq.zig");
 
 const tok_json =
     \\{"added_tokens":[{"id":7,"content":"<|im_end|>","special":true}],
@@ -277,6 +279,73 @@ test "zir load: q8r64 entries give the logits of their decoded rows" {
     const want_dev = (try gpuLogits(a, &rm, true, true)).?;
     const got_dev = (try gpuLogits(a, &model, false, true)).?;
     try testing.expectEqualSlices(f32, want_dev, got_dev);
+}
+
+test "zir load: PLE tables in q8g128/q4g32 load as rowq tables, close to BF16" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const a = f.arena.allocator();
+    var raw = Checkpoint.init(gpa);
+    defer raw.deinit();
+    try raw.addSafetensors(f.st);
+    var rm = try qwen4.Model.init(gpa, &raw, f.cfg);
+    defer rm.deinit();
+    try qwen4.bpx.attach(&rm, f.q4zb);
+    const want = try logits(a, &rm);
+    const rp = plePtr(&rm);
+    var kl: [2]f64 = undefined;
+    for ([_]rowq.Codec{ .q8g128, .q4g32 }, &kl, [_][]const u8{ "pq8", "pq4" }) |codec, *k, out| {
+        var o = opts(&f, out, false); // only the PLE differs from the raw checkpoint
+        o.ple_rows = codec;
+        _ = try zb.build(io, gpa, &o, null);
+        _ = try zv.verify(io, gpa, o.out_dir, null);
+        var ck = try mount.open(io, gpa, o.out_dir);
+        defer ck.deinit();
+        var model = try pkgModel(&ck);
+        defer model.deinit();
+        const p = plePtr(&model);
+        try testing.expectEqual(rp.shards.len, p.tables.len);
+        try testing.expectEqual(0, p.shards.len);
+        try testing.expectEqual(codec, p.tables[0].codec);
+        try testing.expectEqual(rp.rows_per_shard, p.rows_per_shard);
+        const got = try logits(a, &model);
+        // the same rows as the raw model's tables encoded in memory: logits bit for bit
+        const ts = try ple.encodeTables(gpa, rp, codec);
+        defer ple.freeTables(gpa, ts);
+        for (ts, p.tables) |x, y| try testing.expectEqualSlices(u8, x.data, y.data);
+        rp.tables = ts;
+        const enc = try logits(a, &rm);
+        rp.tables = &.{};
+        try testing.expectEqualSlices(f32, enc, got);
+        try testing.expect(!std.mem.eql(f32, want, got));
+        k.* = meanKl(want, got, rm.cfg.vocab_size);
+    }
+    std.debug.print("zir PLE tables, mean KL vs BF16: q8g128 {e:.3}, q4g32 {e:.3}\n", .{ kl[0], kl[1] });
+    try testing.expect(kl[0] < kl[1]);
+    try testing.expect(kl[0] < 1e-4 and kl[1] < 3e-2); // the bounds of ple_test's tiny-model test
+
+    // a table whose rows are not the model's width is refused
+    var ck = try mount.open(io, gpa, f.path("pq4"));
+    defer ck.deinit();
+    var kb: [256]u8 = undefined;
+    const key = try ple.tableName(&kb, .q4g32, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight");
+    const e = ck.files.getPtr(key).?;
+    e.* = e.*[0 .. e.len - 1];
+    try testing.expectError(error.ShapeMismatch, qwen4.Model.init(gpa, &ck, f.cfg));
+}
+
+fn plePtr(model: *qwen4.Model) *ple.Ple {
+    for (model.layers) |*l| if (l.ple) |*p| return p;
+    unreachable;
+}
+
+/// Mean KL(want || got) over the rows of `tokens`.
+fn meanKl(want: []const f32, got: []const f32, V: usize) f64 {
+    var s: f64 = 0;
+    for (0..tokens.len) |i| s += qwen4.kld.kl(want[i * V ..][0..V], got[i * V ..][0..V]);
+    return s / tokens.len;
 }
 
 /// Logits with `model` uploaded to a fresh GPU (int8 when `q8`), per matvec or, with `dev`,

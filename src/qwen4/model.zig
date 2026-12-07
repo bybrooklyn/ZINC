@@ -51,6 +51,7 @@ const Gdn = gdn.Gdn;
 const Attn = attn.Attn;
 const Moe = moe.Moe;
 const Ple = ple.Ple;
+const rowq = @import("../quant/rowq.zig");
 
 const Layer = struct {
     kind: LayerKind,
@@ -209,26 +210,38 @@ pub const Model = struct {
                 }
 
                 var shards: std.ArrayList(Mat) = .empty;
+                var tables: std.ArrayList(rowq.Table) = .empty; // a package's q8g128/q4g32 rows
                 var rows_per_shard: usize = 0;
                 while (true) {
+                    const n = shards.items.len + tables.items.len;
                     var sb: [64]u8 = undefined;
-                    const sub = try std.fmt.bufPrint(&sb, "ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{shards.items.len});
-                    const t = ckpt.get(ld.name(sub)) orelse break;
-                    if (t.shape.len != 2 or t.shape[1] != row_dim) return checkpoint.Error.ShapeMismatch;
-                    if (shards.items.len == 0) rows_per_shard = t.shape[0];
-                    if (t.shape[0] != rows_per_shard) return checkpoint.Error.ShapeMismatch;
-                    try shards.append(a, try ld.mat(sub, t.shape));
+                    const sub = try std.fmt.bufPrint(&sb, "ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{n});
+                    const rows = if (try ple.findTable(&ckpt.files, ld.name(sub), row_dim)) |t| blk: {
+                        if (shards.items.len != 0) return checkpoint.Error.ShapeMismatch; // not mixed
+                        try tables.append(a, t);
+                        break :blk t.rows;
+                    } else blk: {
+                        const t = ckpt.get(ld.name(sub)) orelse break;
+                        if (t.shape.len != 2 or t.shape[1] != row_dim or tables.items.len != 0) return checkpoint.Error.ShapeMismatch;
+                        try shards.append(a, try ld.mat(sub, t.shape));
+                        break :blk t.shape[0];
+                    };
+                    if (n == 0) rows_per_shard = rows;
+                    if (rows != rows_per_shard) return checkpoint.Error.ShapeMismatch;
                 }
-                if (shards.items.len == 0) {
+                const n_shards = shards.items.len + tables.items.len;
+                if (n_shards == 0) {
                     diag.set("checkpoint has no n-gram embedding shards for layer {d}", .{li});
                     return checkpoint.Error.MissingTensor;
                 }
                 for (shards.items) |sh| sh.randomAccess();
-                const total_rows = rows_per_shard * shards.items.len;
+                for (tables.items) |t| t.randomAccess();
+                const total_rows = rows_per_shard * n_shards;
                 if (offs[n_heads - 1] + sizes[n_heads - 1] > total_rows) return checkpoint.Error.ShapeMismatch;
 
                 layer.ple = .{
                     .shards = shards.items,
+                    .tables = tables.items,
                     .rows_per_shard = rows_per_shard,
                     .row_dim = row_dim,
                     .n_heads = n_heads,

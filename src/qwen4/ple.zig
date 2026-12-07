@@ -107,6 +107,24 @@ pub fn encodeTables(gpa: std.mem.Allocator, p: *const Ple, codec: rowq.Codec) ![
     return ts;
 }
 
+/// Where a package keeps a PLE table in a row codec: `Checkpoint.files` under this name
+/// (zir/mount.zig). File entry names never hold '/'.
+pub fn tableName(buf: []u8, codec: rowq.Codec, name: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "rowq.{s}/{s}", .{ @tagName(codec), name });
+}
+
+/// The table stored for tensor `name`, rows `cols` wide; null if there is none.
+pub fn findTable(files: *const std.StringHashMapUnmanaged([]const u8), name: []const u8, cols: usize) !?rowq.Table {
+    var buf: [256]u8 = undefined;
+    for (std.enums.values(rowq.Codec)) |c| {
+        const data = files.get(try tableName(&buf, c, name)) orelse continue;
+        const rb = c.rowBytes(cols);
+        if (data.len % rb != 0) return error.ShapeMismatch;
+        return rowq.Table.init(c, data.len / rb, cols, data) catch error.ShapeMismatch;
+    }
+    return null;
+}
+
 pub fn freeTables(gpa: std.mem.Allocator, ts: []const rowq.Table) void {
     for (ts) |t| gpa.free(t.data);
     gpa.free(ts);

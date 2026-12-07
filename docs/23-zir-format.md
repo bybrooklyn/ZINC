@@ -190,9 +190,17 @@ GPU-resident decode step gives the same logits as the raw checkpoint uploaded as
 same bytes in VRAM). A changed package is refused until it is verified again. `q4z gen` runs
 on the package.
 
-PLE tables in a row codec (`q8g128`/`q4g32`, `--ple-codec`) are not loaded yet: the mount
-must turn each such entry into a `rowq.Table` (`rowq.Table.init(codec, rows, cols, bytes)`)
-and set `Ple.tables`; until then such a package is refused.
+PLE tables in a row codec (`q8g128`/`q4g32`, `--ple-codec`) load as `rowq` tables. The
+mount puts each such entry's bytes in `Checkpoint.files` under `rowq.<codec>/<name>`
+(`ple.tableName`; a file entry's name never holds `/`), not in the tensor map. `Model.init`
+finds them (`ple.findTable`), builds a `rowq.Table` per shard with the model's row width,
+calls `randomAccess()` on each and sets `Ple.tables` (`Ple.shards` stays empty). The shape
+checks are the same as for BF16 shards: every shard `row_dim` wide with the same row count,
+the offsets inside the table, and no layer mixing tables and BF16 shards. Tested on the
+widened tiny model with only the PLE encoded: the table bytes equal `ple.encodeTables` of
+the raw shards, so the logits equal the raw model's with those tables bit for bit. Mean KL
+against BF16 over the test tokens: q8g128 4.9e-5, q4g32 2.0e-3 (bounds 1e-4 and 3e-2, from
+`ple_test.zig`).
 
 Open: every shard must be present, because the stamp covers them all. Leaving out `vision`
 or `mtp` at install is a stage-3 job. `kld` numbers for `--ple-q8` and for q8r64 against
