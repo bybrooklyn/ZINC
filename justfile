@@ -1,11 +1,13 @@
-# q4z tasks. `just` lists them. Recipes marked (real model) map the 112 GB checkpoint.
+# zinc tasks. `just` lists them. Recipes marked (real model) map the 112 GB checkpoint.
 
-model := env("Q4Z_MODEL", home_directory() / ".q4z/models/raw")
-experts := env("Q4Z_EXPERTS", home_directory() / ".q4z/models/experts.q4x")
-ref := env("Q4Z_REF", home_directory() / ".q4z/ref.logits")
-imatrix := env("Q4Z_IMATRIX", home_directory() / ".q4z/imatrix.cal")
-gate_refs := env("Q4Z_GATE_REFS", home_directory() / ".q4z/gate")
-bin := "./zig-out/bin/q4z"
+data_dir := if path_exists(home_directory() / ".zinc") == "true" { home_directory() / ".zinc" } else if path_exists(home_directory() / ".q4z") == "true" { home_directory() / ".q4z" } else { home_directory() / ".zinc" }
+
+model := env("ZINC_MODEL", data_dir / "models/raw")
+experts := env("ZINC_EXPERTS", data_dir / "models/experts.q4x")
+ref := env("ZINC_REF", data_dir / "ref.logits")
+imatrix := env("ZINC_IMATRIX", data_dir / "imatrix.cal")
+gate_refs := env("ZINC_GATE_REFS", data_dir / "gate")
+bin := "./zig-out/bin/zinc"
 
 default:
     @just --list
@@ -97,8 +99,8 @@ gate: build
 
 # (real model) long-context check: a fact hidden at DEPTH (0-1) in CHARS of text (~4 chars a token)
 needle chars="40000" depth="0.5": build
-    python3 tools/needle.py {{chars}} {{depth}} > /tmp/q4z-needle.txt
-    {{bin}} gen --model {{model}} --user "$(cat /tmp/q4z-needle.txt)" --max-tokens 400 | tail -8
+    python3 tools/needle.py {{chars}} {{depth}} > /tmp/zinc-needle.txt
+    {{bin}} gen --model {{model}} --user "$(cat /tmp/zinc-needle.txt)" --max-tokens 400 | tail -8
 
 # launch a coding agent against a running server (claude, codex, pi, hermes)
 agent name="claude": build

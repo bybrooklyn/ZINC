@@ -2,25 +2,25 @@
 //! same model (passes) and one with a noisy lm_head (fails).
 const std = @import("std");
 const testing = std.testing;
-const qwen4 = @import("../qwen4/model.zig");
-const tiny = @import("../qwen4/testdata.zig");
+const engine = @import("../engine/model.zig");
+const tiny = @import("../engine/testdata.zig");
 const kld = @import("kld.zig");
 const gate = @import("gate.zig");
 const check = gate.check;
 
 const Tiny = struct {
     bytes: []align(64) u8,
-    ckpt: qwen4.Checkpoint,
-    model: qwen4.Model,
+    ckpt: engine.Checkpoint,
+    model: engine.Model,
 
     /// The tiny model; `noise` > 0 adds that many RMS of noise to lm_head.
     fn init(gpa: std.mem.Allocator, t: *Tiny, noise: f32) !void {
         t.bytes = try gpa.alignedAlloc(u8, .@"64", tiny.model.len);
         @memcpy(t.bytes, tiny.model);
         if (noise > 0) perturb(t.bytes, noise);
-        t.ckpt = qwen4.Checkpoint.init(gpa);
+        t.ckpt = engine.Checkpoint.init(gpa);
         try t.ckpt.addSafetensors(t.bytes);
-        t.model = try qwen4.Model.init(gpa, &t.ckpt, tiny.config);
+        t.model = try engine.Model.init(gpa, &t.ckpt, tiny.config);
     }
 
     fn deinit(t: *Tiny, gpa: std.mem.Allocator) void {
@@ -63,13 +63,13 @@ fn goldenTokens(gpa: std.mem.Allocator) ![]u32 {
 }
 
 /// Two references from the BF16 model: "code" (the golden tokens) and "prose" (them reversed).
-fn saveRefs(gpa: std.mem.Allocator, m: *const qwen4.Model, fp: u64, out: *[2][]u8) !void {
+fn saveRefs(gpa: std.mem.Allocator, m: *const engine.Model, fp: u64, out: *[2][]u8) !void {
     const toks = try goldenTokens(gpa);
     defer gpa.free(toks);
     for (out, 0..) |*o, i| {
         if (i == 1) std.mem.reverse(u32, toks);
         // a fresh state each, as separate kld --save runs: measure's reset must match it
-        var st = try qwen4.State.init(gpa, m);
+        var st = try engine.State.init(gpa, m);
         defer st.deinit();
         var w: std.Io.Writer.Allocating = .init(gpa);
         errdefer w.deinit();
@@ -80,9 +80,9 @@ fn saveRefs(gpa: std.mem.Allocator, m: *const qwen4.Model, fp: u64, out: *[2][]u
 }
 
 /// Measure `m` against the refs and judge with `th`.
-fn judge(a: std.mem.Allocator, m: *const qwen4.Model, fp: u64, refs: []const []const u8, th: *const check.Thresholds) !check.Report {
+fn judge(a: std.mem.Allocator, m: *const engine.Model, fp: u64, refs: []const []const u8, th: *const check.Thresholds) !check.Report {
     const gpa = testing.allocator;
-    var st = try qwen4.State.init(gpa, m);
+    var st = try engine.State.init(gpa, m);
     defer st.deinit();
     const rs = try gate.measure(gpa, m, &st, fp, refs, null);
     defer gate.freeResults(gpa, rs);
@@ -98,7 +98,7 @@ test "gate: the same model passes, a noisy lm_head fails, the JSON report has th
     var base: Tiny = undefined;
     try Tiny.init(gpa, &base, 0);
     defer base.deinit(gpa);
-    const fp = qwen4.xfile.fingerprint(&base.model);
+    const fp = engine.xfile.fingerprint(&base.model);
     var refs: [2][]u8 = undefined;
     try saveRefs(gpa, &base.model, fp, &refs);
     defer for (refs) |r| gpa.free(r);
@@ -125,7 +125,7 @@ test "gate: the same model passes, a noisy lm_head fails, the JSON report has th
     var noisy: Tiny = undefined;
     try Tiny.init(gpa, &noisy, 1.0);
     defer noisy.deinit(gpa);
-    try testing.expectEqual(fp, qwen4.xfile.fingerprint(&noisy.model));
+    try testing.expectEqual(fp, engine.xfile.fingerprint(&noisy.model));
     const bad = try judge(a, &noisy.model, fp, rr, &th);
     std.debug.print("tiny gate, noisy lm_head: mean KL {d:.4}, p99 {d:.4}, top-1 {d:.3}\n", .{ bad.overall.s.kl_mean, bad.overall.s.kl_p99, bad.overall.s.top1 });
     try testing.expectEqual(check.Verdict.fail, bad.verdict);
@@ -153,7 +153,7 @@ test "gate: the same model passes, a noisy lm_head fails, the JSON report has th
     const doc = try std.json.parseFromSlice(std.json.Value, gpa, w.written(), .{});
     defer doc.deinit();
     const o = doc.value.object;
-    try testing.expectEqualStrings("q4z-gate/1", o.get("schema").?.string);
+    try testing.expectEqualStrings("zinc-gate/1", o.get("schema").?.string);
     try testing.expectEqualStrings("test", o.get("commit").?.string);
     try testing.expectEqualStrings("fail", o.get("verdict").?.string);
     try testing.expectEqual(@as(usize, 16), o.get("model").?.object.get("fingerprint").?.string.len);
@@ -179,7 +179,7 @@ fn join(a: std.mem.Allocator, root: []const u8, sub: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}/{s}", .{ root, sub });
 }
 
-test "q4z gate on disk: exit 0 with the sets it has, 2 when the default four are wanted" {
+test "zinc gate on disk: exit 0 with the sets it has, 2 when the default four are wanted" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -192,7 +192,7 @@ test "q4z gate on disk: exit 0 with the sets it has, 2 when the default four are
     try Tiny.init(gpa, &base, 0);
     defer base.deinit(gpa);
     var refs: [2][]u8 = undefined;
-    try saveRefs(gpa, &base.model, qwen4.xfile.fingerprint(&base.model), &refs);
+    try saveRefs(gpa, &base.model, engine.xfile.fingerprint(&base.model), &refs);
     defer for (refs) |r| gpa.free(r);
 
     const d = tmp.dir;

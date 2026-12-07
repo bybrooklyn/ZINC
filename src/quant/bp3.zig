@@ -23,8 +23,8 @@ extern "c" fn quarry_bp3_quantize_matrix(w: [*]const f32, rows: usize, cols: usi
 extern "c" fn quarry_quantize_act_i8(x: [*]const f32, cols: usize, aq: [*]i8, sum_a: [*]i32) f32;
 extern "c" fn quarry_fwht_f32_inplace(x: [*]f32, n: usize) void;
 extern "c" fn quarry_fwht_ortho_f32_inplace(x: [*]f32, n: usize) void;
-extern "c" fn qwen4_pin_thread_cpu(cpu_id: c_int) void;
-extern "c" fn qwen4_now_sec() f64;
+extern "c" fn zinc_pin_thread_cpu(cpu_id: c_int) void;
+extern "c" fn zinc_now_sec() f64;
 
 pub extern "c" fn quarry_gemv_bp3_oracle(mat: *const Bp3Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void;
 pub extern "c" fn quarry_gemv_bp3_avx512(mat: *const Bp3Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void;
@@ -104,7 +104,7 @@ pub const OwnedBp3 = struct {
 };
 
 pub fn runBench(alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
-    qwen4_pin_thread_cpu(0);
+    zinc_pin_thread_cpu(0);
     const M = 2048;
     const K = 512;
     const ng = numGroups(K);
@@ -140,19 +140,19 @@ pub fn runBench(alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
     if (!std.mem.eql(u8, std.mem.sliceAsBytes(y_ref), std.mem.sliceAsBytes(y_asm))) return error.OracleMismatchAsm;
 
     const macs: f64 = @floatFromInt(M * K);
-    const o0 = qwen4_now_sec();
+    const o0 = zinc_now_sec();
     for (0..60) |_| quarry_gemv_bp3_oracle(&m.mat, aq.ptr, sa.ptr, 0.01, y_ref.ptr);
-    const g_ref = (macs * 60.0) / ((qwen4_now_sec() - o0) * 1e9);
+    const g_ref = (macs * 60.0) / ((zinc_now_sec() - o0) * 1e9);
 
     for (0..200) |_| quarry_gemv_bp3_avx512(&m.mat, aq.ptr, sa.ptr, 0.01, y_c23.ptr);
-    const c0 = qwen4_now_sec();
+    const c0 = zinc_now_sec();
     for (0..5000) |_| quarry_gemv_bp3_avx512(&m.mat, aq.ptr, sa.ptr, 0.01, y_c23.ptr);
-    const g_c23 = (macs * 5000.0) / ((qwen4_now_sec() - c0) * 1e9);
+    const g_c23 = (macs * 5000.0) / ((zinc_now_sec() - c0) * 1e9);
 
     for (0..200) |_| gemvBest(&m.mat, aq.ptr, sa.ptr, 0.01, y_asm.ptr);
-    const a0 = qwen4_now_sec();
+    const a0 = zinc_now_sec();
     for (0..5000) |_| gemvBest(&m.mat, aq.ptr, sa.ptr, 0.01, y_asm.ptr);
-    const g_asm = (macs * 5000.0) / ((qwen4_now_sec() - a0) * 1e9);
+    const g_asm = (macs * 5000.0) / ((zinc_now_sec() - a0) * 1e9);
 
     try w.print("gemv_bp3 (2048x512, core 0, bit-exact):\n", .{});
     try w.print("  c23 oracle:  {d:6.2} G-MAC/s\n", .{g_ref});

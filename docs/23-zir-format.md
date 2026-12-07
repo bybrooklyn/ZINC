@@ -1,15 +1,15 @@
 # 23 — ZIR, the downloadable model package (stages 1 and 2)
 
 The audit's §6 (IR-01, IR-02, IR-03, IR-08, IR-09). Users download ready-to-run quantized files
-instead of the 104 GiB BF16 checkpoint plus a `q4z quant` run. Stage 1 (built) is the format, a
+instead of the 104 GiB BF16 checkpoint plus a `zinc quant` run. Stage 1 (built) is the format, a
 converter and a verifier. Stage 2 (built) is the engine loading a package. Stage 3 is download,
 signing and publishing. Code: `src/zir/`, CLI `src/cli/zir.zig`.
 
 ```
-q4z zir build --model DIR --experts FILE --out DIR [--mtp FILE] [--no-vision] [--ple-q8]
+zinc zir build --model DIR --experts FILE --out DIR [--mtp FILE] [--no-vision] [--ple-q8]
               [--ple-codec q8g128|q4g32] [--shard-mib N] [--repo ID] [--revision SHA]
-q4z zir verify [--allow-missing-optional] DIR
-q4z gen|serve|kld --model PKG ...
+zinc zir verify [--allow-missing-optional] DIR
+zinc gen|serve|kld --model PKG ...
 ```
 
 ## Layout
@@ -21,7 +21,7 @@ pkg/shards/<sha256 hex>    immutable shards; the file name is the SHA-256 of the
 
 All binary data is little-endian. A shard's name comes from its hash, never from a path in
 the manifest, so a manifest cannot name a file outside `shards/`. Shards hold data only: no
-code, scripts or pickles. `chat_template.jinja` is shipped for other clients. q4z does not
+code, scripts or pickles. `chat_template.jinja` is shipped for other clients. zinc does not
 read it, because its chat format is built in (`src/tok/chat.zig`). `verify` ignores files in
 `shards/` that the manifest does not list, such as leftovers from an interrupted build.
 
@@ -31,7 +31,7 @@ read it, because its chat format is built in (`src/tok/chat.zig`). `verify` igno
 {
  "format": "zir", "schema": 1, "arch": "qwen4_moe",
  "provenance": { "upstream_repo": "Qwen/Qwen4-35B-A3B", "upstream_revision": "<40 hex>",
-   "license": "Apache-2.0", "notice": "...", "modified": "...", "converter": "q4z zir build" },
+   "license": "Apache-2.0", "notice": "...", "modified": "...", "converter": "zinc zir build" },
  "requires": ["arch.qwen4_moe", "experts.q4zb1", "codec.raw", "codec.q8r64"],
  "shards": [{ "sha256": "<64 lowercase hex>", "bytes": 1659 }, ...],
  "components": [{ "name": "trunk", "optional": false, "entries": [
@@ -102,7 +102,7 @@ count has a fixed limit:
 - `config` and `tokenizer` hold only files, `experts` holds exactly one `q4zb` entry, and every
   other component holds only tensors.
 
-`q4z zir verify` also re-hashes every shard in 4 MiB reads (`MissingShard`, `ShardSize`,
+`zinc zir verify` also re-hashes every shard in 4 MiB reads (`MissingShard`, `ShardSize`,
 `HashMismatch` are separate errors), then checks the Q4ZB header against the manifest. It
 prints the manifest's SHA-256: in stage 3 that hash is what gets signed.
 
@@ -148,7 +148,7 @@ default. Reading: `rowq.Table.init(codec, rows, cols, entry bytes)`, then `Ple.t
 ZIR replaces the experimental `.qpk` (`src/pack/qpk.zig`, `packer.zig`). The engine never
 loaded `.qpk`. ZIR reuses the parts that were in use: `pack/safetensors.zig` (through
 `Checkpoint`) and the Q4ZB layout. It does not copy `.qpk`'s descriptor code. With the stage-2
-loader in, `q4z pack`/`inspect` and `src/pack/{qpk,packer}.zig` can be deleted.
+loader in, `zinc pack`/`inspect` and `src/pack/{qpk,packer}.zig` can be deleted.
 
 ## Stage 2: loading a package (built)
 
@@ -159,7 +159,7 @@ loader in, `q4z pack`/`inspect` and `src/pack/{qpk,packer}.zig` can be deleted.
    package unloadable, and ends by writing it again (atomically): a version line
    (`zir-stamp 2`), the manifest's SHA-256, the installed components, and the hash, size and
    mtime of each shard they use. Loading renders the same text from the disk and compares.
-   Missing (`NotVerified`), different or damaged (`StaleStamp`): refused, with "run `q4z zir
+   Missing (`NotVerified`), different or damaged (`StaleStamp`): refused, with "run `zinc zir
    verify DIR`". No shard is hashed on load. Version 1 stamps (no components line) are stale:
    packages verified before optional components need one more `zir verify`.
 2. **Open.** `mount.open` parses and validates the manifest (unknown `requires` are refused
@@ -176,7 +176,7 @@ loader in, `q4z pack`/`inspect` and `src/pack/{qpk,packer}.zig` can be deleted.
    The model's BF16 `gate_up`/`down` are empty, and `Model.experts_fp` holds the manifest's
    fingerprint. `xfile.fingerprint` returns it, so `attach`, `kld --ref` and the disk-cache
    key match the raw checkpoint's. `--experts FILE` still overrides. `--experts none` and the
-   `~/.q4z/models/experts.q4x` default do not apply.
+   `~/.zinc/models/experts.q4x` default do not apply.
 5. **Files.** config.json, tokenizer.json and generation_config.json come from the entries.
 6. **Optional parts.** `vision` and `mtp` may be left out at build (`--no-vision`, no
    `--mtp`) or at install: delete all of a component's shards, then `zir verify
@@ -198,7 +198,7 @@ experts, and package it with the builder. A package with every entry raw (`Optio
 false`) gives the raw checkpoint's logits bit for bit. With q8r64 entries, the logits match
 the raw model with those rows decoded to f32 (to 1e-4), on the CPU and on the GPU. The
 GPU-resident decode step gives the same logits as the raw checkpoint uploaded as int8 (the
-same bytes in VRAM). A changed package is refused until it is verified again. `q4z gen` runs
+same bytes in VRAM). A changed package is refused until it is verified again. `zinc gen` runs
 on the package.
 
 PLE tables in a row codec (`q8g128`/`q4g32`, `--ple-codec`) load as `rowq` tables. The
@@ -228,7 +228,7 @@ cache's 66-byte rows misalign `k_xc_mv`'s 8-byte loads. This does not affect the
 
 ## Stage 3 (not built)
 
-`q4z pull` of a package: choose a profile and components (leaving out `vision` or `mtp` is
+`zinc pull` of a package: choose a profile and components (leaving out `vision` or `mtp` is
 built: the install verifies with `--allow-missing-optional`), show the bytes and the free space,
 download shards by hash with resume, verify each shard before the rename, install atomically,
 and verify a signature over the manifest hash (IR-08, IR-09). Fuzzing malformed manifests

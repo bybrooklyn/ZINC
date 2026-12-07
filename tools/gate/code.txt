@@ -82,23 +82,23 @@ test "KL is zero for identical logits and grows with the difference" {
     try std.testing.expect(kl(&a, &b) > 0 and kl(&a, &b) < kl(&a, &c));
 }
 /// The experts file to use: `flag` if given ("none" means the original BF16 experts),
-/// else ~/.q4z/models/experts.q4x when it exists.
+/// else ~/.zinc/models/experts.q4x when it exists.
 pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]const u8 {
     if (flag) |f| return if (std.mem.eql(u8, f, "none")) null else f;
     const home = std.mem.span(std.c.getenv("HOME") orelse return null);
-    const p = std.fmt.allocPrint(arena, "{s}/.q4z/models/experts.q4x", .{home}) catch return null;
+    const p = std.fmt.allocPrint(arena, "{s}/.zinc/models/experts.q4x", .{home}) catch return null;
     std.Io.Dir.cwd().access(io, p, .{}) catch return null;
     return p;
 }
 
 /// Attach the experts: the file `flag` names, else a package's own, else
-/// ~/.q4z/models/experts.q4x if it exists. Null: the BF16 experts stay ("none"; a package
+/// ~/.zinc/models/experts.q4x if it exists. Null: the BF16 experts stay ("none"; a package
 /// has none, so it refuses that).
-pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, flag: ?[]const u8, out: *std.Io.Writer) !?[]const u8 {
+pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, flag: ?[]const u8, out: *std.Io.Writer) !?[]const u8 {
     if (ckpt.experts) |e| {
         const f = flag orelse return try attach(io, ckpt, m, e.bytes, "the package", out);
         if (std.mem.eql(u8, f, "none")) {
-            try out.writeAll("q4z: a ZIR package has no BF16 experts (--experts none needs the raw checkpoint)\n");
+            try out.writeAll("zinc: a ZIR package has no BF16 experts (--experts none needs the raw checkpoint)\n");
             return error.NoBf16Experts;
         }
         return try experts(io, ckpt, m, f, out);
@@ -107,32 +107,32 @@ pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *qwen4.Checkpoint,
     return try experts(io, ckpt, m, path, out);
 }
 
-/// Map an experts file from `q4z quant` and use it for every layer.
+/// Map an experts file from `zinc quant` and use it for every layer.
 /// Returns the file's bytes (its header identifies it, e.g. for cache keys).
-pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []const u8, out: *std.Io.Writer) ![]const u8 {
+pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     const mapped = ckpt.mapFile(io, path) catch |e| {
-        try out.print("q4z: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
+        try out.print("zinc: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
     };
     return attach(io, ckpt, m, mapped, path, out);
 }
 
 /// Lock or copy `mapped` into RAM, then point every layer at it.
-fn attach(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
+fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     const bytes = if (try lockExperts(mapped, out)) mapped else toRam(io, ckpt, mapped, out) catch mapped;
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
-        qwen4.bpx.attach(m, bytes) catch |e| {
-            try out.print("q4z: cannot use '{s}': {s}\n", .{ path, qwen4.diag.last });
+        engine.bpx.attach(m, bytes) catch |e| {
+            try out.print("zinc: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
             return e;
         };
-        try out.print("q4z: experts from {s}: bitplane (gate_up 3-bit, down 4-bit, AVX-512 kernels), {d:.2} GiB\n", .{ path, @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+        try out.print("zinc: experts from {s}: bitplane (gate_up 3-bit, down 4-bit, AVX-512 kernels), {d:.2} GiB\n", .{ path, @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
         return bytes;
     }
-    const l = qwen4.xfile.attach(m, bytes) catch |e| {
-        try out.print("q4z: cannot use '{s}': {s}\n", .{ path, qwen4.diag.last });
+    const l = engine.xfile.attach(m, bytes) catch |e| {
+        try out.print("zinc: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
         return e;
     };
-    try out.print("q4z: experts from {s}: gate_up {s}, down {s}, {d:.2} GiB\n", .{ path, name(l.gate_up), name(l.down), @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+    try out.print("zinc: experts from {s}: gate_up {s}, down {s}, {d:.2} GiB\n", .{ path, name(l.gate_up), name(l.down), @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
     return bytes;
 }
 

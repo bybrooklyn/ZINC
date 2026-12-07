@@ -1,13 +1,13 @@
-//! `q4z zir build|verify`: make and check a ZIR package (docs/23).
+//! `zinc zir build|verify`: make and check a ZIR package (docs/23).
 const std = @import("std");
 const zir = @import("../zir/zir.zig");
-const diag = @import("../qwen4/diag.zig");
+const diag = @import("../engine/diag.zig");
 const ExitCode = @import("../config.zig").ExitCode;
 
 const usage =
-    \\usage: q4z zir build --model DIR --experts FILE --out DIR [--mtp FILE] [--no-vision] [--ple-q8]
+    \\usage: zinc zir build --model DIR --experts FILE --out DIR [--mtp FILE] [--no-vision] [--ple-q8]
     \\                     [--ple-codec q8g128|q4g32] [--shard-mib N] [--repo ID] [--revision SHA]
-    \\       q4z zir verify [--allow-missing-optional] DIR
+    \\       zinc zir verify [--allow-missing-optional] DIR
     \\  build packs the raw checkpoint and a Q4ZB experts file into content-addressed shards
     \\  and a manifest; verify re-hashes every shard and writes the stamp that loading checks.
     \\  --allow-missing-optional accepts a package installed without its vision or mtp shards.
@@ -49,7 +49,7 @@ fn build(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std
         } else return bad(out);
     }
     if (o.model_dir.len == 0 or o.experts.len == 0 or o.out_dir.len == 0) return bad(out);
-    try out.print("q4z zir build: {s} + {s} -> {s}\n", .{ o.model_dir, o.experts, o.out_dir });
+    try out.print("zinc zir build: {s} + {s} -> {s}\n", .{ o.model_dir, o.experts, o.out_dir });
     try out.flush();
     const s = zir.build.build(io, gpa, &o, out) catch |e| return fail(out, "build", e);
     for (zir.manifest.components, s.comp_bytes) |k, b| {
@@ -73,7 +73,7 @@ fn gib(b: u64) f64 {
 }
 
 fn fail(out: *std.Io.Writer, what: []const u8, e: anyerror) !u8 {
-    try out.print("\nq4z zir {s}: {s}: {s}\n", .{ what, @errorName(e), diag.last });
+    try out.print("\nzinc zir {s}: {s}: {s}\n", .{ what, @errorName(e), diag.last });
     try out.flush();
     return @backingInt(ExitCode.pack_invalid);
 }

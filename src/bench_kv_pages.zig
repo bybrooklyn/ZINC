@@ -1,11 +1,11 @@
 //! attend() over paged KV against the contiguous layout, on random data at the real
 //! model's attention shape. Args: [tokens] [selected groups] [threads (0: none)]
-//! [page shift]. Q4Z_NO_THP=1 turns off huge pages (the contiguous buffer gets them and
+//! [page shift]. ZINC_NO_THP=1 turns off huge pages (the contiguous buffer gets them and
 //! small pages cannot, which is most of the BF16 gap). Build with --release=fast.
 const std = @import("std");
-const attn = @import("qwen4/attn.zig");
-const Config = @import("qwen4/config.zig").Config;
-const Pool = @import("qwen4/pool.zig").Pool;
+const attn = @import("engine/attn.zig");
+const Config = @import("engine/config.zig").Config;
+const Pool = @import("engine/pool.zig").Pool;
 const pages = @import("kv/pages.zig");
 const nvfp4 = @import("kv/nvfp4.zig");
 
@@ -16,7 +16,7 @@ const gsz = 4;
 const pr_set_thp_disable = 41;
 
 pub fn main(init: std.process.Init) !void {
-    if (std.c.getenv("Q4Z_NO_THP") != null) _ = std.os.linux.prctl(pr_set_thp_disable, 1, 0, 0, 0);
+    if (std.c.getenv("ZINC_NO_THP") != null) _ = std.os.linux.prctl(pr_set_thp_disable, 1, 0, 0, 0);
     const alloc = init.arena.allocator();
     var args = init.minimal.args.iterate();
     _ = args.next();

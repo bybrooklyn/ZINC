@@ -1,9 +1,9 @@
 //! ZIR manifest (docs/23): types, JSON parse and full validation. Nothing in a manifest is
 //! trusted until validate() passes; shard bytes are trusted only after their hash matches.
 const std = @import("std");
-const diag = @import("../qwen4/diag.zig");
-const bpx = @import("../qwen4/bpx.zig");
-const Gpu = @import("../qwen4/gpu.zig").Gpu;
+const diag = @import("../engine/diag.zig");
+const bpx = @import("../engine/bpx.zig");
+const Gpu = @import("../engine/gpu.zig").Gpu;
 const rowq = @import("../quant/rowq.zig");
 pub const Dtype = @import("../pack/safetensors.zig").Dtype;
 

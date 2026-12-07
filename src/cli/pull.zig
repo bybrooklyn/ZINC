@@ -78,7 +78,7 @@ pub fn executePull(io: std.Io, alloc: std.mem.Allocator, repo: []const u8, dir: 
     if (!isSafeRepo(repo) or std.mem.indexOfScalar(u8, dir, '\'') != null) return error.UnsafeArgument;
     try std.Io.Dir.cwd().createDirPath(io, dir);
 
-    try out.print("q4z pull: {s} -> {s}\n", .{ repo, dir });
+    try out.print("zinc pull: {s} -> {s}\n", .{ repo, dir });
     try out.flush();
     for ([_][]const u8{ "config.json", "generation_config.json", "model.safetensors.index.json" }) |f| {
         const dest = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, f });
@@ -113,16 +113,16 @@ pub fn executePull(io: std.Io, alloc: std.mem.Allocator, repo: []const u8, dir: 
         _ = try curl(alloc, repo, sh, local, "-C - --progress-bar");
         if (!shardComplete(io, alloc, local)) return error.DownloadFailed;
     }
-    try out.print("q4z pull: done. Next: q4z serve --model {s}\n", .{dir});
+    try out.print("zinc pull: done. Next: zinc serve --model {s}\n", .{dir});
     try out.flush();
 }
 
 pub fn printPullPlan(repo: []const u8, dir: []const u8, out: *std.Io.Writer) !void {
     try out.print(
-        \\q4z pull: would download https://huggingface.co/{s}
+        \\zinc pull: would download https://huggingface.co/{s}
         \\  into {s}  (about 112 GB for the default model; resumable, nothing is deleted)
         \\
-        \\Run it with:  q4z pull --run
+        \\Run it with:  zinc pull --run
         \\
     , .{ repo, dir });
     try out.flush();

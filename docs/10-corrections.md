@@ -210,7 +210,7 @@ The engine now runs the real checkpoint. Where it went another way than the plan
 
 ### C33. Experts: one uniform calibrated format, no pack, no allocation
 
-Built: a bitplane experts file (`Q4ZB`, `bpx.zig`), gate_up 3-bit BP3 and down 4-bit Q4 in 128-weight groups, fitted scales weighted by `q4z calib` importance. 12.97 GiB. KL **0.108** nats vs BF16 on `04` (511 positions), 86.5% same top token, ppl 6.357 vs 6.340. Earlier: 3-bit g64 calibrated 0.110, uncalibrated 0.132, 2-bit 0.394, 2/3 mixed 0.312. Per-vector int8 activations: harmless. No rotation, GPTQ, per-expert allocation, QAT or `.qpk` — the old pack pipeline is unused. KL 0.108 misses `04`'s 0.040 target; no gate enforces it.
+Built: a bitplane experts file (`Q4ZB`, `bpx.zig`), gate_up 3-bit BP3 and down 4-bit Q4 in 128-weight groups, fitted scales weighted by `zinc calib` importance. 12.97 GiB. KL **0.108** nats vs BF16 on `04` (511 positions), 86.5% same top token, ppl 6.357 vs 6.340. Earlier: 3-bit g64 calibrated 0.110, uncalibrated 0.132, 2-bit 0.394, 2/3 mixed 0.312. Per-vector int8 activations: harmless. No rotation, GPTQ, per-expert allocation, QAT or `.qpk` — the old pack pipeline is unused. KL 0.108 misses `04`'s 0.040 target; no gate enforces it.
 
 ### C34. KV is BF16, GDN state f32, trunk bf16 or int8
 
@@ -230,7 +230,7 @@ Rows stay BF16 in the checkpoint mmap; `MADV_RANDOM` plus a row prefetch at step
 
 ### C38. `serve` exists, against `16` §5
 
-OpenAI chat, Anthropic messages and OpenAI Responses (Codex), threaded, keep-alives, resumable prefill, prompt snapshots in memory and on disk (`~/.q4z/cache`). Codex completed a real bug-fix session. Measured dead ends are in `21`.
+OpenAI chat, Anthropic messages and OpenAI Responses (Codex), threaded, keep-alives, resumable prefill, prompt snapshots in memory and on disk (`~/.zinc/cache`). Codex completed a real bug-fix session. Measured dead ends are in `21`.
 
 ## Seventh pass — built since, 2026-12-07
 
@@ -238,11 +238,11 @@ Unit-tested and benchmarked; real-model runs were paused, so none of this is tim
 
 ### C39. The gate exists, and the experts fail it
 
-`q4z gate` (docs/04) judges KL, top-1 and top-5 over held-out sets against `04`'s thresholds; exit 3 on a hard fail. The experts' KL 0.108 is over the 0.050 hard fail. C33's "no gate enforces it" is half true now: the gate reports it, nothing refuses to run on it.
+`zinc gate` (docs/04) judges KL, top-1 and top-5 over held-out sets against `04`'s thresholds; exit 3 on a hard fail. The experts' KL 0.108 is over the 0.050 hard fail. C33's "no gate enforces it" is half true now: the gate reports it, nothing refuses to run on it.
 
 ### C40. KV: NVFP4 opt-in, pages shared
 
-Against C34: BF16 stays the default, but `Q4Z_KV=nvfp4` stores 592 bytes a token and layer instead of 2048 (tiny model: mean KL ~1e-3 vs BF16). KV rows are in 256-token refcounted pages; snapshots fork the page tables instead of copying (`05`).
+Against C34: BF16 stays the default, but `ZINC_KV=nvfp4` stores 592 bytes a token and layer instead of 2048 (tiny model: mean KL ~1e-3 vs BF16). KV rows are in 256-token refcounted pages; snapshots fork the page tables instead of copying (`05`).
 
 ### C41. A VRAM expert cache exists, small
 
@@ -250,11 +250,11 @@ Against C35's "no VRAM expert cache": `xcache.zig` holds 3–4 experts a layer i
 
 ### C42. MTP drafts, opt-in
 
-The base model's head (`q4z pull --mtp`) drafts with `--mtp FILE`; greedy output identical to plain decoding; fed the prompt during prefill. Acceptance and speed unmeasured.
+The base model's head (`zinc pull --mtp`) drafts with `--mtp FILE`; greedy output identical to plain decoding; fed the prompt during prefill. Acceptance and speed unmeasured.
 
 ### C43. Images, packages, server limits
 
-Image input end to end (vision tower on the CPU, stb_image, then Wuffs v0.4, M-RoPE, three APIs), waiting for `q4z vision-check`. ZIR packages (docs/23) built and loaded on synthetic inputs. `serve` checks Host/Origin, caps connections at 64, has read and queue deadlines (408, 503/529) and an optional API key; sampling reseeds per request.
+Image input end to end (vision tower on the CPU, stb_image, then Wuffs v0.4, M-RoPE, three APIs), waiting for `zinc vision-check`. ZIR packages (docs/23) built and loaded on synthetic inputs. `serve` checks Host/Origin, caps connections at 64, has read and queue deadlines (408, 503/529) and an optional API key; sampling reseeds per request.
 
 ## Not errors, but unverified
 

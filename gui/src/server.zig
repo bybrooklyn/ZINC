@@ -4,7 +4,7 @@ const linux = std.os.linux;
 const c = std.c;
 
 pub const Config = struct {
-    binary: []const u8 = "../zig-out/bin/q4z",
+    binary: []const u8 = "../zig-out/bin/zinc",
     model: []const u8 = "",
     port: u16 = 8080,
 };

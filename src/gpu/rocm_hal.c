@@ -35,7 +35,7 @@ typedef struct {
     int      cc_minor;
     int      cu_count;
     int      warp_size;
-} Q4zRocmDev;
+} ZincRocmDev;
 
 typedef hipError_t (*pfn_hipGetDeviceCount)(int *);
 typedef hipError_t (*pfn_hipSetDevice)(int);
@@ -77,39 +77,39 @@ static bool load_hip(void) {
     return true;
 }
 
-void *q4z_rocm_alloc(size_t bytes) {
+void *zinc_rocm_alloc(size_t bytes) {
     if (!load_hip() || !g_hipMalloc) return NULL;
     void *p = NULL;
     return (g_hipMalloc(&p, bytes) == 0) ? p : NULL;
 }
 
-void q4z_rocm_free(void *ptr) {
+void zinc_rocm_free(void *ptr) {
     if (load_hip() && g_hipFree && ptr) g_hipFree(ptr);
 }
 
-bool q4z_rocm_upload(void *dst, const void *src, size_t bytes) {
+bool zinc_rocm_upload(void *dst, const void *src, size_t bytes) {
     if (!load_hip() || !g_hipMemcpy) return false;
     return g_hipMemcpy(dst, src, bytes, 1 /* hipMemcpyHostToDevice */) == 0;
 }
 
-bool q4z_rocm_download(void *dst, const void *src, size_t bytes) {
+bool zinc_rocm_download(void *dst, const void *src, size_t bytes) {
     if (!load_hip() || !g_hipMemcpy) return false;
     return g_hipMemcpy(dst, src, bytes, 2 /* hipMemcpyDeviceToHost */) == 0;
 }
 
-bool q4z_rocm_sync(void) {
+bool zinc_rocm_sync(void) {
     if (!load_hip() || !g_hipDeviceSynchronize) return false;
     return g_hipDeviceSynchronize() == 0;
 }
 
-int q4z_rocm_device_count(void) {
+int zinc_rocm_device_count(void) {
     if (!load_hip()) return 0;
     int n = 0;
     if (g_hipGetDeviceCount(&n) != 0 || n <= 0) return 0;
     return n;
 }
 
-bool q4z_rocm_device_info(int ordinal, Q4zRocmDev *out) {
+bool zinc_rocm_device_info(int ordinal, ZincRocmDev *out) {
     if (!load_hip() || !out) return false;
     memset(out, 0, sizeof(*out));
     if (g_hipSetDevice(ordinal) != 0) return false;
