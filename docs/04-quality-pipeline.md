@@ -1,5 +1,7 @@
 # 04 — Quality pipeline
 
+**Status 2026-12-06:** none of S0–S3 or the gate is built. What exists: `q4z calib` (input importance), `q4z quant` (fitted, importance-weighted scales), `q4z kld` (KL, top-1 and perplexity against saved BF16 logits). Measured on this doc (511 positions, experts only quantized): bitplane BP3/Q4 **KL 0.108**, top-1 86.5%, ppl 6.357 vs 6.340. Against the gates below that is a hard fail on mean KLD and top-1; nothing enforces them, and the only end-to-end check is a Codex session that fixed a planted bug. The estimates below are the plan.
+
 The goal is not "a 3.55-bit model". The goal is **a model that behaves like 4.5-bit while weighing 16 GB**, and a number that proves it before it is allowed to run.
 
 ## Run order: translation first, training only if it fails
@@ -26,7 +28,7 @@ Why this order is right:
 - QAT buys roughly 20–30% of the remaining KL. That matters only if we are sitting near the threshold.
 - It is also the largest engineering lift in the project: teacher streaming, straight-through estimators, optimizer states, 4-chunk scheduling. Deferring it shrinks the first milestone by more than half.
 
-Expected KLD by tier, on the same corpus:
+Expected KLD by tier, on the same corpus (estimates; measured translation-only is 0.108, above):
 
 | Tier | Time | Expected KLD | Verdict |
 |---|---|---|---|
@@ -55,7 +57,7 @@ Per expert, per projection: Hessian-weighted error compensation, group size 128,
 
 GPTQ is not optional here, it is the *initialisation* that makes the next stage converge in one epoch instead of ten. Published result: PTQ initialisation before QAT improves final accuracy and cuts training cost.
 
-Output: a working 3.55-bit pack, probably around KLD 0.08–0.10 at this point. **This is the "before" number.** If S2 does not beat it, we stop and investigate.
+Output: a working 3.55-bit pack, probably around KLD 0.08–0.10 at this point (*built without GPTQ: 0.108*). **This is the "before" number.** If S2 does not beat it, we stop and investigate.
 
 ### S2 — Block-wise QAT (optional, 9:30) — the quality engine
 

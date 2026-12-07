@@ -2,6 +2,8 @@
 
 Target: **30–50 tokens/second at 1M context.** With the VRAM expert cache working (`12`), the design point is higher — but the cache's hit rate is an assumption until the replay harness measures it, so this document gives the whole curve, not one number.
 
+**Measured 2026-12-06** (short context, bitplane experts, no expert cache): decode best **30.9 tok/s**, 12–31 with memory pressure (expert pages faulted back from disk); prefill **65 tok/s** at 1,275 tokens. Decode keeps the trunk in VRAM (`devstep.zig`, ~78 round trips a token, was ~330); attention core, PLE and routed experts run on the CPU. Experts are DRAM-bound. Everything below is the pre-code model: its split dispatch, MTP and cache were not built.
+
 ## The split
 
 Per layer, the router's 8 experts are partitioned by where they live:
@@ -12,6 +14,8 @@ Per layer, the router's 8 experts are partitioned by where they live:
 Both depend only on the router output, so they run **concurrently**. The critical path is `max(GPU hits, CPU misses)`, not the sum. This is the one overlap their measurements endorse (coarse, layer-granular, not per-expert).
 
 ## The per-token bill at 1M, 55% cache hit
+
+*Estimate; not built.*
 
 | Work | Where | Bytes | Time |
 |---|---|---|---|
@@ -52,6 +56,8 @@ Ways to raise it, in order of evidence:
 
 ## Prefill
 
+*Estimate. Built: 512-token chunks, trunk batched on the GPU, GDN recurrence on the GPU, experts on the CPU; 65 tok/s at 1,275 tokens. No 1M run.*
+
 | Quantity | Value |
 |---|---|
 | Active parameters per token | ~2.2B routed+trunk, up to 3.8B per the release material |
@@ -84,4 +90,4 @@ Explicitly not on the list: cross-layer prefetch (7% accuracy, +56% traffic — 
 
 ## What we do not claim
 
-No kernel exists. The hit rate is borrowed from a different model on a different machine. The bandwidths are spec sheets. Preflight and the replay harness exist to replace all three with measurements before any of these numbers is a promise.
+~~No kernel exists.~~ Kernels exist and decode is measured (above). The hit rate is borrowed from a different model on a different machine. The bandwidths are spec sheets. Preflight and the replay harness exist to replace all three with measurements before any of these numbers is a promise.

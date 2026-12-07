@@ -1,5 +1,7 @@
 # 06 — The 30-minute translation run
 
+**Status 2026-12-06: not built.** The built conversion is `q4z calib` then `q4z quant --bitplane` (no teacher walk, rotation, GPTQ, QAT, autotune or gate), then `q4z kld` by hand; it writes the 12.97 GiB experts file, KL 0.108. Kept as the plan if QAT is ever needed.
+
 Constraint: **under 30 minutes, on this machine, watched live, no cloud.** This document supersedes the first version, which contained a scheduling error — see `10-corrections.md`.
 
 ## The key structural problem, and its fix

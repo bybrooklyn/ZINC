@@ -2,6 +2,8 @@
 
 One binary, `quarry`, no daemon, no network, no plugin system. Every command either measures something or refuses to.
 
+**Superseded 2026-12-06.** The binary is `q4z` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `tokenize`, `preflight`, `pull`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench`, `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`. Options are flags and environment variables (`Q4Z_*`), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below only `preflight`, `inspect` and a `.qpk`-writing `pack` were built; the exit-code table matches `src/config.zig`. Kept as the original spec.
+
 ## 1. Commands
 
 ```
@@ -183,7 +185,7 @@ Three rules, because a memory-hungry tool that lies about its footprint is worse
 
 ## 5. What there is deliberately no command for
 
-- **No `serve`.** Single user, batch 1, latency first. A server would invite batching, and batching this model buys routing overlap only (`11`).
-- **No `download`.** The teacher is local. Nothing is fetched.
+- ~~**No `serve`.**~~ Built: `q4z serve` (OpenAI chat, Anthropic messages, Responses), one request generating at a time; agents need it.
+- ~~**No `download`.**~~ Built: `q4z pull` (resumable download from Hugging Face; compiled, not yet exercised).
 - **No `export`.** The pack is the format. If another tool wants the weights, it can read the spec.
 - **No `convert`.** No GGUF in either direction (D1).

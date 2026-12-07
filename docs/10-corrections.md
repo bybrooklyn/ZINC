@@ -191,7 +191,7 @@ Even after C20 / D22 made `.qpk` device-neutral and moved machine metadata to `<
 
 ### C31. Hardcoded thread affinity `[0,2,4,6,8,10,12,14]` pinned 2 threads per core on Ryzen 7 9700X
 
-`14` and `16` assumed Intel-style adjacent SMT numbering `(0,1), (2,3), ...` and hardcoded `affinity = [0,2,4,6,8,10,12,14]`. Live `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` on this Ryzen 7 9700X shows siblings `(0,8), (1,9), ..., (7,15)` — so the hardcoded list put two threads on cores 0, 2, 4, 6 and left cores 1, 3, 5, 7 completely idle! Fixed in `14`, `16`, and `src/preflight.c` (auto-discovered from `thread_siblings_list`, yielding `[0,1,2,3,4,5,6,7]`).
+`14` and `16` assumed Intel-style adjacent SMT numbering `(0,1), (2,3), ...` and hardcoded `affinity = [0,2,4,6,8,10,12,14]`. Live `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` on this Ryzen 7 9700X shows siblings `(0,8), (1,9), ..., (7,15)` — so the hardcoded list put two threads on cores 0, 2, 4, 6 and left cores 1, 3, 5, 7 completely idle! Fixed in `14`, `16`, and the preflight probe (`src/preflight.zig`, `src/sys/hw_probe.c`; auto-discovered from `thread_siblings_list`, yielding `[0,1,2,3,4,5,6,7]`).
 
 ### C32. M0 live hardware measurements (2026-12-04): DDR5 < 50 GB/s, PCIe 26.5 GB/s, NVMe 4.75 GB/s
 
@@ -202,11 +202,39 @@ First real M0 `quarry preflight` run on this machine measured:
 - **Huge pages:** 2 MiB THP available, `MADV_COLLAPSE` confirmed working.
 - **ZRAM breakdown:** `18.05 GiB` swap in use is `/dev/zram0` holding **9.53 GiB of physical RAM** to compress `17.32 GiB` of swapped pages.
 
+## Sixth pass — built and measured, 2026-12-06
+
+The engine now runs the real checkpoint. Where it went another way than the plan, the measurement decides. Machine: 9700X, DDR5-6000 CL30, RTX 3070 Ti, 30 GB RAM with a busy desktop.
+
+### C33. Experts: one uniform calibrated format, no pack, no allocation
+
+Built: a bitplane experts file (`Q4ZB`, `bpx.zig`), gate_up 3-bit BP3 and down 4-bit Q4 in 128-weight groups, fitted scales weighted by `q4z calib` importance. 12.97 GiB. KL **0.108** nats vs BF16 on `04` (511 positions), 86.5% same top token, ppl 6.357 vs 6.340. Earlier: 3-bit g64 calibrated 0.110, uncalibrated 0.132, 2-bit 0.394, 2/3 mixed 0.312. Per-vector int8 activations: harmless. No rotation, GPTQ, per-expert allocation, QAT or `.qpk` — the old pack pipeline is unused. KL 0.108 misses `04`'s 0.040 target; no gate enforces it.
+
+### C34. KV is BF16, GDN state f32, trunk bf16 or int8
+
+D8's 4-bit KV was not built: BF16, 20 KiB a token. GDN state is f32 (~60 MB), not BF16. The trunk goes to VRAM as bf16, or int8 with an f16 scale per 64 when bf16 does not fit (KL 0.114 vs 0.110); routers stay bf16 (D7). No 6-bit bundled layout.
+
+### C35. Decode is DRAM- and fault-bound, not cache-bound
+
+Trunk resident on the GPU (`devstep.zig`): ~78 round trips a token (was ~330), measured at 964ac0f; 6d7bade moved the attention projections to the GPU for ~20 fewer. Attention core and PLE still on the CPU. Routed experts on the CPU, BP3/Q4 kernels at 176–189 GMAC/s/core in L2 (estimate was 230), DRAM-bound in practice. Best **30.9 tok/s**; 12–31 with memory pressure (expert pages faulted back from disk). `mlock` of experts is built and needs a memlock limit. No VRAM expert cache (C10 stays unmeasured; `21`).
+
+### C36. Prefill: small chunks, experts on the CPU
+
+512-token layer-major chunks, batched GPU trunk, GDN recurrence on the GPU, bitplane experts per token on the CPU: **65 tok/s at 1,275 tokens** (3.7 the same morning). Not 16K chunks, not experts on the GPU.
+
+### C37. PLE ("engram") read from the checkpoint, no row cache
+
+Rows stay BF16 in the checkpoint mmap; `MADV_RANDOM` plus a row prefetch at step start took the PLE layer from 27 ms to ~1 ms a token. No 4-bit table, no 3 GB cache.
+
+### C38. `serve` exists, against `16` §5
+
+OpenAI chat, Anthropic messages and OpenAI Responses (Codex), threaded, keep-alives, resumable prefill, prompt snapshots in memory and on disk (`~/.q4z/cache`). Codex completed a real bug-fix session. Measured dead ends are in `21`.
+
 ## Not errors, but unverified
 
-- **All bandwidth figures.** Spec sheets and microbenchmarks on the same silicon, not this machine.
+- **All bandwidth figures.** DDR5 measured 44–49 GB/s at 4800 (C32); not re-measured at 6000.
 - **Expert-routing skew.** Assumed, never measured. Every VRAM placement decision depends on it.
 - **25 vs 20 TFLOPS for training.** 30% of the 3070 Ti's 87 TFLOPS dense peak is an assumption.
 - **The 32 GB machine already using 17 GB.** Now measured (C21): worse, and the largest unaddressed risk in the whole design.
 - **The 2.0 GB display estimate.** Now measured (C22): 3.31 GiB.
-- **The 50–60% expert-cache hit rate.** Borrowed from a different model on a different machine (Qwen3.6, 1 GiB, 128-token trace). It must be measured on Qwen4 with the replay harness before the 76 tok/s figure is quoted as a promise.
+- **The 50–60% expert-cache hit rate.** Still unmeasured (2026-12-06). Borrowed from a different model on a different machine (Qwen3.6, 1 GiB, 128-token trace). It must be measured on Qwen4 with the replay harness before the 76 tok/s figure is quoted as a promise.

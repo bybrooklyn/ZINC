@@ -1,56 +1,41 @@
 # 09 — Open questions
 
-Things that are decided enough to build on are in `01-decisions.md`. These are the remaining ones, ordered by how much they change the build.
+Things that are decided enough to build on are in `01-decisions.md`. Updated **2026-12-06** against the built engine: answered questions are closed with the answer, the rest are ordered by how much they change the build.
 
-## Blocks the throughput claim
+## Open
 
-0a. **Expert-cache hit rate on Qwen4.** The 50–60% estimate is borrowed from TurboQwenFare's Qwen3.6 trace (1 GiB cache, 128 tokens, 45–50% measured). Run the same replay on our model with a 2.2 GB cache before quoting 76 tok/s. If it lands at 35%, the number is 62; at 55%, 76.
+1. **Memlock limit.** Experts are locked as they load (`mlock2 MLOCK_ONFAULT`, `src/cli/load.zig`), but the default memlock limit is far below the 12.97 GiB file, so the lock fails and decode swings 12–31 tok/s with page faults under memory pressure. Needs `memlock unlimited` in limits.conf (this session: `ulimit -l` 8192 KiB) and a measurement with the lock held.
 
-## Blocks everything
+2. **Attention and PLE on the GPU.** Decode keeps the trunk in VRAM (`devstep.zig`, ~78 round trips a token), but the attention core and the PLE layer still run on the CPU around their own copies. Moving them is the next cut in round trips; unmeasured how much it buys while routed experts dominate.
 
-0. **How much RAM is actually free on a normal working day?** Measured **2026-12-04**: 30 GiB total, 18 GiB used, 11 GiB available, and **16 GiB of a 30 GiB zram device actively swapped**. The full configuration needs 28.3 GB free. This decides which of tiers L0/L1/L2 in `02` we are designing for, and L1/L2 drop the 4-bit KV guarantee. On today's numbers the answer is L3 — nothing fits.
+3. **VRAM expert-cache hit rate.** Never measured on Qwen4 (`sched/expert_cache.zig` exists, unused). The 50–60% estimate is still borrowed from TurboQwenFare. Moot while the desktop holds ~2.7–3.3 GB of VRAM and the per-token trunk already needs int8 to fit (`21`); measure the router histogram before building anything.
 
-   The sub-question has changed shape. It is no longer "is the desktop heavy?" but "what is holding 16 GiB of compressed memory?" A reclaimable leak makes this an L0 machine with a bug; a habitual footprint makes it a 24 GB hardware purchase. Those two conclusions are opposite, and M0 cannot close until they are distinguished.
+4. **MTP from the base model's head.** The OBLITERATED checkpoint has no MTP weights; the base `Qwen/Qwen4-35B-A3B` does. PR #9 (merged 2026-12-06) adds the MTP forward pass and `q4z mtp-accept`. Open: acceptance rate with the base head on the edited trunk, and whether verify is cheap enough — lookup-draft speculation lost (10.8 -> 6.1 tok/s, `21`) because verify reads k tokens of CPU experts.
 
-## Blocks the translator
+5. **Long context on the real model.** Sparse attention past 2,048 tokens is checked on the tiny model only. `tools/needle.py` (`just needle`) exists; no real-model needle run yet. 1M context has not been attempted (BF16 KV is ~2 GB per 100K tokens).
 
-1. **Calibration corpus.** Needs ~1M tokens (4 × 250K chunks, per D14 / C23) of text that resembles what you will actually ask the model to do. Proposal: 50% your own repo + shell history + docs, 30% Python/C/Zig source, 20% technical prose. At 2–3 bits, corpus choice moves KLD more than most architectural decisions. **Need: a directory to point at, and permission to include private code.**
+6. **Calibration corpus.** `q4z calib` works; which text it should see is still a choice (currently not the KL text). Owner's call on including private code.
 
-2. ~~**Name.**~~ **Settled: `qwen4.zig`** (CLI binary `qwen4`).
+7. **Second GPU.** `rocm_hal.c` (alloc/copy) and `intel_hal.c` (device probe) load at runtime; no kernels. Still: no card, no port.
 
-## Affects the pack
+8. **Gate on real tasks or synthetic ones?** No gate exists yet; the only end-to-end check is a Codex session fixing a planted bug.
 
-3. ~~**Domain LoRA as sidecar or merged?**~~ **Settled: removed from scope.** Focus strictly on the base pack (`OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`).
+## Closed
 
-4. **MTP at 4 bits or 3?** 4 bits costs 1.0 GB and gives ~1.3× decode. 3 bits saves 0.25 GB for a probable acceptance-rate drop. I would keep 4 until measured.
-
-5. **Build the 5-level option at all?** 5 levels and 6 levels are the same size (2.667 bpw); 5 needs one shuffle, 6 needs two. If the quality difference between 5 and 6 levels is unmeasurable on our gate, we should ship 5 for the speed. **Needs one experiment during S2.**
-
-6. **Engram at 4 bits or 8?** Unsloth measured Q8_0 engram cutting mean KLD by ~6% versus IQ4_NL. 4 bits is 10 GB on disk; 8 bits is 21.8 GB. Disk is the only cost — the hot cache is RAM-side either way. Leaning 8 bits if the 241 GB free survives.
-
-## Affects the runtime
-
-7. **Does the 2.7 GB spare VRAM go to a hot-expert cache?** Worth +15–20% decode, costs a split dispatch and an extra sync per layer. Phase 3; needs the expert-hit histogram first.
-
-8. **2-bit KV as an experiment?** Saves 2.7 GB, risks the retrieval cliff. I would build the flag, run the needle tests, and default it off.
-
-9. **Speculative depth.** MTP acceptance was measured at 0.89 / 0.68 / 0.48 for depths 1 / 2 / 3. Depth 2 is the recommended sweet spot but costs a deeper draft tree. Needs measurement on this machine.
-
-10. **What is the actual VRAM cost of your three displays?** Estimated 2.0 GB; **measured 3.31 GiB** on 2026-12-04 with no inference running. That eats the expert cache and its headroom in one go, so either the session shrinks or the 1.5 GiB floor binds and `07`'s 76 tok/s drops to 51. Measure again with a browser genuinely open — that is the case the cache has to survive.
-
-## Wants your input, not mine
-
-11. ~~**How much of your work is long-context vs many short turns?**~~ **Settled:** honest **1M context** whenever RAM permits, automatically stepping down to **768K or 512K** (keeping 4-bit KV intact) when the desktop holds RAM, plus `nice -10` priority.
-
-12. ~~**Is determinism required?**~~ **Settled: speed first** (`deterministic = false`, MTP on; flip flag when diffing runs).
-
-13. **Do you want the gate to run on real tasks or synthetic ones?** The 20-step agentic trace test needs a task suite. Using your own repos is more honest but raises the question of what "passing" means for work that has no reference answer.
-
-14. **Is a second GPU actually in scope?** The HAL in `13` is ~200 lines and free to write before the first kernel either way. But a HIP backend is ~10–14 days of kernel work with no card to measure on, which makes it the single largest unforced cost in the project. If an AMD or big-VRAM card is coming, say so now and the first kernel gets written portably.
+- ~~**Free RAM on a normal day (was 0).**~~ 30 GB with a busy desktop runs the 12.97 GiB bitplane experts; the cost is page-fault swings, not refusal. See open item 1.
+- ~~**Name (was 2).**~~ `q4z`, project Zinc (was `qwen4.zig`).
+- ~~**Domain LoRA (was 3).**~~ Out of scope.
+- ~~**MTP at 4 or 3 bits (was 4).**~~ Moot: no MTP weights in the checkpoint. See open item 4.
+- ~~**5-level option (was 5).**~~ Not built. 2-bit (KL 0.394) and 2/3 mixed (0.312) measured too lossy; 3-bit gate_up is the floor.
+- ~~**Engram/PLE at 4 or 8 bits (was 6).**~~ Neither: the PLE rows are read in BF16 from the checkpoint mmap, `MADV_RANDOM` plus a row prefetch at step start (27 -> ~1 ms a token).
+- ~~**2.7 GB spare VRAM for experts (was 7).**~~ There is no spare: the desktop holds ~2.7–3.3 GB and the trunk goes in as int8 (KL 0.114 vs 0.110). See open item 3.
+- ~~**2-bit KV (was 8).**~~ KV is BF16, not 4-bit (20 KiB a token).
+- ~~**Speculative depth (was 9).**~~ No MTP head; see open item 4.
+- ~~**Display VRAM (was 10).**~~ Measured 3.31 GiB (2026-12-04), ~2.7 GB (2026-12-06).
+- ~~**Long-context vs short turns (was 11).**~~ Agent turns: prompt snapshots in memory and on disk (`~/.q4z/cache`) make each turn prefill only what is new.
+- ~~**Determinism (was 12).**~~ Speed first.
 
 ## Known unknowns in the numbers
 
-- Every throughput figure is derived from published microbenchmarks on the same silicon, not measured here.
-- The 25 TFLOPS training assumption is 30% of peak; the 3070 Ti may do better on large batches and worse on expert-group splits.
-- Expert-hit skew is assumed, not measured. If routing is uniform, the hot-expert cache is worthless and item 7 dies.
-- The 16.1 GB pack assumes 1.5 bytes of scale per 128 weights. Real metadata overhead may push it to 16.5.
+- Measured now: decode best 30.9 tok/s, prefill 65 tok/s at 1,275 tokens, experts KL 0.108. Still estimates: anything at long context, any GPU expert cache, DDR5 GB/s at 6000 MT/s.
+- Expert-hit skew is still assumed, not measured (open item 3).

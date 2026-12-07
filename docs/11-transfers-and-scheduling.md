@@ -2,6 +2,8 @@
 
 Question this doc answers: **why not batch the CPU↔GPU traffic, or use zero-copy?**
 
+**Built (2026-12-06):** plain copies and stream waits, no mapped ring, no CUDA graphs. The trunk stays in VRAM within a token (`devstep.zig`); each layer sends x and the router logits down in one copy and the routed sum up: ~78 round trips a token (was ~330). The router runs on the GPU in bf16, not on the CPU (§4). Each selected expert runs whole on one pool thread. MTP and lookup-draft speculation: see `21`.
+
 Short answer: the transfers are 4–8 KB and the cost is *latency*, not bandwidth, so batching them saves almost nothing. Zero-copy is worth doing for the activations and catastrophic for the weights. And the batching that *would* help — several tokens per weight read — is mostly defeated by the fact that this model is sparse: different tokens use different experts, so a batch does not amortise the dominant cost.
 
 ## 1. Why the layers cannot be batched
@@ -64,6 +66,8 @@ Three consequences:
 2. **The router moves to the CPU.** It is 0.5M parameters per layer (1 MB) and ~2 µs of work. Doing it on the CPU means the CPU can dispatch expert fetches the instant the hidden state lands, instead of waiting for a GPU round trip to read logits back. The GPU keeps only attention/GDN and the shared expert.
 3. **Correctness risk.** The router must produce bit-identical top-8 choices to the reference. This is oracle-testable and must be tested: a single flipped expert choice changes the output far more than any quantization error.
 
+*§4 not built.*
+
 ### The hard rule
 
 **Zero-copy applies to activations only, never to weights.** Mapping the 16.1 GB pack into the GPU's address space and reading it over PCIe gives exactly the 17.7 ms/token disaster computed in `02`. The mapped region is a few kilobytes of ring buffer; the pack stays in host DRAM and is read by CPU cores at 70 GB/s.
@@ -75,7 +79,7 @@ Three consequences:
 - **CUDA graphs**: capture the per-layer kernel sequence once, replay per token, update only the expert-index parameters (`cudaGraphExecKernelNodeSetParams`). Launch overhead drops to ~1 µs total.
 - **Persistent megakernel** (one kernel spinning on host flags for the whole token): faster still, but it monopolises the GPU. With two 240 Hz displays the compositor will miss frames. Rejected.
 
-Use graphs. They are safe with a live desktop.
+Use graphs. They are safe with a live desktop. *(Not built.)*
 
 ## 6. The batching that *is* worth doing: experts within a layer
 
@@ -103,6 +107,8 @@ Design:
 Budget: 320 × ~0.3 µs = **0.1 ms**.
 
 ## 8. Revised accounting
+
+*Estimate. Measured decode: best 30.9 tok/s, experts DRAM-bound.*
 
 | Item | Phase 1 | With §4–§7 |
 |---|---|---|

@@ -2,6 +2,8 @@
 
 "Context is not free" — correct, and it is the second-largest line item after the weights. Here is the whole bill at 1M tokens, and the one place where compression is actively dangerous.
 
+**Built (2026-12-06):** planned 4-bit KV; built **BF16 KV**, 20 KiB a token (100K tokens ≈ 2 GB, 1M ≈ 20 GB — does not fit). GDN state **f32** (~60 MB), not BF16. The model's own sparse attention (past 2,048 tokens) runs on the CPU and is checked on the tiny model only; no superkeys, no fp16 window, no 1M run. PLE rows read in BF16 from the checkpoint mmap, no row cache. The tables below are the plan.
+
 ## The bill
 
 | Item | bytes/token | @1M | Where it lives | Precision |
@@ -16,6 +18,8 @@
 Compare: unquantized KV would be 21.5 GB, FP8 would be 10.5 GB. We are at 5.7 GB, and 2.7 GB of that could be removed — see the warning below.
 
 ## The KV scheme
+
+*Not built; `src/kv/kv4.zig` is unit-tested but unused.*
 
 ### Keys: 4-bit, rotated, per-channel
 
@@ -44,7 +48,7 @@ The 30 Gated DeltaNet layers each keep a 128×128 matrix per value head. Total: 
 
 The 2026 joint study measured what happens if you compress it: **4-bit state costs ~1 nat**, versus ≤0.03 nats for 4-bit KV. On an 8-bit state, GSM8K dropped 0.600 → 0.345 unless error feedback was added.
 
-So: **BF16, untouched, 32 MiB.** There is no scenario where saving 16 MB is worth a nat. This is also the answer to "what if we optimize that too" — the state is already almost free; the KV cache is where the bytes are.
+So: **BF16, untouched, 32 MiB.** *(Built: f32, untouched, ~60 MB.)* There is no scenario where saving 16 MB is worth a nat. This is also the answer to "what if we optimize that too" — the state is already almost free; the KV cache is where the bytes are.
 
 If the state ever needs compressing (it will not), the correct method is LeapQuant: per-window quantization with high-precision compensator tokens, near-lossless at 8 bits.
 
@@ -68,6 +72,8 @@ Prefill builds the superkeys once as tokens arrive: 262,144 blocks × 128 dims �
 
 ## PLE: on disk, with a row cache
 
+*Built differently: the n-gram table (~38 GB BF16) stays in the checkpoint mmap with `MADV_RANDOM`; the 16 rows a token are prefetched at step start (27 -> ~1 ms a token). No 4-bit table, no cache.*
+
 20.5B parameters in decoder layer 2, read 16 rows at a time. At 4 bits, 10.25 GB. It cannot live in RAM next to a 16 GB pack and a 6 GB context.
 
 Per token, 16 rows are looked up. At 4 bits each row is ~1 KB → 16 KB of random reads per token. NVMe does that in ~30 µs. Even at 100 tok/s that is 0.3% of the time budget.
@@ -77,6 +83,8 @@ A 3 GB hot-row cache in RAM covers the rows that recur in your sessions (identif
 It is a cache, not a correctness requirement — a miss costs one 4 KB NVMe read, ~100 µs, which is 1% of a token.
 
 ## Measurement plan
+
+*None run on the real model yet; `tools/needle.py` exists.*
 
 The KV scheme is not real until these pass:
 

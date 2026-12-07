@@ -1,9 +1,11 @@
 # 08 — Kernels and native codegen
 
+**Built (2026-12-06):** CPU kernels: BP3 and BP2 in hand-written Zen 5 assembly (`src/cpu/*_zen5.S`, used in release) with C AVX-512 fallbacks, Q4 in C intrinsics (`gemv_q4_avx512.c`); scalar oracles in `src/oracle/`, bit-exact. BP3/Q4 run at 176–189 GMAC/s/core in L2 (`q4z bench`; estimate was 230–300), DRAM-bound in decode. int8 VNNI activations measured no gain (`21`). GPU: CUDA C built to PTX (`src/gpu/matvec.cu`), bf16/int8 matvecs and batched multiplies plus trunk kernels for GDN and hyper-connections; the GPU never touches routed experts (the shared expert is in VRAM). No autotune, no `gemm_bp3`, `attention_kv4`, `indexer_scan2` or `lm_head_q6`.
+
 ## The build
 
 ```
-zig build -Dcpu=native -Doptimize=ReleaseFast
+zig build -Dcpu=native -Doptimize=ReleaseFast   # built: zig build --release=fast (native is Zig's default target)
 ```
 
 `-Dcpu=native` is correct here *because the binary never leaves this machine*. That is the entire reason we own the format. It exposes the full Zen 5 feature set:
@@ -32,6 +34,8 @@ One caveat that matters for the gate: **do not enable FP reassociation** on the 
 Rule: **no hand-written assembly ships without a scalar oracle that it matches bit-for-bit** on random, all-zero, all-max, and subnormal inputs. Assembly is a liability with a short half-life; it earns its place with a measurement, not an opinion.
 
 ## Kernel inventory
+
+*Plan; see the status above for what exists.*
 
 | Kernel | Shape | Path | Target |
 |---|---|---|---|
@@ -69,6 +73,8 @@ Three `vpdpbusd` per 64 weights (128 weights = 48 B across 3 planes), no table, 
 
 ## GPU path
 
+*Not built: experts stay on the CPU in prefill too (`10` C36).*
+
 Prefill and GPU-cached experts read the **exact same packed bitplane bytes** as the CPU path (`03-quantization-format.md`, `10` C25). Three 1-bit planes per 128 weights = 48 bytes = exact 3.000 bpw, so PCIe traffic is identical to bundled 3-bit, and warp lanes unpack bits directly in registers (`(p0 >> lane) & 1`) with no unaligned cross-byte shifts:
 
 ```
@@ -78,6 +84,8 @@ load 3 packed bitplanes (48 B / 128 w) → extract bits to fp16 lanes → mma.sy
 At 16K-token chunks the weights are read once per chunk and reused across 16K tokens, which is why the chunk size (not the kernel) dominates prefill performance.
 
 ## Autotune
+
+*Not built.*
 
 At install time, after repack, run every CPU kernel over 12 candidate tile shapes and pick the best per (kernel, shape) pair. Store the result as a 40-byte table in a per-machine sidecar next to the pack, **not** inside it — the pack stays device-neutral (`13`, D22).
 

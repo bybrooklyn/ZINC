@@ -2,6 +2,8 @@
 
 Two artifacts are referenced throughout these documents but were never specified: the **routing trace** (the 500 MB the cache decision depends on) and the **per-machine profile** (the autotune table that must not live in the pack). Both are small, both are versioned, both are checksummed, and neither is part of `.qpk`.
 
+**Status 2026-12-06:** `.qtrace` has a header/record codec in `src/trace/trace.zig` (unit-tested); the engine never writes a trace and there is no `replay` verb. `.qprof` and `$QUARRY_HOME` were not built: the binary is `q4z`, state lives in `~/.q4z/` (`models/`, `cache/` for prompt snapshots, `toolchain/`). The sample values below are placeholders, not measurements.
+
 ## 1. `.qtrace` — routing trace
 
 Produced by the scheduler at one write per layer, buffered into 64 KB blocks, flushed on token boundaries. Cost when enabled: one `memcpy` of 320 bytes per token, ~0.05% of a token.

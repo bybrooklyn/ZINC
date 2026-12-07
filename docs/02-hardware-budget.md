@@ -1,11 +1,13 @@
 # 02 — Hardware and budget
 
+**Status 2026-12-06:** the tier, RAM and VRAM tables below are the pre-code plan. What runs: 12.97 GiB bitplane experts in RAM, BF16 KV (20 KiB a token), trunk in VRAM as bf16 or int8 (the desktop holds ~2.7 GB), no expert cache, no pack. Decode best 30.9 tok/s, 12–31 under memory pressure; prefill 65 tok/s at 1,275 tokens (`10` C33–C37).
+
 ## The machine
 
 | Component | Detail | Consequence |
 |---|---|---|
 | CPU | Ryzen 7 9700X, 8C/16T, Zen 5, ~5.5 GHz boost, 32 MiB L3 | Full-width 512-bit AVX-512 (unlike Zen 4's double-pumped units). `vpermt2w`, `vpdpbusd`, VBMI2, AVX-512 BF16, and F16C are present (no AVX-512 FP16; fp16 scales convert via `vcvtph2ps`). |
-| RAM | 32 GB DDR5 (user-locked) | **The binding constraint. See the warning below.** ~70 GB/s if running at 6000 MT/s. |
+| RAM | 32 GB DDR5 (30 GiB usable), now DDR5-6000 CL30 | **The binding constraint. See the warning below.** Measured 44–49 GB/s at 4800 (`10` C32); not re-measured at 6000. |
 | GPU | RTX 3070 Ti, 8 GB GDDR6X, 608 GB/s | 8 GB total, and three displays take ~2 GB before anything loads — **measured 3.31 GiB** |
 | Displays | 2 × 1440p @ 240 Hz + 1 × 1080p @ 100 Hz | ~2.0 GB VRAM estimated; rising with browser tabs. |
 | Disk | 1.9 TB NVMe, ~241 GB free on `/home` | BF16 teacher is 113 GB. Fits, with ~110 GB to spare. |
@@ -38,7 +40,7 @@ smem -rs uss | head                         # USS if installed; RSS double-count
 systemd-cgtop -m --depth=3                  # or: which cgroup is growing
 ```
 
-Then re-measure after a normal working day and pick a tier:
+Then re-measure after a normal working day and pick a tier. *(Superseded 2026-12-06: no tiers were built; the engine runs on the busy desktop and pays in page faults, `09` item 1.)*
 
 | Tier | Free RAM | Config | Decode |
 |---|---|---|---|
@@ -75,17 +77,19 @@ At L1 and below, the 4-bit KV promise is broken and the retrieval gate must be r
 | Item | GB | Why it is there |
 |---|---|---|
 | Displays + compositor | 2.0 est., **3.31 measured** | 2×1440p240 + 1080p100 plus whatever the desktop session holds. Measured 2026-12-04 on an idle-ish session; rises with browser tabs. |
-| Trunk (attention, GDN, router, shared expert) | 0.94 | Runs every token; latency-critical |
+| Trunk (attention, GDN, router, shared expert) | 0.94 (built: 4.3 GiB of bf16 per-token weights incl. `lm_head`, int8 when it does not fit) | Runs every token; latency-critical |
 | `lm_head` | 0.38 | 381 MB read per token; on CPU it would cost 5.4 ms |
-| MTP head | 1.0 | Speculative decoding, ~1.3× decode |
+| MTP head | 1.0 | Speculative decoding, ~1.3× decode. *Not built: no MTP weights in the checkpoint.* |
 | Indexer superkeys (2-bit, 1M tokens, 4-token blocks) | 0.08 | Scanned every token; in VRAM the scan is 0.13 ms |
 | Recent-KV window (fp16, 4K tokens) | 0.08 | Exact attention for the tail |
 | Activations / workspace | 0.6 | Chunked prefill, kernel scratch |
-| **Expert cache** | **2.2** | ~1,600 experts at 3.5 bits = 15.6% of the pool. See below. |
+| **Expert cache** | **2.2** (not built) | ~1,600 experts at 3.5 bits = 15.6% of the pool. See below. |
 | **Total** | **7.28** (8.59 at measured display usage) | |
 | **Spare** | **0.72** (negative on this box) | Thin on purpose. The cache auto-shrinks to 1.5 GB if preflight finds the desktop using more than 2.1 GB — and it measured **3.31 GB**, so on today's machine the cache would land at its floor or disable itself. This is the whole reason preflight sizes the cache instead of the doc doing it. |
 
 ### Why the expert cache is back
+
+*2026-12-06: not built. No VRAM is left after the trunk (`21`); the hit rate is still unmeasured.*
 
 The first draft of this doc called a VRAM expert cache worthless, assuming uniform routing: 2 GB holds 36 of 256 experts per layer, 14% of calls, not worth the split dispatch.
 
@@ -127,13 +131,13 @@ Naive 2K-token chunks re-read the whole 16.1 GB pack once per chunk: 512 passes 
 | **16,384** | **64** | **1.0 TB** | **41 s** |
 | 32,768 | 32 | 0.5 TB | 21 s (workspace-limited) |
 
-**Settled: 16K chunks**, where the copy hides under the math.
+**Planned: 16K chunks.** *Built: 512-token chunks with experts on the CPU, so no weight crosses PCIe per chunk (`10` C36).*
 
 ## What must be measured before any number is trusted
 
 1. ~~`free -h` and swap state on a normal working day~~ **partly done 2026-12-04, and it failed**: 18 GiB used, 16 GiB swapped, tier L3. Still open: find the leak, then re-measure.
-2. DDR5 triad bandwidth (expect 62–72 GB/s at 6000 MT/s; 4800 costs 20%).
-3. PCIe 4.0 pinned-memory copy (expect 22–26 GB/s).
+2. DDR5 triad bandwidth (expect 62–72 GB/s at 6000 MT/s; 4800 measured 44–49). Re-measure at 6000.
+3. ~~PCIe 4.0 pinned-memory copy~~ measured 26.5 GB/s (`10` C32).
 4. ~~Actual VRAM used with all three displays plus a real browser~~ **measured 3.31 GiB**; still open: repeat with a browser actually open, since that is the case the cache has to survive.
 5. Expert-hit histogram: run 1M tokens of your corpus through the router, count per-expert use per layer.
-6. Which memory clock the DIMMs actually run at (`sudo dmidecode -t memory`) — item 2 assumes 6000 MT/s and every throughput number inherits that assumption.
+6. ~~Which memory clock the DIMMs run at~~ DDR5-6000 CL30 (2026-12-06).

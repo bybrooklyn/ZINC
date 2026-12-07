@@ -1,5 +1,7 @@
 # 03 — Quantization format
 
+**Built (2026-12-06):** experts only, uniform: gate_up 3-bit BP3 (the bitplane identity below), down 4-bit Q4, 128-weight groups, fitted scales weighted by `q4z calib` importance, in an experts file (`Q4ZB`, `src/qwen4/bpx.zig`) beside the BF16 checkpoint. 12.97 GiB, KL 0.108 vs BF16. No 2.67-bit tier, no per-expert allocation, no 6-bit trunk (the trunk is bf16, or int8 in VRAM), no `.qpk`. The rest of this doc is the plan.
+
 ## Level counts: what is actually achievable
 
 Six levels is 2.585 bits *only as an information-theoretic limit*. To store it you must pack whole symbols into bytes or words.
@@ -63,6 +65,8 @@ So the honest framing is: **we did not shrink the model by choosing 8 levels —
 
 ## Per-expert allocation
 
+*Not built (2026-12-06).*
+
 Sensitivity is measured, not guessed.
 
 1. For each expert, compute the KL divergence between the full-precision block output and the block output with *only that expert* quantized to each candidate width (2, 3, 4 bits). This is the `ε` term from the MxMoE formulation, but evaluated on KLD instead of an F-norm.
@@ -73,6 +77,8 @@ Sensitivity is measured, not guessed.
 Anti-pattern, recorded so we do not do it: a 2026 study allocated precision by route-phase statistics and got *worse* p99 KLD (0.44 → 0.49). Statistics about routing are not statistics about error.
 
 ## Pack layout (`.qpk`)
+
+*Superseded 2026-12-06: `q4z pack` still writes this, but the engine cannot load it and its quality was never measured.*
 
 ```
 header (device-neutral; per-machine fingerprint and autotune live in <pack>.qprof)
@@ -97,6 +103,8 @@ One layout is stored per tensor — **never** duplicate copies of the same exper
 Group size is 128 along the reduction dimension; scales are plain fp16 per group (**2 bytes per 128 weights = +0.125 bpw**, or ~0.57 GB across 36.3B parameters; optional 512-weight fp16 super-scale + 128-weight uint8 sub-scale saves 0.14 GB at 1.5 bytes/group = +0.094 bpw if needed).
 
 ## Tensor-level plan
+
+*Plan. Built: experts 12.97 GiB (BP3 + Q4); everything else BF16 from the checkpoint; no MTP block (not in the checkpoint).*
 
 | Tensor | Bits | Layout | Params | GB |
 |---|---|---|---|---|
