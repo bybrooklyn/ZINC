@@ -157,6 +157,29 @@ test "kv room: a session switches at the edge, refuses past it, and starts over 
     try testing.expectError(error.ContextTooLargeForMemory, s.generate(gpa, &p, 2, null, .{}));
 }
 
+test "kv room: a new conversation does not start from a switched (NVFP4) shared prefix" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var p: [40]u32 = undefined;
+    for (&p, 0..) |*x, i| x.* = @intCast((i * 37 + 5) % 250);
+    var cache = @import("prefix_cache.zig").Cache.init(gpa, std.math.maxInt(usize));
+    defer cache.deinit();
+    cache.min_len = 8;
+    var a = try model_zig.Session.init(gpa, &t.model, null);
+    defer a.deinit();
+    _ = try t.model.prefill(&a.st, p[0..16], false, null);
+    try kv_room.toNvfp4(&a.st, &t.model); // a long conversation that switched
+    try cache.put(&a.st, p[0..16]);
+    var b = try model_zig.Session.init(gpa, &t.model, null);
+    defer b.deinit();
+    b.prefixes = &cache;
+    const r = try b.reuse(p[0..30]);
+    try testing.expectEqual(KvCodec.bf16, b.st.kv_codec); // below the threshold: exact
+    try testing.expectEqual(@as(usize, 0), r.start);
+}
+
 test "kv room: RAM the warm start's experts copy will take is not free" {
     var t: Tiny = undefined;
     try t.init();

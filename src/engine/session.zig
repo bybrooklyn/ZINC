@@ -142,7 +142,8 @@ pub const Session = struct {
         var start: usize = 0;
         var kept = true;
         const own = if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) self.history.items.len else 0;
-        const shared = if (self.prefixes) |pc| pc.match(prompt, images) else null;
+        // not one a switched conversation left (kv_room): this one starts in its own codec
+        const shared = if (self.prefixes) |pc| (if (pc.match(prompt, images)) |e| (if (e.snap.codec == self.kv_base) e else null) else null) else null;
         const snap_len = if (self.snap != null and extends(self.snap_tokens.items, prompt)) self.snap_tokens.items.len else 0;
         if (own > 0 and (shared == null or shared.?.len <= own)) {
             start = own;

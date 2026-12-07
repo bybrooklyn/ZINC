@@ -308,7 +308,8 @@ pub const Scheduler = struct {
         };
         t.fed = end;
         if (end == mk) {
-            s.cache.put(&ss.st, t.prompt[0..end]) catch {};
+            // a state switched to NVFP4 (kv_room) is no start for other conversations
+            if (ss.st.kv_codec == ss.kv_base) s.cache.put(&ss.st, t.prompt[0..end]) catch {};
             _ = s.marks.remove(t);
         }
         t.take();
