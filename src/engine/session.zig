@@ -3,6 +3,7 @@ const model_zig = @import("model.zig");
 const spec = @import("spec.zig");
 const sampler = @import("../tok/sampler.zig");
 const Snapshot = @import("snapshot.zig").Snapshot;
+const ttft = @import("ttft.zig");
 const disk_cache = @import("disk_cache.zig");
 const prefill = @import("prefill.zig");
 const verify_dev = @import("verify_dev.zig");
@@ -247,6 +248,8 @@ pub const Session = struct {
         }
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.max_context) return error.ContextTooLong;
+        ttft.ensure();
+        const lookup_start = ttft.now();
         // prefill runs on the CPU state; the device step is for decode only (set below)
         const saved_dev = self.st.dev;
         self.st.dev = null;
@@ -270,6 +273,8 @@ pub const Session = struct {
         }
         if (options) |o| if (o.alt) |a| if (a.prompt) |begin| begin(a.ctx, prompt[0..start], kept);
         const pos0 = self.st.pos;
+        ttft.add(.lookup, lookup_start);
+        ttft.note(prompt.len - start, start, 0, "");
         const prompt_start = self.usageNow();
         var logits = (self.model.prefillFed(&self.st, prompt[start..], true, self.output, sink) catch |e| {
             if (e == error.ClientDisconnected or e == error.SocketWriteFailed) {
@@ -287,16 +292,20 @@ pub const Session = struct {
             return e;
         }).?;
         if (self.generation_usage) |usage| usage.prompt_ns = self.generationNow() - prompt_start;
+        const snap_start = ttft.now();
         try self.endPrompt(prompt, start);
         if (drafter) |d| if (d.mark) |m| m(d.ctx);
 
+        ttft.add(.snapshot, snap_start);
         // decode on the GPU-resident trunk: its GDN state goes over now and comes back after.
         // Speculation verifies there too (verify_dev.zig), unless traced, calibrating or
         // ZINC_HOST_VERIFY=1 (the host batch, for A/B).
         const host_verify = self.st.trace != null or self.st.calib != null or std.c.getenv("ZINC_HOST_VERIFY") != null;
         const dev = if (options == null or !host_verify) saved_dev else null;
         self.st.dev = dev;
+        const push_start = ttft.now();
         if (dev) |d| try d.push(&self.st);
+        ttft.add(.push, push_start);
         defer if (dev) |d| d.pull(&self.st) catch {};
         defer self.st.decode_profile = null;
         const budget = @min(max_tokens, self.max_context - prompt.len);
@@ -325,6 +334,7 @@ pub const Session = struct {
                 if (next == s) break;
             }
             self.recordWork(work_start);
+            ttft.report();
             on_token(ctx, next) catch |e| {
                 if (e == error.StopSequence) break; // the client's stop string: a normal end
                 return e;
@@ -427,6 +437,7 @@ pub const Session = struct {
         var snapshot: ?Snapshot = null;
         defer if (snapshot) |*snap| snap.deinit();
 
+        ttft.report();
         on_token(ctx, last) catch |e| {
             if (e == error.StopSequence) return 0; // the caller's stop: a normal end
             return e;

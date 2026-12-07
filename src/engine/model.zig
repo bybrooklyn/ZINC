@@ -6,6 +6,7 @@ const hyper = @import("hyper.zig");
 const ple = @import("ple.zig");
 const gdn = @import("gdn.zig");
 const attn = @import("attn.zig");
+
 const moe = @import("moe.zig");
 const state = @import("state.zig");
 const prefill_zig = @import("prefill.zig");
@@ -51,6 +52,7 @@ pub const kld = @import("kld.zig");
 pub const bpx = @import("bpx.zig");
 pub const rot = @import("rot.zig");
 pub const devstep = @import("devstep.zig");
+pub const ttft = @import("ttft.zig");
 pub const calib = @import("calib.zig");
 pub const gptq_layer = @import("gptq_layer.zig");
 pub const xerr = @import("xerr.zig");
@@ -440,6 +442,7 @@ pub const Model = struct {
     pub fn prefillFed(self: *const Model, st: *State, tokens: []const u32, want_logits: bool, output: ?RestrictedOutput, sink: ?prefill_zig.Sink) !?[]const f32 {
         if (tokens.len == 0) return null;
         if (st.trace != null or tokens.len == 1) {
+            ttft.note(0, 0, 0, "steps");
             var out: ?[]const f32 = null;
             for (tokens, 0..) |*t, i| {
                 out = try self.stepWithOutput(st, t.*, want_logits and i + 1 == tokens.len, output);
@@ -450,6 +453,8 @@ pub const Model = struct {
         for (tokens) |t| if (t >= self.cfg.vocab_size) return Error.TokenOutOfRange;
         try prefill_zig.run(self, st, tokens, @max(1, st.prefill_chunk), null, null, sink);
         if (!want_logits) return null;
+        const t0 = ttft.now();
+        defer ttft.add(.head, t0);
         return self.head(st, output);
     }
 
@@ -503,6 +508,7 @@ test {
     _ = @import("xrot_test.zig");
     _ = @import("xpf_test.zig");
     _ = @import("pf_attn_test.zig");
+    _ = @import("ttft_test.zig");
     _ = @import("linalg.zig");
     _ = @import("gptq.zig");
     _ = @import("refine.zig");

@@ -837,6 +837,9 @@ const sse_headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache
 
 /// Request body -> prompt token ids. `thinking` says the prompt ends inside an open <think>.
 fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options) !Prompt {
+    engine.ttft.begin();
+    const t0 = engine.ttft.now();
+    defer engine.ttft.add(.tokenize, t0);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const prompt = try chat.encode(arena.allocator(), api, body, opts);

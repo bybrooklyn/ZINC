@@ -16,6 +16,7 @@ const attn = @import("attn.zig");
 const moe = @import("moe.zig");
 const xpf = @import("xpf.zig");
 const PfAttn = @import("pf_attn.zig").PfAttn;
+const ttft = @import("ttft.zig");
 const Ptr = hal.DevPtr;
 const off = Dev.off;
 const grid = Dev.grid;
@@ -124,6 +125,9 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const H4 = H * c.hc_count;
     const E = c.num_experts;
     const gpu = d.gpu;
+    const t_setup = ttft.now();
+    const prof0 = Prof.take(st, gpu);
+    defer Prof.take(st, gpu).since(prof0);
     try gpu.segEnd();
     const graphs = gpu.graphs_on;
     gpu.graphs_on = false; // chunk sizes vary
@@ -158,8 +162,12 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const warming = warm.begin(m, st, tokens, per);
     defer if (warming) warm.stop();
     var done: usize = 0;
+    ttft.add(.setup, t_setup);
+    ttft.note(0, 0, (tokens.len + per - 1) / per, if (xp != null and tokens.len >= xp.?.min_tokens) "GPU trunk, streamed experts" else "GPU trunk, CPU experts");
     while (done < tokens.len) {
         if (warming) warm.advance(done);
+        const t_chunk = ttft.now();
+        defer ttft.add(.chunks, t_chunk);
         const chunk = tokens[done..@min(tokens.len, done + per)];
         const n = chunk.len;
         const p0 = st.pos;
@@ -252,8 +260,32 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         done += n;
         if (st.chunk_hook) |h| try h.f(h.ctx);
     }
+    const t_fin = ttft.now();
+    defer ttft.add(.finish, t_fin);
     try d.pull(st);
 }
+
+/// Prefill's inner timers at a point, for ZINC_TTFT_PROF's breakdown.
+const Prof = struct {
+    busy: u64,
+    moe: u64,
+    attn: u64,
+    gdn: u64,
+    ple: u64,
+    hyper: u64,
+    fn take(st: *const State, gpu: anytype) Prof {
+        const p = st.prof;
+        return .{ .busy = gpu.busy_ns, .moe = p.moe, .attn = p.attn, .gdn = p.gdn, .ple = p.ple, .hyper = p.hyper };
+    }
+    fn since(now_: Prof, then: Prof) void {
+        ttft.addInner(.gpu_wait, now_.busy - then.busy);
+        ttft.addInner(.experts, now_.moe - then.moe);
+        ttft.addInner(.attn, now_.attn - then.attn);
+        ttft.addInner(.gdn, now_.gdn - then.gdn);
+        ttft.addInner(.ple, now_.ple - then.ple);
+        ttft.addInner(.hyper, now_.hyper - then.hyper);
+    }
+};
 
 /// b.y = layer li's routed experts for the chunk: routed on the CPU, experts [0, eg)
 /// streamed to the GPU, the rest on the CPU meanwhile.

@@ -114,9 +114,12 @@ pub const Engine = struct {
         var arena_state = std.heap.ArenaAllocator.init(e.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        engine.ttft.begin();
+        const t_tok = engine.ttft.now();
         const body = try convo.toJson(arena);
         const p = try chat.encode(arena, .openai, body, .{ .ascii_only = e.ascii_only });
         var ids = try e.tok.encodeSegments(arena, p.segments);
+        engine.ttft.add(.tokenize, t_tok);
         const images = try e.expandImages(arena, &ids, p.images);
         const s = e.session;
         if (ids.len >= s.max_context) return error.ContextTooLong;
