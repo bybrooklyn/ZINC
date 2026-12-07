@@ -8,7 +8,7 @@ const waitExit = @import("../sys/shutdown_test.zig").waitExit;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
-fn freePort() !u16 {
+pub fn freePort() !u16 {
     const s = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
     defer _ = c.close(s);
     var addr: c.sockaddr.in = .{ .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
@@ -26,9 +26,24 @@ fn connectTo(port: u16) c.fd_t {
     return -1;
 }
 
+/// A connection once the child listens (it loads the model first), reads timing out at 30 s.
+pub fn connectWait(port: u16) c.fd_t {
+    for (0..2000) |_| {
+        const s = connectTo(port);
+        if (s >= 0) {
+            var tv: c.timeval = .{ .sec = 30, .usec = 0 };
+            _ = c.setsockopt(s, c.SOL.SOCKET, c.SO.RCVTIMEO, &tv, @sizeOf(c.timeval));
+            return s;
+        }
+        var ts: c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = c.nanosleep(&ts, null);
+    }
+    return -1;
+}
+
 /// A model dir: the tiny checkpoint with no stop token it can sample (so the reply runs
 /// until stopped) and a tokenizer for it.
-fn modelDir(io: std.Io, dir: std.Io.Dir, gpa: std.mem.Allocator) !void {
+pub fn modelDir(io: std.Io, dir: std.Io.Dir, gpa: std.mem.Allocator) !void {
     const cfg = try std.mem.replaceOwned(u8, gpa, testdata.config, "\"eos_token_id\": 7", "\"eos_token_id\": 318");
     defer gpa.free(cfg);
     try std.testing.expect(!std.mem.eql(u8, cfg, testdata.config));
@@ -42,7 +57,7 @@ fn modelDir(io: std.Io, dir: std.Io.Dir, gpa: std.mem.Allocator) !void {
     try dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = t.written() });
 }
 
-fn child(home: [:0]const u8, model: []const u8, port: u16, log: [:0]const u8) noreturn {
+pub fn child(home: [:0]const u8, model: []const u8, port: u16, log: [:0]const u8) noreturn {
     const f = c.open(log, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(c.mode_t, 0o644));
     if (f >= 0) _ = c.dup2(f, 1);
     if (f >= 0) _ = c.dup2(f, 2);
