@@ -22,7 +22,9 @@ pub const Session = struct {
     tokens_generated: u64 = 0,
     /// The last reply stopped because it reached max_tokens (or the context), not on its own.
     truncated: bool = false,
-    /// Optional verifier. Tracing and calibration use ordinary decoding.
+    /// Optional verifier. Tracing and calibration use ordinary decoding. Decode then runs on
+    /// the host (no device step). Sampling verifies any drafter's tokens, MTP's included, as
+    /// point masses (sampler.verify); greedy output equals plain decoding.
     speculative: ?spec.Options = null,
     spec_stats: spec.Stats = .{},
     prefix_reuses: u64 = 0,
@@ -156,7 +158,8 @@ pub const Session = struct {
             if (prompt.len - start >= 1024) disk_cache.save(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch {};
         }
 
-        // decode on the GPU-resident trunk: its GDN state goes over now and comes back after
+        // decode on the GPU-resident trunk: its GDN state goes over now and comes back after.
+        // Speculation verifies on the host, where the batch exposes each position's streams.
         const dev = if (self.speculative == null) saved_dev else null;
         self.st.dev = dev;
         if (dev) |d| try d.push(&self.st);
@@ -230,6 +233,11 @@ pub const Session = struct {
         defer alloc.free(tokens);
         const logits = try alloc.alloc(f32, try std.math.mul(usize, cap + 1, V));
         defer alloc.free(logits);
+        // the main model's final streams of each verified position, for an MTP drafter
+        const d = options.drafter;
+        const rows = try alloc.alloc(f32, if (d.accept != null) (cap + 1) * self.st.streams.len else 0);
+        defer alloc.free(rows);
+        if (d.begin) |begin| begin(d.ctx, self.st.streams);
         var snapshot: ?Snapshot = null;
         defer if (snapshot) |*snap| snap.deinit();
 
@@ -250,8 +258,9 @@ pub const Session = struct {
             var k: usize = 0;
             while (k < proposed and out[k] < V) : (k += 1) {}
             tokens[0] = last;
-            const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, &snapshot);
+            const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot);
             self.history.appendSliceAssumeCapacity(tokens[0..round.consumed]);
+            if (d.accept) |accept| accept(d.ctx, tokens[0..round.consumed], rows[0 .. round.consumed * self.st.streams.len]);
             self.spec_stats.rounds += 1;
             self.spec_stats.drafted += proposed;
             self.spec_stats.accepted += round.accepted;
@@ -277,6 +286,7 @@ pub const Session = struct {
         tokens: []u32,
         k: usize,
         logits: []f32,
+        rows: []f32,
         snapshot: *?Snapshot,
     ) !Round {
         // Save one copy of the recurrent buffers per batch. On rejection,
@@ -287,7 +297,9 @@ pub const Session = struct {
             snapshot.*.?.save(&self.st);
         }
         const V = self.model.cfg.vocab_size;
-        try self.model.decodeBatch(&self.st, tokens[0 .. k + 1], logits[0 .. (k + 1) * V]);
+        const W = self.st.streams.len;
+        const streams = if (rows.len > 0) rows[0 .. (k + 1) * W] else null;
+        try self.model.decodeBatchStreams(&self.st, tokens[0 .. k + 1], logits[0 .. (k + 1) * V], streams);
 
         var accepted: usize = 0;
         var position: usize = 0;
@@ -614,6 +626,164 @@ test "the prompt-lookup drafter leaves greedy output unchanged" {
     defer gpa.free(got);
     try testing.expectEqualSlices(u32, expected, got);
     try testing.expect(s.spec_stats.drafted > 0);
+}
+
+/// The tiny model's random MTP head; the checkpoint reads the file bytes in `arena`.
+const TinyMtp = struct {
+    arena: std.heap.ArenaAllocator,
+    ckpt: model_zig.Checkpoint,
+    head: model_zig.Mtp,
+    drafter: spec.MtpDrafter,
+
+    fn init(self: *TinyMtp, gpa: std.mem.Allocator, model: *const model_zig.Model) !void {
+        self.arena = .init(gpa);
+        self.ckpt = model_zig.Checkpoint.init(gpa);
+        try self.ckpt.addSafetensors(try @import("mtp.zig").tinyMtpFile(self.arena.allocator(), model.cfg));
+        self.head = try model_zig.Mtp.init(gpa, model, &self.ckpt);
+        self.drafter = try spec.MtpDrafter.init(gpa, &self.head);
+    }
+
+    fn deinit(self: *TinyMtp, gpa: std.mem.Allocator) void {
+        self.drafter.deinit(gpa);
+        self.head.deinit();
+        self.ckpt.deinit();
+        self.arena.deinit();
+    }
+};
+
+test "MTP drafts leave greedy output, stops and max_tokens unchanged at depths 1..4" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var mtp: TinyMtp = undefined;
+    try mtp.init(gpa, &model);
+    defer mtp.deinit(gpa);
+
+    const prompts = [_][]const u32{ &.{ 11, 22, 33, 44, 55 }, &.{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 }, &.{200} };
+    for (prompts) |prompt| {
+        var plain = try Session.init(gpa, &model, null);
+        defer plain.deinit();
+        const free_run = try plain.generate(gpa, prompt, 20, null, .{});
+        defer gpa.free(free_run);
+        try testing.expect(free_run.len >= 4);
+        for ([_]?u32{ null, free_run[2] }) |stop| {
+            for ([_]usize{ 2, 3, 20 }) |max_tokens| {
+                const expected = try plain.generate(gpa, prompt, max_tokens, stop, .{});
+                defer gpa.free(expected);
+                for (1..5) |depth| {
+                    var s = try Session.init(gpa, &model, null);
+                    defer s.deinit();
+                    s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = depth };
+                    const got = try s.generate(gpa, prompt, max_tokens, stop, .{});
+                    defer gpa.free(got);
+                    try testing.expectEqualSlices(u32, expected, got);
+                    try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+                    try testing.expectEqual(plain.st.pos, s.st.pos);
+                    try testing.expectEqual(plain.truncated, s.truncated);
+                    const stats = s.spec_stats;
+                    try testing.expectEqual(expected.len -| 1, stats.tokens);
+                    try testing.expect(stats.accepted <= stats.drafted and stats.drafted <= stats.rounds * depth);
+                    if (expected.len >= 2) {
+                        try testing.expect(stats.rounds > 0);
+                        // one teacher-forced MTP entry per position consumed since the reply began
+                        try testing.expectEqual(s.history.items.len - prompt.len, mtp.head.state.pos);
+                    }
+                    if (max_tokens > 2 and expected.len > 2) try testing.expect(stats.drafted > 0);
+                }
+            }
+        }
+    }
+}
+
+/// Proposes the known greedy continuation (wrong at the end every other round) while the
+/// MTP drafter runs alongside on the same hooks, so rounds accept 0..k tokens.
+const OracleMtp = struct {
+    inner: spec.Drafter,
+    continuation: []const u32,
+    prompt_len: usize,
+    vocab: u32,
+    round: usize = 0,
+
+    fn drafter(self: *OracleMtp) spec.Drafter {
+        return .{ .ctx = self, .propose = propose, .begin = begin, .accept = accept };
+    }
+    fn propose(ctx: *anyopaque, history: []const u32, out: []u32) usize {
+        const self: *OracleMtp = @ptrCast(@alignCast(ctx));
+        _ = self.inner.propose(self.inner.ctx, history, out);
+        const offset = history.len - self.prompt_len;
+        const n = @min(out.len, self.continuation.len -| offset);
+        for (out[0..n], self.continuation[offset..][0..n], 0..) |*id, want, i| {
+            id.* = if (self.round % 2 == 1 and i + 1 == n) (want + 1) % self.vocab else want;
+        }
+        self.round += 1;
+        return n;
+    }
+    fn begin(ctx: *anyopaque, streams: []const f32) void {
+        const self: *OracleMtp = @ptrCast(@alignCast(ctx));
+        self.inner.begin.?(self.inner.ctx, streams);
+    }
+    fn accept(ctx: *anyopaque, tokens: []const u32, streams: []const f32) void {
+        const self: *OracleMtp = @ptrCast(@alignCast(ctx));
+        self.inner.accept.?(self.inner.ctx, tokens, streams);
+    }
+};
+
+test "after accepted and rejected rounds the MTP cache matches a fresh teacher-forced head" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var mtp: TinyMtp = undefined;
+    try mtp.init(gpa, &model);
+    defer mtp.deinit(gpa);
+    var fresh: TinyMtp = undefined;
+    try fresh.init(gpa, &model);
+    defer fresh.deinit(gpa);
+
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    const continuation = try plain.generate(gpa, &prompt, 24, null, .{});
+    defer gpa.free(continuation);
+    try testing.expect(continuation.len >= 12);
+
+    var oracle: OracleMtp = .{ .inner = mtp.drafter.drafter(), .continuation = continuation, .prompt_len = prompt.len, .vocab = @intCast(model.cfg.vocab_size) };
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    s.speculative = .{ .drafter = oracle.drafter(), .max_draft = 4 };
+    const got = try s.generate(gpa, &prompt, 24, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u32, continuation, got);
+    const stats = s.spec_stats;
+    try testing.expect(stats.accepted > 0 and stats.accepted < stats.drafted);
+
+    // reference: the same prompt, then every consumed token one step at a time
+    var st = try model_zig.State.init(gpa, &model);
+    defer st.deinit();
+    _ = try model.prefill(&st, &prompt, false, null);
+    const ref = fresh.drafter.drafter();
+    ref.begin.?(ref.ctx, st.streams);
+    for (s.history.items[prompt.len..]) |t| {
+        _ = try model.step(&st, t, false);
+        ref.accept.?(ref.ctx, &.{t}, st.streams);
+    }
+    try testing.expectEqual(fresh.head.state.pos, mtp.head.state.pos);
+    var history: std.ArrayList(u32) = .empty;
+    defer history.deinit(gpa);
+    try history.appendSlice(gpa, s.history.items);
+    try history.append(gpa, got[got.len - 1]); // the pending last sample
+    var want: [4]u32 = undefined;
+    var have: [4]u32 = undefined;
+    const d = mtp.drafter.drafter();
+    try testing.expectEqual(@as(usize, 4), ref.propose(ref.ctx, history.items, &want));
+    try testing.expectEqual(@as(usize, 4), d.propose(d.ctx, history.items, &have));
+    try testing.expectEqualSlices(u32, &want, &have);
+    for (fresh.head.state.logits, mtp.head.state.logits) |x, y| try testing.expectApproxEqAbs(x, y, 1e-3);
 }
 
 test "a prefill cut off by a departed client resumes on the retry" {
