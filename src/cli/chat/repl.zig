@@ -1,0 +1,243 @@
+//! The chat session: messages go to the engine, slash commands change settings or the
+//! conversation. No terminal handling here (chat.zig and the editor do that).
+const std = @import("std");
+const cmds = @import("commands.zig");
+const convo_zig = @import("convo.zig");
+const turn = @import("turn.zig");
+const Display = @import("display.zig").Display;
+const Convo = convo_zig.Convo;
+
+pub const Info = struct {
+    model: []const u8 = "",
+    experts: []const u8 = "none",
+    trunk: []const u8 = "CPU",
+    mtp: bool = false,
+};
+
+pub const Chat = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    eng: *turn.Engine,
+    convo: Convo,
+    disp: Display,
+    info: Info = .{},
+    image: ?struct { b64: []u8, mime: []const u8 } = null,
+    /// notes, errors and the status line (stderr for one-shot replies)
+    log: *std.Io.Writer,
+    log_color: bool,
+    /// no "ok" after settings (applying command-line flags)
+    quiet: bool = false,
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, eng: *turn.Engine, out: *std.Io.Writer, color: bool) Chat {
+        return .{ .gpa = gpa, .io = io, .eng = eng, .convo = .init(gpa), .disp = .{ .out = out, .io = io, .color = color }, .log = out, .log_color = color };
+    }
+
+    pub fn deinit(c: *Chat) void {
+        if (c.image) |img| c.gpa.free(img.b64);
+        c.convo.deinit();
+    }
+
+    fn note(c: *Chat, comptime fmt: []const u8, args: anytype) !void {
+        const w = c.log;
+        if (c.log_color) try w.writeAll("\x1b[2m");
+        try w.print(fmt, args);
+        if (c.log_color) try w.writeAll("\x1b[0m");
+        try w.writeAll("\n");
+        try w.flush();
+    }
+
+    fn fail(c: *Chat, comptime fmt: []const u8, args: anytype) !void {
+        const w = c.log;
+        try w.writeAll(if (c.log_color) "\x1b[31merror:\x1b[0m " else "error: ");
+        try w.print(fmt, args);
+        try w.writeAll("\n");
+        try w.flush();
+    }
+
+    pub fn banner(c: *Chat) !void {
+        const w = c.log;
+        try w.print("{s}ZInC chat{s} · {s}\n", .{ if (c.disp.color) "\x1b[1;36m" else "", if (c.disp.color) "\x1b[0m" else "", c.info.model });
+        try c.note("experts {s} · trunk {s} · context {d} · images {s}{s}", .{
+            c.info.experts,                            c.info.trunk, c.eng.session.max_context,
+            if (c.eng.vision != null) "on" else "off",
+            if (c.info.mtp) " · MTP drafts" else "",
+        });
+        try c.note("/help for commands, Ctrl+D to quit", .{});
+    }
+
+    /// A user message: send it with any attached image, stream the reply.
+    pub fn send(c: *Chat, msg: []const u8) !void {
+        var m: convo_zig.Msg = .{ .role = .user, .content = msg };
+        if (c.image) |img| {
+            m.image = img.b64;
+            m.mime = img.mime;
+        }
+        try c.convo.add(m);
+        if (c.image) |img| c.gpa.free(img.b64);
+        c.image = null;
+        c.generate() catch |e| {
+            _ = c.convo.pop();
+            return e;
+        };
+    }
+
+    /// Reply to the conversation as it stands (it ends with a user message).
+    fn generate(c: *Chat) !void {
+        c.disp.begin();
+        var r = c.eng.reply(&c.convo, c.disp.sink()) catch |e| {
+            c.disp.end() catch {};
+            switch (e) {
+                error.ContextTooLong => try c.fail("the conversation no longer fits the context ({d} tokens); /undo or /clear", .{c.eng.session.max_context}),
+                error.NoVision => try c.fail("this model has no vision encoder; images are refused", .{}),
+                error.InvalidImage => try c.fail("the image could not be read (PNG or JPEG only)", .{}),
+                else => try c.fail("{s}", .{@errorName(e)}),
+            }
+            return error.ReplyFailed;
+        };
+        defer r.deinit(c.gpa);
+        try c.disp.end();
+        try c.convo.add(.{ .role = .assistant, .content = r.text, .reasoning = r.reasoning });
+        try c.status(r.stats);
+    }
+
+    pub fn status(c: *Chat, s: turn.Stats) !void {
+        try c.note("{d} tok · {d:.1} tok/s · prefill {d:.2}s ({d} new, {d} reused) · ctx {d}/{d}{s}", .{
+            s.tokens,            s.tokPerS(), @as(f64, @floatFromInt(s.prefill_ns)) / 1e9,
+            s.prompt - s.reused, s.reused,    s.context,
+            s.limit,
+            if (s.interrupted) " · stopped" else if (s.truncated) " · hit /max" else "",
+        });
+    }
+
+    /// A line typed at the prompt. False: quit.
+    pub fn line(c: *Chat, text: []const u8) !bool {
+        if (cmds.parse(text)) |cmd| return c.run(cmd);
+        const t = std.mem.trim(u8, text, " \t\r\n");
+        if (t.len == 0) return true;
+        c.send(if (std.mem.startsWith(u8, t, "//")) t[1..] else t) catch |e| if (e != error.ReplyFailed) return e;
+        return true;
+    }
+
+    pub fn run(c: *Chat, cmd: cmds.Cmd) !bool {
+        const e = c.eng;
+        switch (cmd) {
+            .help => try c.log.writeAll(cmds.help),
+            .exit => return false,
+            .bad => |msg| try c.fail("{s}", .{msg}),
+            .clear => {
+                try c.convo.clear();
+                try c.note("new conversation", .{});
+            },
+            .system => |s| {
+                if (s.len == 0) {
+                    try c.note("system: {s}", .{if (c.convo.system.len > 0) c.convo.system else "(none)"});
+                } else {
+                    try c.convo.setSystem(if (std.mem.eql(u8, s, "-")) "" else s);
+                    try c.note("system prompt {s}", .{if (c.convo.system.len > 0) "set" else "dropped"});
+                }
+            },
+            .think => |t| switch (t orelse {
+                try c.note("reasoning effort {s}, thinking {s}", .{ Convo.effortName(c.convo.effort), if (c.disp.show_thinking) "shown" else "collapsed" });
+                return true;
+            }) {
+                .show, .hide => c.disp.show_thinking = t.? == .show,
+                .on, .high => c.convo.effort = .high,
+                .off => c.convo.effort = .off,
+                .low => c.convo.effort = .low,
+                .xhigh => c.convo.effort = .xhigh,
+            },
+            .temp => |v| e.params.temperature = v,
+            .top_p => |v| e.params.top_p = v,
+            .top_k => |v| e.params.top_k = v,
+            .seed => |v| {
+                e.seed = v;
+                if (v == null) {
+                    var b: [8]u8 = undefined;
+                    c.io.random(&b);
+                    e.session.prng = .init(@bitCast(b));
+                }
+            },
+            .max => |v| e.max_tokens = v,
+            .image => |path| try c.attach(path),
+            .save => |path| {
+                const json = try c.convo.toJson(c.gpa);
+                defer c.gpa.free(json);
+                std.Io.Dir.cwd().writeFile(c.io, .{ .sub_path = path, .data = json }) catch |err| {
+                    try c.fail("cannot write {s} ({s})", .{ path, @errorName(err) });
+                    return true;
+                };
+                try c.note("saved {d} messages to {s}", .{ c.convo.msgs.items.len, path });
+            },
+            .load => |path| {
+                const json = std.Io.Dir.cwd().readFileAlloc(c.io, path, c.gpa, .limited(256 << 20)) catch |err| {
+                    try c.fail("cannot read {s} ({s})", .{ path, @errorName(err) });
+                    return true;
+                };
+                defer c.gpa.free(json);
+                c.convo.load(json) catch {
+                    try c.fail("{s} is not a saved conversation", .{path});
+                    return true;
+                };
+                try c.note("loaded {d} messages", .{c.convo.msgs.items.len});
+            },
+            .stats => try c.stats(),
+            .retry => {
+                const last = c.convo.last() orelse {
+                    try c.fail("nothing to retry", .{});
+                    return true;
+                };
+                if (last.role == .assistant) _ = c.convo.pop();
+                c.generate() catch |err| if (err != error.ReplyFailed) return err;
+            },
+            .undo => {
+                var dropped: usize = 0;
+                while (c.convo.pop()) |m| {
+                    dropped += 1;
+                    if (m.role == .user) break;
+                }
+                try c.note("{s}", .{if (dropped > 0) "dropped the last exchange" else "nothing to undo"});
+            },
+            .model => try c.model(),
+        }
+        const setting = cmd == .temp or cmd == .top_p or cmd == .top_k or cmd == .seed or cmd == .max or (cmd == .think and cmd.think != null);
+        if (setting and !c.quiet)
+            try c.note("ok", .{});
+        return true;
+    }
+
+    pub fn attach(c: *Chat, path: []const u8) !void {
+        if (c.eng.vision == null) return c.fail("this model has no vision encoder; images are refused", .{});
+        const raw = std.Io.Dir.cwd().readFileAlloc(c.io, path, c.gpa, .limited(64 << 20)) catch |err|
+            return c.fail("cannot read {s} ({s})", .{ path, @errorName(err) });
+        defer c.gpa.free(raw);
+        const mime = convo_zig.imageMime(raw) orelse return c.fail("{s} is not a PNG or JPEG", .{path});
+        const enc = std.base64.standard.Encoder;
+        const b64 = try c.gpa.alloc(u8, enc.calcSize(raw.len));
+        _ = enc.encode(b64, raw);
+        if (c.image) |img| c.gpa.free(img.b64);
+        c.image = .{ .b64 = b64, .mime = mime };
+        try c.note("attached {s} ({d} KiB); it goes with the next message", .{ path, raw.len >> 10 });
+    }
+
+    fn stats(c: *Chat) !void {
+        const s = c.eng.session;
+        try c.status(c.eng.last);
+        try c.note("session: {d} messages, {d} tokens generated, {d} prefix reuses, {d} saved states ({d:.1} MiB)", .{
+            c.convo.msgs.items.len, s.tokens_generated, s.prefix_reuses, c.eng.marks.items.len, @as(f64, @floatFromInt(c.eng.markBytes())) / (1 << 20),
+        });
+        const p = c.eng.params;
+        var sb: [24]u8 = undefined;
+        const seed = if (c.eng.seed) |v| std.fmt.bufPrint(&sb, "{d}", .{v}) catch "?" else "random";
+        try c.note("sampling: temp {d:.2}, top_p {d:.2}, top_k {d}, seed {s}, max {d}, effort {s}", .{
+            p.temperature, p.top_p, p.top_k, seed, c.eng.max_tokens, Convo.effortName(c.convo.effort),
+        });
+    }
+
+    fn model(c: *Chat) !void {
+        const m = c.eng.session.model;
+        try c.note("model {s}: {d} layers, {d} experts ({d} a token), vocab {d}", .{ c.info.model, m.cfg.numLayers(), m.cfg.num_experts, m.cfg.top_k, m.cfg.vocab_size });
+        try c.note("experts {s} · trunk {s} · context {d} · images {s} · MTP {s}", .{
+            c.info.experts, c.info.trunk, c.eng.session.max_context, if (c.eng.vision != null) "on" else "off", if (c.info.mtp) "on" else "off",
+        });
+    }
+};

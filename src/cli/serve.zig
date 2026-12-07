@@ -11,7 +11,7 @@ const load = @import("load.zig");
 const slots = @import("../server/slots.zig");
 
 /// Sampling defaults from the checkpoint's generation_config.json.
-fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SampleParams {
+pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SampleParams {
     var p: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 };
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, json orelse return p, .{}) catch return p;
     if (parsed.value != .object) return p;

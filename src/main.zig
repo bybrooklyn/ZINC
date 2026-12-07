@@ -15,13 +15,14 @@ pub fn main(init: std.process.Init) !u8 {
     const stderr = &err_w.interface;
 
     if (args.len < 2) {
-        try stderr.print("usage: zn <gen --model DIR --prompt TEXT | serve --model DIR [--port 8080] | quant | zir build / verify | kld | sensitivity | gate | calib | mtp-accept | claude | codex | pi [--persist] | hermes | opencode | status | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench>\n", .{});
+        try stderr.print("usage: zn <gen --model DIR --prompt TEXT | chat [--prompt TEXT] | serve --model DIR [--port 8080] | quant | zir build / verify | kld | sensitivity | gate | calib | mtp-accept | claude | codex | pi [--persist] | hermes | opencode | status | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench>\n", .{});
         try stderr.flush();
         return @backingInt(zinc.config.ExitCode.usage);
     }
 
     const cmd = args[1];
     if (std.mem.eql(u8, cmd, "serve")) return zinc.serve_cmd.run(io, init.gpa, arena, args[2..], stdout, stderr);
+    if (std.mem.eql(u8, cmd, "chat")) return zinc.chat_cmd.run(io, init.gpa, args[2..], stdout, stderr);
 
     if (std.mem.eql(u8, cmd, "setup") or std.mem.eql(u8, cmd, "wizard") or std.mem.eql(u8, cmd, "devices")) {
         var list_only = std.mem.eql(u8, cmd, "devices");

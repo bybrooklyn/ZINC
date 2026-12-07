@@ -45,6 +45,7 @@ pub const service = @import("cli/service.zig");
 pub const spec_ngram = @import("engine/spec_ngram.zig");
 pub const gen = @import("cli/gen.zig");
 pub const serve_cmd = @import("cli/serve.zig");
+pub const chat_cmd = @import("cli/chat.zig");
 pub const quant_cmd = @import("cli/quant.zig");
 pub const zir_cmd = @import("cli/zir.zig");
 pub const kld_cmd = @import("cli/kld.zig");

@@ -1,0 +1,275 @@
+//! The line editor as a pure state machine: bytes in, buffer/cursor/history changes and
+//! actions out. Drawing is view.zig's; the terminal is term.zig's.
+const std = @import("std");
+const keys = @import("keys.zig");
+const text = @import("text.zig");
+pub const History = @import("history.zig").History;
+
+pub const Action = enum { none, submit, eof, cancel, complete, clear_screen };
+
+pub const Editor = struct {
+    gpa: std.mem.Allocator,
+    buf: std.ArrayList(u8) = .empty,
+    cur: usize = 0,
+    hist: *History,
+    /// Browsing history: the entry shown (null: the line being typed, kept in `stash`).
+    hist_pos: ?usize = null,
+    stash: std.ArrayList(u8) = .empty,
+    pasting: bool = false,
+    parser: keys.Parser = .{},
+
+    pub fn init(gpa: std.mem.Allocator, hist: *History) Editor {
+        return .{ .gpa = gpa, .hist = hist };
+    }
+
+    pub fn deinit(e: *Editor) void {
+        e.buf.deinit(e.gpa);
+        e.stash.deinit(e.gpa);
+    }
+
+    pub fn line(e: *const Editor) []const u8 {
+        return e.buf.items;
+    }
+
+    /// Start a fresh line (after a submit or cancel).
+    pub fn reset(e: *Editor) void {
+        e.buf.clearRetainingCapacity();
+        e.cur = 0;
+        e.hist_pos = null;
+        e.pasting = false;
+    }
+
+    pub fn feed(e: *Editor, b: u8) !Action {
+        const k = e.parser.feed(b) orelse return .none;
+        return e.apply(k);
+    }
+
+    pub fn feedAll(e: *Editor, s: []const u8) !Action {
+        var last: Action = .none;
+        for (s) |b| {
+            last = try e.feed(b);
+            if (last != .none) return last;
+        }
+        return last;
+    }
+
+    pub fn setLine(e: *Editor, s: []const u8) !void {
+        e.buf.clearRetainingCapacity();
+        try e.buf.appendSlice(e.gpa, s);
+        e.cur = s.len;
+    }
+
+    pub fn insert(e: *Editor, s: []const u8) !void {
+        try e.buf.insertSlice(e.gpa, e.cur, s);
+        e.cur += s.len;
+    }
+
+    pub fn apply(e: *Editor, k: keys.Key) !Action {
+        if (e.pasting) switch (k) {
+            .enter, .newline => {
+                try e.insert("\n");
+                return .none;
+            },
+            .tab => {
+                try e.insert("    ");
+                return .none;
+            },
+            else => {},
+        };
+        switch (k) {
+            .char => try e.insert(k.bytes()),
+            .paste_begin => e.pasting = true,
+            .paste_end => e.pasting = false,
+            .newline => try e.insert("\n"),
+            .enter => {
+                // a trailing backslash continues the message on a new line
+                if (e.cur == e.buf.items.len and std.mem.endsWith(u8, e.buf.items, "\\")) {
+                    e.buf.items[e.buf.items.len - 1] = '\n';
+                    return .none;
+                }
+                return .submit;
+            },
+            .backspace => if (e.cur > 0) {
+                const p = text.prev(e.buf.items, e.cur);
+                e.remove(p, e.cur);
+                e.cur = p;
+            },
+            .delete => if (e.cur < e.buf.items.len) e.remove(e.cur, text.next(e.buf.items, e.cur)),
+            .eof => {
+                if (e.buf.items.len == 0) return .eof;
+                if (e.cur < e.buf.items.len) e.remove(e.cur, text.next(e.buf.items, e.cur));
+            },
+            .left => e.cur = text.prev(e.buf.items, e.cur),
+            .right => e.cur = text.next(e.buf.items, e.cur),
+            .home => e.cur = e.lineStart(e.cur),
+            .end => e.cur = e.lineEnd(e.cur),
+            .word_left => e.cur = e.wordLeft(),
+            .word_right => e.cur = e.wordRight(),
+            .kill_end => e.remove(e.cur, e.lineEnd(e.cur)),
+            .kill_start => {
+                const s = e.lineStart(e.cur);
+                e.remove(s, e.cur);
+                e.cur = s;
+            },
+            .kill_word => {
+                const s = e.wordLeft();
+                e.remove(s, e.cur);
+                e.cur = s;
+            },
+            .up => if (!e.vertical(-1)) try e.historyMove(-1),
+            .down => if (!e.vertical(1)) try e.historyMove(1),
+            .tab => return .complete,
+            .clear_screen => return .clear_screen,
+            .interrupt => {
+                e.reset();
+                return .cancel;
+            },
+        }
+        return .none;
+    }
+
+    fn remove(e: *Editor, from: usize, to: usize) void {
+        if (to <= from) return;
+        const items = e.buf.items;
+        std.mem.copyForwards(u8, items[from..], items[to..]);
+        e.buf.shrinkRetainingCapacity(items.len - (to - from));
+    }
+
+    fn lineStart(e: *const Editor, i: usize) usize {
+        return if (std.mem.lastIndexOfScalar(u8, e.buf.items[0..i], '\n')) |n| n + 1 else 0;
+    }
+
+    fn lineEnd(e: *const Editor, i: usize) usize {
+        return if (std.mem.indexOfScalarPos(u8, e.buf.items, i, '\n')) |n| n else e.buf.items.len;
+    }
+
+    fn isWord(b: u8) bool {
+        return std.ascii.isAlphanumeric(b) or b == '_' or b >= 0x80;
+    }
+
+    fn wordLeft(e: *const Editor) usize {
+        var i = e.cur;
+        const s = e.buf.items;
+        while (i > 0 and !isWord(s[i - 1])) i -= 1;
+        while (i > 0 and isWord(s[i - 1])) i -= 1;
+        return i;
+    }
+
+    fn wordRight(e: *const Editor) usize {
+        var i = e.cur;
+        const s = e.buf.items;
+        while (i < s.len and !isWord(s[i])) i += 1;
+        while (i < s.len and isWord(s[i])) i += 1;
+        return i;
+    }
+
+    /// Up/Down inside a multi-line buffer; false at its first/last line.
+    fn vertical(e: *Editor, dir: i2) bool {
+        const s = e.lineStart(e.cur);
+        const col = text.width(e.buf.items[s..e.cur]);
+        const target = if (dir < 0) blk: {
+            if (s == 0) return false;
+            break :blk e.lineStart(s - 1);
+        } else blk: {
+            const end = e.lineEnd(e.cur);
+            if (end == e.buf.items.len) return false;
+            break :blk end + 1;
+        };
+        const tend = e.lineEnd(target);
+        var i = target;
+        while (i < tend and text.width(e.buf.items[target..text.next(e.buf.items, i)]) <= col) i = text.next(e.buf.items, i);
+        e.cur = i;
+        return true;
+    }
+
+    fn historyMove(e: *Editor, dir: i2) !void {
+        const n = e.hist.items.items.len;
+        if (n == 0) return;
+        if (dir < 0) {
+            const pos = if (e.hist_pos) |p| (if (p == 0) return else p - 1) else blk: {
+                e.stash.clearRetainingCapacity();
+                try e.stash.appendSlice(e.gpa, e.buf.items);
+                break :blk n - 1;
+            };
+            e.hist_pos = pos;
+            try e.setLine(e.hist.items.items[pos]);
+        } else {
+            const p = e.hist_pos orelse return;
+            if (p + 1 < n) {
+                e.hist_pos = p + 1;
+                try e.setLine(e.hist.items.items[p + 1]);
+            } else {
+                e.hist_pos = null;
+                try e.setLine(e.stash.items);
+            }
+        }
+    }
+};
+
+const T = struct {
+    hist: History,
+    ed: Editor,
+    fn init(self: *T) void {
+        self.hist = History.init(std.testing.allocator, 100);
+        self.ed = Editor.init(std.testing.allocator, &self.hist);
+    }
+    fn deinit(self: *T) void {
+        self.ed.deinit();
+        self.hist.deinit();
+    }
+};
+
+test "editing keys move the cursor and change the buffer" {
+    var t: T = undefined;
+    t.init();
+    defer t.deinit();
+    const e = &t.ed;
+    try std.testing.expectEqual(Action.none, try e.feedAll("héllo wörld"));
+    try std.testing.expectEqual(@as(usize, 13), e.cur);
+    _ = try e.feedAll("\x1b[1;5D"); // Ctrl+Left
+    try std.testing.expectEqual(@as(usize, 7), e.cur);
+    _ = try e.feedAll("\x7f\x7f"); // two Backspaces: " " and "o"
+    try std.testing.expectEqualStrings("héllwörld", e.line());
+    _ = try e.feedAll("\x01\x1b[3~"); // Home, Delete
+    try std.testing.expectEqualStrings("éllwörld", e.line());
+    _ = try e.feedAll("\x1b[F\x17"); // End, Ctrl+W
+    try std.testing.expectEqualStrings("", e.line());
+    _ = try e.feedAll("ab\x1b[D\x1b[DX\x0b"); // Left Left X Ctrl+K
+    try std.testing.expectEqualStrings("X", e.line());
+    try std.testing.expectEqual(Action.cancel, try e.feedAll("\x03"));
+    try std.testing.expectEqualStrings("", e.line());
+    try std.testing.expectEqual(Action.eof, try e.feedAll("\x04"));
+}
+
+test "multi-line input: Alt+Enter, trailing backslash, bracketed paste" {
+    var t: T = undefined;
+    t.init();
+    defer t.deinit();
+    const e = &t.ed;
+    try std.testing.expectEqual(Action.none, try e.feedAll("one\x1b\rtwo\\\r"));
+    try std.testing.expectEqualStrings("one\ntwo\n", e.line());
+    try std.testing.expectEqual(Action.none, try e.feedAll("\x1b[200~a\rb\r\x1b[201~"));
+    try std.testing.expectEqualStrings("one\ntwo\na\nb\n", e.line());
+    try std.testing.expectEqual(Action.submit, try e.feedAll("c\r"));
+    try std.testing.expectEqualStrings("one\ntwo\na\nb\nc", e.line());
+    // Up inside the buffer moves a line, Home/End stay on it
+    _ = try e.feedAll("\x1b[A\x05");
+    try std.testing.expectEqual(@as(usize, 11), e.cur);
+}
+
+test "history: Up/Down walk it and restore the typed line" {
+    var t: T = undefined;
+    t.init();
+    defer t.deinit();
+    try t.hist.add("first");
+    try t.hist.add("second");
+    const e = &t.ed;
+    _ = try e.feedAll("draft");
+    _ = try e.feedAll("\x1b[A");
+    try std.testing.expectEqualStrings("second", e.line());
+    _ = try e.feedAll("\x1b[A\x1b[A");
+    try std.testing.expectEqualStrings("first", e.line());
+    _ = try e.feedAll("\x1b[B\x1b[B");
+    try std.testing.expectEqualStrings("draft", e.line());
+    try std.testing.expectEqual(Action.complete, try e.feedAll("\t"));
+}
