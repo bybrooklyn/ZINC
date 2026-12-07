@@ -721,3 +721,65 @@ extern "C" __global__ void k_inject_raw(float *streams, const float *y, const fl
     if (i >= H * hc) return;
     streams[i] += 2.f * sigm(raw[i / H] / hc) * y[i % H];
 }
+
+// k_gdn_head1 with the q/k l2 norms (k_l2norm) folded in.
+extern "C" __global__ void __launch_bounds__(512) k_gdn_head1n(float *S_all, const float *q, const float *k, const float *v, const float *z,
+                                                              const float *a, const float *b, const float *a_exp, const float *dt_bias,
+                                                              const float *normw, float *o_all, unsigned dk, unsigned dv, unsigned rep,
+                                                              float eps, unsigned gate_silu, float qscale) {
+    __shared__ float sq[128], sk[128], red[4][128], nrm[4];
+    unsigned t = threadIdx.x, lane = t & 31, w = t >> 5, cg = w & 3, rg = w >> 2;
+    unsigned h = blockIdx.x, j = cg * 32 + lane;
+    __shared__ float nq[4], nk[4];
+    if (t < 128) { // the l2 norms of q (times qscale) and k, here instead of two launches
+        float qv = q[(h / rep) * 128 + t], kv = k[(h / rep) * 128 + t];
+        float a2 = warpSum(qv * qv), b2 = warpSum(kv * kv);
+        if (lane == 0) {
+            nq[w] = a2;
+            nk[w] = b2;
+        }
+        sq[t] = qv;
+        sk[t] = kv;
+    }
+    __syncthreads();
+    if (t < 128) {
+        sq[t] *= qscale * rsqrtf(nq[0] + nq[1] + nq[2] + nq[3] + 1e-6f);
+        sk[t] *= rsqrtf(nk[0] + nk[1] + nk[2] + nk[3] + 1e-6f);
+    }
+    __syncthreads();
+    float ax = a[h] + dt_bias[h];
+    float sp = ax > 20.f ? ax : log1pf(__expf(ax));
+    float decay = __expf(-a_exp[h] * sp), beta = sigm(b[h]);
+    float *S = S_all + (size_t)h * 128 * 128 + (size_t)rg * 32 * 128 + j;
+    float c[32], p = 0.f;
+#pragma unroll
+    for (int r = 0; r < 32; r++) {
+        c[r] = S[r * 128] * decay;
+        p += c[r] * sk[rg * 32 + r];
+    }
+    red[rg][j] = p;
+    __syncthreads();
+    float delta = (v[h * 128 + j] - (red[0][j] + red[1][j] + red[2][j] + red[3][j])) * beta;
+    __syncthreads();
+    float o = 0.f;
+#pragma unroll
+    for (int r = 0; r < 32; r++) {
+        c[r] += sk[rg * 32 + r] * delta;
+        S[r * 128] = c[r];
+        o += c[r] * sq[rg * 32 + r];
+    }
+    red[rg][j] = o;
+    __syncthreads();
+    if (rg == 0) {
+        o = red[0][j] + red[1][j] + red[2][j] + red[3][j];
+        float s = warpSum(o * o);
+        if (lane == 0) nrm[cg] = s;
+    }
+    __syncthreads();
+    if (rg == 0) {
+        float inv = rsqrtf((nrm[0] + nrm[1] + nrm[2] + nrm[3]) / 128.f + eps);
+        float zz = z[h * 128 + j];
+        float gate = gate_silu ? siluf(zz) : sigm(zz);
+        o_all[h * 128 + j] = normw[j] * (o * inv) * gate;
+    }
+}

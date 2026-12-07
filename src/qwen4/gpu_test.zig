@@ -379,3 +379,83 @@ test "the register-resident GDN recurrence (dk 128) matches the general kernel" 
     for (outs[0], outs[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
     for (states[0], states[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
 }
+
+test "decode GDN head kernels for dk 128 (one pass, norms folded in) match the general one" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x1e4d);
+    const rnd = prng.random();
+    const dk = 128;
+    const dv = 128;
+    const nk = 2;
+    const nv = 4;
+    const R = struct {
+        fn fill(r: std.Random, al: std.mem.Allocator, len: usize, scale: f32) ![]f32 {
+            const v = try al.alloc(f32, len);
+            for (v) |*x| x.* = r.floatNorm(f32) * scale;
+            return v;
+        }
+        fn up(g: *Gpu, v: []const f32) !hal.DevPtr {
+            const p = try g.allocF32(v.len);
+            try g.put(p, v);
+            return p;
+        }
+    };
+    const q = try R.fill(rnd, a, nk * dk, 1);
+    const k = try R.fill(rnd, a, nk * dk, 1);
+    const v = try R.fill(rnd, a, nv * dv, 1);
+    const z = try R.fill(rnd, a, nv * dv, 1);
+    const av = try R.fill(rnd, a, nv, 1);
+    const bv = try R.fill(rnd, a, nv, 1);
+    const aexp = try R.fill(rnd, a, nv, 0.5);
+    for (aexp) |*x| x.* = @abs(x.*);
+    const dtb = try R.fill(rnd, a, nv, 0.5);
+    const nw = try R.fill(rnd, a, dv, 1);
+    const s0 = try R.fill(rnd, a, nv * dk * dv, 0.05);
+    var outs: [3][]f32 = undefined;
+    var states: [3][]f32 = undefined;
+    for (0..3) |which| { // general, one pass, one pass with the norms inside
+        var ps = try R.up(gpu, s0);
+        var pq = try R.up(gpu, q);
+        var pk = try R.up(gpu, k);
+        var pv = try R.up(gpu, v);
+        var pz = try R.up(gpu, z);
+        var pa = try R.up(gpu, av);
+        var pb = try R.up(gpu, bv);
+        var pe = try R.up(gpu, aexp);
+        var pd = try R.up(gpu, dtb);
+        var pw = try R.up(gpu, nw);
+        var po = try gpu.allocF32(nv * dv);
+        var dku: u32 = dk;
+        var dvu: u32 = dv;
+        var rep: u32 = nv / nk;
+        var eps: f32 = 1e-6;
+        var gsl: u32 = 1;
+        var qs: f32 = 1.0 / @sqrt(@as(f32, dk));
+        var one: f32 = 1.0;
+        if (which < 2) {
+            const l2 = try gpu.func("k_l2norm");
+            var p1 = [_]?*anyopaque{ &pq, &dku, &qs };
+            try gpu.launch(l2, .{ nk, 1, 1 }, .{ 128, 1, 1 }, 0, &p1);
+            var p2 = [_]?*anyopaque{ &pk, &dku, &one };
+            try gpu.launch(l2, .{ nk, 1, 1 }, .{ 128, 1, 1 }, 0, &p2);
+        }
+        var params = [_]?*anyopaque{ &ps, &pq, &pk, &pv, &pz, &pa, &pb, &pe, &pd, &pw, &po, &dku, &dvu, &rep, &eps, &gsl, &qs };
+        switch (which) {
+            0 => try gpu.launch(try gpu.func("k_gdn_head"), .{ nv, 1, 1 }, .{ dv, 1, 1 }, 2 * dk * 4, params[0..16]),
+            1 => try gpu.launch(try gpu.func("k_gdn_head1"), .{ nv, 1, 1 }, .{ 512, 1, 1 }, 0, params[0..16]),
+            else => try gpu.launch(try gpu.func("k_gdn_head1n"), .{ nv, 1, 1 }, .{ 512, 1, 1 }, 0, &params),
+        }
+        outs[which] = try a.alloc(f32, nv * dv);
+        states[which] = try a.alloc(f32, nv * dk * dv);
+        try gpu.get(outs[which], po);
+        try gpu.get(states[which], ps);
+    }
+    for (1..3) |w| {
+        for (outs[0], outs[w]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
+        for (states[0], states[w]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
+    }
+}

@@ -57,7 +57,7 @@ pub const Dev = struct {
     host_xl: []f32,
     host_y: []f32,
     pinned: [2]hal.HostRing = .{ .{}, .{} }, // page-locked memory behind host_xl, host_y
-    k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, inject_raw: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, rms_q: hal.Func, rank_q: hal.Func, mix_q: hal.Func, silu_q: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
+    k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, inject_raw: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, head1n: hal.Func, rms_q: hal.Func, rank_q: hal.Func, mix_q: hal.Func, silu_q: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
@@ -169,6 +169,7 @@ pub const Dev = struct {
             .l2 = try gpu.func("k_l2norm"),
             .head = try gpu.func("k_gdn_head"),
             .head1 = try gpu.func("k_gdn_head1"),
+            .head1n = try gpu.func("k_gdn_head1n"),
             .rms_q = try gpu.func("k_group_rms_q"),
             .rank_q = try gpu.func("k_rank_act_q"),
             .mix_q = try gpu.func("k_mix_q"),
@@ -443,10 +444,13 @@ pub const Dev = struct {
         var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
         var one: f32 = 1.0;
         const nb: u32 = @intCast(@min(1024, std.mem.alignForward(usize, dk, 32)));
-        var pq = [_]?*anyopaque{ &qp, &dku, &qs };
-        try d.gpu.launch(d.k.l2, .{ @intCast(nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pq);
-        var pk = [_]?*anyopaque{ &kp, &dku, &one };
-        try d.gpu.launch(d.k.l2, .{ @intCast(nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pk);
+        const fused = dk == 128 and dv == 128 and !old_head; // norms inside the head kernel
+        if (!fused) {
+            var pq = [_]?*anyopaque{ &qp, &dku, &qs };
+            try d.gpu.launch(d.k.l2, .{ @intCast(nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pq);
+            var pk = [_]?*anyopaque{ &kp, &dku, &one };
+            try d.gpu.launch(d.k.l2, .{ @intCast(nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pk);
+        }
         var s = gd.s;
         var vp = off(d.qkv, 2 * key_dim);
         var z = d.z;
@@ -462,8 +466,9 @@ pub const Dev = struct {
         var gs: u32 = if (c.gate_act == .silu) 1 else 0;
         var ph = [_]?*anyopaque{ &s, &qp, &kp, &vp, &z, &a, &b, &aexp, &dtb, &nw, &o, &dku, &dvu, &rep, &eps, &gs };
         const hb: u32 = @intCast(std.mem.alignForward(usize, dv, 32));
-        if (dk == 128 and dv == 128 and !old_head) {
-            try d.gpu.launch(d.k.head1, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &ph);
+        if (fused) {
+            var phn = [_]?*anyopaque{ &s, &qp, &kp, &vp, &z, &a, &b, &aexp, &dtb, &nw, &o, &dku, &dvu, &rep, &eps, &gs, &qs };
+            try d.gpu.launch(d.k.head1n, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &phn);
         } else try d.gpu.launch(d.k.head, .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
         try d.gpu.quantX(d.o, vd);
         try d.gpu.mvDev(g.out, d.o, d.y);
