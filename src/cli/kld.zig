@@ -124,13 +124,19 @@ pub const Summary = struct {
     nonfinite: usize = 0,
 };
 
+/// Where save and compare report positions done, elapsed time and rate.
+pub const Progress = struct {
+    io: std.Io,
+    out: *std.Io.Writer,
+};
+
 /// Run the model over `ids`; write the reference (header, ids, logits of each position but
 /// the last) to `w`. Returns the perplexity.
-pub fn save(model: *const engine.Model, st: *engine.State, ids: []const u32, fp: u64, w: *std.Io.Writer, progress: ?*std.Io.Writer) !f64 {
+pub fn save(model: *const engine.Model, st: *engine.State, ids: []const u32, fp: u64, w: *std.Io.Writer, progress: ?Progress) !f64 {
     return saveBatched(model, st, ids, fp, w, progress, 1);
 }
 
-pub fn saveBatched(model: *const engine.Model, st: *engine.State, ids: []const u32, fp: u64, w: *std.Io.Writer, progress: ?*std.Io.Writer, batch: usize) !f64 {
+pub fn saveBatched(model: *const engine.Model, st: *engine.State, ids: []const u32, fp: u64, w: *std.Io.Writer, progress: ?Progress, batch: usize) !f64 {
     var chunks = try Chunks.init(st.allocator, ids, batch, model.cfg.vocab_size);
     defer st.allocator.free(chunks.logits);
     for (ids) |id| if (id >= model.cfg.vocab_size) return error.BadRef;
@@ -138,24 +144,25 @@ pub fn saveBatched(model: *const engine.Model, st: *engine.State, ids: []const u
     try w.writeAll(std.mem.asBytes(&h));
     try w.writeAll(std.mem.sliceAsBytes(ids));
     var nll: f64 = 0;
+    const started = startTime(progress);
     while (try chunks.next(model, st)) |rows| {
         try w.writeAll(std.mem.sliceAsBytes(rows));
         for (0..rows.len / h.vocab) |i| {
             const t = chunks.pos - rows.len / h.vocab + i;
             nll += engine.kld.nll(rows[i * h.vocab ..][0..h.vocab], ids[t + 1]);
         }
-        try tick(progress, chunks.pos, ids.len - 1);
+        try tick(progress, started, chunks.pos, ids.len - 1);
     }
     try w.flush();
     return @exp(nll / @as(f64, @floatFromInt(ids.len - 1)));
 }
 
 /// Run the model over a reference's tokens and compare with its logits.
-pub fn compare(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, progress: ?*std.Io.Writer) !Result {
+pub fn compare(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, progress: ?Progress) !Result {
     return compareBatched(gpa, model, st, ref, fp, progress, 1);
 }
 
-pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, progress: ?*std.Io.Writer, batch: usize) !Result {
+pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, progress: ?Progress, batch: usize) !Result {
     const V = model.cfg.vocab_size;
     const ids = refIds(ref, V, fp) orelse return error.BadRef;
     for (ids) |id| if (id >= V) return error.BadRef;
@@ -166,13 +173,14 @@ pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *e
     defer gpa.free(want);
     var chunks = try Chunks.init(gpa, ids, batch, V);
     defer gpa.free(chunks.logits);
+    const started = startTime(progress);
     while (try chunks.next(model, st)) |rows| {
         for (0..rows.len / V) |i| {
             const t = chunks.pos - rows.len / V + i;
             @memcpy(std.mem.sliceAsBytes(want), ref[base + t * V * 4 ..][0 .. V * 4]);
             try r.add(gpa, want, rows[i * V ..][0..V], ids[t + 1]);
         }
-        try tick(progress, chunks.pos, ids.len - 1);
+        try tick(progress, started, chunks.pos, ids.len - 1);
     }
     return r;
 }
@@ -207,13 +215,29 @@ const Chunks = struct {
     }
 };
 
-fn tick(progress: ?*std.Io.Writer, i: usize, n: usize) !void {
+fn startTime(progress: ?Progress) std.Io.Timestamp {
+    const p = progress orelse return .zero;
+    return .now(p.io, .awake);
+}
+
+fn tick(progress: ?Progress, started: std.Io.Timestamp, i: usize, n: usize) !void {
     const p = progress orelse return;
-    try p.print("\r{d}/{d}", .{ i, n });
-    try p.flush();
+    const ns = started.durationTo(.now(p.io, .awake)).nanoseconds;
+    const secs = @as(f64, @floatFromInt(ns)) / 1e9;
+    const rate = @as(f64, @floatFromInt(i)) * 60 / @max(secs, 1e-9);
+    // trailing spaces cover a longer previous line
+    try p.out.print("\r{d}/{d} positions, {d:.1} s, {d:.1} tokens/min   ", .{ i, n, secs, rate });
+    try p.out.flush();
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    var res: Result = .{};
+    defer res.deinit(gpa);
+    return runWithResult(io, gpa, arena, args, out, &res);
+}
+
+/// `run`, leaving a comparison's figures in `res`.
+fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, res: *Result) !u8 {
     var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null } = .{};
     var tokens: usize = 256;
     var batch: usize = 32;
@@ -298,14 +322,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         defer f.close(io);
         var buf: [1 << 16]u8 = undefined;
         var fw: std.Io.File.Writer = .init(f, io, &buf);
-        const ppl = try saveBatched(&model, &st, all[0..tokens], fp, &fw.interface, out, batch);
+        const ppl = try saveBatched(&model, &st, all[0..tokens], fp, &fw.interface, .{ .io = io, .out = out }, batch);
         try out.print("\nsaved {s}; perplexity {d:.3}\n", .{ o.save.?, ppl });
         try out.flush();
         return 0;
     }
 
-    var res = try compareBatched(gpa, &model, &st, ref, fp, out, batch);
-    defer res.deinit(gpa);
+    res.* = try compareBatched(gpa, &model, &st, ref, fp, .{ .io = io, .out = out }, batch);
     try out.writeAll("\n");
     try res.rep.print(out);
     if (st.route_hist) |h| try printHist(out, h, model.cfg.numLayers(), model.cfg.num_experts);
@@ -406,4 +429,79 @@ test "tiny model batched KL and perplexity match token decode" {
     const x = std.mem.bytesAsSlice(f32, one.written()[offset..]);
     const y = std.mem.bytesAsSlice(f32, seven.written()[offset..]);
     for (x, y) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-3);
+}
+
+test "kld batch sizes 1 and 7 agree and can read each other's reference files" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = engine.testdata.config });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = engine.testdata.model });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "tokenizer.json",
+        .data =
+        \\{"model":{"type":"BPE","vocab":{"a":231,"b":101,"c":88,"d":175,"e":303,"f":257,"g":283,"h":173},"merges":[]}}
+        ,
+    });
+    var input: [264]u8 = undefined;
+    for (0..input.len / 8) |i| @memcpy(input[i * 8 ..][0..8], "abcdefgh");
+    try tmp.dir.writeFile(io, .{ .sub_path = "text.txt", .data = &input });
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
+    const text_file = try std.fs.path.join(a, &.{ dir, "text.txt" });
+    const experts = try std.fs.path.join(a, &.{ dir, "experts.q4x" });
+    const refs = [_][]const u8{
+        try std.fs.path.join(a, &.{ dir, "one.ref" }),
+        try std.fs.path.join(a, &.{ dir, "seven.ref" }),
+    };
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try testing.expectEqual(0, try @import("quant.zig").run(io, gpa, a, &.{
+        "--model", dir, "--out", experts, "--threads", "1",
+    }, &out.writer));
+
+    const sizes = [_][]const u8{ "1", "7" };
+    for (sizes, refs) |size, path| {
+        out.writer.end = 0;
+        try testing.expectEqual(0, try run(io, gpa, a, &.{
+            "--model", dir,  "--text",    text_file, "--save", path,  "--tokens", "261",
+            "--batch", size, "--threads", "1",       "--gpu",  "off",
+        }, &out.writer));
+        try testing.expect(std.mem.indexOf(u8, out.written(), "260/260 positions, ") != null);
+    }
+
+    var baseline: Result = .{};
+    defer baseline.deinit(gpa);
+    for (refs, 0..) |path, ref_index| {
+        for (sizes, 0..) |size, batch_index| {
+            out.writer.end = 0;
+            var result: Result = .{};
+            defer result.deinit(gpa);
+            try testing.expectEqual(0, try runWithResult(io, gpa, a, &.{
+                "--model", dir,  "--experts", experts, "--ref", path,
+                "--batch", size, "--threads", "1",     "--gpu", "off",
+            }, &out.writer, &result));
+            try testing.expect(std.mem.indexOf(u8, out.written(), "260/260 positions, ") != null);
+            try testing.expectEqual(260, result.rep.kls.items.len);
+            if (ref_index == 0 and batch_index == 0) {
+                std.mem.swap(Result, &baseline, &result);
+                continue;
+            }
+            try testing.expectEqual(0, result.nonfinite);
+            // Report.print sorts the KL values. Comparing all of them covers the reported percentiles.
+            for (baseline.rep.kls.items, result.rep.kls.items) |want, got| {
+                try testing.expectApproxEqAbs(want, got, 1e-4);
+            }
+            try testing.expectApproxEqAbs(baseline.rep.mean(), result.rep.mean(), 1e-4);
+            try testing.expectEqual(baseline.rep.top1_same, result.rep.top1_same);
+            // Perplexity exponentiates the mean NLL, so compare its relative error.
+            try testing.expectApproxEqRel(@exp(baseline.rep.nll_ref / 260), @exp(result.rep.nll_ref / 260), 1e-4);
+            try testing.expectApproxEqRel(@exp(baseline.rep.nll_got / 260), @exp(result.rep.nll_got / 260), 1e-4);
+        }
+    }
 }
