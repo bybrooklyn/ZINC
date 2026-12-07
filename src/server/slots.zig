@@ -1,8 +1,8 @@
 //! Conversation slots: up to N Sessions over one Model, Pool and GPU, so two agents taking
 //! turns each keep their own prefix instead of evicting the other's. A prompt goes to the
 //! slot whose history (or last prompt) is its longest exact token prefix, else to a free
-//! slot, else to the least recently used one, reset. One request at a time (model_lock):
-//! this is about state, not concurrency.
+//! slot, else to the least recently used one, reset. Slots serving a request are busy:
+//! never matched, reset or evicted (server/scheduler.zig runs several at once).
 //!
 //! Device step: Dev keeps one set of GDN buffers, not one per state. A Session pushes its
 //! GDN state up before decode and pulls it back after (resident prefill does the same around
@@ -47,6 +47,7 @@ pub const Slots = struct {
     settings: Settings,
     sessions: []?Session,
     stats: []Stat,
+    busy: []bool,
     /// Bytes all slots may hold (KV plus recurrent state); the serving slot always stays.
     budget: usize,
     clock: u64 = 0,
@@ -60,27 +61,39 @@ pub const Slots = struct {
         errdefer gpa.free(sessions);
         @memset(sessions, null);
         const stats = try gpa.alloc(Stat, sessions.len);
+        errdefer gpa.free(stats);
         @memset(stats, .{});
-        return .{ .gpa = gpa, .model = model, .settings = settings, .sessions = sessions, .stats = stats, .budget = budget };
+        const busy = try gpa.alloc(bool, sessions.len);
+        @memset(busy, false);
+        return .{ .gpa = gpa, .model = model, .settings = settings, .sessions = sessions, .stats = stats, .busy = busy, .budget = budget };
     }
 
     pub fn deinit(self: *Slots) void {
         for (self.sessions) |*s| if (s.*) |*x| x.deinit();
         self.gpa.free(self.sessions);
         self.gpa.free(self.stats);
+        self.gpa.free(self.busy);
     }
 
     /// The session for `prompt` (with `images`, set on it), made or reset as needed; call
     /// finish after generating.
     /// A prompt the session would refuse evicts nothing.
     pub fn pick(self: *Slots, prompt: []const u32, images: []const Image) !*Session {
+        const i = try self.pickIndex(prompt, images);
+        self.active = i;
+        return &self.sessions[i].?;
+    }
+
+    /// pick's slot index, marked busy until release (error.AllBusy: none free).
+    pub fn pickIndex(self: *Slots, prompt: []const u32, images: []const Image) !usize {
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.settings.max_context) return error.ContextTooLong;
         var best: ?usize = null;
         var best_len: usize = 0;
         var free: ?usize = null;
-        var lru: usize = 0;
+        var lru: ?usize = null;
         for (self.sessions, 0..) |*s, i| {
+            if (self.busy[i]) continue;
             const x = &(s.* orelse {
                 if (free == null) free = i;
                 continue;
@@ -97,14 +110,14 @@ pub const Slots = struct {
                 best_len = n;
                 best = i;
             }
-            if (self.stats[i].used < self.stats[lru].used or self.sessions[lru] == null) lru = i;
+            if (lru == null or self.stats[i].used < self.stats[lru.?].used) lru = i;
         }
-        const i = best orelse free orelse lru;
+        const i = best orelse free orelse lru orelse return error.AllBusy;
         if (best == null and self.sessions[i] != null) self.evict(i);
         if (self.sessions[i] == null) self.sessions[i] = try self.make();
         self.clock += 1;
         self.take();
-        self.active = i;
+        self.busy[i] = true;
         self.stats[i].used = self.clock;
         self.lock.unlock();
         const s = &self.sessions[i].?;
@@ -113,17 +126,22 @@ pub const Slots = struct {
         const snap_state = if (s.snap == null) stateBytes(s) else 0;
         self.enforce(i, (prompt.len - best_len) * per_token + snap_state);
         s.images = images;
-        return s;
+        return i;
     }
 
     /// After a request on the active slot (errors too): record its figures, keep the budget.
     pub fn finish(self: *Slots) void {
-        const i = self.active orelse return;
-        self.record(i);
-        self.enforce(i, 0);
-        self.take();
+        self.release(self.active orelse return);
         self.active = null;
+    }
+
+    /// After a request on slot i (errors too): record its figures, keep the budget.
+    pub fn release(self: *Slots, i: usize) void {
+        self.record(i);
+        self.take();
+        self.busy[i] = false;
         self.lock.unlock();
+        self.enforce(i, 0);
     }
 
     fn make(self: *Slots) !Session {
@@ -181,7 +199,7 @@ pub const Slots = struct {
         while (self.usedBytes() +| extra > self.budget) {
             var victim: ?usize = null;
             for (self.sessions, 0..) |s, i| {
-                if (s == null or i == keep) continue;
+                if (s == null or i == keep or self.busy[i]) continue;
                 if (victim == null or self.stats[i].used < self.stats[victim.?].used) victim = i;
             }
             self.evict(victim orelse return);
@@ -192,10 +210,10 @@ pub const Slots = struct {
         while (!self.lock.tryLock()) std.atomic.spinLoopHint();
     }
 
-    pub fn processing(self: *Slots) ?usize {
+    pub fn processing(self: *Slots, i: usize) bool {
         self.take();
         defer self.lock.unlock();
-        return self.active;
+        return self.busy[i];
     }
 
     /// The slots and totals as JSON fields (no braces), for /health.

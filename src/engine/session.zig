@@ -102,7 +102,7 @@ pub const Session = struct {
         self.st.deinit();
     }
 
-    fn forget(self: *Session) void {
+    pub fn forget(self: *Session) void {
         self.st.reset(self.model);
         self.history.clearRetainingCapacity();
         self.snap_tokens.clearRetainingCapacity(); // the caches it pointed into are gone

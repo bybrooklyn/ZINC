@@ -869,10 +869,10 @@ fn props(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
 fn slotsResponse(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
     const Slot = struct { id: usize, n_ctx: usize, is_processing: bool };
     const n = if (cfg.slots) |sl| sl.sessions.len else @as(usize, @intFromBool(cfg.loaded_model != null));
-    const active = if (cfg.slots) |sl| sl.processing() else null;
+    const sl = cfg.slots;
     const result = try alloc.alloc(Slot, n);
     defer alloc.free(result);
-    for (result, 0..) |*slot, id| slot.* = .{ .id = id, .n_ctx = contextSize(cfg), .is_processing = active == id };
+    for (result, 0..) |*slot, id| slot.* = .{ .id = id, .n_ctx = contextSize(cfg), .is_processing = if (sl) |x| x.processing(id) else false };
     return jsonResponse(alloc, result);
 }
 
@@ -2560,6 +2560,7 @@ test "live streams stop on peer close and the fixture session can generate again
 
 test {
     _ = @import("slots.zig");
+    _ = @import("scheduler.zig");
 }
 
 test "Prefilled thinking separates reasoning from answers in both JSON and SSE formats" {

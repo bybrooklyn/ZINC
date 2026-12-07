@@ -1,0 +1,118 @@
+//! A request's side of the scheduler: the connection thread hands its prompt over as a
+//! Ticket, then streams the tokens the scheduler thread leaves in it (callbacks, socket
+//! writes, keep-alives and disconnect checks stay on the connection thread). A callback's
+//! error cancels the ticket; StopSequence ends it as generateStream would.
+const std = @import("std");
+const engine = @import("../engine/model.zig");
+const sampler = @import("../tok/sampler.zig");
+const Session = engine.Session;
+const Image = @import("../engine/session.zig").Image;
+
+pub const Ticket = struct {
+    // set before submitting, read by the scheduler
+    prompt: []const u32,
+    images: []const Image,
+    max_tokens: usize,
+    stop_id: ?u32,
+    params: sampler.SampleParams,
+    prng: std.Random.DefaultPrng,
+    // shared, under lock
+    lock: std.atomic.Mutex = .unlocked,
+    out: std.ArrayList(u32) = .empty, // tokens not yet taken (the scheduler's gpa)
+    pings: u32 = 0, // prefill chunks done since last taken
+    done: bool = false,
+    err: ?anyerror = null,
+    truncated: bool = false,
+    reused: usize = 0,
+    prompt_ns: u64 = 0,
+    cancel: std.atomic.Value(bool) = .init(false),
+    // the scheduler's own
+    slot: usize = 0,
+    start: usize = 0, // prompt tokens reused
+    fed: usize = 0, // prompt tokens in the state
+    produced: usize = 0,
+    budget: usize = 0,
+    next: u32 = 0, // the token to feed this step
+    logits: []f32 = &.{},
+    t0: u64 = 0,
+
+    pub fn take(t: *Ticket) void {
+        while (!t.lock.tryLock()) std.atomic.spinLoopHint();
+    }
+};
+
+/// What a ticket needs from the scheduler.
+pub const Queue = struct {
+    ctx: *anyopaque,
+    submit: *const fn (ctx: *anyopaque, t: *Ticket) void,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+};
+
+/// Session.Runner.f for front sessions: submit, then stream until done.
+pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, params: sampler.SampleParams, cb_ctx: *anyopaque, cb: *const fn (*anyopaque, u32) anyerror!void) anyerror!usize {
+    _ = alloc;
+    const q: *const Queue = @ptrCast(@alignCast(ctx));
+    if (prompt.len == 0) return error.EmptyPrompt;
+    if (prompt.len >= s.max_context) return error.ContextTooLong;
+    const hook = s.st.chunk_hook;
+    var t: Ticket = .{ .prompt = prompt, .images = s.images, .max_tokens = max_tokens, .stop_id = stop_id, .params = params, .prng = s.prng };
+    defer t.out.deinit(q.gpa);
+    q.submit(q.ctx, &t);
+    var got: std.ArrayList(u32) = .empty;
+    defer got.deinit(q.gpa);
+    var produced: usize = 0;
+    var failure: ?anyerror = null;
+    var last = now(q.io);
+    while (true) {
+        t.take();
+        std.mem.swap(std.ArrayList(u32), &got, &t.out);
+        const pings = t.pings;
+        t.pings = 0;
+        const done = t.done;
+        if (t.prompt_ns != 0) if (s.generation_usage) |u| {
+            u.prompt_ns = t.prompt_ns;
+        };
+        t.lock.unlock();
+        if (failure == null) {
+            for (0..pings) |_| if (hook) |h| h.f(h.ctx) catch |e| {
+                failure = e;
+                break;
+            };
+            for (got.items) |id| {
+                if (failure != null) break;
+                if (s.generation_usage) |u| {
+                    const n = now(q.io);
+                    u.work_ns += n - last;
+                    last = n;
+                    if (u.tokens == 0) u.first_ns = n;
+                    u.last_ns = n;
+                    u.tokens += 1;
+                }
+                cb(cb_ctx, id) catch |e| {
+                    failure = e;
+                    break;
+                };
+                produced += 1;
+            }
+            if (failure != null) t.cancel.store(true, .release);
+        }
+        got.clearRetainingCapacity();
+        if (done) break;
+        std.Io.sleep(q.io, .fromMicroseconds(500), .awake) catch {};
+    }
+    s.reused_tokens = t.reused;
+    s.tokens_generated += produced;
+    if (failure) |e| {
+        if (e != error.StopSequence) return e;
+        s.truncated = false;
+        return produced;
+    }
+    if (t.err) |e| return e;
+    s.truncated = t.truncated;
+    return produced;
+}
+
+fn now(io: std.Io) u64 {
+    return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+}
