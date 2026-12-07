@@ -47,10 +47,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
     var ui_path: ?[]const u8 = null;
-    var port: u16 = 8080;
+    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    var port: u16 = @import("running.zig").servePort(io, arena, home); // ZINC_PORT, config.json
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     var ctx: usize = 32768;
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     const saved = wizard.loadDeviceConfig(io, home);
     var ascii_only = saved.ascii_only;
     if (saved.ctx > 0) ctx = saved.ctx; // chosen in the wizard; --ctx overrides
@@ -207,6 +207,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // the vocab trie for constrained output (response_format, tool calls): built once
     var gv: ?Vocab = if (grammar) try Vocab.init(gpa, &tok, model.cfg.vocab_size) else null;
     defer if (gv) |*v| v.deinit();
+    // for `zn status` / `zn stop` (a stale file is noticed and removed there)
+    const data = try std.fmt.allocPrint(arena, "{s}/{s}", .{ home, config.dataDirName(io, home) });
+    std.Io.Dir.cwd().createDirPath(io, data) catch {};
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/serve.pid", .{data}), .data = try std.fmt.allocPrint(arena, "{d}\n", .{std.c.getpid()}) }) catch {};
     try http.serve(gpa, .{
         .io = io,
         .ui_dir = ui_dir,

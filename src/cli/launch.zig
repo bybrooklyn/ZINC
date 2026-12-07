@@ -61,12 +61,6 @@ pub fn persistPiConfig(io: std.Io, home: []const u8, port: u16, out: *std.Io.Wri
     try out.flush();
 }
 
-pub fn printStatus(port: u16, out: *std.Io.Writer) !void {
-    const alive = http.isServerAlive(port);
-    try out.print("zn status: server http://127.0.0.1:{d} -> {s}\n", .{ port, if (alive) "RUNNING" else "STOPPED" });
-    try out.flush();
-}
-
 /// Codex settings for zinc: our server as a Responses provider, and everything that adds
 /// tools or prompt text a local model cannot afford off (MCP servers, apps, memories, ...).
 /// MCP server names come from ~/.codex/config.toml (or $CODEX_HOME).

@@ -25,8 +25,11 @@ That installs `zn`, checks your machine (`zn doctor`) and runs `zn setup`: downl
 
 ```sh
 zn serve      # chat UI + OpenAI/Anthropic APIs at http://127.0.0.1:8080
-zn chat       # chat in the terminal
+zn chat       # chat in the terminal (uses the running server)
+zn status     # or zn stop
 ```
+
+`zn` alone lists the main commands.
 
 From a checkout: `just build && just serve`. `just` lists every task.
 

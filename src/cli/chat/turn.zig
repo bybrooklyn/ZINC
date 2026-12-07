@@ -93,6 +93,14 @@ pub const Engine = struct {
         e.marks.clearRetainingCapacity();
     }
 
+    pub fn limit(e: *const Engine) usize {
+        return e.session.max_context;
+    }
+
+    pub fn hasVision(e: *const Engine) bool {
+        return e.vision != null;
+    }
+
     /// Bytes the saved states copy (recurrent state; KV pages are shared).
     pub fn markBytes(e: *const Engine) usize {
         var n: usize = 0;

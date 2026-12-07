@@ -217,6 +217,17 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit, property, and oracle tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(uipack_tests);
+    // the CLI against a spawned `zn serve` of the tiny model (needs the binary's path)
+    const exe_path = b.addOptions();
+    exe_path.addOptionPath("zn_exe", exe.getEmittedBin());
+    const e2e = b.addTest(.{ .filters = filters, .root_module = b.createModule(.{
+        .root_source_file = b.path("src/e2e_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "zinc", .module = lib }, .{ .name = "zn_exe", .module = exe_path.createModule() } },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(e2e).step);
 
     // The PTX is committed so building needs no CUDA toolkit; this regenerates it.
     const nvcc = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_75", "-O3" });

@@ -54,7 +54,7 @@ test "chat turns on the tiny model reuse the prefix; retry, undo, stop, save and
     defer eng.deinit();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var c = Chat.init(gpa, io, &eng, &out.writer, false);
+    var c = Chat.init(gpa, io, .{ .local = &eng }, &out.writer, false);
     defer c.deinit();
 
     try std.testing.expect(try c.line("/think off"));
@@ -144,7 +144,7 @@ test "Ctrl+C during a speculative reply ends it normally" {
     defer eng.deinit();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var c = Chat.init(gpa, std.testing.io, &eng, &out.writer, false);
+    var c = Chat.init(gpa, std.testing.io, .{ .local = &eng }, &out.writer, false);
     defer c.deinit();
     try std.testing.expect(try c.line("/temp 0"));
     for ([_]usize{ 1, 4 }) |at| {

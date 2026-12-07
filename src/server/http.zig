@@ -95,6 +95,17 @@ fn reseed(cfg: ServerConfig, lm: *engine.Session, seed: ?u64) void {
 
 var seed_counter: std.atomic.Value(u64) = .init(0);
 
+/// For /health (zn status): when serve started, the last streamed reply's tok/s x 10.
+var started_s: std.atomic.Value(i64) = .init(0);
+var last_rate: std.atomic.Value(u32) = .init(0);
+extern "c" fn time(t: ?*i64) i64;
+
+fn noteRate(u: engine.Session.GenerationUsage) void {
+    const ns = u.decodeNs();
+    if (u.tokens < 2 or ns == 0) return;
+    last_rate.store(@intFromFloat(@as(f64, @floatFromInt(u.tokens - 1)) * 1e10 / @as(f64, @floatFromInt(ns))), .monotonic);
+}
+
 fn freshSeed(io: ?std.Io) u64 {
     var b: [8]u8 = undefined;
     if (io) |i| {
@@ -1123,21 +1134,25 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     if (std.mem.startsWith(u8, req_line, "POST ") and std.mem.eql(u8, requestPath(req_line), "/tokenize")) return tokenize(alloc, cfg, req);
 
     if (getRoute(req_line, "/health")) {
-        const head = "{{\"status\":\"ok\",\"engine\":\"zinc\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},";
+        var pre_buf: [128]u8 = undefined;
+        const st = started_s.load(.monotonic);
+        const r = last_rate.load(.monotonic);
+        const pre = try std.fmt.bufPrint(&pre_buf, "\"pid\":{d},\"uptime_s\":{d},\"last_tok_s\":{d}.{d},", .{ std.c.getpid(), if (st > 0) time(null) - st else 0, r / 10, r % 10 });
+        const head = "{{\"status\":\"ok\",\"engine\":\"zinc\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},{s}";
         // the slots' figures as of their last request: read without the model lock
         if (cfg.slots) |sl| {
             const fields = try sl.report(alloc);
             defer alloc.free(fields);
             const more = if (cfg.scheduler) |s| try s.report(alloc) else try alloc.dupe(u8, "");
             defer alloc.free(more);
-            const body = try std.fmt.allocPrint(alloc, head ++ "{s}{s}{s}}}", .{ model_id, cfg.model_path != null, cfg.tensors_loaded, fields, if (more.len > 0) "," else "", more });
+            const body = try std.fmt.allocPrint(alloc, head ++ "{s}{s}{s}}}", .{ model_id, cfg.model_path != null, cfg.tensors_loaded, pre, fields, if (more.len > 0) "," else "", more });
             return .{ .status = "200 OK", .content_type = "application/json", .body = body };
         }
         const reuses = if (cfg.loaded_model) |lm| lm.prefix_reuses else 0;
         const toks = if (cfg.loaded_model) |lm| lm.tokens_generated else 0;
         const loads = if (cfg.loaded_model) |lm| lm.disk_loads else 0;
         const body = try std.fmt.allocPrint(alloc, head ++ "\"prefix_reuses\":{d},\"disk_cache_loads\":{d},\"tokens_generated\":{d}}}", .{
-            model_id, cfg.model_path != null, cfg.tensors_loaded, reuses, loads, toks,
+            model_id, cfg.model_path != null, cfg.tensors_loaded, pre, reuses, loads, toks,
         });
         return .{ .status = "200 OK", .content_type = "application/json", .body = body };
     }
@@ -1462,6 +1477,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
     var usage: engine.Session.GenerationUsage = .{};
     lm.generation_usage = &usage;
     defer lm.generation_usage = null;
+    defer noteRate(usage);
     if (lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveCtx.onToken)) |_| {
         reply_truncated = lm.truncated;
     } else |err| {
@@ -1614,6 +1630,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     if (std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) < 0) return error.BindFailed;
     if (std.c.listen(sock, 32) < 0) return error.ListenFailed;
 
+    started_s.store(time(null), .monotonic);
     try out.print("zn serve: listening on http://{d}.{d}.{d}.{d}:{d} (OpenAI /v1 + Anthropic /v1/messages)\n", .{
         cfg.host[0], cfg.host[1], cfg.host[2], cfg.host[3], cfg.port,
     });

@@ -14,14 +14,18 @@ const repl = @import("chat/repl.zig");
 const term = @import("chat/term.zig");
 const loop = @import("chat/loop.zig");
 const cmds = @import("chat/commands.zig");
+const Remote = @import("chat/remote.zig").Remote;
+const running = @import("running.zig");
 
 pub const usage_text =
-    \\usage: zn chat [--model DIR] [--experts FILE|none] [--gpu auto|off|N] [--threads N] [--ctx N]
-    \\               [--mtp FILE [--spec N]] [--system TEXT] [--think on|off|low|high|xhigh]
+    \\usage: zn chat [--local] [--model DIR] [--experts FILE|none] [--gpu auto|off|N] [--threads N]
+    \\               [--ctx N] [--mtp FILE [--spec N]] [--system TEXT] [--think on|off|low|high|xhigh]
     \\               [--temp T] [--top-p P] [--top-k K] [--seed N] [--max-tokens N]
     \\               [--prompt TEXT [--image FILE]] [--show-thinking] [--no-color] [--ascii-only]
     \\  With --prompt, or with stdin piped, it prints one reply and exits (piped stdin is
     \\  appended to --prompt). Otherwise an interactive session: /help lists the commands.
+    \\  A running `zn serve` answers if there is one (its port: ZINC_PORT or the config);
+    \\  --local, or any engine flag (--model ... --spec), loads the model here instead.
     \\
 ;
 
@@ -45,6 +49,8 @@ const Opts = struct {
     show_thinking: bool = false,
     no_color: bool = false,
     ascii_only: bool = false,
+    /// --local or an engine flag: load the model in this process
+    local: bool = false,
 };
 
 fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
@@ -55,7 +61,7 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        const flags = .{ .{ "--show-thinking", "show_thinking" }, .{ "--no-color", "no_color" }, .{ "--ascii-only", "ascii_only" } };
+        const flags = .{ .{ "--show-thinking", "show_thinking" }, .{ "--no-color", "no_color" }, .{ "--ascii-only", "ascii_only" }, .{ "--local", "local" } };
         var hit = false;
         inline for (flags) |f| if (std.mem.eql(u8, a, f[0])) {
             @field(o, f[1]) = true;
@@ -78,7 +84,11 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
             @field(o, f[1]) = v;
             hit = true;
         };
-        if (hit) continue;
+        if (hit) {
+            if (std.mem.eql(u8, a, "--model") or std.mem.eql(u8, a, "--experts") or std.mem.eql(u8, a, "--mtp")) o.local = true;
+            continue;
+        }
+        o.local = true; // the rest configure the engine
         if (std.mem.eql(u8, a, "--gpu")) o.gpu = gpu_opt.Spec.parse(v) orelse return null else if (std.mem.eql(u8, a, "--threads")) o.threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return null) else if (std.mem.eql(u8, a, "--ctx")) o.ctx = std.fmt.parseInt(usize, v, 10) catch return null else if (std.mem.eql(u8, a, "--spec")) o.spec = std.fmt.parseInt(usize, v, 10) catch return null else return null;
     }
     return o;
@@ -116,6 +126,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         try stderr.writeAll("zn chat: empty message\n");
         try stderr.flush();
         return @backingInt(config.ExitCode.usage);
+    }
+    const ctx: Ctx = .{ .io = io, .gpa = gpa, .arena = arena, .home = home, .o = o, .one_shot = one_shot, .out_tty = out_tty, .message = message, .stdout = stdout, .stderr = stderr };
+    if (!o.local) {
+        const t = running.target(io, arena, home);
+        if (running.probe(arena, t.port) != null) return remote(ctx, t);
+        try log.writeAll("zn chat: no server running; loading the model in this process\n");
+        try log.flush();
     }
 
     const model_dir = o.dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
@@ -179,46 +196,82 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     };
     if (std.c.getenv("ZINC_CHAT_MARKS")) |v| eng.keep = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 3;
     defer eng.deinit();
-    const color = !o.no_color and term.fancy(1);
-    var c = repl.Chat.init(gpa, io, &eng, stdout, color);
+    var c = ctx.chat(.{ .local = &eng });
     defer c.deinit();
-    if (one_shot) { // only the reply on stdout
-        c.log = stderr;
-        c.log_color = false;
-    }
-    c.disp.show_thinking = o.show_thinking;
-    c.disp.width = if (out_tty) term.width(1) else 80;
     c.info = .{
         .model = model_dir,
         .experts = if (load.isPackage(&ckpt)) "from the package" else if (xbytes != null) load.expertsPath(io, arena, o.experts) orelse "?" else "none (BF16)",
         .trunk = if (gpu == null) "CPU" else if (dev != null) "GPU (resident decode)" else "GPU (per-matvec)",
         .mtp = o.mtp != null,
     };
-    // settings from flags go through the same parser as the slash commands
-    const pairs = .{ .{ "system", o.system }, .{ "think", o.think }, .{ "temp", o.temp }, .{ "top_p", o.top_p }, .{ "top_k", o.top_k }, .{ "seed", o.seed }, .{ "max", o.max } };
-    c.quiet = true;
-    inline for (pairs) |p| if (p[1]) |v| {
-        const cmd = cmds.parse(try std.fmt.allocPrint(arena, "/{s} {s}", .{ p[0], v })).?;
-        if (cmd == .bad) {
-            try stderr.print("zn chat: --{s}: {s}\n", .{ p[0], cmd.bad });
-            try stderr.flush();
-            return @backingInt(config.ExitCode.usage);
-        }
-        _ = try c.run(cmd);
-    };
-    c.quiet = false;
+    return ctx.drive(&c);
+}
 
-    if (one_shot) {
-        if (o.image) |path| {
-            try c.attach(path);
-            if (c.image == null) return @backingInt(config.ExitCode.usage);
+/// What the local and the remote chat share.
+const Ctx = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    home: []const u8,
+    o: Opts,
+    one_shot: bool,
+    out_tty: bool,
+    message: []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+
+    fn chat(x: Ctx, b: repl.Backend) repl.Chat {
+        var c = repl.Chat.init(x.gpa, x.io, b, x.stdout, !x.o.no_color and term.fancy(1));
+        if (x.one_shot) { // only the reply on stdout
+            c.log = x.stderr;
+            c.log_color = false;
         }
-        return loop.oneShot(&c, message);
+        c.disp.show_thinking = x.o.show_thinking;
+        c.disp.width = if (x.out_tty) term.width(1) else 80;
+        return c;
     }
-    try c.banner();
-    const hist_path = try std.fmt.allocPrint(arena, "{s}/{s}/chat_history", .{ home, config.dataDirName(io, home) });
-    try loop.interactive(&c, hist_path);
-    return 0;
+
+    /// Flags' settings, then one reply or the interactive session.
+    fn drive(x: Ctx, c: *repl.Chat) !u8 {
+        // settings from flags go through the same parser as the slash commands
+        const pairs = .{ .{ "system", x.o.system }, .{ "think", x.o.think }, .{ "temp", x.o.temp }, .{ "top_p", x.o.top_p }, .{ "top_k", x.o.top_k }, .{ "seed", x.o.seed }, .{ "max", x.o.max } };
+        c.quiet = true;
+        inline for (pairs) |p| if (p[1]) |v| {
+            const cmd = cmds.parse(try std.fmt.allocPrint(x.arena, "/{s} {s}", .{ p[0], v })).?;
+            if (cmd == .bad) {
+                try x.stderr.print("zn chat: --{s}: {s}\n", .{ p[0], cmd.bad });
+                try x.stderr.flush();
+                return @backingInt(config.ExitCode.usage);
+            }
+            _ = try c.run(cmd);
+        };
+        c.quiet = false;
+
+        if (x.one_shot) {
+            if (x.o.image) |path| {
+                try c.attach(path);
+                if (c.image == null) return @backingInt(config.ExitCode.usage);
+            }
+            return loop.oneShot(c, x.message);
+        }
+        try c.banner();
+        const hist_path = try std.fmt.allocPrint(x.arena, "{s}/{s}/chat_history", .{ x.home, config.dataDirName(x.io, x.home) });
+        try loop.interactive(c, hist_path);
+        return 0;
+    }
+};
+
+/// A client of the running server: its model, slots and prefix cache.
+fn remote(x: Ctx, t: running.Target) !u8 {
+    var r = Remote.init(x.gpa, x.arena, t.port, t.key) catch |e| {
+        try x.stderr.print("zn chat: the server at port {d} refused: {s}{s}\n", .{ t.port, @errorName(e), if (e == error.Unauthorized) " (set ZINC_API_KEY)" else "" });
+        try x.stderr.flush();
+        return 1;
+    };
+    var c = x.chat(.{ .remote = &r });
+    defer c.deinit();
+    c.info = .{ .model = if (r.model_path.len > 0) r.model_path else "(server)" };
+    return x.drive(&c);
 }
 
 test {
@@ -231,4 +284,7 @@ test {
     _ = @import("chat/commands.zig");
     _ = @import("chat/convo.zig");
     _ = @import("chat/chat_test.zig");
+    _ = @import("chat/remote.zig");
+    _ = @import("running.zig");
+    _ = @import("hclient.zig");
 }

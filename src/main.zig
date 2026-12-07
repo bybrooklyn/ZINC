@@ -14,8 +14,13 @@ pub fn main(init: std.process.Init) !u8 {
     var err_w: std.Io.File.Writer = .init(.stderr(), io, &err_buf);
     const stderr = &err_w.interface;
 
+    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     if (args.len < 2) {
-        try stderr.print("usage: zn <gen --model DIR --prompt TEXT [--spec N] [--mtp FILE] | chat [--prompt TEXT] | serve --model DIR [--port 8080] [--spec N] [--mtp FILE] | quant | zir build / verify | kld | alloc | sensitivity | gate | calib | calib-gen | mtp-accept | mtp-tune | claude | codex | pi [--persist] | hermes | opencode | status | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf>\n", .{});
+        try zinc.ctl.commands(io, arena, home, stdout);
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "help")) {
+        try stderr.print("usage: zn <gen --model DIR --prompt TEXT [--spec N] [--mtp FILE] | chat [--prompt TEXT] | serve --model DIR [--port 8080] [--spec N] [--mtp FILE] | quant | zir build / verify | kld | alloc | sensitivity | gate | calib | calib-gen | mtp-accept | mtp-tune | claude | codex | pi [--persist] | hermes | opencode | status | stop | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf>\n", .{});
         try stderr.writeAll("gen and serve use indexed prompt lookup at depth 8 by default. --mtp FILE selects MTP at depth 2 by default. --spec 0 disables speculative decoding.\n");
         try stderr.flush();
         return @backingInt(zinc.config.ExitCode.usage);
@@ -39,10 +44,8 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (std.mem.eql(u8, cmd, "service")) return zinc.service.run(io, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "doctor")) return zinc.doctor.run(io, init.gpa, arena, args[2..], stdout);
-    if (std.mem.eql(u8, cmd, "status")) {
-        try zinc.launch.printStatus(8080, stdout);
-        return 0;
-    }
+    if (std.mem.eql(u8, cmd, "status")) return zinc.ctl.status(io, arena, zinc.running.target(io, arena, home), stdout);
+    if (std.mem.eql(u8, cmd, "stop")) return zinc.ctl.stop(io, arena, zinc.running.target(io, arena, home), 60, stdout);
 
     if (std.mem.eql(u8, cmd, "claude")) return zinc.launch.runAgent(io, arena, .claude, 8080, false, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "codex")) return zinc.launch.runAgent(io, arena, .codex, 8080, false, args[2..], stdout);
@@ -67,7 +70,6 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (std.mem.eql(u8, cmd, "pull") and args.len > 2 and std.mem.eql(u8, args[2], "--mtp")) {
         // the base model's MTP head only (zn mtp-accept --mtp)
-        const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
         const dest = if (args.len > 3) args[3] else try std.fmt.allocPrint(arena, "{s}/{s}/models/mtp.safetensors", .{ home, zinc.config.dataDirName(io, home) });
         zinc.pull_mtp.pull(io, arena, dest, stdout) catch |e| {
             try stderr.print("zn pull --mtp: {s}\n", .{@errorName(e)});
@@ -78,7 +80,6 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     if (std.mem.eql(u8, cmd, "pull")) {
-        const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
         var repo: []const u8 = zinc.pull.default_repo;
         var out_dir: []const u8 = try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, zinc.config.dataDirName(io, home) });
         var run_now = false;
