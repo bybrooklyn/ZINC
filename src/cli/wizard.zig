@@ -225,6 +225,10 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     try setup.nextSteps(out);
 }
 
+test {
+    _ = setup; // its tests (root.zig does not export it)
+}
+
 test "config: current format round trip" {
     var cfg = parseChoice("2,0", 3).?;
     cfg.ascii_only = true;

@@ -4,8 +4,6 @@
 const std = @import("std");
 const pull = @import("pull.zig");
 
-extern "c" fn system(cmd: [*:0]const u8) c_int;
-
 const bold = "\x1b[1m";
 const dim = "\x1b[2m";
 const green = "\x1b[32m";
@@ -109,13 +107,30 @@ fn memlockBytes() u64 {
     return r.cur;
 }
 
-/// Run this q4z binary with `args` (a shell-safe string we built); true on success.
-fn runSelf(a: std.mem.Allocator, args: []const u8) bool {
+/// Run `argv` (no shell) and wait; Ctrl-C stops the child, not the wizard (as system() did).
+fn runArgv(io: std.Io, argv: []const []const u8) !std.process.Child.Term {
+    var child = try std.process.spawn(io, .{ .argv = argv });
+    const ign: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var old: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.INT, &ign, &old);
+    defer std.posix.sigaction(.INT, &old, null);
+    return child.wait(io);
+}
+
+/// Run this q4z binary with `args`; true on success, else says how it ended.
+fn runSelf(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = std.c.readlink("/proc/self/exe", &buf, buf.len);
-    const exe = if (n > 0) buf[0..@intCast(n)] else "q4z";
-    const cmd = std.fmt.allocPrintSentinel(a, "'{s}' {s}", .{ exe, args }, 0) catch return false;
-    return system(cmd.ptr) == 0;
+    const argv = a.alloc([]const u8, args.len + 1) catch return false;
+    argv[0] = if (n > 0) buf[0..@intCast(n)] else "q4z";
+    @memcpy(argv[1..], args);
+    const term = runArgv(io, argv) catch |e| {
+        out.print("q4z: cannot run q4z {s}: {s}\n", .{ args[0], @errorName(e) }) catch {};
+        return false;
+    };
+    if (term.success()) return true;
+    out.print("q4z {s}: {f}\n", .{ args[0], term }) catch {};
+    return false;
 }
 
 fn mark(ok: bool) []const u8 {
@@ -141,22 +156,21 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, ram_gib
     try out.flush();
 
     if (!have_model and try ask.yes(out, "Download the checkpoint now (resumable; ~105 GB)?", false)) {
-        if (!runSelf(a, "pull")) try out.writeAll("q4z: the download stopped; run `q4z pull` to resume\n");
+        if (!runSelf(io, a, &.{"pull"}, out)) try out.writeAll("q4z: the download stopped; run `q4z pull` to resume\n");
     }
     const model_ok = missingShards(io, a, p.model) orelse 1 == 0;
     if (model_ok and !exists(io, p.imatrix) and !exists(io, p.experts) and
         try ask.yes(out, "Calibrate first (reads the model once; makes the experts file more accurate)?", true))
     {
-        const cmd = try std.fmt.allocPrint(a, "calib --model '{s}' --out '{s}'", .{ p.model, p.imatrix });
-        if (!runSelf(a, cmd)) try out.writeAll("q4z: calibration failed; the experts can be built without it\n");
+        if (!runSelf(io, a, &.{ "calib", "--model", p.model, "--out", p.imatrix }, out)) try out.writeAll("q4z: calibration failed; the experts can be built without it\n");
     }
     if (model_ok and !exists(io, p.experts) and try ask.yes(out, "Build the experts file (reads ~60 GB, writes 13 GB)?", true)) {
-        const im = if (exists(io, p.imatrix)) try std.fmt.allocPrint(a, " --imatrix '{s}'", .{p.imatrix}) else "";
-        const cmd = try std.fmt.allocPrint(a, "quant --bitplane --model '{s}' --out '{s}'{s}", .{ p.model, p.experts, im });
-        if (!runSelf(a, cmd)) try out.writeAll("q4z: building the experts file failed\n");
+        const base = [_][]const u8{ "quant", "--bitplane", "--model", p.model, "--out", p.experts, "--imatrix", p.imatrix };
+        const args = if (exists(io, p.imatrix)) base[0..] else base[0..6];
+        if (!runSelf(io, a, args, out)) try out.writeAll("q4z: building the experts file failed\n");
     }
     if (!exists(io, p.mtp) and try ask.yes(out, "Download the MTP head (1.7 GB, only its tensors)?", true)) {
-        if (!runSelf(a, "pull --mtp")) try out.writeAll("q4z: the MTP download failed; run `q4z pull --mtp` to retry\n");
+        if (!runSelf(io, a, &.{ "pull", "--mtp" }, out)) try out.writeAll("q4z: the MTP download failed; run `q4z pull --mtp` to retry\n");
     }
 
     // memory: the experts stay in RAM; locking them keeps a busy desktop from evicting them
@@ -190,6 +204,13 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, ram_gib
     }
     try out.flush();
     return opts[pick];
+}
+
+test "runArgv passes arguments as-is and reports the exit status" {
+    const io = std.testing.io;
+    try std.testing.expect((try runArgv(io, &.{ "test", "a'b; x", "=", "a'b; x" })).success());
+    const t = try runArgv(io, &.{ "sh", "-c", "exit 3" });
+    try std.testing.expectEqual(@as(u8, 3), t.exited);
 }
 
 pub fn nextSteps(out: *std.Io.Writer) !void {
