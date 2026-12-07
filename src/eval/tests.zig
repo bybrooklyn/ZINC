@@ -8,4 +8,5 @@ test {
     _ = @import("client.zig");
     _ = @import("tools.zig");
     _ = @import("recall.zig");
+    _ = @import("record.zig");
 }
