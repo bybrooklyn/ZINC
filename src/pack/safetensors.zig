@@ -1,6 +1,23 @@
 const std = @import("std");
 
-pub const Dtype = enum { bf16, f16, f32, f64, i64, i32, u8 };
+pub const Dtype = enum {
+    bf16,
+    f16,
+    f32,
+    f64,
+    i64,
+    i32,
+    u8,
+
+    pub fn size(d: Dtype) usize {
+        return switch (d) {
+            .bf16, .f16 => 2,
+            .f32, .i32 => 4,
+            .f64, .i64 => 8,
+            .u8 => 1,
+        };
+    }
+};
 
 pub const TensorEntry = struct {
     name: []u8,
@@ -115,10 +132,13 @@ pub fn parseHeader(alloc: std.mem.Allocator, header_json: []const u8, file_size:
 
         const shape = try alloc.alloc(usize, sh_val.array.items.len);
         errdefer alloc.free(shape);
+        var bytes: u64 = dtype.size();
         for (sh_val.array.items, 0..) |dim, i| {
             if (dim != .integer or dim.integer < 0) return error.InvalidSafetensors;
             shape[i] = @intCast(dim.integer);
+            bytes = std.math.mul(u64, bytes, shape[i]) catch return error.InvalidSafetensors;
         }
+        if (bytes != end - start) return error.InvalidSafetensors;
 
         const name = try alloc.dupe(u8, kv.key_ptr.*);
         errdefer alloc.free(name);

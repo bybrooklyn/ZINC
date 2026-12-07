@@ -49,19 +49,13 @@ pub const Checkpoint = struct {
         const hlen: usize = @intCast(hdr_len);
         var idx = try safetensors.parseHeader(alloc, bytes[8 .. 8 + hlen], bytes.len);
         const payload = bytes[8 + hlen ..];
+        // parseHeader checked each range: in the payload, and shape * dtype size bytes long
         for (idx.entries) |e| {
             const t: Tensor = .{
                 .dtype = e.dtype,
                 .shape = e.shape,
                 .data = payload[@intCast(e.data_start)..@intCast(e.data_end)],
             };
-            const elem: usize = switch (e.dtype) {
-                .bf16, .f16 => 2,
-                .f32, .i32 => 4,
-                .f64, .i64 => 8,
-                .u8 => 1,
-            };
-            if (t.data.len != t.numElements() * elem) return Error.InvalidCheckpoint;
             try self.map.put(alloc, e.name, t);
         }
         _ = &idx; // entries stay alive in the arena
@@ -135,6 +129,10 @@ pub const Checkpoint = struct {
             diag.set("tensor '{s}' has shape {any}, expected {any}", .{ name, t.shape, shape });
             return Error.ShapeMismatch;
         }
+        if (shape.len == 0 or shape[shape.len - 1] == 0) {
+            diag.set("tensor '{s}' has shape {any}, not a matrix", .{ name, t.shape });
+            return Error.ShapeMismatch;
+        }
         const cols = shape[shape.len - 1];
         return .{ .enc = try floatEnc(t.dtype), .rows = t.numElements() / cols, .cols = cols, .data = t.data };
     }
@@ -165,3 +163,33 @@ pub const Checkpoint = struct {
         return out;
     }
 };
+
+/// A safetensors file in memory: an 8-byte length, the header, then `payload` zero bytes.
+fn testFile(a: std.mem.Allocator, header: []const u8, payload: usize) ![]u8 {
+    const b = try a.alloc(u8, 8 + header.len + payload);
+    std.mem.writeInt(u64, b[0..8], header.len, .little);
+    @memcpy(b[8..][0..header.len], header);
+    @memset(b[8 + header.len ..], 0);
+    return b;
+}
+
+test "checkpoint: overflowing or empty shapes are errors, not panics" {
+    const a = std.testing.allocator;
+    const huge = try testFile(a,
+        \\{"w":{"dtype":"BF16","shape":[4611686018427387904,8],"data_offsets":[0,0]}}
+    , 0);
+    defer a.free(huge);
+    var c1 = Checkpoint.init(a);
+    defer c1.deinit();
+    try std.testing.expectError(error.InvalidSafetensors, c1.addSafetensors(huge));
+
+    const odd = try testFile(a,
+        \\{"s":{"dtype":"BF16","shape":[],"data_offsets":[0,2]},"z":{"dtype":"BF16","shape":[4,0],"data_offsets":[2,2]}}
+    , 2);
+    defer a.free(odd);
+    var c2 = Checkpoint.init(a);
+    defer c2.deinit();
+    try c2.addSafetensors(odd);
+    try std.testing.expectError(Error.ShapeMismatch, c2.mat("s", &.{}));
+    try std.testing.expectError(Error.ShapeMismatch, c2.mat("z", &.{ 4, 0 }));
+}
