@@ -7,6 +7,7 @@ const px = @import("ple_extract.zig");
 const po = @import("ple_out.zig");
 const hot_zig = @import("ple_hot.zig");
 const rowq = @import("../quant/rowq.zig");
+const shutdown = @import("../sys/shutdown.zig");
 const Fixture = @import("ple_cache_test.zig").Fixture;
 
 fn path(a: std.mem.Allocator, tmp: *const testing.TmpDir, name: []const u8) ![]const u8 {
@@ -64,6 +65,11 @@ test "q8 extract: hot rows exact, the rest q8g32, cached or not; a stopped run r
         try testing.expectEqual(@as(usize, 0), px.resumeAt(fd.handle, other));
         try testing.expectEqual(@as(usize, 21), px.resumeAt(fd.handle, h));
     }
+    // Ctrl+C: stops, keeps b.new as it was (resumable)
+    shutdown.request();
+    try testing.expectError(error.Interrupted, po.toFile(testing.io, src, h, try path(a, &tmp, "b"), total, o));
+    shutdown.reset();
+    try testing.expect(try tmp.dir.access(testing.io, "b.new", .{}) == {});
     try testing.expectEqual(@as(usize, 21), try po.toFile(testing.io, src, h, try path(a, &tmp, "b"), total, o));
     const bytes = try tmp.dir.readFileAlloc(testing.io, "a", a, .unlimited);
     try testing.expectEqualSlices(u8, bytes, try tmp.dir.readFileAlloc(testing.io, "b", a, .unlimited));
