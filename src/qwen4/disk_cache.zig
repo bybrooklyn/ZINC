@@ -37,7 +37,8 @@ const Out = struct {
 
 /// Save `st`, which has consumed exactly `tokens`. Writes to a temporary name, then renames.
 pub fn save(io: std.Io, a: std.mem.Allocator, dir: []const u8, st: *const State, tokens: []const u32, variant: u64) !void {
-    if (st.kv_f32 or tokens.len < key_tokens) return;
+    // states with images are not cached yet (the file has no image spans)
+    if (st.kv_f32 or tokens.len < key_tokens or st.spans.items.len > 0) return;
     std.Io.Dir.cwd().createDirPath(io, dir) catch {};
     const final = try path(a, dir, tokens, variant);
     defer a.free(final);
@@ -134,6 +135,7 @@ fn fill(a: std.mem.Allocator, st: *State, bytes: []const u8, prompt: []const u32
     var h: Header = undefined;
     try in.get(std.mem.asBytes(&h));
     if (!std.mem.eql(u8, &h.magic, "Q4ZS") or h.version != 1 or h.variant != variant or h.layers != st.layers.len) return error.BadState;
+    st.spans.clearRetainingCapacity();
     const n: usize = @intCast(h.n_tokens);
     if (n >= prompt.len) return null; // the prompt must add something to sample from
     const toks = try a.alloc(u32, n);
@@ -156,6 +158,7 @@ fn fill(a: std.mem.Allocator, st: *State, bytes: []const u8, prompt: []const u32
             try in.get(std.mem.sliceAsBytes(as.groups.items));
             try in.get(std.mem.sliceAsBytes(as.tail));
             as.tail_n = @intCast(try in.int());
+            as.tail_pos3 = st.pos3(@as(usize, @intCast(h.pos)) - as.tail_n); // text only: no spans
         }
         if (ls.ple) |*pl| {
             try in.get(std.mem.sliceAsBytes(pl.hist));

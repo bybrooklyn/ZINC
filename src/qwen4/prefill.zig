@@ -232,7 +232,7 @@ fn attnPart(cfg: *const Config, st: *State, a: *const attn.Attn, as: *attn.AttnS
     const t0 = now();
     for (0..n) |t| {
         st.pos = p0 + t;
-        st.rope(st.pos, st.cos, st.sin);
+        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
         try attn.core(cfg, st, a, as, li, row(ch.qg, t, 2 * q_dim), row(ch.kk, t, kv_dim), row(ch.vv, t, kv_dim), row(ch.iq, t, id), row(ch.o, t, q_dim));
     }
     st.prof.attn += now() - t0;

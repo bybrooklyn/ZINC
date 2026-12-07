@@ -484,7 +484,7 @@ pub const Dev = struct {
         for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
         try gpu.put(d.streams, st.streams);
         if (d.xc) |x| x.beginToken();
-        st.rope(st.pos, st.cos, st.sin);
+        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
         for (model.layers, st.layers) |*layer, *ls| { // n-gram rows: start reading before layer 0
             if (layer.ple) |*p| ple.prefetch(c, p, &ls.ple.?, token);
         }

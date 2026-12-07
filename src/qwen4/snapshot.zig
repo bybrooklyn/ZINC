@@ -20,6 +20,7 @@ const LayerSnap = struct {
 pub const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
     pos: usize = 0,
+    spans_len: usize = 0, // images so far (they only grow, as the caches do)
     layers: []LayerSnap,
 
     /// Buffers shaped like `st`'s; `save` fills them.
@@ -61,6 +62,7 @@ pub const Snapshot = struct {
                 l.groups_len = as.groups.items.len;
                 @memcpy(l.tail, as.tail);
                 l.tail_n = as.tail_n;
+                self.spans_len = st.spans.items.len;
             }
             if (ls.ple) |p| {
                 @memcpy(l.ple_hist, p.hist);
@@ -73,6 +75,7 @@ pub const Snapshot = struct {
     /// Put `st` back where it was at `save`. The caches must only have grown since.
     pub fn restore(self: *const Snapshot, st: *State) void {
         st.pos = self.pos;
+        st.spans.shrinkRetainingCapacity(self.spans_len);
         for (self.layers, st.layers) |*l, *ls| {
             if (ls.gdn) |*g| {
                 @memcpy(g.s, l.gdn_s);
@@ -86,6 +89,7 @@ pub const Snapshot = struct {
                 as.groups.shrinkRetainingCapacity(l.groups_len);
                 @memcpy(as.tail, l.tail);
                 as.tail_n = l.tail_n;
+                as.tail_pos3 = st.pos3(st.pos - as.tail_n); // the open group's first token
             }
             if (ls.ple) |*p| {
                 @memcpy(p.hist, l.ple_hist);

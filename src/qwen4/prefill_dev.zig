@@ -182,7 +182,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     const t0 = @import("gpu.zig").Gpu.now();
                     for (0..n) |t| {
                         st.pos = p0 + t;
-                        st.rope(st.pos, st.cos, st.sin);
+                        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
                         try attn.core(c, st, a, &ls.attn.?, li, row(ch.qg, t, 2 * q_dim), row(ch.kk, t, kv_dim), row(ch.vv, t, kv_dim), row(ch.iq, t, idn), row(ch.o, t, q_dim));
                     }
                     st.prof.attn += @import("gpu.zig").Gpu.now() - t0;

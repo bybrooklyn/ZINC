@@ -31,10 +31,16 @@ pub const Hook = struct {
     f: *const fn (*anyopaque) anyerror!void,
 };
 
+/// An image's tokens in the sequence: from `start`, h x w merged patches (row-major).
+pub const Span = struct { start: usize, h: usize, w: usize };
+
 pub const State = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     pos: usize = 0,
+    /// Images in the sequence so far, in order (M-RoPE: their tokens get 2D positions and the
+    /// rope position stops being the sequence index).
+    spans: std.ArrayList(Span) = .empty,
     pool: ?*Pool = null,
     /// Matrices resident here are multiplied on the GPU.
     gpu: ?*Gpu = null,
@@ -212,12 +218,14 @@ pub const State = struct {
             }
         }
         self.idx_scores.deinit(self.allocator);
+        self.spans.deinit(self.allocator);
         self.arena.deinit();
         self.* = undefined;
     }
 
     pub fn reset(self: *State, model: *const Model) void {
         self.pos = 0;
+        self.spans.clearRetainingCapacity();
         for (self.layers) |*ls| {
             if (ls.gdn) |*g| {
                 @memset(g.s, 0.0);
@@ -277,6 +285,38 @@ pub const State = struct {
         qmat.matvec(q, x, y);
     }
 
+    /// The rope position (t, h, w) of sequence index `i` (the reference's get_rope_index):
+    /// text counts on from the running position; image token k of a span whose running
+    /// position is b gets (b, b + k / w, b + k % w), and the image moves the running
+    /// position on by max(h, w), not by its token count.
+    pub fn pos3(self: *const State, i: usize) [3]i64 {
+        var off: i64 = 0; // running position minus sequence index
+        for (self.spans.items) |sp| {
+            if (i < sp.start) break;
+            const n = sp.h * sp.w;
+            if (i < sp.start + n) {
+                const k = i - sp.start;
+                const b = @as(i64, @intCast(sp.start)) + off;
+                return .{ b, b + @as(i64, @intCast(k / sp.w)), b + @as(i64, @intCast(k % sp.w)) };
+            }
+            off += @as(i64, @intCast(@max(sp.h, sp.w))) - @as(i64, @intCast(n));
+        }
+        const p = @as(i64, @intCast(i)) + off;
+        return .{ p, p, p };
+    }
+
+    /// cos/sin for rope position p3: rotary pair i takes h when i % 3 == 1 (i < 33), w when
+    /// i % 3 == 2 (i < 30), t otherwise (mrope_section 11, 11, 10, interleaved). Text has
+    /// t = h = w, which is plain rope.
+    pub fn ropeAt(self: *const State, p3: [3]i64, cos: []f32, sin: []f32) void {
+        for (self.inv_freq, cos, sin, 0..) |f, *cc, *ss, i| {
+            const axis: usize = if (i % 3 == 1 and i < 3 * 11) 1 else if (i % 3 == 2 and i < 3 * 10) 2 else 0;
+            const angle = @as(f32, @floatFromInt(p3[axis])) * f;
+            cc.* = @cos(angle);
+            ss.* = @sin(angle);
+        }
+    }
+
     pub fn rope(self: *const State, pos: usize, cos: []f32, sin: []f32) void {
         const p: f32 = @floatFromInt(pos);
         for (self.inv_freq, cos, sin) |f, *cc, *ss| {
@@ -286,3 +326,30 @@ pub const State = struct {
         }
     }
 };
+
+test "rope positions around an image follow get_rope_index; text is plain rope" {
+    var st: State = undefined;
+    st.spans = .empty;
+    defer st.spans.deinit(std.testing.allocator);
+    // 3 text tokens, an image of 2 x 3 merged patches, 2 text tokens
+    try st.spans.append(std.testing.allocator, .{ .start = 3, .h = 2, .w = 3 });
+    const want = [_][3]i64{
+        .{ 0, 0, 0 }, .{ 1, 1, 1 }, .{ 2, 2, 2 },
+        .{ 3, 3, 3 }, .{ 3, 3, 4 }, .{ 3, 3, 5 },
+        .{ 3, 4, 3 }, .{ 3, 4, 4 }, .{ 3, 4, 5 },
+        .{ 6, 6, 6 }, .{ 7, 7, 7 }, // the image moved the position on by max(2, 3), not 6
+    };
+    for (want, 0..) |w, i| try std.testing.expectEqual(w, st.pos3(i));
+    // equal streams are plain rope, bit for bit
+    var inv: [32]f32 = undefined;
+    for (&inv, 0..) |*f, i| f.* = 1.0 / std.math.pow(f32, 1e7, @as(f32, @floatFromInt(2 * i)) / 64.0);
+    st.inv_freq = &inv;
+    var c1: [32]f32 = undefined;
+    var s1: [32]f32 = undefined;
+    var c2: [32]f32 = undefined;
+    var s2: [32]f32 = undefined;
+    st.rope(12345, &c1, &s1);
+    st.ropeAt(.{ 12345, 12345, 12345 }, &c2, &s2);
+    try std.testing.expectEqualSlices(f32, &c1, &c2);
+    try std.testing.expectEqualSlices(f32, &s1, &s2);
+}

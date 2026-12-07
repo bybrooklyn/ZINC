@@ -75,6 +75,7 @@ pub const Mtp = struct {
         const d = c.idx_head_dim;
         cache.groups.items.len = complete * d;
         cache.tail_n = n % c.idx_group;
+        cache.tail_pos3 = self.state.pos3(complete * c.idx_group);
         self.index_keys.items.len = n * d;
         @memset(cache.tail, 0);
         for (complete * c.idx_group..n) |i| {

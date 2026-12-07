@@ -36,6 +36,7 @@ pub const AttnState = struct {
     groups: std.ArrayList(f32) = .empty, // [complete groups * D] pooled index keys
     tail: []f32, // [D] running sum of the unfinished group
     tail_n: usize = 0,
+    tail_pos3: [3]i64 = .{ 0, 0, 0 }, // rope position of the unfinished group's first token
 };
 
 pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, x: []const f32, out: []f32) !void {
@@ -92,13 +93,14 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
         rmsNorm(qh, a.idx_q1p, eps);
         rotate(qh[0..rot], st.cos, st.sin);
     }
+    if (as.tail_n == 0) as.tail_pos3 = st.pos3(st.pos); // a group rotates by its first token
     for (as.tail, iq[ih * D ..][0..D]) |*t, kv| t.* += kv;
     as.tail_n += 1;
     if (as.tail_n == gsz) {
         const inv_g = 1.0 / @as(f32, @floatFromInt(gsz));
         for (as.tail) |*t| t.* *= inv_g;
         rmsNorm(as.tail, a.idx_k1p, eps);
-        st.rope(st.pos + 1 - gsz, st.cos2, st.sin2);
+        st.ropeAt(as.tail_pos3, st.cos2, st.sin2);
         rotate(as.tail[0..rot], st.cos2, st.sin2);
         try as.groups.appendSlice(alloc, as.tail);
         @memset(as.tail, 0.0);

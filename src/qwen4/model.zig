@@ -298,7 +298,7 @@ pub const Model = struct {
     pub fn stepFromStreams(self: *const Model, st: *State, token: u32, want_logits: bool, output: ?RestrictedOutput) !?[]const f32 {
         const c = &self.cfg;
         const H = c.hidden_size;
-        st.rope(st.pos, st.cos, st.sin);
+        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
 
         // the n-gram rows depend only on the tokens: start reading them before layer 0
         for (self.layers, st.layers) |*layer, *ls| {
@@ -403,4 +403,5 @@ test {
     _ = Mtp;
     _ = vision;
     _ = image;
+    _ = @import("state.zig");
 }
