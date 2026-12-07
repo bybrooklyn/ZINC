@@ -124,6 +124,8 @@ pub fn build(b: *std.Build) void {
     nvcc.addArgs(&.{ "-o", "src/gpu/matvec.ptx" });
     b.step("ptx", "Rebuild src/gpu/matvec.ptx with nvcc (set NVCC to its path)").dependOn(&nvcc.step);
 
+    @import("tools/tune/build.zig").add(b);
+
     const check = b.step("check", "Compile the tests and the binary without running anything");
     check.dependOn(&tests.step);
     check.dependOn(&exe.step);
