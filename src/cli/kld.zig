@@ -556,3 +556,7 @@ test "kld batch sizes 1 and 7 agree and can read each other's reference files" {
         }
     }
 }
+
+test {
+    _ = @import("kld_xsens.zig");
+}
