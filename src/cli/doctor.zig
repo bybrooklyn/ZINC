@@ -1,0 +1,283 @@
+//! `zn doctor [--model DIR] [--experts FILE] [--deep]`: checks the machine and the files,
+//! says how to fix each problem, exits 2 when something blocks running.
+const std = @import("std");
+const builtin = @import("builtin");
+const chk = @import("doctor_check.zig");
+const fsinfo = @import("fsinfo.zig");
+const preflight = @import("../preflight.zig");
+const config = @import("../config.zig");
+const wizard = @import("wizard.zig");
+const setup = @import("setup.zig");
+const pull = @import("pull.zig");
+const load = @import("load.zig");
+const mount = @import("../zir/mount.zig");
+const engine = @import("../engine/model.zig");
+const ecfg = @import("../engine/config.zig");
+const bpx = @import("../engine/bpx.zig");
+
+const GiB = 1 << 30;
+
+fn gib(b: u64) f64 {
+    return @as(f64, @floatFromInt(b)) / GiB;
+}
+
+const Report = struct {
+    out: *std.Io.Writer,
+    color: bool,
+    blocks: usize = 0,
+    warns: usize = 0,
+
+    fn line(r: *Report, lv: chk.Level, what: []const u8, comptime fmt: []const u8, args: anytype) !void {
+        switch (lv) {
+            .block => r.blocks += 1,
+            .warn => r.warns += 1,
+            else => {},
+        }
+        const tags = [_][2][]const u8{ .{ "\x1b[32m", " ok " }, .{ "\x1b[2m", " -- " }, .{ "\x1b[33m", "warn" }, .{ "\x1b[31m", "FAIL" } };
+        const t = tags[@backingInt(lv)];
+        if (r.color) try r.out.print("{s}{s}\x1b[0m", .{ t[0], t[1] }) else try r.out.writeAll(t[1]);
+        try r.out.print(" {s: <12} " ++ fmt ++ "\n", .{what} ++ args);
+    }
+    fn fix(r: *Report, comptime fmt: []const u8, args: anytype) !void {
+        try r.out.print("                  " ++ fmt ++ "\n", args);
+    }
+    fn section(r: *Report, name: []const u8) !void {
+        if (r.color) try r.out.print("\n\x1b[1;36m{s}\x1b[0m\n", .{name}) else try r.out.print("\n{s}\n", .{name});
+    }
+};
+
+fn readAll(io: std.Io, a: std.mem.Allocator, path: []const u8, limit: usize) ?[]u8 {
+    // procfs files stat as empty: read until EOF
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer f.close(io);
+    var list: std.ArrayList(u8) = .empty;
+    while (list.items.len < limit) {
+        list.ensureUnusedCapacity(a, 64 << 10) catch return null;
+        const dst = list.unusedCapacitySlice();
+        const n = f.readPositional(io, &.{dst}, list.items.len) catch return null;
+        if (n == 0) break;
+        list.items.len += n;
+    }
+    return list.items;
+}
+
+fn size(io: std.Io, path: []const u8) ?u64 {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    return st.size;
+}
+
+pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
+    const p = try setup.Paths.init(a, data);
+    var model_dir = p.model;
+    var experts = p.experts;
+    var deep = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--deep")) deep = true else if (i + 1 < args.len and std.mem.eql(u8, args[i], "--model")) {
+            i += 1;
+            model_dir = args[i];
+        } else if (i + 1 < args.len and std.mem.eql(u8, args[i], "--experts")) {
+            i += 1;
+            experts = args[i];
+        } else {
+            try out.writeAll("usage: zn doctor [--model DIR] [--experts FILE] [--deep]\n  --deep also loads the model to check the experts file was made from it\n");
+            try out.flush();
+            return @backingInt(config.ExitCode.usage);
+        }
+    }
+    var r: Report = .{ .out = out, .color = std.c.isatty(1) != 0 };
+    var pf: preflight.Result = .{};
+    preflight.probeBasic(io, &pf);
+
+    try r.section("Machine");
+    try cpu(io, a, &r, &pf);
+    try memory(&r, &pf);
+    try gpu(&r, &pf);
+
+    try r.section("Storage");
+    try storage(io, a, &r, data, p.model);
+
+    try r.section("Files");
+    try files(io, gpa, a, &r, model_dir, experts, p, deep);
+
+    try r.section("Config");
+    try savedConfig(io, a, &r, home, data);
+
+    try out.print("\n{d} blocking, {d} warnings\n", .{ r.blocks, r.warns });
+    if (r.blocks > 0) try out.writeAll("Fix the FAIL lines first; `zn setup` does the downloads and the experts file.\n");
+    try out.flush();
+    return if (r.blocks > 0) @backingInt(config.ExitCode.refused_resource) else 0;
+}
+
+fn cpu(io: std.Io, a: std.mem.Allocator, r: *Report, pf: *const preflight.Result) !void {
+    const info = readAll(io, a, "/proc/cpuinfo", 4 << 20) orelse "";
+    var buf: [256]u8 = undefined;
+    try r.line(.info, "CPU", "{s}, {d} cores / {d} threads", .{ pf.cpuModel(), pf.physical_cores, pf.logical_cpus });
+    const missing = chk.missingFeatures(&buf, builtin.cpu.features, info);
+    if (missing.len > 0) {
+        try r.line(.block, "build", "this zn assumes CPU features this CPU lacks: {s}", .{missing});
+        try r.fix("it may stop with an illegal instruction; build from source (install.sh does) or use the x86_64_v3 release", .{});
+    }
+    var have = true;
+    for (chk.kernel_flags) |f| have = have and chk.hasFlag(info, f);
+    const x = std.Target.x86;
+    const built = comptime x.featureSetHas(builtin.cpu.features, .avx512vnni) and x.featureSetHas(builtin.cpu.features, .gfni) and x.featureSetHas(builtin.cpu.features, .avx512bw);
+    if (have and built) {
+        try r.line(.ok, "kernels", "AVX-512 with VNNI and GFNI: the expert kernels run at full speed", .{});
+    } else if (have) {
+        try r.line(.warn, "kernels", "the CPU has AVX-512 VNNI and GFNI but this build does not use them (AVX2 path)", .{});
+        try r.fix("rebuild: zig build -Dcpu=native --release=fast, or install the avx512 release", .{});
+    } else {
+        try r.line(.warn, "kernels", "no AVX-512 VNNI + GFNI (needs Zen 4+, Ice Lake+): the experts run on the AVX2 path, several times slower", .{});
+    }
+}
+
+fn memory(r: *Report, pf: *const preflight.Result) !void {
+    const total = gib(pf.ram_total);
+    const avail = gib(pf.ram_avail);
+    if (total < 20) {
+        try r.line(.block, "RAM", "{d:.1} GiB total: the experts alone take 13 GiB; 24+ GiB needed", .{total});
+    } else try r.line(if (avail < 16) .warn else .ok, "RAM", "{d:.1} GiB total, {d:.1} GiB available{s}", .{ total, avail, if (avail < 16) " (close heavy apps: 16+ GiB free runs best)" else "" });
+    if (pf.swap_used > 1 << 30) try r.line(.warn, "swap", "{d:.1} GiB in use: model pages may be swapped out", .{gib(pf.swap_used)});
+    var lim: std.c.rlimit = undefined;
+    const lock: u64 = if (std.c.getrlimit(.MEMLOCK, &lim) == 0) lim.cur else 0;
+    if (lock >= chk.memlock_need) {
+        try r.line(.ok, "memlock", "{s}: the experts are locked in RAM", .{if (lock == std.math.maxInt(u64)) "unlimited" else "high enough"});
+    } else {
+        var buf: [128]u8 = undefined;
+        try r.line(.warn, "memlock", "{d} KiB: the experts are copied into RAM at start (6 s) and can be swapped out", .{lock >> 10});
+        try r.fix("add to /etc/security/limits.conf, then log in again:  {s}", .{chk.memlockLine(&buf, std.mem.span(std.c.getenv("USER") orelse "you"))});
+        try r.fix("for `zn service`: DefaultLimitMEMLOCK=16G in /etc/systemd/system.conf.d/zinc.conf, then reboot", .{});
+    }
+}
+
+fn gpu(r: *Report, pf: *const preflight.Result) !void {
+    var vb: [16]u8 = undefined;
+    const drv = chk.cudaVersion(&vb, pf.cuda.driver_version);
+    if (!pf.cuda.gpu_available) {
+        try r.line(.warn, "GPU", "no CUDA GPU found (driver {s}): the whole model runs on the CPU, much slower", .{drv});
+        try r.fix("an NVIDIA GPU with compute 7.5+ and its driver (libcuda.so.1) speeds up decode and prefill", .{});
+        return;
+    }
+    const cc = pf.cuda.cc_major * 10 + pf.cuda.cc_minor;
+    try r.line(if (cc < 75) .warn else .ok, "GPU", "{s} (sm_{d}), {d:.1} of {d:.1} GiB VRAM free, CUDA driver {s}{s}", .{
+        pf.gpuName(), cc, gib(pf.cuda.vram_free_bytes), gib(pf.cuda.vram_total_bytes), drv, if (cc < 75) " (compute 7.5+ needed)" else "",
+    });
+    if (cc >= 75 and pf.cuda.vram_free_bytes < 3 * GiB) try r.line(.warn, "VRAM", "under 3 GiB free: the int8 trunk needs 2.25 GiB; close GPU apps", .{});
+}
+
+fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: []const u8) !void {
+    const models = std.fs.path.dirname(raw) orelse raw; // +m here covers raw/, experts and MTP
+    const at = fsinfo.existing(raw);
+    const st = fsinfo.stat(at) orelse {
+        try r.line(.warn, "disk", "cannot stat {s}", .{at});
+        return;
+    };
+    const fs = chk.fsName(st.magic);
+    const need: u64 = if (size(io, try std.fmt.allocPrint(a, "{s}/config.json", .{raw})) == null) 125 * GiB else 0;
+    try r.line(if (st.free < need) .block else .ok, "disk", "{s}: {s}, {d:.0} GiB free{s}", .{ data, fs, gib(st.free), if (st.free < need) " (the checkpoint and experts need ~120 GiB)" else "" });
+    if (st.magic != fsinfo.btrfs_magic) return;
+    const mi = readAll(io, a, "/proc/self/mountinfo", 1 << 20) orelse return;
+    const m = chk.mountFor(mi, at) orelse return;
+    const c = chk.compression(m) orelse return;
+    const nocomp = if (fsinfo.flags(models)) |f| f.nocomp else false;
+    if (nocomp and !c.force) {
+        try r.line(.ok, "compression", "btrfs compress={s}, but {s} has +m (no compression)", .{ c.algo, models });
+        return;
+    }
+    try r.line(.warn, "compression", "btrfs {s}={s} on {s}: compressed model files make PLE row reads slow", .{ if (c.force) "compress-force" else "compress", c.algo, m.point });
+    if (c.force) try r.fix("compress-force ignores chattr +m: keep the models on a subvolume or disk mounted without it", .{});
+    try r.fix("before downloading:  mkdir -p {s} && chattr +m {s}   (zn setup does this)", .{ models, models });
+    try r.fix("files already there stay compressed: copy each to a new name inside the dir and move it back", .{});
+}
+
+fn files(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, r: *Report, dir: []const u8, experts: []const u8, p: setup.Paths, deep: bool) !void {
+    const pkg = mount.isPackage(io, dir);
+    var layout: ?bpx.Layout = null;
+    if (pkg) {
+        try r.line(.info, "model", "{s}: ZIR package (check it with `zn zir verify`)", .{dir});
+    } else {
+        const cfg_raw = readAll(io, a, try std.fmt.allocPrint(a, "{s}/config.json", .{dir}), 1 << 20);
+        const idx = readAll(io, a, try std.fmt.allocPrint(a, "{s}/model.safetensors.index.json", .{dir}), 64 << 20);
+        const single = size(io, try std.fmt.allocPrint(a, "{s}/model.safetensors", .{dir})) != null;
+        if (cfg_raw == null or (idx == null and !single)) {
+            try r.line(.block, "checkpoint", "not downloaded in {s} (~105 GB)", .{dir});
+            try r.fix("zn setup   (or: zn pull --run)", .{});
+        } else {
+            const one: []const []const u8 = &.{"model.safetensors"};
+            const shards: []const []const u8 = if (idx) |x| pull.parseShardIndex(a, x) catch &.{} else one;
+            var bad: usize = 0;
+            var bytes: u64 = 0;
+            for (shards) |s| {
+                const sp = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, s });
+                bytes += size(io, sp) orelse 0;
+                if (!pull.shardComplete(io, a, sp)) bad += 1;
+            }
+            if (bad > 0 or shards.len == 0) {
+                try r.line(.block, "checkpoint", "{d} of {d} shards missing or incomplete in {s}", .{ bad, shards.len, dir });
+                try r.fix("zn pull --run   (resumes; complete shards are kept)", .{});
+            } else try r.line(.ok, "checkpoint", "{d} shards, {d:.1} GiB, all complete ({s})", .{ shards.len, gib(bytes), dir });
+            if (ecfg.Config.parse(a, cfg_raw.?)) |c| {
+                layout = .{ .layers = c.numLayers(), .experts = c.num_experts, .hidden = c.hidden_size, .inter = c.moe_inter };
+            } else |e| try r.line(.block, "config.json", "unreadable: {s}", .{@errorName(e)});
+        }
+    }
+    try expertsFile(io, gpa, a, r, dir, experts, layout, deep);
+    if (size(io, p.mtp)) |n| {
+        try r.line(.ok, "MTP head", "{s}, {d:.2} GiB (use with --mtp)", .{ p.mtp, gib(n) });
+    } else try r.line(.info, "MTP head", "not downloaded (optional, 1.7 GB: zn pull --mtp)", .{});
+}
+
+fn expertsFile(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, r: *Report, dir: []const u8, path: []const u8, layout: ?bpx.Layout, deep: bool) !void {
+    const n = size(io, path) orelse {
+        try r.line(.warn, "experts", "{s} not built: the BF16 experts (60 GB) are read from disk, very slow", .{path});
+        try r.fix("zn setup   (builds it with GPTQ, ~15 min)", .{});
+        return;
+    };
+    var head: [4096]u8 = undefined;
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return r.line(.block, "experts", "cannot open {s}", .{path});
+    defer f.close(io);
+    const got = f.readPositionalAll(io, &head, 0) catch 0;
+    const l = layout orelse {
+        try r.line(.info, "experts", "{s}, {d:.2} GiB (no checkpoint config to check it against)", .{ path, gib(n) });
+        return;
+    };
+    const v = chk.checkExperts(head[0..got], n, l);
+    const why: []const u8 = switch (v) {
+        .bitplane => |b| if (b.rotated) "bitplane 3/4-bit, rotated" else "bitplane 3/4-bit",
+        .qmat => "older qmat format (loads; `zn setup` builds the faster bitplane file)",
+        .not_experts => "not a zinc experts file",
+        .newer => "made by a newer zn: update zn",
+        .wrong_shape => "made for a different model shape: rebuild it (zn setup)",
+        .truncated => "shorter than its layout: rebuild it (zn setup)",
+    };
+    try r.line(v.level(), "experts", "{s}, {d:.2} GiB: {s}", .{ path, gib(n), why });
+    if (v.level() == .block or !deep) return;
+    var ckpt: engine.Checkpoint = undefined;
+    var model = load.model(io, gpa, a, dir, &ckpt, r.out) catch return r.line(.block, "fingerprint", "cannot load the model to compare", .{});
+    defer ckpt.deinit();
+    defer model.deinit();
+    const want = engine.xfile.fingerprint(&model);
+    if (chk.headerFingerprint(head[0..got]) == want) {
+        try r.line(.ok, "fingerprint", "{x:0>16}: made from these weights", .{want});
+    } else {
+        try r.line(.block, "fingerprint", "made from other weights than {s}: rebuild it (zn setup)", .{dir});
+    }
+}
+
+fn savedConfig(io: std.Io, a: std.mem.Allocator, r: *Report, home: []const u8, data: []const u8) !void {
+    const path = try std.fmt.allocPrint(a, "{s}/config.json", .{data});
+    if (size(io, path) == null) return r.line(.info, "config", "none yet (zn setup writes {s})", .{path});
+    const c = wizard.loadDeviceConfig(io, home);
+    if (c.version == 0 and c.mode == .auto) return r.line(.warn, "config", "{s} unreadable or from a newer zn: run zn setup", .{path});
+    try r.line(.ok, "config", "{s}: devices {t}{s}, context {d}, ASCII input {s}", .{
+        path, c.mode, if (c.n_ordinals == 0) "" else " (chosen GPUs)", c.ctx, if (c.ascii_only) "on" else "off",
+    });
+}
+
+test {
+    _ = chk;
+    _ = fsinfo;
+}

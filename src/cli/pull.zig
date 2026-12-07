@@ -67,7 +67,7 @@ fn curl(alloc: std.mem.Allocator, repo: []const u8, file: []const u8, dest: []co
 }
 
 /// A shard is complete when its header parses and every tensor it lists fits in the file.
-fn shardComplete(io: std.Io, alloc: std.mem.Allocator, path: []const u8) bool {
+pub fn shardComplete(io: std.Io, alloc: std.mem.Allocator, path: []const u8) bool {
     var idx = safetensors.openIndex(io, alloc, path) catch return false;
     idx.deinit();
     return true;

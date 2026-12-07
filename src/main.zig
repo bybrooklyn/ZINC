@@ -32,6 +32,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (std.mem.eql(u8, cmd, "doctor")) return zinc.doctor.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "status")) {
         try zinc.launch.printStatus(8080, stdout);
         return 0;
