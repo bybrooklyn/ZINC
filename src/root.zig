@@ -52,6 +52,7 @@ pub const kld_cmd = @import("cli/kld.zig");
 pub const sensitivity_cmd = @import("engine/sensitivity_cmd.zig");
 pub const gate_cmd = @import("cli/gate.zig");
 pub const calib_cmd = @import("cli/calib.zig");
+pub const texts = @import("cli/texts.zig");
 pub const tokenize_cmd = @import("cli/tokenize.zig");
 pub const ple_extract_cmd = @import("cli/ple_extract.zig");
 pub const mtp_accept_cmd = @import("cli/mtp_accept.zig");

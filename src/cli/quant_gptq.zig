@@ -9,9 +9,10 @@ pub const usage =
     \\usage: zn quant --gptq [--bitplane [--rotate] | --gate-up F --down F] --model DIR --out FILE --text FILE... [options]
     \\       zn quant --probe LAYER --model DIR --text FILE... [--samples N] [--down-bits 4,6,8] [options]
     \\  options: [--tokens N] [--threads N] [--gpu auto|off|N] [--damp X] [--prior X] [--min-tokens N]
+    \\           [--refine] [--refine-passes N]
     \\  GPTQ with per-expert Hessians from a teacher-forced layer-major walk over the text
     \\  (each layer's inputs come from the original weights). Never calibrate on the KL text.
-    \\           [--refine] [--refine-passes N]
+    \\  --text FILE:W gives that file W shares of --tokens (default 1 each).
     \\  --probe compares imatrix rounding with GPTQ on one layer (held-out output error).
     \\  --refine: after GPTQ, move codes by a level and refit scales where that lowers the
     \\  output error on the calibration tokens (2 passes, or --refine-passes N).
@@ -101,16 +102,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (probe) |li| if (li >= model.layers.len) return bad(out);
     const tok_json = load.readFirst(io, arena, dir.?, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
-    var ids: std.ArrayList(u32) = .empty;
-    for (texts.items) |t| {
-        const text = std.Io.Dir.cwd().readFileAlloc(io, t, arena, .limited(64 << 20)) catch {
-            try out.print("zn quant: cannot read '{s}'\n", .{t});
-            return fail(out);
-        };
-        try ids.appendSlice(arena, try tok.encode(arena, text));
-        if (ids.items.len >= tokens) break;
-    }
-    const n = @min(tokens, ids.items.len);
+    const ids = try @import("texts.zig").load(io, arena, &tok, texts.items, tokens, "quant", out) orelse return fail(out);
+    const n = ids.len;
 
     var st = try engine.State.init(gpa, &model);
     defer st.deinit();
@@ -126,7 +119,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (probe) |li| {
         try out.print("zn quant: probe layer {d} over {d} tokens\n", .{ li, n });
         try out.flush();
-        try engine.gptq_probe.run(gpa, pool, &model, &st, ids.items[0..n], li, o, samples, down_bits.items, out);
+        try engine.gptq_probe.run(gpa, pool, &model, &st, ids, li, o, samples, down_bits.items, out);
         try out.print("{d:.0}s\n", .{secs(io, t0)});
         try out.flush();
         return 0;
@@ -149,7 +142,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     };
     // RAM: streams, the layer's routed inputs and activations, its output, 8 expert workers
     const ram = n * c.hidden_size * c.hc_count * 4 + n * (c.top_k * (c.hidden_size + c.moe_inter) + c.hidden_size) * 4;
-    try out.print("zn quant: GPTQ experts{s}{s} over {d} tokens: {d:.2} GiB -> {s} (~{d:.1} GiB of activations)\n", .{ if (bitplane) " (bitplane)" else "", if (o.rot_seed != null) " (rotated)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, @as(f64, @floatFromInt(ram)) / (1 << 30) });
+    try out.print("zn quant: GPTQ experts{s}{s}{s} over {d} tokens: {d:.2} GiB -> {s} (~{d:.1} GiB of activations)\n", .{ if (bitplane) " (bitplane)" else "", if (o.rot_seed != null) " (rotated)" else "", if (o.refine > 0) " (refined)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, @as(f64, @floatFromInt(ram)) / (1 << 30) });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path.?});
     const cwd = std.Io.Dir.cwd();
@@ -175,7 +168,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var sink: Sink = .{ .f = f, .io = io, .out = out, .t0 = std.Io.Timestamp.now(io, .awake), .layers = model.layers.len };
     // a full-size file even if a layer's tail bytes stay zero
     try f.setLength(io, bytes);
-    const tot = try gl.fill(gpa, pool, &model, &st, ids.items[0..n], o, target, &sink, out);
+    const tot = try gl.fill(gpa, pool, &model, &st, ids, o, target, &sink, out);
     try f.sync(io);
     try cwd.rename(tmp, cwd, path.?, io);
     ok = true;
