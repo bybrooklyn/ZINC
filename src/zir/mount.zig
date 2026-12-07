@@ -55,7 +55,7 @@ pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
                 if (e.codec.?.row()) |rc| { // PLE rows: Model.init makes the rowq tables
                     if (shape.len != 2) return error.BadEntry;
                     var kb: [256]u8 = undefined;
-                    try ck.files.put(a, try a.dupe(u8, try ple.tableName(&kb, rc, name)), data);
+                    try ck.files.put(a, try a.dupe(u8, try ple.tableName(&kb, rc, shape[1], name)), data);
                     continue;
                 }
                 try ck.map.put(a, name, .{ .dtype = e.dtype.?, .shape = shape, .data = data, .q8 = e.codec.? == .q8r64 });

@@ -326,13 +326,19 @@ test "zir load: PLE tables in q8g128/q4g32 load as rowq tables, close to BF16" {
     try testing.expect(kl[0] < kl[1]);
     try testing.expect(kl[0] < 1e-4 and kl[1] < 3e-2); // the bounds of ple_test's tiny-model test
 
-    // a table whose rows are not the model's width is refused
+    // a table of another width (here 24: twice the row bytes of 10) or a cut one is refused
     var ck = try mount.open(io, gpa, f.path("pq4"));
     defer ck.deinit();
+    const sh0 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
     var kb: [256]u8 = undefined;
-    const key = try ple.tableName(&kb, .q4g32, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight");
-    const e = ck.files.getPtr(key).?;
-    e.* = e.*[0 .. e.len - 1];
+    const key = try a.dupe(u8, try ple.tableName(&kb, .q4g32, 10, sh0));
+    const data = ck.files.get(key).?;
+    try testing.expect(ck.files.remove(key));
+    const wide = try a.dupe(u8, try ple.tableName(&kb, .q4g32, 24, sh0));
+    try ck.files.put(a, wide, data[0 .. data.len - 7]); // 14 rows of 7 bytes = 7 of 14
+    try testing.expectError(error.ShapeMismatch, qwen4.Model.init(gpa, &ck, f.cfg));
+    try testing.expect(ck.files.remove(wide));
+    try ck.files.put(a, key, data[0 .. data.len - 1]);
     try testing.expectError(error.ShapeMismatch, qwen4.Model.init(gpa, &ck, f.cfg));
 }
 
@@ -501,8 +507,11 @@ test "zir load: vision and mtp may be left out at install, required parts may no
         try testing.expect(std.mem.indexOf(u8, sink.written(), "the package has no mtp component") != null);
     }
 
-    // half of vision back: refused, even with the option; all of it back: stale until verified
+    // vision back: stale until verified; half of it: refused, even with the option
     try cwd.writeFile(io, .{ .sub_path = vis[0], .data = v0 });
+    try cwd.writeFile(io, .{ .sub_path = vis[1], .data = v1 });
+    try testing.expectError(error.StaleStamp, mount.open(io, gpa, o.out_dir));
+    try cwd.deleteFile(io, vis[1]);
     try testing.expectError(error.StaleStamp, mount.open(io, gpa, o.out_dir));
     try testing.expectError(error.PartialComponent, zv.verifyWith(io, gpa, o.out_dir, allow, null));
     try cwd.writeFile(io, .{ .sub_path = vis[1], .data = v1 });

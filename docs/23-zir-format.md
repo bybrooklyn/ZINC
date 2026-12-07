@@ -202,12 +202,14 @@ same bytes in VRAM). A changed package is refused until it is verified again. `q
 on the package.
 
 PLE tables in a row codec (`q8g128`/`q4g32`, `--ple-codec`) load as `rowq` tables. The
-mount puts each such entry's bytes in `Checkpoint.files` under `rowq.<codec>/<name>`
+mount puts each such entry's bytes in `Checkpoint.files` under `rowq.<codec>.<cols>/<name>`
 (`ple.tableName`; a file entry's name never holds `/`), not in the tensor map. `Model.init`
 finds them (`ple.findTable`), builds a `rowq.Table` per shard with the model's row width,
 calls `randomAccess()` on each and sets `Ple.tables` (`Ple.shards` stays empty). The shape
-checks are the same as for BF16 shards: every shard `row_dim` wide with the same row count,
-the offsets inside the table, and no layer mixing tables and BF16 shards. Tested on the
+checks are the same as for BF16 shards: every shard `row_dim` wide (the width is in the key,
+since a 256-wide row has exactly twice the bytes of a 128-wide one; a table of another width
+is `ShapeMismatch`) with the same row count, the offsets inside the table, and no layer
+mixing tables and BF16 shards. Tested on the
 widened tiny model with only the PLE encoded: the table bytes equal `ple.encodeTables` of
 the raw shards, so the logits equal the raw model's with those tables bit for bit. Mean KL
 against BF16 over the test tokens: q8g128 4.9e-5, q4g32 2.0e-3 (bounds 1e-4 and 3e-2, from
@@ -216,9 +218,9 @@ against BF16 over the test tokens: q8g128 4.9e-5, q4g32 2.0e-3 (bounds 1e-4 and 
 A package built with stand-in vision (two shards) and MTP weights is checked step by step:
 full verify and load; vision deleted (stale, refused without the flag, verified with it,
 loads with vision absent and the same logits); MTP deleted too (through the CLI, and
-`load.model` reports both absent); half of vision back (stale, then `PartialComponent`); all
-of it back (present again after a verify); a PLE shard deleted (refused with and without the
-flag).
+`load.model` reports both absent); vision back (stale); half of it (stale, then
+`PartialComponent`); all of it again (present after a verify); a PLE shard deleted (refused
+with and without the flag).
 
 Open: `kld` numbers for `--ple-q8` and for q8r64 against
 bf16 on the real model are still to be measured. Found on the way: at width 128 the GPU expert

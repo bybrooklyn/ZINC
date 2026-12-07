@@ -107,20 +107,26 @@ pub fn encodeTables(gpa: std.mem.Allocator, p: *const Ple, codec: rowq.Codec) ![
     return ts;
 }
 
-/// Where a package keeps a PLE table in a row codec: `Checkpoint.files` under this name
-/// (zir/mount.zig). File entry names never hold '/'.
-pub fn tableName(buf: []u8, codec: rowq.Codec, name: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(buf, "rowq.{s}/{s}", .{ @tagName(codec), name });
+/// Where a package keeps a PLE table in a row codec, rows `cols` wide: `Checkpoint.files`
+/// under this name (zir/mount.zig). File entry names never hold '/'.
+pub fn tableName(buf: []u8, codec: rowq.Codec, cols: usize, name: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "rowq.{s}.{d}/{s}", .{ @tagName(codec), cols, name });
 }
 
 /// The table stored for tensor `name`, rows `cols` wide; null if there is none.
+/// One of another width is a ShapeMismatch.
 pub fn findTable(files: *const std.StringHashMapUnmanaged([]const u8), name: []const u8, cols: usize) !?rowq.Table {
     var buf: [256]u8 = undefined;
     for (std.enums.values(rowq.Codec)) |c| {
-        const data = files.get(try tableName(&buf, c, name)) orelse continue;
+        const data = files.get(try tableName(&buf, c, cols, name)) orelse continue;
         const rb = c.rowBytes(cols);
         if (data.len % rb != 0) return error.ShapeMismatch;
         return rowq.Table.init(c, data.len / rb, cols, data) catch error.ShapeMismatch;
+    }
+    var it = files.keyIterator();
+    while (it.next()) |k| {
+        const slash = std.mem.indexOfScalar(u8, k.*, '/') orelse continue;
+        if (std.mem.startsWith(u8, k.*, "rowq.") and std.mem.eql(u8, k.*[slash + 1 ..], name)) return error.ShapeMismatch;
     }
     return null;
 }
