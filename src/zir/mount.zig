@@ -42,7 +42,9 @@ pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
     const a = ck.arena.allocator();
     const maps = try a.alloc(?[]const u8, m.shards.len);
     @memset(maps, null);
-    var sh: Shards = .{ .io = io, .ck = &ck, .dir = dir, .m = m, .maps = maps };
+    const seen = try a.alloc(bool, m.shards.len);
+    @memset(seen, false);
+    var sh: Shards = .{ .io = io, .ck = &ck, .dir = dir, .m = m, .maps = maps, .seen = seen };
     for (m.components, 0..) |c, ci| for (c.entries) |*e| {
         if (!stamp.has(set, ci)) break; // optional and not installed: its features are off
         const name = try a.dupe(u8, e.name);
@@ -75,14 +77,20 @@ const Shards = struct {
     dir: []const u8,
     m: *const mf.Manifest,
     maps: []?[]const u8,
+    seen: []bool,
 
     fn openShard(s: *Shards, i: u32) !std.Io.File {
         var pb: [std.fs.max_path_bytes]u8 = undefined;
         const path = try zv.shardPath(&pb, s.dir, s.m.shards[i]);
-        return std.Io.Dir.cwd().openFile(s.io, path, .{}) catch {
+        const file = std.Io.Dir.cwd().openFile(s.io, path, .{}) catch {
             diag.set("shard {s} is missing", .{s.m.shards[i].sha256});
             return error.MissingShard;
         };
+        if (!s.seen[i]) {
+            s.seen[i] = true;
+            s.ck.file_bytes += s.m.shards[i].bytes;
+        }
+        return file;
     }
 
     /// A part's bytes; its shard is mapped whole on first use.
