@@ -54,6 +54,8 @@ pub const ServerConfig = struct {
     image_max_pixels: usize = engine.image.default_max_pixels,
     /// The last few encoded images (chats resend theirs every turn).
     image_cache: ?*engine.vision_input.Cache = null,
+    /// Or loaded on the first image (serve's default): images are announced from the config.
+    vision_lazy: ?*engine.vision_lazy.Lazy = null,
     /// With io, connections get their own threads and generation takes `model_lock`,
     /// so health checks and model lists answer while a long prompt is prefilled.
     io: ?std.Io = null,
@@ -766,7 +768,7 @@ fn imageOpts(cfg: ServerConfig, hook: ?engine.Hook) engine.vision_input.Opts {
 /// Decode and resize the prompt's images: a bad one is refused here, before any encoding.
 fn planImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *const Prompt) !?engine.vision_input.Plan {
     if (prompt.images.len == 0) return null;
-    const v = cfg.vision orelse return error.NoVision;
+    const v = visionOf(cfg) orelse return error.NoVision;
     const pad = tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision;
     return try engine.vision_input.plan(alloc, v, prompt.ids, pad, prompt.images, imageOpts(cfg, null));
 }
@@ -783,7 +785,7 @@ fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Token
 /// withImages after planImages; `hook` runs after each encoder layer.
 fn encodeImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt, p: *engine.vision_input.Plan, hook: ?engine.Hook) !engine.vision_input.Out {
     const pad = tok.special_to_id.get("<|image_pad|>").?;
-    var vis = try engine.vision_input.run(alloc, cfg.vision.?, p, prompt.ids, pad, imageOpts(cfg, hook));
+    var vis = try engine.vision_input.run(alloc, visionOf(cfg) orelse return error.NoVision, p, prompt.ids, pad, imageOpts(cfg, hook));
     errdefer vis.deinit(alloc);
     const expanded = try alloc.dupe(u32, vis.ids);
     alloc.free(prompt.ids);
@@ -961,6 +963,15 @@ fn engineStats(cfg: ServerConfig) zstats.Engine {
     return e;
 }
 
+/// The vision tower, loading it now if lazy (null: none, or it failed to load).
+fn visionOf(cfg: ServerConfig) ?*const engine.vision.Vision {
+    return cfg.vision orelse if (cfg.vision_lazy) |l| l.get() else null;
+}
+
+fn hasVision(cfg: ServerConfig) bool {
+    return cfg.vision != null or cfg.vision_lazy != null;
+}
+
 fn props(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
     const ready = hasModel(cfg) and cfg.tokenizer != null;
     return jsonResponse(alloc, .{
@@ -983,7 +994,7 @@ fn props(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
             @as([]const []const u8, &.{ "low", "high", "xhigh" })
         else
             @as([]const []const u8, &.{}) },
-        .modalities = .{ .vision = ready and cfg.vision != null, .audio = false, .video = false },
+        .modalities = .{ .vision = ready and hasVision(cfg), .audio = false, .video = false },
         .cors_proxy_enabled = false,
         .ui_agent = false,
         .warming = engine.warm.status(),
@@ -1179,7 +1190,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             .owned_by = "zinc",
             .status = .{ .value = "loaded" },
             .path = cfg.model_path orelse "",
-            .architecture = .{ .input_modalities = if (cfg.vision != null)
+            .architecture = .{ .input_modalities = if (hasVision(cfg))
                 @as([]const []const u8, &.{ "text", "image" })
             else
                 @as([]const []const u8, &.{"text"}) },
@@ -1904,7 +1915,7 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
         };
         defer if (plan) |*p| p.deinit(alloc);
         // too long is a 400 before the stream starts (the UI shows no error chunk)
-        if (plan) |p| if (prompt.ids.len - p.ones.len + engine.vision_input.tokens(p, cfg.vision.?) >= maxContext(cfg)) {
+        if (plan) |p| if (prompt.ids.len - p.ones.len + engine.vision_input.tokens(p, visionOf(cfg).?) >= maxContext(cfg)) {
             reportChatFailure(fd, api_now, error.ContextTooLong, false);
             return;
         };
@@ -1913,7 +1924,7 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
         if (plan) |p| if (p.work() > 0) {
             writeAll(fd, sse_headers) catch return;
             prompt.headers_sent = true;
-            prog.total = cfg.vision.?.c.depth * p.ones.len;
+            prog.total = visionOf(cfg).?.c.depth * p.ones.len;
             ImageProgress.f(&prog) catch return; // at once: the client sees the stream start
         };
         const hs = prompt.headers_sent;

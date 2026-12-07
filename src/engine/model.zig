@@ -28,6 +28,7 @@ pub const State = state.State;
 pub const DecodeProfile = state.DecodeProfile;
 pub const Mtp = @import("mtp.zig").Mtp;
 pub const vision = @import("vision.zig");
+pub const vision_lazy = @import("vision_lazy.zig");
 pub const image = @import("image.zig");
 pub const vision_input = @import("vision_input.zig");
 pub const vision_rand = @import("vision_rand.zig");
@@ -518,6 +519,7 @@ test {
     _ = @import("prefix_cache.zig");
     _ = Mtp;
     _ = vision;
+    _ = vision_lazy;
     _ = image;
     _ = vision_input;
     _ = vision_rand;

@@ -198,13 +198,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.flush();
     }
 
-    // the vision encoder, if the model has one (its weights stay mapped until an image comes)
+    // the vision encoder, if the model has one: loaded on the first image (ZINC_LAZY=0: now)
     var vis: ?engine.vision.Vision = null;
+    var vis_lazy: ?engine.vision_lazy.Lazy = null;
+    defer if (vis_lazy) |*l| l.deinit();
     if (std.json.parseFromSliceLeaky(std.json.Value, arena, cfg_json, .{}) catch null) |root| {
-        if (engine.vision.VConfig.parse(root)) |vc| vis = engine.vision.Vision.init(arena, &ckpt, vc) catch blk: {
-            try out.print("zn serve: no vision encoder ({s}); images will be refused\n", .{engine.diag.last});
-            break :blk null;
-        };
+        if (engine.vision.VConfig.parse(root)) |vc| {
+            if (engine.vision_lazy.eager()) vis = engine.vision.Vision.init(arena, &ckpt, vc) catch blk: {
+                try out.print("zn serve: no vision encoder ({s}); images will be refused\n", .{engine.diag.last});
+                break :blk null;
+            } else vis_lazy = .{ .ckpt = &ckpt, .c = vc };
+        }
     }
     var image_cache: engine.vision_input.Cache = .{ .a = gpa };
     defer image_cache.deinit();
@@ -229,8 +233,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer if (sched) |s| s.destroy();
     if (sched) |s| try s.start();
     sp.mark("slots");
-    try out.print("zn serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null) ", images on" else "", if (sched != null) ", batched" else "" });
-    if (vis != null) try out.print("zn serve: images resized to at most {d} pixels (--image-max-pixels), encoded on the GPU when its VRAM allows\n", .{image_px});
+    try out.print("zn serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null or vis_lazy != null) ", images on" else "", if (sched != null) ", batched" else "" });
+    if (vis != null or vis_lazy != null) try out.print("zn serve: images resized to at most {d} pixels (--image-max-pixels), encoded on the GPU when its VRAM allows\n", .{image_px});
     // the vocab trie for constrained output (response_format, tool calls): built once
     var gv: ?Vocab = if (grammar) try Vocab.init(gpa, &tok, model.cfg.vocab_size) else null;
     defer if (gv) |*v| v.deinit();
@@ -260,6 +264,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .vision = if (vis) |*v| v else null,
         .image_max_pixels = image_px,
         .image_cache = &image_cache,
+        .vision_lazy = if (vis_lazy) |*l| l else null,
         .grammar = grammar,
         .grammar_vocab = if (gv) |*v| v else null,
         .experts_mode = load.experts_mode,
