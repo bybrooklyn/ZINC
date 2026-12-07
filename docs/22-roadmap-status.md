@@ -46,7 +46,8 @@ listed separately; nothing below is claimed faster until measured.
 | Item | Status |
 |---|---|
 | KC-01, KC-03 (NVFP4 KV and FP8 index codecs) | done (codec only): 4.625 bits a value, ~5.5 GiB for 1M tokens; Gaussian relative RMS error 0.095 (NVFP4) and 0.026 (FP8 keys) |
-| KC-02, KC-04, KV-01 (kernels, paged cache, in attention) | open |
+| KV-01 (NVFP4 in attention, CPU) | done, opt-in (`Q4Z_KV=nvfp4`): rows encoded once from f32, attention dots against the codes of the rows it reads; 592 vs 2048 bytes a token and layer; tiny model vs BF16: mean KL ~1e-3, 92-98% same greedy token (the real model's quality is still to measure); snapshots and rewinds bit-identical; the disk cache skips NVFP4 states |
+| KC-02, KC-04 (GPU kernels, paged cache with prefix sharing) | open |
 
 ## Model features
 
