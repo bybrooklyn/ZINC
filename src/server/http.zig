@@ -66,30 +66,45 @@ fn isValidJsonObject(alloc: std.mem.Allocator, raw: []const u8) bool {
     return parsed.value == .object;
 }
 
+/// Exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional `:port` (1-65535).
 fn isLocalHostValue(val: []const u8) bool {
-    const trimmed = std.mem.trim(u8, val, " \t\r\n");
-    return std.mem.startsWith(u8, trimmed, "127.0.0.1") or
-        std.mem.startsWith(u8, trimmed, "localhost") or
-        std.mem.startsWith(u8, trimmed, "[::1]");
+    var host = val;
+    var port: ?[]const u8 = null;
+    if (std.mem.lastIndexOfScalar(u8, val, ':')) |c| if (!std.mem.endsWith(u8, val, "::1]")) {
+        host = val[0..c];
+        port = val[c + 1 ..];
+    };
+    if (!std.ascii.eqlIgnoreCase(host, "localhost") and !std.mem.eql(u8, host, "127.0.0.1") and
+        !std.mem.eql(u8, host, "[::1]")) return false;
+    const p = port orelse return true;
+    if (p.len == 0 or p.len > 5) return false;
+    for (p) |ch| if (!std.ascii.isDigit(ch)) return false;
+    const n = std.fmt.parseInt(u32, p, 10) catch return false;
+    return n >= 1 and n <= 65535;
 }
 
-/// Guard against DNS rebinding and cross-origin browser requests to localhost.
+/// Guard against DNS rebinding and cross-origin browser requests to localhost:
+/// exactly one local Host, at most one local Origin.
 fn isAllowedLocalOrigin(req: []const u8) bool {
     const hdr_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
     var lines = std.mem.splitSequence(u8, req[0..hdr_end], "\r\n");
     _ = lines.next(); // request line
+    var hosts: usize = 0;
+    var origins: usize = 0;
     while (lines.next()) |line| {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = line[0..colon];
+        const name = std.mem.trim(u8, line[0..colon], " \t");
         const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(name, "Host")) {
+            hosts += 1;
             if (!isLocalHostValue(val)) return false;
         } else if (std.ascii.eqlIgnoreCase(name, "Origin")) {
+            origins += 1;
             const rest = if (std.mem.startsWith(u8, val, "http://")) val["http://".len..] else if (std.mem.startsWith(u8, val, "https://")) val["https://".len..] else return false;
             if (!isLocalHostValue(rest)) return false;
         }
     }
-    return true;
+    return hosts == 1 and origins <= 1;
 }
 
 fn parseContentLength(req_hdrs: []const u8) usize {
@@ -1229,6 +1244,42 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     defer alloc.free(r3.body);
     try std.testing.expectEqualStrings("400 Bad Request", r3.status);
     try std.testing.expect(std.mem.indexOf(u8, r3.body, "context_length_exceeded") != null);
+}
+
+test "Host and Origin must name localhost exactly, once" {
+    const alloc = std.testing.allocator;
+    const ok = [_][]const u8{
+        "Host: localhost\r\n",
+        "Host: LocalHost:8080\r\n",
+        "Host: 127.0.0.1\r\n",
+        "Host: 127.0.0.1:65535\r\n",
+        "Host: [::1]:1\r\nOrigin: http://localhost:8080\r\n",
+        "Host: [::1]\r\nOrigin: https://127.0.0.1\r\n",
+    };
+    const bad = [_][]const u8{
+        "",
+        "Host: localhost.evil.com\r\n",
+        "Host: 127.0.0.1.evil.com\r\n",
+        "Host: [::1]evil\r\n",
+        "Host: localhost:\r\n",
+        "Host: localhost:65536\r\n",
+        "Host: localhost:+80\r\n",
+        "Host: localhost:8_0\r\n",
+        "Host: localhost@evil.com\r\n",
+        "Host: localhost\r\nHost: evil.com\r\n",
+        "Host: localhost\r\nHost: localhost\r\n",
+        "Host: localhost\r\nOrigin: http://localhost.evil.com\r\n",
+        "Host: localhost\r\nOrigin: http://localhost/x\r\n",
+        "Host: localhost\r\nOrigin: http://localhost\r\nOrigin: http://localhost\r\n",
+        "Host: localhost\r\nOrigin: null\r\n",
+    };
+    for (ok ++ bad, 0..) |hdrs, i| {
+        const req = try std.mem.concat(alloc, u8, &.{ "GET /health HTTP/1.1\r\n", hdrs, "\r\n" });
+        defer alloc.free(req);
+        const r = try handleRequest(alloc, .{}, req);
+        defer alloc.free(r.body);
+        try std.testing.expectEqualStrings(if (i < ok.len) "200 OK" else "403 Forbidden", r.status);
+    }
 }
 
 test "GET / serves the web UI" {
