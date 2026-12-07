@@ -351,3 +351,30 @@ test "disk cache: lengths and positions from the file are checked against the mo
         try std.testing.expectError(error.BadState, testFill(gpa, &dst, bad, &prompt));
     }
 }
+
+const FuzzCtx = struct { model: *const @import("model.zig").Model, dst: *State, prompt: []const u32 };
+
+fn fuzzOne(c: FuzzCtx, a: std.mem.Allocator, in: []const u8) !void {
+    c.dst.reset(c.model);
+    _ = testFill(a, c.dst, in, c.prompt) catch return;
+}
+
+test "fuzz: disk cache state files" {
+    const gpa = std.testing.allocator;
+    const model_zig = @import("model.zig");
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(model_zig.testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, model_zig.testdata.config);
+    defer model.deinit();
+    var st = try State.init(gpa, &model);
+    defer st.deinit();
+    const n = 10;
+    try testShape(&st, &model.cfg, n);
+    const prompt: [n + 1]u32 = @splat(3);
+    var dst = try State.init(gpa, &model);
+    defer dst.deinit();
+    const good = try testBytes(gpa, &st, prompt[0..n], .{});
+    defer gpa.free(good);
+    try @import("../fuzz.zig").run("disk_cache", &.{ good, good[0..@sizeOf(Header)] }, .{}, FuzzCtx{ .model = &model, .dst = &dst, .prompt = &prompt }, fuzzOne);
+}
