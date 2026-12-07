@@ -1,5 +1,6 @@
 //! Speculative rounds on the GPU-resident trunk (verify_dev.zig), on the tiny model.
 const std = @import("std");
+const KvCodec = @import("state.zig").KvCodec;
 const testing = std.testing;
 const hal = @import("../gpu/hal.zig");
 const Gpu = @import("gpu.zig").Gpu;
@@ -20,9 +21,12 @@ const Rig = struct {
         r.gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
         errdefer r.gpu.deinit();
         r.ckpt = model_zig.Checkpoint.init(gpa);
+        errdefer r.ckpt.deinit();
         try r.ckpt.addSafetensors(tiny.model);
         r.model = try model_zig.Model.init(gpa, &r.ckpt, tiny.config);
-        _ = try offload.upload(r.gpu, &r.model, .{ .reserve = 0 });
+        errdefer r.model.deinit();
+        // (a failed test that leaks hangs the test runner printing the leaks)
+        _ = offload.upload(r.gpu, &r.model, .{ .reserve = 0 }) catch return error.SkipZigTest;
     }
 
     fn deinit(r: *Rig) void {
@@ -101,7 +105,7 @@ test "speculative rounds on the device trunk give plain device decoding's tokens
     try testing.expect(!rig.gpu.failed);
 }
 
-test "a cut-back round leaves the state of a round of only the kept tokens" {
+test "a cut-back round, or a tree's kept branch, leaves the state of a round of only the kept tokens" {
     const gpa = testing.allocator;
     var rig: Rig = undefined;
     try rig.init(gpa);
@@ -111,14 +115,17 @@ test "a cut-back round leaves the state of a round of only the kept tokens" {
     const m = &rig.model;
     const gsz = m.cfg.idx_group;
     const toks = [_]u32{ 17, 250, 99, 4 };
-    // start positions on every offset in an index group, so cuts straddle a group's close
-    for (0..gsz) |o| {
+    const alt = [_]u32{ 17, 201, 202 }; // a second branch from the same root
+    // start positions on every offset in an index group, so cuts straddle a group's close;
+    // a chain, and a two-branch tree keeping either branch
+    for (0..gsz) |o| for (0..3) |mode| for ([_]KvCodec{ .bf16, .nvfp4 }) |codec| {
         for ([_]usize{ 1, 2, 3 }) |kept| {
             var devs: [2]*devstep.Dev = undefined;
             var sts: [2]model_zig.State = undefined;
             for (&devs, &sts) |*d, *st| {
                 d.* = try devstep.Dev.init(gpa, rig.gpu, m);
                 st.* = try model_zig.State.init(gpa, m);
+                st.kv_codec = codec;
                 st.gpu = rig.gpu;
                 st.trunk = d.*;
                 st.prefill_chunk = 4;
@@ -135,15 +142,19 @@ test "a cut-back round leaves the state of a round of only the kept tokens" {
             };
             const V = m.cfg.vocab_size;
             const W = sts[0].streams.len;
-            var logits: [4 * 320]f32 = undefined;
-            const rows = try gpa.alloc(f32, 3 * W);
+            var logits: [6 * 320]f32 = undefined;
+            const rows = try gpa.alloc(f32, 6 * W);
             defer gpa.free(rows);
-            // a: three tokens, cut to `kept`; b: only the kept ones
-            try verify_dev.run(m, &sts[0], devs[0], toks[0..3], logits[0 .. 3 * V], rows);
-            try verify_dev.keep(m, &sts[0], devs[0], toks[0..3], kept);
-            try devs[0].ad.?.sync(&sts[0]);
-            try verify_dev.run(m, &sts[1], devs[1], toks[0..kept], logits[0 .. kept * V], null);
-            try devs[1].ad.?.sync(&sts[1]);
+            // a: three tokens (or two branches of three), cut to `kept`; b: only the kept ones
+            const nodes = toks[0..3].* ++ alt;
+            const path: []const u32 = if (mode == 2) &alt else toks[0..3];
+            if (mode == 0) {
+                try verify_dev.run(m, &sts[0], devs[0], toks[0..3], &.{3}, logits[0 .. 3 * V], rows);
+            } else try verify_dev.run(m, &sts[0], devs[0], &nodes, &.{ 3, 3 }, logits[0 .. 6 * V], rows);
+            try verify_dev.keep(m, &sts[0], devs[0], if (mode == 2) 1 else 0, path, kept);
+            if (mode == 2) @memcpy(rows[0 .. 3 * W], rows[3 * W ..][0 .. 3 * W]);
+            try verify_dev.run(m, &sts[1], devs[1], path[0..kept], &.{kept}, logits[0 .. kept * V], null);
+            try verify_dev.keep(m, &sts[1], devs[1], 0, path[0..kept], kept);
             const exact = kept > 1; // one token takes the matvec, not the batched multiply
             try expectSameState(&sts[0], &sts[1], devs, exact);
             try expectMirror(&sts[0], devs[0]);
@@ -157,19 +168,20 @@ test "a cut-back round leaves the state of a round of only the kept tokens" {
             var cpu: [2]model_zig.State = undefined;
             for (&cpu) |*c| {
                 c.* = try model_zig.State.init(gpa, m);
+                c.kv_codec = codec;
                 for (0..8 + o) |t| _ = try m.step(c, @intCast(31 + 7 * t), false);
                 _ = try m.step(c, 5, false);
             }
             defer for (&cpu) |*c| c.deinit();
-            for (toks[0..3], 0..) |t, i| {
+            for (path, 0..) |t, i| {
                 _ = try m.step(&cpu[0], t, false);
                 try near(cpu[0].streams, rows[i * W ..][0..W], false);
             }
-            for (toks[0..kept]) |t| _ = try m.step(&cpu[1], t, false);
+            for (path[0..kept]) |t| _ = try m.step(&cpu[1], t, false);
             _ = try m.step(&cpu[1], 9, false);
             try near(cpu[1].streams, sts[0].streams, false);
         }
-    }
+    };
     try testing.expect(!rig.gpu.failed);
 }
 
@@ -179,7 +191,7 @@ fn expectSameState(a: *model_zig.State, b: *model_zig.State, devs: [2]*devstep.D
     for (a.layers, b.layers, devs[0].gdn, devs[1].gdn) |*la, *lb, ga, gb| {
         if (la.attn) |*x| {
             const y = &lb.attn.?;
-            for ([_]*const @TypeOf(x.k){ &x.k, &x.v, &x.groups }, [_]*const @TypeOf(x.k){ &y.k, &y.v, &y.groups }) |r, s| {
+            for ([_]*const @TypeOf(x.k){ &x.k, &x.v, &x.k4, &x.v4, &x.groups }, [_]*const @TypeOf(x.k){ &y.k, &y.v, &y.k4, &y.v4, &y.groups }) |r, s| {
                 try testing.expectEqual(r.len, s.len);
                 for (0..r.len) |t| if (exact) try testing.expectEqualSlices(u8, r.row(t), s.row(t));
             }
@@ -219,7 +231,8 @@ fn expectMirror(st: *const model_zig.State, d: *devstep.Dev) !void {
     var buf: [4096]u8 align(4) = undefined;
     for (st.layers, a.layers) |*ls, l| if (l) |x| {
         const as = &ls.attn.?;
-        for ([_]*const @TypeOf(as.k){ &as.k, &as.v, &as.groups }, [_]hal.DevPtr{ x.k, x.v, x.g }) |r, p| {
+        const nv4 = st.kv_codec == .nvfp4;
+        for ([_]*const @TypeOf(as.k){ if (nv4) &as.k4 else &as.k, if (nv4) &as.v4 else &as.v, &as.groups }, [_]hal.DevPtr{ x.k, x.v, x.g }) |r, p| {
             for (0..r.len) |t| {
                 const got = buf[0..r.row_bytes];
                 try hal.Backend.download(got, p + t * r.row_bytes, d.gpu.stream);
@@ -338,12 +351,15 @@ test "the MTP head on its own device step: after truncations, a straight-fed hea
     for ([_]bool{ false, true }) |ga| {
         devstep.gpu_attn = ga;
         var heads: [2]session_zig.TinyMtp = undefined;
+        try heads[0].init(gpa, &rig.model);
+        defer heads[0].deinit(gpa);
+        try heads[1].init(gpa, &rig.model);
+        defer heads[1].deinit(gpa);
         for (&heads) |*h| {
-            try h.init(gpa, &rig.model);
             h.head.useGpu(rig.gpu);
-            try testing.expect(h.head.dev != null);
+            // another process holding the VRAM leaves the head on the host: nothing to test
+            if (h.head.dev == null) return error.SkipZigTest;
         }
-        defer for (&heads) |*h| h.deinit(gpa);
         const ds = [2]@import("spec.zig").Drafter{ heads[0].drafter.drafter(), heads[1].drafter.drafter() };
         var st = try model_zig.State.init(gpa, &rig.model);
         defer st.deinit();
@@ -413,6 +429,106 @@ test "indexed lookup gives plain greedy tokens on the device trunk" {
         try testing.expect(s.spec_stats.drafted > 0);
         try testing.expect(s.spec_stats.accepted > 0);
         try testing.expect(dev.vf != null);
+    }
+    try testing.expect(!rig.gpu.failed);
+}
+
+/// Proposes the known greedy continuation: wrong from its second token every third round,
+/// from its first every fourth (then the other branch must win); with `prefix`, only its
+/// first token (a prefix of a right draft: the branches fold into one chain).
+const Oracle = struct {
+    continuation: []const u32,
+    prompt_len: usize,
+    prefix: bool = false,
+    round: usize = 0,
+
+    fn drafter(self: *Oracle) @import("spec.zig").Drafter {
+        return .{ .ctx = self, .propose = propose };
+    }
+    fn propose(ctx: *anyopaque, history: []const u32, out: []u32) usize {
+        const self: *Oracle = @ptrCast(@alignCast(ctx));
+        defer self.round += 1;
+        const offset = history.len - self.prompt_len;
+        const n = @min(if (self.prefix) 1 else out.len, self.continuation.len -| offset);
+        for (out[0..n], self.continuation[offset..][0..n], 0..) |*id, want, i| {
+            const wrong = !self.prefix and ((self.round % 3 == 2 and i >= 1) or self.round % 4 == 3);
+            id.* = if (wrong) (want + 7) % 320 else want;
+        }
+        return n;
+    }
+};
+
+test "two-branch rounds (MTP and a second drafter) give plain device decoding's tokens" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    var mtp: session_zig.TinyMtp = undefined;
+    try mtp.init(gpa, &rig.model);
+    defer mtp.deinit(gpa);
+    const prompts = [_][]const u32{ &.{ 11, 22, 33, 44, 55 }, &.{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 } };
+    var printed = false;
+    // GPU attention off: no tree (the round needs the mirror), chains only, same tokens
+    for ([_]bool{ true, false }) |ga| {
+        devstep.gpu_attn = ga;
+        for (prompts) |prompt| {
+            var plain = try rig.session(gpa, dev);
+            defer plain.deinit();
+            const free_run = try plain.generate(gpa, prompt, 24, null, .{});
+            defer gpa.free(free_run);
+            for ([_]?u32{ null, free_run[2] }) |stop| for ([_]usize{ 2, 3, 24 }) |max_tokens| {
+                const want = try plain.generate(gpa, prompt, max_tokens, stop, .{});
+                defer gpa.free(want);
+                for (1..4) |depth| for ([_]bool{ false, true }) |prefix| for (0..2) |turn| {
+                    const rr = rig.gpu.rerecords;
+                    var o: Oracle = .{ .continuation = free_run, .prompt_len = prompt.len, .prefix = prefix };
+                    var om: session_zig.OracleMtp = .{ .inner = mtp.drafter.drafter(), .continuation = free_run, .prompt_len = prompt.len, .vocab = 320 };
+                    var s = try rig.session(gpa, dev);
+                    defer s.deinit();
+                    s.st.prefill_chunk = 5;
+                    // first branch: the random head, or (prefix case) the head's oracle
+                    const first = if (prefix) om.drafter() else mtp.drafter.drafter();
+                    s.speculative = .{ .drafter = first, .max_draft = depth, .alt = o.drafter() };
+                    const got = try s.generate(gpa, prompt, max_tokens, stop, .{});
+                    defer gpa.free(got);
+                    try testing.expectEqualSlices(u32, want, got);
+                    try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+                    try testing.expectEqual(plain.truncated, s.truncated);
+                    try testing.expectEqual(s.history.items.len - 1, mtp.head.state.pos);
+                    const ss = s.spec_stats;
+                    try testing.expect(ss.accepted <= ss.drafted and ss.alt_wins <= ss.tree_rounds);
+                    if (!ga) try testing.expectEqual(@as(u64, 0), ss.tree_rounds);
+                    if (ga and max_tokens == 24 and stop == null and !prefix) {
+                        // (a mirror that cannot be built, e.g. no VRAM, leaves chains only)
+                        if (dev.ad == null or dev.ad_failed) return error.SkipZigTest;
+                        try testing.expect(ss.tree_rounds > 0 and ss.alt_wins > 0 and ss.alt_wins < ss.tree_rounds);
+                        // the same turn again replays the round shapes the first recorded
+                        if (turn == 1 and rig.gpu.graphs_on) try testing.expect(rig.gpu.rerecords - rr <= 2);
+                        if (turn == 1 and depth == 3 and !printed) {
+                            printed = true;
+                            std.debug.print("tiny, two branches of up to 4 tokens: {d} rounds, {d} with two branches ({d} won by the second), {d:.2} tokens a round\n", .{ ss.rounds, ss.tree_rounds, ss.alt_wins, ss.tokensPerRound() });
+                        }
+                    }
+                };
+            };
+            // the real pair: MTP first, the session's prompt lookup the second branch
+            var s = try rig.session(gpa, dev);
+            defer s.deinit();
+            s.lookup = try @import("spec.zig").Lookup.init(gpa, 3, .{ .min_match = 1 });
+            s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 3 };
+            var rep: [40]u32 = undefined; // the prompt and its continuation twice: lookup has matches
+            for (&rep, 0..) |*t, i| t.* = if (i < 20) prompt[i % prompt.len] else free_run[(i - 20) % free_run.len];
+            const got = try s.generate(gpa, &rep, 16, null, .{});
+            defer gpa.free(got);
+            var ref = try rig.session(gpa, dev);
+            defer ref.deinit();
+            const ref_out = try ref.generate(gpa, &rep, 16, null, .{});
+            defer gpa.free(ref_out);
+            try testing.expectEqualSlices(u32, ref_out, got);
+        }
     }
     try testing.expect(!rig.gpu.failed);
 }

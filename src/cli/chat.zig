@@ -1,0 +1,234 @@
+//! `zn chat`: an interactive chat REPL on one engine session (each turn prefills only what
+//! is new), or one reply with --prompt or piped stdin.
+const std = @import("std");
+const config = @import("../config.zig");
+const engine = @import("../engine/model.zig");
+const bpe = @import("../tok/bpe.zig");
+const wizard = @import("wizard.zig");
+const gpu_opt = @import("gpu_opt.zig");
+const load = @import("load.zig");
+const serve = @import("serve.zig");
+const Mtp = @import("gen.zig").Mtp;
+const turn = @import("chat/turn.zig");
+const repl = @import("chat/repl.zig");
+const term = @import("chat/term.zig");
+const loop = @import("chat/loop.zig");
+const cmds = @import("chat/commands.zig");
+
+pub const usage_text =
+    \\usage: zn chat [--model DIR] [--experts FILE|none] [--gpu auto|off|N] [--threads N] [--ctx N]
+    \\               [--mtp FILE [--spec N]] [--system TEXT] [--think on|off|low|high|xhigh]
+    \\               [--temp T] [--top-p P] [--top-k K] [--seed N] [--max-tokens N]
+    \\               [--prompt TEXT [--image FILE]] [--show-thinking] [--no-color] [--ascii-only]
+    \\  With --prompt, or with stdin piped, it prints one reply and exits (piped stdin is
+    \\  appended to --prompt). Otherwise an interactive session: /help lists the commands.
+    \\
+;
+
+const Opts = struct {
+    dir: ?[]const u8 = null,
+    experts: ?[]const u8 = null,
+    gpu: gpu_opt.Spec = .{},
+    threads: usize = 1,
+    ctx: usize = 32768,
+    mtp: ?[]const u8 = null,
+    spec: usize = 0,
+    prompt: ?[]const u8 = null,
+    image: ?[]const u8 = null,
+    system: ?[]const u8 = null,
+    think: ?[]const u8 = null,
+    temp: ?[]const u8 = null,
+    top_p: ?[]const u8 = null,
+    top_k: ?[]const u8 = null,
+    seed: ?[]const u8 = null,
+    max: ?[]const u8 = null,
+    show_thinking: bool = false,
+    no_color: bool = false,
+    ascii_only: bool = false,
+};
+
+fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
+    const saved = wizard.loadDeviceConfig(io, home);
+    var o: Opts = .{ .threads = @max(1, (std.Thread.getCpuCount() catch 2) / 2), .ascii_only = saved.ascii_only };
+    if (saved.ctx > 0) o.ctx = saved.ctx;
+    if (saved.cpu_only) o.gpu = .{ .mode = .off } else o.gpu.ordinal = saved.gpu_ordinal;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        const flags = .{ .{ "--show-thinking", "show_thinking" }, .{ "--no-color", "no_color" }, .{ "--ascii-only", "ascii_only" } };
+        var hit = false;
+        inline for (flags) |f| if (std.mem.eql(u8, a, f[0])) {
+            @field(o, f[1]) = true;
+            hit = true;
+        };
+        if (std.mem.eql(u8, a, "--no-ascii-only")) {
+            o.ascii_only = false;
+            hit = true;
+        }
+        if (hit) continue;
+        if (i + 1 >= args.len) return null;
+        i += 1;
+        const v = args[i];
+        const strs = .{
+            .{ "--model", "dir" },   .{ "--experts", "experts" }, .{ "--mtp", "mtp" },     .{ "--prompt", "prompt" },
+            .{ "--image", "image" }, .{ "--system", "system" },   .{ "--think", "think" }, .{ "--temp", "temp" },
+            .{ "--top-p", "top_p" }, .{ "--top-k", "top_k" },     .{ "--seed", "seed" },   .{ "--max-tokens", "max" },
+        };
+        inline for (strs) |f| if (std.mem.eql(u8, a, f[0])) {
+            @field(o, f[1]) = v;
+            hit = true;
+        };
+        if (hit) continue;
+        if (std.mem.eql(u8, a, "--gpu")) o.gpu = gpu_opt.Spec.parse(v) orelse return null else if (std.mem.eql(u8, a, "--threads")) o.threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return null) else if (std.mem.eql(u8, a, "--ctx")) o.ctx = std.fmt.parseInt(usize, v, 10) catch return null else if (std.mem.eql(u8, a, "--spec")) o.spec = std.fmt.parseInt(usize, v, 10) catch return null else return null;
+    }
+    return o;
+}
+
+pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const o = parseArgs(io, home, args) orelse {
+        try stderr.writeAll(usage_text);
+        try stderr.flush();
+        return @backingInt(config.ExitCode.usage);
+    };
+    const in_tty = term.isTty(0);
+    const out_tty = term.isTty(1);
+    const one_shot = o.prompt != null or !in_tty;
+    if (!one_shot and !out_tty) {
+        try stderr.writeAll("zn chat: stdout is not a terminal; give --prompt or pipe the message in\n");
+        try stderr.flush();
+        return @backingInt(config.ExitCode.usage);
+    }
+    // one-shot: only the reply on stdout; loading chatter and the status line on stderr
+    const log = if (one_shot) stderr else stdout;
+    var message: []const u8 = o.prompt orelse "";
+    if (!in_tty) {
+        var buf: [4096]u8 = undefined;
+        var r = std.Io.File.stdin().reader(io, &buf);
+        const piped = try r.interface.allocRemaining(arena, .limited(64 << 20));
+        const p = std.mem.trim(u8, piped, " \t\r\n");
+        if (p.len > 0) message = if (message.len > 0) try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ message, p }) else p;
+    }
+    if (one_shot and std.mem.trim(u8, message, " \t\r\n").len == 0) {
+        try stderr.writeAll("zn chat: empty message\n");
+        try stderr.flush();
+        return @backingInt(config.ExitCode.usage);
+    }
+
+    const model_dir = o.dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
+    var ckpt: engine.Checkpoint = undefined;
+    var model = load.model(io, gpa, arena, model_dir, &ckpt, log) catch {
+        try log.flush();
+        return @backingInt(config.ExitCode.pack_invalid);
+    };
+    defer ckpt.deinit();
+    defer model.deinit();
+    const xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, log) catch {
+        try log.flush();
+        return @backingInt(config.ExitCode.pack_invalid);
+    };
+    const pool = try engine.Pool.create(gpa, io, o.threads);
+    defer pool.destroy();
+    var session = try engine.Session.init(gpa, &model, pool);
+    defer session.deinit();
+    session.max_context = o.ctx;
+    var seed_bytes: [8]u8 = undefined;
+    io.random(&seed_bytes);
+    session.prng = .init(@bitCast(seed_bytes));
+    const gpu = gpu_opt.setup(gpa, &model, o.gpu, log) catch return @backingInt(config.ExitCode.usage);
+    defer if (gpu) |g| g.deinit();
+    session.st.gpu = gpu;
+    model.preload(gpu);
+    const dev = gpu_opt.devstep(gpa, gpu, &model, log);
+    defer if (dev) |d| d.deinit();
+    session.st.dev = dev;
+    session.st.trunk = dev;
+    var mtp: Mtp = .{};
+    defer mtp.deinit(gpa);
+    if (o.mtp) |path| {
+        session.speculative = mtp.load(io, gpa, &model, pool, gpu, path, o.spec) catch |e| {
+            try log.print("zn chat: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
+            try log.flush();
+            return @backingInt(config.ExitCode.pack_invalid);
+        };
+    } else if (o.spec > 0) session.lookup = try engine.spec.Lookup.init(gpa, o.spec, .{});
+
+    const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
+        try log.print("zn chat: no tokenizer.json in '{s}'\n", .{model_dir});
+        try log.flush();
+        return @backingInt(config.ExitCode.pack_invalid);
+    };
+    var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
+    var vis: ?engine.vision.Vision = null;
+    const cfg_json = load.modelFile(io, arena, model_dir, &ckpt, &.{"config.json"}) orelse "{}";
+    if (std.json.parseFromSliceLeaky(std.json.Value, arena, cfg_json, .{}) catch null) |root| {
+        if (engine.vision.VConfig.parse(root)) |vc| vis = engine.vision.Vision.init(arena, &ckpt, vc) catch null;
+    }
+
+    var eng: turn.Engine = .{
+        .gpa = gpa,
+        .session = &session,
+        .tok = &tok,
+        .vision = if (vis) |*v| v else null,
+        .pool = pool,
+        .params = serve.sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
+        .ascii_only = o.ascii_only,
+    };
+    if (std.c.getenv("ZINC_CHAT_MARKS")) |v| eng.keep = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 3;
+    defer eng.deinit();
+    const color = !o.no_color and term.fancy(1);
+    var c = repl.Chat.init(gpa, io, &eng, stdout, color);
+    defer c.deinit();
+    if (one_shot) { // only the reply on stdout
+        c.log = stderr;
+        c.log_color = false;
+    }
+    c.disp.show_thinking = o.show_thinking;
+    c.disp.width = if (out_tty) term.width(1) else 80;
+    c.info = .{
+        .model = model_dir,
+        .experts = if (load.isPackage(&ckpt)) "from the package" else if (xbytes != null) load.expertsPath(io, arena, o.experts) orelse "?" else "none (BF16)",
+        .trunk = if (gpu == null) "CPU" else if (dev != null) "GPU (resident decode)" else "GPU (per-matvec)",
+        .mtp = o.mtp != null,
+    };
+    // settings from flags go through the same parser as the slash commands
+    const pairs = .{ .{ "system", o.system }, .{ "think", o.think }, .{ "temp", o.temp }, .{ "top_p", o.top_p }, .{ "top_k", o.top_k }, .{ "seed", o.seed }, .{ "max", o.max } };
+    c.quiet = true;
+    inline for (pairs) |p| if (p[1]) |v| {
+        const cmd = cmds.parse(try std.fmt.allocPrint(arena, "/{s} {s}", .{ p[0], v })).?;
+        if (cmd == .bad) {
+            try stderr.print("zn chat: --{s}: {s}\n", .{ p[0], cmd.bad });
+            try stderr.flush();
+            return @backingInt(config.ExitCode.usage);
+        }
+        _ = try c.run(cmd);
+    };
+    c.quiet = false;
+
+    if (one_shot) {
+        if (o.image) |path| {
+            try c.attach(path);
+            if (c.image == null) return @backingInt(config.ExitCode.usage);
+        }
+        return loop.oneShot(&c, message);
+    }
+    try c.banner();
+    const hist_path = try std.fmt.allocPrint(arena, "{s}/{s}/chat_history", .{ home, config.dataDirName(io, home) });
+    try loop.interactive(&c, hist_path);
+    return 0;
+}
+
+test {
+    _ = @import("chat/text.zig");
+    _ = @import("chat/keys.zig");
+    _ = @import("chat/editor.zig");
+    _ = @import("chat/history.zig");
+    _ = @import("chat/view.zig");
+    _ = @import("chat/render.zig");
+    _ = @import("chat/commands.zig");
+    _ = @import("chat/convo.zig");
+    _ = @import("chat/chat_test.zig");
+}

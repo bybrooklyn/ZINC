@@ -113,14 +113,14 @@ pub const State = struct {
     /// that left); an error stops the prefill.
     chunk_hook: ?Hook = null,
     weight_probe: ?WeightProbe = null,
-    /// Gather expert input statistics during prefill (zinc calib).
+    /// Gather expert input statistics during prefill (zn calib).
     calib: ?*Calib = null,
     /// Gets every routed expert's inputs during prefill (GPTQ Hessians; bf16 experts only).
     collect: ?Collect = null,
     /// Skip routed experts whose (normalized) weight is below this in decode (0: off).
     min_expert_w: f32 = 0,
     experts_skipped: u64 = 0,
-    /// Count of each (layer, expert) routing choice in decode, [L][E] (zinc kld --route-hist).
+    /// Count of each (layer, expert) routing choice in decode, [L][E] (zn kld --route-hist).
     route_hist: ?[]u32 = null,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
     kv_f32: bool = false,

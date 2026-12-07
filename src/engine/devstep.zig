@@ -14,6 +14,8 @@ const Hyper = @import("hyper.zig").Hyper;
 const Mat = @import("mat.zig").Mat;
 const moe = @import("moe.zig");
 const xcache = @import("xcache.zig");
+const placement = @import("placement.zig");
+const prefetch = @import("prefetch.zig");
 
 /// ZINC_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
 var old_head = false;
@@ -24,6 +26,8 @@ pub var gdn_seq = false;
 /// ZINC_NO_FUSE=1: decode's conv, head and int8 copy, and each streams update and the next
 /// norm, as separate launches (A/B).
 pub var no_fuse = false;
+/// Resident layers route on the CPU (ZINC_CPU_ROUTE=1; tests set it).
+pub var cpu_route = false;
 /// Decode's attention core on the GPU too (attn_dev.zig); ZINC_GPU_ATTN=0 keeps it on the CPU.
 pub var gpu_attn = false;
 const attn = @import("attn.zig");
@@ -71,6 +75,7 @@ pub const Dev = struct {
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
+    ahead: prefetch.Slot = .{}, // routed experts read ahead into L3 (prefetch.zig)
     gdn_on_dev: bool = false, // GDN state lives in VRAM for a whole prefill (gdnRun skips copies)
     kn: ?[3]hal.Func = null, // chunk GDN kernels, looked up once
     k128: ?hal.Func = null,
@@ -108,6 +113,7 @@ pub const Dev = struct {
         for ([_]*Ptr{ &d.c_raw, &d.c_z, &d.c_a, &d.c_b, &d.c_o, &d.c_qkv }) |p| p.* = 0;
         d.pf = .{};
         d.xc = null;
+        d.ahead = .{};
         d.gdn_on_dev = false;
         d.kn = null;
         d.k128 = null;
@@ -197,6 +203,7 @@ pub const Dev = struct {
         // int8 activations into the int8 matvecs (ZINC_GPU_ACT8=0: float activations)
         gpu.act8 = if (std.c.getenv("ZINC_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         no_fuse = std.c.getenv("ZINC_NO_FUSE") != null;
+        if (std.c.getenv("ZINC_CPU_ROUTE") != null) cpu_route = true;
         d.xc = try makeCache(gpa, gpu, model);
         d.k = try kernels(gpu);
         d.cnt = try A.up(d, &@as([64]f32, @splat(0))); // zero bits: zero counts (64 key heads at most)
@@ -225,7 +232,10 @@ pub const Dev = struct {
             x.deinit();
         }
         if (d.ad) |a| a.deinit();
+        d.ahead.deinit();
         if (d.vf) |v| v.deinit(d);
+        // int8 slots are found by buffer address: none may outlive the buffers freed here
+        d.gpu.dropSlots();
         d.pf.free(d);
         d.freeChunk();
         if (d.scr != 0) d.gpu.freeDev(d.scr);
@@ -393,6 +403,8 @@ pub const Dev = struct {
 
     /// The attention mirror for this step, or null for the CPU core (made on first use).
     pub fn attnFor(d: *Dev, model: *const Model, st: *const State, n: usize) ?*attn_dev.AttnDev {
+        // making or building the mirror syncs the stream: no capture may be open
+        d.gpu.segEnd() catch return null;
         if (d.ad == null and !d.ad_failed) {
             d.ad = attn_dev.AttnDev.forModel(d.gpa, d.gpu, &model.cfg, model.layers) catch |e| blk: {
                 std.debug.print("gpu attention: {s}, on the CPU instead\n", .{@errorName(e)});
@@ -605,6 +617,12 @@ pub const Dev = struct {
         try d.gpu.quantX(d.o, vd);
     }
 
+    /// After the step's last wait: the final streams too, if wanted (an MTP head reads them).
+    /// The stream is idle, so the copy waits on nothing.
+    fn streamsOut(d: *Dev, st: *State) !void {
+        if (d.want_streams) try hal.Backend.download(std.mem.sliceAsBytes(st.streams), d.streams, d.gpu.stream);
+    }
+
     /// One decode step; same result as Model.stepWithOutput.
     pub fn step(d: *Dev, model: *const Model, st: *State, token: u32, want_logits: bool, output: anytype) !?[]const f32 {
         return d.stepFused(model, st, token, want_logits, output, null);
@@ -652,6 +670,7 @@ pub const Dev = struct {
             if (layer.ple) |*p| ple.prefetch(c, p, &ls.ple.?, token);
         }
         var normed = false; // the last addInto did the next pre's norm
+        const ahead = d.ahead.get(d.gpa, model, st, d.xc);
         for (model.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
                 std.debug.assert(!normed); // (the streams change on the CPU first)
@@ -672,7 +691,8 @@ pub const Dev = struct {
                     const kv_dim = c.num_kv_heads * c.head_dim;
                     const idn = (c.idx_heads + 1) * c.idx_head_dim;
                     try gpu.mvDevMany(&.{ a.q, a.k, a.v, a.idx }, d.xl, d.proj); // q | k | v | idx
-                    if (ga) |g| { // the core on the GPU too: nothing comes back
+                    if (ga != null and ga.?.has(li)) { // the core on the GPU too: nothing comes back
+                        const g = ga.?;
                         try g.layer(li, d.proj, d.aout);
                     } else {
                         const hp = d.host_xl[0 .. 2 * q_dim + 2 * kv_dim + idn];
@@ -692,19 +712,45 @@ pub const Dev = struct {
             // router and shared-expert inputs on the GPU; the routed experts on the CPU
             const m = &layer.moe;
             try gpu.mvDev(m.router, d.xl, off(d.xl, H));
-            try gpu.get(d.host_xl[0 .. H + E], d.xl);
+            const xs = gpu.xslot(d.xl, H);
+            const res = if (d.xc) |x| x.resident(li) and m.bp != null and !st.bf16_experts and xs != null else false;
+            // a resident layer routes on the GPU too, and nothing comes back (the CPU routes
+            // when tracing, counting or thinning the experts, or with ZINC_CPU_ROUTE=1)
+            const groute = res and !cpu_route and st.trace == null and st.route_hist == null and st.min_expert_w == 0 and c.top_k <= 32;
+            // routed as soon as the logits are made
+            if (groute) try d.xc.?.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob) else {
+                if (res) try gpu.get(d.host_xl[H..][0..E], off(d.xl, H)) else try gpu.get(d.host_xl[0 .. H + E], d.xl);
+            }
             // the shared expert needs nothing from the CPU: it runs while the CPU runs the
             // routed experts (segEnd sends it now rather than with the next copy)
             if (!serial_shared) {
                 try d.shared(c, m);
                 try gpu.segEnd();
             }
-            const nsel = moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
+            const nsel = if (groute) 0 else moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
             const sel = st.moe_sel[0..nsel];
             const wts = st.moe_w[0..nsel];
-            // cached experts run on the GPU while the CPU runs the rest
-            const xs = gpu.xslot(d.xl, H);
-            if (d.xc != null and m.bp != null and !st.bf16_experts and xs != null) {
+            // resident layers need no read-ahead (their experts are in VRAM; GPU routing
+            // leaves the CPU without their choices)
+            if (!res) if (ahead) |a| a.handoff(li, d.host_xl[0..H], null, sel);
+            if (res) {
+                const xc = d.xc.?;
+                var rin = xs.?;
+                if (m.bp.?.rot) |r| { // rotated experts take R x, as the cache path does
+                    try xc.rot.?.x(d.xl, r.gu_seed);
+                    xc.rot_seed = r.dn_seed;
+                    rin = .{ .xq = xc.rot.?.xq, .xs = xc.rot.?.xs };
+                }
+                if (groute) try xc.runRouted(li, rin.xq, rin.xs, d.y) else {
+                    var es: [xcache.max_hits]u32 = undefined;
+                    for (sel, 0..) |e, i| es[i] = @intCast(e);
+                    try xc.runLayer(li, es[0..nsel], wts, rin.xq, rin.xs);
+                    @memset(d.host_y, 0);
+                    try gpu.put(d.y, d.host_y);
+                    try xc.addInto(d.y);
+                }
+            } else if (d.xc != null and d.xc.?.quota > 0 and m.bp != null and !st.bf16_experts and xs != null) {
+                // cached experts run on the GPU while the CPU runs the rest
                 const xc = d.xc.?;
                 var hs: [xcache.max_hits]u32 = undefined;
                 var hw: [xcache.max_hits]f32 = undefined;
@@ -723,7 +769,13 @@ pub const Dev = struct {
                         nc += 1;
                     }
                 }
-                try xc.run(hs[0..nh], hw[0..nh], xs.?.xq, xs.?.xs);
+                var xin = xs.?;
+                if (m.bp.?.rot) |r| { // rotated experts take R x, quantized apart
+                    try xc.rot.?.x(d.xl, r.gu_seed);
+                    xc.rot_seed = r.dn_seed;
+                    xin = .{ .xq = xc.rot.?.xq, .xs = xc.rot.?.xs };
+                }
+                try xc.run(hs[0..nh], hw[0..nh], xin.xq, xin.xs);
                 const t0 = Gpu.now();
                 moe.runExperts(c, st, m, d.host_xl[0..H], cs[0..nc], cw[0..nc], d.host_y);
                 st.step_prof.moe += Gpu.now() - t0;
@@ -736,6 +788,7 @@ pub const Dev = struct {
                 st.step_prof.moe += Gpu.now() - t0;
                 try gpu.put(d.y, d.host_y);
             }
+            if (ahead) |a| a.release();
             if (serial_shared) try d.shared(c, m);
             // the gated shared expert, the inject and the next norm (not past a PLE layer)
             const last = li + 1 == model.layers.len;
@@ -744,15 +797,11 @@ pub const Dev = struct {
         }
         try d.pre(c, &model.mixer, d.mixer_norm, false, normed);
         st.pos += 1;
-        // the final streams too (an MTP head reads them), landing with the last download
-        if (d.want_streams) {
-            try gpu.segEnd();
-            try hal.Backend.download(std.mem.sliceAsBytes(st.streams), d.streams, gpu.stream);
-        }
         // the new KV rows come down just before the step's last copy
         if (!want_logits) {
             if (ga) |a| try a.send();
             try gpu.get(d.host_xl[0..1], d.xl); // keep the step synchronous
+            try d.streamsOut(st);
             if (ga) |a| try a.land(st, pos);
             if (d.xc) |x| try x.flushFills();
             return null;
@@ -760,6 +809,7 @@ pub const Dev = struct {
         try gpu.mvDev(model.lm_head, d.xl, d.logits);
         if (ga) |a| try a.send();
         try gpu.get(st.logits, d.logits);
+        try d.streamsOut(st);
         if (ga) |a| try a.land(st, pos);
         if (d.xc) |x| try x.flushFills();
         if (output) |o| {
@@ -779,22 +829,58 @@ fn hostBuf(gpa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
     } else |_| return gpa.alloc(f32, n);
 }
 
-/// The VRAM expert cache for bitplane experts: what VRAM is left after the trunk, keeping
-/// 700 MB for the desktop and scratch (ZINC_XCACHE_MB sets the size; 0 turns it off).
+/// The VRAM expert cache for bitplane experts: the startup plan's size (placement.zig), else
+/// what VRAM is left keeping 700 MB, at most 3 GB (ZINC_XCACHE_MB sets it; 0 turns it off).
 /// Its size decides which experts run on the GPU, and so the logits: the default is whole
 /// 256 MB steps, and it is printed (pin it with ZINC_XCACHE_MB to compare runs).
 fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.XCache {
     if (model.layers.len == 0 or model.layers[0].moe.bp == null or !gpu.act8) return null;
     const c = &model.cfg;
-    const mb: u64 = if (std.c.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else blk: {
+    const nres = residentLayers(gpu, model);
+    const per = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter) * c.num_experts;
+    const mb: u64 = if (std.c.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else if (placement.current) |p| planned(p, gpu, model, nres * per) else blk: {
         const free = gpu.freeVram();
         const keep: u64 = 700 << 20;
         break :blk if (free > keep) @min((free - keep) >> 20, 3072) / 256 * 256 else 0;
     };
-    if (mb == 0) return null;
-    const x = try xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k) orelse return null;
-    if (!@import("builtin").is_test) std.debug.print("expert cache: {d} MB, {d} slots a layer\n", .{ mb, x.quota });
+    if (mb == 0 and nres == 0) return null;
+    const x = (xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k) catch |e| {
+        std.debug.print("expert cache: {d} MB failed ({s}); none\n", .{ mb, @errorName(e) });
+        return null;
+    }) orelse return null;
+    errdefer x.deinit();
+    if (model.layers[0].moe.bp.?.rot != null) {
+        x.rot = try @import("xrot.zig").XRot.init(gpa, gpu, c.hidden_size, c.moe_inter) orelse {
+            x.deinit();
+            return null;
+        };
+    }
+    for (model.layers[0..nres], 0..) |*l, li| x.makeResident(li, l.moe.bp.?) catch |e| {
+        std.debug.print("expert cache: layer {d} not resident ({s})\n", .{ li, @errorName(e) });
+        break;
+    };
+    if (!@import("builtin").is_test) std.debug.print("expert cache: {d} MB, {d} slots a layer; {d} layers' experts resident\n", .{ mb, x.quota, nres });
     return x;
+}
+
+/// The plan's cache, shrunk if VRAM is short now of the mirror's and MTP head's room
+/// still to come (the desktop may have grown since).
+fn planned(p: placement.Plan, gpu: *Gpu, model: *const Model, resident: u64) u64 {
+    const keep = placement.headroom + p.attn_bytes + placement.mtp_pending + resident;
+    const mb = @min(p.xcache_mb, (gpu.freeVram() -| keep) >> 20) / 256 * 256;
+    const slot = xcache.XCache.slotBytes(model.cfg.hidden_size, model.cfg.moe_inter);
+    return if ((mb << 20) / slot / model.layers.len >= placement.min_slots) mb else 0;
+}
+
+/// Layers whose experts all go to VRAM (ZINC_XRES_LAYERS, else the plan's), as many as
+/// fit now beside the room still to come; they come before the cache's slots.
+fn residentLayers(gpu: *Gpu, model: *const Model) usize {
+    const want: usize = if (std.c.getenv("ZINC_XRES_LAYERS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else if (placement.current) |p| p.xres_layers else 0;
+    if (want == 0) return 0;
+    const c = &model.cfg;
+    const per = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter) * c.num_experts;
+    const keep = placement.headroom + placement.mtp_pending + (if (placement.current) |p| p.attn_bytes else 0);
+    return @min(want, model.layers.len, (gpu.freeVram() -| keep) / per);
 }
 
 /// Whether every per-token weight is in VRAM (the device step needs all of them).

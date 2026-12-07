@@ -37,16 +37,21 @@ pub fn bf16Down() bool {
 pub var bf16_down: ?bool = null;
 
 /// Top-k experts for one token's router logits, and their mixing weights.
-fn route(c: *const Config, logits: []const f32, sel: []u32, wts: []f32) void {
+/// exp in f64, rounded once: the GPU's k_route gets the same weights bit for bit.
+fn exp(x: f32) f32 {
+    return @floatCast(@exp(@as(f64, x)));
+}
+
+pub fn route(c: *const Config, logits: []const f32, sel: []u32, wts: []f32) void {
     selectTopK(logits, sel);
     var max_l: f32 = -std.math.inf(f32);
     for (logits) |l| max_l = @max(max_l, l);
     var denom: f32 = 0.0;
-    for (sel, wts) |e, *wt| wt.* = @exp(logits[e] - max_l);
+    for (sel, wts) |e, *wt| wt.* = exp(logits[e] - max_l);
     if (c.norm_topk_prob) {
         for (wts) |wt| denom += wt;
     } else {
-        for (logits) |l| denom += @exp(l - max_l);
+        for (logits) |l| denom += exp(l - max_l);
     }
     for (wts) |*wt| wt.* /= denom;
 }
@@ -311,7 +316,9 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
     const H = c.hidden_size;
     var aq: [8192]i8 align(64) = undefined;
     var sum: [64]i32 = undefined;
-    const scale = bpx.quantAct(x, aq[0..H], sum[0 .. H / 128]);
+    var xr: [8192]f32 align(64) = undefined;
+    @memcpy(xr[0..H], x);
+    const scale = bpx.quantRot(bpx.guSigns(bp), xr[0..H], aq[0..H], sum[0 .. H / 128]);
     const Job = struct {
         c: *const Config,
         st: *State,
@@ -328,7 +335,7 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
     // (timed by the caller, moe.step)
     if (parts == null) parts = if (std.c.getenv("ZINC_EXPERT_PARTS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2 else 2;
     if (parts.? > 1) {
-        // each expert's rows in parts (zinc bench experts, 8 threads: 2 beat 1 and 4)
+        // each expert's rows in parts (zn bench experts, 8 threads: 2 beat 1 and 4)
         bpx.experts(st.pool, bp, sel, aq[0..H], sum[0 .. H / 128], scale, c.moe_inter, H, parts.?, st.moe_gu[0 .. sel.len * 2 * c.moe_inter], st.moe_y[0 .. sel.len * H]);
         return;
     }
@@ -346,7 +353,7 @@ fn expertBp(c: *const Config, bp: bpx.Layer, e: u32, aq: []const i8, sum: []cons
     for (gu[0..I], gu[I..]) |*a, u| a.* = silu(a.*) * u;
     var aq2: [8192]i8 align(64) = undefined;
     var sum2: [64]i32 = undefined;
-    const s2 = bpx.quantAct(gu[0..I], aq2[0..I], sum2[0 .. I / 128]);
+    const s2 = bpx.quantRot(bpx.dnSigns(bp), gu[0..I], aq2[0..I], sum2[0 .. I / 128]);
     bpx.gemvDown(&bp.dn[e], aq2[0..I], sum2[0 .. I / 128], s2, y);
 }
 
@@ -356,7 +363,11 @@ fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usiz
     const H = c.hidden_size;
     const k = c.top_k;
     const gH = H / 128 + 1;
-    for (0..n) |t| b.scx[t] = bpx.quantAct(x[t * H ..][0..H], b.aqx[t * H ..][0..H], b.sumx[t * gH ..][0 .. H / 128]);
+    var xr: [8192]f32 align(64) = undefined;
+    for (0..n) |t| {
+        @memcpy(xr[0..H], x[t * H ..][0..H]);
+        b.scx[t] = bpx.quantRot(bpx.guSigns(bp), xr[0..H], b.aqx[t * H ..][0..H], b.sumx[t * gH ..][0 .. H / 128]);
+    }
     const Job = struct {
         c: *const Config,
         bp: bpx.Layer,

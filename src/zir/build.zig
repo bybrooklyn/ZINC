@@ -1,4 +1,4 @@
-//! `zinc zir build`: a ZIR package from the raw checkpoint and a Q4ZB experts file. Streams:
+//! `zn zir build`: a ZIR package from the raw checkpoint and a Q4ZB experts file. Streams:
 //! weights are read through mmap or 4 MiB reads and written through one shard buffer.
 const std = @import("std");
 const mf = @import("manifest.zig");
@@ -464,7 +464,7 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
                 .q8g128 => "trunk and lm_head int8 rows, PLE int8 rows (q8g128), routed experts Q4ZB bitplanes",
                 .q4g32 => "trunk and lm_head int8 rows, PLE 4-bit rows (q4g32), routed experts Q4ZB bitplanes",
             } else if (o.ple_q8) "trunk and lm_head int8 rows, PLE int8 rows, routed experts Q4ZB bitplanes" else "trunk and lm_head int8 rows, routed experts Q4ZB bitplanes",
-            .converter = "zinc zir build",
+            .converter = "zn zir build",
         },
         .requires = caps.items,
         .shards = b.shards.items,

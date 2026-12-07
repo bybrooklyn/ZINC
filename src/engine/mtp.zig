@@ -5,6 +5,8 @@ const Mat = @import("mat.zig").Mat;
 const math = @import("math.zig");
 const sampler = @import("../tok/sampler.zig");
 const prefill = @import("prefill.zig");
+const qmat = @import("qmat.zig");
+const quantize = @import("quantize.zig");
 
 pub const Mtp = struct {
     decoder: engine.Model,
@@ -17,6 +19,10 @@ pub const Mtp = struct {
     tails: std.ArrayList(f32) = .empty,
     /// Its own device step on the GPU (useGpu, when every matrix fits), or null.
     dev: ?*engine.devstep.Dev = null,
+    owned: std.ArrayList([]u8) = .empty, // quantizeExperts' rows
+    /// Where device entries' time goes (summed): wall, the norms and embedding row on the
+    /// host, the routed experts (CPU), inside GPU calls; drafts are the entries with logits.
+    prof: struct { entries: u64 = 0, drafts: u64 = 0, wall_ns: u64 = 0, host_ns: u64 = 0, expert_ns: u64 = 0, gpu_ns: u64 = 0, trips: u64 = 0 } = .{},
 
     /// The main model's embedding and head weights and both checkpoints must outlive Mtp.
     pub fn init(alloc: std.mem.Allocator, model: *const engine.Model, checkpoint: *const engine.Checkpoint) !Mtp {
@@ -45,6 +51,9 @@ pub const Mtp = struct {
 
     pub fn deinit(self: *Mtp) void {
         if (self.dev) |d| d.deinit();
+        if (self.state.gpu) |g| self.dropGpu(g);
+        for (self.owned.items) |b| self.state.allocator.free(b);
+        self.owned.deinit(self.state.allocator);
         self.tails.deinit(self.state.allocator);
         self.state.deinit();
         self.decoder.deinit();
@@ -58,6 +67,9 @@ pub const Mtp = struct {
     /// up as int8 while VRAM allows (its experts stay on the CPU). With all of them there,
     /// drafts and small feeds take a device step of their own.
     pub fn useGpu(self: *Mtp, gpu: *engine.Gpu) void {
+        defer engine.placement.mtp_pending = 0; // its room is taken now
+        // the plan left it no room: the head stays on the CPU
+        if (engine.placement.current) |p| if (p.vram != null and p.mtp_bytes == 0) return;
         self.state.gpu = gpu;
         _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true }) catch return;
         for ([_]Mat{ self.fc_embedding, self.fc_hidden }) |m| {
@@ -70,6 +82,51 @@ pub const Mtp = struct {
         d.want_streams = true; // chained drafts read them
         d.bank = @import("round_dev.zig").head_bank;
         self.dev = d;
+    }
+
+    /// The head's routed experts as 4-bit rows (group 64) in RAM: ~0.4 GB read 8 experts a
+    /// draft at a quarter of the BF16 bytes, instead of 1.6 GB of mapped BF16 pages.
+    pub fn quantizeExperts(self: *Mtp) !void {
+        const m = &self.decoder.layers[0].moe;
+        if (m.q_gate_up != null or m.gate_up.rows == 0) return;
+        const fmt: qmat.Format = .{ .bits = 4, .levels = 16, .group = 64 };
+        const gpa = self.state.allocator;
+        for ([_]Mat{ m.gate_up, m.down }, [_]*?qmat.QMat{ &m.q_gate_up, &m.q_down }) |w, q| {
+            const rb = fmt.rowBytes(w.cols);
+            const buf = try gpa.alloc(u8, w.rows * rb);
+            errdefer gpa.free(buf);
+            const Job = struct {
+                w: Mat,
+                buf: []u8,
+                rb: usize,
+                fmt: qmat.Format,
+                fn work(p: *anyopaque, t: usize) void {
+                    const j: *@This() = @ptrCast(@alignCast(p));
+                    var row: [qmat.max_cols]f32 = undefined;
+                    const per = (j.w.rows + 255) / 256;
+                    for (@min(j.w.rows, t * per)..@min(j.w.rows, (t + 1) * per)) |r| {
+                        j.w.row(r, row[0..j.w.cols]);
+                        _ = quantize.row(j.fmt, .{ .clips = &.{ 1.0, 0.9, 0.8 }, .refit_iters = 2 }, row[0..j.w.cols], j.buf[r * j.rb ..][0..j.rb]);
+                    }
+                }
+            };
+            var job: Job = .{ .w = w, .buf = buf, .rb = rb, .fmt = fmt };
+            if (self.state.pool) |pl| pl.run(256, &job, Job.work) else for (0..256) |t| Job.work(&job, t);
+            try self.owned.append(gpa, buf);
+            q.* = .{ .fmt = fmt, .rows = w.rows, .cols = w.cols, .data = buf };
+        }
+    }
+
+    /// Forget the head's VRAM copies (not the main model's lm_head and embedding it shares).
+    fn dropGpu(self: *Mtp, gpu: *engine.Gpu) void {
+        var list: std.ArrayList(Mat) = .empty;
+        defer list.deinit(self.state.allocator);
+        engine.offload.collect(self.state.allocator, &list, &self.decoder, false) catch return;
+        list.appendSlice(self.state.allocator, &.{ self.fc_embedding, self.fc_hidden }) catch return;
+        for (list.items) |m| {
+            if (m.data.ptr == self.decoder.lm_head.data.ptr or m.data.ptr == self.decoder.embed.data.ptr) continue;
+            gpu.drop(m);
+        }
     }
 
     pub fn reset(self: *Mtp) void {
@@ -195,11 +252,26 @@ pub const Mtp = struct {
     fn devAppend(self: *Mtp, d: *engine.devstep.Dev, state_hidden: []const f32, token: u32, want_logits: bool) !?[]const f32 {
         const c = &self.decoder.cfg;
         const st = &self.state;
+        const now = engine.Gpu.now;
+        const w0 = now();
+        const e0 = st.step_prof.moe;
+        const g0 = d.gpu.busy_ns;
+        const r0 = d.gpu.trips;
+        const p = &self.prof;
+        defer {
+            p.entries += 1;
+            p.drafts += @intFromBool(want_logits);
+            p.wall_ns += now() - w0;
+            p.expert_ns += st.step_prof.moe - e0;
+            p.gpu_ns += d.gpu.busy_ns - g0;
+            p.trips += d.gpu.trips - r0;
+        }
         self.decoder.embed.row(token, st.x);
         math.rmsNorm(st.x, self.embedding_norm, c.rms_norm_eps);
         @memcpy(st.hc_normed, state_hidden);
         math.rmsNorm(st.hc_normed, self.hidden_norm, c.rms_norm_eps);
         if (d.ad) |a| if (!a.stale and a.pos != st.pos) try a.sync(st); // after a truncation
+        p.host_ns += now() - w0;
         return d.stepFused(&self.decoder, st, token, want_logits, null, .{ .emb = st.x[0..c.hidden_size], .hid = st.hc_normed, .fc_e = self.fc_embedding, .fc_h = self.fc_hidden });
     }
 
@@ -380,4 +452,37 @@ test "tiny MTP loads BF16, matches scalar fusion, and replays after truncation" 
     try testing.expectError(error.InvalidHiddenSize, mtp.draftNext(main_state.x, inputs[1], 0));
     try testing.expectError(error.TokenOutOfRange, mtp.draftNext(main_state.streams, @intCast(model.cfg.vocab_size), 0));
     try testing.expectEqualSlices(f32, initial_logits, try mtp.draftLogits(main_state.streams, inputs[1], 0));
+}
+
+test "4-bit routed experts keep the head's logits close to the BF16 ones" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var base_ckpt = engine.Checkpoint.init(gpa);
+    defer base_ckpt.deinit();
+    try base_ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &base_ckpt, engine.testdata.config);
+    defer model.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(try tinyMtpFile(arena.allocator(), model.cfg));
+    var heads: [2]Mtp = undefined;
+    for (&heads) |*h| h.* = try Mtp.init(gpa, &model, &ckpt);
+    defer for (&heads) |*h| h.deinit();
+    try heads[1].quantizeExperts();
+    try testing.expect(heads[1].decoder.layers[0].moe.q_gate_up != null);
+    var st = try engine.State.init(gpa, &model);
+    defer st.deinit();
+    var err: f64 = 0;
+    var mag: f64 = 0;
+    for ([_]u32{ 231, 101, 88, 175, 303, 257, 283, 173 }, 0..) |t, pos| {
+        _ = try model.step(&st, t, false);
+        const want = try arena.allocator().dupe(f32, try heads[0].draftLogits(st.streams, t, pos));
+        const got = try heads[1].draftLogits(st.streams, t, pos);
+        for (want, got) |x, y| {
+            err += @abs(x - y);
+            mag += @abs(x);
+        }
+    }
+    try testing.expect(err < 0.1 * mag);
 }

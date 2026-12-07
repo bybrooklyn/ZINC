@@ -3,6 +3,7 @@ const config = @import("../config.zig");
 const pool = @import("../gpu/pool.zig");
 const preflight = @import("../preflight.zig");
 const setup = @import("setup.zig");
+const plan = @import("plan.zig");
 
 /// Probe common nvcc install locations (even when nvcc is not on $PATH).
 pub fn findNvcc(io: std.Io) ?[]const u8 {
@@ -119,7 +120,7 @@ pub fn formatConfig(buf: []u8, cfg: SavedConfig) ![]u8 {
     return w.buffered();
 }
 
-/// Read ~/.zinc/config.json if saved by `zinc wizard`.
+/// Read ~/.zinc/config.json if saved by `zn wizard`.
 pub fn loadDeviceConfig(io: std.Io, home: []const u8) SavedConfig {
     var path_buf: [512]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/{s}/config.json", .{ home, config.dataDirName(io, home) }) catch return .{};
@@ -163,7 +164,8 @@ pub fn parseChoice(raw: []const u8, n_gpus: usize) ?SavedConfig {
 
 /// Interactive (or --list non-interactive) device wizard for choosing single GPU,
 /// multi-GPU pool (e.g. GTX 1080 + 1070), or CPU-only mode.
-pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *std.Io.Writer) !void {
+/// `auto` (--yes): every default, downloads and the experts build included.
+pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bool, out: *std.Io.Writer) !void {
     const gpus = try pool.discoverAll(alloc);
     defer alloc.free(gpus);
     const ram_gib = preflight.probeTotalRamGib(io);
@@ -206,11 +208,12 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     try out.print("\nChoose target [a / 0..{d} / c] (Enter = auto): ", .{if (gpus.len > 0) gpus.len - 1 else 0});
     try out.flush();
 
-    const ask = setup.Ask.open();
+    var ask = setup.Ask.open();
+    ask.auto = auto;
     var in_buf: [64]u8 = undefined;
     const raw = ask.line(&in_buf);
     var cfg = parseChoice(raw, gpus.len) orelse {
-        try out.print("zinc: '{s}' is not a choice (a, c, or GPU numbers like 0 or 0,1 below {d}); nothing saved\n", .{ raw, gpus.len });
+        try out.print("zn: '{s}' is not a choice (a, c, or GPU numbers like 0 or 0,1 below {d}); nothing saved\n", .{ raw, gpus.len });
         try out.flush();
         return;
     };
@@ -226,18 +229,30 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     const data_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     defer alloc.free(data_dir);
     cfg.ctx = try setup.run(io, alloc, ask, home, data_dir, ram_gib, out);
+    try showPlan(io, alloc, cfg, gpus, data_dir, out);
     try saveDeviceConfig(io, home, cfg);
     if (cfg.n_ordinals == 0) {
-        try out.print("zinc: saved {t}{s} -> {s}/config.json\n", .{ cfg.mode, if (cfg.cpu_only) "" else " (all GPUs)", data_dir });
+        try out.print("zn: saved {t}{s} -> {s}/config.json\n", .{ cfg.mode, if (cfg.cpu_only) "" else " (all GPUs)", data_dir });
     } else {
-        try out.print("zinc: saved {t} {any} -> {s}/config.json\n", .{ cfg.mode, cfg.gpus(), data_dir });
+        try out.print("zn: saved {t} {any} -> {s}/config.json\n", .{ cfg.mode, cfg.gpus(), data_dir });
     }
-    try setup.nextSteps(out);
+    if (try setup.smokeTest(io, alloc, data_dir, out)) try setup.nextSteps(out);
+}
+
+/// Where the model's parts would go with these choices (serve's defaults: 3 sessions).
+fn showPlan(io: std.Io, alloc: std.mem.Allocator, cfg: SavedConfig, gpus: []const pool.GpuDevice, data_dir: []const u8, out: *std.Io.Writer) !void {
+    const i: usize = @intCast(@max(0, cfg.gpu_ordinal));
+    const vram: ?u64 = if (cfg.cpu_only or i >= gpus.len) null else gpus[i].vram_free;
+    const mtp_path = try std.fmt.allocPrint(alloc, "{s}/models/mtp.safetensors", .{data_dir});
+    const mtp = if (std.Io.Dir.cwd().statFile(io, mtp_path, .{})) |_| true else |_| false;
+    try out.writeAll("\n\x1b[36mPlan\x1b[0m \x1b[2m(VRAM and RAM free now; `zn plan` shows it again)\x1b[0m\n  ");
+    try plan.dry(io, alloc, .{ .ctx = cfg.ctx, .sessions = 3, .mtp = mtp }, vram, null, false, out);
 }
 
 test {
     // tests of CLI files root.zig does not export
     _ = setup;
+    _ = @import("setup_steps.zig");
     _ = @import("load.zig");
 }
 

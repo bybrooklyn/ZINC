@@ -2,6 +2,7 @@ const std = @import("std");
 const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
 const http = @import("../server/http.zig");
+const ui_embed = @import("../server/ui_embed.zig");
 const sampler = @import("../tok/sampler.zig");
 const config = @import("../config.zig");
 const wizard = @import("wizard.zig");
@@ -10,7 +11,7 @@ const load = @import("load.zig");
 const slots = @import("../server/slots.zig");
 
 /// Sampling defaults from the checkpoint's generation_config.json.
-fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SampleParams {
+pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SampleParams {
     var p: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 };
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, json orelse return p, .{}) catch return p;
     if (parsed.value != .object) return p;
@@ -29,7 +30,7 @@ fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SamplePar
     return p;
 }
 
-/// `zinc serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR]`
+/// `zn serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR]`
 /// The API key may come from ZINC_API_KEY instead (kept out of the process list).
 /// --sessions N: conversations kept at once (default 3), each with its own state, within
 /// half the RAM free after loading (at least one --ctx conversation; server/slots.zig).
@@ -73,39 +74,53 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         const v = args[i];
         if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else return usage;
     }
-    if (saved.mode == .multi_gpu and gpu_spec.mode != .off) try out.print("zinc: the config asks for several GPUs; serve runs on one (GPU {d})\n", .{gpu_spec.ordinal});
-    // default: where `zinc pull` puts the checkpoint
+    // the startup plan's knobs (placement.zig); ZINC_PLAN_DRY=1 only prints the plan
+    engine.placement.want.ctx = ctx;
+    engine.placement.want.sessions = n_sessions;
+    engine.placement.want.mtp = mtp_path != null;
+    engine.placement.ram_free = slots.knownRam(io);
+    if (std.c.getenv("ZINC_PLAN_DRY") != null) {
+        try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, out);
+        return 0;
+    }
+    if (saved.mode == .multi_gpu and gpu_spec.mode != .off) try out.print("zn: the config asks for several GPUs; serve runs on one (GPU {d})\n", .{gpu_spec.ordinal});
+    // default: where `zn pull` puts the checkpoint
     const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
 
+    // UI: --ui DIR, else the bundle compiled in, else ~/.zinc/ui (older installs), else the built-in page
+    const bundle: ?*const ui_embed.Bundle = if (ui_embed.embedded.entries.len > 0) &ui_embed.embedded else null;
     const default_ui = try std.fmt.allocPrint(arena, "{s}/.zinc/ui", .{home});
-    const ui_dir: ?std.Io.Dir = std.Io.Dir.cwd().openDir(io, ui_path orelse default_ui, .{}) catch |e| blk: {
+    const ui_dir: ?std.Io.Dir = if (ui_path == null and bundle != null) null else std.Io.Dir.cwd().openDir(io, ui_path orelse default_ui, .{}) catch |e| blk: {
         if (ui_path == null and e == error.FileNotFound) break :blk null;
-        try err.print("zinc serve: cannot open UI directory '{s}' ({s})\n", .{ ui_path orelse default_ui, @errorName(e) });
+        try err.print("zn serve: cannot open UI directory '{s}' ({s})\n", .{ ui_path orelse default_ui, @errorName(e) });
         try err.flush();
         return usage;
     };
     defer if (ui_dir) |d| d.close(io);
+    if (ui_dir != null) try out.print("zn serve: chat UI from {s}\n", .{ui_path orelse default_ui}) else if (bundle != null) try out.print("zn serve: chat UI built in ({d} files)\n", .{bundle.?.entries.len});
 
     var ckpt = load.open(io, gpa, model_dir) catch |e| {
-        try err.print("zinc serve: cannot open checkpoint in '{s}' ({s}) {s}\n", .{ model_dir, @errorName(e), engine.diag.last });
+        try err.print("zn serve: cannot open checkpoint in '{s}' ({s}) {s}\n", .{ model_dir, @errorName(e), engine.diag.last });
         try err.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer ckpt.deinit();
     const cfg_json = load.modelFile(io, arena, model_dir, &ckpt, &.{"config.json"}) orelse return @backingInt(config.ExitCode.pack_invalid);
     var model = engine.Model.init(gpa, &ckpt, cfg_json) catch |e| {
-        try err.print("zinc serve: cannot load model: {s} ({s})\n", .{ @errorName(e), engine.diag.last });
+        try err.print("zn serve: cannot load model: {s} ({s})\n", .{ @errorName(e), engine.diag.last });
         try err.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer model.deinit();
     const xbytes = (load.useExperts(io, arena, &ckpt, &model, experts, out) catch return @backingInt(config.ExitCode.pack_invalid)) orelse &.{};
+    // after the experts: the row cache's size goes by the RAM they leave
+    load.pleSetup(io, arena, &ckpt, &model, out) catch return @backingInt(config.ExitCode.usage);
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
     model.preload(gpu);
 
     const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
-        try err.print("zinc serve: no tokenizer.json in '{s}'\n", .{model_dir});
+        try err.print("zn serve: no tokenizer.json in '{s}'\n", .{model_dir});
         try err.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
@@ -115,13 +130,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer pool.destroy();
     var settings: slots.Settings = .{ .pool = pool, .max_context = ctx };
     // --spec N: draft up to N tokens a step by prompt lookup, verified in one batched pass
-    if (mtp_path == null) settings.lookup_depth = spec_n;
+    // (ZINC_SPEC_TREE=1 with --mtp: lookup as a second branch beside MTP's, when greedy)
+    if (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null) settings.lookup_depth = spec_n;
     // --mtp FILE: the MTP head drafts instead, --spec N tokens a round (default 2)
     var mtp: @import("gen.zig").Mtp = .{};
     defer mtp.deinit(gpa);
     if (mtp_path) |path| {
         settings.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n) catch |e| {
-            try err.print("zinc serve: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
+            try err.print("zn serve: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
             try err.flush();
             return @backingInt(config.ExitCode.pack_invalid);
         };
@@ -129,6 +145,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // long prompts' states go to ~/.zinc/cache, keyed to these weights and experts file
     var vh = std.hash.Wyhash.init(engine.xfile.fingerprint(&model));
     vh.update(xbytes[0..@min(xbytes.len, 4096)]);
+    // ZINC_PLE_CODEC, or an extract in a codec (the same rows)
+    for (model.layers) |*l| if (l.ple) |p| {
+        const ext = if (p.tables.len != 0 and !load.isPackage(&ckpt)) p.tables[0].codec else null;
+        if (p.recode orelse ext) |c| vh.update(@tagName(c));
+    };
     settings.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/{s}/cache", .{ home, config.dataDirName(io, home) }), .variant = vh.final() };
     settings.gpu = gpu;
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
@@ -145,18 +166,20 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var vis: ?engine.vision.Vision = null;
     if (std.json.parseFromSliceLeaky(std.json.Value, arena, cfg_json, .{}) catch null) |root| {
         if (engine.vision.VConfig.parse(root)) |vc| vis = engine.vision.Vision.init(arena, &ckpt, vc) catch blk: {
-            try out.print("zinc serve: no vision encoder ({s}); images will be refused\n", .{engine.diag.last});
+            try out.print("zn serve: no vision encoder ({s}); images will be refused\n", .{engine.diag.last});
             break :blk null;
         };
     }
-    // after the vision encoder: what is free now is what the conversations can have
-    const budget = slots.defaultBudget(&model, ctx, n_sessions, slots.availableRam(io));
+    // the plan's share, else after the vision encoder: what is free now
+    const planned = if (engine.placement.current) |p| (if (p.ram != null) p.session_bytes else null) else null;
+    const budget = planned orelse slots.defaultBudget(&model, ctx, n_sessions, slots.availableRam(io));
     var sessions = try slots.Slots.init(gpa, &model, settings, n_sessions, budget);
     defer sessions.deinit();
-    try out.print("zinc serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null) ", images on" else "" });
+    try out.print("zn serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null) ", images on" else "" });
     try http.serve(gpa, .{
         .io = io,
         .ui_dir = ui_dir,
+        .ui_bundle = bundle,
         .max_tokens = 8192, // agents often send no limit; their replies run long
         .port = port,
         .read_timeout_ms = read_timeout_s * 1000,

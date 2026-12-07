@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# zinc native installer: installs Zig locally, compiles zinc with -Dcpu=native,
-# runs hardware preflight, and guides model + coding-agent setup.
+# ZInC installer: installs the release binary for this CPU (checksum verified), or builds
+# zn from source with a local Zig; then `zn doctor` and `zn setup` (model, experts, MTP head).
+#   ZINC_FROM_SOURCE=1   always build from source
+#   ZINC_RELEASE_URL     where the binaries and SHA256SUMS are (default: latest GitHub release)
 
 if [[ ! -e "$HOME/.zinc" && -d "$HOME/.q4z" ]]; then
   ZINC_HOME="${ZINC_HOME:-$HOME/.q4z}"
@@ -10,6 +12,7 @@ else
   ZINC_HOME="${ZINC_HOME:-$HOME/.zinc}"
 fi
 ZINC_BIN_DIR="${ZINC_BIN_DIR:-$HOME/.local/bin}"
+ZINC_RELEASE_URL="${ZINC_RELEASE_URL:-https://github.com/bybrooklyn/ZInC/releases/latest/download}"
 ZIG_VER="0.17.1"
 MODEL_REPO="OBLITERATUS/Qwen4-35B-A3B-OBLITERATED"
 
@@ -19,74 +22,127 @@ step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 ARCH="$(uname -m)"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 if [ "$OS" != "linux" ]; then
-  echo "zinc: Linux installer only for now (Windows install.ps1 coming next)." >&2
+  echo "zn: Linux installer only for now (Windows install.ps1 coming next)." >&2
   exit 1
 fi
 
 case "$ARCH" in
   x86_64|amd64) ZIG_ARCH="x86_64" ;;
   aarch64|arm64) ZIG_ARCH="aarch64" ;;
-  *) echo "zinc: unsupported CPU arch '$ARCH'" >&2; exit 1 ;;
+  *) echo "zn: unsupported CPU arch '$ARCH'" >&2; exit 1 ;;
 esac
 
 mkdir -p "$ZINC_HOME/toolchain" "$ZINC_HOME/models" "$ZINC_BIN_DIR"
 
-step "1/4 Checking Zig $ZIG_VER toolchain (bundles Zig + C23 Clang + ASM + linker)"
-ZIG_BIN="$(command -v zig || true)"
-if [ -z "$ZIG_BIN" ]; then
-  ZIG_DIR="$ZINC_HOME/toolchain/zig-${ZIG_ARCH}-linux-${ZIG_VER}"
-  if [ ! -x "$ZIG_DIR/zig" ]; then
-    ZIG_TAR="$ZINC_HOME/toolchain/zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz"
-    ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz"
-    echo "Downloading Zig $ZIG_VER to $ZINC_HOME/toolchain ..."
-    curl -fsSL "$ZIG_URL" -o "$ZIG_TAR"
-    if command -v sha256sum >/dev/null 2>&1; then
-      EXPECTED_SHA="$(curl -fsSL https://ziglang.org/download/index.json | grep -A3 "zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz" | grep '"shasum"' | head -n1 | cut -d'"' -f4 || true)"
-      if [ -n "$EXPECTED_SHA" ]; then
-        echo "$EXPECTED_SHA  $ZIG_TAR" | sha256sum -c -
+# The release build this CPU can run: every feature its -Dcpu assumes (cpuinfo spelling).
+has_flags() {
+  local flags f
+  flags=" $(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null | cut -d: -f2) "
+  for f in "$@"; do [[ "$flags" == *" $f "* ]] || return 1; done
+}
+V3_FLAGS="avx avx2 bmi1 bmi2 f16c fma abm movbe xsave sse4_2 popcnt"
+V4_FLAGS="$V3_FLAGS avx512f avx512bw avx512cd avx512dq avx512vl avx512_vnni gfni"
+release_variant() {
+  [ "$ZIG_ARCH" = "x86_64" ] || return 1
+  # shellcheck disable=SC2086
+  if has_flags $V4_FLAGS; then echo avx512
+  elif has_flags $V3_FLAGS; then echo v3
+  else return 1; fi
+}
+
+# Download zn-x86_64-linux-$1 and verify it against SHA256SUMS. 1: no release to use
+# (fall back to source); a bad or missing checksum stops the install.
+install_release() {
+  local name="zn-x86_64-linux-$1" tmp
+  command -v sha256sum >/dev/null 2>&1 || { echo "no sha256sum: building from source"; return 1; }
+  tmp="$(mktemp -d)"
+  if ! curl -fsSL "$ZINC_RELEASE_URL/$name" -o "$tmp/$name" ||
+     ! curl -fsSL "$ZINC_RELEASE_URL/SHA256SUMS" -o "$tmp/SHA256SUMS"; then
+    rm -rf "$tmp"; echo "no release binary at $ZINC_RELEASE_URL: building from source"; return 1
+  fi
+  if ! grep -E "^[0-9a-f]{64}  $name\$" "$tmp/SHA256SUMS" > "$tmp/sum" ||
+     ! (cd "$tmp" && sha256sum -c --quiet sum); then
+    rm -rf "$tmp"
+    echo "zn: checksum of $name missing or wrong: not installing it" >&2
+    exit 1
+  fi
+  install -m 755 "$tmp/$name" "$ZINC_BIN_DIR/zn" || { rm -rf "$tmp"; return 1; }
+  rm -rf "$tmp"
+  echo "Installed: $ZINC_BIN_DIR/zn (release, $1)"
+}
+
+build_source() {
+  step "Checking Zig $ZIG_VER toolchain (bundles Zig + C23 Clang + ASM + linker)"
+  ZIG_BIN="$(command -v zig || true)"
+  if [ -z "$ZIG_BIN" ]; then
+    ZIG_DIR="$ZINC_HOME/toolchain/zig-${ZIG_ARCH}-linux-${ZIG_VER}"
+    if [ ! -x "$ZIG_DIR/zig" ]; then
+      ZIG_TAR="$ZINC_HOME/toolchain/zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz"
+      ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz"
+      echo "Downloading Zig $ZIG_VER to $ZINC_HOME/toolchain ..."
+      curl -fsSL "$ZIG_URL" -o "$ZIG_TAR"
+      if command -v sha256sum >/dev/null 2>&1; then
+        EXPECTED_SHA="$(curl -fsSL https://ziglang.org/download/index.json | grep -A3 "zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz" | grep '"shasum"' | head -n1 | cut -d'"' -f4 || true)"
+        if [ -n "$EXPECTED_SHA" ]; then
+          echo "$EXPECTED_SHA  $ZIG_TAR" | sha256sum -c -
+        fi
       fi
+      tar -xJf "$ZIG_TAR" -C "$ZINC_HOME/toolchain"
+      rm -f "$ZIG_TAR"
     fi
-    tar -xJf "$ZIG_TAR" -C "$ZINC_HOME/toolchain"
-    rm -f "$ZIG_TAR"
+    ZIG_BIN="$ZIG_DIR/zig"
   fi
-  ZIG_BIN="$ZIG_DIR/zig"
-fi
-echo "Using: $("$ZIG_BIN" version) ($ZIG_BIN)"
+  echo "Using: $("$ZIG_BIN" version) ($ZIG_BIN)"
 
-step "2/4 Building zinc with -Dcpu=native --release=fast"
-SRC_DIR="$(pwd)"
-if [ ! -f "$SRC_DIR/build.zig" ]; then
-  SRC_DIR="$ZINC_HOME/src"
-  if [ -d "$SRC_DIR/.git" ]; then
-    git -C "$SRC_DIR" pull --ff-only
-  else
-    git clone --depth 1 https://github.com/bybrooklyn/zinc.git "$SRC_DIR"
+  step "Building zn with -Dcpu=native --release=fast"
+  SRC_DIR="$(pwd)"
+  if [ ! -f "$SRC_DIR/build.zig" ]; then
+    SRC_DIR="$ZINC_HOME/src"
+    if [ -d "$SRC_DIR/.git" ]; then
+      git -C "$SRC_DIR" pull --ff-only
+    else
+      git clone --depth 1 https://github.com/bybrooklyn/ZInC.git "$SRC_DIR"
+    fi
   fi
+  (cd "$SRC_DIR" && "$ZIG_BIN" build -Dcpu=native --release=fast)
+  install -m 755 "$SRC_DIR/zig-out/bin/zn" "$ZINC_BIN_DIR/zn"
+  echo "Installed: $ZINC_BIN_DIR/zn (built for this CPU)"
+}
+
+step "1/3 Installing zn"
+# a source checkout builds itself; elsewhere the release binary comes first
+if [ -z "${ZINC_FROM_SOURCE:-}" ] && [ ! -f "$(pwd)/build.zig" ] && VARIANT="$(release_variant)"; then
+  install_release "$VARIANT" || build_source
+else
+  build_source
 fi
-(cd "$SRC_DIR" && "$ZIG_BIN" build -Dcpu=native --release=fast)
-install -m 755 "$SRC_DIR/zig-out/bin/zinc" "$ZINC_BIN_DIR/zinc"
-echo "Installed: $ZINC_BIN_DIR/zinc"
+# the command was `zinc` (and `q4z` before it): drop the old q4z, keep `zinc` as a link for this release
+rm -f "$ZINC_BIN_DIR/q4z"
+if [ -e "$ZINC_BIN_DIR/zinc" ] || [ -L "$ZINC_BIN_DIR/zinc" ]; then
+  ln -sfn zn "$ZINC_BIN_DIR/zinc"
+  echo "Linked: $ZINC_BIN_DIR/zinc -> zn (the old name; it goes away next release)"
+fi
 
-step "3/4 Running hardware preflight"
-"$ZINC_BIN_DIR/zinc" preflight --no-bench || true
+step "2/3 Checking this machine (zn doctor)"
+"$ZINC_BIN_DIR/zn" doctor || true
 
-step "4/4 Setup: model, experts, MTP head, devices, context, coding agents"
-# the wizard reads answers from the terminal, so it works under `curl ... | bash` too
+step "3/3 Setup: model, experts, MTP head, devices, context (zn setup)"
+# the setup reads answers from the terminal, so it works under `curl ... | bash` too
 if [ -r /dev/tty ] && [ -w /dev/tty ]; then
-  "$ZINC_BIN_DIR/zinc" wizard </dev/tty || true
+  "$ZINC_BIN_DIR/zn" setup </dev/tty || true
 else
   cat <<EOF
 
-No terminal to ask questions on; run the setup later with:  zinc wizard
-It downloads $MODEL_REPO (zinc pull), builds the experts file (zinc calib, zinc quant
---bitplane), fetches the MTP head (zinc pull --mtp) and picks devices and context.
-Then:  zinc serve   and   zinc claude | codex | opencode | pi
+No terminal to ask questions on; run the setup later with:  zn setup   (or zn setup --yes)
+It downloads $MODEL_REPO (~105 GB), builds the experts file with GPTQ
+(~15 min), fetches the MTP head, picks devices and context and runs a smoke test.
+Then:  zn chat   or   zn serve   (zn service install keeps it running)
 
 EOF
 fi
 
-if ! command -v zinc >/dev/null 2>&1; then
+if ! command -v zn >/dev/null 2>&1; then
   echo "Tip: add ~/.local/bin to your PATH:"
   echo '  export PATH="$HOME/.local/bin:$PATH"'
 fi
-bold "zinc install complete."
+bold "ZInC install complete."

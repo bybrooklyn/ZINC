@@ -127,6 +127,37 @@ pub const Pool = struct {
         }
     }
 
+    /// run(n, f), then f2 for i in [0, n) in the same dispatch: f2's task i starts once f's
+    /// tasks of group i / g (g of them) are done, so no barrier between the two.
+    pub fn runThen(self: *Pool, n: usize, g: usize, ctx: *anyopaque, f: *const fn (*anyopaque, usize) void, f2: *const fn (*anyopaque, usize) void) void {
+        const T = struct {
+            n: usize,
+            g: usize,
+            ctx: *anyopaque,
+            f: *const fn (*anyopaque, usize) void,
+            f2: *const fn (*anyopaque, usize) void,
+            left: [64]std.atomic.Value(u32), // f's unfinished tasks a group
+            fn work(p: *anyopaque, t: usize) void {
+                const j: *@This() = @ptrCast(@alignCast(p));
+                if (t < j.n) { // every f task is claimed before any f2 task: no deadlock
+                    j.f(j.ctx, t);
+                    _ = j.left[t / j.g].fetchSub(1, .release);
+                    return;
+                }
+                const i = t - j.n;
+                while (j.left[i / j.g].load(.acquire) != 0) std.atomic.spinLoopHint();
+                j.f2(j.ctx, i);
+            }
+        };
+        if (g == 0 or n % g != 0 or n / g > 64) {
+            self.run(n, ctx, f);
+            return self.run(n, ctx, f2);
+        }
+        var t: T = .{ .n = n, .g = g, .ctx = ctx, .f = f, .f2 = f2, .left = undefined };
+        for (t.left[0 .. n / g]) |*l| l.* = .init(@intCast(g));
+        self.run(2 * n, &t, T.work);
+    }
+
     pub fn matvec(self: *Pool, m: mat.Mat, x: []const f32, y: []f32) void {
         self.matvecOutput(m, x, null, y);
     }
@@ -180,6 +211,35 @@ test "Pool.matvec equals the serial kernel" {
         @memset(&b, 0);
         pool.matvec(m, &x, &b);
         try std.testing.expectEqualSlices(f32, &a, &b);
+    }
+}
+
+test "runThen: each second task sees its group's first tasks done" {
+    const gpa = std.testing.allocator;
+    const pool = try Pool.create(gpa, std.testing.io, 6);
+    defer pool.destroy();
+    const J = struct {
+        a: [48]std.atomic.Value(u32),
+        ok: std.atomic.Value(u32),
+        g: usize,
+        fn f(p: *anyopaque, i: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            if (i % 5 == 0) for (0..300) |_| std.atomic.spinLoopHint();
+            j.a[i].store(1, .release);
+        }
+        fn f2(p: *anyopaque, i: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            const g0 = i / j.g * j.g;
+            for (j.a[g0..][0..j.g]) |*x| if (x.load(.acquire) != 1) return;
+            _ = j.ok.fetchAdd(1, .monotonic);
+        }
+    };
+    for (0..2000) |round| {
+        const g: usize = 1 + round % 4;
+        const n = g * (1 + round % 12);
+        var j: J = .{ .a = @splat(.init(0)), .ok = .init(0), .g = g };
+        pool.runThen(n, g, &j, J.f, J.f2);
+        try std.testing.expectEqual(@as(u32, @intCast(n)), j.ok.load(.monotonic));
     }
 }
 

@@ -36,12 +36,15 @@ pub const spec = @import("spec.zig");
 pub const Session = @import("session.zig").Session;
 pub const Gpu = @import("gpu.zig").Gpu;
 pub const offload = @import("offload.zig");
+pub const gpu_prec = @import("gpu_prec.zig");
+pub const placement = @import("placement.zig");
 pub const qmat = @import("qmat.zig");
 pub const quantize = @import("quantize.zig");
 pub const xfile = @import("xfile.zig");
 pub const xwrite = @import("xwrite.zig");
 pub const kld = @import("kld.zig");
 pub const bpx = @import("bpx.zig");
+pub const rot = @import("rot.zig");
 pub const devstep = @import("devstep.zig");
 pub const calib = @import("calib.zig");
 pub const gptq_layer = @import("gptq_layer.zig");
@@ -301,6 +304,7 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
+        for (self.layers) |*l| if (l.ple) |*p| ple.release(p); // threads read the mappings
         self.arena.deinit();
         self.* = undefined;
     }
@@ -463,16 +467,25 @@ pub const Model = struct {
 test {
     _ = @import("golden_test.zig");
     _ = @import("gpu_test.zig");
+    _ = @import("attn_fit.zig");
+    _ = @import("attn_dev_test.zig");
+    _ = @import("q8g_test.zig");
     _ = @import("verify_test.zig");
     _ = @import("qmat_test.zig");
     _ = @import("xfile_test.zig");
     _ = @import("xcache_test.zig");
     _ = @import("determinism_test.zig");
+    _ = @import("prefetch_test.zig");
+    _ = @import("route_stats.zig");
     _ = @import("kld.zig");
     _ = @import("matmat.zig");
     _ = @import("bpx.zig");
+    _ = @import("rot.zig");
+    _ = @import("rot_test.zig");
+    _ = @import("xrot_test.zig");
     _ = @import("linalg.zig");
     _ = @import("gptq.zig");
+    _ = @import("refine.zig");
     _ = @import("walk.zig");
     _ = @import("gptq_layer_test.zig");
     _ = @import("spec.zig");
@@ -487,6 +500,7 @@ test {
     _ = image;
     _ = vision_input;
     _ = @import("state.zig");
+    _ = placement;
 }
 
 test "decodeBatchStreams gives each position's final streams, as step does" {

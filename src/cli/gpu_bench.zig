@@ -1,4 +1,4 @@
-//! `zinc bench gpu`: the int8 x int8 matvec on random matrices in the decode shapes, timed
+//! `zn bench gpu`: the int8 x int8 matvec on random matrices in the decode shapes, timed
 //! per call. Needs no model and little RAM, so kernel changes can be compared on their own.
 const std = @import("std");
 const engine = @import("../engine/model.zig");
@@ -12,11 +12,13 @@ const shapes = [_][2]usize{
 
 pub fn run(gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     const gpu = engine.Gpu.init(gpa, 0) catch {
-        try out.writeAll("zinc bench gpu: no CUDA GPU\n");
+        try out.writeAll("zn bench gpu: no CUDA GPU\n");
         return 1;
     };
     defer gpu.deinit();
     gpu.act8 = true;
+    // Q4Z_BENCH_FINE=4|5|6: int8 per 2^n with float activations (gpu_prec fine)
+    const fine: ?u8 = if (std.c.getenv("Q4Z_BENCH_FINE")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch null else null;
     var prng = std.Random.DefaultPrng.init(1);
     const rnd = prng.random();
     try out.writeAll("int8 weights x int8 activations, one token (us a call, GB/s of weights)\n");
@@ -32,7 +34,7 @@ pub fn run(gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
             const raw = try gpa.alloc(u16, rows * cols);
             for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
             m.* = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
-            try gpu.uploadQ8(m.*);
+            try gpu.uploadQ8G(m.*, fine orelse 6, fine != null);
         }
         const x = try gpa.alloc(f32, cols);
         defer gpa.free(x);

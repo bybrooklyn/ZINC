@@ -5,9 +5,9 @@ const gpu_opt = @import("gpu_opt.zig");
 const bpe = @import("../tok/bpe.zig");
 
 const usage =
-    \\usage: zinc calib --model DIR --out FILE [--text FILE]... [--tokens N] [--threads N] [--gpu auto|off|N]
+    \\usage: zn calib --model DIR --out FILE [--text FILE[:W]]... [--tokens N] [--threads N] [--gpu auto|off|N]
     \\  Runs the original weights over the text(s) and saves how strongly each expert input
-    \\  column fires, for `zinc quant --imatrix FILE`. Do not calibrate on the KL text.
+    \\  column fires, for `zn quant --imatrix FILE`. Do not calibrate on the KL text.
     \\
 ;
 
@@ -42,16 +42,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const tok_json = load.readFirst(io, arena, dir.?, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
 
-    var ids: std.ArrayList(u32) = .empty;
-    for (texts.items) |t| {
-        const text = std.Io.Dir.cwd().readFileAlloc(io, t, arena, .limited(64 << 20)) catch {
-            try out.print("zinc calib: cannot read '{s}'\n", .{t});
-            return fail(out);
-        };
-        try ids.appendSlice(arena, try tok.encode(arena, text));
-        if (ids.items.len >= tokens) break;
-    }
-    const n = @min(tokens, ids.items.len);
+    const ids = try @import("texts.zig").load(io, arena, &tok, texts.items, tokens, "calib", out) orelse return fail(out);
+    const n = ids.len;
 
     const c = &model.cfg;
     var cal = try engine.calib.Calib.init(gpa, c.numLayers(), c.num_experts, c.hidden_size, c.moe_inter);
@@ -76,7 +68,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     while (done < n) {
         const end = @min(n, done + window);
         st.reset(&model);
-        _ = try model.prefill(&st, ids.items[done..end], false, null);
+        _ = try model.prefill(&st, ids[done..end], false, null);
         done = end;
         try out.print("\r{d}/{d} tokens", .{ done, n });
         try out.flush();

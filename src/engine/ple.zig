@@ -10,6 +10,8 @@ const silu = math.silu;
 const dot = math.dot;
 const groupRms = math.groupRms;
 const rowq = @import("../quant/rowq.zig");
+pub const RowCache = @import("ple_cache.zig").RowCache;
+pub const Ahead = @import("ple_ahead.zig").Ahead;
 
 pub const Ple = struct {
     shards: []const Mat, // each [rows_per_shard, row_dim]; global row r lives in shard r / rows_per_shard
@@ -28,7 +30,58 @@ pub const Ple = struct {
     conv: []const f32, // [hc*H * K]
     kernel: usize,
     dilation: usize,
+    recode: ?rowq.Codec = null, // BF16 rows go through this codec as read (setRecode)
+    cache: ?*RowCache = null, // rows as stored, when attachCache made one for these tables
+    ahead: ?*Ahead = null, // decode's read-ahead threads (prefetch)
 };
+
+const max_recode_bytes = 4096;
+pub const max_row_bytes = 4096;
+
+/// What a cache's rows were read from: the first shard's or table's address.
+pub fn cacheSrc(p: *const Ple) usize {
+    if (p.tables.len != 0) return @intFromPtr(p.tables[0].data.ptr);
+    return if (p.shards.len != 0) @intFromPtr(p.shards[0].data.ptr) else 0;
+}
+
+fn storedBytes(p: *const Ple) usize {
+    if (p.tables.len != 0) return p.tables[0].codec.rowBytes(p.row_dim);
+    return p.shards[0].rowBytes();
+}
+
+/// A row cache of up to `budget` bytes and decode's read-ahead threads for p, after its
+/// tables are final (the cache is tied to them). Undo with release.
+pub fn attachCache(io: std.Io, c: *const Config, p: *Ple, budget: usize) !void {
+    release(p);
+    if (storedBytes(p) > max_row_bytes) return;
+    p.cache = try RowCache.create(budget, storedBytes(p), cacheSrc(p));
+    p.ahead = try Ahead.create(io, c, p);
+}
+
+pub fn release(p: *Ple) void {
+    if (p.ahead) |a| a.destroy();
+    if (p.cache) |cc| cc.destroy();
+    p.ahead = null;
+    p.cache = null;
+}
+
+/// p's cache if it holds p's tables' rows (a copy of a Ple given other tables keeps it).
+pub fn cacheOf(p: *const Ple) ?*RowCache {
+    const cc = p.cache orelse return null;
+    return if (cc.src == cacheSrc(p)) cc else null;
+}
+
+/// BF16 rows are encoded with `codec` and decoded again as read: the values a package with
+/// that codec's tables gives, without building one (ZINC_PLE_CODEC). Null turns it off.
+pub fn setRecode(p: *Ple, codec: ?rowq.Codec) error{ HasTables, RowTooWide }!void {
+    const cd = codec orelse {
+        p.recode = null;
+        return;
+    };
+    if (p.tables.len != 0) return error.HasTables;
+    if (cd.rowBytes(p.row_dim) > max_recode_bytes) return error.RowTooWide;
+    p.recode = cd;
+}
 
 pub const PleState = struct {
     hist: []u32, // [ngram_size - 1] previous tokens, most recent first
@@ -56,32 +109,81 @@ pub fn push(hist: []u32, token: u32) void {
     hist[0] = token;
 }
 
+/// The global table rows of `token` given its history (previous tokens, most recent first),
+/// one a head in order: each n-gram's hash, modulo each of its heads' sizes.
+pub const RowIds = struct {
+    c: *const Config,
+    p: *const Ple,
+    hist: []const u32,
+    mixed: u64,
+    eos_seen: bool = false,
+    col: usize = 0,
+
+    pub fn init(c: *const Config, p: *const Ple, hist: []const u32, token: u32) RowIds {
+        return .{ .c = c, .p = p, .hist = hist, .mixed = @as(u64, token) * p.mult[0] };
+    }
+
+    pub fn next(it: *RowIds) ?usize {
+        const hp = it.c.heads_per_ngram;
+        if (it.col == (it.c.ngram_size - 1) * hp) return null;
+        if (it.col % hp == 0) { // the next n-gram: mix in one more previous token
+            const ngram = it.col / hp + 2;
+            const prev = it.hist[ngram - 2];
+            const tok: u32 = if (it.eos_seen) it.c.eos_token_id else prev;
+            if (prev == it.c.eos_token_id) it.eos_seen = true;
+            it.mixed ^= @as(u64, tok) * it.p.mult[ngram - 1];
+        }
+        defer it.col += 1;
+        return it.mixed % it.p.sizes[it.col] + it.p.offs[it.col];
+    }
+};
+
 /// Rows for `token` given its history (previous tokens, most recent first).
 fn gatherWith(c: *const Config, st: *const State, p: *const Ple, hist: []const u32, token: u32, emb: []f32) void {
-    const eos = c.eos_token_id;
-    var mixed: u64 = @as(u64, token) * p.mult[0];
-    var eos_seen = false;
-    var col: usize = 0;
-    for (2..c.ngram_size + 1) |ngram| {
-        const prev = hist[ngram - 2];
-        const tok: u32 = if (eos_seen) eos else prev;
-        if (prev == eos) eos_seen = true;
-        mixed ^= @as(u64, tok) * p.mult[ngram - 1];
-        for (0..c.heads_per_ngram) |_| {
-            const r = mixed % p.sizes[col] + p.offs[col];
-            readRow(st, p, r, emb[col * p.row_dim ..][0..p.row_dim]);
-            if (st.trace) |tr| {
-                if (tr.ple_ids) |ids| ids[col] = r;
-            }
-            col += 1;
+    var it = RowIds.init(c, p, hist, token);
+    while (it.next()) |r| {
+        const col = it.col - 1;
+        readRow(st, p, r, emb[col * p.row_dim ..][0..p.row_dim]);
+        if (st.trace) |tr| {
+            if (tr.ple_ids) |ids| ids[col] = r;
         }
     }
 }
 
-/// Global row r of the n-gram table, decoded.
+/// Global row r's stored bytes (a table's encoded row, else the BF16 row).
+pub fn rowBytes(p: *const Ple, r: usize) []const u8 {
+    const s = r / p.rows_per_shard;
+    if (p.tables.len != 0) return p.tables[s].rowRaw(r % p.rows_per_shard);
+    return p.shards[s].rowsView(r % p.rows_per_shard, 1).data;
+}
+
+/// Global row r of the n-gram table, decoded; through the row cache if there is one (not
+/// with a weight probe, which must see every row).
 fn readRow(st: *const State, p: *const Ple, r: usize, out: []f32) void {
     const s = r / p.rows_per_shard;
-    if (p.tables.len != 0) p.tables[s].row(r % p.rows_per_shard, out) else st.weightRow(p.shards[s], r % p.rows_per_shard, out);
+    if (st.weight_probe == null) if (cacheOf(p)) |cc| {
+        var buf: [max_row_bytes]u8 align(16) = undefined;
+        const raw = buf[0..cc.row_bytes];
+        if (!cc.get(r, raw)) {
+            @memcpy(raw, rowBytes(p, r));
+            cc.put(r, raw);
+        }
+        if (p.tables.len != 0) return rowq.decodeRow(p.tables[0].codec, raw, out);
+        const one: Mat = .{ .enc = p.shards[s].enc, .rows = 1, .cols = p.row_dim, .data = raw };
+        one.row(0, out);
+        return recodeRow(p, out);
+    };
+    if (p.tables.len != 0) return p.tables[s].row(r % p.rows_per_shard, out);
+    st.weightRow(p.shards[s], r % p.rows_per_shard, out);
+    recodeRow(p, out);
+}
+
+fn recodeRow(p: *const Ple, out: []f32) void {
+    const cd = p.recode orelse return;
+    var buf: [max_recode_bytes]u8 = undefined;
+    const raw = buf[0..cd.rowBytes(out.len)];
+    rowq.encodeRow(cd, out, raw);
+    rowq.decodeRow(cd, raw, out);
 }
 
 /// The shards row-encoded with `codec`, for `Ple.tables`. Free with freeTables.
@@ -137,28 +239,26 @@ pub fn freeTables(gpa: std.mem.Allocator, ts: []const rowq.Table) void {
 }
 
 /// Start reading `token`'s rows (it has not joined the history yet). Called before the
-/// first layers run, so the disk reads overlap them instead of stalling the PLE layer.
+/// first layers run, so the disk reads overlap them instead of stalling the PLE layer:
+/// on p's read-ahead threads, else by madvise(WILLNEED).
 pub fn prefetch(c: *const Config, p: *const Ple, ps: *const PleState, token: u32) void {
-    const eos = c.eos_token_id;
-    var mixed: u64 = @as(u64, token) * p.mult[0];
-    var eos_seen = false;
-    var col: usize = 0;
-    for (2..c.ngram_size + 1) |ngram| {
-        const prev = ps.hist[ngram - 2];
-        const tok: u32 = if (eos_seen) eos else prev;
-        if (prev == eos) eos_seen = true;
-        mixed ^= @as(u64, tok) * p.mult[ngram - 1];
-        for (0..c.heads_per_ngram) |_| {
-            const r = mixed % p.sizes[col] + p.offs[col];
-            if (p.tables.len != 0) {
-                p.tables[r / p.rows_per_shard].willNeed(r % p.rows_per_shard);
-            } else p.shards[r / p.rows_per_shard].rowsView(r % p.rows_per_shard, 1).willNeed();
-            col += 1;
-        }
+    if (p.ahead) |a| if (a.p == p and cacheOf(p) != null) return a.post(ps.hist, token);
+    var it = RowIds.init(c, p, ps.hist, token);
+    while (it.next()) |r| {
+        if (p.tables.len != 0) {
+            p.tables[r / p.rows_per_shard].willNeed(r % p.rows_per_shard);
+        } else p.shards[r / p.rows_per_shard].rowsView(r % p.rows_per_shard, 1).willNeed();
     }
 }
 
-const max_hist = 16;
+pub const max_hist = 16;
+
+/// The history of tokens[t]: the tokens before it, most recent first, then `before`.
+pub fn histAt(before: []const u32, tokens: []const u32, t: usize, out: *[max_hist]u32) []const u32 {
+    const hist = out[0..before.len];
+    for (hist, 0..) |*v, i| v.* = if (i < t) tokens[t - 1 - i] else before[i - t];
+    return hist;
+}
 
 /// `gather` for a chunk of tokens (emb is [n][embed]). The rows come from a table far
 /// larger than RAM, so the tokens fault their rows in in parallel across the pool.
@@ -173,8 +273,7 @@ pub fn gatherChunk(c: *const Config, st: *const State, p: *const Ple, ps: *PleSt
         fn work(x: *anyopaque, t: usize) void {
             const j: *@This() = @ptrCast(@alignCast(x));
             var h: [max_hist]u32 = undefined;
-            const hist = h[0..j.before.len];
-            for (hist, 0..) |*v, i| v.* = if (i < t) j.tokens[t - 1 - i] else j.before[i - t];
+            const hist = histAt(j.before, j.tokens, t, &h);
             const E = j.c.ple_embed_dim;
             gatherWith(j.c, j.st, j.p, hist, j.tokens[t], j.emb[t * E ..][0..E]);
         }
@@ -223,4 +322,6 @@ pub fn core(c: *const Config, p: *const Ple, ps: *PleState, streams: []f32, key:
 
 test {
     _ = @import("ple_test.zig");
+    _ = @import("ple_cache.zig");
+    _ = @import("ple_cache_test.zig");
 }

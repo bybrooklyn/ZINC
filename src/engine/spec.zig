@@ -24,6 +24,9 @@ pub const Options = struct {
     /// of drafts accepted falls under this (0: never).
     min_accept: f32 = 0,
     pause: u32 = 16,
+    /// A second drafter (prompt lookup next to MTP): when greedy on the device trunk, its
+    /// draft is verified as a second branch of the same round (a two-branch tree).
+    alt: ?Drafter = null,
 };
 
 pub const RoundTiming = struct {
@@ -53,6 +56,9 @@ pub const Stats = struct {
     restore_bytes: u64 = 0,
     /// Spent in the drafter (proposing and taking each round's streams): time, GPU trips.
     head_ns: u64 = 0,
+    /// Rounds that verified two branches, and those the second drafter's branch won.
+    tree_rounds: u64 = 0,
+    alt_wins: u64 = 0,
     head_trips: u64 = 0,
 
     pub fn tokensPerRound(self: Stats) f64 {

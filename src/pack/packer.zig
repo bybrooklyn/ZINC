@@ -366,18 +366,19 @@ fn writeSyntheticShard(io: std.Io, alloc: std.mem.Allocator, path: []const u8, n
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = file_buf });
 }
 
-test "zinc pack: multi-shard streaming pack with BP2/BP3/Q4/FP16 + shard cleanup" {
+test "zn pack: multi-shard streaming pack with BP2/BP3/Q4/FP16 + shard cleanup" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    const s1 = "/tmp/zinc_test_shard_1.safetensors";
-    const s2 = "/tmp/zinc_test_shard_2.safetensors";
-    const out_qpk = "/tmp/zinc_test_out.qpk";
-    defer {
-        std.Io.Dir.cwd().deleteFile(io, s1) catch {};
-        std.Io.Dir.cwd().deleteFile(io, s2) catch {};
-        std.Io.Dir.cwd().deleteFile(io, out_qpk) catch {};
-    }
+    // a directory of its own: test runs at the same time must not share the files
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b1: [128]u8 = undefined;
+    var b2: [128]u8 = undefined;
+    var b3: [128]u8 = undefined;
+    const s1 = try std.fmt.bufPrint(&b1, ".zig-cache/tmp/{s}/shard_1.safetensors", .{tmp.sub_path});
+    const s2 = try std.fmt.bufPrint(&b2, ".zig-cache/tmp/{s}/shard_2.safetensors", .{tmp.sub_path});
+    const out_qpk = try std.fmt.bufPrint(&b3, ".zig-cache/tmp/{s}/out.qpk", .{tmp.sub_path});
 
     try writeSyntheticShard(io, alloc, s1, &.{
         "model.layers.0.self_attn.q_proj.weight",

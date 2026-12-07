@@ -1,8 +1,9 @@
-//! The guided part of `zinc wizard` (install.sh runs it): what is set up, what is missing, and
+//! The guided part of `zn wizard` (install.sh runs it): what is set up, what is missing, and
 //! the command for each missing piece, run on request. Answers come from /dev/tty, so it
 //! works under `curl ... | bash` too.
 const std = @import("std");
 const pull = @import("pull.zig");
+const steps = @import("setup_steps.zig");
 
 const bold = "\x1b[1m";
 const dim = "\x1b[2m";
@@ -14,14 +15,19 @@ const reset = "\x1b[0m";
 /// Prompt answers: the terminal even when stdin is a pipe.
 pub const Ask = struct {
     fd: c_int,
+    /// A terminal answers (else stdin: EOF means every default).
+    tty: bool = false,
+    /// --yes: every question takes its default, downloads included.
+    auto: bool = false,
 
     pub fn open() Ask {
         const fd = std.c.open("/dev/tty", .{ .ACCMODE = .RDONLY });
-        return .{ .fd = if (fd >= 0) fd else 0 };
+        return .{ .fd = if (fd >= 0) fd else 0, .tty = fd >= 0 };
     }
 
     /// One line (pasted or piped answers arrive together: read up to the newline only).
     pub fn line(self: Ask, buf: []u8) []const u8 {
+        if (self.auto) return "";
         var n: usize = 0;
         while (n < buf.len) {
             var ch: u8 = 0;
@@ -34,6 +40,10 @@ pub const Ask = struct {
 
     /// y/n with a default for Enter.
     pub fn yes(self: Ask, out: *std.Io.Writer, q: []const u8, default: bool) !bool {
+        if (self.auto) {
+            try out.print("{s} yes (--yes)\n", .{q});
+            return true;
+        }
         try out.print("{s} [{s}]: ", .{ q, if (default) "Y/n" else "y/N" });
         try out.flush();
         var buf: [16]u8 = undefined;
@@ -64,19 +74,6 @@ pub const Paths = struct {
 fn exists(io: std.Io, path: []const u8) bool {
     _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
     return true;
-}
-
-/// Shards listed in the checkpoint's index that are not on disk (null: no index at all).
-fn missingShards(io: std.Io, a: std.mem.Allocator, dir: []const u8) ?usize {
-    const idx_path = std.fmt.allocPrint(a, "{s}/model.safetensors.index.json", .{dir}) catch return null;
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, idx_path, a, .limited(64 << 20)) catch return null;
-    const shards = pull.parseShardIndex(a, raw) catch return null;
-    var missing: usize = 0;
-    for (shards) |s| {
-        const p = std.fmt.allocPrint(a, "{s}/{s}", .{ dir, s }) catch return null;
-        if (!exists(io, p)) missing += 1;
-    }
-    return missing;
 }
 
 fn freeDiskGib(path: []const u8) f64 {
@@ -117,19 +114,19 @@ fn runArgv(io: std.Io, argv: []const []const u8) !std.process.Child.Term {
     return child.wait(io);
 }
 
-/// Run this zinc binary with `args`; true on success, else says how it ended.
-fn runSelf(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) bool {
+/// Run this zn binary with `args`; true on success, else says how it ended.
+pub fn runSelf(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = std.c.readlink("/proc/self/exe", &buf, buf.len);
     const argv = a.alloc([]const u8, args.len + 1) catch return false;
-    argv[0] = if (n > 0) buf[0..@intCast(n)] else "zinc";
+    argv[0] = if (n > 0) buf[0..@intCast(n)] else "zn";
     @memcpy(argv[1..], args);
     const term = runArgv(io, argv) catch |e| {
-        out.print("zinc: cannot run zinc {s}: {s}\n", .{ args[0], @errorName(e) }) catch {};
+        out.print("zn: cannot run zn {s}: {s}\n", .{ args[0], @errorName(e) }) catch {};
         return false;
     };
     if (term.success()) return true;
-    out.print("zinc {s}: {f}\n", .{ args[0], term }) catch {};
+    out.print("zn {s}: {f}\n", .{ args[0], term }) catch {};
     return false;
 }
 
@@ -147,30 +144,37 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     const free = freeDiskGib(home);
 
     try out.print("\n{s}Model files{s} {s}(in {s}, {d:.0} GiB free on disk){s}\n", .{ cyan, reset, dim, data_dir, free, reset });
-    const missing = missingShards(io, a, p.model);
-    const have_model = missing != null and missing.? == 0 and exists(io, try std.fmt.allocPrint(a, "{s}/config.json", .{p.model}));
-    try out.print("  {s}checkpoint      {s}\n", .{ mark(have_model), if (have_model) "downloaded" else if (missing) |m| try std.fmt.allocPrint(a, "{d} shards missing", .{m}) else "not downloaded (~105 GB, BF16)" });
-    try out.print("  {s}calibration     {s}\n", .{ mark(exists(io, p.imatrix)), if (exists(io, p.imatrix)) "imatrix.cal" else "none (better experts with it)" });
-    try out.print("  {s}experts file    {s}\n", .{ mark(exists(io, p.experts)), if (exists(io, p.experts)) "experts.q4x (3/4-bit bitplane)" else "not built (13 GB; needed for speed)" });
+    const models = std.fs.path.dirname(p.model) orelse p.model;
+    try steps.noCompress(io, a, models, out);
+    try steps.noCompress(io, a, p.model, out); // an existing raw/ does not inherit +m
+    const bad = steps.badShards(io, a, p.model);
+    const have_model = bad != null and bad.? == 0 and exists(io, try std.fmt.allocPrint(a, "{s}/config.json", .{p.model}));
+    const have_experts = steps.expertsOk(io, a, p.model, p.experts);
+    try out.print("  {s}checkpoint      {s}\n", .{ mark(have_model), if (have_model) "downloaded" else if (bad) |m| try std.fmt.allocPrint(a, "{d} shards missing or incomplete", .{m}) else "not downloaded (~105 GB, BF16)" });
+    try out.print("  {s}experts file    {s}\n", .{ mark(have_experts), if (have_experts) "experts.q4x (3/4-bit bitplane)" else if (exists(io, p.experts)) "does not fit the checkpoint: rebuild" else "not built (13 GB; needed for speed)" });
     try out.print("  {s}MTP head        {s}\n", .{ mark(exists(io, p.mtp)), if (exists(io, p.mtp)) "mtp.safetensors" else "not downloaded (1.7 GB, for speculative decoding)" });
     try out.flush();
 
-    if (!have_model and try ask.yes(out, "Download the checkpoint now (resumable; ~105 GB)?", false)) {
-        if (!runSelf(io, a, &.{"pull"}, out)) try out.writeAll("zinc: the download stopped; run `zinc pull` to resume\n");
+    if (!have_model) {
+        if (free < 125) try out.print("  {s}only {d:.0} GiB free: the checkpoint and experts need ~120 GiB{s}\n", .{ yellow, free, reset });
+        // Enter on a terminal or --yes downloads; no terminal (EOF) does not
+        if (try ask.yes(out, "Download the checkpoint now (resumable; ~105 GB)?", ask.tty)) {
+            if (!runSelf(io, a, &.{ "pull", "--run", "--out", p.model }, out)) try out.writeAll("zn: the download stopped; run `zn setup` again to resume\n");
+        } else if (!ask.tty) try out.writeAll("  no terminal to ask on: `zn setup --yes` downloads without asking\n");
     }
-    const model_ok = missingShards(io, a, p.model) orelse 1 == 0;
-    if (model_ok and !exists(io, p.imatrix) and !exists(io, p.experts) and
-        try ask.yes(out, "Calibrate first (reads the model once; makes the experts file more accurate)?", true))
-    {
-        if (!runSelf(io, a, &.{ "calib", "--model", p.model, "--out", p.imatrix }, out)) try out.writeAll("zinc: calibration failed; the experts can be built without it\n");
+    const model_ok = (steps.badShards(io, a, p.model) orelse 1) == 0;
+    if (model_ok and !steps.expertsOk(io, a, p.model, p.experts)) {
+        const text = try std.fmt.allocPrint(a, "{s}/calib.txt", .{data_dir});
+        try steps.calibText(io, text);
+        const cores = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+        const q = try std.fmt.allocPrint(a, "Build the experts file with GPTQ (reads ~60 GB, writes 13 GB, about {d} min here)?", .{steps.gptqMinutes(@intCast(cores))});
+        if (try ask.yes(out, q, true)) {
+            const args = [_][]const u8{ "quant", "--gptq", "--bitplane", "--model", p.model, "--out", p.experts, "--text", text, "--tokens", steps.calib_tokens };
+            if (!runSelf(io, a, &args, out)) try out.writeAll("zn: building the experts file failed; `zn setup` retries it\n");
+        }
     }
-    if (model_ok and !exists(io, p.experts) and try ask.yes(out, "Build the experts file (reads ~60 GB, writes 13 GB)?", true)) {
-        const base = [_][]const u8{ "quant", "--bitplane", "--model", p.model, "--out", p.experts, "--imatrix", p.imatrix };
-        const args = if (exists(io, p.imatrix)) base[0..] else base[0..6];
-        if (!runSelf(io, a, args, out)) try out.writeAll("zinc: building the experts file failed\n");
-    }
-    if (!exists(io, p.mtp) and try ask.yes(out, "Download the MTP head (1.7 GB, only its tensors)?", true)) {
-        if (!runSelf(io, a, &.{ "pull", "--mtp" }, out)) try out.writeAll("zinc: the MTP download failed; run `zinc pull --mtp` to retry\n");
+    if (model_ok and !exists(io, p.mtp) and try ask.yes(out, "Download the MTP head (1.7 GB, only its tensors)?", true)) {
+        if (!runSelf(io, a, &.{ "pull", "--mtp" }, out)) try out.writeAll("zn: the MTP download failed; `zn setup` retries it\n");
     }
 
     // memory: the experts stay in RAM; locking them keeps a busy desktop from evicting them
@@ -197,10 +201,10 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     const pick = if (c.len == 1 and c[0] >= '1' and c[0] <= '4') c[0] - '1' else best;
 
     // coding agents
-    try out.print("\n{s}Coding agents{s} {s}(each runs against `zinc serve` on localhost:8080){s}\n", .{ cyan, reset, dim, reset });
+    try out.print("\n{s}Coding agents{s} {s}(each runs against `zn serve` on localhost:8080){s}\n", .{ cyan, reset, dim, reset });
     for ([_][2][]const u8{ .{ "claude", "Claude Code" }, .{ "codex", "Codex" }, .{ "opencode", "opencode" }, .{ "pi", "pi" }, .{ "hermes", "hermes" } }) |ag| {
         const found = onPath(a, ag[0]);
-        try out.print("  {s}{s: <12}{s}\n", .{ mark(found), ag[1], if (found) try std.fmt.allocPrint(a, "zinc {s}", .{ag[0]}) else "not installed" });
+        try out.print("  {s}{s: <12}{s}\n", .{ mark(found), ag[1], if (found) try std.fmt.allocPrint(a, "zn {s}", .{ag[0]}) else "not installed" });
     }
     try out.flush();
     return opts[pick];
@@ -213,7 +217,54 @@ test "runArgv passes arguments as-is and reports the exit status" {
     try std.testing.expectEqual(@as(u8, 3), t.exited);
 }
 
-pub fn nextSteps(out: *std.Io.Writer) !void {
-    try out.print("\n{s}Start{s}\n  zinc serve            {s}# the server (OpenAI, Anthropic and Responses APIs) on :8080{s}\n  zinc claude | codex | opencode | pi    {s}# a coding agent against it{s}\n  zinc gen --user \"hi\"  {s}# one reply in the terminal{s}\n", .{ bold, reset, dim, reset, dim, reset, dim, reset });
+/// A 10-token reply through the whole stack; skipped when it passed with this experts file.
+pub fn smokeTest(io: std.Io, a: std.mem.Allocator, data_dir: []const u8, out: *std.Io.Writer) !bool {
+    const p = try Paths.init(a, data_dir);
+    if ((steps.badShards(io, a, p.model) orelse 1) != 0) {
+        try out.writeAll("\nNot ready yet: the checkpoint is not complete. `zn setup` resumes where it stopped.\n");
+        try out.flush();
+        return false;
+    }
+    const stamp = try std.fmt.allocPrint(a, "{s}/smoke.ok", .{data_dir});
+    var want_buf: [96]u8 = undefined;
+    const want = steps.stampFor(io, &want_buf, p.experts);
+    var have_buf: [96]u8 = undefined;
+    if (std.Io.Dir.cwd().readFile(io, stamp, &have_buf)) |have| {
+        if (std.mem.eql(u8, have, want)) return true;
+    } else |_| {}
+    try out.print("\n{s}Smoke test{s} {s}(loads the model and writes 10 tokens){s}\n", .{ cyan, reset, dim, reset });
     try out.flush();
+    if (!runSelf(io, a, &.{ "gen", "--model", p.model, "--user", "Say hello in five words.", "--max-tokens", "10" }, out)) {
+        try out.writeAll("zn: the smoke test failed; `zn doctor` explains what is missing\n");
+        return false;
+    }
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = stamp, .data = want }) catch {};
+    return true;
+}
+
+pub fn nextSteps(out: *std.Io.Writer) !void {
+    try out.print("\n{s}Ready.{s} Run `zn chat` or `zn serve`.\n", .{ bold, reset });
+    try out.print("\n{s}Start{s}\n  zn serve            {s}# the server (OpenAI, Anthropic and Responses APIs) on :8080{s}\n  zn claude | codex | opencode | pi    {s}# a coding agent against it{s}\n  zn gen --user \"hi\"  {s}# one reply in the terminal{s}\n", .{ bold, reset, dim, reset, dim, reset, dim, reset });
+    try out.flush();
+}
+
+test "setup with no terminal and no model: no downloads, not ready" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const fd = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY });
+    defer _ = std.c.close(fd);
+    var log: std.Io.Writer.Allocating = .init(a);
+    const ctx = try run(io, a, .{ .fd = fd }, dir, dir, 32, &log.writer);
+    try std.testing.expectEqual(@as(usize, 262144), ctx); // the default for 32 GiB
+    try std.testing.expect(!try smokeTest(io, a, dir, &log.writer));
+    const t = log.written();
+    try std.testing.expect(std.mem.indexOf(u8, t, "no terminal to ask on") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "Not ready yet") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "MTP head (1.7 GB") == null);
 }

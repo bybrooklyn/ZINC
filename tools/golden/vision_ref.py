@@ -1,4 +1,4 @@
-"""Reference output of the vision tower for `zinc vision-check`.
+"""Reference output of the vision tower for `zn vision-check`.
 
     python tools/golden/vision_ref.py MODEL_DIR OUT_DIR [GH GW]
 

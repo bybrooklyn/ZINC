@@ -268,6 +268,13 @@ fn sizeMachine(pf: *Result) void {
     pf.sizing = s;
 }
 
+/// CPU, memory and GPU facts without benchmarks or renicing (zn doctor).
+pub fn probeBasic(io: std.Io, pf: *Result) void {
+    probeCpu(io, pf);
+    probeMemory(io, pf);
+    zinc_probe_cuda(&pf.cuda, false);
+}
+
 pub fn run(io: std.Io, w: *std.Io.Writer, bench: bool, json: bool) !ExitCode {
     var pf = Result{};
     const cfg = config.Config{};
@@ -360,7 +367,7 @@ fn printHuman(w: *std.Io.Writer, pf: *const Result) !void {
 
     try w.print("tier: {s}\n", .{pf.sizing.tier.label()});
     if (pf.refuse_ram or pf.refuse_swap) {
-        try w.print("zinc: refused — need >=20 GiB free RAM (28 for 1M, 24 for 512K) and <=256 MiB swap.\n", .{});
+        try w.print("zn: refused — need >=20 GiB free RAM (28 for 1M, 24 for 512K) and <=256 MiB swap.\n", .{});
         try w.print("     reclaim: close heavy apps, then `sudo swapoff /dev/zram0 && sudo swapon /dev/zram0`\n", .{});
     } else {
         try w.print("  ctx={d} ({d}-bit KV, {d:.2} GiB)  pack={d:.2} GiB  engram={d:.2} GiB  vram_cache={d:.2} GiB ({d} slots/layer)\n", .{

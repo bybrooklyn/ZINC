@@ -15,23 +15,27 @@ pub fn main(init: std.process.Init) !u8 {
     const stderr = &err_w.interface;
 
     if (args.len < 2) {
-        try stderr.print("usage: zinc <gen --model DIR --prompt TEXT | serve --model DIR [--port 8080] | quant | zir build / verify | kld | sensitivity | gate | calib | mtp-accept | claude | codex | pi [--persist] | hermes | opencode | status | preflight [--json] [--no-bench] | inspect <pack.qpk> | bench>\n", .{});
+        try stderr.print("usage: zn <gen --model DIR --prompt TEXT | chat [--prompt TEXT] | serve --model DIR [--port 8080] | quant | zir build / verify | kld | sensitivity | gate | calib | calib-gen | mtp-accept | claude | codex | pi [--persist] | hermes | opencode | status | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench>\n", .{});
         try stderr.flush();
         return @backingInt(zinc.config.ExitCode.usage);
     }
 
     const cmd = args[1];
     if (std.mem.eql(u8, cmd, "serve")) return zinc.serve_cmd.run(io, init.gpa, arena, args[2..], stdout, stderr);
+    if (std.mem.eql(u8, cmd, "chat")) return zinc.chat_cmd.run(io, init.gpa, args[2..], stdout, stderr);
 
-    if (std.mem.eql(u8, cmd, "wizard") or std.mem.eql(u8, cmd, "devices")) {
+    if (std.mem.eql(u8, cmd, "setup") or std.mem.eql(u8, cmd, "wizard") or std.mem.eql(u8, cmd, "devices")) {
         var list_only = std.mem.eql(u8, cmd, "devices");
+        var auto = false;
         for (args[2..]) |a| {
-            if (std.mem.eql(u8, a, "--list")) list_only = true;
+            if (std.mem.eql(u8, a, "--list")) list_only = true else if (std.mem.eql(u8, a, "--yes")) auto = true;
         }
-        try zinc.wizard.runWizard(io, arena, list_only, stdout);
+        try zinc.wizard.runWizard(io, arena, list_only, auto, stdout);
         return 0;
     }
 
+    if (std.mem.eql(u8, cmd, "service")) return zinc.service.run(io, arena, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "doctor")) return zinc.doctor.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "status")) {
         try zinc.launch.printStatus(8080, stdout);
         return 0;
@@ -59,11 +63,11 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (std.mem.eql(u8, cmd, "pull") and args.len > 2 and std.mem.eql(u8, args[2], "--mtp")) {
-        // the base model's MTP head only (zinc mtp-accept --mtp)
+        // the base model's MTP head only (zn mtp-accept --mtp)
         const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
         const dest = if (args.len > 3) args[3] else try std.fmt.allocPrint(arena, "{s}/{s}/models/mtp.safetensors", .{ home, zinc.config.dataDirName(io, home) });
         zinc.pull_mtp.pull(io, arena, dest, stdout) catch |e| {
-            try stderr.print("zinc pull --mtp: {s}\n", .{@errorName(e)});
+            try stderr.print("zn pull --mtp: {s}\n", .{@errorName(e)});
             try stderr.flush();
             return 1;
         };
@@ -89,7 +93,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
         if (run_now) {
             zinc.pull.executePull(io, arena, repo, out_dir, stdout) catch |err| {
-                try stderr.print("zinc pull: {s}\n", .{@errorName(err)});
+                try stderr.print("zn pull: {s}\n", .{@errorName(err)});
                 try stderr.flush();
                 return @backingInt(zinc.config.ExitCode.usage);
             };
@@ -99,7 +103,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (std.mem.eql(u8, cmd, "pack")) {
         if (args.len < 4) {
-            try stderr.print("usage: zinc pack <out.qpk> <shard1.safetensors> [shard2...]   (experimental: the engine cannot load .qpk yet)\n", .{});
+            try stderr.print("usage: zn pack <out.qpk> <shard1.safetensors> [shard2...]   (experimental: the engine cannot load .qpk yet)\n", .{});
             try stderr.flush();
             return @backingInt(zinc.config.ExitCode.usage);
         }
@@ -113,13 +117,14 @@ pub fn main(init: std.process.Init) !u8 {
         const ram_gib = zinc.preflight.probeTotalRamGib(io);
         const profile = zinc.packer.planBudget(ram_gib);
         const st = try zinc.packer.packShards(io, arena, shards.items, out_qpk, profile, delete_shards);
-        try stdout.print("zinc pack ({s}, {d:.1} GiB RAM): {d} shards -> {d} tensors (BP2:{d} BP3:{d} Q4:{d} PLE:{d} FP16:{d}), {d} bytes -> {s}\n", .{
+        try stdout.print("zn pack ({s}, {d:.1} GiB RAM): {d} shards -> {d} tensors (BP2:{d} BP3:{d} Q4:{d} PLE:{d} FP16:{d}), {d} bytes -> {s}\n", .{
             profile.label, ram_gib, st.shards_processed, st.tensors_packed, st.bp2_tensors, st.bp3_tensors, st.q4_tensors, st.ple_tensors, st.fp16_tensors, st.output_bytes, out_qpk,
         });
         try stdout.flush();
         return 0;
     }
 
+    if (std.mem.eql(u8, cmd, "plan")) return zinc.plan_cmd.run(io, init.gpa, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "gen")) return zinc.gen.run(io, init.gpa, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "quant")) return zinc.quant_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "zir")) return zinc.zir_cmd.run(io, init.gpa, args[2..], stdout);
@@ -127,13 +132,15 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "sensitivity")) return zinc.sensitivity_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "gate")) return zinc.gate_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "calib")) return zinc.calib_cmd.run(io, init.gpa, arena, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "calib-gen")) return zinc.calib_gen.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "tokenize")) return zinc.tokenize_cmd.run(io, arena, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "ple-extract")) return zinc.ple_extract_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "mtp-accept")) return zinc.mtp_accept_cmd.run(io, init.gpa, arena, args[2..], stdout, stderr);
 
     if (std.mem.eql(u8, cmd, "inspect")) {
         if (args.len < 3) return @backingInt(zinc.config.ExitCode.usage);
         zinc.qpk.inspect(io, arena, stdout, args[2]) catch |err| {
-            try stderr.print("zinc: invalid pack '{s}' ({s})\n", .{ args[2], @errorName(err) });
+            try stderr.print("zn: invalid pack '{s}' ({s})\n", .{ args[2], @errorName(err) });
             try stderr.flush();
             return @backingInt(zinc.config.ExitCode.pack_invalid);
         };
@@ -144,6 +151,8 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "bench")) {
         if (args.len > 2 and std.mem.eql(u8, args[2], "gpu")) return zinc.gpu_bench.run(arena, stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "experts")) return zinc.expert_bench.run(io, arena, stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "prefetch")) return zinc.prefetch_bench.main(io, arena, args[3..], stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "mtp")) return zinc.mtp_bench.run(io, init.gpa, stdout);
         try zinc.bp2.runBench(arena, stdout);
         try zinc.bp3.runBench(arena, stdout);
         try zinc.q4.runBench(arena, stdout);
@@ -151,7 +160,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
-    try stderr.print("zinc: unknown command '{s}'\n", .{cmd});
+    try stderr.print("zn: unknown command '{s}'\n", .{cmd});
     try stderr.flush();
     return @backingInt(zinc.config.ExitCode.usage);
 }

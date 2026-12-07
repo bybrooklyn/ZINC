@@ -67,7 +67,7 @@ fn curl(alloc: std.mem.Allocator, repo: []const u8, file: []const u8, dest: []co
 }
 
 /// A shard is complete when its header parses and every tensor it lists fits in the file.
-fn shardComplete(io: std.Io, alloc: std.mem.Allocator, path: []const u8) bool {
+pub fn shardComplete(io: std.Io, alloc: std.mem.Allocator, path: []const u8) bool {
     var idx = safetensors.openIndex(io, alloc, path) catch return false;
     idx.deinit();
     return true;
@@ -78,7 +78,7 @@ pub fn executePull(io: std.Io, alloc: std.mem.Allocator, repo: []const u8, dir: 
     if (!isSafeRepo(repo) or std.mem.indexOfScalar(u8, dir, '\'') != null) return error.UnsafeArgument;
     try std.Io.Dir.cwd().createDirPath(io, dir);
 
-    try out.print("zinc pull: {s} -> {s}\n", .{ repo, dir });
+    try out.print("zn pull: {s} -> {s}\n", .{ repo, dir });
     try out.flush();
     for ([_][]const u8{ "config.json", "generation_config.json", "model.safetensors.index.json" }) |f| {
         const dest = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, f });
@@ -113,16 +113,16 @@ pub fn executePull(io: std.Io, alloc: std.mem.Allocator, repo: []const u8, dir: 
         _ = try curl(alloc, repo, sh, local, "-C - --progress-bar");
         if (!shardComplete(io, alloc, local)) return error.DownloadFailed;
     }
-    try out.print("zinc pull: done. Next: zinc serve --model {s}\n", .{dir});
+    try out.print("zn pull: done. Next: zn serve --model {s}\n", .{dir});
     try out.flush();
 }
 
 pub fn printPullPlan(repo: []const u8, dir: []const u8, out: *std.Io.Writer) !void {
     try out.print(
-        \\zinc pull: would download https://huggingface.co/{s}
+        \\zn pull: would download https://huggingface.co/{s}
         \\  into {s}  (about 112 GB for the default model; resumable, nothing is deleted)
         \\
-        \\Run it with:  zinc pull --run
+        \\Run it with:  zn pull --run
         \\
     , .{ repo, dir });
     try out.flush();

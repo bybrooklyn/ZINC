@@ -179,7 +179,7 @@ fn join(a: std.mem.Allocator, root: []const u8, sub: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}/{s}", .{ root, sub });
 }
 
-test "zinc gate on disk: exit 0 with the sets it has, 2 when the default four are wanted" {
+test "zn gate on disk: exit 0 with the sets it has, 2 when the default four are wanted" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
