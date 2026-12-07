@@ -15,10 +15,32 @@ var gemm_off = false;
 /// Weights copied to VRAM, and one-token matvecs over them.
 const prof = @import("gpu_prof.zig");
 
-fn named(mod: hal.Module, n: [*:0]const u8) !hal.Func {
-    const f = try hal.Backend.getFunc(mod, n);
-    prof.name(f, n);
-    return f;
+/// Byte sizes of a PTX entry's parameters (what the driver copies for a launch).
+const Params = struct { n: u8 = 0, size: [Gpu.max_params]u8 = @splat(0) };
+
+/// The parameters of entry `name` in `src`; null if missing or not all 4/8-byte scalars.
+fn ptxParams(src: []const u8, name: []const u8) ?Params {
+    var at: usize = 0;
+    const start = while (std.mem.indexOfPos(u8, src, at, ".entry ")) |i| {
+        at = i + 7;
+        const rest = src[at..];
+        if (std.mem.startsWith(u8, rest, name) and rest.len > name.len and rest[name.len] == '(') break at + name.len + 1;
+    } else return null;
+    const end = std.mem.indexOfScalarPos(u8, src, start, ')') orelse return null;
+    var ps: Params = .{};
+    var lines = std.mem.tokenizeScalar(u8, src[start..end], '\n');
+    while (lines.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t,\r");
+        if (t.len == 0) continue;
+        if (!std.mem.startsWith(u8, t, ".param .") or t.len < 11 or ps.n == Gpu.max_params) return null;
+        ps.size[ps.n] = switch (t[9]) { // .param .u32 / .f32 / .u64 ...
+            '6' => 8,
+            '3' => 4,
+            else => return null,
+        };
+        ps.n += 1;
+    }
+    return ps;
 }
 
 pub const Gpu = struct {
@@ -61,6 +83,7 @@ pub const Gpu = struct {
     xslots: [8]XSlot = undefined,
     n_xslots: usize = 0,
     k8: ?[3]hal.Func = null, // k_quant_x, mv_warp_q8q8, mv_block_q8q8 (looked up once)
+    params: std.AutoHashMapUnmanaged(hal.Func, Params) = .empty, // sizes for graph records
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
@@ -87,12 +110,13 @@ pub const Gpu = struct {
         const self = try gpa.create(Gpu);
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .mod = mod, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .stream = B.createStream() orelse return error.NoGpu };
+        errdefer self.params.deinit(gpa);
         inline for (comptime std.meta.tags(Mat.Enc), 0..) |enc, i| {
-            self.warp[i] = try named(mod, "mv_warp_" ++ @tagName(enc));
-            self.block[i] = try named(mod, "mv_block_" ++ @tagName(enc));
-            self.batch[i] = try named(mod, "mm_" ++ @tagName(enc));
+            self.warp[i] = try self.func("mv_warp_" ++ @tagName(enc));
+            self.block[i] = try self.func("mv_block_" ++ @tagName(enc));
+            self.batch[i] = try self.func("mm_" ++ @tagName(enc));
         }
-        self.q8 = .{ try named(mod, "mv_warp_q8"), try named(mod, "mv_block_q8"), try named(mod, "mm_q8") };
+        self.q8 = .{ try self.func("mv_warp_q8"), try self.func("mv_block_q8"), try self.func("mm_q8") };
         return self;
     }
 
@@ -110,6 +134,7 @@ pub const Gpu = struct {
         for (self.segs.items) |sg| B.graphDestroy(sg.exec);
         self.segs.deinit(self.gpa);
         self.pend.deinit(self.gpa);
+        self.params.deinit(self.gpa);
         for (self.regions.items) |r| if (r.owned) B.free(r.dev);
         self.regions.deinit(self.gpa);
         self.freeScratch();
@@ -347,7 +372,14 @@ pub const Gpu = struct {
     // ---- device-resident work (devstep.zig): inputs and outputs stay in VRAM ----
 
     pub fn func(self: *Gpu, name: [*:0]const u8) !hal.Func {
-        return named(self.mod, name);
+        const f = try B.getFunc(self.mod, name);
+        prof.name(f, name);
+        const g = try self.params.getOrPut(self.gpa, f);
+        if (!g.found_existing) g.value_ptr.* = ptxParams(ptx, std.mem.span(name)) orelse {
+            self.params.removeByPtr(g.key_ptr);
+            return error.PtxParams;
+        };
+        return f;
     }
 
     /// n floats of VRAM, zeroed.
@@ -433,6 +465,7 @@ pub const Gpu = struct {
             return B.launch(f, grid, block, smem, self.stream, params);
         }
         if (!self.graphs_on) return B.launch(f, grid, block, smem, self.stream, params);
+        const ps = self.params.get(f) orelse return error.PtxParams;
         if (self.mode == .direct) { // first launch of a segment
             self.sig = 0xcbf29ce484222325;
             const have = self.seg < self.segs.items.len and self.segs.items[self.seg].exec != null;
@@ -442,22 +475,30 @@ pub const Gpu = struct {
                 self.mode = .capturing;
             } else return B.launch(f, grid, block, smem, self.stream, params);
         }
-        // signature: kernel, shape and the low 4 bytes of every parameter
+        // signature: kernel, shape and every parameter in full
         var h = std.hash.Wyhash.init(self.sig);
         h.update(std.mem.asBytes(&f));
         h.update(std.mem.sliceAsBytes(&grid));
         h.update(std.mem.sliceAsBytes(&block));
         h.update(std.mem.asBytes(&smem));
         var pl: Pending = .{ .f = f, .grid = grid, .block = block, .smem = smem, .n = params.len, .vals = undefined };
-        std.debug.assert(params.len <= max_params);
-        for (params, 0..) |p, i| {
-            const bytes: [*]const u8 = @ptrCast(p.?);
-            pl.vals[i] = std.mem.readInt(u64, bytes[0..8], .little); // u32/f32 use the low half
-            h.update(bytes[0..4]);
-        }
+        record(&pl, &h, ps, params);
         self.sig = h.final();
         if (self.mode == .capturing) return B.launch(f, grid, block, smem, self.stream, params);
         try self.pend.append(self.gpa, pl);
+    }
+
+    /// Copy each parameter at its PTX size (zero-extended) and hash its size and bytes.
+    fn record(pl: *Pending, h: *std.hash.Wyhash, ps: Params, params: []?*anyopaque) void {
+        std.debug.assert(params.len == ps.n);
+        for (params, 0..) |p, i| {
+            const sz = ps.size[i];
+            const bytes: [*]const u8 = @ptrCast(p.?);
+            pl.vals[i] = 0;
+            @memcpy(std.mem.asBytes(&pl.vals[i])[0..sz], bytes[0..sz]);
+            h.update(&.{sz});
+            h.update(bytes[0..sz]);
+        }
     }
 
     /// Y[t] = m X[t] for n tokens, X [n][cols] and Y [n][rows] in VRAM; no copy, no wait.
@@ -632,4 +673,34 @@ pub fn quantRowQ8(w: []const f32, out: []u8) void {
         }
         std.mem.writeInt(u16, out[cols + 2 * g ..][0..2], @bitCast(sc), .little);
     }
+}
+
+test "kernel parameter sizes come from the PTX" {
+    const ps = ptxParams(ptx, "mv_warp_bf16").?;
+    try std.testing.expectEqualSlices(u8, &.{ 8, 8, 8, 4, 4 }, ps.size[0..ps.n]);
+    try std.testing.expect(ptxParams(ptx, "mv_warp_bf") == null);
+    try std.testing.expect(ptxParams(".entry k(\n.param .b8 a[16]\n)", "k") == null);
+}
+
+test "graph records read a u32 as 4 bytes and hash pointers in full" {
+    var ps: Params = .{ .n = 2 };
+    ps.size[0] = 8;
+    ps.size[1] = 4;
+    const sig = struct {
+        fn f(p: Params, ptr: u64, n: *[2]u32) [2]u64 {
+            var pl: Gpu.Pending = undefined;
+            var h = std.hash.Wyhash.init(0);
+            var pp = ptr;
+            var params = [_]?*anyopaque{ &pp, &n[0] };
+            Gpu.record(&pl, &h, p, &params);
+            return .{ h.final(), pl.vals[1] };
+        }
+    }.f;
+    var n = [2]u32{ 7, 0xdeadbeef }; // the word after the u32 must not be read
+    const a = sig(ps, 0x1_0000_1000, &n);
+    try std.testing.expectEqual(@as(u64, 7), a[1]);
+    // same low 32 bits, another pointer: another graph
+    try std.testing.expect(a[0] != sig(ps, 0x2_0000_1000, &n)[0]);
+    n[1] = 0;
+    try std.testing.expectEqual(a[0], sig(ps, 0x1_0000_1000, &n)[0]);
 }
