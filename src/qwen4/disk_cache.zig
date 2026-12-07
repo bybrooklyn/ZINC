@@ -104,12 +104,18 @@ fn prune(io: std.Io, a: std.mem.Allocator, dir: []const u8) !void {
     for (files.items[keep..]) |f| d.deleteFile(io, f.name) catch {};
 }
 
+/// Reads straight into the state's buffers: from the file, or from `b` in tests.
 const In = struct {
-    b: []const u8,
-    at: usize = 0,
+    f: ?std.Io.File = null,
+    io: std.Io = undefined,
+    b: []const u8 = &.{},
+    size: u64,
+    at: u64 = 0,
     fn get(i: *In, dst: []u8) !void {
-        if (i.at + dst.len > i.b.len) return error.BadState;
-        @memcpy(dst, i.b[i.at..][0..dst.len]);
+        if (dst.len > i.size - i.at) return error.BadState;
+        if (i.f) |f| {
+            if (try f.readPositionalAll(i.io, dst, i.at) != dst.len) return error.BadState;
+        } else @memcpy(dst, i.b[@intCast(i.at)..][0..dst.len]);
         i.at += dst.len;
     }
     fn int(i: *In) !u64 {
@@ -125,13 +131,15 @@ pub fn load(io: std.Io, a: std.mem.Allocator, dir: []const u8, st: *State, promp
     if (st.kv_f32 or prompt.len <= key_tokens) return null;
     const p = try path(a, dir, prompt, variant);
     defer a.free(p);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(16 << 30)) catch return null;
-    defer a.free(bytes);
-    return fill(a, st, bytes, prompt, variant) catch null;
+    // no size ceiling: every length is checked against the model before it is read
+    const f = std.Io.Dir.cwd().openFile(io, p, .{}) catch return null;
+    defer f.close(io);
+    const size = (f.stat(io) catch return null).size;
+    var in: In = .{ .f = f, .io = io, .size = size };
+    return fill(a, st, &in, prompt, variant) catch null;
 }
 
-fn fill(a: std.mem.Allocator, st: *State, bytes: []const u8, prompt: []const u32, variant: u64) !?usize {
-    var in: In = .{ .b = bytes };
+fn fill(a: std.mem.Allocator, st: *State, in: *In, prompt: []const u32, variant: u64) !?usize {
     var h: Header = undefined;
     try in.get(std.mem.asBytes(&h));
     if (!std.mem.eql(u8, &h.magic, "Q4ZS") or h.version != 1 or h.variant != variant or h.layers != st.layers.len) return error.BadState;
@@ -180,7 +188,7 @@ fn fill(a: std.mem.Allocator, st: *State, bytes: []const u8, prompt: []const u32
             pl.next = @intCast(next);
         }
     }
-    if (in.at != bytes.len) return error.BadState;
+    if (in.at != in.size) return error.BadState;
     st.pos = n;
     return n;
 }
@@ -239,7 +247,55 @@ fn testBytes(a: std.mem.Allocator, st: *const State, tokens: []const u32, f: For
 }
 
 fn testFill(a: std.mem.Allocator, st: *State, bytes: []const u8, prompt: []const u32) !?usize {
-    return fill(a, st, bytes, prompt, 1);
+    var in: In = .{ .b = bytes, .size = bytes.len };
+    return fill(a, st, &in, prompt, 1);
+}
+
+/// Give `st` the shapes of a state that has consumed `n` tokens.
+fn testShape(st: *State, c: anytype, n: usize) !void {
+    st.pos = n;
+    for (st.layers) |*ls| if (ls.attn) |*as| {
+        try as.k.resize(st.allocator, n * c.num_kv_heads * c.head_dim);
+        try as.v.resize(st.allocator, n * c.num_kv_heads * c.head_dim);
+        try as.groups.resize(st.allocator, n / c.idx_group * c.idx_head_dim);
+        @memset(as.k.items, 1);
+        @memset(as.v.items, 2);
+        @memset(as.groups.items, 3);
+        as.tail_n = n % c.idx_group;
+    };
+}
+
+test "disk cache: save then load through the file" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const model_zig = @import("model.zig");
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(model_zig.testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, model_zig.testdata.config);
+    defer model.deinit();
+    var st = try State.init(gpa, &model);
+    defer st.deinit();
+    const n = key_tokens + 30;
+    try testShape(&st, &model.cfg, n);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir);
+    var prompt: [n + 1]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(i % 300);
+    try save(io, gpa, dir, &st, prompt[0..n], 7);
+
+    var dst = try State.init(gpa, &model);
+    defer dst.deinit();
+    try std.testing.expectEqual(@as(?usize, n), try load(io, gpa, dir, &dst, &prompt, 7));
+    try std.testing.expectEqual(@as(usize, n), dst.pos);
+    for (st.layers, dst.layers) |x, y| if (x.attn) |xa| {
+        try std.testing.expectEqualSlices(u16, xa.k.items, y.attn.?.k.items);
+        try std.testing.expectEqualSlices(f32, xa.groups.items, y.attn.?.groups.items);
+    };
+    dst.reset(&model);
+    try std.testing.expectEqual(@as(?usize, null), try load(io, gpa, dir, &dst, &prompt, 8)); // other weights
 }
 
 test "disk cache: lengths and positions from the file are checked against the model" {
@@ -256,16 +312,7 @@ test "disk cache: lengths and positions from the file are checked against the mo
 
     // a state that has consumed n tokens, by its shapes
     const n = 10;
-    st.pos = n;
-    for (st.layers) |*ls| if (ls.attn) |*as| {
-        try as.k.resize(gpa, n * c.num_kv_heads * c.head_dim);
-        try as.v.resize(gpa, n * c.num_kv_heads * c.head_dim);
-        try as.groups.resize(gpa, n / c.idx_group * c.idx_head_dim);
-        @memset(as.k.items, 0);
-        @memset(as.v.items, 0);
-        @memset(as.groups.items, 0);
-        as.tail_n = n % c.idx_group;
-    };
+    try testShape(&st, c, n);
     const prompt: [n + 1]u32 = @splat(3);
     var dst = try State.init(gpa, &model);
     defer dst.deinit();
