@@ -246,7 +246,8 @@ test "widened tiny model: a GPU-resident prefill with streamed experts matches t
     defer xpf.Opts.override = null;
     // streamed experts, all of them and half (the rest on the CPU beside), then none, for scale
     var kls: [3]f64 = undefined;
-    for ([_]f32{ 0, 0.5, -1 }, &kls) |share, *kl| {
+    var outs: [3][]f32 = undefined;
+    for ([_]f32{ 0, 0.5, -1 }, &kls, &outs) |share, *kl, *out| {
         xpf.Opts.override = if (share < 0) .{ .min_tokens = 1000 } else .{ .min_tokens = 4, .piece = 5, .mb = 64, .cpu = share };
         if (dev.xpf) |x| x.deinit();
         dev.xpf = null;
@@ -255,9 +256,18 @@ test "widened tiny model: a GPU-resident prefill with streamed experts matches t
         g.gpu = gpu;
         g.trunk = dev;
         g.prefill_chunk = 6; // chunks of 6, 6 and 2 (the last on the CPU)
-        kl.* = @import("kld.zig").kl(want, (try model.prefill(&g, &toks, true, null)).?);
+        const l0 = xpf.XPf.launches;
+        out.* = try a.dupe(f32, (try model.prefill(&g, &toks, true, null)).?);
+        kl.* = @import("kld.zig").kl(want, out.*);
         try testing.expectEqual(share >= 0, dev.xpf != null);
+        try testing.expectEqual(share >= 0, xpf.XPf.launches > l0);
     }
     std.debug.print("widened tiny resident prefill vs CPU prefill: KL {e:.2} streamed experts, {e:.2} half streamed, {e:.2} CPU experts\n", .{ kls[0], kls[1], kls[2] });
     try testing.expect(kls[0] < 1e-3 and kls[1] < 1e-3);
+    // the trunk's rounding dominates those (they agree to 3 digits): the experts' own error,
+    // against the same trunk with its experts on the CPU
+    const kld = @import("kld.zig");
+    const own = [2]f64{ kld.kl(outs[2], outs[0]), kld.kl(outs[2], outs[1]) };
+    std.debug.print("vs the resident prefill with CPU experts: KL {e:.2} streamed, {e:.2} half\n", .{ own[0], own[1] });
+    try testing.expect(own[0] < 1e-9 and own[1] < 1e-9);
 }

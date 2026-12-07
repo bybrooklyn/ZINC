@@ -101,6 +101,9 @@ pub const XPf = struct {
     wstart: []u32, // a launch's first work item of each piece
     k_: [7]hal.Func = undefined, // quant_x, rot_quant_xn, xpf_gu, xc_act, xc_act_rot, xpf_dn, xpf_sum
 
+    /// Layers launched (tests check the experts streamed).
+    pub var launches: usize = 0;
+
     /// For chunks of up to `cap` tokens over `layers` (null: on the CPU); null if no layer
     /// streams or the budget refuses. `io` runs the pinned ring when pinning fails.
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, io: ?std.Io, layers: []const ?bpx.Layer, E: usize, H: usize, I: usize, k: usize, cap: usize, o: Opts) !?*XPf {
@@ -314,6 +317,7 @@ pub const XPf = struct {
         const I = x.I;
         const P = n * x.k;
         std.debug.assert(n <= x.cap);
+        launches += 1;
         try x.seek(ix);
         // tables: work items, order, inv (slot -> position, ~0 on the CPU), wts
         const Pc = x.cap * x.k;
