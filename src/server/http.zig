@@ -1844,10 +1844,14 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
         .gone => return,
         .shutdown => return sendShuttingDown(cfd, api.?),
         .timeout => {
-            const f = if (api.? == .anthropic)
+            const route = api orelse { // a conversation turn
+                sendHttpWith(cfd, "503 Service Unavailable", "application/json", "Retry-After: 10\r\n", "{\"error\":{\"type\":\"overloaded\",\"message\":\"the model is busy; retry later\"}}");
+                return;
+            };
+            const f = if (route == .anthropic)
                 ChatFailure.init(.anthropic, "529 Overloaded", "", "overloaded_error", "the model is busy; retry later")
             else
-                ChatFailure.init(api.?, "503 Service Unavailable", "overloaded", "", "the model is busy; retry later");
+                ChatFailure.init(route, "503 Service Unavailable", "overloaded", "", "the model is busy; retry later");
             sendHttpWith(cfd, f.status, "application/json", "Retry-After: 10\r\n", f.body);
             return;
         },
@@ -2451,6 +2455,7 @@ test "a chat request queued past queue_timeout gets 503/529 with Retry-After" {
     for ([_][2][]const u8{
         .{ "POST /v1/messages HTTP/1.1\r\nHost: localhost" ++ body, "529" },
         .{ "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost" ++ body, "503" },
+        .{ "POST /zinc/conversations/c1/messages HTTP/1.1\r\nHost: localhost" ++ body, "503" },
     }) |c| {
         var fds: [2]std.c.fd_t = undefined;
         try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
