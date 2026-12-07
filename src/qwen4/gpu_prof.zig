@@ -17,6 +17,13 @@ pub fn init() void {
     on = if (std.c.getenv("Q4Z_GPU_PROF")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
 }
 
+var next_shape: ?[2]usize = null;
+
+/// The matrix of the next launch (matvecs share kernels, so their shape names them).
+pub fn shape(rows: usize, cols: usize) void {
+    next_shape = .{ rows, cols };
+}
+
 pub fn name(f: hal.Func, n: [*:0]const u8) void {
     if (on) names.put(a, f, n) catch {};
 }
@@ -29,7 +36,8 @@ fn ev() hal.Event {
 pub fn before(f: hal.Func, grid: [3]u32, s: hal.Stream) ?Rec {
     var buf: [96]u8 = undefined;
     const n = std.mem.span(names.get(f) orelse "?");
-    const k = std.fmt.bufPrint(&buf, "{s} x{d}", .{ n, grid[0] }) catch return null;
+    defer next_shape = null;
+    const k = (if (next_shape) |sh| std.fmt.bufPrint(&buf, "{s} {d}x{d}", .{ n, sh[0], sh[1] }) else std.fmt.bufPrint(&buf, "{s} x{d}", .{ n, grid[0] })) catch return null;
     const key = (tot.getKey(k)) orelse (a.dupe(u8, k) catch return null);
     const r: Rec = .{ .key = key, .s = ev(), .e = ev() };
     B.recordEvent(r.s, s) catch return null;

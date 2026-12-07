@@ -10,6 +10,7 @@ and did not pay. Recorded so they are not tried again blind.
 | `MADV_POPULATE_READ` on the experts file at load | 37 -> 33 ms/token in experts (noise); 10 s or more at startup, and under memory pressure it pushed the desktop into swap | Removed. |
 | 4x4 register tiling in the batched expert multiply | 54 -> 54 GMAC/s | Row decode, not the FMAs, was the cost; a vectorized decode gave 1.7-3.2x instead. |
 | Dynamic top-k: skip routed experts whose weight is below a threshold (`Q4Z_MIN_EXPERT_W`) | 0.06: 1.5% skipped, KL 0.102 -> 0.111; 0.10: 25% skipped, KL 0.244, same top token 77.5% | The router spreads its weight too evenly: any threshold that saves real bytes costs too much. Kept as an option, off. |
+| `MADV_WILLNEED` on each routed expert's bytes before it runs (bitplane file) | MoE 4.3 -> 5.1 s and 7.9 -> 13.1 s for 120 tokens under memory pressure | Read-ahead pushes other hot expert pages out of the page cache. Removed. |
 | 2-bit or mixed 2/3-bit experts | KL 0.394 / 0.312 nats, 71-74% same top token | Too lossy; calibrated 3-bit gate_up is the floor (g64: 0.110; bitplane BP3 + Q4 down: 0.108). |
 
 VRAM expert cache (`xcache.zig`, built 2026-12-06): what VRAM is left after the int8 trunk

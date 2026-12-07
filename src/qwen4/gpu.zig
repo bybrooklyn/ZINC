@@ -441,6 +441,7 @@ pub const Gpu = struct {
     /// y = m x with x and y in VRAM; no copy, no wait. `m` must be resident.
     pub fn mvDev(self: *Gpu, m: Mat, x: hal.DevPtr, y: hal.DevPtr) !void {
         const w = self.findHit(m) orelse return error.NotResident;
+        if (prof.on) prof.shape(m.rows, m.cols);
         if (w.q8 and self.act8) {
             for (self.xslots[0..self.n_xslots]) |sl| {
                 if (sl.src != x or sl.cols != m.cols) continue;
