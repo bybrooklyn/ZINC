@@ -4,7 +4,7 @@ Source: `/home/brook/data/TurboQwenFare` (read 2026-12-04). A Rust engine for Qw
 
 Every number below is quoted from its own qualification records, not from a paper.
 
-**What we built (2026-12-06):** prefix snapshots as whole-state copies in memory and on disk (`snapshot.zig`, `disk_cache.zig`, `~/.q4z/cache`), keyed by the prompt's first tokens — not content-addressed pages; chunked layer-outer prefill (512 tokens). Not built: replay harness, VRAM expert cache, PLE row cache, adaptive MTP (no MTP weights), huge pages, reserve-before-allocate. `src/kv/store.zig`, `sched/expert_cache.zig` and `trace/trace.zig` are tested sketches, not wired in.
+**Status 2026-12-07:** prefix snapshots in memory and on disk (`snapshot.zig`, `disk_cache.zig`, `~/.q4z/cache`), keyed by the prompt's first tokens — not content-addressed. In memory the KV rows are in 256-token refcounted pages, copy-on-write, and a snapshot forks the page tables (`kv/pages.zig`), so branches share their prefix (§1's branch forking, in memory only). Chunked layer-outer prefill (512 tokens), experts batched over the chunk. A VRAM expert cache (`xcache.zig`): per-layer quota, LRU inside the layer, admission on the second miss; 3–4 slots a layer here (`21`). The experts are copied into anonymous memory with `MADV_HUGEPAGE` when they cannot be locked (§ huge pages; no `MADV_COLLAPSE`). MTP drafting with the base model's head, opt-in, no adaptive controller. Not built: replay harness, PLE row cache, content-addressed pages on disk, reserve-before-allocate. `src/kv/store.zig`, `sched/expert_cache.zig` and `trace/trace.zig` are tested sketches, not wired in.
 
 ## The measured record
 

@@ -4,7 +4,7 @@ Question this doc answers: **can this be optimised for CUDA and ROCm and compute
 
 Short answer: **CUDA now, ROCm as a port path, no general-purpose abstraction.** The format is already device-neutral and the CPU oracle is already the portable reference implementation, so about 80% of the project is portable today. The 20% that is not — six GPU kernels and the performance model — is exactly the 20% where portability costs speed. Keep it isolated behind a small HAL and a second backend is a fortnight, not a rewrite. Build a Vulkan/OpenCL abstraction now and it costs 2–4× on the hot path for a device you do not own.
 
-**Built (2026-12-06):** `src/gpu/hal.zig` over the CUDA Driver API (`cuda_hal.c`, PTX from `matvec.cu`, compute 7.5+); no graphs, no host ring. `rocm_hal.c` (alloc/copy) and `intel_hal.c` (device probe) load at runtime with no kernels. There is no pack and no profile; the engine reads the safetensors checkpoint plus an experts file. The VRAM table in §5 is the pre-code estimate.
+**Status 2026-12-07:** `src/gpu/hal.zig` over the CUDA Driver API (`cuda_hal.c`, PTX from `matvec.cu`, compute 7.5+), with CUDA graphs and page-locked host buffers; no spinning host ring. `rocm_hal.c` (alloc/copy) and `intel_hal.c` (device probe) load at runtime with no kernels. One GPU at a time: a config that asks for several runs on one. No profile. The engine reads the safetensors checkpoint plus an experts file, or a ZIR package (docs/23), which is device-neutral and carries no per-machine numbers. The VRAM table in §5 is the pre-code estimate.
 
 ## 1. What is portable already, and what is not
 
@@ -100,7 +100,7 @@ Its numbers, honestly: trunk + `lm_head` + MTP is 2.32 GB read per token, 33 ms 
 
 ## 5. A port is a different design point, not a recompile
 
-*Estimates; no expert cache is built, and on this box the trunk alone needs int8 to fit.*
+*Estimates. The expert cache built holds 3–4 experts a layer on this box (`21`); the trunk alone needs int8 to fit.*
 
 This is the part worth internalising: VRAM changes the *architecture*, not just the speed.
 

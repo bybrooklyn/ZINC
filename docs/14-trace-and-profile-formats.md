@@ -2,7 +2,7 @@
 
 Two artifacts are referenced throughout these documents but were never specified: the **routing trace** (the 500 MB the cache decision depends on) and the **per-machine profile** (the autotune table that must not live in the pack). Both are small, both are versioned, both are checksummed, and neither is part of `.qpk`.
 
-**Status 2026-12-06:** `.qtrace` has a header/record codec in `src/trace/trace.zig` (unit-tested); the engine never writes a trace and there is no `replay` verb. `.qprof` and `$QUARRY_HOME` were not built: the binary is `q4z`, state lives in `~/.q4z/` (`models/`, `cache/` for prompt snapshots, `toolchain/`). The sample values below are placeholders, not measurements.
+**Status 2026-12-07:** `.qtrace` has a header/record codec in `src/trace/trace.zig` (unit-tested); the engine never writes a trace and there is no `replay` verb. The routing statistics that exist come from `Q4Z_ROUTE_HIST=1 q4z kld`, a per-layer histogram printed at the end (`09` item 3). `.qprof` and `$QUARRY_HOME` were not built: the binary is `q4z`, state lives in `~/.q4z/` (`config.json` from `q4z wizard`, `models/`, `cache/` for prompt snapshots, `toolchain/`). The sample values below are placeholders, not measurements.
 
 ## 1. `.qtrace` — routing trace
 

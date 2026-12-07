@@ -2,7 +2,7 @@
 
 Question this doc answers: **why not batch the CPU↔GPU traffic, or use zero-copy?**
 
-**Built (2026-12-06):** plain copies and stream waits, no mapped ring, no CUDA graphs. The trunk stays in VRAM within a token (`devstep.zig`); each layer sends x and the router logits down in one copy and the routed sum up: ~78 round trips a token (was ~330). The router runs on the GPU in bf16, not on the CPU (§4). Each selected expert runs whole on one pool thread. MTP and lookup-draft speculation: see `21`.
+**Status 2026-12-07:** copies and stream waits, no mapped ring with spinning flags (§4). The handoff buffers are page-locked, so the copies go direct. CUDA graphs are built: one graph per run of launches between copies (`Q4Z_NO_GRAPHS=1` turns them off). The trunk stays in VRAM within a token (`devstep.zig`); each layer sends x and the router logits down in one copy and the routed sum up: ~78 round trips a token (was ~330). The router runs on the GPU in bf16, not on the CPU (§4). In decode each selected expert's rows split in 2 pool tasks (`Q4Z_EXPERT_PARTS`, 2 beat 1 and 4 in `q4z bench experts`). In prefill the experts run batched over the chunk's tokens (§6 for prefill only). Pool workers can be pinned to physical cores (`Q4Z_PIN=1`, opt-in). Lookup-draft speculation measured a loss (`21`); MTP drafting is built, opt-in, unmeasured (`09` item 4).
 
 Short answer: the transfers are 4–8 KB and the cost is *latency*, not bandwidth, so batching them saves almost nothing. Zero-copy is worth doing for the activations and catastrophic for the weights. And the batching that *would* help — several tokens per weight read — is mostly defeated by the fact that this model is sparse: different tokens use different experts, so a batch does not amortise the dominant cost.
 
@@ -79,7 +79,7 @@ Three consequences:
 - **CUDA graphs**: capture the per-layer kernel sequence once, replay per token, update only the expert-index parameters (`cudaGraphExecKernelNodeSetParams`). Launch overhead drops to ~1 µs total.
 - **Persistent megakernel** (one kernel spinning on host flags for the whole token): faster still, but it monopolises the GPU. With two 240 Hz displays the compositor will miss frames. Rejected.
 
-Use graphs. They are safe with a live desktop. *(Not built.)*
+Use graphs. They are safe with a live desktop. *(Built: graphs between copies; a step that fails drops its open segment.)*
 
 ## 6. The batching that *is* worth doing: experts within a layer
 
