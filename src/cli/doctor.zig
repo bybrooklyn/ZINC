@@ -136,7 +136,7 @@ fn memory(r: *Report, pf: *const preflight.Result) !void {
         var buf: [128]u8 = undefined;
         try r.line(.warn, "memlock", "{d} KiB, the experts need {d} GiB: they are copied into RAM (6 s, can be swapped out), or with too little free RAM left file-mapped, and then the first token after idle takes seconds", .{ lock >> 10, chk.memlock_need >> 30 });
         try r.fix("add to /etc/security/limits.conf, then log in again:  {s}", .{chk.memlockLine(&buf, userName())});
-        try r.fix("for `zn service` (a user unit, LimitMEMLOCK=infinity in it): DefaultLimitMEMLOCK=infinity under [Manager] in /etc/systemd/user.conf.d/zinc.conf, then log in again", .{});
+        try r.fix("for `zn service` (your user manager, which may not take limits.conf): DefaultLimitMEMLOCK=16G in /etc/systemd/system.conf.d/zinc.conf, then reboot", .{});
     }
 }
 
