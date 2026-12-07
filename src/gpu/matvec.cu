@@ -2057,3 +2057,5 @@ extern "C" __global__ void k_xpf_sum(const float *yk, const float *w, const unsi
     }
     y[i] = s;
 }
+
+#include "vision.cu"

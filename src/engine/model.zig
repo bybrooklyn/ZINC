@@ -30,7 +30,9 @@ pub const Mtp = @import("mtp.zig").Mtp;
 pub const vision = @import("vision.zig");
 pub const image = @import("image.zig");
 pub const vision_input = @import("vision_input.zig");
+pub const vision_rand = @import("vision_rand.zig");
 pub const Trace = state.Trace;
+pub const Hook = state.Hook;
 pub const Pool = @import("pool.zig").Pool;
 pub const spec = @import("spec.zig");
 pub const Session = @import("session.zig").Session;
@@ -513,6 +515,9 @@ test {
     _ = vision;
     _ = image;
     _ = vision_input;
+    _ = vision_rand;
+    _ = @import("vision_attn.zig");
+    _ = @import("vision_gpu.zig");
     _ = @import("state.zig");
     _ = placement;
 }

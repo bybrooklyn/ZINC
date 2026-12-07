@@ -155,6 +155,20 @@ pub fn build(b: *std.Build) void {
     grammar_run.addPassthruArgs();
     b.step("bench-grammar", "Time constraint masks on a real vocabulary and forced runs on the tiny model").dependOn(&grammar_run.step);
 
+    const vision_bench = b.addExecutable(.{
+        .name = "bench-vision",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_vision.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "zinc", .module = lib }},
+        }),
+    });
+    const vision_run = b.addRunArtifact(vision_bench);
+    vision_run.addPassthruArgs();
+    b.step("bench-vision", "Time the vision tower at real shapes on random weights (CPU, or --gpu)").dependOn(&vision_run.step);
+
     const pages_bench = b.addExecutable(.{
         .name = "bench-kv-pages",
         .root_module = b.createModule(.{
