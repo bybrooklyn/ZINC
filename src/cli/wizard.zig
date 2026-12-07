@@ -24,6 +24,8 @@ pub const max_gpus = 16;
 pub const schema_version = 2;
 
 pub const SavedConfig = struct {
+    /// Of the file read; 0: old format or none.
+    version: u8 = 0,
     /// .auto: nothing saved.
     mode: DeviceMode = .auto,
     /// Chosen GPUs; none means all of them.
@@ -74,6 +76,11 @@ pub fn parseConfig(raw: []const u8) SavedConfig {
     if (v != .object) return .{};
     const o = v.object;
     var cfg: SavedConfig = .{};
+    if (o.get("version")) |x| {
+        // a newer q4z wrote it: its layout is unknown here
+        if (x != .integer or x.integer < 1 or x.integer > schema_version) return .{};
+        cfg.version = @intCast(x.integer);
+    }
     if (o.get("ascii_only")) |x| if (x == .bool) {
         cfg.ascii_only = x.bool;
     };
@@ -237,6 +244,7 @@ test "config: current format round trip" {
     cfg.ctx = 131072;
     var buf: [512]u8 = undefined;
     const back = parseConfig(try formatConfig(&buf, cfg));
+    try std.testing.expectEqual(@as(u8, schema_version), back.version);
     try std.testing.expectEqual(DeviceMode.multi_gpu, back.mode);
     try std.testing.expectEqualSlices(c_int, &.{ 2, 0 }, back.gpus());
     try std.testing.expectEqual(@as(c_int, 2), back.gpu_ordinal);
@@ -250,6 +258,7 @@ test "config: current format round trip" {
 
 test "config: old string format still reads" {
     const one = parseConfig("{\n  \"device_mode\": \"single_gpu\",\n  \"gpu_ordinals\": \"1\",\n  \"ascii_only\": true,\n  \"ctx\": 32768\n}\n");
+    try std.testing.expectEqual(@as(u8, 0), one.version);
     try std.testing.expectEqual(@as(c_int, 1), one.gpu_ordinal);
     try std.testing.expect(one.ascii_only);
     try std.testing.expectEqual(@as(usize, 32768), one.ctx);
@@ -267,6 +276,8 @@ test "config: old string format still reads" {
 test "config: bad files and answers" {
     try std.testing.expectEqual(DeviceMode.auto, parseConfig("not json").mode);
     try std.testing.expectEqual(DeviceMode.auto, parseConfig("[1,2]").mode);
+    try std.testing.expect(!parseConfig("{\"version\": 3, \"device_mode\": \"cpu\"}").cpu_only);
+    try std.testing.expect(!parseConfig("{\"version\": -1, \"device_mode\": \"cpu\"}").cpu_only);
     // a "cpu" string elsewhere no longer means CPU-only
     try std.testing.expect(!parseConfig("{\"device_mode\": \"single_gpu\", \"note\": \"cpu\"}").cpu_only);
     try std.testing.expectEqual(@as(usize, 0), parseConfig("{\"gpu_ordinals\": [0, -1]}").gpus().len);
