@@ -149,6 +149,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     defer engine.warm.stop(); // before the mappings go
     engine.startup.mark("model");
     load.background = true;
+    engine.warm.quiet = true; // a line would land in the middle of the display
     const xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, log) catch {
         try log.flush();
         return @backingInt(config.ExitCode.pack_invalid);

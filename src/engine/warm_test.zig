@@ -52,6 +52,7 @@ test "warm: a mapped file moves into RAM in place while a reader checks every by
     const part = map[1000 .. map.len - 5000]; // not page-aligned, as a package's experts
     const want = std.hash.Wyhash.hash(0, part);
     warm.chunk = 64 << 10;
+    warm.threads = 4;
     warm.plan(part, .copy);
     try testing.expectEqual(@as(u64, part.len), warm.pendingBytes());
     reading.store(true, .release);
@@ -101,6 +102,7 @@ test "warm: tokens decoded while the weights move into RAM equal those after" {
     var after: [n]u32 = undefined;
     try greedy(&m, n, &before);
     warm.chunk = 16 << 10;
+    warm.threads = 1;
     warm.plan(ck.mappings.items[0], .copy); // every weight, experts included
     holdAtFirstChunk();
     try greedy(&m, n, &during);

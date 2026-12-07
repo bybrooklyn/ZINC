@@ -13,6 +13,8 @@ pub var done_bytes: std.atomic.Value(u64) = .init(0);
 pub var total_bytes: u64 = 0;
 /// Called (on the warm thread) when it finishes: the memory governor's hook.
 pub var on_done: ?*const fn () void = null;
+/// No line when done (chat: it would land in the middle of the display).
+pub var quiet = false;
 
 var dest: []const u8 = &.{};
 var mode: Mode = .copy;
@@ -87,7 +89,7 @@ pub fn json(a: std.mem.Allocator) ![]u8 {
 fn run() void {
     const ok = if (mode == .copy) swapIn(dest) else populate(dest);
     const secs = @as(f64, @floatFromInt(@import("startup.zig").now() - t_start)) / 1e9;
-    if (!stopping.load(.acquire) and !@import("builtin").is_test) std.debug.print("zn: experts {s} in {d:.1}s (in the background){s}\n", .{ if (mode == .copy) "copied to RAM" else "faulted in", secs, if (ok) "" else "; some stay file-mapped" });
+    if (!quiet and !stopping.load(.acquire) and !@import("builtin").is_test) std.debug.print("zn: experts {s} in {d:.1}s (in the background){s}\n", .{ if (mode == .copy) "copied to RAM" else "faulted in", secs, if (ok) "" else "; some stay file-mapped" });
     phase.store(.done, .release);
     if (on_done) |f| f();
 }
@@ -108,18 +110,39 @@ pub fn swapIn(bytes: []const u8) bool {
     const page = std.heap.pageSize();
     const lo = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), page);
     const hi = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
-    var at = lo;
-    done_bytes.store(lo - @intFromPtr(bytes.ptr), .release);
-    while (at < hi and !stopping.load(.acquire)) {
-        const end = chunkEnd(at, hi);
-        if (!moveChunk(at, end - at)) return false;
-        done_bytes.store(end - @intFromPtr(bytes.ptr), .release);
-        at = end;
-        if (after_chunk) |f| f();
-    }
-    if (at >= hi) done_bytes.store(bytes.len, .release);
-    return true;
+    if (hi <= lo) return true;
+    std.posix.madvise(@ptrFromInt(lo), hi - lo, std.posix.MADV.SEQUENTIAL) catch {};
+    done_bytes.store(bytes.len - (hi - lo), .release); // the partial pages stay file-backed
+    var s: Swap = .{ .cursor = .init(lo), .hi = hi };
+    // several threads take chunks in turn: parallel faults keep the disk busy
+    var ts: [8]?std.Thread = @splat(null);
+    for (ts[0..@min(threads, ts.len) -| 1]) |*t| t.* = std.Thread.spawn(.{}, Swap.run, .{&s}) catch null;
+    s.run();
+    for (ts) |t| if (t) |th| th.join();
+    return !s.failed.load(.acquire);
 }
+
+/// Threads swapIn uses (tests: 1, so the chunk hook sees every chunk in order).
+pub var threads: usize = 4;
+
+const Swap = struct {
+    cursor: std.atomic.Value(usize),
+    hi: usize,
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(s: *Swap) void {
+        while (!stopping.load(.acquire) and !s.failed.load(.acquire)) {
+            var at = s.cursor.load(.acquire);
+            const end = while (at < s.hi) {
+                const e = chunkEnd(at, s.hi);
+                at = s.cursor.cmpxchgWeak(at, e, .acq_rel, .acquire) orelse break e;
+            } else return;
+            if (!moveChunk(at, end - at)) s.failed.store(true, .release);
+            _ = done_bytes.fetchAdd(end - at, .acq_rel);
+            if (after_chunk) |f| f();
+        }
+    }
+};
 
 fn moveChunk(at: usize, n: usize) bool {
     const raw = std.posix.mmap(null, n + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return false;
@@ -174,6 +197,7 @@ pub fn reset() void {
     dest = &.{};
     after_chunk = null;
     chunk = 64 << 20;
+    threads = 4;
 }
 
 test {
