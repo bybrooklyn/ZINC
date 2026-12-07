@@ -85,6 +85,21 @@ pub fn build(b: *std.Build) void {
     });
     b.step("bench-lm-head", "Time full and restricted BF16 output projections").dependOn(&b.addRunArtifact(lm_head_bench).step);
 
+    const indexer_bench = b.addExecutable(.{
+        .name = "bench-indexer",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_indexer.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    indexer_bench.root_module.addIncludePath(b.path("src"));
+    indexer_bench.root_module.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags }); // the pool pins threads
+    const indexer_run = b.addRunArtifact(indexer_bench);
+    indexer_run.addPassthruArgs();
+    b.step("bench-indexer", "Time a prefill chunk's indexer selection, token by token and tiled").dependOn(&indexer_run.step);
+
     const tests = b.addTest(.{ .root_module = lib });
     b.step("test", "Run unit, property, and oracle tests").dependOn(&b.addRunArtifact(tests).step);
 
