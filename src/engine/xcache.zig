@@ -162,6 +162,11 @@ pub const XCache = struct {
         x.owner[victim] = -1; // empty until the fill lands (a failed fill leaves it so)
         x.clock += 1;
         x.used[victim] = x.clock;
+        // a layer of one slot can pick it twice a token: the later expert takes it
+        for (x.pending[0..x.n_pending]) |*p| if (p.slot == victim) {
+            p.* = .{ .li = li, .e = e, .slot = victim, .bp = bp };
+            return;
+        };
         x.pending[x.n_pending] = .{ .li = li, .e = e, .slot = victim, .bp = bp };
         x.n_pending += 1;
     }

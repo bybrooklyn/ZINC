@@ -196,6 +196,41 @@ test "routing on the GPU picks the CPU's experts in its order, with its weights"
     }
 }
 
+test "two fills into a layer's only slot in one token leave one expert mapped" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var gus: [2]bp3.Bp3Matrix = undefined;
+    var dns: [2]q4.Q4Matrix = undefined;
+    for (&gus, &dns) |*g, *d| {
+        const gd = try a.alloc(u8, 2 * I / 8 * (H / 128) * bp3.tile_bytes);
+        const gs = try a.alloc(u16, 2 * I * (H / 128));
+        const dd = try a.alloc(u8, H / 8 * (I / 128) * q4.tile_bytes);
+        const ds = try a.alloc(u16, H * (I / 128));
+        for ([_][]u8{ gd, dd, std.mem.sliceAsBytes(gs), std.mem.sliceAsBytes(ds) }) |s| @memset(s, 0);
+        g.* = .{ .rows = 2 * I, .cols = H, .n_groups = H / 128, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null };
+        d.* = .{ .rows = H, .cols = I, .n_groups = I / 128, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null };
+    }
+    const bp: bpx.Layer = .{ .gu = &gus, .dn = &dns };
+    const slot_bytes = 2 * I * 1056 + H * 264;
+    const x = (try xcache.XCache.init(gpa, gpu, 1, 2, H, I, slot_bytes, 8)).?;
+    defer x.deinit();
+    try testing.expectEqual(@as(usize, 1), x.quota);
+    x.beginToken();
+    for (0..2) |e| {
+        try x.missed(0, e, bp);
+        try x.missed(0, e, bp);
+    }
+    try x.flushFills();
+    // the slot holds expert 1: expert 0 must not hit it
+    try testing.expectEqual(@as(?u32, null), x.lookup(0, 0));
+    try testing.expectEqual(@as(?u32, 0), x.lookup(0, 1));
+}
+
 test {
     _ = @import("xpack.zig");
 }
