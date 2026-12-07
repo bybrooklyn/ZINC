@@ -126,14 +126,13 @@ pub const XCache = struct {
         }
         x.misses[i] = 0;
         x.fills_left -= 1;
-        x.fills += 1;
         var victim = li * x.quota;
         for (li * x.quota..(li + 1) * x.quota) |s| {
             if (x.used[s] < x.used[victim]) victim = s;
         }
         // the slot is taken now (no lookup can hit it until it is filled), filled after the step
         if (x.owner[victim] >= 0) x.slot_of[li * x.experts + @as(usize, @intCast(x.owner[victim]))] = -1;
-        x.owner[victim] = -1;
+        x.owner[victim] = -1; // empty until the fill lands (a failed fill leaves it so)
         x.clock += 1;
         x.used[victim] = x.clock;
         x.pending[x.n_pending] = .{ .li = li, .e = e, .slot = victim, .bp = bp };
@@ -146,6 +145,7 @@ pub const XCache = struct {
         defer x.n_pending = 0;
         for (x.pending[0..x.n_pending]) |p| {
             try x.fill(p.slot, &p.bp.gu[p.e], &p.bp.dn[p.e]);
+            x.fills += 1;
             x.owner[p.slot] = @intCast(p.e);
             x.slot_of[p.li * x.experts + p.e] = @intCast(p.slot);
         }

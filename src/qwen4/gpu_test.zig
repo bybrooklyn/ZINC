@@ -574,6 +574,37 @@ test "the expert cache's init frees exactly what it made when an allocation fail
     }.f, .{gpu});
 }
 
+test "an expert cache fill that fails leaves its slot empty, not owned" {
+    const bp3 = @import("../quant/bp3.zig");
+    const q4 = @import("../quant/q4.zig");
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    const H = 128;
+    const I = 128;
+    // one slot (an expert is ~25 KB here), two experts
+    const x = (try xcache.XCache.init(testing.allocator, gpu, 1, 2, H, I, 30000, 2)).?;
+    defer x.deinit();
+    try testing.expectEqual(@as(usize, 1), x.quota);
+    var planes: [2 * I / 8 * bp3.tile_bytes]u8 = @splat(0);
+    var nib: [H / 8 * q4.tile_bytes]u8 = @splat(0);
+    var sc: [2 * I]u16 = @splat(0);
+    const gu: bp3.Bp3Matrix = .{ .rows = 2 * I, .cols = H, .n_groups = 1, .n_row_tiles = 2 * I / 8, .planes = &planes, .scales_f16 = &sc, .zeros_f16 = null };
+    const dn: q4.Q4Matrix = .{ .rows = H, .cols = I, .n_groups = 1, .n_row_tiles = H / 8, .nibbles = &nib, .scales_f16 = &sc, .zeros_f16 = null };
+    const bp: @import("bpx.zig").Layer = .{ .gu = &.{ gu, gu }, .dn = &.{ dn, dn } };
+    // expert 0 is admitted on its second miss
+    try x.missed(0, 0, bp);
+    try x.missed(0, 0, bp);
+    try testing.expectEqual(@as(?u32, 0), x.lookup(0, 0));
+    // expert 1 takes the slot, but the fill fails (segEnd on a capture that never began)
+    x.beginToken();
+    try x.missed(0, 1, bp);
+    gpu.mode = .capturing;
+    try testing.expectError(error.GpuGraphFailed, x.missed(0, 1, bp));
+    try testing.expect(x.lookup(0, 0) == null and x.lookup(0, 1) == null);
+    try testing.expectEqual(@as(i32, -1), x.owner[0]);
+    try testing.expectEqual(@as(u64, 1), x.fills);
+}
+
 test "a grouped upload that runs out of memory leaves no region behind" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
