@@ -175,7 +175,7 @@ pub fn format(p: Plan, out: *std.Io.Writer) !void {
         try out.print(" VRAM {d:.1} GiB free: trunk {t} {d:.2} GiB{s}", .{ gib(v), p.tier, gib(p.trunk_bytes), if (p.trunk_fits) "" else " (does not all fit)" });
         if (p.attn_cap == 0) try out.writeAll(", attention on the CPU") else try out.print(", attention mirror {d}K tokens {d:.2} GiB{s}", .{ p.attn_cap / 1024, gib(p.attn_bytes), if (p.attn_full) "" else " (short of the context)" });
         if (p.mtp_bytes > 0) try out.print(", MTP {d:.2} GiB", .{gib(p.mtp_bytes)});
-        if (p.xres_layers > 0) try out.print(", experts of {d} layers resident {d:.2} GiB", .{ p.xres_layers, gib(p.xres_bytes) });
+        if (p.xres_layers > 0) try out.print(", experts of {d} layer{s} resident {d:.2} GiB", .{ p.xres_layers, if (p.xres_layers == 1) "" else "s", gib(p.xres_bytes) });
         if (p.xcache_mb == 0) try out.writeAll(", no expert cache") else try out.print(", expert cache {d} MB ({d} a layer){s}", .{ p.xcache_mb, p.xcache_slots, if (p.xcache_pinned) " pinned" else "" });
         try out.writeAll(";");
     }

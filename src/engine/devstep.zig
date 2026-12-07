@@ -711,7 +711,7 @@ pub const Dev = struct {
             // a resident layer routes on the GPU too, and nothing comes back (the CPU routes
             // when tracing, counting or thinning the experts, or with ZINC_CPU_ROUTE=1)
             const groute = res and !cpu_route and st.trace == null and st.route_hist == null and st.min_expert_w == 0 and c.top_k <= 32;
-            // routed before the shared expert, which reuses the logits' room
+            // routed as soon as the logits are made
             if (groute) try d.xc.?.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob) else {
                 if (res) try gpu.get(d.host_xl[H..][0..E], off(d.xl, H)) else try gpu.get(d.host_xl[0 .. H + E], d.xl);
             }
