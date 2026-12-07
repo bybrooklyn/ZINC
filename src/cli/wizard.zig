@@ -16,42 +16,111 @@ pub fn findNvcc(io: std.Io) ?[]const u8 {
     return null;
 }
 
+pub const DeviceMode = enum { auto, cpu, single_gpu, multi_gpu };
+
+pub const max_gpus = 16;
+
+/// Config file format; files without "version" are the old all-strings format.
+pub const schema_version = 2;
+
 pub const SavedConfig = struct {
+    /// .auto: nothing saved.
+    mode: DeviceMode = .auto,
+    /// Chosen GPUs; none means all of them.
+    ordinals: [max_gpus]c_int = @splat(0),
+    n_ordinals: u8 = 0,
     cpu_only: bool = false,
+    /// The GPU a one-device run uses: the first chosen, else 0.
     gpu_ordinal: c_int = 0,
     /// Filter prompt text before tokenizing (off by default).
     ascii_only: bool = false,
     /// Context length chosen in the wizard (0: none saved).
     ctx: usize = 0,
+
+    pub fn gpus(self: *const SavedConfig) []const c_int {
+        return self.ordinals[0..self.n_ordinals];
+    }
 };
+
+fn addOrdinal(cfg: *SavedConfig, v: i64) bool {
+    const o = std.math.cast(c_int, v) orelse return false;
+    if (o < 0 or cfg.n_ordinals == max_gpus) return false;
+    for (cfg.gpus()) |g| if (g == o) return false;
+    cfg.ordinals[cfg.n_ordinals] = o;
+    cfg.n_ordinals += 1;
+    return true;
+}
+
+/// "all", "" or a comma list ("1", "0,1"); false (and no ordinals) on anything else.
+pub fn parseOrdinals(cfg: *SavedConfig, s: []const u8) bool {
+    cfg.n_ordinals = 0;
+    if (s.len == 0 or std.mem.eql(u8, s, "all")) return true;
+    var it = std.mem.splitScalar(u8, s, ',');
+    while (it.next()) |part| {
+        const v = std.fmt.parseInt(i64, std.mem.trim(u8, part, " "), 10) catch null;
+        if (v == null or !addOrdinal(cfg, v.?)) {
+            cfg.n_ordinals = 0;
+            return false;
+        }
+    }
+    return true;
+}
+
+/// config.json, current or old format; missing or bad fields keep their defaults.
+pub fn parseConfig(raw: []const u8) SavedConfig {
+    var mem: [32 << 10]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&mem);
+    const v = std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), raw, .{}) catch return .{};
+    if (v != .object) return .{};
+    const o = v.object;
+    var cfg: SavedConfig = .{};
+    if (o.get("ascii_only")) |x| if (x == .bool) {
+        cfg.ascii_only = x.bool;
+    };
+    if (o.get("ctx")) |x| if (x == .integer) {
+        cfg.ctx = std.math.cast(usize, x.integer) orelse 0;
+    };
+    if (o.get("device_mode")) |x| if (x == .string) {
+        cfg.mode = std.meta.stringToEnum(DeviceMode, x.string) orelse .auto;
+    };
+    if (o.get("gpu_ordinals")) |x| switch (x) {
+        .string => |s| _ = parseOrdinals(&cfg, s), // old format
+        .array => |arr| for (arr.items) |e| {
+            if (e != .integer or !addOrdinal(&cfg, e.integer)) {
+                cfg.n_ordinals = 0;
+                break;
+            }
+        },
+        else => {},
+    };
+    cfg.cpu_only = cfg.mode == .cpu;
+    if (cfg.n_ordinals > 0) cfg.gpu_ordinal = cfg.ordinals[0];
+    return cfg;
+}
+
+/// The file for `cfg`: "gpu_ordinals" is "all" or a list of numbers.
+pub fn formatConfig(buf: []u8, cfg: SavedConfig) ![]u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try w.print("{{\n  \"version\": {d},\n  \"device_mode\": \"{t}\",\n  \"gpu_ordinals\": ", .{ schema_version, cfg.mode });
+    if (cfg.n_ordinals == 0) try w.writeAll("\"all\"") else {
+        try w.writeByte('[');
+        for (cfg.gpus(), 0..) |g, i| try w.print("{s}{d}", .{ if (i > 0) ", " else "", g });
+        try w.writeByte(']');
+    }
+    try w.print(",\n  \"ascii_only\": {},\n  \"ctx\": {d}\n}}\n", .{ cfg.ascii_only, cfg.ctx });
+    return w.buffered();
+}
 
 /// Read ~/.q4z/config.json if saved by `q4z wizard`.
 pub fn loadDeviceConfig(io: std.Io, home: []const u8) SavedConfig {
     var path_buf: [512]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/.q4z/config.json", .{home}) catch return .{};
-    var buf: [1024]u8 = undefined;
+    var buf: [4096]u8 = undefined;
     const raw = std.Io.Dir.cwd().readFile(io, path, &buf) catch return .{};
-    var cfg: SavedConfig = .{ .ascii_only = std.mem.indexOf(u8, raw, "\"ascii_only\": true") != null };
-    if (std.mem.indexOf(u8, raw, "\"ctx\": ")) |p| {
-        var e = p + 7;
-        while (e < raw.len and std.ascii.isDigit(raw[e])) e += 1;
-        cfg.ctx = std.fmt.parseInt(usize, raw[p + 7 .. e], 10) catch 0;
-    }
-    if (std.mem.indexOf(u8, raw, "\"cpu\"") != null) {
-        cfg.cpu_only = true;
-    } else if (std.mem.indexOf(u8, raw, "\"gpu_ordinals\"")) |p| {
-        const rest = raw[p..];
-        if (std.mem.indexOf(u8, rest, ": \"")) |q| {
-            const vstart = q + 3;
-            if (std.mem.indexOfScalar(u8, rest[vstart..], '"')) |vend| {
-                cfg.gpu_ordinal = std.fmt.parseInt(c_int, rest[vstart .. vstart + vend], 10) catch 0;
-            }
-        }
-    }
-    return cfg;
+    return parseConfig(raw);
 }
 
-pub fn saveDeviceConfig(io: std.Io, home: []const u8, mode: []const u8, gpus_csv: []const u8, ascii_only: bool, ctx: usize) !void {
+pub fn saveDeviceConfig(io: std.Io, home: []const u8, cfg: SavedConfig) !void {
     var dir_buf: [512]u8 = undefined;
     const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/.q4z", .{home});
     try std.Io.Dir.cwd().createDirPath(io, dir_path);
@@ -60,12 +129,28 @@ pub fn saveDeviceConfig(io: std.Io, home: []const u8, mode: []const u8, gpus_csv
     const file_path = try std.fmt.bufPrint(&file_buf, "{s}/config.json", .{dir_path});
 
     var json_buf: [512]u8 = undefined;
-    const content = try std.fmt.bufPrint(
-        &json_buf,
-        "{{\n  \"device_mode\": \"{s}\",\n  \"gpu_ordinals\": \"{s}\",\n  \"ascii_only\": {},\n  \"ctx\": {d}\n}}\n",
-        .{ mode, gpus_csv, ascii_only, ctx },
-    );
+    const content = try formatConfig(&json_buf, cfg);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = content });
+}
+
+/// The wizard's answer: "c", "a" or Enter (all), or GPU numbers ("1", "0,1") below `n_gpus`.
+pub fn parseChoice(raw: []const u8, n_gpus: usize) ?SavedConfig {
+    var cfg: SavedConfig = .{};
+    if (std.mem.eql(u8, raw, "c")) {
+        cfg.mode = .cpu;
+        cfg.cpu_only = true;
+        return cfg;
+    }
+    if (raw.len == 0 or std.mem.eql(u8, raw, "a")) {
+        cfg.mode = if (n_gpus > 1) .multi_gpu else if (n_gpus == 1) .single_gpu else .cpu;
+        cfg.cpu_only = n_gpus == 0;
+        return cfg;
+    }
+    if (!parseOrdinals(&cfg, raw) or cfg.n_ordinals == 0) return null;
+    for (cfg.gpus()) |g| if (@as(usize, @intCast(g)) >= n_gpus) return null;
+    cfg.mode = if (cfg.n_ordinals > 1) .multi_gpu else .single_gpu;
+    cfg.gpu_ordinal = cfg.ordinals[0];
+    return cfg;
 }
 
 /// Interactive (or --list non-interactive) device wizard for choosing single GPU,
@@ -116,26 +201,73 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     const ask = setup.Ask.open();
     var in_buf: [64]u8 = undefined;
     const raw = ask.line(&in_buf);
+    var cfg = parseChoice(raw, gpus.len) orelse {
+        try out.print("q4z: '{s}' is not a choice (a, c, or GPU numbers like 0 or 0,1 below {d}); nothing saved\n", .{ raw, gpus.len });
+        try out.flush();
+        return;
+    };
 
     try out.print("Filter prompt text to ASCII (replace accents and punctuation, drop other scripts)? [y/N]: ", .{});
     try out.flush();
     var yn_buf: [16]u8 = undefined;
     const yn = ask.line(&yn_buf);
-    const ascii_only = yn.len > 0 and (yn[0] == 'y' or yn[0] == 'Y');
+    cfg.ascii_only = yn.len > 0 and (yn[0] == 'y' or yn[0] == 'Y');
 
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     // model files, memory, context and agents
-    const ctx = try setup.run(io, alloc, ask, home, ram_gib, out);
-    if (std.mem.eql(u8, raw, "c")) {
-        try saveDeviceConfig(io, home, "cpu", "", ascii_only, ctx);
-        try out.print("q4z: saved CPU-only mode -> ~/.q4z/config.json\n", .{});
-    } else if (raw.len == 0 or std.mem.eql(u8, raw, "a")) {
-        const mode = if (gpus.len > 1) "multi_gpu" else if (gpus.len == 1) "single_gpu" else "cpu";
-        try saveDeviceConfig(io, home, mode, "all", ascii_only, ctx);
-        try out.print("q4z: saved {s} (all GPUs) -> ~/.q4z/config.json\n", .{mode});
+    cfg.ctx = try setup.run(io, alloc, ask, home, ram_gib, out);
+    try saveDeviceConfig(io, home, cfg);
+    if (cfg.n_ordinals == 0) {
+        try out.print("q4z: saved {t}{s} -> ~/.q4z/config.json\n", .{ cfg.mode, if (cfg.cpu_only) "" else " (all GPUs)" });
     } else {
-        try saveDeviceConfig(io, home, "single_gpu", raw, ascii_only, ctx);
-        try out.print("q4z: saved single GPU [{s}] -> ~/.q4z/config.json\n", .{raw});
+        try out.print("q4z: saved {t} {any} -> ~/.q4z/config.json\n", .{ cfg.mode, cfg.gpus() });
     }
     try setup.nextSteps(out);
+}
+
+test "config: current format round trip" {
+    var cfg = parseChoice("2,0", 3).?;
+    cfg.ascii_only = true;
+    cfg.ctx = 131072;
+    var buf: [512]u8 = undefined;
+    const back = parseConfig(try formatConfig(&buf, cfg));
+    try std.testing.expectEqual(DeviceMode.multi_gpu, back.mode);
+    try std.testing.expectEqualSlices(c_int, &.{ 2, 0 }, back.gpus());
+    try std.testing.expectEqual(@as(c_int, 2), back.gpu_ordinal);
+    try std.testing.expect(back.ascii_only and !back.cpu_only);
+    try std.testing.expectEqual(@as(usize, 131072), back.ctx);
+    const all = parseConfig(try formatConfig(&buf, parseChoice("a", 2).?));
+    try std.testing.expectEqual(DeviceMode.multi_gpu, all.mode);
+    try std.testing.expectEqual(@as(usize, 0), all.gpus().len);
+    try std.testing.expect(parseConfig(try formatConfig(&buf, parseChoice("c", 2).?)).cpu_only);
+}
+
+test "config: old string format still reads" {
+    const one = parseConfig("{\n  \"device_mode\": \"single_gpu\",\n  \"gpu_ordinals\": \"1\",\n  \"ascii_only\": true,\n  \"ctx\": 32768\n}\n");
+    try std.testing.expectEqual(@as(c_int, 1), one.gpu_ordinal);
+    try std.testing.expect(one.ascii_only);
+    try std.testing.expectEqual(@as(usize, 32768), one.ctx);
+    const all = parseConfig("{\"device_mode\": \"multi_gpu\", \"gpu_ordinals\": \"all\", \"ascii_only\": false, \"ctx\": 0}");
+    try std.testing.expectEqual(DeviceMode.multi_gpu, all.mode);
+    try std.testing.expectEqual(@as(usize, 0), all.gpus().len);
+    const cpu = parseConfig("{\"device_mode\": \"cpu\", \"gpu_ordinals\": \"\", \"ascii_only\": false, \"ctx\": 0}");
+    try std.testing.expect(cpu.cpu_only);
+    // stray text the old wizard saved as-is: ignored, not device 0 by accident of parsing
+    const junk = parseConfig("{\"device_mode\": \"single_gpu\", \"gpu_ordinals\": \"x\", \"ctx\": -5}");
+    try std.testing.expectEqual(@as(usize, 0), junk.gpus().len);
+    try std.testing.expectEqual(@as(usize, 0), junk.ctx);
+}
+
+test "config: bad files and answers" {
+    try std.testing.expectEqual(DeviceMode.auto, parseConfig("not json").mode);
+    try std.testing.expectEqual(DeviceMode.auto, parseConfig("[1,2]").mode);
+    // a "cpu" string elsewhere no longer means CPU-only
+    try std.testing.expect(!parseConfig("{\"device_mode\": \"single_gpu\", \"note\": \"cpu\"}").cpu_only);
+    try std.testing.expectEqual(@as(usize, 0), parseConfig("{\"gpu_ordinals\": [0, -1]}").gpus().len);
+    try std.testing.expectEqual(@as(usize, 0), parseConfig("{\"gpu_ordinals\": [99999999999]}").gpus().len);
+    try std.testing.expect(parseChoice("2", 2) == null);
+    try std.testing.expect(parseChoice("x", 2) == null);
+    try std.testing.expect(parseChoice("0,0", 2) == null);
+    try std.testing.expect(parseChoice("1\"}", 2) == null);
+    try std.testing.expectEqual(@as(c_int, 1), parseChoice("1", 2).?.gpu_ordinal);
 }

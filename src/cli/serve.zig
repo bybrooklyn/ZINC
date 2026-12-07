@@ -50,6 +50,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var experts: ?[]const u8 = null;
     var spec_n: usize = 0;
     var gpu_spec: gpu_opt.Spec = if (saved.cpu_only) .{ .mode = .off } else .{ .ordinal = saved.gpu_ordinal };
+    if (saved.mode == .multi_gpu) try out.print("q4z: the config asks for several GPUs; serve runs on one (GPU {d})\n", .{saved.gpu_ordinal});
     var ascii_output = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
