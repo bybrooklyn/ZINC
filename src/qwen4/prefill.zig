@@ -100,7 +100,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
         const n = chunk.len;
         const p0 = st.pos;
         for (chunk, 0..) |tok, t| {
-            m.embed.row(tok, st.x[0..H]);
+            st.embed(m.embed, tok, p0 + t, st.x[0..H]);
             for (0..c.hc_count) |s| @memcpy(row(ch.streams, t, H4)[s * H ..][0..H], st.x[0..H]);
         }
         for (m.layers, st.layers, 0..) |*layer, *ls, li| {

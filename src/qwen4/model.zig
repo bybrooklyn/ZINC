@@ -289,7 +289,7 @@ pub const Model = struct {
         const H = c.hidden_size;
         if (token >= c.vocab_size) return Error.TokenOutOfRange;
 
-        self.embed.row(token, st.x[0..H]);
+        st.embed(self.embed, token, st.pos, st.x[0..H]);
         for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
         return self.stepFromStreams(st, token, want_logits, output);
     }

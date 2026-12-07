@@ -75,7 +75,7 @@ pub const Snapshot = struct {
     /// Put `st` back where it was at `save`. The caches must only have grown since.
     pub fn restore(self: *const Snapshot, st: *State) void {
         st.pos = self.pos;
-        st.spans.shrinkRetainingCapacity(self.spans_len);
+        st.truncateSpans(self.spans_len);
         for (self.layers, st.layers) |*l, *ls| {
             if (ls.gdn) |*g| {
                 @memcpy(g.s, l.gdn_s);

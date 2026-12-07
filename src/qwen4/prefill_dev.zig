@@ -146,7 +146,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         const n = chunk.len;
         const p0 = st.pos;
         for (chunk, 0..) |tok, t| {
-            m.embed.row(tok, st.x[0..H]);
+            st.embed(m.embed, tok, p0 + t, st.x[0..H]);
             for (0..c.hc_count) |s| @memcpy(row(ch.streams, t, H4)[s * H ..][0..H], st.x[0..H]);
         }
         try gpu.put(b.streams, ch.streams[0 .. n * H4]);

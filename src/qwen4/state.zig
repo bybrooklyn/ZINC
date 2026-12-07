@@ -31,8 +31,9 @@ pub const Hook = struct {
     f: *const fn (*anyopaque) anyerror!void,
 };
 
-/// An image's tokens in the sequence: from `start`, h x w merged patches (row-major).
-pub const Span = struct { start: usize, h: usize, w: usize };
+/// An image's tokens in the sequence: from `start`, h x w merged patches (row-major); their
+/// embeddings start at `emb` in State.img_emb.
+pub const Span = struct { start: usize, h: usize, w: usize, emb: usize = 0 };
 
 pub const State = struct {
     allocator: std.mem.Allocator,
@@ -41,6 +42,7 @@ pub const State = struct {
     /// Images in the sequence so far, in order (M-RoPE: their tokens get 2D positions and the
     /// rope position stops being the sequence index).
     spans: std.ArrayList(Span) = .empty,
+    img_emb: std.ArrayList(f32) = .empty, // the spans' encoder outputs, [token][hidden]
     pool: ?*Pool = null,
     /// Matrices resident here are multiplied on the GPU.
     gpu: ?*Gpu = null,
@@ -219,6 +221,7 @@ pub const State = struct {
         }
         self.idx_scores.deinit(self.allocator);
         self.spans.deinit(self.allocator);
+        self.img_emb.deinit(self.allocator);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -226,6 +229,7 @@ pub const State = struct {
     pub fn reset(self: *State, model: *const Model) void {
         self.pos = 0;
         self.spans.clearRetainingCapacity();
+        self.img_emb.clearRetainingCapacity();
         for (self.layers) |*ls| {
             if (ls.gdn) |*g| {
                 @memset(g.s, 0.0);
@@ -283,6 +287,38 @@ pub const State = struct {
             if (q.rows * q.cols >= par_threshold) return qmat.poolMatvec(p, q, x, y);
         }
         qmat.matvec(q, x, y);
+    }
+
+    /// An image at sequence index `start` (its pad tokens follow): h x w merged patches and
+    /// their embeddings [h * w][hidden] from the vision encoder.
+    pub fn addImage(self: *State, start: usize, h: usize, w: usize, emb: []const f32) !void {
+        if (self.spans.items.len > 0) {
+            const last = self.spans.items[self.spans.items.len - 1];
+            if (start < last.start + last.h * last.w) return error.InvalidImage;
+        }
+        try self.spans.append(self.allocator, .{ .start = start, .h = h, .w = w, .emb = self.img_emb.items.len });
+        errdefer _ = self.spans.pop();
+        try self.img_emb.appendSlice(self.allocator, emb);
+    }
+
+    /// Keep the first n images (snapshot restore, rewinds).
+    pub fn truncateSpans(self: *State, n: usize) void {
+        if (n >= self.spans.items.len) return;
+        self.img_emb.shrinkRetainingCapacity(self.spans.items[n].emb);
+        self.spans.shrinkRetainingCapacity(n);
+    }
+
+    /// The input embedding of `token` at sequence index `i`: the image's encoder output for
+    /// its pad tokens, the embedding table otherwise.
+    pub fn embed(self: *const State, table: mat.Mat, token: u32, i: usize, out: []f32) void {
+        for (self.spans.items) |sp| {
+            if (i < sp.start) break;
+            if (i < sp.start + sp.h * sp.w) {
+                @memcpy(out, self.img_emb.items[sp.emb + (i - sp.start) * out.len ..][0..out.len]);
+                return;
+            }
+        }
+        table.row(token, out);
     }
 
     /// The rope position (t, h, w) of sequence index `i` (the reference's get_rope_index):
@@ -352,4 +388,29 @@ test "rope positions around an image follow get_rope_index; text is plain rope" 
     st.ropeAt(.{ 12345, 12345, 12345 }, &c2, &s2);
     try std.testing.expectEqualSlices(f32, &c1, &c2);
     try std.testing.expectEqualSlices(f32, &s1, &s2);
+}
+
+test "image pad tokens take the image's embeddings; truncating spans drops them" {
+    const a = std.testing.allocator;
+    var st: State = undefined;
+    st.allocator = a;
+    st.spans = .empty;
+    st.img_emb = .empty;
+    defer st.spans.deinit(a);
+    defer st.img_emb.deinit(a);
+    var table = [_]f32{ 1, 1, 2, 2, 3, 3 }; // 3 tokens x 2 dims
+    const m: mat.Mat = .{ .enc = .f32, .rows = 3, .cols = 2, .data = std.mem.sliceAsBytes(&table) };
+    try st.addImage(1, 1, 2, &.{ 7, 7, 8, 8 }); // indices 1 and 2 are the image
+    var out: [2]f32 = undefined;
+    st.embed(m, 2, 0, &out);
+    try std.testing.expectEqualSlices(f32, &.{ 3, 3 }, &out);
+    st.embed(m, 2, 2, &out);
+    try std.testing.expectEqualSlices(f32, &.{ 8, 8 }, &out);
+    st.embed(m, 1, 3, &out);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 2 }, &out);
+    try std.testing.expectError(error.InvalidImage, st.addImage(2, 1, 1, &.{ 0, 0 })); // overlaps
+    st.truncateSpans(0);
+    try std.testing.expectEqual(@as(usize, 0), st.img_emb.items.len);
+    st.embed(m, 2, 2, &out);
+    try std.testing.expectEqualSlices(f32, &.{ 3, 3 }, &out);
 }

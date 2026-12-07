@@ -480,7 +480,7 @@ pub const Dev = struct {
         const E = c.num_experts;
         const gpu = d.gpu;
         gpu.stepBegin();
-        model.embed.row(token, st.x[0..H]);
+        st.embed(model.embed, token, st.pos, st.x[0..H]);
         for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
         try gpu.put(d.streams, st.streams);
         if (d.xc) |x| x.beginToken();
