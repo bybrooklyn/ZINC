@@ -119,7 +119,7 @@ pub const Calib = struct {
     pub fn load(gpa: std.mem.Allocator, bytes: []const u8, layers: usize, experts: usize, hidden: usize, inter: usize, fingerprint: u64) !Calib {
         if (bytes.len < @sizeOf(Header)) return error.BadCalib;
         const h = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
-        if (!std.mem.eql(u8, &h.magic, "Q4ZC") or h.layers != layers or h.experts != experts or h.hidden != hidden or h.inter != inter or h.fingerprint != fingerprint) return error.BadCalib;
+        if (!std.mem.eql(u8, &h.magic, "Q4ZC") or h.version != 1 or h.layers != layers or h.experts != experts or h.hidden != hidden or h.inter != inter or h.fingerprint != fingerprint) return error.BadCalib;
         var c = try init(gpa, layers, experts, hidden, inter);
         errdefer c.deinit();
         var at: usize = @sizeOf(Header);
@@ -130,6 +130,31 @@ pub const Calib = struct {
             at += dst.len;
         }
         if (at != bytes.len) return error.BadCalib;
+        // sums of squares: finite and not negative, or importance turns NaN
+        for ([_][]const f32{ c.gu, c.dn, c.all }) |s| {
+            for (s) |v| if (!std.math.isFinite(v) or v < 0) return error.BadCalib;
+        }
         return c;
     }
 };
+
+test "calib load: wrong version and non-finite statistics are refused" {
+    const a = std.testing.allocator;
+    var c = try Calib.init(a, 1, 2, 3, 4);
+    defer c.deinit();
+    const h: Calib.Header = .{ .layers = 1, .experts = 2, .hidden = 3, .inter = 4, .fingerprint = 9 };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    for ([_][]const u8{ std.mem.asBytes(&h), std.mem.sliceAsBytes(c.gu), std.mem.sliceAsBytes(c.dn), std.mem.sliceAsBytes(c.n), std.mem.sliceAsBytes(c.all), std.mem.sliceAsBytes(c.tokens) }) |p| try buf.appendSlice(a, p);
+    const b = buf.items;
+    var ok = try Calib.load(a, b, 1, 2, 3, 4, 9);
+    ok.deinit();
+
+    b[4] = 2; // version
+    try std.testing.expectError(error.BadCalib, Calib.load(a, b, 1, 2, 3, 4, 9));
+    b[4] = 1;
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -1 }) |v| {
+        @memcpy(b[@sizeOf(Calib.Header)..][0..4], std.mem.asBytes(&v)); // gu[0]
+        try std.testing.expectError(error.BadCalib, Calib.load(a, b, 1, 2, 3, 4, 9));
+    }
+}
