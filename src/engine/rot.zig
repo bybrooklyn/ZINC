@@ -5,7 +5,7 @@
 //! GPU kernels repeat (matvec.cu rotSign).
 const std = @import("std");
 
-/// The seed `q4z quant --rotate` writes (any value works; the file records it).
+/// The seed `zn quant --rotate` writes (any value works; the file records it).
 pub const default_seed: u64 = 0x5172_4f54_9e37_79b9;
 
 /// One layer's rotation: signs for gate_up's input (hidden) and down's input (inter).
