@@ -1935,3 +1935,7 @@ test "live streams stop on peer close and the fixture session can generate again
         try std.testing.expectEqualSlices(u32, expected, actual);
     }
 }
+
+test {
+    _ = @import("slots.zig");
+}

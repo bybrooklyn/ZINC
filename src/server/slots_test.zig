@@ -1,0 +1,268 @@
+const std = @import("std");
+const testing = std.testing;
+const qwen4 = @import("../qwen4/model.zig");
+const testdata = @import("../qwen4/testdata.zig");
+const Image = @import("../qwen4/session.zig").Image;
+const slots = @import("slots.zig");
+const Slots = slots.Slots;
+
+const Tiny = struct {
+    ckpt: qwen4.Checkpoint,
+    model: qwen4.Model,
+
+    fn init(self: *Tiny) !void {
+        self.ckpt = qwen4.Checkpoint.init(testing.allocator);
+        errdefer self.ckpt.deinit();
+        try self.ckpt.addSafetensors(testdata.model);
+        self.model = try qwen4.Model.init(testing.allocator, &self.ckpt, testdata.config);
+    }
+
+    fn deinit(self: *Tiny) void {
+        self.model.deinit();
+        self.ckpt.deinit();
+    }
+};
+
+/// One conversation's turns: the prompt grows by the reply (or another rendering of it).
+const Conv = struct {
+    prompt: std.ArrayList(u32) = .empty,
+    images: []const Image = &.{},
+    slot: ?*qwen4.Session = null,
+    turns: usize = 0,
+
+    fn deinit(c: *Conv) void {
+        c.prompt.deinit(testing.allocator);
+    }
+
+    /// Run a turn in `sl`; the reply equals a fresh session's. Returns the tokens reused.
+    fn turn(c: *Conv, sl: *Slots, settings: slots.Settings) !usize {
+        const gpa = testing.allocator;
+        const s = try sl.pick(c.prompt.items, c.images);
+        defer sl.finish();
+        const got = try s.generate(gpa, c.prompt.items, 4, null, .{});
+        defer gpa.free(got);
+        const reused = s.reused_tokens;
+        var fresh = try qwen4.Session.init(gpa, sl.model, null);
+        defer fresh.deinit();
+        fresh.st.gpu = settings.gpu;
+        fresh.st.dev = settings.dev;
+        fresh.st.trunk = settings.dev;
+        fresh.images = c.images;
+        const want = try fresh.generate(gpa, c.prompt.items, 4, null, .{});
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, got);
+        c.slot = s;
+        // even turns: the reply as generated; odd: re-rendered (the snapshot's prefix)
+        c.turns += 1;
+        if (c.turns % 2 == 1) try c.prompt.appendSlice(gpa, got) else try c.prompt.appendSlice(gpa, &.{ 5, 6 });
+        try c.prompt.append(gpa, 99);
+        return reused;
+    }
+};
+
+fn conv(tokens: []const u32) !Conv {
+    var c: Conv = .{};
+    try c.prompt.appendSlice(testing.allocator, tokens);
+    return c;
+}
+
+test "slots: two alternating conversations each reuse their own prefix" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var sl = try Slots.init(testing.allocator, &t.model, .{}, 3, std.math.maxInt(usize));
+    defer sl.deinit();
+    var a = try conv(&.{ 11, 22, 33, 44, 55 });
+    defer a.deinit();
+    var b = try conv(&.{ 3, 141, 59, 26, 5, 35 });
+    defer b.deinit();
+    for (0..4) |round| {
+        const ra = try a.turn(&sl, .{});
+        const rb = try b.turn(&sl, .{});
+        if (round == 0) {
+            try testing.expectEqual(@as(usize, 0), ra + rb);
+        } else {
+            try testing.expect(ra > 0 and rb > 0);
+        }
+        try testing.expect(a.slot.? != b.slot.?);
+    }
+    try testing.expectEqual(@as(u64, 0), sl.evictions);
+    const r = try sl.report(testing.allocator);
+    defer testing.allocator.free(r);
+    try testing.expect(std.mem.indexOf(u8, r, "\"requests\":4") != null);
+}
+
+test "slots: a third and fourth conversation evict the least recently used" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var sl = try Slots.init(testing.allocator, &t.model, .{}, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    var a = try conv(&.{ 11, 22, 33, 44, 55 });
+    defer a.deinit();
+    var b = try conv(&.{ 3, 141, 59, 26, 5, 35 });
+    defer b.deinit();
+    var c = try conv(&.{ 200, 201, 202 });
+    defer c.deinit();
+    var d = try conv(&.{ 7, 8, 9, 10 });
+    defer d.deinit();
+    _ = try a.turn(&sl, .{});
+    _ = try b.turn(&sl, .{});
+    _ = try a.turn(&sl, .{}); // b is now the least recently used
+    try testing.expectEqual(@as(usize, 0), try c.turn(&sl, .{}));
+    try testing.expectEqual(@as(u64, 1), sl.evictions);
+    try testing.expect(try a.turn(&sl, .{}) > 0); // a kept its slot
+    try testing.expectEqual(@as(usize, 0), try d.turn(&sl, .{})); // evicts c
+    try testing.expectEqual(@as(usize, 0), try b.turn(&sl, .{})); // b is gone: from scratch
+    try testing.expectEqual(@as(u64, 3), sl.evictions);
+}
+
+test "slots: over the budget the least recently used slots go, never the serving one" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var sl = try Slots.init(testing.allocator, &t.model, .{}, 3, std.math.maxInt(usize));
+    defer sl.deinit();
+    var a = try conv(&.{ 11, 22, 33, 44, 55 });
+    defer a.deinit();
+    var b = try conv(&.{ 3, 141, 59, 26, 5, 35 });
+    defer b.deinit();
+    _ = try a.turn(&sl, .{});
+    const one = sl.usedBytes();
+    try testing.expect(one > 0);
+    sl.budget = one + one / 2; // room for a only
+    _ = try b.turn(&sl, .{});
+    try testing.expectEqual(@as(u64, 1), sl.evictions);
+    try testing.expect(sl.usedBytes() <= sl.budget);
+    try testing.expectEqual(@as(usize, 0), try a.turn(&sl, .{})); // evicted: from scratch
+    // a budget too small for anything still serves (and keeps) the active slot
+    sl.budget = 0;
+    try testing.expect(try a.turn(&sl, .{}) > 0);
+    try testing.expectEqual(@as(usize, 1), live(&sl));
+}
+
+fn live(sl: *Slots) usize {
+    var n: usize = 0;
+    for (sl.sessions) |s| n += @intFromBool(s != null);
+    return n;
+}
+
+test "slots: a request never continues another conversation's state" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var sl = try Slots.init(testing.allocator, &t.model, .{}, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    var a = try conv(&.{ 11, 22, 33, 44, 55 });
+    defer a.deinit();
+    _ = try a.turn(&sl, .{});
+    _ = try a.turn(&sl, .{});
+    const a_hist = try testing.allocator.dupe(u32, a.slot.?.history.items);
+    defer testing.allocator.free(a_hist);
+    // shares a's first tokens, then differs: a free slot, from scratch, and a untouched
+    var b = try conv(&.{ 11, 22, 33, 77 });
+    defer b.deinit();
+    try testing.expectEqual(@as(usize, 0), try b.turn(&sl, .{}));
+    try testing.expect(b.slot.? != a.slot.?);
+    try testing.expectEqualSlices(u32, a_hist, a.slot.?.history.items);
+    // with no free slot the least recently used one (a) is reset, not continued
+    var c = try conv(&.{ 11, 22, 33, 45 });
+    defer c.deinit();
+    _ = try b.turn(&sl, .{});
+    try testing.expectEqual(@as(usize, 0), try c.turn(&sl, .{}));
+    try testing.expectEqual(@as(usize, 0), try a.turn(&sl, .{}));
+}
+
+test "slots: the same tokens with another image get their own slot" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    const H = t.model.cfg.hidden_size;
+    const emb = try gpa.alloc(f32, 4 * H);
+    defer gpa.free(emb);
+    for (emb, 0..) |*e, i| e.* = @sin(@as(f32, @floatFromInt(i)) * 0.37);
+    const img_a = [_]Image{.{ .start = 2, .h = 1, .w = 2, .emb = emb[0 .. 2 * H], .hash = 1 }};
+    const img_b = [_]Image{.{ .start = 2, .h = 1, .w = 2, .emb = emb[2 * H ..], .hash = 2 }};
+    var sl = try Slots.init(gpa, &t.model, .{}, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    var a = try conv(&.{ 11, 22, 7, 7, 33 });
+    defer a.deinit();
+    a.images = &img_a;
+    var b = try conv(&.{ 11, 22, 7, 7, 33 });
+    defer b.deinit();
+    b.images = &img_b;
+    for (0..3) |round| {
+        const ra = try a.turn(&sl, .{});
+        const rb = try b.turn(&sl, .{});
+        try testing.expect(a.slot.? != b.slot.?);
+        if (round > 0) try testing.expect(ra > 0 and rb > 0);
+    }
+    try testing.expectEqual(@as(u64, 0), sl.evictions);
+}
+
+test "slots: alternating conversations with a shared MTP drafter keep plain outputs" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var ckpt = qwen4.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(try @import("../qwen4/mtp.zig").tinyMtpFile(arena.allocator(), t.model.cfg));
+    var head = try qwen4.Mtp.init(gpa, &t.model, &ckpt);
+    defer head.deinit();
+    var drafter = try qwen4.spec.MtpDrafter.init(gpa, &head);
+    defer drafter.deinit(gpa);
+    const settings: slots.Settings = .{ .speculative = .{ .drafter = drafter.drafter(), .max_draft = 3 }, .prefill_chunk = 5 };
+    var sl = try Slots.init(gpa, &t.model, settings, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    var a = try conv(&.{ 11, 22, 33, 44, 55, 66, 77 });
+    defer a.deinit();
+    var b = try conv(&.{ 3, 141, 59, 26, 5, 35, 89, 79 });
+    defer b.deinit();
+    for (0..3) |round| {
+        const ra = try a.turn(&sl, settings);
+        const rb = try b.turn(&sl, settings);
+        if (round > 0) try testing.expect(ra > 0 and rb > 0);
+    }
+    try testing.expect(a.slot.?.spec_stats.drafted > 0);
+}
+
+test "slots: on the GPU-resident trunk each slot's GDN state goes up for its decode only" {
+    const gpa = testing.allocator;
+    const gpu = qwen4.Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try @import("../qwen4/offload.zig").upload(gpu, &t.model, .{ .reserve = 0 });
+    const dev = try qwen4.devstep.Dev.init(gpa, gpu, &t.model);
+    defer dev.deinit();
+    const settings: slots.Settings = .{ .gpu = gpu, .dev = dev };
+    var sl = try Slots.init(gpa, &t.model, settings, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    var a = try conv(&.{ 11, 22, 33, 44, 55 });
+    defer a.deinit();
+    var b = try conv(&.{ 3, 141, 59, 26, 5, 35 });
+    defer b.deinit();
+    // each reply equals a fresh session's on the same Dev: b's decode never sees a's state
+    for (0..3) |round| {
+        const ra = try a.turn(&sl, settings);
+        const rb = try b.turn(&sl, settings);
+        if (round > 0) try testing.expect(ra > 0 and rb > 0);
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "slots: the default budget holds one conversation at least, n at most" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const one = slots.perConversation(&t.model, 1024);
+    try testing.expect(one > 0);
+    try testing.expectEqual(one, slots.defaultBudget(&t.model, 1024, 3, 0));
+    try testing.expectEqual(3 * one, slots.defaultBudget(&t.model, 1024, 3, std.math.maxInt(usize)));
+    try testing.expectEqual(2 * one, slots.defaultBudget(&t.model, 1024, 3, 4 * one));
+}

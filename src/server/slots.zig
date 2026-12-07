@@ -1,0 +1,282 @@
+//! Conversation slots: up to N Sessions over one Model, Pool and GPU, so two agents taking
+//! turns each keep their own prefix instead of evicting the other's. A prompt goes to the
+//! slot whose history (or last prompt) is its longest exact token prefix, else to a free
+//! slot, else to the least recently used one, reset. One request at a time (model_lock):
+//! this is about state, not concurrency.
+//!
+//! Device step: Dev keeps one set of GDN buffers, not one per state. A Session pushes its
+//! GDN state up before decode and pulls it back after (resident prefill does the same around
+//! its chunks), so between requests every slot's state is on the host and the next slot's
+//! push overwrites the buffers. The MTP drafter is shared too: its cache follows whichever
+//! slot ran last and resets when the prefix differs (drafts are verified either way).
+const std = @import("std");
+const qwen4 = @import("../qwen4/model.zig");
+const Session = qwen4.Session;
+const Image = @import("../qwen4/session.zig").Image;
+
+/// What every slot's Session gets (serve's settings).
+pub const Settings = struct {
+    pool: ?*qwen4.Pool = null,
+    max_context: usize = 32768,
+    speculative: ?qwen4.spec.Options = null,
+    disk: @FieldType(Session, "disk") = null,
+    output: ?qwen4.RestrictedOutput = null,
+    gpu: @FieldType(qwen4.State, "gpu") = null,
+    dev: @FieldType(qwen4.State, "dev") = null,
+    prefill_chunk: usize = 512,
+};
+
+/// A slot's figures as of its last request (read by /health without the model lock).
+pub const Stat = struct {
+    live: bool = false,
+    tokens: usize = 0, // history length
+    kv_bytes: usize = 0, // KV pages of its state and snapshot, shared ones once
+    state_bytes: usize = 0, // recurrent state, its snapshot copy included
+    reused: usize = 0, // prompt tokens the last request skipped
+    requests: u64 = 0,
+    used: u64 = 0, // LRU tick
+    gen: u64 = 0, // the session's counters, summed into the totals
+    reuses: u64 = 0,
+    loads: u64 = 0,
+};
+
+pub const Slots = struct {
+    gpa: std.mem.Allocator,
+    model: *const qwen4.Model,
+    settings: Settings,
+    sessions: []?Session,
+    stats: []Stat,
+    /// Bytes all slots may hold (KV plus recurrent state); the serving slot always stays.
+    budget: usize,
+    clock: u64 = 0,
+    active: ?usize = null,
+    evictions: u64 = 0,
+    retired: Stat = .{}, // counters of evicted sessions
+    lock: std.atomic.Mutex = .unlocked, // guards stats, retired, evictions
+
+    pub fn init(gpa: std.mem.Allocator, model: *const qwen4.Model, settings: Settings, n: usize, budget: usize) !Slots {
+        const sessions = try gpa.alloc(?Session, @max(1, n));
+        errdefer gpa.free(sessions);
+        @memset(sessions, null);
+        const stats = try gpa.alloc(Stat, sessions.len);
+        @memset(stats, .{});
+        return .{ .gpa = gpa, .model = model, .settings = settings, .sessions = sessions, .stats = stats, .budget = budget };
+    }
+
+    pub fn deinit(self: *Slots) void {
+        for (self.sessions) |*s| if (s.*) |*x| x.deinit();
+        self.gpa.free(self.sessions);
+        self.gpa.free(self.stats);
+    }
+
+    /// The session for `prompt` (with `images`, set on it), made or reset as needed; call
+    /// finish after generating.
+    pub fn pick(self: *Slots, prompt: []const u32, images: []const Image) !*Session {
+        var best: ?usize = null;
+        var best_len: usize = 0;
+        var free: ?usize = null;
+        var lru: usize = 0;
+        for (self.sessions, 0..) |*s, i| {
+            const x = &(s.* orelse {
+                if (free == null) free = i;
+                continue;
+            });
+            const h = prefixLen(x.history.items, prompt);
+            const p = prefixLen(x.snap_tokens.items, prompt);
+            const spans = x.st.spans.items.len;
+            const snap_spans = if (x.snap) |sn| @min(sn.spans_len, spans) else 0;
+            const n = @max(
+                if (h > 0 and imagesMatch(x, images, h, spans)) h else 0,
+                if (p > 0 and imagesMatch(x, images, p, snap_spans)) p else 0,
+            );
+            if (n > best_len) {
+                best_len = n;
+                best = i;
+            }
+            if (self.stats[i].used < self.stats[lru].used or self.sessions[lru] == null) lru = i;
+        }
+        const i = best orelse free orelse lru;
+        if (best == null and self.sessions[i] != null) self.evict(i);
+        if (self.sessions[i] == null) self.sessions[i] = try self.make();
+        self.clock += 1;
+        self.active = i;
+        self.stats[i].used = self.clock;
+        self.enforce(i); // room for the prefill
+        const s = &self.sessions[i].?;
+        s.images = images;
+        return s;
+    }
+
+    /// After a request on the active slot (errors too): record its figures, keep the budget.
+    pub fn finish(self: *Slots) void {
+        const i = self.active orelse return;
+        self.record(i);
+        self.enforce(i);
+    }
+
+    fn make(self: *Slots) !Session {
+        const c = self.settings;
+        var s = try Session.init(self.gpa, self.model, c.pool);
+        s.max_context = c.max_context;
+        s.speculative = c.speculative;
+        s.disk = c.disk;
+        s.output = c.output;
+        s.st.gpu = c.gpu;
+        s.st.dev = c.dev;
+        s.st.trunk = c.dev;
+        s.st.prefill_chunk = c.prefill_chunk;
+        return s;
+    }
+
+    fn record(self: *Slots, i: usize) void {
+        const s = &self.sessions[i].?;
+        const kv = kvBytes(s);
+        const fixed = stateBytes(s);
+        self.take();
+        defer self.lock.unlock();
+        const st = &self.stats[i];
+        st.* = .{ .live = true, .tokens = s.history.items.len, .kv_bytes = kv, .state_bytes = fixed, .reused = s.reused_tokens, .requests = st.requests + 1, .used = st.used, .gen = s.tokens_generated, .reuses = s.prefix_reuses, .loads = s.disk_loads };
+    }
+
+    fn evict(self: *Slots, i: usize) void {
+        self.sessions[i].?.deinit();
+        self.sessions[i] = null;
+        if (self.active == i) self.active = null;
+        self.take();
+        defer self.lock.unlock();
+        const st = self.stats[i];
+        self.retired.gen += st.gen;
+        self.retired.reuses += st.reuses;
+        self.retired.loads += st.loads;
+        self.evictions += 1;
+        self.stats[i] = .{};
+    }
+
+    /// Bytes the live slots hold now (walks the states: under the model lock only).
+    pub fn usedBytes(self: *Slots) usize {
+        var n: usize = 0;
+        for (self.sessions) |*s| if (s.*) |*x| {
+            n += kvBytes(x) + stateBytes(x);
+        };
+        return n;
+    }
+
+    /// Evict least recently used slots other than `keep` while over budget.
+    fn enforce(self: *Slots, keep: usize) void {
+        while (self.usedBytes() > self.budget) {
+            var victim: ?usize = null;
+            for (self.sessions, 0..) |s, i| {
+                if (s == null or i == keep) continue;
+                if (victim == null or self.stats[i].used < self.stats[victim.?].used) victim = i;
+            }
+            self.evict(victim orelse return);
+        }
+    }
+
+    fn take(self: *Slots) void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    /// The slots and totals as JSON fields (no braces), for /health.
+    pub fn report(self: *Slots, alloc: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        self.take();
+        defer self.lock.unlock();
+        var t = self.retired;
+        var held: usize = 0;
+        try out.appendSlice(alloc, "\"sessions\":[");
+        for (self.stats, 0..) |st, i| {
+            t.gen += st.gen;
+            t.reuses += st.reuses;
+            t.loads += st.loads;
+            held += st.kv_bytes + st.state_bytes;
+            try out.print(alloc, "{s}{{\"slot\":{d},\"live\":{},\"tokens\":{d},\"kv_bytes\":{d},\"state_bytes\":{d},\"reused_tokens\":{d},\"requests\":{d},\"last_used\":{d}}}", .{ if (i > 0) "," else "", i, st.live, st.tokens, st.kv_bytes, st.state_bytes, st.reused, st.requests, st.used });
+        }
+        try out.print(alloc, "],\"session_bytes\":{d},\"session_budget\":{d},\"session_evictions\":{d},\"prefix_reuses\":{d},\"disk_cache_loads\":{d},\"tokens_generated\":{d}", .{ held, self.budget, self.evictions, t.reuses, t.loads, t.gen });
+        return out.toOwnedSlice(alloc);
+    }
+};
+
+/// Whether the first `spans` images in s's state are the prompt's images before `upto`, as
+/// Session checks before reusing (pad tokens are the same for every image).
+fn imagesMatch(s: *const Session, images: []const Image, upto: usize, spans: usize) bool {
+    var n: usize = 0;
+    for (images) |img| {
+        if (img.start >= upto) break;
+        if (n >= spans or n >= s.img_hashes.items.len or s.img_hashes.items[n] != img.hash or s.st.spans.items[n].start != img.start) return false;
+        n += 1;
+    }
+    return n == spans or s.st.spans.items[n].start >= upto;
+}
+
+/// prefix.len if it starts prompt (an exact retry included), else 0.
+fn prefixLen(prefix: []const u32, prompt: []const u32) usize {
+    if (prefix.len == 0 or prefix.len > prompt.len) return 0;
+    return if (std.mem.eql(u32, prefix, prompt[0..prefix.len])) prefix.len else 0;
+}
+
+/// KV page bytes of a session's state and snapshot; a page both hold counts once.
+pub fn kvBytes(s: *Session) usize {
+    var n: usize = 0;
+    for (s.st.layers, 0..) |*ls, li| {
+        const as = if (ls.attn) |*a| a else continue;
+        const snap = if (s.snap) |*sn| sn.layers[li].kv else null;
+        for (as.rows(), 0..) |r, j| {
+            n += r.heldBytes();
+            const sr = (snap orelse continue)[j];
+            for (sr.pages.items, 0..) |p, k| {
+                if (k >= r.pages.items.len or r.pages.items[k] != p) n += sr.pageBytes();
+            }
+        }
+    }
+    return n;
+}
+
+/// Recurrent (GDN) state bytes, doubled for the snapshot's copy once there is one.
+fn stateBytes(s: *const Session) usize {
+    var n: usize = 0;
+    for (s.st.layers) |ls| if (ls.gdn) |g| {
+        n += (g.s.len + g.hist.len) * @sizeOf(f32);
+    };
+    return if (s.snap != null) 2 * n else n;
+}
+
+/// Bytes one conversation of `ctx` tokens holds: BF16 K and V of every attention layer,
+/// plus the recurrent state twice (the snapshot's copy).
+pub fn perConversation(model: *const qwen4.Model, ctx: usize) usize {
+    const c = &model.cfg;
+    var kv: usize = 0;
+    var rec: usize = 0;
+    const cd = 2 * c.num_k_heads * c.k_head_dim + c.num_v_heads * c.v_head_dim;
+    for (model.layers) |l| switch (l.kind) {
+        .indexed_attention => kv += 2 * 2 * c.num_kv_heads * c.head_dim,
+        .linear_attention => rec += (c.num_v_heads * c.k_head_dim * c.v_head_dim + (c.conv_kernel - 1) * cd) * @sizeOf(f32),
+    };
+    return ctx * kv + 2 * rec;
+}
+
+/// The default budget: half the RAM free after loading, at least one full conversation,
+/// at most `n` of them.
+pub fn defaultBudget(model: *const qwen4.Model, ctx: usize, n: usize, avail: usize) usize {
+    const one = perConversation(model, ctx);
+    return std.math.clamp(avail / 2, one, one * @max(1, n));
+}
+
+/// MemAvailable from /proc/meminfo in bytes (unknown: the most there could be).
+pub fn availableRam(io: std.Io) usize {
+    var buf: [4096]u8 = undefined;
+    const raw = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buf) catch return std.math.maxInt(usize);
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
+        var it = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \t");
+        const kb = std.fmt.parseInt(usize, it.next() orelse break, 10) catch break;
+        return kb * 1024;
+    }
+    return std.math.maxInt(usize);
+}
+
+test {
+    _ = @import("slots_test.zig");
+}
