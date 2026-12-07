@@ -89,7 +89,31 @@ test "fuzz: chat over a socket through the tiny model" {
     defer session.deinit();
     session.max_context = 256;
     const cfg: http.ServerConfig = .{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = 2, .api_key = "k", .read_timeout_ms = 2000 };
-    try fuzz.run("http_model", req_seeds[4..7], .{ .iters = 40 }, cfg, socketOne);
+    const chat_fuzz = @import("../tok/chat_fuzz.zig");
+    var cases = try chat_fuzz.seeds(gpa);
+    defer cases.deinit();
+    var bodies: std.ArrayList([]const u8) = .empty;
+    defer bodies.deinit(gpa);
+    for (cases.value.array.items) |c| try bodies.append(gpa, c.object.get("request").?.string);
+    try bodies.appendSlice(gpa, &.{ "{\"stream\":true,\"max_tokens\":2,\"stop\":[\"a\"],\"seed\":1,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}", "{\"stream\":true,\"input\":\"abc\",\"stream_options\":{\"include_usage\":true}}" });
+    var ctx: ModelCtx = .{ .cfg = cfg };
+    try fuzz.run("http_model", bodies.items, .{ .iters = 30, .json = true }, &ctx, modelOne);
+    if (fuzz.itersFor(30) > 1000) std.debug.print("http_model: {d} of {d} replies were 200\n", .{ ctx.ok, ctx.n });
+}
+
+const ModelCtx = struct { cfg: http.ServerConfig, ok: usize = 0, n: usize = 0 };
+
+/// One body to each chat route, framed by EOF.
+fn modelOne(c: *ModelCtx, a: std.mem.Allocator, body: []const u8) !void {
+    for ([_][]const u8{ "/v1/chat/completions", "/v1/messages", "/v1/responses" }) |route| {
+        const req = try std.mem.concat(a, u8, &.{ "POST ", route, " HTTP/1.1\r\nHost: localhost\r\nx-api-key: k\r\n\r\n", body });
+        defer a.free(req);
+        const reply = try exchange(a, c.cfg, req);
+        defer std.testing.allocator.free(reply);
+        if (!std.mem.startsWith(u8, reply, "HTTP/1.1 ")) return error.Invariant;
+        c.n += 1;
+        c.ok += @intFromBool(std.mem.startsWith(u8, reply, "HTTP/1.1 200"));
+    }
 }
 
 fn formatOne(_: void, a: std.mem.Allocator, in: []const u8) !void {
