@@ -490,6 +490,7 @@ pub const Dev = struct {
         const E = c.num_experts;
         const gpu = d.gpu;
         gpu.stepBegin();
+        errdefer gpu.segAbort(); // no half-recorded segment outlives a failed step
         st.embed(model.embed, token, st.pos, st.x[0..H]);
         for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
         try gpu.put(d.streams, st.streams);

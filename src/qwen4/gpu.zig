@@ -413,7 +413,7 @@ pub const Gpu = struct {
 
     /// Drop an open segment after an error: end a capture (its launches never ran) and
     /// forget buffered launches.
-    fn segAbort(self: *Gpu) void {
+    pub fn segAbort(self: *Gpu) void {
         if (self.mode == .capturing) B.graphDestroy(B.captureEnd(self.stream));
         self.mode = .direct;
         self.pend.clearRetainingCapacity();
