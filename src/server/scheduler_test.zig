@@ -200,3 +200,49 @@ test "scheduler: a small prefix budget evicts and stays bounded" {
     try testing.expect(s.cache.held <= s.cache.budget);
     try testing.expectEqual(@as(usize, 1), s.cache.entries.items.len);
 }
+
+test "scheduler: tokens a second for 1, 2, 4 streams (ZINC_BENCH_BATCH=1)" {
+    if (std.c.getenv("ZINC_BENCH_BATCH") == null) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    for ([_]bool{ false, true }) |on_gpu| {
+        var rig: Rig = undefined;
+        rig.init(gpa, on_gpu) catch continue;
+        defer rig.deinit();
+        // every token but EOS: each stream runs its 400
+        var ids: [319]u32 = undefined;
+        for (&ids, 0..) |*x, i| x.* = @intCast(if (i < 7) i else i + 1);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var set = rig.settings();
+        set.output = try engine.RestrictedOutput.init(arena.allocator(), &ids);
+        var slots = try Slots.init(gpa, &rig.model, set, 4, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+        defer s.destroy();
+        try s.start();
+        { // the session alone, without the scheduler
+            var x = try Session.init(gpa, &rig.model, null);
+            defer x.deinit();
+            x.st.gpu = rig.gpu;
+            x.st.dev = rig.dev;
+            x.st.trunk = rig.dev;
+            x.output = set.output;
+            const t0 = std.Io.Timestamp.now(testing.io, .awake).nanoseconds;
+            const out = try x.generate(gpa, long[0..8], 400, null, .{});
+            defer gpa.free(out);
+            const ns: f64 = @floatFromInt(std.Io.Timestamp.now(testing.io, .awake).nanoseconds - t0);
+            std.debug.print("{s} session alone: {d} tokens, {d:.0} tok/s\n", .{ if (on_gpu) "gpu" else "host", out.len, @as(f64, @floatFromInt(out.len)) / ns * 1e9 });
+        }
+        for ([_]usize{ 1, 2, 4 }) |n| {
+            var cs: [4]Client = undefined;
+            for (cs[0..n], 0..) |*c, i| c.* = .{ .prompt = long[i .. i + 8], .max = 400 };
+            defer for (cs[0..n]) |*c| c.got.deinit(gpa);
+            const t0 = std.Io.Timestamp.now(testing.io, .awake).nanoseconds;
+            try runAll(s, &rig.model, cs[0..n]);
+            const ns: f64 = @floatFromInt(std.Io.Timestamp.now(testing.io, .awake).nanoseconds - t0);
+            var toks: usize = 0;
+            for (cs[0..n]) |*c| toks += c.got.items.len;
+            std.debug.print("{s} {d} streams: {d} tokens, {d:.0} tok/s\n", .{ if (on_gpu) "gpu" else "host", n, toks, @as(f64, @floatFromInt(toks)) / ns * 1e9 });
+        }
+    }
+}
