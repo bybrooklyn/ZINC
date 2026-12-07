@@ -13,6 +13,7 @@ const Sig = struct { size: u64, mtime: i96, inode: u64 };
 pub const Snapshot = std.StringHashMapUnmanaged(Sig);
 
 pub const max_files = 256;
+pub const max_walk = 100_000;
 
 /// `<base>/workspaces/<conversation>/`, created; ids are [A-Za-z0-9_-]{1,128}.
 pub fn workspaceDir(a: std.mem.Allocator, io: std.Io, base: []const u8, conversation: []const u8) ![]u8 {
@@ -40,17 +41,25 @@ fn openRegular(io: std.Io, dir: std.Io.Dir, name: [:0]const u8) ?std.Io.File {
     return f;
 }
 
+/// Regular files under `root`; unreadable dirs are skipped and the walk stops at `max_walk`
+/// entries or any other error, so code in the sandbox cannot break later runs.
 pub fn snapshot(ar: std.mem.Allocator, io: std.Io, root: []const u8) !Snapshot {
     var s: Snapshot = .empty;
     var d = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer d.close(io);
-    var w = try d.walk(ar);
+    var w = try d.walkSelectively(ar);
     defer w.deinit();
-    while (try w.next(io)) |e| {
+    var seen: usize = 0;
+    while (w.next(io) catch null) |e| : (seen += 1) {
+        if (seen >= max_walk) break;
+        if (e.kind == .directory) {
+            w.enter(io, e) catch {};
+            continue;
+        }
         if (e.kind != .file and e.kind != .unknown) continue;
         const f = openRegular(io, e.dir, e.basename) orelse continue;
         defer f.close(io);
-        const st = try f.stat(io);
+        const st = f.stat(io) catch continue;
         try s.put(ar, try ar.dupe(u8, e.path), .{ .size = st.size, .mtime = st.mtime.nanoseconds, .inode = st.inode });
     }
     return s;

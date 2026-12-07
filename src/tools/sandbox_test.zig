@@ -74,6 +74,7 @@ test "sandbox: no $HOME, ~/.zinc or other files; the workspace is writable and r
     const home = std.mem.span(std.c.getenv("HOME") orelse "/root");
     const code = try std.fmt.allocPrint(t.allocator,
         \\import os
+        \\print("env", "HOME=" in open("/proc/1/environ").read())
         \\for p in ("{s}", "{s}/.zinc", "/etc/passwd", "/home", "/root", "/var", "/run"):
         \\    print(p, os.path.exists(p))
         \\open("out.txt", "w").write("made here")
@@ -88,6 +89,7 @@ test "sandbox: no $HOME, ~/.zinc or other files; the workspace is writable and r
     defer r.deinit(t.allocator);
     try t.expectEqualStrings("", r.stderr);
     var lines = std.mem.splitScalar(u8, r.stdout, '\n');
+    try t.expectEqualStrings("env False", lines.next().?); // bwrap (pid 1) got none of our env
     for (0..7) |_| try t.expect(std.mem.endsWith(u8, lines.next().?, " False"));
     try t.expectEqualStrings("usr read-only", lines.next().?);
     try t.expectEqual(@as(usize, 2), r.files.len); // not old.txt, not the symlink
@@ -154,4 +156,18 @@ test "sandbox: workspace ids cannot escape" {
     try tmp.dir.access(t.io, "workspaces/conv-1_a", .{});
     for ([_][]const u8{ "", "..", "../x", "a/b", "a b" }) |bad|
         try t.expectError(error.BadConversationId, sb.workspaceDir(t.allocator, t.io, base, bad));
+}
+
+test "sandbox: an unreadable dir in the workspace does not break this or later runs" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var r = try w.run(.bash, "mkdir d && echo x > d/f && chmod 000 d && echo ok > top", .{});
+    defer r.deinit(t.allocator);
+    try t.expectEqual(@as(i32, 0), r.exit_code);
+    try t.expectEqual(@as(usize, 1), r.files.len);
+    try t.expectEqualStrings("top", r.files[0].name);
+    var again = try w.run(.bash, "chmod 700 d; cat d/f", .{});
+    defer again.deinit(t.allocator);
+    try t.expectEqualStrings("x\n", again.stdout);
 }

@@ -119,7 +119,7 @@ fn serve(f: *Fake, c: std.c.fd_t) !void {
     }
     const name = m.object.get("params").?.object.get("name").?.string;
     if (std.mem.eql(u8, name, "sleep")) {
-        var ts: std.c.timespec = .{ .sec = 2, .nsec = 0 };
+        var ts: std.c.timespec = .{ .sec = 1, .nsec = 0 };
         _ = std.c.nanosleep(&ts, null);
         return;
     }

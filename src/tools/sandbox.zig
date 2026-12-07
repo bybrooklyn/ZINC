@@ -108,7 +108,10 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
     defer std.Io.Dir.cwd().deleteFile(io, code_path) catch {};
 
     const argv = try buildArgv(ar, bwrap, prlimit, work, code_path, o);
-    var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+    // bwrap is pid 1 inside, and its /proc/1/environ is readable: give it nothing of ours.
+    var env = std.process.Environ.Map.init(ar);
+    try env.put("PATH", "/usr/bin:/bin");
+    var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     var err: std.ArrayList(u8) = .empty;
