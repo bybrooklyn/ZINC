@@ -29,6 +29,7 @@ pub const Opts = struct {
     hook: ?Hook = null,
     max_pixels: usize = image.default_max_pixels,
     cache: ?*Cache = null,
+    log: bool = false, // a line per encode: path, size, time
 };
 
 /// The last few encoded images (a chat resends its images every turn), by bytes and budget.
@@ -158,7 +159,9 @@ pub fn run(a: std.mem.Allocator, v: *const vision.Vision, p: *Plan, ids: []const
         } else {
             store[k] = try a.alloc(f32, h * w * v.c.out);
             stored += 1;
-            try v.encodeWith(a, .{ .pool = o.pool, .gpu = o.gpu, .hook = o.hook }, one.patches, one.gh, one.gw, store[k]);
+            const t0 = Gpu.now();
+            const path = try v.encodeWith(a, .{ .pool = o.pool, .gpu = o.gpu, .hook = o.hook }, one.patches, one.gh, one.gw, store[k]);
+            if (o.log) std.debug.print("zn: image {d}x{d} patches ({d} tokens) encoded on the {s} in {d} ms\n", .{ one.gh, one.gw, h * w, @tagName(path), (Gpu.now() - t0) / 1_000_000 });
             if (o.cache) |c| c.put(one.key, h, w, store[k]);
         }
         imgs[k] = .{ .start = out_ids.items.len, .h = h, .w = w, .emb = store[k], .hash = one.hash };

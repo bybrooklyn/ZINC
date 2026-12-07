@@ -138,6 +138,11 @@ fn cpuPool(cfg: ServerConfig) ?*engine.Pool {
     return if (cfg.loaded_model) |lm| lm.st.pool else null;
 }
 
+fn maxContext(cfg: ServerConfig) usize {
+    if (cfg.slots) |sl| return sl.settings.max_context;
+    return if (cfg.loaded_model) |lm| lm.max_context else 0;
+}
+
 fn gpuOf(cfg: ServerConfig) ?*engine.Gpu {
     if (cfg.slots) |sl| return sl.settings.gpu;
     return if (cfg.loaded_model) |lm| lm.st.gpu else null;
@@ -736,7 +741,7 @@ const Prompt = struct {
 };
 
 fn imageOpts(cfg: ServerConfig, hook: ?engine.Hook) engine.vision_input.Opts {
-    return .{ .pool = cpuPool(cfg), .gpu = gpuOf(cfg), .hook = hook, .max_pixels = cfg.image_max_pixels, .cache = cfg.image_cache };
+    return .{ .pool = cpuPool(cfg), .gpu = gpuOf(cfg), .hook = hook, .max_pixels = cfg.image_max_pixels, .cache = cfg.image_cache, .log = cfg.io != null };
 }
 
 /// Decode and resize the prompt's images: a bad one is refused here, before any encoding.
@@ -1824,6 +1829,11 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
             return;
         };
         defer if (plan) |*p| p.deinit(alloc);
+        // too long is a 400 before the stream starts (the UI shows no error chunk)
+        if (plan) |p| if (prompt.ids.len - p.ones.len + engine.vision_input.tokens(p, cfg.vision.?) >= maxContext(cfg)) {
+            reportChatFailure(fd, api_now, error.ContextTooLong, false);
+            return;
+        };
         // an encode takes seconds (minutes on the CPU): headers first, then progress
         var prog: ImageProgress = .{ .ka = .{ .fd = fd, .api = api_now }, .progress = api_now == .openai and wantsProgress(req_root), .t0 = nowMs() };
         if (plan) |p| if (p.work() > 0) {

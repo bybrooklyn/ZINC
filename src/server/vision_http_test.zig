@@ -168,6 +168,13 @@ test "a UI-shaped screenshot request streams progress, then a reply; a cached re
     defer gpa.free(r3);
     try std.testing.expectStringStartsWith(r3, "HTTP/1.1 400");
     try std.testing.expect(std.mem.indexOf(u8, r3, "could not be decoded") != null);
+
+    // image tokens past the context: a 400 too, not an error inside a started stream
+    session.max_context = 64;
+    const r4 = try exchange(gpa, cfg, req);
+    defer gpa.free(r4);
+    try std.testing.expectStringStartsWith(r4, "HTTP/1.1 400");
+    try std.testing.expect(std.mem.indexOf(u8, r4, "context limit") != null);
 }
 
 test "the default budget keeps a screenshot near 1024 image tokens; larger budgets give more" {

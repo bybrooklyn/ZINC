@@ -51,7 +51,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const gpu: ?*engine.Gpu = if (use_gpu) try engine.Gpu.init(gpa, 0) else null;
     defer if (gpu) |g| g.deinit();
     const t0 = engine.Gpu.now();
-    try v.encodeWith(arena, .{ .pool = pool, .gpu = gpu }, frame, gh, gw, got);
+    if (gpu) |g| {
+        if (!try engine.vision_gpu.encode(&v, arena, g, .{ .pool = pool }, frame, gh, gw, got)) {
+            try out.writeAll("zn vision-check: the GPU tower did not run (see above)\n");
+            return 1;
+        }
+    } else try v.encode(arena, pool, frame, gh, gw, got);
     const ms = @as(f64, @floatFromInt(engine.Gpu.now() - t0)) / 1e6;
     var worst: f32 = 0;
     var norm: f32 = 0;
@@ -66,7 +71,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         ng += g * g;
     }
     const cosine = dot / @sqrt(nw * ng);
-    try out.print("vision {d}x{d} patches in {d:.0} ms: max |diff| {d:.5} (|ref| max {d:.3}), cosine {d:.6}\n", .{ gh, gw, ms, worst, norm, cosine });
+    try out.print("vision ({s}) {d}x{d} patches in {d:.0} ms: max |diff| {d:.5} (|ref| max {d:.3}), cosine {d:.6}\n", .{ if (gpu != null) "gpu" else "cpu", gh, gw, ms, worst, norm, cosine });
     try out.flush();
     return if (cosine > 0.999) 0 else 1;
 }

@@ -34,9 +34,9 @@ pub fn main(init: std.process.Init) !void {
         const px = try engine.vision_rand.patches(a, 2, c, g[0], g[1]);
         const out = try a.alloc(f32, g[0] * g[1] / 4 * c.out);
         const t0 = engine.Gpu.now();
-        try v.encodeWith(a, .{ .pool = pool, .gpu = gpu }, px, g[0], g[1], out);
+        const path = try v.encodeWith(a, .{ .pool = pool, .gpu = gpu }, px, g[0], g[1], out);
         const ms = @as(f64, @floatFromInt(engine.Gpu.now() - t0)) / 1e6;
-        try w.interface.print("{d}x{d} ({d} patches, {d} tokens), {d} layers, {s}: {d:.0} ms\n", .{ g[0], g[1], g[0] * g[1], g[0] * g[1] / 4, c.depth, if (gpu != null) "gpu" else "cpu", ms });
+        try w.interface.print("{d}x{d} ({d} patches, {d} tokens), {d} layers, {s}: {d:.0} ms\n", .{ g[0], g[1], g[0] * g[1], g[0] * g[1] / 4, c.depth, @tagName(path), ms });
         try w.interface.flush();
     }
 }

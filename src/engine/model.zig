@@ -31,6 +31,7 @@ pub const vision = @import("vision.zig");
 pub const image = @import("image.zig");
 pub const vision_input = @import("vision_input.zig");
 pub const vision_rand = @import("vision_rand.zig");
+pub const vision_gpu = @import("vision_gpu.zig");
 pub const Trace = state.Trace;
 pub const Hook = state.Hook;
 pub const Pool = @import("pool.zig").Pool;

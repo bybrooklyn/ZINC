@@ -149,18 +149,24 @@ pub const Vision = struct {
         hook: ?Hook = null,
     };
 
+    pub const Path = enum { cpu, gpu };
+
     pub fn encode(v: *const Vision, a: std.mem.Allocator, pool: ?*Pool, patches: []const f32, gh: usize, gw: usize, out: []f32) !void {
-        return v.encodeWith(a, .{ .pool = pool }, patches, gh, gw, out);
+        _ = try v.encodeWith(a, .{ .pool = pool }, patches, gh, gw, out);
     }
 
     /// One image: `patches` [gh * gw][3 * P * P] in 2x2-merge-block order (as the preprocessor
     /// lays them out), gh and gw in patches (even). `out` gets [gh * gw / 4][c.out].
-    pub fn encodeWith(v: *const Vision, a: std.mem.Allocator, o: Opts, patches: []const f32, gh: usize, gw: usize, out: []f32) !void {
+    pub fn encodeWith(v: *const Vision, a: std.mem.Allocator, o: Opts, patches: []const f32, gh: usize, gw: usize, out: []f32) !Path {
         const c = v.c;
         const H = c.hidden;
         const N = gh * gw;
         if (N > max_patches or gh % c.merge != 0 or gw % c.merge != 0) return error.ImageTooLarge;
-        if (o.gpu) |g| if (try @import("vision_gpu.zig").encode(v, a, g, o, patches, gh, gw, out)) return;
+        // the mapped weights in now, in large reads (a cold first image faults them in slowly)
+        for (v.blocks) |b| for ([_]Mat{ b.qkv, b.proj, b.fc1, b.fc2 }) |m| m.willNeed();
+        v.mfc1.willNeed();
+        v.mfc2.willNeed();
+        if (o.gpu) |g| if (try @import("vision_gpu.zig").encode(v, a, g, o, patches, gh, gw, out)) return .gpu;
         const pool = o.pool;
         const x = try a.alloc(f32, N * H);
         defer a.free(x);
@@ -208,6 +214,7 @@ pub const Vision = struct {
         for (big[0 .. nm * M]) |*e| e.* = geluErf(e.*);
         mmChunked(pool, v.mfc2, nm, big[0 .. nm * M], out[0 .. nm * c.out]);
         addBias(out[0 .. nm * c.out], v.mfc2_b);
+        return .cpu;
     }
 
     /// Patch embedding plus the learned position grid resampled to this image (bilinear,

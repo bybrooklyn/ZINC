@@ -14,7 +14,11 @@ const max_hd = 72; // VA_D in vision.cu
 
 /// False when it cannot run here (the caller uses the CPU); errors are the hook's.
 pub fn encode(v: *const vision.Vision, a: std.mem.Allocator, g: *Gpu, o: vision.Vision.Opts, patches: []const f32, gh: usize, gw: usize, out: []f32) !bool {
-    if (g.failed or !supported(v)) return false;
+    if (g.failed) return false;
+    if (!supported(v)) {
+        std.debug.print("zn: vision on the CPU (the GPU tower takes bf16 or f32 weights and heads of at most {d})\n", .{max_hd});
+        return false;
+    }
     const need = actFloats(v.c, gh * gw) * 4 + weightBytes(v);
     if (g.freeVram() < need + margin) {
         std.debug.print("zn: vision on the CPU ({d} MiB of VRAM free, {d} MiB needed)\n", .{ g.freeVram() >> 20, (need + margin) >> 20 });
