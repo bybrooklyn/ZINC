@@ -37,6 +37,7 @@ pub const launch = @import("cli/launch.zig");
 pub const pull = @import("cli/pull.zig");
 pub const pull_mtp = @import("cli/pull_mtp.zig");
 pub const wizard = @import("cli/wizard.zig");
+pub const spec_ngram = @import("qwen4/spec_ngram.zig");
 pub const gen = @import("cli/gen.zig");
 pub const serve_cmd = @import("cli/serve.zig");
 pub const quant_cmd = @import("cli/quant.zig");

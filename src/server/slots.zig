@@ -19,6 +19,7 @@ pub const Settings = struct {
     pool: ?*qwen4.Pool = null,
     max_context: usize = 32768,
     speculative: ?qwen4.spec.Options = null,
+    lookup_depth: usize = 0,
     disk: @FieldType(Session, "disk") = null,
     output: ?qwen4.RestrictedOutput = null,
     gpu: @FieldType(qwen4.State, "gpu") = null,
@@ -125,6 +126,8 @@ pub const Slots = struct {
     fn make(self: *Slots) !Session {
         const c = self.settings;
         var s = try Session.init(self.gpa, self.model, c.pool);
+        errdefer s.deinit();
+        if (c.lookup_depth > 0) s.lookup = try qwen4.spec.Lookup.init(self.gpa, c.lookup_depth, .{});
         s.max_context = c.max_context;
         s.speculative = c.speculative;
         s.disk = c.disk;

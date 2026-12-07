@@ -373,3 +373,33 @@ test "the MTP head on its own device step: after truncations, a straight-fed hea
     }
     try testing.expect(!rig.gpu.failed);
 }
+
+test "indexed lookup gives plain greedy tokens on the device trunk" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+
+    const prompt: [60]u32 = @splat(103);
+    for ([_]bool{ false, true }) |gpu_attn| {
+        devstep.gpu_attn = gpu_attn;
+        var plain = try rig.session(gpa, dev);
+        defer plain.deinit();
+        const want = try plain.generate(gpa, &prompt, 24, null, .{});
+        defer gpa.free(want);
+
+        var s = try rig.session(gpa, dev);
+        defer s.deinit();
+        s.lookup = try @import("spec.zig").Lookup.init(gpa, 4, .{});
+        const got = try s.generate(gpa, &prompt, 24, null, .{});
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u32, want, got);
+        try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+        try testing.expect(s.spec_stats.accepted > 0);
+    }
+    try testing.expect(dev.vf != null);
+    try testing.expect(!rig.gpu.failed);
+}

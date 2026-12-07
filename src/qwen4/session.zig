@@ -31,6 +31,7 @@ pub const Session = struct {
     /// any drafter's tokens, MTP's included, as point masses (sampler.verify); greedy output
     /// equals plain decoding.
     speculative: ?spec.Options = null,
+    lookup: ?spec.Lookup = null,
     spec_stats: spec.Stats = .{},
     prefix_reuses: u64 = 0,
     reused_tokens: usize = 0,
@@ -59,6 +60,7 @@ pub const Session = struct {
     pub fn deinit(self: *Session) void {
         if (self.snap) |*sn| sn.deinit();
         self.snap_tokens.deinit(self.gpa);
+        if (self.lookup) |*lookup| lookup.deinit();
         self.history.deinit(self.gpa);
         self.img_hashes.deinit(self.gpa);
         self.st.deinit();
@@ -145,12 +147,13 @@ pub const Session = struct {
             try self.img_hashes.append(self.gpa, img.hash);
         }
 
-        // an MTP drafter's head sees the prompt too: each chunk's streams as it finishes
-        const fed = self.fedDrafter();
+        const options = self.specOptions();
+        const drafter = if (options) |o| o.drafter else null;
+        // Stream-fed drafters see each finished prefill chunk.
         var sink: ?prefill.Sink = null;
-        if (fed) |d| {
-            d.prompt.?(d.ctx, prompt[0..start], kept);
-            sink = .{ .ctx = d.ctx, .f = d.accept.? };
+        if (drafter) |d| {
+            if (d.prompt) |begin| begin(d.ctx, prompt[0..start], kept);
+            if (d.accept) |accept| sink = .{ .ctx = d.ctx, .f = accept };
         }
         const pos0 = self.st.pos;
         var logits = (self.model.prefillFed(&self.st, prompt[start..], true, self.output, sink) catch |e| {
@@ -166,7 +169,7 @@ pub const Session = struct {
         try self.history.appendSlice(self.gpa, prompt[start..]);
         if (self.snap == null) self.snap = try Snapshot.init(self.gpa, &self.st);
         try self.snap.?.save(&self.st);
-        if (fed) |d| if (d.mark) |m| m(d.ctx);
+        if (drafter) |d| if (d.mark) |m| m(d.ctx);
         self.snap_tokens.clearRetainingCapacity();
         try self.snap_tokens.appendSlice(self.gpa, prompt);
         // only after real work: a routine turn that added a little should not rewrite 300 MB
@@ -178,14 +181,14 @@ pub const Session = struct {
         // Speculation verifies there too (verify_dev.zig), unless traced, calibrating or
         // Q4Z_HOST_VERIFY=1 (the host batch, for A/B).
         const host_verify = self.st.trace != null or self.st.calib != null or std.c.getenv("Q4Z_HOST_VERIFY") != null;
-        const dev = if (self.speculative == null or !host_verify) saved_dev else null;
+        const dev = if (options == null or !host_verify) saved_dev else null;
         self.st.dev = dev;
         if (dev) |d| try d.push(&self.st);
         defer if (dev) |d| d.pull(&self.st) catch {};
         const budget = @min(max_tokens, self.max_context - prompt.len);
-        if (self.speculative) |options| {
+        if (options) |o| {
             if (self.st.trace == null and self.st.calib == null and budget > 1) {
-                const n = try self.generateSpeculative(alloc, logits, budget, stop_id, params, options, ctx, on_token);
+                const n = try self.generateSpeculative(alloc, logits, budget, stop_id, params, o, ctx, on_token);
                 self.truncated = n >= budget;
                 return n;
             }
@@ -209,15 +212,13 @@ pub const Session = struct {
             if (produced == budget) break;
             logits = (try self.model.stepWithOutput(&self.st, next, true, self.output)).?;
             try self.history.append(self.gpa, next);
-            if (fed) |d| d.accept.?(d.ctx, &.{next}, self.st.streams); // a reply not speculated
+            if (drafter) |d| if (d.accept) |accept| accept(d.ctx, &.{next}, self.st.streams);
         }
         return produced;
     }
 
-    /// The speculative drafter if it is fed the main model's streams (MTP), else null.
-    fn fedDrafter(self: *const Session) ?spec.Drafter {
-        const d = (self.speculative orelse return null).drafter;
-        return if (d.prompt != null and d.accept != null) d else null;
+    pub fn specOptions(self: *Session) ?spec.Options {
+        return self.speculative orelse if (self.lookup) |*lookup| lookup.specOptions() else null;
     }
 
     fn isStop(self: *const Session, token: u32, stop_id: ?u32) bool {
@@ -295,7 +296,10 @@ pub const Session = struct {
             self.spec_stats.rounds += 1;
             self.spec_stats.drafted += proposed;
             self.spec_stats.accepted += round.accepted;
-            if (proposed > 0) gate.score(options, round.accepted, proposed);
+            if (proposed > 0) {
+                if (d.observe) |observe| observe(d.ctx, round.accepted, proposed);
+                gate.score(options, round.accepted, proposed);
+            }
             for (tokens[1 .. round.consumed + 1]) |token| {
                 if (self.isStop(token, stop_id)) return produced;
                 try on_token(ctx, token);
@@ -712,10 +716,9 @@ test "the prompt-lookup drafter leaves greedy output unchanged" {
     const expected = try plain.generate(gpa, &prompt, 24, null, .{});
     defer gpa.free(expected);
 
-    var lookup: spec.Lookup = .{ .min_ngram = 1 };
     var s = try Session.init(gpa, &model, null);
     defer s.deinit();
-    s.speculative = .{ .drafter = lookup.drafter() };
+    s.lookup = try spec.Lookup.init(gpa, 4, .{ .min_match = 1 });
     const got = try s.generate(gpa, &prompt, 24, null, .{});
     defer gpa.free(got);
     try testing.expectEqualSlices(u32, expected, got);
@@ -1128,4 +1131,57 @@ test "images: the same image reuses the state, a different one with the same tok
     var differ = false;
     for (la, lt) |x, y| differ = differ or @abs(x - y) > 1e-4;
     try testing.expect(differ);
+}
+
+test "session ngram proposals match a fresh search across history reuse and replacement" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.lookup = try spec.Lookup.init(gpa, 4, .{});
+
+    const Check = struct {
+        fn proposal(ctx: *anyopaque, history: []const u32, out: []u32) usize {
+            const lookup: *spec.Lookup = @ptrCast(@alignCast(ctx));
+            const drafter = lookup.specOptions().drafter;
+            const count = drafter.propose(drafter.ctx, history, out);
+            var expected: [4]u32 = undefined;
+            const limit = @min(out.len, lookup.depth.suggest());
+            const expected_count = @import("spec_ngram.zig").bruteForce(history, expected[0..limit], .{});
+            testing.expectEqualSlices(u32, history, lookup.index.tokens.items) catch unreachable;
+            testing.expectEqualSlices(u32, expected[0..expected_count], out[0..count]) catch unreachable;
+            return count;
+        }
+
+        fn run(s: *Session, prompt: []const u32, reused: usize) !void {
+            const got = try s.generate(s.gpa, prompt, 12, null, .{});
+            defer s.gpa.free(got);
+            try testing.expectEqual(reused, s.reused_tokens);
+            var out: [4]u32 = undefined;
+            _ = proposal(&s.lookup.?, s.history.items, &out);
+        }
+    };
+
+    var options = session.lookup.?.specOptions();
+    options.drafter.propose = Check.proposal;
+    session.speculative = options;
+
+    const prompt: [60]u32 = @splat(120);
+    try Check.run(&session, &prompt, 0);
+    try testing.expect(session.spec_stats.drafted > session.spec_stats.accepted);
+    const reused = session.history.items.len;
+    const extended = try std.mem.concat(gpa, u32, &.{ session.history.items, &.{ 11, 22, 33, 11, 22 } });
+    defer gpa.free(extended);
+    try Check.run(&session, extended, reused);
+    try testing.expect(session.history.items.len > extended.len);
+
+    const replacement = try std.mem.concat(gpa, u32, &.{ extended, &.{ 33, 11, 22, 33, 11, 22 } });
+    defer gpa.free(replacement);
+    try testing.expect(!Session.extends(session.history.items, replacement));
+    try Check.run(&session, replacement, extended.len);
+    try Check.run(&session, &.{ 44, 55, 44, 55, 44, 55 }, 0);
 }
