@@ -96,7 +96,7 @@ test "GPTQ bitplane tiles: H = I gives quantExpert's bytes; codes, scales and ke
                     try testing.expectEqual(@as(u16, @bitCast(want)), bpx.scaleAt(sc.ptr, r, g, ng));
                 }
                 var ref: f64 = 0;
-                for (0..d) |j| ref += @as(f64, w[r * d + j] - e[r * d + j]) * @as(f64, @as(f32, @floatFromInt(aq[j])) * s);
+                for (0..d) |j| ref += @as(f64, w[r * d + j] - e[r * d + j]) * @as(f64, @as(f32, @floatFromInt(aq[j])) * s[j / bpx.ag]);
                 try testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), yo[r], 2e-3 * (1 + @abs(yo[r])));
             }
             try testing.expectEqualSlices(f32, &yo, &y);

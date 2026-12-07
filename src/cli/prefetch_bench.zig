@@ -40,8 +40,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, c: Cfg, out: *std.Io.Writer) !voi
     const x = try a.alloc(f32, c.H);
     for (x) |*v| v.* = rnd.floatNorm(f32);
     const aq = try a.alignedAlloc(i8, .@"64", c.H);
-    const sum = try a.alloc(i32, c.H / 128);
-    const sc = bpx.quantAct(x, aq, sum);
+    const sum = try a.alloc(i32, bpx.actGroups(c.H));
+    const sc = try a.alloc(f32, bpx.actGroups(c.H));
+    bpx.quantAct(x, aq, sum, sc);
     const gu = try a.alloc(f32, c.K * 2 * c.I);
     const y = try a.alloc(f32, c.K * c.H);
     const pool = try Pool.create(gpa, io, c.threads);
@@ -77,7 +78,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, c: Cfg, out: *std.Io.Writer) !voi
 }
 
 /// Mean us of a layer's experts over `steps` layers (ahead: with prefetch).
-fn phase(c: Cfg, ls: []const bpx.Layer, pool: *Pool, ahead: ?*pf.Ahead, sel: []const u32, pred: []const u32, aq: []const i8, sum: []const i32, sc: f32, gu: []f32, y: []f32) f64 {
+fn phase(c: Cfg, ls: []const bpx.Layer, pool: *Pool, ahead: ?*pf.Ahead, sel: []const u32, pred: []const u32, aq: []const i8, sum: []const i32, sc: []const f32, gu: []f32, y: []f32) f64 {
     var total: u64 = 0;
     for (0..c.steps) |s| {
         const li = s % c.layers;
