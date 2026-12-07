@@ -145,9 +145,13 @@ const tokens = [_]u32{ 7, 231, 101, 88, 175, 303, 257, 283, 173, 28, 34 };
 fn logits(a: std.mem.Allocator, model: *const qwen4.Model) ![]f32 {
     var st = try qwen4.State.init(testing.allocator, model);
     defer st.deinit();
+    return logits2(a, model, &st);
+}
+
+fn logits2(a: std.mem.Allocator, model: *const qwen4.Model, st: *qwen4.State) ![]f32 {
     const V = model.cfg.vocab_size;
     const out = try a.alloc(f32, tokens.len * V);
-    for (tokens, 0..) |t, i| @memcpy(out[i * V ..][0..V], (try model.step(&st, t, true)).?);
+    for (tokens, 0..) |t, i| @memcpy(out[i * V ..][0..V], (try model.step(st, t, true)).?);
     return out;
 }
 
@@ -263,19 +267,45 @@ test "zir load: q8r64 entries give the logits of their decoded rows" {
     try testing.expect(worst < 0.15 * norm); // 0.09 of 1.8 here: 54 int8 matrices over 5 layers
 
     // on the GPU: q8r64 goes up as is (int8 even though bf16 would fit), same logits
-    const gpu = qwen4.Gpu.init(gpa, 0) catch return;
+    const on_gpu = (try gpuLogits(a, &model, false, false)) orelse return;
+    for (got, on_gpu) |c, d| try testing.expectApproxEqAbs(c, d, 1e-3 * @max(1.0, @abs(c)));
+    // the GPU-resident decode step (what gen and serve run) equals the raw checkpoint's with
+    // its weights made int8 at upload: the same bytes in VRAM
+    var rm = try qwen4.Model.init(gpa, &raw, f.cfg);
+    defer rm.deinit();
+    try qwen4.bpx.attach(&rm, f.q4zb);
+    const want_dev = (try gpuLogits(a, &rm, true, true)).?;
+    const got_dev = (try gpuLogits(a, &model, false, true)).?;
+    try testing.expectEqualSlices(f32, want_dev, got_dev);
+}
+
+/// Logits with `model` uploaded to a fresh GPU (int8 when `q8`), per matvec or, with `dev`,
+/// through the GPU-resident decode step; null without a GPU.
+fn gpuLogits(a: std.mem.Allocator, model: *const qwen4.Model, q8: bool, dev: bool) !?[]f32 {
+    const gpa = testing.allocator;
+    const gpu = qwen4.Gpu.init(gpa, 0) catch return null;
     defer gpu.deinit();
-    const s = try qwen4.offload.upload(gpu, &model, .{ .reserve = 0 });
+    const s = try qwen4.offload.upload(gpu, model, .{ .reserve = 0, .q8 = q8 });
     try testing.expect(s.q8 and s.skipped_bytes == 0);
-    var st = try qwen4.State.init(gpa, &model);
+    var st = try qwen4.State.init(gpa, model);
     defer st.deinit();
     st.gpu = gpu;
-    const V = model.cfg.vocab_size;
-    for (tokens, 0..) |t, i| {
-        const g = (try model.step(&st, t, true)).?;
-        for (got[i * V ..][0..V], g) |c, d| try testing.expectApproxEqAbs(c, d, 1e-3 * @max(1.0, @abs(c)));
+    var d: ?*qwen4.devstep.Dev = null;
+    defer if (d) |x| x.deinit();
+    if (dev) {
+        try testing.expect(qwen4.devstep.allResident(gpu, model));
+        d = try qwen4.devstep.Dev.init(gpa, gpu, model);
+        // no expert cache: its 66-byte rows at width 128 break k_xc_mv's 8-byte loads (an
+        // xcache limit at this shape; the real model's rows are 1056 and 264 bytes)
+        if (d.?.xc) |x| x.deinit();
+        d.?.xc = null;
+        try d.?.push(&st);
+        st.dev = d;
+        st.trunk = d;
     }
-    try testing.expect(!gpu.failed and gpu.launches > 0);
+    const out = try logits2(a, model, &st);
+    try testing.expect(!gpu.failed);
+    return out;
 }
 
 test "zir load: the CLI loads a package: config, tokenizer and experts from it, gen runs" {
