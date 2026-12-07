@@ -14,6 +14,7 @@ const Hyper = @import("hyper.zig").Hyper;
 const Mat = @import("mat.zig").Mat;
 const moe = @import("moe.zig");
 const xcache = @import("xcache.zig");
+const placement = @import("placement.zig");
 
 /// ZINC_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
 var old_head = false;
@@ -787,20 +788,24 @@ fn hostBuf(gpa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
     } else |_| return gpa.alloc(f32, n);
 }
 
-/// The VRAM expert cache for bitplane experts: what VRAM is left after the trunk, keeping
-/// 700 MB for the desktop and scratch (ZINC_XCACHE_MB sets the size; 0 turns it off).
+/// The VRAM expert cache for bitplane experts: the startup plan's size (placement.zig), else
+/// what VRAM is left keeping 700 MB, at most 3 GB (ZINC_XCACHE_MB sets it; 0 turns it off).
 /// Its size decides which experts run on the GPU, and so the logits: the default is whole
 /// 256 MB steps, and it is printed (pin it with ZINC_XCACHE_MB to compare runs).
 fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.XCache {
     if (model.layers.len == 0 or model.layers[0].moe.bp == null or !gpu.act8) return null;
     const c = &model.cfg;
-    const mb: u64 = if (std.c.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else blk: {
+    const mb: u64 = if (std.c.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else if (placement.current) |p| planned(p, gpu, model) else blk: {
         const free = gpu.freeVram();
         const keep: u64 = 700 << 20;
         break :blk if (free > keep) @min((free - keep) >> 20, 3072) / 256 * 256 else 0;
     };
     if (mb == 0) return null;
-    const x = try xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k) orelse return null;
+    const x = (xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k) catch |e| {
+        std.debug.print("expert cache: {d} MB failed ({s}); none
+", .{ mb, @errorName(e) });
+        return null;
+    }) orelse return null;
     errdefer x.deinit();
     if (model.layers[0].moe.bp.?.rot != null) {
         x.rot = try @import("xrot.zig").XRot.init(gpa, gpu, c.hidden_size, c.moe_inter) orelse {
@@ -810,6 +815,15 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
     }
     if (!@import("builtin").is_test) std.debug.print("expert cache: {d} MB, {d} slots a layer\n", .{ mb, x.quota });
     return x;
+}
+
+/// The plan's cache, shrunk if VRAM is short now of the mirror's and MTP head's room
+/// still to come (the desktop may have grown since).
+fn planned(p: placement.Plan, gpu: *Gpu, model: *const Model) u64 {
+    const keep = placement.headroom + p.attn_bytes + placement.mtp_pending;
+    const mb = @min(p.xcache_mb, (gpu.freeVram() -| keep) >> 20) / 256 * 256;
+    const slot = xcache.XCache.slotBytes(model.cfg.hidden_size, model.cfg.moe_inter);
+    return if ((mb << 20) / slot / model.layers.len >= placement.min_slots) mb else 0;
 }
 
 /// Whether every per-token weight is in VRAM (the device step needs all of them).

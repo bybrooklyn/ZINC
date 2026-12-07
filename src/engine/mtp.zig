@@ -66,6 +66,7 @@ pub const Mtp = struct {
     /// up as int8 while VRAM allows (its experts stay on the CPU). With all of them there,
     /// drafts and small feeds take a device step of their own.
     pub fn useGpu(self: *Mtp, gpu: *engine.Gpu) void {
+        defer engine.placement.mtp_pending = 0; // its room is taken now
         self.state.gpu = gpu;
         _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true }) catch return;
         for ([_]Mat{ self.fc_embedding, self.fc_hidden }) |m| {

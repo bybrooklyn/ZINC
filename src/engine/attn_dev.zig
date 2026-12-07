@@ -43,6 +43,11 @@ pub const Dims = struct {
         return m.nkv * m.hd;
     }
 
+    /// Mirror bytes a token and layer: K and V (BF16) and the group keys.
+    pub fn tokBytes(m: Dims) usize {
+        return 4 * m.kvd() + 4 * m.D / m.gsz;
+    }
+
     /// u32 words of a layer's staged row: K and V (BF16), the closed group, the tail.
     fn stageWords(m: Dims) usize {
         return m.kvd() + 2 * m.D;
@@ -54,6 +59,8 @@ pub const Layer = struct { k: Ptr = 0, v: Ptr = 0, g: Ptr = 0, tail: Ptr = 0, no
 
 /// Tokens of room past the context when the mirror is (re)built (tests shrink it).
 pub var min_room: usize = 1024;
+/// The most tokens the mirror may hold (placement's plan); past it, the CPU core.
+pub var max_cap: usize = std.math.maxInt(usize);
 
 pub const AttnDev = struct {
     gpa: std.mem.Allocator,
@@ -192,7 +199,8 @@ pub const AttnDev = struct {
         if (n + more > a.cap) {
             a.dropMirror();
             const room = @max(min_room, n / 4);
-            const cap = std.mem.alignForward(usize, n + more + room, 8 * m.gsz);
+            const cap = @min(std.mem.alignForward(usize, n + more + room, 8 * m.gsz), max_cap / (8 * m.gsz) * (8 * m.gsz));
+            if (n + more > cap) return error.OverPlannedCap;
             try a.reserve(cap);
             for (a.layers) |*l| if (l.*) |*x| {
                 x.k = try B.alloc(cap * m.kvd() * 2);

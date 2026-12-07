@@ -59,11 +59,16 @@ pub const XCache = struct {
         return std.mem.alignForward(usize, cols / 2 + cols / G * 2, 8);
     }
 
+    /// VRAM bytes of one cached expert.
+    pub fn slotBytes(hidden: usize, inter: usize) usize {
+        return 2 * inter * rowBytes(hidden) + hidden * rowBytes(inter);
+    }
+
     /// Up to `budget` bytes of slots; null if that is less than a slot a layer, or if a token
     /// can route to more than max_hits experts (the hit lists are that long).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, layers: usize, experts: usize, hidden: usize, inter: usize, budget: u64, top_k: usize) !?*XCache {
         if (top_k > max_hits) return null;
-        const slot_bytes = 2 * inter * rowBytes(hidden) + hidden * rowBytes(inter);
+        const slot_bytes = slotBytes(hidden, inter);
         const quota: usize = @intCast(@min(experts, budget / slot_bytes / layers));
         if (quota == 0) return null;
         const x = try gpa.create(XCache);

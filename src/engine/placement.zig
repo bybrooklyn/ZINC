@@ -172,6 +172,8 @@ pub var current: ?Plan = null;
 pub var want: Want = .{};
 /// Free RAM before the experts were attached (load.zig records it).
 pub var ram_free: ?u64 = null;
+/// Bytes of the attached experts file (load.zig).
+pub var experts_file: u64 = 0;
 /// The MTP head's VRAM until it is uploaded (the cache must leave it room).
 pub var mtp_pending: u64 = 0;
 
