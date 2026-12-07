@@ -51,7 +51,7 @@ pub const ServerConfig = struct {
     /// The vision encoder, when the model has one and it loaded (images are refused without).
     vision: ?*const engine.vision.Vision = null,
     /// Images are resized to at most this many pixels (--image-max-pixels).
-    image_max_pixels: usize = engine.image.default_max_pixels,
+    image_max_pixels: ?usize = null, // null: vision_input.budget decides
     /// The last few encoded images (chats resend theirs every turn).
     image_cache: ?*engine.vision_input.Cache = null,
     /// Or loaded on the first image (serve's default): images are announced from the config.
@@ -773,7 +773,11 @@ fn planImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Token
     defer if (cfg.scheduler) |s| s.unpause();
     const v = visionOf(cfg) orelse return error.NoVision;
     const pad = tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision;
-    return try engine.vision_input.plan(alloc, v, prompt.ids, pad, prompt.images, imageOpts(cfg, null));
+    var o = imageOpts(cfg, null);
+    // an unset budget leaves the reply 1024 tokens of the context
+    const text = prompt.ids.len - prompt.images.len + 1024;
+    o.room = if (maxContext(cfg) > text) maxContext(cfg) - text else 0;
+    return try engine.vision_input.plan(alloc, v, prompt.ids, pad, prompt.images, o);
 }
 
 /// Encode the prompt's images (under the model lock) and expand each pad to its patch count.

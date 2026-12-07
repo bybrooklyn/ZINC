@@ -27,7 +27,10 @@ pub const Opts = struct {
     pool: ?*Pool = null,
     gpu: ?*Gpu = null,
     hook: ?Hook = null,
-    max_pixels: usize = image.default_max_pixels,
+    /// Null: the model's limit when the GPU tower can take it, else image.cpu_max_pixels,
+    /// shrunk so the images fit in `room` tokens.
+    max_pixels: ?usize = null,
+    room: ?usize = null,
     cache: ?*Cache = null,
     log: bool = false, // a line per encode: path, size, time
 };
@@ -85,7 +88,17 @@ pub const Plan = struct {
     }
 };
 
-/// Decode and resize each image (to at most `o.max_pixels`); `ids` holds one `pad` per image.
+/// Pixels each of n images may have.
+pub fn budget(v: *const vision.Vision, o: Opts, n: usize) usize {
+    if (o.max_pixels) |px| return px;
+    const gpu = if (o.gpu) |g| @import("vision_gpu.zig").fits(v, g, vision.max_patches) else false;
+    var px: usize = if (gpu) image.max_pixels else image.cpu_max_pixels;
+    const tok_px = v.c.patch * v.c.patch * v.c.merge * v.c.merge; // pixels an image token covers
+    if (o.room) |r| px = @min(px, r / @max(n, 1) * tok_px);
+    return @max(px, image.min_pixels);
+}
+
+/// Decode and resize each image (to at most `budget`); `ids` holds one `pad` per image.
 pub fn plan(a: std.mem.Allocator, v: *const vision.Vision, ids: []const u32, pad: u32, images_b64: []const []const u8, o: Opts) !Plan {
     var n_pads: usize = 0;
     for (ids) |t| n_pads += @intFromBool(t == pad);
@@ -99,10 +112,11 @@ pub fn plan(a: std.mem.Allocator, v: *const vision.Vision, ids: []const u32, pad
         }
         a.free(ones);
     }
+    const px_max = budget(v, o, images_b64.len);
     for (ones, images_b64) |*one, b64| {
         const raw = try decodeBase64(a, b64);
         defer a.free(raw);
-        one.* = .{ .hash = std.hash.Wyhash.hash(0, raw), .key = std.hash.Wyhash.hash(o.max_pixels, raw) };
+        one.* = .{ .hash = std.hash.Wyhash.hash(0, raw), .key = std.hash.Wyhash.hash(px_max, raw) };
         if (o.cache) |c| if (c.get(one.key)) |e| {
             one.gh = e.h * v.c.merge;
             one.gw = e.w * v.c.merge;
@@ -114,7 +128,7 @@ pub fn plan(a: std.mem.Allocator, v: *const vision.Vision, ids: []const u32, pad
         defer rgb.deinit();
         var px: std.ArrayList(f32) = .empty;
         errdefer px.deinit(a);
-        const g = try image.patches(a, rgb.pixels, rgb.h, rgb.w, o.max_pixels, &px);
+        const g = try image.patches(a, rgb.pixels, rgb.h, rgb.w, px_max, &px);
         one.gh = g[0];
         one.gw = g[1];
         one.patches = try px.toOwnedSlice(a);

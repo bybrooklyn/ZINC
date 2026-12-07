@@ -44,12 +44,13 @@ fn decodeMax(bytes: []const u8, max_side: u32) !Rgb {
 
 pub const factor = 32;
 pub const min_pixels = 65536;
-/// The reference allows 16.7M pixels; the CPU encoder's attention holds 16384 patches, so
-/// images are capped at 2048 x 2048 (4.2M pixels).
+/// The model's limit: 16384 patches, 4096 image tokens (2048 x 2048). The reference processor
+/// allows 16.7M pixels, but its tower is trained to this grid (vision.max_patches).
 pub const max_pixels = 2048 * 2048;
-/// The budget unless set (serve --image-max-pixels): 1024 image tokens, like a 1024 x 1024
-/// image. A screenshot at full size is 7000+ patches: tens of seconds of CPU encoding.
-pub const default_max_pixels = 1024 * 1024;
+/// The budget unless set (--image-max-pixels): the full limit; smaller images keep their size.
+pub const default_max_pixels = max_pixels;
+/// The unset budget when the CPU encodes (16384 patches there take minutes): 1024 tokens.
+pub const cpu_max_pixels = 1024 * 1024;
 
 /// Python's round(): halves go to the even neighbour.
 fn roundHalfEven(x: f64) f64 {

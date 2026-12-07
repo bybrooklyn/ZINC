@@ -177,7 +177,7 @@ test "a UI-shaped screenshot request streams progress, then a reply; a cached re
     try std.testing.expect(std.mem.indexOf(u8, r4, "context limit") != null);
 }
 
-test "the default budget keeps a screenshot near 1024 image tokens; larger budgets give more" {
+test "budgets: unset is the CPU's 1024 tokens without a GPU, shrinks to the room; larger set budgets give more" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -186,15 +186,23 @@ test "the default budget keeps a screenshot near 1024 image tokens; larger budge
     const b64 = try screenshot(gpa, 1700, 1100);
     defer gpa.free(b64);
     const pad = 9;
+    const vi = engine.vision_input;
+    try std.testing.expectEqual(engine.image.cpu_max_pixels, vi.budget(&v, .{}, 1));
+    try std.testing.expectEqual(300 * 1024, vi.budget(&v, .{ .room = 600 }, 2));
+    try std.testing.expectEqual(engine.image.min_pixels, vi.budget(&v, .{ .room = 0 }, 1));
+    try std.testing.expectEqual(5000, vi.budget(&v, .{ .max_pixels = 5000, .room = 0 }, 1));
     var last: usize = 0;
-    for ([_]usize{ engine.image.default_max_pixels / 2, engine.image.default_max_pixels, engine.image.max_pixels }) |px| {
-        var p = try engine.vision_input.plan(gpa, &v, &.{pad}, pad, &.{b64}, .{ .max_pixels = px });
+    for ([_]?usize{ engine.image.cpu_max_pixels / 2, null, engine.image.max_pixels }) |px| {
+        var p = try vi.plan(gpa, &v, &.{pad}, pad, &.{b64}, .{ .max_pixels = px });
         defer p.deinit(gpa);
-        const n = engine.vision_input.tokens(p, &v);
-        try std.testing.expect(n * 4 * 16 * 16 <= px and n > last);
-        if (px == engine.image.default_max_pixels) try std.testing.expect(n > 900);
+        const n = vi.tokens(p, &v);
+        try std.testing.expect(n * 4 * 16 * 16 <= px orelse engine.image.cpu_max_pixels);
+        try std.testing.expect(n > last);
+        if (px == null) try std.testing.expect(n > 900);
         last = n;
     }
+    // the native limit keeps a 1700 x 1100 screenshot whole (1696 x 1088: 1802 tokens)
+    try std.testing.expectEqual(1802, last);
 }
 
 test "with the scheduler an image encode waits for its pause (pool, GPU, image cache)" {

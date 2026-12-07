@@ -36,6 +36,11 @@ pub fn encode(v: *const vision.Vision, a: std.mem.Allocator, g: *Gpu, o: vision.
     return true;
 }
 
+/// Whether an image of n patches would run here now.
+pub fn fits(v: *const vision.Vision, g: *Gpu, n: usize) bool {
+    return !g.failed and supported(v) and g.freeVram() >= actFloats(v.c, n) * 4 + weightBytes(v) + margin;
+}
+
 fn supported(v: *const vision.Vision) bool {
     const c = v.c;
     const hd = c.hidden / c.heads;

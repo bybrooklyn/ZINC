@@ -69,7 +69,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var read_timeout_s: u32 = 60;
     var queue_timeout_s: u32 = 600;
     var n_sessions: usize = 3;
-    var image_px: usize = engine.image.default_max_pixels;
+    var image_px: ?usize = null; // unset: vision_input.budget
     var api_key: ?[]const u8 = if (std.c.getenv("ZINC_API_KEY")) |k| std.mem.span(k) else null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -234,7 +234,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (sched) |s| try s.start();
     sp.mark("slots");
     try out.print("zn serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null or vis_lazy != null) ", images on" else "", if (sched != null) ", batched" else "" });
-    if (vis != null or vis_lazy != null) try out.print("zn serve: images resized to at most {d} pixels (--image-max-pixels), encoded on the GPU when its VRAM allows\n", .{image_px});
+    if (vis != null or vis_lazy != null) {
+        if (image_px) |px| try out.print("zn serve: images resized to at most {d} pixels (--image-max-pixels), encoded on the GPU when its VRAM allows\n", .{px}) else try out.print("zn serve: images up to {d} pixels on the GPU ({d} on the CPU, less if the context is short; --image-max-pixels sets it)\n", .{ engine.image.max_pixels, engine.image.cpu_max_pixels });
+    }
     // the vocab trie for constrained output (response_format, tool calls): built once
     var gv: ?Vocab = if (grammar) try Vocab.init(gpa, &tok, model.cfg.vocab_size) else null;
     defer if (gv) |*v| v.deinit();
