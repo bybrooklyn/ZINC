@@ -155,7 +155,8 @@ loader in, `q4z pack`/`inspect` and `src/pack/{qpk,packer}.zig` can be deleted.
 `--model DIR` of `gen`, `serve` and `kld` takes a package when `DIR/manifest.json` exists
 (`cli/load.zig`). Code: `zir/stamp.zig`, `zir/mount.zig`.
 
-1. **Stamp.** `zir verify` ends by writing `verified.stamp` (atomically): a version line, the
+1. **Stamp.** `zir verify` deletes `verified.stamp` first, so a failed verify leaves the
+   package unloadable, and ends by writing it again (atomically): a version line, the
    manifest's SHA-256 and each shard's hash, size and mtime. Loading renders the same text
    from the disk and compares. Missing (`NotVerified`), different or damaged (`StaleStamp`):
    refused, with "run `q4z zir verify DIR`". No shard is hashed on load.
@@ -184,8 +185,10 @@ loader in, `q4z pack`/`inspect` and `src/pack/{qpk,packer}.zig` can be deleted.
 Tests (`zir/mount_test.zig`) widen the tiny model to 128, so `bpx.fill` makes real Q4ZB
 experts, and package it with the builder. A package with every entry raw (`Options.q8 =
 false`) gives the raw checkpoint's logits bit for bit. With q8r64 entries, the logits match
-the raw model with those rows decoded to f32 (to 1e-4), on the CPU and on the GPU. A changed
-package is refused until it is verified again. `q4z gen` runs on the package.
+the raw model with those rows decoded to f32 (to 1e-4), on the CPU and on the GPU. The
+GPU-resident decode step gives the same logits as the raw checkpoint uploaded as int8 (the
+same bytes in VRAM). A changed package is refused until it is verified again. `q4z gen` runs
+on the package.
 
 PLE tables in a row codec (`q8g128`/`q4g32`, `--ple-codec`) are not loaded yet: the mount
 must turn each such entry into a `rowq.Table` (`rowq.Table.init(codec, rows, cols, bytes)`)
@@ -193,7 +196,8 @@ and set `Ple.tables`; until then such a package is refused.
 
 Open: every shard must be present, because the stamp covers them all. Leaving out `vision`
 or `mtp` at install is a stage-3 job. `kld` numbers for `--ple-q8` and for q8r64 against
-bf16 on the real model are still to be measured.
+bf16 on the real model are still to be measured. Found on the way: at width 128 the GPU expert
+cache's 66-byte rows misalign `k_xc_mv`'s 8-byte loads. This does not affect the real model.
 
 ## Stage 3 (not built)
 
