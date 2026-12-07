@@ -543,3 +543,44 @@ test "matrices uploaded as a group run as one and match the CPU; ungrouped ones 
     }
     try testing.expect(!gpu.failed);
 }
+
+test "a graph segment cut short by an error leaves the next step working" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (!hal.Backend.graphsAvailable()) return error.SkipZigTest;
+    gpu.graphs_on = true;
+    const k = try gpu.func("k_add");
+    const y = try gpu.allocF32(4);
+    defer gpu.freeDev(y);
+    const x = try gpu.allocF32(4);
+    defer gpu.freeDev(x);
+    try gpu.put(x, &.{ 1, 2, 3, 4 });
+    var py = y;
+    var px = x;
+    var n: u32 = 4;
+    var params = [_]?*anyopaque{ &py, &px, &n };
+    // a step that fails mid-capture: the next step starts clean
+    gpu.stepBegin();
+    try gpu.launch(k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    try testing.expect(gpu.mode == .capturing);
+    gpu.stepBegin();
+    try testing.expect(gpu.mode == .direct);
+    // record segment 0 (y = x), then fail while buffering its replay
+    try gpu.launch(k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    try gpu.segEnd();
+    gpu.stepBegin();
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const gpa = gpu.gpa;
+    gpu.gpa = failing.allocator();
+    const r = gpu.launch(k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    gpu.gpa = gpa;
+    try testing.expectError(error.OutOfMemory, r);
+    try testing.expect(gpu.mode == .direct and gpu.pend.items.len == 0);
+    // and the next step replays it (y = 2x)
+    gpu.stepBegin();
+    try gpu.launch(k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    var got: [4]f32 = undefined;
+    try gpu.get(&got, y);
+    try testing.expectEqual(@as(u64, 1), gpu.replays);
+    try testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, &got);
+}

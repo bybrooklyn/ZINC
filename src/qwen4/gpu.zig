@@ -131,6 +131,7 @@ pub const Gpu = struct {
             B.free(x.xq);
             B.free(x.xs);
         }
+        self.segAbort();
         for (self.segs.items) |sg| B.graphDestroy(sg.exec);
         self.segs.deinit(self.gpa);
         self.pend.deinit(self.gpa);
@@ -406,12 +407,22 @@ pub const Gpu = struct {
 
     /// Start of a device step: segments are numbered from here.
     pub fn stepBegin(self: *Gpu) void {
+        self.segAbort(); // left open only by an error in the last step
         self.seg = 0;
+    }
+
+    /// Drop an open segment after an error: end a capture (its launches never ran) and
+    /// forget buffered launches.
+    fn segAbort(self: *Gpu) void {
+        if (self.mode == .capturing) B.graphDestroy(B.captureEnd(self.stream));
+        self.mode = .direct;
+        self.pend.clearRetainingCapacity();
     }
 
     /// End the current segment: launch its graph (recorded now, or replayed if its launches
     /// match), or issue the buffered launches if they changed.
     pub fn segEnd(self: *Gpu) !void {
+        defer self.pend.clearRetainingCapacity();
         switch (self.mode) {
             .direct => return,
             .capturing => {
@@ -420,7 +431,10 @@ pub const Gpu = struct {
                     self.graphs_on = false; // the captured launches did not run: fail loudly
                     return error.GpuGraphFailed;
                 };
-                while (self.segs.items.len <= self.seg) try self.segs.append(self.gpa, .{});
+                while (self.segs.items.len <= self.seg) self.segs.append(self.gpa, .{}) catch |e| {
+                    B.graphDestroy(exec);
+                    return e;
+                };
                 self.segs.items[self.seg] = .{ .exec = exec, .sig = self.sig };
                 if (!B.graphLaunch(exec, self.stream)) return error.GpuLaunchFailed;
             },
@@ -442,7 +456,6 @@ pub const Gpu = struct {
                 }
             },
         }
-        self.pend.clearRetainingCapacity();
         self.seg += 1;
     }
 
@@ -466,6 +479,7 @@ pub const Gpu = struct {
         }
         if (!self.graphs_on) return B.launch(f, grid, block, smem, self.stream, params);
         const ps = self.params.get(f) orelse return error.PtxParams;
+        errdefer self.segAbort(); // a failed launch ends the capture or the buffered run
         if (self.mode == .direct) { // first launch of a segment
             self.sig = 0xcbf29ce484222325;
             const have = self.seg < self.segs.items.len and self.segs.items[self.seg].exec != null;
