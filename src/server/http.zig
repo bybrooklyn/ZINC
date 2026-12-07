@@ -1658,6 +1658,36 @@ test "a reply without a seed does not depend on earlier requests' sampling" {
     try std.testing.expectEqualSlices(u32, replies[2], session.history.items);
 }
 
+test "malformed UTF-8 in a request body is 400, never a panic" {
+    const alloc = std.testing.allocator;
+    var tok = try fixtureTokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = qwen4.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(qwen4.testdata.model);
+    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    defer model.deinit();
+    var session = try qwen4.Session.init(alloc, &model, null);
+    defer session.deinit();
+    const bad = [_][]const u8{ "\xff", "a\xc3", "\xc0\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\x80" };
+    const heads = [_][]const u8{
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{",
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n{",
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n\r\n{",
+    };
+    for ([_]bool{ false, true }) |ascii_only| {
+        const cfg: ServerConfig = .{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = 2, .chat = .{ .ascii_only = ascii_only } };
+        for (heads, 0..) |head, api| for (bad) |b| for ([_][]const u8{ "", "\"stream\":true," }) |stream| {
+            const body = if (api == 2)
+                try std.mem.concat(alloc, u8, &.{ head, stream, "\"input\":\"x", b, "\"}" })
+            else
+                try std.mem.concat(alloc, u8, &.{ head, stream, "\"messages\":[{\"role\":\"user\",\"content\":\"x", b, "\"}]}" });
+            defer alloc.free(body);
+            try expectSocketResponse(alloc, cfg, body, "400 Bad Request", "invalid_request_error");
+        };
+    }
+}
+
 test "sampling settings do not carry over between requests" {
     const alloc = std.testing.allocator;
     const defaults: sampler.SampleParams = .{ .temperature = 0.7, .top_p = 0.8, .top_k = 20 };
