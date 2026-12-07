@@ -12,6 +12,8 @@ const axpy = math.axpy;
 const rmsNorm = math.rmsNorm;
 const rotate = math.rotate;
 const selectTopK = math.selectTopK;
+const indexer = @import("indexer.zig");
+const scoreGroups = indexer.scoreGroups;
 const safetensors = @import("../pack/safetensors.zig");
 const f32ToBf16 = safetensors.f32ToBf16;
 const bf16ToF32 = safetensors.bf16ToF32;
@@ -144,34 +146,6 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
         attend(Plain(u16), .{ .K = as.k.items, .V = as.v.items, .kv_dim = kv_dim, .hd = hd }, c, st.pool, sel, n_tok, tail_start, q, st.attn_w, n_vis, attn_out);
     }
     for (attn_out, gate) |*o, g| o.* *= sigmoid(g);
-}
-
-/// Indexer score of every past group: sum over heads of relu(q_h . key) / sqrt(D). Long
-/// contexts have thousands of groups a token, so ranges of them go to the pool (the same
-/// arithmetic per group, so the same scores).
-fn scoreGroups(pool: ?*Pool, iq: []const f32, keys: []const f32, ih: usize, D: usize, scores: []f32) void {
-    const Job = struct {
-        iq: []const f32,
-        keys: []const f32,
-        ih: usize,
-        D: usize,
-        scores: []f32,
-        const per = 512;
-        fn work(p: *anyopaque, t: usize) void {
-            const j: *@This() = @ptrCast(@alignCast(p));
-            const inv_sqrt_d = 1.0 / @sqrt(@as(f32, @floatFromInt(j.D)));
-            const g1 = @min(j.scores.len, (t + 1) * per);
-            for (t * per..g1) |g| {
-                const key = j.keys[g * j.D ..][0..j.D];
-                var sum: f32 = 0.0;
-                for (0..j.ih) |h| sum += @max(dot(j.iq[h * j.D ..][0..j.D], key), 0.0);
-                j.scores[g] = sum * inv_sqrt_d;
-            }
-        }
-    };
-    var job: Job = .{ .iq = iq, .keys = keys, .ih = ih, .D = D, .scores = scores };
-    const tasks = (scores.len + Job.per - 1) / Job.per;
-    if (pool != null and tasks > 1) pool.?.run(tasks, &job, Job.work) else for (0..tasks) |t| Job.work(&job, t);
 }
 
 fn appendBf16(alloc: std.mem.Allocator, list: *std.ArrayList(u16), x: []const f32) !void {
@@ -335,26 +309,3 @@ fn attendHead(comptime R: type, kv: R, c: *const Config, sel: []const u32, n_tok
     }
 }
 
-test "indexer scores are the same with and without the pool" {
-    const a = std.testing.allocator;
-    var prng = std.Random.DefaultPrng.init(21);
-    const r = prng.random();
-    const ih = 4;
-    const D = 128;
-    const n = 2000;
-    const iq = try a.alloc(f32, ih * D);
-    defer a.free(iq);
-    const keys = try a.alloc(f32, n * D);
-    defer a.free(keys);
-    for (iq) |*v| v.* = r.floatNorm(f32);
-    for (keys) |*v| v.* = r.floatNorm(f32);
-    const s1 = try a.alloc(f32, n);
-    defer a.free(s1);
-    const s2 = try a.alloc(f32, n);
-    defer a.free(s2);
-    scoreGroups(null, iq, keys, ih, D, s1);
-    const pool = try Pool.create(a, std.testing.io, 4);
-    defer pool.destroy();
-    scoreGroups(pool, iq, keys, ih, D, s2);
-    try std.testing.expectEqualSlices(f32, s1, s2);
-}

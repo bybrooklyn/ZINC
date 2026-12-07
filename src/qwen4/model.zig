@@ -399,6 +399,7 @@ test {
     _ = @import("spec.zig");
     _ = @import("prefill_test.zig");
     _ = @import("math.zig");
+    _ = @import("indexer.zig");
     _ = @import("pool.zig");
     _ = @import("session.zig");
     _ = Mtp;
