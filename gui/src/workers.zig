@@ -220,7 +220,7 @@ pub const Workers = struct {
     }
 
     const ServerEvents = struct {
-        const listen_prefix = "q4z serve: listening on http://";
+        const listen_prefix = "zinc serve: listening on http://";
         work: *Workers,
         io: std.Io,
         matched: usize = 0,
@@ -232,7 +232,7 @@ pub const Workers = struct {
                 .stdout => |bytes| {
                     self.work.log.append(self.io, bytes);
                     if (self.work.server_listening.load(.monotonic)) return;
-                    // q4z flushes this line after bind and listen succeed.
+                    // zinc flushes this line after bind and listen succeed.
                     for (bytes) |byte| {
                         if (byte == '\n') {
                             self.matched = 0;
@@ -274,8 +274,8 @@ test "server logs retain recent output and recognize split readiness line" {
     const io = std.testing.io;
     var events: Workers.ServerEvents = .{ .work = &work, .io = io };
     events.emit(.started);
-    events.emit(.{ .stderr = "q4z serve: listening on http://ignored\n" });
-    events.emit(.{ .stdout = "status: q4z serve: listening on http://ignored\nq4z serve: 2 layers from models/checkpoint, 1 threads, context 32768\nq4z serve: lis" });
+    events.emit(.{ .stderr = "zinc serve: listening on http://ignored\n" });
+    events.emit(.{ .stdout = "status: zinc serve: listening on http://ignored\nzinc serve: 2 layers from models/checkpoint, 1 threads, context 32768\nzinc serve: lis" });
     try std.testing.expect(!work.server_listening.load(.acquire));
     events.emit(.{ .stdout = "tening on http://127.0.0.1:8080\n" });
     try std.testing.expect(work.server_listening.load(.acquire));

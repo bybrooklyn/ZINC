@@ -41,7 +41,7 @@ typedef struct {
     uint32_t eu_count;
     uint32_t simd_width;
     uint32_t device_id;
-} Q4zIntelDev;
+} ZincIntelDev;
 
 typedef ze_result_t (*pfn_zeInit)(uint32_t);
 typedef ze_result_t (*pfn_zeDriverGet)(uint32_t *, ze_driver_handle_t *);
@@ -71,7 +71,7 @@ static bool load_ze(void) {
     return true;
 }
 
-int q4z_intel_device_count(void) {
+int zinc_intel_device_count(void) {
     if (!load_ze()) return 0;
     uint32_t nd = 0;
     if (g_zeDriverGet(&nd, NULL) != 0 || nd == 0) return 0;
@@ -83,7 +83,7 @@ int q4z_intel_device_count(void) {
     return (int)n;
 }
 
-bool q4z_intel_device_info(int ordinal, Q4zIntelDev *out) {
+bool zinc_intel_device_info(int ordinal, ZincIntelDev *out) {
     if (!load_ze() || !out || ordinal < 0) return false;
     memset(out, 0, sizeof(*out));
     ze_driver_handle_t drv = NULL;

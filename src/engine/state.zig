@@ -24,7 +24,7 @@ pub const KvCodec = enum { bf16, nvfp4 };
 fn kvCodecEnv() KvCodec {
     // tests choose their codec themselves; the environment must not change their bounds
     if (@import("builtin").is_test) return .bf16;
-    const v = std.c.getenv("Q4Z_KV") orelse return .bf16;
+    const v = std.c.getenv("ZINC_KV") orelse return .bf16;
     return if (std.mem.eql(u8, std.mem.span(v), "nvfp4")) .nvfp4 else .bf16;
 }
 
@@ -73,17 +73,17 @@ pub const State = struct {
     /// Called after each prefill chunk (the server sends keep-alives and notices a client
     /// that left); an error stops the prefill.
     chunk_hook: ?Hook = null,
-    /// Gather expert input statistics during prefill (q4z calib).
+    /// Gather expert input statistics during prefill (zinc calib).
     calib: ?*Calib = null,
     /// Skip routed experts whose (normalized) weight is below this in decode (0: off).
     min_expert_w: f32 = 0,
     experts_skipped: u64 = 0,
-    /// Count of each (layer, expert) routing choice in decode, [L][E] (q4z kld --route-hist).
+    /// Count of each (layer, expert) routing choice in decode, [L][E] (zinc kld --route-hist).
     route_hist: ?[]u32 = null,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
     kv_f32: bool = false,
     /// How the KV cache is stored when not kv_f32; set before the first token.
-    /// Q4Z_KV=nvfp4 picks NVFP4 at init.
+    /// ZINC_KV=nvfp4 picks NVFP4 at init.
     kv_codec: KvCodec = .bf16,
     /// Tokens per prefill chunk: more reads each expert fewer times but needs more scratch.
     prefill_chunk: usize = 512,

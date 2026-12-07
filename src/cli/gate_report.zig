@@ -9,7 +9,7 @@ pub const Meta = struct {
     model_fingerprint: u64,
     experts: []const u8, // "none": the BF16 experts (the reference itself)
     experts_fingerprint: ?u64,
-    kv: []const u8, // Q4Z_KV as the state applied it
+    kv: []const u8, // ZINC_KV as the state applied it
     ple: []const u8, // PLE n-gram rows: bf16 or a table codec
     act8: []const u8, // int8 activations on the GPU: on, off or n/a
     gpu_weights: []const u8, // trunk weights in VRAM: bf16, int8 or n/a
@@ -19,7 +19,7 @@ pub const Meta = struct {
 };
 
 pub fn writeText(w: *std.Io.Writer, m: *const Meta, r: *const check.Report) !void {
-    try w.print("q4z gate  commit {s}\n", .{m.commit});
+    try w.print("zinc gate  commit {s}\n", .{m.commit});
     try w.print("  model {s} ({x:0>16})\n  experts {s}", .{ m.model, m.model_fingerprint, m.experts });
     if (m.experts_fingerprint) |f| try w.print(" ({x:0>16})", .{f});
     try w.print("\n  kv {s}, ple {s}, int8 activations {s}, gpu {s} (weights {s}), {d} threads\n", .{ m.kv, m.ple, m.act8, m.gpu, m.gpu_weights, m.threads });
@@ -111,7 +111,7 @@ pub fn writeJson(a: std.mem.Allocator, w: *std.Io.Writer, m: *const Meta, th: *c
     const sets = try a.alloc(JSet, r.sets.len);
     for (r.sets, sets) |*s, *j| j.* = try jset(a, s);
     const doc = .{
-        .schema = "q4z-gate/1",
+        .schema = "zinc-gate/1",
         .commit = m.commit,
         .model = .{ .path = m.model, .fingerprint = try hex(a, m.model_fingerprint) },
         .experts = .{ .path = m.experts, .fingerprint = try hex(a, m.experts_fingerprint) },

@@ -29,135 +29,135 @@ pub const HostRing = extern struct {
     bytes: usize = 0,
 };
 
-extern "c" fn qwen4_cuda_init(device_ordinal: c_int) bool;
-extern "c" fn qwen4_cuda_device_count() c_int;
-extern "c" fn qwen4_cuda_set_device(device_ordinal: c_int) bool;
-extern "c" fn qwen4_cuda_shutdown() void;
-extern "c" fn qwen4_cuda_dev_info(out: *DevInfo) bool;
-extern "c" fn qwen4_cuda_mem_info(out_free: *u64, out_total: *u64) bool;
-extern "c" fn qwen4_cuda_buf_alloc(bytes: usize) DevPtr;
-extern "c" fn qwen4_cuda_buf_free(ptr: DevPtr) void;
-extern "c" fn qwen4_cuda_buf_upload(dst: DevPtr, src: *const anyopaque, bytes: usize, s: Stream) bool;
-extern "c" fn qwen4_cuda_buf_download(dst: *anyopaque, src: DevPtr, bytes: usize, s: Stream) bool;
-extern "c" fn qwen4_cuda_stream_create() Stream;
-extern "c" fn qwen4_cuda_graphs_available() bool;
-extern "c" fn qwen4_cuda_capture_begin(s: Stream) bool;
-extern "c" fn qwen4_cuda_capture_end(s: Stream, exec: *?*anyopaque) bool;
-extern "c" fn qwen4_cuda_graph_launch(exec: *anyopaque, s: Stream) bool;
-extern "c" fn qwen4_cuda_graph_destroy(exec: ?*anyopaque) void;
-extern "c" fn qwen4_cuda_stream_destroy(s: Stream) void;
-extern "c" fn qwen4_cuda_stream_sync(s: Stream) bool;
-extern "c" fn qwen4_cuda_event_create() Event;
-extern "c" fn qwen4_cuda_event_create_timed() Event;
-extern "c" fn qwen4_cuda_event_elapsed(a: Event, b: Event, ms: *f32) bool;
-extern "c" fn qwen4_cuda_event_destroy(e: Event) void;
-extern "c" fn qwen4_cuda_event_record(e: Event, s: Stream) bool;
-extern "c" fn qwen4_cuda_event_sync(e: Event) bool;
-extern "c" fn qwen4_cuda_host_ring_alloc(bytes: usize, out: *HostRing) bool;
-extern "c" fn qwen4_cuda_host_ring_free(ring: *HostRing) void;
-extern "c" fn qwen4_cuda_load_ptx(ptx_src: [*:0]const u8) Module;
-extern "c" fn qwen4_cuda_unload_module(mod: Module) void;
-extern "c" fn qwen4_cuda_get_func(mod: Module, name: [*:0]const u8) Func;
-extern "c" fn qwen4_cuda_launch(fn_ptr: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
+extern "c" fn zinc_cuda_init(device_ordinal: c_int) bool;
+extern "c" fn zinc_cuda_device_count() c_int;
+extern "c" fn zinc_cuda_set_device(device_ordinal: c_int) bool;
+extern "c" fn zinc_cuda_shutdown() void;
+extern "c" fn zinc_cuda_dev_info(out: *DevInfo) bool;
+extern "c" fn zinc_cuda_mem_info(out_free: *u64, out_total: *u64) bool;
+extern "c" fn zinc_cuda_buf_alloc(bytes: usize) DevPtr;
+extern "c" fn zinc_cuda_buf_free(ptr: DevPtr) void;
+extern "c" fn zinc_cuda_buf_upload(dst: DevPtr, src: *const anyopaque, bytes: usize, s: Stream) bool;
+extern "c" fn zinc_cuda_buf_download(dst: *anyopaque, src: DevPtr, bytes: usize, s: Stream) bool;
+extern "c" fn zinc_cuda_stream_create() Stream;
+extern "c" fn zinc_cuda_graphs_available() bool;
+extern "c" fn zinc_cuda_capture_begin(s: Stream) bool;
+extern "c" fn zinc_cuda_capture_end(s: Stream, exec: *?*anyopaque) bool;
+extern "c" fn zinc_cuda_graph_launch(exec: *anyopaque, s: Stream) bool;
+extern "c" fn zinc_cuda_graph_destroy(exec: ?*anyopaque) void;
+extern "c" fn zinc_cuda_stream_destroy(s: Stream) void;
+extern "c" fn zinc_cuda_stream_sync(s: Stream) bool;
+extern "c" fn zinc_cuda_event_create() Event;
+extern "c" fn zinc_cuda_event_create_timed() Event;
+extern "c" fn zinc_cuda_event_elapsed(a: Event, b: Event, ms: *f32) bool;
+extern "c" fn zinc_cuda_event_destroy(e: Event) void;
+extern "c" fn zinc_cuda_event_record(e: Event, s: Stream) bool;
+extern "c" fn zinc_cuda_event_sync(e: Event) bool;
+extern "c" fn zinc_cuda_host_ring_alloc(bytes: usize, out: *HostRing) bool;
+extern "c" fn zinc_cuda_host_ring_free(ring: *HostRing) void;
+extern "c" fn zinc_cuda_load_ptx(ptx_src: [*:0]const u8) Module;
+extern "c" fn zinc_cuda_unload_module(mod: Module) void;
+extern "c" fn zinc_cuda_get_func(mod: Module, name: [*:0]const u8) Func;
+extern "c" fn zinc_cuda_launch(fn_ptr: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
 
 pub const Backend = struct {
     pub fn init(ordinal: c_int) bool {
-        return qwen4_cuda_init(ordinal);
+        return zinc_cuda_init(ordinal);
     }
     pub fn deviceCount() c_int {
-        return qwen4_cuda_device_count();
+        return zinc_cuda_device_count();
     }
     pub fn setDevice(ordinal: c_int) bool {
-        return qwen4_cuda_set_device(ordinal);
+        return zinc_cuda_set_device(ordinal);
     }
     pub fn shutdown() void {
-        qwen4_cuda_shutdown();
+        zinc_cuda_shutdown();
     }
     pub fn info() ?DevInfo {
         var d: DevInfo = undefined;
-        return if (qwen4_cuda_dev_info(&d)) d else null;
+        return if (zinc_cuda_dev_info(&d)) d else null;
     }
     pub fn memInfo() ?struct { free: u64, total: u64 } {
         var f: u64 = 0;
         var t: u64 = 0;
-        return if (qwen4_cuda_mem_info(&f, &t)) .{ .free = f, .total = t } else null;
+        return if (zinc_cuda_mem_info(&f, &t)) .{ .free = f, .total = t } else null;
     }
     pub fn alloc(bytes: usize) !DevPtr {
-        const p = qwen4_cuda_buf_alloc(bytes);
+        const p = zinc_cuda_buf_alloc(bytes);
         return if (p != 0) p else error.GpuOom;
     }
     pub fn free(ptr: DevPtr) void {
-        qwen4_cuda_buf_free(ptr);
+        zinc_cuda_buf_free(ptr);
     }
     pub fn upload(dst: DevPtr, src: []const u8, s: Stream) !void {
-        if (!qwen4_cuda_buf_upload(dst, src.ptr, src.len, s)) return error.GpuTransferFailed;
+        if (!zinc_cuda_buf_upload(dst, src.ptr, src.len, s)) return error.GpuTransferFailed;
     }
     pub fn download(dst: []u8, src: DevPtr, s: Stream) !void {
-        if (!qwen4_cuda_buf_download(dst.ptr, src, dst.len, s)) return error.GpuTransferFailed;
+        if (!zinc_cuda_buf_download(dst.ptr, src, dst.len, s)) return error.GpuTransferFailed;
     }
     pub fn createStream() Stream {
-        return qwen4_cuda_stream_create();
+        return zinc_cuda_stream_create();
     }
     pub fn destroyStream(s: Stream) void {
-        qwen4_cuda_stream_destroy(s);
+        zinc_cuda_stream_destroy(s);
     }
     pub fn syncStream(s: Stream) !void {
-        if (!qwen4_cuda_stream_sync(s)) return error.GpuSyncFailed;
+        if (!zinc_cuda_stream_sync(s)) return error.GpuSyncFailed;
     }
     pub fn createEvent() Event {
-        return qwen4_cuda_event_create();
+        return zinc_cuda_event_create();
     }
     pub fn createTimedEvent() Event {
-        return qwen4_cuda_event_create_timed();
+        return zinc_cuda_event_create_timed();
     }
     /// Milliseconds between two recorded timed events (0 if unknown).
     pub fn elapsedMs(a: Event, b: Event) f32 {
         var ms: f32 = 0;
-        return if (qwen4_cuda_event_elapsed(a, b, &ms)) ms else 0;
+        return if (zinc_cuda_event_elapsed(a, b, &ms)) ms else 0;
     }
     pub fn destroyEvent(e: Event) void {
-        qwen4_cuda_event_destroy(e);
+        zinc_cuda_event_destroy(e);
     }
     pub fn recordEvent(e: Event, s: Stream) !void {
-        if (!qwen4_cuda_event_record(e, s)) return error.GpuEventFailed;
+        if (!zinc_cuda_event_record(e, s)) return error.GpuEventFailed;
     }
     pub fn syncEvent(e: Event) !void {
-        if (!qwen4_cuda_event_sync(e)) return error.GpuEventFailed;
+        if (!zinc_cuda_event_sync(e)) return error.GpuEventFailed;
     }
     pub fn allocHostRing(bytes: usize) !HostRing {
         var r = HostRing{};
-        return if (qwen4_cuda_host_ring_alloc(bytes, &r)) r else error.GpuHostRingFailed;
+        return if (zinc_cuda_host_ring_alloc(bytes, &r)) r else error.GpuHostRingFailed;
     }
     pub fn freeHostRing(ring: *HostRing) void {
-        qwen4_cuda_host_ring_free(ring);
+        zinc_cuda_host_ring_free(ring);
     }
     pub fn loadPtx(ptx: [*:0]const u8) !Module {
-        return qwen4_cuda_load_ptx(ptx) orelse error.PtxLoadFailed;
+        return zinc_cuda_load_ptx(ptx) orelse error.PtxLoadFailed;
     }
     pub fn unloadModule(m: Module) void {
-        qwen4_cuda_unload_module(m);
+        zinc_cuda_unload_module(m);
     }
     pub fn getFunc(m: Module, name: [*:0]const u8) !Func {
-        return qwen4_cuda_get_func(m, name) orelse error.PtxFuncNotFound;
+        return zinc_cuda_get_func(m, name) orelse error.PtxFuncNotFound;
     }
     pub fn graphsAvailable() bool {
-        return qwen4_cuda_graphs_available();
+        return zinc_cuda_graphs_available();
     }
     pub fn captureBegin(s: Stream) bool {
-        return qwen4_cuda_capture_begin(s);
+        return zinc_cuda_capture_begin(s);
     }
     pub fn captureEnd(s: Stream) ?*anyopaque {
         var e: ?*anyopaque = null;
-        return if (qwen4_cuda_capture_end(s, &e)) e else null;
+        return if (zinc_cuda_capture_end(s, &e)) e else null;
     }
     pub fn graphLaunch(exec: *anyopaque, s: Stream) bool {
-        return qwen4_cuda_graph_launch(exec, s);
+        return zinc_cuda_graph_launch(exec, s);
     }
     pub fn graphDestroy(exec: ?*anyopaque) void {
-        qwen4_cuda_graph_destroy(exec);
+        zinc_cuda_graph_destroy(exec);
     }
     pub fn launch(f: Func, grid: [3]u32, block: [3]u32, smem: u32, s: Stream, params: []?*anyopaque) !void {
-        if (!qwen4_cuda_launch(f, grid[0], grid[1], grid[2], block[0], block[1], block[2], smem, s, params.ptr)) {
+        if (!zinc_cuda_launch(f, grid[0], grid[1], grid[2], block[0], block[1], block[2], smem, s, params.ptr)) {
             return error.GpuLaunchFailed;
         }
     }

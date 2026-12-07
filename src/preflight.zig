@@ -85,12 +85,12 @@ const HugepageProbe = extern struct {
     madv_collapse_ok: bool,
 };
 
-extern "c" fn qwen4_probe_cpu_flags(out: *CpuFlags) void;
-extern "c" fn qwen4_probe_cuda(out: *CudaProbe, run_bench: bool) void;
-extern "c" fn qwen4_bench_ddr(nthreads: u32, cpu_ids: [*]const c_int, out_triad: *f64, out_read: *f64) void;
-extern "c" fn qwen4_probe_storage(out: *StorageProbe, run_bench: bool) void;
-extern "c" fn qwen4_probe_hugepages(out: *HugepageProbe) void;
-extern "c" fn qwen4_set_high_priority(target_nice: c_int, out_actual_nice: *c_int) bool;
+extern "c" fn zinc_probe_cpu_flags(out: *CpuFlags) void;
+extern "c" fn zinc_probe_cuda(out: *CudaProbe, run_bench: bool) void;
+extern "c" fn zinc_bench_ddr(nthreads: u32, cpu_ids: [*]const c_int, out_triad: *f64, out_read: *f64) void;
+extern "c" fn zinc_probe_storage(out: *StorageProbe, run_bench: bool) void;
+extern "c" fn zinc_probe_hugepages(out: *HugepageProbe) void;
+extern "c" fn zinc_set_high_priority(target_nice: c_int, out_actual_nice: *c_int) bool;
 
 pub const Result = struct {
     ram_total: u64 = 0,
@@ -213,7 +213,7 @@ fn probeCpu(io: std.Io, pf: *Result) void {
         }
     }
     pf.physical_cores = if (phys > 0) phys else @max(1, pf.logical_cpus / 2);
-    qwen4_probe_cpu_flags(&pf.flags);
+    zinc_probe_cpu_flags(&pf.flags);
 }
 
 fn sizeMachine(pf: *Result) void {
@@ -272,14 +272,14 @@ pub fn run(io: std.Io, w: *std.Io.Writer, bench: bool, json: bool) !ExitCode {
     var pf = Result{};
     const cfg = config.Config{};
 
-    pf.nice_ok = qwen4_set_high_priority(cfg.nice, &pf.actual_nice);
+    pf.nice_ok = zinc_set_high_priority(cfg.nice, &pf.actual_nice);
     probeCpu(io, &pf);
     probeMemory(io, &pf);
-    qwen4_probe_hugepages(&pf.hugepages);
-    qwen4_probe_cuda(&pf.cuda, bench);
-    qwen4_probe_storage(&pf.storage, bench);
+    zinc_probe_hugepages(&pf.hugepages);
+    zinc_probe_cuda(&pf.cuda, bench);
+    zinc_probe_storage(&pf.storage, bench);
     sizeMachine(&pf);
-    if (bench) qwen4_bench_ddr(pf.sizing.threads, &pf.phys_ids, &pf.ddr_triad_gbs, &pf.ddr_read_gbs);
+    if (bench) zinc_bench_ddr(pf.sizing.threads, &pf.phys_ids, &pf.ddr_triad_gbs, &pf.ddr_read_gbs);
 
     if (json) try printJson(w, &pf) else try printHuman(w, &pf);
     try w.flush();
@@ -360,7 +360,7 @@ fn printHuman(w: *std.Io.Writer, pf: *const Result) !void {
 
     try w.print("tier: {s}\n", .{pf.sizing.tier.label()});
     if (pf.refuse_ram or pf.refuse_swap) {
-        try w.print("q4z: refused — need >=20 GiB free RAM (28 for 1M, 24 for 512K) and <=256 MiB swap.\n", .{});
+        try w.print("zinc: refused — need >=20 GiB free RAM (28 for 1M, 24 for 512K) and <=256 MiB swap.\n", .{});
         try w.print("     reclaim: close heavy apps, then `sudo swapoff /dev/zram0 && sudo swapon /dev/zram0`\n", .{});
     } else {
         try w.print("  ctx={d} ({d}-bit KV, {d:.2} GiB)  pack={d:.2} GiB  engram={d:.2} GiB  vram_cache={d:.2} GiB ({d} slots/layer)\n", .{

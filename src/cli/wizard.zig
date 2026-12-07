@@ -1,4 +1,5 @@
 const std = @import("std");
+const config = @import("../config.zig");
 const pool = @import("../gpu/pool.zig");
 const preflight = @import("../preflight.zig");
 const setup = @import("setup.zig");
@@ -77,7 +78,7 @@ pub fn parseConfig(raw: []const u8) SavedConfig {
     const o = v.object;
     var cfg: SavedConfig = .{};
     if (o.get("version")) |x| {
-        // a newer q4z wrote it: its layout is unknown here
+        // a newer zinc wrote it: its layout is unknown here
         if (x != .integer or x.integer < 1 or x.integer > schema_version) return .{};
         cfg.version = @intCast(x.integer);
     }
@@ -118,10 +119,10 @@ pub fn formatConfig(buf: []u8, cfg: SavedConfig) ![]u8 {
     return w.buffered();
 }
 
-/// Read ~/.q4z/config.json if saved by `q4z wizard`.
+/// Read ~/.zinc/config.json if saved by `zinc wizard`.
 pub fn loadDeviceConfig(io: std.Io, home: []const u8) SavedConfig {
     var path_buf: [512]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "{s}/.q4z/config.json", .{home}) catch return .{};
+    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}/config.json", .{ home, config.dataDirName(io, home) }) catch return .{};
     var buf: [4096]u8 = undefined;
     const raw = std.Io.Dir.cwd().readFile(io, path, &buf) catch return .{};
     return parseConfig(raw);
@@ -129,7 +130,7 @@ pub fn loadDeviceConfig(io: std.Io, home: []const u8) SavedConfig {
 
 pub fn saveDeviceConfig(io: std.Io, home: []const u8, cfg: SavedConfig) !void {
     var dir_buf: [512]u8 = undefined;
-    const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/.q4z", .{home});
+    const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     try std.Io.Dir.cwd().createDirPath(io, dir_path);
 
     var file_buf: [512]u8 = undefined;
@@ -168,7 +169,7 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     const ram_gib = preflight.probeTotalRamGib(io);
     const nvcc = findNvcc(io);
 
-    try out.print("\x1b[1;36mq4z setup\x1b[0m\n\x1b[1mHardware\x1b[0m\n", .{});
+    try out.print("\x1b[1;36mzinc setup\x1b[0m\n\x1b[1mHardware\x1b[0m\n", .{});
     try out.print("  RAM:  {d:.1} GiB\n", .{ram_gib});
     try out.print("  nvcc: {s}\n", .{nvcc orelse "not found (using built-in per-gen CUDA PTX via libcuda.so.1)"});
     try out.print("  GPUs: {d} detected\n", .{gpus.len});
@@ -209,7 +210,7 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     var in_buf: [64]u8 = undefined;
     const raw = ask.line(&in_buf);
     var cfg = parseChoice(raw, gpus.len) orelse {
-        try out.print("q4z: '{s}' is not a choice (a, c, or GPU numbers like 0 or 0,1 below {d}); nothing saved\n", .{ raw, gpus.len });
+        try out.print("zinc: '{s}' is not a choice (a, c, or GPU numbers like 0 or 0,1 below {d}); nothing saved\n", .{ raw, gpus.len });
         try out.flush();
         return;
     };
@@ -222,12 +223,14 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
 
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     // model files, memory, context and agents
-    cfg.ctx = try setup.run(io, alloc, ask, home, ram_gib, out);
+    const data_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ home, config.dataDirName(io, home) });
+    defer alloc.free(data_dir);
+    cfg.ctx = try setup.run(io, alloc, ask, home, data_dir, ram_gib, out);
     try saveDeviceConfig(io, home, cfg);
     if (cfg.n_ordinals == 0) {
-        try out.print("q4z: saved {t}{s} -> ~/.q4z/config.json\n", .{ cfg.mode, if (cfg.cpu_only) "" else " (all GPUs)" });
+        try out.print("zinc: saved {t}{s} -> {s}/config.json\n", .{ cfg.mode, if (cfg.cpu_only) "" else " (all GPUs)", data_dir });
     } else {
-        try out.print("q4z: saved {t} {any} -> ~/.q4z/config.json\n", .{ cfg.mode, cfg.gpus() });
+        try out.print("zinc: saved {t} {any} -> {s}/config.json\n", .{ cfg.mode, cfg.gpus(), data_dir });
     }
     try setup.nextSteps(out);
 }

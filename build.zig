@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) void {
         "-std=c23", "-O3", "-Wall", "-Wextra", "-Werror", "-fno-fast-math", "-ffp-contract=off",
     };
 
-    const lib = b.addModule("qwen4", .{
+    const lib = b.addModule("zinc", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -48,13 +48,13 @@ pub fn build(b: *std.Build) void {
     }
 
     const exe = b.addExecutable(.{
-        .name = "q4z",
+        .name = "zinc",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{.{ .name = "qwen4", .module = lib }},
+            .imports = &.{.{ .name = "zinc", .module = lib }},
         }),
     });
     b.installArtifact(exe);
@@ -62,7 +62,7 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
-    b.step("run", "Run q4z").dependOn(&run_cmd.step);
+    b.step("run", "Run zinc").dependOn(&run_cmd.step);
 
     const preflight_cmd = b.addRunArtifact(exe);
     preflight_cmd.step.dependOn(b.getInstallStep());

@@ -1,6 +1,6 @@
 const std = @import("std");
-const qwen4 = @import("../qwen4/model.zig");
-const Mtp = qwen4.Mtp;
+const engine = @import("../engine/model.zig");
+const Mtp = engine.Mtp;
 const load = @import("load.zig");
 const bpe = @import("../tok/bpe.zig");
 
@@ -31,7 +31,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (token_limit < 3) return usage(err);
 
     const tok_json = load.readFirst(io, arena, model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
-        try err.print("q4z mtp-accept: no tokenizer.json in '{s}'\n", .{model_dir});
+        try err.print("zinc mtp-accept: no tokenizer.json in '{s}'\n", .{model_dir});
         try err.flush();
         return 4;
     };
@@ -40,12 +40,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const ids = try tokenizer.encode(arena, text);
     const tokens = ids[0..@min(token_limit, ids.len)];
     if (tokens.len < 3) {
-        try err.writeAll("q4z mtp-accept: the text must encode to at least 3 tokens\n");
+        try err.writeAll("zinc mtp-accept: the text must encode to at least 3 tokens\n");
         try err.flush();
         return 4;
     }
 
-    var checkpoint: qwen4.Checkpoint = undefined;
+    var checkpoint: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, model_dir, &checkpoint, err) catch {
         try err.flush();
         return 4;
@@ -56,14 +56,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try err.flush();
         return 4;
     };
-    var mtp_checkpoint = qwen4.Checkpoint.init(gpa);
+    var mtp_checkpoint = engine.Checkpoint.init(gpa);
     defer mtp_checkpoint.deinit();
     try mtp_checkpoint.addFile(io, mtp_file);
     var mtp = try Mtp.init(gpa, &model, &mtp_checkpoint);
     defer mtp.deinit();
-    var state = try qwen4.State.init(gpa, &model);
+    var state = try engine.State.init(gpa, &model);
     defer state.deinit();
-    const pool = try qwen4.Pool.create(gpa, io, @max(1, (std.Thread.getCpuCount() catch 2) / 2));
+    const pool = try engine.Pool.create(gpa, io, @max(1, (std.Thread.getCpuCount() catch 2) / 2));
     defer pool.destroy();
     state.pool = pool;
     mtp.setPool(pool);
@@ -100,7 +100,7 @@ fn printRate(out: *std.Io.Writer, label: []const u8, hits: usize, trials: usize)
 }
 
 fn usage(err: *std.Io.Writer) !u8 {
-    try err.writeAll("usage: q4z mtp-accept --model DIR --mtp FILE --text FILE --tokens N\n");
+    try err.writeAll("usage: zinc mtp-accept --model DIR --mtp FILE --text FILE --tokens N\n");
     try err.flush();
     return 1;
 }

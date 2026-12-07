@@ -1,4 +1,4 @@
-//! attn.core for decode on the GPU (default; Q4Z_GPU_ATTN=0 turns it off): norms, rope, the KV append, the
+//! attn.core for decode on the GPU (default; ZINC_GPU_ATTN=0 turns it off): norms, rope, the KV append, the
 //! indexer's top groups and the attention run as five launches a layer, nothing coming back
 //! mid-token. The host KV stays authoritative: each step's new rows go down in one copy
 //! before the step's last download and land in the host pages after it. The device mirror

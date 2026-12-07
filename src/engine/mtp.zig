@@ -1,14 +1,14 @@
 //! Qwen4 multi-token prediction with a separate one-layer decoder and KV cache.
 const std = @import("std");
-const qwen4 = @import("model.zig");
+const engine = @import("model.zig");
 const Mat = @import("mat.zig").Mat;
 const math = @import("math.zig");
 const sampler = @import("../tok/sampler.zig");
 const prefill = @import("prefill.zig");
 
 pub const Mtp = struct {
-    decoder: qwen4.Model,
-    state: qwen4.State,
+    decoder: engine.Model,
+    state: engine.State,
     fc_embedding: Mat,
     fc_hidden: Mat,
     embedding_norm: []const f32,
@@ -17,11 +17,11 @@ pub const Mtp = struct {
     index_keys: std.ArrayList(f32) = .empty,
 
     /// The main model's embedding and head weights and both checkpoints must outlive Mtp.
-    pub fn init(alloc: std.mem.Allocator, model: *const qwen4.Model, checkpoint: *const qwen4.Checkpoint) !Mtp {
+    pub fn init(alloc: std.mem.Allocator, model: *const engine.Model, checkpoint: *const engine.Checkpoint) !Mtp {
         const c = &model.cfg;
         if (c.hc_count <= 1) return error.UnsupportedConfig;
         const h = c.hidden_size;
-        var decoder = try qwen4.Model.initMtp(alloc, checkpoint, model);
+        var decoder = try engine.Model.initMtp(alloc, checkpoint, model);
         errdefer decoder.deinit();
         const a = decoder.arena.allocator();
         const fc_embedding = try checkpoint.mat("mtp.fc_embedding.weight", &.{ h, h });
@@ -30,7 +30,7 @@ pub const Mtp = struct {
         const hidden_norm = try checkpoint.vecF32(a, "mtp.pre_fc_norm_hidden.weight", &.{h * c.hc_count});
         for (embedding_norm) |*w| w.* += 1;
         for (hidden_norm) |*w| w.* += 1;
-        const state = try qwen4.State.init(alloc, &decoder);
+        const state = try engine.State.init(alloc, &decoder);
         return .{
             .decoder = decoder,
             .state = state,
@@ -47,7 +47,7 @@ pub const Mtp = struct {
         self.decoder.deinit();
     }
 
-    pub fn setPool(self: *Mtp, pool: *qwen4.Pool) void {
+    pub fn setPool(self: *Mtp, pool: *engine.Pool) void {
         self.state.pool = pool;
     }
 
@@ -164,7 +164,7 @@ pub const Mtp = struct {
 const testing = std.testing;
 
 /// A random BF16 MTP head shaped for `c`, as safetensors bytes (tests only).
-pub fn tinyMtpFile(a: std.mem.Allocator, c: qwen4.Config) ![]const u8 {
+pub fn tinyMtpFile(a: std.mem.Allocator, c: engine.Config) ![]const u8 {
     const h = c.hidden_size;
     const width = h * c.hc_count;
     const q = c.num_heads * c.head_dim;
@@ -238,7 +238,7 @@ pub fn tinyMtpFile(a: std.mem.Allocator, c: qwen4.Config) ![]const u8 {
 }
 
 // Scalar fusion oracle. Read raw norm weights and use one RMS over all HC streams.
-fn referenceFusion(a: std.mem.Allocator, model: *const qwen4.Model, ckpt: *const qwen4.Checkpoint, hidden_state: []const f32, token: u32, out: []f32) !void {
+fn referenceFusion(a: std.mem.Allocator, model: *const engine.Model, ckpt: *const engine.Checkpoint, hidden_state: []const f32, token: u32, out: []f32) !void {
     const c = &model.cfg;
     const h = c.hidden_size;
     const embed = try a.alloc(f32, h);
@@ -277,10 +277,10 @@ test "tiny MTP loads BF16, matches scalar fusion, and replays after truncation" 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    var base_ckpt = qwen4.Checkpoint.init(gpa);
+    var base_ckpt = engine.Checkpoint.init(gpa);
     defer base_ckpt.deinit();
-    try base_ckpt.addSafetensors(qwen4.testdata.model);
-    var model = try qwen4.Model.init(gpa, &base_ckpt, qwen4.testdata.config);
+    try base_ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &base_ckpt, engine.testdata.config);
     defer model.deinit();
 
     var tmp = testing.tmpDir(.{});
@@ -288,16 +288,16 @@ test "tiny MTP loads BF16, matches scalar fusion, and replays after truncation" 
     const file = "model-mtp.safetensors";
     try tmp.dir.writeFile(testing.io, .{ .sub_path = file, .data = try tinyMtpFile(a, model.cfg) });
     const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ testing.TmpDir.parent_dir_path, tmp.sub_path, file });
-    var ckpt = qwen4.Checkpoint.init(gpa);
+    var ckpt = engine.Checkpoint.init(gpa);
     defer ckpt.deinit();
     try ckpt.addFile(testing.io, path);
     try testing.expectEqual(@as(usize, 31), ckpt.map.count());
 
     var mtp = try Mtp.init(gpa, &model, &ckpt);
     defer mtp.deinit();
-    var main_state = try qwen4.State.init(gpa, &model);
+    var main_state = try engine.State.init(gpa, &model);
     defer main_state.deinit();
-    var ref_state = try qwen4.State.init(gpa, &mtp.decoder);
+    var ref_state = try engine.State.init(gpa, &mtp.decoder);
     defer ref_state.deinit();
 
     var initial_logits: []const f32 = undefined;

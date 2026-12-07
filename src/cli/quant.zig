@@ -1,20 +1,20 @@
 const std = @import("std");
-const qwen4 = @import("../qwen4/model.zig");
+const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
-const Format = qwen4.qmat.Format;
-const xwrite = qwen4.xwrite;
+const Format = engine.qmat.Format;
+const xwrite = engine.xwrite;
 
 const usage =
-    \\usage: q4z quant [--bitplane] --model DIR --out FILE [--gate-up F] [--down F] [--imatrix FILE] [--threads N]
-    \\       q4z quant --model DIR --measure LAYER [--threads N]
+    \\usage: zinc quant [--bitplane] --model DIR --out FILE [--gate-up F] [--down F] [--imatrix FILE] [--threads N]
+    \\       zinc quant --model DIR --measure LAYER [--threads N]
     \\  F is t (ternary), 2, 3 or 4 bits, optionally /128 or /256 for the group size (default 3/64)
-    \\  --imatrix weights errors by input importance from `q4z calib`
+    \\  --imatrix weights errors by input importance from `zinc calib`
     \\  --bitplane writes gate_up 3-bit / down 4-bit for the AVX-512 kernels (ignores --gate-up/--down)
     \\  --measure prints the weight error of each format on 32 of that layer's experts
     \\
 ;
 
-/// `q4z quant`: write the experts file that `--experts` loads, or compare formats on one layer.
+/// `zinc quant`: write the experts file that `--experts` loads, or compare formats on one layer.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var dir: ?[]const u8 = null;
     var path: ?[]const u8 = null;
@@ -47,7 +47,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     }
     if (i != argv.len or dir == null or (path == null) == (measure == null)) return bad(out);
 
-    var ckpt: qwen4.Checkpoint = undefined;
+    var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, dir.?, &ckpt, out) catch {
         try out.flush();
         return 4;
@@ -58,28 +58,28 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.flush();
         return 4;
     };
-    const pool = try qwen4.Pool.create(gpa, io, threads);
+    const pool = try engine.Pool.create(gpa, io, threads);
     defer pool.destroy();
 
     if (measure) |li| return measureLayer(gpa, pool, &model, li, out);
 
     const c = &model.cfg;
-    var cal: ?qwen4.calib.Calib = null;
+    var cal: ?engine.calib.Calib = null;
     defer if (cal) |*cb| cb.deinit();
     if (imatrix) |p| {
         const bytes = ckpt.mapFile(io, p) catch {
-            try out.print("q4z quant: cannot open '{s}'\n", .{p});
+            try out.print("zinc quant: cannot open '{s}'\n", .{p});
             return fail(out);
         };
-        cal = qwen4.calib.Calib.load(gpa, bytes, c.numLayers(), c.num_experts, c.hidden_size, c.moe_inter, qwen4.xfile.fingerprint(&model)) catch {
-            try out.print("q4z quant: '{s}' is not calibration data for this model\n", .{p});
+        cal = engine.calib.Calib.load(gpa, bytes, c.numLayers(), c.num_experts, c.hidden_size, c.moe_inter, engine.xfile.fingerprint(&model)) catch {
+            try out.print("zinc quant: '{s}' is not calibration data for this model\n", .{p});
             return fail(out);
         };
     }
 
     if (bitplane) return writeBitplane(io, gpa, arena, pool, &model, if (cal) |*cb| cb else null, path.?, out);
-    const l = qwen4.xfile.Layout.forModel(&model, gu, dn);
-    try out.print("q4z quant: gate_up {s}/{d}, down {s}/{d}: {d:.2} GiB -> {s}\n", .{ load.name(gu), gu.group, load.name(dn), dn.group, @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path.? });
+    const l = engine.xfile.Layout.forModel(&model, gu, dn);
+    try out.print("zinc quant: gate_up {s}/{d}, down {s}/{d}: {d:.2} GiB -> {s}\n", .{ load.name(gu), gu.group, load.name(dn), dn.group, @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path.? });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path.?});
     const cwd = std.Io.Dir.cwd();
@@ -117,7 +117,7 @@ fn bad(out: *std.Io.Writer) !u8 {
     return 1;
 }
 
-fn measureLayer(gpa: std.mem.Allocator, pool: *qwen4.Pool, model: *const qwen4.Model, li: usize, out: *std.Io.Writer) !u8 {
+fn measureLayer(gpa: std.mem.Allocator, pool: *engine.Pool, model: *const engine.Model, li: usize, out: *std.Io.Writer) !u8 {
     if (li >= model.layers.len) return bad(out);
     const c = &model.cfg;
     const m = &model.layers[li].moe;
@@ -134,7 +134,7 @@ fn measureLayer(gpa: std.mem.Allocator, pool: *qwen4.Pool, model: *const qwen4.M
         var res: [2][2]xwrite.Stats = @splat(@splat(.{})); // [fitted, plain][gate_up, down]
         var e: usize = 0;
         while (e < c.num_experts) : (e += step) {
-            for ([_]qwen4.quantize.Options{ .{}, qwen4.quantize.rtn }, 0..) |o, k| {
+            for ([_]engine.quantize.Options{ .{}, engine.quantize.rtn }, 0..) |o, k| {
                 res[k][0].add(xwrite.rows(pool, f, o, m.gate_up, e * I2, I2, buf[0 .. I2 * f.rowBytes(c.hidden_size)]));
                 res[k][1].add(xwrite.rows(pool, f, o, m.down, e * c.hidden_size, c.hidden_size, buf[0 .. c.hidden_size * f.rowBytes(c.moe_inter)]));
             }
@@ -150,14 +150,14 @@ fn measureLayer(gpa: std.mem.Allocator, pool: *qwen4.Pool, model: *const qwen4.M
     return 0;
 }
 
-fn writeBitplane(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, pool: *qwen4.Pool, model: *const qwen4.Model, cal: ?*const qwen4.calib.Calib, path: []const u8, out: *std.Io.Writer) !u8 {
-    const bpx = qwen4.bpx;
+fn writeBitplane(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, pool: *engine.Pool, model: *const engine.Model, cal: ?*const engine.calib.Calib, path: []const u8, out: *std.Io.Writer) !u8 {
+    const bpx = engine.bpx;
     const l = bpx.Layout.forModel(model);
     if (!l.ok()) {
-        try out.writeAll("q4z quant: --bitplane needs hidden and expert sizes that are multiples of 128\n");
+        try out.writeAll("zinc quant: --bitplane needs hidden and expert sizes that are multiples of 128\n");
         return fail(out);
     }
-    try out.print("q4z quant: bitplane experts (gate_up 3-bit, down 4-bit, groups of 128){s}: {d:.2} GiB -> {s}\n", .{ if (cal != null) ", calibrated" else "", @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path });
+    try out.print("zinc quant: bitplane experts (gate_up 3-bit, down 4-bit, groups of 128){s}: {d:.2} GiB -> {s}\n", .{ if (cal != null) ", calibrated" else "", @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path});
     const cwd = std.Io.Dir.cwd();

@@ -1,16 +1,18 @@
 #Requires -Version 5.1
 $ErrorActionPreference = "Stop"
 
-# q4z native Windows installer: installs Zig 0.17.1 locally (Zig + C23 Clang + ASM + linker),
-# compiles q4z.exe with -Dcpu=native --release=fast, and prints coding-agent commands.
+# zinc native Windows installer: installs Zig 0.17.1 locally (Zig + C23 Clang + ASM + linker),
+# compiles zinc.exe with -Dcpu=native --release=fast, and prints coding-agent commands.
 
-$Q4ZHome = if ($env:Q4Z_HOME) { $env:Q4Z_HOME } else { Join-Path $HOME ".q4z" }
-$BinDir  = Join-Path $Q4ZHome "bin"
-$ToolDir = Join-Path $Q4ZHome "toolchain"
+$ZincHome = if ($env:ZINC_HOME) { $env:ZINC_HOME } elseif (!(Test-Path (Join-Path $HOME ".zinc")) -and (Test-Path (Join-Path $HOME ".q4z") -PathType Container)) {
+    Join-Path $HOME ".q4z"
+} else { Join-Path $HOME ".zinc" }
+$BinDir  = Join-Path $ZincHome "bin"
+$ToolDir = Join-Path $ZincHome "toolchain"
 $ZigVer  = "0.17.1"
 $ModelRepo = "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED"
 
-New-Item -ItemType Directory -Force -Path $BinDir, $ToolDir, (Join-Path $Q4ZHome "models") | Out-Null
+New-Item -ItemType Directory -Force -Path $BinDir, $ToolDir, (Join-Path $ZincHome "models") | Out-Null
 
 Write-Host "`n==> 1/3 Checking Zig $ZigVer toolchain" -ForegroundColor Cyan
 $ZigCmd = Get-Command zig -ErrorAction SilentlyContinue
@@ -30,25 +32,25 @@ if ($ZigCmd) {
 }
 Write-Host "Using: $(& $ZigBin version) ($ZigBin)"
 
-Write-Host "`n==> 2/3 Building q4z.exe with -Dcpu=native --release=fast" -ForegroundColor Cyan
+Write-Host "`n==> 2/3 Building zinc.exe with -Dcpu=native --release=fast" -ForegroundColor Cyan
 $SrcDir = Get-Location
 if (-not (Test-Path (Join-Path $SrcDir "build.zig"))) {
-    $SrcDir = Join-Path $Q4ZHome "src"
+    $SrcDir = Join-Path $ZincHome "src"
     if (Test-Path (Join-Path $SrcDir ".git")) {
         git -C $SrcDir pull --ff-only
     } else {
-        git clone --depth 1 https://github.com/bybrooklyn/qwen4.zig.git $SrcDir
+        git clone --depth 1 https://github.com/bybrooklyn/zinc.git $SrcDir
     }
 }
 Push-Location $SrcDir
 & $ZigBin build -Dcpu=native --release=fast
-Copy-Item "zig-out\bin\q4z.exe" (Join-Path $BinDir "q4z.exe") -Force
+Copy-Item "zig-out\bin\zinc.exe" (Join-Path $BinDir "zinc.exe") -Force
 Pop-Location
-Write-Host "Installed: $(Join-Path $BinDir 'q4z.exe')"
+Write-Host "Installed: $(Join-Path $BinDir 'zinc.exe')"
 
 Write-Host "`n==> 3/3 Model & Coding Agent Setup" -ForegroundColor Cyan
 Write-Host "Target model: $ModelRepo"
-Write-Host "  1) Pull & pack model:   q4z pull"
-Write-Host "  2) Start local server:  q4z serve --model $Q4ZHome\models\qwen4.qpk --tokenizer $Q4ZHome\models\tokenizer.json"
-Write-Host "  3) Launch your agent:   q4z claude | q4z codex | q4z pi --persist | q4z hermes"
-Write-Host "`nq4z install complete." -ForegroundColor Green
+Write-Host "  1) Pull & pack model:   zinc pull"
+Write-Host "  2) Start local server:  zinc serve --model $ZincHome\models\zinc.qpk --tokenizer $ZincHome\models\tokenizer.json"
+Write-Host "  3) Launch your agent:   zinc claude | zinc codex | zinc pi --persist | zinc hermes"
+Write-Host "`nzinc install complete." -ForegroundColor Green

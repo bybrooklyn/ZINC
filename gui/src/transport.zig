@@ -16,7 +16,7 @@ pub const Placement = union(enum) {
     unavailable: u16,
 };
 
-/// Call from a worker. A timeout can occur while q4z is serving another request.
+/// Call from a worker. A timeout can occur while zinc is serving another request.
 pub fn health(allocator: Allocator, io: std.Io, port: u16, cancel: *const Cancel) !Health {
     var response = try Response.open(io, port, cancel, "GET", "/health", "", 2_000);
     defer response.close();
@@ -244,7 +244,7 @@ const Response = struct {
     }
 };
 
-test "reads q4z response headers" {
+test "reads zinc response headers" {
     const head = try Head.parse("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close");
     try std.testing.expectEqual(503, head.status);
     try std.testing.expectEqual(@as(?usize, 4), head.length);

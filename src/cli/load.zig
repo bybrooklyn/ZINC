@@ -1,6 +1,7 @@
 const std = @import("std");
-const qwen4 = @import("../qwen4/model.zig");
-const Format = qwen4.qmat.Format;
+const config = @import("../config.zig");
+const engine = @import("../engine/model.zig");
+const Format = engine.qmat.Format;
 const mount = @import("../zir/mount.zig");
 
 pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []const []const u8) ?[]u8 {
@@ -12,69 +13,69 @@ pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: [
 }
 
 /// The weights in `dir`: a ZIR package (it has a manifest.json) or a safetensors directory.
-pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !qwen4.Checkpoint {
-    return if (mount.isPackage(io, dir)) mount.open(io, gpa, dir) else qwen4.Checkpoint.openDir(io, gpa, dir);
+pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !engine.Checkpoint {
+    return if (mount.isPackage(io, dir)) mount.open(io, gpa, dir) else engine.Checkpoint.openDir(io, gpa, dir);
 }
 
 /// Whether `ckpt` came from a package (no BF16 routed experts).
-pub fn isPackage(ckpt: *const qwen4.Checkpoint) bool {
+pub fn isPackage(ckpt: *const engine.Checkpoint) bool {
     return ckpt.experts != null;
 }
 
 /// The first of `names` (config.json, tokenizer.json, ...): a package's file entry, or the
 /// file in `dir`.
-pub fn modelFile(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, ckpt: *const qwen4.Checkpoint, names: []const []const u8) ?[]const u8 {
+pub fn modelFile(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, ckpt: *const engine.Checkpoint, names: []const []const u8) ?[]const u8 {
     if (!isPackage(ckpt)) return readFirst(io, alloc, dir, names);
     for (names) |n| if (ckpt.files.get(n)) |b| return b;
     return null;
 }
 
 /// For commands that read the BF16 experts (quant, calib, mtp-accept).
-pub fn needRaw(ckpt: *const qwen4.Checkpoint, what: []const u8, out: *std.Io.Writer) !void {
+pub fn needRaw(ckpt: *const engine.Checkpoint, what: []const u8, out: *std.Io.Writer) !void {
     if (!isPackage(ckpt)) return;
-    try out.print("q4z {s}: needs the raw checkpoint (BF16 experts), not a ZIR package\n", .{what});
+    try out.print("zinc {s}: needs the raw checkpoint (BF16 experts), not a ZIR package\n", .{what});
     return error.NeedsRawCheckpoint;
 }
 
 /// Open the checkpoint in `dir` and build the model; on failure says why on `out`.
-pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: []const u8, ckpt: *qwen4.Checkpoint, out: *std.Io.Writer) !qwen4.Model {
+pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: []const u8, ckpt: *engine.Checkpoint, out: *std.Io.Writer) !engine.Model {
     ckpt.* = open(io, gpa, dir) catch |e| {
-        try out.print("q4z: cannot open the checkpoint in '{s}' ({s}) {s}\n", .{ dir, @errorName(e), qwen4.diag.last });
+        try out.print("zinc: cannot open the checkpoint in '{s}' ({s}) {s}\n", .{ dir, @errorName(e), engine.diag.last });
         return e;
     };
     errdefer ckpt.deinit();
     const cfg = modelFile(io, arena, dir, ckpt, &.{"config.json"}) orelse {
-        try out.print("q4z: no config.json in '{s}'\n", .{dir});
+        try out.print("zinc: no config.json in '{s}'\n", .{dir});
         return error.FileNotFound;
     };
-    const m = qwen4.Model.init(gpa, ckpt, cfg) catch |e| {
-        try out.print("q4z: cannot load the model: {s} ({s})\n", .{ @errorName(e), qwen4.diag.last });
+    const m = engine.Model.init(gpa, ckpt, cfg) catch |e| {
+        try out.print("zinc: cannot load the model: {s} ({s})\n", .{ @errorName(e), engine.diag.last });
         return e;
     };
     if (isPackage(ckpt)) for ([_][]const u8{ "vision", "mtp" }) |c| {
-        if (!mount.present(ckpt, c)) try out.print("q4z: the package has no {s} component\n", .{c});
+        if (!mount.present(ckpt, c)) try out.print("zinc: the package has no {s} component\n", .{c});
     };
     return m;
 }
 
 /// The experts file to use: `flag` if given ("none" means the original BF16 experts),
-/// else ~/.q4z/models/experts.q4x when it exists.
+/// else ~/.zinc/models/experts.q4x when it exists.
 pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]const u8 {
     if (flag) |f| return if (std.mem.eql(u8, f, "none")) null else f;
     const home = std.mem.span(std.c.getenv("HOME") orelse return null);
-    const p = std.fmt.allocPrint(arena, "{s}/.q4z/models/experts.q4x", .{home}) catch return null;
+    const p = std.fmt.allocPrint(arena, "{s}/{s}/models/experts.q4x", .{ home, config.dataDirName(io, home) }) catch return null;
     std.Io.Dir.cwd().access(io, p, .{}) catch return null;
     return p;
 }
 
 /// Attach the experts: the file `flag` names, else a package's own, else
-/// ~/.q4z/models/experts.q4x if it exists. Null: the BF16 experts stay ("none"; a package
+/// ~/.zinc/models/experts.q4x if it exists. Null: the BF16 experts stay ("none"; a package
 /// has none, so it refuses that).
-pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, flag: ?[]const u8, out: *std.Io.Writer) !?[]const u8 {
+pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, flag: ?[]const u8, out: *std.Io.Writer) !?[]const u8 {
     if (ckpt.experts) |e| {
         const f = flag orelse return try attach(io, ckpt, m, e.bytes, "the package", out);
         if (std.mem.eql(u8, f, "none")) {
-            try out.writeAll("q4z: a ZIR package has no BF16 experts (--experts none needs the raw checkpoint)\n");
+            try out.writeAll("zinc: a ZIR package has no BF16 experts (--experts none needs the raw checkpoint)\n");
             return error.NoBf16Experts;
         }
         return try experts(io, ckpt, m, f, out);
@@ -83,32 +84,32 @@ pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *qwen4.Checkpoint,
     return try experts(io, ckpt, m, path, out);
 }
 
-/// Map an experts file from `q4z quant` and use it for every layer.
+/// Map an experts file from `zinc quant` and use it for every layer.
 /// Returns the file's bytes (its header identifies it, e.g. for cache keys).
-pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []const u8, out: *std.Io.Writer) ![]const u8 {
+pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     const mapped = ckpt.mapFile(io, path) catch |e| {
-        try out.print("q4z: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
+        try out.print("zinc: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
     };
     return attach(io, ckpt, m, mapped, path, out);
 }
 
 /// Lock or copy `mapped` into RAM, then point every layer at it.
-fn attach(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
+fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     const bytes = if (try lockExperts(mapped, out)) mapped else toRam(io, ckpt, mapped, out) catch mapped;
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
-        qwen4.bpx.attach(m, bytes) catch |e| {
-            try out.print("q4z: cannot use '{s}': {s}\n", .{ path, qwen4.diag.last });
+        engine.bpx.attach(m, bytes) catch |e| {
+            try out.print("zinc: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
             return e;
         };
-        try out.print("q4z: experts from {s}: bitplane (gate_up 3-bit, down 4-bit, AVX-512 kernels), {d:.2} GiB\n", .{ path, @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+        try out.print("zinc: experts from {s}: bitplane (gate_up 3-bit, down 4-bit, AVX-512 kernels), {d:.2} GiB\n", .{ path, @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
         return bytes;
     }
-    const l = qwen4.xfile.attach(m, bytes) catch |e| {
-        try out.print("q4z: cannot use '{s}': {s}\n", .{ path, qwen4.diag.last });
+    const l = engine.xfile.attach(m, bytes) catch |e| {
+        try out.print("zinc: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
         return e;
     };
-    try out.print("q4z: experts from {s}: gate_up {s}, down {s}, {d:.2} GiB\n", .{ path, name(l.gate_up), name(l.down), @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+    try out.print("zinc: experts from {s}: gate_up {s}, down {s}, {d:.2} GiB\n", .{ path, name(l.gate_up), name(l.down), @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
     return bytes;
 }
 
@@ -137,17 +138,17 @@ pub fn name(f: Format) []const u8 {
 /// When the lock fails: copy the experts into anonymous memory (2 MB pages where the kernel has
 /// them) and drop the file's page cache. File pages get unmapped and dropped under memory
 /// pressure, thousands of refaults a token; hot anonymous pages stay (decode 4-8 -> 12-23
-/// tok/s on the loaded desktop, 6 s at startup). Q4Z_EXPERTS_RAM=0 keeps the file mapping,
+/// tok/s on the loaded desktop, 6 s at startup). ZINC_EXPERTS_RAM=0 keeps the file mapping,
 /// =1 copies even on a small machine; by default only when available RAM (cgroup limit
 /// included) holds the file + 4 GB, so other programs are not pushed to swap.
 /// The whole mapping goes to `ckpt`, which unmaps it with the file mappings.
-fn toRam(io: std.Io, ckpt: *qwen4.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
-    if (std.c.getenv("Q4Z_EXPERTS_RAM")) |v| {
+fn toRam(io: std.Io, ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
+    if (std.c.getenv("ZINC_EXPERTS_RAM")) |v| {
         if (std.mem.eql(u8, std.mem.span(v), "0")) return error.Off;
     } else {
         const avail = availableRam(io);
         if (avail < file.len + (4 << 30)) {
-            try out.print("q4z: experts stay file-mapped: {d:.1} GiB of RAM available (Q4Z_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)});
+            try out.print("zinc: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)});
             return error.Off;
         }
     }
@@ -180,7 +181,7 @@ fn toRam(io: std.Io, ckpt: *qwen4.Checkpoint, file: []const u8, out: *std.Io.Wri
         break :blk null;
     };
     for (ts) |t| if (t) |th| th.join();
-    try out.print("q4z: experts copied to RAM on 2 MB pages in {d:.1}s\n", .{monoSecs() - t0});
+    try out.print("zinc: experts copied to RAM on 2 MB pages in {d:.1}s\n", .{monoSecs() - t0});
     try ckpt.mappings.append(ckpt.arena.allocator(), raw); // last: nothing fails after it
     return dst[0..file.len];
 }
@@ -240,22 +241,22 @@ test "available RAM from meminfo and cgroup files" {
 }
 
 fn monoSecs() f64 {
-    return @as(f64, @floatFromInt(qwen4.Gpu.now())) / 1e9;
+    return @as(f64, @floatFromInt(engine.Gpu.now())) / 1e9;
 }
 
 /// Lock the experts in RAM as they are first touched (mlock2 MLOCK_ONFAULT), so under memory
 /// pressure the kernel swaps other programs instead of evicting experts mid-token.
-/// Q4Z_NO_MLOCK=1 skips it.
+/// ZINC_NO_MLOCK=1 skips it.
 fn lockExperts(bytes: []const u8, out: *std.Io.Writer) !bool {
-    if (@import("builtin").os.tag != .linux or std.c.getenv("Q4Z_NO_MLOCK") != null) return false;
+    if (@import("builtin").os.tag != .linux or std.c.getenv("ZINC_NO_MLOCK") != null) return false;
     const MLOCK_ONFAULT = 1;
     const rc = std.os.linux.syscall3(.mlock2, @intFromPtr(bytes.ptr), bytes.len, MLOCK_ONFAULT);
     if (std.os.linux.errno(rc) == .SUCCESS) {
-        try out.writeAll("q4z: experts locked in RAM as they load\n");
+        try out.writeAll("zinc: experts locked in RAM as they load\n");
         try out.flush();
         return true;
     }
-    try out.print("q4z: could not lock the experts in RAM ({s}); copying them instead. Raising the limit skips the copy:\n" ++
+    try out.print("zinc: could not lock the experts in RAM ({s}); copying them instead. Raising the limit skips the copy:\n" ++
         "  /etc/security/limits.conf:  {s} - memlock 16777216   (16 GiB in KiB; then log in again)\n", .{ @tagName(std.os.linux.errno(rc)), std.mem.span(std.c.getenv("USER") orelse "youruser") });
     try out.flush();
     return false;

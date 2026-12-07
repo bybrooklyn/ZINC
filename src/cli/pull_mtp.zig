@@ -1,6 +1,6 @@
-//! `q4z pull --mtp`: only the MTP head's tensors from the base model (1.7 GB of the 9.8 GB of
+//! `zinc pull --mtp`: only the MTP head's tensors from the base model (1.7 GB of the 9.8 GB of
 //! the shards that hold them), by HTTP range requests, into one safetensors file for
-//! `q4z mtp-accept --mtp`.
+//! `zinc mtp-accept --mtp`.
 const std = @import("std");
 
 const base_repo = "Qwen/Qwen4-35B-A3B";
@@ -100,7 +100,7 @@ pub fn pull(io: std.Io, a: std.mem.Allocator, dest: []const u8, out: *std.Io.Wri
     const hdr = try plan(a, shards, headers, starts, &pieces);
     var total: u64 = 0;
     for (pieces.items) |p| total += p.len;
-    try out.print("q4z pull --mtp: {d} tensors, {d:.2} GB from {d} shards of {s}\n", .{ pieces.items.len, @as(f64, @floatFromInt(total)) / 1e9, shards.len, base_repo });
+    try out.print("zinc pull --mtp: {d} tensors, {d:.2} GB from {d} shards of {s}\n", .{ pieces.items.len, @as(f64, @floatFromInt(total)) / 1e9, shards.len, base_repo });
     try out.flush();
     {
         // header, then each tensor fetched to the side and copied into place
@@ -129,7 +129,7 @@ pub fn pull(io: std.Io, a: std.mem.Allocator, dest: []const u8, out: *std.Io.Wri
         if ((try f.stat(io)).size != data0 + total) return error.ShortDownload;
     }
     try cwd.rename(asm_path, cwd, dest, io);
-    try out.print("q4z pull --mtp: wrote {s}\n", .{dest});
+    try out.print("zinc pull --mtp: wrote {s}\n", .{dest});
 }
 
 test "range downloads must have the exact length" {

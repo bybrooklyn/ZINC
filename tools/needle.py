@@ -2,7 +2,7 @@
 """Long-context check: hide one fact at a depth inside filler text and ask for it at the end.
 
     python3 tools/needle.py CHARS DEPTH > /tmp/needle.txt     # ~4 chars a token
-    q4z gen --model DIR --user "$(cat /tmp/needle.txt)" --max-tokens 300
+    zinc gen --model DIR --user "$(cat /tmp/needle.txt)" --max-tokens 300
 
 The answer must contain the code. Filler is this repo's docs, repeated as needed.
 """

@@ -2,7 +2,7 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>q4z</title>
+<title>ZInC</title>
 <style>
   :root { color-scheme: dark; --bg:#14161a; --panel:#1c1f25; --line:#2c313a; --text:#e6e8eb; --dim:#8b93a1; --accent:#6ea8fe; }
   * { box-sizing: border-box; }
@@ -28,7 +28,7 @@
   @media (max-width:700px) { body { grid-template-columns:1fr; } aside { display:none; } }
 </style>
 <aside>
-  <h1>q4z</h1>
+  <h1>ZInC</h1>
   <div id="status">connecting…</div>
   <label for="model">Model</label><select id="model"></select>
   <label for="system">System prompt</label><textarea id="system" rows="3" placeholder="optional"></textarea>
@@ -53,9 +53,9 @@ const settings = ['system', 'effort', 'max_tokens', 'temperature', 'top_p', 'top
 let messages = [], controller = null;
 
 for (const id of settings) {
-  const saved = localStorage.getItem('q4z.' + id);
+  const saved = localStorage.getItem('zinc.' + id) ?? localStorage.getItem('q4z.' + id);
   if (saved !== null) $(id).value = saved;
-  $(id).addEventListener('change', () => localStorage.setItem('q4z.' + id, $(id).value));
+  $(id).addEventListener('change', () => localStorage.setItem('zinc.' + id, $(id).value));
 }
 
 async function refresh() {
@@ -83,7 +83,7 @@ const scroll = () => { $('log').scrollTop = $('log').scrollHeight; };
 async function send(text) {
   messages.push({ role: 'user', content: text });
   add('user', 'You').append(text);
-  const el = add('assistant', 'q4z');
+  const el = add('assistant', 'ZInC');
   const think = document.createElement('details'), thinkBody = document.createElement('div');
   think.innerHTML = '<summary>Thinking…</summary>'; think.open = true; think.append(thinkBody);
   const answer = document.createElement('div');

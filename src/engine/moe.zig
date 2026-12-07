@@ -294,9 +294,9 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
         }
     };
     // (timed by the caller, moe.step)
-    if (parts == null) parts = if (std.c.getenv("Q4Z_EXPERT_PARTS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2 else 2;
+    if (parts == null) parts = if (std.c.getenv("ZINC_EXPERT_PARTS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2 else 2;
     if (parts.? > 1) {
-        // each expert's rows in parts (q4z bench experts, 8 threads: 2 beat 1 and 4)
+        // each expert's rows in parts (zinc bench experts, 8 threads: 2 beat 1 and 4)
         bpx.experts(st.pool, bp, sel, aq[0..H], sum[0 .. H / 128], scale, c.moe_inter, H, parts.?, st.moe_gu[0 .. sel.len * 2 * c.moe_inter], st.moe_y[0 .. sel.len * H]);
         return;
     }
@@ -304,7 +304,7 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
     if (st.pool) |pl| pl.run(sel.len, &job, Job.work) else for (0..sel.len) |i| Job.work(&job, i);
 }
 
-/// Row ranges per expert in decode (Q4Z_EXPERT_PARTS, default 2; 1 = one task an expert).
+/// Row ranges per expert in decode (ZINC_EXPERT_PARTS, default 2; 1 = one task an expert).
 var parts: ?usize = null;
 
 /// One expert: y = down(silu(gate) * up) with int8 activations.

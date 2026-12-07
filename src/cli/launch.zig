@@ -16,27 +16,27 @@ pub fn specFor(agent: Agent) LaunchSpec {
     return switch (agent) {
         .claude => .{
             .binary = "claude",
-            .env_hint = "ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=q4z ANTHROPIC_MODEL=qwen4-35b-a3b",
+            .env_hint = "ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=zinc ANTHROPIC_MODEL=qwen4-35b-a3b",
             .default_url = "http://127.0.0.1:8080",
         },
         .codex => .{
             .binary = "codex",
-            .env_hint = "OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=q4z",
+            .env_hint = "OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=zinc",
             .default_url = "http://127.0.0.1:8080/v1",
         },
         .pi => .{
             .binary = "pi",
-            .env_hint = "OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=q4z",
+            .env_hint = "OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=zinc",
             .default_url = "http://127.0.0.1:8080/v1",
         },
         .opencode => .{
             .binary = "opencode",
-            .env_hint = "OPENCODE_CONFIG_CONTENT='{\"provider\":{\"q4z\":...}}'",
+            .env_hint = "OPENCODE_CONFIG_CONTENT='{\"provider\":{\"zinc\":...}}'",
             .default_url = "http://127.0.0.1:8080/v1",
         },
         .hermes => .{
             .binary = "hermes",
-            .env_hint = "OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=q4z",
+            .env_hint = "OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=zinc",
             .default_url = "http://127.0.0.1:8080/v1",
         },
     };
@@ -53,28 +53,28 @@ pub fn persistPiConfig(io: std.Io, home: []const u8, port: u16, out: *std.Io.Wri
     var json_buf: [1024]u8 = undefined;
     const content = try std.fmt.bufPrint(
         &json_buf,
-        "{{\n  \"providers\": {{\n    \"q4z\": {{\n      \"baseUrl\": \"http://127.0.0.1:{d}/v1\",\n      \"apiKey\": \"q4z\",\n      \"api\": \"openai-completions\",\n      \"models\": [{{\"id\": \"qwen4-35b-a3b\", \"name\": \"Qwen4-35B-A3B (q4z local)\"}}]\n    }}\n  }}\n}}\n",
+        "{{\n  \"providers\": {{\n    \"zinc\": {{\n      \"baseUrl\": \"http://127.0.0.1:{d}/v1\",\n      \"apiKey\": \"zinc\",\n      \"api\": \"openai-completions\",\n      \"models\": [{{\"id\": \"qwen4-35b-a3b\", \"name\": \"Qwen4-35B-A3B (zinc local)\"}}]\n    }}\n  }}\n}}\n",
         .{port},
     );
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = content });
-    try out.print("q4z: wrote permanent pi provider config -> {s}\n", .{file_path});
+    try out.print("zinc: wrote permanent pi provider config -> {s}\n", .{file_path});
     try out.flush();
 }
 
 pub fn printStatus(port: u16, out: *std.Io.Writer) !void {
     const alive = http.isServerAlive(port);
-    try out.print("q4z status: server http://127.0.0.1:{d} -> {s}\n", .{ port, if (alive) "RUNNING" else "STOPPED" });
+    try out.print("zinc status: server http://127.0.0.1:{d} -> {s}\n", .{ port, if (alive) "RUNNING" else "STOPPED" });
     try out.flush();
 }
 
-/// Codex settings for q4z: our server as a Responses provider, and everything that adds
+/// Codex settings for zinc: our server as a Responses provider, and everything that adds
 /// tools or prompt text a local model cannot afford off (MCP servers, apps, memories, ...).
 /// MCP server names come from ~/.codex/config.toml (or $CODEX_HOME).
 fn codexArgs(io: std.Io, a: std.mem.Allocator, port: u16) ![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
-    try list.appendSlice(a, &.{ "-m", http.model_id, "-c", "model_provider=q4z", "-c", "model_providers.q4z.name=q4z" });
-    try list.appendSlice(a, &.{ "-c", try std.fmt.allocPrint(a, "model_providers.q4z.base_url=http://127.0.0.1:{d}/v1", .{port}) });
-    try list.appendSlice(a, &.{ "-c", "model_providers.q4z.wire_api=responses", "-c", "web_search=disabled", "-c", "agents.enabled=false" });
+    try list.appendSlice(a, &.{ "-m", http.model_id, "-c", "model_provider=zinc", "-c", "model_providers.zinc.name=zinc" });
+    try list.appendSlice(a, &.{ "-c", try std.fmt.allocPrint(a, "model_providers.zinc.base_url=http://127.0.0.1:{d}/v1", .{port}) });
+    try list.appendSlice(a, &.{ "-c", "model_providers.zinc.wire_api=responses", "-c", "web_search=disabled", "-c", "agents.enabled=false" });
     for ([_][]const u8{ "apps", "memories", "goals", "plugins", "image_generation", "browser_use", "computer_use", "in_app_browser" }) |f| {
         try list.appendSlice(a, &.{ "--disable", f });
     }
@@ -87,11 +87,11 @@ fn codexArgs(io: std.Io, a: std.mem.Allocator, port: u16) ![]const []const u8 {
     return list.items;
 }
 
-/// opencode settings for q4z: an OpenAI-compatible provider pointing here as the model, and
+/// opencode settings for zinc: an OpenAI-compatible provider pointing here as the model, and
 /// the user's MCP servers (from ~/.config/opencode/opencode.json) switched off.
 fn opencodeConfig(io: std.Io, a: std.mem.Allocator, port: u16) ![:0]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.print(a, "{{\"model\":\"q4z/{s}\",\"provider\":{{\"q4z\":{{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"q4z (local)\",\"options\":{{\"baseURL\":\"http://127.0.0.1:{d}/v1\",\"apiKey\":\"q4z\"}},\"models\":{{\"{s}\":{{\"name\":\"Qwen4-35B-A3B (q4z)\",\"limit\":{{\"context\":32768,\"output\":8192}}}}}}}}}}", .{ http.model_id, port, http.model_id });
+    try out.print(a, "{{\"model\":\"zinc/{s}\",\"provider\":{{\"zinc\":{{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"zinc (local)\",\"options\":{{\"baseURL\":\"http://127.0.0.1:{d}/v1\",\"apiKey\":\"zinc\"}},\"models\":{{\"{s}\":{{\"name\":\"Qwen4-35B-A3B (zinc)\",\"limit\":{{\"context\":32768,\"output\":8192}}}}}}}}}}", .{ http.model_id, port, http.model_id });
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     const path = try std.fmt.allocPrint(a, "{s}/.config/opencode/opencode.json", .{home});
     if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20))) |raw| {
@@ -162,7 +162,7 @@ pub fn runAgent(
 
     const sp = specFor(agent);
     if (!http.isServerAlive(port)) {
-        try out.print("q4z: server is not running on 127.0.0.1:{d}. Start it first:\n  q4z serve --model <checkpoint dir>\n", .{port});
+        try out.print("zinc: server is not running on 127.0.0.1:{d}. Start it first:\n  zinc serve --model <checkpoint dir>\n", .{port});
         try out.flush();
     }
 
@@ -177,7 +177,7 @@ pub fn runAgent(
     try passthru.insertSlice(alloc, 0, pre);
 
     if (dry_run) {
-        try out.print("q4z: {s} {s}", .{ sp.env_hint, sp.binary });
+        try out.print("zinc: {s} {s}", .{ sp.env_hint, sp.binary });
         for (passthru.items) |a| try out.print(" {s}", .{a});
         try out.writeAll("\n");
         try out.flush();
@@ -189,13 +189,13 @@ pub fn runAgent(
         const u = try std.fmt.bufPrint(url_buf[0 .. url_buf.len - 1], "http://127.0.0.1:{d}", .{port});
         url_buf[u.len] = 0;
         _ = setenv("ANTHROPIC_BASE_URL", @ptrCast(&url_buf), 1);
-        _ = setenv("ANTHROPIC_AUTH_TOKEN", "q4z", 1);
+        _ = setenv("ANTHROPIC_AUTH_TOKEN", "zinc", 1);
         _ = setenv("ANTHROPIC_MODEL", "qwen4-35b-a3b", 1);
     } else {
         const u = try std.fmt.bufPrint(url_buf[0 .. url_buf.len - 1], "http://127.0.0.1:{d}/v1", .{port});
         url_buf[u.len] = 0;
         _ = setenv("OPENAI_BASE_URL", @ptrCast(&url_buf), 1);
-        _ = setenv("OPENAI_API_KEY", "q4z", 1);
+        _ = setenv("OPENAI_API_KEY", "zinc", 1);
         if (agent == .opencode) {
             const cfg = try opencodeConfig(io, arena.allocator(), port);
             _ = setenv("OPENCODE_CONFIG_CONTENT", cfg.ptr, 1);
@@ -213,7 +213,7 @@ pub fn runAgent(
     argv[passthru.items.len + 1] = null;
 
     _ = execvp(sp.binary.ptr, @ptrCast(argv.ptr));
-    try out.print("q4z: could not launch '{s}' (not found in PATH). Run manually:\n  {s} {s}\n", .{ sp.binary, sp.env_hint, sp.binary });
+    try out.print("zinc: could not launch '{s}' (not found in PATH). Run manually:\n  {s} {s}\n", .{ sp.binary, sp.env_hint, sp.binary });
     try out.flush();
     return 127;
 }
@@ -231,12 +231,12 @@ test "LaunchSpec returns exact OpenAI/Anthropic endpoints per agent" {
     try std.testing.expectEqualStrings("blender", names[1]);
 }
 
-test "the opencode config is valid JSON with a q4z provider as the model" {
+test "the opencode config is valid JSON with a zinc provider as the model" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const cfg = try opencodeConfig(std.testing.io, a, 8080);
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, cfg, .{});
-    try std.testing.expectEqualStrings("q4z/" ++ http.model_id, v.object.get("model").?.string);
-    try std.testing.expect(v.object.get("provider").?.object.get("q4z") != null);
+    try std.testing.expectEqualStrings("zinc/" ++ http.model_id, v.object.get("model").?.string);
+    try std.testing.expect(v.object.get("provider").?.object.get("zinc") != null);
 }

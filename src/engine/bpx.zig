@@ -287,22 +287,22 @@ pub fn gemvGateUp(m: *const bp3.Bp3Matrix, aq: []const i8, sum: []const i32, sca
 }
 
 pub fn gemvDown(m: *const q4.Q4Matrix, aq: []const i8, sum: []const i32, scale: f32, y: []f32) void {
-    if (avx512) q4.qwen4_gemv_q4_avx512(m, aq.ptr, sum.ptr, scale, y.ptr) else q4.qwen4_gemv_q4_oracle(m, aq.ptr, sum.ptr, scale, y.ptr);
+    if (avx512) q4.zinc_gemv_q4_avx512(m, aq.ptr, sum.ptr, scale, y.ptr) else q4.zinc_gemv_q4_oracle(m, aq.ptr, sum.ptr, scale, y.ptr);
 }
 
 const gemm_ok = avx512 and std.Target.x86.featureSetHas(cpu.features, .gfni) and std.Target.x86.featureSetHas(cpu.features, .f16c);
-extern "c" fn qwen4_gemm_bp3(m: *const bp3.Bp3Matrix, nt: usize, aq: [*]const [*]const i8, sum: [*]const [*]const i32, scale: [*]const f32, y: [*]const [*]f32) void;
-extern "c" fn qwen4_gemm_q4(m: *const q4.Q4Matrix, nt: usize, aq: [*]const [*]const i8, sum: [*]const [*]const i32, scale: [*]const f32, y: [*]const [*]f32) void;
+extern "c" fn zinc_gemm_bp3(m: *const bp3.Bp3Matrix, nt: usize, aq: [*]const [*]const i8, sum: [*]const [*]const i32, scale: [*]const f32, y: [*]const [*]f32) void;
+extern "c" fn zinc_gemm_q4(m: *const q4.Q4Matrix, nt: usize, aq: [*]const [*]const i8, sum: [*]const [*]const i32, scale: [*]const f32, y: [*]const [*]f32) void;
 
 /// gemvGateUp for several tokens at once (each tile decoded once); bit for bit the same y.
 pub fn gemmGateUp(m: *const bp3.Bp3Matrix, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const f32, y: []const [*]f32) void {
-    if (gemm_ok) return qwen4_gemm_bp3(m, aq.len, aq.ptr, sum.ptr, scale.ptr, y.ptr);
+    if (gemm_ok) return zinc_gemm_bp3(m, aq.len, aq.ptr, sum.ptr, scale.ptr, y.ptr);
     for (aq, sum, scale, y) |a, s, sc, o| bp3.gemvBest(m, a, s, sc, o);
 }
 
 /// gemvDown for several tokens at once.
 pub fn gemmDown(m: *const q4.Q4Matrix, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const f32, y: []const [*]f32) void {
-    if (gemm_ok) return qwen4_gemm_q4(m, aq.len, aq.ptr, sum.ptr, scale.ptr, y.ptr);
+    if (gemm_ok) return zinc_gemm_q4(m, aq.len, aq.ptr, sum.ptr, scale.ptr, y.ptr);
     for (aq, sum, scale, y) |a, s, sc, o| gemvDown(m, a[0..m.cols], s[0..m.n_groups], sc, o[0..m.rows]);
 }
 
@@ -310,7 +310,7 @@ pub fn gemmDown(m: *const q4.Q4Matrix, aq: []const [*]const i8, sum: []const [*]
 pub const max_tokens = 64;
 const max_inter = 1024; // bounds expertTokens' stack buffers (~600 KB)
 const ng2 = max_inter / G;
-pub var gemm_min: usize = 2; // q4z bench experts: batched wins from 2 tokens
+pub var gemm_min: usize = 2; // zinc bench experts: batched wins from 2 tokens
 
 /// Expert e over up to max_tokens tokens (int8 inputs aq/sum/scale, outputs y[t][H]):
 /// y = down(silu(gate) * up)(x), one gemv a token below gemm_min tokens, batched from it.
@@ -380,7 +380,7 @@ test "bitplane packing: kernels equal a float dot of the same codes, scales and 
         } else {
             const qm: q4.Q4Matrix = .{ .rows = rows, .cols = cols, .n_groups = cols / G, .n_row_tiles = rows / 8, .nibbles = data.ptr, .scales_f16 = scales.ptr, .zeros_f16 = null };
             gemvDown(&qm, &aq, &sum, scale, &got);
-            q4.qwen4_gemv_q4_oracle(&qm, &aq, &sum, scale, &oracle);
+            q4.zinc_gemv_q4_oracle(&qm, &aq, &sum, scale, &oracle);
         }
         // reference from our own quantizer: same codes and scales, same int8 x
         const fmt: qmat.Format = .{ .bits = bits, .levels = @as(u8, 1) << bits, .group = G };

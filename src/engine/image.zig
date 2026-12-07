@@ -152,7 +152,7 @@ test "smart_resize matches the reference, Python rounding included" {
         .{ 4000, 6000, 3328, 4992 }, .{ 5000, 5000, 4096, 4096 },
     };
     for (cases) |c| try std.testing.expectEqual([2]usize{ c[2], c[3] }, smartResize(c[0], c[1], 16777216));
-    // the cap q4z uses
+    // the cap zinc uses
     const capped = smartResize(5000, 5000, max_pixels);
     try std.testing.expect(capped[0] * capped[1] <= max_pixels);
 }
