@@ -37,8 +37,8 @@ const Out = struct {
 
 /// Save `st`, which has consumed exactly `tokens`. Writes to a temporary name, then renames.
 pub fn save(io: std.Io, a: std.mem.Allocator, dir: []const u8, st: *const State, tokens: []const u32, variant: u64) !void {
-    // states with images are not cached yet (the file has no image spans)
-    if (st.kv_f32 or tokens.len < key_tokens or st.spans.items.len > 0) return;
+    // states with images or NVFP4 KV are not cached yet (the file has neither)
+    if (st.kv_f32 or st.kv_codec != .bf16 or tokens.len < key_tokens or st.spans.items.len > 0) return;
     std.Io.Dir.cwd().createDirPath(io, dir) catch {};
     const final = try path(a, dir, tokens, variant);
     defer a.free(final);
@@ -128,7 +128,7 @@ const In = struct {
 /// If a saved state's tokens start `prompt`, load it into `st` (freshly reset) and return
 /// how many tokens it covers; null if there is none. A damaged file is ignored.
 pub fn load(io: std.Io, a: std.mem.Allocator, dir: []const u8, st: *State, prompt: []const u32, variant: u64) !?usize {
-    if (st.kv_f32 or prompt.len <= key_tokens) return null;
+    if (st.kv_f32 or st.kv_codec != .bf16 or prompt.len <= key_tokens) return null;
     const p = try path(a, dir, prompt, variant);
     defer a.free(p);
     // no size ceiling: every length is checked against the model before it is read
@@ -296,6 +296,14 @@ test "disk cache: save then load through the file" {
     };
     dst.reset(&model);
     try std.testing.expectEqual(@as(?usize, null), try load(io, gpa, dir, &dst, &prompt, 8)); // other weights
+
+    // NVFP4 KV is neither loaded nor saved
+    dst.kv_codec = .nvfp4;
+    try std.testing.expectEqual(@as(?usize, null), try load(io, gpa, dir, &dst, &prompt, 7));
+    st.kv_codec = .nvfp4;
+    try save(io, gpa, dir, &st, prompt[0..n], 9);
+    dst.kv_codec = .bf16;
+    try std.testing.expectEqual(@as(?usize, null), try load(io, gpa, dir, &dst, &prompt, 9));
 }
 
 test "disk cache: lengths and positions from the file are checked against the model" {
