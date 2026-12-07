@@ -33,8 +33,8 @@ pub const Ticket = struct {
     ended: bool = false, // the prompt is in the history (Session.endPrompt)
     produced: usize = 0,
     budget: usize = 0,
-    next: u32 = 0, // the token to feed this step
-    logits: []f32 = &.{},
+    next: u32 = 0, // the pending token (handed over, not yet fed)
+    rd: ?*@import("decode.zig").Round = null, // its decode buffers
     t0: u64 = 0,
 
     pub fn take(t: *Ticket) void {

@@ -61,6 +61,8 @@ pub const BatchDev = struct {
     steps: u64 = 0, // rounds run
     rows: u64 = 0, // their rows
     on_host: u64 = 0, // streams that got no VRAM slot
+    mirror_rows: u64 = 0, // rows whose attention ran on their mirror, or the CPU core
+    cpu_rows: u64 = 0,
     /// VRAM left free when making a slot (the desktop, scratch).
     margin: u64 = 256 << 20,
     slen: usize, // floats of a layer's GDN state and conv history
@@ -69,6 +71,7 @@ pub const BatchDev = struct {
     pub fn init(gpa: std.mem.Allocator, d: *Dev, m: *const Model) BatchDev {
         const c = &m.cfg;
         const cd = 2 * c.num_k_heads * c.k_head_dim + c.num_v_heads * c.v_head_dim;
+        if (d.ad) |a| a.dropMirror(); // the streams' own mirrors take its place
         return .{ .gpa = gpa, .d = d, .slen = c.num_v_heads * c.k_head_dim * c.v_head_dim, .hlen = (c.conv_kernel - 1) * cd };
     }
 

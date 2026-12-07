@@ -1,7 +1,7 @@
 //! Continuous batching: one thread owns the model and serves every slot's request at once.
-//! Each tick either prefills one chunk of a new prompt or steps every decoding request
-//! together (batch.zig, batch_dev.zig; one alone keeps Model.step / Dev.step). Prefill and
-//! decode share time evenly while both have work, so a long prompt does not stall the
+//! Each tick either prefills one chunk of a new prompt or takes every decoding request one
+//! round further (decode.zig: drafts verified per request, the rounds batched). Prefill
+//! and decode share time evenly while both have work, so a long prompt does not stall the
 //! streams. Prompts restore shared prefixes from the prefix cache, and leave one there at
 //! the end of their system block or where they part from another conversation.
 const std = @import("std");
@@ -12,6 +12,8 @@ const PrefixCache = @import("../engine/prefix_cache.zig").Cache;
 const sampler = @import("../tok/sampler.zig");
 const Slots = @import("slots.zig").Slots;
 const lane = @import("lane.zig");
+const decode = @import("decode.zig");
+const Drafts = @import("drafts.zig").Drafts;
 const Ticket = lane.Ticket;
 const Session = engine.Session;
 
@@ -20,6 +22,8 @@ pub const Options = struct {
     prefix_budget: usize = 256 << 20,
     /// A prompt's first such token (<|im_end|>) ends its shareable system block.
     boundary: ?u32 = null,
+    /// The MTP head: each slot drafts with a copy of its own (settings.speculative's depth).
+    mtp: ?*engine.Mtp = null,
 };
 
 pub const Scheduler = struct {
@@ -36,7 +40,9 @@ pub const Scheduler = struct {
     incoming: std.ArrayList(*Ticket) = .empty,
     active: std.ArrayList(*Ticket) = .empty,
     marks: std.AutoHashMapUnmanaged(*Ticket, usize) = .empty,
-    logits: []f32,
+    drafts: Drafts,
+    logits: []f32, // a batched round's [rows][vocab]
+    rows: []f32, // and final streams
     seats: std.atomic.Value(usize) = .init(0),
     quit: std.atomic.Value(bool) = .init(false),
     hold: std.atomic.Value(bool) = .init(false), // tests: no ticks while set
@@ -46,6 +52,9 @@ pub const Scheduler = struct {
     steps: u64 = 0,
     tokens: u64 = 0,
     max_batch: usize = 0,
+    drafted: u64 = 0,
+    accepted: u64 = 0,
+    trees: u64 = 0, // rounds with a second branch
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, slots: *Slots, opts: Options) !*Scheduler {
         const m = slots.model;
@@ -54,8 +63,16 @@ pub const Scheduler = struct {
         errdefer gpa.destroy(s);
         var sc = try batch.Scratch.init(gpa, m, n);
         errdefer sc.deinit();
-        const logits = try gpa.alloc(f32, n * m.cfg.vocab_size);
-        s.* = .{ .gpa = gpa, .io = io, .model = m, .slots = slots, .opts = opts, .sc = sc, .cache = .init(gpa, opts.prefix_budget), .logits = logits, .queue = .{ .ctx = s, .submit = submit, .gpa = gpa, .io = io } };
+        const set = slots.settings;
+        const depth = @max(if (set.speculative) |o| o.max_draft else 0, set.lookup_depth);
+        const per = n * (depth + 1);
+        const logits = try gpa.alloc(f32, per * m.cfg.vocab_size);
+        errdefer gpa.free(logits);
+        const rows = try gpa.alloc(f32, per * m.cfg.hidden_size * m.cfg.hc_count);
+        errdefer gpa.free(rows);
+        var drafts = try Drafts.init(gpa, n, opts.mtp, set.speculative);
+        errdefer drafts.deinit();
+        s.* = .{ .gpa = gpa, .io = io, .model = m, .slots = slots, .opts = opts, .sc = sc, .cache = .init(gpa, opts.prefix_budget), .drafts = drafts, .logits = logits, .rows = rows, .queue = .{ .ctx = s, .submit = submit, .gpa = gpa, .io = io } };
         if (slots.settings.dev) |d| s.bd = BatchDev.init(gpa, d, m);
         return s;
     }
@@ -66,6 +83,8 @@ pub const Scheduler = struct {
         s.cache.deinit();
         s.sc.deinit();
         s.gpa.free(s.logits);
+        s.gpa.free(s.rows);
+        s.drafts.deinit();
         s.incoming.deinit(s.gpa);
         s.active.deinit(s.gpa);
         s.marks.deinit(s.gpa);
@@ -152,7 +171,7 @@ pub const Scheduler = struct {
             return true;
         }
         if (decoding == 0) return false;
-        s.decode();
+        decode.tick(s);
         s.owed = @max(0, s.owed - @as(i64, @intCast(now(s.io) - t0)));
         return true;
     }
@@ -193,7 +212,7 @@ pub const Scheduler = struct {
         t.lock.unlock();
     }
 
-    fn sessionOf(s: *Scheduler, slot: usize) *Session {
+    pub fn sessionOf(s: *Scheduler, slot: usize) *Session {
         return &s.slots.sessions[slot].?;
     }
 
@@ -204,9 +223,19 @@ pub const Scheduler = struct {
         ss.images = t.images;
         defer ss.images = &.{};
         const r = try ss.reuse(t.prompt);
-        const V = s.model.cfg.vocab_size;
-        t.logits = try s.gpa.alloc(f32, V);
-        errdefer s.gpa.free(t.logits);
+        const opts = s.drafts.options(slot, ss);
+        const stream_fed = if (opts) |o| o.drafter.accept != null else false;
+        t.rd = try decode.Round.init(s.gpa, s.model, opts, stream_fed);
+        errdefer {
+            t.rd.?.deinit(s.gpa);
+            t.rd = null;
+        }
+        if (opts) |o| { // the drafters see the reused prefix
+            const saved = s.drafts.enter(slot);
+            defer s.drafts.leave(slot, saved);
+            if (o.drafter.prompt) |p| p(o.drafter.ctx, t.prompt[0..r.start], r.kept);
+            if (o.alt) |a| if (a.prompt) |p| p(a.ctx, t.prompt[0..r.start], r.kept);
+        }
         t.slot = slot;
         t.start = r.start;
         t.fed = r.start;
@@ -247,7 +276,15 @@ pub const Scheduler = struct {
         const pos0 = ss.st.pos;
         ss.st.chunk_hook = .{ .ctx = t, .f = chunkDone };
         defer ss.st.chunk_hook = null;
-        const out = s.model.prefillFed(&ss.st, t.prompt[t.fed..end], last, null, null) catch |e| {
+        const opts = t.rd.?.opts;
+        var sink: ?@import("../engine/prefill.zig").Sink = null;
+        if (opts) |o| if (o.drafter.accept) |f| {
+            sink = .{ .ctx = o.drafter.ctx, .f = f };
+        };
+        const saved = s.drafts.enter(t.slot);
+        const fed = s.model.prefillFed(&ss.st, t.prompt[t.fed..end], last, null, sink);
+        s.drafts.leave(t.slot, saved);
+        const out = fed catch |e| {
             if (e != error.ClientDisconnected) return s.fail(t, e);
             t.fed += ss.st.pos - pos0; // every finished chunk left a consistent state
             return s.finish(t);
@@ -262,111 +299,62 @@ pub const Scheduler = struct {
         t.lock.unlock();
         if (!last) return;
         ss.endPrompt(t.prompt, t.start) catch |e| return s.fail(t, e);
+        if (opts) |o| if (o.drafter.mark) |mk_| {
+            const sv = s.drafts.enter(t.slot);
+            defer s.drafts.leave(t.slot, sv);
+            mk_(o.drafter.ctx);
+        };
         t.ended = true;
-        if (t.budget == 0) return s.finish(t);
-        @memcpy(t.logits, out.?);
-        if (s.bd) |*b| b.attach(&ss.st) catch |e| return s.fail(t, e);
         t.take();
         t.prompt_ns = @max(1, now(s.io) - t.t0);
         t.lock.unlock();
+        if (t.budget == 0) return s.finish(t);
+        // the first token, from the prompt's logits; it stays pending (decode.zig feeds it)
+        const tok = s.verify(t, out.?, null) catch |e| return s.fail(t, e);
+        if (!s.emit(t, tok)) return;
+        t.next = tok;
+        if (s.bd) |*b| b.attach(&ss.st) catch |e| return s.fail(t, e);
     }
 
-    /// Sample every decoding request, hand the tokens over, step those that go on.
-    fn decode(s: *Scheduler) void {
-        const n_max = s.slots.sessions.len;
-        var sts: [64]*engine.State = undefined;
-        var toks: [64]u32 = undefined;
-        var who: [64]*Ticket = undefined;
-        var n: usize = 0;
-        // a snapshot of who decodes: finishing one changes s.active
-        var all: [64]*Ticket = undefined;
-        var na: usize = 0;
-        for (s.active.items) |t| if (t.fed == t.prompt.len) {
-            all[na] = t;
-            na += 1;
+    /// Hand tok over to t's client; false when t ended there (a stop, or its budget).
+    pub fn emit(s: *Scheduler, t: *Ticket, tok: u32) bool {
+        if (tok == s.model.cfg.eos_token_id or tok == t.stop_id) {
+            s.finish(t);
+            return false;
+        }
+        t.take();
+        const ok = t.out.append(s.gpa, tok);
+        t.lock.unlock();
+        ok catch |e| {
+            s.fail(t, e);
+            return false;
         };
-        for (all[0..na]) |t| {
-            const tok = s.sample(t) catch |e| {
-                s.fail(t, e);
-                continue;
-            };
-            if (tok == s.model.cfg.eos_token_id or tok == t.stop_id) {
-                s.finish(t);
-                continue;
-            }
-            t.take();
-            const ok = t.out.append(s.gpa, tok);
-            t.lock.unlock();
-            ok catch |e| {
-                s.fail(t, e);
-                continue;
-            };
-            t.produced += 1;
-            s.sessionOf(t.slot).tokens_generated += 1;
-            s.tokens += 1;
-            if (t.produced >= t.budget) {
-                t.truncated = true;
-                s.finish(t);
-                continue;
-            }
-            std.debug.assert(n < n_max);
-            sts[n] = &s.sessionOf(t.slot).st;
-            toks[n] = tok;
-            who[n] = t;
-            n += 1;
-        }
-        if (n == 0) return;
-        s.stepAll(sts[0..n], toks[0..n], who[0..n]) catch |e| {
-            for (who[0..n]) |t| s.fail(t, e);
-            return;
-        };
-        for (who[0..n], toks[0..n]) |t, tok| s.sessionOf(t.slot).history.append(s.gpa, tok) catch |e| s.fail(t, e);
-        s.steps += 1;
-        s.max_batch = @max(s.max_batch, n);
+        t.produced += 1;
+        s.sessionOf(t.slot).tokens_generated += 1;
+        s.tokens += 1;
+        if (t.produced < t.budget) return true;
+        t.truncated = true;
+        s.finish(t);
+        return false;
     }
 
-    fn stepAll(s: *Scheduler, sts: []*engine.State, toks: []const u32, who: []const *Ticket) !void {
-        const V = s.model.cfg.vocab_size;
-        if (s.bd) |*b| {
-            // streams without a VRAM slot step alone; the others together
-            var in: [64]*engine.State = undefined;
-            var it: [64]u32 = undefined;
-            var iw: [64]*Ticket = undefined;
-            var k: usize = 0;
-            for (sts, toks, who) |st, tok, t| {
-                if (sts.len == 1 or b.where(st) == .host) {
-                    @memcpy(t.logits, try b.single(s.model, st, tok, false));
-                } else {
-                    in[k] = st;
-                    it[k] = tok;
-                    iw[k] = t;
-                    k += 1;
-                }
-            }
-            if (k == 1) @memcpy(iw[0].logits, try b.single(s.model, in[0], it[0], false));
-            if (k < 2) return;
-            try b.step(s.model, in[0..k], it[0..k], s.logits);
-            for (iw[0..k], 0..) |t, j| @memcpy(t.logits, s.logits[j * V ..][0..V]);
-            return;
-        }
-        if (sts.len == 1) {
-            @memcpy(who[0].logits, (try s.model.stepWithOutput(sts[0], toks[0], true, null)).?);
-            return;
-        }
-        try batch.step(s.model, &s.sc, sts, toks, s.logits);
-        for (who, 0..) |t, j| @memcpy(t.logits, s.logits[j * V ..][0..V]);
-    }
-
-    fn sample(s: *Scheduler, t: *Ticket) !u32 {
+    /// sampler.verify on t's row of logits (the allowed ids only, with an output set).
+    pub fn verify(s: *Scheduler, t: *Ticket, row: []const f32, draft: ?u32) !u32 {
         if (s.slots.settings.output) |o| {
-            for (o.ids, o.logits) |id, *l| l.* = t.logits[id];
-            return o.ids[try sampler.sample(s.gpa, o.logits, t.params, t.prng.random())];
+            for (o.ids, o.logits) |id, *l| l.* = row[id];
+            const at = if (draft) |id| std.sort.binarySearch(u32, o.ids, id, struct {
+                fn order(key: u32, v: u32) std.math.Order {
+                    return std.math.order(key, v);
+                }
+            }.order) else null;
+            const compact: ?u32 = if (at) |j| @intCast(j) else null;
+            return o.ids[try sampler.verify(s.gpa, o.logits, t.params, compact, t.prng.random())];
         }
-        return sampler.sample(s.gpa, t.logits, t.params, t.prng.random());
+        return sampler.verify(s.gpa, row, t.params, draft, t.prng.random());
     }
 
     /// End t's request (normally or cancelled): its state stays consistent for the next turn.
-    fn finish(s: *Scheduler, t: *Ticket) void {
+    pub fn finish(s: *Scheduler, t: *Ticket) void {
         const ss = s.sessionOf(t.slot);
         if (s.bd) |*b| b.detach(&ss.st) catch {
             ss.forget();
@@ -377,7 +365,7 @@ pub const Scheduler = struct {
         s.done(t, null);
     }
 
-    fn fail(s: *Scheduler, t: *Ticket, e: anyerror) void {
+    pub fn fail(s: *Scheduler, t: *Ticket, e: anyerror) void {
         const ss = s.sessionOf(t.slot);
         if (s.bd) |*b| b.detach(&ss.st) catch {};
         ss.forget();
@@ -391,8 +379,8 @@ pub const Scheduler = struct {
             break;
         };
         _ = s.marks.remove(t);
-        s.gpa.free(t.logits);
-        t.logits = &.{};
+        if (t.rd) |r| r.deinit(s.gpa);
+        t.rd = null;
         s.slots.release(t.slot);
     }
 
@@ -406,7 +394,7 @@ pub const Scheduler = struct {
 
     /// Figures as JSON fields (no braces), for /health. Read without the scheduler's lock.
     pub fn report(s: *Scheduler, alloc: std.mem.Allocator) ![]u8 {
-        return std.fmt.allocPrint(alloc, "\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d}}},\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"budget\":{d},\"hits\":{d},\"puts\":{d},\"evictions\":{d},\"too_large\":{d}}}", .{ s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.cache.entries.items.len, s.cache.held, s.cache.budget, s.cache.hits, s.cache.puts, s.cache.evictions, s.cache.rejected });
+        return std.fmt.allocPrint(alloc, "\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d}}},\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"budget\":{d},\"hits\":{d},\"puts\":{d},\"evictions\":{d},\"too_large\":{d}}}", .{ s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.cache.entries.items.len, s.cache.held, s.cache.budget, s.cache.hits, s.cache.puts, s.cache.evictions, s.cache.rejected });
     }
 };
 

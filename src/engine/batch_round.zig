@@ -62,6 +62,9 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
         a.stale = true;
     };
     for (items, ss) |it, s| if (s.len > 1) try save(b, it.st, s);
+    for (ss) |s| {
+        if (s.ga == null) b.cpu_rows += s.len else b.mirror_rows += s.len;
+    }
     if (d.xc) |x| x.beginToken();
     gpu.stepBeginAt(bank + n);
     const graphs = gpu.graphs_on;

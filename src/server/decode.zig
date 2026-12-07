@@ -1,0 +1,336 @@
+//! The scheduler's decode tick: every decoding request takes one round. A request adds its
+//! pending token and its drafter's drafts; the rounds run together (batch_dev.zig) or, for
+//! a request alone, as Session would (Dev.step, verify_dev rounds with a second branch,
+//! the host's snapshot and replay). Each request's drafts are verified as Session verifies
+//! them (sampler.verify, greedy: plain decoding's tokens), cut back, handed over.
+const std = @import("std");
+const engine = @import("../engine/model.zig");
+const spec = engine.spec;
+const batch = @import("../engine/batch.zig");
+const batch_dev = @import("../engine/batch_dev.zig");
+const Snapshot = @import("../engine/snapshot.zig").Snapshot;
+const sampler = @import("../tok/sampler.zig");
+const lane = @import("lane.zig");
+const Ticket = lane.Ticket;
+const Scheduler = @import("scheduler.zig").Scheduler;
+
+/// A request's decode buffers and drafting state.
+pub const Round = struct {
+    opts: ?spec.Options,
+    cap: usize, // most drafts a round
+    toks: []u32, // [pending | drafts]
+    alt: []u32, // the second drafter's branch
+    own: []u32, // the first drafter's, for its score
+    nodes: []u32, // a two-branch round's nodes
+    logits: []f32, // a round alone: [2 (cap + 1)][vocab]
+    rows: []f32, // its final streams, for a stream-fed drafter
+    snap: ?Snapshot = null, // the host's cut back
+    rate: f32 = 1, // the gate (Session.Gate)
+    paused: u32 = 0,
+    // this tick
+    len: usize = 1,
+    k: usize = 0,
+    proposed: usize = 0,
+    alt_n: usize = 0,
+    o: usize = 0, // rows in a batched round
+    batched: bool = false,
+    lg: []const f32 = &.{},
+    rw: []const f32 = &.{},
+
+    pub fn init(gpa: std.mem.Allocator, m: *const engine.Model, opts: ?spec.Options, stream_fed: bool) !*Round {
+        const cap = if (opts) |o| o.max_draft else 0;
+        const W = m.cfg.hidden_size * m.cfg.hc_count;
+        const V = m.cfg.vocab_size;
+        const r = try gpa.create(Round);
+        errdefer gpa.destroy(r);
+        const u = try gpa.alloc(u32, words(cap));
+        errdefer gpa.free(u);
+        const f = try gpa.alloc(f32, 2 * (cap + 1) * (V + if (stream_fed) W else 0));
+        r.* = .{ .opts = opts, .cap = cap, .toks = u[0 .. cap + 2], .alt = u[cap + 2 ..][0..cap], .own = u[2 * cap + 2 ..][0..cap], .nodes = u[3 * cap + 2 ..], .logits = f[0 .. 2 * (cap + 1) * V], .rows = f[2 * (cap + 1) * V ..] };
+        return r;
+    }
+
+    pub fn deinit(r: *Round, gpa: std.mem.Allocator) void {
+        if (r.snap) |*sn| sn.deinit();
+        gpa.free(r.toks.ptr[0..words(r.cap)]);
+        gpa.free(r.logits.ptr[0 .. r.logits.len + r.rows.len]);
+        gpa.destroy(r);
+    }
+
+    /// toks, alt, own, nodes.
+    fn words(cap: usize) usize {
+        return (cap + 2) + 2 * cap + 2 * (cap + 1);
+    }
+
+    fn score(r: *Round, accepted: usize, proposed: usize) void {
+        const o = r.opts.?;
+        const x = @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(proposed));
+        r.rate = 0.7 * r.rate + 0.3 * x;
+        if (r.rate >= o.min_accept) return;
+        r.paused = o.pause;
+        r.rate = o.min_accept;
+    }
+};
+
+pub fn tick(s: *Scheduler) void {
+    var all: [64]*Ticket = undefined;
+    var n: usize = 0;
+    for (s.active.items) |t| if (t.fed == t.prompt.len and t.ended) {
+        all[n] = t;
+        n += 1;
+    };
+    if (n == 0) return;
+    const ts = all[0..n];
+    for (ts) |t| propose(s, t, n == 1) catch { // no drafts this round
+        t.rd.?.len = 1;
+        t.rd.?.k = 0;
+        t.rd.?.alt_n = 0;
+        t.rd.?.proposed = 0;
+    };
+    run(s, ts) catch |e| {
+        for (ts) |t| s.fail(t, e);
+        return;
+    };
+    for (ts) |t| finish(s, t) catch |e| s.fail(t, e);
+    s.steps += 1;
+    s.max_batch = @max(s.max_batch, n);
+}
+
+/// t's drafts for this round into its buffers (the second branch too when it is alone).
+fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
+    const r = t.rd.?;
+    r.len = 1;
+    r.k = 0;
+    r.proposed = 0;
+    r.alt_n = 0;
+    r.toks[0] = t.next;
+    const o = r.opts orelse return;
+    const room = t.budget - t.produced; // the pending token is handed over already
+    const out = r.toks[1..][0..@min(r.cap, room -| 1)];
+    if (out.len == 0) return;
+    const paused = r.paused > 0;
+    r.paused -|= 1;
+    const ss = s.sessionOf(t.slot);
+    const V = s.model.cfg.vocab_size;
+    try ss.history.append(s.gpa, t.next);
+    defer _ = ss.history.pop();
+    const saved = s.drafts.enter(t.slot);
+    defer s.drafts.leave(t.slot, saved);
+    if (!paused) {
+        r.proposed = o.drafter.propose(o.drafter.ctx, ss.history.items, out);
+        if (r.proposed > out.len) return error.InvalidDraftCount;
+    }
+    var k: usize = 0;
+    while (k < r.proposed and out[k] < V) k += 1; // up to an invalid ID
+    @memcpy(r.own[0..k], out[0..k]);
+    // a second branch: alone, greedy, on the device trunk (Session's two-branch rounds)
+    if (alone and s.bd != null and t.params.temperature == 0) if (o.alt) |a| {
+        const got = @min(a.propose(a.ctx, ss.history.items, r.alt[0..out.len]), out.len);
+        while (r.alt_n < got and r.alt[r.alt_n] < V) r.alt_n += 1;
+        const alt = r.alt[0..r.alt_n];
+        if (alt.len <= k and std.mem.eql(u32, alt, out[0..alt.len])) r.alt_n = 0;
+        if (r.alt_n > k and std.mem.eql(u32, alt[0..k], out[0..k])) {
+            @memcpy(out[0..r.alt_n], alt);
+            k = r.alt_n;
+            r.alt_n = 0;
+        }
+    };
+    r.k = k;
+    r.len = k + 1;
+}
+
+/// Every request's round: together where they can, alone where they must.
+fn run(s: *Scheduler, ts: []*Ticket) !void {
+    const m = s.model;
+    const V = m.cfg.vocab_size;
+    const W = m.cfg.hidden_size * m.cfg.hc_count;
+    for (ts) |t| t.rd.?.batched = false;
+    if (s.bd) |*b| {
+        var items: [64]batch_dev.Item = undefined;
+        var who: [64]*Ticket = undefined;
+        var k: usize = 0;
+        if (ts.len > 1) for (ts) |t| {
+            const st = &s.sessionOf(t.slot).st;
+            if (b.where(st) == .host) continue; // no VRAM slot: alone
+            const r = t.rd.?;
+            if (r.len > 1 and !b.canDraft(m, st, r.len)) r.len = 1;
+            r.alt_n = 0;
+            items[k] = .{ .st = st, .tokens = r.toks[0..r.len] };
+            who[k] = t;
+            k += 1;
+        };
+        if (k >= 2) {
+            const fed = streamFed(s, who[0..k]);
+            var o: usize = 0;
+            for (who[0..k]) |t| {
+                t.rd.?.o = o;
+                t.rd.?.batched = true;
+                o += t.rd.?.len;
+            }
+            try b.round(m, items[0..k], s.logits[0 .. o * V], if (fed) s.rows[0 .. o * W] else null);
+            for (who[0..k]) |t| {
+                const r = t.rd.?;
+                r.lg = s.logits[r.o * V ..][0 .. r.len * V];
+                r.rw = if (fed) s.rows[r.o * W ..][0 .. r.len * W] else &.{};
+            }
+        }
+        for (ts) |t| if (!t.rd.?.batched) try solo(s, b, t);
+        return;
+    }
+    // the host: requests with drafts alone (snapshot and replay), the others together
+    var sts: [64]*engine.State = undefined;
+    var toks: [64]u32 = undefined;
+    var who: [64]*Ticket = undefined;
+    var k: usize = 0;
+    for (ts) |t| {
+        const r = t.rd.?;
+        if (r.len > 1 or ts.len == 1) {
+            try hostRound(s, t);
+            continue;
+        }
+        sts[k] = &s.sessionOf(t.slot).st;
+        toks[k] = r.toks[0];
+        who[k] = t;
+        k += 1;
+    }
+    if (k == 1) return hostRound(s, who[0]);
+    if (k == 0) return;
+    try batch.step(m, &s.sc, sts[0..k], toks[0..k], s.logits);
+    for (who[0..k], 0..) |t, j| {
+        const r = t.rd.?;
+        r.lg = s.logits[j * V ..][0..V];
+        r.rw = sts[j].streams;
+    }
+}
+
+fn streamFed(s: *Scheduler, ts: []const *Ticket) bool {
+    for (ts) |t| if (t.rd.?.opts) |o| if (o.drafter.accept != null) return true;
+    _ = s;
+    return false;
+}
+
+/// t's round alone on the device trunk.
+fn solo(s: *Scheduler, b: *batch_dev.BatchDev, t: *Ticket) !void {
+    const m = s.model;
+    const V = m.cfg.vocab_size;
+    const W = m.cfg.hidden_size * m.cfg.hc_count;
+    const r = t.rd.?;
+    const st = &s.sessionOf(t.slot).st;
+    const fed = streamFed(s, &.{t});
+    if (r.len > 1 and r.alt_n > 0) { // two branches
+        const la = r.len;
+        const lb = r.alt_n + 1;
+        @memcpy(r.nodes[0..la], r.toks[0..la]);
+        r.nodes[la] = r.toks[0];
+        @memcpy(r.nodes[la + 1 ..][0..r.alt_n], r.alt[0..r.alt_n]);
+        if (b.soloReady(m, st, la + lb, @max(la, lb))) {
+            if (b.soloRound(m, st, r.nodes[0 .. la + lb], &.{ la, lb }, r.logits[0 .. (la + lb) * V], if (fed) r.rows[0 .. (la + lb) * W] else null)) |_| {
+                r.lg = r.logits[0 .. (la + lb) * V];
+                r.rw = if (fed) r.rows[0 .. (la + lb) * W] else &.{};
+                return;
+            } else |e| if (e != error.TreeUnsupported) return e;
+        }
+        r.alt_n = 0;
+    }
+    r.alt_n = 0;
+    if (r.len > 1 and !b.soloReady(m, st, r.len, r.len)) r.len = 1; // no VRAM for a round
+    if (r.len > 1) {
+        try b.soloRound(m, st, r.toks[0..r.len], &.{r.len}, r.logits[0 .. r.len * V], if (fed) r.rows[0 .. r.len * W] else null);
+        r.lg = r.logits[0 .. r.len * V];
+        r.rw = if (fed) r.rows[0 .. r.len * W] else &.{};
+        return;
+    }
+    @memcpy(r.logits[0..V], try b.single(m, st, r.toks[0], fed));
+    r.lg = r.logits[0..V];
+    r.rw = st.streams;
+}
+
+/// t's round on the host: drafts verified in one batch, cut back by snapshot and replay.
+fn hostRound(s: *Scheduler, t: *Ticket) !void {
+    const m = s.model;
+    const V = m.cfg.vocab_size;
+    const W = m.cfg.hidden_size * m.cfg.hc_count;
+    const r = t.rd.?;
+    const st = &s.sessionOf(t.slot).st;
+    if (r.len > 1) {
+        if (r.snap == null) r.snap = try Snapshot.init(s.gpa, st);
+        try r.snap.?.save(st);
+    }
+    const fed = streamFed(s, &.{t});
+    try m.decodeBatchStreams(st, r.toks[0..r.len], r.logits[0 .. r.len * V], if (fed) r.rows[0 .. r.len * W] else null);
+    r.lg = r.logits[0 .. r.len * V];
+    r.rw = if (fed) r.rows[0 .. r.len * W] else st.streams;
+}
+
+const Walk = struct { pos: usize, accepted: usize, next: u32 };
+
+/// Verify path's drafts against its rows of logits (Session.walk).
+fn walk(s: *Scheduler, t: *Ticket, path: []const u32, lg: []const f32) !Walk {
+    const V = s.model.cfg.vocab_size;
+    var w: Walk = .{ .pos = 0, .accepted = 0, .next = 0 };
+    w.next = while (true) : (w.pos += 1) {
+        const draft = if (w.pos + 1 < path.len) path[w.pos + 1] else null;
+        const chosen = try s.verify(t, lg[w.pos * V ..][0..V], draft);
+        if (chosen != draft) break chosen;
+        w.accepted += 1;
+        if (chosen == s.model.cfg.eos_token_id or chosen == t.stop_id) break chosen;
+    };
+    return w;
+}
+
+/// After the round: verify, cut back, feed the drafter, hand the tokens over.
+fn finish(s: *Scheduler, t: *Ticket) !void {
+    const m = s.model;
+    const V = m.cfg.vocab_size;
+    const W = m.cfg.hidden_size * m.cfg.hc_count;
+    const r = t.rd.?;
+    const ss = s.sessionOf(t.slot);
+    const st = &ss.st;
+    var path: []u32 = r.toks[0..r.len];
+    var w = try walk(s, t, path, r.lg);
+    var rows = r.rw;
+    if (r.alt_n > 0) { // the branch that accepts more (the first on a tie)
+        const la = r.len;
+        const wb = try walk(s, t, r.nodes[la..][0 .. r.alt_n + 1], r.lg[la * V ..]);
+        const b_wins = wb.accepted > w.accepted;
+        const consumed = (if (b_wins) wb else w).pos + 1;
+        const o: usize = if (b_wins) la else 0;
+        try s.bd.?.soloKeep(m, st, @intFromBool(b_wins), r.nodes[o..][0..consumed], consumed);
+        @memcpy(r.toks[0..consumed], r.nodes[o..][0..consumed]);
+        if (b_wins) w = wb;
+        s.trees += 1;
+        if (rows.len > 0 and rows.ptr != st.streams.ptr) rows = rows[o * W ..];
+        path = r.toks[0..consumed];
+        if (r.opts.?.alt.?.observe) |ob| ob(r.opts.?.alt.?.ctx, leading(r.alt[0..r.alt_n], r.toks[1..consumed]), r.alt_n);
+    } else if (r.len > 1) {
+        const consumed = w.pos + 1;
+        if (s.bd) |*b| {
+            if (r.batched) try b.keep(m, st, path, consumed) else try b.soloKeep(m, st, 0, path, consumed);
+        } else if (consumed < r.len) {
+            try r.snap.?.restore(st);
+            try m.decodeBatch(st, path[0..consumed], null);
+        }
+    }
+    const consumed = w.pos + 1;
+    try ss.history.appendSlice(s.gpa, path[0..consumed]);
+    if (r.opts) |o| {
+        const saved = s.drafts.enter(t.slot);
+        defer s.drafts.leave(t.slot, saved);
+        if (o.drafter.accept) |accept| accept(o.drafter.ctx, path[0..consumed], rows[0 .. consumed * W]);
+        if (r.proposed > 0) {
+            const own = leading(r.own[0..@min(r.proposed, r.k)], path[1..consumed]);
+            if (o.drafter.observe) |ob| ob(o.drafter.ctx, own, r.proposed);
+            r.score(own, r.proposed);
+            s.drafted += r.proposed;
+            s.accepted += own;
+        }
+    }
+    for (path[1..consumed]) |tok| if (!s.emit(t, tok)) return;
+    if (s.emit(t, w.next)) t.next = w.next;
+}
+
+fn leading(drafts: []const u32, emitted: []const u32) usize {
+    var n: usize = 0;
+    while (n < drafts.len and n < emitted.len and drafts[n] == emitted[n]) n += 1;
+    return n;
+}

@@ -286,3 +286,59 @@ test "batched streams run resident layers and cached experts on the GPU, as one 
     try testing.expect(meanKl(one, all, V) < 1e-3);
     try testing.expect(!gpu.failed);
 }
+
+test "per-stream mirrors share the plan's budget; a stream without room takes the CPU core" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var m = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer m.deinit();
+    _ = try offload.upload(gpu, &m, .{ .reserve = 0 });
+    const dev = try devstep.Dev.init(gpa, gpu, &m);
+    defer dev.deinit();
+    const attn_dev = @import("attn_dev.zig");
+    defer {
+        devstep.gpu_attn = false;
+        attn_dev.min_room = 1024;
+        attn_dev.max_cap = std.math.maxInt(usize);
+    }
+    devstep.gpu_attn = true;
+    attn_dev.min_room = 64;
+    attn_dev.max_cap = 160; // about one stream's mirror
+    var want: [prompts.len][24]u32 = undefined;
+    for (prompts, &want) |p, *o| try alone(gpa, &m, gpu, dev, p, o);
+    var bd = BatchDev.init(gpa, dev, &m);
+    defer bd.deinit();
+    var sts: [prompts.len]State = undefined;
+    var next: [prompts.len]u32 = undefined;
+    for (&sts, prompts, &next) |*st, p, *nx| {
+        st.* = try State.init(gpa, &m);
+        st.gpu = gpu;
+        nx.* = argmax((try m.prefill(st, p, true, null)).?);
+        try bd.attach(st);
+    }
+    defer for (&sts) |*st| st.deinit();
+    var list: [prompts.len]*State = undefined;
+    for (&list, &sts) |*l, *st| l.* = st;
+    const V = m.cfg.vocab_size;
+    var logits: [prompts.len * 320]f32 = undefined;
+    var got: [prompts.len][24]u32 = undefined;
+    var total: usize = 0;
+    for (0..24) |t| {
+        for (&got, next) |*g, nx| g[t] = nx;
+        try bd.step(&m, &list, &next, &logits);
+        for (&next, 0..) |*nx, i| nx.* = argmax(logits[i * V ..][0..V]);
+        var held: usize = 0;
+        for (bd.slots.items) |s| if (s.ad) |a| {
+            held += a.bytes();
+            if (total == 0) total = 160 * a.m.tokBytes() * 2; // two attention layers
+        };
+        try testing.expect(held <= total);
+    }
+    for (&want, &got) |a, b| try testing.expectEqualSlices(u32, &a, &b);
+    try testing.expect(bd.mirror_rows > 0 and bd.cpu_rows > 0);
+    for (&sts) |*st| try bd.detach(st);
+}

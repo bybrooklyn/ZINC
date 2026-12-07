@@ -42,8 +42,7 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
 /// The API key may come from ZINC_API_KEY instead (kept out of the process list).
 /// --sessions N: conversations kept at once (default 3), each with its own state, within
 /// half the RAM free after loading (at least one --ctx conversation; server/slots.zig).
-/// Their requests decode together in one batch (server/scheduler.zig), unless --spec or
-/// --mtp asks for speculation, which serves one request at a time.
+/// Their requests decode together in one batch (server/scheduler.zig), drafts included.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
@@ -192,9 +191,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const budget = planned orelse slots.defaultBudget(&model, ctx, n_sessions, slots.availableRam(io));
     var sessions = try slots.Slots.init(gpa, &model, settings, n_sessions, budget);
     defer sessions.deinit();
-    // continuous batching, unless speculation (it batches one sequence's drafts instead)
-    const sched: ?*Scheduler = if (spec_n == 0 and mtp_path == null)
-        try Scheduler.create(gpa, io, &sessions, .{ .prefix_budget = budget / 4, .boundary = tok.special_to_id.get("<|im_end|>") })
+    // continuous batching (drafts too: each slot its own MTP head, rounds batched);
+    // ZINC_SERIAL=1 serves one request at a time instead
+    const sched: ?*Scheduler = if (std.c.getenv("ZINC_SERIAL") == null)
+        try Scheduler.create(gpa, io, &sessions, .{ .prefix_budget = budget / 4, .boundary = tok.special_to_id.get("<|im_end|>"), .mtp = if (mtp.head) |*h| h else null })
     else
         null;
     defer if (sched) |s| s.destroy();
