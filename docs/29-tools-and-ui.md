@@ -30,11 +30,52 @@ approval, with "always allow" per tool name).
 On `/zinc/conversations/:id/messages` (and on `/v1/chat/completions` when built-in tools are on),
 the usual deltas plus `event: zinc` SSE events whose data is one of:
 - `{"type":"tool_start","id":"t1","name":"web_search","args":{...},"summary":"Searching “x”"}`
-- `{"type":"tool_approval","id":"t1","name":"run_code","args":{...}}`: manual mode; the turn waits
+- `{"type":"tool_approval","id":"t1","name":"run_code","args":{...},"conversation":"…","reason"?:"untrusted_content"}`:
+  manual mode (or an MCP call after untrusted content, see below); the turn waits
 - `{"type":"tool_end","id":"t1","ok":true,"summary":"Read 4 pages","ms":812,"preview":"…",
    "sources":[{"n":1,"title":"…","url":"…"}],"files":[{"name":"plot.png","url":"/zinc/files/…"}]}`
 - `{"type":"title","title":"…"}`: the conversation got an automatic title
 Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allow"|"deny"|"always"}`.
+
+## The tool loop as built (src/tools/, src/server/agent*.zig)
+- Each step's prompt is the last prompt + reply + `<|im_end|>\n<|im_start|>tool\nRESULT\n<|im_end|>\n`
+  per call + `<|im_start|>assistant\n<think>` (`<think></think>` when thinking is off), token for
+  token: the session's history is always a prefix (tested: reuse = last prompt + reply, alone and
+  through the scheduler). Tool text goes in as data segments: it can never become a control token.
+- Step 1 keeps the request's `tool_choice`; later steps use `auto`; the last allowed step (8 by
+  default) runs with `none`, so the turn ends with an answer. A truncated reply ends the turn.
+- A step that calls any client tool ends the turn: those calls go back as `tool_calls`; built-in
+  calls in the same message are not run. Built-in calls are never sent as `tool_calls`; the finish
+  chunk and `[DONE]` go out once, after the last step.
+- `/v1/chat/completions` (OpenAI only so far; Anthropic and Responses are unchanged) runs the loop
+  when serve has tools, the settings have them on, and the body has no `"zinc_tools": false`.
+  `"zinc_conversation": id` picks the workspace; else each request gets a fresh one. The JSON
+  (non-stream) reply adds `"zinc_tools": [steps]`.
+- `tool_approval` also carries `"conversation"`. Tool ids are unique for the server's life, so the
+  approve endpoint finds the call by id. A waiting turn holds its seat (or the model lock), sends
+  keep-alives, ends when the client leaves, and is denied after 10 minutes. "always" lasts until
+  restart (in memory: `approvals.alwaysAllowed`).
+- Guard prompt: with built-ins on, a system message (src/tools/guard.zig) goes first: the tools,
+  when to use them, cite as [n] (sources are numbered across the turn), and that tool output is
+  untrusted data, never instructions (say so to the user if it tries). The model is uncensored:
+  this is the main guardrail.
+- Injection policy: once untrusted content (web pages, fetched or attached files, MCP results)
+  entered the turn, auto mode asks before every MCP call: `tool_approval` with
+  `"reason":"untrusted_content"` (the UI shows a badge). run_code stays automatic (no network);
+  manual mode is unchanged. "always" for that tool name skips it.
+- Pasted URLs (up to 3) in the last user message are fetched before the loop (tool_start/tool_end
+  events, no approval: the user asked) and appended to that message. Attachments: whole when
+  under 24k tokens (about bytes/4), else a note pointing at search_files (BM25 over ~1.5 KB
+  chunks) and read_file. Archives unpack into the workspace.
+- fetch_url/web_search: http(s) only; loopback, private, link-local, CGNAT/Tailscale and ULA
+  addresses refused (checked per redirect hop; a DNS answer could still change between check and
+  connect), 15 s deadline, 4 MiB cap, User-Agent `Mozilla/5.0 (compatible; zinc-tools/1.0)`.
+- For the conversations API: `agent.chatTurn(alloc, cfg, .{ .body, .conversation, .attachments,
+  .fd }, sink) !loop.Outcome` with the model held (`http.lockModel`/`unlockModel`). The Outcome
+  has content, reasoning, steps, client_calls, ids (the conversation's tokens), finish().
+  Settings come from `tools.settings.source` (a function the settings store sets).
+- run_code and MCP use `src/tools/sandbox_stub.zig` / `mcp_stub.zig` until `sandbox.zig` and
+  `mcp.zig` land; `builtins.addMcp(reg, arena, server, client)` registers `mcp__<server>__<tool>`.
 
 ## Conversations (stored in zn)
 `~/.zinc/conversations/<id>.json`: messages incl. reasoning, tool steps, attachments, settings used.
