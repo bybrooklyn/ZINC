@@ -113,8 +113,9 @@ fn inject(d: *Dev, b: *Bufs, c: anytype, n: usize) !void {
     try d.gpu.launch(d.k.inject, grid(H * hc * nn), .{ 256, 1, 1 }, 0, &p);
 }
 
-/// Feed `tokens` into st through the GPU-resident trunk (same result as prefill.run).
-pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: usize) !void {
+/// Feed `tokens` into st through the GPU-resident trunk (same result as prefill.run). The
+/// chunk's streams come down anyway (for the last row): a sink reads them, no extra copy.
+pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: usize, sink: ?prefill.Sink) !void {
     const c = &m.cfg;
     const H = c.hidden_size;
     const H4 = H * c.hc_count;
@@ -218,6 +219,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             try inject(d, b, c, n);
         }
         try gpu.get(ch.streams[0 .. n * H4], b.streams);
+        if (sink) |s| s.put(chunk, ch.streams[0 .. n * H4]);
         st.streams = row(ch.streams, n - 1, H4);
         hyper.pre(c, st, &m.mixer, st.x[0..H], null);
         @memcpy(own, st.streams);

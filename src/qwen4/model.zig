@@ -8,6 +8,7 @@ const gdn = @import("gdn.zig");
 const attn = @import("attn.zig");
 const moe = @import("moe.zig");
 const state = @import("state.zig");
+const prefill_zig = @import("prefill.zig");
 
 /// Generation scratch with token IDs in ascending order for sampling ties.
 pub const RestrictedOutput = struct {
@@ -385,14 +386,22 @@ pub const Model = struct {
 
     /// Feed `tokens` as `step` would, but a chunk at a time, layer by layer (prefill.zig).
     pub fn prefill(self: *const Model, st: *State, tokens: []const u32, want_logits: bool, output: ?RestrictedOutput) !?[]const f32 {
+        return self.prefillFed(st, tokens, want_logits, output, null);
+    }
+
+    /// prefill that hands each chunk's final HC streams to `sink` (an MTP drafter's).
+    pub fn prefillFed(self: *const Model, st: *State, tokens: []const u32, want_logits: bool, output: ?RestrictedOutput, sink: ?prefill_zig.Sink) !?[]const f32 {
         if (tokens.len == 0) return null;
         if (st.trace != null or tokens.len == 1) {
             var out: ?[]const f32 = null;
-            for (tokens, 0..) |t, i| out = try self.stepWithOutput(st, t, want_logits and i + 1 == tokens.len, output);
+            for (tokens, 0..) |*t, i| {
+                out = try self.stepWithOutput(st, t.*, want_logits and i + 1 == tokens.len, output);
+                if (sink) |s| s.put(t[0..1], st.streams);
+            }
             return out;
         }
         for (tokens) |t| if (t >= self.cfg.vocab_size) return Error.TokenOutOfRange;
-        try @import("prefill.zig").run(self, st, tokens, @max(1, st.prefill_chunk), null, null);
+        try prefill_zig.run(self, st, tokens, @max(1, st.prefill_chunk), null, null, sink);
         if (!want_logits) return null;
         return self.head(st, output);
     }
@@ -414,7 +423,7 @@ pub const Model = struct {
             return;
         }
         for (tokens) |t| if (t >= self.cfg.vocab_size) return Error.TokenOutOfRange;
-        try @import("prefill.zig").run(self, st, tokens, tokens.len, logits, streams);
+        try prefill_zig.run(self, st, tokens, tokens.len, logits, streams, null);
     }
 };
 
