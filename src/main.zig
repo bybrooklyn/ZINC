@@ -127,6 +127,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (std.mem.eql(u8, cmd, "bench")) {
         if (args.len > 2 and std.mem.eql(u8, args[2], "gpu")) return qwen4.gpu_bench.run(arena, stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "experts")) return qwen4.expert_bench.run(io, arena, stdout);
         try qwen4.bp2.runBench(arena, stdout);
         try qwen4.bp3.runBench(arena, stdout);
         try qwen4.q4.runBench(arena, stdout);
