@@ -7,6 +7,7 @@ const turn = @import("turn.zig");
 const sampler = @import("../../tok/sampler.zig");
 const Remote = @import("remote.zig").Remote;
 const info = @import("remote_info.zig");
+const notify = @import("notify.zig");
 const Display = @import("display.zig").Display;
 const stats_line = @import("stats.zig");
 const Renderer = @import("render.zig").Renderer;
@@ -67,6 +68,8 @@ pub const Chat = struct {
     log_color: bool,
     /// no "ok" after settings (applying command-line flags)
     quiet: bool = false,
+    /// a desktop notification after replies over notify.min_ns
+    notify: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, eng: Backend, out: *std.Io.Writer, color: bool) Chat {
         return .{ .gpa = gpa, .io = io, .eng = eng, .convo = .init(gpa), .disp = .{ .out = out, .io = io, .color = color }, .log = out, .log_color = color };
@@ -145,6 +148,12 @@ pub const Chat = struct {
         try c.disp.end();
         try c.convo.add(.{ .role = .assistant, .content = r.text, .reasoning = r.reasoning });
         try c.status(r.stats);
+        const took = r.stats.prefill_ns + r.stats.decode_ns;
+        if (c.notify and took > notify.min_ns) {
+            var b: [96]u8 = undefined;
+            const body = std.fmt.bufPrint(&b, "reply ready: {d} tokens in {d:.0} s (prefill {d:.0} s)", .{ r.stats.tokens, @as(f64, @floatFromInt(took)) / 1e9, @as(f64, @floatFromInt(r.stats.prefill_ns)) / 1e9 }) catch "reply ready";
+            notify.send(c.io, c.gpa, "zn chat", body);
+        }
     }
 
     pub fn status(c: *Chat, s: turn.Stats) !void {

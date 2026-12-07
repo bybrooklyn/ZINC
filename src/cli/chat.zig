@@ -16,6 +16,7 @@ const loop = @import("chat/loop.zig");
 const cmds = @import("chat/commands.zig");
 const Remote = @import("chat/remote.zig").Remote;
 const running = @import("running.zig");
+const conv_setup = @import("conv_setup.zig");
 
 pub const usage_text =
     \\usage: zn chat [--local] [--model DIR] [--experts FILE|none] [--gpu auto|off|N] [--threads N]
@@ -160,6 +161,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     var session = try engine.Session.init(gpa, &model, pool);
     defer session.deinit();
     session.max_context = o.ctx;
+    // a /load-ed or repeated long conversation comes back from disk; this one goes there at exit
+    session.conv = try conv_setup.store(io, arena, gpa, home, conv_setup.variant(&ckpt, &model, xbytes orelse &.{}), conv_setup.default_budget_gb);
+    defer session.saveConv();
     var seed_bytes: [8]u8 = undefined;
     io.random(&seed_bytes);
     session.prng = .init(@bitCast(seed_bytes));
@@ -241,6 +245,7 @@ const Ctx = struct {
         c.disp.show_thinking = x.o.show_thinking;
         c.disp.width = if (x.out_tty) term.width(1) else 80;
         c.disp.tty = x.out_tty;
+        c.notify = true;
         return c;
     }
 
@@ -305,4 +310,5 @@ test {
     _ = @import("chat/remote.zig");
     _ = @import("running.zig");
     _ = @import("hclient.zig");
+    _ = @import("chat/notify.zig");
 }
