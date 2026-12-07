@@ -1,10 +1,13 @@
 #Requires -Version 5.1
 $ErrorActionPreference = "Stop"
 
-# ZInC native Windows installer: installs Zig 0.17.1 locally (Zig + C23 Clang + ASM + linker),
-# compiles zn.exe with -Dcpu=native --release=fast, and prints coding-agent commands.
+# zn Windows installer. zn does NOT build on Windows yet: the code is Linux only (a cross
+# build for x86_64-windows fails, e.g. no libdl). This script will fail at the build step;
+# use install.sh on Linux.
 
-$ZincHome = if ($env:ZINC_HOME) { $env:ZINC_HOME } elseif (!(Test-Path (Join-Path $HOME ".zinc")) -and (Test-Path (Join-Path $HOME ".q4z") -PathType Container)) {
+Write-Warning "zn does not build on Windows yet: expect the build step to fail. Use install.sh on Linux."
+
+$ZincHome = if (!(Test-Path (Join-Path $HOME ".zinc")) -and (Test-Path (Join-Path $HOME ".q4z"))) {
     Join-Path $HOME ".q4z"
 } else { Join-Path $HOME ".zinc" }
 $BinDir  = Join-Path $ZincHome "bin"
@@ -44,13 +47,15 @@ if (-not (Test-Path (Join-Path $SrcDir "build.zig"))) {
 }
 Push-Location $SrcDir
 & $ZigBin build -Dcpu=native --release=fast
+if ($LASTEXITCODE -ne 0) { Pop-Location; throw "zn: the build failed (zn does not build on Windows yet)" }
 Copy-Item "zig-out\bin\zn.exe" (Join-Path $BinDir "zn.exe") -Force
 Pop-Location
 Write-Host "Installed: $(Join-Path $BinDir 'zn.exe')"
 
 Write-Host "`n==> 3/3 Model & Coding Agent Setup" -ForegroundColor Cyan
 Write-Host "Target model: $ModelRepo"
-Write-Host "  1) Pull & pack model:   zn pull"
-Write-Host "  2) Start local server:  zn serve --model $ZincHome\models\zinc.qpk --tokenizer $ZincHome\models\tokenizer.json"
-Write-Host "  3) Launch your agent:   zn claude | zn codex | zn pi --persist | zn hermes"
-Write-Host "`nZInC install complete." -ForegroundColor Green
+Write-Host "  1) Download the model:  zn pull --run   (~104 GiB)"
+Write-Host "  2) Build the experts:   zn quant --bitplane --model $ZincHome\models\raw --out $ZincHome\models\experts.q4x"
+Write-Host "  3) Start local server:  zn serve --model $ZincHome\models\raw"
+Write-Host "  4) Launch your agent:   zn claude | zn codex | zn pi --persist | zn hermes"
+Write-Host "`nzinc install complete." -ForegroundColor Green

@@ -113,10 +113,12 @@ calib +texts: build
 
 # (real model) bitplane experts, GPTQ over calib_text, Hadamard-rotated; reads 60 GiB
 quant *flags: build
+    mkdir -p "{{parent_directory(experts)}}"
     {{bin}} quant --gptq --bitplane --rotate --model {{model}} --out {{experts}} --text {{calib_text}} {{flags}}
 
 # (real model) imatrix experts file, no GPTQ; reads 60 GiB, writes 8-16 GiB (uses the imatrix if present)
 quant-imatrix gate_up="3" down="3": build
+    mkdir -p "{{parent_directory(experts)}}"
     {{bin}} quant --model {{model}} --out {{experts}} --gate-up {{gate_up}} --down {{down}} {{ if path_exists(imatrix) == "true" { "--imatrix " + imatrix } else { "" } }}
 
 # (real model) save the original weights' logits over a text (1 MB a token)

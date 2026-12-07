@@ -150,7 +150,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     const bad = steps.badShards(io, a, p.model);
     const have_model = bad != null and bad.? == 0 and exists(io, try std.fmt.allocPrint(a, "{s}/config.json", .{p.model}));
     const have_experts = steps.expertsOk(io, a, p.model, p.experts);
-    try out.print("  {s}checkpoint      {s}\n", .{ mark(have_model), if (have_model) "downloaded" else if (bad) |m| try std.fmt.allocPrint(a, "{d} shards missing or incomplete", .{m}) else "not downloaded (~105 GB, BF16)" });
+    try out.print("  {s}checkpoint      {s}\n", .{ mark(have_model), if (have_model) "downloaded" else if (bad) |m| try std.fmt.allocPrint(a, "{d} shards missing or incomplete", .{m}) else "not downloaded (~104 GiB, BF16)" });
     try out.print("  {s}experts file    {s}\n", .{ mark(have_experts), if (have_experts) "experts.q4x (3/4-bit bitplane)" else if (exists(io, p.experts)) "does not fit the checkpoint: rebuild" else "not built (13 GB; needed for speed)" });
     try out.print("  {s}MTP head        {s}\n", .{ mark(exists(io, p.mtp)), if (exists(io, p.mtp)) "mtp.safetensors" else "not downloaded (1.7 GB, for speculative decoding)" });
     try out.flush();
@@ -158,7 +158,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     if (!have_model) {
         if (free < 125) try out.print("  {s}only {d:.0} GiB free: the checkpoint and experts need ~120 GiB{s}\n", .{ yellow, free, reset });
         // Enter on a terminal or --yes downloads; no terminal (EOF) does not
-        if (try ask.yes(out, "Download the checkpoint now (resumable; ~105 GB)?", ask.tty)) {
+        if (try ask.yes(out, "Download the checkpoint now (resumable; ~104 GiB)?", ask.tty)) {
             if (!runSelf(io, a, &.{ "pull", "--run", "--out", p.model }, out)) try out.writeAll("zn: the download stopped; run `zn setup` again to resume\n");
         } else if (!ask.tty) try out.writeAll("  no terminal to ask on: `zn setup --yes` downloads without asking\n");
     }

@@ -194,7 +194,7 @@ fn files(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, r: *Report, d
         const idx = readAll(io, a, try std.fmt.allocPrint(a, "{s}/model.safetensors.index.json", .{dir}), 64 << 20);
         const single = size(io, try std.fmt.allocPrint(a, "{s}/model.safetensors", .{dir})) != null;
         if (cfg_raw == null or (idx == null and !single)) {
-            try r.line(.block, "checkpoint", "not downloaded in {s} (~105 GB)", .{dir});
+            try r.line(.block, "checkpoint", "not downloaded in {s} (~104 GiB)", .{dir});
             try r.fix("zn setup   (or: zn pull --run)", .{});
         } else {
             const one: []const []const u8 = &.{"model.safetensors"};

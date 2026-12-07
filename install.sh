@@ -6,14 +6,13 @@ set -euo pipefail
 #   ZINC_FROM_SOURCE=1   always build from source
 #   ZINC_RELEASE_URL     where the binaries and SHA256SUMS are (default: latest GitHub release)
 
-if [[ ! -e "$HOME/.zinc" && -d "$HOME/.q4z" ]]; then
-  ZINC_HOME="${ZINC_HOME:-$HOME/.q4z}"
-else
-  ZINC_HOME="${ZINC_HOME:-$HOME/.zinc}"
-fi
+# same choice as the binary (config.dataDirName); it cannot be overridden
+DATA_DIR="$HOME/.zinc"
+if [[ ! -e "$DATA_DIR" && -e "$HOME/.q4z" ]]; then DATA_DIR="$HOME/.q4z"; fi
 ZINC_BIN_DIR="${ZINC_BIN_DIR:-$HOME/.local/bin}"
 ZINC_RELEASE_URL="${ZINC_RELEASE_URL:-https://github.com/bybrooklyn/ZInC/releases/latest/download}"
 ZIG_VER="0.17.1"
+ZIG_MIN="0.17.0" # build.zig.zon minimum_zig_version
 MODEL_REPO="OBLITERATUS/Qwen4-35B-A3B-OBLITERATED"
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -22,7 +21,7 @@ step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 ARCH="$(uname -m)"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 if [ "$OS" != "linux" ]; then
-  echo "zn: Linux installer only for now (Windows install.ps1 coming next)." >&2
+  echo "zn: this installer is Linux only (zn does not build on Windows yet)." >&2
   exit 1
 fi
 
@@ -32,7 +31,7 @@ case "$ARCH" in
   *) echo "zn: unsupported CPU arch '$ARCH'" >&2; exit 1 ;;
 esac
 
-mkdir -p "$ZINC_HOME/toolchain" "$ZINC_HOME/models" "$ZINC_BIN_DIR"
+mkdir -p "$DATA_DIR/toolchain" "$DATA_DIR/models" "$ZINC_BIN_DIR"
 
 # The release build this CPU can run: every feature its -Dcpu assumes (cpuinfo spelling).
 has_flags() {
@@ -71,15 +70,27 @@ install_release() {
   echo "Installed: $ZINC_BIN_DIR/zn (release, $1)"
 }
 
+# a prerelease of ZIG_MIN (0.17.0-dev...) is older than ZIG_MIN
+zig_new_enough() {
+  local v
+  v="$("$1" version 2>/dev/null)" || return 1
+  case "$v" in "$ZIG_MIN"-*) return 1 ;; esac
+  [ "$(printf '%s\n' "$ZIG_MIN" "${v%%-*}" | sort -V | head -n1)" = "$ZIG_MIN" ]
+}
+
 build_source() {
   step "Checking Zig $ZIG_VER toolchain (bundles Zig + C23 Clang + ASM + linker)"
   ZIG_BIN="$(command -v zig || true)"
+  if [ -n "$ZIG_BIN" ] && ! zig_new_enough "$ZIG_BIN"; then
+    echo "$ZIG_BIN is older than Zig $ZIG_MIN; using a local $ZIG_VER instead."
+    ZIG_BIN=""
+  fi
   if [ -z "$ZIG_BIN" ]; then
-    ZIG_DIR="$ZINC_HOME/toolchain/zig-${ZIG_ARCH}-linux-${ZIG_VER}"
+    ZIG_DIR="$DATA_DIR/toolchain/zig-${ZIG_ARCH}-linux-${ZIG_VER}"
     if [ ! -x "$ZIG_DIR/zig" ]; then
-      ZIG_TAR="$ZINC_HOME/toolchain/zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz"
+      ZIG_TAR="$DATA_DIR/toolchain/zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz"
       ZIG_URL="https://ziglang.org/download/${ZIG_VER}/zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz"
-      echo "Downloading Zig $ZIG_VER to $ZINC_HOME/toolchain ..."
+      echo "Downloading Zig $ZIG_VER to $DATA_DIR/toolchain ..."
       curl -fsSL "$ZIG_URL" -o "$ZIG_TAR"
       if command -v sha256sum >/dev/null 2>&1; then
         EXPECTED_SHA="$(curl -fsSL https://ziglang.org/download/index.json | grep -A3 "zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz" | grep '"shasum"' | head -n1 | cut -d'"' -f4 || true)"
@@ -87,7 +98,7 @@ build_source() {
           echo "$EXPECTED_SHA  $ZIG_TAR" | sha256sum -c -
         fi
       fi
-      tar -xJf "$ZIG_TAR" -C "$ZINC_HOME/toolchain"
+      tar -xJf "$ZIG_TAR" -C "$DATA_DIR/toolchain"
       rm -f "$ZIG_TAR"
     fi
     ZIG_BIN="$ZIG_DIR/zig"
@@ -97,7 +108,7 @@ build_source() {
   step "Building zn with -Dcpu=native --release=fast"
   SRC_DIR="$(pwd)"
   if [ ! -f "$SRC_DIR/build.zig" ]; then
-    SRC_DIR="$ZINC_HOME/src"
+    SRC_DIR="$DATA_DIR/src"
     if [ -d "$SRC_DIR/.git" ]; then
       git -C "$SRC_DIR" pull --ff-only
     else
@@ -134,7 +145,7 @@ else
   cat <<EOF
 
 No terminal to ask questions on; run the setup later with:  zn setup   (or zn setup --yes)
-It downloads $MODEL_REPO (~105 GB), builds the experts file with GPTQ
+It downloads $MODEL_REPO (~104 GiB), builds the experts file with GPTQ
 (~15 min), fetches the MTP head, picks devices and context and runs a smoke test.
 Then:  zn chat   or   zn serve   (zn service install keeps it running)
 

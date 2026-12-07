@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
-# Build llama.cpp's chat UI at a pinned commit into OUT (default ~/.zinc/ui).
+# Build llama.cpp's chat UI at a pinned commit into OUT (default: ui in the data directory).
 # `zig build -Dui=on` and `just ui` use build/ui, which zig embeds into zn.
 set -euo pipefail
 
 commit=9b2d8001a3c9a1451e5de7cc480833801b8f4b82
 source_url=https://github.com/ggml-org/llama.cpp.git
-destination=${1:-$HOME/.zinc/ui}
+destination=${1:-}
+if [[ -z "$destination" ]]; then
+    # same choice as config.dataDirName: creating ~/.zinc would hide an existing ~/.q4z
+    data_dir="$HOME/.zinc"
+    if [[ ! -e "$data_dir" && -e "$HOME/.q4z" ]]; then data_dir="$HOME/.q4z"; fi
+    destination="$data_dir/ui"
+fi
 
 if [[ -f "$destination/.commit" && "$(cat "$destination/.commit")" == "$commit" && -f "$destination/index.html" ]]; then
     printf 'llama.cpp chat UI up to date in %s\n' "$destination"
