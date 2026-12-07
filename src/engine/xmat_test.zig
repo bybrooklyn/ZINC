@@ -72,6 +72,15 @@ test "gemv of every format equals a scalar dot of its codes; gemm equals gemv ex
         var want: [T][rows]f32 = undefined;
         for (0..T) |t| {
             xmat.gemv(&m, ap[t], sp[t], cp[t], &want[t]);
+            // the C scalar oracle of each format
+            var orc: [rows]f32 = undefined;
+            switch (k) {
+                .bp2 => xmat.zinc_gemv_bp2g_oracle(&m.asBp2(), ap[t], sp[t], cp[t], &orc),
+                .bp3 => @import("../quant/bp3.zig").quarry_gemv_bp3_oracle(&m.asBp3(), ap[t], sp[t], cp[t], &orc),
+                .q4 => @import("../quant/q4.zig").zinc_gemv_q4_oracle(&m.asQ4(), ap[t], sp[t], cp[t], &orc),
+                .q8 => xmat.zinc_gemv_q8_oracle(&m.asQ8(), ap[t], sp[t], cp[t], &orc),
+            }
+            for (orc, want[t]) |o, g| try testing.expectApproxEqAbs(o, g, 1e-4 * (1 + @abs(o)));
             for (0..rows) |r| {
                 var ref: f64 = 0;
                 for (0..cols) |c| {

@@ -136,7 +136,7 @@ fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32
         if (slots > 0) try testing.expectEqual(slots, d.xc.?.quota);
         if (all_resident) {
             d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k);
-            for (m.layers, 0..) |*l, li| try d.xc.?.makeResident(li, l.moe.bp.?);
+            for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try d.xc.?.makeResident(li, l.moe.bp.?);
         }
         if (d.xc) |x| if (m.layers[0].moe.bp.?.rot != null) {
             x.rot = try @import("xrot.zig").XRot.init(gpa, g, c.hidden_size, c.moe_inter) orelse return error.SkipZigTest;
@@ -320,4 +320,42 @@ test "resident layers routed on the GPU decode exactly as when routed on the CPU
     defer gpa.free(g2);
     std.debug.print("GPU vs CPU routing on resident layers: mean KL {e:.2}, worst rel diff {e:.2}\n", .{ d[0], d[1] });
     try testing.expectEqualSlices(f32, cpu, g);
+}
+
+test "a mixed-format file on the GPU: cached and resident layers stay as close as the CPU's" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    // BP2, Q4 and BP3 gate_up (each its own zero point on the GPU), a Q8 layer the cache skips
+    var l = bpx.Layout.forModel(&w.model);
+    const gk = [_]bpx.Kind{ .bp2, .q4, .q8, .bp3, .bp2 };
+    const dk = [_]bpx.Kind{ .bp3, .q8, .q4, .bp2, .q4 };
+    for (0..l.layers) |li| {
+        l.plan.gu[li] = gk[li % 5];
+        l.plan.dn[li] = dk[li % 5];
+    }
+    const bytes = try w.arena.allocator().alignedAlloc(u8, .@"64", l.fileBytes());
+    var sink: bpx.MemSink = .{ .bytes = bytes };
+    _ = try bpx.fillPlan(gpa, null, &w.model, null, null, &l.plan, false, &sink, null);
+    try bpx.attach(&w.model, bytes);
+    bf16_experts = true;
+    const truth = try run(&w, null, null, 0, null);
+    bf16_experts = false;
+    defer gpa.free(truth);
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const off = try run(&w, gpu, null, 0, null);
+    defer gpa.free(off);
+    const every = try run(&w, gpu, null, 8, null);
+    defer gpa.free(every);
+    all_resident = true;
+    const res = try run(&w, gpu, null, 0, null);
+    all_resident = false;
+    defer gpa.free(res);
+    const g = [_]f64{ gap(truth, off)[0], gap(truth, every)[0], gap(truth, res)[0] };
+    std.debug.print("mixed formats, mean KL vs the original experts: cache off {e:.3}, every expert cached {e:.3}, resident {e:.3}\n", .{ g[0], g[1], g[2] });
+    // a wrong zero point is off by ~100x: KL far above
+    try testing.expect(g[1] <= 1.1 * g[0] and g[2] <= 1.1 * g[0]);
 }

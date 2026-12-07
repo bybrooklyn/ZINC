@@ -288,7 +288,8 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     var ref: []const u8 = &.{};
     var positions: usize = 0;
     // saving takes experts only when named: never the default experts file
-    if (comparing or o.experts != null) _ = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
+    var xbytes: ?[]const u8 = null;
+    if (comparing or o.experts != null) xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
     if (comparing) {
         ref = ckpt.mapFile(io, o.ref.?) catch {
             try out.print("zn kld: cannot open '{s}'\n", .{o.ref.?});
@@ -314,7 +315,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return fail(out);
     defer if (gpu) |g| g.deinit();
     st.gpu = gpu;
-    if (o.xsens) |p| return @import("kld_xsens.zig").run(io, gpa, arena, &model, &st, ref, fp, batch, p, xlayers, out);
+    if (o.xsens) |p| return @import("kld_xsens.zig").run(io, gpa, arena, &model, &st, ref, xbytes orelse return bad(out), fp, batch, p, xlayers, out);
     // measure what decode runs: the GPU-resident trunk when it is available
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();

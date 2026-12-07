@@ -43,7 +43,7 @@ pub const Kind = enum(u8) {
     }
 };
 
-const Q8Matrix = extern struct {
+pub const Q8Matrix = extern struct {
     rows: usize,
     cols: usize,
     n_groups: usize,
@@ -57,10 +57,10 @@ const Aq = [*]const [*]const i8;
 const Sums = [*]const [*]const i32;
 const Scales = [*]const [*]const f32;
 const Ys = [*]const [*]f32;
-extern "c" fn zinc_gemv_q8_oracle(m: *const Q8Matrix, aq: [*]const i8, sum: [*]const i32, scale: [*]const f32, y: [*]f32) void;
+pub extern "c" fn zinc_gemv_q8_oracle(m: *const Q8Matrix, aq: [*]const i8, sum: [*]const i32, scale: [*]const f32, y: [*]f32) void;
 extern "c" fn zinc_gemv_q8_avx512(m: *const Q8Matrix, aq: [*]const i8, sum: [*]const i32, scale: [*]const f32, y: [*]f32) void;
 extern "c" fn zinc_gemm_q8(m: *const Q8Matrix, nt: usize, aq: Aq, sum: Sums, scale: Scales, y: Ys) void;
-extern "c" fn zinc_gemv_bp2g_oracle(m: *const bp2.Bp2Matrix, aq: [*]const i8, sum: [*]const i32, scale: [*]const f32, y: [*]f32) void;
+pub extern "c" fn zinc_gemv_bp2g_oracle(m: *const bp2.Bp2Matrix, aq: [*]const i8, sum: [*]const i32, scale: [*]const f32, y: [*]f32) void;
 extern "c" fn zinc_gemv_bp2g_avx512(m: *const bp2.Bp2Matrix, aq: [*]const i8, sum: [*]const i32, scale: [*]const f32, y: [*]f32) void;
 extern "c" fn zinc_gemm_bp3(m: *const bp3.Bp3Matrix, nt: usize, aq: Aq, sum: Sums, scale: Scales, y: Ys) void;
 extern "c" fn zinc_gemm_q4(m: *const q4.Q4Matrix, nt: usize, aq: Aq, sum: Sums, scale: Scales, y: Ys) void;
@@ -92,7 +92,7 @@ pub const XMat = struct {
         std.debug.assert(m.zeros_f16 == null);
         return .{ .kind = .q4, .rows = m.rows, .cols = m.cols, .n_groups = m.n_groups, .n_row_tiles = m.n_row_tiles, .data = m.nibbles, .scales = m.scales_f16 };
     }
-    fn asBp2(m: XMat) bp2.Bp2Matrix {
+    pub fn asBp2(m: XMat) bp2.Bp2Matrix {
         return .{ .rows = m.rows, .cols = m.cols, .n_groups = m.n_groups, .n_row_tiles = m.n_row_tiles, .ternary = false, .planes = m.data, .scales_f16 = m.scales, .zeros_f16 = null };
     }
     pub fn asBp3(m: XMat) bp3.Bp3Matrix {
@@ -101,7 +101,7 @@ pub const XMat = struct {
     pub fn asQ4(m: XMat) q4.Q4Matrix {
         return .{ .rows = m.rows, .cols = m.cols, .n_groups = m.n_groups, .n_row_tiles = m.n_row_tiles, .nibbles = m.data, .scales_f16 = m.scales, .zeros_f16 = null };
     }
-    fn asQ8(m: XMat) Q8Matrix {
+    pub fn asQ8(m: XMat) Q8Matrix {
         return .{ .rows = m.rows, .cols = m.cols, .n_groups = m.n_groups, .n_row_tiles = m.n_row_tiles, .codes = m.data, .scales_f16 = m.scales };
     }
 

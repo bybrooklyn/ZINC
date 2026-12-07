@@ -13,6 +13,10 @@ pub const Sens = struct {
     base_kl: f64,
     base_gate_up: []const Kind,
     base_down: []const Kind,
+    rotated: bool = false,
+    /// What was measured: a hash of the reference's tokens and of the experts file.
+    ref_hash: u64 = 0,
+    experts_hash: u64 = 0,
     entries: []const Entry = &.{},
 
     pub const Entry = struct { layer: usize, down: bool, to: Kind, kl: f64 };
@@ -80,7 +84,7 @@ pub fn predictor(a: std.mem.Allocator, t: *const xerr.Table, sens: ?*const Sens,
         @memset(p.s_dn, s);
         return p;
     };
-    if (sn.base_gate_up.len != L or sn.base_down.len != L) return error.BadSens;
+    if (sn.base_gate_up.len != L or sn.base_down.len != L or sn.rotated != t.rotated) return error.BadSens;
     @memset(p.s_gu, -1);
     @memset(p.s_dn, -1);
     for (sn.entries) |en| {

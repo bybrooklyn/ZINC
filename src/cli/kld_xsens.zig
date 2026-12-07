@@ -20,7 +20,7 @@ pub fn lower(k: Kind) ?Kind {
     };
 }
 
-pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, model: *engine.Model, st: *engine.State, ref: []const u8, fp: u64, batch: usize, path: []const u8, layers: [2]usize, out: *std.Io.Writer) !u8 {
+pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, model: *engine.Model, st: *engine.State, ref: []const u8, experts: []const u8, fp: u64, batch: usize, path: []const u8, layers: [2]usize, out: *std.Io.Writer) !u8 {
     const L = model.layers.len;
     if (model.layers[0].moe.bp == null) {
         try out.writeAll("zn kld: --xsens needs a bitplane experts file\n");
@@ -34,10 +34,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, model: 
     }
     const cwd = std.Io.Dir.cwd();
     var entries: std.ArrayList(xa.Sens.Entry) = .empty;
-    var s: xa.Sens = .{ .base_kl = -1, .base_gate_up = base_gu, .base_down = base_dn };
+    const ids = kld.refIds(ref, model.cfg.vocab_size, fp).?;
+    var s: xa.Sens = .{ .base_kl = -1, .base_gate_up = base_gu, .base_down = base_dn, .rotated = model.layers[0].moe.bp.?.rot != null, .ref_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids)), .experts_hash = sample(experts) };
     if (cwd.readFileAlloc(io, path, arena, .limited(16 << 20))) |old| {
         const prev = std.json.parseFromSliceLeaky(xa.Sens, arena, old, .{ .ignore_unknown_fields = true }) catch null;
-        if (prev) |p| if (std.mem.eql(Kind, p.base_gate_up, base_gu) and std.mem.eql(Kind, p.base_down, base_dn)) {
+        // the same file (sampled), formats, rotation and reference tokens: else start over
+        if (prev) |p| if (std.mem.eql(Kind, p.base_gate_up, base_gu) and std.mem.eql(Kind, p.base_down, base_dn) and
+            p.rotated == s.rotated and p.ref_hash == s.ref_hash and p.experts_hash == s.experts_hash)
+        {
             s.base_kl = p.base_kl;
             try entries.appendSlice(arena, p.entries);
             try out.print("zn kld: resuming {s} ({d} runs done)\n", .{ path, p.entries.len });
@@ -76,6 +80,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, model: 
             _ = bpx.quantExpertRot(st.pool, src, e * rows, rows, to.bits(), null, signs, data[e * pb ..][0..pb], scales[e * sc ..][0..sc]);
             mats[e] = .init(to, rows, cols, data[e * pb ..].ptr, scales[e * sc ..].ptr);
         }
+        src.dontNeed(); // the BF16 experts stream through: keep the RAM for the file
         const saved = if (down) bp.dn else bp.gu;
         if (down) bp.dn = mats else bp.gu = mats;
         const k = measure(gpa, model, st, ref, fp, batch);
@@ -88,6 +93,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, model: 
     try out.print("wrote {s}\n", .{path});
     try out.flush();
     return 0;
+}
+
+/// The header and 64 spans of 4 KiB spread over the file.
+fn sample(b: []const u8) u64 {
+    var h = std.hash.Wyhash.init(b.len);
+    h.update(b[0..@min(b.len, 4096)]);
+    for (0..64) |i| {
+        const at = (b.len -| 4096) / 63 * i;
+        h.update(b[at..][0..@min(4096, b.len - at)]);
+    }
+    return h.final();
 }
 
 fn done(e: []const xa.Sens.Entry, li: usize, down: bool) bool {
