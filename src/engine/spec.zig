@@ -18,6 +18,10 @@ pub const Drafter = struct {
 pub const Options = struct {
     drafter: Drafter,
     max_draft: usize = 4,
+    /// Rounds without drafts (plain steps) for `pause` rounds whenever the running share
+    /// of drafts accepted falls under this (0: never).
+    min_accept: f32 = 0,
+    pause: u32 = 16,
 };
 
 pub const RoundTiming = struct {
@@ -41,8 +45,13 @@ pub const Stats = struct {
     restore_ns: u64 = 0,
     replay_ns: u64 = 0,
     plain_ns: u64 = 0,
+    device_verify_ns: u64 = 0,
+    device_cutback_ns: u64 = 0,
     save_bytes: u64 = 0,
     restore_bytes: u64 = 0,
+    /// Spent in the drafter (proposing and taking each round's streams): time, GPU trips.
+    head_ns: u64 = 0,
+    head_trips: u64 = 0,
 
     pub fn tokensPerRound(self: Stats) f64 {
         if (self.rounds == 0) return 0;

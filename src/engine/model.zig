@@ -44,6 +44,8 @@ pub const kld = @import("kld.zig");
 pub const bpx = @import("bpx.zig");
 pub const devstep = @import("devstep.zig");
 pub const calib = @import("calib.zig");
+pub const gptq_layer = @import("gptq_layer.zig");
+pub const gptq_probe = @import("gptq_probe.zig");
 pub const testdata = @import("testdata.zig");
 pub const diag = @import("diag.zig");
 const Mat = mat.Mat;
@@ -311,8 +313,13 @@ pub const Model = struct {
         if (st.dev) |d| {
             if (st.trace == null) {
                 const start = st.decodeNow();
-                defer st.timeDecode(.device, start);
-                if (st.decode_profile) |profile| profile.device_calls += 1;
+                const profile = st.decode_profile;
+                st.decode_profile = null;
+                defer {
+                    st.decode_profile = profile;
+                    st.timeDecode(.device, start);
+                }
+                if (profile) |timing| timing.device_calls += 1;
                 return d.step(self, st, token, want_logits, output);
             }
         }
@@ -329,6 +336,7 @@ pub const Model = struct {
     pub fn stepFromStreams(self: *const Model, st: *State, token: u32, want_logits: bool, output: ?RestrictedOutput) !?[]const f32 {
         const c = &self.cfg;
         const H = c.hidden_size;
+        if (st.decode_profile) |profile| profile.host_calls += 1;
         st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
 
         // the n-gram rows depend only on the tokens: start reading them before layer 0
@@ -455,11 +463,16 @@ pub const Model = struct {
 test {
     _ = @import("golden_test.zig");
     _ = @import("gpu_test.zig");
+    _ = @import("verify_test.zig");
     _ = @import("qmat_test.zig");
     _ = @import("xfile_test.zig");
     _ = @import("kld.zig");
     _ = @import("matmat.zig");
     _ = @import("bpx.zig");
+    _ = @import("linalg.zig");
+    _ = @import("gptq.zig");
+    _ = @import("walk.zig");
+    _ = @import("gptq_layer_test.zig");
     _ = @import("spec.zig");
     _ = @import("prefill_test.zig");
     _ = @import("math.zig");

@@ -55,7 +55,7 @@ pub const Bufs = struct {
         b.cap = 0;
     }
 
-    fn ensure(b: *Bufs, d: *Dev, c: anytype, n: usize) !void {
+    pub fn ensure(b: *Bufs, d: *Dev, c: anytype, n: usize) !void {
         if (n <= b.cap) return;
         b.free(d);
         errdefer b.free(d); // a partial set: drop what was made
@@ -72,7 +72,7 @@ pub const Bufs = struct {
 };
 
 /// hyper.pre for n tokens: x gets the mixed inputs, inj the inject weights if wanted.
-fn pre(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, with_inject: bool) !void {
+pub fn pre(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, with_inject: bool) !void {
     const gpu = d.gpu;
     var H: u32 = @intCast(c.hidden_size);
     var hc: u32 = @intCast(c.hc_count);
@@ -102,7 +102,7 @@ fn pre(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, with
     }
 }
 
-fn inject(d: *Dev, b: *Bufs, c: anytype, n: usize) !void {
+pub fn inject(d: *Dev, b: *Bufs, c: anytype, n: usize) !void {
     var streams = b.streams;
     var y = b.y;
     var inj = b.inj;

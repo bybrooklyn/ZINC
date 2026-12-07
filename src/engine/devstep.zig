@@ -87,6 +87,9 @@ pub const Dev = struct {
     c_qkv: Ptr = 0,
     ad: ?*attn_dev.AttnDev = null, // made at the first step with gpu_attn
     ad_failed: bool = false,
+    want_streams: bool = false, // step leaves the final streams in st.streams
+    bank: usize = 0, // graph banks of its steps (Gpu.stepBeginAt): bank, bank + 1
+    vf: ?*@import("verify_dev.zig").Verify = null, // speculative verify buffers, made on use
 
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
@@ -113,6 +116,9 @@ pub const Dev = struct {
         d.scr_cap = 0;
         d.ad = null;
         d.ad_failed = false;
+        d.want_streams = false;
+        d.bank = 0;
+        d.vf = null;
         // everything deinit reads, empty until made (deinit also destroys d)
         d.attn_norm = &.{};
         d.mlp_norm = &.{};
@@ -219,6 +225,7 @@ pub const Dev = struct {
             x.deinit();
         }
         if (d.ad) |a| a.deinit();
+        if (d.vf) |v| v.deinit(d);
         d.pf.free(d);
         d.freeChunk();
         if (d.scr != 0) d.gpu.freeDev(d.scr);
@@ -385,7 +392,7 @@ pub const Dev = struct {
     }
 
     /// The attention mirror for this step, or null for the CPU core (made on first use).
-    fn attnFor(d: *Dev, model: *const Model, st: *const State) ?*attn_dev.AttnDev {
+    pub fn attnFor(d: *Dev, model: *const Model, st: *const State, n: usize) ?*attn_dev.AttnDev {
         if (d.ad == null and !d.ad_failed) {
             d.ad = attn_dev.AttnDev.forModel(d.gpa, d.gpu, &model.cfg, model.layers) catch |e| blk: {
                 std.debug.print("gpu attention: {s}, on the CPU instead\n", .{@errorName(e)});
@@ -394,7 +401,7 @@ pub const Dev = struct {
             };
         }
         const a = d.ad orelse return null;
-        return if (a.ready(st)) a else null;
+        return if (a.readyFor(st, n)) a else null;
     }
 
     pub fn off(p: Ptr, floats: usize) Ptr {
@@ -600,19 +607,43 @@ pub const Dev = struct {
 
     /// One decode step; same result as Model.stepWithOutput.
     pub fn step(d: *Dev, model: *const Model, st: *State, token: u32, want_logits: bool, output: anytype) !?[]const f32 {
+        return d.stepFused(model, st, token, want_logits, output, null);
+    }
+
+    /// An MTP head's input: its normed embedding [H] and normed hidden streams [hc * H],
+    /// fused on the GPU as fc_e(emb) + fc_h(each stream) instead of the token's embedding.
+    pub const Fuse = struct { emb: []const f32, hid: []const f32, fc_e: Mat, fc_h: Mat };
+
+    /// step, from fused streams when `fuse` is set. Logits steps and others record their
+    /// graphs in banks d.bank and d.bank + 1.
+    pub fn stepFused(d: *Dev, model: *const Model, st: *State, token: u32, want_logits: bool, output: anytype, fuse: ?Fuse) !?[]const f32 {
         const c = &model.cfg;
         const H = c.hidden_size;
         const E = c.num_experts;
         const gpu = d.gpu;
-        gpu.stepBegin();
+        gpu.stepBeginAt(d.bank + @intFromBool(!want_logits));
         errdefer gpu.segAbort(); // no half-recorded segment outlives a failed step
-        st.embed(model.embed, token, st.pos, st.x[0..H]);
-        for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
-        try gpu.put(d.streams, st.streams);
+        if (fuse) |f| {
+            try gpu.put(d.shy, f.emb);
+            try gpu.put(d.normed, f.hid);
+            try gpu.mvDev(f.fc_e, d.shy, d.y);
+            try gpu.mmDev(f.fc_h, c.hc_count, d.normed, d.streams);
+            var streams = d.streams;
+            var y = d.y;
+            var zero = d.cnt; // zeros between launches: 2 sigmoid(0) = 1, streams += y
+            var Hu: u32 = @intCast(H);
+            var hc: u32 = @intCast(c.hc_count);
+            var p = [_]?*anyopaque{ &streams, &y, &zero, &Hu, &hc };
+            try gpu.launch(d.k.inject_raw, grid(H * c.hc_count), .{ 256, 1, 1 }, 0, &p);
+        } else {
+            st.embed(model.embed, token, st.pos, st.x[0..H]);
+            for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
+            try gpu.put(d.streams, st.streams);
+        }
         if (d.xc) |x| x.beginToken();
         st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
         const pos = st.pos;
-        const ga = if (gpu_attn) d.attnFor(model, st) else null;
+        const ga = if (gpu_attn) d.attnFor(model, st, 1) else null;
         errdefer if (ga) |a| {
             a.stale = true;
         };
@@ -713,6 +744,11 @@ pub const Dev = struct {
         }
         try d.pre(c, &model.mixer, d.mixer_norm, false, normed);
         st.pos += 1;
+        // the final streams too (an MTP head reads them), landing with the last download
+        if (d.want_streams) {
+            try gpu.segEnd();
+            try hal.Backend.download(std.mem.sliceAsBytes(st.streams), d.streams, gpu.stream);
+        }
         // the new KV rows come down just before the step's last copy
         if (!want_logits) {
             if (ga) |a| try a.send();

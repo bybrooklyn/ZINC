@@ -111,7 +111,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var mtp: @import("gen.zig").Mtp = .{};
     defer mtp.deinit(gpa);
     if (mtp_path) |path| {
-        settings.speculative = mtp.load(io, gpa, &model, pool, path, spec_n) catch |e| {
+        settings.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n) catch |e| {
             try err.print("zinc serve: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
             try err.flush();
             return @backingInt(config.ExitCode.pack_invalid);

@@ -40,8 +40,8 @@ pub fn build(b: *std.Build) void {
     lib.addCSourceFile(.{ .file = b.path("src/gpu/cuda_hal.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/rocm_hal.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/intel_hal.c"), .flags = native_flags });
-    // third-party image decoder: its own flags (its code is not written for -Werror)
-    lib.addCSourceFile(.{ .file = b.path("src/third_party/stb_image.c"), .flags = &.{ "-std=c99", "-O2", "-Wno-unused-function" } });
+    // Wuffs PNG/JPEG decoder (vendored): its own flags, not -Werror
+    lib.addCSourceFile(.{ .file = b.path("src/third_party/wuffs_image.c"), .flags = &.{ "-std=c99", "-O2" } });
     if (target.result.cpu.arch == .x86_64) {
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp2_zen5.S"));
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp3_zen5.S"));
@@ -115,6 +115,19 @@ pub fn build(b: *std.Build) void {
     pages_run.addPassthruArgs();
     b.step("bench-kv-pages", "Time attention over paged against contiguous KV").dependOn(&pages_run.step);
 
+    const gptq_bench = b.addExecutable(.{
+        .name = "bench-gptq",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_gptq.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    gptq_bench.root_module.addIncludePath(b.path("src"));
+    gptq_bench.root_module.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
+    b.step("bench-gptq", "Time GPTQ of synthetic experts at the real shapes").dependOn(&b.addRunArtifact(gptq_bench).step);
+
     const tests = b.addTest(.{ .root_module = lib });
     b.step("test", "Run unit, property, and oracle tests").dependOn(&b.addRunArtifact(tests).step);
 
@@ -123,6 +136,8 @@ pub fn build(b: *std.Build) void {
     nvcc.addFileArg(b.path("src/gpu/matvec.cu"));
     nvcc.addArgs(&.{ "-o", "src/gpu/matvec.ptx" });
     b.step("ptx", "Rebuild src/gpu/matvec.ptx with nvcc (set NVCC to its path)").dependOn(&nvcc.step);
+
+    @import("tools/tune/build.zig").add(b);
 
     const check = b.step("check", "Compile the tests and the binary without running anything");
     check.dependOn(&tests.step);

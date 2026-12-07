@@ -19,6 +19,14 @@ pub const LayerState = struct {
     ple: ?ple.PleState = null,
 };
 
+/// `tokens` gets a chunk's MoE inputs [n][H]; `expert` gets expert e's (token, expert) slots
+/// (token = slot / top_k), their inputs [ne][H] and activations silu(gate) * up [ne][I].
+pub const Collect = struct {
+    ctx: *anyopaque,
+    tokens: *const fn (ctx: *anyopaque, x: []const f32) void,
+    expert: *const fn (ctx: *anyopaque, e: usize, slots: []const u32, xs: []const f32, act: []const f32) void,
+};
+
 pub const KvCodec = enum { bf16, nvfp4 };
 
 fn kvCodecEnv() KvCodec {
@@ -55,6 +63,9 @@ pub const DecodeProfile = struct {
     head: u64 = 0,
     sample: u64 = 0,
     device: u64 = 0,
+    device_save_bytes: u64 = 0,
+    device_restore_bytes: u64 = 0,
+    host_calls: usize = 0,
     device_calls: usize = 0,
     /// Includes terminal samples and excludes the initial sample from prefill logits.
     samples: usize = 0,
@@ -96,6 +107,8 @@ pub const State = struct {
     chunk_hook: ?Hook = null,
     /// Gather expert input statistics during prefill (zinc calib).
     calib: ?*Calib = null,
+    /// Gets every routed expert's inputs during prefill (GPTQ Hessians; bf16 experts only).
+    collect: ?Collect = null,
     /// Skip routed experts whose (normalized) weight is below this in decode (0: off).
     min_expert_w: f32 = 0,
     experts_skipped: u64 = 0,
@@ -303,6 +316,14 @@ pub const State = struct {
             if (g.matvecs(ms, x, ys)) return;
         }
         for (ms, ys) |m, y| self.matvec(m, x, y);
+    }
+
+    /// matmat of several matrices over the same X: one GPU round trip when all are resident.
+    pub fn matmats(self: *const State, ms: []const mat.Mat, n: usize, x: []const f32, ys: []const []f32) void {
+        if (self.gpu) |g| {
+            if (g.matmats(ms, n, x, ys)) return;
+        }
+        for (ms, ys) |m, y| self.matmat(m, n, x, y);
     }
 
     /// Y[t] = m X[t] for n tokens (X is [n][cols], Y is [n][rows]).

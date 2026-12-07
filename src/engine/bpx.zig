@@ -67,16 +67,16 @@ pub const Layout = struct {
         return @sizeOf(Header) + l.layers * l.layerBytes();
     }
     // within a layer: all gate_up planes, all gate_up scales, all down data, all down scales
-    fn guPlanesAt(l: Layout, li: usize, e: usize) usize {
+    pub fn guPlanesAt(l: Layout, li: usize, e: usize) usize {
         return l.layerOffset(li) + e * l.guPlanes();
     }
-    fn guScalesAt(l: Layout, li: usize, e: usize) usize {
+    pub fn guScalesAt(l: Layout, li: usize, e: usize) usize {
         return l.layerOffset(li) + l.experts * l.guPlanes() + e * 2 * l.guScales();
     }
-    fn dnDataAt(l: Layout, li: usize, e: usize) usize {
+    pub fn dnDataAt(l: Layout, li: usize, e: usize) usize {
         return l.layerOffset(li) + l.experts * (l.guPlanes() + 2 * l.guScales()) + e * l.dnData();
     }
-    fn dnScalesAt(l: Layout, li: usize, e: usize) usize {
+    pub fn dnScalesAt(l: Layout, li: usize, e: usize) usize {
         return l.layerOffset(li) + l.experts * (l.guPlanes() + 2 * l.guScales() + l.dnData()) + e * 2 * l.dnScales();
     }
 };
@@ -133,7 +133,7 @@ fn bad(msg: []const u8) error{BadExpertsFile} {
 }
 
 /// Put 8 rows' codes (one group of 128 each) into a BP3 tile (the oracle's layout).
-fn packBp3(codes: *const [8][G]u8, tile: []u8) void {
+pub fn packBp3(codes: *const [8][G]u8, tile: []u8) void {
     @memset(tile[0..bp3.tile_bytes], 0);
     for (0..8) |rr| {
         const half = rr >> 2;
@@ -152,7 +152,7 @@ fn packBp3(codes: *const [8][G]u8, tile: []u8) void {
 }
 
 /// Put 8 rows' codes into a Q4 tile (the oracle's layout).
-fn packQ4(codes: *const [8][G]u8, tile: []u8) void {
+pub fn packQ4(codes: *const [8][G]u8, tile: []u8) void {
     for (0..8) |rr| {
         for (0..16) |step| {
             for (0..4) |k| {
@@ -166,7 +166,7 @@ fn packQ4(codes: *const [8][G]u8, tile: []u8) void {
 
 /// Quantize one expert matrix (rows x cols of `m`, from row r0) into tiles and scales.
 /// `bits` 3 -> BP3, 4 -> Q4. Returns the error stats.
-fn quantExpert(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: usize, bits: u8, imp: ?[]const f32, data: []u8, scales: []u16) Stats {
+pub fn quantExpert(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: usize, bits: u8, imp: ?[]const f32, data: []u8, scales: []u16) Stats {
     const Job = struct {
         m: @import("mat.zig").Mat,
         r0: usize,
