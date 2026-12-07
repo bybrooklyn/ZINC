@@ -5,7 +5,7 @@ const std = @import("std");
 pub const Mode = enum { auto, manual };
 pub const Settings = struct { enabled: bool = true, mode: Mode = .auto };
 
-fn defaults() Settings {
+pub fn defaults() Settings {
     return .{};
 }
 

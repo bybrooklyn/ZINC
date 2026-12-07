@@ -20,6 +20,7 @@ const Image = @import("../engine/session.zig").Image;
 const shutdown = @import("../sys/shutdown.zig");
 const tools_mod = @import("../tools/tools.zig");
 const agent = @import("agent.zig");
+const tools_http = @import("tools_http.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 const static_ui = @import("static_ui.zig");
@@ -1181,6 +1182,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         if (r) |x| return .{ .status = x.status, .content_type = "application/json", .body = try alloc.dupe(u8, x.body) };
     }
     if (std.mem.startsWith(u8, req_line, "POST ") and std.mem.eql(u8, requestPath(req_line), "/tokenize")) return tokenize(alloc, cfg, req);
+    if (try tools_http.route(alloc, cfg, req)) |r| return r;
 
     if (getRoute(req_line, "/health")) {
         var pre_buf: [512]u8 = undefined;
@@ -3378,6 +3380,8 @@ test "streamed requests with a forced tool are constrained too" {
 test {
     _ = @import("agent.zig");
     _ = @import("agent_input.zig");
+    _ = @import("tools_http.zig");
+    _ = @import("agent_http_test.zig");
     _ = @import("grammar_http_test.zig");
     _ = @import("vision_http_test.zig");
 }

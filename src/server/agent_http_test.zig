@@ -1,0 +1,129 @@
+//! /v1/chat/completions with zn's tools over a socket: zinc events in the stream, manual
+//! approval through /zinc/tools/approve, the JSON reply, and /zinc/files.
+const std = @import("std");
+const testing = std.testing;
+const http = @import("http.zig");
+const engine = @import("../engine/model.zig");
+const fixture = @import("../tok/grammar_fixture.zig");
+const tools = @import("../tools/tools.zig");
+const agent_test = @import("agent_test.zig");
+const files_test = @import("../tools/files_test.zig");
+
+fn request(alloc: std.mem.Allocator, path: []const u8, extra: []const u8, body: []const u8) ![]u8 {
+    return std.fmt.allocPrint(alloc, "POST {s} HTTP/1.1\r\nHost: localhost\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{ path, extra, body.len, body });
+}
+
+/// Send `req` on a socket pair, read the reply; `on_data` sees it as it grows.
+fn exchange(cfg: http.ServerConfig, req: []const u8, ctx: anytype, comptime on_data: fn (@TypeOf(ctx), []const u8) void) ![]u8 {
+    var fds: [2]std.c.fd_t = undefined;
+    _ = std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds);
+    _ = std.c.write(fds[1], req.ptr, req.len);
+    const t = try std.Thread.spawn(.{}, http.testConnection, .{ testing.allocator, cfg, fds[0] });
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [1024]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fds[1], &buf, buf.len);
+        if (n <= 0) break;
+        try out.appendSlice(testing.allocator, buf[0..@intCast(n)]);
+        on_data(ctx, out.items);
+    }
+    _ = std.c.close(fds[1]);
+    t.join();
+    return out.toOwnedSlice(testing.allocator);
+}
+
+fn ignore(_: void, _: []const u8) void {}
+
+/// Approve the first waiting call as soon as its event shows.
+const Approver = struct {
+    cfg: http.ServerConfig,
+    done: bool = false,
+    fn f(self: *Approver, data: []const u8) void {
+        if (self.done) return;
+        const key = "\"type\":\"tool_approval\",\"id\":\"";
+        const at = std.mem.indexOf(u8, data, key) orelse return;
+        const id = std.mem.sliceTo(data[at + key.len ..], '"');
+        if (at + key.len + id.len >= data.len) return;
+        const body = std.fmt.allocPrint(testing.allocator, "{{\"conversation\":\"\",\"id\":\"{s}\",\"decision\":\"allow\"}}", .{id}) catch return;
+        defer testing.allocator.free(body);
+        const req = request(testing.allocator, "/zinc/tools/approve", "", body) catch return;
+        defer testing.allocator.free(req);
+        const r = http.handleRequest(testing.allocator, self.cfg, req) catch return;
+        defer testing.allocator.free(r.body);
+        self.done = std.mem.eql(u8, r.status, "200 OK");
+    }
+};
+
+fn manual() tools.settings.Settings {
+    return .{ .mode = .manual };
+}
+
+test "tools over HTTP: zinc events, approval, the JSON reply, files" {
+    const alloc = testing.allocator;
+    var tok = try fixture.tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(arena.allocator(), &tmp);
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = alloc }, .max_steps = 2, .env = .{ .store = &store } };
+    defer rt.reg.deinit();
+    try agent_test.registry(&rt.reg);
+    const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 40, .tools = &rt };
+
+    const stream_body = "{\"stream\":true," ++ agent_test.body[1..];
+    const req = try request(alloc, "/v1/chat/completions", "", stream_body);
+    defer alloc.free(req);
+    const sse = try exchange(cfg, req, {}, ignore);
+    defer alloc.free(sse);
+    try testing.expect(std.mem.indexOf(u8, sse, "event: zinc\ndata: {\"type\":\"tool_start\",\"id\":\"t") != null);
+    try testing.expect(std.mem.indexOf(u8, sse, "\"type\":\"tool_end\"") != null);
+    try testing.expect(std.mem.indexOf(u8, sse, "\"tool_calls\"") == null); // built-ins never go to the client
+    try testing.expect(std.mem.endsWith(u8, sse, "data: [DONE]\n\n"));
+
+    // manual mode: the turn waits until the approve endpoint allows the call
+    tools.settings.source = manual;
+    defer tools.settings.source = tools.settings.defaults;
+    var ap: Approver = .{ .cfg = cfg };
+    const sse2 = try exchange(cfg, req, &ap, Approver.f);
+    defer alloc.free(sse2);
+    try testing.expect(ap.done);
+    try testing.expect(std.mem.indexOf(u8, sse2, "\"type\":\"tool_end\",\"id\":\"t") != null);
+    try testing.expect(std.mem.indexOf(u8, sse2, "\"ok\":true") != null);
+    tools.settings.source = tools.settings.defaults;
+
+    // not streamed: one JSON reply with the steps; "zinc_tools": false turns them off
+    const req3 = try request(alloc, "/v1/chat/completions", "", agent_test.body);
+    defer alloc.free(req3);
+    const plain = try exchange(cfg, req3, {}, ignore);
+    defer alloc.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, "\"zinc_tools\":[{\"id\":\"t") != null);
+    const off = try request(alloc, "/v1/chat/completions", "", "{\"zinc_tools\":false," ++ agent_test.body[1..]);
+    defer alloc.free(off);
+    const own = try exchange(cfg, off, {}, ignore);
+    defer alloc.free(own);
+    try testing.expect(std.mem.indexOf(u8, own, "zinc_tools") == null and std.mem.startsWith(u8, own, "HTTP/1.1 200"));
+
+    // upload, then download
+    const up = try request(alloc, "/zinc/files", "X-Filename: notes%20one.md\r\n", "# hi");
+    defer alloc.free(up);
+    const r = try http.handleRequest(alloc, cfg, up);
+    defer alloc.free(r.body);
+    try testing.expectEqualStrings("200 OK", r.status);
+    const info = try std.json.parseFromSlice(tools.files.Info, alloc, r.body, .{});
+    defer info.deinit();
+    try testing.expectEqualStrings("notes one.md", info.value.name);
+    const get = try std.fmt.allocPrint(alloc, "GET /zinc/files/{s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{info.value.id});
+    defer alloc.free(get);
+    const g = try http.handleRequest(alloc, cfg, get);
+    defer alloc.free(g.body);
+    try testing.expectEqualStrings("# hi", g.body);
+}
