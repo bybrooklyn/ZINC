@@ -219,7 +219,7 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
                 defer B.destroyEvent(e0);
                 defer B.destroyEvent(e1);
                 t_gpu = 1e9;
-                for (0..4) |i| {
+                for (0..12) |i| {
                     try B.recordEvent(e0, gpu.?.stream);
                     try x.run(0, &as, p0, n, q, sel, od);
                     try B.recordEvent(e1, gpu.?.stream);
