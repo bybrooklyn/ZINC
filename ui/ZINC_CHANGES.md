@@ -19,6 +19,9 @@ New, in `apps/chat/src/lib/components/app/zinc/`:
 - `ZincThinkingLevel`: Off / Low / High / Extra high in the composer, in place of the model
   picker (which showed the checkpoint folder name, e.g. "raw"). Off is sent as
   `enable_thinking: false`; the others go as `reasoning_effort`.
+- `zinc-notify.ts`: a browser notification when a reply that took over 10 s finishes while
+  the tab is hidden. Opt-in: a switch in `ZincModelSettingsDialog` (it asks the browser for
+  permission when turned on), stored as the `zincNotify` setting.
 
 Changed:
 
@@ -29,6 +32,8 @@ Changed:
 - Settings: a new `zincMaxContext` key (`settings-keys`, `settings.constants`). The chat store
   sends it as `max_context`, and `chat.service.ts` puts it in the request (types in
   `api.d.ts` and `settings.d.ts`).
+- `chat/index.svelte.ts`: times each reply and calls `zinc-notify.ts` when it is done;
+  `settings-keys`: `NOTIFY` (`zincNotify`).
 - `app.constants.ts`: the app is called ZInC.
 - `heic-to-jpeg.ts`: no HEIC decoder from the CDN (the UI calls nothing but the server); HEIC
   attachments are refused.
