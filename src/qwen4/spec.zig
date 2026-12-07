@@ -3,6 +3,11 @@ pub const Drafter = struct {
     /// History includes the pending last sample. Return the number of tokens
     /// written to out. The returned count must be at most out.len.
     propose: *const fn (ctx: *anyopaque, history: []const u32, out: []u32) usize,
+    /// Optional, for drafters fed the main model's final HC streams (MTP). `begin`: a reply
+    /// starts; `streams` is the last consumed position's. `accept`: a round consumed
+    /// `tokens` (the old pending sample first), `streams` holds each one's [n][width].
+    begin: ?*const fn (ctx: *anyopaque, streams: []const f32) void = null,
+    accept: ?*const fn (ctx: *anyopaque, tokens: []const u32, streams: []const f32) void = null,
 };
 
 /// Each batch with drafts copies the recurrent state once. Rejection
@@ -97,7 +102,76 @@ pub const Lookup = struct {
     }
 };
 
+/// Greedy MTP drafts, chained: the head reads the main model's streams for the last
+/// consumed position and the pending sample, then its own streams for each further draft.
+/// The MTP cache starts empty at each reply and holds a teacher-forced entry per consumed
+/// position; chained entries are dropped after each proposal. Sampling verifies the drafts
+/// as point masses (sampler.verify), as for any drafter.
+pub const MtpDrafter = struct {
+    mtp: *Mtp,
+    hidden: []f32, // the main model's final streams at the last consumed position
+    ready: bool = false, // false until begin, and after a failed feed
+    fed: bool = false, // the cache already holds the entry for `hidden`
+
+    pub fn init(alloc: std.mem.Allocator, mtp: *Mtp) !MtpDrafter {
+        return .{ .mtp = mtp, .hidden = try alloc.alloc(f32, mtp.state.streams.len) };
+    }
+
+    pub fn deinit(self: *MtpDrafter, alloc: std.mem.Allocator) void {
+        alloc.free(self.hidden);
+    }
+
+    pub fn drafter(self: *MtpDrafter) Drafter {
+        return .{ .ctx = self, .propose = propose, .begin = begin, .accept = accept };
+    }
+
+    fn begin(ctx: *anyopaque, streams: []const f32) void {
+        const self: *MtpDrafter = @ptrCast(@alignCast(ctx));
+        self.mtp.reset();
+        @memcpy(self.hidden, streams);
+        self.ready = true;
+        self.fed = false;
+    }
+
+    fn propose(ctx: *anyopaque, history: []const u32, out: []u32) usize {
+        const self: *MtpDrafter = @ptrCast(@alignCast(ctx));
+        const m = self.mtp;
+        if (!self.ready or out.len == 0) return 0;
+        if (self.fed) {
+            m.truncate(m.state.pos - 1) catch unreachable; // a proposal without accept
+            self.fed = false;
+        }
+        const pos = m.state.pos;
+        out[0] = m.draftNext(self.hidden, history[history.len - 1], pos) catch return 0;
+        self.fed = true;
+        var n: usize = 1;
+        while (n < out.len) : (n += 1) {
+            out[n] = m.draftNext(m.hidden(), out[n - 1], pos + n) catch break;
+        }
+        m.truncate(pos + 1) catch unreachable; // keep only the teacher-forced entry
+        return n;
+    }
+
+    fn accept(ctx: *anyopaque, tokens: []const u32, streams: []const f32) void {
+        const self: *MtpDrafter = @ptrCast(@alignCast(ctx));
+        const m = self.mtp;
+        const w = self.hidden.len;
+        if (!self.ready or tokens.len == 0) return;
+        if (!self.fed) m.feed(self.hidden, tokens[0], m.state.pos) catch return self.stop();
+        for (tokens[1..], 0..) |token, j| {
+            m.feed(streams[j * w ..][0..w], token, m.state.pos) catch return self.stop();
+        }
+        @memcpy(self.hidden, streams[(tokens.len - 1) * w ..][0..w]);
+        self.fed = false;
+    }
+
+    fn stop(self: *MtpDrafter) void {
+        self.ready = false; // out of memory: no drafts until the next reply
+    }
+};
+
 const std = @import("std");
+const Mtp = @import("mtp.zig").Mtp;
 
 test "prompt lookup proposes what followed the last occurrence of the suffix" {
     var l: Lookup = .{ .min_ngram = 2 };
@@ -131,4 +205,85 @@ test "prompt lookup pauses after its drafts keep failing" {
     }
     // misses take the rate 1 -> 0.7 -> 0.49 -> 0.34 < 0.4: three drafts, then a pause
     try std.testing.expectEqual(@as(usize, 3), rounds_with_draft);
+}
+
+test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-forced head" {
+    const gpa = std.testing.allocator;
+    const qwen4 = @import("model.zig");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var ckpt = qwen4.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(qwen4.testdata.model);
+    var model = try qwen4.Model.init(gpa, &ckpt, qwen4.testdata.config);
+    defer model.deinit();
+    var mckpt = qwen4.Checkpoint.init(gpa);
+    defer mckpt.deinit();
+    try mckpt.addSafetensors(try @import("mtp.zig").tinyMtpFile(arena.allocator(), model.cfg));
+    var heads: [2]Mtp = undefined;
+    var drafters: [2]MtpDrafter = undefined;
+    for (&heads, &drafters) |*h, *d| {
+        h.* = try Mtp.init(gpa, &model, &mckpt);
+        d.* = try MtpDrafter.init(gpa, h);
+    }
+    defer for (&heads, &drafters) |*h, *d| {
+        d.deinit(gpa);
+        h.deinit();
+    };
+    const da = drafters[0].drafter(); // fed verify-batch rows, rounds restored on rejection
+    const db = drafters[1].drafter(); // a fresh head fed one step at a time
+    var st = try qwen4.State.init(gpa, &model);
+    defer st.deinit();
+    var ref = try qwen4.State.init(gpa, &model);
+    defer ref.deinit();
+    var snap = try @import("snapshot.zig").Snapshot.init(gpa, &st);
+    defer snap.deinit();
+    const V = model.cfg.vocab_size;
+    const W = st.streams.len;
+    const logits = try arena.allocator().alloc(f32, 5 * V);
+    const rows = try arena.allocator().alloc(f32, 5 * W);
+
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var history: std.ArrayList(u32) = .empty;
+    defer history.deinit(gpa);
+    try history.appendSlice(gpa, &prompt);
+    _ = try model.prefill(&st, &prompt, false, null);
+    _ = try model.prefill(&ref, &prompt, false, null);
+    da.begin.?(da.ctx, st.streams);
+    db.begin.?(db.ctx, ref.streams);
+    var last: u32 = 100;
+    var accepted_counts: [5]usize = @splat(0);
+    for (0..16) |r| {
+        const k = 1 + r % 4;
+        const a = (r * 3) % (k + 1);
+        accepted_counts[a] += 1;
+        var tokens: [5]u32 = undefined;
+        var other: [4]u32 = undefined;
+        try history.append(gpa, last);
+        try std.testing.expectEqual(k, da.propose(da.ctx, history.items, tokens[1..][0..k]));
+        try std.testing.expectEqual(k, db.propose(db.ctx, history.items, other[0..k]));
+        _ = history.pop();
+        try std.testing.expectEqualSlices(u32, other[0..k], tokens[1..][0..k]);
+        for (heads[0].state.logits, heads[1].state.logits) |x, y| try std.testing.expectApproxEqAbs(y, x, 1e-3);
+        try std.testing.expectEqual(heads[1].state.pos, heads[0].state.pos);
+
+        // verify all k drafts in one batch, as Session does, but accept only a of them
+        tokens[0] = last;
+        snap.save(&st);
+        try model.decodeBatchStreams(&st, tokens[0 .. k + 1], logits[0 .. (k + 1) * V], rows[0 .. (k + 1) * W]);
+        const consumed = a + 1;
+        if (consumed < k + 1) {
+            snap.restore(&st);
+            try model.decodeBatch(&st, tokens[0..consumed], null);
+        }
+        da.accept.?(da.ctx, tokens[0..consumed], rows[0 .. consumed * W]);
+        for (tokens[0..consumed]) |t| {
+            _ = try model.step(&ref, t, false);
+            db.accept.?(db.ctx, &.{t}, ref.streams);
+        }
+        try history.appendSlice(gpa, tokens[0..consumed]);
+        last = @intCast((tokens[a] + 1 + r) % V); // a replacement unlike the draft
+    }
+    for (accepted_counts) |n| try std.testing.expect(n > 0);
+    try std.testing.expectEqual(history.items.len - prompt.len, heads[0].state.pos);
 }

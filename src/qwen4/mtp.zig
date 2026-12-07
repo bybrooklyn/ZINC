@@ -116,6 +116,15 @@ pub const Mtp = struct {
     /// At zero-based position t, consume the final HC streams for token t and the
     /// embedding of token t+1. Return logits for token t+2. Calls append in order.
     pub fn draftLogits(self: *Mtp, state_hidden: []const f32, token: u32, pos: usize) ![]const f32 {
+        return (try self.append(state_hidden, token, pos, true)).?;
+    }
+
+    /// draftLogits without the vocabulary head: a teacher-forced cache entry.
+    pub fn feed(self: *Mtp, state_hidden: []const f32, token: u32, pos: usize) !void {
+        _ = try self.append(state_hidden, token, pos, false);
+    }
+
+    fn append(self: *Mtp, state_hidden: []const f32, token: u32, pos: usize, want_logits: bool) !?[]const f32 {
         const st = &self.state;
         const c = &self.decoder.cfg;
         if (pos != st.pos) return error.InvalidPosition;
@@ -125,7 +134,7 @@ pub const Mtp = struct {
         try self.index_keys.ensureUnusedCapacity(st.allocator, c.idx_head_dim);
         errdefer self.rewind(pos);
         self.fuse(state_hidden, token);
-        const logits = (try self.decoder.stepFromStreams(st, token, true, null)).?;
+        const logits = try self.decoder.stepFromStreams(st, token, want_logits, null);
         // Attention rotates the projected index queries in place. The key is untouched.
         self.index_keys.appendSliceAssumeCapacity(st.idx_qk[c.idx_heads * c.idx_head_dim ..]);
         return logits;
@@ -138,7 +147,8 @@ pub const Mtp = struct {
 
 const testing = std.testing;
 
-fn tinyMtpFile(a: std.mem.Allocator, c: qwen4.Config) ![]const u8 {
+/// A random BF16 MTP head shaped for `c`, as safetensors bytes (tests only).
+pub fn tinyMtpFile(a: std.mem.Allocator, c: qwen4.Config) ![]const u8 {
     const h = c.hidden_size;
     const width = h * c.hc_count;
     const q = c.num_heads * c.head_dim;
