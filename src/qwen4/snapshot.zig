@@ -103,3 +103,7 @@ pub const Snapshot = struct {
         }
     }
 };
+
+test {
+    _ = @import("kv_test.zig");
+}
