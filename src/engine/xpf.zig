@@ -78,6 +78,8 @@ pub const XPf = struct {
     cur: u64 = 0, // next piece to compute
     issued: u64 = 0, // next piece to copy
     reg: ?[]const u8 = null,
+    /// Not pinned because the experts were still moving into RAM (warm.zig): made again after.
+    unpinned_warm: bool = false,
     stager: ?*Stager = null,
     skip_copy: bool = false, // bench: compute only (the slots hold whatever they hold)
     min_tokens: usize = 0, // the caller's: chunks below run on the CPU
@@ -153,7 +155,9 @@ pub const XPf = struct {
             x.deinit();
             return null;
         }
-        if (o.pin) x.pin();
+        // no page-lock over pages warm.zig is about to replace (mremap)
+        x.unpinned_warm = o.pin and @import("warm.zig").busy();
+        if (o.pin and !x.unpinned_warm) x.pin();
         if (x.reg == null) {
             const i = io orelse {
                 x.deinit();
