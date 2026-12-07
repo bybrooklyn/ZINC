@@ -307,7 +307,10 @@ pub const Session = struct {
         var snapshot: ?Snapshot = null;
         defer if (snapshot) |*snap| snap.deinit();
 
-        try on_token(ctx, last);
+        on_token(ctx, last) catch |e| {
+            if (e == error.StopSequence) return 0; // the client's stop string: a normal end
+            return e;
+        };
         self.tokens_generated += 1;
         var produced: usize = 1;
         self.st.decode_profile = self.decode_profile;
@@ -364,7 +367,10 @@ pub const Session = struct {
             for (tokens[1 .. round.consumed + 1]) |token| {
                 if (self.isStop(token, stop_id)) return produced;
                 if (self.generation_usage) |usage| usage.record(generated_at);
-                try on_token(ctx, token);
+                on_token(ctx, token) catch |e| {
+                    if (e == error.StopSequence) return produced;
+                    return e;
+                };
                 produced += 1;
                 self.tokens_generated += 1;
                 self.spec_stats.tokens += 1;
@@ -862,6 +868,40 @@ test "the prompt-lookup drafter leaves greedy output unchanged" {
     try testing.expect(s.spec_stats.drafted > 0);
     // without an MTP drafter no prefill hands out its streams
     try testing.expectEqual(rows, prefill.Sink.rows_out);
+}
+
+test "a client stop string ends speculative generation normally, as it does plain generation" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const Stop = struct {
+        seen: usize = 0,
+        at: usize,
+        fn on(self: *@This(), _: u32) !void {
+            self.seen += 1;
+            if (self.seen == self.at) return error.StopSequence;
+        }
+    };
+    var prompt: [320]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 7) % 320);
+    // the 1st token goes out before any round, the 3rd from a verified round
+    for ([_]usize{ 1, 3 }) |at| {
+        var plain = try Session.init(gpa, &model, null);
+        defer plain.deinit();
+        var plain_stop: Stop = .{ .at = at };
+        const want = try plain.generateStream(gpa, &prompt, 12, null, .{}, &plain_stop, Stop.on);
+        try testing.expectEqual(at - 1, want);
+
+        var s = try Session.init(gpa, &model, null);
+        defer s.deinit();
+        s.lookup = try spec.Lookup.init(gpa, 4, .{ .min_match = 1 });
+        var stop: Stop = .{ .at = at };
+        try testing.expectEqual(want, try s.generateStream(gpa, &prompt, 12, null, .{}, &stop, Stop.on));
+        try testing.expectEqual(at, stop.seen);
+    }
 }
 
 /// The tiny model's random MTP head; the checkpoint reads the file bytes in `arena`.

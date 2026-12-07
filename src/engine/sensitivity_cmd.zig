@@ -36,6 +36,8 @@ const Candidate = struct {
     relative_rms: f64,
     bytes_saved: usize,
     metrics: ?kld.Summary = null,
+    /// Its output was not finite: measured, never chosen.
+    rejected: bool = false,
 };
 
 const Selection = struct {
@@ -154,7 +156,64 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try groups.append(arena, .{ .name = entry.key_ptr.*, .tensor = t });
     }
     std.mem.sort(probe.Group, groups.items, {}, probe.Group.byName);
-    return search(io, gpa, arena, &model, groups.items, all[0..options.tokens], config, options, output.?, out);
+    const fp = try signature(io, arena, path, &ckpt, config);
+    return search(io, gpa, arena, &model, groups.items, all[0..options.tokens], fp, options, output.?, out);
+}
+
+/// Identifies the checkpoint a progress file belongs to without reading every weight: the
+/// config, each weight file's name, size, inode and mtime, every tensor's name, dtype, shape
+/// and length, all bytes of rank-1 and small tensors, and samples of the rest.
+fn signature(io: std.Io, arena: std.mem.Allocator, model_dir: []const u8, ckpt: *const engine.Checkpoint, config: []const u8) !u64 {
+    var hash = std.hash.Wyhash.init(0);
+    hashBytes(&hash, config);
+    const dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var files: std.ArrayList([]const u8) = .empty;
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors") and !std.mem.endsWith(u8, entry.name, ".safetensors.index.json")) continue;
+        try files.append(arena, try arena.dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, files.items, {}, lessThan);
+    for (files.items) |name| {
+        const stat = try dir.statFile(io, name, .{});
+        hashBytes(&hash, name);
+        hash.update(std.mem.asBytes(&[2]u64{ stat.size, @intCast(stat.inode) }));
+        hash.update(std.mem.asBytes(&@as(i128, stat.mtime.nanoseconds)));
+    }
+
+    const names = try arena.alloc([]const u8, ckpt.map.count());
+    var keys = ckpt.map.keyIterator();
+    for (names) |*name| name.* = keys.next().?.*;
+    std.mem.sort([]const u8, names, {}, lessThan);
+    for (names) |name| {
+        const t = ckpt.map.get(name).?;
+        hashBytes(&hash, name);
+        hashBytes(&hash, @tagName(t.dtype));
+        hash.update(std.mem.asBytes(&t.shape.len));
+        hash.update(std.mem.sliceAsBytes(t.shape));
+        const bytes = t.data;
+        hash.update(std.mem.asBytes(&bytes.len));
+        if (t.shape.len < 2 or bytes.len <= 64 << 10) {
+            hash.update(bytes);
+            continue;
+        }
+        const sample = 64;
+        for (0..8) |i| {
+            const at = (bytes.len - sample) / 7 * i;
+            hash.update(bytes[at..][0..sample]);
+        }
+    }
+    return hash.final();
+}
+
+fn hashBytes(hash: *std.hash.Wyhash, bytes: []const u8) void {
+    hash.update(std.mem.asBytes(&bytes.len));
+    hash.update(bytes);
+}
+
+fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
 }
 
 fn help(out: *std.Io.Writer) !u8 {
@@ -170,7 +229,7 @@ fn search(
     model: *const engine.Model,
     groups: []const probe.Group,
     ids: []const u32,
-    config: []const u8,
+    fp: u64,
     options: Options,
     path: []const u8,
     out: *std.Io.Writer,
@@ -178,20 +237,7 @@ fn search(
     const names = try arena.alloc([]const u8, groups.len);
     const scores = try arena.alloc(probe.Screen, groups.len);
     @memset(scores, .{});
-    var hash = std.hash.Wyhash.init(0);
-    hash.update(config);
-    for (groups, names) |g, *name| {
-        name.* = g.name;
-        hash.update(g.name);
-        hash.update(std.mem.sliceAsBytes(g.tensor.shape));
-        const bytes = g.tensor.data;
-        const sample = @min(64, bytes.len);
-        for (0..8) |i| {
-            const at = (bytes.len - sample) / 7 * i;
-            hash.update(bytes[at..][0..sample]);
-        }
-    }
-    const fp = hash.final();
+    for (groups, names) |g, *name| name.* = g.name;
     const token_fp = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids));
     var progress: Progress = .{
         .model_signature = fp,
@@ -268,18 +314,25 @@ fn search(
         if (c.metrics != null) continue;
         const before: std.Io.Timestamp = .now(io, .awake);
         weights.selected[c.group] = c.precision;
-        c.metrics = try measure(gpa, model, &st, ref.written(), fp, options.batch);
+        const m = try measure(gpa, model, &st, ref.written(), fp, options.batch);
         weights.selected[c.group] = null;
+        c.metrics = finite(m);
+        c.rejected = !usable(m);
         try journal.write();
-        try out.print("  {d}/{d} {s} {s}: KL {d:.6}, perplexity ratio {d:.6}, {d:.1} s\n", .{
+        if (c.rejected) {
+            try out.print("  {d}/{d} {s} {s}: rejected, non-finite output, {d:.1} s\n", .{
+                i + 1, candidates.len, groups[c.group].name, @tagName(c.precision), seconds(io, before),
+            });
+        } else try out.print("  {d}/{d} {s} {s}: KL {d:.6}, perplexity ratio {d:.6}, {d:.1} s\n", .{
             i + 1,                                     candidates.len,      groups[c.group].name, @tagName(c.precision), c.metrics.?.kl_mean,
             c.metrics.?.ppl_got / c.metrics.?.ppl_ref, seconds(io, before),
         });
         try out.flush();
     }
 
-    const order = try arena.alloc(usize, candidates.len);
-    for (order, 0..) |*idx, i| idx.* = i;
+    var ranked: std.ArrayList(usize) = .empty;
+    for (candidates, 0..) |c, i| if (!c.rejected) try ranked.append(arena, i);
+    const order = ranked.items;
     std.mem.sort(usize, order, candidates, cheaperKl);
     var choices: std.ArrayList(usize) = .empty;
     var kl: f64 = 0;
@@ -306,8 +359,8 @@ fn search(
         .bytes_saved = saved_bytes,
         .predicted_kl = kl,
         .predicted_ppl_ratio = ratio,
-        .measured = measured,
-        .passed = measured.nonfinite == 0 and measured.kl_mean <= options.kl_budget and measured.ppl_got <= 1.05 * measured.ppl_ref,
+        .measured = finite(measured),
+        .passed = usable(measured) and measured.kl_mean <= options.kl_budget and measured.ppl_got <= 1.05 * measured.ppl_ref,
     };
     journal.progress.selection = selection;
     try journal.write();
@@ -371,9 +424,31 @@ fn measure(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State
     st.reset(model);
     var result = try kld.compareBatched(gpa, model, st, ref, fp, null, batch);
     defer result.deinit(gpa);
-    const summary = result.summary();
-    if (!std.math.isFinite(summary.ppl_got) or !std.math.isFinite(summary.kl_mean)) return error.NonFiniteComparison;
-    return summary;
+    return result.summary();
+}
+
+/// No non-finite logit and every figure finite.
+fn usable(m: kld.Summary) bool {
+    if (m.nonfinite != 0) return false;
+    const info = @typeInfo(kld.Summary).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| {
+        if (T == f64 and !std.math.isFinite(@field(m, name))) return false;
+    }
+    return true;
+}
+
+/// `m` with each NaN or infinity as the largest finite value of its sign (NaN as positive),
+/// since JSON has neither.
+fn finite(m: kld.Summary) kld.Summary {
+    var r = m;
+    const info = @typeInfo(kld.Summary).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| {
+        if (T == f64) {
+            const v = @field(r, name);
+            if (!std.math.isFinite(v)) @field(r, name) = if (v < 0) -std.math.floatMax(f64) else std.math.floatMax(f64);
+        }
+    }
+    return r;
 }
 
 fn seconds(io: std.Io, start: std.Io.Timestamp) f64 {
@@ -464,4 +539,122 @@ test "tiny sensitivity screens all precisions and resumes a saved stage" {
     out.writer.end = 0;
     try t.expectEqual(0, try run(io, t.allocator, a, &args, &out.writer));
     try t.expect(std.mem.startsWith(u8, out.written(), "Combined check passed"));
+}
+
+/// The tiny model, its config, tokenizer and text in `tmp`; the arguments of a short run.
+fn testArgs(io: std.Io, a: std.mem.Allocator, tmp: *std.testing.TmpDir) ![12][]const u8 {
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = engine.testdata.config });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = engine.testdata.model });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "tokenizer.json",
+        .data =
+        \\{"model":{"type":"BPE","vocab":{"a":231,"b":101,"c":88,"d":175,"e":303,"f":257,"g":283,"h":173},"merges":[]}}
+        ,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "text.txt", .data = "abcdefghabcdefgh" });
+    const dir = try std.fs.path.join(a, &.{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    return .{
+        "--model", dir,                                               "--text",         try std.fs.path.join(a, &.{ dir, "text.txt" }),
+        "--batch", "4",                                               "--screen-error", "2",
+        "--out",   try std.fs.path.join(a, &.{ dir, "result.json" }), "--tokens",       "5",
+    };
+}
+
+fn offsetIn(bytes: []const u8, t: @import("checkpoint.zig").Tensor) usize {
+    return @intFromPtr(t.data.ptr) - @intFromPtr(bytes.ptr);
+}
+
+test "a changed rank-1 tensor, unsampled row or weight file mtime invalidates saved progress" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = try testArgs(io, a, &tmp);
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    const bytes = try a.dupe(u8, engine.testdata.model);
+    var ckpt = engine.Checkpoint.init(t.allocator);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(bytes);
+    const norm = ckpt.get("model.language_model.hyper_connection_mixer.hc_norm.weight").?;
+    const embed = ckpt.get("model.language_model.embed_tokens.weight").?;
+    // byte 1000 of the embedding lies between 64-byte samples taken every 4379 bytes
+    for ([_]?usize{ offsetIn(bytes, norm) + 7, offsetIn(bytes, embed) + 1000, null }) |at| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = engine.testdata.model });
+        tmp.dir.deleteFile(io, "result.json") catch {};
+        try t.expectEqual(0, try run(io, t.allocator, a, &args, &out.writer));
+        if (at) |i| {
+            bytes[i] ^= 1;
+            try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = bytes });
+            bytes[i] ^= 1;
+        } else {
+            // the same bytes; only the file's mtime moves
+            const file = try tmp.dir.openFile(io, "model.safetensors", .{ .mode = .read_write });
+            defer file.close(io);
+            const stat = try file.stat(io);
+            try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = stat.mtime.nanoseconds + std.time.ns_per_s } } });
+        }
+        try t.expectError(error.SensitivityResumeMismatch, run(io, t.allocator, a, &args, &out.writer));
+    }
+}
+
+test "a candidate with non-finite output is recorded as rejected; the run and its resume go on" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = try testArgs(io, a, &tmp);
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    try t.expectEqual(0, try run(io, t.allocator, a, &args, &out.writer));
+    var progress = try std.json.parseFromSliceLeaky(Progress, a, try tmp.dir.readFileAlloc(io, "result.json", a, .limited(1 << 20)), .{});
+
+    // The output mixer zeroes hidden column 0 (its norm weight is -1, a factor 1 + w = 0), so
+    // the reference never sees column 0 of lm_head, set to about 1e5 in every row. Rounded to
+    // 4 bits, that value's group scale turns each small weight beside it into about +-6656: the
+    // logits spread by thousands and the perplexity overflows.
+    const bytes = try a.dupe(u8, engine.testdata.model);
+    var ckpt = engine.Checkpoint.init(t.allocator);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(bytes);
+    const name = "lm_head.weight";
+    const w = ckpt.get(name).?;
+    const norm = ckpt.get("model.language_model.hyper_connection_mixer.hc_norm.weight").?;
+    for (0..4) |s| std.mem.writeInt(u16, bytes[offsetIn(bytes, norm) + 2 * 48 * s ..][0..2], 0xBF80, .little);
+    for (0..320) |r| std.mem.writeInt(u16, bytes[offsetIn(bytes, w) + 2 * 48 * r ..][0..2], if (r % 2 == 0) 0x47C3 else 0x4743, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = bytes });
+    var model_ckpt = try engine.Checkpoint.openDir(io, t.allocator, args[1]);
+    progress.model_signature = try signature(io, a, args[1], &model_ckpt, engine.testdata.config);
+    model_ckpt.deinit();
+    var group: usize = 0;
+    while (!std.mem.eql(u8, progress.names[group], name)) group += 1;
+    var good = progress.shortlist.?[0];
+    good.metrics = null;
+    var candidates = [_]Candidate{
+        .{ .group = group, .precision = .q4, .relative_rms = 0.1, .bytes_saved = (probe.Group{ .name = name, .tensor = w }).bytesSaved(.q4) },
+        good,
+    };
+    progress.shortlist = &candidates;
+    progress.selection = null;
+    out.writer.end = 0;
+    try std.json.Stringify.value(progress, .{}, &out.writer);
+    try tmp.dir.writeFile(io, .{ .sub_path = "result.json", .data = out.written() });
+
+    out.writer.end = 0;
+    const code = try run(io, t.allocator, a, &args, &out.writer);
+    const saved = try std.json.parseFromSliceLeaky(Progress, a, try tmp.dir.readFileAlloc(io, "result.json", a, .limited(1 << 20)), .{});
+    try t.expect(saved.shortlist.?[0].rejected);
+    // stored finite: JSON has no infinity
+    try t.expectEqual(std.math.floatMax(f64), saved.shortlist.?[0].metrics.?.ppl_got);
+    try t.expect(!saved.shortlist.?[1].rejected);
+    try t.expect(saved.shortlist.?[1].metrics != null);
+    for (saved.selection.?.choices) |c| try t.expect(c != 0);
+    out.writer.end = 0;
+    try t.expectEqual(code, try run(io, t.allocator, a, &args, &out.writer));
 }

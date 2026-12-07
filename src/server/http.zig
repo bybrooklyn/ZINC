@@ -1288,7 +1288,9 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
     try ctx.dec.feed(ctx.filt.rest(), &ctx, LiveCtx.onEvent);
     try ctx.dec.flush(&ctx, LiveCtx.onEvent);
     try ctx.closeReasoning();
-    try ctx.emitTiming();
+    // a choices-less chunk only for clients that asked for one (llama.cpp's web UI sends
+    // timings_per_token for its tokens/s)
+    if (gp.include_usage or gp.timings_per_token) try ctx.emitTiming();
 
     const finish = if (ctx.tool_idx > 0) "tool_calls" else if (reply_truncated) "length" else "stop";
     const chunk_head = "data: {\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",";
@@ -1824,7 +1826,10 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
         "{\"stream\":true,\"max_tokens\":1,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]";
     try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"timings_per_token\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}", "200 OK", "\"predicted_n\":1");
     try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":true}}", "200 OK", "\"completion_tokens\":1,");
-    try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":false}}", "200 OK", "\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n");
+    try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":true}}", "200 OK", "\"timings\":{");
+    // a client that asked for neither gets no choices-less timing chunk
+    try expectSocketResponseWithout(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":false}}", "200 OK", "\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n", "\"choices\":[]");
+    try expectSocketResponseWithout(alloc, cfg, openai_stream ++ "}", "200 OK", "data: [DONE]\n\n", "\"timings\"");
 
     const h = try handleRequest(alloc, cfg, "GET /health HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
     defer alloc.free(h.body);
@@ -2250,6 +2255,10 @@ test "GET / serves the web UI" {
 }
 
 fn expectSocketResponse(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, status: []const u8, body_fragment: []const u8) !void {
+    return expectSocketResponseWithout(alloc, cfg, req, status, body_fragment, null);
+}
+
+fn expectSocketResponseWithout(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, status: []const u8, body_fragment: []const u8, absent: ?[]const u8) !void {
     var fds: [2]std.c.fd_t = undefined;
     try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
     defer _ = std.c.close(fds[1]);
@@ -2268,6 +2277,7 @@ fn expectSocketResponse(alloc: std.mem.Allocator, cfg: ServerConfig, req: []cons
     try std.testing.expectStringStartsWith(response.items, "HTTP/1.1 ");
     try std.testing.expectStringStartsWith(response.items["HTTP/1.1 ".len..], status);
     try std.testing.expect(std.mem.indexOf(u8, response.items, body_fragment) != null);
+    if (absent) |fragment| try std.testing.expect(std.mem.indexOf(u8, response.items, fragment) == null);
 }
 
 test "two clients taking turns each keep their own session, as /health shows" {
