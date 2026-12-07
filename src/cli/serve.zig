@@ -302,6 +302,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .grammar = grammar,
         .grammar_vocab = if (gv) |*v| v else null,
         .experts_mode = load.experts_mode,
+        .conv_store = conv_store: {
+            const st = try arena.create(@import("../server/conv_store.zig").Store);
+            st.* = .{ .io = io, .dir = try @import("../server/conv_store.zig").Store.defaultDir(arena, io, home) };
+            break :conv_store st;
+        },
+        .home = home,
+        .restart = restart,
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
     }, out);
     // stopped (sys/shutdown.zig): streams ended at their next token, the queue got 503s;
@@ -325,6 +332,52 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         shutdown.exit(0);
     }
     return 0;
+}
+
+/// POST /zinc/admin/restart: after the reply goes out, exec this binary again with the same
+/// arguments minus the flags the admin page owns (config.json supplies them).
+fn restart() void {
+    const t = std.Thread.spawn(.{}, reexec, .{}) catch return;
+    t.detach();
+}
+
+fn reexec() void {
+    var ts: std.c.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
+    _ = std.c.nanosleep(&ts, null);
+    var buf: [64 << 10]u8 = undefined;
+    const fd = std.c.open("/proc/self/cmdline", .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return;
+    const n = std.c.read(fd, &buf, buf.len - 1);
+    _ = std.c.close(fd);
+    if (n <= 0) return;
+    var mem: [64 << 10]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&mem);
+    const argv = restartArgv(fba.allocator(), buf[0..@intCast(n)]) catch return;
+    _ = std.c.execve("/proc/self/exe", argv.ptr, @ptrCast(std.c.environ));
+}
+
+/// NUL-separated argv without --host, --ctx, --experts and --mtp (and their values).
+pub fn restartArgv(a: std.mem.Allocator, cmdline: []const u8) ![:null]?[*:0]const u8 {
+    var out: std.ArrayList(?[*:0]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cmdline, "\x00"), 0);
+    while (it.next()) |arg| {
+        const owned = for ([_][]const u8{ "--host", "--ctx", "--experts", "--mtp" }) |f| (if (std.mem.eql(u8, arg, f)) break true) else false;
+        if (owned) {
+            _ = it.next();
+            continue;
+        }
+        try out.append(a, (try a.dupeSentinel(u8, arg, 0)).ptr);
+    }
+    return out.toOwnedSliceSentinel(a, null);
+}
+
+test "restart drops the flags the admin page owns" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const argv = try restartArgv(arena.allocator(), "zn\x00serve\x00--ctx\x0032768\x00--port\x009000\x00--host\x000.0.0.0\x00--mtp\x00x\x00");
+    try std.testing.expectEqual(@as(usize, 4), argv.len);
+    try std.testing.expectEqualStrings("--port", std.mem.span(argv[2].?));
+    try std.testing.expectEqualStrings("9000", std.mem.span(argv[3].?));
 }
 
 /// Config "vram_mib": the governor sees at most this much VRAM free (0: no cap).
