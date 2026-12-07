@@ -154,14 +154,14 @@ pub const Runner = struct {
 
 /// y = down(silu(gate) * up)(x), as moe.expertBp.
 pub fn expert(bp: bpx.Layer, e: u32, aq: []const i8, sum: []const i32, scale: []const f32, I: usize, gu: []f32, y: []f32) void {
-    bpx.gemvGateUp(&bp.gu[e], aq, sum, scale, gu);
+    bpx.xmat.gemv(&bp.gu[e], aq.ptr, sum.ptr, scale.ptr, gu.ptr);
     for (gu[0..I], gu[I..]) |*a, u| a.* = silu(a.*) * u;
     var aq2: [8192]i8 align(64) = undefined;
     var sum2: [8192 / bpx.ag]i32 = undefined;
     var s2: [8192 / bpx.ag]f32 = undefined;
     const n2 = I / bpx.ag;
     bpx.quantRot(bpx.dnSigns(bp), gu[0..I], aq2[0..I], sum2[0..n2], s2[0..n2]);
-    bpx.gemvDown(&bp.dn[e], aq2[0..I], sum2[0..n2], s2[0..n2], y);
+    bpx.xmat.gemv(&bp.dn[e], aq2[0..I].ptr, sum2[0..n2].ptr, s2[0..n2].ptr, y.ptr);
 }
 
 test "the runner's experts match bpx.experts bit for bit, whatever its threads" {
@@ -177,13 +177,13 @@ test "the runner's experts match bpx.experts bit for bit, whatever its threads" 
     var dp: [E][H / 8 * (I / 128) * q4.tile_bytes]u8 align(64) = undefined;
     var gs: [2 * I * (H / 128)]u16 align(64) = @splat(@bitCast(@as(f16, 0.01)));
     var ds: [H * (I / 128)]u16 align(64) = @splat(@bitCast(@as(f16, 0.01)));
-    var gus: [E]bp3.Bp3Matrix = undefined;
-    var dns: [E]q4.Q4Matrix = undefined;
+    var gus: [E]bpx.XMat = undefined;
+    var dns: [E]bpx.XMat = undefined;
     for (&gus, &dns, &gp, &dp) |*g, *d, *a, *b| {
         rnd.bytes(a);
         rnd.bytes(b);
-        g.* = .{ .rows = 2 * I, .cols = H, .n_groups = H / 128, .n_row_tiles = 2 * I / 8, .planes = a, .scales_f16 = &gs, .zeros_f16 = null };
-        d.* = .{ .rows = H, .cols = I, .n_groups = I / 128, .n_row_tiles = H / 8, .nibbles = b, .scales_f16 = &ds, .zeros_f16 = null };
+        g.* = .init(.bp3, 2 * I, H, a, &gs);
+        d.* = .init(.q4, H, I, b, &ds);
     }
     const l: bpx.Layer = .{ .gu = &gus, .dn = &dns };
     var x: [H]f32 = undefined;
