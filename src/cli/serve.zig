@@ -1,4 +1,5 @@
 const std = @import("std");
+const Vocab = @import("../tok/grammar_vocab.zig").Vocab;
 const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
 const http = @import("../server/http.zig");
@@ -35,7 +36,7 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
     return p;
 }
 
-/// `zn serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR]`
+/// `zn serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar]`
 /// The API key may come from ZINC_API_KEY instead (kept out of the process list).
 /// --sessions N: conversations kept at once (default 3), each with its own state, within
 /// half the RAM free after loading (at least one --ctx conversation; server/slots.zig).
@@ -55,6 +56,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var mtp_path: ?[]const u8 = null;
     var gpu_spec: gpu_opt.Spec = if (saved.cpu_only) .{ .mode = .off } else .{ .ordinal = saved.gpu_ordinal };
     var ascii_output = false;
+    var grammar = true;
     var read_timeout_s: u32 = 60;
     var queue_timeout_s: u32 = 600;
     var n_sessions: usize = 3;
@@ -64,6 +66,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         const a = args[i];
         if (std.mem.eql(u8, a, "--ascii-output")) {
             ascii_output = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--no-grammar")) {
+            grammar = false;
             continue;
         }
         if (std.mem.eql(u8, a, "--ascii-only")) {
@@ -181,6 +187,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var sessions = try slots.Slots.init(gpa, &model, settings, n_sessions, budget);
     defer sessions.deinit();
     try out.print("zn serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null) ", images on" else "" });
+    // the vocab trie for constrained output (response_format, tool calls): built once
+    var gv: ?Vocab = if (grammar) try Vocab.init(gpa, &tok, model.cfg.vocab_size) else null;
+    defer if (gv) |*v| v.deinit();
     try http.serve(gpa, .{
         .io = io,
         .ui_dir = ui_dir,
@@ -197,6 +206,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .tokenizer = &tok,
         .chat = .{ .ascii_only = ascii_only },
         .vision = if (vis) |*v| v else null,
+        .grammar = grammar,
+        .grammar_vocab = if (gv) |*v| v else null,
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
     }, out);
     return 0;

@@ -7,6 +7,7 @@ const placement = @import("placement.zig");
 const moe = @import("../engine/moe.zig");
 const stops = @import("stops.zig");
 const chat_resp = @import("../tok/chat_resp.zig");
+const grammar_req = @import("../tok/grammar_req.zig");
 const bpe = @import("../tok/bpe.zig");
 const engine = @import("../engine/model.zig");
 const Slots = @import("slots.zig").Slots;
@@ -51,7 +52,26 @@ pub const ServerConfig = struct {
     api_key: ?[]const u8 = null,
     /// The seed of a request that gives none (tests fix it).
     fresh_seed: *const fn (?std.Io) u64 = freshSeed,
+    /// Enforce response_format, tool schemas and tool_choice (off: --no-grammar).
+    grammar: bool = true,
+    /// The vocab trie for that (serve builds it); null: each constrained request builds one.
+    grammar_vocab: ?*const grammar_req.Vocab = null,
 };
+
+/// Set the request's constraint on `lm`, if it asks for one; `unconstrain` after.
+fn constrain(alloc: std.mem.Allocator, cfg: ServerConfig, lm: *engine.Session, tok: *const bpe.Tokenizer, api: chat.Api, root: ?std.json.ObjectMap, thinking: bool) !?*grammar_req.Active {
+    if (!cfg.grammar) return null;
+    const eos = lm.model.cfg.eos_token_id;
+    const tools = if (request_tools) |t| t.array.items else &.{};
+    const a = try grammar_req.start(alloc, tok, cfg.grammar_vocab, lm.model.cfg.vocab_size, api, root, tools, thinking, .{ tok.special_to_id.get("<|im_end|>") orelse eos, eos }) orelse return null;
+    lm.constraint = &a.c;
+    return a;
+}
+
+fn unconstrain(alloc: std.mem.Allocator, lm: *engine.Session, a: ?*grammar_req.Active) void {
+    lm.constraint = null;
+    if (a) |x| x.deinit(alloc);
+}
 
 /// Sampling is per request: every chat request reseeds the session's PRNG, from its `seed`
 /// (the same seed, prompt and settings give the same reply) or else from fresh entropy, so
@@ -899,6 +919,7 @@ const ChatFailure = struct {
             error.UnsupportedRole => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported message role"),
             error.EmptyPrompt => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "prompt contains no tokens"),
             error.ContextTooLong => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "prompt exceeds the context limit (raise it with --ctx)"),
+            error.InvalidResponseFormat => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported response_format, tool_choice or tool schema"),
             else => init(api, "500 Internal Server Error", "server_error", "api_error", "chat generation failed"),
         };
     }
@@ -1046,6 +1067,8 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             defer doneWith(cfg);
             defer lm.images = &.{};
             reseed(cfg, lm, gp.seed);
+            const active = try constrain(alloc, cfg, lm, tok, api, req_root, prompt.thinking);
+            defer unconstrain(alloc, lm, active);
             const stop_id = tok.special_to_id.get("<|im_end|>");
             if (api == .openai) lm.generation_usage = &measurements;
             defer lm.generation_usage = null;
@@ -1697,6 +1720,11 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
         reseed(cfg, lm, gp.seed);
+        const active = constrain(alloc, cfg, lm, tok, api_now, req_root, prompt.thinking) catch |err| {
+            reportChatFailure(fd, api_now, err, false);
+            return;
+        };
+        defer unconstrain(alloc, lm, active);
         // Both stream handlers write headers before any fallible generation work.
         (switch (api.?) {
             .openai => streamLiveOpenAi(fd, alloc, lm, tok, prompt, gp),
@@ -2811,4 +2839,24 @@ test "promptIds frees what it made when an allocation fails" {
         var fa: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = i });
         if (promptIds(fa.allocator(), &tok, .openai, body, .{})) |p| p.deinit(fa.allocator()) else |_| {}
     }
+test "streamed requests with a forced tool are constrained too" {
+    const alloc = std.testing.allocator;
+    var tok = try @import("../tok/grammar_fixture.zig").tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    const cfg: ServerConfig = .{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = 150 };
+    const body = ",\"stream\":true,\"chat_template_kwargs\":{\"enable_thinking\":false},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]," ++
+        "\"tools\":[{\"name\":\"read_file\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"enum\":[\"a\"]}},\"required\":[\"path\"]}}]}";
+    try expectSocketResponse(alloc, cfg, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n{\"tool_choice\":{\"type\":\"tool\",\"name\":\"read_file\"}" ++ body, "200 OK", "\"name\":\"read_file\",\"input\":{}}");
+    try expectSocketResponse(alloc, cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"tool_choice\":\"required\"" ++ body, "200 OK", "\"arguments\":\"{\\\"path\\\": \\\"a\\\"}\"");
+}
+
+test {
+    _ = @import("grammar_http_test.zig");
 }
