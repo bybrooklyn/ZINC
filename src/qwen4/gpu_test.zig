@@ -1349,6 +1349,149 @@ test "GPU indexer scores and top groups are the CPU's, bit for bit, ties include
     try testing.expect(!gpu.failed);
 }
 
+test "the GPU attention core at the real shapes: prep to the bit, output within rounding" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    const attn = @import("attn.zig");
+    const indexer = @import("indexer.zig");
+    const math = @import("math.zig");
+    const Rows = @import("../kv/pages.zig").Rows;
+    const Config = @import("config.zig").Config;
+    const m: attn_dev.Dims = .{ .nh = 16, .nkv = 2, .hd = 256, .rot = 64, .ih = 4, .D = 128, .gsz = 4, .kb = 512, .eps = 1e-6 };
+    const qd = m.nh * m.hd;
+    const kvd = m.nkv * m.hd;
+    const D = m.D;
+    const r2 = m.rot / 2;
+    var c: Config = undefined;
+    c.num_heads = m.nh;
+    c.num_kv_heads = m.nkv;
+    c.head_dim = m.hd;
+    c.idx_group = m.gsz;
+    var prng = std.Random.DefaultPrng.init(0x5ea1);
+    const r = prng.random();
+    // past the budget with an open group of 3, then one that closes a group
+    for ([_]usize{ 2103, 2104 }) |n_tok| {
+        const pos = n_tok - 1;
+        const ng0 = pos / m.gsz; // groups closed before this token
+        const a = try attn_dev.AttnDev.init(gpa, gpu, m, 1);
+        defer a.deinit();
+        try a.reserve(n_tok + 8 * m.gsz);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const ar = arena.allocator();
+        const norms = try ar.alloc(f32, 2 * m.hd + 2 * D);
+        for (norms) |*v| v.* = 1 + 0.2 * r.floatNorm(f32);
+        const proj = try ar.alloc(f32, 2 * qd + 2 * kvd + (m.ih + 1) * D);
+        for (proj) |*v| v.* = r.floatNorm(f32);
+        const keys = try ar.alloc(f32, (ng0 + 1) * D);
+        const iq0 = try ar.alloc(f32, m.ih * D);
+        indexerData(r, keys[0 .. ng0 * D], iq0, D);
+        const tail = try ar.alloc(f32, D);
+        for (tail) |*v| v.* = r.floatNorm(f32);
+        const kv = try ar.alloc(u16, 2 * n_tok * kvd); // K rows, then V rows
+        for (kv) |*v| v.* = safetensors.f32ToBf16(r.floatNorm(f32));
+        for (a.host_meta[4..]) |*v| v.* = @cos(r.float(f32) * 6); // stands in for cos and sin
+        a.setMeta(n_tok);
+        // the device layer: K, V, keys and open group as the host has them
+        const x: attn_dev.Layer = .{
+            .k = try hal.Backend.alloc(a.cap * kvd * 2),
+            .v = try hal.Backend.alloc(a.cap * kvd * 2),
+            .g = try gpu.allocF32(a.cap / m.gsz * D),
+            .tail = try gpu.allocF32(D),
+            .norms = try gpu.allocF32(norms.len),
+        };
+        a.layers[0] = x; // freed with a
+        try hal.Backend.upload(x.k, std.mem.sliceAsBytes(kv[0 .. pos * kvd]), gpu.stream);
+        try hal.Backend.upload(x.v, std.mem.sliceAsBytes(kv[n_tok * kvd ..][0 .. pos * kvd]), gpu.stream);
+        try gpu.put(x.g, keys[0 .. ng0 * D]);
+        try gpu.put(x.tail, tail);
+        try gpu.put(x.norms, norms);
+        try gpu.put(a.meta, a.host_meta);
+        const dp = try gpu.allocF32(proj.len);
+        defer gpu.freeDev(dp);
+        try gpu.put(dp, proj);
+        const dout = try gpu.allocF32(qd);
+        defer gpu.freeDev(dout);
+        try a.layer(0, dp, dout);
+
+        // attn.prep on the host
+        const cs = a.host_meta[4..][0..r2];
+        const sn = a.host_meta[4 + r2 ..][0..r2];
+        const q = try ar.alloc(f32, qd);
+        for (0..m.nh) |h| {
+            const qh = q[h * m.hd ..][0..m.hd];
+            @memcpy(qh, proj[h * 2 * m.hd ..][0..m.hd]);
+            math.rmsNorm(qh, norms[0..m.hd], m.eps);
+            math.rotate(qh[0..m.rot], cs, sn);
+        }
+        for (0..m.nkv) |h| {
+            const kh = proj[2 * qd + h * m.hd ..][0..m.hd];
+            math.rmsNorm(kh, norms[m.hd..][0..m.hd], m.eps);
+            math.rotate(kh[0..m.rot], cs, sn);
+            for (0..m.hd) |i| {
+                kv[pos * kvd + h * m.hd + i] = safetensors.f32ToBf16(kh[i]);
+                kv[(n_tok + pos) * kvd + h * m.hd + i] = safetensors.f32ToBf16(proj[2 * qd + kvd + h * m.hd + i]);
+            }
+        }
+        const iq = proj[2 * qd + 2 * kvd ..][0 .. m.ih * D];
+        for (0..m.ih) |h| {
+            math.rmsNorm(iq[h * D ..][0..D], norms[2 * m.hd ..][0..D], m.eps);
+            math.rotate(iq[h * D ..][0..m.rot], cs, sn);
+        }
+        for (tail, proj[2 * qd + 2 * kvd + m.ih * D ..][0..D]) |*t, v| t.* += v;
+        const ng = n_tok / m.gsz;
+        if (ng > ng0) {
+            for (tail) |*t| t.* *= 1.0 / @as(f32, @floatFromInt(m.gsz));
+            math.rmsNorm(tail, norms[2 * m.hd + D ..][0..D], m.eps);
+            math.rotate(tail[0..m.rot], a.host_meta[4 + 2 * r2 ..][0..r2], a.host_meta[4 + 3 * r2 ..][0..r2]);
+            @memcpy(keys[ng0 * D ..][0..D], tail);
+            @memset(tail, 0);
+        }
+        // the device's rows, index queries, keys and open group are the same bits
+        const got = try ar.alloc(f32, @max(kvd, ng * D));
+        for ([_]hal.DevPtr{ x.k, x.v }, [_]usize{ pos, n_tok + pos }) |d, row| {
+            try gpu.get(got[0 .. kvd / 2], d + pos * kvd * 2);
+            try testing.expectEqualSlices(u16, kv[row * kvd ..][0..kvd], std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(got[0 .. kvd / 2])));
+        }
+        try gpu.get(got[0 .. m.ih * D], dp + 4 * (2 * qd + 2 * kvd));
+        try testing.expectEqualSlices(u32, @ptrCast(iq), @ptrCast(got[0 .. m.ih * D]));
+        try gpu.get(got[0 .. ng * D], x.g);
+        try testing.expectEqualSlices(u32, @ptrCast(keys[0 .. ng * D]), @ptrCast(got[0 .. ng * D]));
+        try gpu.get(got[0..D], x.tail);
+        try testing.expectEqualSlices(u32, @ptrCast(tail), @ptrCast(got[0..D]));
+
+        // the selection and the gated attention
+        const scores = try ar.alloc(f32, ng);
+        indexer.scoreGroups(null, iq, indexer.Keys.flat(&keys.ptr, D, ng), m.ih, D, scores);
+        const sel = try ar.alloc(u32, m.kb);
+        math.selectTopK(scores, sel);
+        const gsel = try ar.alloc(f32, m.kb);
+        try gpu.get(gsel, a.sel);
+        try testing.expectEqualSlices(u32, sel, @ptrCast(gsel));
+        var kr: Rows = .init(kvd * 2);
+        defer kr.deinit(gpa);
+        var vr: Rows = .init(kvd * 2);
+        defer vr.deinit(gpa);
+        for (0..n_tok) |t| {
+            @memcpy(try kr.put(gpa, t), std.mem.sliceAsBytes(kv[t * kvd ..][0..kvd]));
+            @memcpy(try vr.put(gpa, t), std.mem.sliceAsBytes(kv[(n_tok + t) * kvd ..][0..kvd]));
+        }
+        const ts = ng * m.gsz;
+        const n_vis = m.kb * m.gsz + n_tok - ts;
+        const w = try ar.alloc(f32, m.nh * n_vis);
+        const want = try ar.alloc(f32, qd);
+        attn.attend(attn.Paged(u16), .of(&kr, &vr, m.nkv, m.hd), &c, null, sel, n_tok, ts, q, w, n_vis, want);
+        for (0..m.nh) |h| for (0..m.hd) |i| {
+            want[h * m.hd + i] *= math.sigmoid(proj[h * 2 * m.hd + m.hd + i]);
+        };
+        const out = try ar.alloc(f32, qd);
+        try gpu.get(out, dout);
+        for (want, out) |p, o| try testing.expectApproxEqAbs(p, o, 1e-4 * (1 + @abs(p)));
+    }
+    try testing.expect(!gpu.failed);
+}
+
 test "Q4Z_ATTN_BENCH=1: time a decode attention core at 4K and 32K tokens, GPU and CPU" {
     if (std.c.getenv("Q4Z_ATTN_BENCH") == null) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -1408,16 +1551,16 @@ test "Q4Z_ATTN_BENCH=1: time a decode attention core at 4K and 32K tokens, GPU a
         const iq = dp + 4 * (2 * m.nh * m.hd + 2 * kvd);
         const reps = 200;
         var one: [1]f32 = undefined;
-        var g_ms: f64 = 1e9;
-        for (0..3) |_| {
+        var g_ms: [3]f64 = @splat(1e9); // both, select, attend
+        for (0..3) |_| for (0..3) |part| {
             const t0 = Gpu.now();
             for (0..reps) |_| {
-                try a.select(dg, iq);
-                try a.attend(dkv, dkv, dp, out);
+                if (part != 2) try a.select(dg, iq);
+                if (part != 1) try a.attend(dkv, dkv, dp, out);
             }
             try gpu.get(&one, out);
-            g_ms = @min(g_ms, @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e6 / reps);
-        }
+            g_ms[part] = @min(g_ms[part], @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e6 / reps);
+        };
         const scores = try gpa.alloc(f32, ng);
         defer gpa.free(scores);
         const sel = try gpa.alloc(u32, m.kb);
@@ -1436,6 +1579,6 @@ test "Q4Z_ATTN_BENCH=1: time a decode attention core at 4K and 32K tokens, GPU a
             }
             c_ms = @min(c_ms, @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e6 / 20);
         }
-        std.debug.print("attention core, {d} tokens: GPU {d:.3} ms, CPU (8 threads) {d:.3} ms a layer\n", .{ n, g_ms, c_ms });
+        std.debug.print("attention core, {d} tokens: GPU {d:.3} ms (select {d:.3}, attend {d:.3}), CPU (8 threads) {d:.3} ms a layer\n", .{ n, g_ms[0], g_ms[1], g_ms[2], c_ms });
     }
 }
