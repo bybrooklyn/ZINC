@@ -1,0 +1,141 @@
+//! Fuzz targets for the server: raw bytes over a socket, the router, and what the
+//! formatters make of arbitrary model output.
+const std = @import("std");
+const fuzz = @import("../fuzz.zig");
+const http = @import("http.zig");
+const responses = @import("responses.zig");
+const bpe = @import("../tok/bpe.zig");
+const engine = @import("../engine/model.zig");
+
+const H = "Host: localhost\r\n";
+pub const req_seeds = [_][]const u8{
+    "GET /health HTTP/1.1\r\n" ++ H ++ "\r\n",
+    "GET /v1/models HTTP/1.1\r\n" ++ H ++ "Authorization: Bearer k\r\n\r\n",
+    "GET /props HTTP/1.1\r\n" ++ H ++ "x-api-key: k\r\nOrigin: http://localhost:8080\r\n\r\n",
+    "POST /tokenize HTTP/1.1\r\n" ++ H ++ "Content-Length: 17\r\n\r\n{\"content\":\"abc\"}",
+    "POST /v1/chat/completions HTTP/1.1\r\n" ++ H ++ "x-api-key: k\r\nContent-Length: 63\r\n\r\n{\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}",
+    "POST /v1/messages?beta=true HTTP/1.1\r\n" ++ H ++ "x-api-key: k\r\n\r\n{\"stream\":true,\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"enabled\"}}",
+    "POST /v1/responses HTTP/1.1\r\n" ++ H ++ "x-api-key: k\r\n\r\n{\"max_output_tokens\":2,\"input\":\"abc\",\"stop\":[\"b\"],\"tools\":[{\"type\":\"function\",\"name\":\"f\"}]}",
+    "GET /v1/model/placement HTTP/1.1\r\n" ++ H ++ "x-api-key: k\r\n\r\n",
+    "HEAD /index.html HTTP/1.1\r\n" ++ H ++ "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+};
+
+/// Send `in`, half-close, and collect the reply while connection() runs (a reader thread,
+/// so a long reply cannot block it).
+pub fn exchange(a: std.mem.Allocator, cfg: http.ServerConfig, in: []const u8) ![]u8 {
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.Socket;
+    defer _ = std.c.close(fds[1]);
+    const Reader = struct {
+        fn run(fd: std.c.fd_t, out: *std.ArrayList(u8)) void {
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = std.c.read(fd, &buf, buf.len);
+                if (n <= 0) return;
+                out.appendSlice(std.testing.allocator, buf[0..@intCast(n)]) catch return;
+            }
+        }
+    };
+    var reply: std.ArrayList(u8) = .empty;
+    errdefer reply.deinit(std.testing.allocator);
+    const t = try std.Thread.spawn(.{}, Reader.run, .{ fds[1], &reply });
+    var off: usize = 0;
+    while (off < in.len) { // the socket buffer holds any fuzz input whole
+        const n = std.c.write(fds[1], in[off..].ptr, in.len - off);
+        if (n <= 0) break;
+        off += @intCast(n);
+    }
+    _ = std.c.shutdown(fds[1], std.c.SHUT.WR);
+    http.connection(a, cfg, fds[0]); // closes fds[0]
+    t.join();
+    return reply.toOwnedSlice(std.testing.allocator);
+}
+
+fn socketOne(cfg: http.ServerConfig, a: std.mem.Allocator, in: []const u8) !void {
+    const reply = try exchange(a, cfg, in);
+    defer std.testing.allocator.free(reply);
+    if (reply.len > 0 and !std.mem.startsWith(u8, reply, "HTTP/1.1 ")) return error.Invariant;
+}
+
+test "fuzz: raw requests over a socket, no model" {
+    try http.ignoreSigpipe(null);
+    try fuzz.run("http_socket", &req_seeds, .{ .iters = 300 }, http.ServerConfig{ .api_key = "k", .read_timeout_ms = 2000 }, socketOne);
+}
+
+fn routerOne(cfg: http.ServerConfig, a: std.mem.Allocator, in: []const u8) !void {
+    const r = try http.handleRequest(a, cfg, in);
+    defer a.free(r.body);
+    if (std.mem.eql(u8, r.content_type, "application/json")) try fuzz.expectJson(a, r.body);
+}
+
+test "fuzz: the router, no model" {
+    try fuzz.run("http_router", &req_seeds, .{}, http.ServerConfig{ .api_key = "k" }, routerOne);
+}
+
+test "fuzz: chat over a socket through the tiny model" {
+    const gpa = std.testing.allocator;
+    try http.ignoreSigpipe(null);
+    var tok = try bpe.Tokenizer.loadHuggingFaceJson(gpa,
+        \\{"added_tokens":[{"id":4,"content":"<|im_end|>","special":true}],
+        \\ "model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"hi":3},"merges":[]}}
+    );
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.max_context = 256;
+    const cfg: http.ServerConfig = .{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = 2, .api_key = "k", .read_timeout_ms = 2000 };
+    try fuzz.run("http_model", req_seeds[4..7], .{ .iters = 40 }, cfg, socketOne);
+}
+
+fn formatOne(_: void, a: std.mem.Allocator, in: []const u8) !void {
+    for ([_]*const fn (std.mem.Allocator, []const u8) anyerror![]u8{ http.formatOpenAiResponse, http.formatAnthropicResponse }) |f| {
+        const s = try f(a, in);
+        defer a.free(s);
+        try fuzz.expectJson(a, s);
+    }
+    for ([_]*const fn (std.mem.Allocator, []const u8) anyerror![]u8{ http.formatOpenAiSse, http.formatAnthropicSse }) |f| {
+        const s = try f(a, in);
+        defer a.free(s);
+        try expectSse(a, s);
+    }
+    const r = try responses.format(a, in, true, null, &.{}, .{});
+    defer a.free(r);
+    try fuzz.expectJson(a, r);
+    if (http.parseToolCallAlloc(a, in)) |p| {
+        defer p.deinit(a);
+        try fuzz.expectJson(a, p.arguments);
+    } else |_| {}
+}
+
+/// Every `data:` line is JSON or [DONE].
+fn expectSse(a: std.mem.Allocator, s: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, s, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: ")) continue;
+        const d = line["data: ".len..];
+        if (!std.mem.eql(u8, d, "[DONE]")) try fuzz.expectJson(a, d);
+    }
+}
+
+test "an OpenAI SSE tool-call chunk is valid JSON (it closed the choice twice)" {
+    const a = std.testing.allocator;
+    const s = try http.formatOpenAiSse(a, "<tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>");
+    defer a.free(s);
+    try std.testing.expect(std.mem.indexOf(u8, s, "\"tool_calls\":[{") != null);
+    try expectSse(a, s);
+}
+
+test "fuzz: model output to OpenAI, Anthropic and Responses JSON and SSE" {
+    const seeds = [_][]const u8{
+        "<think>Check main.zig</think>Opening caf\xc3\xa9.<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call><|im_end|>",
+        "<think>Plan</think>x<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>",
+        "plain \xf0\x9f\x99\x82 text cut in a char \xe6\x97",
+        "<tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n<parameter=x>\n2\n</parameter>\n</function>\n</tool_call><tool_call><function=b></function></tool_call>",
+    };
+    try fuzz.run("format", &seeds, .{}, {}, formatOne);
+}

@@ -286,7 +286,8 @@ fn clone(a: std.mem.Allocator, v: Value) !Value {
 /// Valid JSON (and so valid UTF-8), else error.Invariant.
 pub fn expectJson(gpa: std.mem.Allocator, s: []const u8) !void {
     if (!std.unicode.utf8ValidateSlice(s)) return error.Invariant;
-    var p = std.json.parseFromSlice(Value, gpa, s, .{}) catch |e| {
+    // duplicate keys are legal JSON (a model may repeat a parameter)
+    var p = std.json.parseFromSlice(Value, gpa, s, .{ .duplicate_field_behavior = .use_last }) catch |e| {
         if (e == error.OutOfMemory) return e;
         std.debug.print("not JSON: {s}\n", .{s[0..@min(s.len, 400)]});
         return error.Invariant;

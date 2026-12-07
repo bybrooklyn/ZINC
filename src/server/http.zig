@@ -449,7 +449,7 @@ fn formatAnthropicResponseWithThinking(alloc: std.mem.Allocator, raw_model_outpu
     return out.toOwnedSlice(alloc);
 }
 
-fn ignoreSigpipe(previous: ?*std.c.Sigaction) !void {
+pub fn ignoreSigpipe(previous: ?*std.c.Sigaction) !void {
     const action: std.c.Sigaction = .{
         .handler = .{ .handler = std.c.SIG.IGN },
         .mask = std.posix.sigemptyset(),
@@ -500,7 +500,7 @@ fn formatOpenAiSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []con
                     try appendJsonEscaped(self.alloc, &self.out, tc.name);
                     try self.out.appendSlice(self.alloc, "\",\"arguments\":\"");
                     try appendJsonEscaped(self.alloc, &self.out, tc.arguments);
-                    try self.out.appendSlice(self.alloc, "\"}}]}},\"finish_reason\":null}]}\n\n");
+                    try self.out.appendSlice(self.alloc, "\"}}]},\"finish_reason\":null}]}\n\n");
                 },
                 .stop => {},
             }
@@ -1300,7 +1300,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
                     try appendJsonEscaped(self.alloc, &buf, tc.name);
                     try buf.appendSlice(self.alloc, "\",\"arguments\":\"");
                     try appendJsonEscaped(self.alloc, &buf, tc.arguments);
-                    try buf.appendSlice(self.alloc, "\"}}]}},\"finish_reason\":null}]");
+                    try buf.appendSlice(self.alloc, "\"}}]},\"finish_reason\":null}]");
                     try buf.appendSlice(self.alloc, self.chunk_end);
                     try writeAll(self.fd, buf.items);
                 },
@@ -1528,9 +1528,10 @@ fn connectionThread(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t
 }
 
 /// Read one request from `cfd`, answer it, close it.
-fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void {
+pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void {
     defer _ = std.c.close(cfd);
     const max_req_bytes: usize = 16 * 1024 * 1024;
+    const max_header_bytes: usize = 64 * 1024;
     var tmp: [8192]u8 = undefined;
 
     // 30s socket read/write timeout to block slowloris stalls
@@ -1558,8 +1559,11 @@ fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void
         if (n <= 0) break;
         req_buf.appendSlice(alloc, tmp[0..@intCast(n)]) catch break;
         if (hdr_end == null) {
-            if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |p| {
+            // only the new bytes (and 3 before them) can complete the blank line
+            const from = req_buf.items.len - @min(req_buf.items.len, @as(usize, @intCast(n)) + 3);
+            if (std.mem.indexOfPos(u8, req_buf.items, from, "\r\n\r\n")) |p| {
                 hdr_end = p + 4;
+                if (p > max_header_bytes) return sendHttp(cfd, "431 Request Header Fields Too Large", "application/json", "{\"error\":{\"message\":\"headers exceed 64 KiB\"}}");
                 // bodies are read by Content-Length only: a chunked one would be cut wrong
                 if (hasHeader(req_buf.items[0..p], "Transfer-Encoding")) {
                     sendHttp(cfd, "411 Length Required", "application/json", "{\"error\":{\"message\":\"Transfer-Encoding is not supported; send Content-Length\"}}");
@@ -1577,6 +1581,8 @@ fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void
                     sendHttp(cfd, "413 Payload Too Large", "application/json", "{\"error\":{\"message\":\"request exceeds 16 MiB limit\"}}");
                     return;
                 }
+            } else if (req_buf.items.len > max_header_bytes) {
+                return sendHttp(cfd, "431 Request Header Fields Too Large", "application/json", "{\"error\":{\"message\":\"headers exceed 64 KiB\"}}");
             }
         }
         if (hdr_end != null and req_buf.items.len >= expected_total) break;

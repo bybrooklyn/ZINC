@@ -5,4 +5,6 @@ test {
     _ = @import("tok/bpe_fuzz.zig");
     _ = @import("tok/chat_fuzz.zig");
     _ = @import("engine/model_fuzz.zig");
+    _ = @import("server/http_fuzz.zig");
+    _ = @import("server/http_limits_test.zig");
 }

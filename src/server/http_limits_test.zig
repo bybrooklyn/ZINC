@@ -1,0 +1,118 @@
+//! Request framing limits and static-UI paths against hostile input.
+const std = @import("std");
+const fuzz = @import("../fuzz.zig");
+const http = @import("http.zig");
+const static_ui = @import("static_ui.zig");
+const hf = @import("http_fuzz.zig");
+
+fn status(reply: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, reply, "HTTP/1.1 ")) return reply[0..@min(reply.len, 12)];
+    return reply["HTTP/1.1 ".len..][0..3];
+}
+
+fn expectStatus(cfg: http.ServerConfig, req: []const u8, want: []const u8) !void {
+    const reply = try hf.exchange(std.testing.allocator, cfg, req);
+    defer std.testing.allocator.free(reply);
+    try std.testing.expectEqualStrings(want, status(reply));
+}
+
+const get = "GET /health HTTP/1.1\r\nHost: localhost\r\n";
+
+test "Transfer-Encoding in any form is 411: bodies are framed by Content-Length only" {
+    try http.ignoreSigpipe(null);
+    for ([_][]const u8{
+        "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "transfer-encoding : identity\r\n\r\n",
+        "Transfer-Encoding: gzip, chunked\r\nContent-Length: 0\r\n\r\n",
+    }) |rest| {
+        const req = try std.mem.concat(std.testing.allocator, u8, &.{ get, rest });
+        defer std.testing.allocator.free(req);
+        try expectStatus(.{}, req, "411");
+    }
+}
+
+test "headers past 64 KiB are 431, ended or not; many small headers under it pass" {
+    const gpa = std.testing.allocator;
+    try http.ignoreSigpipe(null);
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(gpa);
+    try b.appendSlice(gpa, get);
+    for (0..4000) |_| try b.appendSlice(gpa, "X-A: b\r\n"); // 32 KiB in 4000 headers
+    try b.appendSlice(gpa, "\r\n");
+    try expectStatus(.{}, b.items, "200");
+    b.shrinkRetainingCapacity(b.items.len - 2);
+    for (0..5000) |_| try b.appendSlice(gpa, "X-A: b\r\n");
+    try expectStatus(.{}, b.items, "431"); // never ended
+    try b.appendSlice(gpa, "\r\n");
+    try expectStatus(.{}, b.items, "431");
+    // one long line, bare LFs (no CRLF blank line ever comes)
+    const long = try gpa.alloc(u8, 70 * 1024);
+    defer gpa.free(long);
+    @memset(long, '\n');
+    try expectStatus(.{}, long, "431");
+}
+
+test "a body that stops short of Content-Length gets 408 at the deadline" {
+    try http.ignoreSigpipe(null);
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    const req = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\n{\"messages\":";
+    try std.testing.expectEqual(@as(isize, req.len), std.c.write(fds[1], req, req.len));
+    const t0 = std.Io.Clock.awake.now(std.testing.io);
+    http.connection(std.testing.allocator, .{ .read_timeout_ms = 300 }, fds[0]); // closes fds[0]
+    const ms = t0.durationTo(std.Io.Clock.awake.now(std.testing.io)).toMilliseconds();
+    var buf: [64]u8 = undefined;
+    const n = std.c.read(fds[1], &buf, buf.len);
+    try std.testing.expect(n > 0);
+    try std.testing.expectEqualStrings("408", status(buf[0..@intCast(n)]));
+    try std.testing.expect(ms >= 250 and ms < 5000);
+}
+
+fn pathOne(_: void, _: std.mem.Allocator, in: []const u8) !void {
+    var buf: [4096]u8 = undefined;
+    const rel = static_ui.path(in, &buf) catch return;
+    if (rel.len == 0 or rel[0] == '/' or std.mem.indexOfScalar(u8, rel, 0) != null or
+        std.mem.indexOfScalar(u8, rel, '\\') != null) return error.Invariant;
+    var parts = std.mem.splitScalar(u8, rel, '/');
+    while (parts.next()) |p| {
+        if (p.len == 0 and parts.index == null) break;
+        if (p.len == 0 or p[0] == '.') return error.Invariant;
+    }
+}
+
+test "fuzz: static UI request targets never name a parent, a dotfile or an absolute path" {
+    const seeds = [_][]const u8{ "/", "/app.js?v=1", "/_app/immutable/x.js", "/%2e%2e/x", "/a/%2E./b", "/chat/saved/", "/%61pp.js", "/a%2fb", "/..%5c" };
+    try fuzz.run("static_path", &seeds, .{ .iters = 2000 }, {}, pathOne);
+}
+
+const UiCtx = struct { cfg: http.ServerConfig };
+
+fn uiOne(c: UiCtx, a: std.mem.Allocator, in: []const u8) !void {
+    const req = try std.mem.concat(a, u8, &.{ "GET ", in, " HTTP/1.1\r\nHost: localhost\r\n\r\n" });
+    defer a.free(req);
+    const reply = try hf.exchange(a, c.cfg, req);
+    defer std.testing.allocator.free(reply);
+    if (std.mem.indexOf(u8, reply, "SECRET-") != null) return error.Invariant;
+}
+
+test "fuzz: --ui DIR never serves a file outside it (symlinks, encodings, NULs)" {
+    const io = std.testing.io;
+    try http.ignoreSigpipe(null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "ui", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "SECRET-outside" });
+    var root = try tmp.dir.openDir(io, "ui", .{});
+    defer root.close(io);
+    try root.createDir(io, "_app", .default_dir);
+    try root.writeFile(io, .{ .sub_path = "index.html", .data = "<head></head>index" });
+    try root.writeFile(io, .{ .sub_path = "_app/a.js", .data = "js" });
+    try root.writeFile(io, .{ .sub_path = ".env", .data = "SECRET-dotfile" });
+    _ = std.c.symlinkat("../secret.txt", root.handle, "link.txt");
+    _ = std.c.symlinkat("..", root.handle, "up");
+    _ = std.c.symlinkat("/etc", root.handle, "etc");
+    const seeds = [_][]const u8{ "/", "/_app/a.js", "/link.txt", "/up/secret.txt", "/etc/passwd", "/.env", "/%2e%2e/secret.txt", "/_app/%2e%2e/%2e%2e/secret.txt", "/%2fetc/passwd", "/a.js%00.html", "//secret.txt" };
+    try fuzz.run("ui_dir", &seeds, .{ .iters = 300 }, UiCtx{ .cfg = .{ .io = io, .ui_dir = root } }, uiOne);
+}
