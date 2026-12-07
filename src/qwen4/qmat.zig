@@ -9,7 +9,7 @@ pub const max_cols = 8192;
 pub const Format = struct {
     bits: u8, // 2, 3 or 4
     levels: u8, // 2^bits, or 3 for ternary in 2 bits
-    group: u16 = 64, // weights per scale, a multiple of 64
+    group: u16 = 64, // weights per scale: 64, 128 or 256
 
     pub fn valid(f: Format) bool {
         const lv_ok = switch (f.bits) {
@@ -18,7 +18,8 @@ pub const Format = struct {
             4 => f.levels == 16,
             else => false,
         };
-        return lv_ok and f.group >= block and f.group % block == 0 and f.group <= 256;
+        // a power of two: paddedCols aligns with it, and max_cols stays whole groups
+        return lv_ok and (f.group == 64 or f.group == 128 or f.group == 256);
     }
     pub fn blockBytes(f: Format) usize {
         return @as(usize, f.bits) * block / 8;

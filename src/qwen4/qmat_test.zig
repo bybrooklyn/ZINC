@@ -124,3 +124,8 @@ test "importance-weighted fitting lowers the output error when inputs differ in 
     }
     try std.testing.expect(err_imp < 0.9 * err_plain);
 }
+
+test "group sizes are 64, 128 or 256 (paddedCols rounds to a power of two)" {
+    for ([_]u16{ 64, 128, 256 }) |g| try std.testing.expect((qmat.Format{ .bits = 4, .levels = 16, .group = g }).valid());
+    for ([_]u16{ 0, 32, 192, 320 }) |g| try std.testing.expect(!(qmat.Format{ .bits = 4, .levels = 16, .group = g }).valid());
+}
