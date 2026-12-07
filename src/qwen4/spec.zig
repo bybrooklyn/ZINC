@@ -198,9 +198,7 @@ pub const MtpDrafter = struct {
         self.seen.ensureUnusedCapacity(self.alloc, tokens.len) catch return self.stop();
         // the first token pairs with `hidden`, unless the cache starts here
         if (self.seen.items.len > self.base and !self.fed) m.feed(self.hidden, tokens[0], m.state.pos) catch return self.stop();
-        for (tokens[1..], 0..) |token, j| {
-            m.feed(streams[j * w ..][0..w], token, m.state.pos) catch return self.stop();
-        }
+        m.feedBatch(streams[0 .. (tokens.len - 1) * w], tokens[1..]) catch return self.stop();
         @memcpy(self.hidden, streams[(tokens.len - 1) * w ..][0..w]);
         self.seen.appendSliceAssumeCapacity(tokens);
         self.fed = false;

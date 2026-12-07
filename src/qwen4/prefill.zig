@@ -120,20 +120,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
             st.embed(m.embed, tok, p0 + t, st.x[0..H]);
             for (0..c.hc_count) |s| @memcpy(row(ch.streams, t, H4)[s * H ..][0..H], st.x[0..H]);
         }
-        for (m.layers, st.layers, 0..) |*layer, *ls, li| {
-            if (layer.ple) |*p| plePart(c, st, p, &ls.ple.?, &ch, chunk);
-            pre(c, st, &layer.attn_hc, &ch, n, true);
-            switch (layer.kind) {
-                .linear_attention => gdnPart(c, st, li, &layer.gdn.?, &ls.gdn.?, &ch, n),
-                .indexed_attention => try attnPart(c, st, &layer.attn.?, &ls.attn.?, li, &ch, n, p0),
-            }
-            inject(H, c.hc_count, &ch, n);
-            pre(c, st, &layer.mlp_hc, &ch, n, true);
-            const tm = now();
-            moe.batch(c, st, &layer.moe, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
-            st.prof.moe += now() - tm;
-            inject(H, c.hc_count, &ch, n);
-        }
+        try layers(m, st, &ch, chunk, p0);
         if (streams) |out| @memcpy(out[done * H4 ..][0 .. n * H4], ch.streams[0 .. n * H4]);
         if (sink) |s| s.put(chunk, ch.streams[0 .. n * H4]);
         st.streams = row(ch.streams, n - 1, H4);
@@ -149,6 +136,28 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
         st.pos = p0 + n;
         done += n;
         if (st.chunk_hook) |h| try h.f(h.ctx);
+    }
+}
+
+/// Every layer over a chunk whose input streams are in ch.streams, from position p0
+/// (the MTP head runs its one layer this way too).
+pub fn layers(m: *const Model, st: *State, ch: *Chunk, chunk: []const u32, p0: usize) !void {
+    const c = &m.cfg;
+    const H = c.hidden_size;
+    const n = chunk.len;
+    for (m.layers, st.layers, 0..) |*layer, *ls, li| {
+        if (layer.ple) |*p| plePart(c, st, p, &ls.ple.?, ch, chunk);
+        pre(c, st, &layer.attn_hc, ch, n, true);
+        switch (layer.kind) {
+            .linear_attention => gdnPart(c, st, li, &layer.gdn.?, &ls.gdn.?, ch, n),
+            .indexed_attention => try attnPart(c, st, &layer.attn.?, &ls.attn.?, li, ch, n, p0),
+        }
+        inject(H, c.hc_count, ch, n);
+        pre(c, st, &layer.mlp_hc, ch, n, true);
+        const tm = now();
+        moe.batch(c, st, &layer.moe, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
+        st.prof.moe += now() - tm;
+        inject(H, c.hc_count, ch, n);
     }
 }
 

@@ -5,6 +5,7 @@ const qwen4 = @import("model.zig");
 const Mat = @import("mat.zig").Mat;
 const math = @import("math.zig");
 const sampler = @import("../tok/sampler.zig");
+const prefill = @import("prefill.zig");
 
 pub const Mtp = struct {
     decoder: qwen4.Model,
@@ -95,7 +96,8 @@ pub const Mtp = struct {
         return self.state.streams;
     }
 
-    fn fuse(self: *Mtp, state_hidden: []const f32, token: u32) void {
+    /// The decoder's input streams for (state_hidden, token), into `streams`.
+    fn fuse(self: *Mtp, state_hidden: []const f32, token: u32, streams: []f32) void {
         const c = &self.decoder.cfg;
         const st = &self.state;
         const h = c.hidden_size;
@@ -107,7 +109,7 @@ pub const Mtp = struct {
         // GemmaRMSNorm covers the full HC width before the per-stream projection.
         math.rmsNorm(st.hc_normed, self.hidden_norm, c.rms_norm_eps);
         for (0..c.hc_count) |i| {
-            const out = st.streams[i * h ..][0..h];
+            const out = streams[i * h ..][0..h];
             st.matvec(self.fc_hidden, st.hc_normed[i * h ..][0..h], out);
             math.axpy(1, st.y, out);
         }
@@ -124,6 +126,33 @@ pub const Mtp = struct {
         _ = try self.append(state_hidden, token, pos, false);
     }
 
+    /// feed for n entries at once, from the current position: `hiddens` holds the main
+    /// model's streams for each ([n][width]). One batched pass, as a prefill chunk.
+    pub fn feedBatch(self: *Mtp, hiddens: []const f32, tokens: []const u32) !void {
+        const st = &self.state;
+        const c = &self.decoder.cfg;
+        const n = tokens.len;
+        const w = st.streams.len;
+        if (n <= 1) {
+            if (n == 1) try self.feed(hiddens, tokens[0], st.pos);
+            return;
+        }
+        if (hiddens.len != n * w) return error.InvalidHiddenSize;
+        for (tokens) |t| if (t >= c.vocab_size) return error.TokenOutOfRange;
+        const d = c.idx_head_dim;
+        try self.index_keys.ensureUnusedCapacity(st.allocator, n * d);
+        const p0 = st.pos;
+        errdefer self.rewind(p0);
+        var arena = std.heap.ArenaAllocator.init(st.allocator);
+        defer arena.deinit();
+        var ch = try prefill.Chunk.init(arena.allocator(), &self.decoder, n);
+        for (tokens, 0..) |t, i| self.fuse(hiddens[i * w ..][0..w], t, prefill.row(ch.streams, i, w));
+        try prefill.layers(&self.decoder, st, &ch, tokens, p0);
+        const id = (c.idx_heads + 1) * d;
+        for (0..n) |i| self.index_keys.appendSliceAssumeCapacity(prefill.row(ch.iq, i, id)[c.idx_heads * d ..]);
+        st.pos = p0 + n;
+    }
+
     fn append(self: *Mtp, state_hidden: []const f32, token: u32, pos: usize, want_logits: bool) !?[]const f32 {
         const st = &self.state;
         const c = &self.decoder.cfg;
@@ -133,7 +162,7 @@ pub const Mtp = struct {
 
         try self.index_keys.ensureUnusedCapacity(st.allocator, c.idx_head_dim);
         errdefer self.rewind(pos);
-        self.fuse(state_hidden, token);
+        self.fuse(state_hidden, token, st.streams);
         const logits = try self.decoder.stepFromStreams(st, token, want_logits, null);
         // Attention rotates the projected index queries in place. The key is untouched.
         self.index_keys.appendSliceAssumeCapacity(st.idx_qk[c.idx_heads * c.idx_head_dim ..]);
@@ -290,7 +319,7 @@ test "tiny MTP loads BF16, matches scalar fusion, and replays after truncation" 
         const next = inputs[pos + 1];
         _ = try model.step(&main_state, inputs[pos], false);
         try referenceFusion(a, &model, &ckpt, main_state.streams, next, ref_state.streams);
-        mtp.fuse(main_state.streams, next);
+        mtp.fuse(main_state.streams, next, mtp.state.streams);
         for (mtp.hidden(), ref_state.streams) |got, want| try testing.expectApproxEqAbs(want, got, 1e-6);
 
         const expected = (try mtp.decoder.stepFromStreams(&ref_state, next, true, null)).?;
