@@ -3,3 +3,4 @@ export { default as ZincModelSettingsDialog } from './ZincModelSettingsDialog.sv
 export { default as ZincStatsPanel } from './ZincStatsPanel.svelte';
 export { default as ZincThinkingLevel } from './ZincThinkingLevel.svelte';
 export { default as ZincToolbar } from './ZincToolbar.svelte';
+export { default as ZincSetupWizard } from './ZincSetupWizard.svelte';

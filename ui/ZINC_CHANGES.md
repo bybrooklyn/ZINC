@@ -13,6 +13,9 @@ New, in `apps/chat/src/lib/components/app/zinc/`:
   expert-cache hits.
 - `ZincModelSettingsDialog`: instructions (the system message), context window, temperature,
   top P, top K, max reply tokens. Stored in local storage by the settings store.
+- `ZincSetupWizard`: first-run setup over the chat while `GET /zinc/setup/status` says the
+  server is in setup mode (`zn setup --web`): model download, experts file, MTP head, GPU and
+  context choice with progress, then "Start chatting" restarts the server as `zn serve`.
 - `ZincThinkingLevel`: Off / Low / High / Extra high in the composer, in place of the model
   picker (which showed the checkpoint folder name, e.g. "raw"). Off is sent as
   `enable_thinking: false`; the others go as `reasoning_effort`.
