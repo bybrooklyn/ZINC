@@ -131,6 +131,20 @@ pub const Config = struct {
         }
 
         const rope = try obj(o.get("rope_parameters") orelse return Error.InvalidConfig);
+        // plain RoPE only: a scaled variant (yarn, linear, ...) or attention biases would be
+        // computed wrong without a word, so refuse them
+        if (try str(rope, "rope_type")) |rt| {
+            if (!std.mem.eql(u8, rt, "default")) {
+                diag.set("rope_type '{s}' is not supported (plain RoPE only)", .{rt});
+                return Error.UnsupportedConfig;
+            }
+        }
+        if (o.get("attention_bias")) |b| {
+            if (b == .bool and b.bool) {
+                diag.set("attention_bias = true is not supported", .{});
+                return Error.UnsupportedConfig;
+            }
+        }
         const partial: f64 = if (rope.get("partial_rotary_factor") != null) try float(rope, "partial_rotary_factor") else 1.0;
         const head_dim = try int(o, "head_dim");
 
