@@ -77,6 +77,13 @@ pub const AttnDev = struct {
     off: bool = false, // building failed (out of VRAM): the CPU core until the next push
     st: ?*const State = null,
     pos: usize = 0, // the position the mirror takes next
+    // a speculative round's tokens: a meta and a staged row set each (made on use)
+    rcap: usize = 0,
+    metas: Ptr = 0,
+    stages: Ptr = 0,
+    host_metas: []f32 = &.{},
+    host_stages: []u32 = &.{},
+    rring: hal.HostRing = .{},
 
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, m: Dims, n_layers: usize) !*AttnDev {
         if (!m.ok()) return error.UnsupportedShape;
@@ -128,6 +135,7 @@ pub const AttnDev = struct {
         a.gpa.free(a.layers);
         for ([_]Ptr{ a.meta, a.sel, a.q, a.part, a.stage }) |p| if (p != 0) B.free(p);
         a.gpa.free(a.host_meta);
+        a.freeRound();
         if (a.ring.host_ptr != null) B.freeHostRing(&a.ring) else a.gpa.free(a.host_stage);
     }
 
@@ -155,9 +163,14 @@ pub const AttnDev = struct {
     /// Whether this step can run on the mirror; rebuilds it first when it may be stale.
     /// Call before the step's first launch (building syncs the stream).
     pub fn ready(a: *AttnDev, st: *const State) bool {
+        return a.readyFor(st, 1);
+    }
+
+    /// ready for n tokens from st.pos (a speculative round).
+    pub fn readyFor(a: *AttnDev, st: *const State, n: usize) bool {
         if (st.kv_f32 or st.kv_codec != .bf16 or a.off) return false;
-        if (!a.stale and a.st == st and a.pos == st.pos and st.pos < a.cap) return true;
-        a.build(st) catch |e| {
+        if (!a.stale and a.st == st and a.pos == st.pos and st.pos + n <= a.cap) return true;
+        a.build(st, n) catch |e| {
             a.dropMirror();
             if (e == error.KvMismatch) return false;
             std.debug.print("gpu attention: {s} at {d} tokens, on the CPU until the next push\n", .{ @errorName(e), st.pos });
@@ -168,17 +181,17 @@ pub const AttnDev = struct {
     }
 
     /// Mirror the host's KV, index keys and open group (st.pos tokens).
-    fn build(a: *AttnDev, st: *const State) !void {
+    fn build(a: *AttnDev, st: *const State, more: usize) !void {
         const m = a.m;
         const n = st.pos;
         for (st.layers, a.layers) |*ls, l| if (l != null) {
             const as = &ls.attn.?;
             if (as.k.len != n or as.v.len != n or as.groups.len != n / m.gsz or as.tail_n != n % m.gsz) return error.KvMismatch;
         };
-        if (n + 1 > a.cap) {
+        if (n + more > a.cap) {
             a.dropMirror();
             const room = @max(min_room, n / 4);
-            const cap = std.mem.alignForward(usize, n + 1 + room, 8 * m.gsz);
+            const cap = std.mem.alignForward(usize, n + more + room, 8 * m.gsz);
             try a.reserve(cap);
             for (a.layers) |*l| if (l.*) |*x| {
                 x.k = try B.alloc(cap * m.kvd() * 2);
@@ -226,7 +239,7 @@ pub const AttnDev = struct {
             }
             try B.upload(x.tail, std.mem.sliceAsBytes(as.tail), s);
         };
-        try B.syncStream(s); // the host pages may change once this returns
+        if (from < st.pos) try B.syncStream(s); // the host pages may change once this returns
         a.pos = st.pos;
     }
 
@@ -337,5 +350,88 @@ pub const AttnDev = struct {
             @memcpy(as.tail, @as([]const f32, @ptrCast(w[kvd + m.D ..][0..m.D])));
         };
         a.pos = pos + 1;
+    }
+
+    fn metaWords(a: *const AttnDev) usize {
+        return 4 + 2 * a.m.rot;
+    }
+
+    fn freeRound(a: *AttnDev) void {
+        for ([_]Ptr{ a.metas, a.stages }) |p| if (p != 0) B.free(p);
+        a.gpa.free(a.host_metas);
+        if (a.rring.host_ptr != null) B.freeHostRing(&a.rring) else a.gpa.free(a.host_stages);
+        a.metas = 0;
+        a.stages = 0;
+        a.host_metas = &.{};
+        a.host_stages = &.{};
+        a.rring = .{};
+        a.rcap = 0;
+    }
+
+    /// A round of n tokens from st.pos: their positions and rope tables go up (one copy).
+    pub fn beginRound(a: *AttnDev, st: *State, n: usize) !void {
+        const mw = a.metaWords();
+        const sw = a.layers.len * a.m.stageWords();
+        if (n > a.rcap) {
+            try a.gpu.segEnd(); // allocating syncs: not inside a capture
+            a.freeRound();
+            a.metas = try a.gpu.allocF32(n * mw);
+            a.stages = try a.gpu.allocF32(n * sw);
+            a.host_metas = try a.gpa.alloc(f32, n * mw);
+            if (B.allocHostRing(n * sw * 4)) |r| {
+                a.rring = r;
+                a.host_stages = @as([*]u32, @ptrCast(@alignCast(r.host_ptr.?)))[0 .. n * sw];
+            } else |_| a.host_stages = try a.gpa.alloc(u32, n * sw);
+            a.rcap = n;
+        }
+        const r2 = a.m.rot / 2;
+        const one = a.host_meta;
+        defer a.host_meta = one;
+        for (0..n) |t| {
+            const pos = st.pos + t;
+            a.host_meta = a.host_metas[t * mw ..][0..mw];
+            a.setMeta(pos + 1);
+            st.ropeAt(st.pos3(pos), a.host_meta[4..][0..r2], a.host_meta[4 + r2 ..][0..r2]);
+            st.ropeAt(st.pos3(pos - pos % a.m.gsz), a.host_meta[4 + 2 * r2 ..][0..r2], a.host_meta[4 + 3 * r2 ..][0..r2]);
+        }
+        try a.gpu.put(a.metas, a.host_metas[0 .. n * mw]);
+    }
+
+    /// Layer li's core for the round's token t.
+    pub fn layerAt(a: *AttnDev, li: usize, t: usize, proj: Ptr, out: Ptr) !void {
+        const meta = a.meta;
+        const stage = a.stage;
+        defer {
+            a.meta = meta;
+            a.stage = stage;
+        }
+        a.meta = a.metas + t * a.metaWords() * 4;
+        a.stage = a.stages + t * a.layers.len * a.m.stageWords() * 4;
+        try a.layer(li, proj, out);
+    }
+
+    /// Queue the round's n staged row sets down (land with the next download).
+    pub fn sendRound(a: *AttnDev, n: usize) !void {
+        try a.gpu.segEnd();
+        const sw = a.layers.len * a.m.stageWords();
+        try B.download(std.mem.sliceAsBytes(a.host_stages[0 .. n * sw]), a.stages, a.gpu.stream);
+    }
+
+    /// After that download: the round's n tokens from pos into the host state.
+    pub fn landRound(a: *AttnDev, st: *State, pos: usize, n: usize) !void {
+        const one = a.host_stage;
+        defer a.host_stage = one;
+        const sw = a.layers.len * a.m.stageWords();
+        for (0..n) |t| {
+            a.host_stage = a.host_stages[t * sw ..][0..sw];
+            try a.land(st, pos + t);
+        }
+    }
+
+    /// Layer li's open-group sum after the round's token t (from the staged rows).
+    pub fn tailAfter(a: *const AttnDev, li: usize, t: usize) []const f32 {
+        const m = a.m;
+        const w = a.host_stages[t * a.layers.len * m.stageWords() + li * m.stageWords() ..][0..m.stageWords()];
+        return @ptrCast(w[m.kvd() + m.D ..][0..m.D]);
     }
 };

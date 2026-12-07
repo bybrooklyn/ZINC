@@ -100,7 +100,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
     // the trunk resident on the GPU when there is one (calibration, per-token logits and
     // a streams buffer use the host path)
     if (st.trunk) |d| {
-        if (logits == null and streams == null and st.calib == null and std.c.getenv("Q4Z_NO_DEVPREFILL") == null) return @import("prefill_dev.zig").run(m, st, d, tokens, per, sink, null);
+        if (logits == null and streams == null and st.calib == null and std.c.getenv("Q4Z_NO_DEVPREFILL") == null) return @import("prefill_dev.zig").run(m, st, d, tokens, per, sink);
     }
     const c = &m.cfg;
     const H = c.hidden_size;

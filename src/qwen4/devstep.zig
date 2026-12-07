@@ -390,7 +390,7 @@ pub const Dev = struct {
     }
 
     /// The attention mirror for this step, or null for the CPU core (made on first use).
-    fn attnFor(d: *Dev, model: *const Model, st: *const State) ?*attn_dev.AttnDev {
+    pub fn attnFor(d: *Dev, model: *const Model, st: *const State, n: usize) ?*attn_dev.AttnDev {
         if (d.ad == null and !d.ad_failed) {
             d.ad = attn_dev.AttnDev.forModel(d.gpa, d.gpu, &model.cfg, model.layers) catch |e| blk: {
                 std.debug.print("gpu attention: {s}, on the CPU instead\n", .{@errorName(e)});
@@ -399,7 +399,7 @@ pub const Dev = struct {
             };
         }
         const a = d.ad orelse return null;
-        return if (a.ready(st)) a else null;
+        return if (a.readyFor(st, n)) a else null;
     }
 
     pub fn off(p: Ptr, floats: usize) Ptr {
@@ -617,7 +617,7 @@ pub const Dev = struct {
         if (d.xc) |x| x.beginToken();
         st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
         const pos = st.pos;
-        const ga = if (gpu_attn) d.attnFor(model, st) else null;
+        const ga = if (gpu_attn) d.attnFor(model, st, 1) else null;
         errdefer if (ga) |a| {
             a.stale = true;
         };

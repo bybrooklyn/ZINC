@@ -275,3 +275,44 @@ test "speculative turns replay the device step's graphs rather than record them 
     if (rig.gpu.graphs_on) try testing.expect(growth[2] <= 2);
     try testing.expect(!rig.gpu.failed);
 }
+
+test "launches and round trips: a round against a device step" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = true;
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var plain = try rig.session(gpa, dev);
+    defer plain.deinit();
+    const cont = try plain.generate(gpa, &prompt, 40, null, .{});
+    defer gpa.free(cont);
+    const g = rig.gpu;
+    var l0 = g.launches;
+    var t0 = g.trips;
+    gpa.free(try plain.generate(gpa, &prompt, 40, null, .{}));
+    const sl = (g.launches - l0) / 40;
+    const strips = (g.trips - t0) / 40;
+    var mtp: session_zig.TinyMtp = undefined;
+    try mtp.init(gpa, &rig.model);
+    defer mtp.deinit(gpa);
+    var o: session_zig.OracleMtp = .{ .inner = mtp.drafter.drafter(), .continuation = cont, .prompt_len = prompt.len, .vocab = @intCast(rig.model.cfg.vocab_size) };
+    for (0..2) |_| { // the second turn replays what the first recorded
+        var s = try rig.session(gpa, dev);
+        defer s.deinit();
+        s.speculative = .{ .drafter = o.drafter(), .max_draft = 2 };
+        o.round = 0;
+        l0 = g.launches;
+        t0 = g.trips;
+        const r0 = g.replays;
+        const rr = g.rerecords;
+        const got = try s.generate(gpa, &prompt, 40, null, .{});
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u32, cont, got);
+        const r = s.spec_stats.rounds;
+        std.debug.print("tiny, a round of up to 3 tokens: {d} launches, {d} trips ({d} replays, {d} re-records over {d} rounds); a device step: {d} launches, {d} trips\n", .{ (g.launches - l0) / r, (g.trips - t0) / r, g.replays - r0, g.rerecords - rr, r, sl, strips });
+    }
+}
