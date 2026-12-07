@@ -26,12 +26,31 @@ pub const Options = struct {
     pause: u32 = 16,
 };
 
+pub const RoundTiming = struct {
+    rounds: u64 = 0,
+    total_ns: u64 = 0,
+    propose_ns: u64 = 0,
+    sample_ns: u64 = 0,
+};
+
 pub const Stats = struct {
     rounds: u64 = 0,
     drafted: u64 = 0,
     accepted: u64 = 0,
     /// Emitted tokens from verifier rounds, excluding the initial sample and stops.
     tokens: u64 = 0,
+    /// Classify by the number of valid draft tokens passed to verification.
+    draft: RoundTiming = .{},
+    no_draft: RoundTiming = .{},
+    save_ns: u64 = 0,
+    verify_ns: u64 = 0,
+    restore_ns: u64 = 0,
+    replay_ns: u64 = 0,
+    plain_ns: u64 = 0,
+    device_verify_ns: u64 = 0,
+    device_cutback_ns: u64 = 0,
+    save_bytes: u64 = 0,
+    restore_bytes: u64 = 0,
     /// Spent in the drafter (proposing and taking each round's streams): time, GPU trips.
     head_ns: u64 = 0,
     head_trips: u64 = 0,

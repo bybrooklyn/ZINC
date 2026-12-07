@@ -71,6 +71,8 @@ test "speculative rounds on the device trunk give plain device decoding's tokens
                             var s = try rig.session(gpa, dev);
                             defer s.deinit();
                             s.st.prefill_chunk = 5;
+                            var profile: model_zig.DecodeProfile = .{};
+                            s.decode_profile = &profile;
                             s.speculative = .{ .drafter = if (oracle) o.drafter() else mtp.drafter.drafter(), .max_draft = depth };
                             const got = try s.generate(gpa, prompt, max_tokens, stop, .{});
                             defer gpa.free(got);
@@ -80,7 +82,15 @@ test "speculative rounds on the device trunk give plain device decoding's tokens
                             try testing.expectEqual(plain.truncated, s.truncated);
                             try testing.expectEqual(s.history.items.len - 1, mtp.head.state.pos);
                             const stats = s.spec_stats;
-                            if (oracle and max_tokens == 20 and stop == null) try testing.expect(stats.accepted > 0 and stats.accepted < stats.drafted);
+                            try testing.expectEqual(stats.rounds, stats.draft.rounds + stats.no_draft.rounds);
+                            try testing.expectEqual(stats.rounds, profile.device_calls);
+                            try testing.expectEqual(0, profile.host_calls);
+                            try testing.expectEqual(0, stats.save_bytes);
+                            if (oracle and max_tokens == 20 and stop == null) {
+                                try testing.expect(stats.accepted > 0 and stats.accepted < stats.drafted);
+                                try testing.expect(profile.device_save_bytes > 0);
+                                try testing.expect(profile.device_restore_bytes > 0);
+                            }
                         }
                     }
                 }
