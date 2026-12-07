@@ -1,7 +1,7 @@
 #include "../quant/quant_q4.h"
 #include "../quant/quant_bp3.h"
 
-void qwen4_gemv_q4_oracle(const Qwen4Q4Matrix *mat,
+void zinc_gemv_q4_oracle(const ZincQ4Matrix *mat,
                           const int8_t *aq,
                           const int32_t *sum_a,
                           float act_scale,
@@ -11,7 +11,7 @@ void qwen4_gemv_q4_oracle(const Qwen4Q4Matrix *mat,
         size_t rt = r / 8, rr = r % 8;
         float acc = 0.0f;
         for (size_t g = 0; g < ng; g++) {
-            const uint8_t *tile = mat->nibbles + (rt * ng + g) * QWEN4_Q4_TILE_BYTES;
+            const uint8_t *tile = mat->nibbles + (rt * ng + g) * ZINC_Q4_TILE_BYTES;
             const int8_t  *ag   = aq + g * 128;
             int32_t dot = 0;
             for (size_t step = 0; step < 16; step++) {

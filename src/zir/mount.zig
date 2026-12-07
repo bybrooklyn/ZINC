@@ -4,9 +4,9 @@ const std = @import("std");
 const mf = @import("manifest.zig");
 const zv = @import("verify.zig");
 const stamp = @import("stamp.zig");
-const diag = @import("../qwen4/diag.zig");
-const ple = @import("../qwen4/ple.zig");
-const ckpt_zig = @import("../qwen4/checkpoint.zig");
+const diag = @import("../engine/diag.zig");
+const ple = @import("../engine/ple.zig");
+const ckpt_zig = @import("../engine/checkpoint.zig");
 const Checkpoint = ckpt_zig.Checkpoint;
 
 /// Whether `dir` holds a package (a manifest.json).
@@ -26,7 +26,7 @@ pub fn present(ck: *const Checkpoint, comp: []const u8) bool {
     return false;
 }
 
-/// Open the package in `dir`. Its stamp must match (`q4z zir verify` writes it).
+/// Open the package in `dir`. Its stamp must match (`zinc zir verify` writes it).
 pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
     var pkg = try zv.open(io, gpa, dir);
     defer pkg.deinit();

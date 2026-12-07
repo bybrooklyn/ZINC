@@ -28,8 +28,8 @@ pub const SpinBarrier = struct {
     }
 };
 
-extern "c" fn qwen4_pin_thread_cpu(cpu_id: c_int) void;
-extern "c" fn qwen4_now_sec() f64;
+extern "c" fn zinc_pin_thread_cpu(cpu_id: c_int) void;
+extern "c" fn zinc_now_sec() f64;
 
 /// Benchmark 8-core barrier latency over 40,000 barriers (= 1,000 tokens x 40 layers).
 pub fn runBench(w: *std.Io.Writer, n_threads: u32) !void {
@@ -42,7 +42,7 @@ pub fn runBench(w: *std.Io.Writer, n_threads: u32) !void {
         cpu: c_int,
         iters: usize,
         fn entry(self: *@This()) void {
-            qwen4_pin_thread_cpu(self.cpu);
+            zinc_pin_thread_cpu(self.cpu);
             var ls: u32 = 0;
             for (0..500) |_| self.bar.wait(&ls);
             for (0..self.iters) |_| self.bar.wait(&ls);
@@ -56,12 +56,12 @@ pub fn runBench(w: *std.Io.Writer, n_threads: u32) !void {
         threads[t] = try std.Thread.spawn(.{}, Ctx.entry, .{&ctxs[t]});
     }
 
-    qwen4_pin_thread_cpu(0);
+    zinc_pin_thread_cpu(0);
     var ls: u32 = 0;
     for (0..500) |_| bar.wait(&ls);
-    const t0 = qwen4_now_sec();
+    const t0 = zinc_now_sec();
     for (0..iters) |_| bar.wait(&ls);
-    const dt = qwen4_now_sec() - t0;
+    const dt = zinc_now_sec() - t0;
 
     for (1..nt) |t| threads[t].join();
 

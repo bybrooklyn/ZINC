@@ -1,13 +1,13 @@
 const std = @import("std");
-const qwen4 = @import("../qwen4/model.zig");
+const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
 const gpu_opt = @import("gpu_opt.zig");
 const bpe = @import("../tok/bpe.zig");
-const gl = qwen4.gptq_layer;
+const gl = engine.gptq_layer;
 
 pub const usage =
-    \\usage: q4z quant --gptq [--bitplane | --gate-up F --down F] --model DIR --out FILE --text FILE... [options]
-    \\       q4z quant --probe LAYER --model DIR --text FILE... [--samples N] [--down-bits 4,6,8] [options]
+    \\usage: zinc quant --gptq [--bitplane | --gate-up F --down F] --model DIR --out FILE --text FILE... [options]
+    \\       zinc quant --probe LAYER --model DIR --text FILE... [--samples N] [--down-bits 4,6,8] [options]
     \\  options: [--tokens N] [--threads N] [--gpu auto|off|N] [--damp X] [--prior X] [--min-tokens N]
     \\  GPTQ with per-expert Hessians from a teacher-forced layer-major walk over the text
     \\  (each layer's inputs come from the original weights). Never calibrate on the KL text.
@@ -25,8 +25,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var path: ?[]const u8 = null;
     var probe: ?usize = null;
     var bitplane = false;
-    var gu: ?qwen4.qmat.Format = null;
-    var dn: ?qwen4.qmat.Format = null;
+    var gu: ?engine.qmat.Format = null;
+    var dn: ?engine.qmat.Format = null;
     var texts: std.ArrayList([]const u8) = .empty;
     var tokens: usize = 4096;
     var samples: usize = 16;
@@ -83,7 +83,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (path != null and !bitplane and (gu == null or dn == null)) return bad(out);
     if (down_bits.items.len == 0) try down_bits.append(arena, 4);
 
-    var ckpt: qwen4.Checkpoint = undefined;
+    var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, dir.?, &ckpt, out) catch return fail(out);
     defer ckpt.deinit();
     defer model.deinit();
@@ -94,7 +94,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var ids: std.ArrayList(u32) = .empty;
     for (texts.items) |t| {
         const text = std.Io.Dir.cwd().readFileAlloc(io, t, arena, .limited(64 << 20)) catch {
-            try out.print("q4z quant: cannot read '{s}'\n", .{t});
+            try out.print("zinc quant: cannot read '{s}'\n", .{t});
             return fail(out);
         };
         try ids.appendSlice(arena, try tok.encode(arena, text));
@@ -102,9 +102,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     }
     const n = @min(tokens, ids.items.len);
 
-    var st = try qwen4.State.init(gpa, &model);
+    var st = try engine.State.init(gpa, &model);
     defer st.deinit();
-    const pool = try qwen4.Pool.create(gpa, io, threads);
+    const pool = try engine.Pool.create(gpa, io, threads);
     defer pool.destroy();
     st.pool = pool;
     st.prefetch = true;
@@ -114,19 +114,19 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     st.gpu = gpu;
     const t0 = std.Io.Timestamp.now(io, .awake);
     if (probe) |li| {
-        try out.print("q4z quant: probe layer {d} over {d} tokens\n", .{ li, n });
+        try out.print("zinc quant: probe layer {d} over {d} tokens\n", .{ li, n });
         try out.flush();
-        try qwen4.gptq_probe.run(gpa, pool, &model, &st, ids.items[0..n], li, o, samples, down_bits.items, out);
+        try engine.gptq_probe.run(gpa, pool, &model, &st, ids.items[0..n], li, o, samples, down_bits.items, out);
         try out.print("{d:.0}s\n", .{secs(io, t0)});
         try out.flush();
         return 0;
     }
     const c = &model.cfg;
-    const target: gl.Target = if (bitplane) .{ .bpx = qwen4.bpx.Layout.forModel(&model) } else .{ .xfile = qwen4.xfile.Layout.forModel(&model, gu.?, dn.?) };
+    const target: gl.Target = if (bitplane) .{ .bpx = engine.bpx.Layout.forModel(&model) } else .{ .xfile = engine.xfile.Layout.forModel(&model, gu.?, dn.?) };
     const bytes = switch (target) {
         .bpx => |l| blk: {
             if (!l.ok()) {
-                try out.writeAll("q4z quant: --bitplane needs hidden and expert sizes that are multiples of 128\n");
+                try out.writeAll("zinc quant: --bitplane needs hidden and expert sizes that are multiples of 128\n");
                 return fail(out);
             }
             break :blk l.fileBytes();
@@ -135,7 +135,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     };
     // RAM: streams, the layer's routed inputs and activations, its output, 8 expert workers
     const ram = n * c.hidden_size * c.hc_count * 4 + n * (c.top_k * (c.hidden_size + c.moe_inter) + c.hidden_size) * 4;
-    try out.print("q4z quant: GPTQ experts{s} over {d} tokens: {d:.2} GiB -> {s} (~{d:.1} GiB of activations)\n", .{ if (bitplane) " (bitplane)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, @as(f64, @floatFromInt(ram)) / (1 << 30) });
+    try out.print("zinc quant: GPTQ experts{s} over {d} tokens: {d:.2} GiB -> {s} (~{d:.1} GiB of activations)\n", .{ if (bitplane) " (bitplane)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, @as(f64, @floatFromInt(ram)) / (1 << 30) });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path.?});
     const cwd = std.Io.Dir.cwd();

@@ -70,10 +70,10 @@ const IntelDev = extern struct {
     device_id: u32,
 };
 
-extern "c" fn q4z_rocm_device_count() c_int;
-extern "c" fn q4z_rocm_device_info(ordinal: c_int, out: *RocmDev) bool;
-extern "c" fn q4z_intel_device_count() c_int;
-extern "c" fn q4z_intel_device_info(ordinal: c_int, out: *IntelDev) bool;
+extern "c" fn zinc_rocm_device_count() c_int;
+extern "c" fn zinc_rocm_device_info(ordinal: c_int, out: *RocmDev) bool;
+extern "c" fn zinc_intel_device_count() c_int;
+extern "c" fn zinc_intel_device_info(ordinal: c_int, out: *IntelDev) bool;
 
 pub const GpuDevice = struct {
     vendor: Vendor,
@@ -120,11 +120,11 @@ pub fn discoverAll(alloc: std.mem.Allocator) ![]GpuDevice {
     }
 
     // 2. AMD ROCm HIP devices
-    const n_rocm = q4z_rocm_device_count();
+    const n_rocm = zinc_rocm_device_count();
     var r: c_int = 0;
     while (r < n_rocm) : (r += 1) {
         var rd: RocmDev = undefined;
-        if (q4z_rocm_device_info(r, &rd)) {
+        if (zinc_rocm_device_info(r, &rd)) {
             try list.append(alloc, .{
                 .vendor = .amd_rocm,
                 .ordinal = @intCast(r),
@@ -136,11 +136,11 @@ pub fn discoverAll(alloc: std.mem.Allocator) ![]GpuDevice {
     }
 
     // 3. Intel Level Zero devices
-    const n_intel = q4z_intel_device_count();
+    const n_intel = zinc_intel_device_count();
     var ii: c_int = 0;
     while (ii < n_intel) : (ii += 1) {
         var id: IntelDev = undefined;
-        if (q4z_intel_device_info(ii, &id)) {
+        if (zinc_intel_device_info(ii, &id)) {
             try list.append(alloc, .{
                 .vendor = .intel_ze,
                 .ordinal = @intCast(ii),

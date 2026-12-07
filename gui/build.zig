@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .backend = backend,
     });
-    const exe = b.addExecutable(.{ .name = "q4z-gui", .root_module = b.createModule(.{
+    const exe = b.addExecutable(.{ .name = "zinc-gui", .root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
@@ -25,7 +25,7 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
     run.setCwd(b.path("."));
-    b.step("run", "Run q4z-gui").dependOn(&run.step);
+    b.step("run", "Run zinc-gui").dependOn(&run.step);
 
     const tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/workers.zig"),

@@ -18,12 +18,12 @@ pub const Q4Matrix = extern struct {
 
 extern "c" fn quarry_f32_to_f16(f: f32) u16;
 extern "c" fn quarry_quantize_act_i8(x: [*]const f32, cols: usize, aq: [*]i8, sum_a: [*]i32) f32;
-extern "c" fn qwen4_pin_thread_cpu(cpu_id: c_int) void;
-extern "c" fn qwen4_now_sec() f64;
+extern "c" fn zinc_pin_thread_cpu(cpu_id: c_int) void;
+extern "c" fn zinc_now_sec() f64;
 
-pub extern "c" fn qwen4_q4_quantize_matrix(w: [*]const f32, rows: usize, cols: usize, asym: bool, nibbles: [*]u8, scales: [*]u16, zeros: ?[*]u16) void;
-pub extern "c" fn qwen4_gemv_q4_oracle(mat: *const Q4Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void;
-pub extern "c" fn qwen4_gemv_q4_avx512(mat: *const Q4Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void;
+pub extern "c" fn zinc_q4_quantize_matrix(w: [*]const f32, rows: usize, cols: usize, asym: bool, nibbles: [*]u8, scales: [*]u16, zeros: ?[*]u16) void;
+pub extern "c" fn zinc_gemv_q4_oracle(mat: *const Q4Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void;
+pub extern "c" fn zinc_gemv_q4_avx512(mat: *const Q4Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void;
 
 pub fn numGroups(cols: usize) usize {
     return (cols + group_size - 1) / group_size;
@@ -83,7 +83,7 @@ pub const OwnedQ4 = struct {
 };
 
 pub fn runBench(alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
-    qwen4_pin_thread_cpu(0);
+    zinc_pin_thread_cpu(0);
     const M = 2048;
     const K = 512;
     const ng = numGroups(K);
@@ -110,19 +110,19 @@ pub fn runBench(alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
         sa[i / 128] += v;
     }
 
-    qwen4_gemv_q4_oracle(&m.mat, aq.ptr, sa.ptr, 0.01, yr.ptr);
-    qwen4_gemv_q4_avx512(&m.mat, aq.ptr, sa.ptr, 0.01, ya.ptr);
+    zinc_gemv_q4_oracle(&m.mat, aq.ptr, sa.ptr, 0.01, yr.ptr);
+    zinc_gemv_q4_avx512(&m.mat, aq.ptr, sa.ptr, 0.01, ya.ptr);
     if (!std.mem.eql(u8, std.mem.sliceAsBytes(yr), std.mem.sliceAsBytes(ya))) return error.OracleMismatchQ4;
 
     const macs: f64 = @floatFromInt(M * K);
-    const o0 = qwen4_now_sec();
-    for (0..100) |_| qwen4_gemv_q4_oracle(&m.mat, aq.ptr, sa.ptr, 0.01, yr.ptr);
-    const g_ref = (macs * 100.0) / ((qwen4_now_sec() - o0) * 1e9);
+    const o0 = zinc_now_sec();
+    for (0..100) |_| zinc_gemv_q4_oracle(&m.mat, aq.ptr, sa.ptr, 0.01, yr.ptr);
+    const g_ref = (macs * 100.0) / ((zinc_now_sec() - o0) * 1e9);
 
-    for (0..200) |_| qwen4_gemv_q4_avx512(&m.mat, aq.ptr, sa.ptr, 0.01, ya.ptr);
-    const a0 = qwen4_now_sec();
-    for (0..5000) |_| qwen4_gemv_q4_avx512(&m.mat, aq.ptr, sa.ptr, 0.01, ya.ptr);
-    const g_avx = (macs * 5000.0) / ((qwen4_now_sec() - a0) * 1e9);
+    for (0..200) |_| zinc_gemv_q4_avx512(&m.mat, aq.ptr, sa.ptr, 0.01, ya.ptr);
+    const a0 = zinc_now_sec();
+    for (0..5000) |_| zinc_gemv_q4_avx512(&m.mat, aq.ptr, sa.ptr, 0.01, ya.ptr);
+    const g_avx = (macs * 5000.0) / ((zinc_now_sec() - a0) * 1e9);
 
     try w.print("gemv_q4 (2048x512 down_proj, core 0, bit-exact):\n", .{});
     try w.print("  c23 oracle:  {d:6.2} G-MAC/s\n", .{g_ref});
@@ -159,16 +159,16 @@ test "M3: gemv_q4 AVX-512 bit-exact vs C23 oracle" {
 
         var ms = try OwnedQ4.init(alloc, M, K, false);
         defer ms.deinit();
-        qwen4_q4_quantize_matrix(w.ptr, M, K, false, ms.mat.nibbles, ms.mat.scales_f16, null);
-        qwen4_gemv_q4_oracle(&ms.mat, aq.ptr, sa.ptr, asc, yr.ptr);
-        qwen4_gemv_q4_avx512(&ms.mat, aq.ptr, sa.ptr, asc, ya.ptr);
+        zinc_q4_quantize_matrix(w.ptr, M, K, false, ms.mat.nibbles, ms.mat.scales_f16, null);
+        zinc_gemv_q4_oracle(&ms.mat, aq.ptr, sa.ptr, asc, yr.ptr);
+        zinc_gemv_q4_avx512(&ms.mat, aq.ptr, sa.ptr, asc, ya.ptr);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(yr), std.mem.sliceAsBytes(ya));
 
         var ma = try OwnedQ4.init(alloc, M, K, true);
         defer ma.deinit();
-        qwen4_q4_quantize_matrix(w.ptr, M, K, true, ma.mat.nibbles, ma.mat.scales_f16, ma.mat.zeros_f16);
-        qwen4_gemv_q4_oracle(&ma.mat, aq.ptr, sa.ptr, asc, yr.ptr);
-        qwen4_gemv_q4_avx512(&ma.mat, aq.ptr, sa.ptr, asc, ya.ptr);
+        zinc_q4_quantize_matrix(w.ptr, M, K, true, ma.mat.nibbles, ma.mat.scales_f16, ma.mat.zeros_f16);
+        zinc_gemv_q4_oracle(&ma.mat, aq.ptr, sa.ptr, asc, yr.ptr);
+        zinc_gemv_q4_avx512(&ma.mat, aq.ptr, sa.ptr, asc, ya.ptr);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(yr), std.mem.sliceAsBytes(ya));
     }
     _ = bp3;

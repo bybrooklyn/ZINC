@@ -130,7 +130,7 @@ fn packTensorBytes(alloc: std.mem.Allocator, wf: []const f32, rows: usize, cols:
             defer alloc.free(nib_al);
             const sc_al = try alloc.alignedAlloc(u16, .@"64", (scnt + 31) & ~@as(usize, 31));
             defer alloc.free(sc_al);
-            q4.qwen4_q4_quantize_matrix(wf.ptr, rows, cols, false, nib_al.ptr, sc_al.ptr, null);
+            q4.zinc_q4_quantize_matrix(wf.ptr, rows, cols, false, nib_al.ptr, sc_al.ptr, null);
             @memcpy(buf[0..nbytes], nib_al[0..nbytes]);
             @memcpy(buf[nbytes..], std.mem.sliceAsBytes(sc_al[0..scnt]));
             return .{ .layout = .nibble4, .bits = 4, .scale = .fp16, .group = 128, .bytes = buf };
@@ -366,13 +366,13 @@ fn writeSyntheticShard(io: std.Io, alloc: std.mem.Allocator, path: []const u8, n
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = file_buf });
 }
 
-test "q4z pack: multi-shard streaming pack with BP2/BP3/Q4/FP16 + shard cleanup" {
+test "zinc pack: multi-shard streaming pack with BP2/BP3/Q4/FP16 + shard cleanup" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    const s1 = "/tmp/q4z_test_shard_1.safetensors";
-    const s2 = "/tmp/q4z_test_shard_2.safetensors";
-    const out_qpk = "/tmp/q4z_test_out.qpk";
+    const s1 = "/tmp/zinc_test_shard_1.safetensors";
+    const s2 = "/tmp/zinc_test_shard_2.safetensors";
+    const out_qpk = "/tmp/zinc_test_out.qpk";
     defer {
         std.Io.Dir.cwd().deleteFile(io, s1) catch {};
         std.Io.Dir.cwd().deleteFile(io, s2) catch {};
