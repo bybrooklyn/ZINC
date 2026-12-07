@@ -136,37 +136,157 @@ fn fill(a: std.mem.Allocator, st: *State, bytes: []const u8, prompt: []const u32
     try in.get(std.mem.asBytes(&h));
     if (!std.mem.eql(u8, &h.magic, "Q4ZS") or h.version != 1 or h.variant != variant or h.layers != st.layers.len) return error.BadState;
     st.spans.clearRetainingCapacity();
+    if (h.pos != h.n_tokens) return error.BadState; // one position per token
+    if (h.n_tokens >= prompt.len) return null; // the prompt must add something to sample from
     const n: usize = @intCast(h.n_tokens);
-    if (n >= prompt.len) return null; // the prompt must add something to sample from
     const toks = try a.alloc(u32, n);
     defer a.free(toks);
     try in.get(std.mem.sliceAsBytes(toks));
     if (!std.mem.eql(u32, toks, prompt[0..n])) return null;
+    const kv_dim = st.attn_k.len;
+    var idx: ?[2]u64 = null; // (index groups, tail_n): every attention layer saw the same tokens
     for (st.layers) |*ls| {
         if (ls.gdn) |*g| {
             try in.get(std.mem.sliceAsBytes(g.s));
             try in.get(std.mem.sliceAsBytes(g.hist));
         }
         if (ls.attn) |*as| {
-            const kl: usize = @intCast(try in.int());
-            try as.k.resize(st.allocator, kl);
-            try as.v.resize(st.allocator, kl);
+            if (try in.int() != n * kv_dim) return error.BadState;
+            try as.k.resize(st.allocator, n * kv_dim);
+            try as.v.resize(st.allocator, n * kv_dim);
             try in.get(std.mem.sliceAsBytes(as.k.items));
             try in.get(std.mem.sliceAsBytes(as.v.items));
-            const gl: usize = @intCast(try in.int());
-            try as.groups.resize(st.allocator, gl);
+            const gl = try in.int();
+            const D = as.tail.len;
+            if (gl % D != 0 or gl / D > n) return error.BadState;
+            try as.groups.resize(st.allocator, @intCast(gl));
             try in.get(std.mem.sliceAsBytes(as.groups.items));
             try in.get(std.mem.sliceAsBytes(as.tail));
-            as.tail_n = @intCast(try in.int());
-            as.tail_pos3 = st.pos3(@as(usize, @intCast(h.pos)) - as.tail_n); // text only: no spans
+            const tn = try in.int();
+            if (idx) |x| {
+                if (x[0] != gl / D or x[1] != tn) return error.BadState;
+            } else {
+                try checkGroups(st, n, gl / D, tn);
+                idx = .{ gl / D, tn };
+            }
+            as.tail_n = @intCast(tn);
+            as.tail_pos3 = st.pos3(n - as.tail_n); // text only: no spans
         }
         if (ls.ple) |*pl| {
             try in.get(std.mem.sliceAsBytes(pl.hist));
             try in.get(std.mem.sliceAsBytes(pl.ring));
-            pl.next = @intCast(try in.int());
+            const next = try in.int();
+            if (next >= pl.ring.len / st.streams.len) return error.BadState; // frames, as ple.zig
+            pl.next = @intCast(next);
         }
     }
     if (in.at != bytes.len) return error.BadState;
-    st.pos = @intCast(h.pos);
+    st.pos = n;
     return n;
+}
+
+/// `groups` whole index groups and `tail_n` more tokens must make `n` tokens for one group
+/// size, and that size must divide the state's per-head group scratch (heads * group).
+fn checkGroups(st: *const State, n: usize, groups: u64, tail_n: u64) !void {
+    const heads_x_group = st.attn_w.len / (st.idx_sel.len + 1);
+    if (tail_n > n) return error.BadState;
+    if (groups == 0) {
+        if (tail_n != n or n >= heads_x_group) return error.BadState;
+        return;
+    }
+    if ((n - tail_n) % groups != 0) return error.BadState;
+    const gsz = (n - tail_n) / groups;
+    if (tail_n >= gsz or heads_x_group % gsz != 0) return error.BadState;
+}
+
+/// What `save` writes, in memory, with the first attention layer's lengths and the first
+/// PLE ring position replaced when given (to forge damaged files).
+const Forge = struct { kl: ?u64 = null, gl: ?u64 = null, tail_n: ?u64 = null, next: ?u64 = null, pos: ?u64 = null };
+
+fn testBytes(a: std.mem.Allocator, st: *const State, tokens: []const u32, f: Forge) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    errdefer b.deinit(a);
+    const h: Header = .{ .variant = 1, .n_tokens = tokens.len, .pos = f.pos orelse st.pos, .layers = st.layers.len };
+    try b.appendSlice(a, std.mem.asBytes(&h));
+    try b.appendSlice(a, std.mem.sliceAsBytes(tokens));
+    var first = true;
+    for (st.layers) |*ls| {
+        if (ls.gdn) |g| {
+            try b.appendSlice(a, std.mem.sliceAsBytes(g.s));
+            try b.appendSlice(a, std.mem.sliceAsBytes(g.hist));
+        }
+        if (ls.attn) |as| {
+            const kl: u64 = if (first) f.kl orelse as.k.items.len else as.k.items.len;
+            const gl: u64 = if (first) f.gl orelse as.groups.items.len else as.groups.items.len;
+            const tn: u64 = if (first) f.tail_n orelse as.tail_n else as.tail_n;
+            try b.appendSlice(a, std.mem.asBytes(&kl));
+            try b.appendSlice(a, std.mem.sliceAsBytes(as.k.items));
+            try b.appendSlice(a, std.mem.sliceAsBytes(as.v.items));
+            try b.appendSlice(a, std.mem.asBytes(&gl));
+            try b.appendSlice(a, std.mem.sliceAsBytes(as.groups.items));
+            try b.appendSlice(a, std.mem.sliceAsBytes(as.tail));
+            try b.appendSlice(a, std.mem.asBytes(&tn));
+            first = false;
+        }
+        if (ls.ple) |p| {
+            const nx: u64 = f.next orelse p.next;
+            try b.appendSlice(a, std.mem.sliceAsBytes(p.hist));
+            try b.appendSlice(a, std.mem.sliceAsBytes(p.ring));
+            try b.appendSlice(a, std.mem.asBytes(&nx));
+        }
+    }
+    return b.toOwnedSlice(a);
+}
+
+fn testFill(a: std.mem.Allocator, st: *State, bytes: []const u8, prompt: []const u32) !?usize {
+    return fill(a, st, bytes, prompt, 1);
+}
+
+test "disk cache: lengths and positions from the file are checked against the model" {
+    const gpa = std.testing.allocator;
+    const model_zig = @import("model.zig");
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(model_zig.testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, model_zig.testdata.config);
+    defer model.deinit();
+    const c = &model.cfg;
+    var st = try State.init(gpa, &model);
+    defer st.deinit();
+
+    // a state that has consumed n tokens, by its shapes
+    const n = 10;
+    st.pos = n;
+    for (st.layers) |*ls| if (ls.attn) |*as| {
+        try as.k.resize(gpa, n * c.num_kv_heads * c.head_dim);
+        try as.v.resize(gpa, n * c.num_kv_heads * c.head_dim);
+        try as.groups.resize(gpa, n / c.idx_group * c.idx_head_dim);
+        @memset(as.k.items, 0);
+        @memset(as.v.items, 0);
+        @memset(as.groups.items, 0);
+        as.tail_n = n % c.idx_group;
+    };
+    const prompt: [n + 1]u32 = @splat(3);
+    var dst = try State.init(gpa, &model);
+    defer dst.deinit();
+
+    const good = try testBytes(gpa, &st, prompt[0..n], .{});
+    defer gpa.free(good);
+    try std.testing.expectEqual(@as(?usize, n), try testFill(gpa, &dst, good, &prompt));
+
+    const kv_dim = c.num_kv_heads * c.head_dim;
+    for ([_]Forge{
+        .{ .kl = 1 << 62 }, // would ask the allocator for 2^63 bytes
+        .{ .kl = (n + 1) * kv_dim }, // more keys than tokens
+        .{ .gl = 1 << 62 },
+        .{ .gl = (n / c.idx_group + 1) * c.idx_head_dim },
+        .{ .tail_n = 1000 },
+        .{ .next = 1 << 40 }, // a PLE ring slot far outside the ring
+        .{ .pos = 1 << 40 },
+    }) |f| {
+        const bad = try testBytes(gpa, &st, prompt[0..n], f);
+        defer gpa.free(bad);
+        dst.reset(&model);
+        try std.testing.expectError(error.BadState, testFill(gpa, &dst, bad, &prompt));
+    }
 }
