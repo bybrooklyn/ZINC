@@ -6,6 +6,10 @@ const Snapshot = @import("snapshot.zig").Snapshot;
 const disk_cache = @import("disk_cache.zig");
 
 /// One conversation's worth of model state, plus the generation loop.
+/// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
+/// encoder's output [h * w][hidden], a hash of the image's bytes.
+pub const Image = struct { start: usize, h: usize, w: usize, emb: []const f32, hash: u64 };
+
 pub const Session = struct {
     model: *const model_zig.Model,
     st: model_zig.State,
@@ -31,6 +35,12 @@ pub const Session = struct {
     disk: ?struct { io: std.Io, dir: []const u8, variant: u64 } = null,
     disk_loads: u64 = 0,
     snap_tokens: std.ArrayList(u32) = .empty,
+    /// The next prompt's images (set before generate, cleared by it): where each starts in
+    /// the prompt, its merged-patch grid, its encoder output and a hash of its bytes.
+    images: []const Image = &.{},
+    /// Hashes of the images in the state, in order (st.spans): pad tokens are the same for
+    /// every image, so reuse also needs the images to match.
+    img_hashes: std.ArrayList(u64) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, model: *const model_zig.Model, pool: ?*model_zig.Pool) !Session {
         var st = try model_zig.State.init(gpa, model);
@@ -43,6 +53,7 @@ pub const Session = struct {
         if (self.snap) |*sn| sn.deinit();
         self.snap_tokens.deinit(self.gpa);
         self.history.deinit(self.gpa);
+        self.img_hashes.deinit(self.gpa);
         self.st.deinit();
     }
 
@@ -50,7 +61,19 @@ pub const Session = struct {
         self.st.reset(self.model);
         self.history.clearRetainingCapacity();
         self.snap_tokens.clearRetainingCapacity(); // the caches it pointed into are gone
+        self.img_hashes.clearRetainingCapacity();
         self.reused_tokens = 0;
+    }
+
+    /// Whether the state's images match the prompt's images that start before `upto`.
+    fn imagesMatch(self: *const Session, upto: usize) bool {
+        var n: usize = 0;
+        for (self.images) |img| {
+            if (img.start >= upto) break;
+            if (n >= self.img_hashes.items.len or self.img_hashes.items[n] != img.hash or self.st.spans.items[n].start != img.start) return false;
+            n += 1;
+        }
+        return n == self.st.spans.items.len or (n < self.st.spans.items.len and self.st.spans.items[n].start >= upto);
     }
 
     fn extends(prefix: []const u32, prompt: []const u32) bool {
@@ -78,26 +101,39 @@ pub const Session = struct {
         var keep = false; // a client that left mid-prefill keeps the chunks already done
         errdefer if (!keep) self.forget();
 
+        const images = self.images;
+        defer self.images = &.{};
         var start: usize = 0;
-        if (extends(self.history.items, prompt)) {
+        if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) {
             start = self.history.items.len;
-        } else if (self.snap != null and extends(self.snap_tokens.items, prompt)) {
+        } else if (self.snap != null and extends(self.snap_tokens.items, prompt) and blk: {
             self.snap.?.restore(&self.st);
+            self.img_hashes.shrinkRetainingCapacity(self.st.spans.items.len);
+            break :blk self.imagesMatch(self.snap_tokens.items.len);
+        }) {
             start = self.snap_tokens.items.len;
             self.history.clearRetainingCapacity();
             try self.history.appendSlice(self.gpa, self.snap_tokens.items);
         } else {
             self.forget();
             if (self.disk) |d| {
-                if (disk_cache.load(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch null) |n| {
-                    start = n;
-                    try self.history.appendSlice(self.gpa, prompt[0..n]);
+                const hit = disk_cache.load(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch null;
+                // a cached state has no images: no use if the prompt has one inside it
+                if (hit != null and (images.len == 0 or images[0].start >= hit.?)) {
+                    start = hit.?;
+                    try self.history.appendSlice(self.gpa, prompt[0..start]);
                     self.disk_loads += 1;
                 } else self.forget(); // a file that failed halfway may have touched the state
             }
         }
         if (start > 0) self.prefix_reuses += 1;
         self.reused_tokens = start;
+        // the new images go into the state at their places in the prompt
+        for (images) |img| {
+            if (img.start < start) continue;
+            try self.st.addImage(img.start, img.h, img.w, img.emb);
+            try self.img_hashes.append(self.gpa, img.hash);
+        }
 
         const pos0 = self.st.pos;
         var logits = (self.model.prefill(&self.st, prompt[start..], true, self.output) catch |e| {
@@ -454,8 +490,6 @@ test "speculative greedy matches plain output and next logits across drafter qua
     defer model.deinit();
 
     const prompt = [_]u32{ 11, 22, 33, 44, 55 };
-    var plain = try Session.init(gpa, &model, null);
-    defer plain.deinit();
     const continuation = try plain.generate(gpa, &prompt, 20, null, .{});
     defer gpa.free(continuation);
     try testing.expect(continuation.len >= 9);
@@ -654,4 +688,67 @@ test "a long prompt's state comes back from disk in a fresh session" {
     c.disk = .{ .io = testing.io, .dir = dir, .variant = 7 };
     gpa.free(try c.generate(gpa, &prompt, 1, null, .{}));
     try testing.expectEqual(@as(u64, 0), c.disk_loads);
+}
+
+test "images: the same image reuses the state, a different one with the same tokens does not" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const H = model.cfg.hidden_size;
+    // a 1 x 2 image (two pad tokens at indices 2 and 3) between text tokens
+    const prompt = [_]u32{ 11, 22, 7, 7, 33 };
+    const emb_a = try gpa.alloc(f32, 2 * H);
+    defer gpa.free(emb_a);
+    const emb_b = try gpa.alloc(f32, 2 * H);
+    defer gpa.free(emb_b);
+    for (emb_a, 0..) |*e, i| e.* = @sin(@as(f32, @floatFromInt(i)) * 0.37);
+    for (emb_b, 0..) |*e, i| e.* = @cos(@as(f32, @floatFromInt(i)) * 0.91);
+    const img_a = [_]Image{.{ .start = 2, .h = 1, .w = 2, .emb = emb_a, .hash = 1 }};
+    const img_b = [_]Image{.{ .start = 2, .h = 1, .w = 2, .emb = emb_b, .hash = 2 }};
+
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    s.images = &img_a;
+    const a = try s.generate(gpa, &prompt, 3, null, .{});
+    defer gpa.free(a);
+    var longer: [prompt.len + 3 + 1]u32 = undefined;
+    @memcpy(longer[0..prompt.len], &prompt);
+    @memcpy(longer[prompt.len..][0..3], a);
+    longer[longer.len - 1] = 44;
+    // same image: the state carries on
+    s.images = &img_a;
+    const a2 = try s.generate(gpa, &longer, 2, null, .{});
+    defer gpa.free(a2);
+    try testing.expect(s.reused_tokens > 0);
+    // a different image with the same tokens: no reuse, and the answer of a fresh session
+    s.images = &img_b;
+    const b = try s.generate(gpa, &longer, 2, null, .{});
+    defer gpa.free(b);
+    try testing.expectEqual(@as(usize, 0), s.reused_tokens);
+    var fresh = try Session.init(gpa, &model, null);
+    defer fresh.deinit();
+    fresh.images = &img_b;
+    const want = try fresh.generate(gpa, &longer, 2, null, .{});
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, b);
+    // and the image matters at all: without it the logits differ
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    var st_img = try model_zig.State.init(gpa, &model);
+    defer st_img.deinit();
+    var st_txt = try model_zig.State.init(gpa, &model);
+    defer st_txt.deinit();
+    try st_img.addImage(2, 1, 2, emb_a);
+    var la: []const f32 = &.{};
+    var lt: []const f32 = &.{};
+    for (prompt) |t| {
+        la = (try model.step(&st_img, t, true)).?;
+        lt = (try model.step(&st_txt, t, true)).?;
+    }
+    var differ = false;
+    for (la, lt) |x, y| differ = differ or @abs(x - y) > 1e-4;
+    try testing.expect(differ);
 }
