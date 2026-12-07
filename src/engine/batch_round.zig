@@ -17,6 +17,7 @@ const attn = @import("attn.zig");
 const ple = @import("ple.zig");
 const moe = @import("moe.zig");
 const xcache = @import("xcache.zig");
+const bpx = @import("bpx.zig");
 const bd_zig = @import("batch_dev.zig");
 const BatchDev = bd_zig.BatchDev;
 const Item = bd_zig.Item;
@@ -249,13 +250,15 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
     const k = c.top_k;
     const mo = &m.layers[li].moe;
     const st0 = items[0].st;
-    var plain = st0.bf16_experts or mo.bp == null or !gpu.act8 or H % 64 != 0;
+    // 8-bit layers are not cached (bpx.cacheable): the CPU's
+    var plain = st0.bf16_experts or mo.bp == null or !bpx.cacheable(mo.bp.?) or !gpu.act8 or H % 64 != 0;
     var thin = false; // tracing, counting or thinning: the CPU routes
     for (items) |it| {
         plain = plain or it.st.bf16_experts;
         thin = thin or it.st.trace != null or it.st.route_hist != null or it.st.min_expert_w != 0;
     }
     const xc = if (plain) null else d.xc;
+    if (xc) |x| x.zp = bpx.zeroPoints(mo.bp.?); // this layer's format (as Dev.step)
     const res = if (xc) |x| x.resident(li) else false;
     if (res and !devstep.cpu_route and !thin and k <= 32) { // nothing comes back
         for (0..n) |r| {

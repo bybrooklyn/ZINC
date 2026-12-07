@@ -291,6 +291,67 @@ test "batched streams run resident layers and cached experts on the GPU, as one 
     try testing.expect(!gpu.failed);
 }
 
+test "batched streams on a mixed-format file: each layer's zero point, Q8 layers not cached" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: @import("determinism_test.zig").Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const m = &w.model;
+    const bpx = @import("bpx.zig");
+    var l = bpx.Layout.forModel(m);
+    const gk = [_]bpx.Kind{ .bp2, .q4, .q8, .bp3, .bp2 };
+    const dk = [_]bpx.Kind{ .bp3, .q8, .q4, .bp2, .q4 };
+    for (0..l.layers) |li| {
+        l.plan.gu[li] = gk[li % 5];
+        l.plan.dn[li] = dk[li % 5];
+    }
+    const bytes = try w.arena.allocator().alignedAlloc(u8, .@"64", l.fileBytes());
+    var sink: bpx.MemSink = .{ .bytes = bytes };
+    _ = try bpx.fillPlan(gpa, null, m, null, null, &l.plan, false, &sink, null);
+    try bpx.attach(m, bytes);
+    _ = try offload.upload(gpu, m, .{ .reserve = 0 });
+    const dev = try devstep.Dev.init(gpa, gpu, m);
+    defer dev.deinit();
+    const xcache = @import("xcache.zig");
+    const c = &m.cfg;
+    const V = c.vocab_size;
+    var toks: [prompts.len][N]u32 = undefined;
+    var prng = std.Random.DefaultPrng.init(7);
+    for (&toks) |*r| for (r) |*x| {
+        x.* = prng.random().uintLessThan(u32, @intCast(V));
+    };
+    const a = try gpa.alloc(f32, 2 * prompts.len * N * V);
+    defer gpa.free(a);
+    const one = a[0 .. prompts.len * N * V];
+    const all = a[prompts.len * N * V ..];
+    if (dev.xc) |x| x.deinit();
+    dev.xc = null;
+    try forced(gpa, m, gpu, dev, null, &toks, one); // the CPU's experts, alone
+    // every expert cached, then the cacheable layers resident; a step alone first leaves
+    // the last layer's zero points behind
+    const sb = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter);
+    for (0..2) |pass| {
+        dev.xc = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, if (pass == 0) 8 * m.layers.len * sb else 0, c.top_k)).?;
+        defer {
+            dev.xc.?.deinit();
+            dev.xc = null;
+        }
+        if (pass == 1) for (m.layers, 0..) |*ly, li| if (bpx.cacheable(ly.moe.bp.?)) try dev.xc.?.makeResident(li, ly.moe.bp.?);
+        for (0..2) |_| try forced(gpa, m, gpu, dev, null, &toks, all); // warm the cache
+        var bd = BatchDev.init(gpa, dev, m);
+        bd.margin = 0;
+        defer bd.deinit();
+        try forced(gpa, m, gpu, dev, &bd, &toks, all);
+        const kl = meanKl(one, all, V);
+        std.debug.print("mixed formats batched, {s}: mean KL vs the CPU's experts alone {e:.2}\n", .{ if (pass == 0) "cached" else "resident", kl });
+        try testing.expect(kl < 1e-3); // a wrong zero point is off by far more
+        if (pass == 0) try testing.expect(dev.xc.?.hits > 0);
+    }
+    try testing.expect(!gpu.failed);
+}
+
 test "per-stream mirrors share the plan's budget; a stream without room takes the CPU core" {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
