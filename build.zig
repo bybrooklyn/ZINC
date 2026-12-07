@@ -21,6 +21,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    // the commit, for `zn bench model` records; "unknown" outside a git checkout
+    const opts = b.addOptions();
+    const commit = switch (b.runFallible(&.{ "git", "-C", b.root.toString(b.allocator) catch ".", "describe", "--always", "--dirty", "--abbrev=12" }, .{ .stderr_behavior = .ignore })) {
+        .success => |s| std.mem.trim(u8, s, " \n"),
+        else => "unknown",
+    };
+    opts.addOption([]const u8, "commit", commit);
+    lib.addOptions("build_info", opts);
     lib.addIncludePath(b.path("src"));
     lib.linkSystemLibrary("dl", .{});
     lib.linkSystemLibrary("m", .{});

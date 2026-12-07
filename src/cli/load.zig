@@ -178,10 +178,17 @@ pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []c
     return attach(io, ckpt, m, mapped, path, out);
 }
 
+/// Where the last attached experts live: none, locked, ram (copied) or mapped (zn bench model).
+pub var experts_mode: []const u8 = "none";
+pub var experts_bytes: []const u8 = &.{};
+
 /// Lock or copy `mapped` into RAM, then point every layer at it.
 fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     engine.placement.experts_file = mapped.len;
-    const bytes = if (try lockExperts(mapped, out)) mapped else toRam(io, ckpt, mapped, out) catch mapped;
+    const locked = try lockExperts(mapped, out);
+    const bytes = if (locked) mapped else toRam(io, ckpt, mapped, out) catch mapped;
+    experts_mode = if (locked) "locked" else if (bytes.ptr != mapped.ptr) "ram" else "mapped";
+    experts_bytes = bytes;
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
         engine.bpx.attach(m, bytes) catch |e| {
             try out.print("zn: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
