@@ -293,7 +293,8 @@ test "with every layer's experts resident in VRAM decode is as close as with cac
 test "resident layers take the rotated input of rotated experts" {
     const g = try residentGaps(0x5eed);
     std.debug.print("rotated experts, resident layers: mean KL vs CPU experts {e:.3} (every expert cached {e:.3})\n", .{ g[0], g[1] });
-    try testing.expect(g[0] <= 1.5 * g[1]); // unrotated input gave 50x (0.236 vs 0.0049)
+    // unrotated input gave 0.236; with per-64 CPU activations both paths agree to ~1e-8
+    try testing.expect(g[0] <= 1.5 * g[1] + 1e-4);
 }
 
 test "resident layers routed on the GPU decode exactly as when routed on the CPU" {
