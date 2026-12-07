@@ -221,7 +221,9 @@ pub const Probe = struct {
         const precision = p.selected[i];
         if (!p.screening and precision == null) return false;
         if (p.screening) st.matmatCpu(m, n, x, y);
-        const tasks = @min(p.tasks, @max(1, m.rows / 16));
+        const rows_per_task = @max(1, std.math.divCeil(usize, m.rows, @min(p.tasks, @max(1, m.rows / 16))) catch unreachable);
+        // the split can need fewer tasks than asked: 1040 rows over 64 is 62 tasks of 17
+        const tasks = @max(1, std.math.divCeil(usize, m.rows, rows_per_task) catch unreachable);
         var sums: [64]Screen = undefined;
         var job: Projection = .{
             .probe = p,
@@ -229,7 +231,7 @@ pub const Probe = struct {
             .n = n,
             .x = x,
             .y = y,
-            .rows_per_task = std.math.divCeil(usize, m.rows, tasks) catch unreachable,
+            .rows_per_task = rows_per_task,
             .sums = sums[0..tasks],
             .precision = precision,
             .scale = p.scale(i),
@@ -321,3 +323,34 @@ const Projection = struct {
         return result;
     }
 };
+
+test "a substituted projection covers every row when threads leave the last tasks empty" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 64 tasks of ceil(1040 / 64) = 17 rows need only 62 of them
+    const rows = 1040;
+    const cols = 16;
+    const data = try a.alignedAlloc(u8, .@"64", rows * cols * 2);
+    const weights = std.mem.bytesAsSlice(u16, data);
+    for (weights, 0..) |*w, i| w.* = @truncate(@as(u32, @bitCast(@as(f32, @floatFromInt(i % 97)) / 16 - 3)) >> 16);
+    const groups = [_]Group{.{ .name = "w", .tensor = .{ .dtype = .bf16, .shape = &.{ rows, cols }, .data = data } }};
+    var st: state.State = undefined;
+    st.pool = null;
+    const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = data };
+    var x: [cols]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) / 8 - 1;
+    var want: [rows]f32 = undefined;
+    var got: [rows]f32 = undefined;
+    for ([_]usize{ 1, 64 }, [_]*[rows]f32{ &want, &got }) |threads, y| {
+        var scores = [_]Screen{.{}};
+        var p = try Probe.init(a, &groups, &scores, threads);
+        p.selected[0] = .q4;
+        @memset(y, std.math.nan(f32));
+        const h = p.hook();
+        try t.expect(h.project(h.ctx, &st, m, 1, &x, y));
+    }
+    try t.expectEqualSlices(f32, &want, &got);
+    for (got) |v| try t.expect(std.math.isFinite(v));
+}

@@ -972,6 +972,40 @@ test "the prompt-lookup drafter leaves greedy output unchanged" {
     try testing.expectEqual(rows, prefill.Sink.rows_out);
 }
 
+test "a client stop string ends speculative generation normally, as it does plain generation" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const Stop = struct {
+        seen: usize = 0,
+        at: usize,
+        fn on(self: *@This(), _: u32) !void {
+            self.seen += 1;
+            if (self.seen == self.at) return error.StopSequence;
+        }
+    };
+    var prompt: [320]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 7) % 320);
+    // the 1st token goes out before any round, the 3rd from a verified round
+    for ([_]usize{ 1, 3 }) |at| {
+        var plain = try Session.init(gpa, &model, null);
+        defer plain.deinit();
+        var plain_stop: Stop = .{ .at = at };
+        const want = try plain.generateStream(gpa, &prompt, 12, null, .{}, &plain_stop, Stop.on);
+        try testing.expectEqual(at - 1, want);
+
+        var s = try Session.init(gpa, &model, null);
+        defer s.deinit();
+        s.lookup = try spec.Lookup.init(gpa, 4, .{ .min_match = 1 });
+        var stop: Stop = .{ .at = at };
+        try testing.expectEqual(want, try s.generateStream(gpa, &prompt, 12, null, .{}, &stop, Stop.on));
+        try testing.expectEqual(at, stop.seen);
+    }
+}
+
 /// The tiny model's random MTP head; the checkpoint reads the file bytes in `arena`.
 pub const TinyMtp = struct {
     arena: std.heap.ArenaAllocator,

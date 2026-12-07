@@ -494,6 +494,7 @@ test {
     _ = @import("indexer.zig");
     _ = @import("pool.zig");
     _ = @import("session.zig");
+    _ = @import("sensitivity.zig");
     _ = Mtp;
     _ = vision;
     _ = image;
