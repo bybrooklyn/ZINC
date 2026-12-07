@@ -800,7 +800,10 @@ fn encodeImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tok
     const pad = tok.special_to_id.get("<|image_pad|>").?;
     if (cfg.scheduler) |s| s.pause();
     defer if (cfg.scheduler) |s| s.unpause();
-    var vis = try engine.vision_input.run(alloc, visionOf(cfg) orelse return error.NoVision, p, prompt.ids, pad, imageOpts(cfg, hook));
+    // a stop ends it between encoder layers, so the scheduler's pause lifts (sys/shutdown.zig)
+    var none: u8 = 0;
+    const h = hook orelse engine.Hook{ .ctx = &none, .f = shutdown.chunkCheck };
+    var vis = try engine.vision_input.run(alloc, visionOf(cfg) orelse return error.NoVision, p, prompt.ids, pad, imageOpts(cfg, h));
     errdefer vis.deinit(alloc);
     const expanded = try alloc.dupe(u32, vis.ids);
     alloc.free(prompt.ids);
@@ -819,6 +822,7 @@ const ImageProgress = struct {
 
     fn f(ctx: *anyopaque) anyerror!void {
         const p: *ImageProgress = @ptrCast(@alignCast(ctx));
+        if (shutdown.requested()) return error.ShuttingDown;
         if (!p.progress) return keepAlive(@ptrCast(&p.ka));
         try checkConnection(p.ka.fd);
         var buf: [160]u8 = undefined;

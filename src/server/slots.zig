@@ -218,15 +218,28 @@ pub const Slots = struct {
     /// the sessions, as the scheduler thread does; the governor's gate keeps its evictions
     /// out). Near a stop's forced exit none is started (sys/shutdown.zig).
     pub fn saveIdle(self: *Slots, idle_ns: u64) void {
+        if (self.settings.conv == null or self.due(idle_ns) == null) return;
+        // the gate only when one is due: entering marks the server busy for the governor
         if (self.hook) |h| h.enter(h.ctx);
         defer if (self.hook) |h| h.leave(h.ctx);
+        while (self.due(idle_ns)) |i| {
+            if (shutdown.overdue()) return;
+            const x = &self.sessions[i].?;
+            x.saveConv();
+            if (x.convPending()) return; // failed or cut short: not again this sweep
+        }
+    }
+
+    /// A slot not being served, idle `idle_ns`, whose conversation is not on disk yet.
+    fn due(self: *Slots, idle_ns: u64) ?usize {
         const now = nowNs();
         for (self.sessions, 0..) |*s, i| if (s.*) |*x| {
             self.take();
             const ok = !self.busy[i] and self.stats[i].used_ns + idle_ns <= now;
             self.lock.unlock();
-            if (ok and !shutdown.overdue()) x.saveConv();
+            if (ok and x.convPending()) return i;
         };
+        return null;
     }
 
     /// Save every conversation not being served (a stop); how many of them are left.

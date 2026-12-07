@@ -297,8 +297,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (left > 0) try out.print("zn serve: {d} conversation(s) not saved (out of time)\n", .{left});
     }
     _ = std.c.unlink(pid_file); // ours: only reached after a successful bind
-    if (!clean) { // a reply still holds the model: skip the frees, the OS takes it all back
-        try out.writeAll("zn serve: a request did not stop in time; exiting without cleanup\n");
+    // a reply still holds the model, or the watchdog is near: skip the frees (the OS takes
+    // it all back)
+    if (!clean or shutdown.overdue()) {
+        try out.writeAll(if (clean) "zn serve: out of time; exiting without cleanup\n" else "zn serve: a request did not stop in time; exiting without cleanup\n");
         try out.flush();
         shutdown.exit(0);
     }
