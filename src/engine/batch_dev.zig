@@ -65,6 +65,8 @@ pub const BatchDev = struct {
     cpu_rows: u64 = 0,
     /// VRAM left free when making a slot (the desktop, scratch).
     margin: u64 = 256 << 20,
+    /// Most streams with GDN slots (tests: some streams without one).
+    max_slots: usize = std.math.maxInt(usize),
     slen: usize, // floats of a layer's GDN state and conv history
     hlen: usize,
 
@@ -134,6 +136,12 @@ pub const BatchDev = struct {
         return if (b.find(st)) |s| s.where else .host;
     }
 
+    /// Whether st has a VRAM slot (it may sit in Dev's buffers now): it can join rounds.
+    pub fn slotted(b: *BatchDev, st: *const State) bool {
+        const s = b.find(st) orelse return false;
+        return s.gdn.len > 0;
+    }
+
     /// st starts decoding: its host GDN state goes to a VRAM slot, or stays on the host
     /// (it then steps alone) when there is no room for one.
     pub fn attach(b: *BatchDev, st: *State) !void {
@@ -156,7 +164,9 @@ pub const BatchDev = struct {
             a.stale = true;
             a.off = false;
         }
-        if (s.gdn.len == 0) b.makeGdn(s) catch {
+        var made: usize = 0;
+        for (b.slots.items) |o| made += @intFromBool(o.gdn.len > 0);
+        if (s.gdn.len == 0) (if (made < b.max_slots) b.makeGdn(s) else error.OutOfMemory) catch {
             b.on_host += 1; // no room: it steps alone from the host
             return;
         };

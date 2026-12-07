@@ -169,7 +169,7 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
     var nr: usize = 0;
     for (ts) |t| {
         const st = &s.sessionOf(t.slot).st;
-        if (ts.len == 1 or b.where(st) == .host) { // no VRAM slot: alone
+        if (ts.len == 1 or !b.slotted(st)) { // no VRAM slot (after a step alone, resident): alone
             rest[nr] = t;
             nr += 1;
             continue;

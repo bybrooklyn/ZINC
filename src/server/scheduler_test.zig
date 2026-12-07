@@ -254,6 +254,31 @@ test "scheduler: streams without a VRAM slot step alone, with the same replies" 
     try testing.expectEqual(@as(u64, 0), s.bd.?.steps);
 }
 
+test "scheduler: streams with and without VRAM slots decode together" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    s.bd.?.margin = 0;
+    s.bd.?.max_slots = 2; // the third steps alone, then sits in Dev's buffers
+    try s.start();
+    var cs = [_]Client{ .{ .prompt = long[0..12], .max = 20 }, .{ .prompt = &.{ 1, 2, 3 }, .max = 20 }, .{ .prompt = long[5..9], .max = 20 } };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try runAll(s, &rig.model, &cs);
+    for (&cs) |*c| {
+        try testing.expectEqual(@as(?anyerror, null), c.err);
+        const want = try alone(gpa, &rig, c);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, c.got.items);
+    }
+    try testing.expectEqual(@as(u64, 1), s.bd.?.on_host);
+    try testing.expect(s.bd.?.steps > 0);
+}
+
 test "scheduler: concurrent streams match sequential runs, cancel alone, share prefixes (host)" {
     try check(false);
 }
