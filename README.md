@@ -33,7 +33,7 @@ zn status     # or zn stop
 
 From a checkout: `just build && just serve`. `just` lists every task.
 
-**Needs:** Linux, an AVX-512 CPU with VNNI/GFNI (Zen 4+ / Ice Lake+), an NVIDIA GPU (compute 7.5+, 8 GB+), ~30 GB RAM, ~150 GB disk. Raise the memlock limit so the experts stay in RAM: `brook - memlock 16777216` in `/etc/security/limits.conf` (your user name), then log in again.
+**Needs:** Linux, an AVX-512 CPU with VNNI/GFNI (Zen 4+ / Ice Lake+), an NVIDIA GPU (compute 6.1+, i.e. GTX 10-series or newer; 8 GB+), ~30 GB RAM, ~150 GB disk. Raise the memlock limit so the experts stay in RAM: `brook - memlock 16777216` in `/etc/security/limits.conf` (your user name), then log in again.
 
 ## What it does
 
