@@ -46,6 +46,7 @@ pub fn build(b: *std.Build) void {
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp2_zen5.S"));
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp3_zen5.S"));
     }
+    const uipack_tests = addUi(b, lib);
 
     const exe = b.addExecutable(.{
         .name = "zn",
@@ -160,7 +161,9 @@ pub fn build(b: *std.Build) void {
 
     const filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this") orelse &.{};
     const tests = b.addTest(.{ .root_module = lib, .filters = filters });
-    b.step("test", "Run unit, property, and oracle tests").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Run unit, property, and oracle tests");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(uipack_tests);
 
     // The PTX is committed so building needs no CUDA toolkit; this regenerates it.
     const nvcc = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_75", "-O3" });
@@ -173,4 +176,46 @@ pub fn build(b: *std.Build) void {
     const check = b.step("check", "Compile the tests and the binary without running anything");
     check.dependOn(&tests.step);
     check.dependOn(&exe.step);
+}
+
+const UiMode = enum { auto, on, off };
+
+/// Embeds the chat UI bundle in build/ui (scripts/get-ui.sh) as the module "ui_bundle";
+/// returns the packer's tests.
+fn addUi(b: *std.Build, lib: *std.Build.Module) *std.Build.Step {
+    const mode = b.option(UiMode, "ui", "Embed the chat UI from build/ui: auto (if built), on (build it; needs Node 24), off") orelse .auto;
+    const pack = b.addExecutable(.{
+        .name = "uipack",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/uipack.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "static_ui", .module = b.createModule(.{ .root_source_file = b.path("src/server/static_ui.zig") }) }},
+        }),
+    });
+    lib.addImport("ui_test_bundle", b.createModule(.{ .root_source_file = packUi(b, pack, b.path("src/testdata/ui"), null) }));
+
+    const built = if (std.Io.Dir.cwd().access(b.graph.io, "build/ui/index.html", .{})) |_| true else |_| false;
+    const bundle = switch (mode) {
+        .off => null,
+        .auto => if (built) packUi(b, pack, b.path("build/ui"), null) else null,
+        .on => blk: {
+            const get = b.addSystemCommand(&.{ "bash", "scripts/get-ui.sh", "build/ui" });
+            get.has_side_effects = true; // it returns at once when build/ui matches its pinned commit
+            break :blk packUi(b, pack, b.path("build/ui"), &get.step);
+        },
+    };
+    const stub = b.addWriteFiles().add("bundle.zig", "pub const files = .{};\n");
+    lib.addImport("ui_bundle", b.createModule(.{ .root_source_file = bundle orelse stub }));
+
+    return &b.addRunArtifact(b.addTest(.{ .root_module = pack.root_module })).step;
+}
+
+fn packUi(b: *std.Build, pack: *std.Build.Step.Compile, dir: std.Build.LazyPath, after: ?*std.Build.Step) std.Build.LazyPath {
+    const run = b.addRunArtifact(pack);
+    if (after) |s| run.step.dependOn(s);
+    run.addDirectoryArg2(dir, .{ .make_absolute = true });
+    const out = run.addOutputDirectoryArg("ui");
+    _ = run.addDepFileOutputArg("ui.d");
+    return out.path(b, "bundle.zig");
 }

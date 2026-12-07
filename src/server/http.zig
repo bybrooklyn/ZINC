@@ -14,6 +14,7 @@ const Image = @import("../engine/session.zig").Image;
 
 pub const model_id = "qwen4-35b-a3b";
 const static_ui = @import("static_ui.zig");
+const ui_embed = @import("ui_embed.zig");
 const ui_html = @embedFile("ui.html");
 
 /// The reply being formatted hit its token limit (set from the session after generation; one
@@ -23,7 +24,9 @@ var reply_truncated: bool = false;
 pub const ServerConfig = struct {
     host: [4]u8 = .{ 127, 0, 0, 1 },
     port: u16 = 8080,
+    /// Chat UI files: a directory (`--ui`) wins over a bundle compiled in; neither, the built-in page.
     ui_dir: ?std.Io.Dir = null,
+    ui_bundle: ?*const ui_embed.Bundle = null,
     model_path: ?[]const u8 = null,
     tensors_loaded: usize = 0,
     model_file_bytes: u64 = 0,
@@ -963,7 +966,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         });
         return .{ .status = "200 OK", .content_type = "application/json", .body = body };
     }
-    if (cfg.ui_dir == null and (getRoute(req_line, "/") or getRoute(req_line, "/index.html"))) {
+    if (cfg.ui_dir == null and cfg.ui_bundle == null and (getRoute(req_line, "/") or getRoute(req_line, "/index.html"))) {
         return .{ .status = "200 OK", .content_type = "text/html; charset=utf-8", .body = try alloc.dupe(u8, ui_html) };
     }
     if (getRoute(req_line, "/v1/models")) {
@@ -1547,8 +1550,7 @@ fn waitForModel(io: std.Io, fd: std.c.fd_t, timeout_ms: u32) enum { locked, time
 }
 
 fn serveStatic(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) bool {
-    const root = cfg.ui_dir orelse return false;
-    const io = cfg.io orelse return false;
+    if (cfg.ui_dir == null and cfg.ui_bundle == null) return false;
     const head = std.mem.startsWith(u8, req, "HEAD ");
     if ((!head and !std.mem.startsWith(u8, req, "GET ")) or !isAllowedLocalOrigin(req)) return false;
     const route = requestPath(req);
@@ -1566,30 +1568,36 @@ fn serveStatic(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd:
         sendHttp(fd, "404 Not Found", "text/plain", "");
         return true;
     }
+    if (cfg.ui_dir) |root| {
+        const io = cfg.io orelse return false;
+        serveDisk(alloc, io, root, relative, head, fd);
+    } else serveEmbedded(alloc, cfg.ui_bundle.?, req, relative, head, fd);
+    return true;
+}
+
+fn serveDisk(alloc: std.mem.Allocator, io: std.Io, root: std.Io.Dir, relative: []const u8, head: bool, fd: std.c.fd_t) void {
     const asset = static_ui.resolve(io, root, relative) catch {
         sendHttp(fd, "404 Not Found", "text/plain", "");
-        return true;
+        return;
     };
     defer asset.file.close(io);
 
-    // The pinned SvelteKit index infers its mount point from the request URL.
-    // Keep its assets and API calls at the server root on fallback paths.
     var rewritten: ?[]u8 = null;
     defer if (rewritten) |html| alloc.free(html);
     if (asset.index and asset.size <= 128 * 1024) {
-        rewritten = rootSpaIndex(alloc, io, asset) catch return true;
+        rewritten = rootSpaIndex(alloc, io, asset) catch return;
     }
 
     var header_buf: [512]u8 = undefined;
     const size = if (rewritten) |html| html.len else asset.size;
-    const header = std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\n\r\n", .{
-        asset.mime, size, static_ui.headers,
-    }) catch return true;
-    writeAll(fd, header) catch return true;
-    if (head) return true;
+    const header = std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}{s}Connection: close\r\n\r\n", .{
+        asset.mime, size, static_ui.headers, static_ui.cacheControl(if (asset.index) "index.html" else relative),
+    }) catch return;
+    writeAll(fd, header) catch return;
+    if (head) return;
     if (rewritten) |html| {
         writeAll(fd, html) catch {};
-        return true;
+        return;
     }
     var buffer: [64 * 1024]u8 = undefined;
     var offset: u64 = 0;
@@ -1599,7 +1607,33 @@ fn serveStatic(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd:
         writeAll(fd, buffer[0..n]) catch break;
         offset += n;
     }
-    return true;
+}
+
+/// Sends the stored gzip as is when the client takes it, else inflates on the way out.
+fn serveEmbedded(alloc: std.mem.Allocator, bundle: *const ui_embed.Bundle, req: []const u8, relative: []const u8, head: bool, fd: std.c.fd_t) void {
+    const e = bundle.resolve(relative) orelse {
+        sendHttp(fd, "404 Not Found", "text/plain", "");
+        return;
+    };
+    const gz = e.gzipped and ui_embed.acceptsGzip(req);
+    var header_buf: [512]u8 = undefined;
+    const header = std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}{s}{s}{s}Connection: close\r\n\r\n", .{
+        e.mime,                                       if (gz) e.bytes.len else e.size,
+        if (gz) "Content-Encoding: gzip\r\n" else "", if (e.gzipped) "Vary: Accept-Encoding\r\n" else "",
+        static_ui.headers,                            static_ui.cacheControl(e.path),
+    }) catch return;
+    writeAll(fd, header) catch return;
+    if (head) return;
+    if (gz or !e.gzipped) return writeAll(fd, e.bytes) catch {};
+    const z = alloc.create(ui_embed.Inflater) catch return;
+    defer alloc.destroy(z);
+    z.init(e.bytes);
+    var buf: [16 * 1024]u8 = undefined;
+    while (true) {
+        const n = z.read(&buf) catch return;
+        if (n == 0) return;
+        writeAll(fd, buf[0..n]) catch return;
+    }
 }
 
 const static_api_names = std.StaticStringMap(void).initComptime(.{
@@ -1610,13 +1644,7 @@ fn rootSpaIndex(alloc: std.mem.Allocator, io: std.Io, asset: static_ui.Asset) !?
     const data = try alloc.alloc(u8, @intCast(asset.size));
     defer alloc.free(data);
     const n = try asset.file.readPositionalAll(io, data, 0);
-    const bootstrap = "new URL('.', location).pathname.slice(0, -1)";
-    if (std.mem.indexOf(u8, data[0..n], bootstrap) == null) return null;
-    const rooted = try std.mem.replaceOwned(u8, alloc, data[0..n], bootstrap, "\"\"");
-    defer alloc.free(rooted);
-    const imports = try std.mem.replaceOwned(u8, alloc, rooted, "import(\"./_app/", "import(\"/_app/");
-    defer alloc.free(imports);
-    return try std.mem.replaceOwned(u8, alloc, imports, "<head>", "<head><base href=\"/\">");
+    return static_ui.rootIndex(alloc, data[0..n]);
 }
 
 fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
@@ -2250,6 +2278,14 @@ test "GET / serves the web UI" {
 }
 
 fn expectSocketResponse(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, status: []const u8, body_fragment: []const u8) !void {
+    const response = try socketResponse(alloc, cfg, req);
+    defer alloc.free(response);
+    try std.testing.expectStringStartsWith(response, "HTTP/1.1 ");
+    try std.testing.expectStringStartsWith(response["HTTP/1.1 ".len..], status);
+    try std.testing.expect(std.mem.indexOf(u8, response, body_fragment) != null);
+}
+
+fn socketResponse(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) ![]u8 {
     var fds: [2]std.c.fd_t = undefined;
     try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
     defer _ = std.c.close(fds[1]);
@@ -2257,7 +2293,7 @@ fn expectSocketResponse(alloc: std.mem.Allocator, cfg: ServerConfig, req: []cons
     _ = std.c.close(fds[0]);
 
     var response: std.ArrayList(u8) = .empty;
-    defer response.deinit(alloc);
+    errdefer response.deinit(alloc);
     var buf: [1024]u8 = undefined;
     while (true) {
         const n = std.c.read(fds[1], &buf, buf.len);
@@ -2265,9 +2301,7 @@ fn expectSocketResponse(alloc: std.mem.Allocator, cfg: ServerConfig, req: []cons
         if (n < 0) return error.SocketReadFailed;
         try response.appendSlice(alloc, buf[0..@intCast(n)]);
     }
-    try std.testing.expectStringStartsWith(response.items, "HTTP/1.1 ");
-    try std.testing.expectStringStartsWith(response.items["HTTP/1.1 ".len..], status);
-    try std.testing.expect(std.mem.indexOf(u8, response.items, body_fragment) != null);
+    return response.toOwnedSlice(alloc);
 }
 
 /// The slot the last request ran on (`active` is null again once it has finished).
@@ -2689,4 +2723,53 @@ test "external UI sends an asset larger than the socket and file buffers" {
     const boundary = std.mem.indexOf(u8, response.items, "\r\n\r\n") orelse return error.MissingHeaders;
     try std.testing.expect(std.mem.indexOf(u8, response.items[0..boundary], "Content-Type: application/wasm") != null);
     try std.testing.expectEqualSlices(u8, data, response.items[boundary + 4 ..]);
+}
+
+test "embedded UI: gzip when accepted, inflated otherwise, SPA fallback, caching, --ui override" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cfg: ServerConfig = .{ .io = io, .ui_bundle = &ui_embed.test_bundle, .api_key = "k" };
+    const js = @embedFile("../testdata/ui/_app/immutable/app.abc123.js");
+    const app = ui_embed.test_bundle.get("_app/immutable/app.abc123.js").?;
+    const get = "GET /_app/immutable/app.abc123.js HTTP/1.1\r\nHost: localhost\r\n";
+
+    const gz = try socketResponse(alloc, cfg, get ++ "Accept-Encoding: gzip, br\r\n\r\n");
+    defer alloc.free(gz);
+    const gz_body = gz[(std.mem.indexOf(u8, gz, "\r\n\r\n") orelse return error.MissingHeaders) + 4 ..];
+    try std.testing.expect(std.mem.indexOf(u8, gz, "Content-Encoding: gzip\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gz, "Vary: Accept-Encoding\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gz, "Content-Type: text/javascript") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gz, "immutable") != null);
+    try std.testing.expectEqualSlices(u8, app.bytes, gz_body);
+
+    const plain = try socketResponse(alloc, cfg, get ++ "\r\n");
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Content-Encoding") == null);
+    try std.testing.expectStringEndsWith(plain, js);
+    var len_buf: [64]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, plain, try std.fmt.bufPrint(&len_buf, "Content-Length: {d}\r\n", .{js.len})) != null);
+
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "GET /", "200", "<base href=\"/\">" },
+        .{ "GET /chat/abc?x=1", "200", "Cache-Control: no-cache" },
+        .{ "GET /licenses/llama-ui.txt", "200", "MIT License" },
+        .{ "HEAD /licenses/llama-ui.txt", "200", "Content-Length: 24\r\n" },
+        .{ "GET /_app/immutable/missing.js", "404", "" },
+        .{ "GET /../x", "400", "" },
+        .{ "GET /props", "401", "authentication_error" },
+    };
+    for (cases) |case| {
+        const req = try std.fmt.allocPrint(alloc, "{s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{case[0]});
+        defer alloc.free(req);
+        try expectSocketResponse(alloc, cfg, req, case[1], case[2]);
+    }
+
+    // a directory (--ui) wins over the bundle
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "index.html", .data = "<p>from disk</p>" });
+    var with_dir = cfg;
+    with_dir.ui_dir = tmp.dir;
+    try expectSocketResponse(alloc, with_dir, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", "200", "from disk");
+    try expectSocketResponse(alloc, with_dir, "GET /licenses/llama-ui.txt HTTP/1.1\r\nHost: localhost\r\n\r\n", "404", "");
 }

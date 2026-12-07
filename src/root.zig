@@ -35,6 +35,7 @@ pub const sampler = @import("tok/sampler.zig");
 pub const http = @import("server/http.zig");
 pub const responses = @import("server/responses.zig");
 pub const stops = @import("server/stops.zig");
+pub const ui_embed = @import("server/ui_embed.zig");
 pub const launch = @import("cli/launch.zig");
 pub const pull = @import("cli/pull.zig");
 pub const pull_mtp = @import("cli/pull_mtp.zig");

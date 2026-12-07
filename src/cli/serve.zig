@@ -2,6 +2,7 @@ const std = @import("std");
 const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
 const http = @import("../server/http.zig");
+const ui_embed = @import("../server/ui_embed.zig");
 const sampler = @import("../tok/sampler.zig");
 const config = @import("../config.zig");
 const wizard = @import("wizard.zig");
@@ -77,14 +78,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // default: where `zn pull` puts the checkpoint
     const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
 
+    // UI: --ui DIR, else the bundle compiled in, else ~/.zinc/ui (older installs), else the built-in page
+    const bundle: ?*const ui_embed.Bundle = if (ui_embed.embedded.entries.len > 0) &ui_embed.embedded else null;
     const default_ui = try std.fmt.allocPrint(arena, "{s}/.zinc/ui", .{home});
-    const ui_dir: ?std.Io.Dir = std.Io.Dir.cwd().openDir(io, ui_path orelse default_ui, .{}) catch |e| blk: {
+    const ui_dir: ?std.Io.Dir = if (ui_path == null and bundle != null) null else std.Io.Dir.cwd().openDir(io, ui_path orelse default_ui, .{}) catch |e| blk: {
         if (ui_path == null and e == error.FileNotFound) break :blk null;
         try err.print("zn serve: cannot open UI directory '{s}' ({s})\n", .{ ui_path orelse default_ui, @errorName(e) });
         try err.flush();
         return usage;
     };
     defer if (ui_dir) |d| d.close(io);
+    if (ui_dir != null) try out.print("zn serve: chat UI from {s}\n", .{ui_path orelse default_ui}) else if (bundle != null) try out.print("zn serve: chat UI built in ({d} files)\n", .{bundle.?.entries.len});
 
     var ckpt = load.open(io, gpa, model_dir) catch |e| {
         try err.print("zn serve: cannot open checkpoint in '{s}' ({s}) {s}\n", .{ model_dir, @errorName(e), engine.diag.last });
@@ -158,6 +162,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     try http.serve(gpa, .{
         .io = io,
         .ui_dir = ui_dir,
+        .ui_bundle = bundle,
         .max_tokens = 8192, // agents often send no limit; their replies run long
         .port = port,
         .read_timeout_ms = read_timeout_s * 1000,
