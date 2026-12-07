@@ -250,9 +250,8 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
         }
     };
     var job: Job = .{ .c = c, .st = st, .bp = bp, .sel = sel, .aq = aq[0..H], .sum = sum[0 .. H / 128], .scale = scale };
-    const t0 = Gpu.now();
+    // (timed by the caller, moe.step)
     if (st.pool) |pl| pl.run(sel.len, &job, Job.work) else for (0..sel.len) |i| Job.work(&job, i);
-    st.expert_ns += Gpu.now() - t0;
 }
 
 /// One expert: y = down(silu(gate) * up) with int8 activations.
