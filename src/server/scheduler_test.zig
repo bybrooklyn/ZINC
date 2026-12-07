@@ -636,7 +636,12 @@ test "scheduler: a stop ends decoding and prefilling streams at the next tick, r
     };
     defer for (&cs) |*c| c.got.deinit(gpa);
     var ts: [3]std.Thread = undefined;
-    for (&cs, 0..) |*c, i| ts[i] = try std.Thread.spawn(.{}, Client.run, .{ c, s, &rig.model });
+    s.hold.store(true, .release); // the short one admitted first: it decodes, the others prefill
+    for (&cs, 0..) |*c, i| {
+        ts[i] = try std.Thread.spawn(.{}, Client.run, .{ c, s, &rig.model });
+        while (s.waiting() < i + 1) std.Thread.yield() catch {};
+    }
+    s.hold.store(false, .release);
     while (@atomicLoad(usize, &cs[0].got.items.len, .acquire) < 3) std.Thread.yield() catch {};
     shutdown.request();
     for (ts) |t| t.join();
