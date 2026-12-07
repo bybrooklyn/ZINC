@@ -2798,6 +2798,59 @@ test "streamed turns of one conversation come back to its slot" {
     try std.testing.expectEqual(@as(u64, 0), sl.evictions);
 }
 
+test "Ctrl+C mid-stream: each API's stream gets its normal end" {
+    var previous: std.c.Sigaction = undefined;
+    try ignoreSigpipe(&previous);
+    defer _ = std.c.sigaction(.PIPE, &previous, null);
+    const alloc = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    const vocab = try alloc.alloc([]const u8, model.cfg.vocab_size);
+    defer alloc.free(vocab);
+    @memset(vocab, "Z");
+    var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
+    defer tok.deinit();
+    const Peer = struct { // asks for the stop at the first token, then reads to the end
+        fn run(fd: std.c.fd_t, got: *std.ArrayList(u8)) void {
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = std.c.read(fd, &buf, buf.len);
+                if (n <= 0) return;
+                got.appendSlice(std.testing.allocator, buf[0..@intCast(n)]) catch return;
+                if (std.mem.indexOfScalar(u8, buf[0..@intCast(n)], 'Z') != null) shutdown.request();
+            }
+        }
+    };
+    var ids = [_]u32{ 11, 22, 33, 44, 55 };
+    const gp: ReqGenParams = .{ .max_tokens = 4000, .sample = .{} };
+    const ends = [_][]const u8{ "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", "\"status\":\"completed\"" };
+    inline for (.{ streamLiveAnthropic, streamLiveResponsesNoNs }, ends) |stream, end| {
+        defer shutdown.reset();
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(alloc);
+        const peer = try std.Thread.spawn(.{}, Peer.run, .{ fds[1], &got });
+        const before = session.tokens_generated;
+        const result = stream(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = false }, gp);
+        _ = std.c.close(fds[0]);
+        peer.join();
+        _ = std.c.close(fds[1]);
+        try result;
+        try std.testing.expect(session.tokens_generated - before < gp.max_tokens);
+        try std.testing.expect(std.mem.indexOf(u8, got.items, end) != null);
+    }
+}
+
+fn streamLiveResponsesNoNs(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
+    return streamLiveResponses(fd, alloc, lm, tok, prompt, gp, &.{});
+}
+
 test "live streams stop on peer close and the fixture session can generate again" {
     var previous: std.c.Sigaction = undefined;
     try ignoreSigpipe(&previous);
