@@ -25,6 +25,8 @@ pub const Options = struct {
     boundary: ?u32 = null,
     /// The MTP head: each slot drafts with a copy of its own (settings.speculative's depth).
     mtp: ?*engine.Mtp = null,
+    /// Conversations idle this long are saved (slots' conv store), checked when idle.
+    conv_idle_ns: u64 = 5 * 60 * std.time.ns_per_s,
 };
 
 pub const Scheduler = struct {
@@ -48,6 +50,8 @@ pub const Scheduler = struct {
     quit: std.atomic.Value(bool) = .init(false),
     hold: std.atomic.Value(bool) = .init(false), // tests: no ticks while set
     work: std.atomic.Mutex = .unlocked, // held for each tick, or by `pause`
+    drain: std.atomic.Value(bool) = .init(false), // shutting down: requests end now
+    swept: u64 = 0, // when idle conversations were last looked at
     thread: ?std.Thread = null,
     owed: i64 = 0, // decode time owed to the streams after prefill chunks (ns)
     // figures for /health
@@ -96,6 +100,12 @@ pub const Scheduler = struct {
 
     pub fn start(s: *Scheduler) !void {
         s.thread = try std.Thread.spawn(.{}, loop, .{s});
+    }
+
+    /// End every request now (their states stay consistent), then stop.
+    pub fn shutdown(s: *Scheduler) void {
+        s.drain.store(true, .release);
+        s.stop();
     }
 
     pub fn stop(s: *Scheduler) void {
@@ -161,6 +171,10 @@ pub const Scheduler = struct {
                     continue;
                 }
             }
+            if (s.active.items.len == 0 and now(s.io) -% s.swept > std.time.ns_per_s) {
+                s.slots.saveIdle(s.opts.conv_idle_ns);
+                s.swept = now(s.io);
+            }
             std.Io.sleep(s.io, .fromMicroseconds(@min(5000, @as(u64, 100) << idle)), .awake) catch {};
             idle = @min(idle + 1, 6);
         }
@@ -168,6 +182,7 @@ pub const Scheduler = struct {
 
     /// One unit of work; false when there was none.
     pub fn tick(s: *Scheduler) bool {
+        if (s.drain.load(.acquire)) for (s.active.items) |t| t.cancel.store(true, .release);
         s.admit();
         var i: usize = 0;
         while (i < s.active.items.len) {
@@ -201,6 +216,10 @@ pub const Scheduler = struct {
         defer list.deinit(s.gpa);
         var n: usize = 0; // those that wait stay at the front
         for (list.items) |t| {
+            if (s.drain.load(.acquire)) {
+                s.done(t, error.ShuttingDown);
+                continue;
+            }
             const slot = s.slots.pickIndex(t.prompt, t.images) catch |e| {
                 if (e == error.AllBusy) { // a seat frees one soon
                     list.items[n] = t;

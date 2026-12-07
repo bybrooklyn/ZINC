@@ -15,6 +15,7 @@ const gov = @import("../gov/governor.zig");
 const hal = @import("../gpu/hal.zig");
 const ple = @import("../engine/ple.zig");
 const shutdown = @import("../sys/shutdown.zig");
+const conv_setup = @import("conv_setup.zig");
 
 /// Where scripts/get-ui.sh installs the chat UI.
 fn defaultUiDir(io: std.Io, arena: std.mem.Allocator, home: []const u8) ![]const u8 {
@@ -50,6 +51,9 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
 /// --sessions N: conversations kept at once (default 3), each with its own state, within
 /// half the RAM free after loading (server/slots.zig).
 /// Their requests decode together in one batch (server/scheduler.zig), drafts included.
+/// --conv-budget GB (default 20, 0: off): conversations idle --conv-idle MIN (default 5),
+/// evicted or open at shutdown (SIGINT/SIGTERM) are saved to <data dir>/cache/conv and
+/// restored when a prompt extends one (engine/conv_store.zig).
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
@@ -71,6 +75,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var queue_timeout_s: u32 = 600;
     var n_sessions: usize = 3;
     var image_px: ?usize = null; // unset: vision_input.budget
+    var conv_gb: u64 = conv_setup.default_budget_gb;
+    var conv_idle_min: u64 = conv_setup.default_idle_min;
     var api_key: ?[]const u8 = if (std.c.getenv("ZINC_API_KEY")) |k| std.mem.span(k) else null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -94,7 +100,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (i + 1 >= args.len) return usage;
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, engine.image.min_pixels, engine.image.max_pixels) else return usage;
+        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return usage else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return usage) else return usage;
     }
     if (spec_n == 0) mtp_path = null;
     const lookup_depth = spec_n orelse if (mtp_path == null) engine.spec.default_lookup_depth else 0;
@@ -178,15 +184,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         };
     }
     sp.mark("mtp");
-    // long prompts' states go to ~/.zinc/cache, keyed to these weights and experts file
-    var vh = std.hash.Wyhash.init(engine.xfile.fingerprint(&model));
-    vh.update(xbytes[0..@min(xbytes.len, 4096)]);
-    // ZINC_PLE_CODEC, or an extract in a codec (the same rows)
-    for (model.layers) |*l| if (l.ple) |p| {
-        const ext = if (p.tables.len != 0 and !load.isPackage(&ckpt)) p.tables[0].codec else null;
-        if (p.recode orelse ext) |c| vh.update(@tagName(c));
-    };
-    settings.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/{s}/cache", .{ home, config.dataDirName(io, home) }), .variant = vh.final() };
+    // long prompts' states go to ~/.zinc/cache, conversations to cache/conv, keyed to
+    // these weights and experts file
+    const variant = conv_setup.variant(&ckpt, &model, xbytes);
+    settings.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/{s}/cache", .{ home, config.dataDirName(io, home) }), .variant = variant };
+    settings.conv = try conv_setup.store(io, arena, gpa, home, variant, conv_gb);
     settings.gpu = gpu;
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
@@ -232,7 +234,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // continuous batching (drafts too: each slot its own MTP head, rounds batched);
     // ZINC_SERIAL=1 serves one request at a time instead
     const sched: ?*Scheduler = if (std.c.getenv("ZINC_SERIAL") == null)
-        try Scheduler.create(gpa, io, &sessions, .{ .prefix_budget = budget / 4, .boundary = tok.special_to_id.get("<|im_end|>"), .mtp = if (mtp.head) |*h| h else null })
+        try Scheduler.create(gpa, io, &sessions, .{ .prefix_budget = budget / 4, .boundary = tok.special_to_id.get("<|im_end|>"), .mtp = if (mtp.head) |*h| h else null, .conv_idle_ns = conv_idle_min * 60 * std.time.ns_per_s })
     else
         null;
     defer if (sched) |s| s.destroy();
@@ -280,6 +282,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .experts_mode = load.experts_mode,
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
     }, out);
+    // stopped: the requests have ended; the scheduler goes, then the conversations are saved
+    if (sched) |s| s.shutdown();
+    if (settings.conv != null) {
+        try out.print("zn serve: saving conversations\n", .{});
+        try out.flush();
+        sessions.saveAll();
+    }
     if (!clean) { // a reply still holds the model: skip the frees, the OS takes it all back
         try out.writeAll("zn serve: a request did not stop in time; exiting without cleanup\n");
         try out.flush();

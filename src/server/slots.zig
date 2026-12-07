@@ -25,6 +25,8 @@ pub const Settings = struct {
     gpu: @FieldType(engine.State, "gpu") = null,
     dev: @FieldType(engine.State, "dev") = null,
     prefill_chunk: usize = 512,
+    /// Saved conversations: idle, evicted and shut-down slots go there (Session.saveConv).
+    conv: @FieldType(Session, "conv") = null,
 };
 
 /// A slot's figures as of its last request (read by /health without the model lock).
@@ -36,6 +38,7 @@ pub const Stat = struct {
     reused: usize = 0, // prompt tokens the last request skipped
     requests: u64 = 0,
     used: u64 = 0, // LRU tick
+    used_ns: u64 = 0, // wall clock at the last release (idle saves)
     gen: u64 = 0, // the session's counters, summed into the totals
     reuses: u64 = 0,
     loads: u64 = 0,
@@ -176,6 +179,7 @@ pub const Slots = struct {
         s.max_context = c.max_context;
         s.speculative = c.speculative;
         s.disk = c.disk;
+        s.conv = c.conv;
         s.output = c.output;
         s.st.gpu = c.gpu;
         s.st.dev = c.dev;
@@ -191,10 +195,11 @@ pub const Slots = struct {
         self.take();
         defer self.lock.unlock();
         const st = &self.stats[i];
-        st.* = .{ .live = true, .tokens = s.history.items.len, .kv_bytes = kv, .state_bytes = fixed, .reused = s.reused_tokens, .requests = st.requests + 1, .used = st.used, .gen = s.tokens_generated, .reuses = s.prefix_reuses, .loads = s.disk_loads };
+        st.* = .{ .live = true, .tokens = s.history.items.len, .kv_bytes = kv, .state_bytes = fixed, .reused = s.reused_tokens, .requests = st.requests + 1, .used = st.used, .used_ns = nowNs(), .gen = s.tokens_generated, .reuses = s.prefix_reuses, .loads = s.disk_loads };
     }
 
     fn evict(self: *Slots, i: usize) void {
+        self.sessions[i].?.saveConv();
         self.sessions[i].?.deinit();
         self.sessions[i] = null;
         self.take();
@@ -206,6 +211,23 @@ pub const Slots = struct {
         self.retired.loads += st.loads;
         self.evictions += 1;
         self.stats[i] = .{};
+    }
+
+    /// Save the conversations idle for `idle_ns` (none busy is touched; the caller owns
+    /// the sessions, as the scheduler thread does).
+    pub fn saveIdle(self: *Slots, idle_ns: u64) void {
+        const now = nowNs();
+        for (self.sessions, 0..) |*s, i| if (s.*) |*x| {
+            self.take();
+            const ok = !self.busy[i] and self.stats[i].used_ns + idle_ns <= now;
+            self.lock.unlock();
+            if (ok) x.saveConv();
+        };
+    }
+
+    /// Save every conversation not being served (shutdown).
+    pub fn saveAll(self: *Slots) void {
+        self.saveIdle(0);
     }
 
     /// Bytes the live slots hold now (walks the states: under the model lock only).
@@ -257,9 +279,14 @@ pub const Slots = struct {
             try out.print(alloc, "{s}{{\"slot\":{d},\"live\":{},\"tokens\":{d},\"kv_bytes\":{d},\"state_bytes\":{d},\"reused_tokens\":{d},\"requests\":{d},\"last_used\":{d}}}", .{ if (i > 0) "," else "", i, st.live, st.tokens, st.kv_bytes, st.state_bytes, st.reused, st.requests, st.used });
         }
         try out.print(alloc, "],\"session_bytes\":{d},\"session_budget\":{d},\"session_evictions\":{d},\"prefix_reuses\":{d},\"disk_cache_loads\":{d},\"tokens_generated\":{d}", .{ held, self.budget, self.evictions, t.reuses, t.loads, t.gen });
+        if (self.settings.conv) |c| try out.print(alloc, ",\"conv_saves\":{d},\"conv_loads\":{d}", .{ c.saves.load(.monotonic), c.loads.load(.monotonic) });
         return out.toOwnedSlice(alloc);
     }
 };
+
+fn nowNs() u64 {
+    return @intCast(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake).nanoseconds);
+}
 
 /// Whether the first `spans` images in s's state are the prompt's images before `upto`, as
 /// Session checks before reusing (pad tokens are the same for every image).
@@ -350,4 +377,5 @@ pub fn availableRam(io: std.Io) usize {
 
 test {
     _ = @import("slots_test.zig");
+    _ = @import("conv_slots_test.zig");
 }
