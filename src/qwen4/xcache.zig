@@ -11,6 +11,9 @@ const bpx = @import("bpx.zig");
 const Ptr = hal.DevPtr;
 const G = 128;
 pub const max_hits = 8;
+/// A fill converts and uploads 1.6 MB on the main thread mid-token (~0.2-1 ms): at most this
+/// many a token, so admission cannot churn on the critical path.
+const fills_per_token = 2;
 
 pub const XCache = struct {
     gpa: std.mem.Allocator,
@@ -40,6 +43,8 @@ pub const XCache = struct {
     k: [4]hal.Func,
     hits: u64 = 0,
     lookups: u64 = 0,
+    fills: u64 = 0,
+    fills_left: u32 = fills_per_token,
 
     fn rowBytes(cols: usize) usize {
         return cols / 2 + cols / G * 2;
@@ -108,14 +113,22 @@ pub const XCache = struct {
         return @intCast(s);
     }
 
+    /// At the start of a token: refill the budget of fills.
+    pub fn beginToken(x: *XCache) void {
+        x.fills_left = fills_per_token;
+    }
+
     /// After a miss: on the expert's second miss, put it in the layer's least recently used slot.
     pub fn missed(x: *XCache, li: usize, e: usize, bp: bpx.Layer) !void {
         const i = li * x.experts + e;
+        if (x.fills_left == 0) return;
         if (x.misses[i] < 1) {
             x.misses[i] += 1;
             return;
         }
         x.misses[i] = 0;
+        x.fills_left -= 1;
+        x.fills += 1;
         var victim = li * x.quota;
         for (li * x.quota..(li + 1) * x.quota) |s| {
             if (x.used[s] < x.used[victim]) victim = s;

@@ -177,7 +177,7 @@ pub const Dev = struct {
 
     pub fn deinit(d: *Dev) void {
         if (d.xc) |x| {
-            if (x.lookups > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of expert uses served from VRAM\n", .{ x.quota, 100 * @as(f64, @floatFromInt(x.hits)) / @as(f64, @floatFromInt(x.lookups)) });
+            if (x.lookups > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of expert uses served from VRAM, {d} fills\n", .{ x.quota, 100 * @as(f64, @floatFromInt(x.hits)) / @as(f64, @floatFromInt(x.lookups)), x.fills });
             x.deinit();
         }
         d.pf.free(d);
@@ -479,6 +479,7 @@ pub const Dev = struct {
         model.embed.row(token, st.x[0..H]);
         for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
         try gpu.put(d.streams, st.streams);
+        if (d.xc) |x| x.beginToken();
         st.rope(st.pos, st.cos, st.sin);
         for (model.layers, st.layers) |*layer, *ls| { // n-gram rows: start reading before layer 0
             if (layer.ple) |*p| ple.prefetch(c, p, &ls.ple.?, token);
