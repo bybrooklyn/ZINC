@@ -1920,3 +1920,140 @@ extern "C" __global__ void __launch_bounds__(1024) k_xc_act_rot(const float *gu,
     for (unsigned j = threadIdx.x; j < I; j += blockDim.x) s[j] = siluf(row[j]) * row[I + j] * rotSign(seed, j);
     rotQuant(s, I, aq + (size_t)i * I, as + (size_t)i * (I / 64), rsqrtf((float)I));
 }
+
+// R x as int8 per 64 for n vectors of `cols` (one block each).
+extern "C" __global__ void __launch_bounds__(1024) k_rot_quant_xn(const float *x, signed char *xq, float *xs, unsigned cols, unsigned seed) {
+    __shared__ float s[ROT_MAX];
+    size_t b = blockIdx.x;
+    for (unsigned i = threadIdx.x; i < cols; i += blockDim.x) s[i] = x[b * cols + i] * rotSign(seed, i);
+    rotQuant(s, cols, xq + b * cols, xs + b * (cols / 64), rsqrtf((float)cols));
+}
+
+// ---- prefill's routed experts streamed through VRAM (src/engine/xpf.zig) ----
+// A piece holds some experts of a layer in the file's own layout: BP3 gate_up tiles, their
+// f16 scales, Q4 down tiles, their scales. A work item (expert in the piece, first slot,
+// slot count) is up to 32 of one expert's slots, sorted by expert; a block does 64 rows of
+// one item. Codes go in as 2c - (L-1) (int8, odd -7..7 or -15..15) with half the scale.
+
+#define XP_TN 32
+#define XP_S 144
+
+// byte i = bit i of b
+__device__ __forceinline__ unsigned long long spread8(unsigned b) {
+    unsigned long long v = (unsigned long long)(b & 0xff) * 0x0101010101010101ull & 0x8040201008040201ull;
+    return ((v + 0x7f7f7f7f7f7f7f7full) >> 7) & 0x0101010101010101ull;
+}
+
+template <bool BP3>
+__device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
+                                       const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols) {
+    const unsigned TB = BP3 ? 384 : 512;
+    __shared__ __align__(16) unsigned char raw[8 * 512];
+    __shared__ __align__(16) signed char sW[64 * XP_S];
+    __shared__ __align__(16) signed char sX[XP_TN * XP_S];
+    __shared__ float sws[64], sxs[2 * XP_TN];
+    __shared__ unsigned srow[XP_TN];
+    uint4 it = work[blockIdx.y];
+    unsigned tid = threadIdx.x, ng = cols / 128, rt0 = blockIdx.x * 8;
+    const unsigned char *m = w + (size_t)it.x * (rows / 8) * ng * TB;
+    const unsigned short *ms = sc + (size_t)it.x * rows * ng;
+    if (tid < XP_TN) srow[tid] = tid < it.z ? (order ? order[it.y + tid] / k : it.y + tid) : 0xffffffffu;
+    __syncthreads();
+    unsigned tr = tid & 31, tt = tid >> 5;
+    float acc[2][4];
+#pragma unroll
+    for (int r = 0; r < 2; r++)
+#pragma unroll
+        for (int q = 0; q < 4; q++) acc[r][q] = 0.f;
+    for (unsigned g = 0; g < ng; g++) {
+        for (unsigned i = tid; i < 8 * TB / 16; i += 256) {
+            unsigned t = i / (TB / 16), o = i % (TB / 16);
+            ((int4 *)raw)[i] = ((const int4 *)(m + ((size_t)(rt0 + t) * ng + g) * TB))[o];
+        }
+        {
+            unsigned t = tid >> 3, c = tid & 7;
+            int4 v = make_int4(0, 0, 0, 0);
+            if (srow[t] != 0xffffffffu) v = *(const int4 *)(xq + (size_t)srow[t] * cols + g * 128 + c * 16);
+            *(int4 *)(sX + t * XP_S + c * 16) = v;
+        }
+        if (tid < 64) {
+            sws[tid] = 0.5f * __half2float(__ushort_as_half(ms[((size_t)(rt0 + (tid >> 3)) * ng + g) * 8 + (tid & 7)]));
+        } else if (tid < 64 + 2 * XP_TN) {
+            unsigned j = tid - 64, t = j >> 1;
+            sxs[j] = srow[t] != 0xffffffffu ? xs[(size_t)srow[t] * (cols / 64) + g * 2 + (j & 1)] : 0.f;
+        }
+        __syncthreads();
+        for (unsigned i = tid; i < 64 * 16; i += 256) {
+            unsigned r = i >> 4, s = i & 15, rt = r >> 3, rr = r & 7, lo, hi;
+            if (BP3) {
+                const unsigned char *p = raw + rt * 384 + s * 24 + (rr >> 2) * 12 + (rr & 3);
+                unsigned long long c = spread8(p[0]) | spread8(p[4]) << 1 | spread8(p[8]) << 2;
+                lo = __vsub4((unsigned)c << 1, 0x07070707u);
+                hi = __vsub4((unsigned)(c >> 32) << 1, 0x07070707u);
+            } else {
+                unsigned v = *(const unsigned *)(raw + rt * 512 + s * 32 + rr * 4);
+                unsigned a = v & 0x0F0F0F0Fu, b = (v >> 4) & 0x0F0F0F0Fu;
+                lo = __vsub4(__byte_perm(a, b, 0x5140) << 1, 0x0F0F0F0Fu);
+                hi = __vsub4(__byte_perm(a, b, 0x7362) << 1, 0x0F0F0F0Fu);
+            }
+            *(uint2 *)(sW + r * XP_S + s * 8) = make_uint2(lo, hi);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            int ai[2][4];
+#pragma unroll
+            for (int r = 0; r < 2; r++)
+#pragma unroll
+                for (int q = 0; q < 4; q++) ai[r][q] = 0;
+#pragma unroll
+            for (int c = 0; c < 4; c++) {
+                int4 w0 = *(const int4 *)(sW + tr * XP_S + h * 64 + c * 16);
+                int4 w1 = *(const int4 *)(sW + (tr + 32) * XP_S + h * 64 + c * 16);
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    int4 xv = *(const int4 *)(sX + (tt + 8 * q) * XP_S + h * 64 + c * 16);
+                    ai[0][q] = dp4a4(w0, xv, ai[0][q]);
+                    ai[1][q] = dp4a4(w1, xv, ai[1][q]);
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 2; r++)
+#pragma unroll
+                for (int q = 0; q < 4; q++) acc[r][q] += (float)ai[r][q] * sws[tr + 32 * r] * sxs[(tt + 8 * q) * 2 + h];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < 2; r++)
+#pragma unroll
+        for (int q = 0; q < 4; q++) {
+            unsigned t = tt + 8 * q;
+            if (t < it.z) out[(size_t)(it.y + t) * rows + blockIdx.x * 64 + tr + 32 * r] = acc[r][q];
+        }
+}
+
+// gate_up (BP3) of each slot's token: x rows from order[slot] / k
+extern "C" __global__ void __launch_bounds__(256) k_xpf_gu(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
+                                                           const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols) {
+    xpTile<true>(w, sc, work, xq, xs, order, k, out, rows, cols);
+}
+
+// down (Q4) of each slot's activation (row = slot)
+extern "C" __global__ void __launch_bounds__(256) k_xpf_dn(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
+                                                           const float *xs, float *out, unsigned rows, unsigned cols) {
+    xpTile<false>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols);
+}
+
+// y[t] = (acc ? y[t] : 0) + sum over t's slots on the GPU (inv != ~0) of w * yk[inv]
+extern "C" __global__ void k_xpf_sum(const float *yk, const float *w, const unsigned *inv, float *y, unsigned H, unsigned k, unsigned n, unsigned acc) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)n * H) return;
+    unsigned t = i / H, j = i % H;
+    float s = acc ? y[i] : 0.f;
+    for (unsigned q = 0; q < k; q++) {
+        unsigned p = inv[t * k + q];
+        if (p != 0xffffffffu) s += w[t * k + q] * yk[(size_t)p * H + j];
+    }
+    y[i] = s;
+}

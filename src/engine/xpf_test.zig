@@ -1,0 +1,206 @@
+//! Streamed prefill experts (xpf.zig) against the CPU's bitplane kernels, small shapes.
+const std = @import("std");
+const testing = std.testing;
+const bpx = @import("bpx.zig");
+const rot = @import("rot.zig");
+const moe = @import("moe.zig");
+const xpf = @import("xpf.zig");
+const Gpu = @import("gpu.zig").Gpu;
+const Mat = @import("mat.zig").Mat;
+
+const H = 256;
+const I = 128;
+const E = 8;
+const K = 2;
+const L = 3;
+const N = 40;
+const seed = 77;
+
+const Rig = struct {
+    bytes: []align(4096) u8,
+    layers: [L]?bpx.Layer,
+};
+
+/// Three layers in the file layout, the middle one rotated.
+fn rig(a: std.mem.Allocator, rnd: std.Random) !Rig {
+    const l: bpx.Layout = .{ .layers = L, .experts = E, .hidden = H, .inter = I };
+    const bytes = try a.alignedAlloc(u8, .fromByteUnits(4096), l.fileBytes());
+    @memset(bytes, 0);
+    var r: Rig = .{ .bytes = bytes, .layers = undefined };
+    const wg = try a.alloc(f32, 2 * I * H);
+    const wd = try a.alloc(f32, H * I);
+    for (0..L) |li| {
+        const rt: ?rot.Rot = if (li == 1) try rot.Rot.init(a, seed, li, H, I) else null;
+        for (0..E) |e| {
+            for (wg) |*v| v.* = rnd.floatNorm(f32) * 0.05;
+            for (wd) |*v| v.* = rnd.floatNorm(f32) * 0.05;
+            const gs: [*]u16 = @ptrCast(@alignCast(bytes.ptr + l.guScalesAt(li, e)));
+            const ds: [*]u16 = @ptrCast(@alignCast(bytes.ptr + l.dnScalesAt(li, e)));
+            _ = bpx.quantExpertRot(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 3, null, if (rt) |x| x.gu else null, bytes[l.guPlanesAt(li, e)..][0..l.guPlanes()], gs[0..l.guScales()]);
+            _ = bpx.quantExpertRot(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, if (rt) |x| x.dn else null, bytes[l.dnDataAt(li, e)..][0..l.dnData()], ds[0..l.dnScales()]);
+        }
+        r.layers[li] = try bpx.layerAt(a, bytes, l, li, if (li == 1) seed else null);
+    }
+    return r;
+}
+
+const Chunk = struct { b: moe.Batch, x: []f32 };
+
+/// n tokens of random x, each routed to K distinct experts.
+fn chunk(a: std.mem.Allocator, rnd: std.Random, n: usize) !Chunk {
+    var b: moe.Batch = undefined;
+    b.sel = try a.alloc(u32, n * K);
+    b.wts = try a.alloc(f32, n * K);
+    b.order = try a.alloc(u32, n * K);
+    b.start = try a.alloc(u32, E + 1);
+    for (0..n) |t| {
+        const e0 = rnd.uintLessThan(u32, E);
+        b.sel[t * K] = e0;
+        b.sel[t * K + 1] = (e0 + 1 + rnd.uintLessThan(u32, E - 1)) % E;
+        const w = rnd.float(f32);
+        b.wts[t * K] = w;
+        b.wts[t * K + 1] = 1 - w;
+    }
+    moe.sortSlots(&b, n * K, E);
+    const x = try a.alloc(f32, n * H);
+    for (x) |*v| v.* = rnd.floatNorm(f32);
+    return .{ .b = b, .x = x };
+}
+
+/// The CPU's sum over the slots whose expert is in [lo, hi).
+fn cpuRef(a: std.mem.Allocator, l: bpx.Layer, c: Chunk, n: usize, lo: usize, hi: usize) ![]f32 {
+    const out = try a.alloc(f32, n * H);
+    @memset(out, 0);
+    for (0..n * K) |slot| {
+        const e = c.b.sel[slot];
+        if (e < lo or e >= hi) continue;
+        const t = slot / K;
+        var xr: [H]f32 align(64) = c.x[t * H ..][0..H].*;
+        var aq: [H]i8 align(64) = undefined;
+        var sum: [H / 128]i32 = undefined;
+        const s = bpx.quantRot(bpx.guSigns(l), &xr, &aq, &sum);
+        var y: [H]f32 = undefined;
+        bpx.expertTokens(l, e, &.{&aq}, &.{&sum}, &.{s}, I, &.{&y});
+        for (out[t * H ..][0..H], y) |*o, v| o.* += c.b.wts[slot] * v;
+    }
+    return out;
+}
+
+fn relErr(want: []const f32, got: []const f32) f64 {
+    var num: f64 = 0;
+    var den: f64 = 0;
+    for (want, got) |w, g| {
+        num += (w - g) * (w - g);
+        den += w * w;
+    }
+    return @sqrt(num / den);
+}
+
+fn run(gpu: *Gpu, x: *xpf.XPf, a: std.mem.Allocator, r: Rig, c: Chunk, n: usize, li: usize) ![]f32 {
+    const xd = try gpu.allocF32(n * H);
+    defer gpu.freeDev(xd);
+    const yd = try gpu.allocF32(n * H);
+    defer gpu.freeDev(yd);
+    try gpu.put(xd, c.x);
+    try x.launch(li, &c.b, n, xd);
+    const acc = x.eg < E;
+    if (acc) try gpu.put(yd, try cpuRef(a, r.layers[li].?, c, n, x.eg, E));
+    try x.finish(n, yd, acc);
+    const got = try a.alloc(f32, n * H);
+    try gpu.get(got, yd);
+    return got;
+}
+
+test "streamed experts match the CPU's, plain and rotated, pinned and staged, with a CPU share" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(3);
+    const rnd = prng.random();
+    const r = try rig(a, rnd);
+    var worst: f64 = 0;
+    defer std.debug.print("streamed experts vs CPU: relative difference at most {d:.4}\n", .{worst});
+    for ([_]bool{ true, false }) |pin| for ([_]f32{ 0, 0.25 }) |cpu| {
+        const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .pin = pin, .cpu = cpu, .mb = 64 })).?;
+        defer x.deinit();
+        try testing.expectEqual(pin, x.stager == null);
+        // two chunks; the second skips layer 1 (its copies in flight go unused)
+        for (0..2) |round| {
+            const n: usize = if (round == 0) N else 17;
+            try x.begin();
+            for (0..L) |li| {
+                if (round == 1 and li == 1) continue;
+                const c = try chunk(a, rnd, n);
+                const want = try cpuRef(a, r.layers[li].?, c, n, 0, E);
+                const e = relErr(want, try run(gpu, x, a, r, c, n, li));
+                worst = @max(worst, e);
+                if (e >= 0.03) std.debug.print("pin {} cpu {d} layer {d}: relative difference {d:.4}\n", .{ pin, cpu, li, e });
+                try testing.expect(e < 0.03);
+            }
+        }
+    };
+}
+
+fn grantMin(min: u64, _: u64) u64 {
+    return min;
+}
+
+test "the GEMMs decode the tiles exactly; two ring slots from the planner still stream" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(4);
+    const rnd = prng.random();
+    const r = try rig(a, rnd);
+    xpf.planner = grantMin;
+    defer xpf.planner = null;
+    const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3 })).?;
+    defer x.deinit();
+    try testing.expectEqual(@as(usize, 2), x.R);
+    const c = try chunk(a, rnd, N);
+    const l = r.layers[0].?;
+    _ = try run(gpu, x, a, r, c, N, 0);
+    // gate_up and down from the kernels' own int8 inputs, in floats on the host
+    const P = N * K;
+    const xq = try a.alloc(f32, N * H / 4);
+    const xs = try a.alloc(f32, N * H / 64);
+    const gu = try a.alloc(f32, P * 2 * I);
+    const aq = try a.alloc(f32, P * I / 4);
+    const as = try a.alloc(f32, P * I / 64);
+    const yk = try a.alloc(f32, P * H);
+    for ([_][]f32{ xq, xs, gu, aq, as, yk }, [_]u64{ x.xq, x.xs, x.gu, x.aq, x.as, x.yk }) |h, d| try gpu.get(h, d);
+    const xi: []const i8 = @ptrCast(xq);
+    const ai: []const i8 = @ptrCast(aq);
+    var codes: [H]u8 = undefined;
+    for (0..P) |p| {
+        const slot = c.b.order[p];
+        const e = c.b.sel[slot];
+        const t = slot / K;
+        for (0..2 * I) |row| {
+            bpx.bp3Row(&l.gu[e], row, codes[0..H]);
+            const want = dot(codes[0..H], 3.5, l.gu[e].scales_f16, row, xi[t * H ..][0..H], xs[t * H / 64 ..]);
+            try testing.expectApproxEqAbs(want, gu[p * 2 * I + row], 1e-4 * (1 + @abs(want)));
+        }
+        for (0..H) |row| {
+            bpx.q4Row(&l.dn[e], row, codes[0..I]);
+            const want = dot(codes[0..I], 7.5, l.dn[e].scales_f16, row, ai[p * I ..][0..I], as[p * I / 64 ..]);
+            try testing.expectApproxEqAbs(want, yk[p * H + row], 1e-4 * (1 + @abs(want)));
+        }
+    }
+}
+
+fn dot(codes: []const u8, zp: f32, scales: [*]const u16, row: usize, q: []const i8, qs: []const f32) f32 {
+    const ng = codes.len / 128;
+    var s: f64 = 0;
+    for (codes, q, 0..) |cd, v, i| {
+        const w: f32 = @as(f16, @bitCast(bpx.scaleAt(scales, row, i / 128, ng)));
+        s += @as(f64, w * (@as(f32, @floatFromInt(cd)) - zp)) * @as(f64, @as(f32, @floatFromInt(v)) * qs[i / 64]);
+    }
+    return @floatCast(s);
+}

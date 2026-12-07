@@ -54,6 +54,9 @@ extern "c" fn zinc_cuda_event_elapsed(a: Event, b: Event, ms: *f32) bool;
 extern "c" fn zinc_cuda_event_destroy(e: Event) void;
 extern "c" fn zinc_cuda_event_record(e: Event, s: Stream) bool;
 extern "c" fn zinc_cuda_event_sync(e: Event) bool;
+extern "c" fn zinc_cuda_stream_wait_event(s: Stream, e: Event) bool;
+extern "c" fn zinc_cuda_host_register(p: *const anyopaque, bytes: usize) bool;
+extern "c" fn zinc_cuda_host_unregister(p: *const anyopaque) void;
 extern "c" fn zinc_cuda_host_ring_alloc(bytes: usize, out: *HostRing) bool;
 extern "c" fn zinc_cuda_host_ring_free(ring: *HostRing) void;
 extern "c" fn zinc_cuda_load_ptx(ptx_src: [*:0]const u8) Module;
@@ -128,6 +131,17 @@ pub const Backend = struct {
     }
     pub fn syncEvent(e: Event) !void {
         if (!zinc_cuda_event_sync(e)) return error.GpuEventFailed;
+    }
+    /// Later work on s waits for e's last record; the host does not wait.
+    pub fn waitEvent(s: Stream, e: Event) !void {
+        if (!zinc_cuda_stream_wait_event(s, e)) return error.GpuEventFailed;
+    }
+    /// Page-lock host memory in place, for async copies from it.
+    pub fn hostRegister(p: []const u8) bool {
+        return zinc_cuda_host_register(p.ptr, p.len);
+    }
+    pub fn hostUnregister(p: []const u8) void {
+        zinc_cuda_host_unregister(p.ptr);
     }
     pub fn allocHostRing(bytes: usize) !HostRing {
         var r = HostRing{};

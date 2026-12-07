@@ -116,31 +116,34 @@ pub fn attach(model: *Model, bytes: []const u8) !void {
     if (h.fingerprint != xfile.fingerprint(model)) return bad("made from other weights");
     if (bytes.len != l.fileBytes()) return bad("wrong size (damaged or truncated)");
     const a = model.arena.allocator();
-    for (model.layers, 0..) |*layer, li| {
-        const gu = try a.alloc(bp3.Bp3Matrix, l.experts);
-        const dn = try a.alloc(q4.Q4Matrix, l.experts);
-        for (0..l.experts) |e| {
-            gu[e] = .{
-                .rows = 2 * l.inter,
-                .cols = l.hidden,
-                .n_groups = l.hidden / G,
-                .n_row_tiles = l.guTiles(),
-                .planes = @constCast(bytes.ptr + l.guPlanesAt(li, e)),
-                .scales_f16 = @ptrCast(@alignCast(@constCast(bytes.ptr + l.guScalesAt(li, e)))),
-                .zeros_f16 = null,
-            };
-            dn[e] = .{
-                .rows = l.hidden,
-                .cols = l.inter,
-                .n_groups = l.inter / G,
-                .n_row_tiles = l.dnTiles(),
-                .nibbles = @constCast(bytes.ptr + l.dnDataAt(li, e)),
-                .scales_f16 = @ptrCast(@alignCast(@constCast(bytes.ptr + l.dnScalesAt(li, e)))),
-                .zeros_f16 = null,
-            };
-        }
-        layer.moe.bp = .{ .gu = gu, .dn = dn, .rot = if (h.rot == 1) try rot.Rot.init(a, h.rot_seed, li, l.hidden, l.inter) else null };
+    for (model.layers, 0..) |*layer, li| layer.moe.bp = try layerAt(a, bytes, l, li, if (h.rot == 1) h.rot_seed else null);
+}
+
+/// Layer li's experts in a file's bytes (laid out as `l`), inputs rotated by `seed` if given.
+pub fn layerAt(a: std.mem.Allocator, bytes: []const u8, l: Layout, li: usize, seed: ?u64) !Layer {
+    const gu = try a.alloc(bp3.Bp3Matrix, l.experts);
+    const dn = try a.alloc(q4.Q4Matrix, l.experts);
+    for (0..l.experts) |e| {
+        gu[e] = .{
+            .rows = 2 * l.inter,
+            .cols = l.hidden,
+            .n_groups = l.hidden / G,
+            .n_row_tiles = l.guTiles(),
+            .planes = @constCast(bytes.ptr + l.guPlanesAt(li, e)),
+            .scales_f16 = @ptrCast(@alignCast(@constCast(bytes.ptr + l.guScalesAt(li, e)))),
+            .zeros_f16 = null,
+        };
+        dn[e] = .{
+            .rows = l.hidden,
+            .cols = l.inter,
+            .n_groups = l.inter / G,
+            .n_row_tiles = l.dnTiles(),
+            .nibbles = @constCast(bytes.ptr + l.dnDataAt(li, e)),
+            .scales_f16 = @ptrCast(@alignCast(@constCast(bytes.ptr + l.dnScalesAt(li, e)))),
+            .zeros_f16 = null,
+        };
     }
+    return .{ .gu = gu, .dn = dn, .rot = if (seed) |s| try rot.Rot.init(a, s, li, l.hidden, l.inter) else null };
 }
 
 fn bad(msg: []const u8) error{BadExpertsFile} {

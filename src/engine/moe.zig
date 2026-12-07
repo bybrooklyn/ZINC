@@ -239,34 +239,43 @@ pub fn batch(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const B
     for (0..n) |t| axpy(sigmoid(b.scale[t]), b.ys[t * H ..][0..H], out[t * H ..][0..H]);
 }
 
+/// Route n tokens (logits in b.logits) and group their slots by expert (b.order, b.start).
+/// x feeds the calibration and collection hooks only.
+pub fn group(c: *const Config, st: *State, li: usize, b: *const Batch, n: usize, x: []const f32) void {
+    const H = c.hidden_size;
+    const E = c.num_experts;
+    const k = c.top_k;
+    const router_start = st.decodeNow();
+    defer st.timeDecode(.shared_router, router_start);
+    for (0..n) |t| route(c, b.logits[t * E ..][0..E], b.sel[t * k ..][0..k], b.wts[t * k ..][0..k]);
+    if (st.calib) |cb| for (0..n) |t| cb.addToken(li, x[t * H ..][0..H]);
+    if (st.collect) |h| h.tokens(h.ctx, x[0 .. n * H]);
+    sortSlots(b, n * k, E);
+}
+
+/// b.order = slots 0..ns grouped by expert (b.sel); expert e's run from b.start[e].
+pub fn sortSlots(b: *const Batch, ns: usize, E: usize) void {
+    @memset(b.start[0 .. E + 1], 0);
+    for (b.sel[0..ns]) |e| b.start[e + 1] += 1;
+    for (1..E + 1) |e| b.start[e] += b.start[e - 1];
+    var next: [1024]u32 = undefined;
+    std.debug.assert(E <= next.len);
+    @memcpy(next[0..E], b.start[0..E]);
+    for (b.sel[0..ns], 0..) |e, slot| {
+        b.order[next[e]] = @intCast(slot);
+        next[e] += 1;
+    }
+}
+
 /// out = the routed experts' weighted sums for n tokens, the router's logits already in b.logits.
 pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
     const H = c.hidden_size;
     const E = c.num_experts;
     const I = c.moe_inter;
     const k = c.top_k;
-    const router_start = st.decodeNow();
-    for (0..n) |t| route(c, b.logits[t * E ..][0..E], b.sel[t * k ..][0..k], b.wts[t * k ..][0..k]);
-
-    if (st.calib) |cb| for (0..n) |t| cb.addToken(li, x[t * H ..][0..H]);
-    if (st.collect) |h| h.tokens(h.ctx, x[0 .. n * H]);
-
-    st.timeDecode(.shared_router, router_start);
+    group(c, st, li, b, n, x);
     const routed_start = st.decodeNow();
     defer st.timeDecode(.routed, routed_start);
-    // group the n*k (token, expert) slots by expert
-    @memset(b.start, 0);
-    for (b.sel[0 .. n * k]) |e| b.start[e + 1] += 1;
-    for (1..E + 1) |e| b.start[e] += b.start[e - 1];
-    {
-        var next: [1024]u32 = undefined;
-        std.debug.assert(E <= next.len);
-        @memcpy(next[0..E], b.start[0..E]);
-        for (b.sel[0 .. n * k], 0..) |e, slot| {
-            b.order[next[e]] = @intCast(slot);
-            next[e] += 1;
-        }
-    }
 
     const q = !st.bf16_experts and m.q_gate_up != null;
     const W = matmat.W;
@@ -283,7 +292,7 @@ pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *c
     @memset(out[0 .. n * H], 0);
     const t0 = Gpu.now();
     if (m.bp != null and !st.bf16_experts) {
-        bpBatch(c, st, m.bp.?, b, n, x, out);
+        bpBatch(c, st, m.bp.?, b, n, x, out, 0, E);
     } else for (0..E) |e| {
         const slots = b.order[b.start[e]..b.start[e + 1]];
         const ne = slots.len;
@@ -361,9 +370,10 @@ fn expertBp(c: *const Config, bp: bpx.Layer, e: u32, aq: []const i8, sum: []cons
     bpx.gemvDown(&bp.dn[e], aq2[0..I], sum2[0..n2], s2[0..n2], y);
 }
 
-/// Prefill: each active expert on a pool thread, its tokens through the bitplane kernels:
-/// batched (each tile decoded once) from bpx.gemm_min tokens, one by one below.
-fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
+/// Prefill: each active expert of [e_lo, e_hi) on a pool thread, its tokens through the
+/// bitplane kernels: batched (each tile decoded once) from bpx.gemm_min tokens, one by one
+/// below. out += their weighted outputs.
+pub fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out: []f32, e_lo: usize, e_hi: usize) void {
     const H = c.hidden_size;
     const k = c.top_k;
     const gH = bpx.actGroups(H);
@@ -376,8 +386,10 @@ fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usiz
         c: *const Config,
         bp: bpx.Layer,
         b: *const Batch,
-        fn work(p: *anyopaque, e: usize) void {
+        e_lo: usize,
+        fn work(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
+            const e = j.e_lo + i;
             const HH = j.c.hidden_size;
             const kk = j.c.top_k;
             const g = bpx.actGroups(HH);
@@ -389,19 +401,22 @@ fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usiz
             var slots = j.b.order[j.b.start[e]..j.b.start[e + 1]];
             while (slots.len > 0) {
                 const nt = @min(slots.len, N);
-                for (slots[0..nt], 0..) |slot, i| {
+                for (slots[0..nt], 0..) |slot, s| {
                     const t = slot / kk;
-                    ap[i] = j.b.aqx[t * HH ..].ptr;
-                    sp[i] = j.b.sumx[t * g ..].ptr;
-                    sc[i] = j.b.scx[t * g ..].ptr;
-                    yp[i] = j.b.slot_y[slot * HH ..].ptr;
+                    ap[s] = j.b.aqx[t * HH ..].ptr;
+                    sp[s] = j.b.sumx[t * g ..].ptr;
+                    sc[s] = j.b.scx[t * g ..].ptr;
+                    yp[s] = j.b.slot_y[slot * HH ..].ptr;
                 }
                 bpx.expertTokens(j.bp, e, ap[0..nt], sp[0..nt], sc[0..nt], j.c.moe_inter, yp[0..nt]);
                 slots = slots[nt..];
             }
         }
     };
-    var job: Job = .{ .c = c, .bp = bp, .b = b };
-    if (st.pool) |pl| pl.run(c.num_experts, &job, Job.work) else for (0..c.num_experts) |e| Job.work(&job, e);
-    for (0..n * k) |slot| axpy(b.wts[slot], b.slot_y[slot * H ..][0..H], out[(slot / k) * H ..][0..H]);
+    var job: Job = .{ .c = c, .bp = bp, .b = b, .e_lo = e_lo };
+    if (st.pool) |pl| pl.run(e_hi - e_lo, &job, Job.work) else for (0..e_hi - e_lo) |i| Job.work(&job, i);
+    for (0..n * k) |slot| {
+        if (b.sel[slot] < e_lo or b.sel[slot] >= e_hi) continue;
+        axpy(b.wts[slot], b.slot_y[slot * H ..][0..H], out[(slot / k) * H ..][0..H]);
+    }
 }

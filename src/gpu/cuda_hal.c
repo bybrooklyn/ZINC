@@ -47,6 +47,9 @@ static struct {
     CUresult (*cuEventDestroy)(void *);
     CUresult (*cuEventRecord)(void *, void *);
     CUresult (*cuEventSynchronize)(void *);
+    CUresult (*cuStreamWaitEvent)(void *, void *, unsigned);
+    CUresult (*cuMemHostRegister)(void *, size_t, unsigned);
+    CUresult (*cuMemHostUnregister)(void *);
     CUresult (*cuEventElapsedTime)(float *, void *, void *);
     CUresult (*cuMemHostAlloc)(void **, size_t, unsigned);
     CUresult (*cuMemFreeHost)(void *);
@@ -102,6 +105,9 @@ bool zinc_cuda_init(int device_ordinal) {
         G.cuEventDestroy            = dlsym(G.lib, "cuEventDestroy_v2");
         G.cuEventRecord             = dlsym(G.lib, "cuEventRecord");
         G.cuEventSynchronize        = dlsym(G.lib, "cuEventSynchronize");
+        G.cuStreamWaitEvent         = dlsym(G.lib, "cuStreamWaitEvent");
+        G.cuMemHostRegister         = dlsym(G.lib, "cuMemHostRegister_v2");
+        G.cuMemHostUnregister       = dlsym(G.lib, "cuMemHostUnregister");
         G.cuEventElapsedTime        = dlsym(G.lib, "cuEventElapsedTime");
         G.cuMemHostAlloc            = dlsym(G.lib, "cuMemHostAlloc");
         G.cuMemFreeHost             = dlsym(G.lib, "cuMemFreeHost");
@@ -311,6 +317,25 @@ bool zinc_cuda_event_sync(ZincEvent e) {
     if (!G.ready) return false;
     if (G.cuEventQuery) return wait_done(G.cuEventQuery, e);
     return G.cuEventSynchronize && G.cuEventSynchronize(e) == 0;
+}
+
+/* later work on s waits for the last record of e (the host does not wait) */
+bool zinc_cuda_stream_wait_event(ZincStream s, ZincEvent e) {
+    bind();
+    return G.ready && G.cuStreamWaitEvent && G.cuStreamWaitEvent(s, e, 0) == 0;
+}
+
+/* page-lock existing host memory for async copies; read-only first (file mappings) */
+bool zinc_cuda_host_register(void *p, size_t bytes) {
+    bind();
+    if (!G.ready || !G.cuMemHostRegister) return false;
+    if (G.cuMemHostRegister(p, bytes, 0x08 /* READ_ONLY */) == 0) return true;
+    return G.cuMemHostRegister(p, bytes, 0) == 0;
+}
+
+void zinc_cuda_host_unregister(void *p) {
+    bind();
+    if (G.ready && G.cuMemHostUnregister && p) G.cuMemHostUnregister(p);
 }
 
 bool zinc_cuda_host_ring_alloc(size_t bytes, ZincHostRing *out) {

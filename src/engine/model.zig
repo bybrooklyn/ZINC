@@ -483,6 +483,7 @@ test {
     _ = @import("rot.zig");
     _ = @import("rot_test.zig");
     _ = @import("xrot_test.zig");
+    _ = @import("xpf_test.zig");
     _ = @import("linalg.zig");
     _ = @import("gptq.zig");
     _ = @import("refine.zig");
