@@ -60,6 +60,14 @@ Quantized experts (one-time conversion, then load the file each run):
 ./zig-out/bin/zinc serve --model model                                     # picks up experts.q4x
 ```
 
+## llama.cpp chat UI
+
+Run `./scripts/get-ui.sh` with Node.js 24 and npm to build and install the chat UI in `~/.zinc/ui`. Restart `zinc serve` and open `http://127.0.0.1:8080`. Use `zinc serve --ui DIR` to serve another build. If the default directory is absent, ZInC serves its built-in page.
+
+The chat UI supports streaming, the thinking toggle, and measured token throughput. Image attachments require a loaded vision encoder. The chat-only build disables agent mode, tool execution, and MCP. ZInC does not provide audio or video input, model downloads or switching, stream replay, or live reasoning controls. Some llama.cpp sampling settings and assistant-message continuation are unavailable.
+
+The llama.cpp chat UI is copyright © 2023–2026 The ggml authors and licensed under MIT. The installer includes the upstream license. [Pinned llama.cpp source](https://github.com/ggml-org/llama.cpp/tree/9b2d8001a3c9a1451e5de7cc480833801b8f4b82/ui/apps/chat)
+
 ## Tests
 
 `just` lists the common tasks (`just ci` before a push; recipes marked "real model" map the 112 GB checkpoint).
