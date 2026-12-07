@@ -23,6 +23,7 @@ const Last = struct {
     prefill_tok_s: ?f64,
     decode_tokens: usize,
     decode_tok_s: ?f64,
+    ttft_ms: ?f64,
 };
 
 const max_cores = 512;
@@ -38,7 +39,7 @@ fn take() void {
 }
 
 /// The latest request's timings (each streamed timing chunk updates it).
-pub fn record(prompt_n: usize, cache_n: usize, prompt_ms: f64, predicted_n: usize, predicted_ms: f64) void {
+pub fn record(prompt_n: usize, cache_n: usize, prompt_ms: f64, predicted_n: usize, predicted_ms: f64, ttft_ms: ?f64) void {
     take();
     defer lock.unlock();
     last = .{
@@ -47,6 +48,7 @@ pub fn record(prompt_n: usize, cache_n: usize, prompt_ms: f64, predicted_n: usiz
         .prefill_tok_s = rate(prompt_n, prompt_ms),
         .decode_tokens = predicted_n,
         .decode_tok_s = rate(predicted_n, predicted_ms),
+        .ttft_ms = ttft_ms,
     };
 }
 
@@ -215,7 +217,7 @@ fn num(v: std.json.Value) f64 {
 
 test "stats JSON: cpu on the second call, last timings, nulls left out" {
     const a = std.testing.allocator;
-    record(100, 20, 50, 10, 200);
+    record(100, 20, 50, 10, 200, 61.5);
     const first = try json(a, .{ .model = "m", .loaded = true, .context_used = 5, .context_limit = 64, .experts = "locked" });
     defer a.free(first);
     const second = try json(a, .{ .expert_cache = .{ .hits = 3, .lookups = 4, .fills = 1 } });
@@ -230,6 +232,7 @@ test "stats JSON: cpu on the second call, last timings, nulls left out" {
     try std.testing.expectEqual(@as(f64, 0.75), num(e.get("expert_cache").?.object.get("hit_rate").?));
     try std.testing.expectEqual(@as(f64, 2000), num(e.get("last").?.object.get("prefill_tok_s").?));
     try std.testing.expectEqual(@as(f64, 50), num(e.get("last").?.object.get("decode_tok_s").?));
+    try std.testing.expectEqual(@as(f64, 61.5), num(e.get("last").?.object.get("ttft_ms").?));
     try std.testing.expect(e.get("experts") == null);
     try std.testing.expect(std.mem.indexOf(u8, first, "\"experts\":\"locked\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, first, "\"context\":{\"used\":5,\"limit\":64}") != null);

@@ -30,6 +30,11 @@ pub const Session = struct {
         /// When the request came (the caller's clock, Session.monoNs): total time.
         begin_ns: u64 = 0,
 
+        /// Time to the first token, or null before it (or without a begin).
+        pub fn ttftNs(self: GenerationUsage) ?u64 {
+            return if (self.begin_ns == 0 or self.tokens == 0) null else self.first_ns -| self.begin_ns;
+        }
+
         fn record(self: *GenerationUsage, now: u64) void {
             if (self.tokens == 0) self.first_ns = now;
             self.last_ns = now;

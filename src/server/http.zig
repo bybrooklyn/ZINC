@@ -1402,6 +1402,7 @@ const ChatTimings = struct {
     restored_n: usize,
     restore_ms: f64,
     total_ms: f64,
+    ttft_ms: ?f64,
 
     const Cached = struct { reused: usize = 0, restored: usize = 0, restore_ns: u64 = 0 };
 
@@ -1420,8 +1421,9 @@ const ChatTimings = struct {
             .restored_n = c.restored,
             .restore_ms = @as(f64, @floatFromInt(c.restore_ns)) / ms,
             .total_ms = if (usage.begin_ns == 0) 0 else @as(f64, @floatFromInt(engine.Session.monoNs() -| usage.begin_ns)) / ms,
+            .ttft_ms = if (usage.ttftNs()) |ns| @as(f64, @floatFromInt(ns)) / ms else null,
         };
-        zstats.record(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms);
+        zstats.record(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms, t.ttft_ms);
         return t;
     }
 };
@@ -2321,6 +2323,7 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":true}}", "200 OK", "\"completion_tokens\":1,");
     try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":true}}", "200 OK", "\"timings\":{");
     try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":true}}", "200 OK", "\"restored_n\":0,\"restore_ms\":0,\"total_ms\":");
+    try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"timings_per_token\":true}", "200 OK", "\"ttft_ms\":");
     // a client that asked for neither gets no choices-less timing chunk
     try expectSocketResponseWithout(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":false}}", "200 OK", "\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n", "\"choices\":[]");
     try expectSocketResponseWithout(alloc, cfg, openai_stream ++ "}", "200 OK", "data: [DONE]\n\n", "\"timings\"");
