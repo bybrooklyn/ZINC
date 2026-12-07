@@ -80,6 +80,16 @@ test "nvfp4 kv: logits stay close to bf16 kv" {
         try check(try compare(gpa, &model, &long, "random", .bf16, .nvfp4), long.len);
         _ = try compare(gpa, &model, &long, "random", .f32, .bf16);
     }
+
+    // past 256 tokens attend() splits heads over the pool: the same logits
+    var plain = try initMode(gpa, &model, .nvfp4);
+    defer plain.deinit();
+    var pooled = try initMode(gpa, &model, .nvfp4);
+    defer pooled.deinit();
+    const pool = try model_zig.Pool.create(gpa, testing.io, 3);
+    defer pool.destroy();
+    pooled.pool = pool;
+    for (long) |t| try testing.expectEqualSlices(f32, (try model.step(&plain, t, true)).?, (try model.step(&pooled, t, true)).?);
 }
 
 /// Bounds, about twice the measured worst (see the commit): K/V rows carry ~9.5% RMS error
