@@ -19,7 +19,7 @@ var old_head = false;
 /// Q4Z_SERIAL_SHARED=1: the shared expert after the routed ones instead of beside them (A/B).
 var serial_shared = false;
 /// Q4Z_GDN_SEQ=1: prefill GDN token by token (k_gdn_head_n128), not chunkwise (A/B).
-var gdn_seq = false;
+pub var gdn_seq = false;
 const attn = @import("attn.zig");
 const ple = @import("ple.zig");
 
