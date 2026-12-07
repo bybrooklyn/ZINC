@@ -116,6 +116,21 @@ pub fn build(b: *std.Build) void {
     ple_run.addPassthruArgs();
     b.step("bench-ple", "Time a prefill chunk's PLE row gather on the real n-gram table, cold and read ahead").dependOn(&ple_run.step);
 
+    const ple_stream = b.addExecutable(.{
+        .name = "bench-ple-stream",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_ple_stream.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    ple_stream.root_module.addIncludePath(b.path("src"));
+    ple_stream.root_module.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
+    const ple_stream_run = b.addRunArtifact(ple_stream);
+    ple_stream_run.addPassthruArgs();
+    b.step("bench-ple-stream", "PLE row cache hit rate and gather times on a calibration token stream; extract vs checkpoint").dependOn(&ple_stream_run.step);
+
     const pages_bench = b.addExecutable(.{
         .name = "bench-kv-pages",
         .root_module = b.createModule(.{

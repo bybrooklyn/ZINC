@@ -63,7 +63,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const parent = std.fs.path.dirname(final) orelse ".";
     try cwd.createDirPath(io, parent);
     {
-        const d = try cwd.openDir(io, parent, .{});
+        const d = try cwd.openDir(io, parent, .{ .iterate = true }); // a real fd (ioctl)
         defer d.close(io);
         if (std.mem.eql(u8, parent, ple_dir)) _ = px.noCompress(d.handle); // new files inherit it
     }
