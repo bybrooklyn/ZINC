@@ -33,7 +33,7 @@ pub fn fd() c.fd_t {
 
 /// Tests: ask for a stop without a signal (no poll wakes, no watchdog).
 pub fn request() void {
-    _ = count.fetchAdd(1, .acq_rel);
+    if (count.fetchAdd(1, .acq_rel) == 0) since.store(monoMs(), .release);
 }
 
 /// Tests: forget a request (the watchdog only runs after `install`).
@@ -42,8 +42,24 @@ pub fn reset() void {
 }
 
 fn onSignal(_: c.SIG) callconv(.c) void {
-    _ = count.fetchAdd(1, .acq_rel);
+    if (count.fetchAdd(1, .acq_rel) == 0) since.store(monoMs(), .release);
     if (pipe_fds[1] >= 0) _ = c.write(pipe_fds[1], "x", 1);
+}
+
+// when the first stop came (monotonic ms; clock_gettime is async-signal-safe)
+var since: std.atomic.Value(i64) = .init(0);
+/// Work at a stop (saving conversations) ends this long before the forced exit.
+pub const margin_ms = 1000;
+
+fn monoMs() i64 {
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
+}
+
+/// A stop came and less than `margin_ms` is left before the watchdog's forced exit.
+pub fn overdue() bool {
+    return requested() and monoMs() - since.load(.acquire) >= @as(i64, watchdog_ms) - margin_ms;
 }
 
 /// Catch SIGINT and SIGTERM from here on (idempotent).
@@ -151,6 +167,18 @@ test "request, check and reset" {
     try std.testing.expectError(error.Interrupted, check());
     reset();
     try std.testing.expect(!requested());
+}
+
+test "overdue only after a stop, near the watchdog" {
+    reset();
+    defer reset();
+    try std.testing.expect(!overdue());
+    request();
+    try std.testing.expect(!overdue());
+    const keep = watchdog_ms;
+    defer watchdog_ms = keep;
+    watchdog_ms = margin_ms;
+    try std.testing.expect(overdue());
 }
 
 test {

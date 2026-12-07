@@ -7,6 +7,7 @@ const conv_file = @import("conv_file.zig");
 const State = @import("state.zig").State;
 const KvCodec = @import("state.zig").KvCodec;
 const Snapshot = @import("snapshot.zig").Snapshot;
+const shutdown = @import("../sys/shutdown.zig");
 
 pub const Entry = struct { hash: u64, n: u64, size: u64 = 0, mtime: i96 = 0 };
 
@@ -74,6 +75,8 @@ pub const Store = struct {
         const tmp = try std.fmt.allocPrint(self.gpa, "{s}.{x}.tmp", .{ final, std.mem.readInt(u64, &r, .little) });
         defer self.gpa.free(tmp);
         const cwd = std.Io.Dir.cwd();
+        shutdown.temp(tmp); // a forced exit deletes it too
+        defer shutdown.temp(null);
         _ = conv_file.save(self.io, self.gpa, tmp, snap, tokens, self.variant) catch |err| {
             cwd.deleteFile(self.io, tmp) catch {};
             return err;

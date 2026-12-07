@@ -8,6 +8,7 @@ const KvCodec = state_zig.KvCodec;
 const Snapshot = @import("snapshot.zig").Snapshot;
 const Rows = @import("../kv/pages.zig").Rows;
 const checkGroups = @import("disk_cache.zig").checkGroups;
+const shutdown = @import("../sys/shutdown.zig");
 
 pub const version = 1;
 const io_buf = 8 << 20; // bytes per read or write call
@@ -51,6 +52,7 @@ pub const Sink = struct {
         }
     }
     fn raw(s: *Sink, b: []const u8) !void {
+        if (shutdown.overdue()) return error.Interrupted; // a stop's time is nearly up
         try s.f.?.writePositionalAll(s.io, b, s.at);
         s.at += b.len;
     }

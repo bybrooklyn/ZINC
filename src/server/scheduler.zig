@@ -17,6 +17,7 @@ const decode = @import("decode.zig");
 const Drafts = @import("drafts.zig").Drafts;
 const Ticket = lane.Ticket;
 const Session = engine.Session;
+const shutdown = @import("../sys/shutdown.zig");
 
 pub const Options = struct {
     chunk: usize = 256, // prefill tokens a tick
@@ -50,7 +51,6 @@ pub const Scheduler = struct {
     quit: std.atomic.Value(bool) = .init(false),
     hold: std.atomic.Value(bool) = .init(false), // tests: no ticks while set
     work: std.atomic.Mutex = .unlocked, // held for each tick, or by `pause`
-    drain: std.atomic.Value(bool) = .init(false), // shutting down: requests end now
     swept: u64 = 0, // when idle conversations were last looked at
     thread: ?std.Thread = null,
     owed: i64 = 0, // decode time owed to the streams after prefill chunks (ns)
@@ -100,12 +100,6 @@ pub const Scheduler = struct {
 
     pub fn start(s: *Scheduler) !void {
         s.thread = try std.Thread.spawn(.{}, loop, .{s});
-    }
-
-    /// End every request now (their states stay consistent), then stop.
-    pub fn shutdown(s: *Scheduler) void {
-        s.drain.store(true, .release);
-        s.stop();
     }
 
     pub fn stop(s: *Scheduler) void {
@@ -171,7 +165,7 @@ pub const Scheduler = struct {
                     continue;
                 }
             }
-            if (s.active.items.len == 0 and now(s.io) -% s.swept > std.time.ns_per_s) {
+            if (s.active.items.len == 0 and !shutdown.requested() and now(s.io) -% s.swept > std.time.ns_per_s) {
                 s.slots.saveIdle(s.opts.conv_idle_ns);
                 s.swept = now(s.io);
             }
@@ -182,7 +176,8 @@ pub const Scheduler = struct {
 
     /// One unit of work; false when there was none.
     pub fn tick(s: *Scheduler) bool {
-        if (s.drain.load(.acquire)) for (s.active.items) |t| t.cancel.store(true, .release);
+        // a stop (sys/shutdown.zig): every request ends here, its state consistent
+        if (shutdown.requested()) for (s.active.items) |t| t.cancel.store(true, .release);
         s.admit();
         var i: usize = 0;
         while (i < s.active.items.len) {
@@ -216,7 +211,7 @@ pub const Scheduler = struct {
         defer list.deinit(s.gpa);
         var n: usize = 0; // those that wait stay at the front
         for (list.items) |t| {
-            if (s.drain.load(.acquire)) {
+            if (shutdown.requested()) {
                 s.done(t, error.ShuttingDown);
                 continue;
             }

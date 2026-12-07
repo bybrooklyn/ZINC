@@ -13,6 +13,7 @@ const std = @import("std");
 const engine = @import("../engine/model.zig");
 const Session = engine.Session;
 const Image = @import("../engine/session.zig").Image;
+const shutdown = @import("../sys/shutdown.zig");
 
 /// What every slot's Session gets (serve's settings).
 pub const Settings = struct {
@@ -214,20 +215,36 @@ pub const Slots = struct {
     }
 
     /// Save the conversations idle for `idle_ns` (none busy is touched; the caller owns
-    /// the sessions, as the scheduler thread does).
+    /// the sessions, as the scheduler thread does; the governor's gate keeps its evictions
+    /// out). Near a stop's forced exit none is started (sys/shutdown.zig).
     pub fn saveIdle(self: *Slots, idle_ns: u64) void {
+        if (self.hook) |h| h.enter(h.ctx);
+        defer if (self.hook) |h| h.leave(h.ctx);
         const now = nowNs();
         for (self.sessions, 0..) |*s, i| if (s.*) |*x| {
             self.take();
             const ok = !self.busy[i] and self.stats[i].used_ns + idle_ns <= now;
             self.lock.unlock();
-            if (ok) x.saveConv();
+            if (ok and !shutdown.overdue()) x.saveConv();
         };
     }
 
-    /// Save every conversation not being served (shutdown).
-    pub fn saveAll(self: *Slots) void {
+    /// Save every conversation not being served (a stop); how many of them are left.
+    pub fn saveAll(self: *Slots) usize {
         self.saveIdle(0);
+        return self.unsaved();
+    }
+
+    /// Conversations not being served whose state is not on disk yet.
+    pub fn unsaved(self: *Slots) usize {
+        var n: usize = 0;
+        for (self.sessions, 0..) |*s, i| if (s.*) |*x| {
+            self.take();
+            const busy = self.busy[i];
+            self.lock.unlock();
+            n += @intFromBool(!busy and x.convPending());
+        };
+        return n;
     }
 
     /// Bytes the live slots hold now (walks the states: under the model lock only).

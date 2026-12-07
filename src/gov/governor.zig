@@ -9,6 +9,7 @@ const prio = @import("prio.zig");
 const XLock = @import("xlock.zig").XLock;
 const RowCache = @import("../engine/ple_cache.zig").RowCache;
 const ways = @import("../engine/ple_cache.zig").ways;
+const shutdown = @import("../sys/shutdown.zig");
 
 pub const Level = ladder.Level;
 
@@ -85,9 +86,15 @@ pub const Governor = struct {
         g.thread = std.Thread.spawn(.{}, loop, .{g}) catch null;
     }
 
-    pub fn deinit(g: *Governor) void {
+    /// Stop the thread and wait for it (a stop wakes its sleep).
+    pub fn halt(g: *Governor) void {
         g.stop.store(true, .release);
         if (g.thread) |t| t.join();
+        g.thread = null;
+    }
+
+    pub fn deinit(g: *Governor) void {
+        g.halt();
         if (g.psi_fd) |fd| _ = std.c.close(fd);
         if (g.xl) |*x| x.deinit();
     }
@@ -129,16 +136,20 @@ pub const Governor = struct {
 
     fn loop(g: *Governor) void {
         _ = prio.set(.helper); // not SCHED_IDLE: it must run when the desktop is busy
-        while (!g.stop.load(.acquire)) g.tick(g.wait(), nowMs());
+        while (!g.stop.load(.acquire)) {
+            const fired = g.wait();
+            if (g.stop.load(.acquire) or shutdown.requested()) break;
+            g.tick(fired, nowMs());
+        }
     }
 
     /// Sleep a period, or less if the PSI trigger fires; whether it fired.
     fn wait(g: *Governor) bool {
-        const fd = g.psi_fd orelse {
-            std.Io.sleep(g.io, .fromMilliseconds(g.o.period_ms), .awake) catch {};
-            return false;
+        // -1 fds are skipped; a Ctrl+C wakes it through the self-pipe
+        var pfd = [_]std.posix.pollfd{
+            .{ .fd = g.psi_fd orelse -1, .events = std.posix.POLL.PRI, .revents = 0 },
+            .{ .fd = shutdown.fd(), .events = std.posix.POLL.IN, .revents = 0 },
         };
-        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.PRI, .revents = 0 }};
         const n = std.posix.poll(&pfd, @intCast(g.o.period_ms)) catch 0;
         return n > 0 and pfd[0].revents & std.posix.POLL.PRI != 0;
     }

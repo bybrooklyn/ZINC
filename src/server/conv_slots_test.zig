@@ -54,7 +54,7 @@ test "conv slots: an evicted conversation is restored, its reply unchanged" {
     try testing.expectEqualSlices(u32, want, got.out);
 
     // shutdown saves the open conversation once; an idle sweep finds it saved
-    sl.saveAll();
+    try testing.expectEqual(@as(usize, 0), sl.saveAll());
     try testing.expectEqual(@as(u64, 3), store.saves.load(.monotonic)); // b at eviction, a now
     sl.saveIdle(0);
     try testing.expectEqual(@as(u64, 3), store.saves.load(.monotonic));

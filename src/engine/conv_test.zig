@@ -255,3 +255,22 @@ test "conv: two conversations saved and restored at once keep their own states" 
     for (jobs) |j| if (j.err) |e| return e;
     try testing.expectEqual(@as(usize, 2), try count(&t));
 }
+
+test "conv: a save stops when a stop's time is nearly up and leaves no file" {
+    const shutdown = @import("../sys/shutdown.zig");
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    var s = t.store();
+    const all = tokens(60, 3);
+    const keep = shutdown.watchdog_ms;
+    defer shutdown.watchdog_ms = keep;
+    shutdown.watchdog_ms = shutdown.margin_ms;
+    shutdown.request();
+    defer shutdown.reset();
+    try testing.expectError(error.Interrupted, saveAndRef(&t, &s, .bf16, &all, 40));
+    var d = try std.Io.Dir.cwd().openDir(testing.io, t.dir, .{ .iterate = true });
+    defer d.close(testing.io);
+    var it = d.iterate();
+    try testing.expect(try it.next(testing.io) == null);
+}

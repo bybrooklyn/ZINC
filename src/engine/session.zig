@@ -140,12 +140,19 @@ pub const Session = struct {
     /// File the end-of-prompt state in `conv` unless it is there already (an idle,
     /// evicted or shut-down conversation; the state must be on the host).
     pub fn saveConv(self: *Session) void {
-        const cs = self.conv orelse return;
-        const sn = if (self.snap) |*x| x else return;
+        if (!self.convPending()) return;
         const n = self.snap_tokens.items.len;
-        if (n < cs.min_tokens or n == self.conv_saved or n != sn.pos or sn.spans_len > 0 or sn.kv_f32) return;
-        cs.save(sn, self.snap_tokens.items) catch {}; // failed: not tried again for this state
+        // failed: not tried again for this state (cut short by a stop: still pending)
+        self.conv.?.save(&self.snap.?, self.snap_tokens.items) catch |e| if (e == error.Interrupted) return;
         self.conv_saved = n;
+    }
+
+    /// Whether saveConv has a state to file.
+    pub fn convPending(self: *const Session) bool {
+        const cs = self.conv orelse return false;
+        const sn = if (self.snap) |*x| x else return false;
+        const n = self.snap_tokens.items.len;
+        return n >= cs.min_tokens and n != self.conv_saved and n == sn.pos and sn.spans_len == 0 and !sn.kv_f32;
     }
 
     /// Restore from `conv` if it holds more of `prompt` than `have` tokens by a margin.

@@ -282,12 +282,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .experts_mode = load.experts_mode,
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
     }, out);
-    // stopped: the requests have ended; the scheduler goes, then the conversations are saved
-    if (sched) |s| s.shutdown();
-    if (settings.conv != null) {
-        try out.print("zn serve: saving conversations\n", .{});
+    // stopped (sys/shutdown.zig): streams ended at their next token, the queue got 503s;
+    // the scheduler and the governor stop, then conversations are saved until a second
+    // before the watchdog's forced exit (5 s after the signal)
+    if (sched) |s| s.stop();
+    g.halt();
+    const open = sessions.unsaved();
+    if (open > 0) {
+        try out.print("zn serve: saving {d} conversation(s)\n", .{open});
         try out.flush();
-        sessions.saveAll();
+        const left = sessions.saveAll();
+        if (left > 0) try out.print("zn serve: {d} conversation(s) not saved (out of time)\n", .{left});
     }
     if (!clean) { // a reply still holds the model: skip the frees, the OS takes it all back
         try out.writeAll("zn serve: a request did not stop in time; exiting without cleanup\n");
