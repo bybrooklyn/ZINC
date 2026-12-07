@@ -35,6 +35,7 @@ pub fn build(b: *std.Build) void {
     lib.addCSourceFile(.{ .file = b.path("src/cpu/gemv_bp2_avx512.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/cpu/gemv_bp3_avx512.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/cpu/gemv_q4_avx512.c"), .flags = native_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/cpu/gemm_bpx_avx512.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/cuda_hal.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/rocm_hal.c"), .flags = native_flags });

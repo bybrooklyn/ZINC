@@ -290,6 +290,57 @@ pub fn gemvDown(m: *const q4.Q4Matrix, aq: []const i8, sum: []const i32, scale: 
     if (avx512) q4.qwen4_gemv_q4_avx512(m, aq.ptr, sum.ptr, scale, y.ptr) else q4.qwen4_gemv_q4_oracle(m, aq.ptr, sum.ptr, scale, y.ptr);
 }
 
+const gemm_ok = avx512 and std.Target.x86.featureSetHas(cpu.features, .gfni) and std.Target.x86.featureSetHas(cpu.features, .f16c);
+extern "c" fn qwen4_gemm_bp3(m: *const bp3.Bp3Matrix, nt: usize, aq: [*]const [*]const i8, sum: [*]const [*]const i32, scale: [*]const f32, y: [*]const [*]f32) void;
+extern "c" fn qwen4_gemm_q4(m: *const q4.Q4Matrix, nt: usize, aq: [*]const [*]const i8, sum: [*]const [*]const i32, scale: [*]const f32, y: [*]const [*]f32) void;
+
+/// gemvGateUp for several tokens at once (each tile decoded once); bit for bit the same y.
+pub fn gemmGateUp(m: *const bp3.Bp3Matrix, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const f32, y: []const [*]f32) void {
+    if (gemm_ok) return qwen4_gemm_bp3(m, aq.len, aq.ptr, sum.ptr, scale.ptr, y.ptr);
+    for (aq, sum, scale, y) |a, s, sc, o| bp3.gemvBest(m, a, s, sc, o);
+}
+
+/// gemvDown for several tokens at once.
+pub fn gemmDown(m: *const q4.Q4Matrix, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const f32, y: []const [*]f32) void {
+    if (gemm_ok) return qwen4_gemm_q4(m, aq.len, aq.ptr, sum.ptr, scale.ptr, y.ptr);
+    for (aq, sum, scale, y) |a, s, sc, o| gemvDown(m, a[0..m.cols], s[0..m.n_groups], sc, o[0..m.rows]);
+}
+
+/// Tokens per expertTokens call, and the count from which it uses the batched kernels.
+pub const max_tokens = 64;
+const max_inter = 1024; // bounds expertTokens' stack buffers (~600 KB)
+const ng2 = max_inter / G;
+pub var gemm_min: usize = 2; // q4z bench experts: batched wins from 2 tokens
+
+/// Expert e over up to max_tokens tokens (int8 inputs aq/sum/scale, outputs y[t][H]):
+/// y = down(silu(gate) * up)(x), one gemv a token below gemm_min tokens, batched from it.
+pub fn expertTokens(l: Layer, e: usize, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const f32, inter: usize, y: []const [*]f32) void {
+    const nt = aq.len;
+    std.debug.assert(nt <= max_tokens and inter <= max_inter);
+    const silu = @import("math.zig").silu;
+    var gu: [max_tokens * 2 * max_inter]f32 align(64) = undefined;
+    var aq2: [max_tokens * max_inter]i8 align(64) = undefined;
+    var sum2: [max_tokens * ng2]i32 = undefined;
+    var s2: [max_tokens]f32 = undefined;
+    var gp: [max_tokens][*]f32 = undefined;
+    var ap: [max_tokens][*]const i8 = undefined;
+    var sp: [max_tokens][*]const i32 = undefined;
+    const batched = nt >= gemm_min;
+    for (0..nt) |t| gp[t] = gu[t * 2 * inter ..].ptr;
+    if (batched) gemmGateUp(&l.gu[e], aq, sum, scale, gp[0..nt]) else for (0..nt) |t| bp3.gemvBest(&l.gu[e], aq[t], sum[t], scale[t], gp[t]);
+    for (0..nt) |t| {
+        const g = gu[t * 2 * inter ..][0 .. 2 * inter];
+        for (g[0..inter], g[inter..]) |*a, u| a.* = silu(a.*) * u;
+        s2[t] = quantAct(g[0..inter], aq2[t * inter ..][0..inter], sum2[t * ng2 ..][0 .. inter / G]);
+        ap[t] = aq2[t * inter ..].ptr;
+        sp[t] = sum2[t * ng2 ..].ptr;
+    }
+    if (batched) gemmDown(&l.dn[e], ap[0..nt], sp[0..nt], s2[0..nt], y) else for (0..nt) |t| {
+        const m = &l.dn[e];
+        gemvDown(m, ap[t][0..inter], sp[t][0 .. inter / G], s2[t], y[t][0..m.rows]);
+    }
+}
+
 /// A sink over a byte buffer.
 pub const MemSink = struct {
     bytes: []u8,
@@ -546,6 +597,82 @@ test "experts split into row ranges give exactly the whole-matrix result" {
             try std.testing.expectEqualSlices(f32, &want, &got);
         }
     }
+}
+
+test "batched kernels give exactly the per-token gemv results" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(12);
+    const rnd = prng.random();
+    const H = 512;
+    const I = 256;
+    const Mat = @import("mat.zig").Mat;
+    const wg = try a.alloc(f32, 2 * I * H);
+    for (wg) |*v| v.* = rnd.floatNorm(f32);
+    const wd = try a.alloc(f32, H * I);
+    for (wd) |*v| v.* = rnd.floatNorm(f32);
+    const gd = try a.alloc(u8, 2 * I / 8 * (H / G) * bp3.tile_bytes + 4);
+    const gs = try a.alloc(u16, 2 * I * (H / G));
+    _ = quantExpert(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 3, null, gd, gs);
+    const dd = try a.alloc(u8, H / 8 * (I / G) * q4.tile_bytes);
+    const ds = try a.alloc(u16, H * (I / G));
+    _ = quantExpert(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, dd, ds);
+    var gu = [_]bp3.Bp3Matrix{.{ .rows = 2 * I, .cols = H, .n_groups = H / G, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null }};
+    var dn = [_]q4.Q4Matrix{.{ .rows = H, .cols = I, .n_groups = I / G, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null }};
+    const T = 33;
+    const x = try a.alloc(f32, T * H);
+    for (x) |*v| v.* = rnd.floatNorm(f32);
+    const aq = try a.alignedAlloc(i8, .@"64", T * H);
+    const sum = try a.alloc(i32, T * H / G);
+    var sc: [T]f32 = undefined;
+    var ap: [T][*]const i8 = undefined;
+    var sp: [T][*]const i32 = undefined;
+    for (0..T) |t| {
+        sc[t] = quantAct(x[t * H ..][0..H], aq[t * H ..][0..H], sum[t * H / G ..][0 .. H / G]);
+        ap[t] = aq[t * H ..].ptr;
+        sp[t] = sum[t * H / G ..].ptr;
+    }
+    // down reads the first I values (I / G groups) of each token's x
+    const want = try a.alloc(f32, T * 2 * I);
+    const got = try a.alloc(f32, T * 2 * I);
+    const want2 = try a.alloc(f32, T * H);
+    const got2 = try a.alloc(f32, T * H);
+    var yp: [T][*]f32 = undefined;
+    // also an odd number of row tiles, the last one partial
+    var vg = bp3Tiles(&gu[0], 1, gu[0].n_row_tiles);
+    vg.rows -= 3;
+    var vd = q4Tiles(&dn[0], 1, dn[0].n_row_tiles);
+    vd.rows -= 3;
+    for ([_]bp3.Bp3Matrix{ gu[0], vg }, [_]q4.Q4Matrix{ dn[0], vd }) |mg, md| {
+        for (0..T) |t| {
+            gemvGateUp(&mg, aq[t * H ..][0..H], sum[t * H / G ..][0 .. H / G], sc[t], want[t * 2 * I ..][0..mg.rows]);
+            gemvDown(&md, aq[t * H ..][0..I], sum[t * H / G ..][0 .. I / G], sc[t], want2[t * H ..][0..md.rows]);
+        }
+        for ([_]usize{ 1, 2, 5, 16, 33 }) |nt| {
+            @memset(got, 0);
+            @memset(got2, 0);
+            for (0..nt) |t| yp[t] = got[t * 2 * I ..].ptr;
+            gemmGateUp(&mg, ap[0..nt], sp[0..nt], sc[0..nt], yp[0..nt]);
+            for (0..nt) |t| yp[t] = got2[t * H ..].ptr;
+            gemmDown(&md, ap[0..nt], sp[0..nt], sc[0..nt], yp[0..nt]);
+            for (0..nt) |t| {
+                try std.testing.expectEqualSlices(u32, @ptrCast(want[t * 2 * I ..][0..mg.rows]), @ptrCast(got[t * 2 * I ..][0..mg.rows]));
+                try std.testing.expectEqualSlices(u32, @ptrCast(want2[t * H ..][0..md.rows]), @ptrCast(got2[t * H ..][0..md.rows]));
+            }
+        }
+    }
+    // a whole expert: per-token below gemm_min, batched from it
+    const l: Layer = .{ .gu = &gu, .dn = &dn };
+    const saved = gemm_min;
+    defer gemm_min = saved;
+    for (0..T) |t| yp[t] = want2[t * H ..].ptr;
+    gemm_min = max_tokens + 1;
+    expertTokens(l, 0, &ap, &sp, &sc, I, &yp);
+    for (0..T) |t| yp[t] = got2[t * H ..].ptr;
+    gemm_min = 1;
+    expertTokens(l, 0, &ap, &sp, &sc, I, &yp);
+    try std.testing.expectEqualSlices(u32, @ptrCast(want2), @ptrCast(got2));
 }
 
 /// Wraps a sink so the file writes of one expert run on a thread while the next expert is
