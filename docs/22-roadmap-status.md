@@ -9,8 +9,11 @@ listed separately; nothing below is claimed faster until measured.
 
 | Item | Status |
 |---|---|
-| MEM-01, MEM-02 (graph params read 8 bytes; signature hashed 4) | in progress (GPU agent) |
-| MEM-03, -04, -06, -07, -08, -09, -14, GPU-11 (partial init, graph unwind, xcache admission) | in progress (GPU agent) |
+| MEM-01, MEM-02 (graph params read 8 bytes; signature hashed 4) | fixed: each kernel's parameter sizes come from its PTX; records copy and the signature hashes exactly those bytes |
+| MEM-14 (graph errors) | fixed: segAbort ends an open capture and drops buffered launches on any failure |
+| MEM-03, MEM-04, MEM-06, MEM-07, MEM-08 (partial init and upload) | fixed: one cleanup path each, all-or-none region inserts |
+| MEM-09 (top_k above the 8-entry hit lists) | fixed: no expert cache then (the CPU path runs); top_k itself is not bounded in config yet |
+| GPU-11 (cache admission before the upload) | fixed: fills run after the step and claim the slot only when they land |
 | MEM-11 (pool job publication) | fixed: the pool waits for tasks; a late worker could claim a task of the next job through the old counter (done overshot, the caller hung). Jobs are closed before their task count changes. Stress: 100 x 30,000 jobs with injected yields. |
 | MEM-05 (pool spawn failure) | fixed: the thread slice grows as workers start; a failed spawn stops the started ones and frees once (it freed with a shrunk length and destroyed the pool twice) |
 | MEM-10 (anonymous expert copy ownership) | fixed |
