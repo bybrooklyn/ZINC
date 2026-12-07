@@ -76,4 +76,5 @@ pub const perf = @import("cli/perf.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
+    _ = @import("fuzz_tests.zig");
 }

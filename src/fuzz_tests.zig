@@ -1,0 +1,6 @@
+//! Fuzz targets (fuzz.zig). `zig build test -Dtest-filter=fuzz` runs only these;
+//! ZN_FUZZ_ITERS=N runs them long.
+test {
+    _ = @import("fuzz.zig");
+    _ = @import("tok/bpe_fuzz.zig");
+}

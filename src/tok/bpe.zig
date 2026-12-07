@@ -301,26 +301,46 @@ pub const Tokenizer = struct {
         id_to_bytes[id] = new;
     }
 
+    /// Ids past this are a damaged file (Qwen's vocabulary is about 250k).
+    pub const max_vocab = 1 << 22;
+
+    fn tokenId(v: std.json.Value) error{InvalidTokenizerJson}!u32 {
+        if (v != .integer or v.integer < 0 or v.integer >= max_vocab) return error.InvalidTokenizerJson;
+        return @intCast(v.integer);
+    }
+
+    fn field(o: std.json.ObjectMap, name: []const u8, comptime tag: std.meta.Tag(std.json.Value)) !@FieldType(std.json.Value, @tagName(tag)) {
+        const v = o.get(name) orelse return error.InvalidTokenizerJson;
+        if (v != tag) return error.InvalidTokenizerJson;
+        return @field(v, @tagName(tag));
+    }
+
     /// Load directly from a Hugging Face `tokenizer.json` payload (zero external deps).
     pub fn loadHuggingFaceJson(alloc: std.mem.Allocator, json_bytes: []const u8) !Tokenizer {
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_bytes, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return error.InvalidTokenizerJson;
 
-        const model_obj = (parsed.value.object.get("model") orelse return error.InvalidTokenizerJson).object;
-        const vocab_obj = (model_obj.get("vocab") orelse return error.InvalidTokenizerJson).object;
+        const root = parsed.value.object;
+        const model_obj = try field(root, "model", .object);
+        const vocab_obj = try field(model_obj, "vocab", .object);
+        const added: []const std.json.Value = if (root.get("added_tokens")) |at| switch (at) {
+            .array => at.array.items,
+            .null => &.{},
+            else => return error.InvalidTokenizerJson,
+        } else &.{};
+        const merge_list: []const std.json.Value = if (model_obj.get("merges")) |m| switch (m) {
+            .array => m.array.items,
+            .null => &.{},
+            else => return error.InvalidTokenizerJson,
+        } else &.{};
 
         var max_id: usize = 0;
-        var vit = vocab_obj.iterator();
-        while (vit.next()) |kv| {
-            const id: usize = @intCast(kv.value_ptr.integer);
-            if (id + 1 > max_id) max_id = id + 1;
-        }
-        if (parsed.value.object.get("added_tokens")) |at| {
-            for (at.array.items) |item| {
-                const id: usize = @intCast(item.object.get("id").?.integer);
-                if (id + 1 > max_id) max_id = id + 1;
-            }
+        for (vocab_obj.values()) |v| max_id = @max(max_id, try tokenId(v) + 1);
+        for (added) |item| {
+            if (item != .object) return error.InvalidTokenizerJson;
+            _ = try field(item.object, "content", .string);
+            max_id = @max(max_id, try tokenId(item.object.get("id") orelse .null) + 1);
         }
 
         const id_to_bytes = try alloc.alloc([]u8, max_id);
@@ -335,14 +355,14 @@ pub const Tokenizer = struct {
 
         var vit2 = vocab_obj.iterator();
         while (vit2.next()) |kv| {
-            const id: u32 = @intCast(kv.value_ptr.integer);
+            const id = try tokenId(kv.value_ptr.*);
             try setToken(alloc, id_to_bytes, &bytes_to_id, id, kv.key_ptr.*);
             try bytes_to_id.put(id_to_bytes[id], id);
         }
 
-        if (parsed.value.object.get("added_tokens")) |at| {
-            for (at.array.items) |item| {
-                const id: u32 = @intCast(item.object.get("id").?.integer);
+        {
+            for (added) |item| {
+                const id = try tokenId(item.object.get("id").?);
                 const content = item.object.get("content").?.string;
                 try setToken(alloc, id_to_bytes, &bytes_to_id, id, content);
                 const gop = try special_to_id.getOrPut(content);
@@ -355,8 +375,9 @@ pub const Tokenizer = struct {
                 gop.value_ptr.* = id;
             }
         }
-        if (model_obj.get("merges")) |mval| {
-            for (mval.array.items) |m| {
+        {
+            for (merge_list) |m| {
+                if (m != .string) return error.InvalidTokenizerJson;
                 const pair = m.string;
                 const sp = std.mem.indexOfScalar(u8, pair, ' ') orelse continue;
                 const left = pair[0..sp];
