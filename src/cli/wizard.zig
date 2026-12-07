@@ -190,7 +190,7 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
         const split = try pool.planMultiGpuSplit(alloc, gpus, 40);
         defer alloc.free(split);
         const sum_gib = @as(f64, @floatFromInt(total_vram)) / (1024.0 * 1024.0 * 1024.0);
-        try out.print("    [a] Combine ALL {d} GPUs ({d:.1} GiB free combined):\n", .{ gpus.len, sum_gib });
+        try out.print("    [a] All {d} GPUs ({d:.1} GiB free combined; decode uses the first one until multi-GPU is built). Planned split:\n", .{ gpus.len, sum_gib });
         for (split) |s| {
             try out.print("        GPU {d} -> layers {d}..{d}{s}\n", .{
                 s.gpu_index, s.layer_start, s.layer_end - 1, if (s.holds_lm_head) " + lm_head" else "",
