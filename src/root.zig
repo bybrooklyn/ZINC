@@ -93,4 +93,5 @@ pub const gov_topo = @import("gov/topo.zig");
 test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("fuzz_tests.zig");
+    _ = @import("engine/attn.zig"); // its tests were not reached from root
 }
