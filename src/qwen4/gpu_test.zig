@@ -1118,3 +1118,324 @@ test "Q4Z_FUSE_BENCH=1: time the fused decode GDN and layer-boundary launches" {
         std.debug.print("streams update + norm (H 2048 x 4), {s}: separate {d:.2} us, fused {d:.2} us\n", .{ how, best[gr][1][0], best[gr][1][1] });
     }
 }
+
+const attn_dev = @import("attn_dev.zig");
+const Snapshot = @import("snapshot.zig").Snapshot;
+
+/// The attention layers' KV rows, index keys and open groups agree: to the bit in the first
+/// (its inputs are the same either way), within rounding after it.
+fn expectSameKv(a: *model_zig.State, b: *model_zig.State) !void {
+    try testing.expectEqual(a.pos, b.pos);
+    var first = true;
+    for (a.layers, b.layers) |*la, *lb| {
+        const x = &(la.attn orelse continue);
+        const y = &lb.attn.?;
+        for ([_]*const @TypeOf(x.k){ &x.k, &x.v, &x.groups }, [_]*const @TypeOf(x.k){ &y.k, &y.v, &y.groups }, 0..) |r, s, i| {
+            try testing.expectEqual(r.len, s.len);
+            for (0..r.len) |t| {
+                if (first) {
+                    try testing.expectEqualSlices(u8, r.row(t), s.row(t));
+                } else if (i < 2) {
+                    for (std.mem.bytesAsSlice(u16, r.row(t)), std.mem.bytesAsSlice(u16, s.row(t))) |p, q|
+                        try testing.expectApproxEqAbs(safetensors.bf16ToF32(p), safetensors.bf16ToF32(q), 2e-2);
+                } else for (std.mem.bytesAsSlice(f32, r.row(t)), std.mem.bytesAsSlice(f32, s.row(t))) |p, q|
+                    try testing.expectApproxEqAbs(p, q, 1e-3);
+            }
+        }
+        try testing.expectEqual(x.tail_n, y.tail_n);
+        try testing.expectEqualSlices(i64, &x.tail_pos3, &y.tail_pos3);
+        if (first) try testing.expectEqualSlices(u32, @ptrCast(x.tail), @ptrCast(y.tail));
+        first = false;
+    }
+}
+
+test "decode with the attention core on the GPU matches the CPU core, past the indexer budget" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try model_zig.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    defer model_zig.devstep.gpu_attn = false;
+    const room = attn_dev.min_room;
+    defer attn_dev.min_room = room;
+    attn_dev.min_room = 8; // the mirror grows a few times
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, tiny.golden, .{});
+    defer parsed.deinit();
+    const toks = parsed.value.object.get("tokens").?.array.items;
+    const n = 2 * toks.len; // 86 tokens, the budget is 8
+    const V = model.cfg.vocab_size;
+    const want = try gpa.alloc(f32, n * V);
+    defer gpa.free(want);
+    var cpu = try model_zig.State.init(gpa, &model); // the CPU core on the device trunk
+    defer cpu.deinit();
+    cpu.gpu = gpu;
+    try dev.push(&cpu);
+    cpu.dev = dev;
+    for (0..n) |i| @memcpy(want[i * V ..][0..V], (try model.step(&cpu, @intCast(toks[i % toks.len].integer), true)).?);
+
+    model_zig.devstep.gpu_attn = true;
+    var gst = try model_zig.State.init(gpa, &model);
+    defer gst.deinit();
+    gst.gpu = gpu;
+    try dev.push(&gst);
+    gst.dev = dev;
+    var worst: f32 = 0;
+    for (0..n) |i| {
+        const b = (try model.step(&gst, @intCast(toks[i % toks.len].integer), true)).?;
+        for (want[i * V ..][0..V], b) |x, y| worst = @max(worst, @abs(x - y) / (1 + @abs(x)));
+    }
+    try testing.expect(dev.ad != null and dev.ad.?.cap > 0); // it ran on the GPU
+    try testing.expect(worst < 1e-4);
+    // norms, rope, BF16 rounding and the index keys are the CPU's to the bit
+    try expectSameKv(&cpu, &gst);
+
+    // two steps after the mirror last moved (it grows here once), every segment replays
+    attn_dev.min_room = 1024;
+    try dev.push(&gst);
+    var cap: usize = 0;
+    var same: usize = 0;
+    var checked: usize = 0;
+    var rr = gpu.rerecords;
+    for (0..24) |_| {
+        _ = try model.step(&gst, 9, false);
+        same = if (dev.ad.?.cap == cap) same + 1 else 0;
+        cap = dev.ad.?.cap;
+        if (same >= 2 and gpu.graphs_on) {
+            try testing.expectEqual(rr, gpu.rerecords);
+            checked += 1;
+        }
+        rr = gpu.rerecords;
+    }
+    if (gpu.graphs_on) try testing.expect(checked >= 8);
+    try testing.expect(!gpu.failed);
+}
+
+test "GPU attention: snapshots and CPU steps between pushes stay right" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try model_zig.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    defer model_zig.devstep.gpu_attn = false;
+    model_zig.devstep.gpu_attn = true;
+
+    var cpu = try model_zig.State.init(gpa, &model);
+    defer cpu.deinit();
+    var gst = try model_zig.State.init(gpa, &model);
+    defer gst.deinit();
+    gst.gpu = gpu;
+    const V = model.cfg.vocab_size;
+    const Run = struct {
+        fn gpuSteps(m: *const model_zig.Model, d: anytype, st: *model_zig.State, t0: u32, k: usize, out: ?[]f32) !void {
+            try d.push(st);
+            st.dev = d;
+            for (0..k) |i| {
+                const l = (try m.step(st, t0 + @as(u32, @intCast(i)), true)).?;
+                if (out) |o| @memcpy(o[i * l.len ..][0..l.len], l);
+            }
+            st.dev = null;
+            try d.pull(st);
+        }
+    };
+    // the CPU prefills, the GPU decodes, the CPU again, then the GPU
+    for (0..13) |i| _ = try model.step(&gst, @intCast(20 + i), false);
+    try Run.gpuSteps(&model, dev, &gst, 40, 11, null);
+    for (0..6) |i| _ = try model.step(&gst, @intCast(60 + i), false);
+    try Run.gpuSteps(&model, dev, &gst, 70, 9, null);
+    for (0..13) |i| _ = try model.step(&cpu, @intCast(20 + i), false);
+    for (0..11) |i| _ = try model.step(&cpu, @intCast(40 + i), false);
+    for (0..6) |i| _ = try model.step(&cpu, @intCast(60 + i), false);
+    for (0..9) |i| _ = try model.step(&cpu, @intCast(70 + i), false);
+    const a = (try model.step(&cpu, 5, true)).?;
+    const b = (try model.step(&gst, 5, true)).?;
+    for (a, b) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+
+    // a snapshot, decode, restore, the same decode again: the same logits
+    var snap = try Snapshot.init(gpa, &gst);
+    defer snap.deinit();
+    try snap.save(&gst);
+    const first = try gpa.alloc(f32, 10 * V);
+    defer gpa.free(first);
+    const again = try gpa.alloc(f32, 10 * V);
+    defer gpa.free(again);
+    try Run.gpuSteps(&model, dev, &gst, 90, 10, first);
+    try snap.restore(&gst);
+    try Run.gpuSteps(&model, dev, &gst, 90, 10, again);
+    for (first, again) |x, y| try testing.expectApproxEqAbs(x, y, 1e-5 * (1 + @abs(x)));
+    try testing.expect(!gpu.failed);
+}
+
+/// Random index keys (a quarter repeat an earlier one, some coarse: ties) and queries.
+fn indexerData(r: std.Random, keys: []f32, iq: []f32, D: usize) void {
+    for (iq) |*v| v.* = r.floatNorm(f32);
+    for (keys) |*v| v.* = r.floatNorm(f32);
+    const ng = keys.len / D;
+    for (1..ng) |g| switch (r.uintLessThan(u8, 8)) {
+        0, 1 => @memcpy(keys[g * D ..][0..D], keys[r.uintLessThan(usize, g) * D ..][0..D]),
+        2 => for (keys[g * D ..][0..D]) |*v| {
+            v.* = @round(v.*);
+        },
+        else => {},
+    };
+}
+
+test "GPU indexer scores and top groups are the CPU's, bit for bit, ties included" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    const indexer = @import("indexer.zig");
+    const math = @import("math.zig");
+    var prng = std.Random.DefaultPrng.init(0xa77);
+    const r = prng.random();
+    const Case = struct { ih: usize, D: usize, kb: usize, ng: usize };
+    for ([_]Case{
+        .{ .ih = 4, .D = 128, .kb = 512, .ng = 300 }, // under budget: all of them
+        .{ .ih = 4, .D = 128, .kb = 512, .ng = 513 },
+        .{ .ih = 4, .D = 128, .kb = 512, .ng = 1531 },
+        .{ .ih = 4, .D = 128, .kb = 512, .ng = 6000 },
+        .{ .ih = 3, .D = 16, .kb = 2, .ng = 41 }, // the tiny model's shape
+    }) |cs| {
+        const m: attn_dev.Dims = .{ .nh = 2, .nkv = 1, .hd = 32, .rot = 8, .ih = cs.ih, .D = cs.D, .gsz = 4, .kb = cs.kb, .eps = 1e-6 };
+        const a = try attn_dev.AttnDev.init(gpa, gpu, m, 1);
+        defer a.deinit();
+        try a.reserve((cs.ng + 7) * 4);
+        const keys = try gpa.alloc(f32, cs.ng * cs.D);
+        defer gpa.free(keys);
+        const iq = try gpa.alloc(f32, cs.ih * cs.D);
+        defer gpa.free(iq);
+        indexerData(r, keys, iq, cs.D);
+        const dk = try gpu.allocF32(keys.len);
+        defer gpu.freeDev(dk);
+        const dq = try gpu.allocF32(iq.len);
+        defer gpu.freeDev(dq);
+        try gpu.put(dk, keys);
+        try gpu.put(dq, iq);
+        a.setMeta(cs.ng * 4 + 3); // an open group of 3
+        try gpu.put(a.meta, a.host_meta);
+        try a.select(dk, dq);
+        const k = @min(cs.ng, cs.kb);
+        const got = try gpa.alloc(f32, k);
+        defer gpa.free(got);
+        try gpu.get(got, a.sel);
+        const want = try gpa.alloc(u32, k);
+        defer gpa.free(want);
+        const scores = try gpa.alloc(f32, cs.ng);
+        defer gpa.free(scores);
+        indexer.scoreGroups(null, iq, indexer.Keys.flat(&keys.ptr, cs.D, cs.ng), cs.ih, cs.D, scores);
+        if (cs.ng > cs.kb) {
+            const gs = try gpa.alloc(f32, cs.ng);
+            defer gpa.free(gs);
+            try gpu.get(gs, a.scores);
+            try testing.expectEqualSlices(u32, @ptrCast(scores), @ptrCast(gs));
+            math.selectTopK(scores, want);
+        } else for (want, 0..) |*w, i| {
+            w.* = @intCast(i);
+        }
+        try testing.expectEqualSlices(u32, want, @ptrCast(got));
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "Q4Z_ATTN_BENCH=1: time a decode attention core at 4K and 32K tokens, GPU and CPU" {
+    if (std.c.getenv("Q4Z_ATTN_BENCH") == null) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    const attn = @import("attn.zig");
+    const indexer = @import("indexer.zig");
+    const math = @import("math.zig");
+    const Rows = @import("../kv/pages.zig").Rows;
+    const Config = @import("config.zig").Config;
+    const pool = try @import("pool.zig").Pool.create(gpa, std.testing.io, 8);
+    defer pool.destroy();
+    // the real model's shape (16 query heads assumed)
+    const m: attn_dev.Dims = .{ .nh = 16, .nkv = 2, .hd = 256, .rot = 64, .ih = 4, .D = 128, .gsz = 4, .kb = 512, .eps = 1e-6 };
+    var c: Config = undefined;
+    c.num_heads = m.nh;
+    c.num_kv_heads = m.nkv;
+    c.head_dim = m.hd;
+    c.idx_group = m.gsz;
+    var prng = std.Random.DefaultPrng.init(0xbe);
+    const r = prng.random();
+    for ([_]usize{ 4096, 32768 }) |n| {
+        const ng = n / m.gsz;
+        const kvd = m.nkv * m.hd;
+        const a = try attn_dev.AttnDev.init(gpa, gpu, m, 1);
+        defer a.deinit();
+        try a.reserve(n + 8 * m.gsz);
+        const keys = try gpa.alloc(f32, ng * m.D);
+        defer gpa.free(keys);
+        const proj = try gpa.alloc(f32, 2 * m.nh * m.hd + 2 * kvd + (m.ih + 1) * m.D);
+        defer gpa.free(proj);
+        indexerData(r, keys, proj, m.D);
+        var kr: Rows = .init(kvd * 2);
+        defer kr.deinit(gpa);
+        var gr: Rows = .init(m.D * 4);
+        defer gr.deinit(gpa);
+        const kb16 = try gpa.alloc(u16, n * kvd);
+        defer gpa.free(kb16);
+        for (kb16) |*b| b.* = safetensors.f32ToBf16(r.floatNorm(f32));
+        for (0..n) |t| @memcpy(try kr.put(gpa, t), std.mem.sliceAsBytes(kb16[t * kvd ..][0..kvd]));
+        for (0..ng) |g| @memcpy(try gr.put(gpa, g), std.mem.sliceAsBytes(keys[g * m.D ..][0..m.D]));
+        // device copies (K stands in for V too)
+        const dkv = try hal.Backend.alloc(n * kvd * 2);
+        defer hal.Backend.free(dkv);
+        try hal.Backend.upload(dkv, std.mem.sliceAsBytes(kb16), gpu.stream);
+        const dg = try gpu.allocF32(keys.len);
+        defer gpu.freeDev(dg);
+        try gpu.put(dg, keys);
+        const dp = try gpu.allocF32(proj.len);
+        defer gpu.freeDev(dp);
+        try gpu.put(dp, proj);
+        const out = try gpu.allocF32(m.nh * m.hd);
+        defer gpu.freeDev(out);
+        try gpu.put(a.q, proj[0 .. m.nh * m.hd]);
+        a.setMeta(n);
+        try gpu.put(a.meta, a.host_meta);
+        const iq = dp + 4 * (2 * m.nh * m.hd + 2 * kvd);
+        const reps = 200;
+        var one: [1]f32 = undefined;
+        var g_ms: f64 = 1e9;
+        for (0..3) |_| {
+            const t0 = Gpu.now();
+            for (0..reps) |_| {
+                try a.select(dg, iq);
+                try a.attend(dkv, dkv, dp, out);
+            }
+            try gpu.get(&one, out);
+            g_ms = @min(g_ms, @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e6 / reps);
+        }
+        const scores = try gpa.alloc(f32, ng);
+        defer gpa.free(scores);
+        const sel = try gpa.alloc(u32, m.kb);
+        defer gpa.free(sel);
+        const n_vis = m.kb * m.gsz;
+        const w = try gpa.alloc(f32, m.nh * n_vis);
+        defer gpa.free(w);
+        var ao: [16 * 256]f32 = undefined;
+        var c_ms: f64 = 1e9;
+        for (0..3) |_| {
+            const t0 = Gpu.now();
+            for (0..20) |_| {
+                indexer.scoreGroups(pool, proj[2 * m.nh * m.hd + 2 * kvd ..][0 .. m.ih * m.D], .of(&gr, m.D), m.ih, m.D, scores);
+                math.selectTopK(scores, sel);
+                attn.attend(attn.Paged(u16), .of(&kr, &kr, m.nkv, m.hd), &c, pool, sel, n, n, proj[0 .. m.nh * m.hd], w, n_vis, &ao);
+            }
+            c_ms = @min(c_ms, @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e6 / 20);
+        }
+        std.debug.print("attention core, {d} tokens: GPU {d:.3} ms, CPU (8 threads) {d:.3} ms a layer\n", .{ n, g_ms, c_ms });
+    }
+}
