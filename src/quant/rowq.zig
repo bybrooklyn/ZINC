@@ -3,18 +3,22 @@
 //!   q8g128: one int8 per value, groups of 128; value = q * scale.
 //!   q4g32:  value i in byte i/2 (even i in the low nibble), groups of 32;
 //!           value = (nibble - 8) * scale. The scale is searched for least squared error.
+//!   q8g32:  as q8g128 in groups of 32, levels -128..127, scale searched likewise.
 //! The last group of a row may be short, so any width works.
-//! Measured on real PLE rows (near Gaussian): q8g128 0.65%, q4g32 8.1% relative RMS error.
+//! Measured on real PLE rows (near Gaussian, zero-centred): relative RMS error q8g128
+//! 0.65%, q8g32 0.47%, q4g32 8.1%. Asymmetric g64 (same size as g32) 0.53%; a Hadamard
+//! rotation gains nothing (rows are already Gaussian).
 //! Symmetric g32 beat asymmetric g64 at the same 72 bytes per 128 values (8.6%).
 const std = @import("std");
 
 pub const Codec = enum {
     q8g128,
     q4g32,
+    q8g32,
 
-    /// "q8g128"/"q8" or "q4g32"/"q4".
+    /// A tag, or "q8" (q8g32) or "q4" (q4g32).
     pub fn parse(s: []const u8) ?Codec {
-        if (std.mem.eql(u8, s, "q8")) return .q8g128;
+        if (std.mem.eql(u8, s, "q8")) return .q8g32;
         if (std.mem.eql(u8, s, "q4")) return .q4g32;
         return std.meta.stringToEnum(Codec, s);
     }
@@ -22,13 +26,13 @@ pub const Codec = enum {
     pub fn group(c: Codec) usize {
         return switch (c) {
             .q8g128 => 128,
-            .q4g32 => 32,
+            .q4g32, .q8g32 => 32,
         };
     }
 
     fn payload(c: Codec, cols: usize) usize {
         return switch (c) {
-            .q8g128 => cols,
+            .q8g128, .q8g32 => cols,
             .q4g32 => (cols + 1) / 2,
         };
     }
@@ -56,13 +60,66 @@ fn putScale(out: []u8, at: usize, s: f16) void {
     std.mem.writeInt(u16, out[at..][0..2], @bitCast(s), .little);
 }
 
-fn q4Err(x: []const f32, s: f32) f32 {
+fn qErr(x: []const f32, s: f32, lo: f32, hi: f32) f32 {
     var e: f32 = 0;
     for (x) |v| {
-        const d = std.math.clamp(@round(v / s), -8, 7) * s - v;
+        const d = std.math.clamp(@round(v / s), lo, hi) * s - v;
         e += d * d;
     }
     return e;
+}
+
+fn q8Err(x: []const f32, s: f16) f32 {
+    if (s == 0 or !std.math.isFinite(@as(f32, s))) return std.math.inf(f32);
+    if (x.len != 32) return qErr(x, s, -128, 127);
+    const V = @Vector(32, f32);
+    const v: V = x[0..32].*;
+    const sv: V = @splat(@as(f32, s));
+    const q = std.math.clamp(@round(v / sv), @as(V, @splat(-128)), @as(V, @splat(127)));
+    const d = q * sv - v;
+    return @reduce(.Add, d * d);
+}
+
+/// The f16 scale of least squared error for a q8g32 group of absmax am: a grid over
+/// 0.80..1.04 x am/127, then least-squares steps, then the f16 neighbours.
+fn q8Scale(xs: []const f32, am: f32) f16 {
+    var best: f16 = 0;
+    var best_e = std.math.inf(f32);
+    for (0..49) |k| {
+        const s = toF16(am / 127 * (0.8 + 0.005 * @as(f32, @floatFromInt(k))));
+        const e = q8Err(xs, s);
+        if (e < best_e) {
+            best_e = e;
+            best = s;
+        }
+    }
+    if (best == 0) return 0;
+    for (0..4) |_| { // s = <x,q>/<q,q> for the current levels
+        const sf: f32 = best;
+        var xq: f32 = 0;
+        var qq: f32 = 0;
+        for (xs) |v| {
+            const q = std.math.clamp(@round(v / sf), -128, 127);
+            xq += v * q;
+            qq += q * q;
+        }
+        const s = toF16(xq / qq);
+        const e = q8Err(xs, s);
+        if (!(e < best_e)) break;
+        best = s;
+        best_e = e;
+    }
+    const bits: i32 = @as(u16, @bitCast(best));
+    var d: i32 = -4;
+    while (d <= 4) : (d += 1) {
+        const s: f16 = @bitCast(@as(u16, @intCast(std.math.clamp(bits + d, 1, 0x7bff))));
+        const e = q8Err(xs, s);
+        if (e < best_e) {
+            best_e = e;
+            best = s;
+        }
+    }
+    return best;
 }
 
 /// Encode one row (x.len values) into out (rowBytes(x.len) bytes).
@@ -86,6 +143,13 @@ pub fn encodeRow(c: Codec, x: []const f32, out: []u8) void {
                 const sf: f32 = s;
                 for (xs, lo..) |v, i| out[i] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(@round(v / sf), -127, 127))));
             },
+            .q8g32 => {
+                const best = q8Scale(xs, @abs(m));
+                putScale(out, p + 2 * g, best);
+                if (best == 0) continue;
+                const sf: f32 = best;
+                for (xs, lo..) |v, i| out[i] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(@round(v / sf), -128, 127))));
+            },
             .q4g32 => {
                 // largest value at level -8, scaled by 0.70..1.10; keep the best f16 scale
                 var best: f16 = 0;
@@ -93,7 +157,7 @@ pub fn encodeRow(c: Codec, x: []const f32, out: []u8) void {
                 for (0..21) |k| {
                     const s = toF16(m * (0.7 + 0.02 * @as(f32, @floatFromInt(k))) / -8);
                     if (s == 0) continue;
-                    const e = q4Err(xs, s);
+                    const e = qErr(xs, s, -8, 7);
                     if (e < best_e) {
                         best_e = e;
                         best = s;
@@ -123,7 +187,7 @@ pub fn decodeRowScalar(c: Codec, raw: []const u8, out: []f32) void {
 
 fn valueAt(c: Codec, raw: []const u8, p: usize, i: usize) f32 {
     const q: i8 = switch (c) {
-        .q8g128 => @bitCast(raw[i]),
+        .q8g128, .q8g32 => @bitCast(raw[i]),
         .q4g32 => @as(i8, @intCast((raw[i / 2] >> @intCast(4 * (i & 1))) & 15)) - 8,
     };
     return scaleAt(raw, p + 2 * (i / c.group())) * @as(f32, @floatFromInt(q));
@@ -135,8 +199,8 @@ pub fn decodeRow(c: Codec, raw: []const u8, out: []f32) void {
     const p = c.payload(out.len);
     var i: usize = 0;
     switch (c) {
-        .q8g128 => while (i + 16 <= out.len) : (i += 16) {
-            const s: @Vector(16, f32) = @splat(scaleAt(raw, p + 2 * (i / 128)));
+        .q8g128, .q8g32 => while (i + 16 <= out.len) : (i += 16) {
+            const s: @Vector(16, f32) = @splat(scaleAt(raw, p + 2 * (i / c.group())));
             const q: @Vector(16, i8) = @bitCast(raw[i..][0..16].*);
             out[i..][0..16].* = @as(@Vector(16, f32), @floatFromInt(q)) * s;
         },

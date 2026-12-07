@@ -77,6 +77,7 @@ fn pleCodec(t: ckpt_zig.Tensor, o: *const Options) mf.Codec {
     if (o.ple_rows) |c| return if (!ok) .raw else switch (c) {
         .q8g128 => .q8g128,
         .q4g32 => .q4g32,
+        .q8g32 => .q8g32,
     };
     return if (o.ple_q8 and q8able(t)) .q8r64 else .raw;
 }
@@ -220,7 +221,7 @@ const Builder = struct {
                     try b.put(b.row_q8.items);
                 }
             },
-            .q8g128, .q4g32 => {
+            .q8g128, .q4g32, .q8g32 => {
                 const rc = c.codec.row().?;
                 const cols = t.shape[1];
                 const stride = cols * t.dtype.size();
@@ -464,6 +465,7 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
             .notice = notice,
             .modified = if (o.ple_rows) |r| switch (r) {
                 .q8g128 => "trunk and lm_head int8 rows, PLE int8 rows (q8g128), routed experts Q4ZB bitplanes",
+                .q8g32 => "trunk and lm_head int8 rows, PLE int8 rows (q8g32), routed experts Q4ZB bitplanes",
                 .q4g32 => "trunk and lm_head int8 rows, PLE 4-bit rows (q4g32), routed experts Q4ZB bitplanes",
             } else if (o.ple_q8) "trunk and lm_head int8 rows, PLE int8 rows, routed experts Q4ZB bitplanes" else "trunk and lm_head int8 rows, routed experts Q4ZB bitplanes",
             .converter = "zn zir build",

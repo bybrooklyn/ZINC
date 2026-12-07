@@ -20,7 +20,7 @@ pub const max_name = 512;
 pub const max_dims = 8;
 
 /// Capabilities a reader must have; any it does not know rejects the package.
-pub const known_caps = [_][]const u8{ "arch.qwen4_moe", "codec.raw", "codec.q8r64", "codec.q8g128", "codec.q4g32", "experts.q4zb1" };
+pub const known_caps = [_][]const u8{ "arch.qwen4_moe", "codec.raw", "codec.q8r64", "codec.q8g128", "codec.q4g32", "codec.q8g32", "experts.q4zb1" };
 
 pub const Kind = enum { file, tensor, q4zb };
 pub const Codec = enum {
@@ -28,6 +28,7 @@ pub const Codec = enum {
     q8r64,
     q8g128, // rowq: PLE rows
     q4g32,
+    q8g32,
 
     pub fn cap(c: Codec) []const u8 {
         return switch (c) {
@@ -40,6 +41,7 @@ pub const Codec = enum {
         return switch (c) {
             .q8g128 => .q8g128,
             .q4g32 => .q4g32,
+            .q8g32 => .q8g32,
             else => null,
         };
     }
@@ -166,7 +168,7 @@ pub fn tensorBytes(dtype: Dtype, shape: []const u64, codec: Codec) ?u64 {
             if (cols % 64 != 0 or cols > 1 << 32) return null;
             return std.math.mul(u64, n / cols, Gpu.q8RowBytes(@intCast(cols))) catch null;
         },
-        .q8g128, .q4g32 => {
+        .q8g128, .q4g32, .q8g32 => {
             if (dtype != .bf16 and dtype != .f16 and dtype != .f32) return null;
             const cols = shape[shape.len - 1];
             if (shape.len < 2 or cols > 1 << 32) return null;

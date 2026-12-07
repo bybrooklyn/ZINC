@@ -38,7 +38,7 @@ test "row sizes" {
 
 test "round trip: vector decode equals scalar, exact on the grid, zeros stay zero" {
     const gpa = testing.allocator;
-    for ([_]Codec{ .q8g128, .q4g32 }) |c| {
+    for ([_]Codec{ .q8g128, .q4g32, .q8g32 }) |c| {
         for ([_]usize{ 1, 10, 31, 33, 128, 200, 257 }) |cols| {
             const x = try synth(gpa, 8, cols, true);
             defer gpa.free(x);
@@ -57,7 +57,7 @@ test "round trip: vector decode equals scalar, exact on the grid, zeros stay zer
                 rowq.decodeRowScalar(c, enc, b);
                 try testing.expectEqualSlices(f32, b, a);
                 if (r == 0) for (a) |v| try testing.expectEqual(@as(f32, 0), v);
-                // q8 values already on the grid encode to the same bytes
+                // q8g128 values already on the grid encode to the same bytes (a search may not)
                 if (c == .q8g128) {
                     rowq.encodeRow(c, a, again);
                     try testing.expectEqualSlices(u8, enc, again);
@@ -100,15 +100,43 @@ test "per-value error bound and huge or tiny values" {
 
 test "relative RMS error on synthetic rows" {
     const gpa = testing.allocator;
-    var e: [2][2]f64 = undefined;
+    var e: [2][3]f64 = undefined;
     for ([_]bool{ false, true }, 0..) |heavy, h| {
         const x = try synth(gpa, 4096, 128, heavy);
         defer gpa.free(x);
-        for ([_]Codec{ .q8g128, .q4g32 }, 0..) |c, k| e[h][k] = try rowq.relRms(gpa, c, 128, x);
+        for ([_]Codec{ .q8g128, .q4g32, .q8g32 }, 0..) |c, k| e[h][k] = try rowq.relRms(gpa, c, 128, x);
     }
-    std.debug.print("rowq rel RMS: gaussian q8 {d:.4} q4 {d:.4}; heavy-tailed q8 {d:.4} q4 {d:.4}\n", .{ e[0][0], e[0][1], e[1][0], e[1][1] });
+    std.debug.print("rowq rel RMS: gaussian q8g128 {d:.4} q4 {d:.4} q8g32 {d:.4}; heavy-tailed {d:.4} {d:.4} {d:.4}\n", .{ e[0][0], e[0][1], e[0][2], e[1][0], e[1][1], e[1][2] });
     try testing.expect(e[0][0] < 0.008 and e[0][1] < 0.09);
     try testing.expect(e[1][0] < 0.02 and e[1][1] < 0.2);
+    // real rows: 0.65% -> 0.47%
+    try testing.expect(e[0][2] < 0.76 * e[0][0] and e[1][2] < 0.8 * e[1][0]);
+}
+
+test "q8g32: each group's error at most absmax rounding's" {
+    const gpa = testing.allocator;
+    const x = try synth(gpa, 64, 96, true);
+    defer gpa.free(x);
+    var enc: [Codec.q8g32.rowBytes(96)]u8 = undefined;
+    var d: [96]f32 = undefined;
+    for (0..64) |r| {
+        const row = x[r * 96 ..][0..96];
+        rowq.encodeRow(.q8g32, row, &enc);
+        rowq.decodeRow(.q8g32, &enc, &d);
+        for (0..3) |g| {
+            const xs = row[g * 32 ..][0..32];
+            var am: f32 = 0;
+            for (xs) |v| am = @max(am, @abs(v));
+            const s: f32 = @as(f16, @floatCast(am / 127));
+            var e0: f32 = 0;
+            var e1: f32 = 0;
+            for (xs, d[g * 32 ..][0..32]) |a, b| {
+                e0 += std.math.pow(f32, @round(a / s) * s - a, 2);
+                e1 += (b - a) * (b - a);
+            }
+            try testing.expect(e1 <= e0 * 1.0001);
+        }
+    }
 }
 
 test "table reads rows; encodeBf16Rows matches encodeRow" {

@@ -200,15 +200,16 @@ test "tiny model with q8/q4 PLE tables stays close to BF16" {
         for (toks[0 .. toks.len - 1], 0..) |t, i| @memcpy(ref[i * V ..][0..V], (try model.step(&st, t, true)).?);
     }
     const p = pleLayer(&model);
-    var kl: [2]f64 = undefined;
-    for ([_]rowq.Codec{ .q8g128, .q4g32 }, &kl) |codec, *k| {
+    var kl: [3]f64 = undefined;
+    for ([_]rowq.Codec{ .q8g128, .q4g32, .q8g32 }, &kl) |codec, *k| {
         const ts = try ple.encodeTables(gpa, p, codec);
         defer ple.freeTables(gpa, ts);
         p.tables = ts;
         defer p.tables = &.{};
         k.* = try meanKl(gpa, &model, ref, toks);
     }
-    std.debug.print("tiny PLE tables, mean KL vs BF16: q8g128 {e:.3}, q4g32 {e:.3}\n", .{ kl[0], kl[1] });
+    std.debug.print("tiny PLE tables, mean KL vs BF16: q8g128 {e:.3}, q4g32 {e:.3}, q8g32 {e:.3}\n", .{ kl[0], kl[1], kl[2] });
     try testing.expect(kl[0] > 0 and kl[0] < kl[1]);
     try testing.expect(kl[0] < 1e-4 and kl[1] < 3e-2); // ~2x measured (random weights)
+    try testing.expect(kl[2] > 0 and kl[2] < kl[0]);
 }
