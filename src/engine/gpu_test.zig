@@ -1583,3 +1583,24 @@ test "ZINC_ATTN_BENCH=1: time a decode attention core at 4K and 32K tokens, GPU 
         std.debug.print("attention core, {d} tokens: GPU {d:.3} ms (select {d:.3}, attend {d:.3}), CPU (8 threads) {d:.3} ms a layer\n", .{ n, g_ms[0], g_ms[1], g_ms[2], c_ms });
     }
 }
+
+test "a dropped matrix is forgotten: a new one at its address goes up afresh" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    const a = testing.allocator;
+    const raw = try a.alloc(u16, 64 * 64);
+    defer a.free(raw);
+    @memset(raw, 0x3f80); // 1.0
+    const m: Mat = .{ .enc = .bf16, .rows = 64, .cols = 64, .data = std.mem.sliceAsBytes(raw) };
+    try gpu.upload(m);
+    try testing.expect(gpu.find(m) != null);
+    gpu.drop(m);
+    try testing.expect(gpu.find(m) == null);
+    // the same bytes with other values, as a later allocation at that address would be
+    @memset(raw, 0x4000); // 2.0
+    try gpu.upload(m);
+    var x: [64]f32 = @splat(1);
+    var y: [64]f32 = undefined;
+    try testing.expect(gpu.matvec(m, &x, &y));
+    try testing.expectEqual(@as(f32, 128), y[0]);
+}

@@ -136,7 +136,7 @@ fn group(gpu: *Gpu, model: *const Model, opts: Options, ms: []const Mat) void {
     }
 }
 
-fn collect(a: std.mem.Allocator, list: *std.ArrayList(Mat), model: *const Model, experts: bool) !void {
+pub fn collect(a: std.mem.Allocator, list: *std.ArrayList(Mat), model: *const Model, experts: bool) !void {
     for (model.layers) |*l| {
         try hyper(a, list, &l.attn_hc);
         try hyper(a, list, &l.mlp_hc);
