@@ -12,6 +12,7 @@ const Image = @import("../engine/session.zig").Image;
 const engine = @import("../engine/model.zig");
 const zstats = @import("stats.zig");
 const stops = @import("stops.zig");
+const shutdown = @import("../sys/shutdown.zig");
 const loop = tools.loop;
 const Value = std.json.Value;
 
@@ -144,7 +145,7 @@ const Gen = struct {
         _ = lm.generateStream(a, prompt, g.gp.max_tokens, im_end, g.gp.sample, &live, Live.onToken) catch |e| if (e != error.StopSequence) return e;
         try live.dec.feed(live.filt.rest(), &live, Live.onEvent);
         try live.dec.flush(&live, Live.onEvent);
-        if (live.filt.hit != null) live.calls.clearRetainingCapacity(); // a stop string ends the turn
+        if (live.filt.hit != null or live.stopped) live.calls.clearRetainingCapacity(); // a stop string ends the turn
         return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated, .reused = lm.reused_tokens, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns };
     }
 };
@@ -160,6 +161,7 @@ const Live = struct {
     text: std.ArrayList(u8) = .empty,
     filt: stops.StopFilter,
     safe: std.ArrayList(u8) = .empty,
+    stopped: bool = false, // the server is shutting down
 
     fn ping(ctx: *anyopaque) anyerror!void {
         const s: *loop.Sink = @ptrCast(@alignCast(ctx));
@@ -173,6 +175,11 @@ const Live = struct {
         try l.filt.push(l.a, l.text.items, &l.safe);
         try l.dec.feed(l.safe.items, l, onEvent);
         if (l.filt.hit != null) return error.StopSequence;
+        if (shutdown.requested()) { // a clean, short reply; no further steps
+            l.calls.clearRetainingCapacity();
+            l.stopped = true;
+            return error.StopSequence;
+        }
         if (l.fd) |f| try http.checkConnection(f);
     }
 
