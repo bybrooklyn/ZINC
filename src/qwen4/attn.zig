@@ -59,16 +59,41 @@ pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
 /// One token's attention at st.pos from its projections (qg = q x, kk, vv, iq = idx x;
 /// kk and iq are normed and rotated in place). Writes the gated head outputs to attn_out.
 pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, qg: []const f32, kk: []f32, vv: []const f32, iq: []f32, attn_out: []f32) !void {
+    const q_dim = c.num_heads * c.head_dim;
+    const q = st.attn_q[0..q_dim];
+    const gate = st.attn_gate[0..q_dim];
+    try prep(c, st, a, as, qg, kk, vv, iq, q, gate);
+    const alloc = st.allocator;
+    const D = c.idx_head_dim;
+    const ih = c.idx_heads;
+    const gsz = c.idx_group;
+
+    const n_tok = st.pos + 1;
+    const n_groups = n_tok / gsz;
+    const budget_groups = c.idx_budget / gsz;
+    const sel = st.idx_sel[0..@min(n_groups, budget_groups)];
+    if (n_groups <= budget_groups) {
+        for (sel, 0..) |*s, i| s.* = @intCast(i);
+    } else {
+        try st.idx_scores.resize(alloc, n_groups);
+        const scores = st.idx_scores.items;
+        scoreGroups(st.pool, iq[0 .. ih * D], as.groups.items, ih, D, scores);
+        selectTopK(scores, sel);
+    }
+    traceGroups(c, st, li, sel);
+    finish(c, st, as, st.pool, sel, n_tok, q, gate, st.attn_w, attn_out);
+}
+
+/// A token's sequential part at st.pos (st.cos/sin set): q normed and rotated and the gate
+/// out of qg, the key normed, rotated and cached, the index key added to the open group.
+fn prep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, qg: []const f32, kk: []f32, vv: []const f32, iq: []f32, q: []f32, gate: []f32) !void {
     const nh = c.num_heads;
     const nkv = c.num_kv_heads;
     const hd = c.head_dim;
     const rot = c.rotary_dim;
-    const q_dim = nh * hd;
     const eps = c.rms_norm_eps;
     const alloc = st.allocator;
 
-    const q = st.attn_q[0..q_dim];
-    const gate = st.attn_gate[0..q_dim];
     for (0..nh) |h| {
         const qh = q[h * hd ..][0..hd];
         @memcpy(qh, qg[h * 2 * hd ..][0..hd]);
@@ -113,19 +138,10 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
         @memset(as.tail, 0.0);
         as.tail_n = 0;
     }
+}
 
-    const n_tok = st.pos + 1;
-    const n_groups = n_tok / gsz;
-    const budget_groups = c.idx_budget / gsz;
-    const sel = st.idx_sel[0..@min(n_groups, budget_groups)];
-    if (n_groups <= budget_groups) {
-        for (sel, 0..) |*s, i| s.* = @intCast(i);
-    } else {
-        try st.idx_scores.resize(alloc, n_groups);
-        const scores = st.idx_scores.items;
-        scoreGroups(st.pool, iq[0 .. ih * D], as.groups.items, ih, D, scores);
-        selectTopK(scores, sel);
-    }
+fn traceGroups(c: *const Config, st: *const State, li: usize, sel: []const u32) void {
+    const budget_groups = c.idx_budget / c.idx_group;
     if (st.trace) |tr| {
         if (tr.groups) |tg| {
             const rowv = tg[li * budget_groups ..][0..budget_groups];
@@ -133,19 +149,99 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
             for (sel, 0..) |s, i| rowv[i] = @intCast(s);
         }
     }
+}
 
-    const tail_start = n_groups * gsz;
+/// Gated attention of token n_tok - 1 over the groups sel and the open tail.
+fn finish(c: *const Config, st: *const State, as: *const AttnState, pool: ?*Pool, sel: []const u32, n_tok: usize, q: []const f32, gate: []const f32, w: []f32, attn_out: []f32) void {
+    const gsz = c.idx_group;
+    const tail_start = n_tok / gsz * gsz;
     const n_vis = sel.len * gsz + (n_tok - tail_start);
+    // pool and w come from the caller: chunk() runs finish from several tasks at once
+    const nkv = c.num_kv_heads;
+    const hd = c.head_dim;
     const kv_dim = nkv * hd;
     if (st.kv_f32) {
-        attend(Plain(f32), .{ .K = as.kf.items, .V = as.vf.items, .kv_dim = kv_dim, .hd = hd }, c, st.pool, sel, n_tok, tail_start, q, st.attn_w, n_vis, attn_out);
+        attend(Plain(f32), .{ .K = as.kf.items, .V = as.vf.items, .kv_dim = kv_dim, .hd = hd }, c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
     } else if (st.kv_codec == .nvfp4) {
         const rb = nvfp4.rowBytes(hd);
-        attend(Nv4, .{ .K = as.k4.items, .V = as.v4.items, .stride = nkv * rb, .rb = rb }, c, st.pool, sel, n_tok, tail_start, q, st.attn_w, n_vis, attn_out);
+        attend(Nv4, .{ .K = as.k4.items, .V = as.v4.items, .stride = nkv * rb, .rb = rb }, c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
     } else {
-        attend(Plain(u16), .{ .K = as.k.items, .V = as.v.items, .kv_dim = kv_dim, .hd = hd }, c, st.pool, sel, n_tok, tail_start, q, st.attn_w, n_vis, attn_out);
+        attend(Plain(u16), .{ .K = as.k.items, .V = as.v.items, .kv_dim = kv_dim, .hd = hd }, c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
     }
     for (attn_out, gate) |*o, g| o.* *= sigmoid(g);
+}
+
+/// Groups token `pos` attends: all closed ones up to the budget.
+fn nSel(c: *const Config, pos: usize) usize {
+    return @min((pos + 1) / c.idx_group, c.idx_budget / c.idx_group);
+}
+
+/// Q4Z_IDX_SEQ=1 (or this): prefill attention runs core token by token.
+pub var idx_seq = false;
+
+/// A prefill chunk's attention: n tokens from position p0, one row each in qg, kk, vv, iq
+/// and out (core's slices). Norms, rope, the cache and the index groups go token by token;
+/// then the indexer selects for the whole chunk and blocks of tokens attend in parallel.
+pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, p0: usize, n: usize, qg: []f32, kk: []f32, vv: []const f32, iq: []f32, out: []f32) !void {
+    const q_dim = c.num_heads * c.head_dim;
+    const kv_dim = c.num_kv_heads * c.head_dim;
+    const D = c.idx_head_dim;
+    const id = (c.idx_heads + 1) * D;
+    const gsz = c.idx_group;
+    const kb = c.idx_budget / gsz;
+    if (idx_seq or n < 4 or std.c.getenv("Q4Z_IDX_SEQ") != null) { // few tokens: pool over groups
+        for (0..n) |t| {
+            st.pos = p0 + t;
+            st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
+            try core(c, st, a, as, li, qg[t * 2 * q_dim ..][0 .. 2 * q_dim], kk[t * kv_dim ..][0..kv_dim], vv[t * kv_dim ..][0..kv_dim], iq[t * id ..][0..id], out[t * q_dim ..][0..q_dim]);
+        }
+        return;
+    }
+    const alloc = st.allocator;
+    const q = try alloc.alloc(f32, 2 * n * q_dim); // [n][q_dim] q, then [n][q_dim] gates
+    defer alloc.free(q);
+    const gate = q[n * q_dim ..];
+    for (0..n) |t| {
+        st.pos = p0 + t;
+        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
+        try prep(c, st, a, as, qg[t * 2 * q_dim ..][0 .. 2 * q_dim], kk[t * kv_dim ..][0..kv_dim], vv[t * kv_dim ..][0..kv_dim], iq[t * id ..][0..id], q[t * q_dim ..][0..q_dim], gate[t * q_dim ..][0..q_dim]);
+    }
+    const sel = try alloc.alloc(u32, n * kb);
+    defer alloc.free(sel);
+    try indexer.selectChunk(st.pool, alloc, iq, id, as.groups.items, c.idx_heads, D, p0, n, gsz, kb, sel);
+    traceGroups(c, st, li, sel[(n - 1) * kb ..][0..nSel(c, p0 + n - 1)]);
+
+    // blocks of tokens over the pool, each with its own softmax weights
+    const blocks = @min(n, if (st.pool) |pl| 4 * (pl.threads.len + 1) else 1);
+    const wn = st.attn_w.len;
+    const w = try alloc.alloc(f32, blocks * wn);
+    defer alloc.free(w);
+    const Job = struct {
+        c: *const Config,
+        st: *const State,
+        as: *const AttnState,
+        p0: usize,
+        n: usize,
+        blocks: usize,
+        kb: usize,
+        sel: []const u32,
+        q: []const f32,
+        gate: []const f32,
+        w: []f32,
+        out: []f32,
+        fn work(p: *anyopaque, b: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            const qd = j.c.num_heads * j.c.head_dim;
+            const wn_ = j.st.attn_w.len;
+            for (b * j.n / j.blocks..(b + 1) * j.n / j.blocks) |t| {
+                const pos = j.p0 + t;
+                const s = j.sel[t * j.kb ..][0..nSel(j.c, pos)];
+                finish(j.c, j.st, j.as, null, s, pos + 1, j.q[t * qd ..][0..qd], j.gate[t * qd ..][0..qd], j.w[b * wn_ ..][0..wn_], j.out[t * qd ..][0..qd]);
+            }
+        }
+    };
+    var job: Job = .{ .c = c, .st = st, .as = as, .p0 = p0, .n = n, .blocks = blocks, .kb = kb, .sel = sel, .q = q, .gate = gate, .w = w, .out = out };
+    if (st.pool) |pl| pl.run(blocks, &job, Job.work) else Job.work(&job, 0);
 }
 
 fn appendBf16(alloc: std.mem.Allocator, list: *std.ArrayList(u16), x: []const f32) !void {

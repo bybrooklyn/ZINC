@@ -230,11 +230,7 @@ fn attnPart(cfg: *const Config, st: *State, a: *const attn.Attn, as: *attn.AttnS
     st.matmat(a.v, n, xs, ch.vv[0 .. n * kv_dim]);
     st.matmat(a.idx, n, xs, ch.iq[0 .. n * id]);
     const t0 = now();
-    for (0..n) |t| {
-        st.pos = p0 + t;
-        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
-        try attn.core(cfg, st, a, as, li, row(ch.qg, t, 2 * q_dim), row(ch.kk, t, kv_dim), row(ch.vv, t, kv_dim), row(ch.iq, t, id), row(ch.o, t, q_dim));
-    }
+    try attn.chunk(cfg, st, a, as, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * id], ch.o[0 .. n * q_dim]);
     st.prof.attn += now() - t0;
     st.matmat(a.o, n, ch.o[0 .. n * q_dim], ch.ys[0 .. n * H]);
 }

@@ -183,11 +183,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     try gpu.get(ch.vv[0 .. n * kv_dim], b.pv);
                     try gpu.get(ch.iq[0 .. n * idn], b.pi);
                     const t0 = @import("gpu.zig").Gpu.now();
-                    for (0..n) |t| {
-                        st.pos = p0 + t;
-                        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
-                        try attn.core(c, st, a, &ls.attn.?, li, row(ch.qg, t, 2 * q_dim), row(ch.kk, t, kv_dim), row(ch.vv, t, kv_dim), row(ch.iq, t, idn), row(ch.o, t, q_dim));
-                    }
+                    try attn.chunk(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim]);
                     st.prof.attn += @import("gpu.zig").Gpu.now() - t0;
                     try gpu.put(b.o, ch.o[0 .. n * q_dim]);
                     try gpu.mmDev(a.o, n, b.o, b.y);
