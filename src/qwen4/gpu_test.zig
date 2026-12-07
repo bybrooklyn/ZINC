@@ -544,6 +544,28 @@ test "matrices uploaded as a group run as one and match the CPU; ungrouped ones 
     try testing.expect(!gpu.failed);
 }
 
+test "a grouped upload that runs out of memory leaves no region behind" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    const cols = 64;
+    var raw: [2][4 * cols]u16 = @splat(@splat(0x3f80));
+    const ms = [2]Mat{
+        .{ .enc = .bf16, .rows = 4, .cols = cols, .data = std.mem.sliceAsBytes(&raw[0]) },
+        .{ .enc = .bf16, .rows = 4, .cols = cols, .data = std.mem.sliceAsBytes(&raw[1]) },
+    };
+    // room for one record: the second insert has to grow the list, and that fails
+    try gpu.regions.ensureTotalCapacityPrecise(testing.allocator, 1);
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 2, .resize_fail_index = 0 });
+    const gpa = gpu.gpa;
+    gpu.gpa = failing.allocator();
+    const r = gpu.uploadQ8Many(&ms);
+    gpu.gpa = gpa;
+    try testing.expectError(error.OutOfMemory, r);
+    try testing.expect(gpu.find(ms[0]) == null and gpu.regions.items.len == 0);
+    try gpu.uploadQ8Many(&ms);
+    try testing.expect(gpu.find(ms[1]) != null);
+}
+
 test "a graph segment cut short by an error leaves the next step working" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();

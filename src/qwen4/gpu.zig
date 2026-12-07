@@ -223,13 +223,15 @@ pub const Gpu = struct {
             quantRowQ8(row, buf[at * rb ..][0..rb]);
             at += 1;
         };
+        // room first: the inserts below cannot fail, so no record outlives a freed buffer
+        try self.regions.ensureUnusedCapacity(self.gpa, ms.len);
         const dev = try B.alloc(buf.len);
         errdefer B.free(dev);
         try B.upload(dev, buf, self.stream);
         try B.syncStream(self.stream);
         var off: usize = 0;
         for (ms, 0..) |m, i| {
-            try self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + off * rb, .q8 = true, .host_row = m.cols * m.elemSize(), .dev_row = rb, .owned = i == 0 });
+            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + off * rb, .q8 = true, .host_row = m.cols * m.elemSize(), .dev_row = rb, .owned = i == 0 }) catch unreachable;
             off += m.rows;
         }
         self.resident_bytes += buf.len;
