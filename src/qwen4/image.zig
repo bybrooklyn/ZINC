@@ -3,6 +3,31 @@
 //! bicubic), scale to [-1, 1] (mean 0.5, std 0.5), cut 16x16 patches in 2x2-merge-block order.
 const std = @import("std");
 
+extern "c" fn stbi_load_from_memory(buf: [*]const u8, len: c_int, x: *c_int, y: *c_int, comp: *c_int, req: c_int) ?[*]u8;
+extern "c" fn stbi_image_free(p: ?*anyopaque) void;
+
+/// 8-bit RGB pixels (h x w x 3) decoded by stb_image; free with deinit.
+pub const Rgb = struct {
+    pixels: []u8,
+    w: usize,
+    h: usize,
+
+    pub fn deinit(self: Rgb) void {
+        stbi_image_free(self.pixels.ptr);
+    }
+};
+
+/// A PNG or JPEG (any channel count) as RGB.
+pub fn decode(bytes: []const u8) !Rgb {
+    if (bytes.len == 0 or bytes.len > std.math.maxInt(c_int)) return error.BadImage;
+    var w: c_int = 0;
+    var h: c_int = 0;
+    var comp: c_int = 0;
+    const p = stbi_load_from_memory(bytes.ptr, @intCast(bytes.len), &w, &h, &comp, 3) orelse return error.BadImage;
+    const n: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 3;
+    return .{ .pixels = p[0..n], .w = @intCast(w), .h = @intCast(h) };
+}
+
 pub const factor = 32;
 pub const min_pixels = 65536;
 /// The reference allows 16.7M pixels; the CPU encoder's attention holds 16384 patches, so
@@ -107,6 +132,17 @@ pub fn patches(a: std.mem.Allocator, rgb: []const u8, h: usize, w: usize, out: *
         };
     }
     return .{ gh, gw };
+}
+
+test "decode a tiny PNG to RGB; junk is refused" {
+    // 2x1 RGB PNG: a red pixel, then a blue one (made with Python's zlib)
+    const png = [_]u8{ 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x7b, 0x40, 0xe8, 0xdd, 0x00, 0x00, 0x00, 0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xc0, 0xc0, 0xf0, 0x1f, 0x00, 0x07, 0x00, 0x01, 0xff, 0x7e, 0x08, 0xb1, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82 };
+    const img = try decode(&png);
+    defer img.deinit();
+    try std.testing.expectEqual(@as(usize, 2), img.w);
+    try std.testing.expectEqual(@as(usize, 1), img.h);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0, 0, 255 }, img.pixels);
+    try std.testing.expectError(error.BadImage, decode("not an image"));
 }
 
 test "smart_resize matches the reference, Python rounding included" {
