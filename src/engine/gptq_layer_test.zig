@@ -54,7 +54,7 @@ test "GPTQ bitplane tiles: H = I gives quantExpert's bytes; codes, scales and ke
         const v = h[d * d + 128 * d ..][0..d];
         try gptq.prepare(h[0 .. d * d], d, 0, h[d * d ..][0 .. 128 * d], v);
         _ = gptq.solve(f, rows, d, w, h[0 .. d * d], v, e, h[d * d + 128 * d + d ..], codes, scales);
-        gl.packBpx(bits, rows, d, codes, scales, data[0..nbytes], sc[0 .. rows * d / 128]);
+        gl.packBpx(bpx.Kind.ofBits(bits).?, rows, d, codes, scales, data[0..nbytes], sc[0 .. rows * d / 128]);
         _ = bpx.quantExpert(null, m, 0, rows, bits, null, data[nbytes..], sc[rows * d / 128 ..]);
         try testing.expectEqualSlices(u8, data[nbytes..], data[0..nbytes]);
         try testing.expectEqualSlices(u16, sc[rows * d / 128 ..], sc[0 .. rows * d / 128]);
@@ -62,7 +62,7 @@ test "GPTQ bitplane tiles: H = I gives quantExpert's bytes; codes, scales and ke
         // real Hessian (and refined): unpack what was packed, kernel against oracle and float dot
         for ([_]u8{ 0, 2 }) |rf| {
             _ = try gl.quantW(a, .gptq, f, rows, d, w, x, n, null, .{ .refine = rf }, e, codes, scales);
-            gl.packBpx(bits, rows, d, codes, scales, data[0..nbytes], sc[0 .. rows * d / 128]);
+            gl.packBpx(bpx.Kind.ofBits(bits).?, rows, d, codes, scales, data[0..nbytes], sc[0 .. rows * d / 128]);
             var got: [d]u8 = undefined;
             const ng = d / 128;
             var y: [rows]f32 = undefined;
@@ -200,7 +200,7 @@ test "putBpx places each expert where attach reads it" {
     for (dn_codes) |*c| c.* = rnd.int(u4);
     for (gu_sc) |*s| s.* = @floatCast(rnd.float(f32));
     for (dn_sc) |*s| s.* = @floatCast(rnd.float(f32));
-    const layer = file[l.layerOffset(li)..][0..l.layerBytes()];
+    const layer = file[l.layerOffset(li)..][0..l.layerBytes(li)];
     const ngu = gu_codes.len / l.experts;
     const ndn = dn_codes.len / l.experts;
     for (0..l.experts) |e| {

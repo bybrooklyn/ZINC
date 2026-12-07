@@ -223,16 +223,16 @@ pub fn quantW(gpa: std.mem.Allocator, mode: Mode, fmt: Format, rows: usize, d: u
     return gptq.outErr(rows, d, w, e, xt, n, ybuf);
 }
 
-/// Codes [rows][cols] and scales [rows][cols/128] into kernel tiles (bits 3: BP3, 4: Q4).
-pub fn packBpx(bits: u8, rows: usize, cols: usize, codes: []const u8, scales: []const f16, data: []u8, sc: []u16) void {
+/// Codes [rows][cols] and scales [rows][cols/128] into kernel tiles of format k.
+pub fn packBpx(k: bpx.Kind, rows: usize, cols: usize, codes: []const u8, scales: []const f16, data: []u8, sc: []u16) void {
     const G = 128;
     const ng = cols / G;
-    const tb: usize = if (bits == 3) @import("../quant/bp3.zig").tile_bytes else @import("../quant/q4.zig").tile_bytes;
+    const tb = k.tileBytes();
     for (0..rows / 8) |rt| for (0..ng) |g| {
         var tc: [8][G]u8 = undefined;
         for (0..8) |rr| @memcpy(&tc[rr], codes[(rt * 8 + rr) * cols + g * G ..][0..G]);
         const tile = data[(rt * ng + g) * tb ..][0..tb];
-        if (bits == 3) bpx.packBp3(&tc, tile) else bpx.packQ4(&tc, tile);
+        bpx.xmat.pack(k, &tc, tile);
         // kernel: w = s (c - zp); ours: w = d (2c - (L-1)), so s = 2d
         for (0..8) |rr| sc[(rt * ng + g) * 8 + rr] = @bitCast(@as(f16, @floatCast(2.0 * @as(f32, scales[(rt * 8 + rr) * ng + g]))));
     };
@@ -242,9 +242,9 @@ pub fn packBpx(bits: u8, rows: usize, cols: usize, codes: []const u8, scales: []
 pub fn putBpx(l: bpx.Layout, li: usize, e: usize, down: bool, codes: []const u8, scales: []const f16, buf: []u8) void {
     const at = l.layerOffset(li);
     if (!down) {
-        packBpx(3, 2 * l.inter, l.hidden, codes, scales, buf[l.guPlanesAt(li, e) - at ..][0..l.guPlanes()], @alignCast(std.mem.bytesAsSlice(u16, buf[l.guScalesAt(li, e) - at ..][0 .. 2 * l.guScales()])));
+        packBpx(l.plan.gu[li], 2 * l.inter, l.hidden, codes, scales, buf[l.guPlanesAt(li, e) - at ..][0..l.guPlanes(li)], @alignCast(std.mem.bytesAsSlice(u16, buf[l.guScalesAt(li, e) - at ..][0 .. 2 * l.guScales()])));
     } else {
-        packBpx(4, l.hidden, l.inter, codes, scales, buf[l.dnDataAt(li, e) - at ..][0..l.dnData()], @alignCast(std.mem.bytesAsSlice(u16, buf[l.dnScalesAt(li, e) - at ..][0 .. 2 * l.dnScales()])));
+        packBpx(l.plan.dn[li], l.hidden, l.inter, codes, scales, buf[l.dnDataAt(li, e) - at ..][0..l.dnData(li)], @alignCast(std.mem.bytesAsSlice(u16, buf[l.dnScalesAt(li, e) - at ..][0 .. 2 * l.dnScales()])));
     }
 }
 
@@ -268,15 +268,21 @@ pub const Target = union(enum) {
     bpx: bpx.Layout,
     xfile: xfile.Layout,
 
-    fn formats(t: Target) [2]Format {
+    fn formats(t: Target, li: usize) [2]Format {
         return switch (t) {
-            .bpx => .{ .{ .bits = 3, .levels = 8, .group = 128 }, .{ .bits = 4, .levels = 16, .group = 128 } },
+            .bpx => |l| .{ l.plan.gu[li].format(), l.plan.dn[li].format() },
             .xfile => |l| .{ l.gate_up, l.down },
         };
     }
-    fn layerBytes(t: Target) usize {
+    fn layerBytes(t: Target, li: usize) usize {
         return switch (t) {
-            .bpx => |l| l.layerBytes(),
+            .bpx => |l| l.layerBytes(li),
+            .xfile => |l| l.gateUpBytes() + l.downBytes(),
+        };
+    }
+    fn maxLayerBytes(t: Target) usize {
+        return switch (t) {
+            .bpx => |l| l.maxLayerBytes(),
             .xfile => |l| l.gateUpBytes() + l.downBytes(),
         };
     }
@@ -323,7 +329,7 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
             const hid = cf.hidden_size;
             const I = cf.moe_inter;
             const moe = &j.m.layers[j.li].moe;
-            const fmts = j.target.formats();
+            const fmts = j.target.formats(j.li);
             const n = j.col.count(e);
             for (0..2) |k| {
                 const rows = if (k == 0) 2 * I else hid;
@@ -398,7 +404,7 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
     defer walk.deinit();
     var col = try Collector.init(gpa, m, &walk.base);
     defer col.deinit();
-    const buf = try gpa.alloc(u8, target.layerBytes());
+    const buf = try gpa.alloc(u8, target.maxLayerBytes());
     defer gpa.free(buf);
     var tot: Totals = .{};
     const saved = st.collect;
@@ -409,9 +415,10 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
         st.collect = null;
         if (col.failed) return error.OutOfMemory;
         if (o.rot_seed) |s| try rotateInputs(gpa, pool, &col, s, li);
-        const lt = try quantLayer(gpa, pool, m, li, &col, o, target, buf);
+        const lb = buf[0..target.layerBytes(li)];
+        const lt = try quantLayer(gpa, pool, m, li, &col, o, target, lb);
         col.clear();
-        try sink.put(target.layerOffset(li), buf);
+        try sink.put(target.layerOffset(li), lb);
         tot.gate_up.add(lt.gate_up);
         tot.down.add(lt.down);
         tot.rtn += lt.rtn;

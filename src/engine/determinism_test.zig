@@ -51,7 +51,7 @@ const Wide = struct {
 };
 
 /// The tiny checkpoint with 48 -> 128 and the experts' 20 -> 128, random weights.
-fn widen(a: std.mem.Allocator) ![]u8 {
+pub fn widen(a: std.mem.Allocator) ![]u8 {
     var ck = qwen4.Checkpoint.init(testing.allocator);
     defer ck.deinit();
     try ck.addSafetensors(tiny.model);

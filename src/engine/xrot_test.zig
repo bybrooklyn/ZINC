@@ -65,7 +65,7 @@ test "the cache's rotated x and expert match the CPU's rotated expert" {
     _ = bpx.quantExpertRot(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, r.dn, dd, ds);
     const gu = [_]bp3.Bp3Matrix{.{ .rows = 2 * I, .cols = H, .n_groups = H / G, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null }};
     const dn = [_]q4.Q4Matrix{.{ .rows = H, .cols = I, .n_groups = I / G, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null }};
-    const l: bpx.Layer = .{ .gu = &gu, .dn = &dn, .rot = r };
+    const l: bpx.Layer = .{ .gu = &.{bpx.XMat.ofBp3(gu[0])}, .dn = &.{bpx.XMat.ofQ4(dn[0])}, .rot = r };
     const cpu = try a.alloc(f32, H);
     {
         var aq: [H]i8 align(64) = undefined;

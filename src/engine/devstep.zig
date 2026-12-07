@@ -16,6 +16,7 @@ const moe = @import("moe.zig");
 const xcache = @import("xcache.zig");
 const placement = @import("placement.zig");
 const prefetch = @import("prefetch.zig");
+const bpx = @import("bpx.zig");
 
 /// ZINC_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
 var old_head = false;
@@ -718,7 +719,7 @@ pub const Dev = struct {
             const m = &layer.moe;
             try gpu.mvDev(m.router, d.xl, off(d.xl, H));
             const xs = gpu.xslot(d.xl, H);
-            const res = if (d.xc) |x| x.resident(li) and m.bp != null and !st.bf16_experts and xs != null else false;
+            const res = if (d.xc) |x| x.resident(li) and m.bp != null and bpx.cacheable(m.bp.?) and !st.bf16_experts and xs != null else false;
             // a resident layer routes on the GPU too, and nothing comes back (the CPU routes
             // when tracing, counting or thinning the experts, or with ZINC_CPU_ROUTE=1)
             const groute = res and !cpu_route and st.trace == null and st.route_hist == null and st.min_expert_w == 0 and c.top_k <= 32;
@@ -746,6 +747,7 @@ pub const Dev = struct {
                     xc.rot_seed = r.dn_seed;
                     rin = .{ .xq = xc.rot.?.xq, .xs = xc.rot.?.xs };
                 }
+                xc.zp = bpx.zeroPoints(m.bp.?);
                 if (groute) try xc.runRouted(li, rin.xq, rin.xs, d.y) else {
                     var es: [xcache.max_hits]u32 = undefined;
                     for (sel, 0..) |e, i| es[i] = @intCast(e);
@@ -754,7 +756,7 @@ pub const Dev = struct {
                     try gpu.put(d.y, d.host_y);
                     try xc.addInto(d.y);
                 }
-            } else if (d.xc != null and d.xc.?.quota > 0 and m.bp != null and !st.bf16_experts and xs != null) {
+            } else if (d.xc != null and d.xc.?.quota > 0 and m.bp != null and bpx.cacheable(m.bp.?) and !st.bf16_experts and xs != null) {
                 // cached experts run on the GPU while the CPU runs the rest
                 const xc = d.xc.?;
                 var hs: [xcache.max_hits]u32 = undefined;
@@ -780,6 +782,7 @@ pub const Dev = struct {
                     xc.rot_seed = r.dn_seed;
                     xin = .{ .xq = xc.rot.?.xq, .xs = xc.rot.?.xs };
                 }
+                xc.zp = bpx.zeroPoints(m.bp.?);
                 try xc.run(hs[0..nh], hw[0..nh], xin.xq, xin.xs);
                 const t0 = Gpu.now();
                 moe.runExperts(c, st, m, d.host_xl[0..H], cs[0..nc], cw[0..nc], d.host_y);
@@ -860,10 +863,13 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
             return null;
         };
     }
-    for (model.layers[0..nres], 0..) |*l, li| x.makeResident(li, l.moe.bp.?) catch |e| {
-        std.debug.print("expert cache: layer {d} not resident ({s})\n", .{ li, @errorName(e) });
-        break;
-    };
+    for (model.layers[0..nres], 0..) |*l, li| {
+        if (!bpx.cacheable(l.moe.bp.?)) continue; // 8-bit experts do not fit the 4-bit rows
+        x.makeResident(li, l.moe.bp.?) catch |e| {
+            std.debug.print("expert cache: layer {d} not resident ({s})\n", .{ li, @errorName(e) });
+            break;
+        };
+    }
     if (!@import("builtin").is_test) std.debug.print("expert cache: {d} MB, {d} slots a layer; {d} layers' experts resident\n", .{ mb, x.quota, nres });
     return x;
 }

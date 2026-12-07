@@ -22,8 +22,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     var bytes_e: usize = 0;
     var ls: [decode.L]bpx.Layer = undefined;
     for (&ls) |*l| {
-        const gus = try gpa.alloc(bp3.Bp3Matrix, E);
-        const dns = try gpa.alloc(q4.Q4Matrix, E);
+        const gus = try gpa.alloc(bpx.XMat, E);
+        const dns = try gpa.alloc(bpx.XMat, E);
         for (gus, dns) |*g, *d| {
             const gp = try gpa.alignedAlloc(u8, .@"64", 2 * I / 8 * (H / 128) * bp3.tile_bytes + 4); // the kernels read 4 past
             const gs = try gpa.alignedAlloc(u16, .@"64", 2 * I * (H / 128));
@@ -33,8 +33,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
             rnd.bytes(dp);
             @memset(gs, scale);
             @memset(ds, scale);
-            g.* = .{ .rows = 2 * I, .cols = H, .n_groups = H / 128, .n_row_tiles = 2 * I / 8, .planes = gp.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null };
-            d.* = .{ .rows = H, .cols = I, .n_groups = I / 128, .n_row_tiles = H / 8, .nibbles = dp.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null };
+            g.* = .init(.bp3, 2 * I, H, gp.ptr, gs.ptr);
+            d.* = .init(.q4, H, I, dp.ptr, ds.ptr);
             bytes_e = gp.len - 4 + gs.len * 2 + dp.len + ds.len * 2;
         }
         l.* = .{ .gu = gus, .dn = dns };

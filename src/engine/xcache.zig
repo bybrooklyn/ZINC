@@ -2,7 +2,8 @@
 //! half its choices), so a few percent of the experts in VRAM serve much of the expert work on
 //! the GPU while the CPU runs the rest. Each layer owns a fixed number of slots (docs/01 D24),
 //! least recently used inside the layer; an expert is admitted on its second miss. Cached
-//! experts hold the same codes and scales as the bitplane file, as 4-bit rows.
+//! experts hold the same codes and scales as the bitplane file, as 4-bit rows (so layers with
+//! 8-bit experts are not cached: bpx.cacheable).
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const Gpu = @import("gpu.zig").Gpu;
@@ -53,6 +54,8 @@ pub const XCache = struct {
     /// Rotated experts (xrot.zig): h goes in rotated by the layer's rot_seed (set per layer).
     rot: ?*xrot.XRot = null,
     rot_seed: u32 = 0,
+    /// The layer's zero points (gate_up, down): its formats' (set per layer, bpx.zeroPoints).
+    zp: [2]f32 = .{ 3.5, 7.5 },
 
     const rowBytes = xpack.rowBytes;
 
@@ -184,10 +187,10 @@ pub const XCache = struct {
     }
 
     /// Convert one expert to 4-bit rows and upload it to dst.
-    fn fillAt(x: *XCache, dst: Ptr, gu: anytype, dn: anytype) !void {
+    fn fillAt(x: *XCache, dst: Ptr, gu: *const bpx.XMat, dn: *const bpx.XMat) !void {
         var at: usize = 0;
-        at += xpack.rows(gu, 2 * x.inter, x.hidden, x.rowbuf[at..]);
-        at += xpack.rows(dn, x.hidden, x.inter, x.rowbuf[at..]);
+        at += rows(gu, 2 * x.inter, x.hidden, x.rowbuf[at..]);
+        at += rows(dn, x.hidden, x.inter, x.rowbuf[at..]);
         std.debug.assert(at == x.slot_bytes);
         try hal.Backend.upload(dst, x.rowbuf, x.gpu.stream);
     }
@@ -247,7 +250,7 @@ pub const XCache = struct {
         var gu = x.gu;
         var nrow: u32 = @intCast(2 * I);
         var cols: u32 = @intCast(H);
-        var zp: f32 = 3.5;
+        var zp: f32 = x.zp[0];
         var p1 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff, &pxq, &pxs, &xstride, &gu, &nrow, &cols, &zp };
         try x.gpu.launch(x.k[0], .{ @intCast((2 * I + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p1);
         var aq = x.aq;
@@ -260,7 +263,7 @@ pub const XCache = struct {
         var yk = x.yk;
         var rows2: u32 = @intCast(H);
         var cols2: u32 = @intCast(I);
-        var zp2: f32 = 7.5;
+        var zp2: f32 = x.zp[1];
         var p3 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff2, &aq, &as, &xstride2, &yk, &rows2, &cols2, &zp2 };
         try x.gpu.launch(x.k[0], .{ @intCast((H + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p3);
         var wp = x.wts;
@@ -279,6 +282,28 @@ pub const XCache = struct {
         try x.gpu.launch(x.k[3], .{ @intCast((x.hidden + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
     }
 };
+
+/// 4-bit rows of m: BP3 and Q4 through xpack, other formats (BP2) code by code.
+fn rows(m: *const bpx.XMat, nrows: usize, cols: usize, out: []u8) usize {
+    switch (m.kind) {
+        .bp3 => return xpack.rows(&m.asBp3(), nrows, cols, out),
+        .q4 => return xpack.rows(&m.asQ4(), nrows, cols, out),
+        else => {},
+    }
+    const rb = xpack.rowBytes(cols);
+    var codes: [@import("qmat.zig").max_cols]u8 = undefined;
+    for (0..nrows) |r| {
+        m.rowCodes(r, codes[0..cols]);
+        const row = out[r * rb ..][0..rb];
+        @memset(row, 0); // the pad bytes too
+        // byte b of 16-weight chunk j: weight 16j+b low, 16j+8+b high
+        for (0..cols / 16) |j| {
+            for (0..8) |b| row[j * 8 + b] = codes[16 * j + b] | (codes[16 * j + 8 + b] << 4);
+        }
+        for (0..cols / 128) |g| std.mem.writeInt(u16, row[cols / 2 + 2 * g ..][0..2], m.scaleAt(r, g), .little);
+    }
+    return nrows * rb;
+}
 
 test "no cache when a token can pick more experts than the hit lists hold" {
     // returns before touching the GPU

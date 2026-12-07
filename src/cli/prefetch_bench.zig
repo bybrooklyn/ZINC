@@ -120,8 +120,8 @@ fn layer(a: std.mem.Allocator, c: Cfg, li: usize, bytes_e: *usize) !bpx.Layer {
         v ^= v << 17;
         w.* = v;
     }
-    const gus = try a.alloc(bp3.Bp3Matrix, c.E);
-    const dns = try a.alloc(q4.Q4Matrix, c.E);
+    const gus = try a.alloc(bpx.XMat, c.E);
+    const dns = try a.alloc(bpx.XMat, c.E);
     const s16: u16 = @bitCast(@as(f16, 0.01));
     for (gus, dns, 0..) |*g, *d, e| {
         var p = buf[e * per ..];
@@ -134,8 +134,8 @@ fn layer(a: std.mem.Allocator, c: Cfg, li: usize, bytes_e: *usize) !bpx.Layer {
         p = p[dt * q4.tile_bytes ..];
         const ds: [*]u16 = @ptrCast(@alignCast(p.ptr));
         @memset(ds[0 .. dt * 8], s16);
-        g.* = .{ .rows = 2 * c.I, .cols = c.H, .n_groups = c.H / 128, .n_row_tiles = 2 * c.I / 8, .planes = gp, .scales_f16 = gs, .zeros_f16 = null };
-        d.* = .{ .rows = c.H, .cols = c.I, .n_groups = c.I / 128, .n_row_tiles = c.H / 8, .nibbles = dp, .scales_f16 = ds, .zeros_f16 = null };
+        g.* = .init(.bp3, 2 * c.I, c.H, gp, gs);
+        d.* = .init(.q4, c.H, c.I, dp, ds);
     }
     return .{ .gu = gus, .dn = dns };
 }

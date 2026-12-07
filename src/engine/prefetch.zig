@@ -35,10 +35,10 @@ pub fn ranges(l: bpx.Layer, sel: []const u32, out: [][]const u8) usize {
         const gt = g.n_row_tiles * g.n_groups;
         const dt = d.n_row_tiles * d.n_groups;
         out[4 * i ..][0..4].* = .{
-            g.planes[0 .. gt * bp3.tile_bytes],
-            std.mem.sliceAsBytes(g.scales_f16[0 .. gt * 8]),
-            d.nibbles[0 .. dt * q4.tile_bytes],
-            std.mem.sliceAsBytes(d.scales_f16[0 .. dt * 8]),
+            g.data[0 .. gt * g.kind.tileBytes()],
+            std.mem.sliceAsBytes(g.scales[0 .. gt * 8]),
+            d.data[0 .. dt * d.kind.tileBytes()],
+            std.mem.sliceAsBytes(d.scales[0 .. dt * 8]),
         };
     }
     return 4 * sel.len;

@@ -480,6 +480,9 @@ test {
     _ = @import("kld.zig");
     _ = @import("matmat.zig");
     _ = @import("bpx.zig");
+    _ = @import("xmat.zig");
+    _ = @import("xlayout.zig");
+    _ = @import("xmixed_test.zig");
     _ = @import("rot.zig");
     _ = @import("rot_test.zig");
     _ = @import("xrot_test.zig");

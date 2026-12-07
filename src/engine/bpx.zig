@@ -1,5 +1,6 @@
 //! Experts in the bitplane formats of the hand-written AVX-512 kernels (src/quant, src/cpu):
-//! gate_up as BP3 (3-bit, 128-weight groups), down as Q4 (4-bit, docs/01 D6). They run at
+//! by default gate_up as BP3 (3-bit, 128-weight groups), down as Q4 (4-bit, docs/01 D6); a
+//! plan can give each layer BP2, BP3, Q4 or Q8 for either (xmat.zig, xlayout.zig). They run at
 //! 176-189 GMAC/s a core against ~20 for qmat's kernel. Activations go in as int8 with one
 //! scale per 64 values (quantAct), as the GPU's int8 path.
 const std = @import("std");
@@ -22,95 +23,31 @@ pub fn actGroups(cols: usize) usize {
     return 2 * ((cols + G - 1) / G);
 }
 
-pub const Header = extern struct {
-    magic: [4]u8 = "Q4ZB".*,
-    version: u32 = 1,
-    fingerprint: u64,
-    layers: u32,
-    experts: u32,
-    hidden: u32,
-    inter: u32,
-    rot: u32 = 0, // 1: Hadamard-rotated inputs (rot.zig), signs from rot_seed
-    _r: u32 = 0,
-    rot_seed: u64 = 0,
-    _pad: [4096 - 48]u8 = @splat(0),
+const xl = @import("xlayout.zig");
+pub const Header = xl.Header;
+pub const Plan = xl.Plan;
+pub const Layout = xl.Layout;
+pub const xmat = @import("xmat.zig");
+pub const Kind = xmat.Kind;
+pub const XMat = xmat.XMat;
 
-    pub fn make(fp: u64, l: Layout, seed: ?u64) Header {
-        return .{ .fingerprint = fp, .layers = @intCast(l.layers), .experts = @intCast(l.experts), .hidden = @intCast(l.hidden), .inter = @intCast(l.inter), .rot = @intFromBool(seed != null), .rot_seed = seed orelse 0 };
-    }
-};
-
-pub const Layout = struct {
-    layers: usize,
-    experts: usize,
-    hidden: usize,
-    inter: usize,
-
-    pub fn forModel(m: *const Model) Layout {
-        const c = &m.cfg;
-        return .{ .layers = c.numLayers(), .experts = c.num_experts, .hidden = c.hidden_size, .inter = c.moe_inter };
-    }
-    pub fn ok(l: Layout) bool {
-        return l.hidden % G == 0 and l.inter % G == 0 and (2 * l.inter) % 8 == 0 and l.hidden % 8 == 0;
-    }
-    fn guTiles(l: Layout) usize {
-        return 2 * l.inter / 8;
-    }
-    fn dnTiles(l: Layout) usize {
-        return l.hidden / 8;
-    }
-    pub fn guPlanes(l: Layout) usize { // bytes per expert
-        return l.guTiles() * (l.hidden / G) * bp3.tile_bytes;
-    }
-    pub fn guScales(l: Layout) usize { // f16 count per expert
-        return l.guTiles() * (l.hidden / G) * 8;
-    }
-    pub fn dnData(l: Layout) usize {
-        return l.dnTiles() * (l.inter / G) * q4.tile_bytes;
-    }
-    pub fn dnScales(l: Layout) usize {
-        return l.dnTiles() * (l.inter / G) * 8;
-    }
-    pub fn layerBytes(l: Layout) usize {
-        return l.experts * (l.guPlanes() + 2 * l.guScales() + l.dnData() + 2 * l.dnScales());
-    }
-    pub fn layerOffset(l: Layout, li: usize) usize {
-        return @sizeOf(Header) + li * l.layerBytes();
-    }
-    pub fn fileBytes(l: Layout) usize {
-        return @sizeOf(Header) + l.layers * l.layerBytes();
-    }
-    // within a layer: all gate_up planes, all gate_up scales, all down data, all down scales
-    pub fn guPlanesAt(l: Layout, li: usize, e: usize) usize {
-        return l.layerOffset(li) + e * l.guPlanes();
-    }
-    pub fn guScalesAt(l: Layout, li: usize, e: usize) usize {
-        return l.layerOffset(li) + l.experts * l.guPlanes() + e * 2 * l.guScales();
-    }
-    pub fn dnDataAt(l: Layout, li: usize, e: usize) usize {
-        return l.layerOffset(li) + l.experts * (l.guPlanes() + 2 * l.guScales()) + e * l.dnData();
-    }
-    pub fn dnScalesAt(l: Layout, li: usize, e: usize) usize {
-        return l.layerOffset(li) + l.experts * (l.guPlanes() + 2 * l.guScales() + l.dnData()) + e * 2 * l.dnScales();
-    }
-};
-
-/// One layer's experts, ready for the kernels.
+/// One layer's experts, ready for the kernels (every expert of a layer has the same formats).
 pub const Layer = struct {
-    gu: []const bp3.Bp3Matrix,
-    dn: []const q4.Q4Matrix,
+    gu: []const XMat,
+    dn: []const XMat,
     rot: ?rot.Rot = null, // inputs go in rotated (x before gate_up, h before down)
 };
 
 /// Use a bitplane experts file for every layer (sets moe.bp). The bytes must outlive the model.
 pub fn attach(model: *Model, bytes: []const u8) !void {
-    const l = Layout.forModel(model);
+    var l = Layout.forModel(model);
     if (!l.ok()) return bad("the model's shape is not whole 128-weight groups");
     if (bytes.len < @sizeOf(Header)) return bad("too short");
     if (@intFromPtr(bytes.ptr) % @alignOf(u16) != 0) return bad("not aligned in memory");
     const h = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
-    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != 1) return bad("not a bitplane experts file");
+    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or (h.version != 1 and h.version != 2)) return bad("not a bitplane experts file");
     if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or h.rot > 1) return bad("unknown header fields");
+    l.plan = h.plan() orelse return bad("unknown expert formats");
     if (h.rot == 1 and !(rot.ok(l.hidden) and rot.ok(l.inter))) return bad("rotated, but the sizes are not powers of two");
     if (h.layers != l.layers or h.experts != l.experts or h.hidden != l.hidden or h.inter != l.inter) return bad("made for another model shape");
     if (h.fingerprint != xfile.fingerprint(model)) return bad("made from other weights");
@@ -121,29 +58,29 @@ pub fn attach(model: *Model, bytes: []const u8) !void {
 
 /// Layer li's experts in a file's bytes (laid out as `l`), inputs rotated by `seed` if given.
 pub fn layerAt(a: std.mem.Allocator, bytes: []const u8, l: Layout, li: usize, seed: ?u64) !Layer {
-    const gu = try a.alloc(bp3.Bp3Matrix, l.experts);
-    const dn = try a.alloc(q4.Q4Matrix, l.experts);
+    const m = try layerMats(a, l, li, bytes);
+    return .{ .gu = m[0], .dn = m[1], .rot = if (seed) |sd| try rot.Rot.init(a, sd, li, l.hidden, l.inter) else null };
+}
+
+/// Layer li's matrices in `bytes` (a whole file of layout l).
+pub fn layerMats(a: std.mem.Allocator, l: Layout, li: usize, bytes: []const u8) ![2][]XMat {
+    const gu = try a.alloc(XMat, l.experts);
+    const dn = try a.alloc(XMat, l.experts);
     for (0..l.experts) |e| {
-        gu[e] = .{
-            .rows = 2 * l.inter,
-            .cols = l.hidden,
-            .n_groups = l.hidden / G,
-            .n_row_tiles = l.guTiles(),
-            .planes = @constCast(bytes.ptr + l.guPlanesAt(li, e)),
-            .scales_f16 = @ptrCast(@alignCast(@constCast(bytes.ptr + l.guScalesAt(li, e)))),
-            .zeros_f16 = null,
-        };
-        dn[e] = .{
-            .rows = l.hidden,
-            .cols = l.inter,
-            .n_groups = l.inter / G,
-            .n_row_tiles = l.dnTiles(),
-            .nibbles = @constCast(bytes.ptr + l.dnDataAt(li, e)),
-            .scales_f16 = @ptrCast(@alignCast(@constCast(bytes.ptr + l.dnScalesAt(li, e)))),
-            .zeros_f16 = null,
-        };
+        gu[e] = .init(l.plan.gu[li], 2 * l.inter, l.hidden, @constCast(bytes.ptr + l.guPlanesAt(li, e)), @ptrCast(@alignCast(@constCast(bytes.ptr + l.guScalesAt(li, e)))));
+        dn[e] = .init(l.plan.dn[li], l.hidden, l.inter, @constCast(bytes.ptr + l.dnDataAt(li, e)), @ptrCast(@alignCast(@constCast(bytes.ptr + l.dnScalesAt(li, e)))));
     }
-    return .{ .gu = gu, .dn = dn, .rot = if (seed) |s| try rot.Rot.init(a, s, li, l.hidden, l.inter) else null };
+    return .{ gu, dn };
+}
+
+/// Whether the VRAM cache can hold the layer (its 4-bit slots take codes up to 15).
+pub fn cacheable(l: Layer) bool {
+    return l.gu.len > 0 and l.gu[0].kind != .q8 and l.dn[0].kind != .q8;
+}
+
+/// The layer's zero points (gate_up, down), for the VRAM cache's kernels.
+pub fn zeroPoints(l: Layer) [2]f32 {
+    return .{ l.gu[0].kind.zp(), l.dn[0].kind.zp() };
 }
 
 fn bad(msg: []const u8) error{BadExpertsFile} {
@@ -153,38 +90,16 @@ fn bad(msg: []const u8) error{BadExpertsFile} {
 
 /// Put 8 rows' codes (one group of 128 each) into a BP3 tile (the oracle's layout).
 pub fn packBp3(codes: *const [8][G]u8, tile: []u8) void {
-    @memset(tile[0..bp3.tile_bytes], 0);
-    for (0..8) |rr| {
-        const half = rr >> 2;
-        const lr = rr & 3;
-        for (0..16) |step| {
-            const sub = step * 24 + half * 12;
-            for (0..8) |b| {
-                const c = codes[rr][step * 8 + b];
-                const bit: u8 = @as(u8, 1) << @intCast(b);
-                if (c & 1 != 0) tile[sub + lr] |= bit;
-                if (c & 2 != 0) tile[sub + 4 + lr] |= bit;
-                if (c & 4 != 0) tile[sub + 8 + lr] |= bit;
-            }
-        }
-    }
+    xmat.pack(.bp3, codes, tile);
 }
 
 /// Put 8 rows' codes into a Q4 tile (the oracle's layout).
 pub fn packQ4(codes: *const [8][G]u8, tile: []u8) void {
-    for (0..8) |rr| {
-        for (0..16) |step| {
-            for (0..4) |k| {
-                const lo = codes[rr][step * 8 + 2 * k];
-                const hi = codes[rr][step * 8 + 2 * k + 1];
-                tile[step * 32 + rr * 4 + k] = lo | (hi << 4);
-            }
-        }
-    }
+    xmat.pack(.q4, codes, tile);
 }
 
 /// Quantize one expert matrix (rows x cols of `m`, from row r0) into tiles and scales.
-/// `bits` 3 -> BP3, 4 -> Q4. Returns the error stats.
+/// `bits` 2, 3, 4 or 8 (xmat.Kind). Returns the error stats.
 pub fn quantExpert(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: usize, bits: u8, imp: ?[]const f32, data: []u8, scales: []u16) Stats {
     return quantExpertRot(pool, m, r0, rows, bits, imp, null, data, scales);
 }
@@ -205,7 +120,8 @@ pub fn quantExpertRot(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: 
             const j: *@This() = @ptrCast(@alignCast(p));
             const cols = j.m.cols;
             const ng = cols / G;
-            const fmt: qmat.Format = .{ .bits = j.bits, .levels = @as(u8, 1) << @intCast(j.bits), .group = G };
+            const kind = Kind.ofBits(j.bits).?;
+            const fmt = kind.format();
             var w: [qmat.max_cols]f32 = undefined;
             var codes: [8][qmat.max_cols]u8 = undefined;
             var d: [8][qmat.max_cols / G]f16 = undefined;
@@ -217,12 +133,12 @@ pub fn quantExpertRot(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: 
                 for (row, 0..) |v, c| j.stats[slot].energy += (if (j.imp) |im| im[c] else 1) * v * v;
                 j.stats[slot].err += quantize.rowCodes(fmt, .{ .imp = j.imp }, row, codes[rr][0..cols], d[rr][0..ng]);
             }
-            const tb: usize = if (j.bits == 3) bp3.tile_bytes else q4.tile_bytes;
+            const tb = kind.tileBytes();
             for (0..ng) |g| {
                 var tc: [8][G]u8 = undefined;
                 for (0..8) |rr| @memcpy(&tc[rr], codes[rr][g * G ..][0..G]);
                 const tile = j.data[(rt * ng + g) * tb ..][0..tb];
-                if (j.bits == 3) packBp3(&tc, tile) else packQ4(&tc, tile);
+                xmat.pack(kind, &tc, tile);
                 // kernel: w = ws (c - zp), ours: w = d (2c - (L-1)) = 2d (c - (L-1)/2)
                 for (0..8) |rr| j.scales[(rt * ng + g) * 8 + rr] = @bitCast(@as(f16, @floatCast(2.0 * @as(f32, d[rr][g]))));
             }
@@ -246,15 +162,21 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal: ?*co
 
 /// fill, every expert's inputs rotated (signs from `seed`) when given. A diagonal
 /// importance is flat after a Hadamard rotation, so `cal` is then ignored.
-pub fn fillRot(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_in: ?*const Calib, seed: ?u64, release: bool, sink: anytype, log: ?*std.Io.Writer) !Totals {
-    const l = Layout.forModel(model);
+pub fn fillRot(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal: ?*const Calib, seed: ?u64, release: bool, sink: anytype, log: ?*std.Io.Writer) !Totals {
+    return fillPlan(gpa, pool, model, cal, seed, &.{}, release, sink, log);
+}
+
+/// fillRot with each layer's formats from `plan`.
+pub fn fillPlan(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_in: ?*const Calib, seed: ?u64, plan: *const Plan, release: bool, sink: anytype, log: ?*std.Io.Writer) !Totals {
+    var l = Layout.forModel(model);
+    l.plan = plan.*;
     const cal = if (seed != null) null else cal_in;
     const I2 = 2 * l.inter;
-    const gu_d = try gpa.alloc(u8, l.guPlanes());
+    const gu_d = try gpa.alloc(u8, l.guTiles() * (l.hidden / G) * Kind.q8.tileBytes());
     defer gpa.free(gu_d);
     const gu_s = try gpa.alloc(u16, l.guScales());
     defer gpa.free(gu_s);
-    const dn_d = try gpa.alloc(u8, l.dnData());
+    const dn_d = try gpa.alloc(u8, l.dnTiles() * (l.inter / G) * Kind.q8.tileBytes());
     defer gpa.free(dn_d);
     const dn_s = try gpa.alloc(u16, l.dnScales());
     defer gpa.free(dn_s);
@@ -270,6 +192,10 @@ pub fn fillRot(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_in
         var lt: Totals = .{};
         const r: ?rot.Rot = if (seed) |s| try rot.Rot.init(gpa, s, li, l.hidden, l.inter) else null;
         defer if (r) |x| x.deinit(gpa);
+        const gk = l.plan.gu[li];
+        const dk = l.plan.dn[li];
+        const gd = gu_d[0..l.guPlanes(li)];
+        const dd = dn_d[0..l.dnData(li)];
         for (0..l.experts) |e| {
             if (release and e + 1 < l.experts) {
                 layer.moe.gate_up.rowsView((e + 1) * I2, I2).willNeed();
@@ -279,11 +205,11 @@ pub fn fillRot(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_in
                 cb.importance(li, e, false, imp_gu);
                 cb.importance(li, e, true, imp_dn);
             }
-            lt.gate_up.add(quantExpertRot(pool, layer.moe.gate_up, e * I2, I2, 3, if (cal != null) imp_gu else null, if (r) |x| x.gu else null, gu_d, gu_s));
-            lt.down.add(quantExpertRot(pool, layer.moe.down, e * l.hidden, l.hidden, 4, if (cal != null) imp_dn else null, if (r) |x| x.dn else null, dn_d, dn_s));
-            try aw.put(l.guPlanesAt(li, e), gu_d);
+            lt.gate_up.add(quantExpertRot(pool, layer.moe.gate_up, e * I2, I2, gk.bits(), if (cal != null) imp_gu else null, if (r) |x| x.gu else null, gd, gu_s));
+            lt.down.add(quantExpertRot(pool, layer.moe.down, e * l.hidden, l.hidden, dk.bits(), if (cal != null) imp_dn else null, if (r) |x| x.dn else null, dd, dn_s));
+            try aw.put(l.guPlanesAt(li, e), gd);
             try aw.put(l.guScalesAt(li, e), std.mem.sliceAsBytes(gu_s));
-            try aw.put(l.dnDataAt(li, e), dn_d);
+            try aw.put(l.dnDataAt(li, e), dd);
             try aw.put(l.dnScalesAt(li, e), std.mem.sliceAsBytes(dn_s));
             try aw.commit();
             if (release) {
@@ -294,7 +220,7 @@ pub fn fillRot(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_in
         tot.gate_up.add(lt.gate_up);
         tot.down.add(lt.down);
         if (log) |w| {
-            try w.print("layer {d}/{d}: relative error gate_up (3-bit) {e:.3}, down (4-bit) {e:.3}\n", .{ li + 1, l.layers, lt.gate_up.rel(), lt.down.rel() });
+            try w.print("layer {d}/{d}: relative error gate_up ({s}) {e:.3}, down ({s}) {e:.3}\n", .{ li + 1, l.layers, @tagName(gk), lt.gate_up.rel(), @tagName(dk), lt.down.rel() });
             try w.flush();
         }
     }
@@ -342,27 +268,21 @@ pub fn dnSigns(l: Layer) ?[]const f32 {
 }
 
 pub fn gemvGateUp(m: *const bp3.Bp3Matrix, aq: []const i8, sum: []const i32, scale: []const f32, y: []f32) void {
-    bp3.gemvBest(m, aq.ptr, sum.ptr, scale.ptr, y.ptr);
+    xmat.gemv(&XMat.ofBp3(m.*), aq.ptr, sum.ptr, scale.ptr, y.ptr);
 }
 
 pub fn gemvDown(m: *const q4.Q4Matrix, aq: []const i8, sum: []const i32, scale: []const f32, y: []f32) void {
-    if (avx512) q4.zinc_gemv_q4_avx512(m, aq.ptr, sum.ptr, scale.ptr, y.ptr) else q4.zinc_gemv_q4_oracle(m, aq.ptr, sum.ptr, scale.ptr, y.ptr);
+    xmat.gemv(&XMat.ofQ4(m.*), aq.ptr, sum.ptr, scale.ptr, y.ptr);
 }
-
-const gemm_ok = avx512 and std.Target.x86.featureSetHas(cpu.features, .gfni) and std.Target.x86.featureSetHas(cpu.features, .f16c);
-extern "c" fn zinc_gemm_bp3(m: *const bp3.Bp3Matrix, nt: usize, aq: [*]const [*]const i8, sum: [*]const [*]const i32, scale: [*]const [*]const f32, y: [*]const [*]f32) void;
-extern "c" fn zinc_gemm_q4(m: *const q4.Q4Matrix, nt: usize, aq: [*]const [*]const i8, sum: [*]const [*]const i32, scale: [*]const [*]const f32, y: [*]const [*]f32) void;
 
 /// gemvGateUp for several tokens at once (each tile decoded once); bit for bit the same y.
 pub fn gemmGateUp(m: *const bp3.Bp3Matrix, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const [*]const f32, y: []const [*]f32) void {
-    if (gemm_ok) return zinc_gemm_bp3(m, aq.len, aq.ptr, sum.ptr, scale.ptr, y.ptr);
-    for (aq, sum, scale, y) |a, s, sc, o| bp3.gemvBest(m, a, s, sc, o);
+    xmat.gemm(&XMat.ofBp3(m.*), aq, sum, scale, y);
 }
 
 /// gemvDown for several tokens at once.
 pub fn gemmDown(m: *const q4.Q4Matrix, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const [*]const f32, y: []const [*]f32) void {
-    if (gemm_ok) return zinc_gemm_q4(m, aq.len, aq.ptr, sum.ptr, scale.ptr, y.ptr);
-    for (aq, sum, scale, y) |a, s, sc, o| gemvDown(m, a[0..m.cols], s[0 .. 2 * m.n_groups], sc[0 .. 2 * m.n_groups], o[0..m.rows]);
+    xmat.gemm(&XMat.ofQ4(m.*), aq, sum, scale, y);
 }
 
 /// Tokens per expertTokens call, and the count from which it uses the batched kernels.
@@ -387,7 +307,7 @@ pub fn expertTokens(l: Layer, e: usize, aq: []const [*]const i8, sum: []const [*
     var cp: [max_tokens][*]const f32 = undefined;
     const batched = nt >= gemm_min;
     for (0..nt) |t| gp[t] = gu[t * 2 * inter ..].ptr;
-    if (batched) gemmGateUp(&l.gu[e], aq, sum, scale, gp[0..nt]) else for (0..nt) |t| bp3.gemvBest(&l.gu[e], aq[t], sum[t], scale[t], gp[t]);
+    if (batched) xmat.gemm(&l.gu[e], aq, sum, scale, gp[0..nt]) else for (0..nt) |t| xmat.gemv(&l.gu[e], aq[t], sum[t], scale[t], gp[t]);
     for (0..nt) |t| {
         const g = gu[t * 2 * inter ..][0 .. 2 * inter];
         for (g[0..inter], g[inter..]) |*a, u| a.* = silu(a.*) * u;
@@ -396,10 +316,7 @@ pub fn expertTokens(l: Layer, e: usize, aq: []const [*]const i8, sum: []const [*
         sp[t] = sum2[t * ng2 ..].ptr;
         cp[t] = s2[t * ng2 ..].ptr;
     }
-    if (batched) gemmDown(&l.dn[e], ap[0..nt], sp[0..nt], cp[0..nt], y) else for (0..nt) |t| {
-        const m = &l.dn[e];
-        gemvDown(m, ap[t][0..inter], sp[t][0 .. inter / ag], cp[t][0 .. inter / ag], y[t][0..m.rows]);
-    }
+    if (batched) xmat.gemm(&l.dn[e], ap[0..nt], sp[0..nt], cp[0..nt], y) else for (0..nt) |t| xmat.gemv(&l.dn[e], ap[t], sp[t], cp[t], y[t]);
 }
 
 /// A sink over a byte buffer.
@@ -462,41 +379,12 @@ test "bitplane packing: kernels equal a float dot of the same codes, scales and 
 
 /// Codes of row r (cols of them) from a BP3 matrix: the inverse of packBp3.
 pub fn bp3Row(m: *const bp3.Bp3Matrix, r: usize, codes: []u8) void {
-    const ng = m.n_groups;
-    const rt = r / 8;
-    const rr = r % 8;
-    const half = rr >> 2;
-    const lr = rr & 3;
-    for (0..ng) |g| {
-        const tile = m.planes + (rt * ng + g) * bp3.tile_bytes;
-        for (0..16) |step| {
-            const sub = tile + step * 24 + half * 12;
-            const p0 = sub[lr];
-            const p1 = sub[4 + lr];
-            const p2 = sub[8 + lr];
-            for (0..8) |b| {
-                const sh: u3 = @intCast(b);
-                codes[g * G + step * 8 + b] = ((p0 >> sh) & 1) | (((p1 >> sh) & 1) << 1) | (((p2 >> sh) & 1) << 2);
-            }
-        }
-    }
+    XMat.ofBp3(m.*).rowCodes(r, codes);
 }
 
 /// Codes of row r from a Q4 matrix: the inverse of packQ4.
 pub fn q4Row(m: *const q4.Q4Matrix, r: usize, codes: []u8) void {
-    const ng = m.n_groups;
-    const rt = r / 8;
-    const rr = r % 8;
-    for (0..ng) |g| {
-        const tile = m.nibbles + (rt * ng + g) * q4.tile_bytes;
-        for (0..16) |step| {
-            for (0..4) |k| {
-                const byte = tile[step * 32 + rr * 4 + k];
-                codes[g * G + step * 8 + 2 * k] = byte & 0xF;
-                codes[g * G + step * 8 + 2 * k + 1] = byte >> 4;
-            }
-        }
-    }
+    XMat.ofQ4(m.*).rowCodes(r, codes);
 }
 
 /// The f16 scale of (row r, group g), as stored for the kernels (w = s (code - zp)).
@@ -578,8 +466,8 @@ pub fn experts(pool: ?*Pool, l: Layer, sel: []const u32, aq: []const i8, sum: []
             const m = &j.l.gu[j.sel[e]];
             const t = range(m.n_row_tiles, j.parts, i % j.parts);
             if (t[0] == t[1]) return;
-            const v = bp3Tiles(m, t[0], t[1]);
-            gemvGateUp(&v, j.aq, j.sum, j.scale, j.gu[e * 2 * j.I + t[0] * 8 ..][0 .. (t[1] - t[0]) * 8]);
+            const v = m.tiles(t[0], t[1]);
+            xmat.gemv(&v, j.aq.ptr, j.sum.ptr, j.scale.ptr, j.gu[e * 2 * j.I + t[0] * 8 ..].ptr);
         }
         fn down(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
@@ -596,8 +484,8 @@ pub fn experts(pool: ?*Pool, l: Layer, sel: []const u32, aq: []const i8, sum: []
             var s2: [8192 / ag]f32 = undefined;
             const n2 = j.I / ag;
             quantRot(dnSigns(j.l), act[0..j.I], aq2[0..j.I], sum2[0..n2], s2[0..n2]);
-            const v = q4Tiles(m, t[0], t[1]);
-            gemvDown(&v, aq2[0..j.I], sum2[0..n2], s2[0..n2], j.y[e * j.H + t[0] * 8 ..][0 .. (t[1] - t[0]) * 8]);
+            const v = m.tiles(t[0], t[1]);
+            xmat.gemv(&v, &aq2, &sum2, &s2, j.y[e * j.H + t[0] * 8 ..].ptr);
         }
     };
     var job: Job = .{ .l = l, .sel = sel, .aq = aq, .sum = sum, .scale = scale, .I = inter, .H = hidden, .parts = parts, .gu = gu, .y = y };
@@ -635,7 +523,13 @@ test "experts split into row ranges give exactly the whole-matrix result" {
         gus[e] = .{ .rows = 2 * I, .cols = H, .n_groups = H / G, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null };
         dns[e] = .{ .rows = H, .cols = I, .n_groups = I / G, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null };
     }
-    const l: Layer = .{ .gu = &gus, .dn = &dns };
+    var xg: [E]XMat = undefined;
+    var xd: [E]XMat = undefined;
+    for (0..E) |e| {
+        xg[e] = .ofBp3(gus[e]);
+        xd[e] = .ofQ4(dns[e]);
+    }
+    const l: Layer = .{ .gu = &xg, .dn = &xd };
     const x = try a.alloc(f32, H);
     for (x) |*v| v.* = rnd.floatNorm(f32);
     var aq: [H]i8 align(64) = undefined;
@@ -736,7 +630,7 @@ test "batched kernels give exactly the per-token gemv results" {
         }
     }
     // a whole expert: per-token below gemm_min, batched from it
-    const l: Layer = .{ .gu = &gu, .dn = &dn };
+    const l: Layer = .{ .gu = &.{XMat.ofBp3(gu[0])}, .dn = &.{XMat.ofQ4(dn[0])} };
     const saved = gemm_min;
     defer gemm_min = saved;
     for (0..T) |t| yp[t] = want2[t * H ..].ptr;

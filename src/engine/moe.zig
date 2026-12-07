@@ -360,14 +360,14 @@ var parts: ?usize = null;
 /// One expert: y = down(silu(gate) * up) with int8 activations.
 fn expertBp(c: *const Config, bp: bpx.Layer, e: u32, aq: []const i8, sum: []const i32, scale: []const f32, gu: []f32, y: []f32) void {
     const I = c.moe_inter;
-    bpx.gemvGateUp(&bp.gu[e], aq, sum, scale, gu);
+    bpx.xmat.gemv(&bp.gu[e], aq.ptr, sum.ptr, scale.ptr, gu.ptr);
     for (gu[0..I], gu[I..]) |*a, u| a.* = silu(a.*) * u;
     var aq2: [8192]i8 align(64) = undefined;
     var sum2: [8192 / bpx.ag]i32 = undefined;
     var s2: [8192 / bpx.ag]f32 = undefined;
     const n2 = I / bpx.ag;
     bpx.quantRot(bpx.dnSigns(bp), gu[0..I], aq2[0..I], sum2[0..n2], s2[0..n2]);
-    bpx.gemvDown(&bp.dn[e], aq2[0..I], sum2[0..n2], s2[0..n2], y);
+    bpx.xmat.gemv(&bp.dn[e], &aq2, &sum2, &s2, y.ptr);
 }
 
 /// Prefill: each active expert of [e_lo, e_hi) on a pool thread, its tokens through the

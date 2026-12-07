@@ -133,7 +133,7 @@ fn checkExperts(io: std.Io, dir: []const u8, m: *const mf.Manifest, e: *const mf
     const h = std.mem.bytesToValue(bpx.Header, &hb);
     var fp: [16]u8 = undefined;
     _ = std.fmt.bufPrint(&fp, "{x:0>16}", .{h.fingerprint}) catch unreachable;
-    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != 1 or std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or
+    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != 1 or std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or !std.mem.allEqual(u8, std.mem.asBytes(&h.kinds), 0) or
         h.layers != q.layers or h.experts != q.experts or h.hidden != q.hidden or h.inter != q.inter or
         !std.mem.eql(u8, &fp, q.fingerprint)) return badExperts();
 }

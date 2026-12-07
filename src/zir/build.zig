@@ -310,7 +310,7 @@ fn checkExperts(io: std.Io, path: []const u8, c: *const Config, fp: u64) !struct
     if (try f.readPositionalAll(io, &hb, 0) != hb.len) return badExperts("shorter than its header");
     const h = std.mem.bytesToValue(bpx.Header, &hb);
     if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != 1) return badExperts("not a Q4ZB v1 bitplane experts file");
-    if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null) return badExperts("unknown header fields");
+    if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or !std.mem.allEqual(u8, std.mem.asBytes(&h.kinds), 0)) return badExperts("unknown header fields (per-layer formats are not packaged yet)");
     const l: bpx.Layout = .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter };
     if (l.layers != c.numLayers() or l.experts != c.num_experts or l.hidden != c.hidden_size or l.inter != c.moe_inter or !l.ok())
         return badExperts("made for another model shape");

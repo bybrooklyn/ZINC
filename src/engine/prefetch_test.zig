@@ -42,8 +42,8 @@ fn predictCase(comptime H: usize) !void {
 
 /// `n` experts of the given shape over one buffer of patterned bytes.
 fn layer(a: std.mem.Allocator, n: usize, H: usize, I: usize) !bpx.Layer {
-    const gus = try a.alloc(bp3.Bp3Matrix, n);
-    const dns = try a.alloc(q4.Q4Matrix, n);
+    const gus = try a.alloc(bpx.XMat, n);
+    const dns = try a.alloc(bpx.XMat, n);
     for (gus, dns, 0..) |*g, *d, e| {
         const gt = 2 * I / 8 * (H / 128);
         const dt = H / 8 * (I / 128);
@@ -55,8 +55,8 @@ fn layer(a: std.mem.Allocator, n: usize, H: usize, I: usize) !bpx.Layer {
         for (dp, 0..) |*b, i| b.* = @truncate(i * 13 + e);
         @memset(gs, @bitCast(@as(f16, 0.01)));
         @memset(ds, @bitCast(@as(f16, 0.01)));
-        g.* = .{ .rows = 2 * I, .cols = H, .n_groups = H / 128, .n_row_tiles = 2 * I / 8, .planes = gp.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null };
-        d.* = .{ .rows = H, .cols = I, .n_groups = I / 128, .n_row_tiles = H / 8, .nibbles = dp.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null };
+        g.* = .init(.bp3, 2 * I, H, gp.ptr, gs.ptr);
+        d.* = .init(.q4, H, I, dp.ptr, ds.ptr);
     }
     return .{ .gu = gus, .dn = dns };
 }
@@ -67,7 +67,7 @@ test "ranges cover each expert's four arrays" {
     const l = try layer(arena.allocator(), 3, 256, 128);
     var rg: [8][]const u8 = undefined;
     try testing.expectEqual(@as(usize, 8), pf.ranges(l, &.{ 2, 0 }, &rg));
-    try testing.expectEqual(@intFromPtr(l.gu[2].planes), @intFromPtr(rg[0].ptr));
+    try testing.expectEqual(@intFromPtr(l.gu[2].data), @intFromPtr(rg[0].ptr));
     try testing.expectEqual(@as(usize, 256 * 2 * 128 * 3 / 8), rg[0].len); // 3 bits a weight
     try testing.expectEqual(@as(usize, 256 * 128 / 2), rg[6].len); // 4 bits
     try testing.expectEqual(@as(usize, 256 * 128 / 128 * 2), rg[7].len); // an f16 a group

@@ -837,7 +837,8 @@ test "an admitted expert is found only after its fill lands, after the step" {
     var sc: [2 * I]u16 = @splat(0);
     const gu: bp3.Bp3Matrix = .{ .rows = 2 * I, .cols = H, .n_groups = 1, .n_row_tiles = 2 * I / 8, .planes = &planes, .scales_f16 = &sc, .zeros_f16 = null };
     const dn: q4.Q4Matrix = .{ .rows = H, .cols = I, .n_groups = 1, .n_row_tiles = H / 8, .nibbles = &nib, .scales_f16 = &sc, .zeros_f16 = null };
-    const bp: @import("bpx.zig").Layer = .{ .gu = &.{ gu, gu }, .dn = &.{ dn, dn } };
+    const X = @import("bpx.zig").XMat;
+    const bp: @import("bpx.zig").Layer = .{ .gu = &.{ X.ofBp3(gu), X.ofBp3(gu) }, .dn = &.{ X.ofQ4(dn), X.ofQ4(dn) } };
     // expert 0 is admitted on its second miss: the slot is taken, nothing is found yet
     try x.missed(0, 0, bp);
     try x.missed(0, 0, bp);

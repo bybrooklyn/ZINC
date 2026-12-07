@@ -100,7 +100,13 @@ test "cached experts at the real shape: the slots hold the right experts, error 
         gus[e] = .{ .rows = 2 * I, .cols = H, .n_groups = H / 128, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null };
         dns[e] = .{ .rows = H, .cols = I, .n_groups = I / 128, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null };
     }
-    const bp: bpx.Layer = .{ .gu = &gus, .dn = &dns };
+    var xg: [E]bpx.XMat = undefined;
+    var xd: [E]bpx.XMat = undefined;
+    for (0..E) |e| {
+        xg[e] = .ofBp3(gus[e]);
+        xd[e] = .ofQ4(dns[e]);
+    }
+    const bp: bpx.Layer = .{ .gu = &xg, .dn = &xd };
     const slot_bytes = 2 * I * 1056 + H * 264;
     const x = (try xcache.XCache.init(gpa, gpu, 1, E, H, I, E * slot_bytes, 8)).?;
     defer x.deinit();
