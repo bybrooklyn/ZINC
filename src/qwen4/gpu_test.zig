@@ -1072,3 +1072,49 @@ test "a streams update and the next norm in one launch match the separate launch
         for (q0, q1) |x, y| try testing.expect(@abs(@as(i32, x) - y) <= 1);
     }
 }
+
+test "Q4Z_FUSE_BENCH=1: time the fused decode GDN and layer-boundary launches" {
+    if (std.c.getenv("Q4Z_FUSE_BENCH") == null) return error.SkipZigTest;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0xbe7c);
+    var g = try GdnRig.init(gpu, arena.allocator(), prng.random());
+    var b = try AddRig.init(gpu, arena.allocator(), prng.random());
+    const devstep = model_zig.devstep;
+    defer devstep.no_fuse = false;
+    const segs = 40;
+    const per = 50; // launches of a sequence per graph segment
+    // [plain launches, graphs][gdn, boundary][separate, fused]: us a sequence
+    var best: [2][2][2]f64 = @splat(@splat(@splat(1e9)));
+    var sink: [1]f32 = undefined;
+    const graphs_ok = hal.Backend.graphsAvailable();
+    for (0..7) |_| for (0..2) |gr| for (0..2) |w| { // the best of several, in turn (clocks change)
+        devstep.no_fuse = w == 0;
+        defer gpu.graphs_on = false;
+        for (0..2) |which| for (0..3) |pass| { // graphs: rerecorded, recorded, replayed
+            gpu.graphs_on = false;
+            _ = if (which == 0) try g.run(1) else try b.run(true, 1); // fresh state
+            try gpu.get(&sink, g.d.o);
+            gpu.graphs_on = gr == 1 and graphs_ok;
+            gpu.stepBegin();
+            const t0 = Gpu.now();
+            for (0..segs) |_| {
+                for (0..per) |_| {
+                    if (which == 0) try g.d.gdnCore(GdnRig.c, g.gd) else if (!try b.d.addInto(AddRig.c, true, b.norm)) try b.d.normStreams(AddRig.c, b.norm);
+                }
+                try gpu.segEnd();
+            }
+            try gpu.get(&sink, g.d.o);
+            const us = @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / (segs * per);
+            if (pass == 2) best[gr][which][w] = @min(best[gr][which][w], us);
+        };
+    };
+    for (0..2) |gr| {
+        const how = if (gr == 0) "launched" else "in graphs";
+        std.debug.print("decode GDN core (32 v heads x 128), {s}: separate {d:.2} us, fused {d:.2} us\n", .{ how, best[gr][0][0], best[gr][0][1] });
+        std.debug.print("streams update + norm (H 2048 x 4), {s}: separate {d:.2} us, fused {d:.2} us\n", .{ how, best[gr][1][0], best[gr][1][1] });
+    }
+}
