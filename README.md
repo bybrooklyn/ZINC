@@ -30,7 +30,7 @@ Checked means there is a test or a measurement behind it.
 
 ## Install
 
-`install.sh` (Linux) and `install.ps1` (Windows) fetch Zig into `~/.q4z/toolchain` and build `q4z`. They have not been re-tested since the engine rewrite; building from source as below is the known-good path.
+`install.sh` (Linux) fetches Zig into `~/.q4z/toolchain`, builds `q4z` and runs `q4z wizard`, which sets up everything in `~/.q4z`: the checkpoint (`q4z pull`), calibration and the bitplane experts file (`q4z calib`, `q4z quant --bitplane`), the MTP head (`q4z pull --mtp`, 1.7 GB), devices, ASCII mode and the context length (the model handles 1M tokens; the KV cache takes 20 KiB of RAM a token, 20 GiB at 1M), and lists the coding agents it found. Run `q4z wizard` again any time. The installer has not been re-tested end to end on a fresh machine; `install.ps1` (Windows) only builds.
 
 ## Try it
 
