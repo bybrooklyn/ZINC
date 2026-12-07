@@ -3,11 +3,14 @@ pub const Drafter = struct {
     /// History includes the pending last sample. Return the number of tokens
     /// written to out. The returned count must be at most out.len.
     propose: *const fn (ctx: *anyopaque, history: []const u32, out: []u32) usize,
-    /// Optional, for drafters fed the main model's final HC streams (MTP). `begin`: a reply
-    /// starts; `streams` is the last consumed position's. `accept`: a round consumed
-    /// `tokens` (the old pending sample first), `streams` holds each one's [n][width].
-    begin: ?*const fn (ctx: *anyopaque, streams: []const f32) void = null,
+    /// Optional, for drafters fed the main model's final HC streams (MTP). `prompt`: a
+    /// prompt's prefill starts on a state holding `prefix`; `kept`: the state the drafter
+    /// last saw, or the one at its last `mark`, not rebuilt. `accept`: the state consumed
+    /// `tokens` (a prefill chunk, or a round with the old pending sample first), `streams`
+    /// holds each one's [n][width]. `mark`: the prompt is in (Session snapshots here).
+    prompt: ?*const fn (ctx: *anyopaque, prefix: []const u32, kept: bool) void = null,
     accept: ?*const fn (ctx: *anyopaque, tokens: []const u32, streams: []const f32) void = null,
+    mark: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 /// Each batch with drafts copies the recurrent state once. Rejection
@@ -104,39 +107,74 @@ pub const Lookup = struct {
 
 /// Greedy MTP drafts, chained: the head reads the main model's streams for the last
 /// consumed position and the pending sample, then its own streams for each further draft.
-/// The MTP cache starts empty at each reply and holds a teacher-forced entry per consumed
-/// position; chained entries are dropped after each proposal. Sampling verifies the drafts
-/// as point masses (sampler.verify), as for any drafter.
+/// The MTP cache holds a teacher-forced entry per consumed position, the prompt's included
+/// (fed a chunk at a time during prefill); chained entries are dropped after each proposal.
+/// Sampling verifies the drafts as point masses (sampler.verify), as for any drafter.
 pub const MtpDrafter = struct {
     mtp: *Mtp,
+    alloc: std.mem.Allocator,
     hidden: []f32, // the main model's final streams at the last consumed position
-    ready: bool = false, // false until begin, and after a failed feed
+    /// The main state's tokens the drafter has seen; the cache covers base..len-1 (entry j
+    /// pairs position base+j's streams with token base+j+1), `hidden` is position len-1's.
+    seen: std.ArrayList(u32) = .empty,
+    base: usize = 0, // where the cache starts: past a prefix whose streams it never saw
+    ready: bool = false, // false until prompt, and after a failed feed
     fed: bool = false, // the cache already holds the entry for `hidden`
+    mark_len: usize = 0, // seen.len at the last mark (0: none), and `hidden` then
+    mark_hidden: []f32,
 
     pub fn init(alloc: std.mem.Allocator, mtp: *Mtp) !MtpDrafter {
-        return .{ .mtp = mtp, .hidden = try alloc.alloc(f32, mtp.state.streams.len) };
+        const w = mtp.state.streams.len;
+        const hidden = try alloc.alloc(f32, 2 * w);
+        return .{ .mtp = mtp, .alloc = alloc, .hidden = hidden[0..w], .mark_hidden = hidden[w..] };
     }
 
     pub fn deinit(self: *MtpDrafter, alloc: std.mem.Allocator) void {
-        alloc.free(self.hidden);
+        alloc.free(self.hidden.ptr[0 .. 2 * self.hidden.len]);
+        self.seen.deinit(self.alloc);
     }
 
     pub fn drafter(self: *MtpDrafter) Drafter {
-        return .{ .ctx = self, .propose = propose, .begin = begin, .accept = accept };
+        return .{ .ctx = self, .propose = propose, .prompt = prompt, .accept = accept, .mark = mark };
     }
 
-    fn begin(ctx: *anyopaque, streams: []const f32) void {
+    /// Bring the cache to `prefix`: keep it, cut it back to the last mark, or start empty
+    /// at prefix.len (positions whose streams are gone: a disk-cache hit, a rebuilt state).
+    fn prompt(ctx: *anyopaque, prefix: []const u32, kept: bool) void {
         const self: *MtpDrafter = @ptrCast(@alignCast(ctx));
-        self.mtp.reset();
-        @memcpy(self.hidden, streams);
-        self.ready = true;
+        const m = self.mtp;
+        const n = prefix.len;
+        if (self.ready and self.fed) m.truncate(m.state.pos - 1) catch unreachable;
         self.fed = false;
+        const same = kept and self.ready and n <= self.seen.items.len and std.mem.eql(u32, prefix, self.seen.items[0..n]);
+        if (same and n == self.seen.items.len) return;
+        if (same and n == self.mark_len and n > self.base) {
+            m.truncate(n - 1 - self.base) catch unreachable;
+            self.seen.shrinkRetainingCapacity(n);
+            @memcpy(self.hidden, self.mark_hidden);
+            return;
+        }
+        m.reset();
+        self.seen.clearRetainingCapacity();
+        self.base = n;
+        self.mark_len = 0;
+        self.ready = true;
+        self.seen.appendSlice(self.alloc, prefix) catch self.stop();
+    }
+
+    fn mark(ctx: *anyopaque) void {
+        const self: *MtpDrafter = @ptrCast(@alignCast(ctx));
+        self.mark_len = 0;
+        if (!self.ready or self.seen.items.len <= self.base) return;
+        self.mark_len = self.seen.items.len;
+        @memcpy(self.mark_hidden, self.hidden);
     }
 
     fn propose(ctx: *anyopaque, history: []const u32, out: []u32) usize {
         const self: *MtpDrafter = @ptrCast(@alignCast(ctx));
         const m = self.mtp;
-        if (!self.ready or out.len == 0) return 0;
+        // history ends with the pending sample; anything else means the cache fell behind
+        if (!self.ready or out.len == 0 or self.seen.items.len <= self.base or history.len != self.seen.items.len + 1) return 0;
         if (self.fed) {
             m.truncate(m.state.pos - 1) catch unreachable; // a proposal without accept
             self.fed = false;
@@ -157,16 +195,19 @@ pub const MtpDrafter = struct {
         const m = self.mtp;
         const w = self.hidden.len;
         if (!self.ready or tokens.len == 0) return;
-        if (!self.fed) m.feed(self.hidden, tokens[0], m.state.pos) catch return self.stop();
+        self.seen.ensureUnusedCapacity(self.alloc, tokens.len) catch return self.stop();
+        // the first token pairs with `hidden`, unless the cache starts here
+        if (self.seen.items.len > self.base and !self.fed) m.feed(self.hidden, tokens[0], m.state.pos) catch return self.stop();
         for (tokens[1..], 0..) |token, j| {
             m.feed(streams[j * w ..][0..w], token, m.state.pos) catch return self.stop();
         }
         @memcpy(self.hidden, streams[(tokens.len - 1) * w ..][0..w]);
+        self.seen.appendSliceAssumeCapacity(tokens);
         self.fed = false;
     }
 
     fn stop(self: *MtpDrafter) void {
-        self.ready = false; // out of memory: no drafts until the next reply
+        self.ready = false; // out of memory: no drafts until the next prompt rebuilds
     }
 };
 
@@ -247,10 +288,16 @@ test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-
     var history: std.ArrayList(u32) = .empty;
     defer history.deinit(gpa);
     try history.appendSlice(gpa, &prompt);
-    _ = try model.prefill(&st, &prompt, false, null);
-    _ = try model.prefill(&ref, &prompt, false, null);
-    da.begin.?(da.ctx, st.streams);
-    db.begin.?(db.ctx, ref.streams);
+    // the prompt: chunks of 2 into one head, single steps into the other
+    da.prompt.?(da.ctx, &.{}, false);
+    db.prompt.?(db.ctx, &.{}, false);
+    st.prefill_chunk = 2;
+    _ = try model.prefillFed(&st, &prompt, false, null, .{ .ctx = da.ctx, .f = da.accept.? });
+    for (prompt) |t| {
+        _ = try model.step(&ref, t, false);
+        db.accept.?(db.ctx, &.{t}, ref.streams);
+    }
+    try std.testing.expectEqual(prompt.len - 1, heads[0].state.pos);
     var last: u32 = 100;
     var accepted_counts: [5]usize = @splat(0);
     for (0..16) |r| {
@@ -285,5 +332,5 @@ test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-
         last = @intCast((tokens[a] + 1 + r) % V); // a replacement unlike the draft
     }
     for (accepted_counts) |n| try std.testing.expect(n > 0);
-    try std.testing.expectEqual(history.items.len - prompt.len, heads[0].state.pos);
+    try std.testing.expectEqual(history.items.len - 1, heads[0].state.pos);
 }

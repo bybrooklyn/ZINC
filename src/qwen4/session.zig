@@ -4,6 +4,7 @@ const spec = @import("spec.zig");
 const sampler = @import("../tok/sampler.zig");
 const Snapshot = @import("snapshot.zig").Snapshot;
 const disk_cache = @import("disk_cache.zig");
+const prefill = @import("prefill.zig");
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -106,6 +107,7 @@ pub const Session = struct {
         const images = self.images;
         defer self.images = &.{};
         var start: usize = 0;
+        var kept = true; // the state is the last one, or the snapshot's: not rebuilt
         if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) {
             start = self.history.items.len;
         } else if (self.snap != null and extends(self.snap_tokens.items, prompt) and blk: {
@@ -118,6 +120,7 @@ pub const Session = struct {
             try self.history.appendSlice(self.gpa, self.snap_tokens.items);
         } else {
             self.forget();
+            kept = false;
             if (self.disk) |d| {
                 const hit = disk_cache.load(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch null;
                 // a cached state has no images: no use if the prompt has one inside it
@@ -137,8 +140,15 @@ pub const Session = struct {
             try self.img_hashes.append(self.gpa, img.hash);
         }
 
+        // an MTP drafter's head sees the prompt too: each chunk's streams as it finishes
+        const fed = self.fedDrafter();
+        var sink: ?prefill.Sink = null;
+        if (fed) |d| {
+            d.prompt.?(d.ctx, prompt[0..start], kept);
+            sink = .{ .ctx = d.ctx, .f = d.accept.? };
+        }
         const pos0 = self.st.pos;
-        var logits = (self.model.prefill(&self.st, prompt[start..], true, self.output) catch |e| {
+        var logits = (self.model.prefillFed(&self.st, prompt[start..], true, self.output, sink) catch |e| {
             if (e == error.ClientDisconnected or e == error.SocketWriteFailed) {
                 // every finished chunk left a consistent state: keep it, so the client's retry
                 // (agents retry long requests) resumes instead of starting over
@@ -151,6 +161,7 @@ pub const Session = struct {
         try self.history.appendSlice(self.gpa, prompt[start..]);
         if (self.snap == null) self.snap = try Snapshot.init(self.gpa, &self.st);
         self.snap.?.save(&self.st);
+        if (fed) |d| if (d.mark) |m| m(d.ctx);
         self.snap_tokens.clearRetainingCapacity();
         try self.snap_tokens.appendSlice(self.gpa, prompt);
         // only after real work: a routine turn that added a little should not rewrite 300 MB
@@ -191,8 +202,15 @@ pub const Session = struct {
             if (produced == budget) break;
             logits = (try self.model.stepWithOutput(&self.st, next, true, self.output)).?;
             try self.history.append(self.gpa, next);
+            if (fed) |d| d.accept.?(d.ctx, &.{next}, self.st.streams); // a reply not speculated
         }
         return produced;
+    }
+
+    /// The speculative drafter if it is fed the main model's streams (MTP), else null.
+    fn fedDrafter(self: *const Session) ?spec.Drafter {
+        const d = (self.speculative orelse return null).drafter;
+        return if (d.prompt != null and d.accept != null) d else null;
     }
 
     fn isStop(self: *const Session, token: u32, stop_id: ?u32) bool {
@@ -237,7 +255,6 @@ pub const Session = struct {
         const d = options.drafter;
         const rows = try alloc.alloc(f32, if (d.accept != null) (cap + 1) * self.st.streams.len else 0);
         defer alloc.free(rows);
-        if (d.begin) |begin| begin(d.ctx, self.st.streams);
         var snapshot: ?Snapshot = null;
         defer if (snapshot) |*snap| snap.deinit();
 
@@ -613,8 +630,10 @@ test "the prompt-lookup drafter leaves greedy output unchanged" {
     var prompt: [320]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = @intCast((i * 7) % 320);
     try testing.expectEqual(@as(usize, 320), model.cfg.vocab_size);
+    const rows = prefill.Sink.rows_out;
     var plain = try Session.init(gpa, &model, null);
     defer plain.deinit();
+    plain.st.prefill_chunk = 64;
     const expected = try plain.generate(gpa, &prompt, 24, null, .{});
     defer gpa.free(expected);
 
@@ -626,6 +645,8 @@ test "the prompt-lookup drafter leaves greedy output unchanged" {
     defer gpa.free(got);
     try testing.expectEqualSlices(u32, expected, got);
     try testing.expect(s.spec_stats.drafted > 0);
+    // without an MTP drafter no prefill hands out its streams
+    try testing.expectEqual(rows, prefill.Sink.rows_out);
 }
 
 /// The tiny model's random MTP head; the checkpoint reads the file bytes in `arena`.
@@ -677,6 +698,7 @@ test "MTP drafts leave greedy output, stops and max_tokens unchanged at depths 1
                     var s = try Session.init(gpa, &model, null);
                     defer s.deinit();
                     s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = depth };
+                    s.st.prefill_chunk = 5; // the 12-token prompt reaches the head in 3 chunks
                     const got = try s.generate(gpa, prompt, max_tokens, stop, .{});
                     defer gpa.free(got);
                     try testing.expectEqualSlices(u32, expected, got);
@@ -686,11 +708,9 @@ test "MTP drafts leave greedy output, stops and max_tokens unchanged at depths 1
                     const stats = s.spec_stats;
                     try testing.expectEqual(expected.len -| 1, stats.tokens);
                     try testing.expect(stats.accepted <= stats.drafted and stats.drafted <= stats.rounds * depth);
-                    if (expected.len >= 2) {
-                        try testing.expect(stats.rounds > 0);
-                        // one teacher-forced MTP entry per position consumed since the reply began
-                        try testing.expectEqual(s.history.items.len - prompt.len, mtp.head.state.pos);
-                    }
+                    if (expected.len >= 2) try testing.expect(stats.rounds > 0);
+                    // one teacher-forced MTP entry per consumed position but the last, prompt included
+                    try testing.expectEqual(s.history.items.len - 1, mtp.head.state.pos);
                     if (max_tokens > 2 and expected.len > 2) try testing.expect(stats.drafted > 0);
                 }
             }
@@ -708,7 +728,11 @@ const OracleMtp = struct {
     round: usize = 0,
 
     fn drafter(self: *OracleMtp) spec.Drafter {
-        return .{ .ctx = self, .propose = propose, .begin = begin, .accept = accept };
+        return .{ .ctx = self, .propose = propose, .prompt = prompt, .accept = accept, .mark = mark };
+    }
+    fn mark(ctx: *anyopaque) void {
+        const self: *OracleMtp = @ptrCast(@alignCast(ctx));
+        self.inner.mark.?(self.inner.ctx);
     }
     fn propose(ctx: *anyopaque, history: []const u32, out: []u32) usize {
         const self: *OracleMtp = @ptrCast(@alignCast(ctx));
@@ -721,9 +745,9 @@ const OracleMtp = struct {
         self.round += 1;
         return n;
     }
-    fn begin(ctx: *anyopaque, streams: []const f32) void {
+    fn prompt(ctx: *anyopaque, prefix: []const u32, kept: bool) void {
         const self: *OracleMtp = @ptrCast(@alignCast(ctx));
-        self.inner.begin.?(self.inner.ctx, streams);
+        self.inner.prompt.?(self.inner.ctx, prefix, kept);
     }
     fn accept(ctx: *anyopaque, tokens: []const u32, streams: []const f32) void {
         const self: *OracleMtp = @ptrCast(@alignCast(ctx));
@@ -741,9 +765,6 @@ test "after accepted and rejected rounds the MTP cache matches a fresh teacher-f
     var mtp: TinyMtp = undefined;
     try mtp.init(gpa, &model);
     defer mtp.deinit(gpa);
-    var fresh: TinyMtp = undefined;
-    try fresh.init(gpa, &model);
-    defer fresh.deinit(gpa);
 
     const prompt = [_]u32{ 11, 22, 33, 44, 55 };
     var plain = try Session.init(gpa, &model, null);
@@ -762,21 +783,106 @@ test "after accepted and rejected rounds the MTP cache matches a fresh teacher-f
     const stats = s.spec_stats;
     try testing.expect(stats.accepted > 0 and stats.accepted < stats.drafted);
 
-    // reference: the same prompt, then every consumed token one step at a time
-    var st = try model_zig.State.init(gpa, &model);
+    try expectStepwiseHead(gpa, &model, &mtp, s.history.items, got[got.len - 1]);
+}
+
+test "the MTP head sees the prompt: its first drafts are a stepwise-fed head's" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var mtp: TinyMtp = undefined;
+    try mtp.init(gpa, &model);
+    defer mtp.deinit(gpa);
+
+    const prompts = [_][]const u32{ &.{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 }, &.{ 11, 22 }, &.{200} };
+    for (prompts) |prompt| {
+        for ([_]usize{ 1, 3, 64 }) |chunk| {
+            var s = try Session.init(gpa, &model, null);
+            defer s.deinit();
+            s.st.prefill_chunk = chunk;
+            s.speculative = .{ .drafter = mtp.drafter.drafter() };
+            const rows = prefill.Sink.rows_out;
+            // one token: the reply is the first sample, nothing decoded after the prompt
+            const got = try s.generate(gpa, prompt, 1, null, .{});
+            defer gpa.free(got);
+            try testing.expectEqual(prompt.len, prefill.Sink.rows_out - rows);
+            try testing.expectEqual(@as(usize, 1), got.len);
+            try expectStepwiseHead(gpa, &model, &mtp, prompt, got[0]);
+        }
+    }
+}
+
+test "MTP over reused prompts: the cache matches a fresh head after extends and restores" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var mtp: TinyMtp = undefined;
+    try mtp.init(gpa, &model);
+    defer mtp.deinit(gpa);
+
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    s.st.prefill_chunk = 3;
+    s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 3 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+
+    var prompt: std.ArrayList(u32) = .empty;
+    defer prompt.deinit(gpa);
+    try prompt.appendSlice(gpa, &.{ 11, 22, 33, 44, 55, 66, 77 });
+    var reuse: usize = 0;
+    // 0: fresh; 1: extends the history (reply included); 2: repeats prompt 1 with another
+    // rendering of the reply (snapshot restore); 3: max_tokens 1 (no speculation), then 4
+    // extends it
+    for (0..5) |turn| {
+        const max_tokens: usize = if (turn == 3) 1 else 9;
+        const got = try s.generate(gpa, prompt.items, max_tokens, null, .{});
+        defer gpa.free(got);
+        const want = try plain.generate(gpa, prompt.items, max_tokens, null, .{});
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, got);
+        try testing.expect(got.len > 0);
+        try testing.expectEqual(reuse, s.reused_tokens);
+        try testing.expectEqual(@as(usize, 0), mtp.drafter.base);
+        try expectStepwiseHead(gpa, &model, &mtp, s.history.items, got[got.len - 1]);
+        if (turn == 1) {
+            reuse = prompt.items.len;
+            try prompt.appendSlice(gpa, &.{ 5, 6, 8 }); // not the reply: the snapshot's prefix
+        } else {
+            reuse = s.history.items.len;
+            try prompt.resize(gpa, s.history.items.len);
+            @memcpy(prompt.items, s.history.items);
+            try prompt.appendSlice(gpa, &.{ got[got.len - 1], 99, 7 });
+        }
+    }
+}
+
+/// `mtp`'s cache and its next 4 drafts equal those of a fresh head fed `consumed` one
+/// main-model step at a time; `pending` is the sample not yet consumed.
+fn expectStepwiseHead(gpa: std.mem.Allocator, model: *const model_zig.Model, mtp: *TinyMtp, consumed: []const u32, pending: u32) !void {
+    var fresh: TinyMtp = undefined;
+    try fresh.init(gpa, model);
+    defer fresh.deinit(gpa);
+    var st = try model_zig.State.init(gpa, model);
     defer st.deinit();
-    _ = try model.prefill(&st, &prompt, false, null);
     const ref = fresh.drafter.drafter();
-    ref.begin.?(ref.ctx, st.streams);
-    for (s.history.items[prompt.len..]) |t| {
+    ref.prompt.?(ref.ctx, &.{}, false);
+    for (consumed) |t| {
         _ = try model.step(&st, t, false);
         ref.accept.?(ref.ctx, &.{t}, st.streams);
     }
+    try testing.expectEqual(consumed.len - 1, fresh.head.state.pos);
     try testing.expectEqual(fresh.head.state.pos, mtp.head.state.pos);
     var history: std.ArrayList(u32) = .empty;
     defer history.deinit(gpa);
-    try history.appendSlice(gpa, s.history.items);
-    try history.append(gpa, got[got.len - 1]); // the pending last sample
+    try history.appendSlice(gpa, consumed);
+    try history.append(gpa, pending);
     var want: [4]u32 = undefined;
     var have: [4]u32 = undefined;
     const d = mtp.drafter.drafter();
@@ -853,6 +959,20 @@ test "a long prompt's state comes back from disk in a fresh session" {
     const want = try fresh.generate(gpa, &prompt, 4, null, .{});
     defer gpa.free(want);
     try testing.expectEqualSlices(u32, want, got);
+
+    // with MTP: the loaded prefix has no streams, so the head starts at its end
+    var mtp: TinyMtp = undefined;
+    try mtp.init(gpa, &model);
+    defer mtp.deinit(gpa);
+    var m = try Session.init(gpa, &model, null);
+    defer m.deinit();
+    m.disk = .{ .io = testing.io, .dir = dir, .variant = 42 };
+    m.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 3 };
+    const got_mtp = try m.generate(gpa, &prompt, 4, null, .{});
+    defer gpa.free(got_mtp);
+    try testing.expectEqualSlices(u32, want, got_mtp);
+    try testing.expectEqual(@as(usize, 1100), mtp.drafter.base);
+    try testing.expectEqual(m.history.items.len - 1 - 1100, mtp.head.state.pos);
 
     // other weights (another variant) never load it
     var c = try Session.init(gpa, &model, null);
