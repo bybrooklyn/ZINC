@@ -20,6 +20,9 @@ pub const Options = struct {
 
 pub const Prompt = struct {
     segments: []const Segment,
+    /// The images, in prompt order (base64); each is one <|image_pad|> in the segments,
+    /// which the caller expands to the image's merged-patch count.
+    images: []const []const u8 = &.{},
     effort: Effort,
     ascii_stats: ascii.Stats = .{},
 
@@ -36,6 +39,7 @@ const Builder = struct {
     a: std.mem.Allocator,
     opts: Options = .{},
     segs: std.ArrayList(Segment) = .empty,
+    images: std.ArrayList([]const u8) = .empty,
     ascii_stats: ascii.Stats = .{},
 
     fn sp(b: *Builder, t: []const u8) !void {
@@ -46,6 +50,11 @@ const Builder = struct {
     }
 
     fn part(b: *Builder, p: msgs_zig.Part) !void {
+        if (p.image) |img| {
+            try b.sp("<|vision_start|><|image_pad|><|vision_end|>");
+            try b.images.append(b.a, img);
+            return;
+        }
         const t = if (b.opts.ascii_only and !p.structured)
             try ascii.filterWithStats(b.a, p.text, &b.ascii_stats)
         else
@@ -197,7 +206,7 @@ pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Option
     try b.sp("<|im_start|>assistant\n");
     try b.sp("<think>");
     if (effort == .off) try b.sp("</think>");
-    return .{ .segments = b.segs.items, .effort = effort, .ascii_stats = b.ascii_stats };
+    return .{ .segments = b.segs.items, .images = b.images.items, .effort = effort, .ascii_stats = b.ascii_stats };
 }
 
 const cases_json = @embedFile("../testdata/chat_cases.json");
@@ -288,4 +297,40 @@ test "ASCII-only preserves tool messages with structured data and keeps control 
             try std.testing.expectEqualStrings(expected, after.text);
         }
     }
+}
+
+test "images in all three APIs become vision tokens, in order; remote URLs are refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bodies = [_]struct { api: Api, body: []const u8 }{
+        .{ .api = .openai, .body =
+        \\{"messages":[{"role":"user","content":[{"type":"text","text":"what is"},{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}},{"type":"text","text":"this?"}]}]}
+        },
+        .{ .api = .anthropic, .body =
+        \\{"messages":[{"role":"user","content":[{"type":"text","text":"what is"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}},{"type":"text","text":"this?"}]}]}
+        },
+        .{ .api = .responses, .body =
+        \\{"input":[{"role":"user","content":[{"type":"input_text","text":"what is"},{"type":"input_image","image_url":"data:image/png;base64,QUJD"},{"type":"input_text","text":"this?"}]}]}
+        },
+    };
+    for (bodies) |b| {
+        const p = try encode(a, b.api, b.body, .{});
+        try std.testing.expectEqual(@as(usize, 1), p.images.len);
+        try std.testing.expectEqualStrings("QUJD", p.images[0]);
+        const text = try p.text(a);
+        try std.testing.expect(std.mem.indexOf(u8, text, "what is<|vision_start|><|image_pad|><|vision_end|>this?") != null);
+        var specials: usize = 0;
+        for (p.segments) |s| {
+            if (std.mem.eql(u8, s.text, "<|vision_start|><|image_pad|><|vision_end|>")) {
+                try std.testing.expect(s.special);
+                specials += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), specials);
+    }
+    const remote =
+        \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/cat.png"}}]}]}
+    ;
+    try std.testing.expectError(error.UnsupportedContent, encode(a, .openai, remote, .{}));
 }

@@ -28,7 +28,9 @@ fn texts(a: std.mem.Allocator, v: ?Value) Error![]const Part {
         .array => |arr| for (arr.items) |item| {
             if (item != .object) return Error.UnsupportedContent;
             const kind = str(item.object, "type") orelse "";
-            if (std.mem.eql(u8, kind, "input_text") or std.mem.eql(u8, kind, "output_text") or std.mem.eql(u8, kind, "text")) {
+            if (try m.imagePart(item.object)) |img| {
+                try list.append(a, img);
+            } else if (std.mem.eql(u8, kind, "input_text") or std.mem.eql(u8, kind, "output_text") or std.mem.eql(u8, kind, "text")) {
                 try list.append(a, .{ .text = str(item.object, "text") orelse "" });
             } else if (!std.mem.eql(u8, kind, "refusal")) return Error.UnsupportedContent;
         },

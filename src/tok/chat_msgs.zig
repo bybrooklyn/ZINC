@@ -10,7 +10,8 @@ pub const Role = enum { system, user, assistant, tool };
 
 pub const Call = struct { id: ?[]const u8 = null, name: []const u8, args: ?Obj = null };
 
-pub const Part = struct { text: []const u8, structured: bool = false };
+/// Text, or an image (`image`: its base64 bytes; `text` is then empty).
+pub const Part = struct { text: []const u8, structured: bool = false, image: ?[]const u8 = null };
 
 pub const Msg = struct {
     role: Role,
@@ -27,7 +28,33 @@ fn str(o: Obj, key: []const u8) ?[]const u8 {
     return if (v == .string) v.string else null;
 }
 
-/// Message content as its text parts. Images and other media are not supported.
+/// An image content part of any of the three APIs, as a Part with its base64 data:
+/// OpenAI {"type":"image_url","image_url":{"url":"data:...;base64,..."}}, Anthropic
+/// {"type":"image","source":{"type":"base64","data":...}}, Responses {"type":"input_image",
+/// "image_url":"data:..."}. Null when `o` is not an image; remote URLs are refused (q4z does
+/// not fetch from the network).
+pub fn imagePart(o: Obj) Error!?Part {
+    const kind = str(o, "type") orelse return null;
+    if (std.mem.eql(u8, kind, "image")) {
+        const src = o.get("source") orelse return Error.InvalidRequest;
+        if (src != .object or !std.mem.eql(u8, str(src.object, "type") orelse "", "base64")) return Error.UnsupportedContent;
+        return .{ .text = "", .image = str(src.object, "data") orelse return Error.InvalidRequest };
+    }
+    const url = if (std.mem.eql(u8, kind, "image_url")) blk: {
+        const u = o.get("image_url") orelse return Error.InvalidRequest;
+        break :blk if (u == .string) u.string else if (u == .object) str(u.object, "url") orelse return Error.InvalidRequest else return Error.InvalidRequest;
+    } else if (std.mem.eql(u8, kind, "input_image")) blk: {
+        const u = o.get("image_url") orelse return Error.InvalidRequest;
+        break :blk if (u == .string) u.string else if (u == .object) str(u.object, "url") orelse return Error.InvalidRequest else return Error.InvalidRequest;
+    } else return null;
+    // data:<media type>;base64,<data>
+    if (!std.mem.startsWith(u8, url, "data:")) return Error.UnsupportedContent;
+    const comma = std.mem.indexOfScalar(u8, url, ',') orelse return Error.InvalidRequest;
+    if (std.mem.indexOf(u8, url[0..comma], ";base64") == null) return Error.UnsupportedContent;
+    return .{ .text = "", .image = url[comma + 1 ..] };
+}
+
+/// Message content as its text and image parts. Audio and files are not supported.
 fn textParts(a: std.mem.Allocator, v: ?Value) Error![]const Part {
     const val = v orelse return &.{};
     var list: std.ArrayList(Part) = .empty;
@@ -37,6 +64,10 @@ fn textParts(a: std.mem.Allocator, v: ?Value) Error![]const Part {
         .array => |arr| for (arr.items) |item| switch (item) {
             .string => |s| try list.append(a, .{ .text = s }),
             .object => |o| {
+                if (try imagePart(o)) |img| {
+                    try list.append(a, img);
+                    continue;
+                }
                 if (!std.mem.eql(u8, str(o, "type") orelse "", "text")) return Error.UnsupportedContent;
                 try list.append(a, .{ .text = str(o, "text") orelse "" });
             },
@@ -130,6 +161,8 @@ pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
                 const kind = str(b, "type") orelse return Error.InvalidRequest;
                 if (std.mem.eql(u8, kind, "text")) {
                     try texts.append(a, .{ .text = str(b, "text") orelse "" });
+                } else if (try imagePart(b)) |img| {
+                    try texts.append(a, img);
                 } else if (std.mem.eql(u8, kind, "thinking")) {
                     try thinking.appendSlice(a, str(b, "thinking") orelse "");
                 } else if (std.mem.eql(u8, kind, "tool_use")) {
