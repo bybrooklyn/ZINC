@@ -15,19 +15,20 @@ const prof = @import("gpu_prof.zig");
 const margin = 256 << 20;
 /// Tokens a pass of the qkv and MLP GEMMs: bounds the scratch.
 const chunk = 4096;
-/// Scalar kernels instead of the tensor-core ones (null: ZINC_VISION_REF decides).
+/// Scalar kernels instead of the tensor-core ones (null: ZINC_VISION_REF decides; always
+/// on the sm_61 kernels).
 pub var force_ref: ?bool = null;
 
 const Kern = struct { mma: bool, flash: ?[*:0]const u8 };
 
-fn pick(v: *const vision.Vision) ?Kern {
+fn pick(v: *const vision.Vision, g: *const Gpu) ?Kern {
     const c = v.c;
     if (c.hidden % c.heads != 0 or c.hidden % 8 != 0 or c.inter % 8 != 0 or c.out % 2 != 0) return null;
     const hd = c.hidden / c.heads;
     if (hd % 4 != 0) return null;
     for (v.blocks) |b| for ([_]Mat{ b.qkv, b.proj, b.fc1, b.fc2 }) |m| if (m.enc == .q8r64) return null;
     if (v.mfc1.enc == .q8r64 or v.mfc2.enc == .q8r64) return null;
-    const ref = force_ref orelse (std.c.getenv("ZINC_VISION_REF") != null);
+    const ref = !g.hasMma() or (force_ref orelse (std.c.getenv("ZINC_VISION_REF") != null));
     const flash: ?[*:0]const u8 = switch (hd) {
         64 => "vg_flash_8",
         72 => "vg_flash_9",
@@ -78,7 +79,7 @@ pub fn vramBytes(v: *const vision.Vision, n: usize, resident: bool) usize {
 
 /// Whether n patches would run here now.
 pub fn fits(v: *const vision.Vision, g: *Gpu, n: usize) bool {
-    return !g.failed and pick(v) != null and g.freeVram() >= vramBytes(v, n, false) + margin;
+    return !g.failed and pick(v, g) != null and g.freeVram() >= vramBytes(v, n, false) + margin;
 }
 
 /// A layer's (or the merger's) matrices and vectors, and where they sit on the device.
@@ -133,7 +134,7 @@ pub const Resident = struct {
 
     /// Null when the VRAM is short (by `spare` too) or the tower cannot run here.
     pub fn init(a: std.mem.Allocator, g: *Gpu, v: *const vision.Vision, spare: usize) !?Resident {
-        if (g.failed or pick(v) == null) return null;
+        if (g.failed or pick(v, g) == null) return null;
         var total = mergerSet(v).bytes();
         for (v.blocks) |*b| total += layerSet(b).bytes();
         if (g.freeVram() < total + vramBytes(v, vision.max_patches, true) + margin + spare) return null;
@@ -158,7 +159,7 @@ pub const Resident = struct {
 /// False when it cannot run here (the caller uses the CPU); errors are the hook's.
 pub fn encode(v: *const vision.Vision, a: std.mem.Allocator, g: *Gpu, o: vision.Vision.Opts, imgs: []const Img) !bool {
     if (g.failed) return false;
-    const k = pick(v) orelse {
+    const k = pick(v, g) orelse {
         std.debug.print("zn: vision on the CPU (the GPU tower takes float weights, widths a multiple of 8, heads of 64, 72 or 128)\n", .{});
         return false;
     };

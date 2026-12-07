@@ -6,6 +6,8 @@ const diag = @import("diag.zig");
 const tcache = @import("trunk_cache.zig");
 
 const ptx: [:0]const u8 = @embedFile("../gpu/matvec.ptx");
+/// The same kernels for compute 6.x and older drivers (PTX ISA 6.4), without tensor cores.
+const ptx61: [:0]const u8 = @embedFile("../gpu/matvec_sm61.ptx");
 /// Below this many rows, a block per row keeps the card busy; above, a warp per row.
 const warp_rows_min = 1024;
 /// ZINC_NO_GROUP=1: matrices uploaded together still run one launch each (A/B).
@@ -47,6 +49,7 @@ fn ptxParams(src: []const u8, name: []const u8) ?Params {
 pub const Gpu = struct {
     gpa: std.mem.Allocator,
     mod: hal.Module,
+    src: [:0]const u8 = ptx, // the module's PTX (ptxParams)
     warp: [3]hal.Func, // indexed by Mat.Enc
     block: [3]hal.Func,
     batch: [3]hal.Func, // n tokens at once
@@ -110,13 +113,14 @@ pub const Gpu = struct {
             return error.NoGpu;
         }
         errdefer B.shutdown();
-        const mod = B.loadPtx(ptx) catch {
-            diag.set("the driver rejected the kernels (needs compute 7.5+ and a CUDA 13.5+ driver)", .{});
+        var src = ptx;
+        const mod = loadMod(&src) orelse {
+            diag.set("the driver rejected the kernels (needs compute 6.1+ and a CUDA 10.1+ driver)", .{});
             return error.NoGpu;
         };
         const self = try gpa.create(Gpu);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .mod = mod, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .q8g = undefined, .stream = B.createStream() orelse return error.NoGpu };
+        self.* = .{ .gpa = gpa, .mod = mod, .src = src, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .q8g = undefined, .stream = B.createStream() orelse return error.NoGpu };
         errdefer self.params.deinit(gpa);
         // float encodings only: q8r64 matrices always go up as int8 (uploadQ8)
         inline for ([_]Mat.Enc{ .bf16, .f16, .f32 }, 0..) |enc, i| {
@@ -128,6 +132,24 @@ pub const Gpu = struct {
         self.q8 = .{ try self.func("mv_warp_q8"), try self.func("mv_block_q8"), try self.func("mm_q8") };
         self.q8g = .{ try self.func("mv_warp_q8g"), try self.func("mv_block_q8g"), try self.func("mm_q8g") };
         return self;
+    }
+
+    /// The sm_75 kernels, else (compute < 7.5, ZINC_PTX=61, or a driver older than the
+    /// sm_75 PTX's CUDA 13.5) the sm_61 ones; `src` says which.
+    fn loadMod(src: *[:0]const u8) ?hal.Module {
+        const cc = if (B.info()) |d| d.cc_major * 10 + d.cc_minor else 0;
+        const force = if (std.c.getenv("ZINC_PTX")) |v| std.mem.eql(u8, std.mem.span(v), "61") else false;
+        if (!force and cc >= 75) {
+            if (B.loadPtx(ptx)) |m| return m else |_| {}
+            std.debug.print("zn: the driver rejected the sm_75 kernels; using the sm_61 ones\n", .{});
+        }
+        src.* = ptx61;
+        return B.loadPtx(ptx61) catch null;
+    }
+
+    /// Whether the tensor-core kernels (vision) are loaded.
+    pub fn hasMma(self: *const Gpu) bool {
+        return self.src.ptr == ptx.ptr;
     }
 
     pub fn deinit(self: *Gpu) void {
@@ -442,7 +464,7 @@ pub const Gpu = struct {
         const f = try B.getFunc(self.mod, name);
         prof.name(f, name);
         const g = try self.params.getOrPut(self.gpa, f);
-        if (!g.found_existing) g.value_ptr.* = ptxParams(ptx, std.mem.span(name)) orelse {
+        if (!g.found_existing) g.value_ptr.* = ptxParams(self.src, std.mem.span(name)) orelse {
             self.params.removeByPtr(g.key_ptr);
             return error.PtxParams;
         };
@@ -836,6 +858,34 @@ test "kernel parameter sizes come from the PTX" {
     try std.testing.expectEqualSlices(u8, &.{ 8, 8, 8, 4, 4 }, ps.size[0..ps.n]);
     try std.testing.expect(ptxParams(ptx, "mv_warp_bf") == null);
     try std.testing.expect(ptxParams(".entry k(\n.param .b8 a[16]\n)", "k") == null);
+}
+
+test "the sm_61 PTX has every kernel but the tensor-core ones, with the same parameters" {
+    var it = std.mem.tokenizeSequence(u8, ptx, ".entry ");
+    _ = it.next();
+    var n: usize = 0;
+    while (it.next()) |rest| {
+        const name = rest[0 .. std.mem.indexOfScalar(u8, rest, '(') orelse continue];
+        const a = ptxParams(ptx, name) orelse continue;
+        const mma = std.mem.startsWith(u8, name, "vg_mma_") or std.mem.startsWith(u8, name, "vg_flash_");
+        const b = ptxParams(ptx61, name) orelse {
+            try std.testing.expect(mma);
+            continue;
+        };
+        try std.testing.expect(!mma);
+        try std.testing.expectEqualSlices(u8, a.size[0..a.n], b.size[0..b.n]);
+        n += 1;
+    }
+    try std.testing.expect(n > 50);
+}
+
+test "ZINC_PTX=61 loads the sm_61 kernels" {
+    const g = Gpu.init(std.testing.allocator, 0) catch return error.SkipZigTest;
+    defer g.deinit();
+    const forced = if (std.c.getenv("ZINC_PTX")) |v| std.mem.eql(u8, std.mem.span(v), "61") else false;
+    if (!forced) return error.SkipZigTest;
+    try std.testing.expect(!g.hasMma());
+    try std.testing.expectError(error.PtxFuncNotFound, B.getFunc(g.mod, "vg_mma_bf16"));
 }
 
 test "graph records read a u32 as 4 bytes and hash pointers in full" {
