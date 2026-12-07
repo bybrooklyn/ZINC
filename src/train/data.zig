@@ -99,7 +99,7 @@ pub fn collect(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.S
     const windows: u32 = @intCast(tokens.len / (n + 1));
     const h: Header = .{ .n = @intCast(n), .width = @intCast(W), .vocab = @intCast(V), .k = @intCast(k), .windows = windows };
     try w.writeAll(std.mem.asBytes(&h));
-    const chunk = 16;
+    const chunk = 64; // positions a pass: 64 logits rows (64 MB at the real vocabulary)
     const logits = try gpa.alloc(f32, chunk * V);
     defer gpa.free(logits);
     const streams = try gpa.alloc(f32, chunk * W);

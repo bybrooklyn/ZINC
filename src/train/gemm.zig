@@ -69,11 +69,37 @@ const Job = struct {
         while (r0 < end) : (r0 += j.tile) {
             const r1 = @min(end, r0 + j.tile);
             const w = rowsOf(j.w, r0, r1, buf);
-            for (0..j.n) |i| {
-                const x = j.a[i * C ..][0..C];
-                for (r0..r1) |r| j.out[i * R + r] = dot(x, w[(r - r0) * C ..][0..C]);
+            var i: usize = 0;
+            if (C % 16 == 0) while (i + 4 <= j.n) : (i += 4) {
+                var r = r0;
+                while (r + 4 <= r1) : (r += 4) block4(j.a[i * C ..][0 .. 4 * C], w[(r - r0) * C ..][0 .. 4 * C], j.out[i * R + r ..], R);
+                for (r..r1) |q| for (0..4) |ii| {
+                    j.out[(i + ii) * R + q] = dot(j.a[(i + ii) * C ..][0..C], w[(q - r0) * C ..][0..C]);
+                };
+            };
+            for (i..j.n) |ii| {
+                const x = j.a[ii * C ..][0..C];
+                for (r0..r1) |r| j.out[ii * R + r] = dot(x, w[(r - r0) * C ..][0..C]);
             }
         }
+    }
+
+    /// Four positions by four rows, sixteen accumulators.
+    fn block4(x: []const f32, w: []const f32, out: []f32, R: usize) void {
+        const C = x.len / 4;
+        var acc: [4][4]V = @splat(@splat(@splat(0)));
+        var c: usize = 0;
+        while (c < C) : (c += 16) {
+            var wv: [4]V = undefined;
+            inline for (0..4) |q| wv[q] = w[q * C + c ..][0..16].*;
+            inline for (0..4) |i| {
+                const xv: V = x[i * C + c ..][0..16].*;
+                inline for (0..4) |q| acc[i][q] += xv * wv[q];
+            }
+        }
+        inline for (0..4) |i| inline for (0..4) |q| {
+            out[i * R + q] = @reduce(.Add, acc[i][q]);
+        };
     }
 
     fn bwd(p: *anyopaque, t: usize) void {

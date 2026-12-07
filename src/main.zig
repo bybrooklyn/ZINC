@@ -15,7 +15,7 @@ pub fn main(init: std.process.Init) !u8 {
     const stderr = &err_w.interface;
 
     if (args.len < 2) {
-        try stderr.print("usage: zn <gen --model DIR --prompt TEXT [--spec N] [--mtp FILE] | chat [--prompt TEXT] | serve --model DIR [--port 8080] [--spec N] [--mtp FILE] | quant | zir build / verify | kld | alloc | sensitivity | gate | calib | calib-gen | mtp-accept | claude | codex | pi [--persist] | hermes | opencode | status | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf>\n", .{});
+        try stderr.print("usage: zn <gen --model DIR --prompt TEXT [--spec N] [--mtp FILE] | chat [--prompt TEXT] | serve --model DIR [--port 8080] [--spec N] [--mtp FILE] | quant | zir build / verify | kld | alloc | sensitivity | gate | calib | calib-gen | mtp-accept | mtp-tune | claude | codex | pi [--persist] | hermes | opencode | status | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf>\n", .{});
         try stderr.writeAll("gen and serve use indexed prompt lookup at depth 8 by default. --mtp FILE selects MTP at depth 2 by default. --spec 0 disables speculative decoding.\n");
         try stderr.flush();
         return @backingInt(zinc.config.ExitCode.usage);
@@ -138,6 +138,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "tokenize")) return zinc.tokenize_cmd.run(io, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "ple-extract")) return zinc.ple_extract_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "mtp-accept")) return zinc.mtp_accept_cmd.run(io, init.gpa, arena, args[2..], stdout, stderr);
+    if (std.mem.eql(u8, cmd, "mtp-tune")) return zinc.mtp_tune_cmd.run(io, init.gpa, arena, args[2..], stdout);
 
     if (std.mem.eql(u8, cmd, "inspect")) {
         if (args.len < 3) return @backingInt(zinc.config.ExitCode.usage);
