@@ -61,6 +61,44 @@ test "GPU matvec matches the CPU kernel: every encoding, odd widths, both kernel
     try testing.expect(!gpu.failed);
 }
 
+test "int8 weights on the GPU stay within rounding of the CPU, views and batches too" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x6b2);
+    const rnd = prng.random();
+    for ([_]usize{ 64, 2048 }) |cols| {
+        for ([_]usize{ 3, 1030 }) |rows| {
+            const raw = try a.alloc(u16, rows * cols);
+            for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+            const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+            try gpu.uploadQ8(m);
+            const n = 9;
+            const x = try a.alloc(f32, n * cols);
+            for (x) |*v| v.* = rnd.floatNorm(f32);
+            const want = try a.alloc(f32, n * rows);
+            for (0..n) |t| mat.matvec(m, x[t * cols ..][0..cols], want[t * rows ..][0..rows]);
+            var norm: f32 = 0;
+            for (want) |v| norm = @max(norm, @abs(v));
+            const tol = 0.02 * norm;
+            const got = try a.alloc(f32, n * rows);
+            for ([_]@TypeOf(gpu.kind){ .warp, .block }) |kind| {
+                gpu.kind = kind;
+                try testing.expect(gpu.matvec(m, x[0..cols], got[0..rows]));
+                for (want[0..rows], got[0..rows]) |w, g| try testing.expectApproxEqAbs(w, g, tol);
+            }
+            gpu.kind = .auto;
+            const view = m.rowsView(1, rows - 2);
+            try testing.expect(gpu.matvec(view, x[0..cols], got[0 .. rows - 2]));
+            for (want[1 .. rows - 1], got[0 .. rows - 2]) |w, g| try testing.expectApproxEqAbs(w, g, tol);
+            try testing.expect(gpu.matmat(m, n, x, got));
+            for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, tol);
+        }
+    }
+}
+
 test "GPU batched multiply matches matvec per token" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
@@ -125,4 +163,34 @@ test "tiny Qwen4 with every matrix on the GPU matches the reference" {
         try testing.expectEqual(@as(u64, 0), gpu.misses);
     }
     try testing.expect(!gpu.failed);
+}
+
+test "the tiny model with int8 weights on the GPU stays close to the CPU" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const s = try offload.upload(gpu, &model, .{ .reserve = 0, .q8 = true });
+    try testing.expect(s.q8 and s.skipped_bytes == 0);
+
+    var cpu = try model_zig.State.init(gpa, &model);
+    defer cpu.deinit();
+    var dev = try model_zig.State.init(gpa, &model);
+    defer dev.deinit();
+    dev.gpu = gpu;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, tiny.golden, .{});
+    defer parsed.deinit();
+    var sum: f64 = 0;
+    const toks = parsed.value.object.get("tokens").?.array.items;
+    for (toks) |t| {
+        const a = (try model.step(&cpu, @intCast(t.integer), true)).?;
+        const b = (try model.step(&dev, @intCast(t.integer), true)).?;
+        sum += model_zig.kld.kl(a, b);
+    }
+    try testing.expect(sum / @as(f64, @floatFromInt(toks.len)) < 0.01);
+    try testing.expect(!gpu.failed); // (the experts stay on the CPU here, so misses are expected)
 }

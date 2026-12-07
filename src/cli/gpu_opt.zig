@@ -26,7 +26,11 @@ pub fn setup(gpa: std.mem.Allocator, model: *const qwen4.Model, spec: Spec, out:
     errdefer gpu.deinit();
     try out.print("q4z: copying weights to GPU {d}...\n", .{spec.ordinal});
     try out.flush();
-    const s = qwen4.offload.upload(gpu, model, .{ .release_host = true }) catch |e| {
+    // int8 weights when bf16 would not all fit (Q4Z_GPU_WEIGHTS=bf16|q8 overrides)
+    const reserve: u64 = 512 << 20;
+    const forced = if (std.c.getenv("Q4Z_GPU_WEIGHTS")) |v| std.mem.span(v) else "auto";
+    const q8 = if (std.mem.eql(u8, forced, "q8")) true else if (std.mem.eql(u8, forced, "bf16")) false else qwen4.offload.needed(model) + reserve > gpu.freeVram();
+    const s = qwen4.offload.upload(gpu, model, .{ .release_host = true, .q8 = q8, .reserve = reserve }) catch |e| {
         try out.print("q4z: copying weights to the GPU failed ({s}); use --gpu off to run on the CPU\n", .{@errorName(e)});
         try out.flush();
         return e;
@@ -34,7 +38,7 @@ pub fn setup(gpa: std.mem.Allocator, model: *const qwen4.Model, spec: Spec, out:
     const gib = 1024.0 * 1024.0 * 1024.0;
     const info = hal.Backend.info();
     const name = if (info) |*d| d.nameSlice() else "?";
-    try out.print("q4z: {s}: {d} matrices, {d:.2} GiB in VRAM", .{ name, s.matrices, @as(f64, @floatFromInt(s.bytes)) / gib });
+    try out.print("q4z: {s}: {d} matrices, {d:.2} GiB in VRAM{s}", .{ name, s.matrices, @as(f64, @floatFromInt(s.bytes)) / gib, if (s.q8) " as int8" else "" });
     if (s.skipped_bytes > 0) try out.print(", {d:.2} GiB did not fit and stays on the CPU", .{@as(f64, @floatFromInt(s.skipped_bytes)) / gib});
     try out.writeAll("\n");
     try out.flush();

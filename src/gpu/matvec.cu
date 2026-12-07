@@ -140,3 +140,75 @@ template <int E> __device__ void warpRowsN(const void *w, const float *x, float 
 MM(BF16, bf16)
 MM(F16, f16)
 MM(F32, f32)
+
+// int8 weights, one f16 scale per 64: a row is cols int8 values, then cols/64 f16 scales,
+// padded to 16 bytes. cols is a multiple of 64. Half the bytes of bf16.
+__device__ __forceinline__ size_t q8RowBytes(unsigned cols) { return ((size_t)cols + cols / 32 + 15) & ~(size_t)15; }
+
+__device__ __forceinline__ float dot4i8(int w, float4 a) {
+    return (float)(signed char)(w) * a.x + (float)(signed char)(w >> 8) * a.y +
+           (float)(signed char)(w >> 16) * a.z + (float)(signed char)(w >> 24) * a.w;
+}
+
+// Partial dot of one int8 row, 16 weights per step, threads t, t+n, ...
+__device__ float rowPartQ8(const unsigned char *w, const float *x, size_t row, unsigned cols, unsigned t, unsigned n) {
+    const unsigned char *r = w + row * q8RowBytes(cols);
+    const __half *sc = (const __half *)(r + cols);
+    float acc = 0.f;
+    for (unsigned j = t; j < cols / 16; j += n) {
+        int4 v = ((const int4 *)r)[j];
+        const float4 *xx = (const float4 *)x + 4 * j;
+        float part = dot4i8(v.x, xx[0]) + dot4i8(v.y, xx[1]) + dot4i8(v.z, xx[2]) + dot4i8(v.w, xx[3]);
+        acc += __half2float(sc[j / 4]) * part;
+    }
+    return acc;
+}
+
+extern "C" __global__ void mv_warp_q8(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols) {
+    unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    float s = warpSum(rowPartQ8(w, x, row, cols, lane, 32));
+    if (lane == 0) y[row] = s;
+}
+
+extern "C" __global__ void mv_block_q8(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols) {
+    (void)rows;
+    __shared__ float part[8];
+    float s = warpSum(rowPartQ8(w, x, blockIdx.x, cols, threadIdx.x, blockDim.x));
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x / 32] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        s = threadIdx.x < blockDim.x / 32 ? part[threadIdx.x] : 0.f;
+        s = warpSum(s);
+        if (threadIdx.x == 0) y[blockIdx.x] = s;
+    }
+}
+
+extern "C" __global__ void mm_q8(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols, unsigned n) {
+    unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+    unsigned t0 = blockIdx.y * NT;
+    if (row >= rows || t0 >= n) return;
+    unsigned nt = min((unsigned)NT, n - t0);
+    const unsigned char *r = w + row * q8RowBytes(cols);
+    const __half *sc = (const __half *)(r + cols);
+    const float *xt = x + (size_t)t0 * cols;
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; k++) acc[k] = 0.f;
+    for (unsigned j = lane; j < cols / 16; j += 32) {
+        int4 v = ((const int4 *)r)[j];
+        float s = __half2float(sc[j / 4]);
+#pragma unroll
+        for (int k = 0; k < NT; k++) {
+            if (k < nt) {
+                const float4 *xx = (const float4 *)(xt + (size_t)k * cols) + 4 * j;
+                acc[k] += s * (dot4i8(v.x, xx[0]) + dot4i8(v.y, xx[1]) + dot4i8(v.z, xx[2]) + dot4i8(v.w, xx[3]));
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; k++) {
+        float s = warpSum(acc[k]);
+        if (lane == 0 && k < nt) y[(size_t)(t0 + k) * rows + row] = s;
+    }
+}

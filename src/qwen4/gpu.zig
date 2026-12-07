@@ -15,6 +15,7 @@ pub const Gpu = struct {
     warp: [3]hal.Func, // indexed by Mat.Enc
     block: [3]hal.Func,
     batch: [3]hal.Func, // n tokens at once
+    q8: [3]hal.Func, // int8 weights: warp, block, batch
     stream: hal.Stream,
     regions: std.ArrayList(Region) = .empty, // sorted by host address
     resident_bytes: u64 = 0,
@@ -30,7 +31,10 @@ pub const Gpu = struct {
     failed: bool = false,
     kind: enum { auto, warp, block } = .auto, // tests force one kernel
 
-    const Region = struct { host: usize, len: usize, dev: hal.DevPtr };
+    /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
+    /// row view maps by row index.
+    const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, host_row: usize = 0, dev_row: usize = 0 };
+    const Hit = struct { dev: hal.DevPtr, q8: bool };
 
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
         if (!B.init(ordinal)) {
@@ -44,12 +48,13 @@ pub const Gpu = struct {
         };
         const self = try gpa.create(Gpu);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .mod = mod, .warp = undefined, .block = undefined, .batch = undefined, .stream = B.createStream() orelse return error.NoGpu };
+        self.* = .{ .gpa = gpa, .mod = mod, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .stream = B.createStream() orelse return error.NoGpu };
         inline for (comptime std.meta.tags(Mat.Enc), 0..) |enc, i| {
             self.warp[i] = try B.getFunc(mod, "mv_warp_" ++ @tagName(enc));
             self.block[i] = try B.getFunc(mod, "mv_block_" ++ @tagName(enc));
             self.batch[i] = try B.getFunc(mod, "mm_" ++ @tagName(enc));
         }
+        self.q8 = .{ try B.getFunc(mod, "mv_warp_q8"), try B.getFunc(mod, "mv_block_q8"), try B.getFunc(mod, "mm_q8") };
         return self;
     }
 
@@ -83,7 +88,50 @@ pub const Gpu = struct {
         self.resident_bytes += m.data.len;
     }
 
+    fn insertRegion(self: *Gpu, r: Region) !void {
+        var i = self.regions.items.len;
+        while (i > 0 and self.regions.items[i - 1].host > r.host) i -= 1;
+        try self.regions.insert(self.gpa, i, r);
+    }
+
+    /// Device bytes of an int8 row (cols int8, cols/64 f16 scales, padded to 16).
+    pub fn q8RowBytes(cols: usize) usize {
+        return std.mem.alignForward(usize, cols + cols / 32, 16);
+    }
+
+    /// Whether `m` can be stored as int8 (whole 64-weight groups only).
+    pub fn q8Ok(m: Mat) bool {
+        return m.cols % 64 == 0;
+    }
+
+    /// Copy `m` to VRAM as int8 with an f16 scale per 64 weights: half of bf16, for when the
+    /// weights would not otherwise fit.
+    pub fn uploadQ8(self: *Gpu, m: Mat) !void {
+        if (self.find(m) != null) return;
+        if (!q8Ok(m)) return self.upload(m);
+        const rb = q8RowBytes(m.cols);
+        const buf = try self.gpa.alloc(u8, m.rows * rb);
+        defer self.gpa.free(buf);
+        @memset(buf, 0);
+        const row = try self.gpa.alloc(f32, m.cols);
+        defer self.gpa.free(row);
+        for (0..m.rows) |r| {
+            m.row(r, row);
+            quantRowQ8(row, buf[r * rb ..][0..rb]);
+        }
+        const dev = try B.alloc(buf.len);
+        errdefer B.free(dev);
+        try B.upload(dev, buf, self.stream);
+        try B.syncStream(self.stream);
+        try self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev, .q8 = true, .host_row = m.cols * m.elemSize(), .dev_row = rb });
+        self.resident_bytes += buf.len;
+    }
+
     pub fn find(self: *const Gpu, m: Mat) ?hal.DevPtr {
+        return if (self.findHit(m)) |h| h.dev else null;
+    }
+
+    fn findHit(self: *const Gpu, m: Mat) ?Hit {
         const p = @intFromPtr(m.data.ptr);
         var lo: usize = 0;
         var hi = self.regions.items.len;
@@ -94,9 +142,11 @@ pub const Gpu = struct {
         if (lo == 0) return null;
         const r = self.regions.items[lo - 1];
         if (p + m.data.len > r.host + r.len) return null;
-        return r.dev + (p - r.host);
+        if (!r.q8) return .{ .dev = r.dev + (p - r.host), .q8 = false };
+        // a row view: whole rows of the matrix, mapped by row index
+        if ((p - r.host) % r.host_row != 0 or m.data.len % r.host_row != 0) return null;
+        return .{ .dev = r.dev + (p - r.host) / r.host_row * r.dev_row, .q8 = true };
     }
-
     /// y = m x on the GPU when `m` is resident. False: the caller computes it.
     pub fn matvec(self: *Gpu, m: Mat, x: []const f32, y: []f32) bool {
         return self.matmat(m, 1, x, y);
@@ -105,7 +155,7 @@ pub const Gpu = struct {
     /// Y[t] = m X[t] for n tokens (X is [n][cols], Y is [n][rows]); false as for matvec.
     pub fn matmat(self: *Gpu, m: Mat, n: usize, x: []const f32, y: []f32) bool {
         if (self.failed) return false;
-        const w = self.find(m) orelse {
+        const w = self.findHit(m) orelse {
             self.misses += 1;
             return false;
         };
@@ -117,12 +167,12 @@ pub const Gpu = struct {
         return true;
     }
 
-    fn run(self: *Gpu, w: hal.DevPtr, m: Mat, n: usize, x: []const f32, y: []f32) !void {
+    fn run(self: *Gpu, w: Hit, m: Mat, n: usize, x: []const f32, y: []f32) !void {
         try self.runMany(&.{w}, &.{m}, n, x, &.{y});
     }
 
     /// Several matrices over the same input: one upload, a launch each, one download, one wait.
-    fn runMany(self: *Gpu, ws: []const hal.DevPtr, ms: []const Mat, n: usize, x: []const f32, ys: []const []f32) !void {
+    fn runMany(self: *Gpu, ws: []const Hit, ms: []const Mat, n: usize, x: []const f32, ys: []const []f32) !void {
         const t0 = now();
         defer self.busy_ns += now() - t0;
         self.trips += 1;
@@ -139,7 +189,7 @@ pub const Gpu = struct {
 
         var off: usize = 0;
         for (ws, ms, ys) |w, m, y| {
-            var pw = w;
+            var pw = w.dev;
             var px = self.dx;
             var py = self.dy + off * 4;
             var rows: u32 = @intCast(m.rows);
@@ -152,12 +202,13 @@ pub const Gpu = struct {
                 .warp => true,
                 .block => false,
             };
+            const f: [3]hal.Func = if (w.q8) self.q8 else .{ self.warp[e], self.block[e], self.batch[e] };
             if (n > 1) {
-                try B.launch(self.batch[e], .{ (rows + 7) / 8, (nn + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, self.stream, &params);
+                try B.launch(f[2], .{ (rows + 7) / 8, (nn + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, self.stream, &params);
             } else if (use_warp) {
-                try B.launch(self.warp[e], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, params[0..5]);
+                try B.launch(f[0], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, params[0..5]);
             } else {
-                try B.launch(self.block[e], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, params[0..5]);
+                try B.launch(f[1], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, self.stream, params[0..5]);
             }
             off += y.len;
             self.launches += 1;
@@ -175,8 +226,8 @@ pub const Gpu = struct {
     /// matrix is resident.
     pub fn matvecs(self: *Gpu, ms: []const Mat, x: []const f32, ys: []const []f32) bool {
         if (self.failed or ms.len > max_group) return false;
-        var ws: [max_group]hal.DevPtr = undefined;
-        for (ms, 0..) |m, i| ws[i] = self.find(m) orelse return false;
+        var ws: [max_group]Hit = undefined;
+        for (ms, 0..) |m, i| ws[i] = self.findHit(m) orelse return false;
         self.runMany(ws[0..ms.len], ms, 1, x, ys) catch |e| {
             self.failed = true;
             std.debug.print("q4z: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
@@ -215,3 +266,22 @@ pub const Gpu = struct {
         self.cap = 0;
     }
 };
+
+/// One row as int8 with an f16 scale per 64 weights (scale = max |w| / 127).
+pub fn quantRowQ8(w: []const f32, out: []u8) void {
+    const cols = w.len;
+    var g: usize = 0;
+    while (g * 64 < cols) : (g += 1) {
+        const ws = w[g * 64 ..][0..64];
+        var amax: f32 = 0;
+        for (ws) |v| amax = @max(amax, @abs(v));
+        const sc: f16 = @floatCast(amax / 127.0);
+        const scf: f32 = sc;
+        const inv: f32 = if (scf > 0) 1.0 / scf else 0;
+        for (ws, 0..) |v, i| {
+            const q = std.math.clamp(@round(v * inv), -127.0, 127.0);
+            out[g * 64 + i] = @bitCast(@as(i8, @intFromFloat(q)));
+        }
+        std.mem.writeInt(u16, out[cols + 2 * g ..][0..2], @bitCast(sc), .little);
+    }
+}

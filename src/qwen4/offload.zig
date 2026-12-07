@@ -12,42 +12,59 @@ pub const Options = struct {
     release_host: bool = false,
     /// VRAM left free for scratch buffers and the desktop.
     reserve: u64 = 512 << 20,
+    /// Store weights as int8 with an f16 scale per 64 (half the VRAM of bf16).
+    q8: bool = false,
 };
 
-pub const Summary = struct { matrices: usize = 0, bytes: u64 = 0, skipped_bytes: u64 = 0 };
+pub const Summary = struct { matrices: usize = 0, bytes: u64 = 0, skipped_bytes: u64 = 0, q8: bool = false };
+
+/// Bytes the per-token weights take on the host (their bf16 size in VRAM).
+pub fn needed(model: *const Model) u64 {
+    var list: std.ArrayList(Mat) = .empty;
+    defer list.deinit(std.heap.page_allocator);
+    collect(std.heap.page_allocator, &list, model, false) catch return 0;
+    var n: u64 = 0;
+    for (list.items) |m| n += m.data.len;
+    return n;
+}
 
 /// Copy every matrix a token always reads (all but the experts and n-gram table) to VRAM,
 /// as far as free VRAM allows.
 pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
     var list: std.ArrayList(Mat) = .empty;
     defer list.deinit(gpu.gpa);
-    const a = gpu.gpa;
+    try collect(gpu.gpa, &list, model, opts.experts);
+
+    var s: Summary = .{ .q8 = opts.q8 };
+    for (list.items) |m| {
+        const q8 = opts.q8 and Gpu.q8Ok(m);
+        const size = if (q8) m.rows * Gpu.q8RowBytes(m.cols) else m.data.len;
+        if (s.skipped_bytes > 0 or gpu.freeVram() < size + opts.reserve) {
+            s.skipped_bytes += size;
+            continue;
+        }
+        if (opts.release_host) m.willNeed();
+        if (q8) try gpu.uploadQ8(m) else try gpu.upload(m);
+        if (opts.release_host) m.dontNeed();
+        s.matrices += 1;
+        s.bytes += size;
+    }
+    return s;
+}
+
+fn collect(a: std.mem.Allocator, list: *std.ArrayList(Mat), model: *const Model, experts: bool) !void {
     for (model.layers) |*l| {
-        try hyper(a, &list, &l.attn_hc);
-        try hyper(a, &list, &l.mlp_hc);
+        try hyper(a, list, &l.attn_hc);
+        try hyper(a, list, &l.mlp_hc);
         if (l.gdn) |g| try list.appendSlice(a, &.{ g.qkv, g.z, g.a, g.b, g.out });
         if (l.attn) |at| try list.appendSlice(a, &.{ at.q, at.k, at.v, at.o, at.idx });
         if (l.ple) |p| try list.appendSlice(a, &.{ p.key, p.value });
         const m = l.moe;
         try list.appendSlice(a, &.{ m.router, m.sh_gate, m.sh_up, m.sh_down, m.sh_scale });
-        if (opts.experts) try list.appendSlice(a, &.{ m.gate_up, m.down });
+        if (experts) try list.appendSlice(a, &.{ m.gate_up, m.down });
     }
-    try hyper(a, &list, &model.mixer);
+    try hyper(a, list, &model.mixer);
     try list.append(a, model.lm_head);
-
-    var s: Summary = .{};
-    for (list.items) |m| {
-        if (s.skipped_bytes > 0 or gpu.freeVram() < m.data.len + opts.reserve) {
-            s.skipped_bytes += m.data.len;
-            continue;
-        }
-        if (opts.release_host) m.willNeed();
-        try gpu.upload(m);
-        if (opts.release_host) m.dontNeed();
-        s.matrices += 1;
-        s.bytes += m.data.len;
-    }
-    return s;
 }
 
 fn hyper(a: std.mem.Allocator, list: *std.ArrayList(Mat), h: *const Hyper) !void {
