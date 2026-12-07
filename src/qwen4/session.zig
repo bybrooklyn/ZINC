@@ -16,6 +16,8 @@ pub const Session = struct {
     output: ?model_zig.RestrictedOutput = null,
     max_context: usize = 32768,
     tokens_generated: u64 = 0,
+    /// The last reply stopped because it reached max_tokens (or the context), not on its own.
+    truncated: bool = false,
     /// Optional verifier. Tracing and calibration use ordinary decoding.
     speculative: ?spec.Options = null,
     spec_stats: spec.Stats = .{},
@@ -126,10 +128,14 @@ pub const Session = struct {
         const budget = @min(max_tokens, self.max_context - prompt.len);
         if (self.speculative) |options| {
             if (self.st.trace == null and self.st.calib == null and budget > 1) {
-                return self.generateSpeculative(alloc, logits, budget, stop_id, params, options, ctx, on_token);
+                const n = try self.generateSpeculative(alloc, logits, budget, stop_id, params, options, ctx, on_token);
+                self.truncated = n >= budget;
+                return n;
             }
         }
         var produced: usize = 0;
+        self.truncated = false;
+        defer self.truncated = produced >= budget;
         while (produced < budget) {
             const index = try sampler.sample(alloc, logits, params, self.prng.random());
             const next = if (self.output) |o| o.ids[index] else index;

@@ -10,6 +10,10 @@ const qwen4 = @import("../qwen4/model.zig");
 pub const model_id = "qwen4-35b-a3b";
 const ui_html = @embedFile("ui.html");
 
+/// The reply being formatted hit its token limit (set from the session after generation; one
+/// generation at a time under model_lock).
+var reply_truncated: bool = false;
+
 pub const ServerConfig = struct {
     host: [4]u8 = .{ 127, 0, 0, 1 },
     port: u16 = 8080,
@@ -153,7 +157,7 @@ pub fn formatOpenAiResponse(alloc: std.mem.Allocator, raw_model_output: []const 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
 
-    const finish = if (ctx.tools.items.len > 0) "tool_calls" else "stop";
+    const finish = if (ctx.tools.items.len > 0) "tool_calls" else if (reply_truncated) "length" else "stop";
     try out.appendSlice(alloc, "{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"");
     try appendJsonEscaped(alloc, &out, ctx.text.items);
     try out.appendSlice(alloc, "\"");
@@ -222,7 +226,7 @@ pub fn formatAnthropicResponse(alloc: std.mem.Allocator, raw_model_output: []con
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
 
-    const stop_reason = if (ctx.tools.items.len > 0) "tool_use" else "end_turn";
+    const stop_reason = if (ctx.tools.items.len > 0) "tool_use" else if (reply_truncated) "max_tokens" else "end_turn";
     try out.appendSlice(alloc, "{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[");
 
     var first = true;
@@ -322,7 +326,7 @@ pub fn formatOpenAiSse(alloc: std.mem.Allocator, raw_model_output: []const u8) !
     try dec.feed(raw_model_output, &ctx, Ctx.cb);
     try dec.flush(&ctx, Ctx.cb);
 
-    const finish = if (ctx.tool_idx > 0) "tool_calls" else "stop";
+    const finish = if (ctx.tool_idx > 0) "tool_calls" else if (reply_truncated) "length" else "stop";
     try ctx.out.appendSlice(alloc, "data: {\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"");
     try ctx.out.appendSlice(alloc, finish);
     try ctx.out.appendSlice(alloc, "\"}]}\n\ndata: [DONE]\n\n");
@@ -396,7 +400,7 @@ pub fn formatAnthropicSse(alloc: std.mem.Allocator, raw_model_output: []const u8
     try dec.feed(raw_model_output, &ctx, Ctx.cb);
     try dec.flush(&ctx, Ctx.cb);
 
-    const stop_reason = if (ctx.saw_tool) "tool_use" else "end_turn";
+    const stop_reason = if (ctx.saw_tool) "tool_use" else if (reply_truncated) "max_tokens" else "end_turn";
     try ctx.out.appendSlice(alloc, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"");
     try ctx.out.appendSlice(alloc, stop_reason);
     try ctx.out.appendSlice(alloc, "\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
@@ -535,6 +539,8 @@ const ChatFailure = struct {
     fn fromError(api: chat.Api, err: anyerror) ChatFailure {
         return switch (err) {
             error.InvalidRequest => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "could not read messages (text content only)"),
+            error.UnsupportedContent => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "only text content is supported (no images, audio or files)"),
+            error.UnsupportedRole => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported message role"),
             error.EmptyPrompt => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "prompt contains no tokens"),
             error.ContextTooLong => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "prompt exceeds the context limit (raise it with --ctx)"),
             else => init(api, "500 Internal Server Error", "server_error", "api_error", "chat generation failed"),
@@ -632,7 +638,8 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             const stop_id = tok.special_to_id.get("<|im_end|>");
             const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample);
             defer alloc.free(gen_ids);
-            usage = .{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = gen_ids.len };
+            usage = .{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = gen_ids.len, .truncated = lm.truncated };
+            reply_truncated = lm.truncated;
             const text = try tok.decode(alloc, gen_ids);
             defer alloc.free(text);
             // the prompt already opened the think block, so the reply starts inside it
@@ -703,6 +710,7 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
     if (prompt.thinking) live.dec.mode = .thinking;
     try live.em.begin();
     const produced = try lm.generateStream(alloc, prompt.ids, gp.max_tokens, tok.special_to_id.get("<|im_end|>"), gp.sample, &live, Live.onToken);
+    live.em.truncated = lm.truncated;
     try live.dec.flush(&live.em, Em.onEvent);
     const final = try live.em.finish(.{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = produced });
     alloc.free(final);
@@ -767,9 +775,10 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
     if (prompt.thinking) ctx.dec.mode = .thinking;
     defer ctx.dec.deinit();
     _ = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveCtx.onToken);
+    reply_truncated = lm.truncated;
     try ctx.dec.flush(&ctx, LiveCtx.onEvent);
 
-    const finish = if (ctx.tool_idx > 0) "tool_calls" else "stop";
+    const finish = if (ctx.tool_idx > 0) "tool_calls" else if (reply_truncated) "length" else "stop";
     var end_buf: [192]u8 = undefined;
     const end_msg = std.fmt.bufPrint(&end_buf, "data: {{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\ndata: [DONE]\n\n", .{finish}) catch return;
     try writeAll(fd, end_msg);
@@ -865,10 +874,11 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
     if (prompt.thinking) ctx.dec.mode = .thinking;
     defer ctx.dec.deinit();
     const produced = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveAnt.onToken);
+    reply_truncated = lm.truncated;
     try ctx.dec.flush(&ctx, LiveAnt.onEvent);
     try ctx.close();
 
-    const stop_reason = if (ctx.saw_tool) "tool_use" else "end_turn";
+    const stop_reason = if (ctx.saw_tool) "tool_use" else if (reply_truncated) "max_tokens" else "end_turn";
     var end_buf: [256]u8 = undefined;
     const end_msg = std.fmt.bufPrint(&end_buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{ stop_reason, produced }) catch return;
     try writeAll(fd, end_msg);
@@ -1096,6 +1106,13 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     defer alloc.free(r1.body);
     try std.testing.expectEqualStrings("200 OK", r1.status);
     try std.testing.expect(std.mem.indexOf(u8, r1.body, "\"object\":\"chat.completion\"") != null);
+    // a reply cut off by max_tokens says so
+    if (session.truncated) try std.testing.expect(std.mem.indexOf(u8, r1.body, "\"finish_reason\":\"length\"") != null);
+    const img = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"x\"}}]}]}";
+    const ri = try handleRequest(alloc, cfg, img);
+    defer alloc.free(ri.body);
+    try std.testing.expectEqualStrings("400 Bad Request", ri.status);
+    try std.testing.expect(std.mem.indexOf(u8, ri.body, "only text content") != null);
 
     const req_ant = "POST /v1/messages HTTP/1.1\r\nHost: localhost:8080\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}";
     const r2 = try handleRequest(alloc, cfg, req_ant);
@@ -1108,7 +1125,10 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     defer alloc.free(r4.body);
     try std.testing.expectEqualStrings("200 OK", r4.status);
     try std.testing.expect(std.mem.indexOf(u8, r4.body, "\"object\":\"response\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r4.body, "\"status\":\"completed\"") != null);
+    if (session.truncated) {
+        try std.testing.expect(std.mem.indexOf(u8, r4.body, "\"status\":\"incomplete\",") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r4.body, "\"reason\":\"max_output_tokens\"") != null);
+    } else try std.testing.expect(std.mem.indexOf(u8, r4.body, "\"status\":\"completed\"") != null);
     const resp_stream = "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n\r\n{\"stream\":true,\"input\":\"abc\"}";
     try expectSocketResponse(alloc, cfg, resp_stream, "200 OK", "event: response.created");
     try expectSocketResponse(alloc, cfg, resp_stream, "200 OK", "event: response.completed");

@@ -6,7 +6,7 @@ const tool_call = @import("tool_call.zig");
 const resp_req = @import("../tok/chat_resp.zig");
 const Value = std.json.Value;
 
-pub const Usage = struct { input: usize = 0, cached: usize = 0, output: usize = 0 };
+pub const Usage = struct { input: usize = 0, cached: usize = 0, output: usize = 0, truncated: bool = false };
 
 /// Turns decoder events into output items; with a sink, also writes each event as SSE.
 pub fn Emitter(comptime Sink: type) type {
@@ -24,6 +24,7 @@ pub fn Emitter(comptime Sink: type) type {
         open: enum { none, reasoning, message } = .none,
         text: std.ArrayList(u8) = .empty,
         calls: usize = 0,
+        truncated: bool = false, // hit max_output_tokens: status "incomplete"
 
         pub fn deinit(self: *Self) void {
             self.items.deinit(self.alloc);
@@ -183,7 +184,10 @@ pub fn Emitter(comptime Sink: type) type {
         }
 
         fn object(self: *Self, out: *std.ArrayList(u8), status: []const u8, usage: ?Usage) !void {
-            try out.print(self.alloc, "{{\"id\":\"resp_{x}\",\"object\":\"response\",\"created_at\":{d},\"status\":\"{s}\",\"model\":\"{s}\",\"output\":[{s}]", .{ self.id, self.id >> 32, status, self.model, if (usage == null) "" else self.items.items });
+            const trunc = if (usage) |u| u.truncated or self.truncated else false;
+            const st = if (trunc) "incomplete" else status;
+            try out.print(self.alloc, "{{\"id\":\"resp_{x}\",\"object\":\"response\",\"created_at\":{d},\"status\":\"{s}\",\"model\":\"{s}\",\"output\":[{s}]", .{ self.id, self.id >> 32, st, self.model, if (usage == null) "" else self.items.items });
+            if (trunc) try out.appendSlice(self.alloc, ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}");
             if (usage) |u| try out.print(self.alloc, ",\"usage\":{{\"input_tokens\":{d},\"input_tokens_details\":{{\"cached_tokens\":{d}}},\"output_tokens\":{d},\"output_tokens_details\":{{\"reasoning_tokens\":0}},\"total_tokens\":{d}}}", .{ u.input, u.cached, u.output, u.input + u.output });
             try out.append(self.alloc, '}');
         }
