@@ -465,3 +465,68 @@ fn attendHead(comptime R: type, kv: R, c: *const Config, sel: []const u32, n_tok
         }
     }
 }
+
+test "attend: paged rows give the contiguous layout's output, pooled or not" {
+    const gpa = std.testing.allocator;
+    const nh = 4;
+    const nkv = 2;
+    const hd = 32;
+    const n_tok = 299; // past 256: heads go to the pool; a 3-token open tail
+    var c: Config = undefined;
+    c.num_heads = nh;
+    c.num_kv_heads = nkv;
+    c.head_dim = hd;
+    c.idx_group = 4;
+    const pool = try Pool.create(gpa, std.testing.io, 3);
+    defer pool.destroy();
+    var prng = std.Random.DefaultPrng.init(5);
+    const r = prng.random();
+    var q: [nh * hd]f32 = undefined;
+    for (&q) |*v| v.* = r.floatNorm(f32);
+    var sel: [20]u32 = undefined;
+    for (&sel, 0..) |*s, i| s.* = @intCast(i * 3 + r.uintLessThan(u32, 3));
+    const n_vis = sel.len * 4 + 3;
+    var w: [nh * n_vis]f32 = undefined;
+    var want: [nh * hd]f32 = undefined;
+    var got: [nh * hd]f32 = undefined;
+
+    inline for (.{ u16, f32, u8 }) |T| {
+        const rb = if (T == u8) nkv * nvfp4.rowBytes(hd) else nkv * hd * @sizeOf(T);
+        const kc = try gpa.alloc(u8, n_tok * rb);
+        defer gpa.free(kc);
+        const vc = try gpa.alloc(u8, n_tok * rb);
+        defer gpa.free(vc);
+        for ([_][]u8{ kc, vc }) |buf| switch (T) {
+            u8 => for (0..n_tok * nkv) |i| {
+                var x: [hd]f32 = undefined;
+                for (&x) |*v| v.* = r.floatNorm(f32);
+                nvfp4.encodeRow(&x, buf[i * (rb / nkv) ..][0 .. rb / nkv]);
+            },
+            u16 => for (std.mem.bytesAsSlice(u16, buf)) |*v| {
+                v.* = f32ToBf16(r.floatNorm(f32));
+            },
+            else => for (std.mem.bytesAsSlice(f32, buf)) |*v| {
+                v.* = r.floatNorm(f32);
+            },
+        };
+        var kp: Rows = .{ .row_bytes = rb, .shift = 3 };
+        defer kp.deinit(gpa);
+        var vp: Rows = .{ .row_bytes = rb, .shift = 3 };
+        defer vp.deinit(gpa);
+        for (0..n_tok) |t| {
+            @memcpy(try kp.put(gpa, t), kc[t * rb ..][0..rb]);
+            @memcpy(try vp.put(gpa, t), vc[t * rb ..][0..rb]);
+        }
+        for ([_]?*Pool{ null, pool }) |pl| {
+            if (T == u8) {
+                attend(Nv4, .{ .K = kc, .V = vc, .stride = rb, .rb = rb / nkv }, &c, pl, &sel, n_tok, 296, &q, &w, n_vis, &want);
+            } else {
+                const K: []const T = @alignCast(std.mem.bytesAsSlice(T, kc));
+                const V: []const T = @alignCast(std.mem.bytesAsSlice(T, vc));
+                attend(Plain(T), .{ .K = K, .V = V, .kv_dim = nkv * hd, .hd = hd }, &c, pl, &sel, n_tok, 296, &q, &w, n_vis, &want);
+            }
+            attend(Paged(T), .of(&kp, &vp, nkv, hd), &c, pl, &sel, n_tok, 296, &q, &w, n_vis, &got);
+            try std.testing.expectEqualSlices(f32, &want, &got);
+        }
+    }
+}
