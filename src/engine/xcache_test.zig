@@ -240,3 +240,72 @@ test "two fills into a layer's only slot in one token leave one expert mapped" {
 test {
     _ = @import("xpack.zig");
 }
+
+test "cached experts in other formats (BP2 gate_up, BP3 down) match the CPU kernels" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x7c5);
+    const rnd = prng.random();
+    const Mat = @import("mat.zig").Mat;
+    const X = bpx.XMat;
+    const wg = try a.alloc(f32, 2 * I * H);
+    for (wg) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+    const wd = try a.alloc(f32, H * I);
+    for (wd) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+    const gd = try a.alignedAlloc(u8, .@"64", 2 * I / 8 * (H / 128) * bpx.Kind.bp2.tileBytes());
+    const gs = try a.alloc(u16, 2 * I * (H / 128));
+    _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 2, null, gd, gs);
+    const dd = try a.alignedAlloc(u8, .@"64", H / 8 * (I / 128) * bpx.Kind.bp3.tileBytes() + 64);
+    const ds = try a.alloc(u16, H * (I / 128));
+    _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 3, null, dd, ds);
+    const gu = [_]X{.init(.bp2, 2 * I, H, gd.ptr, gs.ptr)};
+    const dn = [_]X{.init(.bp3, H, I, dd.ptr, ds.ptr)};
+    const bp: bpx.Layer = .{ .gu = &gu, .dn = &dn };
+    try testing.expect(bpx.cacheable(bp));
+    const x = (try xcache.XCache.init(gpa, gpu, 1, 1, H, I, 8 << 20, 2)).?;
+    defer x.deinit();
+    try x.missed(0, 0, bp);
+    try x.missed(0, 0, bp);
+    try x.flushFills();
+    x.zp = .{ bpx.Kind.bp2.zp(), bpx.Kind.bp3.zp() };
+    var xv: [H]f32 = undefined;
+    for (&xv) |*v| v.* = rnd.floatNorm(f32);
+    const dx = try gpu.allocF32(H);
+    defer gpu.freeDev(dx);
+    try gpu.put(dx, &xv);
+    try gpu.quantX(dx, H);
+    const xs = gpu.xslot(dx, H).?;
+    try x.run(&.{x.lookup(0, 0).?}, &.{1}, xs.xq, xs.xs);
+    var y: [H]f32 = undefined;
+    try gpu.get(&y, x.yg);
+    // the CPU: the same formats through xmat
+    var aq: [H]i8 align(64) = undefined;
+    var sum: [H / bpx.ag]i32 = undefined;
+    var sc: [H / bpx.ag]f32 = undefined;
+    bpx.quantAct(&xv, &aq, &sum, &sc);
+    var g: [2 * I]f32 = undefined;
+    bpx.xmat.gemv(&gu[0], &aq, &sum, &sc, &g);
+    var act: [I]f32 = undefined;
+    for (&act, g[0..I], g[I..]) |*o, gv, u| o.* = silu(gv) * u;
+    var aq2: [I]i8 align(64) = undefined;
+    var sum2: [I / bpx.ag]i32 = undefined;
+    var s2: [I / bpx.ag]f32 = undefined;
+    bpx.quantAct(&act, &aq2, &sum2, &s2);
+    var cpu: [H]f32 = undefined;
+    bpx.xmat.gemv(&dn[0], &aq2, &sum2, &s2, &cpu);
+    var ref: [H]f64 = undefined;
+    for (&ref, cpu) |*r, v| r.* = v;
+    const e = relErr(&y, &ref);
+    // with the default zero points (3.5, 7.5) the slot would be far off
+    x.zp = .{ 3.5, 7.5 };
+    try x.run(&.{x.lookup(0, 0).?}, &.{1}, xs.xq, xs.xs);
+    try gpu.get(&y, x.yg);
+    const e0 = relErr(&y, &ref);
+    std.debug.print("cached bp2/bp3 expert vs CPU: {e:.3} (wrong zero points {e:.3})\n", .{ e, e0 });
+    try testing.expect(e < 0.06 and e0 > 0.3);
+}
