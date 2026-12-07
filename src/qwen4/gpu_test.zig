@@ -1005,3 +1005,70 @@ test "decode GDN with conv, head and int8 copy in one launch matches the separat
     const q1: []const i8 = @ptrCast(out[1][3]);
     for (q0, q1) |x, y| try testing.expect(@abs(@as(i32, x) - y) <= 1);
 }
+
+/// Just what Dev.addInto and normStreams need at the real model's shape (H 2048, 4 streams).
+const AddRig = struct {
+    d: model_zig.devstep.Dev,
+    host: [6][]f32, // streams, y, shy, scale, inject weights (raw), norm
+    norm: hal.DevPtr,
+    const c = .{ .hidden_size = 2048, .hc_count = 4, .rms_norm_eps = 1e-6 };
+    const H = c.hidden_size;
+    const hc = c.hc_count;
+
+    fn init(gpu: *Gpu, a: std.mem.Allocator, r: std.Random) !AddRig {
+        var g: AddRig = undefined;
+        g.host = .{ try gdnFill(a, r, H * hc, 1), try gdnFill(a, r, H, 1), try gdnFill(a, r, H, 1), try gdnFill(a, r, 1, 1), try gdnFill(a, r, hc, 1), try gdnFill(a, r, H * hc, 1) };
+        var p: [6]hal.DevPtr = undefined;
+        for (&p, g.host) |*x, v| {
+            x.* = try gpu.allocF32(v.len);
+            try gpu.put(x.*, v);
+        }
+        g.d = undefined;
+        g.d.gpu = gpu;
+        g.d.k = try model_zig.devstep.Dev.kernels(gpu);
+        g.d.streams, g.d.y, g.d.shy, g.d.scale, g.d.inj, g.norm = p;
+        g.d.normed = try gpu.allocF32(H * hc);
+        return g;
+    }
+
+    /// From the starting streams, `n` times: addInto then the next pre's norm; launches made.
+    fn run(g: *AddRig, moe_end: bool, n: usize) !u64 {
+        const gpu = g.d.gpu;
+        try gpu.put(g.d.streams, g.host[0]);
+        const l0 = gpu.launches;
+        for (0..n) |_| {
+            if (!try g.d.addInto(c, moe_end, g.norm)) try g.d.normStreams(c, g.norm);
+        }
+        return gpu.launches - l0;
+    }
+};
+
+test "a streams update and the next norm in one launch match the separate launches" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xadd5);
+    var g = try AddRig.init(gpu, a, prng.random());
+    const devstep = model_zig.devstep;
+    defer devstep.no_fuse = false;
+    const n = AddRig.H * AddRig.hc;
+    for ([_]bool{ false, true }) |moe_end| {
+        var out: [2][4][]f32 = undefined; // streams, normed, xq (as bytes), xs
+        for (0..2) |w| {
+            devstep.no_fuse = w == 0;
+            try testing.expectEqual(@as(u64, if (w == 0) 4 else 2), try g.run(moe_end, 2));
+            const sl = gpu.xslot(g.d.normed, n).?;
+            for (&out[w], [_]usize{ n, n, n / 4, n / 64 }, [_]hal.DevPtr{ g.d.streams, g.d.normed, sl.xq, sl.xs }) |*o, len, p| {
+                o.* = try a.alloc(f32, len);
+                try gpu.get(o.*, p);
+            }
+        }
+        for (0..4) |i| if (i != 2) try expectClose(out[0][i], out[1][i]);
+        const q0: []const i8 = @ptrCast(out[0][2]);
+        const q1: []const i8 = @ptrCast(out[1][2]);
+        for (q0, q1) |x, y| try testing.expect(@abs(@as(i32, x) - y) <= 1);
+    }
+}

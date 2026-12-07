@@ -186,18 +186,18 @@ pub const Dev = struct {
         return d;
     }
 
-    pub const Kernels = struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, inject_raw: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, head1n: hal.Func, conv_head: hal.Func, rms_q: hal.Func, rank_q: hal.Func, mix_q: hal.Func, silu_q: hal.Func, silu_mul: hal.Func, add_sig: hal.Func, moe_out: hal.Func };
+    pub const Kernels = struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, inject_raw: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, head1n: hal.Func, conv_head: hal.Func, rms_q: hal.Func, add_rms_q: hal.Func, rank_q: hal.Func, mix_q: hal.Func, silu_q: hal.Func, silu_mul: hal.Func, add_sig: hal.Func, moe_out: hal.Func };
 
     pub fn kernels(gpu: *Gpu) !Kernels {
         var k: Kernels = undefined;
         inline for (.{
-            .{ "rms", "k_group_rms" },          .{ "rank", "k_rank_act" },         .{ "mix", "k_mix" },
-            .{ "inj_act", "k_inject_act" },     .{ "inject_raw", "k_inject_raw" }, .{ "inject", "k_inject" },
-            .{ "conv", "k_gdn_conv" },          .{ "l2", "k_l2norm" },             .{ "head", "k_gdn_head" },
-            .{ "head1", "k_gdn_head1" },        .{ "head1n", "k_gdn_head1n" },     .{ "conv_head", "k_gdn_conv_head1n" },
-            .{ "rms_q", "k_group_rms_q" },      .{ "moe_out", "k_moe_out" },       .{ "rank_q", "k_rank_act_q" },
-            .{ "mix_q", "k_mix_q" },            .{ "silu_q", "k_silu_mul_q" },     .{ "silu_mul", "k_silu_mul" },
-            .{ "add_sig", "k_add_scaled_sig" },
+            .{ "rms", "k_group_rms" },      .{ "rank", "k_rank_act" },          .{ "mix", "k_mix" },
+            .{ "inj_act", "k_inject_act" }, .{ "inject_raw", "k_inject_raw" },  .{ "inject", "k_inject" },
+            .{ "conv", "k_gdn_conv" },      .{ "l2", "k_l2norm" },              .{ "head", "k_gdn_head" },
+            .{ "head1", "k_gdn_head1" },    .{ "head1n", "k_gdn_head1n" },      .{ "conv_head", "k_gdn_conv_head1n" },
+            .{ "rms_q", "k_group_rms_q" },  .{ "add_rms_q", "k_add_rms_q" },    .{ "moe_out", "k_moe_out" },
+            .{ "rank_q", "k_rank_act_q" },  .{ "mix_q", "k_mix_q" },            .{ "silu_q", "k_silu_mul_q" },
+            .{ "silu_mul", "k_silu_mul" },  .{ "add_sig", "k_add_scaled_sig" },
         }) |e| @field(k, e[0]) = try gpu.func(e[1]);
         return k;
     }
@@ -381,26 +381,12 @@ pub const Dev = struct {
     }
 
     /// hyper.pre on the GPU: x (in xl) gets the mixed input; inj the inject weights if wanted.
-    fn pre(d: *Dev, c: anytype, h: *const Hyper, norm: Ptr, with_inject: bool) !void {
+    /// normed_done: addInto already left the streams' norm in d.normed.
+    fn pre(d: *Dev, c: anytype, h: *const Hyper, norm: Ptr, with_inject: bool, normed_done: bool) !void {
         const H: u32 = @intCast(c.hidden_size);
         const hc: u32 = @intCast(c.hc_count);
-        var streams = d.streams;
-        var nrm = norm;
+        if (!normed_done) try d.normStreams(c, norm);
         var normed = d.normed;
-        var group = H;
-        var eps: f32 = c.rms_norm_eps;
-        var wmod = hc;
-        // norm and int8 copy in one launch (each group must split into 64s)
-        if (if (H % 64 == 0) try d.gpu.slotFor(d.normed, H * hc) else null) |sl| {
-            var xq = sl.xq;
-            var xs = sl.xs;
-            var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &group, &eps, &wmod };
-            try d.gpu.launch(d.k.rms_q, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
-        } else {
-            var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &group, &eps, &wmod };
-            try d.gpu.launch(d.k.rms, .{ hc, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
-            try d.gpu.quantX(d.normed, H * hc);
-        }
         if (with_inject) {
             try d.gpu.mvDevMany(&.{ h.down, h.inject.? }, d.normed, d.rank);
         } else try d.gpu.mvDev(h.down, d.normed, d.rank);
@@ -431,7 +417,61 @@ pub const Dev = struct {
             var p3 = [_]?*anyopaque{ &normed, &gate, &x, &hh, &hcc, &one };
             try d.gpu.launch(d.k.mix, grid(H), .{ 256, 1, 1 }, 0, &p3);
         }
-        // the inject weights' activation happens in inject (k_inject_raw)
+        // the inject weights' activation happens in addInto (k_inject_raw)
+    }
+
+    /// pre's first step: d.normed = the streams' group RMS norm (norm), and its int8 copy.
+    pub fn normStreams(d: *Dev, c: anytype, norm: Ptr) !void {
+        const H: u32 = @intCast(c.hidden_size);
+        const hc: u32 = @intCast(c.hc_count);
+        var streams = d.streams;
+        var nrm = norm;
+        var normed = d.normed;
+        var group = H;
+        var eps: f32 = c.rms_norm_eps;
+        var wmod = hc;
+        // norm and int8 copy in one launch (each group must split into 64s)
+        if (if (H % 64 == 0) try d.gpu.slotFor(d.normed, H * hc) else null) |sl| {
+            var xq = sl.xq;
+            var xs = sl.xs;
+            var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &group, &eps, &wmod };
+            try d.gpu.launch(d.k.rms_q, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
+        } else {
+            var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &group, &eps, &wmod };
+            try d.gpu.launch(d.k.rms, .{ hc, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+            try d.gpu.quantX(d.normed, H * hc);
+        }
+    }
+
+    /// streams += the mixer's output (d.y), or with moe_end the MoE block's (d.y plus the
+    /// gated shared expert), weighted by the inject weights. Given the next pre's norm, the
+    /// same launch leaves its normStreams in d.normed and this returns true (pre skips it).
+    pub fn addInto(d: *Dev, c: anytype, moe_end: bool, next_norm: ?Ptr) !bool {
+        var streams = d.streams;
+        var y = d.y;
+        var shy = if (moe_end) d.shy else 0;
+        var sc = if (moe_end) d.scale else 0;
+        var inj = d.inj;
+        var H: u32 = @intCast(c.hidden_size);
+        var hc: u32 = @intCast(c.hc_count);
+        if (next_norm) |nn| if (!no_fuse and H % 64 == 0) if (try d.gpu.slotFor(d.normed, H * hc)) |sl| {
+            var nrm = nn;
+            var normed = d.normed;
+            var xq = sl.xq;
+            var xs = sl.xs;
+            var eps: f32 = c.rms_norm_eps;
+            var p = [_]?*anyopaque{ &streams, &y, &shy, &sc, &inj, &nrm, &normed, &xq, &xs, &H, &eps, &hc };
+            try d.gpu.launch(d.k.add_rms_q, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &p);
+            return true;
+        };
+        if (moe_end) {
+            var p = [_]?*anyopaque{ &streams, &y, &shy, &sc, &inj, &H, &hc };
+            try d.gpu.launch(d.k.moe_out, grid(H * hc), .{ 256, 1, 1 }, 0, &p);
+        } else {
+            var p = [_]?*anyopaque{ &streams, &y, &inj, &H, &hc };
+            try d.gpu.launch(d.k.inject_raw, grid(H * hc), .{ 256, 1, 1 }, 0, &p);
+        }
+        return false;
     }
 
     /// The shared expert of x (d.xl): d.shy and its gate's input d.scale.
@@ -452,16 +492,6 @@ pub const Dev = struct {
             try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &p1);
         }
         try gpu.mvDev(m.sh_down, d.sg, d.shy);
-    }
-
-    fn inject(d: *Dev, c: anytype) !void {
-        var streams = d.streams;
-        var y = d.y;
-        var inj = d.inj;
-        var H: u32 = @intCast(c.hidden_size);
-        var hc: u32 = @intCast(c.hc_count);
-        var p = [_]?*anyopaque{ &streams, &y, &inj, &H, &hc };
-        try d.gpu.launch(d.k.inject_raw, grid(H * hc), .{ 256, 1, 1 }, 0, &p);
     }
 
     fn gdnLayer(d: *Dev, c: anytype, g: anytype, gd: GdnDev) !void {
@@ -554,15 +584,17 @@ pub const Dev = struct {
         for (model.layers, st.layers) |*layer, *ls| { // n-gram rows: start reading before layer 0
             if (layer.ple) |*p| ple.prefetch(c, p, &ls.ple.?, token);
         }
+        var normed = false; // the last addInto did the next pre's norm
         for (model.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
+                std.debug.assert(!normed); // (the streams change on the CPU first)
                 try gpu.get(st.streams, d.streams);
                 const t0 = Gpu.now();
                 ple.step(c, st, p, &ls.ple.?, token);
                 st.step_prof.ple += Gpu.now() - t0;
                 try gpu.put(d.streams, st.streams);
             }
-            try d.pre(c, &layer.attn_hc, d.attn_norm[li], true);
+            try d.pre(c, &layer.attn_hc, d.attn_norm[li], true, normed);
             switch (layer.kind) {
                 .linear_attention => try d.gdnLayer(c, &layer.gdn.?, d.gdn[li].?),
                 .indexed_attention => {
@@ -583,8 +615,8 @@ pub const Dev = struct {
                     try gpu.mvDev(a.o, d.aout, d.y);
                 },
             }
-            try d.inject(c);
-            try d.pre(c, &layer.mlp_hc, d.mlp_norm[li], true);
+            normed = try d.addInto(c, false, d.mlp_norm[li]);
+            try d.pre(c, &layer.mlp_hc, d.mlp_norm[li], true, normed);
             // router and shared-expert inputs on the GPU; the routed experts on the CPU
             const m = &layer.moe;
             try gpu.mvDev(m.router, d.xl, off(d.xl, H));
@@ -633,18 +665,12 @@ pub const Dev = struct {
                 try gpu.put(d.y, d.host_y);
             }
             if (serial_shared) try d.shared(c, m);
-            var y = d.y;
-            var shy = d.shy;
-            var sc = d.scale;
-            var Hu: u32 = @intCast(H);
-            // the gated shared expert and the inject into the streams in one launch
-            var streams = d.streams;
-            var inj = d.inj;
-            var hc: u32 = @intCast(c.hc_count);
-            var p2 = [_]?*anyopaque{ &streams, &y, &shy, &sc, &inj, &Hu, &hc };
-            try gpu.launch(d.k.moe_out, grid(H * c.hc_count), .{ 256, 1, 1 }, 0, &p2);
+            // the gated shared expert, the inject and the next norm (not past a PLE layer)
+            const last = li + 1 == model.layers.len;
+            const next: ?Ptr = if (last) d.mixer_norm else if (model.layers[li + 1].ple == null) d.attn_norm[li + 1] else null;
+            normed = try d.addInto(c, true, next);
         }
-        try d.pre(c, &model.mixer, d.mixer_norm, false);
+        try d.pre(c, &model.mixer, d.mixer_norm, false, normed);
         st.pos += 1;
         if (!want_logits) {
             try gpu.get(d.host_xl[0..1], d.xl); // keep the step synchronous

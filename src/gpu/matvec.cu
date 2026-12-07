@@ -930,16 +930,9 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_head1(float *S_all, cons
     }
 }
 
-// k_group_rms then k_quant_x in one launch: 1024 threads a group; each warp normalizes 64
+// out[o + i] = g[i] * inv * ww[i] over one group and its int8 copy: each warp normalizes 64
 // values at a time and writes them, their int8 copy and its scale.
-extern "C" __global__ void __launch_bounds__(1024) k_group_rms_q(const float *x, const float *w, float *out, signed char *xq, float *xs,
-                                                                 unsigned group, float eps, unsigned wmod) {
-    size_t o = (size_t)blockIdx.x * group;
-    const float *g = x + o;
-    const float *ww = w + (size_t)(blockIdx.x % wmod) * group;
-    float ss = 0.f;
-    for (unsigned i = threadIdx.x; i < group; i += blockDim.x) ss += g[i] * g[i];
-    float inv = rsqrtf(blockSum(ss) / group + eps);
+__device__ __forceinline__ void normQ(const float *g, const float *ww, float *out, signed char *xq, float *xs, size_t o, unsigned group, float inv) {
     unsigned lane = threadIdx.x & 31, wp = threadIdx.x >> 5, nw = blockDim.x >> 5;
     for (unsigned c = wp; c * 64 < group; c += nw) {
         unsigned i0 = c * 64 + lane, i1 = i0 + 32;
@@ -953,6 +946,33 @@ extern "C" __global__ void __launch_bounds__(1024) k_group_rms_q(const float *x,
         xq[o + i1] = (signed char)__float2int_rn(b * iv);
         if (lane == 0) xs[o / 64 + c] = m / 127.f;
     }
+}
+
+// k_group_rms then k_quant_x in one launch: 1024 threads a group.
+extern "C" __global__ void __launch_bounds__(1024) k_group_rms_q(const float *x, const float *w, float *out, signed char *xq, float *xs,
+                                                                 unsigned group, float eps, unsigned wmod) {
+    size_t o = (size_t)blockIdx.x * group;
+    const float *g = x + o;
+    float ss = 0.f;
+    for (unsigned i = threadIdx.x; i < group; i += blockDim.x) ss += g[i] * g[i];
+    normQ(g, w + (size_t)(blockIdx.x % wmod) * group, out, xq, xs, o, group, rsqrtf(blockSum(ss) / group + eps));
+}
+
+// k_moe_out (shy not null) or k_inject_raw, then k_group_rms_q of the new streams (a group
+// each, w per stream): the end of one block and the next one's norm in one launch.
+extern "C" __global__ void __launch_bounds__(1024) k_add_rms_q(float *streams, const float *y, const float *shy, const float *scale,
+                                                               const float *raw, const float *w, float *out, signed char *xq,
+                                                               float *xs, unsigned group, float eps, unsigned hc) {
+    size_t o = (size_t)blockIdx.x * group;
+    float *g = streams + o;
+    float f = 2.f * sigm(raw[blockIdx.x] / hc), sg = shy ? sigm(scale[0]) : 0.f, ss = 0.f;
+    for (unsigned i = threadIdx.x; i < group; i += blockDim.x) {
+        float v = g[i] + f * (shy ? y[i] + sg * shy[i] : y[i]);
+        g[i] = v;
+        ss += v * v;
+    }
+    float inv = rsqrtf(blockSum(ss) / group + eps); // its barrier: g's new values block-wide
+    normQ(g, w + o, out, xq, xs, o, group, inv);
 }
 
 // Write a, b (values base+lane, base+32+lane of x) and their int8 copy with a scale per 64.
