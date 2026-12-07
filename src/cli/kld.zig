@@ -5,11 +5,11 @@ const gpu_opt = @import("gpu_opt.zig");
 const bpe = @import("../tok/bpe.zig");
 
 const usage =
-    \\usage: zn kld --model DIR --text FILE --save REF [--tokens N] [--batch N] [--threads N] [--gpu auto|off|N]
+    \\usage: zn kld --model DIR --text FILE --save REF [--experts FILE] [--tokens N] [--batch N] [--threads N] [--gpu auto|off|N]
     \\       zn kld --model DIR --experts FILE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
     \\       zn kld --model PACKAGE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
     \\  Default batch: 32. Batch 1 uses per-token decode. Device-resident decode uses batch 1.
-    \\  The first runs the original weights over the text and saves their logits (1 MB a token);
+    \\  The first runs the original weights (or --experts) over the text and saves their logits (1 MB a token);
     \\  the others run with the experts file (or the ZIR package) and report KL, top-token
     \\  agreement and perplexity.
     \\
@@ -257,7 +257,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             gpu_spec = gpu_opt.Spec.parse(v) orelse return bad(out);
         } else return bad(out);
     }
-    const saving = o.text != null and o.save != null and o.experts == null and o.ref == null;
+    const saving = o.text != null and o.save != null and o.ref == null;
     const comparing = o.ref != null and o.text == null and o.save == null;
     if (i != args.len or o.model == null or saving == comparing or tokens < 2 or batch == 0 or batch > 256) return bad(out);
 
@@ -266,7 +266,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     defer ckpt.deinit();
     defer model.deinit();
     const fp = engine.xfile.fingerprint(&model);
-    // a package brings its experts; reference logits need the original weights
+    // a package brings its experts; reference logits need the original trunk weights
     if (comparing and o.experts == null and !load.isPackage(&ckpt)) return bad(out);
     if (saving) load.needRaw(&ckpt, "kld --save", out) catch return fail(out);
     if (saving and !std.mem.eql(u8, @import("gate.zig").pleCodec(&model), "bf16")) {
@@ -276,8 +276,9 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
 
     var ref: []const u8 = &.{};
     var positions: usize = 0;
+    // saving takes experts only when named: never the default experts file
+    if (comparing or o.experts != null) _ = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
     if (comparing) {
-        _ = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
         ref = ckpt.mapFile(io, o.ref.?) catch {
             try out.print("zn kld: cannot open '{s}'\n", .{o.ref.?});
             return fail(out);
@@ -381,6 +382,16 @@ fn printHist(out: *std.Io.Writer, h: []u32, layers: usize, experts: usize) !void
     }
     const L: f64 = @floatFromInt(layers);
     try out.print("  mean: {d:.0}% / {d:.0}%, {d:.1} unused a layer (uniform would be 10% / 25%)\n", .{ 100 * tot10 / L, 100 * tot25 / L, @as(f64, @floatFromInt(unused)) / L });
+}
+
+test "save accepts an experts file" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const args = [_][]const u8{ "--model", "/nonexistent", "--text", "t", "--save", "r", "--experts", "e" };
+    // 4: the arguments pass and the model fails to load (1 would be the usage error)
+    try std.testing.expectEqual(4, try run(std.testing.io, std.testing.allocator, arena.allocator(), &args, &out.writer));
 }
 
 test "top5 and the comparison's top-5 counts" {
