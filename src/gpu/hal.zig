@@ -40,6 +40,11 @@ extern "c" fn qwen4_cuda_buf_free(ptr: DevPtr) void;
 extern "c" fn qwen4_cuda_buf_upload(dst: DevPtr, src: *const anyopaque, bytes: usize, s: Stream) bool;
 extern "c" fn qwen4_cuda_buf_download(dst: *anyopaque, src: DevPtr, bytes: usize, s: Stream) bool;
 extern "c" fn qwen4_cuda_stream_create() Stream;
+extern "c" fn qwen4_cuda_graphs_available() bool;
+extern "c" fn qwen4_cuda_capture_begin(s: Stream) bool;
+extern "c" fn qwen4_cuda_capture_end(s: Stream, exec: *?*anyopaque) bool;
+extern "c" fn qwen4_cuda_graph_launch(exec: *anyopaque, s: Stream) bool;
+extern "c" fn qwen4_cuda_graph_destroy(exec: ?*anyopaque) void;
 extern "c" fn qwen4_cuda_stream_destroy(s: Stream) void;
 extern "c" fn qwen4_cuda_stream_sync(s: Stream) bool;
 extern "c" fn qwen4_cuda_event_create() Event;
@@ -124,6 +129,22 @@ pub const Backend = struct {
     }
     pub fn getFunc(m: Module, name: [*:0]const u8) !Func {
         return qwen4_cuda_get_func(m, name) orelse error.PtxFuncNotFound;
+    }
+    pub fn graphsAvailable() bool {
+        return qwen4_cuda_graphs_available();
+    }
+    pub fn captureBegin(s: Stream) bool {
+        return qwen4_cuda_capture_begin(s);
+    }
+    pub fn captureEnd(s: Stream) ?*anyopaque {
+        var e: ?*anyopaque = null;
+        return if (qwen4_cuda_capture_end(s, &e)) e else null;
+    }
+    pub fn graphLaunch(exec: *anyopaque, s: Stream) bool {
+        return qwen4_cuda_graph_launch(exec, s);
+    }
+    pub fn graphDestroy(exec: ?*anyopaque) void {
+        qwen4_cuda_graph_destroy(exec);
     }
     pub fn launch(f: Func, grid: [3]u32, block: [3]u32, smem: u32, s: Stream, params: []?*anyopaque) !void {
         if (!qwen4_cuda_launch(f, grid[0], grid[1], grid[2], block[0], block[1], block[2], smem, s, params.ptr)) {

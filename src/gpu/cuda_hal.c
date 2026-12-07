@@ -49,6 +49,12 @@ static struct {
     CUresult (*cuModuleUnload)(void *);
     CUresult (*cuModuleGetFunction)(void **, void *, const char *);
     CUresult (*cuLaunchKernel)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, void **, void **);
+    CUresult (*cuStreamBeginCapture)(void *, int);
+    CUresult (*cuStreamEndCapture)(void *, void **);
+    CUresult (*cuGraphInstantiate)(void **, void *, unsigned long long);
+    CUresult (*cuGraphLaunch)(void *, void *);
+    CUresult (*cuGraphExecDestroy)(void *);
+    CUresult (*cuGraphDestroy)(void *);
 } G = {0};
 
 bool qwen4_cuda_init(int device_ordinal) {
@@ -87,6 +93,12 @@ bool qwen4_cuda_init(int device_ordinal) {
         G.cuModuleUnload            = dlsym(G.lib, "cuModuleUnload");
         G.cuModuleGetFunction       = dlsym(G.lib, "cuModuleGetFunction");
         G.cuLaunchKernel            = dlsym(G.lib, "cuLaunchKernel");
+        G.cuStreamBeginCapture      = dlsym(G.lib, "cuStreamBeginCapture_v2");
+        G.cuStreamEndCapture        = dlsym(G.lib, "cuStreamEndCapture");
+        G.cuGraphInstantiate        = dlsym(G.lib, "cuGraphInstantiateWithFlags");
+        G.cuGraphLaunch             = dlsym(G.lib, "cuGraphLaunch");
+        G.cuGraphExecDestroy        = dlsym(G.lib, "cuGraphExecDestroy");
+        G.cuGraphDestroy            = dlsym(G.lib, "cuGraphDestroy");
 
         int count = 0;
         if (!G.cuInit || !G.cuDeviceGetCount || !G.cuDeviceGet || !G.cuCtxCreate ||
@@ -261,4 +273,31 @@ bool qwen4_cuda_launch(Qwen4Func fn,
                        void **kernel_params) {
     if (!G.ready || !G.cuLaunchKernel || !fn) return false;
     return G.cuLaunchKernel(fn, gx, gy, gz, bx, by, bz, smem_bytes, stream, kernel_params, nullptr) == 0;
+}
+
+// CUDA graphs: record a stream's launches once, replay them with one call.
+bool qwen4_cuda_graphs_available(void) {
+    return G.ready && G.cuStreamBeginCapture && G.cuStreamEndCapture && G.cuGraphInstantiate && G.cuGraphLaunch;
+}
+
+bool qwen4_cuda_capture_begin(Qwen4Stream stream) {
+    return qwen4_cuda_graphs_available() && G.cuStreamBeginCapture(stream, 2 /* RELAXED */) == 0;
+}
+
+// Ends the capture and instantiates it; *exec is null on failure.
+bool qwen4_cuda_capture_end(Qwen4Stream stream, void **exec) {
+    *exec = nullptr;
+    void *graph = nullptr;
+    if (G.cuStreamEndCapture(stream, &graph) != 0 || !graph) return false;
+    bool ok = G.cuGraphInstantiate(exec, graph, 0) == 0;
+    G.cuGraphDestroy(graph);
+    return ok;
+}
+
+bool qwen4_cuda_graph_launch(void *exec, Qwen4Stream stream) {
+    return G.cuGraphLaunch(exec, stream) == 0;
+}
+
+void qwen4_cuda_graph_destroy(void *exec) {
+    if (exec && G.cuGraphExecDestroy) G.cuGraphExecDestroy(exec);
 }

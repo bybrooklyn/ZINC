@@ -131,6 +131,8 @@ pub const Dev = struct {
         d.mixer_norm = try A.up(d, model.mixer.norm1p);
         d.host_xl = try gpa.alloc(f32, @max(H + c.num_experts, 2 * q_dim + 2 * kv_dim + idn));
         d.host_y = try gpa.alloc(f32, H);
+        // one graph per run of launches between copies (Q4Z_NO_GRAPHS=1: plain launches)
+        gpu.graphs_on = hal.Backend.graphsAvailable() and std.c.getenv("Q4Z_NO_GRAPHS") == null;
         d.k = .{
             .rms = try gpu.func("k_group_rms"),
             .rank = try gpu.func("k_rank_act"),
@@ -196,6 +198,11 @@ pub const Dev = struct {
         const vd = nv * dv;
         const cd = 2 * key_dim + vd;
         const gd = d.gdn[li].?;
+        // the launch count varies with the chunk: no graphs here
+        try d.gpu.segEnd();
+        const graphs = d.gpu.graphs_on;
+        d.gpu.graphs_on = false;
+        defer d.gpu.graphs_on = graphs;
         if (n > d.cap) {
             d.freeChunk();
             d.c_raw = try d.gpu.allocF32(n * cd);
@@ -357,6 +364,7 @@ pub const Dev = struct {
         const H = c.hidden_size;
         const E = c.num_experts;
         const gpu = d.gpu;
+        gpu.stepBegin();
         model.embed.row(token, st.x[0..H]);
         for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
         try gpu.put(d.streams, st.streams);

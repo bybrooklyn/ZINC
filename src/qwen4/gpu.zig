@@ -30,11 +30,23 @@ pub const Gpu = struct {
     trips: u64 = 0, // upload-launch-download-wait round trips
     failed: bool = false,
     kind: enum { auto, warp, block } = .auto, // tests force one kernel
+    // CUDA graphs for the device step: each run of launches between copies is a segment,
+    // recorded once and replayed with one call while its launches stay the same.
+    graphs_on: bool = false,
+    seg: usize = 0,
+    segs: std.ArrayList(Seg) = .empty,
+    mode: enum { direct, capturing, buffering } = .direct,
+    sig: u64 = 0,
+    pend: std.ArrayList(Pending) = .empty,
+    replays: u64 = 0,
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
     const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, host_row: usize = 0, dev_row: usize = 0 };
     const Hit = struct { dev: hal.DevPtr, q8: bool };
+    const Seg = struct { exec: ?*anyopaque = null, sig: u64 = 0 };
+    const max_params = 20;
+    const Pending = struct { f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, n: usize, vals: [max_params]u64 };
 
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
         if (!B.init(ordinal)) {
@@ -59,6 +71,9 @@ pub const Gpu = struct {
     }
 
     pub fn deinit(self: *Gpu) void {
+        for (self.segs.items) |sg| B.graphDestroy(sg.exec);
+        self.segs.deinit(self.gpa);
+        self.pend.deinit(self.gpa);
         for (self.regions.items) |r| B.free(r.dev);
         self.regions.deinit(self.gpa);
         self.freeScratch();
@@ -262,11 +277,54 @@ pub const Gpu = struct {
 
     /// Host -> VRAM, ordered on the stream.
     pub fn put(self: *Gpu, d: hal.DevPtr, data: []const f32) !void {
+        try self.segEnd();
         try B.upload(d, std.mem.sliceAsBytes(data), self.stream);
+    }
+
+    /// Start of a device step: segments are numbered from here.
+    pub fn stepBegin(self: *Gpu) void {
+        self.seg = 0;
+    }
+
+    /// End the current segment: launch its graph (recorded now, or replayed if its launches
+    /// match), or issue the buffered launches if they changed.
+    pub fn segEnd(self: *Gpu) !void {
+        switch (self.mode) {
+            .direct => return,
+            .capturing => {
+                self.mode = .direct;
+                const exec = B.captureEnd(self.stream) orelse {
+                    self.graphs_on = false; // the captured launches did not run: fail loudly
+                    return error.GpuGraphFailed;
+                };
+                while (self.segs.items.len <= self.seg) try self.segs.append(self.gpa, .{});
+                self.segs.items[self.seg] = .{ .exec = exec, .sig = self.sig };
+                if (!B.graphLaunch(exec, self.stream)) return error.GpuLaunchFailed;
+            },
+            .buffering => {
+                self.mode = .direct;
+                const sg = &self.segs.items[self.seg];
+                if (sg.sig == self.sig) {
+                    if (!B.graphLaunch(sg.exec.?, self.stream)) return error.GpuLaunchFailed;
+                    self.replays += 1;
+                } else {
+                    for (self.pend.items) |*pl| {
+                        var ptrs: [max_params]?*anyopaque = undefined;
+                        for (0..pl.n) |i| ptrs[i] = &pl.vals[i];
+                        try B.launch(pl.f, pl.grid, pl.block, pl.smem, self.stream, ptrs[0..pl.n]);
+                    }
+                    B.graphDestroy(sg.exec);
+                    sg.* = .{}; // record it again next time
+                }
+            },
+        }
+        self.pend.clearRetainingCapacity();
+        self.seg += 1;
     }
 
     /// VRAM -> host; waits for everything queued before it.
     pub fn get(self: *Gpu, data: []f32, d: hal.DevPtr) !void {
+        try self.segEnd();
         const t0 = now();
         defer self.busy_ns += now() - t0;
         try B.download(std.mem.sliceAsBytes(data), d, self.stream);
@@ -275,8 +333,33 @@ pub const Gpu = struct {
     }
 
     pub fn launch(self: *Gpu, f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, params: []?*anyopaque) !void {
-        try B.launch(f, grid, block, smem, self.stream, params);
         self.launches += 1;
+        if (!self.graphs_on) return B.launch(f, grid, block, smem, self.stream, params);
+        if (self.mode == .direct) { // first launch of a segment
+            self.sig = 0xcbf29ce484222325;
+            const have = self.seg < self.segs.items.len and self.segs.items[self.seg].exec != null;
+            if (have) {
+                self.mode = .buffering;
+            } else if (B.captureBegin(self.stream)) {
+                self.mode = .capturing;
+            } else return B.launch(f, grid, block, smem, self.stream, params);
+        }
+        // signature: kernel, shape and the low 4 bytes of every parameter
+        var h = std.hash.Wyhash.init(self.sig);
+        h.update(std.mem.asBytes(&f));
+        h.update(std.mem.sliceAsBytes(&grid));
+        h.update(std.mem.sliceAsBytes(&block));
+        h.update(std.mem.asBytes(&smem));
+        var pl: Pending = .{ .f = f, .grid = grid, .block = block, .smem = smem, .n = params.len, .vals = undefined };
+        std.debug.assert(params.len <= max_params);
+        for (params, 0..) |p, i| {
+            const bytes: [*]const u8 = @ptrCast(p.?);
+            pl.vals[i] = std.mem.readInt(u64, bytes[0..8], .little); // u32/f32 use the low half
+            h.update(bytes[0..4]);
+        }
+        self.sig = h.final();
+        if (self.mode == .capturing) return B.launch(f, grid, block, smem, self.stream, params);
+        try self.pend.append(self.gpa, pl);
     }
 
     /// y = m x with x and y in VRAM; no copy, no wait. `m` must be resident.

@@ -226,6 +226,8 @@ test "decode on the GPU-resident trunk matches the CPU step" {
         for (a, b) |x, y| worst = @max(worst, @abs(x - y) / (1 + @abs(x)));
     }
     try testing.expect(worst < 2e-3);
+    // after the first token, segments replay as recorded graphs
+    if (gpu.graphs_on) try testing.expect(gpu.replays > 0);
     // the GDN state comes back and the CPU carries on from it
     gst.dev = null;
     try dev.pull(&gst);
