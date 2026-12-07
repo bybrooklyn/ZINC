@@ -113,3 +113,7 @@ fn fail(out: *std.Io.Writer) !u8 {
     try out.flush();
     return 4;
 }
+
+test {
+    _ = @import("alloc_test.zig");
+}

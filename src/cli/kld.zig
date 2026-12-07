@@ -8,10 +8,13 @@ const usage =
     \\usage: zn kld --model DIR --text FILE --save REF [--experts FILE] [--tokens N] [--batch N] [--threads N] [--gpu auto|off|N]
     \\       zn kld --model DIR --experts FILE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
     \\       zn kld --model PACKAGE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
+    \\       zn kld --model DIR --experts FILE.q4zb --ref REF --xsens OUT [--xsens-layers A-B] [--batch N] [--threads N]
     \\  Default batch: 32. Batch 1 uses per-token decode. Device-resident decode uses batch 1.
     \\  The first runs the original weights (or --experts) over the text and saves their logits (1 MB a token);
     \\  the others run with the experts file (or the ZIR package) and report KL, top-token
     \\  agreement and perplexity.
+    \\  --xsens: KL with each layer's gate_up or down one format lower (kld_xsens.zig), for zn
+    \\  alloc. The file must be the GPTQ base the error table was measured beside (same rotation).
     \\
 ;
 
@@ -238,7 +241,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
 
 /// `run`, leaving a comparison's figures in `res`.
 fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, res: *Result) !u8 {
-    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null } = .{};
+    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null } = .{};
+    var xlayers: [2]usize = .{ 0, std.math.maxInt(usize) };
     var tokens: usize = 256;
     var batch: usize = 32;
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
@@ -255,6 +259,12 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
         } else if (std.mem.eql(u8, a, "--gpu")) {
             gpu_spec = gpu_opt.Spec.parse(v) orelse return bad(out);
+        } else if (std.mem.eql(u8, a, "--xsens")) {
+            o.xsens = v;
+        } else if (std.mem.eql(u8, a, "--xsens-layers")) {
+            var it = std.mem.splitScalar(u8, v, '-');
+            xlayers[0] = std.fmt.parseInt(usize, it.first(), 10) catch return bad(out);
+            xlayers[1] = 1 + (std.fmt.parseInt(usize, it.next() orelse return bad(out), 10) catch return bad(out));
         } else return bad(out);
     }
     const saving = o.text != null and o.save != null and o.ref == null;
@@ -268,6 +278,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     const fp = engine.xfile.fingerprint(&model);
     // a package brings its experts; reference logits need the original trunk weights
     if (comparing and o.experts == null and !load.isPackage(&ckpt)) return bad(out);
+    if (o.xsens != null and (!comparing or load.isPackage(&ckpt))) return bad(out); // needs the BF16 experts
     if (saving) load.needRaw(&ckpt, "kld --save", out) catch return fail(out);
     if (saving and !std.mem.eql(u8, @import("gate.zig").pleCodec(&model), "bf16")) {
         try out.print("zn kld: the reference needs BF16 PLE rows (unset ZINC_PLE_CODEC)\n", .{});
@@ -303,6 +314,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return fail(out);
     defer if (gpu) |g| g.deinit();
     st.gpu = gpu;
+    if (o.xsens) |p| return @import("kld_xsens.zig").run(io, gpa, arena, &model, &st, ref, fp, batch, p, xlayers, out);
     // measure what decode runs: the GPU-resident trunk when it is available
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
