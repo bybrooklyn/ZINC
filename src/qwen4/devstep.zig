@@ -82,7 +82,6 @@ pub const Dev = struct {
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
         if (gpu.find(model.lm_head) == null) return error.NotResident;
         const d = try gpa.create(Dev);
-        errdefer gpa.destroy(d);
         d.* = undefined;
         d.gpa = gpa;
         d.gpu = gpu;
@@ -93,10 +92,18 @@ pub const Dev = struct {
         d.gdn_on_dev = false;
         d.kn = null;
         d.k128 = null;
+        // everything deinit reads, empty until made (deinit also destroys d)
+        d.attn_norm = &.{};
+        d.mlp_norm = &.{};
+        d.gdn = &.{};
+        d.host_xl = &.{};
+        d.host_y = &.{};
+        d.pinned = .{ .{}, .{} };
         errdefer d.deinit();
         const A = struct {
             fn f(dv: *Dev, n: usize) !Ptr {
                 const p = try dv.gpu.allocF32(n);
+                errdefer dv.gpu.freeDev(p);
                 try dv.owned.append(dv.gpa, p);
                 return p;
             }
@@ -149,7 +156,6 @@ pub const Dev = struct {
         }
         d.mixer_norm = try A.up(d, model.mixer.norm1p);
         // page-locked, so the copies each token are direct, not staged through the driver
-        d.pinned = .{ .{}, .{} };
         d.host_xl = try hostBuf(gpa, &d.pinned[0], @max(H + c.num_experts, 2 * q_dim + 2 * kv_dim + idn));
         d.host_y = try hostBuf(gpa, &d.pinned[1], H);
         // one graph per run of launches between copies (Q4Z_NO_GRAPHS=1: plain launches)

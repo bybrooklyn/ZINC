@@ -544,6 +544,24 @@ test "matrices uploaded as a group run as one and match the CPU; ungrouped ones 
     try testing.expect(!gpu.failed);
 }
 
+test "the device step's init frees exactly what it made when an allocation fails" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try offload.upload(gpu, &model, .{ .reserve = 0 });
+    try testing.checkAllAllocationFailures(gpa, struct {
+        fn f(a: std.mem.Allocator, g: *Gpu, m: *const model_zig.Model) !void {
+            const d = try model_zig.devstep.Dev.init(a, g, m);
+            d.deinit();
+        }
+    }.f, .{ gpu, &model });
+}
+
 test "a grouped upload that runs out of memory leaves no region behind" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
