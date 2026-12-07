@@ -84,7 +84,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var mtp: Mtp = .{};
     defer mtp.deinit(gpa);
     if (mtp_path) |path| {
-        session.speculative = mtp.load(io, gpa, &model, pool, path, spec_n) catch |e| {
+        session.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n) catch |e| {
             try out.print("q4z gen: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), qwen4.diag.last });
             try out.flush();
             return 4;
@@ -187,11 +187,13 @@ pub const Mtp = struct {
     head: ?qwen4.Mtp = null,
     drafter: ?qwen4.spec.MtpDrafter = null,
 
-    pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const qwen4.Model, pool: *qwen4.Pool, path: []const u8, depth: usize) !qwen4.spec.Options {
+    /// With a GPU the head's resident matrices (the shared lm_head) run there.
+    pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const qwen4.Model, pool: *qwen4.Pool, gpu: ?*qwen4.Gpu, path: []const u8, depth: usize) !qwen4.spec.Options {
         self.ckpt = qwen4.Checkpoint.init(gpa);
         try self.ckpt.?.addFile(io, path);
         self.head = try qwen4.Mtp.init(gpa, model, &self.ckpt.?);
         self.head.?.setPool(pool);
+        self.head.?.state.gpu = gpu;
         self.drafter = try qwen4.spec.MtpDrafter.init(gpa, &self.head.?);
         return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else 2 };
     }

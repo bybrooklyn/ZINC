@@ -217,6 +217,7 @@ test "speculative turns replay the device step's graphs rather than record them 
     var mtp: session_zig.TinyMtp = undefined;
     try mtp.init(gpa, &rig.model);
     defer mtp.deinit(gpa);
+    mtp.head.state.gpu = rig.gpu; // its lm_head on the GPU, as gen and serve run it
     const prompt = [_]u32{ 11, 22, 33, 44, 55 };
     var plain = try rig.session(gpa, dev);
     defer plain.deinit();

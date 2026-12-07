@@ -95,11 +95,9 @@ pub const Mtp = struct {
         @memcpy(st.hc_normed, state_hidden);
         // GemmaRMSNorm covers the full HC width before the per-stream projection.
         math.rmsNorm(st.hc_normed, self.hidden_norm, c.rms_norm_eps);
-        for (0..c.hc_count) |i| {
-            const out = streams[i * h ..][0..h];
-            st.matvec(self.fc_hidden, st.hc_normed[i * h ..][0..h], out);
-            math.axpy(1, st.y, out);
-        }
+        // every stream through fc_hidden in one pass over the weights
+        st.matmat(self.fc_hidden, c.hc_count, st.hc_normed[0 .. c.hc_count * h], streams[0 .. c.hc_count * h]);
+        for (0..c.hc_count) |i| math.axpy(1, st.y, streams[i * h ..][0..h]);
     }
 
     /// At zero-based position t, consume the final HC streams for token t and the
