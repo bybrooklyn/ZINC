@@ -2,6 +2,8 @@
 
 A record of what was wrong in the first draft of these documents, found on re-derivation. Kept because a design you cannot audit is a design you cannot trust, and because several of these changed decisions rather than just numbers.
 
+**Status 2026-12-07:** passes one to five correct the plan; the sixth (2026-12-06) records where the built engine differs, the seventh (2026-12-07) what was built since.
+
 ## Material — changed a decision or a headline claim
 
 ### C1. "The 8-level pack is smaller than uniform senary" — false
@@ -230,10 +232,34 @@ Rows stay BF16 in the checkpoint mmap; `MADV_RANDOM` plus a row prefetch at step
 
 OpenAI chat, Anthropic messages and OpenAI Responses (Codex), threaded, keep-alives, resumable prefill, prompt snapshots in memory and on disk (`~/.q4z/cache`). Codex completed a real bug-fix session. Measured dead ends are in `21`.
 
+## Seventh pass — built since, 2026-12-07
+
+Unit-tested and benchmarked; real-model runs were paused, so none of this is timed on the real model (`22`). Where it changes a sixth-pass entry, that entry stays as it was written.
+
+### C39. The gate exists, and the experts fail it
+
+`q4z gate` (docs/04) judges KL, top-1 and top-5 over held-out sets against `04`'s thresholds; exit 3 on a hard fail. The experts' KL 0.108 is over the 0.050 hard fail. C33's "no gate enforces it" is half true now: the gate reports it, nothing refuses to run on it.
+
+### C40. KV: NVFP4 opt-in, pages shared
+
+Against C34: BF16 stays the default, but `Q4Z_KV=nvfp4` stores 592 bytes a token and layer instead of 2048 (tiny model: mean KL ~1e-3 vs BF16). KV rows are in 256-token refcounted pages; snapshots fork the page tables instead of copying (`05`).
+
+### C41. A VRAM expert cache exists, small
+
+Against C35's "no VRAM expert cache": `xcache.zig` holds 3–4 experts a layer in the VRAM the desktop leaves, 14–22% of expert uses, no speedup above the noise (`21`). C10 at the planned size stays unmeasured.
+
+### C42. MTP drafts, opt-in
+
+The base model's head (`q4z pull --mtp`) drafts with `--mtp FILE`; greedy output identical to plain decoding; fed the prompt during prefill. Acceptance and speed unmeasured.
+
+### C43. Images, packages, server limits
+
+Image input end to end (vision tower on the CPU, stb_image, M-RoPE, three APIs), waiting for `q4z vision-check`. ZIR packages (docs/23) built and loaded on synthetic inputs. `serve` checks Host/Origin, caps connections at 64, has read and queue deadlines (408, 503/529) and an optional API key; sampling reseeds per request.
+
 ## Not errors, but unverified
 
 - **All bandwidth figures.** DDR5 measured 44–49 GB/s at 4800 (C32); not re-measured at 6000.
-- **Expert-routing skew.** Assumed, never measured. Every VRAM placement decision depends on it.
+- ~~**Expert-routing skew.** Assumed, never measured.~~ Measured 2026-12-06 (`09` item 3): the busiest 10% of a layer's experts take 53% of its choices.
 - **25 vs 20 TFLOPS for training.** 30% of the 3070 Ti's 87 TFLOPS dense peak is an assumption.
 - **The 32 GB machine already using 17 GB.** Now measured (C21): worse, and the largest unaddressed risk in the whole design.
 - **The 2.0 GB display estimate.** Now measured (C22): 3.31 GiB.

@@ -2,7 +2,9 @@
 
 Target: **30–50 tokens/second at 1M context.** With the VRAM expert cache working (`12`), the design point is higher — but the cache's hit rate is an assumption until the replay harness measures it, so this document gives the whole curve, not one number.
 
-**Measured 2026-12-06** (short context, bitplane experts): decode best **30.9 tok/s**; on the loaded desktop 10–29 with the experts copied into anonymous RAM, 4–8 file-mapped (expert pages dropped and faulted back); GPU kernels ~13 ms a token (`Q4Z_GPU_PROF=1`); prefill **65 tok/s** at 1,275 tokens. Decode keeps the trunk in VRAM (`devstep.zig`, ~78 round trips a token, was ~330); attention core, PLE and routed experts run on the CPU. Experts are DRAM-bound. Everything below is the pre-code model: its split dispatch, MTP and cache were not built.
+**Measured 2026-12-06** (short context, bitplane experts): decode best **30.9 tok/s**; on the loaded desktop 10–29 with the experts copied into anonymous RAM, 4–8 file-mapped (expert pages dropped and faulted back); GPU kernels ~13 ms a token (`Q4Z_GPU_PROF=1`); prefill **65 tok/s** at 1,275 tokens. Decode keeps the trunk in VRAM (`devstep.zig`, ~78 round trips a token, was ~330); attention core, PLE and routed experts run on the CPU. Experts are DRAM-bound. Everything below is the pre-code model.
+
+**Status 2026-12-07:** the real-model figures above are still the latest; nothing since has been timed on the real model (`22`, PF-01). Built since, measured only in benchmarks: the VRAM expert cache, a small split dispatch (3–4 experts a layer here, 14–22% of expert uses, no speedup above the noise, `21`); MTP drafting, opt-in (`--mtp FILE`, depth `--spec N`), greedy output identical to plain decoding, acceptance and speed unmeasured; prefill pieces: batched CPU expert GEMM (`q4z bench experts`: 1.75–1.8x at 8 threads), tiled int8 GPU GEMM (4–9x a matrix, `q4z bench gpu`), chunk-parallel GDN (512 tokens x 32 heads 1.28 -> 0.60 ms), tiled prefill indexer (127 -> 6.85 ms a 512-token chunk at 8192 groups). Each piece has an env switch back to the old path (`16` §0).
 
 ## The split
 
@@ -15,7 +17,7 @@ Both depend only on the router output, so they run **concurrently**. The critica
 
 ## The per-token bill at 1M, 55% cache hit
 
-*Estimate; not built.*
+*Estimate. The cache built (2026-12-06) holds 3–4 experts a layer here, not 40; no 1M run.*
 
 | Work | Where | Bytes | Time |
 |---|---|---|---|
@@ -56,7 +58,7 @@ Ways to raise it, in order of evidence:
 
 ## Prefill
 
-*Estimate. Built: 512-token chunks, trunk batched on the GPU, GDN recurrence on the GPU, experts on the CPU; 65 tok/s at 1,275 tokens. No 1M run.*
+*Estimate. Built: 512-token chunks, trunk batched on the GPU, GDN recurrence on the GPU, experts on the CPU; 65 tok/s at 1,275 tokens. Newer than that run and not yet timed on the real model: the tiled int8 GEMM, chunk-parallel GDN, batched CPU expert GEMM and the tiled indexer (status above). No 1M run.*
 
 | Quantity | Value |
 |---|---|
@@ -83,8 +85,8 @@ With zero cache, 443 MB of expert weights must cross a 70 GB/s bus: **93 tok/s i
 |---|---|---|
 | Raise hit rate 55% → 70% | +11 tok/s | more VRAM, warmer sessions |
 | Zero-copy host ring (`11`) | −0.40 ms | one day |
-| Batched expert GEMV on the CPU misses | −0.45 ms | kernel rewrite |
-| CUDA graph replay | −0.25 ms | param updates per token |
+| Batched expert GEMV on the CPU misses | −0.45 ms | kernel rewrite *(built for prefill only, 2026-12-07; decode splits each expert's rows in 2 tasks)* |
+| CUDA graph replay | −0.25 ms | param updates per token *(built: one graph per run of launches between copies)* |
 
 Explicitly not on the list: cross-layer prefetch (7% accuracy, +56% traffic — `12` R1), trace-shaped file layout (loses 16% at 4K — `12` R2), fine-grained expert pipelining (slower and changes output — `12` R3).
 

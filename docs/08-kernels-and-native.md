@@ -2,6 +2,8 @@
 
 **Built (2026-12-06):** CPU kernels: BP3 and BP2 in hand-written Zen 5 assembly (`src/cpu/*_zen5.S`, used in release) with C AVX-512 fallbacks, Q4 in C intrinsics (`gemv_q4_avx512.c`); scalar oracles in `src/oracle/`, bit-exact. BP3/Q4 run at 176–189 GMAC/s/core in L2 (`q4z bench`; estimate was 230–300), DRAM-bound in decode. int8 VNNI activations measured no gain (`21`). GPU: CUDA C built to PTX (`src/gpu/matvec.cu`), bf16/int8 matvecs and batched multiplies plus trunk kernels for GDN and hyper-connections. Decode kernels: int8 x int8 (dp4a) matvecs; a one-pass GDN head with the state in registers (`k_gdn_head1`, 50 -> 14 us); norm, low-rank act, stream mix and silu-mul fused with the int8 quantization of their output. Routed experts run on the GPU only from the VRAM expert cache (`xcache.zig`, 4-bit rows). About 12 ms of GPU kernels a token, measured with `Q4Z_GPU_PROF=1`; the medium int8 shapes (512x2048 at 67 GB/s on the block kernel) are the next target. No autotune, no `gemm_bp3`, `attention_kv4`, `indexer_scan2` or `lm_head_q6`.
 
+**Status 2026-12-07:** added since. CPU: batched BP3/Q4 kernels for prefill (`src/cpu/gemm_bpx_avx512.c`, AVX-512 VNNI/GFNI): each 8x128 tile decoded once for up to 64 tokens, bit-identical to the per-token kernels; `q4z bench experts` prefill phase 1.75–1.8x faster at 8 threads. Decode splits each expert's rows in 2 pool tasks (`Q4Z_EXPERT_PARTS`). GPU: a tiled int8 x int8 GEMM for prefill (`mm_q8q8`, 4–9x a matrix in `q4z bench gpu`; `Q4Z_NO_GEMM=1` reverts); chunk-parallel GDN for prefill in WY form (`k_gdn_prep`, `k_gdn_state`, `k_gdn_out`; within 1.6e-5 of the sequential kernel; 512 tokens x 32 heads 1.28 -> 0.60 ms; `Q4Z_GDN_SEQ=1` reverts); matrices that read the same input uploaded and run as one launch (`Q4Z_NO_GROUP=1` reverts); the MoE output and inject in one kernel (`k_moe_out`); the expert-cache kernels (`k_xc_*`). The medium shapes were tried (warp kernel, 2 or 4 rows a warp) and gave nothing: the 512x2048 time was launch latency (`21`). No GPU attention: the indexer and attention core stay on the CPU (`09` item 2); the prefill indexer is now tiled per chunk (`05`). Microbenchmarks only; the real model has not been timed since.
+
 ## The build
 
 ```
@@ -73,7 +75,7 @@ Three `vpdpbusd` per 64 weights (128 weights = 48 B across 3 planes), no table, 
 
 ## GPU path
 
-*Not built: experts stay on the CPU in prefill too (`10` C36).*
+*Not built: experts stay on the CPU in prefill too (`10` C36), now through the batched CPU kernels. The only routed-expert GPU code is the VRAM expert cache (4-bit rows).*
 
 Prefill and GPU-cached experts read the **exact same packed bitplane bytes** as the CPU path (`03-quantization-format.md`, `10` C25). Three 1-bit planes per 128 weights = 48 bytes = exact 3.000 bpw, so PCIe traffic is identical to bundled 3-bit, and warp lanes unpack bits directly in registers (`(p0 >> lane) & 1`) with no unaligned cross-byte shifts:
 
