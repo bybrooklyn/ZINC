@@ -31,31 +31,36 @@ pub const Pool = struct {
     ctx: *anyopaque = undefined,
     stop: bool = false,
 
-    /// `n_threads` counts the calling thread, so it spawns `n_threads - 1` workers.
+    /// `n_threads` counts the calling thread, so it spawns `n_threads - 1` workers. If a spawn
+    /// fails, the workers already started are stopped and everything is freed once.
     pub fn create(gpa: std.mem.Allocator, io: std.Io, n_threads: usize) !*Pool {
         const self = try gpa.create(Pool);
         errdefer gpa.destroy(self);
-        self.* = .{ .io = io, .gpa = gpa, .threads = try gpa.alloc(std.Thread, n_threads -| 1) };
-        var started: usize = 0;
-        errdefer {
-            self.threads.len = started;
-            self.destroy();
-        }
+        const threads = try gpa.alloc(std.Thread, n_threads -| 1);
+        errdefer gpa.free(threads);
+        self.* = .{ .io = io, .gpa = gpa, .threads = threads[0..0] }; // grows as workers start
         const pin = pinned() and n_threads <= (std.Thread.getCpuCount() catch 0) / 2;
         if (pin) qwen4_pin_thread_cpu(0);
-        for (self.threads, 1..) |*t, cpu| {
-            t.* = try std.Thread.spawn(.{}, worker, .{ self, if (pin) @as(c_int, @intCast(cpu)) else -1 });
-            started += 1;
+        for (threads, 1..) |*t, cpu| {
+            t.* = std.Thread.spawn(.{}, worker, .{ self, if (pin) @as(c_int, @intCast(cpu)) else -1 }) catch |e| {
+                self.stopWorkers();
+                return e;
+            };
+            self.threads = threads[0 .. self.threads.len + 1];
         }
         return self;
     }
 
-    pub fn destroy(self: *Pool) void {
+    fn stopWorkers(self: *Pool) void {
         self.stop = true;
         _ = self.epoch.fetchAdd(1, .release);
         self.io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
         for (self.threads) |t| t.join();
-        self.gpa.free(self.threads.ptr[0..self.threads.len]);
+    }
+
+    pub fn destroy(self: *Pool) void {
+        self.stopWorkers();
+        self.gpa.free(self.threads);
         self.gpa.destroy(self);
     }
 
