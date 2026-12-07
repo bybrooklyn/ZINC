@@ -50,7 +50,7 @@ pub fn gather(c: *const Config, st: *const State, p: *const Ple, ps: *PleState, 
     push(ps.hist, token);
 }
 
-fn push(hist: []u32, token: u32) void {
+pub fn push(hist: []u32, token: u32) void {
     var i = hist.len;
     while (i > 1) : (i -= 1) hist[i - 1] = hist[i - 2];
     hist[0] = token;

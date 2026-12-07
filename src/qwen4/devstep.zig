@@ -87,6 +87,8 @@ pub const Dev = struct {
     c_qkv: Ptr = 0,
     ad: ?*attn_dev.AttnDev = null, // made at the first step with gpu_attn
     ad_failed: bool = false,
+    want_streams: bool = false, // step leaves the final streams in st.streams
+    vf: ?*@import("verify_dev.zig").Verify = null, // speculative verify buffers, made on use
 
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
@@ -113,6 +115,8 @@ pub const Dev = struct {
         d.scr_cap = 0;
         d.ad = null;
         d.ad_failed = false;
+        d.want_streams = false;
+        d.vf = null;
         // everything deinit reads, empty until made (deinit also destroys d)
         d.attn_norm = &.{};
         d.mlp_norm = &.{};
@@ -219,6 +223,7 @@ pub const Dev = struct {
             x.deinit();
         }
         if (d.ad) |a| a.deinit();
+        if (d.vf) |v| v.deinit(d);
         d.pf.free(d);
         d.freeChunk();
         if (d.scr != 0) d.gpu.freeDev(d.scr);
@@ -713,6 +718,11 @@ pub const Dev = struct {
         }
         try d.pre(c, &model.mixer, d.mixer_norm, false, normed);
         st.pos += 1;
+        // the final streams too (an MTP head reads them), landing with the last download
+        if (d.want_streams) {
+            try gpu.segEnd();
+            try hal.Backend.download(std.mem.sliceAsBytes(st.streams), d.streams, gpu.stream);
+        }
         // the new KV rows come down just before the step's last copy
         if (!want_logits) {
             if (ga) |a| try a.send();

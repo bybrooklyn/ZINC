@@ -113,9 +113,13 @@ fn inject(d: *Dev, b: *Bufs, c: anytype, n: usize) !void {
     try d.gpu.launch(d.k.inject, grid(H * hc * nn), .{ 256, 1, 1 }, 0, &p);
 }
 
+/// A speculative round (verify_dev.zig): the GDN state stays in VRAM, the round's
+/// projections and index keys are kept for a cut back, and each position's logits come out.
+pub const Round = struct { v: *@import("verify_dev.zig").Verify, logits: []f32, streams: ?[]f32 };
+
 /// Feed `tokens` into st through the GPU-resident trunk (same result as prefill.run). The
 /// chunk's streams come down anyway (for the last row): a sink reads them, no extra copy.
-pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: usize, sink: ?prefill.Sink) !void {
+pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: usize, sink: ?prefill.Sink, round: ?Round) !void {
     const c = &m.cfg;
     const H = c.hidden_size;
     const H4 = H * c.hc_count;
@@ -140,10 +144,10 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     defer st.streams = own;
     // the GDN state goes up once and comes back once (was 4 MB a layer a chunk); on an error
     // too, so a disconnect between chunks keeps a consistent state to resume from
-    try d.push(st);
+    if (round == null) try d.push(st); // (a round's state is in VRAM already)
     d.gdn_on_dev = true;
     defer d.gdn_on_dev = false;
-    errdefer d.pull(st) catch {};
+    errdefer if (round == null) d.pull(st) catch {};
     var done: usize = 0;
     while (done < tokens.len) {
         const chunk = tokens[done..@min(tokens.len, done + per)];
@@ -168,6 +172,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     try gpu.mmDev(g.z, n, b.x, b.z);
                     try gpu.mmDev(g.a, n, b.x, b.ga);
                     try gpu.mmDev(g.b, n, b.x, b.gb);
+                    if (round) |r| try r.v.keepProj(d, c, li, n, b.raw, b.z, b.ga, b.gb);
                     const t0 = @import("gpu.zig").Gpu.now();
                     try d.gdnRun(c, li, &ls.gdn.?, n, b.raw, b.z, b.ga, b.gb, b.o, b.qkv);
                     st.prof.gdn += @import("gpu.zig").Gpu.now() - t0;
@@ -183,6 +188,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     try gpu.get(ch.kk[0 .. n * kv_dim], b.pk);
                     try gpu.get(ch.vv[0 .. n * kv_dim], b.pv);
                     try gpu.get(ch.iq[0 .. n * idn], b.pi);
+                    if (round) |r| r.v.keepKeys(c, li, n, ch.iq);
                     const t0 = @import("gpu.zig").Gpu.now();
                     try attn.chunk(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim]);
                     st.prof.attn += @import("gpu.zig").Gpu.now() - t0;
@@ -217,6 +223,17 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
             try gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
             try inject(d, b, c, n);
+        }
+        if (round) |r| { // every position's logits, then the streams (one wait)
+            try pre(d, b, c, &m.mixer, d.mixer_norm, n, false);
+            try gpu.mmDev(m.lm_head, n, b.x, r.v.logits);
+            try gpu.segEnd();
+            try hal.Backend.download(std.mem.sliceAsBytes(r.logits[0 .. n * c.vocab_size]), r.v.logits, gpu.stream);
+            try gpu.get(ch.streams[0 .. n * H4], b.streams);
+            if (r.streams) |out| @memcpy(out[0 .. n * H4], ch.streams[0 .. n * H4]);
+            @memcpy(own, row(ch.streams, n - 1, H4));
+            st.pos = p0 + n;
+            return;
         }
         try gpu.get(ch.streams[0 .. n * H4], b.streams);
         if (sink) |s| s.put(chunk, ch.streams[0 .. n * H4]);

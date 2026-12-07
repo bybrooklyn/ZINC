@@ -1,0 +1,239 @@
+//! Speculative rounds on the GPU-resident trunk (verify_dev.zig), on the tiny model.
+const std = @import("std");
+const testing = std.testing;
+const hal = @import("../gpu/hal.zig");
+const Gpu = @import("gpu.zig").Gpu;
+const offload = @import("offload.zig");
+const model_zig = @import("model.zig");
+const devstep = @import("devstep.zig");
+const verify_dev = @import("verify_dev.zig");
+const session_zig = @import("session.zig");
+const Session = session_zig.Session;
+const tiny = @import("testdata.zig");
+
+const Rig = struct {
+    gpu: *Gpu,
+    ckpt: model_zig.Checkpoint,
+    model: model_zig.Model,
+
+    fn init(r: *Rig, gpa: std.mem.Allocator) !void {
+        r.gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+        errdefer r.gpu.deinit();
+        r.ckpt = model_zig.Checkpoint.init(gpa);
+        try r.ckpt.addSafetensors(tiny.model);
+        r.model = try model_zig.Model.init(gpa, &r.ckpt, tiny.config);
+        _ = try offload.upload(r.gpu, &r.model, .{ .reserve = 0 });
+    }
+
+    fn deinit(r: *Rig) void {
+        r.model.deinit();
+        r.ckpt.deinit();
+        r.gpu.deinit();
+    }
+
+    fn session(r: *Rig, gpa: std.mem.Allocator, dev: *devstep.Dev) !Session {
+        var s = try Session.init(gpa, &r.model, null);
+        s.st.gpu = r.gpu;
+        s.st.dev = dev;
+        s.st.trunk = dev;
+        return s;
+    }
+};
+
+test "speculative rounds on the device trunk give plain device decoding's tokens" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    var mtp: session_zig.TinyMtp = undefined;
+    try mtp.init(gpa, &rig.model);
+    defer mtp.deinit(gpa);
+
+    const prompts = [_][]const u32{ &.{ 11, 22, 33, 44, 55 }, &.{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 }, &.{200} };
+    for ([_]bool{ false, true }) |ga| {
+        devstep.gpu_attn = ga;
+        for (prompts) |prompt| {
+            var plain = try rig.session(gpa, dev);
+            defer plain.deinit();
+            const free_run = try plain.generate(gpa, prompt, 20, null, .{});
+            defer gpa.free(free_run);
+            try testing.expect(free_run.len >= 4);
+            for ([_]?u32{ null, free_run[2] }) |stop| {
+                for ([_]usize{ 2, 3, 20 }) |max_tokens| {
+                    const want = try plain.generate(gpa, prompt, max_tokens, stop, .{});
+                    defer gpa.free(want);
+                    for (1..5) |depth| {
+                        for ([_]bool{ false, true }) |oracle| {
+                            var o: session_zig.OracleMtp = .{ .inner = mtp.drafter.drafter(), .continuation = free_run, .prompt_len = prompt.len, .vocab = @intCast(rig.model.cfg.vocab_size) };
+                            var s = try rig.session(gpa, dev);
+                            defer s.deinit();
+                            s.st.prefill_chunk = 5;
+                            s.speculative = .{ .drafter = if (oracle) o.drafter() else mtp.drafter.drafter(), .max_draft = depth };
+                            const got = try s.generate(gpa, prompt, max_tokens, stop, .{});
+                            defer gpa.free(got);
+                            try testing.expectEqualSlices(u32, want, got);
+                            try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+                            try testing.expectEqual(plain.st.pos, s.st.pos);
+                            try testing.expectEqual(plain.truncated, s.truncated);
+                            try testing.expectEqual(s.history.items.len - 1, mtp.head.state.pos);
+                            const stats = s.spec_stats;
+                            if (oracle and max_tokens == 20 and stop == null) try testing.expect(stats.accepted > 0 and stats.accepted < stats.drafted);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    try testing.expect(dev.vf != null); // rounds ran on the device
+    try testing.expect(!rig.gpu.failed);
+}
+
+test "a cut-back round leaves the state of a round of only the kept tokens" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = true;
+    const m = &rig.model;
+    const gsz = m.cfg.idx_group;
+    const toks = [_]u32{ 17, 250, 99, 4 };
+    // start positions on every offset in an index group, so cuts straddle a group's close
+    for (0..gsz) |o| {
+        for ([_]usize{ 1, 2, 3 }) |kept| {
+            var devs: [2]*devstep.Dev = undefined;
+            var sts: [2]model_zig.State = undefined;
+            for (&devs, &sts) |*d, *st| {
+                d.* = try devstep.Dev.init(gpa, rig.gpu, m);
+                st.* = try model_zig.State.init(gpa, m);
+                st.gpu = rig.gpu;
+                st.trunk = d.*;
+                st.prefill_chunk = 4;
+                var prompt: [12]u32 = undefined;
+                for (&prompt, 0..) |*t, i| t.* = @intCast(31 + 7 * i);
+                _ = try m.prefill(st, prompt[0 .. 8 + o], false, null);
+                try d.*.push(st);
+                st.dev = d.*;
+                _ = try m.step(st, 5, false); // builds the attention mirror
+            }
+            defer for (&devs, &sts) |d, *st| {
+                st.deinit();
+                d.deinit();
+            };
+            const V = m.cfg.vocab_size;
+            var logits: [4 * 320]f32 = undefined;
+            // a: three tokens, cut to `kept`; b: only the kept ones
+            try verify_dev.run(m, &sts[0], devs[0], toks[0..3], logits[0 .. 3 * V], null);
+            try verify_dev.keep(m, &sts[0], devs[0], toks[0..3], kept);
+            try devs[0].ad.?.sync(&sts[0]);
+            try verify_dev.run(m, &sts[1], devs[1], toks[0..kept], logits[0 .. kept * V], null);
+            try devs[1].ad.?.sync(&sts[1]);
+            const exact = kept > 1; // one token takes the matvec, not the batched multiply
+            try expectSameState(&sts[0], &sts[1], devs, exact);
+            try expectMirror(&sts[0], devs[0]);
+            // and both step on alike
+            const la = try gpa.dupe(f32, (try m.step(&sts[0], 9, true)).?);
+            defer gpa.free(la);
+            const lb = (try m.step(&sts[1], 9, true)).?;
+            for (la, lb) |x, y| try testing.expectApproxEqAbs(x, y, if (exact) 0 else 1e-4 * (1 + @abs(x)));
+        }
+    }
+    try testing.expect(!rig.gpu.failed);
+}
+
+/// Host KV, index groups, PLE and the device GDN state of a and b agree.
+fn expectSameState(a: *model_zig.State, b: *model_zig.State, devs: [2]*devstep.Dev, exact: bool) !void {
+    try testing.expectEqual(a.pos, b.pos);
+    for (a.layers, b.layers, devs[0].gdn, devs[1].gdn) |*la, *lb, ga, gb| {
+        if (la.attn) |*x| {
+            const y = &lb.attn.?;
+            for ([_]*const @TypeOf(x.k){ &x.k, &x.v, &x.groups }, [_]*const @TypeOf(x.k){ &y.k, &y.v, &y.groups }) |r, s| {
+                try testing.expectEqual(r.len, s.len);
+                for (0..r.len) |t| if (exact) try testing.expectEqualSlices(u8, r.row(t), s.row(t));
+            }
+            try testing.expectEqual(x.tail_n, y.tail_n);
+            if (x.tail_n > 0) try testing.expectEqualSlices(i64, &x.tail_pos3, &y.tail_pos3);
+            try near(x.tail, y.tail, exact);
+        }
+        if (la.ple) |*x| {
+            const y = &lb.ple.?;
+            try testing.expectEqualSlices(u32, x.hist, y.hist);
+            try testing.expectEqual(x.next, y.next);
+            try near(x.ring, y.ring, exact);
+        }
+        if (ga) |x| {
+            const g = la.gdn.?;
+            const sa = try testing.allocator.alloc(f32, 2 * (g.s.len + g.hist.len));
+            defer testing.allocator.free(sa);
+            const n = g.s.len + g.hist.len;
+            try devs[0].gpu.get(sa[0..g.s.len], x.s);
+            try devs[0].gpu.get(sa[g.s.len..n], x.hist);
+            try devs[1].gpu.get(sa[n..][0..g.s.len], gb.?.s);
+            try devs[1].gpu.get(sa[n + g.s.len ..], gb.?.hist);
+            try near(sa[0..n], sa[n..], exact);
+        }
+    }
+}
+
+fn near(x: []const f32, y: []const f32, exact: bool) !void {
+    if (exact) return testing.expectEqualSlices(u32, @ptrCast(x), @ptrCast(y));
+    for (x, y) |p, q| try testing.expectApproxEqAbs(p, q, 1e-4 * (1 + @abs(p)));
+}
+
+/// The attention mirror holds the host's rows, groups and open group.
+fn expectMirror(st: *const model_zig.State, d: *devstep.Dev) !void {
+    const a = d.ad.?;
+    try testing.expect(!a.stale and a.pos == st.pos);
+    var buf: [4096]u8 align(4) = undefined;
+    for (st.layers, a.layers) |*ls, l| if (l) |x| {
+        const as = &ls.attn.?;
+        for ([_]*const @TypeOf(as.k){ &as.k, &as.v, &as.groups }, [_]hal.DevPtr{ x.k, x.v, x.g }) |r, p| {
+            for (0..r.len) |t| {
+                const got = buf[0..r.row_bytes];
+                try hal.Backend.download(got, p + t * r.row_bytes, d.gpu.stream);
+                try hal.Backend.syncStream(d.gpu.stream);
+                try testing.expectEqualSlices(u8, r.row(t), got);
+            }
+        }
+        const tail = std.mem.bytesAsSlice(f32, buf[0 .. as.tail.len * 4]);
+        try hal.Backend.download(buf[0 .. as.tail.len * 4], x.tail, d.gpu.stream);
+        try hal.Backend.syncStream(d.gpu.stream);
+        for (as.tail, tail) |p, q| try testing.expectEqual(p, q);
+    };
+}
+
+test "speculative turns replay the device step's graphs rather than record them again" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = true;
+    var mtp: session_zig.TinyMtp = undefined;
+    try mtp.init(gpa, &rig.model);
+    defer mtp.deinit(gpa);
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var plain = try rig.session(gpa, dev);
+    defer plain.deinit();
+    const cont = try plain.generate(gpa, &prompt, 24, null, .{});
+    defer gpa.free(cont);
+    var o: session_zig.OracleMtp = .{ .inner = mtp.drafter.drafter(), .continuation = cont, .prompt_len = prompt.len, .vocab = @intCast(rig.model.cfg.vocab_size) };
+    var growth: [3]u64 = undefined;
+    for (&growth) |*g| { // the same turn again
+        const rr = rig.gpu.rerecords;
+        o.round = 0;
+        var s = try rig.session(gpa, dev);
+        defer s.deinit();
+        s.speculative = .{ .drafter = o.drafter(), .max_draft = 2 };
+        gpa.free(try s.generate(gpa, &prompt, 24, null, .{}));
+        g.* = rig.gpu.rerecords - rr;
+    }
+    std.debug.print("speculative turns, graph re-records: {any}\n", .{growth});
+    if (rig.gpu.graphs_on) try testing.expect(growth[2] <= 2);
+    try testing.expect(!rig.gpu.failed);
+}
