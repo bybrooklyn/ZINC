@@ -1,9 +1,10 @@
 //! Decode with the trunk resident on the GPU: the residual streams, hyper-connections, GDN
 //! (state included) and the shared expert never leave VRAM within a token. Each layer meets
 //! the CPU once for its routed experts (x and the router logits down, the routed sum up);
-//! attention and the PLE layer still run on the CPU around their own copies. About 52 waits a
-//! token instead of ~330 round trips. GDN state moves to the GPU after prefill (push) and back
-//! after decode (pull), so prefill, snapshots and the disk cache are unchanged.
+//! attention and the PLE layer still run on the CPU around their own copies (attention on
+//! the GPU with Q4Z_GPU_ATTN=1, attn_dev.zig). About 52 waits a token instead of ~330 round
+//! trips. GDN state moves to the GPU after prefill (push) and back after decode (pull), so
+//! prefill, snapshots and the disk cache are unchanged.
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const Gpu = @import("gpu.zig").Gpu;
@@ -23,7 +24,10 @@ pub var gdn_seq = false;
 /// Q4Z_NO_FUSE=1: decode's conv, head and int8 copy, and each streams update and the next
 /// norm, as separate launches (A/B).
 pub var no_fuse = false;
+/// Q4Z_GPU_ATTN=1: decode's attention core on the GPU too (attn_dev.zig).
+pub var gpu_attn = false;
 const attn = @import("attn.zig");
+const attn_dev = @import("attn_dev.zig");
 const ple = @import("ple.zig");
 
 const Ptr = hal.DevPtr;
@@ -81,6 +85,8 @@ pub const Dev = struct {
     c_b: Ptr = 0,
     c_o: Ptr = 0,
     c_qkv: Ptr = 0,
+    ad: ?*attn_dev.AttnDev = null, // made at the first step with gpu_attn
+    ad_failed: bool = false,
 
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
@@ -105,6 +111,8 @@ pub const Dev = struct {
         d.kc = null;
         d.scr = 0;
         d.scr_cap = 0;
+        d.ad = null;
+        d.ad_failed = false;
         // everything deinit reads, empty until made (deinit also destroys d)
         d.attn_norm = &.{};
         d.mlp_norm = &.{};
@@ -175,6 +183,7 @@ pub const Dev = struct {
         old_head = std.c.getenv("Q4Z_OLD_GDN_HEAD") != null;
         serial_shared = std.c.getenv("Q4Z_SERIAL_SHARED") != null;
         gdn_seq = std.c.getenv("Q4Z_GDN_SEQ") != null;
+        if (std.c.getenv("Q4Z_GPU_ATTN")) |v| gpu_attn = !std.mem.eql(u8, std.mem.span(v), "0");
         gpu.graphs_on = hal.Backend.graphsAvailable() and std.c.getenv("Q4Z_NO_GRAPHS") == null;
         // int8 activations into the int8 matvecs (Q4Z_GPU_ACT8=0: float activations)
         gpu.act8 = if (std.c.getenv("Q4Z_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
@@ -206,6 +215,7 @@ pub const Dev = struct {
             if (x.lookups > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of expert uses served from VRAM, {d} fills\n", .{ x.quota, 100 * @as(f64, @floatFromInt(x.hits)) / @as(f64, @floatFromInt(x.lookups)), x.fills });
             x.deinit();
         }
+        if (d.ad) |a| a.deinit();
         d.pf.free(d);
         d.freeChunk();
         if (d.scr != 0) d.gpu.freeDev(d.scr);
@@ -220,8 +230,13 @@ pub const Dev = struct {
         d.gpa.destroy(d);
     }
 
-    /// GDN state host -> GPU (after a prefill on the CPU).
+    /// GDN state host -> GPU (after a prefill on the CPU). The attention mirror is rebuilt
+    /// from the host at the next step; the host KV is kept current, so pull leaves it be.
     pub fn push(d: *Dev, st: *const State) !void {
+        if (d.ad) |a| {
+            a.stale = true;
+            a.off = false;
+        }
         for (st.layers, d.gdn) |*ls, g| {
             if (g) |gd| {
                 try d.gpu.put(gd.s, ls.gdn.?.s);
@@ -364,6 +379,19 @@ pub const Dev = struct {
             try d.gpu.get(gs.s, gd.s);
             try d.gpu.get(gs.hist, gd.hist);
         }
+    }
+
+    /// The attention mirror for this step, or null for the CPU core (made on first use).
+    fn attnFor(d: *Dev, model: *const Model, st: *const State) ?*attn_dev.AttnDev {
+        if (d.ad == null and !d.ad_failed) {
+            d.ad = attn_dev.AttnDev.forModel(d.gpa, d.gpu, &model.cfg, model.layers) catch |e| blk: {
+                std.debug.print("gpu attention: {s}, on the CPU instead\n", .{@errorName(e)});
+                d.ad_failed = true;
+                break :blk null;
+            };
+        }
+        const a = d.ad orelse return null;
+        return if (a.ready(st)) a else null;
     }
 
     pub fn off(p: Ptr, floats: usize) Ptr {
@@ -580,6 +608,12 @@ pub const Dev = struct {
         try gpu.put(d.streams, st.streams);
         if (d.xc) |x| x.beginToken();
         st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
+        const pos = st.pos;
+        const ga = if (gpu_attn) d.attnFor(model, st) else null;
+        errdefer if (ga) |a| {
+            a.stale = true;
+        };
+        if (ga) |a| try a.begin(st);
         for (model.layers, st.layers) |*layer, *ls| { // n-gram rows: start reading before layer 0
             if (layer.ple) |*p| ple.prefetch(c, p, &ls.ple.?, token);
         }
@@ -597,19 +631,24 @@ pub const Dev = struct {
             switch (layer.kind) {
                 .linear_attention => try d.gdnLayer(c, &layer.gdn.?, d.gdn[li].?),
                 .indexed_attention => {
-                    // projections on the GPU, one download, the core on the CPU, o on the GPU
+                    // projections on the GPU, one download, the core on the CPU (or the GPU
+                    // with gpu_attn), o on the GPU
                     const a = &layer.attn.?;
                     const q_dim = c.num_heads * c.head_dim;
                     const kv_dim = c.num_kv_heads * c.head_dim;
                     const idn = (c.idx_heads + 1) * c.idx_head_dim;
                     try gpu.mvDevMany(&.{ a.q, a.k, a.v, a.idx }, d.xl, d.proj); // q | k | v | idx
-                    const hp = d.host_xl[0 .. 2 * q_dim + 2 * kv_dim + idn];
-                    try gpu.get(hp, d.proj);
-                    const ao = st.attn_out[0..q_dim];
-                    const t0 = Gpu.now();
-                    try attn.core(c, st, a, &ls.attn.?, li, hp[0 .. 2 * q_dim], hp[2 * q_dim ..][0..kv_dim], hp[2 * q_dim + kv_dim ..][0..kv_dim], hp[2 * q_dim + 2 * kv_dim ..][0..idn], ao);
-                    st.step_prof.mixer += Gpu.now() - t0;
-                    try gpu.put(d.aout, ao);
+                    if (ga) |g| { // the core on the GPU too: nothing comes back
+                        try g.layer(li, d.proj, d.aout);
+                    } else {
+                        const hp = d.host_xl[0 .. 2 * q_dim + 2 * kv_dim + idn];
+                        try gpu.get(hp, d.proj);
+                        const ao = st.attn_out[0..q_dim];
+                        const t0 = Gpu.now();
+                        try attn.core(c, st, a, &ls.attn.?, li, hp[0 .. 2 * q_dim], hp[2 * q_dim ..][0..kv_dim], hp[2 * q_dim + kv_dim ..][0..kv_dim], hp[2 * q_dim + 2 * kv_dim ..][0..idn], ao);
+                        st.step_prof.mixer += Gpu.now() - t0;
+                        try gpu.put(d.aout, ao);
+                    }
                     try gpu.quantX(d.aout, q_dim);
                     try gpu.mvDev(a.o, d.aout, d.y);
                 },
@@ -671,13 +710,18 @@ pub const Dev = struct {
         }
         try d.pre(c, &model.mixer, d.mixer_norm, false, normed);
         st.pos += 1;
+        // the new KV rows come down just before the step's last copy
         if (!want_logits) {
+            if (ga) |a| try a.send();
             try gpu.get(d.host_xl[0..1], d.xl); // keep the step synchronous
+            if (ga) |a| try a.land(st, pos);
             if (d.xc) |x| try x.flushFills();
             return null;
         }
         try gpu.mvDev(model.lm_head, d.xl, d.logits);
+        if (ga) |a| try a.send();
         try gpu.get(st.logits, d.logits);
+        if (ga) |a| try a.land(st, pos);
         if (d.xc) |x| try x.flushFills();
         if (output) |o| {
             for (o.ids, o.logits) |id, *l| l.* = st.logits[id];
