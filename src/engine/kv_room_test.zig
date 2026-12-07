@@ -157,6 +157,24 @@ test "kv room: a session switches at the edge, refuses past it, and starts over 
     try testing.expectError(error.ContextTooLargeForMemory, s.generate(gpa, &p, 2, null, .{}));
 }
 
+test "kv room: RAM the warm start's experts copy will take is not free" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const f = Fake.set(std.math.maxInt(usize));
+    defer f.restore();
+    var st = try @import("state.zig").State.init(testing.allocator, &t.model);
+    defer st.deinit();
+    const need = 100 * (kv_room.tokenBytes(&t.model, .bf16) + kv_room.groupBytes(&t.model) / t.model.cfg.idx_group);
+    fake = need + (64 << 20);
+    try testing.expectEqual(kv_room.Choice.keep, try kv_room.check(&t.model, &st, 100));
+    // a planned copy of 1 GiB (never run: the bytes are not touched)
+    const warm = @import("warm.zig");
+    defer warm.reset();
+    warm.plan(@as([*]const u8, @ptrFromInt(1 << 30))[0 .. 1 << 30], .copy);
+    try testing.expectError(error.ContextTooLargeForMemory, kv_room.check(&t.model, &st, 100));
+}
+
 fn rss() usize {
     var buf: [128]u8 = undefined;
     const raw = std.Io.Dir.cwd().readFile(testing.io, "/proc/self/statm", &buf) catch return 0;

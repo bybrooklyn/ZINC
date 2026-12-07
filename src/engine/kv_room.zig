@@ -80,7 +80,8 @@ pub fn check(model: *const Model, st: *const State, total: usize) !Choice {
         .bf16_tok = tokenBytes(model, .bf16),
         .nv_tok = tokenBytes(model, .nvfp4),
         .key_tok = groupBytes(model) / @max(1, model.cfg.idx_group),
-        .avail = avail(),
+        // the warm start's experts copy will still take its share
+        .avail = if (avail()) |a| a -| @import("warm.zig").pendingBytes() else null,
         .after = if (nv_ok) nvfp4_after else std.math.maxInt(usize),
         .margin = margin,
     });
