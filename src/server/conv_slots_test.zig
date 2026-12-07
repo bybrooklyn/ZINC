@@ -59,3 +59,44 @@ test "conv slots: an evicted conversation is restored, its reply unchanged" {
     sl.saveIdle(0);
     try testing.expectEqual(@as(u64, 3), store.saves.load(.monotonic));
 }
+
+test "conv slots: a damaged file is dropped and the reply is a fresh session's" {
+    var ckpt = engine.Checkpoint.init(testing.allocator);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(testing.allocator, &ckpt, testdata.config);
+    defer model.deinit();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(dir);
+    var store = Store.init(testing.io, testing.allocator, dir, 1, 1 << 40);
+    store.min_tokens = 8;
+    const a = prompt(330, 4);
+    var long = try engine.Session.init(testing.allocator, &model, null);
+    defer long.deinit();
+    long.conv = &store;
+    testing.allocator.free(try long.generate(testing.allocator, a[0..300], 1, null, .{}));
+    long.saveConv();
+    // cut the file short
+    var it = tmp.dir.iterate();
+    const name = (try it.next(testing.io)).?.name;
+    const f = try tmp.dir.openFile(testing.io, name, .{ .mode = .read_write });
+    try f.setLength(testing.io, 4096);
+    f.close(testing.io);
+
+    // a session holding the first 30 tokens: the load fails after its state is gone
+    var s = try engine.Session.init(testing.allocator, &model, null);
+    defer s.deinit();
+    s.conv = &store;
+    testing.allocator.free(try s.generate(testing.allocator, a[0..30], 1, null, .{}));
+    const got = try s.generate(testing.allocator, &a, 3, null, .{});
+    defer testing.allocator.free(got);
+    try testing.expectEqual(@as(usize, 0), s.restored_tokens);
+    var fresh = try engine.Session.init(testing.allocator, &model, null);
+    defer fresh.deinit();
+    const want = try fresh.generate(testing.allocator, &a, 3, null, .{});
+    defer testing.allocator.free(want);
+    try testing.expectEqualSlices(u32, want, got);
+    try testing.expect(store.match(&a, .bf16) == null); // deleted
+}

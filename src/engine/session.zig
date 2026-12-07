@@ -144,31 +144,32 @@ pub const Session = struct {
         const sn = if (self.snap) |*x| x else return;
         const n = self.snap_tokens.items.len;
         if (n < cs.min_tokens or n == self.conv_saved or n != sn.pos or sn.spans_len > 0 or sn.kv_f32) return;
-        cs.save(sn, self.snap_tokens.items) catch return;
+        cs.save(sn, self.snap_tokens.items) catch {}; // failed: not tried again for this state
         self.conv_saved = n;
     }
 
     /// Restore from `conv` if it holds more of `prompt` than `have` tokens by a margin.
-    fn convRestore(self: *Session, prompt: []const u32, have: usize) bool {
-        const cs = self.conv orelse return false;
+    /// wiped: a load failed after the state was forgotten (nothing in memory is left).
+    fn convRestore(self: *Session, prompt: []const u32, have: usize) enum { no, yes, wiped } {
+        const cs = self.conv orelse return .no;
         const gain = 256; // less is quicker to prefill than to read
-        if (prompt.len < have + gain) return false;
-        const e = cs.match(prompt, self.st.kv_codec) orelse return false;
-        if (e.n < have + gain or (self.images.len > 0 and self.images[0].start < e.n)) return false;
+        if (prompt.len < have + gain) return .no;
+        const e = cs.match(prompt, self.st.kv_codec) orelse return .no;
+        if (e.n < have + gain or (self.images.len > 0 and self.images[0].start < e.n)) return .no;
         const t0 = self.generationNow();
         self.forget();
         const n = cs.load(&self.st, prompt, e) orelse {
             self.forget(); // a file that failed halfway may have touched the state
-            return false;
+            return .wiped;
         };
         self.history.appendSlice(self.gpa, prompt[0..n]) catch {
             self.forget();
-            return false;
+            return .wiped;
         };
         self.restore_ns = self.generationNow() - t0;
         self.restored_tokens = n;
         self.conv_loads += 1;
-        return true;
+        return .yes;
     }
 
     /// Whether the state's images match the prompt's images that start before `upto`.
@@ -193,13 +194,18 @@ pub const Session = struct {
         const images = self.images;
         var start: usize = 0;
         var kept = true;
-        const own = if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) self.history.items.len else 0;
+        var own = if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) self.history.items.len else 0;
         // not one a switched conversation left (kv_room): this one starts in its own codec
         const shared = if (self.prefixes) |pc| (if (pc.match(prompt, images)) |e| (if (e.snap.codec == self.kv_base) e else null) else null) else null;
-        const snap_len = if (self.snap != null and extends(self.snap_tokens.items, prompt)) self.snap_tokens.items.len else 0;
+        var snap_len = if (self.snap != null and extends(self.snap_tokens.items, prompt)) self.snap_tokens.items.len else 0;
         self.restored_tokens = 0;
         self.restore_ns = 0;
-        if (self.convRestore(prompt, @max(own, snap_len, if (shared) |x| x.len else 0))) {
+        const conv = self.convRestore(prompt, @max(own, snap_len, if (shared) |x| x.len else 0));
+        if (conv == .wiped) { // only the shared prefixes and the disk cache are left
+            own = 0;
+            snap_len = 0;
+        }
+        if (conv == .yes) {
             start = self.history.items.len;
             kept = false;
         } else if (own > 0 and (shared == null or shared.?.len <= own)) {

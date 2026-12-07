@@ -52,7 +52,11 @@ pub const Store = struct {
         var buf: [64]u8 = undefined;
         const p = std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ self.dir, nameOf(&buf, e) }) catch return null;
         defer self.gpa.free(p);
-        const n = (conv_file.load(self.io, self.gpa, p, st, prompt, self.variant) catch null) orelse return null;
+        // names carry the variant and codec: a file that fails to load is damaged
+        const n = (conv_file.load(self.io, self.gpa, p, st, prompt, self.variant) catch |err| {
+            if (err != error.OutOfMemory) std.Io.Dir.cwd().deleteFile(self.io, p) catch {};
+            return null;
+        }) orelse return null;
         touch(self.io, p);
         _ = self.loads.fetchAdd(1, .monotonic);
         return n;
