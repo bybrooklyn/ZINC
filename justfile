@@ -1,4 +1,4 @@
-# zinc tasks. `just` lists them. Recipes marked (real model) map the 112 GB checkpoint.
+# ZInC tasks. `just` lists them. Recipes marked (real model) map the 112 GB checkpoint.
 
 data_dir := if path_exists(home_directory() / ".zinc") == "true" { home_directory() / ".zinc" } else if path_exists(home_directory() / ".q4z") == "true" { home_directory() / ".q4z" } else { home_directory() / ".zinc" }
 
@@ -7,7 +7,7 @@ experts := env("ZINC_EXPERTS", data_dir / "models/experts.q4x")
 ref := env("ZINC_REF", data_dir / "ref.logits")
 imatrix := env("ZINC_IMATRIX", data_dir / "imatrix.cal")
 gate_refs := env("ZINC_GATE_REFS", data_dir / "gate")
-bin := "./zig-out/bin/zinc"
+bin := "./zig-out/bin/zn"
 
 default:
     @just --list

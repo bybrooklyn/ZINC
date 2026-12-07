@@ -5,9 +5,9 @@ const gpu_opt = @import("gpu_opt.zig");
 const bpe = @import("../tok/bpe.zig");
 
 const usage =
-    \\usage: zinc calib --model DIR --out FILE [--text FILE]... [--tokens N] [--threads N] [--gpu auto|off|N]
+    \\usage: zn calib --model DIR --out FILE [--text FILE]... [--tokens N] [--threads N] [--gpu auto|off|N]
     \\  Runs the original weights over the text(s) and saves how strongly each expert input
-    \\  column fires, for `zinc quant --imatrix FILE`. Do not calibrate on the KL text.
+    \\  column fires, for `zn quant --imatrix FILE`. Do not calibrate on the KL text.
     \\
 ;
 
@@ -45,7 +45,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var ids: std.ArrayList(u32) = .empty;
     for (texts.items) |t| {
         const text = std.Io.Dir.cwd().readFileAlloc(io, t, arena, .limited(64 << 20)) catch {
-            try out.print("zinc calib: cannot read '{s}'\n", .{t});
+            try out.print("zn calib: cannot read '{s}'\n", .{t});
             return fail(out);
         };
         try ids.appendSlice(arena, try tok.encode(arena, text));

@@ -1,4 +1,4 @@
-//! `zinc bench experts`: the expert phase without a model. 64 random bitplane experts in the
+//! `zn bench experts`: the expert phase without a model. 64 random bitplane experts in the
 //! real shapes (~84 MB, past the 32 MB L3). Decode: each "layer" runs 8 random ones through the
 //! pool; times row-split tasks against one task an expert. Prefill: a 512-token chunk, 8 random
 //! experts a token; times one gemv a token against the batched kernels.

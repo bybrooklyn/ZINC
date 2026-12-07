@@ -1,8 +1,8 @@
 #Requires -Version 5.1
 $ErrorActionPreference = "Stop"
 
-# zinc native Windows installer: installs Zig 0.17.1 locally (Zig + C23 Clang + ASM + linker),
-# compiles zinc.exe with -Dcpu=native --release=fast, and prints coding-agent commands.
+# ZInC native Windows installer: installs Zig 0.17.1 locally (Zig + C23 Clang + ASM + linker),
+# compiles zn.exe with -Dcpu=native --release=fast, and prints coding-agent commands.
 
 $ZincHome = if ($env:ZINC_HOME) { $env:ZINC_HOME } elseif (!(Test-Path (Join-Path $HOME ".zinc")) -and (Test-Path (Join-Path $HOME ".q4z") -PathType Container)) {
     Join-Path $HOME ".q4z"
@@ -32,25 +32,25 @@ if ($ZigCmd) {
 }
 Write-Host "Using: $(& $ZigBin version) ($ZigBin)"
 
-Write-Host "`n==> 2/3 Building zinc.exe with -Dcpu=native --release=fast" -ForegroundColor Cyan
+Write-Host "`n==> 2/3 Building zn.exe with -Dcpu=native --release=fast" -ForegroundColor Cyan
 $SrcDir = Get-Location
 if (-not (Test-Path (Join-Path $SrcDir "build.zig"))) {
     $SrcDir = Join-Path $ZincHome "src"
     if (Test-Path (Join-Path $SrcDir ".git")) {
         git -C $SrcDir pull --ff-only
     } else {
-        git clone --depth 1 https://github.com/bybrooklyn/zinc.git $SrcDir
+        git clone --depth 1 https://github.com/bybrooklyn/ZInC.git $SrcDir
     }
 }
 Push-Location $SrcDir
 & $ZigBin build -Dcpu=native --release=fast
-Copy-Item "zig-out\bin\zinc.exe" (Join-Path $BinDir "zinc.exe") -Force
+Copy-Item "zig-out\bin\zn.exe" (Join-Path $BinDir "zn.exe") -Force
 Pop-Location
-Write-Host "Installed: $(Join-Path $BinDir 'zinc.exe')"
+Write-Host "Installed: $(Join-Path $BinDir 'zn.exe')"
 
 Write-Host "`n==> 3/3 Model & Coding Agent Setup" -ForegroundColor Cyan
 Write-Host "Target model: $ModelRepo"
-Write-Host "  1) Pull & pack model:   zinc pull"
-Write-Host "  2) Start local server:  zinc serve --model $ZincHome\models\zinc.qpk --tokenizer $ZincHome\models\tokenizer.json"
-Write-Host "  3) Launch your agent:   zinc claude | zinc codex | zinc pi --persist | zinc hermes"
-Write-Host "`nzinc install complete." -ForegroundColor Green
+Write-Host "  1) Pull & pack model:   zn pull"
+Write-Host "  2) Start local server:  zn serve --model $ZincHome\models\zinc.qpk --tokenizer $ZincHome\models\tokenizer.json"
+Write-Host "  3) Launch your agent:   zn claude | zn codex | zn pi --persist | zn hermes"
+Write-Host "`nZInC install complete." -ForegroundColor Green

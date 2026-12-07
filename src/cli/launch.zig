@@ -57,13 +57,13 @@ pub fn persistPiConfig(io: std.Io, home: []const u8, port: u16, out: *std.Io.Wri
         .{port},
     );
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = content });
-    try out.print("zinc: wrote permanent pi provider config -> {s}\n", .{file_path});
+    try out.print("zn: wrote permanent pi provider config -> {s}\n", .{file_path});
     try out.flush();
 }
 
 pub fn printStatus(port: u16, out: *std.Io.Writer) !void {
     const alive = http.isServerAlive(port);
-    try out.print("zinc status: server http://127.0.0.1:{d} -> {s}\n", .{ port, if (alive) "RUNNING" else "STOPPED" });
+    try out.print("zn status: server http://127.0.0.1:{d} -> {s}\n", .{ port, if (alive) "RUNNING" else "STOPPED" });
     try out.flush();
 }
 
@@ -162,7 +162,7 @@ pub fn runAgent(
 
     const sp = specFor(agent);
     if (!http.isServerAlive(port)) {
-        try out.print("zinc: server is not running on 127.0.0.1:{d}. Start it first:\n  zinc serve --model <checkpoint dir>\n", .{port});
+        try out.print("zn: server is not running on 127.0.0.1:{d}. Start it first:\n  zn serve --model <checkpoint dir>\n", .{port});
         try out.flush();
     }
 
@@ -177,7 +177,7 @@ pub fn runAgent(
     try passthru.insertSlice(alloc, 0, pre);
 
     if (dry_run) {
-        try out.print("zinc: {s} {s}", .{ sp.env_hint, sp.binary });
+        try out.print("zn: {s} {s}", .{ sp.env_hint, sp.binary });
         for (passthru.items) |a| try out.print(" {s}", .{a});
         try out.writeAll("\n");
         try out.flush();
@@ -213,7 +213,7 @@ pub fn runAgent(
     argv[passthru.items.len + 1] = null;
 
     _ = execvp(sp.binary.ptr, @ptrCast(argv.ptr));
-    try out.print("zinc: could not launch '{s}' (not found in PATH). Run manually:\n  {s} {s}\n", .{ sp.binary, sp.env_hint, sp.binary });
+    try out.print("zn: could not launch '{s}' (not found in PATH). Run manually:\n  {s} {s}\n", .{ sp.binary, sp.env_hint, sp.binary });
     try out.flush();
     return 127;
 }

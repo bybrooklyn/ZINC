@@ -46,7 +46,7 @@ pub const Settings = struct {
         const value = parsed.value;
         if (value.port == 0 or !validGeneration(value.generation)) return error.InvalidSettings;
         var result: Settings = .{ .theme = value.theme, .generation = value.generation };
-        const binary = if (std.mem.eql(u8, value.binary, "../zig-out/bin/q4z")) (server.Config{}).binary else value.binary;
+        const binary = if (std.mem.eql(u8, value.binary, "../zig-out/bin/q4z") or std.mem.eql(u8, value.binary, "../zig-out/bin/zinc")) (server.Config{}).binary else value.binary;
         try pathField(&result.binary, binary);
         try pathField(&result.model, value.model);
         result.port = @splat(0);

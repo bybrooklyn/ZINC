@@ -15,7 +15,7 @@ pub fn main(init: std.process.Init) !u8 {
     const stderr = &err_w.interface;
 
     if (args.len < 2) {
-        try stderr.print("usage: zinc <gen --model DIR --prompt TEXT | serve --model DIR [--port 8080] | quant | zir build / verify | kld | sensitivity | gate | calib | mtp-accept | claude | codex | pi [--persist] | hermes | opencode | status | preflight [--json] [--no-bench] | inspect <pack.qpk> | bench>\n", .{});
+        try stderr.print("usage: zn <gen --model DIR --prompt TEXT | serve --model DIR [--port 8080] | quant | zir build / verify | kld | sensitivity | gate | calib | mtp-accept | claude | codex | pi [--persist] | hermes | opencode | status | preflight [--json] [--no-bench] | inspect <pack.qpk> | bench>\n", .{});
         try stderr.flush();
         return @backingInt(zinc.config.ExitCode.usage);
     }
@@ -59,11 +59,11 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (std.mem.eql(u8, cmd, "pull") and args.len > 2 and std.mem.eql(u8, args[2], "--mtp")) {
-        // the base model's MTP head only (zinc mtp-accept --mtp)
+        // the base model's MTP head only (zn mtp-accept --mtp)
         const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
         const dest = if (args.len > 3) args[3] else try std.fmt.allocPrint(arena, "{s}/{s}/models/mtp.safetensors", .{ home, zinc.config.dataDirName(io, home) });
         zinc.pull_mtp.pull(io, arena, dest, stdout) catch |e| {
-            try stderr.print("zinc pull --mtp: {s}\n", .{@errorName(e)});
+            try stderr.print("zn pull --mtp: {s}\n", .{@errorName(e)});
             try stderr.flush();
             return 1;
         };
@@ -89,7 +89,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
         if (run_now) {
             zinc.pull.executePull(io, arena, repo, out_dir, stdout) catch |err| {
-                try stderr.print("zinc pull: {s}\n", .{@errorName(err)});
+                try stderr.print("zn pull: {s}\n", .{@errorName(err)});
                 try stderr.flush();
                 return @backingInt(zinc.config.ExitCode.usage);
             };
@@ -99,7 +99,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (std.mem.eql(u8, cmd, "pack")) {
         if (args.len < 4) {
-            try stderr.print("usage: zinc pack <out.qpk> <shard1.safetensors> [shard2...]   (experimental: the engine cannot load .qpk yet)\n", .{});
+            try stderr.print("usage: zn pack <out.qpk> <shard1.safetensors> [shard2...]   (experimental: the engine cannot load .qpk yet)\n", .{});
             try stderr.flush();
             return @backingInt(zinc.config.ExitCode.usage);
         }
@@ -113,7 +113,7 @@ pub fn main(init: std.process.Init) !u8 {
         const ram_gib = zinc.preflight.probeTotalRamGib(io);
         const profile = zinc.packer.planBudget(ram_gib);
         const st = try zinc.packer.packShards(io, arena, shards.items, out_qpk, profile, delete_shards);
-        try stdout.print("zinc pack ({s}, {d:.1} GiB RAM): {d} shards -> {d} tensors (BP2:{d} BP3:{d} Q4:{d} PLE:{d} FP16:{d}), {d} bytes -> {s}\n", .{
+        try stdout.print("zn pack ({s}, {d:.1} GiB RAM): {d} shards -> {d} tensors (BP2:{d} BP3:{d} Q4:{d} PLE:{d} FP16:{d}), {d} bytes -> {s}\n", .{
             profile.label, ram_gib, st.shards_processed, st.tensors_packed, st.bp2_tensors, st.bp3_tensors, st.q4_tensors, st.ple_tensors, st.fp16_tensors, st.output_bytes, out_qpk,
         });
         try stdout.flush();
@@ -133,7 +133,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "inspect")) {
         if (args.len < 3) return @backingInt(zinc.config.ExitCode.usage);
         zinc.qpk.inspect(io, arena, stdout, args[2]) catch |err| {
-            try stderr.print("zinc: invalid pack '{s}' ({s})\n", .{ args[2], @errorName(err) });
+            try stderr.print("zn: invalid pack '{s}' ({s})\n", .{ args[2], @errorName(err) });
             try stderr.flush();
             return @backingInt(zinc.config.ExitCode.pack_invalid);
         };
@@ -152,7 +152,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
-    try stderr.print("zinc: unknown command '{s}'\n", .{cmd});
+    try stderr.print("zn: unknown command '{s}'\n", .{cmd});
     try stderr.flush();
     return @backingInt(zinc.config.ExitCode.usage);
 }

@@ -1,4 +1,4 @@
-//! `zinc bench mtp`: the MTP head at the real shapes with random weights (~2.8 GB of RAM,
+//! `zn bench mtp`: the MTP head at the real shapes with random weights (~2.8 GB of RAM,
 //! ~0.6 GB of VRAM; no model files): what a draft and a teacher-forced entry cost on the
 //! head's device step, where that time goes, and the host head for comparison.
 const std = @import("std");

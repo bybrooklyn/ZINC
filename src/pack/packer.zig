@@ -366,7 +366,7 @@ fn writeSyntheticShard(io: std.Io, alloc: std.mem.Allocator, path: []const u8, n
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = file_buf });
 }
 
-test "zinc pack: multi-shard streaming pack with BP2/BP3/Q4/FP16 + shard cleanup" {
+test "zn pack: multi-shard streaming pack with BP2/BP3/Q4/FP16 + shard cleanup" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 

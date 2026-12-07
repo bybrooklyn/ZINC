@@ -48,7 +48,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const exe = b.addExecutable(.{
-        .name = "zinc",
+        .name = "zn",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -62,7 +62,7 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
-    b.step("run", "Run zinc").dependOn(&run_cmd.step);
+    b.step("run", "Run zn").dependOn(&run_cmd.step);
 
     const preflight_cmd = b.addRunArtifact(exe);
     preflight_cmd.step.dependOn(b.getInstallStep());

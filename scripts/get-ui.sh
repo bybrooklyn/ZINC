@@ -25,7 +25,7 @@ cp -R "$ui/apps/chat/dist/." "$staging/"
 git -C "$work/repo" show "$commit:LICENSE" > "$staging/LICENSE.txt"
 
 # Keep the old install available if the final move fails. A running server
-# holds the old directory open, so restart zinc serve after an update.
+# holds the old directory open, so restart zn serve after an update.
 destination="$HOME/.zinc/ui"
 if [[ -e "$destination" || -L "$destination" ]]; then
     backup=$(mktemp -d "$HOME/.zinc/.ui-backup.XXXXXXXX")

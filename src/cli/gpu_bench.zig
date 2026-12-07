@@ -1,4 +1,4 @@
-//! `zinc bench gpu`: the int8 x int8 matvec on random matrices in the decode shapes, timed
+//! `zn bench gpu`: the int8 x int8 matvec on random matrices in the decode shapes, timed
 //! per call. Needs no model and little RAM, so kernel changes can be compared on their own.
 const std = @import("std");
 const engine = @import("../engine/model.zig");
@@ -12,7 +12,7 @@ const shapes = [_][2]usize{
 
 pub fn run(gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     const gpu = engine.Gpu.init(gpa, 0) catch {
-        try out.writeAll("zinc bench gpu: no CUDA GPU\n");
+        try out.writeAll("zn bench gpu: no CUDA GPU\n");
         return 1;
     };
     defer gpu.deinit();

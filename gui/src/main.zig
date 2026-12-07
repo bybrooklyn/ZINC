@@ -547,7 +547,7 @@ const App = struct {
         if (dvui.checkbox(@src(), &dark, "Dark mode", .{ .margin = .{ .h = 24 } })) self.toggleTheme();
 
         heading(@src(), "Server");
-        input(@src(), "zinc binary", &self.settings.binary, null, false);
+        input(@src(), "zn binary", &self.settings.binary, null, false);
         input(@src(), "Model directory", &self.settings.model, "Required", false);
         input(@src(), "Port", &self.settings.port, null, true);
         _ = dvui.spacer(@src(), .{ .min_size_content = .{ .h = 16 } });

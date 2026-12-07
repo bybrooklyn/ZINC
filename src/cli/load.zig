@@ -35,47 +35,47 @@ pub fn modelFile(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, ckpt: *c
 /// For commands that read the BF16 experts (quant, calib, mtp-accept).
 pub fn needRaw(ckpt: *const engine.Checkpoint, what: []const u8, out: *std.Io.Writer) !void {
     if (!isPackage(ckpt)) return;
-    try out.print("zinc {s}: needs the raw checkpoint (BF16 experts), not a ZIR package\n", .{what});
+    try out.print("zn {s}: needs the raw checkpoint (BF16 experts), not a ZIR package\n", .{what});
     return error.NeedsRawCheckpoint;
 }
 
 /// Open the checkpoint in `dir` and build the model; on failure says why on `out`.
 pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: []const u8, ckpt: *engine.Checkpoint, out: *std.Io.Writer) !engine.Model {
     ckpt.* = open(io, gpa, dir) catch |e| {
-        try out.print("zinc: cannot open the checkpoint in '{s}' ({s}) {s}\n", .{ dir, @errorName(e), engine.diag.last });
+        try out.print("zn: cannot open the checkpoint in '{s}' ({s}) {s}\n", .{ dir, @errorName(e), engine.diag.last });
         return e;
     };
     errdefer ckpt.deinit();
     const cfg = modelFile(io, arena, dir, ckpt, &.{"config.json"}) orelse {
-        try out.print("zinc: no config.json in '{s}'\n", .{dir});
+        try out.print("zn: no config.json in '{s}'\n", .{dir});
         return error.FileNotFound;
     };
     var m = engine.Model.init(gpa, ckpt, cfg) catch |e| {
-        try out.print("zinc: cannot load the model: {s} ({s})\n", .{ @errorName(e), engine.diag.last });
+        try out.print("zn: cannot load the model: {s} ({s})\n", .{ @errorName(e), engine.diag.last });
         return e;
     };
     errdefer m.deinit();
     try pleCodecEnv(&m, out);
     if (isPackage(ckpt)) for ([_][]const u8{ "vision", "mtp" }) |c| {
-        if (!mount.present(ckpt, c)) try out.print("zinc: the package has no {s} component\n", .{c});
+        if (!mount.present(ckpt, c)) try out.print("zn: the package has no {s} component\n", .{c});
     };
     return m;
 }
 
 /// ZINC_PLE_CODEC=q8|q4 (q8g128|q4g32): BF16 PLE rows go through that row codec as read,
-/// the values a package with those tables gives (so zinc kld can compare without one).
+/// the values a package with those tables gives (so zn kld can compare without one).
 fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
     const v = std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse return);
     if (v.len == 0 or std.mem.eql(u8, v, "bf16")) return;
     const codec = rowq.Codec.parse(v) orelse {
-        try out.print("zinc: ZINC_PLE_CODEC={s}: use q8, q4 or bf16\n", .{v});
+        try out.print("zn: ZINC_PLE_CODEC={s}: use q8, q4 or bf16\n", .{v});
         return error.InvalidArgument;
     };
     for (m.layers) |*l| if (l.ple) |*p| ple.setRecode(p, codec) catch |e| {
-        try out.print("zinc: ZINC_PLE_CODEC: {s} (a package's PLE tables are used as they are)\n", .{@errorName(e)});
+        try out.print("zn: ZINC_PLE_CODEC: {s} (a package's PLE tables are used as they are)\n", .{@errorName(e)});
         return e;
     };
-    try out.print("zinc: PLE rows re-encoded as {s} when read (ZINC_PLE_CODEC)\n", .{@tagName(codec)});
+    try out.print("zn: PLE rows re-encoded as {s} when read (ZINC_PLE_CODEC)\n", .{@tagName(codec)});
 }
 
 /// The experts file to use: `flag` if given ("none" means the original BF16 experts),
@@ -95,7 +95,7 @@ pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint
     if (ckpt.experts) |e| {
         const f = flag orelse return try attach(io, ckpt, m, e.bytes, "the package", out);
         if (std.mem.eql(u8, f, "none")) {
-            try out.writeAll("zinc: a ZIR package has no BF16 experts (--experts none needs the raw checkpoint)\n");
+            try out.writeAll("zn: a ZIR package has no BF16 experts (--experts none needs the raw checkpoint)\n");
             return error.NoBf16Experts;
         }
         return try experts(io, ckpt, m, f, out);
@@ -104,11 +104,11 @@ pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint
     return try experts(io, ckpt, m, path, out);
 }
 
-/// Map an experts file from `zinc quant` and use it for every layer.
+/// Map an experts file from `zn quant` and use it for every layer.
 /// Returns the file's bytes (its header identifies it, e.g. for cache keys).
 pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     const mapped = ckpt.mapFile(io, path) catch |e| {
-        try out.print("zinc: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
+        try out.print("zn: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
     };
     return attach(io, ckpt, m, mapped, path, out);
@@ -119,17 +119,17 @@ fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []cons
     const bytes = if (try lockExperts(mapped, out)) mapped else toRam(io, ckpt, mapped, out) catch mapped;
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
         engine.bpx.attach(m, bytes) catch |e| {
-            try out.print("zinc: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
+            try out.print("zn: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
             return e;
         };
-        try out.print("zinc: experts from {s}: bitplane (gate_up 3-bit, down 4-bit, AVX-512 kernels), {d:.2} GiB\n", .{ path, @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+        try out.print("zn: experts from {s}: bitplane (gate_up 3-bit, down 4-bit, AVX-512 kernels), {d:.2} GiB\n", .{ path, @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
         return bytes;
     }
     const l = engine.xfile.attach(m, bytes) catch |e| {
-        try out.print("zinc: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
+        try out.print("zn: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
         return e;
     };
-    try out.print("zinc: experts from {s}: gate_up {s}, down {s}, {d:.2} GiB\n", .{ path, name(l.gate_up), name(l.down), @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+    try out.print("zn: experts from {s}: gate_up {s}, down {s}, {d:.2} GiB\n", .{ path, name(l.gate_up), name(l.down), @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
     return bytes;
 }
 
@@ -168,7 +168,7 @@ fn toRam(io: std.Io, ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Wr
     } else {
         const avail = availableRam(io);
         if (avail < file.len + (4 << 30)) {
-            try out.print("zinc: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)});
+            try out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)});
             return error.Off;
         }
     }
@@ -201,7 +201,7 @@ fn toRam(io: std.Io, ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Wr
         break :blk null;
     };
     for (ts) |t| if (t) |th| th.join();
-    try out.print("zinc: experts copied to RAM on 2 MB pages in {d:.1}s\n", .{monoSecs() - t0});
+    try out.print("zn: experts copied to RAM on 2 MB pages in {d:.1}s\n", .{monoSecs() - t0});
     try ckpt.mappings.append(ckpt.arena.allocator(), raw); // last: nothing fails after it
     return dst[0..file.len];
 }
@@ -272,11 +272,11 @@ fn lockExperts(bytes: []const u8, out: *std.Io.Writer) !bool {
     const MLOCK_ONFAULT = 1;
     const rc = std.os.linux.syscall3(.mlock2, @intFromPtr(bytes.ptr), bytes.len, MLOCK_ONFAULT);
     if (std.os.linux.errno(rc) == .SUCCESS) {
-        try out.writeAll("zinc: experts locked in RAM as they load\n");
+        try out.writeAll("zn: experts locked in RAM as they load\n");
         try out.flush();
         return true;
     }
-    try out.print("zinc: could not lock the experts in RAM ({s}); copying them instead. Raising the limit skips the copy:\n" ++
+    try out.print("zn: could not lock the experts in RAM ({s}); copying them instead. Raising the limit skips the copy:\n" ++
         "  /etc/security/limits.conf:  {s} - memlock 16777216   (16 GiB in KiB; then log in again)\n", .{ @tagName(std.os.linux.errno(rc)), std.mem.span(std.c.getenv("USER") orelse "youruser") });
     try out.flush();
     return false;

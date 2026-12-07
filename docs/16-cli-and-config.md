@@ -2,7 +2,7 @@
 
 One binary, `quarry`, no daemon, no network, no plugin system. Every command either measures something or refuses to.
 
-**Superseded 2026-12-06; status 2026-12-07.** The binary is `zinc` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `gate`, `zir build` / `zir verify` (docs/23), `tokenize`, `preflight`, `pull`, `pull --mtp` (the base model's MTP head only), `mtp-accept`, `vision-check`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench` (also `bench gpu`: int8 matvec and prefill GEMM on random matrices; `bench experts`: the expert phase without a model, decode and prefill), `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`, `opencode`. `gen`, `serve`, `kld` and `gate` take `--model` as a checkpoint directory or a verified ZIR package. Options are flags and environment variables (`ZINC_*`); `zinc wizard` saves devices, ASCII mode and context length in `~/.zinc/config.json` (JSON, schema 2), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below, `preflight`, `inspect`, a `.qpk`-writing `pack` and a `gate` were built; `zinc gate` takes a model and reference logits, not a pack, and exits 3 on a hard fail. The exit-code table matches `src/config.zig`. Kept as the original spec.
+**Superseded 2026-12-06; status 2026-12-07.** The binary is `zinc` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `gate`, `zir build` / `zir verify` (docs/23), `tokenize`, `preflight`, `pull`, `pull --mtp` (the base model's MTP head only), `mtp-accept`, `vision-check`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench` (also `bench gpu`: int8 matvec and prefill GEMM on random matrices; `bench experts`: the expert phase without a model, decode and prefill), `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`, `opencode`. `gen`, `serve`, `kld` and `gate` take `--model` as a checkpoint directory or a verified ZIR package. Options are flags and environment variables (`ZINC_*`); `zn wizard` saves devices, ASCII mode and context length in `~/.zinc/config.json` (JSON, schema 2), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below, `preflight`, `inspect`, a `.qpk`-writing `pack` and a `gate` were built; `zn gate` takes a model and reference logits, not a pack, and exits 3 on a hard fail. The exit-code table matches `src/config.zig`. Kept as the original spec.
 
 ## 0. What is built: environment variables and request options (2026-12-07)
 
@@ -215,7 +215,7 @@ Three rules, because a memory-hungry tool that lies about its footprint is worse
 
 ## 5. What there is deliberately no command for
 
-- ~~**No `serve`.**~~ Built: `zinc serve` (OpenAI chat, Anthropic messages, Responses), one request generating at a time; agents need it.
-- ~~**No `download`.**~~ Built: `zinc pull` (resumable download from Hugging Face; compiled, not yet exercised).
+- ~~**No `serve`.**~~ Built: `zn serve` (OpenAI chat, Anthropic messages, Responses), one request generating at a time; agents need it.
+- ~~**No `download`.**~~ Built: `zn pull` (resumable download from Hugging Face; compiled, not yet exercised).
 - **No `export`.** The pack is the format. If another tool wants the weights, it can read the spec.
 - **No `convert`.** No GGUF in either direction (D1).

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# zinc native installer: installs Zig locally, compiles zinc with -Dcpu=native,
+# ZInC native installer: installs Zig locally, compiles zn with -Dcpu=native,
 # runs hardware preflight, and guides model + coding-agent setup.
 
 if [[ ! -e "$HOME/.zinc" && -d "$HOME/.q4z" ]]; then
@@ -19,14 +19,14 @@ step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 ARCH="$(uname -m)"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 if [ "$OS" != "linux" ]; then
-  echo "zinc: Linux installer only for now (Windows install.ps1 coming next)." >&2
+  echo "zn: Linux installer only for now (Windows install.ps1 coming next)." >&2
   exit 1
 fi
 
 case "$ARCH" in
   x86_64|amd64) ZIG_ARCH="x86_64" ;;
   aarch64|arm64) ZIG_ARCH="aarch64" ;;
-  *) echo "zinc: unsupported CPU arch '$ARCH'" >&2; exit 1 ;;
+  *) echo "zn: unsupported CPU arch '$ARCH'" >&2; exit 1 ;;
 esac
 
 mkdir -p "$ZINC_HOME/toolchain" "$ZINC_HOME/models" "$ZINC_BIN_DIR"
@@ -53,40 +53,46 @@ if [ -z "$ZIG_BIN" ]; then
 fi
 echo "Using: $("$ZIG_BIN" version) ($ZIG_BIN)"
 
-step "2/4 Building zinc with -Dcpu=native --release=fast"
+step "2/4 Building zn with -Dcpu=native --release=fast"
 SRC_DIR="$(pwd)"
 if [ ! -f "$SRC_DIR/build.zig" ]; then
   SRC_DIR="$ZINC_HOME/src"
   if [ -d "$SRC_DIR/.git" ]; then
     git -C "$SRC_DIR" pull --ff-only
   else
-    git clone --depth 1 https://github.com/bybrooklyn/zinc.git "$SRC_DIR"
+    git clone --depth 1 https://github.com/bybrooklyn/ZInC.git "$SRC_DIR"
   fi
 fi
 (cd "$SRC_DIR" && "$ZIG_BIN" build -Dcpu=native --release=fast)
-install -m 755 "$SRC_DIR/zig-out/bin/zinc" "$ZINC_BIN_DIR/zinc"
-echo "Installed: $ZINC_BIN_DIR/zinc"
+install -m 755 "$SRC_DIR/zig-out/bin/zn" "$ZINC_BIN_DIR/zn"
+echo "Installed: $ZINC_BIN_DIR/zn"
+# the command was `zinc` (and `q4z` before it): drop the old q4z, keep `zinc` as a link for this release
+rm -f "$ZINC_BIN_DIR/q4z"
+if [ -e "$ZINC_BIN_DIR/zinc" ] || [ -L "$ZINC_BIN_DIR/zinc" ]; then
+  ln -sfn zn "$ZINC_BIN_DIR/zinc"
+  echo "Linked: $ZINC_BIN_DIR/zinc -> zn (the old name; it goes away next release)"
+fi
 
 step "3/4 Running hardware preflight"
-"$ZINC_BIN_DIR/zinc" preflight --no-bench || true
+"$ZINC_BIN_DIR/zn" preflight --no-bench || true
 
 step "4/4 Setup: model, experts, MTP head, devices, context, coding agents"
 # the wizard reads answers from the terminal, so it works under `curl ... | bash` too
 if [ -r /dev/tty ] && [ -w /dev/tty ]; then
-  "$ZINC_BIN_DIR/zinc" wizard </dev/tty || true
+  "$ZINC_BIN_DIR/zn" wizard </dev/tty || true
 else
   cat <<EOF
 
-No terminal to ask questions on; run the setup later with:  zinc wizard
-It downloads $MODEL_REPO (zinc pull), builds the experts file (zinc calib, zinc quant
---bitplane), fetches the MTP head (zinc pull --mtp) and picks devices and context.
-Then:  zinc serve   and   zinc claude | codex | opencode | pi
+No terminal to ask questions on; run the setup later with:  zn wizard
+It downloads $MODEL_REPO (zn pull), builds the experts file (zn calib, zn quant
+--bitplane), fetches the MTP head (zn pull --mtp) and picks devices and context.
+Then:  zn serve   and   zn claude | codex | opencode | pi
 
 EOF
 fi
 
-if ! command -v zinc >/dev/null 2>&1; then
+if ! command -v zn >/dev/null 2>&1; then
   echo "Tip: add ~/.local/bin to your PATH:"
   echo '  export PATH="$HOME/.local/bin:$PATH"'
 fi
-bold "zinc install complete."
+bold "ZInC install complete."

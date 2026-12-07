@@ -27,7 +27,7 @@ src/
 tools/golden/   NumPy oracle, transformers check, tokenizer comparison, vision reference
 tools/gate/     held-out gate texts and thresholds
 tools/needle.py long-context check
-gui/            desktop client for zinc serve (PR #6)
+gui/            desktop client for zn serve (PR #6)
 ```
 
 Language split held: Zig for control, C for kernels and oracles, PTX built from CUDA C, hand-written assembly for BP3/BP2 (`src/cpu/*_zen5.S`).
@@ -36,30 +36,30 @@ Language split held: Zig for control, C for kernels and oracles, PTX built from 
 
 | Milestone | Plan | Status 2026-12-06 (2026-12-07 in italics) |
 |---|---|---|
-| M0 Preflight | measure, print tier, refuse | **Built** (`zinc preflight`). Refusal is not enforced by `gen`/`serve`. |
+| M0 Preflight | measure, print tier, refuse | **Built** (`zn preflight`). Refusal is not enforced by `gen`/`serve`. |
 | M1 Pack skeleton | `.qpk` round-trip | Built, then **abandoned**: the engine reads safetensors directly plus an experts file. |
-| M2 Quantizer + `gemv_bp3` | GPTQ, ≥150 GMAC/s/core | **Built differently**: fitted scales + importance weighting (`zinc calib`, `--imatrix`), no GPTQ/rotation. Kernels 176–189 GMAC/s/core in L2, bit-exact with oracles. |
+| M2 Quantizer + `gemv_bp3` | GPTQ, ≥150 GMAC/s/core | **Built differently**: fitted scales + importance weighting (`zn calib`, `--imatrix`), no GPTQ/rotation. Kernels 176–189 GMAC/s/core in L2, bit-exact with oracles. |
 | M3 One layer | layer-0 KLD < 0.01 | Skipped; checked whole-model instead. |
 | M4 Full CPU model | PPL within 2% on 100K tokens | **Built**: forward pass matches the NumPy oracle, which matches transformers. Bitplane experts: ppl 6.357 vs 6.340 (0.3%) on 511 positions only, KL 0.108, 86.5% top-1. |
 | M5 GPU prefill | 16K chunks, TTFT@16K < 30 s | **Built differently**: 512-token layer-major chunks, batched GPU trunk, GDN recurrence on GPU, experts on CPU. 65 tok/s at 1,275 tokens. *Since: tiled int8 GEMM, chunk-parallel GDN, batched CPU expert GEMM, tiled indexer; benchmarks only, not timed on the real model.* |
 | M6 Split dispatch + cache | measured hit rate | **Not built** as planned. No VRAM to spare (`21`). Decode instead: trunk resident on GPU, experts on CPU, best 30.9 tok/s. *A small VRAM expert cache exists (`xcache.zig`): 3–4 experts a layer here, 14–22% of expert uses, no speedup above the noise.* |
 | M7 4-bit KV, indexer, 1M | needle@1M ≥ 0.98 | **Not built**: KV is BF16; sparse attention checked on the tiny model only. *NVFP4 KV opt-in (`ZINC_KV=nvfp4`) and a tiled prefill indexer exist, tiny model only; no needle or 1M run.* |
 | M8 Prefix store | byte-identical restore | **Built differently**: prompt snapshots in memory and on disk (`~/.zinc/cache`), not content-addressed pages. *KV now in refcounted 256-token pages shared between snapshots (memory only), logits bit-identical to the contiguous layout.* |
-| M9 Replay, gate, recert | | **Not built.** `zinc kld` is the only quality gate. *`zinc gate` built (docs/04); by the `zinc kld` figure (KL 0.108) the current experts fail it; not yet run on the real model. No replay, no recert.* |
+| M9 Replay, gate, recert | | **Not built.** `zn kld` is the only quality gate. *`zn gate` built (docs/04); by the `zn kld` figure (KL 0.108) the current experts fail it; not yet run on the real model. No replay, no recert.* |
 
-Also built, not in the plan: `zinc serve` (OpenAI chat, Anthropic messages, Responses for Codex; threaded, keep-alives, resumable prefill), agent launchers, tokenizer matching HF on 114 files, GUI. Codex fixed a planted bug end to end on the real model. Since (2026-12-07, tiny model or synthetic tests only): image input end to end, MTP drafting (opt-in), ZIR packages (build, verify, load), `zinc wizard` (the whole setup), server hardening (Host/Origin, limits, deadlines, optional API key, per-request PRNG), MIT OR Apache-2.0 license.
+Also built, not in the plan: `zn serve` (OpenAI chat, Anthropic messages, Responses for Codex; threaded, keep-alives, resumable prefill), agent launchers, tokenizer matching HF on 114 files, GUI. Codex fixed a planted bug end to end on the real model. Since (2026-12-07, tiny model or synthetic tests only): image input end to end, MTP drafting (opt-in), ZIR packages (build, verify, load), `zn wizard` (the whole setup), server hardening (Host/Origin, limits, deadlines, optional API key, per-request PRNG), MIT OR Apache-2.0 license.
 
 ## 3. What remains, in order
 
 1. **Memlock**: when the lock fails the experts are now copied into RAM (decode 10-29 tok/s on the loaded desktop, 4-8 before); measure with the lock held once the limit is raised.
 2. **GPU kernel time** (~12 ms a token): the medium int8 shapes on the block kernel (512x2048 at 67 GB/s), then fewer launches (merge matrices that share an input: GDN qkv/z/a/b, hyper down/inject). *Done or dropped: matrices sharing an input run as one launch, ~240 launches a token fewer; the medium-shape kernels tried gave nothing (`21`). Not timed on the real model.*
 3. **Attention core and PLE on the GPU**: fewer round trips per token (`09` item 2). *Deprioritized 2026-12-07: the attention core costs ~1 ms a token; PLE now makes one round trip.*
-4. **MTP from the base model's head** (PR #9, merged): fetch the head, measure acceptance with `zinc mtp-accept`, then decide. *Fetching (`pull --mtp`) and drafting (`--mtp FILE`) are built; acceptance and speed are what remain.*
+4. **MTP from the base model's head** (PR #9, merged): fetch the head, measure acceptance with `zn mtp-accept`, then decide. *Fetching (`pull --mtp`) and drafting (`--mtp FILE`) are built; acceptance and speed are what remain.*
 5. **Long context on the real model**: needle runs, then a long agent session.
 6. **VRAM expert cache**: built (routing measured as concentrated, `09` item 3); pays only with more free VRAM (`21`).
 7. **A full Claude Code session** against the real model; opencode and pi end to end.
-8. **`zinc pull --run`** exercised; install scripts re-tested.
-9. **Real-model checks of the 2026-12-07 work**: `zinc gate`, prefill timing (`22` PF-01), `zinc vision-check`, NVFP4 KV quality, a ZIR package built from the real model.
+8. **`zn pull --run`** exercised; install scripts re-tested.
+9. **Real-model checks of the 2026-12-07 work**: `zn gate`, prefill timing (`22` PF-01), `zn vision-check`, NVFP4 KV quality, a ZIR package built from the real model.
 
 ## 4. What must not be built yet
 
@@ -76,4 +76,4 @@ Also built, not in the plan: `zinc serve` (OpenAI chat, Anthropic messages, Resp
 
 1. **No milestone without a number.** Still the rule.
 2. **Every kernel has an oracle before it has an optimisation.** Held for BP2/BP3/Q4 and the CUDA kernels (CPU parity tests).
-3. **Artifacts are regenerable.** The experts file is re-made by `zinc quant` from the checkpoint; there is no compatibility promise.
+3. **Artifacts are regenerable.** The experts file is re-made by `zn quant` from the checkpoint; there is no compatibility promise.

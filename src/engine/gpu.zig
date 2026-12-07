@@ -351,7 +351,7 @@ pub const Gpu = struct {
         };
         self.run(w, m, n, x, y) catch |e| {
             self.failed = true;
-            std.debug.print("zinc: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
+            std.debug.print("zn: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
             return false;
         };
         return true;
@@ -427,7 +427,7 @@ pub const Gpu = struct {
         for (ms, 0..) |m, i| ws[i] = self.findHit(m) orelse return false;
         self.runMany(ws[0..ms.len], ms, n, x, ys) catch |e| {
             self.failed = true;
-            std.debug.print("zinc: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
+            std.debug.print("zn: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
             return false;
         };
         return true;
@@ -625,7 +625,7 @@ pub const Gpu = struct {
         var nn: u32 = @intCast(n);
         var gl: u32 = w.gl;
         var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &nn, &gl };
-        // enough 64-row x 32-token blocks to fill the GPU (zinc bench gpu: 256x8192 at 256
+        // enough 64-row x 32-token blocks to fill the GPU (zn bench gpu: 256x8192 at 256
         // tokens 1090 -> 152 us; 4x8192 is slower on the GEMM at any count)
         const blocks = (m.rows + 63) / 64 * ((n + 31) / 32);
         if (w.q8 and !w.fact and self.act8 and m.cols % 64 == 0 and m.rows >= 256 and blocks >= 16 and !gemm_off) {

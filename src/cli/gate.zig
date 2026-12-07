@@ -1,4 +1,4 @@
-//! zinc gate: KL against saved BF16 references over several sets, judged by docs/04's gates.
+//! zn gate: KL against saved BF16 references over several sets, judged by docs/04's gates.
 const std = @import("std");
 const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
@@ -9,9 +9,9 @@ pub const check = @import("gate_check.zig");
 pub const report = @import("gate_report.zig");
 
 const usage =
-    \\usage: zinc gate --model DIR|PACKAGE [--experts FILE|none] --refs DIR [--json OUT]
+    \\usage: zn gate --model DIR|PACKAGE [--experts FILE|none] --refs DIR [--json OUT]
     \\                [--thresholds FILE] [--threads N] [--gpu auto|off|N]
-    \\  Compares the model with each REFS/<set>.logits (from zinc kld --save) and judges
+    \\  Compares the model with each REFS/<set>.logits (from zn kld --save) and judges
     \\  KL, top-1 and top-5 against the thresholds (docs/04's gates by default).
     \\  Exit 0: passed (targets may be missed), 3: a hard fail, 1: usage, 4: cannot run.
     \\
@@ -183,7 +183,7 @@ fn fail(out: *std.Io.Writer) !u8 {
 }
 
 fn failMsg(out: *std.Io.Writer, comptime f: []const u8, arg: []const u8) !u8 {
-    try out.print("zinc gate: " ++ f ++ "\n", .{arg});
+    try out.print("zn gate: " ++ f ++ "\n", .{arg});
     return fail(out);
 }
 

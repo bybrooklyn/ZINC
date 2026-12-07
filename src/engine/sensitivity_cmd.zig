@@ -6,7 +6,7 @@ const kld = @import("../cli/kld.zig");
 const load = @import("../cli/load.zig");
 
 const usage =
-    \\usage: zinc sensitivity --model DIR --text FILE --out JSON
+    \\usage: zn sensitivity --model DIR --text FILE --out JSON
     \\  [--tokens 128] [--batch 32] [--threads 4] [--kl-budget 0.02]
     \\  [--shortlist 4] [--screen-error 0.20]
     \\  Runs on CPU. Repeat the same command to resume from JSON.

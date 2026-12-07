@@ -5,9 +5,9 @@ const gpu_opt = @import("gpu_opt.zig");
 const bpe = @import("../tok/bpe.zig");
 
 const usage =
-    \\usage: zinc kld --model DIR --text FILE --save REF [--tokens N] [--batch N] [--threads N] [--gpu auto|off|N]
-    \\       zinc kld --model DIR --experts FILE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
-    \\       zinc kld --model PACKAGE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
+    \\usage: zn kld --model DIR --text FILE --save REF [--tokens N] [--batch N] [--threads N] [--gpu auto|off|N]
+    \\       zn kld --model DIR --experts FILE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
+    \\       zn kld --model PACKAGE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
     \\  Default batch: 32. Batch 1 uses per-token decode. Device-resident decode uses batch 1.
     \\  The first runs the original weights over the text and saves their logits (1 MB a token);
     \\  the others run with the experts file (or the ZIR package) and report KL, top-token
@@ -51,7 +51,7 @@ fn top5(x: []const f32) [5]usize {
     return t;
 }
 
-/// One comparison: the Report zinc kld prints, plus top-5 agreement and non-finite logits.
+/// One comparison: the Report zn kld prints, plus top-5 agreement and non-finite logits.
 pub const Result = struct {
     rep: engine.kld.Report = .{},
     top5_has: usize = 0, // the reference's top token is in this model's top 5
@@ -270,7 +270,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     if (comparing and o.experts == null and !load.isPackage(&ckpt)) return bad(out);
     if (saving) load.needRaw(&ckpt, "kld --save", out) catch return fail(out);
     if (saving and !std.mem.eql(u8, @import("gate.zig").pleCodec(&model), "bf16")) {
-        try out.print("zinc kld: the reference needs BF16 PLE rows (unset ZINC_PLE_CODEC)\n", .{});
+        try out.print("zn kld: the reference needs BF16 PLE rows (unset ZINC_PLE_CODEC)\n", .{});
         return fail(out);
     }
 
@@ -279,15 +279,15 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     if (comparing) {
         _ = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
         ref = ckpt.mapFile(io, o.ref.?) catch {
-            try out.print("zinc kld: cannot open '{s}'\n", .{o.ref.?});
+            try out.print("zn kld: cannot open '{s}'\n", .{o.ref.?});
             return fail(out);
         };
         if (ref.len < @sizeOf(Header)) {
-            try out.print("zinc kld: '{s}' is too short\n", .{o.ref.?});
+            try out.print("zn kld: '{s}' is too short\n", .{o.ref.?});
             return fail(out);
         }
         const ids = refIds(ref, model.cfg.vocab_size, fp) orelse {
-            try out.print("zinc kld: '{s}' is not reference logits for this model\n", .{o.ref.?});
+            try out.print("zn kld: '{s}' is not reference logits for this model\n", .{o.ref.?});
             return fail(out);
         };
         positions = ids.len - 1;
@@ -319,7 +319,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
         const text = try std.Io.Dir.cwd().readFileAlloc(io, o.text.?, arena, .limited(64 << 20));
         const all = try tok.encode(arena, text);
         if (all.len < tokens) {
-            try out.print("zinc kld: the text is only {d} tokens\n", .{all.len});
+            try out.print("zn kld: the text is only {d} tokens\n", .{all.len});
             return fail(out);
         }
         const f = try std.Io.Dir.cwd().createFile(io, o.save.?, .{ .truncate = true });

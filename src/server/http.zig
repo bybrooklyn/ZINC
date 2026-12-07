@@ -685,7 +685,7 @@ fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api,
     defer arena.deinit();
     const prompt = try chat.encode(arena.allocator(), api, body, opts);
     if (opts.ascii_only) {
-        std.debug.print("zinc serve: ASCII-only input: {d} dropped, {d} replaced\n", .{
+        std.debug.print("zn serve: ASCII-only input: {d} dropped, {d} replaced\n", .{
             prompt.ascii_stats.dropped, prompt.ascii_stats.replaced,
         });
     }
@@ -1015,7 +1015,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         if (!hasModel(cfg)) return .{
             .status = "503 Service Unavailable",
             .content_type = "application/json",
-            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"No model loaded. Start with: zinc serve --model <checkpoint dir>\"}}"),
+            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"No model loaded. Start with: zn serve --model <checkpoint dir>\"}}"),
         };
         request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
@@ -1429,7 +1429,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     if (std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) < 0) return error.BindFailed;
     if (std.c.listen(sock, 32) < 0) return error.ListenFailed;
 
-    try out.print("zinc serve: listening on http://{d}.{d}.{d}.{d}:{d} (OpenAI /v1 + Anthropic /v1/messages)\n", .{
+    try out.print("zn serve: listening on http://{d}.{d}.{d}.{d}:{d} (OpenAI /v1 + Anthropic /v1/messages)\n", .{
         cfg.host[0], cfg.host[1], cfg.host[2], cfg.host[3], cfg.port,
     });
     try out.flush();
