@@ -25,6 +25,7 @@ pub const Error = config.Error;
 pub const LayerKind = config.LayerKind;
 pub const Checkpoint = checkpoint.Checkpoint;
 pub const State = state.State;
+pub const DecodeProfile = state.DecodeProfile;
 pub const Mtp = @import("mtp.zig").Mtp;
 pub const vision = @import("vision.zig");
 pub const image = @import("image.zig");
@@ -308,7 +309,12 @@ pub const Model = struct {
 
     pub fn stepWithOutput(self: *const Model, st: *State, token: u32, want_logits: bool, output: ?RestrictedOutput) !?[]const f32 {
         if (st.dev) |d| {
-            if (st.trace == null) return d.step(self, st, token, want_logits, output);
+            if (st.trace == null) {
+                const start = st.decodeNow();
+                defer st.timeDecode(.device, start);
+                if (st.decode_profile) |profile| profile.device_calls += 1;
+                return d.step(self, st, token, want_logits, output);
+            }
         }
         const c = &self.cfg;
         const H = c.hidden_size;
@@ -333,27 +339,44 @@ pub const Model = struct {
         const sp = &st.step_prof;
         for (self.layers, st.layers, 0..) |*layer, *ls, li| {
             var t = now();
+            var phase_start = st.decodeNow();
             if (layer.ple) |*p| ple.step(c, st, p, &ls.ple.?, token);
             var u = now();
             sp.ple += u - t;
+            st.timeDecode(.ple, phase_start);
 
+            phase_start = st.decodeNow();
             hyper.pre(c, st, &layer.attn_hc, st.x[0..H], st.inj);
             t = now();
             sp.hyper += t - u;
+            st.timeDecode(.hyper, phase_start);
+            phase_start = st.decodeNow();
             switch (layer.kind) {
-                .linear_attention => gdn.step(c, st, &layer.gdn.?, &ls.gdn.?, st.x[0..H], st.y[0..H]),
-                .indexed_attention => try attn.step(c, st, &layer.attn.?, &ls.attn.?, li, st.x[0..H], st.y[0..H]),
+                .linear_attention => {
+                    gdn.step(c, st, &layer.gdn.?, &ls.gdn.?, st.x[0..H], st.y[0..H]);
+                    st.timeDecode(.gdn, phase_start);
+                },
+                .indexed_attention => {
+                    try attn.step(c, st, &layer.attn.?, &ls.attn.?, li, st.x[0..H], st.y[0..H]);
+                    st.timeDecode(.attn, phase_start);
+                },
             }
+            phase_start = st.decodeNow();
             hyper.inject(st.streams, st.y[0..H], st.inj);
             u = now();
             sp.mixer += u - t;
+            st.timeDecode(.hyper, phase_start);
 
+            phase_start = st.decodeNow();
             hyper.pre(c, st, &layer.mlp_hc, st.x[0..H], st.inj);
             t = now();
             sp.hyper += t - u;
+            st.timeDecode(.hyper, phase_start);
             moe.step(c, st, &layer.moe, li, st.x[0..H], st.y[0..H]);
+            const post_moe = st.decodeNow();
             hyper.inject(st.streams, st.y[0..H], st.inj);
             sp.moe += now() - t;
+            st.timeDecode(.hyper, post_moe);
 
             if (st.trace) |tr| {
                 if (tr.hidden) |h| @memcpy(h[li * st.streams.len ..][0..st.streams.len], st.streams);
@@ -368,6 +391,8 @@ pub const Model = struct {
 
     /// Logits from st.x: all of them, or only `output`'s allowed ids.
     fn head(self: *const Model, st: *State, output: ?RestrictedOutput) []const f32 {
+        const start = st.decodeNow();
+        defer st.timeDecode(.head, start);
         const H = self.cfg.hidden_size;
         if (output) |o| {
             const x = st.x[0..H];

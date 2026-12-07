@@ -45,6 +45,7 @@ fn route(c: *const Config, logits: []const f32, sel: []u32, wts: []f32) void {
 }
 
 pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f32, out: []f32) void {
+    const start = st.decodeNow();
     const H = c.hidden_size;
     const E = c.num_experts;
 
@@ -53,13 +54,20 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
     var scale: [1]f32 = undefined;
     // the router and the shared expert's input projections read the same x: one GPU trip
     st.matvecs(&.{ m.router, m.sh_gate, m.sh_up, m.sh_scale }, x, &.{ logits, st.moe_sg[0..S], st.moe_su[0..S], &scale });
+    st.timeDecode(.shared_router, start);
     routed(c, st, m, li, x, logits, out);
+    const shared_start = st.decodeNow();
     sharedOut(c, st, m, scale[0], st.moe_y[0..H], out);
+    st.timeDecode(.shared_router, shared_start);
 }
 
 /// out = the routed experts' weighted sum for x, given the router's logits for x.
 pub fn routed(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f32, logits: []const f32, out: []f32) void {
+    const router_start = st.decodeNow();
     const n = routeSel(c, st, li, logits);
+    st.timeDecode(.shared_router, router_start);
+    const routed_start = st.decodeNow();
+    defer st.timeDecode(.routed, routed_start);
     runExperts(c, st, m, x, st.moe_sel[0..n], st.moe_w[0..n], out);
 }
 
@@ -204,8 +212,12 @@ pub const Batch = struct {
 pub fn batch(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
     const H = c.hidden_size;
     const E = c.num_experts;
+    const router_start = st.decodeNow();
     st.matmat(m.router, n, x[0 .. n * H], b.logits[0 .. n * E]);
+    st.timeDecode(.shared_router, router_start);
     batchRouted(c, st, m, li, b, n, x, out);
+    const shared_start = st.decodeNow();
+    defer st.timeDecode(.shared_router, shared_start);
     const S = c.shared_inter;
     st.matmat(m.sh_gate, n, x[0 .. n * H], b.sg[0 .. n * S]);
     st.matmat(m.sh_up, n, x[0 .. n * H], b.su[0 .. n * S]);
@@ -221,10 +233,14 @@ pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *c
     const E = c.num_experts;
     const I = c.moe_inter;
     const k = c.top_k;
+    const router_start = st.decodeNow();
     for (0..n) |t| route(c, b.logits[t * E ..][0..E], b.sel[t * k ..][0..k], b.wts[t * k ..][0..k]);
 
     if (st.calib) |cb| for (0..n) |t| cb.addToken(li, x[t * H ..][0..H]);
 
+    st.timeDecode(.shared_router, router_start);
+    const routed_start = st.decodeNow();
+    defer st.timeDecode(.routed, routed_start);
     // group the n*k (token, expert) slots by expert
     @memset(b.start, 0);
     for (b.sel[0 .. n * k]) |e| b.start[e + 1] += 1;

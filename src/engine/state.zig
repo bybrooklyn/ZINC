@@ -44,7 +44,28 @@ pub const Hook = struct {
 /// embeddings start at `emb` in State.img_emb.
 pub const Span = struct { start: usize, h: usize, w: usize, emb: usize = 0 };
 
+pub const DecodeProfile = struct {
+    gdn: u64 = 0,
+    attn: u64 = 0,
+    routed: u64 = 0,
+    shared_router: u64 = 0,
+    hyper: u64 = 0,
+    ple: u64 = 0,
+    final_norm: u64 = 0,
+    head: u64 = 0,
+    sample: u64 = 0,
+    device: u64 = 0,
+    device_calls: usize = 0,
+    /// Includes terminal samples and excludes the initial sample from prefill logits.
+    samples: usize = 0,
+
+    pub fn msPerToken(self: *const DecodeProfile, ns: u64) f64 {
+        return @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(@max(1, self.samples))) / 1e6;
+    }
+};
+
 pub const State = struct {
+    decode_profile: ?*DecodeProfile = null,
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     pos: usize = 0,
@@ -129,6 +150,16 @@ pub const State = struct {
     ple_emb: []f32,
     ple_a: []f32,
     ple_b: []f32,
+
+    pub inline fn decodeNow(self: *const State) u64 {
+        if (self.decode_profile == null) return 0;
+        const io = if (self.pool) |pool| pool.io else std.Io.Threaded.global_single_threaded.io();
+        return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+    }
+
+    pub inline fn timeDecode(self: *const State, comptime phase: std.meta.FieldEnum(DecodeProfile), start: u64) void {
+        if (self.decode_profile) |profile| @field(profile, @tagName(phase)) += self.decodeNow() - start;
+    }
 
     pub fn init(gpa: std.mem.Allocator, model: *const Model) !State {
         const c = &model.cfg;

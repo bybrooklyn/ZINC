@@ -20,12 +20,29 @@ pub const Options = struct {
     max_draft: usize = 4,
 };
 
+pub const RoundTiming = struct {
+    rounds: u64 = 0,
+    total_ns: u64 = 0,
+    propose_ns: u64 = 0,
+    sample_ns: u64 = 0,
+};
+
 pub const Stats = struct {
     rounds: u64 = 0,
     drafted: u64 = 0,
     accepted: u64 = 0,
     /// Emitted tokens from verifier rounds, excluding the initial sample and stops.
     tokens: u64 = 0,
+    /// Classify by the number of valid draft tokens passed to verification.
+    draft: RoundTiming = .{},
+    no_draft: RoundTiming = .{},
+    save_ns: u64 = 0,
+    verify_ns: u64 = 0,
+    restore_ns: u64 = 0,
+    replay_ns: u64 = 0,
+    plain_ns: u64 = 0,
+    save_bytes: u64 = 0,
+    restore_bytes: u64 = 0,
 
     pub fn tokensPerRound(self: Stats) f64 {
         if (self.rounds == 0) return 0;

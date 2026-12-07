@@ -30,6 +30,8 @@ pub const Session = struct {
     /// point masses (sampler.verify); greedy output equals plain decoding.
     speculative: ?spec.Options = null,
     spec_stats: spec.Stats = .{},
+    /// CLI-only timing, enabled after the initial sample.
+    decode_profile: ?*model_zig.DecodeProfile = null,
     prefix_reuses: u64 = 0,
     reused_tokens: usize = 0,
     /// The state at the end of the last prompt, and that prompt: the next request usually
@@ -178,6 +180,7 @@ pub const Session = struct {
         self.st.dev = dev;
         if (dev) |d| try d.push(&self.st);
         defer if (dev) |d| d.pull(&self.st) catch {};
+        defer self.st.decode_profile = null;
         const budget = @min(max_tokens, self.max_context - prompt.len);
         if (self.speculative) |options| {
             if (self.st.trace == null and self.st.calib == null and budget > 1) {
@@ -190,7 +193,10 @@ pub const Session = struct {
         self.truncated = false;
         defer self.truncated = produced >= budget;
         while (produced < budget) {
+            const sample_start = self.st.decodeNow();
             const index = try sampler.sample(alloc, logits, params, self.prng.random());
+            self.st.timeDecode(.sample, sample_start);
+            if (self.st.decode_profile) |profile| profile.samples += 1;
             const next = if (self.output) |o| o.ids[index] else index;
             if (next == self.model.cfg.eos_token_id) break;
             if (stop_id) |s| {
@@ -203,6 +209,7 @@ pub const Session = struct {
             produced += 1;
             self.tokens_generated += 1;
             if (produced == budget) break;
+            self.st.decode_profile = self.decode_profile;
             logits = (try self.model.stepWithOutput(&self.st, next, true, self.output)).?;
             try self.history.append(self.gpa, next);
             if (fed) |d| d.accept.?(d.ctx, &.{next}, self.st.streams); // a reply not speculated
@@ -264,12 +271,20 @@ pub const Session = struct {
         try on_token(ctx, last);
         self.tokens_generated += 1;
         var produced: usize = 1;
+        self.st.decode_profile = self.decode_profile;
         while (produced < budget) {
+            const round_start = self.st.decodeNow();
             const out = tokens[1..][0..@min(cap, budget - produced - 1)];
             const history_len = self.history.items.len;
             try self.history.ensureUnusedCapacity(self.gpa, out.len + 1);
             self.history.appendAssumeCapacity(last);
-            const proposed = if (out.len > 0) options.drafter.propose(options.drafter.ctx, self.history.items, out) else 0;
+            var propose_ns: u64 = 0;
+            const proposed = if (out.len > 0) blk: {
+                const start = self.st.decodeNow();
+                const count = options.drafter.propose(options.drafter.ctx, self.history.items, out);
+                propose_ns = self.decodeElapsed(start);
+                break :blk count;
+            } else 0;
             self.history.shrinkRetainingCapacity(history_len);
             if (proposed > out.len) return error.InvalidDraftCount;
 
@@ -281,6 +296,15 @@ pub const Session = struct {
             const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot);
             self.history.appendSliceAssumeCapacity(tokens[0..round.consumed]);
             if (d.accept) |accept| accept(d.ctx, tokens[0..round.consumed], rows[0 .. round.consumed * self.st.streams.len]);
+            if (self.st.decode_profile) |profile| {
+                const timing = if (k > 0) &self.spec_stats.draft else &self.spec_stats.no_draft;
+                timing.total_ns += self.decodeElapsed(round_start);
+                timing.rounds += 1;
+                timing.propose_ns += propose_ns;
+                timing.sample_ns += round.sample_ns;
+                profile.sample += round.sample_ns;
+                profile.samples += round.consumed;
+            }
             self.spec_stats.rounds += 1;
             self.spec_stats.drafted += proposed;
             self.spec_stats.accepted += round.accepted;
@@ -296,7 +320,11 @@ pub const Session = struct {
         return produced;
     }
 
-    const Round = struct { consumed: usize, accepted: usize };
+    fn decodeElapsed(self: *const Session, start: u64) u64 {
+        return self.st.decodeNow() - start;
+    }
+
+    const Round = struct { consumed: usize, accepted: usize, sample_ns: u64 };
 
     fn verifyRound(
         self: *Session,
@@ -314,18 +342,31 @@ pub const Session = struct {
         // headless replay. Per-position recurrent snapshots could skip replay.
         if (k > 0) {
             if (snapshot.* == null) snapshot.* = try Snapshot.init(self.gpa, &self.st);
+            const start = self.st.decodeNow();
             try snapshot.*.?.save(&self.st);
+            if (self.st.decode_profile != null) {
+                self.spec_stats.save_ns += self.decodeElapsed(start);
+                self.spec_stats.save_bytes += snapshot.*.?.copy_bytes;
+            }
         }
         const V = self.model.cfg.vocab_size;
         const W = self.st.streams.len;
         const streams = if (rows.len > 0) rows[0 .. (k + 1) * W] else null;
+        const decode_start = self.st.decodeNow();
         try self.model.decodeBatchStreams(&self.st, tokens[0 .. k + 1], logits[0 .. (k + 1) * V], streams);
+        if (self.st.decode_profile != null) {
+            const ns = self.decodeElapsed(decode_start);
+            if (k > 0) self.spec_stats.verify_ns += ns else self.spec_stats.plain_ns += ns;
+        }
 
         var accepted: usize = 0;
         var position: usize = 0;
+        var sample_ns: u64 = 0;
         const next = while (true) : (position += 1) {
             const draft = if (position < k) tokens[position + 1] else null;
+            const start = self.st.decodeNow();
             const chosen = try self.sampleVerified(alloc, logits[position * V ..][0..V], params, draft);
+            sample_ns += self.decodeElapsed(start);
             if (chosen != draft) break chosen;
             accepted += 1;
             if (self.isStop(chosen, stop_id)) break chosen;
@@ -336,12 +377,19 @@ pub const Session = struct {
         // bonus token enters the model at the start of the next round.
         const consumed = position + 1;
         if (consumed < k + 1) {
+            const restore_start = self.st.decodeNow();
             try snapshot.*.?.restore(&self.st);
+            if (self.st.decode_profile != null) {
+                self.spec_stats.restore_ns += self.decodeElapsed(restore_start);
+                self.spec_stats.restore_bytes += snapshot.*.?.copy_bytes;
+            }
+            const replay_start = self.st.decodeNow();
             try self.model.decodeBatch(&self.st, tokens[0..consumed], null);
+            if (self.st.decode_profile != null) self.spec_stats.replay_ns += self.decodeElapsed(replay_start);
         }
         if (self.output == null) @memcpy(self.st.logits, logits[position * V ..][0..V]);
         tokens[consumed] = next;
-        return .{ .consumed = consumed, .accepted = accepted };
+        return .{ .consumed = consumed, .accepted = accepted, .sample_ns = sample_ns };
     }
 
     pub fn generate(self: *Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, params: sampler.SampleParams) ![]u32 {
@@ -376,6 +424,19 @@ test "Session: greedy output is the argmax chain, and an extended prompt reuses 
     const a = try s.generate(gpa, &prompt, 6, null, .{});
     defer gpa.free(a);
     try testing.expectEqual(@as(usize, 0), s.reused_tokens);
+
+    {
+        var profiled = try Session.init(gpa, &model, null);
+        defer profiled.deinit();
+        var profile: model_zig.DecodeProfile = .{};
+        profiled.decode_profile = &profile;
+        const timed = try profiled.generate(gpa, &prompt, 6, null, .{});
+        defer gpa.free(timed);
+        try testing.expectEqualSlices(u32, a, timed);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(s.st.logits), std.mem.sliceAsBytes(profiled.st.logits));
+        try testing.expectEqual(@as(usize, 5), profile.samples);
+        try testing.expect(profiled.st.decode_profile == null);
+    }
 
     // reference: feed prompt + a[0..n] from scratch; the argmax after each must be a[n]
     var st = try model_zig.State.init(gpa, &model);
@@ -556,6 +617,8 @@ test "speculative greedy matches plain output and next logits across drafter qua
             var session = try Session.init(gpa, &model, null);
             defer session.deinit();
             session.st.prefill_chunk = 5;
+            var profile: model_zig.DecodeProfile = .{};
+            session.decode_profile = &profile;
             var draft: TestDrafter = .{ .continuation = continuation, .prompt = &prompt, .vocab = @intCast(model.cfg.vocab_size), .mode = mode };
             session.speculative = .{ .drafter = .{ .ctx = &draft, .propose = TestDrafter.propose } };
 
@@ -576,11 +639,18 @@ test "speculative greedy matches plain output and next logits across drafter qua
 
             const stats = session.spec_stats;
             try testing.expectEqual(expected.len - 1, stats.tokens);
+            const terminal: usize = @intFromBool(stop != null);
+            try testing.expectEqual(got.len - 1 + terminal, profile.samples);
             try testing.expect(stats.rounds > 0);
             try testing.expect(stats.drafted > 0);
+            try testing.expectEqual(stats.rounds, stats.draft.rounds + stats.no_draft.rounds);
+            try testing.expect(stats.save_bytes > 0);
             switch (mode) {
                 .right => try testing.expect(stats.tokensPerRound() > 1),
-                .wrong => try testing.expectEqual(@as(u64, 0), stats.accepted),
+                .wrong => {
+                    try testing.expectEqual(@as(u64, 0), stats.accepted);
+                    try testing.expectEqual(stats.save_bytes, stats.restore_bytes);
+                },
                 .partial => try testing.expect(stats.accepted > 0 and stats.accepted < stats.drafted),
                 .random => {},
             }
