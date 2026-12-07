@@ -508,6 +508,7 @@ test {
     _ = @import("sensitivity.zig");
     _ = @import("batch.zig");
     _ = @import("batch_dev_test.zig");
+    _ = @import("prefix_cache.zig");
     _ = Mtp;
     _ = vision;
     _ = image;

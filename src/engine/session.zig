@@ -8,6 +8,7 @@ const prefill = @import("prefill.zig");
 const verify_dev = @import("verify_dev.zig");
 const Constraint = @import("../tok/grammar_constraint.zig").Constraint;
 const constrained = @import("constrained.zig");
+const PrefixCache = @import("prefix_cache.zig").Cache;
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -73,6 +74,9 @@ pub const Session = struct {
     /// The next prompt's images (set before generate, cleared by it): where each starts in
     /// the prompt, its merged-patch grid, its encoder output and a hash of its bytes.
     images: []const Image = &.{},
+    /// Prompt prefixes' states shared by every slot (server/scheduler.zig).
+    prefixes: ?*PrefixCache = null,
+    runner: ?Runner = null,
     /// Hashes of the images in the state, in order (st.spans): pad tokens are the same for
     /// every image, so reuse also needs the images to match.
     img_hashes: std.ArrayList(u64) = .empty,
@@ -122,34 +126,27 @@ pub const Session = struct {
         return prefix.len > 0 and prefix.len < prompt.len and std.mem.eql(u32, prefix, prompt[0..prefix.len]);
     }
 
-    /// Feed `prompt`, then sample up to `max_tokens`, calling `on_token` for each.
-    /// Stops at `stop_id` or the model's EOS; neither is reported.
-    pub fn generateStream(
-        self: *Session,
-        alloc: std.mem.Allocator,
-        prompt: []const u32,
-        max_tokens: usize,
-        stop_id: ?u32,
-        params: sampler.SampleParams,
-        ctx: anytype,
-        comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
-    ) !usize {
-        if (prompt.len == 0) return error.EmptyPrompt;
-        if (prompt.len >= self.max_context) return error.ContextTooLong;
-        // prefill runs on the CPU state; the device step is for decode only (set below)
-        const saved_dev = self.st.dev;
-        self.st.dev = null;
-        defer self.st.dev = saved_dev;
-        var keep = false; // a client that left mid-prefill keeps the chunks already done
-        errdefer if (!keep) self.forget();
-
+    /// Where `prompt` starts after reusing this state, its snapshot, the shared prefix
+    /// cache or the disk cache (the rest is to prefill); the prompt's new images go into
+    /// the state. kept: the state is the last one, or the snapshot's (not rebuilt).
+    pub fn reuse(self: *Session, prompt: []const u32) !struct { start: usize, kept: bool } {
         const images = self.images;
-        defer self.images = &.{};
         var start: usize = 0;
-        var kept = true; // the state is the last one, or the snapshot's: not rebuilt
-        if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) {
-            start = self.history.items.len;
-        } else if (self.snap != null and extends(self.snap_tokens.items, prompt) and blk: {
+        var kept = true;
+        const own = if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) self.history.items.len else 0;
+        const shared = if (self.prefixes) |pc| pc.match(prompt, images) else null;
+        const snap_len = if (self.snap != null and extends(self.snap_tokens.items, prompt)) self.snap_tokens.items.len else 0;
+        if (own > 0 and (shared == null or shared.?.len <= own)) {
+            start = own;
+        } else if (shared != null and shared.?.len > snap_len) {
+            try shared.?.snap.restore(&self.st);
+            self.img_hashes.clearRetainingCapacity();
+            self.history.clearRetainingCapacity();
+            try self.history.appendSlice(self.gpa, prompt[0..shared.?.len]);
+            start = shared.?.len;
+            kept = false;
+            self.prefixes.?.hits += 1;
+        } else if (snap_len > 0 and blk: {
             try self.snap.?.restore(&self.st);
             self.img_hashes.shrinkRetainingCapacity(self.st.spans.items.len);
             break :blk self.imagesMatch(self.snap_tokens.items.len);
@@ -178,6 +175,69 @@ pub const Session = struct {
             try self.st.addImage(img.start, img.h, img.w, img.emb);
             try self.img_hashes.append(self.gpa, img.hash);
         }
+        return .{ .start = start, .kept = kept };
+    }
+
+    /// After prefilling prompt[start..]: the history, the end-of-prompt snapshot and, after
+    /// real work, the disk cache.
+    pub fn endPrompt(self: *Session, prompt: []const u32, start: usize) !void {
+        try self.history.appendSlice(self.gpa, prompt[start..]);
+        if (self.snap == null) self.snap = try Snapshot.init(self.gpa, &self.st);
+        try self.snap.?.save(&self.st);
+        self.snap_tokens.clearRetainingCapacity();
+        try self.snap_tokens.appendSlice(self.gpa, prompt);
+        // only after real work: a routine turn that added a little should not rewrite 300 MB
+        if (self.disk) |d| {
+            if (prompt.len - start >= 1024) disk_cache.save(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch {};
+        }
+    }
+
+    /// A Session whose generateStream runs elsewhere (server/scheduler.zig): it carries a
+    /// request's settings and results; its state is never made (only st.chunk_hook is set).
+    pub fn front(gpa: std.mem.Allocator, model: *const model_zig.Model, runner: Runner, max_context: usize) Session {
+        var s: Session = .{ .model = model, .st = undefined, .gpa = gpa, .runner = runner, .max_context = max_context };
+        s.st.chunk_hook = null;
+        return s;
+    }
+
+    pub const Runner = struct {
+        ctx: *anyopaque,
+        f: *const fn (ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, params: sampler.SampleParams, cb_ctx: *anyopaque, cb: *const fn (*anyopaque, u32) anyerror!void) anyerror!usize,
+    };
+
+    /// Feed `prompt`, then sample up to `max_tokens`, calling `on_token` for each.
+    /// Stops at `stop_id` or the model's EOS; neither is reported.
+    pub fn generateStream(
+        self: *Session,
+        alloc: std.mem.Allocator,
+        prompt: []const u32,
+        max_tokens: usize,
+        stop_id: ?u32,
+        params: sampler.SampleParams,
+        ctx: anytype,
+        comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
+    ) !usize {
+        if (self.runner) |r| {
+            const Erased = struct {
+                fn cb(p: *anyopaque, id: u32) anyerror!void {
+                    return on_token(@ptrCast(@alignCast(p)), id);
+                }
+            };
+            return r.f(r.ctx, self, alloc, prompt, max_tokens, stop_id, params, @ptrCast(@constCast(ctx)), Erased.cb);
+        }
+        if (prompt.len == 0) return error.EmptyPrompt;
+        if (prompt.len >= self.max_context) return error.ContextTooLong;
+        // prefill runs on the CPU state; the device step is for decode only (set below)
+        const saved_dev = self.st.dev;
+        self.st.dev = null;
+        defer self.st.dev = saved_dev;
+        var keep = false; // a client that left mid-prefill keeps the chunks already done
+        errdefer if (!keep) self.forget();
+
+        defer self.images = &.{};
+        const r = try self.reuse(prompt);
+        const start = r.start;
+        const kept = r.kept;
 
         const options = self.specOptions();
         const drafter = if (options) |o| o.drafter else null;
@@ -206,16 +266,8 @@ pub const Session = struct {
             return e;
         }).?;
         if (self.generation_usage) |usage| usage.prompt_ns = self.generationNow() - prompt_start;
-        try self.history.appendSlice(self.gpa, prompt[start..]);
-        if (self.snap == null) self.snap = try Snapshot.init(self.gpa, &self.st);
-        try self.snap.?.save(&self.st);
+        try self.endPrompt(prompt, start);
         if (drafter) |d| if (d.mark) |m| m(d.ctx);
-        self.snap_tokens.clearRetainingCapacity();
-        try self.snap_tokens.appendSlice(self.gpa, prompt);
-        // only after real work: a routine turn that added a little should not rewrite 300 MB
-        if (self.disk) |d| {
-            if (prompt.len - start >= 1024) disk_cache.save(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch {};
-        }
 
         // decode on the GPU-resident trunk: its GDN state goes over now and comes back after.
         // Speculation verifies there too (verify_dev.zig), unless traced, calibrating or
