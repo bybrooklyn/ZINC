@@ -41,6 +41,7 @@ pub const pull = @import("cli/pull.zig");
 pub const pull_mtp = @import("cli/pull_mtp.zig");
 pub const wizard = @import("cli/wizard.zig");
 pub const doctor = @import("cli/doctor.zig");
+pub const service = @import("cli/service.zig");
 pub const spec_ngram = @import("engine/spec_ngram.zig");
 pub const gen = @import("cli/gen.zig");
 pub const serve_cmd = @import("cli/serve.zig");
