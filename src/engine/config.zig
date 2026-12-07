@@ -100,6 +100,7 @@ pub const Config = struct {
         const n_layers = try int(o, "num_hidden_layers");
         if (lt.array.items.len < n_layers) return Error.InvalidConfig;
         const kinds = try alloc.alloc(LayerKind, n_layers);
+        errdefer alloc.free(kinds);
         for (kinds, lt.array.items[0..n_layers]) |*k, v| {
             if (v != .string) return Error.InvalidConfig;
             // transformers reads "full_attention" as an indexed layer (the released checkpoints
@@ -123,6 +124,7 @@ pub const Config = struct {
         };
 
         var ple_ids: []usize = &.{};
+        errdefer alloc.free(ple_ids);
         if (o.get("ple_layer_ids")) |v| {
             if (v == .array) {
                 ple_ids = try alloc.alloc(usize, v.array.items.len);
@@ -232,3 +234,21 @@ pub const Config = struct {
         return null;
     }
 };
+
+test "a config refused after its layer list frees what it allocated" {
+    const a = std.testing.allocator;
+    const tiny = @embedFile("../testdata/qwen4_tiny/config.json");
+    const ok = try Config.parse(a, tiny);
+    a.free(ok.layer_kinds);
+    a.free(ok.ple_layer_ids);
+    for ([2][2][]const u8{
+        .{ "\"hidden_size\"", "\"hidden_sizes\"" }, // missing after the layer kinds
+        .{ "\"ple_layer_ids\": [", "\"ple_layer_ids\": [9999, " }, // a bad PLE id
+    }) |r| {
+        const bad = try std.mem.replaceOwned(u8, a, tiny, r[0], r[1]);
+        defer a.free(bad);
+        var fa: std.testing.FailingAllocator = .init(a, .{});
+        try std.testing.expectError(Error.InvalidConfig, Config.parse(fa.allocator(), bad));
+        try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+    }
+}
