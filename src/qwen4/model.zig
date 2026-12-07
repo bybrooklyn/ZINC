@@ -272,19 +272,31 @@ pub const Model = struct {
         for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
         st.rope(st.pos, st.cos, st.sin);
 
+        const now = @import("gpu.zig").Gpu.now;
+        const sp = &st.step_prof;
         for (self.layers, st.layers, 0..) |*layer, *ls, li| {
+            var t = now();
             if (layer.ple) |*p| ple.step(c, st, p, &ls.ple.?, token);
+            var u = now();
+            sp.ple += u - t;
 
             hyper.pre(c, st, &layer.attn_hc, st.x[0..H], st.inj);
+            t = now();
+            sp.hyper += t - u;
             switch (layer.kind) {
                 .linear_attention => gdn.step(c, st, &layer.gdn.?, &ls.gdn.?, st.x[0..H], st.y[0..H]),
                 .indexed_attention => try attn.step(c, st, &layer.attn.?, &ls.attn.?, li, st.x[0..H], st.y[0..H]),
             }
             hyper.inject(st.streams, st.y[0..H], st.inj);
+            u = now();
+            sp.mixer += u - t;
 
             hyper.pre(c, st, &layer.mlp_hc, st.x[0..H], st.inj);
+            t = now();
+            sp.hyper += t - u;
             moe.step(c, st, &layer.moe, li, st.x[0..H], st.y[0..H]);
             hyper.inject(st.streams, st.y[0..H], st.inj);
+            sp.moe += now() - t;
 
             if (st.trace) |tr| {
                 if (tr.hidden) |h| @memcpy(h[li * st.streams.len ..][0..st.streams.len], st.streams);

@@ -167,7 +167,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (st.gpu) |g| try out.print("time in GPU calls: prefill {d:.1}s, generation {d:.1}s ({d} launches in {d} round trips)\n", .{
         @as(f64, @floatFromInt(gpu_prefill)) / 1e9, @as(f64, @floatFromInt(g.busy_ns - gpu_prefill)) / 1e9, g.launches, g.trips,
     });
-    try out.print("time in routed experts during generation: {d:.1}s\n", .{@as(f64, @floatFromInt(st.expert_ns - exp_prefill)) / 1e9});
+    const sp = st.step_prof;
+    try out.print("generation breakdown: MoE {d:.1}s (routed experts {d:.1}s), attention/GDN {d:.1}s, hyper-connections {d:.1}s, PLE {d:.1}s\n", .{
+        @as(f64, @floatFromInt(sp.moe)) / s9,   @as(f64, @floatFromInt(st.expert_ns - exp_prefill)) / s9,
+        @as(f64, @floatFromInt(sp.mixer)) / s9, @as(f64, @floatFromInt(sp.hyper)) / s9,
+        @as(f64, @floatFromInt(sp.ple)) / s9,
+    });
     try out.flush();
     return 0;
 }
