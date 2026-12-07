@@ -1,0 +1,624 @@
+# 01 — Decisions
+
+Every row is a decision we are building on. "Because" is the shortest honest reason. Rejected alternatives are kept so we do not re-litigate them.
+
+**Status 2026-12-07:** rows marked *Built:* record where the code went another way, with the measurement. Since 2026-12-06: the fast gate (`zn gate`, D15; the current experts fail it), a small VRAM expert cache (D18, D24), opt-in NVFP4 KV (D8), paged KV with prefix sharing in memory (D19, D23), and ZIR packages (D1, D22; docs/23). Rotation, allocation, QAT, the replay harness and recert are not built. See `10` sixth and seventh passes and `22`.
+
+## Settled
+
+| # | Decision | Because |
+|---|---|---|
+| D1 | **We own the weight format.** No llama.cpp / GGUF compatibility. | Every kernel, every layout, every bit allocation is ours to optimise. GGUF's block formats are a compromise across dozens of models. *Built:* own experts file (`Q4ZB`) beside the safetensors checkpoint; no `.qpk`. Since 2026-12-07 also a ZIR package (manifest + content-addressed shards, `zn zir build/verify`, docs/23) that `--model` loads. |
+| D2 | **No cloud QAT.** All training happens on this machine. | Your requirement. Also makes the pipeline reproducible and free to re-run. |
+| D3 | **Teacher = local BF16 [`OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`](https://huggingface.co/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED)**, streamed one block at a time. | Exact target base model (same `qwen4_moe` architecture: 40 layers, 30 GDN + 10 sparse attn, 256 experts top-8, 248,320 vocab; weight-only surgical edit including `lm_head.weight`, MTP/GDN intact). |
+| D4 | **Per-expert mixed precision, allocated by measured KLD**, not by routing frequency. | Uniform 2.0 bpw MoE: GPTQ 11.37 PPL → hierarchical allocation 6.90 PPL. But a 2026 study found routing-frequency proxies can *worsen* KLD (p99 0.44 → 0.49). Measure, don't guess. *Built:* uniform per tensor class, not per expert; importance-weighted scales (`zn calib`). No allocation yet. |
+| D5 | **8-level (3-bit) is the default expert width; 6-level (2.67-bit) for the cold tail.** | 6 levels only reaches 2.585 bpw on paper; byte-aligned it is 3 values/byte = 2.67 bpw with a 216-entry table needing two shuffles. 8 levels packs exactly 2/byte and maps to 3 clean bitplanes. Uniform senary would be **13.4 GB — 2.7 GB smaller than the 16.1 GB mixed pack** — but the mixed pack spends those bytes on 4-bit `down_proj` and 3-bit hot experts, which the mixed-precision evidence says is worth far more than the level count. The KV compression pays for the difference. *Built:* 3-bit BP3 gate_up for every expert; no senary tier. 2-bit (KL 0.394) and 2/3 mixed (0.312) measured too lossy. |
+| D6 | **Expert `down_proj` gets 4 bits; `gate`/`up` get 3.** | Both Unsloth's MLX recipe and the Strata packs independently spend extra precision on `down_proj`. It is the projection whose error lands directly in the residual stream. *Built:* yes. BP3 gate_up + Q4 down, 128-weight groups: KL 0.108, 12.97 GiB. |
+| D7 | **Trunk, embeddings, lm_head at 6 bits. Router at BF16.** | The router decides *which* 1.1B parameters run. A wrong route is catastrophic, not a rounding error. It is 21M parameters — free to keep exact. *Built:* trunk on GPU as bf16, or int8 (f16 scale per 64) when bf16 does not fit (KL 0.114 vs 0.110). Routers stay bf16. |
+| D8 | **KV cache at 4 bits** (rotated keys, per-channel; per-token values; fp16 sinks and recent window). | Your call, and the right one: 4-bit KV costs ≤0.03 nats in hybrid models, 2-bit risks the retrieval cliff. *Built:* **BF16 KV** (20 KiB a token) by default. NVFP4 KV is opt-in (`ZINC_KV=nvfp4`, 2026-12-07): 592 vs 2048 bytes a token and layer, mean KL ~1e-3 vs BF16 on the tiny model, not measured on the real model. No rotation, no fp16 window. |
+| D9 | **GDN recurrent state stays BF16.** | Quantizing it to 4 bits costs ~1 nat and drops GSM8K from 0.600 to 0.345 in published measurements. It is 32 MiB. There is no reason to touch it. *Built:* f32, ~60 MB. |
+| D10 | **Engram stays on NVMe** with a 3 GB hot-row cache in RAM. | 20B parameters at 4 bits is 10 GB — it would evict the experts. 16 row reads per token ≈ 30 µs from NVMe. Not a bottleneck. *Built:* PLE rows read in BF16 from the checkpoint mmap, `MADV_RANDOM` + row prefetch at step start (27 -> ~1 ms a token); no row cache. ZIR packages may store the rows as q8g128 or q4g32 (`--ple-codec`, docs/23); neither checked on the real model. |
+| D11 | **Hybrid: decode runs routed experts on the CPU and everything resident on the GPU; prefill runs entirely on the GPU.** | Prefill is compute-bound and the GPU is ~10× the CPU. Decode is bandwidth-bound and DDR5 (70 GB/s) beats PCIe (25 GB/s) for the 443 MB of experts each token needs — the GPU's 608 GB/s is unreachable for data that must cross PCIe first. *Built:* prefill runs the trunk batched on the GPU but routed experts on the CPU; decode as planned (trunk resident, `devstep.zig`). |
+| D12 | **`lm_head` must live in VRAM.** | It is 381 MB at 6 bits and must be read every single token. On CPU that is 5.4 ms — nearly as expensive as all 320 routed experts. On GPU it is 0.63 ms. *Built:* yes, bf16 or int8. |
+| D13 | **One storage layout per tensor class:** packed bitplane for 2/3-bit experts, nibble for 4-bit `down_proj`, bundled for 6-bit trunk/embeddings/`lm_head`. | Storing both bitplane and bundled copies of 21.5B expert weights would add +8.05 GB to RAM and disk (`10` C25). Packed 3-bit bitplanes are 48 B per 128 weights — identical wire size over PCIe to bundled 3-bit — and unpack cleanly in-register on both AVX-512 (`vpdpbusd`) and CUDA (`(p0 >> lane) & 1`). *Built:* bitplane (BP3) for gate_up, nibble (Q4) for down, packed in the kernels' 8-row tiles. The GPU reads routed experts only from the VRAM expert cache, as 4-bit rows (D18). |
+| D14 | **Calibration default: 1M tokens** (4 × 250K chunks), mixed code + prose, aligned to the deploy domain. `max` mode raises it to 4M if the time budget allows. | At 2 bits the calibration corpus matters far more than at 4 bits ("Beyond 4 Bits", 2026). Aligning calibration and training domain also speeds QAT convergence. *Amended 2026-12-04: this said 1.5M, which contradicted C9 in `10` — 1.5M tokens puts the run over the 30-minute promise.* *Built:* `zn calib` on any text; corpus size not fixed. |
+| D15 | **Ship gate is measured, not assumed.** A pack that fails the gate is never installed. | "Not worse" has to be enforceable. See `04-quality-pipeline.md`. *Built (2026-12-07):* `zn gate` judges KL, top-1 and top-5 over several reference sets against `04`'s thresholds, exit 3 on a hard fail. Nothing refuses to install on it; the current experts (KL 0.108) fail it. |
+| D16 | **No Domain LoRA.** Base pack only. | Explicitly out of scope per user direction; keeps the pack and runtime simpler and saves 1.5 GB of RAM/complexity. |
+| D17 | **Translation-first. QAT is an escalation, not a default.** | Mixed-precision PTQ at 3.5 bpw is strong (Q-Strata: 6.90 PPL at 2.0 bpw, no training). QAT buys 20–30% of the remaining KL and is the largest engineering lift in the project. Run it only if the gate fails. |
+| D18 | **A 2.2 GB VRAM expert cache, with hits on GPU and misses on CPU running concurrently.** | Reversed from an earlier rejection: I had assumed uniform routing. TurboQwenFare's real trace measures 45–50% hit rate from a 1 GiB cache holding only 6% of the pool. At 2.2 GB / 15.6% of the pool, 50–60% is defensible. *Built (2026-12-06):* `xcache.zig`, sized from free VRAM (`ZINC_XCACHE_MB`). On this desktop it holds 3–4 experts a layer and serves 14–22% of expert uses, no speedup above the noise (`21`). Routing measured as concentrated (`09` item 3). |
+| D19 | **Prefix snapshot store: content-addressed 256-token KV pages + GDN state, exact token-prefix hash, refcounted blobs, crash-safe manifests.** | TurboQwenFare measured 1,963× restore (27 ms vs 53.5 s) with a byte-identical continuation. At 1M our snapshot is ~5.3 GB: 2.7 s to write, 2.7 s to restore, versus 4–6 min of prefill. Also enables branch forking for free. *Built:* prompt snapshots in memory and on disk (`~/.zinc/cache`), keyed by the first tokens. Since 2026-12-07 the KV rows sit in 256-token refcounted pages, copy-on-write, and a snapshot forks the page tables (`kv/pages.zig`). In memory only: no content hash, no on-disk pages. |
+| D20 | **A routing-trace replay harness decides cache policy and cache quota, offline.** | Logs precision, recall, timeliness and wasted bytes separately. A prefetcher with 57% precision still added 56% traffic in their replay — only the harness catches that. The trace weights the calibration set but does **not** choose bit widths; KLD does (D4, `12`). *Built:* not built. |
+| D21 | **CUDA is the only backend built now, behind a 16-verb HAL. HIP is a documented port path, not a second codebase. Vulkan/OpenCL/Metal rejected.** | The format, the quality pipeline and the CPU oracles are already device-neutral. A Vulkan abstraction costs 2–4× on the hot path to reach hardware we do not own. `13`. *Built:* CUDA via the Driver API + PTX; ROCm/Intel stubs load at runtime with no kernels. |
+| D22 | **The pack is device-neutral; every per-machine number lives in a sidecar profile keyed by device id.** | Autotune tables, cache size, chunk size and thread plan are measurements, not artifacts. A pack that carries them is wrong on the second machine. `13`. *Built:* no profile; sizing is decided at load. The ZIR package (docs/23) carries no tuning numbers. |
+| D23 | **Snapshots are append-only.** Sealed KV pages are immutable, so a later turn writes ~10 MB, not 5.3 GB. | Attention is causal: token *n*'s KV cannot change when *n+1* arrives. Seal on 128-token quantization-group boundaries or the content hash lies. `12`. *Built:* snapshots copy recurrent state and share KV pages (2026-12-07): full pages are immutable, the open tail page is copied on write. No sealing to disk. |
+| D24 | **Fixed per-layer expert-cache quota (40 of 256 slots), LRU inside the layer — not a global LRU.** | A global LRU lets two hot layers starve the other 38 and makes hit rate unfalsifiable. The replay tunes the per-layer split; it ships in the profile, not the pack. `12`. *Built:* `xcache.zig` has a fixed quota per layer (from free VRAM, 3–4 slots here), LRU inside the layer, admission on the second miss. No replay tuning. |
+
+## Rejected
+
+| Option | Why not |
+|---|---|
+| Uniform senary (2.67 bpw) everywhere | 13.5 GB and leaves 4 GB of the budget unused. The 4 GB is worth more spent on `down_proj` and the sensitive experts than on shaving 0.33 bits everywhere. |
+| Uniform 4-bit | 20 GB — does not fit with 1M context, and the phase-transition evidence says 3 bits with QAT is within noise of 4 bits. |
+| 2-bit KV cache as default | NeurIPS 2026: affine KV quantization moves the retrieval cliff from 96K to 32K, and int8 vs int4 make *no difference* — it is structural, not precision. 4-bit + rotation is the safe default; 2-bit is an experiment behind a flag. |
+| SSD expert streaming | At 16 GB the experts are RAM-resident. Streaming 443 MB/token from NVMe at 5 GB/s would be 89 ms/token. |
+| Cross-layer expert prefetch | Predicts only 7% of the next layer's experts and costs **+56% total traffic** in TurboQwenFare's measured replay. See `12` R1. |
+| Trace-shaped on-disk layout | Gained 3.61% on the recorded trace and **lost 16.1% near 4K context**. See `12` R2. |
+| Fine-grained per-expert pipelining | Slower than coarse overlap *and* changed the generated output. See `12` R3. |
+| Cloud QAT / rented H100 | Your requirement, and it would break the "re-run it whenever you want" property. |
+| Low-rank compression of keys instead of quantization | The KV-offload study found low-rank key projection degrades retrieval badly; quantization preserves it better at the same ratio. |
+| Quantizing the GDN state | Costs ~1 nat. It is 32 MiB. Absurd trade. |
+| Routing frequency as the precision signal | Published counterexample: allocation driven by routing phase *increased* p99 KLD. Use measured output error. |
+| 31-bit-aligned 12-symbol senary packing (2.583 bpw) | Needs bit-unaligned reads across word boundaries. Kills the kernel to save 0.09 bits. |
+
+## Numbers that drove the decisions
+
+| Measurement | Value | Source |
+|---|---|---|
+| Dense int8 GEMV, one Zen 5 core | ~555 G-MAC/s | lut_mm (9950X, AVX-512 VNNI) |
+| Ternary LUT GEMV, one Zen 5 core | ~704 G-MAC/s at 1.6 bpw | lut_mm (5 trits/byte, `vpermt2w`) |
+| DDR5 effective bandwidth | ~70 GB/s | estimate; measured 44–49 GB/s at 4800 MT/s (`10` C32); now DDR5-6000, not re-measured |
+| PCIe 4.0 x16 effective | ~25 GB/s | spec minus overhead |
+| RTX 3070 Ti VRAM bandwidth | 608 GB/s | spec |
+| RTX 3070 Ti FP16 tensor, realistic | ~25 TFLOPS | 87 peak, 30% efficiency assumed |
+| Uniform 2.0 bpw MoE PPL | 11.37 (GPTQ) → 6.90 (allocated) | Q-Strata, 2026 |
+| 2-bit QAT KL reduction from loss-aware reconstruction | −29% | QUASAR, 2026 |
+| 2-bit distillation retention gain | MATH-500 35.3% → 69.7% | OPD, 2026 |
+| 13B fine-tune at 2–4 bits on 8 GB | feasible, forward-only | ZeroQAT, 2026 |
+| 4-bit KV cost in GDN hybrid | ≤0.03 nats | Joint KV/state study, 2026 |
+| 4-bit GDN state cost | ~1 nat, GSM8K 0.600→0.345 | same |
+# 12 — What TurboQwenFare already proved
+
+Source: `/home/brook/data/TurboQwenFare` (read 2026-12-04). A Rust engine for Qwen3.6-35B-A3B under a hard 4 GiB wall, with a Qwen4 port plan already written. It is the closest prior art to this project, and it has **measured** things we were estimating — including two things it measured as losses that we had assumed were wins.
+
+Every number below is quoted from its own qualification records, not from a paper.
+
+**Status 2026-12-07:** prefix snapshots in memory and on disk (`snapshot.zig`, `disk_cache.zig`, `~/.zinc/cache`), keyed by the prompt's first tokens — not content-addressed. In memory the KV rows are in 256-token refcounted pages, copy-on-write, and a snapshot forks the page tables (`kv/pages.zig`), so branches share their prefix (§1's branch forking, in memory only). Chunked layer-outer prefill (512 tokens), experts batched over the chunk. A VRAM expert cache (`xcache.zig`): per-layer quota, LRU inside the layer, admission on the second miss; 3–4 slots a layer here (`21`). The experts are copied into anonymous memory with `MADV_HUGEPAGE` when they cannot be locked (§ huge pages; no `MADV_COLLAPSE`). MTP drafting with the base model's head, opt-in, no adaptive controller. Not built: replay harness, PLE row cache, content-addressed pages on disk, reserve-before-allocate. `src/kv/store.zig`, `sched/expert_cache.zig` and `trace/trace.zig` are tested sketches, not wired in.
+
+## The measured record
+
+| Finding | Number | Where | What it means for us |
+|---|---|---|---|
+| Prefix snapshot restore | **1,963×** (27 ms vs 53.5 s), byte-identical continuation | `phase-30-prefix-store.md` | The single biggest win available. Copy the design. |
+| TQKV-Q4 KV at 1M | **5.349 GiB** | `phase-49-1m-research.md` | Our 5.37 GB estimate was right. |
+| Selective attention at 1M | **649×** faster, 0.15% of tokens selected, important page still recalled | `phase-32-tqattn.md` | Validates the indexer-first design at the exact scale. |
+| Full attention at 1M | **80.5 s per step** (compute alone) | `phase-49` | Without selection, 1M is impossible. Non-negotiable. |
+| MTP expert-union savings | **20.81%** fewer expert bytes over 5,080 real consecutive pairs | `phase-33-mtp.md` | Replaces my 40–50% overlap guess. |
+| Chunked prefill + expert dedup | **2.18× fewer fetches**, 1.81× TTFT | `phase-26-prefill.md` | Confirms layer-outer chunking. |
+| Decode time in expert I/O | **78%** of 2.34 s/token on a 139 MB/s drive | `phase-25` | The I/O wall is real when weights are on disk. |
+| LRU vs LFU eviction | LRU **~36% fewer bytes** | `phase-21` | Use LRU, not LFU. |
+| QSA geometry | 4-token key groups, ≤512 groups selected, ≤2,048 tokens | `qwen4-port-plan.md` | Matches our indexer model exactly. |
+| Active parameters | **~3.8B**, not 3B; **four residual streams** | `qwen4-port-plan.md` | Prefill FLOPs go up ~20%. Corrected in `07`. |
+| PLE size | **20.5B**, in decoder layer 2, **16 rows per token** | `qwen4-port-plan.md` | Our "engram". Row-granular, not expert-granular. |
+
+## What we take
+
+### 1. The prefix snapshot store (biggest single win)
+
+Their design, which we should copy almost exactly:
+
+- **256-token sealed KV pages**, each with a BLAKE3 content hash computed at seal time.
+- **Content-addressed storage**: the page hash *is* the filename. No second hash, no manifest of offsets.
+- **Exact token-prefix hash** (BLAKE3 over the input token IDs) as the lookup key. Exact match only in v1.
+- **Reference-counted blobs**: two snapshots sharing a system prompt share the same on-disk bytes; evicting one never corrupts the other.
+- **GDN state serialized alongside** the KV pages, same content-addressing.
+- **Crash-safe**: temp file, fsync, atomic rename, parent-dir fsync.
+
+Result on their machine: restoring an 8-token prefix took 27 ms versus 53.5 s from scratch, and the continuation was byte-identical.
+
+For us at 1M the numbers scale but the mechanism does not change. A snapshot is ~5.3 GB of already-quantized pages: **write 2.7 s, restore 2.7 s at 2 GB/s**, versus 4–6 minutes of prefill. That is a 100×+ win on every follow-up turn, and it is the difference between "agentic coding is usable" and "every turn re-reads your repo".
+
+It also gives us something they have not built: **branch forking**. Because pages are content-addressed and refcounted, three speculative agent branches share every page up to the fork point. Three branches cost one prefix plus three deltas, not three full contexts.
+
+### 2. The routing-trace replay harness
+
+This is the answer to "a 500 MB cache for tracking hits and misses", and it is better than a cache.
+
+Their pipeline: capture exact router decisions (`.json` route trace), then replay them through a **byte-budgeted simulated cache** with a prefetch queue, logging four things separately — **precision, recall, timeliness (late arrivals), and wasted bytes**. Policies are compared offline in seconds instead of A/B-ing the live engine.
+
+The discipline is the valuable part: a prefetcher can have 57% precision, 28% recall, cut demand misses 29%, and still be net-negative on total traffic. Only the replay shows that.
+
+Our version:
+
+- Trace format: 328 bytes per token (token id + flags + 40 layers × 8 expert ids as `u8` — 256 experts fit a byte exactly). 500 MB holds **1.6M tokens** of routing. Specified in `14`.
+- Replay a 2.2 GB VRAM cache at 3.5 bits (~1,600 experts) and report hit rate per layer, plus bytes saved per hit.
+- The same trace weights the **calibration set** and tunes per-layer **cache quotas** (while measured KLD chooses bit widths per D4; see resolution below).
+- Run it at translation time and ship the resulting cache prior in `<pack>.qprof` (never in the pack header, per D22), so the cache boots warm.
+
+### 3. The VRAM expert cache — revived, with the right arithmetic
+
+I killed this in `10-corrections.md` because I assumed uniform routing: 2 GB holds 36 of 256 experts per layer, 14% of calls, not worth 1.2 ms of split dispatch.
+
+**Their trace says routing is far more skewed than that.** A **1 GiB** cache at 4.5 bits (620 experts, 6% of the pool) measured a **45–50% hit rate** on a real 128-token greedy trace. That is topic locality: within a session, the same experts keep being chosen.
+
+Redo the arithmetic with their number and a 2.2 GB cache at 3.5 bits (~1,600 experts, 15.6% of the pool): a hit rate in the **50–60%** range is the defensible estimate, not 14%.
+
+Why their Phase 20 measured GPU-resident experts at 0.96× (no win): on Metal the GPU shares memory with the CPU, so moving an expert to the "GPU" moves it nowhere. On a discrete card the hit is served at 608 GB/s instead of 70 GB/s. **Their negative does not transfer; the mechanism is different.**
+
+The design: hits are batched into one grouped GEMM on the GPU, misses run on the CPU, and the two run **concurrently** because both depend only on the router output. The critical path becomes the larger of the two, not their sum.
+
+### 4. PLE rows get their own cache class
+
+20.5B parameters in one layer, 16 rows read per token. Their port plan is explicit that the expert cache is the wrong shape for this: it needs **row-granular residency**, not whole-expert admission.
+
+This is where the user's "500 MB cache" instinct actually lands. At 4 bits a row is ~1 KB, so 500 MB holds ~500K of 10M rows. Code corpora repeat identifiers, library names and keywords heavily, so an LRU row cache should hit well — and a miss costs one 4 KB NVMe read (~100 µs), which is 1% of a token.
+
+### 5. Chunked, layer-outer prefill with expert dedup
+
+Their measured 2.18× reduction in expert fetches comes from processing a chunk layer by layer and computing the **union** of the chunk's routes, so each expert is read once and reused by every row that needs it.
+
+For us the same structure does something even better: at a 16K chunk, ~570 tokens land on each expert, so the weight read is amortised 570× instead of 1×. That is why prefill is compute-bound and decode is not.
+
+### 6. Adaptive MTP with hysteresis
+
+Copy their controller wholesale: a rolling window of net benefit (`emitted − 1`), separate enable/disable thresholds, and a decision only after a full window. No flapping, and MTP turns itself off when the draft stops paying.
+
+### 7. Reserve-before-allocate
+
+Their memory broker forbids "allocate, then report" and refuses a context it cannot fit, printing the reservation it would have needed. That is exactly what our 17-GB-RAM problem needs: refuse at startup with a number, never swap.
+
+## What we reject — their negatives save us weeks
+
+### R1. Cross-layer expert prediction
+
+Copying layer *n*'s route predicts **7%** of layer *n+1*'s. Their measured prefecth: 42–57% precision, but **+56% total SSD traffic** at production capacity because wasted speculation competes with demand reads. Prefetch stays off by default.
+
+This kills the "one layer of lookahead" I put in `07`. Removed.
+
+### R2. Trace-shaped on-disk layout
+
+Co-routing-aware file layout gained **3.61%** on the recorded workload and **lost 16.1% near 4K context**. Ordering the pack by routing statistics is a treadmill. We order by *expert id* and by nothing else.
+
+### R3. Fine-grained expert pipelining
+
+Launching each expert as its own read completes was **slower** (4.799 → 4.648 tok/s) *and changed the output*. Coarse overlap wins. Do not interleave at expert granularity.
+
+### R4. Router lookahead as a default
+
+Running layer *n+1*'s router early is the only predictor with a real hit rate, but it helped one machine and slowed another. Tunable, never default.
+
+## What still has to be measured on *this* machine
+
+Their target is unified-memory Apple silicon with an SSD backing store. Ours is discrete GPU + 32 GB RAM + everything resident. Three of their numbers do not transfer directly:
+
+1. **Expert cache hit rate on Qwen4.** Their 45–50% is Qwen3.6 on a 128-token trace with a 1 GiB cache. Ours is a different model and a 2.2 GB cache. Measure with the replay harness before quoting a throughput number.
+2. **GPU-resident expert speedup.** Their 0.96× is unified memory. Ours must be measured with the split dispatch in place.
+3. **Prefill FLOPs.** Their port plan says ~3.8B active parameters and four residual streams, which is ~20% more work than our 2.2B estimate. Prefill may be 5–6 min, not 3–4.
+
+## New ideas in the same family — with numbers
+
+The first six came out of the TQF pass. Checking them against our own arithmetic changed three of them and turned up five more. Every row now has a number and a decision.
+
+| Idea | Number | Decision |
+|---|---|---|
+| **Session warm-start** | 2.2 GB over PCIe = 88 ms | **Do it during prefill, not at boot.** 88 ms disappears inside 4–6 minutes of prefill, so it is free and should be on by default. Seed from the previous trace; fall back to LRU if the project changed. |
+| **Tool-result cache** | saves tokens, not milliseconds | **Harness layer, not engine.** Key on `(tool, args, mtime, size, content hash)`, read-only tools only. The engine just sees a shorter prompt and a prefix hit. |
+| **Forked branches share pages** | 3 branches = 1 prefix + 3 deltas | **Yes**, but garbage-collect by mark-sweep from the manifests rather than trusting refcounts alone. A refcount bug deletes a live page; a sweep cannot. |
+| **Bit allocation from the trace** | — | **Contradicts D4 as written.** Resolved below. |
+| **Huge pages for the pack** | 108K → ~210 TLB entries/token, ~0.5 ms | **Yes, but not the way I wrote it.** `MADV_HUGEPAGE` does nothing on a file mapping. See below. |
+| **PLE row working set** | 16 rows/token, ~1 KB/row at 4 bits | **Yes, but 500 MB is the wrong size for it.** 500 MB is the *trace* store; the PLE cache wants 1–3 GB, and the RAM budget already carries 3 GB. |
+
+### The bit-allocation contradiction (resolved — this supersedes the bullet in §2 above)
+
+D4 says bits are allocated by measured KLD, because a 2026 study found routing-frequency proxies made p99 KLD *worse* (0.44 → 0.49). A routing trace is a routing-frequency proxy. So "bit allocation from the trace", as this document first wrote it, contradicted a decision we already made on better evidence.
+
+The fix is to separate two jobs the trace can do:
+
+1. **Weight the evaluation, not the decision.** The trace says which tokens and which experts your corpus actually exercises. Use it to build a domain-weighted calibration set, then let measured KLD choose the widths. The trace changes *what you measure on*; it does not choose the bits. D4 survives intact and the data still gets used.
+2. **Tune cache quota, which carries no quality risk.** How many slots each layer gets is a pure runtime decision: getting it wrong costs hit rate, never accuracy. The trace is exactly the right signal there, and it can be re-tuned per project.
+
+So: **trace → calibration weighting and cache quotas. KLD → bit widths.** Two knobs, two signals, no conflict.
+
+### Huge pages: the obvious fix does not work
+
+The TLB arithmetic stands. 443 MB of expert weights per token at 4 KB pages is 108K distinct pages, each touched once, so each costs a TLB miss. At ~25 cycles amortised that is ~2.7M cycles ≈ **0.5 ms, 6% of a 7.3 ms token**.
+
+But `madvise(MADV_HUGEPAGE)` on the pack's `mmap` does nothing, because transparent huge pages back *anonymous* memory, not file-backed page cache. Three things that do work:
+
+| Approach | Cost | Risk |
+|---|---|---|
+| `MAP_HUGETLB`, 2 MB or 1 GB pages, reserved at boot | must set `vm.nr_hugepages`; 1 GB pages means reserving 17 GB at boot | reservation can fail after boot; brittle |
+| **Load the pack into anonymous memory, then `MADV_HUGEPAGE` + `MADV_COLLAPSE`** | 16.1 GB from NVMe at ~5 GB/s = **3.2 s at startup** | none; also removes page-cache eviction under memory pressure |
+| tmpfs/memfd with `shmem_enabled=force` | same RAM, an extra copy | another moving part |
+
+**Recommended: anonymous plus `MADV_COLLAPSE`.** It costs 3.2 s once and fixes two problems at the same time: the pack can no longer be evicted (with 3.7 GB spare, page cache is not safe), and the hardware prefetcher gets 2 MB runs instead of stopping at every 4 KB boundary. That second effect may be worth more than the TLB itself, and neither is measured yet.
+
+Caveat: 16.1 GB anon + 5.7 GB KV + 3 GB engram = 24.8 GB. That is L0 exactly, and it does not fit L1.
+
+### Snapshots are append-only, and that changes the cost by 500×
+
+D19 describes a snapshot as 5.3 GB written and restored. True for the first snapshot of a session, wrong for every one after it.
+
+KV pages are immutable. Token *n*'s keys and values do not change when token *n+1* arrives, because attention is causal. A sealed 256-token page is a constant byte string. So a turn that adds 2K tokens writes **8 new pages ≈ 11 MB**, not 5.3 GB — ~6 ms at 2 GB/s. The GDN recurrent state is the exception: 32 MiB rewritten in full, 16 ms.
+
+Two conditions:
+
+- **A page is sealed only when it is full.** 256 tokens is exactly two 128-token quantization groups, so a full page can never straddle a group and appending cannot change a sealed page's bytes. The ragged tail is never sealed — it stays in the fp16 recent window and is recomputed, costing at most 255 tokens of re-prefill (~70 ms at 1M). This is the resolution of the seal-boundary concern, and it is why the page size stays 256 rather than shrinking to 128.
+- The fp16 recent-window tail is recomputed each turn and is not part of the immutable set. It is 80 MB; just rewrite it.
+
+With that, snapshotting every turn boundary is cheap enough to be unconditional, and a crash costs one turn instead of the session.
+
+### Per-layer cache quota, not a global LRU
+
+2.2 GB / 40 layers = ~55 MB per layer = **40 of 256 slots per layer** at 1.376 MB per expert. That is the natural reading of "1,600 experts", but it should be an explicit rule rather than a global LRU across all 10,240.
+
+A global LRU lets two hot layers eat the entire cache and starve the other 38. Hit rate then depends on which layer happened to run hot, which makes the throughput claim unfalsifiable. A fixed per-layer quota with LRU inside the layer guarantees every layer has 40 candidates at all times.
+
+The replay harness then tunes the quota per layer — early MoE layers tend to be general, late layers specialised, so a 30/50 split may beat 40/40 — and the tuned quota ships in the per-machine profile (`13`), not the pack.
+
+## What the CPU cache can and cannot do
+
+You asked specifically about using the CPU cache. The answer is clarifying, and mostly negative:
+
+- **It cannot hold experts.** 32 MiB of L3 spread over 40 layers is 0.8 MiB per layer; one expert is 1.376 MB. You cannot hold even one expert per layer.
+- **It cannot beat the VRAM cache.** The hot set is 40 experts × 40 layers × 1.376 MB = 2.2 GB. L3 holds **1.5%** of it.
+- **There is no reuse inside a token.** Every weight byte is touched exactly once per token, so L1/L2 hit rate is not the lever. The only genuinely reused data is the 4 KB activation vector, the 216-entry LUT, the per-group scales, and `sum_a` — all tiny, all already resident by design (`08`).
+- **Prefill is the opposite, and that is the whole point.** Inside a 16K chunk each expert is reused ~570 times, and one layer's 8-expert union is 11 MB — it fits in 32 MB of L3 with room to spare. That is *why* chunked prefill is compute-bound. On the GPU it is irrelevant; on a CPU-only build it is the single most important optimisation.
+- **The one real memory-system win is the TLB**, worth ~6%, and it needs huge pages, not cache blocking.
+
+So "use the CPU cache better" has no headroom in decode. The hierarchy is already doing everything it can; the problem is that 443 MB per token has to cross a 70 GB/s bus at all.
+
+## Two more, and two rejections
+
+| Idea | Number | Note |
+|---|---|---|
+| **Context ordering discipline** | free | Stable prefix first (system prompt, repo map, tool schemas), volatile content last, and never re-render or reorder the prefix. Reordering invalidates every page after the change — the difference between a 5 ms turn and a 4-minute one. Largest practical win in this document, and it is a harness rule, not code. |
+| **MTP union fetch** | 20.81% fewer expert bytes | Already measured by TQF over 5,080 real pairs. Make it an explicit scheduler rule: per layer, fetch `union(route(t), route(draft))` once, not twice. |
+| **Content-defined page boundaries** | at most 255 tokens saved per fork | **Rejected.** Fixed 256-token pages waste at most 1.3 MB at a fork point, and variable-length pages need an index and a second hash. Not worth it. |
+| **L3 as a second cache tier** | 1.5% coverage | **Rejected.** See above. |
+
+Two more worth building later, once the engine runs: **constrained decoding** for tool calls (a JSON-schema mask turns a 200-token tool call into 120, and decode steps are 7 ms each), and **snapshot-on-turn-boundary**, which the append-only design makes a 5 ms operation.
+const std = @import("std");
+const config = @import("../config.zig");
+const engine = @import("../engine/model.zig");
+const Format = engine.qmat.Format;
+const mount = @import("../zir/mount.zig");
+const ple = @import("../engine/ple.zig");
+const ple_file = @import("../engine/ple_file.zig");
+const rowq = @import("../quant/rowq.zig");
+
+pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []const []const u8) ?[]u8 {
+    for (names) |n| {
+        const path = std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, n }) catch return null;
+        if (std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(256 * 1024 * 1024))) |raw| return raw else |_| {}
+    }
+    return null;
+}
+
+/// The weights in `dir`: a ZIR package (it has a manifest.json) or a safetensors directory.
+pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !engine.Checkpoint {
+    return if (mount.isPackage(io, dir)) mount.open(io, gpa, dir) else engine.Checkpoint.openDir(io, gpa, dir);
+}
+
+/// Whether `ckpt` came from a package (no BF16 routed experts).
+pub fn isPackage(ckpt: *const engine.Checkpoint) bool {
+    return ckpt.experts != null;
+}
+
+/// The first of `names` (config.json, tokenizer.json, ...): a package's file entry, or the
+/// file in `dir`.
+pub fn modelFile(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, ckpt: *const engine.Checkpoint, names: []const []const u8) ?[]const u8 {
+    if (!isPackage(ckpt)) return readFirst(io, alloc, dir, names);
+    for (names) |n| if (ckpt.files.get(n)) |b| return b;
+    return null;
+}
+
+/// For commands that read the BF16 experts (quant, calib, mtp-accept).
+pub fn needRaw(ckpt: *const engine.Checkpoint, what: []const u8, out: *std.Io.Writer) !void {
+    if (!isPackage(ckpt)) return;
+    try out.print("zn {s}: needs the raw checkpoint (BF16 experts), not a ZIR package\n", .{what});
+    return error.NeedsRawCheckpoint;
+}
+
+/// Open the checkpoint in `dir` and build the model; on failure says why on `out`.
+pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: []const u8, ckpt: *engine.Checkpoint, out: *std.Io.Writer) !engine.Model {
+    ckpt.* = open(io, gpa, dir) catch |e| {
+        try out.print("zn: cannot open the checkpoint in '{s}' ({s}) {s}\n", .{ dir, @errorName(e), engine.diag.last });
+        return e;
+    };
+    errdefer ckpt.deinit();
+    const cfg = modelFile(io, arena, dir, ckpt, &.{"config.json"}) orelse {
+        try out.print("zn: no config.json in '{s}'\n", .{dir});
+        return error.FileNotFound;
+    };
+    var m = engine.Model.init(gpa, ckpt, cfg) catch |e| {
+        try out.print("zn: cannot load the model: {s} ({s})\n", .{ @errorName(e), engine.diag.last });
+        return e;
+    };
+    errdefer m.deinit();
+    try pleSetup(io, arena, ckpt, &m, out);
+    if (isPackage(ckpt)) for ([_][]const u8{ "vision", "mtp" }) |c| {
+        if (!mount.present(ckpt, c)) try out.print("zn: the package has no {s} component\n", .{c});
+    };
+    return m;
+}
+
+/// Where the n-gram rows come from and how they are kept: an extract, ZINC_PLE_CODEC,
+/// the row cache and read-ahead threads.
+pub fn pleSetup(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, out: *std.Io.Writer) !void {
+    try pleExtract(io, arena, ckpt, m, out);
+    try pleCodecEnv(m, out);
+    try pleCache(io, m, out);
+}
+
+/// ZINC_PLE_CODEC=q8|q4 (q8g128|q4g32): BF16 PLE rows go through that row codec as read,
+/// the values a package with those tables gives (so zn kld can compare without one).
+fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
+    const v = std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse return);
+    if (v.len == 0 or std.mem.eql(u8, v, "bf16")) return;
+    const codec = rowq.Codec.parse(v) orelse {
+        try out.print("zn: ZINC_PLE_CODEC={s}: use q8, q4 or bf16\n", .{v});
+        return error.InvalidArgument;
+    };
+    for (m.layers) |*l| if (l.ple) |*p| {
+        if (p.tables.len != 0 and p.tables[0].codec == codec) continue; // already (an extract)
+        ple.setRecode(p, codec) catch |e| {
+            try out.print("zn: ZINC_PLE_CODEC: {s} (a package's PLE tables are used as they are)\n", .{@errorName(e)});
+            return e;
+        };
+        try out.print("zn: PLE rows re-encoded as {s} when read (ZINC_PLE_CODEC)\n", .{@tagName(codec)});
+    };
+}
+
+/// The codec ZINC_PLE_CODEC asks for (null: BF16 or unset).
+fn envCodec() ?rowq.Codec {
+    return rowq.Codec.parse(std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse return null));
+}
+
+/// Where `zn ple-extract` writes: ~/.zinc/cache/ple.
+pub fn pleDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
+    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    return std.fmt.allocPrint(a, "{s}/{s}/cache/ple", .{ home, config.dataDirName(io, home) });
+}
+
+/// Read the n-gram rows from an uncompressed extract (`zn ple-extract`) when there is one
+/// for these rows in the codec asked for.
+fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, out: *std.Io.Writer) !void {
+    const codec = envCodec();
+    const dir = pleDir(io, arena) catch return;
+    std.Io.Dir.cwd().access(io, dir, .{}) catch return; // (the fingerprint reads 16 rows)
+    for (m.layers) |*l| if (l.ple) |*p| {
+        if (p.tables.len != 0) continue;
+        const want = ple_file.header(p, codec);
+        const path = try ple_file.path(arena, dir, want.fingerprint, codec);
+        std.Io.Dir.cwd().access(io, path, .{}) catch continue;
+        const bytes = ckpt.mapFile(io, path) catch |e| {
+            try out.print("zn: cannot map PLE extract '{s}' ({s}); reading the checkpoint\n", .{ path, @errorName(e) });
+            continue;
+        };
+        ple_file.use(m.arena.allocator(), p, bytes, want) catch |e| {
+            try out.print("zn: PLE extract '{s}' does not fit ({s}); reading the checkpoint\n", .{ path, @errorName(e) });
+            continue;
+        };
+        try out.print("zn: PLE rows from {s}\n", .{path});
+    };
+}
+
+/// ZINC_PLE_CACHE_MB (default 512, at most 1/8 of available RAM; 0: off) of n-gram rows
+/// kept in RAM, and decode's read-ahead threads.
+fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
+    var mb: usize = 512;
+    if (std.c.getenv("ZINC_PLE_CACHE_MB")) |v| {
+        mb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch {
+            try out.print("zn: ZINC_PLE_CACHE_MB={s}: not a number\n", .{v});
+            return error.InvalidArgument;
+        };
+    } else {
+        const avail = availableRam(io);
+        if (avail != 0) mb = @min(mb, avail / 8 >> 20);
+    }
+    if (mb == 0) return;
+    for (m.layers) |*l| if (l.ple) |*p| try ple.attachCache(io, &m.cfg, p, mb << 20);
+}
+
+/// The experts file to use: `flag` if given ("none" means the original BF16 experts),
+/// else ~/.zinc/models/experts.q4x when it exists.
+pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]const u8 {
+    if (flag) |f| return if (std.mem.eql(u8, f, "none")) null else f;
+    const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+    const p = std.fmt.allocPrint(arena, "{s}/{s}/models/experts.q4x", .{ home, config.dataDirName(io, home) }) catch return null;
+    std.Io.Dir.cwd().access(io, p, .{}) catch return null;
+    return p;
+}
+
+/// Attach the experts: the file `flag` names, else a package's own, else
+/// ~/.zinc/models/experts.q4x if it exists. Null: the BF16 experts stay ("none"; a package
+/// has none, so it refuses that).
+pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, flag: ?[]const u8, out: *std.Io.Writer) !?[]const u8 {
+    if (engine.placement.ram_free == null) engine.placement.ram_free = nonZero(availableRam(io));
+    if (ckpt.experts) |e| {
+        const f = flag orelse return try attach(io, ckpt, m, e.bytes, "the package", out);
+        if (std.mem.eql(u8, f, "none")) {
+            try out.writeAll("zn: a ZIR package has no BF16 experts (--experts none needs the raw checkpoint)\n");
+            return error.NoBf16Experts;
+        }
+        return try experts(io, ckpt, m, f, out);
+    }
+    const path = expertsPath(io, arena, flag) orelse return null;
+    return try experts(io, ckpt, m, path, out);
+}
+
+/// Map an experts file from `zn quant` and use it for every layer.
+/// Returns the file's bytes (its header identifies it, e.g. for cache keys).
+pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const u8, out: *std.Io.Writer) ![]const u8 {
+    const mapped = ckpt.mapFile(io, path) catch |e| {
+        try out.print("zn: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
+        return e;
+    };
+    return attach(io, ckpt, m, mapped, path, out);
+}
+
+/// Where the last attached experts live: none, locked, ram (copied) or mapped (zn bench model).
+pub var experts_mode: []const u8 = "none";
+
+/// Lock or copy `mapped` into RAM, then point every layer at it.
+fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
+    engine.placement.experts_file = mapped.len;
+    const locked = try lockExperts(mapped, out);
+    const bytes = if (locked) mapped else toRam(io, ckpt, mapped, out) catch mapped;
+    experts_mode = if (locked) "locked" else if (bytes.ptr != mapped.ptr) "ram" else "mapped";
+    if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
+        engine.bpx.attach(m, bytes) catch |e| {
+            try out.print("zn: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
+            return e;
+        };
+        try out.print("zn: experts from {s}: bitplane (gate_up 3-bit, down 4-bit, AVX-512 kernels), {d:.2} GiB\n", .{ path, @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+        return bytes;
+    }
+    const l = engine.xfile.attach(m, bytes) catch |e| {
+        try out.print("zn: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
+        return e;
+    };
+    try out.print("zn: experts from {s}: gate_up {s}, down {s}, {d:.2} GiB\n", .{ path, name(l.gate_up), name(l.down), @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+    return bytes;
+}
+
+/// "t" (ternary), "2", "3" or "4", optionally "/128" for the group size.
+pub fn parseFormat(s: []const u8) ?Format {
+    var it = std.mem.splitScalar(u8, s, '/');
+    const w = it.first();
+    var f: Format = if (std.mem.eql(u8, w, "t")) .{ .bits = 2, .levels = 3 } else blk: {
+        const b = std.fmt.parseInt(u8, w, 10) catch return null;
+        if (b < 2 or b > 4) return null;
+        break :blk .{ .bits = b, .levels = @as(u8, 1) << @intCast(b) };
+    };
+    if (it.next()) |g| f.group = std.fmt.parseInt(u16, g, 10) catch return null;
+    return if (f.valid()) f else null;
+}
+
+pub fn name(f: Format) []const u8 {
+    return switch (f.levels) {
+        3 => "ternary",
+        4 => "2-bit",
+        8 => "3-bit",
+        else => "4-bit",
+    };
+}
+
+/// When the lock fails: copy the experts into anonymous memory (2 MB pages where the kernel has
+/// them) and drop the file's page cache. File pages get unmapped and dropped under memory
+/// pressure, thousands of refaults a token; hot anonymous pages stay (decode 4-8 -> 12-23
+/// tok/s on the loaded desktop, 6 s at startup). ZINC_EXPERTS_RAM=0 keeps the file mapping,
+/// =1 copies even on a small machine; by default as placement.zig plans: when available RAM
+/// (cgroup limit included) holds the file + 4 GB, so other programs are not pushed to swap.
+/// The whole mapping goes to `ckpt`, which unmaps it with the file mappings.
+fn toRam(io: std.Io, ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
+    var z = std.mem.zeroes(engine.placement.Sizes);
+    z.experts_file = file.len;
+    const avail = availableRam(io);
+    if (!engine.placement.plan(z, null, avail, engine.placement.want.fromEnv()).experts_ram) {
+        if (std.c.getenv("ZINC_EXPERTS_RAM") == null) try out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)});
+        return error.Off;
+    }
+    const huge = 2 << 20;
+    const len = std.mem.alignForward(usize, file.len, huge);
+    const raw = try std.posix.mmap(null, len + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    errdefer std.posix.munmap(raw);
+    const base = std.mem.alignForward(usize, @intFromPtr(raw.ptr), huge);
+    const dst: [*]align(huge) u8 = @ptrFromInt(base);
+    std.posix.madvise(dst, len, std.posix.MADV.HUGEPAGE) catch {};
+    std.posix.madvise(@ptrCast(@alignCast(@constCast(file.ptr))), file.len, std.posix.MADV.SEQUENTIAL) catch {};
+    const t0 = monoSecs();
+    // 8 threads take 64 MB chunks in turn: parallel faults keep the disk busy
+    const Copy = struct {
+        fn run(src: []const u8, d: [*]u8, first: usize, step: usize) void {
+            const chunk = 64 << 20;
+            var off = first * chunk;
+            while (off < src.len) : (off += step * chunk) {
+                const n = @min(chunk, src.len - off);
+                @memcpy(d[off..][0..n], src[off..][0..n]);
+                // the copied part of the file's page cache is no longer needed
+                std.posix.madvise(@ptrCast(@alignCast(@constCast(src.ptr + off))), n, 21) catch {}; // MADV_PAGEOUT
+            }
+        }
+    };
+    const nt = 8;
+    var ts: [nt]?std.Thread = @splat(null);
+    for (&ts, 0..) |*t, i| t.* = std.Thread.spawn(.{}, Copy.run, .{ file, dst, i, nt }) catch blk: {
+        Copy.run(file, dst, i, nt);
+        break :blk null;
+    };
+    for (ts) |t| if (t) |th| th.join();
+    try out.print("zn: experts copied to RAM on 2 MB pages in {d:.1}s\n", .{monoSecs() - t0});
+    try ckpt.mappings.append(ckpt.arena.allocator(), raw); // last: nothing fails after it
+    return dst[0..file.len];
+}
+
+fn nonZero(x: u64) ?u64 {
+    return if (x == 0) null else x;
+}
+
+/// MemAvailable, capped by the cgroup v2 headroom (memory.max - memory.current); 0 if unknown.
+pub fn availableRam(io: std.Io) u64 {
+    const cwd = std.Io.Dir.cwd();
+    var buf: [8192]u8 = undefined;
+    var avail = parseMemAvailable(cwd.readFile(io, "/proc/meminfo", &buf) catch return 0) orelse return 0;
+    const dir = cgroupDir(cwd.readFile(io, "/proc/self/cgroup", &buf) catch return avail) orelse return avail;
+    var pbuf: [1024]u8 = undefined;
+    const max_p = std.fmt.bufPrint(&pbuf, "/sys/fs/cgroup{s}/memory.max", .{dir}) catch return avail;
+    var mbuf: [64]u8 = undefined;
+    const max = cwd.readFile(io, max_p, &mbuf) catch return avail;
+    const cur_p = std.fmt.bufPrint(&pbuf, "/sys/fs/cgroup{s}/memory.current", .{dir}) catch return avail;
+    var cbuf: [64]u8 = undefined;
+    const cur = cwd.readFile(io, cur_p, &cbuf) catch return avail;
+    if (cgroupHeadroom(max, cur)) |h| avail = @min(avail, h);
+    return avail;
+}
+
+/// Bytes from the "MemAvailable: N kB" line of /proc/meminfo.
+fn parseMemAvailable(text: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |l| {
+        if (!std.mem.startsWith(u8, l, "MemAvailable:")) continue;
+        var it = std.mem.tokenizeScalar(u8, l["MemAvailable:".len..], ' ');
+        const kb = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
+        return std.math.mul(u64, kb, 1024) catch null;
+    }
+    return null;
+}
+
+/// The cgroup v2 path ("0::/path") from /proc/self/cgroup.
+fn cgroupDir(text: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |l| if (std.mem.startsWith(u8, l, "0::/")) return std.mem.trimEnd(u8, l[3..], " \r");
+    return null;
+}
+
+/// memory.max - memory.current; null without a limit ("max") or on bad input.
+fn cgroupHeadroom(max_text: []const u8, cur_text: []const u8) ?u64 {
+    const max = std.fmt.parseInt(u64, std.mem.trim(u8, max_text, " \n"), 10) catch return null;
+    const cur = std.fmt.parseInt(u64, std.mem.trim(u8, cur_text, " \n"), 10) catch return null;
+    return max -| cur;
+}
+
+test "available RAM from meminfo and cgroup files" {
+    const meminfo = "MemTotal:       65536000 kB\nMemFree:         1000000 kB\nMemAvailable:   20000000 kB\nBuffers:  1 kB\n";
+    try std.testing.expectEqual(@as(?u64, 20000000 * 1024), parseMemAvailable(meminfo));
+    try std.testing.expectEqual(@as(?u64, null), parseMemAvailable("MemTotal: 1 kB\n"));
+    try std.testing.expectEqualStrings("/user.slice/app.scope", cgroupDir("0::/user.slice/app.scope\n").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), cgroupDir("1:name=systemd:/x\n"));
+    try std.testing.expectEqual(@as(?u64, null), cgroupHeadroom("max\n", "123\n"));
+    try std.testing.expectEqual(@as(?u64, 900), cgroupHeadroom("1000\n", "100\n"));
+    try std.testing.expectEqual(@as(?u64, 0), cgroupHeadroom("100\n", "1000\n"));
+}
+
+fn monoSecs() f64 {
+    return @as(f64, @floatFromInt(engine.Gpu.now())) / 1e9;
+}
+
+/// Lock the experts in RAM as they are first touched (mlock2 MLOCK_ONFAULT), so under memory
+/// pressure the kernel swaps other programs instead of evicting experts mid-token.
+/// ZINC_NO_MLOCK=1 skips it.
+fn lockExperts(bytes: []const u8, out: *std.Io.Writer) !bool {
+    if (@import("builtin").os.tag != .linux or std.c.getenv("ZINC_NO_MLOCK") != null) return false;
+    const MLOCK_ONFAULT = 1;
+    const rc = std.os.linux.syscall3(.mlock2, @intFromPtr(bytes.ptr), bytes.len, MLOCK_ONFAULT);
+    if (std.os.linux.errno(rc) == .SUCCESS) {
+        try out.writeAll("zn: experts locked in RAM as they load\n");
+        try out.flush();
+        return true;
+    }
+    try out.print("zn: could not lock the experts in RAM ({s}); copying them instead. Raising the limit skips the copy:\n" ++
+        "  /etc/security/limits.conf:  {s} - memlock 16777216   (16 GiB in KiB; then log in again)\n", .{ @tagName(std.os.linux.errno(rc)), std.mem.span(std.c.getenv("USER") orelse "youruser") });
+    try out.flush();
+    return false;
+}

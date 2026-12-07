@@ -15,7 +15,7 @@ pub fn main(init: std.process.Init) !u8 {
     const stderr = &err_w.interface;
 
     if (args.len < 2) {
-        try stderr.print("usage: zn <gen --model DIR --prompt TEXT | chat [--prompt TEXT] | serve --model DIR [--port 8080] | quant | zir build / verify | kld | sensitivity | gate | calib | calib-gen | mtp-accept | claude | codex | pi [--persist] | hermes | opencode | status | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench>\n", .{});
+        try stderr.print("usage: zn <gen --model DIR --prompt TEXT | chat [--prompt TEXT] | serve --model DIR [--port 8080] | quant | zir build / verify | kld | sensitivity | gate | calib | calib-gen | mtp-accept | claude | codex | pi [--persist] | hermes | opencode | status | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf>\n", .{});
         try stderr.flush();
         return @backingInt(zinc.config.ExitCode.usage);
     }
@@ -148,7 +148,9 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (std.mem.eql(u8, cmd, "vision-check")) return zinc.vision_check.run(io, init.gpa, arena, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "perf")) return zinc.perf.run(io, init.gpa, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "bench")) {
+        if (args.len > 2 and std.mem.eql(u8, args[2], "model")) return zinc.perf.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "gpu")) return zinc.gpu_bench.run(arena, stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "experts")) {
             if (args.len > 3 and std.mem.eql(u8, args[3], "--prefill-gpu")) return zinc.xpf_bench.run(io, arena, stdout);

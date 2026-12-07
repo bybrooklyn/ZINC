@@ -65,6 +65,7 @@ pub const xpf_bench = @import("cli/xpf_bench.zig");
 pub const mtp_bench = @import("cli/mtp_bench.zig");
 pub const vision_check = @import("cli/vision_check.zig");
 pub const plan_cmd = @import("cli/plan.zig");
+pub const perf = @import("cli/perf.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

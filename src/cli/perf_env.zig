@@ -1,0 +1,138 @@
+//! Machine facts for `zn bench model`: /proc and /sys, read soft (missing: 0 or "").
+const std = @import("std");
+
+pub const Proc = struct { name: []const u8 = "", pid: u32 = 0, rss_mib: u64 = 0 };
+
+/// Counters read before and after the measured window.
+pub const Counters = struct {
+    majflt: u64 = 0,
+    swap_pages: u64 = 0, // pswpin + pswpout
+
+    pub fn now(io: std.Io) Counters {
+        var buf: [16384]u8 = undefined;
+        const vm = read(io, "/proc/vmstat", &buf);
+        return .{ .majflt = majflt(), .swap_pages = field(vm, "pswpin ") + field(vm, "pswpout ") };
+    }
+};
+
+fn majflt() u64 {
+    if (@import("builtin").os.tag != .linux) return 0;
+    return @intCast(std.posix.getrusage(std.posix.rusage.SELF).majflt);
+}
+
+/// Fault every page of `b` in (MADV_POPULATE_READ, else a read a page).
+pub fn populate(b: []const u8) void {
+    if (b.len == 0) return;
+    const page = std.heap.pageSize();
+    const start = std.mem.alignBackward(usize, @intFromPtr(b.ptr), page);
+    const p: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(start);
+    if (std.posix.madvise(p, @intFromPtr(b.ptr) + b.len - start, 22)) |_| return else |_| {}
+    var sum: u8 = 0;
+    var i: usize = 0;
+    while (i < b.len) : (i += page) sum +%= @as(*const volatile u8, &b[i]).*;
+    std.mem.doNotOptimizeAway(sum);
+}
+
+pub fn read(io: std.Io, path: []const u8, buf: []u8) []const u8 {
+    return std.Io.Dir.cwd().readFile(io, path, buf) catch "";
+}
+
+/// The number after `key` at a line start ("MemTotal:", "pswpin ").
+pub fn field(body: []const u8, key: []const u8) u64 {
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |l| {
+        if (!std.mem.startsWith(u8, l, key)) continue;
+        var it = std.mem.tokenizeAny(u8, l[key.len..], " \t");
+        return std.fmt.parseInt(u64, it.next() orelse return 0, 10) catch 0;
+    }
+    return 0;
+}
+
+/// The text after "key: " on its line ("model name").
+pub fn text(a: std.mem.Allocator, body: []const u8, key: []const u8) []const u8 {
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |l| {
+        if (!std.mem.startsWith(u8, l, key)) continue;
+        const c = std.mem.indexOfScalar(u8, l, ':') orelse continue;
+        return a.dupe(u8, std.mem.trim(u8, l[c + 1 ..], " \t")) catch "";
+    }
+    return "";
+}
+
+pub fn line(a: std.mem.Allocator, io: std.Io, path: []const u8) []const u8 {
+    var buf: [256]u8 = undefined;
+    return a.dupe(u8, std.mem.trim(u8, read(io, path, &buf), " \n")) catch "";
+}
+
+/// 1-minute load average.
+pub fn load1(io: std.Io) f64 {
+    var buf: [128]u8 = undefined;
+    var it = std.mem.tokenizeScalar(u8, read(io, "/proc/loadavg", &buf), ' ');
+    return std.fmt.parseFloat(f64, it.next() orelse return 0) catch 0;
+}
+
+pub fn cpuName(a: std.mem.Allocator, io: std.Io) []const u8 {
+    var buf: [8192]u8 = undefined;
+    return text(a, read(io, "/proc/cpuinfo", &buf), "model name");
+}
+
+/// MemTotal, MemAvailable, SwapTotal, SwapFree in bytes.
+pub fn mem(io: std.Io) [4]u64 {
+    var buf: [8192]u8 = undefined;
+    const t = read(io, "/proc/meminfo", &buf);
+    return .{ field(t, "MemTotal:") << 10, field(t, "MemAvailable:") << 10, field(t, "SwapTotal:") << 10, field(t, "SwapFree:") << 10 };
+}
+
+/// The `n` other processes holding the most RAM.
+pub fn topRss(a: std.mem.Allocator, io: std.Io, n: usize) []Proc {
+    var all: std.ArrayList(Proc) = .empty;
+    const self: u32 = @intCast(std.c.getpid());
+    var d = std.Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return &.{};
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch null) |e| {
+        const pid = std.fmt.parseInt(u32, e.name, 10) catch continue;
+        if (pid == self) continue;
+        var pb: [64]u8 = undefined;
+        const path = std.fmt.bufPrint(&pb, "/proc/{d}/status", .{pid}) catch continue;
+        var buf: [4096]u8 = undefined;
+        const st = read(io, path, &buf);
+        const rss = field(st, "VmRSS:") >> 10;
+        if (rss == 0) continue;
+        all.append(a, .{ .name = text(a, st, "Name"), .pid = pid, .rss_mib = rss }) catch break;
+    }
+    std.mem.sort(Proc, all.items, {}, struct {
+        fn gt(_: void, x: Proc, y: Proc) bool {
+            return x.rss_mib > y.rss_mib;
+        }
+    }.gt);
+    return all.items[0..@min(n, all.items.len)];
+}
+
+/// `NAME=value` of every ZINC_* variable set: they change what is measured.
+pub fn zincEnv(a: std.mem.Allocator) []const []const u8 {
+    var l: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (std.c.environ[i]) |e| : (i += 1) {
+        const s = std.mem.span(e);
+        if (std.mem.startsWith(u8, s, "ZINC_")) l.append(a, s) catch break;
+    }
+    std.mem.sort([]const u8, l.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    return l.items;
+}
+
+test "fields from proc text" {
+    const t = "MemTotal:  100 kB\npswpin 7\npswpout 9\nmodel name\t: Ryzen 9\n";
+    try std.testing.expectEqual(@as(u64, 100), field(t, "MemTotal:"));
+    try std.testing.expectEqual(@as(u64, 16), field(t, "pswpin ") + field(t, "pswpout "));
+    try std.testing.expectEqual(@as(u64, 0), field(t, "SwapFree:"));
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    try std.testing.expectEqualStrings("Ryzen 9", text(a.allocator(), t, "model name"));
+    _ = topRss(a.allocator(), std.testing.io, 3);
+    populate(try a.allocator().alloc(u8, 3 << 16));
+}
