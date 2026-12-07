@@ -107,7 +107,7 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
     } else {
         try st.idx_scores.resize(alloc, n_groups);
         const scores = st.idx_scores.items;
-        scoreGroups(st.pool, iq[0 .. ih * D], as.groups.items, ih, D, scores);
+        scoreGroups(st.pool, iq[0 .. ih * D], .flat(&as.groups.items.ptr, D, as.groups.items.len / D), ih, D, scores);
         selectTopK(scores, sel);
     }
     traceGroups(c, st, li, sel);
@@ -236,7 +236,7 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
     }
     const sel = try alloc.alloc(u32, n * kb);
     defer alloc.free(sel);
-    try indexer.selectChunk(st.pool, alloc, iq, id, as.groups.items, c.idx_heads, D, p0, n, gsz, kb, sel);
+    try indexer.selectChunk(st.pool, alloc, iq, id, .flat(&as.groups.items.ptr, D, as.groups.items.len / D), c.idx_heads, D, p0, n, gsz, kb, sel);
     traceGroups(c, st, li, sel[(n - 1) * kb ..][0..nSel(c, p0 + n - 1)]);
 
     // blocks of tokens over the pool, each with its own softmax weights

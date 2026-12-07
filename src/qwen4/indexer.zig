@@ -4,14 +4,42 @@
 const std = @import("std");
 const Pool = @import("pool.zig").Pool;
 const dot = @import("math.zig").dot;
+const Rows = @import("../kv/pages.zig").Rows;
+
+/// Index keys of D floats each, 2^shift to a page; one page over a contiguous slice.
+pub const Keys = struct {
+    pages: []const [*]const f32,
+    shift: u5,
+    D: usize,
+    len: usize,
+
+    /// The keys in r (rows of D floats); valid until r changes.
+    pub fn of(r: *const Rows, D: usize) Keys {
+        std.debug.assert(r.row_bytes == D * 4);
+        return .{ .pages = @ptrCast(r.pages.items), .shift = r.shift, .D = D, .len = r.len };
+    }
+
+    /// n keys at p[0]: p must outlive the view.
+    pub fn flat(p: *const [*]const f32, D: usize, n: usize) Keys {
+        return .{ .pages = p[0..1], .shift = 31, .D = D, .len = n };
+    }
+
+    pub fn key(k: Keys, g: usize) [*]const f32 {
+        return k.pages[g >> k.shift] + (g & (k.pageKeys() - 1)) * k.D;
+    }
+
+    pub fn pageKeys(k: Keys) usize {
+        return @as(usize, 1) << k.shift;
+    }
+};
 
 /// Indexer score of every past group: sum over heads of relu(q_h . key) / sqrt(D). Long
 /// contexts have thousands of groups a token, so ranges of them go to the pool (the same
 /// arithmetic per group, so the same scores).
-pub fn scoreGroups(pool: ?*Pool, iq: []const f32, keys: []const f32, ih: usize, D: usize, scores: []f32) void {
+pub fn scoreGroups(pool: ?*Pool, iq: []const f32, keys: Keys, ih: usize, D: usize, scores: []f32) void {
     const Job = struct {
         iq: []const f32,
-        keys: []const f32,
+        keys: Keys,
         ih: usize,
         D: usize,
         scores: []f32,
@@ -21,7 +49,7 @@ pub fn scoreGroups(pool: ?*Pool, iq: []const f32, keys: []const f32, ih: usize, 
             const inv_sqrt_d = 1.0 / @sqrt(@as(f32, @floatFromInt(j.D)));
             const g1 = @min(j.scores.len, (t + 1) * per);
             for (t * per..g1) |g| {
-                const key = j.keys[g * j.D ..][0..j.D];
+                const key = j.keys.key(g)[0..j.D];
                 var sum: f32 = 0.0;
                 for (0..j.ih) |h| sum += @max(dot(j.iq[h * j.D ..][0..j.D], key), 0.0);
                 j.scores[g] = sum * inv_sqrt_d;
@@ -46,8 +74,8 @@ const max_qd = 1024; // ih * D a block's transposed queries hold
 /// that beat its running kb-th best and cuts them back to kb when full. Under the order
 /// (score down, index up) the top kb is one set whatever order the groups come in, so with
 /// finite scores (relu sums are) it is the set selectTopK picks.
-pub fn selectChunk(pool: ?*Pool, alloc: std.mem.Allocator, iq: []const f32, stride: usize, keys: []const f32, ih: usize, D: usize, p0: usize, n: usize, gsz: usize, kb: usize, sel: []u32) !void {
-    std.debug.assert(ih * D <= max_qd and keys.len >= (p0 + n) / gsz * D);
+pub fn selectChunk(pool: ?*Pool, alloc: std.mem.Allocator, iq: []const f32, stride: usize, keys: Keys, ih: usize, D: usize, p0: usize, n: usize, gsz: usize, kb: usize, sel: []u32) !void {
+    std.debug.assert(ih * D <= max_qd and keys.len >= (p0 + n) / gsz);
     const cs = try alloc.alloc(f32, n * 2 * kb); // candidate scores
     defer alloc.free(cs);
     const ci = try alloc.alloc(u32, n * 2 * kb); // and groups
@@ -55,7 +83,7 @@ pub fn selectChunk(pool: ?*Pool, alloc: std.mem.Allocator, iq: []const f32, stri
     const Job = struct {
         iq: []const f32,
         stride: usize,
-        keys: []const f32,
+        keys: Keys,
         ih: usize,
         D: usize,
         p0: usize,
@@ -109,8 +137,14 @@ fn selectBlock(j: anytype, t0: usize, tn: usize) void {
     while (g < gmax) : (g += tile) {
         const gt = @min(tile, gmax - g);
         var k: usize = 0;
-        while (k + 8 <= gt) : (k += 8) scoreBlock(8, qt[0 .. j.ih * D], j.keys, g + k, j.ih, D, buf[k..][0..8]);
-        while (k < gt) : (k += 1) scoreBlock(1, qt[0 .. j.ih * D], j.keys, g + k, j.ih, D, buf[k..][0..1]);
+        while (k < gt) { // runs within a page: one a tile when pages hold 64n keys
+            const run = @min(gt - k, j.keys.pageKeys() - ((g + k) & (j.keys.pageKeys() - 1)));
+            const base = j.keys.key(g + k);
+            var r: usize = 0;
+            while (r + 8 <= run) : (r += 8) scoreBlock(8, qt[0 .. j.ih * D], base + r * D, j.ih, D, buf[k + r ..][0..8]);
+            while (r < run) : (r += 1) scoreBlock(1, qt[0 .. j.ih * D], base + r * D, j.ih, D, buf[k + r ..][0..1]);
+            k += run;
+        }
         for (0..gt) |gi| {
             const gg: u32 = @intCast(g + gi);
             const s: V = buf[gi];
@@ -148,15 +182,15 @@ fn selectBlock(j: anytype, t0: usize, tn: usize) void {
     }
 }
 
-/// Scores of groups g..g+nb for every lane, summed exactly as scoreGroups sums them.
-inline fn scoreBlock(comptime nb: usize, qt: []const V, keys: []const f32, g: usize, ih: usize, D: usize, out: *[nb][L]f32) void {
+/// Scores of the nb keys at keys for every lane, summed exactly as scoreGroups sums them.
+inline fn scoreBlock(comptime nb: usize, qt: []const V, keys: [*]const f32, ih: usize, D: usize, out: *[nb][L]f32) void {
     const zero: V = @splat(0);
     var sum: [nb]V = @splat(zero);
     for (0..ih) |h| {
         var acc: [nb]V = @splat(zero);
         const qh = qt[h * D ..][0..D];
         for (qh, 0..) |qv, d| {
-            inline for (0..nb) |k| acc[k] += qv * @as(V, @splat(keys[(g + k) * D + d]));
+            inline for (0..nb) |k| acc[k] += qv * @as(V, @splat(keys[k * D + d]));
         }
         inline for (0..nb) |k| sum[k] += @max(acc[k], zero);
     }
@@ -200,7 +234,7 @@ fn swap(cs: []f32, ci: []u32, a: usize, b: usize) void {
 }
 
 /// The per-token path (attn.core) for each token of a chunk.
-fn selectEach(pool: ?*Pool, alloc: std.mem.Allocator, iq: []const f32, stride: usize, keys: []const f32, ih: usize, D: usize, p0: usize, n: usize, gsz: usize, kb: usize, sel: []u32) !void {
+fn selectEach(pool: ?*Pool, alloc: std.mem.Allocator, iq: []const f32, stride: usize, keys: Keys, ih: usize, D: usize, p0: usize, n: usize, gsz: usize, kb: usize, sel: []u32) !void {
     const scores = try alloc.alloc(f32, (p0 + n) / gsz);
     defer alloc.free(scores);
     for (0..n) |t| {
@@ -253,10 +287,11 @@ test "a chunk selects the same groups as token by token" {
         defer a.free(want);
         const got = try a.alloc(u32, cs.n * cs.kb);
         defer a.free(got);
-        try selectEach(pool, a, iq, stride, keys, cs.ih, cs.D, p0, cs.n, gsz, cs.kb, want);
+        const kf = Keys.flat(&keys.ptr, cs.D, cs.groups);
+        try selectEach(pool, a, iq, stride, kf, cs.ih, cs.D, p0, cs.n, gsz, cs.kb, want);
         for ([_]?*Pool{ null, pool }) |pl| {
             @memset(got, 0);
-            try selectChunk(pl, a, iq, stride, keys, cs.ih, cs.D, p0, cs.n, gsz, cs.kb, got);
+            try selectChunk(pl, a, iq, stride, kf, cs.ih, cs.D, p0, cs.n, gsz, cs.kb, got);
             for (0..cs.n) |t| {
                 const m = @min((p0 + t + 1) / gsz, cs.kb);
                 try std.testing.expectEqualSlices(u32, want[t * cs.kb ..][0..m], got[t * cs.kb ..][0..m]);
@@ -282,9 +317,56 @@ test "indexer scores are the same with and without the pool" {
     defer a.free(s1);
     const s2 = try a.alloc(f32, n);
     defer a.free(s2);
-    scoreGroups(null, iq, keys, ih, D, s1);
+    const kf = Keys.flat(&keys.ptr, D, n);
+    scoreGroups(null, iq, kf, ih, D, s1);
     const pool = try Pool.create(a, std.testing.io, 4);
     defer pool.destroy();
-    scoreGroups(pool, iq, keys, ih, D, s2);
+    scoreGroups(pool, iq, kf, ih, D, s2);
     try std.testing.expectEqualSlices(f32, s1, s2);
+}
+
+test "paged keys score and select as contiguous ones, bit for bit" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(33);
+    const r = prng.random();
+    const pool = try Pool.create(a, std.testing.io, 4);
+    defer pool.destroy();
+    const ih = 4;
+    const D = 128;
+    const kb = 512;
+    const gsz = 4;
+    const ng = 1531; // a ragged last page for every shift
+    const n = 100;
+    const p0 = ng * gsz - n;
+    const stride = (ih + 1) * D;
+    const iq = try a.alloc(f32, n * stride);
+    defer a.free(iq);
+    const keys = try a.alloc(f32, ng * D);
+    defer a.free(keys);
+    for (iq) |*v| v.* = r.floatNorm(f32);
+    for (keys) |*v| v.* = r.floatNorm(f32);
+    const kf = Keys.flat(&keys.ptr, D, ng);
+    const want_s = try a.alloc(f32, ng);
+    defer a.free(want_s);
+    const got_s = try a.alloc(f32, ng);
+    defer a.free(got_s);
+    const want = try a.alloc(u32, n * kb);
+    defer a.free(want);
+    const got = try a.alloc(u32, n * kb);
+    defer a.free(got);
+    scoreGroups(null, iq, kf, ih, D, want_s);
+    try selectChunk(null, a, iq, stride, kf, ih, D, p0, n, gsz, kb, want);
+    for ([_]u5{ 2, 3, 6, 8 }) |shift| {
+        var rows: Rows = .{ .row_bytes = D * 4, .shift = shift };
+        defer rows.deinit(a);
+        for (0..ng) |g| @memcpy(try rows.put(a, g), std.mem.sliceAsBytes(keys[g * D ..][0..D]));
+        const kp = Keys.of(&rows, D);
+        for ([_]?*Pool{ null, pool }) |pl| {
+            scoreGroups(pl, iq, kp, ih, D, got_s);
+            try std.testing.expectEqualSlices(u32, @ptrCast(want_s), @ptrCast(got_s));
+            @memset(got, 0);
+            try selectChunk(pl, a, iq, stride, kp, ih, D, p0, n, gsz, kb, got);
+            try std.testing.expectEqualSlices(u32, want, got);
+        }
+    }
 }
