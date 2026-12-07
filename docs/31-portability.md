@@ -23,7 +23,10 @@ The rest is design: what each port needs, what it costs, and the order to do the
   - The sm_61 build therefore leaves out `vg_mma_*` and `vg_flash_*` (`VG_MMA`). The vision
     tower runs the scalar `vg_ref_*` / `vg_attn_ref` kernels, the same path as
     `ZINC_VISION_REF`.
-  - `vg_attn_ref` holds heads up to 72 wide. Wider heads take the vision tower to the CPU.
+  - `vg_attn_ref` holds heads up to 72 wide. That covers Qwen4's tower (1152 / 16 heads =
+    72), so it stays on the GPU. Wider heads take the vision tower to the CPU.
+  - The driver floor is CUDA 10.1 for the PTX. CUDA graphs (`cuGraphInstantiateWithFlags`)
+    need 11.4; on an older driver `cuda_hal.c` reports no graphs and launches directly.
 - **Selection** (`engine/gpu.zig` `loadMod`): the sm_61 module is loaded in three cases:
   - compute below 7.5;
   - `ZINC_PTX=61`;
@@ -33,8 +36,9 @@ The rest is design: what each port needs, what it costs, and the order to do the
   `Gpu.hasMma()` says which module is loaded. Doctor reports which kernels a card gets
   (`doctor_check.gpuKernels`). The placement math is unchanged, because the same bytes are
   resident either way.
-- **Tests:** the whole suite was run with `ZINC_PTX=61` on the 3070 Ti, against the same CPU
-  references. One test checks that the module really is sm_61. Another checks that both PTX
+- **Tests:** `ZINC_PTX=61 zig build test` runs the whole suite on the sm_61 module (build.zig
+  passes the variable to the test runs, so it does not return cached results). On the 3070 Ti
+  it passes against the same CPU references. One test checks that the module really is sm_61. Another checks that both PTX
   files have the same kernels (except the tensor-core ones) with the same parameter sizes.
 - **Expected speed** (estimate, not measured on a Pascal card): decode is bandwidth-bound on
   the trunk plus the CPU's experts, and prefill is bound by dp4a throughput. The 3070 Ti does
@@ -56,7 +60,9 @@ The rest is design: what each port needs, what it costs, and the order to do the
 - **Not supported:** Maxwell (sm_5x, no dp4a) or older; the old `src/gpu/ptx/*.ptx` scaffold
   (`gpu/kernels.zig`, which the engine does not load).
 - **To do on real hardware:** run the GPU tests and `zn bench model` on a Pascal card, and
-  check JIT time. JIT-compiling the 2.4 MB PTX happens once per driver; the driver caches it in
+  check JIT time. The `hal.zig` "M5 HAL" test will fail there, because it asserts
+  `has_fp16_mma` and loads an sm_80 PTX. Clang's codegen speed against nvcc's is also
+  unmeasured. JIT-compiling the 2.4 MB PTX happens once per driver; the driver caches it in
   `~/.nv/ComputeCache`.
 
 ## 2. Hard dependencies today (grep, 2026-12-07)
@@ -64,7 +70,7 @@ The rest is design: what each port needs, what it costs, and the order to do the
 | Where | Dependency | Effect elsewhere |
 |---|---|---|
 | `src/gpu/cuda_hal.c` | CUDA Driver API via dlopen(libcuda.so.1): graphs, pinned/mapped host memory, events | the only GPU backend; `rocm_hal.c`/`intel_hal.c` probe or alloc only |
-| `src/gpu/matvec.cu` + `vision.cu` (72 kernels) | CUDA C, PTX; dp4a; mma/ldmatrix (vision) | every GPU kernel |
+| `src/gpu/matvec.cu` + `vision.cu` (84 entry points) | CUDA C, PTX; dp4a; mma/ldmatrix (vision) | every GPU kernel |
 | ~45 files import `gpu/hal.zig` or `engine/gpu.zig` | `hal.Backend` is the CUDA struct, `DevPtr` a CUdeviceptr, `Func` a CUfunction; launch geometry assumes warps of 32 | the backend seam exists but is CUDA-shaped |
 | `engine/gpu.zig` `ptxParams` | parses PTX for graph-record parameter sizes | per-backend |
 | `src/cpu/*_avx512.c`, `act64.h` | AVX-512F/BW/VNNI + GFNI + F16C, selected at **compile time** (`-Dcpu=native`) | without them: the scalar oracles (~10x slower experts) |

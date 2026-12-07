@@ -134,7 +134,7 @@ Two things fall out of that table:
 
 ## 8. Decision
 
-**D21.** CUDA is the only backend built now, behind a 16-verb HAL. HIP is a documented port path with a per-kernel cost table, not a second codebase. Vulkan, OpenCL and Metal are rejected. A CPU-only target is built because it is the correctness reference, not because it is fast.
+**D21.** CUDA is the only backend built now, behind a 16-verb HAL. HIP is a documented port path with a per-kernel cost table, not a second codebase. Vulkan, OpenCL and Metal are rejected. A CPU-only target is built because it is the correctness reference, not because it is fast. *(Revisited 2026-12-07 in `31`: the goal is now other machines, and Vulkan and Metal are on the roadmap.)*
 
 **D22.** The pack is device-neutral; every per-machine number (autotune table, cache size, chunk size, thread plan) lives in a sidecar profile keyed by device id.
 

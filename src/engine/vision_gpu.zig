@@ -160,7 +160,7 @@ pub const Resident = struct {
 pub fn encode(v: *const vision.Vision, a: std.mem.Allocator, g: *Gpu, o: vision.Vision.Opts, imgs: []const Img) !bool {
     if (g.failed) return false;
     const k = pick(v, g) orelse {
-        std.debug.print("zn: vision on the CPU (the GPU tower takes float weights, widths a multiple of 8, heads of 64, 72 or 128)\n", .{});
+        std.debug.print("zn: vision on the CPU (the GPU tower takes float weights, widths a multiple of 8, heads of 64, 72 or 128; up to 72 without tensor cores)\n", .{});
         return false;
     };
     var n: usize = 0;
