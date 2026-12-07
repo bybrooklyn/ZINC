@@ -328,7 +328,9 @@ pub const Session = struct {
         var last = try self.sampleFirst(alloc, first_logits, params, stop_id);
         if (self.isStop(last, stop_id)) return 0;
         self.recordWork(first_start);
-        var cap = @min(options.max_draft, budget - 2);
+        // forced runs may go deeper than the drafter's own depth
+        const depth = if (self.constraint != null) @max(options.max_draft, constrained.max_run / 2) else options.max_draft;
+        var cap = @min(depth, budget - 2);
         if (self.st.dev != null) cap = @min(cap, verify_dev.Verify.maxTokens(&self.st) - 1);
         const V = self.model.cfg.vocab_size;
         // a second drafter's branch (greedy, on the device trunk): room for two paths
@@ -375,7 +377,7 @@ pub const Session = struct {
                 break :blk n;
             } else if (out.len > 0 and gate.paused == 0) blk: {
                 const clock = HeadClock.start(self);
-                const count = options.drafter.propose(options.drafter.ctx, self.history.items, out);
+                const count = options.drafter.propose(options.drafter.ctx, self.history.items, out[0..@min(out.len, options.max_draft)]);
                 propose_ns = clock.stop(self);
                 break :blk count;
             } else 0;

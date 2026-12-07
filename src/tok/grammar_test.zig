@@ -129,6 +129,13 @@ test "tool calls: names, parameters, typed values, raw text" {
     try testing.expect(!accepts(&only, grammar.callsRoot(), "hi" ++ call));
     try testing.expect(!accepts(&only, grammar.callsRoot(), "<tool_call>\n<function=free>\n</function>\n</tool_call>"));
     try testing.expectError(error.NoSuchTool, schema.fromTools(a, tools.array.items, "nope"));
+
+    // a JSON format beside tools (tool_choice auto): the value, or calls instead
+    const both = try schema.fromSchemaAndTools(a, try parse(a, "{\"type\":\"integer\"}"), tools.array.items);
+    try testing.expect(accepts(&both, grammar.jsonRoot(), "\n42"));
+    try testing.expect(accepts(&both, grammar.jsonRoot(), "\n" ++ call));
+    try testing.expect(!accepts(&both, grammar.jsonRoot(), "\"x\""));
+    try testing.expect(!accepts(&both, grammar.jsonRoot(), "42" ++ call));
 }
 
 /// Brute force: a token is allowed when the state takes all its bytes.

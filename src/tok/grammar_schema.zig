@@ -242,6 +242,18 @@ pub fn fromSchema(a: std.mem.Allocator, schema: ?Value) !Grammar {
     return g;
 }
 
+/// A JSON value, or (if `tools` is not empty) tool calls instead; tools it cannot hold
+/// are left out.
+pub fn fromSchemaAndTools(a: std.mem.Allocator, sch: ?Value, tools: []const Value) !Grammar {
+    var g = if (tools.len > 0) fromTools(a, tools, null) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        else => return fromSchema(a, sch),
+    } else return fromSchema(a, sch);
+    var c: Compiler = .{ .a = a, .g = &g, .root = sch orelse .null };
+    g.root = if (sch) |s| try c.node(s) else try c.add(.{ .kind = .any });
+    return g;
+}
+
 pub fn field(v: ?Value, key: []const u8) ?Value {
     const val = v orelse return null;
     return if (val == .object) val.object.get(key) else null;

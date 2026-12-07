@@ -50,11 +50,21 @@ pub fn main(init: std.process.Init) !void {
         \\ "tags":{"type":"array","items":{"type":"string"}}},"required":["name","age","tags"]}
     , .{}));
     const any = try schema.fromSchema(a, null);
+    const bounded = try schema.fromSchema(a, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"string\",\"maxLength\":200}", .{}));
+    const near: [199]u8 = comptime blk: { // '"', then 198 of 200 characters
+        var s: [199]u8 = undefined;
+        s[0] = '"';
+        for (s[1..], 0..) |*x, i| x.* = 'a' + @as(u8, @intCast(i % 10));
+        break :blk s;
+    };
     const cases = [_]struct { []const u8, *const schema.Grammar, grammar.State, []const u8 }{
         .{ "json: start", &any, grammar.jsonRoot(), "" },
         .{ "json: in a string", &any, grammar.jsonRoot(), "{\"k\": \"some te" },
         .{ "json: after a value", &any, grammar.jsonRoot(), "{\"k\": [1, 2" },
         .{ "schema: in a string", &sch, grammar.jsonRoot(), "{\"name\": \"Bo" },
+        .{ "maxLength: 2 left", &bounded, grammar.jsonRoot(), &near },
+        .{ "maxLength: 20 left", &bounded, grammar.jsonRoot(), near[0..181] },
+        .{ "maxLength: 100 left", &bounded, grammar.jsonRoot(), near[0..101] },
         .{ "schema: number", &sch, grammar.jsonRoot(), "{\"name\": \"Bo\", \"age\": 4" },
         .{ "schema: string array", &sch, grammar.jsonRoot(), "{\"name\": \"Bo\", \"age\": 4, \"tags\": [" },
         .{ "tool: name", &tg, grammar.callBody(), "\n<function=" },

@@ -28,6 +28,7 @@ pub const Vocab = struct {
     own: []u32,
     hi: []u32,
     flags: []u8,
+    /// most characters any token below adds (maxLength bulk check)
     tail: []u8,
 
     pub fn init(gpa: std.mem.Allocator, tok: *const bpe.Tokenizer, rows: usize) !Vocab {
@@ -136,7 +137,7 @@ pub const Vocab = struct {
             }
             for (path.items[1..], 1..) |nd, d| {
                 flags.items[nd] &= tailFlags(t[d..]);
-                tail.items[nd] = @max(tail.items[nd], @as(u8, @intCast(@min(255, t.len - d))));
+                tail.items[nd] = @max(tail.items[nd], chars(t[d..]));
             }
             prev = t;
         }
@@ -192,6 +193,13 @@ fn setAll(out: []u64, ids: []const u32) void {
 fn isTextSpecial(raw: []const u8) bool {
     for (text_specials) |t| if (std.mem.eql(u8, t, raw)) return true;
     return false;
+}
+
+/// Characters a tail adds to a string: bytes that start one (255 at most).
+fn chars(t: []const u8) u8 {
+    var n: usize = 0;
+    for (t) |b| n += @intFromBool(b & 0xc0 != 0x80);
+    return @intCast(@min(255, n));
 }
 
 fn tailFlags(t: []const u8) u8 {

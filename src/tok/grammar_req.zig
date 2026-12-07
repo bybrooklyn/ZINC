@@ -44,7 +44,7 @@ fn toolChoice(root: Obj) !Choice {
 }
 
 /// The JSON format asked for: null for none, else the schema (null schema: any JSON).
-fn format(api: Api, root: Obj) !?struct { schema: ?Value } {
+fn format(api: Api, root: Obj) !?struct { schema: ?Value, object: bool = false } {
     const f = switch (api) {
         .openai => root.get("response_format"),
         .responses => field(root.get("text"), "format"),
@@ -53,7 +53,7 @@ fn format(api: Api, root: Obj) !?struct { schema: ?Value } {
     if (f == .null) return null;
     const t = str(field(f, "type")) orelse return error.InvalidResponseFormat;
     if (std.mem.eql(u8, t, "text")) return null;
-    if (std.mem.eql(u8, t, "json_object")) return .{ .schema = null };
+    if (std.mem.eql(u8, t, "json_object")) return .{ .schema = null, .object = true };
     if (!std.mem.eql(u8, t, "json_schema")) return error.InvalidResponseFormat;
     // OpenAI nests it under json_schema; Responses and Anthropic put it beside type
     const s = field(field(f, "json_schema"), "schema") orelse field(f, "schema") orelse return error.InvalidResponseFormat;
@@ -74,7 +74,13 @@ pub fn spec(arena: std.mem.Allocator, api: Api, root: Obj, tools: []const Value)
         },
         .none => {},
     };
-    if (json) |j| return .{ .mode = .json, .g = try schema.fromSchema(arena, j.schema) };
+    if (json) |j| {
+        // tool calls stay possible beside the format (auto): the root takes either
+        const with = if (choice == .auto) tools else &.{};
+        var g = try schema.fromSchemaAndTools(arena, j.schema, with);
+        if (j.object) g.root = schema.any_obj_node;
+        return .{ .mode = .json, .g = g };
+    }
     return null;
 }
 
@@ -122,6 +128,7 @@ pub fn start(gpa: std.mem.Allocator, tok: *const bpe.Tokenizer, shared: ?*const 
         gpa.destroy(o);
     };
     a.c = try gc.Constraint.init(gpa, v, tok, g, sp.mode, thinking, stops);
+    a.c.batch = std.c.getenv("ZINC_NO_FORCED_BATCH") == null; // A/B: forced tokens one step each
     return a;
 }
 
@@ -137,9 +144,18 @@ test "request shapes: response_format, text.format, output_format, tool_choice" 
             return s.mode;
         }
     };
-    const tool = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]";
+    const tool_list = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]";
+    const tool = tool_list;
     try std.testing.expectEqual(@as(?gc.Mode, null), try P.mode(a, .openai, "{}"));
     try std.testing.expectEqual(@as(?gc.Mode, .json), try P.mode(a, .openai, "{\"response_format\":{\"type\":\"json_object\"}}"));
+    {
+        // json_object is an object; tools beside a format stay callable
+        const v = try std.json.parseFromSliceLeaky(Value, a, "{\"response_format\":{\"type\":\"json_object\"}," ++ tool_list ++ "}", .{});
+        const s = (try spec(a, .openai, v.object, v.object.get("tools").?.array.items)).?;
+        try std.testing.expectEqual(gc.Mode.json, s.mode);
+        try std.testing.expectEqual(schema.any_obj_node, s.g.root);
+        try std.testing.expectEqual(@as(usize, 1), s.g.tools.items.len);
+    }
     try std.testing.expectEqual(@as(?gc.Mode, .json), try P.mode(a, .openai, "{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"object\"}}}}"));
     try std.testing.expectEqual(@as(?gc.Mode, .json), try P.mode(a, .responses, "{\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"x\",\"schema\":{\"type\":\"integer\"}}}}"));
     try std.testing.expectEqual(@as(?gc.Mode, .json), try P.mode(a, .anthropic, "{\"output_format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"integer\"}}}"));

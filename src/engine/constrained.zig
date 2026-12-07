@@ -33,10 +33,16 @@ pub fn run(
     s.truncated = false;
     defer s.truncated = budget != 0 and produced >= budget;
     var toks: [max_run]u32 = undefined;
+    // a device round takes at most maxTokens; make its buffers once at that size
+    var cap: usize = max_run;
+    if (s.st.dev) |dev| {
+        cap = @min(cap, verify_dev.Verify.maxTokens(&s.st));
+        if (cap > 1 and !verify_dev.ready(s.model, &s.st, dev, cap)) cap = 1;
+    }
     var work_start = s.usageNow();
     outer: while (produced < budget) {
         var n: usize = 0;
-        while (n < max_run and produced < budget) {
+        while (n < cap and produced < budget) {
             const q = c.forced();
             var next: u32 = undefined;
             if (q.len > 0) {
@@ -108,6 +114,10 @@ const Feeder = struct {
                 }
             } else {
                 const sink: ?prefill.Sink = if (accept) |a| .{ .ctx = d.?.ctx, .f = a } else null;
+                // a chunk hook writes stream keep-alives: not mid-reply
+                const hook = s.st.chunk_hook;
+                s.st.chunk_hook = null;
+                defer s.st.chunk_hook = hook;
                 return (try m.prefillFed(&s.st, toks, true, s.output, sink)).?;
             }
         }

@@ -206,6 +206,10 @@ fn feed(g: *const Grammar, s: *State, b: u8) Res {
                 f.n += 1;
                 return .consumed;
             }
+            if (b == '<' and g.tools.items.len > 0) {
+                f.* = .{ .kind = .calls, .n = f.n }; // tool calls instead of the value
+                return .refeed;
+            }
             f.phase = 2;
             return if (s.push(.{ .kind = .value, .node = g.root })) .refeed else .reject;
         },
