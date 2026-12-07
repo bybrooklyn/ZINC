@@ -44,6 +44,7 @@ pub const XCache = struct {
     rowbuf: []u8, // [fills_per_token][slot_bytes], page-locked if it can be (async uploads)
     pin: hal.HostRing = .{},
     n_staged: usize = 0, // pending fills converted into rowbuf already (prepFills)
+    sent: hal.Event = null, // recorded after the last fills' uploads (rowbuf free again)
     k: [5]hal.Func,
     hits: u64 = 0,
     lookups: u64 = 0,
@@ -113,6 +114,7 @@ pub const XCache = struct {
         x.gpa.free(x.owner);
         x.gpa.free(x.used);
         x.gpa.free(x.misses);
+        if (x.sent != null) hal.Backend.destroyEvent(x.sent);
         if (x.pin.host_ptr != null) {
             hal.Backend.syncStream(x.gpu.stream) catch {}; // (an upload may still read it)
             hal.Backend.freeHostRing(&x.pin);
@@ -186,7 +188,8 @@ pub const XCache = struct {
     }
 
     /// Convert the queued experts now (while the GPU runs the lm_head); flushFills uploads.
-    pub fn prepFills(x: *XCache) void {
+    pub fn prepFills(x: *XCache) !void {
+        if (x.n_staged < x.n_pending and x.sent != null) try hal.Backend.syncEvent(x.sent);
         for (x.pending[x.n_staged..x.n_pending], x.n_staged..) |p, i| x.convert(&p.bp.gu[p.e], &p.bp.dn[p.e], x.buf(i));
         x.n_staged = x.n_pending;
     }
@@ -200,7 +203,10 @@ pub const XCache = struct {
     pub fn flushFills(x: *XCache) !void {
         defer x.n_pending = 0;
         defer x.n_staged = 0;
-        x.prepFills();
+        if (x.n_pending == 0) return;
+        try x.prepFills();
+        if (x.sent == null) x.sent = hal.Backend.createEvent();
+        defer hal.Backend.recordEvent(x.sent, x.gpu.stream) catch {};
         for (x.pending[0..x.n_pending], 0..) |p, i| {
             try hal.Backend.upload(x.pool + p.slot * x.slot_bytes, x.buf(i), x.gpu.stream);
             x.fills += 1;

@@ -846,7 +846,7 @@ pub const Dev = struct {
         if (d.xc) |x| if (x.n_pending > 0) { // converted while the lm_head runs
             try gpu.segEnd();
             const t0 = Gpu.now();
-            x.prepFills();
+            try x.prepFills();
             st.step_prof.fill += Gpu.now() - t0;
         };
         if (ga) |a| try a.send();
