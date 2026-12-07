@@ -70,6 +70,9 @@ pub const Model = struct {
     mixer: Hyper,
     layers: []Layer,
     inv_freq: []const f32, // [rotary_dim / 2]
+    /// From a ZIR package: its verified experts fingerprint. The BF16 routed experts are
+    /// then absent (empty `gate_up`/`down`) and the Q4ZB experts must be attached.
+    experts_fp: ?u64 = null,
 
     pub fn init(gpa: std.mem.Allocator, ckpt: *const Checkpoint, config_json: []const u8) !Model {
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -106,6 +109,12 @@ pub const Model = struct {
             }
             fn mat(s: @This(), suffix: []const u8, shape: []const usize) !Mat {
                 return s.ckpt.mat(s.name(suffix), shape);
+            }
+            /// Routed experts; a package has none in BF16 (Q4ZB instead): an empty matrix.
+            fn experts(s: @This(), suffix: []const u8, shape: []const usize) !Mat {
+                if (s.ckpt.experts != null and s.ckpt.get(s.name(suffix)) == null)
+                    return .{ .enc = .bf16, .rows = 0, .cols = shape[shape.len - 1], .data = &.{} };
+                return s.mat(suffix, shape);
             }
             fn vec(s: @This(), suffix: []const u8, shape: []const usize) ![]f32 {
                 return s.ckpt.vecF32(s.a, s.name(suffix), shape);
@@ -148,8 +157,8 @@ pub const Model = struct {
                 .mlp_hc = try ld.hyper("mlp_hyper_connection.", &c, true),
                 .moe = .{
                     .router = try ld.mat("mlp.gate.weight", &.{ c.num_experts, H }),
-                    .gate_up = try ld.mat("mlp.experts.gate_up_proj", &.{ c.num_experts, 2 * c.moe_inter, H }),
-                    .down = try ld.mat("mlp.experts.down_proj", &.{ c.num_experts, H, c.moe_inter }),
+                    .gate_up = try ld.experts("mlp.experts.gate_up_proj", &.{ c.num_experts, 2 * c.moe_inter, H }),
+                    .down = try ld.experts("mlp.experts.down_proj", &.{ c.num_experts, H, c.moe_inter }),
                     .sh_gate = try ld.mat("mlp.shared_expert.gate_proj.weight", &.{ c.shared_inter, H }),
                     .sh_up = try ld.mat("mlp.shared_expert.up_proj.weight", &.{ c.shared_inter, H }),
                     .sh_down = try ld.mat("mlp.shared_expert.down_proj.weight", &.{ H, c.shared_inter }),
@@ -252,6 +261,7 @@ pub const Model = struct {
             .mixer = mixer,
             .layers = layers,
             .inv_freq = inv_freq,
+            .experts_fp = if (base == null and ckpt.experts != null) ckpt.experts.?.fingerprint else null,
         };
     }
 

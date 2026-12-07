@@ -73,6 +73,7 @@ pub const Layout = struct {
 
 /// Changes when the config or the expert weights change: samples every expert tensor.
 pub fn fingerprint(model: *const Model) u64 {
+    if (model.experts_fp) |f| return f; // a package: no BF16 experts, its verified manifest says
     var h = std.hash.Fnv1a_64.init();
     const c = &model.cfg;
     for ([_]usize{ c.numLayers(), c.num_experts, c.hidden_size, c.moe_inter }) |v| h.update(std.mem.asBytes(&@as(u64, v)));

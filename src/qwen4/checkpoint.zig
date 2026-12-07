@@ -17,6 +17,8 @@ pub const Tensor = struct {
     dtype: Dtype,
     shape: []const usize,
     data: []const u8,
+    /// Stored as q8r64 rows (ZIR); `dtype` is then the source dtype.
+    q8: bool = false,
 
     pub fn numElements(self: Tensor) usize {
         var n: usize = 1;
@@ -35,6 +37,12 @@ pub const Checkpoint = struct {
     arena: std.heap.ArenaAllocator,
     map: std.StringHashMapUnmanaged(Tensor) = .empty,
     mappings: std.ArrayList([]align(std.heap.page_size_min) const u8) = .empty,
+    /// From a ZIR package (src/zir/mount.zig): its file entries and its Q4ZB experts. A
+    /// package has no BF16 routed experts.
+    files: std.StringHashMapUnmanaged([]const u8) = .empty,
+    experts: ?Experts = null,
+
+    pub const Experts = struct { bytes: []const u8, fingerprint: u64 };
 
     pub fn init(gpa: std.mem.Allocator) Checkpoint {
         return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
@@ -148,7 +156,8 @@ pub const Checkpoint = struct {
             return Error.ShapeMismatch;
         }
         const cols = shape[shape.len - 1];
-        return .{ .enc = try floatEnc(t.dtype), .rows = t.numElements() / cols, .cols = cols, .data = t.data };
+        const enc: Mat.Enc = if (t.q8) .q8r64 else try floatEnc(t.dtype);
+        return .{ .enc = enc, .rows = t.numElements() / cols, .cols = cols, .data = t.data };
     }
 
     pub fn vecF32(self: *const Checkpoint, alloc: std.mem.Allocator, name: []const u8, shape: []const usize) ![]f32 {

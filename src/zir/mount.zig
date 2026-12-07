@@ -1,0 +1,117 @@
+//! A verified ZIR package as a `Checkpoint` (docs/23 stage 2): tensors by name over mapped
+//! shards, file entries by name, and the Q4ZB experts mapped back to back.
+const std = @import("std");
+const mf = @import("manifest.zig");
+const zv = @import("verify.zig");
+const stamp = @import("stamp.zig");
+const diag = @import("../qwen4/diag.zig");
+const ckpt_zig = @import("../qwen4/checkpoint.zig");
+const Checkpoint = ckpt_zig.Checkpoint;
+
+/// Whether `dir` holds a package (a manifest.json).
+pub fn isPackage(io: std.Io, dir: []const u8) bool {
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&pb, "{s}/manifest.json", .{dir}) catch return false;
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
+/// Open the package in `dir`. Its stamp must match (`q4z zir verify` writes it).
+pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
+    var pkg = try zv.open(io, gpa, dir);
+    defer pkg.deinit();
+    const m = pkg.manifest();
+    if (!std.mem.eql(u8, m.arch, "qwen4_moe")) {
+        diag.set("package is for '{s}', not qwen4_moe", .{m.arch});
+        return error.UnsupportedArch;
+    }
+    try stamp.check(io, gpa, dir, pkg.raw, m);
+
+    var ck = Checkpoint.init(gpa);
+    errdefer ck.deinit();
+    const a = ck.arena.allocator();
+    const maps = try a.alloc(?[]const u8, m.shards.len);
+    @memset(maps, null);
+    var sh: Shards = .{ .io = io, .ck = &ck, .dir = dir, .m = m, .maps = maps };
+    for (m.components) |c| for (c.entries) |*e| {
+        const name = try a.dupe(u8, e.name);
+        switch (e.kind) {
+            .file => try ck.files.put(a, name, try sh.bytes(e.parts[0])),
+            .tensor => {
+                const shape = try a.alloc(usize, e.shape.?.len);
+                for (shape, e.shape.?) |*d, s| d.* = @intCast(s);
+                const q8 = switch (e.codec.?) {
+                    .raw => false,
+                    .q8r64 => true,
+                };
+                try ck.map.put(a, name, .{ .dtype = e.dtype.?, .shape = shape, .data = try sh.bytes(e.parts[0]), .q8 = q8 });
+            },
+            .q4zb => ck.experts = .{
+                .bytes = try sh.experts(e),
+                .fingerprint = std.fmt.parseInt(u64, e.q4zb.?.fingerprint, 16) catch unreachable, // validated hex
+            },
+        }
+    };
+    return ck;
+}
+
+const Shards = struct {
+    io: std.Io,
+    ck: *Checkpoint,
+    dir: []const u8,
+    m: *const mf.Manifest,
+    maps: []?[]const u8,
+
+    fn openShard(s: *Shards, i: u32) !std.Io.File {
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try zv.shardPath(&pb, s.dir, s.m.shards[i]);
+        return std.Io.Dir.cwd().openFile(s.io, path, .{}) catch {
+            diag.set("shard {s} is missing", .{s.m.shards[i].sha256});
+            return error.MissingShard;
+        };
+    }
+
+    /// A part's bytes; its shard is mapped whole on first use.
+    fn bytes(s: *Shards, p: mf.Part) ![]const u8 {
+        if (s.maps[p.shard] == null) {
+            const f = try s.openShard(p.shard);
+            defer f.close(s.io);
+            const len: usize = @intCast(s.m.shards[p.shard].bytes);
+            if ((try f.stat(s.io)).size != len) return error.ShardSize; // the stamp saw it; changed since
+            const mp = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+            errdefer std.posix.munmap(mp);
+            try s.ck.mappings.append(s.ck.arena.allocator(), mp);
+            s.maps[p.shard] = mp;
+        }
+        return s.maps[p.shard].?[@intCast(p.offset)..][0..@intCast(p.bytes)];
+    }
+
+    /// The experts parts in one address range: one reservation, each part mapped into it
+    /// (every part but the last is whole pages). Copied instead where pages are not 4 KiB.
+    fn experts(s: *Shards, e: *const mf.Entry) ![]const u8 {
+        if (e.parts.len == 1) return s.bytes(e.parts[0]);
+        var total: usize = 0;
+        for (e.parts) |p| total += @intCast(p.bytes);
+        const pg = std.heap.pageSize();
+        const copy = pg != mf.page;
+        const prot: std.posix.PROT = if (copy) .{ .READ = true, .WRITE = true } else .{};
+        const res = try std.posix.mmap(null, std.mem.alignForward(usize, total, pg), prot, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        s.ck.mappings.append(s.ck.arena.allocator(), res) catch |err| {
+            std.posix.munmap(res);
+            return err;
+        };
+        var at: usize = 0;
+        for (e.parts) |p| {
+            const f = try s.openShard(p.shard);
+            defer f.close(s.io);
+            const n: usize = @intCast(p.bytes);
+            if (copy) {
+                if (try f.readPositionalAll(s.io, res[at..][0..n], p.offset) != n) return error.ShardSize;
+            } else {
+                _ = try std.posix.mmap(@alignCast(res.ptr + at), n, .{ .READ = true }, .{ .TYPE = .PRIVATE, .FIXED = true }, f.handle, p.offset);
+            }
+            at += n;
+        }
+        return res[0..total];
+    }
+};

@@ -19,6 +19,8 @@ pub const Options = struct {
     ple_q8: bool = false,
     /// PLE n-gram tables in a compact row codec (q8g128 or q4g32); wins over ple_q8.
     ple_rows: ?rowq.Codec = null,
+    /// false: every tensor raw (tests compare such a package bit for bit).
+    q8: bool = true,
     /// Shards close once this full; a multiple of 4096 (experts are cut into pieces this size).
     shard_max: u64 = 1 << 30,
     upstream_repo: []const u8 = "Qwen/Qwen4-35B-A3B",
@@ -56,7 +58,7 @@ fn endsAny(s: []const u8, list: []const []const u8) bool {
 
 /// Which component a checkpoint tensor goes to; null: left out (raw experts, or vision when off).
 pub fn classify(name: []const u8, t: ckpt_zig.Tensor, o: *const Options) error{UnknownTensor}!?Class {
-    const q8: mf.Codec = if (q8able(t)) .q8r64 else .raw;
+    const q8: mf.Codec = if (o.q8 and q8able(t)) .q8r64 else .raw;
     if (std.mem.eql(u8, name, "lm_head.weight")) return .{ .comp = "lm_head", .codec = q8 };
     if (std.mem.eql(u8, name, lm ++ "embed_tokens.weight")) return .{ .comp = "embed" };
     if (std.mem.startsWith(u8, name, "model.visual.")) return if (o.vision) .{ .comp = "vision" } else null;

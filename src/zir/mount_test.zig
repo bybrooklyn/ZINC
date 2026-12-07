@@ -1,0 +1,256 @@
+//! Loading a package: the tiny model widened to 128 (so Q4ZB applies), real Q4ZB experts
+//! from bpx.fill, packaged by the builder; logits against the raw checkpoint.
+const std = @import("std");
+const testing = std.testing;
+const zb = @import("build.zig");
+const zv = @import("verify.zig");
+const mount = @import("mount.zig");
+const qwen4 = @import("../qwen4/model.zig");
+const tiny = qwen4.testdata;
+const Checkpoint = qwen4.Checkpoint;
+const Mat = @import("../qwen4/mat.zig").Mat;
+const safetensors = @import("../pack/safetensors.zig");
+
+const Fx = struct {
+    arena: std.heap.ArenaAllocator,
+    tmp: testing.TmpDir,
+    root: []const u8,
+    cfg: []const u8,
+    st: []const u8, // the raw safetensors
+    q4zb: []align(64) u8,
+
+    fn path(f: *Fx, sub: []const u8) []const u8 {
+        return std.fmt.allocPrint(f.arena.allocator(), "{s}/{s}", .{ f.root, sub }) catch unreachable;
+    }
+    fn deinit(f: *Fx) void {
+        testing.allocator.free(f.q4zb);
+        f.tmp.cleanup();
+        f.arena.deinit();
+    }
+};
+
+/// The tiny checkpoint with hidden and expert width 128: same tensors, new random weights.
+fn widen(a: std.mem.Allocator) ![]u8 {
+    var ck = Checkpoint.init(testing.allocator);
+    defer ck.deinit();
+    try ck.addSafetensors(tiny.model);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = ck.map.keyIterator();
+    while (it.next()) |k| try names.append(a, k.*);
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn f(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.f);
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    var data: std.ArrayList(u8) = .empty;
+    var prng = std.Random.DefaultPrng.init(0x21a);
+    try hdr.writer.writeByte('{');
+    for (names.items, 0..) |n, i| {
+        const t = ck.get(n).?;
+        const ex = std.mem.indexOf(u8, n, ".mlp.experts.") != null;
+        const shape = try a.dupe(usize, t.shape);
+        for (shape) |*d| d.* = switch (d.*) {
+            48 => 128,
+            192 => 512,
+            20, 40 => if (ex) d.* * 128 / 20 else d.*,
+            else => d.*,
+        };
+        const start = data.items.len;
+        if (t.dtype == .i64) try data.appendSlice(a, t.data) else {
+            var count: usize = 1;
+            for (shape) |d| count *= d;
+            for (0..count) |_| {
+                const v = safetensors.f32ToBf16(prng.random().floatNorm(f32) * 0.1);
+                try data.appendSlice(a, std.mem.asBytes(&v));
+            }
+        }
+        if (i > 0) try hdr.writer.writeByte(',');
+        try hdr.writer.print("\"{s}\":{{\"dtype\":\"{s}\",\"shape\":", .{ n, if (t.dtype == .i64) "I64" else "BF16" });
+        try std.json.Stringify.value(shape, .{}, &hdr.writer);
+        try hdr.writer.print(",\"data_offsets\":[{d},{d}]}}", .{ start, data.items.len });
+    }
+    try hdr.writer.writeByte('}');
+    const h = hdr.written();
+    const out = try a.alloc(u8, 8 + h.len + data.items.len);
+    std.mem.writeInt(u64, out[0..8], h.len, .little);
+    @memcpy(out[8..][0..h.len], h);
+    @memcpy(out[8 + h.len ..], data.items);
+    return out;
+}
+
+fn fixture() !Fx {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var f: Fx = .{ .arena = .init(gpa), .tmp = testing.tmpDir(.{}), .root = undefined, .cfg = undefined, .st = undefined, .q4zb = &.{} };
+    errdefer f.deinit();
+    const a = f.arena.allocator();
+    f.root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{f.tmp.sub_path});
+    var cfg = try a.dupe(u8, tiny.config);
+    cfg = try std.mem.replaceOwned(u8, a, cfg, "\"hidden_size\": 48", "\"hidden_size\": 128");
+    cfg = try std.mem.replaceOwned(u8, a, cfg, "\"moe_intermediate_size\": 20", "\"moe_intermediate_size\": 128");
+    f.cfg = cfg;
+    f.st = try widen(a);
+
+    // real Q4ZB experts for these weights
+    var ck = Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(f.st);
+    var model = try qwen4.Model.init(gpa, &ck, cfg);
+    defer model.deinit();
+    const l = qwen4.bpx.Layout.forModel(&model);
+    try testing.expect(l.ok());
+    f.q4zb = try gpa.alignedAlloc(u8, .@"64", l.fileBytes());
+    @memset(f.q4zb, 0);
+    const Sink = struct {
+        buf: []u8,
+        pub fn put(s: *@This(), at: usize, d: []const u8) !void {
+            @memcpy(s.buf[at..][0..d.len], d);
+        }
+    };
+    var sink: Sink = .{ .buf = f.q4zb };
+    _ = try qwen4.bpx.fill(gpa, null, &model, null, false, &sink, null);
+
+    const d = f.tmp.dir;
+    try d.createDirPath(io, "model");
+    try d.writeFile(io, .{ .sub_path = "model/config.json", .data = cfg });
+    try d.writeFile(io, .{ .sub_path = "model/model.safetensors", .data = f.st });
+    try d.writeFile(io, .{ .sub_path = "model/tokenizer.json", .data = "{\"model\":{}}" });
+    try d.writeFile(io, .{ .sub_path = "experts.q4x", .data = f.q4zb });
+    return f;
+}
+
+fn opts(f: *Fx, out: []const u8, q8: bool) zb.Options {
+    return .{
+        .model_dir = f.path("model"),
+        .experts = f.path("experts.q4x"),
+        .out_dir = f.path(out),
+        .q8 = q8,
+        .shard_max = 64 << 10, // experts in many parts: mapped back to back
+        .revision = "0123456789abcdef0123456789abcdef01234567",
+    };
+}
+
+const tokens = [_]u32{ 7, 231, 101, 88, 175, 303, 257, 283, 173, 28, 34 };
+
+/// Logits for every token in `tokens`, back to back.
+fn logits(a: std.mem.Allocator, model: *const qwen4.Model) ![]f32 {
+    var st = try qwen4.State.init(testing.allocator, model);
+    defer st.deinit();
+    const V = model.cfg.vocab_size;
+    const out = try a.alloc(f32, tokens.len * V);
+    for (tokens, 0..) |t, i| @memcpy(out[i * V ..][0..V], (try model.step(&st, t, true)).?);
+    return out;
+}
+
+fn rawLogits(f: *Fx, ck: *const Checkpoint) ![]f32 {
+    var model = try qwen4.Model.init(testing.allocator, ck, f.cfg);
+    defer model.deinit();
+    try qwen4.bpx.attach(&model, f.q4zb);
+    return logits(f.arena.allocator(), &model);
+}
+
+fn pkgModel(ck: *Checkpoint) !qwen4.Model {
+    var model = try qwen4.Model.init(testing.allocator, ck, ck.files.get("config.json").?);
+    errdefer model.deinit();
+    try qwen4.bpx.attach(&model, ck.experts.?.bytes);
+    return model;
+}
+
+test "zir load: a raw package gives the raw checkpoint's logits bit for bit" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var raw = Checkpoint.init(gpa);
+    defer raw.deinit();
+    try raw.addSafetensors(f.st);
+    const want = try rawLogits(&f, &raw);
+    for (want) |v| try testing.expect(std.math.isFinite(v));
+
+    const o = opts(&f, "pkg", false);
+    _ = try zb.build(io, gpa, &o, null);
+    try testing.expectError(error.NotVerified, mount.open(io, gpa, o.out_dir));
+    _ = try zv.verify(io, gpa, o.out_dir, null);
+    try testing.expect(mount.isPackage(io, o.out_dir) and !mount.isPackage(io, f.path("model")));
+    {
+        var pkg = try zv.open(io, gpa, o.out_dir);
+        defer pkg.deinit();
+        const ex = @import("manifest.zig").component(pkg.manifest(), "experts").?.entries[0];
+        try testing.expect(ex.parts.len > 4); // mapped back to back into one range
+    }
+    var ck = try mount.open(io, gpa, o.out_dir);
+    defer ck.deinit();
+    try testing.expectEqualStrings("{\"model\":{}}", ck.files.get("tokenizer.json").?);
+    try testing.expect(ck.get("model.language_model.layers.0.mlp.experts.down_proj") == null);
+    var model = try pkgModel(&ck);
+    defer model.deinit();
+    try testing.expectEqual(0, model.layers[0].moe.gate_up.rows);
+    try testing.expectEqualSlices(u8, f.q4zb, ck.experts.?.bytes);
+    // what kld and the disk cache key on: the same as from the BF16 experts
+    var rm = try qwen4.Model.init(gpa, &raw, f.cfg);
+    defer rm.deinit();
+    try testing.expectEqual(qwen4.xfile.fingerprint(&rm), qwen4.xfile.fingerprint(&model));
+    try testing.expectEqualSlices(f32, want, try logits(f.arena.allocator(), &model));
+
+    // touched after the verify: refused until verified again
+    const sf = try std.Io.Dir.cwd().openFile(io, f.path("pkg/manifest.json"), .{ .mode = .read_write });
+    try sf.setTimestamps(io, .{ .modify_timestamp = .now });
+    try sf.writePositionalAll(io, " ", (try sf.stat(io)).size);
+    sf.close(io);
+    try testing.expectError(error.StaleStamp, mount.open(io, gpa, o.out_dir));
+}
+
+test "zir load: q8r64 entries give the logits of their decoded rows" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const a = f.arena.allocator();
+    const o = opts(&f, "pkg", true);
+    _ = try zb.build(io, gpa, &o, null);
+    _ = try zv.verify(io, gpa, o.out_dir, null);
+    var ck = try mount.open(io, gpa, o.out_dir);
+    defer ck.deinit();
+    var model = try pkgModel(&ck);
+    defer model.deinit();
+    try testing.expectEqual(Mat.Enc.q8r64, model.lm_head.enc);
+    try testing.expectEqual(Mat.Enc.q8r64, model.layers[0].gdn.?.qkv.enc);
+    try testing.expectEqual(Mat.Enc.bf16, model.layers[0].moe.router.enc); // exact
+
+    // reference: the raw checkpoint with each q8r64 tensor replaced by its rows decoded to f32
+    var ref = Checkpoint.init(gpa);
+    defer ref.deinit();
+    try ref.addSafetensors(f.st);
+    var n_q8: usize = 0;
+    var it = ck.map.iterator();
+    while (it.next()) |kv| {
+        const t = kv.value_ptr.*;
+        if (!t.q8) {
+            try testing.expectEqualSlices(u8, ref.get(kv.key_ptr.*).?.data, t.data);
+            continue;
+        }
+        n_q8 += 1;
+        const m = try ck.mat(kv.key_ptr.*, t.shape);
+        const dec = try a.alloc(f32, m.rows * m.cols);
+        for (0..m.rows) |r| m.row(r, dec[r * m.cols ..][0..m.cols]);
+        ref.map.getPtr(kv.key_ptr.*).?.* = .{ .dtype = .f32, .shape = t.shape, .data = std.mem.sliceAsBytes(dec) };
+    }
+    try testing.expect(n_q8 > 10);
+    const want = try rawLogits(&f, &ref);
+    const got = try logits(a, &model);
+    for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4 * @max(1.0, @abs(w)));
+
+    // and within int8 rounding of the BF16 weights
+    var raw = Checkpoint.init(gpa);
+    defer raw.deinit();
+    try raw.addSafetensors(f.st);
+    const bf = try rawLogits(&f, &raw);
+    var worst: f32 = 0;
+    var norm: f32 = 0;
+    for (bf, got) |w, g| {
+        worst = @max(worst, @abs(w - g));
+        norm = @max(norm, @abs(w));
+    }
+    try testing.expect(worst < 0.15 * norm); // 0.09 of 1.8 here: 54 int8 matrices over 5 layers
+}
