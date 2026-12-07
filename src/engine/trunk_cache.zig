@@ -60,6 +60,7 @@ pub const Cache = struct {
         errdefer gpa.destroy(c);
         c.* = .{ .gpa = gpa, .io = io, .id = id, .bases = bases, .path = try std.fmt.allocPrint(gpa, "{s}/{x:0>16}.bin", .{ dir, id }) };
         c.load() catch c.drop();
+        prune(io, gpa, dir, c.path);
         return c;
     }
 
@@ -71,11 +72,13 @@ pub const Cache = struct {
         c.old = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
         const h = std.mem.bytesToValue(Header, c.old[0..@sizeOf(Header)]);
         if (!std.mem.eql(u8, &h.magic, "ZNTC") or h.version != version or h.id != c.id) return error.Bad;
-        if (h.index_off > size or (size - h.index_off) != h.n * @sizeOf(Entry)) return error.Bad;
+        const ilen = std.math.mul(u64, h.n, @sizeOf(Entry)) catch return error.Bad;
+        if (h.index_off > size or (size - h.index_off) != ilen) return error.Bad;
         const es = std.mem.bytesAsSlice(Entry, c.old[@intCast(h.index_off)..]);
         try c.index.ensureTotalCapacity(c.gpa, @intCast(h.n));
         for (es) |e| {
-            if (e.off < @sizeOf(Header) or e.off + e.len > h.index_off) return error.Bad;
+            const end = std.math.add(u64, e.off, e.len) catch return error.Bad;
+            if (e.off < @sizeOf(Header) or end > h.index_off) return error.Bad;
             c.index.putAssumeCapacity(e.key, e);
         }
         // read ahead in big requests: the upload walks the file in order
@@ -215,7 +218,12 @@ fn prune(io: std.Io, a: std.mem.Allocator, dir: []const u8, current: []const u8)
     }
     var it = d.iterate();
     while (it.next(io) catch null) |e| {
-        if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".bin")) continue;
+        if (e.kind != .file) continue;
+        if (std.mem.endsWith(u8, e.name, ".tmp")) { // a start that died while writing
+            if (!pidAlive(e.name)) d.deleteFile(io, e.name) catch {};
+            continue;
+        }
+        if (!std.mem.endsWith(u8, e.name, ".bin")) continue;
         if (std.mem.eql(u8, e.name, std.fs.path.basename(current))) continue;
         const st = d.statFile(io, e.name, .{}) catch continue;
         const name = a.dupe(u8, e.name) catch return;
@@ -228,6 +236,17 @@ fn prune(io: std.Io, a: std.mem.Allocator, dir: []const u8, current: []const u8)
         }
     }.newer);
     for (files.items[keep - 1 ..]) |f| d.deleteFile(io, f.name) catch {};
+}
+
+/// Whether the writer of "<id>.bin.<pid>.tmp" still runs.
+fn pidAlive(name: []const u8) bool {
+    const stem = name[0 .. name.len - ".tmp".len];
+    const dot = std.mem.lastIndexOfScalar(u8, stem, '.') orelse return false;
+    const pid = std.fmt.parseInt(i32, stem[dot + 1 ..], 10) catch return false;
+    if (pid == std.os.linux.getpid()) return true;
+    var buf: [32]u8 = @splat(0);
+    _ = std.fmt.bufPrint(buf[0 .. buf.len - 1], "/proc/{d}", .{pid}) catch return false;
+    return std.c.access(@ptrCast(&buf), 0) == 0;
 }
 
 /// chattr +m (btrfs: no compression) on a directory, so new files in it inherit it.

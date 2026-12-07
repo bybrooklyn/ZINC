@@ -70,7 +70,15 @@ test "trunk cache: cached bytes equal converted ones, and a mismatch rebuilds" {
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/gpu", .{tmp.sub_path});
 
+    // a file left by a start that died while writing goes; a live writer's stays
+    try std.Io.Dir.cwd().createDirPath(testing.io, dir);
+    const dead = try std.fmt.allocPrint(a, "{s}/0000000000000001.bin.999999999.tmp", .{dir});
+    const live = try std.fmt.allocPrint(a, "{s}/0000000000000002.bin.1.tmp", .{dir});
+    for ([_][]const u8{ dead, live }) |p| try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = p, .data = "x" });
+
     const cold = try run(dir, 1, ks);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, dead, .{}));
+    try std.Io.Dir.cwd().access(testing.io, live, .{}); // pid 1 runs
     try testing.expect(cold.misses > 0 and cold.hits == 0 and cold.written > 0);
     const warm = try run(dir, 1, ks);
     try testing.expectEqual(@as(u64, 0), warm.misses);
