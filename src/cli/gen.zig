@@ -9,6 +9,7 @@ const wizard = @import("wizard.zig");
 const pyjson = @import("../tok/pyjson.zig");
 const gpu_opt = @import("gpu_opt.zig");
 const load = @import("load.zig");
+const shutdown = @import("../sys/shutdown.zig");
 
 fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     const ns = since.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
@@ -150,6 +151,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         gpu_prefill: u64 = 0,
         exp_prefill: u64 = 0,
         fn onToken(self: *@This(), id: u32) !void {
+            if (shutdown.requested()) return error.StopSequence; // Ctrl+C: the text so far stays
             if (self.first == null) {
                 self.first = std.Io.Timestamp.now(self.io, .awake);
                 self.gpu_prefill = if (self.st.gpu) |g| g.busy_ns else 0;
@@ -162,6 +164,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         }
     };
     var pr: Printer = .{ .io = io, .out = out, .tok = &tok, .arena = arena, .st = st, .start = std.Io.Timestamp.now(io, .awake) };
+    // Ctrl+C: a prefill stops between chunks (exit 130), a reply at the next token (exit 0)
+    try shutdown.install();
+    defer shutdown.uninstall();
+    session.st.chunk_hook = .{ .ctx = @ptrCast(&pr), .f = shutdown.chunkCheck };
+    defer session.st.chunk_hook = null;
     const produced = try session.generateStream(arena, ids, max_tokens, im_end, .{}, &pr, Printer.onToken);
     const end = std.Io.Timestamp.now(io, .awake);
     const first = pr.first orelse end;

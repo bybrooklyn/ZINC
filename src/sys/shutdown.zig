@@ -6,7 +6,6 @@ const c = std.c;
 
 var count: std.atomic.Value(u32) = .init(0);
 var pipe_fds: [2]c.fd_t = .{ -1, -1 };
-var watcher: ?std.Thread = null;
 /// Grace before the forced exit.
 pub var watchdog_ms: u32 = 5000;
 pub const forced_code = 130;
@@ -32,9 +31,9 @@ pub fn fd() c.fd_t {
     return pipe_fds[0];
 }
 
-/// Ask for a stop without a signal.
+/// Tests: ask for a stop without a signal (no poll wakes, no watchdog).
 pub fn request() void {
-    onSignal(.INT);
+    _ = count.fetchAdd(1, .acq_rel);
 }
 
 /// Tests: forget a request (the watchdog only runs after `install`).
@@ -49,18 +48,28 @@ fn onSignal(_: c.SIG) callconv(.c) void {
 
 /// Catch SIGINT and SIGTERM from here on (idempotent).
 pub fn install() !void {
-    if (watcher == null) {
+    // once per process (a forked child has no watchdog thread of its own yet)
+    if (owner != c.getpid()) {
         if (c.pipe2(&pipe_fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return error.PipeFailed;
-        watcher = try std.Thread.spawn(.{}, watch, .{});
-        watcher.?.detach();
+        (try std.Thread.spawn(.{}, watch, .{})).detach();
+        owner = c.getpid();
     }
     setHandler(onSignal);
 }
+
+var owner: c.pid_t = 0;
 
 /// Back to the default action (the process dies on the next signal).
 pub fn uninstall() void {
     setHandler(null);
 }
+
+/// Whether the handler is installed.
+pub fn active() bool {
+    return handled;
+}
+
+var handled = false;
 
 fn setHandler(h: ?c.Sigaction.handler_fn) void {
     const act: c.Sigaction = .{
@@ -70,6 +79,7 @@ fn setHandler(h: ?c.Sigaction.handler_fn) void {
     };
     _ = c.sigaction(.INT, &act, null);
     _ = c.sigaction(.TERM, &act, null);
+    handled = h != null;
 }
 
 fn watch() void {

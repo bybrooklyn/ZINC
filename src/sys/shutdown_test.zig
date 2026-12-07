@@ -100,25 +100,41 @@ extern "c" fn grantpt(fd: c_int) c_int;
 extern "c" fn unlockpt(fd: c_int) c_int;
 extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
 
+pub const Pty = struct {
+    m: c.fd_t,
+    s: c.fd_t,
+    pub fn open() ?Pty {
+        const m = posix_openpt(@bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true }));
+        if (m < 0) return null;
+        if (grantpt(m) != 0 or unlockpt(m) != 0) return close1(m);
+        const s = c.open(ptsname(m) orelse return close1(m), .{ .ACCMODE = .RDWR, .NOCTTY = true });
+        if (s < 0) return close1(m);
+        return .{ .m = m, .s = s };
+    }
+    fn close1(m: c.fd_t) ?Pty {
+        _ = c.close(m);
+        return null;
+    }
+    pub fn close(p: Pty) void {
+        _ = c.close(p.s);
+        _ = c.close(p.m);
+    }
+};
+
 test "restoreTerm puts back the settings from before raw mode" {
     const posix = std.posix;
-    const m = posix_openpt(@bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true }));
-    if (m < 0) return error.SkipZigTest;
-    defer _ = c.close(m);
-    if (grantpt(m) != 0 or unlockpt(m) != 0) return error.SkipZigTest;
-    const s = c.open(ptsname(m) orelse return error.SkipZigTest, .{ .ACCMODE = .RDWR, .NOCTTY = true });
-    if (s < 0) return error.SkipZigTest;
-    defer _ = c.close(s);
-    const before = try posix.tcgetattr(s);
+    const p = Pty.open() orelse return error.SkipZigTest;
+    defer p.close();
+    const before = try posix.tcgetattr(p.s);
     try std.testing.expect(before.lflag.ECHO and before.lflag.ICANON);
     var raw = before;
     raw.lflag.ECHO = false;
     raw.lflag.ICANON = false;
     raw.lflag.ISIG = false;
-    try posix.tcsetattr(s, .NOW, raw);
-    sd.trackTerm(s, before);
+    try posix.tcsetattr(p.s, .NOW, raw);
+    sd.trackTerm(p.s, before);
     sd.restoreTerm();
-    const after = try posix.tcgetattr(s);
+    const after = try posix.tcgetattr(p.s);
     try std.testing.expect(after.lflag.ECHO and after.lflag.ICANON and after.lflag.ISIG);
     sd.restoreTerm(); // a second call is a no-op
 }

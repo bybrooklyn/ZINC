@@ -7,6 +7,7 @@ const ed_zig = @import("editor.zig");
 const View = @import("view.zig").View;
 const Chat = @import("repl.zig").Chat;
 const History = ed_zig.History;
+const shutdown = @import("../../sys/shutdown.zig");
 
 pub fn oneShot(c: *Chat, msg: []const u8) !u8 {
     c.send(msg) catch |e| {
@@ -24,6 +25,8 @@ pub fn interactive(c: *Chat, hist_path: []const u8) !void {
     if (!c.disp.color) return cooked(c, &hist);
     var raw = term.Raw.enter(0, c.disp.out) catch return cooked(c, &hist);
     defer raw.leave();
+    // Ctrl+C is a key here; SIGTERM ends the session like Ctrl+D
+    shutdown.install() catch {};
     var poller: term.Poller = .{ .gpa = c.gpa };
     defer poller.typeahead.deinit(c.gpa);
     c.disp.poll = .{ .ctx = &poller, .f = term.Poller.check };
@@ -93,7 +96,10 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
                 .cancel => {
                     try out.writeAll(" \x1b[2m^C\x1b[0m");
                     try view.finish(out, "");
-                    if (was_empty) try out.writeAll("\x1b[2m(Ctrl+D or /exit to quit)\x1b[0m\n");
+                    // at an empty prompt Ctrl+C quits, unless it is a second tap of the one
+                    // that just stopped a reply
+                    if (was_empty and term.nowMs() - poller.stopped_ms > 500) return .eof;
+                    if (was_empty) try out.writeAll("\x1b[2m(Ctrl+C again or Ctrl+D to quit)\x1b[0m\n");
                     try poller.typeahead.insertSlice(c.gpa, 0, chunk[i + 1 ..]);
                     return .cancel;
                 },
@@ -140,6 +146,6 @@ fn cooked(c: *Chat, hist: *History) !void {
         try msg.appendSlice(c.gpa, t);
         defer msg.clearRetainingCapacity();
         try hist.add(msg.items);
-        if (!try c.line(msg.items)) return;
+        if (!try c.line(msg.items) or shutdown.requested()) return;
     }
 }

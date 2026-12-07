@@ -290,6 +290,7 @@ fn remote(x: Ctx, t: running.Target) !u8 {
 test {
     _ = @import("chat/text.zig");
     _ = @import("chat/keys.zig");
+    _ = @import("chat/term.zig");
     _ = @import("chat/editor.zig");
     _ = @import("chat/history.zig");
     _ = @import("chat/view.zig");

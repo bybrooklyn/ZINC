@@ -10,6 +10,7 @@ const sampler = @import("../../tok/sampler.zig");
 const sd = @import("../../tok/stream_decoder.zig");
 const Convo = @import("convo.zig").Convo;
 const text = @import("text.zig");
+const shutdown = @import("../../sys/shutdown.zig");
 
 /// Where the reply goes as it arrives.
 pub const Sink = struct {
@@ -136,6 +137,10 @@ pub const Engine = struct {
         s.generation_usage = &usage;
         defer s.generation_usage = null;
         const im_end = e.tok.special_to_id.get("<|im_end|>");
+        // SIGINT / SIGTERM stop the reply too (a prefill between chunks)
+        const was = shutdown.active();
+        shutdown.install() catch {};
+        defer if (!was) shutdown.uninstall();
         if (sink.progress) |f| f(sink.ctx, 0, ids.len);
         g.total = ids.len;
         s.st.chunk_hook = .{ .ctx = &g, .f = Gen.onChunk };
@@ -176,7 +181,7 @@ pub const Engine = struct {
             const g: *Gen = @ptrCast(@alignCast(ctx));
             const pos = g.e.session.st.pos;
             if (g.sink.progress) |f| f(g.sink.ctx, pos, g.total);
-            if (pos < g.total and g.sink.stop(g.sink.ctx)) {
+            if (pos < g.total and (shutdown.requested() or g.sink.stop(g.sink.ctx))) {
                 g.stopped = true;
                 return error.ClientDisconnected;
             }
@@ -184,7 +189,7 @@ pub const Engine = struct {
 
         fn onToken(g: *Gen, id: u32) !void {
             g.e.session.st.chunk_hook = null; // the prefill is over
-            if (g.sink.stop(g.sink.ctx)) {
+            if (shutdown.requested() or g.sink.stop(g.sink.ctx)) {
                 g.stopped = true;
                 return error.StopSequence; // a normal end: the reply so far stays
             }
