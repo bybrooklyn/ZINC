@@ -453,3 +453,7 @@ test "preserve_thinking drops reasoning before the last user and keeps structure
         try prompt.text(a),
     );
 }
+
+test {
+    _ = @import("chat_resume_test.zig");
+}

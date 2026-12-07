@@ -54,8 +54,11 @@ budget), `Session.saveConv`/`convRestore`, `Slots.saveIdle`/`saveAll`, `Schedule
 |  32768 |      742 |  0.182 |  0.132 |       282 |  0.070 |  0.045 |          134 |
 | 131072 |     2782 |  0.634 |  0.449 |       942 |  0.256 |  0.180 |          535 |
 
-Reads run at about 4 GB/s. The machine was shared with other jobs, and single runs varied
-up to 2x.
+Reads run at about 4 GB/s. The machine was shared with other jobs and its RAM was under
+pressure. One run of 128K BF16 took 5.2 s cold and 9.1 s warm while that was so.
+
+A restore needs the prompt to extend the saved one exactly. That holds for the chat
+template, with thinking on or off (`src/tok/chat_resume_test.zig`).
 
 ## Notifications
 
