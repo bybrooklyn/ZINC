@@ -2839,6 +2839,8 @@ test "promptIds frees what it made when an allocation fails" {
         var fa: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = i });
         if (promptIds(fa.allocator(), &tok, .openai, body, .{})) |p| p.deinit(fa.allocator()) else |_| {}
     }
+}
+
 test "streamed requests with a forced tool are constrained too" {
     const alloc = std.testing.allocator;
     var tok = try @import("../tok/grammar_fixture.zig").tokenizer(alloc);
