@@ -1,7 +1,8 @@
 //! A request's side of the scheduler: the connection thread hands its prompt over as a
 //! Ticket, then streams the tokens the scheduler thread leaves in it (callbacks, socket
 //! writes, keep-alives and disconnect checks stay on the connection thread). A callback's
-//! error cancels the ticket; StopSequence ends it as generateStream would.
+//! error cancels the ticket; StopSequence ends it as generateStream would (the scheduler
+//! has already stopped there when Session.stops names the strings).
 const std = @import("std");
 const engine = @import("../engine/model.zig");
 const sampler = @import("../tok/sampler.zig");
@@ -19,6 +20,8 @@ pub const Ticket = struct {
     prng: std.Random.DefaultPrng,
     /// The request's grammar (Session.constraint): only the scheduler touches it until done.
     constraint: ?*Constraint = null,
+    /// Its stop strings (Session.stops): the scheduler's until done, freed at retire.
+    watch: @import("stops.zig").Watch = .{},
     // shared, under lock
     lock: std.atomic.Mutex = .unlocked,
     out: std.ArrayList(u32) = .empty, // tokens not yet taken (the scheduler's gpa)
@@ -60,7 +63,7 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
     if (prompt.len == 0) return error.EmptyPrompt;
     if (prompt.len >= s.max_context) return error.ContextTooLong;
     const hook = s.st.chunk_hook;
-    var t: Ticket = .{ .prompt = prompt, .images = s.images, .max_tokens = max_tokens, .stop_id = stop_id, .params = params, .prng = s.prng, .constraint = s.constraint };
+    var t: Ticket = .{ .prompt = prompt, .images = s.images, .max_tokens = max_tokens, .stop_id = stop_id, .params = params, .prng = s.prng, .constraint = s.constraint, .watch = .{ .tok = s.stops.tok, .filt = .{ .stops = s.stops.list } } };
     defer t.out.deinit(q.gpa);
     q.submit(q.ctx, &t);
     var got: std.ArrayList(u32) = .empty;

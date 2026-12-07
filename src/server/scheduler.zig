@@ -313,7 +313,7 @@ pub const Scheduler = struct {
         if (t.budget == 0) return s.finish(t);
         // the first token, from the prompt's logits; it stays pending (decode.zig feeds it)
         const tok = s.verify(t, @constCast(out.?), null) catch |e| return s.fail(t, e); // st's own logits
-        if (!s.emit(t, tok)) return;
+        if (!s.emitWatched(t, tok)) return;
         t.next = tok;
         if (s.bd) |*b| b.attach(&ss.st) catch |e| return s.fail(t, e);
     }
@@ -338,6 +338,18 @@ pub const Scheduler = struct {
         t.truncated = true;
         s.finish(t);
         return false;
+    }
+
+    /// emit, then end t if tok's text completes a stop string: tok is never fed, so the
+    /// history is what the client was given and its next turn reuses it.
+    pub fn emitWatched(s: *Scheduler, t: *Ticket, tok: u32) bool {
+        if (!s.emit(t, tok)) return false;
+        const hit = t.watch.hit(s.gpa, tok) catch |e| {
+            s.fail(t, e);
+            return false;
+        };
+        if (hit) s.finish(t);
+        return !hit;
     }
 
     /// sampler.verify on t's row of logits (the allowed ids only, with an output set),
@@ -399,6 +411,7 @@ pub const Scheduler = struct {
         _ = s.marks.remove(t);
         if (t.rd) |r| r.deinit(s.gpa);
         t.rd = null;
+        t.watch.deinit(s.gpa);
         s.slots.release(t.slot);
     }
 
@@ -429,4 +442,5 @@ fn now(io: std.Io) u64 {
 test {
     _ = @import("scheduler_test.zig");
     _ = @import("defer_sched_test.zig");
+    _ = @import("stop_sched_test.zig");
 }

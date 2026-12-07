@@ -1252,6 +1252,8 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             defer doneWith(cfg);
             defer lm.images = &.{};
             reseed(cfg, lm, gp.seed);
+            lm.stops = .{ .tok = tok, .list = gp.stops };
+            defer lm.stops = .{};
             const active = try constrain(alloc, cfg, lm, tok, api, req_root, prompt.thinking);
             defer unconstrain(alloc, lm, active);
             const stop_id = tok.special_to_id.get("<|im_end|>");
@@ -1953,6 +1955,8 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
         reseed(cfg, lm, gp.seed);
+        lm.stops = .{ .tok = tok, .list = gp.stops };
+        defer lm.stops = .{};
         const active = constrain(alloc, cfg, lm, tok, api_now, req_root, prompt.thinking) catch |err| {
             reportChatFailure(fd, api_now, err, hs);
             return;

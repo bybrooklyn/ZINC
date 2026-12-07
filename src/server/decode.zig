@@ -341,21 +341,31 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
     var path: []u32 = r.toks[0..r.len];
     var w = try walk(s, t, path, r.lg);
     var rows = r.rw;
+    var bo: usize = 0; // the kept branch's first node
     if (r.alt_n > 0) { // the branch that accepts more (the first on a tie)
-        const la = r.len;
-        const wb = try walk(s, t, r.nodes[la..][0 .. r.alt_n + 1], r.lg[la * V ..]);
-        const b_wins = wb.accepted > w.accepted;
-        const consumed = (if (b_wins) wb else w).pos + 1;
-        const o: usize = if (b_wins) la else 0;
-        try s.bd.?.soloKeep(m, st, @intFromBool(b_wins), r.nodes[o..][0..consumed], consumed);
-        @memcpy(r.toks[0..consumed], r.nodes[o..][0..consumed]);
-        if (b_wins) w = wb;
+        const wb = try walk(s, t, r.nodes[r.len..][0 .. r.alt_n + 1], r.lg[r.len * V ..]);
+        if (wb.accepted > w.accepted) {
+            w = wb;
+            bo = r.len;
+        }
+        path = r.nodes[bo..][0 .. w.pos + 1];
+    }
+    // a stop string in the accepted drafts: the stream ends there, nothing past it kept
+    var cut: ?usize = null;
+    for (path[1 .. w.pos + 1], 1..) |tok, j| if (try t.watch.hit(s.gpa, tok)) {
+        cut = j;
+        break;
+    };
+    const stop_tok = if (cut) |j| path[j] else 0;
+    const consumed = cut orelse w.pos + 1;
+    if (r.alt_n > 0) {
+        try s.bd.?.soloKeep(m, st, @intFromBool(bo > 0), path[0..consumed], consumed);
+        @memcpy(r.toks[0..consumed], path[0..consumed]);
         s.trees += 1;
-        if (rows.len > 0 and rows.ptr != st.streams.ptr) rows = rows[o * W ..];
+        if (rows.len > 0 and rows.ptr != st.streams.ptr) rows = rows[bo * W ..];
         path = r.toks[0..consumed];
         if (r.opts.?.alt.?.observe) |ob| ob(r.opts.?.alt.?.ctx, leading(r.alt[0..r.alt_n], r.toks[1..consumed]), r.alt_n);
     } else if (r.len > 1) {
-        const consumed = w.pos + 1;
         if (s.bd) |*b| {
             if (r.batched) try b.keep(m, st, path, consumed) else try b.soloKeep(m, st, 0, path, consumed);
         } else if (consumed < r.len) {
@@ -363,7 +373,6 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
             try m.decodeBatch(st, path[0..consumed], null);
         }
     }
-    const consumed = w.pos + 1;
     try ss.history.appendSlice(s.gpa, path[0..consumed]);
     if (r.opts) |o| {
         const saved = s.drafts.enter(t.slot);
@@ -378,7 +387,11 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         }
     }
     for (path[1..consumed]) |tok| if (!s.emit(t, tok)) return;
-    if (s.emit(t, w.next)) t.next = w.next;
+    if (cut != null) { // handed over (the client cuts its text), not fed
+        if (s.emit(t, stop_tok)) s.finish(t);
+        return;
+    }
+    if (s.emitWatched(t, w.next)) t.next = w.next;
 }
 
 fn leading(drafts: []const u32, emitted: []const u32) usize {

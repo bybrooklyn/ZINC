@@ -11,13 +11,13 @@ const offload = @import("../engine/offload.zig");
 const devstep = @import("../engine/devstep.zig");
 const Image = @import("../engine/session.zig").Image;
 
-const Rig = struct {
+pub const Rig = struct {
     ckpt: engine.Checkpoint,
     model: engine.Model,
     gpu: ?*Gpu = null,
     dev: ?*devstep.Dev = null,
 
-    fn init(r: *Rig, gpa: std.mem.Allocator, on_gpu: bool) !void {
+    pub fn init(r: *Rig, gpa: std.mem.Allocator, on_gpu: bool) !void {
         r.* = .{ .ckpt = engine.Checkpoint.init(gpa), .model = undefined };
         try r.ckpt.addSafetensors(engine.testdata.model);
         r.model = try engine.Model.init(gpa, &r.ckpt, engine.testdata.config);
@@ -27,14 +27,14 @@ const Rig = struct {
         r.dev = try devstep.Dev.init(gpa, r.gpu.?, &r.model);
     }
 
-    fn deinit(r: *Rig) void {
+    pub fn deinit(r: *Rig) void {
         if (r.dev) |d| d.deinit();
         r.model.deinit();
         r.ckpt.deinit();
         if (r.gpu) |g| g.deinit();
     }
 
-    fn settings(r: *Rig) @import("slots.zig").Settings {
+    pub fn settings(r: *Rig) @import("slots.zig").Settings {
         return .{ .max_context = 4096, .gpu = r.gpu, .dev = r.dev, .prefill_chunk = 4 };
     }
 };
@@ -47,13 +47,20 @@ pub const Client = struct {
     cancel_after: ?usize = null,
     fail_ping: bool = false, // its keep-alive fails: it left during prefill
     images: []const Image = &.{},
+    stops: @FieldType(Session, "stops") = .{}, // its stop strings, as serve's filter sees them
+    watch: @import("stops.zig").Watch = .{},
     // results
     got: std.ArrayList(u32) = .empty,
     err: ?anyerror = null,
     truncated: bool = false,
+    reused: usize = 0,
 
     fn onToken(c: *Client, id: u32) !void {
         if (c.cancel_after) |k| if (c.got.items.len == k) return error.ClientDisconnected;
+        if (try c.watch.hit(testing.allocator, id)) {
+            std.Io.sleep(testing.io, .fromMilliseconds(20), .awake) catch {}; // a slow client
+            return error.StopSequence;
+        }
         try c.got.append(testing.allocator, id);
     }
 
@@ -61,6 +68,9 @@ pub const Client = struct {
         var f = Session.front(testing.allocator, m, s.runner(), 4096);
         f.prng = .init(c.seed);
         f.images = c.images;
+        f.stops = c.stops;
+        c.watch = .{ .tok = c.stops.tok, .filt = .{ .stops = c.stops.list } };
+        defer c.watch.deinit(testing.allocator);
         const Gone = struct {
             fn hook(_: *anyopaque) anyerror!void {
                 return error.SocketWriteFailed;
@@ -71,6 +81,7 @@ pub const Client = struct {
             c.err = e;
         };
         c.truncated = f.truncated;
+        c.reused = f.reused_tokens;
     }
 };
 
@@ -388,12 +399,12 @@ test "scheduler: drafts inside the batch on the GPU trunk keep greedy replies" {
 
 /// Drafts from the known replies (some right, some wrong): keeps no state, so every slot
 /// can share it.
-const Oracle = struct {
+pub const Oracle = struct {
     prompts: []const []const u32,
     replies: []const []const u32,
     wrong: usize, // a draft at this index is spoiled every few rounds
 
-    fn drafter(o: *Oracle) @import("../engine/spec.zig").Drafter {
+    pub fn drafter(o: *Oracle) @import("../engine/spec.zig").Drafter {
         return .{ .ctx = o, .propose = propose };
     }
 

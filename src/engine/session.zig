@@ -7,6 +7,7 @@ const disk_cache = @import("disk_cache.zig");
 const prefill = @import("prefill.zig");
 const verify_dev = @import("verify_dev.zig");
 const Constraint = @import("../tok/grammar_constraint.zig").Constraint;
+const Tokenizer = @import("../tok/bpe.zig").Tokenizer;
 const constrained = @import("constrained.zig");
 const PrefixCache = @import("prefix_cache.zig").Cache;
 const kv_room = @import("kv_room.zig");
@@ -49,6 +50,9 @@ pub const Session = struct {
     output: ?model_zig.RestrictedOutput = null,
     /// The request's grammar (JSON, schema, tool calls), set and cleared by the caller.
     constraint: ?*Constraint = null,
+    /// The request's stop strings, set and cleared by the caller: the scheduler ends a
+    /// stream at a match before feeding past it (on_token still cuts the text).
+    stops: struct { tok: ?*const Tokenizer = null, list: []const []const u8 = &.{} } = .{},
     max_context: usize = 1 << 20,
     /// The KV codec a new conversation starts in (kv_room may switch one to NVFP4).
     kv_base: @import("state.zig").KvCodec = .bf16,
