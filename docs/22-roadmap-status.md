@@ -87,5 +87,5 @@ listed separately; nothing below is claimed faster until measured.
 
 ## Licensing
 
-q4z is MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). stb_image is vendored under its
-MIT/public-domain terms.
+q4z is MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). Wuffs v0.4, the PNG/JPEG decoder
+(`src/third_party/wuffs-v0.4.c`), is vendored under Apache-2.0 (its header: Apache-2.0 OR MIT).

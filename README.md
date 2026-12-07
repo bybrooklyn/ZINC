@@ -71,4 +71,4 @@ python3 tools/golden/make_golden.py   # regenerate the reference fixture (needs 
 
 Design notes are in [`docs/`](docs/): mostly the plan, each opening with a dated status of what is built. [`docs/22`](docs/22-roadmap-status.md) tracks the audit backlog.
 
-Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Contributions are accepted under the same terms and need a DCO sign-off (`git commit -s`), see [DCO.md](DCO.md). The model weights q4z runs are Qwen's, under their own license (Apache-2.0).
+Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Contributions are accepted under the same terms and need a DCO sign-off (`git commit -s`), see [DCO.md](DCO.md). The vendored PNG/JPEG decoder, Wuffs (`src/third_party/wuffs-v0.4.c`), is Apache-2.0 OR MIT. The model weights q4z runs are Qwen's, under their own license (Apache-2.0).

@@ -254,7 +254,7 @@ The base model's head (`q4z pull --mtp`) drafts with `--mtp FILE`; greedy output
 
 ### C43. Images, packages, server limits
 
-Image input end to end (vision tower on the CPU, stb_image, M-RoPE, three APIs), waiting for `q4z vision-check`. ZIR packages (docs/23) built and loaded on synthetic inputs. `serve` checks Host/Origin, caps connections at 64, has read and queue deadlines (408, 503/529) and an optional API key; sampling reseeds per request.
+Image input end to end (vision tower on the CPU, stb_image, then Wuffs v0.4, M-RoPE, three APIs), waiting for `q4z vision-check`. ZIR packages (docs/23) built and loaded on synthetic inputs. `serve` checks Host/Origin, caps connections at 64, has read and queue deadlines (408, 503/529) and an optional API key; sampling reseeds per request.
 
 ## Not errors, but unverified
 
