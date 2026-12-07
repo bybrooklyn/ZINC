@@ -30,7 +30,15 @@ pub const ServerConfig = struct {
     /// With io, connections get their own threads and generation takes `model_lock`,
     /// so health checks and model lists answer while a long prompt is prefilled.
     io: ?std.Io = null,
+    /// The whole request (headers and body) must arrive within this, or it gets 408.
+    read_timeout_ms: u32 = 60_000,
 };
+
+fn nowMs() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
 
 var model_lock: std.Io.Mutex = .init;
 
@@ -1070,8 +1078,18 @@ fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void
     defer req_buf.deinit(alloc);
     var hdr_end: ?usize = null;
     var expected_total: usize = 0;
+    // a client that drips bytes passes the per-read timeout; this bounds the whole read
+    const deadline = nowMs() + cfg.read_timeout_ms;
 
     while (req_buf.items.len < max_req_bytes) {
+        const left = deadline - nowMs();
+        var pfd = [_]std.c.pollfd{.{ .fd = cfd, .events = std.c.POLL.IN, .revents = 0 }};
+        const ready = if (left > 0) std.c.poll(&pfd, 1, @intCast(@min(left, 30_000))) else 0;
+        if (ready < 0 and std.c.errno(ready) == .INTR) continue;
+        if (ready == 0) {
+            sendHttp(cfd, "408 Request Timeout", "application/json", "{\"error\":{\"message\":\"request not received in time\"}}");
+            return;
+        }
         const n = std.c.read(cfd, &tmp, tmp.len);
         if (n <= 0) break;
         req_buf.appendSlice(alloc, tmp[0..@intCast(n)]) catch break;
@@ -1385,6 +1403,34 @@ test "Content-Length: overflow is 413, garbage or conflicting values are 400" {
     try expectConnection(.{}, get ++ "Content-Length: abc\r\n\r\n", "400");
     try expectConnection(.{}, get ++ "Content-Length: +0\r\n\r\n", "400");
     try expectConnection(.{}, get ++ "Content-Length: 0\r\nContent-Length: 5\r\n\r\n", "400");
+}
+
+test "a request that drips in past the read deadline gets 408" {
+    const Drip = struct {
+        fn run(fd: std.c.fd_t) void {
+            const t0 = nowMs();
+            const line = "GET /health HTTP/1.1\r\nHost: localhost\r\n";
+            var i: usize = 0;
+            while (nowMs() - t0 < 3000) : (i += 1) { // headers never end
+                writeAll(fd, line[i % line.len ..][0..1]) catch return;
+                std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake) catch return;
+            }
+            _ = std.c.shutdown(fd, std.c.SHUT.WR);
+        }
+    };
+    var previous: std.c.Sigaction = undefined;
+    try ignoreSigpipe(&previous);
+    defer _ = std.c.sigaction(.PIPE, &previous, null);
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    const drip = try std.Thread.spawn(.{}, Drip.run, .{fds[1]});
+    connection(std.testing.allocator, .{ .read_timeout_ms = 200 }, fds[0]); // closes fds[0]
+    var buf: [64]u8 = undefined;
+    const n = std.c.read(fds[1], &buf, buf.len);
+    drip.join();
+    try std.testing.expect(n > 0);
+    try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 408");
 }
 
 test "connections past max_connections get 503, not a thread" {
