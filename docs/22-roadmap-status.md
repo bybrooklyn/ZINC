@@ -30,13 +30,30 @@ listed separately; nothing below is claimed faster until measured.
 | Buffered OpenAI SSE dropped tool calls (found during the audit work) | fixed |
 | xcache fills shifted CUDA graph segments (found on the real model: 1725 re-recordings in 120 tokens) | fixed: fills run after the step; 0 re-recorded since |
 
+## M1 — prefill
+
+| Item | Status |
+|---|---|
+| PF-02 (batched CPU expert GEMM) | done: each 8x128 tile decoded once for up to 64 tokens (AVX-512 VNNI/GFNI, src/cpu/gemm_bpx_avx512.c), bit-identical to the per-token kernels; `q4z bench experts` prefill phase 1.75-1.8x faster at 8 threads (12.9 GMAC chunk-layer: 12.9 -> 7.2 ms quiet) |
+| Trunk GEMM (the audit's "batched trunk projections") | done earlier: tiled int8 GEMM, 4-9x per matrix |
+| GDN state copies per chunk | done earlier: resident for the whole prefill |
+| PF-06 (chunk-parallel GDN) | in progress |
+| KV-04 (indexer scan) | part: group scores on the pool past the budget; the tiled batched scorer for prefill is open |
+| PF-01 (instrumentation on the real model) | waiting for a model session |
+
+## M2 — context capacity
+
+| Item | Status |
+|---|---|
+| KC-01, KC-03 (NVFP4 KV and FP8 index codecs) | done (codec only): 4.625 bits a value, ~5.5 GiB for 1M tokens; Gaussian relative RMS error 0.095 (NVFP4) and 0.026 (FP8 keys) |
+| KC-02, KC-04, KV-01 (kernels, paged cache, in attention) | open |
+
 ## Model features
 
 | Item | Status |
 |---|---|
 | Image input (vision tower, preprocessing, M-RoPE, server) | built, unit-tested; waiting for the transformers check (`q4z vision-check`) and a real-model run |
 | MTP | head fetched by `q4z pull --mtp` (wizard offers it); drafting waits for `q4z mtp-accept` |
-| NVFP4 KV + FP8 indexer (M2) | not started |
 | ZIR package (M3) | not started; to be published on the owner's Hugging Face account |
 
 ## Licensing
