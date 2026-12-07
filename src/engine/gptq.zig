@@ -27,19 +27,19 @@ pub fn prepare(h: []f32, d: usize, damp: f32, scratch: []f32, vjj2: []f32) !void
     for (0..d) |i| mean += h[i * d + i];
     mean /= @floatFromInt(d);
     const lam: f32 = if (mean > 0) @floatCast(damp * mean) else 1;
-    for (0..d) |i| {
-        h[i * d + i] += lam;
-        for (0..i) |j| h[j * d + i] = h[i * d + j];
-    }
+    for (0..d) |i| h[i * d + i] += lam;
+    la.symmetrize(h, d);
     std.mem.reverse(f32, h[0 .. d * d]);
     try la.cholesky(h[0 .. d * d], d, scratch);
     std.mem.reverse(f32, h[0 .. d * d]); // V, upper
     for (0..d) |j| {
         const v = h[j * d + j];
         vjj2[j] = v * v;
-        const inv = 1 / v;
-        for (0..j) |k| h[k * d + j] *= inv;
+        scratch[j] = 1 / v;
     }
+    for (0..d) |k| for (h[k * d + k + 1 .. (k + 1) * d], scratch[k + 1 .. d]) |*x, inv| {
+        x.* *= inv;
+    };
 }
 
 /// Code nearest v / d, as quantize.groupVec computes it.
@@ -54,7 +54,6 @@ pub fn solve(fmt: Format, rows: usize, d: usize, w: []const f32, c: []const f32,
     const G: usize = fmt.group;
     const pc = fmt.paddedCols(d);
     const ng = pc / G;
-    const lm1: f32 = @floatFromInt(fmt.levels - 1);
     const mid: u8 = (fmt.levels - 1) / 2;
     var err: f64 = 0;
     var b0: usize = 0;
@@ -67,27 +66,70 @@ pub fn solve(fmt: Format, rows: usize, d: usize, w: []const f32, c: []const f32,
         for (0..rows) |r| @memcpy(t[r * G ..][0..wd], w[r * d + b0 ..][0..wd]);
         if (b0 > 0) la.gemm(rows, wd, b0, 1, e.ptr, d, c.ptr + b0, d, t.ptr, G);
         for (0..rows) |r| {
-            const tr = t[r * G ..][0..wd];
             var tmp: [256]u8 = undefined;
             var sc: [1]f16 = undefined;
-            _ = quantize.rowCodes(fmt, .{ .imp = vjj2[b0..][0..wd] }, tr, tmp[0..G], &sc);
+            _ = quantize.rowCodes(fmt, .{ .imp = vjj2[b0..][0..wd] }, t[r * G ..][0..wd], tmp[0..G], &sc);
             scales[r * ng + g] = sc[0];
-            const df: f32 = sc[0];
-            const inv: f32 = if (df != 0) 1 / df else 0;
-            const cr = codes[r * pc + b0 ..][0..G];
-            @memset(cr, mid);
-            for (0..wd) |j| {
-                const cj = if (df != 0) codeOf(tr[j], inv, lm1) else mid;
-                cr[j] = cj;
-                const q = df * quantize.qval(cj, fmt.levels);
-                const ej = w[r * d + b0 + j] - q;
-                e[r * d + b0 + j] = ej;
-                const diff = tr[j] - q;
-                err += vjj2[b0 + j] * diff * diff;
-                la.axpy(ej, c[(b0 + j) * d + b0 + j + 1 ..][0 .. wd - j - 1], tr[j + 1 ..]);
-            }
+            @memset(codes[r * pc + b0 ..][0..G], mid);
+        }
+        // 16 rows at a time, transposed: each column's rounding and its updates are vectors
+        var r0: usize = 0;
+        while (r0 < rows) : (r0 += RB) err += columns(fmt, RB0(rows - r0), d, b0, wd, w[r0 * d ..], c, vjj2, e[r0 * d ..], t[r0 * G ..], codes[r0 * pc ..], scales[r0 * ng + g ..], ng);
+    }
+    return err;
+}
+
+const RB = 16;
+const VR = @Vector(RB, f32);
+
+fn RB0(n: usize) usize {
+    return @min(RB, n);
+}
+
+/// Group columns [b0, b0 + wd) of nr <= 16 rows: round each column against its scale, then
+/// carry the error into the group's later columns (t rows hold the updated weights).
+fn columns(fmt: Format, nr: usize, d: usize, b0: usize, wd: usize, w: []const f32, c: []const f32, vjj2: []const f32, e: []f32, t: []const f32, codes: []u8, scales: []const f16, ng: usize) f64 {
+    const G: usize = fmt.group;
+    const pc = fmt.paddedCols(d);
+    const lm1: VR = @splat(@floatFromInt(fmt.levels - 1));
+    const half: VR = @splat(0.5);
+    const zero: VR = @splat(0);
+    var tt: [256][RB]f32 align(64) = undefined; // [column][row]
+    var wv: [256][RB]f32 align(64) = undefined;
+    var ev: [256][RB]f32 align(64) = undefined;
+    var dfa: [RB]f32 = @splat(0);
+    for (0..nr) |r| {
+        dfa[r] = scales[r * ng];
+        for (0..wd) |j| {
+            tt[j][r] = t[r * G + j];
+            wv[j][r] = w[r * d + b0 + j];
         }
     }
+    for (nr..RB) |r| for (0..wd) |j| {
+        tt[j][r] = 0;
+        wv[j][r] = 0;
+    };
+    const df: VR = dfa;
+    const inv = @select(f32, df != zero, @as(VR, @splat(1)) / df, zero);
+    const midv: VR = @splat(@floatFromInt((fmt.levels - 1) / 2));
+    var err: f32 = 0;
+    for (0..wd) |j| {
+        const tj: VR = tt[j];
+        const cf = @min(@max(@round((tj * inv + lm1) * half), zero), lm1);
+        const cq = @select(f32, df != zero, cf, midv);
+        const q = df * (cq + cq - lm1);
+        const ej: VR = @as(VR, wv[j]) - q;
+        ev[j] = ej;
+        const diff = tj - q;
+        err += vjj2[b0 + j] * @reduce(.Add, diff * diff);
+        tt[j] = cq; // the codes, for the write-back
+        const cr = c[(b0 + j) * d + b0 ..];
+        for (j + 1..wd) |k| tt[k] = @as(VR, tt[k]) + @as(VR, @splat(cr[k])) * ej;
+    }
+    for (0..nr) |r| for (0..wd) |j| {
+        codes[r * pc + b0 + j] = @intFromFloat(tt[j][r]);
+        e[r * d + b0 + j] = ev[j][r];
+    };
     return err;
 }
 

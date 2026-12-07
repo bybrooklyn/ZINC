@@ -3,22 +3,37 @@
 const std = @import("std");
 
 const V = @Vector(16, f32);
-const kc = 256; // k per pass: the B panel stays in L2
+const kc = 256; // k per pass: the packed B panel stays in L2
+const nc = 512; // columns per packed panel
+
+/// Packed B: [nc/32][kc][32], contiguous for the micro kernel (one per thread).
+threadlocal var pack: [kc * nc]f32 align(64) = undefined;
 
 /// C[m x n] += alpha * A[m x k] B[k x n].
 pub fn gemm(m: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, lda: usize, b: [*]const f32, ldb: usize, c: [*]f32, ldc: usize) void {
     var p0: usize = 0;
     while (p0 < k) : (p0 += kc) {
         const kk = @min(kc, k - p0);
-        var i: usize = 0;
-        while (i + 6 <= m) : (i += 6) rows(6, n, kk, alpha, a + i * lda + p0, lda, b + p0 * ldb, ldb, c + i * ldc, ldc);
-        while (i < m) : (i += 1) rows(1, n, kk, alpha, a + i * lda + p0, lda, b + p0 * ldb, ldb, c + i * ldc, ldc);
+        var j0: usize = 0;
+        while (j0 < n) : (j0 += nc) {
+            const nn = @min(nc, n - j0);
+            const nv = nn / 32 * 32; // packed part; the rest reads B in place
+            const bp = b + p0 * ldb + j0;
+            var j: usize = 0;
+            while (j < nv) : (j += 32) {
+                const dst = pack[j * kc ..];
+                for (0..kk) |p| dst[p * 32 ..][0..32].* = bp[p * ldb + j ..][0..32].*;
+            }
+            var i: usize = 0;
+            while (i + 6 <= m) : (i += 6) rows(6, nn, nv, kk, alpha, a + i * lda + p0, lda, bp, ldb, c + i * ldc + j0, ldc);
+            while (i < m) : (i += 1) rows(1, nn, nv, kk, alpha, a + i * lda + p0, lda, bp, ldb, c + i * ldc + j0, ldc);
+        }
     }
 }
 
-fn rows(comptime MR: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, lda: usize, b: [*]const f32, ldb: usize, c: [*]f32, ldc: usize) void {
+fn rows(comptime MR: usize, n: usize, nv: usize, k: usize, alpha: f32, a: [*]const f32, lda: usize, b: [*]const f32, ldb: usize, c: [*]f32, ldc: usize) void {
     var j: usize = 0;
-    while (j + 32 <= n) : (j += 32) micro(MR, 2, k, alpha, a, lda, b + j, ldb, c + j, ldc);
+    while (j < nv) : (j += 32) micro(MR, 2, k, alpha, a, lda, @as([*]const f32, &pack) + j * kc, 32, c + j, ldc);
     while (j + 16 <= n) : (j += 16) micro(MR, 1, k, alpha, a, lda, b + j, ldb, c + j, ldc);
     while (j < n) : (j += 1) {
         for (0..MR) |r| {
@@ -81,10 +96,9 @@ pub fn cholesky(a: []f32, n: usize, scratch: []f32) !void {
     var k0: usize = 0;
     while (k0 < n) : (k0 += nb) {
         const w = @min(nb, n - k0);
-        // diagonal block, then the panel below it (rows solve against L11^T)
-        for (k0..n) |i| {
+        for (k0..k0 + w) |i| {
             const ri = a[i * n ..];
-            for (k0..@min(i + 1, k0 + w)) |j| {
+            for (k0..i + 1) |j| {
                 const s = ri[j] - dot(ri[k0..j], a[j * n + k0 .. j * n + j]);
                 if (i == j) {
                     if (!(s > 0)) return error.NotPositiveDefinite;
@@ -94,12 +108,45 @@ pub fn cholesky(a: []f32, n: usize, scratch: []f32) !void {
         }
         const rest = n - k0 - w;
         if (rest == 0) break;
-        // trailing update: A22 -= L21 L21^T, with L21^T copied to scratch [w][rest]
+        // panel L21 = A21 L11^-T, solved transposed in scratch [w][rest] (axpys over rows)
         const t = scratch[0 .. w * rest];
-        for (0..rest) |r| for (0..w) |p| {
-            t[p * rest + r] = a[(k0 + w + r) * n + k0 + p];
-        };
+        transpose(a.ptr + (k0 + w) * n + k0, n, rest, w, t.ptr, rest);
+        for (0..w) |j| {
+            const cj = t[j * rest ..][0..rest];
+            const lj = a[(k0 + j) * n + k0 ..];
+            for (0..j) |p| axpy(-lj[p], t[p * rest ..][0..rest], cj);
+            const inv = 1 / lj[j];
+            for (cj) |*v| v.* *= inv;
+        }
+        transpose(t.ptr, rest, w, rest, a.ptr + (k0 + w) * n + k0, n);
+        // trailing update: A22 -= L21 L21^T
         gemmLower(rest, w, -1, a.ptr + (k0 + w) * n + k0, n, t.ptr, rest, a.ptr + (k0 + w) * n + k0 + w, n);
+    }
+}
+
+/// Copy the lower triangle of a (n x n) to the upper, in 16 x 16 tiles.
+pub fn symmetrize(a: []f32, n: usize) void {
+    var r0: usize = 0;
+    while (r0 < n) : (r0 += 16) {
+        var j0: usize = 0;
+        while (j0 <= r0) : (j0 += 16) {
+            for (r0..@min(n, r0 + 16)) |i| for (j0..@min(i, j0 + 16)) |j| {
+                a[j * n + i] = a[i * n + j];
+            };
+        }
+    }
+}
+
+/// dst[c][r] = src[r][c] for an r x c block, in 16 x 16 tiles.
+pub fn transpose(src: [*]const f32, lds: usize, r: usize, c: usize, dst: [*]f32, ldd: usize) void {
+    var r0: usize = 0;
+    while (r0 < r) : (r0 += 16) {
+        var j0: usize = 0;
+        while (j0 < c) : (j0 += 16) {
+            for (r0..@min(r, r0 + 16)) |i| for (j0..@min(c, j0 + 16)) |j| {
+                dst[j * ldd + i] = src[i * lds + j];
+            };
+        }
     }
 }
 
