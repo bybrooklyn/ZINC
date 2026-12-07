@@ -251,10 +251,8 @@ pub const Store = struct {
         const st = try std.Io.Dir.cwd().statFile(s.io, try s.path(&pb, c.id, ".jsonl"), .{});
         var idx = try s.readIndex(a);
         const ent = try entryOf(a, c, st.size);
-        for (idx.items) |*e| if (std.mem.eql(u8, e.id, c.id)) {
-            e.* = ent;
-            break;
-        } else try idx.append(a, ent);
+        const at = for (idx.items, 0..) |e, i| (if (std.mem.eql(u8, e.id, c.id)) break i) else null;
+        if (at) |i| idx.items[i] = ent else try idx.append(a, ent);
         try s.writeIndex(a, idx.items);
     }
 };
@@ -384,6 +382,7 @@ test "store: create, messages, replace, drop, rename, search, torn line, delete"
 
     const id2 = try s.create(a, "other");
     try std.testing.expectEqual(@as(usize, 2), (try s.list(a, "")).len);
+    try std.testing.expectEqual(@as(usize, 2), (try s.readIndex(a)).items.len); // one entry each
     const hits = try s.list(a, "zebra");
     try std.testing.expectEqual(@as(usize, 1), hits.len);
     try std.testing.expectEqualStrings(id, hits[0].id);
