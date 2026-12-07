@@ -22,6 +22,8 @@ pub const Snapshot = struct {
     pos: usize = 0,
     spans_len: usize = 0, // images so far (they only grow)
     layers: []LayerSnap,
+    /// Payload bytes copied in either direction. KV pages are shared.
+    copy_bytes: usize,
 
     /// Buffers shaped like `st`'s; `save` fills them.
     pub fn init(gpa: std.mem.Allocator, st: *const State) !Snapshot {
@@ -29,6 +31,7 @@ pub const Snapshot = struct {
         errdefer arena.deinit();
         const a = arena.allocator();
         const layers = try a.alloc(LayerSnap, st.layers.len);
+        var copy_bytes: usize = 0;
         for (layers, st.layers) |*l, *ls| {
             l.* = .{};
             if (ls.gdn) |g| {
@@ -43,8 +46,11 @@ pub const Snapshot = struct {
                 l.ple_hist = try a.alloc(u32, p.hist.len);
                 l.ple_ring = try a.alloc(f32, p.ring.len);
             }
+            copy_bytes += std.mem.sliceAsBytes(l.gdn_s).len + std.mem.sliceAsBytes(l.gdn_hist).len +
+                std.mem.sliceAsBytes(l.tail).len + std.mem.sliceAsBytes(l.ple_hist).len +
+                std.mem.sliceAsBytes(l.ple_ring).len;
         }
-        return .{ .arena = arena, .gpa = gpa, .layers = layers };
+        return .{ .arena = arena, .gpa = gpa, .layers = layers, .copy_bytes = copy_bytes };
     }
 
     pub fn deinit(self: *Snapshot) void {
