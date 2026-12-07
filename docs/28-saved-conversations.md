@@ -8,8 +8,12 @@ GDN state, PLE history and ring, its tokens) to `~/.zinc/cache/conv/` when:
 - it has had no request for `--conv-idle MIN` minutes (default 5; checked by the scheduler
   when it has nothing to run),
 - its slot is evicted,
-- the server stops on SIGINT/SIGTERM. Requests end and every slot is saved; a second
-  signal kills at once.
+- the server stops on SIGINT/SIGTERM (`src/sys/shutdown.zig`). Streams end at their next
+  token and queued requests get 503; once the connections have drained (at most 1.5 s)
+  the scheduler and the memory governor stop, then each open conversation is saved.
+  Saves start and write only until 4 s after the signal: one cut short leaves no file
+  and the log says how many were not saved. The watchdog forces the exit at 5 s, and a
+  second signal at once (exit 130).
 
 `zn chat` saves its conversation at exit.
 
@@ -25,7 +29,8 @@ A file is refused if any of these fail:
 
 - magic and format version
 - variant: the model fingerprint, the experts file and the PLE codec
-- KV codec (the hash is also seeded with it) and K row size
+- KV codec (the hash is also seeded with it) and K row size. A restore looks for both
+  codecs (kv_room may have switched the conversation to NVFP4); the state takes the file's
 - layer count
 - every length, checked against the model before anything is read
 - exact size
@@ -36,7 +41,7 @@ States with images, or with f32 KV, are not saved. The directory is made uncompr
 pages.
 
 Code: `src/engine/conv_file.zig` (format), `src/engine/conv_store.zig` (names, lookup,
-budget), `Session.saveConv`/`convRestore`, `Slots.saveIdle`/`saveAll`, `Scheduler.shutdown`.
+budget), `Session.saveConv`/`convRestore`, `Slots.saveIdle`/`saveAll`, `shutdown.overdue`.
 
 ### Restore against re-prefill
 
@@ -78,15 +83,9 @@ non-streamed replies and the streamed timings chunk sent with `timings_per_token
   conversation, and the time that took
 - `total_ms`: from request in to reply done
 
-The UI should notify when a reply finishes while the tab is hidden:
-
-```js
-// once, from a user gesture (e.g. a settings toggle):
-await Notification.requestPermission();
-// when the stream ends:
-if (document.hidden && Notification.permission === "granted" && timings.total_ms > 10000)
-  new Notification("Reply ready", { body: `${timings.predicted_n} tokens in ${(timings.total_ms / 1000).toFixed(0)} s` });
-```
+The UI notifies when a reply that took over 10 s finishes while the tab is hidden: opt-in
+with "Notify when a reply is ready" in the model settings, which asks the browser for
+permission (`ui/apps/chat/src/lib/components/app/zinc/zinc-notify.ts`).
 
 `restored_n > 0` can be shown as "resumed from disk in `restore_ms` ms". `/health` also
 reports `conv_saves` and `conv_loads`.
