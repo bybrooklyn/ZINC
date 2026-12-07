@@ -614,3 +614,39 @@ test "scheduler: overlapping requests through the governor's gate (serve's wirin
     g.leave(); // unpaired: stays open
     try testing.expectEqual(@as(u32, 0), g.gate.load(.acquire));
 }
+
+test "scheduler: a stop ends decoding and prefilling streams at the next tick, refuses new ones" {
+    const shutdown = @import("../sys/shutdown.zig");
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    try s.start();
+    defer shutdown.reset();
+    var big: [3000]u32 = undefined; // thousands of ticks to prefill in 5-token chunks
+    for (&big, 0..) |*t, i| t.* = @intCast((i * 31 + 7) % 250);
+    var cs = [_]Client{
+        .{ .prompt = &.{ 1, 2, 3 }, .max = 4000 },
+        .{ .prompt = &big, .max = 10 },
+        .{ .prompt = big[1..], .max = 10 },
+    };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    var ts: [3]std.Thread = undefined;
+    for (&cs, 0..) |*c, i| ts[i] = try std.Thread.spawn(.{}, Client.run, .{ c, s, &rig.model });
+    while (@atomicLoad(usize, &cs[0].got.items.len, .acquire) < 3) std.Thread.yield() catch {};
+    shutdown.request();
+    for (ts) |t| t.join();
+    try testing.expect(cs[0].got.items.len < 4000);
+    for (&cs) |*c| try testing.expectEqual(@as(?anyerror, null), c.err);
+    try testing.expectEqual(@as(usize, 0), cs[1].got.items.len + cs[2].got.items.len);
+    for (slots.busy) |b| try testing.expect(!b);
+    // one that comes after the stop is refused
+    var late = [_]Client{.{ .prompt = &.{ 4, 5 } }};
+    defer late[0].got.deinit(gpa);
+    late[0].run(s, &rig.model);
+    try testing.expectEqual(@as(?anyerror, error.ShuttingDown), late[0].err);
+}
