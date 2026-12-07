@@ -2,6 +2,7 @@
 pub const manifest = @import("manifest.zig");
 pub const build = @import("build.zig");
 pub const verify = @import("verify.zig");
+pub const rowq = @import("../quant/rowq.zig"); // codecs of q8g128/q4g32 entries
 
 test {
     _ = @import("manifest.zig");

@@ -6,7 +6,7 @@ const ExitCode = @import("../config.zig").ExitCode;
 
 const usage =
     \\usage: q4z zir build --model DIR --experts FILE --out DIR [--mtp FILE] [--no-vision] [--ple-q8]
-    \\                     [--shard-mib N] [--repo ID] [--revision SHA]
+    \\                     [--ple-codec q8g128|q4g32] [--shard-mib N] [--repo ID] [--revision SHA]
     \\       q4z zir verify DIR
     \\  build packs the raw checkpoint and a Q4ZB experts file into content-addressed shards
     \\  and a manifest; verify re-hashes every shard. The engine cannot load a package yet.
@@ -35,7 +35,9 @@ fn build(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std
         if (i + 1 >= args.len) return bad(out);
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--model")) o.model_dir = v else if (std.mem.eql(u8, a, "--experts")) o.experts = v else if (std.mem.eql(u8, a, "--out")) o.out_dir = v else if (std.mem.eql(u8, a, "--mtp")) o.mtp = v else if (std.mem.eql(u8, a, "--repo")) o.upstream_repo = v else if (std.mem.eql(u8, a, "--revision")) o.revision = v else if (std.mem.eql(u8, a, "--shard-mib")) {
+        if (std.mem.eql(u8, a, "--model")) o.model_dir = v else if (std.mem.eql(u8, a, "--experts")) o.experts = v else if (std.mem.eql(u8, a, "--out")) o.out_dir = v else if (std.mem.eql(u8, a, "--mtp")) o.mtp = v else if (std.mem.eql(u8, a, "--repo")) o.upstream_repo = v else if (std.mem.eql(u8, a, "--revision")) o.revision = v else if (std.mem.eql(u8, a, "--ple-codec")) {
+            o.ple_rows = std.meta.stringToEnum(zir.rowq.Codec, v) orelse return bad(out);
+        } else if (std.mem.eql(u8, a, "--shard-mib")) {
             const n = std.fmt.parseInt(u64, v, 10) catch return bad(out);
             if (n == 0 or n > 1 << 20) return bad(out);
             o.shard_max = n << 20;

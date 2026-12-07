@@ -8,6 +8,7 @@ const Config = @import("../qwen4/config.zig").Config;
 const ckpt_zig = @import("../qwen4/checkpoint.zig");
 const mat = @import("../qwen4/mat.zig");
 const gpu = @import("../qwen4/gpu.zig");
+const rowq = @import("../quant/rowq.zig");
 
 pub const Options = struct {
     model_dir: []const u8,
@@ -16,6 +17,8 @@ pub const Options = struct {
     mtp: ?[]const u8 = null,
     vision: bool = true,
     ple_q8: bool = false,
+    /// PLE n-gram tables in a compact row codec (q8g128 or q4g32); wins over ple_q8.
+    ple_rows: ?rowq.Codec = null,
     /// Shards close once this full; a multiple of 4096 (experts are cut into pieces this size).
     shard_max: u64 = 1 << 30,
     upstream_repo: []const u8 = "Qwen/Qwen4-35B-A3B",
@@ -60,10 +63,19 @@ pub fn classify(name: []const u8, t: ckpt_zig.Tensor, o: *const Options) error{U
     if (std.mem.startsWith(u8, name, "mtp.")) return .{ .comp = "mtp" };
     if (!std.mem.startsWith(u8, name, lm)) return unknown(name);
     if (std.mem.endsWith(u8, name, ".mlp.experts.gate_up_proj") or std.mem.endsWith(u8, name, ".mlp.experts.down_proj")) return null; // in the Q4ZB file
-    if (std.mem.indexOf(u8, name, ".ple_embedding.ngram_embedding.") != null) return .{ .comp = "ple", .codec = if (o.ple_q8) q8 else .raw };
+    if (std.mem.indexOf(u8, name, ".ple_embedding.ngram_embedding.") != null) return .{ .comp = "ple", .codec = pleCodec(t, o) };
     if (endsAny(name, &exact_suffixes)) return .{ .comp = "trunk", .exact = true };
     if (endsAny(name, &q8_suffixes)) return .{ .comp = "trunk", .codec = q8 };
     return .{ .comp = "trunk" };
+}
+
+fn pleCodec(t: ckpt_zig.Tensor, o: *const Options) mf.Codec {
+    const ok = (t.dtype == .bf16 or t.dtype == .f16 or t.dtype == .f32) and t.shape.len == 2;
+    if (o.ple_rows) |c| return if (!ok) .raw else switch (c) {
+        .q8g128 => .q8g128,
+        .q4g32 => .q4g32,
+    };
+    return if (o.ple_q8 and q8able(t)) .q8r64 else .raw;
 }
 
 fn unknown(name: []const u8) error{UnknownTensor} {
@@ -193,11 +205,7 @@ const Builder = struct {
             .raw => try b.put(t.data),
             .q8r64 => {
                 const cols = t.shape[t.shape.len - 1];
-                const enc: mat.Mat.Enc = switch (t.dtype) {
-                    .bf16 => .bf16,
-                    .f16 => .f16,
-                    else => .f32,
-                };
+                const enc = encOf(t.dtype);
                 const stride = cols * t.dtype.size();
                 try b.row_f32.resize(b.a, cols);
                 try b.row_q8.resize(b.a, gpu.Gpu.q8RowBytes(cols));
@@ -205,6 +213,18 @@ const Builder = struct {
                     mat.decode(enc, t.data[r * stride ..][0..stride], b.row_f32.items);
                     @memset(b.row_q8.items, 0);
                     gpu.quantRowQ8(b.row_f32.items, b.row_q8.items);
+                    try b.put(b.row_q8.items);
+                }
+            },
+            .q8g128, .q4g32 => {
+                const rc = c.codec.row().?;
+                const cols = t.shape[1];
+                const stride = cols * t.dtype.size();
+                try b.row_f32.resize(b.a, cols);
+                try b.row_q8.resize(b.a, rc.rowBytes(cols));
+                for (0..t.data.len / stride) |r| {
+                    mat.decode(encOf(t.dtype), t.data[r * stride ..][0..stride], b.row_f32.items);
+                    rowq.encodeRow(rc, b.row_f32.items, b.row_q8.items);
                     try b.put(b.row_q8.items);
                 }
             },
@@ -221,6 +241,14 @@ const Builder = struct {
         });
     }
 };
+
+fn encOf(d: mf.Dtype) mat.Mat.Enc {
+    return switch (d) {
+        .bf16 => .bf16,
+        .f16 => .f16,
+        else => .f32,
+    };
+}
 
 /// Drop the mapped pages behind us so a 50 GB checkpoint does not crowd out everything else.
 fn dontNeed(d: []const u8) void {
@@ -416,14 +444,10 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
     // requires: what this package uses
     var caps: std.ArrayList([]const u8) = .empty;
     try caps.appendSlice(a, &.{ "arch.qwen4_moe", "experts.q4zb1" });
-    var used_raw = false;
-    var used_q8 = false;
-    for (b.comps.items) |c| for (c.entries) |e| if (e.codec) |k| switch (k) {
-        .raw => used_raw = true,
-        .q8r64 => used_q8 = true,
-    };
-    if (used_raw) try caps.append(a, "codec.raw");
-    if (used_q8) try caps.append(a, "codec.q8r64");
+    var used = std.EnumSet(mf.Codec).empty;
+    for (b.comps.items) |c| for (c.entries) |e| if (e.codec) |k| used.insert(k);
+    var it = used.iterator();
+    while (it.next()) |k| try caps.append(a, k.cap());
 
     const m: mf.Manifest = .{
         .format = mf.format,
@@ -434,7 +458,10 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
             .upstream_revision = revision,
             .license = "Apache-2.0",
             .notice = notice,
-            .modified = if (o.ple_q8) "trunk and lm_head int8 rows, PLE int8 rows, routed experts Q4ZB bitplanes" else "trunk and lm_head int8 rows, routed experts Q4ZB bitplanes",
+            .modified = if (o.ple_rows) |r| switch (r) {
+                .q8g128 => "trunk and lm_head int8 rows, PLE int8 rows (q8g128), routed experts Q4ZB bitplanes",
+                .q4g32 => "trunk and lm_head int8 rows, PLE 4-bit rows (q4g32), routed experts Q4ZB bitplanes",
+            } else if (o.ple_q8) "trunk and lm_head int8 rows, PLE int8 rows, routed experts Q4ZB bitplanes" else "trunk and lm_head int8 rows, routed experts Q4ZB bitplanes",
             .converter = "q4z zir build",
         },
         .requires = caps.items,

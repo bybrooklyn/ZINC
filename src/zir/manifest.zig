@@ -4,6 +4,7 @@ const std = @import("std");
 const diag = @import("../qwen4/diag.zig");
 const bpx = @import("../qwen4/bpx.zig");
 const Gpu = @import("../qwen4/gpu.zig").Gpu;
+const rowq = @import("../quant/rowq.zig");
 pub const Dtype = @import("../pack/safetensors.zig").Dtype;
 
 pub const format = "zir";
@@ -19,10 +20,30 @@ pub const max_name = 512;
 pub const max_dims = 8;
 
 /// Capabilities a reader must have; any it does not know rejects the package.
-pub const known_caps = [_][]const u8{ "arch.qwen4_moe", "codec.raw", "codec.q8r64", "experts.q4zb1" };
+pub const known_caps = [_][]const u8{ "arch.qwen4_moe", "codec.raw", "codec.q8r64", "codec.q8g128", "codec.q4g32", "experts.q4zb1" };
 
 pub const Kind = enum { file, tensor, q4zb };
-pub const Codec = enum { raw, q8r64 };
+pub const Codec = enum {
+    raw,
+    q8r64,
+    q8g128, // rowq: PLE rows
+    q4g32,
+
+    pub fn cap(c: Codec) []const u8 {
+        return switch (c) {
+            inline else => |k| "codec." ++ @tagName(k),
+        };
+    }
+
+    /// The rowq codec behind this one, if any.
+    pub fn row(c: Codec) ?rowq.Codec {
+        return switch (c) {
+            .q8g128 => .q8g128,
+            .q4g32 => .q4g32,
+            else => null,
+        };
+    }
+};
 
 pub const Part = struct { shard: u32, offset: u64, bytes: u64 };
 pub const Shard = struct { sha256: []const u8, bytes: u64 };
@@ -145,6 +166,12 @@ pub fn tensorBytes(dtype: Dtype, shape: []const u64, codec: Codec) ?u64 {
             if (cols % 64 != 0 or cols > 1 << 32) return null;
             return std.math.mul(u64, n / cols, Gpu.q8RowBytes(@intCast(cols))) catch null;
         },
+        .q8g128, .q4g32 => {
+            if (dtype != .bf16 and dtype != .f16 and dtype != .f32) return null;
+            const cols = shape[shape.len - 1];
+            if (shape.len < 2 or cols > 1 << 32) return null;
+            return std.math.mul(u64, n / cols, codec.row().?.rowBytes(@intCast(cols))) catch null;
+        },
     }
 }
 
@@ -249,7 +276,7 @@ fn checkEntry(m: *const Manifest, e: *const Entry) Error!void {
             if (e.exact and codec != .raw) return fail(Error.BadEntry, "'{s}': exact but quantized", .{e.name});
             const want = tensorBytes(dt, shape, codec) orelse return fail(Error.BadEntry, "'{s}': shape cannot use codec {s}", .{ e.name, @tagName(codec) });
             if (want != total) return fail(Error.BadEntry, "'{s}': {d} bytes, shape says {d}", .{ e.name, total, want });
-            if (!needs(m, if (codec == .raw) "codec.raw" else "codec.q8r64")) return fail(Error.BadEntry, "'{s}': codec not in requires", .{e.name});
+            if (!needs(m, codec.cap())) return fail(Error.BadEntry, "'{s}': codec not in requires", .{e.name});
         },
         .q4zb => {
             if (e.dtype != null or e.shape != null or e.codec != null) return fail(Error.BadEntry, "'{s}': experts with tensor fields", .{e.name});

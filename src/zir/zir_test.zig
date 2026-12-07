@@ -6,6 +6,7 @@ const zb = @import("build.zig");
 const zv = @import("verify.zig");
 const bpx = @import("../qwen4/bpx.zig");
 const gpu = @import("../qwen4/gpu.zig");
+const rowq = @import("../quant/rowq.zig");
 const model_zig = @import("../qwen4/model.zig");
 const tiny = @import("../qwen4/testdata.zig");
 const Checkpoint = @import("../qwen4/checkpoint.zig").Checkpoint;
@@ -361,4 +362,37 @@ test "zir: every tiny-model tensor has a component; fingerprint matches xfile's"
     try testing.expectEqual(mf.Codec.q8r64, (try zb.classify(ng, wide, &pq)).?.codec);
     try testing.expectEqual(mf.Codec.raw, (try zb.classify(ng, wide, &o)).?.codec);
     try testing.expect(try zb.classify("model.visual.x", wide, &pq) == null);
+    // a row codec takes any width and wins over --ple-q8
+    const pr: zb.Options = .{ .model_dir = "", .experts = "", .out_dir = "", .ple_q8 = true, .ple_rows = .q8g128 };
+    try testing.expectEqual(mf.Codec.q8g128, (try zb.classify(ng, ck.get(ng).?, &pr)).?.codec);
+}
+
+test "zir: --ple-codec q4g32 stores rowq rows a Table reads back" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    f.opts.ple_rows = .q4g32;
+    _ = try zb.build(io, testing.allocator, &f.opts, null);
+    _ = try zv.verify(io, testing.allocator, f.opts.out_dir, null);
+    var pkg = try zv.open(io, testing.allocator, f.opts.out_dir);
+    defer pkg.deinit();
+    const m = pkg.manifest();
+    var has = false;
+    for (m.requires) |r| has = has or std.mem.eql(u8, r, "codec.q4g32");
+    try testing.expect(has);
+    var ck = try Checkpoint.openDir(io, testing.allocator, f.opts.model_dir);
+    defer ck.deinit();
+    for (mf.component(m, "ple").?.entries) |e| {
+        try testing.expectEqual(mf.Codec.q4g32, e.codec.?);
+        const t = ck.get(e.name).?;
+        const rows = t.shape[0];
+        const want = try f.arena.allocator().alloc(u8, rows * rowq.Codec.q4g32.rowBytes(128));
+        var scratch: [128]f32 = undefined;
+        rowq.encodeBf16Rows(.q4g32, 128, t.data, &scratch, want);
+        const got = try readAt(&f, m, e.parts[0]);
+        try testing.expectEqualSlices(u8, want, got);
+        const tab = try rowq.Table.init(.q4g32, rows, 128, got);
+        var row: [128]f32 = undefined;
+        tab.row(rows - 1, &row);
+    }
 }
