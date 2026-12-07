@@ -9,9 +9,11 @@ const sigmoid = math.sigmoid;
 const silu = math.silu;
 const dot = math.dot;
 const groupRms = math.groupRms;
+const rowq = @import("../quant/rowq.zig");
 
 pub const Ple = struct {
     shards: []const Mat, // each [rows_per_shard, row_dim]; global row r lives in shard r / rows_per_shard
+    tables: []const rowq.Table = &.{}, // the same shards row-encoded (q8/q4); used instead when set (shards may then be empty)
     rows_per_shard: usize,
     row_dim: usize,
     n_heads: usize,
@@ -67,13 +69,47 @@ fn gatherWith(c: *const Config, st: *const State, p: *const Ple, hist: []const u
         mixed ^= @as(u64, tok) * p.mult[ngram - 1];
         for (0..c.heads_per_ngram) |_| {
             const r = mixed % p.sizes[col] + p.offs[col];
-            p.shards[r / p.rows_per_shard].row(r % p.rows_per_shard, emb[col * p.row_dim ..][0..p.row_dim]);
+            readRow(p, r, emb[col * p.row_dim ..][0..p.row_dim]);
             if (st.trace) |tr| {
                 if (tr.ple_ids) |ids| ids[col] = r;
             }
             col += 1;
         }
     }
+}
+
+/// Global row r of the n-gram table, decoded.
+fn readRow(p: *const Ple, r: usize, out: []f32) void {
+    const s = r / p.rows_per_shard;
+    if (p.tables.len != 0) p.tables[s].row(r % p.rows_per_shard, out) else p.shards[s].row(r % p.rows_per_shard, out);
+}
+
+/// The shards row-encoded with `codec`, for `Ple.tables`. Free with freeTables.
+pub fn encodeTables(gpa: std.mem.Allocator, p: *const Ple, codec: rowq.Codec) ![]rowq.Table {
+    const ts = try gpa.alloc(rowq.Table, p.shards.len);
+    var done: usize = 0;
+    errdefer {
+        for (ts[0..done]) |t| gpa.free(t.data);
+        gpa.free(ts);
+    }
+    const x = try gpa.alloc(f32, p.row_dim);
+    defer gpa.free(x);
+    const rb = codec.rowBytes(p.row_dim);
+    for (p.shards, ts) |sh, *t| {
+        const data = try gpa.alloc(u8, sh.rows * rb);
+        for (0..sh.rows) |r| {
+            sh.row(r, x);
+            rowq.encodeRow(codec, x, data[r * rb ..][0..rb]);
+        }
+        t.* = try rowq.Table.init(codec, sh.rows, p.row_dim, data);
+        done += 1;
+    }
+    return ts;
+}
+
+pub fn freeTables(gpa: std.mem.Allocator, ts: []const rowq.Table) void {
+    for (ts) |t| gpa.free(t.data);
+    gpa.free(ts);
 }
 
 /// Start reading `token`'s rows (it has not joined the history yet). Called before the
@@ -90,7 +126,9 @@ pub fn prefetch(c: *const Config, p: *const Ple, ps: *const PleState, token: u32
         mixed ^= @as(u64, tok) * p.mult[ngram - 1];
         for (0..c.heads_per_ngram) |_| {
             const r = mixed % p.sizes[col] + p.offs[col];
-            p.shards[r / p.rows_per_shard].rowsView(r % p.rows_per_shard, 1).willNeed();
+            if (p.tables.len != 0) {
+                p.tables[r / p.rows_per_shard].willNeed(r % p.rows_per_shard);
+            } else p.shards[r / p.rows_per_shard].rowsView(r % p.rows_per_shard, 1).willNeed();
             col += 1;
         }
     }
@@ -153,4 +191,8 @@ pub fn core(c: *const Config, p: *const Ple, ps: *PleState, streams: []f32, key:
     }
     @memcpy(ps.ring[ps.next * H4 ..][0..H4], scratch);
     ps.next = (ps.next + 1) % frames;
+}
+
+test {
+    _ = @import("ple_test.zig");
 }
