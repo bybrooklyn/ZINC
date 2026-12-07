@@ -90,9 +90,12 @@ pub const Layer = struct {
 /// Use a bitplane experts file for every layer (sets moe.bp). The bytes must outlive the model.
 pub fn attach(model: *Model, bytes: []const u8) !void {
     const l = Layout.forModel(model);
+    if (!l.ok()) return bad("the model's shape is not whole 128-weight groups");
     if (bytes.len < @sizeOf(Header)) return bad("too short");
+    if (@intFromPtr(bytes.ptr) % @alignOf(u16) != 0) return bad("not aligned in memory");
     const h = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
     if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != 1) return bad("not a bitplane experts file");
+    if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null) return bad("unknown header fields");
     if (h.layers != l.layers or h.experts != l.experts or h.hidden != l.hidden or h.inter != l.inter) return bad("made for another model shape");
     if (h.fingerprint != xfile.fingerprint(model)) return bad("made from other weights");
     if (bytes.len != l.fileBytes()) return bad("wrong size (damaged or truncated)");
@@ -631,4 +634,24 @@ test "the async sink writes the same bytes as writing directly" {
     try s.commit();
     try s.finish();
     try std.testing.expectEqualSlices(u8, want, got);
+}
+
+test "attach refuses a file whose layout the model cannot use" {
+    const gpa = std.testing.allocator;
+    const model_zig = @import("model.zig");
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(model_zig.testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, model_zig.testdata.config);
+    defer model.deinit();
+    // the tiny model's hidden (48) is not whole 128-weight groups: the layout is empty
+    const l = Layout.forModel(&model);
+    try std.testing.expect(!l.ok());
+    const buf = try gpa.alignedAlloc(u8, .@"64", l.fileBytes());
+    defer gpa.free(buf);
+    @memset(buf, 0);
+    const h: Header = .{ .fingerprint = xfile.fingerprint(&model), .layers = @intCast(l.layers), .experts = @intCast(l.experts), .hidden = @intCast(l.hidden), .inter = @intCast(l.inter) };
+    @memcpy(buf[0..@sizeOf(Header)], std.mem.asBytes(&h));
+    try std.testing.expectError(error.BadExpertsFile, attach(&model, buf));
+    for (model.layers) |layer| try std.testing.expect(layer.moe.bp == null);
 }
