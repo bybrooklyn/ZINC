@@ -34,7 +34,7 @@ fn bf16Down() bool {
     if (bf16_down == null) bf16_down = std.c.getenv("Q4Z_BF16_DOWN") != null;
     return bf16_down.?;
 }
-var bf16_down: ?bool = null;
+pub var bf16_down: ?bool = null;
 
 /// Top-k experts for one token's router logits, and their mixing weights.
 fn route(c: *const Config, logits: []const f32, sel: []u32, wts: []f32) void {

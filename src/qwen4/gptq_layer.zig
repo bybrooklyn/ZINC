@@ -223,6 +223,16 @@ pub fn packBpx(bits: u8, rows: usize, cols: usize, codes: []const u8, scales: []
     };
 }
 
+/// Expert e's gate_up (or down) codes and scales into layer li's bytes (buf starts at the layer).
+pub fn putBpx(l: bpx.Layout, li: usize, e: usize, down: bool, codes: []const u8, scales: []const f16, buf: []u8) void {
+    const at = l.layerOffset(li);
+    if (!down) {
+        packBpx(3, 2 * l.inter, l.hidden, codes, scales, buf[l.guPlanesAt(li, e) - at ..][0..l.guPlanes()], @alignCast(std.mem.bytesAsSlice(u16, buf[l.guScalesAt(li, e) - at ..][0 .. 2 * l.guScales()])));
+    } else {
+        packBpx(4, l.hidden, l.inter, codes, scales, buf[l.dnDataAt(li, e) - at ..][0..l.dnData()], @alignCast(std.mem.bytesAsSlice(u16, buf[l.dnScalesAt(li, e) - at ..][0 .. 2 * l.dnScales()])));
+    }
+}
+
 /// Codes [rows][padded cols] and scales into qmat rows (xfile).
 pub fn packRows(fmt: Format, rows: usize, cols: usize, codes: []const u8, scales: []const f16, out: []u8) void {
     const pc = fmt.paddedCols(cols);
@@ -318,14 +328,7 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
                 if (k == 0) j.res[e].gate_up = st else j.res[e].down = st;
                 if (k == 0 and n < j.o.min_tokens) j.res[e].rtn = 1;
                 switch (j.target) {
-                    .bpx => |l| {
-                        const at = l.layerOffset(j.li);
-                        if (k == 0) {
-                            packBpx(3, rows, d, codes, scales, j.buf[l.guPlanesAt(j.li, e) - at ..][0..l.guPlanes()], @alignCast(std.mem.bytesAsSlice(u16, j.buf[l.guScalesAt(j.li, e) - at ..][0 .. 2 * l.guScales()])));
-                        } else {
-                            packBpx(4, rows, d, codes, scales, j.buf[l.dnDataAt(j.li, e) - at ..][0..l.dnData()], @alignCast(std.mem.bytesAsSlice(u16, j.buf[l.dnScalesAt(j.li, e) - at ..][0 .. 2 * l.dnScales()])));
-                        }
-                    },
+                    .bpx => |l| putBpx(l, j.li, e, k == 1, codes, scales, j.buf),
                     .xfile => |l| {
                         const rb = fmt.rowBytes(d);
                         const off = if (k == 0) e * rows * rb else l.gateUpBytes() + e * rows * rb;

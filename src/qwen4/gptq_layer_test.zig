@@ -169,6 +169,103 @@ test "tiny model: GPTQ experts load and beat imatrix RTN on KL" {
     try testing.expect(kl_gptq > 0 and kl_gptq < kl_rtn);
 }
 
+test "putBpx places each expert where attach reads it" {
+    const a = testing.allocator;
+    const l: bpx.Layout = .{ .layers = 2, .experts = 2, .hidden = 256, .inter = 128 };
+    const file = try a.alignedAlloc(u8, .@"64", l.fileBytes());
+    defer a.free(file);
+    @memset(file, 0);
+    const li = 1;
+    var prng = std.Random.DefaultPrng.init(41);
+    const rnd = prng.random();
+    const gu_codes = try a.alloc(u8, l.experts * 2 * l.inter * l.hidden);
+    defer a.free(gu_codes);
+    const dn_codes = try a.alloc(u8, l.experts * l.hidden * l.inter);
+    defer a.free(dn_codes);
+    const gu_sc = try a.alloc(f16, gu_codes.len / 128);
+    defer a.free(gu_sc);
+    const dn_sc = try a.alloc(f16, dn_codes.len / 128);
+    defer a.free(dn_sc);
+    for (gu_codes) |*c| c.* = rnd.int(u3);
+    for (dn_codes) |*c| c.* = rnd.int(u4);
+    for (gu_sc) |*s| s.* = @floatCast(rnd.float(f32));
+    for (dn_sc) |*s| s.* = @floatCast(rnd.float(f32));
+    const layer = file[l.layerOffset(li)..][0..l.layerBytes()];
+    const ngu = gu_codes.len / l.experts;
+    const ndn = dn_codes.len / l.experts;
+    for (0..l.experts) |e| {
+        gl.putBpx(l, li, e, false, gu_codes[e * ngu ..][0..ngu], gu_sc[e * ngu / 128 ..][0 .. ngu / 128], layer);
+        gl.putBpx(l, li, e, true, dn_codes[e * ndn ..][0..ndn], dn_sc[e * ndn / 128 ..][0 .. ndn / 128], layer);
+    }
+    var got: [256]u8 = undefined;
+    for (0..l.experts) |e| {
+        const gm: bp3.Bp3Matrix = .{ .rows = 2 * l.inter, .cols = l.hidden, .n_groups = l.hidden / 128, .n_row_tiles = 2 * l.inter / 8, .planes = file.ptr + l.guPlanesAt(li, e), .scales_f16 = @ptrCast(@alignCast(file.ptr + l.guScalesAt(li, e))), .zeros_f16 = null };
+        for (0..gm.rows) |r| {
+            bpx.bp3Row(&gm, r, got[0..l.hidden]);
+            try testing.expectEqualSlices(u8, gu_codes[e * ngu + r * l.hidden ..][0..l.hidden], got[0..l.hidden]);
+            for (0..gm.n_groups) |g| {
+                const want: f16 = @floatCast(2.0 * @as(f32, gu_sc[e * ngu / 128 + r * gm.n_groups + g]));
+                try testing.expectEqual(@as(u16, @bitCast(want)), bpx.scaleAt(gm.scales_f16, r, g, gm.n_groups));
+            }
+        }
+        const dm: q4.Q4Matrix = .{ .rows = l.hidden, .cols = l.inter, .n_groups = l.inter / 128, .n_row_tiles = l.hidden / 8, .nibbles = file.ptr + l.dnDataAt(li, e), .scales_f16 = @ptrCast(@alignCast(file.ptr + l.dnScalesAt(li, e))), .zeros_f16 = null };
+        for (0..dm.rows) |r| {
+            bpx.q4Row(&dm, r, got[0..l.inter]);
+            try testing.expectEqualSlices(u8, dn_codes[e * ndn + r * l.inter ..][0..l.inter], got[0..l.inter]);
+            const want: f16 = @floatCast(2.0 * @as(f32, dn_sc[e * ndn / 128 + r]));
+            try testing.expectEqual(@as(u16, @bitCast(want)), bpx.scaleAt(dm.scales_f16, r, 0, 1));
+        }
+    }
+    // layer 0 untouched
+    try testing.expect(std.mem.allEqual(u8, file[0..l.layerOffset(li)], 0));
+}
+
+test "quantW below min_tokens falls back to diag-weighted rounding" {
+    const a = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(42);
+    const rows = 8;
+    const d = 128;
+    var w: [rows * d]f32 = undefined;
+    for (&w) |*v| v.* = prng.random().floatNorm(f32);
+    var x: [3 * d]f32 = undefined;
+    for (&x) |*v| v.* = prng.random().floatNorm(f32);
+    const f: @import("qmat.zig").Format = .{ .bits = 3, .levels = 8, .group = 128 };
+    var e1: [rows * d]f32 = undefined;
+    var c1: [rows * d]u8 = undefined;
+    var s1: [rows]f16 = undefined;
+    var e2 = e1;
+    var c2 = c1;
+    var s2 = s1;
+    _ = try gl.quantW(a, .gptq, f, rows, d, &w, &x, 3, null, .{ .min_tokens = 4 }, &e1, &c1, &s1);
+    _ = try gl.quantW(a, .rtn, f, rows, d, &w, &x, 3, null, .{}, &e2, &c2, &s2);
+    try testing.expectEqualSlices(u8, &c2, &c1);
+    _ = try gl.quantW(a, .gptq, f, rows, d, &w, &x, 3, null, .{ .min_tokens = 3 }, &e1, &c1, &s1);
+    try testing.expect(!std.mem.eql(u8, &c2, &c1));
+}
+
+test "Q4Z_BF16_DOWN keeps down BF16 under a qmat experts file" {
+    const gpa = testing.allocator;
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(mz.testdata.model);
+    var model = try mz.Model.init(gpa, &ckpt, mz.testdata.config);
+    defer model.deinit();
+    const fmt: @import("qmat.zig").Format = .{ .bits = 2, .levels = 3 };
+    const l = xfile.Layout.forModel(&model, fmt, fmt);
+    const bytes = try gpa.alloc(u8, l.fileBytes());
+    defer gpa.free(bytes);
+    var s: xwrite.MemSink = .{ .bytes = bytes };
+    _ = try xwrite.fill(gpa, null, &model, l, .{}, null, false, &s, null);
+    _ = try xfile.attach(&model, bytes);
+    const moe = @import("moe.zig");
+    defer moe.bf16_down = null;
+    moe.bf16_down = false;
+    const both = try meanKl(gpa, &model);
+    moe.bf16_down = true;
+    const gu_only = try meanKl(gpa, &model);
+    try testing.expect(gu_only > 0 and gu_only < both);
+}
+
 test "probe runs on the tiny model and reports every matrix" {
     const gpa = testing.allocator;
     var ckpt = mz.Checkpoint.init(gpa);
