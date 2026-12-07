@@ -26,6 +26,12 @@ pub const Tensor = struct {
     }
 };
 
+/// A shard named by the index: a bare *.safetensors file name, no directories.
+fn shardName(s: []const u8) bool {
+    return std.mem.endsWith(u8, s, ".safetensors") and s.len > ".safetensors".len and
+        s[0] != '.' and std.mem.indexOfAny(u8, s, "/\\\x00") == null;
+}
+
 pub const Checkpoint = struct {
     arena: std.heap.ArenaAllocator,
     map: std.StringHashMapUnmanaged(Tensor) = .empty,
@@ -56,7 +62,12 @@ pub const Checkpoint = struct {
                 .shape = e.shape,
                 .data = payload[@intCast(e.data_start)..@intCast(e.data_end)],
             };
-            try self.map.put(alloc, e.name, t);
+            const gop = try self.map.getOrPut(alloc, e.name);
+            if (gop.found_existing) {
+                diag.set("checkpoint has tensor '{s}' twice", .{e.name});
+                return Error.InvalidCheckpoint;
+            }
+            gop.value_ptr.* = t;
         }
         _ = &idx; // entries stay alive in the arena
     }
@@ -95,6 +106,10 @@ pub const Checkpoint = struct {
             while (it.next()) |kv| {
                 if (kv.value_ptr.* != .string) return Error.InvalidCheckpoint;
                 const shard = kv.value_ptr.string;
+                if (!shardName(shard)) {
+                    diag.set("checkpoint index names shard '{s}': not a .safetensors file in the model directory", .{shard});
+                    return Error.InvalidCheckpoint;
+                }
                 if (seen.contains(shard)) continue;
                 try seen.put(alloc, try alloc.dupe(u8, shard), {});
                 const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, shard });
@@ -192,4 +207,48 @@ test "checkpoint: overflowing or empty shapes are errors, not panics" {
     try c2.addSafetensors(odd);
     try std.testing.expectError(Error.ShapeMismatch, c2.mat("s", &.{}));
     try std.testing.expectError(Error.ShapeMismatch, c2.mat("z", &.{ 4, 0 }));
+}
+
+test "checkpoint index: shard names stay in the directory, tensors appear once" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const shard = try testFile(a,
+        \\{"w":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}
+    , 4);
+    defer a.free(shard);
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.safetensors", .data = shard });
+    try tmp.dir.writeFile(io, .{ .sub_path = "y.safetensors", .data = shard });
+    try tmp.dir.createDirPath(io, "m");
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/m", .{tmp.sub_path});
+    defer a.free(dir);
+
+    const cases = [_][]const u8{
+        \\{"weight_map":{"w":"../x.safetensors"}}
+        ,
+        \\{"weight_map":{"w":"/etc/passwd"}}
+        ,
+        \\{"weight_map":{"w":"config.json"}}
+        ,
+        \\{"weight_map":{"w":"..\\x.safetensors"}}
+        ,
+        \\{"weight_map":{"w":"x.safetensors","v":"y.safetensors"}}
+        ,
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/x.safetensors", .data = shard });
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/y.safetensors", .data = shard });
+    for (cases) |idx| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "m/model.safetensors.index.json", .data = idx });
+        if (Checkpoint.openDir(io, a, dir)) |c| {
+            var cc = c;
+            cc.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/model.safetensors.index.json", .data =
+        \\{"weight_map":{"w":"x.safetensors"}}
+    });
+    var ok = try Checkpoint.openDir(io, a, dir);
+    ok.deinit();
 }
