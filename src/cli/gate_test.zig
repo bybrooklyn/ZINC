@@ -1,0 +1,175 @@
+//! The gate on the tiny model: references saved over the golden tokens, judged against the
+//! same model (passes) and one with a noisy lm_head (fails).
+const std = @import("std");
+const testing = std.testing;
+const qwen4 = @import("../qwen4/model.zig");
+const tiny = @import("../qwen4/testdata.zig");
+const kld = @import("kld.zig");
+const gate = @import("gate.zig");
+const check = gate.check;
+
+const Tiny = struct {
+    bytes: []align(64) u8,
+    ckpt: qwen4.Checkpoint,
+    model: qwen4.Model,
+
+    /// The tiny model; `noise` > 0 adds that many RMS of noise to lm_head.
+    fn init(gpa: std.mem.Allocator, t: *Tiny, noise: f32) !void {
+        t.bytes = try gpa.alignedAlloc(u8, .@"64", tiny.model.len);
+        @memcpy(t.bytes, tiny.model);
+        if (noise > 0) perturb(t.bytes, noise);
+        t.ckpt = qwen4.Checkpoint.init(gpa);
+        try t.ckpt.addSafetensors(t.bytes);
+        t.model = try qwen4.Model.init(gpa, &t.ckpt, tiny.config);
+    }
+
+    fn deinit(t: *Tiny, gpa: std.mem.Allocator) void {
+        t.model.deinit();
+        t.ckpt.deinit();
+        gpa.free(t.bytes);
+    }
+};
+
+/// Gaussian noise on lm_head's BF16 values, `k` times their RMS (not an expert: same fingerprint).
+fn perturb(bytes: []u8, k: f32) void {
+    const hlen: usize = @intCast(std.mem.readInt(u64, bytes[0..8], .little));
+    const hdr = bytes[8..][0..hlen];
+    const at = std.mem.indexOf(u8, hdr, "\"lm_head.weight\"").?;
+    const offs = std.mem.indexOfPos(u8, hdr, at, "\"data_offsets\":").? + 15;
+    var it = std.mem.tokenizeAny(u8, hdr[offs..], "[], ");
+    const a = std.fmt.parseInt(usize, it.next().?, 10) catch unreachable;
+    const b = std.fmt.parseInt(usize, it.next().?, 10) catch unreachable;
+    const w = std.mem.bytesAsSlice(u16, bytes[8 + hlen + a .. 8 + hlen + b]);
+    var ss: f64 = 0;
+    for (w) |v| {
+        const f: f32 = @bitCast(@as(u32, v) << 16);
+        ss += f * f;
+    }
+    const rms: f32 = @floatCast(@sqrt(ss / @as(f64, @floatFromInt(w.len))));
+    var prng = std.Random.DefaultPrng.init(7);
+    for (w) |*v| {
+        const f: f32 = @as(f32, @bitCast(@as(u32, v.*) << 16)) + k * rms * prng.random().floatNorm(f32);
+        v.* = @intCast(@as(u32, @bitCast(f)) >> 16);
+    }
+}
+
+fn goldenTokens(gpa: std.mem.Allocator) ![]u32 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, tiny.golden, .{});
+    defer parsed.deinit();
+    const items = parsed.value.object.get("tokens").?.array.items;
+    const t = try gpa.alloc(u32, items.len);
+    for (t, items) |*d, v| d.* = @intCast(v.integer);
+    return t;
+}
+
+/// Two references from the BF16 model: "code" (the golden tokens) and "prose" (them reversed).
+fn saveRefs(gpa: std.mem.Allocator, m: *const qwen4.Model, fp: u64, out: *[2][]u8) !void {
+    const toks = try goldenTokens(gpa);
+    defer gpa.free(toks);
+    var st = try qwen4.State.init(gpa, m);
+    defer st.deinit();
+    for (out, 0..) |*o, i| {
+        if (i == 1) std.mem.reverse(u32, toks);
+        st.reset(m);
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        errdefer w.deinit();
+        const ppl = try kld.save(m, &st, toks, fp, &w.writer, null);
+        try testing.expect(std.math.isFinite(ppl) and ppl > 1);
+        o.* = try w.toOwnedSlice();
+    }
+}
+
+/// Measure `m` against the refs and judge with `th`.
+fn judge(a: std.mem.Allocator, m: *const qwen4.Model, fp: u64, refs: []const []const u8, th: *const check.Thresholds) !check.Report {
+    const gpa = testing.allocator;
+    var st = try qwen4.State.init(gpa, m);
+    defer st.deinit();
+    const rs = try gate.measure(gpa, m, &st, fp, refs, null);
+    defer gate.freeResults(gpa, rs);
+    return check.build(a, gpa, &.{ "code", "prose" }, &.{ "r/code.logits", "r/prose.logits" }, rs, th);
+}
+
+test "gate: the same model passes, a noisy lm_head fails, the JSON report has the fields" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var base: Tiny = undefined;
+    try Tiny.init(gpa, &base, 0);
+    defer base.deinit(gpa);
+    const fp = qwen4.xfile.fingerprint(&base.model);
+    var refs: [2][]u8 = undefined;
+    try saveRefs(gpa, &base.model, fp, &refs);
+    defer for (refs) |r| gpa.free(r);
+    const rr: []const []const u8 = &.{ refs[0], refs[1] };
+    try testing.expect(kld.refIds(refs[0], base.model.cfg.vocab_size, fp) != null);
+    try testing.expect(kld.refIds(refs[0][0 .. refs[0].len - 1], base.model.cfg.vocab_size, fp) == null);
+    try testing.expect(kld.refIds(refs[0], base.model.cfg.vocab_size, fp +% 1) == null);
+
+    const th: check.Thresholds = .{ .sets = &.{ "prose", "code" } };
+    // identical: KL 0 on every set (the second set starts from a reset state)
+    const same = try judge(a, &base.model, fp, rr, &th);
+    try testing.expectEqual(check.Verdict.pass, same.verdict);
+    try testing.expectEqual(check.Kind.code, same.sets[0].kind);
+    for (same.sets) |s| {
+        try testing.expect(s.s.kl_max < 1e-9);
+        try testing.expectEqual(@as(f64, 1), s.s.top1);
+        try testing.expectEqual(@as(f64, 1), s.s.top5_overlap);
+        try testing.expectApproxEqRel(s.s.ppl_ref, s.s.ppl_got, 1e-9);
+    }
+    try testing.expectEqual(same.sets[0].s.positions + same.sets[1].s.positions, same.overall.s.positions);
+    // the default list wants tools and math too: missing sets fail
+    try testing.expectEqual(check.Verdict.fail, (try judge(a, &base.model, fp, rr, &.{})).verdict);
+
+    var noisy: Tiny = undefined;
+    try Tiny.init(gpa, &noisy, 1.0);
+    defer noisy.deinit(gpa);
+    try testing.expectEqual(fp, qwen4.xfile.fingerprint(&noisy.model));
+    const bad = try judge(a, &noisy.model, fp, rr, &th);
+    std.debug.print("tiny gate, noisy lm_head: mean KL {d:.4}, p99 {d:.4}, top-1 {d:.3}\n", .{ bad.overall.s.kl_mean, bad.overall.s.kl_p99, bad.overall.s.top1 });
+    try testing.expectEqual(check.Verdict.fail, bad.verdict);
+    try testing.expect(bad.overall.s.kl_mean > th.mean_kl.fail);
+    try testing.expectEqual(check.Verdict.fail, bad.sets[0].checks[0].verdict);
+    try testing.expectEqualStrings("code_mean_kl", bad.sets[0].checks[0].metric);
+
+    const meta: gate.report.Meta = .{
+        .commit = "test",
+        .model = "tiny",
+        .model_fingerprint = fp,
+        .experts = "none",
+        .experts_fingerprint = gate.expertsFingerprint(refs[0]),
+        .kv = "bf16",
+        .ple = gate.pleCodec(&noisy.model),
+        .act8 = "n/a (cpu)",
+        .gpu = "off",
+        .threads = 1,
+        .thresholds_file = "built-in",
+    };
+    var w: std.Io.Writer.Allocating = .init(gpa);
+    defer w.deinit();
+    try gate.report.writeJson(a, &w.writer, &meta, &th, &bad);
+    const doc = try std.json.parseFromSlice(std.json.Value, gpa, w.written(), .{});
+    defer doc.deinit();
+    const o = doc.value.object;
+    try testing.expectEqualStrings("q4z-gate/1", o.get("schema").?.string);
+    try testing.expectEqualStrings("test", o.get("commit").?.string);
+    try testing.expectEqualStrings("fail", o.get("verdict").?.string);
+    try testing.expectEqual(@as(usize, 16), o.get("model").?.object.get("fingerprint").?.string.len);
+    try testing.expectEqual(@as(usize, 16), o.get("experts").?.object.get("fingerprint").?.string.len);
+    const codecs = o.get("codecs").?.object;
+    for ([_][]const u8{ "kv", "ple", "int8_activations" }) |k| _ = codecs.get(k).?.string;
+    const tv = o.get("thresholds").?.object.get("values").?.object;
+    try testing.expectEqual(@as(f64, 0.05), tv.get("mean_kl").?.object.get("fail").?.float);
+    try testing.expectEqual(@as(f64, 0.04), tv.get("code_mean_kl").?.object.get("fail").?.float);
+    const sets = o.get("sets").?.array.items;
+    try testing.expectEqual(@as(usize, 2), sets.len);
+    for ([_][]const u8{ "kl_mean", "kl_median", "kl_p99", "kl_max", "top1", "top5", "top5_overlap", "ppl_ref", "ppl_got", "ppl_delta" }) |k| _ = sets[0].object.get(k).?.float;
+    try testing.expectEqualStrings("code", sets[0].object.get("kind").?.string);
+    try testing.expect(o.get("overall").?.object.get("checks").?.array.items.len == 5);
+
+    var t: std.Io.Writer.Allocating = .init(gpa);
+    defer t.deinit();
+    try gate.report.writeText(&t.writer, &meta, &bad);
+    try testing.expect(std.mem.indexOf(u8, t.written(), "gate FAILED") != null);
+}

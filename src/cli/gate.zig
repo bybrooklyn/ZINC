@@ -1,0 +1,179 @@
+//! q4z gate: KL against saved BF16 references over several sets, judged by docs/04's gates.
+const std = @import("std");
+const qwen4 = @import("../qwen4/model.zig");
+const load = @import("load.zig");
+const gpu_opt = @import("gpu_opt.zig");
+const kld = @import("kld.zig");
+pub const check = @import("gate_check.zig");
+pub const report = @import("gate_report.zig");
+
+const usage =
+    \\usage: q4z gate --model DIR|PACKAGE [--experts FILE|none] --refs DIR [--json OUT]
+    \\                [--thresholds FILE] [--threads N] [--gpu auto|off|N]
+    \\  Compares the model with each REFS/<set>.logits (from q4z kld --save) and judges
+    \\  KL, top-1 and top-5 against the thresholds (docs/04's gates by default).
+    \\  Exit 0: passed (targets may be missed), 2: a hard fail, 1: usage, 4: cannot run.
+    \\
+;
+
+/// Compare the model with each reference, from a fresh state each. Caller frees the results.
+pub fn measure(gpa: std.mem.Allocator, model: *const qwen4.Model, st: *qwen4.State, fp: u64, refs: []const []const u8, progress: ?*std.Io.Writer) ![]kld.Result {
+    const rs = try gpa.alloc(kld.Result, refs.len);
+    var n: usize = 0;
+    errdefer {
+        for (rs[0..n]) |*r| r.deinit(gpa);
+        gpa.free(rs);
+    }
+    for (refs) |ref| {
+        st.reset(model);
+        rs[n] = try kld.compare(gpa, model, st, ref, fp, progress);
+        n += 1;
+        if (progress) |p| try p.writeAll("\n");
+    }
+    return rs;
+}
+
+pub fn freeResults(gpa: std.mem.Allocator, rs: []kld.Result) void {
+    for (rs) |*r| r.deinit(gpa);
+    gpa.free(rs);
+}
+
+/// The PLE rows' codec: a table codec, else bf16.
+pub fn pleCodec(model: *const qwen4.Model) []const u8 {
+    for (model.layers) |*l| if (l.ple) |p| if (p.tables.len > 0) return @tagName(p.tables[0].codec);
+    return "bf16";
+}
+
+/// Size, header and samples across the file: cheap, and changes with any rebuild.
+pub fn expertsFingerprint(bytes: []const u8) u64 {
+    var h = std.hash.Fnv1a_64.init();
+    h.update(std.mem.asBytes(&@as(u64, bytes.len)));
+    h.update(bytes[0..@min(bytes.len, 4096)]);
+    if (bytes.len >= 64) for (0..16) |i| h.update(bytes[(bytes.len - 64) / 15 * i ..][0..64]);
+    return h.final();
+}
+
+fn commit(io: std.Io, arena: std.mem.Allocator) []const u8 {
+    if (std.c.getenv("Q4Z_COMMIT")) |v| return std.mem.span(v);
+    const r = std.process.run(arena, io, .{ .argv = &.{ "git", "describe", "--always", "--dirty", "--abbrev=40" } }) catch return "unknown";
+    const s = std.mem.trim(u8, r.stdout, " \n");
+    return if (r.term == .exited and r.term.exited == 0 and s.len > 0) s else "unknown";
+}
+
+pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    var o: struct { model: ?[]const u8 = null, experts: ?[]const u8 = null, refs: ?[]const u8 = null, json: ?[]const u8 = null, th: ?[]const u8 = null, gpu: []const u8 = "auto" } = .{};
+    var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    var gpu_spec: gpu_opt.Spec = .{};
+    var i: usize = 0;
+    while (i + 1 < args.len) : (i += 2) {
+        const a = args[i];
+        const v = args[i + 1];
+        if (std.mem.eql(u8, a, "--model")) o.model = v else if (std.mem.eql(u8, a, "--experts")) o.experts = v else if (std.mem.eql(u8, a, "--refs")) o.refs = v else if (std.mem.eql(u8, a, "--json")) o.json = v else if (std.mem.eql(u8, a, "--thresholds")) o.th = v else if (std.mem.eql(u8, a, "--threads")) {
+            threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
+        } else if (std.mem.eql(u8, a, "--gpu")) {
+            gpu_spec = gpu_opt.Spec.parse(v) orelse return bad(out);
+            o.gpu = v;
+        } else return bad(out);
+    }
+    if (i != args.len or o.model == null or o.refs == null) return bad(out);
+
+    const th: check.Thresholds = if (o.th) |p| blk: {
+        const txt = std.Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(1 << 20)) catch return failMsg(out, "cannot read '{s}'", p);
+        break :blk check.parseThresholds(arena, txt) catch return failMsg(out, "'{s}' is not a thresholds file", p);
+    } else .{};
+
+    var ckpt: qwen4.Checkpoint = undefined;
+    var model = load.model(io, gpa, arena, o.model.?, &ckpt, out) catch return fail(out);
+    defer ckpt.deinit();
+    defer model.deinit();
+    const fp = qwen4.xfile.fingerprint(&model);
+    // like kld: name the experts (or "none") unless a package brings its own
+    if (o.experts == null and !load.isPackage(&ckpt)) return bad(out);
+    const xb = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
+
+    // the sets: REFS/*.logits, by name
+    var names: std.ArrayList([]const u8) = .empty;
+    {
+        var d = std.Io.Dir.cwd().openDir(io, o.refs.?, .{ .iterate = true }) catch return failMsg(out, "cannot open '{s}'", o.refs.?);
+        defer d.close(io);
+        var it = d.iterate();
+        while (try it.next(io)) |e| {
+            if (e.kind == .file and std.mem.endsWith(u8, e.name, ".logits")) try names.append(arena, try arena.dupe(u8, e.name[0 .. e.name.len - 7]));
+        }
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    const paths = try arena.alloc([]const u8, names.items.len);
+    const refs = try arena.alloc([]const u8, names.items.len);
+    for (names.items, paths, refs) |n, *p, *r| {
+        p.* = try std.fmt.allocPrint(arena, "{s}/{s}.logits", .{ o.refs.?, n });
+        r.* = ckpt.mapFile(io, p.*) catch return failMsg(out, "cannot open '{s}'", p.*);
+        if (kld.refIds(r.*, model.cfg.vocab_size, fp) == null) return failMsg(out, "'{s}' is not reference logits for this model", p.*);
+    }
+
+    var st = try qwen4.State.init(gpa, &model);
+    defer st.deinit();
+    const pool = try qwen4.Pool.create(gpa, io, threads);
+    defer pool.destroy();
+    st.pool = pool;
+    st.prefetch = true;
+    const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return fail(out);
+    defer if (gpu) |g| g.deinit();
+    st.gpu = gpu;
+    const dev = gpu_opt.devstep(gpa, gpu, &model, out);
+    defer if (dev) |d| d.deinit();
+    st.dev = dev;
+
+    const rs = try measure(gpa, &model, &st, fp, refs, out);
+    defer freeResults(gpa, rs);
+    const rep = try check.build(arena, gpa, names.items, paths, rs, &th);
+    const meta: report.Meta = .{
+        .commit = commit(io, arena),
+        .model = o.model.?,
+        .model_fingerprint = fp,
+        .experts = o.experts orelse "the package's",
+        .experts_fingerprint = if (xb) |b| expertsFingerprint(b) else null,
+        .kv = @tagName(st.kv_codec),
+        .ple = pleCodec(&model),
+        .act8 = if (gpu) |g| (if (g.act8) "on" else "off") else "n/a (cpu)",
+        .gpu = if (gpu != null) o.gpu else "off",
+        .threads = threads,
+        .thresholds_file = o.th orelse "built-in",
+    };
+    try report.writeText(out, &meta, &rep);
+    if (o.json) |p| {
+        const f = std.Io.Dir.cwd().createFile(io, p, .{ .truncate = true }) catch return failMsg(out, "cannot write '{s}'", p);
+        defer f.close(io);
+        var buf: [4096]u8 = undefined;
+        var fw: std.Io.File.Writer = .init(f, io, &buf);
+        try report.writeJson(arena, &fw.interface, &meta, &th, &rep);
+        try fw.interface.flush();
+        try out.print("report: {s}\n", .{p});
+    }
+    try out.flush();
+    return if (rep.verdict == .fail) 2 else 0;
+}
+
+fn bad(out: *std.Io.Writer) !u8 {
+    try out.writeAll(usage);
+    try out.flush();
+    return 1;
+}
+
+fn fail(out: *std.Io.Writer) !u8 {
+    try out.flush();
+    return 4;
+}
+
+fn failMsg(out: *std.Io.Writer, comptime f: []const u8, arg: []const u8) !u8 {
+    try out.print("q4z gate: " ++ f ++ "\n", .{arg});
+    return fail(out);
+}
+
+test {
+    _ = check;
+    _ = @import("gate_test.zig");
+}
