@@ -93,7 +93,7 @@ pub fn pull(io: std.Io, a: std.mem.Allocator, dest: []const u8, out: *std.Io.Wri
         const n = std.mem.readInt(u64, &n8, .little);
         if (n == 0 or n > 100 << 20) return error.BadHeader; // safetensors caps headers at 100 MB
         try fetchRange(io, a, sh, 8, n, tmp);
-        h.* = try cwd.readFileAlloc(io, tmp, a, .limited(@intCast(n)));
+        h.* = try cwd.readFileAlloc(io, tmp, a, .limited(@intCast(n + 1))); // exactly n: size checked above
         st.* = 8 + n;
     }
     var pieces: std.ArrayList(Piece) = .empty;
@@ -140,6 +140,11 @@ test "range downloads must have the exact length" {
     try expectSize(io, tmp.dir, "r", 8);
     try std.testing.expectError(error.ShortDownload, expectSize(io, tmp.dir, "r", 9));
     try std.testing.expectError(error.WrongLength, expectSize(io, tmp.dir, "r", 4));
+    // .limited(n) rejects a file of exactly n bytes: pull() reads headers with n + 1
+    try std.testing.expectError(error.StreamTooLong, tmp.dir.readFileAlloc(io, "r", std.testing.allocator, .limited(8)));
+    const h = try tmp.dir.readFileAlloc(io, "r", std.testing.allocator, .limited(9));
+    defer std.testing.allocator.free(h);
+    try std.testing.expectEqual(@as(usize, 8), h.len);
 }
 
 test "shell-safe names" {
