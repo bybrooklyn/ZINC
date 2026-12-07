@@ -71,7 +71,10 @@ pub const Slots = struct {
 
     /// The session for `prompt` (with `images`, set on it), made or reset as needed; call
     /// finish after generating.
+    /// A prompt the session would refuse evicts nothing.
     pub fn pick(self: *Slots, prompt: []const u32, images: []const Image) !*Session {
+        if (prompt.len == 0) return error.EmptyPrompt;
+        if (prompt.len >= self.settings.max_context) return error.ContextTooLong;
         var best: ?usize = null;
         var best_len: usize = 0;
         var free: ?usize = null;
@@ -100,9 +103,14 @@ pub const Slots = struct {
         if (self.sessions[i] == null) self.sessions[i] = try self.make();
         self.clock += 1;
         self.active = i;
+        self.take();
         self.stats[i].used = self.clock;
-        self.enforce(i); // room for the prefill
+        self.lock.unlock();
         const s = &self.sessions[i].?;
+        // room for the prefill: KV of the tokens to feed, the snapshot's state copy if new
+        const per_token = perConversation(self.model, 1) - perConversation(self.model, 0);
+        const snap_state = if (s.snap == null) stateBytes(s) else 0;
+        self.enforce(i, (prompt.len - best_len) * per_token + snap_state);
         s.images = images;
         return s;
     }
@@ -111,7 +119,7 @@ pub const Slots = struct {
     pub fn finish(self: *Slots) void {
         const i = self.active orelse return;
         self.record(i);
-        self.enforce(i);
+        self.enforce(i, 0);
     }
 
     fn make(self: *Slots) !Session {
@@ -161,9 +169,10 @@ pub const Slots = struct {
         return n;
     }
 
-    /// Evict least recently used slots other than `keep` while over budget.
-    fn enforce(self: *Slots, keep: usize) void {
-        while (self.usedBytes() > self.budget) {
+    /// Evict least recently used slots other than `keep` while they and `extra` bytes to
+    /// come are over budget.
+    fn enforce(self: *Slots, keep: usize, extra: usize) void {
+        while (self.usedBytes() +| extra > self.budget) {
             var victim: ?usize = null;
             for (self.sessions, 0..) |s, i| {
                 if (s == null or i == keep) continue;

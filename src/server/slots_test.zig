@@ -147,6 +147,22 @@ fn live(sl: *Slots) usize {
     return n;
 }
 
+test "slots: a prompt the session would refuse evicts nothing" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var sl = try Slots.init(testing.allocator, &t.model, .{ .max_context = 16 }, 1, std.math.maxInt(usize));
+    defer sl.deinit();
+    var a = try conv(&.{ 11, 22, 33, 44, 55 });
+    defer a.deinit();
+    _ = try a.turn(&sl, .{});
+    const long: [16]u32 = @splat(3);
+    try testing.expectError(error.ContextTooLong, sl.pick(&long, &.{}));
+    try testing.expectError(error.EmptyPrompt, sl.pick(&.{}, &.{}));
+    try testing.expectEqual(@as(u64, 0), sl.evictions);
+    try testing.expect(try a.turn(&sl, .{}) > 0);
+}
+
 test "slots: a request never continues another conversation's state" {
     var t: Tiny = undefined;
     try t.init();
