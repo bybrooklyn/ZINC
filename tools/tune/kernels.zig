@@ -137,3 +137,173 @@ export fn peak_read(
     }
     sink[block() * config.threads + tid] = @reduce(.Xor, acc);
 }
+
+const Q8Weights = [*]addrspace(.global) const u8;
+const QuantInput = [*]addrspace(.global) const i8;
+
+inline fn int8Float(word: u32, comptime byte: u32) f32 {
+    const bits = asm ("prmt.b32 %[r], %[w], 0x4b000000, %[sel];"
+        : [r] "=r" (-> u32),
+        : [w] "r" (word ^ 0x80808080),
+          [sel] "n" (0x7540 + byte),
+    );
+    return @as(f32, @bitCast(bits)) - 8388736;
+}
+
+inline fn dot4Float(word: u32, x: @Vector(4, f32)) f32 {
+    var sum = int8Float(word, 0) * x[0];
+    inline for (1..4) |i| sum = @mulAdd(f32, int8Float(word, i), x[i], sum);
+    return sum;
+}
+
+inline fn dot4Int(w: u32, x: u32, sum: i32) i32 {
+    return asm ("dp4a.s32.s32 %[r], %[w], %[x], %[s];"
+        : [r] "=r" (-> i32),
+        : [w] "r" (w),
+          [x] "r" (x),
+          [s] "r" (sum),
+    );
+}
+
+inline fn packed16(comptime width: u32, ptr: anytype, j: u32) [4]u32 {
+    const Packed = @Vector(width / 4, u32);
+    const packs: [*]addrspace(.global) const Packed = @ptrCast(@alignCast(ptr));
+    var words: [4]u32 = undefined;
+    inline for (0..16 / width) |i| {
+        const pack = packs[@as(usize, j) * (16 / width) + i];
+        inline for (0..width / 4) |k| words[i * (width / 4) + k] = pack[k];
+    }
+    return words;
+}
+
+inline fn q8Step(comptime cfg: config.Q8Config, weights: Q8Weights, scales: [*]addrspace(.global) const f16, x: anytype, xs: Input, j: u32, acc: f32) f32 {
+    const w = packed16(cfg.vector_width, weights, j);
+    const scale: f32 = scales[j / 4];
+    if (@TypeOf(x) == QuantInput) {
+        const a = packed16(cfg.vector_width, x, j);
+        var sum: i32 = 0;
+        inline for (0..4) |i| sum = dot4Int(w[i], a[i], sum);
+        return @mulAdd(f32, scale * xs[j / 4], @as(f32, @floatFromInt(sum)), acc);
+    }
+    const vectors: [*]addrspace(.global) const @Vector(4, f32) = @ptrCast(@alignCast(x));
+    var sum = dot4Float(w[0], vectors[@as(usize, j) * 4]);
+    inline for (1..4) |i| sum += dot4Float(w[i], vectors[@as(usize, j) * 4 + i]);
+    return @mulAdd(f32, scale, sum, acc);
+}
+
+inline fn q8RowPart(comptime cfg: config.Q8Config, w: Q8Weights, x: anytype, xs: Input, row: u32, cols: u32, t: u32, stride: u32) f32 {
+    comptime {
+        if (cfg.vector_width != 4 and cfg.vector_width != 8 and cfg.vector_width != 16)
+            @compileError("Q8 vector_width must be 4, 8 or 16");
+        if (cfg.unroll == 0 or cfg.rows_per_group == 0)
+            @compileError("unroll and rows_per_group must be positive");
+    }
+    const weights = w + @as(usize, row) * config.q8RowBytes(cols);
+    const scales: [*]addrspace(.global) const f16 = @ptrCast(@alignCast(weights + cols));
+    const count = cols / 16;
+    var acc: f32 = 0;
+    var j = t;
+    while (j + (cfg.unroll - 1) * stride < count) : (j += cfg.unroll * stride) {
+        inline for (0..cfg.unroll) |i| {
+            acc = q8Step(cfg, weights, scales, x, xs, j + @as(u32, i) * stride, acc);
+        }
+    }
+    if (cfg.unroll > 1) {
+        while (j < count) : (j += stride) acc = q8Step(cfg, weights, scales, x, xs, j, acc);
+    }
+    return acc;
+}
+
+inline fn q8Warp(comptime cfg: config.Q8Config, w: Q8Weights, x: anytype, xs: Input, y: Output, rows: u32, cols: u32) void {
+    const tid = thread();
+    const lane = tid & 31;
+    const group = (block() * blockSize() + tid) / 32;
+    inline for (0..cfg.rows_per_group) |i| {
+        const row = group * cfg.rows_per_group + @as(u32, i);
+        if (row < rows) {
+            const sum = warpSum(q8RowPart(cfg, w, x, xs, row, cols, lane, 32));
+            if (lane == 0) y[row] = sum;
+        }
+    }
+}
+
+inline fn q8Block(comptime cfg: config.Q8Config, shared: *addrspace(.shared) [cfg.rows_per_group][8]f32, w: Q8Weights, x: anytype, xs: Input, y: Output, rows: u32, cols: u32) void {
+    const tid = thread();
+    const first = block() * cfg.rows_per_group;
+    inline for (0..cfg.rows_per_group) |i| {
+        const row = first + @as(u32, i);
+        if (cfg.rows_per_group == 1 or row < rows) {
+            const sum = warpSum(q8RowPart(cfg, w, x, xs, row, cols, tid, blockSize()));
+            if (tid & 31 == 0) shared[i][tid / 32] = sum;
+        }
+    }
+    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+    if (tid < 32) {
+        inline for (0..cfg.rows_per_group) |i| {
+            const row = first + @as(u32, i);
+            if (cfg.rows_per_group == 1 or row < rows) {
+                const sum = warpSum(if (tid < blockSize() / 32) shared[i][tid] else 0);
+                if (tid == 0) y[row] = sum;
+            }
+        }
+    }
+}
+
+var q8_partial: [config.block_q8.rows_per_group][8]f32 addrspace(.shared) = undefined;
+var q8q8_partial: [config.block_q8q8.rows_per_group][8]f32 addrspace(.shared) = undefined;
+
+export fn mv_warp_q8(w: Q8Weights, x: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
+    q8Warp(config.warp_q8, w, x, undefined, y, rows, cols);
+}
+
+export fn mv_block_q8(w: Q8Weights, x: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
+    q8Block(config.block_q8, &q8_partial, w, x, undefined, y, rows, cols);
+}
+
+export fn mv_warp_q8q8(w: Q8Weights, xq: QuantInput, xs: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
+    q8Warp(config.warp_q8q8, w, xq, xs, y, rows, cols);
+}
+
+export fn mv_block_q8q8(w: Q8Weights, xq: QuantInput, xs: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
+    q8Block(config.block_q8q8, &q8q8_partial, w, xq, xs, y, rows, cols);
+}
+
+inline fn divideRn(a: f32, b: f32) f32 {
+    return asm ("div.rn.f32 %[r], %[a], %[b];"
+        : [r] "=f" (-> f32),
+        : [a] "f" (a),
+          [b] "f" (b),
+    );
+}
+
+inline fn quantByte(x: f32) i8 {
+    const value = asm ("cvt.rni.s32.f32 %[r], %[x];"
+        : [r] "=r" (-> i32),
+        : [x] "f" (x),
+    );
+    return @truncate(value);
+}
+
+export fn k_quant_x(x: Input, xq: [*]addrspace(.global) i8, xs: Output, cols: u32) callconv(.nvptx_kernel) void {
+    const tid = thread();
+    const lane = tid & 31;
+    const group = block() * (blockSize() / 32) + tid / 32;
+    const first = group * config.q8_group;
+    if (first >= cols) return;
+    const i = first + lane;
+    const a = x[i];
+    const b = x[i + 32];
+    var max_abs = @max(@abs(a), @abs(b));
+    inline for (.{ 16, 8, 4, 2, 1 }) |offset| {
+        const peer = asm volatile ("shfl.sync.bfly.b32 %[r], %[v], %[o], 31, -1;"
+            : [r] "=f" (-> f32),
+            : [v] "f" (max_abs),
+              [o] "n" (offset),
+        );
+        max_abs = @max(max_abs, peer);
+    }
+    const inv = if (max_abs > 0) divideRn(127, max_abs) else 0;
+    xq[i] = quantByte(a * inv);
+    xq[i + 32] = quantByte(b * inv);
+    if (lane == 0) xs[group] = divideRn(max_abs, 127);
+}

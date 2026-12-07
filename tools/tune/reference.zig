@@ -79,3 +79,87 @@ test "sample ranks and decimal bandwidth" {
     try std.testing.expectEqual(Stats{ .median = 6, .p10 = 2, .p90 = 10 }, stats);
     try std.testing.expectEqual(@as(f64, 500), gigabytesPerSecond(1_000_000_000, 2));
 }
+
+const config = @import("config.zig");
+
+pub fn quantize(x: []const f32, xq: []i8, xs: []f32) void {
+    for (xs, 0..) |*scale, g| {
+        const first = g * config.q8_group;
+        const input = x[first..][0..config.q8_group];
+        var max_abs: f32 = 0;
+        for (input) |v| max_abs = @max(max_abs, @abs(v));
+        scale.* = max_abs / 127;
+        const inv = if (max_abs > 0) 127 / max_abs else 0;
+        for (input, xq[first..][0..config.q8_group]) |v, *q| {
+            const scaled = v * inv;
+            const floor = @floor(scaled);
+            const lower: i32 = @intFromFloat(floor);
+            const fraction = scaled - floor;
+            const round_up = fraction > 0.5 or (fraction == 0.5 and lower & 1 != 0);
+            q.* = @intCast(lower + @as(i32, @intFromBool(round_up)));
+        }
+    }
+}
+
+fn q8Dots(row: []const u8, x: []const f32, xq: []const i8, xs: []const f32) [2]f64 {
+    var sums = [2]f64{ 0, 0 };
+    for (xs, 0..) |input_scale, g| {
+        const scale_bits = std.mem.readInt(u16, row[x.len + 2 * g ..][0..2], .little);
+        const scale: f64 = @as(f16, @bitCast(scale_bits));
+        const first = g * config.q8_group;
+        var float_dot: f64 = 0;
+        var int_dot: i32 = 0;
+        for (row[first..][0..config.q8_group], x[first..][0..config.q8_group], xq[first..][0..config.q8_group]) |bits, a, aq| {
+            const w: i8 = @bitCast(bits);
+            float_dot += @as(f64, @floatFromInt(w)) * a;
+            int_dot += @as(i32, w) * aq;
+        }
+        sums[0] += scale * float_dot;
+        sums[1] += scale * input_scale * @as(f64, @floatFromInt(int_dot));
+    }
+    return sums;
+}
+
+pub fn fillQ8Rows(random: std.Random, weights: []u8, x: []const f32, xq: []const i8, xs: []const f32, expected: [2][]f64) void {
+    const stride = config.q8RowBytes(x.len);
+    for (expected[0], expected[1], 0..) |*q8, *q8q8, i| {
+        const row = weights[i * stride ..][0..stride];
+        random.bytes(row[0..x.len]);
+        for (0..xs.len) |g| {
+            const scale: f16 = @floatCast(random.float(f32) / 127);
+            std.mem.writeInt(u16, row[x.len + 2 * g ..][0..2], @bitCast(scale), .little);
+        }
+        @memset(row[x.len + 2 * xs.len ..], 0);
+        const sums = q8Dots(row, x, xq, xs);
+        q8.* = sums[0];
+        q8q8.* = sums[1];
+    }
+}
+
+test "activation quantization uses per-group scales and rounds ties to even" {
+    var x = @as([128]f32, @splat(0));
+    x[0..6].* = .{ 127, -127, 0.5, 1.5, -0.5, -1.5 };
+    var xq: [128]i8 = undefined;
+    var xs: [2]f32 = undefined;
+    quantize(&x, &xq, &xs);
+    try std.testing.expectEqualSlices(i8, &.{ 127, -127, 0, 2, 0, -2 }, xq[0..6]);
+    try std.testing.expectEqualSlices(i8, &(@as([64]i8, @splat(0))), xq[64..]);
+    try std.testing.expectEqual([2]f32{ 1, 0 }, xs);
+}
+
+test "Q8 references read signed weights, group scales and padded rows" {
+    try std.testing.expectEqual(@as(usize, 144), config.q8RowBytes(128));
+    var row = @as([config.q8RowBytes(128)]u8, @splat(0));
+    row[0] = 0x80;
+    row[64] = 127;
+    std.mem.writeInt(u16, row[128..130], @bitCast(@as(f16, 0.5)), .little);
+    std.mem.writeInt(u16, row[130..132], @bitCast(@as(f16, 0.25)), .little);
+    @memset(row[132..], 0xff);
+    var x = @as([128]f32, @splat(0));
+    var xq = @as([128]i8, @splat(0));
+    x[0] = 2;
+    x[64] = 4;
+    xq[0] = 2;
+    xq[64] = -4;
+    try std.testing.expectEqual([2]f64{ -1, -382 }, q8Dots(&row, &x, &xq, &.{ 1, 2 }));
+}

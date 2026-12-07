@@ -10,6 +10,7 @@ const weight_bytes = @as(usize, max_rows) * cols * @sizeOf(u16);
 const warmups = 10;
 const sample_count = 31;
 const Kernel = enum { warp, block };
+const Format = enum { bf16, q8, q8q8 };
 
 pub fn main(init: std.process.Init) !void {
     var lib = std.DynLib.open("libcuda.so.1") catch std.DynLib.open("libcuda.so") catch {
@@ -55,7 +56,7 @@ pub fn main(init: std.process.Init) !void {
 
     const allocator = init.arena.allocator();
     const expected = try allocator.alloc(f64, max_rows);
-    try prepareInputs(allocator, api, w, x, expected);
+    const input = try prepareInputs(allocator, api, w, x, expected);
     const timer = try Timer.init(api);
     defer timer.deinit(api);
 
@@ -68,7 +69,28 @@ pub fn main(init: std.process.Init) !void {
     for (shapes) |rows| {
         std.debug.print("\n{d}x{d} BF16 matvec (weight GB/s)\n", .{ rows, cols });
         inline for (.{ Kernel.warp, Kernel.block }) |kind| {
-            try compare(api, timer, kind, .{ nvcc, zig }, w, x, y, rows, expected[0..rows], outputs);
+            try compare(api, timer, kind, .bf16, .{ nvcc, zig }, w, x, 0, 0, y, rows, expected[0..rows], outputs);
+        }
+    }
+
+    const xq = try api.alloc(cols);
+    defer _ = api.cuMemFree_v2(xq);
+    const xs = try api.alloc(cols / config.q8_group * @sizeOf(f32));
+    defer _ = api.cuMemFree_v2(xs);
+    var quantized: [cols]i8 = undefined;
+    var scales: [cols / config.q8_group]f32 = undefined;
+    reference.quantize(&input, &quantized, &scales);
+    try compareQuantizer(api, timer, .{ nvcc, zig }, x, xq, xs, &quantized, &scales);
+
+    // Reuse the BF16 device buffer and reference array.
+    const expected_q8 = [2][]f64{ expected, try allocator.alloc(f64, max_rows) };
+    try prepareQ8(allocator, api, w, &input, &quantized, &scales, expected_q8);
+    for (shapes) |rows| {
+        inline for (.{ Format.q8, Format.q8q8 }, 0..) |format, i| {
+            std.debug.print("\n{d}x{d} {s} matvec (packed weight GB/s)\n", .{ rows, cols, @tagName(format) });
+            inline for (.{ Kernel.warp, Kernel.block }) |kind| {
+                try compare(api, timer, kind, format, .{ nvcc, zig }, w, x, xq, xs, y, rows, expected_q8[i][0..rows], outputs);
+            }
         }
     }
 }
@@ -83,7 +105,7 @@ fn loadModule(init: std.process.Init, api: cuda.Api, path: []const u8) !cuda.Mod
     };
 }
 
-fn prepareInputs(allocator: std.mem.Allocator, api: cuda.Api, w: cuda.DevicePtr, x: cuda.DevicePtr, expected: []f64) !void {
+fn prepareInputs(allocator: std.mem.Allocator, api: cuda.Api, w: cuda.DevicePtr, x: cuda.DevicePtr, expected: []f64) ![cols]f32 {
     var prng = std.Random.DefaultPrng.init(42);
     const random = prng.random();
     var input: [cols]f32 = undefined;
@@ -100,6 +122,22 @@ fn prepareInputs(allocator: std.mem.Allocator, api: cuda.Api, w: cuda.DevicePtr,
         reference.fillRows(random, weights, &input, expected[first..end]);
         const offset = first * cols * @sizeOf(u16);
         try api.call("cuMemcpyHtoD_v2", .{ w + offset, weights.ptr, weights.len * @sizeOf(u16) });
+    }
+    return input;
+}
+
+fn prepareQ8(allocator: std.mem.Allocator, api: cuda.Api, w: cuda.DevicePtr, x: []const f32, xq: []const i8, xs: []const f32, expected: [2][]f64) !void {
+    var prng = std.Random.DefaultPrng.init(43);
+    const stride = config.q8RowBytes(cols);
+    const chunk_rows = 1024;
+    const chunk = try allocator.alloc(u8, chunk_rows * stride);
+    defer allocator.free(chunk);
+    var first: usize = 0;
+    while (first < expected[0].len) : (first += chunk_rows) {
+        const end = @min(first + chunk_rows, expected[0].len);
+        const weights = chunk[0 .. (end - first) * stride];
+        reference.fillQ8Rows(prng.random(), weights, x, xq, xs, .{ expected[0][first..end], expected[1][first..end] });
+        try api.call("cuMemcpyHtoD_v2", .{ w + first * stride, weights.ptr, weights.len });
     }
 }
 
@@ -161,9 +199,12 @@ fn compare(
     api: cuda.Api,
     timer: Timer,
     comptime kind: Kernel,
+    comptime format: Format,
     modules: [2]cuda.Module,
     w: cuda.DevicePtr,
     x: cuda.DevicePtr,
+    xq: cuda.DevicePtr,
+    xs: cuda.DevicePtr,
     y: cuda.DevicePtr,
     rows: u32,
     expected: []const f64,
@@ -171,21 +212,24 @@ fn compare(
 ) !void {
     const labels = [2][]const u8{ "nvcc " ++ @tagName(kind), "Zig  " ++ @tagName(kind) };
     const columns: u32 = cols;
-    const args = [_]*const anyopaque{ &w, &x, &y, &rows, &columns };
+    const args = if (format == .q8q8)
+        [_]*const anyopaque{ &w, &xq, &xs, &y, &rows, &columns }
+    else
+        [_]*const anyopaque{ &w, &x, &y, &rows, &columns };
     const output_bytes = rows * @sizeOf(f32);
-    const matrix_bytes = @as(usize, rows) * cols * @sizeOf(u16);
+    const matrix_bytes = @as(usize, rows) * if (format == .bf16) cols * @sizeOf(u16) else config.q8RowBytes(cols);
     var launches: [2]cuda.Launch = undefined;
     for (&launches, modules, 0..) |*launch, module, i| {
-        const per_group = if (i == 0) 1 else switch (kind) {
-            .warp => config.warp.rows_per_group,
-            .block => config.block.rows_per_group,
+        const per_group = if (i == 0) 1 else switch (format) {
+            .bf16 => @field(config, @tagName(kind)).rows_per_group,
+            else => @field(config, @tagName(kind) ++ "_" ++ @tagName(format)).rows_per_group,
         };
         const per_cta = per_group * switch (kind) {
             .warp => config.threads / 32,
             .block => 1,
         };
         launch.* = .{
-            .function = try api.function(module, "mv_" ++ @tagName(kind) ++ "_bf16"),
+            .function = try api.function(module, "mv_" ++ @tagName(kind) ++ "_" ++ @tagName(format)),
             .blocks = (rows + per_cta - 1) / per_cta,
             .threads = config.threads,
             .args = &args,
@@ -201,10 +245,54 @@ fn compare(
         try check(labels[1], labels[0], row, zig, nvcc);
     }
 
+    try timePair(api, timer, launches, if (rows == max_rows) 5 else 50, labels, @tagName(kind), matrix_bytes);
+}
+
+fn compareQuantizer(api: cuda.Api, timer: Timer, modules: [2]cuda.Module, x: cuda.DevicePtr, xq: cuda.DevicePtr, xs: cuda.DevicePtr, expected: []const i8, scales: []const f32) !void {
+    const labels = [2][]const u8{ "nvcc k_quant_x", "Zig  k_quant_x" };
+    const columns: u32 = cols;
+    const args = [_]*const anyopaque{ &x, &xq, &xs, &columns };
+    var launches: [2]cuda.Launch = undefined;
+    var bytes: [2][cols]i8 = undefined;
+    var actual_scales: [2][cols / config.q8_group]f32 = undefined;
+    for (&launches, modules, 0..) |*launch, module, i| {
+        const threads: u32 = if (i == 0) config.threads else config.quant_threads;
+        const groups_per_cta = threads / 32;
+        launch.* = .{
+            .function = try api.function(module, "k_quant_x"),
+            .blocks = (cols / config.q8_group + groups_per_cta - 1) / groups_per_cta,
+            .threads = threads,
+            .args = &args,
+        };
+        try api.call("cuMemsetD32_v2", .{ xq, 0x80808080, cols / 4 });
+        try api.call("cuMemsetD32_v2", .{ xs, 0x7fc00000, scales.len });
+        try launch.run(api);
+        try api.call("cuMemcpyDtoH_v2", .{ &bytes[i], xq, cols });
+        try api.call("cuMemcpyDtoH_v2", .{ &actual_scales[i], xs, @sizeOf(@TypeOf(actual_scales[i])) });
+        try checkQuantization(labels[i], "CPU", &bytes[i], &actual_scales[i], expected, scales);
+    }
+    try checkQuantization(labels[1], labels[0], &bytes[1], &actual_scales[1], &bytes[0], &actual_scales[0]);
+    std.debug.print("\n{d} columns, activation quantization (input + output GB/s)\n", .{cols});
+    try timePair(api, timer, launches, 50, labels, "k_quant_x", cols * (@sizeOf(f32) + @sizeOf(i8)) + scales.len * @sizeOf(f32));
+}
+
+fn checkQuantization(actual_label: []const u8, expected_label: []const u8, actual: []const i8, actual_scales: []const f32, expected: []const i8, expected_scales: []const f32) !void {
+    for (actual, expected, 0..) |a, b, i| {
+        if (a == b) continue;
+        std.debug.print("Activation {d}: {s} gave {d}, {s} gave {d}.\n", .{ i, actual_label, a, expected_label, b });
+        return error.QuantizationMismatch;
+    }
+    for (actual_scales, expected_scales, 0..) |a, b, i| {
+        if (a == b) continue;
+        std.debug.print("Activation scale {d}: {s} gave {d}, {s} gave {d}.\n", .{ i, actual_label, a, expected_label, b });
+        return error.QuantizationMismatch;
+    }
+}
+
+fn timePair(api: cuda.Api, timer: Timer, launches: [2]cuda.Launch, repeats: usize, labels: [2][]const u8, name: []const u8, bytes: usize) !void {
     for (0..warmups) |_| {
         for (launches) |launch| try launch.run(api);
     }
-    const repeats: usize = if (rows == max_rows) 5 else 50;
     var samples: [2][sample_count]f64 = undefined;
     for (0..sample_count) |sample| {
         // Alternate who runs first to limit order effects.
@@ -212,10 +300,10 @@ fn compare(
         samples[first][sample] = try timer.sample(api, launches[first], repeats);
         samples[1 - first][sample] = try timer.sample(api, launches[1 - first], repeats);
     }
-    const nvcc = report(labels[0], &samples[0], matrix_bytes);
-    const zig = report(labels[1], &samples[1], matrix_bytes);
+    const nvcc = report(labels[0], &samples[0], bytes);
+    const zig = report(labels[1], &samples[1], bytes);
     std.debug.print("  {s}: outputs agree with each other and CPU. Zig/nvcc throughput {d:.3}x\n", .{
-        @tagName(kind), nvcc.median / zig.median,
+        name, nvcc.median / zig.median,
     });
 }
 
