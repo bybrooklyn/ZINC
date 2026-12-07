@@ -192,6 +192,11 @@ pub const Session = struct {
                 // (agents retry long requests) resumes instead of starting over
                 if (self.history.appendSlice(self.gpa, prompt[start..][0 .. self.st.pos - pos0])) {
                     keep = true;
+                    // images not reached yet go in again with the retry
+                    var n: usize = 0;
+                    while (n < self.st.spans.items.len and self.st.spans.items[n].start < self.st.pos) n += 1;
+                    self.st.truncateSpans(n);
+                    self.img_hashes.shrinkRetainingCapacity(@min(n, self.img_hashes.items.len));
                 } else |_| {}
             }
             return e;
@@ -1292,6 +1297,47 @@ test "a prefill cut off by a departed client resumes on the retry" {
     // the head took the kept chunk before the hook failed, so the retry extended it
     try testing.expectEqual(@as(usize, 0), mtp.drafter.base);
     try expectStepwiseHead(gpa, &model, &mtp, s.history.items, got[got.len - 1]);
+}
+
+test "a cut-off prefill with an image still ahead resumes on the retry" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const H = model.cfg.hidden_size;
+    const prompt = [_]u32{ 11, 22, 33, 44, 7, 7, 55, 66 }; // the image at 4, past the first chunk
+    const emb = try gpa.alloc(f32, 2 * H);
+    defer gpa.free(emb);
+    for (emb, 0..) |*e, i| e.* = @sin(@as(f32, @floatFromInt(i)) * 0.37);
+    const img = [_]Image{.{ .start = 4, .h = 1, .w = 2, .emb = emb, .hash = 1 }};
+
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    s.st.prefill_chunk = 3;
+    const Gone = struct {
+        fn f(_: *anyopaque) anyerror!void {
+            return error.ClientDisconnected;
+        }
+    };
+    var dummy: u8 = 0;
+    s.st.chunk_hook = .{ .ctx = &dummy, .f = Gone.f };
+    s.images = &img;
+    try testing.expectError(error.ClientDisconnected, s.generate(gpa, &prompt, 3, null, .{}));
+    try testing.expectEqual(@as(usize, 3), s.history.items.len);
+    s.st.chunk_hook = null;
+
+    s.images = &img;
+    const got = try s.generate(gpa, &prompt, 3, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqual(@as(usize, 3), s.reused_tokens);
+    var fresh = try Session.init(gpa, &model, null);
+    defer fresh.deinit();
+    fresh.images = &img;
+    const want = try fresh.generate(gpa, &prompt, 3, null, .{});
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, got);
 }
 
 test "a long prompt's state comes back from disk in a fresh session" {
