@@ -101,6 +101,7 @@ fn widen(a: std.mem.Allocator) ![]u8 {
 }
 
 const n_tok = 96;
+var bf16_experts = false;
 
 fn tokens() [n_tok]u32 {
     var t: [n_tok]u32 = undefined;
@@ -110,7 +111,7 @@ fn tokens() [n_tok]u32 {
 }
 
 /// Every position's logits from a fresh state (and a fresh device step with `slots` cache
-/// slots a layer when gpu is set).
+/// slots a layer, 0 for none, when gpu is set).
 fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32 {
     const gpa = testing.allocator;
     const m = &w.model;
@@ -118,6 +119,7 @@ fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32
     var st = try qwen4.State.init(gpa, m);
     defer st.deinit();
     st.pool = pool;
+    st.bf16_experts = bf16_experts;
     var dev: ?*qwen4.devstep.Dev = null;
     defer if (dev) |d| d.deinit();
     if (gpu) |g| {
@@ -128,8 +130,8 @@ fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32
         d.xc = null;
         const c = &m.cfg;
         const sb = 2 * c.moe_inter * 72 + c.hidden_size * 72; // rows of 128: 64 + 2 bytes, padded
-        d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, slots * m.layers.len * sb, c.top_k);
-        try testing.expectEqual(slots, d.xc.?.quota);
+        if (slots > 0) d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, slots * m.layers.len * sb, c.top_k);
+        if (slots > 0) try testing.expectEqual(slots, d.xc.?.quota);
         try d.push(&st);
         st.dev = d;
     }
@@ -185,4 +187,42 @@ test "decode on the CPU is the same with one thread or several, bit for bit" {
         defer gpa.free(b);
         try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(a)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b)));
     }
+}
+
+/// Mean KL(p || q) over the positions, and the worst logit difference relative to 1 + |p|.
+fn gap(p: []const f32, q: []const f32) [2]f64 {
+    const kld = @import("kld.zig");
+    var s: f64 = 0;
+    var w: f64 = 0;
+    for (0..n_tok) |i| s += kld.kl(p[i * 320 ..][0..320], q[i * 320 ..][0..320]);
+    for (p, q) |a, b| w = @max(w, @abs(a - b) / (1 + @abs(a)));
+    return .{ s / n_tok, w };
+}
+
+test "with cached experts decode is no further from the original experts than without" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    bf16_experts = true; // the original weights: what both expert paths approximate
+    const truth = try run(&w, null, null, 0, null);
+    bf16_experts = false;
+    defer gpa.free(truth);
+    const cpu = try run(&w, null, null, 0, null);
+    defer gpa.free(cpu);
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    var r: [3][]f32 = undefined;
+    var g: [3][2]f64 = undefined;
+    for (&r, &g, [_]usize{ 0, 2, 8 }) |*o, *e, slots| {
+        o.* = try run(&w, gpu, null, slots, null);
+        e.* = gap(truth, o.*);
+    }
+    defer for (r) |o| gpa.free(o);
+    const t = gap(cpu, r[0]);
+    const x = gap(r[0], r[2]);
+    std.debug.print("mean KL vs the original experts: cache off {e:.3}, 2 slots {e:.3}, every expert {e:.3}; " ++
+        "CPU vs GPU trunk {e:.2}, cache off vs every expert {e:.2}\n", .{ g[0][0], g[1][0], g[2][0], t[0], x[0] });
+    try testing.expect(g[1][0] <= 1.1 * g[0][0] and g[2][0] <= 1.1 * g[0][0]);
 }
