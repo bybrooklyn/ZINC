@@ -181,8 +181,7 @@ pub const Dev = struct {
         no_fuse = std.c.getenv("Q4Z_NO_FUSE") != null;
         d.xc = try makeCache(gpa, gpu, model);
         d.k = try kernels(gpu);
-        if (c.num_k_heads > 64) return error.TooManyKeyHeads;
-        d.cnt = try A.up(d, &@as([64]f32, @splat(0))); // zero bits: zero counts
+        d.cnt = try A.up(d, &@as([64]f32, @splat(0))); // zero bits: zero counts (64 key heads at most)
         return d;
     }
 
@@ -511,7 +510,7 @@ pub const Dev = struct {
         const vd = nv * dv;
         const cd = 2 * key_dim + vd;
         var raw = d.raw;
-        if (dk == 128 and dv == 128 and c.conv_kernel <= 8 and !old_head and !no_fuse) {
+        if (dk == 128 and dv == 128 and c.conv_kernel <= 8 and nk <= 64 and !old_head and !no_fuse) {
             const sl = try d.gpu.slotFor(d.o, vd);
             var p = [_]Ptr{ gd.s, d.raw, gd.conv, gd.hist, d.cnt, gd.a_exp, gd.dt_bias, gd.norm, d.o, if (sl) |x| x.xq else 0, if (sl) |x| x.xs else 0 };
             var u = [_]u32{ @intCast(cd), @intCast(key_dim), @intCast(c.conv_kernel), @intCast(nv / nk) };
