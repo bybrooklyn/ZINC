@@ -67,7 +67,11 @@ pub fn spec(arena: std.mem.Allocator, api: Api, root: Obj, tools: []const Value)
     if (tools.len > 0) switch (choice) {
         .required => return .{ .mode = .tools_required, .g = try schema.fromTools(arena, tools, null) },
         .tool => |name| return .{ .mode = .tools_required, .g = try schema.fromTools(arena, tools, name) },
-        .auto => if (json == null) return .{ .mode = .tools_auto, .g = try schema.fromTools(arena, tools, null) },
+        // not asked for: tools the engine cannot hold (over 64) go unconstrained, no 400
+        .auto => if (json == null) return if (schema.fromTools(arena, tools, null)) |g| .{ .mode = .tools_auto, .g = g } else |e| switch (e) {
+            error.OutOfMemory => e,
+            else => null,
+        },
         .none => {},
     };
     if (json) |j| return .{ .mode = .json, .g = try schema.fromSchema(arena, j.schema) };

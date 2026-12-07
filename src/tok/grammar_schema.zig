@@ -76,7 +76,7 @@ const Compiler = struct {
     fn node(c: *Compiler, v: Value) anyerror!Id {
         c.depth += 1;
         defer c.depth -= 1;
-        if (c.depth > 64) return error.SchemaTooDeep;
+        if (c.depth > 64) return c.add(.{ .kind = .any }); // deeper than this: any value
         if (v != .object) return c.add(.{ .kind = .any });
         const o = v.object;
         if (o.get("$ref")) |r| if (r == .string) return c.ref(r.string);
@@ -126,7 +126,7 @@ const Compiler = struct {
         if (eq(u8, t, "object")) {
             const ps = o.get("properties") orelse return c.add(.{ .kind = .any_obj });
             if (ps != .object or ps.object.count() == 0) return c.add(.{ .kind = .any_obj });
-            if (ps.object.count() > 64) return error.TooManyProperties;
+            if (ps.object.count() > 64) return c.add(.{ .kind = .any_obj }); // too many to track: any keys
             const r = try c.props(ps.object, o.get("required"), false);
             return c.add(.{ .kind = .object, .a = r.a, .b = r.b, .c = r.c });
         }
@@ -156,7 +156,7 @@ const Compiler = struct {
     }
 
     fn enumOf(c: *Compiler, vals: []const Value) !Id {
-        if (vals.len > 64) return error.TooManyEnumValues;
+        if (vals.len > 64) return c.add(.{ .kind = .any });
         const a: u32 = @intCast(c.g.lits.items.len);
         for (vals) |v| {
             var out: std.ArrayList(u8) = .empty;
