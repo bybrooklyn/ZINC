@@ -41,12 +41,17 @@ const max_qd = 1024; // ih * D a block's transposed queries hold
 /// The chunk's selections. Token t (at position p0 + t, iq row t with `stride` floats, the
 /// ih queries first) sees the n_g = (p0+t+1)/gsz groups closed by then; it gets groups
 /// 0..n_g at or under the budget kb, else its top kb (ties to the lower index, ascending),
-/// in sel[t*kb..][0..min(n_g, kb)]. Blocks of L tokens go to the pool; each streams over
-/// key tiles into a heap per token, so no tokens x groups score matrix exists.
+/// in sel[t*kb..][0..min(n_g, kb)]. Blocks of L tokens go to the pool and stream over key
+/// tiles, so no tokens x groups score matrix exists. A token keeps up to 2kb candidates
+/// that beat its running kb-th best and cuts them back to kb when full. Under the order
+/// (score down, index up) the top kb is one set whatever order the groups come in, so with
+/// finite scores (relu sums are) it is the set selectTopK picks.
 pub fn selectChunk(pool: ?*Pool, alloc: std.mem.Allocator, iq: []const f32, stride: usize, keys: []const f32, ih: usize, D: usize, p0: usize, n: usize, gsz: usize, kb: usize, sel: []u32) !void {
     std.debug.assert(ih * D <= max_qd and keys.len >= (p0 + n) / gsz * D);
-    const hs = try alloc.alloc(f32, n * kb); // heap scores, beside the indices in sel
-    defer alloc.free(hs);
+    const cs = try alloc.alloc(f32, n * 2 * kb); // candidate scores
+    defer alloc.free(cs);
+    const ci = try alloc.alloc(u32, n * 2 * kb); // and groups
+    defer alloc.free(ci);
     const Job = struct {
         iq: []const f32,
         stride: usize,
@@ -58,29 +63,34 @@ pub fn selectChunk(pool: ?*Pool, alloc: std.mem.Allocator, iq: []const f32, stri
         gsz: usize,
         kb: usize,
         sel: []u32,
-        hs: []f32,
+        cs: []f32,
+        ci: []u32,
         fn work(p: *anyopaque, b: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
             selectBlock(j, b * L, @min(L, j.n - b * L));
         }
     };
-    var job: Job = .{ .iq = iq, .stride = stride, .keys = keys, .ih = ih, .D = D, .p0 = p0, .n = n, .gsz = gsz, .kb = kb, .sel = sel, .hs = hs };
+    var job: Job = .{ .iq = iq, .stride = stride, .keys = keys, .ih = ih, .D = D, .p0 = p0, .n = n, .gsz = gsz, .kb = kb, .sel = sel, .cs = cs, .ci = ci };
     const blocks = (n + L - 1) / L;
     if (pool) |pl| pl.run(blocks, &job, Job.work) else for (0..blocks) |b| Job.work(&job, b);
 }
 
+const U = @Vector(L, u32);
+
 fn selectBlock(j: anytype, t0: usize, tn: usize) void {
     const kb = j.kb;
     const D = j.D;
-    var ng: [L]usize = undefined;
-    var cnt: [L]usize = @splat(0);
+    var lim: [L]u32 = @splat(0); // a lane takes groups below this (0: it does not score)
+    var gmax: usize = 0;
     for (0..tn) |i| {
-        ng[i] = (j.p0 + t0 + i + 1) / j.gsz;
-        if (ng[i] <= kb) for (j.sel[(t0 + i) * kb ..][0..ng[i]], 0..) |*s, g| {
+        const ng = (j.p0 + t0 + i + 1) / j.gsz;
+        gmax = @max(gmax, ng);
+        if (ng > kb) {
+            lim[i] = @intCast(ng);
+        } else for (j.sel[(t0 + i) * kb ..][0..ng], 0..) |*s, g| {
             s.* = @intCast(g);
-        };
+        }
     }
-    const gmax = ng[tn - 1]; // the last token sees the most
     if (gmax <= kb) return;
 
     var qt: [max_qd]V = undefined; // [h*D + d] lane i = token t0+i
@@ -89,6 +99,10 @@ fn selectBlock(j: anytype, t0: usize, tn: usize) void {
         for (0..tn) |i| v[i] = j.iq[(t0 + i) * j.stride + k];
         qt[k] = v;
     }
+    var cnt: [L]usize = @splat(0);
+    var ts: [L]f32 = @splat(-std.math.inf(f32)); // running kb-th best: take all at first
+    var ti: [L]u32 = @splat(std.math.maxInt(u32));
+    const limv: U = lim;
     const tile = 64;
     var buf: [tile][L]f32 = undefined;
     var g: usize = 0;
@@ -97,14 +111,41 @@ fn selectBlock(j: anytype, t0: usize, tn: usize) void {
         var k: usize = 0;
         while (k + 8 <= gt) : (k += 8) scoreBlock(8, qt[0 .. j.ih * D], j.keys, g + k, j.ih, D, buf[k..][0..8]);
         while (k < gt) : (k += 1) scoreBlock(1, qt[0 .. j.ih * D], j.keys, g + k, j.ih, D, buf[k..][0..1]);
-        for (0..tn) |i| {
-            if (ng[i] <= kb or ng[i] <= g) continue;
-            const hs = j.hs[(t0 + i) * kb ..][0..kb];
-            const hi = j.sel[(t0 + i) * kb ..][0..kb];
-            for (0..@min(gt, ng[i] - g)) |gi| push(hs, hi, &cnt[i], buf[gi][i], @intCast(g + gi));
+        for (0..gt) |gi| {
+            const gg: u32 = @intCast(g + gi);
+            const s: V = buf[gi];
+            const gv: U = @splat(gg);
+            const tsv: V = ts;
+            const tiv: U = ti;
+            const one: U = @splat(1);
+            const zero: U = @splat(0);
+            const beats = @select(u32, s > tsv, one, zero) | (@select(u32, s == tsv, one, zero) & @select(u32, gv < tiv, one, zero));
+            const take = beats & @select(u32, gv < limv, one, zero);
+            if (@reduce(.Or, take) == 0) continue;
+            var bits: @Int(.unsigned, L) = @bitCast(take != zero); // lanes taking it
+            while (bits != 0) : (bits &= bits - 1) {
+                const i = @ctz(bits);
+                const c = (t0 + i) * 2 * kb;
+                j.cs[c + cnt[i]] = buf[gi][i];
+                j.ci[c + cnt[i]] = gg;
+                cnt[i] += 1;
+                if (cnt[i] == 2 * kb) {
+                    cut(j.cs[c..][0..cnt[i]], j.ci[c..][0..cnt[i]], kb);
+                    cnt[i] = kb;
+                    ts[i] = j.cs[c + kb - 1];
+                    ti[i] = j.ci[c + kb - 1];
+                }
+            }
         }
     }
-    for (0..tn) |i| if (ng[i] > kb) std.mem.sort(u32, j.sel[(t0 + i) * kb ..][0..kb], {}, std.sort.asc(u32));
+    for (0..tn) |i| {
+        if (lim[i] == 0) continue;
+        const c = (t0 + i) * 2 * kb;
+        cut(j.cs[c..][0..cnt[i]], j.ci[c..][0..cnt[i]], kb);
+        const out = j.sel[(t0 + i) * kb ..][0..kb];
+        @memcpy(out, j.ci[c..][0..kb]);
+        std.mem.sort(u32, out, {}, std.sort.asc(u32));
+    }
 }
 
 /// Scores of groups g..g+nb for every lane, summed exactly as scoreGroups sums them.
@@ -123,45 +164,39 @@ inline fn scoreBlock(comptime nb: usize, qt: []const V, keys: []const f32, g: us
     inline for (0..nb) |k| out[k] = sum[k] * inv;
 }
 
-/// Group a (score sa) ranks below group b.
+/// Group a (score sa) ranks below group b; no two groups tie, their indices differ.
 fn worse(sa: f32, a: u32, sb: f32, b: u32) bool {
     return sa < sb or (sa == sb and a > b);
 }
 
-/// math.selectTopK fed one group at a time: the same heap steps on the same scores.
-fn push(hs: []f32, hi: []u32, cnt: *usize, s: f32, g: u32) void {
-    const k = hs.len;
-    if (cnt.* < k) {
-        hs[cnt.*] = s;
-        hi[cnt.*] = g;
-        cnt.* += 1;
-        if (cnt.* == k) {
-            var i = k / 2;
-            while (i > 0) {
-                i -= 1;
-                siftDown(hs, hi, i);
-            }
+/// Quickselect: the kb best candidates to the front, the kb-th best at kb-1.
+fn cut(cs: []f32, ci: []u32, kb: usize) void {
+    const p = kb - 1;
+    var lo: usize = 0;
+    var hi: usize = cs.len;
+    while (hi - lo > 1) {
+        swap(cs, ci, lo + (hi - lo) / 2, hi - 1);
+        const ps = cs[hi - 1];
+        const pi = ci[hi - 1];
+        var st = lo;
+        for (lo..hi - 1) |x| { // branchless Lomuto: swap always, keep it if it beats the pivot
+            const xs = cs[x];
+            const xi = ci[x];
+            cs[x] = cs[st];
+            ci[x] = ci[st];
+            cs[st] = xs;
+            ci[st] = xi;
+            st += @intFromBool(ps < xs) | (@intFromBool(ps == xs) & @intFromBool(pi > xi));
         }
-    } else if (worse(hs[0], hi[0], s, g)) {
-        hs[0] = s;
-        hi[0] = g;
-        siftDown(hs, hi, 0);
+        swap(cs, ci, st, hi - 1);
+        if (st == p) return;
+        if (st < p) lo = st + 1 else hi = st;
     }
 }
 
-fn siftDown(hs: []f32, hi: []u32, start: usize) void {
-    var i = start;
-    while (true) {
-        var m = i;
-        const l = 2 * i + 1;
-        const r = l + 1;
-        if (l < hs.len and worse(hs[l], hi[l], hs[m], hi[m])) m = l;
-        if (r < hs.len and worse(hs[r], hi[r], hs[m], hi[m])) m = r;
-        if (m == i) return;
-        std.mem.swap(f32, &hs[i], &hs[m]);
-        std.mem.swap(u32, &hi[i], &hi[m]);
-        i = m;
-    }
+fn swap(cs: []f32, ci: []u32, a: usize, b: usize) void {
+    std.mem.swap(f32, &cs[a], &cs[b]);
+    std.mem.swap(u32, &ci[a], &ci[b]);
 }
 
 /// The per-token path (attn.core) for each token of a chunk.
