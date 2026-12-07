@@ -68,7 +68,7 @@ fn read(pool: *Pool, l: bpx.Layer, sel: []const u32, parts: usize) void {
         }
         fn gateUp(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
-            const m = &j.l.gu[j.sel[i / j.parts]];
+            const m = &j.l.gu[j.sel[i / j.parts]].asBp3();
             const t0 = i % j.parts * m.n_row_tiles / j.parts;
             const v = bpx.bp3Tiles(m, t0, (i % j.parts + 1) * m.n_row_tiles / j.parts);
             j.sumBytes(v.planes, v.n_row_tiles * v.n_groups * bp3.tile_bytes);
@@ -76,7 +76,7 @@ fn read(pool: *Pool, l: bpx.Layer, sel: []const u32, parts: usize) void {
         }
         fn down(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
-            const m = &j.l.dn[j.sel[i / j.parts]];
+            const m = &j.l.dn[j.sel[i / j.parts]].asQ4();
             const t0 = i % j.parts * m.n_row_tiles / j.parts;
             const v = bpx.q4Tiles(m, t0, (i % j.parts + 1) * m.n_row_tiles / j.parts);
             j.sumBytes(v.nibbles, v.n_row_tiles * v.n_groups * q4.tile_bytes);

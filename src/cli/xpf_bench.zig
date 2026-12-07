@@ -47,8 +47,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     defer r.pool.destroy();
     for (0..LH) |li| {
         const h = try bpx.layerAt(gpa, bytes, lay, li, null);
-        for (h.gu) |g| @memset(g.scales_f16[0 .. g.rows * g.n_groups], @bitCast(@as(f16, 0.01)));
-        for (h.dn) |d| @memset(d.scales_f16[0 .. d.rows * d.n_groups], @bitCast(@as(f16, 0.01)));
+        for (h.gu) |g| @memset(g.scales[0 .. g.rows * g.n_groups], @bitCast(@as(f16, 0.01)));
+        for (h.dn) |d| @memset(d.scales[0 .. d.rows * d.n_groups], @bitCast(@as(f16, 0.01)));
         var i = li;
         while (i < L) : (i += LH) r.layers[i] = h;
     }
