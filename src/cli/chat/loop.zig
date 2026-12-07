@@ -87,6 +87,7 @@ fn readLine(c: *Chat, ed: *ed_zig.Editor, view: *View, poller: *term.Poller, lis
                 .submit, .eof => |a| {
                     try poller.typeahead.insertSlice(c.gpa, 0, chunk[i + 1 ..]);
                     try view.finish(out, ed.line());
+                    try out.flush(); // Enter shows at once, not with the first token
                     return a;
                 },
                 .cancel => {
