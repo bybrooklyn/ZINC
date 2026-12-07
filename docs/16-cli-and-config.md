@@ -2,7 +2,26 @@
 
 One binary, `quarry`, no daemon, no network, no plugin system. Every command either measures something or refuses to.
 
-**Superseded 2026-12-06.** The binary is `q4z` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `tokenize`, `preflight`, `pull`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench`, `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`. Options are flags and environment variables (`Q4Z_*`), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below only `preflight`, `inspect` and a `.qpk`-writing `pack` were built; the exit-code table matches `src/config.zig`. Kept as the original spec.
+**Superseded 2026-12-06.** The binary is `q4z` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `tokenize`, `preflight`, `pull`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench`, `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`, `opencode`. Options are flags and environment variables (`Q4Z_*`), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below only `preflight`, `inspect` and a `.qpk`-writing `pack` were built; the exit-code table matches `src/config.zig`. Kept as the original spec.
+
+## 0. What is built: environment variables and request options (2026-12-06)
+
+| Variable | Effect |
+|---|---|
+| `Q4Z_EXPERTS_RAM` | `0`: keep the experts file mapped; `1`: copy it into anonymous RAM even on a small machine. Default: copy when `mlock` fails and RAM >= file + 8 GB. |
+| `Q4Z_NO_MLOCK` | Do not try to lock the experts in RAM. |
+| `Q4Z_GPU_WEIGHTS` | `bf16` or `q8` for the trunk in VRAM; default int8 when bf16 does not fit. |
+| `Q4Z_GPU_ACT8` | `0`: float activations into the int8 matvecs (default int8, per 64). |
+| `Q4Z_NO_DEVSTEP` | Decode with host copies per matvec instead of the GPU-resident trunk. |
+| `Q4Z_NO_DEVPREFILL` | Prefill on the host path. |
+| `Q4Z_NO_GRAPHS` | No CUDA graphs. |
+| `Q4Z_XCACHE_MB` | VRAM expert cache size; `0` off. Default: free VRAM minus 700 MB, at most 3 GB. |
+| `Q4Z_GPU_PROF` | `1`: time every kernel (graphs off), print totals per kernel and matrix shape. |
+| `Q4Z_PIN` | `1`: pin pool workers to physical cores. |
+| `Q4Z_SERIAL_SHARED`, `Q4Z_OLD_GDN_HEAD` | A/B switches: shared expert after the routed ones; two-pass GDN head kernel. |
+| `Q4Z_MIN_EXPERT_W`, `Q4Z_ROUTE_HIST` | `kld` only: dynamic top-k threshold (a dead end, `21`); routing histogram. |
+
+`serve` (OpenAI chat, Anthropic messages, Responses): `max_tokens` (default 8192), `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop` / `stop_sequences` (up to 8; the stop text is not sent; Anthropic reports `stop_reason: stop_sequence`), tools, reasoning effort. Images are refused with 400.
 
 ## 1. Commands
 
