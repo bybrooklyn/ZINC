@@ -28,7 +28,22 @@ pub const Ple = struct {
     conv: []const f32, // [hc*H * K]
     kernel: usize,
     dilation: usize,
+    recode: ?rowq.Codec = null, // BF16 rows go through this codec as read (setRecode)
 };
+
+const max_recode_bytes = 4096;
+
+/// BF16 rows are encoded with `codec` and decoded again as read: the values a package with
+/// that codec's tables gives, without building one (ZINC_PLE_CODEC). Null turns it off.
+pub fn setRecode(p: *Ple, codec: ?rowq.Codec) error{ HasTables, RowTooWide }!void {
+    const cd = codec orelse {
+        p.recode = null;
+        return;
+    };
+    if (p.tables.len != 0) return error.HasTables;
+    if (cd.rowBytes(p.row_dim) > max_recode_bytes) return error.RowTooWide;
+    p.recode = cd;
+}
 
 pub const PleState = struct {
     hist: []u32, // [ngram_size - 1] previous tokens, most recent first
@@ -81,7 +96,13 @@ fn gatherWith(c: *const Config, st: *const State, p: *const Ple, hist: []const u
 /// Global row r of the n-gram table, decoded.
 fn readRow(st: *const State, p: *const Ple, r: usize, out: []f32) void {
     const s = r / p.rows_per_shard;
-    if (p.tables.len != 0) p.tables[s].row(r % p.rows_per_shard, out) else st.weightRow(p.shards[s], r % p.rows_per_shard, out);
+    if (p.tables.len != 0) return p.tables[s].row(r % p.rows_per_shard, out);
+    st.weightRow(p.shards[s], r % p.rows_per_shard, out);
+    const cd = p.recode orelse return;
+    var buf: [max_recode_bytes]u8 = undefined;
+    const raw = buf[0..cd.rowBytes(out.len)];
+    rowq.encodeRow(cd, out, raw);
+    rowq.decodeRow(cd, raw, out);
 }
 
 /// The shards row-encoded with `codec`, for `Ple.tables`. Free with freeTables.

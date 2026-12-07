@@ -129,6 +129,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // long prompts' states go to ~/.zinc/cache, keyed to these weights and experts file
     var vh = std.hash.Wyhash.init(engine.xfile.fingerprint(&model));
     vh.update(xbytes[0..@min(xbytes.len, 4096)]);
+    for (model.layers) |*l| if (l.ple) |p| if (p.recode) |c| vh.update(@tagName(c)); // ZINC_PLE_CODEC
     settings.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/{s}/cache", .{ home, config.dataDirName(io, home) }), .variant = vh.final() };
     settings.gpu = gpu;
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);

@@ -269,6 +269,10 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     // a package brings its experts; reference logits need the original weights
     if (comparing and o.experts == null and !load.isPackage(&ckpt)) return bad(out);
     if (saving) load.needRaw(&ckpt, "kld --save", out) catch return fail(out);
+    if (saving and !std.mem.eql(u8, @import("gate.zig").pleCodec(&model), "bf16")) {
+        try out.print("zinc kld: the reference needs BF16 PLE rows (unset ZINC_PLE_CODEC)\n", .{});
+        return fail(out);
+    }
 
     var ref: []const u8 = &.{};
     var positions: usize = 0;

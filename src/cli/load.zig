@@ -3,6 +3,8 @@ const config = @import("../config.zig");
 const engine = @import("../engine/model.zig");
 const Format = engine.qmat.Format;
 const mount = @import("../zir/mount.zig");
+const ple = @import("../engine/ple.zig");
+const rowq = @import("../quant/rowq.zig");
 
 pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []const []const u8) ?[]u8 {
     for (names) |n| {
@@ -48,14 +50,32 @@ pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: 
         try out.print("zinc: no config.json in '{s}'\n", .{dir});
         return error.FileNotFound;
     };
-    const m = engine.Model.init(gpa, ckpt, cfg) catch |e| {
+    var m = engine.Model.init(gpa, ckpt, cfg) catch |e| {
         try out.print("zinc: cannot load the model: {s} ({s})\n", .{ @errorName(e), engine.diag.last });
         return e;
     };
+    errdefer m.deinit();
+    try pleCodecEnv(&m, out);
     if (isPackage(ckpt)) for ([_][]const u8{ "vision", "mtp" }) |c| {
         if (!mount.present(ckpt, c)) try out.print("zinc: the package has no {s} component\n", .{c});
     };
     return m;
+}
+
+/// ZINC_PLE_CODEC=q8|q4 (q8g128|q4g32): BF16 PLE rows go through that row codec as read,
+/// the values a package with those tables gives (so zinc kld can compare without one).
+fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
+    const v = std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse return);
+    if (v.len == 0 or std.mem.eql(u8, v, "bf16")) return;
+    const codec = rowq.Codec.parse(v) orelse {
+        try out.print("zinc: ZINC_PLE_CODEC={s}: use q8, q4 or bf16\n", .{v});
+        return error.InvalidArgument;
+    };
+    for (m.layers) |*l| if (l.ple) |*p| ple.setRecode(p, codec) catch |e| {
+        try out.print("zinc: ZINC_PLE_CODEC: {s} (a package's PLE tables are used as they are)\n", .{@errorName(e)});
+        return e;
+    };
+    try out.print("zinc: PLE rows re-encoded as {s} when read (ZINC_PLE_CODEC)\n", .{@tagName(codec)});
 }
 
 /// The experts file to use: `flag` if given ("none" means the original BF16 experts),

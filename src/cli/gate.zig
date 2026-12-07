@@ -41,9 +41,12 @@ pub fn freeResults(gpa: std.mem.Allocator, rs: []kld.Result) void {
     gpa.free(rs);
 }
 
-/// The PLE rows' codec: a table codec, else bf16.
+/// The PLE rows' codec: a table's or ZINC_PLE_CODEC's, else bf16.
 pub fn pleCodec(model: *const engine.Model) []const u8 {
-    for (model.layers) |*l| if (l.ple) |p| if (p.tables.len > 0) return @tagName(p.tables[0].codec);
+    for (model.layers) |*l| if (l.ple) |p| {
+        if (p.tables.len > 0) return @tagName(p.tables[0].codec);
+        if (p.recode) |c| return @tagName(c);
+    };
     return "bf16";
 }
 
