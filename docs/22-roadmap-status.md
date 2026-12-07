@@ -54,6 +54,7 @@ listed separately; nothing below is claimed faster until measured.
 | KC-04, KV-08 (paged cache, prefix sharing, release) | done (CPU): 256-token refcounted pages, copy-on-write, snapshots fork page tables, reset returns pages; bit-identical logits; overhead vs contiguous: BF16 +5-11% at the decode budget (2048 of 32K tokens), NVFP4 ~1%; most of the BF16 cost is lost 2 MB huge pages (carving pages from 2 MB blocks is the follow-up); index keys are paged too (256 a page, forked by snapshots; tiled scoring unchanged in speed) |
 | KC-02 (GPU KV kernels) | open (attention runs on the CPU) |
 | Test hygiene: `Q4Z_KV` applied to every test State | fixed: test builds ignore it; NVFP4 tests set the codec themselves |
+| API-04 (per-client state) | done: `--sessions N` (default 3) slots, each its own State/history/snapshot; a request goes to the slot whose history is the longest exact token prefix (images matched), else a free or the least recently used slot; a RAM budget (half the free RAM after load, 1..N full --ctx conversations) evicts LRU slots; /health lists slots. Alternating agents keep their prefixes. Slots share no KV pages yet. |
 | Clean TCP close while queued (API-03 gap) | open by choice: POLLRDHUP would also catch clients that half-close after sending (tried; it broke such a client); streams notice on their next write |
 
 ## Model features
