@@ -188,6 +188,7 @@ pub const AttnDev = struct {
             const as = &ls.attn.?;
             if (as.k.len != n or as.v.len != n or as.groups.len != n / m.gsz or as.tail_n != n % m.gsz) return error.KvMismatch;
         };
+        try a.gpu.segEnd(); // allocating and copying sync the stream: no capture open
         if (n + more > a.cap) {
             a.dropMirror();
             const room = @max(min_room, n / 4);

@@ -18,7 +18,7 @@ const usage =
 ;
 
 /// Compare the model with each reference, from a fresh state each. Caller frees the results.
-pub fn measure(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, fp: u64, refs: []const []const u8, progress: ?*std.Io.Writer) ![]kld.Result {
+pub fn measure(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, fp: u64, refs: []const []const u8, progress: ?kld.Progress) ![]kld.Result {
     const rs = try gpa.alloc(kld.Result, refs.len);
     var n: usize = 0;
     errdefer {
@@ -31,7 +31,7 @@ pub fn measure(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.S
         if (st.dev) |d| try d.push(st);
         rs[n] = try kld.compare(gpa, model, st, ref, fp, progress);
         n += 1;
-        if (progress) |p| try p.writeAll("\n");
+        if (progress) |p| try p.out.writeAll("\n");
     }
     return rs;
 }
@@ -41,9 +41,12 @@ pub fn freeResults(gpa: std.mem.Allocator, rs: []kld.Result) void {
     gpa.free(rs);
 }
 
-/// The PLE rows' codec: a table codec, else bf16.
+/// The PLE rows' codec: a table's or ZINC_PLE_CODEC's, else bf16.
 pub fn pleCodec(model: *const engine.Model) []const u8 {
-    for (model.layers) |*l| if (l.ple) |p| if (p.tables.len > 0) return @tagName(p.tables[0].codec);
+    for (model.layers) |*l| if (l.ple) |p| {
+        if (p.tables.len > 0) return @tagName(p.tables[0].codec);
+        if (p.recode) |c| return @tagName(c);
+    };
     return "bf16";
 }
 
@@ -137,7 +140,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer if (dev) |d| d.deinit();
     st.dev = dev;
 
-    const rs = try measure(gpa, &model, &st, fp, refs, out);
+    const rs = try measure(gpa, &model, &st, fp, refs, .{ .io = io, .out = out });
     defer freeResults(gpa, rs);
     const rep = try check.build(arena, gpa, names.items, paths, rs, &th);
     const meta: report.Meta = .{
