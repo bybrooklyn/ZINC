@@ -133,6 +133,8 @@ pub const Dev = struct {
         d.host_y = try gpa.alloc(f32, H);
         // one graph per run of launches between copies (Q4Z_NO_GRAPHS=1: plain launches)
         gpu.graphs_on = hal.Backend.graphsAvailable() and std.c.getenv("Q4Z_NO_GRAPHS") == null;
+        // int8 activations into the int8 matvecs (Q4Z_GPU_ACT8=0: float activations)
+        gpu.act8 = if (std.c.getenv("Q4Z_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         d.k = .{
             .rms = try gpu.func("k_group_rms"),
             .rank = try gpu.func("k_rank_act"),
@@ -278,6 +280,7 @@ pub const Dev = struct {
         var eps: f32 = c.rms_norm_eps;
         var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &group, &eps };
         try d.gpu.launch(d.k.rms, .{ hc, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        try d.gpu.quantX(d.normed, H * hc);
         try d.gpu.mvDev(h.down, d.normed, d.rank);
         if (with_inject) try d.gpu.mvDev(h.inject.?, d.normed, d.inj);
         var rank = d.rank;
@@ -285,6 +288,7 @@ pub const Dev = struct {
         var inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(hc));
         var p2 = [_]?*anyopaque{ &rank, &nr, &inv_hc };
         try d.gpu.launch(d.k.rank, grid(nr), .{ 256, 1, 1 }, 0, &p2);
+        try d.gpu.quantX(d.rank, nr);
         try d.gpu.mvDev(h.up, d.rank, d.gate);
         var gate = d.gate;
         var x = d.xl;
@@ -292,6 +296,7 @@ pub const Dev = struct {
         var hcc = hc;
         var p3 = [_]?*anyopaque{ &normed, &gate, &x, &hh, &hcc };
         try d.gpu.launch(d.k.mix, grid(H), .{ 256, 1, 1 }, 0, &p3);
+        try d.gpu.quantX(d.xl, H);
         if (with_inject) {
             var inj = d.inj;
             var p4 = [_]?*anyopaque{ &inj, &hcc };
@@ -355,6 +360,7 @@ pub const Dev = struct {
         var ph = [_]?*anyopaque{ &s, &qp, &kp, &vp, &z, &a, &b, &aexp, &dtb, &nw, &o, &dku, &dvu, &rep, &eps, &gs };
         const hb: u32 = @intCast(std.mem.alignForward(usize, dv, 32));
         try d.gpu.launch(d.k.head, .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
+        try d.gpu.quantX(d.o, vd);
         try d.gpu.mvDev(g.out, d.o, d.y);
     }
 
@@ -396,6 +402,7 @@ pub const Dev = struct {
                     const ao = st.attn_out[0..q_dim];
                     try attn.core(c, st, a, &ls.attn.?, li, hp[0 .. 2 * q_dim], hp[2 * q_dim ..][0..kv_dim], hp[2 * q_dim + kv_dim ..][0..kv_dim], hp[2 * q_dim + 2 * kv_dim ..][0..idn], ao);
                     try gpu.put(d.aout, ao);
+                    try gpu.quantX(d.aout, q_dim);
                     try gpu.mvDev(a.o, d.aout, d.y);
                 },
             }
@@ -413,6 +420,7 @@ pub const Dev = struct {
             var S: u32 = @intCast(c.shared_inter);
             var p1 = [_]?*anyopaque{ &sg, &su, &S };
             try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &p1);
+            try gpu.quantX(d.sg, S);
             try gpu.mvDev(m.sh_down, d.sg, d.shy);
             try gpu.get(d.host_xl[0 .. H + E], d.xl);
             const t0 = Gpu.now();

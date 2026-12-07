@@ -343,3 +343,54 @@ extern "C" __global__ void k_add_scaled_sig(float *y, const float *sh, const flo
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += sigm(scale[0]) * sh[i];
 }
+
+// ---- int8 weights x int8 activations (dp4a): activation traffic equals weight traffic ----
+
+// x as int8 with one f32 scale per 64 (one warp per group of 64; 2 values a lane).
+extern "C" __global__ void k_quant_x(const float *x, signed char *xq, float *xs, unsigned cols) {
+    unsigned g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (g * 64 >= cols) return;
+    float a = x[g * 64 + lane], b = x[g * 64 + 32 + lane];
+    float m = fmaxf(fabsf(a), fabsf(b));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    float s = m / 127.f, inv = m > 0.f ? 127.f / m : 0.f;
+    xq[g * 64 + lane] = (signed char)__float2int_rn(a * inv);
+    xq[g * 64 + 32 + lane] = (signed char)__float2int_rn(b * inv);
+    if (lane == 0) xs[g] = s;
+}
+
+__device__ __forceinline__ float rowPartQ8Q8(const unsigned char *w, const signed char *xq, const float *xs, size_t row, unsigned cols, unsigned t, unsigned n) {
+    const unsigned char *r = w + row * q8RowBytes(cols);
+    const __half *sc = (const __half *)(r + cols);
+    float acc = 0.f;
+    for (unsigned j = t; j < cols / 16; j += n) {
+        int4 v = ((const int4 *)r)[j];
+        int4 a = ((const int4 *)xq)[j];
+        int d = __dp4a(v.x, a.x, 0);
+        d = __dp4a(v.y, a.y, d);
+        d = __dp4a(v.z, a.z, d);
+        d = __dp4a(v.w, a.w, d);
+        acc += __half2float(sc[j / 4]) * xs[j / 4] * (float)d;
+    }
+    return acc;
+}
+
+extern "C" __global__ void mv_warp_q8q8(const unsigned char *w, const signed char *xq, const float *xs, float *y, unsigned rows, unsigned cols) {
+    unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    float s = warpSum(rowPartQ8Q8(w, xq, xs, row, cols, lane, 32));
+    if (lane == 0) y[row] = s;
+}
+
+extern "C" __global__ void mv_block_q8q8(const unsigned char *w, const signed char *xq, const float *xs, float *y, unsigned rows, unsigned cols) {
+    (void)rows;
+    __shared__ float part[8];
+    float s = warpSum(rowPartQ8Q8(w, xq, xs, blockIdx.x, cols, threadIdx.x, blockDim.x));
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x / 32] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        s = threadIdx.x < blockDim.x / 32 ? part[threadIdx.x] : 0.f;
+        s = warpSum(s);
+        if (threadIdx.x == 0) y[blockIdx.x] = s;
+    }
+}

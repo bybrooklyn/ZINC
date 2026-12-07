@@ -76,6 +76,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return fail(out);
     defer if (gpu) |g| g.deinit();
     st.gpu = gpu;
+    // measure what decode runs: the GPU-resident trunk when it is available
+    const dev = gpu_opt.devstep(gpa, gpu, &model, out);
+    defer if (dev) |d| d.deinit();
+    st.dev = dev;
 
     const V = model.cfg.vocab_size;
     if (saving) {

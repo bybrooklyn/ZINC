@@ -39,12 +39,18 @@ pub const Gpu = struct {
     sig: u64 = 0,
     pend: std.ArrayList(Pending) = .empty,
     replays: u64 = 0,
+    // int8 activations for int8 weights (dp4a): set by the device step
+    act8: bool = false,
+    xslots: [8]XSlot = undefined,
+    n_xslots: usize = 0,
+    k8: ?[3]hal.Func = null, // k_quant_x, mv_warp_q8q8, mv_block_q8q8 (looked up once)
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
     const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, host_row: usize = 0, dev_row: usize = 0 };
     const Hit = struct { dev: hal.DevPtr, q8: bool };
     const Seg = struct { exec: ?*anyopaque = null, sig: u64 = 0 };
+    const XSlot = struct { src: hal.DevPtr, cols: usize, xq: hal.DevPtr, xs: hal.DevPtr };
     const max_params = 20;
     const Pending = struct { f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, n: usize, vals: [max_params]u64 };
 
@@ -71,6 +77,10 @@ pub const Gpu = struct {
     }
 
     pub fn deinit(self: *Gpu) void {
+        for (self.xslots[0..self.n_xslots]) |x| {
+            B.free(x.xq);
+            B.free(x.xs);
+        }
         for (self.segs.items) |sg| B.graphDestroy(sg.exec);
         self.segs.deinit(self.gpa);
         self.pend.deinit(self.gpa);
@@ -362,9 +372,52 @@ pub const Gpu = struct {
         try self.pend.append(self.gpa, pl);
     }
 
+    /// Quantize the device vector x (cols floats) to int8 per 64 for the int8 matvecs that
+    /// read it next. Call after every write to x; a no-op unless act8.
+    fn act8Funcs(self: *Gpu) ![3]hal.Func {
+        if (self.k8 == null) self.k8 = .{ try self.func("k_quant_x"), try self.func("mv_warp_q8q8"), try self.func("mv_block_q8q8") };
+        return self.k8.?;
+    }
+
+    pub fn quantX(self: *Gpu, x: hal.DevPtr, cols: usize) !void {
+        if (!self.act8 or cols % 64 != 0) return;
+        const slot = for (self.xslots[0..self.n_xslots]) |*sl| {
+            if (sl.src == x and sl.cols == cols) break sl;
+        } else blk: {
+            if (self.n_xslots == self.xslots.len) return;
+            const sl = &self.xslots[self.n_xslots];
+            sl.* = .{ .src = x, .cols = cols, .xq = try B.alloc(cols), .xs = try B.alloc(cols / 64 * 4) };
+            self.n_xslots += 1;
+            break :blk sl;
+        };
+        var px = x;
+        var pq = slot.xq;
+        var ps = slot.xs;
+        var c: u32 = @intCast(cols);
+        var params = [_]?*anyopaque{ &px, &pq, &ps, &c };
+        const groups: u32 = @intCast(cols / 64);
+        try self.launch((try self.act8Funcs())[0], .{ (groups + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    }
+
     /// y = m x with x and y in VRAM; no copy, no wait. `m` must be resident.
     pub fn mvDev(self: *Gpu, m: Mat, x: hal.DevPtr, y: hal.DevPtr) !void {
         const w = self.findHit(m) orelse return error.NotResident;
+        if (w.q8 and self.act8) {
+            for (self.xslots[0..self.n_xslots]) |sl| {
+                if (sl.src != x or sl.cols != m.cols) continue;
+                var pw = w.dev;
+                var pq = sl.xq;
+                var ps = sl.xs;
+                var py = y;
+                var rows: u32 = @intCast(m.rows);
+                var cols: u32 = @intCast(m.cols);
+                var params = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols };
+                if (m.rows >= warp_rows_min) {
+                    return self.launch((try self.act8Funcs())[1], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+                }
+                return self.launch((try self.act8Funcs())[2], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+            }
+        }
         var pw = w.dev;
         var px = x;
         var py = y;
