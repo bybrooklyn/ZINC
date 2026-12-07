@@ -74,6 +74,25 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   .fd }, sink) !loop.Outcome` with the model held (`http.lockModel`/`unlockModel`). The Outcome
   has content, reasoning, steps, client_calls, ids (the conversation's tokens), finish().
   Settings come from `tools.settings.source` (a function the settings store sets).
+- A client that cannot see `tool_approval` (a non-streamed request) gets calls that need
+  approval refused at once (`tool_end` summary "Needs approval ..."), never a silent wait.
+- Request `stop` strings and `reasoning_format: "none"` work as on the plain path. Errors before
+  the first event (bad request, context too long) are a 4xx, not a stream.
+- `Step.text` is the whole result the model saw (not in `tool_end`): the conversations store
+  keeps it so a later turn can resend it (as an assistant `tool_calls` message plus a `tool`
+  message, the OpenAI shape the template renders). `Request.tainted` carries the injection
+  policy across turns (set it when stored history holds untrusted content).
+- Uploads: `X-Filename` is URL-decoded; a relative path (folder uploads, one file each) is kept
+  and recreated in the workspace; `..` and absolute paths are refused (base name kept). Bodies are
+  capped by the 16 MiB request limit. Workspace writes go through `RESOLVE_BENEATH`, so a symlink
+  left by run_code cannot lead out.
+- Approval ids are unique for the server's life: `/v1` turns approve with the id alone
+  (`conversation` may be omitted or "").
+- `GET /zinc/mcp/tools` → `[{server, name, description, schema}]`, from the registered
+  `mcp__<server>__<tool>` entries (filled once mcp.zig registers its servers).
+- Choices to review: "always" also skips the untrusted-content gate for that tool; pasted URLs
+  are fetched without approval even in manual mode; zn serve's e2e test runs `--no-tools`
+  (the guard and schemas overflow its 2048-token character-level context).
 - run_code and MCP use `src/tools/sandbox_stub.zig` / `mcp_stub.zig` until `sandbox.zig` and
   `mcp.zig` land; `builtins.addMcp(reg, arena, server, client)` registers `mcp__<server>__<tool>`.
 
