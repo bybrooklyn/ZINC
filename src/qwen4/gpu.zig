@@ -59,7 +59,7 @@ pub const Gpu = struct {
     const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, host_row: usize = 0, dev_row: usize = 0 };
     const Hit = struct { dev: hal.DevPtr, q8: bool };
     const Seg = struct { exec: ?*anyopaque = null, sig: u64 = 0 };
-    const XSlot = struct { src: hal.DevPtr, cols: usize, xq: hal.DevPtr, xs: hal.DevPtr };
+    pub const XSlot = struct { src: hal.DevPtr, cols: usize, xq: hal.DevPtr, xs: hal.DevPtr };
     const max_params = 20;
     const Pending = struct { f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, n: usize, vals: [max_params]u64 };
 
@@ -88,6 +88,7 @@ pub const Gpu = struct {
 
     pub fn deinit(self: *Gpu) void {
         prof.report();
+        if (prof.on) for (self.xslots[0..self.n_xslots]) |x| std.debug.print("xslot cols {d}\n", .{x.cols});
         for (self.xslots[0..self.n_xslots]) |x| {
             B.free(x.xq);
             B.free(x.xs);
@@ -412,17 +413,22 @@ pub const Gpu = struct {
         return self.k8.?;
     }
 
+    /// The int8 slot for x (made on first use); null without act8 or a free slot. A kernel
+    /// that fills it itself (fused quantization) uses this instead of quantX.
+    pub fn slotFor(self: *Gpu, x: hal.DevPtr, cols: usize) !?*XSlot {
+        if (!self.act8 or cols % 64 != 0) return null;
+        for (self.xslots[0..self.n_xslots]) |*sl| {
+            if (sl.src == x and sl.cols == cols) return sl;
+        }
+        if (self.n_xslots == self.xslots.len) return null;
+        const sl = &self.xslots[self.n_xslots];
+        sl.* = .{ .src = x, .cols = cols, .xq = try B.alloc(cols), .xs = try B.alloc(cols / 64 * 4) };
+        self.n_xslots += 1;
+        return sl;
+    }
+
     pub fn quantX(self: *Gpu, x: hal.DevPtr, cols: usize) !void {
-        if (!self.act8 or cols % 64 != 0) return;
-        const slot = for (self.xslots[0..self.n_xslots]) |*sl| {
-            if (sl.src == x and sl.cols == cols) break sl;
-        } else blk: {
-            if (self.n_xslots == self.xslots.len) return;
-            const sl = &self.xslots[self.n_xslots];
-            sl.* = .{ .src = x, .cols = cols, .xq = try B.alloc(cols), .xs = try B.alloc(cols / 64 * 4) };
-            self.n_xslots += 1;
-            break :blk sl;
-        };
+        const slot = (try self.slotFor(x, cols)) orelse return;
         var px = x;
         var pq = slot.xq;
         var ps = slot.xs;

@@ -649,3 +649,68 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_head1(float *S_all, cons
         o_all[h * 128 + j] = normw[j] * (o * inv) * gate;
     }
 }
+
+// k_group_rms then k_quant_x in one launch: 1024 threads a group; each warp normalizes 64
+// values at a time and writes them, their int8 copy and its scale.
+extern "C" __global__ void __launch_bounds__(1024) k_group_rms_q(const float *x, const float *w, float *out, signed char *xq, float *xs,
+                                                                 unsigned group, float eps, unsigned wmod) {
+    size_t o = (size_t)blockIdx.x * group;
+    const float *g = x + o;
+    const float *ww = w + (size_t)(blockIdx.x % wmod) * group;
+    float ss = 0.f;
+    for (unsigned i = threadIdx.x; i < group; i += blockDim.x) ss += g[i] * g[i];
+    float inv = rsqrtf(blockSum(ss) / group + eps);
+    unsigned lane = threadIdx.x & 31, wp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    for (unsigned c = wp; c * 64 < group; c += nw) {
+        unsigned i0 = c * 64 + lane, i1 = i0 + 32;
+        float a = g[i0] * inv * ww[i0], b = g[i1] * inv * ww[i1];
+        out[o + i0] = a;
+        out[o + i1] = b;
+        float m = fmaxf(fabsf(a), fabsf(b));
+        for (int s = 16; s > 0; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+        float iv = m > 0.f ? 127.f / m : 0.f;
+        xq[o + i0] = (signed char)__float2int_rn(a * iv);
+        xq[o + i1] = (signed char)__float2int_rn(b * iv);
+        if (lane == 0) xs[o / 64 + c] = m / 127.f;
+    }
+}
+
+// Write a, b (values base+lane, base+32+lane of x) and their int8 copy with a scale per 64.
+__device__ __forceinline__ void put64q(float *out, signed char *xq, float *xs, unsigned base, unsigned lane, float a, float b) {
+    out[base + lane] = a;
+    out[base + 32 + lane] = b;
+    float m = fmaxf(fabsf(a), fabsf(b));
+    for (int s = 16; s > 0; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+    float iv = m > 0.f ? 127.f / m : 0.f;
+    xq[base + lane] = (signed char)__float2int_rn(a * iv);
+    xq[base + 32 + lane] = (signed char)__float2int_rn(b * iv);
+    if (lane == 0) xs[base / 64] = m / 127.f;
+}
+
+// fused versions of k_rank_act, k_mix (one token) and k_silu_mul, each followed by k_quant_x;
+// one warp per 64 values, n a multiple of 64
+extern "C" __global__ void k_rank_act_q(float *r, signed char *xq, float *xs, unsigned n, float inv_hc) {
+    unsigned g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (g * 64 >= n) return;
+    unsigned b0 = g * 64;
+    put64q(r, xq, xs, b0, lane, siluf(r[b0 + lane] * inv_hc), siluf(r[b0 + 32 + lane] * inv_hc));
+}
+
+extern "C" __global__ void k_mix_q(const float *normed, const float *gate, float *out, signed char *xq, float *xs, unsigned H, unsigned hc) {
+    unsigned g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (g * 64 >= H) return;
+    unsigned j0 = g * 64 + lane, j1 = j0 + 32;
+    float s0 = 0.f, s1 = 0.f;
+    for (unsigned k = 0; k < hc; k++) {
+        s0 += sigm(gate[k * H + j0]) * normed[k * H + j0];
+        s1 += sigm(gate[k * H + j1]) * normed[k * H + j1];
+    }
+    put64q(out, xq, xs, g * 64, lane, s0 / hc, s1 / hc);
+}
+
+extern "C" __global__ void k_silu_mul_q(float *gt, const float *u, signed char *xq, float *xs, unsigned n) {
+    unsigned g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (g * 64 >= n) return;
+    unsigned b0 = g * 64;
+    put64q(gt, xq, xs, b0, lane, siluf(gt[b0 + lane]) * u[b0 + lane], siluf(gt[b0 + 32 + lane]) * u[b0 + 32 + lane]);
+}

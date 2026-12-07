@@ -56,7 +56,7 @@ pub const Dev = struct {
     gdn: []?GdnDev,
     host_xl: []f32,
     host_y: []f32,
-    k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
+    k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, rms_q: hal.Func, rank_q: hal.Func, mix_q: hal.Func, silu_q: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
@@ -163,6 +163,10 @@ pub const Dev = struct {
             .l2 = try gpu.func("k_l2norm"),
             .head = try gpu.func("k_gdn_head"),
             .head1 = try gpu.func("k_gdn_head1"),
+            .rms_q = try gpu.func("k_group_rms_q"),
+            .rank_q = try gpu.func("k_rank_act_q"),
+            .mix_q = try gpu.func("k_mix_q"),
+            .silu_q = try gpu.func("k_silu_mul_q"),
             .silu_mul = try gpu.func("k_silu_mul"),
             .add_sig = try gpu.func("k_add_scaled_sig"),
         };
@@ -313,6 +317,11 @@ pub const Dev = struct {
         return .{ @intCast((n + 255) / 256), 1, 1 };
     }
 
+    /// Blocks of 256 threads for one warp per 64 values.
+    fn warps64(n: usize) [3]u32 {
+        return .{ @intCast((n / 64 + 7) / 8), 1, 1 };
+    }
+
     /// hyper.pre on the GPU: x (in xl) gets the mixed input; inj the inject weights if wanted.
     fn pre(d: *Dev, c: anytype, h: *const Hyper, norm: Ptr, with_inject: bool) !void {
         const H: u32 = @intCast(c.hidden_size);
@@ -323,26 +332,44 @@ pub const Dev = struct {
         var group = H;
         var eps: f32 = c.rms_norm_eps;
         var wmod = hc;
-        var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &group, &eps, &wmod };
-        try d.gpu.launch(d.k.rms, .{ hc, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
-        try d.gpu.quantX(d.normed, H * hc);
+        if (try d.gpu.slotFor(d.normed, H * hc)) |sl| { // norm and int8 copy in one launch
+            var xq = sl.xq;
+            var xs = sl.xs;
+            var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &group, &eps, &wmod };
+            try d.gpu.launch(d.k.rms_q, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
+        } else {
+            var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &group, &eps, &wmod };
+            try d.gpu.launch(d.k.rms, .{ hc, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        }
         try d.gpu.mvDev(h.down, d.normed, d.rank);
         if (with_inject) try d.gpu.mvDev(h.inject.?, d.normed, d.inj);
         var rank = d.rank;
         var nr: u32 = @intCast(c.hc_lowrank);
         var inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(hc));
-        var p2 = [_]?*anyopaque{ &rank, &nr, &inv_hc };
-        try d.gpu.launch(d.k.rank, grid(nr), .{ 256, 1, 1 }, 0, &p2);
-        try d.gpu.quantX(d.rank, nr);
+        if (try d.gpu.slotFor(d.rank, nr)) |sl| {
+            var xq = sl.xq;
+            var xs = sl.xs;
+            var p2 = [_]?*anyopaque{ &rank, &xq, &xs, &nr, &inv_hc };
+            try d.gpu.launch(d.k.rank_q, warps64(nr), .{ 256, 1, 1 }, 0, &p2);
+        } else {
+            var p2 = [_]?*anyopaque{ &rank, &nr, &inv_hc };
+            try d.gpu.launch(d.k.rank, grid(nr), .{ 256, 1, 1 }, 0, &p2);
+        }
         try d.gpu.mvDev(h.up, d.rank, d.gate);
         var gate = d.gate;
         var x = d.xl;
         var hh = H;
         var hcc = hc;
         var one: u32 = 1;
-        var p3 = [_]?*anyopaque{ &normed, &gate, &x, &hh, &hcc, &one };
-        try d.gpu.launch(d.k.mix, grid(H), .{ 256, 1, 1 }, 0, &p3);
-        try d.gpu.quantX(d.xl, H);
+        if (try d.gpu.slotFor(d.xl, H)) |sl| {
+            var xq = sl.xq;
+            var xs = sl.xs;
+            var p3 = [_]?*anyopaque{ &normed, &gate, &x, &xq, &xs, &hh, &hcc };
+            try d.gpu.launch(d.k.mix_q, warps64(H), .{ 256, 1, 1 }, 0, &p3);
+        } else {
+            var p3 = [_]?*anyopaque{ &normed, &gate, &x, &hh, &hcc, &one };
+            try d.gpu.launch(d.k.mix, grid(H), .{ 256, 1, 1 }, 0, &p3);
+        }
         if (with_inject) {
             var inj = d.inj;
             var p4 = [_]?*anyopaque{ &inj, &hcc, &one };
@@ -359,9 +386,15 @@ pub const Dev = struct {
         var sg = d.sg;
         var su = d.su;
         var S: u32 = @intCast(c.shared_inter);
-        var p1 = [_]?*anyopaque{ &sg, &su, &S };
-        try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &p1);
-        try gpu.quantX(d.sg, S);
+        if (try gpu.slotFor(d.sg, S)) |sl| {
+            var xq = sl.xq;
+            var xs = sl.xs;
+            var p1 = [_]?*anyopaque{ &sg, &su, &xq, &xs, &S };
+            try gpu.launch(d.k.silu_q, warps64(S), .{ 256, 1, 1 }, 0, &p1);
+        } else {
+            var p1 = [_]?*anyopaque{ &sg, &su, &S };
+            try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &p1);
+        }
         try gpu.mvDev(m.sh_down, d.sg, d.shy);
     }
 
