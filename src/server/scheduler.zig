@@ -311,7 +311,7 @@ pub const Scheduler = struct {
         t.lock.unlock();
         if (t.budget == 0) return s.finish(t);
         // the first token, from the prompt's logits; it stays pending (decode.zig feeds it)
-        const tok = s.verify(t, out.?, null) catch |e| return s.fail(t, e);
+        const tok = s.verify(t, @constCast(out.?), null) catch |e| return s.fail(t, e); // st's own logits
         if (!s.emit(t, tok)) return;
         t.next = tok;
         if (s.bd) |*b| b.attach(&ss.st) catch |e| return s.fail(t, e);
@@ -339,8 +339,17 @@ pub const Scheduler = struct {
         return false;
     }
 
-    /// sampler.verify on t's row of logits (the allowed ids only, with an output set).
-    pub fn verify(s: *Scheduler, t: *Ticket, row: []const f32, draft: ?u32) !u32 {
+    /// sampler.verify on t's row of logits (the allowed ids only, with an output set),
+    /// masked and advanced by t's grammar if any (as Session.walk; the row is overwritten).
+    pub fn verify(s: *Scheduler, t: *Ticket, row: []f32, draft: ?u32) !u32 {
+        const c = t.constraint orelse return s.sample(t, row, draft);
+        if (c.apply(row, null) == 0) return t.stop_id orelse s.model.cfg.eos_token_id;
+        const id = try s.sample(t, row, draft);
+        c.advance(id);
+        return id;
+    }
+
+    fn sample(s: *Scheduler, t: *Ticket, row: []const f32, draft: ?u32) !u32 {
         if (s.slots.settings.output) |o| {
             for (o.ids, o.logits) |id, *l| l.* = row[id];
             const at = if (draft) |id| std.sort.binarySearch(u32, o.ids, id, struct {

@@ -34,7 +34,7 @@ pub const Round = struct {
     alt_n: usize = 0,
     o: usize = 0, // rows in a batched round
     batched: bool = false,
-    lg: []const f32 = &.{},
+    lg: []f32 = &.{}, // a grammar masks its rows in place
     rw: []const f32 = &.{},
 
     pub fn init(gpa: std.mem.Allocator, m: *const engine.Model, opts: ?spec.Options, stream_fed: bool) !*Round {
@@ -120,6 +120,15 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     const V = s.model.cfg.vocab_size;
     try ss.history.append(s.gpa, t.next);
     defer _ = ss.history.pop();
+    // the grammar's forced run: drafts that hold (not the drafter's, so not scored)
+    const forced = if (t.constraint) |c| c.forced() else &.{};
+    if (forced.len > 0) {
+        const n = @min(forced.len, out.len);
+        @memcpy(out[0..n], forced[0..n]);
+        r.k = n;
+        r.len = n + 1;
+        return;
+    }
     const saved = s.drafts.enter(t.slot);
     defer s.drafts.leave(t.slot, saved);
     if (!paused) {
@@ -129,8 +138,9 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     var k: usize = 0;
     while (k < r.proposed and out[k] < V) k += 1; // up to an invalid ID
     @memcpy(r.own[0..k], out[0..k]);
-    // a second branch: alone, greedy, on the device trunk (Session's two-branch rounds)
-    if (alone and s.bd != null and t.params.temperature == 0) if (o.alt) |a| {
+    // a second branch: alone, greedy, on the device trunk (Session's two-branch rounds);
+    // a grammar advances while walking, so one path only
+    if (alone and s.bd != null and t.params.temperature == 0 and t.constraint == null) if (o.alt) |a| {
         const got = @min(a.propose(a.ctx, ss.history.items, r.alt[0..out.len]), out.len);
         while (r.alt_n < got and r.alt[r.alt_n] < V) r.alt_n += 1;
         const alt = r.alt[0..r.alt_n];
@@ -305,7 +315,7 @@ fn hostRound(s: *Scheduler, t: *Ticket) !void {
 const Walk = struct { pos: usize, accepted: usize, next: u32 };
 
 /// Verify path's drafts against its rows of logits (Session.walk).
-fn walk(s: *Scheduler, t: *Ticket, path: []const u32, lg: []const f32) !Walk {
+fn walk(s: *Scheduler, t: *Ticket, path: []const u32, lg: []f32) !Walk {
     const V = s.model.cfg.vocab_size;
     var w: Walk = .{ .pos = 0, .accepted = 0, .next = 0 };
     w.next = while (true) : (w.pos += 1) {

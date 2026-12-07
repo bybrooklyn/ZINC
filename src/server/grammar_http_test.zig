@@ -4,6 +4,8 @@ const http = @import("http.zig");
 const engine = @import("../engine/model.zig");
 const fixture = @import("../tok/grammar_fixture.zig");
 const testing = std.testing;
+const Slots = @import("slots.zig").Slots;
+const Scheduler = @import("scheduler.zig").Scheduler;
 
 const schema_json =
     \\{"type":"object","properties":{"ok":{"type":"boolean"},"name":{"enum":["a","b",null]},
@@ -104,4 +106,52 @@ test "json_schema and tool_choice requests on the tiny model return valid JSON" 
     const r = try http.handleRequest(alloc, cfg, req);
     defer alloc.free(r.body);
     try testing.expectEqualStrings("400 Bad Request", r.status);
+}
+
+/// One schema request with `seed`; its error, if any.
+fn schemaRequest(cfg: http.ServerConfig, seed: usize, err: *?anyerror) void {
+    const alloc = testing.allocator;
+    const off = "\"chat_template_kwargs\":{\"enable_thinking\":false},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]";
+    const body = std.fmt.allocPrint(alloc, "{{{s},\"seed\":{d},\"temperature\":1," ++
+        "\"response_format\":{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":\"r\",\"strict\":true,\"schema\":{s}}}}}}}", .{ off, seed, schema_json }) catch |e| {
+        err.* = e;
+        return;
+    };
+    defer alloc.free(body);
+    const p = post(alloc, cfg, "/v1/chat/completions", body) catch |e| {
+        err.* = e;
+        return;
+    };
+    defer p.deinit();
+    checkObject(alloc, get(p.value, &.{ "choices", "0", "message", "content" }).string) catch |e| {
+        err.* = e;
+    };
+}
+
+test "constrained requests through the batching scheduler return valid JSON too" {
+    const alloc = testing.allocator;
+    var tok = try fixture.tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    for ([_]usize{ 0, 4 }) |lookup| { // forced runs go in as drafts with a drafter
+        var slots = try Slots.init(alloc, &model, .{ .max_context = 4096, .lookup_depth = lookup }, 3, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(alloc, testing.io, &slots, .{});
+        defer s.destroy();
+        try s.start();
+        const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 300, .queue_timeout_ms = 30_000 };
+        var errs: [3]?anyerror = @splat(null);
+        var ts: [3]std.Thread = undefined;
+        s.hold.store(true, .release); // all three in one batch
+        for (&ts, &errs, 0..) |*t, *e, seed| t.* = try std.Thread.spawn(.{}, schemaRequest, .{ cfg, seed, e });
+        while (s.waiting() < ts.len) std.Thread.yield() catch {};
+        s.hold.store(false, .release);
+        for (ts) |t| t.join();
+        for (errs) |e| if (e) |x| return x;
+        try testing.expect(s.max_batch >= 2);
+    }
 }

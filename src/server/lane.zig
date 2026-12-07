@@ -7,6 +7,7 @@ const engine = @import("../engine/model.zig");
 const sampler = @import("../tok/sampler.zig");
 const Session = engine.Session;
 const Image = @import("../engine/session.zig").Image;
+const Constraint = @import("../tok/grammar_constraint.zig").Constraint;
 
 pub const Ticket = struct {
     // set before submitting, read by the scheduler
@@ -16,6 +17,8 @@ pub const Ticket = struct {
     stop_id: ?u32,
     params: sampler.SampleParams,
     prng: std.Random.DefaultPrng,
+    /// The request's grammar (Session.constraint): only the scheduler touches it until done.
+    constraint: ?*Constraint = null,
     // shared, under lock
     lock: std.atomic.Mutex = .unlocked,
     out: std.ArrayList(u32) = .empty, // tokens not yet taken (the scheduler's gpa)
@@ -57,7 +60,7 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
     if (prompt.len == 0) return error.EmptyPrompt;
     if (prompt.len >= s.max_context) return error.ContextTooLong;
     const hook = s.st.chunk_hook;
-    var t: Ticket = .{ .prompt = prompt, .images = s.images, .max_tokens = max_tokens, .stop_id = stop_id, .params = params, .prng = s.prng };
+    var t: Ticket = .{ .prompt = prompt, .images = s.images, .max_tokens = max_tokens, .stop_id = stop_id, .params = params, .prng = s.prng, .constraint = s.constraint };
     defer t.out.deinit(q.gpa);
     q.submit(q.ctx, &t);
     var got: std.ArrayList(u32) = .empty;
