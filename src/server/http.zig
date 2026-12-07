@@ -1717,7 +1717,7 @@ test "malformed UTF-8 in a request body is 400, never a panic" {
     defer model.deinit();
     var session = try qwen4.Session.init(alloc, &model, null);
     defer session.deinit();
-    const bad = [_][]const u8{ "\xff", "a\xc3", "\xc0\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\x80" };
+    const bad = [_][]const u8{ "\xff", "a\xc3", "\xc0\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\x80", "\\ud800", "\\udc00", "\\ud800x" };
     const heads = [_][]const u8{
         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{",
         "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n{",
