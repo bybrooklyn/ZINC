@@ -41,6 +41,8 @@ void        qwen4_cuda_stream_destroy(Qwen4Stream s);
 bool        qwen4_cuda_stream_sync(Qwen4Stream s);
 
 Qwen4Event  qwen4_cuda_event_create(void);
+Qwen4Event  qwen4_cuda_event_create_timed(void);
+bool        qwen4_cuda_event_elapsed(Qwen4Event a, Qwen4Event b, float *ms);
 void        qwen4_cuda_event_destroy(Qwen4Event e);
 bool        qwen4_cuda_event_record(Qwen4Event e, Qwen4Stream s);
 bool        qwen4_cuda_event_sync(Qwen4Event e);

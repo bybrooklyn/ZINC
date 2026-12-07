@@ -48,6 +48,8 @@ extern "c" fn qwen4_cuda_graph_destroy(exec: ?*anyopaque) void;
 extern "c" fn qwen4_cuda_stream_destroy(s: Stream) void;
 extern "c" fn qwen4_cuda_stream_sync(s: Stream) bool;
 extern "c" fn qwen4_cuda_event_create() Event;
+extern "c" fn qwen4_cuda_event_create_timed() Event;
+extern "c" fn qwen4_cuda_event_elapsed(a: Event, b: Event, ms: *f32) bool;
 extern "c" fn qwen4_cuda_event_destroy(e: Event) void;
 extern "c" fn qwen4_cuda_event_record(e: Event, s: Stream) bool;
 extern "c" fn qwen4_cuda_event_sync(e: Event) bool;
@@ -104,6 +106,14 @@ pub const Backend = struct {
     }
     pub fn createEvent() Event {
         return qwen4_cuda_event_create();
+    }
+    pub fn createTimedEvent() Event {
+        return qwen4_cuda_event_create_timed();
+    }
+    /// Milliseconds between two recorded timed events (0 if unknown).
+    pub fn elapsedMs(a: Event, b: Event) f32 {
+        var ms: f32 = 0;
+        return if (qwen4_cuda_event_elapsed(a, b, &ms)) ms else 0;
     }
     pub fn destroyEvent(e: Event) void {
         qwen4_cuda_event_destroy(e);

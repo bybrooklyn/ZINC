@@ -42,6 +42,7 @@ static struct {
     CUresult (*cuEventDestroy)(void *);
     CUresult (*cuEventRecord)(void *, void *);
     CUresult (*cuEventSynchronize)(void *);
+    CUresult (*cuEventElapsedTime)(float *, void *, void *);
     CUresult (*cuMemHostAlloc)(void **, size_t, unsigned);
     CUresult (*cuMemFreeHost)(void *);
     CUresult (*cuMemHostGetDevicePointer)(uint64_t *, void *, unsigned);
@@ -86,6 +87,7 @@ bool qwen4_cuda_init(int device_ordinal) {
         G.cuEventDestroy            = dlsym(G.lib, "cuEventDestroy_v2");
         G.cuEventRecord             = dlsym(G.lib, "cuEventRecord");
         G.cuEventSynchronize        = dlsym(G.lib, "cuEventSynchronize");
+        G.cuEventElapsedTime        = dlsym(G.lib, "cuEventElapsedTime");
         G.cuMemHostAlloc            = dlsym(G.lib, "cuMemHostAlloc");
         G.cuMemFreeHost             = dlsym(G.lib, "cuMemFreeHost");
         G.cuMemHostGetDevicePointer = dlsym(G.lib, "cuMemHostGetDevicePointer_v2");
@@ -211,6 +213,17 @@ Qwen4Event qwen4_cuda_event_create(void) {
     void *e = nullptr;
     if (!G.ready || !G.cuEventCreate) return nullptr;
     return G.cuEventCreate(&e, 2 /* CU_EVENT_DISABLE_TIMING */) == 0 ? e : nullptr;
+}
+
+/* an event that records time (for the kernel profiler) */
+Qwen4Event qwen4_cuda_event_create_timed(void) {
+    void *e = nullptr;
+    if (!G.ready || !G.cuEventCreate) return nullptr;
+    return G.cuEventCreate(&e, 0) == 0 ? e : nullptr;
+}
+
+bool qwen4_cuda_event_elapsed(Qwen4Event a, Qwen4Event b, float *ms) {
+    return G.ready && G.cuEventElapsedTime && G.cuEventElapsedTime(ms, a, b) == 0;
 }
 
 void qwen4_cuda_event_destroy(Qwen4Event e) {

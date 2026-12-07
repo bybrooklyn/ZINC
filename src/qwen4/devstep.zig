@@ -13,6 +13,9 @@ const Hyper = @import("hyper.zig").Hyper;
 const Mat = @import("mat.zig").Mat;
 const moe = @import("moe.zig");
 const xcache = @import("xcache.zig");
+
+/// Q4Z_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
+var old_head = false;
 const attn = @import("attn.zig");
 const ple = @import("ple.zig");
 
@@ -51,7 +54,7 @@ pub const Dev = struct {
     gdn: []?GdnDev,
     host_xl: []f32,
     host_y: []f32,
-    k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
+    k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
@@ -142,6 +145,7 @@ pub const Dev = struct {
         d.host_xl = try gpa.alloc(f32, @max(H + c.num_experts, 2 * q_dim + 2 * kv_dim + idn));
         d.host_y = try gpa.alloc(f32, H);
         // one graph per run of launches between copies (Q4Z_NO_GRAPHS=1: plain launches)
+        old_head = std.c.getenv("Q4Z_OLD_GDN_HEAD") != null;
         gpu.graphs_on = hal.Backend.graphsAvailable() and std.c.getenv("Q4Z_NO_GRAPHS") == null;
         // int8 activations into the int8 matvecs (Q4Z_GPU_ACT8=0: float activations)
         gpu.act8 = if (std.c.getenv("Q4Z_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
@@ -155,6 +159,7 @@ pub const Dev = struct {
             .conv = try gpu.func("k_gdn_conv"),
             .l2 = try gpu.func("k_l2norm"),
             .head = try gpu.func("k_gdn_head"),
+            .head1 = try gpu.func("k_gdn_head1"),
             .silu_mul = try gpu.func("k_silu_mul"),
             .add_sig = try gpu.func("k_add_scaled_sig"),
         };
@@ -398,7 +403,9 @@ pub const Dev = struct {
         var gs: u32 = if (c.gate_act == .silu) 1 else 0;
         var ph = [_]?*anyopaque{ &s, &qp, &kp, &vp, &z, &a, &b, &aexp, &dtb, &nw, &o, &dku, &dvu, &rep, &eps, &gs };
         const hb: u32 = @intCast(std.mem.alignForward(usize, dv, 32));
-        try d.gpu.launch(d.k.head, .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
+        if (dk == 128 and dv == 128 and !old_head) {
+            try d.gpu.launch(d.k.head1, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &ph);
+        } else try d.gpu.launch(d.k.head, .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
         try d.gpu.quantX(d.o, vd);
         try d.gpu.mvDev(g.out, d.o, d.y);
     }

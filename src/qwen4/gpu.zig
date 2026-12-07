@@ -9,6 +9,14 @@ const ptx: [:0]const u8 = @embedFile("../gpu/matvec.ptx");
 const warp_rows_min = 1024;
 
 /// Weights copied to VRAM, and one-token matvecs over them.
+const prof = @import("gpu_prof.zig");
+
+fn named(mod: hal.Module, n: [*:0]const u8) !hal.Func {
+    const f = try hal.Backend.getFunc(mod, n);
+    prof.name(f, n);
+    return f;
+}
+
 pub const Gpu = struct {
     gpa: std.mem.Allocator,
     mod: hal.Module,
@@ -55,6 +63,7 @@ pub const Gpu = struct {
     const Pending = struct { f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, n: usize, vals: [max_params]u64 };
 
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
+        prof.init();
         if (!B.init(ordinal)) {
             diag.set("no CUDA device {d} (no NVIDIA driver, or no such GPU)", .{ordinal});
             return error.NoGpu;
@@ -68,15 +77,16 @@ pub const Gpu = struct {
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .mod = mod, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .stream = B.createStream() orelse return error.NoGpu };
         inline for (comptime std.meta.tags(Mat.Enc), 0..) |enc, i| {
-            self.warp[i] = try B.getFunc(mod, "mv_warp_" ++ @tagName(enc));
-            self.block[i] = try B.getFunc(mod, "mv_block_" ++ @tagName(enc));
-            self.batch[i] = try B.getFunc(mod, "mm_" ++ @tagName(enc));
+            self.warp[i] = try named(mod, "mv_warp_" ++ @tagName(enc));
+            self.block[i] = try named(mod, "mv_block_" ++ @tagName(enc));
+            self.batch[i] = try named(mod, "mm_" ++ @tagName(enc));
         }
-        self.q8 = .{ try B.getFunc(mod, "mv_warp_q8"), try B.getFunc(mod, "mv_block_q8"), try B.getFunc(mod, "mm_q8") };
+        self.q8 = .{ try named(mod, "mv_warp_q8"), try named(mod, "mv_block_q8"), try named(mod, "mm_q8") };
         return self;
     }
 
     pub fn deinit(self: *Gpu) void {
+        prof.report();
         for (self.xslots[0..self.n_xslots]) |x| {
             B.free(x.xq);
             B.free(x.xs);
@@ -266,7 +276,7 @@ pub const Gpu = struct {
     // ---- device-resident work (devstep.zig): inputs and outputs stay in VRAM ----
 
     pub fn func(self: *Gpu, name: [*:0]const u8) !hal.Func {
-        return B.getFunc(self.mod, name);
+        return named(self.mod, name);
     }
 
     /// n floats of VRAM, zeroed.
@@ -340,10 +350,16 @@ pub const Gpu = struct {
         try B.download(std.mem.sliceAsBytes(data), d, self.stream);
         try B.syncStream(self.stream);
         self.trips += 1;
+        if (prof.on) prof.collect();
     }
 
     pub fn launch(self: *Gpu, f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, params: []?*anyopaque) !void {
         self.launches += 1;
+        if (prof.on) {
+            const r = prof.before(f, grid, self.stream);
+            defer prof.after(r, self.stream);
+            return B.launch(f, grid, block, smem, self.stream, params);
+        }
         if (!self.graphs_on) return B.launch(f, grid, block, smem, self.stream, params);
         if (self.mode == .direct) { // first launch of a segment
             self.sig = 0xcbf29ce484222325;

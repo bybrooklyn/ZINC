@@ -1,0 +1,78 @@
+//! Q4Z_GPU_PROF=1: time every kernel with CUDA events (graphs off) and print totals per
+//! kernel and grid width (the width tells matrices apart) when the GPU closes.
+const std = @import("std");
+const hal = @import("../gpu/hal.zig");
+const B = hal.Backend;
+
+const a = std.heap.c_allocator;
+pub var on = false;
+var names: std.AutoHashMapUnmanaged(hal.Func, [*:0]const u8) = .empty;
+const Tot = struct { ms: f64 = 0, n: u64 = 0 };
+var tot: std.StringHashMapUnmanaged(Tot) = .empty;
+const Rec = struct { key: []const u8, s: hal.Event, e: hal.Event };
+var pend: std.ArrayList(Rec) = .empty;
+var spare: std.ArrayList(hal.Event) = .empty;
+
+pub fn init() void {
+    on = if (std.c.getenv("Q4Z_GPU_PROF")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+}
+
+pub fn name(f: hal.Func, n: [*:0]const u8) void {
+    if (on) names.put(a, f, n) catch {};
+}
+
+fn ev() hal.Event {
+    return spare.pop() orelse B.createTimedEvent();
+}
+
+/// Around a launch: `before` returns a record to finish with `after`.
+pub fn before(f: hal.Func, grid: [3]u32, s: hal.Stream) ?Rec {
+    var buf: [96]u8 = undefined;
+    const n = std.mem.span(names.get(f) orelse "?");
+    const k = std.fmt.bufPrint(&buf, "{s} x{d}", .{ n, grid[0] }) catch return null;
+    const key = (tot.getKey(k)) orelse (a.dupe(u8, k) catch return null);
+    const r: Rec = .{ .key = key, .s = ev(), .e = ev() };
+    B.recordEvent(r.s, s) catch return null;
+    return r;
+}
+
+pub fn after(r: ?Rec, s: hal.Stream) void {
+    const rec = r orelse return;
+    B.recordEvent(rec.e, s) catch return;
+    pend.append(a, rec) catch {};
+}
+
+/// After the stream synced: add up what finished.
+pub fn collect() void {
+    for (pend.items) |r| {
+        const g = tot.getOrPut(a, r.key) catch continue;
+        if (!g.found_existing) g.value_ptr.* = .{};
+        g.value_ptr.ms += B.elapsedMs(r.s, r.e);
+        g.value_ptr.n += 1;
+        spare.appendSlice(a, &.{ r.s, r.e }) catch {};
+    }
+    pend.clearRetainingCapacity();
+}
+
+pub fn report() void {
+    if (!on or tot.count() == 0) return;
+    collect();
+    const Row = struct { k: []const u8, t: Tot };
+    var rows: std.ArrayList(Row) = .empty;
+    defer rows.deinit(a);
+    var all: f64 = 0;
+    var it = tot.iterator();
+    while (it.next()) |kv| {
+        rows.append(a, .{ .k = kv.key_ptr.*, .t = kv.value_ptr.* }) catch return;
+        all += kv.value_ptr.ms;
+    }
+    std.mem.sort(Row, rows.items, {}, struct {
+        fn lt(_: void, x: Row, y: Row) bool {
+            return x.t.ms > y.t.ms;
+        }
+    }.lt);
+    std.debug.print("GPU kernels: {d:.1} ms in all\n", .{all});
+    for (rows.items[0..@min(30, rows.items.len)]) |r| {
+        std.debug.print("  {d:>8.1} ms {d:>4.1}% {d:>8} calls {d:>6.1} us  {s}\n", .{ r.t.ms, 100 * r.t.ms / all, r.t.n, 1000 * r.t.ms / @as(f64, @floatFromInt(r.t.n)), r.k });
+    }
+}
