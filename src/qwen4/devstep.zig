@@ -16,6 +16,8 @@ const xcache = @import("xcache.zig");
 
 /// Q4Z_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
 var old_head = false;
+/// Q4Z_SERIAL_SHARED=1: the shared expert after the routed ones instead of beside them (A/B).
+var serial_shared = false;
 const attn = @import("attn.zig");
 const ple = @import("ple.zig");
 
@@ -146,6 +148,7 @@ pub const Dev = struct {
         d.host_y = try gpa.alloc(f32, H);
         // one graph per run of launches between copies (Q4Z_NO_GRAPHS=1: plain launches)
         old_head = std.c.getenv("Q4Z_OLD_GDN_HEAD") != null;
+        serial_shared = std.c.getenv("Q4Z_SERIAL_SHARED") != null;
         gpu.graphs_on = hal.Backend.graphsAvailable() and std.c.getenv("Q4Z_NO_GRAPHS") == null;
         // int8 activations into the int8 matvecs (Q4Z_GPU_ACT8=0: float activations)
         gpu.act8 = if (std.c.getenv("Q4Z_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
@@ -347,6 +350,21 @@ pub const Dev = struct {
         }
     }
 
+    /// The shared expert of x (d.xl): d.shy and its gate's input d.scale.
+    fn shared(d: *Dev, c: anytype, m: anytype) !void {
+        const gpu = d.gpu;
+        try gpu.mvDev(m.sh_gate, d.xl, d.sg);
+        try gpu.mvDev(m.sh_up, d.xl, d.su);
+        try gpu.mvDev(m.sh_scale, d.xl, d.scale);
+        var sg = d.sg;
+        var su = d.su;
+        var S: u32 = @intCast(c.shared_inter);
+        var p1 = [_]?*anyopaque{ &sg, &su, &S };
+        try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &p1);
+        try gpu.quantX(d.sg, S);
+        try gpu.mvDev(m.sh_down, d.sg, d.shy);
+    }
+
     fn inject(d: *Dev, c: anytype) !void {
         var streams = d.streams;
         var y = d.y;
@@ -427,7 +445,9 @@ pub const Dev = struct {
         for (model.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
                 try gpu.get(st.streams, d.streams);
+                const t0 = Gpu.now();
                 ple.step(c, st, p, &ls.ple.?, token);
+                st.step_prof.ple += Gpu.now() - t0;
                 try gpu.put(d.streams, st.streams);
             }
             try d.pre(c, &layer.attn_hc, d.attn_norm[li], true);
@@ -446,7 +466,9 @@ pub const Dev = struct {
                     const hp = d.host_xl[0 .. 2 * q_dim + 2 * kv_dim + idn];
                     try gpu.get(hp, d.proj);
                     const ao = st.attn_out[0..q_dim];
+                    const t0 = Gpu.now();
                     try attn.core(c, st, a, &ls.attn.?, li, hp[0 .. 2 * q_dim], hp[2 * q_dim ..][0..kv_dim], hp[2 * q_dim + kv_dim ..][0..kv_dim], hp[2 * q_dim + 2 * kv_dim ..][0..idn], ao);
+                    st.step_prof.mixer += Gpu.now() - t0;
                     try gpu.put(d.aout, ao);
                     try gpu.quantX(d.aout, q_dim);
                     try gpu.mvDev(a.o, d.aout, d.y);
@@ -457,18 +479,13 @@ pub const Dev = struct {
             // router and shared-expert inputs on the GPU; the routed experts on the CPU
             const m = &layer.moe;
             try gpu.mvDev(m.router, d.xl, off(d.xl, H));
-            try gpu.mvDev(m.sh_gate, d.xl, d.sg);
-            try gpu.mvDev(m.sh_up, d.xl, d.su);
-            try gpu.mvDev(m.sh_scale, d.xl, d.scale);
-            // the shared expert's rest needs nothing from the CPU: queue it before waiting
-            var sg = d.sg;
-            var su = d.su;
-            var S: u32 = @intCast(c.shared_inter);
-            var p1 = [_]?*anyopaque{ &sg, &su, &S };
-            try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &p1);
-            try gpu.quantX(d.sg, S);
-            try gpu.mvDev(m.sh_down, d.sg, d.shy);
             try gpu.get(d.host_xl[0 .. H + E], d.xl);
+            // the shared expert needs nothing from the CPU: it runs while the CPU runs the
+            // routed experts (segEnd sends it now rather than with the next copy)
+            if (!serial_shared) {
+                try d.shared(c, m);
+                try gpu.segEnd();
+            }
             const nsel = moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
             const sel = st.moe_sel[0..nsel];
             const wts = st.moe_w[0..nsel];
@@ -506,6 +523,7 @@ pub const Dev = struct {
                 st.step_prof.moe += Gpu.now() - t0;
                 try gpu.put(d.y, d.host_y);
             }
+            if (serial_shared) try d.shared(c, m);
             var y = d.y;
             var shy = d.shy;
             var sc = d.scale;

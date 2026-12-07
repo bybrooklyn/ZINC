@@ -47,6 +47,7 @@ pub const Gpu = struct {
     sig: u64 = 0,
     pend: std.ArrayList(Pending) = .empty,
     replays: u64 = 0,
+    rerecords: u64 = 0, // segments whose launches changed (run directly, recorded again)
     // int8 activations for int8 weights (dp4a): set by the device step
     act8: bool = false,
     xslots: [8]XSlot = undefined,
@@ -335,6 +336,7 @@ pub const Gpu = struct {
                     }
                     B.graphDestroy(sg.exec);
                     sg.* = .{}; // record it again next time
+                    self.rerecords += 1;
                 }
             },
         }

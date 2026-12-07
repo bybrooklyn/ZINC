@@ -168,15 +168,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         ids.len,  prefill_s, @as(f64, @floatFromInt(ids.len)) / prefill_s,
         produced, gen_s,     @as(f64, @floatFromInt(produced)) / @max(gen_s, 1e-9),
     });
-    if (st.gpu) |g| try out.print("time in GPU calls: prefill {d:.1}s, generation {d:.1}s ({d} launches in {d} round trips)\n", .{
-        @as(f64, @floatFromInt(gpu_prefill)) / 1e9, @as(f64, @floatFromInt(g.busy_ns - gpu_prefill)) / 1e9, g.launches, g.trips,
+    if (st.gpu) |g| try out.print("time in GPU calls: prefill {d:.1}s, generation {d:.1}s ({d} launches in {d} round trips, {d} graph replays, {d} re-recorded)\n", .{
+        @as(f64, @floatFromInt(gpu_prefill)) / 1e9, @as(f64, @floatFromInt(g.busy_ns - gpu_prefill)) / 1e9, g.launches, g.trips, g.replays, g.rerecords,
     });
     if (@import("builtin").os.tag == .linux) {
         const ru = std.posix.getrusage(std.posix.rusage.SELF);
         try out.print("page faults: {d} from disk, {d} in memory (expert pages evicted under memory pressure show up as the first)\n", .{ ru.majflt, ru.minflt });
     }
     const sp = st.step_prof;
-    try out.print("generation breakdown: MoE {d:.1}s (routed experts {d:.1}s), attention/GDN {d:.1}s, hyper-connections {d:.1}s, PLE {d:.1}s\n", .{
+    try out.print("generation breakdown: MoE {d:.1}s (routed experts {d:.1}s), attention/GDN (CPU part) {d:.1}s, hyper-connections {d:.1}s, PLE {d:.1}s\n", .{
         @as(f64, @floatFromInt(sp.moe)) / s9,   @as(f64, @floatFromInt(st.expert_ns - exp_prefill)) / s9,
         @as(f64, @floatFromInt(sp.mixer)) / s9, @as(f64, @floatFromInt(sp.hyper)) / s9,
         @as(f64, @floatFromInt(sp.ple)) / s9,
