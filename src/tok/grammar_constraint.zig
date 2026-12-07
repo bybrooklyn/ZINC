@@ -150,6 +150,7 @@ pub const Constraint = struct {
             .think, .free, .off => return row.len,
             .done, .active => {},
         }
+        _ = c.forced(); // a forced token is the only one allowed, as when it is fed unsampled
         const t0 = now();
         defer {
             c.masks += 1;

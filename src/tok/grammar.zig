@@ -598,4 +598,5 @@ pub fn inPlainRaw(s: *const State) bool {
 
 test {
     _ = @import("grammar_test.zig");
+    _ = @import("grammar_fixture.zig");
 }

@@ -6,6 +6,8 @@ const Snapshot = @import("snapshot.zig").Snapshot;
 const disk_cache = @import("disk_cache.zig");
 const prefill = @import("prefill.zig");
 const verify_dev = @import("verify_dev.zig");
+const Constraint = @import("../tok/grammar_constraint.zig").Constraint;
+const constrained = @import("constrained.zig");
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -43,6 +45,8 @@ pub const Session = struct {
     /// entropy: server/http.zig reseed), so one client's reply never depends on another's.
     prng: std.Random.DefaultPrng = .init(0x9042_CAFE),
     output: ?model_zig.RestrictedOutput = null,
+    /// The request's grammar (JSON, schema, tool calls), set and cleared by the caller.
+    constraint: ?*Constraint = null,
     max_context: usize = 32768,
     tokens_generated: u64 = 0,
     /// The last reply stopped because it reached max_tokens (or the context), not on its own.
@@ -223,6 +227,9 @@ pub const Session = struct {
         defer if (dev) |d| d.pull(&self.st) catch {};
         defer self.st.decode_profile = null;
         const budget = @min(max_tokens, self.max_context - prompt.len);
+        if (self.constraint) |c| if (options == null or self.st.trace != null or self.st.calib != null or budget <= 1) {
+            return constrained.run(self, alloc, logits, budget, stop_id, params, c, ctx, on_token);
+        };
         if (options) |o| {
             if (self.st.trace == null and self.st.calib == null and budget > 1) {
                 const n = try self.generateSpeculative(alloc, logits, budget, stop_id, params, o, ctx, on_token);
@@ -276,6 +283,22 @@ pub const Session = struct {
         return token == self.model.cfg.eos_token_id or token == stop_id;
     }
 
+    /// The first sample after the prompt, masked by the constraint if any.
+    fn sampleFirst(self: *Session, alloc: std.mem.Allocator, logits: []const f32, params: sampler.SampleParams, stop_id: ?u32) !u32 {
+        const c = self.constraint orelse {
+            const index = try sampler.sample(alloc, logits, params, self.prng.random());
+            return if (self.output) |o| o.ids[index] else index;
+        };
+        const row = try alloc.dupe(f32, logits);
+        defer alloc.free(row);
+        const ids = if (self.output) |o| o.ids else null;
+        if (c.apply(row, ids) == 0) return stop_id orelse self.model.cfg.eos_token_id;
+        const index = try sampler.sample(alloc, row, params, self.prng.random());
+        const id = if (ids) |l| l[index] else index;
+        c.advance(id);
+        return id;
+    }
+
     fn sampleVerified(self: *Session, alloc: std.mem.Allocator, full: []const f32, params: sampler.SampleParams, draft: ?u32) !u32 {
         if (self.output) |o| {
             for (o.ids, o.logits) |id, *logit| logit.* = full[id];
@@ -302,15 +325,15 @@ pub const Session = struct {
         comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
     ) !usize {
         const first_start = self.usageNow();
-        const index = try sampler.sample(alloc, first_logits, params, self.prng.random());
-        var last = if (self.output) |o| o.ids[index] else index;
+        var last = try self.sampleFirst(alloc, first_logits, params, stop_id);
         if (self.isStop(last, stop_id)) return 0;
         self.recordWork(first_start);
         var cap = @min(options.max_draft, budget - 2);
         if (self.st.dev != null) cap = @min(cap, verify_dev.Verify.maxTokens(&self.st) - 1);
         const V = self.model.cfg.vocab_size;
         // a second drafter's branch (greedy, on the device trunk): room for two paths
-        const tree = options.alt != null and params.temperature == 0 and self.st.dev != null;
+        // a grammar constraint advances while walking, so one path only
+        const tree = options.alt != null and params.temperature == 0 and self.st.dev != null and self.constraint == null;
         const paths: usize = if (tree) 2 else 1;
         const tokens = try alloc.alloc(u32, cap + 2);
         defer alloc.free(tokens);
@@ -345,7 +368,12 @@ pub const Session = struct {
             try self.history.ensureUnusedCapacity(self.gpa, out.len + 1);
             self.history.appendAssumeCapacity(last);
             var propose_ns: u64 = 0;
-            const proposed = if (out.len > 0 and gate.paused == 0) blk: {
+            const forced = if (self.constraint) |c| c.forced() else &.{};
+            const proposed = if (forced.len > 0 and out.len > 0) blk: {
+                const n = @min(forced.len, out.len); // the grammar's forced run: drafts that hold
+                @memcpy(out[0..n], forced[0..n]);
+                break :blk n;
+            } else if (out.len > 0 and gate.paused == 0) blk: {
                 const clock = HeadClock.start(self);
                 const count = options.drafter.propose(options.drafter.ctx, self.history.items, out);
                 propose_ns = clock.stop(self);
@@ -429,11 +457,11 @@ pub const Session = struct {
         return i;
     }
 
-    fn usageNow(self: *const Session) u64 {
+    pub fn usageNow(self: *const Session) u64 {
         return if (self.generation_usage != null) self.generationNow() else 0;
     }
 
-    fn recordWork(self: *Session, start: u64) void {
+    pub fn recordWork(self: *Session, start: u64) void {
         if (self.generation_usage) |usage| {
             const now = self.generationNow();
             usage.work_ns += now - start;
@@ -451,13 +479,16 @@ pub const Session = struct {
     /// samples (or up to a stop); position is the row of the next sample.
     const Walk = struct { position: usize, accepted: usize, next: u32, ns: u64 };
 
-    fn walk(self: *Session, alloc: std.mem.Allocator, params: sampler.SampleParams, stop_id: ?u32, path: []const u32, lg: []const f32) !Walk {
+    fn walk(self: *Session, alloc: std.mem.Allocator, params: sampler.SampleParams, stop_id: ?u32, path: []const u32, lg: []f32) !Walk {
         const V = self.model.cfg.vocab_size;
         var w: Walk = .{ .position = 0, .accepted = 0, .next = 0, .ns = 0 };
         w.next = while (true) : (w.position += 1) {
             const draft = if (w.position + 1 < path.len) path[w.position + 1] else null;
             const start = self.st.decodeNow();
-            const chosen = try self.sampleVerified(alloc, lg[w.position * V ..][0..V], params, draft);
+            const row = lg[w.position * V ..][0..V];
+            if (self.constraint) |c| if (c.apply(row, null) == 0) break stop_id orelse self.model.cfg.eos_token_id;
+            const chosen = try self.sampleVerified(alloc, row, params, draft);
+            if (self.constraint) |c| c.advance(chosen);
             w.ns += self.decodeElapsed(start);
             if (chosen != draft) break chosen;
             w.accepted += 1;
@@ -1509,4 +1540,8 @@ test "session ngram proposals match a fresh search across history reuse and repl
     try testing.expect(!Session.extends(session.history.items, replacement));
     try Check.run(&session, replacement, extended.len);
     try Check.run(&session, &.{ 44, 55, 44, 55, 44, 55 }, 0);
+}
+
+test {
+    _ = @import("constrained_test.zig");
 }
