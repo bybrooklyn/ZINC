@@ -65,8 +65,10 @@ pub fn which(a: std.mem.Allocator, io: std.Io, name: []const u8) ?[]u8 {
 /// Null when sandboxing works here, else why not (for `zn doctor` and test skips).
 pub fn check(a: std.mem.Allocator, io: std.Io) ?[]const u8 {
     var tmp_buf: [64]u8 = undefined;
-    const dir = std.fmt.bufPrint(&tmp_buf, "/tmp/zinc-sbx-{d}", .{std.c.getpid()}) catch unreachable;
-    std.Io.Dir.cwd().createDirPath(io, dir) catch return "cannot create a temp workspace";
+    var rnd: [8]u8 = undefined;
+    io.random(&rnd);
+    const dir = std.fmt.bufPrint(&tmp_buf, "/tmp/zinc-sbx-{x}", .{rnd}) catch unreachable;
+    std.Io.Dir.cwd().createDir(io, dir, .fromMode(0o700)) catch return "cannot create a temp workspace";
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
     var r = run(a, io, .{ .workspace = dir, .language = .bash, .code = "true", .limits = .{ .wall_ms = 10_000 } }) catch |e| return switch (e) {
         error.BwrapMissing => "bwrap or prlimit not found",
