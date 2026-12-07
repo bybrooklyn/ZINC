@@ -460,6 +460,15 @@ pub const Gpu = struct {
         return sl;
     }
 
+    /// Forget every int8 slot (benchmarks that make many short-lived inputs).
+    pub fn dropSlots(self: *Gpu) void {
+        for (self.xslots[0..self.n_xslots]) |x| {
+            B.free(x.xq);
+            B.free(x.xs);
+        }
+        self.n_xslots = 0;
+    }
+
     pub fn quantX(self: *Gpu, x: hal.DevPtr, cols: usize) !void {
         const slot = (try self.slotFor(x, cols)) orelse return;
         var px = x;

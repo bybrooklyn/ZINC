@@ -21,6 +21,7 @@ pub fn run(gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     const rnd = prng.random();
     try out.writeAll("int8 weights x int8 activations, one token (us a call, GB/s of weights)\n");
     for (shapes) |rc| {
+        gpu.dropSlots(); // 8 slots only: each shape's input gets a fresh one
         const rows = rc[0];
         const cols = rc[1];
         // copies to rotate through (32 MB or more), so the 4 MB L2 does not hold the weights
