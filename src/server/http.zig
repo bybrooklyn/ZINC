@@ -1353,13 +1353,14 @@ test "connections past max_connections get 503, not a thread" {
 
     // under the cap: a thread answers and frees its slot
     open_connections.store(0, .monotonic);
-    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-    defer _ = std.c.close(fds[1]);
-    try writeAll(fds[1], "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    dispatch(std.testing.allocator, .{}, fds[0]);
+    var fds2: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds2));
+    defer _ = std.c.close(fds2[1]);
+    try writeAll(fds2[1], "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    dispatch(std.testing.allocator, .{}, fds2[0]);
     var reply: [16]u8 = undefined;
     while (true) { // until the thread closes the socket
-        const m = std.c.read(fds[1], &reply, reply.len);
+        const m = std.c.read(fds2[1], &reply, reply.len);
         if (m <= 0) break;
     }
     while (open_connections.load(.acquire) != 0) std.Thread.yield() catch {};
