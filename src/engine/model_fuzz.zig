@@ -97,15 +97,7 @@ fn xfileOne(s: Sidecar, _: std.mem.Allocator, in: []const u8) !void {
     _ = m.xfile.attach(s.model, in) catch return;
 }
 
-fn bpxOne(s: Sidecar, _: std.mem.Allocator, in: []const u8) !void {
-    // the header must sit u16-aligned, as a mapping is
-    const buf = try std.testing.allocator.alignedAlloc(u8, .@"64", in.len);
-    defer std.testing.allocator.free(buf);
-    @memcpy(buf, in);
-    m.bpx.attach(s.model, buf) catch return;
-}
-
-test "fuzz: experts files (Q4ZX and Q4ZB headers)" {
+test "fuzz: experts files (Q4ZX headers)" {
     const gpa = std.testing.allocator;
     var ck = m.Checkpoint.init(gpa);
     defer ck.deinit();
@@ -121,10 +113,43 @@ test "fuzz: experts files (Q4ZX and Q4ZB headers)" {
     @memcpy(xb[0..@sizeOf(m.xfile.Header)], std.mem.asBytes(&h));
     // short seeds: most mutations hit the header
     try fuzz.run("xfile", &.{ xb, xb[0..m.xfile.header_size] }, .{}, Sidecar{ .model = &model }, xfileOne);
+}
 
-    const bl: m.bpx.Layout = .{ .layers = 1, .experts = 1, .hidden = 128, .inter = 128 };
-    const bh = m.bpx.Header.make(m.xfile.fingerprint(&model), bl, 3);
-    try fuzz.run("bpx", &.{std.mem.asBytes(&bh)}, .{}, Sidecar{ .model = &model }, bpxOne);
+const Wide = struct { model: *m.Model, file: []align(64) u8 };
+
+/// A 4096-byte input is the header of a file of the model's size; others are the file.
+fn bpxOne(w: Wide, _: std.mem.Allocator, in: []const u8) !void {
+    if (in.len == @sizeOf(m.bpx.Header)) {
+        @memcpy(w.file[0..in.len], in);
+        return m.bpx.attach(w.model, w.file) catch {};
+    }
+    const buf = try std.testing.allocator.alignedAlloc(u8, .@"64", in.len); // aligned, as a mapping is
+    defer std.testing.allocator.free(buf);
+    @memcpy(buf, in);
+    m.bpx.attach(w.model, buf) catch {};
+}
+
+test "fuzz: Q4ZB headers on the widened tiny model (128-wide experts)" {
+    const gpa = std.testing.allocator;
+    const rt = @import("rot_test.zig");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ck = m.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(try rt.widen(a));
+    var model = try m.Model.init(gpa, &ck, try rt.wideConfig(a));
+    defer model.deinit();
+    const l = m.bpx.Layout.forModel(&model);
+    try std.testing.expect(l.ok());
+    const file = try a.alignedAlloc(u8, .@"64", l.fileBytes());
+    @memset(file, 0);
+    const fp = m.xfile.fingerprint(&model);
+    var plain = m.bpx.Header.make(fp, l, null);
+    var rotated = m.bpx.Header.make(fp, l, 3);
+    @memcpy(file[0..@sizeOf(m.bpx.Header)], std.mem.asBytes(&plain));
+    try m.bpx.attach(&model, file); // the seeds reach past every check
+    try fuzz.run("bpx", &.{ std.mem.asBytes(&plain), std.mem.asBytes(&rotated) }, .{}, Wide{ .model = &model, .file = file }, bpxOne);
 }
 
 fn smallJsonOne(_: void, a: std.mem.Allocator, in: []const u8) !void {
