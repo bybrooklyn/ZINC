@@ -37,16 +37,21 @@ pub fn bf16Down() bool {
 pub var bf16_down: ?bool = null;
 
 /// Top-k experts for one token's router logits, and their mixing weights.
-fn route(c: *const Config, logits: []const f32, sel: []u32, wts: []f32) void {
+/// exp in f64, rounded once: the GPU's k_route gets the same weights bit for bit.
+fn exp(x: f32) f32 {
+    return @floatCast(@exp(@as(f64, x)));
+}
+
+pub fn route(c: *const Config, logits: []const f32, sel: []u32, wts: []f32) void {
     selectTopK(logits, sel);
     var max_l: f32 = -std.math.inf(f32);
     for (logits) |l| max_l = @max(max_l, l);
     var denom: f32 = 0.0;
-    for (sel, wts) |e, *wt| wt.* = @exp(logits[e] - max_l);
+    for (sel, wts) |e, *wt| wt.* = exp(logits[e] - max_l);
     if (c.norm_topk_prob) {
         for (wts) |wt| denom += wt;
     } else {
-        for (logits) |l| denom += @exp(l - max_l);
+        for (logits) |l| denom += exp(l - max_l);
     }
     for (wts) |*wt| wt.* /= denom;
 }

@@ -20,6 +20,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_NO_GRAPHS` | No CUDA graphs. |
 | `ZINC_XCACHE_MB` | VRAM expert cache size; `0` off. Default: the plan's (what is left after the trunk, the attention mirror and the MTP head, 700 MB kept; none under 16 experts a layer). |
 | `ZINC_XRES_LAYERS` | Layers whose 256 experts all sit in VRAM (4-bit rows, ~396 MiB a layer), run there with no CPU experts. Default: the plan's (as many as fit after trunk, mirror and MTP; before the cache). |
+| `ZINC_CPU_ROUTE` | `1`: resident layers route on the CPU (router logits come back) instead of the GPU's k_route; same logits either way. |
 | `ZINC_PLAN_DRY` | `serve`/`gen` print the plan for the real model's sizes and exit, loading nothing (also `zn plan [--vram-free 12G --ram-free 50G --ctx N --mtp]`). |
 | `ZINC_GPU_PROF` | `1`: time every kernel (graphs off), print totals per kernel and matrix shape. |
 | `ZINC_PIN` | `1`: pin pool workers to physical cores. |

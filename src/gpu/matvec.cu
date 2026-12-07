@@ -940,6 +940,48 @@ extern "C" __global__ void k_xc_sum(const float *yk, const float *w, const unsig
     y[j] = s;
 }
 
+// moe.route on the GPU, one warp: the k largest logits (lower index on ties), ascending
+// by expert, into table [k, ids..]; weights exp(l - max) over their sum (norm) or over every
+// logit's, summed in the CPU's order.
+extern "C" __global__ void k_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w) {
+    __shared__ unsigned sel[32];
+    unsigned lane = threadIdx.x;
+    float mx = -INFINITY;
+    for (unsigned e = lane; e < E; e += 32) mx = fmaxf(mx, l[e]);
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    for (unsigned i = 0; i < k; i++) {
+        float bv = -INFINITY;
+        unsigned bi = 0xffffffffu;
+        for (unsigned e = lane; e < E; e += 32) {
+            bool taken = false;
+            for (unsigned j = 0; j < i; j++) taken |= sel[j] == e;
+            if (!taken && (bi == 0xffffffffu || l[e] > bv)) bv = l[e], bi = e;
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            unsigned oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (oi != 0xffffffffu && (bi == 0xffffffffu || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+        }
+        if (lane == 0) sel[i] = bi;
+        __syncwarp();
+    }
+    if (lane != 0) return;
+    for (unsigned i = 1; i < k; i++)
+        for (unsigned j = i; j > 0 && sel[j - 1] > sel[j]; j--) {
+            unsigned t = sel[j];
+            sel[j] = sel[j - 1];
+            sel[j - 1] = t;
+        }
+    float d = 0.f, v[32];
+    for (unsigned i = 0; i < k; i++) v[i] = (float)exp((double)(l[sel[i]] - mx));
+    if (norm)
+        for (unsigned i = 0; i < k; i++) d += v[i];
+    else
+        for (unsigned e = 0; e < E; e++) d += (float)exp((double)(l[e] - mx));
+    table[0] = k;
+    for (unsigned i = 0; i < k; i++) table[1 + i] = sel[i], w[i] = v[i] / d;
+}
+
 extern "C" __global__ void k_add(float *y, const float *x, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += x[i];

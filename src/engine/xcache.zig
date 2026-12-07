@@ -42,7 +42,7 @@ pub const XCache = struct {
     yg: Ptr, // [H] f32
     rowbuf: []u8,
     codes: []u8,
-    k: [4]hal.Func,
+    k: [5]hal.Func,
     hits: u64 = 0,
     lookups: u64 = 0,
     fills: u64 = 0,
@@ -92,7 +92,7 @@ pub const XCache = struct {
         x.yg = try gpu.allocF32(hidden);
         x.rowbuf = try gpa.alloc(u8, slot_bytes);
         x.codes = try gpa.alloc(u8, @max(hidden, inter));
-        x.k = .{ try gpu.func("k_xc_mv"), try gpu.func("k_xc_act"), try gpu.func("k_xc_sum"), try gpu.func("k_add") };
+        x.k = .{ try gpu.func("k_xc_mv"), try gpu.func("k_xc_act"), try gpu.func("k_xc_sum"), try gpu.func("k_add"), try gpu.func("k_route") };
         @memset(x.slot_of, -1);
         @memset(x.owner, -1);
         @memset(x.used, 0);
@@ -213,15 +213,34 @@ pub const XCache = struct {
     /// Run the hits (slots and weights, at most max_hits) on x, whose int8 copy is xq/xs;
     /// the weighted sum lands in yg. The launches are the same whatever the hits.
     pub fn run(x: *XCache, slots: []const u32, weights: []const f32, xq: Ptr, xs: Ptr) !void {
-        return x.runOn(x.pool, slots, weights, xq, xs);
+        try x.putHits(slots, weights);
+        return x.runOn(x.pool, xq, xs, x.yg);
     }
 
     /// run on resident layer li: `experts` are expert numbers.
     pub fn runLayer(x: *XCache, li: usize, experts: []const u32, weights: []const f32, xq: Ptr, xs: Ptr) !void {
-        return x.runOn(x.res[li], experts, weights, xq, xs);
+        try x.putHits(experts, weights);
+        return x.runOn(x.res[li], xq, xs, x.yg);
     }
 
-    fn runOn(x: *XCache, pool_: Ptr, slots: []const u32, weights: []const f32, xq: Ptr, xs: Ptr) !void {
+    /// Run resident layer li on what route chose, the sum written to y: nothing comes back.
+    pub fn runRouted(x: *XCache, li: usize, xq: Ptr, xs: Ptr, y: Ptr) !void {
+        return x.runOn(x.res[li], xq, xs, y);
+    }
+
+    /// moe.route on the GPU: the choice into table, the weights into wts.
+    pub fn route(x: *XCache, logits: Ptr, experts: usize, k: usize, norm: bool) !void {
+        var lp = logits;
+        var e: u32 = @intCast(experts);
+        var kk: u32 = @intCast(k);
+        var nm: u32 = @intFromBool(norm);
+        var tb = x.table;
+        var wp = x.wts;
+        var p = [_]?*anyopaque{ &lp, &e, &kk, &nm, &tb, &wp };
+        try x.gpu.launch(x.k[4], .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+    }
+
+    fn putHits(x: *XCache, slots: []const u32, weights: []const f32) !void {
         var tbl: [1 + max_hits]u32 = @splat(0);
         tbl[0] = @intCast(slots.len);
         @memcpy(tbl[1..][0..slots.len], slots);
@@ -229,6 +248,10 @@ pub const XCache = struct {
         @memcpy(w[0..weights.len], weights);
         try x.gpu.put(x.table, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(&tbl)));
         try x.gpu.put(x.wts, &w);
+    }
+
+    /// The hits in table/wts on pool, the weighted sum into y.
+    fn runOn(x: *XCache, pool_: Ptr, xq: Ptr, xs: Ptr, y: Ptr) !void {
         const I = x.inter;
         const H = x.hidden;
         var pool = pool_;
@@ -259,7 +282,7 @@ pub const XCache = struct {
         var p3 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff2, &aq, &as, &xstride2, &yk, &rows2, &cols2, &zp2 };
         try x.gpu.launch(x.k[0], .{ @intCast((H + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p3);
         var wp = x.wts;
-        var yg = x.yg;
+        var yg = y;
         var Hu: u32 = @intCast(H);
         var p4 = [_]?*anyopaque{ &yk, &wp, &cnt, &yg, &Hu };
         try x.gpu.launch(x.k[2], .{ @intCast((H + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p4);

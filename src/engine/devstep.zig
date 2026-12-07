@@ -25,6 +25,8 @@ pub var gdn_seq = false;
 /// ZINC_NO_FUSE=1: decode's conv, head and int8 copy, and each streams update and the next
 /// norm, as separate launches (A/B).
 pub var no_fuse = false;
+/// Resident layers route on the CPU (ZINC_CPU_ROUTE=1; tests set it).
+pub var cpu_route = false;
 /// Decode's attention core on the GPU too (attn_dev.zig); ZINC_GPU_ATTN=0 keeps it on the CPU.
 pub var gpu_attn = false;
 const attn = @import("attn.zig");
@@ -198,6 +200,7 @@ pub const Dev = struct {
         // int8 activations into the int8 matvecs (ZINC_GPU_ACT8=0: float activations)
         gpu.act8 = if (std.c.getenv("ZINC_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         no_fuse = std.c.getenv("ZINC_NO_FUSE") != null;
+        if (std.c.getenv("ZINC_CPU_ROUTE") != null) cpu_route = true;
         d.xc = try makeCache(gpa, gpu, model);
         d.k = try kernels(gpu);
         d.cnt = try A.up(d, &@as([64]f32, @splat(0))); // zero bits: zero counts (64 key heads at most)
@@ -705,31 +708,38 @@ pub const Dev = struct {
             try gpu.mvDev(m.router, d.xl, off(d.xl, H));
             const xs = gpu.xslot(d.xl, H);
             const res = if (d.xc) |x| x.resident(li) and m.bp != null and !st.bf16_experts and xs != null else false;
-            // a resident layer's experts all run on the GPU: only the router comes back
-            if (res) try gpu.get(d.host_xl[H..][0..E], off(d.xl, H)) else try gpu.get(d.host_xl[0 .. H + E], d.xl);
+            // a resident layer routes on the GPU too, and nothing comes back (the CPU routes
+            // when tracing, counting or thinning the experts, or with ZINC_CPU_ROUTE=1)
+            const groute = res and !cpu_route and st.trace == null and st.route_hist == null and st.min_expert_w == 0 and c.top_k <= 32;
+            // routed before the shared expert, which reuses the logits' room
+            if (groute) try d.xc.?.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob) else {
+                if (res) try gpu.get(d.host_xl[H..][0..E], off(d.xl, H)) else try gpu.get(d.host_xl[0 .. H + E], d.xl);
+            }
             // the shared expert needs nothing from the CPU: it runs while the CPU runs the
             // routed experts (segEnd sends it now rather than with the next copy)
             if (!serial_shared) {
                 try d.shared(c, m);
                 try gpu.segEnd();
             }
-            const nsel = moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
+            const nsel = if (groute) 0 else moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
             const sel = st.moe_sel[0..nsel];
             const wts = st.moe_w[0..nsel];
             if (res) {
                 const xc = d.xc.?;
-                var es: [xcache.max_hits]u32 = undefined;
-                for (sel, 0..) |e, i| es[i] = @intCast(e);
                 var rin = xs.?;
                 if (m.bp.?.rot) |r| { // rotated experts take R x, as the cache path does
                     try xc.rot.?.x(d.xl, r.gu_seed);
                     xc.rot_seed = r.dn_seed;
                     rin = .{ .xq = xc.rot.?.xq, .xs = xc.rot.?.xs };
                 }
-                try xc.runLayer(li, es[0..nsel], wts, rin.xq, rin.xs);
-                @memset(d.host_y, 0);
-                try gpu.put(d.y, d.host_y);
-                try xc.addInto(d.y);
+                if (groute) try xc.runRouted(li, rin.xq, rin.xs, d.y) else {
+                    var es: [xcache.max_hits]u32 = undefined;
+                    for (sel, 0..) |e, i| es[i] = @intCast(e);
+                    try xc.runLayer(li, es[0..nsel], wts, rin.xq, rin.xs);
+                    @memset(d.host_y, 0);
+                    try gpu.put(d.y, d.host_y);
+                    try xc.addInto(d.y);
+                }
             } else if (d.xc != null and d.xc.?.quota > 0 and m.bp != null and !st.bf16_experts and xs != null) {
                 // cached experts run on the GPU while the CPU runs the rest
                 const xc = d.xc.?;

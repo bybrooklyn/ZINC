@@ -271,3 +271,28 @@ test "resident layers take the rotated input of rotated experts" {
     std.debug.print("rotated experts, resident layers: mean KL vs CPU experts {e:.3} (every expert cached {e:.3})\n", .{ g[0], g[1] });
     try testing.expect(g[0] <= 1.5 * g[1]); // unrotated input gave 50x (0.236 vs 0.0049)
 }
+
+test "resident layers routed on the GPU decode exactly as when routed on the CPU" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    all_resident = true;
+    defer all_resident = false;
+    const g = try run(&w, gpu, null, 0, null);
+    defer gpa.free(g);
+    qwen4.devstep.cpu_route = true;
+    const h = run(&w, gpu, null, 0, null);
+    qwen4.devstep.cpu_route = false;
+    const cpu = try h;
+    defer gpa.free(cpu);
+    // the same experts and weights each token: the same logits bit for bit
+    const d = gap(cpu, g);
+    const g2 = try run(&w, gpu, null, 0, null);
+    defer gpa.free(g2);
+    std.debug.print("GPU vs CPU routing on resident layers: mean KL {e:.2}, worst rel diff {e:.2}\n", .{ d[0], d[1] });
+    try testing.expectEqualSlices(f32, cpu, g);
+}
