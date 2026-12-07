@@ -712,7 +712,13 @@ pub const Dev = struct {
                 const xc = d.xc.?;
                 var es: [xcache.max_hits]u32 = undefined;
                 for (sel, 0..) |e, i| es[i] = @intCast(e);
-                try xc.runLayer(li, es[0..nsel], wts, xs.?.xq, xs.?.xs);
+                var rin = xs.?;
+                if (m.bp.?.rot) |r| { // rotated experts take R x, as the cache path does
+                    try xc.rot.?.x(d.xl, r.gu_seed);
+                    xc.rot_seed = r.dn_seed;
+                    rin = .{ .xq = xc.rot.?.xq, .xs = xc.rot.?.xs };
+                }
+                try xc.runLayer(li, es[0..nsel], wts, rin.xq, rin.xs);
                 @memset(d.host_y, 0);
                 try gpu.put(d.y, d.host_y);
                 try xc.addInto(d.y);
