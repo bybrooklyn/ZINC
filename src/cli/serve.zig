@@ -89,7 +89,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer model.deinit();
-    if (load.expertsPath(io, arena, experts)) |path| load.experts(io, &ckpt, &model, path, out) catch return @backingInt(config.ExitCode.pack_invalid);
+    var xbytes: []const u8 = &.{};
+    if (load.expertsPath(io, arena, experts)) |path| xbytes = load.experts(io, &ckpt, &model, path, out) catch return @backingInt(config.ExitCode.pack_invalid);
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
     model.preload(gpu);
@@ -109,6 +110,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (spec_n > 0) session.speculative = .{ .drafter = lookup.drafter(), .max_draft = spec_n };
     defer session.deinit();
     session.max_context = ctx;
+    // long prompts' states go to ~/.q4z/cache, keyed to these weights and experts file
+    var vh = std.hash.Wyhash.init(qwen4.xfile.fingerprint(&model));
+    vh.update(xbytes[0..@min(xbytes.len, 4096)]);
+    session.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/.q4z/cache", .{home}), .variant = vh.final() };
     session.st.gpu = gpu;
     if (ascii_output) {
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);

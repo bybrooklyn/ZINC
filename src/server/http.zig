@@ -590,8 +590,9 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     if (std.mem.startsWith(u8, req_line, "GET /health")) {
         const reuses = if (cfg.loaded_model) |lm| lm.prefix_reuses else 0;
         const toks = if (cfg.loaded_model) |lm| lm.tokens_generated else 0;
-        const body = try std.fmt.allocPrint(alloc, "{{\"status\":\"ok\",\"engine\":\"q4z\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},\"prefix_reuses\":{d},\"tokens_generated\":{d}}}", .{
-            model_id, cfg.model_path != null, cfg.tensors_loaded, reuses, toks,
+        const loads = if (cfg.loaded_model) |lm| lm.disk_loads else 0;
+        const body = try std.fmt.allocPrint(alloc, "{{\"status\":\"ok\",\"engine\":\"q4z\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},\"prefix_reuses\":{d},\"disk_cache_loads\":{d},\"tokens_generated\":{d}}}", .{
+            model_id, cfg.model_path != null, cfg.tensors_loaded, reuses, loads, toks,
         });
         return .{ .status = "200 OK", .content_type = "application/json", .body = body };
     }

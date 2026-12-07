@@ -50,7 +50,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var ref: []const u8 = &.{};
     var hdr: Header = undefined;
     if (comparing) {
-        load.experts(io, &ckpt, &model, o.experts.?, out) catch return fail(out);
+        _ = load.experts(io, &ckpt, &model, o.experts.?, out) catch return fail(out);
         ref = ckpt.mapFile(io, o.ref.?) catch {
             try out.print("q4z kld: cannot open '{s}'\n", .{o.ref.?});
             return fail(out);

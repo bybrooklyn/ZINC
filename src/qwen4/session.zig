@@ -3,6 +3,7 @@ const model_zig = @import("model.zig");
 const spec = @import("spec.zig");
 const sampler = @import("../tok/sampler.zig");
 const Snapshot = @import("snapshot.zig").Snapshot;
+const disk_cache = @import("disk_cache.zig");
 
 /// One conversation's worth of model state, plus the generation loop.
 pub const Session = struct {
@@ -23,6 +24,10 @@ pub const Session = struct {
     /// The state at the end of the last prompt, and that prompt: the next request usually
     /// repeats it and adds a reply and a tool result, re-rendered a little differently.
     snap: ?Snapshot = null,
+    /// Long prompts' end states are also kept on disk here (serve sets it), so a restart
+    /// or a new agent launch with the same system prompt skips that prefill.
+    disk: ?struct { io: std.Io, dir: []const u8, variant: u64 } = null,
+    disk_loads: u64 = 0,
     snap_tokens: std.ArrayList(u32) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, model: *const model_zig.Model, pool: ?*model_zig.Pool) !Session {
@@ -75,7 +80,16 @@ pub const Session = struct {
             start = self.snap_tokens.items.len;
             self.history.clearRetainingCapacity();
             try self.history.appendSlice(self.gpa, self.snap_tokens.items);
-        } else self.forget();
+        } else {
+            self.forget();
+            if (self.disk) |d| {
+                if (disk_cache.load(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch null) |n| {
+                    start = n;
+                    try self.history.appendSlice(self.gpa, prompt[0..n]);
+                    self.disk_loads += 1;
+                } else self.forget(); // a file that failed halfway may have touched the state
+            }
+        }
         if (start > 0) self.prefix_reuses += 1;
         self.reused_tokens = start;
 
@@ -95,6 +109,10 @@ pub const Session = struct {
         self.snap.?.save(&self.st);
         self.snap_tokens.clearRetainingCapacity();
         try self.snap_tokens.appendSlice(self.gpa, prompt);
+        // only after real work: a routine turn that added a little should not rewrite 300 MB
+        if (self.disk) |d| {
+            if (prompt.len - start >= 1024) disk_cache.save(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch {};
+        }
 
         const budget = @min(max_tokens, self.max_context - prompt.len);
         if (self.speculative) |options| {
@@ -575,4 +593,47 @@ test "a prefill cut off by a departed client resumes on the retry" {
     const want = try fresh.generate(gpa, &prompt, 4, null, .{});
     defer gpa.free(want);
     try testing.expectEqualSlices(u32, want, got);
+}
+
+test "a long prompt's state comes back from disk in a fresh session" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir);
+
+    var prompt: [1102]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % 320);
+    const head = prompt[0..1100];
+
+    var a = try Session.init(gpa, &model, null);
+    defer a.deinit();
+    a.disk = .{ .io = testing.io, .dir = dir, .variant = 42 };
+    gpa.free(try a.generate(gpa, head, 2, null, .{}));
+
+    var b = try Session.init(gpa, &model, null);
+    defer b.deinit();
+    b.disk = .{ .io = testing.io, .dir = dir, .variant = 42 };
+    const got = try b.generate(gpa, &prompt, 4, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqual(@as(u64, 1), b.disk_loads);
+    try testing.expectEqual(@as(usize, 1100), b.reused_tokens);
+
+    var fresh = try Session.init(gpa, &model, null);
+    defer fresh.deinit();
+    const want = try fresh.generate(gpa, &prompt, 4, null, .{});
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, got);
+
+    // other weights (another variant) never load it
+    var c = try Session.init(gpa, &model, null);
+    defer c.deinit();
+    c.disk = .{ .io = testing.io, .dir = dir, .variant = 7 };
+    gpa.free(try c.generate(gpa, &prompt, 1, null, .{}));
+    try testing.expectEqual(@as(u64, 0), c.disk_loads);
 }

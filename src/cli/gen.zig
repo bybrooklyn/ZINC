@@ -77,7 +77,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         return 4;
     };
     defer model.deinit();
-    if (load.expertsPath(io, arena, experts)) |path| load.experts(io, &ckpt, &model, path, out) catch return 4;
+    if (load.expertsPath(io, arena, experts)) |path| _ = load.experts(io, &ckpt, &model, path, out) catch return 4;
     const pool = try qwen4.Pool.create(gpa, io, threads);
     defer pool.destroy();
     var session = try qwen4.Session.init(gpa, &model, pool);

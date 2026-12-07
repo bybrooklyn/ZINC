@@ -38,7 +38,8 @@ pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]c
 }
 
 /// Map an experts file from `q4z quant` and use it for every layer.
-pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []const u8, out: *std.Io.Writer) !void {
+/// Returns the file's bytes (its header identifies it, e.g. for cache keys).
+pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     const bytes = ckpt.mapFile(io, path) catch |e| {
         try out.print("q4z: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
@@ -48,6 +49,7 @@ pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []con
         return e;
     };
     try out.print("q4z: experts from {s}: gate_up {s}, down {s}, {d:.2} GiB\n", .{ path, name(l.gate_up), name(l.down), @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+    return bytes;
 }
 
 /// "t" (ternary), "2", "3" or "4", optionally "/128" for the group size.
