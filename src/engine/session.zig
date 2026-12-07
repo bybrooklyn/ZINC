@@ -307,7 +307,10 @@ pub const Session = struct {
         var snapshot: ?Snapshot = null;
         defer if (snapshot) |*snap| snap.deinit();
 
-        try on_token(ctx, last);
+        on_token(ctx, last) catch |e| {
+            if (e == error.StopSequence) return 0; // the caller's stop: a normal end
+            return e;
+        };
         self.tokens_generated += 1;
         var produced: usize = 1;
         self.st.decode_profile = self.decode_profile;
@@ -364,7 +367,10 @@ pub const Session = struct {
             for (tokens[1 .. round.consumed + 1]) |token| {
                 if (self.isStop(token, stop_id)) return produced;
                 if (self.generation_usage) |usage| usage.record(generated_at);
-                try on_token(ctx, token);
+                on_token(ctx, token) catch |e| {
+                    if (e == error.StopSequence) return produced;
+                    return e;
+                };
                 produced += 1;
                 self.tokens_generated += 1;
                 self.spec_stats.tokens += 1;
