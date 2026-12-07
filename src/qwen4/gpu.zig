@@ -368,10 +368,15 @@ pub const Gpu = struct {
     /// ys[i] = ms[i] x, all on the GPU in one round trip; false (nothing done) unless every
     /// matrix is resident.
     pub fn matvecs(self: *Gpu, ms: []const Mat, x: []const f32, ys: []const []f32) bool {
+        return self.matmats(ms, 1, x, ys);
+    }
+
+    /// matvecs for n tokens (x [n][cols], each ys[i] [n][rows]).
+    pub fn matmats(self: *Gpu, ms: []const Mat, n: usize, x: []const f32, ys: []const []f32) bool {
         if (self.failed or ms.len > max_group) return false;
         var ws: [max_group]Hit = undefined;
         for (ms, 0..) |m, i| ws[i] = self.findHit(m) orelse return false;
-        self.runMany(ws[0..ms.len], ms, 1, x, ys) catch |e| {
+        self.runMany(ws[0..ms.len], ms, n, x, ys) catch |e| {
             self.failed = true;
             std.debug.print("q4z: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
             return false;

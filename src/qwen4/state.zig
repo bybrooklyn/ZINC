@@ -284,6 +284,14 @@ pub const State = struct {
         for (ms, ys) |m, y| self.matvec(m, x, y);
     }
 
+    /// matmat of several matrices over the same X: one GPU round trip when all are resident.
+    pub fn matmats(self: *const State, ms: []const mat.Mat, n: usize, x: []const f32, ys: []const []f32) void {
+        if (self.gpu) |g| {
+            if (g.matmats(ms, n, x, ys)) return;
+        }
+        for (ms, ys) |m, y| self.matmat(m, n, x, y);
+    }
+
     /// Y[t] = m X[t] for n tokens (X is [n][cols], Y is [n][rows]).
     pub fn matmat(self: *const State, m: mat.Mat, n: usize, x: []const f32, y: []f32) void {
         if (self.gpu) |g| {
