@@ -142,23 +142,28 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
 /// Every layer over a chunk whose input streams are in ch.streams, from position p0
 /// (the MTP head runs its one layer this way too).
 pub fn layers(m: *const Model, st: *State, ch: *Chunk, chunk: []const u32, p0: usize) !void {
+    for (0..m.layers.len) |li| try layerOne(m, st, li, ch, chunk, p0);
+}
+
+/// Layer li over a chunk (its input streams in ch.streams, updated in place).
+pub fn layerOne(m: *const Model, st: *State, li: usize, ch: *Chunk, chunk: []const u32, p0: usize) !void {
     const c = &m.cfg;
     const H = c.hidden_size;
     const n = chunk.len;
-    for (m.layers, st.layers, 0..) |*layer, *ls, li| {
-        if (layer.ple) |*p| plePart(c, st, p, &ls.ple.?, ch, chunk);
-        pre(c, st, &layer.attn_hc, ch, n, true);
-        switch (layer.kind) {
-            .linear_attention => gdnPart(c, st, li, &layer.gdn.?, &ls.gdn.?, ch, n),
-            .indexed_attention => try attnPart(c, st, &layer.attn.?, &ls.attn.?, li, ch, n, p0),
-        }
-        inject(H, c.hc_count, ch, n);
-        pre(c, st, &layer.mlp_hc, ch, n, true);
-        const tm = now();
-        moe.batch(c, st, &layer.moe, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
-        st.prof.moe += now() - tm;
-        inject(H, c.hc_count, ch, n);
+    const layer = &m.layers[li];
+    const ls = &st.layers[li];
+    if (layer.ple) |*p| plePart(c, st, p, &ls.ple.?, ch, chunk);
+    pre(c, st, &layer.attn_hc, ch, n, true);
+    switch (layer.kind) {
+        .linear_attention => gdnPart(c, st, li, &layer.gdn.?, &ls.gdn.?, ch, n),
+        .indexed_attention => try attnPart(c, st, &layer.attn.?, &ls.attn.?, li, ch, n, p0),
     }
+    inject(H, c.hc_count, ch, n);
+    pre(c, st, &layer.mlp_hc, ch, n, true);
+    const tm = now();
+    moe.batch(c, st, &layer.moe, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
+    st.prof.moe += now() - tm;
+    inject(H, c.hc_count, ch, n);
 }
 
 const PreCtx = struct { cfg: *const Config, h: *const hyper.Hyper, ch: *Chunk };

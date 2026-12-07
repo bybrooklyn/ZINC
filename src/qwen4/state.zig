@@ -19,6 +19,14 @@ pub const LayerState = struct {
     ple: ?ple.PleState = null,
 };
 
+/// `tokens` gets a chunk's MoE inputs [n][H]; `expert` gets expert e's (token, expert) slots
+/// (token = slot / top_k), their inputs [ne][H] and activations silu(gate) * up [ne][I].
+pub const Collect = struct {
+    ctx: *anyopaque,
+    tokens: *const fn (ctx: *anyopaque, x: []const f32) void,
+    expert: *const fn (ctx: *anyopaque, e: usize, slots: []const u32, xs: []const f32, act: []const f32) void,
+};
+
 pub const KvCodec = enum { bf16, nvfp4 };
 
 fn kvCodecEnv() KvCodec {
@@ -75,6 +83,8 @@ pub const State = struct {
     chunk_hook: ?Hook = null,
     /// Gather expert input statistics during prefill (q4z calib).
     calib: ?*Calib = null,
+    /// Gets every routed expert's inputs during prefill (GPTQ Hessians; bf16 experts only).
+    collect: ?Collect = null,
     /// Skip routed experts whose (normalized) weight is below this in decode (0: off).
     min_expert_w: f32 = 0,
     experts_skipped: u64 = 0,

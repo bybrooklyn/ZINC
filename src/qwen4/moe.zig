@@ -224,6 +224,7 @@ pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *c
     for (0..n) |t| route(c, b.logits[t * E ..][0..E], b.sel[t * k ..][0..k], b.wts[t * k ..][0..k]);
 
     if (st.calib) |cb| for (0..n) |t| cb.addToken(li, x[t * H ..][0..H]);
+    if (st.collect) |h| h.tokens(h.ctx, x[0 .. n * H]);
 
     // group the n*k (token, expert) slots by expert
     @memset(b.start, 0);
@@ -267,6 +268,7 @@ pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *c
             for (b.act[j * I ..][0..I], g[0..I], g[I..]) |*a, gv, u| a.* = silu(gv) * u;
             if (st.calib) |cb| cb.addDown(li, e, b.act[j * I ..][0..I]);
         }
+        if (st.collect) |h| h.expert(h.ctx, e, slots, b.xs[0 .. ne * H], b.act[0 .. ne * I]);
         matmat.run(st.pool, wdn.rowsView(e * H, H), ne, b.act[0 .. ne * I], b.ys[0 .. ne * H]);
         for (slots, 0..) |slot, j| axpy(b.wts[slot], b.ys[j * H ..][0..H], out[(slot / k) * H ..][0..H]);
     }
