@@ -783,3 +783,85 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_head1n(float *S_all, con
         o_all[h * 128 + j] = normw[j] * (o * inv) * gate;
     }
 }
+
+// ---- prefill GEMM: Y[t][r] = W[r] . X[t], int8 weights and int8 activations (scale per 64) ----
+// A block takes 64 rows x 32 tokens. Per 64-column group it stages the weight tile and the
+// activation tile in shared memory (rows padded to 80 bytes: no bank conflicts on 16-byte
+// reads) and each thread accumulates 2 rows x 4 tokens with dp4a; the weights are read
+// once per 32 tokens instead of once per 8.
+#define MM_TR 64
+#define MM_TN 32
+#define MM_S 80
+
+__device__ __forceinline__ int dp4a4(int4 a, int4 b, int acc) {
+    acc = __dp4a(a.x, b.x, acc);
+    acc = __dp4a(a.y, b.y, acc);
+    acc = __dp4a(a.z, b.z, acc);
+    return __dp4a(a.w, b.w, acc);
+}
+
+extern "C" __global__ void __launch_bounds__(256) mm_q8q8(const unsigned char *w, const signed char *xq, const float *xs, float *y,
+                                                          unsigned rows, unsigned cols, unsigned n) {
+    __shared__ __align__(16) signed char sW[MM_TR * MM_S];
+    __shared__ __align__(16) signed char sX[MM_TN * MM_S];
+    __shared__ float sws[MM_TR], sxs[MM_TN];
+    unsigned tid = threadIdx.x;
+    unsigned r0 = blockIdx.x * MM_TR, t0 = blockIdx.y * MM_TN;
+    size_t rb = q8RowBytes(cols);
+    unsigned ng = cols / 64;
+    unsigned tr = tid & 31, tt = tid >> 5; // rows tr, tr+32; tokens tt, tt+8, tt+16, tt+24
+    float acc[2][4];
+#pragma unroll
+    for (int r = 0; r < 2; r++)
+#pragma unroll
+        for (int k = 0; k < 4; k++) acc[r][k] = 0.f;
+    for (unsigned g = 0; g < ng; g++) {
+        {
+            unsigned r = tid >> 2, c = tid & 3;
+            int4 v = make_int4(0, 0, 0, 0);
+            if (r0 + r < rows) v = *(const int4 *)(w + (size_t)(r0 + r) * rb + g * 64 + c * 16);
+            *(int4 *)(sW + r * MM_S + c * 16) = v;
+        }
+        if (tid < 128) {
+            unsigned t = tid >> 2, c = tid & 3;
+            int4 v = make_int4(0, 0, 0, 0);
+            if (t0 + t < n) v = *(const int4 *)(xq + (size_t)(t0 + t) * cols + g * 64 + c * 16);
+            *(int4 *)(sX + t * MM_S + c * 16) = v;
+        } else if (tid < 192) {
+            unsigned r = tid - 128;
+            sws[r] = r0 + r < rows ? __half2float(((const __half *)(w + (size_t)(r0 + r) * rb + cols))[g]) : 0.f;
+        } else if (tid < 224) {
+            unsigned t = tid - 192;
+            sxs[t] = t0 + t < n ? xs[(size_t)(t0 + t) * ng + g] : 0.f;
+        }
+        __syncthreads();
+        int ai[2][4];
+#pragma unroll
+        for (int r = 0; r < 2; r++)
+#pragma unroll
+            for (int k = 0; k < 4; k++) ai[r][k] = 0;
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int4 w0 = *(const int4 *)(sW + tr * MM_S + c * 16);
+            int4 w1 = *(const int4 *)(sW + (tr + 32) * MM_S + c * 16);
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                int4 xv = *(const int4 *)(sX + (tt + 8 * k) * MM_S + c * 16);
+                ai[0][k] = dp4a4(w0, xv, ai[0][k]);
+                ai[1][k] = dp4a4(w1, xv, ai[1][k]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 2; r++)
+#pragma unroll
+            for (int k = 0; k < 4; k++) acc[r][k] += (float)ai[r][k] * sws[tr + 32 * r] * sxs[tt + 8 * k];
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < 2; r++)
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            unsigned row = r0 + tr + 32 * r, t = t0 + tt + 8 * k;
+            if (row < rows && t < n) y[(size_t)t * rows + row] = acc[r][k];
+        }
+}

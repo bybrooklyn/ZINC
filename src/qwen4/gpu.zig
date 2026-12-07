@@ -7,6 +7,8 @@ const diag = @import("diag.zig");
 const ptx: [:0]const u8 = @embedFile("../gpu/matvec.ptx");
 /// Below this many rows, a block per row keeps the card busy; above, a warp per row.
 const warp_rows_min = 1024;
+/// Q4Z_NO_GEMM=1: the old batched int8 kernel (float activations) for prefill (A/B).
+var gemm_off = false;
 
 /// Weights copied to VRAM, and one-token matvecs over them.
 const prof = @import("gpu_prof.zig");
@@ -47,7 +49,11 @@ pub const Gpu = struct {
     sig: u64 = 0,
     pend: std.ArrayList(Pending) = .empty,
     replays: u64 = 0,
-    rerecords: u64 = 0, // segments whose launches changed (run directly, recorded again)
+    rerecords: u64 = 0,
+    k_gemm: ?hal.Func = null, // mm_q8q8
+    bq: hal.DevPtr = 0, // int8 copy of a token chunk for mm_q8q8, and its scales
+    bs: hal.DevPtr = 0,
+    bcap: usize = 0, // segments whose launches changed (run directly, recorded again)
     // int8 activations for int8 weights (dp4a): set by the device step
     act8: bool = false,
     xslots: [8]XSlot = undefined,
@@ -65,6 +71,7 @@ pub const Gpu = struct {
 
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
         prof.init();
+        gemm_off = std.c.getenv("Q4Z_NO_GEMM") != null;
         if (!B.init(ordinal)) {
             diag.set("no CUDA device {d} (no NVIDIA driver, or no such GPU)", .{ordinal});
             return error.NoGpu;
@@ -88,6 +95,10 @@ pub const Gpu = struct {
 
     pub fn deinit(self: *Gpu) void {
         prof.report();
+        if (self.bcap > 0) {
+            B.free(self.bq);
+            B.free(self.bs);
+        }
         if (prof.on) for (self.xslots[0..self.n_xslots]) |x| std.debug.print("xslot cols {d}\n", .{x.cols});
         for (self.xslots[0..self.n_xslots]) |x| {
             B.free(x.xq);
@@ -402,6 +413,28 @@ pub const Gpu = struct {
         var cols: u32 = @intCast(m.cols);
         var nn: u32 = @intCast(n);
         var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &nn };
+        // from 512 rows: fewer leave a 64-row tile too few blocks (4x8192: 40 -> 190 us)
+        if (w.q8 and self.act8 and m.cols % 64 == 0 and m.rows >= 512 and !gemm_off) {
+            // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
+            const need = n * m.cols;
+            if (need > self.bcap) {
+                if (self.bcap > 0) {
+                    B.free(self.bq);
+                    B.free(self.bs);
+                }
+                self.bq = try B.alloc(need);
+                self.bs = try B.alloc(need / 64 * 4);
+                self.bcap = need;
+            }
+            var pq = self.bq;
+            var ps = self.bs;
+            var flat: u32 = @intCast(need);
+            var pqx = [_]?*anyopaque{ &px, &pq, &ps, &flat };
+            try self.launch((try self.act8Funcs())[0], .{ @intCast((need / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &pqx);
+            if (self.k_gemm == null) self.k_gemm = try self.func("mm_q8q8");
+            var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
+            return self.launch(self.k_gemm.?, .{ (rows + 63) / 64, (nn + 31) / 32, 1 }, .{ 256, 1, 1 }, 0, &pg);
+        }
         const f = if (w.q8) self.q8[2] else self.batch[@backingInt(m.enc)];
         try self.launch(f, .{ (rows + 7) / 8, (nn + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, &params);
     }

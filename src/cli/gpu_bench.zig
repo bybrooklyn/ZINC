@@ -51,7 +51,20 @@ pub fn run(gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
         try gpu.get(&y, dy);
         const us = @as(f64, @floatFromInt(qwen4.Gpu.now() - t0)) / 1e3 / reps;
         const bytes: f64 = @floatFromInt(rows * (cols + cols / 64 * 2));
-        try out.print("  {d:>5} x {d:<5} {d:>7.1} us  {d:>5.0} GB/s\n", .{ rows, cols, us, bytes / us / 1e3 });
+        // prefill: the same weights times a chunk of 32 tokens (float activations)
+        const nt = 32;
+        const xb = try gpu.allocF32(nt * cols);
+        defer gpu.freeDev(xb);
+        const yb = try gpu.allocF32(nt * rows);
+        defer gpu.freeDev(yb);
+        try gpu.mmDev(ms[0], nt, xb, yb);
+        try gpu.get(&y, yb);
+        const reps_b = 20;
+        const t1 = qwen4.Gpu.now();
+        for (0..reps_b) |i| try gpu.mmDev(ms[i % copies], nt, xb, yb);
+        try gpu.get(&y, yb);
+        const us_b = @as(f64, @floatFromInt(qwen4.Gpu.now() - t1)) / 1e3 / reps_b;
+        try out.print("  {d:>5} x {d:<5} {d:>7.1} us  {d:>5.0} GB/s   32 tokens: {d:>8.1} us ({d:.2} us a token)\n", .{ rows, cols, us, bytes / us / 1e3, us_b, us_b / nt });
         try out.flush();
     }
     return 0;

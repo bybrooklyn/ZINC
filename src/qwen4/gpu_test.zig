@@ -459,3 +459,40 @@ test "decode GDN head kernels for dk 128 (one pass, norms folded in) match the g
         for (states[0], states[w]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
     }
 }
+
+test "the int8 prefill GEMM matches the CPU per token, ragged rows and token counts" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x9e3);
+    const rnd = prng.random();
+    for ([_]usize{ 64, 2048 }) |cols| {
+        for ([_]usize{ 3, 70, 1030 }) |rows| {
+            const raw = try a.alloc(u16, rows * cols);
+            for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+            const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+            try gpu.uploadQ8(m);
+            for ([_]usize{ 2, 9, 33, 40 }) |n| {
+                const x = try a.alloc(f32, n * cols);
+                for (x) |*v| v.* = rnd.floatNorm(f32);
+                const want = try a.alloc(f32, n * rows);
+                for (0..n) |t| mat.matvec(m, x[t * cols ..][0..cols], want[t * rows ..][0..rows]);
+                var norm: f32 = 0;
+                for (want) |v| norm = @max(norm, @abs(v));
+                const dx = try gpu.allocF32(n * cols);
+                defer gpu.freeDev(dx);
+                const dy = try gpu.allocF32(n * rows);
+                defer gpu.freeDev(dy);
+                try gpu.put(dx, x);
+                try gpu.mmDev(m, n, dx, dy);
+                const got = try a.alloc(f32, n * rows);
+                try gpu.get(got, dy);
+                for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 0.03 * norm);
+            }
+        }
+    }
+    try testing.expect(!gpu.failed);
+}
