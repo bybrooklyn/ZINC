@@ -210,16 +210,16 @@ test "two fills into a layer's only slot in one token leave one expert mapped" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    var gus: [2]bp3.Bp3Matrix = undefined;
-    var dns: [2]q4.Q4Matrix = undefined;
+    var gus: [2]bpx.XMat = undefined;
+    var dns: [2]bpx.XMat = undefined;
     for (&gus, &dns) |*g, *d| {
         const gd = try a.alloc(u8, 2 * I / 8 * (H / 128) * bp3.tile_bytes);
         const gs = try a.alloc(u16, 2 * I * (H / 128));
         const dd = try a.alloc(u8, H / 8 * (I / 128) * q4.tile_bytes);
         const ds = try a.alloc(u16, H * (I / 128));
         for ([_][]u8{ gd, dd, std.mem.sliceAsBytes(gs), std.mem.sliceAsBytes(ds) }) |s| @memset(s, 0);
-        g.* = .{ .rows = 2 * I, .cols = H, .n_groups = H / 128, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null };
-        d.* = .{ .rows = H, .cols = I, .n_groups = I / 128, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null };
+        g.* = .init(.bp3, 2 * I, H, gd.ptr, gs.ptr);
+        d.* = .init(.q4, H, I, dd.ptr, ds.ptr);
     }
     const bp: bpx.Layer = .{ .gu = &gus, .dn = &dns };
     const slot_bytes = 2 * I * 1056 + H * 264;

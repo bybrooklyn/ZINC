@@ -275,7 +275,7 @@ fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
     if (d.xpf) |x| {
         // (experts attached again since: its spans are stale)
         const same = for (m.layers, 0..) |*l, li| {
-            if (x.has(li)) break if (l.moe.bp) |bp| x.spans[0][0].ptr == bp.gu[0].planes else false;
+            if (x.has(li)) break if (l.moe.bp) |bp| x.spans[0][0].ptr == bp.gu[0].data else false;
         } else false;
         if (x.cap >= cap and same) return x;
         x.deinit();

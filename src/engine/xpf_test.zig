@@ -36,8 +36,8 @@ fn rig(a: std.mem.Allocator, rnd: std.Random) !Rig {
             for (wd) |*v| v.* = rnd.floatNorm(f32) * 0.05;
             const gs: [*]u16 = @ptrCast(@alignCast(bytes.ptr + l.guScalesAt(li, e)));
             const ds: [*]u16 = @ptrCast(@alignCast(bytes.ptr + l.dnScalesAt(li, e)));
-            _ = bpx.quantExpertRot(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 3, null, if (rt) |x| x.gu else null, bytes[l.guPlanesAt(li, e)..][0..l.guPlanes()], gs[0..l.guScales()]);
-            _ = bpx.quantExpertRot(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, if (rt) |x| x.dn else null, bytes[l.dnDataAt(li, e)..][0..l.dnData()], ds[0..l.dnScales()]);
+            _ = bpx.quantExpertRot(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 3, null, if (rt) |x| x.gu else null, bytes[l.guPlanesAt(li, e)..][0..l.guPlanes(li)], gs[0..l.guScales()]);
+            _ = bpx.quantExpertRot(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, if (rt) |x| x.dn else null, bytes[l.dnDataAt(li, e)..][0..l.dnData(li)], ds[0..l.dnScales()]);
         }
         r.layers[li] = try bpx.layerAt(a, bytes, l, li, if (li == 1) seed else null);
     }
@@ -195,13 +195,13 @@ test "the GEMMs decode the tiles exactly; the smallest ring the planner can gran
         const e = c.b.sel[slot];
         const t = slot / K;
         for (0..2 * I) |row| {
-            bpx.bp3Row(&l.gu[e], row, codes[0..H]);
-            const want = dot(codes[0..H], 3.5, l.gu[e].scales_f16, row, xi[t * H ..][0..H], xs[t * H / 64 ..]);
+            bpx.bp3Row(&l.gu[e].asBp3(), row, codes[0..H]);
+            const want = dot(codes[0..H], 3.5, l.gu[e].scales, row, xi[t * H ..][0..H], xs[t * H / 64 ..]);
             try testing.expectApproxEqAbs(want, gu[p * 2 * I + row], 1e-4 * (1 + @abs(want)));
         }
         for (0..H) |row| {
-            bpx.q4Row(&l.dn[e], row, codes[0..I]);
-            const want = dot(codes[0..I], 7.5, l.dn[e].scales_f16, row, ai[p * I ..][0..I], as[p * I / 64 ..]);
+            bpx.q4Row(&l.dn[e].asQ4(), row, codes[0..I]);
+            const want = dot(codes[0..I], 7.5, l.dn[e].scales, row, ai[p * I ..][0..I], as[p * I / 64 ..]);
             try testing.expectApproxEqAbs(want, yk[p * H + row], 1e-4 * (1 + @abs(want)));
         }
     }

@@ -428,11 +428,14 @@ fn refuse(why: []const u8) ?*XPf {
 fn spansOf(l: bpx.Layer, E: usize, H: usize, I: usize) ?Spans {
     if (l.gu.len != E or l.dn.len != E) return null;
     const per = [4]usize{ 2 * I / 8 * (H / 128) * 384, 2 * I * (H / 128) * 2, H / 8 * (I / 128) * 512, H * (I / 128) * 2 };
-    const base = [4][*]const u8{ l.gu[0].planes, @ptrCast(l.gu[0].scales_f16), l.dn[0].nibbles, @ptrCast(l.dn[0].scales_f16) };
+    // per-layer formats: only BP3 gate_up with Q4 down runs here; other layers stay on the CPU
+    if (l.gu[0].kind != .bp3 or l.dn[0].kind != .q4) return null;
+    const base = [4][*]const u8{ l.gu[0].data, @ptrCast(l.gu[0].scales), l.dn[0].data, @ptrCast(l.dn[0].scales) };
     for (l.gu, l.dn, 0..) |g, d, e| {
-        if (g.rows != 2 * I or g.cols != H or g.n_groups != H / 128 or g.n_row_tiles != 2 * I / 8 or g.zeros_f16 != null) return null;
-        if (d.rows != H or d.cols != I or d.n_groups != I / 128 or d.n_row_tiles != H / 8 or d.zeros_f16 != null) return null;
-        const at = [4][*]const u8{ g.planes, @ptrCast(g.scales_f16), d.nibbles, @ptrCast(d.scales_f16) };
+        if (g.kind != .bp3 or d.kind != .q4) return null;
+        if (g.rows != 2 * I or g.cols != H or g.n_groups != H / 128 or g.n_row_tiles != 2 * I / 8) return null;
+        if (d.rows != H or d.cols != I or d.n_groups != I / 128 or d.n_row_tiles != H / 8) return null;
+        const at = [4][*]const u8{ g.data, @ptrCast(g.scales), d.data, @ptrCast(d.scales) };
         for (at, base, per) |p, b0, sz| if (p != b0 + e * sz) return null;
     }
     var s: Spans = undefined;
