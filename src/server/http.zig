@@ -563,6 +563,10 @@ fn checkConnection(fd: std.c.fd_t) !void {
     if (std.c.poll(&fds, fds.len, 0) > 0) return error.ClientDisconnected;
 }
 
+fn clientGone(ctx: *anyopaque) anyerror!void {
+    try checkConnection(@as(*const std.c.fd_t, @ptrCast(@alignCast(ctx))).*);
+}
+
 fn generateBuffered(fd: ?std.c.fd_t, lm: *qwen4.Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, sample: sampler.SampleParams, tok: ?*const bpe.Tokenizer, stop_list: []const []const u8) ![]u32 {
     const Buffer = struct {
         fd: ?std.c.fd_t,
@@ -585,6 +589,12 @@ fn generateBuffered(fd: ?std.c.fd_t, lm: *qwen4.Session, alloc: std.mem.Allocato
         }
     };
     if (fd) |f| try checkConnection(f);
+    // a long prefill notices a client that left between chunks, not only at the first token
+    var hook_fd = fd orelse -1;
+    if (fd != null) lm.st.chunk_hook = .{ .ctx = @ptrCast(&hook_fd), .f = clientGone };
+    defer if (fd != null) {
+        lm.st.chunk_hook = null;
+    };
     var buffer = Buffer{ .fd = fd, .alloc = alloc, .tok = tok, .filt = .{ .stops = stop_list } };
     defer buffer.ids.deinit(alloc);
     defer buffer.filt.deinit(alloc);
@@ -1521,6 +1531,69 @@ test "connections past max_connections get 503, not a thread" {
         if (m <= 0) break;
     }
     while (open_connections.load(.acquire) != 0) std.Thread.yield() catch {};
+}
+
+fn fixtureTokenizer(alloc: std.mem.Allocator) !bpe.Tokenizer {
+    return bpe.Tokenizer.loadHuggingFaceJson(alloc,
+        \\{"added_tokens":[{"id":4,"content":"<|im_end|>","special":true}],
+        \\ "model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"hi":3},"merges":[]}}
+    );
+}
+
+test "a client that leaves mid-stream ends generation and frees the model" {
+    var previous: std.c.Sigaction = undefined;
+    try ignoreSigpipe(&previous);
+    defer _ = std.c.sigaction(.PIPE, &previous, null);
+    const alloc = std.testing.allocator;
+    var tok = try fixtureTokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = qwen4.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(qwen4.testdata.model);
+    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    defer model.deinit();
+    var session = try qwen4.Session.init(alloc, &model, null);
+    defer session.deinit();
+    const cfg: ServerConfig = .{ .io = std.testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 4000, .default_sample = .{} };
+    const Peer = struct { // reads `limit` bytes of the reply, then hangs up
+        fn run(fd: std.c.fd_t, limit: usize) void {
+            var buf: [256]u8 = undefined;
+            var got: usize = 0;
+            while (got < limit) {
+                const n = std.c.read(fd, &buf, buf.len);
+                if (n <= 0) break;
+                got += @intCast(n);
+            }
+            _ = std.c.close(fd);
+        }
+    };
+    const msgs = "\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]";
+    for ([_][]const u8{
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"stream\":true," ++ msgs ++ "}",
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n{\"stream\":true," ++ msgs ++ "}",
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n\r\n{\"stream\":true,\"input\":\"abc\"}",
+    }) |req| {
+        var produced: [2]u64 = undefined; // whole reply, then cut short
+        for ([_]usize{ std.math.maxInt(usize), 1500 }, &produced) |limit, *p| {
+            var fds: [2]std.c.fd_t = undefined;
+            try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+            // a small send buffer: the reply cannot run ahead of the peer
+            var small: c_int = 1;
+            _ = std.c.setsockopt(fds[0], std.c.SOL.SOCKET, std.c.SO.SNDBUF, &small, @sizeOf(c_int));
+            try writeAll(fds[1], req);
+            _ = std.c.shutdown(fds[1], std.c.SHUT.WR);
+            const peer = try std.Thread.spawn(.{}, Peer.run, .{ fds[1], limit });
+            const before = session.tokens_generated;
+            connection(alloc, cfg, fds[0]); // closes fds[0]
+            peer.join();
+            p.* = session.tokens_generated - before;
+            try std.testing.expect(model_lock.tryLock()); // released
+            model_lock.unlock(std.testing.io);
+        }
+        try std.testing.expect(produced[1] > 0 and produced[1] < produced[0]);
+    }
+    // and the next client is answered
+    try expectConnection(cfg, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "200 OK");
 }
 
 test "GET / serves the web UI" {
