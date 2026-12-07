@@ -1,14 +1,15 @@
-# 23 — ZIR, the downloadable model package (stage 1)
+# 23 — ZIR, the downloadable model package (stages 1 and 2)
 
 The audit's §6 (IR-01, IR-02, IR-03, IR-08, IR-09). Users download ready-to-run quantized files
 instead of the 104 GiB BF16 checkpoint plus a `q4z quant` run. Stage 1 (built) is the format, a
-converter and a verifier. Stage 2 is the engine loading a package. Stage 3 is download, signing
-and publishing. Code: `src/zir/`, CLI `src/cli/zir.zig`.
+converter and a verifier. Stage 2 (built) is the engine loading a package. Stage 3 is download,
+signing and publishing. Code: `src/zir/`, CLI `src/cli/zir.zig`.
 
 ```
 q4z zir build --model DIR --experts FILE --out DIR [--mtp FILE] [--no-vision] [--ple-q8]
               [--ple-codec q8g128|q4g32] [--shard-mib N] [--repo ID] [--revision SHA]
 q4z zir verify DIR
+q4z gen|serve|kld --model PKG ...
 ```
 
 ## Layout
@@ -146,41 +147,53 @@ default. Reading: `rowq.Table.init(codec, rows, cols, entry bytes)`, then `Ple.t
 
 ZIR replaces the experimental `.qpk` (`src/pack/qpk.zig`, `packer.zig`). The engine never
 loaded `.qpk`. ZIR reuses the parts that were in use: `pack/safetensors.zig` (through
-`Checkpoint`) and the Q4ZB layout. It does not copy `.qpk`'s descriptor code. Once the stage-2
-loader lands, `q4z pack`/`inspect` and `src/pack/{qpk,packer}.zig` can be deleted.
+`Checkpoint`) and the Q4ZB layout. It does not copy `.qpk`'s descriptor code. With the stage-2
+loader in, `q4z pack`/`inspect` and `src/pack/{qpk,packer}.zig` can be deleted.
 
-## Stage 2: what the loader needs
+## Stage 2: loading a package (built)
 
-1. **Open.** `zir.verify.open` parses and validates. Check `requires` and `arch` against what
-   the engine supports.
-2. **Hash policy.** Hashing about 40 GB on every start is too slow. Verify once, at install
-   (and after every download), then write a stamp: the manifest's SHA-256 plus each shard's
-   size and mtime. On load, check the stamp. Run a full verify only on request or when the
-   stamp does not match.
-3. **Map.** mmap each needed shard read-only, and give out the slice `[offset, offset+bytes)`
-   of each part. Alignment is guaranteed (64 for tensors, a page for Q4ZB parts).
-4. **Checkpoint shim.** Give `Model.init` a `Checkpoint`-like lookup by tensor name over the
-   ZIR entries. `raw` entries are ordinary `Mat`s. A `q8r64` entry needs a new `Mat.Enc.q8r64`
-   (row decode on the CPU: int8 times the f16 scale per 64) for CPU fallback and for matrices
-   that do not fit in VRAM, because no bf16 trunk exists on the host any more.
-5. **Upload.** `offload.zig` with a q8r64 `Mat` copies the rows straight to VRAM: the bytes
-   already match `uploadQ8` (`q8RowBytes` stride). Grouped uploads (`uploadQ8Many`) can
-   concatenate the rows.
-6. **Experts.** Map the Q4ZB parts so they sit back to back in one reserved address range
-   (`MAP_FIXED` per part, where every part except the last is a page multiple), then call
-   `bpx.attach`. `attach` today compares the header fingerprint against the raw BF16 experts,
-   which a package does not have. Add an entry point that trusts the verified manifest's
-   fingerprint instead. The model must not need `gate_up`/`down` BF16 tensors when experts
-   come from Q4ZB.
-7. **PLE.** `ple.zig` reads rows from bf16 `shards`, or from `tables` (`rowq.Table` per
-   shard) when set: a `q8g128`/`q4g32` entry becomes `rowq.Table.init(codec, rows, cols,
-   bytes)` and `shards` may stay empty. A `q8r64` PLE entry (`--ple-q8`) still needs a decode.
-8. **Tokenizer.** Read `tokenizer.json` (and the chat template) from the entry bytes, not from
-   a directory path.
-9. **MTP and vision.** Optional components. When they are missing, the engine turns the
-   feature off instead of failing. MTP comes from `pull --mtp`'s `mtp.safetensors` (`--mtp`
-   at build).
-10. **CLI.** `--model` accepts a package directory (one that holds `manifest.json`).
+`--model DIR` of `gen`, `serve` and `kld` takes a package when `DIR/manifest.json` exists
+(`cli/load.zig`). Code: `zir/stamp.zig`, `zir/mount.zig`.
+
+1. **Stamp.** `zir verify` ends by writing `verified.stamp` (atomically): a version line, the
+   manifest's SHA-256 and each shard's hash, size and mtime. Loading renders the same text
+   from the disk and compares. Missing (`NotVerified`), different or damaged (`StaleStamp`):
+   refused, with "run `q4z zir verify DIR`". No shard is hashed on load.
+2. **Open.** `mount.open` parses and validates the manifest (unknown `requires` are refused
+   there), checks `arch` and the stamp, and fills an ordinary `Checkpoint`. Shards are mapped
+   read-only on first use. A tensor entry is a `Tensor` over its slice, so `Model.init`,
+   `Vision.init` and `Mtp.init` work unchanged. File entries go to `Checkpoint.files`.
+3. **q8r64.** `Mat.Enc.q8r64` is the GPU's int8 row layout. On the CPU, `row` decodes it (int8
+   times the f16 scale per 64) and `matvec` has its own vectorized dot, for `--gpu off`,
+   matrices that do not fit in VRAM and `--ple-q8` tables (`ple.zig` reads through `row`). On
+   the GPU, `upload`, `uploadQ8` and `uploadQ8Many` copy the rows as they are. `offload` sends
+   q8r64 up as int8, grouped, even when bf16 would fit.
+4. **Experts.** One reserved range, each Q4ZB part mapped into it with `MAP_FIXED` (copied
+   instead where pages are not 4 KiB), then the usual lock or copy to RAM and `bpx.attach`.
+   The model's BF16 `gate_up`/`down` are empty, and `Model.experts_fp` holds the manifest's
+   fingerprint. `xfile.fingerprint` returns it, so `attach`, `kld --ref` and the disk-cache
+   key match the raw checkpoint's. `--experts FILE` still overrides. `--experts none` and the
+   `~/.q4z/models/experts.q4x` default do not apply.
+5. **Files.** config.json, tokenizer.json and generation_config.json come from the entries.
+6. **Optional parts.** No vision component: serve refuses images, as with a raw checkpoint
+   without vision. MTP tensors load with the rest, but no command that takes a package uses
+   them yet.
+7. **Raw only.** `quant`, `calib`, `mtp-accept` and `kld --save` need the BF16 experts and
+   refuse a package.
+
+Tests (`zir/mount_test.zig`) widen the tiny model to 128, so `bpx.fill` makes real Q4ZB
+experts, and package it with the builder. A package with every entry raw (`Options.q8 =
+false`) gives the raw checkpoint's logits bit for bit. With q8r64 entries, the logits match
+the raw model with those rows decoded to f32 (to 1e-4), on the CPU and on the GPU. A changed
+package is refused until it is verified again. `q4z gen` runs on the package.
+
+PLE tables in a row codec (`q8g128`/`q4g32`, `--ple-codec`) are not loaded yet: the mount
+must turn each such entry into a `rowq.Table` (`rowq.Table.init(codec, rows, cols, bytes)`)
+and set `Ple.tables`; until then such a package is refused.
+
+Open: every shard must be present, because the stamp covers them all. Leaving out `vision`
+or `mtp` at install is a stage-3 job. `kld` numbers for `--ple-q8` and for q8r64 against
+bf16 on the real model are still to be measured.
 
 ## Stage 3 (not built)
 
