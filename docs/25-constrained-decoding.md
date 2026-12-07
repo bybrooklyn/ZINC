@@ -1,4 +1,4 @@
-# 24. Constrained decoding
+# 25. Constrained decoding
 
 Status 2026-12-07: built and unit-tested on the tiny model (`src/tok/grammar*.zig`, `src/engine/constrained.zig`). Not yet run on the real model.
 
