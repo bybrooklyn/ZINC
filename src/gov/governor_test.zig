@@ -75,6 +75,22 @@ test "governor: shrinks rung by rung under pressure, grows back when calm" {
     try t.expectEqual(@as(u64, 3), g.grows);
 }
 
+test "governor: RAM the warm start's experts copy will take is not available" {
+    var f: Fake = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    var g = gov.Governor.init(t.io, .{ .root = f.root });
+    defer g.deinit();
+    try f.set(5, 0); // above the 4 GiB target
+    g.tick(false, 1000);
+    try t.expectEqual(gov.Level.ok, g.lad.level);
+    const warm = @import("../engine/warm.zig");
+    defer warm.reset();
+    warm.plan(@as([*]const u8, @ptrFromInt(1 << 30))[0 .. 2 << 30], .copy); // never run
+    g.tick(false, 3000);
+    try t.expectEqual(gov.Level.tight, g.lad.level);
+}
+
 test "governor: overlapping requests (the scheduler) both get in; the governor waits for both" {
     var f: Fake = .{ .tmp = undefined };
     try f.init();

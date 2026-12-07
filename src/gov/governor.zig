@@ -150,7 +150,8 @@ pub const Governor = struct {
         g.prev = r;
         const unlocked = if (g.xl) |*l| !l.locked.load(.acquire) else false;
         // unlocked experts count as available, but a request takes them back
-        const held = if (unlocked) g.xl.?.bytes.len else 0;
+        // and the warm start's experts copy will take its share
+        const held = (if (unlocked) g.xl.?.bytes.len else 0) + @import("../engine/warm.zig").pendingBytes();
         const s: ladder.Sample = .{ .now_ms = now, .avail = r.mem.avail -| held, .some10 = r.p.some10, .full10 = r.p.full10, .trigger = trigger, .swapin = x.swapin, .cg_high = x.cg_high, .cg_max = x.cg_max, .regrow = g.regrow() };
         const a = g.lad.step(g.cfg, s);
         g.level.store(@backingInt(g.lad.level), .monotonic);
