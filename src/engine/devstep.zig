@@ -820,8 +820,7 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
     };
     if (mb == 0 and nres == 0) return null;
     const x = (xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k) catch |e| {
-        std.debug.print("expert cache: {d} MB failed ({s}); none
-", .{ mb, @errorName(e) });
+        std.debug.print("expert cache: {d} MB failed ({s}); none\n", .{ mb, @errorName(e) });
         return null;
     }) orelse return null;
     errdefer x.deinit();
@@ -832,12 +831,10 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
         };
     }
     for (model.layers[0..nres], 0..) |*l, li| x.makeResident(li, l.moe.bp.?) catch |e| {
-        std.debug.print("expert cache: layer {d} not resident ({s})
-", .{ li, @errorName(e) });
+        std.debug.print("expert cache: layer {d} not resident ({s})\n", .{ li, @errorName(e) });
         break;
     };
-    if (!@import("builtin").is_test) std.debug.print("expert cache: {d} MB, {d} slots a layer; {d} layers' experts resident
-", .{ mb, x.quota, nres });
+    if (!@import("builtin").is_test) std.debug.print("expert cache: {d} MB, {d} slots a layer; {d} layers' experts resident\n", .{ mb, x.quota, nres });
     return x;
 }
 
