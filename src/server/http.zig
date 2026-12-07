@@ -34,7 +34,29 @@ pub const ServerConfig = struct {
     read_timeout_ms: u32 = 60_000,
     /// A chat request waits this long for the model before 503 (Anthropic: 529) + Retry-After.
     queue_timeout_ms: u32 = 600_000,
+    /// The seed of a request that gives none (tests fix it).
+    fresh_seed: *const fn (?std.Io) u64 = freshSeed,
 };
+
+/// Sampling is per request: every chat request reseeds the session's PRNG, from its `seed`
+/// (the same seed, prompt and settings give the same reply) or else from fresh entropy, so
+/// a reply never depends on what other clients asked before. Sampling settings are read
+/// from each request over the server defaults; nothing carries over.
+fn reseed(cfg: ServerConfig, lm: *qwen4.Session, seed: ?u64) void {
+    lm.prng = .init(seed orelse cfg.fresh_seed(cfg.io));
+}
+
+var seed_counter: std.atomic.Value(u64) = .init(0);
+
+fn freshSeed(io: ?std.Io) u64 {
+    var b: [8]u8 = undefined;
+    if (io) |i| {
+        i.random(&b);
+        return @bitCast(b);
+    }
+    // no io (tests): distinct per request, still not the previous request's state
+    return std.hash.Wyhash.hash(@bitCast(nowMs()), std.mem.asBytes(&seed_counter.fetchAdd(1, .monotonic)));
+}
 
 fn nowMs() i64 {
     var ts: std.c.timespec = undefined;
@@ -746,7 +768,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         defer request_tools = null;
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
-        if (gp.seed) |sd| lm.prng = .init(sd);
+        reseed(cfg, lm, gp.seed);
 
         var usage: responses.Usage = .{};
         const raw_out = if (cfg.tokenizer) |tok| blk: {
@@ -1195,7 +1217,7 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
         var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
-        if (gp.seed) |sd| lm.prng = .init(sd);
+        reseed(cfg, lm, gp.seed);
         // Both stream handlers write headers before any fallible generation work.
         (switch (api.?) {
             .openai => streamLiveOpenAi(fd, alloc, lm, tok, prompt, gp),
@@ -1594,6 +1616,59 @@ test "a client that leaves mid-stream ends generation and frees the model" {
     }
     // and the next client is answered
     try expectConnection(cfg, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "200 OK");
+}
+
+test "a reply without a seed does not depend on earlier requests' sampling" {
+    const alloc = std.testing.allocator;
+    var tok = try fixtureTokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = qwen4.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(qwen4.testdata.model);
+    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    defer model.deinit();
+    var session = try qwen4.Session.init(alloc, &model, null);
+    defer session.deinit();
+    const Fixed = struct {
+        var seed: u64 = 1;
+        fn f(_: ?std.Io) u64 {
+            return seed;
+        }
+    };
+    const cfg: ServerConfig = .{ .loaded_model = &session, .tokenizer = &tok, .fresh_seed = Fixed.f };
+    const req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"temperature\":1.5,\"max_tokens\":24,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}";
+    // the tokens sampled (history: the prompt, then all but the last reply token)
+    var replies: [3][]u32 = undefined;
+    for (&replies, [_]u64{ 1, 0xdead, 1 }, [_]u64{ 7, 7, 99 }) |*out, before, fresh| {
+        session.prng = .init(before); // what other clients' requests left behind
+        Fixed.seed = fresh;
+        const r = try handleRequest(alloc, cfg, req);
+        alloc.free(r.body);
+        try std.testing.expectEqualStrings("200 OK", r.status);
+        out.* = try alloc.dupe(u32, session.history.items);
+    }
+    defer for (replies) |r| alloc.free(r);
+    try std.testing.expectEqualSlices(u32, replies[0], replies[1]);
+    try std.testing.expect(!std.mem.eql(u32, replies[0], replies[2])); // the seed matters
+    // a request's `seed` decides it
+    const seeded = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"seed\":99,\"temperature\":1.5,\"max_tokens\":24,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}";
+    Fixed.seed = 1;
+    const r = try handleRequest(alloc, cfg, seeded);
+    alloc.free(r.body);
+    try std.testing.expectEqualSlices(u32, replies[2], session.history.items);
+}
+
+test "sampling settings do not carry over between requests" {
+    const alloc = std.testing.allocator;
+    const defaults: sampler.SampleParams = .{ .temperature = 0.7, .top_p = 0.8, .top_k = 20 };
+    const a = parseGenParams(alloc, "{\"temperature\":0.1,\"top_p\":0.5,\"top_k\":3,\"min_p\":0.2,\"seed\":5,\"max_tokens\":9}", 256, defaults);
+    try std.testing.expectEqual(@as(?u64, 5), a.seed);
+    try std.testing.expectEqual(@as(u32, 3), a.sample.top_k);
+    const b = parseGenParams(alloc, "{}", 256, defaults);
+    try std.testing.expectEqual(defaults, b.sample);
+    try std.testing.expectEqual(@as(?u64, null), b.seed);
+    try std.testing.expectEqual(@as(usize, 256), b.max_tokens);
+    try std.testing.expectEqual(@as(usize, 0), b.stops.len);
 }
 
 test "GET / serves the web UI" {

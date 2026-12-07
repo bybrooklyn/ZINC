@@ -17,6 +17,8 @@ pub const Session = struct {
     gpa: std.mem.Allocator,
     /// Every token the state has consumed, so a follow-up prompt that extends it skips them.
     history: std.ArrayList(u32) = .empty,
+    /// Sampling randomness. serve reseeds it for every request (its `seed`, else fresh
+    /// entropy: server/http.zig reseed), so one client's reply never depends on another's.
     prng: std.Random.DefaultPrng = .init(0x9042_CAFE),
     output: ?model_zig.RestrictedOutput = null,
     max_context: usize = 32768,
