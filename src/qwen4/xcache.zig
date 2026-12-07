@@ -45,6 +45,10 @@ pub const XCache = struct {
     lookups: u64 = 0,
     fills: u64 = 0,
     fills_left: u32 = fills_per_token,
+    /// Admissions decided this token, run by flushFills after the step: an upload ends a
+    /// graph segment, and tokens with a fill would shift every later segment's recording.
+    pending: [fills_per_token]struct { li: usize, e: usize, slot: usize, bp: bpx.Layer } = undefined,
+    n_pending: usize = 0,
 
     fn rowBytes(cols: usize) usize {
         return cols / 2 + cols / G * 2;
@@ -133,12 +137,24 @@ pub const XCache = struct {
         for (li * x.quota..(li + 1) * x.quota) |s| {
             if (x.used[s] < x.used[victim]) victim = s;
         }
+        // the slot is taken now (no lookup can hit it until it is filled), filled after the step
         if (x.owner[victim] >= 0) x.slot_of[li * x.experts + @as(usize, @intCast(x.owner[victim]))] = -1;
-        try x.fill(victim, &bp.gu[e], &bp.dn[e]);
-        x.owner[victim] = @intCast(e);
-        x.slot_of[i] = @intCast(victim);
+        x.owner[victim] = -1;
         x.clock += 1;
         x.used[victim] = x.clock;
+        x.pending[x.n_pending] = .{ .li = li, .e = e, .slot = victim, .bp = bp };
+        x.n_pending += 1;
+    }
+
+    /// After the step (outside any graph segment): upload the queued experts and only then
+    /// let lookups find them.
+    pub fn flushFills(x: *XCache) !void {
+        defer x.n_pending = 0;
+        for (x.pending[0..x.n_pending]) |p| {
+            try x.fill(p.slot, &p.bp.gu[p.e], &p.bp.dn[p.e]);
+            x.owner[p.slot] = @intCast(p.e);
+            x.slot_of[p.li * x.experts + p.e] = @intCast(p.slot);
+        }
     }
 
     /// Convert one expert to 4-bit rows and upload it into a slot.
@@ -147,7 +163,6 @@ pub const XCache = struct {
         at += x.rows(gu, 2 * x.inter, x.hidden, true, x.rowbuf[at..]);
         at += x.rows(dn, x.hidden, x.inter, false, x.rowbuf[at..]);
         std.debug.assert(at == x.slot_bytes);
-        try x.gpu.segEnd();
         try hal.Backend.upload(x.pool + slot * x.slot_bytes, x.rowbuf, x.gpu.stream);
     }
 

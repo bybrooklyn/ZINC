@@ -582,10 +582,12 @@ pub const Dev = struct {
         st.pos += 1;
         if (!want_logits) {
             try gpu.get(d.host_xl[0..1], d.xl); // keep the step synchronous
+            if (d.xc) |x| try x.flushFills();
             return null;
         }
         try gpu.mvDev(model.lm_head, d.xl, d.logits);
         try gpu.get(st.logits, d.logits);
+        if (d.xc) |x| try x.flushFills();
         if (output) |o| {
             for (o.ids, o.logits) |id, *l| l.* = st.logits[id];
             return o.logits;
