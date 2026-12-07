@@ -1006,6 +1006,8 @@ fn props(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
     return jsonResponse(alloc, .{
         .role = "model",
         .model_path = cfg.model_path orelse "",
+        .commit = @import("build_info").commit, // zn eval keys its history on these two
+        .grammar = cfg.grammar,
         .total_slots = if (cfg.slots) |sl| sl.sessions.len else @as(usize, @intFromBool(cfg.loaded_model != null)),
         .default_generation_settings = .{
             .n_ctx = contextSize(cfg),
@@ -2145,6 +2147,7 @@ test "health says warming, with progress, while the experts move into RAM" {
     const p = try handleRequest(alloc, .{}, "GET /props HTTP/1.1\r\nHost: localhost\r\n\r\n");
     defer alloc.free(p.body);
     try std.testing.expect(std.mem.indexOf(u8, p.body, "\"warming\":{\"active\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p.body, "\"grammar\":true") != null);
     warm.phase.store(.done, .release);
     const d = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
     defer alloc.free(d.body);
