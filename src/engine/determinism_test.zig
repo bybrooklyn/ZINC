@@ -182,6 +182,30 @@ test "decode with the expert cache filling and evicting is the same run to run, 
     try testing.expect(!gpu.failed);
 }
 
+test "decode is the same with the expert prefetch on and off, bit for bit" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const pool = try Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    const prefetch = @import("prefetch.zig");
+    defer prefetch.force = null;
+    const a = try run(&w, gpu, pool, 2, null);
+    defer gpa.free(a);
+    const made = prefetch.made;
+    for ([_]prefetch.Opts{ .{ .min_pct = 0, .stats = true }, .{ .threads = 0, .stats = true }, .{ .mode = .hint, .min_pct = 100 } }) |o| {
+        prefetch.force = o;
+        const b = try run(&w, gpu, pool, 2, null);
+        defer gpa.free(b);
+        try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(a)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b)));
+    }
+    try testing.expectEqual(made + 3, prefetch.made);
+}
+
 test "decode on the CPU is the same with one thread or several, bit for bit" {
     const gpa = testing.allocator;
     var w: Wide = undefined;

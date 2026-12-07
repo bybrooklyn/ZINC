@@ -15,6 +15,7 @@ const Mat = @import("mat.zig").Mat;
 const moe = @import("moe.zig");
 const xcache = @import("xcache.zig");
 const placement = @import("placement.zig");
+const prefetch = @import("prefetch.zig");
 
 /// ZINC_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
 var old_head = false;
@@ -74,6 +75,7 @@ pub const Dev = struct {
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
+    ahead: prefetch.Slot = .{}, // routed experts read ahead into L3 (prefetch.zig)
     gdn_on_dev: bool = false, // GDN state lives in VRAM for a whole prefill (gdnRun skips copies)
     kn: ?[3]hal.Func = null, // chunk GDN kernels, looked up once
     k128: ?hal.Func = null,
@@ -111,6 +113,7 @@ pub const Dev = struct {
         for ([_]*Ptr{ &d.c_raw, &d.c_z, &d.c_a, &d.c_b, &d.c_o, &d.c_qkv }) |p| p.* = 0;
         d.pf = .{};
         d.xc = null;
+        d.ahead = .{};
         d.gdn_on_dev = false;
         d.kn = null;
         d.k128 = null;
@@ -229,6 +232,7 @@ pub const Dev = struct {
             x.deinit();
         }
         if (d.ad) |a| a.deinit();
+        d.ahead.deinit();
         if (d.vf) |v| v.deinit(d);
         // int8 slots are found by buffer address: none may outlive the buffers freed here
         d.gpu.dropSlots();
@@ -666,6 +670,7 @@ pub const Dev = struct {
             if (layer.ple) |*p| ple.prefetch(c, p, &ls.ple.?, token);
         }
         var normed = false; // the last addInto did the next pre's norm
+        const ahead = d.ahead.get(d.gpa, model, st);
         for (model.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
                 std.debug.assert(!normed); // (the streams change on the CPU first)
@@ -724,6 +729,9 @@ pub const Dev = struct {
             const nsel = if (groute) 0 else moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
             const sel = st.moe_sel[0..nsel];
             const wts = st.moe_w[0..nsel];
+            // resident layers need no read-ahead (their experts are in VRAM; GPU routing
+            // leaves the CPU without their choices)
+            if (!res) if (ahead) |a| a.handoff(li, d.host_xl[0..H], null, sel);
             if (res) {
                 const xc = d.xc.?;
                 var rin = xs.?;
@@ -779,6 +787,7 @@ pub const Dev = struct {
                 st.step_prof.moe += Gpu.now() - t0;
                 try gpu.put(d.y, d.host_y);
             }
+            if (ahead) |a| a.release();
             if (serial_shared) try d.shared(c, m);
             // the gated shared expert, the inject and the next norm (not past a PLE layer)
             const last = li + 1 == model.layers.len;
