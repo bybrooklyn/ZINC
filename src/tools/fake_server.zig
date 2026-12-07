@@ -9,6 +9,8 @@ pub const Server = struct {
     replies: []const Reply,
     thread: ?std.Thread = null,
     quit: std.atomic.Value(bool) = .init(false),
+    answers: [64]?std.Thread = @splat(null), // joined in stop: they read the server
+    n: usize = 0,
 
     pub fn start(s: *Server) !void {
         s.sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
@@ -26,6 +28,7 @@ pub const Server = struct {
         _ = std.c.shutdown(s.sock, std.c.SHUT.RDWR);
         _ = std.c.close(s.sock);
         if (s.thread) |t| t.join();
+        for (s.answers[0..s.n]) |t| if (t) |x| x.join();
     }
 
     pub fn url(s: *const Server, buf: []u8, path: []const u8) []const u8 {
@@ -36,11 +39,15 @@ pub const Server = struct {
         while (!s.quit.load(.acquire)) {
             const fd = std.c.accept(s.sock, null, null);
             if (fd < 0) return;
-            const t = std.Thread.spawn(.{}, answer, .{ s, fd }) catch {
+            if (s.n == s.answers.len) {
+                _ = std.c.close(fd);
+                continue;
+            }
+            s.answers[s.n] = std.Thread.spawn(.{}, answer, .{ s, fd }) catch {
                 _ = std.c.close(fd);
                 continue;
             };
-            t.detach();
+            s.n += 1;
         }
     }
 

@@ -32,7 +32,8 @@ pub const Store = struct {
         var idb: [8]u8 = undefined;
         s.io.random(&idb);
         const id = try std.fmt.allocPrint(a, "{x}", .{&idb});
-        const name = try cleanName(a, name_in);
+        // a folder upload sends each file with its relative path: keep it
+        const name = cleanPath(a, name_in) catch try cleanName(a, name_in);
         const dir = try s.path(a, &.{ "files", id });
         try cwd().createDirPath(s.io, dir);
         const data_path = try std.fs.path.join(a, &.{ dir, "data" });
@@ -89,10 +90,13 @@ pub const Store = struct {
 
     pub fn writeWorkspace(s: *const Store, a: std.mem.Allocator, conv: []const u8, rel: []const u8, data: []const u8) !void {
         const clean = try cleanPath(a, rel);
-        const ws = try s.workspace(a, conv);
-        const full = try std.fs.path.join(a, &.{ ws, clean });
-        if (std.fs.path.dirname(full)) |d| try cwd().createDirPath(s.io, d);
-        try cwd().writeFile(s.io, .{ .sub_path = full, .data = data });
+        var dir = try cwd().openDir(s.io, try s.workspace(a, conv), .{});
+        defer dir.close(s.io);
+        if (std.fs.path.dirname(clean)) |d| try dir.createDirPath(s.io, d);
+        // no way out through a symlink run_code left behind
+        const f = try dir.createFile(s.io, clean, .{ .resolve_beneath = true });
+        defer f.close(s.io);
+        try f.writeStreamingAll(s.io, data);
     }
 
     /// The documents attached to the conversation so far.

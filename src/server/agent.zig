@@ -11,6 +11,7 @@ const prefetch = @import("agent_input.zig");
 const Image = @import("../engine/session.zig").Image;
 const engine = @import("../engine/model.zig");
 const zstats = @import("stats.zig");
+const stops = @import("stops.zig");
 const loop = tools.loop;
 const Value = std.json.Value;
 
@@ -21,8 +22,10 @@ pub const Request = struct {
     conversation: []const u8 = "",
     /// File ids from POST /zinc/files, for the last user message.
     attachments: []const []const u8 = &.{},
-    /// The client's socket: keep-alives in long prefills, and the turn stops when it leaves.
+    /// The client's socket: the turn stops when it leaves (keep-alives go through sink.tick).
     fd: ?std.c.fd_t = null,
+    /// Untrusted content is already in the conversation (earlier turns' pages and files).
+    tainted: bool = false,
 };
 
 /// Whether this /v1/chat/completions request runs zn's tools: serve has them, the settings
@@ -46,6 +49,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     var o: loop.Outcome = .{ .arena = .init(alloc) };
     errdefer o.deinit();
     const a = o.arena.allocator();
+    o.tainted = req.tainted;
     const root_v = std.json.parseFromSliceLeaky(Value, a, req.body, .{}) catch return error.InvalidRequest;
     if (root_v != .object) return error.InvalidRequest;
     var root = root_v.object;
@@ -70,6 +74,8 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     var vis = try http.withImages(alloc, cfg, tok, &prompt);
     defer if (vis) |*v| v.deinit(alloc);
     var gp = http.parseGenParams(alloc, body, cfg.max_tokens, cfg.default_sample);
+    var stop_buf: [stops.max_stops][]const u8 = undefined;
+    gp.stops = stops.parse(root, &stop_buf);
     if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
     var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .tools = list.items, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io) };
     var e = env;
@@ -127,15 +133,18 @@ const Gen = struct {
             lm.constraint = null;
             if (active) |x| x.deinit(g.gpa);
         }
-        const ka: http.KeepAlive = .{ .fd = g.fd orelse -1, .api = .openai };
-        if (g.fd != null) http.setHook(lm, &ka);
+        // keep-alives between prefill chunks: the sink's tick (it also sees a client that left)
+        var hook_sink = sink;
+        if (sink.tick != null) lm.st.chunk_hook = .{ .ctx = @ptrCast(&hook_sink), .f = Live.ping };
         defer lm.st.chunk_hook = null;
         var usage: engine.Session.GenerationUsage = .{};
         lm.generation_usage = &usage;
         defer lm.generation_usage = null;
-        var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd };
+        var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd, .filt = .{ .stops = g.gp.stops } };
         _ = lm.generateStream(a, prompt, g.gp.max_tokens, im_end, g.gp.sample, &live, Live.onToken) catch |e| if (e != error.StopSequence) return e;
+        try live.dec.feed(live.filt.rest(), &live, Live.onEvent);
         try live.dec.flush(&live, Live.onEvent);
+        if (live.filt.hit != null) live.calls.clearRetainingCapacity(); // a stop string ends the turn
         return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated, .reused = lm.reused_tokens, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns };
     }
 };
@@ -149,12 +158,21 @@ const Live = struct {
     ids: std.ArrayList(u32) = .empty,
     calls: std.ArrayList([]const u8) = .empty,
     text: std.ArrayList(u8) = .empty,
+    filt: stops.StopFilter,
+    safe: std.ArrayList(u8) = .empty,
+
+    fn ping(ctx: *anyopaque) anyerror!void {
+        const s: *loop.Sink = @ptrCast(@alignCast(ctx));
+        try s.tick.?(s.ctx);
+    }
 
     fn onToken(l: *Live, id: u32) !void {
         try l.ids.append(l.a, id);
         l.text.clearRetainingCapacity();
         try l.tok.appendDecodedToken(l.a, &l.text, id);
-        try l.dec.feed(l.text.items, l, onEvent);
+        try l.filt.push(l.a, l.text.items, &l.safe);
+        try l.dec.feed(l.safe.items, l, onEvent);
+        if (l.filt.hit != null) return error.StopSequence;
         if (l.fd) |f| try http.checkConnection(f);
     }
 
@@ -178,10 +196,10 @@ pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
     if (parsed.value == .object) if (parsed.value.object.get("zinc_conversation")) |c| if (c == .string) {
         conv = c.string;
     };
-    if (stream) http.writeAll(fd, http.sse_headers) catch return;
     const gp = http.parseGenParams(alloc, body, cfg.max_tokens, cfg.default_sample);
-    var out: Out = .{ .alloc = alloc, .fd = fd, .stream = stream, .usage = gp.include_usage, .timings = gp.include_usage or gp.timings_per_token };
-    var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, stream);
+    var out: Out = .{ .alloc = alloc, .fd = fd, .stream = stream, .usage = gp.include_usage, .timings = gp.include_usage or gp.timings_per_token, .raw = gp.raw_reasoning };
+    // headers go out with the first event: a request refused before that gets its 4xx
+    var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, out.headers);
     defer o.deinit();
     (if (stream) out.end(&o) else out.reply(&o)) catch {};
 }
@@ -213,25 +231,56 @@ const Out = struct {
     calls: usize = 0,
     usage: bool = false, // stream_options.include_usage
     timings: bool = false, // and llama.cpp's timings chunk
+    raw: bool = false, // reasoning_format "none": reasoning inline as <think>...</think>
+    think_open: bool = false,
+    headers: bool = false,
+
+    fn head(o: *Out) !void {
+        if (o.headers or !o.stream) return;
+        o.headers = true;
+        try http.writeAll(o.fd, http.sse_headers);
+    }
+
+    fn text(o: *Out, field: []const u8, s: []const u8) !void {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(o.alloc);
+        try b.appendSlice(o.alloc, chunk_head);
+        try b.print(o.alloc, "{{\"{s}\":\"", .{field});
+        try http.appendJsonEscaped(o.alloc, &b, s);
+        try b.appendSlice(o.alloc, "\"},\"finish_reason\":null}]}\n\n");
+        try http.writeAll(o.fd, b.items);
+    }
+
+    fn closeThink(o: *Out) !void {
+        if (!o.think_open) return;
+        o.think_open = false;
+        try o.text("content", "</think>");
+    }
 
     fn sink(o: *Out) loop.Sink {
-        return .{ .ctx = o, .f = f, .tick = tick };
+        return .{ .ctx = o, .f = f, .tick = tick, .can_ask = o.stream };
     }
 
     fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
         const o: *Out = @ptrCast(@alignCast(ctx));
         if (!o.stream) return;
+        try o.head();
         var b: std.ArrayList(u8) = .empty;
         defer b.deinit(o.alloc);
         switch (ev) {
-            .content, .reasoning => |s| {
-                try b.appendSlice(o.alloc, chunk_head);
-                try b.print(o.alloc, "{{\"{s}\":\"", .{if (ev == .content) "content" else "reasoning_content"});
-                try http.appendJsonEscaped(o.alloc, &b, s);
-                try b.appendSlice(o.alloc, "\"},\"finish_reason\":null}]}\n\n");
+            .reasoning => |s| {
+                if (!o.raw) return o.text("reasoning_content", s);
+                if (!o.think_open) try o.text("content", "<think>");
+                o.think_open = true;
+                return o.text("content", s);
+            },
+            .content => |s| {
+                try o.closeThink();
+                return o.text("content", s);
             },
             .zinc => |z| try b.print(o.alloc, "event: zinc\ndata: {s}\n\n", .{z}),
             .client_call => |c| {
+                try o.closeThink();
                 try b.appendSlice(o.alloc, chunk_head);
                 try b.print(o.alloc, "{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_zinc_{x}_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ o.calls, http.freshSeed(null), o.calls });
                 try http.appendJsonEscaped(o.alloc, &b, c.name);
@@ -247,11 +296,15 @@ const Out = struct {
     fn tick(ctx: *anyopaque) anyerror!void {
         const o: *Out = @ptrCast(@alignCast(ctx));
         try http.checkConnection(o.fd);
-        if (o.stream) try http.writeAll(o.fd, ": keep-alive\n\n");
+        if (!o.stream) return;
+        try o.head();
+        try http.writeAll(o.fd, ": keep-alive\n\n");
     }
 
     fn end(o: *Out, r: *const loop.Outcome) !void {
         var b: [256]u8 = undefined;
+        try o.head();
+        try o.closeThink();
         const t = timingsOf(r);
         if (o.timings) {
             const rec = try std.json.Stringify.valueAlloc(o.alloc, .{ .choices = [0]u32{}, .timings = t }, .{});
@@ -283,7 +336,13 @@ const Out = struct {
             try calls.append(a, .{ .id = ids.items[i], .function = c });
         }
         const prompt = if (r.gens.len > 0) r.gens[0].prompt else 0;
-        const msg = .{ .role = "assistant", .content = r.content, .reasoning_content = r.reasoning, .tool_calls = calls.items };
+        const content = if (o.raw and r.reasoning.len > 0) try std.mem.concat(a, u8, &.{ "<think>", r.reasoning, "</think>", r.content }) else r.content;
+        defer if (content.ptr != r.content.ptr) a.free(content);
+        const msg: struct { role: []const u8 = "assistant", content: []const u8, reasoning_content: ?[]const u8 = null, tool_calls: ?@TypeOf(calls.items) = null } = .{
+            .content = content,
+            .reasoning_content = if (r.reasoning.len > 0 and !o.raw) r.reasoning else null,
+            .tool_calls = if (calls.items.len > 0) calls.items else null,
+        };
         const doc = try std.json.Stringify.valueAlloc(a, .{
             .id = "chatcmpl-zinc",
             .object = "chat.completion",

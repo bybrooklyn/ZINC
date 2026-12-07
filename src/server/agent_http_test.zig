@@ -99,6 +99,13 @@ test "tools over HTTP: zinc events, approval, the JSON reply, files" {
     try testing.expect(ap.done);
     try testing.expect(std.mem.indexOf(u8, sse2, "\"type\":\"tool_end\",\"id\":\"t") != null);
     try testing.expect(std.mem.indexOf(u8, sse2, "\"ok\":true") != null);
+    // not streamed, the client cannot approve: the call is refused at once
+    const req_plain = try request(alloc, "/v1/chat/completions", "", agent_test.body);
+    defer alloc.free(req_plain);
+    const refused = try exchange(cfg, req_plain, {}, ignore);
+    defer alloc.free(refused);
+    try testing.expect(std.mem.indexOf(u8, refused, "\"summary\":\"Needs approval") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "\"tool_calls\"") == null);
     tools.settings.source = tools.settings.defaults;
 
     // not streamed: one JSON reply with the steps; "zinc_tools": false turns them off
@@ -127,4 +134,13 @@ test "tools over HTTP: zinc events, approval, the JSON reply, files" {
     const g = try http.handleRequest(alloc, cfg, get);
     defer alloc.free(g.body);
     try testing.expectEqualStrings("# hi", g.body);
+    const m = try http.handleRequest(alloc, cfg, "GET /zinc/mcp/tools HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(m.body);
+    try testing.expectEqualStrings("[]", m.body);
+    // a folder upload keeps its relative path
+    const up2 = try request(alloc, "/zinc/files", "X-Filename: src%2Fmain.zig\r\n", "x");
+    defer alloc.free(up2);
+    const r2 = try http.handleRequest(alloc, cfg, up2);
+    defer alloc.free(r2.body);
+    try testing.expect(std.mem.indexOf(u8, r2.body, "\"name\":\"src/main.zig\"") != null);
 }

@@ -29,6 +29,7 @@ pub fn route(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) 
     const post = std.mem.startsWith(u8, line, "POST ");
     const get = std.mem.startsWith(u8, line, "GET ");
     const target = std.mem.sliceTo(std.mem.sliceTo(line[@min(line.len, @as(usize, if (post) 5 else 4))..], ' '), '?');
+    if (get and std.mem.eql(u8, target, "/zinc/mcp/tools")) return try mcpTools(alloc, cfg);
     if (!std.mem.startsWith(u8, target, "/zinc/files") and !std.mem.eql(u8, target, "/zinc/tools/approve")) return null;
     const sep = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
     const head = req[0..sep];
@@ -63,6 +64,23 @@ pub fn route(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) 
     const info = store.info(a, id) catch return try err(alloc, "404 Not Found", "not found");
     const data = store.read(a, id) catch return try err(alloc, "404 Not Found", "not found");
     return try reply(alloc, "200 OK", mime(info.name), data);
+}
+
+/// [{server, name, description, schema}] of the MCP tools registered (mcp__<server>__<name>).
+fn mcpTools(alloc: std.mem.Allocator, cfg: http.ServerConfig) !http.Response {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const T = struct { server: []const u8, name: []const u8, description: []const u8, schema: std.json.Value };
+    var list: std.ArrayList(T) = .empty;
+    if (cfg.tools) |rt| for (rt.reg.list.items) |t| {
+        if (!std.mem.startsWith(u8, t.name, "mcp__")) continue;
+        const rest = t.name[5..];
+        const sep = std.mem.indexOf(u8, rest, "__") orelse continue;
+        const schema = std.json.parseFromSliceLeaky(std.json.Value, a, t.schema, .{}) catch std.json.Value{ .object = .empty };
+        try list.append(a, .{ .server = rest[0..sep], .name = rest[sep + 2 ..], .description = t.description, .schema = schema });
+    };
+    return reply(alloc, "200 OK", "application/json", try std.json.Stringify.valueAlloc(a, list.items, .{}));
 }
 
 fn approve(alloc: std.mem.Allocator, body: []const u8) !http.Response {

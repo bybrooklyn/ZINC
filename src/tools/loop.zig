@@ -23,6 +23,8 @@ pub const Sink = struct {
     f: *const fn (ctx: *anyopaque, ev: Event) anyerror!void,
     /// Runs while a call waits for approval: keep-alives, and an error when the client left.
     tick: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+    /// The client sees tool_approval events (a stream): else calls that need one are denied.
+    can_ask: bool = true,
 
     pub fn send(s: Sink, ev: Event) !void {
         return s.f(s.ctx, ev);
@@ -75,6 +77,8 @@ pub const Step = struct {
     summary: []const u8,
     ms: u64,
     preview: []const u8,
+    /// The whole result the model saw (for storing the turn; not in tool_end).
+    text: []const u8 = "",
     sources: []const tool.Source = &.{},
     files: []const tool.FileOut = &.{},
 };
@@ -131,7 +135,7 @@ const Tee = struct {
     }
 
     fn sink(t: *Tee) Sink {
-        return .{ .ctx = t, .f = f, .tick = tick };
+        return .{ .ctx = t, .f = f, .tick = tick, .can_ask = t.out.can_ask };
     }
 };
 
@@ -218,6 +222,12 @@ pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
 
     const untrusted = env.mode == .auto and o.tainted and t.gated;
     if (ask and (env.mode == .manual or untrusted) and !approvals.alwaysAllowed(t.name)) {
+        if (!sink.can_ask) {
+            step.summary = "Needs approval (stream the request to approve)";
+            try sendEnd(a, sink, step);
+            step.text = "This call needs the user's approval, which this client cannot give.";
+            return .{ .step = step, .text = step.text };
+        }
         const ev = if (untrusted)
             try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation, .reason = "untrusted_content" }, .{})
         else
@@ -227,7 +237,8 @@ pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
         if (d == .deny) {
             step.summary = "Denied";
             try sendEnd(a, sink, step);
-            return .{ .step = step, .text = "The user denied this tool call." };
+            step.text = "The user denied this tool call.";
+            return .{ .step = step, .text = step.text };
         }
     }
     const subject = tool.str(obj, t.subject) orelse "";
@@ -241,6 +252,7 @@ pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     step.summary = res.summary;
     step.ms = nowMs() - t0;
     step.preview = try tool.clip(a, text, 300);
+    step.text = text;
     step.sources = res.sources;
     step.files = res.files;
     o.next_source += res.sources.len;

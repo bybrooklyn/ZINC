@@ -5,6 +5,7 @@ const std = @import("std");
 const zipr = @import("zipr.zig");
 
 const max_stream = 64 << 20;
+const max_total = 256 << 20; // all streams of one file, inflated
 const Obj = struct { dict: []const u8, stream: ?[]const u8 = null };
 const CMap = struct { width: usize = 1, map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty };
 
@@ -17,7 +18,8 @@ pub fn text(a: std.mem.Allocator, data: []const u8) ![]const u8 {
     while (it.next()) |kv| try fontNames(a, &objs, kv.value_ptr.dict, &cmaps);
     var out: std.ArrayList(u8) = .empty;
     var pages: std.ArrayList(u32) = .empty;
-    if (rootPages(&objs)) |root| try kids(a, &objs, root, &pages, 0);
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    if (rootPages(&objs)) |root| try kids(a, &objs, root, &pages, &seen, 0);
     for (pages.items) |p| {
         const d = (objs.get(p) orelse continue).dict;
         const at = std.mem.indexOf(u8, d, "/Contents") orelse continue;
@@ -32,6 +34,7 @@ pub fn text(a: std.mem.Allocator, data: []const u8) ![]const u8 {
 
 fn readObjects(a: std.mem.Allocator, data: []const u8, objs: *std.AutoHashMapUnmanaged(u32, Obj)) !void {
     var i: usize = 0;
+    var budget: usize = max_total;
     while (std.mem.indexOfPos(u8, data, i, " obj")) |at| {
         i = at + 4;
         const num = numBefore(data, at) orelse continue;
@@ -43,7 +46,7 @@ fn readObjects(a: std.mem.Allocator, data: []const u8, objs: *std.AutoHashMapUnm
             if (b < body.len and body[b] == '\r') b += 1;
             if (b < body.len and body[b] == '\n') b += 1;
             o.dict = body[0..s];
-            o.stream = decode(a, o.dict, body[b..e]);
+            o.stream = decode(a, o.dict, body[b..e], &budget);
         };
         if (o.stream) |s| if (has(o.dict, "/ObjStm")) {
             try objStream(o.dict, s, objs, a);
@@ -69,11 +72,13 @@ fn has(d: []const u8, s: []const u8) bool {
     return std.mem.indexOf(u8, d, s) != null;
 }
 
-fn decode(a: std.mem.Allocator, dict: []const u8, raw: []const u8) ?[]const u8 {
+fn decode(a: std.mem.Allocator, dict: []const u8, raw: []const u8, budget: *usize) ?[]const u8 {
     const raw2 = std.mem.trimEnd(u8, raw, "\r\n");
     if (!has(dict, "/Filter")) return raw2;
     if (!has(dict, "/FlateDecode") or has(dict, "/DecodeParms")) return null; // predictors: images, xref streams
-    return zipr.inflate(a, raw2, .zlib, max_stream) catch null;
+    const out = zipr.inflate(a, raw2, .zlib, @min(max_stream, budget.*)) catch return null;
+    budget.* -= out.len;
+    return out;
 }
 
 fn objStream(dict: []const u8, s: []const u8, objs: *std.AutoHashMapUnmanaged(u32, Obj), a: std.mem.Allocator) !void {
@@ -137,13 +142,14 @@ fn rootPages(objs: *std.AutoHashMapUnmanaged(u32, Obj)) ?u32 {
     return null;
 }
 
-fn kids(a: std.mem.Allocator, objs: *std.AutoHashMapUnmanaged(u32, Obj), n: u32, out: *std.ArrayList(u32), depth: usize) !void {
-    if (depth > 32) return;
+fn kids(a: std.mem.Allocator, objs: *std.AutoHashMapUnmanaged(u32, Obj), n: u32, out: *std.ArrayList(u32), seen: *std.AutoHashMapUnmanaged(u32, void), depth: usize) !void {
+    if (depth > 32 or seen.contains(n) or out.items.len > 100_000) return;
+    try seen.put(a, n, {});
     const d = (objs.get(n) orelse return).dict;
     const at = std.mem.indexOf(u8, d, "/Kids") orelse return out.append(a, n);
     var refs: std.ArrayList(u32) = .empty;
     try parseRefs(a, d[at + 5 ..], &refs, true);
-    for (refs.items) |r| try kids(a, objs, r, out, depth + 1);
+    for (refs.items) |r| try kids(a, objs, r, out, seen, depth + 1);
 }
 
 /// "/Font << /F1 5 0 R ... >>" (or "/Font 9 0 R"): each name's ToUnicode map.
@@ -413,4 +419,21 @@ test "text from a Flate page with a ToUnicode CMap and an object stream" {
     try std.testing.expect(std.mem.indexOf(u8, t, "Second line (é)") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "Mapped: AB") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "Page two").? > std.mem.indexOf(u8, t, "Hello PDF world").?);
+}
+
+test "hostile PDFs: cut and mutated copies never crash" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = @embedFile("testdata/sample.pdf");
+    var prng: std.Random.DefaultPrng = .init(7);
+    const r = prng.random();
+    var n: usize = 0;
+    while (n < 300) : (n += 1) {
+        const buf = try a.dupe(u8, src[0 .. r.uintLessThan(usize, src.len) + 1]);
+        for (0..r.uintLessThan(usize, 8)) |_| buf[r.uintLessThan(usize, buf.len)] = r.int(u8);
+        _ = text(a, buf) catch {};
+    }
+    // a page tree that lists itself
+    _ = try text(a, "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj 2 0 obj << /Kids [2 0 R 2 0 R] >> endobj");
 }
