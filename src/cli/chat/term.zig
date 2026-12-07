@@ -50,6 +50,7 @@ pub const Raw = struct {
     }
 
     pub fn leave(r: *Raw) void {
+        r.out.writeAll("\x1b[?2004l") catch {};
         r.out.flush() catch {};
         shutdown.restoreTerm();
     }

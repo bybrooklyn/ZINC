@@ -283,7 +283,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (!clean) { // a reply still holds the model: skip the frees, the OS takes it all back
         try out.writeAll("zn serve: a request did not stop in time; exiting without cleanup\n");
         try out.flush();
-        std.process.exit(0);
+        shutdown.exit(0);
     }
     return 0;
 }

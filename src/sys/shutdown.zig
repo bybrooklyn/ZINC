@@ -101,9 +101,14 @@ fn say(msg: []const u8) void {
 
 /// Exit now: the terminal back, the registered partial file removed, no other cleanup.
 pub fn force() noreturn {
+    exit(forced_code);
+}
+
+/// Exit with `code` the same way: terminal back, partial file gone, nothing else.
+pub fn exit(code: u8) noreturn {
     restoreTerm();
     if (temp_len > 0) _ = c.unlink(@ptrCast(&temp_buf));
-    c._exit(forced_code);
+    c._exit(code);
 }
 
 // a partial output removed on a forced exit

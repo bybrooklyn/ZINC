@@ -42,17 +42,20 @@ fn modelDir(io: std.Io, dir: std.Io.Dir, gpa: std.mem.Allocator) !void {
     try dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = t.written() });
 }
 
-fn child(home: [:0]const u8, model: []const u8, port: u16) noreturn {
-    const nul = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
-    if (nul >= 0) _ = c.dup2(nul, 2);
+fn child(home: [:0]const u8, model: []const u8, port: u16, log: [:0]const u8) noreturn {
+    const f = c.open(log, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(c.mode_t, 0o644));
+    if (f >= 0) _ = c.dup2(f, 1);
+    if (f >= 0) _ = c.dup2(f, 2);
     _ = setenv("HOME", home, 1);
     const gpa = std.heap.c_allocator;
     var threaded: std.Io.Threaded = .init(gpa, .{});
     var arena: std.heap.ArenaAllocator = .init(gpa);
     var pbuf: [8]u8 = undefined;
     const args = [_][]const u8{ "--model", model, "--port", std.fmt.bufPrint(&pbuf, "{d}", .{port}) catch c._exit(97), "--gpu", "off", "--experts", "none", "--threads", "1", "--sessions", "1", "--ctx", "65536", "--no-grammar", "--spec", "0" };
-    var sink: std.Io.Writer.Discarding = .init(&.{});
-    const code = serve.run(threaded.io(), gpa, arena.allocator(), &args, &sink.writer, &sink.writer) catch 98;
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.File.Writer = .init(.stdout(), threaded.io(), &buf);
+    const code = serve.run(threaded.io(), gpa, arena.allocator(), &args, &w.interface, &w.interface) catch 98;
+    w.interface.flush() catch {};
     c._exit(code);
 }
 
@@ -69,8 +72,16 @@ test "serve: SIGINT mid-stream ends the stream cleanly and exits 0 quickly" {
     defer gpa.free(home);
     const port = try freePort();
 
+    const log = try std.fmt.allocPrintSentinel(gpa, "{s}/child.log", .{root}, 0);
+    defer gpa.free(log);
+    var passed = false;
     const pid = c.fork();
-    if (pid == 0) child(home, root, port);
+    if (pid == 0) child(home, root, port, log);
+    defer { // what the child said, when something failed
+        const text = tmp.dir.readFileAlloc(io, "child.log", gpa, .limited(1 << 20)) catch "";
+        defer if (text.len > 0) gpa.free(text);
+        if (!passed) std.debug.print("child log:\n{s}\n", .{text});
+    }
     try std.testing.expect(pid > 0);
     errdefer _ = waitExit(pid, 0);
 
@@ -112,10 +123,17 @@ test "serve: SIGINT mid-stream ends the stream cleanly and exits 0 quickly" {
     try std.testing.expectEqual(@as(?u8, 0), waitExit(pid, 4000));
     const ms = @divTrunc(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds, std.time.ns_per_ms);
     try std.testing.expect(ms < 2500);
+    // the graceful path: the notice, and every connection ended before the frees
+    const said = try tmp.dir.readFileAlloc(io, "child.log", gpa, .limited(1 << 20));
+    defer gpa.free(said);
+    try std.testing.expect(std.mem.indexOf(u8, said, "zn: shutting down (Ctrl+C again to force)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "without cleanup") == null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "forced exit") == null);
     // no state file left half-written in the cache
     var d = try tmp.dir.openDir(io, "home", .{ .iterate = true });
     defer d.close(io);
     var walk = try d.walk(gpa);
     defer walk.deinit();
     while (try walk.next(io)) |e| try std.testing.expect(!std.mem.endsWith(u8, e.basename, ".new"));
+    passed = true;
 }

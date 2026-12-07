@@ -2416,6 +2416,28 @@ test "a chat request queued past queue_timeout gets 503/529 with Retry-After" {
         try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "Retry-After: 10\r\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "overloaded") != null);
     }
+    { // Ctrl+C while queued: 503 at once
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer _ = std.c.close(fds[1]);
+        try writeAll(fds[1], "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost" ++ body);
+        const later = try std.Thread.spawn(.{}, struct {
+            fn f() void {
+                std.Io.sleep(std.testing.io, .fromMilliseconds(100), .awake) catch {};
+                shutdown.request();
+            }
+        }.f, .{});
+        defer later.join();
+        defer shutdown.reset();
+        const t0 = nowMs();
+        connection(std.testing.allocator, .{ .io = std.testing.io, .queue_timeout_ms = 60_000 }, fds[0]);
+        try std.testing.expect(nowMs() - t0 < 5_000);
+        var buf: [512]u8 = undefined;
+        const n = std.c.read(fds[1], &buf, buf.len);
+        try std.testing.expect(n > 0);
+        try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 503");
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "shutting down") != null);
+    }
     // a queued client that hangs up is dropped without waiting out the timeout
     var fds: [2]std.c.fd_t = undefined;
     try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
