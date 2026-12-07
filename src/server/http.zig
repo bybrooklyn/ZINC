@@ -2977,6 +2977,7 @@ test {
     _ = @import("zinc_api_test.zig");
     _ = @import("access.zig");
     _ = @import("conv_store.zig");
+    _ = @import("conv_io.zig");
 }
 
 test "Prefilled thinking separates reasoning from answers in both JSON and SSE formats" {
