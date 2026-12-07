@@ -9,4 +9,6 @@ test {
     _ = @import("tools.zig");
     _ = @import("recall.zig");
     _ = @import("record.zig");
+    _ = @import("run.zig");
+    _ = @import("../cli/eval.zig");
 }

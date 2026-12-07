@@ -9,7 +9,7 @@ const Value = std.json.Value;
 pub const Step = struct { tool: []const u8, args: Value, result: []const u8 };
 pub const Item = struct { id: []const u8, tools: []const []const u8, user: []const u8, steps: []const Step, answer: []const []const u8 };
 
-pub const Score = struct { choice: bool, args: bool, answer: bool };
+pub const Score = struct { choice: bool, args: bool, answer: bool, tokens: usize = 0 };
 
 const system = "You are a helpful assistant with tools. Call a tool when it helps; answer directly when it does not. Keep the final answer short.";
 
@@ -99,6 +99,7 @@ pub fn run(a: std.mem.Allocator, c: anytype, schemas: Value, it: Item, think: bo
     var turn: usize = 0;
     while (turn < it.steps.len + 3) : (turn += 1) {
         const r = try c.chat(a, msgs.items, .{ .think = think, .max_tokens = max_tokens, .tools = .{ .array = tools } });
+        s.tokens += r.tokens;
         if (r.calls.len == 0) {
             s.answer = answerOk(a, r.content, it.answer);
             break;

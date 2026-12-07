@@ -1,0 +1,235 @@
+//! `zn eval`: task-level quality (coding, tool calls, long-context recall, math) through
+//! a running `zn serve`'s OpenAI API, or one it starts (--local). See src/eval.
+const std = @import("std");
+const builtin = @import("builtin");
+const config = @import("../config.zig");
+const env = @import("perf_env.zig");
+const running = @import("running.zig");
+const client = @import("../eval/client.zig");
+const data = @import("../eval/data.zig");
+const rec = @import("../eval/record.zig");
+const run_ = @import("../eval/run.zig");
+
+const usage =
+    \\usage: zn eval [--quick | --full] [--long] [--port 8080] [--key KEY]
+    \\         [--local MODEL_DIR [--serve "ARGS"]] [--only coding,tools,recall,math]
+    \\         [--coding N] [--tools N] [--math N] [--recall 8192,32768] [--math-tokens N]
+    \\         [--no-think] [--seed N] [--data DIR] [--history FILE] [--json FILE]
+    \\         [--compare] [--no-save] [--dry]
+    \\  Greedy, scored: coding (Python in bwrap, hidden tests), tool calls (stubbed tools),
+    \\  recall (generated haystacks), math (thinking on, exact answers). --quick: a subset
+    \\  (~5-10 min on the real model); default full; --long adds a 128K haystack.
+    \\  --local starts `zn serve --model DIR ARGS` on a free port and stops it after.
+    \\  --dry: tiny counts and caps for the tiny model; history ~/.zinc/evals/dry.jsonl.
+    \\  Appends to ~/.zinc/evals/history.jsonl; --compare: paired test against the last
+    \\  run with the same key. Exit: 0 ok, 2 invalid, 3 regression, 4 no server.
+    \\
+;
+
+const Mode = enum { quick, full, long, dry };
+
+const Opts = struct {
+    mode: Mode = .full,
+    port: u16 = 8080,
+    key: ?[]const u8 = null,
+    local: ?[]const u8 = null,
+    serve: []const u8 = "",
+    seed: u64 = 1,
+    history: ?[]const u8 = null,
+    json: ?[]const u8 = null,
+    compare: bool = false,
+    save: bool = true,
+    run: run_.Opts = .{},
+};
+
+fn sizes(a: std.mem.Allocator, s: []const u8) ?[]const usize {
+    var l: std.ArrayList(usize) = .empty;
+    var it = std.mem.tokenizeScalar(u8, s, ',');
+    while (it.next()) |x| l.append(a, std.fmt.parseInt(usize, x, 10) catch return null) catch return null;
+    return l.items;
+}
+
+fn parse(a: std.mem.Allocator, args: []const []const u8) ?Opts {
+    var o: Opts = .{};
+    for (args) |x| {
+        if (std.mem.eql(u8, x, "--quick")) o.mode = .quick else if (std.mem.eql(u8, x, "--long")) o.mode = .long else if (std.mem.eql(u8, x, "--dry")) o.mode = .dry;
+    }
+    o.run = switch (o.mode) {
+        .quick => .{ .coding = 16, .tools = 10, .math = 12, .recall = &.{8192}, .singles = 4, .hops = 2, .math_tokens = 4096 },
+        .full => .{},
+        .long => .{ .recall = &.{ 8192, 32768, 131072 } },
+        .dry => .{ .coding = 3, .tools = 3, .math = 3, .recall = &.{1024}, .singles = 2, .hops = 1, .code_tokens = 48, .tool_tokens = 24, .math_tokens = 48 },
+    };
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const x = args[i];
+        if (std.mem.eql(u8, x, "--quick") or std.mem.eql(u8, x, "--full") or std.mem.eql(u8, x, "--long") or std.mem.eql(u8, x, "--dry")) continue;
+        if (std.mem.eql(u8, x, "--compare")) o.compare = true else if (std.mem.eql(u8, x, "--no-save")) o.save = false else if (std.mem.eql(u8, x, "--no-think")) o.run.think_math = false else {
+            if (i + 1 >= args.len) return null;
+            i += 1;
+            const v = args[i];
+            const n = std.fmt.parseInt(usize, v, 10) catch std.math.maxInt(usize);
+            if (std.mem.eql(u8, x, "--key")) o.key = v else if (std.mem.eql(u8, x, "--local")) o.local = v else if (std.mem.eql(u8, x, "--serve")) o.serve = v else if (std.mem.eql(u8, x, "--data")) o.run.data = v else if (std.mem.eql(u8, x, "--history")) o.history = v else if (std.mem.eql(u8, x, "--json")) o.json = v else if (std.mem.eql(u8, x, "--only")) o.run.only = v else if (std.mem.eql(u8, x, "--recall")) {
+                o.run.recall = sizes(a, v) orelse return null;
+            } else if (n == std.math.maxInt(usize)) {
+                return null;
+            } else if (std.mem.eql(u8, x, "--port")) o.port = std.math.cast(u16, n) orelse return null else if (std.mem.eql(u8, x, "--seed")) o.seed = n else if (std.mem.eql(u8, x, "--coding")) o.run.coding = n else if (std.mem.eql(u8, x, "--tools")) o.run.tools = n else if (std.mem.eql(u8, x, "--math")) o.run.math = n else if (std.mem.eql(u8, x, "--math-tokens")) o.run.math_tokens = n else return null;
+        }
+    }
+    return o;
+}
+
+pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const o = parse(a, args) orelse {
+        try out.writeAll(usage);
+        try out.flush();
+        return 1;
+    };
+    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}/evals", .{ home, config.dataDirName(io, home) });
+    const hpath = o.history orelse try std.fmt.allocPrint(a, "{s}/{s}.jsonl", .{ dir, if (o.mode == .dry) "dry" else "history" });
+    var ro = o.run;
+    ro.data = findData(io, a, ro.data);
+
+    var srv: ?Local = null;
+    defer if (srv) |*s| s.stop(io);
+    var port = o.port;
+    if (o.local) |m| {
+        srv = Local.start(io, a, m, o.serve, dir, out) catch |e| {
+            try out.print("zn eval: could not start zn serve: {s} (log: {s}/serve.log)\n", .{ @errorName(e), dir });
+            try out.flush();
+            return 4;
+        };
+        port = srv.?.port;
+    }
+    var c: client.Client = .{ .port = port, .key = o.key, .seed = o.seed };
+    const props = c.get(a, "/props") catch {
+        try out.print("zn eval: no server answering on port {d} (start `zn serve`, or pass --local MODEL_DIR)\n", .{port});
+        try out.flush();
+        return 4;
+    };
+
+    var r: rec.Record = .{ .suite = @tagName(o.mode), .harness = @import("build_info").commit };
+    r.time = std.Io.Timestamp.now(io, .real).toSeconds();
+    r.build = try std.fmt.allocPrint(a, "{s} {s}", .{ @tagName(builtin.mode), builtin.cpu.model.name });
+    r.host = env.line(a, io, "/proc/sys/kernel/hostname");
+    r.cpu = env.cpuName(a, io);
+    r.env = env.zincEnv(a);
+    r.commit = str(client.field(props, "commit"));
+    r.model = str(client.field(props, "model_path"));
+    if (client.field(props, "grammar")) |g| r.grammar = g != .bool or g.bool;
+    if (client.field(props, "default_generation_settings")) |d| if (client.field(d, "n_ctx")) |n| if (n == .integer) {
+        r.n_ctx = @intCast(n.integer);
+    };
+    try out.print("zn eval ({s}): server {s} on port {d}, model {s}, n_ctx {d}, data {s}\n", .{ r.suite, r.commit, port, r.model, r.n_ctx, ro.data });
+    try out.flush();
+
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    var x: run_.Ctx = .{ .io = io, .a = a, .c = &c, .o = ro, .out = out, .n_ctx = r.n_ctx };
+    r.cats = run_.every(&x) catch |e| {
+        try out.print("zn eval: {s} (data in '{s}'?)\n", .{ @errorName(e), ro.data });
+        try out.flush();
+        return 4;
+    };
+    r.secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
+    r.data = try std.fmt.allocPrint(a, "{x:0>16}", .{data.hash.final()});
+    r.config = try std.fmt.allocPrint(a, "c{d} t{d} m{d}/{d} think{d} r{any} q{d}+{d} seed{d} only[{s}]", .{ ro.coding, ro.tools, ro.math, ro.math_tokens, @intFromBool(ro.think_math), ro.recall, ro.singles, ro.hops, o.seed, ro.only });
+    r.key = try std.fmt.allocPrint(a, "{s}|{s}|{s}|g{d}|{s}|{s}", .{ r.suite, r.host, std.fs.path.basename(r.model), @intFromBool(r.grammar), r.config, r.data });
+    var why: std.ArrayList([]const u8) = .empty;
+    for (r.cats) |k| {
+        if (k.errors > 0) try why.append(a, try std.fmt.allocPrint(a, "{s}: {d} items failed to run", .{ k.name, k.errors }));
+        if (std.mem.eql(u8, k.name, "coding") and k.skipped.len > 0) try why.append(a, try std.fmt.allocPrint(a, "coding: {s}", .{k.skipped}));
+    }
+    r.invalid = why.items;
+    r.valid = why.items.len == 0;
+
+    try rec.summary(r, out);
+    const prev = try rec.load(io, a, hpath, r.key);
+    if (o.save) try rec.append(io, a, hpath, r);
+    if (o.json) |p| try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = try rec.line(a, r) });
+    var regressed = false;
+    if (o.compare) regressed = try rec.compare(a, r, prev, out);
+    if (o.save) try out.print("saved to {s}\n", .{hpath});
+    try out.flush();
+    return if (!r.valid) 2 else if (regressed) 3 else 0;
+}
+
+fn str(v: ?std.json.Value) []const u8 {
+    const x = v orelse return "";
+    return if (x == .string) x.string else "";
+}
+
+/// DIR as given if it exists, else evals/ next to the binary's repo (zig-out/bin/zn).
+fn findData(io: std.Io, a: std.mem.Allocator, d: []const u8) []const u8 {
+    std.Io.Dir.cwd().access(io, d, .{}) catch {
+        const exe = std.process.executablePathAlloc(io, a) catch return d;
+        const p = std.fs.path.join(a, &.{ std.fs.path.dirname(exe) orelse ".", "..", "..", "evals" }) catch return d;
+        std.Io.Dir.cwd().access(io, p, .{}) catch return d;
+        return p;
+    };
+    return d;
+}
+
+/// `zn serve` started for the run: a free port, its log in DIR/serve.log.
+const Local = struct {
+    child: std.process.Child,
+    port: u16,
+
+    fn start(io: std.Io, a: std.mem.Allocator, model: []const u8, extra: []const u8, dir: []const u8, out: *std.Io.Writer) !Local {
+        const port = try freePort();
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(a, &.{ try std.process.executablePathAlloc(io, a), "serve", "--model", model, "--port", try std.fmt.allocPrint(a, "{d}", .{port}) });
+        var it = std.mem.tokenizeScalar(u8, extra, ' ');
+        while (it.next()) |x| try argv.append(a, x);
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+        const log = try std.Io.Dir.cwd().createFile(io, try std.fmt.allocPrint(a, "{s}/serve.log", .{dir}), .{});
+        defer log.close(io);
+        try out.print("zn eval: starting zn serve on port {d} (log {s}/serve.log)\n", .{ port, dir });
+        try out.flush();
+        var s: Local = .{ .child = try std.process.spawn(io, .{ .argv = argv.items, .stdin = .ignore, .stdout = .{ .file = log }, .stderr = .{ .file = log } }), .port = port };
+        // the real model takes minutes to load
+        var i: usize = 0;
+        while (running.probe(a, port) == null) : (i += 1) {
+            if (i > 30 * 60 * 5) {
+                s.stop(io);
+                return error.ServerDidNotStart;
+            }
+            if (std.c.kill(s.child.id.?, @fromBackingInt(@intCast(0))) != 0) return error.ServerExited;
+            try std.Io.sleep(io, .fromMilliseconds(200), .awake);
+        }
+        return s;
+    }
+
+    fn stop(s: *Local, io: std.Io) void {
+        _ = std.c.kill(s.child.id.?, .TERM);
+        _ = s.child.wait(io) catch {};
+    }
+};
+
+fn freePort() !u16 {
+    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    defer _ = std.c.close(fd);
+    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    if (std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.BindFailed;
+    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
+    _ = std.c.getsockname(fd, @ptrCast(&addr), &len);
+    return std.mem.bigToNative(u16, addr.port);
+}
+
+test "eval: options" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const q = parse(a, &.{ "--quick", "--port", "9000", "--math", "5", "--recall", "4096,8192" }).?;
+    try std.testing.expectEqual(Mode.quick, q.mode);
+    try std.testing.expectEqual(@as(usize, 16), q.run.coding);
+    try std.testing.expectEqual(@as(usize, 5), q.run.math);
+    try std.testing.expectEqual(@as(u16, 9000), q.port);
+    try std.testing.expectEqualSlices(usize, &.{ 4096, 8192 }, q.run.recall);
+    try std.testing.expectEqual(@as(usize, 3), parse(a, &.{"--long"}).?.run.recall.len);
+    try std.testing.expect(parse(a, &.{ "--port", "x" }) == null);
+    try std.testing.expect(parse(a, &.{"--bogus"}) == null);
+}
