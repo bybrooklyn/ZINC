@@ -920,3 +920,88 @@ test "a graph segment cut short by an error leaves the next step working" {
     try testing.expectEqual(@as(u64, 1), gpu.replays);
     try testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, &got);
 }
+
+/// Just what Dev.gdnCore needs, at the real model's shape: 16 key heads and 32 value heads
+/// of 128, conv kernel 4; random projections, state and history.
+const GdnRig = struct {
+    d: model_zig.devstep.Dev,
+    gd: model_zig.devstep.GdnDev,
+    host: [8][]f32, // s, hist, conv, a_exp, dt_bias, norm, raw for two tokens
+    const c = .{ .num_k_heads = 16, .k_head_dim = 128, .num_v_heads = 32, .v_head_dim = 128, .conv_kernel = 4, .rms_norm_eps = 1e-6, .gate_act = .silu };
+    const nv = 32;
+    const vd = nv * 128;
+    const cd = 2 * 16 * 128 + vd;
+
+    fn init(gpu: *Gpu, a: std.mem.Allocator, r: std.Random) !GdnRig {
+        const devstep = model_zig.devstep;
+        var g: GdnRig = undefined;
+        g.host = .{
+            try gdnFill(a, r, nv * 128 * 128, 0.05), try gdnFill(a, r, 3 * cd, 1),           try gdnFill(a, r, cd * 4, 0.5),
+            try gdnFill(a, r, nv, 0.5),              try gdnFill(a, r, nv, 0.5),             try gdnFill(a, r, 128, 1),
+            try gdnFill(a, r, cd + vd + 2 * nv, 1),  try gdnFill(a, r, cd + vd + 2 * nv, 1),
+        };
+        for (g.host[3]) |*x| x.* = @abs(x.*);
+        var p: [7]hal.DevPtr = undefined;
+        for (&p, g.host[0..7]) |*x, v| x.* = try gpu.allocF32(v.len);
+        g.gd = .{ .s = p[0], .hist = p[1], .conv = p[2], .a_exp = p[3], .dt_bias = p[4], .norm = p[5] };
+        for (p[2..6], g.host[2..6]) |x, v| try gpu.put(x, v);
+        g.d = undefined;
+        g.d.gpu = gpu;
+        g.d.k = try devstep.Dev.kernels(gpu);
+        g.d.cnt = try gpu.allocF32(64);
+        try gpu.put(g.d.cnt, &@as([64]f32, @splat(0)));
+        g.d.raw = p[6];
+        g.d.z = devstep.Dev.off(p[6], cd);
+        g.d.ga = devstep.Dev.off(p[6], cd + vd);
+        g.d.gb = devstep.Dev.off(g.d.ga, nv);
+        g.d.qkv = try gpu.allocF32(cd);
+        g.d.o = try gpu.allocF32(vd);
+        return g;
+    }
+
+    /// Fresh state and history, then `toks` tokens (the two raw inputs in turn); launches made.
+    fn run(g: *GdnRig, toks: usize) !u64 {
+        const gpu = g.d.gpu;
+        try gpu.put(g.gd.s, g.host[0]);
+        try gpu.put(g.gd.hist, g.host[1]);
+        const l0 = gpu.launches;
+        for (0..toks) |t| {
+            try gpu.put(g.d.raw, g.host[6 + t % 2]);
+            try g.d.gdnCore(c, g.gd);
+        }
+        return gpu.launches - l0;
+    }
+};
+
+/// b's floats within 1e-5 of a's, relative (absolute below 1).
+fn expectClose(a: []const f32, b: []const f32) !void {
+    for (a, b) |x, y| try testing.expectApproxEqAbs(x, y, 1e-5 * @max(1, @abs(x)));
+}
+
+test "decode GDN with conv, head and int8 copy in one launch matches the separate launches" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xc0f5);
+    var g = try GdnRig.init(gpu, a, prng.random());
+    const devstep = model_zig.devstep;
+    defer devstep.no_fuse = false;
+    var out: [2][5][]f32 = undefined; // o, s, hist, xq (as bytes), xs
+    for (0..2) |w| {
+        devstep.no_fuse = w == 0;
+        // three tokens: the key heads' history must shift every time (counters reset)
+        try testing.expectEqual(@as(u64, if (w == 0) 9 else 3), try g.run(3));
+        const sl = gpu.xslot(g.d.o, GdnRig.vd).?;
+        for (&out[w], [_]usize{ GdnRig.vd, g.host[0].len, g.host[1].len, GdnRig.vd / 4, GdnRig.vd / 64 }, [_]hal.DevPtr{ g.d.o, g.gd.s, g.gd.hist, sl.xq, sl.xs }) |*o, n, p| {
+            o.* = try a.alloc(f32, n);
+            try gpu.get(o.*, p);
+        }
+    }
+    for (0..5) |i| if (i != 3) try expectClose(out[0][i], out[1][i]);
+    const q0: []const i8 = @ptrCast(out[0][3]);
+    const q1: []const i8 = @ptrCast(out[1][3]);
+    for (q0, q1) |x, y| try testing.expect(@abs(@as(i32, x) - y) <= 1);
+}

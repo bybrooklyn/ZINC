@@ -20,12 +20,15 @@ var old_head = false;
 var serial_shared = false;
 /// Q4Z_GDN_SEQ=1: prefill GDN token by token (k_gdn_head_n128), not chunkwise (A/B).
 pub var gdn_seq = false;
+/// Q4Z_NO_FUSE=1: decode's conv, head and int8 copy, and each streams update and the next
+/// norm, as separate launches (A/B).
+pub var no_fuse = false;
 const attn = @import("attn.zig");
 const ple = @import("ple.zig");
 
 const Ptr = hal.DevPtr;
 
-const GdnDev = struct { s: Ptr, hist: Ptr, conv: Ptr, a_exp: Ptr, dt_bias: Ptr, norm: Ptr };
+pub const GdnDev = struct { s: Ptr, hist: Ptr, conv: Ptr, a_exp: Ptr, dt_bias: Ptr, norm: Ptr };
 
 pub const Dev = struct {
     gpa: std.mem.Allocator,
@@ -59,7 +62,8 @@ pub const Dev = struct {
     host_xl: []f32,
     host_y: []f32,
     pinned: [2]hal.HostRing = .{ .{}, .{} }, // page-locked memory behind host_xl, host_y
-    k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, inject_raw: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, head1n: hal.Func, rms_q: hal.Func, rank_q: hal.Func, mix_q: hal.Func, silu_q: hal.Func, silu_mul: hal.Func, add_sig: hal.Func, moe_out: hal.Func },
+    k: Kernels,
+    cnt: Ptr, // per key head: blocks of k_gdn_conv_head1n done reading (zero between launches)
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
@@ -174,28 +178,28 @@ pub const Dev = struct {
         gpu.graphs_on = hal.Backend.graphsAvailable() and std.c.getenv("Q4Z_NO_GRAPHS") == null;
         // int8 activations into the int8 matvecs (Q4Z_GPU_ACT8=0: float activations)
         gpu.act8 = if (std.c.getenv("Q4Z_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        no_fuse = std.c.getenv("Q4Z_NO_FUSE") != null;
         d.xc = try makeCache(gpa, gpu, model);
-        d.k = .{
-            .rms = try gpu.func("k_group_rms"),
-            .rank = try gpu.func("k_rank_act"),
-            .mix = try gpu.func("k_mix"),
-            .inj_act = try gpu.func("k_inject_act"),
-            .inject_raw = try gpu.func("k_inject_raw"),
-            .inject = try gpu.func("k_inject"),
-            .conv = try gpu.func("k_gdn_conv"),
-            .l2 = try gpu.func("k_l2norm"),
-            .head = try gpu.func("k_gdn_head"),
-            .head1 = try gpu.func("k_gdn_head1"),
-            .head1n = try gpu.func("k_gdn_head1n"),
-            .rms_q = try gpu.func("k_group_rms_q"),
-            .moe_out = try gpu.func("k_moe_out"),
-            .rank_q = try gpu.func("k_rank_act_q"),
-            .mix_q = try gpu.func("k_mix_q"),
-            .silu_q = try gpu.func("k_silu_mul_q"),
-            .silu_mul = try gpu.func("k_silu_mul"),
-            .add_sig = try gpu.func("k_add_scaled_sig"),
-        };
+        d.k = try kernels(gpu);
+        if (c.num_k_heads > 64) return error.TooManyKeyHeads;
+        d.cnt = try A.up(d, &@as([64]f32, @splat(0))); // zero bits: zero counts
         return d;
+    }
+
+    pub const Kernels = struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, inject_raw: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, head1n: hal.Func, conv_head: hal.Func, rms_q: hal.Func, rank_q: hal.Func, mix_q: hal.Func, silu_q: hal.Func, silu_mul: hal.Func, add_sig: hal.Func, moe_out: hal.Func };
+
+    pub fn kernels(gpu: *Gpu) !Kernels {
+        var k: Kernels = undefined;
+        inline for (.{
+            .{ "rms", "k_group_rms" },          .{ "rank", "k_rank_act" },         .{ "mix", "k_mix" },
+            .{ "inj_act", "k_inject_act" },     .{ "inject_raw", "k_inject_raw" }, .{ "inject", "k_inject" },
+            .{ "conv", "k_gdn_conv" },          .{ "l2", "k_l2norm" },             .{ "head", "k_gdn_head" },
+            .{ "head1", "k_gdn_head1" },        .{ "head1n", "k_gdn_head1n" },     .{ "conv_head", "k_gdn_conv_head1n" },
+            .{ "rms_q", "k_group_rms_q" },      .{ "moe_out", "k_moe_out" },       .{ "rank_q", "k_rank_act_q" },
+            .{ "mix_q", "k_mix_q" },            .{ "silu_q", "k_silu_mul_q" },     .{ "silu_mul", "k_silu_mul" },
+            .{ "add_sig", "k_add_scaled_sig" },
+        }) |e| @field(k, e[0]) = try gpu.func(e[1]);
+        return k;
     }
 
     pub fn deinit(d: *Dev) void {
@@ -461,6 +465,14 @@ pub const Dev = struct {
     }
 
     fn gdnLayer(d: *Dev, c: anytype, g: anytype, gd: GdnDev) !void {
+        try d.gpu.mvDevMany(&.{ g.qkv, g.z, g.a, g.b }, d.xl, d.raw);
+        try d.gdnCore(c, gd);
+        try d.gpu.mvDev(g.out, d.o, d.y);
+    }
+
+    /// The GDN layer between its projections (d.raw: qkv | z | a | b) and the out projection:
+    /// conv, head and d.o's int8 copy, one launch for dk = dv = 128.
+    pub fn gdnCore(d: *Dev, c: anytype, gd: GdnDev) !void {
         const nk = c.num_k_heads;
         const dk = c.k_head_dim;
         const nv = c.num_v_heads;
@@ -468,8 +480,22 @@ pub const Dev = struct {
         const key_dim = nk * dk;
         const vd = nv * dv;
         const cd = 2 * key_dim + vd;
-        try d.gpu.mvDevMany(&.{ g.qkv, g.z, g.a, g.b }, d.xl, d.raw);
         var raw = d.raw;
+        if (dk == 128 and dv == 128 and !old_head and !no_fuse) {
+            const sl = try d.gpu.slotFor(d.o, vd);
+            var p = [_]Ptr{ gd.s, d.raw, gd.conv, gd.hist, d.cnt, gd.a_exp, gd.dt_bias, gd.norm, d.o, if (sl) |x| x.xq else 0, if (sl) |x| x.xs else 0 };
+            var u = [_]u32{ @intCast(cd), @intCast(key_dim), @intCast(c.conv_kernel), @intCast(nv / nk) };
+            var eps: f32 = c.rms_norm_eps;
+            var gsl: u32 = if (c.gate_act == .silu) 1 else 0;
+            var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+            var pc: [18]?*anyopaque = undefined;
+            for (&p, 0..) |*x, i| pc[i] = x;
+            for (&u, 11..) |*x, i| pc[i] = x;
+            pc[15] = &eps;
+            pc[16] = &gsl;
+            pc[17] = &qs;
+            return d.gpu.launch(d.k.conv_head, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &pc);
+        }
         var conv = gd.conv;
         var hist = gd.hist;
         var qkv = d.qkv;
@@ -510,7 +536,6 @@ pub const Dev = struct {
             try d.gpu.launch(d.k.head1n, .{ @intCast(nv), 1, 1 }, .{ 512, 1, 1 }, 0, &phn);
         } else try d.gpu.launch(d.k.head, .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
         try d.gpu.quantX(d.o, vd);
-        try d.gpu.mvDev(g.out, d.o, d.y);
     }
 
     /// One decode step; same result as Model.stepWithOutput.

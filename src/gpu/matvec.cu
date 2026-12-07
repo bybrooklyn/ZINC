@@ -1064,6 +1064,108 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_head1n(float *S_all, con
     }
 }
 
+// One channel of k_gdn_conv: its output (same order), then its history shift.
+__device__ __forceinline__ float convAt(const float *raw, const float *conv, const float *hist, unsigned cd, unsigned K, unsigned ch) {
+    float acc = conv[ch * K + K - 1] * raw[ch];
+    for (unsigned k = 0; k + 1 < K; k++) acc += conv[ch * K + k] * hist[k * cd + ch];
+    return siluf(acc);
+}
+__device__ __forceinline__ void convShift(const float *raw, float *hist, unsigned cd, unsigned K, unsigned ch) {
+    for (unsigned k = 0; k + 2 < K; k++) hist[k * cd + ch] = hist[(k + 1) * cd + ch];
+    if (K > 1) hist[(K - 2) * cd + ch] = raw[ch];
+}
+
+// k_gdn_conv, k_gdn_head1n and k_quant_x of the output in one launch (one token, dk = dv =
+// 128, a block per v head). z, a, b follow the cd conv inputs in raw. Each of a key head's
+// rep blocks convolves its q/k channels; the last to have read their history (cnt[kh], reset
+// after) shifts it, so no block reads history another has moved. xq null: no int8 copy.
+extern "C" __global__ void __launch_bounds__(512) k_gdn_conv_head1n(float *S_all, const float *raw, const float *conv, float *hist,
+                                                                   unsigned *cnt, const float *a_exp, const float *dt_bias,
+                                                                   const float *normw, float *o_all, signed char *xq, float *xs,
+                                                                   unsigned cd, unsigned key_dim, unsigned K, unsigned rep,
+                                                                   float eps, unsigned gate_silu, float qscale) {
+    __shared__ float sq[128], sk[128], sv[128], red[4][128], nrm[4], nq[4], nk[4], mx[4];
+    __shared__ unsigned last;
+    unsigned t = threadIdx.x, lane = t & 31, w = t >> 5, cg = w & 3, rg = w >> 2;
+    unsigned h = blockIdx.x, j = cg * 32 + lane, kh = h / rep, nv = gridDim.x;
+    const float *z = raw + cd, *a = z + nv * 128, *b = a + nv;
+    unsigned cq = kh * 128 + t, ck = key_dim + cq, cv = 2 * key_dim + h * 128 + t;
+    if (t < 128) {
+        float qv = convAt(raw, conv, hist, cd, K, cq), kv = convAt(raw, conv, hist, cd, K, ck);
+        sv[t] = convAt(raw, conv, hist, cd, K, cv);
+        convShift(raw, hist, cd, K, cv); // the v channels are this block's alone
+        float a2 = warpSum(qv * qv), b2 = warpSum(kv * kv);
+        if (lane == 0) {
+            nq[w] = a2;
+            nk[w] = b2;
+        }
+        sq[t] = qv;
+        sk[t] = kv;
+    }
+    __syncthreads();
+    if (t == 0) {
+        __threadfence();
+        last = atomicAdd(cnt + kh, 1u) == rep - 1;
+    }
+    if (t < 128) {
+        sq[t] *= qscale * rsqrtf(nq[0] + nq[1] + nq[2] + nq[3] + 1e-6f);
+        sk[t] *= rsqrtf(nk[0] + nk[1] + nk[2] + nk[3] + 1e-6f);
+    }
+    __syncthreads();
+    if (last && t < 128) {
+        convShift(raw, hist, cd, K, cq);
+        convShift(raw, hist, cd, K, ck);
+        if (t == 0) cnt[kh] = 0;
+    }
+    float ax = a[h] + dt_bias[h];
+    float sp = ax > 20.f ? ax : log1pf(__expf(ax));
+    float decay = __expf(-a_exp[h] * sp), beta = sigm(b[h]);
+    float *S = S_all + (size_t)h * 128 * 128 + (size_t)rg * 32 * 128 + j;
+    float c[32], p = 0.f;
+#pragma unroll
+    for (int r = 0; r < 32; r++) {
+        c[r] = S[r * 128] * decay;
+        p += c[r] * sk[rg * 32 + r];
+    }
+    red[rg][j] = p;
+    __syncthreads();
+    float delta = (sv[j] - (red[0][j] + red[1][j] + red[2][j] + red[3][j])) * beta;
+    __syncthreads();
+    float o = 0.f;
+#pragma unroll
+    for (int r = 0; r < 32; r++) {
+        c[r] += sk[rg * 32 + r] * delta;
+        S[r * 128] = c[r];
+        o += c[r] * sq[rg * 32 + r];
+    }
+    red[rg][j] = o;
+    __syncthreads();
+    if (rg == 0) {
+        o = red[0][j] + red[1][j] + red[2][j] + red[3][j];
+        float s = warpSum(o * o);
+        if (lane == 0) nrm[cg] = s;
+    }
+    __syncthreads();
+    float y = 0.f;
+    if (rg == 0) {
+        float inv = rsqrtf((nrm[0] + nrm[1] + nrm[2] + nrm[3]) / 128.f + eps);
+        float zz = z[h * 128 + j];
+        float gate = gate_silu ? siluf(zz) : sigm(zz);
+        y = normw[j] * (o * inv) * gate;
+        o_all[h * 128 + j] = y;
+        float m = fabsf(y);
+        for (int s = 16; s > 0; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+        if (lane == 0) mx[cg] = m;
+    }
+    if (xq == nullptr) return;
+    __syncthreads();
+    if (rg == 0) { // warps 0, 1 hold the first 64 outputs, warps 2, 3 the second
+        float m = fmaxf(mx[cg & 2], mx[cg | 1]), iv = m > 0.f ? 127.f / m : 0.f;
+        xq[h * 128 + j] = (signed char)__float2int_rn(y * iv);
+        if ((j & 63) == 0) xs[h * 2 + j / 64] = m / 127.f;
+    }
+}
+
 // ---- prefill GEMM: Y[t][r] = W[r] . X[t], int8 weights and int8 activations (scale per 64) ----
 // A block takes 64 rows x 32 tokens. Per 64-column group it stages the weight tile and the
 // activation tile in shared memory (rows padded to 80 bytes: no bank conflicts on 16-byte
