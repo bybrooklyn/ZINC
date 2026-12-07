@@ -229,7 +229,7 @@ pub fn build(b: *std.Build) void {
     const filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this") orelse &.{};
     const tests = b.addTest(.{ .root_module = lib, .filters = filters });
     const test_step = b.step("test", "Run unit, property, and oracle tests");
-    test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&ptxEnv(b, b.addRunArtifact(tests)).step);
     test_step.dependOn(uipack_tests);
     // the CLI against a spawned `zn serve` of the tiny model (needs the binary's path)
     const exe_path = b.addOptions();
@@ -241,7 +241,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{ .{ .name = "zinc", .module = lib }, .{ .name = "zn_exe", .module = exe_path.createModule() } },
     }) });
-    test_step.dependOn(&b.addRunArtifact(e2e).step);
+    test_step.dependOn(&ptxEnv(b, b.addRunArtifact(e2e)).step);
 
     // The PTX is committed so building needs no CUDA toolkit; this regenerates it.
     const nvcc = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_75", "-O3" });
@@ -262,6 +262,12 @@ pub fn build(b: *std.Build) void {
     const check = b.step("check", "Compile the tests and the binary without running anything");
     check.dependOn(&tests.step);
     check.dependOn(&exe.step);
+}
+
+/// ZINC_PTX reaches the tests and is part of their cache key (ZINC_PTX=61 reruns them).
+fn ptxEnv(b: *std.Build, r: *std.Build.Step.Run) *std.Build.Step.Run {
+    if (b.graph.environ_map.get("ZINC_PTX")) |v| r.setEnvironmentVariable("ZINC_PTX", v);
+    return r;
 }
 
 const UiMode = enum { auto, on, off };
