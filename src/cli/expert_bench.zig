@@ -192,3 +192,7 @@ fn route(rnd: std.Random, order: []u32, start: *[E + 1]u32) void {
 fn pick(rnd: std.Random, sel: *[K]u32) void {
     decode.pick(rnd, E, sel);
 }
+
+test {
+    _ = decode;
+}

@@ -3,8 +3,6 @@
 //! same bytes in the same tasks with no compute: the memory ceiling for the kernels.
 const std = @import("std");
 const bpx = @import("../engine/bpx.zig");
-const bp3 = @import("../quant/bp3.zig");
-const q4 = @import("../quant/q4.zig");
 const Pool = @import("../engine/pool.zig").Pool;
 const Gpu = @import("../engine/gpu.zig").Gpu;
 
@@ -42,7 +40,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, ls: [L]bpx.Layer
             if (li == 10) t0 = Gpu.now();
             pick(rnd, ls[0].gu.len, &sel);
             const l = ls[rnd.uintLessThan(usize, L)];
-            if (c.read) read(pool, l, &sel, c.parts) else bpx.experts(pool, l, &sel, aq, sum, sc, I, H, c.parts, gu, y);
+            if (c.read) _ = read(pool, l, &sel, c.parts) else bpx.experts(pool, l, &sel, aq, sum, sc, I, H, c.parts, gu, y);
         }
         us[ci][r] = @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / steps;
     };
@@ -55,8 +53,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, ls: [L]bpx.Layer
     try out.flush();
 }
 
-/// The tasks of bpx.experts (one dispatch), each only summing its bytes.
-fn read(pool: *Pool, l: bpx.Layer, sel: []const u32, parts: usize) void {
+/// The tasks of bpx.experts (one dispatch), each only summing its bytes (in the layer's own
+/// formats); their wrapping sum.
+fn read(pool: *Pool, l: bpx.Layer, sel: []const u32, parts: usize) u64 {
     const Job = struct {
         l: bpx.Layer,
         sel: []const u32,
@@ -68,25 +67,24 @@ fn read(pool: *Pool, l: bpx.Layer, sel: []const u32, parts: usize) void {
             while (i + 64 <= n) : (i += 64) acc +%= @as(*align(1) const @Vector(8, u64), @ptrCast(p + i)).*;
             _ = j.sink.fetchAdd(@reduce(.Add, acc), .monotonic);
         }
+        fn part(j: *@This(), ms: []const bpx.XMat, i: usize) void {
+            const m = ms[j.sel[i / j.parts]];
+            const v = m.tiles(i % j.parts * m.n_row_tiles / j.parts, (i % j.parts + 1) * m.n_row_tiles / j.parts);
+            j.sumBytes(v.data, v.n_row_tiles * v.n_groups * v.kind.tileBytes());
+            j.sumBytes(@ptrCast(v.scales), v.n_row_tiles * v.n_groups * 16);
+        }
         fn gateUp(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
-            const m = &j.l.gu[j.sel[i / j.parts]].asBp3();
-            const t0 = i % j.parts * m.n_row_tiles / j.parts;
-            const v = bpx.bp3Tiles(m, t0, (i % j.parts + 1) * m.n_row_tiles / j.parts);
-            j.sumBytes(v.planes, v.n_row_tiles * v.n_groups * bp3.tile_bytes);
-            j.sumBytes(@ptrCast(v.scales_f16), v.n_row_tiles * v.n_groups * 16);
+            j.part(j.l.gu, i);
         }
         fn down(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
-            const m = &j.l.dn[j.sel[i / j.parts]].asQ4();
-            const t0 = i % j.parts * m.n_row_tiles / j.parts;
-            const v = bpx.q4Tiles(m, t0, (i % j.parts + 1) * m.n_row_tiles / j.parts);
-            j.sumBytes(v.nibbles, v.n_row_tiles * v.n_groups * q4.tile_bytes);
-            j.sumBytes(@ptrCast(v.scales_f16), v.n_row_tiles * v.n_groups * 16);
+            j.part(j.l.dn, i);
         }
     };
     var job: Job = .{ .l = l, .sel = sel, .parts = parts };
     pool.runThen(sel.len * parts, parts, &job, Job.gateUp, Job.down);
+    return job.sink.load(.monotonic);
 }
 
 /// sel.len distinct experts of e.
@@ -98,5 +96,32 @@ pub fn pick(rnd: std.Random, e: usize, sel: []u32) void {
             sel[n] = v;
             n += 1;
         }
+    }
+}
+
+test "read sums each layer's own formats: a BP2 gate_up and a Q8 down, not past their ends" {
+    const gpa = std.testing.allocator;
+    const H = 256;
+    const I = 128;
+    const gb = 2 * I / 8 * (H / 128) * bpx.Kind.bp2.tileBytes();
+    const db = H / 8 * (I / 128) * bpx.Kind.q8.tileBytes();
+    const ns = 2 * I * (H / 128); // scales a matrix (at most)
+    const data = try gpa.alignedAlloc(u8, .@"64", 2 * (gb + db));
+    defer gpa.free(data);
+    @memset(data, 0xff); // what lies past each matrix
+    @memset(data[0..gb], 1);
+    @memset(data[2 * gb ..][0..db], 2);
+    const scales = try gpa.alignedAlloc(u16, .@"64", 4 * ns);
+    defer gpa.free(scales);
+    @memset(scales, 0xffff);
+    @memset(scales[0..ns], 0);
+    @memset(scales[2 * ns ..][0..ns], 0);
+    var gu = [_]bpx.XMat{.init(.bp2, 2 * I, H, data.ptr, scales.ptr)};
+    var dn = [_]bpx.XMat{.init(.q8, H, I, data[2 * gb ..].ptr, scales[2 * ns ..].ptr)};
+    const pool = try Pool.create(gpa, std.testing.io, 2);
+    defer pool.destroy();
+    const lanes: u64 = (gb + 2 * db) / 8; // u64 lanes of 0x0101.. (gate_up) and twice that (down)
+    for ([_]usize{ 1, 2 }) |parts| {
+        try std.testing.expectEqual(lanes *% 0x0101010101010101, read(pool, .{ .gu = &gu, .dn = &dn }, &.{0}, parts));
     }
 }
