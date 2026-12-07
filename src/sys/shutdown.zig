@@ -1,0 +1,143 @@
+//! Ctrl+C / SIGTERM: the first asks for a graceful stop, the second (or the watchdog) exits.
+//! The handler only counts and writes a byte to a self-pipe that is never drained, so every
+//! poll() that includes `fd()` wakes. A watchdog thread prints the notice and forces the exit.
+const std = @import("std");
+const c = std.c;
+
+var count: std.atomic.Value(u32) = .init(0);
+var pipe_fds: [2]c.fd_t = .{ -1, -1 };
+var watcher: ?std.Thread = null;
+/// Grace before the forced exit.
+pub var watchdog_ms: u32 = 5000;
+pub const forced_code = 130;
+
+pub const Interrupted = error{Interrupted};
+
+/// A stop was asked for (a signal, or `request`).
+pub fn requested() bool {
+    return count.load(.acquire) > 0;
+}
+
+pub fn check() Interrupted!void {
+    if (requested()) return error.Interrupted;
+}
+
+/// For `State.chunk_hook`: a long prefill stops between chunks.
+pub fn chunkCheck(_: *anyopaque) anyerror!void {
+    try check();
+}
+
+/// The self-pipe's read end, or -1 before `install` (poll ignores it).
+pub fn fd() c.fd_t {
+    return pipe_fds[0];
+}
+
+/// Ask for a stop without a signal.
+pub fn request() void {
+    onSignal(.INT);
+}
+
+/// Tests: forget a request (the watchdog only runs after `install`).
+pub fn reset() void {
+    count.store(0, .release);
+}
+
+fn onSignal(_: c.SIG) callconv(.c) void {
+    _ = count.fetchAdd(1, .acq_rel);
+    if (pipe_fds[1] >= 0) _ = c.write(pipe_fds[1], "x", 1);
+}
+
+/// Catch SIGINT and SIGTERM from here on (idempotent).
+pub fn install() !void {
+    if (watcher == null) {
+        if (c.pipe2(&pipe_fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return error.PipeFailed;
+        watcher = try std.Thread.spawn(.{}, watch, .{});
+        watcher.?.detach();
+    }
+    setHandler(onSignal);
+}
+
+/// Back to the default action (the process dies on the next signal).
+pub fn uninstall() void {
+    setHandler(null);
+}
+
+fn setHandler(h: ?c.Sigaction.handler_fn) void {
+    const act: c.Sigaction = .{
+        .handler = .{ .handler = h orelse c.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = c.SA.RESTART,
+    };
+    _ = c.sigaction(.INT, &act, null);
+    _ = c.sigaction(.TERM, &act, null);
+}
+
+fn watch() void {
+    var p = [_]c.pollfd{.{ .fd = pipe_fds[0], .events = c.POLL.IN, .revents = 0 }};
+    while (c.poll(&p, 1, -1) <= 0) {}
+    say("\nzn: shutting down (Ctrl+C again to force)\n");
+    var waited: u32 = 0;
+    while (count.load(.acquire) < 2 and waited < watchdog_ms) : (waited += 10) {
+        var ts: c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = c.nanosleep(&ts, null);
+    }
+    say(if (count.load(.acquire) >= 2) "zn: forced exit\n" else "zn: shutdown took too long; forced exit\n");
+    force();
+}
+
+fn say(msg: []const u8) void {
+    _ = c.write(2, msg.ptr, msg.len);
+}
+
+/// Exit now: the terminal back, the registered partial file removed, no other cleanup.
+pub fn force() noreturn {
+    restoreTerm();
+    if (temp_len > 0) _ = c.unlink(@ptrCast(&temp_buf));
+    c._exit(forced_code);
+}
+
+// a partial output removed on a forced exit
+var temp_buf: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+var temp_len: usize = 0;
+
+/// Register (or with null, forget) a partial file that a forced exit should delete.
+pub fn temp(path: ?[]const u8) void {
+    temp_len = 0;
+    const p = path orelse return;
+    if (p.len >= temp_buf.len) return;
+    @memcpy(temp_buf[0..p.len], p);
+    temp_buf[p.len] = 0;
+    temp_len = p.len;
+}
+
+// the terminal's settings before raw mode, put back on every exit
+var term_fd: std.atomic.Value(c.fd_t) = .init(-1);
+var term_saved: std.posix.termios = undefined;
+
+pub fn trackTerm(tfd: c.fd_t, saved: std.posix.termios) void {
+    term_saved = saved;
+    term_fd.store(tfd, .release);
+}
+
+/// Put the terminal back (idempotent): bracketed paste off, the saved settings.
+pub fn restoreTerm() void {
+    const tfd = term_fd.swap(-1, .acq_rel);
+    if (tfd < 0) return;
+    const off = "\x1b[?2004l";
+    _ = c.write(tfd, off, off.len);
+    std.posix.tcsetattr(tfd, .NOW, term_saved) catch {};
+}
+
+test "request, check and reset" {
+    reset();
+    try check();
+    request();
+    try std.testing.expect(requested());
+    try std.testing.expectError(error.Interrupted, check());
+    reset();
+    try std.testing.expect(!requested());
+}
+
+test {
+    _ = @import("shutdown_test.zig");
+}
