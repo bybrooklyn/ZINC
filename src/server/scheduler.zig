@@ -10,6 +10,7 @@ const batch = @import("../engine/batch.zig");
 const BatchDev = @import("../engine/batch_dev.zig").BatchDev;
 const PrefixCache = @import("../engine/prefix_cache.zig").Cache;
 const sampler = @import("../tok/sampler.zig");
+const ttft = @import("../engine/ttft.zig");
 const Slots = @import("slots.zig").Slots;
 const lane = @import("lane.zig");
 const decode = @import("decode.zig");
@@ -238,7 +239,11 @@ pub const Scheduler = struct {
         ss.prefixes = &s.cache;
         ss.images = t.images;
         defer ss.images = &.{};
+        ttft.ensure();
+        const t_look = ttft.now();
         const r = try ss.reuse(t.prompt);
+        ttft.add(.lookup, t_look);
+        ttft.note(t.prompt.len - r.start, r.start, 0, "");
         try ss.room(t.prompt.len, t.max_tokens);
         const opts = s.drafts.options(slot, ss);
         const stream_fed = if (opts) |o| o.drafter.accept != null else false;
@@ -316,7 +321,9 @@ pub const Scheduler = struct {
         t.pings += 1;
         t.lock.unlock();
         if (!last) return;
+        const t_snap = ttft.now();
         ss.endPrompt(t.prompt, t.start) catch |e| return s.fail(t, e);
+        ttft.add(.snapshot, t_snap);
         if (opts) |o| if (o.drafter.mark) |mk_| {
             const sv = s.drafts.enter(t.slot);
             defer s.drafts.leave(t.slot, sv);
@@ -329,6 +336,7 @@ pub const Scheduler = struct {
         if (t.budget == 0) return s.finish(t);
         // the first token, from the prompt's logits; it stays pending (decode.zig feeds it)
         const tok = s.verify(t, @constCast(out.?), null) catch |e| return s.fail(t, e); // st's own logits
+        ttft.report();
         if (!s.emitWatched(t, tok)) return;
         t.next = tok;
         if (s.bd) |*b| b.attach(&ss.st) catch |e| return s.fail(t, e);
