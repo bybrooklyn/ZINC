@@ -2,7 +2,7 @@
 
 A single-user engine that gets 30% slower has no dashboard to notice. This is what it records, what it prints, and what it does when a component fails.
 
-**Status 2026-12-06:** none of the counters, stats line, run log or failure matrix is built. What exists: `q4z gen` prints a time breakdown (MoE, attention/GDN, hyper-connections, PLE, GPU calls, round trips) and major/minor page faults; `serve` logs failed requests. The engine does not refuse on swap (row 2): it runs under memory pressure and decode swings 12–31 tok/s. Exit codes are defined in `src/config.zig`.
+**Status 2026-12-06:** none of the counters, stats line, run log or failure matrix is built. What exists: `q4z gen` prints a time breakdown (MoE, attention/GDN, hyper-connections, PLE, GPU calls, round trips) and major/minor page faults; `serve` logs failed requests. `Q4Z_GPU_PROF=1` times every GPU kernel and prints totals per kernel and matrix shape; `gen` also reports graph replays and re-recorded segments. The engine does not refuse on swap (row 2): it runs under memory pressure and decode swings 12–31 tok/s. Exit codes are defined in `src/config.zig`.
 
 ## 1. Per-token counters
 

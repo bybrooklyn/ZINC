@@ -2,7 +2,7 @@
 
 The objects that exist between `quarry run` and a token. Everything here is allocated at startup and never grows; every size comes from preflight.
 
-**Status 2026-12-06:** this is the plan; the engine's structures differ. Built: `State` (`src/qwen4/state.zig`: BF16 KV that grows with the context, f32 GDN state), `Session` with prompt snapshots (`snapshot.zig`) and an on-disk cache (`disk_cache.zig`), the experts file mapped and locked with `mlock2 MLOCK_ONFAULT` (needs a memlock limit), `devstep.Dev` for GPU-resident decode. Not built: `Sizing`, `Pack`, `ExpertCache`, `PageStore` (sketched in `src/kv/store.zig`, unused), host ring, CPU router, engram cache. The KV cache allocates as it grows, so invariant 1 does not hold.
+**Status 2026-12-06:** this is the plan; the engine's structures differ. Built: `State` (`src/qwen4/state.zig`: BF16 KV that grows with the context, f32 GDN state), `Session` with prompt snapshots (`snapshot.zig`) and an on-disk cache (`disk_cache.zig`), the experts file mapped and locked with `mlock2 MLOCK_ONFAULT` (needs a memlock limit), `devstep.Dev` for GPU-resident decode. Since then: a VRAM expert cache (`xcache.zig`: per-layer LRU slots, admitted on the second miss), and the experts copied into anonymous RAM when they cannot be locked (`load.zig`). Not built: `Sizing`, `Pack`, the planned `ExpertCache` design, `PageStore` (sketched in `src/kv/store.zig`, unused), host ring, CPU router, engram cache. The KV cache allocates as it grows, so invariant 1 does not hold.
 
 ## 1. Preflight result
 
