@@ -7,11 +7,12 @@ pub const SampleParams = struct {
     top_k: u32 = 0, // 0 = off
 };
 
-/// Structural greedy argmax (zero expf/softmax/sort overhead).
+/// Structural greedy argmax (zero expf/softmax/sort overhead). NaN never wins; the first
+/// of equal maxima does; all -inf/NaN gives 0.
 pub fn argmax(logits: []const f32) u32 {
     var best_i: usize = 0;
-    var best_v: f32 = logits[0];
-    for (logits[1..], 1..) |v, i| {
+    var best_v: f32 = -std.math.inf(f32);
+    for (logits, 0..) |v, i| {
         if (v > best_v) {
             best_v = v;
             best_i = i;
@@ -38,13 +39,16 @@ pub fn sample(alloc: std.mem.Allocator, logits: []const f32, params: SampleParam
 
 const Candidate = struct { id: u32, p: f32 };
 
-/// Retain the same unnormalized weights and order used by sample.
+/// Retain the same unnormalized weights and order used by sample. NaN counts as masked.
+/// No candidates (callers then take argmax) when all are masked, a logit is +inf, or
+/// 1/temperature is not finite.
 fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, cands: *std.ArrayList(Candidate)) !f32 {
     const inv_t = 1.0 / params.temperature;
-    var max_v = logits[0];
-    for (logits[1..]) |v| {
+    var max_v = -std.math.inf(f32);
+    for (logits) |v| {
         if (v > max_v) max_v = v;
     }
+    if (std.math.isInf(max_v) or !std.math.isFinite(inv_t)) return 0;
 
     // min_p filter before sorting (fast O(V) pass)
     const min_logit = if (params.min_p > 0.0) max_v + @log(params.min_p) / inv_t else -std.math.inf(f32);
@@ -121,7 +125,7 @@ fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, 
 fn selectTop(alloc: std.mem.Allocator, logits: []const f32, k: u32, min_logit: f32, cands: *std.ArrayList(Candidate)) !void {
     try cands.ensureTotalCapacity(alloc, k);
     for (logits, 0..) |v, i| {
-        if (v == -std.math.inf(f32) or v < min_logit) continue;
+        if (v == -std.math.inf(f32) or !(v >= min_logit)) continue; // NaN too
         const n = cands.items.len;
         if (n == k and v <= cands.items[n - 1].p) continue;
         if (n < k) cands.appendAssumeCapacity(undefined);
@@ -174,6 +178,37 @@ test "Sampler: greedy argmax and top-p/min-p sampling" {
         const k = try sample(std.testing.allocator, &logits, .{ .temperature = 5.0, .top_p = 1.0, .top_k = 2 }, prng.random());
         try std.testing.expect(k == 2 or k == 3);
     }
+}
+
+test "NaN is masked, +inf wins, all-masked and tiny temperatures stay in range" {
+    const a = std.testing.allocator;
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    try std.testing.expectEqual(@as(u32, 2), argmax(&.{ nan, 1, 5 }));
+    try std.testing.expectEqual(@as(u32, 0), argmax(&.{ -inf, nan }));
+    var prng = std.Random.DefaultPrng.init(1);
+    // NaN never drawn, and does not freeze the draw on one token
+    for ([_]SampleParams{
+        .{ .temperature = 1, .top_p = 1, .top_k = 3 },
+        .{ .temperature = 1, .top_p = 1 },
+        .{ .temperature = 1, .top_p = 0.99 },
+    }) |p| {
+        var seen = [_]bool{ false, false, false };
+        for (0..200) |_| {
+            const id = try sample(a, &.{ 0, nan, 0 }, p, prng.random());
+            try std.testing.expect(id != 1);
+            seen[id] = true;
+        }
+        try std.testing.expect(seen[0] and seen[2]);
+        try std.testing.expect(try verify(a, &.{ 0, nan, 0 }, p, 1, prng.random()) != 1);
+    }
+    for ([_]SampleParams{ .{ .temperature = 1, .top_p = 1 }, .{ .temperature = 1, .top_p = 0.9 }, .{ .temperature = 1, .top_k = 2 } }) |p| {
+        try std.testing.expectEqual(@as(u32, 1), try sample(a, &.{ 3, inf, inf }, p, prng.random()));
+        try std.testing.expectEqual(@as(u32, 0), try sample(a, &.{ -inf, nan, -inf }, p, prng.random()));
+        try std.testing.expectEqual(@as(u32, 1), try verify(a, &.{ 3, inf, 0 }, p, 0, prng.random()));
+    }
+    // a denormal temperature makes 1/t infinite: greedy
+    try std.testing.expectEqual(@as(u32, 1), try sample(a, &.{ 0, 5, 1 }, .{ .temperature = 1e-45, .top_p = 0.9 }, prng.random()));
 }
 
 test "compact sampling matches full masked sampling with the same seed" {
