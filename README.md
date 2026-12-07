@@ -34,7 +34,7 @@ From a checkout: `just build && just serve`. `just` lists every task.
 
 ## What it does
 
-- **Chat UI** (llama.cpp's, compiled into the binary) and **APIs**: OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, `/v1/responses`. Works with Claude Code, Codex and pi (`zn claude`, `zn codex`, `zn pi`).
+- **Chat UI** (our fork of llama.cpp's, built with bun and compiled into the binary: stats panel, model settings, thinking levels) and **APIs**: OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, `/v1/responses`. Works with Claude Code, Codex and pi (`zn claude`, `zn codex`, `zn pi`).
 - **Images** (PNG/JPEG), **tool calls**, **JSON / schema-constrained output**, thinking levels.
 - **Long context** with sparse attention and a paged KV cache; several conversations at once, each keeping its own prompt cache.
 - **Quantizer** built in: GPTQ + Hadamard rotation, per-layer mixed precision (`zn quant`, `zn alloc`), quality checks (`zn kld`, `zn gate`).

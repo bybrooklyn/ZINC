@@ -17,24 +17,25 @@ bin := "./zig-out/bin/zn"
 default:
     @just --list
 
-# check the tools: zig (needed), nvcc (only for `just ptx`), node 24 + npm (for the chat UI)
+# check the tools: zig (needed), nvcc (only for `just ptx`), bun (for the chat UI)
 setup:
     #!/usr/bin/env bash
     have() { command -v "$1" >/dev/null; }
     if have zig; then echo "zig   $(zig version)"; else echo "zig   MISSING: install Zig 0.17 (or run ./install.sh)"; exit 1; fi
     nvcc=${NVCC:-/opt/cuda/bin/nvcc}
     if have "$nvcc" || have nvcc; then echo "nvcc  found (just ptx)"; else echo "nvcc  none (optional: the PTX is committed)"; fi
-    if have node && have npm; then echo "node  $(node --version) (needs v24+ for the chat UI)"; else echo "node  none (optional: zn serves its built-in page)"; fi
+    bun=$(command -v bun || echo "$HOME/.bun/bin/bun")
+    if [[ -x "$bun" ]]; then echo "bun   $("$bun" --version) (the chat UI)"; else echo "bun   none (optional: zn serves its built-in page; https://bun.sh)"; fi
 
-# build the chat UI in ui/ (our llama.cpp fork) into build/ui (needs node 24 + npm)
+# build the chat UI in ui/ (our llama.cpp fork) into build/ui (needs bun)
 ui:
     scripts/get-ui.sh build/ui
 
-# release build, chat UI compiled in when node is here (else the built-in page)
+# release build, chat UI compiled in when bun is here (else the built-in page)
 build:
     #!/usr/bin/env bash
     set -euo pipefail
-    if command -v npm >/dev/null; then scripts/get-ui.sh build/ui || echo "just: chat UI build failed; zn gets the built-in page"; fi
+    if command -v bun >/dev/null || [[ -x "$HOME/.bun/bin/bun" ]]; then scripts/get-ui.sh build/ui || echo "just: chat UI build failed; zn gets the built-in page"; fi
     zig build --release=fast -Dcpu=native
 
 # unit, oracle, golden and GPU tests (tiny model, ~200 MB)

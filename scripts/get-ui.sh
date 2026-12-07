@@ -23,26 +23,30 @@ if [[ -f "$destination/.stamp" && "$(cat "$destination/.stamp")" == "$stamp" && 
     printf 'chat UI up to date in %s\n' "$destination"
     exit 0
 fi
-if ! command -v node >/dev/null || ! command -v npm >/dev/null; then
-    echo "get-ui: the chat UI needs Node.js 24+ and npm (not found); zn will serve its built-in page" >&2
-    exit 1
-fi
-if (( $(node -p 'process.versions.node.split(".")[0]') < 24 )); then
-    echo "get-ui: the chat UI needs Node.js 24+ (found $(node --version))" >&2
+bun=${BUN:-$(command -v bun || echo "$HOME/.bun/bin/bun")}
+if [[ ! -x "$bun" ]]; then
+    echo "get-ui: the chat UI needs bun (https://bun.sh; not found); zn will serve its built-in page" >&2
     exit 1
 fi
 
 staging=
-trap 'if [[ -n "$staging" ]]; then rm -rf -- "$staging"; fi' EXIT
+shim=$(mktemp -d)
+trap 'rm -rf -- "$shim"; if [[ -n "$staging" ]]; then rm -rf -- "$staging"; fi' EXIT
+# bun runs as node when called by that name: install scripts with a node shebang run on bun too
+ln -s "$bun" "$shim/node"
+export PATH="$shim:$PATH"
 
 for package in lib/ui lib/voice lib/harness lib/huggingface lib/demo apps/chat; do
-    # npm ci again only when the lock file changed
-    if [[ ! -f "$ui/$package/node_modules/.package-lock.json" || \
-        "$ui/$package/package-lock.json" -nt "$ui/$package/node_modules/.package-lock.json" ]]; then
-        (cd "$ui/$package" && npm ci --no-audit --no-fund)
+    # install again only when the lock file changed
+    dir="$ui/$package"
+    lock=$(sha1sum "$dir/bun.lock" | cut -d' ' -f1)
+    if [[ "$(cat "$dir/node_modules/.zinc-lock" 2>/dev/null)" != "$lock" ]]; then
+        (cd "$dir" && "$bun" install --frozen-lockfile)
+        printf '%s' "$lock" > "$dir/node_modules/.zinc-lock"
     fi
 done
-(cd "$ui/apps/chat" && VITE_PUBLIC_AGENTIC=false npm run build)
+# --bun: the build's tools (vite, svelte-kit, pwa-assets-generator) run on bun, not Node
+(cd "$ui/apps/chat" && VITE_PUBLIC_AGENTIC=false "$bun" --bun run build)
 
 parent=$(dirname -- "$destination")
 mkdir -p "$parent"

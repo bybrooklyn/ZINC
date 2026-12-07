@@ -236,7 +236,7 @@ const UiMode = enum { auto, on, off };
 /// Embeds the chat UI bundle in build/ui (scripts/get-ui.sh) as the module "ui_bundle";
 /// returns the packer's tests.
 fn addUi(b: *std.Build, lib: *std.Build.Module) *std.Build.Step {
-    const mode = b.option(UiMode, "ui", "Embed the chat UI from build/ui: auto (if built), on (build it; needs Node 24), off") orelse .auto;
+    const mode = b.option(UiMode, "ui", "Embed the chat UI from build/ui: auto (if built), on (build it; needs bun), off") orelse .auto;
     const pack = b.addExecutable(.{
         .name = "uipack",
         .root_module = b.createModule(.{

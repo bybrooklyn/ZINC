@@ -29,3 +29,4 @@ Changed:
 - `app.constants.ts`: the app is called ZInC.
 - `heic-to-jpeg.ts`: no HEIC decoder from the CDN (the UI calls nothing but the server); HEIC
   attachments are refused.
+- Builds with bun: `bun.lock` replaces `package-lock.json` in each package.
