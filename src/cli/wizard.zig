@@ -3,6 +3,7 @@ const config = @import("../config.zig");
 const pool = @import("../gpu/pool.zig");
 const preflight = @import("../preflight.zig");
 const setup = @import("setup.zig");
+const plan = @import("plan.zig");
 
 /// Probe common nvcc install locations (even when nvcc is not on $PATH).
 pub fn findNvcc(io: std.Io) ?[]const u8 {
@@ -226,6 +227,7 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     const data_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     defer alloc.free(data_dir);
     cfg.ctx = try setup.run(io, alloc, ask, home, data_dir, ram_gib, out);
+    try showPlan(io, alloc, cfg, gpus, data_dir, out);
     try saveDeviceConfig(io, home, cfg);
     if (cfg.n_ordinals == 0) {
         try out.print("zn: saved {t}{s} -> {s}/config.json\n", .{ cfg.mode, if (cfg.cpu_only) "" else " (all GPUs)", data_dir });
@@ -233,6 +235,16 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
         try out.print("zn: saved {t} {any} -> {s}/config.json\n", .{ cfg.mode, cfg.gpus(), data_dir });
     }
     try setup.nextSteps(out);
+}
+
+/// Where the model's parts would go with these choices (serve's defaults: 3 sessions).
+fn showPlan(io: std.Io, alloc: std.mem.Allocator, cfg: SavedConfig, gpus: []const pool.GpuDevice, data_dir: []const u8, out: *std.Io.Writer) !void {
+    const i: usize = @intCast(@max(0, cfg.gpu_ordinal));
+    const vram: ?u64 = if (cfg.cpu_only or i >= gpus.len) null else gpus[i].vram_free;
+    const mtp_path = try std.fmt.allocPrint(alloc, "{s}/models/mtp.safetensors", .{data_dir});
+    const mtp = if (std.Io.Dir.cwd().statFile(io, mtp_path, .{})) |_| true else |_| false;
+    try out.writeAll("\n\x1b[36mPlan\x1b[0m \x1b[2m(VRAM and RAM free now; `zn plan` shows it again)\x1b[0m\n  ");
+    try plan.dry(io, alloc, .{ .ctx = cfg.ctx, .sessions = 3, .mtp = mtp }, vram, null, false, out);
 }
 
 test {
