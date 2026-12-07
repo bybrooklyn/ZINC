@@ -1,6 +1,7 @@
-//! `q4z bench experts`: the decode expert phase without a model. 64 random bitplane experts in
-//! the real shapes (~84 MB, past the 32 MB L3); each "layer" runs 8 random ones through the
-//! pool, as decode does. Times row-split tasks against one task an expert.
+//! `q4z bench experts`: the expert phase without a model. 64 random bitplane experts in the
+//! real shapes (~84 MB, past the 32 MB L3). Decode: each "layer" runs 8 random ones through the
+//! pool; times row-split tasks against one task an expert. Prefill: a 512-token chunk, 8 random
+//! experts a token; times one gemv a token against the batched kernels.
 const std = @import("std");
 const bpx = @import("../qwen4/bpx.zig");
 const bp3 = @import("../quant/bp3.zig");
@@ -12,6 +13,7 @@ const H = 2048;
 const I = 512;
 const E = 64;
 const K = 8;
+const N = 512; // prefill chunk
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     var prng = std.Random.DefaultPrng.init(2);
@@ -21,7 +23,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     const scale: u16 = @bitCast(@as(f16, 0.01));
     var bytes_e: usize = 0;
     for (gus, dns) |*g, *d| {
-        const gp = try gpa.alloc(u8, 2 * I / 8 * (H / 128) * bp3.tile_bytes);
+        const gp = try gpa.alloc(u8, 2 * I / 8 * (H / 128) * bp3.tile_bytes + 4); // the kernels read 4 past
         const gs = try gpa.alloc(u16, 2 * I * (H / 128));
         const dp = try gpa.alloc(u8, H / 8 * (I / 128) * q4.tile_bytes);
         const ds = try gpa.alloc(u16, H * (I / 128));
@@ -60,7 +62,114 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
             try out.flush();
         }
     }
+    try prefill(io, gpa, rnd, l, out);
     return 0;
+}
+
+/// The prefill expert phase of one 512-token chunk and layer, as moe.bpBatch runs it.
+fn prefill(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, l: bpx.Layer, out: *std.Io.Writer) !void {
+    const G = H / 128 + 1;
+    const aqx = try gpa.alignedAlloc(i8, .@"64", N * H);
+    const sumx = try gpa.alloc(i32, N * G);
+    const scx = try gpa.alloc(f32, N);
+    const x = try gpa.alloc(f32, H);
+    for (0..N) |t| {
+        for (x) |*v| v.* = rnd.floatNorm(f32);
+        scx[t] = bpx.quantAct(x, aqx[t * H ..][0..H], sumx[t * G ..][0 .. H / 128]);
+    }
+    const slot_y = try gpa.alloc(f32, N * K * H);
+    const order = try gpa.alloc(u32, N * K);
+    var start: [E + 1]u32 = undefined;
+    const Job = struct {
+        l: bpx.Layer,
+        aqx: []const i8,
+        sumx: []const i32,
+        scx: []const f32,
+        slot_y: []f32,
+        order: []const u32,
+        start: *const [E + 1]u32,
+        fn work(p: *anyopaque, e: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            var ap: [bpx.max_tokens][*]const i8 = undefined;
+            var sp: [bpx.max_tokens][*]const i32 = undefined;
+            var sc: [bpx.max_tokens]f32 = undefined;
+            var yp: [bpx.max_tokens][*]f32 = undefined;
+            var slots = j.order[j.start[e]..j.start[e + 1]];
+            while (slots.len > 0) {
+                const nt = @min(slots.len, bpx.max_tokens);
+                for (slots[0..nt], 0..) |slot, i| {
+                    const t = slot / K;
+                    ap[i] = j.aqx[t * H ..].ptr;
+                    sp[i] = j.sumx[t * G ..].ptr;
+                    sc[i] = j.scx[t];
+                    yp[i] = j.slot_y[slot * H ..].ptr;
+                }
+                bpx.expertTokens(j.l, e, ap[0..nt], sp[0..nt], sc[0..nt], I, yp[0..nt]);
+                slots = slots[nt..];
+            }
+        }
+    };
+    var job: Job = .{ .l = l, .aqx = aqx, .sumx = sumx, .scx = scx, .slot_y = slot_y, .order = order, .start = &start };
+    const macs: f64 = N * K * 3 * H * I;
+    try out.print("prefill expert phase: {d}-token chunk, {d} of {d} random experts a token ({d:.1} GMAC a chunk-layer)\n", .{ N, K, E, macs / 1e9 });
+    const saved = bpx.gemm_min;
+    defer bpx.gemm_min = saved;
+    // crossover: one thread, one expert (a different one each time) over nt tokens
+    try out.print("  one expert, one thread, us (gemv a token / batched):", .{});
+    for (1..9) |nt| {
+        var ap: [8][*]const i8 = undefined;
+        var sp: [8][*]const i32 = undefined;
+        var yp: [8][*]f32 = undefined;
+        for (0..nt) |t| {
+            ap[t] = aqx[t * H ..].ptr;
+            sp[t] = sumx[t * G ..].ptr;
+            yp[t] = slot_y[t * H ..].ptr;
+        }
+        var us: [2]f64 = undefined;
+        for ([_]usize{ bpx.max_tokens + 1, 1 }, 0..) |gmin, i| {
+            bpx.gemm_min = gmin;
+            const reps = 200;
+            const t0 = Gpu.now();
+            for (0..reps) |r| bpx.expertTokens(l, (r * 7) % E, ap[0..nt], sp[0..nt], scx[0..nt], I, yp[0..nt]);
+            us[i] = @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / reps;
+        }
+        try out.print(" {d}: {d:.0}/{d:.0}", .{ nt, us[0], us[1] });
+    }
+    try out.print("\n", .{});
+    for ([_]usize{ 8, 16 }) |threads| {
+        const pool = try Pool.create(gpa, io, threads);
+        defer pool.destroy();
+        for ([_]usize{ bpx.max_tokens + 1, 2, 4, 8 }) |gmin| {
+            bpx.gemm_min = gmin;
+            const layers = 30;
+            var t0: u64 = 0;
+            for (0..layers + 3) |li| {
+                route(rnd, order, &start);
+                if (li == 3) t0 = Gpu.now();
+                pool.run(E, &job, Job.work);
+            }
+            const us = @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / layers;
+            if (gmin > bpx.max_tokens) {
+                try out.print("  {d:>2} threads, one gemv a token:   ", .{threads});
+            } else try out.print("  {d:>2} threads, batched from {d} tokens:", .{ threads, gmin });
+            try out.print(" {d:>8.0} us a chunk-layer ({d:>6.1} GMAC/s)\n", .{ us, macs / us / 1e3 });
+            try out.flush();
+        }
+    }
+}
+
+/// K distinct random experts for each of N tokens, the slots grouped by expert.
+fn route(rnd: std.Random, order: []u32, start: *[E + 1]u32) void {
+    var sel: [N * K]u32 = undefined;
+    for (0..N) |t| pick(rnd, sel[t * K ..][0..K]);
+    @memset(start, 0);
+    for (sel) |e| start[e + 1] += 1;
+    for (1..E + 1) |e| start[e] += start[e - 1];
+    var next: [E]u32 = start[0..E].*;
+    for (sel, 0..) |e, slot| {
+        order[next[e]] = @intCast(slot);
+        next[e] += 1;
+    }
 }
 
 /// K distinct experts.
