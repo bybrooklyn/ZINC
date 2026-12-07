@@ -496,3 +496,50 @@ test "the int8 prefill GEMM matches the CPU per token, ragged rows and token cou
     }
     try testing.expect(!gpu.failed);
 }
+
+test "matrices uploaded as a group run as one and match the CPU; ungrouped ones too" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x6a1);
+    const rnd = prng.random();
+    const cols = 512;
+    const heights = [_]usize{ 70, 5, 1030 };
+    for (0..2) |grouped| {
+        var ms: [heights.len]Mat = undefined;
+        for (&ms, heights) |*m, rows| {
+            const raw = try a.alloc(u16, rows * cols);
+            for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+            m.* = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+        }
+        if (grouped == 1) try gpu.uploadQ8Many(&ms) else for (ms) |m| try gpu.uploadQ8(m);
+        const x = try a.alloc(f32, cols);
+        for (x) |*v| v.* = rnd.floatNorm(f32);
+        var total: usize = 0;
+        for (heights) |h| total += h;
+        const want = try a.alloc(f32, total);
+        var at: usize = 0;
+        for (ms) |m| {
+            mat.matvec(m, x, want[at..][0..m.rows]);
+            at += m.rows;
+        }
+        var norm: f32 = 0;
+        for (want) |v| norm = @max(norm, @abs(v));
+        const dx = try gpu.allocF32(cols);
+        defer gpu.freeDev(dx);
+        const dy = try gpu.allocF32(total);
+        defer gpu.freeDev(dy);
+        try gpu.put(dx, x);
+        try gpu.quantX(dx, cols);
+        const l0 = gpu.launches;
+        try gpu.mvDevMany(&ms, dx, dy);
+        try testing.expectEqual(@as(u64, if (grouped == 1) 1 else heights.len), gpu.launches - l0);
+        const got = try a.alloc(f32, total);
+        try gpu.get(got, dy);
+        for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 0.02 * norm);
+    }
+    try testing.expect(!gpu.failed);
+}

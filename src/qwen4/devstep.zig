@@ -110,17 +110,18 @@ pub const Dev = struct {
         d.xl = try A.f(d, H + c.num_experts);
         d.y = try A.f(d, H);
         d.normed = try A.f(d, H4);
-        d.rank = try A.f(d, c.hc_lowrank);
+        // outputs of matrices uploaded together sit back to back (Gpu.mvDevMany)
+        d.rank = try A.f(d, c.hc_lowrank + c.hc_count);
+        d.inj = off(d.rank, c.hc_lowrank);
         d.gate = try A.f(d, H4);
-        d.inj = try A.f(d, c.hc_count);
-        d.raw = try A.f(d, cd);
+        d.raw = try A.f(d, cd + vd + 2 * c.num_v_heads);
+        d.z = off(d.raw, cd);
+        d.ga = off(d.raw, cd + vd);
+        d.gb = off(d.ga, c.num_v_heads);
         d.qkv = try A.f(d, cd);
-        d.z = try A.f(d, vd);
-        d.ga = try A.f(d, c.num_v_heads);
-        d.gb = try A.f(d, c.num_v_heads);
         d.o = try A.f(d, vd);
-        d.sg = try A.f(d, c.shared_inter);
-        d.su = try A.f(d, c.shared_inter);
+        d.sg = try A.f(d, 2 * c.shared_inter);
+        d.su = off(d.sg, c.shared_inter);
         d.scale = try A.f(d, 1);
         d.shy = try A.f(d, H);
         d.logits = try A.f(d, c.vocab_size);
@@ -356,8 +357,9 @@ pub const Dev = struct {
             try d.gpu.launch(d.k.rms, .{ hc, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
             try d.gpu.quantX(d.normed, H * hc);
         }
-        try d.gpu.mvDev(h.down, d.normed, d.rank);
-        if (with_inject) try d.gpu.mvDev(h.inject.?, d.normed, d.inj);
+        if (with_inject) {
+            try d.gpu.mvDevMany(&.{ h.down, h.inject.? }, d.normed, d.rank);
+        } else try d.gpu.mvDev(h.down, d.normed, d.rank);
         var rank = d.rank;
         var nr: u32 = @intCast(c.hc_lowrank);
         var inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(hc));
@@ -391,8 +393,7 @@ pub const Dev = struct {
     /// The shared expert of x (d.xl): d.shy and its gate's input d.scale.
     fn shared(d: *Dev, c: anytype, m: anytype) !void {
         const gpu = d.gpu;
-        try gpu.mvDev(m.sh_gate, d.xl, d.sg);
-        try gpu.mvDev(m.sh_up, d.xl, d.su);
+        try gpu.mvDevMany(&.{ m.sh_gate, m.sh_up }, d.xl, d.sg);
         try gpu.mvDev(m.sh_scale, d.xl, d.scale);
         var sg = d.sg;
         var su = d.su;
@@ -427,10 +428,7 @@ pub const Dev = struct {
         const key_dim = nk * dk;
         const vd = nv * dv;
         const cd = 2 * key_dim + vd;
-        try d.gpu.mvDev(g.qkv, d.xl, d.raw);
-        try d.gpu.mvDev(g.z, d.xl, d.z);
-        try d.gpu.mvDev(g.a, d.xl, d.ga);
-        try d.gpu.mvDev(g.b, d.xl, d.gb);
+        try d.gpu.mvDevMany(&.{ g.qkv, g.z, g.a, g.b }, d.xl, d.raw);
         var raw = d.raw;
         var conv = gd.conv;
         var hist = gd.hist;
@@ -507,10 +505,7 @@ pub const Dev = struct {
                     const q_dim = c.num_heads * c.head_dim;
                     const kv_dim = c.num_kv_heads * c.head_dim;
                     const idn = (c.idx_heads + 1) * c.idx_head_dim;
-                    try gpu.mvDev(a.q, d.xl, d.proj);
-                    try gpu.mvDev(a.k, d.xl, off(d.proj, 2 * q_dim));
-                    try gpu.mvDev(a.v, d.xl, off(d.proj, 2 * q_dim + kv_dim));
-                    try gpu.mvDev(a.idx, d.xl, off(d.proj, 2 * q_dim + 2 * kv_dim));
+                    try gpu.mvDevMany(&.{ a.q, a.k, a.v, a.idx }, d.xl, d.proj); // q | k | v | idx
                     const hp = d.host_xl[0 .. 2 * q_dim + 2 * kv_dim + idn];
                     try gpu.get(hp, d.proj);
                     const ao = st.attn_out[0..q_dim];

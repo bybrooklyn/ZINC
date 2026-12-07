@@ -7,6 +7,8 @@ const diag = @import("diag.zig");
 const ptx: [:0]const u8 = @embedFile("../gpu/matvec.ptx");
 /// Below this many rows, a block per row keeps the card busy; above, a warp per row.
 const warp_rows_min = 1024;
+/// Q4Z_NO_GROUP=1: matrices uploaded together still run one launch each (A/B).
+var group_off = false;
 /// Q4Z_NO_GEMM=1: the old batched int8 kernel (float activations) for prefill (A/B).
 var gemm_off = false;
 
@@ -62,7 +64,7 @@ pub const Gpu = struct {
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
-    const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, host_row: usize = 0, dev_row: usize = 0 };
+    const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, host_row: usize = 0, dev_row: usize = 0, owned: bool = true };
     const Hit = struct { dev: hal.DevPtr, q8: bool };
     const Seg = struct { exec: ?*anyopaque = null, sig: u64 = 0 };
     pub const XSlot = struct { src: hal.DevPtr, cols: usize, xq: hal.DevPtr, xs: hal.DevPtr };
@@ -71,6 +73,7 @@ pub const Gpu = struct {
 
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
         prof.init();
+        group_off = std.c.getenv("Q4Z_NO_GROUP") != null;
         gemm_off = std.c.getenv("Q4Z_NO_GEMM") != null;
         if (!B.init(ordinal)) {
             diag.set("no CUDA device {d} (no NVIDIA driver, or no such GPU)", .{ordinal});
@@ -107,7 +110,7 @@ pub const Gpu = struct {
         for (self.segs.items) |sg| B.graphDestroy(sg.exec);
         self.segs.deinit(self.gpa);
         self.pend.deinit(self.gpa);
-        for (self.regions.items) |r| B.free(r.dev);
+        for (self.regions.items) |r| if (r.owned) B.free(r.dev);
         self.regions.deinit(self.gpa);
         self.freeScratch();
         B.destroyStream(self.stream);
@@ -173,6 +176,61 @@ pub const Gpu = struct {
         try B.syncStream(self.stream);
         try self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev, .q8 = true, .host_row = m.cols * m.elemSize(), .dev_row = rb });
         self.resident_bytes += buf.len;
+    }
+
+    /// Matrices that read the same input, as int8 rows back to back in one buffer, so
+    /// mvDevMany runs them as one matrix. Same width, all int8-able, none resident yet.
+    pub fn uploadQ8Many(self: *Gpu, ms: []const Mat) !void {
+        const cols = ms[0].cols;
+        for (ms) |m| if (m.cols != cols or !q8Ok(m) or self.find(m) != null) return error.CannotGroup;
+        const rb = q8RowBytes(cols);
+        var rows: usize = 0;
+        for (ms) |m| rows += m.rows;
+        const buf = try self.gpa.alloc(u8, rows * rb);
+        defer self.gpa.free(buf);
+        @memset(buf, 0);
+        const row = try self.gpa.alloc(f32, cols);
+        defer self.gpa.free(row);
+        var at: usize = 0;
+        for (ms) |m| for (0..m.rows) |r| {
+            m.row(r, row);
+            quantRowQ8(row, buf[at * rb ..][0..rb]);
+            at += 1;
+        };
+        const dev = try B.alloc(buf.len);
+        errdefer B.free(dev);
+        try B.upload(dev, buf, self.stream);
+        try B.syncStream(self.stream);
+        var off: usize = 0;
+        for (ms, 0..) |m, i| {
+            try self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + off * rb, .q8 = true, .host_row = m.cols * m.elemSize(), .dev_row = rb, .owned = i == 0 });
+            off += m.rows;
+        }
+        self.resident_bytes += buf.len;
+    }
+
+    /// y = [ms[0]; ms[1]; ...] x: one launch when the matrices were uploaded together (and x
+    /// has its int8 copy), one each otherwise. y holds the outputs back to back.
+    pub fn mvDevMany(self: *Gpu, ms: []const Mat, x: hal.DevPtr, y: hal.DevPtr) !void {
+        if (self.act8 and !group_off) if (self.xslot(x, ms[0].cols)) |sl| one: {
+            const first = self.findHit(ms[0]) orelse break :one;
+            const rb = q8RowBytes(ms[0].cols);
+            var next = first.dev;
+            var rows: usize = 0;
+            for (ms) |m| {
+                const h = self.findHit(m) orelse break :one;
+                if (!h.q8 or h.dev != next or m.cols != ms[0].cols) break :one;
+                next += m.rows * rb;
+                rows += m.rows;
+            }
+            if (prof.on) prof.shape(rows, ms[0].cols);
+            return self.launchQ8(first.dev, sl.xq, sl.xs, y, rows, ms[0].cols);
+        };
+        var off: usize = 0;
+        for (ms) |m| {
+            try self.mvDev(m, x, y + off * 4);
+            off += m.rows;
+        }
     }
 
     pub fn find(self: *const Gpu, m: Mat) ?hal.DevPtr {
@@ -480,6 +538,19 @@ pub const Gpu = struct {
         try self.launch((try self.act8Funcs())[0], .{ (groups + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
     }
 
+    /// int8 rows times int8 x: the warp kernel for many rows, a block a row for few.
+    fn launchQ8(self: *Gpu, w: hal.DevPtr, xq: hal.DevPtr, xs: hal.DevPtr, y: hal.DevPtr, rows_n: usize, cols_n: usize) !void {
+        var pw = w;
+        var pq = xq;
+        var ps = xs;
+        var py = y;
+        var rows: u32 = @intCast(rows_n);
+        var cols: u32 = @intCast(cols_n);
+        var params = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols };
+        if (rows_n >= warp_rows_min) return self.launch((try self.act8Funcs())[1], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+        return self.launch((try self.act8Funcs())[2], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    }
+
     /// The int8 copy of x made by quantX (null if there is none).
     pub fn xslot(self: *const Gpu, x: hal.DevPtr, cols: usize) ?struct { xq: hal.DevPtr, xs: hal.DevPtr } {
         for (self.xslots[0..self.n_xslots]) |sl| {
@@ -495,17 +566,7 @@ pub const Gpu = struct {
         if (w.q8 and self.act8) {
             for (self.xslots[0..self.n_xslots]) |sl| {
                 if (sl.src != x or sl.cols != m.cols) continue;
-                var pw = w.dev;
-                var pq = sl.xq;
-                var ps = sl.xs;
-                var py = y;
-                var rows: u32 = @intCast(m.rows);
-                var cols: u32 = @intCast(m.cols);
-                var params = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols };
-                if (m.rows >= warp_rows_min) {
-                    return self.launch((try self.act8Funcs())[1], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
-                }
-                return self.launch((try self.act8Funcs())[2], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+                return self.launchQ8(w.dev, sl.xq, sl.xs, y, m.rows, m.cols);
             }
         }
         var pw = w.dev;

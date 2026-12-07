@@ -36,10 +36,22 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
     try collect(gpu.gpa, &list, model, opts.experts);
 
     var s: Summary = .{ .q8 = opts.q8 };
+    // matrices that read the same input go up together: the GPU runs each group as one
+    if (opts.q8) for (model.layers) |*l| {
+        for ([_]*const Hyper{ &l.attn_hc, &l.mlp_hc }) |h| if (h.inject) |inj| group(gpu, model, opts, &.{ h.down, inj });
+        if (l.gdn) |g| group(gpu, model, opts, &.{ g.qkv, g.z, g.a, g.b });
+        if (l.attn) |at| group(gpu, model, opts, &.{ at.q, at.k, at.v, at.idx });
+        group(gpu, model, opts, &.{ l.moe.sh_gate, l.moe.sh_up });
+    };
     for (list.items) |m| {
         // the router decides which experts run (docs/01 D7): it stays exact
         const q8 = opts.q8 and Gpu.q8Ok(m) and !exact(model, m);
         const size = if (q8) m.rows * Gpu.q8RowBytes(m.cols) else m.data.len;
+        if (gpu.find(m) != null) { // went up in a group
+            s.matrices += 1;
+            s.bytes += size;
+            continue;
+        }
         if (s.skipped_bytes > 0 or gpu.freeVram() < size + opts.reserve) {
             s.skipped_bytes += size;
             continue;
@@ -51,6 +63,20 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
         s.bytes += size;
     }
     return s;
+}
+
+/// Upload `ms` as one int8 group if they all qualify and fit; otherwise leave them to the
+/// one-by-one loop.
+fn group(gpu: *Gpu, model: *const Model, opts: Options, ms: []const Mat) void {
+    var size: usize = 0;
+    for (ms) |m| {
+        if (!Gpu.q8Ok(m) or exact(model, m)) return;
+        size += m.rows * Gpu.q8RowBytes(m.cols);
+    }
+    if (gpu.freeVram() < size + opts.reserve) return;
+    if (opts.release_host) for (ms) |m| m.willNeed();
+    gpu.uploadQ8Many(ms) catch return;
+    if (opts.release_host) for (ms) |m| m.dontNeed();
 }
 
 fn collect(a: std.mem.Allocator, list: *std.ArrayList(Mat), model: *const Model, experts: bool) !void {
