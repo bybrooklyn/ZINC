@@ -54,7 +54,7 @@ test "expert deferral is the same run to run, whatever its threads, and lands wh
     try testing.expect(!gpu.failed);
 }
 
-test "deferred sums land past a resident layer, and before a resident last layer" {
+test "deferred sums land in the next layer with their own inject weights, past resident layers" {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
@@ -66,12 +66,16 @@ test "deferred sums land past a resident layer, and before a resident last layer
     defer pool.destroy();
     defer dt.dfr = null;
     defer dt.resident_mask = 0;
-    dt.resident_mask = 0b10010; // layers 1 and 4 (the last) resident
-    dt.dfr = .{ .k = 1 };
-    const a = try dt.run(&w, gpu, pool, 0, null);
-    defer gpa.free(a);
-    try testing.expect(dt.last_dfr[0] > 0);
-    try testing.expectEqual(dt.last_dfr[0], dt.last_dfr[1]); // every sum that went out came in
+    // none; 1 and 4 (the last); 1 alone (a sum held past it would land at 2 with 2's weights)
+    for ([_]u64{ 0, 0b10010, 0b00010 }) |mask| for ([_]bool{ false, true }) |own| {
+        dt.resident_mask = mask;
+        dt.dfr = .{ .k = 1, .same = own };
+        const a = try dt.run(&w, gpu, pool, 0, null);
+        defer gpa.free(a);
+        try testing.expect(dt.last_dfr[0] > 0);
+        try testing.expectEqual(dt.last_dfr[0], dt.last_dfr[1]); // every sum that went out came in
+        try testing.expectEqual(0, dt.last_dfr[2]); // each where it lands, with its own layer's weights
+    };
     try testing.expect(!gpu.failed);
 }
 

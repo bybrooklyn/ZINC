@@ -104,8 +104,8 @@ const n_tok = 96;
 var bf16_experts = false;
 var all_resident = false; // every layer's experts in VRAM instead of slots
 pub var resident_mask: u64 = 0; // these layers' experts in VRAM (defer_test.zig)
-/// The last run's deferral counts: layers kicked, sums landed (defer_test.zig).
-pub var last_dfr: [2]u64 = .{ 0, 0 };
+/// The last run's deferral counts: layers kicked, sums landed, landed wrong (defer_test.zig).
+pub var last_dfr: [3]u64 = .{ 0, 0, 0 };
 var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
 /// Expert deferral for run's device step (defer_test.zig).
 pub var dfr: ?struct { k: usize, minw: f32 = 0, threads: usize = 0, same: bool = false } = null;
@@ -161,7 +161,7 @@ pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![
     errdefer gpa.free(out);
     for (tokens(), 0..) |t, i| @memcpy(out[i * V ..][0..V], (try m.step(&st, t, true)).?);
     if (dev) |d| if (d.dfr) |f| {
-        last_dfr = .{ f.kicked, f.landed };
+        last_dfr = .{ f.kicked, f.landed, f.wrong };
     };
     if (dev) |d| if (stats) |s| {
         s.* = .{ d.xc.?.hits, d.xc.?.fills };

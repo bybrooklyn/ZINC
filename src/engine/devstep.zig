@@ -815,7 +815,7 @@ pub const Dev = struct {
             // the gated shared expert, the inject and the next norm (not past a PLE layer)
             const last = li + 1 == model.layers.len;
             const next: ?Ptr = if (last) d.mixer_norm else if (model.layers[li + 1].ple == null) d.attn_norm[li + 1] else null;
-            if (d.dfr) |f| try f.inject(d, c);
+            if (d.dfr) |f| try f.inject(d, c, li);
             normed = try d.addInto(c, true, next);
         }
         try d.pre(c, &model.mixer, d.mixer_norm, false, normed);

@@ -36,6 +36,8 @@ pub const Defer = struct {
     routed: u64 = 0,
     kicked: u64 = 0, // layers whose experts went out
     landed: u64 = 0, // and whose sums came in
+    owner: [2]?usize = .{ null, null }, // the layer whose inject weights each slot holds
+    wrong: u64 = 0, // sums landed with another layer's weights, or not in the next layer
 
     /// ZINC_DEFER=k, ZINC_DEFER_MINW=x, ZINC_DEFER_THREADS=n (default 2; 0: the pool's idle
     /// workers, though the next Pool.run then waits for them); null when off.
@@ -86,6 +88,7 @@ pub const Defer = struct {
         if (f.run) |r| r.join();
         f.pend = null;
         f.due = null;
+        f.owner = .{ null, null };
     }
 
     /// Reorders sel/wts: the immediate experts first (returns their count), deferred after.
@@ -105,6 +108,7 @@ pub const Defer = struct {
         if (f.pend) |l| try f.collect(d, l);
         if (!f.on) return;
         try d.gpu.copy(Dev.off(f.inj, (li % 2) * f.hc), d.inj, f.hc);
+        f.owner[li % 2] = li;
         @memcpy(f.w[0..wts.len], wts);
         f.nd = wts.len;
         f.run.?.kick(m.bp.?, sel, x);
@@ -123,11 +127,12 @@ pub const Defer = struct {
         f.due = l;
     }
 
-    /// Before the MoE block's addInto: streams += the landed sum, its layer's inject weights.
-    pub fn inject(f: *Defer, d: *Dev, c: anytype) !void {
+    /// Before layer li's addInto: streams += the landed sum, its layer's inject weights.
+    pub fn inject(f: *Defer, d: *Dev, c: anytype, li: usize) !void {
         const l = f.due orelse return;
         f.due = null;
         f.landed += 1;
+        if (f.owner[l % 2] != l or li != l + @intFromBool(!f.same_layer)) f.wrong += 1;
         var streams = d.streams;
         var y = f.ydev;
         var raw = Dev.off(f.inj, (l % 2) * c.hc_count);
