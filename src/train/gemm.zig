@@ -123,6 +123,28 @@ const Job = struct {
             }
         }
     }
+
+    /// bwd over every row for positions [t * per, ...) straight into out (many positions).
+    fn bwdPos(p: *anyopaque, t: usize) void {
+        const j: *Job = @ptrCast(@alignCast(p));
+        const C = j.w.cols;
+        const R = j.w.rows;
+        const buf = if (j.bufs.len == 0) j.bufs else j.bufs[t * j.tile * C ..][0 .. j.tile * C];
+        const p0 = @min(j.n, t * j.per);
+        const p1 = @min(j.n, p0 + j.per);
+        var r0: usize = 0;
+        while (r0 < R) : (r0 += j.tile) {
+            const r1 = @min(R, r0 + j.tile);
+            const w = rowsOf(j.w, r0, r1, buf);
+            for (p0..p1) |i| {
+                const g = j.a[i * R ..][r0..r1];
+                const d = j.out[i * C ..][0..C];
+                var r: usize = 0;
+                while (r + 4 <= g.len) : (r += 4) axpy4(g[r..][0..4].*, w[r * C ..][0 .. 4 * C], d);
+                while (r < g.len) : (r += 1) if (g[r] != 0) axpy(g[r], w[r * C ..][0..C], d);
+            }
+        }
+    }
 };
 
 /// d += Σ g[i] w[i] over four rows of w.
@@ -154,12 +176,23 @@ pub fn fwd(gpa: std.mem.Allocator, pool: ?*Pool, w: Mat, n: usize, x: []const f3
     if (pool) |p| p.run(k, &j, Job.fwd) else for (0..k) |t| Job.fwd(&j, t);
 }
 
+/// Accumulator floats (tasks x n x C) past which bwdX splits positions instead of rows.
+pub var pos_split: usize = 8 << 20;
+
 /// dx[n][C] += dy[n][R] w.
 pub fn bwdX(gpa: std.mem.Allocator, pool: ?*Pool, w: Mat, n: usize, dy: []const f32, dx: []f32) !void {
     const C = w.cols;
     std.debug.assert(dy.len >= n * w.rows and dx.len >= n * C);
     const tile = tileRows(C);
     const nt = if (n * C * w.rows < 1 << 16) 1 else tasks(pool, w.rows, tile);
+    if (pool != null and nt > 1 and nt * n * C > pos_split and n >= 2 * nt) { // big accumulators: split positions
+        const pp = (n + nt - 1) / nt;
+        const bufs = try gpa.alloc(f32, if (direct(w)) 0 else nt * tile * C);
+        defer gpa.free(bufs);
+        var j: Job = .{ .w = w, .n = n, .a = dy, .out = dx, .per = pp, .bufs = bufs, .tile = tile, .acc = &.{} };
+        pool.?.run(nt, &j, Job.bwdPos);
+        return;
+    }
     const per = std.mem.alignForward(usize, (w.rows + nt - 1) / nt, 4);
     const k = (w.rows + per - 1) / per;
     const bufs = try gpa.alloc(f32, if (direct(w)) 0 else k * tile * C);
@@ -225,8 +258,8 @@ test "gemm: fwd, bwdX and dW against loops, BF16 and f32 weights, pooled or not"
     const gpa = std.testing.allocator;
     const pool = try Pool.create(gpa, std.testing.io, 3);
     defer pool.destroy();
-    const n = 5;
-    const R = 37;
+    const n = 40;
+    const R = 300;
     const C = 50;
     var prng = std.Random.DefaultPrng.init(3);
     const rnd = prng.random();
@@ -242,7 +275,9 @@ test "gemm: fwd, bwdX and dW against loops, BF16 and f32 weights, pooled or not"
     for (&x) |*v| v.* = rnd.floatNorm(f32);
     for (&dy) |*v| v.* = rnd.floatNorm(f32);
     const mb: Mat = .{ .enc = .bf16, .rows = R, .cols = C, .data = std.mem.sliceAsBytes(&wb) };
-    for ([_]?*Pool{ null, pool }) |pl| for ([_]Mat{ fm(R, C, &w), mb }) |m| {
+    for ([_]usize{ pos_split, 0 }) |ps| for ([_]?*Pool{ null, pool }) |pl| for ([_]Mat{ fm(R, C, &w), mb }) |m| {
+        pos_split = ps;
+        defer pos_split = 8 << 20;
         var y: [n * R]f32 = undefined;
         try fwd(gpa, pl, m, n, &x, &y);
         var dx: [n * C]f32 = @splat(1);

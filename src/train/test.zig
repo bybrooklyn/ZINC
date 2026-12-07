@@ -17,6 +17,7 @@ pub const Tiny = struct {
     ckpt: engine.Checkpoint,
     model: engine.Model,
     mtp: engine.Mtp,
+    json: []const u8, // its config.json
 
     pub fn init(t: *Tiny, gpa: std.mem.Allocator, sharpen: f32) !void {
         t.arena = std.heap.ArenaAllocator.init(gpa);
@@ -24,6 +25,7 @@ pub const Tiny = struct {
         var parsed = try std.json.parseFromSlice(std.json.Value, a, engine.testdata.config, .{});
         try parsed.value.object.getPtr("text_config").?.object.put(a, "indexer_budget", .{ .integer = 64 });
         const json = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+        t.json = json;
         t.base = engine.Checkpoint.init(gpa);
         try t.base.addSafetensors(try a.dupe(u8, engine.testdata.model));
         const bf = @import("../pack/safetensors.zig");
@@ -92,10 +94,10 @@ test "train head: forward matches the engine's draft logits" {
     }
 }
 
-fn lossOf(net: *const head.Net, gpa: std.mem.Allocator, w: data.Window, n: usize, k: usize, grad: bool) !f64 {
+fn lossOf(net: *const head.Net, gpa: std.mem.Allocator, pool: ?*engine.Pool, w: data.Window, n: usize, k: usize, grad: bool) !f64 {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
-    const c: nn.Ctx = .{ .gpa = gpa, .a = ar.allocator(), .pool = null };
+    const c: nn.Ctx = .{ .gpa = gpa, .a = ar.allocator(), .pool = pool };
     const H = net.cfg.hidden_size;
     const xf = try c.alloc(n * H);
     var f = try net.forward(c, n, w.hid, w.tok1, xf);
@@ -123,9 +125,17 @@ test "train head: gradients match finite differences" {
     for (net.lins()) |l| for (@constCast(l.b)) |*v| {
         v.* = rnd.floatNorm(f32) * 0.05;
     };
-    _ = try lossOf(&net, gpa, w, n, k, true);
+    // the pool (as mtp-tune runs) gives the same loss and gradients as one thread
+    const pool = try engine.Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    const l1 = try lossOf(&net, gpa, pool, w, n, k, true);
+    const pooled = try gpa.dupe(f32, net.grad);
+    defer gpa.free(pooled);
+    @memset(net.grad, 0);
+    try testing.expectApproxEqRel(l1, try lossOf(&net, gpa, null, w, n, k, true), 1e-5);
     const grad = try gpa.dupe(f32, net.grad);
     defer gpa.free(grad);
+    for (grad, pooled) |x, y| try testing.expectApproxEqAbs(x, y, 1e-5 + 1e-3 * @abs(x));
     // each trained group: fusion matrices, norms, every adapter's A and B
     var groups: std.ArrayList([2]usize) = .empty;
     defer groups.deinit(gpa);
@@ -158,20 +168,20 @@ test "train head: gradients match finite differences" {
         }
         const eps: f32 = 1e-2;
         for (net.theta, d) |*p, v| p.* += eps * v;
-        const up = try lossOf(&net, gpa, w, n, k, false);
+        const up = try lossOf(&net, gpa, null, w, n, k, false);
         for (net.theta, d) |*p, v| p.* -= 2 * eps * v;
-        const dn = try lossOf(&net, gpa, w, n, k, false);
+        const dn = try lossOf(&net, gpa, null, w, n, k, false);
         for (net.theta, d) |*p, v| p.* += eps * v;
         const got = (up - dn) / (2 * eps);
-        if (@abs(got - want) <= 0.05 * @abs(want) + 2e-6) continue;
-        std.debug.print("group at {d} len {d}: fd {d:.7} grad {d:.7}\n", .{ g[0], g[1], got, want });
+        if (@abs(got - want) <= 0.05 * @abs(want) + 2e-7) continue;
+        std.debug.print("group at {d} len {d}: fd {d:.9} grad {d:.9}\n", .{ g[0], g[1], got, want });
         bad += 1;
     }
     try testing.expectEqual(@as(usize, 0), bad);
 }
 
 /// n tokens sampled from the main model at temperature 0.8.
-fn sample(gpa: std.mem.Allocator, model: *const engine.Model, n: usize, seed: u64) ![]u32 {
+pub fn sample(gpa: std.mem.Allocator, model: *const engine.Model, n: usize, seed: u64) ![]u32 {
     var st = try engine.State.init(gpa, model);
     defer st.deinit();
     var prng = std.Random.DefaultPrng.init(seed);

@@ -88,7 +88,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return 1;
     };
     const dpath = o.data orelse try std.fmt.allocPrint(arena, "{s}.data", .{o.out.?});
-    if (o.threads == 0) o.threads = std.Thread.getCpuCount() catch 4;
+    if (o.threads == 0) o.threads = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     const pool = try engine.Pool.create(gpa, io, o.threads);
     defer pool.destroy();
     if (o.text) |t| collect(io, gpa, arena, o, t, dpath, pool, out) catch |e| {
@@ -156,4 +156,46 @@ fn train(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, o: Opts, 
     try write.write(io, gpa, &net, o.mtp.?, o.out.?);
     try out.print("zn mtp-tune: held-out KL {d:.4} -> {d:.4}, top-1 agreement {d:.2}% -> {d:.2}%; wrote '{s}'\n", .{ r.before.loss, r.after.loss, 100 * r.before.agree, 100 * r.after.agree, o.out.? });
     try out.flush();
+}
+
+test "mtp-tune: trains on stored windows from a model dir and writes a loadable head" {
+    const tt = @import("../train/test.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var t: tt.Tiny = undefined;
+    try t.init(gpa, 1);
+    defer t.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ std.testing.TmpDir.parent_dir_path, tmp.sub_path });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = t.json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = engine.testdata.model });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mtp.safetensors", .data = try @import("../engine/mtp.zig").tinyMtpFile(a, t.model.cfg) });
+    const text = try tt.sample(gpa, &t.model, 4 * 17, 3);
+    defer gpa.free(text);
+    {
+        var st = try engine.State.init(gpa, &t.model);
+        defer st.deinit();
+        const f = try tmp.dir.createFile(io, "d.bin", .{});
+        defer f.close(io);
+        var buf: [4096]u8 = undefined;
+        var fw = f.writer(io, &buf);
+        _ = try data.collect(gpa, &t.model, &st, text, 16, 8, &fw.interface, null);
+    }
+    const p = struct {
+        fn f(al: std.mem.Allocator, d: []const u8, name: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(al, "{s}/{s}", .{ d, name });
+        }
+    }.f;
+    var sink: std.Io.Writer.Allocating = .init(a);
+    const args = [_][]const u8{ "--model", dir, "--mtp", try p(a, dir, "mtp.safetensors"), "--out", try p(a, dir, "tuned.safetensors"), "--data", try p(a, dir, "d.bin"), "--steps", "3", "--lora", "2", "--threads", "2" };
+    try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, a, &args, &sink.writer));
+    var ck = engine.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addFile(io, try p(a, dir, "tuned.safetensors"));
+    var m = try engine.Mtp.init(gpa, &t.model, &ck);
+    m.deinit();
 }
