@@ -1374,23 +1374,31 @@ extern "C" __global__ void __launch_bounds__(256) k_attn_prep(float *proj, float
 }
 
 // Indexer score of each closed group (indexer.scoreGroups' sums); nothing under budget.
-extern "C" __global__ void __launch_bounds__(256) k_attn_score(const float *groups, const float *iq, const unsigned *meta,
+// A block takes 64 groups, a thread one (group, head); the keys staged in shared memory
+// (rows padded to D+1 floats against bank conflicts). Dynamic shared: 64(D+1) + ih(D+64).
+extern "C" __global__ void k_attn_score(const float *groups, const float *iq, const unsigned *meta,
     float *scores, unsigned ih, unsigned D, unsigned gsz, unsigned kb, float inv_sqrt_d) {
-    __shared__ float sq[1024];
-    unsigned ng = meta[0] / gsz;
-    if (ng <= kb) return;
-    for (unsigned i = threadIdx.x; i < ih * D; i += blockDim.x) sq[i] = iq[i];
+    extern __shared__ float sh[];
+    float *sk = sh, *sq = sk + 64 * (D + 1), *sd = sq + ih * D;
+    unsigned ng = meta[0] / gsz, g0 = blockIdx.x * 64;
+    if (ng <= kb || g0 >= ng) return;
+    unsigned rows = min(64u, ng - g0);
+    for (unsigned j = threadIdx.x; j < ih * D; j += blockDim.x) sq[j] = iq[j];
+    for (unsigned j = threadIdx.x; j < rows * D; j += blockDim.x) sk[j / D * (D + 1) + j % D] = groups[(size_t)g0 * D + j];
     __syncthreads();
-    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
-    if (g >= ng) return;
-    const float *key = groups + (size_t)g * D;
-    float sum = 0.f;
-    for (unsigned h = 0; h < ih; h++) {
+    unsigned gl = threadIdx.x & 63, h = threadIdx.x >> 6;
+    if (gl < rows) {
+        const float *q = sq + h * D, *k = sk + gl * (D + 1);
         float d = 0.f;
-        for (unsigned i = 0; i < D; i++) d = __fadd_rn(d, __fmul_rn(sq[h * D + i], key[i]));
-        sum = __fadd_rn(sum, fmaxf(d, 0.f));
+        for (unsigned i = 0; i < D; i++) d = __fadd_rn(d, __fmul_rn(q[i], k[i]));
+        sd[h * 64 + gl] = fmaxf(d, 0.f);
     }
-    scores[g] = __fmul_rn(sum, inv_sqrt_d);
+    __syncthreads();
+    if (threadIdx.x < rows) {
+        float sum = 0.f;
+        for (unsigned k = 0; k < ih; k++) sum = __fadd_rn(sum, sd[k * 64 + threadIdx.x]);
+        scores[g0 + threadIdx.x] = __fmul_rn(sum, inv_sqrt_d);
+    }
 }
 
 // Bits that order as the floats do (+0 and -0 as one).

@@ -29,8 +29,14 @@ pub const Dims = struct {
 
     /// Shapes the kernels handle.
     pub fn ok(m: Dims) bool {
-        return m.hd % 32 == 0 and m.hd <= 256 and m.nkv > 0 and m.nh % m.nkv == 0 and m.ih * m.D <= 1024 and
-            m.rot % 2 == 0 and m.rot <= @min(m.hd, m.D) and m.kb > 0 and m.gsz > 0;
+        return m.hd % 32 == 0 and m.hd <= 256 and m.nkv > 0 and m.nh % m.nkv == 0 and m.D <= 1024 and
+            m.ih > 0 and m.ih <= 16 and m.scoreSmem() <= 48 << 10 and m.rot % 2 == 0 and
+            m.rot <= @min(m.hd, m.D) and m.kb > 0 and m.gsz > 0;
+    }
+
+    /// Shared bytes of k_attn_score: 64 keys, the queries, the heads' dots.
+    fn scoreSmem(m: Dims) usize {
+        return 4 * (64 * (m.D + 1) + m.ih * (m.D + 64));
     }
 
     fn kvd(m: Dims) usize {
@@ -255,7 +261,7 @@ pub const AttnDev = struct {
         var inv: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(m.D)));
         var p1 = [_]?*anyopaque{ &g, &q, &me, &sc, &ih, &D, &gs, &kb, &inv };
         const ng = a.cap / m.gsz;
-        try a.gpu.launch(a.f[1], .{ @intCast(@max(1, (ng + 255) / 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        try a.gpu.launch(a.f[1], .{ @intCast(@max(1, (ng + 63) / 64)), 1, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(m.scoreSmem()), &p1);
         var p2 = [_]?*anyopaque{ &sc, &me, &se, &gs, &kb };
         try a.gpu.launch(a.f[2], .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, &p2);
     }
