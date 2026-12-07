@@ -1,8 +1,8 @@
 //! `zn bench experts --prefill-gpu`: prefill's streamed experts (engine/xpf.zig) without a
 //! model. 4 random layers in the real shapes and the file layout (~1.4 GB of RAM) stand in
-//! for 40; a 512-token chunk routes 8 of 256 experts a token. Times the copies alone, the
-//! kernels alone and both pipelined, pinned in place and through the pinned ring, and the
-//! CPU's batched kernels on the same layer (what a CPU share would cost).
+//! for 40; tokens route to 8 of 256 experts. First the experts alone at 512 tokens (copies,
+//! kernels, both pipelined; pinned in place and through the pinned ring), then whole chunks
+//! with a host sleep standing in for the trunk, against the CPU's batched kernels.
 const std = @import("std");
 const bpx = @import("../engine/bpx.zig");
 const moe = @import("../engine/moe.zig");
@@ -18,6 +18,18 @@ const K = 8;
 const N = 512;
 const LH = 4; // layers in RAM
 const L = 40; // layers a chunk
+const threads = 8; // the engine's default on a 16-thread CPU
+
+const Rig = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    gpu: *Gpu,
+    pool: *Pool,
+    layers: [L]?bpx.Layer,
+    xd: u64,
+    yd: u64,
+    cpu: Cpu,
+};
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     const gpu = Gpu.init(gpa, 0) catch {
@@ -31,93 +43,132 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     var prng = std.Random.DefaultPrng.init(5);
     const rnd = prng.random();
     rnd.bytes(bytes);
-    var held: [LH]bpx.Layer = undefined;
-    for (&held, 0..) |*h, li| {
-        h.* = try bpx.layerAt(gpa, bytes, lay, li, null);
+    var r: Rig = .{ .io = io, .gpa = gpa, .gpu = gpu, .pool = try Pool.create(gpa, io, threads), .layers = undefined, .xd = try gpu.allocF32(N * H), .yd = try gpu.allocF32(N * H), .cpu = try Cpu.init(gpa, rnd) };
+    defer r.pool.destroy();
+    for (0..LH) |li| {
+        const h = try bpx.layerAt(gpa, bytes, lay, li, null);
         for (h.gu) |g| @memset(g.scales_f16[0 .. g.rows * g.n_groups], @bitCast(@as(f16, 0.01)));
         for (h.dn) |d| @memset(d.scales_f16[0 .. d.rows * d.n_groups], @bitCast(@as(f16, 0.01)));
+        var i = li;
+        while (i < L) : (i += LH) r.layers[i] = h;
     }
-    var layers: [L]?bpx.Layer = undefined;
-    for (&layers, 0..) |*l, li| l.* = held[li % LH];
-    const b = try chunk(gpa, rnd);
     const xh = try gpa.alloc(f32, N * H);
     for (xh) |*v| v.* = rnd.floatNorm(f32);
-    const xd = try gpu.allocF32(N * H);
-    defer gpu.freeDev(xd);
-    const yd = try gpu.allocF32(N * H);
-    defer gpu.freeDev(yd);
-    try gpu.put(xd, xh);
+    try gpu.put(r.xd, xh);
     const layer_mb = @as(f64, @floatFromInt(lay.layerBytes())) / 1e6;
-    try out.print("prefill experts on the GPU: {d}-token chunk, {d} of {d} experts a token, {d:.0} MB a layer ({d} layers in RAM stand in for {d})\n", .{ N, K, E, layer_mb, LH, L });
-    var gpu_ms: f64 = 0;
+    try out.print("prefill experts on the GPU: {d} of {d} experts a token, {d:.0} MB a layer ({d} layers in RAM stand in for {d})\n", .{ K, E, layer_mb, LH, L });
+    const b = try chunk(gpa, rnd, N);
     for ([_]bool{ true, false }) |pin| {
         var o = xpf.Opts.fromEnv() orelse xpf.Opts{};
         o.pin = pin;
         o.cpu = 0;
-        const x = try xpf.XPf.init(gpa, gpu, io, &layers, E, H, I, K, N, o) orelse {
-            try out.writeAll("  refused: not enough VRAM for two pieces (ZINC_XPF_MB, ZINC_XPF_PIECE)\n");
-            return 1;
-        };
-        defer x.deinit();
-        if (pin and x.reg == null) try out.writeAll("  (could not page-lock the buffer: both runs use the pinned ring)\n");
-        try out.print("  {s}: {d} slots of {d} experts ({d} MB of VRAM)\n", .{ if (x.reg != null) "pinned in place" else "through a pinned ring", x.R, x.pe, x.R * x.slot_bytes >> 20 });
-        // copies alone: every piece of every layer, back to back on the copy stream
         var t0 = Gpu.now();
+        const x = try xpf.XPf.init(gpa, gpu, io, &r.layers, E, H, I, K, N, o) orelse return refused(out);
+        defer x.deinit();
+        const init_ms = ms(t0);
+        try out.print("  {d} tokens, {s}: {d} slots of {d} experts ({d} MB of VRAM), set up in {d:.0} ms\n", .{ N, if (x.reg != null) "pinned in place" else "through a pinned ring", x.R, x.pe, x.R * x.slot_bytes >> 20, init_ms });
+        t0 = Gpu.now();
         for (0..L * x.ppl) |g| {
-            // (the ring's jobs: at most 64 queued)
-            if (x.stager) |st| if (g >= 32) try st.wait(@intCast(g - 32));
+            if (x.stager) |st| if (g >= 32) try st.wait(@intCast(g - 32)); // (64 jobs queued at most)
             try x.issue(g);
         }
         if (x.stager) |st| try st.wait(@intCast(L * x.ppl - 1));
         try B.syncStream(x.copy);
         const copy = ms(t0) / L;
-        // kernels alone (whatever the slots hold)
-        x.skip_copy = true;
-        try layersOnce(x, &b, xd, yd); // warm-up
-        t0 = Gpu.now();
-        try layersOnce(x, &b, xd, yd);
-        const compute = ms(t0) / L;
-        // both, overlapped
+        x.skip_copy = true; // kernels alone, on whatever the slots hold
+        _ = try chunkMs(&r, x, &b, N, 0);
+        const compute = try chunkMs(&r, x, &b, N, 0) / L;
         x.skip_copy = false;
         x.cur = 0;
         x.issued = 0;
-        t0 = Gpu.now();
-        try layersOnce(x, &b, xd, yd);
-        const both = ms(t0) / L;
+        const both = try chunkMs(&r, x, &b, N, 0) / L;
         const overlap = (copy + compute - both) / @min(copy, compute);
-        try out.print("    a layer: copy {d:.2} ms ({d:.1} GB/s), kernels {d:.2} ms, pipelined {d:.2} ms (overlap {d:.0}%, {s}-bound)\n", .{ copy, layer_mb / copy, compute, both, 100 * std.math.clamp(overlap, 0, 1), if (copy > compute) "copy" else "compute" });
-        try out.print("    a {d}-token chunk's experts: {d:.0} ms, ~{d:.0} tok/s (the trunk not counted; it runs under the copies)\n", .{ N, both * L, N / (both * L / 1e3) });
-        if (pin or gpu_ms == 0) gpu_ms = both;
+        try out.print("    a layer: copy {d:.2} ms ({d:.1} GB/s), kernels {d:.2} ms, pipelined {d:.2} ms (overlap {d:.0}%, {s}-bound): ~{d:.0} tok/s for the experts alone\n", .{ copy, layer_mb / copy, compute, both, 100 * std.math.clamp(overlap, 0, 1), if (copy > compute) "copy" else "compute", N / (both * L / 1e3) });
         try out.flush();
     }
-    const cpu = try cpuLayer(io, gpa, held[0], &b);
-    const f = gpu_ms / (gpu_ms + cpu);
-    try out.print("  CPU batched kernels, same layer, 16 threads: {d:.1} ms; ZINC_XPF_CPU={d:.2} would balance them (~{d:.0} tok/s)\n", .{ cpu, f, N / (gpu_ms * (1 - f) * L / 1e3) });
-    try out.flush();
+    try sweep(&r, rnd, out);
     return 0;
+}
+
+/// Whole chunks, tok/s: a host sleep for the trunk (ZINC_XPF_BENCH_TRUNK ms a layer at 512
+/// tokens, default 35, in proportion below), then the experts.
+fn sweep(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
+    const t512: f64 = if (std.c.getenv("ZINC_XPF_BENCH_TRUNK")) |v| std.fmt.parseFloat(f64, std.mem.span(v)) catch 35 else 35;
+    try out.print("  chunks, tok/s, with a {d:.0} ms trunk a layer at 512 tokens (a host sleep, in proportion):\n", .{t512});
+    try out.writeAll("    tokens  CPU only       GPU  GPU+CPU 0.25  GPU+CPU 0.5  GPU, a layer's ring\n");
+    const cfgs = [_]struct { cpu: f32, mb: ?u64 }{ .{ .cpu = 0, .mb = null }, .{ .cpu = 0.25, .mb = null }, .{ .cpu = 0.5, .mb = null }, .{ .cpu = 0, .mb = 420 } };
+    for ([_]usize{ 128, 256, 512 }) |n| {
+        const b = try chunk(r.gpa, rnd, n);
+        const trunk = t512 * @as(f64, @floatFromInt(n)) / N;
+        var t0 = Gpu.now();
+        for (0..L) |li| {
+            try sleep(r.io, trunk);
+            r.cpu.run(r.pool, r.layers[li].?, &b, 0, E);
+        }
+        try out.print("    {d:>6} {d:>9.0}", .{ n, tps(n, ms(t0)) });
+        for (cfgs) |cf| {
+            var o = xpf.Opts.fromEnv() orelse xpf.Opts{};
+            o.cpu = cf.cpu;
+            if (cf.mb) |mb| o.mb = mb;
+            const x = try xpf.XPf.init(r.gpa, r.gpu, r.io, &r.layers, E, H, I, K, N, o) orelse {
+                _ = try refused(out);
+                return;
+            };
+            defer x.deinit();
+            _ = try chunkMs(r, x, &b, n, trunk);
+            t0 = Gpu.now();
+            const t = try chunkMs(r, x, &b, n, trunk);
+            try out.print(" {d:>9.0}    ", .{tps(n, t)});
+            if (cf.mb != null) try out.print(" (R={d})", .{x.R});
+        }
+        try out.writeAll("\n");
+        try out.flush();
+    }
+    try out.writeAll("  (one run each; the RAM the CPU reads is the RAM the copies read)\n");
+    try out.flush();
+}
+
+fn refused(out: *std.Io.Writer) !u8 {
+    try out.writeAll("  refused: not enough VRAM for two pieces (ZINC_XPF_MB, ZINC_XPF_PIECE)\n");
+    try out.flush();
+    return 1;
 }
 
 fn ms(t0: u64) f64 {
     return @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e6;
 }
 
-fn layersOnce(x: *xpf.XPf, b: *const moe.Batch, xd: u64, yd: u64) !void {
-    try x.begin();
-    for (0..L) |li| {
-        try x.launch(li, b, N, xd);
-        try x.finish(N, yd, false);
-    }
-    try B.syncStream(x.gpu.stream);
+fn tps(n: usize, chunk_ms: f64) f64 {
+    return @as(f64, @floatFromInt(n)) / (chunk_ms / 1e3);
 }
 
-/// A chunk routed to K distinct random experts a token.
-fn chunk(gpa: std.mem.Allocator, rnd: std.Random) !moe.Batch {
+fn sleep(io: std.Io, t_ms: f64) !void {
+    if (t_ms > 0) try std.Io.sleep(io, .fromNanoseconds(@intFromFloat(t_ms * 1e6)), .awake);
+}
+
+/// ms for L layers of n tokens as prefill_dev runs them: trunk (a sleep), launch, the CPU's
+/// share, finish, and the next layer's wait.
+fn chunkMs(r: *Rig, x: *xpf.XPf, b: *const moe.Batch, n: usize, trunk: f64) !f64 {
+    const t0 = Gpu.now();
+    try x.begin();
+    for (0..L) |li| {
+        try sleep(r.io, trunk);
+        try x.launch(li, b, n, r.xd);
+        if (x.eg < E) r.cpu.run(r.pool, r.layers[li].?, b, x.eg, E);
+        try x.finish(n, r.yd, x.eg < E);
+        try B.syncStream(r.gpu.stream);
+    }
+    return ms(t0);
+}
+
+/// n tokens routed to K distinct random experts each.
+fn chunk(gpa: std.mem.Allocator, rnd: std.Random, n: usize) !moe.Batch {
     var b: moe.Batch = undefined;
-    b.sel = try gpa.alloc(u32, N * K);
-    b.wts = try gpa.alloc(f32, N * K);
-    b.order = try gpa.alloc(u32, N * K);
+    b.sel = try gpa.alloc(u32, n * K);
+    b.wts = try gpa.alloc(f32, n * K);
+    b.order = try gpa.alloc(u32, n * K);
     b.start = try gpa.alloc(u32, E + 1);
-    for (0..N) |t| {
+    for (0..n) |t| {
         var i: usize = 0;
         while (i < K) {
             const e = rnd.uintLessThan(u32, E);
@@ -127,32 +178,36 @@ fn chunk(gpa: std.mem.Allocator, rnd: std.Random) !moe.Batch {
             i += 1;
         }
     }
-    moe.sortSlots(&b, N * K, E);
+    moe.sortSlots(&b, n * K, E);
     return b;
 }
 
-/// ms for the CPU's batched kernels over one layer of the chunk (as moe.bpBatch runs it).
-fn cpuLayer(io: std.Io, gpa: std.mem.Allocator, l: bpx.Layer, b: *const moe.Batch) !f64 {
+/// The CPU's batched kernels over a chunk's slots of some experts (as moe.bpBatch runs them).
+const Cpu = struct {
     const G = H / 128 + 1;
-    const aqx = try gpa.alignedAlloc(i8, .@"64", N * H);
-    const sumx = try gpa.alloc(i32, N * G);
-    const scx = try gpa.alloc(f32, N);
-    const slot_y = try gpa.alloc(f32, N * K * H);
-    var x: [H]f32 = undefined;
-    var prng = std.Random.DefaultPrng.init(6);
-    for (0..N) |t| {
-        for (&x) |*v| v.* = prng.random().floatNorm(f32);
-        scx[t] = bpx.quantAct(&x, aqx[t * H ..][0..H], sumx[t * G ..][0 .. H / 128]);
+    aqx: []i8,
+    sumx: []i32,
+    scx: []f32,
+    slot_y: []f32,
+
+    fn init(gpa: std.mem.Allocator, rnd: std.Random) !Cpu {
+        const c: Cpu = .{ .aqx = try gpa.alignedAlloc(i8, .@"64", N * H), .sumx = try gpa.alloc(i32, N * G), .scx = try gpa.alloc(f32, N), .slot_y = try gpa.alloc(f32, N * K * H) };
+        var x: [H]f32 = undefined;
+        for (0..N) |t| {
+            for (&x) |*v| v.* = rnd.floatNorm(f32);
+            c.scx[t] = bpx.quantAct(&x, c.aqx[t * H ..][0..H], c.sumx[t * G ..][0 .. H / 128]);
+        }
+        return c;
     }
+
     const Job = struct {
+        c: *const Cpu,
         l: bpx.Layer,
         b: *const moe.Batch,
-        aqx: []const i8,
-        sumx: []const i32,
-        scx: []const f32,
-        slot_y: []f32,
-        fn work(p: *anyopaque, e: usize) void {
+        lo: usize,
+        fn work(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
+            const e = j.lo + i;
             const M = bpx.max_tokens;
             var ap: [M][*]const i8 = undefined;
             var sp: [M][*]const i32 = undefined;
@@ -161,23 +216,21 @@ fn cpuLayer(io: std.Io, gpa: std.mem.Allocator, l: bpx.Layer, b: *const moe.Batc
             var slots = j.b.order[j.b.start[e]..j.b.start[e + 1]];
             while (slots.len > 0) {
                 const nt = @min(slots.len, M);
-                for (slots[0..nt], 0..) |slot, i| {
+                for (slots[0..nt], 0..) |slot, s| {
                     const t = slot / K;
-                    ap[i] = j.aqx[t * H ..].ptr;
-                    sp[i] = j.sumx[t * G ..].ptr;
-                    sc[i] = j.scx[t];
-                    yp[i] = j.slot_y[slot * H ..].ptr;
+                    ap[s] = j.c.aqx[t * H ..].ptr;
+                    sp[s] = j.c.sumx[t * G ..].ptr;
+                    sc[s] = j.c.scx[t];
+                    yp[s] = j.c.slot_y[slot * H ..].ptr;
                 }
                 bpx.expertTokens(j.l, e, ap[0..nt], sp[0..nt], sc[0..nt], I, yp[0..nt]);
                 slots = slots[nt..];
             }
         }
     };
-    const pool = try Pool.create(gpa, io, 16);
-    defer pool.destroy();
-    var job: Job = .{ .l = l, .b = b, .aqx = aqx, .sumx = sumx, .scx = scx, .slot_y = slot_y };
-    pool.run(E, &job, Job.work); // warm-up
-    const t0 = Gpu.now();
-    for (0..3) |_| pool.run(E, &job, Job.work);
-    return ms(t0) / 3;
-}
+
+    fn run(c: *const Cpu, pool: *Pool, l: bpx.Layer, b: *const moe.Batch, lo: usize, hi: usize) void {
+        var job: Job = .{ .c = c, .l = l, .b = b, .lo = lo };
+        pool.run(hi - lo, &job, Job.work);
+    }
+};

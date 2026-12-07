@@ -148,7 +148,7 @@ fn grantMin(min: u64, _: u64) u64 {
     return min;
 }
 
-test "the GEMMs decode the tiles exactly; two ring slots from the planner still stream" {
+test "the GEMMs decode the tiles exactly; the smallest ring the planner can grant streams" {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
@@ -162,7 +162,7 @@ test "the GEMMs decode the tiles exactly; two ring slots from the planner still 
     defer xpf.planner = null;
     const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3 })).?;
     defer x.deinit();
-    try testing.expectEqual(@as(usize, 2), x.R);
+    try testing.expectEqual(x.ppl, x.R); // the floor: a layer
     const c = try chunk(a, rnd, N);
     const l = r.layers[0].?;
     _ = try run(gpu, x, a, r, c, N, 0);
@@ -231,24 +231,21 @@ test "widened tiny model: a GPU-resident prefill with streamed experts matches t
     var cpu = try mz.State.init(gpa, &model);
     defer cpu.deinit();
     const want = try a.dupe(f32, (try model.prefill(&cpu, &toks, true, null)).?);
-    xpf.Opts.override = .{ .min_tokens = 4, .piece = 5, .mb = 64 };
     defer xpf.Opts.override = null;
-    var g = try mz.State.init(gpa, &model);
-    defer g.deinit();
-    g.gpu = gpu;
-    g.trunk = dev;
-    g.prefill_chunk = 6; // chunks of 6, 6 and 2 (the last on the CPU)
-    const got = (try model.prefill(&g, &toks, true, null)).?;
-    try testing.expect(dev.xpf != null);
-    const kl = @import("kld.zig").kl(want, got);
-    // the same resident prefill with the experts on the CPU, for scale
-    xpf.Opts.override = .{ .min_tokens = 1000 };
-    var g0 = try mz.State.init(gpa, &model);
-    defer g0.deinit();
-    g0.gpu = gpu;
-    g0.trunk = dev;
-    g0.prefill_chunk = 6;
-    const kl0 = @import("kld.zig").kl(want, (try model.prefill(&g0, &toks, true, null)).?);
-    std.debug.print("widened tiny resident prefill vs CPU prefill: KL {e:.2} streamed experts, {e:.2} CPU experts\n", .{ kl, kl0 });
-    try testing.expect(kl < 1e-3);
+    // streamed experts, all of them and half (the rest on the CPU beside), then none, for scale
+    var kls: [3]f64 = undefined;
+    for ([_]f32{ 0, 0.5, -1 }, &kls) |share, *kl| {
+        xpf.Opts.override = if (share < 0) .{ .min_tokens = 1000 } else .{ .min_tokens = 4, .piece = 5, .mb = 64, .cpu = share };
+        if (dev.xpf) |x| x.deinit();
+        dev.xpf = null;
+        var g = try mz.State.init(gpa, &model);
+        defer g.deinit();
+        g.gpu = gpu;
+        g.trunk = dev;
+        g.prefill_chunk = 6; // chunks of 6, 6 and 2 (the last on the CPU)
+        kl.* = @import("kld.zig").kl(want, (try model.prefill(&g, &toks, true, null)).?);
+        try testing.expectEqual(share >= 0, dev.xpf != null);
+    }
+    std.debug.print("widened tiny resident prefill vs CPU prefill: KL {e:.2} streamed experts, {e:.2} half streamed, {e:.2} CPU experts\n", .{ kls[0], kls[1], kls[2] });
+    try testing.expect(kls[0] < 1e-3 and kls[1] < 1e-3);
 }

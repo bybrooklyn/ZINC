@@ -11,6 +11,7 @@ const Gpu = @import("gpu.zig").Gpu;
 const bpx = @import("bpx.zig");
 const moe = @import("moe.zig");
 const Stager = @import("xpf_stage.zig").Stager;
+const diag = @import("diag.zig");
 
 const Ptr = hal.DevPtr;
 const TN = 32; // slots a work item (matvec.cu XP_TN)
@@ -20,10 +21,10 @@ const rot_max = 2048; // matvec.cu ROT_MAX
 /// Hook for the VRAM placement planner: bytes granted (refused if below `min`). Unset:
 /// free VRAM less `reserve`.
 pub var planner: ?*const fn (min: u64, want: u64) u64 = null;
-const reserve: u64 = 512 << 20;
+const reserve: u64 = 300 << 20;
 
 pub const Opts = struct {
-    min_tokens: usize = 128, // ZINC_XPF_MIN
+    min_tokens: usize = 256, // ZINC_XPF_MIN (zn bench experts --prefill-gpu)
     piece: usize = 32, // experts a piece, ZINC_XPF_PIECE
     cpu: f32 = 0, // share of experts left to the CPU, ZINC_XPF_CPU
     pin: bool = true, // page-lock the experts' RAM; ZINC_XPF_PIN=0 copies through a pinned ring
@@ -98,10 +99,10 @@ pub const XPf = struct {
     /// streams or the budget refuses. `io` runs the pinned ring when pinning fails.
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, io: ?std.Io, layers: []const ?bpx.Layer, E: usize, H: usize, I: usize, k: usize, cap: usize, o: Opts) !?*XPf {
         const P = cap * k;
-        if (P == 0 or P > 65535 or H % 128 != 0 or I % 128 != 0) return null;
+        if (P == 0 or P > 65535 or H % 128 != 0 or I % 128 != 0) return refuse("chunk or expert shape out of range");
         const per = [4]usize{ 2 * I / 8 * (H / 128) * 384, 2 * I * (H / 128) * 2, H / 8 * (I / 128) * 512, H * (I / 128) * 2 };
         const eg = E - @as(usize, @intFromFloat(@round(o.cpu * @as(f32, @floatFromInt(E)))));
-        if (eg == 0) return null;
+        if (eg == 0) return refuse("every expert on the CPU (ZINC_XPF_CPU=1)");
         const pe = @min(o.piece, eg);
         const ppl = (eg + pe - 1) / pe;
         const slot_bytes = pe * (per[0] + per[1] + per[2] + per[3]);
@@ -109,10 +110,15 @@ pub const XPf = struct {
         const tab_words = 4 * wmax + 3 * P;
         const act = P / k * (H + H / 16) + P * (8 * I + I + I / 16 + 4 * H) + 4 * tab_words + 4;
         const want_r = @min(2 * ppl, max_ring);
-        const min = act + 2 * slot_bytes;
+        // a ring of less than a layer leaves most copies outside the trunk: slower than the
+        // CPU in the bench below 512 tokens
+        const min = act + @max(2, @min(ppl, max_ring)) * slot_bytes;
         const want = act + want_r * slot_bytes;
         const got: u64 = if (planner) |p| p(min, want) else if (o.mb) |mb| mb << 20 else gpu.freeVram() -| reserve;
-        if (got < min) return null;
+        if (got < min) {
+            diag.set("{d} MB of VRAM for the ring and buffers, {d} MB granted", .{ min >> 20, got >> 20 });
+            return null;
+        }
         const R: usize = @intCast(@min(want_r, (got - act) / slot_bytes));
 
         const x = try gpa.create(XPf);
@@ -129,7 +135,7 @@ pub const XPf = struct {
         }
         if (n == 0 or (!o.pin and io == null)) {
             x.deinit();
-            return null;
+            return refuse("no layer's experts in the streamable formats");
         }
         x.spans = try gpa.alloc(Spans, n);
         x.seeds = try gpa.alloc(?[2]u32, n);
@@ -159,7 +165,7 @@ pub const XPf = struct {
         if (x.reg == null) {
             const i = io orelse {
                 x.deinit();
-                return null;
+                return refuse("cannot page-lock the experts, and no thread pool for the pinned ring");
             };
             x.stager = try Stager.init(gpa, i, x.copy);
         }
@@ -377,6 +383,11 @@ pub const XPf = struct {
         try x.gpu.launch(x.k_[6], .{ @intCast((n * x.H + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
     }
 };
+
+fn refuse(why: []const u8) ?*XPf {
+    diag.set("{s}", .{why});
+    return null;
+}
 
 /// The four spans of a layer in the file's formats (BP3 gate_up, Q4 down, no zeros), or null.
 fn spansOf(l: bpx.Layer, E: usize, H: usize, I: usize) ?Spans {

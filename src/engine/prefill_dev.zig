@@ -282,9 +282,13 @@ fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
     if (m.layers.len > layers.len) return null;
     for (m.layers, layers[0..m.layers.len]) |*l, *o2| o2.* = if (l.moe.bp) |bp| bp else null;
     const io: ?std.Io = if (st.pool) |p| p.io else null;
-    d.xpf = xpf.XPf.init(d.gpa, d.gpu, io, layers[0..m.layers.len], c.num_experts, c.hidden_size, c.moe_inter, c.top_k, cap, o) catch null;
+    d.xpf = xpf.XPf.init(d.gpa, d.gpu, io, layers[0..m.layers.len], c.num_experts, c.hidden_size, c.moe_inter, c.top_k, cap, o) catch |e| blk: {
+        @import("diag.zig").set("{s}", .{@errorName(e)});
+        break :blk null;
+    };
     const x = d.xpf orelse {
         d.xpf_off = true;
+        if (!@import("builtin").is_test) std.debug.print("prefill experts stay on the CPU: {s}\n", .{@import("diag.zig").last});
         return null;
     };
     x.min_tokens = o.min_tokens;
