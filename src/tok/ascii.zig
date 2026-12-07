@@ -73,14 +73,59 @@ fn replacement(cp: u21) ?[]const u8 {
         0x014B => "n",
         0x0126 => "H",
         0x0127 => "h",
+        0x2039 => "<",
+        0x203A => ">",
+        0x00A9 => "(c)",
+        0x00AE => "(R)",
+        0x2122 => "(TM)",
+        0x00B1 => "+/-",
+        0x2248 => "~=",
+        0x00BC => "1/4",
+        0x00BD => "1/2",
+        0x00BE => "3/4",
+        0x00B9 => "1",
+        0x00B2 => "2",
+        0x00B3 => "3",
+        0x20AC => "EUR",
+        0x00A3 => "GBP",
+        0x00A5 => "JPY",
+        0x00A2 => "c",
+        0x2023, 0x25CF, 0x25E6, 0x25AA, 0x25A0 => "*",
+        0x2043 => "-",
+        0xFB00 => "ff",
+        0xFB01 => "fi",
+        0xFB02 => "fl",
+        0xFB03 => "ffi",
+        0xFB04 => "ffl",
+        0xFB05, 0xFB06 => "st",
         else => null,
     };
     if (special) |s| return s;
+    if (cp >= 0xFF01 and cp <= 0xFF5E) return printable[cp - 0xFF01 + 1 ..][0..1]; // fullwidth forms
+    if (cp >= 0x2500 and cp <= 0x257F) return boxChar(cp);
     if (cp >= 0xC0 and cp <= 0xFF) return base(latin1, cp - 0xC0);
     if (cp >= 0x100 and cp <= 0x17F) return base(latin_a, cp - 0x100);
     if (cp >= 0x180 and cp < 0x250) return base(latin_b, cp - 0x180);
     if (cp >= 0x1E00 and cp < 0x1F00) return base(latin_additional, cp - 0x1E00);
     return null;
+}
+
+const printable = blk: {
+    var t: [95]u8 = undefined;
+    for (&t, 0..) |*c, i| c.* = 0x20 + i;
+    break :blk t;
+};
+
+/// Box drawing: horizontal lines become '-', vertical '|', diagonals '/' '\' 'X', the rest '+'.
+fn boxChar(cp: u21) []const u8 {
+    return switch (cp) {
+        0x2500, 0x2501, 0x2504, 0x2505, 0x2508, 0x2509, 0x254C, 0x254D, 0x2550, 0x2574, 0x2576, 0x2578, 0x257A, 0x257C, 0x257E => "-",
+        0x2502, 0x2503, 0x2506, 0x2507, 0x250A, 0x250B, 0x254E, 0x254F, 0x2551, 0x2575, 0x2577, 0x2579, 0x257B, 0x257D, 0x257F => "|",
+        0x2571 => "/",
+        0x2572 => "\\",
+        0x2573 => "X",
+        else => "+",
+    };
 }
 
 fn base(comptime table: []const u8, i: u21) ?[]const u8 {
@@ -144,6 +189,9 @@ test "filter keeps ASCII, transliterates punctuation and accents, drops the rest
         .{ "日本語 text 🎉 e\u{301}", " text  e" },
         .{ "bell\x07 nul\x00 del\x7f", "bell nul del" },
         .{ "cut \xe2\x82", "cut " },
+        .{ "ＡＢＣ（１）！ ﬁle ﬂow", "ABC(1)! file flow" },
+        .{ "┌─┬─┐\n│a│b│\n╰─┴─╯", "+-+-+\n|a|b|\n+-+-+" },
+        .{ "© ® ™ ½ ± ≈ x² €5 £3 ‹a› ● b", "(c) (R) (TM) 1/2 +/- ~= x2 EUR5 GBP3 <a> * b" },
     };
     for (cases) |c| {
         const got = try filter(alloc, c[0]);
