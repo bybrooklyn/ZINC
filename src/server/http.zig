@@ -2037,6 +2037,43 @@ test "health says warming, with progress, while the experts move into RAM" {
     try std.testing.expect(std.mem.startsWith(u8, d.body, "{\"status\":\"ok\""));
 }
 
+test "health is valid JSON with slots, the governor (before and after a reading) and warming" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var sl = try Slots.init(alloc, &model, .{}, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try @import("../gov/sample.zig").fakeRoot(io, tmp.dir);
+    var rb: [128]u8 = undefined;
+    const S = struct {
+        fn vram() ?u64 {
+            return 5 << 30;
+        }
+    };
+    var g = Governor.init(io, .{ .root = try std.fmt.bufPrint(&rb, ".zig-cache/tmp/{s}", .{tmp.sub_path}), .vram_free = S.vram });
+    defer g.deinit();
+    const warm = engine.warm;
+    defer warm.reset();
+    const fake: [4096]u8 = @splat(0);
+    for (0..4) |i| {
+        if (i == 1) g.tick(false, 10_000);
+        if (i == 2) warm.plan(&fake, .copy);
+        const cfg: ServerConfig = .{ .slots = &sl, .governor = if (i < 3) &g else null };
+        const h = try handleRequest(alloc, cfg, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        defer alloc.free(h.body);
+        const v = try std.json.parseFromSlice(std.json.Value, alloc, h.body, .{});
+        defer v.deinit();
+        try std.testing.expect(v.value.object.get("sessions") != null);
+        try std.testing.expectEqual(i < 3, v.value.object.get("memory") != null);
+    }
+}
+
 test "HTTP router: health, models, 503 without model, and SSE streaming" {
     const alloc = std.testing.allocator;
     const h = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
