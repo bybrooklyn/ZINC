@@ -18,6 +18,10 @@ pub const Drafter = struct {
 pub const Options = struct {
     drafter: Drafter,
     max_draft: usize = 4,
+    /// Rounds without drafts (plain steps) for `pause` rounds whenever the running share
+    /// of drafts accepted falls under this (0: never).
+    min_accept: f32 = 0,
+    pause: u32 = 16,
 };
 
 pub const Stats = struct {

@@ -234,6 +234,14 @@ test "speculative turns replay the device step's graphs rather than record them 
         gpa.free(try s.generate(gpa, &prompt, 24, null, .{}));
         g.* = rig.gpu.rerecords - rr;
     }
+    // a gate that pauses drafting: plain device steps between, the same tokens
+    var g = try rig.session(gpa, dev);
+    defer g.deinit();
+    g.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 2, .min_accept = 0.99, .pause = 3 };
+    const got = try g.generate(gpa, &prompt, 24, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u32, cont, got);
+    try testing.expect(g.spec_stats.drafted > 0 and g.spec_stats.drafted < g.spec_stats.rounds); // paused rounds draft nothing
     std.debug.print("speculative turns, graph re-records: {any}\n", .{growth});
     if (rig.gpu.graphs_on) try testing.expect(growth[2] <= 2);
     try testing.expect(!rig.gpu.failed);

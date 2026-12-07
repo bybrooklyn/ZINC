@@ -195,7 +195,9 @@ pub const Mtp = struct {
         self.head.?.setPool(pool);
         self.head.?.state.gpu = gpu;
         self.drafter = try qwen4.spec.MtpDrafter.init(gpa, &self.head.?);
-        return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else 2 };
+        // Q4Z_SPEC_MIN_ACCEPT=0.5: plain steps while fewer drafts are accepted (default off)
+        const min: f32 = if (std.c.getenv("Q4Z_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
+        return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else 2, .min_accept = min };
     }
 
     pub fn deinit(self: *Mtp, gpa: std.mem.Allocator) void {

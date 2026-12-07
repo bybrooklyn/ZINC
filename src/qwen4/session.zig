@@ -269,12 +269,14 @@ pub const Session = struct {
         try on_token(ctx, last);
         self.tokens_generated += 1;
         var produced: usize = 1;
+        var gate: Gate = .{};
         while (produced < budget) {
             const out = tokens[1..][0..@min(cap, budget - produced - 1)];
             const history_len = self.history.items.len;
             try self.history.ensureUnusedCapacity(self.gpa, out.len + 1);
             self.history.appendAssumeCapacity(last);
-            const proposed = if (out.len > 0) options.drafter.propose(options.drafter.ctx, self.history.items, out) else 0;
+            const proposed = if (out.len > 0 and gate.paused == 0) options.drafter.propose(options.drafter.ctx, self.history.items, out) else 0;
+            gate.paused -|= 1;
             self.history.shrinkRetainingCapacity(history_len);
             if (proposed > out.len) return error.InvalidDraftCount;
 
@@ -289,6 +291,7 @@ pub const Session = struct {
             self.spec_stats.rounds += 1;
             self.spec_stats.drafted += proposed;
             self.spec_stats.accepted += round.accepted;
+            if (proposed > 0) gate.score(options, round.accepted, proposed);
             for (tokens[1 .. round.consumed + 1]) |token| {
                 if (self.isStop(token, stop_id)) return produced;
                 try on_token(ctx, token);
@@ -302,6 +305,19 @@ pub const Session = struct {
     }
 
     const Round = struct { consumed: usize, accepted: usize };
+
+    /// Drafting pauses while the running share of drafts accepted is under min_accept.
+    const Gate = struct {
+        rate: f32 = 1,
+        paused: u32 = 0,
+        fn score(g: *Gate, o: spec.Options, accepted: usize, proposed: usize) void {
+            const r = @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(proposed));
+            g.rate = 0.7 * g.rate + 0.3 * r;
+            if (g.rate >= o.min_accept) return;
+            g.paused = o.pause;
+            g.rate = o.min_accept; // a clean slate after the pause
+        }
+    };
 
     fn verifyRound(
         self: *Session,
