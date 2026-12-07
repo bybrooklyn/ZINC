@@ -716,7 +716,7 @@ pub const Dev = struct {
                 @memset(d.host_y, 0);
                 try gpu.put(d.y, d.host_y);
                 try xc.addInto(d.y);
-            } else if (d.xc != null and m.bp != null and !st.bf16_experts and xs != null) {
+            } else if (d.xc != null and d.xc.?.quota > 0 and m.bp != null and !st.bf16_experts and xs != null) {
                 // cached experts run on the GPU while the CPU runs the rest
                 const xc = d.xc.?;
                 var hs: [xcache.max_hits]u32 = undefined;

@@ -175,7 +175,7 @@ pub const AttnDev = struct {
 
     /// ready for n tokens from st.pos (a speculative round).
     pub fn readyFor(a: *AttnDev, st: *const State, n: usize) bool {
-        if (st.kv_f32 or st.kv_codec != .bf16 or a.off) return false;
+        if (st.kv_f32 or st.kv_codec != .bf16 or a.off or max_cap == 0) return false;
         if (!a.stale and a.st == st and a.pos == st.pos and st.pos + n <= a.cap) return true;
         a.build(st, n) catch |e| {
             a.dropMirror();

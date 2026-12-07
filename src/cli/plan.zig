@@ -24,7 +24,8 @@ pub fn sizesOf(model: *const engine.Model, experts_file: u64) placement.Sizes {
         .mirror_align = 8 * m.gsz,
         .mtp_dense = int8 / @max(1, model.layers.len) + 2 * c.hidden_size * c.hidden_size,
         .mtp_tok = m.tokBytes(),
-        .slot = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter),
+        // only bitplane experts can be cached or resident
+        .slot = if (model.layers.len > 0 and model.layers[0].moe.bp != null) xcache.XCache.slotBytes(c.hidden_size, c.moe_inter) else 0,
         .layers = model.layers.len,
         .experts = c.num_experts,
         .experts_file = experts_file,
