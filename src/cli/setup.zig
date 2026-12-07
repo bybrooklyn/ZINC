@@ -178,7 +178,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, ram_gib
     const lock = memlockBytes();
     const lock_ok = lock >= 14 << 30;
     try out.print("  {s}memlock limit   {s}\n", .{ mark(lock_ok), if (lock_ok) "high enough to lock the experts" else "too low: experts are copied into RAM at start (6 s) instead of locked" });
-    if (!lock_ok) try out.print("  {s}raise it: add `{s} - memlock unlimited` to /etc/security/limits.conf, log in again{s}\n", .{ dim, std.mem.span(std.c.getenv("USER") orelse "you"), reset });
+    if (!lock_ok) try out.print("  {s}raise it: add `{s} - memlock 16777216` (16 GiB, in KiB) to /etc/security/limits.conf, log in again{s}\n", .{ dim, std.mem.span(std.c.getenv("USER") orelse "you"), reset });
 
     // context: the model handles 1M tokens natively; the KV cache costs RAM per token
     try out.print("\n{s}Context length{s} {s}(native up to 1M tokens; the KV cache takes 20 KiB of RAM a token, on top of the model){s}\n", .{ cyan, reset, dim, reset });

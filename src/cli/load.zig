@@ -44,7 +44,7 @@ pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []con
         try out.print("q4z: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
     };
-    const bytes = if (try lockExperts(mapped, out)) mapped else toRam(ckpt, mapped, out) catch mapped;
+    const bytes = if (try lockExperts(mapped, out)) mapped else toRam(io, ckpt, mapped, out) catch mapped;
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
         qwen4.bpx.attach(m, bytes) catch |e| {
             try out.print("q4z: cannot use '{s}': {s}\n", .{ path, qwen4.diag.last });
@@ -87,12 +87,19 @@ pub fn name(f: Format) []const u8 {
 /// them) and drop the file's page cache. File pages get unmapped and dropped under memory
 /// pressure, thousands of refaults a token; hot anonymous pages stay (decode 4-8 -> 12-23
 /// tok/s on the loaded desktop, 6 s at startup). Q4Z_EXPERTS_RAM=0 keeps the file mapping,
-/// =1 copies even on a small machine; by default only with file + 8 GB of RAM.
+/// =1 copies even on a small machine; by default only when available RAM (cgroup limit
+/// included) holds the file + 4 GB, so other programs are not pushed to swap.
 /// The whole mapping goes to `ckpt`, which unmaps it with the file mappings.
-fn toRam(ckpt: *qwen4.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
+fn toRam(io: std.Io, ckpt: *qwen4.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
     if (std.c.getenv("Q4Z_EXPERTS_RAM")) |v| {
         if (std.mem.eql(u8, std.mem.span(v), "0")) return error.Off;
-    } else if (totalRam() < file.len + (8 << 30)) return error.Off;
+    } else {
+        const avail = availableRam(io);
+        if (avail < file.len + (4 << 30)) {
+            try out.print("q4z: experts stay file-mapped: {d:.1} GiB of RAM available (Q4Z_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)});
+            return error.Off;
+        }
+    }
     const huge = 2 << 20;
     const len = std.mem.alignForward(usize, file.len, huge);
     const raw = try std.posix.mmap(null, len + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
@@ -127,10 +134,58 @@ fn toRam(ckpt: *qwen4.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]cons
     return dst[0..file.len];
 }
 
-fn totalRam() u64 {
-    var info: std.os.linux.Sysinfo = undefined;
-    if (std.os.linux.sysinfo(&info) != 0) return 0;
-    return @as(u64, info.totalram) * info.mem_unit;
+/// MemAvailable, capped by the cgroup v2 headroom (memory.max - memory.current); 0 if unknown.
+fn availableRam(io: std.Io) u64 {
+    const cwd = std.Io.Dir.cwd();
+    var buf: [8192]u8 = undefined;
+    var avail = parseMemAvailable(cwd.readFile(io, "/proc/meminfo", &buf) catch return 0) orelse return 0;
+    const dir = cgroupDir(cwd.readFile(io, "/proc/self/cgroup", &buf) catch return avail) orelse return avail;
+    var pbuf: [1024]u8 = undefined;
+    const max_p = std.fmt.bufPrint(&pbuf, "/sys/fs/cgroup{s}/memory.max", .{dir}) catch return avail;
+    var mbuf: [64]u8 = undefined;
+    const max = cwd.readFile(io, max_p, &mbuf) catch return avail;
+    const cur_p = std.fmt.bufPrint(&pbuf, "/sys/fs/cgroup{s}/memory.current", .{dir}) catch return avail;
+    var cbuf: [64]u8 = undefined;
+    const cur = cwd.readFile(io, cur_p, &cbuf) catch return avail;
+    if (cgroupHeadroom(max, cur)) |h| avail = @min(avail, h);
+    return avail;
+}
+
+/// Bytes from the "MemAvailable: N kB" line of /proc/meminfo.
+fn parseMemAvailable(text: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |l| {
+        if (!std.mem.startsWith(u8, l, "MemAvailable:")) continue;
+        var it = std.mem.tokenizeScalar(u8, l["MemAvailable:".len..], ' ');
+        const kb = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
+        return std.math.mul(u64, kb, 1024) catch null;
+    }
+    return null;
+}
+
+/// The cgroup v2 path ("0::/path") from /proc/self/cgroup.
+fn cgroupDir(text: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |l| if (std.mem.startsWith(u8, l, "0::/")) return std.mem.trimEnd(u8, l[3..], " \r");
+    return null;
+}
+
+/// memory.max - memory.current; null without a limit ("max") or on bad input.
+fn cgroupHeadroom(max_text: []const u8, cur_text: []const u8) ?u64 {
+    const max = std.fmt.parseInt(u64, std.mem.trim(u8, max_text, " \n"), 10) catch return null;
+    const cur = std.fmt.parseInt(u64, std.mem.trim(u8, cur_text, " \n"), 10) catch return null;
+    return max -| cur;
+}
+
+test "available RAM from meminfo and cgroup files" {
+    const meminfo = "MemTotal:       65536000 kB\nMemFree:         1000000 kB\nMemAvailable:   20000000 kB\nBuffers:  1 kB\n";
+    try std.testing.expectEqual(@as(?u64, 20000000 * 1024), parseMemAvailable(meminfo));
+    try std.testing.expectEqual(@as(?u64, null), parseMemAvailable("MemTotal: 1 kB\n"));
+    try std.testing.expectEqualStrings("/user.slice/app.scope", cgroupDir("0::/user.slice/app.scope\n").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), cgroupDir("1:name=systemd:/x\n"));
+    try std.testing.expectEqual(@as(?u64, null), cgroupHeadroom("max\n", "123\n"));
+    try std.testing.expectEqual(@as(?u64, 900), cgroupHeadroom("1000\n", "100\n"));
+    try std.testing.expectEqual(@as(?u64, 0), cgroupHeadroom("100\n", "1000\n"));
 }
 
 fn monoSecs() f64 {
@@ -150,7 +205,7 @@ fn lockExperts(bytes: []const u8, out: *std.Io.Writer) !bool {
         return true;
     }
     try out.print("q4z: could not lock the experts in RAM ({s}); copying them instead. Raising the limit skips the copy:\n" ++
-        "  /etc/security/limits.conf:  {s} - memlock unlimited   (then log in again)\n", .{ @tagName(std.os.linux.errno(rc)), std.mem.span(std.c.getenv("USER") orelse "youruser") });
+        "  /etc/security/limits.conf:  {s} - memlock 16777216   (16 GiB in KiB; then log in again)\n", .{ @tagName(std.os.linux.errno(rc)), std.mem.span(std.c.getenv("USER") orelse "youruser") });
     try out.flush();
     return false;
 }

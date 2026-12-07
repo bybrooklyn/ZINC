@@ -226,7 +226,9 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
 }
 
 test {
-    _ = setup; // its tests (root.zig does not export it)
+    // tests of CLI files root.zig does not export
+    _ = setup;
+    _ = @import("load.zig");
 }
 
 test "config: current format round trip" {
