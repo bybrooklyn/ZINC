@@ -2,7 +2,9 @@
 #include "cuda_hal.h"
 
 #include <dlfcn.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -39,6 +41,8 @@ static struct {
     CUresult (*cuStreamCreate)(void **, unsigned);
     CUresult (*cuStreamDestroy)(void *);
     CUresult (*cuStreamSynchronize)(void *);
+    CUresult (*cuStreamQuery)(void *);
+    CUresult (*cuEventQuery)(void *);
     CUresult (*cuEventCreate)(void **, unsigned);
     CUresult (*cuEventDestroy)(void *);
     CUresult (*cuEventRecord)(void *, void *);
@@ -92,6 +96,8 @@ bool zinc_cuda_init(int device_ordinal) {
         G.cuStreamCreate            = dlsym(G.lib, "cuStreamCreate");
         G.cuStreamDestroy           = dlsym(G.lib, "cuStreamDestroy_v2");
         G.cuStreamSynchronize       = dlsym(G.lib, "cuStreamSynchronize");
+        G.cuStreamQuery             = dlsym(G.lib, "cuStreamQuery");
+        G.cuEventQuery              = dlsym(G.lib, "cuEventQuery");
         G.cuEventCreate             = dlsym(G.lib, "cuEventCreate");
         G.cuEventDestroy            = dlsym(G.lib, "cuEventDestroy_v2");
         G.cuEventRecord             = dlsym(G.lib, "cuEventRecord");
@@ -229,9 +235,45 @@ void zinc_cuda_stream_destroy(ZincStream s) {
     if (G.ready && G.cuStreamDestroy && s) G.cuStreamDestroy(s);
 }
 
+static double mono_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+/* ZINC_GPU_TIMEOUT_S (default 120; 0: none): the longest wait for queued GPU work */
+static double wait_limit_s(void) {
+    static double limit = -1;
+    if (limit < 0) {
+        const char *v = getenv("ZINC_GPU_TIMEOUT_S");
+        limit = v ? atof(v) : 120.0;
+        if (limit <= 0) limit = 1e18;
+    }
+    return limit;
+}
+
+/* Wait until query says done: spin a little, then nap, and give up past the limit, so work
+   that never finishes (a hung kernel, a GPU taken by another process) fails the call
+   instead of blocking forever. 600 is CUDA_ERROR_NOT_READY. */
+static bool wait_done(CUresult (*query)(void *), void *h) {
+    double t0 = 0;
+    for (unsigned spins = 0;; spins++) {
+        CUresult r = query(h);
+        if (r == 0) return true;
+        if (r != 600) return false;
+        if (spins < 4096) continue;
+        if (t0 == 0) t0 = mono_s();
+        struct timespec nap = {0, 50000};
+        nanosleep(&nap, nullptr);
+        if (mono_s() - t0 > wait_limit_s()) return false;
+    }
+}
+
 bool zinc_cuda_stream_sync(ZincStream s) {
     bind();
-    return G.ready && G.cuStreamSynchronize && G.cuStreamSynchronize(s) == 0;
+    if (!G.ready) return false;
+    if (G.cuStreamQuery) return wait_done(G.cuStreamQuery, s);
+    return G.cuStreamSynchronize && G.cuStreamSynchronize(s) == 0;
 }
 
 ZincEvent zinc_cuda_event_create(void) {
@@ -266,7 +308,9 @@ bool zinc_cuda_event_record(ZincEvent e, ZincStream s) {
 
 bool zinc_cuda_event_sync(ZincEvent e) {
     bind();
-    return G.ready && G.cuEventSynchronize && G.cuEventSynchronize(e) == 0;
+    if (!G.ready) return false;
+    if (G.cuEventQuery) return wait_done(G.cuEventQuery, e);
+    return G.cuEventSynchronize && G.cuEventSynchronize(e) == 0;
 }
 
 bool zinc_cuda_host_ring_alloc(size_t bytes, ZincHostRing *out) {
