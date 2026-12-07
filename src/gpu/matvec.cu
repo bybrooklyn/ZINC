@@ -865,3 +865,12 @@ extern "C" __global__ void __launch_bounds__(256) mm_q8q8(const unsigned char *w
             if (row < rows && t < n) y[(size_t)t * rows + row] = acc[r][k];
         }
 }
+
+// End of a decode MoE block in one launch (k_add_scaled_sig then k_inject_raw):
+// streams[s][j] += 2 sigmoid(raw[s] / hc) * (y[j] + sigmoid(scale) * shy[j])
+extern "C" __global__ void k_moe_out(float *streams, const float *y, const float *shy, const float *scale, const float *raw, unsigned H, unsigned hc) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= H * hc) return;
+    unsigned j = i % H;
+    streams[i] += 2.f * sigm(raw[i / H] / hc) * (y[j] + sigm(scale[0]) * shy[j]);
+}

@@ -57,7 +57,7 @@ pub const Dev = struct {
     host_xl: []f32,
     host_y: []f32,
     pinned: [2]hal.HostRing = .{ .{}, .{} }, // page-locked memory behind host_xl, host_y
-    k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, inject_raw: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, head1n: hal.Func, rms_q: hal.Func, rank_q: hal.Func, mix_q: hal.Func, silu_q: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
+    k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, inject_raw: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, head1n: hal.Func, rms_q: hal.Func, rank_q: hal.Func, mix_q: hal.Func, silu_q: hal.Func, silu_mul: hal.Func, add_sig: hal.Func, moe_out: hal.Func },
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
@@ -171,6 +171,7 @@ pub const Dev = struct {
             .head1 = try gpu.func("k_gdn_head1"),
             .head1n = try gpu.func("k_gdn_head1n"),
             .rms_q = try gpu.func("k_group_rms_q"),
+            .moe_out = try gpu.func("k_moe_out"),
             .rank_q = try gpu.func("k_rank_act_q"),
             .mix_q = try gpu.func("k_mix_q"),
             .silu_q = try gpu.func("k_silu_mul_q"),
@@ -575,10 +576,12 @@ pub const Dev = struct {
             var shy = d.shy;
             var sc = d.scale;
             var Hu: u32 = @intCast(H);
-            var n1: u32 = 1;
-            var p2 = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &n1 };
-            try gpu.launch(d.k.add_sig, grid(H), .{ 256, 1, 1 }, 0, &p2);
-            try d.inject(c);
+            // the gated shared expert and the inject into the streams in one launch
+            var streams = d.streams;
+            var inj = d.inj;
+            var hc: u32 = @intCast(c.hc_count);
+            var p2 = [_]?*anyopaque{ &streams, &y, &shy, &sc, &inj, &Hu, &hc };
+            try gpu.launch(d.k.moe_out, grid(H * c.hc_count), .{ 256, 1, 1 }, 0, &p2);
         }
         try d.pre(c, &model.mixer, d.mixer_norm, false);
         st.pos += 1;
