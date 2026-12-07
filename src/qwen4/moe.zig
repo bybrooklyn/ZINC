@@ -29,6 +29,13 @@ pub const Moe = struct {
 
 const max_k = 64;
 
+/// Q4Z_BF16_DOWN=1: with a qmat experts file, down stays BF16 (measures down's share of the KL).
+fn bf16Down() bool {
+    if (bf16_down == null) bf16_down = std.c.getenv("Q4Z_BF16_DOWN") != null;
+    return bf16_down.?;
+}
+var bf16_down: ?bool = null;
+
 /// Top-k experts for one token's router logits, and their mixing weights.
 fn route(c: *const Config, logits: []const f32, sel: []u32, wts: []f32) void {
     selectTopK(logits, sel);
@@ -134,7 +141,7 @@ pub fn runExperts(c: *const Config, st: *State, m: *const Moe, x: []const f32, s
         for (sel, 0..) |e, i| {
             const g = ys[i];
             for (g[0..I], g[I..]) |*a, u| a.* = silu(a.*) * u;
-            ws[i] = if (q) .{ .q = m.q_down.?.rowsView(e * H, H) } else .{ .m = m.down.rowsView(e * H, H) };
+            ws[i] = if (q and !bf16Down()) .{ .q = m.q_down.?.rowsView(e * H, H) } else .{ .m = m.down.rowsView(e * H, H) };
             xs[i] = g[0..I];
             ys[i] = st.moe_y[i * H ..][0..H];
         }
@@ -143,7 +150,7 @@ pub fn runExperts(c: *const Config, st: *State, m: *const Moe, x: []const f32, s
     } else for (sel, wts) |e, wt| {
         if (q) st.qmatvec(m.q_gate_up.?.rowsView(e * 2 * I, 2 * I), x, gu) else st.matvec(m.gate_up.rowsView(e * 2 * I, 2 * I), x, gu);
         for (gu[0..I], gu[I..]) |*g, u| g.* = silu(g.*) * u;
-        if (q) st.qmatvec(m.q_down.?.rowsView(e * H, H), gu[0..I], y) else st.matvec(m.down.rowsView(e * H, H), gu[0..I], y);
+        if (q and !bf16Down()) st.qmatvec(m.q_down.?.rowsView(e * H, H), gu[0..I], y) else st.matvec(m.down.rowsView(e * H, H), gu[0..I], y);
         axpy(wt, y, out);
     }
 }
@@ -243,7 +250,7 @@ pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *c
     const q = !st.bf16_experts and m.q_gate_up != null;
     const W = matmat.W;
     const wgu: W = if (q) .{ .q = m.q_gate_up.? } else .{ .m = m.gate_up };
-    const wdn: W = if (q) .{ .q = m.q_down.? } else .{ .m = m.down };
+    const wdn: W = if (q and !bf16Down()) .{ .q = m.q_down.? } else .{ .m = m.down };
     // only bf16 experts stream from disk; with a bitplane or quantized file this would read
     // the 60 GB checkpoint's experts for nothing (and push the real ones out of RAM)
     if (st.prefetch and !q and (m.bp == null or st.bf16_experts)) for (0..E) |e| {
