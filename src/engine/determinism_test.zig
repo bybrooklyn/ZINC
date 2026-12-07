@@ -12,12 +12,12 @@ const tiny = @import("testdata.zig");
 const safetensors = @import("../pack/safetensors.zig");
 
 /// The tiny model at hidden 128, expert width 128 (whole bitplane groups), with Q4ZB experts.
-const Wide = struct {
+pub const Wide = struct {
     arena: std.heap.ArenaAllocator,
     ckpt: qwen4.Checkpoint,
     model: qwen4.Model,
 
-    fn init(w: *Wide) !void {
+    pub fn init(w: *Wide) !void {
         const gpa = testing.allocator;
         w.arena = .init(gpa);
         errdefer w.arena.deinit();
@@ -43,7 +43,7 @@ const Wide = struct {
         try bpx.attach(&w.model, bytes);
     }
 
-    fn deinit(w: *Wide) void {
+    pub fn deinit(w: *Wide) void {
         w.model.deinit();
         w.ckpt.deinit();
         w.arena.deinit();
@@ -104,6 +104,8 @@ const n_tok = 96;
 var bf16_experts = false;
 var all_resident = false; // every layer's experts in VRAM instead of slots
 var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
+/// Expert deferral for run's device step (defer_test.zig).
+pub var dfr: ?struct { k: usize, minw: f32 = 0, threads: usize = 4, same: bool = false } = null;
 
 fn tokens() [n_tok]u32 {
     var t: [n_tok]u32 = undefined;
@@ -114,7 +116,7 @@ fn tokens() [n_tok]u32 {
 
 /// Every position's logits from a fresh state (and a fresh device step with `slots` cache
 /// slots a layer, 0 for none, when gpu is set).
-fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32 {
+pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32 {
     const gpa = testing.allocator;
     const m = &w.model;
     const V = m.cfg.vocab_size;
@@ -128,6 +130,10 @@ fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32
         st.gpu = g;
         const d = try qwen4.devstep.Dev.init(gpa, g, m);
         dev = d;
+        if (dfr) |o| {
+            d.dfr = try @import("defer.zig").Defer.create(gpa, o.k, o.minw, o.threads);
+            d.dfr.?.same_layer = o.same;
+        }
         if (d.xc) |x| x.deinit();
         d.xc = null;
         const c = &m.cfg;
@@ -223,7 +229,7 @@ test "decode on the CPU is the same with one thread or several, bit for bit" {
 }
 
 /// Mean KL(p || q) over the positions, and the worst logit difference relative to 1 + |p|.
-fn gap(p: []const f32, q: []const f32) [2]f64 {
+pub fn gap(p: []const f32, q: []const f32) [2]f64 {
     const kld = @import("kld.zig");
     var s: f64 = 0;
     var w: f64 = 0;

@@ -17,6 +17,7 @@ const xcache = @import("xcache.zig");
 const placement = @import("placement.zig");
 const prefetch = @import("prefetch.zig");
 const bpx = @import("bpx.zig");
+const Defer = @import("defer.zig").Defer;
 
 /// ZINC_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
 var old_head = false;
@@ -98,6 +99,7 @@ pub const Dev = struct {
     want_streams: bool = false, // step leaves the final streams in st.streams
     bank: usize = 0, // graph banks of its steps (Gpu.stepBeginAt): bank, bank + 1
     vf: ?*@import("verify_dev.zig").Verify = null, // speculative verify buffers, made on use
+    dfr: ?*Defer = null, // expert deferral (defer.zig), ZINC_DEFER
 
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
@@ -130,6 +132,7 @@ pub const Dev = struct {
         d.want_streams = false;
         d.bank = 0;
         d.vf = null;
+        d.dfr = null;
         // everything deinit reads, empty until made (deinit also destroys d)
         d.attn_norm = &.{};
         d.mlp_norm = &.{};
@@ -210,6 +213,7 @@ pub const Dev = struct {
         no_fuse = std.c.getenv("ZINC_NO_FUSE") != null;
         if (std.c.getenv("ZINC_CPU_ROUTE") != null) cpu_route = true;
         d.xc = try makeCache(gpa, gpu, model);
+        d.dfr = try Defer.fromEnv(gpa);
         d.k = try kernels(gpu);
         d.cnt = try A.up(d, &@as([64]f32, @splat(0))); // zero bits: zero counts (64 key heads at most)
         return d;
@@ -232,6 +236,7 @@ pub const Dev = struct {
     }
 
     pub fn deinit(d: *Dev) void {
+        if (d.dfr) |f| f.deinit(d); // its threads stop before anything is freed
         if (d.xc) |x| {
             if (x.lookups > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of expert uses served from VRAM, {d} fills\n", .{ x.quota, 100 * @as(f64, @floatFromInt(x.hits)) / @as(f64, @floatFromInt(x.lookups)), x.fills });
             x.deinit();
@@ -647,6 +652,8 @@ pub const Dev = struct {
         const gpu = d.gpu;
         gpu.stepBeginAt(d.bank + @intFromBool(!want_logits));
         errdefer gpu.segAbort(); // no half-recorded segment outlives a failed step
+        if (d.dfr) |f| try f.begin(d, model, st);
+        errdefer if (d.dfr) |f| f.abort();
         if (fuse) |f| {
             try gpu.put(d.shy, f.emb);
             try gpu.put(d.normed, f.hid);
@@ -734,11 +741,13 @@ pub const Dev = struct {
                 try gpu.segEnd();
             }
             const nsel = if (groute) 0 else moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
-            const sel = st.moe_sel[0..nsel];
-            const wts = st.moe_w[0..nsel];
+            // deferred experts (defer.zig) move past the immediate ones
+            const nim = if (d.dfr) |f| f.split(model, st, li, res, st.moe_sel[0..nsel], st.moe_w[0..nsel]) else nsel;
+            const sel = st.moe_sel[0..nim];
+            const wts = st.moe_w[0..nim];
             // resident layers need no read-ahead (their experts are in VRAM; GPU routing
             // leaves the CPU without their choices)
-            if (!res) if (ahead) |a| a.handoff(li, d.host_xl[0..H], null, sel);
+            if (!res) if (ahead) |a| a.handoff(li, d.host_xl[0..H], null, st.moe_sel[0..nsel]);
             if (res) {
                 const xc = d.xc.?;
                 var rin = xs.?;
@@ -788,6 +797,7 @@ pub const Dev = struct {
                 const t0 = Gpu.now();
                 moe.runExperts(c, st, m, d.host_xl[0..H], cs[0..nc], cw[0..nc], d.host_y);
                 st.step_prof.moe += Gpu.now() - t0;
+                if (d.dfr) |f| try f.land(d, li, m, d.host_xl[0..H], st.moe_sel[nim..nsel], st.moe_w[nim..nsel]);
                 try gpu.put(d.y, d.host_y);
                 try xc.addInto(d.y);
                 for (cs[0..nc]) |e| try xc.missed(li, e, m.bp.?);
@@ -795,6 +805,7 @@ pub const Dev = struct {
                 const t0 = Gpu.now();
                 moe.runExperts(c, st, m, d.host_xl[0..H], sel, wts, d.host_y);
                 st.step_prof.moe += Gpu.now() - t0;
+                if (d.dfr) |f| try f.land(d, li, m, d.host_xl[0..H], st.moe_sel[nim..nsel], st.moe_w[nim..nsel]);
                 try gpu.put(d.y, d.host_y);
             }
             if (ahead) |a| a.release();
@@ -802,6 +813,7 @@ pub const Dev = struct {
             // the gated shared expert, the inject and the next norm (not past a PLE layer)
             const last = li + 1 == model.layers.len;
             const next: ?Ptr = if (last) d.mixer_norm else if (model.layers[li + 1].ple == null) d.attn_norm[li + 1] else null;
+            if (d.dfr) |f| try f.inject(d, c);
             normed = try d.addInto(c, true, next);
         }
         try d.pre(c, &model.mixer, d.mixer_norm, false, normed);
@@ -830,7 +842,7 @@ pub const Dev = struct {
 };
 
 /// n floats of page-locked host memory (ordinary memory if that fails).
-fn hostBuf(gpa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
+pub fn hostBuf(gpa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
     if (hal.Backend.allocHostRing(n * 4)) |r| {
         ring.* = r;
         const p: [*]f32 = @ptrCast(@alignCast(r.host_ptr.?));

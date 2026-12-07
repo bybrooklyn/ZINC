@@ -477,6 +477,9 @@ test {
     _ = @import("xfile_test.zig");
     _ = @import("xcache_test.zig");
     _ = @import("determinism_test.zig");
+    _ = @import("defer.zig");
+    _ = @import("defer_run.zig");
+    _ = @import("defer_test.zig");
     _ = @import("prefetch_test.zig");
     _ = @import("route_stats.zig");
     _ = @import("kld.zig");

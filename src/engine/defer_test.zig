@@ -1,0 +1,75 @@
+//! Expert deferral (defer.zig) on the widened tiny model: the same run to run whatever its
+//! threads, really on, and landed in its own layer it is near no deferral (so the weights,
+//! inputs and inject weights it carries are right).
+const std = @import("std");
+const testing = std.testing;
+const Gpu = @import("gpu.zig").Gpu;
+const offload = @import("offload.zig");
+const Pool = @import("pool.zig").Pool;
+const dt = @import("determinism_test.zig");
+
+fn same(a: []const f32, b: []const f32) bool {
+    return std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
+}
+
+test "expert deferral is the same run to run, whatever its threads, and lands where it should" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: dt.Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const pool = try Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    defer dt.dfr = null;
+    const off = try dt.run(&w, gpu, pool, 0, null);
+    defer gpa.free(off);
+    dt.dfr = .{ .k = 1 };
+    const a = try dt.run(&w, gpu, pool, 0, null);
+    defer gpa.free(a);
+    try testing.expect(!same(off, a));
+    for ([_]usize{ 0, 1, 4 }) |t| {
+        dt.dfr = .{ .k = 1, .threads = t };
+        const b = try dt.run(&w, gpu, pool, 0, null);
+        defer gpa.free(b);
+        try testing.expect(same(a, b));
+    }
+    dt.dfr = .{ .k = 1 };
+    const np = try dt.run(&w, gpu, null, 0, null); // no pool: the job runs at its kick
+    defer gpa.free(np);
+    try testing.expect(same(a, np));
+    dt.dfr = .{ .k = 1, .same = true };
+    const s = try dt.run(&w, gpu, pool, 0, null);
+    defer gpa.free(s);
+    const gs = dt.gap(off, s);
+    const ga = dt.gap(off, a);
+    std.debug.print("expert deferral, k 1: mean KL vs off {e:.3}; landed in its own layer {e:.3} (worst logit {e:.2})\n", .{ ga[0], gs[0], gs[1] });
+    // summed in another order, which now and then flips a near-tied route: far below
+    // deferral's own change (the wrong layer's inject weights or dropped weights are not)
+    try testing.expect(gs[0] < ga[0] / 20);
+    try testing.expect(!gpu.failed);
+}
+
+test "ZINC_DEFER_MINW and the expert cache: deferral stays deterministic" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: dt.Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const pool = try Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    defer dt.dfr = null;
+    const off = try dt.run(&w, gpu, pool, 2, null);
+    defer gpa.free(off);
+    for ([_]f32{ 0, 0.3 }) |mw| {
+        dt.dfr = .{ .k = if (mw > 0) 0 else 1, .minw = mw };
+        const a = try dt.run(&w, gpu, pool, 2, null);
+        defer gpa.free(a);
+        const b = try dt.run(&w, gpu, pool, 2, null);
+        defer gpa.free(b);
+        try testing.expect(same(a, b) and !same(off, a));
+    }
+}
