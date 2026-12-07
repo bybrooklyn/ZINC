@@ -85,7 +85,7 @@ fn codexArgs(io: std.Io, a: std.mem.Allocator, port: u16) ![]const []const u8 {
 /// the user's MCP servers (from ~/.config/opencode/opencode.json) switched off.
 fn opencodeConfig(io: std.Io, a: std.mem.Allocator, port: u16) ![:0]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.print(a, "{{\"model\":\"zinc/{s}\",\"provider\":{{\"zinc\":{{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"zinc (local)\",\"options\":{{\"baseURL\":\"http://127.0.0.1:{d}/v1\",\"apiKey\":\"zinc\"}},\"models\":{{\"{s}\":{{\"name\":\"Qwen4-35B-A3B (zinc)\",\"limit\":{{\"context\":32768,\"output\":8192}}}}}}}}}}", .{ http.model_id, port, http.model_id });
+    try out.print(a, "{{\"model\":\"zinc/{s}\",\"provider\":{{\"zinc\":{{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"zinc (local)\",\"options\":{{\"baseURL\":\"http://127.0.0.1:{d}/v1\",\"apiKey\":\"zinc\"}},\"models\":{{\"{s}\":{{\"name\":\"Qwen4-35B-A3B (zinc)\",\"limit\":{{\"context\":1048576,\"output\":32768}}}}}}}}}}", .{ http.model_id, port, http.model_id });
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     const path = try std.fmt.allocPrint(a, "{s}/.config/opencode/opencode.json", .{home});
     if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20))) |raw| {
