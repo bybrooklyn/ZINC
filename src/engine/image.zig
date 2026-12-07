@@ -3,11 +3,14 @@
 //! bicubic), scale to [-1, 1] (mean 0.5, std 0.5), cut 16x16 patches in 2x2-merge-block order.
 const std = @import("std");
 
-extern "c" fn zinc_image_decode(data: [*]const u8, len: usize, max_dim: u32, rgb: *?[*]u8, w: *u32, h: *u32) c_int;
+extern "c" fn zinc_image_decode(data: [*]const u8, len: usize, max_dim: u32, max_area: u64, rgb: *?[*]u8, w: *u32, h: *u32) c_int;
 extern "c" fn zinc_image_free(p: ?[*]u8) void;
 
 /// Longest side accepted from the decoder (checked before any pixel memory is allocated).
 pub const max_dim = 8192;
+/// Most pixels accepted from the decoder: 4x the resize budget (64 MB of RGBA, plus the
+/// decoder's work buffer), so a long thin or a huge image cannot take gigabytes.
+pub const max_area = 4 * max_pixels;
 
 /// 8-bit RGB pixels (h x w x 3) decoded by Wuffs; free with deinit.
 pub const Rgb = struct {
@@ -29,7 +32,7 @@ fn decodeMax(bytes: []const u8, max_side: u32) !Rgb {
     var p: ?[*]u8 = null;
     var w: u32 = 0;
     var h: u32 = 0;
-    switch (zinc_image_decode(bytes.ptr, bytes.len, max_side, &p, &w, &h)) {
+    switch (zinc_image_decode(bytes.ptr, bytes.len, max_side, max_area, &p, &w, &h)) {
         0 => {},
         3 => return error.ImageTooLarge,
         4 => return error.OutOfMemory,
@@ -254,6 +257,10 @@ test "oversized headers are refused before allocation" {
     const sof = std.mem.indexOf(u8, &jpg, "\xff\xc0").?;
     std.mem.writeInt(u16, jpg[sof + 5 ..][0..2], 9000, .big); // height
     try std.testing.expectError(error.ImageTooLarge, decode(&jpg));
+    // both sides within max_dim, the area past max_area
+    const big = try testPng(a, max_dim, max_dim, 2, &.{ 0, 0, 0, 0 });
+    defer a.free(big);
+    try std.testing.expectError(error.ImageTooLarge, decode(big));
 }
 
 /// Recompute the CRC of every whole PNG chunk, so mutations get past the checksums.
