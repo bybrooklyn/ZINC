@@ -46,20 +46,7 @@ const Report = struct {
     }
 };
 
-fn readAll(io: std.Io, a: std.mem.Allocator, path: []const u8, limit: usize) ?[]u8 {
-    // procfs files stat as empty: read until EOF
-    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
-    defer f.close(io);
-    var list: std.ArrayList(u8) = .empty;
-    while (list.items.len < limit) {
-        list.ensureUnusedCapacity(a, 64 << 10) catch return null;
-        const dst = list.unusedCapacitySlice();
-        const n = f.readPositional(io, &.{dst}, list.items.len) catch return null;
-        if (n == 0) break;
-        list.items.len += n;
-    }
-    return list.items;
-}
+const readAll = fsinfo.readAll;
 
 fn size(io: std.Io, path: []const u8) ?u64 {
     const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;

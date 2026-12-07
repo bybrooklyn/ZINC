@@ -153,11 +153,19 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const Sink = struct {
         f: std.Io.File,
         io: std.Io,
+        out: *std.Io.Writer,
+        t0: std.Io.Timestamp,
+        layers: usize,
+        done: usize = 0,
         pub fn put(s: *@This(), at: usize, data: []const u8) !void {
             try s.f.writePositionalAll(s.io, data, at);
+            s.done += 1; // one put a layer: progress and time left
+            const t = secs(s.io, s.t0);
+            const left = t / @as(f64, @floatFromInt(s.done)) * @as(f64, @floatFromInt(s.layers -| s.done));
+            try s.out.print("[{d}/{d}] {d:.0}s, about {d:.0} min left\n", .{ s.done, s.layers, t, @ceil(left / 60) });
         }
     };
-    var sink: Sink = .{ .f = f, .io = io };
+    var sink: Sink = .{ .f = f, .io = io, .out = out, .t0 = std.Io.Timestamp.now(io, .awake), .layers = model.layers.len };
     // a full-size file even if a layer's tail bytes stay zero
     try f.setLength(io, bytes);
     const tot = try gl.fill(gpa, pool, &model, &st, ids.items[0..n], o, target, &sink, out);

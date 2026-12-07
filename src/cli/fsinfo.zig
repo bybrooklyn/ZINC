@@ -8,6 +8,20 @@ const fs_ioc_setflags: u32 = 0x40086602;
 const fs_nocomp_fl: c_int = 0x400; // chattr +m
 const fs_compr_fl: c_int = 0x4; // chattr +c
 
+/// The whole file; works for procfs files, which stat as empty.
+pub fn readAll(io: std.Io, a: std.mem.Allocator, path: []const u8, limit: usize) ?[]u8 {
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer f.close(io);
+    var list: std.ArrayList(u8) = .empty;
+    while (list.items.len < limit) {
+        list.ensureUnusedCapacity(a, 64 << 10) catch return null;
+        const n = f.readPositional(io, &.{list.unusedCapacitySlice()}, list.items.len) catch return null;
+        if (n == 0) break;
+        list.items.len += n;
+    }
+    return list.items;
+}
+
 pub const Stat = struct { magic: u64, free: u64 };
 
 fn z(buf: []u8, path: []const u8) ?[*:0]const u8 {

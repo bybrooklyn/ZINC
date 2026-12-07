@@ -164,7 +164,8 @@ pub fn parseChoice(raw: []const u8, n_gpus: usize) ?SavedConfig {
 
 /// Interactive (or --list non-interactive) device wizard for choosing single GPU,
 /// multi-GPU pool (e.g. GTX 1080 + 1070), or CPU-only mode.
-pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *std.Io.Writer) !void {
+/// `auto` (--yes): every default, downloads and the experts build included.
+pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bool, out: *std.Io.Writer) !void {
     const gpus = try pool.discoverAll(alloc);
     defer alloc.free(gpus);
     const ram_gib = preflight.probeTotalRamGib(io);
@@ -207,7 +208,8 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     try out.print("\nChoose target [a / 0..{d} / c] (Enter = auto): ", .{if (gpus.len > 0) gpus.len - 1 else 0});
     try out.flush();
 
-    const ask = setup.Ask.open();
+    var ask = setup.Ask.open();
+    ask.auto = auto;
     var in_buf: [64]u8 = undefined;
     const raw = ask.line(&in_buf);
     var cfg = parseChoice(raw, gpus.len) orelse {
@@ -234,7 +236,7 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     } else {
         try out.print("zn: saved {t} {any} -> {s}/config.json\n", .{ cfg.mode, cfg.gpus(), data_dir });
     }
-    try setup.nextSteps(out);
+    if (try setup.smokeTest(io, alloc, data_dir, out)) try setup.nextSteps(out);
 }
 
 /// Where the model's parts would go with these choices (serve's defaults: 3 sessions).
@@ -250,6 +252,7 @@ fn showPlan(io: std.Io, alloc: std.mem.Allocator, cfg: SavedConfig, gpus: []cons
 test {
     // tests of CLI files root.zig does not export
     _ = setup;
+    _ = @import("setup_steps.zig");
     _ = @import("load.zig");
 }
 

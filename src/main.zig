@@ -23,12 +23,13 @@ pub fn main(init: std.process.Init) !u8 {
     const cmd = args[1];
     if (std.mem.eql(u8, cmd, "serve")) return zinc.serve_cmd.run(io, init.gpa, arena, args[2..], stdout, stderr);
 
-    if (std.mem.eql(u8, cmd, "wizard") or std.mem.eql(u8, cmd, "devices")) {
+    if (std.mem.eql(u8, cmd, "setup") or std.mem.eql(u8, cmd, "wizard") or std.mem.eql(u8, cmd, "devices")) {
         var list_only = std.mem.eql(u8, cmd, "devices");
+        var auto = false;
         for (args[2..]) |a| {
-            if (std.mem.eql(u8, a, "--list")) list_only = true;
+            if (std.mem.eql(u8, a, "--list")) list_only = true else if (std.mem.eql(u8, a, "--yes")) auto = true;
         }
-        try zinc.wizard.runWizard(io, arena, list_only, stdout);
+        try zinc.wizard.runWizard(io, arena, list_only, auto, stdout);
         return 0;
     }
 
