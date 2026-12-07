@@ -103,7 +103,7 @@ const Feeder = struct {
                     if (f.rows.len < toks.len * V) f.rows = try f.alloc.realloc(f.rows, max_run * V);
                     if (accept != null and f.streams.len < toks.len * W) f.streams = try f.alloc.realloc(f.streams, max_run * W);
                     const streams = if (accept != null) f.streams[0 .. toks.len * W] else null;
-                    try verify_dev.run(m, &s.st, dev, toks, f.rows[0 .. toks.len * V], streams);
+                    try verify_dev.run(m, &s.st, dev, toks, &.{toks.len}, f.rows[0 .. toks.len * V], streams);
                     if (accept) |a| a(d.?.ctx, toks, streams.?);
                     const last = f.rows[(toks.len - 1) * V ..][0..V];
                     if (s.output) |o| {
