@@ -350,6 +350,7 @@ pub const BatchDev = struct {
                 g.* = .{ .s = p, .hist = Dev.off(p, b.slen), .raw = 0, .z = 0, .a = 0, .b = 0 };
             };
         }
+        s.scap = 0; // nothing held until the new copies are made
         if (s.arena) |*a| a.deinit();
         s.arena = .init(b.gpa);
         const a = s.arena.?.allocator();
