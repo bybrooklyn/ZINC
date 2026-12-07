@@ -27,23 +27,31 @@ pub const Runner = struct {
     sel: [max_n]u32 = undefined,
     I: usize,
     H: usize,
+    xr: []align(64) f32, // [H] x, rotated in place
     aq: []align(64) i8, // [H] x, int8 (rotated if the experts are)
     sum: []i32,
     scale: []f32,
     gu: []f32, // [max_n][2I]
     ys: []f32, // [max_n][H] one output an expert
+    aq2: []align(64) i8, // [max_n][I] each expert's down input, int8
+    sum2: []i32, // [max_n][I / ag]
+    s2: []f32,
 
     /// n_threads 0: kick runs the job itself.
     pub fn create(gpa: std.mem.Allocator, io: std.Io, n_threads: usize, H: usize, I: usize) !*Runner {
         const r = try gpa.create(Runner);
         errdefer gpa.destroy(r);
-        r.* = .{ .io = io, .gpa = gpa, .buf = &.{}, .I = I, .H = H, .aq = &.{}, .sum = &.{}, .scale = &.{}, .gu = &.{}, .ys = &.{} };
+        r.* = .{ .io = io, .gpa = gpa, .buf = &.{}, .I = I, .H = H, .xr = &.{}, .aq = &.{}, .sum = &.{}, .scale = &.{}, .gu = &.{}, .ys = &.{}, .aq2 = &.{}, .sum2 = &.{}, .s2 = &.{} };
         errdefer r.free();
+        r.xr = try gpa.alignedAlloc(f32, .@"64", H);
         r.aq = try gpa.alignedAlloc(i8, .@"64", H);
         r.sum = try gpa.alloc(i32, H / bpx.ag);
         r.scale = try gpa.alloc(f32, H / bpx.ag);
         r.gu = try gpa.alloc(f32, max_n * 2 * I);
         r.ys = try gpa.alloc(f32, max_n * H);
+        r.aq2 = try gpa.alignedAlloc(i8, .@"64", max_n * I);
+        r.sum2 = try gpa.alloc(i32, max_n * I / bpx.ag);
+        r.s2 = try gpa.alloc(f32, max_n * I / bpx.ag);
         r.buf = try gpa.alloc(std.Thread, n_threads);
         errdefer r.stopThreads();
         for (r.buf) |*t| {
@@ -54,6 +62,10 @@ pub const Runner = struct {
     }
 
     fn free(r: *Runner) void {
+        r.gpa.free(r.xr);
+        r.gpa.free(r.aq2);
+        r.gpa.free(r.sum2);
+        r.gpa.free(r.s2);
         r.gpa.free(r.aq);
         r.gpa.free(r.sum);
         r.gpa.free(r.scale);
@@ -82,9 +94,8 @@ pub const Runner = struct {
     pub fn kick(r: *Runner, bp: bpx.Layer, sel: []const u32, x: []const f32) void {
         std.debug.assert(sel.len <= max_n);
         r.join(); // the last job still reads aq, sel
-        var xr: [8192]f32 align(64) = undefined;
-        @memcpy(xr[0..r.H], x);
-        bpx.quantRot(bpx.guSigns(bp), xr[0..r.H], r.aq, r.sum, r.scale);
+        @memcpy(r.xr, x);
+        bpx.quantRot(bpx.guSigns(bp), r.xr, r.aq, r.sum, r.scale);
         r.bp = bp;
         @memcpy(r.sel[0..sel.len], sel);
         const n: u32 = @intCast(sel.len);
@@ -124,7 +135,10 @@ pub const Runner = struct {
     }
 
     fn work(r: *Runner, i: usize) void {
-        expert(r.bp, r.sel[i], r.aq, r.sum, r.scale, r.I, r.gu[i * 2 * r.I ..][0 .. 2 * r.I], r.ys[i * r.H ..][0..r.H]);
+        const I = r.I;
+        const n2 = I / bpx.ag;
+        const dq: Down = .{ .aq = @alignCast(r.aq2[i * I ..][0..I]), .sum = r.sum2[i * n2 ..][0..n2], .scale = r.s2[i * n2 ..][0..n2] };
+        expert(r.bp, r.sel[i], r.aq, r.sum, r.scale, I, r.gu[i * 2 * I ..][0 .. 2 * I], dq, r.ys[i * r.H ..][0..r.H]);
     }
 
     fn worker(r: *Runner) void {
@@ -152,16 +166,15 @@ pub const Runner = struct {
     }
 };
 
+/// An expert's down input, int8: [I], [I / ag], [I / ag].
+pub const Down = struct { aq: []align(64) i8, sum: []i32, scale: []f32 };
+
 /// y = down(silu(gate) * up)(x), as moe.expertBp.
-pub fn expert(bp: bpx.Layer, e: u32, aq: []const i8, sum: []const i32, scale: []const f32, I: usize, gu: []f32, y: []f32) void {
+pub fn expert(bp: bpx.Layer, e: u32, aq: []const i8, sum: []const i32, scale: []const f32, I: usize, gu: []f32, dq: Down, y: []f32) void {
     bpx.xmat.gemv(&bp.gu[e], aq.ptr, sum.ptr, scale.ptr, gu.ptr);
     for (gu[0..I], gu[I..]) |*a, u| a.* = silu(a.*) * u;
-    var aq2: [8192]i8 align(64) = undefined;
-    var sum2: [8192 / bpx.ag]i32 = undefined;
-    var s2: [8192 / bpx.ag]f32 = undefined;
-    const n2 = I / bpx.ag;
-    bpx.quantRot(bpx.dnSigns(bp), gu[0..I], aq2[0..I], sum2[0..n2], s2[0..n2]);
-    bpx.xmat.gemv(&bp.dn[e], aq2[0..I].ptr, sum2[0..n2].ptr, s2[0..n2].ptr, y.ptr);
+    bpx.quantRot(bpx.dnSigns(bp), gu[0..I], dq.aq, dq.sum, dq.scale);
+    bpx.xmat.gemv(&bp.dn[e], dq.aq.ptr, dq.sum.ptr, dq.scale.ptr, y.ptr);
 }
 
 test "the runner's experts match bpx.experts bit for bit, whatever its threads" {
@@ -208,5 +221,43 @@ test "the runner's experts match bpx.experts bit for bit, whatever its threads" 
             r.join();
             try std.testing.expectEqualSlices(f32, &want, r.ys[0 .. sel.len * H]);
         }
+    }
+}
+
+test "the runner takes a hidden size or expert width past 8192 (its buffers from the shapes)" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(3);
+    const rnd = prng.random();
+    for ([_][2]usize{ .{ 8192 + 128, 128 }, .{ 256, 8192 + 128 } }) |hi| {
+        const H = hi[0];
+        const I = hi[1];
+        const gp = try gpa.alignedAlloc(u8, .@"64", 2 * I / 8 * (H / 128) * bpx.Kind.bp3.tileBytes() + 4);
+        defer gpa.free(gp);
+        const dp = try gpa.alignedAlloc(u8, .@"64", H / 8 * (I / 128) * bpx.Kind.q4.tileBytes());
+        defer gpa.free(dp);
+        const sc = try gpa.alignedAlloc(u16, .@"64", 2 * I * H / 128);
+        defer gpa.free(sc);
+        rnd.bytes(gp);
+        rnd.bytes(dp);
+        @memset(sc, @bitCast(@as(f16, 0.01)));
+        var gus = [_]bpx.XMat{.init(.bp3, 2 * I, H, gp.ptr, sc.ptr)};
+        var dns = [_]bpx.XMat{.init(.q4, H, I, dp.ptr, sc.ptr)};
+        const l: bpx.Layer = .{ .gu = &gus, .dn = &dns };
+        const x = try gpa.alloc(f32, H);
+        defer gpa.free(x);
+        for (x) |*v| v.* = rnd.floatNorm(f32);
+        const sel = [_]u32{ 0, 0 };
+        const one = try Runner.create(gpa, std.testing.io, 0, H, I);
+        defer one.destroy();
+        one.kick(l, &sel, x);
+        one.join();
+        const ys = one.ys[0 .. 2 * H];
+        try std.testing.expect(std.mem.indexOfNone(f32, ys, &.{0}) != null);
+        try std.testing.expectEqualSlices(f32, ys[0..H], ys[H..]);
+        const r = try Runner.create(gpa, std.testing.io, 2, H, I);
+        defer r.destroy();
+        r.kick(l, &sel, x);
+        r.join();
+        try std.testing.expectEqualSlices(f32, ys, r.ys[0 .. 2 * H]);
     }
 }
