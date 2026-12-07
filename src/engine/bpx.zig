@@ -234,16 +234,12 @@ pub fn fillPlan(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_i
 
 // ---- kernels ----
 
-const cpu = @import("builtin").cpu;
-const avx512 = cpu.arch == .x86_64 and std.Target.x86.featureSetHas(cpu.features, .avx512f) and
-    std.Target.x86.featureSetHas(cpu.features, .avx512bw) and std.Target.x86.featureSetHas(cpu.features, .avx512vnni);
-
 /// x as int8 (aq, padded to whole 128-groups) with one scale and sum per `ag` values
 /// (actGroups(x.len) of each). Callers may transform x first: it only sees the floats.
 pub fn quantAct(x: []const f32, aq: []i8, sum: []i32, scale: []f32) void {
     const n = actGroups(x.len);
     std.debug.assert(aq.len >= n * ag and sum.len >= n and scale.len >= n);
-    bp3.zinc_quantize_act_g64(x.ptr, x.len, aq.ptr, sum.ptr, scale.ptr);
+    @import("../cpu/kern.zig").active().act(x.ptr, x.len, aq.ptr, sum.ptr, scale.ptr);
 }
 
 /// quantAct of v, first rotated in place (R v; the 1/sqrt(n) goes into the scales) when

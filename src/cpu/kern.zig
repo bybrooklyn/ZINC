@@ -1,0 +1,131 @@
+//! The expert kernels by instruction set, picked once at run time: x86 (AVX-512 + GFNI where
+//! the build has it, as before), aarch64 NEON, + SDOT, + SMMLA, and the scalar oracles. Every
+//! table gives the oracles' y bit for bit. ZINC_ISA=scalar|neon|dot|i8mm forces one.
+const std = @import("std");
+const builtin = @import("builtin");
+const bp2 = @import("../quant/bp2.zig");
+const bp3 = @import("../quant/bp3.zig");
+const q4 = @import("../quant/q4.zig");
+const xmat = @import("../engine/xmat.zig");
+const Q8Matrix = xmat.Q8Matrix;
+
+pub const Isa = enum { scalar, x86, neon, dot, i8mm };
+
+fn Gemv(comptime T: type) type {
+    return *const fn (*const T, [*]const i8, [*]const i32, [*]const f32, [*]f32) callconv(.c) void;
+}
+fn Gemm(comptime T: type) type {
+    return ?*const fn (*const T, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) callconv(.c) void;
+}
+pub const Act = *const fn ([*]const f32, usize, [*]i8, [*]i32, [*]f32) callconv(.c) void;
+
+pub const Table = struct {
+    isa: Isa,
+    bp2: Gemv(bp2.Bp2Matrix),
+    bp3: Gemv(bp3.Bp3Matrix),
+    q4: Gemv(q4.Q4Matrix),
+    q8: Gemv(Q8Matrix),
+    // null: one gemv a token
+    mm_bp2: Gemm(bp2.Bp2Matrix) = null,
+    mm_bp3: Gemm(bp3.Bp3Matrix) = null,
+    mm_q4: Gemm(q4.Q4Matrix) = null,
+    mm_q8: Gemm(Q8Matrix) = null,
+    act: Act = q4.zinc_quantize_act_g64,
+};
+
+pub const scalar: Table = .{ .isa = .scalar, .bp2 = xmat.zinc_gemv_bp2g_oracle, .bp3 = bp3.quarry_gemv_bp3_oracle, .q4 = q4.zinc_gemv_q4_oracle, .q8 = xmat.zinc_gemv_q8_oracle };
+
+const x86 = struct {
+    extern "c" fn zinc_gemv_bp2g_avx512(*const bp2.Bp2Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
+    extern "c" fn zinc_gemv_q8_avx512(*const Q8Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
+    extern "c" fn zinc_gemm_q8(*const Q8Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
+    extern "c" fn zinc_gemm_bp3(*const bp3.Bp3Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
+    extern "c" fn zinc_gemm_q4(*const q4.Q4Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
+    fn bp3Best(m: *const bp3.Bp3Matrix, a: [*]const i8, s: [*]const i32, c: [*]const f32, y: [*]f32) callconv(.c) void {
+        bp3.gemvBest(m, a, s, c, y);
+    }
+    fn has(f: std.Target.x86.Feature) bool {
+        return std.Target.x86.featureSetHas(builtin.cpu.features, f);
+    }
+    // the batched BP3/Q4 kernels need what the build assumed before (xmat.gemm_ok)
+    const gemm_ok = has(.avx512f) and has(.avx512bw) and has(.avx512vnni) and has(.gfni) and has(.f16c);
+    const table: Table = .{
+        .isa = .x86,
+        .bp2 = zinc_gemv_bp2g_avx512, // each falls back to its oracle without AVX-512
+        .bp3 = bp3Best,
+        .q4 = q4.zinc_gemv_q4_avx512,
+        .q8 = zinc_gemv_q8_avx512,
+        .mm_bp3 = if (gemm_ok) zinc_gemm_bp3 else null,
+        .mm_q4 = if (gemm_ok) zinc_gemm_q4 else null,
+        .mm_q8 = zinc_gemm_q8,
+    };
+};
+
+fn Arm(comptime sfx: []const u8, comptime isa: Isa) type {
+    return struct {
+        const table: Table = .{
+            .isa = isa,
+            .bp2 = @extern(Gemv(bp2.Bp2Matrix), .{ .name = "zinc_gemv_bp2_" ++ sfx }),
+            .bp3 = @extern(Gemv(bp3.Bp3Matrix), .{ .name = "zinc_gemv_bp3_" ++ sfx }),
+            .q4 = @extern(Gemv(q4.Q4Matrix), .{ .name = "zinc_gemv_q4_" ++ sfx }),
+            .q8 = @extern(Gemv(Q8Matrix), .{ .name = "zinc_gemv_q8_" ++ sfx }),
+            .mm_bp2 = @extern(Gemm(bp2.Bp2Matrix), .{ .name = "zinc_gemm_bp2_" ++ sfx }),
+            .mm_bp3 = @extern(Gemm(bp3.Bp3Matrix), .{ .name = "zinc_gemm_bp3_" ++ sfx }),
+            .mm_q4 = @extern(Gemm(q4.Q4Matrix), .{ .name = "zinc_gemm_q4_" ++ sfx }),
+            .mm_q8 = @extern(Gemm(Q8Matrix), .{ .name = "zinc_gemm_q8_" ++ sfx }),
+            .act = @extern(Act, .{ .name = "zinc_quantize_act_g64_" ++ sfx }),
+        };
+    };
+}
+
+const arm = builtin.cpu.arch == .aarch64;
+extern "c" fn zinc_arm_features() c_uint;
+
+/// The tables this CPU can run, fastest first (scalar last).
+pub fn available(buf: *[4]*const Table) []*const Table {
+    var n: usize = 0;
+    if (builtin.cpu.arch == .x86_64) {
+        buf[n] = &x86.table;
+        n += 1;
+    } else if (arm) {
+        const f = zinc_arm_features();
+        if (f & 3 == 3) {
+            buf[n] = &Arm("i8mm", .i8mm).table;
+            n += 1;
+        }
+        if (f & 1 != 0) {
+            buf[n] = &Arm("dot", .dot).table;
+            n += 1;
+        }
+        buf[n] = &Arm("neon", .neon).table;
+        n += 1;
+    }
+    buf[n] = &scalar;
+    return buf[0 .. n + 1];
+}
+
+var cur: std.atomic.Value(?*const Table) = .init(null);
+
+/// The table in use: the fastest available, or ZINC_ISA's if this CPU has it.
+pub fn active() *const Table {
+    if (cur.load(.acquire)) |t| return t;
+    var buf: [4]*const Table = undefined;
+    const all = available(&buf);
+    var t = all[0];
+    if (std.c.getenv("ZINC_ISA")) |want| {
+        for (all) |a| if (std.mem.eql(u8, @tagName(a.isa), std.mem.span(want))) {
+            t = a;
+        };
+    }
+    cur.store(t, .release);
+    return t;
+}
+
+/// Use t from now on (tests, benches).
+pub fn use(t: *const Table) void {
+    cur.store(t, .release);
+}
+
+test {
+    _ = @import("kern_test.zig");
+}

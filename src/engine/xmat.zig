@@ -53,24 +53,9 @@ pub const Q8Matrix = extern struct {
     zeros_f16: ?[*]u16 = null,
 };
 // activations: int8 with a sum and a scale per 64 values (bpx.quantAct)
-const Aq = [*]const [*]const i8;
-const Sums = [*]const [*]const i32;
-const Scales = [*]const [*]const f32;
-const Ys = [*]const [*]f32;
 pub extern "c" fn zinc_gemv_q8_oracle(m: *const Q8Matrix, aq: [*]const i8, sum: [*]const i32, scale: [*]const f32, y: [*]f32) void;
-extern "c" fn zinc_gemv_q8_avx512(m: *const Q8Matrix, aq: [*]const i8, sum: [*]const i32, scale: [*]const f32, y: [*]f32) void;
-extern "c" fn zinc_gemm_q8(m: *const Q8Matrix, nt: usize, aq: Aq, sum: Sums, scale: Scales, y: Ys) void;
 pub extern "c" fn zinc_gemv_bp2g_oracle(m: *const bp2.Bp2Matrix, aq: [*]const i8, sum: [*]const i32, scale: [*]const f32, y: [*]f32) void;
-extern "c" fn zinc_gemv_bp2g_avx512(m: *const bp2.Bp2Matrix, aq: [*]const i8, sum: [*]const i32, scale: [*]const f32, y: [*]f32) void;
-extern "c" fn zinc_gemm_bp3(m: *const bp3.Bp3Matrix, nt: usize, aq: Aq, sum: Sums, scale: Scales, y: Ys) void;
-extern "c" fn zinc_gemm_q4(m: *const q4.Q4Matrix, nt: usize, aq: Aq, sum: Sums, scale: Scales, y: Ys) void;
-
-const cpu = @import("builtin").cpu;
-fn has(f: std.Target.x86.Feature) bool {
-    return cpu.arch == .x86_64 and std.Target.x86.featureSetHas(cpu.features, f);
-}
-const avx512 = has(.avx512f) and has(.avx512bw) and has(.avx512vnni);
-const gemm_ok = avx512 and has(.gfni) and has(.f16c);
+const kern = @import("../cpu/kern.zig");
 
 pub const XMat = struct {
     kind: Kind,
@@ -132,22 +117,25 @@ pub const XMat = struct {
 
 /// y = W x for x as int8 (aq, with a sum and a scale per 64 values).
 pub fn gemv(m: *const XMat, aq: [*]const i8, sum: [*]const i32, scale: [*]const f32, y: [*]f32) void {
+    const k = kern.active();
     switch (m.kind) {
-        .bp2 => zinc_gemv_bp2g_avx512(&m.asBp2(), aq, sum, scale, y), // the oracle without AVX-512
-        .bp3 => bp3.gemvBest(&m.asBp3(), aq, sum, scale, y),
-        .q4 => q4.zinc_gemv_q4_avx512(&m.asQ4(), aq, sum, scale, y),
-        .q8 => zinc_gemv_q8_avx512(&m.asQ8(), aq, sum, scale, y),
+        .bp2 => k.bp2(&m.asBp2(), aq, sum, scale, y),
+        .bp3 => k.bp3(&m.asBp3(), aq, sum, scale, y),
+        .q4 => k.q4(&m.asQ4(), aq, sum, scale, y),
+        .q8 => k.q8(&m.asQ8(), aq, sum, scale, y),
     }
 }
 
 /// gemv for several tokens (each tile decoded once where a batched kernel exists); the
 /// same y bit for bit.
 pub fn gemm(m: *const XMat, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const [*]const f32, y: []const [*]f32) void {
+    const k = kern.active();
+    const n = aq.len;
     switch (m.kind) {
-        .bp3 => if (gemm_ok) return zinc_gemm_bp3(&m.asBp3(), aq.len, aq.ptr, sum.ptr, scale.ptr, y.ptr),
-        .q4 => if (gemm_ok) return zinc_gemm_q4(&m.asQ4(), aq.len, aq.ptr, sum.ptr, scale.ptr, y.ptr),
-        .q8 => return zinc_gemm_q8(&m.asQ8(), aq.len, aq.ptr, sum.ptr, scale.ptr, y.ptr),
-        .bp2 => {},
+        .bp2 => if (k.mm_bp2) |f| return f(&m.asBp2(), n, aq.ptr, sum.ptr, scale.ptr, y.ptr),
+        .bp3 => if (k.mm_bp3) |f| return f(&m.asBp3(), n, aq.ptr, sum.ptr, scale.ptr, y.ptr),
+        .q4 => if (k.mm_q4) |f| return f(&m.asQ4(), n, aq.ptr, sum.ptr, scale.ptr, y.ptr),
+        .q8 => if (k.mm_q8) |f| return f(&m.asQ8(), n, aq.ptr, sum.ptr, scale.ptr, y.ptr),
     }
     for (aq, sum, scale, y) |a, s, sc, o| gemv(m, a, s, sc, o);
 }

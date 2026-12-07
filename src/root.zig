@@ -17,6 +17,7 @@ pub const weight_error = @import("quant/weight_error.zig");
 pub const tcq = @import("quant/tcq.zig");
 pub const barrier = @import("cpu/barrier.zig");
 pub const cpu_pool = @import("cpu/pool.zig");
+pub const kern = @import("cpu/kern.zig");
 pub const gpu = @import("gpu/hal.zig");
 pub const gpu_pool = @import("gpu/pool.zig");
 pub const gpu_kernels = @import("gpu/kernels.zig");
