@@ -2,6 +2,7 @@
 //! both sides are multiples of 32 (patch 16 x merge 2) within a pixel budget (antialiased
 //! bicubic), scale to [-1, 1] (mean 0.5, std 0.5), cut 16x16 patches in 2x2-merge-block order.
 const std = @import("std");
+const resize = @import("resize.zig");
 
 extern "c" fn zinc_image_decode(data: [*]const u8, len: usize, max_dim: u32, max_area: u64, rgb: *?[*]u8, w: *u32, h: *u32) c_int;
 extern "c" fn zinc_image_free(p: ?[*]u8) void;
@@ -79,72 +80,20 @@ pub fn smartResize(h: usize, w: usize, max_px: usize) ![2]usize {
     return .{ @intFromFloat(hb), @intFromFloat(wb) };
 }
 
-/// Keys cubic with a = -0.5 (PIL's and torchvision's antialiased bicubic).
-fn cubic(x: f64) f64 {
-    const a: f64 = -0.5;
-    const t = @abs(x);
-    if (t < 1) return ((a + 2) * t - (a + 3)) * t * t + 1;
-    if (t < 2) return (((t - 5) * t + 8) * t - 4) * a;
-    return 0;
-}
-
-/// Torchvision's CPU bicubic resize uses signed 16-bit coefficients and rounds and clamps
-/// to RGB8 after each axis. The support widens when downsampling.
+/// Torchvision's CPU bicubic resize (i16 coefficients, RGB8 rounded and clamped after each
+/// axis) one axis at a time: the oracle for resize.zig.
 fn resampleAxis(a: std.mem.Allocator, src: []const u8, n_in: usize, n_out: usize, stride_in: usize, lines: usize, line_stride: usize, out: []u8, out_stride: usize, out_line_stride: usize) !void {
-    const scale = @as(f64, @floatFromInt(n_in)) / @as(f64, @floatFromInt(n_out));
-    const fs = @max(scale, 1.0);
-    const support = 2.0 * fs;
-    const max_taps = @as(usize, @intFromFloat(@ceil(support))) * 2 + 1;
-    const ranges = try a.alloc(struct { start: usize, len: usize }, n_out);
-    defer a.free(ranges);
-    const weights = try a.alloc(f64, n_out * max_taps);
-    defer a.free(weights);
-    var max_weight: f64 = 0;
-    for (ranges, 0..) |*range, o| {
-        const center = (@as(f64, @floatFromInt(o)) + 0.5) * scale;
-        const lo: usize = @intFromFloat(@max(0, @floor(center - support + 0.5)));
-        const hi: usize = @min(n_in, @as(usize, @intFromFloat(@max(0, @floor(center + support + 0.5)))));
-        range.* = .{ .start = lo, .len = hi - lo };
-        const row = weights[o * max_taps ..][0..range.len];
-        var total: f64 = 0;
-        for (row, lo..) |*weight, i| {
-            weight.* = cubic((@as(f64, @floatFromInt(i)) - center + 0.5) / fs);
-            total += weight.*;
-        }
-        for (row) |*weight| {
-            weight.* /= total;
-            max_weight = @max(max_weight, weight.*);
-        }
-    }
-    // Use the most fractional bits that keep the rounded coefficients in i16.
-    var precision: u5 = 1;
-    var unit: i32 = 2;
-    while (precision < 22 and max_weight * @as(f64, @floatFromInt(unit * 2)) < 32767.5) {
-        precision += 1;
-        unit *= 2;
-    }
-    const coeffs = try a.alloc(i16, max_taps);
-    defer a.free(coeffs);
-    for (ranges, 0..) |range, o| {
-        const taps = coeffs[0..range.len];
-        for (weights[o * max_taps ..][0..range.len], taps) |weight, *tap| {
-            tap.* = @intFromFloat(@round(weight * @as(f64, @floatFromInt(unit))));
-        }
-        for (0..lines) |l| {
-            var sum = unit >> 1;
-            for (taps, range.start..) |tap, i| sum += @as(i32, tap) * src[l * line_stride + i * stride_in];
-            out[l * out_line_stride + o * out_stride] = @intCast(std.math.clamp(sum >> precision, 0, 255));
-        }
-    }
+    const c = try resize.coefs(a, n_in, n_out);
+    defer c.deinit(a);
+    for (0..n_out) |o| for (0..lines) |l| {
+        var sum = c.unit >> 1;
+        for (c.taps[o * c.max_taps ..][0..c.len[o]], c.start[o]..) |tap, i| sum += @as(i32, tap) * src[l * line_stride + i * stride_in];
+        out[l * out_line_stride + o * out_stride] = @intCast(std.math.clamp(sum >> c.precision, 0, 255));
+    };
 }
 
-/// RGB8 pixels (h x w x 3) -> patches [gh * gw][3 * 16 * 16] in 2x2-merge-block order, scaled
-/// to [-1, 1]. Returns gh and gw (in patches).
-pub fn patches(a: std.mem.Allocator, rgb: []const u8, h: usize, w: usize, max_px: usize, out: *std.ArrayList(f32)) ![2]usize {
-    const t = try smartResize(h, w, std.math.clamp(max_px, min_pixels, max_pixels));
-    const th = t[0];
-    const tw = t[1];
-    // Planar RGB8, then resize rows (width) and columns (height).
+/// The oracle's resize: interleaved RGB8 to planar, width then height.
+fn resizeSlow(a: std.mem.Allocator, rgb: []const u8, h: usize, w: usize, th: usize, tw: usize) ![]u8 {
     const plane = try a.alloc(u8, 3 * h * w);
     defer a.free(plane);
     for (0..h * w) |i| for (0..3) |ch| {
@@ -154,25 +103,45 @@ pub fn patches(a: std.mem.Allocator, rgb: []const u8, h: usize, w: usize, max_px
     defer a.free(mid);
     try resampleAxis(a, plane, w, tw, 1, 3 * h, w, mid, 1, tw);
     const img = try a.alloc(u8, 3 * th * tw);
-    defer a.free(img);
     for (0..3) |ch| try resampleAxis(a, mid[ch * h * tw ..], h, th, tw, tw, 1, img[ch * th * tw ..], tw, 1);
+    return img;
+}
+
+const Cut = struct { img: []const u8, th: usize, tw: usize, out: []f32 };
+
+/// Block rows lo..hi (of 2 patch rows each) into patches.
+fn cut(c: *const Cut, lo: usize, hi: usize, _: usize) void {
     const P = 16;
-    const gh = th / P;
-    const gw = tw / P;
-    try out.ensureTotalCapacity(a, gh * gw * 3 * P * P);
-    out.clearRetainingCapacity();
-    var br: usize = 0;
-    while (br < gh) : (br += 2) {
+    const gw = c.tw / P;
+    var k = lo * gw * 2 * 3 * P * P;
+    for (lo..hi) |b| {
         var bc: usize = 0;
         while (bc < gw) : (bc += 2) for (0..2) |ir| for (0..2) |ic| {
-            const pr = br + ir;
+            const pr = 2 * b + ir;
             const pc = bc + ic;
-            for (0..3) |ch| for (0..P) |y| for (0..P) |x| {
-                const pixel: f32 = @floatFromInt(img[ch * th * tw + (pr * P + y) * tw + pc * P + x]);
-                out.appendAssumeCapacity((pixel - 127.5) / 127.5);
+            for (0..3) |ch| for (0..P) |y| {
+                const row = c.img[ch * c.th * c.tw + (pr * P + y) * c.tw + pc * P ..][0..P];
+                for (c.out[k..][0..P], row) |*o, px| o.* = (@as(f32, @floatFromInt(px)) - 127.5) / 127.5;
+                k += P;
             };
         };
     }
+}
+
+/// RGB8 pixels (h x w x 3) -> patches [gh * gw][3 * 16 * 16] in 2x2-merge-block order, scaled
+/// to [-1, 1]. Returns gh and gw (in patches).
+pub fn patches(a: std.mem.Allocator, rgb: []const u8, h: usize, w: usize, max_px: usize, out: *std.ArrayList(f32)) ![2]usize {
+    const t = try smartResize(h, w, std.math.clamp(max_px, min_pixels, max_pixels));
+    const th = t[0];
+    const tw = t[1];
+    const img = try resize.resize(a, rgb, h, w, th, tw);
+    defer a.free(img);
+    const P = 16;
+    const gh = th / P;
+    const gw = tw / P;
+    try out.resize(a, gh * gw * 3 * P * P);
+    const c: Cut = .{ .img = img, .th = th, .tw = tw, .out = out.items };
+    resize.par(gh / 2, &c, cut);
     return .{ gh, gw };
 }
 
@@ -358,6 +327,22 @@ test "RGB8 bicubic upsampling and downsampling match Torchvision CPU" {
         .{ 124, 119, 137, 117, 132 },
     };
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want_down), &down);
+}
+
+test "the threaded resize is bit-exact with the one-axis oracle, down and up" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(3);
+    const cases = [_][4]usize{ .{ 217, 389, 96, 160 }, .{ 40, 33, 64, 96 }, .{ 1100, 1700, 544, 832 }, .{ 64, 64, 64, 64 } };
+    for (cases) |cs| {
+        const rgb = try a.alloc(u8, cs[0] * cs[1] * 3);
+        defer a.free(rgb);
+        prng.random().bytes(rgb);
+        const want = try resizeSlow(a, rgb, cs[0], cs[1], cs[2], cs[3]);
+        defer a.free(want);
+        const got = try resize.resize(a, rgb, cs[0], cs[1], cs[2], cs[3]);
+        defer a.free(got);
+        try std.testing.expectEqualSlices(u8, want, got);
+    }
 }
 
 test "patches: a flat image stays flat, in merge-block order, scaled to [-1, 1]" {
