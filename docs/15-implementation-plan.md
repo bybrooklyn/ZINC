@@ -45,13 +45,14 @@ Also built, not in the plan: `q4z serve` (OpenAI chat, Anthropic messages, Respo
 
 ## 3. What remains, in order
 
-1. **Memlock**: raise the limit and measure decode with experts locked (swings 12–31 tok/s today).
-2. **Attention core and PLE on the GPU**: fewer round trips per token (`09` item 2).
-3. **MTP from the base model's head** (PR #9, merged): fetch the head, measure acceptance with `q4z mtp-accept`, then decide.
-4. **Long context on the real model**: needle runs, then a long agent session.
-5. **Router histogram**: decides whether any VRAM expert cache is worth building (`09` item 3).
-6. **A full Claude Code session** against the real model.
-7. **`q4z pull --run`** exercised; install scripts re-tested.
+1. **Memlock**: when the lock fails the experts are now copied into RAM (decode 10-29 tok/s on the loaded desktop, 4-8 before); measure with the lock held once the limit is raised.
+2. **GPU kernel time** (~12 ms a token): the medium int8 shapes on the block kernel (512x2048 at 67 GB/s), then fewer launches (merge matrices that share an input: GDN qkv/z/a/b, hyper down/inject).
+3. **Attention core and PLE on the GPU**: fewer round trips per token (`09` item 2).
+4. **MTP from the base model's head** (PR #9, merged): fetch the head, measure acceptance with `q4z mtp-accept`, then decide.
+5. **Long context on the real model**: needle runs, then a long agent session.
+6. **VRAM expert cache**: built (routing measured as concentrated, `09` item 3); pays only with more free VRAM (`21`).
+7. **A full Claude Code session** against the real model; opencode and pi end to end.
+8. **`q4z pull --run`** exercised; install scripts re-tested.
 
 ## 4. What must not be built yet
 
