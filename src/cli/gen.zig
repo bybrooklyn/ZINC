@@ -85,7 +85,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer mtp.deinit(gpa);
     if (mtp_path) |path| {
         session.speculative = mtp.load(io, gpa, &model, pool, path, spec_n) catch |e| {
-            try out.print("q4z gen: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), diag.last });
+            try out.print("q4z gen: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), qwen4.diag.last });
             try out.flush();
             return 4;
         };

@@ -43,6 +43,8 @@ pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
                 const q8 = switch (e.codec.?) {
                     .raw => false,
                     .q8r64 => true,
+                    // PLE row codecs need rowq tables in the model, not Tensors (docs/23)
+                    .q8g128, .q4g32 => return error.UnsupportedCodec,
                 };
                 try ck.map.put(a, name, .{ .dtype = e.dtype.?, .shape = shape, .data = try sh.bytes(e.parts[0]), .q8 = q8 });
             },
