@@ -188,14 +188,17 @@ pub fn quantW(gpa: std.mem.Allocator, mode: Mode, fmt: Format, rows: usize, d: u
         defer gpa.free(sc);
         const v = sc[128 * d ..][0..d];
         const t = sc[128 * d + d ..];
+        // prepare consumes H: refinement keeps a copy
+        const hc = try gpa.alloc(f32, if (o.refine > 0) d * d else 0);
+        defer gpa.free(hc);
         var damp = o.damp;
         for (0..4) |_| {
+            if (o.refine > 0) @memcpy(hc, h);
             if (gptq.prepare(h, d, damp, sc[0 .. 128 * d], v)) {
                 _ = gptq.solve(fmt, rows, d, w, h, v, e, t, codes, scales);
                 if (o.refine > 0) {
-                    buildH(x, n, d, avg, o.prior, xt, h);
-                    refine.regularize(h, d, damp);
-                    _ = try refine.refine(gpa, fmt, rows, d, w, h, o.refine, e, codes, scales);
+                    refine.regularize(hc, d, damp);
+                    _ = try refine.refine(gpa, fmt, rows, d, w, hc, o.refine, e, codes, scales);
                 }
                 done = true;
                 break;

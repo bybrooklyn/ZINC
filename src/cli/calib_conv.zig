@@ -53,7 +53,8 @@ pub fn conversation(a: std.mem.Allocator, s: *engine.Session, tok: *const bpe.To
     try text.appendSlice(a, try p.text(a));
     for (0..lim.turns) |k| {
         if (ids.items.len + lim.turn_tokens > lim.context) break;
-        if (k > 0) try scaffold(a, tok, "<|im_start|>assistant\n<think>", &ids, &text);
+        // as chat.encode opens the reply
+        if (k > 0) try scaffold(a, tok, if (p.effort == .off) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>", &ids, &text);
         const reply = try turn(a, s, tok, params, lim.turn_tokens, &ids, &text);
         try scaffold(a, tok, "<|im_end|>\n", &ids, &text);
         if (std.mem.indexOf(u8, reply, "</tool_call>") == null or k + 1 == lim.turns) break;

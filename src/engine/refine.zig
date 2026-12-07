@@ -93,7 +93,7 @@ pub fn refine(gpa: std.mem.Allocator, fmt: Format, rows: usize, d: usize, w: []c
                 const s16: f16 = @floatCast(sc + ug / uhu);
                 const ds = @as(f32, s16) - sc;
                 const dsj = ds * ds * uhu - 2 * ds * ug;
-                if (!std.math.isFinite(@as(f32, s16)) or !(dsj < 0)) continue;
+                if (!(@as(f32, s16) > 0) or !std.math.isFinite(@as(f32, s16)) or !(dsj < 0)) continue;
                 scales[si] = s16;
                 gain += dsj;
                 la.axpy(ds, u[0..wd], dr);
