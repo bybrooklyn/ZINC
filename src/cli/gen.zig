@@ -118,6 +118,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     try out.flush();
 
     session.output = output;
+    var decode: engine.DecodeProfile = .{};
+    session.decode_profile = &decode;
     // the session prefills, then decodes (speculatively with --spec); the first token
     // arriving marks the end of prefill
     const Printer = struct {
@@ -160,6 +162,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (session.speculative != null) {
         const ss = session.spec_stats;
         try out.print("speculative: {d} rounds, {d} drafted, {d} accepted, {d:.2} tokens a round; drafter {d:.2}s, {d} GPU trips\n", .{ ss.rounds, ss.drafted, ss.accepted, ss.tokensPerRound(), @as(f64, @floatFromInt(ss.head_ns)) / 1e9, ss.head_trips });
+        try out.print("  breakdown (ns, cumulative): draft {d} rounds, total {d}, propose {d}, sample {d}; no draft {d} rounds, total {d}, propose {d}, step + output copies {d}, sample {d}\n", .{
+            ss.draft.rounds,       ss.draft.total_ns,    ss.draft.propose_ns,    ss.draft.sample_ns,
+            ss.no_draft.rounds,    ss.no_draft.total_ns, ss.no_draft.propose_ns, ss.plain_ns,
+            ss.no_draft.sample_ns,
+        });
+        if (ss.save_bytes > 0) try out.print("  host drafts: save {d} ns ({d} buffer bytes), verify {d} ns, restore {d} ns ({d} buffer bytes), replay {d} ns\n", .{
+            ss.save_ns, ss.save_bytes, ss.verify_ns, ss.restore_ns, ss.restore_bytes, ss.replay_ns,
+        });
+        if (ss.device_verify_ns > 0) try out.print("  device drafts: save + verify (combined) {d} ns ({d} snapshot bytes saved), cutback (host elapsed) {d} ns ({d} snapshot bytes restored)\n", .{
+            ss.device_verify_ns, decode.device_save_bytes, ss.device_cutback_ns, decode.device_restore_bytes,
+        });
     }
     try out.print("\n\nprefill {d} tok in {d:.1}s ({d:.2} tok/s), generated {d} tok in {d:.1}s ({d:.2} tok/s)\n", .{
         ids.len,  prefill_s, @as(f64, @floatFromInt(ids.len)) / prefill_s,
@@ -178,6 +191,19 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         @as(f64, @floatFromInt(sp.mixer)) / s9, @as(f64, @floatFromInt(sp.hyper)) / s9,
         @as(f64, @floatFromInt(sp.ple)) / s9,
     });
+    try out.writeAll("decode breakdown (ms per token): ");
+    if (decode.samples == 0) {
+        try out.writeAll("no decode samples\n");
+    } else {
+        if (decode.device_calls > 0) try out.print("device decode (combined) {d:.3}, ", .{decode.msPerToken(decode.device)});
+        if (session.spec_stats.device_cutback_ns > 0) try out.print("device cutback (host elapsed) {d:.3}, ", .{decode.msPerToken(session.spec_stats.device_cutback_ns)});
+        if (decode.host_calls > 0) try out.print("GDN {d:.3}, sparse attention {d:.3}, MoE routed experts {d:.3}, MoE shared expert + router {d:.3}, hyper-connections {d:.3}, PLE {d:.3}, final norm {d:.3}, lm_head {d:.3}, ", .{
+            decode.msPerToken(decode.gdn),           decode.msPerToken(decode.attn),  decode.msPerToken(decode.routed),
+            decode.msPerToken(decode.shared_router), decode.msPerToken(decode.hyper), decode.msPerToken(decode.ple),
+            decode.msPerToken(decode.final_norm),    decode.msPerToken(decode.head),
+        });
+        try out.print("sampling {d:.3}\n", .{decode.msPerToken(decode.sample)});
+    }
     try out.flush();
     return 0;
 }

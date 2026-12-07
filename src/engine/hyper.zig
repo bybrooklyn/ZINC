@@ -19,7 +19,14 @@ pub const Hyper = struct {
 pub fn pre(c: *const Config, st: *State, h: *const Hyper, mixed: []f32, inj: ?[]f32) void {
     const H = c.hidden_size;
     const hc = c.hc_count;
+    const profile = if (inj == null) st.decode_profile else null;
+    const start = if (profile != null) st.decodeNow() else 0;
     groupRms(st.streams, h.norm1p, H, c.rms_norm_eps, st.hc_normed);
+    const norm_end = if (profile != null) st.decodeNow() else 0;
+    defer if (profile) |timing| {
+        timing.final_norm += norm_end - start;
+        st.timeDecode(.hyper, norm_end);
+    };
     if (inj) |out| {
         st.matvecs(&.{ h.down, h.inject.? }, st.hc_normed, &.{ st.hc_rank, out });
         injectAct(hc, out);
