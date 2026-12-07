@@ -991,14 +991,33 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     while (true) {
         const cfd = std.c.accept(sock, null, null);
         if (cfd < 0) continue;
-        if (cfg.io != null) {
-            if (std.Thread.spawn(.{}, connection, .{ alloc, cfg, cfd })) |t| {
-                t.detach();
-                continue;
-            } else |_| {}
-        }
+        if (cfg.io != null) dispatch(alloc, cfg, cfd) else connection(alloc, cfg, cfd);
+    }
+}
+
+/// Connection threads; chat requests queue on model_lock while holding one.
+const max_connections = 64;
+var open_connections: std.atomic.Value(usize) = .init(0);
+
+/// Answer `cfd` on its own thread, or 503 and close it when max_connections are open.
+fn dispatch(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void {
+    if (open_connections.fetchAdd(1, .acq_rel) >= max_connections) {
+        _ = open_connections.fetchSub(1, .acq_rel);
+        sendHttp(cfd, "503 Service Unavailable", "application/json", "{\"error\":{\"type\":\"overloaded\",\"message\":\"too many connections\"}}");
+        _ = std.c.close(cfd);
+        return;
+    }
+    if (std.Thread.spawn(.{}, connectionThread, .{ alloc, cfg, cfd })) |t| {
+        t.detach();
+    } else |_| {
+        _ = open_connections.fetchSub(1, .acq_rel);
         connection(alloc, cfg, cfd);
     }
+}
+
+fn connectionThread(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void {
+    defer _ = open_connections.fetchSub(1, .acq_rel);
+    connection(alloc, cfg, cfd);
 }
 
 /// Read one request from `cfd`, answer it, close it.
@@ -1317,6 +1336,33 @@ test "Content-Length: overflow is 413, garbage or conflicting values are 400" {
     try expectConnection(.{}, get ++ "Content-Length: abc\r\n\r\n", "400");
     try expectConnection(.{}, get ++ "Content-Length: +0\r\n\r\n", "400");
     try expectConnection(.{}, get ++ "Content-Length: 0\r\nContent-Length: 5\r\n\r\n", "400");
+}
+
+test "connections past max_connections get 503, not a thread" {
+    open_connections.store(max_connections, .monotonic);
+    defer open_connections.store(0, .monotonic);
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    dispatch(std.testing.allocator, .{}, fds[0]); // closes fds[0]
+    var buf: [64]u8 = undefined;
+    const n = std.c.read(fds[1], &buf, buf.len);
+    try std.testing.expect(n > 0);
+    try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 503");
+    try std.testing.expectEqual(max_connections, open_connections.load(.monotonic));
+
+    // under the cap: a thread answers and frees its slot
+    open_connections.store(0, .monotonic);
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    try writeAll(fds[1], "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    dispatch(std.testing.allocator, .{}, fds[0]);
+    var reply: [16]u8 = undefined;
+    while (true) { // until the thread closes the socket
+        const m = std.c.read(fds[1], &reply, reply.len);
+        if (m <= 0) break;
+    }
+    while (open_connections.load(.acquire) != 0) std.Thread.yield() catch {};
 }
 
 test "GET / serves the web UI" {
