@@ -76,6 +76,26 @@ fn gatherWith(c: *const Config, st: *const State, p: *const Ple, hist: []const u
     }
 }
 
+/// Start reading `token`'s rows (it has not joined the history yet). Called before the
+/// first layers run, so the disk reads overlap them instead of stalling the PLE layer.
+pub fn prefetch(c: *const Config, p: *const Ple, ps: *const PleState, token: u32) void {
+    const eos = c.eos_token_id;
+    var mixed: u64 = @as(u64, token) * p.mult[0];
+    var eos_seen = false;
+    var col: usize = 0;
+    for (2..c.ngram_size + 1) |ngram| {
+        const prev = ps.hist[ngram - 2];
+        const tok: u32 = if (eos_seen) eos else prev;
+        if (prev == eos) eos_seen = true;
+        mixed ^= @as(u64, tok) * p.mult[ngram - 1];
+        for (0..c.heads_per_ngram) |_| {
+            const r = mixed % p.sizes[col] + p.offs[col];
+            p.shards[r / p.rows_per_shard].rowsView(r % p.rows_per_shard, 1).willNeed();
+            col += 1;
+        }
+    }
+}
+
 const max_hist = 16;
 
 /// `gather` for a chunk of tokens (emb is [n][embed]). The rows come from a table far

@@ -272,6 +272,10 @@ pub const Model = struct {
         for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
         st.rope(st.pos, st.cos, st.sin);
 
+        // the n-gram rows depend only on the tokens: start reading them before layer 0
+        for (self.layers, st.layers) |*layer, *ls| {
+            if (layer.ple) |*p| ple.prefetch(c, p, &ls.ple.?, token);
+        }
         const now = @import("gpu.zig").Gpu.now;
         const sp = &st.step_prof;
         for (self.layers, st.layers, 0..) |*layer, *ls, li| {
