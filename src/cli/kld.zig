@@ -291,6 +291,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     if (i != args.len or o.model == null or saving == comparing or tokens < 2 or batch == 0 or batch > 256) return bad(out);
 
     var ckpt: engine.Checkpoint = undefined;
+    load.ple_exact = saving; // a reference reads the exact PLE rows
     var model = load.model(io, gpa, arena, o.model.?, &ckpt, out) catch return fail(out);
     defer ckpt.deinit();
     defer model.deinit();

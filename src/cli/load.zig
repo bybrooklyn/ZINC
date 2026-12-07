@@ -91,12 +91,25 @@ fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
     };
 }
 
+/// Set before loading by commands that need the exact PLE rows (references, calibration):
+/// with ZINC_PLE_CODEC unset they take the BF16 extract, not the q8 one.
+pub var ple_exact = false;
+
 /// The extracts to look for, best first: ZINC_PLE_CODEC's codec (else q8g32), then BF16
 /// (re-encoded as read when a codec was asked for). ZINC_PLE_CODEC=bf16: BF16 only.
-fn extractCodecs(buf: *[2]?rowq.Codec) []const ?rowq.Codec {
-    const v = std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse "");
-    buf.* = .{ if (v.len == 0) .q8g32 else rowq.Codec.parse(v), null };
+pub fn extractCodecs(buf: *[2]?rowq.Codec, env: []const u8) []const ?rowq.Codec {
+    buf.* = .{ if (env.len == 0) (if (ple_exact) null else .q8g32) else rowq.Codec.parse(env), null };
     return if (buf[0] == null) buf[1..] else buf;
+}
+
+test extractCodecs {
+    var b: [2]?rowq.Codec = undefined;
+    try std.testing.expectEqualSlices(?rowq.Codec, &.{ .q8g32, null }, extractCodecs(&b, ""));
+    try std.testing.expectEqualSlices(?rowq.Codec, &.{null}, extractCodecs(&b, "bf16"));
+    try std.testing.expectEqualSlices(?rowq.Codec, &.{ .q8g128, null }, extractCodecs(&b, "q8g128"));
+    ple_exact = true;
+    defer ple_exact = false;
+    try std.testing.expectEqualSlices(?rowq.Codec, &.{null}, extractCodecs(&b, ""));
 }
 
 /// Where `zn ple-extract` writes: ~/.zinc/cache/ple.
@@ -109,7 +122,7 @@ pub fn pleDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
 /// for these rows (extractCodecs).
 fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, out: *std.Io.Writer) !void {
     var buf: [2]?rowq.Codec = undefined;
-    const codecs = extractCodecs(&buf);
+    const codecs = extractCodecs(&buf, std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse ""));
     const dir = pleDir(io, arena) catch return;
     std.Io.Dir.cwd().access(io, dir, .{}) catch return; // (the fingerprint reads 16 rows)
     for (m.layers) |*l| if (l.ple) |*p| for (codecs) |codec| {

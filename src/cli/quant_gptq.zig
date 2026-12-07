@@ -125,6 +125,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (down_bits.items.len == 0) try down_bits.append(arena, 4);
 
     var ckpt: engine.Checkpoint = undefined;
+    load.ple_exact = true; // calibration sees the exact PLE rows
     var model = load.model(io, gpa, arena, dir.?, &ckpt, out) catch return fail(out);
     defer ckpt.deinit();
     defer model.deinit();

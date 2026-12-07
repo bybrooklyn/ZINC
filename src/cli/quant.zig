@@ -59,6 +59,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (i != argv.len or dir == null or (path == null) == (measure == null) or (alloc != null and !bitplane)) return bad(out);
 
     var ckpt: engine.Checkpoint = undefined;
+    load.ple_exact = true; // calibration sees the exact PLE rows
     var model = load.model(io, gpa, arena, dir.?, &ckpt, out) catch {
         try out.flush();
         return 4;
