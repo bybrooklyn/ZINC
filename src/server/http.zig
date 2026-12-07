@@ -580,6 +580,7 @@ const ReqGenParams = struct {
     sample: sampler.SampleParams,
     stops: []const []const u8 = &.{}, // request stop strings (point into the request JSON)
     seed: ?u64 = null,
+    include_usage: bool = false,
 };
 
 fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize, default_sample: sampler.SampleParams) ReqGenParams {
@@ -588,6 +589,11 @@ fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize
     defer parsed.deinit();
     if (parsed.value != .object) return out;
     const obj = parsed.value.object;
+    if (obj.get("stream_options")) |options| {
+        if (options == .object) {
+            if (options.object.get("include_usage")) |usage| out.include_usage = usage == .bool and usage.bool;
+        }
+    }
     if (obj.get("max_tokens") orelse obj.get("max_completion_tokens") orelse obj.get("max_output_tokens")) |mt| {
         if (mt == .integer and mt.integer > 0) {
             out.max_tokens = @min(@as(usize, @intCast(mt.integer)), 16384);
@@ -1015,6 +1021,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
         filt: stops.StopFilter = .{ .stops = &.{} },
         safe: std.ArrayList(u8) = .empty,
         tool_idx: usize = 0,
+        chunk_end: []const u8,
         fn onEvent(self: *@This(), ev: stream_decoder.Event) !void {
             var buf: std.ArrayList(u8) = .empty;
             defer buf.deinit(self.alloc);
@@ -1022,13 +1029,15 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
                 .thinking => {
                     try buf.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"");
                     try appendJsonEscaped(self.alloc, &buf, ev.data);
-                    try buf.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
+                    try buf.appendSlice(self.alloc, "\"},\"finish_reason\":null}]");
+                    try buf.appendSlice(self.alloc, self.chunk_end);
                     try writeAll(self.fd, buf.items);
                 },
                 .text => {
                     try buf.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
                     try appendJsonEscaped(self.alloc, &buf, ev.data);
-                    try buf.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
+                    try buf.appendSlice(self.alloc, "\"},\"finish_reason\":null}]");
+                    try buf.appendSlice(self.alloc, self.chunk_end);
                     try writeAll(self.fd, buf.items);
                 },
                 .tool_call => {
@@ -1041,7 +1050,8 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
                     try appendJsonEscaped(self.alloc, &buf, tc.name);
                     try buf.appendSlice(self.alloc, "\",\"arguments\":\"");
                     try appendJsonEscaped(self.alloc, &buf, tc.arguments);
-                    try buf.appendSlice(self.alloc, "\"}}]}},\"finish_reason\":null}]}\n\n");
+                    try buf.appendSlice(self.alloc, "\"}}]}},\"finish_reason\":null}]");
+                    try buf.appendSlice(self.alloc, self.chunk_end);
                     try writeAll(self.fd, buf.items);
                 },
                 .stop => {},
@@ -1058,19 +1068,42 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
         }
     };
 
-    var ctx = LiveCtx{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.initWithThinking(alloc, prompt.thinking), .filt = .{ .stops = gp.stops } };
+    const chunk_end = if (gp.include_usage) ",\"usage\":null}\n\n" else "}\n\n";
+    var ctx = LiveCtx{
+        .fd = fd,
+        .alloc = alloc,
+        .tok = tok,
+        .dec = stream_decoder.StreamDecoder.initWithThinking(alloc, prompt.thinking),
+        .filt = .{ .stops = gp.stops },
+        .chunk_end = chunk_end,
+    };
     defer ctx.filt.deinit(alloc);
     defer ctx.safe.deinit(alloc);
     defer ctx.dec.deinit();
-    _ = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveCtx.onToken);
-    reply_truncated = lm.truncated;
+    var usage: engine.Session.GenerationUsage = .{};
+    lm.generation_usage = if (gp.include_usage) &usage else null;
+    defer lm.generation_usage = null;
+    if (lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveCtx.onToken)) |_| {
+        reply_truncated = lm.truncated;
+    } else |err| {
+        if (err != error.StopSequence) return err;
+        reply_truncated = false;
+    }
     try ctx.dec.feed(ctx.filt.rest(), &ctx, LiveCtx.onEvent);
     try ctx.dec.flush(&ctx, LiveCtx.onEvent);
 
     const finish = if (ctx.tool_idx > 0) "tool_calls" else if (reply_truncated) "length" else "stop";
-    var end_buf: [192]u8 = undefined;
-    const end_msg = std.fmt.bufPrint(&end_buf, "data: {{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\ndata: [DONE]\n\n", .{finish}) catch return;
+    const chunk_head = "data: {\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",";
+    var end_buf: [256]u8 = undefined;
+    const end_msg = try std.fmt.bufPrint(&end_buf, "{s}\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]{s}", .{ chunk_head, finish, chunk_end });
     try writeAll(fd, end_msg);
+    if (gp.include_usage) {
+        const usage_msg = try std.fmt.bufPrint(&end_buf, "{s}\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"decode_time_ns\":{d}}}\n\n", .{
+            chunk_head, prompt_ids.len, usage.tokens, prompt_ids.len + usage.tokens, usage.decodeNs(),
+        });
+        try writeAll(fd, usage_msg);
+    }
+    try writeAll(fd, "data: [DONE]\n\n");
 }
 
 fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
@@ -1508,6 +1541,11 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     const resp_stream = "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n\r\n{\"stream\":true,\"input\":\"abc\"}";
     try expectSocketResponse(alloc, cfg, resp_stream, "200 OK", "event: response.created");
     try expectSocketResponse(alloc, cfg, resp_stream, "200 OK", "event: response.completed");
+
+    const openai_stream = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n" ++
+        "{\"stream\":true,\"max_tokens\":1,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]";
+    try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":true}}", "200 OK", "\"completion_tokens\":1,");
+    try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":false}}", "200 OK", "\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n");
 
     const h = try handleRequest(alloc, cfg, "GET /health HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
     defer alloc.free(h.body);
@@ -2251,7 +2289,7 @@ test "live OpenAI and Anthropic streams start inside prefilled thinking" {
         defer _ = std.c.close(fds[1]);
         {
             defer _ = std.c.close(fds[0]);
-            try case.stream(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = true }, .{ .max_tokens = 4, .sample = .{} });
+            try case.stream(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = true }, .{ .max_tokens = 4, .sample = .{}, .include_usage = true });
         }
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(alloc);
@@ -2264,5 +2302,21 @@ test "live OpenAI and Anthropic streams start inside prefilled thinking" {
         try std.testing.expect(std.mem.indexOf(u8, out.items, case.reasoning) != null);
         try std.testing.expect(std.mem.indexOf(u8, out.items, case.answer) != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "private"));
+        if (case.stream == streamLiveOpenAi) {
+            const head = "\"choices\":[],\"usage\":";
+            const at = std.mem.indexOf(u8, out.items, head) orelse return error.MissingUsage;
+            const start = std.mem.lastIndexOf(u8, out.items[0..at], "data: ").? + "data: ".len;
+            const end = std.mem.indexOfScalarPos(u8, out.items, at, '\n').?;
+            const chunk = try std.json.parseFromSlice(struct {
+                usage: struct { prompt_tokens: usize, completion_tokens: usize, total_tokens: usize },
+                decode_time_ns: u64,
+            }, alloc, out.items[start..end], .{ .ignore_unknown_fields = true });
+            defer chunk.deinit();
+            try std.testing.expectEqual(ids.len, chunk.value.usage.prompt_tokens);
+            try std.testing.expectEqual(gen.len, chunk.value.usage.completion_tokens);
+            try std.testing.expectEqual(ids.len + gen.len, chunk.value.usage.total_tokens);
+            try std.testing.expect(chunk.value.decode_time_ns > 0);
+            try std.testing.expectEqualStrings("\n\ndata: [DONE]\n\n", out.items[end..]);
+        }
     }
 }

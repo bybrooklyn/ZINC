@@ -137,7 +137,7 @@ pub const Workers = struct {
 
     server_result: anyerror!server.Result = .stopped,
     health_result: ?anyerror!transport.Health = null,
-    chat_result: anyerror!u16 = 200,
+    chat_result: anyerror!transport.ChatResult = .{ .status = 200 },
     placement_result: ?anyerror!transport.Placement = null,
 
     pub fn job(self: *Workers, task: Task) *Job {

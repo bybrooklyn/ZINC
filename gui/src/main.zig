@@ -19,7 +19,7 @@ const Turn = struct {
     clipped: bool = false,
     elapsed_ms: i64 = 0,
     first_text_ms: i64 = -1,
-    result: anyerror!u16 = 200,
+    result: anyerror!transport.ChatResult = .{ .status = 200 },
 
     fn setPrompt(self: *Turn, text: []const u8) void {
         @memcpy(self.prompt[0..text.len], text);
@@ -168,6 +168,7 @@ const App = struct {
     top_p: [24]u8 = @splat(0),
     turns: [workers.turn_limit]Turn = undefined,
     turn_count: usize = 0,
+    older_usage: protocol.Usage = .{},
     next_turn_id: usize = 1,
     chat_width: f32 = 0,
     chat_scroll: dvui.ScrollInfo = .{},
@@ -606,8 +607,18 @@ const App = struct {
         return self.serverActive() and !self.requestBusy() and !self.chat_pending;
     }
 
+    fn chatRate(self: *const App) ?f64 {
+        var usage = self.older_usage;
+        const count = self.turn_count - @intFromBool(self.chat_pending);
+        for (self.turns[0..count]) |*turn| {
+            if (turn.result) |result| usage.add(result.usage) else |_| {}
+        }
+        return usage.tokensPerSecond();
+    }
+
     fn sendChat(self: *App, prompt: []const u8) void {
         if (self.turn_count == self.turns.len) {
+            if (self.turns[0].result) |result| self.older_usage.add(result.usage) else |_| {}
             @memmove(self.turns[0 .. self.turns.len - 1], self.turns[1..]);
             self.turn_count -= 1;
         }
@@ -759,10 +770,15 @@ const App = struct {
         const label = if (!self.serverActive()) "Server offline" else if (self.chat_pending)
             if (job.cancel.load(.acquire)) "Canceling" else "Generating"
         else if (self.work.job(.placement).running()) "Reading model placement" else "";
-        if (label.len == 0) {
+        var rate_buf: [96]u8 = undefined;
+        const status = if (self.chatRate()) |rate|
+            std.fmt.bufPrint(&rate_buf, "{s}{s}{d:.1} tok/s avg", .{ label, if (label.len == 0) "" else "  ·  ", rate }) catch label
+        else
+            label;
+        if (status.len == 0) {
             _ = dvui.spacer(@src(), .{ .expand = .horizontal });
         } else {
-            dvui.labelNoFmt(@src(), label, .{}, .{
+            dvui.labelNoFmt(@src(), status, .{}, .{
                 .expand = .horizontal,
                 .max_size_content = .width(0),
                 .padding = .{ .x = 8 },
@@ -770,6 +786,12 @@ const App = struct {
                 .font = dvui.themeGet().font_mono,
                 .gravity_y = 0.5,
             });
+        }
+        if (self.turn_count > 0 and !self.chat_pending and action(@src(), "Clear chat", true, false)) {
+            self.turn_count = 0;
+            self.older_usage = .{};
+            self.follow_chat = true;
+            dvui.refresh(null, @src(), null);
         }
         if (self.chat_pending) {
             if (action(@src(), "Cancel", !job.cancel.load(.acquire), false)) job.stop();
@@ -856,11 +878,14 @@ const App = struct {
         defer row.deinit();
         var stats = dvui.textLayout(@src(), .{}, .{ .expand = .horizontal, .gravity_y = 0.5, .padding = .{}, .background = false });
         const style: dvui.Options = .{ .font = dvui.themeGet().font_mono.withSize(11), .color_text = .{ .color = muted() } };
-        if (turn.result) |status| {
-            if (status == 200) {
+        if (turn.result) |result| {
+            if (result.status == 200) {
                 stats.format("{d} ms total", .{turn.elapsed_ms}, style);
                 if (turn.first_text_ms >= 0) stats.format("  ·  {d} ms to first text", .{turn.first_text_ms}, style);
-            } else stats.format("HTTP {d}", .{status}, style);
+                if (result.usage) |usage| {
+                    if (usage.tokensPerSecond()) |rate| stats.format("  ·  {d:.1} tok/s", .{rate}, style);
+                }
+            } else stats.format("HTTP {d}", .{result.status}, style);
         } else |err| {
             if (err == error.Canceled) stats.addText("Canceled", style) else stats.format("Request failed ({s})", .{@errorName(err)}, style);
         }

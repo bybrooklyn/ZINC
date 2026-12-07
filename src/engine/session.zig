@@ -13,6 +13,25 @@ const verify_dev = @import("verify_dev.zig");
 pub const Image = struct { start: usize, h: usize, w: usize, emb: []const f32, hash: u64 };
 
 pub const Session = struct {
+    pub const GenerationUsage = struct {
+        tokens: usize = 0,
+        first_ns: u64 = 0,
+        last_ns: u64 = 0,
+
+        fn record(self: *GenerationUsage, now: u64) void {
+            if (self.tokens == 0) self.first_ns = now;
+            self.last_ns = now;
+            self.tokens += 1;
+        }
+
+        pub fn decodeNs(self: GenerationUsage) u64 {
+            return self.last_ns - self.first_ns;
+        }
+    };
+
+    /// Optional request-local usage. Records output IDs before text filtering and streaming.
+    generation_usage: ?*GenerationUsage = null,
+
     model: *const model_zig.Model,
     st: model_zig.State,
     gpa: std.mem.Allocator,
@@ -50,6 +69,11 @@ pub const Session = struct {
     /// Hashes of the images in the state, in order (st.spans): pad tokens are the same for
     /// every image, so reuse also needs the images to match.
     img_hashes: std.ArrayList(u64) = .empty,
+
+    fn generationNow(self: *const Session) u64 {
+        const io = if (self.st.pool) |pool| pool.io else std.Io.Threaded.global_single_threaded.io();
+        return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+    }
 
     pub fn init(gpa: std.mem.Allocator, model: *const model_zig.Model, pool: ?*model_zig.Pool) !Session {
         var st = try model_zig.State.init(gpa, model);
@@ -206,6 +230,7 @@ pub const Session = struct {
             if (stop_id) |s| {
                 if (next == s) break;
             }
+            if (self.generation_usage) |usage| usage.record(self.generationNow());
             on_token(ctx, next) catch |e| {
                 if (e == error.StopSequence) break; // the client's stop string: a normal end
                 return e;
@@ -259,6 +284,7 @@ pub const Session = struct {
         const index = try sampler.sample(alloc, first_logits, params, self.prng.random());
         var last = if (self.output) |o| o.ids[index] else index;
         if (self.isStop(last, stop_id)) return 0;
+        if (self.generation_usage) |usage| usage.record(self.generationNow());
         var cap = @min(options.max_draft, budget - 2);
         if (self.st.dev != null) cap = @min(cap, verify_dev.Verify.maxTokens(&self.st) - 1);
         const V = self.model.cfg.vocab_size;
@@ -301,6 +327,8 @@ pub const Session = struct {
             while (k < proposed and out[k] < V) : (k += 1) {}
             tokens[0] = last;
             const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot);
+            // All output IDs from one verification round become available together.
+            const generated_at = if (self.generation_usage != null) self.generationNow() else 0;
             self.history.appendSliceAssumeCapacity(tokens[0..round.consumed]);
             if (d.accept) |accept| {
                 const clock = HeadClock.start(self);
@@ -322,6 +350,7 @@ pub const Session = struct {
             if (proposed > 0) gate.score(options, round.accepted, proposed);
             for (tokens[1 .. round.consumed + 1]) |token| {
                 if (self.isStop(token, stop_id)) return produced;
+                if (self.generation_usage) |usage| usage.record(generated_at);
                 try on_token(ctx, token);
                 produced += 1;
                 self.tokens_generated += 1;
@@ -688,8 +717,12 @@ test "speculative greedy matches plain output and next logits across drafter qua
             var draft: TestDrafter = .{ .continuation = continuation, .prompt = &prompt, .vocab = @intCast(model.cfg.vocab_size), .mode = mode };
             session.speculative = .{ .drafter = .{ .ctx = &draft, .propose = TestDrafter.propose } };
 
+            var usage: Session.GenerationUsage = .{};
+            session.generation_usage = &usage;
             const got = try session.generate(gpa, &prompt, 20, stop, .{});
             defer gpa.free(got);
+            try testing.expectEqual(got.len, usage.tokens);
+            try testing.expect(usage.decodeNs() > 0);
             try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(got));
             try testing.expectEqualSlices(u32, plain.history.items, session.history.items);
             try testing.expectEqual(plain.st.pos, session.st.pos);
