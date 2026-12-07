@@ -9,6 +9,7 @@ pub const Options = struct {
     timeout_ms: u64 = 15_000,
     max_bytes: usize = 4 << 20,
     max_redirects: usize = 5,
+    search_url: []const u8 = "https://html.duckduckgo.com/html/?q=",
     /// Tests: let the fake server on loopback through.
     allow_private: bool = false,
 };

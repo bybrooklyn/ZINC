@@ -10,6 +10,9 @@ pub const pdf = @import("pdf.zig");
 pub const html = @import("html.zig");
 pub const zipr = @import("zipr.zig");
 pub const guard = @import("guard.zig");
+pub const builtins = @import("builtins.zig");
+pub const ddg = @import("ddg.zig");
+pub const bm25 = @import("bm25.zig");
 
 /// What serve hands the HTTP layer: the built-ins (and MCP tools) and what they reach.
 pub const Runtime = struct {
