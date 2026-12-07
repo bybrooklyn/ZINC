@@ -1192,6 +1192,7 @@ test "decode with the attention core on the GPU matches the CPU core, past the i
         for (want[i * V ..][0..V], b) |x, y| worst = @max(worst, @abs(x - y) / (1 + @abs(x)));
     }
     try testing.expect(dev.ad != null and dev.ad.?.cap > 0); // it ran on the GPU
+    std.debug.print("tiny decode, GPU attention core vs CPU core: worst logit error {e:.2}\n", .{worst});
     try testing.expect(worst < 1e-4);
     // norms, rope, BF16 rounding and the index keys are the CPU's to the bit
     try expectSameKv(&cpu, &gst);
