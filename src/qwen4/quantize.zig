@@ -53,6 +53,7 @@ fn qval(c: u8, levels: u8) f32 {
 }
 
 fn group(fmt: Format, opts: Options, w: []const f32, imp: ?[]const f32, codes: []u8) Fit {
+    if (w.len % 16 == 0) return groupVec(fmt, opts, w, imp, codes);
     const L = fmt.levels;
     @memset(codes, (L - 1) / 2);
     var amax: f32 = 0;
@@ -111,4 +112,80 @@ pub fn rowCodes(fmt: Format, opts: Options, w: []const f32, codes: []u8, d: []f1
         err += fit.err;
     }
     return err;
+}
+
+const V = @Vector(16, f32);
+
+/// `group` 16 weights at a time (the same search; sums in a different order).
+fn groupVec(fmt: Format, opts: Options, w: []const f32, imp: ?[]const f32, codes: []u8) Fit {
+    const L = fmt.levels;
+    const lm1: f32 = @floatFromInt(L - 1);
+    const vl: V = @splat(lm1);
+    const half: V = @splat(0.5);
+    const zero: V = @splat(0);
+    const n = w.len;
+    @memset(codes, (L - 1) / 2);
+    var vmax: V = zero;
+    var i: usize = 0;
+    while (i < n) : (i += 16) vmax = @max(vmax, @abs(@as(V, w[i..][0..16].*)));
+    const amax = @reduce(.Max, vmax);
+    if (amax == 0) return .{ .d = 0, .err = 0 };
+    const Q = struct {
+        // q = 2c - (L-1), c = round((v/d + L-1) / 2) clamped to the levels
+        inline fn q(v: V, inv: V, l: V, h: V, z: V) V {
+            const c = @min(@max(@round((v * inv + l) * h), z), l);
+            return c + c - l;
+        }
+    };
+    var best: Fit = .{ .d = 0, .err = std.math.inf(f64) };
+    for (opts.clips) |clip| {
+        var d = clip * amax / lm1;
+        for (0..opts.refit_iters) |_| {
+            const inv: V = @splat(1.0 / d);
+            var num: V = zero;
+            var den: V = zero;
+            i = 0;
+            while (i < n) : (i += 16) {
+                const v: V = w[i..][0..16].*;
+                const q = Q.q(v, inv, vl, half, zero);
+                const k: V = if (imp) |m| m[i..][0..16].* else @splat(1);
+                num += k * v * q;
+                den += k * q * q;
+            }
+            const nf: f64 = @reduce(.Add, num);
+            const df_: f64 = @reduce(.Add, den);
+            if (df_ == 0 or nf <= 0) break;
+            d = @floatCast(nf / df_);
+        }
+        const d16: f16 = @floatCast(d);
+        const df: f32 = d16;
+        if (df == 0) continue;
+        const inv: V = @splat(1.0 / df);
+        const dv: V = @splat(df);
+        var e: V = zero;
+        i = 0;
+        while (i < n) : (i += 16) {
+            const v: V = w[i..][0..16].*;
+            const r = v - dv * Q.q(v, inv, vl, half, zero);
+            const k: V = if (imp) |m| m[i..][0..16].* else @splat(1);
+            e += k * r * r;
+        }
+        const ef: f64 = @reduce(.Add, e);
+        if (ef < best.err) best = .{ .d = d16, .err = ef };
+    }
+    const df: f32 = best.d;
+    if (df == 0) {
+        var e: f64 = 0;
+        for (w, 0..) |v, j| e += (if (imp) |m| m[j] else 1) * v * v;
+        return .{ .d = 0, .err = e };
+    }
+    const inv: V = @splat(1.0 / df);
+    i = 0;
+    while (i < n) : (i += 16) {
+        const v: V = w[i..][0..16].*;
+        const c = @min(@max(@round((v * inv + vl) * half), zero), vl);
+        const cu: @Vector(16, u8) = @intFromFloat(c);
+        codes[i..][0..16].* = cu;
+    }
+    return best;
 }
