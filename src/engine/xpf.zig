@@ -239,7 +239,8 @@ pub const XPf = struct {
         return o;
     }
 
-    fn issue(x: *XPf, g: u64) !void {
+    /// Queue piece g's copy into its slot (the bench calls it alone, to time copies).
+    pub fn issue(x: *XPf, g: u64) !void {
         const ix = (g / x.ppl) % x.spans.len;
         const e0 = (g % x.ppl) * x.pe;
         const np = @min(x.pe, x.eg - e0);

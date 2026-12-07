@@ -150,7 +150,10 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "vision-check")) return zinc.vision_check.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "bench")) {
         if (args.len > 2 and std.mem.eql(u8, args[2], "gpu")) return zinc.gpu_bench.run(arena, stdout);
-        if (args.len > 2 and std.mem.eql(u8, args[2], "experts")) return zinc.expert_bench.run(io, arena, stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "experts")) {
+            if (args.len > 3 and std.mem.eql(u8, args[3], "--prefill-gpu")) return zinc.xpf_bench.run(io, arena, stdout);
+            return zinc.expert_bench.run(io, arena, stdout);
+        }
         if (args.len > 2 and std.mem.eql(u8, args[2], "prefetch")) return zinc.prefetch_bench.main(io, arena, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "mtp")) return zinc.mtp_bench.run(io, init.gpa, stdout);
         try zinc.bp2.runBench(arena, stdout);
