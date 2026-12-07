@@ -241,6 +241,7 @@ pub const Renderer = struct {
 
     fn wordAdd(r: *Renderer, s: []const u8, w: usize) !void {
         if (r.wn + s.len > r.word.len) try r.flushWord();
+        if (r.ww > 0 and r.ww + w > r.width -| r.wrapw) try r.flushWord(); // wider than a line: break it
         @memcpy(r.word[r.wn..][0..s.len], s);
         r.wn += s.len;
         r.ww += w;
@@ -344,6 +345,19 @@ test "markdown styling, code fences and wrapping" {
     try std.testing.expect(std.mem.indexOf(u8, vis, "# ") == null);
     var lines = std.mem.splitScalar(u8, vis, '\n');
     while (lines.next()) |l| if (std.mem.indexOf(u8, l, "const x") == null) try std.testing.expect(text.width(l) <= 24);
+}
+
+test "long words break at the width; list items wrap with a hanging indent" {
+    const a = std.testing.allocator;
+    const src = "see " ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++ " ok\n- a list item that is long enough to wrap\n";
+    for ([_]usize{ 1, 4, src.len }) |chunk| {
+        const out = try renderChunks(a, src, chunk, true);
+        defer a.free(out);
+        const vis = try visible(a, out);
+        defer a.free(vis);
+        try std.testing.expectEqualStrings("see\n" ++ "xxxxxxxxxxxxxxxxxxxxxxxx" ++ "\n" ++ "xxxxxx" ++ " ok\n" ++
+            "• a list item that is\n  long enough to wrap\n", vis);
+    }
 }
 
 test "without color the text passes through untouched" {

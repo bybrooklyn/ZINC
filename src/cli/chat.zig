@@ -293,6 +293,9 @@ test {
     _ = @import("chat/history.zig");
     _ = @import("chat/view.zig");
     _ = @import("chat/render.zig");
+    _ = @import("chat/wrap.zig");
+    _ = @import("chat/stats.zig");
+    _ = @import("chat/live.zig");
     _ = @import("chat/commands.zig");
     _ = @import("chat/convo.zig");
     _ = @import("chat/chat_test.zig");
