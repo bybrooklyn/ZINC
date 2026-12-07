@@ -274,6 +274,11 @@ pub const Gpu = struct {
         return if (self.findHit(m)) |h| h.dev else null;
     }
 
+    /// Null for host weights, true for an int8 device copy, false for a native device copy.
+    pub fn residentQ8(self: *const Gpu, m: Mat) ?bool {
+        return if (self.findHit(m)) |hit| hit.q8 else null;
+    }
+
     fn findHit(self: *const Gpu, m: Mat) ?Hit {
         const p = @intFromPtr(m.data.ptr);
         var lo: usize = 0;

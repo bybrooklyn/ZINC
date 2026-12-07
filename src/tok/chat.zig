@@ -156,6 +156,74 @@ pub fn requestTools(arena: std.mem.Allocator, api: Api, root: std.json.ObjectMap
     return if (tv == .array) tv.array.items else &.{};
 }
 
+fn thinkingOption(root: std.json.ObjectMap, kwargs: std.json.ObjectMap, key: []const u8) !std.json.Value {
+    const outer = root.get(key) orelse .null;
+    const inner = kwargs.get(key) orelse .null;
+    if (outer == .null) return inner;
+    if (inner == .null) return outer;
+    const same = switch (outer) {
+        .string => inner == .string and std.mem.eql(u8, outer.string, inner.string),
+        .bool => inner == .bool and outer.bool == inner.bool,
+        else => false,
+    };
+    if (!same) return error.ConflictingThinkingSettings;
+    return outer;
+}
+
+pub fn thinkingControls(api: Api, root: std.json.ObjectMap) !struct { effort: Effort, preserve: bool } {
+    const kwargs_value = root.get("chat_template_kwargs") orelse .null;
+    const kwargs: std.json.ObjectMap = switch (kwargs_value) {
+        .null => .{},
+        .object => kwargs_value.object,
+        else => return error.InvalidChatTemplateKwargs,
+    };
+
+    const enable = try thinkingOption(root, kwargs, "enable_thinking");
+    var enabled: ?bool = switch (enable) {
+        .null => null,
+        .bool => enable.bool,
+        else => return error.InvalidEnableThinking,
+    };
+    if (api == .anthropic) {
+        const thinking = root.get("thinking") orelse .null;
+        const kind = if (thinking == .object) thinking.object.get("type") orelse .null else .null;
+        if (kind == .string and std.mem.eql(u8, kind.string, "disabled")) {
+            if (enabled == true) return error.ConflictingThinkingSettings;
+            enabled = false;
+        }
+    }
+    const requested = try thinkingOption(root, kwargs, "reasoning_effort");
+    const efforts = std.StaticStringMap(Effort).initComptime(.{
+        .{ "none", .off },    .{ "off", .off },   .{ "minimal", .low }, .{ "low", .low },
+        .{ "medium", .high }, .{ "high", .high }, .{ "xhigh", .xhigh },
+    });
+    const explicit_effort: ?Effort = switch (requested) {
+        .null => null,
+        .string => efforts.get(requested.string) orelse return error.InvalidReasoningEffort,
+        else => return error.InvalidReasoningEffort,
+    };
+    const native_effort = switch (api) {
+        .openai => Effort.high,
+        .anthropic => msgs_zig.anthropicEffort(root),
+        .responses => resp.effort(root),
+    };
+    const effort = explicit_effort orelse if (enabled) |value|
+        if (!value) Effort.off else if (native_effort == .off) Effort.high else native_effort
+    else
+        native_effort;
+    if (enabled) |value| {
+        if (value != (effort != .off)) return error.ConflictingThinkingSettings;
+    }
+    const preserve = try thinkingOption(root, kwargs, "preserve_thinking");
+    const preserve_thinking = switch (preserve) {
+        .null => true,
+        .bool => preserve.bool,
+        else => return error.InvalidPreserveThinking,
+    };
+
+    return .{ .effort = effort, .preserve = preserve_thinking };
+}
+
 /// Build the prompt for one request, ending ready for the model to answer.
 /// Everything is allocated from `arena`.
 pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Options) !Prompt {
@@ -167,11 +235,13 @@ pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Option
     const root = root_v.object;
 
     var msgs: std.ArrayList(Msg) = .empty;
-    const effort = switch (api) {
+    const thinking = try thinkingControls(api, root);
+    const effort = thinking.effort;
+    switch (api) {
         .openai => try msgs_zig.fromOpenAi(arena, root, &msgs),
         .anthropic => try msgs_zig.fromAnthropic(arena, root, &msgs),
         .responses => try resp.fromResponses(arena, root, &msgs),
-    };
+    }
     try msgs_zig.reorderToolResults(arena, msgs.items);
 
     var b: Builder = .{ .a = arena, .opts = opts };
@@ -189,7 +259,13 @@ pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Option
     }
     try b.sp("<|im_end|>\n");
 
-    for (msgs.items) |m| switch (m.role) {
+    var last_user: usize = 0;
+    if (!thinking.preserve) {
+        for (msgs.items, 0..) |m, i| {
+            if (m.role == .user) last_user = i;
+        }
+    }
+    for (msgs.items, 0..) |m, i| switch (m.role) {
         .system, .user => {
             try b.sp(if (m.role == .system) "<|im_start|>system\n" else "<|im_start|>user\n");
             for (m.parts) |p| try b.part(p);
@@ -200,7 +276,11 @@ pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Option
             for (m.parts) |p| try b.part(p);
             try b.sp("\n<|im_end|>\n");
         },
-        .assistant => try assistant(&b, m),
+        .assistant => {
+            var turn = m;
+            if (i < last_user) turn.reasoning = .{ .text = "" };
+            try assistant(&b, turn);
+        },
     };
 
     try b.sp("<|im_start|>assistant\n");
@@ -333,4 +413,43 @@ test "images in all three APIs become vision tokens, in order; remote URLs are r
         \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/cat.png"}}]}]}
     ;
     try std.testing.expectError(error.UnsupportedContent, encode(a, .openai, remote, .{}));
+}
+
+test "thinking controls accept null, duplicate settings and native efforts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { api: Api, body: []const u8, effort: Effort }{
+        .{ .api = .openai, .body = "{\"chat_template_kwargs\":null,\"reasoning_effort\":null}", .effort = .high },
+        .{ .api = .openai, .body = "{\"reasoning_effort\":null,\"enable_thinking\":true,\"chat_template_kwargs\":{\"reasoning_effort\":\"low\",\"preserve_thinking\":null}}", .effort = .low },
+        .{ .api = .openai, .body = "{\"reasoning_effort\":\"xhigh\",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .effort = .xhigh },
+        .{ .api = .anthropic, .body = "{\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"effort\":\"max\"}}", .effort = .off },
+        .{ .api = .anthropic, .body = "{\"output_config\":{\"effort\":\"max\"}}", .effort = .xhigh },
+        .{ .api = .responses, .body = "{\"reasoning\":{\"effort\":\"low\"}}", .effort = .low },
+    };
+    for (cases) |case| {
+        const prompt = try encode(a, case.api, case.body, .{});
+        try std.testing.expectEqual(case.effort, prompt.effort);
+        try std.testing.expect(std.mem.endsWith(u8, try prompt.text(a), if (case.effort == .off) "<think></think>" else "<think>"));
+    }
+}
+
+test "preserve_thinking drops reasoning before the last user and keeps structured reasoning after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prompt = try encode(a, .openai,
+        \\{"chat_template_kwargs":{"enable_thinking":false,"preserve_thinking":false},"reasoning_effort":"off",
+        \\"messages":[{"role":"assistant","reasoning_content":"old","content":"First"},
+        \\{"role":"user","content":"Continue"},
+        \\{"role":"assistant","reasoning":[" new",{"text":" plan "},{"type":"detail","value":3}],"content":"Last"}]}
+    , .{});
+    try std.testing.expectEqualStrings(
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think></think>First<|im_end|>\n" ++
+            "<|im_start|>user\nContinue<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think>new plan {\"type\": \"detail\", \"value\": 3}</think>Last<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think></think>",
+        try prompt.text(a),
+    );
 }

@@ -30,7 +30,7 @@ pub const Moe = struct {
 const max_k = 64;
 
 /// ZINC_BF16_DOWN=1: with a qmat experts file, down stays BF16 (measures down's share of the KL).
-fn bf16Down() bool {
+pub fn bf16Down() bool {
     if (bf16_down == null) bf16_down = std.c.getenv("ZINC_BF16_DOWN") != null;
     return bf16_down.?;
 }

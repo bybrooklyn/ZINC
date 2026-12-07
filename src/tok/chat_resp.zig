@@ -72,7 +72,7 @@ fn openAssistant(a: std.mem.Allocator, out: *std.ArrayList(Msg)) Error!*Msg {
     return &out.items[n];
 }
 
-pub fn fromResponses(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!m.Effort {
+pub fn fromResponses(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!void {
     if (str(root, "instructions")) |s| {
         if (s.len > 0) try out.append(a, .{ .role = .system, .parts = try texts(a, .{ .string = s }) });
     }
@@ -126,6 +126,9 @@ pub fn fromResponses(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
         .null => {},
         else => return Error.InvalidRequest,
     }
+}
+
+pub fn effort(root: Obj) m.Effort {
     const map = std.StaticStringMap(m.Effort).initComptime(.{
         .{ "none", .off },    .{ "minimal", .low }, .{ "low", .low },
         .{ "medium", .high }, .{ "high", .high },   .{ "xhigh", .xhigh },
@@ -205,7 +208,8 @@ test "a Codex turn becomes system, user, assistant-with-calls and tool messages"
     ;
     const root = (try std.json.parseFromSliceLeaky(Value, a, body, .{})).object;
     var msgs: std.ArrayList(Msg) = .empty;
-    try std.testing.expectEqual(m.Effort.low, try fromResponses(a, root, &msgs));
+    try fromResponses(a, root, &msgs);
+    try std.testing.expectEqual(m.Effort.low, effort(root));
     const want = [_]m.Role{ .system, .system, .user, .assistant, .tool, .tool, .assistant };
     try std.testing.expectEqual(want.len, msgs.items.len);
     for (want, msgs.items) |r, msg| try std.testing.expectEqual(r, msg.role);
