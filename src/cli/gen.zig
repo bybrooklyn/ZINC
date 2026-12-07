@@ -187,13 +187,13 @@ pub const Mtp = struct {
     head: ?qwen4.Mtp = null,
     drafter: ?qwen4.spec.MtpDrafter = null,
 
-    /// With a GPU the head's resident matrices (the shared lm_head) run there.
+    /// With a GPU the head's dense matrices and the shared lm_head run there.
     pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const qwen4.Model, pool: *qwen4.Pool, gpu: ?*qwen4.Gpu, path: []const u8, depth: usize) !qwen4.spec.Options {
         self.ckpt = qwen4.Checkpoint.init(gpa);
         try self.ckpt.?.addFile(io, path);
         self.head = try qwen4.Mtp.init(gpa, model, &self.ckpt.?);
         self.head.?.setPool(pool);
-        self.head.?.state.gpu = gpu;
+        if (gpu) |g| self.head.?.useGpu(g);
         self.drafter = try qwen4.spec.MtpDrafter.init(gpa, &self.head.?);
         // Q4Z_SPEC_MIN_ACCEPT=0.5: plain steps while fewer drafts are accepted (default off)
         const min: f32 = if (std.c.getenv("Q4Z_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;

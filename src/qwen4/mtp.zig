@@ -51,6 +51,17 @@ pub const Mtp = struct {
         self.state.pool = pool;
     }
 
+    /// Run on `gpu`: the shared lm_head is resident already; the head's dense matrices go
+    /// up as int8 while VRAM allows (its experts stay on the CPU).
+    pub fn useGpu(self: *Mtp, gpu: *qwen4.Gpu) void {
+        self.state.gpu = gpu;
+        _ = qwen4.offload.upload(gpu, &self.decoder, .{ .q8 = true }) catch return;
+        for ([_]Mat{ self.fc_embedding, self.fc_hidden }) |m| {
+            if (gpu.find(m) != null or !qwen4.Gpu.q8Ok(m) or gpu.freeVram() < (512 << 20)) continue;
+            gpu.uploadQ8(m) catch return;
+        }
+    }
+
     pub fn reset(self: *Mtp) void {
         self.rewind(0);
     }
