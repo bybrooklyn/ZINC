@@ -159,8 +159,24 @@ fn parseContentLength(req_hdrs: []const u8) error{ BadLength, TooLarge }!usize {
     return found orelse 0;
 }
 
+/// JSON string contents; bytes that are not valid UTF-8 (a reply cut inside a character)
+/// become U+FFFD.
 pub fn appendJsonEscaped(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-    for (s) |c| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c >= 0x80) {
+            const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            if (n > 0 and i + n <= s.len and std.unicode.utf8ValidateSlice(s[i..][0..n])) {
+                try out.appendSlice(alloc, s[i..][0..n]);
+                i += n;
+            } else {
+                try out.appendSlice(alloc, "\\ufffd");
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
         switch (c) {
             '"' => try out.appendSlice(alloc, "\\\""),
             '\\' => try out.appendSlice(alloc, "\\\\"),
@@ -1685,6 +1701,64 @@ test "malformed UTF-8 in a request body is 400, never a panic" {
             defer alloc.free(body);
             try expectSocketResponse(alloc, cfg, body, "400 Bad Request", "invalid_request_error");
         };
+    }
+}
+
+test "a character split across tokens streams whole; a reply cut inside one stays valid UTF-8" {
+    const alloc = std.testing.allocator;
+    var ckpt = qwen4.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(qwen4.testdata.model);
+    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    defer model.deinit();
+    var session = try qwen4.Session.init(alloc, &model, null);
+    defer session.deinit();
+    var ids = [_]u32{ 11, 22, 33, 44, 55 };
+    const gen = try session.generate(alloc, &ids, 4, null, .{}); // greedy: the same each time
+    defer alloc.free(gen);
+    // the four reply tokens are the four bytes of one emoji
+    const vocab = try alloc.alloc([]const u8, model.cfg.vocab_size);
+    defer alloc.free(vocab);
+    @memset(vocab, "Z");
+    const emoji = "🙂";
+    for (gen, 0..) |id, i| {
+        try std.testing.expectEqualStrings("Z", vocab[id]); // distinct ids
+        vocab[id] = emoji[i..][0..1];
+    }
+    var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
+    defer tok.deinit();
+    const Run = struct {
+        fn responses(fd: std.c.fd_t, a: std.mem.Allocator, lm: *qwen4.Session, t: *const bpe.Tokenizer, p: Prompt, gp: ReqGenParams) !void {
+            return streamLiveResponses(fd, a, lm, t, p, gp, &.{});
+        }
+    };
+    inline for (.{ streamLiveOpenAi, streamLiveAnthropic, Run.responses }) |stream| {
+        for ([_]usize{ 4, 2 }) |max| {
+            var fds: [2]std.c.fd_t = undefined;
+            try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+            defer _ = std.c.close(fds[1]);
+            try stream(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = false }, .{ .max_tokens = max, .sample = .{} });
+            _ = std.c.close(fds[0]);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(alloc);
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = std.c.read(fds[1], &buf, buf.len);
+                if (n <= 0) break;
+                try out.appendSlice(alloc, buf[0..@intCast(n)]);
+            }
+            try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
+            var events = std.mem.splitSequence(u8, out.items, "\n\n");
+            var whole = false;
+            while (events.next()) |ev| {
+                if (std.mem.indexOf(u8, ev, emoji) != null) whole = true;
+                if (std.mem.indexOf(u8, ev, "data: ")) |d| if (!std.mem.eql(u8, ev[d + 6 ..], "[DONE]")) {
+                    try std.testing.expect(std.json.validate(alloc, ev[d + 6 ..]) catch false);
+                };
+            }
+            // whole in one event; cut after two bytes, the partial character becomes U+FFFD
+            if (max == 4) try std.testing.expect(whole) else try std.testing.expect(std.mem.indexOf(u8, out.items, "\\ufffd") != null or std.mem.indexOf(u8, out.items, "\u{fffd}") != null);
+        }
     }
 }
 

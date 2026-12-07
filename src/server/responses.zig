@@ -44,8 +44,23 @@ pub fn Emitter(comptime Sink: type) type {
             return std.fmt.bufPrint(buf, "{s}_{x}_{d}", .{ prefix, self.id, self.n_items }) catch unreachable;
         }
 
+        /// A JSON string (Stringify writes invalid UTF-8 as a number array: U+FFFD instead).
         fn esc(self: *Self, s: []const u8) ![]u8 {
-            return std.json.Stringify.valueAlloc(self.alloc, s, .{});
+            if (std.unicode.utf8ValidateSlice(s)) return std.json.Stringify.valueAlloc(self.alloc, s, .{});
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.alloc);
+            var i: usize = 0;
+            while (i < s.len) {
+                const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
+                if (n > 0 and i + n <= s.len and std.unicode.utf8ValidateSlice(s[i..][0..n])) {
+                    try out.appendSlice(self.alloc, s[i..][0..n]);
+                    i += n;
+                } else {
+                    try out.appendSlice(self.alloc, "\u{fffd}");
+                    i += 1;
+                }
+            }
+            return std.json.Stringify.valueAlloc(self.alloc, out.items, .{});
         }
 
         fn start(self: *Self, kind: @TypeOf(self.open)) !void {
