@@ -166,10 +166,15 @@ fn pick(rnd: std.Random, E: usize, sel: []u32) void {
     }
 }
 
-/// A prediction holding ov% of sel (rounded), the rest other random experts.
+/// A prediction holding ov% of sel on average (a random subset), the rest other random
+/// experts, in random order.
 fn predicted(rnd: std.Random, E: usize, sel: []const u32, ov: u32, out: []u32) void {
-    const keep = (sel.len * ov + 50) / 100;
-    @memcpy(out[0..keep], sel[0..keep]);
+    const exact = sel.len * ov;
+    const keep = exact / 100 + @intFromBool(rnd.uintLessThan(usize, 100) < exact % 100);
+    var tmp: [64]u32 = undefined;
+    @memcpy(tmp[0..sel.len], sel);
+    rnd.shuffle(u32, tmp[0..sel.len]);
+    @memcpy(out[0..keep], tmp[0..keep]);
     var n = keep;
     while (n < out.len) {
         const e = rnd.uintLessThan(u32, @intCast(E));
@@ -178,6 +183,7 @@ fn predicted(rnd: std.Random, E: usize, sel: []const u32, ov: u32, out: []u32) v
             n += 1;
         }
     }
+    rnd.shuffle(u32, out);
 }
 
 test "the prefetch bench runs on a small shape" {

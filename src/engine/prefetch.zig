@@ -72,6 +72,7 @@ pub fn predict(router: Mat, x: []const f32, logits: []f32, out: []u32) void {
 }
 
 const U32 = std.atomic.Value(u32);
+const Skip = [max_e / 64]u64;
 
 pub const Ahead = struct {
     gpa: std.mem.Allocator,
@@ -87,7 +88,7 @@ pub const Ahead = struct {
     ev: U32 = .init(0),
     lock: std.atomic.Value(bool) = .init(false), // job_*, x
     x: []f32,
-    job: struct { gen: u32 = 0, li: usize = 0, n: usize = 0, touch: bool = false, set: [max_k]u32 = undefined } = .{},
+    job: struct { gen: u32 = 0, li: usize = 0, n: usize = 0, touch: bool = false, set: [max_k]u32 = undefined, skip: Skip = undefined } = .{},
     // leader -> main
     pred: []u32, // [L][max_k]
     tag: []U32, // [L] gen of the job that wrote pred
@@ -107,6 +108,8 @@ pub const Ahead = struct {
     sink: std.atomic.Value(u64) = .init(0),
     // main only
     asked: []u32, // [L] gen of the job posted for the layer
+    cached: ?[]const i32 = null, // [L][E] VRAM cache slot or -1 (xcache.slot_of): not read ahead
+    paused: u64 = 0, // tokens not read ahead
     st: []rs.Layer,
     prev: []u32, // [L][max_k] last token's experts
     prev_n: []usize,
@@ -150,6 +153,7 @@ pub const Ahead = struct {
         }
         for (a.threads[0..a.n_threads]) |t| t.join();
         if (a.o.stats) rs.print(a.st, a.k);
+        if (a.o.threads > 0 and a.tokens > 0) std.debug.print("expert prefetch: {d} of {d} tokens paused (under {d}% hits)\n", .{ a.paused, a.tokens, a.o.min_pct });
         if (a.routers.len > 1) for (a.routers[1..]) |r| a.gpa.free(r.data);
         inline for (.{ "layers", "routers", "x", "pred", "tag", "logits", "asked", "st", "prev", "prev_n", "main_logits" }) |f| a.gpa.free(@field(a, f));
         a.gpa.destroy(a);
@@ -183,6 +187,11 @@ pub const Ahead = struct {
         a.job.li = t;
         a.job.touch = a.on;
         a.job.n = if (set) |s| s.len else 0;
+        a.job.skip = @splat(0);
+        const E = a.layers[0].gu.len;
+        if (a.cached) |cs| for (cs[t * E ..][0..E], 0..) |slot, e| {
+            if (slot >= 0) a.job.skip[e / 64] |= @as(u64, 1) << @intCast(e % 64);
+        };
         if (set) |s| @memcpy(a.job.set[0..s.len], s) else @memcpy(a.x, x.?);
         a.lock.store(false, .release);
         a.post.store(g, .release);
@@ -233,6 +242,7 @@ pub const Ahead = struct {
     /// A new token: every `window` tokens, touch only while enough predictions hit.
     fn token(a: *Ahead) void {
         a.tokens += 1;
+        a.paused += @intFromBool(!a.on);
         if (a.tokens % window != 0 or a.win_all == 0) return;
         a.on = a.win_hit * 100 >= a.win_all * a.o.min_pct;
         a.win_hit = 0;
@@ -259,7 +269,13 @@ pub const Ahead = struct {
             if (j.n > 0) copySet(pr, j.set[0..j.n]) else predictAll(a.routers[j.li], x[0..a.x.len], a.logits, pr);
             a.tag[j.li].store(j.gen, .release);
             if (!j.touch or !a.waitRelease(j.gen)) continue;
-            a.publish(j.gen, j.li, pr[0..@min(a.k, std.mem.indexOfScalar(u32, pr, std.math.maxInt(u32)) orelse max_k)]);
+            var go: [max_k]u32 = undefined; // the top k, less experts the GPU runs
+            var n: usize = 0;
+            for (pr[0..a.k]) |e| if (e < max_e and j.skip[e / 64] >> @intCast(e % 64) & 1 == 0) {
+                go[n] = e;
+                n += 1;
+            };
+            a.publish(j.gen, j.li, go[0..n]);
             a.work(j.gen);
         }
     }
@@ -373,15 +389,17 @@ pub const Slot = struct {
     a: ?*Ahead = null,
     tried: bool = false,
 
-    pub fn get(s: *Slot, gpa: std.mem.Allocator, model: *const Model, st: *const State) ?*Ahead {
+    pub fn get(s: *Slot, gpa: std.mem.Allocator, model: *const Model, st: *const State, xc: ?*const XCache) ?*Ahead {
         if (st.bf16_experts) return null;
         if (s.tried) return s.a;
         s.tried = true;
         const o = force orelse envOpts() orelse return null;
         const c = &model.cfg;
         const L = model.layers.len;
-        if (L < 2 or model.layers[0].moe.bp == null or c.top_k > max_k or c.num_experts > max_e or c.hidden_size > max_h) return null;
-        const pool = st.pool orelse return null;
+        if (L < 2) return null; // (an MTP head)
+        const pool = st.pool orelse return skip("no thread pool");
+        if (model.layers[0].moe.bp == null) return skip("no bitplane experts file");
+        if (c.top_k > max_k or c.num_experts > max_e or c.hidden_size > max_h) return skip("model too wide");
         const ls = gpa.alloc(bpx.Layer, L) catch return null;
         defer gpa.free(ls);
         const rt = gpa.alloc(Mat, L) catch return null;
@@ -391,8 +409,10 @@ pub const Slot = struct {
             r.* = l.moe.router;
         }
         s.a = Ahead.create(gpa, pool.io, ls, rt, c.top_k, c.hidden_size, o) catch null;
-        if (s.a != null) made += 1;
-        return s.a;
+        const a = s.a orelse return skip("out of memory");
+        made += 1;
+        if (xc) |x| a.cached = x.slot_of;
+        return a;
     }
 
     pub fn deinit(s: *Slot) void {
@@ -404,5 +424,11 @@ pub const Slot = struct {
 /// Tests: options in place of the environment's.
 pub var force: ?Opts = null;
 pub var made: usize = 0; // prefetchers made (tests)
+fn skip(why: []const u8) ?*Ahead {
+    std.debug.print("expert prefetch off: {s}\n", .{why});
+    return null;
+}
+
 const Model = @import("model.zig").Model;
+const XCache = @import("xcache.zig").XCache;
 const State = @import("state.zig").State;

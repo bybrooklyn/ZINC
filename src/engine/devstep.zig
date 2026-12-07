@@ -670,7 +670,7 @@ pub const Dev = struct {
             if (layer.ple) |*p| ple.prefetch(c, p, &ls.ple.?, token);
         }
         var normed = false; // the last addInto did the next pre's norm
-        const ahead = d.ahead.get(d.gpa, model, st);
+        const ahead = d.ahead.get(d.gpa, model, st, d.xc);
         for (model.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
                 std.debug.assert(!normed); // (the streams change on the CPU first)
