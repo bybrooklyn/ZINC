@@ -1064,15 +1064,25 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_head1n(float *S_all, con
     }
 }
 
-// One channel of k_gdn_conv: its output (same order), then its history shift.
-__device__ __forceinline__ float convAt(const float *raw, const float *conv, const float *hist, unsigned cd, unsigned K, unsigned ch) {
-    float acc = conv[ch * K + K - 1] * raw[ch];
-    for (unsigned k = 0; k + 1 < K; k++) acc += conv[ch * K + k] * hist[k * cd + ch];
+// One channel of k_gdn_conv (same order) for K <= 8: its output; its history (hv) and
+// input (in) stay in registers for convPut, the shift.
+__device__ __forceinline__ float convAt(const float *raw, const float *conv, const float *hist, unsigned cd, unsigned K, unsigned ch,
+                                        float *hv, float &in) {
+    in = raw[ch];
+#pragma unroll
+    for (unsigned k = 0; k < 7; k++)
+        if (k + 1 < K) hv[k] = hist[k * cd + ch];
+    float acc = conv[ch * K + K - 1] * in;
+#pragma unroll
+    for (unsigned k = 0; k < 7; k++)
+        if (k + 1 < K) acc += conv[ch * K + k] * hv[k];
     return siluf(acc);
 }
-__device__ __forceinline__ void convShift(const float *raw, float *hist, unsigned cd, unsigned K, unsigned ch) {
-    for (unsigned k = 0; k + 2 < K; k++) hist[k * cd + ch] = hist[(k + 1) * cd + ch];
-    if (K > 1) hist[(K - 2) * cd + ch] = raw[ch];
+__device__ __forceinline__ void convPut(float *hist, unsigned cd, unsigned K, unsigned ch, const float *hv, float in) {
+#pragma unroll
+    for (unsigned k = 0; k < 6; k++)
+        if (k + 2 < K) hist[k * cd + ch] = hv[k + 1];
+    if (K > 1) hist[(K - 2) * cd + ch] = in;
 }
 
 // k_gdn_conv, k_gdn_head1n and k_quant_x of the output in one launch (one token, dk = dv =
@@ -1090,10 +1100,15 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_conv_head1n(float *S_all
     unsigned h = blockIdx.x, j = cg * 32 + lane, kh = h / rep, nv = gridDim.x;
     const float *z = raw + cd, *a = z + nv * 128, *b = a + nv;
     unsigned cq = kh * 128 + t, ck = key_dim + cq, cv = 2 * key_dim + h * 128 + t;
+    float *S = S_all + (size_t)h * 128 * 128 + (size_t)rg * 32 * 128 + j;
+    float c[32], p = 0.f;
+#pragma unroll
+    for (int r = 0; r < 32; r++) c[r] = S[r * 128]; // in flight during the conv
+    float hq[7], hk[7], hv[7], iq = 0.f, ik = 0.f, iv;
     if (t < 128) {
-        float qv = convAt(raw, conv, hist, cd, K, cq), kv = convAt(raw, conv, hist, cd, K, ck);
-        sv[t] = convAt(raw, conv, hist, cd, K, cv);
-        convShift(raw, hist, cd, K, cv); // the v channels are this block's alone
+        float qv = convAt(raw, conv, hist, cd, K, cq, hq, iq), kv = convAt(raw, conv, hist, cd, K, ck, hk, ik);
+        sv[t] = convAt(raw, conv, hist, cd, K, cv, hv, iv);
+        convPut(hist, cd, K, cv, hv, iv); // the v channels are this block's alone
         float a2 = warpSum(qv * qv), b2 = warpSum(kv * kv);
         if (lane == 0) {
             nq[w] = a2;
@@ -1103,28 +1118,20 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_conv_head1n(float *S_all
         sk[t] = kv;
     }
     __syncthreads();
-    if (t == 0) {
-        __threadfence();
-        last = atomicAdd(cnt + kh, 1u) == rep - 1;
-    }
+    // this block's history reads have all returned (their values are used above): count it
+    // done; the result is needed only at the end, so the atomic's latency hides
+    unsigned done = t == 0 ? atomicAdd(cnt + kh, 1u) : 0;
     if (t < 128) {
         sq[t] *= qscale * rsqrtf(nq[0] + nq[1] + nq[2] + nq[3] + 1e-6f);
         sk[t] *= rsqrtf(nk[0] + nk[1] + nk[2] + nk[3] + 1e-6f);
     }
     __syncthreads();
-    if (last && t < 128) {
-        convShift(raw, hist, cd, K, cq);
-        convShift(raw, hist, cd, K, ck);
-        if (t == 0) cnt[kh] = 0;
-    }
     float ax = a[h] + dt_bias[h];
     float sp = ax > 20.f ? ax : log1pf(__expf(ax));
     float decay = __expf(-a_exp[h] * sp), beta = sigm(b[h]);
-    float *S = S_all + (size_t)h * 128 * 128 + (size_t)rg * 32 * 128 + j;
-    float c[32], p = 0.f;
 #pragma unroll
     for (int r = 0; r < 32; r++) {
-        c[r] = S[r * 128] * decay;
+        c[r] *= decay;
         p += c[r] * sk[rg * 32 + r];
     }
     red[rg][j] = p;
@@ -1145,7 +1152,13 @@ extern "C" __global__ void __launch_bounds__(512) k_gdn_conv_head1n(float *S_all
         float s = warpSum(o * o);
         if (lane == 0) nrm[cg] = s;
     }
+    if (t == 0) last = done == rep - 1;
     __syncthreads();
+    if (last && t < 128) { // every block of this key head has read its q/k history
+        convPut(hist, cd, K, cq, hq, iq);
+        convPut(hist, cd, K, ck, hk, ik);
+        if (t == 0) cnt[kh] = 0;
+    }
     float y = 0.f;
     if (rg == 0) {
         float inv = rsqrtf((nrm[0] + nrm[1] + nrm[2] + nrm[3]) / 128.f + eps);
