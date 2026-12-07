@@ -122,8 +122,12 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
 
     const own = st.streams;
     defer st.streams = own;
+    var warm: @import("ple_warm.zig").Warm = undefined;
+    const warming = warm.begin(m, st, tokens, per);
+    defer if (warming) warm.stop();
     var done: usize = 0;
     while (done < tokens.len) {
+        if (warming) warm.advance(done);
         const chunk = tokens[done..@min(tokens.len, done + per)];
         const n = chunk.len;
         const p0 = st.pos;

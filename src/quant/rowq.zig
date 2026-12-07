@@ -12,6 +12,13 @@ pub const Codec = enum {
     q8g128,
     q4g32,
 
+    /// "q8g128"/"q8" or "q4g32"/"q4".
+    pub fn parse(s: []const u8) ?Codec {
+        if (std.mem.eql(u8, s, "q8")) return .q8g128;
+        if (std.mem.eql(u8, s, "q4")) return .q4g32;
+        return std.meta.stringToEnum(Codec, s);
+    }
+
     pub fn group(c: Codec) usize {
         return switch (c) {
             .q8g128 => 128,

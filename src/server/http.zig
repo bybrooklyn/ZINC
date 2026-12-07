@@ -2270,6 +2270,12 @@ fn expectSocketResponse(alloc: std.mem.Allocator, cfg: ServerConfig, req: []cons
     try std.testing.expect(std.mem.indexOf(u8, response.items, body_fragment) != null);
 }
 
+/// The slot the last request ran on (`active` is null again once it has finished).
+fn lastSlot(sl: anytype) usize {
+    for (sl.stats, 0..) |st, i| if (st.used == sl.clock) return i;
+    unreachable;
+}
+
 test "two clients taking turns each keep their own session, as /health shows" {
     const alloc = std.testing.allocator;
     var tok = try fixtureTokenizer(alloc);
@@ -2296,7 +2302,7 @@ test "two clients taking turns each keep their own session, as /health shows" {
         defer alloc.free(r.body);
         try std.testing.expectEqualStrings("200 OK", r.status);
         // the second turn of each conversation starts from its first turn's prompt
-        if (i >= 2) try std.testing.expect(sl.sessions[sl.active.?].?.reused_tokens > 0);
+        if (i >= 2) try std.testing.expect(sl.sessions[lastSlot(&sl)].?.reused_tokens > 0);
     }
     try std.testing.expectEqual(@as(u64, 0), sl.evictions);
     const h = try handleRequest(alloc, cfg, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -2330,7 +2336,7 @@ test "streamed turns of one conversation come back to its slot" {
         defer alloc.free(req);
         try expectSocketResponse(alloc, cfg, req, "200 OK", "event: message_stop");
     }
-    const i = sl.active.?;
+    const i = lastSlot(&sl);
     try std.testing.expect(sl.sessions[i].?.reused_tokens > 0);
     try std.testing.expectEqual(@as(u64, 2), sl.stats[i].requests);
     try std.testing.expectEqual(@as(u64, 0), sl.evictions);

@@ -29,7 +29,7 @@ Checked means there is a test or a measurement behind it.
 
 ## Branches
 
-`main` has run its tests, except the `zinc pull` rewrite, which was only compiled. The old `untested` branch is merged.
+`main` has run its tests, except the `zinc pull` rewrite, which was only compiled. The old `untested` branch is merged. `gui/` is a desktop GUI that talks to `zinc serve` (`cd gui && zig build run`, from PR #6); it has not been run against the real model.
 
 ## Install
 

@@ -100,6 +100,21 @@ pub fn build(b: *std.Build) void {
     indexer_run.addPassthruArgs();
     b.step("bench-indexer", "Time a prefill chunk's indexer selection, token by token and tiled").dependOn(&indexer_run.step);
 
+    const ple_bench = b.addExecutable(.{
+        .name = "bench-ple",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_ple.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    ple_bench.root_module.addIncludePath(b.path("src"));
+    ple_bench.root_module.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
+    const ple_run = b.addRunArtifact(ple_bench);
+    ple_run.addPassthruArgs();
+    b.step("bench-ple", "Time a prefill chunk's PLE row gather on the real n-gram table, cold and read ahead").dependOn(&ple_run.step);
+
     const pages_bench = b.addExecutable(.{
         .name = "bench-kv-pages",
         .root_module = b.createModule(.{
@@ -127,6 +142,21 @@ pub fn build(b: *std.Build) void {
     gptq_bench.root_module.addIncludePath(b.path("src"));
     gptq_bench.root_module.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
     b.step("bench-gptq", "Time GPTQ of synthetic experts at the real shapes").dependOn(&b.addRunArtifact(gptq_bench).step);
+
+    const weight_error_bench = b.addExecutable(.{
+        .name = "bench-weight-error",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_weight_error.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const weight_error_run = b.addRunArtifact(weight_error_bench);
+    if (b.option([]const u8, "weight-error-args", "Arguments for bench-weight-error, split on spaces")) |raw| {
+        var it = std.mem.tokenizeScalar(u8, raw, ' ');
+        while (it.next()) |arg| weight_error_run.addArg(arg);
+    }
+    b.step("bench-weight-error", "Relative weight error of int8, int4, NVFP4 and SQ4 on checkpoint matrices").dependOn(&weight_error_run.step);
 
     const filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this") orelse &.{};
     const tests = b.addTest(.{ .root_module = lib, .filters = filters });

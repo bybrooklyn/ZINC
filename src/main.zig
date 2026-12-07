@@ -144,6 +144,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "bench")) {
         if (args.len > 2 and std.mem.eql(u8, args[2], "gpu")) return zinc.gpu_bench.run(arena, stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "experts")) return zinc.expert_bench.run(io, arena, stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "mtp")) return zinc.mtp_bench.run(io, init.gpa, stdout);
         try zinc.bp2.runBench(arena, stdout);
         try zinc.bp3.runBench(arena, stdout);
         try zinc.q4.runBench(arena, stdout);
