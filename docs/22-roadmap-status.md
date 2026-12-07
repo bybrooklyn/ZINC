@@ -28,6 +28,7 @@ listed separately; nothing below is claimed faster until measured.
 | TOK-02 (unknown bytes dropped) | deferred: real byte-level vocabularies have every byte; the patch breaks the server test's toy vocabulary |
 | API-01, API-02, API-05 (Host/Origin, Content-Length, connection cap, sampler NaN/inf) | fixed |
 | Buffered OpenAI SSE dropped tool calls (found during the audit work) | fixed |
+| xcache rows misaligned at 128 columns (found while testing ZIR) | fixed: rows padded to 8 bytes |
 | xcache fills shifted CUDA graph segments (found on the real model: 1725 re-recordings in 120 tokens) | fixed: fills run after the step; 0 re-recorded since |
 
 ## M1 — prefill
@@ -56,7 +57,7 @@ listed separately; nothing below is claimed faster until measured.
 | Image input (vision tower, preprocessing, M-RoPE, server) | built, unit-tested; waiting for the transformers check (`q4z vision-check`) and a real-model run |
 | MTP | head fetched by `q4z pull --mtp` (wizard offers it); drafting built, opt-in (`--mtp FILE`, depth `--spec N`, default 2): greedy output identical to plain decoding (3 prompts x depths 1-4 x stops/limits); the head starts empty each reply (feeding it the prompt is open); speed and acceptance wait for a model session |
 | PLE tables (Q-06) | q8g128 / q4g32 row codecs (src/quant/rowq.zig), read by ple.zig, written by `q4z zir build --ple-codec`; real rows: 0.65% / 8.1% relative RMS error; text-only package 35.5 / 26.9 GiB; q4 needs a real-model quality check before it is offered |
-| ZIR package (M3) | stage 1 done (docs/23): manifest + content-addressed shards, strict validation, `q4z zir build` (streaming) and `q4z zir verify`; tested on synthetic inputs, not yet built from the real model. Estimated size 54.3 GiB with BF16 PLE tables, 37.6 GiB with q8 PLE (`--ple-q8`, needs a quality check); a 4-bit PLE codec would give ~27 GiB. Stage 2 (loading from a package) is planned in docs/23. To be published on the owner's Hugging Face account. |
+| ZIR package (M3) | stage 1 done (docs/23): manifest + content-addressed shards, strict validation, `q4z zir build` (streaming) and `q4z zir verify`; tested on synthetic inputs, not yet built from the real model. Estimated size 54.3 GiB with BF16 PLE tables, 37.6 GiB with q8 PLE (`--ple-q8`, needs a quality check); a 4-bit PLE codec would give ~27 GiB. Stage 2 done: `--model` of gen/serve/kld takes a verified package (install stamp, shards mapped as a Checkpoint, q8r64 rows uploaded as they are, experts mapped back to back with the manifest's fingerprint); raw packages give the raw checkpoint's logits bit for bit. Open: loading PLE row-codec packages, optional components at install. To be published on the owner's Hugging Face account. |
 
 ## Licensing
 
