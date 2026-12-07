@@ -56,6 +56,8 @@ pub const ServerConfig = struct {
     image_cache: ?*engine.vision_input.Cache = null,
     /// Or loaded on the first image (serve's default): images are announced from the config.
     vision_lazy: ?*engine.vision_lazy.Lazy = null,
+    /// The vision tower's weights kept in VRAM (when serve found room).
+    vision_resident: ?*const engine.vision_gpu.Resident = null,
     /// With io, connections get their own threads and generation takes `model_lock`,
     /// so health checks and model lists answer while a long prompt is prefilled.
     io: ?std.Io = null,
@@ -762,7 +764,7 @@ const Prompt = struct {
 };
 
 fn imageOpts(cfg: ServerConfig, hook: ?engine.Hook) engine.vision_input.Opts {
-    return .{ .pool = cpuPool(cfg), .gpu = gpuOf(cfg), .hook = hook, .max_pixels = cfg.image_max_pixels, .cache = cfg.image_cache, .log = cfg.io != null };
+    return .{ .pool = cpuPool(cfg), .gpu = gpuOf(cfg), .hook = hook, .max_pixels = cfg.image_max_pixels, .resident = cfg.vision_resident, .cache = cfg.image_cache, .log = cfg.io != null };
 }
 
 /// Decode and resize the prompt's images: a bad one is refused here, before any encoding.

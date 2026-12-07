@@ -210,6 +210,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             } else vis_lazy = .{ .ckpt = &ckpt, .c = vc };
         }
     }
+    // the tower's weights stay in VRAM when a full image and 1 GiB fit besides
+    var vis_res: ?engine.vision_gpu.Resident = if (vis) |*v| (if (gpu) |g| engine.vision_gpu.Resident.init(gpa, g, v, 1 << 30) catch null else null) else null;
+    defer if (vis_res) |*r| r.deinit(gpa);
+    if (vis_res != null) try out.print("zn serve: the vision tower's weights stay in VRAM\n", .{});
     var image_cache: engine.vision_input.Cache = .{ .a = gpa };
     defer image_cache.deinit();
     sp.mark("vision");
@@ -267,6 +271,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .image_max_pixels = image_px,
         .image_cache = &image_cache,
         .vision_lazy = if (vis_lazy) |*l| l else null,
+        .vision_resident = if (vis_res) |*r| r else null,
         .grammar = grammar,
         .grammar_vocab = if (gv) |*v| v else null,
         .experts_mode = load.experts_mode,
