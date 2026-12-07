@@ -42,6 +42,7 @@ pub fn build(b: *std.Build) void {
     lib.addCSourceFile(.{ .file = b.path("src/gpu/intel_hal.c"), .flags = native_flags });
     // third-party image decoder: its own flags (its code is not written for -Werror)
     lib.addCSourceFile(.{ .file = b.path("src/third_party/stb_image.c"), .flags = &.{ "-std=c99", "-O2", "-Wno-unused-function" } });
+    lib.addCSourceFile(.{ .file = b.path("src/third_party/wuffs_image.c"), .flags = &.{ "-std=c99", "-O2" } });
     if (target.result.cpu.arch == .x86_64) {
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp2_zen5.S"));
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp3_zen5.S"));
