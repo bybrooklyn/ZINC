@@ -20,6 +20,8 @@ Things that are decided enough to build on are in `01-decisions.md`. Updated **2
 
 8. **Gate on real tasks or synthetic ones?** No gate exists yet; the only end-to-end check is a Codex session fixing a planted bug.
 
+9. **Code-audit fixes not yet timed on the real model** (2026-12-07; real-model runs paused, all unit-tested). Decode: the pool waits for tasks rather than all workers; each expert's rows in 4 tasks (`Q4Z_EXPERT_PARTS=1` reverts); page-locked handoff buffers; expert-cache fills capped at 2 a token; inject activation and the q/k norms folded into other kernels; PLE's two matvecs in one trip. Prefill: GDN state resident for the whole prefill; the tiled int8 GEMM (`Q4Z_NO_GEMM=1` reverts; 4-9x per matrix in `q4z bench gpu`), which also moves prefill to int8 activations, so KL needs checking. Sampler: top_p without top_k no longer sorts the vocabulary. Open from the audits: with mlock the experts stay on 4 KB file pages (copy-and-lock instead?); merging matrices that share an input (GDN qkv/z/a/b, hyper down/inject, shared gate/up); a split-K GEMM for the few-row prefill shapes (256x8192 ~110-200 us at 32 tokens).
+
 ## Closed
 
 - **Which chat template is right?** The base model's (`Qwen/Qwen4-35B-A3B`), which `src/tok/chat.zig` follows and `src/testdata/chat_cases.json` checks byte for byte on 12 request shapes. The OBLITERATED edit is weight-only, so the format did not change. The `chat_template.jinja` shipped in the OBLITERATED folder is a simplified rewrite (no think handling, `{%-` strips the newlines after `<|im_end|>`) and must not be used. (Audit 2026-12-06.)
