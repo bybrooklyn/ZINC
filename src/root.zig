@@ -11,6 +11,7 @@ pub const q4 = @import("quant/q4.zig");
 pub const rowq = @import("quant/rowq.zig");
 pub const shifter = @import("quant/shifter.zig");
 pub const weight_error = @import("quant/weight_error.zig");
+pub const tcq = @import("quant/tcq.zig");
 pub const barrier = @import("cpu/barrier.zig");
 pub const cpu_pool = @import("cpu/pool.zig");
 pub const gpu = @import("gpu/hal.zig");
