@@ -8,6 +8,8 @@ const sampler = @import("../../tok/sampler.zig");
 const Remote = @import("remote.zig").Remote;
 const info = @import("remote_info.zig");
 const Display = @import("display.zig").Display;
+const stats_line = @import("stats.zig");
+const Renderer = @import("render.zig").Renderer;
 const Convo = convo_zig.Convo;
 
 pub const Info = struct {
@@ -77,10 +79,16 @@ pub const Chat = struct {
 
     pub fn note(c: *Chat, comptime fmt: []const u8, args: anytype) !void {
         const w = c.log;
-        if (c.log_color) try w.writeAll("\x1b[2m");
-        try w.print(fmt, args);
-        if (c.log_color) try w.writeAll("\x1b[0m");
-        try w.writeAll("\n");
+        if (c.log_color) { // dim, word-wrapped to the terminal
+            const s = try std.fmt.allocPrint(c.gpa, fmt, args);
+            defer c.gpa.free(s);
+            var r: Renderer = .{ .out = w, .width = c.disp.width, .markdown = false, .base = "\x1b[2m" };
+            try r.feed(s);
+            try r.finish();
+        } else {
+            try w.print(fmt, args);
+            try w.writeAll("\n");
+        }
         try w.flush();
     }
 
@@ -140,12 +148,8 @@ pub const Chat = struct {
     }
 
     pub fn status(c: *Chat, s: turn.Stats) !void {
-        try c.note("{d} tok · {d:.1} tok/s · prefill {d:.2}s ({d} new, {d} reused) · ctx {d}/{d}{s}", .{
-            s.tokens,            s.tokPerS(), @as(f64, @floatFromInt(s.prefill_ns)) / 1e9,
-            s.prompt - s.reused, s.reused,    s.context,
-            s.limit,
-            if (s.interrupted) " · stopped" else if (s.truncated) " · hit /max" else "",
-        });
+        var buf: [256]u8 = undefined;
+        try c.note("{s}", .{stats_line.line(&buf, s, c.disp.width -| 1)});
     }
 
     /// A line typed at the prompt. False: quit.

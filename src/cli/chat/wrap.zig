@@ -15,7 +15,13 @@ pub fn truncate(buf: []u8, s: []const u8, width: usize) []const u8 {
         w += cw;
         i = j;
     }
-    const keep = std.mem.trimEnd(u8, s[0..i], " ");
+    if (i < s.len and s[i] != ' ') { // mid-word: back to the last space, if not too far
+        if (std.mem.lastIndexOfScalar(u8, s[0..i], ' ')) |sp| if (sp > i * 2 / 3) {
+            i = sp;
+        };
+    }
+    var keep = std.mem.trimEnd(u8, s[0..i], " ,;:-");
+    if (std.mem.endsWith(u8, keep, "—")) keep = std.mem.trimEnd(u8, keep[0 .. keep.len - 3], " ");
     @memcpy(buf[0..keep.len], keep);
     @memcpy(buf[keep.len..][0..3], "…");
     return buf[0 .. keep.len + 3];
@@ -63,6 +69,7 @@ test "truncate fits the width and marks the cut" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("short", truncate(&buf, "short", 10));
     try std.testing.expectEqualStrings("hello…", truncate(&buf, "hello world", 7));
+    try std.testing.expectEqualStrings("hello big…", truncate(&buf, "hello big world", 13));
     try std.testing.expectEqualStrings("日本…", truncate(&buf, "日本語です", 6));
     try std.testing.expect(text.width(truncate(&buf, "日本語です", 6)) <= 6);
 }
