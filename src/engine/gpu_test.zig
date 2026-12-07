@@ -728,7 +728,8 @@ test "the int8 prefill GEMM matches the CPU per token, ragged rows and token cou
             for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
             const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
             try gpu.uploadQ8(m);
-            for ([_]usize{ 2, 9, 33, 40 }) |n| {
+            for ([_]usize{ 2, 9, 33, 40, 2049 }) |n| {
+                if (n > 40 and cols > 64) continue; // a 2048-token chunk's grid, cheaply
                 const x = try a.alloc(f32, n * cols);
                 for (x) |*v| v.* = rnd.floatNorm(f32);
                 const want = try a.alloc(f32, n * rows);

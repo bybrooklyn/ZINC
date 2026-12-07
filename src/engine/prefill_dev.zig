@@ -142,6 +142,11 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     var ch = try prefill.Chunk.init(arena.allocator(), m, @min(tokens.len, per));
     const b = &d.pf;
     try b.ensure(d, c, @min(tokens.len, per));
+    // raised chunks' buffers go back to decode afterwards (int8 slots may point into them)
+    defer if (per > per_in and b.cap > per_in) {
+        gpu.dropSlots();
+        b.free(d);
+    };
     const row = prefill.row;
     const q_dim = c.num_heads * c.head_dim;
     const kv_dim = c.num_kv_heads * c.head_dim;

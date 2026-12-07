@@ -71,3 +71,37 @@ test "GPU prefill attention matches the CPU's, real shape, groups and open tails
     try testing.expect(worst < 1e-5);
     try testing.expect(!gpu.failed);
 }
+
+test "resident prefill in 1024- and 2048-token chunks matches the CPU prefill (tiny model)" {
+    const gpa = testing.allocator;
+    const mz = @import("model.zig");
+    const tiny = @import("testdata.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try mz.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try mz.offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const toks = try gpa.alloc(u32, 2100);
+    defer gpa.free(toks);
+    var prng = std.Random.DefaultPrng.init(3);
+    for (toks) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var cpu = try mz.State.init(gpa, &model);
+    defer cpu.deinit();
+    const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
+    defer gpa.free(want);
+    for ([_]usize{ 1024, 2048 }) |chunk| {
+        var g = try mz.State.init(gpa, &model);
+        defer g.deinit();
+        g.gpu = gpu;
+        g.trunk = dev;
+        g.prefill_chunk = chunk;
+        const got = (try model.prefill(&g, toks, true, null)).?;
+        for (want, got) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+    }
+    try testing.expect(!gpu.failed);
+}
