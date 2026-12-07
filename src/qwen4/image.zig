@@ -232,6 +232,17 @@ test "oversized headers are refused before allocation" {
     try std.testing.expectError(error.ImageTooLarge, decode(&jpg));
 }
 
+/// Recompute the CRC of every whole PNG chunk, so mutations get past the checksums.
+fn fixCrcs(m: []u8) void {
+    var p: usize = 8;
+    while (p + 12 <= m.len) {
+        const n = std.mem.readInt(u32, m[p..][0..4], .big);
+        if (n > m.len - p - 12) break;
+        std.mem.writeInt(u32, m[p + 8 + n ..][0..4], std.hash.Crc32.hash(m[p + 4 .. p + 8 + n]), .big);
+        p += 12 + n;
+    }
+}
+
 test "truncated and mutated images fail cleanly" {
     const a = std.testing.allocator;
     var raw: [8 * (1 + 8 * 3)]u8 = undefined;
@@ -239,21 +250,27 @@ test "truncated and mutated images fail cleanly" {
     for (0..8) |y| raw[y * 25] = @intCast(y % 5); // every filter type
     const png = try testPng(a, 8, 8, 2, &raw);
     defer a.free(png);
-    const fixtures = [_][]const u8{ png, grad_jpg };
+    const fixtures = [_][]const u8{ png, @embedFile("testdata/noise16.png"), grad_jpg };
     for (fixtures) |f| for (0..f.len) |n| {
         if (decodeMax(f[0..n], 64)) |img| img.deinit() else |_| {}
     };
     var prng = std.Random.DefaultPrng.init(0x5eed);
     const r = prng.random();
     var buf: [1024]u8 = undefined;
-    for (0..2000) |i| {
-        const f = fixtures[i % 2];
+    var ok: usize = 0;
+    for (0..3000) |i| {
+        const f = fixtures[i % 3];
         const m = buf[0..f.len];
         @memcpy(m, f);
         for (0..r.intRangeAtMost(usize, 1, 8)) |_| m[r.uintLessThan(usize, m.len)] = r.int(u8);
-        const len = if (r.boolean()) m.len else r.uintLessThan(usize, m.len);
-        if (decodeMax(m[0..len], 64)) |img| img.deinit() else |_| {}
+        if (f[0] == 0x89) fixCrcs(m);
+        const len = if (r.uintLessThan(u8, 4) != 0) m.len else r.uintLessThan(usize, m.len);
+        if (decodeMax(m[0..len], 64)) |img| {
+            ok += 1;
+            img.deinit();
+        } else |_| {}
     }
+    try std.testing.expect(ok > 0); // some mutations reach a full decode
 }
 
 test "smart_resize matches the reference, Python rounding included" {
