@@ -12,6 +12,7 @@ pub const Meta = struct {
     kv: []const u8, // Q4Z_KV as the state applied it
     ple: []const u8, // PLE n-gram rows: bf16 or a table codec
     act8: []const u8, // int8 activations on the GPU: on, off or n/a
+    gpu_weights: []const u8, // trunk weights in VRAM: bf16, int8 or n/a
     gpu: []const u8,
     threads: usize,
     thresholds_file: []const u8, // "built-in" for the defaults
@@ -21,7 +22,7 @@ pub fn writeText(w: *std.Io.Writer, m: *const Meta, r: *const check.Report) !voi
     try w.print("q4z gate  commit {s}\n", .{m.commit});
     try w.print("  model {s} ({x:0>16})\n  experts {s}", .{ m.model, m.model_fingerprint, m.experts });
     if (m.experts_fingerprint) |f| try w.print(" ({x:0>16})", .{f});
-    try w.print("\n  kv {s}, ple {s}, int8 activations {s}, gpu {s}, {d} threads\n", .{ m.kv, m.ple, m.act8, m.gpu, m.threads });
+    try w.print("\n  kv {s}, ple {s}, int8 activations {s}, gpu {s} (weights {s}), {d} threads\n", .{ m.kv, m.ple, m.act8, m.gpu, m.gpu_weights, m.threads });
     try w.print("  thresholds: {s}\n", .{m.thresholds_file});
     for (r.sets) |*s| try writeSet(w, s);
     try writeSet(w, &r.overall);
@@ -114,7 +115,7 @@ pub fn writeJson(a: std.mem.Allocator, w: *std.Io.Writer, m: *const Meta, th: *c
         .commit = m.commit,
         .model = .{ .path = m.model, .fingerprint = try hex(a, m.model_fingerprint) },
         .experts = .{ .path = m.experts, .fingerprint = try hex(a, m.experts_fingerprint) },
-        .codecs = .{ .kv = m.kv, .ple = m.ple, .int8_activations = m.act8 },
+        .codecs = .{ .kv = m.kv, .ple = m.ple, .int8_activations = m.act8, .gpu_weights = m.gpu_weights },
         .gpu = m.gpu,
         .threads = m.threads,
         .thresholds = .{ .file = m.thresholds_file, .values = th.* },

@@ -66,11 +66,11 @@ fn goldenTokens(gpa: std.mem.Allocator) ![]u32 {
 fn saveRefs(gpa: std.mem.Allocator, m: *const qwen4.Model, fp: u64, out: *[2][]u8) !void {
     const toks = try goldenTokens(gpa);
     defer gpa.free(toks);
-    var st = try qwen4.State.init(gpa, m);
-    defer st.deinit();
     for (out, 0..) |*o, i| {
         if (i == 1) std.mem.reverse(u32, toks);
-        st.reset(m);
+        // a fresh state each, as separate kld --save runs: measure's reset must match it
+        var st = try qwen4.State.init(gpa, m);
+        defer st.deinit();
         var w: std.Io.Writer.Allocating = .init(gpa);
         errdefer w.deinit();
         const ppl = try kld.save(m, &st, toks, fp, &w.writer, null);
@@ -142,6 +142,7 @@ test "gate: the same model passes, a noisy lm_head fails, the JSON report has th
         .kv = "bf16",
         .ple = gate.pleCodec(&noisy.model),
         .act8 = "n/a (cpu)",
+        .gpu_weights = gate.gpuWeights(null),
         .gpu = "off",
         .threads = 1,
         .thresholds_file = "built-in",
@@ -158,7 +159,7 @@ test "gate: the same model passes, a noisy lm_head fails, the JSON report has th
     try testing.expectEqual(@as(usize, 16), o.get("model").?.object.get("fingerprint").?.string.len);
     try testing.expectEqual(@as(usize, 16), o.get("experts").?.object.get("fingerprint").?.string.len);
     const codecs = o.get("codecs").?.object;
-    for ([_][]const u8{ "kv", "ple", "int8_activations" }) |k| _ = codecs.get(k).?.string;
+    for ([_][]const u8{ "kv", "ple", "int8_activations", "gpu_weights" }) |k| _ = codecs.get(k).?.string;
     const tv = o.get("thresholds").?.object.get("values").?.object;
     try testing.expectEqual(@as(f64, 0.05), tv.get("mean_kl").?.object.get("fail").?.float);
     try testing.expectEqual(@as(f64, 0.04), tv.get("code_mean_kl").?.object.get("fail").?.float);
@@ -172,4 +173,50 @@ test "gate: the same model passes, a noisy lm_head fails, the JSON report has th
     defer t.deinit();
     try gate.report.writeText(&t.writer, &meta, &bad);
     try testing.expect(std.mem.indexOf(u8, t.written(), "gate FAILED") != null);
+}
+
+fn join(a: std.mem.Allocator, root: []const u8, sub: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}/{s}", .{ root, sub });
+}
+
+test "q4z gate on disk: exit 0 with the sets it has, 2 when the default four are wanted" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var base: Tiny = undefined;
+    try Tiny.init(gpa, &base, 0);
+    defer base.deinit(gpa);
+    var refs: [2][]u8 = undefined;
+    try saveRefs(gpa, &base.model, qwen4.xfile.fingerprint(&base.model), &refs);
+    defer for (refs) |r| gpa.free(r);
+
+    const d = tmp.dir;
+    try d.createDirPath(io, "model");
+    try d.createDirPath(io, "refs");
+    try d.writeFile(io, .{ .sub_path = "model/config.json", .data = tiny.config });
+    try d.writeFile(io, .{ .sub_path = "model/model.safetensors", .data = tiny.model });
+    try d.writeFile(io, .{ .sub_path = "refs/code.logits", .data = refs[0] });
+    try d.writeFile(io, .{ .sub_path = "refs/prose.logits", .data = refs[1] });
+    try d.writeFile(io, .{ .sub_path = "two.json", .data = "{\"sets\":[\"code\",\"prose\"]}" });
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const common = [_][]const u8{ "--model", try join(a, root, "model"), "--experts", "none", "--refs", try join(a, root, "refs"), "--gpu", "off", "--threads", "2" };
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const pass_args = common ++ [_][]const u8{ "--thresholds", try join(a, root, "two.json"), "--json", try join(a, root, "r.json") };
+    try testing.expectEqual(@as(u8, 0), try gate.run(io, gpa, a, &pass_args, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "gate PASSED") != null);
+    const json = try d.readFileAlloc(io, "r.json", a, .limited(1 << 20));
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    try testing.expectEqualStrings("pass", doc.object.get("verdict").?.string);
+    try testing.expectEqual(@as(usize, 2), doc.object.get("sets").?.array.items.len);
+
+    out.clearRetainingCapacity();
+    try testing.expectEqual(@as(u8, 2), try gate.run(io, gpa, a, &common, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "missing set 'tools': FAIL") != null);
 }

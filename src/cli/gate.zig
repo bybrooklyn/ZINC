@@ -44,6 +44,13 @@ pub fn pleCodec(model: *const qwen4.Model) []const u8 {
     return "bf16";
 }
 
+/// The trunk weights in VRAM: int8 or bf16 (gpu_opt picks by free VRAM; changes KL).
+pub fn gpuWeights(gpu: ?*qwen4.Gpu) []const u8 {
+    const g = gpu orelse return "n/a (cpu)";
+    for (g.regions.items) |r| if (r.q8) return "int8";
+    return "bf16";
+}
+
 /// Size, header and samples across the file: cheap, and changes with any rebuild.
 pub fn expertsFingerprint(bytes: []const u8) u64 {
     var h = std.hash.Fnv1a_64.init();
@@ -139,6 +146,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .kv = @tagName(st.kv_codec),
         .ple = pleCodec(&model),
         .act8 = if (gpu) |g| (if (g.act8) "on" else "off") else "n/a (cpu)",
+        .gpu_weights = gpuWeights(gpu),
         .gpu = if (gpu != null) o.gpu else "off",
         .threads = threads,
         .thresholds_file = o.th orelse "built-in",
