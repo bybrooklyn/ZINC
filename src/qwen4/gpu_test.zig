@@ -31,7 +31,7 @@ test "GPU matvec matches the CPU kernel: every encoding, odd widths, both kernel
             for (x) |*v| v.* = rnd.floatNorm(f32);
             const want = try a.alloc(f32, rows);
             const got = try a.alloc(f32, rows);
-            inline for (comptime std.meta.tags(Mat.Enc)) |enc| {
+            inline for ([_]Mat.Enc{ .bf16, .f16, .f32 }) |enc| {
                 const raw = try a.alloc(u8, rows * cols * @as(usize, if (enc == .f32) 4 else 2));
                 switch (enc) {
                     .bf16 => for (std.mem.bytesAsSlice(u16, raw)) |*v| {
@@ -43,6 +43,7 @@ test "GPU matvec matches the CPU kernel: every encoding, odd widths, both kernel
                     .f32 => for (std.mem.bytesAsSlice(f32, raw)) |*v| {
                         v.* = rnd.floatNorm(f32);
                     },
+                    .q8r64 => unreachable, // its own test below
                 }
                 const m: Mat = .{ .enc = enc, .rows = rows, .cols = cols, .data = raw };
                 try gpu.upload(m);
@@ -99,6 +100,52 @@ test "int8 weights on the GPU stay within rounding of the CPU, views and batches
             for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, tol);
         }
     }
+}
+
+test "q8r64 matrices go up as they are: same results as uploadQ8 of the source rows" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x6b3);
+    const rnd = prng.random();
+    const rows = 37;
+    const cols = 192;
+    const rb = Gpu.q8RowBytes(cols);
+    const raw = try a.alloc(u16, rows * cols);
+    for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+    const src: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+    const q = try a.alloc(u8, rows * rb);
+    @memset(q, 0);
+    const f = try a.alloc(f32, cols);
+    for (0..rows) |r| {
+        src.row(r, f);
+        @import("gpu.zig").quantRowQ8(f, q[r * rb ..][0..rb]);
+    }
+    const m: Mat = .{ .enc = .q8r64, .rows = rows, .cols = cols, .data = q };
+    try gpu.upload(m); // routed to the int8 path
+    try gpu.uploadQ8(src);
+    const x = try a.alloc(f32, cols);
+    for (x) |*v| v.* = rnd.floatNorm(f32);
+    const cpu = try a.alloc(f32, rows);
+    mat.matvec(m, x, cpu);
+    const want = try a.alloc(f32, rows);
+    const got = try a.alloc(f32, rows);
+    try testing.expect(gpu.matvec(src, x, want));
+    try testing.expect(gpu.matvec(m, x, got));
+    try testing.expectEqualSlices(f32, want, got);
+    for (cpu, got) |c, g| try testing.expectApproxEqAbs(c, g, 1e-3 * @max(1.0, @abs(c)));
+    // a row view, and a group mixing q8r64 with a bf16 matrix
+    try testing.expect(gpu.matvec(m.rowsView(5, 7), x, got[0..7]));
+    try testing.expectEqualSlices(f32, want[5..12], got[0..7]);
+    const m2: Mat = .{ .enc = .q8r64, .rows = rows, .cols = cols, .data = try a.dupe(u8, q) };
+    const src2: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = try a.dupe(u8, src.data) };
+    try gpu.uploadQ8Many(&.{ m2, src2 });
+    try testing.expect(gpu.matvec(m2, x, got));
+    try testing.expectEqualSlices(f32, want, got);
+    try testing.expect(gpu.matvec(src2, x, got));
+    try testing.expectEqualSlices(f32, want, got);
 }
 
 test "GPU batched multiply matches matvec per token" {

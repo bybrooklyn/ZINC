@@ -3,7 +3,6 @@ const diag = @import("diag.zig");
 const safetensors = @import("../pack/safetensors.zig");
 const mat_zig = @import("mat.zig");
 const Mat = mat_zig.Mat;
-const decode = mat_zig.decode;
 
 pub const Dtype = safetensors.Dtype;
 
@@ -155,7 +154,7 @@ pub const Checkpoint = struct {
     pub fn vecF32(self: *const Checkpoint, alloc: std.mem.Allocator, name: []const u8, shape: []const usize) ![]f32 {
         const m = try self.mat(name, shape);
         const out = try alloc.alloc(f32, m.rows * m.cols);
-        decode(m.enc, m.data, out);
+        for (0..m.rows) |r| m.row(r, out[r * m.cols ..][0..m.cols]);
         return out;
     }
 

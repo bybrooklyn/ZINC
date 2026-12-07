@@ -37,15 +37,17 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
 
     var s: Summary = .{ .q8 = opts.q8 };
     // matrices that read the same input go up together: the GPU runs each group as one
-    if (opts.q8) for (model.layers) |*l| {
+    for (model.layers) |*l| {
         for ([_]*const Hyper{ &l.attn_hc, &l.mlp_hc }) |h| if (h.inject) |inj| group(gpu, model, opts, &.{ h.down, inj });
         if (l.gdn) |g| group(gpu, model, opts, &.{ g.qkv, g.z, g.a, g.b });
         if (l.attn) |at| group(gpu, model, opts, &.{ at.q, at.k, at.v, at.idx });
         group(gpu, model, opts, &.{ l.moe.sh_gate, l.moe.sh_up });
-    };
+    }
     for (list.items) |m| {
-        // the router decides which experts run (docs/01 D7): it stays exact
-        const q8 = opts.q8 and Gpu.q8Ok(m) and !exact(model, m);
+        // the router decides which experts run (docs/01 D7): it stays exact.
+        // q8r64 (from a package) is int8 already.
+        const q8 = m.enc == .q8r64 or (opts.q8 and Gpu.q8Ok(m) and !exact(model, m));
+        s.q8 = s.q8 or q8;
         const size = if (q8) m.rows * Gpu.q8RowBytes(m.cols) else m.data.len;
         if (gpu.find(m) != null) { // went up in a group
             s.matrices += 1;
@@ -66,11 +68,11 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
 }
 
 /// Upload `ms` as one int8 group if they all qualify and fit; otherwise leave them to the
-/// one-by-one loop.
+/// one-by-one loop. Without opts.q8, only groups that are all q8r64 already.
 fn group(gpu: *Gpu, model: *const Model, opts: Options, ms: []const Mat) void {
     var size: usize = 0;
     for (ms) |m| {
-        if (!Gpu.q8Ok(m) or exact(model, m)) return;
+        if (!Gpu.q8Ok(m) or exact(model, m) or (!opts.q8 and m.enc != .q8r64)) return;
         size += m.rows * Gpu.q8RowBytes(m.cols);
     }
     if (gpu.freeVram() < size + opts.reserve) return;

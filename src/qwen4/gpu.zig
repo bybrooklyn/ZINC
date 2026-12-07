@@ -111,7 +111,9 @@ pub const Gpu = struct {
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .mod = mod, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .stream = B.createStream() orelse return error.NoGpu };
         errdefer self.params.deinit(gpa);
-        inline for (comptime std.meta.tags(Mat.Enc), 0..) |enc, i| {
+        // float encodings only: q8r64 matrices always go up as int8 (uploadQ8)
+        inline for ([_]Mat.Enc{ .bf16, .f16, .f32 }, 0..) |enc, i| {
+            comptime std.debug.assert(@backingInt(enc) == i);
             self.warp[i] = try self.func("mv_warp_" ++ @tagName(enc));
             self.block[i] = try self.func("mv_block_" ++ @tagName(enc));
             self.batch[i] = try self.func("mm_" ++ @tagName(enc));
@@ -149,6 +151,10 @@ pub const Gpu = struct {
 
     /// Copy `m` to VRAM; later matvecs on it, or on a row range of it, run on the GPU.
     pub fn upload(self: *Gpu, m: Mat) !void {
+        return if (m.enc == .q8r64) self.uploadQ8(m) else self.uploadRaw(m);
+    }
+
+    fn uploadRaw(self: *Gpu, m: Mat) !void {
         if (self.find(m) != null) return;
         const dev = try B.alloc(m.data.len);
         errdefer B.free(dev);
@@ -170,8 +176,13 @@ pub const Gpu = struct {
     }
 
     /// Device bytes of an int8 row (cols int8, cols/64 f16 scales, padded to 16).
-    pub fn q8RowBytes(cols: usize) usize {
-        return std.mem.alignForward(usize, cols + cols / 32, 16);
+    pub const q8RowBytes = @import("mat.zig").q8RowBytes;
+
+    /// Row r of `m` as int8 into `out` (q8RowBytes): copied if `m` is q8r64 already.
+    fn q8Row(m: Mat, r: usize, tmp: []f32, out: []u8) void {
+        if (m.enc == .q8r64) return @memcpy(out, m.data[r * out.len ..][0..out.len]);
+        m.row(r, tmp);
+        quantRowQ8(tmp, out);
     }
 
     /// Whether `m` can be stored as int8 (whole 64-weight groups only).
@@ -180,25 +191,25 @@ pub const Gpu = struct {
     }
 
     /// Copy `m` to VRAM as int8 with an f16 scale per 64 weights: half of bf16, for when the
-    /// weights would not otherwise fit.
+    /// weights would not otherwise fit. A q8r64 matrix is in this layout already: copied as is.
     pub fn uploadQ8(self: *Gpu, m: Mat) !void {
         if (self.find(m) != null) return;
-        if (!q8Ok(m)) return self.upload(m);
+        if (!q8Ok(m)) return self.uploadRaw(m);
         const rb = q8RowBytes(m.cols);
-        const buf = try self.gpa.alloc(u8, m.rows * rb);
-        defer self.gpa.free(buf);
-        @memset(buf, 0);
-        const row = try self.gpa.alloc(f32, m.cols);
-        defer self.gpa.free(row);
-        for (0..m.rows) |r| {
-            m.row(r, row);
-            quantRowQ8(row, buf[r * rb ..][0..rb]);
+        const owned = if (m.enc == .q8r64) null else try self.gpa.alloc(u8, m.rows * rb);
+        defer if (owned) |b| self.gpa.free(b);
+        if (owned) |buf| {
+            @memset(buf, 0);
+            const row = try self.gpa.alloc(f32, m.cols);
+            defer self.gpa.free(row);
+            for (0..m.rows) |r| q8Row(m, r, row, buf[r * rb ..][0..rb]);
         }
+        const buf = owned orelse m.data;
         const dev = try B.alloc(buf.len);
         errdefer B.free(dev);
         try B.upload(dev, buf, self.stream);
         try B.syncStream(self.stream);
-        try self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev, .q8 = true, .host_row = m.cols * m.elemSize(), .dev_row = rb });
+        try self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev, .q8 = true, .host_row = m.rowBytes(), .dev_row = rb });
         self.resident_bytes += buf.len;
     }
 
@@ -217,8 +228,7 @@ pub const Gpu = struct {
         defer self.gpa.free(row);
         var at: usize = 0;
         for (ms) |m| for (0..m.rows) |r| {
-            m.row(r, row);
-            quantRowQ8(row, buf[at * rb ..][0..rb]);
+            q8Row(m, r, row, buf[at * rb ..][0..rb]);
             at += 1;
         };
         // room first: the inserts below cannot fail, so no record outlives a freed buffer
@@ -229,7 +239,7 @@ pub const Gpu = struct {
         try B.syncStream(self.stream);
         var off: usize = 0;
         for (ms, 0..) |m, i| {
-            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + off * rb, .q8 = true, .host_row = m.cols * m.elemSize(), .dev_row = rb, .owned = i == 0 }) catch unreachable;
+            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + off * rb, .q8 = true, .host_row = m.rowBytes(), .dev_row = rb, .owned = i == 0 }) catch unreachable;
             off += m.rows;
         }
         self.resident_bytes += buf.len;
