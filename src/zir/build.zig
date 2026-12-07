@@ -245,13 +245,31 @@ fn firstExisting(io: std.Io, a: std.mem.Allocator, dir: []const u8, names: []con
     return null;
 }
 
-fn readRevision(io: std.Io, a: std.mem.Allocator, dir: []const u8) ![]const u8 {
-    const p = try std.fmt.allocPrint(a, "{s}/.cache/huggingface/download/config.json.metadata", .{dir});
+/// The commit `hf download` recorded for `name` in `dir`.
+fn recorded(io: std.Io, a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]const u8 {
+    const p = try std.fmt.allocPrint(a, "{s}/.cache/huggingface/download/{s}.metadata", .{ dir, name });
     const raw = std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(4096)) catch return error.NoRevision;
     var it = std.mem.tokenizeAny(u8, raw, "\r\n");
     const line = it.next() orelse return error.NoRevision;
     if (!mf.isHex(line, 40)) return error.NoRevision;
     return line;
+}
+
+/// The upstream commit, only if config.json and every weight file record the same one.
+fn readRevision(io: std.Io, a: std.mem.Allocator, dir: []const u8) ![]const u8 {
+    const rev = try recorded(io, a, dir, "config.json");
+    const idx_path = try std.fmt.allocPrint(a, "{s}/model.safetensors.index.json", .{dir});
+    const idx = std.Io.Dir.cwd().readFileAlloc(io, idx_path, a, .limited(64 << 20)) catch {
+        if (!std.mem.eql(u8, rev, try recorded(io, a, dir, "model.safetensors"))) return error.NoRevision;
+        return rev;
+    };
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, idx, .{}) catch return error.NoRevision;
+    const wm = if (v == .object) v.object.get("weight_map") else null;
+    if (wm == null or wm.? != .object) return error.NoRevision;
+    for (wm.?.object.values()) |s| {
+        if (s != .string or !std.mem.eql(u8, rev, try recorded(io, a, dir, s.string))) return error.NoRevision;
+    }
+    return rev;
 }
 
 /// Check the experts file's header against the config and the checkpoint's weights.
@@ -277,6 +295,34 @@ fn badExperts(why: []const u8) error{BadExperts} {
     return error.BadExperts;
 }
 
+/// Every tensor's component, in name order (deterministic output); fails before any write.
+fn plan(a: std.mem.Allocator, ck: *const ckpt_zig.Checkpoint, o: *const Options) !struct { []const []const u8, []const ?Class } {
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = ck.map.keyIterator();
+    while (it.next()) |k| try names.append(a, k.*);
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn f(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.f);
+    const classes = try a.alloc(?Class, names.items.len);
+    for (names.items, classes) |n, *c| {
+        const t = ck.get(n).?;
+        c.* = try classify(n, t, o);
+        const cl = c.* orelse continue;
+        var shape: [mf.max_dims]u64 = undefined;
+        if (t.shape.len > shape.len) return badTensor(n);
+        for (t.shape, 0..) |d, i| shape[i] = d;
+        if (mf.tensorBytes(t.dtype, shape[0..t.shape.len], cl.codec) == null) return badTensor(n);
+    }
+    return .{ names.items, classes };
+}
+
+fn badTensor(name: []const u8) error{BadTensor} {
+    diag.set("tensor '{s}' has a shape ZIR cannot store", .{name});
+    return error.BadTensor;
+}
+
 /// Build the package in o.out_dir (created; must not hold a manifest yet).
 pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.Io.Writer) !Summary {
     if (o.shard_max == 0 or o.shard_max % mf.page != 0) return error.BadShardSize;
@@ -296,18 +342,22 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
         return e;
     };
     const cfg = try Config.parse(a, cfg_raw);
-    const revision = o.revision orelse readRevision(io, a, o.model_dir) catch {
-        diag.set("no upstream revision recorded in '{s}'; pass --revision", .{o.model_dir});
-        return error.NoRevision;
-    };
-
     var ck = try ckpt_zig.Checkpoint.openDir(io, gpa, o.model_dir);
     defer ck.deinit();
     if (o.mtp) |p| try ck.addFile(io, p);
+    const revision = o.revision orelse readRevision(io, a, o.model_dir) catch {
+        diag.set("'{s}' does not record one upstream revision for config and every weight file; pass --revision", .{o.model_dir});
+        return error.NoRevision;
+    };
+    const names, const classes = try plan(a, &ck, o);
     const fp = try fingerprint(&ck, &cfg);
     const ex_file, var q4zb, const ex_size = try checkExperts(io, o.experts, &cfg, fp);
     defer ex_file.close(io);
     q4zb.fingerprint = try std.fmt.allocPrint(a, "{x:0>16}", .{fp});
+    const tok = try firstExisting(io, a, o.model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
+        diag.set("no tokenizer.json in '{s}'", .{o.model_dir});
+        return error.NoTokenizer;
+    };
     try cwd.createDirPath(io, try std.fmt.allocPrint(a, "{s}/shards", .{o.out_dir})); // inputs good: write
 
     var b: Builder = .{
@@ -330,27 +380,11 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
     }
     try b.endComponent("config", false);
     try b.beginComponent();
-    const tok = try firstExisting(io, a, o.model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
-        diag.set("no tokenizer.json in '{s}'", .{o.model_dir});
-        return error.NoTokenizer;
-    };
     try b.addFile("tokenizer.json", tok);
     for ([_][]const u8{ "tokenizer_config.json", "chat_template.jinja" }) |n| {
         if (try firstExisting(io, a, o.model_dir, &.{n})) |p| try b.addFile(n, p);
     }
     try b.endComponent("tokenizer", false);
-
-    // tensors, in name order (deterministic output)
-    var names: std.ArrayList([]const u8) = .empty;
-    var it = ck.map.keyIterator();
-    while (it.next()) |k| try names.append(a, k.*);
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn f(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.f);
-    const classes = try a.alloc(?Class, names.items.len);
-    for (names.items, classes) |n, *c| c.* = try classify(n, ck.get(n).?, o);
 
     for (mf.components) |comp| {
         const name, const optional = comp;
@@ -366,7 +400,7 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
                 off += n;
             }
             try b.entries.append(a, .{ .name = "experts", .kind = .q4zb, .q4zb = q4zb, .parts = parts.items });
-        } else for (names.items, classes) |n, c| {
+        } else for (names, classes) |n, c| {
             const cl = c orelse continue;
             if (std.mem.eql(u8, cl.comp, name)) try b.addTensor(n, ck.get(n).?, cl);
         }

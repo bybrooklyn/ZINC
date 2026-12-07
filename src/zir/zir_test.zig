@@ -85,7 +85,9 @@ fn fixture() !Fixture {
         .{ .name = lm ++ "layers.0.linear_attn.in_proj_qkv.weight", .shape = &.{ 4, 128 } },
         .{ .name = lm ++ "layers.0.linear_attn.A_log", .shape = &.{4} },
         .{ .name = lm ++ "layers.0.mlp.gate.weight", .shape = &.{ E, 128 } },
-        .{ .name = lm ++ "layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", .shape = &.{ 5, 64 } },
+        // 75 KiB (alone over the 64 KiB shard limit) then 50 KiB (rolls over to a new shard)
+        .{ .name = lm ++ "layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", .shape = &.{ 300, 128 } },
+        .{ .name = lm ++ "layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight", .shape = &.{ 200, 128 } },
         .{ .name = lm ++ "layers.1.ple.ple_embedding.layer_multipliers", .dtype = "I64", .shape = &.{3} },
         .{ .name = "model.visual.blocks.0.norm1.weight", .shape = &.{128} },
     });
@@ -114,9 +116,11 @@ fn fixture() !Fixture {
     try d.writeFile(io, .{ .sub_path = "model/chat_template.jinja", .data = "{{ messages }}" });
     try d.writeFile(io, .{ .sub_path = "model/LICENSE", .data = "Apache License 2.0" });
     try d.writeFile(io, .{ .sub_path = "experts.q4x", .data = ex });
+    try d.writeFile(io, .{ .sub_path = "mtp.safetensors", .data = try safetensors(a, &.{.{ .name = "mtp.fc_hidden.weight", .shape = &.{ 4, 128 } }}) });
     f.opts = .{
         .model_dir = f.path("model"),
         .experts = f.path("experts.q4x"),
+        .mtp = f.path("mtp.safetensors"),
         .out_dir = f.path("pkg"),
         .shard_max = 64 << 10, // many shards, experts in many parts
         .revision = "0123456789abcdef0123456789abcdef01234567",
@@ -148,7 +152,10 @@ test "zir: build, verify, and the stored bytes are what the engine would make" {
     var pkg = try zv.open(io, testing.allocator, f.opts.out_dir);
     defer pkg.deinit();
     const m = pkg.manifest();
-    for (mf.components) |k| try testing.expect(mf.component(m, k[0]) != null or std.mem.eql(u8, k[0], "mtp"));
+    for (mf.components) |k| try testing.expect(mf.component(m, k[0]) != null);
+    const ple = mf.component(m, "ple").?.entries;
+    try testing.expect(ple[0].parts[0].shard != ple[1].parts[0].shard);
+    try testing.expect(ple[0].parts[0].bytes > f.opts.shard_max);
     try testing.expect(find(m, "model.language_model.layers.0.mlp.experts.down_proj") == null);
     try testing.expect(find(m, "model.language_model.layers.0.mlp.gate.weight").?.exact);
     try testing.expectEqual(mf.Codec.q8r64, find(m, "model.language_model.layers.0.linear_attn.in_proj_qkv.weight").?.codec.?);
@@ -269,6 +276,13 @@ const edits = struct {
         const e = &obj(v.*, "components").array.items[0].object.getPtr("entries").?.array.items[0];
         obj(e.*, "name").* = .{ .string = "../../.bashrc" };
     }
+    fn empty(v: *std.json.Value, a: std.mem.Allocator) !void {
+        obj(obj(v.*, "components").array.items[2], "entries").* = .{ .array = std.json.Array.init(a) };
+    }
+    fn wrongKind(v: *std.json.Value, _: std.mem.Allocator) !void {
+        const e = &obj(v.*, "components").array.items[2].object.getPtr("entries").?.array.items[0];
+        obj(e.*, "kind").* = .{ .string = "q4zb" };
+    }
     fn missing(v: *std.json.Value, _: std.mem.Allocator) !void {
         _ = obj(v.*, "components").array.orderedRemove(1); // tokenizer
     }
@@ -290,6 +304,8 @@ test "zir: malformed manifests are refused" {
     try refuse(&f, error.BadEntry, edits.shape);
     try refuse(&f, error.BadEntry, edits.fileName);
     try refuse(&f, error.BadComponent, edits.missing);
+    try refuse(&f, error.BadComponent, edits.empty);
+    try refuse(&f, error.BadComponent, edits.wrongKind);
     try testing.expectError(error.BadManifest, mf.parse(testing.allocator, "{\"format\":\"zir\""));
 }
 
@@ -302,6 +318,23 @@ test "zir: experts from other weights are refused at build" {
     ex[8] ^= 1; // fingerprint
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f.opts.experts, .data = ex });
     try testing.expectError(error.BadExperts, zb.build(io, testing.allocator, &f.opts, null));
+}
+
+test "zir: the default revision needs config and every weight file to agree" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    f.opts.revision = null;
+    const d = f.tmp.dir;
+    const rev = "89abcdef0123456789abcdef0123456789abcdef\n";
+    try d.createDirPath(io, "model/.cache/huggingface/download");
+    try d.writeFile(io, .{ .sub_path = "model/.cache/huggingface/download/config.json.metadata", .data = rev });
+    try testing.expectError(error.NoRevision, zb.build(io, testing.allocator, &f.opts, null));
+    try d.writeFile(io, .{ .sub_path = "model/.cache/huggingface/download/model.safetensors.metadata", .data = rev });
+    _ = try zb.build(io, testing.allocator, &f.opts, null);
+    var pkg = try zv.open(io, testing.allocator, f.opts.out_dir);
+    defer pkg.deinit();
+    try testing.expectEqualStrings(rev[0..40], pkg.manifest().provenance.upstream_revision);
 }
 
 test "zir: every tiny-model tensor has a component; fingerprint matches xfile's" {
@@ -319,4 +352,13 @@ test "zir: every tiny-model tensor has a component; fingerprint matches xfile's"
     }
     try testing.expectEqual(2 * model.layers.len, skipped);
     try testing.expectError(error.UnknownTensor, zb.classify("decoder.weight", ck.get("lm_head.weight").?, &o));
+    // --ple-q8 and --no-vision (the tiny n-gram rows are 10 wide: no whole 64-groups, stays raw)
+    const pq: zb.Options = .{ .model_dir = "", .experts = "", .out_dir = "", .ple_q8 = true, .vision = false };
+    const ng = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+    try testing.expectEqual(mf.Codec.raw, (try zb.classify(ng, ck.get(ng).?, &pq)).?.codec);
+    var wide = ck.get(ng).?;
+    wide.shape = &.{ 2, 64 };
+    try testing.expectEqual(mf.Codec.q8r64, (try zb.classify(ng, wide, &pq)).?.codec);
+    try testing.expectEqual(mf.Codec.raw, (try zb.classify(ng, wide, &o)).?.codec);
+    try testing.expect(try zb.classify("model.visual.x", wide, &pq) == null);
 }
