@@ -251,7 +251,7 @@ fn pidAlive(name: []const u8) bool {
 
 /// chattr +m (btrfs: no compression) on a directory, so new files in it inherit it.
 fn noCompress(io: std.Io, dir: []const u8) void {
-    const d = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return;
+    const d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return; // (not O_PATH: ioctl needs it)
     defer d.close(io);
     noCompressFd(d.handle);
 }
