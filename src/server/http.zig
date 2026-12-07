@@ -11,6 +11,7 @@ const grammar_req = @import("../tok/grammar_req.zig");
 const bpe = @import("../tok/bpe.zig");
 const engine = @import("../engine/model.zig");
 const Slots = @import("slots.zig").Slots;
+const Scheduler = @import("scheduler.zig").Scheduler;
 const Image = @import("../engine/session.zig").Image;
 
 pub const model_id = "qwen4-35b-a3b";
@@ -18,9 +19,9 @@ const static_ui = @import("static_ui.zig");
 const ui_embed = @import("ui_embed.zig");
 const ui_html = @embedFile("ui.html");
 
-/// The reply being formatted hit its token limit (set from the session after generation; one
-/// generation at a time under model_lock).
-var reply_truncated: bool = false;
+/// The reply being formatted hit its token limit (set from the session after generation;
+/// per connection thread).
+threadlocal var reply_truncated: bool = false;
 
 pub const ServerConfig = struct {
     host: [4]u8 = .{ 127, 0, 0, 1 },
@@ -35,6 +36,8 @@ pub const ServerConfig = struct {
     loaded_model: ?*engine.Session = null,
     /// A session per conversation (serve): each request goes to the one it continues.
     slots: ?*Slots = null,
+    /// Serves the slots' requests together (continuous batching) instead of one at a time.
+    scheduler: ?*Scheduler = null,
     tokenizer: ?*const bpe.Tokenizer = null,
     max_tokens: usize = 256,
     default_sample: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 },
@@ -107,13 +110,22 @@ fn hasModel(cfg: ServerConfig) bool {
 
 /// The session for `prompt` (its images set on it); call doneWith after generating.
 fn sessionFor(cfg: ServerConfig, prompt: []const u32, images: []const Image) !*engine.Session {
+    if (cfg.scheduler) |s| { // the scheduler picks the slot
+        front = engine.Session.front(s.gpa, s.model, s.runner(), s.slots.settings.max_context);
+        front.images = images;
+        return &front;
+    }
     if (cfg.slots) |sl| return sl.pick(prompt, images);
     const lm = cfg.loaded_model.?;
     lm.images = images;
     return lm;
 }
 
+/// The request handle of this connection thread, with a scheduler.
+threadlocal var front: engine.Session = undefined;
+
 fn doneWith(cfg: ServerConfig) void {
+    if (cfg.scheduler != null) return;
     if (cfg.slots) |sl| sl.finish();
 }
 
@@ -143,8 +155,8 @@ fn setHook(lm: *engine.Session, k: *const KeepAlive) void {
 
 pub const ParsedToolCall = tool_call.Parsed;
 
-/// Tool schemas of the request being answered; the server handles one request at a time.
-var request_tools: ?std.json.Value = null;
+/// Tool schemas of the request being answered (per connection thread).
+threadlocal var request_tools: ?std.json.Value = null;
 
 pub fn parseToolCallAlloc(alloc: std.mem.Allocator, raw: []const u8) !ParsedToolCall {
     return tool_call.parse(alloc, raw, request_tools);
@@ -1010,7 +1022,9 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         if (cfg.slots) |sl| {
             const fields = try sl.report(alloc);
             defer alloc.free(fields);
-            const body = try std.fmt.allocPrint(alloc, head ++ "{s}}}", .{ model_id, cfg.model_path != null, cfg.tensors_loaded, fields });
+            const more = if (cfg.scheduler) |s| try s.report(alloc) else try alloc.dupe(u8, "");
+            defer alloc.free(more);
+            const body = try std.fmt.allocPrint(alloc, head ++ "{s}{s}{s}}}", .{ model_id, cfg.model_path != null, cfg.tensors_loaded, fields, if (more.len > 0) "," else "", more });
             return .{ .status = "200 OK", .content_type = "application/json", .body = body };
         }
         const reuses = if (cfg.loaded_model) |lm| lm.prefix_reuses else 0;
@@ -1596,7 +1610,7 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
     // generation is one at a time; everything else answers at once
     const api = chatApi(req_buf.items);
     const locked = cfg.io != null and api != null and isAuthorized(cfg, req_buf.items);
-    if (locked) switch (waitForModel(cfg.io.?, cfd, cfg.queue_timeout_ms)) {
+    if (locked) switch (waitForModel(cfg, cfd)) {
         .locked => {},
         .gone => return,
         .timeout => {
@@ -1608,14 +1622,18 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
             return;
         },
     };
-    defer if (locked) model_lock.unlock(cfg.io.?);
+    defer if (locked) {
+        if (cfg.scheduler) |s| s.unseat() else model_lock.unlock(cfg.io.?);
+    };
     serveRequest(alloc, cfg, req_buf.items, cfd);
 }
 
-/// Take model_lock within `timeout_ms`; a client that leaves while queued gives up its turn.
-fn waitForModel(io: std.Io, fd: std.c.fd_t, timeout_ms: u32) enum { locked, timeout, gone } {
-    const deadline = nowMs() + timeout_ms;
-    while (!model_lock.tryLock()) {
+/// Take model_lock (with a scheduler: a seat, one per slot) within the queue timeout; a
+/// client that leaves while queued gives up its turn.
+fn waitForModel(cfg: ServerConfig, fd: std.c.fd_t) enum { locked, timeout, gone } {
+    const io = cfg.io.?;
+    const deadline = nowMs() + cfg.queue_timeout_ms;
+    while (!(if (cfg.scheduler) |s| s.seat() else model_lock.tryLock())) {
         checkConnection(fd) catch return .gone;
         if (nowMs() >= deadline) return .timeout;
         std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
@@ -2558,9 +2576,13 @@ test "live streams stop on peer close and the fixture session can generate again
     }
 }
 
+/// For http_sched_test.zig.
+pub const testConnection = connection;
+
 test {
     _ = @import("slots.zig");
     _ = @import("scheduler.zig");
+    _ = @import("http_sched_test.zig");
 }
 
 test "Prefilled thinking separates reasoning from answers in both JSON and SSE formats" {

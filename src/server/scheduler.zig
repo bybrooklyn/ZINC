@@ -39,6 +39,7 @@ pub const Scheduler = struct {
     logits: []f32,
     seats: std.atomic.Value(usize) = .init(0),
     quit: std.atomic.Value(bool) = .init(false),
+    hold: std.atomic.Value(bool) = .init(false), // tests: no ticks while set
     thread: ?std.Thread = null,
     owed: i64 = 0, // decode time owed to the streams after prefill chunks (ns)
     // figures for /health
@@ -100,6 +101,13 @@ pub const Scheduler = struct {
         _ = s.seats.fetchSub(1, .acq_rel);
     }
 
+    /// Requests handed over and not yet admitted.
+    pub fn waiting(s: *Scheduler) usize {
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        return s.incoming.items.len;
+    }
+
     fn submit(ctx: *anyopaque, t: *Ticket) void {
         const s: *Scheduler = @ptrCast(@alignCast(ctx));
         while (!s.lock.tryLock()) std.atomic.spinLoopHint();
@@ -112,7 +120,7 @@ pub const Scheduler = struct {
 
     fn loop(s: *Scheduler) void {
         while (!s.quit.load(.acquire) or s.active.items.len > 0) {
-            if (!s.tick()) std.Io.sleep(s.io, .fromMicroseconds(200), .awake) catch {};
+            if (s.hold.load(.acquire) or !s.tick()) std.Io.sleep(s.io, .fromMicroseconds(200), .awake) catch {};
         }
     }
 
