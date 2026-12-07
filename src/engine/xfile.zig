@@ -94,7 +94,7 @@ pub fn attach(model: *Model, bytes: []const u8) !Layout {
     if (bytes.len < header_size) return bad;
     const h = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
     if (!std.mem.eql(u8, &h.magic, "Q4ZX") or h.version != 1) {
-        diag.set("not a q4z experts file (or a newer version)", .{});
+        diag.set("not a zinc experts file (or a newer version)", .{});
         return bad;
     }
     const l = Layout.forModel(model, h.gate_up.format(), h.down.format());

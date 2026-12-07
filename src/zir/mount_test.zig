@@ -5,14 +5,14 @@ const testing = std.testing;
 const zb = @import("build.zig");
 const zv = @import("verify.zig");
 const mount = @import("mount.zig");
-const qwen4 = @import("../qwen4/model.zig");
-const tiny = qwen4.testdata;
-const Checkpoint = qwen4.Checkpoint;
-const Mat = @import("../qwen4/mat.zig").Mat;
+const engine = @import("../engine/model.zig");
+const tiny = engine.testdata;
+const Checkpoint = engine.Checkpoint;
+const Mat = @import("../engine/mat.zig").Mat;
 const safetensors = @import("../pack/safetensors.zig");
 const load = @import("../cli/load.zig");
 const gen = @import("../cli/gen.zig");
-const ple = @import("../qwen4/ple.zig");
+const ple = @import("../engine/ple.zig");
 const rowq = @import("../quant/rowq.zig");
 
 const tok_json =
@@ -106,9 +106,9 @@ fn fixture() !Fx {
     var ck = Checkpoint.init(gpa);
     defer ck.deinit();
     try ck.addSafetensors(f.st);
-    var model = try qwen4.Model.init(gpa, &ck, cfg);
+    var model = try engine.Model.init(gpa, &ck, cfg);
     defer model.deinit();
-    const l = qwen4.bpx.Layout.forModel(&model);
+    const l = engine.bpx.Layout.forModel(&model);
     try testing.expect(l.ok());
     f.q4zb = try gpa.alignedAlloc(u8, .@"64", l.fileBytes());
     @memset(f.q4zb, 0);
@@ -119,7 +119,7 @@ fn fixture() !Fx {
         }
     };
     var sink: Sink = .{ .buf = f.q4zb };
-    _ = try qwen4.bpx.fill(gpa, null, &model, null, false, &sink, null);
+    _ = try engine.bpx.fill(gpa, null, &model, null, false, &sink, null);
 
     const d = f.tmp.dir;
     try d.createDirPath(io, "model");
@@ -144,13 +144,13 @@ fn opts(f: *Fx, out: []const u8, q8: bool) zb.Options {
 const tokens = [_]u32{ 7, 231, 101, 88, 175, 303, 257, 283, 173, 28, 34 };
 
 /// Logits for every token in `tokens`, back to back.
-fn logits(a: std.mem.Allocator, model: *const qwen4.Model) ![]f32 {
-    var st = try qwen4.State.init(testing.allocator, model);
+fn logits(a: std.mem.Allocator, model: *const engine.Model) ![]f32 {
+    var st = try engine.State.init(testing.allocator, model);
     defer st.deinit();
     return logits2(a, model, &st);
 }
 
-fn logits2(a: std.mem.Allocator, model: *const qwen4.Model, st: *qwen4.State) ![]f32 {
+fn logits2(a: std.mem.Allocator, model: *const engine.Model, st: *engine.State) ![]f32 {
     const V = model.cfg.vocab_size;
     const out = try a.alloc(f32, tokens.len * V);
     for (tokens, 0..) |t, i| @memcpy(out[i * V ..][0..V], (try model.step(st, t, true)).?);
@@ -158,16 +158,16 @@ fn logits2(a: std.mem.Allocator, model: *const qwen4.Model, st: *qwen4.State) ![
 }
 
 fn rawLogits(f: *Fx, ck: *const Checkpoint) ![]f32 {
-    var model = try qwen4.Model.init(testing.allocator, ck, f.cfg);
+    var model = try engine.Model.init(testing.allocator, ck, f.cfg);
     defer model.deinit();
-    try qwen4.bpx.attach(&model, f.q4zb);
+    try engine.bpx.attach(&model, f.q4zb);
     return logits(f.arena.allocator(), &model);
 }
 
-fn pkgModel(ck: *Checkpoint) !qwen4.Model {
-    var model = try qwen4.Model.init(testing.allocator, ck, ck.files.get("config.json").?);
+fn pkgModel(ck: *Checkpoint) !engine.Model {
+    var model = try engine.Model.init(testing.allocator, ck, ck.files.get("config.json").?);
     errdefer model.deinit();
-    try qwen4.bpx.attach(&model, ck.experts.?.bytes);
+    try engine.bpx.attach(&model, ck.experts.?.bytes);
     return model;
 }
 
@@ -202,9 +202,9 @@ test "zir load: a raw package gives the raw checkpoint's logits bit for bit" {
     try testing.expectEqual(0, model.layers[0].moe.gate_up.rows);
     try testing.expectEqualSlices(u8, f.q4zb, ck.experts.?.bytes);
     // what kld and the disk cache key on: the same as from the BF16 experts
-    var rm = try qwen4.Model.init(gpa, &raw, f.cfg);
+    var rm = try engine.Model.init(gpa, &raw, f.cfg);
     defer rm.deinit();
-    try testing.expectEqual(qwen4.xfile.fingerprint(&rm), qwen4.xfile.fingerprint(&model));
+    try testing.expectEqual(engine.xfile.fingerprint(&rm), engine.xfile.fingerprint(&model));
     try testing.expectEqualSlices(f32, want, try logits(f.arena.allocator(), &model));
 
     // touched after the verify: refused until verified again
@@ -273,9 +273,9 @@ test "zir load: q8r64 entries give the logits of their decoded rows" {
     for (got, on_gpu) |c, d| try testing.expectApproxEqAbs(c, d, 1e-3 * @max(1.0, @abs(c)));
     // the GPU-resident decode step (what gen and serve run) equals the raw checkpoint's with
     // its weights made int8 at upload: the same bytes in VRAM
-    var rm = try qwen4.Model.init(gpa, &raw, f.cfg);
+    var rm = try engine.Model.init(gpa, &raw, f.cfg);
     defer rm.deinit();
-    try qwen4.bpx.attach(&rm, f.q4zb);
+    try engine.bpx.attach(&rm, f.q4zb);
     const want_dev = (try gpuLogits(a, &rm, true, true)).?;
     const got_dev = (try gpuLogits(a, &model, false, true)).?;
     try testing.expectEqualSlices(f32, want_dev, got_dev);
@@ -290,9 +290,9 @@ test "zir load: PLE tables in q8g128/q4g32 load as rowq tables, close to BF16" {
     var raw = Checkpoint.init(gpa);
     defer raw.deinit();
     try raw.addSafetensors(f.st);
-    var rm = try qwen4.Model.init(gpa, &raw, f.cfg);
+    var rm = try engine.Model.init(gpa, &raw, f.cfg);
     defer rm.deinit();
-    try qwen4.bpx.attach(&rm, f.q4zb);
+    try engine.bpx.attach(&rm, f.q4zb);
     const want = try logits(a, &rm);
     const rp = plePtr(&rm);
     var kl: [2]f64 = undefined;
@@ -336,13 +336,13 @@ test "zir load: PLE tables in q8g128/q4g32 load as rowq tables, close to BF16" {
     try testing.expect(ck.files.remove(key));
     const wide = try a.dupe(u8, try ple.tableName(&kb, .q4g32, 24, sh0));
     try ck.files.put(a, wide, data[0 .. data.len - 7]); // 14 rows of 7 bytes = 7 of 14
-    try testing.expectError(error.ShapeMismatch, qwen4.Model.init(gpa, &ck, f.cfg));
+    try testing.expectError(error.ShapeMismatch, engine.Model.init(gpa, &ck, f.cfg));
     try testing.expect(ck.files.remove(wide));
     try ck.files.put(a, key, data[0 .. data.len - 1]);
-    try testing.expectError(error.ShapeMismatch, qwen4.Model.init(gpa, &ck, f.cfg));
+    try testing.expectError(error.ShapeMismatch, engine.Model.init(gpa, &ck, f.cfg));
 }
 
-fn plePtr(model: *qwen4.Model) *ple.Ple {
+fn plePtr(model: *engine.Model) *ple.Ple {
     for (model.layers) |*l| if (l.ple) |*p| return p;
     unreachable;
 }
@@ -350,26 +350,26 @@ fn plePtr(model: *qwen4.Model) *ple.Ple {
 /// Mean KL(want || got) over the rows of `tokens`.
 fn meanKl(want: []const f32, got: []const f32, V: usize) f64 {
     var s: f64 = 0;
-    for (0..tokens.len) |i| s += qwen4.kld.kl(want[i * V ..][0..V], got[i * V ..][0..V]);
+    for (0..tokens.len) |i| s += engine.kld.kl(want[i * V ..][0..V], got[i * V ..][0..V]);
     return s / tokens.len;
 }
 
 /// Logits with `model` uploaded to a fresh GPU (int8 when `q8`), per matvec or, with `dev`,
 /// through the GPU-resident decode step; null without a GPU.
-fn gpuLogits(a: std.mem.Allocator, model: *const qwen4.Model, q8: bool, dev: bool) !?[]f32 {
+fn gpuLogits(a: std.mem.Allocator, model: *const engine.Model, q8: bool, dev: bool) !?[]f32 {
     const gpa = testing.allocator;
-    const gpu = qwen4.Gpu.init(gpa, 0) catch return null;
+    const gpu = engine.Gpu.init(gpa, 0) catch return null;
     defer gpu.deinit();
-    const s = try qwen4.offload.upload(gpu, model, .{ .reserve = 0, .q8 = q8 });
+    const s = try engine.offload.upload(gpu, model, .{ .reserve = 0, .q8 = q8 });
     try testing.expect(s.q8 and s.skipped_bytes == 0);
-    var st = try qwen4.State.init(gpa, model);
+    var st = try engine.State.init(gpa, model);
     defer st.deinit();
     st.gpu = gpu;
-    var d: ?*qwen4.devstep.Dev = null;
+    var d: ?*engine.devstep.Dev = null;
     defer if (d) |x| x.deinit();
     if (dev) {
-        try testing.expect(qwen4.devstep.allResident(gpu, model));
-        d = try qwen4.devstep.Dev.init(gpa, gpu, model);
+        try testing.expect(engine.devstep.allResident(gpu, model));
+        d = try engine.devstep.Dev.init(gpa, gpu, model);
         // no expert cache: its 66-byte rows at width 128 break k_xc_mv's 8-byte loads (an
         // xcache limit at this shape; the real model's rows are 1056 and 264 bytes)
         if (d.?.xc) |x| x.deinit();

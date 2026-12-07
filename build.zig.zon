@@ -1,13 +1,14 @@
 .{
-    .name = .qwen4_zig,
+    .name = .zinc,
     .version = "0.1.0",
-    .fingerprint = 0xb5749ef8ac9456f7,
+    .fingerprint = 0x4d051980213f0d08,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
+        "tools/tune",
         "docs",
         "README.md",
     },

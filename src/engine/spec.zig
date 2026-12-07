@@ -24,12 +24,31 @@ pub const Options = struct {
     pause: u32 = 16,
 };
 
+pub const RoundTiming = struct {
+    rounds: u64 = 0,
+    total_ns: u64 = 0,
+    propose_ns: u64 = 0,
+    sample_ns: u64 = 0,
+};
+
 pub const Stats = struct {
     rounds: u64 = 0,
     drafted: u64 = 0,
     accepted: u64 = 0,
     /// Emitted tokens from verifier rounds, excluding the initial sample and stops.
     tokens: u64 = 0,
+    /// Classify by the number of valid draft tokens passed to verification.
+    draft: RoundTiming = .{},
+    no_draft: RoundTiming = .{},
+    save_ns: u64 = 0,
+    verify_ns: u64 = 0,
+    restore_ns: u64 = 0,
+    replay_ns: u64 = 0,
+    plain_ns: u64 = 0,
+    device_verify_ns: u64 = 0,
+    device_cutback_ns: u64 = 0,
+    save_bytes: u64 = 0,
+    restore_bytes: u64 = 0,
     /// Spent in the drafter (proposing and taking each round's streams): time, GPU trips.
     head_ns: u64 = 0,
     head_trips: u64 = 0,
@@ -255,15 +274,15 @@ test "prompt lookup pauses after its drafts keep failing" {
 
 test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-forced head" {
     const gpa = std.testing.allocator;
-    const qwen4 = @import("model.zig");
+    const engine = @import("model.zig");
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var ckpt = qwen4.Checkpoint.init(gpa);
+    var ckpt = engine.Checkpoint.init(gpa);
     defer ckpt.deinit();
-    try ckpt.addSafetensors(qwen4.testdata.model);
-    var model = try qwen4.Model.init(gpa, &ckpt, qwen4.testdata.config);
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, engine.testdata.config);
     defer model.deinit();
-    var mckpt = qwen4.Checkpoint.init(gpa);
+    var mckpt = engine.Checkpoint.init(gpa);
     defer mckpt.deinit();
     try mckpt.addSafetensors(try @import("mtp.zig").tinyMtpFile(arena.allocator(), model.cfg));
     var heads: [2]Mtp = undefined;
@@ -278,9 +297,9 @@ test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-
     };
     const da = drafters[0].drafter(); // fed verify-batch rows, rounds restored on rejection
     const db = drafters[1].drafter(); // a fresh head fed one step at a time
-    var st = try qwen4.State.init(gpa, &model);
+    var st = try engine.State.init(gpa, &model);
     defer st.deinit();
-    var ref = try qwen4.State.init(gpa, &model);
+    var ref = try engine.State.init(gpa, &model);
     defer ref.deinit();
     var snap = try @import("snapshot.zig").Snapshot.init(gpa, &st);
     defer snap.deinit();

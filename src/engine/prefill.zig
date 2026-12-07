@@ -100,11 +100,22 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
     // the trunk resident on the GPU when there is one (calibration, per-token logits and
     // a streams buffer use the host path)
     if (st.trunk) |d| {
-        if (logits == null and streams == null and st.calib == null and std.c.getenv("Q4Z_NO_DEVPREFILL") == null) return @import("prefill_dev.zig").run(m, st, d, tokens, per, sink);
+        if (logits == null and streams == null and st.calib == null and std.c.getenv("ZINC_NO_DEVPREFILL") == null) {
+            const start = st.decodeNow();
+            const profile = st.decode_profile;
+            st.decode_profile = null;
+            defer {
+                st.decode_profile = profile;
+                st.timeDecode(.device, start);
+            }
+            if (profile) |timing| timing.device_calls += 1;
+            return @import("prefill_dev.zig").run(m, st, d, tokens, per, sink);
+        }
     }
     const c = &m.cfg;
     const H = c.hidden_size;
     const H4 = H * c.hc_count;
+    if (st.decode_profile) |profile| profile.host_calls += 1;
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
     var ch = try Chunk.init(arena.allocator(), m, @min(tokens.len, per));
@@ -127,7 +138,9 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
         if (logits) |all| {
             pre(c, st, &m.mixer, &ch, n, false);
             const V = c.vocab_size;
+            const head_start = st.decodeNow();
             st.matmat(m.lm_head, n, ch.xs[0 .. n * H], all[done * V ..][0 .. n * V]);
+            st.timeDecode(.head, head_start);
             @memcpy(st.x[0..H], row(ch.xs, n - 1, H));
         } else {
             hyper.pre(c, st, &m.mixer, st.x[0..H], null);
@@ -158,12 +171,12 @@ pub fn layerOne(m: *const Model, st: *State, li: usize, ch: *Chunk, chunk: []con
         .linear_attention => gdnPart(c, st, li, &layer.gdn.?, &ls.gdn.?, ch, n),
         .indexed_attention => try attnPart(c, st, &layer.attn.?, &ls.attn.?, li, ch, n, p0),
     }
-    inject(H, c.hc_count, ch, n);
+    inject(st, H, c.hc_count, ch, n);
     pre(c, st, &layer.mlp_hc, ch, n, true);
     const tm = now();
     moe.batch(c, st, &layer.moe, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
     st.prof.moe += now() - tm;
-    inject(H, c.hc_count, ch, n);
+    inject(st, H, c.hc_count, ch, n);
 }
 
 const PreCtx = struct { cfg: *const Config, h: *const hyper.Hyper, ch: *Chunk };
@@ -172,6 +185,9 @@ const PreCtx = struct { cfg: *const Config, h: *const hyper.Hyper, ch: *Chunk };
 fn pre(cfg: *const Config, st: *State, h: *const hyper.Hyper, ch: *Chunk, n: usize, with_inject: bool) void {
     const t0 = now();
     defer st.prof.hyper += now() - t0;
+    const start = st.decodeNow();
+    var norm_end = start;
+    defer st.timeDecode(.hyper, norm_end);
     const H = cfg.hidden_size;
     const hc = cfg.hc_count;
     const H4 = H * hc;
@@ -183,6 +199,10 @@ fn pre(cfg: *const Config, st: *State, h: *const hyper.Hyper, ch: *Chunk, n: usi
             groupRms(row(x.ch.streams, t, W), x.h.norm1p, HH, x.cfg.rms_norm_eps, row(x.ch.normed, t, W));
         }
     }.f);
+    if (!with_inject) {
+        norm_end = st.decodeNow();
+        if (st.decode_profile) |profile| profile.final_norm += norm_end - start;
+    }
     st.matmat(h.down, n, ch.normed[0 .. n * H4], ch.rank[0 .. n * R]);
     hyper.rankAct(hc, ch.rank[0 .. n * R]);
     st.matmat(h.up, n, ch.rank[0 .. n * R], ch.gate[0 .. n * H4]);
@@ -213,11 +233,15 @@ fn perToken(st: *State, n: usize, ctx: anytype, comptime f: anytype) void {
     if (st.pool) |pl| pl.run(n, &job, Job.work) else for (0..n) |t| Job.work(&job, t);
 }
 
-fn inject(H: usize, hc: usize, ch: *Chunk, n: usize) void {
+fn inject(st: *const State, H: usize, hc: usize, ch: *Chunk, n: usize) void {
+    const start = st.decodeNow();
+    defer st.timeDecode(.hyper, start);
     for (0..n) |t| hyper.inject(row(ch.streams, t, H * hc), row(ch.ys, t, H), row(ch.injs, t, hc));
 }
 
 pub fn plePart(cfg: *const Config, st: *State, p: *const ple.Ple, ps: *ple.PleState, ch: *Chunk, chunk: []const u32) void {
+    const start = st.decodeNow();
+    defer st.timeDecode(.ple, start);
     const H = cfg.hidden_size;
     const H4 = H * cfg.hc_count;
     const E = cfg.ple_embed_dim;
@@ -232,6 +256,8 @@ pub fn plePart(cfg: *const Config, st: *State, p: *const ple.Ple, ps: *ple.PleSt
 }
 
 fn gdnPart(cfg: *const Config, st: *State, li: usize, g: *const gdn.Gdn, gs: *gdn.GdnState, ch: *Chunk, n: usize) void {
+    const start = st.decodeNow();
+    defer st.timeDecode(.gdn, start);
     const H = cfg.hidden_size;
     const nv = cfg.num_v_heads;
     const vd = nv * cfg.v_head_dim;
@@ -252,6 +278,8 @@ fn gdnPart(cfg: *const Config, st: *State, li: usize, g: *const gdn.Gdn, gs: *gd
 }
 
 fn attnPart(cfg: *const Config, st: *State, a: *const attn.Attn, as: *attn.AttnState, li: usize, ch: *Chunk, n: usize, p0: usize) !void {
+    const start = st.decodeNow();
+    defer st.timeDecode(.attn, start);
     const H = cfg.hidden_size;
     const q_dim = cfg.num_heads * cfg.head_dim;
     const kv_dim = cfg.num_kv_heads * cfg.head_dim;

@@ -3,8 +3,8 @@
 //! bicubic), scale to [-1, 1] (mean 0.5, std 0.5), cut 16x16 patches in 2x2-merge-block order.
 const std = @import("std");
 
-extern "c" fn q4z_image_decode(data: [*]const u8, len: usize, max_dim: u32, rgb: *?[*]u8, w: *u32, h: *u32) c_int;
-extern "c" fn q4z_image_free(p: ?[*]u8) void;
+extern "c" fn zinc_image_decode(data: [*]const u8, len: usize, max_dim: u32, rgb: *?[*]u8, w: *u32, h: *u32) c_int;
+extern "c" fn zinc_image_free(p: ?[*]u8) void;
 
 /// Longest side accepted from the decoder (checked before any pixel memory is allocated).
 pub const max_dim = 8192;
@@ -16,7 +16,7 @@ pub const Rgb = struct {
     h: usize,
 
     pub fn deinit(self: Rgb) void {
-        q4z_image_free(self.pixels.ptr);
+        zinc_image_free(self.pixels.ptr);
     }
 };
 
@@ -29,7 +29,7 @@ fn decodeMax(bytes: []const u8, max_side: u32) !Rgb {
     var p: ?[*]u8 = null;
     var w: u32 = 0;
     var h: u32 = 0;
-    switch (q4z_image_decode(bytes.ptr, bytes.len, max_side, &p, &w, &h)) {
+    switch (zinc_image_decode(bytes.ptr, bytes.len, max_side, &p, &w, &h)) {
         0 => {},
         3 => return error.ImageTooLarge,
         4 => return error.OutOfMemory,
@@ -304,7 +304,7 @@ test "smart_resize matches the reference, Python rounding included" {
         .{ 4000, 6000, 3328, 4992 }, .{ 5000, 5000, 4096, 4096 },
     };
     for (cases) |c| try std.testing.expectEqual([2]usize{ c[2], c[3] }, try smartResize(c[0], c[1], 16777216));
-    // the cap q4z uses
+    // the cap zinc uses
     const capped = try smartResize(5000, 5000, max_pixels);
     try std.testing.expect(capped[0] * capped[1] <= max_pixels);
     _ = try smartResize(1, 200, max_pixels);

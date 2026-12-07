@@ -1,4 +1,4 @@
-# BF16 and Q8 matvec autotuner
+# ZInC BF16 and Q8 matvec autotuner
 
 Run on CUDA device 0 from the repository root.
 

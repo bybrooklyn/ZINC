@@ -1290,7 +1290,7 @@ extern "C" __global__ void k_moe_out(float *streams, const float *y, const float
     streams[i] += 2.f * sigm(raw[i / H] / hc) * (y[j] + sigm(scale[0]) * shy[j]);
 }
 
-// ===== Decode attention core on the GPU (src/qwen4/attn_dev.zig) =====
+// ===== Decode attention core on the GPU (src/engine/attn_dev.zig) =====
 // Norms, rope and the indexer use _rn ops in the CPU's order, so the index keys, scores
 // and selected groups match attn.zig bit for bit. meta: [0] n_tok (u32), [4..] cos, sin
 // (this token), cos2, sin2 (the open group's first token), rot/2 floats each.

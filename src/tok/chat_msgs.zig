@@ -31,7 +31,7 @@ fn str(o: Obj, key: []const u8) ?[]const u8 {
 /// An image content part of any of the three APIs, as a Part with its base64 data:
 /// OpenAI {"type":"image_url","image_url":{"url":"data:...;base64,..."}}, Anthropic
 /// {"type":"image","source":{"type":"base64","data":...}}, Responses {"type":"input_image",
-/// "image_url":"data:..."}. Null when `o` is not an image; remote URLs are refused (q4z does
+/// "image_url":"data:..."}. Null when `o` is not an image; remote URLs are refused (zinc does
 /// not fetch from the network).
 pub fn imagePart(o: Obj) Error!?Part {
     const kind = str(o, "type") orelse return null;

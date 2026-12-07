@@ -1,20 +1,20 @@
 const std = @import("std");
 const testing = std.testing;
-const qwen4 = @import("../qwen4/model.zig");
-const testdata = @import("../qwen4/testdata.zig");
-const Image = @import("../qwen4/session.zig").Image;
+const engine = @import("../engine/model.zig");
+const testdata = @import("../engine/testdata.zig");
+const Image = @import("../engine/session.zig").Image;
 const slots = @import("slots.zig");
 const Slots = slots.Slots;
 
 const Tiny = struct {
-    ckpt: qwen4.Checkpoint,
-    model: qwen4.Model,
+    ckpt: engine.Checkpoint,
+    model: engine.Model,
 
     fn init(self: *Tiny) !void {
-        self.ckpt = qwen4.Checkpoint.init(testing.allocator);
+        self.ckpt = engine.Checkpoint.init(testing.allocator);
         errdefer self.ckpt.deinit();
         try self.ckpt.addSafetensors(testdata.model);
-        self.model = try qwen4.Model.init(testing.allocator, &self.ckpt, testdata.config);
+        self.model = try engine.Model.init(testing.allocator, &self.ckpt, testdata.config);
     }
 
     fn deinit(self: *Tiny) void {
@@ -27,7 +27,7 @@ const Tiny = struct {
 const Conv = struct {
     prompt: std.ArrayList(u32) = .empty,
     images: []const Image = &.{},
-    slot: ?*qwen4.Session = null,
+    slot: ?*engine.Session = null,
     turns: usize = 0,
 
     fn deinit(c: *Conv) void {
@@ -42,7 +42,7 @@ const Conv = struct {
         const got = try s.generate(gpa, c.prompt.items, 4, null, .{});
         defer gpa.free(got);
         const reused = s.reused_tokens;
-        var fresh = try qwen4.Session.init(gpa, sl.model, null);
+        var fresh = try engine.Session.init(gpa, sl.model, null);
         defer fresh.deinit();
         fresh.st.gpu = settings.gpu;
         fresh.st.dev = settings.dev;
@@ -224,12 +224,12 @@ test "slots: alternating conversations with a shared MTP drafter keep plain outp
     const gpa = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var ckpt = qwen4.Checkpoint.init(gpa);
+    var ckpt = engine.Checkpoint.init(gpa);
     defer ckpt.deinit();
-    try ckpt.addSafetensors(try @import("../qwen4/mtp.zig").tinyMtpFile(arena.allocator(), t.model.cfg));
-    var head = try qwen4.Mtp.init(gpa, &t.model, &ckpt);
+    try ckpt.addSafetensors(try @import("../engine/mtp.zig").tinyMtpFile(arena.allocator(), t.model.cfg));
+    var head = try engine.Mtp.init(gpa, &t.model, &ckpt);
     defer head.deinit();
-    var drafter = try qwen4.spec.MtpDrafter.init(gpa, &head);
+    var drafter = try engine.spec.MtpDrafter.init(gpa, &head);
     defer drafter.deinit(gpa);
     const settings: slots.Settings = .{ .speculative = .{ .drafter = drafter.drafter(), .max_draft = 3 }, .prefill_chunk = 5 };
     var sl = try Slots.init(gpa, &t.model, settings, 2, std.math.maxInt(usize));
@@ -248,13 +248,13 @@ test "slots: alternating conversations with a shared MTP drafter keep plain outp
 
 test "slots: on the GPU-resident trunk each slot's GDN state goes up for its decode only" {
     const gpa = testing.allocator;
-    const gpu = qwen4.Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    const gpu = engine.Gpu.init(gpa, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
     var t: Tiny = undefined;
     try t.init();
     defer t.deinit();
-    _ = try @import("../qwen4/offload.zig").upload(gpu, &t.model, .{ .reserve = 0 });
-    const dev = try qwen4.devstep.Dev.init(gpa, gpu, &t.model);
+    _ = try @import("../engine/offload.zig").upload(gpu, &t.model, .{ .reserve = 0 });
+    const dev = try engine.devstep.Dev.init(gpa, gpu, &t.model);
     defer dev.deinit();
     const settings: slots.Settings = .{ .gpu = gpu, .dev = dev };
     var sl = try Slots.init(gpa, &t.model, settings, 2, std.math.maxInt(usize));
