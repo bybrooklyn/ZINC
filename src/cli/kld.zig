@@ -7,8 +7,10 @@ const bpe = @import("../tok/bpe.zig");
 const usage =
     \\usage: q4z kld --model DIR --text FILE --save REF [--tokens N] [--threads N] [--gpu auto|off|N]
     \\       q4z kld --model DIR --experts FILE --ref REF [--threads N] [--gpu auto|off|N]
+    \\       q4z kld --model PACKAGE --ref REF [--threads N] [--gpu auto|off|N]
     \\  The first runs the original weights over the text and saves their logits (1 MB a token);
-    \\  the second runs with the experts file and reports KL, top-token agreement and perplexity.
+    \\  the others run with the experts file (or the ZIR package) and report KL, top-token
+    \\  agreement and perplexity.
     \\
 ;
 
@@ -38,7 +40,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         } else return bad(out);
     }
     const saving = o.text != null and o.save != null and o.experts == null and o.ref == null;
-    const comparing = o.experts != null and o.ref != null and o.text == null and o.save == null;
+    const comparing = o.ref != null and o.text == null and o.save == null;
     if (i != args.len or o.model == null or saving == comparing or tokens < 2) return bad(out);
 
     var ckpt: qwen4.Checkpoint = undefined;
@@ -46,11 +48,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer ckpt.deinit();
     defer model.deinit();
     const fp = qwen4.xfile.fingerprint(&model);
+    // a package brings its experts; reference logits need the original weights
+    if (comparing and o.experts == null and !load.isPackage(&ckpt)) return bad(out);
+    if (saving) load.needRaw(&ckpt, "kld --save", out) catch return fail(out);
 
     var ref: []const u8 = &.{};
     var hdr: Header = undefined;
     if (comparing) {
-        _ = load.experts(io, &ckpt, &model, o.experts.?, out) catch return fail(out);
+        _ = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
         ref = ckpt.mapFile(io, o.ref.?) catch {
             try out.print("q4z kld: cannot open '{s}'\n", .{o.ref.?});
             return fail(out);
@@ -89,7 +94,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
 
     const V = model.cfg.vocab_size;
     if (saving) {
-        const tok_json = load.readFirst(io, arena, o.model.?, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
+        const tok_json = load.modelFile(io, arena, o.model.?, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
         var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
         const text = try std.Io.Dir.cwd().readFileAlloc(io, o.text.?, arena, .limited(64 << 20));
         const all = try tok.encode(arena, text);

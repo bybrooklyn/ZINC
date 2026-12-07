@@ -1,6 +1,5 @@
 const std = @import("std");
 const qwen4 = @import("../qwen4/model.zig");
-const diag = @import("../qwen4/diag.zig");
 const bpe = @import("../tok/bpe.zig");
 const sampler = @import("../tok/sampler.zig");
 const chat = @import("../tok/chat.zig");
@@ -15,16 +14,8 @@ fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
-fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []const []const u8) ![]u8 {
-    for (names) |n| {
-        const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, n });
-        if (std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(256 * 1024 * 1024))) |raw| return raw else |_| {}
-    }
-    return error.FileNotFound;
-}
-
 /// `q4z gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--ascii-only | --no-ascii-only] [--ascii-output]`
-/// Greedy completion straight from the original safetensors weights.
+/// Greedy completion from the original safetensors weights or a ZIR package.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -66,16 +57,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     // default: where `q4z pull` puts the checkpoint
     const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/.q4z/models/raw", .{std.mem.span(std.c.getenv("HOME") orelse "/tmp")});
 
-    var ckpt = try qwen4.Checkpoint.openDir(io, gpa, model_dir);
-    defer ckpt.deinit();
-    const cfg_json = try readFirst(io, arena, model_dir, &.{"config.json"});
-    var model = qwen4.Model.init(gpa, &ckpt, cfg_json) catch |err| {
-        try out.print("q4z gen: cannot load model: {s} ({s})\n", .{ @errorName(err), diag.last });
+    var ckpt: qwen4.Checkpoint = undefined;
+    var model = load.model(io, gpa, arena, model_dir, &ckpt, out) catch {
         try out.flush();
         return 4;
     };
+    defer ckpt.deinit();
     defer model.deinit();
-    if (load.expertsPath(io, arena, experts)) |path| _ = load.experts(io, &ckpt, &model, path, out) catch return 4;
+    _ = load.useExperts(io, arena, &ckpt, &model, experts, out) catch return 4;
     const pool = try qwen4.Pool.create(gpa, io, threads);
     defer pool.destroy();
     var session = try qwen4.Session.init(gpa, &model, pool);
@@ -102,7 +91,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         };
     }
 
-    const tok_json = try readFirst(io, arena, model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" });
+    const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return error.FileNotFound;
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
     const output = if (ascii_output) blk: {
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);

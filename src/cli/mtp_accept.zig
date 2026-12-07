@@ -52,6 +52,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     };
     defer checkpoint.deinit();
     defer model.deinit();
+    load.needRaw(&checkpoint, "mtp-accept", err) catch {
+        try err.flush();
+        return 4;
+    };
     var mtp_checkpoint = qwen4.Checkpoint.init(gpa);
     defer mtp_checkpoint.deinit();
     try mtp_checkpoint.addFile(io, mtp_file);

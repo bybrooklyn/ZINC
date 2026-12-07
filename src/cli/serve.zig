@@ -8,14 +8,6 @@ const wizard = @import("wizard.zig");
 const gpu_opt = @import("gpu_opt.zig");
 const load = @import("load.zig");
 
-fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []const []const u8) ?[]u8 {
-    for (names) |n| {
-        const path = std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, n }) catch return null;
-        if (std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(256 * 1024 * 1024))) |raw| return raw else |_| {}
-    }
-    return null;
-}
-
 /// Sampling defaults from the checkpoint's generation_config.json.
 fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SampleParams {
     var p: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 };
@@ -36,7 +28,7 @@ fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SamplePar
     return p;
 }
 
-/// `q4z serve --model <hf snapshot dir> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output]`
+/// `q4z serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output]`
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
@@ -76,26 +68,25 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // default: where `q4z pull` puts the checkpoint
     const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/.q4z/models/raw", .{std.mem.span(std.c.getenv("HOME") orelse "/tmp")});
 
-    var ckpt = qwen4.Checkpoint.openDir(io, gpa, model_dir) catch |e| {
-        try err.print("q4z serve: cannot open checkpoint in '{s}' ({s})\n", .{ model_dir, @errorName(e) });
+    var ckpt = load.open(io, gpa, model_dir) catch |e| {
+        try err.print("q4z serve: cannot open checkpoint in '{s}' ({s}) {s}\n", .{ model_dir, @errorName(e), qwen4.diag.last });
         try err.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer ckpt.deinit();
-    const cfg_json = readFirst(io, arena, model_dir, &.{"config.json"}) orelse return @backingInt(config.ExitCode.pack_invalid);
+    const cfg_json = load.modelFile(io, arena, model_dir, &ckpt, &.{"config.json"}) orelse return @backingInt(config.ExitCode.pack_invalid);
     var model = qwen4.Model.init(gpa, &ckpt, cfg_json) catch |e| {
         try err.print("q4z serve: cannot load model: {s} ({s})\n", .{ @errorName(e), qwen4.diag.last });
         try err.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer model.deinit();
-    var xbytes: []const u8 = &.{};
-    if (load.expertsPath(io, arena, experts)) |path| xbytes = load.experts(io, &ckpt, &model, path, out) catch return @backingInt(config.ExitCode.pack_invalid);
+    const xbytes = (load.useExperts(io, arena, &ckpt, &model, experts, out) catch return @backingInt(config.ExitCode.pack_invalid)) orelse &.{};
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
     model.preload(gpu);
 
-    const tok_json = readFirst(io, arena, model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
+    const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
         try err.print("q4z serve: no tokenizer.json in '{s}'\n", .{model_dir});
         try err.flush();
         return @backingInt(config.ExitCode.pack_invalid);
@@ -155,7 +146,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .tokenizer = &tok,
         .chat = .{ .ascii_only = ascii_only },
         .vision = if (vis) |*v| v else null,
-        .default_sample = sampleDefaults(arena, readFirst(io, arena, model_dir, &.{"generation_config.json"})),
+        .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
     }, out);
     return 0;
 }

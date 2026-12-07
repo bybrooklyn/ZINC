@@ -10,6 +10,14 @@ const tiny = qwen4.testdata;
 const Checkpoint = qwen4.Checkpoint;
 const Mat = @import("../qwen4/mat.zig").Mat;
 const safetensors = @import("../pack/safetensors.zig");
+const load = @import("../cli/load.zig");
+const gen = @import("../cli/gen.zig");
+
+const tok_json =
+    \\{"added_tokens":[{"id":7,"content":"<|im_end|>","special":true}],
+    \\ "model":{"type":"BPE","vocab":{"h":0,"i":1,"Ġ":2,"g":3,"o":4,"Ċ":5,"Ġgo":6},
+    \\ "merges":["Ġ g","Ġg o"]}}
+;
 
 const Fx = struct {
     arena: std.heap.ArenaAllocator,
@@ -115,7 +123,7 @@ fn fixture() !Fx {
     try d.createDirPath(io, "model");
     try d.writeFile(io, .{ .sub_path = "model/config.json", .data = cfg });
     try d.writeFile(io, .{ .sub_path = "model/model.safetensors", .data = f.st });
-    try d.writeFile(io, .{ .sub_path = "model/tokenizer.json", .data = "{\"model\":{}}" });
+    try d.writeFile(io, .{ .sub_path = "model/tokenizer.json", .data = tok_json });
     try d.writeFile(io, .{ .sub_path = "experts.q4x", .data = f.q4zb });
     return f;
 }
@@ -181,7 +189,7 @@ test "zir load: a raw package gives the raw checkpoint's logits bit for bit" {
     }
     var ck = try mount.open(io, gpa, o.out_dir);
     defer ck.deinit();
-    try testing.expectEqualStrings("{\"model\":{}}", ck.files.get("tokenizer.json").?);
+    try testing.expectEqualStrings(tok_json, ck.files.get("tokenizer.json").?);
     try testing.expect(ck.get("model.language_model.layers.0.mlp.experts.down_proj") == null);
     var model = try pkgModel(&ck);
     defer model.deinit();
@@ -253,4 +261,50 @@ test "zir load: q8r64 entries give the logits of their decoded rows" {
         norm = @max(norm, @abs(w));
     }
     try testing.expect(worst < 0.15 * norm); // 0.09 of 1.8 here: 54 int8 matrices over 5 layers
+
+    // on the GPU: q8r64 goes up as is (int8 even though bf16 would fit), same logits
+    const gpu = qwen4.Gpu.init(gpa, 0) catch return;
+    defer gpu.deinit();
+    const s = try qwen4.offload.upload(gpu, &model, .{ .reserve = 0 });
+    try testing.expect(s.q8 and s.skipped_bytes == 0);
+    var st = try qwen4.State.init(gpa, &model);
+    defer st.deinit();
+    st.gpu = gpu;
+    const V = model.cfg.vocab_size;
+    for (tokens, 0..) |t, i| {
+        const g = (try model.step(&st, t, true)).?;
+        for (got[i * V ..][0..V], g) |c, d| try testing.expectApproxEqAbs(c, d, 1e-3 * @max(1.0, @abs(c)));
+    }
+    try testing.expect(!gpu.failed and gpu.launches > 0);
+}
+
+test "zir load: the CLI loads a package: config, tokenizer and experts from it, gen runs" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const a = f.arena.allocator();
+    const o = opts(&f, "pkg", true);
+    _ = try zb.build(io, gpa, &o, null);
+    var sink: std.Io.Writer.Allocating = .init(a);
+    var ck: Checkpoint = undefined;
+    try testing.expectError(error.NotVerified, load.model(io, gpa, a, o.out_dir, &ck, &sink.writer));
+    _ = try zv.verify(io, gpa, o.out_dir, null);
+
+    var model = try load.model(io, gpa, a, o.out_dir, &ck, &sink.writer);
+    defer ck.deinit();
+    defer model.deinit();
+    try testing.expect(load.isPackage(&ck));
+    try testing.expectEqualStrings(tok_json, load.modelFile(io, a, o.out_dir, &ck, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }).?);
+    try testing.expect(load.modelFile(io, a, o.out_dir, &ck, &.{"generation_config.json"}) == null);
+    try testing.expectError(error.NoBf16Experts, load.useExperts(io, a, &ck, &model, "none", &sink.writer));
+    try testing.expectError(error.NeedsRawCheckpoint, load.needRaw(&ck, "quant", &sink.writer));
+    const bytes = (try load.useExperts(io, a, &ck, &model, null, &sink.writer)).?;
+    try testing.expectEqualSlices(u8, f.q4zb, bytes);
+    try testing.expect(model.layers[0].moe.bp != null);
+
+    const args = [_][]const u8{ "--model", o.out_dir, "--prompt", "hi go", "--max-tokens", "3", "--gpu", "off", "--threads", "1", "--no-ascii-only" };
+    sink.clearRetainingCapacity();
+    try testing.expectEqual(0, try gen.run(io, gpa, &args, &sink.writer));
+    try testing.expect(std.mem.indexOf(u8, sink.written(), "experts from the package") != null);
 }

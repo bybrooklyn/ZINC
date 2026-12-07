@@ -38,6 +38,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var model = load.model(io, gpa, arena, dir.?, &ckpt, out) catch return fail(out);
     defer ckpt.deinit();
     defer model.deinit();
+    load.needRaw(&ckpt, "calib", out) catch return fail(out);
     const tok_json = load.readFirst(io, arena, dir.?, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
 

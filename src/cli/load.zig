@@ -1,6 +1,7 @@
 const std = @import("std");
 const qwen4 = @import("../qwen4/model.zig");
 const Format = qwen4.qmat.Format;
+const mount = @import("../zir/mount.zig");
 
 pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []const []const u8) ?[]u8 {
     for (names) |n| {
@@ -10,14 +11,39 @@ pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: [
     return null;
 }
 
+/// The weights in `dir`: a ZIR package (it has a manifest.json) or a safetensors directory.
+pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !qwen4.Checkpoint {
+    return if (mount.isPackage(io, dir)) mount.open(io, gpa, dir) else qwen4.Checkpoint.openDir(io, gpa, dir);
+}
+
+/// Whether `ckpt` came from a package (no BF16 routed experts).
+pub fn isPackage(ckpt: *const qwen4.Checkpoint) bool {
+    return ckpt.experts != null;
+}
+
+/// The first of `names` (config.json, tokenizer.json, ...): a package's file entry, or the
+/// file in `dir`.
+pub fn modelFile(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, ckpt: *const qwen4.Checkpoint, names: []const []const u8) ?[]const u8 {
+    if (!isPackage(ckpt)) return readFirst(io, alloc, dir, names);
+    for (names) |n| if (ckpt.files.get(n)) |b| return b;
+    return null;
+}
+
+/// For commands that read the BF16 experts (quant, calib, mtp-accept).
+pub fn needRaw(ckpt: *const qwen4.Checkpoint, what: []const u8, out: *std.Io.Writer) !void {
+    if (!isPackage(ckpt)) return;
+    try out.print("q4z {s}: needs the raw checkpoint (BF16 experts), not a ZIR package\n", .{what});
+    return error.NeedsRawCheckpoint;
+}
+
 /// Open the checkpoint in `dir` and build the model; on failure says why on `out`.
 pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: []const u8, ckpt: *qwen4.Checkpoint, out: *std.Io.Writer) !qwen4.Model {
-    ckpt.* = qwen4.Checkpoint.openDir(io, gpa, dir) catch |e| {
-        try out.print("q4z: cannot open the checkpoint in '{s}' ({s})\n", .{ dir, @errorName(e) });
+    ckpt.* = open(io, gpa, dir) catch |e| {
+        try out.print("q4z: cannot open the checkpoint in '{s}' ({s}) {s}\n", .{ dir, @errorName(e), qwen4.diag.last });
         return e;
     };
     errdefer ckpt.deinit();
-    const cfg = readFirst(io, arena, dir, &.{"config.json"}) orelse {
+    const cfg = modelFile(io, arena, dir, ckpt, &.{"config.json"}) orelse {
         try out.print("q4z: no config.json in '{s}'\n", .{dir});
         return error.FileNotFound;
     };
@@ -37,6 +63,22 @@ pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]c
     return p;
 }
 
+/// Attach the experts: the file `flag` names, else a package's own, else
+/// ~/.q4z/models/experts.q4x if it exists. Null: the BF16 experts stay ("none"; a package
+/// has none, so it refuses that).
+pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, flag: ?[]const u8, out: *std.Io.Writer) !?[]const u8 {
+    if (ckpt.experts) |e| {
+        const f = flag orelse return try attach(io, ckpt, m, e.bytes, "the package", out);
+        if (std.mem.eql(u8, f, "none")) {
+            try out.writeAll("q4z: a ZIR package has no BF16 experts (--experts none needs the raw checkpoint)\n");
+            return error.NoBf16Experts;
+        }
+        return try experts(io, ckpt, m, f, out);
+    }
+    const path = expertsPath(io, arena, flag) orelse return null;
+    return try experts(io, ckpt, m, path, out);
+}
+
 /// Map an experts file from `q4z quant` and use it for every layer.
 /// Returns the file's bytes (its header identifies it, e.g. for cache keys).
 pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []const u8, out: *std.Io.Writer) ![]const u8 {
@@ -44,6 +86,11 @@ pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []con
         try out.print("q4z: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
     };
+    return attach(io, ckpt, m, mapped, path, out);
+}
+
+/// Lock or copy `mapped` into RAM, then point every layer at it.
+fn attach(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     const bytes = if (try lockExperts(mapped, out)) mapped else toRam(io, ckpt, mapped, out) catch mapped;
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
         qwen4.bpx.attach(m, bytes) catch |e| {

@@ -54,6 +54,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     };
     defer ckpt.deinit();
     defer model.deinit();
+    load.needRaw(&ckpt, "quant", out) catch {
+        try out.flush();
+        return 4;
+    };
     const pool = try qwen4.Pool.create(gpa, io, threads);
     defer pool.destroy();
 
