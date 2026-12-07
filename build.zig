@@ -100,6 +100,21 @@ pub fn build(b: *std.Build) void {
     indexer_run.addPassthruArgs();
     b.step("bench-indexer", "Time a prefill chunk's indexer selection, token by token and tiled").dependOn(&indexer_run.step);
 
+    const ple_bench = b.addExecutable(.{
+        .name = "bench-ple",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_ple.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    ple_bench.root_module.addIncludePath(b.path("src"));
+    ple_bench.root_module.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
+    const ple_run = b.addRunArtifact(ple_bench);
+    ple_run.addPassthruArgs();
+    b.step("bench-ple", "Time a prefill chunk's PLE row gather on the real n-gram table, cold and read ahead").dependOn(&ple_run.step);
+
     const pages_bench = b.addExecutable(.{
         .name = "bench-kv-pages",
         .root_module = b.createModule(.{

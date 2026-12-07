@@ -7,6 +7,7 @@ const rowq = @import("../quant/rowq.zig");
 const Mat = @import("mat.zig").Mat;
 const kld = @import("kld.zig");
 const tiny = @import("testdata.zig");
+const Warm = @import("ple_warm.zig").Warm;
 
 fn pleLayer(model: *model_zig.Model) *ple.Ple {
     for (model.layers) |*l| if (l.ple) |*p| return p;
@@ -101,6 +102,34 @@ test "gather through q8/q4 tables equals decode-then-gather, chunked too" {
         ple.gatherChunk(c, &st, &pr, &sr, seq[40..], ch[40 * E ..]);
         try testing.expectEqualSlices(f32, a, ch);
     }
+}
+
+test "read-ahead threads stop whether blocked, mid-way or done; not for short runs" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    var st = try model_zig.State.init(gpa, &model);
+    defer st.deinit();
+    var seq: [300]u32 = undefined;
+    for (&seq, 0..) |*t, i| t.* = @intCast(i * 7 % model.cfg.vocab_size);
+    var w: Warm = undefined;
+    try testing.expect(!w.begin(&model, &st, &seq, 64)); // no pool
+    const pool = try model_zig.Pool.create(gpa, testing.io, 2);
+    defer pool.destroy();
+    st.pool = pool;
+    try testing.expect(!w.begin(&model, &st, seq[0..10], 64));
+    try testing.expect(w.begin(&model, &st, &seq, 64)); // blocked at 128 tokens
+    w.stop();
+    try testing.expect(w.begin(&model, &st, &seq, 64));
+    w.advance(100);
+    w.stop();
+    try testing.expect(w.begin(&model, &st, &seq, 64));
+    w.advance(seq.len);
+    while (w.next.load(.monotonic) < seq.len) std.atomic.spinLoopHint();
+    w.stop();
 }
 
 test "only the PLE layers gather, n_heads rows a token" {
