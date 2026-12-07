@@ -211,6 +211,19 @@ pub fn build(b: *std.Build) void {
     gptq_bench.root_module.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
     b.step("bench-gptq", "Time GPTQ of synthetic experts at the real shapes").dependOn(&b.addRunArtifact(gptq_bench).step);
 
+    const xq_bench = b.addExecutable(.{
+        .name = "bench-xq",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_xq.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    xq_bench.root_module.addIncludePath(b.path("src"));
+    xq_bench.root_module.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
+    b.step("bench-xq", "Format prototypes (LUT, zero points, g64, trellis) on synthetic experts").dependOn(&b.addRunArtifact(xq_bench).step);
+
     const weight_error_bench = b.addExecutable(.{
         .name = "bench-weight-error",
         .root_module = b.createModule(.{
