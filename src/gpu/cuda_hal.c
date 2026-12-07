@@ -259,20 +259,22 @@ static double wait_limit_s(void) {
     return limit;
 }
 
-/* Wait until query says done: spin a little, then nap, and give up past the limit, so work
-   that never finishes (a hung kernel, a GPU taken by another process) fails the call
-   instead of blocking forever. 600 is CUDA_ERROR_NOT_READY. */
+/* Wait until query says done: spin 2 ms (a query costs ~35 ns; decode's segments run
+   0.1-1 ms, and a nap overshoots by up to the timer slack), then nap, and give up past the
+   limit, so work that never finishes (a hung kernel, a GPU taken by another process) fails
+   the call instead of blocking forever. 600 is CUDA_ERROR_NOT_READY. */
 static bool wait_done(CUresult (*query)(void *), void *h) {
-    double t0 = 0;
+    double t0 = mono_s();
     for (unsigned spins = 0;; spins++) {
         CUresult r = query(h);
         if (r == 0) return true;
         if (r != 600) return false;
-        if (spins < 4096) continue;
-        if (t0 == 0) t0 = mono_s();
-        struct timespec nap = {0, 50000};
+        if (spins % 64) continue;
+        double t = mono_s() - t0;
+        if (t < 2e-3) continue;
+        struct timespec nap = {0, 20000};
         nanosleep(&nap, nullptr);
-        if (mono_s() - t0 > wait_limit_s()) return false;
+        if (t > wait_limit_s()) return false;
     }
 }
 
