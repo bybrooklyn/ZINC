@@ -172,7 +172,7 @@ fn cold(gpa: std.mem.Allocator, pool: *Pool, rnd: std.Random, bytes: []const u8,
         const cpu = try xb.Cpu.init(gpa, rnd, n);
         const b = try xb.chunk(gpa, rnd, n);
         std.posix.madvise(map.ptr, map.len, std.posix.MADV.DONTNEED) catch {};
-        _ = posix_fadvise(fd, 0, 0, 4); // POSIX_FADV_DONTNEED
+        if (@import("../sys/os.zig").linux) _ = posix_fadvise(fd, 0, 0, 4); // POSIX_FADV_DONTNEED
         const t0 = Gpu.now();
         cpu.run(pool, l, &b, 0, E);
         try out.print(" {d} tokens {d:.0}", .{ n, ms(t0) });

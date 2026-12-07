@@ -234,9 +234,10 @@ pub fn newId() u64 {
     const S = struct {
         var n: std.atomic.Value(u32) = .init(0);
     };
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.REALTIME, &ts);
-    return (@as(u64, @intCast(ts.sec)) << 32) | ((@as(u64, @intCast(ts.nsec)) >> 10) & 0xffff0000) | S.n.fetchAdd(1, .monotonic) & 0xffff;
+    const t = @import("../sys/os.zig").realNs();
+    const sec = t / std.time.ns_per_s;
+    const nsec = t % std.time.ns_per_s;
+    return (sec << 32) | ((nsec >> 10) & 0xffff0000) | S.n.fetchAdd(1, .monotonic) & 0xffff;
 }
 
 /// The whole reply as one Responses object (no streaming).

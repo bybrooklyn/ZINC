@@ -41,6 +41,11 @@ pub const Reader = struct {
     pub fn take(r: *const Reader, ms: u64) ?Reading {
         var buf: [16384]u8 = undefined;
         var out: Reading = .{ .ms = ms };
+        if (r.root.len == 0) if (@import("../sys/os.zig").macMem()) |m| {
+            out.mem = .{ .total = m.total, .avail = m.avail, .swap_total = m.swap_total, .swap_free = m.swap_total -| m.swap_used };
+            out.vm = .{ .pswpin = m.swapins, .pswpout = m.swapouts, .majflt = m.pageins };
+            return out; // no PSI or cgroup on macOS
+        };
         out.mem = psi.meminfo(r.read("/proc/meminfo", &buf) orelse return null) orelse return null;
         if (r.read("/proc/pressure/memory", &buf)) |t| if (psi.psi(t)) |p| {
             out.p = p;

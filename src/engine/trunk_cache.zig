@@ -162,7 +162,7 @@ pub const Cache = struct {
     }
 
     fn begin(c: *Cache) !void {
-        const pid = std.os.linux.getpid();
+        const pid = std.c.getpid();
         c.new_path = try std.fmt.allocPrint(c.gpa, "{s}.{d}.tmp", .{ c.path, pid });
         c.new = try std.Io.Dir.cwd().createFile(c.io, c.new_path, .{ .truncate = true });
         noCompressFd(c.new.?.handle);
@@ -243,7 +243,8 @@ fn pidAlive(name: []const u8) bool {
     const stem = name[0 .. name.len - ".tmp".len];
     const dot = std.mem.lastIndexOfScalar(u8, stem, '.') orelse return false;
     const pid = std.fmt.parseInt(i32, stem[dot + 1 ..], 10) catch return false;
-    if (pid == std.os.linux.getpid()) return true;
+    if (pid == std.c.getpid()) return true;
+    if (!@import("../sys/os.zig").linux) return std.c.kill(pid, @fromBackingInt(@intCast(0))) == 0;
     var buf: [32]u8 = @splat(0);
     _ = std.fmt.bufPrint(buf[0 .. buf.len - 1], "/proc/{d}", .{pid}) catch return false;
     return std.c.access(@ptrCast(&buf), 0) == 0;

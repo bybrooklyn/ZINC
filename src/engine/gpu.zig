@@ -814,10 +814,7 @@ pub const Gpu = struct {
     }
 
     pub fn now() u64 {
-        if (@import("builtin").os.tag != .linux) return 0;
-        var ts: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+        return @import("../sys/os.zig").monoNs();
     }
 
     fn reserve(self: *Gpu, n: usize) !void {

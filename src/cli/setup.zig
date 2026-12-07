@@ -82,6 +82,7 @@ fn freeDiskGib(path: []const u8) f64 {
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
     const z: [*:0]const u8 = buf[0..path.len :0];
+    if (!@import("../sys/os.zig").linux) return @as(f64, @floatFromInt(@import("../sys/os.zig").freeBytes(z))) / (1 << 30);
     // struct statfs on 64-bit Linux: f_bsize is word 1, f_bavail word 4
     var st: [16]u64 = @splat(0);
     if (std.os.linux.errno(std.os.linux.syscall2(.statfs, @intFromPtr(z), @intFromPtr(&st))) != .SUCCESS) return 0;

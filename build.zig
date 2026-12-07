@@ -50,6 +50,7 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{ "gemv_neon.c", "gemv_neon_dot.c", "gemv_neon_i8mm.c" }) |f|
         lib.addCSourceFile(.{ .file = b.path(b.fmt("src/cpu/{s}", .{f})), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/sys/mac_mem.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/cuda_hal.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/rocm_hal.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/intel_hal.c"), .flags = native_flags });

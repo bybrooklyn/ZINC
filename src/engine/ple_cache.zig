@@ -67,7 +67,7 @@ pub const RowCache = struct {
     fn anon(len: usize) ![]align(std.heap.page_size_min) u8 {
         const m = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
         // 4 KB pages: random sets would commit 2 MB pages at once (THP "always")
-        std.posix.madvise(m.ptr, m.len, std.posix.MADV.NOHUGEPAGE) catch {};
+        @import("../sys/os.zig").adviseLinux(m.ptr, m.len, "NOHUGEPAGE");
         return m;
     }
 

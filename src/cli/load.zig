@@ -291,7 +291,7 @@ fn toRam(ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]con
     errdefer std.posix.munmap(raw);
     const base = std.mem.alignForward(usize, @intFromPtr(raw.ptr), huge);
     const dst: [*]align(huge) u8 = @ptrFromInt(base);
-    std.posix.madvise(dst, len, std.posix.MADV.HUGEPAGE) catch {};
+    @import("../sys/os.zig").adviseLinux(dst, len, "HUGEPAGE");
     std.posix.madvise(@ptrCast(@alignCast(@constCast(file.ptr))), file.len, std.posix.MADV.SEQUENTIAL) catch {};
     const t0 = monoSecs();
     // 8 threads take 64 MB chunks in turn: parallel faults keep the disk busy
@@ -382,6 +382,7 @@ fn nonZero(x: u64) ?u64 {
 
 /// MemAvailable, capped by the cgroup v2 headroom (memory.max - memory.current); 0 if unknown.
 pub fn availableRam(io: std.Io) u64 {
+    if (@import("../sys/os.zig").macMem()) |m| return m.avail -| engine.warm.pendingBytes();
     const cwd = std.Io.Dir.cwd();
     var buf: [8192]u8 = undefined;
     var avail = parseMemAvailable(cwd.readFile(io, "/proc/meminfo", &buf) catch return 0) orelse return 0;

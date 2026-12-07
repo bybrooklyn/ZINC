@@ -10,10 +10,7 @@ var t0: u64 = 0;
 var last: u64 = 0;
 
 pub fn now() u64 {
-    if (@import("builtin").os.tag != .linux) return 0;
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return @import("../sys/os.zig").monoNs();
 }
 
 pub fn begin() void {

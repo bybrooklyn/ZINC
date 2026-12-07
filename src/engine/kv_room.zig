@@ -119,6 +119,7 @@ pub fn toNvfp4(st: *State, model: *const Model) !void {
 
 /// MemAvailable from /proc/meminfo.
 pub fn procAvail() ?u64 {
+    if (@import("../sys/os.zig").macMem()) |m| return m.avail;
     const io = std.Io.Threaded.global_single_threaded.io();
     var buf: [4096]u8 = undefined;
     const raw = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buf) catch return null;

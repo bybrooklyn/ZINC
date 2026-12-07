@@ -6,6 +6,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const shutdown = @import("../sys/shutdown.zig");
+const os = @import("../sys/os.zig");
 const ple = @import("ple.zig");
 const pf = @import("ple_file.zig");
 const hot_zig = @import("ple_hot.zig");
@@ -24,6 +25,7 @@ const FS_NOCOMP_FL: c_int = 0x400;
 /// Ask the filesystem not to compress fd's data (a new, empty file or a directory, whose
 /// new files inherit it). False where there is no such flag.
 pub fn noCompress(fd: std.posix.fd_t) bool {
+    if (!os.linux) return false;
     var flags: c_int = 0;
     if (linux.errno(linux.ioctl(fd, FS_IOC_GETFLAGS, @intFromPtr(&flags))) != .SUCCESS) return false;
     flags |= FS_NOCOMP_FL;
@@ -32,6 +34,7 @@ pub fn noCompress(fd: std.posix.fd_t) bool {
 
 /// Free bytes for unprivileged users on the filesystem holding `dir`.
 pub fn freeBytes(dir: [*:0]const u8) ?u64 {
+    if (!os.linux) return os.freeBytes(dir);
     var buf: [15]u64 = undefined; // struct statfs (x86_64/aarch64): bsize at 1, bavail at 4
     if (linux.errno(linux.syscall2(.statfs, @intFromPtr(dir), @intFromPtr(&buf))) != .SUCCESS) return null;
     return buf[1] * buf[4];
@@ -59,7 +62,7 @@ pub const Src = struct {
             const b = s.shards[r / s.rows_per_shard].rowsView(r % s.rows_per_shard, k).data;
             const lo = std.mem.alignForward(usize, @intFromPtr(b.ptr), page);
             const hi = std.mem.alignBackward(usize, @intFromPtr(b.ptr) + b.len, page);
-            if (hi > lo) _ = linux.madvise(@ptrFromInt(lo), hi - lo, linux.MADV.PAGEOUT);
+            if (os.linux and hi > lo) _ = linux.madvise(@ptrFromInt(lo), hi - lo, linux.MADV.PAGEOUT);
             r += k;
         }
     }
@@ -83,7 +86,7 @@ pub fn headerFor(src: Src, fp: u64, codec: ?rowq.Codec, hot: []const u32) pf.Hea
 /// Rows already done in fd, a stopped run of the same file `want`; 0 if none.
 pub fn resumeAt(fd: std.posix.fd_t, want: pf.Header) usize {
     var b: [@sizeOf(pf.Header)]u8 = undefined;
-    if (linux.pread(fd, &b, b.len, 0) != b.len) return 0;
+    if (std.c.pread(fd, &b, b.len, 0) != b.len) return 0;
     const h = pf.read(&b) orelse return 0;
     if (!h.sameRows(want) or h.n_hot != want.n_hot or h.hot_hash != want.hot_hash or h.pending == 0) return 0;
     return @intCast(h.pending - 1);
@@ -154,9 +157,11 @@ const Job = struct {
             writeAll(j.fd, out, off) catch return j.fail();
             if (hi > lo) writeAll(j.fd, side.items, j.h.hotOffset() + lo * hb) catch return j.fail();
             // drop the written pages and the source pages just read
-            _ = linux.syscall4(.sync_file_range, @bitCast(@as(isize, j.fd)), off, out.len, 7);
-            _ = linux.fadvise(j.fd, @intCast(off), @intCast(out.len), linux.POSIX_FADV.DONTNEED);
-            j.src.pageOut(first, n);
+            if (os.linux) {
+                _ = linux.syscall4(.sync_file_range, @bitCast(@as(isize, j.fd)), off, out.len, 7);
+                _ = linux.fadvise(j.fd, @intCast(off), @intCast(out.len), linux.POSIX_FADV.DONTNEED);
+                j.src.pageOut(first, n);
+            }
             j.done[ci].store(true, .release);
         }
     }
@@ -169,9 +174,9 @@ const Job = struct {
 fn writeAll(fd: std.posix.fd_t, bytes: []const u8, at: usize) !void {
     var off: usize = 0;
     while (off < bytes.len) {
-        const r = linux.pwrite(fd, bytes[off..].ptr, bytes.len - off, @intCast(at + off));
-        if (linux.errno(r) != .SUCCESS or r == 0) return error.WriteFailed;
-        off += r;
+        const r = std.c.pwrite(fd, bytes[off..].ptr, bytes.len - off, @intCast(at + off));
+        if (r <= 0) return error.WriteFailed;
+        off += @intCast(r);
     }
 }
 
@@ -184,7 +189,7 @@ fn putHeader(fd: std.posix.fd_t, h: pf.Header, pending: u64) !void {
 }
 
 fn sync(fd: std.posix.fd_t) !void {
-    if (linux.errno(linux.fdatasync(fd)) != .SUCCESS) return error.WriteFailed;
+    if (if (os.linux) linux.errno(linux.fdatasync(fd)) != .SUCCESS else std.c.fsync(fd) != 0) return error.WriteFailed;
 }
 
 /// Write the first `rows` rows of src to fd as header h says (headerFor), from row
@@ -224,7 +229,7 @@ pub fn write(src: Src, h: pf.Header, fd: std.posix.fd_t, rows: usize, o: Opts) !
             if (o.progress) |f| f(@min(rows, mark * per_chunk));
         }
         if (all_out) break;
-        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 50 * std.time.ns_per_ms }, null);
+        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 50 * std.time.ns_per_ms }, null);
     }
     for (ts) |t| if (t) |th| th.join();
     if (j.failed.load(.monotonic)) return error.WriteFailed;

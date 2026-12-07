@@ -21,6 +21,7 @@ pub fn set(role: Role) bool {
 
 /// Raise the calling thread's nice to `n` if lower; never lowers it (that needs privilege).
 pub fn niceAtLeast(n: i32) bool {
+    if (builtin.os.tag != .linux) return false;
     const tid: usize = @intCast(linux.gettid());
     const rc = linux.syscall2(.getpriority, 0, tid); // PRIO_PROCESS on a tid: that thread
     if (linux.errno(rc) != .SUCCESS) return false;
@@ -31,12 +32,14 @@ pub fn niceAtLeast(n: i32) bool {
 
 /// SCHED_IDLE for the calling thread (allowed without privilege).
 pub fn idle() bool {
+    if (builtin.os.tag != .linux) return false;
     const attr: linux.sched_attr = .{ .policy = @backingInt(linux.SCHED.Mode.IDLE) };
     return linux.errno(linux.sched_setattr(0, &attr, 0)) == .SUCCESS;
 }
 
 /// The calling thread's nice, or null.
 pub fn nice() ?i32 {
+    if (builtin.os.tag != .linux) return null;
     const rc = linux.syscall2(.getpriority, 0, @as(usize, @intCast(linux.gettid())));
     return if (linux.errno(rc) == .SUCCESS) 20 - @as(i32, @intCast(rc)) else null;
 }

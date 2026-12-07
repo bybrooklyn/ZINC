@@ -78,6 +78,7 @@ pub fn cpuName(a: std.mem.Allocator, io: std.Io) []const u8 {
 
 /// MemTotal, MemAvailable, SwapTotal, SwapFree in bytes.
 pub fn mem(io: std.Io) [4]u64 {
+    if (@import("../sys/os.zig").macMem()) |m| return .{ m.total, m.avail, m.swap_total, m.swap_total -| m.swap_used };
     var buf: [8192]u8 = undefined;
     const t = read(io, "/proc/meminfo", &buf);
     return .{ field(t, "MemTotal:") << 10, field(t, "MemAvailable:") << 10, field(t, "SwapTotal:") << 10, field(t, "SwapFree:") << 10 };
