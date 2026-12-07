@@ -389,13 +389,15 @@ test "indexed lookup gives plain greedy tokens on the device trunk" {
     var rig: Rig = undefined;
     try rig.init(gpa);
     defer rig.deinit();
-    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
-    defer dev.deinit();
     defer devstep.gpu_attn = false;
 
-    const prompt: [60]u32 = @splat(103);
+    // The tiny checkpoint continues this run with token 305, giving lookup
+    // a matching suffix and a correct draft from the first round.
+    const prompt: [60]u32 = @splat(305);
     for ([_]bool{ false, true }) |gpu_attn| {
         devstep.gpu_attn = gpu_attn;
+        const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+        defer dev.deinit();
         var plain = try rig.session(gpa, dev);
         defer plain.deinit();
         const want = try plain.generate(gpa, &prompt, 24, null, .{});
@@ -408,8 +410,9 @@ test "indexed lookup gives plain greedy tokens on the device trunk" {
         defer gpa.free(got);
         try testing.expectEqualSlices(u32, want, got);
         try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+        try testing.expect(s.spec_stats.drafted > 0);
         try testing.expect(s.spec_stats.accepted > 0);
+        try testing.expect(dev.vf != null);
     }
-    try testing.expect(dev.vf != null);
     try testing.expect(!rig.gpu.failed);
 }
