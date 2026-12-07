@@ -54,18 +54,21 @@ fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, 
         // keep only the k best while scanning (descending): no sort of the whole vocabulary,
         // which cost several ms a token at 248K entries
         try cands.ensureTotalCapacity(alloc, k);
+        // select on the raw logit (exp is monotonic) and exponentiate only the k kept
         for (logits, 0..) |v, i| {
             if (v == -std.math.inf(f32) or v < min_logit) continue;
-            const p = @exp((v - max_v) * inv_t);
             const n = cands.items.len;
-            if (n == k and p <= cands.items[n - 1].p) continue;
+            if (n == k and v <= cands.items[n - 1].p) continue;
             if (n < k) cands.appendAssumeCapacity(undefined);
             var j = cands.items.len - 1;
-            while (j > 0 and cands.items[j - 1].p < p) : (j -= 1) cands.items[j] = cands.items[j - 1];
-            cands.items[j] = .{ .id = @intCast(i), .p = p };
+            while (j > 0 and cands.items[j - 1].p < v) : (j -= 1) cands.items[j] = cands.items[j - 1];
+            cands.items[j] = .{ .id = @intCast(i), .p = v };
         }
         if (cands.items.len == 0) return 0;
-        for (cands.items) |c| sum += c.p;
+        for (cands.items) |*c| {
+            c.p = @exp((c.p - max_v) * inv_t);
+            sum += c.p;
+        }
     } else {
         for (logits, 0..) |v, i| {
             // Masked tokens do not count toward top_k, even with min_p off.

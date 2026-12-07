@@ -361,9 +361,11 @@ pub const Dev = struct {
         for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
         try gpu.put(d.streams, st.streams);
         st.rope(st.pos, st.cos, st.sin);
+        for (model.layers, st.layers) |*layer, *ls| { // n-gram rows: start reading before layer 0
+            if (layer.ple) |*p| ple.prefetch(c, p, &ls.ple.?, token);
+        }
         for (model.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
-                ple.prefetch(c, p, &ls.ple.?, token);
                 try gpu.get(st.streams, d.streams);
                 ple.step(c, st, p, &ls.ple.?, token);
                 try gpu.put(d.streams, st.streams);
@@ -397,17 +399,18 @@ pub const Dev = struct {
             try gpu.mvDev(m.sh_gate, d.xl, d.sg);
             try gpu.mvDev(m.sh_up, d.xl, d.su);
             try gpu.mvDev(m.sh_scale, d.xl, d.scale);
-            try gpu.get(d.host_xl[0 .. H + E], d.xl);
-            const t0 = Gpu.now();
-            moe.routed(c, st, m, li, d.host_xl[0..H], d.host_xl[H..][0..E], d.host_y);
-            st.step_prof.moe += Gpu.now() - t0;
-            try gpu.put(d.y, d.host_y);
+            // the shared expert's rest needs nothing from the CPU: queue it before waiting
             var sg = d.sg;
             var su = d.su;
             var S: u32 = @intCast(c.shared_inter);
             var p1 = [_]?*anyopaque{ &sg, &su, &S };
             try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &p1);
             try gpu.mvDev(m.sh_down, d.sg, d.shy);
+            try gpu.get(d.host_xl[0 .. H + E], d.xl);
+            const t0 = Gpu.now();
+            moe.routed(c, st, m, li, d.host_xl[0..H], d.host_xl[H..][0..E], d.host_y);
+            st.step_prof.moe += Gpu.now() - t0;
+            try gpu.put(d.y, d.host_y);
             var y = d.y;
             var shy = d.shy;
             var sc = d.scale;

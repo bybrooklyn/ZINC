@@ -1,7 +1,9 @@
 const std = @import("std");
 const mat = @import("mat.zig");
 
-const spin_limit = 4000;
+/// Pause iterations a worker spins before sleeping (~0.5 ms): long enough to bridge a
+/// decode layer's GPU phase, so the next dispatch does not pay a futex wake.
+const spin_limit = 40000;
 
 /// Worker threads for row-parallel matvecs. Idle workers sleep on a futex.
 pub const Pool = struct {
