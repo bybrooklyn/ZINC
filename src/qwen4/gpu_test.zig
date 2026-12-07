@@ -568,7 +568,7 @@ test "the expert cache's init frees exactly what it made when an allocation fail
     defer gpu.deinit();
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn f(a: std.mem.Allocator, g: *Gpu) !void {
-            const x = (try xcache.XCache.init(a, g, 2, 4, 128, 128, 4 << 20)).?;
+            const x = (try xcache.XCache.init(a, g, 2, 4, 128, 128, 4 << 20, 2)).?;
             x.deinit();
         }
     }.f, .{gpu});

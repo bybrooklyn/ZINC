@@ -626,7 +626,7 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
         break :blk if (free > keep) @min((free - keep) >> 20, 3072) else 0;
     };
     if (mb == 0) return null;
-    return xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20);
+    return xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k);
 }
 
 /// Whether every per-token weight is in VRAM (the device step needs all of them).

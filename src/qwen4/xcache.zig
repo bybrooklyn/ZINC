@@ -54,8 +54,10 @@ pub const XCache = struct {
         return cols / 2 + cols / G * 2;
     }
 
-    /// Up to `budget` bytes of slots; null if that is less than a slot a layer.
-    pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, layers: usize, experts: usize, hidden: usize, inter: usize, budget: u64) !?*XCache {
+    /// Up to `budget` bytes of slots; null if that is less than a slot a layer, or if a token
+    /// can route to more than max_hits experts (the hit lists are that long).
+    pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, layers: usize, experts: usize, hidden: usize, inter: usize, budget: u64, top_k: usize) !?*XCache {
+        if (top_k > max_hits) return null;
         const slot_bytes = 2 * inter * rowBytes(hidden) + hidden * rowBytes(inter);
         const quota: usize = @intCast(@min(experts, budget / slot_bytes / layers));
         if (quota == 0) return null;
@@ -229,3 +231,9 @@ pub const XCache = struct {
         try x.gpu.launch(x.k[3], .{ @intCast((x.hidden + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
     }
 };
+
+test "no cache when a token can pick more experts than the hit lists hold" {
+    // returns before touching the GPU
+    const gpu: *Gpu = undefined;
+    try std.testing.expect(try XCache.init(std.testing.allocator, gpu, 2, 64, 128, 128, 1 << 30, max_hits + 1) == null);
+}
