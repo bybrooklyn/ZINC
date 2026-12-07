@@ -107,7 +107,12 @@ pub fn alive(pid: std.c.pid_t) bool {
     var buf: [4096]u8 = undefined;
     const n = std.c.read(fd, &buf, buf.len);
     if (n <= 0) return false; // a zombie has no command line
-    return std.mem.indexOf(u8, buf[0..@intCast(n)], "\x00serve") != null;
+    return isServe(buf[0..@intCast(n)]);
+}
+
+/// A command line (NUL-separated) with `serve` as a whole argument after the program.
+pub fn isServe(cmdline: []const u8) bool {
+    return std.mem.indexOf(u8, cmdline, "\x00serve\x00") != null;
 }
 
 pub const PidState = union(enum) { none, stale: std.c.pid_t, live: std.c.pid_t };
@@ -150,6 +155,13 @@ test "unit port and env file key" {
     try std.testing.expectEqual(@as(?u16, null), unitPort("ExecStart=zn serve\n"));
     try std.testing.expectEqualStrings("k1", envFileKey("# x\nZINC_API_KEY=\"k1\"\n").?);
     try std.testing.expectEqual(@as(?[]const u8, null), envFileKey("ZINC_API_KEY=\n"));
+}
+
+test "only `zn serve` counts as the server (a reused pid is left alone)" {
+    try std.testing.expect(isServe("zn\x00serve\x00"));
+    try std.testing.expect(isServe("/usr/bin/zn\x00serve\x00--port\x009000\x00"));
+    try std.testing.expect(!isServe("python3\x00server.py\x00"));
+    try std.testing.expect(!isServe("node\x00serve-static\x00"));
 }
 
 test "a stale pid file is removed; our own process is not a server" {
