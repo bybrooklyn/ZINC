@@ -51,7 +51,9 @@ listed separately; nothing below is claimed faster until measured.
 |---|---|
 | KC-01, KC-03 (NVFP4 KV and FP8 index codecs) | done (codec only): 4.625 bits a value, ~5.5 GiB for 1M tokens; Gaussian relative RMS error 0.095 (NVFP4) and 0.026 (FP8 keys) |
 | KV-01 (NVFP4 in attention, CPU) | done, opt-in (`Q4Z_KV=nvfp4`): rows encoded once from f32, attention dots against the codes of the rows it reads; 592 vs 2048 bytes a token and layer; tiny model vs BF16: mean KL ~1e-3, 92-98% same greedy token (the real model's quality is still to measure); snapshots and rewinds bit-identical; the disk cache skips NVFP4 states |
-| KC-02, KC-04 (GPU kernels, paged cache with prefix sharing) | open |
+| KC-04, KV-08 (paged cache, prefix sharing, release) | done (CPU): 256-token refcounted pages, copy-on-write, snapshots fork page tables, reset returns pages; bit-identical logits; overhead vs contiguous: BF16 +5-11% at the decode budget (2048 of 32K tokens), NVFP4 ~1%; most of the BF16 cost is lost 2 MB huge pages (carving pages from 2 MB blocks is the follow-up); index keys are not paged yet |
+| KC-02 (GPU KV kernels) | open (attention runs on the CPU) |
+| Test hygiene: `Q4Z_KV` applies to every State, so forcing NVFP4 fails tests that compare two paths with BF16 bounds | open |
 
 ## Model features
 
