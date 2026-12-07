@@ -7,15 +7,20 @@ const ExitCode = @import("../config.zig").ExitCode;
 const usage =
     \\usage: q4z zir build --model DIR --experts FILE --out DIR [--mtp FILE] [--no-vision] [--ple-q8]
     \\                     [--ple-codec q8g128|q4g32] [--shard-mib N] [--repo ID] [--revision SHA]
-    \\       q4z zir verify DIR
+    \\       q4z zir verify [--allow-missing-optional] DIR
     \\  build packs the raw checkpoint and a Q4ZB experts file into content-addressed shards
     \\  and a manifest; verify re-hashes every shard and writes the stamp that loading checks.
+    \\  --allow-missing-optional accepts a package installed without its vision or mtp shards.
     \\
 ;
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     if (args.len >= 1 and std.mem.eql(u8, args[0], "build")) return build(io, gpa, args[1..], out);
-    if (args.len == 2 and std.mem.eql(u8, args[0], "verify")) return verify(io, gpa, args[1], out);
+    if (args.len >= 2 and std.mem.eql(u8, args[0], "verify")) {
+        const allow = args.len == 3 and std.mem.eql(u8, args[1], "--allow-missing-optional");
+        if (args.len != @as(usize, if (allow) 3 else 2)) return bad(out);
+        return verify(io, gpa, args[args.len - 1], .{ .allow_missing = allow }, out);
+    }
     return bad(out);
 }
 
@@ -55,8 +60,9 @@ fn build(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std
     return 0;
 }
 
-fn verify(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, out: *std.Io.Writer) !u8 {
-    const r = zir.verify.verify(io, gpa, dir, out) catch |e| return fail(out, "verify", e);
+fn verify(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, o: zir.verify.Options, out: *std.Io.Writer) !u8 {
+    const r = zir.verify.verifyWith(io, gpa, dir, o, out) catch |e| return fail(out, "verify", e);
+    for (r.absent[0..r.n_absent]) |c| try out.print("  {s}: not installed (off)\n", .{c});
     try out.print("ok: {d} shards, {d:.2} GiB; manifest sha256 {s}\n", .{ r.shards, gib(r.bytes), &r.manifest_sha256 });
     try out.flush();
     return 0;

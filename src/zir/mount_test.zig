@@ -407,3 +407,118 @@ test "zir load: the CLI loads a package: config, tokenizer and experts from it, 
     try testing.expectEqual(0, try gen.run(io, gpa, &args, &sink.writer));
     try testing.expect(std.mem.indexOf(u8, sink.written(), "experts from the package") != null);
 }
+
+/// Stand-in vision (two tensors of 40 KiB: two shards at 64 KiB) and MTP weights.
+fn extras(a: std.mem.Allocator) ![]u8 {
+    const n = 64 * 320 * 2;
+    var hdr = try std.fmt.allocPrint(a, "{{\"model.visual.a.weight\":{{\"dtype\":\"BF16\",\"shape\":[64,320],\"data_offsets\":[0,{d}]}}," ++
+        "\"model.visual.b.weight\":{{\"dtype\":\"BF16\",\"shape\":[64,320],\"data_offsets\":[{d},{d}]}}," ++
+        "\"mtp.fc.weight\":{{\"dtype\":\"BF16\",\"shape\":[8,16],\"data_offsets\":[{d},{d}]}}}}", .{ n, n, 2 * n, 2 * n, 2 * n + 256 });
+    while (hdr.len % 8 != 0) hdr = try std.mem.concat(a, u8, &.{ hdr, " " });
+    const out = try a.alloc(u8, 8 + hdr.len + 2 * n + 256);
+    std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+    @memcpy(out[8..][0..hdr.len], hdr);
+    for (out[8 + hdr.len ..], 0..) |*b, i| b.* = @truncate(i *% 7 + i / 1001); // the two shards differ
+    return out;
+}
+
+/// The shard files of component `comp`.
+fn compShards(f: *Fx, m: *const @import("manifest.zig").Manifest, comp: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (@import("manifest.zig").component(m, comp).?.entries) |e| for (e.parts) |p| {
+        const s = f.path(try std.fmt.allocPrint(f.arena.allocator(), "pkg/shards/{s}", .{m.shards[p.shard].sha256}));
+        for (out.items) |x| {
+            if (std.mem.eql(u8, x, s)) break;
+        } else try out.append(f.arena.allocator(), s);
+    };
+    return out.items;
+}
+
+test "zir load: vision and mtp may be left out at install, required parts may not" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const a = f.arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "extras.safetensors", .data = try extras(a) });
+    var o = opts(&f, "pkg", false);
+    o.mtp = f.path("extras.safetensors");
+    _ = try zb.build(io, gpa, &o, null);
+    var pkg = try zv.open(io, gpa, o.out_dir);
+    defer pkg.deinit();
+    const vis = try compShards(&f, pkg.manifest(), "vision");
+    const mtp = try compShards(&f, pkg.manifest(), "mtp");
+    const ple_sh = try compShards(&f, pkg.manifest(), "ple");
+    try testing.expect(vis.len == 2 and mtp.len == 1);
+    const allow: zv.Options = .{ .allow_missing = true };
+
+    _ = try zv.verify(io, gpa, o.out_dir, null);
+    var raw = Checkpoint.init(gpa);
+    defer raw.deinit();
+    try raw.addSafetensors(f.st);
+    const want = try rawLogits(&f, &raw);
+    {
+        var ck = try mount.open(io, gpa, o.out_dir);
+        defer ck.deinit();
+        try testing.expect(mount.present(&ck, "vision") and mount.present(&ck, "mtp"));
+    }
+
+    // vision removed after a full verify: refused until verified again, and only with the option
+    const v0 = try cwd.readFileAlloc(io, vis[0], a, .unlimited);
+    const v1 = try cwd.readFileAlloc(io, vis[1], a, .unlimited);
+    for (vis) |p| try cwd.deleteFile(io, p);
+    try testing.expectError(error.StaleStamp, mount.open(io, gpa, o.out_dir));
+    try testing.expectError(error.MissingShard, zv.verify(io, gpa, o.out_dir, null));
+    try testing.expectError(error.NotVerified, mount.open(io, gpa, o.out_dir));
+    var r = try zv.verifyWith(io, gpa, o.out_dir, allow, null);
+    try testing.expectEqual(1, r.n_absent);
+    try testing.expectEqualStrings("vision", r.absent[0]);
+    {
+        var ck = try mount.open(io, gpa, o.out_dir);
+        defer ck.deinit();
+        try testing.expect(!mount.present(&ck, "vision") and mount.present(&ck, "mtp"));
+        var model = try pkgModel(&ck);
+        defer model.deinit();
+        try testing.expectEqualSlices(f32, want, try logits(a, &model));
+    }
+
+    // mtp too; then through the CLI: verify with the flag, load says what is off
+    try cwd.deleteFile(io, mtp[0]);
+    try testing.expectError(error.StaleStamp, mount.open(io, gpa, o.out_dir));
+    const zcli = @import("../cli/zir.zig");
+    var sink: std.Io.Writer.Allocating = .init(a);
+    try testing.expect(try zcli.run(io, gpa, &.{ "verify", o.out_dir }, &sink.writer) != 0);
+    try testing.expectEqual(0, try zcli.run(io, gpa, &.{ "verify", "--allow-missing-optional", o.out_dir }, &sink.writer));
+    try testing.expect(std.mem.indexOf(u8, sink.written(), "mtp: not installed") != null);
+    {
+        var ck: Checkpoint = undefined;
+        var model = try load.model(io, gpa, a, o.out_dir, &ck, &sink.writer);
+        defer ck.deinit();
+        defer model.deinit();
+        try testing.expect(!mount.present(&ck, "vision") and !mount.present(&ck, "mtp"));
+        try testing.expect(std.mem.indexOf(u8, sink.written(), "the package has no vision component") != null);
+        try testing.expect(std.mem.indexOf(u8, sink.written(), "the package has no mtp component") != null);
+    }
+
+    // half of vision back: refused, even with the option; all of it back: stale until verified
+    try cwd.writeFile(io, .{ .sub_path = vis[0], .data = v0 });
+    try testing.expectError(error.StaleStamp, mount.open(io, gpa, o.out_dir));
+    try testing.expectError(error.PartialComponent, zv.verifyWith(io, gpa, o.out_dir, allow, null));
+    try cwd.writeFile(io, .{ .sub_path = vis[1], .data = v1 });
+    try testing.expectError(error.NotVerified, mount.open(io, gpa, o.out_dir));
+    r = try zv.verifyWith(io, gpa, o.out_dir, allow, null);
+    try testing.expectEqualStrings("mtp", r.absent[0..r.n_absent][0]);
+    {
+        var ck = try mount.open(io, gpa, o.out_dir);
+        defer ck.deinit();
+        try testing.expect(mount.present(&ck, "vision") and !mount.present(&ck, "mtp"));
+    }
+
+    // a required shard is never optional
+    try cwd.deleteFile(io, ple_sh[0]);
+    try testing.expectError(error.MissingShard, mount.open(io, gpa, o.out_dir));
+    try testing.expectError(error.MissingShard, zv.verify(io, gpa, o.out_dir, null));
+    try testing.expectError(error.MissingShard, zv.verifyWith(io, gpa, o.out_dir, allow, null));
+    try testing.expectError(error.NotVerified, mount.open(io, gpa, o.out_dir));
+}

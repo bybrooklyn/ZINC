@@ -229,7 +229,7 @@ test "zir: verify writes a stamp; a missing, stale or damaged stamp is refused" 
     const m = pkg.manifest();
     try testing.expectError(error.NotVerified, stamp.check(io, gpa, dir, pkg.raw, m));
     _ = try zv.verify(io, gpa, dir, null);
-    try stamp.check(io, gpa, dir, pkg.raw, m);
+    _ = try stamp.check(io, gpa, dir, pkg.raw, m);
     // another manifest than the one verified
     const other = try std.mem.concat(gpa, u8, &.{ pkg.raw, " " });
     defer gpa.free(other);
@@ -243,9 +243,9 @@ test "zir: verify writes a stamp; a missing, stale or damaged stamp is refused" 
     sf.close(io);
     try testing.expectError(error.StaleStamp, stamp.check(io, gpa, dir, pkg.raw, m));
     _ = try zv.verify(io, gpa, dir, null);
-    try stamp.check(io, gpa, dir, pkg.raw, m);
+    _ = try stamp.check(io, gpa, dir, pkg.raw, m);
     // a damaged stamp
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f.path("pkg/" ++ stamp.file_name), .data = "zir-stamp 1\ngarbage\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f.path("pkg/" ++ stamp.file_name), .data = "zir-stamp 2\ngarbage\n" });
     try testing.expectError(error.StaleStamp, stamp.check(io, gpa, dir, pkg.raw, m));
     // a flipped byte that keeps size and mtime: only a verify sees it, and that drops the stamp
     _ = try zv.verify(io, gpa, dir, null);
@@ -256,7 +256,7 @@ test "zir: verify writes a stamp; a missing, stale or damaged stamp is refused" 
     const sf2 = try std.Io.Dir.cwd().openFile(io, s0, .{ .mode = .read_write });
     try sf2.setTimestamps(io, .{ .modify_timestamp = .{ .new = before.mtime } });
     sf2.close(io);
-    try stamp.check(io, gpa, dir, pkg.raw, m);
+    _ = try stamp.check(io, gpa, dir, pkg.raw, m);
     try testing.expectError(error.HashMismatch, zv.verify(io, gpa, dir, null));
     try testing.expectError(error.NotVerified, stamp.check(io, gpa, dir, pkg.raw, m));
 }

@@ -17,6 +17,15 @@ pub fn isPackage(io: std.Io, dir: []const u8) bool {
     return true;
 }
 
+/// Whether a package's checkpoint has optional component `comp` ("vision" or "mtp"): it may
+/// be left out at build (`--no-vision`, no `--mtp`) or at install.
+pub fn present(ck: *const Checkpoint, comp: []const u8) bool {
+    const prefix = if (std.mem.eql(u8, comp, "vision")) "model.visual." else if (std.mem.eql(u8, comp, "mtp")) "mtp." else unreachable;
+    var it = ck.map.keyIterator();
+    while (it.next()) |k| if (std.mem.startsWith(u8, k.*, prefix)) return true;
+    return false;
+}
+
 /// Open the package in `dir`. Its stamp must match (`q4z zir verify` writes it).
 pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
     var pkg = try zv.open(io, gpa, dir);
@@ -26,7 +35,7 @@ pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
         diag.set("package is for '{s}', not qwen4_moe", .{m.arch});
         return error.UnsupportedArch;
     }
-    try stamp.check(io, gpa, dir, pkg.raw, m);
+    const set = try stamp.check(io, gpa, dir, pkg.raw, m);
 
     var ck = Checkpoint.init(gpa);
     errdefer ck.deinit();
@@ -34,7 +43,8 @@ pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
     const maps = try a.alloc(?[]const u8, m.shards.len);
     @memset(maps, null);
     var sh: Shards = .{ .io = io, .ck = &ck, .dir = dir, .m = m, .maps = maps };
-    for (m.components) |c| for (c.entries) |*e| {
+    for (m.components, 0..) |c, ci| for (c.entries) |*e| {
+        if (!stamp.has(set, ci)) break; // optional and not installed: its features are off
         const name = try a.dupe(u8, e.name);
         switch (e.kind) {
             .file => try ck.files.put(a, name, try sh.bytes(e.parts[0])),

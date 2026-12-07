@@ -8,7 +8,7 @@ signing and publishing. Code: `src/zir/`, CLI `src/cli/zir.zig`.
 ```
 q4z zir build --model DIR --experts FILE --out DIR [--mtp FILE] [--no-vision] [--ple-q8]
               [--ple-codec q8g128|q4g32] [--shard-mib N] [--repo ID] [--revision SHA]
-q4z zir verify DIR
+q4z zir verify [--allow-missing-optional] DIR
 q4z gen|serve|kld --model PKG ...
 ```
 
@@ -156,10 +156,12 @@ loader in, `q4z pack`/`inspect` and `src/pack/{qpk,packer}.zig` can be deleted.
 (`cli/load.zig`). Code: `zir/stamp.zig`, `zir/mount.zig`.
 
 1. **Stamp.** `zir verify` deletes `verified.stamp` first, so a failed verify leaves the
-   package unloadable, and ends by writing it again (atomically): a version line, the
-   manifest's SHA-256 and each shard's hash, size and mtime. Loading renders the same text
-   from the disk and compares. Missing (`NotVerified`), different or damaged (`StaleStamp`):
-   refused, with "run `q4z zir verify DIR`". No shard is hashed on load.
+   package unloadable, and ends by writing it again (atomically): a version line
+   (`zir-stamp 2`), the manifest's SHA-256, the installed components, and the hash, size and
+   mtime of each shard they use. Loading renders the same text from the disk and compares.
+   Missing (`NotVerified`), different or damaged (`StaleStamp`): refused, with "run `q4z zir
+   verify DIR`". No shard is hashed on load. Version 1 stamps (no components line) are stale:
+   packages verified before optional components need one more `zir verify`.
 2. **Open.** `mount.open` parses and validates the manifest (unknown `requires` are refused
    there), checks `arch` and the stamp, and fills an ordinary `Checkpoint`. Shards are mapped
    read-only on first use. A tensor entry is a `Tensor` over its slice, so `Model.init`,
@@ -176,8 +178,17 @@ loader in, `q4z pack`/`inspect` and `src/pack/{qpk,packer}.zig` can be deleted.
    key match the raw checkpoint's. `--experts FILE` still overrides. `--experts none` and the
    `~/.q4z/models/experts.q4x` default do not apply.
 5. **Files.** config.json, tokenizer.json and generation_config.json come from the entries.
-6. **Optional parts.** No vision component: serve refuses images, as with a raw checkpoint
-   without vision. MTP tensors load with the rest, but no command that takes a package uses
+6. **Optional parts.** `vision` and `mtp` may be left out at build (`--no-vision`, no
+   `--mtp`) or at install: delete all of a component's shards, then `zir verify
+   --allow-missing-optional DIR`. Verify hashes only the shards of installed components and
+   names the absent ones; the stamp lists the installed ones. Without the flag a missing shard
+   is `MissingShard`, as before. A required component's missing shard is always `MissingShard`,
+   and an optional one partly present is `PartialComponent`. The stamp also catches a shard
+   that went missing or came back after the verify (`StaleStamp`). The mount skips absent
+   components' entries, so their features are off: no vision tensors, and serve refuses
+   images, as with a raw checkpoint without vision; no MTP tensors. `mount.present(ckpt,
+   "vision"|"mtp")` tells, and `load.model` prints "the package has no ... component". MTP
+   tensors that are installed load with the rest, but no command that takes a package uses
    them yet.
 7. **Raw only.** `quant`, `calib`, `mtp-accept` and `kld --save` need the BF16 experts and
    refuse a package.
@@ -202,14 +213,21 @@ the raw shards, so the logits equal the raw model's with those tables bit for bi
 against BF16 over the test tokens: q8g128 4.9e-5, q4g32 2.0e-3 (bounds 1e-4 and 3e-2, from
 `ple_test.zig`).
 
-Open: every shard must be present, because the stamp covers them all. Leaving out `vision`
-or `mtp` at install is a stage-3 job. `kld` numbers for `--ple-q8` and for q8r64 against
+A package built with stand-in vision (two shards) and MTP weights is checked step by step:
+full verify and load; vision deleted (stale, refused without the flag, verified with it,
+loads with vision absent and the same logits); MTP deleted too (through the CLI, and
+`load.model` reports both absent); half of vision back (stale, then `PartialComponent`); all
+of it back (present again after a verify); a PLE shard deleted (refused with and without the
+flag).
+
+Open: `kld` numbers for `--ple-q8` and for q8r64 against
 bf16 on the real model are still to be measured. Found on the way: at width 128 the GPU expert
 cache's 66-byte rows misalign `k_xc_mv`'s 8-byte loads. This does not affect the real model.
 
 ## Stage 3 (not built)
 
-`q4z pull` of a package: choose a profile and components, show the bytes and the free space,
+`q4z pull` of a package: choose a profile and components (leaving out `vision` or `mtp` is
+built: the install verifies with `--allow-missing-optional`), show the bytes and the free space,
 download shards by hash with resume, verify each shard before the rename, install atomically,
 and verify a signature over the manifest hash (IR-08, IR-09). Fuzzing malformed manifests
 (IR-09) also waits for stage 3. The unit tests cover each refusal path by hand.

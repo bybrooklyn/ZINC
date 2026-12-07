@@ -47,10 +47,14 @@ pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: 
         try out.print("q4z: no config.json in '{s}'\n", .{dir});
         return error.FileNotFound;
     };
-    return qwen4.Model.init(gpa, ckpt, cfg) catch |e| {
+    const m = qwen4.Model.init(gpa, ckpt, cfg) catch |e| {
         try out.print("q4z: cannot load the model: {s} ({s})\n", .{ @errorName(e), qwen4.diag.last });
         return e;
     };
+    if (isPackage(ckpt)) for ([_][]const u8{ "vision", "mtp" }) |c| {
+        if (!mount.present(ckpt, c)) try out.print("q4z: the package has no {s} component\n", .{c});
+    };
+    return m;
 }
 
 /// The experts file to use: `flag` if given ("none" means the original BF16 experts),

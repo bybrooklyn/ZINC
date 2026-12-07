@@ -36,10 +36,25 @@ pub fn shardPath(buf: []u8, dir: []const u8, s: mf.Shard) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}/shards/{s}", .{ dir, s.sha256 });
 }
 
-pub const Report = struct { shards: usize = 0, bytes: u64 = 0, manifest_sha256: [64]u8 = undefined };
+pub const Report = struct {
+    shards: usize = 0,
+    bytes: u64 = 0,
+    manifest_sha256: [64]u8 = undefined,
+    /// Optional components of the manifest that are not installed.
+    absent: [mf.components.len][]const u8 = undefined,
+    n_absent: usize = 0,
+};
 
-/// Re-hash every shard, check the experts header against the manifest, then write the stamp.
+/// `allow_missing`: an optional component (vision, mtp) may be left out whole.
+pub const Options = struct { allow_missing: bool = false };
+
 pub fn verify(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, log: ?*std.Io.Writer) !Report {
+    return verifyWith(io, gpa, dir, .{}, log);
+}
+
+/// Re-hash every installed shard, check the experts header against the manifest, then write
+/// the stamp. Names in the report's `absent` live as long as the static component names.
+pub fn verifyWith(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, o: Options, log: ?*std.Io.Writer) !Report {
     var pkg = try open(io, gpa, dir);
     defer pkg.deinit();
     const m = pkg.manifest();
@@ -48,20 +63,32 @@ pub fn verify(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, log: ?*std.Io
     var d: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(pkg.raw, &d, .{});
     _ = std.fmt.bufPrint(&r.manifest_sha256, "{x}", .{d}) catch unreachable;
+    const set = try stamp.installed(io, dir, m, o.allow_missing);
+    for (m.components, 0..) |c, ci| if (!stamp.has(set, ci)) {
+        for (mf.components) |k| if (std.mem.eql(u8, k[0], c.name)) {
+            r.absent[r.n_absent] = k[0];
+        };
+        r.n_absent += 1;
+    };
+    const use = try stamp.used(gpa, m, set);
+    defer gpa.free(use);
+    var n: usize = 0;
+    for (use) |u| n += @intFromBool(u);
     const buf = try gpa.alloc(u8, 4 << 20);
     defer gpa.free(buf);
-    for (m.shards, 0..) |s, i| {
+    for (m.shards, use) |s, u| {
+        if (!u) continue;
         try checkShard(io, dir, s, buf);
         r.shards += 1;
         r.bytes += s.bytes;
         if (log) |w| {
-            try w.print("\r  {d}/{d} shards ok", .{ i + 1, m.shards.len });
+            try w.print("\r  {d}/{d} shards ok", .{ r.shards, n });
             try w.flush();
         }
     }
     if (log) |w| try w.writeByte('\n');
     if (mf.component(m, "experts")) |c| for (c.entries) |*e| if (e.kind == .q4zb) try checkExperts(io, dir, m, e);
-    try stamp.write(io, gpa, dir, pkg.raw, m); // loading checks this instead of the hashes
+    try stamp.write(io, gpa, dir, pkg.raw, m, set); // loading checks this instead of the hashes
     return r;
 }
 
