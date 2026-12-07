@@ -1451,6 +1451,108 @@ extern "C" __global__ void __launch_bounds__(256) mm_q8q8(const unsigned char *w
         }
 }
 
+// mm_q8q8 on the tensor cores (int8 mma m8n8k16, sm_75+): a block takes 64 rows x 64
+// tokens, 4 warps of 32 x 32. Per 64-column group the tiles go to shared memory (the next
+// group's are loaded into registers meanwhile), ldmatrix hands each warp its fragments and
+// the int32 sums take the scales as mm_q8q8 does (same products, same order: same floats).
+// Not in the sm_61 build (matvec_sm61.ptx).
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+__device__ __forceinline__ void ldsm4(unsigned &a, unsigned &b, unsigned &c, unsigned &d, const void *p) {
+    unsigned s = (unsigned)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "r"(s));
+}
+
+__device__ __forceinline__ void mma8816(int *d, unsigned a, unsigned b) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(d[0]), "+r"(d[1]) : "r"(a), "r"(b));
+}
+
+extern "C" __global__ void __launch_bounds__(128) mm_q8q8_tc(const unsigned char *w, const signed char *xq, const float *xs, float *y,
+                                                             unsigned rows, unsigned cols, unsigned n) {
+    __shared__ __align__(16) signed char sW[2][64 * MM_S];
+    __shared__ __align__(16) signed char sX[2][64 * MM_S];
+    __shared__ float sws[2][64], sxs[2][64];
+    unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    unsigned r0 = blockIdx.x * 64, t0 = blockIdx.y * 64;
+    unsigned wr = (wp & 1) * 32, wt = (wp >> 1) * 32; // this warp's rows and tokens in the tile
+    size_t rb = q8RowBytes(cols);
+    unsigned ng = cols / 64;
+    // loads: rows/tokens tid/4 and 32 + tid/4, 16 bytes at (tid & 3) * 16; scale tid & 63
+    unsigned lr = tid >> 2, lc = (tid & 3) * 16;
+    int4 vw[2], vx[2];
+    float vs;
+    auto fetch = [&](unsigned g) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            unsigned r = r0 + lr + 32 * i, t = t0 + lr + 32 * i;
+            vw[i] = r < rows ? *(const int4 *)(w + (size_t)r * rb + g * 64 + lc) : make_int4(0, 0, 0, 0);
+            vx[i] = t < n ? *(const int4 *)(xq + (size_t)t * cols + g * 64 + lc) : make_int4(0, 0, 0, 0);
+        }
+        unsigned k = tid & 63;
+        if (tid < 64) vs = r0 + k < rows ? __half2float(((const __half *)(w + (size_t)(r0 + k) * rb + cols))[g]) : 0.f;
+        else vs = t0 + k < n ? xs[(size_t)(t0 + k) * ng + g] : 0.f;
+    };
+    auto stash = [&](int b) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            *(int4 *)(sW[b] + (lr + 32 * i) * MM_S + lc) = vw[i];
+            *(int4 *)(sX[b] + (lr + 32 * i) * MM_S + lc) = vx[i];
+        }
+        if (tid < 64) sws[b][tid] = vs;
+        else sxs[b][tid - 64] = vs;
+    };
+    float acc[4][4][2];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) acc[i][j][0] = acc[i][j][1] = 0.f;
+    fetch(0);
+    stash(0);
+    __syncthreads();
+    // ldmatrix: lane l gives row l % 8 of matrix l / 8 (16 bytes at k = 16 * (l / 8))
+    unsigned lo = (lane & 7) * MM_S + (lane >> 3) * 16;
+    for (unsigned g = 0; g < ng; g++) {
+        int b = g & 1;
+        if (g + 1 < ng) fetch(g + 1);
+        unsigned fa[4][4], fb[4][4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            ldsm4(fa[i][0], fa[i][1], fa[i][2], fa[i][3], sW[b] + (wr + 8 * i) * MM_S + lo);
+            ldsm4(fb[i][0], fb[i][1], fb[i][2], fb[i][3], sX[b] + (wt + 8 * i) * MM_S + lo);
+        }
+        int ci[4][4][2];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                ci[i][j][0] = ci[i][j][1] = 0;
+#pragma unroll
+                for (int k = 0; k < 4; k++) mma8816(ci[i][j], fa[i][k], fb[j][k]);
+            }
+        // C fragment: row lane / 4, tokens 2 (lane % 4) and +1
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float s = sws[b][wr + 8 * i + (lane >> 2)];
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+#pragma unroll
+                for (int e = 0; e < 2; e++) acc[i][j][e] += (float)ci[i][j][e] * s * sxs[b][wt + 8 * j + 2 * (lane & 3) + e];
+        }
+        if (g + 1 < ng) stash(b ^ 1);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+#pragma unroll
+            for (int e = 0; e < 2; e++) {
+                unsigned row = r0 + wr + 8 * i + (lane >> 2), t = t0 + wt + 8 * j + 2 * (lane & 3) + e;
+                if (row < rows && t < n) y[(size_t)t * rows + row] = acc[i][j][e];
+            }
+}
+
+#endif
+
 // End of a decode MoE block in one launch (k_add_scaled_sig then k_inject_raw):
 // streams[s][j] += 2 sigmoid(raw[s] / hc) * (y[j] + sigmoid(scale) * shy[j])
 extern "C" __global__ void k_moe_out(float *streams, const float *y, const float *shy, const float *scale, const float *raw, unsigned H, unsigned hc) {

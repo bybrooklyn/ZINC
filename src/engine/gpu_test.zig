@@ -3,6 +3,7 @@ const testing = std.testing;
 const mat = @import("mat.zig");
 const Mat = mat.Mat;
 const Gpu = @import("gpu.zig").Gpu;
+const gpu_zig = @import("gpu.zig");
 const hal = @import("../gpu/hal.zig");
 const offload = @import("offload.zig");
 const xcache = @import("xcache.zig");
@@ -746,6 +747,44 @@ test "the int8 prefill GEMM matches the CPU per token, ragged rows and token cou
                 try gpu.get(got, dy);
                 for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 0.03 * norm);
             }
+        }
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "the tensor-core GEMM gives mm_q8q8's floats, ragged rows and token counts" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    defer gpu_zig.tc_off = false;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x7c1);
+    const rnd = prng.random();
+    for ([_][2]usize{ .{ 256, 64 }, .{ 1030, 512 }, .{ 300, 2048 } }) |rc| {
+        const rows = rc[0];
+        const cols = rc[1];
+        const raw = try a.alloc(u16, rows * cols);
+        for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+        const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+        try gpu.uploadQ8(m);
+        for ([_]usize{ 64, 100, 513 }) |n| {
+            const x = try a.alloc(f32, n * cols);
+            for (x) |*v| v.* = rnd.floatNorm(f32);
+            const dx = try gpu.allocF32(n * cols);
+            defer gpu.freeDev(dx);
+            const dy = try gpu.allocF32(n * rows);
+            defer gpu.freeDev(dy);
+            try gpu.put(dx, x);
+            var got: [2][]f32 = undefined;
+            for (&got, [_]bool{ true, false }) |*g, off| {
+                gpu_zig.tc_off = off;
+                try gpu.mmDev(m, n, dx, dy);
+                g.* = try a.alloc(f32, n * rows);
+                try gpu.get(g.*, dy);
+            }
+            for (got[0], got[1]) |w, g| try testing.expectApproxEqAbs(w, g, 1e-5 * (1 + @abs(w)));
         }
     }
     try testing.expect(!gpu.failed);

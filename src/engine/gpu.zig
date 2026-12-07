@@ -15,6 +15,8 @@ const warp_rows_min = 1024;
 var group_off = false;
 /// ZINC_NO_GEMM=1: the old batched int8 kernel (float activations) for prefill (A/B).
 var gemm_off = false;
+/// ZINC_NO_TC=1: prefill GEMMs of 64+ tokens on dp4a (mm_q8q8), not the tensor cores.
+pub var tc_off = false;
 
 /// Weights copied to VRAM, and one-token matvecs over them.
 const prof = @import("gpu_prof.zig");
@@ -93,6 +95,7 @@ pub const Gpu = struct {
     replays: u64 = 0,
     rerecords: u64 = 0,
     k_gemm: ?hal.Func = null, // mm_q8q8
+    k_gemm_tc: ?hal.Func = null, // mm_q8q8_tc
     bq: hal.DevPtr = 0, // int8 copy of a token chunk for mm_q8q8, and its scales
     bs: hal.DevPtr = 0,
     bcap: usize = 0, // segments whose launches changed (run directly, recorded again)
@@ -127,6 +130,7 @@ pub const Gpu = struct {
             diag.set("the Metal backend is experimental: ZINC_METAL=1 turns it on (docs/32)", .{});
             return error.NoGpu;
         }
+        tc_off = std.c.getenv("ZINC_NO_TC") != null;
         if (!B.init(ordinal)) {
             diag.set("no CUDA device {d} (no NVIDIA driver, or no such GPU)", .{ordinal});
             return error.NoGpu;
@@ -724,8 +728,12 @@ pub const Gpu = struct {
             var flat: u32 = @intCast(need);
             var pqx = [_]?*anyopaque{ &px, &pq, &ps, &flat };
             try self.launch((try self.act8Funcs())[0], .{ @intCast((need / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &pqx);
-            if (self.k_gemm == null) self.k_gemm = try self.func("mm_q8q8");
             var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
+            if (n >= 64 and !tc_off and self.hasMma()) {
+                if (self.k_gemm_tc == null) self.k_gemm_tc = try self.func("mm_q8q8_tc");
+                return self.launch(self.k_gemm_tc.?, .{ (rows + 63) / 64, (nn + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, &pg);
+            }
+            if (self.k_gemm == null) self.k_gemm = try self.func("mm_q8q8");
             return self.launch(self.k_gemm.?, .{ (rows + 63) / 64, (nn + 31) / 32, 1 }, .{ 256, 1, 1 }, 0, &pg);
         }
         const np: usize = if (w.q8 and w.gl != 6) 7 else 6;
