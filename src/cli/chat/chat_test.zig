@@ -229,6 +229,15 @@ test "zn chat saves to the conversation store; /history and resume continue one"
     try std.testing.expectEqual(@as(usize, 2), (try store.list(arena, "")).len);
     try std.testing.expectEqualStrings("hello giraffe", (try store.list(arena, "giraffe"))[0].title);
 
+    // what the server stored on a message (tool steps, stats) survives zn chat going on
+    {
+        var c0 = try store.load(gpa, id);
+        defer c0.deinit();
+        var last = c0.msgs.items[c0.msgs.items.len - 1];
+        try last.object.put(c0.a(), "tools", try std.json.parseFromSliceLeaky(std.json.Value, c0.a(), "[{\"id\":\"t1\",\"name\":\"web_search\"}]", .{}));
+        try store.putMsg(arena, id, last);
+    }
+
     // a new session resumes it by id (as --resume ID); the conversation comes back whole
     var d = Chat.init(gpa, io, .{ .local = &eng }, &out.writer, false);
     defer d.deinit();
@@ -237,13 +246,21 @@ test "zn chat saves to the conversation store; /history and resume continue one"
     const after = try d.convo.toJson(gpa);
     defer gpa.free(after);
     try std.testing.expectEqualStrings(before, after);
+    try std.testing.expect(try d.line("one more"));
+    {
+        var c1 = try store.load(gpa, id);
+        defer c1.deinit();
+        try std.testing.expectEqual(@as(usize, 7), c1.msgs.items.len);
+        try std.testing.expect(c1.msgs.items[4].object.get("tools") != null);
+    }
     try std.testing.expect(try d.line("/history"));
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "1. another topic") != null);
-    try std.testing.expect(try d.line("/history 1")); // the latest
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "2. another topic") != null);
+    try std.testing.expect(try d.line("/history 2"));
     try std.testing.expectEqualStrings("another topic", d.convo.msgs.items[0].content);
     try std.testing.expect(try d.line("and more"));
+    try std.testing.expect(try d.line("/undo"));
     var e = try store.load(gpa, d.conv_id.?);
     defer e.deinit();
-    try std.testing.expectEqual(@as(usize, 5), e.msgs.items.len); // the system prompt too
+    try std.testing.expectEqual(@as(usize, 3), e.msgs.items.len); // the system prompt too
     try std.testing.expectEqual(@as(usize, 2), (try store.list(arena, "")).len);
 }

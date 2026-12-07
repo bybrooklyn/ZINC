@@ -6,22 +6,47 @@ const convo_zig = @import("convo.zig");
 const Chat = @import("repl.zig").Chat;
 const Value = std.json.Value;
 
-/// Write the conversation (a new one gets an id and a title from its first words).
+/// A stored message: its id and a hash of what it says.
+pub const Saved = struct { id: []u8, hash: u64 };
+
+fn hashOf(role: []const u8, content: []const u8, reasoning: []const u8) u64 {
+    var h = std.hash.Wyhash.init(0);
+    for ([_][]const u8{ role, content, reasoning }) |p| {
+        h.update(p);
+        h.update("\x00");
+    }
+    return h.final();
+}
+
+/// Bring the store up to the conversation by appending: new messages, changed ones (a
+/// retry) under their ids, dropped ones (/undo). What else the server stored on a message
+/// (tools, stats, attachments) stays.
 pub fn persist(c: *Chat) !void {
     const store = c.store orelse return;
     if (c.convo.msgs.items.len == 0) return;
-    var conv: cs.Conv = .{ .arena = .init(c.gpa), .id = undefined };
-    defer conv.deinit();
-    const a = conv.a();
-    if (c.conv_id == null) {
-        c.conv_id = try cs.newId(c.gpa, c.io, 'c');
-        c.conv_created = cs.nowMs();
+    var arena = std.heap.ArenaAllocator.init(c.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (c.conv_id == null) c.conv_id = try store.create(c.gpa, firstWords(c.convo));
+    const id = c.conv_id.?;
+    if (c.convo.system.len > 0 or c.saved_system != null) {
+        const h = hashOf("system", c.convo.system, "");
+        if (c.saved_system == null or c.saved_system.?.hash != h) {
+            const sid = if (c.saved_system) |x| x.id else try cs.newId(c.gpa, c.io, 'm');
+            try store.putMsg(a, id, try cs.message(a, sid, "system", c.convo.system));
+            c.saved_system = .{ .id = sid, .hash = h };
+        }
     }
-    conv.id = c.conv_id.?;
-    conv.created = c.conv_created;
-    if (c.convo.system.len > 0) try conv.msgs.append(a, try cs.message(a, "m0", "system", c.convo.system));
-    for (c.convo.msgs.items, 1..) |m, i| {
-        var v = try cs.message(a, try std.fmt.allocPrint(a, "m{d}", .{i}), @tagName(m.role), m.content);
+    while (c.saved.items.len > c.convo.msgs.items.len) {
+        const x = c.saved.pop().?;
+        defer c.gpa.free(x.id);
+        try store.dropMsg(a, id, x.id);
+    }
+    for (c.convo.msgs.items, 0..) |m, i| {
+        const h = hashOf(@tagName(m.role), m.content, m.reasoning);
+        if (i < c.saved.items.len and c.saved.items[i].hash == h) continue;
+        const mid = if (i < c.saved.items.len) c.saved.items[i].id else try cs.newId(c.gpa, c.io, 'm');
+        var v = try cs.message(a, mid, @tagName(m.role), m.content);
         if (m.reasoning.len > 0) try v.object.put(a, "reasoning", .{ .string = m.reasoning });
         if (m.role == .user) { // the effort, as the server's turns record it
             var st: std.json.ObjectMap = .empty;
@@ -37,10 +62,9 @@ pub fn persist(c: *Chat) !void {
             try list.append(.{ .object = att });
             try v.object.put(a, "attachments", .{ .array = list });
         }
-        try conv.msgs.append(a, v);
+        try store.putMsg(a, id, v);
+        if (i < c.saved.items.len) c.saved.items[i].hash = h else try c.saved.append(c.gpa, .{ .id = mid, .hash = h });
     }
-    conv.title = if (c.conv_title.len > 0) c.conv_title else firstWords(c.convo);
-    try store.rewrite(&conv);
 }
 
 fn firstWords(cv: convo_zig.Convo) []const u8 {
@@ -71,12 +95,16 @@ pub fn resumeFrom(c: *Chat, id: []const u8) !void {
     defer conv.deinit();
     try c.convo.clear();
     try c.convo.setSystem("");
+    c.newConversation();
     for (conv.msgs.items) |m| {
         const o = m.object;
         const role = cs.str(o, "role") orelse continue;
         const content = cs.str(o, "content") orelse "";
+        const mid = cs.str(o, "id") orelse "";
         if (std.mem.eql(u8, role, "system")) {
             try c.convo.setSystem(content);
+            if (c.saved_system) |x| c.gpa.free(x.id);
+            c.saved_system = .{ .id = try c.gpa.dupe(u8, mid), .hash = hashOf("system", content, "") };
             continue;
         }
         if (o.get("settings")) |st| if (st == .object) if (cs.str(st.object, "thinking")) |t| {
@@ -90,11 +118,10 @@ pub fn resumeFrom(c: *Chat, id: []const u8) !void {
             }
         };
         try c.convo.add(msg);
+        try c.saved.append(c.gpa, .{ .id = try c.gpa.dupe(u8, mid), .hash = hashOf(role, msg.content, msg.reasoning) });
     }
-    c.newConversation();
     c.conv_id = try c.gpa.dupe(u8, conv.id);
     c.conv_title = try c.gpa.dupe(u8, conv.title);
-    c.conv_created = conv.created;
     try c.note("resumed \"{s}\": {d} messages", .{ if (conv.title.len > 0) conv.title else conv.id, c.convo.msgs.items.len });
 }
 

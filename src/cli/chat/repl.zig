@@ -76,7 +76,9 @@ pub const Chat = struct {
     store: ?*Store = null,
     conv_id: ?[]u8 = null,
     conv_title: []const u8 = "",
-    conv_created: i64 = 0,
+    /// What the store holds of convo.msgs (by position) and of the system prompt.
+    saved: std.ArrayList(saved.Saved) = .empty,
+    saved_system: ?saved.Saved = null,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, eng: Backend, out: *std.Io.Writer, color: bool) Chat {
         return .{ .gpa = gpa, .io = io, .eng = eng, .convo = .init(gpa), .disp = .{ .out = out, .io = io, .color = color }, .log = out, .log_color = color };
@@ -94,6 +96,10 @@ pub const Chat = struct {
         if (c.conv_title.len > 0) c.gpa.free(c.conv_title);
         c.conv_id = null;
         c.conv_title = "";
+        for (c.saved.items) |x| c.gpa.free(x.id);
+        c.saved.clearAndFree(c.gpa);
+        if (c.saved_system) |x| c.gpa.free(x.id);
+        c.saved_system = null;
     }
 
     fn save(c: *Chat) !void {
