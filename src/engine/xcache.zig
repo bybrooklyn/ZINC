@@ -8,9 +8,9 @@ const hal = @import("../gpu/hal.zig");
 const Gpu = @import("gpu.zig").Gpu;
 const bpx = @import("bpx.zig");
 const xrot = @import("xrot.zig");
+const xpack = @import("xpack.zig");
 
 const Ptr = hal.DevPtr;
-const G = 128;
 pub const max_hits = 8;
 /// A fill converts and uploads 1.6 MB on the main thread mid-token (~0.2-1 ms): at most this
 /// many a token, so admission cannot churn on the critical path.
@@ -41,7 +41,6 @@ pub const XCache = struct {
     yk: Ptr, // [max_hits][H] f32
     yg: Ptr, // [H] f32
     rowbuf: []u8,
-    codes: []u8,
     k: [5]hal.Func,
     hits: u64 = 0,
     lookups: u64 = 0,
@@ -55,10 +54,7 @@ pub const XCache = struct {
     rot: ?*xrot.XRot = null,
     rot_seed: u32 = 0,
 
-    /// Codes, then the f16 scales, padded to 8 bytes (the kernel reads codes as uint2).
-    fn rowBytes(cols: usize) usize {
-        return std.mem.alignForward(usize, cols / 2 + cols / G * 2, 8);
-    }
+    const rowBytes = xpack.rowBytes;
 
     /// VRAM bytes of one cached expert.
     pub fn slotBytes(hidden: usize, inter: usize) usize {
@@ -76,7 +72,7 @@ pub const XCache = struct {
         const x = try gpa.create(XCache);
         const n = quota * layers;
         // empty first, so deinit can unwind a partial init (it also destroys x)
-        x.* = .{ .gpa = gpa, .gpu = gpu, .layers = layers, .experts = experts, .hidden = hidden, .inter = inter, .quota = quota, .slot_bytes = slot_bytes, .pool = 0, .slot_of = &.{}, .owner = &.{}, .used = &.{}, .misses = &.{}, .table = 0, .wts = 0, .gu = 0, .aq = 0, .as = 0, .yk = 0, .yg = 0, .rowbuf = &.{}, .codes = &.{}, .k = undefined };
+        x.* = .{ .gpa = gpa, .gpu = gpu, .layers = layers, .experts = experts, .hidden = hidden, .inter = inter, .quota = quota, .slot_bytes = slot_bytes, .pool = 0, .slot_of = &.{}, .owner = &.{}, .used = &.{}, .misses = &.{}, .table = 0, .wts = 0, .gu = 0, .aq = 0, .as = 0, .yk = 0, .yg = 0, .rowbuf = &.{}, .k = undefined };
         errdefer x.deinit();
         if (n > 0) x.pool = try hal.Backend.alloc(n * slot_bytes);
         x.slot_of = try gpa.alloc(i32, layers * experts);
@@ -91,7 +87,6 @@ pub const XCache = struct {
         x.yk = try gpu.allocF32(max_hits * hidden);
         x.yg = try gpu.allocF32(hidden);
         x.rowbuf = try gpa.alloc(u8, slot_bytes);
-        x.codes = try gpa.alloc(u8, @max(hidden, inter));
         x.k = .{ try gpu.func("k_xc_mv"), try gpu.func("k_xc_act"), try gpu.func("k_xc_sum"), try gpu.func("k_add"), try gpu.func("k_route") };
         @memset(x.slot_of, -1);
         @memset(x.owner, -1);
@@ -111,7 +106,6 @@ pub const XCache = struct {
         x.gpa.free(x.used);
         x.gpa.free(x.misses);
         x.gpa.free(x.rowbuf);
-        x.gpa.free(x.codes);
         x.gpa.destroy(x);
     }
 
@@ -187,27 +181,10 @@ pub const XCache = struct {
     /// Convert one expert to 4-bit rows and upload it to dst.
     fn fillAt(x: *XCache, dst: Ptr, gu: anytype, dn: anytype) !void {
         var at: usize = 0;
-        at += x.rows(gu, 2 * x.inter, x.hidden, true, x.rowbuf[at..]);
-        at += x.rows(dn, x.hidden, x.inter, false, x.rowbuf[at..]);
+        at += xpack.rows(gu, 2 * x.inter, x.hidden, x.rowbuf[at..]);
+        at += xpack.rows(dn, x.hidden, x.inter, x.rowbuf[at..]);
         std.debug.assert(at == x.slot_bytes);
         try hal.Backend.upload(dst, x.rowbuf, x.gpu.stream);
-    }
-
-    fn rows(x: *XCache, m: anytype, nrows: usize, cols: usize, comptime is_bp3: bool, out: []u8) usize {
-        const rb = rowBytes(cols);
-        const ng = cols / G;
-        for (0..nrows) |r| {
-            const codes = x.codes[0..cols];
-            if (is_bp3) bpx.bp3Row(m, r, codes) else bpx.q4Row(m, r, codes);
-            const row = out[r * rb ..][0..rb];
-            @memset(row, 0); // the pad bytes too
-            // byte b of 16-weight chunk j: weight 16j+b low, 16j+8+b high
-            for (0..cols / 16) |j| {
-                for (0..8) |b| row[j * 8 + b] = codes[16 * j + b] | (codes[16 * j + 8 + b] << 4);
-            }
-            for (0..ng) |g| std.mem.writeInt(u16, row[cols / 2 + 2 * g ..][0..2], bpx.scaleAt(m.scales_f16, r, g, ng), .little);
-        }
-        return nrows * rb;
     }
 
     /// Run the hits (slots and weights, at most max_hits) on x, whose int8 copy is xq/xs;
