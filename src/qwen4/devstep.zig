@@ -18,6 +18,8 @@ const xcache = @import("xcache.zig");
 var old_head = false;
 /// Q4Z_SERIAL_SHARED=1: the shared expert after the routed ones instead of beside them (A/B).
 var serial_shared = false;
+/// Q4Z_GDN_SEQ=1: prefill GDN token by token (k_gdn_head_n128), not chunkwise (A/B).
+var gdn_seq = false;
 const attn = @import("attn.zig");
 const ple = @import("ple.zig");
 
@@ -64,6 +66,9 @@ pub const Dev = struct {
     gdn_on_dev: bool = false, // GDN state lives in VRAM for a whole prefill (gdnRun skips copies)
     kn: ?[3]hal.Func = null, // chunk GDN kernels, looked up once
     k128: ?hal.Func = null,
+    kc: ?[3]hal.Func = null, // chunkwise GDN: prep, state, out
+    scr: Ptr = 0, // its scratch (W, U, L), grown on demand
+    scr_cap: usize = 0,
     // prefill chunk buffers (grown on demand): projections in, head outputs out
     cap: usize = 0,
     c_raw: Ptr = 0,
@@ -93,6 +98,9 @@ pub const Dev = struct {
         d.gdn_on_dev = false;
         d.kn = null;
         d.k128 = null;
+        d.kc = null;
+        d.scr = 0;
+        d.scr_cap = 0;
         // everything deinit reads, empty until made (deinit also destroys d)
         d.attn_norm = &.{};
         d.mlp_norm = &.{};
@@ -162,6 +170,7 @@ pub const Dev = struct {
         // one graph per run of launches between copies (Q4Z_NO_GRAPHS=1: plain launches)
         old_head = std.c.getenv("Q4Z_OLD_GDN_HEAD") != null;
         serial_shared = std.c.getenv("Q4Z_SERIAL_SHARED") != null;
+        gdn_seq = std.c.getenv("Q4Z_GDN_SEQ") != null;
         gpu.graphs_on = hal.Backend.graphsAvailable() and std.c.getenv("Q4Z_NO_GRAPHS") == null;
         // int8 activations into the int8 matvecs (Q4Z_GPU_ACT8=0: float activations)
         gpu.act8 = if (std.c.getenv("Q4Z_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
@@ -196,6 +205,7 @@ pub const Dev = struct {
         }
         d.pf.free(d);
         d.freeChunk();
+        if (d.scr != 0) d.gpu.freeDev(d.scr);
         for (d.owned.items) |p| d.gpu.freeDev(p);
         d.owned.deinit(d.gpa);
         d.gpa.free(d.attn_norm);
@@ -323,7 +333,27 @@ pub const Dev = struct {
         var nvu: u32 = @intCast(nv);
         var ph = [_]?*anyopaque{ &s, &qkvp, &cdu, &kd, &zz, &aa, &bb, &aexp, &dtb, &nw, &oo, &dku, &dvu, &rep, &eps, &gsl, &nvu, &nn };
         const hb: u32 = @intCast(std.mem.alignForward(usize, dv, 32));
-        if (dk == 128 and dv <= 128) { // the state in registers (the real model's shape)
+        if (dk == 128 and dv == 128 and n > 0 and !gdn_seq) { // chunkwise: prep, state, out
+            const nch: u32 = @intCast((n + 63) / 64);
+            const need = nv * nch * 64 * (2 * 128 + 1);
+            if (need > d.scr_cap) {
+                try d.gpu.segEnd(); // allocF32 syncs the stream: not inside a graph capture
+                if (d.scr != 0) d.gpu.freeDev(d.scr);
+                d.scr = 0;
+                d.scr_cap = 0;
+                d.scr = try d.gpu.allocF32(need);
+                d.scr_cap = need;
+            }
+            if (d.kc == null) d.kc = .{ try d.gpu.func("k_gdn_prep"), try d.gpu.func("k_gdn_state"), try d.gpu.func("k_gdn_out") };
+            const kc = d.kc.?;
+            var scr = d.scr;
+            var pp = [_]?*anyopaque{ &qkvp, &cdu, &kd, &aa, &bb, &aexp, &dtb, &scr, &rep, &nvu, &nn };
+            try d.gpu.launch(kc[0], .{ @intCast(nv), nch, 1 }, .{ 256, 1, 1 }, 0, &pp);
+            var ps = [_]?*anyopaque{ &s, &qkvp, &cdu, &kd, &scr, &oo, &rep, &nvu, &nn };
+            try d.gpu.launch(kc[1], .{ @intCast(nv), 4, 1 }, .{ 256, 1, 1 }, 0, &ps);
+            var po = [_]?*anyopaque{ &qkvp, &cdu, &kd, &zz, &nw, &scr, &oo, &rep, &nvu, &eps, &gsl, &nn };
+            try d.gpu.launch(kc[2], .{ @intCast(nv), nch, 1 }, .{ 256, 1, 1 }, 0, &po);
+        } else if (dk == 128 and dv <= 128) { // the state in registers (the real model's shape)
             if (d.k128 == null) d.k128 = try d.gpu.func("k_gdn_head_n128");
             try d.gpu.launch(d.k128.?, .{ @intCast(nv), 1, 1 }, .{ 128, 1, 1 }, 0, &ph);
         } else try d.gpu.launch(kn[2], .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
