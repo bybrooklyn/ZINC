@@ -2,6 +2,15 @@
 // Rebuild matvec.ptx with `zig build ptx`.
 #include <cuda_fp16.h>
 
+#ifdef __clang__ // the sm_61 build: clang's libdevice lacks __dp4a's body (all uses are signed)
+__device__ __forceinline__ int zdp4a(int a, int b, int c) {
+    int d;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+#define __dp4a zdp4a
+#endif
+
 enum { BF16, F16, F32 };
 
 template <int E> __device__ __forceinline__ float elem(const void *w, size_t i) {

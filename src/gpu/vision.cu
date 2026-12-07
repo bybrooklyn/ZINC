@@ -1,6 +1,13 @@
 // The vision tower (vision_gpu.zig): f32 residual, f16 activations; weights bf16, f16 or f32
 // turned f16 as they load. Tensor-core GEMM and flash attention (mma m16n8k8, sm_75+), and
-// scalar f32-math kernels (vg_ref_*, vg_attn_ref) for checks and odd shapes. In matvec.cu.
+// scalar f32-math kernels (vg_ref_*, vg_attn_ref) for checks, odd shapes and Pascal. In matvec.cu.
+
+// The tensor-core kernels need sm_75; the sm_61 build (matvec_sm61.ptx) leaves them out.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+#define VG_MMA 1
+#else
+#define VG_MMA 0
+#endif
 
 __device__ __forceinline__ unsigned packH2(float a, float b) {
     __half2 h = __floats2half2_rn(fminf(fmaxf(a, -65504.f), 65504.f), fminf(fmaxf(b, -65504.f), 65504.f));
@@ -23,6 +30,7 @@ template <int E> __device__ __forceinline__ uint4 load8h(const void *w, size_t i
     return v;
 }
 
+#if VG_MMA
 __device__ __forceinline__ void mma8(float *c, unsigned a0, unsigned a1, unsigned b0) {
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -49,6 +57,7 @@ __device__ __forceinline__ void ldm2t(unsigned *r, const void *p) {
 __device__ __forceinline__ void ldm1t(unsigned *r, const void *p) {
     LDM(1, ".trans", "{%0}", "=r"(r[0]) : "r"((unsigned)__cvta_generic_to_shared(p)));
 }
+#endif
 
 __device__ __forceinline__ float fexp2(float x) {
     float y;
@@ -80,6 +89,7 @@ __device__ __forceinline__ void vgPut(void *y, const float *b, size_t o, unsigne
 
 // Y[t][r] = act(sum_k X[t][k] W[r][k] + b[r]): X f16 [n][K], W [rows][K]; K % 8 == 0, rows even.
 // 128 tokens x 128 rows a block, 8 warps of 64 x 32, k 32 a step, double-buffered.
+#if VG_MMA
 #define GS 40 // shared row stride in halves: ldmatrix rows land on distinct banks
 template <int E> __device__ void vgMma(const void *w, const __half *x, void *y, const float *b, unsigned rows, unsigned K, unsigned n, unsigned mode) {
     __shared__ __align__(16) unsigned short as[2][128 * GS], bs[2][128 * GS];
@@ -141,6 +151,7 @@ template <int E> __device__ void vgMma(const void *w, const __half *x, void *y, 
                 if (t < n && r < rows) vgPut(y, b, (size_t)t * rows + r, r, acc[i][j][2 * h], acc[i][j][2 * h + 1], mode);
             }
 }
+#endif
 
 // The same product with f32 FMAs: 64 tokens x 64 rows a block, 256 threads of 4x4.
 template <int E> __device__ void vgRef(const void *w, const __half *x, void *y, const float *b, unsigned rows, unsigned K, unsigned n, unsigned mode) {
@@ -179,11 +190,17 @@ template <int E> __device__ void vgRef(const void *w, const __half *x, void *y, 
     }
 }
 
-#define VG(E, name)                                                                                              \
+#if VG_MMA
+#define VG_MMA_K(E, name)                                                                                        \
     extern "C" __global__ void __launch_bounds__(256, 2) vg_mma_##name(const void *w, const __half *x, void *y,       \
         const float *b, unsigned rows, unsigned K, unsigned n, unsigned mode) {                                  \
         vgMma<E>(w, x, y, b, rows, K, n, mode);                                                                  \
-    }                                                                                                            \
+    }
+#else
+#define VG_MMA_K(E, name)
+#endif
+#define VG(E, name)                                                                                              \
+    VG_MMA_K(E, name)                                                                                            \
     extern "C" __global__ void __launch_bounds__(256) vg_ref_##name(const void *w, const __half *x, void *y,       \
         const float *b, unsigned rows, unsigned K, unsigned n, unsigned mode) {                                  \
         vgRef<E>(w, x, y, b, rows, K, n, mode);                                                                  \
@@ -246,6 +263,7 @@ extern "C" __global__ void vg_rope(const float *qkv, __half *out, const ushort4 
     o[half + k] = __float2half_rn(bb);
 }
 
+#if VG_MMA
 // Flash attention over one image's tokens off..off+n: q, k, v f16 planes [heads][ld][D] at
 // `plane` apart, q pre-scaled by log2(e)/sqrt(D); out f16 [token][H]. 8 warps of 16 queries
 // a block, KT keys a tile through shared memory, double-buffered; nothing N x N is stored.
@@ -388,6 +406,7 @@ template <int D8> __device__ void vgFlash(const __half *qkv, size_t plane, unsig
 VF(8)
 VF(9)
 VF(16)
+#endif
 
 // The same attention with f32 math, one query a thread, 64 queries a block; D <= VA_D, D % 4 == 0.
 #define VA_D 72

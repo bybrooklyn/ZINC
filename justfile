@@ -17,13 +17,14 @@ bin := "./zig-out/bin/zn"
 default:
     @just --list
 
-# check the tools: zig (needed), nvcc (only for `just ptx`), bun (for the chat UI)
+# check the tools: zig (needed), nvcc and clang++ (only for `just ptx`), bun (for the chat UI)
 setup:
     #!/usr/bin/env bash
     have() { command -v "$1" >/dev/null; }
     if have zig; then echo "zig   $(zig version)"; else echo "zig   MISSING: install Zig 0.17 (or run ./install.sh)"; exit 1; fi
     nvcc=${NVCC:-/opt/cuda/bin/nvcc}
     if have "$nvcc" || have nvcc; then echo "nvcc  found (just ptx)"; else echo "nvcc  none (optional: the PTX is committed)"; fi
+    if have "${CLANG:-clang++}"; then echo "clang found (just ptx: the sm_61 PTX)"; else echo "clang none (optional: the PTX is committed)"; fi
     bun=$(command -v bun || echo "$HOME/.bun/bin/bun")
     if [[ -x "$bun" ]]; then echo "bun   $("$bun" --version) (the chat UI)"; else echo "bun   none (optional: zn serves its built-in page; https://bun.sh)"; fi
 
@@ -58,7 +59,7 @@ fmt:
 fmt-check:
     zig fmt --check src build.zig tools/uipack.zig
 
-# rebuild src/gpu/matvec.ptx from matvec.cu
+# rebuild src/gpu/matvec.ptx (nvcc, sm_75) and matvec_sm61.ptx (clang++, Pascal) from matvec.cu
 ptx:
     NVCC="${NVCC:-/opt/cuda/bin/nvcc}" zig build ptx
 
