@@ -37,6 +37,14 @@ Checked means there is a test or a measurement behind it.
 
 The command is `zn` (it was `zinc`). For one release `install.sh` leaves a link `zinc -> zn` where an old `zinc` was installed, so scripts keep working; it removes an old `q4z` binary. ZInC uses an existing `~/.q4z` data directory when `~/.zinc` is absent.
 
+## Quick start
+
+```sh
+just build && just serve      # then open http://127.0.0.1:8080
+```
+
+`just build` builds the chat UI first when Node.js 24 and npm are present and compiles it into `zn`; without them `zn` serves a small built-in page. `just serve` serves the checkpoint in `~/.zinc/models/raw` (`ZINC_MODEL`, `ZINC_PORT`; extra flags pass through). `just setup` checks the tools; `just` lists every task.
+
 ## Try it
 
 ```sh
@@ -62,11 +70,11 @@ Quantized experts (one-time conversion, then load the file each run):
 
 ## llama.cpp chat UI
 
-Run `./scripts/get-ui.sh` with Node.js 24 and npm to build and install the chat UI in `~/.zinc/ui`. Restart `zn serve` and open `http://127.0.0.1:8080`. Use `zn serve --ui DIR` to serve another build. If the default directory is absent, ZInC serves its built-in page.
+`zn` carries llama.cpp's chat UI inside the binary (gzipped, about 2.8 MB) and serves it at `/`. `just ui` (or `scripts/get-ui.sh build/ui`) builds it with Node.js 24 and npm at a pinned llama.cpp commit; `zig build` embeds `build/ui` when it exists. `-Dui=auto` (default) embeds it if built, `-Dui=on` builds it first and fails without Node, `-Dui=off` leaves only the built-in page. `zn serve --ui DIR` serves another build from disk instead; a binary without the UI still serves `~/.zinc/ui` if present (`scripts/get-ui.sh` with no argument installs there).
 
 The chat UI supports streaming, the thinking toggle, and measured token throughput. Image attachments require a loaded vision encoder. The chat-only build disables agent mode, tool execution, and MCP. ZInC does not provide audio or video input, model downloads or switching, stream replay, or live reasoning controls. Some llama.cpp sampling settings and assistant-message continuation are unavailable.
 
-The llama.cpp chat UI is copyright © 2023–2026 The ggml authors and licensed under MIT. The installer includes the upstream license. [Pinned llama.cpp source](https://github.com/ggml-org/llama.cpp/tree/9b2d8001a3c9a1451e5de7cc480833801b8f4b82/ui/apps/chat)
+The llama.cpp chat UI is copyright © 2023–2026 The ggml authors and licensed under MIT. Its license ships in the binary and is served at `/licenses/llama-ui.txt`. [Pinned llama.cpp source](https://github.com/ggml-org/llama.cpp/tree/9b2d8001a3c9a1451e5de7cc480833801b8f4b82/ui/apps/chat)
 
 ## Tests
 

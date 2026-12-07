@@ -1,20 +1,41 @@
 # ZInC tasks. `just` lists them. Recipes marked (real model) map the 112 GB checkpoint.
+# One command to chat in the browser: `just serve`, then open http://127.0.0.1:8080.
 
 data_dir := if path_exists(home_directory() / ".zinc") == "true" { home_directory() / ".zinc" } else if path_exists(home_directory() / ".q4z") == "true" { home_directory() / ".q4z" } else { home_directory() / ".zinc" }
 
 model := env("ZINC_MODEL", data_dir / "models/raw")
 experts := env("ZINC_EXPERTS", data_dir / "models/experts.q4x")
+# GPTQ calibration text; never one of the KL or gate texts
+calib_text := env("ZINC_CALIB_TEXT", data_dir / "calib.txt")
+port := env("ZINC_PORT", "8080")
 ref := env("ZINC_REF", data_dir / "ref.logits")
 imatrix := env("ZINC_IMATRIX", data_dir / "imatrix.cal")
 gate_refs := env("ZINC_GATE_REFS", data_dir / "gate")
+bin_dir := env("ZINC_BIN_DIR", home_directory() / ".local/bin")
 bin := "./zig-out/bin/zn"
 
 default:
     @just --list
 
-# release build
+# check the tools: zig (needed), nvcc (only for `just ptx`), node 24 + npm (for the chat UI)
+setup:
+    #!/usr/bin/env bash
+    have() { command -v "$1" >/dev/null; }
+    if have zig; then echo "zig   $(zig version)"; else echo "zig   MISSING: install Zig 0.17 (or run ./install.sh)"; exit 1; fi
+    nvcc=${NVCC:-/opt/cuda/bin/nvcc}
+    if have "$nvcc" || have nvcc; then echo "nvcc  found (just ptx)"; else echo "nvcc  none (optional: the PTX is committed)"; fi
+    if have node && have npm; then echo "node  $(node --version) (needs v24+ for the chat UI)"; else echo "node  none (optional: zn serves its built-in page)"; fi
+
+# build the chat UI bundle into build/ui (pinned llama.cpp commit; needs node 24 + npm)
+ui:
+    scripts/get-ui.sh build/ui
+
+# release build, chat UI compiled in when node is here (else the built-in page)
 build:
-    zig build --release=fast
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v npm >/dev/null; then scripts/get-ui.sh build/ui || echo "just: chat UI build failed; zn gets the built-in page"; fi
+    zig build --release=fast -Dcpu=native
 
 # unit, oracle, golden and GPU tests (tiny model, ~200 MB)
 test:
@@ -44,16 +65,30 @@ ptx:
 gui:
     cd gui && zig build run
 
-# everything before a push
-ci: fmt-check check test
+# everything before a push: format, tests, release build
+ci: fmt-check test
+    zig build --release=fast
+
+# copy zn to ~/.local/bin (or ZINC_BIN_DIR)
+install: build
+    install -Dm755 {{bin}} {{bin_dir}}/zn
+    @echo "installed {{bin_dir}}/zn"
+
+# remove build outputs (keeps the chat UI bundle; `rm -rf build/ui` for that)
+clean:
+    rm -rf zig-out .zig-cache
+
+# kernel benchmarks without a model: gpu, experts or mtp
+bench which="gpu": build
+    {{bin}} bench {{which}}
 
 # (real model) one chat reply; pass extra flags after the message
 gen msg="What is 17 * 3?" *flags: build
     {{bin}} gen --model {{model}} --user "{{msg}}" {{flags}}
 
-# (real model) API server on :8080
+# (real model) chat UI and API on http://127.0.0.1:8080 (ZINC_PORT); extra flags pass through
 serve *flags: build
-    {{bin}} serve --model {{model}} {{flags}}
+    {{bin}} serve --model {{model}} --port {{port}} {{flags}}
 
 # (real model) serve with the experts file named explicitly (serve uses experts.q4x by default)
 serve-q *flags: build
@@ -72,8 +107,12 @@ measure layer="10": build
 calib +texts: build
     {{bin}} calib --model {{model}} --out {{imatrix}} {{prepend("--text ", texts)}}
 
-# (real model) write the experts file; reads 60 GiB, writes 8-16 GiB (uses the imatrix if present)
-quant gate_up="3" down="3": build
+# (real model) bitplane experts, GPTQ over calib_text, Hadamard-rotated; reads 60 GiB
+quant *flags: build
+    {{bin}} quant --gptq --bitplane --rotate --model {{model}} --out {{experts}} --text {{calib_text}} {{flags}}
+
+# (real model) imatrix experts file, no GPTQ; reads 60 GiB, writes 8-16 GiB (uses the imatrix if present)
+quant-imatrix gate_up="3" down="3": build
     {{bin}} quant --model {{model}} --out {{experts}} --gate-up {{gate_up}} --down {{down}} {{ if path_exists(imatrix) == "true" { "--imatrix " + imatrix } else { "" } }}
 
 # (real model) save the original weights' logits over a text (1 MB a token)
