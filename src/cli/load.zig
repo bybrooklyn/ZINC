@@ -4,6 +4,7 @@ const engine = @import("../engine/model.zig");
 const Format = engine.qmat.Format;
 const mount = @import("../zir/mount.zig");
 const ple = @import("../engine/ple.zig");
+const ple_file = @import("../engine/ple_file.zig");
 const rowq = @import("../quant/rowq.zig");
 
 pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []const []const u8) ?[]u8 {
@@ -55,11 +56,19 @@ pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: 
         return e;
     };
     errdefer m.deinit();
-    try pleCodecEnv(&m, out);
+    try pleSetup(io, arena, ckpt, &m, out);
     if (isPackage(ckpt)) for ([_][]const u8{ "vision", "mtp" }) |c| {
         if (!mount.present(ckpt, c)) try out.print("zn: the package has no {s} component\n", .{c});
     };
     return m;
+}
+
+/// Where the n-gram rows come from and how they are kept: an extract, ZINC_PLE_CODEC,
+/// the row cache and read-ahead threads.
+pub fn pleSetup(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, out: *std.Io.Writer) !void {
+    try pleExtract(io, arena, ckpt, m, out);
+    try pleCodecEnv(m, out);
+    try pleCache(io, m, out);
 }
 
 /// ZINC_PLE_CODEC=q8|q4 (q8g128|q4g32): BF16 PLE rows go through that row codec as read,
@@ -71,11 +80,65 @@ fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
         try out.print("zn: ZINC_PLE_CODEC={s}: use q8, q4 or bf16\n", .{v});
         return error.InvalidArgument;
     };
-    for (m.layers) |*l| if (l.ple) |*p| ple.setRecode(p, codec) catch |e| {
-        try out.print("zn: ZINC_PLE_CODEC: {s} (a package's PLE tables are used as they are)\n", .{@errorName(e)});
-        return e;
+    for (m.layers) |*l| if (l.ple) |*p| {
+        if (p.tables.len != 0 and p.tables[0].codec == codec) continue; // already (an extract)
+        ple.setRecode(p, codec) catch |e| {
+            try out.print("zn: ZINC_PLE_CODEC: {s} (a package's PLE tables are used as they are)\n", .{@errorName(e)});
+            return e;
+        };
+        try out.print("zn: PLE rows re-encoded as {s} when read (ZINC_PLE_CODEC)\n", .{@tagName(codec)});
     };
-    try out.print("zn: PLE rows re-encoded as {s} when read (ZINC_PLE_CODEC)\n", .{@tagName(codec)});
+}
+
+/// The codec ZINC_PLE_CODEC asks for (null: BF16 or unset).
+fn envCodec() ?rowq.Codec {
+    return rowq.Codec.parse(std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse return null));
+}
+
+/// Where `zn ple-extract` writes: ~/.zinc/cache/ple.
+pub fn pleDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
+    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    return std.fmt.allocPrint(a, "{s}/{s}/cache/ple", .{ home, config.dataDirName(io, home) });
+}
+
+/// Read the n-gram rows from an uncompressed extract (`zn ple-extract`) when there is one
+/// for these rows in the codec asked for.
+fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, out: *std.Io.Writer) !void {
+    const codec = envCodec();
+    const dir = pleDir(io, arena) catch return;
+    std.Io.Dir.cwd().access(io, dir, .{}) catch return; // (the fingerprint reads 16 rows)
+    for (m.layers) |*l| if (l.ple) |*p| {
+        if (p.tables.len != 0) continue;
+        const want = ple_file.header(p, codec);
+        const path = try ple_file.path(arena, dir, want.fingerprint, codec);
+        std.Io.Dir.cwd().access(io, path, .{}) catch continue;
+        const bytes = ckpt.mapFile(io, path) catch |e| {
+            try out.print("zn: cannot map PLE extract '{s}' ({s}); reading the checkpoint\n", .{ path, @errorName(e) });
+            continue;
+        };
+        ple_file.use(m.arena.allocator(), p, bytes, want) catch |e| {
+            try out.print("zn: PLE extract '{s}' does not fit ({s}); reading the checkpoint\n", .{ path, @errorName(e) });
+            continue;
+        };
+        try out.print("zn: PLE rows from {s}\n", .{path});
+    };
+}
+
+/// ZINC_PLE_CACHE_MB (default 512, at most 1/8 of available RAM; 0: off) of n-gram rows
+/// kept in RAM, and decode's read-ahead threads.
+fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
+    var mb: usize = 512;
+    if (std.c.getenv("ZINC_PLE_CACHE_MB")) |v| {
+        mb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch {
+            try out.print("zn: ZINC_PLE_CACHE_MB={s}: not a number\n", .{v});
+            return error.InvalidArgument;
+        };
+    } else {
+        const avail = availableRam(io);
+        if (avail != 0) mb = @min(mb, avail / 8 >> 20);
+    }
+    if (mb == 0) return;
+    for (m.layers) |*l| if (l.ple) |*p| try ple.attachCache(io, &m.cfg, p, mb << 20);
 }
 
 /// The experts file to use: `flag` if given ("none" means the original BF16 experts),

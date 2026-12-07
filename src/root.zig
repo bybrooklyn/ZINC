@@ -50,6 +50,7 @@ pub const sensitivity_cmd = @import("engine/sensitivity_cmd.zig");
 pub const gate_cmd = @import("cli/gate.zig");
 pub const calib_cmd = @import("cli/calib.zig");
 pub const tokenize_cmd = @import("cli/tokenize.zig");
+pub const ple_extract_cmd = @import("cli/ple_extract.zig");
 pub const mtp_accept_cmd = @import("cli/mtp_accept.zig");
 pub const gpu_bench = @import("cli/gpu_bench.zig");
 pub const expert_bench = @import("cli/expert_bench.zig");

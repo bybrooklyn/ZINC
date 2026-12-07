@@ -112,6 +112,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer model.deinit();
+    load.pleSetup(io, arena, &ckpt, &model, out) catch return @backingInt(config.ExitCode.usage);
     const xbytes = (load.useExperts(io, arena, &ckpt, &model, experts, out) catch return @backingInt(config.ExitCode.pack_invalid)) orelse &.{};
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
@@ -142,7 +143,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // long prompts' states go to ~/.zinc/cache, keyed to these weights and experts file
     var vh = std.hash.Wyhash.init(engine.xfile.fingerprint(&model));
     vh.update(xbytes[0..@min(xbytes.len, 4096)]);
-    for (model.layers) |*l| if (l.ple) |p| if (p.recode) |c| vh.update(@tagName(c)); // ZINC_PLE_CODEC
+    // ZINC_PLE_CODEC, or an extract in a codec (the same rows)
+    for (model.layers) |*l| if (l.ple) |p| {
+        const ext = if (p.tables.len != 0 and !load.isPackage(&ckpt)) p.tables[0].codec else null;
+        if (p.recode orelse ext) |c| vh.update(@tagName(c));
+    };
     settings.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/{s}/cache", .{ home, config.dataDirName(io, home) }), .variant = vh.final() };
     settings.gpu = gpu;
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
