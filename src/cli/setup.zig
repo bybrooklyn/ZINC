@@ -157,8 +157,8 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
 
     if (!have_model) {
         if (free < 125) try out.print("  {s}only {d:.0} GiB free: the checkpoint and experts need ~120 GiB{s}\n", .{ yellow, free, reset });
-        // Enter on a terminal or --yes downloads; no terminal (EOF) does not
-        if (try ask.yes(out, "Download the checkpoint now (resumable; ~104 GiB)?", ask.tty)) {
+        // only a typed yes or --yes downloads; Enter and EOF do not
+        if (try ask.yes(out, "Download the checkpoint now (resumable; ~104 GiB)?", false)) {
             if (!runSelf(io, a, &.{ "pull", "--run", "--out", p.model }, out)) try out.writeAll("zn: the download stopped; run `zn setup` again to resume\n");
         } else if (!ask.tty) try out.writeAll("  no terminal to ask on: `zn setup --yes` downloads without asking\n");
     }
