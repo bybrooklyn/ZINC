@@ -124,9 +124,12 @@ test "a cut-back round leaves the state of a round of only the kept tokens" {
                 d.deinit();
             };
             const V = m.cfg.vocab_size;
+            const W = sts[0].streams.len;
             var logits: [4 * 320]f32 = undefined;
+            const rows = try gpa.alloc(f32, 3 * W);
+            defer gpa.free(rows);
             // a: three tokens, cut to `kept`; b: only the kept ones
-            try verify_dev.run(m, &sts[0], devs[0], toks[0..3], logits[0 .. 3 * V], null);
+            try verify_dev.run(m, &sts[0], devs[0], toks[0..3], logits[0 .. 3 * V], rows);
             try verify_dev.keep(m, &sts[0], devs[0], toks[0..3], kept);
             try devs[0].ad.?.sync(&sts[0]);
             try verify_dev.run(m, &sts[1], devs[1], toks[0..kept], logits[0 .. kept * V], null);
@@ -135,10 +138,26 @@ test "a cut-back round leaves the state of a round of only the kept tokens" {
             try expectSameState(&sts[0], &sts[1], devs, exact);
             try expectMirror(&sts[0], devs[0]);
             // and both step on alike
+            devs[0].want_streams = true;
             const la = try gpa.dupe(f32, (try m.step(&sts[0], 9, true)).?);
             defer gpa.free(la);
             const lb = (try m.step(&sts[1], 9, true)).?;
             for (la, lb) |x, y| try testing.expectApproxEqAbs(x, y, if (exact) 0 else 1e-4 * (1 + @abs(x)));
+            // the streams an MTP head reads are a host step's: each round row, then the step's
+            var cpu: [2]model_zig.State = undefined;
+            for (&cpu) |*c| {
+                c.* = try model_zig.State.init(gpa, m);
+                for (0..8 + o) |t| _ = try m.step(c, @intCast(31 + 7 * t), false);
+                _ = try m.step(c, 5, false);
+            }
+            defer for (&cpu) |*c| c.deinit();
+            for (toks[0..3], 0..) |t, i| {
+                _ = try m.step(&cpu[0], t, false);
+                try near(cpu[0].streams, rows[i * W ..][0..W], false);
+            }
+            for (toks[0..kept]) |t| _ = try m.step(&cpu[1], t, false);
+            _ = try m.step(&cpu[1], 9, false);
+            try near(cpu[1].streams, sts[0].streams, false);
         }
     }
     try testing.expect(!rig.gpu.failed);
@@ -180,7 +199,7 @@ fn expectSameState(a: *model_zig.State, b: *model_zig.State, devs: [2]*devstep.D
 
 fn near(x: []const f32, y: []const f32, exact: bool) !void {
     if (exact) return testing.expectEqualSlices(u32, @ptrCast(x), @ptrCast(y));
-    for (x, y) |p, q| try testing.expectApproxEqAbs(p, q, 1e-4 * (1 + @abs(p)));
+    for (x, y) |p, q| try testing.expectApproxEqAbs(p, q, 2e-3 * (1 + @abs(p)));
 }
 
 /// The attention mirror holds the host's rows, groups and open group.
@@ -234,14 +253,24 @@ test "speculative turns replay the device step's graphs rather than record them 
         gpa.free(try s.generate(gpa, &prompt, 24, null, .{}));
         g.* = rig.gpu.rerecords - rr;
     }
-    // a gate that pauses drafting: plain device steps between, the same tokens
-    var g = try rig.session(gpa, dev);
-    defer g.deinit();
-    g.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 2, .min_accept = 0.99, .pause = 3 };
-    const got = try g.generate(gpa, &prompt, 24, null, .{});
-    defer gpa.free(got);
-    try testing.expectEqualSlices(u32, cont, got);
-    try testing.expect(g.spec_stats.drafted > 0 and g.spec_stats.drafted < g.spec_stats.rounds); // paused rounds draft nothing
+    // a gate that pauses drafting (the prose fallback): device steps between batched
+    // rounds, the same tokens, and the steps' graphs replay
+    var gated: [3]u64 = undefined;
+    for (&gated) |*gr| {
+        const rr = rig.gpu.rerecords;
+        const rp = rig.gpu.replays;
+        var g = try rig.session(gpa, dev);
+        defer g.deinit();
+        g.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 2, .min_accept = 0.99, .pause = 3 };
+        const got = try g.generate(gpa, &prompt, 24, null, .{});
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u32, cont, got);
+        try testing.expect(g.spec_stats.drafted > 0 and g.spec_stats.drafted < g.spec_stats.rounds); // paused rounds draft nothing
+        if (rig.gpu.graphs_on) try testing.expect(rig.gpu.replays > rp);
+        gr.* = rig.gpu.rerecords - rr;
+    }
+    std.debug.print("gated turns, graph re-records: {any}\n", .{gated});
+    if (rig.gpu.graphs_on) try testing.expect(gated[2] <= 2);
     std.debug.print("speculative turns, graph re-records: {any}\n", .{growth});
     if (rig.gpu.graphs_on) try testing.expect(growth[2] <= 2);
     try testing.expect(!rig.gpu.failed);

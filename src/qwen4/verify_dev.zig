@@ -140,6 +140,13 @@ fn ensure(d: *Dev, m: *const Model, st: *const State, n: usize) !*Verify {
     return d.vf.?;
 }
 
+/// Whether rounds of n tokens can run (their buffers made); false on running out of VRAM.
+pub fn ready(m: *const Model, st: *const State, d: *Dev, n: usize) bool {
+    if (n > Verify.maxTokens(st)) return false;
+    _ = ensure(d, m, st, n) catch return false;
+    return true;
+}
+
 /// Feed `tokens` (the pending sample, then the drafts) at st.pos with the GDN state in
 /// VRAM: logits gets each position's full row ([n][V]), streams (if set) its final streams.
 pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, logits: []f32, streams: ?[]f32) !void {

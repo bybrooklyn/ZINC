@@ -325,17 +325,20 @@ pub const Session = struct {
         params: sampler.SampleParams,
         stop_id: ?u32,
         tokens: []u32,
-        k: usize,
+        k_in: usize,
         logits: []f32,
         rows: []f32,
         snapshot: *?Snapshot,
     ) !Round {
         const V = self.model.cfg.vocab_size;
         const W = self.st.streams.len;
-        const streams = if (rows.len > 0) rows[0 .. (k + 1) * W] else null;
         const dev = self.st.dev;
+        // no VRAM for a round's buffers: the drafts go unverified, a plain step instead
+        const k = if (dev != null and k_in > 0 and !verify_dev.ready(self.model, &self.st, dev.?, k_in + 1)) 0 else k_in;
+        const streams = if (rows.len > 0) rows[0 .. (k + 1) * W] else null;
         if (dev) |d| { // on the GPU trunk: one device step, or a batched round
             if (k == 0) {
+                if (d.ad) |a| if (a.pos != self.st.pos) try a.sync(&self.st); // rows from rounds
                 d.want_streams = streams != null;
                 defer d.want_streams = false;
                 @memcpy(logits[0..V], (try self.model.step(&self.st, tokens[0], true)).?);
@@ -368,7 +371,6 @@ pub const Session = struct {
         const consumed = position + 1;
         if (dev) |d| {
             if (consumed < k + 1) try verify_dev.keep(self.model, &self.st, d, tokens[0 .. k + 1], consumed);
-            if (k > 0) if (d.ad) |a| try a.sync(&self.st); // for the next device step
         } else if (consumed < k + 1) {
             try snapshot.*.?.restore(&self.st);
             try self.model.decodeBatch(&self.st, tokens[0..consumed], null);
