@@ -22,16 +22,17 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, json orelse return p, .{}) catch return p;
     if (parsed.value != .object) return p;
     const o = parsed.value.object;
+    // the same ranges a request may ask for (server/http.zig)
     if (o.get("temperature")) |v| switch (v) {
-        .float => |f| p.temperature = @floatCast(f),
-        .integer => |i| p.temperature = @floatFromInt(i),
+        .float => |f| p.temperature = std.math.clamp(@as(f32, @floatCast(f)), 0, 2),
+        .integer => |i| p.temperature = @floatFromInt(std.math.clamp(i, 0, 2)),
         else => {},
     };
     if (o.get("top_p")) |v| if (v == .float) {
-        p.top_p = @floatCast(v.float);
+        p.top_p = std.math.clamp(@as(f32, @floatCast(v.float)), 0.05, 1);
     };
     if (o.get("top_k")) |v| if (v == .integer and v.integer >= 0) {
-        p.top_k = @intCast(v.integer);
+        p.top_k = @intCast(@min(v.integer, 1 << 20));
     };
     return p;
 }
