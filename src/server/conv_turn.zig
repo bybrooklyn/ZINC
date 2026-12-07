@@ -1,0 +1,404 @@
+//! POST /zinc/conversations/:id/messages and /regenerate: the prompt is the stored history
+//! (chat template, reasoning kept, so each turn extends the last one's prefix), the reply
+//! streams as OpenAI chunks plus `event: zinc` events (docs/29) and is stored when it ends,
+//! also on /stop or when the client leaves (the session state is kept: a normal end).
+//! The tool loop plugs in at `runTurn`.
+const std = @import("std");
+const http = @import("http.zig");
+const cs = @import("conv_store.zig");
+const settings_api = @import("settings_api.zig");
+const sd = @import("../tok/stream_decoder.zig");
+const engine = @import("../engine/model.zig");
+const Value = std.json.Value;
+
+pub const Kind = enum { message, regenerate };
+
+/// `POST /zinc/conversations/<id>/messages|regenerate`; null for anything else.
+pub fn route(req: []const u8) ?struct { kind: Kind, id: []const u8 } {
+    if (!std.mem.startsWith(u8, req, "POST ")) return null;
+    const target = std.mem.sliceTo(req[5..], ' ');
+    const s = @import("conv_api.zig").split(std.mem.sliceTo(target, '?')) orelse return null;
+    const kind: Kind = if (std.mem.eql(u8, s.rest, "/messages")) .message else if (std.mem.eql(u8, s.rest, "/regenerate")) .regenerate else return null;
+    return .{ .kind = kind, .id = s.id };
+}
+
+// Conversations with a turn running, and their stop flags.
+const Busy = struct { used: bool = false, id: [64]u8 = undefined, len: usize = 0, stop: std.atomic.Value(bool) = .init(false) };
+var busy: [32]Busy = @splat(.{});
+var busy_lock: std.atomic.Value(bool) = .init(false);
+
+fn lockBusy() void {
+    while (busy_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+}
+
+fn claim(id: []const u8) ?*Busy {
+    lockBusy();
+    defer busy_lock.store(false, .release);
+    for (&busy) |*b| if (b.used and std.mem.eql(u8, b.id[0..b.len], id)) return null;
+    for (&busy) |*b| if (!b.used) {
+        b.* = .{ .used = true, .len = id.len };
+        @memcpy(b.id[0..id.len], id);
+        return b;
+    };
+    return null;
+}
+
+fn release(b: *Busy) void {
+    lockBusy();
+    defer busy_lock.store(false, .release);
+    b.used = false;
+}
+
+/// POST /zinc/conversations/:id/stop: true when a turn was running.
+pub fn stop(id: []const u8) bool {
+    lockBusy();
+    defer busy_lock.store(false, .release);
+    for (&busy) |*b| if (b.used and std.mem.eql(u8, b.id[0..b.len], id)) {
+        b.stop.store(true, .release);
+        return true;
+    };
+    return false;
+}
+
+/// SSE out to the client; once a write fails the client is gone and the rest is dropped.
+pub const Sink = struct {
+    fd: std.c.fd_t,
+    gone: bool = false,
+
+    pub fn write(s: *Sink, data: []const u8) void {
+        if (s.gone) return;
+        http.writeAll(s.fd, data) catch {
+            s.gone = true;
+        };
+    }
+    /// An OpenAI chunk delta; `field` is "content" or "reasoning_content".
+    pub fn delta(s: *Sink, a: std.mem.Allocator, field: []const u8, text: []const u8) void {
+        const line = std.fmt.allocPrint(a, "data: {f}\n\n", .{std.json.fmt(.{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .model = http.model_id, .choices = .{.{ .index = 0, .delta = Delta{ .field = field, .text = text }, .finish_reason = null }} }, .{})}) catch return;
+        defer a.free(line);
+        s.write(line);
+    }
+    /// An `event: zinc` record (any JSON-serializable value with a "type").
+    pub fn zinc(s: *Sink, a: std.mem.Allocator, v: anytype) void {
+        const line = std.fmt.allocPrint(a, "event: zinc\ndata: {f}\n\n", .{std.json.fmt(v, .{})}) catch return;
+        defer a.free(line);
+        s.write(line);
+    }
+};
+
+const Delta = struct {
+    field: []const u8,
+    text: []const u8,
+    pub fn jsonStringify(d: Delta, j: anytype) !void {
+        try j.beginObject();
+        try j.objectField(d.field);
+        try j.write(d.text);
+        try j.endObject();
+    }
+};
+
+pub const Stats = struct { prompt_n: usize = 0, cache_n: usize = 0, predicted_n: usize = 0, prompt_ms: f64 = 0, predicted_ms: f64 = 0, stopped: bool = false, truncated: bool = false };
+
+/// One assistant turn: what runTurn reads and fills.
+pub const Turn = struct {
+    /// An arena for the turn.
+    a: std.mem.Allocator,
+    cfg: http.ServerConfig,
+    conv_id: []const u8,
+    /// The OpenAI chat request for the history (messages, reasoning_effort, sampling).
+    body: []const u8,
+    sink: *Sink,
+    stop: *const std.atomic.Value(bool),
+    content: std.ArrayList(u8) = .empty,
+    reasoning: std.ArrayList(u8) = .empty,
+    /// Tool steps (the tool_end records), stored on the message as `tools`.
+    tools: std.ArrayList(Value) = .empty,
+    stats: Stats = .{},
+};
+
+/// THE HOOK for the tool loop: today one plain generation over `t.body`.
+pub fn runTurn(t: *Turn) !void {
+    return generate(t);
+}
+
+/// Stream one reply to `t.body` into the sink and `t`.
+pub fn generate(t: *Turn) !void {
+    const tok = t.cfg.tokenizer orelse return error.NoTokenizer;
+    const prompt = try http.promptIds(t.a, tok, .openai, t.body, t.cfg.chat);
+    const gp = http.parseGenParams(t.a, t.body, t.cfg.max_tokens, t.cfg.default_sample);
+    const lm = try http.sessionFor(t.cfg, prompt.ids, &.{});
+    defer http.doneWith(t.cfg);
+    if (prompt.ids.len == 0 or prompt.ids.len >= lm.max_context) return error.ContextTooLong;
+    http.reseed(t.cfg, lm, gp.seed);
+    var usage: engine.Session.GenerationUsage = .{};
+    lm.generation_usage = &usage;
+    defer lm.generation_usage = null;
+    var g: Gen = .{ .t = t, .lm = lm, .dec = .initWithThinking(t.a, prompt.thinking) };
+    lm.st.chunk_hook = .{ .ctx = &g, .f = Gen.onChunk };
+    defer lm.st.chunk_hook = null;
+    const n = lm.generateStream(t.a, prompt.ids, gp.max_tokens, tok.special_to_id.get("<|im_end|>"), gp.sample, &g, Gen.onToken) catch |e|
+        if (e == error.ClientDisconnected and g.stopped) 0 else return e; // stopped in the prefill
+    try g.dec.flush(&g, Gen.onEvent);
+    t.stats = .{
+        .prompt_n = prompt.ids.len -| lm.reused_tokens,
+        .cache_n = lm.reused_tokens,
+        .predicted_n = n,
+        .prompt_ms = @as(f64, @floatFromInt(usage.prompt_ns)) / std.time.ns_per_ms,
+        .predicted_ms = @as(f64, @floatFromInt(usage.work_ns)) / std.time.ns_per_ms,
+        .stopped = g.stopped,
+        .truncated = lm.truncated and !g.stopped,
+    };
+}
+
+const Gen = struct {
+    t: *Turn,
+    lm: *engine.Session,
+    dec: sd.StreamDecoder,
+    buf: std.ArrayList(u8) = .empty,
+    stopped: bool = false,
+
+    fn halt(g: *Gen) bool {
+        if (!g.t.sink.gone) http.checkConnection(g.t.sink.fd) catch {
+            g.t.sink.gone = true;
+        };
+        g.stopped = g.stopped or g.t.stop.load(.acquire) or g.t.sink.gone;
+        return g.stopped;
+    }
+    /// Between prefill chunks: a keep-alive, and stop or a gone client ends it there.
+    fn onChunk(ctx: *anyopaque) anyerror!void {
+        const g: *Gen = @ptrCast(@alignCast(ctx));
+        g.t.sink.write(": keep-alive\n\n");
+        if (g.halt()) return error.ClientDisconnected;
+    }
+    fn onToken(g: *Gen, id: u32) !void {
+        g.lm.st.chunk_hook = null;
+        if (g.halt()) return error.StopSequence; // a normal end: the reply so far stays
+        g.buf.clearRetainingCapacity();
+        try g.t.cfg.tokenizer.?.appendDecodedToken(g.t.a, &g.buf, id);
+        try g.dec.feed(g.buf.items, g, onEvent);
+    }
+    fn onEvent(g: *Gen, ev: sd.Event) !void {
+        switch (ev.kind) {
+            .thinking => {
+                try g.t.reasoning.appendSlice(g.t.a, ev.data);
+                g.t.sink.delta(g.t.a, "reasoning_content", ev.data);
+            },
+            .text, .tool_call => {
+                try g.t.content.appendSlice(g.t.a, ev.data);
+                g.t.sink.delta(g.t.a, "content", ev.data);
+            },
+            .stop => {},
+        }
+    }
+};
+
+/// Turn settings: the saved /zinc/settings under the request's `settings`.
+const TurnSettings = struct {
+    instructions: []const u8,
+    thinking: []const u8,
+    temperature: ?f64 = null,
+    top_p: ?f64 = null,
+    top_k: ?i64 = null,
+    max_tokens: ?i64 = null,
+};
+
+fn effortName(thinking: []const u8) []const u8 {
+    return if (std.mem.eql(u8, thinking, "off")) "none" else thinking;
+}
+
+/// The OpenAI request for `msgs` (+ `extra` user text, for titles).
+fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra: ?[]const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    var j: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .emit_null_optional_fields = false } };
+    try j.beginObject();
+    try j.objectField("reasoning_effort");
+    try j.write(effortName(if (extra != null) "off" else s.thinking));
+    inline for (.{ "temperature", "top_p", "top_k", "max_tokens" }) |k| if (@field(s, k)) |v| if (extra == null) {
+        try j.objectField(k);
+        try j.write(v);
+    };
+    try j.objectField("messages");
+    try j.beginArray();
+    if (s.instructions.len > 0) try j.write(.{ .role = "system", .content = s.instructions });
+    for (msgs) |m| {
+        const role = cs.str(m.object, "role") orelse continue;
+        if (!std.mem.eql(u8, role, "user") and !std.mem.eql(u8, role, "assistant") and !std.mem.eql(u8, role, "system")) continue;
+        try j.write(.{ .role = role, .content = cs.str(m.object, "content") orelse "", .reasoning_content = if (std.mem.eql(u8, role, "assistant")) cs.str(m.object, "reasoning") else null });
+    }
+    if (extra) |e| try j.write(.{ .role = "user", .content = e });
+    try j.endArray();
+    try j.endObject();
+    return out.written();
+}
+
+fn settingsFor(a: std.mem.Allocator, cfg: http.ServerConfig, req_settings: ?Value) TurnSettings {
+    const saved: settings_api.Settings = if (cfg.home) |h| settings_api.load(a, cfg.io.?, h) else .{};
+    var s: TurnSettings = .{ .instructions = saved.instructions, .thinking = saved.thinking };
+    const o = (req_settings orelse return s);
+    if (o != .object) return s;
+    if (cs.str(o.object, "instructions")) |v| s.instructions = v;
+    if (cs.str(o.object, "thinking")) |v| if (std.mem.indexOf(u8, "off low high xhigh", v) != null and v.len > 0) {
+        s.thinking = v;
+    };
+    inline for (.{ "temperature", "top_p" }) |k| if (o.object.get(k)) |v| switch (v) {
+        .float => |f| @field(s, k) = f,
+        .integer => |i| @field(s, k) = @floatFromInt(i),
+        else => {},
+    };
+    inline for (.{ "top_k", "max_tokens" }) |k| if (o.object.get(k)) |v| if (v == .integer) {
+        @field(s, k) = v.integer;
+    };
+    return s;
+}
+
+fn plain(fd: std.c.fd_t, status: []const u8, msg: []const u8) void {
+    var buf: [512]u8 = undefined;
+    const body = std.fmt.bufPrint(&buf, "{{\"error\":{{\"message\":\"{s}\"}}}}", .{msg}) catch return;
+    var head: [256]u8 = undefined;
+    const h = std.fmt.bufPrint(&head, "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, body.len }) catch return;
+    http.writeAll(fd, h) catch return;
+    http.writeAll(fd, body) catch {};
+}
+
+/// Answer a messages or regenerate request on `fd` (the caller holds the model).
+pub fn serve(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, kind: Kind, id: []const u8) void {
+    serveOr(gpa, cfg, req, fd, kind, id) catch |e| plain(fd, "500 Internal Server Error", @errorName(e));
+}
+
+fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, kind: Kind, id: []const u8) !void {
+    const store = cfg.conv_store orelse return plain(fd, "503 Service Unavailable", "no conversation store");
+    if (cfg.tokenizer == null or (cfg.slots == null and cfg.loaded_model == null)) return plain(fd, "503 Service Unavailable", "no model loaded");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var conv = store.load(a, id) catch return plain(fd, "404 Not Found", "no such conversation");
+    const b = claim(id) orelse return plain(fd, "409 Conflict", "a reply is already being written in this conversation");
+    defer release(b);
+
+    const body_text = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
+    const body = std.json.parseFromSliceLeaky(Value, a, if (body_text.len == 0) "{}" else body_text, .{}) catch return plain(fd, "400 Bad Request", "body must be JSON");
+    if (body != .object) return plain(fd, "400 Bad Request", "body must be an object");
+    const s = settingsFor(a, cfg, body.object.get("settings"));
+    var user_id: ?[]const u8 = null;
+    switch (kind) {
+        .message => {
+            const content = cs.str(body.object, "content") orelse return plain(fd, "400 Bad Request", "{\"content\": \"...\"} is required");
+            var m = try cs.message(a, try cs.newId(a, cfg.io.?, 'm'), "user", content);
+            if (body.object.get("attachments")) |x| if (x == .array) try m.object.put(a, "attachments", x);
+            if (body.object.get("settings")) |x| if (x == .object) try m.object.put(a, "settings", x);
+            try store.putMsg(a, id, m);
+            try conv.msgs.append(a, m);
+            user_id = cs.str(m.object, "id");
+        },
+        .regenerate => {
+            while (conv.msgs.items.len > 0 and std.mem.eql(u8, cs.str(conv.msgs.getLast().object, "role") orelse "", "assistant")) {
+                try store.dropMsg(a, id, cs.str(conv.msgs.pop().?.object, "id") orelse "");
+            }
+            if (conv.msgs.items.len == 0) return plain(fd, "400 Bad Request", "nothing to regenerate");
+        },
+    }
+
+    var sink: Sink = .{ .fd = fd };
+    sink.write(http.sse_headers);
+    const reply_id = try cs.newId(a, cfg.io.?, 'm');
+    sink.zinc(a, .{ .type = "start", .conversation = id, .user = user_id, .assistant = reply_id });
+    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try requestBody(a, conv.msgs.items, s, null), .sink = &sink, .stop = &b.stop };
+    const failed: ?anyerror = if (runTurn(&t)) |_| null else |e| e;
+
+    // stored whatever happened: a stopped or broken reply keeps what was written
+    var m = try cs.message(a, reply_id, "assistant", t.content.items);
+    if (t.reasoning.items.len > 0) try m.object.put(a, "reasoning", .{ .string = t.reasoning.items });
+    if (t.tools.items.len > 0) try m.object.put(a, "tools", .{ .array = .fromOwnedSlice(a, t.tools.items) });
+    var stats = try @import("conv_io.zig").cloneValue(a, try jsonValue(a, t.stats));
+    if (failed) |e| try stats.object.put(a, "error", .{ .string = @errorName(e) });
+    try m.object.put(a, "stats", stats);
+    try store.putMsg(a, id, m);
+    try conv.msgs.append(a, m);
+
+    if (failed) |e| sink.write(try std.fmt.allocPrint(a, "data: {{\"error\":{{\"message\":\"{s}\"}}}}\n\n", .{@errorName(e)}));
+    const finish = if (t.stats.truncated) "length" else "stop";
+    sink.write(try std.fmt.allocPrint(a, "data: {f}\n\n", .{std.json.fmt(.{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .model = http.model_id, .choices = .{.{ .index = 0, .delta = .{}, .finish_reason = finish }}, .timings = t.stats }, .{})}));
+    sink.zinc(a, .{ .type = "stored", .id = reply_id, .stats = t.stats });
+
+    // an automatic title after the first exchange, while the model is still ours
+    var users: usize = 0;
+    for (conv.msgs.items) |x| users += @intFromBool(std.mem.eql(u8, cs.str(x.object, "role") orelse "", "user"));
+    if (conv.title.len == 0 and users == 1 and failed == null and !sink.gone and !t.stats.stopped) {
+        const title = makeTitle(a, cfg, conv.msgs.items, s) catch fallbackTitle(conv.msgs.items);
+        if (title.len > 0) {
+            store.rename(a, id, title) catch {};
+            sink.zinc(a, .{ .type = "title", .title = title });
+        }
+        primePrefix(a, cfg, conv.msgs.items, s) catch {};
+    }
+    sink.write("data: [DONE]\n\n");
+}
+
+fn jsonValue(a: std.mem.Allocator, v: anytype) !Value {
+    return std.json.parseFromSliceLeaky(Value, a, try std.json.Stringify.valueAlloc(a, v, .{}), .{});
+}
+
+const title_ask = "Write a title of at most six words for this conversation. Reply with the title only.";
+
+/// A short title: the conversation plus one instruction (so it reuses the prefix), thinking
+/// off, greedy, at most 12 tokens.
+fn makeTitle(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, s: TurnSettings) ![]const u8 {
+    const tok = cfg.tokenizer.?;
+    const prompt = try http.promptIds(a, tok, .openai, try requestBody(a, msgs, s, title_ask), cfg.chat);
+    const lm = try http.sessionFor(cfg, prompt.ids, &.{});
+    defer http.doneWith(cfg);
+    if (prompt.ids.len + 12 >= lm.max_context) return error.ContextTooLong;
+    const ids = try lm.generate(a, prompt.ids, 12, tok.special_to_id.get("<|im_end|>"), .{ .temperature = 0 });
+    const text = try tok.decode(a, ids);
+    return clean(text) orelse fallbackTitle(msgs);
+}
+
+/// After the title: the conversation so far (to its last <|im_end|>) back into the session,
+/// so the next turn extends it. Once, on a short history.
+fn primePrefix(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, s: TurnSettings) !void {
+    const p = try @import("../tok/chat.zig").encode(a, .openai, try requestBody(a, msgs, s, null), cfg.chat);
+    const k: usize = if (p.effort == .off) 3 else 2; // the open assistant turn: im_start, <think>[, </think>]
+    if (p.segments.len <= k) return;
+    const ids = try cfg.tokenizer.?.encodeSegments(a, p.segments[0 .. p.segments.len - k]);
+    const lm = try http.sessionFor(cfg, ids, &.{});
+    defer http.doneWith(cfg);
+    if (ids.len >= lm.max_context) return;
+    _ = try lm.generate(a, ids, 0, null, .{ .temperature = 0 });
+}
+
+/// The first line, without quotes, markup or a closing period; null if nothing is left.
+fn clean(text: []const u8) ?[]const u8 {
+    var t = text;
+    if (std.mem.indexOf(u8, t, "</think>")) |e| t = t[e + 8 ..];
+    t = std.mem.trim(u8, t, " \t\r\n");
+    t = t[0 .. std.mem.indexOfScalar(u8, t, '\n') orelse t.len];
+    t = std.mem.trim(u8, t, " \t\"'*#`.");
+    for (t) |ch| if (ch < 0x20) return null;
+    if (t.len == 0) return null;
+    return t[0..cs.utf8Cut(t, 80)];
+}
+
+/// The first user message's first six words.
+fn fallbackTitle(msgs: []const Value) []const u8 {
+    for (msgs) |m| if (std.mem.eql(u8, cs.str(m.object, "role") orelse "", "user")) {
+        const c = std.mem.trim(u8, cs.str(m.object, "content") orelse "", " \t\r\n");
+        var words: usize = 0;
+        var end: usize = 0;
+        var it = std.mem.tokenizeAny(u8, c, " \t\r\n");
+        while (it.next()) |w| : (words += 1) {
+            if (words == 6) break;
+            end = @intFromPtr(w.ptr) - @intFromPtr(c.ptr) + w.len;
+        }
+        const t = c[0..end];
+        return t[0..cs.utf8Cut(t, 80)];
+    };
+    return "";
+}
+
+test "titles: cleaned, else the first words" {
+    try std.testing.expectEqualStrings("Cats and purring", clean("  \"Cats and purring.\"\nmore").?);
+    try std.testing.expect(clean("\n\n") == null);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const msgs = [_]Value{try cs.message(arena.allocator(), "m", "user", "why do cats purr when they are happy?")};
+    try std.testing.expectEqualStrings("why do cats purr when they", fallbackTitle(&msgs));
+}

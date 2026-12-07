@@ -22,6 +22,10 @@ const tools_mod = @import("../tools/tools.zig");
 const agent = @import("agent.zig");
 const tools_http = @import("tools_http.zig");
 const access = @import("access.zig");
+const conv_store = @import("conv_store.zig");
+const conv_api = @import("conv_api.zig");
+const conv_turn = @import("conv_turn.zig");
+const settings_api = @import("settings_api.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 const static_ui = @import("static_ui.zig");
@@ -88,6 +92,12 @@ pub const ServerConfig = struct {
     experts_mode: []const u8 = "",
     /// zn's own tools (docs/29); null: none, every request as before.
     tools: ?*const tools_mod.Runtime = null,
+    /// Stored conversations (/zinc/conversations); null: those routes are 404.
+    conv_store: ?*conv_store.Store = null,
+    /// $HOME, for config.json, settings.json and mcp.json (/zinc/settings, admin, mcp).
+    home: ?[]const u8 = null,
+    /// POST /zinc/admin/restart (serve re-execs itself); null: 501.
+    restart: settings_api.Restart = null,
 };
 
 /// Set the request's constraint on `lm`, if it asks for one; `unconstrain` after.
@@ -109,7 +119,7 @@ fn unconstrain(alloc: std.mem.Allocator, lm: *engine.Session, a: ?*grammar_req.A
 /// (the same seed, prompt and settings give the same reply) or else from fresh entropy, so
 /// a reply never depends on what other clients asked before. Sampling settings are read
 /// from each request over the server defaults; nothing carries over.
-fn reseed(cfg: ServerConfig, lm: *engine.Session, seed: ?u64) void {
+pub fn reseed(cfg: ServerConfig, lm: *engine.Session, seed: ?u64) void {
     lm.prng = .init(seed orelse cfg.fresh_seed(cfg.io));
 }
 
@@ -1116,6 +1126,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     const line_end = std.mem.indexOf(u8, req, "\r\n") orelse req.len;
     const req_line = req[0..line_end];
 
+    if (try zincRoutes(alloc, cfg, req)) |r| return r;
     if (getRoute(req_line, "/props")) return props(alloc, cfg);
     if (getRoute(req_line, "/slots")) return slotsResponse(alloc, cfg);
     if (getRoute(req_line, "/zinc/stats")) return .{ .status = "200 OK", .content_type = "application/json", .body = try zstats.json(alloc, engineStats(cfg)) };
@@ -1295,6 +1306,27 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         .content_type = "application/json",
         .body = try alloc.dupe(u8, "{\"error\":{\"message\":\"not found\"}}"),
     };
+}
+
+/// /zinc/conversations (all but generating), /zinc/settings, /zinc/admin, /zinc/mcp.
+fn zincRoutes(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !?Response {
+    const io = cfg.io orelse return null;
+    const line = req[0 .. std.mem.indexOf(u8, req, "\r\n") orelse req.len];
+    const method = std.mem.sliceTo(line, ' ');
+    const target = std.mem.sliceTo(line[@min(line.len, method.len + 1)..], ' ');
+    if (!std.mem.startsWith(u8, target, "/zinc/")) return null;
+    const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (cfg.conv_store) |st| {
+        if (std.mem.eql(u8, method, "POST")) if (conv_api.split(std.mem.sliceTo(target, '?'))) |sp| if (std.mem.eql(u8, sp.rest, "/stop"))
+            return try jsonResponse(alloc, .{ .stopped = conv_turn.stop(sp.id) });
+        if (try conv_api.handle(a, st, method, target, body)) |r| return .{ .status = r.status, .content_type = r.content_type, .body = try alloc.dupe(u8, r.body) };
+    }
+    if (cfg.home) |h| if (try settings_api.handle(a, io, h, method, std.mem.sliceTo(target, '?'), body, cfg.restart)) |r|
+        return .{ .status = r.status, .content_type = "application/json", .body = try alloc.dupe(u8, r.body) };
+    return null;
 }
 
 /// The request's tools as one JSON array (Responses tools flattened), for typing call arguments.
@@ -1806,7 +1838,7 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
     }
     // generation is one at a time; everything else answers at once
     const api = chatApi(req_buf.items);
-    const locked = cfg.io != null and api != null and verdict(cfg, req_buf.items, cfd) == .ok;
+    const locked = cfg.io != null and (api != null or conv_turn.route(req_buf.items) != null) and verdict(cfg, req_buf.items, cfd) == .ok;
     if (locked) switch (waitForModel(cfg, cfd)) {
         .locked => {},
         .gone => return,
@@ -2041,6 +2073,7 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
         }) catch |err| reportChatFailure(fd, api.?, err, true);
         return;
     }
+    if (conv_turn.route(req)) |r| if (verdict(cfg, req, fd) == .ok) return conv_turn.serve(alloc, cfg, req, fd, r.kind, r.id);
     if (serveStatic(alloc, cfg, req, fd)) return;
     const resp = handleRequestWithSocket(alloc, cfg, req, fd) catch |err| {
         if (api) |route| reportChatFailure(fd, route, err, false);
@@ -2978,6 +3011,10 @@ test {
     _ = @import("access.zig");
     _ = @import("conv_store.zig");
     _ = @import("conv_io.zig");
+    _ = @import("settings_api.zig");
+    _ = @import("conv_api.zig");
+    _ = @import("conv_turn.zig");
+    _ = @import("conv_http_test.zig");
 }
 
 test "Prefilled thinking separates reasoning from answers in both JSON and SSE formats" {

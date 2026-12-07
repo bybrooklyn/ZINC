@@ -1,0 +1,198 @@
+//! /zinc/settings (UI settings, `<data>/settings.json`), /zinc/admin (serve's settings in
+//! config.json, applied by POST /zinc/admin/restart) and /zinc/mcp (`<data>/mcp.json`).
+const std = @import("std");
+const wizard = @import("../cli/wizard.zig");
+const access = @import("access.zig");
+const config = @import("../config.zig");
+const Value = std.json.Value;
+
+pub const Reply = struct { status: []const u8, body: []u8 };
+
+pub const Settings = struct {
+    instructions: []const u8 = "",
+    thinking: []const u8 = "high",
+    tools: struct { enabled: bool = true, mode: []const u8 = "auto" } = .{},
+    theme: []const u8 = "system",
+};
+
+const thinking_values = [_][]const u8{ "off", "low", "high", "xhigh" };
+
+fn dataPath(a: std.mem.Allocator, io: std.Io, home: []const u8, name: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ home, config.dataDirName(io, home), name });
+}
+
+/// The saved UI settings (defaults for what is missing or bad). Strings live in `a`.
+pub fn load(a: std.mem.Allocator, io: std.Io, home: []const u8) Settings {
+    const p = dataPath(a, io, home, "settings.json") catch return .{};
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20)) catch return .{};
+    const s = std.json.parseFromSliceLeaky(Settings, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return .{};
+    return if (valid(s)) s else .{};
+}
+
+fn valid(s: Settings) bool {
+    const t = for (thinking_values) |v| (if (std.mem.eql(u8, v, s.thinking)) break true) else false;
+    return t and (std.mem.eql(u8, s.tools.mode, "auto") or std.mem.eql(u8, s.tools.mode, "manual"));
+}
+
+fn writeAtomic(a: std.mem.Allocator, io: std.Io, p: []const u8, data: []const u8) !void {
+    if (std.fs.path.dirname(p)) |d| std.Io.Dir.cwd().createDirPath(io, d) catch {};
+    const tmp = try std.fmt.allocPrint(a, "{s}.tmp", .{p});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = data });
+    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), p, io);
+}
+
+fn ok(a: std.mem.Allocator, v: anytype) !Reply {
+    return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, v, .{}) };
+}
+
+fn bad(a: std.mem.Allocator, msg: []const u8) !Reply {
+    return .{ .status = "400 Bad Request", .body = try std.json.Stringify.valueAlloc(a, .{ .@"error" = .{ .type = "invalid_request_error", .message = msg } }, .{}) };
+}
+
+/// What restart does: re-exec serve so config.json applies (null: not available).
+pub const Restart = ?*const fn () void;
+
+/// The routes above; null when `path` is not one of them. `a` is an arena.
+pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []const u8, path: []const u8, body: []const u8, restart: Restart) !?Reply {
+    const get = std.mem.eql(u8, method, "GET");
+    const put = std.mem.eql(u8, method, "PUT");
+    if (std.mem.eql(u8, path, "/zinc/settings")) {
+        var s = load(a, io, home);
+        if (put) {
+            const v = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return try bad(a, "body must be JSON");
+            if (v != .object) return try bad(a, "body must be an object");
+            const o = v.object;
+            if (o.get("instructions")) |x| s.instructions = if (x == .string) x.string else return try bad(a, "instructions: a string");
+            if (o.get("theme")) |x| s.theme = if (x == .string) x.string else return try bad(a, "theme: a string");
+            if (o.get("thinking")) |x| s.thinking = if (x == .string) x.string else return try bad(a, "thinking: off, low, high or xhigh");
+            if (o.get("tools")) |t| if (t == .object) {
+                if (t.object.get("enabled")) |x| s.tools.enabled = if (x == .bool) x.bool else return try bad(a, "tools.enabled: a boolean");
+                if (t.object.get("mode")) |x| s.tools.mode = if (x == .string) x.string else return try bad(a, "tools.mode: auto or manual");
+            };
+            if (!valid(s)) return try bad(a, "thinking: off|low|high|xhigh; tools.mode: auto|manual");
+            try writeAtomic(a, io, try dataPath(a, io, home, "settings.json"), try std.json.Stringify.valueAlloc(a, s, .{ .whitespace = .indent_2 }));
+        } else if (!get) return null;
+        return try ok(a, s);
+    }
+    if (std.mem.eql(u8, path, "/zinc/admin")) {
+        var c = wizard.loadDeviceConfig(io, home);
+        if (put) {
+            const v = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return try bad(a, "body must be JSON");
+            if (v != .object) return try bad(a, "body must be an object");
+            const o = v.object;
+            if (o.get("context")) |x| c.ctx = if (x == .integer and x.integer >= 1024) @intCast(x.integer) else return try bad(a, "context: tokens, at least 1024");
+            if (o.get("ram")) |x| c.ram_mib = if (x == .integer and x.integer >= 0) @intCast(x.integer) else return try bad(a, "ram: MiB, 0 for what is free");
+            if (o.get("vram")) |x| c.vram_mib = if (x == .integer and x.integer >= 0) @intCast(x.integer) else return try bad(a, "vram: MiB, 0 for what is free");
+            if (o.get("experts")) |x| if (x != .string or !c.setExperts(x.string)) return try bad(a, "experts: a path, \"none\" or \"\"");
+            if (o.get("mtp")) |x| c.mtp = (if (x == .string) std.meta.stringToEnum(@TypeOf(c.mtp), x.string) else null) orelse return try bad(a, "mtp: auto, on or off");
+            if (o.get("host")) |x| c.host = (if (x == .string) access.parse4(x.string) else null) orelse return try bad(a, "host: an IPv4 address");
+            if (o.get("tailscale")) |x| c.tailscale = if (x == .bool) x.bool else return try bad(a, "tailscale: a boolean");
+            try wizard.saveDeviceConfig(io, home, c);
+        } else if (!get) return null;
+        return try ok(a, try adminView(a, io, home, c));
+    }
+    if (std.mem.eql(u8, path, "/zinc/admin/restart") and std.mem.eql(u8, method, "POST")) {
+        const r = restart orelse return .{ .status = "501 Not Implemented", .body = try a.dupe(u8, "{\"error\":{\"message\":\"restart is not available here\"}}") };
+        r();
+        return .{ .status = "202 Accepted", .body = try a.dupe(u8, "{\"restarting\":true}") };
+    }
+    if (std.mem.eql(u8, path, "/zinc/mcp")) {
+        const p = try dataPath(a, io, home, "mcp.json");
+        if (put) {
+            const v = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return try bad(a, "body must be JSON");
+            if (checkMcp(v)) |msg| return try bad(a, msg);
+            try writeAtomic(a, io, p, try std.json.Stringify.valueAlloc(a, v, .{ .whitespace = .indent_2 }));
+            return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, v, .{}) };
+        } else if (!get) return null;
+        const raw = std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20)) catch return .{ .status = "200 OK", .body = try a.dupe(u8, "{\"servers\":[]}") };
+        const v = std.json.parseFromSliceLeaky(Value, a, raw, .{}) catch return .{ .status = "200 OK", .body = try a.dupe(u8, "{\"servers\":[]}") };
+        return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, v, .{}) };
+    }
+    if (std.mem.eql(u8, path, "/zinc/mcp/tools") and get) return .{ .status = "200 OK", .body = try a.dupe(u8, "[]") };
+    return null;
+}
+
+/// Null when `v` is a valid MCP list, else what is wrong.
+fn checkMcp(v: Value) ?[]const u8 {
+    if (v != .object) return "body must be an object";
+    const list = v.object.get("servers") orelse return "servers: a list";
+    if (list != .array) return "servers: a list";
+    for (list.array.items) |s| {
+        if (s != .object) return "each server is an object";
+        const o = s.object;
+        const name = o.get("name") orelse return "each server needs a name";
+        if (name != .string or name.string.len == 0) return "name: a string";
+        const cmd = o.get("command");
+        const url = o.get("url");
+        if ((cmd == null) == (url == null)) return "each server has a command or a url";
+        if (cmd) |x| if (x != .string) return "command: a string";
+        if (url) |x| if (x != .string) return "url: a string";
+        if (o.get("args")) |x| {
+            if (x != .array) return "args: a list of strings";
+            for (x.array.items) |e| if (e != .string) return "args: a list of strings";
+        }
+        if (o.get("env")) |x| {
+            if (x != .object) return "env: an object of strings";
+            for (x.object.values()) |e| if (e != .string) return "env: an object of strings";
+        }
+        if (o.get("enabled")) |x| if (x != .bool) return "enabled: a boolean";
+    }
+    return null;
+}
+
+fn adminView(a: std.mem.Allocator, io: std.Io, home: []const u8, c: wizard.SavedConfig) !Value {
+    var o: std.json.ObjectMap = .empty;
+    try o.put(a, "context", .{ .integer = @intCast(c.ctx) });
+    try o.put(a, "ram", .{ .integer = @intCast(c.ram_mib) });
+    try o.put(a, "vram", .{ .integer = @intCast(c.vram_mib) });
+    try o.put(a, "experts", .{ .string = try a.dupe(u8, c.experts()) });
+    try o.put(a, "mtp", .{ .string = @tagName(c.mtp) });
+    try o.put(a, "host", .{ .string = try std.fmt.allocPrint(a, "{d}.{d}.{d}.{d}", .{ c.host[0], c.host[1], c.host[2], c.host[3] }) });
+    try o.put(a, "tailscale", .{ .bool = c.tailscale });
+    const ts = access.tailscaleAddr();
+    try o.put(a, "tailscale_address", if (ts) |t| .{ .string = try std.fmt.allocPrint(a, "{d}.{d}.{d}.{d}", .{ t[0], t[1], t[2], t[3] }) } else .null);
+    // the last line of `zn compile`'s progress, if any
+    var compile: Value = .null;
+    if (std.Io.Dir.cwd().readFileAlloc(io, try dataPath(a, io, home, "compile/status.jsonl"), a, .limited(16 << 20))) |raw| {
+        var it = std.mem.splitBackwardsScalar(u8, std.mem.trimEnd(u8, raw, "\n"), '\n');
+        if (it.next()) |l| compile = std.json.parseFromSliceLeaky(Value, a, l, .{}) catch .null;
+    } else |_| {}
+    try o.put(a, "compile", compile);
+    return .{ .object = o };
+}
+
+test "settings, admin and MCP: read defaults, validate, persist" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const T = struct {
+        fn call(al: std.mem.Allocator, h: []const u8, m: []const u8, p: []const u8, b: []const u8) !Reply {
+            return (try handle(al, std.testing.io, h, m, p, b, null)).?;
+        }
+    };
+    try std.testing.expect(std.mem.indexOf(u8, (try T.call(a, home, "GET", "/zinc/settings", "")).body, "\"thinking\":\"high\"") != null);
+    try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/settings", "{\"thinking\":\"max\"}")).status);
+    _ = try T.call(a, home, "PUT", "/zinc/settings", "{\"instructions\":\"Be brief.\",\"tools\":{\"mode\":\"manual\"}}");
+    const s = load(a, io, home);
+    try std.testing.expectEqualStrings("Be brief.", s.instructions);
+    try std.testing.expectEqualStrings("manual", s.tools.mode);
+
+    const adm = try T.call(a, home, "PUT", "/zinc/admin", "{\"context\":65536,\"host\":\"0.0.0.0\",\"mtp\":\"off\",\"experts\":\"none\",\"ram\":20000}");
+    try std.testing.expect(std.mem.indexOf(u8, adm.body, "\"context\":65536") != null and std.mem.indexOf(u8, adm.body, "\"host\":\"0.0.0.0\"") != null);
+    const c = wizard.loadDeviceConfig(io, home);
+    try std.testing.expect(c.ctx == 65536 and c.mtp == .off and c.ram_mib == 20000);
+    try std.testing.expectEqualStrings("none", c.experts());
+    try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/admin", "{\"host\":\"box\"}")).status);
+    try std.testing.expectEqualStrings("501 Not Implemented", (try T.call(a, home, "POST", "/zinc/admin/restart", "")).status);
+
+    try std.testing.expectEqualStrings("{\"servers\":[]}", (try T.call(a, home, "GET", "/zinc/mcp", "")).body);
+    try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/mcp", "{\"servers\":[{\"name\":\"x\"}]}")).status);
+    _ = try T.call(a, home, "PUT", "/zinc/mcp", "{\"servers\":[{\"name\":\"fs\",\"command\":\"mcp-fs\",\"args\":[\"/tmp\"],\"enabled\":true}]}");
+    try std.testing.expect(std.mem.indexOf(u8, (try T.call(a, home, "GET", "/zinc/mcp", "")).body, "\"command\":\"mcp-fs\"") != null);
+    try std.testing.expectEqualStrings("[]", (try T.call(a, home, "GET", "/zinc/mcp/tools", "")).body);
+    try std.testing.expect((try handle(a, io, home, "GET", "/zinc/other", "", null)) == null);
+}

@@ -8,7 +8,7 @@ const turn = @import("turn.zig");
 const Chat = @import("repl.zig").Chat;
 
 /// One token per printable ASCII byte, plus the chat template's control tokens.
-fn tinyTokenizer(a: std.mem.Allocator) !bpe.Tokenizer {
+pub fn tinyTokenizer(a: std.mem.Allocator) !bpe.Tokenizer {
     var j: std.Io.Writer.Allocating = .init(a);
     defer j.deinit();
     const w = &j.writer;
