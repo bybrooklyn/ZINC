@@ -168,6 +168,7 @@ fn addTool(a: std.mem.Allocator, list: *std.ArrayList(Value), t: Value, ns: ?[]c
     if (t != .object) return;
     const kind = str(t.object, "type") orelse return;
     if (std.mem.eql(u8, kind, "namespace")) {
+        if (ns != null) return; // namespaces do not nest
         const inner = t.object.get("tools") orelse return;
         if (inner != .array) return;
         for (inner.array.items) |x| try addTool(a, list, x, str(t.object, "name"));

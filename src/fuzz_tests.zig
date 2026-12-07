@@ -3,4 +3,5 @@
 test {
     _ = @import("fuzz.zig");
     _ = @import("tok/bpe_fuzz.zig");
+    _ = @import("tok/chat_fuzz.zig");
 }

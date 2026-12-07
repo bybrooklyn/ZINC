@@ -231,7 +231,7 @@ pub fn encode(arena: std.mem.Allocator, api: Api, body: []const u8, opts: Option
         error.OutOfMemory => return err,
         else => return error.InvalidRequest,
     };
-    if (root_v != .object) return error.InvalidRequest;
+    if (root_v != .object or pyjson.deeperThan(root_v, pyjson.max_depth)) return error.InvalidRequest;
     const root = root_v.object;
 
     var msgs: std.ArrayList(Msg) = .empty;

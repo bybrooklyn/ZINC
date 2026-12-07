@@ -34,6 +34,21 @@ pub fn dumps(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Valu
     }
 }
 
+/// Nesting past this is refused before any recursive walk (dumps, the message readers).
+pub const max_depth = 128;
+
+/// Whether `v` nests deeper than `max` (recursion bounded by `max`).
+pub fn deeperThan(v: std.json.Value, max: usize) bool {
+    const items: []const std.json.Value = switch (v) {
+        .array => |a| a.items,
+        .object => |o| o.values(),
+        else => return false,
+    };
+    if (max == 0) return true;
+    for (items) |x| if (deeperThan(x, max - 1)) return true;
+    return false;
+}
+
 pub fn string(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
     try out.append(alloc, '"');
     for (s) |c| switch (c) {
