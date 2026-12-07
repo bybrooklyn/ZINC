@@ -41,9 +41,10 @@ pub const Bufs = struct {
     su: Ptr = 0,
     scale: Ptr = 0,
     shy: Ptr = 0,
+    qkv: Ptr = 0,
 
-    fn all(b: *Bufs) [21]*Ptr {
-        return .{ &b.streams, &b.normed, &b.rank, &b.gate, &b.x, &b.y, &b.inj, &b.raw, &b.z, &b.ga, &b.gb, &b.o, &b.pq, &b.pk, &b.pv, &b.pi, &b.logits, &b.sg, &b.su, &b.scale, &b.shy };
+    fn all(b: *Bufs) [22]*Ptr {
+        return .{ &b.streams, &b.normed, &b.rank, &b.gate, &b.x, &b.y, &b.inj, &b.raw, &b.z, &b.ga, &b.gb, &b.o, &b.pq, &b.pk, &b.pv, &b.pi, &b.logits, &b.sg, &b.su, &b.scale, &b.shy, &b.qkv };
     }
 
     pub fn free(b: *Bufs, d: *Dev) void {
@@ -60,7 +61,8 @@ pub const Bufs = struct {
         const vd = c.num_v_heads * c.v_head_dim;
         const q_dim = c.num_heads * c.head_dim;
         const kv_dim = c.num_kv_heads * c.head_dim;
-        const sizes = [21]usize{ H4, H4, c.hc_lowrank, H4, H, H, c.hc_count, 2 * c.num_k_heads * c.k_head_dim + vd, vd, c.num_v_heads, c.num_v_heads, @max(vd, q_dim), 2 * q_dim, kv_dim, kv_dim, (c.idx_heads + 1) * c.idx_head_dim, c.num_experts, c.shared_inter, c.shared_inter, 1, H };
+        const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+        const sizes = [22]usize{ H4, H4, c.hc_lowrank, H4, H, H, c.hc_count, cd, vd, c.num_v_heads, c.num_v_heads, @max(vd, q_dim), 2 * q_dim, kv_dim, kv_dim, (c.idx_heads + 1) * c.idx_head_dim, c.num_experts, c.shared_inter, c.shared_inter, 1, H, cd };
         for (b.all(), sizes) |p, sz| p.* = try d.gpu.allocF32(n * sz);
         b.cap = n;
     }
@@ -157,7 +159,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     try gpu.mmDev(g.a, n, b.x, b.ga);
                     try gpu.mmDev(g.b, n, b.x, b.gb);
                     const t0 = @import("gpu.zig").Gpu.now();
-                    try d.gdnRun(c, li, &ls.gdn.?, n, b.raw, b.z, b.ga, b.gb, b.o);
+                    try d.gdnRun(c, li, &ls.gdn.?, n, b.raw, b.z, b.ga, b.gb, b.o, b.qkv);
                     st.prof.gdn += @import("gpu.zig").Gpu.now() - t0;
                     try gpu.mmDev(g.out, n, b.o, b.y);
                 },

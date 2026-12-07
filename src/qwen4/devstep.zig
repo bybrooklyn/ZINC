@@ -53,6 +53,8 @@ pub const Dev = struct {
     k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
+    kn: ?[3]hal.Func = null, // chunk GDN kernels, looked up once
+    k128: ?hal.Func = null,
     // prefill chunk buffers (grown on demand): projections in, head outputs out
     cap: usize = 0,
     c_raw: Ptr = 0,
@@ -60,6 +62,7 @@ pub const Dev = struct {
     c_a: Ptr = 0,
     c_b: Ptr = 0,
     c_o: Ptr = 0,
+    c_qkv: Ptr = 0,
 
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
@@ -77,6 +80,8 @@ pub const Dev = struct {
         d.owned = .empty;
         d.cap = 0; // (d.* = undefined above drops the field defaults)
         d.pf = .{};
+        d.kn = null;
+        d.k128 = null;
         errdefer d.deinit();
         const A = struct {
             fn f(dv: *Dev, n: usize) !Ptr {
@@ -187,7 +192,7 @@ pub const Dev = struct {
 
     fn freeChunk(d: *Dev) void {
         if (d.cap == 0) return;
-        for ([_]Ptr{ d.c_raw, d.c_z, d.c_a, d.c_b, d.c_o }) |p| d.gpu.freeDev(p);
+        for ([_]Ptr{ d.c_raw, d.c_z, d.c_a, d.c_b, d.c_o, d.c_qkv }) |p| d.gpu.freeDev(p);
         d.cap = 0;
     }
 
@@ -206,7 +211,7 @@ pub const Dev = struct {
         try d.gpu.put(d.c_z, z[0 .. n * vd]);
         try d.gpu.put(d.c_a, a[0 .. n * nv]);
         try d.gpu.put(d.c_b, b[0 .. n * nv]);
-        try d.gdnRun(c, li, gs, n, d.c_raw, d.c_z, d.c_a, d.c_b, d.c_o);
+        try d.gdnRun(c, li, gs, n, d.c_raw, d.c_z, d.c_a, d.c_b, d.c_o, d.c_qkv);
         try d.gpu.get(o[0 .. n * vd], d.c_o);
     }
 
@@ -220,13 +225,14 @@ pub const Dev = struct {
         d.c_a = try d.gpu.allocF32(n * c.num_v_heads);
         d.c_b = try d.gpu.allocF32(n * c.num_v_heads);
         d.c_o = try d.gpu.allocF32(n * vd);
+        d.c_qkv = try d.gpu.allocF32(n * cd);
         d.cap = n;
     }
 
     /// The GDN recurrence over n tokens whose projections are in VRAM (raw, z, a, b are
     /// [n][...]); writes the head outputs to o [n][vd]. The layer's state goes up from gs
     /// first and comes back after.
-    pub fn gdnRun(d: *Dev, c: anytype, li: usize, gs: anytype, n: usize, raw: Ptr, zp: Ptr, ap: Ptr, bp: Ptr, op: Ptr) !void {
+    pub fn gdnRun(d: *Dev, c: anytype, li: usize, gs: anytype, n: usize, raw: Ptr, zp: Ptr, ap: Ptr, bp: Ptr, op: Ptr, qkv: Ptr) !void {
         const nk = c.num_k_heads;
         const dk = c.k_head_dim;
         const nv = c.num_v_heads;
@@ -235,44 +241,50 @@ pub const Dev = struct {
         const vd = nv * dv;
         const cd = 2 * key_dim + vd;
         const gd = d.gdn[li].?;
+        if (d.kn == null) d.kn = .{ try d.gpu.func("k_gdn_conv_n"), try d.gpu.func("k_l2norm_n"), try d.gpu.func("k_gdn_head_n") };
+        const kn = d.kn.?;
         try d.gpu.put(gd.s, gs.s);
         try d.gpu.put(gd.hist, gs.hist);
+        // three launches for the whole chunk: conv, the q/k norms, the recurrence
+        var rawp = raw;
         var conv = gd.conv;
         var hist = gd.hist;
-        var qkv = d.qkv;
+        var qkvp = qkv;
         var cdu: u32 = @intCast(cd);
         var K: u32 = @intCast(c.conv_kernel);
-        var qp = d.qkv;
-        var kp = off(d.qkv, key_dim);
-        var vp = off(d.qkv, 2 * key_dim);
+        var nn: u32 = @intCast(n);
+        var p1 = [_]?*anyopaque{ &rawp, &conv, &hist, &qkvp, &cdu, &K, &nn };
+        try d.gpu.launch(kn[0], grid(cd), .{ 256, 1, 1 }, 0, &p1);
         var dku: u32 = @intCast(dk);
         var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
         var one: f32 = 1.0;
+        var nku: u32 = @intCast(nk);
         const nb: u32 = @intCast(@min(1024, std.mem.alignForward(usize, dk, 32)));
+        var kp = off(qkv, key_dim);
+        var pq = [_]?*anyopaque{ &qkvp, &dku, &qs, &nku, &cdu };
+        try d.gpu.launch(kn[1], .{ @intCast(n * nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pq);
+        var pk = [_]?*anyopaque{ &kp, &dku, &one, &nku, &cdu };
+        try d.gpu.launch(kn[1], .{ @intCast(n * nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pk);
         var s = gd.s;
+        var kd: u32 = @intCast(key_dim);
+        var zz = zp;
+        var aa = ap;
+        var bb = bp;
         var aexp = gd.a_exp;
         var dtb = gd.dt_bias;
         var nw = gd.norm;
+        var oo = op;
         var dvu: u32 = @intCast(dv);
         var rep: u32 = @intCast(nv / nk);
         var eps: f32 = c.rms_norm_eps;
         var gsl: u32 = if (c.gate_act == .silu) 1 else 0;
+        var nvu: u32 = @intCast(nv);
+        var ph = [_]?*anyopaque{ &s, &qkvp, &cdu, &kd, &zz, &aa, &bb, &aexp, &dtb, &nw, &oo, &dku, &dvu, &rep, &eps, &gsl, &nvu, &nn };
         const hb: u32 = @intCast(std.mem.alignForward(usize, dv, 32));
-        for (0..n) |t| {
-            var rawt = off(raw, t * cd);
-            var p1 = [_]?*anyopaque{ &rawt, &conv, &hist, &qkv, &cdu, &K };
-            try d.gpu.launch(d.k.conv, grid(cd), .{ 256, 1, 1 }, 0, &p1);
-            var pq = [_]?*anyopaque{ &qp, &dku, &qs };
-            try d.gpu.launch(d.k.l2, .{ @intCast(nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pq);
-            var pk = [_]?*anyopaque{ &kp, &dku, &one };
-            try d.gpu.launch(d.k.l2, .{ @intCast(nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pk);
-            var zt = off(zp, t * vd);
-            var at = off(ap, t * nv);
-            var bt = off(bp, t * nv);
-            var ot = off(op, t * vd);
-            var ph = [_]?*anyopaque{ &s, &qp, &kp, &vp, &zt, &at, &bt, &aexp, &dtb, &nw, &ot, &dku, &dvu, &rep, &eps, &gsl };
-            try d.gpu.launch(d.k.head, .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
-        }
+        if (dk == 128 and dv <= 128) { // the state in registers (the real model's shape)
+            if (d.k128 == null) d.k128 = try d.gpu.func("k_gdn_head_n128");
+            try d.gpu.launch(d.k128.?, .{ @intCast(nv), 1, 1 }, .{ 128, 1, 1 }, 0, &ph);
+        } else try d.gpu.launch(kn[2], .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
         try d.gpu.get(gs.s, gd.s);
         try d.gpu.get(gs.hist, gd.hist);
     }

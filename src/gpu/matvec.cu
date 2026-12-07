@@ -400,3 +400,126 @@ extern "C" __global__ void mv_block_q8q8(const unsigned char *w, const signed ch
         if (threadIdx.x == 0) y[blockIdx.x] = s;
     }
 }
+
+// ---- GDN over a prefill chunk: one launch per stage instead of per token ----
+
+// Causal conv + SiLU for n tokens (one thread a channel walks them in order); updates hist.
+extern "C" __global__ void k_gdn_conv_n(const float *raw, const float *conv, float *hist, float *qkv, unsigned cd, unsigned K, unsigned n) {
+    unsigned ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= cd) return;
+    const float *w = conv + (size_t)ch * K;
+    for (unsigned t = 0; t < n; t++) {
+        float acc = w[K - 1] * raw[(size_t)t * cd + ch];
+        for (unsigned k = 0; k + 1 < K; k++) {
+            int j = (int)t - (int)(K - 1) + (int)k; // input index of tap k
+            float xv = j >= 0 ? raw[(size_t)j * cd + ch] : hist[(size_t)(K - 1 + j) * cd + ch];
+            acc += w[k] * xv;
+        }
+        qkv[(size_t)t * cd + ch] = siluf(acc);
+    }
+    // new history: the last K-1 inputs (from raw, or the old history when n < K-1)
+    for (unsigned k = 0; k + 1 < K; k++) {
+        int j = (int)n - (int)(K - 1) + (int)k;
+        hist[(size_t)k * cd + ch] = j >= 0 ? raw[(size_t)j * cd + ch] : hist[(size_t)(K - 1 + j) * cd + ch];
+    }
+}
+
+// L2-normalize heads of `dim` laid out as n tokens x `heads` at token stride `stride`.
+extern "C" __global__ void k_l2norm_n(float *x, unsigned dim, float scale, unsigned heads, unsigned stride) {
+    float *h = x + (size_t)(blockIdx.x / heads) * stride + (size_t)(blockIdx.x % heads) * dim;
+    float ss = 0.f;
+    for (unsigned i = threadIdx.x; i < dim; i += blockDim.x) ss += h[i] * h[i];
+    float inv = scale * rsqrtf(blockSum(ss) + 1e-6f);
+    for (unsigned i = threadIdx.x; i < dim; i += blockDim.x) h[i] *= inv;
+}
+
+// The gated delta rule over n tokens: one block per value head walks the tokens in order.
+extern "C" __global__ void k_gdn_head_n(float *S_all, const float *qkv, unsigned cd, unsigned key_dim, const float *z,
+                                        const float *a, const float *b, const float *a_exp, const float *dt_bias,
+                                        const float *normw, float *o_all, unsigned dk, unsigned dv, unsigned rep,
+                                        float eps, unsigned gate_silu, unsigned nv, unsigned n) {
+    extern __shared__ float sh[];
+    unsigned h = blockIdx.x, j = threadIdx.x;
+    float *S = S_all + (size_t)h * dk * dv;
+    for (unsigned t = 0; t < n; t++) {
+        const float *row = qkv + (size_t)t * cd;
+        const float *qq = row + (h / rep) * dk, *kk = row + key_dim + (h / rep) * dk;
+        __syncthreads(); // previous token done with sh
+        for (unsigned i = j; i < dk; i += blockDim.x) {
+            sh[i] = qq[i];
+            sh[dk + i] = kk[i];
+        }
+        __syncthreads();
+        float ax = a[(size_t)t * nv + h] + dt_bias[h];
+        float sp = ax > 20.f ? ax : log1pf(__expf(ax));
+        float decay = __expf(-a_exp[h] * sp), beta = sigm(b[(size_t)t * nv + h]);
+        float o = 0.f;
+        if (j < dv) {
+            float delta = 0.f;
+            for (unsigned i = 0; i < dk; i++) {
+                float c = S[i * dv + j] * decay;
+                S[i * dv + j] = c;
+                delta += c * sh[dk + i];
+            }
+            delta = (row[2 * key_dim + h * dv + j] - delta) * beta;
+            for (unsigned i = 0; i < dk; i++) {
+                float c = S[i * dv + j] + sh[dk + i] * delta;
+                S[i * dv + j] = c;
+                o += c * sh[i];
+            }
+        }
+        float inv = rsqrtf(blockSum(j < dv ? o * o : 0.f) / dv + eps);
+        if (j < dv) {
+            float zz = z[(size_t)t * nv * dv + h * dv + j];
+            float gate = gate_silu ? siluf(zz) : sigm(zz);
+            o_all[(size_t)t * nv * dv + h * dv + j] = normw[j] * (o * inv) * gate;
+        }
+    }
+}
+
+// k_gdn_head_n with dk = 128: each thread keeps its state column in registers for the whole
+// chunk, so the recurrence never touches global memory between tokens.
+extern "C" __global__ void __launch_bounds__(128) k_gdn_head_n128(float *S_all, const float *qkv, unsigned cd, unsigned key_dim, const float *z,
+                                           const float *a, const float *b, const float *a_exp, const float *dt_bias,
+                                           const float *normw, float *o_all, unsigned dk, unsigned dv, unsigned rep,
+                                           float eps, unsigned gate_silu, unsigned nv, unsigned n) {
+    __shared__ float sq[128], sk[128];
+    unsigned h = blockIdx.x, j = threadIdx.x;
+    float *S = S_all + (size_t)h * 128 * dv;
+    float c[128];
+#pragma unroll
+    for (int i = 0; i < 128; i++) c[i] = j < dv ? S[i * dv + j] : 0.f;
+    for (unsigned t = 0; t < n; t++) {
+        const float *row = qkv + (size_t)t * cd;
+        __syncthreads();
+        sq[j] = row[(h / rep) * 128 + j];
+        sk[j] = row[key_dim + (h / rep) * 128 + j];
+        __syncthreads();
+        float ax = a[(size_t)t * nv + h] + dt_bias[h];
+        float sp = ax > 20.f ? ax : log1pf(__expf(ax));
+        float decay = __expf(-a_exp[h] * sp), beta = sigm(b[(size_t)t * nv + h]);
+        float delta = 0.f;
+#pragma unroll
+        for (int i = 0; i < 128; i++) {
+            c[i] *= decay;
+            delta += c[i] * sk[i];
+        }
+        delta = ((j < dv ? row[2 * key_dim + h * dv + j] : 0.f) - delta) * beta;
+        float o = 0.f;
+#pragma unroll
+        for (int i = 0; i < 128; i++) {
+            c[i] += sk[i] * delta;
+            o += c[i] * sq[i];
+        }
+        float inv = rsqrtf(blockSum(j < dv ? o * o : 0.f) / dv + eps);
+        if (j < dv) {
+            float zz = z[(size_t)t * nv * dv + h * dv + j];
+            float gate = gate_silu ? siluf(zz) : sigm(zz);
+            o_all[(size_t)t * nv * dv + h * dv + j] = normw[j] * (o * inv) * gate;
+        }
+    }
+    if (j < dv) {
+#pragma unroll
+        for (int i = 0; i < 128; i++) S[i * dv + j] = c[i];
+    }
+}
