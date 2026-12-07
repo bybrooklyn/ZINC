@@ -505,6 +505,8 @@ test {
     _ = @import("linalg.zig");
     _ = @import("gptq.zig");
     _ = @import("refine.zig");
+    _ = @import("stune.zig");
+    _ = @import("gptaq.zig");
     _ = @import("walk.zig");
     _ = @import("gptq_layer_test.zig");
     _ = @import("spec.zig");

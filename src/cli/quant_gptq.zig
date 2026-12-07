@@ -10,7 +10,7 @@ pub const usage =
     \\       zn quant --gptq --bitplane [--rotate] --errors JSON --model DIR --text FILE... [options]
     \\       zn quant --probe LAYER --model DIR --text FILE... [--samples N] [--down-bits 4,6,8] [options]
     \\  options: [--tokens N] [--threads N] [--gpu auto|off|N] [--damp X] [--prior X] [--min-tokens N]
-    \\           [--refine] [--refine-passes N]
+    \\           [--refine] [--refine-passes N] [--scale-tune] [--gptaq] [--balance M]
     \\           [--errors JSON] [--err-samples N (32)]
     \\  GPTQ with per-expert Hessians from a teacher-forced layer-major walk over the text
     \\  (each layer's inputs come from the original weights). Never calibrate on the KL text.
@@ -18,6 +18,11 @@ pub const usage =
     \\  --probe compares imatrix rounding with GPTQ on one layer (held-out output error).
     \\  --refine: after GPTQ, move codes by a level and refit scales where that lowers the
     \\  output error on the calibration tokens (2 passes, or --refine-passes N).
+    \\  --scale-tune: then refit each row's scales jointly, codes fixed (kept where lower).
+    \\  --gptaq: down from the quantized gate_up's outputs, original targets (judged on a
+    \\  held-back quarter of each expert's tokens; kept where lower).
+    \\  --balance M: walk M x --tokens, each expert capped at twice its mean share of
+    \\  --tokens, so rarely routed experts see more tokens (walk time x M).
     \\  --alloc: each layer's formats, a `zn alloc` plan or "GU,DN" (bp2|bp3|q4|q8) for all.
     \\  --errors: every format's held-out error per layer, for `zn alloc` (alone: no file).
     \\
@@ -44,10 +49,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var o: gl.Options = .{ .release = true };
     var alloc: ?[]const u8 = null;
     var errors: ?[]const u8 = null;
+    var balance: usize = 1;
     var rest: std.ArrayList([]const u8) = .empty;
     for (args) |a| {
         if (std.mem.eql(u8, a, "--bitplane")) bitplane = true else if (std.mem.eql(u8, a, "--rotate")) {
             o.rot_seed = engine.rot.default_seed;
+        } else if (std.mem.eql(u8, a, "--scale-tune")) {
+            o.scale_tune = true;
+        } else if (std.mem.eql(u8, a, "--gptaq")) {
+            o.gptaq = true;
         } else if (std.mem.eql(u8, a, "--refine")) {
             if (o.refine == 0) o.refine = 2;
         } else if (!std.mem.eql(u8, a, "--gptq")) try rest.append(arena, a);
@@ -93,6 +103,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             o.refine = std.fmt.parseInt(u8, v, 10) catch return bad(out);
         } else if (eq(a, "--min-tokens")) {
             o.min_tokens = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (eq(a, "--balance")) {
+            balance = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (eq(a, "--alloc")) {
             alloc = v;
         } else if (eq(a, "--errors")) {
@@ -116,7 +128,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (probe) |li| if (li >= model.layers.len) return bad(out);
     const tok_json = load.readFirst(io, arena, dir.?, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
-    const ids = try @import("texts.zig").load(io, arena, &tok, texts.items, tokens, "quant", out) orelse return fail(out);
+    if (balance == 0 or balance > 16) return bad(out);
+    // --balance M: M times the tokens, each expert capped at twice its mean share of --tokens
+    const ids = try @import("texts.zig").load(io, arena, &tok, texts.items, tokens * balance, "quant", out) orelse return fail(out);
+    if (balance > 1) o.cap = 2 * tokens * model.cfg.top_k / model.cfg.num_experts;
     const n = ids.len;
 
     var st = try engine.State.init(gpa, &model);
