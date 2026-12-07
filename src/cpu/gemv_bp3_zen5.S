@@ -1,5 +1,7 @@
 // Zen 5 x86-64 AVX-512 + GFNI + VNNI 3-bit bitplane GEMV
-// ABI: rdi=mat, rsi=aq, rdx=sum_a, xmm0=act_scale, rcx=out_y
+// ABI: rdi=mat, rsi=aq, rdx=sum_a, rcx=act_scale, r8=out_y
+// Per-64 activation scales: steps 0-7 and 8-15 of a group sum apart (lo, hi), worked on as
+// 16 lanes (rows 0-7 lo, rows 0-7 hi); y = lo + hi at the end, as the C oracle.
 
     .section .rodata
     .align 64
@@ -14,12 +16,19 @@
     .quad 0x8040201008040201
 .Lconst_3p5:
     .long 0x40600000
+    .align 64
+.Lev_idx:   // even dwords of two vectors
+    .long 0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30
+.Lod_idx:   // odd dwords of two vectors
+    .long 1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31
+.Ldup_idx:  // [v0 x8, v1 x8]
+    .long 0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1
 
     .text
     .globl quarry_gemv_bp3_zen5_asm
     .type quarry_gemv_bp3_zen5_asm, @function
 
-.macro BP3_STEP4 p0, p1, p2, p3, off
+.macro BP3_STEP4 p0, p1, p2, p3, off, act, a0, a1, a2, a3
     vbroadcasti128  \off(\p0), %ymm0
     vbroadcasti128  (\off+12)(\p0), %ymm4
     vbroadcasti128  \off(\p1), %ymm1
@@ -44,18 +53,41 @@
     vgf2p8affineqb  $0, %zmm2, %zmm17, %zmm2
     vgf2p8affineqb  $0, %zmm3, %zmm17, %zmm3
 
-    vpdpbusd        %zmm18, %zmm0, %zmm20
-    vpdpbusd        %zmm18, %zmm1, %zmm21
-    vpdpbusd        %zmm18, %zmm2, %zmm22
-    vpdpbusd        %zmm18, %zmm3, %zmm23
+    vpdpbusd        \act, %zmm0, \a0
+    vpdpbusd        \act, %zmm1, \a1
+    vpdpbusd        \act, %zmm2, \a2
+    vpdpbusd        \act, %zmm3, \a3
 .endm
 
-.macro FOLD8 acc, tmp, out
-    vpshufd         $0xB1, \acc, \tmp
-    vpaddd          \acc, \tmp, \tmp
-    vpsrad          $5, \tmp, \tmp
-    vpmovqd         \tmp, \out
-    vcvtdq2ps       \out, \out
+// 16 dots (lo rows, hi rows) as floats in t1; clobbers lo
+.macro FOLD16 lo, hi, t1
+    vmovdqa64       \lo, \t1
+    vpermt2d        \hi, %zmm30, \t1
+    vpermt2d        \hi, %zmm19, \lo
+    vpaddd          \lo, \t1, \t1
+    vpsrad          $5, \t1, \t1
+    vcvtdq2ps       \t1, \t1
+.endm
+
+// group g = rbp: zmm28 = act scales, zmm13 = sums (16 lanes); clobbers rax, zmm12
+.macro GROUP_ACT
+    movq            80(%rsp), %rax
+    vmovq           (%rax, %rbp, 8), %xmm12
+    vpermd          %zmm12, %zmm31, %zmm28
+    movq            16(%rsp), %rax
+    vmovq           (%rax, %rbp, 8), %xmm12
+    vcvtdq2ps       %xmm12, %xmm12
+    vpermd          %zmm12, %zmm31, %zmm13
+.endm
+
+// y += (as ws) (tf - off), ws from the 8 f16 at sp
+.macro ACC16 sp, tf, off, y, t
+    vbroadcasti128  \sp, %ymm\t
+    vcvtph2ps       %ymm\t, %zmm\t
+    vmulps          %zmm28, %zmm\t, %zmm\t
+    vsubps          \off, \tf, \tf
+    vmulps          \tf, %zmm\t, %zmm\t
+    vaddps          %zmm\t, \y, \y
 .endm
 
     .align 32
@@ -71,7 +103,8 @@ quarry_gemv_bp3_zen5_asm:
     movq    %rdi, 0(%rsp)
     movq    %rsi, 8(%rsp)
     movq    %rdx, 16(%rsp)
-    movq    %rcx, 24(%rsp)
+    movq    %r8, 24(%rsp)
+    movq    %rcx, 80(%rsp)
 
     movq    0(%rdi), %rax       // rows
     movq    16(%rdi), %r12      // n_groups
@@ -97,8 +130,9 @@ quarry_gemv_bp3_zen5_asm:
 
     vmovdqa64    .Lshuf_8x8(%rip), %zmm16
     vpbroadcastq .Lbit_select(%rip), %zmm17
-    vbroadcastss %xmm0, %ymm28
-    vbroadcastss .Lconst_3p5(%rip), %ymm29
+    vmovdqa64    .Lev_idx(%rip), %zmm30
+    vmovdqa64    .Lod_idx(%rip), %zmm19
+    vmovdqa64    .Ldup_idx(%rip), %zmm31
 
     xorl    %eax, %eax
     movq    %rax, 72(%rsp)      // rt = 0
@@ -126,10 +160,10 @@ quarry_gemv_bp3_zen5_asm:
     leaq    (%rdi, %rdx), %rbx
     leaq    (%rbx, %rdx), %rcx
 
-    vxorps  %xmm24, %xmm24, %xmm24
-    vxorps  %xmm25, %xmm25, %xmm25
-    vxorps  %xmm26, %xmm26, %xmm26
-    vxorps  %xmm27, %xmm27, %xmm27
+    vpxord  %zmm24, %zmm24, %zmm24
+    vpxord  %zmm25, %zmm25, %zmm25
+    vpxord  %zmm26, %zmm26, %zmm26
+    vpxord  %zmm27, %zmm27, %zmm27
 
     movq    8(%rsp), %rsi
     xorl    %ebp, %ebp
@@ -140,56 +174,51 @@ quarry_gemv_bp3_zen5_asm:
     vpxord  %zmm21, %zmm21, %zmm21
     vpxord  %zmm22, %zmm22, %zmm22
     vpxord  %zmm23, %zmm23, %zmm23
+    vpxord  %zmm8, %zmm8, %zmm8
+    vpxord  %zmm9, %zmm9, %zmm9
+    vpxord  %zmm10, %zmm10, %zmm10
+    vpxord  %zmm11, %zmm11, %zmm11
 
-    // Compact 2-step loop (8 iters) fits 100% inside Zen 5 Op Cache
+    // steps 0-7 into lo, 8-15 into hi, 2 an iteration
     xorl    %eax, %eax
     .align 16
-.Ltile4_s:
+.Ltile4_lo:
     vpbroadcastq 0(%rsi, %rax, 8), %zmm18
-    BP3_STEP4 %r8, %r9, %r10, %r11, 0
+    BP3_STEP4 %r8, %r9, %r10, %r11, 0, %zmm18, %zmm20, %zmm21, %zmm22, %zmm23
     vpbroadcastq 8(%rsi, %rax, 8), %zmm18
-    BP3_STEP4 %r8, %r9, %r10, %r11, 24
+    BP3_STEP4 %r8, %r9, %r10, %r11, 24, %zmm18, %zmm20, %zmm21, %zmm22, %zmm23
+    addq    $48, %r8
+    addq    $48, %r9
+    addq    $48, %r10
+    addq    $48, %r11
+    addq    $2, %rax
+    cmpq    $8, %rax
+    jb      .Ltile4_lo
+    .align 16
+.Ltile4_hi:
+    vpbroadcastq 0(%rsi, %rax, 8), %zmm18
+    BP3_STEP4 %r8, %r9, %r10, %r11, 0, %zmm18, %zmm8, %zmm9, %zmm10, %zmm11
+    vpbroadcastq 8(%rsi, %rax, 8), %zmm18
+    BP3_STEP4 %r8, %r9, %r10, %r11, 24, %zmm18, %zmm8, %zmm9, %zmm10, %zmm11
     addq    $48, %r8
     addq    $48, %r9
     addq    $48, %r10
     addq    $48, %r11
     addq    $2, %rax
     cmpq    $16, %rax
-    jb      .Ltile4_s
+    jb      .Ltile4_hi
 
-    FOLD8   %zmm20, %zmm0, %ymm4
-    FOLD8   %zmm21, %zmm1, %ymm5
-    FOLD8   %zmm22, %zmm2, %ymm6
-    FOLD8   %zmm23, %zmm3, %ymm7
+    GROUP_ACT
+    vmulps  .Lconst_3p5(%rip){1to16}, %zmm13, %zmm29
 
-    movq    16(%rsp), %rax
-    vcvtsi2ssl (%rax, %rbp, 4), %xmm8, %xmm8
-    vbroadcastss %xmm8, %ymm8
-    vmulps  %ymm29, %ymm8, %ymm8
-
-    vcvtph2ps (%rdi), %ymm9
-    vmulps  %ymm28, %ymm9, %ymm9
-    vsubps  %ymm8, %ymm4, %ymm4
-    vmulps  %ymm4, %ymm9, %ymm9
-    vaddps  %ymm9, %ymm24, %ymm24
-
-    vcvtph2ps (%rbx), %ymm10
-    vmulps  %ymm28, %ymm10, %ymm10
-    vsubps  %ymm8, %ymm5, %ymm5
-    vmulps  %ymm5, %ymm10, %ymm10
-    vaddps  %ymm10, %ymm25, %ymm25
-
-    vcvtph2ps (%rcx), %ymm11
-    vmulps  %ymm28, %ymm11, %ymm11
-    vsubps  %ymm8, %ymm6, %ymm6
-    vmulps  %ymm6, %ymm11, %ymm11
-    vaddps  %ymm11, %ymm26, %ymm26
-
-    vcvtph2ps (%rcx, %rdx), %ymm12
-    vmulps  %ymm28, %ymm12, %ymm12
-    vsubps  %ymm8, %ymm7, %ymm7
-    vmulps  %ymm7, %ymm12, %ymm12
-    vaddps  %ymm12, %ymm27, %ymm27
+    FOLD16  %zmm20, %zmm8, %zmm4
+    ACC16   (%rdi), %zmm4, %zmm29, %zmm24, 14
+    FOLD16  %zmm21, %zmm9, %zmm5
+    ACC16   (%rbx), %zmm5, %zmm29, %zmm25, 15
+    FOLD16  %zmm22, %zmm10, %zmm6
+    ACC16   (%rcx), %zmm6, %zmm29, %zmm26, 14
+    FOLD16  %zmm23, %zmm11, %zmm7
+    ACC16   (%rcx, %rdx), %zmm7, %zmm29, %zmm27, 15
 
     // r8..r11 already advanced +384 (8 * 48) in .Ltile4_s
     addq    $16, %rdi
@@ -203,10 +232,18 @@ quarry_gemv_bp3_zen5_asm:
     movq    72(%rsp), %rax
     movq    24(%rsp), %rdi
     shlq    $5, %rax
-    vmovups %ymm24, 0(%rdi, %rax)
-    vmovups %ymm25, 32(%rdi, %rax)
-    vmovups %ymm26, 64(%rdi, %rax)
-    vmovups %ymm27, 96(%rdi, %rax)
+    vextractf64x4 $1, %zmm24, %ymm0
+    vaddps  %ymm0, %ymm24, %ymm0
+    vmovups %ymm0, 0(%rdi, %rax)
+    vextractf64x4 $1, %zmm25, %ymm1
+    vaddps  %ymm1, %ymm25, %ymm1
+    vmovups %ymm1, 32(%rdi, %rax)
+    vextractf64x4 $1, %zmm26, %ymm2
+    vaddps  %ymm2, %ymm26, %ymm2
+    vmovups %ymm2, 64(%rdi, %rax)
+    vextractf64x4 $1, %zmm27, %ymm3
+    vaddps  %ymm3, %ymm27, %ymm3
+    vmovups %ymm3, 96(%rdi, %rax)
 
     addq    $4, 72(%rsp)
     jmp     .Ltile4
@@ -231,12 +268,13 @@ quarry_gemv_bp3_zen5_asm:
     imulq   64(%rsp), %r9
     addq    %r9, %rbx
 .Ltail_noz:
-    vxorps  %xmm24, %xmm24, %xmm24
+    vpxord  %zmm24, %zmm24, %zmm24
     movq    8(%rsp), %rsi
     xorl    %ebp, %ebp
 
 .Ltail_g:
     vpxord  %zmm20, %zmm20, %zmm20
+    vpxord  %zmm8, %zmm8, %zmm8
     xorl    %ecx, %ecx
     movq    %r8, %r10
 .Ltail_s:
@@ -249,30 +287,34 @@ quarry_gemv_bp3_zen5_asm:
     vpdpbusd        %zmm18, %zmm0, %zmm20
     addq    $24, %r10
     incq    %rcx
-    cmpq    $16, %rcx
+    cmpq    $8, %rcx
     jb      .Ltail_s
+.Ltail_s2:
+    vpbroadcastq (%rsi, %rcx, 8), %zmm18
+    vbroadcasti128  0(%r10), %ymm0
+    vbroadcasti128  12(%r10), %ymm1
+    vinserti64x4    $1, %ymm1, %zmm0, %zmm0
+    vpshufb         %zmm16, %zmm0, %zmm0
+    vgf2p8affineqb  $0, %zmm0, %zmm17, %zmm0
+    vpdpbusd        %zmm18, %zmm0, %zmm8
+    addq    $24, %r10
+    incq    %rcx
+    cmpq    $16, %rcx
+    jb      .Ltail_s2
 
-    FOLD8   %zmm20, %zmm0, %ymm4
-
-    movq    16(%rsp), %rax
-    vcvtsi2ssl (%rax, %rbp, 4), %xmm8, %xmm8
-    vbroadcastss %xmm8, %ymm8
-
-    vcvtph2ps (%rdi), %ymm9
-    vmulps  %ymm28, %ymm9, %ymm9
-
+    FOLD16  %zmm20, %zmm8, %zmm4
+    GROUP_ACT
     testq   %rbx, %rbx
     jnz     .Ltail_asym
-    vmulps  %ymm29, %ymm8, %ymm10
+    vmulps  .Lconst_3p5(%rip){1to16}, %zmm13, %zmm10
     jmp     .Ltail_acc
 .Ltail_asym:
-    vcvtph2ps (%rbx), %ymm10
-    vmulps  %ymm8, %ymm10, %ymm10
+    vbroadcasti128  (%rbx), %ymm10
+    vcvtph2ps       %ymm10, %zmm10
+    vmulps  %zmm13, %zmm10, %zmm10
     addq    $16, %rbx
 .Ltail_acc:
-    vsubps  %ymm10, %ymm4, %ymm4
-    vmulps  %ymm4, %ymm9, %ymm9
-    vaddps  %ymm9, %ymm24, %ymm24
+    ACC16   (%rdi), %zmm4, %zmm10, %zmm24, 9
 
     addq    $384, %r8
     addq    $16, %rdi
@@ -288,6 +330,8 @@ quarry_gemv_bp3_zen5_asm:
     movq    24(%rsp), %rdi
     leaq    (%rdi, %rax, 4), %rdi
 
+    vextractf64x4 $1, %zmm24, %ymm0
+    vaddps  %ymm0, %ymm24, %ymm24
     cmpq    $8, %rcx
     jb      .Ltail_mask
     vmovups %ymm24, (%rdi)

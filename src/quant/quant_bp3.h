@@ -36,10 +36,12 @@ void    quarry_bp3_quantize_matrix(const float *w, size_t rows, size_t cols, boo
                                    uint8_t *planes, uint16_t *scales, uint16_t *zeros);
 void    quarry_bp3_dequantize_matrix(const QuarryBp3Matrix *mat, float *out_w);
 float   quarry_quantize_act_i8(const float *x, size_t cols, int8_t *out_aq, int32_t *out_sum_a);
+/* BP3 / Q4 activations: sum and scale per 64 values, 2 * n_groups of each */
+void    zinc_quantize_act_g64(const float *x, size_t cols, int8_t *aq, int32_t *sum, float *scale);
 
-void quarry_gemv_bp3_oracle(const QuarryBp3Matrix *mat, const int8_t *aq, const int32_t *sum_a, float act_scale, float *out_y);
-void quarry_gemv_bp3_avx512(const QuarryBp3Matrix *mat, const int8_t *aq, const int32_t *sum_a, float act_scale, float *out_y);
-void quarry_gemv_bp3_zen5_asm(const QuarryBp3Matrix *mat, const int8_t *aq, const int32_t *sum_a, float act_scale, float *out_y);
+void quarry_gemv_bp3_oracle(const QuarryBp3Matrix *mat, const int8_t *aq, const int32_t *sum_a, const float *act_scale, float *out_y);
+void quarry_gemv_bp3_avx512(const QuarryBp3Matrix *mat, const int8_t *aq, const int32_t *sum_a, const float *act_scale, float *out_y);
+void quarry_gemv_bp3_zen5_asm(const QuarryBp3Matrix *mat, const int8_t *aq, const int32_t *sum_a, const float *act_scale, float *out_y);
 
 void quarry_fwht_f32_inplace(float *x, size_t n);
 void quarry_fwht_ortho_f32_inplace(float *x, size_t n);

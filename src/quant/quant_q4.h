@@ -34,7 +34,7 @@ typedef struct {
 void zinc_q4_quantize_matrix(const float *w, size_t rows, size_t cols, bool asym,
                               uint8_t *out_nibbles, uint16_t *out_scales, uint16_t *out_zeros);
 
-void zinc_gemv_q4_oracle(const ZincQ4Matrix *mat, const int8_t *aq, const int32_t *sum_a, float act_scale, float *out_y);
-void zinc_gemv_q4_avx512(const ZincQ4Matrix *mat, const int8_t *aq, const int32_t *sum_a, float act_scale, float *out_y);
+void zinc_gemv_q4_oracle(const ZincQ4Matrix *mat, const int8_t *aq, const int32_t *sum_a, const float *act_scale, float *out_y);
+void zinc_gemv_q4_avx512(const ZincQ4Matrix *mat, const int8_t *aq, const int32_t *sum_a, const float *act_scale, float *out_y);
 
 #endif
