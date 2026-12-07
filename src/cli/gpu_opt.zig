@@ -2,7 +2,6 @@ const std = @import("std");
 const engine = @import("../engine/model.zig");
 const hal = @import("../gpu/hal.zig");
 const plan = @import("plan.zig");
-const config = @import("../config.zig");
 const tc = engine.trunk_cache;
 
 /// `--gpu auto|off|N`. auto: GPU 0 if there is one, else the CPU (and it says so).
@@ -65,22 +64,11 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
 }
 
 /// The converted trunk on disk (trunk_cache.zig) for the checkpoint load.model opened:
-/// ~/.zinc/cache/gpu, or ZINC_GPU_CACHE=DIR; =0 turns it off.
 fn openCache(gpa: std.mem.Allocator, model: *const engine.Model) ?*tc.Cache {
     const ck = tc.source orelse return null;
-    if (ck.mappings.items.len == 0 or @import("builtin").is_test) return null;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const env = if (std.c.getenv("ZINC_GPU_CACHE")) |v| std.mem.span(v) else "";
-    if (std.mem.eql(u8, env, "0")) return null;
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dir = if (env.len > 0) env else blk: {
-        const home = std.mem.span(std.c.getenv("HOME") orelse return null);
-        break :blk std.fmt.bufPrint(&buf, "{s}/{s}/cache/gpu", .{ home, config.dataDirName(io, home) }) catch return null;
-    };
     var h = std.hash.Wyhash.init(ck.ident);
     h.update(std.mem.asBytes(&engine.xfile.fingerprint(model)));
-    const bases: []const []const u8 = @ptrCast(ck.mappings.items);
-    return tc.Cache.open(gpa, io, dir, h.final(), bases) catch null;
+    return tc.openDefault(gpa, ck, h.final());
 }
 
 fn closeCache(gpu: *engine.Gpu, out: *std.Io.Writer) void {

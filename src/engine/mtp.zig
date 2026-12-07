@@ -7,6 +7,7 @@ const sampler = @import("../tok/sampler.zig");
 const prefill = @import("prefill.zig");
 const qmat = @import("qmat.zig");
 const quantize = @import("quantize.zig");
+const trunk_cache = @import("trunk_cache.zig");
 
 pub const Mtp = struct {
     decoder: engine.Model,
@@ -87,6 +88,11 @@ pub const Mtp = struct {
     /// The head's routed experts as 4-bit rows (group 64) in RAM: ~0.4 GB read 8 experts a
     /// draft at a quarter of the BF16 bytes, instead of 1.6 GB of mapped BF16 pages.
     pub fn quantizeExperts(self: *Mtp) !void {
+        return self.quantizeExpertsCached(null);
+    }
+
+    /// quantizeExperts through the cache: the 4-bit rows made once, then read.
+    pub fn quantizeExpertsCached(self: *Mtp, cache: ?*trunk_cache.Cache) !void {
         const m = &self.decoder.layers[0].moe;
         if (m.q_gate_up != null or m.gate_up.rows == 0) return;
         const fmt: qmat.Format = .{ .bits = 4, .levels = 16, .group = 64 };
@@ -110,8 +116,12 @@ pub const Mtp = struct {
                     }
                 }
             };
-            var job: Job = .{ .w = w, .buf = buf, .rb = rb, .fmt = fmt };
-            if (self.state.pool) |pl| pl.run(256, &job, Job.work) else for (0..256) |t| Job.work(&job, t);
+            const key = if (cache) |c| c.key(w, .q4, 64) else null;
+            if (if (key) |k| cache.?.get(k, buf.len) else null) |b| @memcpy(buf, b) else {
+                var job: Job = .{ .w = w, .buf = buf, .rb = rb, .fmt = fmt };
+                if (self.state.pool) |pl| pl.run(256, &job, Job.work) else for (0..256) |t| Job.work(&job, t);
+                if (key) |k| cache.?.put(k, buf);
+            }
             try self.owned.append(gpa, buf);
             q.* = .{ .fmt = fmt, .rows = w.rows, .cols = w.cols, .data = buf };
         }

@@ -14,10 +14,25 @@ const Header = extern struct { magic: [4]u8 = "ZNTC".*, version: u32 = version, 
 const Entry = extern struct { key: u64, off: u64, len: u64 };
 
 /// What upload stores for a matrix.
-pub const Kind = enum(u8) { raw = 'r', q8 = 'q' };
+pub const Kind = enum(u8) { raw = 'r', q8 = 'q', q4 = '4' };
 
 /// The checkpoint the next gpu_opt.setup uploads from (load.model and serve set it).
 pub var source: ?*const @import("checkpoint.zig").Checkpoint = null;
+
+/// The cache in ~/.zinc/cache/gpu (ZINC_GPU_CACHE=DIR; =0: none) for `ck`'s files, as `id`.
+pub fn openDefault(gpa: std.mem.Allocator, ck: *const @import("checkpoint.zig").Checkpoint, id: u64) ?*Cache {
+    if (ck.mappings.items.len == 0 or @import("builtin").is_test) return null;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const env = if (std.c.getenv("ZINC_GPU_CACHE")) |v| std.mem.span(v) else "";
+    if (std.mem.eql(u8, env, "0")) return null;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = if (env.len > 0) env else blk: {
+        const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+        break :blk std.fmt.bufPrint(&buf, "{s}/{s}/cache/gpu", .{ home, @import("../config.zig").dataDirName(io, home) }) catch return null;
+    };
+    const bases: []const []const u8 = @ptrCast(ck.mappings.items);
+    return Cache.open(gpa, io, dir, id, bases) catch null;
+}
 
 pub const Stats = struct { hits: u64 = 0, misses: u64 = 0, read: u64 = 0, written: u64 = 0 };
 
@@ -187,7 +202,7 @@ pub const Cache = struct {
 };
 
 /// Keep the newest `keep` cache files in `dir` (each is the size of the trunk).
-const keep = 2;
+const keep = 3; // a trunk, an MTP head's experts, one more
 
 fn prune(io: std.Io, a: std.mem.Allocator, dir: []const u8, current: []const u8) void {
     var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return;

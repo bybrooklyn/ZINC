@@ -34,6 +34,7 @@ fn bytes(a: std.mem.Allocator, c: ?*tc.Cache, k: Case) ![]u8 {
     const b = switch (k.kind) {
         .q8 => try tc.q8Rows(a, c, k.ms, k.gl, Gpu.q8gRowBytes(k.ms[0].cols, k.gl), &hold),
         .raw => try tc.rawBytes(a, c, k.ms, &hold),
+        .q4 => unreachable,
     };
     return a.dupe(u8, b);
 }
@@ -160,5 +161,38 @@ test "trunk cache: conversion and cached-read speed (ZINC_BENCH_STARTUP=1)" {
         if (hold) |h| a.free(h);
         c.finish();
         std.debug.print("{s}: {d:.3} s for {d} MiB bf16 ({d})\n", .{ if (pass == 0) "convert+write" else "cached read", @as(f64, @floatFromInt(t1 - t0)) / 1e9, base.len >> 20, sum & 1 });
+    }
+}
+
+test "trunk cache: an MTP head's cached 4-bit experts equal freshly made ones" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var base_ckpt = model_zig.Checkpoint.init(gpa);
+    defer base_ckpt.deinit();
+    try base_ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &base_ckpt, tiny.config);
+    defer model.deinit();
+    const file = try @import("mtp.zig").tinyMtpFile(arena.allocator(), model.cfg);
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(file);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}/gpu", .{tmp.sub_path});
+    var heads: [3]model_zig.Mtp = undefined;
+    for (&heads) |*h| h.* = try model_zig.Mtp.init(gpa, &model, &ckpt);
+    defer for (&heads) |*h| h.deinit();
+    try heads[0].quantizeExperts();
+    for (heads[1..], 0..) |*h, pass| {
+        const c = try tc.Cache.open(gpa, testing.io, dir, 9, &.{file});
+        defer c.deinit();
+        try h.quantizeExpertsCached(c);
+        c.finish();
+        try testing.expectEqual(@as(u64, if (pass == 0) 0 else 2), c.stats.hits);
+        const want = heads[0].decoder.layers[0].moe;
+        const got = h.decoder.layers[0].moe;
+        try testing.expectEqualSlices(u8, want.q_gate_up.?.data, got.q_gate_up.?.data);
+        try testing.expectEqualSlices(u8, want.q_down.?.data, got.q_down.?.data);
     }
 }

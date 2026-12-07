@@ -259,7 +259,16 @@ pub const Mtp = struct {
         self.head = try engine.Mtp.init(gpa, model, &self.ckpt.?);
         self.head.?.setPool(pool);
         // 4-bit routed experts in RAM (ZINC_MTP_BF16=1: the mapped BF16 ones)
-        if (std.c.getenv("ZINC_MTP_BF16") == null) try self.head.?.quantizeExperts();
+        // (made once: later starts read them from ~/.zinc/cache/gpu)
+        if (std.c.getenv("ZINC_MTP_BF16") == null) {
+            const ck = &self.ckpt.?;
+            const cache = engine.trunk_cache.openDefault(gpa, ck, std.hash.Wyhash.hash(ck.ident, "mtp 4-bit experts"));
+            defer if (cache) |c| {
+                c.finish();
+                c.deinit();
+            };
+            try self.head.?.quantizeExpertsCached(cache);
+        }
         if (gpu) |g| self.head.?.useGpu(g);
         self.drafter = try engine.spec.MtpDrafter.init(gpa, &self.head.?);
         // ZINC_SPEC_MIN_ACCEPT=0.5: plain steps while fewer drafts are accepted (default off)
