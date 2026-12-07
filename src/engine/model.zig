@@ -53,6 +53,7 @@ pub const bpx = @import("bpx.zig");
 pub const rot = @import("rot.zig");
 pub const devstep = @import("devstep.zig");
 pub const ttft = @import("ttft.zig");
+const filemap = @import("filemap.zig");
 pub const calib = @import("calib.zig");
 pub const gptq_layer = @import("gptq_layer.zig");
 pub const xerr = @import("xerr.zig");
@@ -253,8 +254,14 @@ pub const Model = struct {
                     diag.set("checkpoint has no n-gram embedding shards for layer {d}", .{li});
                     return checkpoint.Error.MissingTensor;
                 }
-                for (shards.items) |sh| sh.randomAccess();
-                for (tables.items) |t| t.randomAccess();
+                for (shards.items) |sh| {
+                    sh.randomAccess();
+                    filemap.droppable(sh.data);
+                }
+                for (tables.items) |t| {
+                    t.randomAccess();
+                    filemap.droppable(t.data);
+                }
                 const total_rows = rows_per_shard * n_shards;
                 if (offs[n_heads - 1] + sizes[n_heads - 1] > total_rows) return checkpoint.Error.ShapeMismatch;
 

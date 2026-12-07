@@ -47,6 +47,11 @@ test "PLE rows copied into the cache leave the page cache (mincore); others stay
     p.tables = &.{};
     p.rows_per_shard = rows;
     p.shards[0].randomAccess();
+    const before = ple.rowBytes(&p, 9);
+    std.mem.doNotOptimizeAway(before[0]);
+    ple.dropRow(&p, 9); // not marked droppable yet: kept
+    try testing.expectEqual(@as(usize, 1), try resident(before));
+    @import("filemap.zig").droppable(map);
     const a_row = ple.rowBytes(&p, 5);
     const b_row = ple.rowBytes(&p, 40);
     std.mem.doNotOptimizeAway(a_row[0] ^ a_row[a_row.len - 1] ^ b_row[0] ^ b_row[b_row.len - 1]);

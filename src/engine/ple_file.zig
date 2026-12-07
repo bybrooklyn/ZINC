@@ -73,6 +73,7 @@ pub fn use(a: std.mem.Allocator, p: *ple.Ple, bytes: []const u8, want: Header) !
         for (shards, 0..) |*m, s| {
             m.* = .{ .enc = p.shards[0].enc, .rows = h.rows_per_shard, .cols = h.row_dim, .data = body[s * per ..][0..per] };
             m.randomAccess();
+            @import("filemap.zig").droppable(m.data);
         }
         p.shards = shards;
         return;
@@ -82,6 +83,7 @@ pub fn use(a: std.mem.Allocator, p: *ple.Ple, bytes: []const u8, want: Header) !
     for (ts, 0..) |*t, s| {
         t.* = rowq.Table.init(codec, h.rows_per_shard, h.row_dim, body[s * per ..][0..per]) catch return error.Mismatch;
         t.randomAccess();
+        @import("filemap.zig").droppable(t.data);
     }
     p.tables = ts;
     p.shards = &.{};
