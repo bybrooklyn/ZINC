@@ -4,6 +4,7 @@ const qwen4 = @import("../qwen4/model.zig");
 const load = @import("load.zig");
 const gpu_opt = @import("gpu_opt.zig");
 const kld = @import("kld.zig");
+const config = @import("../config.zig");
 pub const check = @import("gate_check.zig");
 pub const report = @import("gate_report.zig");
 
@@ -12,7 +13,7 @@ const usage =
     \\                [--thresholds FILE] [--threads N] [--gpu auto|off|N]
     \\  Compares the model with each REFS/<set>.logits (from q4z kld --save) and judges
     \\  KL, top-1 and top-5 against the thresholds (docs/04's gates by default).
-    \\  Exit 0: passed (targets may be missed), 2: a hard fail, 1: usage, 4: cannot run.
+    \\  Exit 0: passed (targets may be missed), 3: a hard fail, 1: usage, 4: cannot run.
     \\
 ;
 
@@ -162,7 +163,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.print("report: {s}\n", .{p});
     }
     try out.flush();
-    return if (rep.verdict == .fail) 2 else 0;
+    return if (rep.verdict == .fail) @backingInt(config.ExitCode.gate_failed) else 0;
 }
 
 fn bad(out: *std.Io.Writer) !u8 {

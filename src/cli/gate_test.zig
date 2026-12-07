@@ -217,6 +217,6 @@ test "q4z gate on disk: exit 0 with the sets it has, 2 when the default four are
     try testing.expectEqual(@as(usize, 2), doc.object.get("sets").?.array.items.len);
 
     out.clearRetainingCapacity();
-    try testing.expectEqual(@as(u8, 2), try gate.run(io, gpa, a, &common, &out.writer));
+    try testing.expectEqual(@as(u8, 3), try gate.run(io, gpa, a, &common, &out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "missing set 'tools': FAIL") != null);
 }

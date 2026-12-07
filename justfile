@@ -89,7 +89,7 @@ gate-refs tokens="512": build
     mkdir -p {{gate_refs}}
     for t in tools/gate/*.txt; do {{bin}} kld --model {{model}} --text $t --save {{gate_refs}}/$(basename $t .txt).logits --tokens {{tokens}} || exit 1; done
 
-# (real model) the quality gate on the experts file; exit 2 on a hard fail (docs/04)
+# (real model) the quality gate on the experts file; exit 3 on a hard fail (docs/04)
 gate: build
     #!/usr/bin/env bash
     set -o pipefail
