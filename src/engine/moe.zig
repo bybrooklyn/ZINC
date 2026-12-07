@@ -303,7 +303,10 @@ pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *c
         for (0..ne) |j| {
             const g = b.gu[j * 2 * I ..][0 .. 2 * I];
             for (b.act[j * I ..][0..I], g[0..I], g[I..]) |*a, gv, u| a.* = silu(gv) * u;
-            if (st.calib) |cb| cb.addDown(li, e, b.act[j * I ..][0..I]);
+            if (st.calib) |cb| {
+                cb.addDown(li, e, b.act[j * I ..][0..I]);
+                cb.addDownWeighted(li, e, b.wts[slots[j]], b.act[j * I ..][0..I]);
+            }
         }
         if (st.collect) |h| h.expert(h.ctx, e, slots, b.xs[0 .. ne * H], b.act[0 .. ne * I]);
         projectExpert(st, wdn.rowsView(e * H, H), ne, b.act[0 .. ne * I], b.ys[0 .. ne * H]);
