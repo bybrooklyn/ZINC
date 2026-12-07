@@ -17,7 +17,7 @@ const Image = @import("../engine/session.zig").Image;
 /// What every slot's Session gets (serve's settings).
 pub const Settings = struct {
     pool: ?*engine.Pool = null,
-    max_context: usize = 32768,
+    max_context: usize = 1 << 20,
     speculative: ?engine.spec.Options = null,
     lookup_depth: usize = 0,
     disk: @FieldType(Session, "disk") = null,
@@ -305,25 +305,27 @@ fn stateBytes(s: *const Session) usize {
     return if (s.snap != null) 2 * n else n;
 }
 
-/// Bytes one conversation of `ctx` tokens holds: BF16 K and V of every attention layer,
-/// plus the recurrent state twice (the snapshot's copy).
+/// Bytes one conversation of `ctx` tokens holds: BF16 K and V and the index keys of every
+/// attention layer, plus the recurrent state twice (the snapshot's copy).
 pub fn perConversation(model: *const engine.Model, ctx: usize) usize {
-    const c = &model.cfg;
-    var kv: usize = 0;
-    var rec: usize = 0;
-    const cd = 2 * c.num_k_heads * c.k_head_dim + c.num_v_heads * c.v_head_dim;
-    for (model.layers) |l| switch (l.kind) {
-        .indexed_attention => kv += 2 * 2 * c.num_kv_heads * c.head_dim,
-        .linear_attention => rec += (c.num_v_heads * c.k_head_dim * c.v_head_dim + (c.conv_kernel - 1) * cd) * @sizeOf(f32),
-    };
-    return ctx * kv + 2 * rec;
+    return ctx * engine.kv_room.tokenBytes(model, .bf16) + ctx * engine.kv_room.groupBytes(model) / @max(1, model.cfg.idx_group) + 2 * recurrentBytes(model);
 }
 
-/// The default budget: half the RAM free after loading, at least one full conversation,
-/// at most `n` of them.
+fn recurrentBytes(model: *const engine.Model) usize {
+    const c = &model.cfg;
+    const cd = 2 * c.num_k_heads * c.k_head_dim + c.num_v_heads * c.v_head_dim;
+    var rec: usize = 0;
+    for (model.layers) |l| if (l.kind == .linear_attention) {
+        rec += (c.num_v_heads * c.k_head_dim * c.v_head_dim + (c.conv_kernel - 1) * cd) * @sizeOf(f32);
+    };
+    return rec;
+}
+
+/// The default budget: half the RAM free after loading, at least one working-size
+/// conversation (placement.working), at most `n` of `ctx` (a cap, not a reservation).
 pub fn defaultBudget(model: *const engine.Model, ctx: usize, n: usize, avail: usize) usize {
-    const one = perConversation(model, ctx);
-    return std.math.clamp(avail / 2, one, one * @max(1, n));
+    const one = perConversation(model, @min(ctx, engine.placement.working));
+    return std.math.clamp(avail / 2, one, @max(one, perConversation(model, ctx) *| @max(1, n)));
 }
 
 /// availableRam, null when unknown.

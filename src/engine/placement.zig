@@ -1,9 +1,9 @@
 //! Where the weights and caches go, decided once from free VRAM, free RAM and the model's
 //! sizes. VRAM, in order: the int8 trunk, the GPU attention mirror for 16K tokens, the
 //! trunk's upgrade (bf16 > tiered > int8; real-model KL vs bf16 ~0.001 / 0.0167 / 0.027),
-//! the mirror for the rest of the context, the MTP head, whole layers of experts, then the
-//! expert cache. RAM: the experts' copy, the session slots, the
-//! PLE cache.
+//! the mirror for the rest of the working context, the MTP head, whole layers of experts,
+//! then the expert cache. RAM: the experts' copy, the session slots, the PLE cache.
+//! --ctx is a cap, not a reservation: everything is sized for min(ctx, working).
 const std = @import("std");
 
 pub const Tier = enum { int8, tiered, bf16 };
@@ -19,6 +19,9 @@ pub const ram_margin: u64 = 4 * GiB;
 pub const min_slots = 16;
 /// Context the attention mirror gets before the trunk goes above int8.
 pub const mirror_first = 16384;
+/// Context the plan sizes for when --ctx is larger: longer conversations put mirror layers
+/// on the CPU (attn_fit) and their KV grows in pages as it goes.
+pub const working = 32768;
 
 pub const Sizes = struct {
     trunk: [3]u64, // VRAM by Tier
@@ -53,7 +56,7 @@ pub const qwen4: Sizes = .{
 };
 
 pub const Want = struct {
-    ctx: usize = 32768,
+    ctx: usize = 1 << 20,
     sessions: usize = 1,
     mtp: bool = false,
     gpu_attn: bool = true,
@@ -86,7 +89,8 @@ pub const Plan = struct {
     trunk_fits: bool = true,
     attn_cap: usize = 0, // tokens the mirror may hold
     attn_bytes: u64 = 0,
-    attn_full: bool = false, // covers the whole context
+    attn_full: bool = false, // covers the working context
+    ctx: usize = 0, // the cap (--ctx)
     mtp_bytes: u64 = 0,
     xres_layers: usize = 0, // layers with every expert in VRAM (no CPU experts)
     xres_bytes: u64 = 0,
@@ -104,7 +108,7 @@ pub fn mirrorCap(n: usize, al: usize) usize {
 }
 
 pub fn plan(z: Sizes, free_vram: ?u64, free_ram: ?u64, w: Want) Plan {
-    var p: Plan = .{ .vram = free_vram, .ram = free_ram };
+    var p: Plan = .{ .vram = free_vram, .ram = free_ram, .ctx = w.ctx };
     if (free_vram) |v| vram(&p, z, v, w);
     if (free_ram) |r| ram(&p, z, r, w);
     return p;
@@ -114,7 +118,8 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
     // the mirror for the first 16K tokens comes before the trunk's upgrade (CPU attention
     // at 8K measured 37 tok/s against 50 on the GPU), the rest of the context after it
     const mirror = w.gpu_attn and z.mirror_tok > 0;
-    const first: u64 = if (mirror) mirrorCap(@min(w.ctx, mirror_first), z.mirror_align) * z.mirror_tok else 0;
+    const ctx = @min(w.ctx, working);
+    const first: u64 = if (mirror) mirrorCap(@min(ctx, mirror_first), z.mirror_align) * z.mirror_tok else 0;
     const fits = struct {
         fn f(trunk: u64, more: u64, free: u64) bool {
             return trunk + headroom + more <= free;
@@ -129,14 +134,14 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
     p.trunk_fits = p.trunk_bytes + headroom <= v;
     var left = v -| (p.trunk_bytes + headroom);
     if (mirror) {
-        const full = mirrorCap(w.ctx, z.mirror_align);
+        const full = mirrorCap(ctx, z.mirror_align);
         p.attn_cap = @min(full, std.mem.alignBackward(usize, @intCast(left / z.mirror_tok), z.mirror_align));
         p.attn_full = p.attn_cap == full;
         p.attn_bytes = p.attn_cap * z.mirror_tok;
         left -= p.attn_bytes;
     }
     if (w.mtp) {
-        const m = z.mtp_dense + mirrorCap(w.ctx, z.mirror_align) * z.mtp_tok;
+        const m = z.mtp_dense + mirrorCap(ctx, z.mirror_align) * z.mtp_tok;
         if (m <= left) {
             p.mtp_bytes = m;
             left -= m;
@@ -163,8 +168,10 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
 fn ram(p: *Plan, z: Sizes, r: u64, w: Want) void {
     p.experts_ram = w.experts_ram orelse (z.experts_file > 0 and z.experts_file + ram_margin <= r);
     const left = r -| ram_margin -| (if (p.experts_ram) z.experts_file else 0);
-    const one = w.ctx * z.conv_tok + z.conv_fixed;
-    p.session_bytes = std.math.clamp(left / 2, one, one * @max(1, w.sessions));
+    // half the spare RAM, at least one working conversation, at most n of --ctx
+    const one = @min(w.ctx, working) * z.conv_tok + z.conv_fixed;
+    const most = (w.ctx * z.conv_tok + z.conv_fixed) * @max(1, w.sessions);
+    p.session_bytes = std.math.clamp(left / 2, one, @max(one, most));
     p.ple_bytes = @min(w.ple, left -| p.session_bytes);
 }
 
@@ -173,7 +180,8 @@ pub fn format(p: Plan, out: *std.Io.Writer) !void {
     try out.writeAll("zn: plan:");
     if (p.vram) |v| {
         try out.print(" VRAM {d:.1} GiB free: trunk {t} {d:.2} GiB{s}", .{ gib(v), p.tier, gib(p.trunk_bytes), if (p.trunk_fits) "" else " (does not all fit)" });
-        if (p.attn_cap == 0) try out.writeAll(", attention on the CPU") else try out.print(", attention mirror {d}K tokens {d:.2} GiB{s}", .{ p.attn_cap / 1024, gib(p.attn_bytes), if (p.attn_full) "" else " (short of the context)" });
+        if (p.attn_cap == 0) try out.writeAll(", attention on the CPU") else try out.print(", attention mirror {d}K tokens {d:.2} GiB{s}", .{ p.attn_cap / 1024, gib(p.attn_bytes), if (p.attn_full) "" else " (short of the working context)" });
+        if (p.attn_cap > 0 and p.ctx > p.attn_cap) try out.print(" (longer: fewer layers on the GPU, then the CPU, up to {d}K)", .{p.ctx / 1024});
         if (p.mtp_bytes > 0) try out.print(", MTP {d:.2} GiB", .{gib(p.mtp_bytes)});
         if (p.xres_layers > 0) try out.print(", experts of {d} layer{s} resident {d:.2} GiB", .{ p.xres_layers, if (p.xres_layers == 1) "" else "s", gib(p.xres_bytes) });
         if (p.xcache_mb == 0) try out.writeAll(", no expert cache") else try out.print(", expert cache {d} MB ({d} a layer){s}", .{ p.xcache_mb, p.xcache_slots, if (p.xcache_pinned) " pinned" else "" });
@@ -239,7 +247,7 @@ test "owner: int8 trunk, the whole mirror, no expert cache; experts copied" {
 }
 
 test "collaborator: bf16 trunk, full mirror, MTP and ~22 layers of experts in VRAM" {
-    const p = plan(qwen4, collab_vram, 55 * GiB, .{ .sessions = 3, .mtp = true, .ple = 19 * GiB });
+    const p = plan(qwen4, collab_vram, 55 * GiB, .{ .ctx = 32768, .sessions = 3, .mtp = true, .ple = 19 * GiB });
     try t.expectEqual(Tier.bf16, p.tier);
     try t.expect(p.attn_full and p.mtp_bytes > 0);
     try t.expect(p.xres_layers >= 20 and p.xres_layers <= 24); // 396 MiB a layer as 4-bit rows
@@ -266,6 +274,21 @@ test "overrides: forced trunk, pinned cache, CPU attention, no GPU" {
     try t.expectEqual(@as(usize, 40), plan(qwen4, 48 * GiB, null, .{}).xres_layers);
     try t.expect(plan(qwen4, owner_vram, null, .{}).xres_layers <= 1); // what the mirror leaves
     try t.expectEqual(@as(usize, 0), f.xres_layers); // a pinned cache: none unless asked
+}
+
+test "a 1M cap plans what a 32K one does, within free RAM" {
+    for ([_]?u64{ owner_vram, collab_vram, null }) |v| for ([_]u64{ 20 * GiB, 55 * GiB }) |r| {
+        const a = plan(qwen4, v, r, .{ .ctx = 32768, .sessions = 3, .mtp = true });
+        const b = plan(qwen4, v, r, .{ .sessions = 3, .mtp = true });
+        try t.expectEqual(@as(usize, 1 << 20), b.ctx);
+        try t.expect(a.tier == b.tier and a.attn_cap == b.attn_cap and a.attn_full == b.attn_full);
+        try t.expect(a.mtp_bytes == b.mtp_bytes and a.xres_layers == b.xres_layers and a.xcache_mb == b.xcache_mb);
+        try t.expect(b.session_bytes >= a.session_bytes and b.session_bytes <= r);
+    };
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try format(plan(qwen4, owner_vram, null, .{}), &w);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "then the CPU, up to 1024K") != null);
 }
 
 test "mirror capacity follows attn_dev's growth; sizes parse" {

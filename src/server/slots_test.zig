@@ -281,6 +281,10 @@ test "slots: the default budget holds one conversation at least, n at most" {
     try testing.expectEqual(one, slots.defaultBudget(&t.model, 1024, 3, 0));
     try testing.expectEqual(3 * one, slots.defaultBudget(&t.model, 1024, 3, std.math.maxInt(usize)));
     try testing.expectEqual(2 * one, slots.defaultBudget(&t.model, 1024, 3, 4 * one));
+    // a 1M cap: half the free RAM, at least one working-size conversation, not 1M's worth
+    const work = slots.perConversation(&t.model, engine.placement.working);
+    try testing.expectEqual(work, slots.defaultBudget(&t.model, 1 << 20, 3, 0));
+    try testing.expectEqual(2 * work, slots.defaultBudget(&t.model, 1 << 20, 3, 4 * work));
 }
 
 test "slots: setBudget drops idle slots but the latest; the hook brackets requests" {
