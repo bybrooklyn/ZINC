@@ -1,4 +1,5 @@
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
 const gpu_opt = @import("gpu_opt.zig");
@@ -200,6 +201,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const f = try cwd.createFile(io, tmp, .{ .truncate = true });
     var ok = false;
     defer if (!ok) cwd.deleteFile(io, tmp) catch {};
+    try shutdown.install();
+    defer shutdown.uninstall();
+    shutdown.temp(tmp);
+    defer shutdown.temp(null);
     defer f.close(io);
     const Sink = struct {
         f: std.Io.File,

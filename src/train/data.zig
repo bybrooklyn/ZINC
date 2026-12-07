@@ -2,6 +2,7 @@
 //! the next tokens, the main model's final streams (BF16) and the top-k log-probabilities of
 //! its next-next token. Position t: streams after token t, token t+1, target for t+2.
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const engine = @import("../engine/model.zig");
 const bf = @import("../pack/safetensors.zig");
 
@@ -111,6 +112,7 @@ pub fn collect(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.S
     const hid = try gpa.alloc(u16, n * W);
     defer gpa.free(hid);
     for (0..windows) |wi| {
+        try shutdown.check();
         const toks = tokens[wi * (n + 1) ..][0 .. n + 1];
         st.reset(model);
         var p: usize = 0;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const Mat = @import("mat.zig").Mat;
 const Model = @import("model.zig").Model;
 const Pool = @import("pool.zig").Pool;
@@ -77,6 +78,7 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, l: xfile.
         const at = l.layerOffset(li);
         var layer_tot: Totals = .{};
         for (0..l.experts) |e| {
+            try shutdown.check(); // Ctrl+C: the caller drops the partial file
             const gu = layer.moe.gate_up.rowsView(e * I2, I2);
             const dn = layer.moe.down.rowsView(e * l.hidden, l.hidden);
             if (release and e + 1 < l.experts) {

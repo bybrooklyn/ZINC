@@ -2,6 +2,7 @@
 //! written pages and the read checkpoint pages are dropped as they go, so RAM stays small.
 //! On btrfs the file is marked not to compress (FS_NOCOMP_FL, `chattr +m`).
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const linux = std.os.linux;
 const ple = @import("ple.zig");
 const pf = @import("ple_file.zig");
@@ -52,7 +53,7 @@ const Job = struct {
         const buf = std.heap.page_allocator.alloc(u8, j.per_chunk * rb) catch return j.fail();
         defer std.heap.page_allocator.free(buf);
         var x: [ple.max_row_bytes]f32 = undefined;
-        while (!j.failed.load(.monotonic)) {
+        while (!j.failed.load(.monotonic) and !shutdown.requested()) {
             const first = j.next.fetchAdd(1, .monotonic) * j.per_chunk;
             if (first >= j.rows) return;
             const n = @min(j.per_chunk, j.rows - first);
@@ -118,7 +119,7 @@ pub fn write(p: *const ple.Ple, codec: ?rowq.Codec, fd: std.posix.fd_t, rows: us
     for (&ts) |*t| t.* = std.Thread.spawn(.{}, Job.run, .{&j}) catch null;
     if (ts[0] == null) j.run();
     var last: usize = 0;
-    while (progress != null and j.done.load(.monotonic) < rows and !j.failed.load(.monotonic)) {
+    while (progress != null and j.done.load(.monotonic) < rows and !j.failed.load(.monotonic) and !shutdown.requested()) {
         const d = j.done.load(.monotonic);
         if (d - last >= 4 << 20) {
             progress.?(d);
@@ -128,6 +129,7 @@ pub fn write(p: *const ple.Ple, codec: ?rowq.Codec, fd: std.posix.fd_t, rows: us
         _ = linux.nanosleep(&.{ .sec = 0, .nsec = 200 * std.time.ns_per_ms }, null);
     }
     for (ts) |t| if (t) |th| th.join();
+    try shutdown.check(); // Ctrl+C: the caller drops the partial file
     if (j.failed.load(.monotonic)) return error.WriteFailed;
     if (linux.errno(linux.fdatasync(fd)) != .SUCCESS) return error.WriteFailed;
 }

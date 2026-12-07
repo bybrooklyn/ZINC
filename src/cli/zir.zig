@@ -1,5 +1,6 @@
 //! `zn zir build|verify`: make and check a ZIR package (docs/23).
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const zir = @import("../zir/zir.zig");
 const diag = @import("../engine/diag.zig");
 const ExitCode = @import("../config.zig").ExitCode;
@@ -51,7 +52,12 @@ fn build(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std
     if (o.model_dir.len == 0 or o.experts.len == 0 or o.out_dir.len == 0) return bad(out);
     try out.print("zn zir build: {s} + {s} -> {s}\n", .{ o.model_dir, o.experts, o.out_dir });
     try out.flush();
-    const s = zir.build.build(io, gpa, &o, out) catch |e| return fail(out, "build", e);
+    try shutdown.install();
+    defer shutdown.uninstall();
+    const s = zir.build.build(io, gpa, &o, out) catch |e| {
+        if (e == error.Interrupted) return e;
+        return fail(out, "build", e);
+    };
     for (zir.manifest.components, s.comp_bytes) |k, b| {
         if (b > 0) try out.print("  {s:<10} {d:>8.2} GiB\n", .{ k[0], gib(b) });
     }

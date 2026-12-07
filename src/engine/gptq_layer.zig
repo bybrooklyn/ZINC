@@ -3,6 +3,7 @@
 //! input, down from silu(gate) * up of the original weights), one expert per pool task.
 //! H = (X^T X + prior * layer average) / (n + prior), damped by damp * mean(diag).
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
 const Pool = @import("pool.zig").Pool;
@@ -366,6 +367,7 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
             };
         }
         fn one(j: *@This(), e: usize) !void {
+            try shutdown.check(); // Ctrl+C: the caller drops the partial file
             const cf = &j.m.cfg;
             const hid = cf.hidden_size;
             const I = cf.moe_inter;
@@ -461,6 +463,7 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
     const saved = st.collect;
     defer st.collect = saved;
     for (0..m.layers.len) |li| {
+        try shutdown.check();
         st.collect = col.hook();
         const t0 = now();
         try walk.layer(li);

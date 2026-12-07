@@ -4,6 +4,7 @@
 //! 176-189 GMAC/s a core against ~20 for qmat's kernel. Activations go in as int8 with one
 //! scale per 64 values (quantAct), as the GPU's int8 path.
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const bp3 = @import("../quant/bp3.zig");
 const q4 = @import("../quant/q4.zig");
 const Model = @import("model.zig").Model;
@@ -197,6 +198,7 @@ pub fn fillPlan(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_i
         const gd = gu_d[0..l.guPlanes(li)];
         const dd = dn_d[0..l.dnData(li)];
         for (0..l.experts) |e| {
+            try shutdown.check(); // Ctrl+C: the caller drops the partial file
             if (release and e + 1 < l.experts) {
                 layer.moe.gate_up.rowsView((e + 1) * I2, I2).willNeed();
                 layer.moe.down.rowsView((e + 1) * l.hidden, l.hidden).willNeed();

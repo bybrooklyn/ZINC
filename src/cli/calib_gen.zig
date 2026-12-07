@@ -1,6 +1,7 @@
 //! `zn calib-gen`: a calibration corpus written by the model itself, in the chat format it
 //! is used with (calib_conv.zig), from a list of seed requests, until --tokens.
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
 const chat = @import("../tok/chat.zig");
@@ -133,7 +134,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var n: usize = 0;
     var fails: usize = 0;
     const t0 = std.Io.Timestamp.now(io, .awake);
+    try shutdown.install();
+    defer shutdown.uninstall();
     while (total < tokens) : (n += 1) {
+        if (shutdown.requested()) break;
         // a fresh shuffle each pass over the seeds
         if (n % order.len == 0) rnd.shuffle(usize, order);
         var conv_arena = std.heap.ArenaAllocator.init(gpa);
@@ -148,6 +152,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             continue;
         };
         fails = 0;
+        if (shutdown.requested()) break; // a conversation cut short is not written
         try f.writePositionalAll(io, text.items, at);
         at += text.items.len;
         total += ids.len;
@@ -156,9 +161,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.flush();
     }
     try f.sync(io);
-    try out.print("\nwrote {s}: {d} conversations, {d} tokens in {d:.0}s\n", .{ path.?, n, total, secs(io, t0) });
+    try out.print("\nwrote {s}: {d} conversations, {d} tokens in {d:.0}s{s}\n", .{ path.?, n, total, secs(io, t0), if (shutdown.requested()) " (stopped: whole conversations only)" else "" });
     try out.flush();
-    return 0;
+    return if (shutdown.requested()) shutdown.forced_code else 0;
 }
 
 fn secs(io: std.Io, t0: std.Io.Timestamp) f64 {

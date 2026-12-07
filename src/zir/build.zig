@@ -1,6 +1,7 @@
 //! `zn zir build`: a ZIR package from the raw checkpoint and a Q4ZB experts file. Streams:
 //! weights are read through mmap or 4 MiB reads and written through one shard buffer.
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const mf = @import("manifest.zig");
 const diag = @import("../engine/diag.zig");
 const bpx = @import("../engine/bpx.zig");
@@ -129,6 +130,7 @@ const Builder = struct {
     row_q8: std.ArrayList(u8) = .empty,
 
     fn put(b: *Builder, bytes: []const u8) !void {
+        try shutdown.check(); // Ctrl+C: the open shard is deleted below
         b.sha.update(bytes);
         try b.fw.interface.writeAll(bytes);
         b.pos += bytes.len;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
 const gpu_opt = @import("gpu_opt.zig");
@@ -149,6 +150,7 @@ pub fn saveBatched(model: *const engine.Model, st: *engine.State, ids: []const u
     var nll: f64 = 0;
     const started = startTime(progress);
     while (try chunks.next(model, st)) |rows| {
+        try shutdown.check();
         try w.writeAll(std.mem.sliceAsBytes(rows));
         for (0..rows.len / h.vocab) |i| {
             const t = chunks.pos - rows.len / h.vocab + i;
@@ -178,6 +180,7 @@ pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *e
     defer gpa.free(chunks.logits);
     const started = startTime(progress);
     while (try chunks.next(model, st)) |rows| {
+        try shutdown.check();
         for (0..rows.len / V) |i| {
             const t = chunks.pos - rows.len / V + i;
             @memcpy(std.mem.sliceAsBytes(want), ref[base + t * V * 4 ..][0 .. V * 4]);
@@ -352,16 +355,32 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             try out.print("zn kld: the text is only {d} tokens\n", .{all.len});
             return fail(out);
         }
-        const f = try std.Io.Dir.cwd().createFile(io, o.save.?, .{ .truncate = true });
-        defer f.close(io);
+        // Ctrl+C stops between chunks; no reference file is left half-written
+        const cwd = std.Io.Dir.cwd();
+        const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{o.save.?});
+        const f = try cwd.createFile(io, tmp, .{ .truncate = true });
+        var closed = false;
+        defer if (!closed) {
+            f.close(io);
+            cwd.deleteFile(io, tmp) catch {};
+        };
+        try shutdown.install();
+        defer shutdown.uninstall();
+        shutdown.temp(tmp);
+        defer shutdown.temp(null);
         var buf: [1 << 16]u8 = undefined;
         var fw: std.Io.File.Writer = .init(f, io, &buf);
         const ppl = try saveBatched(&model, &st, all[0..tokens], fp, &fw.interface, .{ .io = io, .out = out }, batch);
+        f.close(io);
+        closed = true;
+        try cwd.rename(tmp, cwd, o.save.?, io);
         try out.print("\nsaved {s}; perplexity {d:.3}\n", .{ o.save.?, ppl });
         try out.flush();
         return 0;
     }
 
+    try shutdown.install();
+    defer shutdown.uninstall();
     res.* = try compareBatched(gpa, &model, &st, ref, fp, .{ .io = io, .out = out }, batch);
     if (o.json) |p| try writeJson(io, p, &res.rep);
     try out.writeAll("\n");
@@ -559,4 +578,24 @@ test "kld batch sizes 1 and 7 agree and can read each other's reference files" {
 
 test {
     _ = @import("kld_xsens.zig");
+}
+
+test "Ctrl+C stops kld at the next chunk" {
+    const a = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(a);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(a, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var st = try engine.State.init(a, &model);
+    defer st.deinit();
+    var ids: [40]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i * 7 % model.cfg.vocab_size);
+    var w: std.Io.Writer.Allocating = .init(a);
+    defer w.deinit();
+    shutdown.request();
+    defer shutdown.reset();
+    try std.testing.expectError(error.Interrupted, saveBatched(&model, &st, &ids, 0, &w.writer, null, 4));
+    // the header and tokens only: no chunk of logits went out after the stop
+    try std.testing.expectEqual(@sizeOf(Header) + ids.len * 4, w.written().len);
 }

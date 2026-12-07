@@ -2,6 +2,7 @@
 //! ~/.zinc/cache/ple, which the loader then reads instead of the checkpoint's
 //! zstd-compressed copy. The checkpoint is not touched.
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const config = @import("../config.zig");
 const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
@@ -83,8 +84,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     try out.flush();
     const t0 = std.Io.Clock.awake.now(io);
     progress_total = rows;
+    try shutdown.install();
+    defer shutdown.uninstall();
+    shutdown.temp(tmp);
+    defer shutdown.temp(null);
     px.write(p, codec, f.handle, rows, &progress) catch |e| {
         cwd.deleteFile(io, tmp) catch {};
+        if (e == error.Interrupted) return e;
         try out.print("zn ple-extract: {s}\n", .{@errorName(e)});
         return 1;
     };

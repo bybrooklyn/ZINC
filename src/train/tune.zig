@@ -1,6 +1,7 @@
 //! Self-distillation of the head on stored windows: AdamW over the trained values, a window
 //! a step, the last ~5% of windows held out for the loss and agreement it reports.
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const Pool = @import("../engine/pool.zig").Pool;
 const nn = @import("nn.zig");
 const head = @import("head.zig");
@@ -94,6 +95,7 @@ pub fn train(gpa: std.mem.Allocator, pool: ?*Pool, net: *head.Net, rd: *data.Rea
     var ta: usize = 0;
     var tn: usize = 0;
     for (0..o.steps) |s| {
+        try shutdown.check();
         if (s % n_train == 0) rnd.shuffle(u32, order);
         @memset(net.grad, 0);
         const st = try r.window(order[s % n_train], true);

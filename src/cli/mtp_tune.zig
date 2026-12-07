@@ -1,6 +1,7 @@
 //! `zn mtp-tune`: fit the MTP head to the checkpoint it drafts for (self-distillation).
 //! Collection runs the main model with its experts; training runs after it is unloaded.
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
 const gpu_opt = @import("gpu_opt.zig");
@@ -91,13 +92,20 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (o.threads == 0) o.threads = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     const pool = try engine.Pool.create(gpa, io, o.threads);
     defer pool.destroy();
+    try shutdown.install();
+    defer shutdown.uninstall();
     if (o.text) |t| collect(io, gpa, arena, o, t, dpath, pool, out) catch |e| {
+        if (e == error.Interrupted) {
+            std.Io.Dir.cwd().deleteFile(io, dpath) catch {};
+            return e;
+        }
         try out.print("zn mtp-tune: collection failed ({s})\n", .{@errorName(e)});
         try out.flush();
         return 4;
     };
     if (o.collect_only) return 0;
     train(io, gpa, arena, o, dpath, pool, out) catch |e| {
+        if (e == error.Interrupted) return e; // nothing written; the .data file stays for a rerun
         try out.print("zn mtp-tune: training failed ({s} {s})\n", .{ @errorName(e), engine.diag.last });
         try out.flush();
         return 4;
