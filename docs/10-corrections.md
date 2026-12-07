@@ -259,7 +259,7 @@ Image input end to end (vision tower on the CPU, stb_image, M-RoPE, three APIs),
 ## Not errors, but unverified
 
 - **All bandwidth figures.** DDR5 measured 44–49 GB/s at 4800 (C32); not re-measured at 6000.
-- ~~**Expert-routing skew.** Assumed, never measured.~~ Measured 2026-12-06 (`09` item 3): the busiest 10% of a layer's experts take 53% of its choices.
+- ~~**Expert-routing skew.** Assumed, never measured. Every VRAM placement decision depends on it.~~ Measured 2026-12-06 (`09` item 3): the busiest 10% of a layer's experts take 53% of its choices.
 - **25 vs 20 TFLOPS for training.** 30% of the 3070 Ti's 87 TFLOPS dense peak is an assumption.
 - **The 32 GB machine already using 17 GB.** Now measured (C21): worse, and the largest unaddressed risk in the whole design.
 - **The 2.0 GB display estimate.** Now measured (C22): 3.31 GiB.

@@ -45,7 +45,7 @@ Language split held: Zig for control, C for kernels and oracles, PTX built from 
 | M6 Split dispatch + cache | measured hit rate | **Not built** as planned. No VRAM to spare (`21`). Decode instead: trunk resident on GPU, experts on CPU, best 30.9 tok/s. *A small VRAM expert cache exists (`xcache.zig`): 3–4 experts a layer here, 14–22% of expert uses, no speedup above the noise.* |
 | M7 4-bit KV, indexer, 1M | needle@1M ≥ 0.98 | **Not built**: KV is BF16; sparse attention checked on the tiny model only. *NVFP4 KV opt-in (`Q4Z_KV=nvfp4`) and a tiled prefill indexer exist, tiny model only; no needle or 1M run.* |
 | M8 Prefix store | byte-identical restore | **Built differently**: prompt snapshots in memory and on disk (`~/.q4z/cache`), not content-addressed pages. *KV now in refcounted 256-token pages shared between snapshots (memory only), logits bit-identical to the contiguous layout.* |
-| M9 Replay, gate, recert | | **Not built.** `q4z kld` is the only quality gate. *`q4z gate` built (docs/04); the current experts fail it. No replay, no recert.* |
+| M9 Replay, gate, recert | | **Not built.** `q4z kld` is the only quality gate. *`q4z gate` built (docs/04); by the `q4z kld` figure (KL 0.108) the current experts fail it; not yet run on the real model. No replay, no recert.* |
 
 Also built, not in the plan: `q4z serve` (OpenAI chat, Anthropic messages, Responses for Codex; threaded, keep-alives, resumable prefill), agent launchers, tokenizer matching HF on 114 files, GUI. Codex fixed a planted bug end to end on the real model. Since (2026-12-07, tiny model or synthetic tests only): image input end to end, MTP drafting (opt-in), ZIR packages (build, verify, load), `q4z wizard` (the whole setup), server hardening (Host/Origin, limits, deadlines, optional API key, per-request PRNG), MIT OR Apache-2.0 license.
 
@@ -68,7 +68,7 @@ Also built, not in the plan: `q4z serve` (OpenAI chat, Anthropic messages, Respo
 | HIP backend | No AMD card | If a card exists |
 | QAT, GPTQ, rotation | Calibrated 3-bit PTQ already at KL 0.108 | Only if a real task regresses |
 | 4-bit or 2-bit KV by default | BF16 is ~2 GB per 100K tokens; no long-context need measured. *NVFP4 exists opt-in (2026-12-07).* | After real-model needle runs |
-| ~~VRAM expert cache~~ | Built anyway, small (routing measured concentrated) | — |
+| ~~VRAM expert cache~~ | ~~No spare VRAM; hit rate unmeasured~~ *Built anyway, small, after the router histogram showed concentrated routing (2026-12-06)* | ~~After the router histogram~~ |
 | Lookup-draft speculation by default | Measured a loss (`21`) | After experts verify on the GPU |
 | Multi-request batching | One user | Never |
 
