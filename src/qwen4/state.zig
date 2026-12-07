@@ -22,6 +22,8 @@ pub const LayerState = struct {
 pub const KvCodec = enum { bf16, nvfp4 };
 
 fn kvCodecEnv() KvCodec {
+    // tests choose their codec themselves; the environment must not change their bounds
+    if (@import("builtin").is_test) return .bf16;
     const v = std.c.getenv("Q4Z_KV") orelse return .bf16;
     return if (std.mem.eql(u8, std.mem.span(v), "nvfp4")) .nvfp4 else .bf16;
 }
