@@ -693,7 +693,15 @@ fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api,
         });
     }
     const images = try alloc.alloc([]u8, prompt.images.len);
-    for (images, prompt.images) |*d, s| d.* = try alloc.dupe(u8, s);
+    var n: usize = 0;
+    errdefer {
+        for (images[0..n]) |im| alloc.free(im);
+        alloc.free(images);
+    }
+    for (images, prompt.images) |*d, s| {
+        d.* = try alloc.dupe(u8, s);
+        n += 1;
+    }
     return .{ .ids = try tok.encodeSegments(alloc, prompt.segments), .thinking = prompt.effort != .off, .images = images };
 }
 
@@ -2782,4 +2790,25 @@ test "embedded UI: gzip when accepted, inflated otherwise, SPA fallback, caching
     with_dir.ui_dir = tmp.dir;
     try expectSocketResponse(alloc, with_dir, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", "200", "from disk");
     try expectSocketResponse(alloc, with_dir, "GET /licenses/llama-ui.txt HTTP/1.1\r\nHost: localhost\r\n\r\n", "404", "");
+}
+
+test "promptIds frees what it made when an allocation fails" {
+    const hf_tok =
+        \\{"added_tokens":[{"id":4,"content":"<|im_end|>","special":true}],
+        \\ "model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"hi":3},"merges":[]}}
+    ;
+    var tok = try bpe.Tokenizer.loadHuggingFaceJson(std.testing.allocator, hf_tok);
+    defer tok.deinit();
+    const body =
+        \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}},
+        \\{"type":"image_url","image_url":{"url":"data:image/png;base64,REVG"}},{"type":"text","text":"abc"}]}]}
+    ;
+    // count the allocations, then fail each of the last few (the images' copies, the ids)
+    var count: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    (try promptIds(count.allocator(), &tok, .openai, body, .{})).deinit(count.allocator());
+    const n = count.alloc_index;
+    for (n - @min(n, 6)..n) |i| {
+        var fa: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = i });
+        if (promptIds(fa.allocator(), &tok, .openai, body, .{})) |p| p.deinit(fa.allocator()) else |_| {}
+    }
 }
