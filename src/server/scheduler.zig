@@ -369,8 +369,15 @@ pub const Scheduler = struct {
         if (s.bd) |*b| b.detach(&ss.st) catch {
             ss.forget();
         };
-        // a prompt cut short keeps the chunks done, so a retry resumes
-        if (!t.ended and t.fed > t.start) ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
+        // a prompt cut short keeps the chunks done, so a retry resumes; images not reached
+        // go in again with it (as Session)
+        if (!t.ended) {
+            var n: usize = 0;
+            while (n < ss.st.spans.items.len and ss.st.spans.items[n].start < ss.st.pos) n += 1;
+            ss.st.truncateSpans(n);
+            ss.img_hashes.shrinkRetainingCapacity(@min(n, ss.img_hashes.items.len));
+            if (t.fed > t.start) ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
+        }
         s.retire(t);
         s.done(t, null);
     }

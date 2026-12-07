@@ -9,6 +9,7 @@ const sampler = @import("../tok/sampler.zig");
 const Gpu = @import("../engine/gpu.zig").Gpu;
 const offload = @import("../engine/offload.zig");
 const devstep = @import("../engine/devstep.zig");
+const Image = @import("../engine/session.zig").Image;
 
 const Rig = struct {
     ckpt: engine.Checkpoint,
@@ -45,6 +46,7 @@ const Client = struct {
     seed: u64 = 1,
     cancel_after: ?usize = null,
     fail_ping: bool = false, // its keep-alive fails: it left during prefill
+    images: []const Image = &.{},
     // results
     got: std.ArrayList(u32) = .empty,
     err: ?anyerror = null,
@@ -58,6 +60,7 @@ const Client = struct {
     fn run(c: *Client, s: *Scheduler, m: *const engine.Model) void {
         var f = Session.front(testing.allocator, m, s.runner(), 4096);
         f.prng = .init(c.seed);
+        f.images = c.images;
         const Gone = struct {
             fn hook(_: *anyopaque) anyerror!void {
                 return error.SocketWriteFailed;
@@ -80,6 +83,7 @@ fn alone(gpa: std.mem.Allocator, rig: *Rig, c: *const Client) ![]u32 {
     s.st.trunk = rig.dev;
     s.st.prefill_chunk = 4;
     s.prng = .init(c.seed);
+    s.images = c.images;
     return s.generate(gpa, c.prompt, c.max, null, c.params);
 }
 
@@ -201,6 +205,29 @@ fn expectAlone(s: *Scheduler, rig: *Rig, c: Client) !void {
     defer testing.allocator.free(want);
     try testing.expectEqualSlices(u32, want, one[0].got.items);
     try testing.expectEqual(c.max > 0 and want.len == c.max, one[0].truncated);
+}
+
+test "scheduler: a client gone before its image is reached retries cleanly" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    try s.start();
+    const H = rig.model.cfg.hidden_size;
+    const emb = try gpa.alloc(f32, 4 * H);
+    defer gpa.free(emb);
+    for (emb, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)));
+    const img = [_]Image{.{ .start = 20, .h = 2, .w = 2, .emb = emb, .hash = 9 }};
+    // it leaves after the first chunk: the image (at 20) is not in the state yet
+    var gone = [_]Client{.{ .prompt = &long, .fail_ping = true, .images = &img }};
+    defer gone[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &gone);
+    try testing.expectEqual(@as(?anyerror, error.SocketWriteFailed), gone[0].err);
+    try expectAlone(s, &rig, .{ .prompt = &long, .images = &img });
 }
 
 test "scheduler: streams without a VRAM slot step alone, with the same replies" {
