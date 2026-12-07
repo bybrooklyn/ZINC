@@ -28,7 +28,7 @@ fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SamplePar
     return p;
 }
 
-/// `q4z serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS]`
+/// `q4z serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS]`
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
@@ -45,6 +45,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var gpu_spec: gpu_opt.Spec = if (saved.cpu_only) .{ .mode = .off } else .{ .ordinal = saved.gpu_ordinal };
     var ascii_output = false;
     var read_timeout_s: u32 = 60;
+    var queue_timeout_s: u32 = 600;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -63,7 +64,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (i + 1 >= args.len) return usage;
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else return usage;
+        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else return usage;
     }
     if (saved.mode == .multi_gpu and gpu_spec.mode != .off) try out.print("q4z: the config asks for several GPUs; serve runs on one (GPU {d})\n", .{gpu_spec.ordinal});
     // default: where `q4z pull` puts the checkpoint
@@ -142,6 +143,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .max_tokens = 8192, // agents often send no limit; their replies run long
         .port = port,
         .read_timeout_ms = read_timeout_s * 1000,
+        .queue_timeout_ms = queue_timeout_s * 1000,
         .model_path = model_dir,
         .tensors_loaded = ckpt.map.count(),
         .loaded_model = &session,

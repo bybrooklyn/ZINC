@@ -32,6 +32,8 @@ pub const ServerConfig = struct {
     io: ?std.Io = null,
     /// The whole request (headers and body) must arrive within this, or it gets 408.
     read_timeout_ms: u32 = 60_000,
+    /// A chat request waits this long for the model before 503 (Anthropic: 529) + Retry-After.
+    queue_timeout_ms: u32 = 600_000,
 };
 
 fn nowMs() i64 {
@@ -440,11 +442,16 @@ pub fn formatAnthropicSse(alloc: std.mem.Allocator, raw_model_output: []const u8
 }
 
 fn sendHttp(fd: std.c.fd_t, status: []const u8, content_type: []const u8, body: []const u8) void {
-    var hdr_buf: [256]u8 = undefined;
+    sendHttpWith(fd, status, content_type, "", body);
+}
+
+/// sendHttp with `extra` header lines, each ending in \r\n.
+fn sendHttpWith(fd: std.c.fd_t, status: []const u8, content_type: []const u8, extra: []const u8, body: []const u8) void {
+    var hdr_buf: [384]u8 = undefined;
     const hdr = std.fmt.bufPrint(
         &hdr_buf,
-        "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-        .{ status, content_type, body.len },
+        "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\n\r\n",
+        .{ status, content_type, body.len, extra },
     ) catch return;
     writeAll(fd, hdr) catch return;
     writeAll(fd, body) catch {};
@@ -1114,10 +1121,33 @@ fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) void
     }
     if (req_buf.items.len == 0) return;
     // generation is one at a time; everything else answers at once
-    const locked = cfg.io != null and chatApi(req_buf.items) != null;
-    if (locked) model_lock.lockUncancelable(cfg.io.?);
+    const api = chatApi(req_buf.items);
+    const locked = cfg.io != null and api != null;
+    if (locked) switch (waitForModel(cfg.io.?, cfd, cfg.queue_timeout_ms)) {
+        .locked => {},
+        .gone => return,
+        .timeout => {
+            const f = if (api.? == .anthropic)
+                ChatFailure.init(.anthropic, "529 Overloaded", "", "overloaded_error", "the model is busy; retry later")
+            else
+                ChatFailure.init(api.?, "503 Service Unavailable", "overloaded", "", "the model is busy; retry later");
+            sendHttpWith(cfd, f.status, "application/json", "Retry-After: 10\r\n", f.body);
+            return;
+        },
+    };
     defer if (locked) model_lock.unlock(cfg.io.?);
     serveRequest(alloc, cfg, req_buf.items, cfd);
+}
+
+/// Take model_lock within `timeout_ms`; a client that leaves while queued gives up its turn.
+fn waitForModel(io: std.Io, fd: std.c.fd_t, timeout_ms: u32) enum { locked, timeout, gone } {
+    const deadline = nowMs() + timeout_ms;
+    while (!model_lock.tryLock()) {
+        checkConnection(fd) catch return .gone;
+        if (nowMs() >= deadline) return .timeout;
+        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+    }
+    return .locked;
 }
 
 fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
@@ -1431,6 +1461,38 @@ test "a request that drips in past the read deadline gets 408" {
     drip.join();
     try std.testing.expect(n > 0);
     try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 408");
+}
+
+test "a chat request queued past queue_timeout gets 503/529 with Retry-After" {
+    try std.testing.expect(model_lock.tryLock()); // a long generation holds the model
+    defer model_lock.unlock(std.testing.io);
+    const cfg: ServerConfig = .{ .io = std.testing.io, .queue_timeout_ms = 100 };
+    const body = "\r\nContent-Length: 2\r\n\r\n{}";
+    for ([_][2][]const u8{
+        .{ "POST /v1/messages HTTP/1.1\r\nHost: localhost" ++ body, "529" },
+        .{ "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost" ++ body, "503" },
+    }) |c| {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer _ = std.c.close(fds[1]);
+        try writeAll(fds[1], c[0]);
+        connection(std.testing.allocator, cfg, fds[0]); // closes fds[0]
+        var buf: [512]u8 = undefined;
+        const n = std.c.read(fds[1], &buf, buf.len);
+        try std.testing.expect(n > 0);
+        try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 ");
+        try std.testing.expectStringStartsWith(buf["HTTP/1.1 ".len..@intCast(n)], c[1]);
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "Retry-After: 10\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "overloaded") != null);
+    }
+    // a queued client that hangs up is dropped without waiting out the timeout
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    try writeAll(fds[1], "POST /v1/messages HTTP/1.1\r\nHost: localhost" ++ body);
+    _ = std.c.close(fds[1]);
+    const t0 = nowMs();
+    connection(std.testing.allocator, .{ .io = std.testing.io, .queue_timeout_ms = 60_000 }, fds[0]);
+    try std.testing.expect(nowMs() - t0 < 30_000);
 }
 
 test "connections past max_connections get 503, not a thread" {
