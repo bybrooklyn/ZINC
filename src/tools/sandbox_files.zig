@@ -1,0 +1,100 @@
+//! The workspace side of the sandbox: per-conversation dirs and the files a run made or changed.
+//! Only regular files are reported, opened without following symlinks.
+const std = @import("std");
+
+pub const File = struct {
+    name: []u8, // relative to the workspace
+    size: u64,
+    /// The contents; empty when over the reporting budget (see `size`).
+    bytes: []u8,
+};
+
+const Sig = struct { size: u64, mtime: i96, inode: u64 };
+pub const Snapshot = std.StringHashMapUnmanaged(Sig);
+
+pub const max_files = 256;
+
+/// `<base>/workspaces/<conversation>/`, created; ids are [A-Za-z0-9_-]{1,128}.
+pub fn workspaceDir(a: std.mem.Allocator, io: std.Io, base: []const u8, conversation: []const u8) ![]u8 {
+    if (conversation.len == 0 or conversation.len > 128) return error.BadConversationId;
+    for (conversation) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_')) return error.BadConversationId;
+    const p = try std.fs.path.join(a, &.{ base, "workspaces", conversation });
+    errdefer a.free(p);
+    try std.Io.Dir.cwd().createDirPath(io, p);
+    return p;
+}
+
+/// A regular file opened without following symlinks (or blocking on FIFOs), or null.
+fn openRegular(io: std.Io, dir: std.Io.Dir, name: [:0]const u8) ?std.Io.File {
+    const fd = std.c.openat(dir.handle, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true });
+    if (fd < 0) return null;
+    const f: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    const st = f.stat(io) catch {
+        f.close(io);
+        return null;
+    };
+    if (st.kind != .file) {
+        f.close(io);
+        return null;
+    }
+    return f;
+}
+
+pub fn snapshot(ar: std.mem.Allocator, io: std.Io, root: []const u8) !Snapshot {
+    var s: Snapshot = .empty;
+    var d = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer d.close(io);
+    var w = try d.walk(ar);
+    defer w.deinit();
+    while (try w.next(io)) |e| {
+        if (e.kind != .file and e.kind != .unknown) continue;
+        const f = openRegular(io, e.dir, e.basename) orelse continue;
+        defer f.close(io);
+        const st = try f.stat(io);
+        try s.put(ar, try ar.dupe(u8, e.path), .{ .size = st.size, .mtime = st.mtime.nanoseconds, .inode = st.inode });
+    }
+    return s;
+}
+
+/// Files new or changed since `before`, contents included while under `budget` bytes in all.
+pub fn changed(a: std.mem.Allocator, io: std.Io, root: []const u8, before: Snapshot, budget: usize) ![]File {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const after = try snapshot(arena.allocator(), io, root);
+    var d = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer d.close(io);
+    var out: std.ArrayList(File) = .empty;
+    errdefer freeFiles(a, out.items);
+    var left = budget;
+    var it = after.iterator();
+    while (it.next()) |kv| {
+        if (out.items.len >= max_files) break;
+        if (before.get(kv.key_ptr.*)) |b| if (std.meta.eql(b, kv.value_ptr.*)) continue;
+        const name = try a.dupe(u8, kv.key_ptr.*);
+        errdefer a.free(name);
+        var bytes: []u8 = &.{};
+        if (kv.value_ptr.size <= left) {
+            const z = try arena.allocator().dupeSentinel(u8, name, 0);
+            if (openRegular(io, d, z)) |f| {
+                defer f.close(io);
+                bytes = try a.alloc(u8, kv.value_ptr.size);
+                const n = f.readPositionalAll(io, bytes, 0) catch 0;
+                if (n != bytes.len) {
+                    a.free(bytes);
+                    bytes = &.{};
+                }
+                left -= bytes.len;
+            }
+        }
+        try out.append(a, .{ .name = name, .size = kv.value_ptr.size, .bytes = bytes });
+    }
+    return out.toOwnedSlice(a);
+}
+
+pub fn freeFiles(a: std.mem.Allocator, files: []File) void {
+    for (files) |f| {
+        a.free(f.name);
+        a.free(f.bytes);
+    }
+    a.free(files);
+}

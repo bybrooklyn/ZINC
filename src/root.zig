@@ -95,6 +95,7 @@ pub const governor = @import("gov/governor.zig");
 pub const gov_ladder = @import("gov/ladder.zig");
 pub const gov_prio = @import("gov/prio.zig");
 pub const gov_topo = @import("gov/topo.zig");
+pub const sandbox = @import("tools/sandbox.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
