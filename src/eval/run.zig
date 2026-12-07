@@ -16,8 +16,8 @@ pub const Opts = struct {
     tools: usize = 0,
     math: usize = 0,
     recall: []const usize = &.{ 8192, 32768 }, // haystack sizes in tokens
-    singles: usize = 6, // code questions per haystack
-    hops: usize = 3, // two-hop questions per haystack
+    singles: usize = 12, // code questions per haystack (at most 12)
+    hops: usize = 8, // two-hop questions per haystack (at most 12)
     code_tokens: usize = 1024,
     tool_tokens: usize = 512,
     math_tokens: usize = 8192,
@@ -39,6 +39,7 @@ pub const Ctx = struct {
     o: Opts,
     out: *std.Io.Writer,
     n_ctx: usize,
+    trace: std.ArrayList(u8) = .empty, // one JSON line an item: the reply, to check the scorers
 };
 
 /// Counts for one category while it runs.
@@ -52,13 +53,18 @@ const Tally = struct {
         return .{ .cat = .{ .name = name }, .t0 = std.Io.Timestamp.now(x.io, .awake) };
     }
 
-    fn item(t: *Tally, x: *Ctx, id: []const u8, ok: bool, r: client.Reply) !void {
+    /// `what`: the reply (or the tool calls) as scored.
+    fn item(t: *Tally, x: *Ctx, id: []const u8, ok: bool, r: client.Reply, what: []const u8) !void {
+        try x.trace.appendSlice(x.a, try std.json.Stringify.valueAlloc(x.a, .{ .cat = t.cat.name, .id = id, .ok = ok, .finish = r.finish, .tokens = r.tokens, .prompt = r.prompt_tokens, .cached = r.cached, .reply = what[0..@min(what.len, 4000)] }, .{}));
+        try x.trace.append(x.a, '\n');
         t.cat.n += 1;
         t.cat.tokens += r.tokens;
         if (ok) t.cat.pass += 1 else try t.fail.append(x.a, id);
         const cut = std.mem.eql(u8, r.finish, "length");
         if (!ok and cut) t.cat.truncated += 1;
-        try x.out.print("  {s:<12} {s:<14} {s}{s}  {d} tok\n", .{ t.cat.name, id, if (ok) "pass" else "FAIL", if (!ok and cut) " (cut)" else "", r.tokens });
+        try x.out.print("  {s:<12} {s:<14} {s}{s}  {d} tok", .{ t.cat.name, id, if (ok) "pass" else "FAIL", if (!ok and cut) " (cut)" else "", r.tokens });
+        if (r.prompt_tokens > 0) try x.out.print(", prompt {d} ({d} reused)", .{ r.prompt_tokens, r.cached });
+        try x.out.writeAll("\n");
         try x.out.flush();
     }
 
@@ -102,7 +108,7 @@ pub fn runCoding(x: *Ctx) !Cat {
             try t.failed(x, it.id, e);
             continue;
         };
-        try t.item(x, it.id, s.ok, r);
+        try t.item(x, it.id, s.ok, r, r.content);
     }
     return t.done(x);
 }
@@ -115,7 +121,7 @@ pub fn runMath(x: *Ctx) !Cat {
             try t.failed(x, it.id, e);
             continue;
         };
-        try t.item(x, it.id, math.score(r.content, it.a), r);
+        try t.item(x, it.id, math.score(r.content, it.a), r, r.content);
     }
     return t.done(x);
 }
@@ -129,12 +135,13 @@ pub fn runTools(x: *Ctx) !Cat {
     const all = try data.load(tools.Item, x.io, x.a, x.o.data, "tools");
     var sub = [3]usize{ 0, 0, 0 };
     for (try data.pick(tools.Item, x.a, all, x.o.tools)) |it| {
-        const s = tools.run(x.a, x.c, schemas, it, false, x.o.tool_tokens) catch |e| {
+        var log: std.ArrayList(u8) = .empty;
+        const s = tools.run(x.a, x.c, schemas, it, false, x.o.tool_tokens, &log) catch |e| {
             try t.failed(x, it.id, e);
             continue;
         };
         for ([3]bool{ s.choice, s.args, s.answer }, &sub) |ok, *n| n.* += @intFromBool(ok);
-        try t.item(x, it.id, s.choice and s.args and s.answer, .{ .tokens = s.tokens });
+        try t.item(x, it.id, s.choice and s.args and s.answer, .{ .tokens = s.tokens }, log.items);
     }
     var c = t.done(x);
     c.sub = try x.a.dupe(@import("record.zig").Sub, &.{ .{ .name = "choice", .pass = sub[0] }, .{ .name = "args", .pass = sub[1] }, .{ .name = "answer", .pass = sub[2] } });
@@ -155,12 +162,16 @@ pub fn runRecall(x: *Ctx, size: usize) !Cat {
     const chars: usize = @intFromFloat(@as(f64, @floatFromInt(size -| 200)) * per);
     const h = try recall.generate(x.a, size, chars, x.o.singles, x.o.hops);
     try x.out.print("  {s}: {d} chars, {d} tokens\n", .{ name, h.doc.len, try x.c.count(x.a, h.doc) });
-    for (h.questions) |q| {
-        const r = ask(x, try recall.prompt(x.a, h.doc, q.q), .{ .max_tokens = 48 }) catch |e| {
-            try t.failed(x, q.id, e);
-            continue;
-        };
-        try t.item(x, q.id, recall.score(r.content, q.a), r);
+    const msgs = [_]client.Msg{ .{ .role = "system", .content = try recall.system(x.a, h.doc) }, .{ .role = "user", .content = try recall.ask(x.a, h.questions) } };
+    const r = x.c.chat(x.a, &msgs, .{ .max_tokens = 64 + 24 * h.questions.len }) catch |e| {
+        for (h.questions) |q| try t.failed(x, q.id, e);
+        return t.done(x);
+    };
+    for (h.questions, 1..) |q, i| {
+        const l = recall.line(r.content, i);
+        var ri = r;
+        if (i > 1) ri.tokens = 0; // one reply for all
+        try t.item(x, q.id, recall.score(l, q.a), ri, l);
     }
     return t.done(x);
 }

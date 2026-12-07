@@ -149,6 +149,7 @@ test "zn eval against the tiny model, end to end" {
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+    if (!zinc.eval_sandbox.available(io, a)) return error.SkipZigTest; // no bwrap: coding cannot run
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -182,4 +183,10 @@ test "zn eval against the tiny model, end to end" {
     try t.expectEqual(@as(usize, 4), rec.cats.len);
     try t.expectEqual(@as(usize, 3), rec.cats[0].n); // coding: 3 items scored in the sandbox
     try t.expect(rec.commit.len > 0);
+    // every scored item has its reply in the trace
+    const trace = try std.Io.Dir.cwd().readFileAlloc(io, rec.trace, a, .limited(1 << 20));
+    var n: usize = 0;
+    for (rec.cats) |c| n += c.n;
+    try t.expectEqual(n, std.mem.count(u8, trace, "\n"));
+    try t.expect(std.mem.indexOf(u8, trace, "\"id\":\"gsm/0\"") != null);
 }

@@ -1,6 +1,6 @@
 //! Long-context recall: a generated haystack of bland prose with facts planted at
 //! spread depths (codes with near-miss decoys, and two-hop person/town/pet chains).
-//! All questions share the document, so the server's prefix cache pays prefill once.
+//! All questions go in one request (numbered answers), so the document is prefilled once.
 const std = @import("std");
 
 pub const Question = struct { id: []const u8, q: []const u8, a: []const u8 };
@@ -55,7 +55,7 @@ pub fn generate(a: std.mem.Allocator, seed: u64, chars: usize, singles: usize, h
         const code = 10000 + r.uintLessThan(u32, 90000);
         try facts.append(a, .{ .depth = d, .text = try std.fmt.allocPrint(a, "The access code for the {s} {s} locker is {d}.", .{ col, things[i], code }) });
         try facts.append(a, .{ .depth = @mod(d + 0.5, 1.0), .text = try std.fmt.allocPrint(a, "The access code for the {s} {s} locker is {d}.", .{ decoy, things[i], 10000 + r.uintLessThan(u32, 90000) }) });
-        try qs.append(a, .{ .id = try std.fmt.allocPrint(a, "code{d}", .{i}), .q = try std.fmt.allocPrint(a, "What is the access code for the {s} {s} locker? Reply with the number only.", .{ col, things[i] }), .a = try std.fmt.allocPrint(a, "{d}", .{code}) });
+        try qs.append(a, .{ .id = try std.fmt.allocPrint(a, "code{d}", .{i}), .q = try std.fmt.allocPrint(a, "What is the access code for the {s} {s} locker?", .{ col, things[i] }), .a = try std.fmt.allocPrint(a, "{d}", .{code}) });
     }
     for (0..@min(hops, firsts.len)) |i| {
         const d = (@as(f64, @floatFromInt(i)) + 0.25) / @as(f64, @floatFromInt(@max(hops, 1)));
@@ -64,7 +64,7 @@ pub fn generate(a: std.mem.Allocator, seed: u64, chars: usize, singles: usize, h
         const pet = pets[(i * 7 + seed) % pets.len];
         try facts.append(a, .{ .depth = d, .text = try std.fmt.allocPrint(a, "{s} lives in the town of {s}.", .{ name, town }) });
         try facts.append(a, .{ .depth = @mod(d + 0.37, 1.0), .text = try std.fmt.allocPrint(a, "The person who lives in {s} keeps a pet {s}.", .{ town, pet }) });
-        try qs.append(a, .{ .id = try std.fmt.allocPrint(a, "hop{d}", .{i}), .q = try std.fmt.allocPrint(a, "What kind of pet does {s} keep? Reply with one word.", .{name}), .a = pet });
+        try qs.append(a, .{ .id = try std.fmt.allocPrint(a, "hop{d}", .{i}), .q = try std.fmt.allocPrint(a, "What kind of pet does {s} keep?", .{name}), .a = pet });
     }
     // each fact its own paragraph, before paragraph round(depth * n)
     var doc: std.ArrayList(u8) = .empty;
@@ -75,8 +75,29 @@ pub fn generate(a: std.mem.Allocator, seed: u64, chars: usize, singles: usize, h
     return .{ .doc = doc.items, .questions = qs.items };
 }
 
-pub fn prompt(a: std.mem.Allocator, doc: []const u8, q: []const u8) ![]u8 {
-    return std.fmt.allocPrint(a, "Read the document below, then answer the question after it.\n\n<document>\n{s}</document>\n\nQuestion: {s}", .{ doc, q });
+/// The document in the system message (a prefix the server can share), the questions after.
+pub fn system(a: std.mem.Allocator, doc: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "Read the document below. Questions about it follow; answer from the document.\n\n<document>\n{s}</document>", .{doc});
+}
+
+pub fn ask(a: std.mem.Allocator, qs: []const Question) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a, "Answer each question from the document. Reply with one line per question, numbered like the questions, holding only the answer (a number or one word).\n\n");
+    for (qs, 1..) |q, i| try b.print(a, "{d}. {s}\n", .{ i, q.q });
+    return b.items;
+}
+
+/// The reply's line for question `n` (1-based): it starts "n." / "n)" / "n:" after
+/// optional markdown; "" when missing.
+pub fn line(reply: []const u8, n: usize) []const u8 {
+    var buf: [8]u8 = undefined;
+    const num = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return "";
+    var it = std.mem.splitScalar(u8, reply, '\n');
+    while (it.next()) |l| {
+        const s = std.mem.trimStart(u8, l, " *#-");
+        if (s.len > num.len and std.mem.startsWith(u8, s, num) and std.mem.indexOfScalar(u8, ".):", s[num.len]) != null) return s[num.len + 1 ..];
+    }
+    return "";
 }
 
 /// The expected word or number in the reply, not inside a longer one.
@@ -104,6 +125,16 @@ test "recall: haystack is deterministic and holds every fact" {
     // a decoy per code: two lockers per thing
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, h.doc, "anchor locker"));
     try std.testing.expect(!std.mem.eql(u8, h.doc, (try generate(a, 8, 20_000, 4, 2)).doc));
+}
+
+test "recall: numbered answers" {
+    const r = "1. 48213\n**2.** parrot\n3) 777\n10: gecko";
+    try std.testing.expect(score(line(r, 1), "48213"));
+    try std.testing.expect(score(line(r, 2), "parrot"));
+    try std.testing.expect(!score(line(r, 2), "48213"));
+    try std.testing.expectEqualStrings(" 777", line(r, 3));
+    try std.testing.expect(score(line(r, 10), "gecko") and !score(line(r, 1), "gecko"));
+    try std.testing.expectEqualStrings("", line(r, 4));
 }
 
 test "recall: answers" {

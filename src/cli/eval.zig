@@ -14,12 +14,14 @@ const usage =
     \\usage: zn eval [--quick | --full] [--long] [--port 8080] [--key KEY]
     \\         [--local MODEL_DIR [--serve "ARGS"]] [--only coding,tools,recall,math]
     \\         [--coding N] [--tools N] [--math N] [--recall 8192,32768] [--math-tokens N]
-    \\         [--no-think] [--seed N] [--data DIR] [--history FILE] [--json FILE]
+    \\         [--no-think] [--temp T] [--seed N] [--data DIR] [--history FILE] [--json FILE]
     \\         [--compare] [--no-save] [--dry]
     \\  Greedy, scored: coding (Python in bwrap, hidden tests), tool calls (stubbed tools),
     \\  recall (generated haystacks), math (thinking on, exact answers). --quick: a subset
     \\  (~5-10 min on the real model); default full; --long adds a 128K haystack.
-    \\  --local starts `zn serve --model DIR ARGS` on a free port and stops it after.
+    \\  --local starts `zn serve --model DIR ARGS` on a free port and stops it after
+    \\  (`zn stop` a running server first: two models rarely fit). Every reply goes to
+    \\  ~/.zinc/evals/trace/TIME-MODE.jsonl, to check the scoring.
     \\  --dry: tiny counts and caps for the tiny model; history ~/.zinc/evals/dry.jsonl.
     \\  Appends to ~/.zinc/evals/history.jsonl; --compare: paired test against the last
     \\  run with the same key. Exit: 0 ok, 2 invalid, 3 regression, 4 no server.
@@ -28,6 +30,9 @@ const usage =
 
 const Mode = enum { quick, full, long, dry };
 
+/// Bump when a prompt or scorer changes: runs before and after do not compare.
+const scorer_version = 1;
+
 const Opts = struct {
     mode: Mode = .full,
     port: u16 = 8080,
@@ -35,6 +40,7 @@ const Opts = struct {
     local: ?[]const u8 = null,
     serve: []const u8 = "",
     seed: u64 = 1,
+    temp: f32 = 0,
     history: ?[]const u8 = null,
     json: ?[]const u8 = null,
     compare: bool = false,
@@ -55,7 +61,7 @@ fn parse(a: std.mem.Allocator, args: []const []const u8) ?Opts {
         if (std.mem.eql(u8, x, "--quick")) o.mode = .quick else if (std.mem.eql(u8, x, "--long")) o.mode = .long else if (std.mem.eql(u8, x, "--dry")) o.mode = .dry;
     }
     o.run = switch (o.mode) {
-        .quick => .{ .coding = 16, .tools = 10, .math = 12, .recall = &.{8192}, .singles = 4, .hops = 2, .math_tokens = 4096 },
+        .quick => .{ .coding = 16, .tools = 10, .math = 12, .recall = &.{8192}, .singles = 8, .hops = 4, .math_tokens = 4096 },
         .full => .{},
         .long => .{ .recall = &.{ 8192, 32768, 131072 } },
         .dry => .{ .coding = 3, .tools = 3, .math = 3, .recall = &.{1024}, .singles = 2, .hops = 1, .code_tokens = 48, .tool_tokens = 24, .math_tokens = 48 },
@@ -69,7 +75,9 @@ fn parse(a: std.mem.Allocator, args: []const []const u8) ?Opts {
             i += 1;
             const v = args[i];
             const n = std.fmt.parseInt(usize, v, 10) catch std.math.maxInt(usize);
-            if (std.mem.eql(u8, x, "--key")) o.key = v else if (std.mem.eql(u8, x, "--local")) o.local = v else if (std.mem.eql(u8, x, "--serve")) o.serve = v else if (std.mem.eql(u8, x, "--data")) o.run.data = v else if (std.mem.eql(u8, x, "--history")) o.history = v else if (std.mem.eql(u8, x, "--json")) o.json = v else if (std.mem.eql(u8, x, "--only")) o.run.only = v else if (std.mem.eql(u8, x, "--recall")) {
+            if (std.mem.eql(u8, x, "--temp")) {
+                o.temp = std.fmt.parseFloat(f32, v) catch return null;
+            } else if (std.mem.eql(u8, x, "--key")) o.key = v else if (std.mem.eql(u8, x, "--local")) o.local = v else if (std.mem.eql(u8, x, "--serve")) o.serve = v else if (std.mem.eql(u8, x, "--data")) o.run.data = v else if (std.mem.eql(u8, x, "--history")) o.history = v else if (std.mem.eql(u8, x, "--json")) o.json = v else if (std.mem.eql(u8, x, "--only")) o.run.only = v else if (std.mem.eql(u8, x, "--recall")) {
                 o.run.recall = sizes(a, v) orelse return null;
             } else if (n == std.math.maxInt(usize)) {
                 return null;
@@ -105,7 +113,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         };
         port = srv.?.port;
     }
-    var c: client.Client = .{ .port = port, .key = o.key, .seed = o.seed };
+    var c: client.Client = .{ .port = port, .key = o.key, .seed = o.seed, .temperature = o.temp };
     const props = c.get(a, "/props") catch {
         try out.print("zn eval: no server answering on port {d} (start `zn serve`, or pass --local MODEL_DIR)\n", .{port});
         try out.flush();
@@ -126,6 +134,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     };
     try out.print("zn eval ({s}): server {s} on port {d}, model {s}, n_ctx {d}, data {s}\n", .{ r.suite, r.commit, port, r.model, r.n_ctx, ro.data });
     try out.flush();
+    try waitWarm(io, a, &c, out);
 
     const t0 = std.Io.Timestamp.now(io, .awake);
     var x: run_.Ctx = .{ .io = io, .a = a, .c = &c, .o = ro, .out = out, .n_ctx = r.n_ctx };
@@ -136,7 +145,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     };
     r.secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
     r.data = try std.fmt.allocPrint(a, "{x:0>16}", .{data.hash.final()});
-    r.config = try std.fmt.allocPrint(a, "c{d} t{d} m{d}/{d} think{d} r{any} q{d}+{d} seed{d} only[{s}]", .{ ro.coding, ro.tools, ro.math, ro.math_tokens, @intFromBool(ro.think_math), ro.recall, ro.singles, ro.hops, o.seed, ro.only });
+    r.config = try std.fmt.allocPrint(a, "v{d} c{d} t{d} m{d}/{d} think{d} r{any} q{d}+{d} temp{d} seed{d} only[{s}]", .{ scorer_version, ro.coding, ro.tools, ro.math, ro.math_tokens, @intFromBool(ro.think_math), ro.recall, ro.singles, ro.hops, o.temp, o.seed, ro.only });
+    r.trace = try std.fmt.allocPrint(a, "{s}/trace/{d}-{s}.jsonl", .{ dir, r.time, r.suite });
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(r.trace).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = r.trace, .data = x.trace.items });
     r.key = try std.fmt.allocPrint(a, "{s}|{s}|{s}|g{d}|{s}|{s}", .{ r.suite, r.host, std.fs.path.basename(r.model), @intFromBool(r.grammar), r.config, r.data });
     var why: std.ArrayList([]const u8) = .empty;
     for (r.cats) |k| {
@@ -153,6 +165,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var regressed = false;
     if (o.compare) regressed = try rec.compare(a, r, prev, out);
     if (o.save) try out.print("saved to {s}\n", .{hpath});
+    try out.print("replies in {s}\n", .{r.trace});
     try out.flush();
     return if (!r.valid) 2 else if (regressed) 3 else 0;
 }
@@ -171,6 +184,25 @@ fn findData(io: std.Io, a: std.mem.Allocator, d: []const u8) []const u8 {
         return p;
     };
     return d;
+}
+
+/// While the experts load into RAM the server answers slowly: wait (up to 15 min).
+fn waitWarm(io: std.Io, a: std.mem.Allocator, c: *client.Client, out: *std.Io.Writer) !void {
+    var said = false;
+    for (0..15 * 60) |_| {
+        const h = c.get(a, "/health") catch return;
+        if (!std.mem.eql(u8, str(client.field(h, "status")), "warming")) return;
+        if (!said) try out.writeAll("zn eval: the server is warming (experts loading); waiting\n");
+        try out.flush();
+        said = true;
+        try std.Io.sleep(io, .fromSeconds(1), .awake);
+    }
+}
+
+/// The end of DIR/serve.log, when the server died.
+fn tail(io: std.Io, a: std.mem.Allocator, dir: []const u8, out: *std.Io.Writer) !void {
+    const log = std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/serve.log", .{dir}), a, .limited(16 << 20)) catch return;
+    try out.print("zn serve exited:\n{s}\n", .{log[log.len -| 1500..]});
 }
 
 /// `zn serve` started for the run: a free port, its log in DIR/serve.log.
@@ -197,7 +229,11 @@ const Local = struct {
                 s.stop(io);
                 return error.ServerDidNotStart;
             }
-            if (std.c.kill(s.child.id.?, @fromBackingInt(@intCast(0))) != 0) return error.ServerExited;
+            if (!running.alive(s.child.id.?)) {
+                _ = s.child.wait(io) catch {};
+                try tail(io, a, dir, out);
+                return error.ServerExited;
+            }
             try std.Io.sleep(io, .fromMilliseconds(200), .awake);
         }
         return s;
@@ -232,4 +268,5 @@ test "eval: options" {
     try std.testing.expectEqual(@as(usize, 3), parse(a, &.{"--long"}).?.run.recall.len);
     try std.testing.expect(parse(a, &.{ "--port", "x" }) == null);
     try std.testing.expect(parse(a, &.{"--bogus"}) == null);
+    try std.testing.expectEqual(@as(f32, 0.6), parse(a, &.{ "--temp", "0.6" }).?.temp);
 }

@@ -23,6 +23,7 @@ pub const Reply = struct {
     calls: []const Call = &.{},
     finish: []const u8 = "",
     prompt_tokens: usize = 0,
+    cached: usize = 0, // prompt tokens the server reused (timings.cache_n)
     tokens: usize = 0,
 };
 
@@ -32,6 +33,7 @@ pub const Client = struct {
     port: u16,
     key: ?[]const u8 = null,
     seed: u64 = 1,
+    temperature: f32 = 0, // 0: greedy
     timeout_s: i64 = 3600, // a non-streamed reply: the whole prefill and decode
     last_error: []const u8 = "",
 
@@ -39,7 +41,7 @@ pub const Client = struct {
     pub fn chat(c: *Client, a: std.mem.Allocator, msgs: []const Msg, o: Opts) !Reply {
         const body = try std.json.Stringify.valueAlloc(a, .{
             .messages = msgs,
-            .temperature = @as(f32, 0),
+            .temperature = c.temperature,
             .seed = c.seed,
             .max_tokens = o.max_tokens,
             .chat_template_kwargs = .{ .enable_thinking = o.think },
@@ -96,12 +98,14 @@ pub fn parse(a: std.mem.Allocator, body: []const u8) !Reply {
         try calls.append(a, .{ .id = str(field(x, "id")), .name = str(field(f, "name")), .arguments = str(field(f, "arguments")) });
     };
     const u = field(v, "usage");
+    const tm = field(v, "timings");
     return .{
         .content = str(field(m, "content")),
         .reasoning = str(field(m, "reasoning_content")),
         .calls = calls.items,
         .finish = str(field(c0, "finish_reason")),
         .prompt_tokens = if (u) |x| int(field(x, "prompt_tokens")) else 0,
+        .cached = if (tm) |x| int(field(x, "cache_n")) else 0,
         .tokens = if (u) |x| int(field(x, "completion_tokens")) else 0,
     };
 }
@@ -112,12 +116,13 @@ test "client: parse a reply with thinking and tool calls" {
     const r = try parse(arena.allocator(),
         \\{"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"hm",
         \\"tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Oslo\"}"}}]},
-        \\"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":632,"completion_tokens":40}}
+        \\"finish_reason":"tool_calls"}],"timings":{"cache_n":600},"usage":{"prompt_tokens":632,"completion_tokens":40}}
     );
     try std.testing.expectEqualStrings("hm", r.reasoning);
     try std.testing.expectEqualStrings("get_weather", r.calls[0].name);
     try std.testing.expectEqualStrings("{\"city\":\"Oslo\"}", r.calls[0].arguments);
     try std.testing.expectEqualStrings("tool_calls", r.finish);
     try std.testing.expectEqual(@as(usize, 632), r.prompt_tokens);
+    try std.testing.expectEqual(@as(usize, 600), r.cached);
     try std.testing.expectError(error.BadReply, parse(arena.allocator(), "{\"error\":{}}"));
 }

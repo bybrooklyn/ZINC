@@ -86,36 +86,50 @@ pub fn answerOk(a: std.mem.Allocator, reply: []const u8, answers: []const []cons
     return false;
 }
 
-/// Play one scenario against the server: each call the script expects gets its canned
-/// result; a repeat of an earlier one gets that result again; anything else an error.
-/// `c`: a *client.Client, or a script in tests.
-pub fn run(a: std.mem.Allocator, c: anytype, schemas: Value, it: Item, think: bool, max_tokens: usize) !Score {
+/// Play one scenario against the server. A call gets the canned result of an unused step
+/// for that tool (the one whose expected arguments it meets, else the first); a repeat
+/// gets a used step's result again; anything else an error. `c`: a *client.Client, or a
+/// script in tests. `log` gets the calls and the final reply, for the trace.
+pub fn run(a: std.mem.Allocator, c: anytype, schemas: Value, it: Item, think: bool, max_tokens: usize, log: *std.ArrayList(u8)) !Score {
     var tools: std.json.Array = .init(a);
     for (it.tools) |n| try tools.append(schemas.object.get(n) orelse return error.BadDataset);
     var msgs: std.ArrayList(client.Msg) = .empty;
     try msgs.appendSlice(a, &.{ .{ .role = "system", .content = system }, .{ .role = "user", .content = it.user } });
     var s: Score = .{ .choice = true, .args = true, .answer = false };
-    var next: usize = 0;
+    const used = try a.alloc(bool, it.steps.len);
+    @memset(used, false);
     var turn: usize = 0;
     while (turn < it.steps.len + 3) : (turn += 1) {
         const r = try c.chat(a, msgs.items, .{ .think = think, .max_tokens = max_tokens, .tools = .{ .array = tools } });
         s.tokens += r.tokens;
         if (r.calls.len == 0) {
             s.answer = answerOk(a, r.content, it.answer);
+            try log.print(a, "final: {s}", .{r.content[0..@min(r.content.len, 500)]});
             break;
         }
         var out = try a.alloc(client.OutCall, r.calls.len);
         var results = try a.alloc(client.Msg, r.calls.len);
         for (r.calls, 0..) |call, i| {
+            try log.print(a, "{s}({s}); ", .{ call.name, call.arguments[0..@min(call.arguments.len, 300)] });
             const id = if (call.id.len > 0) call.id else try std.fmt.allocPrint(a, "call_{d}_{d}", .{ turn, i });
             out[i] = .{ .id = id, .function = .{ .name = call.name, .arguments = call.arguments } };
             var res: []const u8 = "{\"error\":\"no such tool or not expected here\"}";
-            if (next < it.steps.len and std.mem.eql(u8, call.name, it.steps[next].tool)) {
-                const st = it.steps[next];
-                if (!argsOk(a, schemas.object.get(st.tool).?, call.arguments, st.args)) s.args = false;
-                res = st.result;
-                next += 1;
-            } else if (earlier(it.steps[0..next], call.name)) |st| {
+            var pick: ?usize = null;
+            var fits = false;
+            for (it.steps, used, 0..) |st, u, k| {
+                if (u or !std.mem.eql(u8, st.tool, call.name)) continue;
+                if (argsOk(a, schemas.object.get(st.tool).?, call.arguments, st.args)) {
+                    pick = k;
+                    fits = true;
+                    break;
+                }
+                if (pick == null) pick = k;
+            }
+            if (pick) |k| {
+                used[k] = true;
+                if (!fits) s.args = false;
+                res = it.steps[k].result;
+            } else if (earlier(it.steps, used, call.name)) |st| {
                 res = st.result;
             } else s.choice = false;
             results[i] = .{ .role = "tool", .tool_call_id = id, .content = res };
@@ -123,12 +137,14 @@ pub fn run(a: std.mem.Allocator, c: anytype, schemas: Value, it: Item, think: bo
         try msgs.append(a, .{ .role = "assistant", .content = r.content, .tool_calls = out });
         try msgs.appendSlice(a, results);
     }
-    if (next < it.steps.len) s.choice = false;
+    for (used) |u| if (!u) {
+        s.choice = false;
+    };
     return s;
 }
 
-fn earlier(done: []const Step, name: []const u8) ?Step {
-    for (done) |st| if (std.mem.eql(u8, st.tool, name)) return st;
+fn earlier(steps: []const Step, used: []const bool, name: []const u8) ?Step {
+    for (steps, used) |st, u| if (u and std.mem.eql(u8, st.tool, name)) return st;
     return null;
 }
 
@@ -186,15 +202,42 @@ test "tools: a scripted conversation is scored by step" {
     const want = try std.json.parseFromSliceLeaky(Value, a, "{\"city\":\"~oslo\"}", .{});
     const it: Item = .{ .id = "w", .tools = &.{"get_weather"}, .user = "Oslo?", .steps = &.{.{ .tool = "get_weather", .args = want, .result = "{\"temp\":24}" }}, .answer = &.{"24"} };
     const call: client.Call = .{ .name = "get_weather", .arguments = "{\"city\":\"Oslo\"}" };
+    var log: std.ArrayList(u8) = .empty;
     var good: Script = .{ .replies = &.{ .{ .calls = &.{call} }, .{ .content = "24 F" } } };
-    try t.expectEqual(Score{ .choice = true, .args = true, .answer = true }, try run(a, &good, schemas, it, false, 64));
+    try t.expectEqual(Score{ .choice = true, .args = true, .answer = true }, try run(a, &good, schemas, it, false, 64, &log));
     // a wrong tool, then no answer with the number
     var bad: Script = .{ .replies = &.{ .{ .calls = &.{.{ .name = "search", .arguments = "{}" }} }, .{ .content = "unsure" } } };
-    try t.expectEqual(Score{ .choice = false, .args = true, .answer = false }, try run(a, &bad, schemas, it, false, 64));
+    try t.expectEqual(Score{ .choice = false, .args = true, .answer = false }, try run(a, &bad, schemas, it, false, 64, &log));
     // the right tool with the wrong city
     var args: Script = .{ .replies = &.{ .{ .calls = &.{.{ .name = "get_weather", .arguments = "{\"city\":\"Rome\"}" }} }, .{ .content = "24" } } };
-    try t.expectEqual(Score{ .choice = true, .args = false, .answer = true }, try run(a, &args, schemas, it, false, 64));
+    try t.expectEqual(Score{ .choice = true, .args = false, .answer = true }, try run(a, &args, schemas, it, false, 64, &log));
     // answered without the tool
     var skip: Script = .{ .replies = &.{.{ .content = "24" }} };
-    try t.expect(!(try run(a, &skip, schemas, it, false, 64)).choice);
+    try t.expect(!(try run(a, &skip, schemas, it, false, 64, &log)).choice);
+}
+
+test "tools: two calls to one tool, in either order" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Script = struct {
+        replies: []const client.Reply,
+        i: usize = 0,
+        fn chat(self: *@This(), _: std.mem.Allocator, _: []const client.Msg, _: client.Opts) !client.Reply {
+            self.i += 1;
+            return self.replies[self.i - 1];
+        }
+    };
+    const schemas = try std.json.parseFromSliceLeaky(Value, a, "{\"get_weather\":" ++ schema_json ++ "}", .{});
+    const cairo = try std.json.parseFromSliceLeaky(Value, a, "{\"city\":\"~cairo\"}", .{});
+    const oslo = try std.json.parseFromSliceLeaky(Value, a, "{\"city\":\"~oslo\"}", .{});
+    const it: Item = .{ .id = "two", .tools = &.{"get_weather"}, .user = "?", .steps = &.{ .{ .tool = "get_weather", .args = cairo, .result = "31" }, .{ .tool = "get_weather", .args = oslo, .result = "4" } }, .answer = &.{"cairo"} };
+    var log: std.ArrayList(u8) = .empty;
+    var s: Script = .{ .replies = &.{
+        .{ .calls = &.{.{ .name = "get_weather", .arguments = "{\"city\":\"Oslo\"}" }} },
+        .{ .calls = &.{.{ .name = "get_weather", .arguments = "{\"city\":\"Cairo\"}" }} },
+        .{ .content = "Cairo" },
+    } };
+    try t.expectEqual(Score{ .choice = true, .args = true, .answer = true }, try run(a, &s, schemas, it, false, 64, &log));
+    try t.expect(std.mem.indexOf(u8, log.items, "final: Cairo") != null);
 }
