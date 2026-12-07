@@ -15,6 +15,7 @@ const selectTopK = math.selectTopK;
 const safetensors = @import("../pack/safetensors.zig");
 const f32ToBf16 = safetensors.f32ToBf16;
 const bf16ToF32 = safetensors.bf16ToF32;
+const nvfp4 = @import("../kv/nvfp4.zig");
 
 pub const Attn = struct {
     q: Mat, // [heads * 2*hd, H]   per head: [query | output gate]
@@ -33,6 +34,8 @@ pub const AttnState = struct {
     v: std.ArrayList(u16) = .empty,
     kf: std.ArrayList(f32) = .empty, // the same in f32 when State.kv_f32 (reference checks)
     vf: std.ArrayList(f32) = .empty,
+    k4: std.ArrayList(u8) = .empty, // [tokens * kv_heads] NVFP4 rows when State.kv_codec == .nvfp4
+    v4: std.ArrayList(u8) = .empty,
     groups: std.ArrayList(f32) = .empty, // [complete groups * D] pooled index keys
     tail: []f32, // [D] running sum of the unfinished group
     tail_n: usize = 0,
@@ -80,6 +83,8 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
     if (st.kv_f32) {
         try as.kf.appendSlice(alloc, kk);
         try as.vf.appendSlice(alloc, vv);
+    } else if (st.kv_codec == .nvfp4) {
+        try putNvfp4(alloc, as, st.pos, hd, kk, vv);
     } else {
         try appendBf16(alloc, &as.k, kk);
         try appendBf16(alloc, &as.v, vv);
@@ -129,7 +134,15 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
 
     const tail_start = n_groups * gsz;
     const n_vis = sel.len * gsz + (n_tok - tail_start);
-    if (st.kv_f32) attend(f32, c, st.pool, as.kf.items, as.vf.items, sel, n_tok, tail_start, q, st.attn_w, n_vis, attn_out) else attend(u16, c, st.pool, as.k.items, as.v.items, sel, n_tok, tail_start, q, st.attn_w, n_vis, attn_out);
+    const kv_dim = nkv * hd;
+    if (st.kv_f32) {
+        attend(Plain(f32), .{ .K = as.kf.items, .V = as.vf.items, .kv_dim = kv_dim, .hd = hd }, c, st.pool, sel, n_tok, tail_start, q, st.attn_w, n_vis, attn_out);
+    } else if (st.kv_codec == .nvfp4) {
+        const rb = nvfp4.rowBytes(hd);
+        attend(Nv4, .{ .K = as.k4.items, .V = as.v4.items, .stride = nkv * rb, .rb = rb }, c, st.pool, sel, n_tok, tail_start, q, st.attn_w, n_vis, attn_out);
+    } else {
+        attend(Plain(u16), .{ .K = as.k.items, .V = as.v.items, .kv_dim = kv_dim, .hd = hd }, c, st.pool, sel, n_tok, tail_start, q, st.attn_w, n_vis, attn_out);
+    }
     for (attn_out, gate) |*o, g| o.* *= sigmoid(g);
 }
 
@@ -190,12 +203,71 @@ fn axpyBf16(w: f32, b: []const u16, y: []f32) void {
     while (i < y.len) : (i += 1) y[i] += w * bf16ToF32(b[i]);
 }
 
-/// Softmax attention of every query head over the selected groups and the open tail.
-fn attend(comptime T: type, c: *const Config, pool: ?*Pool, K: []const T, V: []const T, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w_all: []f32, n_vis: usize, attn_out: []f32) void {
-    const Ctx = struct {
-        c: *const Config,
+/// NVFP4 KV: each token's K and V head rows are encoded once (nvfp4.encodeRow, from the
+/// f32 rows, not BF16) and attend() dots against the codes, so nothing is dequantized but
+/// the rows a token reads, and those only in registers. No BF16 window: results depend
+/// only on the stored bytes, so a restored snapshot continues identically.
+/// Row `pos` is written in place, so a rewind that only moved st.pos (mtp) stays right.
+fn putNvfp4(alloc: std.mem.Allocator, as: *AttnState, pos: usize, hd: usize, kk: []const f32, vv: []const f32) !void {
+    if (hd % nvfp4.blk != 0) return error.UnsupportedHeadDim;
+    const rb = nvfp4.rowBytes(hd);
+    const stride = kk.len / hd * rb;
+    if (as.k4.items.len < pos * stride) return error.KvCacheGap;
+    try as.k4.resize(alloc, (pos + 1) * stride);
+    try as.v4.resize(alloc, (pos + 1) * stride);
+    const ko = as.k4.items[pos * stride ..];
+    const vo = as.v4.items[pos * stride ..];
+    for (0..kk.len / hd) |h| {
+        nvfp4.encodeRow(kk[h * hd ..][0..hd], ko[h * rb ..][0..rb]);
+        nvfp4.encodeRow(vv[h * hd ..][0..hd], vo[h * rb ..][0..rb]);
+    }
+}
+
+/// KV cache bytes per token per attention layer (K and V, every KV head).
+pub fn kvBytesPerToken(codec: @import("state.zig").KvCodec, hd: usize, kv_heads: usize) usize {
+    return 2 * kv_heads * switch (codec) {
+        .bf16 => hd * 2,
+        .nvfp4 => nvfp4.rowBytes(hd),
+    };
+}
+
+/// K and V stored as BF16 (u16) or f32 rows of kv_dim per token.
+fn Plain(comptime T: type) type {
+    return struct {
         K: []const T,
         V: []const T,
+        kv_dim: usize,
+        hd: usize,
+        fn dotK(r: @This(), q: []const f32, t: usize, h: usize) f32 {
+            const k = r.K[t * r.kv_dim + h * r.hd ..][0..r.hd];
+            return if (T == u16) dotBf16(q, k) else dot(q, k);
+        }
+        fn axpyV(r: @This(), w: f32, t: usize, h: usize, y: []f32) void {
+            const v = r.V[t * r.kv_dim + h * r.hd ..][0..r.hd];
+            if (T == u16) axpyBf16(w, v, y) else axpy(w, v, y);
+        }
+    };
+}
+
+/// K and V as NVFP4 rows, `stride` bytes per token.
+const Nv4 = struct {
+    K: []const u8,
+    V: []const u8,
+    stride: usize,
+    rb: usize,
+    fn dotK(r: Nv4, q: []const f32, t: usize, h: usize) f32 {
+        return nvfp4.dotRow(q, r.K[t * r.stride + h * r.rb ..][0..r.rb]);
+    }
+    fn axpyV(r: Nv4, w: f32, t: usize, h: usize, y: []f32) void {
+        nvfp4.axpyRow(w, r.V[t * r.stride + h * r.rb ..][0..r.rb], y);
+    }
+};
+
+/// Softmax attention of every query head over the selected groups and the open tail.
+fn attend(comptime R: type, kv: R, c: *const Config, pool: ?*Pool, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w_all: []f32, n_vis: usize, attn_out: []f32) void {
+    const Ctx = struct {
+        c: *const Config,
+        kv: R,
         sel: []const u32,
         n_tok: usize,
         tail_start: usize,
@@ -205,20 +277,19 @@ fn attend(comptime T: type, c: *const Config, pool: ?*Pool, K: []const T, V: []c
         attn_out: []f32,
         fn work(p: *anyopaque, h: usize) void {
             const x: *@This() = @ptrCast(@alignCast(p));
-            attendHead(T, x.c, x.K, x.V, x.sel, x.n_tok, x.tail_start, x.q, x.w_all[h * x.n_vis ..][0..x.n_vis], x.attn_out, h);
+            attendHead(R, x.kv, x.c, x.sel, x.n_tok, x.tail_start, x.q, x.w_all[h * x.n_vis ..][0..x.n_vis], x.attn_out, h);
         }
     };
-    var ctx: Ctx = .{ .c = c, .K = K, .V = V, .sel = sel, .n_tok = n_tok, .tail_start = tail_start, .q = q, .w_all = w_all, .n_vis = n_vis, .attn_out = attn_out };
+    var ctx: Ctx = .{ .c = c, .kv = kv, .sel = sel, .n_tok = n_tok, .tail_start = tail_start, .q = q, .w_all = w_all, .n_vis = n_vis, .attn_out = attn_out };
     // heads are independent; spread them once there is enough context to pay for it
     if (pool != null and n_tok >= 256) pool.?.run(c.num_heads, &ctx, Ctx.work) else for (0..c.num_heads) |h| Ctx.work(&ctx, h);
 }
 
 /// One query head's softmax attention over the selected groups and the open tail.
-fn attendHead(comptime T: type, c: *const Config, K: []const T, V: []const T, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w: []f32, attn_out: []f32, h: usize) void {
+fn attendHead(comptime R: type, kv: R, c: *const Config, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w: []f32, attn_out: []f32, h: usize) void {
     const nh = c.num_heads;
     const hd = c.head_dim;
     const nkv = c.num_kv_heads;
-    const kv_dim = nkv * hd;
     const gsz = c.idx_group;
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const rep = nh / nkv;
@@ -229,14 +300,14 @@ fn attendHead(comptime T: type, c: *const Config, K: []const T, V: []const T, se
         var n: usize = 0;
         for (sel) |g| {
             for (g * gsz..g * gsz + gsz) |t| {
-                const s = dotT(T, qh, K[t * kv_dim + kvh * hd ..][0..hd]) * scale;
+                const s = kv.dotK(qh, t, kvh) * scale;
                 w[n] = s;
                 max_s = @max(max_s, s);
                 n += 1;
             }
         }
         for (tail_start..n_tok) |t| {
-            const s = dotT(T, qh, K[t * kv_dim + kvh * hd ..][0..hd]) * scale;
+            const s = kv.dotK(qh, t, kvh) * scale;
             w[n] = s;
             max_s = @max(max_s, s);
             n += 1;
@@ -253,23 +324,15 @@ fn attendHead(comptime T: type, c: *const Config, K: []const T, V: []const T, se
         n = 0;
         for (sel) |g| {
             for (g * gsz..g * gsz + gsz) |t| {
-                axpyT(T, w[n] * inv_sum, V[t * kv_dim + kvh * hd ..][0..hd], oh);
+                kv.axpyV(w[n] * inv_sum, t, kvh, oh);
                 n += 1;
             }
         }
         for (tail_start..n_tok) |t| {
-            axpyT(T, w[n] * inv_sum, V[t * kv_dim + kvh * hd ..][0..hd], oh);
+            kv.axpyV(w[n] * inv_sum, t, kvh, oh);
             n += 1;
         }
     }
-}
-
-fn dotT(comptime T: type, a: []const f32, b: []const T) f32 {
-    return if (T == u16) dotBf16(a, b) else dot(a, b);
-}
-
-fn axpyT(comptime T: type, w: f32, b: []const T, y: []f32) void {
-    if (T == u16) axpyBf16(w, b, y) else axpy(w, b, y);
 }
 
 test "indexer scores are the same with and without the pool" {

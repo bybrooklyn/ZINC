@@ -19,6 +19,13 @@ pub const LayerState = struct {
     ple: ?ple.PleState = null,
 };
 
+pub const KvCodec = enum { bf16, nvfp4 };
+
+fn kvCodecEnv() KvCodec {
+    const v = std.c.getenv("Q4Z_KV") orelse return .bf16;
+    return if (std.mem.eql(u8, std.mem.span(v), "nvfp4")) .nvfp4 else .bf16;
+}
+
 pub const Trace = struct {
     hidden: ?[]f32 = null,
     router: ?[]u32 = null,
@@ -73,6 +80,9 @@ pub const State = struct {
     route_hist: ?[]u32 = null,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
     kv_f32: bool = false,
+    /// How the KV cache is stored when not kv_f32; set before the first token.
+    /// Q4Z_KV=nvfp4 picks NVFP4 at init.
+    kv_codec: KvCodec = .bf16,
     /// Tokens per prefill chunk: more reads each expert fewer times but needs more scratch.
     prefill_chunk: usize = 512,
     inv_freq: []const f32,
@@ -163,6 +173,7 @@ pub const State = struct {
 
         var self: State = .{
             .allocator = gpa,
+            .kv_codec = kvCodecEnv(),
             .arena = undefined,
             .layers = layers,
             .inv_freq = model.inv_freq,
@@ -216,6 +227,8 @@ pub const State = struct {
                 as.v.deinit(self.allocator);
                 as.kf.deinit(self.allocator);
                 as.vf.deinit(self.allocator);
+                as.k4.deinit(self.allocator);
+                as.v4.deinit(self.allocator);
                 as.groups.deinit(self.allocator);
             }
         }
@@ -240,6 +253,8 @@ pub const State = struct {
                 as.v.clearRetainingCapacity();
                 as.kf.clearRetainingCapacity();
                 as.vf.clearRetainingCapacity();
+                as.k4.clearRetainingCapacity();
+                as.v4.clearRetainingCapacity();
                 as.groups.clearRetainingCapacity();
                 @memset(as.tail, 0.0);
                 as.tail_n = 0;
