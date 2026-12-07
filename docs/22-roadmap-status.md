@@ -38,7 +38,7 @@ listed separately; nothing below is claimed faster until measured.
 | Trunk GEMM (the audit's "batched trunk projections") | done earlier: tiled int8 GEMM, 4-9x per matrix |
 | GDN state copies per chunk | done earlier: resident for the whole prefill |
 | PF-06 (chunk-parallel GDN) | done: WY form, chunks of 64 (k_gdn_prep, k_gdn_state, k_gdn_out); within 1.6e-5 of the sequential kernel at n = 1..512 and 32 heads; 512 tokens x 32 heads 1.28 -> 0.60 ms (`Q4Z_GDN_SEQ=1` keeps the old kernel) |
-| KV-04 (indexer scan) | part: group scores on the pool past the budget; the tiled batched scorer for prefill is open |
+| KV-04, PF-07 (indexer scan) | done: decode scores groups on the pool; prefill selects a whole chunk's groups at once (16 tokens a SIMD lane set, 64-group tiles, causal per token, candidates past a running threshold) with the same selection as token by token, then attends in parallel; 512-token chunk at 8192 groups 127 -> 6.85 ms (`Q4Z_IDX_SEQ=1` keeps the old path) |
 | PF-01 (instrumentation on the real model) | waiting for a model session |
 
 ## M2 — context capacity
