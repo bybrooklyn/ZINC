@@ -12,4 +12,4 @@ Git adds this automatically when you pass `-s`:
 git commit -s -m "your commit message"
 ```
 
-By signing off, you certify that you created the contribution (or have the right to submit it under the project's MIT license) and understand that your contribution and sign-off are public and permanently recorded in git history.
+By signing off, you certify that you created the contribution (or have the right to submit it under the project's licenses, MIT and Apache-2.0) and understand that your contribution and sign-off are public and permanently recorded in git history.

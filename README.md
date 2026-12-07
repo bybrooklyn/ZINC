@@ -68,4 +68,4 @@ python3 tools/golden/make_golden.py   # regenerate the reference fixture (needs 
 
 Design notes are in [`docs/`](docs/); they describe the plan, not the current state.
 
-MIT ([LICENSE](LICENSE)). Contributions need a DCO sign-off (`git commit -s`), see [DCO.md](DCO.md).
+Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Contributions are accepted under the same terms and need a DCO sign-off (`git commit -s`), see [DCO.md](DCO.md). The model weights q4z runs are Qwen's, under their own license (Apache-2.0).
