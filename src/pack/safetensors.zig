@@ -20,6 +20,9 @@ pub const TensorEntry = struct {
     }
 };
 
+/// Largest header accepted (the real shards' are a few hundred KiB).
+pub const max_header = 64 * 1024 * 1024;
+
 pub const SafetensorsIndex = struct {
     header_len: u64,
     payload_offset: u64,
@@ -69,6 +72,7 @@ fn parseDtype(s: []const u8) !Dtype {
 /// Parse a safetensors header from raw header JSON bytes and validate all tensor offsets against `file_size`.
 pub fn parseHeader(alloc: std.mem.Allocator, header_json: []const u8, file_size: u64) !SafetensorsIndex {
     const header_len: u64 = header_json.len;
+    if (header_len > max_header) return error.InvalidSafetensors;
     const payload_offset = 8 + header_len;
     if (payload_offset > file_size) return error.InvalidSafetensors;
     const payload_len = file_size - payload_offset;
@@ -100,8 +104,13 @@ pub fn parseHeader(alloc: std.mem.Allocator, header_json: []const u8, file_size:
         }
 
         const dtype = try parseDtype(dt_val.string);
-        const start: u64 = @intCast(off_val.array.items[0].integer);
-        const end: u64 = @intCast(off_val.array.items[1].integer);
+        const s_val = off_val.array.items[0];
+        const e_val = off_val.array.items[1];
+        if (s_val != .integer or e_val != .integer or s_val.integer < 0 or e_val.integer < 0) {
+            return error.InvalidSafetensors;
+        }
+        const start: u64 = @intCast(s_val.integer);
+        const end: u64 = @intCast(e_val.integer);
         if (end < start or end > payload_len) return error.OutOfBounds;
 
         const shape = try alloc.alloc(usize, sh_val.array.items.len);
@@ -120,6 +129,22 @@ pub fn parseHeader(alloc: std.mem.Allocator, header_json: []const u8, file_size:
             .data_start = start,
             .data_end = end,
         });
+    }
+
+    // tensors may leave gaps but must not share bytes
+    const order = try alloc.alloc(usize, list.items.len);
+    defer alloc.free(order);
+    for (order, 0..) |*o, i| o.* = i;
+    std.mem.sort(usize, order, list.items, struct {
+        fn lt(es: []const TensorEntry, a: usize, b: usize) bool {
+            return es[a].data_start < es[b].data_start;
+        }
+    }.lt);
+    var prev_end: u64 = 0;
+    for (order) |i| {
+        const e = list.items[i];
+        if (e.data_start < prev_end) return error.InvalidSafetensors;
+        prev_end = @max(prev_end, e.data_end);
     }
 
     return .{
@@ -141,7 +166,7 @@ pub fn openIndex(io: std.Io, alloc: std.mem.Allocator, path: []const u8) !Safete
     var len_buf: [8]u8 = undefined;
     if (try f.readPositionalAll(io, &len_buf, 0) != 8) return error.IoFailed;
     const hlen = std.mem.readInt(u64, &len_buf, .little);
-    if (hlen == 0 or hlen > 64 * 1024 * 1024 or 8 + hlen > st.size) return error.InvalidSafetensors;
+    if (hlen == 0 or hlen > max_header or 8 + hlen > st.size) return error.InvalidSafetensors;
 
     const hbuf = try alloc.alloc(u8, @intCast(hlen));
     defer alloc.free(hbuf);
@@ -202,4 +227,44 @@ test "M4 safetensors: BF16 header parsing and exact streaming decode" {
     var decoded: [8]f32 = undefined;
     try decodeToF32(e.dtype, std.mem.sliceAsBytes(&bf16s), &decoded);
     for (vals, 0..) |v, i| try std.testing.expectEqual(v, decoded[i]);
+}
+
+fn expectBadHeader(json: []const u8, payload: u64) !void {
+    if (parseHeader(std.testing.allocator, json, 8 + json.len + payload)) |idx| {
+        var i = idx;
+        i.deinit();
+        return error.TestUnexpectedResult;
+    } else |_| {}
+}
+
+test "safetensors header: malformed offsets are rejected" {
+    // wrong type, fractional, negative, reversed, past the end, overlapping, not an object
+    try expectBadHeader(
+        \\{"a":{"dtype":"U8","shape":[4],"data_offsets":["0",4]}}
+    , 8);
+    try expectBadHeader(
+        \\{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4.5]}}
+    , 8);
+    try expectBadHeader(
+        \\{"a":{"dtype":"U8","shape":[4],"data_offsets":[-4,0]}}
+    , 8);
+    try expectBadHeader(
+        \\{"a":{"dtype":"U8","shape":[4],"data_offsets":[4,0]}}
+    , 8);
+    try expectBadHeader(
+        \\{"a":{"dtype":"U8","shape":[4],"data_offsets":[6,10]}}
+    , 8);
+    try expectBadHeader(
+        \\{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"b":{"dtype":"U8","shape":[4],"data_offsets":[2,6]}}
+    , 8);
+    try expectBadHeader(
+        \\{"a":"x"}
+    , 8);
+    // a header past the cap is refused before parsing
+    const big = try std.testing.allocator.alloc(u8, max_header + 1);
+    defer std.testing.allocator.free(big);
+    @memset(big, ' ');
+    big[0] = '{';
+    big[big.len - 1] = '}';
+    try std.testing.expectError(error.InvalidSafetensors, parseHeader(std.testing.allocator, big, 8 + big.len));
 }
