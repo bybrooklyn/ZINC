@@ -101,7 +101,7 @@ pub const Dev = struct {
     vf: ?*@import("verify_dev.zig").Verify = null, // speculative verify buffers, made on use
     dfr: ?*Defer = null, // expert deferral (defer.zig), ZINC_DEFER
     greedy_rounds: bool = false, // rounds bring back each row's argmax, not the rows (session)
-    k_argmax: ?hal.Func = null,
+    k_argmax: ?[2]hal.Func = null,
 
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
@@ -844,6 +844,8 @@ pub const Dev = struct {
         }
         try gpu.mvDev(model.lm_head, d.xl, d.logits);
         if (d.xc) |x| if (x.n_pending > 0) { // converted while the lm_head runs
+            gpu.waiting = true; // (the logits' copy waits on this segment)
+            defer gpu.waiting = false;
             try gpu.segEnd();
             const t0 = Gpu.now();
             try x.prepFills();

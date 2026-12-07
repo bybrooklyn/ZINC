@@ -556,12 +556,12 @@ test "k_argmax picks what sampler.argmax picks: ties, NaN, infinities, empty row
     const di = try gpu.allocF32(rows);
     defer gpu.freeDev(di);
     try gpu.put(dx, &x);
-    const f = try gpu.func("k_argmax");
-    var p0 = dx;
-    var vu: u32 = V;
-    var p1 = di;
-    var ps = [_]?*anyopaque{ &p0, &vu, &p1 };
-    try gpu.launch(f, .{ rows, 1, 1 }, .{ 1024, 1, 1 }, 0, &ps);
+    const part = try gpu.allocF32(rows * 64);
+    defer gpu.freeDev(part);
+    var d: devstep.Dev = undefined;
+    d.gpu = gpu;
+    d.k_argmax = null;
+    try @import("round_dev.zig").argmax(&d, dx, V, rows, part, di);
     var got: [rows]f32 = undefined;
     try gpu.get(&got, di);
     for (0..rows) |r| try testing.expectEqual(sampler.argmax(x[r * V ..][0..V]), @as(u32, @bitCast(got[r])));

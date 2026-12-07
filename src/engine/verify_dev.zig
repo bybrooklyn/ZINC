@@ -28,6 +28,7 @@ pub const Verify = struct {
     ple: []?PleSave,
     logits: Ptr = 0, // [cap][V]
     ids: Ptr = 0, // [cap] each row's argmax (Dev.greedy_rounds)
+    am_part: Ptr = 0, // [cap][argmax_split][2] its first stage
     host_ids: []u32 = &.{},
     proj: Ptr = 0, // [cap][2 q | k | v | idx] attention projections
     ch: prefill.Chunk = undefined, // host rows: x, experts, PLE, the CPU attention core
@@ -74,6 +75,7 @@ pub const Verify = struct {
         }
         v.logits = try v.alloc(d, cap * c.vocab_size);
         v.ids = try v.alloc(d, cap);
+        v.am_part = try v.alloc(d, cap * round_dev.argmax_split * 2);
         v.host_ids = try a.alloc(u32, cap);
         const pw = 2 * c.num_heads * c.head_dim + 2 * c.num_kv_heads * c.head_dim + (c.idx_heads + 1) * c.idx_head_dim;
         v.proj = try v.alloc(d, cap * pw);

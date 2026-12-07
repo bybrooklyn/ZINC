@@ -303,6 +303,23 @@ fn copies(gpa: std.mem.Allocator, gpu: *Gpu, out: *std.Io.Writer) !void {
             try out.print(" {s} {s} {d:.0} us,", .{ e[0], if (k == 0) "pinned" else "pageable", @as(f64, @floatFromInt(best)) / 1e3 });
         }
     }
+    // a greedy round instead: each row's argmax, its ids down, then one row
+    var d: engine.devstep.Dev = undefined;
+    d.gpu = gpu;
+    d.k_argmax = null;
+    const part = try gpu.allocF32(9 * 64 + 9);
+    defer gpu.freeDev(part);
+    for ([_]u32{ 2, 9 }) |rows| {
+        var best: u64 = std.math.maxInt(u64);
+        for (0..50) |_| {
+            const t0 = Gpu.now();
+            try @import("../engine/round_dev.zig").argmax(&d, dev, full_vocab, rows, part, part + 9 * 64 * 4);
+            try gpu.get(page[0..rows], dev);
+            try gpu.get(page[0..full_vocab], dev);
+            best = @min(best, Gpu.now() - t0);
+        }
+        try out.print(" argmax of {d} rows + ids + one row {d:.0} us,", .{ rows, @as(f64, @floatFromInt(best)) / 1e3 });
+    }
     try out.writeAll("\n");
 }
 

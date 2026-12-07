@@ -425,31 +425,43 @@ __device__ __forceinline__ bool amBetter(float a, unsigned ai, float b, unsigned
     return va && (!vb || a > b || (a == b && ai < bi));
 }
 
-extern "C" __global__ void __launch_bounds__(1024) k_argmax(const float *x, unsigned V, unsigned *out) {
-    __shared__ float bv[32];
-    __shared__ unsigned bi[32];
-    const float *r = x + (size_t)blockIdx.x * V;
-    float v = -INFINITY;
-    unsigned i = 0;
-    for (unsigned j = threadIdx.x; j < V; j += blockDim.x)
-        if (amBetter(r[j], j, v, i)) v = r[j], i = j;
+__device__ __forceinline__ void amWarp(float &v, unsigned &i) {
     for (int o = 16; o > 0; o >>= 1) {
         float ov = __shfl_down_sync(0xffffffffu, v, o);
         unsigned oi = __shfl_down_sync(0xffffffffu, i, o);
         if (amBetter(ov, oi, v, i)) v = ov, i = oi;
     }
+}
+
+// Stage one: block (s, r) takes every gridDim.x-th 1024 of row r; its best into part[r][s]
+// (value, index). The rule picks the same winner in any order.
+extern "C" __global__ void __launch_bounds__(1024) k_argmax(const float *x, unsigned V, float *part) {
+    __shared__ float bv[32];
+    __shared__ unsigned bi[32];
+    const float *r = x + (size_t)blockIdx.y * V;
+    float v = -INFINITY;
+    unsigned i = 0;
+    for (unsigned j = blockIdx.x * blockDim.x + threadIdx.x; j < V; j += gridDim.x * blockDim.x)
+        if (amBetter(r[j], j, v, i)) v = r[j], i = j;
+    amWarp(v, i);
     if ((threadIdx.x & 31) == 0) bv[threadIdx.x / 32] = v, bi[threadIdx.x / 32] = i;
     __syncthreads();
     if (threadIdx.x < 32) {
         v = threadIdx.x < blockDim.x / 32 ? bv[threadIdx.x] : -INFINITY;
         i = threadIdx.x < blockDim.x / 32 ? bi[threadIdx.x] : 0;
-        for (int o = 16; o > 0; o >>= 1) {
-            float ov = __shfl_down_sync(0xffffffffu, v, o);
-            unsigned oi = __shfl_down_sync(0xffffffffu, i, o);
-            if (amBetter(ov, oi, v, i)) v = ov, i = oi;
-        }
-        if (threadIdx.x == 0) out[blockIdx.x] = (isnan(v) || v == -INFINITY) ? 0 : i;
+        amWarp(v, i);
+        float *p = part + 2 * ((size_t)blockIdx.y * gridDim.x + blockIdx.x);
+        if (threadIdx.x == 0) p[0] = v, p[1] = __uint_as_float(i);
     }
+}
+
+// Stage two: row blockIdx.x's s (at most 32) parts into out (a warp a row).
+extern "C" __global__ void k_argmax_fin(const float *part, unsigned s, unsigned *out) {
+    const float *p = part + 2 * (size_t)blockIdx.x * s;
+    float v = threadIdx.x < s ? p[2 * threadIdx.x] : -INFINITY;
+    unsigned i = threadIdx.x < s ? __float_as_uint(p[2 * threadIdx.x + 1]) : 0;
+    amWarp(v, i);
+    if (threadIdx.x == 0) out[blockIdx.x] = (isnan(v) || v == -INFINITY) ? 0 : i;
 }
 
 // Busy for ns nanoseconds (the profiler queues launches behind it).

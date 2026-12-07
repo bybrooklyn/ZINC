@@ -205,14 +205,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     // every position's logits, the new KV rows and the streams: one wait
     try prefill_dev.pre(d, b, c, &m.mixer, d.mixer_norm, n, false);
     try gpu.mmDev(m.lm_head, n, b.x, v.logits);
-    if (d.greedy_rounds) { // each row's argmax comes back, the rows stay (verify_dev.rowTo)
-        if (d.k_argmax == null) d.k_argmax = try gpu.func("k_argmax");
-        var lp = v.logits;
-        var Vu: u32 = @intCast(V);
-        var ip = v.ids;
-        var pa = [_]?*anyopaque{ &lp, &Vu, &ip };
-        try gpu.launch(d.k_argmax.?, .{ @intCast(n), 1, 1 }, .{ 1024, 1, 1 }, 0, &pa);
-    }
+    if (d.greedy_rounds) try argmax(d, v.logits, V, n, v.am_part, v.ids); // the rows stay (verify_dev.rowTo)
     if (ga) |a| try a.sendRound(n);
     try gpu.get(ch.streams[0 .. n * H4], b.streams);
     if (d.greedy_rounds) {
@@ -221,6 +214,23 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     if (streams) |out| @memcpy(out[0 .. n * H4], ch.streams[0 .. n * H4]);
     @memcpy(st.streams, row(ch.streams, n - 1, H4));
     st.pos = if (ga == null) p0 + n else p0; // the CPU core appended its rows
+}
+
+/// Blocks a row in k_argmax's first stage (at most 32).
+pub const argmax_split = 32;
+
+/// ids[r] = sampler.argmax of row r of x ([n][V]); part is [n][argmax_split][2] scratch.
+pub fn argmax(d: *Dev, x: hal.DevPtr, V: usize, n: usize, part: hal.DevPtr, ids: hal.DevPtr) !void {
+    if (d.k_argmax == null) d.k_argmax = .{ try d.gpu.func("k_argmax"), try d.gpu.func("k_argmax_fin") };
+    var xp = x;
+    var Vu: u32 = @intCast(V);
+    var pp = part;
+    var p1 = [_]?*anyopaque{ &xp, &Vu, &pp };
+    try d.gpu.launch(d.k_argmax.?[0], .{ argmax_split, @intCast(n), 1 }, .{ 1024, 1, 1 }, 0, &p1);
+    var s: u32 = argmax_split;
+    var ip = ids;
+    var p2 = [_]?*anyopaque{ &pp, &s, &ip };
+    try d.gpu.launch(d.k_argmax.?[1], .{ @intCast(n), 1, 1 }, .{ 32, 1, 1 }, 0, &p2);
 }
 
 /// The attention core on the CPU (no mirror): projections down, each token in turn, out up.
