@@ -76,6 +76,8 @@ pub const Dev = struct {
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
     ahead: prefetch.Slot = .{}, // routed experts read ahead into L3 (prefetch.zig)
+    xpf: ?*@import("xpf.zig").XPf = null, // prefill's routed experts streamed to the GPU
+    xpf_off: bool = false, // refused once: not asked again
     gdn_on_dev: bool = false, // GDN state lives in VRAM for a whole prefill (gdnRun skips copies)
     kn: ?[3]hal.Func = null, // chunk GDN kernels, looked up once
     k128: ?hal.Func = null,
@@ -114,6 +116,8 @@ pub const Dev = struct {
         d.pf = .{};
         d.xc = null;
         d.ahead = .{};
+        d.xpf = null;
+        d.xpf_off = false;
         d.gdn_on_dev = false;
         d.kn = null;
         d.k128 = null;
@@ -231,6 +235,7 @@ pub const Dev = struct {
             if (x.lookups > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of expert uses served from VRAM, {d} fills\n", .{ x.quota, 100 * @as(f64, @floatFromInt(x.hits)) / @as(f64, @floatFromInt(x.lookups)), x.fills });
             x.deinit();
         }
+        if (d.xpf) |x| x.deinit();
         if (d.ad) |a| a.deinit();
         d.ahead.deinit();
         if (d.vf) |v| v.deinit(d);

@@ -29,8 +29,12 @@ pub const Opts = struct {
     pin: bool = true, // page-lock the experts' RAM; ZINC_XPF_PIN=0 copies through a pinned ring
     mb: ?u64 = null, // VRAM budget, ZINC_XPF_MB
 
+    /// Tests set this in place of the environment.
+    pub var override: ?Opts = null;
+
     /// null with ZINC_XPF=0.
     pub fn fromEnv() ?Opts {
+        if (override) |o| return o;
         if (env("ZINC_XPF")) |v| if (std.mem.eql(u8, v, "0")) return null;
         var o: Opts = .{};
         if (env("ZINC_XPF_MIN")) |v| o.min_tokens = std.fmt.parseInt(usize, v, 10) catch o.min_tokens;
@@ -75,6 +79,7 @@ pub const XPf = struct {
     reg: ?[]const u8 = null,
     stager: ?*Stager = null,
     skip_copy: bool = false, // bench: compute only (the slots hold whatever they hold)
+    min_tokens: usize = 0, // the caller's: chunks below run on the CPU
     cap: usize,
     xq: Ptr = 0,
     xs: Ptr = 0,

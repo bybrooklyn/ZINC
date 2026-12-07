@@ -204,3 +204,51 @@ fn dot(codes: []const u8, zp: f32, scales: [*]const u16, row: usize, q: []const 
     }
     return @floatCast(s);
 }
+
+test "widened tiny model: a GPU-resident prefill with streamed experts matches the CPU prefill" {
+    const gpa = testing.allocator;
+    const mz = @import("model.zig");
+    const rt = @import("rot_test.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ck = mz.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(try rt.widen(a));
+    var model = try mz.Model.init(gpa, &ck, try rt.wideConfig(a));
+    defer model.deinit();
+    const l = bpx.Layout.forModel(&model);
+    const file = try a.alignedAlloc(u8, .fromByteUnits(4096), l.fileBytes());
+    var sink: bpx.MemSink = .{ .bytes = file };
+    _ = try bpx.fillRot(gpa, null, &model, null, rot.default_seed, false, &sink, null);
+    try bpx.attach(&model, file);
+    _ = try @import("offload.zig").upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const toks = [_]u32{ 7, 231, 101, 88, 175, 303, 257, 283, 173, 28, 34, 9, 140, 66 };
+    var cpu = try mz.State.init(gpa, &model);
+    defer cpu.deinit();
+    const want = try a.dupe(f32, (try model.prefill(&cpu, &toks, true, null)).?);
+    xpf.Opts.override = .{ .min_tokens = 4, .piece = 5, .mb = 64 };
+    defer xpf.Opts.override = null;
+    var g = try mz.State.init(gpa, &model);
+    defer g.deinit();
+    g.gpu = gpu;
+    g.trunk = dev;
+    g.prefill_chunk = 6; // chunks of 6, 6 and 2 (the last on the CPU)
+    const got = (try model.prefill(&g, &toks, true, null)).?;
+    try testing.expect(dev.xpf != null);
+    const kl = @import("kld.zig").kl(want, got);
+    // the same resident prefill with the experts on the CPU, for scale
+    xpf.Opts.override = .{ .min_tokens = 1000 };
+    var g0 = try mz.State.init(gpa, &model);
+    defer g0.deinit();
+    g0.gpu = gpu;
+    g0.trunk = dev;
+    g0.prefill_chunk = 6;
+    const kl0 = @import("kld.zig").kl(want, (try model.prefill(&g0, &toks, true, null)).?);
+    std.debug.print("widened tiny resident prefill vs CPU prefill: KL {e:.2} streamed experts, {e:.2} CPU experts\n", .{ kl, kl0 });
+    try testing.expect(kl < 1e-3);
+}

@@ -13,6 +13,7 @@ const prefill = @import("prefill.zig");
 const hyper = @import("hyper.zig");
 const attn = @import("attn.zig");
 const moe = @import("moe.zig");
+const xpf = @import("xpf.zig");
 const Ptr = hal.DevPtr;
 const off = Dev.off;
 const grid = Dev.grid;
@@ -144,6 +145,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     d.gdn_on_dev = true;
     defer d.gdn_on_dev = false;
     errdefer d.pull(st) catch {};
+    const xp = streamer(m, st, d, @min(tokens.len, per));
     var warm: @import("ple_warm.zig").Warm = undefined;
     const warming = warm.begin(m, st, tokens, per);
     defer if (warming) warm.stop();
@@ -158,6 +160,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             for (0..c.hc_count) |s| @memcpy(row(ch.streams, t, H4)[s * H ..][0..H], st.x[0..H]);
         }
         try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+        const on_gpu = if (xp) |x| n >= x.min_tokens else false;
+        if (on_gpu) try xp.?.begin();
         for (m.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
                 try gpu.get(ch.streams[0 .. n * H4], b.streams);
@@ -207,12 +211,16 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             var ps = [_]?*anyopaque{ &sg, &su, &S };
             try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
             try gpu.mmDev(mo.sh_down, n, b.sg, b.shy);
-            try gpu.get(ch.xs[0 .. n * H], b.x);
-            try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
-            const tm = @import("gpu.zig").Gpu.now();
-            moe.batchRouted(c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
-            st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
-            try gpu.put(b.y, ch.ys[0 .. n * H]);
+            if (on_gpu and xp.?.has(li)) {
+                try routedOnGpu(c, st, mo, xp.?, &ch, b, li, n);
+            } else {
+                try gpu.get(ch.xs[0 .. n * H], b.x);
+                try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
+                const tm = @import("gpu.zig").Gpu.now();
+                moe.batchRouted(c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
+                st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
+                try gpu.put(b.y, ch.ys[0 .. n * H]);
+            }
             var y = b.y;
             var shy = b.shy;
             var sc = b.scale;
@@ -233,6 +241,55 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         if (st.chunk_hook) |h| try h.f(h.ctx);
     }
     try d.pull(st);
+}
+
+/// b.y = layer li's routed experts for the chunk: routed on the CPU, experts [0, eg)
+/// streamed to the GPU, the rest on the CPU meanwhile.
+fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *prefill.Chunk, b: *Bufs, li: usize, n: usize) !void {
+    const H = c.hidden_size;
+    const E = c.num_experts;
+    const gpu = x.gpu;
+    const share = x.eg < E;
+    try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
+    if (share) try gpu.get(ch.xs[0 .. n * H], b.x);
+    const tm = @import("gpu.zig").Gpu.now();
+    defer st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
+    moe.group(c, st, li, &ch.mb, n, ch.xs[0 .. n * H]); // (x only for hooks, off here)
+    try x.launch(li, &ch.mb, n, b.x);
+    if (share) {
+        const ys = ch.ys[0 .. n * H];
+        @memset(ys, 0);
+        moe.bpBatch(c, st, mo.bp.?, &ch.mb, n, ch.xs[0 .. n * H], ys, x.eg, E);
+        try gpu.put(b.y, ys);
+    }
+    try x.finish(n, b.y, share);
+}
+
+/// The expert streamer for chunks of up to `cap` tokens (made on first use), or null: the
+/// routed experts stay on the CPU (hooks that need them there, no bitplane experts, too
+/// small a chunk, ZINC_XPF=0, or a refused budget).
+fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
+    if (st.calib != null or st.collect != null or st.weight_probe != null or st.bf16_experts or d.xpf_off) return null;
+    const o = xpf.Opts.fromEnv() orelse return null;
+    if (cap < o.min_tokens) return null;
+    if (d.xpf) |x| {
+        if (x.cap >= cap) return x;
+        x.deinit();
+        d.xpf = null;
+    }
+    const c = &m.cfg;
+    var layers: [256]?@import("bpx.zig").Layer = undefined;
+    if (m.layers.len > layers.len) return null;
+    for (m.layers, layers[0..m.layers.len]) |*l, *o2| o2.* = if (l.moe.bp) |bp| bp else null;
+    const io: ?std.Io = if (st.pool) |p| p.io else null;
+    d.xpf = xpf.XPf.init(d.gpa, d.gpu, io, layers[0..m.layers.len], c.num_experts, c.hidden_size, c.moe_inter, c.top_k, cap, o) catch null;
+    const x = d.xpf orelse {
+        d.xpf_off = true;
+        return null;
+    };
+    x.min_tokens = o.min_tokens;
+    if (!@import("builtin").is_test) std.debug.print("prefill experts on the GPU: {d} of {d} a layer, {d} slots of {d} ({d} MB), {s}\n", .{ x.eg, c.num_experts, x.R, x.pe, x.R * x.slot_bytes >> 20, if (x.reg != null) "pinned in place" else "through a pinned ring" });
+    return x;
 }
 
 test "chunk buffers that run out of memory partway are all freed" {

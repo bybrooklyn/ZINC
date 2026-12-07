@@ -90,7 +90,7 @@ test "rotated experts: kernels give W x within quantization error, lower than pl
 
 /// The tiny checkpoint widened to 128 (mount_test's widen), expert weights with outlier
 /// columns.
-fn widen(a: std.mem.Allocator) ![]u8 {
+pub fn widen(a: std.mem.Allocator) ![]u8 {
     var ck = mz.Checkpoint.init(testing.allocator);
     defer ck.deinit();
     try ck.addSafetensors(mz.testdata.model);
@@ -141,7 +141,7 @@ fn widen(a: std.mem.Allocator) ![]u8 {
     return out;
 }
 
-fn wideConfig(a: std.mem.Allocator) ![]u8 {
+pub fn wideConfig(a: std.mem.Allocator) ![]u8 {
     var cfg = try a.dupe(u8, mz.testdata.config);
     cfg = try std.mem.replaceOwned(u8, a, cfg, "\"hidden_size\": 48", "\"hidden_size\": 128");
     return std.mem.replaceOwned(u8, a, cfg, "\"moe_intermediate_size\": 20", "\"moe_intermediate_size\": 128");
