@@ -466,6 +466,8 @@ test {
     _ = @import("verify_test.zig");
     _ = @import("qmat_test.zig");
     _ = @import("xfile_test.zig");
+    _ = @import("xcache_test.zig");
+    _ = @import("determinism_test.zig");
     _ = @import("kld.zig");
     _ = @import("matmat.zig");
     _ = @import("bpx.zig");

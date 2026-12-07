@@ -1,0 +1,188 @@
+//! Decode is a function of the tokens: identical runs from fresh states give the same logits
+//! bit for bit, with the VRAM expert cache filling and evicting, and whatever the threads.
+const std = @import("std");
+const testing = std.testing;
+const Gpu = @import("gpu.zig").Gpu;
+const qwen4 = @import("model.zig");
+const offload = @import("offload.zig");
+const xcache = @import("xcache.zig");
+const bpx = @import("bpx.zig");
+const Pool = @import("pool.zig").Pool;
+const tiny = @import("testdata.zig");
+const safetensors = @import("../pack/safetensors.zig");
+
+/// The tiny model at hidden 128, expert width 128 (whole bitplane groups), with Q4ZB experts.
+const Wide = struct {
+    arena: std.heap.ArenaAllocator,
+    ckpt: qwen4.Checkpoint,
+    model: qwen4.Model,
+
+    fn init(w: *Wide) !void {
+        const gpa = testing.allocator;
+        w.arena = .init(gpa);
+        errdefer w.arena.deinit();
+        const a = w.arena.allocator();
+        var cfg = try std.mem.replaceOwned(u8, a, tiny.config, "\"hidden_size\": 48", "\"hidden_size\": 128");
+        cfg = try std.mem.replaceOwned(u8, a, cfg, "\"moe_intermediate_size\": 20", "\"moe_intermediate_size\": 128");
+        w.ckpt = qwen4.Checkpoint.init(gpa);
+        errdefer w.ckpt.deinit();
+        try w.ckpt.addSafetensors(try widen(a));
+        w.model = try qwen4.Model.init(gpa, &w.ckpt, cfg);
+        errdefer w.model.deinit();
+        const l = bpx.Layout.forModel(&w.model);
+        const bytes = try a.alignedAlloc(u8, .@"64", l.fileBytes());
+        @memset(bytes, 0);
+        const Sink = struct {
+            buf: []u8,
+            pub fn put(s: *@This(), at: usize, d: []const u8) !void {
+                @memcpy(s.buf[at..][0..d.len], d);
+            }
+        };
+        var sink: Sink = .{ .buf = bytes };
+        _ = try bpx.fill(gpa, null, &w.model, null, false, &sink, null);
+        try bpx.attach(&w.model, bytes);
+    }
+
+    fn deinit(w: *Wide) void {
+        w.model.deinit();
+        w.ckpt.deinit();
+        w.arena.deinit();
+    }
+};
+
+/// The tiny checkpoint with 48 -> 128 and the experts' 20 -> 128, random weights.
+fn widen(a: std.mem.Allocator) ![]u8 {
+    var ck = qwen4.Checkpoint.init(testing.allocator);
+    defer ck.deinit();
+    try ck.addSafetensors(tiny.model);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = ck.map.keyIterator();
+    while (it.next()) |k| try names.append(a, k.*);
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn f(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.f);
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    var data: std.ArrayList(u8) = .empty;
+    var prng = std.Random.DefaultPrng.init(0x21a);
+    try hdr.writer.writeByte('{');
+    for (names.items, 0..) |n, i| {
+        const t = ck.get(n).?;
+        const ex = std.mem.indexOf(u8, n, ".mlp.experts.") != null;
+        const shape = try a.dupe(usize, t.shape);
+        for (shape) |*d| d.* = switch (d.*) {
+            48 => 128,
+            192 => 512,
+            20, 40 => if (ex) d.* * 128 / 20 else d.*,
+            else => d.*,
+        };
+        const start = data.items.len;
+        if (t.dtype == .i64) try data.appendSlice(a, t.data) else {
+            var count: usize = 1;
+            for (shape) |d| count *= d;
+            for (0..count) |_| {
+                const v = safetensors.f32ToBf16(prng.random().floatNorm(f32) * 0.1);
+                try data.appendSlice(a, std.mem.asBytes(&v));
+            }
+        }
+        if (i > 0) try hdr.writer.writeByte(',');
+        try hdr.writer.print("\"{s}\":{{\"dtype\":\"{s}\",\"shape\":", .{ n, if (t.dtype == .i64) "I64" else "BF16" });
+        try std.json.Stringify.value(shape, .{}, &hdr.writer);
+        try hdr.writer.print(",\"data_offsets\":[{d},{d}]}}", .{ start, data.items.len });
+    }
+    try hdr.writer.writeByte('}');
+    const h = hdr.written();
+    const out = try a.alloc(u8, 8 + h.len + data.items.len);
+    std.mem.writeInt(u64, out[0..8], h.len, .little);
+    @memcpy(out[8..][0..h.len], h);
+    @memcpy(out[8 + h.len ..], data.items);
+    return out;
+}
+
+const n_tok = 96;
+
+fn tokens() [n_tok]u32 {
+    var t: [n_tok]u32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xde7);
+    for (&t) |*v| v.* = prng.random().uintLessThan(u32, 320);
+    return t;
+}
+
+/// Every position's logits from a fresh state (and a fresh device step with `slots` cache
+/// slots a layer when gpu is set).
+fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32 {
+    const gpa = testing.allocator;
+    const m = &w.model;
+    const V = m.cfg.vocab_size;
+    var st = try qwen4.State.init(gpa, m);
+    defer st.deinit();
+    st.pool = pool;
+    var dev: ?*qwen4.devstep.Dev = null;
+    defer if (dev) |d| d.deinit();
+    if (gpu) |g| {
+        st.gpu = g;
+        const d = try qwen4.devstep.Dev.init(gpa, g, m);
+        dev = d;
+        if (d.xc) |x| x.deinit();
+        d.xc = null;
+        const c = &m.cfg;
+        const sb = 2 * c.moe_inter * 72 + c.hidden_size * 72; // rows of 128: 64 + 2 bytes, padded
+        d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, slots * m.layers.len * sb, c.top_k);
+        try testing.expectEqual(slots, d.xc.?.quota);
+        try d.push(&st);
+        st.dev = d;
+    }
+    const out = try gpa.alloc(f32, n_tok * V);
+    errdefer gpa.free(out);
+    for (tokens(), 0..) |t, i| @memcpy(out[i * V ..][0..V], (try m.step(&st, t, true)).?);
+    if (dev) |d| if (stats) |s| {
+        s.* = .{ d.xc.?.hits, d.xc.?.fills };
+    };
+    return out;
+}
+
+test "decode with the expert cache filling and evicting is the same run to run, bit for bit" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    try testing.expect(qwen4.devstep.allResident(gpu, &w.model));
+    const pool = try Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    var s: [2]u64 = undefined;
+    const a = try run(&w, gpu, pool, 2, &s);
+    defer gpa.free(a);
+    // the cache was busy: hits, and more fills than slots (evictions)
+    try testing.expect(s[0] > 50 and s[1] > 2 * w.model.layers.len);
+    for (0..3) |_| {
+        const b = try run(&w, gpu, pool, 2, null);
+        defer gpa.free(b);
+        try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(a)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b)));
+    }
+    // another size moves experts between the GPU and the CPU kernels: other logits (why
+    // the default size is coarse and printed)
+    const c = try run(&w, gpu, pool, 3, null);
+    defer gpa.free(c);
+    try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(c)));
+    try testing.expect(!gpu.failed);
+}
+
+test "decode on the CPU is the same with one thread or several, bit for bit" {
+    const gpa = testing.allocator;
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = try run(&w, null, null, 0, null);
+    defer gpa.free(a);
+    for ([_]usize{ 2, 5 }) |n| {
+        const pool = try Pool.create(gpa, testing.io, n);
+        defer pool.destroy();
+        const b = try run(&w, null, pool, 0, null);
+        defer gpa.free(b);
+        try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(a)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b)));
+    }
+}

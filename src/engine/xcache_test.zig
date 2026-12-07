@@ -1,0 +1,156 @@
+//! The VRAM expert cache at the real expert shape: cached experts against the CPU kernels
+//! and an f64 reference of the same codes.
+const std = @import("std");
+const testing = std.testing;
+const Gpu = @import("gpu.zig").Gpu;
+const xcache = @import("xcache.zig");
+const bpx = @import("bpx.zig");
+const bp3 = @import("../quant/bp3.zig");
+const q4 = @import("../quant/q4.zig");
+const silu = @import("math.zig").silu;
+
+const H = 2048;
+const I = 512;
+const E = 4;
+
+fn gpuOrSkip() !*Gpu {
+    return Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+}
+
+/// Weights as the kernels see them: s (code - zp), row r (cols wide).
+fn dequant(comptime is_bp3: bool, m: anytype, r: usize, cols: usize, out: []f64) void {
+    var codes: [H]u8 = undefined;
+    if (is_bp3) bpx.bp3Row(m, r, codes[0..cols]) else bpx.q4Row(m, r, codes[0..cols]);
+    const zp: f64 = if (is_bp3) 3.5 else 7.5;
+    for (0..cols) |c| {
+        const s: f16 = @bitCast(bpx.scaleAt(m.scales_f16, r, c / 128, cols / 128));
+        out[c] = @as(f64, @floatCast(s)) * (@as(f64, @floatFromInt(codes[c])) - zp);
+    }
+}
+
+fn refExpert(gu: *const bp3.Bp3Matrix, dn: *const q4.Q4Matrix, x: []const f32, y: []f64) void {
+    var w: [H]f64 = undefined;
+    var g: [2 * I]f64 = undefined;
+    for (0..2 * I) |r| {
+        dequant(true, gu, r, H, &w);
+        var s: f64 = 0;
+        for (0..H) |c| s += w[c] * x[c];
+        g[r] = s;
+    }
+    var act: [I]f64 = undefined;
+    for (0..I) |i| act[i] = g[i] / (1 + @exp(-g[i])) * g[I + i];
+    for (0..H) |r| {
+        dequant(false, dn, r, I, w[0..I]);
+        var s: f64 = 0;
+        for (0..I) |c| s += w[c] * act[c];
+        y[r] = s;
+    }
+}
+
+fn cpuExpert(gu: *const bp3.Bp3Matrix, dn: *const q4.Q4Matrix, x: []const f32, y: []f32) void {
+    var aq: [H]i8 align(64) = undefined;
+    var sum: [H / 128]i32 = undefined;
+    const sc = bpx.quantAct(x, &aq, &sum);
+    var g: [2 * I]f32 = undefined;
+    bpx.gemvGateUp(gu, &aq, &sum, sc, &g);
+    var act: [I]f32 = undefined;
+    for (&act, g[0..I], g[I..]) |*a, gv, u| a.* = silu(gv) * u;
+    var aq2: [I]i8 align(64) = undefined;
+    var sum2: [I / 128]i32 = undefined;
+    const s2 = bpx.quantAct(&act, &aq2, &sum2);
+    bpx.gemvDown(dn, &aq2, &sum2, s2, y);
+}
+
+fn relErr(y: []const f32, ref: []const f64) f64 {
+    var e: f64 = 0;
+    var n: f64 = 0;
+    for (y, ref) |a, b| {
+        e += (a - b) * (a - b);
+        n += b * b;
+    }
+    return @sqrt(e / n);
+}
+
+test "cached experts at the real shape: the slots hold the right experts, error vs CPU and f64" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x7c4);
+    const rnd = prng.random();
+    const Mat = @import("mat.zig").Mat;
+    var gus: [E]bp3.Bp3Matrix = undefined;
+    var dns: [E]q4.Q4Matrix = undefined;
+    for (0..E) |e| {
+        const wg = try a.alloc(f32, 2 * I * H);
+        for (wg) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+        const wd = try a.alloc(f32, H * I);
+        for (wd) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+        const gd = try a.alloc(u8, 2 * I / 8 * (H / 128) * bp3.tile_bytes);
+        const gs = try a.alloc(u16, 2 * I * (H / 128));
+        _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 3, null, gd, gs);
+        const dd = try a.alloc(u8, H / 8 * (I / 128) * q4.tile_bytes);
+        const ds = try a.alloc(u16, H * (I / 128));
+        _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, dd, ds);
+        gus[e] = .{ .rows = 2 * I, .cols = H, .n_groups = H / 128, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null };
+        dns[e] = .{ .rows = H, .cols = I, .n_groups = I / 128, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null };
+    }
+    const bp: bpx.Layer = .{ .gu = &gus, .dn = &dns };
+    const slot_bytes = 2 * I * 1056 + H * 264;
+    const x = (try xcache.XCache.init(gpa, gpu, 1, E, H, I, E * slot_bytes, 8)).?;
+    defer x.deinit();
+    try testing.expectEqual(@as(usize, E), x.quota);
+    // two fills a flush, as decode does: 0 and 1, then 2 and 3
+    for (0..E / 2) |t| {
+        x.beginToken();
+        for (0..2) |k| {
+            try x.missed(0, 2 * t + k, bp);
+            try x.missed(0, 2 * t + k, bp);
+        }
+        try x.flushFills();
+    }
+    const dx = try gpu.allocF32(H);
+    defer gpu.freeDev(dx);
+    var xv: [H]f32 = undefined;
+    var y: [H]f32 = undefined;
+    var ref: [H]f64 = undefined;
+    var cpu: [H]f32 = undefined;
+    for ([_]bool{ false, true }) |outliers| {
+        for (&xv) |*v| v.* = rnd.floatNorm(f32);
+        // hidden states carry a few large channels: one int8 scale a vector suffers
+        if (outliers) for (0..8) |i| {
+            xv[i * 251] = 40;
+        };
+        try gpu.put(dx, &xv);
+        try gpu.quantX(dx, H);
+        const xs = gpu.xslot(dx, H).?;
+        var eg: f64 = 0;
+        var ec: f64 = 0;
+        var ed: f64 = 0;
+        var mix: [H]f64 = @splat(0);
+        const wts = [E]f32{ 0.4, 0.3, 0.2, 0.1 };
+        var slots: [E]u32 = undefined;
+        for (0..E) |e| {
+            slots[e] = x.lookup(0, e).?;
+            try x.run(slots[e .. e + 1], &.{1}, xs.xq, xs.xs);
+            try gpu.get(&y, x.yg);
+            for (&mix, y) |*m, v| m.* += wts[e] * v;
+            refExpert(&gus[e], &dns[e], &xv, &ref);
+            cpuExpert(&gus[e], &dns[e], &xv, &cpu);
+            eg = @max(eg, relErr(&y, &ref));
+            ec = @max(ec, relErr(&cpu, &ref));
+            for (&ref, cpu) |*r, v| r.* = v;
+            ed = @max(ed, relErr(&y, &ref));
+        }
+        std.debug.print("expert error vs f64 of the same codes (outliers {}): GPU cache {e:.3}, CPU {e:.3}; GPU vs CPU {e:.3}\n", .{ outliers, eg, ec, ed });
+        // a wrong or mixed-up slot is off by ~100%
+        try testing.expect(eg < 0.05 and eg <= 1.5 * ec + 1e-3);
+        // every hit at once, weighted: the sum of the single runs
+        try x.run(&slots, &wts, xs.xq, xs.xs);
+        try gpu.get(&y, x.yg);
+        try testing.expect(relErr(&y, &mix) < 1e-5);
+    }
+}
