@@ -20,7 +20,7 @@ fn expectReply(cfg: http.ServerConfig, req: []const u8, status: []const u8, frag
 
 test "/zinc/stats: same key as /v1, JSON shape without a model" {
     try http.ignoreSigpipe(null);
-    const cfg: http.ServerConfig = .{ .api_key = "k", .read_timeout_ms = 2000 };
+    const cfg: http.ServerConfig = .{ .api_key = "k", .read_timeout_ms = 2000, .test_peer = .other };
     const get = "GET /zinc/stats HTTP/1.1\r\nHost: localhost\r\n";
     try expectReply(cfg, get ++ "\r\n", "HTTP/1.1 401", "authentication_error");
     try expectReply(cfg, get ++ "Authorization: Bearer x\r\n\r\n", "HTTP/1.1 401", "authentication_error");

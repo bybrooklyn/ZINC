@@ -40,6 +40,27 @@ pub const SavedConfig = struct {
     ascii_only: bool = false,
     /// Context length chosen in the wizard (0: none saved).
     ctx: usize = 0,
+    /// serve's bind address (--host) and whether it also listens on the Tailscale address.
+    host: [4]u8 = .{ 127, 0, 0, 1 },
+    tailscale: bool = false,
+    /// serve's --experts default ("": the usual file).
+    experts_buf: [256]u8 = undefined,
+    experts_len: u16 = 0,
+    /// MTP drafts: auto (only with --mtp), on (the pulled head), off.
+    mtp: enum { auto, on, off } = .auto,
+    /// Caps on the RAM and VRAM serve plans with, MiB (0: what is free).
+    ram_mib: u64 = 0,
+    vram_mib: u64 = 0,
+
+    pub fn experts(self: *const SavedConfig) []const u8 {
+        return self.experts_buf[0..self.experts_len];
+    }
+    pub fn setExperts(self: *SavedConfig, v: []const u8) bool {
+        if (v.len > self.experts_buf.len) return false;
+        @memcpy(self.experts_buf[0..v.len], v);
+        self.experts_len = @intCast(v.len);
+        return true;
+    }
 
     pub fn gpus(self: *const SavedConfig) []const c_int {
         return self.ordinals[0..self.n_ordinals];
@@ -72,9 +93,9 @@ pub fn parseOrdinals(cfg: *SavedConfig, s: []const u8) bool {
 
 /// config.json, current or old format; missing or bad fields keep their defaults.
 pub fn parseConfig(raw: []const u8) SavedConfig {
-    var mem: [32 << 10]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&mem);
-    const v = std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), raw, .{}) catch return .{};
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), raw, .{}) catch return .{};
     if (v != .object) return .{};
     const o = v.object;
     var cfg: SavedConfig = .{};
@@ -102,6 +123,21 @@ pub fn parseConfig(raw: []const u8) SavedConfig {
         },
         else => {},
     };
+    if (o.get("host")) |x| if (x == .string) {
+        if (@import("../server/access.zig").parse4(x.string)) |h| cfg.host = h;
+    };
+    if (o.get("tailscale")) |x| if (x == .bool) {
+        cfg.tailscale = x.bool;
+    };
+    if (o.get("experts")) |x| if (x == .string) {
+        _ = cfg.setExperts(x.string);
+    };
+    if (o.get("mtp")) |x| if (x == .string) {
+        cfg.mtp = std.meta.stringToEnum(@TypeOf(cfg.mtp), x.string) orelse .auto;
+    };
+    inline for (.{ "ram_mib", "vram_mib" }) |k| if (o.get(k)) |x| if (x == .integer) {
+        @field(cfg, k) = std.math.cast(u64, x.integer) orelse 0;
+    };
     cfg.cpu_only = cfg.mode == .cpu;
     if (cfg.n_ordinals > 0) cfg.gpu_ordinal = cfg.ordinals[0];
     return cfg;
@@ -116,7 +152,9 @@ pub fn formatConfig(buf: []u8, cfg: SavedConfig) ![]u8 {
         for (cfg.gpus(), 0..) |g, i| try w.print("{s}{d}", .{ if (i > 0) ", " else "", g });
         try w.writeByte(']');
     }
-    try w.print(",\n  \"ascii_only\": {},\n  \"ctx\": {d}\n}}\n", .{ cfg.ascii_only, cfg.ctx });
+    try w.print(",\n  \"ascii_only\": {},\n  \"ctx\": {d},\n  \"host\": \"{d}.{d}.{d}.{d}\",\n  \"tailscale\": {},\n  \"experts\": ", .{ cfg.ascii_only, cfg.ctx, cfg.host[0], cfg.host[1], cfg.host[2], cfg.host[3], cfg.tailscale });
+    try std.json.Stringify.value(cfg.experts(), .{}, &w);
+    try w.print(",\n  \"mtp\": \"{t}\",\n  \"ram_mib\": {d},\n  \"vram_mib\": {d}\n}}\n", .{ cfg.mtp, cfg.ram_mib, cfg.vram_mib });
     return w.buffered();
 }
 
@@ -124,7 +162,7 @@ pub fn formatConfig(buf: []u8, cfg: SavedConfig) ![]u8 {
 pub fn loadDeviceConfig(io: std.Io, home: []const u8) SavedConfig {
     var path_buf: [512]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/{s}/config.json", .{ home, config.dataDirName(io, home) }) catch return .{};
-    var buf: [4096]u8 = undefined;
+    var buf: [64 << 10]u8 = undefined;
     const raw = std.Io.Dir.cwd().readFile(io, path, &buf) catch return .{};
     return parseConfig(raw);
 }
@@ -137,9 +175,27 @@ pub fn saveDeviceConfig(io: std.Io, home: []const u8, cfg: SavedConfig) !void {
     var file_buf: [512]u8 = undefined;
     const file_path = try std.fmt.bufPrint(&file_buf, "{s}/config.json", .{dir_path});
 
-    var json_buf: [512]u8 = undefined;
+    var json_buf: [2048]u8 = undefined;
     const content = try formatConfig(&json_buf, cfg);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = content });
+    // keys this version does not know (another tool's) are kept
+    var old_buf: [64 << 10]u8 = undefined;
+    const old = std.Io.Dir.cwd().readFile(io, file_path, &old_buf) catch "";
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const merged = mergeJson(arena.allocator(), old, content) catch content;
+    const tmp = try std.fmt.allocPrint(arena.allocator(), "{s}.tmp", .{file_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = merged });
+    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), file_path, io);
+}
+
+/// `new`'s keys over `old`'s (both JSON objects), indented.
+fn mergeJson(a: std.mem.Allocator, old: []const u8, new: []const u8) ![]const u8 {
+    var o = std.json.parseFromSliceLeaky(std.json.Value, a, old, .{}) catch return error.Bad;
+    const n = try std.json.parseFromSliceLeaky(std.json.Value, a, new, .{});
+    if (o != .object or n != .object) return error.Bad;
+    var it = n.object.iterator();
+    while (it.next()) |e| try o.object.put(a, e.key_ptr.*, e.value_ptr.*);
+    return std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(o, .{ .whitespace = .indent_2 })});
 }
 
 /// The wizard's answer: "c", "a" or Enter (all), or GPU numbers ("1", "0,1") below `n_gpus`.
@@ -231,6 +287,8 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bo
     const data_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     defer alloc.free(data_dir);
     cfg.ctx = try setup.run(io, alloc, ask, home, data_dir, ram_gib, out);
+    keepServeChoices(&cfg, loadDeviceConfig(io, home));
+    cfg.tailscale = try tailscaleAsk(ask, out, cfg.tailscale);
     try showPlan(io, alloc, cfg, gpus, data_dir, out);
     try saveDeviceConfig(io, home, cfg);
     if (cfg.n_ordinals == 0) {
@@ -242,6 +300,26 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bo
         try setup.claudeStep(alloc, ask, out);
         try setup.nextSteps(out);
     }
+}
+
+/// The serve settings (admin page) survive a new device choice.
+fn keepServeChoices(cfg: *SavedConfig, old: SavedConfig) void {
+    cfg.host = old.host;
+    cfg.tailscale = old.tailscale;
+    cfg.experts_buf = old.experts_buf;
+    cfg.experts_len = old.experts_len;
+    cfg.mtp = old.mtp;
+    cfg.ram_mib = old.ram_mib;
+    cfg.vram_mib = old.vram_mib;
+}
+
+/// "Also reachable over Tailscale?" when this machine has a Tailscale address.
+fn tailscaleAsk(ask: setup.Ask, out: *std.Io.Writer, current: bool) !bool {
+    const a = @import("../server/access.zig").tailscaleAddr() orelse return current;
+    if (ask.auto) return current;
+    var q: [128]u8 = undefined;
+    const text = try std.fmt.bufPrint(&q, "\nAlso reachable over Tailscale (http://{d}.{d}.{d}.{d}:8080, no key on the tailnet)?", .{ a[0], a[1], a[2], a[3] });
+    return ask.yes(out, text, current);
 }
 
 /// Where the model's parts would go with these choices (serve's defaults: 3 sessions).
@@ -273,6 +351,19 @@ test "config: current format round trip" {
     try std.testing.expectEqual(@as(c_int, 2), back.gpu_ordinal);
     try std.testing.expect(back.ascii_only and !back.cpu_only);
     try std.testing.expectEqual(@as(usize, 131072), back.ctx);
+    cfg.host = .{ 0, 0, 0, 0 };
+    cfg.tailscale = true;
+    try std.testing.expect(cfg.setExperts("/x/\"e\".q4x"));
+    cfg.mtp = .off;
+    cfg.ram_mib = 24576;
+    const more = parseConfig(try formatConfig(&buf, cfg));
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, more.host);
+    try std.testing.expect(more.tailscale and more.mtp == .off and more.ram_mib == 24576 and more.vram_mib == 0);
+    try std.testing.expectEqualStrings("/x/\"e\".q4x", more.experts());
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const m = try mergeJson(arena.allocator(), "{\"other\": 1, \"ctx\": 5}", "{\"ctx\": 7}");
+    try std.testing.expect(std.mem.indexOf(u8, m, "\"other\": 1") != null and std.mem.indexOf(u8, m, "\"ctx\": 7") != null);
     const all = parseConfig(try formatConfig(&buf, parseChoice("a", 2).?));
     try std.testing.expectEqual(DeviceMode.multi_gpu, all.mode);
     try std.testing.expectEqual(@as(usize, 0), all.gpus().len);

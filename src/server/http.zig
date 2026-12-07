@@ -21,6 +21,7 @@ const shutdown = @import("../sys/shutdown.zig");
 const tools_mod = @import("../tools/tools.zig");
 const agent = @import("agent.zig");
 const tools_http = @import("tools_http.zig");
+const access = @import("access.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 const static_ui = @import("static_ui.zig");
@@ -33,6 +34,10 @@ threadlocal var reply_truncated: bool = false;
 
 pub const ServerConfig = struct {
     host: [4]u8 = .{ 127, 0, 0, 1 },
+    /// A second address to listen on (the Tailscale one, from `zn setup`).
+    extra_host: ?[4]u8 = null,
+    /// The peer class every request gets (tests); null: from the socket.
+    test_peer: ?access.Peer = null,
     port: u16 = 8080,
     /// Chat UI files: a directory (`--ui`) wins over a bundle compiled in; neither, the built-in page.
     ui_dir: ?std.Io.Dir = null,
@@ -71,7 +76,7 @@ pub const ServerConfig = struct {
     read_timeout_ms: u32 = 60_000,
     /// A chat request waits this long for the model before 503 (Anthropic: 529) + Retry-After.
     queue_timeout_ms: u32 = 600_000,
-    /// When set, /v1 requests need `Authorization: Bearer <key>` or `x-api-key: <key>`.
+    /// Peers other than loopback and Tailscale need it (`Authorization: Bearer` or `x-api-key`).
     api_key: ?[]const u8 = null,
     /// The seed of a request that gives none (tests fix it).
     fresh_seed: *const fn (?std.Io) u64 = freshSeed,
@@ -214,73 +219,10 @@ fn isValidJsonObject(alloc: std.mem.Allocator, raw: []const u8) bool {
     return parsed.value == .object;
 }
 
-/// Exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional `:port` (1-65535).
-fn isLocalHostValue(val: []const u8) bool {
-    var host = val;
-    var port: ?[]const u8 = null;
-    if (std.mem.lastIndexOfScalar(u8, val, ':')) |c| if (!std.mem.endsWith(u8, val, "::1]")) {
-        host = val[0..c];
-        port = val[c + 1 ..];
-    };
-    if (!std.ascii.eqlIgnoreCase(host, "localhost") and !std.mem.eql(u8, host, "127.0.0.1") and
-        !std.mem.eql(u8, host, "[::1]")) return false;
-    const p = port orelse return true;
-    if (p.len == 0 or p.len > 5) return false;
-    for (p) |ch| if (!std.ascii.isDigit(ch)) return false;
-    const n = std.fmt.parseInt(u32, p, 10) catch return false;
-    return n >= 1 and n <= 65535;
-}
-
-/// Guard against DNS rebinding and cross-origin browser requests to localhost:
-/// exactly one local Host, at most one local Origin.
-fn isAllowedLocalOrigin(req: []const u8) bool {
-    const hdr_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
-    var lines = std.mem.splitSequence(u8, req[0..hdr_end], "\r\n");
-    _ = lines.next(); // request line
-    var hosts: usize = 0;
-    var origins: usize = 0;
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "Host")) {
-            hosts += 1;
-            if (!isLocalHostValue(val)) return false;
-        } else if (std.ascii.eqlIgnoreCase(name, "Origin")) {
-            origins += 1;
-            const rest = if (std.mem.startsWith(u8, val, "http://")) val["http://".len..] else if (std.mem.startsWith(u8, val, "https://")) val["https://".len..] else return false;
-            if (!isLocalHostValue(rest)) return false;
-        }
-    }
-    return hosts == 1 and origins <= 1;
-}
-
-/// No key configured, a path outside /v1, or the right key in `Authorization: Bearer` or
-/// `x-api-key` (compared in constant time).
-fn isAuthorized(cfg: ServerConfig, req: []const u8) bool {
-    const key = cfg.api_key orelse return true;
-    const path = requestPath(req);
-    if (!std.mem.startsWith(u8, path, "/v1/") and !std.mem.startsWith(u8, path, "/zinc/") and
-        !std.mem.eql(u8, path, "/props") and !std.mem.eql(u8, path, "/slots") and
-        !std.mem.eql(u8, path, "/tokenize")) return true;
-    const hdr_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
-    var lines = std.mem.splitSequence(u8, req[0..hdr_end], "\r\n");
-    _ = lines.next();
-    var ok = false;
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        var val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "Authorization")) {
-            if (val.len < 7 or !std.ascii.eqlIgnoreCase(val[0..7], "Bearer ")) continue;
-            val = std.mem.trim(u8, val[7..], " \t");
-        } else if (!std.ascii.eqlIgnoreCase(name, "x-api-key")) continue;
-        if (val.len != key.len) continue;
-        var diff: u8 = 0;
-        for (val, key) |a, b| diff |= a ^ b;
-        ok = ok or diff == 0;
-    }
-    return ok;
+/// Access for `req` from the socket's peer (docs/29): see access.zig.
+fn verdict(cfg: ServerConfig, req: []const u8, fd: ?std.c.fd_t) access.Verdict {
+    const peer = cfg.test_peer orelse if (fd) |f| access.ofFd(f) else .loopback;
+    return access.check(cfg.api_key, peer, req);
 }
 
 /// Whether the header block has a header called `name` (any case).
@@ -1159,16 +1101,17 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
 }
 
 fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: ?std.c.fd_t) !Response {
-    if (!isAllowedLocalOrigin(req)) {
-        return .{
+    switch (verdict(cfg, req, fd)) {
+        .ok => {},
+        .forbidden => return .{
             .status = "403 Forbidden",
             .content_type = "application/json",
-            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"forbidden\",\"message\":\"Non-local Host or Origin rejected\"}}"),
-        };
-    }
-    if (!isAuthorized(cfg, req)) {
-        const f = ChatFailure.init(chatApi(req) orelse .openai, "401 Unauthorized", "authentication_error", "authentication_error", "missing or wrong API key");
-        return .{ .status = f.status, .content_type = "application/json", .body = try alloc.dupe(u8, f.body) };
+            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"forbidden\",\"message\":\"Host or Origin rejected, or a remote peer while no API key is set\"}}"),
+        },
+        .unauthorized => {
+            const f = ChatFailure.init(chatApi(req) orelse .openai, "401 Unauthorized", "authentication_error", "authentication_error", "missing or wrong API key");
+            return .{ .status = f.status, .content_type = "application/json", .body = try alloc.dupe(u8, f.body) };
+        },
     }
     const line_end = std.mem.indexOf(u8, req, "\r\n") orelse req.len;
     const req_line = req[0..line_end];
@@ -1700,38 +1643,39 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     // Cache the expert fallback setting before any request threads read it.
     _ = moe.bf16Down();
     try ignoreSigpipe(null);
-    const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
-    if (sock < 0) return error.SocketFailed;
+    const sock = try listenOn(cfg.host, cfg.port);
     var sock_open = true;
     defer if (sock_open) {
         _ = std.c.close(sock);
     };
-
-    var one: c_int = 1;
-    _ = std.c.setsockopt(sock, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &one, @sizeOf(c_int));
-
-    var addr: std.c.sockaddr.in = .{
-        .family = std.c.AF.INET,
-        .port = std.mem.nativeToBig(u16, cfg.port),
-        .addr = @bitCast(cfg.host),
+    // the Tailscale address too, when it is not covered already (a failure only warns)
+    const extra: ?std.c.fd_t = if (cfg.extra_host) |h| (if (std.mem.eql(u8, &h, &cfg.host) or cfg.host[0] == 0) null else listenOn(h, cfg.port) catch blk: {
+        try out.print("zn serve: cannot listen on {d}.{d}.{d}.{d}:{d}; local only\n", .{ h[0], h[1], h[2], h[3], cfg.port });
+        break :blk null;
+    }) else null;
+    defer if (extra) |e| {
+        _ = std.c.close(e);
     };
-    if (std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) < 0) return error.BindFailed;
-    if (std.c.listen(sock, 32) < 0) return error.ListenFailed;
 
     started_s.store(time(null), .monotonic);
     if (cfg.pid_file) |p| writePid(p);
     try out.print("zn serve: listening on http://{d}.{d}.{d}.{d}:{d} (OpenAI /v1 + Anthropic /v1/messages)\n", .{
         cfg.host[0], cfg.host[1], cfg.host[2], cfg.host[3], cfg.port,
     });
+    if (extra != null) try out.print("zn serve: and on http://{d}.{d}.{d}.{d}:{d} (Tailscale)\n", .{ cfg.extra_host.?[0], cfg.extra_host.?[1], cfg.extra_host.?[2], cfg.extra_host.?[3], cfg.port });
     try out.flush();
 
     // Ctrl+C wakes the poll through the self-pipe (sys/shutdown.zig)
-    var fds = [_]std.c.pollfd{ .{ .fd = sock, .events = std.c.POLL.IN, .revents = 0 }, .{ .fd = shutdown.fd(), .events = std.c.POLL.IN, .revents = 0 } };
+    var fds = [_]std.c.pollfd{ .{ .fd = sock, .events = std.c.POLL.IN, .revents = 0 }, .{ .fd = shutdown.fd(), .events = std.c.POLL.IN, .revents = 0 }, .{ .fd = extra orelse -1, .events = std.c.POLL.IN, .revents = 0 } };
     while (!shutdown.requested()) {
-        if (std.c.poll(&fds, fds.len, 1000) <= 0 or fds[0].revents == 0) continue;
-        const cfd = std.c.accept(sock, null, null);
-        if (cfd < 0) continue;
-        if (cfg.io != null) dispatch(alloc, cfg, cfd) else connection(alloc, cfg, cfd);
+        if (std.c.poll(&fds, fds.len, 1000) <= 0) continue;
+        for ([_]usize{ 0, 2 }) |k| {
+            if (fds[k].revents == 0) continue;
+            // CLOEXEC: a restart (exec) must not inherit the sockets
+            const cfd = std.c.accept4(fds[k].fd, null, null, std.c.SOCK.CLOEXEC);
+            if (cfd < 0) continue;
+            if (cfg.io != null) dispatch(alloc, cfg, cfd) else connection(alloc, cfg, cfd);
+        }
     }
     _ = std.c.close(sock);
     sock_open = false;
@@ -1755,6 +1699,18 @@ fn drained(io: ?std.Io, ms: i64) bool {
         if (io) |i| std.Io.sleep(i, .fromMilliseconds(10), .awake) catch {};
     }
     return true;
+}
+
+fn listenOn(host: [4]u8, port: u16) !std.c.fd_t {
+    const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+    if (sock < 0) return error.SocketFailed;
+    errdefer _ = std.c.close(sock);
+    var one: c_int = 1;
+    _ = std.c.setsockopt(sock, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &one, @sizeOf(c_int));
+    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = @bitCast(host) };
+    if (std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) < 0) return error.BindFailed;
+    if (std.c.listen(sock, 32) < 0) return error.ListenFailed;
+    return sock;
 }
 
 /// Connection threads; chat requests queue on model_lock while holding one.
@@ -1850,7 +1806,7 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
     }
     // generation is one at a time; everything else answers at once
     const api = chatApi(req_buf.items);
-    const locked = cfg.io != null and api != null and isAuthorized(cfg, req_buf.items);
+    const locked = cfg.io != null and api != null and verdict(cfg, req_buf.items, cfd) == .ok;
     if (locked) switch (waitForModel(cfg, cfd)) {
         .locked => {},
         .gone => return,
@@ -1909,7 +1865,7 @@ pub fn waitForModel(cfg: ServerConfig, fd: std.c.fd_t) enum { locked, timeout, g
 fn serveStatic(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) bool {
     if (cfg.ui_dir == null and cfg.ui_bundle == null) return false;
     const head = std.mem.startsWith(u8, req, "HEAD ");
-    if ((!head and !std.mem.startsWith(u8, req, "GET ")) or !isAllowedLocalOrigin(req)) return false;
+    if ((!head and !std.mem.startsWith(u8, req, "GET ")) or verdict(cfg, req, fd) != .ok) return false;
     const route = requestPath(req);
     const first = std.mem.sliceTo(std.mem.trimStart(u8, route, "/"), '/');
     if (std.mem.startsWith(u8, route, "/models/") and !std.mem.eql(u8, route, "/models/")) return false;
@@ -2006,10 +1962,9 @@ fn rootSpaIndex(alloc: std.mem.Allocator, io: std.Io, asset: static_ui.Asset) !?
 
 fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
     const api = chatApi(req);
-    if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and isAllowedLocalOrigin(req) and
-        isAuthorized(cfg, req) and agent.wants(alloc, cfg, req)) return agent.serve(alloc, cfg, req, fd);
+    if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent.wants(alloc, cfg, req)) return agent.serve(alloc, cfg, req, fd);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and
-        isAllowedLocalOrigin(req) and isAuthorized(cfg, req) and wantsStream(alloc, req))
+        verdict(cfg, req, fd) == .ok and wantsStream(alloc, req))
     {
         const tok = cfg.tokenizer.?;
         const api_now = api.?;
@@ -2741,9 +2696,9 @@ test "sampling settings do not carry over between requests" {
     try std.testing.expectEqual(@as(usize, 0), b.stops.len);
 }
 
-test "--api-key: /v1 needs the key as Bearer or x-api-key" {
+test "--api-key: a remote peer needs the key as Bearer or x-api-key, on every route" {
     const alloc = std.testing.allocator;
-    const cfg: ServerConfig = .{ .api_key = "s3cret" };
+    const cfg: ServerConfig = .{ .api_key = "s3cret", .test_peer = .other };
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n", "401 Unauthorized" },
         .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cret\r\n\r\n", "200 OK" },
@@ -2753,17 +2708,20 @@ test "--api-key: /v1 needs the key as Bearer or x-api-key" {
         .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: s3cret\r\n\r\n", "401 Unauthorized" },
         .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cretX\r\n\r\n", "401 Unauthorized" },
         .{ "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n{}", "401 Unauthorized" },
-        .{ "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "200 OK" },
+        .{ "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "401 Unauthorized" },
+        .{ "GET /health HTTP/1.1\r\nHost: 10.0.0.2\r\nx-api-key: s3cret\r\n\r\n", "200 OK" },
     };
     for (cases) |c| {
         const r = try handleRequest(alloc, cfg, c[0]);
         defer alloc.free(r.body);
         try std.testing.expectEqualStrings(c[1], r.status);
     }
-    // without a key nothing changes
-    const r = try handleRequest(alloc, .{}, cases[0][0]);
-    defer alloc.free(r.body);
-    try std.testing.expectEqualStrings("200 OK", r.status);
+    // loopback and Tailscale need no key; a remote peer with no key set is refused
+    for ([_]ServerConfig{ .{ .api_key = "s3cret" }, .{ .api_key = "s3cret", .test_peer = .tailscale }, .{ .test_peer = .other } }, [_][]const u8{ "200 OK", "200 OK", "403 Forbidden" }) |c, want| {
+        const r = try handleRequest(alloc, c, cases[0][0]);
+        defer alloc.free(r.body);
+        try std.testing.expectEqualStrings(want, r.status);
+    }
     // a streaming request is refused before it reaches the model
     try expectSocketResponse(alloc, cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"stream\":true}", "401", "authentication_error");
 }
@@ -3017,6 +2975,7 @@ test {
     _ = @import("ctx_limit.zig");
     _ = @import("setup_web.zig");
     _ = @import("zinc_api_test.zig");
+    _ = @import("access.zig");
 }
 
 test "Prefilled thinking separates reasoning from answers in both JSON and SSE formats" {
@@ -3101,7 +3060,7 @@ test "model placement reports expert projections and requires local authorized a
     const forbidden = try handleRequest(alloc, .{}, "GET /v1/model/placement HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.com\r\n\r\n");
     defer alloc.free(forbidden.body);
     try std.testing.expectEqualStrings("403 Forbidden", forbidden.status);
-    const unauthorized = try handleRequest(alloc, .{ .api_key = "key" }, request);
+    const unauthorized = try handleRequest(alloc, .{ .api_key = "key", .test_peer = .other }, request);
     defer alloc.free(unauthorized.body);
     try std.testing.expectEqualStrings("401 Unauthorized", unauthorized.status);
 
@@ -3239,9 +3198,6 @@ test "external UI serves assets and SPA fallback without exposing paths or bypas
         .{ "GET /app.js%00", "400", "" },
         .{ "GET //outside.js", "400", "" },
         .{ "GET /%+1.js", "400", "" },
-        .{ "GET /props?model=x", "401", "authentication_error" },
-        .{ "GET /slots", "401", "authentication_error" },
-        .{ "GET /v1/streams/lookup", "401", "authentication_error" },
         .{ "GET /%76%31/models", "404", "" },
     };
     for (cases) |case| {
@@ -3249,7 +3205,16 @@ test "external UI serves assets and SPA fallback without exposing paths or bypas
         defer alloc.free(req);
         try expectSocketResponse(alloc, cfg, req, case[1], case[2]);
     }
-    try expectSocketResponse(alloc, cfg, "GET /app.js HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.com\r\n\r\n", "403", "Non-local");
+    try expectSocketResponse(alloc, cfg, "GET /app.js HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.com\r\n\r\n", "403", "forbidden");
+    // a remote peer needs the key for the API and the UI alike
+    var remote = cfg;
+    remote.test_peer = .other;
+    for ([_][]const u8{ "/props?model=x", "/slots", "/v1/streams/lookup", "/app.js", "/" }) |path| {
+        const req = try std.fmt.allocPrint(alloc, "GET {s} HTTP/1.1\r\nHost: 10.1.2.3\r\n\r\n", .{path});
+        defer alloc.free(req);
+        try expectSocketResponse(alloc, remote, req, "401", "authentication_error");
+    }
+    try expectSocketResponse(alloc, remote, "GET /app.js HTTP/1.1\r\nHost: 10.1.2.3\r\nAuthorization: Bearer test-key\r\n\r\n", "200", "console.log(1);");
 
     try std.testing.expectEqual(0, std.c.symlinkat("../outside.js", root.handle, "link.js"));
     try std.testing.expectEqual(0, std.c.symlinkat("..", root.handle, "parent"));
@@ -3323,7 +3288,7 @@ test "embedded UI: gzip when accepted, inflated otherwise, SPA fallback, caching
         .{ "HEAD /licenses/llama-ui.txt", "200", "Content-Length: 24\r\n" },
         .{ "GET /_app/immutable/missing.js", "404", "" },
         .{ "GET /../x", "400", "" },
-        .{ "GET /props", "401", "authentication_error" },
+        .{ "GET /props", "200", "" },
     };
     for (cases) |case| {
         const req = try std.fmt.allocPrint(alloc, "{s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{case[0]});

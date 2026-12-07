@@ -44,8 +44,10 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
     return p;
 }
 
-/// `zn serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar] [--no-tools]`
+/// `zn serve --model <hf snapshot dir | ZIR package> [--host IP] [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar] [--no-tools]`
 /// The API key may come from ZINC_API_KEY instead (kept out of the process list).
+/// --host IP: the bind address (config "host", default 127.0.0.1); config "tailscale": also
+/// the Tailscale address. Peers other than loopback and Tailscale need the key (access.zig).
 /// --ctx N: the context cap (default 1M); nothing is reserved for it, KV grows in pages.
 /// --kv-nvfp4-after N: a conversation past N tokens (default 128K) whose BF16 KV would not
 /// fit in free RAM switches to NVFP4 (engine/kv_room.zig); never: refuse instead.
@@ -66,9 +68,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const saved = wizard.loadDeviceConfig(io, home);
     var ascii_only = saved.ascii_only;
     if (saved.ctx > 0) ctx = saved.ctx; // chosen in the wizard; --ctx overrides
-    var experts: ?[]const u8 = null;
+    var experts: ?[]const u8 = if (saved.experts().len > 0) try arena.dupe(u8, saved.experts()) else null;
     var spec_n: ?usize = null;
-    var mtp_path: ?[]const u8 = null;
+    var mtp_path: ?[]const u8 = if (saved.mtp == .on) try std.fmt.allocPrint(arena, "{s}/{s}/models/mtp.safetensors", .{ home, config.dataDirName(io, home) }) else null;
+    var host = saved.host;
     var gpu_spec: gpu_opt.Spec = if (saved.cpu_only) .{ .mode = .off } else .{ .ordinal = saved.gpu_ordinal };
     var ascii_output = false;
     var grammar = true;
@@ -106,15 +109,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (i + 1 >= args.len) return usage;
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return usage else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return usage) else return usage;
+        if (std.mem.eql(u8, a, "--host")) host = @import("../server/access.zig").parse4(v) orelse return usage else if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return usage else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return usage) else return usage;
     }
-    if (spec_n == 0) mtp_path = null;
+    if (spec_n == 0 or saved.mtp == .off) mtp_path = null;
     const lookup_depth = spec_n orelse if (mtp_path == null) engine.spec.default_lookup_depth else 0;
     // the startup plan's knobs (placement.zig); ZINC_PLAN_DRY=1 only prints the plan
     engine.placement.want.ctx = ctx;
     engine.placement.want.sessions = n_sessions;
     engine.placement.want.mtp = mtp_path != null;
     engine.placement.ram_free = slots.knownRam(io);
+    if (saved.ram_mib > 0) engine.placement.ram_free = @min(engine.placement.ram_free orelse std.math.maxInt(u64), saved.ram_mib << 20);
+    vram_cap = saved.vram_mib << 20;
     if (std.c.getenv("ZINC_PLAN_DRY") != null) {
         try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, out);
         return 0;
@@ -228,7 +233,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     sp.mark("vision");
     // the plan's share, else after the vision encoder: what is free now
     const planned = if (engine.placement.current) |p| (if (p.ram != null) p.session_bytes else null) else null;
-    const budget = planned orelse slots.defaultBudget(&model, ctx, n_sessions, slots.availableRam(io));
+    const free_ram = if (saved.ram_mib > 0) @min(slots.availableRam(io), saved.ram_mib << 20) else slots.availableRam(io);
+    const budget = planned orelse slots.defaultBudget(&model, ctx, n_sessions, free_ram);
     var sessions = try slots.Slots.init(gpa, &model, settings, n_sessions, budget);
     defer sessions.deinit();
     // the memory governor (docs/26 §5.1); ZINC_GOV=0: off
@@ -273,6 +279,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .ui_dir = ui_dir,
         .ui_bundle = bundle,
         .max_tokens = 8192, // agents often send no limit; their replies run long
+        .host = host,
+        .extra_host = if (saved.tailscale) @import("../server/access.zig").tailscaleAddr() else null,
         .port = port,
         .pid_file = pid_file,
         .read_timeout_ms = read_timeout_s * 1000,
@@ -319,6 +327,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     return 0;
 }
 
+/// Config "vram_mib": the governor sees at most this much VRAM free (0: no cap).
+var vram_cap: u64 = 0;
+
 /// The memory governor over the PLE row caches, the slots and the experts if locked.
 fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions: *slots.Slots, has_gpu: bool) gov.Governor {
     var caches: std.ArrayList(*ple.RowCache) = .empty;
@@ -331,7 +342,8 @@ fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions
             sl.setBudget(b);
         }
         fn vram() ?u64 {
-            return if (hal.Backend.memInfo()) |m| m.free else null;
+            const free = (hal.Backend.memInfo() orelse return null).free;
+            return if (vram_cap > 0) @min(free, vram_cap) else free;
         }
     };
     return gov.Governor.init(io, .{

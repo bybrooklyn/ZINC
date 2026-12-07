@@ -59,7 +59,7 @@ fn socketOne(cfg: http.ServerConfig, a: std.mem.Allocator, in: []const u8) !void
 
 test "fuzz: raw requests over a socket, no model" {
     try http.ignoreSigpipe(null);
-    try fuzz.run("http_socket", &req_seeds, .{ .iters = 300 }, http.ServerConfig{ .api_key = "k", .read_timeout_ms = 2000 }, socketOne);
+    try fuzz.run("http_socket", &req_seeds, .{ .iters = 300 }, http.ServerConfig{ .api_key = "k", .read_timeout_ms = 2000, .test_peer = .other }, socketOne);
 }
 
 fn routerOne(cfg: http.ServerConfig, a: std.mem.Allocator, in: []const u8) !void {
