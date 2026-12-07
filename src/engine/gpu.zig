@@ -5,7 +5,8 @@ const Mat = @import("mat.zig").Mat;
 const diag = @import("diag.zig");
 const tcache = @import("trunk_cache.zig");
 
-const ptx: [:0]const u8 = @embedFile("../gpu/matvec.ptx");
+/// The kernels: PTX, or MSL on Apple GPUs (the same names and parameters).
+const ptx: [:0]const u8 = if (hal.metal) @import("../gpu/metal.zig").source else @embedFile("../gpu/matvec.ptx");
 /// The same kernels for compute 6.x and older drivers (PTX ISA 6.4), without tensor cores.
 const ptx61: [:0]const u8 = @embedFile("../gpu/matvec_sm61.ptx");
 /// Below this many rows, a block per row keeps the card busy; above, a warp per row.
@@ -44,6 +45,17 @@ fn ptxParams(src: []const u8, name: []const u8) ?Params {
         };
         ps.n += 1;
     }
+    return ps;
+}
+
+/// ptxParams, or on Metal what the HAL read from the MSL signature.
+fn kernelParams(f: hal.Func, src: []const u8, name: []const u8) ?Params {
+    if (!hal.metal) return ptxParams(src, name);
+    var sz: [24]u8 = undefined;
+    const n = B.paramSizes(f, &sz) orelse return null;
+    if (n > Gpu.max_params) return null;
+    var ps: Params = .{ .n = @intCast(n) };
+    @memcpy(ps.size[0..n], sz[0..n]);
     return ps;
 }
 
@@ -111,6 +123,10 @@ pub const Gpu = struct {
         handoff.Handoff.init();
         group_off = std.c.getenv("ZINC_NO_GROUP") != null;
         gemm_off = std.c.getenv("ZINC_NO_GEMM") != null;
+        if (hal.metal and std.c.getenv("ZINC_METAL") == null) {
+            diag.set("the Metal backend is experimental: ZINC_METAL=1 turns it on (docs/32)", .{});
+            return error.NoGpu;
+        }
         if (!B.init(ordinal)) {
             diag.set("no CUDA device {d} (no NVIDIA driver, or no such GPU)", .{ordinal});
             return error.NoGpu;
@@ -140,6 +156,7 @@ pub const Gpu = struct {
     /// The sm_75 kernels, else (compute < 7.5, ZINC_PTX=61, or a driver older than the
     /// sm_75 PTX's CUDA 13.5) the sm_61 ones; `src` says which.
     fn loadMod(src: *[:0]const u8) ?hal.Module {
+        if (hal.metal) return B.loadPtx(ptx) catch null; // MSL: one library, no PTX choice
         const cc = if (B.info()) |d| d.cc_major * 10 + d.cc_minor else 0;
         const force = if (std.c.getenv("ZINC_PTX")) |v| std.mem.eql(u8, std.mem.span(v), "61") else false;
         if (!force and cc >= 75) {
@@ -152,7 +169,7 @@ pub const Gpu = struct {
 
     /// Whether the tensor-core kernels (vision) are loaded.
     pub fn hasMma(self: *const Gpu) bool {
-        return self.src.ptr == ptx.ptr;
+        return !hal.metal and self.src.ptr == ptx.ptr;
     }
 
     pub fn deinit(self: *Gpu) void {
@@ -468,7 +485,7 @@ pub const Gpu = struct {
         const f = try B.getFunc(self.mod, name);
         prof.name(f, name);
         const g = try self.params.getOrPut(self.gpa, f);
-        if (!g.found_existing) g.value_ptr.* = ptxParams(self.src, std.mem.span(name)) orelse {
+        if (!g.found_existing) g.value_ptr.* = kernelParams(f, self.src, std.mem.span(name)) orelse {
             self.params.removeByPtr(g.key_ptr);
             return error.PtxParams;
         };
@@ -864,6 +881,7 @@ pub fn quantRowQ8G(w: []const f32, out: []u8, gs: usize) void {
 }
 
 test "kernel parameter sizes come from the PTX" {
+    if (hal.metal) return error.SkipZigTest;
     const ps = ptxParams(ptx, "mv_warp_bf16").?;
     try std.testing.expectEqualSlices(u8, &.{ 8, 8, 8, 4, 4 }, ps.size[0..ps.n]);
     try std.testing.expect(ptxParams(ptx, "mv_warp_bf") == null);
@@ -871,6 +889,7 @@ test "kernel parameter sizes come from the PTX" {
 }
 
 test "the sm_61 PTX has every kernel but the tensor-core ones, with the same parameters" {
+    if (hal.metal) return error.SkipZigTest;
     var it = std.mem.tokenizeSequence(u8, ptx, ".entry ");
     _ = it.next();
     var n: usize = 0;

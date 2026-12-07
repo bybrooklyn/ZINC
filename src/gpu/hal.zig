@@ -65,7 +65,11 @@ extern "c" fn zinc_cuda_unload_module(mod: Module) void;
 extern "c" fn zinc_cuda_get_func(mod: Module, name: [*:0]const u8) Func;
 extern "c" fn zinc_cuda_launch(fn_ptr: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
 
-pub const Backend = struct {
+/// Apple GPUs run the Metal HAL (metal.zig); everything else the CUDA one below.
+pub const metal = @import("builtin").os.tag.isDarwin();
+pub const Backend = if (metal) @import("metal.zig").Backend else Cuda;
+
+const Cuda = struct {
     pub fn init(ordinal: c_int) bool {
         return zinc_cuda_init(ordinal);
     }
@@ -227,7 +231,7 @@ const ptx_vec_add: [:0]const u8 =
 ;
 
 test "M5 HAL: live CUDA Driver API, zero-copy host ring, and sm_86 PTX kernel execution" {
-    if (!Backend.init(0)) return error.SkipZigTest;
+    if (metal or !Backend.init(0)) return error.SkipZigTest;
     defer Backend.shutdown();
 
     const info = Backend.info() orelse return error.TestUnexpectedResult;
@@ -280,7 +284,7 @@ test "M5 HAL: live CUDA Driver API, zero-copy host ring, and sm_86 PTX kernel ex
 }
 
 test "another thread can use the GPU (serve answers on connection threads)" {
-    if (!Backend.init(0)) return error.SkipZigTest;
+    if (metal or !Backend.init(0)) return error.SkipZigTest;
     const T = struct {
         fn run(ok: *bool) void {
             const p = Backend.alloc(1 << 20) catch return;
@@ -295,7 +299,7 @@ test "another thread can use the GPU (serve answers on connection threads)" {
 }
 
 test "a thread's first GPU call can be a device copy" {
-    if (!Backend.init(0)) return error.SkipZigTest;
+    if (metal or !Backend.init(0)) return error.SkipZigTest;
     const p = try Backend.alloc(4096);
     defer Backend.free(p);
     const T = struct {
@@ -308,4 +312,8 @@ test "a thread's first GPU call can be a device copy" {
     const th = try std.Thread.spawn(.{}, T.run, .{ p, &ok });
     th.join();
     try std.testing.expect(ok);
+}
+
+test {
+    _ = @import("metal.zig");
 }

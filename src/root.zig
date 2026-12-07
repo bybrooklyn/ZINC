@@ -55,6 +55,7 @@ pub const pull = @import("cli/pull.zig");
 pub const pull_mtp = @import("cli/pull_mtp.zig");
 pub const wizard = @import("cli/wizard.zig");
 pub const doctor = @import("cli/doctor.zig");
+pub const metal_check = @import("cli/metal_check.zig");
 pub const service = @import("cli/service.zig");
 pub const running = @import("cli/running.zig");
 pub const ctl = @import("cli/ctl.zig");
