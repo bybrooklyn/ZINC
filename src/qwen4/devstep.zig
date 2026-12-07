@@ -2,7 +2,7 @@
 //! (state included) and the shared expert never leave VRAM within a token. Each layer meets
 //! the CPU once for its routed experts (x and the router logits down, the routed sum up);
 //! attention and the PLE layer still run on the CPU around their own copies (attention on
-//! the GPU with Q4Z_GPU_ATTN=1, attn_dev.zig). About 52 waits a token instead of ~330 round
+//! the GPU unless Q4Z_GPU_ATTN=0, attn_dev.zig). About 52 waits a token instead of ~330 round
 //! trips. GDN state moves to the GPU after prefill (push) and back after decode (pull), so
 //! prefill, snapshots and the disk cache are unchanged.
 const std = @import("std");
@@ -24,7 +24,7 @@ pub var gdn_seq = false;
 /// Q4Z_NO_FUSE=1: decode's conv, head and int8 copy, and each streams update and the next
 /// norm, as separate launches (A/B).
 pub var no_fuse = false;
-/// Q4Z_GPU_ATTN=1: decode's attention core on the GPU too (attn_dev.zig).
+/// Decode's attention core on the GPU too (attn_dev.zig); Q4Z_GPU_ATTN=0 keeps it on the CPU.
 pub var gpu_attn = false;
 const attn = @import("attn.zig");
 const attn_dev = @import("attn_dev.zig");
@@ -183,7 +183,10 @@ pub const Dev = struct {
         old_head = std.c.getenv("Q4Z_OLD_GDN_HEAD") != null;
         serial_shared = std.c.getenv("Q4Z_SERIAL_SHARED") != null;
         gdn_seq = std.c.getenv("Q4Z_GDN_SEQ") != null;
-        if (std.c.getenv("Q4Z_GPU_ATTN")) |v| gpu_attn = !std.mem.eql(u8, std.mem.span(v), "0");
+        // on by default (Q4Z_GPU_ATTN=0: the CPU core); tests set gpu_attn themselves
+        if (std.c.getenv("Q4Z_GPU_ATTN")) |v| {
+            gpu_attn = !std.mem.eql(u8, std.mem.span(v), "0");
+        } else if (!@import("builtin").is_test) gpu_attn = true;
         gpu.graphs_on = hal.Backend.graphsAvailable() and std.c.getenv("Q4Z_NO_GRAPHS") == null;
         // int8 activations into the int8 matvecs (Q4Z_GPU_ACT8=0: float activations)
         gpu.act8 = if (std.c.getenv("Q4Z_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;

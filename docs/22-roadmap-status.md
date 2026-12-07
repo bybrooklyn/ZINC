@@ -46,6 +46,17 @@ listed separately; nothing below is claimed faster until measured.
 | Decode launch fusions (GPU audit) | done: GDN conv + head + int8 copy in one launch (3 -> 1 a GDN layer), streams update + next norm in one launch (2 -> 1 a boundary); synthetic at real shapes in graphs: GDN 7.99 -> 6.70 us, boundary 3.65 -> 2.83 us, ~100 us a token; within 1e-5 of the separate kernels; `Q4Z_NO_FUSE=1` for A/B; the tiny model takes the fallbacks, so the real-model run must confirm |
 | PF-01 (instrumentation on the real model) | waiting for a model session |
 
+## Real-model measurements (2026-12-07, RTX 3070 Ti, 9700X, desktop busy: load ~9, 10 GB in swap)
+
+| What | Result |
+|---|---|
+| Decode, 39-token prompt, 200 tokens | CPU attention 50.0-50.4 tok/s; GPU attention 52.6-54.1 tok/s (3 interleaved runs each). Earlier figure: 10-29 tok/s |
+| Decode after an 8,029-token prompt, 150 tokens | CPU attention 37.0-37.7 tok/s; GPU attention 48.6-51.5 tok/s |
+| Prefill, 8,029 tokens | 242-254 tok/s (earlier: 65 tok/s) |
+| Launch fusions (`Q4Z_NO_FUSE=1` A/B, GPU attention on) | 52.2-54.2 vs 52.6-54.1 tok/s: within noise (~0.1 ms of ~19 ms a token) |
+| Quality, `q4z kld` (511 positions vs BF16 reference) | CPU attention: KL 0.1019, top-1 86.9%, ppl 6.374; GPU attention: KL 0.1037, top-1 86.3%, ppl 6.375 (reference 6.340): same within run-to-run noise |
+| Determinism | greedy output differs between identical runs after a few hundred tokens (seen with CPU attention too); suspect: VRAM expert cache fills landing at different steps |
+
 ## M2 — context capacity
 
 | Item | Status |
@@ -53,7 +64,7 @@ listed separately; nothing below is claimed faster until measured.
 | KC-01, KC-03 (NVFP4 KV and FP8 index codecs) | done (codec only): 4.625 bits a value, ~5.5 GiB for 1M tokens; Gaussian relative RMS error 0.095 (NVFP4) and 0.026 (FP8 keys) |
 | KV-01 (NVFP4 in attention, CPU) | done, opt-in (`Q4Z_KV=nvfp4`): rows encoded once from f32, attention dots against the codes of the rows it reads; 592 vs 2048 bytes a token and layer; tiny model vs BF16: mean KL ~1e-3, 92-98% same greedy token (the real model's quality is still to measure); snapshots and rewinds bit-identical; the disk cache skips NVFP4 states |
 | KC-04, KV-08 (paged cache, prefix sharing, release) | done (CPU): 256-token refcounted pages, copy-on-write, snapshots fork page tables, reset returns pages; bit-identical logits; overhead vs contiguous: BF16 +5-11% at the decode budget (2048 of 32K tokens), NVFP4 ~1%; most of the BF16 cost is lost 2 MB huge pages (carving pages from 2 MB blocks is the follow-up); index keys are paged too (256 a page, forked by snapshots; tiled scoring unchanged in speed) |
-| KC-02 (GPU KV kernels) | done for decode, opt-in (`Q4Z_GPU_ATTN=1`): BF16 K/V and index keys mirrored in VRAM (host stays authoritative; new rows come back with the step's last download), prep/score/top-k/attend kernels, 5 launches a layer, graph-stable; tiny model within 1.2e-6 of the CPU core, same selections on random data; synthetic per layer 0.05 ms (4K) / 0.10 ms (32K) vs 0.44 / 0.62 ms on 8 CPU threads, and 10 fewer round trips a token. The mirror needs ~0.67 GB at 32K and competes with the expert cache for VRAM; NVFP4/f32 KV and prefill stay on the CPU |
+| KC-02 (GPU KV kernels) | done for decode, on by default since 2026-12-07 (`Q4Z_GPU_ATTN=0` turns it off): BF16 K/V and index keys mirrored in VRAM (host stays authoritative; new rows come back with the step's last download), prep/score/top-k/attend kernels, 5 launches a layer, graph-stable; tiny model within 1.2e-6 of the CPU core, same selections on random data; synthetic per layer 0.05 ms (4K) / 0.10 ms (32K) vs 0.44 / 0.62 ms on 8 CPU threads, and 10 fewer round trips a token. The mirror needs ~0.67 GB at 32K and competes with the expert cache for VRAM; NVFP4/f32 KV and prefill stay on the CPU |
 | Test hygiene: `Q4Z_KV` applied to every test State | fixed: test builds ignore it; NVFP4 tests set the codec themselves |
 | API-04 (per-client state) | done: `--sessions N` (default 3) slots, each its own State/history/snapshot; a request goes to the slot whose history is the longest exact token prefix (images matched), else a free or the least recently used slot; a RAM budget (half the free RAM after load, 1..N full --ctx conversations) evicts LRU slots; /health lists slots. Alternating agents keep their prefixes. Slots share no KV pages yet. |
 | Clean TCP close while queued (API-03 gap) | open by choice: POLLRDHUP would also catch clients that half-close after sending (tried; it broke such a client); streams notice on their next write |
