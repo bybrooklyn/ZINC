@@ -1263,7 +1263,8 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
 
         var usage: responses.Usage = .{};
-        var measurements: engine.Session.GenerationUsage = .{};
+        var measurements: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() };
+        var cached: ChatTimings.Cached = .{};
         var thinking = false;
         const raw_out = if (cfg.tokenizer) |tok| blk: {
             var prompt = try promptIds(alloc, tok, api, req_body, cfg.chat);
@@ -1286,6 +1287,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample, tok, gp.stops);
             defer alloc.free(gen_ids);
             usage = .{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = gen_ids.len, .truncated = lm.truncated };
+            cached = ChatTimings.cachedOf(lm);
             reply_truncated = lm.truncated;
             const text = try tok.decode(alloc, gen_ids);
             errdefer alloc.free(text);
@@ -1312,7 +1314,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             if (wantsStream(alloc, req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSseWithThinking(alloc, raw_out, thinking) };
             const base = try formatOpenAiContent(alloc, raw_out, thinking, gp.raw_reasoning);
             defer alloc.free(base);
-            const stats = ChatTimings.measure(measurements, usage.input, usage.cached);
+            const stats = ChatTimings.measure(measurements, usage.input, cached);
             const data = try std.json.Stringify.valueAlloc(alloc, .{
                 .timings = stats,
                 .usage = .{
@@ -1393,20 +1395,35 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
     alloc.free(final);
 }
 
+/// llama.cpp's timings, plus restored_n/restore_ms (of cache_n, tokens read back from a
+/// saved conversation) and total_ms (request in to reply done: a UI notifies on it).
 const ChatTimings = struct {
     prompt_n: usize,
     cache_n: usize,
     prompt_ms: f64,
     predicted_n: usize,
     predicted_ms: f64,
+    restored_n: usize,
+    restore_ms: f64,
+    total_ms: f64,
 
-    fn measure(usage: engine.Session.GenerationUsage, total: usize, cached: usize) ChatTimings {
+    const Cached = struct { reused: usize = 0, restored: usize = 0, restore_ns: u64 = 0 };
+
+    fn cachedOf(lm: *const engine.Session) Cached {
+        return .{ .reused = lm.reused_tokens, .restored = lm.restored_tokens, .restore_ns = lm.restore_ns };
+    }
+
+    fn measure(usage: engine.Session.GenerationUsage, total: usize, c: Cached) ChatTimings {
+        const ms = std.time.ns_per_ms;
         const t: ChatTimings = .{
-            .prompt_n = total -| cached,
-            .cache_n = cached,
-            .prompt_ms = @as(f64, @floatFromInt(usage.prompt_ns)) / std.time.ns_per_ms,
+            .prompt_n = total -| c.reused,
+            .cache_n = c.reused,
+            .prompt_ms = @as(f64, @floatFromInt(usage.prompt_ns)) / ms,
             .predicted_n = usage.tokens,
-            .predicted_ms = @as(f64, @floatFromInt(usage.work_ns)) / std.time.ns_per_ms,
+            .predicted_ms = @as(f64, @floatFromInt(usage.work_ns)) / ms,
+            .restored_n = c.restored,
+            .restore_ms = @as(f64, @floatFromInt(c.restore_ns)) / ms,
+            .total_ms = if (usage.begin_ns == 0) 0 else @as(f64, @floatFromInt(engine.Session.monoNs() -| usage.begin_ns)) / ms,
         };
         zstats.record(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms);
         return t;
@@ -1437,7 +1454,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
         reasoning_open: bool = false,
 
         fn emitTiming(self: *@This()) !void {
-            const stats = ChatTimings.measure(self.lm.generation_usage.?.*, self.prompt_len, self.lm.reused_tokens);
+            const stats = ChatTimings.measure(self.lm.generation_usage.?.*, self.prompt_len, ChatTimings.cachedOf(self.lm));
             const record = try std.json.Stringify.valueAlloc(self.alloc, .{ .choices = [0]u32{}, .timings = stats }, .{});
             defer self.alloc.free(record);
             try writeAll(self.fd, "data: ");
@@ -1525,7 +1542,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
     defer ctx.filt.deinit(alloc);
     defer ctx.safe.deinit(alloc);
     defer ctx.dec.deinit();
-    var usage: engine.Session.GenerationUsage = .{};
+    var usage: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() };
     lm.generation_usage = &usage;
     defer lm.generation_usage = null;
     defer noteRate(usage);
@@ -2244,6 +2261,7 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"timings_per_token\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}", "200 OK", "\"predicted_n\":1");
     try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":true}}", "200 OK", "\"completion_tokens\":1,");
     try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":true}}", "200 OK", "\"timings\":{");
+    try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":true}}", "200 OK", "\"restored_n\":0,\"restore_ms\":0,\"total_ms\":");
     // a client that asked for neither gets no choices-less timing chunk
     try expectSocketResponseWithout(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":false}}", "200 OK", "\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n", "\"choices\":[]");
     try expectSocketResponseWithout(alloc, cfg, openai_stream ++ "}", "200 OK", "data: [DONE]\n\n", "\"timings\"");

@@ -26,6 +26,8 @@ pub const Session = struct {
         last_ns: u64 = 0,
         prompt_ns: u64 = 0,
         work_ns: u64 = 0,
+        /// When the request came (the caller's clock, Session.monoNs): total time.
+        begin_ns: u64 = 0,
 
         fn record(self: *GenerationUsage, now: u64) void {
             if (self.tokens == 0) self.first_ns = now;
@@ -97,6 +99,11 @@ pub const Session = struct {
     /// Hashes of the images in the state, in order (st.spans): pad tokens are the same for
     /// every image, so reuse also needs the images to match.
     img_hashes: std.ArrayList(u64) = .empty,
+
+    /// A monotonic clock usable without a session (GenerationUsage.begin_ns).
+    pub fn monoNs() u64 {
+        return @intCast(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake).nanoseconds);
+    }
 
     fn generationNow(self: *const Session) u64 {
         const io = if (self.st.pool) |pool| pool.io else std.Io.Threaded.global_single_threaded.io();

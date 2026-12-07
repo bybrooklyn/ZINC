@@ -30,6 +30,8 @@ pub const Ticket = struct {
     err: ?anyerror = null,
     truncated: bool = false,
     reused: usize = 0,
+    restored: usize = 0, // of them, from a saved conversation
+    restore_ns: u64 = 0,
     prompt_ns: u64 = 0,
     cancel: std.atomic.Value(bool) = .init(false),
     // the scheduler's own
@@ -112,6 +114,8 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
         std.Io.sleep(q.io, .fromMicroseconds(500), .awake) catch {};
     }
     s.reused_tokens = t.reused;
+    s.restored_tokens = t.restored;
+    s.restore_ns = t.restore_ns;
     s.tokens_generated += produced;
     if (failure) |e| {
         if (e != error.StopSequence) return e;

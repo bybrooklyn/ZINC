@@ -281,6 +281,8 @@ pub const Scheduler = struct {
         t.start = r.start;
         t.fed = r.start;
         t.reused = r.start;
+        t.restored = ss.restored_tokens;
+        t.restore_ns = ss.restore_ns;
         t.budget = @min(t.max_tokens, ss.max_context - t.prompt.len);
         t.t0 = now(s.io);
         try s.active.append(s.gpa, t);
