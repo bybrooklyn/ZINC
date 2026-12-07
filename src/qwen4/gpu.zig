@@ -372,6 +372,21 @@ pub const Gpu = struct {
         try self.pend.append(self.gpa, pl);
     }
 
+    /// Y[t] = m X[t] for n tokens, X [n][cols] and Y [n][rows] in VRAM; no copy, no wait.
+    pub fn mmDev(self: *Gpu, m: Mat, n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
+        if (n == 1) return self.mvDev(m, x, y);
+        const w = self.findHit(m) orelse return error.NotResident;
+        var pw = w.dev;
+        var px = x;
+        var py = y;
+        var rows: u32 = @intCast(m.rows);
+        var cols: u32 = @intCast(m.cols);
+        var nn: u32 = @intCast(n);
+        var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &nn };
+        const f = if (w.q8) self.q8[2] else self.batch[@backingInt(m.enc)];
+        try self.launch(f, .{ (rows + 7) / 8, (nn + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, &params);
+    }
+
     /// Quantize the device vector x (cols floats) to int8 per 64 for the int8 matvecs that
     /// read it next. Call after every write to x; a no-op unless act8.
     fn act8Funcs(self: *Gpu) ![3]hal.Func {

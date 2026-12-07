@@ -52,6 +52,7 @@ pub const Dev = struct {
     host_y: []f32,
     k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
     owned: std.ArrayList(Ptr) = .empty,
+    pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
     // prefill chunk buffers (grown on demand): projections in, head outputs out
     cap: usize = 0,
     c_raw: Ptr = 0,
@@ -75,6 +76,7 @@ pub const Dev = struct {
         d.gpu = gpu;
         d.owned = .empty;
         d.cap = 0; // (d.* = undefined above drops the field defaults)
+        d.pf = .{};
         errdefer d.deinit();
         const A = struct {
             fn f(dv: *Dev, n: usize) !Ptr {
@@ -151,6 +153,7 @@ pub const Dev = struct {
     }
 
     pub fn deinit(d: *Dev) void {
+        d.pf.free(d);
         d.freeChunk();
         for (d.owned.items) |p| d.gpu.freeDev(p);
         d.owned.deinit(d.gpa);
@@ -188,10 +191,42 @@ pub const Dev = struct {
         d.cap = 0;
     }
 
-    /// Prefill's GDN recurrence for one layer on the GPU: the chunk's projections (from the
-    /// batched multiplies) go up with the layer's state, n tokens run in order, and the head
-    /// outputs and the state come back. ~4 launches a token instead of ~370 us of CPU.
+    /// Prefill's GDN recurrence for one layer on the GPU from host projections: they go up
+    /// with the layer's state, the tokens run, the head outputs and the state come back.
     pub fn gdnChunk(d: *Dev, c: anytype, li: usize, gs: anytype, n: usize, raw: []const f32, z: []const f32, a: []const f32, b: []const f32, o: []f32) !void {
+        const vd = c.num_v_heads * c.v_head_dim;
+        const nv = c.num_v_heads;
+        const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+        try d.gpu.segEnd();
+        const graphs = d.gpu.graphs_on;
+        d.gpu.graphs_on = false; // the launch count varies with the chunk
+        defer d.gpu.graphs_on = graphs;
+        try d.ensureChunk(c, n);
+        try d.gpu.put(d.c_raw, raw[0 .. n * cd]);
+        try d.gpu.put(d.c_z, z[0 .. n * vd]);
+        try d.gpu.put(d.c_a, a[0 .. n * nv]);
+        try d.gpu.put(d.c_b, b[0 .. n * nv]);
+        try d.gdnRun(c, li, gs, n, d.c_raw, d.c_z, d.c_a, d.c_b, d.c_o);
+        try d.gpu.get(o[0 .. n * vd], d.c_o);
+    }
+
+    fn ensureChunk(d: *Dev, c: anytype, n: usize) !void {
+        if (n <= d.cap) return;
+        const vd = c.num_v_heads * c.v_head_dim;
+        const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+        d.freeChunk();
+        d.c_raw = try d.gpu.allocF32(n * cd);
+        d.c_z = try d.gpu.allocF32(n * vd);
+        d.c_a = try d.gpu.allocF32(n * c.num_v_heads);
+        d.c_b = try d.gpu.allocF32(n * c.num_v_heads);
+        d.c_o = try d.gpu.allocF32(n * vd);
+        d.cap = n;
+    }
+
+    /// The GDN recurrence over n tokens whose projections are in VRAM (raw, z, a, b are
+    /// [n][...]); writes the head outputs to o [n][vd]. The layer's state goes up from gs
+    /// first and comes back after.
+    pub fn gdnRun(d: *Dev, c: anytype, li: usize, gs: anytype, n: usize, raw: Ptr, zp: Ptr, ap: Ptr, bp: Ptr, op: Ptr) !void {
         const nk = c.num_k_heads;
         const dk = c.k_head_dim;
         const nv = c.num_v_heads;
@@ -200,24 +235,6 @@ pub const Dev = struct {
         const vd = nv * dv;
         const cd = 2 * key_dim + vd;
         const gd = d.gdn[li].?;
-        // the launch count varies with the chunk: no graphs here
-        try d.gpu.segEnd();
-        const graphs = d.gpu.graphs_on;
-        d.gpu.graphs_on = false;
-        defer d.gpu.graphs_on = graphs;
-        if (n > d.cap) {
-            d.freeChunk();
-            d.c_raw = try d.gpu.allocF32(n * cd);
-            d.c_z = try d.gpu.allocF32(n * vd);
-            d.c_a = try d.gpu.allocF32(n * nv);
-            d.c_b = try d.gpu.allocF32(n * nv);
-            d.c_o = try d.gpu.allocF32(n * vd);
-            d.cap = n;
-        }
-        try d.gpu.put(d.c_raw, raw[0 .. n * cd]);
-        try d.gpu.put(d.c_z, z[0 .. n * vd]);
-        try d.gpu.put(d.c_a, a[0 .. n * nv]);
-        try d.gpu.put(d.c_b, b[0 .. n * nv]);
         try d.gpu.put(gd.s, gs.s);
         try d.gpu.put(gd.hist, gs.hist);
         var conv = gd.conv;
@@ -242,30 +259,29 @@ pub const Dev = struct {
         var gsl: u32 = if (c.gate_act == .silu) 1 else 0;
         const hb: u32 = @intCast(std.mem.alignForward(usize, dv, 32));
         for (0..n) |t| {
-            var rawt = off(d.c_raw, t * cd);
+            var rawt = off(raw, t * cd);
             var p1 = [_]?*anyopaque{ &rawt, &conv, &hist, &qkv, &cdu, &K };
             try d.gpu.launch(d.k.conv, grid(cd), .{ 256, 1, 1 }, 0, &p1);
             var pq = [_]?*anyopaque{ &qp, &dku, &qs };
             try d.gpu.launch(d.k.l2, .{ @intCast(nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pq);
             var pk = [_]?*anyopaque{ &kp, &dku, &one };
             try d.gpu.launch(d.k.l2, .{ @intCast(nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pk);
-            var zt = off(d.c_z, t * vd);
-            var at = off(d.c_a, t * nv);
-            var bt = off(d.c_b, t * nv);
-            var ot = off(d.c_o, t * vd);
+            var zt = off(zp, t * vd);
+            var at = off(ap, t * nv);
+            var bt = off(bp, t * nv);
+            var ot = off(op, t * vd);
             var ph = [_]?*anyopaque{ &s, &qp, &kp, &vp, &zt, &at, &bt, &aexp, &dtb, &nw, &ot, &dku, &dvu, &rep, &eps, &gsl };
             try d.gpu.launch(d.k.head, .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
         }
-        try d.gpu.get(o[0 .. n * vd], d.c_o);
         try d.gpu.get(gs.s, gd.s);
         try d.gpu.get(gs.hist, gd.hist);
     }
 
-    fn off(p: Ptr, floats: usize) Ptr {
+    pub fn off(p: Ptr, floats: usize) Ptr {
         return p + floats * 4;
     }
 
-    fn grid(n: usize) [3]u32 {
+    pub fn grid(n: usize) [3]u32 {
         return .{ @intCast((n + 255) / 256), 1, 1 };
     }
 

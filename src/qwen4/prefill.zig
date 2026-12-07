@@ -15,7 +15,7 @@ const Config = @import("config.zig").Config;
 const now = @import("gpu.zig").Gpu.now;
 
 /// Per-chunk activations, [n][dim] each.
-const Chunk = struct {
+pub const Chunk = struct {
     streams: []f32,
     normed: []f32,
     rank: []f32,
@@ -37,7 +37,7 @@ const Chunk = struct {
     pval: []f32,
     mb: moe.Batch,
 
-    fn init(a: std.mem.Allocator, m: *const Model, n: usize) !Chunk {
+    pub fn init(a: std.mem.Allocator, m: *const Model, n: usize) !Chunk {
         const c = &m.cfg;
         const H = c.hidden_size;
         const H4 = H * c.hc_count;
@@ -74,12 +74,17 @@ const Chunk = struct {
     }
 };
 
-fn row(buf: []f32, t: usize, dim: usize) []f32 {
+pub fn row(buf: []f32, t: usize, dim: usize) []f32 {
     return buf[t * dim ..][0..dim];
 }
 
 /// Feed `tokens` into st; afterwards st.x holds the last token's final mix, as after `step`.
 pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits: ?[]f32) !void {
+    // the trunk resident on the GPU when there is one (calibration and per-token logits use
+    // the host path)
+    if (st.trunk) |d| {
+        if (logits == null and st.calib == null and std.c.getenv("Q4Z_NO_DEVPREFILL") == null) return @import("prefill_dev.zig").run(m, st, d, tokens, per);
+    }
     const c = &m.cfg;
     const H = c.hidden_size;
     const H4 = H * c.hc_count;
@@ -179,7 +184,7 @@ fn inject(H: usize, hc: usize, ch: *Chunk, n: usize) void {
     for (0..n) |t| hyper.inject(row(ch.streams, t, H * hc), row(ch.ys, t, H), row(ch.injs, t, hc));
 }
 
-fn plePart(cfg: *const Config, st: *State, p: *const ple.Ple, ps: *ple.PleState, ch: *Chunk, chunk: []const u32) void {
+pub fn plePart(cfg: *const Config, st: *State, p: *const ple.Ple, ps: *ple.PleState, ch: *Chunk, chunk: []const u32) void {
     const H = cfg.hidden_size;
     const H4 = H * cfg.hc_count;
     const E = cfg.ple_embed_dim;

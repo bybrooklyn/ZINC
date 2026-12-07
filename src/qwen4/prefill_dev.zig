@@ -1,0 +1,222 @@
+//! Prefill with the trunk resident on the GPU, the batched counterpart of devstep.zig: a
+//! chunk's streams stay in VRAM through every layer; hyper-connections, GDN (batched
+//! projections, then the recurrence token by token) and the shared expert run there. Each
+//! layer crosses PCIe for its routed experts (x and router logits down, the sum up), and
+//! attention and the PLE layer still run on the CPU around their own copies.
+const std = @import("std");
+const hal = @import("../gpu/hal.zig");
+const Model = @import("model.zig").Model;
+const State = @import("state.zig").State;
+const Hyper = @import("hyper.zig").Hyper;
+const Dev = @import("devstep.zig").Dev;
+const prefill = @import("prefill.zig");
+const hyper = @import("hyper.zig");
+const attn = @import("attn.zig");
+const moe = @import("moe.zig");
+const Ptr = hal.DevPtr;
+const off = Dev.off;
+const grid = Dev.grid;
+
+/// Device buffers for chunks of up to `cap` tokens.
+pub const Bufs = struct {
+    cap: usize = 0,
+    streams: Ptr = 0,
+    normed: Ptr = 0,
+    rank: Ptr = 0,
+    gate: Ptr = 0,
+    x: Ptr = 0,
+    y: Ptr = 0,
+    inj: Ptr = 0,
+    raw: Ptr = 0,
+    z: Ptr = 0,
+    ga: Ptr = 0,
+    gb: Ptr = 0,
+    o: Ptr = 0,
+    pq: Ptr = 0,
+    pk: Ptr = 0,
+    pv: Ptr = 0,
+    pi: Ptr = 0,
+    logits: Ptr = 0,
+    sg: Ptr = 0,
+    su: Ptr = 0,
+    scale: Ptr = 0,
+    shy: Ptr = 0,
+
+    fn all(b: *Bufs) [21]*Ptr {
+        return .{ &b.streams, &b.normed, &b.rank, &b.gate, &b.x, &b.y, &b.inj, &b.raw, &b.z, &b.ga, &b.gb, &b.o, &b.pq, &b.pk, &b.pv, &b.pi, &b.logits, &b.sg, &b.su, &b.scale, &b.shy };
+    }
+
+    pub fn free(b: *Bufs, d: *Dev) void {
+        if (b.cap == 0) return;
+        for (b.all()) |p| d.gpu.freeDev(p.*);
+        b.cap = 0;
+    }
+
+    fn ensure(b: *Bufs, d: *Dev, c: anytype, n: usize) !void {
+        if (n <= b.cap) return;
+        b.free(d);
+        const H = c.hidden_size;
+        const H4 = H * c.hc_count;
+        const vd = c.num_v_heads * c.v_head_dim;
+        const q_dim = c.num_heads * c.head_dim;
+        const kv_dim = c.num_kv_heads * c.head_dim;
+        const sizes = [21]usize{ H4, H4, c.hc_lowrank, H4, H, H, c.hc_count, 2 * c.num_k_heads * c.k_head_dim + vd, vd, c.num_v_heads, c.num_v_heads, @max(vd, q_dim), 2 * q_dim, kv_dim, kv_dim, (c.idx_heads + 1) * c.idx_head_dim, c.num_experts, c.shared_inter, c.shared_inter, 1, H };
+        for (b.all(), sizes) |p, sz| p.* = try d.gpu.allocF32(n * sz);
+        b.cap = n;
+    }
+};
+
+/// hyper.pre for n tokens: x gets the mixed inputs, inj the inject weights if wanted.
+fn pre(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, with_inject: bool) !void {
+    const gpu = d.gpu;
+    var H: u32 = @intCast(c.hidden_size);
+    var hc: u32 = @intCast(c.hc_count);
+    var nn: u32 = @intCast(n);
+    var streams = b.streams;
+    var nrm = norm;
+    var normed = b.normed;
+    var eps: f32 = c.rms_norm_eps;
+    var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &H, &eps, &hc };
+    try gpu.launch(d.k.rms, .{ hc * nn, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+    try gpu.mmDev(h.down, n, b.normed, b.rank);
+    if (with_inject) try gpu.mmDev(h.inject.?, n, b.normed, b.inj);
+    var rank = b.rank;
+    var nr: u32 = @intCast(c.hc_lowrank * n);
+    var inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(hc));
+    var p2 = [_]?*anyopaque{ &rank, &nr, &inv_hc };
+    try gpu.launch(d.k.rank, grid(nr), .{ 256, 1, 1 }, 0, &p2);
+    try gpu.mmDev(h.up, n, b.rank, b.gate);
+    var gate = b.gate;
+    var x = b.x;
+    var p3 = [_]?*anyopaque{ &normed, &gate, &x, &H, &hc, &nn };
+    try gpu.launch(d.k.mix, grid(H * nn), .{ 256, 1, 1 }, 0, &p3);
+    if (with_inject) {
+        var inj = b.inj;
+        var p4 = [_]?*anyopaque{ &inj, &hc, &nn };
+        try gpu.launch(d.k.inj_act, grid(hc * nn), .{ 256, 1, 1 }, 0, &p4);
+    }
+}
+
+fn inject(d: *Dev, b: *Bufs, c: anytype, n: usize) !void {
+    var streams = b.streams;
+    var y = b.y;
+    var inj = b.inj;
+    var H: u32 = @intCast(c.hidden_size);
+    var hc: u32 = @intCast(c.hc_count);
+    var nn: u32 = @intCast(n);
+    var p = [_]?*anyopaque{ &streams, &y, &inj, &H, &hc, &nn };
+    try d.gpu.launch(d.k.inject, grid(H * hc * nn), .{ 256, 1, 1 }, 0, &p);
+}
+
+/// Feed `tokens` into st through the GPU-resident trunk (same result as prefill.run).
+pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: usize) !void {
+    const c = &m.cfg;
+    const H = c.hidden_size;
+    const H4 = H * c.hc_count;
+    const E = c.num_experts;
+    const gpu = d.gpu;
+    try gpu.segEnd();
+    const graphs = gpu.graphs_on;
+    gpu.graphs_on = false; // chunk sizes vary
+    defer gpu.graphs_on = graphs;
+    const per = @max(1, per_in);
+    var arena = std.heap.ArenaAllocator.init(st.allocator);
+    defer arena.deinit();
+    var ch = try prefill.Chunk.init(arena.allocator(), m, @min(tokens.len, per));
+    const b = &d.pf;
+    try b.ensure(d, c, @min(tokens.len, per));
+    const row = prefill.row;
+    const q_dim = c.num_heads * c.head_dim;
+    const kv_dim = c.num_kv_heads * c.head_dim;
+    const idn = (c.idx_heads + 1) * c.idx_head_dim;
+
+    const own = st.streams;
+    defer st.streams = own;
+    var done: usize = 0;
+    while (done < tokens.len) {
+        const chunk = tokens[done..@min(tokens.len, done + per)];
+        const n = chunk.len;
+        const p0 = st.pos;
+        for (chunk, 0..) |tok, t| {
+            m.embed.row(tok, st.x[0..H]);
+            for (0..c.hc_count) |s| @memcpy(row(ch.streams, t, H4)[s * H ..][0..H], st.x[0..H]);
+        }
+        try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+        for (m.layers, st.layers, 0..) |*layer, *ls, li| {
+            if (layer.ple) |*p| {
+                try gpu.get(ch.streams[0 .. n * H4], b.streams);
+                prefill.plePart(c, st, p, &ls.ple.?, &ch, chunk);
+                try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+            }
+            try pre(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true);
+            switch (layer.kind) {
+                .linear_attention => {
+                    const g = &layer.gdn.?;
+                    try gpu.mmDev(g.qkv, n, b.x, b.raw);
+                    try gpu.mmDev(g.z, n, b.x, b.z);
+                    try gpu.mmDev(g.a, n, b.x, b.ga);
+                    try gpu.mmDev(g.b, n, b.x, b.gb);
+                    const t0 = @import("gpu.zig").Gpu.now();
+                    try d.gdnRun(c, li, &ls.gdn.?, n, b.raw, b.z, b.ga, b.gb, b.o);
+                    st.prof.gdn += @import("gpu.zig").Gpu.now() - t0;
+                    try gpu.mmDev(g.out, n, b.o, b.y);
+                },
+                .indexed_attention => {
+                    const a = &layer.attn.?;
+                    try gpu.mmDev(a.q, n, b.x, b.pq);
+                    try gpu.mmDev(a.k, n, b.x, b.pk);
+                    try gpu.mmDev(a.v, n, b.x, b.pv);
+                    try gpu.mmDev(a.idx, n, b.x, b.pi);
+                    try gpu.get(ch.qg[0 .. n * 2 * q_dim], b.pq);
+                    try gpu.get(ch.kk[0 .. n * kv_dim], b.pk);
+                    try gpu.get(ch.vv[0 .. n * kv_dim], b.pv);
+                    try gpu.get(ch.iq[0 .. n * idn], b.pi);
+                    const t0 = @import("gpu.zig").Gpu.now();
+                    for (0..n) |t| {
+                        st.pos = p0 + t;
+                        st.rope(st.pos, st.cos, st.sin);
+                        try attn.core(c, st, a, &ls.attn.?, li, row(ch.qg, t, 2 * q_dim), row(ch.kk, t, kv_dim), row(ch.vv, t, kv_dim), row(ch.iq, t, idn), row(ch.o, t, q_dim));
+                    }
+                    st.prof.attn += @import("gpu.zig").Gpu.now() - t0;
+                    try gpu.put(b.o, ch.o[0 .. n * q_dim]);
+                    try gpu.mmDev(a.o, n, b.o, b.y);
+                },
+            }
+            try inject(d, b, c, n);
+            try pre(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
+            const mo = &layer.moe;
+            try gpu.mmDev(mo.router, n, b.x, b.logits);
+            try gpu.mmDev(mo.sh_gate, n, b.x, b.sg);
+            try gpu.mmDev(mo.sh_up, n, b.x, b.su);
+            try gpu.mmDev(mo.sh_scale, n, b.x, b.scale);
+            var sg = b.sg;
+            var su = b.su;
+            var S: u32 = @intCast(c.shared_inter * n);
+            var ps = [_]?*anyopaque{ &sg, &su, &S };
+            try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
+            try gpu.mmDev(mo.sh_down, n, b.sg, b.shy);
+            try gpu.get(ch.xs[0 .. n * H], b.x);
+            try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
+            const tm = @import("gpu.zig").Gpu.now();
+            moe.batchRouted(c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
+            st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
+            try gpu.put(b.y, ch.ys[0 .. n * H]);
+            var y = b.y;
+            var shy = b.shy;
+            var sc = b.scale;
+            var Hu: u32 = @intCast(H);
+            var nn: u32 = @intCast(n);
+            var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
+            try gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
+            try inject(d, b, c, n);
+        }
+        try gpu.get(ch.streams[0 .. n * H4], b.streams);
+        st.streams = row(ch.streams, n - 1, H4);
+        hyper.pre(c, st, &m.mixer, st.x[0..H], null);
+        @memcpy(own, st.streams);
+        st.streams = own;
+        st.pos = p0 + n;
+        done += n;
+        if (st.chunk_hook) |h| try h.f(h.ctx);
+    }
+}

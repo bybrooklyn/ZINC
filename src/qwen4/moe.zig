@@ -173,9 +173,23 @@ pub const Batch = struct {
 pub fn batch(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
     const H = c.hidden_size;
     const E = c.num_experts;
+    st.matmat(m.router, n, x[0 .. n * H], b.logits[0 .. n * E]);
+    batchRouted(c, st, m, li, b, n, x, out);
+    const S = c.shared_inter;
+    st.matmat(m.sh_gate, n, x[0 .. n * H], b.sg[0 .. n * S]);
+    st.matmat(m.sh_up, n, x[0 .. n * H], b.su[0 .. n * S]);
+    for (b.sg[0 .. n * S], b.su[0 .. n * S]) |*g, u| g.* = silu(g.*) * u;
+    st.matmat(m.sh_down, n, b.sg[0 .. n * S], b.ys[0 .. n * H]);
+    st.matmat(m.sh_scale, n, x[0 .. n * H], b.scale[0..n]);
+    for (0..n) |t| axpy(sigmoid(b.scale[t]), b.ys[t * H ..][0..H], out[t * H ..][0..H]);
+}
+
+/// out = the routed experts' weighted sums for n tokens, the router's logits already in b.logits.
+pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
+    const H = c.hidden_size;
+    const E = c.num_experts;
     const I = c.moe_inter;
     const k = c.top_k;
-    st.matmat(m.router, n, x[0 .. n * H], b.logits[0 .. n * E]);
     for (0..n) |t| route(c, b.logits[t * E ..][0..E], b.sel[t * k ..][0..k], b.wts[t * k ..][0..k]);
 
     if (st.calib) |cb| for (0..n) |t| cb.addToken(li, x[t * H ..][0..H]);
@@ -226,14 +240,6 @@ pub fn batch(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const B
         for (slots, 0..) |slot, j| axpy(b.wts[slot], b.ys[j * H ..][0..H], out[(slot / k) * H ..][0..H]);
     }
     st.expert_ns += Gpu.now() - t0;
-
-    const S = c.shared_inter;
-    st.matmat(m.sh_gate, n, x[0 .. n * H], b.sg[0 .. n * S]);
-    st.matmat(m.sh_up, n, x[0 .. n * H], b.su[0 .. n * S]);
-    for (b.sg[0 .. n * S], b.su[0 .. n * S]) |*g, u| g.* = silu(g.*) * u;
-    st.matmat(m.sh_down, n, b.sg[0 .. n * S], b.ys[0 .. n * H]);
-    st.matmat(m.sh_scale, n, x[0 .. n * H], b.scale[0..n]);
-    for (0..n) |t| axpy(sigmoid(b.scale[t]), b.ys[t * H ..][0..H], out[t * H ..][0..H]);
 }
 
 /// Decode: each selected expert on one pool thread with the bitplane kernels; outputs to
