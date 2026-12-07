@@ -4,6 +4,7 @@
 const std = @import("std");
 const State = @import("state.zig").State;
 const Rows = @import("../kv/pages.zig").Rows;
+const shutdown = @import("../sys/shutdown.zig");
 
 const key_tokens = 512;
 
@@ -28,6 +29,7 @@ const Out = struct {
     io: std.Io,
     at: usize = 0,
     fn put(o: *Out, bytes: []const u8) !void {
+        try shutdown.check(); // Ctrl+C: drop the half-written file
         try o.f.writePositionalAll(o.io, bytes, o.at);
         o.at += bytes.len;
     }
@@ -46,6 +48,9 @@ pub fn save(io: std.Io, a: std.mem.Allocator, dir: []const u8, st: *const State,
     const tmp = try std.fmt.allocPrint(a, "{s}.new", .{final});
     defer a.free(tmp);
     const cwd = std.Io.Dir.cwd();
+    errdefer cwd.deleteFile(io, tmp) catch {};
+    shutdown.temp(tmp); // a forced exit deletes it too
+    defer shutdown.temp(null);
     {
         const f = try cwd.createFile(io, tmp, .{ .truncate = true });
         defer f.close(io);
@@ -288,6 +293,17 @@ test "disk cache: save then load through the file" {
     var prompt: [n + 1]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = @intCast(i % 300);
     try save(io, gpa, dir, &st, prompt[0..n], 7);
+    { // Ctrl+C mid-save leaves no file behind
+        shutdown.request();
+        defer shutdown.reset();
+        try std.testing.expectError(error.Interrupted, save(io, gpa, dir, &st, prompt[0..n], 99));
+        var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
+        defer d.close(io);
+        var it = d.iterate();
+        var files: usize = 0;
+        while (try it.next(io)) |e| : (files += 1) try std.testing.expect(!std.mem.endsWith(u8, e.name, ".new"));
+        try std.testing.expectEqual(@as(usize, 1), files);
+    }
 
     var dst = try State.init(gpa, &model);
     defer dst.deinit();

@@ -1,7 +1,20 @@
 const std = @import("std");
 const zinc = @import("zinc");
 
+/// The terminal goes back to normal even on a panic.
+pub const panic = std.debug.FullPanic(onPanic);
+
+fn onPanic(msg: []const u8, addr: ?usize) noreturn {
+    zinc.shutdown.restoreTerm();
+    std.debug.defaultPanic(msg, addr);
+}
+
 pub fn main(init: std.process.Init) !u8 {
+    // a job stopped by Ctrl+C at a safe point (sys/shutdown.zig)
+    return run(init) catch |e| if (e == error.Interrupted) zinc.shutdown.forced_code else e;
+}
+
+fn run(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const io = init.io;

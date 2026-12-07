@@ -14,6 +14,7 @@ const Scheduler = @import("../server/scheduler.zig").Scheduler;
 const gov = @import("../gov/governor.zig");
 const hal = @import("../gpu/hal.zig");
 const ple = @import("../engine/ple.zig");
+const shutdown = @import("../sys/shutdown.zig");
 
 /// Where scripts/get-ui.sh installs the chat UI.
 fn defaultUiDir(io: std.Io, arena: std.mem.Allocator, home: []const u8) ![]const u8 {
@@ -250,7 +251,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const data = try std.fmt.allocPrint(arena, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     std.Io.Dir.cwd().createDirPath(io, data) catch {};
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/serve.pid", .{data}), .data = try std.fmt.allocPrint(arena, "{d}\n", .{std.c.getpid()}) }) catch {};
-    try http.serve(gpa, .{
+    // Ctrl+C / SIGTERM from here on stop the server gracefully (sys/shutdown.zig)
+    try shutdown.install();
+    const clean = try http.serve(gpa, .{
         .io = io,
         .ui_dir = ui_dir,
         .ui_bundle = bundle,
@@ -277,6 +280,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .experts_mode = load.experts_mode,
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
     }, out);
+    if (!clean) { // a reply still holds the model: skip the frees, the OS takes it all back
+        try out.writeAll("zn serve: a request did not stop in time; exiting without cleanup\n");
+        try out.flush();
+        std.process.exit(0);
+    }
     return 0;
 }
 
@@ -304,6 +312,10 @@ fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions
         .vram_free = if (has_gpu) S.vram else null,
         .vram_keep = engine.placement.headroom + (300 << 20),
     });
+}
+
+test {
+    _ = @import("serve_stop_test.zig");
 }
 
 test "the default UI directory follows the data directory" {

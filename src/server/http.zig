@@ -17,6 +17,7 @@ const Slots = @import("slots.zig").Slots;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Governor = @import("../gov/governor.zig").Governor;
 const Image = @import("../engine/session.zig").Image;
+const shutdown = @import("../sys/shutdown.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 const static_ui = @import("static_ui.zig");
@@ -178,6 +179,7 @@ const KeepAlive = struct { fd: std.c.fd_t, api: chat.Api };
 
 fn keepAlive(ctx: *anyopaque) anyerror!void {
     const k: *const KeepAlive = @ptrCast(@alignCast(ctx));
+    if (shutdown.requested()) return error.ShuttingDown;
     try checkConnection(k.fd);
     try writeAll(k.fd, switch (k.api) {
         .anthropic => "event: ping\ndata: {\"type\":\"ping\"}\n\n",
@@ -868,6 +870,7 @@ fn checkConnection(fd: std.c.fd_t) !void {
 }
 
 fn clientGone(ctx: *anyopaque) anyerror!void {
+    if (shutdown.requested()) return error.ShuttingDown;
     try checkConnection(@as(*const std.c.fd_t, @ptrCast(@alignCast(ctx))).*);
 }
 
@@ -882,6 +885,7 @@ fn generateBuffered(fd: ?std.c.fd_t, lm: *engine.Session, alloc: std.mem.Allocat
         ids: std.ArrayList(u32) = .empty,
 
         fn onToken(self: *@This(), id: u32) !void {
+            if (shutdown.requested()) return error.StopSequence; // a clean, short reply
             if (self.fd) |f| try checkConnection(f);
             try self.ids.append(self.alloc, id);
             // with stop strings, watch the text and end at the first one
@@ -1078,6 +1082,10 @@ const ChatFailure = struct {
         } };
     }
 
+    fn shuttingDown(api: chat.Api) ChatFailure {
+        return init(api, "503 Service Unavailable", "server_shutting_down", "overloaded_error", "the server is shutting down");
+    }
+
     fn fromError(api: chat.Api, err: anyerror) ChatFailure {
         return switch (err) {
             error.InvalidRequest => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "could not read messages (text content only)"),
@@ -1097,6 +1105,7 @@ const ChatFailure = struct {
             error.InvalidContextLimit => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_context must be a whole number from 1 to the server's context (n_ctx in /props)"),
             error.ContextTooLargeForMemory => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "context too large for available memory (free RAM, or --kv-nvfp4-after to allow 4-bit KV sooner)"),
             error.InvalidResponseFormat => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported response_format, tool_choice or tool schema"),
+            error.ShuttingDown => shuttingDown(api),
             else => init(api, "500 Internal Server Error", "server_error", "api_error", "chat generation failed"),
         };
     }
@@ -1355,6 +1364,7 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
         filt: stops.StopFilter = .{ .stops = &.{} },
         safe: std.ArrayList(u8) = .empty,
         fn onToken(self: *@This(), id: u32) !void {
+            if (shutdown.requested()) return error.StopSequence;
             var tmp: std.ArrayList(u8) = .empty;
             defer tmp.deinit(self.em.alloc);
             try self.tok.appendDecodedToken(self.em.alloc, &tmp, id);
@@ -1487,6 +1497,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
             }
         }
         fn onToken(self: *@This(), id: u32) !void {
+            if (shutdown.requested()) return error.StopSequence;
             var tmp: std.ArrayList(u8) = .empty;
             defer tmp.deinit(self.alloc);
             try self.tok.appendDecodedToken(self.alloc, &tmp, id);
@@ -1625,6 +1636,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
             }
         }
         fn onToken(self: *@This(), id: u32) !void {
+            if (shutdown.requested()) return error.StopSequence;
             var tmp: std.ArrayList(u8) = .empty;
             defer tmp.deinit(self.alloc);
             try self.tok.appendDecodedToken(self.alloc, &tmp, id);
@@ -1651,13 +1663,18 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
     try writeAll(fd, end_msg);
 }
 
-pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !void {
+/// Until Ctrl+C / SIGTERM; then new connections stop, replies end at their next token, and
+/// it returns whether every connection finished in time (false: the model is still in use).
+pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !bool {
     // Cache the expert fallback setting before any request threads read it.
     _ = moe.bf16Down();
     try ignoreSigpipe(null);
     const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
     if (sock < 0) return error.SocketFailed;
-    defer _ = std.c.close(sock);
+    var sock_open = true;
+    defer if (sock_open) {
+        _ = std.c.close(sock);
+    };
 
     var one: c_int = 1;
     _ = std.c.setsockopt(sock, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &one, @sizeOf(c_int));
@@ -1676,11 +1693,27 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     });
     try out.flush();
 
-    while (true) {
+    // Ctrl+C wakes the poll through the self-pipe (sys/shutdown.zig)
+    var fds = [_]std.c.pollfd{ .{ .fd = sock, .events = std.c.POLL.IN, .revents = 0 }, .{ .fd = shutdown.fd(), .events = std.c.POLL.IN, .revents = 0 } };
+    while (!shutdown.requested()) {
+        if (std.c.poll(&fds, fds.len, 1000) <= 0 or fds[0].revents == 0) continue;
         const cfd = std.c.accept(sock, null, null);
         if (cfd < 0) continue;
         if (cfg.io != null) dispatch(alloc, cfg, cfd) else connection(alloc, cfg, cfd);
     }
+    _ = std.c.close(sock);
+    sock_open = false;
+    return drained(cfg.io, 1500);
+}
+
+/// After a stop: whether every connection ended within `ms` (else the model is still in use).
+fn drained(io: ?std.Io, ms: i64) bool {
+    const deadline = nowMs() + ms;
+    while (open_connections.load(.acquire) > 0) {
+        if (nowMs() >= deadline) return false;
+        if (io) |i| std.Io.sleep(i, .fromMilliseconds(10), .awake) catch {};
+    }
+    return true;
 }
 
 /// Connection threads; chat requests queue on model_lock while holding one.
@@ -1729,9 +1762,10 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
 
     while (req_buf.items.len < max_req_bytes) {
         const left = deadline - nowMs();
-        var pfd = [_]std.c.pollfd{.{ .fd = cfd, .events = std.c.POLL.IN, .revents = 0 }};
-        const ready = if (left > 0) std.c.poll(&pfd, 1, @intCast(@min(left, 30_000))) else 0;
+        var pfd = [_]std.c.pollfd{ .{ .fd = cfd, .events = std.c.POLL.IN, .revents = 0 }, .{ .fd = shutdown.fd(), .events = std.c.POLL.IN, .revents = 0 } };
+        const ready = if (left > 0) std.c.poll(&pfd, pfd.len, @intCast(@min(left, 30_000))) else 0;
         if (ready < 0 and std.c.errno(ready) == .INTR) continue;
+        if (shutdown.requested()) return sendShuttingDown(cfd, chatApi(req_buf.items) orelse .openai);
         if (ready == 0) {
             sendHttp(cfd, "408 Request Timeout", "application/json", "{\"error\":{\"message\":\"request not received in time\"}}");
             return;
@@ -1779,6 +1813,7 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
     if (locked) switch (waitForModel(cfg, cfd)) {
         .locked => {},
         .gone => return,
+        .shutdown => return sendShuttingDown(cfd, api.?),
         .timeout => {
             const f = if (api.? == .anthropic)
                 ChatFailure.init(.anthropic, "529 Overloaded", "", "overloaded_error", "the model is busy; retry later")
@@ -1791,15 +1826,22 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
     defer if (locked) {
         if (cfg.scheduler) |s| s.unseat() else model_lock.unlock(cfg.io.?);
     };
+    if (api != null and shutdown.requested()) return sendShuttingDown(cfd, api.?);
     serveRequest(alloc, cfg, req_buf.items, cfd);
 }
 
+fn sendShuttingDown(fd: std.c.fd_t, api: chat.Api) void {
+    const f = ChatFailure.shuttingDown(api);
+    sendHttp(fd, f.status, "application/json", f.body);
+}
+
 /// Take model_lock (with a scheduler: a seat, one per slot) within the queue timeout; a
-/// client that leaves while queued gives up its turn.
-fn waitForModel(cfg: ServerConfig, fd: std.c.fd_t) enum { locked, timeout, gone } {
+/// client that leaves while queued gives up its turn, a stop 503s it.
+fn waitForModel(cfg: ServerConfig, fd: std.c.fd_t) enum { locked, timeout, gone, shutdown } {
     const io = cfg.io.?;
     const deadline = nowMs() + cfg.queue_timeout_ms;
     while (!(if (cfg.scheduler) |s| s.seat() else model_lock.tryLock())) {
+        if (shutdown.requested()) return .shutdown;
         checkConnection(fd) catch return .gone;
         if (nowMs() >= deadline) return .timeout;
         std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
