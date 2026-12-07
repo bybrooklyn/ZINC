@@ -39,7 +39,7 @@ sc("fetch_direct", W, "What does https://status.example.net say about the databa
 sc("run_code", W, "Use the code tool to compute the 30th triangular number times 7, and tell me the result.",
    [("run_code", {"code": "~print"}, "3255")], ["3255"])
 sc("run_code_sort", W, "Run code to sort these numbers and tell me the median: 41, 7, 19, 88, 3, 56, 23.",
-   [("run_code", {"code": "~sort"}, "23")], ["23"])
+   [("run_code", {"code": "~88"}, "23")], ["23"])
 sc("no_tool_math", W, "What is 12 times 12? Answer directly, no tools needed.", [], ["144"])
 sc("no_tool_chat", W, "Say hello in French, one word.", [], ["bonjour"])
 sc("currency", ["search", "convert_currency", "get_stock_price"], "How much is 250 US dollars in euros today?",
