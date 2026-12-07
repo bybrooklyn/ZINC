@@ -192,6 +192,9 @@ pub fn validate(gpa: std.mem.Allocator, m: *const Manifest) Error!void {
         } else return fail(Error.BadComponent, "unknown component '{s}'", .{c.name});
         if (c.optional != known[1]) return fail(Error.BadComponent, "component '{s}': wrong optional flag", .{c.name});
         for (m.components[0..ci]) |o| if (std.mem.eql(u8, o.name, c.name)) return fail(Error.BadComponent, "component '{s}' twice", .{c.name});
+        const want: Kind = if (std.mem.eql(u8, c.name, "config") or std.mem.eql(u8, c.name, "tokenizer")) .file else if (std.mem.eql(u8, c.name, "experts")) .q4zb else .tensor;
+        if (c.entries.len == 0 or (want == .q4zb and c.entries.len != 1)) return fail(Error.BadComponent, "component '{s}': {d} entries", .{ c.name, c.entries.len });
+        for (c.entries) |e| if (e.kind != want) return fail(Error.BadComponent, "component '{s}' holds a {s}", .{ c.name, @tagName(e.kind) });
         n_entries += c.entries.len;
         if (n_entries > max_entries) return fail(Error.BadEntry, "more than {d} entries", .{max_entries});
         for (c.entries) |*e| {
