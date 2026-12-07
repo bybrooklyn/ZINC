@@ -156,3 +156,36 @@ test "Ctrl+C during a speculative reply ends it normally" {
     }
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "error") == null);
 }
+
+test "Ctrl+C in a long prefill stops the turn; the next one goes on from the chunks read" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.st.prefill_chunk = 4;
+    var tok = try tinyTokenizer(arena_state.allocator());
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 8 };
+    defer eng.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var c = Chat.init(gpa, std.testing.io, .{ .local = &eng }, &out.writer, false);
+    defer c.deinit();
+    try std.testing.expect(try c.line("/think off"));
+    var stop: Stopper = .{ .at = 1 };
+    c.disp.poll = .{ .ctx = &stop, .f = Stopper.f };
+    try std.testing.expect(try c.line("a prompt that takes several chunks"));
+    c.disp.poll = null;
+    try std.testing.expect(eng.last.interrupted);
+    try std.testing.expectEqual(@as(usize, 0), eng.last.tokens);
+    try std.testing.expect(session.history.items.len >= 4);
+    try std.testing.expect(try c.line("go on"));
+    try std.testing.expect(!eng.last.interrupted);
+    try std.testing.expect(eng.last.reused >= 4);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "error") == null);
+}
