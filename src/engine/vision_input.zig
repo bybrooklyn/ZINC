@@ -30,6 +30,7 @@ pub const Opts = struct {
     /// Null: the model's limit when the GPU tower can take it, else image.cpu_max_pixels,
     /// shrunk so the images fit in `room` tokens.
     max_pixels: ?usize = null,
+    resident: ?*const @import("vision_gpu.zig").Resident = null,
     room: ?usize = null,
     cache: ?*Cache = null,
     log: bool = false, // a line per encode: path, size, time
@@ -156,6 +157,29 @@ pub fn run(a: std.mem.Allocator, v: *const vision.Vision, p: *Plan, ids: []const
         for (store[0..stored]) |s| a.free(s);
         a.free(store);
     }
+    // the images not cached, encoded as one batch
+    const m = v.c.merge;
+    const todo = try a.alloc(vision.Img, p.ones.len);
+    defer a.free(todo);
+    var nt: usize = 0;
+    for (p.ones, store) |*one, *s| {
+        if (one.patches.len == 0) {
+            s.* = one.emb;
+            one.emb = &.{};
+        } else {
+            s.* = try a.alloc(f32, one.gh / m * (one.gw / m) * v.c.out);
+            todo[nt] = .{ .patches = one.patches, .gh = one.gh, .gw = one.gw, .out = s.* };
+            nt += 1;
+        }
+        stored += 1;
+    }
+    if (nt > 0) {
+        const t0 = Gpu.now();
+        const path = try v.encodeMany(a, .{ .pool = o.pool, .gpu = o.gpu, .hook = o.hook, .resident = o.resident }, todo[0..nt]);
+        const ms = (Gpu.now() - t0) / 1_000_000;
+        if (o.log) for (todo[0..nt]) |im| std.debug.print("zn: image {d}x{d} patches ({d} tokens) encoded on the {s} in {d} ms{s}\n", .{ im.gh, im.gw, im.gh * im.gw / (m * m), @tagName(path), ms, if (nt > 1) " (one batch)" else "" });
+        for (p.ones, store) |one, s| if (one.patches.len > 0) if (o.cache) |c| c.put(one.key, one.gh / m, one.gw / m, s);
+    }
     var k: usize = 0;
     for (ids) |t| {
         if (t != pad) {
@@ -163,21 +187,8 @@ pub fn run(a: std.mem.Allocator, v: *const vision.Vision, p: *Plan, ids: []const
             continue;
         }
         const one = &p.ones[k];
-        const m = v.c.merge;
         const h = one.gh / m;
         const w = one.gw / m;
-        if (one.patches.len == 0) {
-            store[k] = one.emb;
-            one.emb = &.{};
-            stored += 1;
-        } else {
-            store[k] = try a.alloc(f32, h * w * v.c.out);
-            stored += 1;
-            const t0 = Gpu.now();
-            const path = try v.encodeWith(a, .{ .pool = o.pool, .gpu = o.gpu, .hook = o.hook }, one.patches, one.gh, one.gw, store[k]);
-            if (o.log) std.debug.print("zn: image {d}x{d} patches ({d} tokens) encoded on the {s} in {d} ms\n", .{ one.gh, one.gw, h * w, @tagName(path), (Gpu.now() - t0) / 1_000_000 });
-            if (o.cache) |c| c.put(one.key, h, w, store[k]);
-        }
         imgs[k] = .{ .start = out_ids.items.len, .h = h, .w = w, .emb = store[k], .hash = one.hash };
         try out_ids.appendNTimes(a, pad, h * w);
         k += 1;

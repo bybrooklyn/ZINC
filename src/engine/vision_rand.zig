@@ -22,6 +22,11 @@ pub fn make(a: std.mem.Allocator, seed: u64, c: vision.VConfig, enc: Mat.Enc, sh
                 for (d) |*e| e.* = @truncate(@as(u32, @bitCast(s.r.floatNorm(f32) * scale)) >> 16);
                 return .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(d) };
             }
+            if (s.enc == .f16) {
+                const d = try s.a.alloc(f16, rows * cols);
+                for (d) |*e| e.* = @floatCast(s.r.floatNorm(f32) * scale);
+                return .{ .enc = .f16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(d) };
+            }
             const d = try s.v(rows * cols);
             for (d) |*e| e.* *= scale / 0.3;
             return .{ .enc = .f32, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(d) };

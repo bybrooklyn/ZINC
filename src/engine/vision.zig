@@ -9,6 +9,7 @@ const Pool = @import("pool.zig").Pool;
 const Gpu = @import("gpu.zig").Gpu;
 const Hook = @import("state.zig").Hook;
 const vattn = @import("vision_attn.zig");
+const vision_gpu = @import("vision_gpu.zig");
 
 pub const VConfig = struct {
     depth: usize = 27,
@@ -51,6 +52,9 @@ pub const VConfig = struct {
 
 /// Most patches one image may have: 2048 x 2048 pixels at 16 px.
 pub const max_patches = 16384;
+
+/// An image for encodeMany: patches as encodeWith takes them, and its output.
+pub const Img = struct { patches: []const f32, gh: usize, gw: usize, out: []f32 };
 
 pub const Block = struct {
     n1w: []f32,
@@ -145,8 +149,10 @@ pub const Vision = struct {
         pool: ?*Pool = null,
         /// Run on this GPU when the activations fit in its free VRAM (else the CPU).
         gpu: ?*Gpu = null,
-        /// Called after each layer (keep-alives; an error stops the encode).
+        /// Called after each layer of each image (keep-alives; an error stops the encode).
         hook: ?Hook = null,
+        /// The GPU tower's weights already in VRAM.
+        resident: ?*const vision_gpu.Resident = null,
     };
 
     pub const Path = enum { cpu, gpu };
@@ -158,15 +164,42 @@ pub const Vision = struct {
     /// One image: `patches` [gh * gw][3 * P * P] in 2x2-merge-block order (as the preprocessor
     /// lays them out), gh and gw in patches (even). `out` gets [gh * gw / 4][c.out].
     pub fn encodeWith(v: *const Vision, a: std.mem.Allocator, o: Opts, patches: []const f32, gh: usize, gw: usize, out: []f32) !Path {
+        return v.encodeMany(a, o, &.{.{ .patches = patches, .gh = gh, .gw = gw, .out = out }});
+    }
+
+    /// Several images: one batch on the GPU when it fits, else each on the GPU or the CPU.
+    pub fn encodeMany(v: *const Vision, a: std.mem.Allocator, o: Opts, imgs: []const Img) !Path {
         const c = v.c;
-        const H = c.hidden;
-        const N = gh * gw;
-        if (N > max_patches or gh % c.merge != 0 or gw % c.merge != 0) return error.ImageTooLarge;
+        for (imgs) |im| if (im.gh * im.gw > max_patches or im.gh % c.merge != 0 or im.gw % c.merge != 0) return error.ImageTooLarge;
         // the mapped weights in now, in large reads (a cold first image faults them in slowly)
         for (v.blocks) |b| for ([_]Mat{ b.qkv, b.proj, b.fc1, b.fc2 }) |m| m.willNeed();
         v.mfc1.willNeed();
         v.mfc2.willNeed();
-        if (o.gpu) |g| if (try @import("vision_gpu.zig").encode(v, a, g, o, patches, gh, gw, out)) return .gpu;
+        const g = o.gpu orelse {
+            for (imgs) |im| try v.encodeCpu(a, o, im);
+            return .cpu;
+        };
+        if (try vision_gpu.encode(v, a, g, o, imgs)) return .gpu;
+        if (imgs.len == 1) {
+            try v.encodeCpu(a, o, imgs[0]);
+            return .cpu;
+        }
+        var path: Path = .gpu;
+        for (imgs) |im| if (!try vision_gpu.encode(v, a, g, o, &.{im})) {
+            try v.encodeCpu(a, o, im);
+            path = .cpu;
+        };
+        return path;
+    }
+
+    fn encodeCpu(v: *const Vision, a: std.mem.Allocator, o: Opts, im: Img) !void {
+        const c = v.c;
+        const H = c.hidden;
+        const gh = im.gh;
+        const gw = im.gw;
+        const patches = im.patches;
+        const out = im.out;
+        const N = gh * gw;
         const pool = o.pool;
         const x = try a.alloc(f32, N * H);
         defer a.free(x);
@@ -214,7 +247,6 @@ pub const Vision = struct {
         for (big[0 .. nm * M]) |*e| e.* = geluErf(e.*);
         mmChunked(pool, v.mfc2, nm, big[0 .. nm * M], out[0 .. nm * c.out]);
         addBias(out[0 .. nm * c.out], v.mfc2_b);
-        return .cpu;
     }
 
     /// Patch embedding plus the learned position grid resampled to this image (bilinear,
@@ -239,7 +271,7 @@ pub fn ropeTables(c: VConfig, gw: usize, N: usize, cos: []f32, sin: []f32) void 
     for (0..N) |i| {
         const rc = rowCol(i, gw, c.merge);
         for (0..nf) |f| {
-            const inv = 1.0 / std.math.pow(f32, c.theta, @as(f32, @floatFromInt(2 * f)) / @as(f32, @floatFromInt(hd / 2)));
+            const inv = ropeInv(c, f);
             const ah = @as(f32, @floatFromInt(rc[0])) * inv;
             const aw = @as(f32, @floatFromInt(rc[1])) * inv;
             for ([_]usize{ f, nf + f, 2 * nf + f, 3 * nf + f }, [_]f32{ ah, aw, ah, aw }) |k, ang| {
@@ -248,6 +280,12 @@ pub fn ropeTables(c: VConfig, gw: usize, N: usize, cos: []f32, sin: []f32) void 
             }
         }
     }
+}
+
+/// Rope frequency f of an axis.
+pub fn ropeInv(c: VConfig, f: usize) f32 {
+    const hd = c.hidden / c.heads;
+    return 1.0 / std.math.pow(f32, c.theta, @as(f32, @floatFromInt(2 * f)) / @as(f32, @floatFromInt(hd / 2)));
 }
 
 /// matmat over token chunks: each chunk's activations stay in cache while every row reads them.

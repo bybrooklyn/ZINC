@@ -52,7 +52,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer if (gpu) |g| g.deinit();
     const t0 = engine.Gpu.now();
     if (gpu) |g| {
-        if (!try engine.vision_gpu.encode(&v, arena, g, .{ .pool = pool }, frame, gh, gw, got)) {
+        if (!try engine.vision_gpu.encode(&v, arena, g, .{ .pool = pool }, &.{.{ .patches = frame, .gh = gh, .gw = gw, .out = got }})) {
             try out.writeAll("zn vision-check: the GPU tower did not run (see above)\n");
             return 1;
         }

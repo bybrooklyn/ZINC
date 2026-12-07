@@ -527,6 +527,7 @@ test {
     _ = vision_rand;
     _ = @import("vision_attn.zig");
     _ = @import("vision_gpu.zig");
+    _ = @import("vision_gpu_test.zig");
     _ = @import("state.zig");
     _ = placement;
     _ = kv_room;
