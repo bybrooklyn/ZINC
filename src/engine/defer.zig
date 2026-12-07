@@ -3,7 +3,9 @@
 //! of their own (defer_run.zig) while the GPU runs the next layer. Their weighted sum
 //! lands at the end of that layer's MoE block, with its own layer's inject weights: it reaches
 //! the input of layer L+2, as the paper's "k+2", so the CPU never holds up the next trunk.
-//! Lossy, deterministic. Not in the last layer, resident layers, verify rounds or prefill.
+//! Lossy, deterministic. Not in the last layer, resident layers or prefill. Dev.step only: with
+//! it on, batched and verify rounds refuse and every stream steps alone with no drafts, so a
+//! stream's tokens are the same whether it ran alone or among others.
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const devstep = @import("devstep.zig");

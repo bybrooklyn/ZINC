@@ -39,7 +39,7 @@ const Rig = struct {
     }
 };
 
-const Client = struct {
+pub const Client = struct {
     prompt: []const u32,
     max: usize = 12,
     params: sampler.SampleParams = .{},
@@ -76,11 +76,15 @@ const Client = struct {
 
 /// Each client's reply from a fresh session of its own.
 fn alone(gpa: std.mem.Allocator, rig: *Rig, c: *const Client) ![]u32 {
-    var s = try Session.init(gpa, &rig.model, null);
+    return aloneOn(gpa, &rig.model, rig.gpu, rig.dev, c);
+}
+
+pub fn aloneOn(gpa: std.mem.Allocator, m: *const engine.Model, gpu: ?*Gpu, dev: ?*devstep.Dev, c: *const Client) ![]u32 {
+    var s = try Session.init(gpa, m, null);
     defer s.deinit();
-    s.st.gpu = rig.gpu;
-    s.st.dev = rig.dev;
-    s.st.trunk = rig.dev;
+    s.st.gpu = gpu;
+    s.st.dev = dev;
+    s.st.trunk = dev;
     s.st.prefill_chunk = 4;
     s.prng = .init(c.seed);
     s.images = c.images;
@@ -88,7 +92,7 @@ fn alone(gpa: std.mem.Allocator, rig: *Rig, c: *const Client) ![]u32 {
 }
 
 /// The clients at once: none starts before all are queued.
-fn runAll(s: *Scheduler, m: *const engine.Model, cs: []Client) !void {
+pub fn runAll(s: *Scheduler, m: *const engine.Model, cs: []Client) !void {
     var ts: [8]std.Thread = undefined;
     s.hold.store(true, .release);
     for (cs, 0..) |*c, i| ts[i] = try std.Thread.spawn(.{}, Client.run, .{ c, s, m });
@@ -97,7 +101,7 @@ fn runAll(s: *Scheduler, m: *const engine.Model, cs: []Client) !void {
     for (ts[0..cs.len]) |t| t.join();
 }
 
-const long = blk: {
+pub const long = blk: {
     var p: [40]u32 = undefined;
     for (&p, 0..) |*t, i| t.* = @intCast((i * 37 + 5) % 250);
     break :blk p;

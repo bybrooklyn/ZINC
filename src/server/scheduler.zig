@@ -428,4 +428,5 @@ fn now(io: std.Io) u64 {
 
 test {
     _ = @import("scheduler_test.zig");
+    _ = @import("defer_sched_test.zig");
 }

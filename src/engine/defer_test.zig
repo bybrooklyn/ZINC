@@ -101,3 +101,40 @@ test "ZINC_DEFER_MINW and the expert cache: deferral stays deterministic" {
         try testing.expect(same(a, b) and !same(off, a));
     }
 }
+
+test "with deferral on, batched and verify rounds refuse; a stream steps alone, deferring" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: dt.Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const m = &w.model;
+    _ = try offload.upload(gpu, m, .{ .reserve = 0 });
+    const model = @import("model.zig");
+    const dev = try model.devstep.Dev.init(gpa, gpu, m);
+    defer dev.deinit();
+    dev.dfr = try @import("defer.zig").Defer.create(gpa, 1, 0, 0);
+    var bd = @import("batch_dev.zig").BatchDev.init(gpa, dev, m);
+    bd.margin = 0;
+    defer bd.deinit();
+    var sts: [2]model.State = undefined;
+    for (&sts, 0..) |*st, i| {
+        st.* = try model.State.init(gpa, m);
+        st.gpu = gpu;
+        _ = try m.prefill(st, &.{ 5, @intCast(7 + i), 9 }, true, null);
+        try bd.attach(st);
+    }
+    defer for (&sts) |*st| st.deinit();
+    const V = m.cfg.vocab_size;
+    const logits = try gpa.alloc(f32, 2 * V);
+    defer gpa.free(logits);
+    const verify_dev = @import("verify_dev.zig");
+    try testing.expect(bd.defers() and !bd.canDraft(m, &sts[0], 2) and !verify_dev.ready(m, &sts[0], dev, 2));
+    try testing.expectError(error.ExpertDeferral, bd.step(m, &.{ &sts[0], &sts[1] }, &.{ 1, 2 }, logits));
+    try testing.expectError(error.ExpertDeferral, bd.soloRound(m, &sts[0], &.{ 1, 2 }, &.{2}, logits, null));
+    for (&sts) |*st| _ = try bd.single(m, st, 3, false);
+    try testing.expect(dev.dfr.?.deferred > 0);
+    for (&sts) |*st| try bd.detach(st);
+    try testing.expect(!gpu.failed);
+}

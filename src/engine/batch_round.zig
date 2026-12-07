@@ -35,6 +35,7 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
     const c = &m.cfg;
     const d = b.d;
     const gpu = d.gpu;
+    if (d.dfr != null) return error.ExpertDeferral; // streams step alone (BatchDev.defers)
     try b.quiesce();
     var n: usize = 0;
     var slots: [64]*Slot = undefined;
