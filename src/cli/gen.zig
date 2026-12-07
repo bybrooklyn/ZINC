@@ -173,6 +173,22 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (ss.device_verify_ns > 0) try out.print("  device drafts: save + verify (combined) {d} ns ({d} snapshot bytes saved), cutback (host elapsed) {d} ns ({d} snapshot bytes restored)\n", .{
             ss.device_verify_ns, decode.device_save_bytes, ss.device_cutback_ns, decode.device_restore_bytes,
         });
+        if (st.dev) |d| if (d.vf) |v| {
+            const p = v.prof;
+            const r: f64 = @floatFromInt(@max(p.rounds, 1));
+            try out.print("  rounds (ms a round, {d} rounds, {d:.2} tokens each): wall {d:.2}, routed experts {d:.2}, in GPU calls {d:.2}, rest {d:.2}; {d:.1} trips; experts read {d:.0} of {d:.0} slots a round\n", .{
+                p.rounds,                                     @as(f64, @floatFromInt(p.tokens)) / r, ms(p.wall_ns) / r,                       ms(p.expert_ns) / r,                  ms(p.gpu_ns) / r,
+                ms(p.wall_ns -| p.expert_ns -| p.gpu_ns) / r, @as(f64, @floatFromInt(p.trips)) / r,  @as(f64, @floatFromInt(p.distinct)) / r, @as(f64, @floatFromInt(p.slots)) / r,
+            });
+        };
+        if (mtp.head) |*h| if (h.dev != null) {
+            const p = h.prof;
+            const e: f64 = @floatFromInt(@max(p.entries, 1));
+            try out.print("  MTP head (ms an entry, {d} entries, {d} drafts): wall {d:.2}, host norms {d:.2}, routed experts {d:.2}, in GPU calls {d:.2}, rest {d:.2}; {d:.1} trips\n", .{
+                p.entries,        p.drafts,                                                  ms(p.wall_ns) / e,                    ms(p.host_ns) / e, ms(p.expert_ns) / e,
+                ms(p.gpu_ns) / e, ms(p.wall_ns -| p.host_ns -| p.expert_ns -| p.gpu_ns) / e, @as(f64, @floatFromInt(p.trips)) / e,
+            });
+        };
     }
     try out.print("\n\nprefill {d} tok in {d:.1}s ({d:.2} tok/s), generated {d} tok in {d:.1}s ({d:.2} tok/s)\n", .{
         ids.len,  prefill_s, @as(f64, @floatFromInt(ids.len)) / prefill_s,
@@ -208,18 +224,25 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     return 0;
 }
 
+fn ms(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1e6;
+}
+
 /// `--mtp FILE`: the MTP head drafts `--spec N` tokens a round (default 2), greedily.
 pub const Mtp = struct {
     ckpt: ?engine.Checkpoint = null,
     head: ?engine.Mtp = null,
     drafter: ?engine.spec.MtpDrafter = null,
 
-    /// With a GPU the head's dense matrices and the shared lm_head run there.
+    /// With a GPU the head's dense matrices and the shared lm_head run there; its routed
+    /// experts go to 4 bits (drafts only: output is still verified).
     pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, gpu: ?*engine.Gpu, path: []const u8, depth: usize) !engine.spec.Options {
         self.ckpt = engine.Checkpoint.init(gpa);
         try self.ckpt.?.addFile(io, path);
         self.head = try engine.Mtp.init(gpa, model, &self.ckpt.?);
         self.head.?.setPool(pool);
+        // 4-bit routed experts in RAM (ZINC_MTP_BF16=1: the mapped BF16 ones)
+        if (std.c.getenv("ZINC_MTP_BF16") == null) try self.head.?.quantizeExperts();
         if (gpu) |g| self.head.?.useGpu(g);
         self.drafter = try engine.spec.MtpDrafter.init(gpa, &self.head.?);
         // ZINC_SPEC_MIN_ACCEPT=0.5: plain steps while fewer drafts are accepted (default off)
