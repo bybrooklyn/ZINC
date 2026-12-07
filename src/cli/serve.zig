@@ -46,6 +46,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     const saved = wizard.loadDeviceConfig(io, home);
     var ascii_only = saved.ascii_only;
+    if (saved.ctx > 0) ctx = saved.ctx; // chosen in the wizard; --ctx overrides
     var experts: ?[]const u8 = null;
     var spec_n: usize = 0;
     var gpu_spec: gpu_opt.Spec = if (saved.cpu_only) .{ .mode = .off } else .{ .ordinal = saved.gpu_ordinal };
@@ -70,11 +71,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         const v = args[i];
         if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else return usage;
     }
-    const model_dir = dir orelse {
-        try err.print("usage: q4z serve --model <dir with config.json, *.safetensors, tokenizer.json> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--gpu auto|off|N] [--experts FILE|none] [--spec N]\n", .{});
-        try err.flush();
-        return usage;
-    };
+    // default: where `q4z pull` puts the checkpoint
+    const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/.q4z/models/raw", .{std.mem.span(std.c.getenv("HOME") orelse "/tmp")});
 
     var ckpt = qwen4.Checkpoint.openDir(io, gpa, model_dir) catch |e| {
         try err.print("q4z serve: cannot open checkpoint in '{s}' ({s})\n", .{ model_dir, @errorName(e) });

@@ -57,6 +57,7 @@ fn curl(a: std.mem.Allocator, file: []const u8, range: ?[2]u64, dest: []const u8
 
 pub fn pull(io: std.Io, a: std.mem.Allocator, dest: []const u8, out: *std.Io.Writer) !void {
     const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(dest)) |d| try cwd.createDirPath(io, d);
     const tmp = try std.fmt.allocPrint(a, "{s}.part", .{dest});
     try curl(a, "model.safetensors.index.json", null, tmp);
     const index = try cwd.readFileAlloc(io, tmp, a, .limited(64 << 20));

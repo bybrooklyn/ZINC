@@ -62,11 +62,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else return 1;
         i += 2;
     }
-    const model_dir = dir orelse {
-        try out.print("usage: q4z gen --model <dir with config.json + *.safetensors> (--prompt RAW | --user MESSAGE) [--max-tokens N] [--ascii-only | --no-ascii-only] [--threads N] [--ascii-output] [--gpu auto|off|N] [--experts FILE|none] [--spec N]\n", .{});
-        try out.flush();
-        return 1;
-    };
+    // default: where `q4z pull` puts the checkpoint
+    const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/.q4z/models/raw", .{std.mem.span(std.c.getenv("HOME") orelse "/tmp")});
 
     var ckpt = try qwen4.Checkpoint.openDir(io, gpa, model_dir);
     defer ckpt.deinit();

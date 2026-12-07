@@ -1,0 +1,198 @@
+//! The guided part of `q4z wizard` (install.sh runs it): what is set up, what is missing, and
+//! the command for each missing piece, run on request. Answers come from /dev/tty, so it
+//! works under `curl ... | bash` too.
+const std = @import("std");
+const pull = @import("pull.zig");
+
+extern "c" fn system(cmd: [*:0]const u8) c_int;
+
+const bold = "\x1b[1m";
+const dim = "\x1b[2m";
+const green = "\x1b[32m";
+const yellow = "\x1b[33m";
+const cyan = "\x1b[1;36m";
+const reset = "\x1b[0m";
+
+/// Prompt answers: the terminal even when stdin is a pipe.
+pub const Ask = struct {
+    fd: c_int,
+
+    pub fn open() Ask {
+        const fd = std.c.open("/dev/tty", .{ .ACCMODE = .RDONLY });
+        return .{ .fd = if (fd >= 0) fd else 0 };
+    }
+
+    /// One line (pasted or piped answers arrive together: read up to the newline only).
+    pub fn line(self: Ask, buf: []u8) []const u8 {
+        var n: usize = 0;
+        while (n < buf.len) {
+            var ch: u8 = 0;
+            if (std.c.read(self.fd, @ptrCast(&ch), 1) != 1 or ch == '\n') break;
+            buf[n] = ch;
+            n += 1;
+        }
+        return std.mem.trim(u8, buf[0..n], " \t\r");
+    }
+
+    /// y/n with a default for Enter.
+    pub fn yes(self: Ask, out: *std.Io.Writer, q: []const u8, default: bool) !bool {
+        try out.print("{s} [{s}]: ", .{ q, if (default) "Y/n" else "y/N" });
+        try out.flush();
+        var buf: [16]u8 = undefined;
+        const a = self.line(&buf);
+        if (a.len == 0) return default;
+        return a[0] == 'y' or a[0] == 'Y';
+    }
+};
+
+pub const Paths = struct {
+    home: []const u8,
+    model: []const u8,
+    experts: []const u8,
+    imatrix: []const u8,
+    mtp: []const u8,
+
+    pub fn init(a: std.mem.Allocator, home: []const u8) !Paths {
+        return .{
+            .home = home,
+            .model = try std.fmt.allocPrint(a, "{s}/.q4z/models/raw", .{home}),
+            .experts = try std.fmt.allocPrint(a, "{s}/.q4z/models/experts.q4x", .{home}),
+            .imatrix = try std.fmt.allocPrint(a, "{s}/.q4z/imatrix.cal", .{home}),
+            .mtp = try std.fmt.allocPrint(a, "{s}/.q4z/models/mtp.safetensors", .{home}),
+        };
+    }
+};
+
+fn exists(io: std.Io, path: []const u8) bool {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return true;
+}
+
+/// Shards listed in the checkpoint's index that are not on disk (null: no index at all).
+fn missingShards(io: std.Io, a: std.mem.Allocator, dir: []const u8) ?usize {
+    const idx_path = std.fmt.allocPrint(a, "{s}/model.safetensors.index.json", .{dir}) catch return null;
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, idx_path, a, .limited(64 << 20)) catch return null;
+    const shards = pull.parseShardIndex(a, raw) catch return null;
+    var missing: usize = 0;
+    for (shards) |s| {
+        const p = std.fmt.allocPrint(a, "{s}/{s}", .{ dir, s }) catch return null;
+        if (!exists(io, p)) missing += 1;
+    }
+    return missing;
+}
+
+fn freeDiskGib(path: []const u8) f64 {
+    var buf: [512]u8 = undefined;
+    if (path.len >= buf.len) return 0;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const z: [*:0]const u8 = buf[0..path.len :0];
+    // struct statfs on 64-bit Linux: f_bsize is word 1, f_bavail word 4
+    var st: [16]u64 = @splat(0);
+    if (std.os.linux.errno(std.os.linux.syscall2(.statfs, @intFromPtr(z), @intFromPtr(&st))) != .SUCCESS) return 0;
+    return @as(f64, @floatFromInt(st[4])) * @as(f64, @floatFromInt(st[1])) / (1 << 30);
+}
+
+fn onPath(a: std.mem.Allocator, name: []const u8) bool {
+    const path = std.mem.span(std.c.getenv("PATH") orelse return false);
+    var it = std.mem.tokenizeScalar(u8, path, ':');
+    while (it.next()) |d| {
+        const p = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ d, name }, 0) catch return false;
+        if (std.c.access(p, std.c.X_OK) == 0) return true;
+    }
+    return false;
+}
+
+fn memlockBytes() u64 {
+    var r: std.c.rlimit = undefined;
+    if (std.c.getrlimit(.MEMLOCK, &r) != 0) return 0;
+    return r.cur;
+}
+
+/// Run this q4z binary with `args` (a shell-safe string we built); true on success.
+fn runSelf(a: std.mem.Allocator, args: []const u8) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.c.readlink("/proc/self/exe", &buf, buf.len);
+    const exe = if (n > 0) buf[0..@intCast(n)] else "q4z";
+    const cmd = std.fmt.allocPrintSentinel(a, "'{s}' {s}", .{ exe, args }, 0) catch return false;
+    return system(cmd.ptr) == 0;
+}
+
+fn mark(ok: bool) []const u8 {
+    return if (ok) green ++ "ok " ++ reset else yellow ++ "-- " ++ reset;
+}
+
+/// KV cache RAM a token: 10 attention layers x K and V x 2 KV heads x 256 dims x 2 bytes (BF16).
+/// The 30 GDN layers keep a fixed-size state instead, whatever the context.
+const kv_bytes_per_token = 10 * 2 * 2 * 256 * 2;
+
+/// Walk the setup; returns the chosen context length.
+pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, ram_gib: f64, out: *std.Io.Writer) !usize {
+    const p = try Paths.init(a, home);
+    const free = freeDiskGib(home);
+
+    try out.print("\n{s}Model files{s} {s}(in ~/.q4z, {d:.0} GiB free on disk){s}\n", .{ cyan, reset, dim, free, reset });
+    const missing = missingShards(io, a, p.model);
+    const have_model = missing != null and missing.? == 0 and exists(io, try std.fmt.allocPrint(a, "{s}/config.json", .{p.model}));
+    try out.print("  {s}checkpoint      {s}\n", .{ mark(have_model), if (have_model) "downloaded" else if (missing) |m| try std.fmt.allocPrint(a, "{d} shards missing", .{m}) else "not downloaded (~105 GB, BF16)" });
+    try out.print("  {s}calibration     {s}\n", .{ mark(exists(io, p.imatrix)), if (exists(io, p.imatrix)) "imatrix.cal" else "none (better experts with it)" });
+    try out.print("  {s}experts file    {s}\n", .{ mark(exists(io, p.experts)), if (exists(io, p.experts)) "experts.q4x (3/4-bit bitplane)" else "not built (13 GB; needed for speed)" });
+    try out.print("  {s}MTP head        {s}\n", .{ mark(exists(io, p.mtp)), if (exists(io, p.mtp)) "mtp.safetensors" else "not downloaded (1.7 GB, for speculative decoding)" });
+    try out.flush();
+
+    if (!have_model and try ask.yes(out, "Download the checkpoint now (resumable; ~105 GB)?", false)) {
+        if (!runSelf(a, "pull")) try out.writeAll("q4z: the download stopped; run `q4z pull` to resume\n");
+    }
+    const model_ok = missingShards(io, a, p.model) orelse 1 == 0;
+    if (model_ok and !exists(io, p.imatrix) and !exists(io, p.experts) and
+        try ask.yes(out, "Calibrate first (reads the model once; makes the experts file more accurate)?", true))
+    {
+        const cmd = try std.fmt.allocPrint(a, "calib --model '{s}' --out '{s}'", .{ p.model, p.imatrix });
+        if (!runSelf(a, cmd)) try out.writeAll("q4z: calibration failed; the experts can be built without it\n");
+    }
+    if (model_ok and !exists(io, p.experts) and try ask.yes(out, "Build the experts file (reads ~60 GB, writes 13 GB)?", true)) {
+        const im = if (exists(io, p.imatrix)) try std.fmt.allocPrint(a, " --imatrix '{s}'", .{p.imatrix}) else "";
+        const cmd = try std.fmt.allocPrint(a, "quant --bitplane --model '{s}' --out '{s}'{s}", .{ p.model, p.experts, im });
+        if (!runSelf(a, cmd)) try out.writeAll("q4z: building the experts file failed\n");
+    }
+    if (!exists(io, p.mtp) and try ask.yes(out, "Download the MTP head (1.7 GB, only its tensors)?", true)) {
+        if (!runSelf(a, "pull --mtp")) try out.writeAll("q4z: the MTP download failed; run `q4z pull --mtp` to retry\n");
+    }
+
+    // memory: the experts stay in RAM; locking them keeps a busy desktop from evicting them
+    try out.print("\n{s}Memory{s}\n", .{ cyan, reset });
+    const lock = memlockBytes();
+    const lock_ok = lock >= 14 << 30;
+    try out.print("  {s}memlock limit   {s}\n", .{ mark(lock_ok), if (lock_ok) "high enough to lock the experts" else "too low: experts are copied into RAM at start (6 s) instead of locked" });
+    if (!lock_ok) try out.print("  {s}raise it: add `{s} - memlock unlimited` to /etc/security/limits.conf, log in again{s}\n", .{ dim, std.mem.span(std.c.getenv("USER") orelse "you"), reset });
+
+    // context: the model handles 1M tokens natively; the KV cache costs RAM per token
+    try out.print("\n{s}Context length{s} {s}(native up to 1M tokens; the KV cache takes 20 KiB of RAM a token, on top of the model){s}\n", .{ cyan, reset, dim, reset });
+    const opts = [_]usize{ 32768, 131072, 262144, 1048576 };
+    const spare = @max(0, ram_gib - 13 - 6); // experts and the rest of the system
+    var best: usize = 0;
+    for (opts, 0..) |n, i| {
+        const gib = @as(f64, @floatFromInt(n * kv_bytes_per_token)) / (1 << 30);
+        if (gib <= spare / 2) best = i; // half of what is spare: a desktop needs room too
+        try out.print("    [{d}] {d:>7} tokens  {d:>5.1} GiB{s}\n", .{ i + 1, n, gib, if (gib > spare) "  (more than this machine can spare)" else "" });
+    }
+    try out.print("Choose [1-4] (Enter = {d}): ", .{best + 1});
+    try out.flush();
+    var cb: [8]u8 = undefined;
+    const c = ask.line(&cb);
+    const pick = if (c.len == 1 and c[0] >= '1' and c[0] <= '4') c[0] - '1' else best;
+
+    // coding agents
+    try out.print("\n{s}Coding agents{s} {s}(each runs against `q4z serve` on localhost:8080){s}\n", .{ cyan, reset, dim, reset });
+    for ([_][2][]const u8{ .{ "claude", "Claude Code" }, .{ "codex", "Codex" }, .{ "opencode", "opencode" }, .{ "pi", "pi" }, .{ "hermes", "hermes" } }) |ag| {
+        const found = onPath(a, ag[0]);
+        try out.print("  {s}{s: <12}{s}\n", .{ mark(found), ag[1], if (found) try std.fmt.allocPrint(a, "q4z {s}", .{ag[0]}) else "not installed" });
+    }
+    try out.flush();
+    return opts[pick];
+}
+
+pub fn nextSteps(out: *std.Io.Writer) !void {
+    try out.print("\n{s}Start{s}\n  q4z serve            {s}# the server (OpenAI, Anthropic and Responses APIs) on :8080{s}\n  q4z claude | codex | opencode | pi    {s}# a coding agent against it{s}\n  q4z gen --user \"hi\"  {s}# one reply in the terminal{s}\n", .{ bold, reset, dim, reset, dim, reset, dim, reset });
+    try out.flush();
+}

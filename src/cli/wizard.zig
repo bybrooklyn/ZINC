@@ -1,6 +1,7 @@
 const std = @import("std");
 const pool = @import("../gpu/pool.zig");
 const preflight = @import("../preflight.zig");
+const setup = @import("setup.zig");
 
 /// Probe common nvcc install locations (even when nvcc is not on $PATH).
 pub fn findNvcc(io: std.Io) ?[]const u8 {
@@ -20,6 +21,8 @@ pub const SavedConfig = struct {
     gpu_ordinal: c_int = 0,
     /// Filter prompt text before tokenizing (off by default).
     ascii_only: bool = false,
+    /// Context length chosen in the wizard (0: none saved).
+    ctx: usize = 0,
 };
 
 /// Read ~/.q4z/config.json if saved by `q4z wizard`.
@@ -29,6 +32,11 @@ pub fn loadDeviceConfig(io: std.Io, home: []const u8) SavedConfig {
     var buf: [1024]u8 = undefined;
     const raw = std.Io.Dir.cwd().readFile(io, path, &buf) catch return .{};
     var cfg: SavedConfig = .{ .ascii_only = std.mem.indexOf(u8, raw, "\"ascii_only\": true") != null };
+    if (std.mem.indexOf(u8, raw, "\"ctx\": ")) |p| {
+        var e = p + 7;
+        while (e < raw.len and std.ascii.isDigit(raw[e])) e += 1;
+        cfg.ctx = std.fmt.parseInt(usize, raw[p + 7 .. e], 10) catch 0;
+    }
     if (std.mem.indexOf(u8, raw, "\"cpu\"") != null) {
         cfg.cpu_only = true;
     } else if (std.mem.indexOf(u8, raw, "\"gpu_ordinals\"")) |p| {
@@ -43,7 +51,7 @@ pub fn loadDeviceConfig(io: std.Io, home: []const u8) SavedConfig {
     return cfg;
 }
 
-pub fn saveDeviceConfig(io: std.Io, home: []const u8, mode: []const u8, gpus_csv: []const u8, ascii_only: bool) !void {
+pub fn saveDeviceConfig(io: std.Io, home: []const u8, mode: []const u8, gpus_csv: []const u8, ascii_only: bool, ctx: usize) !void {
     var dir_buf: [512]u8 = undefined;
     const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/.q4z", .{home});
     try std.Io.Dir.cwd().createDirPath(io, dir_path);
@@ -54,15 +62,10 @@ pub fn saveDeviceConfig(io: std.Io, home: []const u8, mode: []const u8, gpus_csv
     var json_buf: [512]u8 = undefined;
     const content = try std.fmt.bufPrint(
         &json_buf,
-        "{{\n  \"device_mode\": \"{s}\",\n  \"gpu_ordinals\": \"{s}\",\n  \"ascii_only\": {}\n}}\n",
-        .{ mode, gpus_csv, ascii_only },
+        "{{\n  \"device_mode\": \"{s}\",\n  \"gpu_ordinals\": \"{s}\",\n  \"ascii_only\": {},\n  \"ctx\": {d}\n}}\n",
+        .{ mode, gpus_csv, ascii_only, ctx },
     );
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = content });
-}
-
-fn readAnswer(buf: []u8) []const u8 {
-    const n = std.c.read(0, buf.ptr, buf.len);
-    return if (n > 0) std.mem.trim(u8, buf[0..@intCast(n)], " \t\r\n") else "";
 }
 
 /// Interactive (or --list non-interactive) device wizard for choosing single GPU,
@@ -73,7 +76,7 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     const ram_gib = preflight.probeTotalRamGib(io);
     const nvcc = findNvcc(io);
 
-    try out.print("q4z hardware wizard\n", .{});
+    try out.print("\x1b[1;36mq4z setup\x1b[0m\n\x1b[1mHardware\x1b[0m\n", .{});
     try out.print("  RAM:  {d:.1} GiB\n", .{ram_gib});
     try out.print("  nvcc: {s}\n", .{nvcc orelse "not found (using built-in per-gen CUDA PTX via libcuda.so.1)"});
     try out.print("  GPUs: {d} detected\n", .{gpus.len});
@@ -110,26 +113,29 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, out: *st
     try out.print("\nChoose target [a / 0..{d} / c] (Enter = auto): ", .{if (gpus.len > 0) gpus.len - 1 else 0});
     try out.flush();
 
+    const ask = setup.Ask.open();
     var in_buf: [64]u8 = undefined;
-    const raw = readAnswer(&in_buf);
+    const raw = ask.line(&in_buf);
 
     try out.print("Filter prompt text to ASCII (replace accents and punctuation, drop other scripts)? [y/N]: ", .{});
     try out.flush();
     var yn_buf: [16]u8 = undefined;
-    const yn = readAnswer(&yn_buf);
+    const yn = ask.line(&yn_buf);
     const ascii_only = yn.len > 0 and (yn[0] == 'y' or yn[0] == 'Y');
 
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    // model files, memory, context and agents
+    const ctx = try setup.run(io, alloc, ask, home, ram_gib, out);
     if (std.mem.eql(u8, raw, "c")) {
-        try saveDeviceConfig(io, home, "cpu", "", ascii_only);
+        try saveDeviceConfig(io, home, "cpu", "", ascii_only, ctx);
         try out.print("q4z: saved CPU-only mode -> ~/.q4z/config.json\n", .{});
     } else if (raw.len == 0 or std.mem.eql(u8, raw, "a")) {
         const mode = if (gpus.len > 1) "multi_gpu" else if (gpus.len == 1) "single_gpu" else "cpu";
-        try saveDeviceConfig(io, home, mode, "all", ascii_only);
+        try saveDeviceConfig(io, home, mode, "all", ascii_only, ctx);
         try out.print("q4z: saved {s} (all GPUs) -> ~/.q4z/config.json\n", .{mode});
     } else {
-        try saveDeviceConfig(io, home, "single_gpu", raw, ascii_only);
+        try saveDeviceConfig(io, home, "single_gpu", raw, ascii_only, ctx);
         try out.print("q4z: saved single GPU [{s}] -> ~/.q4z/config.json\n", .{raw});
     }
-    try out.flush();
+    try setup.nextSteps(out);
 }

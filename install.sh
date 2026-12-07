@@ -66,26 +66,20 @@ echo "Installed: $Q4Z_BIN_DIR/q4z"
 step "3/4 Running hardware preflight"
 "$Q4Z_BIN_DIR/q4z" preflight --no-bench || true
 
-step "4/4 Model & Coding Agent Setup"
-cat <<EOF
+step "4/4 Setup: model, experts, MTP head, devices, context, coding agents"
+# the wizard reads answers from the terminal, so it works under `curl ... | bash` too
+if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+  "$Q4Z_BIN_DIR/q4z" wizard </dev/tty || true
+else
+  cat <<EOF
 
-Target model: $MODEL_REPO
-Models dir:   $Q4Z_HOME/models
-
-Next steps:
-  1) Pull & stream-pack $MODEL_REPO (shard-by-shard, minimal SSD writes):
-       q4z pull
-
-  2) Start the local OpenAI + Anthropic server:
-       q4z serve --model "$Q4Z_HOME/models/qwen4.qpk" --tokenizer "$Q4Z_HOME/models/tokenizer.json"
-
-  3) Launch your coding agent against localhost:8080:
-       q4z claude
-       q4z codex
-       q4z pi --persist
-       q4z hermes
+No terminal to ask questions on; run the setup later with:  q4z wizard
+It downloads $MODEL_REPO (q4z pull), builds the experts file (q4z calib, q4z quant
+--bitplane), fetches the MTP head (q4z pull --mtp) and picks devices and context.
+Then:  q4z serve   and   q4z claude | codex | opencode | pi
 
 EOF
+fi
 
 if ! command -v q4z >/dev/null 2>&1; then
   echo "Tip: add ~/.local/bin to your PATH:"
