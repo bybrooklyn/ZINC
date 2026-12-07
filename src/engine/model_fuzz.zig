@@ -65,6 +65,25 @@ fn configOne(ck: *const m.Checkpoint, a: std.mem.Allocator, in: []const u8) !voi
     model.deinit();
 }
 
+test "config.json with huge sizes, a big eos or a wild rotary factor is InvalidConfig" {
+    const gpa = std.testing.allocator;
+    var ck = m.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(tiny.model);
+    for ([_][2][]const u8{
+        .{ "\"indexer_n_heads\": 3", "\"indexer_n_heads\": 4611686018427387904" }, // overflowed (heads+1)*D
+        .{ "\"hidden_size\": 48", "\"hidden_size\": 1048577" },
+        .{ "\"eos_token_id\": 7", "\"eos_token_id\": 4294967296" },
+        .{ "\"partial_rotary_factor\": 0.25", "\"partial_rotary_factor\": 1e300" },
+        .{ "\"partial_rotary_factor\": 0.25", "\"partial_rotary_factor\": -1" },
+    }) |r| {
+        const cfg = try std.mem.replaceOwned(u8, gpa, tiny.config, r[0], r[1]);
+        defer gpa.free(cfg);
+        try std.testing.expect(!std.mem.eql(u8, cfg, tiny.config));
+        try std.testing.expectError(error.InvalidConfig, m.Model.init(gpa, &ck, cfg));
+    }
+}
+
 test "fuzz: config.json, then the tiny checkpoint under it" {
     var ck = m.Checkpoint.init(std.testing.allocator);
     defer ck.deinit();

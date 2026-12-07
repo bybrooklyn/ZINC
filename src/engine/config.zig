@@ -52,13 +52,16 @@ pub const Config = struct {
         return if (v == .object) v.object else Error.InvalidConfig;
     }
 
+    /// Every size field is at most this, so products of three never overflow.
+    const max_int = 1 << 20;
+
     fn int(o: std.json.ObjectMap, key: []const u8) Error!usize {
         const v = o.get(key) orelse {
             diag.set("config.json: missing '{s}'", .{key});
             return Error.InvalidConfig;
         };
-        if (v != .integer or v.integer < 0) {
-            diag.set("config.json: '{s}' must be a non-negative integer", .{key});
+        if (v != .integer or v.integer < 0 or v.integer > max_int) {
+            diag.set("config.json: '{s}' must be an integer in 0..{d}", .{ key, max_int });
             return Error.InvalidConfig;
         }
         return @intCast(v.integer);
@@ -119,7 +122,7 @@ pub const Config = struct {
                 .array => |a| if (a.items.len > 0) a.items[0] else return Error.InvalidConfig,
                 else => return Error.InvalidConfig,
             };
-            if (first != .integer or first.integer < 0) return Error.InvalidConfig;
+            if (first != .integer or first.integer < 0 or first.integer > std.math.maxInt(u32)) return Error.InvalidConfig;
             break :blk @intCast(first.integer);
         };
 
@@ -151,6 +154,7 @@ pub const Config = struct {
             }
         }
         const partial: f64 = if (rope.get("partial_rotary_factor") != null) try float(rope, "partial_rotary_factor") else 1.0;
+        if (!(partial > 0 and partial <= 1)) return Error.InvalidConfig;
         const head_dim = try int(o, "head_dim");
 
         const gate_act: GateAct = blk: {
