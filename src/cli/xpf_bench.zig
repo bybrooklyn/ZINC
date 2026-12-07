@@ -184,18 +184,18 @@ fn chunk(gpa: std.mem.Allocator, rnd: std.Random, n: usize) !moe.Batch {
 
 /// The CPU's batched kernels over a chunk's slots of some experts (as moe.bpBatch runs them).
 const Cpu = struct {
-    const G = H / 128 + 1;
+    const G = H / bpx.ag + 1;
     aqx: []i8,
     sumx: []i32,
     scx: []f32,
     slot_y: []f32,
 
     fn init(gpa: std.mem.Allocator, rnd: std.Random) !Cpu {
-        const c: Cpu = .{ .aqx = try gpa.alignedAlloc(i8, .@"64", N * H), .sumx = try gpa.alloc(i32, N * G), .scx = try gpa.alloc(f32, N), .slot_y = try gpa.alloc(f32, N * K * H) };
+        const c: Cpu = .{ .aqx = try gpa.alignedAlloc(i8, .@"64", N * H), .sumx = try gpa.alloc(i32, N * G), .scx = try gpa.alloc(f32, N * G), .slot_y = try gpa.alloc(f32, N * K * H) };
         var x: [H]f32 = undefined;
         for (0..N) |t| {
             for (&x) |*v| v.* = rnd.floatNorm(f32);
-            c.scx[t] = bpx.quantAct(&x, c.aqx[t * H ..][0..H], c.sumx[t * G ..][0 .. H / 128]);
+            bpx.quantAct(&x, c.aqx[t * H ..][0..H], c.sumx[t * G ..][0 .. H / bpx.ag], c.scx[t * G ..][0 .. H / bpx.ag]);
         }
         return c;
     }
@@ -211,7 +211,7 @@ const Cpu = struct {
             const M = bpx.max_tokens;
             var ap: [M][*]const i8 = undefined;
             var sp: [M][*]const i32 = undefined;
-            var sc: [M]f32 = undefined;
+            var sc: [M][*]const f32 = undefined;
             var yp: [M][*]f32 = undefined;
             var slots = j.b.order[j.b.start[e]..j.b.start[e + 1]];
             while (slots.len > 0) {
@@ -220,7 +220,7 @@ const Cpu = struct {
                     const t = slot / K;
                     ap[s] = j.c.aqx[t * H ..].ptr;
                     sp[s] = j.c.sumx[t * G ..].ptr;
-                    sc[s] = j.c.scx[t];
+                    sc[s] = j.c.scx[t * G ..].ptr;
                     yp[s] = j.c.slot_y[slot * H ..].ptr;
                 }
                 bpx.expertTokens(j.l, e, ap[0..nt], sp[0..nt], sc[0..nt], I, yp[0..nt]);
