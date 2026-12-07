@@ -1,0 +1,264 @@
+//! zn's tool loop behind /v1/chat/completions and the conversations API (docs/29).
+//! chatTurn is the one entry: request in, events out through a Sink, the turn back.
+const std = @import("std");
+const http = @import("http.zig");
+const ctx_limit = @import("ctx_limit.zig");
+const grammar_req = @import("../tok/grammar_req.zig");
+const stream_decoder = @import("../tok/stream_decoder.zig");
+const bpe = @import("../tok/bpe.zig");
+const tools = @import("../tools/tools.zig");
+const prefetch = @import("agent_input.zig");
+const Image = @import("../engine/session.zig").Image;
+const loop = tools.loop;
+const Value = std.json.Value;
+
+pub const Request = struct {
+    /// An OpenAI chat-completions body: messages, tools?, tool_choice?, sampling.
+    body: []const u8,
+    /// Names the workspace and the approvals; "" makes a fresh one for this turn.
+    conversation: []const u8 = "",
+    /// File ids from POST /zinc/files, for the last user message.
+    attachments: []const []const u8 = &.{},
+    /// The client's socket: keep-alives in long prefills, and the turn stops when it leaves.
+    fd: ?std.c.fd_t = null,
+};
+
+/// Whether this /v1/chat/completions request runs zn's tools: serve has them, the settings
+/// have them on, and the body does not say "zinc_tools": false.
+pub fn wants(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) bool {
+    if (cfg.tools == null or !tools.settings.get().enabled) return false;
+    const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else return false;
+    var p = std.json.parseFromSlice(Value, alloc, body, .{}) catch return false;
+    defer p.deinit();
+    if (p.value != .object) return false;
+    const v = p.value.object.get("zinc_tools") orelse return true;
+    return v != .bool or v.bool;
+}
+
+/// One turn with zn's tools: pasted URLs and attachments into the last user message, the
+/// built-ins beside the request's tools, then the loop. The caller holds the model
+/// (http.lockModel, or the seat /v1 routes take) and deinits the outcome.
+pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, sink: loop.Sink) !loop.Outcome {
+    const rt = cfg.tools orelse return error.ToolsOff;
+    const tok = cfg.tokenizer orelse return error.NoTokenizer;
+    var o: loop.Outcome = .{ .arena = .init(alloc) };
+    errdefer o.deinit();
+    const a = o.arena.allocator();
+    const root_v = std.json.parseFromSliceLeaky(Value, a, req.body, .{}) catch return error.InvalidRequest;
+    if (root_v != .object) return error.InvalidRequest;
+    var root = root_v.object;
+    const conv = if (req.conversation.len > 0) req.conversation else try freshId(a, cfg.io);
+    const env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps };
+    try prefetch.input(a, env, &o, &root, conv, req.attachments, sink);
+    try tools.guard.inject(a, &root);
+
+    // the built-ins after the request's own tools (a client tool of the same name wins)
+    var list: std.ArrayList(Value) = .empty;
+    if (root.get("tools")) |t| if (t == .array) try list.appendSlice(a, t.array.items);
+    for (try rt.reg.values(a)) |b| {
+        const name = b.object.get("function").?.object.get("name").?.string;
+        if (!hasTool(list.items, name)) try list.append(a, b);
+    }
+    const merged: Value = .{ .array = std.json.Array.fromOwnedSlice(a, list.items) };
+    try root.put(a, "tools", merged);
+    const body = try std.json.Stringify.valueAlloc(a, Value{ .object = root }, .{});
+
+    var prompt = try http.promptIds(alloc, tok, .openai, body, cfg.chat);
+    defer prompt.deinit(alloc);
+    var vis = try http.withImages(alloc, cfg, tok, &prompt);
+    defer if (vis) |*v| v.deinit(alloc);
+    var gp = http.parseGenParams(alloc, body, cfg.max_tokens, cfg.default_sample);
+    if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
+    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .tools = list.items, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io) };
+    var e = env;
+    e.gen = .{ .ctx = &gen, .step = Gen.step };
+    try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv }, sink);
+    return o;
+}
+
+fn hasTool(list: []const Value, name: []const u8) bool {
+    for (list) |t| {
+        if (t != .object) continue;
+        const f = t.object.get("function") orelse t;
+        const n = if (f == .object) f.object.get("name") orelse continue else continue;
+        if (n == .string and std.mem.eql(u8, n.string, name)) return true;
+    }
+    return false;
+}
+
+fn freshId(a: std.mem.Allocator, io: ?std.Io) ![]const u8 {
+    return std.fmt.allocPrint(a, "chat-{x:0>16}", .{http.freshSeed(io)});
+}
+
+/// One generation on the server's sessions (slots, scheduler or the single session).
+const Gen = struct {
+    gpa: std.mem.Allocator,
+    cfg: http.ServerConfig,
+    tok: *const bpe.Tokenizer,
+    root: std.json.ObjectMap,
+    tools: []const Value,
+    images: []const Image,
+    gp: http.ReqGenParams,
+    fd: ?std.c.fd_t,
+    thinking: bool,
+    seed: u64,
+    n: u64 = 0,
+
+    fn step(ctx: *anyopaque, a: std.mem.Allocator, prompt: []const u32, choice: loop.Choice, sink: loop.Sink) anyerror!loop.StepOut {
+        const g: *Gen = @ptrCast(@alignCast(ctx));
+        const lm = try http.sessionFor(g.cfg, prompt, g.images);
+        defer http.doneWith(g.cfg);
+        defer lm.images = &.{};
+        lm.prng = .init(g.seed +% g.n);
+        g.n += 1;
+        var root = try g.root.clone(a);
+        switch (choice) {
+            .request => {},
+            .auto => try root.put(a, "tool_choice", .{ .string = "auto" }),
+            .none => try root.put(a, "tool_choice", .{ .string = "none" }),
+        }
+        const eos = lm.model.cfg.eos_token_id;
+        const im_end = g.tok.special_to_id.get("<|im_end|>");
+        const active = if (g.cfg.grammar) try grammar_req.start(g.gpa, g.tok, g.cfg.grammar_vocab, lm.model.cfg.vocab_size, .openai, root, g.tools, g.thinking, .{ im_end orelse eos, eos }) else null;
+        lm.constraint = if (active) |x| &x.c else null;
+        defer {
+            lm.constraint = null;
+            if (active) |x| x.deinit(g.gpa);
+        }
+        const ka: http.KeepAlive = .{ .fd = g.fd orelse -1, .api = .openai };
+        if (g.fd != null) http.setHook(lm, &ka);
+        defer lm.st.chunk_hook = null;
+        var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd };
+        _ = lm.generateStream(a, prompt, g.gp.max_tokens, im_end, g.gp.sample, &live, Live.onToken) catch |e| if (e != error.StopSequence) return e;
+        try live.dec.flush(&live, Live.onEvent);
+        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated, .reused = lm.reused_tokens };
+    }
+};
+
+const Live = struct {
+    a: std.mem.Allocator,
+    tok: *const bpe.Tokenizer,
+    dec: stream_decoder.StreamDecoder,
+    sink: loop.Sink,
+    fd: ?std.c.fd_t,
+    ids: std.ArrayList(u32) = .empty,
+    calls: std.ArrayList([]const u8) = .empty,
+    text: std.ArrayList(u8) = .empty,
+
+    fn onToken(l: *Live, id: u32) !void {
+        try l.ids.append(l.a, id);
+        l.text.clearRetainingCapacity();
+        try l.tok.appendDecodedToken(l.a, &l.text, id);
+        try l.dec.feed(l.text.items, l, onEvent);
+        if (l.fd) |f| try http.checkConnection(f);
+    }
+
+    fn onEvent(l: *Live, ev: stream_decoder.Event) !void {
+        switch (ev.kind) {
+            .thinking => try l.sink.send(.{ .reasoning = ev.data }),
+            .text => try l.sink.send(.{ .content = ev.data }),
+            .tool_call => try l.calls.append(l.a, try l.a.dupe(u8, ev.data)),
+            .stop => {},
+        }
+    }
+};
+
+/// /v1/chat/completions with zn's tools: SSE (deltas + `event: zinc`) or one JSON reply.
+pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t) void {
+    const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
+    const stream = http.wantsStream(alloc, req);
+    var conv: []const u8 = "";
+    var parsed = std.json.parseFromSlice(Value, alloc, body, .{}) catch return http.reportChatFailure(fd, .openai, error.InvalidRequest, false);
+    defer parsed.deinit();
+    if (parsed.value == .object) if (parsed.value.object.get("zinc_conversation")) |c| if (c == .string) {
+        conv = c.string;
+    };
+    if (stream) http.writeAll(fd, http.sse_headers) catch return;
+    var out: Out = .{ .alloc = alloc, .fd = fd, .stream = stream };
+    var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, stream);
+    defer o.deinit();
+    (if (stream) out.end(&o) else out.reply(&o)) catch {};
+}
+
+const chunk_head = "data: {\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ http.model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":";
+
+/// The HTTP side of the sink.
+const Out = struct {
+    alloc: std.mem.Allocator,
+    fd: std.c.fd_t,
+    stream: bool,
+    calls: usize = 0,
+
+    fn sink(o: *Out) loop.Sink {
+        return .{ .ctx = o, .f = f, .tick = tick };
+    }
+
+    fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
+        const o: *Out = @ptrCast(@alignCast(ctx));
+        if (!o.stream) return;
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(o.alloc);
+        switch (ev) {
+            .content, .reasoning => |s| {
+                try b.appendSlice(o.alloc, chunk_head);
+                try b.print(o.alloc, "{{\"{s}\":\"", .{if (ev == .content) "content" else "reasoning_content"});
+                try http.appendJsonEscaped(o.alloc, &b, s);
+                try b.appendSlice(o.alloc, "\"},\"finish_reason\":null}]}\n\n");
+            },
+            .zinc => |z| try b.print(o.alloc, "event: zinc\ndata: {s}\n\n", .{z}),
+            .client_call => |c| {
+                try b.appendSlice(o.alloc, chunk_head);
+                try b.print(o.alloc, "{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_zinc_{x}_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ o.calls, http.freshSeed(null), o.calls });
+                try http.appendJsonEscaped(o.alloc, &b, c.name);
+                try b.appendSlice(o.alloc, "\",\"arguments\":\"");
+                try http.appendJsonEscaped(o.alloc, &b, c.arguments);
+                try b.appendSlice(o.alloc, "\"}}]},\"finish_reason\":null}]}\n\n");
+                o.calls += 1;
+            },
+        }
+        try http.writeAll(o.fd, b.items);
+    }
+
+    fn tick(ctx: *anyopaque) anyerror!void {
+        const o: *Out = @ptrCast(@alignCast(ctx));
+        try http.checkConnection(o.fd);
+        if (o.stream) try http.writeAll(o.fd, ": keep-alive\n\n");
+    }
+
+    fn end(o: *Out, r: *const loop.Outcome) !void {
+        var b: [256]u8 = undefined;
+        try http.writeAll(o.fd, chunk_head);
+        try http.writeAll(o.fd, try std.fmt.bufPrint(&b, "{{}},\"finish_reason\":\"{s}\"}}]}}\n\ndata: [DONE]\n\n", .{r.finish()}));
+    }
+
+    fn reply(o: *Out, r: *const loop.Outcome) !void {
+        const a = o.alloc;
+        var calls: std.ArrayList(struct { id: []const u8, type: []const u8 = "function", function: loop.Call }) = .empty;
+        defer calls.deinit(a);
+        var ids: std.ArrayList([]u8) = .empty;
+        defer {
+            for (ids.items) |x| a.free(x);
+            ids.deinit(a);
+        }
+        for (r.client_calls, 0..) |c, i| {
+            try ids.append(a, try std.fmt.allocPrint(a, "call_zinc_{x}_{d}", .{ http.freshSeed(null), i }));
+            try calls.append(a, .{ .id = ids.items[i], .function = c });
+        }
+        const prompt = if (r.gens.len > 0) r.gens[0].prompt else 0;
+        const msg = .{ .role = "assistant", .content = r.content, .reasoning_content = r.reasoning, .tool_calls = calls.items };
+        const doc = try std.json.Stringify.valueAlloc(a, .{
+            .id = "chatcmpl-zinc",
+            .object = "chat.completion",
+            .model = http.model_id,
+            .choices = .{.{ .index = 0, .message = msg, .finish_reason = r.finish() }},
+            .usage = .{ .prompt_tokens = prompt, .completion_tokens = r.ids.len -| prompt, .total_tokens = r.ids.len },
+            .zinc_tools = r.steps,
+        }, .{ .emit_null_optional_fields = false });
+        defer a.free(doc);
+        http.sendHttp(o.fd, "200 OK", "application/json", doc);
+    }
+};
+
+test {
+    _ = @import("agent_test.zig");
+}

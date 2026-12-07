@@ -18,6 +18,8 @@ const Scheduler = @import("scheduler.zig").Scheduler;
 const Governor = @import("../gov/governor.zig").Governor;
 const Image = @import("../engine/session.zig").Image;
 const shutdown = @import("../sys/shutdown.zig");
+const tools_mod = @import("../tools/tools.zig");
+const agent = @import("agent.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 const static_ui = @import("static_ui.zig");
@@ -78,6 +80,8 @@ pub const ServerConfig = struct {
     grammar_vocab: ?*const grammar_req.Vocab = null,
     /// Where the experts live (load.experts_mode), for /zinc/stats; "" unknown.
     experts_mode: []const u8 = "",
+    /// zn's own tools (docs/29); null: none, every request as before.
+    tools: ?*const tools_mod.Runtime = null,
 };
 
 /// Set the request's constraint on `lm`, if it asks for one; `unconstrain` after.
@@ -116,7 +120,7 @@ fn noteRate(u: engine.Session.GenerationUsage) void {
     last_rate.store(@intFromFloat(@as(f64, @floatFromInt(u.tokens - 1)) * 1e10 / @as(f64, @floatFromInt(ns))), .monotonic);
 }
 
-fn freshSeed(io: ?std.Io) u64 {
+pub fn freshSeed(io: ?std.Io) u64 {
     var b: [8]u8 = undefined;
     if (io) |i| {
         i.random(&b);
@@ -139,7 +143,7 @@ fn hasModel(cfg: ServerConfig) bool {
 }
 
 /// The session for `prompt` (its images set on it); call doneWith after generating.
-fn sessionFor(cfg: ServerConfig, prompt: []const u32, images: []const Image) !*engine.Session {
+pub fn sessionFor(cfg: ServerConfig, prompt: []const u32, images: []const Image) !*engine.Session {
     if (cfg.scheduler) |s| { // the scheduler picks the slot
         front = engine.Session.front(s.gpa, s.model, s.runner(), s.slots.settings.max_context);
         front.images = images;
@@ -154,7 +158,7 @@ fn sessionFor(cfg: ServerConfig, prompt: []const u32, images: []const Image) !*e
 /// The request handle of this connection thread, with a scheduler.
 threadlocal var front: engine.Session = undefined;
 
-fn doneWith(cfg: ServerConfig) void {
+pub fn doneWith(cfg: ServerConfig) void {
     if (cfg.scheduler != null) return;
     if (cfg.slots) |sl| sl.finish();
 }
@@ -177,7 +181,7 @@ fn gpuOf(cfg: ServerConfig) ?*engine.Gpu {
 /// Streams send a keep-alive between prefill chunks: agents drop a stream that sends no
 /// event for minutes (comments do not count for all of them), and a write that fails means
 /// the client left, so the work stops.
-const KeepAlive = struct { fd: std.c.fd_t, api: chat.Api };
+pub const KeepAlive = struct { fd: std.c.fd_t, api: chat.Api };
 
 fn keepAlive(ctx: *anyopaque) anyerror!void {
     const k: *const KeepAlive = @ptrCast(@alignCast(ctx));
@@ -190,7 +194,7 @@ fn keepAlive(ctx: *anyopaque) anyerror!void {
     });
 }
 
-fn setHook(lm: *engine.Session, k: *const KeepAlive) void {
+pub fn setHook(lm: *engine.Session, k: *const KeepAlive) void {
     lm.st.chunk_hook = .{ .ctx = @ptrCast(@constCast(k)), .f = keepAlive };
 }
 
@@ -511,7 +515,7 @@ pub fn ignoreSigpipe(previous: ?*std.c.Sigaction) !void {
     if (std.c.sigaction(.PIPE, &action, previous) != 0) return error.SigpipeSetupFailed;
 }
 
-fn writeAll(fd: std.c.fd_t, data: []const u8) error{SocketWriteFailed}!void {
+pub fn writeAll(fd: std.c.fd_t, data: []const u8) error{SocketWriteFailed}!void {
     var off: usize = 0;
     while (off < data.len) {
         const n = std.c.write(fd, data.ptr + off, data.len - off);
@@ -652,7 +656,7 @@ fn formatAnthropicSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []
     return ctx.out.toOwnedSlice(alloc);
 }
 
-fn sendHttp(fd: std.c.fd_t, status: []const u8, content_type: []const u8, body: []const u8) void {
+pub fn sendHttp(fd: std.c.fd_t, status: []const u8, content_type: []const u8, body: []const u8) void {
     sendHttpWith(fd, status, content_type, "", body);
 }
 
@@ -669,7 +673,7 @@ fn sendHttpWith(fd: std.c.fd_t, status: []const u8, content_type: []const u8, ex
 }
 
 /// The body's top-level "stream" is true (not a "stream" key inside messages or tools).
-fn wantsStream(alloc: std.mem.Allocator, req: []const u8) bool {
+pub fn wantsStream(alloc: std.mem.Allocator, req: []const u8) bool {
     const at = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return false;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, req[at + 4 ..], .{}) catch return false;
     defer parsed.deinit();
@@ -689,7 +693,7 @@ test "wantsStream reads the top-level stream field only" {
 
 const sampler = @import("../tok/sampler.zig");
 
-const ReqGenParams = struct {
+pub const ReqGenParams = struct {
     max_tokens: usize,
     sample: sampler.SampleParams,
     stops: []const []const u8 = &.{}, // request stop strings (point into the request JSON)
@@ -699,7 +703,7 @@ const ReqGenParams = struct {
     raw_reasoning: bool = false,
 };
 
-fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize, default_sample: sampler.SampleParams) ReqGenParams {
+pub fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize, default_sample: sampler.SampleParams) ReqGenParams {
     var out = ReqGenParams{ .max_tokens = default_max, .sample = default_sample };
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return out;
     defer parsed.deinit();
@@ -754,13 +758,13 @@ fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize
     return out;
 }
 
-const Prompt = struct {
+pub const Prompt = struct {
     ids: []u32,
     thinking: bool,
     images: [][]u8 = &.{}, // base64, one per <|image_pad|> in ids
     headers_sent: bool = false, // a stream's headers went out before the image encode
 
-    fn deinit(p: Prompt, alloc: std.mem.Allocator) void {
+    pub fn deinit(p: Prompt, alloc: std.mem.Allocator) void {
         alloc.free(p.ids);
         for (p.images) |im| alloc.free(im);
         alloc.free(p.images);
@@ -789,7 +793,7 @@ fn planImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Token
 /// Encode the prompt's images (under the model lock) and expand each pad to its patch count.
 /// Null when there are none; deinit the result after the request (the session's images
 /// point into it).
-fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt) !?engine.vision_input.Out {
+pub fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt) !?engine.vision_input.Out {
     var p = try planImages(alloc, cfg, tok, prompt) orelse return null;
     defer p.deinit(alloc);
     return try encodeImages(alloc, cfg, tok, prompt, &p, null);
@@ -841,10 +845,10 @@ fn wantsProgress(root: ?std.json.ObjectMap) bool {
     return v == .bool and v.bool;
 }
 
-const sse_headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+pub const sse_headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
 
 /// Request body -> prompt token ids. `thinking` says the prompt ends inside an open <think>.
-fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options) !Prompt {
+pub fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options) !Prompt {
     engine.ttft.begin();
     const t0 = engine.ttft.now();
     defer engine.ttft.add(.tokenize, t0);
@@ -870,7 +874,7 @@ fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api,
 }
 
 // A read EOF can be a client half-close. Only cancel on a socket error or hangup.
-fn checkConnection(fd: std.c.fd_t) !void {
+pub fn checkConnection(fd: std.c.fd_t) !void {
     var fds = [_]std.c.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
     if (std.c.poll(&fds, fds.len, 0) > 0) return error.ClientDisconnected;
 }
@@ -929,7 +933,7 @@ fn cutAtStop(text: []const u8, stop_list: []const []const u8) []const u8 {
     return text[0..end];
 }
 
-const Response = struct { status: []const u8, content_type: []const u8, body: []u8 };
+pub const Response = struct { status: []const u8, content_type: []const u8, body: []u8 };
 
 fn requestTarget(req: []const u8) []const u8 {
     const line = std.mem.sliceTo(req, '\r');
@@ -953,7 +957,7 @@ fn jsonResponse(alloc: std.mem.Allocator, value: anytype) !Response {
     };
 }
 
-fn contextSize(cfg: ServerConfig) usize {
+pub fn contextSize(cfg: ServerConfig) usize {
     if (cfg.slots) |sl| return sl.settings.max_context;
     if (cfg.loaded_model) |lm| return lm.max_context;
     return 0;
@@ -1117,7 +1121,7 @@ const ChatFailure = struct {
     }
 };
 
-fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming: bool) void {
+pub fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming: bool) void {
     std.debug.print("{s}: {s}\n", .{ switch (api) {
         .openai => "/v1/chat/completions",
         .anthropic => "/v1/messages",
@@ -1868,9 +1872,25 @@ fn sendShuttingDown(fd: std.c.fd_t, api: chat.Api) void {
     sendHttp(fd, f.status, "application/json", f.body);
 }
 
+/// The model for a turn outside the /v1 chat routes (agent.chatTurn); unlockModel after.
+pub fn lockModel(cfg: ServerConfig, fd: std.c.fd_t) !void {
+    if (cfg.io == null) return;
+    switch (waitForModel(cfg, fd)) {
+        .locked => {},
+        .gone => return error.ClientDisconnected,
+        .timeout => return error.Busy,
+        .shutdown => return error.ShuttingDown,
+    }
+}
+
+pub fn unlockModel(cfg: ServerConfig) void {
+    if (cfg.io == null) return;
+    if (cfg.scheduler) |s| s.unseat() else model_lock.unlock(cfg.io.?);
+}
+
 /// Take model_lock (with a scheduler: a seat, one per slot) within the queue timeout; a
 /// client that leaves while queued gives up its turn, a stop 503s it.
-fn waitForModel(cfg: ServerConfig, fd: std.c.fd_t) enum { locked, timeout, gone, shutdown } {
+pub fn waitForModel(cfg: ServerConfig, fd: std.c.fd_t) enum { locked, timeout, gone, shutdown } {
     const io = cfg.io.?;
     const deadline = nowMs() + cfg.queue_timeout_ms;
     while (!(if (cfg.scheduler) |s| s.seat() else model_lock.tryLock())) {
@@ -1982,6 +2002,8 @@ fn rootSpaIndex(alloc: std.mem.Allocator, io: std.Io, asset: static_ui.Asset) !?
 
 fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
     const api = chatApi(req);
+    if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and isAllowedLocalOrigin(req) and
+        isAuthorized(cfg, req) and agent.wants(alloc, cfg, req)) return agent.serve(alloc, cfg, req, fd);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and
         isAllowedLocalOrigin(req) and isAuthorized(cfg, req) and wantsStream(alloc, req))
     {
@@ -3354,6 +3376,8 @@ test "streamed requests with a forced tool are constrained too" {
 }
 
 test {
+    _ = @import("agent.zig");
+    _ = @import("agent_input.zig");
     _ = @import("grammar_http_test.zig");
     _ = @import("vision_http_test.zig");
 }
