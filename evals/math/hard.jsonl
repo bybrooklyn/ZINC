@@ -1,0 +1,16 @@
+{"id":"hard/incl","q":"How many integers from 1 to 10000 inclusive are divisible by 7 or by 11 but not by 13?","a":"2039"}
+{"id":"hard/digits","q":"What is the sum of the decimal digits of 2^100?","a":"115"}
+{"id":"hard/change","q":"In how many different ways can you make 100 cents using any number of pennies (1), nickels (5), dimes (10) and quarters (25)? Order does not matter.","a":"242"}
+{"id":"hard/powmod","q":"What is the remainder when 7^2024 is divided by 1000?","a":"401"}
+{"id":"hard/paths","q":"A robot walks on a grid from the bottom-left corner to the top-right corner of a 6 by 8 rectangle of unit squares, moving only one unit right or one unit up at each step. How many different paths can it take?","a":"3003"}
+{"id":"hard/divisors","q":"How many positive divisors does 7560 have?","a":"64"}
+{"id":"hard/crt","q":"What is the smallest positive integer that leaves remainder 3 when divided by 7, remainder 5 when divided by 11, and remainder 8 when divided by 13?","a":"346"}
+{"id":"hard/digsum","q":"How many four-digit positive integers have digits that add up to 20?","a":"597"}
+{"id":"hard/zeros","q":"How many zeros are at the end of the decimal representation of 1000! (1000 factorial)?","a":"249"}
+{"id":"hard/primes","q":"What is the sum of all prime numbers less than 200?","a":"4227"}
+{"id":"hard/fib","q":"Let F(1) = F(2) = 1 and F(n) = F(n-1) + F(n-2). What is the remainder when F(99) is divided by 97?","a":"96"}
+{"id":"hard/sqcube","q":"How many integers from 1 to 1000000 inclusive are perfect squares or perfect cubes (or both)?","a":"1090"}
+{"id":"hard/subsets","q":"How many subsets of {1, 2, ..., 12}, including the empty set, have a sum that is divisible by 5?","a":"820"}
+{"id":"hard/trains","q":"Two trains start at the same time from towns 330 km apart and travel toward each other on the same track. One goes 80 km/h and the other 70 km/h. A bird starts at the faster train and flies back and forth between the trains at 120 km/h until they meet. How many kilometers does the bird fly in total?","a":"264"}
+{"id":"hard/ages","q":"A mother is four times as old as her son. In 20 years she will be twice as old as he will be then. How old is the mother now?","a":"40"}
+{"id":"hard/dice","q":"Three fair six-sided dice are rolled. Out of the 216 equally likely outcomes (ordered), how many give a total of exactly 10?","a":"27"}
