@@ -418,6 +418,13 @@ extern "C" __global__ void k_add_scaled_sig(float *y, const float *sh, const flo
 
 // ---- int8 weights x int8 activations (dp4a): activation traffic equals weight traffic ----
 
+// Busy for ns nanoseconds (the profiler queues launches behind it).
+extern "C" __global__ void k_spin(unsigned long long ns) {
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    do asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); while (t - t0 < ns);
+}
+
 // x as int8 with one f32 scale per 64 (one warp per group of 64; 2 values a lane).
 extern "C" __global__ void k_quant_x(const float *x, signed char *xq, float *xs, unsigned cols) {
     unsigned g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;

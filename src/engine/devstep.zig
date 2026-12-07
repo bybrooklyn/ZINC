@@ -634,6 +634,13 @@ pub const Dev = struct {
         if (d.want_streams) try hal.Backend.download(std.mem.sliceAsBytes(st.streams), d.streams, d.gpu.stream);
     }
 
+    /// The expert cache's fills of this step (timed).
+    fn fill(d: *Dev, st: *State) !void {
+        const t0 = Gpu.now();
+        defer st.step_prof.fill += Gpu.now() - t0;
+        if (d.xc) |x| try x.flushFills();
+    }
+
     /// One decode step; same result as Model.stepWithOutput.
     pub fn step(d: *Dev, model: *const Model, st: *State, token: u32, want_logits: bool, output: anytype) !?[]const f32 {
         return d.stepFused(model, st, token, want_logits, output, null);
@@ -731,9 +738,11 @@ pub const Dev = struct {
             // when tracing, counting or thinning the experts, or with ZINC_CPU_ROUTE=1)
             const groute = res and !cpu_route and st.trace == null and st.route_hist == null and st.min_expert_w == 0 and c.top_k <= 32;
             // routed as soon as the logits are made
+            const tw = Gpu.now();
             if (groute) try d.xc.?.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob) else {
                 if (res) try gpu.get(d.host_xl[H..][0..E], off(d.xl, H)) else try gpu.get(d.host_xl[0 .. H + E], d.xl);
             }
+            st.step_prof.wait += Gpu.now() - tw;
             // the shared expert needs nothing from the CPU: it runs while the CPU runs the
             // routed experts (segEnd sends it now rather than with the next copy)
             if (!serial_shared) {
@@ -826,7 +835,7 @@ pub const Dev = struct {
             try gpu.get(d.host_xl[0..1], d.xl); // keep the step synchronous
             try d.streamsOut(st);
             if (ga) |a| try a.land(st, pos);
-            if (d.xc) |x| try x.flushFills();
+            try d.fill(st);
             return null;
         }
         try gpu.mvDev(model.lm_head, d.xl, d.logits);
@@ -834,7 +843,7 @@ pub const Dev = struct {
         try gpu.get(st.logits, d.logits);
         try d.streamsOut(st);
         if (ga) |a| try a.land(st, pos);
-        if (d.xc) |x| try x.flushFills();
+        try d.fill(st);
         if (output) |o| {
             for (o.ids, o.logits) |id, *l| l.* = st.logits[id];
             return o.logits;

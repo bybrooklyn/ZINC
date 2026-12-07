@@ -1,0 +1,290 @@
+//! `zn bench step`: the device decode step (devstep.zig) on random weights of the real
+//! shapes, no model needed: one GDN-GDN-GDN-attention period (ZINC_BENCH_LAYERS) and a
+//! quarter of the vocabulary (ZINC_BENCH_VOCAB), a 128 MB expert cache: about 0.5 GB of
+//! VRAM. Prints ms a token with graphs, the segments' GPU time and the host's between them,
+//! then each kernel's time and bandwidth, scaled to 40 layers and the full lm_head.
+const std = @import("std");
+const engine = @import("../engine/model.zig");
+const Mat = @import("../engine/mat.zig").Mat;
+const prof = @import("../engine/gpu_prof.zig");
+const Gpu = engine.Gpu;
+const Config = engine.Config;
+const bpx = @import("../engine/bpx.zig");
+const bp3 = @import("../quant/bp3.zig");
+const q4 = @import("../quant/q4.zig");
+
+const H = 2048;
+const peak_gbs = 608.0;
+const full_vocab = 248320;
+
+var seed: u64 = 0x9e3779b97f4a7c15;
+fn next() u64 {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    return seed;
+}
+
+/// rows x cols of bf16 near +-2^-6 (random sign and mantissa).
+fn bf16(a: std.mem.Allocator, rows: usize, cols: usize) !Mat {
+    const v = try a.alloc(u16, rows * cols);
+    for (v) |*x| {
+        const r = next();
+        x.* = @intCast((r & 0x8000) | ((121 + (r >> 16) % 2) << 7) | ((r >> 24) & 0x7f));
+    }
+    return .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(v) };
+}
+
+/// rows x cols already int8 per 64 (q8r64), as a package stores the lm_head.
+fn q8(a: std.mem.Allocator, rows: usize, cols: usize) !Mat {
+    const rb = Gpu.q8RowBytes(cols);
+    const v = try a.alloc(u8, rows * rb);
+    for (0..rows) |r| {
+        const row = v[r * rb ..][0..rb];
+        for (row[0..cols]) |*x| x.* = @truncate(next());
+        const sc: u16 = @bitCast(@as(f16, 0.0005));
+        for (0..cols / 64) |g| std.mem.writeInt(u16, row[cols + 2 * g ..][0..2], sc, .little);
+        @memset(row[cols + cols / 32 ..], 0);
+    }
+    return .{ .enc = .q8r64, .rows = rows, .cols = cols, .data = v };
+}
+
+fn vec(a: std.mem.Allocator, n: usize, v: f32) ![]f32 {
+    const s = try a.alloc(f32, n);
+    @memset(s, v);
+    return s;
+}
+
+fn hyper(a: std.mem.Allocator, c: *const Config, inject: bool) !@import("../engine/hyper.zig").Hyper {
+    const h4 = H * c.hc_count;
+    return .{ .norm1p = try vec(a, h4, 1), .down = try bf16(a, c.hc_lowrank, h4), .up = try bf16(a, h4, c.hc_lowrank), .inject = if (inject) try bf16(a, c.hc_count, h4) else null };
+}
+
+fn config(kinds: []const engine.LayerKind, vocab: usize) Config {
+    return .{
+        .vocab_size = vocab,
+        .hidden_size = H,
+        .layer_kinds = kinds,
+        .rms_norm_eps = 1e-6,
+        .eos_token_id = 0,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .conv_kernel = 4,
+        .num_k_heads = 16,
+        .k_head_dim = 128,
+        .num_v_heads = 32,
+        .v_head_dim = 128,
+        .gate_act = .sigmoid,
+        .num_heads = 16,
+        .num_kv_heads = 2,
+        .head_dim = 256,
+        .rope_theta = 1e7,
+        .rotary_dim = 64,
+        .idx_heads = 4,
+        .idx_head_dim = 128,
+        .idx_budget = 2048,
+        .idx_group = 4,
+        .num_experts = 256,
+        .top_k = 8,
+        .moe_inter = 512,
+        .shared_inter = 512,
+        .norm_topk_prob = true,
+        .ple_layer_ids = &.{},
+        .ple_embed_dim = H,
+        .ple_conv_kernel = 4,
+        .ngram_size = 3,
+        .heads_per_ngram = 8,
+    };
+}
+
+/// One random bitplane expert (bp3 gate_up, q4 down) that every slot of every layer shares.
+fn experts(a: std.mem.Allocator, n: usize) !bpx.Layer {
+    const I = 512;
+    const gp = try a.alignedAlloc(u8, .@"64", 2 * I / 8 * (H / 128) * bp3.tile_bytes + 4); // kernels read 4 past
+    const gs = try a.alignedAlloc(u16, .@"64", 2 * I * (H / 128));
+    const dp = try a.alignedAlloc(u8, .@"64", H / 8 * (I / 128) * q4.tile_bytes);
+    const ds = try a.alignedAlloc(u16, .@"64", H * (I / 128));
+    for (gp) |*x| x.* = @truncate(next());
+    for (dp) |*x| x.* = @truncate(next());
+    @memset(gs, @bitCast(@as(f16, 0.01)));
+    @memset(ds, @bitCast(@as(f16, 0.01)));
+    const gu = try a.alloc(bpx.XMat, n);
+    const dn = try a.alloc(bpx.XMat, n);
+    for (gu, dn) |*g, *d| {
+        g.* = .init(.bp3, 2 * I, H, gp.ptr, gs.ptr);
+        d.* = .init(.q4, H, I, dp.ptr, ds.ptr);
+    }
+    return .{ .gu = gu, .dn = dn };
+}
+
+/// The model: real trunk shapes; bitplane experts (one shared copy).
+fn build(gpa: std.mem.Allocator, n_layers: usize, vocab: usize) !engine.Model {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const kinds = try a.alloc(engine.LayerKind, n_layers);
+    for (kinds, 0..) |*k, i| k.* = if (i % 4 == 3) .indexed_attention else .linear_attention;
+    const c = config(kinds, vocab);
+    const cd = 2 * 16 * 128 + 32 * 128;
+    const none: Mat = .{ .enc = .bf16, .rows = 0, .cols = H, .data = &.{} };
+    const bp = try experts(a, c.num_experts);
+    const layers = try a.alloc(engine.Layer, n_layers);
+    for (layers, kinds) |*l, k| {
+        l.* = .{ .kind = k, .attn_hc = try hyper(a, &c, true), .mlp_hc = try hyper(a, &c, true), .moe = .{
+            .router = try bf16(a, c.num_experts, H),
+            .gate_up = none,
+            .down = none,
+            .sh_gate = try bf16(a, c.shared_inter, H),
+            .sh_up = try bf16(a, c.shared_inter, H),
+            .sh_down = try bf16(a, H, c.shared_inter),
+            .sh_scale = try bf16(a, 1, H),
+            .bp = bp,
+        } };
+        if (k == .linear_attention) l.gdn = .{
+            .qkv = try bf16(a, cd, H),
+            .z = try bf16(a, 4096, H),
+            .a = try bf16(a, 32, H),
+            .b = try bf16(a, 32, H),
+            .out = try bf16(a, H, 4096),
+            .conv = try vec(a, cd * 4, 0.25),
+            .a_exp = try vec(a, 32, 0.5),
+            .dt_bias = try vec(a, 32, 0),
+            .norm = try vec(a, 128, 1),
+        } else l.attn = .{
+            .q = try bf16(a, 16 * 512, H),
+            .k = try bf16(a, 512, H),
+            .v = try bf16(a, 512, H),
+            .o = try bf16(a, H, 4096),
+            .q_norm1p = try vec(a, 256, 1),
+            .k_norm1p = try vec(a, 256, 1),
+            .idx = try bf16(a, 5 * 128, H),
+            .idx_q1p = try vec(a, 128, 1),
+            .idx_k1p = try vec(a, 128, 1),
+        };
+    }
+    const head = try q8(a, vocab, H);
+    const inv = try a.alloc(f32, c.rotary_dim / 2);
+    for (inv, 0..) |*f, i| f.* = 1.0 / std.math.pow(f32, 1e7, @as(f32, @floatFromInt(2 * i)) / 64.0);
+    return .{ .arena = arena, .cfg = c, .embed = head, .lm_head = head, .mixer = try hyper(a, &c, false), .layers = layers, .inv_freq = inv };
+}
+
+fn env(name: [*:0]const u8, def: usize) usize {
+    const v = std.c.getenv(name) orelse return def;
+    return std.fmt.parseInt(usize, std.mem.span(v), 10) catch def;
+}
+
+fn ms(ns: u64, n: usize) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1e6 / @as(f64, @floatFromInt(n));
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+const Run = struct { wall: u64, moe: u64, wait: u64, fill: u64, launches: u64, waits: u64 };
+
+fn steps(model: *const engine.Model, st: *engine.State, n: usize, salt: usize) !Run {
+    const gpu = st.gpu.?;
+    const l0 = gpu.launches;
+    const t0 = gpu.trips;
+    const p0 = st.step_prof;
+    const w0 = Gpu.now();
+    for (0..n) |i| _ = try model.step(st, @intCast((i * 104729 + salt) % model.cfg.vocab_size), true);
+    const p = st.step_prof;
+    return .{ .wall = Gpu.now() - w0, .moe = p.moe - p0.moe, .wait = p.wait - p0.wait, .fill = p.fill - p0.fill, .launches = (gpu.launches - l0) / n, .waits = (gpu.trips - t0) / n };
+}
+
+pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
+    defer out.flush() catch {};
+    if (std.c.getenv("ZINC_XCACHE_MB") == null) _ = setenv("ZINC_XCACHE_MB", "128", 0);
+    const gpu = Gpu.init(gpa, 0) catch {
+        try out.writeAll("zn bench step: no CUDA GPU\n");
+        return 1;
+    };
+    defer gpu.deinit();
+    const n_layers = env("ZINC_BENCH_LAYERS", 4);
+    const vocab = env("ZINC_BENCH_VOCAB", full_vocab / 4);
+    var model = try build(gpa, n_layers, vocab);
+    defer model.deinit();
+    const bf = std.c.getenv("ZINC_BENCH_BF16") != null; // trunk in bf16, not int8
+    const s = try engine.offload.upload(gpu, &model, .{ .reserve = 0, .q8 = !bf, .classes = false });
+    if (s.skipped_bytes > 0) {
+        try out.print("zn bench step: {d} MB did not fit in VRAM\n", .{s.skipped_bytes >> 20});
+        return 1;
+    }
+    const dev = try engine.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    var st = try engine.State.init(gpa, &model);
+    defer st.deinit();
+    const pool = try engine.Pool.create(gpa, io, env("ZINC_BENCH_THREADS", 8));
+    defer pool.destroy();
+    st.pool = pool;
+    st.gpu = gpu;
+    try dev.push(&st);
+    st.dev = dev;
+    const ctx = env("ZINC_BENCH_CTX", 1024);
+    for (0..ctx) |i| _ = try model.step(&st, @intCast((i * 7919) % vocab), false);
+    const f_l = @as(f64, @floatFromInt(n_layers));
+    try out.print("{d} layers, vocab {d}, {d} MB of weights ({s}), context {d}\n", .{ n_layers, vocab, s.bytes >> 20, if (bf) "bf16" else "int8", ctx });
+
+    const reps = env("ZINC_BENCH_STEPS", 64);
+    _ = try steps(&model, &st, 8, 1);
+    const g = try steps(&model, &st, reps, 2);
+    try out.print("graphs: {d:.3} ms a token: CPU experts {d:.3}, router waits {d:.3}, cache fills {d:.3}; {d} launches, {d} waits\n", .{ ms(g.wall, reps), ms(g.moe, reps), ms(g.wait, reps), ms(g.fill, reps), g.launches, g.waits });
+
+    // each segment timed whole: the GPU's part of the wall time, and the host's
+    prof.segs = true;
+    prof.reset();
+    const sg = try steps(&model, &st, reps, 3);
+    prof.segs = false;
+    prof.collect();
+    const segs = try prof.entries(gpa);
+    var waited: f64 = 0;
+    for (segs) |r| {
+        if (r.t.n == 0) continue;
+        if (std.mem.indexOf(u8, r.k, "waited") != null) waited = r.t.ms / @as(f64, @floatFromInt(reps));
+        try out.print("  {s:<30} {d:>4} a token {d:>8.3} ms\n", .{ r.k, r.t.n / reps, r.t.ms / @as(f64, @floatFromInt(reps)) });
+    }
+    gpa.free(segs);
+    const host = ms(sg.wall - sg.moe, reps) - waited;
+    try out.print("  host between segments: {d:.3} ms a token, {d:.1} us a wait\n", .{ host, host * 1e3 / @as(f64, @floatFromInt(sg.waits)) });
+
+    // each kernel timed with events (graphs off, launches queued behind a spin)
+    prof.on = true;
+    prof.reset();
+    const preps = 8;
+    _ = try steps(&model, &st, preps, 4);
+    prof.on = false;
+    prof.collect();
+    const rows = try prof.entries(gpa);
+    defer gpa.free(rows);
+    var kb: [32]u8 = undefined;
+    const head_key = try std.fmt.bufPrint(&kb, " {d}x", .{vocab});
+    var gpu_ms: f64 = 0;
+    var est: f64 = 0;
+    var lost: f64 = 0;
+    try out.writeAll("kernel (a token, this rig)                calls     us     MB  %peak  40L:us  over\n");
+    for (rows) |r| {
+        if (r.t.n == 0 or std.mem.startsWith(u8, r.k, "graph")) continue;
+        const t = r.t.ms / preps;
+        gpu_ms += t;
+        const mb = bytesOf(r.k) / 1e6 * @as(f64, @floatFromInt(r.t.n)) / preps;
+        const scale = if (std.mem.indexOf(u8, r.k, head_key) != null) full_vocab / @as(f64, @floatFromInt(vocab)) else 40 / f_l;
+        const floor = mb / peak_gbs; // ms at full bandwidth
+        est += t * scale;
+        lost += (t - floor) * scale;
+        try out.print("  {s:<40} {d:>5} {d:>6.1} {d:>6.1} {d:>6.0} {d:>7.0} {d:>5.0}\n", .{ r.k, r.t.n / preps, t * 1e3, mb, if (mb > 0) 100 * floor / t else 0, t * scale * 1e3, (t - floor) * scale * 1e3 });
+    }
+    try out.print("kernels {d:.3} ms a token here; 40 layers and the full lm_head ~{d:.2} ms, {d:.2} of it above the bandwidth floor\n", .{ gpu_ms, est, lost });
+    return 0;
+}
+
+/// Weight (and GDN state) bytes a launch reads, from its profile key; 0 if unknown.
+fn bytesOf(k: []const u8) f64 {
+    var it = std.mem.tokenizeAny(u8, k, " x");
+    const name = it.next() orelse return 0;
+    const r = std.fmt.parseInt(usize, it.next() orelse "", 10) catch 0;
+    const c = std.fmt.parseInt(usize, it.next() orelse "", 10) catch 0;
+    if (std.mem.indexOf(u8, name, "q8") != null and c > 0) return @floatFromInt(r * Gpu.q8RowBytes(c));
+    if (std.mem.endsWith(u8, name, "bf16") and c > 0) return @floatFromInt(r * c * 2);
+    if (std.mem.eql(u8, name, "k_gdn_conv_head1n")) return 2 * 32 * 128 * 128 * 4; // state in and out
+    return 0;
+}

@@ -70,7 +70,7 @@ const Moe = moe.Moe;
 const Ple = ple.Ple;
 const rowq = @import("../quant/rowq.zig");
 
-const Layer = struct {
+pub const Layer = struct {
     kind: LayerKind,
     attn_hc: Hyper,
     mlp_hc: Hyper,

@@ -103,7 +103,7 @@ pub const State = struct {
     /// Wall time in the per-token parts of prefill: attention, GDN recurrence, PLE.
     prof: struct { attn: u64 = 0, gdn: u64 = 0, ple: u64 = 0, hyper: u64 = 0, moe: u64 = 0 } = .{},
     /// Wall time per part of single-token steps (GPU calls included in each part).
-    step_prof: struct { ple: u64 = 0, mixer: u64 = 0, hyper: u64 = 0, moe: u64 = 0 } = .{},
+    step_prof: struct { ple: u64 = 0, mixer: u64 = 0, hyper: u64 = 0, moe: u64 = 0, wait: u64 = 0, fill: u64 = 0 } = .{},
     /// The GPU trunk, for prefill's GDN recurrence (always set when there is one; `dev` is
     /// what decode uses and the session switches it).
     trunk: ?*@import("devstep.zig").Dev = null,

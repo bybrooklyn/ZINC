@@ -87,6 +87,8 @@ pub const Gpu = struct {
     k8: ?[3]hal.Func = null, // k_quant_x, mv_warp_q8q8, mv_block_q8q8 (looked up once)
     params: std.AutoHashMapUnmanaged(hal.Func, Params) = .empty, // sizes for graph records
     cache: ?*tcache.Cache = null, // the converted trunk on disk, during gpu_opt.setup
+    waiting: bool = false, // segEnd called by get (profiles tell such segments apart)
+    k_spin: hal.Func = null,
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
@@ -498,6 +500,14 @@ pub const Gpu = struct {
     /// End the current segment: launch its graph (recorded now, or replayed if its launches
     /// match), or issue the buffered launches if they changed.
     pub fn segEnd(self: *Gpu) !void {
+        prof.primed = false;
+        if (self.mode == .direct) return self.pend.clearRetainingCapacity();
+        const r = if (prof.segs) prof.segBefore(self.stream) else null;
+        defer prof.segAfter(r, self.waiting, self.stream);
+        return self.segRun();
+    }
+
+    fn segRun(self: *Gpu) !void {
         defer self.pend.clearRetainingCapacity();
         switch (self.mode) {
             .direct => return,
@@ -537,6 +547,8 @@ pub const Gpu = struct {
 
     /// VRAM -> host; waits for everything queued before it.
     pub fn get(self: *Gpu, data: []f32, d: hal.DevPtr) !void {
+        self.waiting = true;
+        defer self.waiting = false;
         try self.segEnd();
         const t0 = now();
         defer self.busy_ns += now() - t0;
@@ -546,12 +558,13 @@ pub const Gpu = struct {
         try B.download(std.mem.sliceAsBytes(data), d, self.stream);
         try B.syncStream(self.stream);
         self.trips += 1;
-        if (prof.on) prof.collect();
+        if (prof.on or prof.segs) prof.collect();
     }
 
     pub fn launch(self: *Gpu, f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, params: []?*anyopaque) !void {
         self.launches += 1;
         if (prof.on) {
+            if (!prof.primed) try self.spin();
             const r = prof.before(f, grid, self.stream);
             defer prof.after(r, self.stream);
             return B.launch(f, grid, block, smem, self.stream, params);
@@ -579,6 +592,15 @@ pub const Gpu = struct {
         self.sig = h.final();
         if (self.mode == .capturing) return B.launch(f, grid, block, smem, self.stream, params);
         try self.pend.append(self.gpa, pl);
+    }
+
+    /// Queue a 500 us spin so the launches after it queue up behind it (ZINC_GPU_PROF=1).
+    fn spin(self: *Gpu) !void {
+        if (self.k_spin == null) self.k_spin = try self.func("k_spin");
+        var ns: u64 = 500_000;
+        var p = [_]?*anyopaque{&ns};
+        try B.launch(self.k_spin, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, self.stream, &p);
+        prof.primed = true;
     }
 
     /// Copy each parameter at its PTX size (zero-extended) and hash its size and bytes.
