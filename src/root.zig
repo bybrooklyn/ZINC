@@ -60,6 +60,7 @@ pub const ple_extract_cmd = @import("cli/ple_extract.zig");
 pub const mtp_accept_cmd = @import("cli/mtp_accept.zig");
 pub const gpu_bench = @import("cli/gpu_bench.zig");
 pub const expert_bench = @import("cli/expert_bench.zig");
+pub const prefetch_bench = @import("cli/prefetch_bench.zig");
 pub const mtp_bench = @import("cli/mtp_bench.zig");
 pub const vision_check = @import("cli/vision_check.zig");
 pub const plan_cmd = @import("cli/plan.zig");

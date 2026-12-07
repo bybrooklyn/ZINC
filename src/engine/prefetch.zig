@@ -17,7 +17,7 @@ const rs = @import("route_stats.zig");
 pub const max_k = 16; // predicted experts kept (top-16 recall is logged)
 const max_e = 1024;
 const max_h = 8192;
-const unit = 64 << 10; // bytes a helper claims at a time
+const unit = 16 << 10; // bytes a helper claims at a time (a cancel waits for at most one)
 const max_ranges = 4 * max_k;
 const window = 32; // tokens between hit-rate checks
 const probe = 16; // paused: predict one token in this many
@@ -25,7 +25,7 @@ const probe = 16; // paused: predict one token in this many
 pub const Mode = enum { load, hint };
 
 /// threads 0: predict on the caller, touch nothing (stats only).
-pub const Opts = struct { threads: usize = 3, mode: Mode = .load, min_pct: u32 = 40, stats: bool = false };
+pub const Opts = struct { threads: usize = 3, mode: Mode = .load, min_pct: u32 = 50, stats: bool = false };
 
 /// The byte ranges of a layer's experts `sel`: gate_up planes and scales, down data and scales.
 pub fn ranges(l: bpx.Layer, sel: []const u32, out: [][]const u8) usize {
@@ -59,7 +59,10 @@ pub fn touch(b: []const u8, mode: Mode) u64 {
 
 /// The top out.len experts of router times x, best first.
 pub fn predict(router: Mat, x: []const f32, logits: []f32, out: []u32) void {
-    mat.matvec(router, x, logits);
+    if (router.enc == .bf16 and router.cols % 32 == 0) {
+        const w: [*]align(1) const u16 = @ptrCast(router.data.ptr);
+        for (logits, 0..) |*l, r| l.* = dotBf16(w + r * router.cols, x);
+    } else mat.matvec(router, x, logits);
     math.selectTopK(logits, out);
     std.mem.sort(u32, out, logits, struct {
         fn f(l: []f32, a: u32, b: u32) bool {
@@ -161,8 +164,7 @@ pub const Ahead = struct {
     /// prediction, cancel its prefetch, and ask for the next layer's (`given`, else
     /// predicted from x; layer 0 gets this token's layer 0).
     pub fn handoff(a: *Ahead, li: usize, x: ?[]const f32, given: ?[]const u32, sel: []const u32) void {
-        const g = a.gen.fetchAdd(1, .seq_cst) + 1;
-        a.bump();
+        const g = a.cancel();
         if (li == 0) a.token();
         a.score(li, sel);
         if (!(a.on or a.o.stats or a.tokens % probe == 0)) return;
@@ -185,6 +187,13 @@ pub const Ahead = struct {
         a.lock.store(false, .release);
         a.post.store(g, .release);
         a.io.futexWake(u32, &a.post.raw, 1);
+    }
+
+    /// Stop the touching in flight; the new gen.
+    pub fn cancel(a: *Ahead) u32 {
+        const g = a.gen.fetchAdd(1, .seq_cst) + 1;
+        a.bump();
+        return g;
     }
 
     /// Layer li's experts ran: the predicted ones may be read now.
@@ -310,6 +319,21 @@ pub const Ahead = struct {
         }
     }
 };
+
+/// A bf16 row times x, 32 at a time (~5x mat.matvec here: 25 us for 256 x 2048, cold).
+fn dotBf16(w: [*]align(1) const u16, x: []const f32) f32 {
+    const V = @Vector(16, f32);
+    var a0: V = @splat(0);
+    var a1: V = @splat(0);
+    var i: usize = 0;
+    while (i < x.len) : (i += 32) {
+        const v0: @Vector(16, u32) = @as(@Vector(16, u16), w[i..][0..16].*);
+        const v1: @Vector(16, u32) = @as(@Vector(16, u16), w[i + 16 ..][0..16].*);
+        a0 += @as(V, @bitCast(v0 << @splat(16))) * @as(V, x[i..][0..16].*);
+        a1 += @as(V, @bitCast(v1 << @splat(16))) * @as(V, x[i + 16 ..][0..16].*);
+    }
+    return @reduce(.Add, a0 + a1);
+}
 
 /// predict into all of pr (no expert past the router's count).
 fn predictAll(router: Mat, x: []const f32, logits: []f32, pr: []u32) void {

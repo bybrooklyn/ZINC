@@ -8,8 +8,11 @@ const Mat = @import("mat.zig").Mat;
 const safetensors = @import("../pack/safetensors.zig");
 
 test "predict picks the router's top experts, best first" {
+    inline for (.{ 96, 128 }) |H| try predictCase(H); // matvec, then the bf16 kernel
+}
+
+fn predictCase(comptime H: usize) !void {
     const E = 64;
-    const H = 96;
     var prng = std.Random.DefaultPrng.init(5);
     const r = prng.random();
     var w: [E * H]u16 = undefined;
