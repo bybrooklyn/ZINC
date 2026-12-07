@@ -27,6 +27,9 @@ listed separately; nothing below is claimed faster until measured.
 | TOK-05 (dangling reverse-map keys) | fixed |
 | TOK-02 (unknown bytes dropped) | deferred: real byte-level vocabularies have every byte; the patch breaks the server test's toy vocabulary |
 | API-01, API-02, API-05 (Host/Origin, Content-Length, connection cap, sampler NaN/inf) | fixed |
+| API-03 (deadlines, cancellation, auth) | fixed: whole-request read deadline (`--read-timeout`, 60 s, 408); model-queue cap (`--queue-timeout`, 600 s, 503/529 + Retry-After), queued clients that leave are dropped; buffered replies check the client between prefill chunks; optional `--api-key`. Open: output backpressure limits, TCP half-close detection (only HUP/write errors cancel) |
+| API-04 (per-request sampling) | PRNG part fixed: every request reseeds (its `seed`, else fresh entropy); settings never carry over (tested). Per-client KV/GDN state and prefix-sharing scope still open |
+| API-07 (compatibility tests) | started: malformed UTF-8 bodies (400), characters split across tokens (whole; a reply cut inside one gives U+FFFD), disconnect mid-stream for all three APIs |
 | Buffered OpenAI SSE dropped tool calls (found during the audit work) | fixed |
 | xcache rows misaligned at 128 columns (found while testing ZIR) | fixed: rows padded to 8 bytes |
 | xcache fills shifted CUDA graph segments (found on the real model: 1725 re-recordings in 120 tokens) | fixed: fills run after the step; 0 re-recorded since |
