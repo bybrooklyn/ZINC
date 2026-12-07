@@ -826,9 +826,12 @@ test "MTP over reused prompts: the cache matches a fresh head after extends and 
     try mtp.init(gpa, &model);
     defer mtp.deinit(gpa);
 
-    var s = try Session.init(gpa, &model, null);
+    const pool = try model_zig.Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    mtp.head.setPool(pool); // as gen and serve run it
+    var s = try Session.init(gpa, &model, pool);
     defer s.deinit();
-    s.st.prefill_chunk = 3;
+    s.st.prefill_chunk = 5; // 4 head entries a chunk: attention's batched path
     s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 3 };
     var plain = try Session.init(gpa, &model, null);
     defer plain.deinit();
@@ -838,16 +841,18 @@ test "MTP over reused prompts: the cache matches a fresh head after extends and 
     try prompt.appendSlice(gpa, &.{ 11, 22, 33, 44, 55, 66, 77 });
     var reuse: usize = 0;
     // 0: fresh; 1: extends the history (reply included); 2: repeats prompt 1 with another
-    // rendering of the reply (snapshot restore); 3: max_tokens 1 (no speculation), then 4
-    // extends it
-    for (0..5) |turn| {
-        const max_tokens: usize = if (turn == 3) 1 else 9;
+    // rendering of the reply (snapshot restore); 3: traced, so stepped and not speculated;
+    // 4: max_tokens 1; 5 extends it
+    var trace: model_zig.Trace = .{};
+    for (0..6) |turn| {
+        const max_tokens: usize = if (turn == 4) 1 else 9;
+        s.st.trace = if (turn == 3) &trace else null;
         const got = try s.generate(gpa, prompt.items, max_tokens, null, .{});
         defer gpa.free(got);
         const want = try plain.generate(gpa, prompt.items, max_tokens, null, .{});
         defer gpa.free(want);
         try testing.expectEqualSlices(u32, want, got);
-        try testing.expect(got.len > 0);
+        try testing.expect(got.len >= @min(max_tokens, 2)); // a reply consumed, so restores cut back
         try testing.expectEqual(reuse, s.reused_tokens);
         try testing.expectEqual(@as(usize, 0), mtp.drafter.base);
         try expectStepwiseHead(gpa, &model, &mtp, s.history.items, got[got.len - 1]);
@@ -900,10 +905,14 @@ test "a prefill cut off by a departed client resumes on the retry" {
     var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
     defer model.deinit();
     const prompt = [_]u32{ 11, 22, 33, 44, 55, 66, 77, 88, 99, 100 };
+    var mtp: TinyMtp = undefined;
+    try mtp.init(gpa, &model);
+    defer mtp.deinit(gpa);
 
     var s = try Session.init(gpa, &model, null);
     defer s.deinit();
     s.st.prefill_chunk = 3;
+    s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 2 };
     const Gone = struct {
         fn f(_: *anyopaque) anyerror!void {
             return error.ClientDisconnected;
@@ -923,6 +932,9 @@ test "a prefill cut off by a departed client resumes on the retry" {
     const want = try fresh.generate(gpa, &prompt, 4, null, .{});
     defer gpa.free(want);
     try testing.expectEqualSlices(u32, want, got);
+    // the head took the kept chunk before the hook failed, so the retry extended it
+    try testing.expectEqual(@as(usize, 0), mtp.drafter.base);
+    try expectStepwiseHead(gpa, &model, &mtp, s.history.items, got[got.len - 1]);
 }
 
 test "a long prompt's state comes back from disk in a fresh session" {
