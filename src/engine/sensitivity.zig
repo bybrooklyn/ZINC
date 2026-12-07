@@ -6,14 +6,24 @@ const state = @import("state.zig");
 const qmat = @import("qmat.zig");
 const quantize = @import("quantize.zig");
 const rowq = @import("../quant/rowq.zig");
+const shifter = @import("../quant/shifter.zig");
+const nvfp4 = @import("../kv/nvfp4.zig");
 const Tensor = @import("checkpoint.zig").Tensor;
 
+/// Fake-quant formats. nvfp4: E2M1 values, one E4M3 scale per 16, one tensor scale. sq4: the
+/// repo preset sq4-g8-a1s1-v1 with a per-row BF16 scale only (no H512, no channel scales).
 pub const Precision = enum {
     ternary,
     q2,
     q3,
     q4,
     q8,
+    nvfp4,
+    sq4,
+
+    const sq4_fit = shifter.Fit.init(shifter.Format.sq4_g8a1s1);
+    /// Screening error added for a shape a format cannot take: far above any screen threshold.
+    const unsupported_error: f64 = 1e30;
 
     fn format(p: Precision) qmat.Format {
         return switch (p) {
@@ -21,36 +31,65 @@ pub const Precision = enum {
             .q2 => .{ .bits = 2, .levels = 4 },
             .q3 => .{ .bits = 3, .levels = 8 },
             .q4 => .{ .bits = 4, .levels = 16 },
-            .q8 => unreachable,
+            .q8, .nvfp4, .sq4 => unreachable,
         };
     }
 
     fn rowBytes(p: Precision, cols: usize) usize {
-        return if (p == .q8) rowq.Codec.q8g128.rowBytes(cols) else p.format().rowBytes(cols);
+        return switch (p) {
+            .q8 => rowq.Codec.q8g128.rowBytes(cols),
+            .nvfp4 => cols / 2 + cols / nvfp4.blk,
+            .sq4 => cols / 2 + cols / shifter.block_elements + 2,
+            else => p.format().rowBytes(cols),
+        };
     }
 
-    fn dequantize(p: Precision, original: []const f32, output: []f32) void {
-        if (p == .q8) {
-            var at: usize = 0;
-            while (at < original.len) : (at += 128) {
-                const end = @min(at + 128, original.len);
-                var raw: [130]u8 = undefined;
-                const bytes = raw[0 .. end - at + 2];
-                rowq.encodeRow(.q8g128, original[at..end], bytes);
-                rowq.decodeRow(.q8g128, bytes, output[at..end]);
-            }
-        } else {
-            const fmt = p.format();
-            var at: usize = 0;
-            while (at < original.len) : (at += fmt.group) {
-                const end = @min(at + fmt.group, original.len);
-                var codes: [64]u8 = undefined;
-                var scales: [1]f16 = undefined;
-                _ = quantize.rowCodes(fmt, quantize.rtn, original[at..end], &codes, &scales);
-                for (output[at..end], codes[0 .. end - at]) |*v, c| {
-                    v.* = @as(f32, scales[0]) * quantize.qval(c, fmt.levels);
+    /// Whether the format's blocks divide the row. Unsupported groups are never selected.
+    pub fn supports(p: Precision, cols: usize) bool {
+        return switch (p) {
+            .nvfp4 => cols % nvfp4.blk == 0,
+            .sq4 => cols % shifter.block_elements == 0,
+            else => true,
+        };
+    }
+
+    /// Reconstruct one row. scale is the NVFP4 tensor scale; cand and ones are scratch and an
+    /// all-ones row of the same length. Only called where supports() holds.
+    fn dequantize(p: Precision, original: []const f32, output: []f32, scale: f32, cand: []f32, ones: []const f32) void {
+        switch (p) {
+            .q8 => {
+                var at: usize = 0;
+                while (at < original.len) : (at += 128) {
+                    const end = @min(at + 128, original.len);
+                    var raw: [130]u8 = undefined;
+                    const bytes = raw[0 .. end - at + 2];
+                    rowq.encodeRow(.q8g128, original[at..end], bytes);
+                    rowq.decodeRow(.q8g128, bytes, output[at..end]);
                 }
-            }
+            },
+            .nvfp4 => {
+                var at: usize = 0;
+                while (at < original.len) : (at += nvfp4.blk) {
+                    var q: [nvfp4.blk / 2]u8 = undefined;
+                    var s: [1]u8 = undefined;
+                    nvfp4.encode(original[at..][0..nvfp4.blk], scale, &q, &s);
+                    nvfp4.decode(&q, &s, scale, output[at..][0..nvfp4.blk]);
+                }
+            },
+            .sq4 => sq4_fit.row(original, ones[0..original.len], cand[0..original.len], output),
+            .ternary, .q2, .q3, .q4 => {
+                const fmt = p.format();
+                var at: usize = 0;
+                while (at < original.len) : (at += fmt.group) {
+                    const end = @min(at + fmt.group, original.len);
+                    var codes: [64]u8 = undefined;
+                    var scales: [1]f16 = undefined;
+                    _ = quantize.rowCodes(fmt, quantize.rtn, original[at..end], &codes, &scales);
+                    for (output[at..end], codes[0 .. end - at]) |*v, c| {
+                        v.* = @as(f32, scales[0]) * quantize.qval(c, fmt.levels);
+                    }
+                }
+            },
         }
     }
 };
@@ -104,6 +143,10 @@ pub const Probe = struct {
     scores: []Screen,
     selected: []?Precision,
     screening: bool = false,
+    groups: []const Group,
+    /// NVFP4 tensor scale per group, NaN until first use.
+    scales: []f32,
+    ones: []f32,
 
     pub fn init(a: std.mem.Allocator, groups: []const Group, scores: []Screen, threads: usize) !Probe {
         const ranges = try a.alloc(Range, groups.len);
@@ -116,14 +159,37 @@ pub const Probe = struct {
         std.mem.sort(Range, ranges, {}, Range.less);
         const selected = try a.alloc(?Precision, groups.len);
         @memset(selected, null);
+        const scales = try a.alloc(f32, groups.len);
+        @memset(scales, std.math.nan(f32));
+        const ones = try a.alloc(f32, width);
+        @memset(ones, 1);
         return .{
             .ranges = ranges,
-            .scratch = try a.alloc(f32, try std.math.mul(usize, width, 2 * threads)),
+            .scratch = try a.alloc(f32, try std.math.mul(usize, width, 3 * threads)),
             .width = width,
             .tasks = threads,
             .scores = scores,
             .selected = selected,
+            .groups = groups,
+            .scales = scales,
+            .ones = ones,
         };
+    }
+
+    /// NVFP4 tensor scale of group i: amax over the whole checkpoint tensor / (6 * 448). Computed
+    /// once, on the calling thread, from the mapped BF16 bytes.
+    fn scale(p: *Probe, i: usize) f32 {
+        if (std.math.isNan(p.scales[i])) {
+            const data = p.groups[i].tensor.data;
+            var amax: f32 = 0;
+            var at: usize = 0;
+            while (at + 2 <= data.len) : (at += 2) {
+                const bits: u32 = std.mem.readInt(u16, data[at..][0..2], .little);
+                amax = @max(amax, @abs(@as(f32, @bitCast(bits << 16))));
+            }
+            p.scales[i] = amax / (6 * 448.0);
+        }
+        return p.scales[i];
     }
 
     pub fn hook(p: *Probe) state.WeightProbe {
@@ -166,6 +232,7 @@ pub const Probe = struct {
             .rows_per_task = std.math.divCeil(usize, m.rows, tasks) catch unreachable,
             .sums = sums[0..tasks],
             .precision = precision,
+            .scale = p.scale(i),
         };
         if (st.pool) |pool| pool.run(tasks, &job, Projection.run) else for (0..tasks) |t| Projection.run(&job, t);
         if (p.screening) for (job.sums) |s| p.scores[i].add(s);
@@ -176,15 +243,20 @@ pub const Probe = struct {
         const p: *Probe = @ptrCast(@alignCast(ctx));
         const i = p.group(m) orelse return;
         const output = p.scratch[0..y.len];
+        const cand = p.scratch[2 * p.width ..][0..y.len];
         if (p.screening) {
             const s = &p.scores[i];
             for (y) |v| s.signal += square(v);
             for (precisions, &s.errors) |q, *err| {
-                q.dequantize(y, output);
+                if (!q.supports(y.len)) {
+                    err.* += Precision.unsupported_error;
+                    continue;
+                }
+                q.dequantize(y, output, p.scale(i), cand, p.ones[0..y.len]);
                 for (y, output) |want, got| err.* += square(@as(f64, want) - got);
             }
         } else if (p.selected[i]) |q| {
-            q.dequantize(y, output);
+            q.dequantize(y, output, p.scale(i), cand, p.ones[0..y.len]);
             @memcpy(y, output);
         }
     }
@@ -203,24 +275,31 @@ const Projection = struct {
     rows_per_task: usize,
     sums: []Screen,
     precision: ?Precision,
+    scale: f32,
 
     fn run(ctx: *anyopaque, task: usize) void {
         const job: *Projection = @ptrCast(@alignCast(ctx));
         const m = job.m;
-        const workspace = job.probe.scratch[task * 2 * job.probe.width ..];
+        const workspace = job.probe.scratch[task * 3 * job.probe.width ..];
         const original = workspace[0..m.cols];
         const output = workspace[m.cols..][0..m.cols];
+        const cand = workspace[2 * job.probe.width ..][0..m.cols];
+        const ones = job.probe.ones[0..m.cols];
         const start = task * job.rows_per_task;
         var s: Screen = .{};
         for (start..@min(m.rows, start + job.rows_per_task)) |r| {
             m.row(r, original);
             if (job.precision) |q| {
-                q.dequantize(original, output);
+                q.dequantize(original, output, job.scale, cand, ones);
                 for (0..job.n) |t| job.y[t * m.rows + r] = dot(output, job.x[t * m.cols ..][0..m.cols]);
             } else {
                 for (0..job.n) |t| s.signal += square(job.y[t * m.rows + r]);
                 for (precisions, &s.errors) |q, *err| {
-                    q.dequantize(original, output);
+                    if (!q.supports(m.cols)) {
+                        err.* += Precision.unsupported_error;
+                        continue;
+                    }
+                    q.dequantize(original, output, job.scale, cand, ones);
                     for (0..job.n) |t| {
                         const got = dot(output, job.x[t * m.cols ..][0..m.cols]);
                         err.* += square(@as(f64, job.y[t * m.rows + r]) - got);

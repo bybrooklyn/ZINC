@@ -128,6 +128,21 @@ pub fn build(b: *std.Build) void {
     gptq_bench.root_module.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
     b.step("bench-gptq", "Time GPTQ of synthetic experts at the real shapes").dependOn(&b.addRunArtifact(gptq_bench).step);
 
+    const weight_error_bench = b.addExecutable(.{
+        .name = "bench-weight-error",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_weight_error.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const weight_error_run = b.addRunArtifact(weight_error_bench);
+    if (b.option([]const u8, "weight-error-args", "Arguments for bench-weight-error, split on spaces")) |raw| {
+        var it = std.mem.tokenizeScalar(u8, raw, ' ');
+        while (it.next()) |arg| weight_error_run.addArg(arg);
+    }
+    b.step("bench-weight-error", "Relative weight error of int8, int4, NVFP4 and SQ4 on checkpoint matrices").dependOn(&weight_error_run.step);
+
     const filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this") orelse &.{};
     const tests = b.addTest(.{ .root_module = lib, .filters = filters });
     b.step("test", "Run unit, property, and oracle tests").dependOn(&b.addRunArtifact(tests).step);
