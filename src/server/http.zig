@@ -44,6 +44,10 @@ pub const ServerConfig = struct {
     chat: chat.Options = .{},
     /// The vision encoder, when the model has one and it loaded (images are refused without).
     vision: ?*const engine.vision.Vision = null,
+    /// Images are resized to at most this many pixels (--image-max-pixels).
+    image_max_pixels: usize = engine.image.default_max_pixels,
+    /// The last few encoded images (chats resend theirs every turn).
+    image_cache: ?*engine.vision_input.Cache = null,
     /// With io, connections get their own threads and generation takes `model_lock`,
     /// so health checks and model lists answer while a long prompt is prefilled.
     io: ?std.Io = null,
@@ -132,6 +136,11 @@ fn doneWith(cfg: ServerConfig) void {
 fn cpuPool(cfg: ServerConfig) ?*engine.Pool {
     if (cfg.slots) |sl| return sl.settings.pool;
     return if (cfg.loaded_model) |lm| lm.st.pool else null;
+}
+
+fn gpuOf(cfg: ServerConfig) ?*engine.Gpu {
+    if (cfg.slots) |sl| return sl.settings.gpu;
+    return if (cfg.loaded_model) |lm| lm.st.gpu else null;
 }
 
 /// Streams send a keep-alive between prefill chunks: agents drop a stream that sends no
@@ -717,6 +726,7 @@ const Prompt = struct {
     ids: []u32,
     thinking: bool,
     images: [][]u8 = &.{}, // base64, one per <|image_pad|> in ids
+    headers_sent: bool = false, // a stream's headers went out before the image encode
 
     fn deinit(p: Prompt, alloc: std.mem.Allocator) void {
         alloc.free(p.ids);
@@ -725,19 +735,68 @@ const Prompt = struct {
     }
 };
 
+fn imageOpts(cfg: ServerConfig, hook: ?engine.Hook) engine.vision_input.Opts {
+    return .{ .pool = cpuPool(cfg), .gpu = gpuOf(cfg), .hook = hook, .max_pixels = cfg.image_max_pixels, .cache = cfg.image_cache };
+}
+
+/// Decode and resize the prompt's images: a bad one is refused here, before any encoding.
+fn planImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *const Prompt) !?engine.vision_input.Plan {
+    if (prompt.images.len == 0) return null;
+    const v = cfg.vision orelse return error.NoVision;
+    const pad = tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision;
+    return try engine.vision_input.plan(alloc, v, prompt.ids, pad, prompt.images, imageOpts(cfg, null));
+}
+
 /// Encode the prompt's images (under the model lock) and expand each pad to its patch count.
 /// Null when there are none; deinit the result after the request (the session's images
 /// point into it).
 fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt) !?engine.vision_input.Out {
-    if (prompt.images.len == 0) return null;
-    const v = cfg.vision orelse return error.NoVision;
-    var vis = try engine.vision_input.prepare(alloc, v, cpuPool(cfg), prompt.ids, tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision, prompt.images);
+    var p = try planImages(alloc, cfg, tok, prompt) orelse return null;
+    defer p.deinit(alloc);
+    return try encodeImages(alloc, cfg, tok, prompt, &p, null);
+}
+
+/// withImages after planImages; `hook` runs after each encoder layer.
+fn encodeImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt, p: *engine.vision_input.Plan, hook: ?engine.Hook) !engine.vision_input.Out {
+    const pad = tok.special_to_id.get("<|image_pad|>").?;
+    var vis = try engine.vision_input.run(alloc, cfg.vision.?, p, prompt.ids, pad, imageOpts(cfg, hook));
     errdefer vis.deinit(alloc);
     const expanded = try alloc.dupe(u32, vis.ids);
     alloc.free(prompt.ids);
     prompt.ids = expanded;
     return vis;
 }
+
+/// A stream's progress while its images are encoded: llama.cpp's prompt_progress for clients
+/// that ask (return_progress; its UI shows a percentage), else the usual keep-alive.
+const ImageProgress = struct {
+    ka: KeepAlive,
+    progress: bool,
+    done: usize = 0,
+    total: usize = 0,
+    t0: i64,
+
+    fn f(ctx: *anyopaque) anyerror!void {
+        const p: *ImageProgress = @ptrCast(@alignCast(ctx));
+        if (!p.progress) return keepAlive(@ptrCast(&p.ka));
+        try checkConnection(p.ka.fd);
+        var buf: [160]u8 = undefined;
+        try writeAll(p.ka.fd, try std.fmt.bufPrint(&buf, "data: {{\"choices\":[],\"prompt_progress\":{{\"total\":{d},\"cache\":0,\"processed\":{d},\"time_ms\":{d}}}}}\n\n", .{ p.total, p.done, nowMs() - p.t0 }));
+    }
+
+    fn layer(ctx: *anyopaque) anyerror!void {
+        const p: *ImageProgress = @ptrCast(@alignCast(ctx));
+        p.done += 1;
+        return f(ctx);
+    }
+};
+
+fn wantsProgress(root: ?std.json.ObjectMap) bool {
+    const v = (root orelse return false).get("return_progress") orelse return false;
+    return v == .bool and v.bool;
+}
+
+const sse_headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
 
 /// Request body -> prompt token ids. `thinking` says the prompt ends inside an open <think>.
 fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options) !Prompt {
@@ -952,7 +1011,7 @@ const ChatFailure = struct {
             error.UnsupportedContent => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported content: images must be base64 data (no remote URLs); no audio or files"),
             error.NoVision => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "this server was started without the vision encoder"),
             error.InvalidImage, error.BadImage => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "the image could not be decoded (PNG or JPEG, base64)"),
-            error.ImageTooLarge => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "the image is too large"),
+            error.ImageTooLarge => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "the image is too large (at most 8192 pixels a side, 16.7 million in all)"),
             error.InvalidToolArguments => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "tool call arguments must be a JSON object"),
             error.UnsupportedRole => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported message role"),
             error.EmptyPrompt => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "prompt contains no tokens"),
@@ -1175,7 +1234,7 @@ fn toolsValue(arena: std.mem.Allocator, api: chat.Api, root: ?std.json.ObjectMap
 }
 
 fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams, namespaces: []const []const u8) !void {
-    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    if (!prompt.headers_sent) try writeAll(fd, sse_headers);
     const ka: KeepAlive = .{ .fd = fd, .api = .responses };
     setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
@@ -1240,7 +1299,7 @@ const ChatTimings = struct {
 };
 
 fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
-    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    if (!prompt.headers_sent) try writeAll(fd, sse_headers);
     const ka: KeepAlive = .{ .fd = fd, .api = .openai };
     setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
@@ -1381,7 +1440,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
 }
 
 fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
-    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    if (!prompt.headers_sent) try writeAll(fd, sse_headers);
     const ka: KeepAlive = .{ .fd = fd, .api = .anthropic };
     setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
@@ -1760,19 +1819,34 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
             return;
         };
         defer prompt.deinit(alloc);
-        var vis = withImages(alloc, cfg, tok, &prompt) catch |err| {
+        var plan = planImages(alloc, cfg, tok, &prompt) catch |err| {
             reportChatFailure(fd, api.?, err, false);
             return;
         };
+        defer if (plan) |*p| p.deinit(alloc);
+        // an encode takes seconds (minutes on the CPU): headers first, then progress
+        var prog: ImageProgress = .{ .ka = .{ .fd = fd, .api = api_now }, .progress = api_now == .openai and wantsProgress(req_root), .t0 = nowMs() };
+        if (plan) |p| if (p.work() > 0) {
+            writeAll(fd, sse_headers) catch return;
+            prompt.headers_sent = true;
+            prog.total = cfg.vision.?.c.depth * p.ones.len;
+            ImageProgress.f(&prog) catch return; // at once: the client sees the stream start
+        };
+        const hs = prompt.headers_sent;
+        const hook: ?engine.Hook = if (hs) .{ .ctx = &prog, .f = ImageProgress.layer } else null;
+        var vis: ?engine.vision_input.Out = if (plan) |*p| encodeImages(alloc, cfg, tok, &prompt, p, hook) catch |err| {
+            reportChatFailure(fd, api.?, err, hs);
+            return;
+        } else null;
         defer if (vis) |*o| o.deinit(alloc);
         const lm = sessionFor(cfg, prompt.ids, if (vis) |o| o.images else &.{}) catch |err| {
-            reportChatFailure(fd, api.?, err, false);
+            reportChatFailure(fd, api.?, err, hs);
             return;
         };
         defer doneWith(cfg);
         defer lm.images = &.{};
         if (prompt.ids.len == 0 or prompt.ids.len >= lm.max_context) {
-            reportChatFailure(fd, api.?, if (prompt.ids.len == 0) error.EmptyPrompt else error.ContextTooLong, false);
+            reportChatFailure(fd, api.?, if (prompt.ids.len == 0) error.EmptyPrompt else error.ContextTooLong, hs);
             return;
         }
         var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
@@ -1780,7 +1854,7 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
         reseed(cfg, lm, gp.seed);
         const active = constrain(alloc, cfg, lm, tok, api_now, req_root, prompt.thinking) catch |err| {
-            reportChatFailure(fd, api_now, err, false);
+            reportChatFailure(fd, api_now, err, hs);
             return;
         };
         defer unconstrain(alloc, lm, active);
@@ -2948,4 +3022,5 @@ test "streamed requests with a forced tool are constrained too" {
 
 test {
     _ = @import("grammar_http_test.zig");
+    _ = @import("vision_http_test.zig");
 }
