@@ -49,6 +49,8 @@ listed separately; nothing below is claimed faster until measured.
 
 ## Real-model measurements (2026-12-07, RTX 3070 Ti, 9700X, desktop busy: load ~9, 10 GB in swap)
 
+New figures come from `zn bench model` (`just perf`, `just perf-compare`): fixed prompts, 3 repeats with median and spread, machine facts, and an INVALID mark when the machine was too loaded to say anything about the code (README, "Measuring performance"). History: `~/.zinc/perf/history.jsonl`.
+
 | What | Result |
 |---|---|
 | Decode, 39-token prompt, 200 tokens | CPU attention 50.0-50.4 tok/s; GPU attention 52.6-54.1 tok/s (3 interleaved runs each). Earlier figure: 10-29 tok/s |

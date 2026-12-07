@@ -100,6 +100,14 @@ zig build test --release=fast
 python3 tools/golden/make_golden.py   # regenerate the reference fixture (needs numpy)
 ```
 
+## Measuring performance
+
+`just perf` (`zn bench model`) runs a fixed suite on the real model, 3 times each: decode tok/s after a short prompt and after an 8,192-token one, prefill tok/s at 8K, speculative rounds with `--mtp FILE` or `--spec N`, and KL against `~/.zinc/ref.logits` when it exists (`just kld-ref`). It records the commit, build, CPU, GPU, free RAM and VRAM, the placement plan, where the experts live, major page faults, swap traffic, load average, the governor and the biggest other processes. Each run appends one JSON line to `~/.zinc/perf/history.jsonl`.
+
+A run is marked INVALID, and `zn` exits 2, when the experts stayed file-mapped (it stops before measuring in that case unless you pass `--force`), when the 1-minute load average is above `--max-load` (default: 3/4 of the CPU threads), or when the measured window had more than `--max-majflt` major page faults (1000) or `--max-swap` swapped pages (256). These defaults are first guesses, not calibrated.
+
+`just perf-compare` adds `--compare`. It compares against the last valid record with the same machine and config and flags a regression when a median drops by more than the noise. The noise is the larger of 3%, either run's spread, and the spread of the last 5 records. For KL, a rise above 0.02 counts as a regression. A regression exits with 3. `just perf-dry` runs the whole harness on the tiny model and writes to `~/.zinc/perf/dry.jsonl`.
+
 ## Docs & License
 
 Design notes are in [`docs/`](docs/): mostly the plan, each opening with a dated status of what is built. [`docs/22`](docs/22-roadmap-status.md) tracks the audit backlog.

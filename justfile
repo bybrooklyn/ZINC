@@ -82,6 +82,18 @@ clean:
 bench which="gpu": build
     {{bin}} bench {{which}}
 
+# (real model) the perf suite: decode short/8K, prefill 8K, KL vs ref; appends ~/.zinc/perf/history.jsonl
+perf *flags: build
+    {{bin}} bench model --model {{model}} {{flags}}
+
+# (real model) the perf suite, then the change vs the last valid record on this machine
+perf-compare *flags: build
+    {{bin}} bench model --model {{model}} --compare {{flags}}
+
+# the perf harness end to end on the tiny model (no real model; its own history file)
+perf-dry *flags: build
+    {{bin}} bench model --dry --compare {{flags}}
+
 # (real model) one chat reply; pass extra flags after the message
 gen msg="What is 17 * 3?" *flags: build
     {{bin}} gen --model {{model}} --user "{{msg}}" {{flags}}
