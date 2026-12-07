@@ -106,5 +106,32 @@ fn exact(model: *const Model, m: Mat) bool {
     for (model.layers) |*l| {
         if (m.data.ptr == l.moe.router.data.ptr or m.data.ptr == l.moe.sh_scale.data.ptr) return true;
     }
+    return inClasses(model, m);
+}
+
+/// Q4Z_GPU_EXACT=lm_head,mixer,hyper,gdn,attn,shared,ple: those classes go up as bf16, not
+/// int8 (to measure what int8 costs each).
+fn inClasses(model: *const Model, m: Mat) bool {
+    const v = std.mem.span(std.c.getenv("Q4Z_GPU_EXACT") orelse return false);
+    const p = m.data.ptr;
+    var it = std.mem.splitScalar(u8, v, ',');
+    while (it.next()) |c| {
+        const eq = struct {
+            fn f(a: []const u8, b: []const u8) bool {
+                return std.mem.eql(u8, a, b);
+            }
+        }.f;
+        if (eq(c, "lm_head") and p == model.lm_head.data.ptr) return true;
+        if (eq(c, "mixer") and (p == model.mixer.down.data.ptr or p == model.mixer.up.data.ptr)) return true;
+        for (model.layers) |*l| {
+            if (eq(c, "hyper")) for ([_]*const Hyper{ &l.attn_hc, &l.mlp_hc }) |h| {
+                if (p == h.down.data.ptr or p == h.up.data.ptr or (h.inject != null and p == h.inject.?.data.ptr)) return true;
+            };
+            if (eq(c, "gdn")) if (l.gdn) |g| for ([_]Mat{ g.qkv, g.z, g.a, g.b, g.out }) |x| if (p == x.data.ptr) return true;
+            if (eq(c, "attn")) if (l.attn) |a| for ([_]Mat{ a.q, a.k, a.v, a.o, a.idx }) |x| if (p == x.data.ptr) return true;
+            if (eq(c, "shared")) for ([_]Mat{ l.moe.sh_gate, l.moe.sh_up, l.moe.sh_down }) |x| if (p == x.data.ptr) return true;
+            if (eq(c, "ple")) if (l.ple) |q| for ([_]Mat{ q.key, q.value }) |x| if (p == x.data.ptr) return true;
+        }
+    }
     return false;
 }
