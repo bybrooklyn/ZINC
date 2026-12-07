@@ -436,6 +436,7 @@ test {
     _ = @import("kld.zig");
     _ = @import("matmat.zig");
     _ = @import("bpx.zig");
+    _ = @import("linalg.zig");
     _ = @import("spec.zig");
     _ = @import("prefill_test.zig");
     _ = @import("math.zig");
