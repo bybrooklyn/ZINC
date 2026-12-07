@@ -327,7 +327,7 @@ pub fn formatOpenAiSse(alloc: std.mem.Allocator, raw_model_output: []const u8) !
                 .tool_call => {
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
                     defer tc.deinit(self.alloc);
-                    var buf: [64]u8 = undefined;
+                    var buf: [256]u8 = undefined;
                     const head = std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_q4z_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ self.tool_idx, self.tool_idx }) catch return;
                     self.tool_idx += 1;
                     try self.out.appendSlice(self.alloc, head);
@@ -1182,6 +1182,8 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
     defer alloc.free(oai_sse);
     try std.testing.expect(std.mem.indexOf(u8, oai_sse, "café 日本語 🙂") != null);
     try std.testing.expect(std.mem.indexOf(u8, oai_sse, "\"reasoning_content\":\"Plan\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, oai_sse, "\"tool_calls\":[{\"index\":0") != null); // was dropped
+    try std.testing.expect(std.mem.indexOf(u8, oai_sse, "\"type\":\"function\",\"function\":{\"name\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, oai_sse, "data: [DONE]") != null);
 
     const ant_sse = try formatAnthropicSse(alloc, "<think>Plan</think>café 日本語 🙂<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>");
