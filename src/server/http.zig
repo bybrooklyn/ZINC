@@ -1069,6 +1069,7 @@ const ChatFailure = struct {
             error.EmptyPrompt => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "prompt contains no tokens"),
             error.ContextTooLong => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "prompt exceeds the context limit (raise it with --ctx)"),
             error.InvalidContextLimit => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_context must be a whole number from 1 to the server's context (n_ctx in /props)"),
+            error.ContextTooLargeForMemory => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "context too large for available memory (free RAM, or --kv-nvfp4-after to allow 4-bit KV sooner)"),
             error.InvalidResponseFormat => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported response_format, tool_choice or tool schema"),
             else => init(api, "500 Internal Server Error", "server_error", "api_error", "chat generation failed"),
         };

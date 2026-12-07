@@ -41,6 +41,7 @@ pub const Gpu = @import("gpu.zig").Gpu;
 pub const offload = @import("offload.zig");
 pub const gpu_prec = @import("gpu_prec.zig");
 pub const placement = @import("placement.zig");
+pub const kv_room = @import("kv_room.zig");
 pub const qmat = @import("qmat.zig");
 pub const quantize = @import("quantize.zig");
 pub const xfile = @import("xfile.zig");
@@ -521,6 +522,7 @@ test {
     _ = @import("vision_gpu.zig");
     _ = @import("state.zig");
     _ = placement;
+    _ = kv_room;
 }
 
 test "decodeBatchStreams gives each position's final streams, as step does" {

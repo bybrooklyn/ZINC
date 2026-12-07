@@ -224,6 +224,7 @@ pub const Scheduler = struct {
         ss.images = t.images;
         defer ss.images = &.{};
         const r = try ss.reuse(t.prompt);
+        try ss.room(t.prompt.len, t.max_tokens);
         const opts = s.drafts.options(slot, ss);
         const stream_fed = if (opts) |o| o.drafter.accept != null else false;
         t.rd = try decode.Round.init(s.gpa, s.model, opts, stream_fed);

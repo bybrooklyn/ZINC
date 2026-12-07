@@ -1,0 +1,187 @@
+//! kv_room on the tiny model: the policy, the mid-conversation switch, the edge error, and
+//! a 1M cap that allocates nothing for itself.
+const std = @import("std");
+const testing = std.testing;
+const model_zig = @import("model.zig");
+const kv_room = @import("kv_room.zig");
+const kld = @import("kld.zig");
+const tiny = @import("testdata.zig");
+const pages = @import("../kv/pages.zig");
+const Snapshot = @import("snapshot.zig").Snapshot;
+const KvCodec = @import("state.zig").KvCodec;
+
+var fake: ?u64 = null;
+fn fakeAvail() ?u64 {
+    return fake;
+}
+
+/// Swaps in a fake free-RAM figure, no margin and a threshold; undone by `restore`.
+const Fake = struct {
+    avail: @TypeOf(kv_room.avail),
+    margin: u64,
+    after: usize,
+    fn set(after: usize) Fake {
+        const f: Fake = .{ .avail = kv_room.avail, .margin = kv_room.margin, .after = kv_room.nvfp4_after };
+        kv_room.avail = fakeAvail;
+        kv_room.margin = 0;
+        kv_room.nvfp4_after = after;
+        fake = null;
+        return f;
+    }
+    fn restore(f: Fake) void {
+        kv_room.avail = f.avail;
+        kv_room.margin = f.margin;
+        kv_room.nvfp4_after = f.after;
+    }
+};
+
+const Tiny = struct {
+    ckpt: model_zig.Checkpoint,
+    model: model_zig.Model,
+    fn init(t: *Tiny) !void {
+        t.ckpt = model_zig.Checkpoint.init(testing.allocator);
+        try t.ckpt.addSafetensors(tiny.model);
+        t.model = try model_zig.Model.init(testing.allocator, &t.ckpt, tiny.config);
+    }
+    fn deinit(t: *Tiny) void {
+        t.model.deinit();
+        t.ckpt.deinit();
+    }
+};
+
+test "kv room: keep, switch past the threshold, or refuse" {
+    const b: kv_room.Need = .{ .held = 0, .total = 1000, .codec = .bf16, .bf16_tok = 20, .nv_tok = 6, .key_tok = 1, .avail = null, .after = 500, .margin = 100 };
+    try testing.expectEqual(kv_room.Choice.keep, try kv_room.decide(b)); // unknown RAM
+    var n = b;
+    n.avail = 1000 * 21 + 100;
+    try testing.expectEqual(kv_room.Choice.keep, try kv_room.decide(n));
+    n.avail = 1000 * 21;
+    try testing.expectEqual(kv_room.Choice.nvfp4, try kv_room.decide(n));
+    n.after = 1000; // not past it: BF16 or nothing
+    try testing.expectError(error.ContextTooLargeForMemory, kv_room.decide(n));
+    n.after = 500;
+    n.avail = 7000; // not even NVFP4
+    try testing.expectError(error.ContextTooLargeForMemory, kv_room.decide(n));
+    n.held = 500; // re-encoding the 500 held frees 7000
+    n.avail = 3000;
+    try testing.expectEqual(kv_room.Choice.nvfp4, try kv_room.decide(n));
+    n.codec = .nvfp4;
+    try testing.expectError(error.ContextTooLargeForMemory, kv_room.decide(n));
+    try testing.expectEqual(@as(?usize, std.math.maxInt(usize)), kv_room.parseAfter("never"));
+    try testing.expectEqual(@as(?usize, 131072), kv_room.parseAfter("131072"));
+    try testing.expectEqual(@as(?usize, null), kv_room.parseAfter("x"));
+}
+
+test "kv room: BF16 KV re-encoded mid-conversation keeps logits close" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const m = &t.model;
+    var ref = try model_zig.State.init(gpa, m);
+    defer ref.deinit();
+    var got = try model_zig.State.init(gpa, m);
+    defer got.deinit();
+    var prng = std.Random.DefaultPrng.init(9);
+    var toks: [300]u32 = undefined;
+    for (&toks) |*x| x.* = prng.random().uintLessThan(u32, @intCast(m.cfg.vocab_size));
+    const half = 150;
+    for (toks[0..half]) |x| {
+        _ = try m.step(&ref, x, false);
+        _ = try m.step(&got, x, false);
+    }
+    var snap = try Snapshot.init(gpa, &got);
+    defer snap.deinit();
+    try snap.save(&got);
+    try kv_room.toNvfp4(&got, m);
+    try testing.expectEqual(KvCodec.nvfp4, got.kv_codec);
+    for (got.layers) |ls| if (ls.attn) |as| {
+        try testing.expect(as.k.len == 0 and as.k4.len == half and as.v4.len == half);
+    };
+    var sum: f64 = 0;
+    var worst: f64 = 0;
+    var same: usize = 0;
+    for (toks[half..]) |x| {
+        const a = (try m.step(&ref, x, true)).?;
+        const b = (try m.step(&got, x, true)).?;
+        const d = kld.kl(a, b);
+        sum += d;
+        worst = @max(worst, d);
+        same += @intFromBool(std.mem.indexOfMax(f32, a) == std.mem.indexOfMax(f32, b));
+    }
+    const n = toks.len - half;
+    const mean = sum / @as(f64, @floatFromInt(n));
+    std.debug.print("kv switch at {d}: KL mean {e:.3} max {e:.3}, greedy same {d}/{d}\n", .{ half, mean, worst, same, n });
+    // kv_test.zig's bounds for NVFP4 from the start
+    try testing.expect(mean < 2.5e-3 and worst < 0.1 and same * 10 >= n * 9);
+    // a snapshot from before the switch puts BF16 back
+    try snap.restore(&got);
+    try testing.expectEqual(KvCodec.bf16, got.kv_codec);
+}
+
+test "kv room: a session switches at the edge, refuses past it, and starts over in BF16" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const m = &t.model;
+    const f = Fake.set(20);
+    defer f.restore();
+    var s = try model_zig.Session.init(gpa, m, null);
+    defer s.deinit();
+    var p: [60]u32 = undefined;
+    for (&p, 0..) |*x, i| x.* = @intCast((i * 37 + 5) % 250);
+    gpa.free(try s.generate(gpa, p[0..30], 2, null, .{}));
+    try testing.expectEqual(KvCodec.bf16, s.st.kv_codec);
+    // the next turn's BF16 KV does not fit, its NVFP4 KV does
+    const bf = kv_room.tokenBytes(m, .bf16);
+    const nv = kv_room.tokenBytes(m, .nvfp4);
+    const key = kv_room.groupBytes(m) / m.cfg.idx_group;
+    const grow = 60 + 2 - s.st.pos;
+    fake = grow * (nv + key);
+    try testing.expect(fake.? < grow * (bf + key));
+    const prompt = try std.mem.concat(gpa, u32, &.{ s.history.items, p[s.history.items.len..] });
+    defer gpa.free(prompt);
+    gpa.free(try s.generate(gpa, prompt, 2, null, .{}));
+    try testing.expectEqual(KvCodec.nvfp4, s.st.kv_codec);
+    try testing.expect(s.reused_tokens > 0); // the conversation went on, re-encoded
+    try testing.expectEqual(KvCodec.nvfp4, s.snap.?.codec);
+    // a new conversation starts in BF16; one that does not fit even in NVFP4 is refused
+    s.forget();
+    try testing.expectEqual(KvCodec.bf16, s.st.kv_codec);
+    fake = 1000;
+    try testing.expectError(error.ContextTooLargeForMemory, s.generate(gpa, p[0..50], 2, null, .{}));
+    // below the threshold: BF16 or nothing
+    kv_room.nvfp4_after = std.math.maxInt(usize);
+    fake = 62 * (nv + key);
+    try testing.expectError(error.ContextTooLargeForMemory, s.generate(gpa, &p, 2, null, .{}));
+}
+
+fn rss() usize {
+    var buf: [128]u8 = undefined;
+    const raw = std.Io.Dir.cwd().readFile(testing.io, "/proc/self/statm", &buf) catch return 0;
+    var it = std.mem.tokenizeScalar(u8, raw, ' ');
+    _ = it.next();
+    return (std.fmt.parseInt(usize, it.next() orelse return 0, 10) catch 0) * 4096;
+}
+
+test "kv room: a 1M cap allocates nothing for it" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var held: [2]usize = undefined;
+    const r0 = rss();
+    for ([_]usize{ 4096, 1 << 20 }, &held) |ctx, *h| {
+        var s = try model_zig.Session.init(gpa, &t.model, null);
+        defer s.deinit();
+        s.max_context = ctx;
+        const before = pages.live_bytes.load(.monotonic);
+        var p: [40]u32 = undefined;
+        for (&p, 0..) |*x, i| x.* = @intCast(i * 7 % 250);
+        gpa.free(try s.generate(gpa, &p, 8, null, .{}));
+        h.* = pages.live_bytes.load(.monotonic) - before;
+    }
+    try testing.expectEqual(held[0], held[1]);
+    try testing.expect(rss() -| r0 < 64 << 20); // loose: RSS also counts the test allocator
+}

@@ -9,6 +9,7 @@ const verify_dev = @import("verify_dev.zig");
 const Constraint = @import("../tok/grammar_constraint.zig").Constraint;
 const constrained = @import("constrained.zig");
 const PrefixCache = @import("prefix_cache.zig").Cache;
+const kv_room = @import("kv_room.zig");
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -48,7 +49,9 @@ pub const Session = struct {
     output: ?model_zig.RestrictedOutput = null,
     /// The request's grammar (JSON, schema, tool calls), set and cleared by the caller.
     constraint: ?*Constraint = null,
-    max_context: usize = 32768,
+    max_context: usize = 1 << 20,
+    /// The KV codec a new conversation starts in (kv_room may switch one to NVFP4).
+    kv_base: @import("state.zig").KvCodec = .bf16,
     tokens_generated: u64 = 0,
     /// The last reply stopped because it reached max_tokens (or the context), not on its own.
     truncated: bool = false,
@@ -90,7 +93,7 @@ pub const Session = struct {
         var st = try model_zig.State.init(gpa, model);
         st.pool = pool;
         st.prefetch = pool != null;
-        return .{ .model = model, .st = st, .gpa = gpa };
+        return .{ .model = model, .st = st, .gpa = gpa, .kv_base = st.kv_codec };
     }
 
     pub fn deinit(self: *Session) void {
@@ -104,6 +107,7 @@ pub const Session = struct {
 
     pub fn forget(self: *Session) void {
         self.st.reset(self.model);
+        self.st.kv_codec = self.kv_base;
         self.history.clearRetainingCapacity();
         self.snap_tokens.clearRetainingCapacity(); // the caches it pointed into are gone
         if (self.snap) |*sn| sn.release(); // and its KV pages with them
@@ -178,6 +182,17 @@ pub const Session = struct {
         return .{ .start = start, .kept = kept };
     }
 
+    /// Room in RAM for the prompt's and the reply's KV (after reuse, before prefill): keep
+    /// the codec, switch this conversation to NVFP4, or error.ContextTooLargeForMemory.
+    pub fn room(self: *Session, prompt_len: usize, max_tokens: usize) !void {
+        const total = @min(self.max_context, prompt_len +| @min(max_tokens, kv_room.reply_horizon));
+        if (try kv_room.check(self.model, &self.st, total) == .keep) return;
+        // the snapshot shares the BF16 pages: drop it so they go back
+        if (self.snap) |*sn| sn.release();
+        self.snap_tokens.clearRetainingCapacity();
+        try kv_room.toNvfp4(&self.st, self.model);
+    }
+
     /// After prefilling prompt[start..]: the history, the end-of-prompt snapshot and, after
     /// real work, the disk cache.
     pub fn endPrompt(self: *Session, prompt: []const u32, start: usize) !void {
@@ -238,6 +253,7 @@ pub const Session = struct {
         const r = try self.reuse(prompt);
         const start = r.start;
         const kept = r.kept;
+        try self.room(prompt.len, max_tokens);
 
         const options = self.specOptions();
         const drafter = if (options) |o| o.drafter else null;

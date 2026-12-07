@@ -3,6 +3,7 @@
 //! and index key pages are shared (kv/pages.zig: a fork of the page tables).
 const std = @import("std");
 const State = @import("state.zig").State;
+const KvCodec = @import("state.zig").KvCodec;
 const Rows = @import("../kv/pages.zig").Rows;
 
 const LayerSnap = struct {
@@ -21,6 +22,7 @@ pub const Snapshot = struct {
     gpa: std.mem.Allocator,
     pos: usize = 0,
     spans_len: usize = 0, // images so far (they only grow)
+    codec: KvCodec = .bf16, // the state's at save (kv_room may switch it later)
     layers: []LayerSnap,
     /// Payload bytes copied in either direction. KV pages are shared.
     copy_bytes: usize,
@@ -72,6 +74,7 @@ pub const Snapshot = struct {
             for (&l.kv.?, as.tables()) |*r, src| try r.reserve(self.gpa, src.pages.items.len);
         };
         self.pos = st.pos;
+        self.codec = st.kv_codec;
         for (self.layers, st.layers) |*l, *ls| {
             if (ls.gdn) |g| {
                 @memcpy(l.gdn_s, g.s);
@@ -98,6 +101,7 @@ pub const Snapshot = struct {
             for (&l.kv.?, as.tables()) |*r, dst| try dst.reserve(st.allocator, r.pages.items.len);
         };
         st.pos = self.pos;
+        st.kv_codec = self.codec;
         st.truncateSpans(self.spans_len);
         for (self.layers, st.layers) |*l, *ls| {
             if (ls.gdn) |*g| {

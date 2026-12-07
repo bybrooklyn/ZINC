@@ -529,3 +529,49 @@ test "scheduler: tokens a second for 1, 2, 4 streams (ZINC_BENCH_BATCH=1)" {
         }
     }
 }
+
+var room_fake: ?u64 = null;
+fn roomAvail() ?u64 {
+    return room_fake;
+}
+
+test "scheduler: a BF16 and an NVFP4 conversation in one batch, each as alone" {
+    const gpa = testing.allocator;
+    const kv_room = engine.kv_room;
+    const saved = .{ kv_room.avail, kv_room.margin, kv_room.nvfp4_after };
+    defer {
+        kv_room.avail = saved[0];
+        kv_room.margin = saved[1];
+        kv_room.nvfp4_after = saved[2];
+    }
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    // the long one's BF16 KV does not fit, its NVFP4 does; the short one's BF16 fits
+    const m = &rig.model;
+    const key = kv_room.groupBytes(m) / m.cfg.idx_group;
+    const nv = kv_room.tokenBytes(m, .nvfp4) + key;
+    const bf = kv_room.tokenBytes(m, .bf16) + key;
+    var cs = [_]Client{ .{ .prompt = long[0..30], .max = 12 }, .{ .prompt = &.{ 1, 2, 3 }, .max = 5 } };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    room_fake = 42 * nv;
+    try testing.expect(8 * bf <= room_fake.? and room_fake.? < 42 * bf);
+    kv_room.avail = roomAvail;
+    kv_room.margin = 0;
+    kv_room.nvfp4_after = 20;
+    var slots = try Slots.init(gpa, m, rig.settings(), 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    try s.start();
+    try runAll(s, m, &cs);
+    var codecs: [2]@import("../engine/state.zig").KvCodec = undefined;
+    for (slots.sessions, &codecs) |x, *k| k.* = x.?.st.kv_codec;
+    try testing.expect(codecs[0] != codecs[1]); // one of each
+    for (&cs) |*c| {
+        try testing.expectEqual(@as(?anyerror, null), c.err);
+        const want = try alone(gpa, &rig, c);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, c.got.items);
+    }
+}
