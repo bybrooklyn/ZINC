@@ -58,6 +58,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     // default: where `zn pull` puts the checkpoint
     const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
 
+    engine.placement.want = .{ .mtp = mtp_path != null };
+    if (std.c.getenv("ZINC_PLAN_DRY") != null) {
+        try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, out);
+        return 0;
+    }
     var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, model_dir, &ckpt, out) catch {
         try out.flush();

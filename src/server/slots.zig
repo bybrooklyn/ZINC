@@ -284,6 +284,12 @@ pub fn defaultBudget(model: *const engine.Model, ctx: usize, n: usize, avail: us
     return std.math.clamp(avail / 2, one, one * @max(1, n));
 }
 
+/// availableRam, null when unknown.
+pub fn knownRam(io: std.Io) ?u64 {
+    const r = availableRam(io);
+    return if (r == std.math.maxInt(usize)) null else r;
+}
+
 /// MemAvailable from /proc/meminfo in bytes (unknown: the most there could be).
 pub fn availableRam(io: std.Io) usize {
     var buf: [4096]u8 = undefined;

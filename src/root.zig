@@ -55,6 +55,7 @@ pub const gpu_bench = @import("cli/gpu_bench.zig");
 pub const expert_bench = @import("cli/expert_bench.zig");
 pub const mtp_bench = @import("cli/mtp_bench.zig");
 pub const vision_check = @import("cli/vision_check.zig");
+pub const plan_cmd = @import("cli/plan.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

@@ -92,6 +92,7 @@ pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]c
 /// ~/.zinc/models/experts.q4x if it exists. Null: the BF16 experts stay ("none"; a package
 /// has none, so it refuses that).
 pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, flag: ?[]const u8, out: *std.Io.Writer) !?[]const u8 {
+    if (engine.placement.ram_free == null) engine.placement.ram_free = nonZero(availableRam(io));
     if (ckpt.experts) |e| {
         const f = flag orelse return try attach(io, ckpt, m, e.bytes, "the package", out);
         if (std.mem.eql(u8, f, "none")) {
@@ -116,6 +117,7 @@ pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []c
 
 /// Lock or copy `mapped` into RAM, then point every layer at it.
 fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
+    engine.placement.experts_file = mapped.len;
     const bytes = if (try lockExperts(mapped, out)) mapped else toRam(io, ckpt, mapped, out) catch mapped;
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
         engine.bpx.attach(m, bytes) catch |e| {
@@ -159,18 +161,16 @@ pub fn name(f: Format) []const u8 {
 /// them) and drop the file's page cache. File pages get unmapped and dropped under memory
 /// pressure, thousands of refaults a token; hot anonymous pages stay (decode 4-8 -> 12-23
 /// tok/s on the loaded desktop, 6 s at startup). ZINC_EXPERTS_RAM=0 keeps the file mapping,
-/// =1 copies even on a small machine; by default only when available RAM (cgroup limit
-/// included) holds the file + 4 GB, so other programs are not pushed to swap.
+/// =1 copies even on a small machine; by default as placement.zig plans: when available RAM
+/// (cgroup limit included) holds the file + 4 GB, so other programs are not pushed to swap.
 /// The whole mapping goes to `ckpt`, which unmaps it with the file mappings.
 fn toRam(io: std.Io, ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
-    if (std.c.getenv("ZINC_EXPERTS_RAM")) |v| {
-        if (std.mem.eql(u8, std.mem.span(v), "0")) return error.Off;
-    } else {
-        const avail = availableRam(io);
-        if (avail < file.len + (4 << 30)) {
-            try out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)});
-            return error.Off;
-        }
+    var z = std.mem.zeroes(engine.placement.Sizes);
+    z.experts_file = file.len;
+    const avail = availableRam(io);
+    if (!engine.placement.plan(z, null, avail, engine.placement.want.fromEnv()).experts_ram) {
+        if (std.c.getenv("ZINC_EXPERTS_RAM") == null) try out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)});
+        return error.Off;
     }
     const huge = 2 << 20;
     const len = std.mem.alignForward(usize, file.len, huge);
@@ -206,8 +206,12 @@ fn toRam(io: std.Io, ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Wr
     return dst[0..file.len];
 }
 
+fn nonZero(x: u64) ?u64 {
+    return if (x == 0) null else x;
+}
+
 /// MemAvailable, capped by the cgroup v2 headroom (memory.max - memory.current); 0 if unknown.
-fn availableRam(io: std.Io) u64 {
+pub fn availableRam(io: std.Io) u64 {
     const cwd = std.Io.Dir.cwd();
     var buf: [8192]u8 = undefined;
     var avail = parseMemAvailable(cwd.readFile(io, "/proc/meminfo", &buf) catch return 0) orelse return 0;

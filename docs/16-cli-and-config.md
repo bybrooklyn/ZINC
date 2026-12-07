@@ -10,7 +10,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 |---|---|
 | `ZINC_EXPERTS_RAM` | `0`: keep the experts file mapped; `1`: copy it into anonymous RAM even on a small machine. Default: copy when `mlock` fails and available RAM (cgroup limit included) >= file + 4 GB. |
 | `ZINC_NO_MLOCK` | Do not try to lock the experts in RAM. |
-| `ZINC_GPU_WEIGHTS` | `bf16` or `q8` for the trunk in VRAM; default int8 when bf16 does not fit. |
+| `ZINC_GPU_WEIGHTS` | `bf16` or `q8` for the trunk in VRAM; default the startup plan's tier (bf16, else hyper+GDN bf16, else int8). |
 | `ZINC_GPU_EXACT` | With int8 weights, classes kept bf16 (default `gdn_ab,hyper_inj`; `none`). Classes: `lm_head mixer hyper_down hyper_up hyper_inj gdn_ab gdn_qkv gdn_z gdn_out attn shared ple`, groups `hyper gdn gdn_rest`. |
 | `ZINC_GPU_FINE` | Classes as int8 with a scale per `ZINC_GPU_FINE_GROUP` (16, 32 default, 64) and float activations (default `hyper_down,hyper_up`; `none`). |
 | `ZINC_GPU_SIZES` | Print each class's VRAM bytes as int8, fine int8 and bf16. |
@@ -18,7 +18,8 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_NO_DEVSTEP` | Decode with host copies per matvec instead of the GPU-resident trunk. |
 | `ZINC_NO_DEVPREFILL` | Prefill on the host path. |
 | `ZINC_NO_GRAPHS` | No CUDA graphs. |
-| `ZINC_XCACHE_MB` | VRAM expert cache size; `0` off. Default: free VRAM minus 700 MB, at most 3 GB. |
+| `ZINC_XCACHE_MB` | VRAM expert cache size; `0` off. Default: the plan's (what is left after the trunk, the attention mirror and the MTP head, 700 MB kept; none under 16 experts a layer). |
+| `ZINC_PLAN_DRY` | `serve`/`gen` print the plan for the real model's sizes and exit, loading nothing (also `zn plan [--vram-free 12G --ram-free 50G --ctx N --mtp]`). |
 | `ZINC_GPU_PROF` | `1`: time every kernel (graphs off), print totals per kernel and matrix shape. |
 | `ZINC_PIN` | `1`: pin pool workers to physical cores. |
 | `ZINC_SERIAL_SHARED`, `ZINC_OLD_GDN_HEAD` | A/B switches: shared expert after the routed ones; two-pass GDN head kernel. |

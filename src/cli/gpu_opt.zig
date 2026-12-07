@@ -1,6 +1,7 @@
 const std = @import("std");
 const engine = @import("../engine/model.zig");
 const hal = @import("../gpu/hal.zig");
+const plan = @import("plan.zig");
 
 /// `--gpu auto|off|N`. auto: GPU 0 if there is one, else the CPU (and it says so).
 pub const Spec = struct {
@@ -16,32 +17,25 @@ pub const Spec = struct {
 
 /// Copy the per-token weights to VRAM. Null means everything runs on the CPU.
 pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out: *std.Io.Writer) !?*engine.Gpu {
-    if (spec.mode == .off) return null;
+    if (spec.mode == .off) {
+        _ = try plan.startup(model, null, out);
+        return null;
+    }
     const gpu = engine.Gpu.init(gpa, spec.ordinal) catch |e| {
         try out.print("zn: no GPU: {s}{s}\n", .{ engine.diag.last, if (spec.mode == .auto) "; running on the CPU" else "" });
         try out.flush();
+        if (spec.mode == .auto) _ = try plan.startup(model, null, out);
         if (spec.mode == .auto) return null;
         return e;
     };
     errdefer gpu.deinit();
+    // the trunk's tier (ZINC_GPU_WEIGHTS=bf16|q8 overrides): tiered puts hyper and GDN bf16
+    const p = try plan.startup(model, gpu.freeVram(), out);
+    const reserve: u64 = 512 << 20;
+    const q8 = p.tier != .bf16;
+    if (p.tier == .tiered) engine.gpu_prec.auto_exact = engine.gpu_prec.roomy_exact;
     try out.print("zn: copying weights to GPU {d}...\n", .{spec.ordinal});
     try out.flush();
-    // int8 weights when bf16 would not all fit (ZINC_GPU_WEIGHTS=bf16|q8 overrides)
-    const reserve: u64 = 512 << 20;
-    const forced = if (std.c.getenv("ZINC_GPU_WEIGHTS")) |v| std.mem.span(v) else "auto";
-    const q8 = if (std.mem.eql(u8, forced, "q8")) true else if (std.mem.eql(u8, forced, "bf16")) false else engine.offload.needed(model) + reserve > gpu.freeVram();
-    // int8 trunk with room to spare: the sensitive classes (hyper, GDN) go up bf16 first
-    if (q8) {
-        const z = engine.offload.classSizes(model);
-        var base: u64 = 0;
-        var extra: u64 = 0;
-        for (z, 0..) |c, i| {
-            const cls: engine.gpu_prec.Class = @fromBackingInt(@intCast(i));
-            base += c.q8;
-            if (engine.gpu_prec.inList(engine.gpu_prec.roomy_exact, cls)) extra += c.bf16 - c.q8;
-        }
-        if (base + extra + reserve + (700 << 20) <= gpu.freeVram()) engine.gpu_prec.auto_exact = engine.gpu_prec.roomy_exact;
-    }
     const s = engine.offload.upload(gpu, model, .{ .release_host = true, .q8 = q8, .reserve = reserve }) catch |e| {
         try out.print("zn: copying weights to the GPU failed ({s}); use --gpu off to run on the CPU\n", .{@errorName(e)});
         try out.flush();
