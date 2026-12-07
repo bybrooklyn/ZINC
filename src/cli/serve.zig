@@ -49,6 +49,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (saved.ctx > 0) ctx = saved.ctx; // chosen in the wizard; --ctx overrides
     var experts: ?[]const u8 = null;
     var spec_n: usize = 0;
+    var mtp_path: ?[]const u8 = null;
     var gpu_spec: gpu_opt.Spec = if (saved.cpu_only) .{ .mode = .off } else .{ .ordinal = saved.gpu_ordinal };
     var ascii_output = false;
     var i: usize = 0;
@@ -69,7 +70,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (i + 1 >= args.len) return usage;
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else return usage;
+        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else return usage;
     }
     if (saved.mode == .multi_gpu and gpu_spec.mode != .off) try out.print("q4z: the config asks for several GPUs; serve runs on one (GPU {d})\n", .{gpu_spec.ordinal});
     // default: where `q4z pull` puts the checkpoint
@@ -108,6 +109,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var lookup: qwen4.spec.Lookup = .{};
     if (spec_n > 0) session.speculative = .{ .drafter = lookup.drafter(), .max_draft = spec_n };
     defer session.deinit();
+    // --mtp FILE: the MTP head drafts instead, --spec N tokens a round (default 2)
+    var mtp: @import("gen.zig").Mtp = .{};
+    defer mtp.deinit(gpa);
+    if (mtp_path) |path| {
+        session.speculative = mtp.load(io, gpa, &model, pool, path, spec_n) catch |e| {
+            try err.print("q4z serve: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), qwen4.diag.last });
+            try err.flush();
+            return @backingInt(config.ExitCode.pack_invalid);
+        };
+    }
     session.max_context = ctx;
     // long prompts' states go to ~/.q4z/cache, keyed to these weights and experts file
     var vh = std.hash.Wyhash.init(qwen4.xfile.fingerprint(&model));

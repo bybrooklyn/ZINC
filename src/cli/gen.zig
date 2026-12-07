@@ -41,6 +41,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var experts: ?[]const u8 = null;
     var ascii_output = false;
     var spec_n: usize = 0;
+    var mtp_path: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) {
         if (std.mem.eql(u8, args[i], "--ascii-output")) {
@@ -59,7 +60,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             continue;
         }
         if (i + 1 >= args.len) return 1;
-        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else return 1;
+        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else return 1;
         i += 2;
     }
     // default: where `q4z pull` puts the checkpoint
@@ -91,6 +92,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     st.trunk = dev;
     var lookup: qwen4.spec.Lookup = .{};
     if (spec_n > 0) session.speculative = .{ .drafter = lookup.drafter(), .max_draft = spec_n };
+    var mtp: Mtp = .{};
+    defer mtp.deinit(gpa);
+    if (mtp_path) |path| {
+        session.speculative = mtp.load(io, gpa, &model, pool, path, spec_n) catch |e| {
+            try out.print("q4z gen: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), diag.last });
+            try out.flush();
+            return 4;
+        };
+    }
 
     const tok_json = try readFirst(io, arena, model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" });
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
@@ -181,3 +191,25 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     try out.flush();
     return 0;
 }
+
+/// `--mtp FILE`: the MTP head drafts `--spec N` tokens a round (default 2), greedily.
+pub const Mtp = struct {
+    ckpt: ?qwen4.Checkpoint = null,
+    head: ?qwen4.Mtp = null,
+    drafter: ?qwen4.spec.MtpDrafter = null,
+
+    pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const qwen4.Model, pool: *qwen4.Pool, path: []const u8, depth: usize) !qwen4.spec.Options {
+        self.ckpt = qwen4.Checkpoint.init(gpa);
+        try self.ckpt.?.addFile(io, path);
+        self.head = try qwen4.Mtp.init(gpa, model, &self.ckpt.?);
+        self.head.?.setPool(pool);
+        self.drafter = try qwen4.spec.MtpDrafter.init(gpa, &self.head.?);
+        return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else 2 };
+    }
+
+    pub fn deinit(self: *Mtp, gpa: std.mem.Allocator) void {
+        if (self.drafter) |*d| d.deinit(gpa);
+        if (self.head) |*h| h.deinit();
+        if (self.ckpt) |*c| c.deinit();
+    }
+};
