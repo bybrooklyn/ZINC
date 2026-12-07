@@ -471,8 +471,10 @@ pub const Gpu = struct {
         var cols: u32 = @intCast(m.cols);
         var nn: u32 = @intCast(n);
         var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &nn };
-        // from 512 rows: fewer leave a 64-row tile too few blocks (4x8192: 40 -> 190 us)
-        if (w.q8 and self.act8 and m.cols % 64 == 0 and m.rows >= 512 and !gemm_off) {
+        // enough 64-row x 32-token blocks to fill the GPU (q4z bench gpu: 256x8192 at 256
+        // tokens 1090 -> 152 us; 4x8192 is slower on the GEMM at any count)
+        const blocks = (m.rows + 63) / 64 * ((n + 31) / 32);
+        if (w.q8 and self.act8 and m.cols % 64 == 0 and m.rows >= 256 and blocks >= 16 and !gemm_off) {
             // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
             const need = n * m.cols;
             if (need > self.bcap) {
