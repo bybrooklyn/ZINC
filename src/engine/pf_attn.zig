@@ -33,6 +33,8 @@ pub const PfAttn = struct {
 
     /// Chunk-layers attended here (tests check the path ran).
     pub var calls: usize = 0;
+    /// Prompts shorter than this attend on the CPU (no device K/V to set up; tests lower it).
+    pub var min_tokens: usize = 64;
 
     /// Bytes for `cap` tokens of context in chunks of `n` (what init asks for).
     pub fn bytes(c: *const Config, n_attn: usize, cap: usize, n: usize) u64 {

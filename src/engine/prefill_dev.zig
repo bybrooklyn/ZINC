@@ -63,15 +63,19 @@ pub const Bufs = struct {
         if (n <= b.cap) return;
         b.free(d);
         errdefer b.free(d); // a partial set: drop what was made
+        for (b.all(), sizes(c)) |p, sz| p.* = try d.gpu.allocF32(n * sz);
+        b.cap = n;
+    }
+
+    /// Floats a token in each buffer.
+    pub fn sizes(c: anytype) [22]usize {
         const H = c.hidden_size;
         const H4 = H * c.hc_count;
         const vd = c.num_v_heads * c.v_head_dim;
         const q_dim = c.num_heads * c.head_dim;
         const kv_dim = c.num_kv_heads * c.head_dim;
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
-        const sizes = [22]usize{ H4, H4, c.hc_lowrank, H4, H, H, c.hc_count, cd, vd, c.num_v_heads, c.num_v_heads, @max(vd, q_dim), 2 * q_dim, kv_dim, kv_dim, (c.idx_heads + 1) * c.idx_head_dim, c.num_experts, c.shared_inter, c.shared_inter, 1, H, cd };
-        for (b.all(), sizes) |p, sz| p.* = try d.gpu.allocF32(n * sz);
-        b.cap = n;
+        return .{ H4, H4, c.hc_lowrank, H4, H, H, c.hc_count, cd, vd, c.num_v_heads, c.num_v_heads, @max(vd, q_dim), 2 * q_dim, kv_dim, kv_dim, (c.idx_heads + 1) * c.idx_head_dim, c.num_experts, c.shared_inter, c.shared_inter, 1, H, cd };
     }
 };
 
@@ -132,7 +136,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const graphs = gpu.graphs_on;
     gpu.graphs_on = false; // chunk sizes vary
     defer gpu.graphs_on = graphs;
-    const per = @max(1, per_in);
+    const per = chunkFor(m, st, d, tokens.len, @max(1, per_in));
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
     var ch = try prefill.Chunk.init(arena.allocator(), m, @min(tokens.len, per));
@@ -152,7 +156,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     defer d.gdn_on_dev = false;
     errdefer d.pull(st) catch {};
     // attention first: it takes more off the CPU than the streamed experts
-    const pfa = if (st.kv_f32 or st.kv_codec != .bf16) null else PfAttn.init(st.allocator, gpu, c, st.pos + tokens.len, @min(tokens.len, per)) catch null;
+    const pfa = if (st.kv_f32 or st.kv_codec != .bf16 or tokens.len < PfAttn.min_tokens) null else PfAttn.init(st.allocator, gpu, c, st.pos + tokens.len, @min(tokens.len, per)) catch null;
     defer if (pfa) |x| x.deinit();
     const pq = try arena.allocator().alloc(f32, 2 * @min(tokens.len, per) * q_dim);
     const psel = try arena.allocator().alloc(u32, @min(tokens.len, per) * (c.idx_budget / @max(1, c.idx_group)));
@@ -307,6 +311,34 @@ fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *pre
         try gpu.put(b.y, ys);
     }
     try x.finish(n, b.y, share);
+}
+
+/// Tokens a chunk: ZINC_PREFILL_CHUNK, else the caller's, raised to 1024 or 2048 for a
+/// long prompt whose experts stream to the GPU when VRAM holds the bigger buffers beside
+/// the ring and attention's K/V. A layer's expert copy (~13 ms) costs the same whatever
+/// the chunk's length, so bigger chunks pay it fewer times (zn bench prefill: CPU experts
+/// also drop from 24 to 17 us a token at 512 -> 2048).
+fn chunkFor(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize) usize {
+    if (std.c.getenv("ZINC_PREFILL_CHUNK")) |v| return @max(1, std.fmt.parseInt(usize, std.mem.span(v), 10) catch per);
+    if (per < 256 or n_tok <= per or d.xpf_off or st.calib != null or st.collect != null or st.weight_probe != null or st.bf16_experts) return per;
+    if (xpf.Opts.fromEnv() == null) return per;
+    const c = &m.cfg;
+    const H = c.hidden_size;
+    const I = c.moe_inter;
+    var buf: usize = 0;
+    for (Bufs.sizes(c)) |sz| buf += 4 * sz;
+    // streamer work buffers and the GEMM's int8 inputs, a token
+    const tok = buf + H + H / 16 + c.top_k * (9 * I + I / 16 + 4 * H + 16) + 2 * H * c.hc_count;
+    const expert = 2 * I / 8 * (H / 128) * 384 + 2 * I * (H / 128) * 2 + H / 8 * (I / 128) * 512 + H * (I / 128) * 2;
+    const ring = 2 * c.num_experts * expert; // two layers
+    var n_attn: usize = 0;
+    for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
+    const kv = PfAttn.bytes(c, n_attn, st.pos + n_tok, 0);
+    const free = d.gpu.freeVram() + d.pf.cap * buf;
+    for ([_]usize{ 2048, 1024 }) |cand| {
+        if (cand > per and cand * tok + ring + kv + (600 << 20) <= free) return @min(cand, n_tok);
+    }
+    return per;
 }
 
 /// The expert streamer for chunks of up to `cap` tokens (made on first use), or null: the
