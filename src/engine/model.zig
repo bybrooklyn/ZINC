@@ -43,6 +43,7 @@ pub const xfile = @import("xfile.zig");
 pub const xwrite = @import("xwrite.zig");
 pub const kld = @import("kld.zig");
 pub const bpx = @import("bpx.zig");
+pub const rot = @import("rot.zig");
 pub const devstep = @import("devstep.zig");
 pub const calib = @import("calib.zig");
 pub const gptq_layer = @import("gptq_layer.zig");
@@ -473,6 +474,9 @@ test {
     _ = @import("kld.zig");
     _ = @import("matmat.zig");
     _ = @import("bpx.zig");
+    _ = @import("rot.zig");
+    _ = @import("rot_test.zig");
+    _ = @import("xrot_test.zig");
     _ = @import("linalg.zig");
     _ = @import("gptq.zig");
     _ = @import("walk.zig");

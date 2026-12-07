@@ -6,7 +6,7 @@ const bpe = @import("../tok/bpe.zig");
 const gl = engine.gptq_layer;
 
 pub const usage =
-    \\usage: zn quant --gptq [--bitplane | --gate-up F --down F] --model DIR --out FILE --text FILE... [options]
+    \\usage: zn quant --gptq [--bitplane [--rotate] | --gate-up F --down F] --model DIR --out FILE --text FILE... [options]
     \\       zn quant --probe LAYER --model DIR --text FILE... [--samples N] [--down-bits 4,6,8] [options]
     \\  options: [--tokens N] [--threads N] [--gpu auto|off|N] [--damp X] [--prior X] [--min-tokens N]
     \\  GPTQ with per-expert Hessians from a teacher-forced layer-major walk over the text
@@ -36,7 +36,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var o: gl.Options = .{ .release = true };
     var rest: std.ArrayList([]const u8) = .empty;
     for (args) |a| {
-        if (std.mem.eql(u8, a, "--bitplane")) bitplane = true else if (!std.mem.eql(u8, a, "--gptq")) try rest.append(arena, a);
+        if (std.mem.eql(u8, a, "--bitplane")) bitplane = true else if (std.mem.eql(u8, a, "--rotate")) {
+            o.rot_seed = engine.rot.default_seed;
+        } else if (!std.mem.eql(u8, a, "--gptq")) try rest.append(arena, a);
     }
     const argv = rest.items;
     var i: usize = 0;
@@ -81,6 +83,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     }
     if (i != argv.len or dir == null or texts.items.len == 0 or (path == null) == (probe == null)) return bad(out);
     if (path != null and !bitplane and (gu == null or dn == null)) return bad(out);
+    if (o.rot_seed != null and (!bitplane or probe != null)) return bad(out);
     if (down_bits.items.len == 0) try down_bits.append(arena, 4);
 
     var ckpt: engine.Checkpoint = undefined;
@@ -129,13 +132,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
                 try out.writeAll("zn quant: --bitplane needs hidden and expert sizes that are multiples of 128\n");
                 return fail(out);
             }
+            if (o.rot_seed != null and !(engine.rot.ok(l.hidden) and engine.rot.ok(l.inter))) {
+                try out.writeAll("zn quant: --rotate needs hidden and expert sizes that are powers of two\n");
+                return fail(out);
+            }
             break :blk l.fileBytes();
         },
         .xfile => |l| l.fileBytes(),
     };
     // RAM: streams, the layer's routed inputs and activations, its output, 8 expert workers
     const ram = n * c.hidden_size * c.hc_count * 4 + n * (c.top_k * (c.hidden_size + c.moe_inter) + c.hidden_size) * 4;
-    try out.print("zn quant: GPTQ experts{s} over {d} tokens: {d:.2} GiB -> {s} (~{d:.1} GiB of activations)\n", .{ if (bitplane) " (bitplane)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, @as(f64, @floatFromInt(ram)) / (1 << 30) });
+    try out.print("zn quant: GPTQ experts{s}{s} over {d} tokens: {d:.2} GiB -> {s} (~{d:.1} GiB of activations)\n", .{ if (bitplane) " (bitplane)" else "", if (o.rot_seed != null) " (rotated)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, @as(f64, @floatFromInt(ram)) / (1 << 30) });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path.?});
     const cwd = std.Io.Dir.cwd();

@@ -725,7 +725,13 @@ pub const Dev = struct {
                         nc += 1;
                     }
                 }
-                try xc.run(hs[0..nh], hw[0..nh], xs.?.xq, xs.?.xs);
+                var xin = xs.?;
+                if (m.bp.?.rot) |r| { // rotated experts take R x, quantized apart
+                    try xc.rot.?.x(d.xl, r.gu_seed);
+                    xc.rot_seed = r.dn_seed;
+                    xin = .{ .xq = xc.rot.?.xq, .xs = xc.rot.?.xs };
+                }
+                try xc.run(hs[0..nh], hw[0..nh], xin.xq, xin.xs);
                 const t0 = Gpu.now();
                 moe.runExperts(c, st, m, d.host_xl[0..H], cs[0..nc], cw[0..nc], d.host_y);
                 st.step_prof.moe += Gpu.now() - t0;
@@ -795,6 +801,13 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
     };
     if (mb == 0) return null;
     const x = try xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k) orelse return null;
+    errdefer x.deinit();
+    if (model.layers[0].moe.bp.?.rot != null) {
+        x.rot = try @import("xrot.zig").XRot.init(gpa, gpu, c.hidden_size, c.moe_inter) orelse {
+            x.deinit();
+            return null;
+        };
+    }
     if (!@import("builtin").is_test) std.debug.print("expert cache: {d} MB, {d} slots a layer\n", .{ mb, x.quota });
     return x;
 }

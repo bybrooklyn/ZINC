@@ -5,11 +5,12 @@ const Format = engine.qmat.Format;
 const xwrite = engine.xwrite;
 
 const usage =
-    \\usage: zn quant [--bitplane] --model DIR --out FILE [--gate-up F] [--down F] [--imatrix FILE] [--threads N]
+    \\usage: zn quant [--bitplane [--rotate]] --model DIR --out FILE [--gate-up F] [--down F] [--imatrix FILE] [--threads N]
     \\       zn quant --model DIR --measure LAYER [--threads N]
     \\  F is t (ternary), 2, 3 or 4 bits, optionally /128 or /256 for the group size (default 3/64)
     \\  --imatrix weights errors by input importance from `zn calib`
     \\  --bitplane writes gate_up 3-bit / down 4-bit for the AVX-512 kernels (ignores --gate-up/--down)
+    \\  --rotate (with --bitplane) Hadamard-rotates the experts' inputs first; --imatrix is then ignored
     \\  --measure prints the weight error of each format on 32 of that layer's experts
     \\  --gptq / --probe LAYER: see `zn quant --gptq` (GPTQ with per-expert Hessians)
     \\
@@ -24,14 +25,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var measure: ?usize = null;
     var imatrix: ?[]const u8 = null;
     var bitplane = false;
+    var rotate = false;
     var gu: Format = .{ .bits = 3, .levels = 8 };
     var dn: Format = gu;
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     var i: usize = 0;
     var rest: std.ArrayList([]const u8) = .empty;
     for (args) |a| {
-        if (std.mem.eql(u8, a, "--bitplane")) bitplane = true else try rest.append(arena, a);
+        if (std.mem.eql(u8, a, "--bitplane")) bitplane = true else if (std.mem.eql(u8, a, "--rotate")) rotate = true else try rest.append(arena, a);
     }
+    if (rotate and !bitplane) return bad(out);
     const argv = rest.items;
     while (i + 1 < argv.len) : (i += 2) {
         const a = argv[i];
@@ -80,7 +83,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         };
     }
 
-    if (bitplane) return writeBitplane(io, gpa, arena, pool, &model, if (cal) |*cb| cb else null, path.?, out);
+    if (bitplane) return writeBitplane(io, gpa, arena, pool, &model, if (cal) |*cb| cb else null, if (rotate) engine.rot.default_seed else null, path.?, out);
     const l = engine.xfile.Layout.forModel(&model, gu, dn);
     try out.print("zn quant: gate_up {s}/{d}, down {s}/{d}: {d:.2} GiB -> {s}\n", .{ load.name(gu), gu.group, load.name(dn), dn.group, @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path.? });
     try out.flush();
@@ -153,14 +156,19 @@ fn measureLayer(gpa: std.mem.Allocator, pool: *engine.Pool, model: *const engine
     return 0;
 }
 
-fn writeBitplane(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, pool: *engine.Pool, model: *const engine.Model, cal: ?*const engine.calib.Calib, path: []const u8, out: *std.Io.Writer) !u8 {
+fn writeBitplane(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, pool: *engine.Pool, model: *const engine.Model, cal: ?*const engine.calib.Calib, seed: ?u64, path: []const u8, out: *std.Io.Writer) !u8 {
     const bpx = engine.bpx;
     const l = bpx.Layout.forModel(model);
     if (!l.ok()) {
         try out.writeAll("zn quant: --bitplane needs hidden and expert sizes that are multiples of 128\n");
         return fail(out);
     }
-    try out.print("zn quant: bitplane experts (gate_up 3-bit, down 4-bit, groups of 128){s}: {d:.2} GiB -> {s}\n", .{ if (cal != null) ", calibrated" else "", @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path });
+    if (seed != null and !(engine.rot.ok(l.hidden) and engine.rot.ok(l.inter))) {
+        try out.writeAll("zn quant: --rotate needs hidden and expert sizes that are powers of two\n");
+        return fail(out);
+    }
+    if (seed != null and cal != null) try out.writeAll("zn quant: --rotate ignores --imatrix (a diagonal importance is flat after the rotation)\n");
+    try out.print("zn quant: bitplane experts (gate_up 3-bit, down 4-bit, groups of 128){s}: {d:.2} GiB -> {s}\n", .{ if (seed != null) ", rotated" else if (cal != null) ", calibrated" else "", @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path});
     const cwd = std.Io.Dir.cwd();
@@ -177,7 +185,7 @@ fn writeBitplane(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, p
     };
     var sink: Sink = .{ .f = f, .io = io };
     const t0 = std.Io.Timestamp.now(io, .awake);
-    const tot = try bpx.fill(gpa, pool, model, cal, true, &sink, out);
+    const tot = try bpx.fillRot(gpa, pool, model, cal, seed, true, &sink, out);
     try f.sync(io);
     try cwd.rename(tmp, cwd, path, io);
     ok = true;
