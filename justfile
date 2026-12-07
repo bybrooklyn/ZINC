@@ -4,6 +4,7 @@ model := env("Q4Z_MODEL", home_directory() / ".q4z/models/raw")
 experts := env("Q4Z_EXPERTS", home_directory() / ".q4z/models/experts.q4x")
 ref := env("Q4Z_REF", home_directory() / ".q4z/ref.logits")
 imatrix := env("Q4Z_IMATRIX", home_directory() / ".q4z/imatrix.cal")
+gate_refs := env("Q4Z_GATE_REFS", home_directory() / ".q4z/gate")
 bin := "./zig-out/bin/q4z"
 
 default:
@@ -80,6 +81,19 @@ kld-ref text="docs/04-quality-pipeline.md" tokens="256": build
 # (real model) KL of the experts file against the saved reference
 kld: build
     {{bin}} kld --model {{model}} --experts {{experts}} --ref {{ref}}
+
+# Maps the 112 GB checkpoint with BF16 experts (needs RAM to cache most of it, else slow);
+# ~1 MB a token on disk, 4 sets x 512 tokens ~2 GB. Held out: never pass them to `just calib`.
+# (real model) BF16 gate references, one per tools/gate/*.txt
+gate-refs tokens="512": build
+    mkdir -p {{gate_refs}}
+    for t in tools/gate/*.txt; do {{bin}} kld --model {{model}} --text $t --save {{gate_refs}}/$(basename $t .txt).logits --tokens {{tokens}} || exit 1; done
+
+# (real model) the quality gate on the experts file; exit 2 on a hard fail (docs/04)
+gate: build
+    #!/usr/bin/env bash
+    set -o pipefail
+    {{bin}} gate --model {{model}} --experts {{experts}} --refs {{gate_refs}} --thresholds tools/gate/thresholds.json --json {{gate_refs}}/report.json | tee {{gate_refs}}/report.txt
 
 # (real model) long-context check: a fact hidden at DEPTH (0-1) in CHARS of text (~4 chars a token)
 needle chars="40000" depth="0.5": build

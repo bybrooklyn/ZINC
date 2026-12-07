@@ -1,0 +1,166 @@
+//! How far a model's next-token distributions are from a reference's (issue #4's gate).
+const std = @import("std");
+
+/// KL(P || Q) in nats, P = softmax(ref), Q = softmax(got).
+pub fn kl(ref: []const f32, got: []const f32) f64 {
+    const lp = logSumExp(ref);
+    const lq = logSumExp(got);
+    var sum: f64 = 0;
+    for (ref, got) |r, g| {
+        const a = @as(f64, r) - lp;
+        sum += @exp(a) * (a - (@as(f64, g) - lq));
+    }
+    return @max(sum, 0);
+}
+
+/// -log softmax(logits)[token]
+pub fn nll(logits: []const f32, token: u32) f64 {
+    return logSumExp(logits) - logits[token];
+}
+
+fn logSumExp(x: []const f32) f64 {
+    var m: f32 = -std.math.inf(f32);
+    for (x) |v| m = @max(m, v);
+    var s: f64 = 0;
+    for (x) |v| s += @exp(@as(f64, v - m));
+    return @as(f64, m) + @log(s);
+}
+
+fn argmax(x: []const f32) usize {
+    var best: usize = 0;
+    for (x, 0..) |v, i| {
+        if (v > x[best]) best = i;
+    }
+    return best;
+}
+
+pub const Report = struct {
+    kls: std.ArrayList(f64) = .empty,
+    top1_same: usize = 0,
+    nll_ref: f64 = 0,
+    nll_got: f64 = 0,
+
+    /// One position: both models' logits and the token that actually came next.
+    pub fn add(r: *Report, gpa: std.mem.Allocator, ref: []const f32, got: []const f32, next: u32) !void {
+        try r.kls.append(gpa, kl(ref, got));
+        if (argmax(ref) == argmax(got)) r.top1_same += 1;
+        r.nll_ref += nll(ref, next);
+        r.nll_got += nll(got, next);
+    }
+
+    pub fn deinit(r: *Report, gpa: std.mem.Allocator) void {
+        r.kls.deinit(gpa);
+    }
+
+    pub fn mean(r: *const Report) f64 {
+        var s: f64 = 0;
+        for (r.kls.items) |v| s += v;
+        return s / @as(f64, @floatFromInt(@max(1, r.kls.items.len)));
+    }
+
+    pub fn print(r: *Report, w: *std.Io.Writer) !void {
+        const n = r.kls.items.len;
+        if (n == 0) return;
+        std.mem.sort(f64, r.kls.items, {}, std.sort.asc(f64));
+        const nf: f64 = @floatFromInt(n);
+        try w.print("{d} positions: KL mean {d:.5}, median {d:.5}, p99 {d:.5}, max {d:.5} nats; same top token {d:.1}%\n", .{
+            n,                           r.mean(),           r.kls.items[n / 2],
+            r.kls.items[(n * 99) / 100], r.kls.items[n - 1], 100.0 * @as(f64, @floatFromInt(r.top1_same)) / nf,
+        });
+        try w.print("perplexity on the text: reference {d:.3}, this model {d:.3}\n", .{ @exp(r.nll_ref / nf), @exp(r.nll_got / nf) });
+    }
+};
+
+test "KL is zero for identical logits and grows with the difference" {
+    const a = [_]f32{ 1, 2, 3, 0.5 };
+    const b = [_]f32{ 1, 2, 2.5, 0.5 };
+    const c = [_]f32{ 3, 2, 1, 0.5 };
+    try std.testing.expectApproxEqAbs(@as(f64, 0), kl(&a, &a), 1e-12);
+    // shifting all logits changes nothing
+    const a2 = [_]f32{ 11, 12, 13, 10.5 };
+    try std.testing.expectApproxEqAbs(@as(f64, 0), kl(&a, &a2), 1e-9);
+    try std.testing.expect(kl(&a, &b) > 0 and kl(&a, &b) < kl(&a, &c));
+}
+/// The experts file to use: `flag` if given ("none" means the original BF16 experts),
+/// else ~/.q4z/models/experts.q4x when it exists.
+pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]const u8 {
+    if (flag) |f| return if (std.mem.eql(u8, f, "none")) null else f;
+    const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+    const p = std.fmt.allocPrint(arena, "{s}/.q4z/models/experts.q4x", .{home}) catch return null;
+    std.Io.Dir.cwd().access(io, p, .{}) catch return null;
+    return p;
+}
+
+/// Attach the experts: the file `flag` names, else a package's own, else
+/// ~/.q4z/models/experts.q4x if it exists. Null: the BF16 experts stay ("none"; a package
+/// has none, so it refuses that).
+pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, flag: ?[]const u8, out: *std.Io.Writer) !?[]const u8 {
+    if (ckpt.experts) |e| {
+        const f = flag orelse return try attach(io, ckpt, m, e.bytes, "the package", out);
+        if (std.mem.eql(u8, f, "none")) {
+            try out.writeAll("q4z: a ZIR package has no BF16 experts (--experts none needs the raw checkpoint)\n");
+            return error.NoBf16Experts;
+        }
+        return try experts(io, ckpt, m, f, out);
+    }
+    const path = expertsPath(io, arena, flag) orelse return null;
+    return try experts(io, ckpt, m, path, out);
+}
+
+/// Map an experts file from `q4z quant` and use it for every layer.
+/// Returns the file's bytes (its header identifies it, e.g. for cache keys).
+pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []const u8, out: *std.Io.Writer) ![]const u8 {
+    const mapped = ckpt.mapFile(io, path) catch |e| {
+        try out.print("q4z: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
+        return e;
+    };
+    return attach(io, ckpt, m, mapped, path, out);
+}
+
+/// Lock or copy `mapped` into RAM, then point every layer at it.
+fn attach(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
+    const bytes = if (try lockExperts(mapped, out)) mapped else toRam(io, ckpt, mapped, out) catch mapped;
+    if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
+        qwen4.bpx.attach(m, bytes) catch |e| {
+            try out.print("q4z: cannot use '{s}': {s}\n", .{ path, qwen4.diag.last });
+            return e;
+        };
+        try out.print("q4z: experts from {s}: bitplane (gate_up 3-bit, down 4-bit, AVX-512 kernels), {d:.2} GiB\n", .{ path, @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+        return bytes;
+    }
+    const l = qwen4.xfile.attach(m, bytes) catch |e| {
+        try out.print("q4z: cannot use '{s}': {s}\n", .{ path, qwen4.diag.last });
+        return e;
+    };
+    try out.print("q4z: experts from {s}: gate_up {s}, down {s}, {d:.2} GiB\n", .{ path, name(l.gate_up), name(l.down), @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+    return bytes;
+}
+
+/// "t" (ternary), "2", "3" or "4", optionally "/128" for the group size.
+    pub fn reset(self: *State, model: *const Model) void {
+        self.pos = 0;
+        self.spans.clearRetainingCapacity();
+        self.img_emb.clearRetainingCapacity();
+        for (self.layers) |*ls| {
+            if (ls.gdn) |*g| {
+                @memset(g.s, 0.0);
+                @memset(g.hist, 0.0);
+            }
+            if (ls.attn) |*as| {
+                as.k.clearRetainingCapacity();
+                as.v.clearRetainingCapacity();
+                as.kf.clearRetainingCapacity();
+                as.vf.clearRetainingCapacity();
+                as.k4.clearRetainingCapacity();
+                as.v4.clearRetainingCapacity();
+                as.groups.clearRetainingCapacity();
+                @memset(as.tail, 0.0);
+                as.tail_n = 0;
+            }
+            if (ls.ple) |*p| {
+                @memset(p.hist, model.cfg.eos_token_id);
+                @memset(p.ring, 0.0);
+                p.next = 0;
+            }
+        }
+    }
