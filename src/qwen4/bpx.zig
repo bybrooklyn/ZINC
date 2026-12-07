@@ -337,3 +337,74 @@ test "bitplane packing: kernels equal a float dot of the same codes, scales and 
         }
     }
 }
+
+/// Codes of row r (cols of them) from a BP3 matrix: the inverse of packBp3.
+pub fn bp3Row(m: *const bp3.Bp3Matrix, r: usize, codes: []u8) void {
+    const ng = m.n_groups;
+    const rt = r / 8;
+    const rr = r % 8;
+    const half = rr >> 2;
+    const lr = rr & 3;
+    for (0..ng) |g| {
+        const tile = m.planes + (rt * ng + g) * bp3.tile_bytes;
+        for (0..16) |step| {
+            const sub = tile + step * 24 + half * 12;
+            const p0 = sub[lr];
+            const p1 = sub[4 + lr];
+            const p2 = sub[8 + lr];
+            for (0..8) |b| {
+                const sh: u3 = @intCast(b);
+                codes[g * G + step * 8 + b] = ((p0 >> sh) & 1) | (((p1 >> sh) & 1) << 1) | (((p2 >> sh) & 1) << 2);
+            }
+        }
+    }
+}
+
+/// Codes of row r from a Q4 matrix: the inverse of packQ4.
+pub fn q4Row(m: *const q4.Q4Matrix, r: usize, codes: []u8) void {
+    const ng = m.n_groups;
+    const rt = r / 8;
+    const rr = r % 8;
+    for (0..ng) |g| {
+        const tile = m.nibbles + (rt * ng + g) * q4.tile_bytes;
+        for (0..16) |step| {
+            for (0..4) |k| {
+                const byte = tile[step * 32 + rr * 4 + k];
+                codes[g * G + step * 8 + 2 * k] = byte & 0xF;
+                codes[g * G + step * 8 + 2 * k + 1] = byte >> 4;
+            }
+        }
+    }
+}
+
+/// The f16 scale of (row r, group g), as stored for the kernels (w = s (code - zp)).
+pub fn scaleAt(scales: [*]const u16, r: usize, g: usize, ng: usize) u16 {
+    return scales[((r / 8) * ng + g) * 8 + r % 8];
+}
+
+test "bitplane rows unpack to the codes that were packed" {
+    var codes: [8][G]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(8);
+    for (&codes) |*row| for (row) |*c| {
+        c.* = prng.random().int(u3);
+    };
+    var tile: [bp3.tile_bytes]u8 = undefined;
+    packBp3(&codes, &tile);
+    var sc: [8]u16 = @splat(0);
+    const m: bp3.Bp3Matrix = .{ .rows = 8, .cols = G, .n_groups = 1, .n_row_tiles = 1, .planes = &tile, .scales_f16 = &sc, .zeros_f16 = null };
+    var got: [G]u8 = undefined;
+    for (0..8) |r| {
+        bp3Row(&m, r, &got);
+        try std.testing.expectEqualSlices(u8, &codes[r], &got);
+    }
+    for (&codes) |*row| for (row) |*c| {
+        c.* = prng.random().int(u4);
+    };
+    var t4: [q4.tile_bytes]u8 = undefined;
+    packQ4(&codes, &t4);
+    const m4: q4.Q4Matrix = .{ .rows = 8, .cols = G, .n_groups = 1, .n_row_tiles = 1, .nibbles = &t4, .scales_f16 = &sc, .zeros_f16 = null };
+    for (0..8) |r| {
+        q4Row(&m4, r, &got);
+        try std.testing.expectEqualSlices(u8, &codes[r], &got);
+    }
+}

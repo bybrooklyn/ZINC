@@ -59,8 +59,13 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
 
 /// out = the routed experts' weighted sum for x, given the router's logits for x.
 pub fn routed(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f32, logits: []const f32, out: []f32) void {
-    const H = c.hidden_size;
-    const I = c.moe_inter;
+    const n = routeSel(c, st, li, logits);
+    runExperts(c, st, m, x, st.moe_sel[0..n], st.moe_w[0..n], out);
+}
+
+/// Route one token: st.moe_sel/moe_w[0..returned] get the experts and their weights (after
+/// tracing, the histogram and dynamic top-k).
+pub fn routeSel(c: *const Config, st: *State, li: usize, logits: []const f32) usize {
     const top_k = c.top_k;
     var sel = st.moe_sel[0..top_k];
     var wts = st.moe_w[0..top_k];
@@ -90,6 +95,13 @@ pub fn routed(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const
         wts = wts[0..kept];
         for (wts) |*w| w.* /= sum;
     }
+    return sel.len;
+}
+
+/// out = sum of wts[i] * expert sel[i](x).
+pub fn runExperts(c: *const Config, st: *State, m: *const Moe, x: []const f32, sel: []const u32, wts: []const f32, out: []f32) void {
+    const H = c.hidden_size;
+    const I = c.moe_inter;
 
     const q = !st.bf16_experts and m.q_gate_up != null;
     // only the bf16 experts stream from disk; quantized ones are meant to stay in RAM, and the

@@ -12,6 +12,7 @@ const State = @import("state.zig").State;
 const Hyper = @import("hyper.zig").Hyper;
 const Mat = @import("mat.zig").Mat;
 const moe = @import("moe.zig");
+const xcache = @import("xcache.zig");
 const attn = @import("attn.zig");
 const ple = @import("ple.zig");
 
@@ -53,6 +54,7 @@ pub const Dev = struct {
     k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
+    xc: ?*xcache.XCache = null, // routed experts cached in VRAM
     kn: ?[3]hal.Func = null, // chunk GDN kernels, looked up once
     k128: ?hal.Func = null,
     // prefill chunk buffers (grown on demand): projections in, head outputs out
@@ -80,6 +82,7 @@ pub const Dev = struct {
         d.owned = .empty;
         d.cap = 0; // (d.* = undefined above drops the field defaults)
         d.pf = .{};
+        d.xc = null;
         d.kn = null;
         d.k128 = null;
         errdefer d.deinit();
@@ -142,6 +145,7 @@ pub const Dev = struct {
         gpu.graphs_on = hal.Backend.graphsAvailable() and std.c.getenv("Q4Z_NO_GRAPHS") == null;
         // int8 activations into the int8 matvecs (Q4Z_GPU_ACT8=0: float activations)
         gpu.act8 = if (std.c.getenv("Q4Z_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        d.xc = try makeCache(gpa, gpu, model);
         d.k = .{
             .rms = try gpu.func("k_group_rms"),
             .rank = try gpu.func("k_rank_act"),
@@ -158,6 +162,10 @@ pub const Dev = struct {
     }
 
     pub fn deinit(d: *Dev) void {
+        if (d.xc) |x| {
+            if (x.lookups > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of expert uses served from VRAM\n", .{ x.quota, 100 * @as(f64, @floatFromInt(x.hits)) / @as(f64, @floatFromInt(x.lookups)) });
+            x.deinit();
+        }
         d.pf.free(d);
         d.freeChunk();
         for (d.owned.items) |p| d.gpu.freeDev(p);
@@ -454,10 +462,43 @@ pub const Dev = struct {
             try gpu.quantX(d.sg, S);
             try gpu.mvDev(m.sh_down, d.sg, d.shy);
             try gpu.get(d.host_xl[0 .. H + E], d.xl);
-            const t0 = Gpu.now();
-            moe.routed(c, st, m, li, d.host_xl[0..H], d.host_xl[H..][0..E], d.host_y);
-            st.step_prof.moe += Gpu.now() - t0;
-            try gpu.put(d.y, d.host_y);
+            const nsel = moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
+            const sel = st.moe_sel[0..nsel];
+            const wts = st.moe_w[0..nsel];
+            // cached experts run on the GPU while the CPU runs the rest
+            const xs = gpu.xslot(d.xl, H);
+            if (d.xc != null and m.bp != null and !st.bf16_experts and xs != null) {
+                const xc = d.xc.?;
+                var hs: [xcache.max_hits]u32 = undefined;
+                var hw: [xcache.max_hits]f32 = undefined;
+                var cs: [xcache.max_hits]u32 = undefined;
+                var cw: [xcache.max_hits]f32 = undefined;
+                var nh: usize = 0;
+                var nc: usize = 0;
+                for (sel, wts) |e, w| {
+                    if (xc.lookup(li, e)) |slot| {
+                        hs[nh] = slot;
+                        hw[nh] = w;
+                        nh += 1;
+                    } else {
+                        cs[nc] = e;
+                        cw[nc] = w;
+                        nc += 1;
+                    }
+                }
+                try xc.run(hs[0..nh], hw[0..nh], xs.?.xq, xs.?.xs);
+                const t0 = Gpu.now();
+                moe.runExperts(c, st, m, d.host_xl[0..H], cs[0..nc], cw[0..nc], d.host_y);
+                st.step_prof.moe += Gpu.now() - t0;
+                try gpu.put(d.y, d.host_y);
+                try xc.addInto(d.y);
+                for (cs[0..nc]) |e| try xc.missed(li, e, m.bp.?);
+            } else {
+                const t0 = Gpu.now();
+                moe.runExperts(c, st, m, d.host_xl[0..H], sel, wts, d.host_y);
+                st.step_prof.moe += Gpu.now() - t0;
+                try gpu.put(d.y, d.host_y);
+            }
             var y = d.y;
             var shy = d.shy;
             var sc = d.scale;
@@ -482,6 +523,20 @@ pub const Dev = struct {
         return st.logits;
     }
 };
+
+/// The VRAM expert cache for bitplane experts: what VRAM is left after the trunk, keeping
+/// 700 MB for the desktop and scratch (Q4Z_XCACHE_MB sets the size; 0 turns it off).
+fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.XCache {
+    if (model.layers.len == 0 or model.layers[0].moe.bp == null or !gpu.act8) return null;
+    const c = &model.cfg;
+    const mb: u64 = if (std.c.getenv("Q4Z_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else blk: {
+        const free = gpu.freeVram();
+        const keep: u64 = 700 << 20;
+        break :blk if (free > keep) @min((free - keep) >> 20, 3072) else 0;
+    };
+    if (mb == 0) return null;
+    return xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20);
+}
 
 /// Whether every per-token weight is in VRAM (the device step needs all of them).
 pub fn allResident(gpu: *const Gpu, model: *const Model) bool {

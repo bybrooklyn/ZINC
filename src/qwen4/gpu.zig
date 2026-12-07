@@ -414,6 +414,14 @@ pub const Gpu = struct {
         try self.launch((try self.act8Funcs())[0], .{ (groups + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
     }
 
+    /// The int8 copy of x made by quantX (null if there is none).
+    pub fn xslot(self: *const Gpu, x: hal.DevPtr, cols: usize) ?struct { xq: hal.DevPtr, xs: hal.DevPtr } {
+        for (self.xslots[0..self.n_xslots]) |sl| {
+            if (sl.src == x and sl.cols == cols) return .{ .xq = sl.xq, .xs = sl.xs };
+        }
+        return null;
+    }
+
     /// y = m x with x and y in VRAM; no copy, no wait. `m` must be resident.
     pub fn mvDev(self: *Gpu, m: Mat, x: hal.DevPtr, y: hal.DevPtr) !void {
         const w = self.findHit(m) orelse return error.NotResident;

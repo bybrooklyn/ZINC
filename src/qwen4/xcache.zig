@@ -1,0 +1,211 @@
+//! VRAM expert cache. Routing is concentrated (the busiest 10% of a layer's experts take about
+//! half its choices), so a few percent of the experts in VRAM serve much of the expert work on
+//! the GPU while the CPU runs the rest. Each layer owns a fixed number of slots (docs/01 D24),
+//! least recently used inside the layer; an expert is admitted on its second miss. Cached
+//! experts hold the same codes and scales as the bitplane file, as 4-bit rows.
+const std = @import("std");
+const hal = @import("../gpu/hal.zig");
+const Gpu = @import("gpu.zig").Gpu;
+const bpx = @import("bpx.zig");
+
+const Ptr = hal.DevPtr;
+const G = 128;
+pub const max_hits = 8;
+
+pub const XCache = struct {
+    gpa: std.mem.Allocator,
+    gpu: *Gpu,
+    layers: usize,
+    experts: usize,
+    hidden: usize,
+    inter: usize,
+    quota: usize, // slots per layer
+    slot_bytes: usize,
+    pool: Ptr,
+    slot_of: []i32, // [L][E] slot or -1
+    owner: []i32, // [slots] expert of the layer, or -1
+    used: []u64, // [slots] last use
+    misses: []u8, // [L][E]
+    clock: u64 = 0,
+    // per-layer work buffers in VRAM
+    table: Ptr, // [count | slots..] u32
+    wts: Ptr, // [max_hits] f32
+    gu: Ptr, // [max_hits][2I] f32
+    aq: Ptr, // [max_hits][I] i8
+    as: Ptr, // [max_hits][I/64] f32
+    yk: Ptr, // [max_hits][H] f32
+    yg: Ptr, // [H] f32
+    rowbuf: []u8,
+    codes: []u8,
+    k: [4]hal.Func,
+    hits: u64 = 0,
+    lookups: u64 = 0,
+
+    fn rowBytes(cols: usize) usize {
+        return cols / 2 + cols / G * 2;
+    }
+
+    /// Up to `budget` bytes of slots; null if that is less than a slot a layer.
+    pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, layers: usize, experts: usize, hidden: usize, inter: usize, budget: u64) !?*XCache {
+        const slot_bytes = 2 * inter * rowBytes(hidden) + hidden * rowBytes(inter);
+        const quota: usize = @intCast(@min(experts, budget / slot_bytes / layers));
+        if (quota == 0) return null;
+        const x = try gpa.create(XCache);
+        errdefer gpa.destroy(x);
+        const n = quota * layers;
+        x.* = .{
+            .gpa = gpa,
+            .gpu = gpu,
+            .layers = layers,
+            .experts = experts,
+            .hidden = hidden,
+            .inter = inter,
+            .quota = quota,
+            .slot_bytes = slot_bytes,
+            .pool = try hal.Backend.alloc(n * slot_bytes),
+            .slot_of = try gpa.alloc(i32, layers * experts),
+            .owner = try gpa.alloc(i32, n),
+            .used = try gpa.alloc(u64, n),
+            .misses = try gpa.alloc(u8, layers * experts),
+            .table = try gpu.allocF32(1 + max_hits),
+            .wts = try gpu.allocF32(max_hits),
+            .gu = try gpu.allocF32(max_hits * 2 * inter),
+            .aq = try gpu.allocF32(max_hits * inter / 4),
+            .as = try gpu.allocF32(max_hits * inter / 64),
+            .yk = try gpu.allocF32(max_hits * hidden),
+            .yg = try gpu.allocF32(hidden),
+            .rowbuf = try gpa.alloc(u8, slot_bytes),
+            .codes = try gpa.alloc(u8, @max(hidden, inter)),
+            .k = .{ try gpu.func("k_xc_mv"), try gpu.func("k_xc_act"), try gpu.func("k_xc_sum"), try gpu.func("k_add") },
+        };
+        @memset(x.slot_of, -1);
+        @memset(x.owner, -1);
+        @memset(x.used, 0);
+        @memset(x.misses, 0);
+        return x;
+    }
+
+    pub fn deinit(x: *XCache) void {
+        hal.Backend.free(x.pool);
+        for ([_]Ptr{ x.table, x.wts, x.gu, x.aq, x.as, x.yk, x.yg }) |p| x.gpu.freeDev(p);
+        x.gpa.free(x.slot_of);
+        x.gpa.free(x.owner);
+        x.gpa.free(x.used);
+        x.gpa.free(x.misses);
+        x.gpa.free(x.rowbuf);
+        x.gpa.free(x.codes);
+        x.gpa.destroy(x);
+    }
+
+    /// The slot of (layer, expert) if cached (and mark it used).
+    pub fn lookup(x: *XCache, li: usize, e: usize) ?u32 {
+        x.lookups += 1;
+        const s = x.slot_of[li * x.experts + e];
+        if (s < 0) return null;
+        x.clock += 1;
+        x.used[@intCast(s)] = x.clock;
+        x.hits += 1;
+        return @intCast(s);
+    }
+
+    /// After a miss: on the expert's second miss, put it in the layer's least recently used slot.
+    pub fn missed(x: *XCache, li: usize, e: usize, bp: bpx.Layer) !void {
+        const i = li * x.experts + e;
+        if (x.misses[i] < 1) {
+            x.misses[i] += 1;
+            return;
+        }
+        x.misses[i] = 0;
+        var victim = li * x.quota;
+        for (li * x.quota..(li + 1) * x.quota) |s| {
+            if (x.used[s] < x.used[victim]) victim = s;
+        }
+        if (x.owner[victim] >= 0) x.slot_of[li * x.experts + @as(usize, @intCast(x.owner[victim]))] = -1;
+        try x.fill(victim, &bp.gu[e], &bp.dn[e]);
+        x.owner[victim] = @intCast(e);
+        x.slot_of[i] = @intCast(victim);
+        x.clock += 1;
+        x.used[victim] = x.clock;
+    }
+
+    /// Convert one expert to 4-bit rows and upload it into a slot.
+    fn fill(x: *XCache, slot: usize, gu: anytype, dn: anytype) !void {
+        var at: usize = 0;
+        at += x.rows(gu, 2 * x.inter, x.hidden, true, x.rowbuf[at..]);
+        at += x.rows(dn, x.hidden, x.inter, false, x.rowbuf[at..]);
+        std.debug.assert(at == x.slot_bytes);
+        try x.gpu.segEnd();
+        try hal.Backend.upload(x.pool + slot * x.slot_bytes, x.rowbuf, x.gpu.stream);
+    }
+
+    fn rows(x: *XCache, m: anytype, nrows: usize, cols: usize, comptime is_bp3: bool, out: []u8) usize {
+        const rb = rowBytes(cols);
+        const ng = cols / G;
+        for (0..nrows) |r| {
+            const codes = x.codes[0..cols];
+            if (is_bp3) bpx.bp3Row(m, r, codes) else bpx.q4Row(m, r, codes);
+            const row = out[r * rb ..][0..rb];
+            // byte b of 16-weight chunk j: weight 16j+b low, 16j+8+b high
+            for (0..cols / 16) |j| {
+                for (0..8) |b| row[j * 8 + b] = codes[16 * j + b] | (codes[16 * j + 8 + b] << 4);
+            }
+            for (0..ng) |g| std.mem.writeInt(u16, row[cols / 2 + 2 * g ..][0..2], bpx.scaleAt(m.scales_f16, r, g, ng), .little);
+        }
+        return nrows * rb;
+    }
+
+    /// Run the hits (slots and weights, at most max_hits) on x, whose int8 copy is xq/xs;
+    /// the weighted sum lands in yg. The launches are the same whatever the hits.
+    pub fn run(x: *XCache, slots: []const u32, weights: []const f32, xq: Ptr, xs: Ptr) !void {
+        var tbl: [1 + max_hits]u32 = @splat(0);
+        tbl[0] = @intCast(slots.len);
+        @memcpy(tbl[1..][0..slots.len], slots);
+        var w: [max_hits]f32 = @splat(0);
+        @memcpy(w[0..weights.len], weights);
+        try x.gpu.put(x.table, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(&tbl)));
+        try x.gpu.put(x.wts, &w);
+        const I = x.inter;
+        const H = x.hidden;
+        var pool = x.pool;
+        var sl = x.table + 4;
+        var cnt = x.table;
+        var sb: u64 = x.slot_bytes;
+        var moff: u64 = 0;
+        var pxq = xq;
+        var pxs = xs;
+        var xstride: u64 = 0; // gate_up: every hit reads the same x
+        var gu = x.gu;
+        var nrow: u32 = @intCast(2 * I);
+        var cols: u32 = @intCast(H);
+        var zp: f32 = 3.5;
+        var p1 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff, &pxq, &pxs, &xstride, &gu, &nrow, &cols, &zp };
+        try x.gpu.launch(x.k[0], .{ @intCast((2 * I + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        var aq = x.aq;
+        var as = x.as;
+        var Iu: u32 = @intCast(I);
+        var p2 = [_]?*anyopaque{ &gu, &cnt, &aq, &as, &Iu };
+        try x.gpu.launch(x.k[1], .{ @intCast((I / 64 + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p2);
+        var moff2: u64 = 2 * I * rowBytes(H);
+        var xstride2: u64 = I;
+        var yk = x.yk;
+        var rows2: u32 = @intCast(H);
+        var cols2: u32 = @intCast(I);
+        var zp2: f32 = 7.5;
+        var p3 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff2, &aq, &as, &xstride2, &yk, &rows2, &cols2, &zp2 };
+        try x.gpu.launch(x.k[0], .{ @intCast((H + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p3);
+        var wp = x.wts;
+        var yg = x.yg;
+        var Hu: u32 = @intCast(H);
+        var p4 = [_]?*anyopaque{ &yk, &wp, &cnt, &yg, &Hu };
+        try x.gpu.launch(x.k[2], .{ @intCast((H + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p4);
+    }
+
+    /// y += yg on the GPU (after the CPU's experts went up into y).
+    pub fn addInto(x: *XCache, y: Ptr) !void {
+        var yp = y;
+        var yg = x.yg;
+        var n: u32 = @intCast(x.hidden);
+        var p = [_]?*anyopaque{ &yp, &yg, &n };
+        try x.gpu.launch(x.k[3], .{ @intCast((x.hidden + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+    }
+};

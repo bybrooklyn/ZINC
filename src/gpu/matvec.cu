@@ -523,3 +523,78 @@ extern "C" __global__ void __launch_bounds__(128) k_gdn_head_n128(float *S_all, 
         for (int i = 0; i < 128; i++) S[i * dv + j] = c[i];
     }
 }
+
+// ---- the VRAM expert cache: routed experts in 4-bit codes, run on the GPU ----
+// A cached expert is gate_up (2I x H) then down (H x I): each row is cols/2 bytes of codes,
+// where byte b of a 16-weight chunk holds weight b (low nibble) and b+8 (high), then the
+// row's f16 scales, one per 128. w = s * (code - zp): zp 3.5 for gate_up, 7.5 for down.
+// The hit list (slot, weight) lives in VRAM, so the launches are the same every token.
+
+__device__ __forceinline__ size_t xcRow(unsigned cols) { return cols / 2 + cols / 128 * 2; }
+
+// Row `row` of one cached matrix against int8 x (scale per 64), lanes t, t+n, ...
+__device__ float xcPart(const unsigned char *m, const signed char *xq, const float *xs, unsigned row, unsigned cols, float zp, unsigned t, unsigned n) {
+    const unsigned char *r = m + (size_t)row * xcRow(cols);
+    const __half *sc = (const __half *)(r + cols / 2);
+    float acc = 0.f;
+    for (unsigned j = t; j < cols / 16; j += n) {
+        uint2 v = ((const uint2 *)r)[j];
+        int4 a = ((const int4 *)xq)[j];
+        int lo0 = v.x & 0x0F0F0F0F, lo1 = v.y & 0x0F0F0F0F; // weights 0..7
+        int hi0 = (v.x >> 4) & 0x0F0F0F0F, hi1 = (v.y >> 4) & 0x0F0F0F0F; // weights 8..15
+        int d = __dp4a(lo0, a.x, 0);
+        d = __dp4a(lo1, a.y, d);
+        d = __dp4a(hi0, a.z, d);
+        d = __dp4a(hi1, a.w, d);
+        int sx = __dp4a(0x01010101, a.x, 0);
+        sx = __dp4a(0x01010101, a.y, sx);
+        sx = __dp4a(0x01010101, a.z, sx);
+        sx = __dp4a(0x01010101, a.w, sx);
+        acc += __half2float(sc[j / 8]) * xs[j / 4] * ((float)d - zp * (float)sx);
+    }
+    return acc;
+}
+
+// out[i][row] for the hit experts i < count[0] (grid.y = max hits); one warp per row.
+extern "C" __global__ void k_xc_mv(const unsigned char *pool, const unsigned *slots, const unsigned *count,
+                                   unsigned long long slot_bytes, unsigned long long moff, const signed char *xq,
+                                   const float *xs, unsigned long long xstride, float *out, unsigned rows, unsigned cols, float zp) {
+    unsigned i = blockIdx.y;
+    if (i >= count[0]) return;
+    unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const unsigned char *m = pool + (size_t)slots[i] * slot_bytes + moff;
+    float s = warpSum(xcPart(m, xq + i * xstride, xs + i * (xstride / 64), row, cols, zp, lane, 32));
+    if (lane == 0) out[(size_t)i * rows + row] = s;
+}
+
+// act = silu(gate) * up per hit, quantized to int8 per 64 (one warp per group of 64).
+extern "C" __global__ void k_xc_act(const float *gu, const unsigned *count, signed char *aq, float *as, unsigned I) {
+    unsigned i = blockIdx.y;
+    if (i >= count[0]) return;
+    unsigned g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (g * 64 >= I) return;
+    const float *row = gu + (size_t)i * 2 * I;
+    float v0 = siluf(row[g * 64 + lane]) * row[I + g * 64 + lane];
+    float v1 = siluf(row[g * 64 + 32 + lane]) * row[I + g * 64 + 32 + lane];
+    float m = fmaxf(fabsf(v0), fabsf(v1));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    float inv = m > 0.f ? 127.f / m : 0.f;
+    aq[(size_t)i * I + g * 64 + lane] = (signed char)__float2int_rn(v0 * inv);
+    aq[(size_t)i * I + g * 64 + 32 + lane] = (signed char)__float2int_rn(v1 * inv);
+    if (lane == 0) as[(size_t)i * (I / 64) + g] = m / 127.f;
+}
+
+// y[j] = sum over hits of w[i] * yk[i][j]
+extern "C" __global__ void k_xc_sum(const float *yk, const float *w, const unsigned *count, float *y, unsigned H) {
+    unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= H) return;
+    float s = 0.f;
+    for (unsigned i = 0; i < count[0]; i++) s += w[i] * yk[(size_t)i * H + j];
+    y[j] = s;
+}
+
+extern "C" __global__ void k_add(float *y, const float *x, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += x[i];
+}

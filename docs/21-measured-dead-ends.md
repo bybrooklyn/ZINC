@@ -12,5 +12,8 @@ and did not pay. Recorded so they are not tried again blind.
 | Dynamic top-k: skip routed experts whose weight is below a threshold (`Q4Z_MIN_EXPERT_W`) | 0.06: 1.5% skipped, KL 0.102 -> 0.111; 0.10: 25% skipped, KL 0.244, same top token 77.5% | The router spreads its weight too evenly: any threshold that saves real bytes costs too much. Kept as an option, off. |
 | 2-bit or mixed 2/3-bit experts | KL 0.394 / 0.312 nats, 71-74% same top token | Too lossy; calibrated 3-bit gate_up is the floor (g64: 0.110; bitplane BP3 + Q4 down: 0.108). |
 
-A GPU expert cache cannot help on this machine while the desktop holds ~2.7 GB of VRAM: the
-4.3 GiB of always-used weights already do not all fit.
+VRAM expert cache (`xcache.zig`, built 2026-12-06): what VRAM is left after the int8 trunk
+holds 3-4 experts a layer, which serve 14-22% of expert uses (KL 0.108 vs 0.102). No speedup
+shows above the page-fault noise of a loaded desktop. It turns on by itself when VRAM is free
+(`Q4Z_XCACHE_MB` sets the size, 0 turns it off); with the desktop's 2.7 GB freed it would hold
+~15 a layer, about half the expert work.
