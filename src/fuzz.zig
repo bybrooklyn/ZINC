@@ -236,9 +236,9 @@ fn change(a: std.mem.Allocator, r: std.Random, v: *Value, other: Value) !void {
         4 => v.* = .{ .string = strs[r.uintLessThan(usize, strs.len)] },
         5 => v.* = .{ .array = std.json.Array.init(a) },
         6 => v.* = .{ .object = .empty },
-        7 => v.* = other,
+        7 => v.* = try clone(a, other),
         8 => switch (v.*) { // duplicate an element or wrap it
-            .array => |*arr| if (arr.items.len > 0) try arr.append(arr.items[r.uintLessThan(usize, arr.items.len)]),
+            .array => |*arr| if (arr.items.len > 0) try arr.append(try clone(a, arr.items[r.uintLessThan(usize, arr.items.len)])),
             else => {
                 var arr = std.json.Array.init(a);
                 try arr.append(v.*);
@@ -253,14 +253,33 @@ fn change(a: std.mem.Allocator, r: std.Random, v: *Value, other: Value) !void {
             else => {},
         },
         10 => if (v.* == .object and other == .object) { // graft keys from another seed
-            var it = other.object.iterator();
-            while (it.next()) |kv| if (r.boolean()) try v.object.put(a, kv.key_ptr.*, kv.value_ptr.*);
+            // copies first: `other` may be `v` itself
+            const keys = try a.dupe([]const u8, other.object.keys());
+            const vals = try a.dupe(Value, other.object.values());
+            for (keys, vals) |k, x| if (r.boolean()) try v.object.put(a, k, try clone(a, x));
         },
         else => if (v.* == .string) { // stretch a string
             const s = try a.alloc(u8, v.string.len * 4 + 1);
             for (s, 0..) |*c, i| c.* = if (v.string.len == 0) 'a' else v.string[i % v.string.len];
             v.string = s;
         },
+    }
+}
+
+/// A deep copy, so later edits do not reach shared nodes.
+fn clone(a: std.mem.Allocator, v: Value) !Value {
+    switch (v) {
+        .array => |arr| {
+            var out = try std.json.Array.initCapacity(a, arr.items.len);
+            for (arr.items) |x| out.appendAssumeCapacity(try clone(a, x));
+            return .{ .array = out };
+        },
+        .object => |obj| {
+            var out: std.json.ObjectMap = .empty;
+            for (obj.keys(), obj.values()) |k, x| try out.put(a, k, try clone(a, x));
+            return .{ .object = out };
+        },
+        else => return v,
     }
 }
 
