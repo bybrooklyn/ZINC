@@ -16,7 +16,7 @@ Checked means there is a test or a measurement behind it.
 | Long prompts | Sparse attention (past 2,048 tokens) has its output checked on the tiny model only. The KV cache is BF16 by default: 20 KiB a token for the real model, so 100K tokens is about 2 GB. `ZINC_KV=nvfp4` stores 4-bit NVFP4 instead (592 of 2048 bytes a token and layer); on the tiny model it stays close to BF16 (mean KL ~1e-3), not yet measured on the real model. KV rows sit in shared 256-token pages, so prompt snapshots do not copy them. The prefill indexer selects a whole chunk at once. On the real model an 8,029-token prompt has been timed (see Speed); nothing longer has run, and long-context quality is not measured. |
 | Tokenizer | Pre-splits text like `tokenizer.json`'s regex, then BPE per piece. Matches the reference `tokenizers` library (0.23) token for token on the real vocabulary across 114 files (every doc and source file here) plus a Unicode stress text (CJK, emoji with joiners, combining marks, RTL scripts, CRLF, digit runs): `zn tokenize` and `tools/golden/tokcmp.py`. |
 | Web UI, ASCII-only input | `GET /` serves a chat page; `--ascii-only` (or the wizard) reduces client text to ASCII (#5). Unit-tested; neither has been used against the real model. |
-| Quantized experts (#4: `zn quant`, `zn calib`) | One-time conversion of the experts into a file beside the checkpoint. Default: `quant --bitplane` (gate_up 3-bit BP3, down 4-bit Q4, groups of 128) weighted by `zn calib` importance, 12.97 GiB; `serve` and `gen` load `~/.zinc/models/experts.q4x` (`--experts none` for BF16). Real model against the original weights, 511 positions of `docs/04`: KL 0.102-0.104 nats, same top token 86.3-86.9%, perplexity 6.37 vs 6.34. `quant --bitplane --gptq` (not the default) measured KL 0.079, top token 86.1%, perplexity 6.27. Both are above the gate's 0.050 mean-KL hard fail by `zn kld`; the gate itself has run only on the default experts. 2-bit (KL 0.39) and 2/3-bit (0.31) are too lossy. The quantizer fits scales with 16-wide vectors (~10 ns a weight). |
+| Quantized experts (#4: `zn quant`, `zn calib`) | One-time conversion of the experts into a file beside the checkpoint. Without `--gptq`: `quant --bitplane` (gate_up 3-bit BP3, down 4-bit Q4, groups of 128) weighted by `zn calib` importance, 12.97 GiB; `serve` and `gen` load `~/.zinc/models/experts.q4x` (`--experts none` for BF16). Real model against the original weights, 511 positions of `docs/04`: KL 0.102-0.104 nats, same top token 86.3-86.9%, perplexity 6.37 vs 6.34. `quant --bitplane --gptq` (`zn setup` builds its experts with `--gptq`) measured KL 0.079, top token 86.1%, perplexity 6.27. Both are above the gate's 0.050 mean-KL hard fail by `zn kld`; the gate itself has run only on the non-GPTQ experts. 2-bit (KL 0.39) and 2/3-bit (0.31) are too lossy. The quantizer fits scales with 16-wide vectors (~10 ns a weight). |
 | Bitplane kernels (`BP2`/`BP3`/`Q4`) | Hand-written AVX-512 (Zen 5 asm for BP3/BP2, C intrinsics for Q4), bit-exact with C oracles, 176-189 GMAC/s a core in L2. The engine uses BP3 and Q4 for the routed experts (decode and prefill); int8 activations with one scale per vector measured harmless. |
 | Image input | `serve` takes images in all three APIs (base64 PNG or JPEG; no remote URLs): the vision tower runs on the CPU, image tokens get M-RoPE positions, prompt reuse checks the images. The tower matches transformers (cosine 1.000000, max diff 1e-5), and image requests work end to end through `serve` on the real model. |
 | Quality gate (`zn gate`) | KL, top-1 and top-5 over held-out prose, code, tool and math texts against `docs/04`'s thresholds; exit 3 on a hard fail. **It fails on the real model** (exit 3, bitplane experts, 512 tokens a set): mean KL 0.063 on code (hard fail above 0.040), 0.222 on prose and 1.10 on tool use (above 0.050); math, at 0.041, is under the hard fail. The tool-use set's chat-format text is discussed in `docs/22`. |
@@ -33,11 +33,19 @@ Checked means there is a test or a measurement behind it.
 
 ## Install
 
-`install.sh` (Linux) uses the Zig on `PATH` if it is 0.17.0 or newer, else fetches 0.17.1 into `~/.zinc/toolchain`, builds the `zn` command into `~/.local/bin` and runs `zn wizard`, which sets up `~/.zinc`: it offers to download the checkpoint (`zn pull --run`, ~104 GiB, asks first), build the bitplane experts file (`zn quant --bitplane`) and fetch the MTP head (`zn pull --mtp`, 1.7 GB), then sets devices, ASCII mode and the context length (the model handles 1M tokens; the KV cache takes 20 KiB of RAM a token, 20 GiB at 1M), and lists the coding agents it found. The wizard does not calibrate: for more accurate experts, run `zn calib` with a text of your own before building them. Run `zn wizard` again any time. The installer has not been re-tested end to end on a fresh machine.
+`install.sh` (Linux) installs the release binary for the CPU (`zn-x86_64-linux-avx512`: x86_64-v4 plus AVX-512 VNNI and GFNI, which the expert kernels need, i.e. Zen 4+ or Ice Lake+; else `zn-x86_64-linux-v3`, AVX2, slower experts), checked against `SHA256SUMS`, or builds from source (`ZINC_FROM_SOURCE=1`, or when run in a checkout) with the Zig on `PATH` if it is 0.17.0 or newer, else 0.17.1 fetched into `~/.zinc/toolchain`. Then `zn doctor` checks the machine and `zn setup` gets to a working model in one go, resumably: `chattr +m` on a compressed btrfs, the checkpoint (`zn pull --run`, ~104 GiB), GPTQ bitplane experts from a built-in calibration text (~15 min), the MTP head, devices and context, and a 10-token smoke test. `zn setup --yes` asks nothing. Then `zn chat` or `zn serve`; `zn service install` runs `zn serve` as a systemd user service. Releases are built by `.github/workflows/release.yml` on `v*` tags; the end-to-end install has not been run on a fresh machine.
 
 **Windows is not supported: zn does not build there.** `install.ps1` fails at the build step.
 
 The command is `zn` (it was `zinc`). For one release `install.sh` leaves a link `zinc -> zn` where an old `zinc` was installed, so scripts keep working; it removes an old `q4z` binary. ZInC uses an existing `~/.q4z` data directory when `~/.zinc` is absent.
+
+## Quick start
+
+```sh
+just build && just serve      # then open http://127.0.0.1:8080
+```
+
+`just build` builds the chat UI first when Node.js 24 and npm are present and compiles it into `zn`; without them `zn` serves a small built-in page. `just serve` serves the checkpoint in `~/.zinc/models/raw` (`ZINC_MODEL`, `ZINC_PORT`; extra flags pass through). `just setup` checks the tools; `just` lists every task.
 
 ## Try it
 
@@ -63,13 +71,25 @@ mkdir -p ~/.zinc/models                    # with an existing ~/.q4z, use ~/.q4z
 ./zig-out/bin/zn serve --model model                                     # picks up experts.q4x
 ```
 
+## Chat in the terminal
+
+`zn chat` is an interactive chat on one engine session: each turn prefills only what is new. It loads like `zn serve` (`--model`, `--experts`, `--gpu`, `--ctx`, `--mtp`; `just chat` runs it).
+
+```sh
+./zig-out/bin/zn chat                          # interactive; /help lists the commands
+./zig-out/bin/zn chat --prompt "What is 17 * 3?"
+git diff | ./zig-out/bin/zn chat --prompt "Review this" --think low
+```
+
+Replies stream with light Markdown (headings, bold, inline code, fenced code blocks, lists) wrapped to the terminal; thinking collapses to one line (`/think show` shows it). A status line follows each reply: tokens, tok/s, prefill time, new and reused prompt tokens, context used. Keys: Alt+Enter or a trailing `\` for a new line (pasted text stays one message), Up/Down history (kept in `~/.zinc/chat_history`), Tab completes commands, Ctrl+C clears the line or stops a reply at the next token (the partial reply stays), Ctrl+D quits. Commands: `/clear`, `/system`, `/think on|off|low|high|xhigh|show|hide`, `/temp`, `/top_p`, `/top_k`, `/seed`, `/max`, `/image FILE`, `/save FILE` and `/load FILE` (an OpenAI chat request as JSON), `/stats`, `/retry`, `/undo`, `/model info`, `/exit`. With `--prompt` or piped stdin it prints one reply on stdout (status on stderr). Without a color terminal (`TERM=dumb`, `NO_COLOR`) it reads plain lines.
+
 ## llama.cpp chat UI
 
-Run `./scripts/get-ui.sh` with Node.js 24 and npm to build and install the chat UI in `~/.zinc/ui` (`~/.q4z/ui` if that is the data directory). Restart `zn serve` and open `http://127.0.0.1:8080`. Use `zn serve --ui DIR` to serve another build. If the default directory is absent, ZInC serves its built-in page.
+`zn` carries llama.cpp's chat UI inside the binary (gzipped, about 2.8 MB) and serves it at `/`. `just ui` (or `scripts/get-ui.sh build/ui`) builds it with Node.js 24 and npm at a pinned llama.cpp commit; `zig build` embeds `build/ui` when it exists. `-Dui=auto` (default) embeds it if built, `-Dui=on` builds it first and fails without Node, `-Dui=off` leaves only the built-in page. `zn serve --ui DIR` serves another build from disk instead; a binary without the UI still serves `~/.zinc/ui` (`~/.q4z/ui` if that is the data directory) if present (`scripts/get-ui.sh` with no argument installs there).
 
 The chat UI supports streaming, the thinking toggle, and measured token throughput. Image attachments require a loaded vision encoder. The chat-only build disables agent mode, tool execution, and MCP. ZInC does not provide audio or video input, model downloads or switching, stream replay, or live reasoning controls. Some llama.cpp sampling settings and assistant-message continuation are unavailable.
 
-The llama.cpp chat UI is copyright © 2023–2026 The ggml authors and licensed under MIT. The installer includes the upstream license. [Pinned llama.cpp source](https://github.com/ggml-org/llama.cpp/tree/9b2d8001a3c9a1451e5de7cc480833801b8f4b82/ui/apps/chat)
+The llama.cpp chat UI is copyright © 2023–2026 The ggml authors and licensed under MIT. Its license ships in the binary and is served at `/licenses/llama-ui.txt`. [Pinned llama.cpp source](https://github.com/ggml-org/llama.cpp/tree/9b2d8001a3c9a1451e5de7cc480833801b8f4b82/ui/apps/chat)
 
 ## Tests
 

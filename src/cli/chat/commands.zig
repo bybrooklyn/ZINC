@@ -1,0 +1,152 @@
+//! Slash commands: parsing and Tab completion.
+const std = @import("std");
+
+pub const Think = enum { on, off, low, high, xhigh, show, hide };
+
+pub const Cmd = union(enum) {
+    help,
+    clear,
+    system: []const u8, // empty: show it / drop it
+    think: ?Think, // null: show the setting
+    temp: f32,
+    top_p: f32,
+    top_k: u32,
+    seed: ?u64, // null: fresh randomness every reply
+    max: usize,
+    image: []const u8,
+    save: []const u8,
+    load: []const u8,
+    stats,
+    retry,
+    undo,
+    model,
+    exit,
+    /// a malformed or unknown command, with what to say
+    bad: []const u8,
+};
+
+pub const names = [_][]const u8{
+    "/help",  "/clear", "/system", "/think", "/temp",  "/top_p", "/top_k", "/seed", "/max",
+    "/image", "/save",  "/load",   "/stats", "/retry", "/undo",  "/model", "/exit", "/quit",
+};
+
+pub const help =
+    \\  /help                 this list
+    \\  /clear                start a new conversation
+    \\  /system <text>        set the system prompt (no text: show it; /system - drops it)
+    \\  /think on|off|low|high|xhigh   reasoning effort; /think show|hide the thinking
+    \\  /temp <t>  /top_p <p>  /top_k <k>   sampling (temp 0: greedy)
+    \\  /seed <n>|random      seed each reply (random: fresh entropy)
+    \\  /max <tokens>         reply length limit
+    \\  /image <path>         attach a PNG or JPEG to the next message
+    \\  /save <file>  /load <file>   conversation as JSON (an OpenAI chat request)
+    \\  /stats                last reply and session counters
+    \\  /retry                sample the last reply again
+    \\  /undo                 drop the last exchange
+    \\  /model info           model, experts, placement, context
+    \\  /exit                 quit (also Ctrl+D)
+    \\  keys: Alt+Enter or a trailing \ for a new line, Ctrl+C clears / stops a reply,
+    \\        Up/Down history, Tab completes commands; //text sends a line starting with /
+    \\
+;
+
+/// Null when `line` is a message (`//x` is the message `/x`).
+pub fn parse(line: []const u8) ?Cmd {
+    const t = std.mem.trim(u8, line, " \t\r\n");
+    if (t.len < 2 or t[0] != '/' or t[1] == '/') return null;
+    const sp = std.mem.indexOfAny(u8, t, " \t") orelse t.len;
+    const name = t[1..sp];
+    const arg = std.mem.trim(u8, t[sp..], " \t");
+    const eq = struct {
+        fn f(a: []const u8, b: []const u8) bool {
+            return std.mem.eql(u8, a, b);
+        }
+    }.f;
+    if (eq(name, "help") or eq(name, "?")) return .help;
+    if (eq(name, "clear") or eq(name, "new")) return .clear;
+    if (eq(name, "system")) return .{ .system = arg };
+    if (eq(name, "think")) {
+        if (arg.len == 0) return .{ .think = null };
+        return .{ .think = std.meta.stringToEnum(Think, arg) orelse return .{ .bad = "/think on|off|low|high|xhigh|show|hide" } };
+    }
+    if (eq(name, "temp")) return .{ .temp = num(f32, arg, 0, 5) orelse return .{ .bad = "/temp <0..5>" } };
+    if (eq(name, "top_p")) return .{ .top_p = num(f32, arg, 0, 1) orelse return .{ .bad = "/top_p <0..1>" } };
+    if (eq(name, "top_k")) return .{ .top_k = num(u32, arg, 0, 1 << 20) orelse return .{ .bad = "/top_k <n> (0: off)" } };
+    if (eq(name, "seed")) {
+        if (eq(arg, "random") or eq(arg, "off")) return .{ .seed = null };
+        return .{ .seed = num(u64, arg, 0, std.math.maxInt(u64)) orelse return .{ .bad = "/seed <n>|random" } };
+    }
+    if (eq(name, "max")) return .{ .max = num(usize, arg, 1, 1 << 24) orelse return .{ .bad = "/max <tokens>" } };
+    if (eq(name, "image")) return if (arg.len > 0) .{ .image = arg } else .{ .bad = "/image <path to a PNG or JPEG>" };
+    if (eq(name, "save")) return if (arg.len > 0) .{ .save = arg } else .{ .bad = "/save <file>" };
+    if (eq(name, "load")) return if (arg.len > 0) .{ .load = arg } else .{ .bad = "/load <file>" };
+    if (eq(name, "stats")) return .stats;
+    if (eq(name, "retry") or eq(name, "regen")) return .retry;
+    if (eq(name, "undo")) return .undo;
+    if (eq(name, "model")) return .model;
+    if (eq(name, "exit") or eq(name, "quit") or eq(name, "q")) return .exit;
+    return .{ .bad = "unknown command; /help lists them" };
+}
+
+fn num(comptime T: type, s: []const u8, lo: T, hi: T) ?T {
+    const v = switch (@typeInfo(T)) {
+        .float => std.fmt.parseFloat(T, s) catch return null,
+        else => std.fmt.parseInt(T, s, 10) catch return null,
+    };
+    if (v < lo or v > hi) return null;
+    return v;
+}
+
+const think_args = [_][]const u8{ "on", "off", "low", "high", "xhigh", "show", "hide" };
+
+/// Tab on `line`: the completed line (in `buf`), or null with the candidates in `list`
+/// when there are several (and no longer common prefix).
+pub fn complete(line: []const u8, buf: []u8, list: *std.ArrayList([]const u8), a: std.mem.Allocator) !?[]const u8 {
+    list.clearRetainingCapacity();
+    if (line.len == 0 or line[0] != '/') return null;
+    const sp = std.mem.indexOfScalar(u8, line, ' ');
+    const word = if (sp) |s| line[s + 1 ..] else line;
+    const pool: []const []const u8 = if (sp == null) &names else if (std.mem.startsWith(u8, line, "/think ")) &think_args else if (std.mem.startsWith(u8, line, "/model ")) &.{"info"} else return null;
+    for (pool) |n| if (std.mem.startsWith(u8, n, word)) try list.append(a, n);
+    if (list.items.len == 0) return null;
+    var common = list.items[0];
+    for (list.items[1..]) |n| {
+        var k: usize = 0;
+        while (k < common.len and k < n.len and common[k] == n[k]) k += 1;
+        common = common[0..k];
+    }
+    const head = line[0 .. line.len - word.len];
+    const tail = if (list.items.len == 1) " " else "";
+    if (list.items.len > 1 and common.len == word.len) return null;
+    if (head.len + common.len + tail.len > buf.len) return null;
+    list.clearRetainingCapacity();
+    return try std.fmt.bufPrint(buf, "{s}{s}{s}", .{ head, common, tail });
+}
+
+test "parsing commands and messages" {
+    try std.testing.expect(parse("hello") == null);
+    try std.testing.expect(parse("//etc/passwd") == null);
+    try std.testing.expectEqual(@as(f32, 0.7), parse("/temp 0.7").?.temp);
+    try std.testing.expect(parse("/temp hot").? == .bad);
+    try std.testing.expectEqual(Think.low, parse(" /think low ").?.think.?);
+    try std.testing.expectEqualStrings("be brief", parse("/system   be brief").?.system);
+    try std.testing.expectEqual(@as(?u64, 42), parse("/seed 42").?.seed);
+    try std.testing.expectEqual(@as(?u64, null), parse("/seed random").?.seed);
+    try std.testing.expectEqualStrings("a b.png", parse("/image a b.png").?.image);
+    try std.testing.expect(parse("/image").? == .bad);
+    try std.testing.expect(parse("/frobnicate").? == .bad);
+    try std.testing.expect(parse("/exit").? == .exit);
+}
+
+test "Tab completes commands and their arguments" {
+    const a = std.testing.allocator;
+    var list: std.ArrayList([]const u8) = .empty;
+    defer list.deinit(a);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("/retry ", (try complete("/ret", &buf, &list, a)).?);
+    try std.testing.expectEqualStrings("/think hi", (try complete("/think h", &buf, &list, a)).?);
+    try std.testing.expectEqualStrings("/think high ", (try complete("/think hig", &buf, &list, a)).?);
+    try std.testing.expect((try complete("/", &buf, &list, a)) == null);
+    try std.testing.expect((try complete("/s", &buf, &list, a)) == null);
+    try std.testing.expectEqual(@as(usize, 4), list.items.len); // system seed save stats
+}

@@ -1,0 +1,158 @@
+//! End to end on the tiny model, no terminal: turns reuse the prefix, /retry and /undo come
+//! back to a saved state, Ctrl+C keeps the partial reply, /save and /load round trip.
+const std = @import("std");
+const engine = @import("../../engine/model.zig");
+const testdata = @import("../../engine/testdata.zig");
+const bpe = @import("../../tok/bpe.zig");
+const turn = @import("turn.zig");
+const Chat = @import("repl.zig").Chat;
+
+/// One token per printable ASCII byte, plus the chat template's control tokens.
+fn tinyTokenizer(a: std.mem.Allocator) !bpe.Tokenizer {
+    var j: std.Io.Writer.Allocating = .init(a);
+    defer j.deinit();
+    const w = &j.writer;
+    try w.writeAll("{\"model\":{\"vocab\":{\"\\n\":10");
+    for (0x20..0x7f) |b| {
+        try w.writeAll(",\"");
+        if (b == '"' or b == '\\') try w.writeByte('\\');
+        try w.print("{c}\":{d}", .{ @as(u8, @intCast(b)), b });
+    }
+    try w.writeAll("},\"merges\":[]},\"added_tokens\":[");
+    const specials = [_][]const u8{ "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>" };
+    for (specials, 0..) |s, i| try w.print("{s}{{\"id\":{d},\"content\":\"{s}\"}}", .{ if (i > 0) "," else "", 200 + i, s });
+    try w.writeAll("]}");
+    return bpe.Tokenizer.loadHuggingFaceJson(a, j.written());
+}
+
+const Stopper = struct {
+    calls: usize = 0,
+    at: usize,
+    fn f(ctx: *anyopaque) bool {
+        const s: *Stopper = @ptrCast(@alignCast(ctx));
+        s.calls += 1;
+        return s.calls >= s.at;
+    }
+};
+
+test "chat turns on the tiny model reuse the prefix; retry, undo, stop, save and load" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.max_context = 4096;
+    var tok = try tinyTokenizer(arena);
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 12 };
+    defer eng.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var c = Chat.init(gpa, io, &eng, &out.writer, false);
+    defer c.deinit();
+
+    try std.testing.expect(try c.line("/think off"));
+    try std.testing.expect(try c.line("hello there"));
+    const first = eng.last;
+    try std.testing.expectEqual(@as(usize, 0), first.reused);
+    try std.testing.expect(first.prompt > 10);
+
+    try std.testing.expect(try c.line("and again"));
+    const second = eng.last;
+    try std.testing.expect(second.reused >= first.prompt);
+    try std.testing.expect(second.reused < second.prompt);
+    try std.testing.expectEqual(@as(usize, 4), c.convo.msgs.items.len);
+
+    // /retry samples the last reply again from the state after the first prompt
+    try std.testing.expect(try c.line("/retry"));
+    try std.testing.expectEqual(second.prompt, eng.last.prompt);
+    try std.testing.expect(eng.last.reused >= first.prompt);
+    try std.testing.expectEqual(@as(usize, 4), c.convo.msgs.items.len);
+
+    // /undo drops the exchange; the next message still starts from a saved state
+    try std.testing.expect(try c.line("/undo"));
+    try std.testing.expectEqual(@as(usize, 2), c.convo.msgs.items.len);
+    try std.testing.expect(try c.line("something else"));
+    try std.testing.expect(eng.last.reused >= first.prompt);
+
+    // Ctrl+C: the reply stops at the next token and what came stays in the conversation
+    var stop: Stopper = .{ .at = 3 };
+    c.disp.poll = .{ .ctx = &stop, .f = Stopper.f };
+    try std.testing.expect(try c.line("/max 64"));
+    try std.testing.expect(try c.line("go on"));
+    c.disp.poll = null;
+    const goon = eng.last;
+    try std.testing.expect(eng.last.tokens <= 2);
+    try std.testing.expectEqual(eng.last.tokens == 2, eng.last.interrupted);
+    try std.testing.expectEqual(@as(usize, 6), c.convo.msgs.items.len);
+
+    // /save and /load
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    const path = try std.fmt.allocPrint(arena, "{s}/c.json", .{dir});
+    const saved = try c.convo.toJson(gpa);
+    defer gpa.free(saved);
+    try std.testing.expect(try c.line(try std.fmt.allocPrint(arena, "/save {s}", .{path})));
+    try std.testing.expect(try c.line("/clear"));
+    try std.testing.expectEqual(@as(usize, 0), c.convo.msgs.items.len);
+    try std.testing.expect(try c.line(try std.fmt.allocPrint(arena, "/load {s}", .{path})));
+    const loaded = try c.convo.toJson(gpa);
+    defer gpa.free(loaded);
+    try std.testing.expectEqualStrings(saved, loaded);
+
+    // a turn on another conversation resets the session; the saved states survive it
+    try std.testing.expect(try c.line("/clear"));
+    try std.testing.expect(try c.line("zzz"));
+    try std.testing.expect(try c.line(try std.fmt.allocPrint(arena, "/load {s}", .{path})));
+    try std.testing.expect(try c.line("more"));
+    try std.testing.expect(eng.last.reused >= goon.prompt);
+
+    // without saved states a retry prefills everything again
+    eng.dropMarks();
+    eng.keep = 0;
+    try std.testing.expect(try c.line("one more"));
+    try std.testing.expect(try c.line("/retry"));
+    try std.testing.expectEqual(@as(usize, 0), eng.last.reused);
+
+    try std.testing.expect(try c.line("/image x.png")); // no vision encoder: refused, no crash
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "no vision encoder") != null);
+    try std.testing.expect(!try c.line("/exit"));
+}
+
+test "Ctrl+C during a speculative reply ends it normally" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.lookup = try engine.spec.Lookup.init(gpa, 4, .{});
+    var tok = try tinyTokenizer(arena_state.allocator());
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 32, .keep = 0 };
+    defer eng.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var c = Chat.init(gpa, std.testing.io, &eng, &out.writer, false);
+    defer c.deinit();
+    try std.testing.expect(try c.line("/temp 0"));
+    for ([_]usize{ 1, 4 }) |at| {
+        var stop: Stopper = .{ .at = at };
+        c.disp.poll = .{ .ctx = &stop, .f = Stopper.f };
+        try std.testing.expect(try c.line("tell me more"));
+        try std.testing.expect(eng.last.tokens < at);
+        try std.testing.expectEqual(@as(?@import("convo.zig").Role, .assistant), if (c.convo.last()) |m| m.role else null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "error") == null);
+}

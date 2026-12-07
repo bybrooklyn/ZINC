@@ -12,6 +12,7 @@ const Format = qmat.Format;
 const gptq = @import("gptq.zig");
 const bpx = @import("bpx.zig");
 const rot = @import("rot.zig");
+const refine = @import("refine.zig");
 const xfile = @import("xfile.zig");
 const Walk = @import("walk.zig").Walk;
 const Stats = @import("xwrite.zig").Stats;
@@ -29,6 +30,8 @@ pub const Options = struct {
     /// Bitplane only: rotate every expert's inputs (rot.zig). Weights become W R^T and the
     /// collected inputs R x, so the Hessians are R H R^T.
     rot_seed: ?u64 = null,
+    /// Passes of rounding refinement after GPTQ (refine.zig); 0: off.
+    refine: u8 = 0,
 };
 
 /// Every routed expert's inputs of one layer, with token indices.
@@ -185,10 +188,18 @@ pub fn quantW(gpa: std.mem.Allocator, mode: Mode, fmt: Format, rows: usize, d: u
         defer gpa.free(sc);
         const v = sc[128 * d ..][0..d];
         const t = sc[128 * d + d ..];
+        // prepare consumes H: refinement keeps a copy
+        const hc = try gpa.alloc(f32, if (o.refine > 0) d * d else 0);
+        defer gpa.free(hc);
         var damp = o.damp;
         for (0..4) |_| {
+            if (o.refine > 0) @memcpy(hc, h);
             if (gptq.prepare(h, d, damp, sc[0 .. 128 * d], v)) {
                 _ = gptq.solve(fmt, rows, d, w, h, v, e, t, codes, scales);
+                if (o.refine > 0) {
+                    refine.regularize(hc, d, damp);
+                    _ = try refine.refine(gpa, fmt, rows, d, w, hc, o.refine, e, codes, scales);
+                }
                 done = true;
                 break;
             } else |_| {

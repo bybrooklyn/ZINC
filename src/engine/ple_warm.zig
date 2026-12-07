@@ -70,10 +70,17 @@ pub const Warm = struct {
             var h: [ple.max_hist]u32 = undefined;
             const hist = ple.histAt(w.before[0..w.n_before], w.tokens, i, &h);
             for (w.m.layers) |*l| if (l.ple) |*p| {
+                const cache = ple.cacheOf(p);
                 var it = ple.RowIds.init(c, p, hist, w.tokens[i]);
                 while (it.next()) |r| {
+                    if (cache) |cc| if (cc.has(r)) continue;
                     const b = ple.rowBytes(p, r);
                     std.mem.doNotOptimizeAway(b[0] ^ b[b.len - 1]); // the row's pages
+                    if (cache) |cc| {
+                        var buf: [ple.max_row_bytes]u8 = undefined;
+                        @memcpy(buf[0..b.len], b); // not under the set's lock
+                        cc.put(r, buf[0..b.len]);
+                    }
                 }
             };
         }

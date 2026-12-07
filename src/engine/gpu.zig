@@ -173,6 +173,20 @@ pub const Gpu = struct {
         self.resident_bytes += m.data.len;
     }
 
+    /// Forget m's VRAM copy (its host memory is about to go: a later allocation at the
+    /// same address must not find it). Matrices uploaded as a group go together.
+    pub fn drop(self: *Gpu, m: Mat) void {
+        const lo = @intFromPtr(m.data.ptr);
+        var i: usize = 0;
+        while (i < self.regions.items.len) {
+            const r = self.regions.items[i];
+            if (r.host >= lo and r.host < lo + @max(m.data.len, 1)) {
+                if (r.owned) B.free(r.dev);
+                _ = self.regions.orderedRemove(i);
+            } else i += 1;
+        }
+    }
+
     fn insertRegion(self: *Gpu, r: Region) !void {
         var i = self.regions.items.len;
         while (i > 0 and self.regions.items[i - 1].host > r.host) i -= 1;
@@ -541,6 +555,9 @@ pub const Gpu = struct {
         try self.segEnd();
         const t0 = now();
         defer self.busy_ns += now() - t0;
+        // wait (polled, with its deadline) first: a copy into pageable memory would block
+        // in the driver until the queued work is done, with no limit
+        try B.syncStream(self.stream);
         try B.download(std.mem.sliceAsBytes(data), d, self.stream);
         try B.syncStream(self.stream);
         self.trips += 1;

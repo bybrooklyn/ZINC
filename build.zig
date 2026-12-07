@@ -46,6 +46,7 @@ pub fn build(b: *std.Build) void {
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp2_zen5.S"));
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp3_zen5.S"));
     }
+    const uipack_tests = addUi(b, lib);
 
     const exe = b.addExecutable(.{
         .name = "zn",
@@ -115,6 +116,21 @@ pub fn build(b: *std.Build) void {
     ple_run.addPassthruArgs();
     b.step("bench-ple", "Time a prefill chunk's PLE row gather on the real n-gram table, cold and read ahead").dependOn(&ple_run.step);
 
+    const ple_stream = b.addExecutable(.{
+        .name = "bench-ple-stream",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_ple_stream.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    ple_stream.root_module.addIncludePath(b.path("src"));
+    ple_stream.root_module.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
+    const ple_stream_run = b.addRunArtifact(ple_stream);
+    ple_stream_run.addPassthruArgs();
+    b.step("bench-ple-stream", "PLE row cache hit rate and gather times on a calibration token stream; extract vs checkpoint").dependOn(&ple_stream_run.step);
+
     const pages_bench = b.addExecutable(.{
         .name = "bench-kv-pages",
         .root_module = b.createModule(.{
@@ -160,7 +176,9 @@ pub fn build(b: *std.Build) void {
 
     const filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this") orelse &.{};
     const tests = b.addTest(.{ .root_module = lib, .filters = filters });
-    b.step("test", "Run unit, property, and oracle tests").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Run unit, property, and oracle tests");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(uipack_tests);
 
     // The PTX is committed so building needs no CUDA toolkit; this regenerates it.
     const nvcc = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_75", "-O3" });
@@ -173,4 +191,49 @@ pub fn build(b: *std.Build) void {
     const check = b.step("check", "Compile the tests and the binary without running anything");
     check.dependOn(&tests.step);
     check.dependOn(&exe.step);
+}
+
+const UiMode = enum { auto, on, off };
+
+/// Embeds the chat UI bundle in build/ui (scripts/get-ui.sh) as the module "ui_bundle";
+/// returns the packer's tests.
+fn addUi(b: *std.Build, lib: *std.Build.Module) *std.Build.Step {
+    const mode = b.option(UiMode, "ui", "Embed the chat UI from build/ui: auto (if built), on (build it; needs Node 24), off") orelse .auto;
+    const pack = b.addExecutable(.{
+        .name = "uipack",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/uipack.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "static_ui", .module = b.createModule(.{ .root_source_file = b.path("src/server/static_ui.zig") }) }},
+        }),
+    });
+    lib.addImport("ui_test_bundle", b.createModule(.{ .root_source_file = packUi(b, pack, b.path("src/testdata/ui"), null) }));
+
+    // probed from the cwd (zig build runs at the repo root); removing the bundle reconfigures,
+    // and without one every build reconfigures until it appears
+    const built = if (std.Io.Dir.cwd().access(b.graph.io, "build/ui/index.html", .{})) |_| true else |_| false;
+    if (built) b.dependOnFileMetadata(b.path("build/ui/index.html")) else b.graph.poisonCache();
+    const bundle = switch (mode) {
+        .off => null,
+        .auto => if (built) packUi(b, pack, b.path("build/ui"), null) else null,
+        .on => blk: {
+            const get = b.addSystemCommand(&.{ "bash", "scripts/get-ui.sh", "build/ui" });
+            get.has_side_effects = true; // it returns at once when build/ui matches its pinned commit
+            break :blk packUi(b, pack, b.path("build/ui"), &get.step);
+        },
+    };
+    const stub = b.addWriteFiles().add("bundle.zig", "pub const files = .{};\n");
+    lib.addImport("ui_bundle", b.createModule(.{ .root_source_file = bundle orelse stub }));
+
+    return &b.addRunArtifact(b.addTest(.{ .root_module = pack.root_module })).step;
+}
+
+fn packUi(b: *std.Build, pack: *std.Build.Step.Compile, dir: std.Build.LazyPath, after: ?*std.Build.Step) std.Build.LazyPath {
+    const run = b.addRunArtifact(pack);
+    if (after) |s| run.step.dependOn(s);
+    run.addDirectoryArg2(dir, .{ .make_absolute = true });
+    const out = run.addOutputDirectoryArg("ui");
+    _ = run.addDepFileOutputArg("ui.d");
+    return out.path(b, "bundle.zig");
 }

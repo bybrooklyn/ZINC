@@ -51,6 +51,7 @@ pub const Mtp = struct {
 
     pub fn deinit(self: *Mtp) void {
         if (self.dev) |d| d.deinit();
+        if (self.state.gpu) |g| self.dropGpu(g);
         for (self.owned.items) |b| self.state.allocator.free(b);
         self.owned.deinit(self.state.allocator);
         self.tails.deinit(self.state.allocator);
@@ -66,6 +67,9 @@ pub const Mtp = struct {
     /// up as int8 while VRAM allows (its experts stay on the CPU). With all of them there,
     /// drafts and small feeds take a device step of their own.
     pub fn useGpu(self: *Mtp, gpu: *engine.Gpu) void {
+        defer engine.placement.mtp_pending = 0; // its room is taken now
+        // the plan left it no room: the head stays on the CPU
+        if (engine.placement.current) |p| if (p.vram != null and p.mtp_bytes == 0) return;
         self.state.gpu = gpu;
         _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true }) catch return;
         for ([_]Mat{ self.fc_embedding, self.fc_hidden }) |m| {
@@ -110,6 +114,18 @@ pub const Mtp = struct {
             if (self.state.pool) |pl| pl.run(256, &job, Job.work) else for (0..256) |t| Job.work(&job, t);
             try self.owned.append(gpa, buf);
             q.* = .{ .fmt = fmt, .rows = w.rows, .cols = w.cols, .data = buf };
+        }
+    }
+
+    /// Forget the head's VRAM copies (not the main model's lm_head and embedding it shares).
+    fn dropGpu(self: *Mtp, gpu: *engine.Gpu) void {
+        var list: std.ArrayList(Mat) = .empty;
+        defer list.deinit(self.state.allocator);
+        engine.offload.collect(self.state.allocator, &list, &self.decoder, false) catch return;
+        list.appendSlice(self.state.allocator, &.{ self.fc_embedding, self.fc_hidden }) catch return;
+        for (list.items) |m| {
+            if (m.data.ptr == self.decoder.lm_head.data.ptr or m.data.ptr == self.decoder.embed.data.ptr) continue;
+            gpu.drop(m);
         }
     }
 

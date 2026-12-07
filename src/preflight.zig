@@ -268,6 +268,13 @@ fn sizeMachine(pf: *Result) void {
     pf.sizing = s;
 }
 
+/// CPU, memory and GPU facts without benchmarks or renicing (zn doctor).
+pub fn probeBasic(io: std.Io, pf: *Result) void {
+    probeCpu(io, pf);
+    probeMemory(io, pf);
+    zinc_probe_cuda(&pf.cuda, false);
+}
+
 pub fn run(io: std.Io, w: *std.Io.Writer, bench: bool, json: bool) !ExitCode {
     var pf = Result{};
     const cfg = config.Config{};

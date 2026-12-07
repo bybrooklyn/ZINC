@@ -3,13 +3,19 @@
 //! mid-token. The host KV stays authoritative: each step's new rows go down in one copy
 //! before the step's last download and land in the host pages after it. The device mirror
 //! is rebuilt from the host when it may be stale (push, another state, a rewind, growth).
+//! NVFP4 host KV is mirrored as its codes (prep encodes, attend decodes in registers);
+//! ZINC_IDX_FP8=1 keeps the mirror's index keys in FP8 (the host's stay f32). What does
+//! not fit in VRAM runs on the CPU: fewer layers mirrored, or none (attn_fit.zig).
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 const Gpu = @import("gpu.zig").Gpu;
 const Config = @import("config.zig").Config;
 const State = @import("state.zig").State;
-const Attn = @import("attn.zig").Attn;
+const AttnState = @import("attn.zig").AttnState;
+const Rows = @import("../kv/pages.zig").Rows;
+const nvfp4 = @import("../kv/nvfp4.zig");
+const fit = @import("attn_fit.zig");
 const Ptr = hal.DevPtr;
 
 pub const Dims = struct {
@@ -43,17 +49,41 @@ pub const Dims = struct {
         return m.nkv * m.hd;
     }
 
+    /// Mirror bytes a token and layer: K and V (BF16) and the group keys.
+    pub fn tokBytes(m: Dims) usize {
+        return 4 * m.kvd() + 4 * m.D / m.gsz;
+    }
+
+    /// Bytes of an NVFP4 head row.
+    pub fn rb(m: Dims) usize {
+        return nvfp4.rowBytes(m.hd);
+    }
+
+    pub fn shape(m: Dims, nv4: bool, f8: bool) fit.Shape {
+        return .{ .nkv = m.nkv, .hd = m.hd, .D = m.D, .gsz = m.gsz, .nv4 = nv4, .f8 = f8 };
+    }
+
     /// u32 words of a layer's staged row: K and V (BF16), the closed group, the tail.
     fn stageWords(m: Dims) usize {
         return m.kvd() + 2 * m.D;
     }
 };
 
-/// A layer's mirror (K, V BF16 rows; group keys; the open group's sum) and its norms.
-pub const Layer = struct { k: Ptr = 0, v: Ptr = 0, g: Ptr = 0, tail: Ptr = 0, norms: Ptr = 0 };
+/// A layer's mirror (K, V rows; group keys; the open group's sum) and its norms; on when
+/// mirrored (else its core runs on the CPU).
+pub const Layer = struct { k: Ptr = 0, v: Ptr = 0, g: Ptr = 0, tail: Ptr = 0, norms: Ptr = 0, tail0: Ptr = 0, on: bool = false };
 
 /// Tokens of room past the context when the mirror is (re)built (tests shrink it).
 pub var min_room: usize = 1024;
+/// The most tokens the mirror may hold (placement's plan, counted in BF16 rows): its
+/// bytes are the mirror's budget; past it, layers on the CPU core.
+pub var max_cap: usize = std.math.maxInt(usize);
+/// VRAM the mirror leaves free (scratch allocated later).
+pub var vram_keep: usize = 256 << 20;
+/// FP8 index keys in the mirror (ZINC_IDX_FP8=1 at init).
+pub var idx_fp8 = false;
+/// The mirror's VRAM budget in place of free - vram_keep (tests).
+pub var budget: ?usize = null;
 
 pub const AttnDev = struct {
     gpa: std.mem.Allocator,
@@ -72,7 +102,11 @@ pub const AttnDev = struct {
     ring: hal.HostRing = .{},
     splits: usize,
     chunk: usize,
-    f: [5]hal.Func,
+    // prep, score, topk, attend, combine; prepq, score8, attend4, key8
+    f: [9]hal.Func,
+    nv4: bool = false, // the mirror's K/V are NVFP4 (the host's codec at build)
+    f8: bool = false, // its index keys are FP8
+    kst: Ptr = 0, // a page of f32 keys on the way to FP8
     stale: bool = true,
     off: bool = false, // building failed (out of VRAM): the CPU core until the next push
     st: ?*const State = null,
@@ -91,11 +125,12 @@ pub const AttnDev = struct {
         errdefer gpa.destroy(a);
         const vis = m.kb * m.gsz + m.gsz; // most tokens a query sees
         const splits = @min(32, (vis + 63) / 64);
-        a.* = .{ .gpa = gpa, .gpu = gpu, .m = m, .layers = &.{}, .splits = splits, .chunk = (vis + splits - 1) / splits, .f = undefined };
+        const f8 = (idx_fp8 or std.c.getenv("ZINC_IDX_FP8") != null) and m.D % 4 == 0;
+        a.* = .{ .gpa = gpa, .gpu = gpu, .m = m, .layers = &.{}, .splits = splits, .chunk = (vis + splits - 1) / splits, .f = undefined, .f8 = f8 };
         errdefer a.free();
         a.layers = try gpa.alloc(?Layer, n_layers);
         @memset(a.layers, null);
-        for (&a.f, [_][*:0]const u8{ "k_attn_prep", "k_attn_score", "k_attn_topk", "k_attn_attend", "k_attn_combine" }) |*f, n| f.* = try gpu.func(n);
+        for (&a.f, [_][*:0]const u8{ "k_attn_prep", "k_attn_score", "k_attn_topk", "k_attn_attend", "k_attn_combine", "k_attn_prepq", "k_attn_score8", "k_attn_attend4", "k_attn_key8" }) |*f, n| f.* = try gpu.func(n);
         a.meta = try gpu.allocF32(4 + 2 * m.rot);
         a.sel = try gpu.allocF32(m.kb);
         a.q = try gpu.allocF32(m.nh * m.hd);
@@ -131,20 +166,24 @@ pub const AttnDev = struct {
 
     fn free(a: *AttnDev) void {
         a.dropMirror();
-        for (a.layers) |l| if (l) |x| if (x.norms != 0) B.free(x.norms);
+        for (a.layers) |l| if (l) |x| {
+            if (x.norms != 0) B.free(x.norms);
+            if (x.tail0 != 0) B.free(x.tail0);
+        };
         a.gpa.free(a.layers);
-        for ([_]Ptr{ a.meta, a.sel, a.q, a.part, a.stage }) |p| if (p != 0) B.free(p);
+        for ([_]Ptr{ a.meta, a.sel, a.q, a.part, a.stage, a.kst }) |p| if (p != 0) B.free(p);
         a.gpa.free(a.host_meta);
         a.freeRound();
         if (a.ring.host_ptr != null) B.freeHostRing(&a.ring) else a.gpa.free(a.host_stage);
     }
 
-    fn dropMirror(a: *AttnDev) void {
+    pub fn dropMirror(a: *AttnDev) void {
         for (a.layers) |*l| if (l.*) |*x| {
             for ([_]*Ptr{ &x.k, &x.v, &x.g, &x.tail }) |p| {
                 if (p.* != 0) B.free(p.*);
                 p.* = 0;
             }
+            x.on = false;
         };
         if (a.scores != 0) B.free(a.scores);
         a.scores = 0;
@@ -168,8 +207,10 @@ pub const AttnDev = struct {
 
     /// ready for n tokens from st.pos (a speculative round).
     pub fn readyFor(a: *AttnDev, st: *const State, n: usize) bool {
-        if (st.kv_f32 or st.kv_codec != .bf16 or a.off) return false;
-        if (!a.stale and a.st == st and a.pos == st.pos and st.pos + n <= a.cap) return true;
+        if (st.kv_f32 or a.off or max_cap == 0) return false;
+        const nv4 = st.kv_codec == .nvfp4;
+        if (nv4 and a.m.hd % nvfp4.blk != 0) return false;
+        if (!a.stale and a.st == st and a.pos == st.pos and st.pos + n <= a.cap and a.nv4 == nv4) return true;
         a.build(st, n) catch |e| {
             a.dropMirror();
             if (e == error.KvMismatch) return false;
@@ -180,50 +221,109 @@ pub const AttnDev = struct {
         return true;
     }
 
+    /// Whether layer li's core runs on the mirror.
+    pub fn has(a: *const AttnDev, li: usize) bool {
+        return if (a.layers[li]) |x| x.on else false;
+    }
+
+    /// Whether every attention layer is mirrored.
+    pub fn full(a: *const AttnDev) bool {
+        for (a.layers) |l| if (l) |x| if (!x.on) return false;
+        return true;
+    }
+
+    /// The host's K and V rows in the mirror's codec.
+    fn kvRows(a: *const AttnDev, as: *AttnState) [2]*Rows {
+        return if (a.nv4) .{ &as.k4, &as.v4 } else .{ &as.k, &as.v };
+    }
+
     /// Mirror the host's KV, index keys and open group (st.pos tokens).
     fn build(a: *AttnDev, st: *const State, more: usize) !void {
         const m = a.m;
         const n = st.pos;
+        const nv4 = st.kv_codec == .nvfp4;
         for (st.layers, a.layers) |*ls, l| if (l != null) {
             const as = &ls.attn.?;
-            if (as.k.len != n or as.v.len != n or as.groups.len != n / m.gsz or as.tail_n != n % m.gsz) return error.KvMismatch;
+            const kv = if (nv4) [2]*Rows{ &as.k4, &as.v4 } else [2]*Rows{ &as.k, &as.v };
+            if (kv[0].len != n or kv[1].len != n or as.groups.len != n / m.gsz or as.tail_n != n % m.gsz) return error.KvMismatch;
         };
         try a.gpu.segEnd(); // allocating and copying sync the stream: no capture open
-        if (n + more > a.cap) {
+        if (n + more > a.cap or nv4 != a.nv4) {
             a.dropMirror();
-            const room = @max(min_room, n / 4);
-            const cap = std.mem.alignForward(usize, n + more + room, 8 * m.gsz);
-            try a.reserve(cap);
+            a.nv4 = nv4;
+            const sh = m.shape(nv4, a.f8);
+            var want: usize = 0;
+            for (a.layers) |l| want += @intFromBool(l != null);
+            const avail = if (B.memInfo()) |mi| mi.free -| vram_keep else std.math.maxInt(usize);
+            const planned = std.math.mul(usize, max_cap, want * m.tokBytes()) catch std.math.maxInt(usize);
+            const bud = budget orelse @min(avail, planned);
+            const p = fit.plan(sh, want, n, more, @max(min_room, n / 4), min_room, bud);
+            if (p.layers == 0) return error.MirrorDoesNotFit;
+            if (p.layers < want) std.debug.print("gpu attention: {d} of {d} layers fit in VRAM at {d} tokens, the rest on the CPU\n", .{ p.layers, want, n });
+            try a.reserve(p.cap);
+            var k = p.layers;
             for (a.layers) |*l| if (l.*) |*x| {
-                x.k = try B.alloc(cap * m.kvd() * 2);
-                x.v = try B.alloc(cap * m.kvd() * 2);
-                x.g = try B.alloc(cap / m.gsz * m.D * 4);
+                if (k == 0) break;
+                k -= 1;
+                x.k = try B.alloc(p.cap * sh.kvRow());
+                x.v = try B.alloc(p.cap * sh.kvRow());
+                x.g = try B.alloc(p.cap / m.gsz * sh.keyRow());
                 x.tail = try B.alloc(m.D * 4);
+                x.on = true;
             };
         }
         try a.gpu.segEnd();
-        const s = a.gpu.stream;
-        for (st.layers, a.layers) |*ls, l| if (l) |x| {
-            const as = &ls.attn.?;
-            for ([_]*const @TypeOf(as.k){ &as.k, &as.v, &as.groups }, [_]Ptr{ x.k, x.v, x.g }) |r, d| {
-                for (0..r.pages.items.len) |i| {
-                    if (i * r.pageRows() >= r.len) break;
-                    try B.upload(d + i * r.pageBytes(), r.used(i), s);
-                }
-            }
-            try B.upload(x.tail, std.mem.sliceAsBytes(as.tail), s);
-        };
-        try B.syncStream(s); // the host pages may change once this returns
+        for (st.layers, a.layers) |*ls, l| if (l) |x| if (x.on) try a.upLayer(&ls.attn.?, x, 0);
+        try B.syncStream(a.gpu.stream); // the host pages may change once this returns
         a.st = st;
         a.pos = n;
         a.stale = false;
+    }
+
+    /// A layer's host rows from token lo (keys from group lo/gsz) and open group up.
+    fn upLayer(a: *AttnDev, as: *AttnState, x: Layer, lo: usize) !void {
+        const s = a.gpu.stream;
+        const kv = a.kvRows(as);
+        try upRows(x.k, kv[0], lo, s);
+        try upRows(x.v, kv[1], lo, s);
+        if (a.f8) try a.upKeys8(x.g, &as.groups, lo / a.m.gsz) else try upRows(x.g, &as.groups, lo / a.m.gsz, s);
+        try B.upload(x.tail, std.mem.sliceAsBytes(as.tail), s);
+    }
+
+    /// Rows lo.. of r to d (row t at t * row_bytes), a copy a page.
+    fn upRows(d: Ptr, r: *const Rows, lo: usize, s: hal.Stream) !void {
+        var t = lo;
+        while (t < r.len) {
+            const end = @min(r.len, (t / r.pageRows() + 1) * r.pageRows());
+            const p = r.pages.items[t >> r.shift] + (t & (r.pageRows() - 1)) * r.row_bytes;
+            try B.upload(d + t * r.row_bytes, p[0 .. (end - t) * r.row_bytes], s);
+            t = end;
+        }
+    }
+
+    /// f32 key rows lo.. of r to FP8 rows at d, through a page of staging (as prep encodes).
+    fn upKeys8(a: *AttnDev, d: Ptr, r: *const Rows, lo: usize) !void {
+        const s = a.gpu.stream;
+        if (a.kst == 0) a.kst = try B.alloc(r.pageBytes());
+        var t = lo;
+        while (t < r.len) {
+            const end = @min(r.len, (t / r.pageRows() + 1) * r.pageRows());
+            const p = r.pages.items[t >> r.shift] + (t & (r.pageRows() - 1)) * r.row_bytes;
+            try B.upload(a.kst, p[0 .. (end - t) * r.row_bytes], s);
+            var src = a.kst;
+            var dst = d + t * (a.m.D + 4);
+            var D: u32 = @intCast(a.m.D);
+            var ps = [_]?*anyopaque{ &src, &dst, &D };
+            try B.launch(a.f[8], .{ @intCast(end - t), 1, 1 }, .{ 128, 1, 1 }, 0, s, &ps);
+            t = end;
+        }
     }
 
     /// Catch up with host rows written or cut since the mirror last matched (a speculative
     /// round): only rows from min(pos, st.pos) and the open group go up. A mirror that
     /// cannot (stale, another state, no room) is left to ready's rebuild.
     pub fn sync(a: *AttnDev, st: *const State) !void {
-        if (a.stale or a.off or a.st != st or st.pos + 1 > a.cap) {
+        if (a.stale or a.off or a.st != st or st.pos + 1 > a.cap or a.nv4 != (st.kv_codec == .nvfp4)) {
             a.stale = true;
             return;
         }
@@ -231,16 +331,12 @@ pub const AttnDev = struct {
         const m = a.m;
         const from = @min(a.pos, st.pos);
         try a.gpu.segEnd();
-        const s = a.gpu.stream;
-        for (st.layers, a.layers) |*ls, l| if (l) |x| {
+        for (st.layers, a.layers) |*ls, l| if (l) |x| if (x.on) {
             const as = &ls.attn.?;
-            if (as.k.len != st.pos or as.groups.len != st.pos / m.gsz) return error.KvMismatch;
-            for ([_]*const @TypeOf(as.k){ &as.k, &as.v, &as.groups }, [_]Ptr{ x.k, x.v, x.g }, [_]usize{ from, from, from / m.gsz }) |r, d, lo| {
-                for (lo..r.len) |t| try B.upload(d + t * r.row_bytes, r.row(t), s);
-            }
-            try B.upload(x.tail, std.mem.sliceAsBytes(as.tail), s);
+            if (a.kvRows(as)[0].len != st.pos or as.groups.len != st.pos / m.gsz) return error.KvMismatch;
+            try a.upLayer(as, x, from);
         };
-        if (from < st.pos) try B.syncStream(s); // the host pages may change once this returns
+        if (from < st.pos) try B.syncStream(a.gpu.stream); // the host pages may change once this returns
         a.pos = st.pos;
     }
 
@@ -281,8 +377,11 @@ pub const AttnDev = struct {
         var nr = x.norms;
         var u = [_]u32{ @intCast(m.nh), @intCast(m.nkv), @intCast(m.hd), @intCast(m.rot), @intCast(m.ih), @intCast(m.D), @intCast(m.gsz) };
         var eps = m.eps;
-        var ps = [_]?*anyopaque{ &p, &q, &k, &v, &g, &t, &sg, &me, &nr, &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &u[6], &eps };
-        try a.gpu.launch(a.f[0], .{ @intCast(m.nh + m.nkv + m.ih + 1), 1, 1 }, .{ 256, 1, 1 }, 0, &ps);
+        var rb: u32 = @intCast(m.rb());
+        var flags: u32 = @as(u32, @intFromBool(a.nv4)) | @as(u32, @intFromBool(a.f8)) << 1;
+        var ps = [_]?*anyopaque{ &p, &q, &k, &v, &g, &t, &sg, &me, &nr, &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &u[6], &eps, &rb, &flags };
+        const grid = [3]u32{ @intCast(m.nh + m.nkv + m.ih + 1), 1, 1 };
+        try a.gpu.launch(a.f[if (flags == 0) 0 else 5], grid, .{ 256, 1, 1 }, 0, if (flags == 0) ps[0..17] else &ps);
     }
 
     /// The top groups of keys g (at most cap/gsz) for index queries iq into sel.
@@ -300,7 +399,7 @@ pub const AttnDev = struct {
         var inv: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(m.D)));
         var p1 = [_]?*anyopaque{ &g, &q, &me, &sc, &ih, &D, &gs, &kb, &inv };
         const ng = a.cap / m.gsz;
-        try a.gpu.launch(a.f[1], .{ @intCast(@max(1, (ng + 63) / 64)), 1, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(m.scoreSmem()), &p1);
+        try a.gpu.launch(a.f[if (a.f8) 6 else 1], .{ @intCast(@max(1, (ng + 63) / 64)), 1, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(m.scoreSmem()), &p1);
         var p2 = [_]?*anyopaque{ &sc, &me, &se, &gs, &kb };
         try a.gpu.launch(a.f[2], .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, &p2);
     }
@@ -316,8 +415,10 @@ pub const AttnDev = struct {
         var pa = a.part;
         var u = [_]u32{ @intCast(m.nh), @intCast(m.nkv), @intCast(m.hd), @intCast(m.gsz), @intCast(m.kb), @intCast(a.chunk) };
         var scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(m.hd)));
-        var p1 = [_]?*anyopaque{ &q, &kk, &vv, &se, &me, &pa, &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &scale };
-        try a.gpu.launch(a.f[3], .{ @intCast(m.nh), @intCast(a.splits), 1 }, .{ 128, 1, 1 }, 0, &p1);
+        var rb: u32 = @intCast(m.rb());
+        var p1 = [_]?*anyopaque{ &q, &kk, &vv, &se, &me, &pa, &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &scale, &rb };
+        const grid = [3]u32{ @intCast(m.nh), @intCast(a.splits), 1 };
+        try a.gpu.launch(a.f[if (a.nv4) 7 else 3], grid, .{ 128, 1, 1 }, 0, if (a.nv4) &p1 else p1[0..13]);
         var pr = proj;
         var o = out;
         var sp: u32 = @intCast(a.splits);
@@ -336,12 +437,14 @@ pub const AttnDev = struct {
         errdefer a.stale = true;
         const m = a.m;
         const kvd = m.kvd();
-        for (st.layers, a.layers, 0..) |*ls, l, li| if (l != null) {
+        const rw = m.shape(a.nv4, false).kvRow();
+        for (st.layers, a.layers, 0..) |*ls, l, li| if (l != null and l.?.on) {
             const as = &ls.attn.?;
             const w = a.host_stage[li * m.stageWords() ..][0..m.stageWords()];
             const kv = std.mem.sliceAsBytes(w[0..kvd]);
-            @memcpy(try as.k.put(st.allocator, pos), kv[0 .. kvd * 2]);
-            @memcpy(try as.v.put(st.allocator, pos), kv[kvd * 2 ..]);
+            const r = a.kvRows(as);
+            @memcpy(try r[0].put(st.allocator, pos), kv[0..rw]);
+            @memcpy(try r[1].put(st.allocator, pos), kv[rw..][0..rw]);
             if (as.tail_n == 0) as.tail_pos3 = st.pos3(pos);
             as.tail_n += 1;
             if (as.tail_n == m.gsz) {
@@ -370,7 +473,10 @@ pub const AttnDev = struct {
     }
 
     /// A round of n tokens from st.pos: their positions and rope tables go up (one copy).
-    pub fn beginRound(a: *AttnDev, st: *State, n: usize) !void {
+    /// segs: the round's paths, each from st.pos (a tree's branches; one for a chain).
+    pub fn beginRound(a: *AttnDev, st: *State, segs: []const usize) !void {
+        var n: usize = 0;
+        for (segs) |l| n += l;
         const mw = a.metaWords();
         const sw = a.layers.len * a.m.stageWords();
         if (n > a.rcap) {
@@ -384,18 +490,40 @@ pub const AttnDev = struct {
                 a.host_stages = @as([*]u32, @ptrCast(@alignCast(r.host_ptr.?)))[0 .. n * sw];
             } else |_| a.host_stages = try a.gpa.alloc(u32, n * sw);
             a.rcap = n;
+            for (a.layers) |*l| if (l.*) |*x| {
+                if (x.tail0 == 0) x.tail0 = try a.gpu.allocF32(a.m.D);
+            };
         }
         const r2 = a.m.rot / 2;
         const one = a.host_meta;
         defer a.host_meta = one;
-        for (0..n) |t| {
-            const pos = st.pos + t;
+        var t: usize = 0;
+        for (segs) |len| for (0..len) |j| {
+            defer t += 1;
+            const pos = st.pos + j;
             a.host_meta = a.host_metas[t * mw ..][0..mw];
             a.setMeta(pos + 1);
             st.ropeAt(st.pos3(pos), a.host_meta[4..][0..r2], a.host_meta[4 + r2 ..][0..r2]);
             st.ropeAt(st.pos3(pos - pos % a.m.gsz), a.host_meta[4 + 2 * r2 ..][0..r2], a.host_meta[4 + 3 * r2 ..][0..r2]);
-        }
+        };
         try a.gpu.put(a.metas, a.host_metas[0 .. n * mw]);
+        // each branch starts from the open group as it is now
+        if (segs.len > 1) for (a.layers) |l| if (l) |x| try a.gpu.copy(x.tail0, x.tail, a.m.D);
+    }
+
+    /// Layer li's open group back to the round's start (the next branch).
+    pub fn restartTail(a: *AttnDev, li: usize) !void {
+        const x = a.layers[li].?;
+        try a.gpu.copy(x.tail, x.tail0, a.m.D);
+    }
+
+    /// The round's node t into the host state at pos, as attn.core leaves it.
+    pub fn landNode(a: *AttnDev, st: *State, t: usize, pos: usize) !void {
+        const one = a.host_stage;
+        defer a.host_stage = one;
+        const sw = a.layers.len * a.m.stageWords();
+        a.host_stage = a.host_stages[t * sw ..][0..sw];
+        try a.land(st, pos);
     }
 
     /// Layer li's core for the round's token t.
@@ -416,17 +544,6 @@ pub const AttnDev = struct {
         try a.gpu.segEnd();
         const sw = a.layers.len * a.m.stageWords();
         try B.download(std.mem.sliceAsBytes(a.host_stages[0 .. n * sw]), a.stages, a.gpu.stream);
-    }
-
-    /// After that download: the round's n tokens from pos into the host state.
-    pub fn landRound(a: *AttnDev, st: *State, pos: usize, n: usize) !void {
-        const one = a.host_stage;
-        defer a.host_stage = one;
-        const sw = a.layers.len * a.m.stageWords();
-        for (0..n) |t| {
-            a.host_stage = a.host_stages[t * sw ..][0..sw];
-            try a.land(st, pos + t);
-        }
     }
 
     /// Layer li's open-group sum after the round's token t (from the staged rows).

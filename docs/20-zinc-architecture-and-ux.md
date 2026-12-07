@@ -23,7 +23,7 @@ What the installer does automatically (no manual flags, no GCC/Clang/Make/CMake/
 4. Acquires the model via either:
    - ~~Pre-packed `.qpk` download, or shard-by-shard streaming pack~~ *Built: `zn pull --run` downloads the BF16 checkpoint (resumable, deletes nothing; not yet exercised), then `zn quant --bitplane` writes the experts file.*
 5. *(Not built.)* **Hardware-tailored bit budget:** During packing, `zn` automatically sizes the per-expert `BP2` / `BP3` / `Q4` mix to the user's exact RAM/VRAM budget (within strict KLD ship gates) so it never silently swaps.
-6. Wires up the user's preferred coding agent (`claude`, `codex`, `pi`, `hermes`) — with optional permanent config. *Built as `zn wizard` (2026-12-07): checkpoint, experts file (calibration is manual: `zn calib --text FILE`), optional MTP head, devices, ASCII mode and context length, saved in `~/.zinc/config.json`; lists the agents it finds. Not re-tested end to end on a fresh machine.*
+6. Wires up the user's preferred coding agent (`claude`, `codex`, `pi`, `hermes`) — with optional permanent config. *Built as `zn wizard` (2026-12-07): checkpoint, calibration, experts file, optional MTP head, devices, ASCII mode and context length, saved in `~/.zinc/config.json`; lists the agents it finds. Not re-tested end to end on a fresh machine.*
 
 Daily commands:
 - `zn serve` — Local HTTP server on `127.0.0.1:8080` exposing **OpenAI** (`/v1/chat/completions`, `/v1/models`, `/v1/responses`) and **Anthropic** (`/v1/messages`) with streaming, `<think>` blocks, and `<tool_call>` JSON tool use.

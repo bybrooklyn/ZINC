@@ -1,4 +1,5 @@
 const std = @import("std");
+const scan = @import("scan.zig");
 
 pub const SampleParams = struct {
     temperature: f32 = 0.0, // 0.0 -> structural greedy argmax fast path (zero FP ops on logits)
@@ -10,15 +11,9 @@ pub const SampleParams = struct {
 /// Structural greedy argmax (zero expf/softmax/sort overhead). NaN never wins; the first
 /// of equal maxima does; all -inf/NaN gives 0.
 pub fn argmax(logits: []const f32) u32 {
-    var best_i: usize = 0;
-    var best_v: f32 = -std.math.inf(f32);
-    for (logits, 0..) |v, i| {
-        if (v > best_v) {
-            best_v = v;
-            best_i = i;
-        }
-    }
-    return @intCast(best_i);
+    const m = scan.max(logits);
+    if (m == -std.math.inf(f32)) return 0;
+    return @intCast(scan.first(logits, m).?);
 }
 
 pub fn sample(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, rnd: std.Random) !u32 {
@@ -45,10 +40,7 @@ const Candidate = struct { id: u32, p: f32 };
 /// 1/temperature is not finite.
 fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, cands: *std.ArrayList(Candidate)) !f32 {
     const inv_t = 1.0 / params.temperature;
-    var max_v = -std.math.inf(f32);
-    for (logits) |v| {
-        if (v > max_v) max_v = v;
-    }
+    const max_v = scan.max(logits);
     if (std.math.isInf(max_v) or !std.math.isFinite(inv_t)) return 0;
 
     // min_p filter before sorting (fast O(V) pass)
@@ -69,22 +61,28 @@ fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, 
         // sorting the vocabulary and stop where their mass reaches top_p of the total
         // (the total summed as the full path does); otherwise sort everything below
         if (k == 0 and params.top_p < 1.0) {
-            try selectTop(alloc, logits, 1024, min_logit, cands);
             var total: f32 = 0.0;
             for (logits) |v| {
                 if (v != -std.math.inf(f32) and v >= min_logit) total += @exp((v - max_v) * inv_t);
             }
             const want = params.top_p * total;
-            var cum: f32 = 0.0;
-            for (cands.items, 0..) |*c, i| {
-                c.p = @exp((c.p - max_v) * inv_t);
-                cum += c.p;
-                if (cum >= want) {
-                    cands.shrinkRetainingCapacity(i + 1);
-                    return cum;
+            // first the tokens within 6/t, then 16/t of the best (each one below weighs < e^-6,
+            // e^-16 of it): when the nucleus lies there it is the same prefix of the best 1024
+            for ([_]f32{ 6, 16, 0 }) |w| {
+                if (w == 0) {
+                    try selectTop(alloc, logits, 1024, min_logit, cands);
+                } else if (!try band(alloc, logits, @max(min_logit, max_v - w / inv_t), 1024, cands)) continue;
+                var cum: f32 = 0.0;
+                for (cands.items, 0..) |*c, i| {
+                    c.p = @exp((c.p - max_v) * inv_t);
+                    cum += c.p;
+                    if (cum >= want) {
+                        cands.shrinkRetainingCapacity(i + 1);
+                        return cum;
+                    }
                 }
+                cands.clearRetainingCapacity();
             }
-            cands.clearRetainingCapacity();
         }
         for (logits, 0..) |v, i| {
             // Masked tokens do not count toward top_k, even with min_p off.
@@ -125,15 +123,47 @@ fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, 
 /// The k largest logits at or above min_logit into cands, in descending order (raw logits in .p).
 fn selectTop(alloc: std.mem.Allocator, logits: []const f32, k: u32, min_logit: f32, cands: *std.ArrayList(Candidate)) !void {
     try cands.ensureTotalCapacity(alloc, k);
-    for (logits, 0..) |v, i| {
-        if (v == -std.math.inf(f32) or !(v >= min_logit)) continue; // NaN too
-        const n = cands.items.len;
-        if (n == k and v <= cands.items[n - 1].p) continue;
-        if (n < k) cands.appendAssumeCapacity(undefined);
-        var j = cands.items.len - 1;
-        while (j > 0 and cands.items[j - 1].p < v) : (j -= 1) cands.items[j] = cands.items[j - 1];
-        cands.items[j] = .{ .id = @intCast(i), .p = v };
+    var i: usize = 0;
+    while (i < logits.len) : (i += scan.L) {
+        // skip 16 at a time while none can enter (the bar only rises)
+        const full = cands.items.len == k;
+        if (i + scan.L <= logits.len and !scan.any(logits, i, if (full) cands.items[k - 1].p else -std.math.inf(f32), min_logit)) continue;
+        for (logits[i..@min(i + scan.L, logits.len)], i..) |v, id| insert(cands, k, min_logit, v, id);
     }
+}
+
+/// Every logit at or above lo (finite) into cands (raw logits in .p), best first, ties by
+/// id; false, with cands empty, if there are more than max.
+fn band(alloc: std.mem.Allocator, logits: []const f32, lo: f32, max: usize, cands: *std.ArrayList(Candidate)) !bool {
+    try cands.ensureTotalCapacity(alloc, max);
+    var i: usize = 0;
+    while (i < logits.len) : (i += scan.L) {
+        if (i + scan.L <= logits.len and !scan.any(logits, i, -std.math.inf(f32), lo)) continue;
+        for (logits[i..@min(i + scan.L, logits.len)], i..) |v, id| {
+            if (!(v >= lo)) continue;
+            if (cands.items.len == max) {
+                cands.clearRetainingCapacity();
+                return false;
+            }
+            cands.appendAssumeCapacity(.{ .id = @intCast(id), .p = v });
+        }
+    }
+    std.mem.sort(Candidate, cands.items, {}, struct {
+        fn better(_: void, a: Candidate, b: Candidate) bool {
+            return a.p > b.p or (a.p == b.p and a.id < b.id);
+        }
+    }.better);
+    return true;
+}
+
+fn insert(cands: *std.ArrayList(Candidate), k: u32, min_logit: f32, v: f32, i: usize) void {
+    if (v == -std.math.inf(f32) or !(v >= min_logit)) return; // NaN too
+    const n = cands.items.len;
+    if (n == k and v <= cands.items[n - 1].p) return;
+    if (n < k) cands.appendAssumeCapacity(undefined);
+    var j = cands.items.len - 1;
+    while (j > 0 and cands.items[j - 1].p < v) : (j -= 1) cands.items[j] = cands.items[j - 1];
+    cands.items[j] = .{ .id = @intCast(i), .p = v };
 }
 
 /// Verify a point-mass proposal. Partition the target distribution into the
@@ -299,4 +329,72 @@ test "top_p without top_k keeps the same tokens and mass as sorting the whole vo
         for (fast.items, full.items) |a, b| try std.testing.expectEqual(b.id, a.id);
         try std.testing.expectApproxEqRel(ms, mf, 1e-5);
     }
+}
+
+test "vector top-k scan keeps the scalar scan's candidates and order" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(17);
+    const r = prng.random();
+    var xs: [700]f32 = undefined;
+    for (0..300) |round| {
+        const n = 1 + r.uintLessThan(usize, xs.len);
+        for (xs[0..n]) |*v| v.* = switch (r.uintLessThan(u8, 10)) {
+            0 => std.math.nan(f32),
+            1 => -std.math.inf(f32),
+            2, 3 => @floatFromInt(r.uintLessThan(u8, 4)), // ties
+            else => r.floatNorm(f32) * 2,
+        };
+        const k: u32 = 1 + r.uintLessThan(u32, 40);
+        const lo: f32 = if (round % 3 == 0) 0.5 else -std.math.inf(f32);
+        var got: std.ArrayList(Candidate) = .empty;
+        defer got.deinit(a);
+        try selectTop(a, xs[0..n], k, lo, &got);
+        var want: std.ArrayList(Candidate) = .empty;
+        defer want.deinit(a);
+        try want.ensureTotalCapacity(a, k);
+        for (xs[0..n], 0..) |v, i| insert(&want, k, lo, v, i);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.items), std.mem.sliceAsBytes(got.items));
+    }
+}
+
+test {
+    _ = scan;
+}
+
+test "the nucleus from the band is the one from the best 1024, weights and all" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(23);
+    const r = prng.random();
+    const xs = try a.alloc(f32, 3000);
+    defer a.free(xs);
+    var compared: usize = 0;
+    for (0..200) |round| {
+        for (xs) |*v| v.* = if (r.uintLessThan(u8, 9) == 0) @floatFromInt(r.uintLessThan(u8, 3)) else r.floatNorm(f32) * 2;
+        for (0..1 + round % 20) |_| xs[r.uintLessThan(usize, xs.len)] = 6 + r.float(f32) * 10 * @as(f32, @floatFromInt(round % 3));
+        const p: SampleParams = .{ .temperature = 0.3 + r.float(f32) * 1.2, .top_p = 0.5 + r.float(f32) * 0.49, .min_p = if (round % 4 == 0) 0.01 else 0 };
+        var got: std.ArrayList(Candidate) = .empty;
+        defer got.deinit(a);
+        const mg = try weights(a, xs, p, &got);
+        // the selection before the band: the best 1024, cut where the mass reaches top_p
+        const inv_t = 1 / p.temperature;
+        const mx = scan.max(xs);
+        const lo = if (p.min_p > 0) mx + @log(p.min_p) / inv_t else -std.math.inf(f32);
+        var want: std.ArrayList(Candidate) = .empty;
+        defer want.deinit(a);
+        try selectTop(a, xs, 1024, lo, &want);
+        var total: f32 = 0;
+        for (xs) |v| if (v >= lo) {
+            total += @exp((v - mx) * inv_t);
+        };
+        var cum: f32 = 0;
+        const n = for (want.items, 0..) |*c, i| {
+            c.p = @exp((c.p - mx) * inv_t);
+            cum += c.p;
+            if (cum >= p.top_p * total) break i + 1;
+        } else continue; // past 1024: the full sort, as before
+        try std.testing.expectEqual(cum, mg);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.items[0..n]), std.mem.sliceAsBytes(got.items));
+        compared += 1;
+    }
+    try std.testing.expect(compared >= 150);
 }

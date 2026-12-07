@@ -154,3 +154,44 @@ test "cached experts at the real shape: the slots hold the right experts, error 
         try testing.expect(relErr(&y, &mix) < 1e-5);
     }
 }
+
+test "routing on the GPU picks the CPU's experts in its order, with its weights" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    const moe = @import("moe.zig");
+    const x = (try xcache.XCache.init(gpa, gpu, 1, 256, H, I, 0, 8)).?;
+    defer x.deinit();
+    const lg = try gpu.allocF32(256);
+    defer gpu.freeDev(lg);
+    var prng = std.Random.DefaultPrng.init(0x7a7);
+    var l: [256]f32 = undefined;
+    for (0..40) |round| {
+        const ne: usize = if (round % 3 == 0) 64 else 256;
+        const k: usize = if (round % 4 == 0) 3 else 8;
+        for (l[0..ne]) |*v| v.* = prng.random().floatNorm(f32) * 2;
+        // ties: lower index wins
+        if (round % 5 == 0) for (l[0..ne], 0..) |*v, i| {
+            v.* = @floatFromInt(i % 7);
+        };
+        var cfg: @import("config.zig").Config = undefined;
+        cfg.norm_topk_prob = round % 2 == 0;
+        var sel: [8]u32 = undefined;
+        var wts: [8]f32 = undefined;
+        moe.route(&cfg, l[0..ne], sel[0..k], wts[0..k]);
+        try gpu.put(lg, l[0..ne]);
+        try x.route(lg, ne, k, cfg.norm_topk_prob);
+        var tb: [9]f32 = undefined;
+        var gw: [8]f32 = undefined;
+        try gpu.get(&tb, x.table);
+        try gpu.get(&gw, x.wts);
+        const ids: [9]u32 = @bitCast(tb);
+        try testing.expectEqual(@as(u32, @intCast(k)), ids[0]);
+        try testing.expectEqualSlices(u32, sel[0..k], ids[1..][0..k]);
+        try testing.expectEqualSlices(f32, wts[0..k], gw[0..k]);
+    }
+}
+
+test {
+    _ = @import("xpack.zig");
+}

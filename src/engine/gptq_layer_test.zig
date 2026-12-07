@@ -59,45 +59,47 @@ test "GPTQ bitplane tiles: H = I gives quantExpert's bytes; codes, scales and ke
         try testing.expectEqualSlices(u8, data[nbytes..], data[0..nbytes]);
         try testing.expectEqualSlices(u16, sc[rows * d / 128 ..], sc[0 .. rows * d / 128]);
 
-        // real Hessian: unpack what was packed, then kernel against oracle and float dot
-        _ = try gl.quantW(a, .gptq, f, rows, d, w, x, n, null, .{}, e, codes, scales);
-        gl.packBpx(bits, rows, d, codes, scales, data[0..nbytes], sc[0 .. rows * d / 128]);
-        var got: [d]u8 = undefined;
-        const ng = d / 128;
-        var y: [rows]f32 = undefined;
-        var yo: [rows]f32 = undefined;
-        var xa: [d]f32 = undefined;
-        for (&xa) |*vv| vv.* = rnd.floatNorm(f32);
-        var aq: [d]i8 align(64) = undefined;
-        var sum: [ng]i32 = undefined;
-        const s = bpx.quantAct(&xa, &aq, &sum);
-        if (bits == 3) {
-            const bm: bp3.Bp3Matrix = .{ .rows = rows, .cols = d, .n_groups = ng, .n_row_tiles = rows / 8, .planes = data.ptr, .scales_f16 = sc.ptr, .zeros_f16 = null };
+        // real Hessian (and refined): unpack what was packed, kernel against oracle and float dot
+        for ([_]u8{ 0, 2 }) |rf| {
+            _ = try gl.quantW(a, .gptq, f, rows, d, w, x, n, null, .{ .refine = rf }, e, codes, scales);
+            gl.packBpx(bits, rows, d, codes, scales, data[0..nbytes], sc[0 .. rows * d / 128]);
+            var got: [d]u8 = undefined;
+            const ng = d / 128;
+            var y: [rows]f32 = undefined;
+            var yo: [rows]f32 = undefined;
+            var xa: [d]f32 = undefined;
+            for (&xa) |*vv| vv.* = rnd.floatNorm(f32);
+            var aq: [d]i8 align(64) = undefined;
+            var sum: [ng]i32 = undefined;
+            const s = bpx.quantAct(&xa, &aq, &sum);
+            if (bits == 3) {
+                const bm: bp3.Bp3Matrix = .{ .rows = rows, .cols = d, .n_groups = ng, .n_row_tiles = rows / 8, .planes = data.ptr, .scales_f16 = sc.ptr, .zeros_f16 = null };
+                for (0..rows) |r| {
+                    bpx.bp3Row(&bm, r, &got);
+                    try testing.expectEqualSlices(u8, codes[r * d ..][0..d], &got);
+                }
+                bpx.gemvGateUp(&bm, &aq, &sum, s, &y);
+                bp3.quarry_gemv_bp3_oracle(&bm, &aq, &sum, s, &yo);
+            } else {
+                const qm: q4.Q4Matrix = .{ .rows = rows, .cols = d, .n_groups = ng, .n_row_tiles = rows / 8, .nibbles = data.ptr, .scales_f16 = sc.ptr, .zeros_f16 = null };
+                for (0..rows) |r| {
+                    bpx.q4Row(&qm, r, &got);
+                    try testing.expectEqualSlices(u8, codes[r * d ..][0..d], &got);
+                }
+                bpx.gemvDown(&qm, &aq, &sum, s, &y);
+                q4.zinc_gemv_q4_oracle(&qm, &aq, &sum, s, &yo);
+            }
             for (0..rows) |r| {
-                bpx.bp3Row(&bm, r, &got);
-                try testing.expectEqualSlices(u8, codes[r * d ..][0..d], &got);
+                for (0..ng) |g| {
+                    const want: f16 = @floatCast(2.0 * @as(f32, scales[r * ng + g]));
+                    try testing.expectEqual(@as(u16, @bitCast(want)), bpx.scaleAt(sc.ptr, r, g, ng));
+                }
+                var ref: f64 = 0;
+                for (0..d) |j| ref += @as(f64, w[r * d + j] - e[r * d + j]) * @as(f64, @as(f32, @floatFromInt(aq[j])) * s);
+                try testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), yo[r], 2e-3 * (1 + @abs(yo[r])));
             }
-            bpx.gemvGateUp(&bm, &aq, &sum, s, &y);
-            bp3.quarry_gemv_bp3_oracle(&bm, &aq, &sum, s, &yo);
-        } else {
-            const qm: q4.Q4Matrix = .{ .rows = rows, .cols = d, .n_groups = ng, .n_row_tiles = rows / 8, .nibbles = data.ptr, .scales_f16 = sc.ptr, .zeros_f16 = null };
-            for (0..rows) |r| {
-                bpx.q4Row(&qm, r, &got);
-                try testing.expectEqualSlices(u8, codes[r * d ..][0..d], &got);
-            }
-            bpx.gemvDown(&qm, &aq, &sum, s, &y);
-            q4.zinc_gemv_q4_oracle(&qm, &aq, &sum, s, &yo);
+            try testing.expectEqualSlices(f32, &yo, &y);
         }
-        for (0..rows) |r| {
-            for (0..ng) |g| {
-                const want: f16 = @floatCast(2.0 * @as(f32, scales[r * ng + g]));
-                try testing.expectEqual(@as(u16, @bitCast(want)), bpx.scaleAt(sc.ptr, r, g, ng));
-            }
-            var ref: f64 = 0;
-            for (0..d) |j| ref += @as(f64, w[r * d + j] - e[r * d + j]) * @as(f64, @as(f32, @floatFromInt(aq[j])) * s);
-            try testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), yo[r], 2e-3 * (1 + @abs(yo[r])));
-        }
-        try testing.expectEqualSlices(f32, &yo, &y);
     }
 }
 
@@ -165,8 +167,15 @@ test "tiny model: GPTQ experts load and beat imatrix RTN on KL" {
     const kl_rtn = try meanKl(gpa, &model);
     _ = try xfile.attach(&model, gq);
     const kl_gptq = try meanKl(gpa, &model);
-    std.debug.print("tiny KL: imatrix RTN {e:.3}, GPTQ {e:.3}\n", .{ kl_rtn, kl_gptq });
     try testing.expect(kl_gptq > 0 and kl_gptq < kl_rtn);
+
+    @memset(gq, 0);
+    var s3: xwrite.MemSink = .{ .bytes = gq };
+    const rt = try gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .refine = 2 }, .{ .xfile = l }, &s3, null);
+    try testing.expect(rt.gate_up.rel() < tot.gate_up.rel() and rt.down.rel() < tot.down.rel());
+    _ = try xfile.attach(&model, gq);
+    const kl_ref = try meanKl(gpa, &model);
+    try testing.expect(kl_ref > 0 and kl_ref < kl_rtn);
 }
 
 test "putBpx places each expert where attach reads it" {
@@ -285,4 +294,7 @@ test "probe runs on the tiny model and reports every matrix" {
     try @import("gptq_probe.zig").run(gpa, null, &model, &st, ids, 2, .{ .window = 200, .chunk = 64 }, 4, &.{ 4, 8 }, &buf.writer);
     const s = buf.written();
     try testing.expect(std.mem.indexOf(u8, s, "all held out") != null and std.mem.indexOf(u8, s, "down 8-bit") != null);
+    buf.clearRetainingCapacity();
+    try @import("gptq_probe.zig").run(gpa, null, &model, &st, ids, 2, .{ .window = 200, .chunk = 64, .refine = 2 }, 4, &.{4}, &buf.writer);
+    try testing.expect(std.mem.indexOf(u8, buf.written(), "GPTQ + refinement") != null);
 }

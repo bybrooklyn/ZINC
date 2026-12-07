@@ -940,6 +940,48 @@ extern "C" __global__ void k_xc_sum(const float *yk, const float *w, const unsig
     y[j] = s;
 }
 
+// moe.route on the GPU, one warp: the k largest logits (lower index on ties), ascending
+// by expert, into table [k, ids..]; weights exp(l - max) over their sum (norm) or over every
+// logit's, summed in the CPU's order.
+extern "C" __global__ void k_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w) {
+    __shared__ unsigned sel[32];
+    unsigned lane = threadIdx.x;
+    float mx = -INFINITY;
+    for (unsigned e = lane; e < E; e += 32) mx = fmaxf(mx, l[e]);
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    for (unsigned i = 0; i < k; i++) {
+        float bv = -INFINITY;
+        unsigned bi = 0xffffffffu;
+        for (unsigned e = lane; e < E; e += 32) {
+            bool taken = false;
+            for (unsigned j = 0; j < i; j++) taken |= sel[j] == e;
+            if (!taken && (bi == 0xffffffffu || l[e] > bv)) bv = l[e], bi = e;
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            unsigned oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (oi != 0xffffffffu && (bi == 0xffffffffu || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+        }
+        if (lane == 0) sel[i] = bi;
+        __syncwarp();
+    }
+    if (lane != 0) return;
+    for (unsigned i = 1; i < k; i++)
+        for (unsigned j = i; j > 0 && sel[j - 1] > sel[j]; j--) {
+            unsigned t = sel[j];
+            sel[j] = sel[j - 1];
+            sel[j - 1] = t;
+        }
+    float d = 0.f, v[32];
+    for (unsigned i = 0; i < k; i++) v[i] = (float)exp((double)(l[sel[i]] - mx));
+    if (norm)
+        for (unsigned i = 0; i < k; i++) d += v[i];
+    else
+        for (unsigned e = 0; e < E; e++) d += (float)exp((double)(l[e] - mx));
+    table[0] = k;
+    for (unsigned i = 0; i < k; i++) table[1 + i] = sel[i], w[i] = v[i] / d;
+}
+
 extern "C" __global__ void k_add(float *y, const float *x, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += x[i];
@@ -1389,12 +1431,98 @@ __device__ void ad_norm_rope(const float *x, const float *w, float *y, unsigned 
     __syncthreads();
 }
 
+// NVFP4 K/V and FP8 index keys (src/kv/nvfp4.zig, fp8.zig), encoded to the bit: rintf and
+// the _rn ops round as the CPU does. An NVFP4 head row: hd/2 code bytes, hd/16 E4M3 block
+// scales, the f32 row scale g. An FP8 key: D E4M3 bytes, the f32 scale.
+__device__ unsigned ad_e4m3(float x) {
+    if (isnan(x)) return 0x7F;
+    unsigned s = signbit(x) ? 0x80 : 0;
+    float a = fabsf(x);
+    if (a >= 448.f) return s | 0x7E;
+    if (a < 0x1p-6f) return s | (unsigned)rintf(a * 512.f);
+    int e = (int)(__float_as_uint(a) >> 23) - 127;
+    return s | (unsigned)((e + 6) * 8 + (int)rintf(a * __uint_as_float((unsigned)(130 - e) << 23)));
+}
+
+__device__ __forceinline__ float ad_e4m3f(unsigned b) {
+    unsigned e = (b >> 3) & 15, m = b & 7;
+    if (e == 15 && m == 7) return __int_as_float(0x7fc00000);
+    float v = e == 0 ? (float)m * 0x1p-9f : (float)(8 + m) * __uint_as_float((e + 117) << 23);
+    return (b & 0x80) ? -v : v;
+}
+
+__device__ __forceinline__ unsigned ad_e2m1(float x) {
+    if (isnan(x)) return 0;
+    float a = fabsf(x);
+    unsigned m = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3 : a <= 2.5f ? 4 : a < 3.5f ? 5 : a <= 5.f ? 6 : 7;
+    return (signbit(x) ? 8 : 0) | m;
+}
+
+// E2M1 to f32 by its bits: exponent e (bias 1), mantissa bit, sign.
+__device__ __forceinline__ float ad_e2m1f(unsigned c) {
+    unsigned e = (c >> 1) & 3, mb = c & 1;
+    unsigned b = e ? (e + 126) << 23 | mb << 22 : mb * (126u << 23);
+    return __uint_as_float(b | (c & 8) << 28);
+}
+
+__device__ __forceinline__ void ad_put32(unsigned char *p, float f) {
+    unsigned u = __float_as_uint(f);
+    for (int k = 0; k < 4; k++) p[k] = (unsigned char)(u >> 8 * k);
+}
+
+// nvfp4.encodeRow of x[0..n) into out, a thread a 16-value block. The whole block calls it.
+__device__ __noinline__ void ad_nv4_row(const float *x, unsigned n, unsigned char *out) {
+    __shared__ float sg;
+    if (threadIdx.x == 0) {
+        float m = 0.f;
+        for (unsigned i = 0; i < n; i++)
+            if (isfinite(x[i])) m = fmaxf(m, fabsf(x[i]));
+        sg = __fdiv_rn(m, 2688.f);
+        ad_put32(out + n / 2 + n / 16, sg);
+    }
+    __syncthreads();
+    float g = sg;
+    for (unsigned b = threadIdx.x; b < n / 16; b += blockDim.x) {
+        const float *xs = x + b * 16;
+        float bm = 0.f;
+        for (unsigned i = 0; i < 16; i++)
+            if (!isnan(xs[i])) bm = fmaxf(bm, fabsf(xs[i]));
+        unsigned sb = g > 0.f ? ad_e4m3(__fdiv_rn(bm, __fmul_rn(6.f, g))) : 0;
+        float ds = __fmul_rn(ad_e4m3f(sb), g);
+        for (unsigned j = 0; j < 8; j++) {
+            unsigned lo = ds > 0.f ? ad_e2m1(__fdiv_rn(xs[2 * j], ds)) : 0;
+            unsigned hi = ds > 0.f ? ad_e2m1(__fdiv_rn(xs[2 * j + 1], ds)) : 0;
+            out[b * 8 + j] = (unsigned char)(lo | hi << 4);
+        }
+        out[n / 2 + b] = (unsigned char)sb;
+    }
+    __syncthreads();
+}
+
+// fp8.encodeRow of x[0..n) into out (n codes, the scale amax/448). The whole block calls it.
+__device__ __noinline__ void ad_fp8_row(const float *x, unsigned n, unsigned char *out) {
+    __shared__ float ss;
+    if (threadIdx.x == 0) {
+        float m = 0.f;
+        for (unsigned i = 0; i < n; i++)
+            if (isfinite(x[i])) m = fmaxf(m, fabsf(x[i]));
+        ss = __fdiv_rn(m, 448.f);
+        ad_put32(out + n, ss);
+    }
+    __syncthreads();
+    float s = ss;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) out[i] = (unsigned char)(s > 0.f ? ad_e4m3(__fdiv_rn(x[i], s)) : 0);
+    __syncthreads();
+}
+
 // One block a head: q heads, k heads (K and V rows into the cache), index queries, then the
 // open group (closed into a key when full). proj is [qg 2q_dim | k | v | iq ih*D | ik D];
 // norms [q hd | k hd | iq D | ik D]; stage gets [K row | V row | group | tail] for the host.
-extern "C" __global__ void __launch_bounds__(256) k_attn_prep(float *proj, float *q, unsigned short *K, unsigned short *V,
-    float *groups, float *tail, unsigned *stage, const unsigned *meta, const float *norms, unsigned nh, unsigned nkv,
-    unsigned hd, unsigned rot, unsigned ih, unsigned D, unsigned gsz, float eps) {
+// NV4: K and V rows in NVFP4 (rb bytes a head); F8: the mirror's group keys in FP8.
+template <bool NV4, bool F8>
+__device__ void ad_prep(float *proj, float *q, void *K, void *V, void *groups, float *tail, unsigned *stage,
+    const unsigned *meta, const float *norms, unsigned nh, unsigned nkv, unsigned hd, unsigned rot, unsigned ih,
+    unsigned D, unsigned gsz, float eps, unsigned rb) {
     __shared__ float y[1024];
     unsigned b = blockIdx.x, n_tok = meta[0], pos = n_tok - 1, r2 = rot / 2;
     const float *cs = (const float *)meta + 4, *sn = cs + r2;
@@ -1406,13 +1534,25 @@ extern "C" __global__ void __launch_bounds__(256) k_attn_prep(float *proj, float
     } else if (b < nh + nkv) {
         unsigned h = b - nh;
         ad_norm_rope(kp + h * hd, norms + hd, y, hd, rot, eps, cs, sn);
-        unsigned short *ks = (unsigned short *)stage, *vs = ks + kvd;
-        for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
-            unsigned short kb = ad_bf16(y[i]), vb = ad_bf16(vp[h * hd + i]);
-            K[(size_t)pos * kvd + h * hd + i] = kb;
-            V[(size_t)pos * kvd + h * hd + i] = vb;
-            ks[h * hd + i] = kb;
-            vs[h * hd + i] = vb;
+        if (NV4) {
+            size_t ro = ((size_t)pos * nkv + h) * rb;
+            unsigned char *kd = (unsigned char *)K + ro, *vd = (unsigned char *)V + ro;
+            ad_nv4_row(y, hd, kd);
+            ad_nv4_row(vp + h * hd, hd, vd);
+            unsigned char *ks = (unsigned char *)stage + h * rb, *vs = ks + nkv * rb;
+            for (unsigned i = threadIdx.x; i < rb; i += blockDim.x) {
+                ks[i] = kd[i];
+                vs[i] = vd[i];
+            }
+        } else {
+            unsigned short *ks = (unsigned short *)stage, *vs = ks + kvd, *Kb = (unsigned short *)K, *Vb = (unsigned short *)V;
+            for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
+                unsigned short kb = ad_bf16(y[i]), vb = ad_bf16(vp[h * hd + i]);
+                Kb[(size_t)pos * kvd + h * hd + i] = kb;
+                Vb[(size_t)pos * kvd + h * hd + i] = vb;
+                ks[h * hd + i] = kb;
+                vs[h * hd + i] = vb;
+            }
         }
     } else if (b < nh + nkv + ih) {
         float *x = iq + (b - nh - nkv) * D;
@@ -1428,8 +1568,9 @@ extern "C" __global__ void __launch_bounds__(256) k_attn_prep(float *proj, float
             for (unsigned i = threadIdx.x; i < D; i += blockDim.x) tail[i] = __fmul_rn(tail[i], inv_g);
             __syncthreads();
             ad_norm_rope(tail, norms + 2 * hd + D, y, D, rot, eps, cs + 2 * r2, sn + 2 * r2);
+            if (F8) ad_fp8_row(y, D, (unsigned char *)groups + (size_t)(n_tok / gsz - 1) * (D + 4));
             for (unsigned i = threadIdx.x; i < D; i += blockDim.x) {
-                groups[(size_t)(n_tok / gsz - 1) * D + i] = y[i];
+                if (!F8) ((float *)groups)[(size_t)(n_tok / gsz - 1) * D + i] = y[i];
                 sg[i] = y[i];
                 tail[i] = 0.f;
             }
@@ -1439,18 +1580,33 @@ extern "C" __global__ void __launch_bounds__(256) k_attn_prep(float *proj, float
     }
 }
 
+extern "C" __global__ void __launch_bounds__(256) k_attn_prep(float *proj, float *q, unsigned short *K, unsigned short *V,
+    float *groups, float *tail, unsigned *stage, const unsigned *meta, const float *norms, unsigned nh, unsigned nkv,
+    unsigned hd, unsigned rot, unsigned ih, unsigned D, unsigned gsz, float eps) {
+    ad_prep<false, false>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, 0);
+}
+
 // Indexer score of each closed group (indexer.scoreGroups' sums); nothing under budget.
 // A block takes 64 groups, a thread one (group, head); the keys staged in shared memory
 // (rows padded to D+1 floats against bank conflicts). Dynamic shared: 64(D+1) + ih(D+64).
-extern "C" __global__ void k_attn_score(const float *groups, const float *iq, const unsigned *meta,
-    float *scores, unsigned ih, unsigned D, unsigned gsz, unsigned kb, float inv_sqrt_d) {
-    extern __shared__ float sh[];
-    float *sk = sh, *sq = sk + 64 * (D + 1), *sd = sq + ih * D;
+// F8: FP8 keys of D+4 bytes, dequantized as fp8.decodeRow does.
+template <bool F8>
+__device__ void ad_score(const void *groups, const float *iq, const unsigned *meta, float *scores, unsigned ih,
+    unsigned D, unsigned gsz, unsigned kb, float inv_sqrt_d) {
+    extern __shared__ float ad_sh[];
+    float *sk = ad_sh, *sq = sk + 64 * (D + 1), *sd = sq + ih * D;
     unsigned ng = meta[0] / gsz, g0 = blockIdx.x * 64;
     if (ng <= kb || g0 >= ng) return;
     unsigned rows = min(64u, ng - g0);
     for (unsigned j = threadIdx.x; j < ih * D; j += blockDim.x) sq[j] = iq[j];
-    for (unsigned j = threadIdx.x; j < rows * D; j += blockDim.x) sk[j / D * (D + 1) + j % D] = groups[(size_t)g0 * D + j];
+    for (unsigned j = threadIdx.x; j < rows * D; j += blockDim.x) {
+        float v;
+        if (F8) {
+            const unsigned char *r = (const unsigned char *)groups + (size_t)(g0 + j / D) * (D + 4);
+            v = __fmul_rn(ad_e4m3f(r[j % D]), *(const float *)(r + D));
+        } else v = ((const float *)groups)[(size_t)g0 * D + j];
+        sk[j / D * (D + 1) + j % D] = v;
+    }
     __syncthreads();
     unsigned gl = threadIdx.x & 63, h = threadIdx.x >> 6;
     if (gl < rows) {
@@ -1465,6 +1621,11 @@ extern "C" __global__ void k_attn_score(const float *groups, const float *iq, co
         for (unsigned k = 0; k < ih; k++) sum = __fadd_rn(sum, sd[k * 64 + threadIdx.x]);
         scores[g0 + threadIdx.x] = __fmul_rn(sum, inv_sqrt_d);
     }
+}
+
+extern "C" __global__ void k_attn_score(const float *groups, const float *iq, const unsigned *meta,
+    float *scores, unsigned ih, unsigned D, unsigned gsz, unsigned kb, float inv_sqrt_d) {
+    ad_score<false>(groups, iq, meta, scores, ih, D, gsz, kb, inv_sqrt_d);
 }
 
 // Bits that order as the floats do (+0 and -0 as one).
@@ -1544,14 +1705,34 @@ extern "C" __global__ void __launch_bounds__(1024) k_attn_topk(const float *scor
 
 // Online-softmax attention of query head blockIdx.x over visible tokens [y*chunk, +chunk):
 // the selected groups' tokens, then the open tail. Writes (max, sum, acc[hd]) to part.
-extern "C" __global__ void __launch_bounds__(128) k_attn_attend(const float *q, const unsigned short *K, const unsigned short *V,
-    const unsigned *sel, const unsigned *meta, float *part, unsigned nh, unsigned nkv, unsigned hd, unsigned gsz,
-    unsigned kb, unsigned chunk, float scale) {
+// NV4: rows of NVFP4 (rb bytes a head), dequantized in registers.
+// A lane's E values of NVFP4 head row r (code x block scale); returns the row scale g.
+__device__ __forceinline__ float ad_nv4_lane(const unsigned char *r, unsigned hd, unsigned lane, unsigned E, bool al, float *f) {
+    const unsigned char *sc = r + hd / 2, *gp = sc + hd / 16;
+    if (E == 8 && al) { // a lane's 8 values: one u32 of codes, half a block
+        unsigned c = *(const unsigned *)(r + lane * 4);
+        float s = ad_e4m3f(sc[lane / 2]);
+#pragma unroll
+        for (unsigned e = 0; e < 8; e++) f[e] = ad_e2m1f(c >> 4 * e) * s;
+        return *(const float *)gp;
+    }
+#pragma unroll
+    for (unsigned e = 0; e < 8; e++) {
+        unsigned i = lane * E + e;
+        f[e] = e < E ? ad_e2m1f(r[i / 2] >> 4 * (i & 1)) * ad_e4m3f(sc[i / 16]) : 0.f;
+    }
+    return __uint_as_float(gp[0] | gp[1] << 8 | gp[2] << 16 | (unsigned)gp[3] << 24);
+}
+
+template <bool NV4>
+__device__ void ad_attend(const float *q, const void *K, const void *V, const unsigned *sel, const unsigned *meta,
+    float *part, unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, unsigned chunk, float scale,
+    unsigned rb) {
     __shared__ float sm[4], sl[4], sacc[4][256];
     unsigned h = blockIdx.x, s = blockIdx.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     unsigned n_tok = meta[0], ng = n_tok / gsz, ns = min(ng, kb), ts = ng * gsz, nsg = ns * gsz;
-    unsigned nvis = nsg + n_tok - ts, kvd = nkv * hd, E = hd / 32;
-    size_t col = (size_t)(h / (nh / nkv)) * hd + lane * E;
+    unsigned nvis = nsg + n_tok - ts, kvd = nkv * hd, E = hd / 32, kvh = h / (nh / nkv);
+    size_t col = (size_t)kvh * hd + lane * E;
     float qr[8], acc[8], m = -INFINITY, l = 0.f;
 #pragma unroll
     for (unsigned e = 0; e < 8; e++) {
@@ -1561,9 +1742,14 @@ extern "C" __global__ void __launch_bounds__(128) k_attn_attend(const float *q, 
     unsigned j1 = min(nvis, (s + 1) * chunk);
     for (unsigned j = s * chunk + w; j < j1; j += 4) {
         unsigned t = j < nsg ? sel[j / gsz] * gsz + j % gsz : ts + j - nsg;
-        const unsigned short *kr = K + (size_t)t * kvd + col, *vr = V + (size_t)t * kvd + col;
-        float kf[8], vf[8];
-        if (E == 8) {
+        float kf[8], vf[8], gk = 1.f, gv = 1.f;
+        if (NV4) {
+            size_t ro = ((size_t)t * nkv + kvh) * rb;
+            gk = ad_nv4_lane((const unsigned char *)K + ro, hd, lane, E, rb % 4 == 0, kf);
+            gv = ad_nv4_lane((const unsigned char *)V + ro, hd, lane, E, rb % 4 == 0, vf);
+        } else if (E == 8) {
+            const unsigned short *kr = (const unsigned short *)K + (size_t)t * kvd + col;
+            const unsigned short *vr = (const unsigned short *)V + (size_t)t * kvd + col;
             uint4 a = *(const uint4 *)kr, b = *(const uint4 *)vr;
             unsigned ka[4] = {a.x, a.y, a.z, a.w}, va[4] = {b.x, b.y, b.z, b.w};
 #pragma unroll
@@ -1574,6 +1760,8 @@ extern "C" __global__ void __launch_bounds__(128) k_attn_attend(const float *q, 
                 vf[2 * e + 1] = __uint_as_float(va[e] & 0xffff0000u);
             }
         } else {
+            const unsigned short *kr = (const unsigned short *)K + (size_t)t * kvd + col;
+            const unsigned short *vr = (const unsigned short *)V + (size_t)t * kvd + col;
 #pragma unroll
             for (unsigned e = 0; e < 8; e++) {
                 kf[e] = e < E ? ad_f32(kr[e]) : 0.f;
@@ -1584,11 +1772,13 @@ extern "C" __global__ void __launch_bounds__(128) k_attn_attend(const float *q, 
 #pragma unroll
         for (unsigned e = 0; e < 8; e++) d += qr[e] * kf[e];
         for (unsigned o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        if (NV4) d *= gk;
         d *= scale;
         float mn = fmaxf(m, d), c = m == -INFINITY ? 0.f : expf(m - mn), p = expf(d - mn);
         l = l * c + p;
+        float pv = NV4 ? p * gv : p;
 #pragma unroll
-        for (unsigned e = 0; e < 8; e++) acc[e] = acc[e] * c + p * vf[e];
+        for (unsigned e = 0; e < 8; e++) acc[e] = acc[e] * c + pv * vf[e];
         m = mn;
     }
     if (lane == 0) {
@@ -1616,6 +1806,12 @@ extern "C" __global__ void __launch_bounds__(128) k_attn_attend(const float *q, 
     }
 }
 
+extern "C" __global__ void __launch_bounds__(128) k_attn_attend(const float *q, const unsigned short *K, const unsigned short *V,
+    const unsigned *sel, const unsigned *meta, float *part, unsigned nh, unsigned nkv, unsigned hd, unsigned gsz,
+    unsigned kb, unsigned chunk, float scale) {
+    ad_attend<false>(q, K, V, sel, meta, part, nh, nkv, hd, gsz, kb, chunk, scale, 0);
+}
+
 // Merge each head's splits and gate: out = (sum of weighted V / sum of weights) * sigmoid(gate).
 extern "C" __global__ void k_attn_combine(const float *part, const float *proj, float *out, unsigned splits, unsigned hd) {
     unsigned h = blockIdx.x;
@@ -1636,6 +1832,38 @@ extern "C" __global__ void k_attn_combine(const float *part, const float *proj, 
         float g = proj[h * 2 * hd + hd + i];
         out[h * hd + i] = a / L * (1.f / (1.f + expf(-g)));
     }
+}
+
+// ---- decode attention over NVFP4 K/V and FP8 index keys (attn_dev.zig: nv4, f8) ----
+
+// flags: 1 NVFP4 K/V (rb bytes a head row), 2 FP8 group keys.
+extern "C" __global__ void __launch_bounds__(256) k_attn_prepq(float *proj, float *q, void *K, void *V, void *groups,
+    float *tail, unsigned *stage, const unsigned *meta, const float *norms, unsigned nh, unsigned nkv, unsigned hd,
+    unsigned rot, unsigned ih, unsigned D, unsigned gsz, float eps, unsigned rb, unsigned flags) {
+    if (flags == 1) ad_prep<true, false>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb);
+    else if (flags == 2) ad_prep<false, true>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb);
+    else ad_prep<true, true>(proj, q, K, V, groups, tail, stage, meta, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb);
+}
+
+extern "C" __global__ void k_attn_score8(const unsigned char *groups, const float *iq, const unsigned *meta,
+    float *scores, unsigned ih, unsigned D, unsigned gsz, unsigned kb, float inv_sqrt_d) {
+    ad_score<true>(groups, iq, meta, scores, ih, D, gsz, kb, inv_sqrt_d);
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_attn_attend4(const float *q, const unsigned char *K, const unsigned char *V,
+    const unsigned *sel, const unsigned *meta, float *part, unsigned nh, unsigned nkv, unsigned hd, unsigned gsz,
+    unsigned kb, unsigned chunk, float scale, unsigned rb) {
+    ad_attend<true>(q, K, V, sel, meta, part, nh, nkv, hd, gsz, kb, chunk, scale, rb);
+}
+
+// f32 keys of D (a block each) into FP8 rows of D+4 bytes, as the prep writes them.
+extern "C" __global__ void __launch_bounds__(128) k_attn_key8(const float *src, unsigned char *dst, unsigned D) {
+    ad_fp8_row(src + (size_t)blockIdx.x * D, D, dst + (size_t)blockIdx.x * (D + 4));
+}
+
+// The NVFP4 encoder alone (tests): n_rows rows of n values.
+extern "C" __global__ void __launch_bounds__(128) k_nv4_rows(const float *src, unsigned char *dst, unsigned n) {
+    ad_nv4_row(src + (size_t)blockIdx.x * n, n, dst + (size_t)blockIdx.x * (n / 2 + n / 16 + 4));
 }
 
 // ---- rotated expert inputs (src/qwen4/rot.zig): signs, Walsh-Hadamard, int8 per 64 ----

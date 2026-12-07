@@ -2,7 +2,33 @@ const std = @import("std");
 
 pub const headers = "Cross-Origin-Embedder-Policy: require-corp\r\n" ++
     "Cross-Origin-Opener-Policy: same-origin\r\n" ++
-    "X-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\n";
+    "X-Content-Type-Options: nosniff\r\n";
+
+/// Hashed build assets never change; everything else revalidates.
+pub fn cacheControl(relative: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, relative, "_app/immutable/"))
+        "Cache-Control: public, max-age=31536000, immutable\r\n"
+    else
+        "Cache-Control: no-cache\r\n";
+}
+
+/// SPA routes fall back to index.html; missing assets do not.
+pub fn spaRoute(relative: []const u8) bool {
+    return !std.mem.startsWith(u8, relative, "_app/") and
+        std.fs.path.extension(std.mem.trimEnd(u8, relative, "/")).len == 0;
+}
+
+/// The pinned SvelteKit index infers its mount point from the request URL.
+/// Pin its assets and API calls to the server root so fallback paths work.
+pub fn rootIndex(alloc: std.mem.Allocator, data: []const u8) !?[]u8 {
+    const bootstrap = "new URL('.', location).pathname.slice(0, -1)";
+    if (std.mem.indexOf(u8, data, bootstrap) == null) return null;
+    const rooted = try std.mem.replaceOwned(u8, alloc, data, bootstrap, "\"\"");
+    defer alloc.free(rooted);
+    const imports = try std.mem.replaceOwned(u8, alloc, rooted, "import(\"./_app/", "import(\"/_app/");
+    defer alloc.free(imports);
+    return try std.mem.replaceOwned(u8, alloc, imports, "<head>", "<head><base href=\"/\">");
+}
 
 /// Decode once. Only literal slashes may separate components.
 pub fn path(target: []const u8, buffer: []u8) ![]const u8 {
@@ -78,8 +104,7 @@ fn open(io: std.Io, root: std.Io.Dir, relative: []const u8) !Asset {
 
 pub fn resolve(io: std.Io, root: std.Io.Dir, relative: []const u8) !Asset {
     return open(io, root, relative) catch |err| switch (err) {
-        error.FileNotFound => if (!std.mem.startsWith(u8, relative, "_app/") and
-            std.fs.path.extension(std.mem.trimEnd(u8, relative, "/")).len == 0)
+        error.FileNotFound => if (spaRoute(relative))
             open(io, root, "index.html")
         else
             err,
@@ -87,17 +112,18 @@ pub fn resolve(io: std.Io, root: std.Io.Dir, relative: []const u8) !Asset {
     };
 }
 
-fn mimeType(name: []const u8) []const u8 {
-    const types = std.StaticStringMap([]const u8).initComptime(.{
-        .{ ".html", "text/html; charset=utf-8" },         .{ ".css", "text/css; charset=utf-8" },
-        .{ ".js", "text/javascript; charset=utf-8" },     .{ ".mjs", "text/javascript; charset=utf-8" },
-        .{ ".json", "application/json" },                 .{ ".map", "application/json" },
-        .{ ".webmanifest", "application/manifest+json" }, .{ ".wasm", "application/wasm" },
-        .{ ".svg", "image/svg+xml" },                     .{ ".png", "image/png" },
-        .{ ".ico", "image/x-icon" },                      .{ ".jpg", "image/jpeg" },
-        .{ ".jpeg", "image/jpeg" },                       .{ ".webp", "image/webp" },
-        .{ ".woff", "font/woff" },                        .{ ".woff2", "font/woff2" },
-        .{ ".ttf", "font/ttf" },                          .{ ".txt", "text/plain; charset=utf-8" },
-    });
-    return types.get(std.fs.path.extension(name)) orelse "application/octet-stream";
+pub fn mimeType(name: []const u8) []const u8 {
+    return mime_types.get(std.fs.path.extension(name)) orelse "application/octet-stream";
 }
+
+const mime_types = std.StaticStringMap([]const u8).initComptime(.{
+    .{ ".html", "text/html; charset=utf-8" },         .{ ".css", "text/css; charset=utf-8" },
+    .{ ".js", "text/javascript; charset=utf-8" },     .{ ".mjs", "text/javascript; charset=utf-8" },
+    .{ ".json", "application/json" },                 .{ ".map", "application/json" },
+    .{ ".webmanifest", "application/manifest+json" }, .{ ".wasm", "application/wasm" },
+    .{ ".svg", "image/svg+xml" },                     .{ ".png", "image/png" },
+    .{ ".ico", "image/x-icon" },                      .{ ".jpg", "image/jpeg" },
+    .{ ".jpeg", "image/jpeg" },                       .{ ".webp", "image/webp" },
+    .{ ".woff", "font/woff" },                        .{ ".woff2", "font/woff2" },
+    .{ ".ttf", "font/ttf" },                          .{ ".txt", "text/plain; charset=utf-8" },
+});

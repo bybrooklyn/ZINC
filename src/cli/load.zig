@@ -4,6 +4,7 @@ const engine = @import("../engine/model.zig");
 const Format = engine.qmat.Format;
 const mount = @import("../zir/mount.zig");
 const ple = @import("../engine/ple.zig");
+const ple_file = @import("../engine/ple_file.zig");
 const rowq = @import("../quant/rowq.zig");
 
 pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []const []const u8) ?[]u8 {
@@ -55,11 +56,19 @@ pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: 
         return e;
     };
     errdefer m.deinit();
-    try pleCodecEnv(&m, out);
+    try pleSetup(io, arena, ckpt, &m, out);
     if (isPackage(ckpt)) for ([_][]const u8{ "vision", "mtp" }) |c| {
         if (!mount.present(ckpt, c)) try out.print("zn: the package has no {s} component\n", .{c});
     };
     return m;
+}
+
+/// Where the n-gram rows come from and how they are kept: an extract, ZINC_PLE_CODEC,
+/// the row cache and read-ahead threads.
+pub fn pleSetup(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, out: *std.Io.Writer) !void {
+    try pleExtract(io, arena, ckpt, m, out);
+    try pleCodecEnv(m, out);
+    try pleCache(io, m, out);
 }
 
 /// ZINC_PLE_CODEC=q8|q4 (q8g128|q4g32): BF16 PLE rows go through that row codec as read,
@@ -71,11 +80,65 @@ fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
         try out.print("zn: ZINC_PLE_CODEC={s}: use q8, q4 or bf16\n", .{v});
         return error.InvalidArgument;
     };
-    for (m.layers) |*l| if (l.ple) |*p| ple.setRecode(p, codec) catch |e| {
-        try out.print("zn: ZINC_PLE_CODEC: {s} (a package's PLE tables are used as they are)\n", .{@errorName(e)});
-        return e;
+    for (m.layers) |*l| if (l.ple) |*p| {
+        if (p.tables.len != 0 and p.tables[0].codec == codec) continue; // already (an extract)
+        ple.setRecode(p, codec) catch |e| {
+            try out.print("zn: ZINC_PLE_CODEC: {s} (a package's PLE tables are used as they are)\n", .{@errorName(e)});
+            return e;
+        };
+        try out.print("zn: PLE rows re-encoded as {s} when read (ZINC_PLE_CODEC)\n", .{@tagName(codec)});
     };
-    try out.print("zn: PLE rows re-encoded as {s} when read (ZINC_PLE_CODEC)\n", .{@tagName(codec)});
+}
+
+/// The codec ZINC_PLE_CODEC asks for (null: BF16 or unset).
+fn envCodec() ?rowq.Codec {
+    return rowq.Codec.parse(std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse return null));
+}
+
+/// Where `zn ple-extract` writes: ~/.zinc/cache/ple.
+pub fn pleDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
+    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    return std.fmt.allocPrint(a, "{s}/{s}/cache/ple", .{ home, config.dataDirName(io, home) });
+}
+
+/// Read the n-gram rows from an uncompressed extract (`zn ple-extract`) when there is one
+/// for these rows in the codec asked for.
+fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, out: *std.Io.Writer) !void {
+    const codec = envCodec();
+    const dir = pleDir(io, arena) catch return;
+    std.Io.Dir.cwd().access(io, dir, .{}) catch return; // (the fingerprint reads 16 rows)
+    for (m.layers) |*l| if (l.ple) |*p| {
+        if (p.tables.len != 0) continue;
+        const want = ple_file.header(p, codec);
+        const path = try ple_file.path(arena, dir, want.fingerprint, codec);
+        std.Io.Dir.cwd().access(io, path, .{}) catch continue;
+        const bytes = ckpt.mapFile(io, path) catch |e| {
+            try out.print("zn: cannot map PLE extract '{s}' ({s}); reading the checkpoint\n", .{ path, @errorName(e) });
+            continue;
+        };
+        ple_file.use(m.arena.allocator(), p, bytes, want) catch |e| {
+            try out.print("zn: PLE extract '{s}' does not fit ({s}); reading the checkpoint\n", .{ path, @errorName(e) });
+            continue;
+        };
+        try out.print("zn: PLE rows from {s}\n", .{path});
+    };
+}
+
+/// ZINC_PLE_CACHE_MB (default 512, at most 1/8 of available RAM; 0: off) of n-gram rows
+/// kept in RAM, and decode's read-ahead threads.
+fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
+    var mb: usize = 512;
+    if (std.c.getenv("ZINC_PLE_CACHE_MB")) |v| {
+        mb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch {
+            try out.print("zn: ZINC_PLE_CACHE_MB={s}: not a number\n", .{v});
+            return error.InvalidArgument;
+        };
+    } else {
+        const avail = availableRam(io);
+        if (avail != 0) mb = @min(mb, avail / 8 >> 20);
+    }
+    if (mb == 0) return;
+    for (m.layers) |*l| if (l.ple) |*p| try ple.attachCache(io, &m.cfg, p, mb << 20);
 }
 
 /// The experts file to use: `flag` if given ("none" means the original BF16 experts),
@@ -92,6 +155,7 @@ pub fn expertsPath(io: std.Io, arena: std.mem.Allocator, flag: ?[]const u8) ?[]c
 /// ~/.zinc/models/experts.q4x if it exists. Null: the BF16 experts stay ("none"; a package
 /// has none, so it refuses that).
 pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, flag: ?[]const u8, out: *std.Io.Writer) !?[]const u8 {
+    if (engine.placement.ram_free == null) engine.placement.ram_free = nonZero(availableRam(io));
     if (ckpt.experts) |e| {
         const f = flag orelse return try attach(io, ckpt, m, e.bytes, "the package", out);
         if (std.mem.eql(u8, f, "none")) {
@@ -116,6 +180,7 @@ pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []c
 
 /// Lock or copy `mapped` into RAM, then point every layer at it.
 fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
+    engine.placement.experts_file = mapped.len;
     const bytes = if (try lockExperts(mapped, out)) mapped else toRam(io, ckpt, mapped, out) catch mapped;
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
         engine.bpx.attach(m, bytes) catch |e| {
@@ -159,18 +224,16 @@ pub fn name(f: Format) []const u8 {
 /// them) and drop the file's page cache. File pages get unmapped and dropped under memory
 /// pressure, thousands of refaults a token; hot anonymous pages stay (decode 4-8 -> 12-23
 /// tok/s on the loaded desktop, 6 s at startup). ZINC_EXPERTS_RAM=0 keeps the file mapping,
-/// =1 copies even on a small machine; by default only when available RAM (cgroup limit
-/// included) holds the file + 4 GB, so other programs are not pushed to swap.
+/// =1 copies even on a small machine; by default as placement.zig plans: when available RAM
+/// (cgroup limit included) holds the file + 4 GB, so other programs are not pushed to swap.
 /// The whole mapping goes to `ckpt`, which unmaps it with the file mappings.
 fn toRam(io: std.Io, ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
-    if (std.c.getenv("ZINC_EXPERTS_RAM")) |v| {
-        if (std.mem.eql(u8, std.mem.span(v), "0")) return error.Off;
-    } else {
-        const avail = availableRam(io);
-        if (avail < file.len + (4 << 30)) {
-            try out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)});
-            return error.Off;
-        }
+    var z = std.mem.zeroes(engine.placement.Sizes);
+    z.experts_file = file.len;
+    const avail = availableRam(io);
+    if (!engine.placement.plan(z, null, avail, engine.placement.want.fromEnv()).experts_ram) {
+        if (std.c.getenv("ZINC_EXPERTS_RAM") == null) try out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)});
+        return error.Off;
     }
     const huge = 2 << 20;
     const len = std.mem.alignForward(usize, file.len, huge);
@@ -206,8 +269,12 @@ fn toRam(io: std.Io, ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Wr
     return dst[0..file.len];
 }
 
+fn nonZero(x: u64) ?u64 {
+    return if (x == 0) null else x;
+}
+
 /// MemAvailable, capped by the cgroup v2 headroom (memory.max - memory.current); 0 if unknown.
-fn availableRam(io: std.Io) u64 {
+pub fn availableRam(io: std.Io) u64 {
     const cwd = std.Io.Dir.cwd();
     var buf: [8192]u8 = undefined;
     var avail = parseMemAvailable(cwd.readFile(io, "/proc/meminfo", &buf) catch return 0) orelse return 0;

@@ -1,5 +1,6 @@
 //! GPTQ time per expert at the real shapes (gate_up 1024 x 2048 3-bit, down 2048 x 512
 //! 4-bit, 128 tokens), one expert per pool thread as in `zn quant --gptq`.
+//! ZINC_REFINE=N adds N passes of rounding refinement.
 const std = @import("std");
 const gl = @import("engine/gptq_layer.zig");
 const Pool = @import("engine/pool.zig").Pool;
@@ -15,6 +16,7 @@ const Job = struct {
     x: []const f32,
     act: []const f32,
     avg: [2][]const f32,
+    refine: u8,
     fn work(p: *anyopaque, _: usize) void {
         const j: *Job = @ptrCast(@alignCast(p));
         j.one() catch @panic("gptq failed");
@@ -30,7 +32,7 @@ const Job = struct {
             defer j.gpa.free(codes);
             const sc = try j.gpa.alloc(f16, rows * d / 128);
             defer j.gpa.free(sc);
-            _ = try gl.quantW(j.gpa, .gptq, fmt, rows, d, j.w[0 .. rows * d], if (k == 0) j.x else j.act, n, j.avg[k], .{}, e, codes, sc);
+            _ = try gl.quantW(j.gpa, .gptq, fmt, rows, d, j.w[0 .. rows * d], if (k == 0) j.x else j.act, n, j.avg[k], .{ .refine = j.refine }, e, codes, sc);
         }
     }
 };
@@ -50,11 +52,12 @@ pub fn main(init: std.process.Init) !void {
     const act = try gpa.alloc(f32, n * I);
     for (act) |*v| v.* = rnd.floatNorm(f32);
     const avg = [2][]f32{ try gl.avgRows(gpa, pool, x, H), try gl.avgRows(gpa, pool, act, I) };
-    var job: Job = .{ .gpa = gpa, .w = w, .x = x, .act = act, .avg = .{ avg[0], avg[1] } };
+    const refine: u8 = if (std.c.getenv("ZINC_REFINE")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0 else 0;
+    var job: Job = .{ .gpa = gpa, .w = w, .x = x, .act = act, .avg = .{ avg[0], avg[1] }, .refine = refine };
     const experts = 4 * threads;
     const t0 = std.Io.Timestamp.now(io, .awake);
     pool.run(experts, &job, Job.work);
     const s = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
     const per = s / @as(f64, @floatFromInt(experts));
-    std.debug.print("{d} threads: {d} experts in {d:.2}s, {d:.1} ms/expert; 40 x 256 experts: {d:.1} min\n", .{ threads, experts, s, per * 1e3, per * 40 * 256 / 60 });
+    std.debug.print("refine {d}, {d} threads: {d} experts in {d:.2}s, {d:.1} ms/expert; 40 x 256 experts: {d:.1} min\n", .{ refine, threads, experts, s, per * 1e3, per * 40 * 256 / 60 });
 }

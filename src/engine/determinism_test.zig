@@ -39,7 +39,7 @@ const Wide = struct {
             }
         };
         var sink: Sink = .{ .buf = bytes };
-        _ = try bpx.fill(gpa, null, &w.model, null, false, &sink, null);
+        _ = try bpx.fillRot(gpa, null, &w.model, null, rotate_seed, false, &sink, null);
         try bpx.attach(&w.model, bytes);
     }
 
@@ -102,6 +102,8 @@ fn widen(a: std.mem.Allocator) ![]u8 {
 
 const n_tok = 96;
 var bf16_experts = false;
+var all_resident = false; // every layer's experts in VRAM instead of slots
+var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
 
 fn tokens() [n_tok]u32 {
     var t: [n_tok]u32 = undefined;
@@ -132,6 +134,13 @@ fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32
         const sb = 2 * c.moe_inter * 72 + c.hidden_size * 72; // rows of 128: 64 + 2 bytes, padded
         if (slots > 0) d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, slots * m.layers.len * sb, c.top_k);
         if (slots > 0) try testing.expectEqual(slots, d.xc.?.quota);
+        if (all_resident) {
+            d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k);
+            for (m.layers, 0..) |*l, li| try d.xc.?.makeResident(li, l.moe.bp.?);
+        }
+        if (d.xc) |x| if (m.layers[0].moe.bp.?.rot != null) {
+            x.rot = try @import("xrot.zig").XRot.init(gpa, g, c.hidden_size, c.moe_inter) orelse return error.SkipZigTest;
+        };
         try d.push(&st);
         st.dev = d;
     }
@@ -171,6 +180,30 @@ test "decode with the expert cache filling and evicting is the same run to run, 
     defer gpa.free(c);
     try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(c)));
     try testing.expect(!gpu.failed);
+}
+
+test "decode is the same with the expert prefetch on and off, bit for bit" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const pool = try Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    const prefetch = @import("prefetch.zig");
+    defer prefetch.force = null;
+    const a = try run(&w, gpu, pool, 2, null);
+    defer gpa.free(a);
+    const made = prefetch.made;
+    for ([_]prefetch.Opts{ .{ .min_pct = 0, .stats = true }, .{ .threads = 0, .stats = true }, .{ .mode = .hint, .min_pct = 100 } }) |o| {
+        prefetch.force = o;
+        const b = try run(&w, gpu, pool, 2, null);
+        defer gpa.free(b);
+        try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(a)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b)));
+    }
+    try testing.expectEqual(made + 3, prefetch.made);
 }
 
 test "decode on the CPU is the same with one thread or several, bit for bit" {
@@ -225,4 +258,65 @@ test "with cached experts decode is no further from the original experts than wi
     std.debug.print("mean KL vs the original experts: cache off {e:.3}, 2 slots {e:.3}, every expert {e:.3}; " ++
         "CPU vs GPU trunk {e:.2}, cache off vs every expert {e:.2}\n", .{ g[0][0], g[1][0], g[2][0], t[0], x[0] });
     try testing.expect(g[1][0] <= 1.1 * g[0][0] and g[2][0] <= 1.1 * g[0][0]);
+}
+
+/// KL of resident layers and of every expert cached, each against the CPU's experts.
+fn residentGaps(seed: ?u64) ![2]f64 {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    rotate_seed = seed;
+    defer rotate_seed = null;
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const none = try run(&w, gpu, null, 0, null);
+    defer gpa.free(none);
+    const every = try run(&w, gpu, null, 8, null); // 8 slots: every expert, after warm-up
+    defer gpa.free(every);
+    all_resident = true;
+    const res = run(&w, gpu, null, 0, null);
+    all_resident = false;
+    const r = try res;
+    defer gpa.free(r);
+    return .{ gap(none, r)[0], gap(none, every)[0] };
+}
+
+test "with every layer's experts resident in VRAM decode is as close as with cached experts" {
+    // the same 4-bit rows as cached experts: no further from the CPU's experts than they are
+    const g = try residentGaps(null);
+    std.debug.print("resident layers: mean KL vs CPU experts {e:.3} (every expert cached {e:.3})\n", .{ g[0], g[1] });
+    try testing.expect(g[0] <= 1.1 * g[1] + 1e-6);
+}
+
+test "resident layers take the rotated input of rotated experts" {
+    const g = try residentGaps(0x5eed);
+    std.debug.print("rotated experts, resident layers: mean KL vs CPU experts {e:.3} (every expert cached {e:.3})\n", .{ g[0], g[1] });
+    try testing.expect(g[0] <= 1.5 * g[1]); // unrotated input gave 50x (0.236 vs 0.0049)
+}
+
+test "resident layers routed on the GPU decode exactly as when routed on the CPU" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    all_resident = true;
+    defer all_resident = false;
+    const g = try run(&w, gpu, null, 0, null);
+    defer gpa.free(g);
+    qwen4.devstep.cpu_route = true;
+    const h = run(&w, gpu, null, 0, null);
+    qwen4.devstep.cpu_route = false;
+    const cpu = try h;
+    defer gpa.free(cpu);
+    // the same experts and weights each token: the same logits bit for bit
+    const d = gap(cpu, g);
+    const g2 = try run(&w, gpu, null, 0, null);
+    defer gpa.free(g2);
+    std.debug.print("GPU vs CPU routing on resident layers: mean KL {e:.2}, worst rel diff {e:.2}\n", .{ d[0], d[1] });
+    try testing.expectEqualSlices(f32, cpu, g);
 }

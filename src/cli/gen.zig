@@ -58,6 +58,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     // default: where `zn pull` puts the checkpoint
     const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
 
+    engine.placement.want.mtp = mtp_path != null;
+    if (std.c.getenv("ZINC_PLAN_DRY") != null) {
+        try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, out);
+        return 0;
+    }
     var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, model_dir, &ckpt, out) catch {
         try out.flush();
@@ -88,7 +93,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             try out.flush();
             return 4;
         };
-    } else if (spec_n > 0) {
+    }
+    // prompt lookup alone, or (ZINC_SPEC_TREE=1, greedy) as a second branch beside MTP's
+    if (spec_n > 0 and (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null)) {
         session.lookup = try engine.spec.Lookup.init(gpa, spec_n, .{});
     }
 
@@ -162,6 +169,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (session.specOptions() != null) {
         const ss = session.spec_stats;
         try out.print("speculative: {d} rounds, {d} drafted, {d} accepted, {d:.2} tokens a round; drafter {d:.2}s, {d} GPU trips\n", .{ ss.rounds, ss.drafted, ss.accepted, ss.tokensPerRound(), @as(f64, @floatFromInt(ss.head_ns)) / 1e9, ss.head_trips });
+        if (ss.tree_rounds > 0) try out.print("  two-branch rounds {d}, won by the lookup branch {d}\n", .{ ss.tree_rounds, ss.alt_wins });
         try out.print("  breakdown (ns, cumulative): draft {d} rounds, total {d}, propose {d}, sample {d}; no draft {d} rounds, total {d}, propose {d}, step + output copies {d}, sample {d}\n", .{
             ss.draft.rounds,       ss.draft.total_ns,    ss.draft.propose_ns,    ss.draft.sample_ns,
             ss.no_draft.rounds,    ss.no_draft.total_ns, ss.no_draft.propose_ns, ss.plain_ns,

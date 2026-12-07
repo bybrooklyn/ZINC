@@ -1,6 +1,6 @@
 # 06 — The 30-minute translation run
 
-**Status 2026-12-07: not built.** The built conversion is `zn calib` then `zn quant --bitplane` (no teacher walk, rotation, GPTQ, QAT or autotune), then `zn kld` and the quality gate `zn gate` (docs/04) by hand; it writes the 12.97 GiB experts file, KL 0.108, which fails the gate. `zn wizard` offers pull and quant in order; `calib` is run by hand with your own text. `zn zir build` then packs the result into a ZIR package (docs/23) so others can skip the conversion; not yet built from the real model. Nothing escalates to QAT on a gate failure. Kept as the plan if QAT is ever needed.
+**Status 2026-12-07: not built.** The built conversion is `zn calib` then `zn quant --bitplane` (no teacher walk, rotation, GPTQ, QAT or autotune), then `zn kld` and the quality gate `zn gate` (docs/04) by hand; it writes the 12.97 GiB experts file, KL 0.108, which fails the gate. `zn setup` (= `zn wizard`) runs pull, then `quant --gptq --bitplane` over a built-in calibration text; it does not run `calib`. `zn zir build` then packs the result into a ZIR package (docs/23) so others can skip the conversion; not yet built from the real model. Nothing escalates to QAT on a gate failure. Kept as the plan if QAT is ever needed.
 
 Constraint: **under 30 minutes, on this machine, watched live, no cloud.** This document supersedes the first version, which contained a scheduling error — see `10-corrections.md`.
 

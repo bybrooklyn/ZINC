@@ -579,8 +579,10 @@ pub fn experts(pool: ?*Pool, l: Layer, sel: []const u32, aq: []const i8, sum: []
     };
     var job: Job = .{ .l = l, .sel = sel, .aq = aq, .sum = sum, .scale = scale, .I = inter, .H = hidden, .parts = parts, .gu = gu, .y = y };
     const n = sel.len * parts;
-    if (pool) |pl| pl.run(n, &job, Job.gateUp) else for (0..n) |i| Job.gateUp(&job, i);
-    if (pool) |pl| pl.run(n, &job, Job.down) else for (0..n) |i| Job.down(&job, i);
+    // an expert's down parts start when its gate/up parts are done: one dispatch a layer
+    if (pool) |pl| return pl.runThen(n, parts, &job, Job.gateUp, Job.down);
+    for (0..n) |i| Job.gateUp(&job, i);
+    for (0..n) |i| Job.down(&job, i);
 }
 
 test "experts split into row ranges give exactly the whole-matrix result" {
