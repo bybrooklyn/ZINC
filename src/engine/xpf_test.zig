@@ -85,10 +85,11 @@ fn cpuRef(a: std.mem.Allocator, l: bpx.Layer, c: Chunk, n: usize, lo: usize, hi:
         const t = slot / K;
         var xr: [H]f32 align(64) = c.x[t * H ..][0..H].*;
         var aq: [H]i8 align(64) = undefined;
-        var sum: [H / 128]i32 = undefined;
-        const s = bpx.quantRot(bpx.guSigns(l), &xr, &aq, &sum);
+        var sum: [H / bpx.ag]i32 = undefined;
+        var s: [H / bpx.ag]f32 = undefined;
+        bpx.quantRot(bpx.guSigns(l), &xr, &aq, &sum, &s);
         var y: [H]f32 = undefined;
-        bpx.expertTokens(l, e, &.{&aq}, &.{&sum}, &.{s}, I, &.{&y});
+        bpx.expertTokens(l, e, &.{&aq}, &.{&sum}, &.{&s}, I, &.{&y});
         for (out[t * H ..][0..H], y) |*o, v| o.* += c.b.wts[slot] * v;
     }
     return out;
