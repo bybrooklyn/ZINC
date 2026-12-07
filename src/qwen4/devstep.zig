@@ -56,6 +56,7 @@ pub const Dev = struct {
     gdn: []?GdnDev,
     host_xl: []f32,
     host_y: []f32,
+    pinned: [2]hal.HostRing = .{ .{}, .{} }, // page-locked memory behind host_xl, host_y
     k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, rms_q: hal.Func, rank_q: hal.Func, mix_q: hal.Func, silu_q: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
@@ -146,8 +147,10 @@ pub const Dev = struct {
             };
         }
         d.mixer_norm = try A.up(d, model.mixer.norm1p);
-        d.host_xl = try gpa.alloc(f32, @max(H + c.num_experts, 2 * q_dim + 2 * kv_dim + idn));
-        d.host_y = try gpa.alloc(f32, H);
+        // page-locked, so the copies each token are direct, not staged through the driver
+        d.pinned = .{ .{}, .{} };
+        d.host_xl = try hostBuf(gpa, &d.pinned[0], @max(H + c.num_experts, 2 * q_dim + 2 * kv_dim + idn));
+        d.host_y = try hostBuf(gpa, &d.pinned[1], H);
         // one graph per run of launches between copies (Q4Z_NO_GRAPHS=1: plain launches)
         old_head = std.c.getenv("Q4Z_OLD_GDN_HEAD") != null;
         serial_shared = std.c.getenv("Q4Z_SERIAL_SHARED") != null;
@@ -187,8 +190,9 @@ pub const Dev = struct {
         d.gpa.free(d.attn_norm);
         d.gpa.free(d.mlp_norm);
         d.gpa.free(d.gdn);
-        d.gpa.free(d.host_xl);
-        d.gpa.free(d.host_y);
+        for ([_][]f32{ d.host_xl, d.host_y }, &d.pinned) |b, *r| {
+            if (r.host_ptr != null) hal.Backend.freeHostRing(r) else d.gpa.free(b);
+        }
         d.gpa.destroy(d);
     }
 
@@ -590,6 +594,15 @@ pub const Dev = struct {
         return st.logits;
     }
 };
+
+/// n floats of page-locked host memory (ordinary memory if that fails).
+fn hostBuf(gpa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
+    if (hal.Backend.allocHostRing(n * 4)) |r| {
+        ring.* = r;
+        const p: [*]f32 = @ptrCast(@alignCast(r.host_ptr.?));
+        return p[0..n];
+    } else |_| return gpa.alloc(f32, n);
+}
 
 /// The VRAM expert cache for bitplane experts: what VRAM is left after the trunk, keeping
 /// 700 MB for the desktop and scratch (Q4Z_XCACHE_MB sets the size; 0 turns it off).
