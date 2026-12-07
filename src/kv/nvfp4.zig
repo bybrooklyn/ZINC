@@ -91,6 +91,65 @@ pub const Row = struct {
     }
 };
 
+/// Bytes of an encoded row of `dim` values (dim % 16 == 0): codes, block scales, then g as
+/// a little-endian f32. At dim 256 that is Row's 148 bytes, in Row's field order.
+pub fn rowBytes(dim: usize) usize {
+    return dim / 2 + dim / blk + 4;
+}
+
+pub fn encodeRow(x: []const f32, out: []u8) void {
+    const n = x.len;
+    std.debug.assert(out.len == rowBytes(n));
+    const g = rowScale(x);
+    encode(x, g, out[0 .. n / 2], out[n / 2 ..][0 .. n / blk]);
+    std.mem.writeInt(u32, out[n / 2 + n / blk ..][0..4], @bitCast(g), .little);
+}
+
+fn rowG(row: []const u8) f32 {
+    return @bitCast(std.mem.readInt(u32, row[row.len - 4 ..][0..4], .little));
+}
+
+pub fn decodeRow(row: []const u8, out: []f32) void {
+    const n = out.len;
+    decode(row[0 .. n / 2], row[n / 2 ..][0 .. n / blk], rowG(row), out);
+}
+
+const V16 = @Vector(16, f32);
+
+/// The 16 E2M1 values of one block, unscaled.
+fn block(q: *const [blk / 2]u8) V16 {
+    var v: [blk]f32 = undefined;
+    for (q, 0..) |b, j| {
+        v[2 * j] = e2m1Decode(@truncate(b));
+        v[2 * j + 1] = e2m1Decode(@truncate(b >> 4));
+    }
+    return v;
+}
+
+/// a . decodeRow(row) without decoding the row to memory.
+pub fn dotRow(a: []const f32, row: []const u8) f32 {
+    const n = a.len;
+    const s = row[n / 2 ..][0 .. n / blk];
+    var sum: f32 = 0;
+    for (s, 0..) |sb, b| {
+        const p = @as(V16, a[b * blk ..][0..blk].*) * block(row[b * blk / 2 ..][0 .. blk / 2]);
+        sum += @reduce(.Add, p) * fp8.decode(sb);
+    }
+    return sum * rowG(row);
+}
+
+/// y += w * decodeRow(row).
+pub fn axpyRow(w: f32, row: []const u8, y: []f32) void {
+    const n = y.len;
+    const s = row[n / 2 ..][0 .. n / blk];
+    const wg = w * rowG(row);
+    for (s, 0..) |sb, b| {
+        const ws: V16 = @splat(wg * fp8.decode(sb));
+        const yb = y[b * blk ..][0..blk];
+        yb.* = @as(V16, yb.*) + ws * block(row[b * blk / 2 ..][0 .. blk / 2]);
+    }
+}
+
 /// Bytes per token per layer for K+V, split by part.
 pub const Size = struct {
     values: usize,
@@ -240,4 +299,32 @@ test "nvfp4 bf16 input matches f32 input" {
     a.encodeBf16(&h);
     b.encodeF32(&x);
     try t.expectEqualSlices(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+}
+
+test "encodeRow is Row's bytes at 256; dotRow and axpyRow match decodeRow at 32" {
+    var prng = std.Random.DefaultPrng.init(11);
+    const rnd = prng.random();
+    var x: [head_dim]f32 = undefined;
+    for (&x) |*v| v.* = rnd.floatNorm(f32);
+    var r: Row = undefined;
+    r.encodeF32(&x);
+    var b: [148]u8 = undefined;
+    try t.expectEqual(b.len, rowBytes(head_dim));
+    encodeRow(&x, &b);
+    try t.expectEqualSlices(u8, &r.q, b[0..128]);
+    try t.expectEqualSlices(u8, &r.s, b[128..144]);
+    try t.expectEqual(r.g, rowG(&b));
+
+    var row: [22]u8 = undefined;
+    try t.expectEqual(row.len, rowBytes(32));
+    encodeRow(x[0..32], &row);
+    var d: [32]f32 = undefined;
+    decodeRow(&row, &d);
+    const a = x[32..64];
+    var want: f32 = 0;
+    for (a, d) |p, q| want += p * q;
+    try t.expectApproxEqRel(want, dotRow(a, &row), 1e-5);
+    var y: [32]f32 = @splat(1);
+    axpyRow(0.5, &row, &y);
+    for (y, d) |got, q| try t.expectApproxEqAbs(1 + 0.5 * q, got, 1e-6);
 }
