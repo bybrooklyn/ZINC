@@ -21,7 +21,32 @@ const grid = Dev.grid;
 pub const cut_bank = 16;
 pub const head_bank = 32;
 
+/// Where rounds' time goes (summed): wall, the routed experts on the CPU (routing included),
+/// inside GPU calls (copies and waits: the trunk's kernels show up here), the rest is host
+/// work and launches. slots: (token, expert) pairs; distinct: experts read, layer by layer.
+pub const Prof = struct {
+    rounds: u64 = 0,
+    tokens: u64 = 0,
+    wall_ns: u64 = 0,
+    expert_ns: u64 = 0,
+    gpu_ns: u64 = 0,
+    trips: u64 = 0,
+    slots: u64 = 0,
+    distinct: u64 = 0,
+};
+
 pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, v: *Verify, logits: []f32, streams: ?[]f32) !void {
+    const now = @import("gpu.zig").Gpu.now;
+    const w0 = now();
+    const g0 = d.gpu.busy_ns;
+    const r0 = d.gpu.trips;
+    defer {
+        v.prof.rounds += 1;
+        v.prof.tokens += tokens.len;
+        v.prof.wall_ns += now() - w0;
+        v.prof.gpu_ns += d.gpu.busy_ns - g0;
+        v.prof.trips += d.gpu.trips - r0;
+    }
     const c = &m.cfg;
     const H = c.hidden_size;
     const H4 = H * c.hc_count;
@@ -102,9 +127,12 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, v: *Verify
         try gpu.segEnd();
         try hal.Backend.download(std.mem.sliceAsBytes(ch.xs[0 .. n * H]), b.x, gpu.stream);
         try gpu.get(ch.mb.logits[0 .. n * E], b.logits); // one wait for both
-        const t0 = @import("gpu.zig").Gpu.now();
+        const t0 = now();
         moe.batchRouted(c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
-        st.step_prof.moe += @import("gpu.zig").Gpu.now() - t0;
+        st.step_prof.moe += now() - t0;
+        v.prof.expert_ns += now() - t0;
+        v.prof.slots += n * c.top_k;
+        for (0..E) |e| v.prof.distinct += @intFromBool(ch.mb.start[e + 1] > ch.mb.start[e]);
         try gpu.put(b.y, ch.ys[0 .. n * H]);
         var y = b.y;
         var shy = b.shy;

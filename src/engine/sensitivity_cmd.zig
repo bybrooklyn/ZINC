@@ -6,7 +6,7 @@ const kld = @import("../cli/kld.zig");
 const load = @import("../cli/load.zig");
 
 const usage =
-    \\usage: zinc sensitivity --model DIR --text FILE --out JSON
+    \\usage: zn sensitivity --model DIR --text FILE --out JSON
     \\  [--tokens 128] [--batch 32] [--threads 4] [--kl-budget 0.02]
     \\  [--shortlist 4] [--screen-error 0.20]
     \\  Runs on CPU. Repeat the same command to resume from JSON.
@@ -48,7 +48,7 @@ const Selection = struct {
 };
 
 const Progress = struct {
-    version: u32 = 1,
+    version: u32 = 2,
     model_signature: u64,
     token_signature: u64,
     options: Options,
@@ -315,7 +315,7 @@ fn search(
 }
 
 fn validate(saved: Progress, groups: []const probe.Group, fp: u64, token_fp: u64, options: Options) !void {
-    if (saved.version != 1 or saved.model_signature != fp or saved.token_signature != token_fp or
+    if (saved.version != 2 or saved.model_signature != fp or saved.token_signature != token_fp or
         !std.meta.eql(saved.options, options) or saved.names.len != groups.len or saved.screens.len != groups.len)
         return error.SensitivityResumeMismatch;
     for (saved.names, groups) |name, g| if (!std.mem.eql(u8, name, g.name)) return error.SensitivityResumeMismatch;
@@ -338,6 +338,7 @@ fn shortlist(arena: std.mem.Allocator, groups: []const probe.Group, scores: []co
     for (probe.precisions) |precision| {
         eligible.clearRetainingCapacity();
         for (groups, scores, 0..) |g, s, i| {
+            if (!precision.supports(g.tensor.shape[g.tensor.shape.len - 1])) continue;
             const err = s.relative(precision) orelse continue;
             const bytes = g.bytesSaved(precision);
             if (bytes == 0 or err > options.screen_error) continue;
@@ -420,11 +421,15 @@ test "tiny sensitivity screens all precisions and resumes a saved stage" {
     const full = try tmp.dir.readFileAlloc(io, "result.json", a, .limited(1 << 20));
     const progress = try std.json.parseFromSliceLeaky(Progress, a, full, .{});
     try t.expectEqual(9, progress.screened_positions);
-    try t.expectEqual(probe.precisions.len, progress.shortlist.?.len);
-    for (probe.precisions, progress.shortlist.?) |precision, c| {
-        try t.expectEqual(precision, c.precision);
-        try t.expect(c.metrics.?.kl_mean > 0);
+    const candidates = progress.shortlist.?;
+    // sq4 needs 32-aligned rows; the tiny model's 48-wide groups have none, so it may be absent.
+    for (probe.precisions) |precision| {
+        if (precision == .sq4) continue;
+        var found = false;
+        for (candidates) |c| found = found or c.precision == precision;
+        try t.expect(found);
     }
+    for (candidates) |c| try t.expect(c.metrics.?.kl_mean > 0);
     try t.expect(progress.selection.?.passed);
     try t.expect(progress.selection.?.choices.len > 0);
     try t.expectEqual(9, progress.selection.?.measured.positions);
@@ -456,8 +461,10 @@ test "tiny sensitivity screens all precisions and resumes a saved stage" {
     try tmp.dir.writeFile(io, .{ .sub_path = "result.json", .data = out.written() });
     out.writer.end = 0;
     try t.expectEqual(0, try run(io, t.allocator, a, &args, &out.writer));
-    try t.expect(std.mem.indexOf(u8, out.written(), "  1/5 ") == null);
-    try t.expect(std.mem.indexOf(u8, out.written(), "  2/5 ") != null);
+    const first = try std.fmt.allocPrint(a, "  1/{d} ", .{candidates.len});
+    const second = try std.fmt.allocPrint(a, "  2/{d} ", .{candidates.len});
+    try t.expect(std.mem.indexOf(u8, out.written(), first) == null);
+    try t.expect(std.mem.indexOf(u8, out.written(), second) != null);
     const resumed_stage2 = try tmp.dir.readFileAlloc(io, "result.json", a, .limited(1 << 20));
     try t.expectEqualStrings(full, resumed_stage2);
 

@@ -7,6 +7,7 @@ const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const Gpu = @import("gpu.zig").Gpu;
 const bpx = @import("bpx.zig");
+const xrot = @import("xrot.zig");
 
 const Ptr = hal.DevPtr;
 const G = 128;
@@ -49,6 +50,9 @@ pub const XCache = struct {
     /// graph segment, and tokens with a fill would shift every later segment's recording.
     pending: [fills_per_token]struct { li: usize, e: usize, slot: usize, bp: bpx.Layer } = undefined,
     n_pending: usize = 0,
+    /// Rotated experts (xrot.zig): h goes in rotated by the layer's rot_seed (set per layer).
+    rot: ?*xrot.XRot = null,
+    rot_seed: u32 = 0,
 
     /// Codes, then the f16 scales, padded to 8 bytes (the kernel reads codes as uint2).
     fn rowBytes(cols: usize) usize {
@@ -90,6 +94,7 @@ pub const XCache = struct {
     }
 
     pub fn deinit(x: *XCache) void {
+        if (x.rot) |r| r.deinit(x.gpa);
         hal.Backend.free(x.pool);
         for ([_]Ptr{ x.table, x.wts, x.gu, x.aq, x.as, x.yk, x.yg }) |p| x.gpu.freeDev(p);
         x.gpa.free(x.slot_of);
@@ -209,7 +214,7 @@ pub const XCache = struct {
         var as = x.as;
         var Iu: u32 = @intCast(I);
         var p2 = [_]?*anyopaque{ &gu, &cnt, &aq, &as, &Iu };
-        try x.gpu.launch(x.k[1], .{ @intCast((I / 64 + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p2);
+        if (x.rot) |r| try r.act(gu, cnt, aq, as, I, max_hits, x.rot_seed) else try x.gpu.launch(x.k[1], .{ @intCast((I / 64 + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p2);
         var moff2: u64 = 2 * I * rowBytes(H);
         var xstride2: u64 = I;
         var yk = x.yk;

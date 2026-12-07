@@ -1,4 +1,4 @@
-//! The guided part of `zinc wizard` (install.sh runs it): what is set up, what is missing, and
+//! The guided part of `zn wizard` (install.sh runs it): what is set up, what is missing, and
 //! the command for each missing piece, run on request. Answers come from /dev/tty, so it
 //! works under `curl ... | bash` too.
 const std = @import("std");
@@ -117,19 +117,19 @@ fn runArgv(io: std.Io, argv: []const []const u8) !std.process.Child.Term {
     return child.wait(io);
 }
 
-/// Run this zinc binary with `args`; true on success, else says how it ended.
+/// Run this zn binary with `args`; true on success, else says how it ended.
 fn runSelf(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = std.c.readlink("/proc/self/exe", &buf, buf.len);
     const argv = a.alloc([]const u8, args.len + 1) catch return false;
-    argv[0] = if (n > 0) buf[0..@intCast(n)] else "zinc";
+    argv[0] = if (n > 0) buf[0..@intCast(n)] else "zn";
     @memcpy(argv[1..], args);
     const term = runArgv(io, argv) catch |e| {
-        out.print("zinc: cannot run zinc {s}: {s}\n", .{ args[0], @errorName(e) }) catch {};
+        out.print("zn: cannot run zn {s}: {s}\n", .{ args[0], @errorName(e) }) catch {};
         return false;
     };
     if (term.success()) return true;
-    out.print("zinc {s}: {f}\n", .{ args[0], term }) catch {};
+    out.print("zn {s}: {f}\n", .{ args[0], term }) catch {};
     return false;
 }
 
@@ -142,7 +142,7 @@ fn mark(ok: bool) []const u8 {
 const kv_bytes_per_token = 10 * 2 * 2 * 256 * 2;
 
 /// The download command, only after an explicit yes (Enter and end of input mean no).
-/// Without --run, `zinc pull` only prints what it would do.
+/// Without --run, `zn pull` only prints what it would do.
 fn confirmPull(ask: Ask, out: *std.Io.Writer) !?[]const []const u8 {
     if (!try ask.yes(out, "Download the checkpoint now (resumable; ~104 GiB)?", false)) return null;
     return &.{ "pull", "--run" };
@@ -164,25 +164,25 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
 
     if (!have_model) {
         if (try confirmPull(ask, out)) |args| {
-            if (!runSelf(io, a, args, out)) try out.writeAll("zinc: the download stopped; run `zinc pull --run` to resume\n");
+            if (!runSelf(io, a, args, out)) try out.writeAll("zn: the download stopped; run `zn pull --run` to resume\n");
         }
     }
     const model_ok = missingShards(io, a, p.model) orelse 1 == 0;
     if (model_ok and !exists(io, p.imatrix) and !exists(io, p.experts)) {
         try out.print(
             \\Calibration skipped: it needs a text of your own. For more accurate experts, answer no
-            \\to the next question, run this, then run `zinc wizard` again:
-            \\  zinc calib --model {s} --text YOUR_TEXT_FILE --out {s}
+            \\to the next question, run this, then run `zn wizard` again:
+            \\  zn calib --model {s} --text YOUR_TEXT_FILE --out {s}
             \\
         , .{ p.model, p.imatrix });
     }
     if (model_ok and !exists(io, p.experts) and try ask.yes(out, "Build the experts file (reads ~60 GB, writes 13 GB)?", true)) {
         const base = [_][]const u8{ "quant", "--bitplane", "--model", p.model, "--out", p.experts, "--imatrix", p.imatrix };
         const args = if (exists(io, p.imatrix)) base[0..] else base[0..6];
-        if (!runSelf(io, a, args, out)) try out.writeAll("zinc: building the experts file failed\n");
+        if (!runSelf(io, a, args, out)) try out.writeAll("zn: building the experts file failed\n");
     }
     if (!exists(io, p.mtp) and try ask.yes(out, "Download the MTP head (1.7 GB, only its tensors)?", true)) {
-        if (!runSelf(io, a, &.{ "pull", "--mtp" }, out)) try out.writeAll("zinc: the MTP download failed; run `zinc pull --mtp` to retry\n");
+        if (!runSelf(io, a, &.{ "pull", "--mtp" }, out)) try out.writeAll("zn: the MTP download failed; run `zn pull --mtp` to retry\n");
     }
 
     // memory: the experts stay in RAM; locking them keeps a busy desktop from evicting them
@@ -209,10 +209,10 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     const pick = if (c.len == 1 and c[0] >= '1' and c[0] <= '4') c[0] - '1' else best;
 
     // coding agents
-    try out.print("\n{s}Coding agents{s} {s}(each runs against `zinc serve` on localhost:8080){s}\n", .{ cyan, reset, dim, reset });
+    try out.print("\n{s}Coding agents{s} {s}(each runs against `zn serve` on localhost:8080){s}\n", .{ cyan, reset, dim, reset });
     for ([_][2][]const u8{ .{ "claude", "Claude Code" }, .{ "codex", "Codex" }, .{ "opencode", "opencode" }, .{ "pi", "pi" }, .{ "hermes", "hermes" } }) |ag| {
         const found = onPath(a, ag[0]);
-        try out.print("  {s}{s: <12}{s}\n", .{ mark(found), ag[1], if (found) try std.fmt.allocPrint(a, "zinc {s}", .{ag[0]}) else "not installed" });
+        try out.print("  {s}{s: <12}{s}\n", .{ mark(found), ag[1], if (found) try std.fmt.allocPrint(a, "zn {s}", .{ag[0]}) else "not installed" });
     }
     try out.flush();
     return opts[pick];
@@ -245,6 +245,6 @@ test "runArgv passes arguments as-is and reports the exit status" {
 }
 
 pub fn nextSteps(out: *std.Io.Writer) !void {
-    try out.print("\n{s}Start{s}\n  zinc serve            {s}# the server (OpenAI, Anthropic and Responses APIs) on :8080{s}\n  zinc claude | codex | opencode | pi    {s}# a coding agent against it{s}\n  zinc gen --user \"hi\"  {s}# one reply in the terminal{s}\n", .{ bold, reset, dim, reset, dim, reset, dim, reset });
+    try out.print("\n{s}Start{s}\n  zn serve            {s}# the server (OpenAI, Anthropic and Responses APIs) on :8080{s}\n  zn claude | codex | opencode | pi    {s}# a coding agent against it{s}\n  zn gen --user \"hi\"  {s}# one reply in the terminal{s}\n", .{ bold, reset, dim, reset, dim, reset, dim, reset });
     try out.flush();
 }

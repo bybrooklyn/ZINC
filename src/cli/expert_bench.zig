@@ -1,4 +1,4 @@
-//! `zinc bench experts`: the expert phase without a model. 64 random bitplane experts in the
+//! `zn bench experts`: the expert phase without a model. 64 random bitplane experts in the
 //! real shapes (~84 MB, past the 32 MB L3). Decode: each "layer" runs 8 random ones through the
 //! pool; times row-split tasks against one task an expert. Prefill: a 512-token chunk, 8 random
 //! experts a token; times one gemv a token against the batched kernels.
@@ -62,8 +62,38 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
             try out.flush();
         }
     }
+    try rotCost(gpa, rnd, out);
     try prefill(io, gpa, rnd, l, out);
     return 0;
+}
+
+/// Rotated experts' extra work a token (one thread, all of it serial): per layer, x (2048)
+/// and h (512) for 8 experts x 2 row parts, each rotated and quantized, less plain quantAct.
+fn rotCost(gpa: std.mem.Allocator, rnd: std.Random, out: *std.Io.Writer) !void {
+    const rot = @import("../engine/rot.zig");
+    const r = try rot.Rot.init(gpa, rot.default_seed, 0, H, I);
+    defer r.deinit(gpa);
+    var x: [H]f32 align(64) = undefined;
+    for (&x) |*v| v.* = rnd.floatNorm(f32);
+    var aq: [H]i8 align(64) = undefined;
+    var sum: [H / 128]i32 = undefined;
+    var ns: [2]u64 = undefined;
+    for ([_]bool{ false, true }, 0..) |on, k| {
+        const reps = 2000;
+        const t0 = Gpu.now();
+        for (0..reps) |_| {
+            var v = x;
+            _ = bpx.quantRot(if (on) r.gu else null, &v, &aq, &sum);
+            for (0..2 * K) |_| {
+                var h: [I]f32 align(64) = x[0..I].*;
+                _ = bpx.quantRot(if (on) r.dn else null, &h, aq[0..I], sum[0 .. I / 128]);
+            }
+        }
+        ns[k] = (Gpu.now() - t0) / reps;
+    }
+    const extra = @as(f64, @floatFromInt(ns[1] -| ns[0])) / 1e3;
+    try out.print("rotation: {d:.2} us a layer more than plain quantization (FWHT 2048 + 16 x 512, one thread; x40 layers = {d:.3} ms a token)\n", .{ extra, extra * 40 / 1e3 });
+    try out.flush();
 }
 
 /// The prefill expert phase of one 512-token chunk and layer, as moe.bpBatch runs it.

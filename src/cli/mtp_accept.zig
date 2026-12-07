@@ -31,7 +31,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (token_limit < 3) return usage(err);
 
     const tok_json = load.readFirst(io, arena, model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
-        try err.print("zinc mtp-accept: no tokenizer.json in '{s}'\n", .{model_dir});
+        try err.print("zn mtp-accept: no tokenizer.json in '{s}'\n", .{model_dir});
         try err.flush();
         return 4;
     };
@@ -40,7 +40,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const ids = try tokenizer.encode(arena, text);
     const tokens = ids[0..@min(token_limit, ids.len)];
     if (tokens.len < 3) {
-        try err.writeAll("zinc mtp-accept: the text must encode to at least 3 tokens\n");
+        try err.writeAll("zn mtp-accept: the text must encode to at least 3 tokens\n");
         try err.flush();
         return 4;
     }
@@ -100,7 +100,7 @@ fn printRate(out: *std.Io.Writer, label: []const u8, hits: usize, trials: usize)
 }
 
 fn usage(err: *std.Io.Writer) !u8 {
-    try err.writeAll("usage: zinc mtp-accept --model DIR --mtp FILE --text FILE --tokens N\n");
+    try err.writeAll("usage: zn mtp-accept --model DIR --mtp FILE --text FILE --tokens N\n");
     try err.flush();
     return 1;
 }

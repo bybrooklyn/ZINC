@@ -12,6 +12,7 @@ const qmat = @import("qmat.zig");
 const xfile = @import("xfile.zig");
 const Calib = @import("calib.zig").Calib;
 const diag = @import("diag.zig");
+const rot = @import("rot.zig");
 
 const G = 128; // weights per group in both formats
 
@@ -23,7 +24,14 @@ pub const Header = extern struct {
     experts: u32,
     hidden: u32,
     inter: u32,
-    _pad: [4096 - 32]u8 = @splat(0),
+    rot: u32 = 0, // 1: Hadamard-rotated inputs (rot.zig), signs from rot_seed
+    _r: u32 = 0,
+    rot_seed: u64 = 0,
+    _pad: [4096 - 48]u8 = @splat(0),
+
+    pub fn make(fp: u64, l: Layout, seed: ?u64) Header {
+        return .{ .fingerprint = fp, .layers = @intCast(l.layers), .experts = @intCast(l.experts), .hidden = @intCast(l.hidden), .inter = @intCast(l.inter), .rot = @intFromBool(seed != null), .rot_seed = seed orelse 0 };
+    }
 };
 
 pub const Layout = struct {
@@ -85,6 +93,7 @@ pub const Layout = struct {
 pub const Layer = struct {
     gu: []const bp3.Bp3Matrix,
     dn: []const q4.Q4Matrix,
+    rot: ?rot.Rot = null, // inputs go in rotated (x before gate_up, h before down)
 };
 
 /// Use a bitplane experts file for every layer (sets moe.bp). The bytes must outlive the model.
@@ -95,7 +104,8 @@ pub fn attach(model: *Model, bytes: []const u8) !void {
     if (@intFromPtr(bytes.ptr) % @alignOf(u16) != 0) return bad("not aligned in memory");
     const h = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
     if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != 1) return bad("not a bitplane experts file");
-    if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null) return bad("unknown header fields");
+    if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or h.rot > 1) return bad("unknown header fields");
+    if (h.rot == 1 and !(rot.ok(l.hidden) and rot.ok(l.inter))) return bad("rotated, but the sizes are not powers of two");
     if (h.layers != l.layers or h.experts != l.experts or h.hidden != l.hidden or h.inter != l.inter) return bad("made for another model shape");
     if (h.fingerprint != xfile.fingerprint(model)) return bad("made from other weights");
     if (bytes.len != l.fileBytes()) return bad("wrong size (damaged or truncated)");
@@ -123,7 +133,7 @@ pub fn attach(model: *Model, bytes: []const u8) !void {
                 .zeros_f16 = null,
             };
         }
-        layer.moe.bp = .{ .gu = gu, .dn = dn };
+        layer.moe.bp = .{ .gu = gu, .dn = dn, .rot = if (h.rot == 1) try rot.Rot.init(a, h.rot_seed, li, l.hidden, l.inter) else null };
     }
 }
 
@@ -167,11 +177,17 @@ pub fn packQ4(codes: *const [8][G]u8, tile: []u8) void {
 /// Quantize one expert matrix (rows x cols of `m`, from row r0) into tiles and scales.
 /// `bits` 3 -> BP3, 4 -> Q4. Returns the error stats.
 pub fn quantExpert(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: usize, bits: u8, imp: ?[]const f32, data: []u8, scales: []u16) Stats {
+    return quantExpertRot(pool, m, r0, rows, bits, imp, null, data, scales);
+}
+
+/// quantExpert of W R^T: each row rotated by `signs` (rot.rotate) first.
+pub fn quantExpertRot(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: usize, bits: u8, imp: ?[]const f32, signs: ?[]const f32, data: []u8, scales: []u16) Stats {
     const Job = struct {
         m: @import("mat.zig").Mat,
         r0: usize,
         bits: u8,
         imp: ?[]const f32,
+        signs: ?[]const f32,
         data: []u8,
         scales: []u16,
         stats: [512]Stats = @splat(.{}),
@@ -188,6 +204,7 @@ pub fn quantExpert(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: usi
             for (0..8) |rr| {
                 const row = w[0..cols];
                 j.m.row(j.r0 + rt * 8 + rr, row);
+                if (j.signs) |s| rot.rotate(s, row);
                 for (row, 0..) |v, c| j.stats[slot].energy += (if (j.imp) |im| im[c] else 1) * v * v;
                 j.stats[slot].err += quantize.rowCodes(fmt, .{ .imp = j.imp }, row, codes[rr][0..cols], d[rr][0..ng]);
             }
@@ -202,7 +219,7 @@ pub fn quantExpert(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: usi
             }
         }
     };
-    var job: Job = .{ .m = m, .r0 = r0, .bits = bits, .imp = imp, .data = data, .scales = scales, .tiles = rows / 8 };
+    var job: Job = .{ .m = m, .r0 = r0, .bits = bits, .imp = imp, .signs = signs, .data = data, .scales = scales, .tiles = rows / 8 };
     std.debug.assert(job.tiles <= job.stats.len and m.cols <= qmat.max_cols);
     if (pool) |p| p.run(job.tiles, &job, Job.work) else for (0..job.tiles) |t| Job.work(&job, t);
     var s: Stats = .{};
@@ -215,7 +232,14 @@ pub const Totals = struct { gate_up: Stats = .{}, down: Stats = .{} };
 
 /// Quantize every expert into `sink` (`put(offset, bytes)`), weighted by `calib` if given.
 pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal: ?*const Calib, release: bool, sink: anytype, log: ?*std.Io.Writer) !Totals {
+    return fillRot(gpa, pool, model, cal, null, release, sink, log);
+}
+
+/// fill, every expert's inputs rotated (signs from `seed`) when given. A diagonal
+/// importance is flat after a Hadamard rotation, so `cal` is then ignored.
+pub fn fillRot(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_in: ?*const Calib, seed: ?u64, release: bool, sink: anytype, log: ?*std.Io.Writer) !Totals {
     const l = Layout.forModel(model);
+    const cal = if (seed != null) null else cal_in;
     const I2 = 2 * l.inter;
     const gu_d = try gpa.alloc(u8, l.guPlanes());
     defer gpa.free(gu_d);
@@ -235,6 +259,8 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal: ?*co
     defer aw.deinit();
     for (model.layers, 0..) |*layer, li| {
         var lt: Totals = .{};
+        const r: ?rot.Rot = if (seed) |s| try rot.Rot.init(gpa, s, li, l.hidden, l.inter) else null;
+        defer if (r) |x| x.deinit(gpa);
         for (0..l.experts) |e| {
             if (release and e + 1 < l.experts) {
                 layer.moe.gate_up.rowsView((e + 1) * I2, I2).willNeed();
@@ -244,8 +270,8 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal: ?*co
                 cb.importance(li, e, false, imp_gu);
                 cb.importance(li, e, true, imp_dn);
             }
-            lt.gate_up.add(quantExpert(pool, layer.moe.gate_up, e * I2, I2, 3, if (cal != null) imp_gu else null, gu_d, gu_s));
-            lt.down.add(quantExpert(pool, layer.moe.down, e * l.hidden, l.hidden, 4, if (cal != null) imp_dn else null, dn_d, dn_s));
+            lt.gate_up.add(quantExpertRot(pool, layer.moe.gate_up, e * I2, I2, 3, if (cal != null) imp_gu else null, if (r) |x| x.gu else null, gu_d, gu_s));
+            lt.down.add(quantExpertRot(pool, layer.moe.down, e * l.hidden, l.hidden, 4, if (cal != null) imp_dn else null, if (r) |x| x.dn else null, dn_d, dn_s));
             try aw.put(l.guPlanesAt(li, e), gu_d);
             try aw.put(l.guScalesAt(li, e), std.mem.sliceAsBytes(gu_s));
             try aw.put(l.dnDataAt(li, e), dn_d);
@@ -264,7 +290,7 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal: ?*co
         }
     }
     try aw.finish();
-    const h: Header = .{ .fingerprint = xfile.fingerprint(model), .layers = @intCast(l.layers), .experts = @intCast(l.experts), .hidden = @intCast(l.hidden), .inter = @intCast(l.inter) };
+    const h = Header.make(xfile.fingerprint(model), l, seed);
     try sink.put(0, std.mem.asBytes(&h));
     return tot;
 }
@@ -280,6 +306,22 @@ extern "c" fn quarry_quantize_act_i8(x: [*]const f32, cols: usize, aq: [*]i8, su
 /// x as int8 with one scale (aq padded to whole groups); returns the scale.
 pub fn quantAct(x: []const f32, aq: []i8, sum: []i32) f32 {
     return quarry_quantize_act_i8(x.ptr, x.len, aq.ptr, sum.ptr);
+}
+
+/// quantAct of v, first rotated in place (R v; the 1/sqrt(n) goes into the scale) when
+/// `signs` is given.
+pub fn quantRot(signs: ?[]const f32, v: []f32, aq: []i8, sum: []i32) f32 {
+    const s = signs orelse return quantAct(v, aq, sum);
+    rot.apply(s, v);
+    return quantAct(v, aq, sum) / @sqrt(@as(f32, @floatFromInt(v.len)));
+}
+
+/// The layer's sign vectors for x (gate_up) and h (down), or null.
+pub fn guSigns(l: Layer) ?[]const f32 {
+    return if (l.rot) |r| r.gu else null;
+}
+pub fn dnSigns(l: Layer) ?[]const f32 {
+    return if (l.rot) |r| r.dn else null;
 }
 
 pub fn gemvGateUp(m: *const bp3.Bp3Matrix, aq: []const i8, sum: []const i32, scale: f32, y: []f32) void {
@@ -310,7 +352,7 @@ pub fn gemmDown(m: *const q4.Q4Matrix, aq: []const [*]const i8, sum: []const [*]
 pub const max_tokens = 64;
 const max_inter = 1024; // bounds expertTokens' stack buffers (~600 KB)
 const ng2 = max_inter / G;
-pub var gemm_min: usize = 2; // zinc bench experts: batched wins from 2 tokens
+pub var gemm_min: usize = 2; // zn bench experts: batched wins from 2 tokens
 
 /// Expert e over up to max_tokens tokens (int8 inputs aq/sum/scale, outputs y[t][H]):
 /// y = down(silu(gate) * up)(x), one gemv a token below gemm_min tokens, batched from it.
@@ -331,7 +373,7 @@ pub fn expertTokens(l: Layer, e: usize, aq: []const [*]const i8, sum: []const [*
     for (0..nt) |t| {
         const g = gu[t * 2 * inter ..][0 .. 2 * inter];
         for (g[0..inter], g[inter..]) |*a, u| a.* = silu(a.*) * u;
-        s2[t] = quantAct(g[0..inter], aq2[t * inter ..][0..inter], sum2[t * ng2 ..][0 .. inter / G]);
+        s2[t] = quantRot(dnSigns(l), g[0..inter], aq2[t * inter ..][0..inter], sum2[t * ng2 ..][0 .. inter / G]);
         ap[t] = aq2[t * inter ..].ptr;
         sp[t] = sum2[t * ng2 ..].ptr;
     }
@@ -530,7 +572,7 @@ pub fn experts(pool: ?*Pool, l: Layer, sel: []const u32, aq: []const i8, sum: []
             for (act[0..j.I], g[0..j.I], g[j.I..]) |*a, gv, u| a.* = @import("math.zig").silu(gv) * u;
             var aq2: [8192]i8 align(64) = undefined;
             var sum2: [64]i32 = undefined;
-            const s2 = quantAct(act[0..j.I], aq2[0..j.I], sum2[0 .. j.I / G]);
+            const s2 = quantRot(dnSigns(j.l), act[0..j.I], aq2[0..j.I], sum2[0 .. j.I / G]);
             const v = q4Tiles(m, t[0], t[1]);
             gemvDown(&v, aq2[0..j.I], sum2[0 .. j.I / G], s2, j.y[e * j.H + t[0] * 8 ..][0 .. (t[1] - t[0]) * 8]);
         }

@@ -1,4 +1,4 @@
-//! `zinc vision-check --model DIR --ref DIR [--grid GHxGW]`: the vision tower on the frame from
+//! `zn vision-check --model DIR --ref DIR [--grid GHxGW]`: the vision tower on the frame from
 //! tools/golden/vision_ref.py, compared with transformers' output.
 const std = @import("std");
 const engine = @import("../engine/model.zig");
@@ -25,7 +25,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const cfg_raw = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/config.json", .{md}), arena, .limited(1 << 20));
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, cfg_raw, .{});
     const vc = vision.VConfig.parse(root) orelse {
-        try out.writeAll("zinc vision-check: the model has no vision_config\n");
+        try out.writeAll("zn vision-check: the model has no vision_config\n");
         return 1;
     };
     var ckpt = try engine.Checkpoint.openDir(io, gpa, md);
@@ -36,7 +36,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const want = try readF32(io, arena, try std.fmt.allocPrint(arena, "{s}/out.bin", .{rd}));
     const n = gh * gw;
     if (frame.len != n * vc.patchDim() or want.len != n / 4 * vc.out) {
-        try out.print("zinc vision-check: ref sizes do not match a {d}x{d} grid\n", .{ gh, gw });
+        try out.print("zn vision-check: ref sizes do not match a {d}x{d} grid\n", .{ gh, gw });
         return 1;
     }
     const got = try arena.alloc(f32, want.len);
@@ -71,7 +71,7 @@ fn readF32(io: std.Io, a: std.mem.Allocator, path: []const u8) ![]f32 {
 }
 
 fn usage(out: *std.Io.Writer) !u8 {
-    try out.writeAll("usage: zinc vision-check --model DIR --ref DIR [--grid GHxGW]\n");
+    try out.writeAll("usage: zn vision-check --model DIR --ref DIR [--grid GHxGW]\n");
     try out.flush();
     return 1;
 }

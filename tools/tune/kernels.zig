@@ -57,7 +57,7 @@ inline fn vectorDot(comptime width: u32, w: Weights, x: Input, j: u32) f32 {
     return sum;
 }
 
-inline fn rowPart(comptime cfg: config.Config, w: Weights, x: Input, row: u32, cols: u32, t: u32, stride: u32) f32 {
+inline fn rowPart(comptime cfg: config.Knobs, w: Weights, x: Input, row: u32, cols: u32, t: u32, stride: u32) f32 {
     const width = cfg.vector_width;
     comptime {
         if (width != 2 and width != 4 and width != 8) @compileError("vector_width must be 2, 4 or 8");
@@ -83,42 +83,48 @@ inline fn rowPart(comptime cfg: config.Config, w: Weights, x: Input, row: u32, c
     return sum;
 }
 
-export fn mv_warp_bf16(w: Weights, x: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
-    const cfg = config.warp;
-    const tid = thread();
-    const lane = tid & 31;
-    const group = (block() * blockSize() + tid) / 32;
-    inline for (0..cfg.rows_per_group) |i| {
-        const row: u32 = group * cfg.rows_per_group + @as(u32, i);
-        if (row < rows) {
-            const sum = warpSum(rowPart(cfg, w, x, row, cols, lane, 32));
-            if (lane == 0) y[row] = sum;
-        }
-    }
-}
-
-var partial: [config.block.rows_per_group][8]f32 addrspace(.shared) = undefined;
-
-export fn mv_block_bf16(w: Weights, x: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
-    const cfg = config.block;
-    const tid = thread();
-    inline for (0..cfg.rows_per_group) |i| {
-        const row: u32 = block() * cfg.rows_per_group + @as(u32, i);
-        if (cfg.rows_per_group == 1 or row < rows) {
-            const sum = warpSum(rowPart(cfg, w, x, row, cols, tid, blockSize()));
-            if (tid & 31 == 0) partial[i][tid / 32] = sum;
-        }
-    }
-    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
-    if (tid < 32) {
-        inline for (0..cfg.rows_per_group) |i| {
-            const row: u32 = block() * cfg.rows_per_group + @as(u32, i);
-            if (cfg.rows_per_group == 1 or row < rows) {
-                const sum = warpSum(if (tid < blockSize() / 32) partial[i][tid] else 0);
-                if (tid == 0) y[row] = sum;
+fn WarpBf16(comptime cfg: config.Knobs) type {
+    return struct {
+        fn run(w: Weights, x: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
+            const tid = thread();
+            const lane = tid & 31;
+            const group = (block() * blockSize() + tid) / 32;
+            inline for (0..cfg.rows_per_group) |i| {
+                const row: u32 = group * cfg.rows_per_group + @as(u32, i);
+                if (row < rows) {
+                    const sum = warpSum(rowPart(cfg, w, x, row, cols, lane, 32));
+                    if (lane == 0) y[row] = sum;
+                }
             }
         }
-    }
+    };
+}
+
+fn BlockBf16(comptime cfg: config.Knobs) type {
+    return struct {
+        var partial: [cfg.rows_per_group][8]f32 addrspace(.shared) = undefined;
+
+        fn run(w: Weights, x: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
+            const tid = thread();
+            inline for (0..cfg.rows_per_group) |i| {
+                const row: u32 = block() * cfg.rows_per_group + @as(u32, i);
+                if (cfg.rows_per_group == 1 or row < rows) {
+                    const sum = warpSum(rowPart(cfg, w, x, row, cols, tid, blockSize()));
+                    if (tid & 31 == 0) partial[i][tid / 32] = sum;
+                }
+            }
+            asm volatile ("bar.sync 0;" ::: .{ .memory = true });
+            if (tid < 32) {
+                inline for (0..cfg.rows_per_group) |i| {
+                    const row: u32 = block() * cfg.rows_per_group + @as(u32, i);
+                    if (cfg.rows_per_group == 1 or row < rows) {
+                        const sum = warpSum(if (tid < blockSize() / 32) partial[i][tid] else 0);
+                        if (tid == 0) y[row] = sum;
+                    }
+                }
+            }
+        }
+    };
 }
 
 export fn peak_read(
@@ -176,7 +182,7 @@ inline fn packed16(comptime width: u32, ptr: anytype, j: u32) [4]u32 {
     return words;
 }
 
-inline fn q8Step(comptime cfg: config.Q8Config, weights: Q8Weights, scales: [*]addrspace(.global) const f16, x: anytype, xs: Input, j: u32, acc: f32) f32 {
+inline fn q8Step(comptime cfg: config.Knobs, weights: Q8Weights, scales: [*]addrspace(.global) const f16, x: anytype, xs: Input, j: u32, acc: f32) f32 {
     const w = packed16(cfg.vector_width, weights, j);
     const scale: f32 = scales[j / 4];
     if (@TypeOf(x) == QuantInput) {
@@ -191,7 +197,7 @@ inline fn q8Step(comptime cfg: config.Q8Config, weights: Q8Weights, scales: [*]a
     return @mulAdd(f32, scale, sum, acc);
 }
 
-inline fn q8RowPart(comptime cfg: config.Q8Config, w: Q8Weights, x: anytype, xs: Input, row: u32, cols: u32, t: u32, stride: u32) f32 {
+inline fn q8RowPart(comptime cfg: config.Knobs, w: Q8Weights, x: anytype, xs: Input, row: u32, cols: u32, t: u32, stride: u32) f32 {
     comptime {
         if (cfg.vector_width != 4 and cfg.vector_width != 8 and cfg.vector_width != 16)
             @compileError("Q8 vector_width must be 4, 8 or 16");
@@ -214,7 +220,7 @@ inline fn q8RowPart(comptime cfg: config.Q8Config, w: Q8Weights, x: anytype, xs:
     return acc;
 }
 
-inline fn q8Warp(comptime cfg: config.Q8Config, w: Q8Weights, x: anytype, xs: Input, y: Output, rows: u32, cols: u32) void {
+inline fn q8Warp(comptime cfg: config.Knobs, w: Q8Weights, x: anytype, xs: Input, y: Output, rows: u32, cols: u32) void {
     const tid = thread();
     const lane = tid & 31;
     const group = (block() * blockSize() + tid) / 32;
@@ -227,7 +233,7 @@ inline fn q8Warp(comptime cfg: config.Q8Config, w: Q8Weights, x: anytype, xs: In
     }
 }
 
-inline fn q8Block(comptime cfg: config.Q8Config, shared: *addrspace(.shared) [cfg.rows_per_group][8]f32, w: Q8Weights, x: anytype, xs: Input, y: Output, rows: u32, cols: u32) void {
+inline fn q8Block(comptime cfg: config.Knobs, shared: *addrspace(.shared) [cfg.rows_per_group][8]f32, w: Q8Weights, x: anytype, xs: Input, y: Output, rows: u32, cols: u32) void {
     const tid = thread();
     const first = block() * cfg.rows_per_group;
     inline for (0..cfg.rows_per_group) |i| {
@@ -249,23 +255,55 @@ inline fn q8Block(comptime cfg: config.Q8Config, shared: *addrspace(.shared) [cf
     }
 }
 
-var q8_partial: [config.block_q8.rows_per_group][8]f32 addrspace(.shared) = undefined;
-var q8q8_partial: [config.block_q8q8.rows_per_group][8]f32 addrspace(.shared) = undefined;
-
-export fn mv_warp_q8(w: Q8Weights, x: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
-    q8Warp(config.warp_q8, w, x, undefined, y, rows, cols);
+fn WarpQ8(comptime cfg: config.Knobs) type {
+    return struct {
+        fn run(w: Q8Weights, x: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
+            q8Warp(cfg, w, x, undefined, y, rows, cols);
+        }
+    };
 }
 
-export fn mv_block_q8(w: Q8Weights, x: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
-    q8Block(config.block_q8, &q8_partial, w, x, undefined, y, rows, cols);
+fn BlockQ8(comptime cfg: config.Knobs) type {
+    return struct {
+        var partial: [cfg.rows_per_group][8]f32 addrspace(.shared) = undefined;
+
+        fn run(w: Q8Weights, x: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
+            q8Block(cfg, &partial, w, x, undefined, y, rows, cols);
+        }
+    };
 }
 
-export fn mv_warp_q8q8(w: Q8Weights, xq: QuantInput, xs: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
-    q8Warp(config.warp_q8q8, w, xq, xs, y, rows, cols);
+fn WarpQ8Q8(comptime cfg: config.Knobs) type {
+    return struct {
+        fn run(w: Q8Weights, xq: QuantInput, xs: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
+            q8Warp(cfg, w, xq, xs, y, rows, cols);
+        }
+    };
 }
 
-export fn mv_block_q8q8(w: Q8Weights, xq: QuantInput, xs: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
-    q8Block(config.block_q8q8, &q8q8_partial, w, xq, xs, y, rows, cols);
+fn BlockQ8Q8(comptime cfg: config.Knobs) type {
+    return struct {
+        var partial: [cfg.rows_per_group][8]f32 addrspace(.shared) = undefined;
+
+        fn run(w: Q8Weights, xq: QuantInput, xs: Input, y: Output, rows: u32, cols: u32) callconv(.nvptx_kernel) void {
+            q8Block(cfg, &partial, w, xq, xs, y, rows, cols);
+        }
+    };
+}
+
+fn exportFamily(comptime kind: config.Kind, comptime format: config.Format, comptime Gen: anytype) void {
+    inline for (config.variants(format)) |k| {
+        @export(&Gen(k).run, .{ .name = config.variantName(kind, format, k) });
+    }
+}
+
+comptime {
+    exportFamily(.warp, .bf16, WarpBf16);
+    exportFamily(.block, .bf16, BlockBf16);
+    exportFamily(.warp, .q8, WarpQ8);
+    exportFamily(.block, .q8, BlockQ8);
+    exportFamily(.warp, .q8q8, WarpQ8Q8);
+    exportFamily(.block, .q8q8, BlockQ8Q8);
 }
 
 inline fn divideRn(a: f32, b: f32) f32 {

@@ -26,7 +26,7 @@ pub fn present(ck: *const Checkpoint, comp: []const u8) bool {
     return false;
 }
 
-/// Open the package in `dir`. Its stamp must match (`zinc zir verify` writes it).
+/// Open the package in `dir`. Its stamp must match (`zn zir verify` writes it).
 pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
     var pkg = try zv.open(io, gpa, dir);
     defer pkg.deinit();

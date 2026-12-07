@@ -219,6 +219,72 @@ extern "C" __global__ void mm_q8(const unsigned char *w, const float *x, float *
     }
 }
 
+// int8 with an f16 scale per 2^gl weights (gl 4..6), float activations: for the matrices
+// whose error the model amplifies (hyper-connections). Rows as above, cols>>gl scales.
+__device__ __forceinline__ size_t q8gRowBytes(unsigned cols, unsigned gl) { return ((size_t)cols + (cols >> gl) * 2 + 15) & ~(size_t)15; }
+
+__device__ float rowPartQ8G(const unsigned char *w, const float *x, size_t row, unsigned cols, unsigned gl, unsigned t, unsigned n) {
+    const unsigned char *r = w + row * q8gRowBytes(cols, gl);
+    const __half *sc = (const __half *)(r + cols);
+    float acc = 0.f;
+    for (unsigned j = t; j < cols / 16; j += n) {
+        int4 v = ((const int4 *)r)[j];
+        const float4 *xx = (const float4 *)x + 4 * j;
+        float part = dot4i8(v.x, xx[0]) + dot4i8(v.y, xx[1]) + dot4i8(v.z, xx[2]) + dot4i8(v.w, xx[3]);
+        acc += __half2float(sc[(j << 4) >> gl]) * part;
+    }
+    return acc;
+}
+
+extern "C" __global__ void mv_warp_q8g(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols, unsigned gl) {
+    unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    float s = warpSum(rowPartQ8G(w, x, row, cols, gl, lane, 32));
+    if (lane == 0) y[row] = s;
+}
+
+extern "C" __global__ void mv_block_q8g(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols, unsigned gl) {
+    (void)rows;
+    __shared__ float part[8];
+    float s = warpSum(rowPartQ8G(w, x, blockIdx.x, cols, gl, threadIdx.x, blockDim.x));
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x / 32] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        s = threadIdx.x < blockDim.x / 32 ? part[threadIdx.x] : 0.f;
+        s = warpSum(s);
+        if (threadIdx.x == 0) y[blockIdx.x] = s;
+    }
+}
+
+extern "C" __global__ void mm_q8g(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols, unsigned n, unsigned gl) {
+    unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+    unsigned t0 = blockIdx.y * NT;
+    if (row >= rows || t0 >= n) return;
+    unsigned nt = min((unsigned)NT, n - t0);
+    const unsigned char *r = w + row * q8gRowBytes(cols, gl);
+    const __half *sc = (const __half *)(r + cols);
+    const float *xt = x + (size_t)t0 * cols;
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; k++) acc[k] = 0.f;
+    for (unsigned j = lane; j < cols / 16; j += 32) {
+        int4 v = ((const int4 *)r)[j];
+        float s = __half2float(sc[(j << 4) >> gl]);
+#pragma unroll
+        for (int k = 0; k < NT; k++) {
+            if (k < nt) {
+                const float4 *xx = (const float4 *)(xt + (size_t)k * cols) + 4 * j;
+                acc[k] += s * (dot4i8(v.x, xx[0]) + dot4i8(v.y, xx[1]) + dot4i8(v.z, xx[2]) + dot4i8(v.w, xx[3]));
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; k++) {
+        float s = warpSum(acc[k]);
+        if (lane == 0 && k < nt) y[(size_t)(t0 + k) * rows + row] = s;
+    }
+}
+
 // ---- the trunk on the GPU (decode): hyper-connections, GDN, shared-expert glue ----
 
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
@@ -1570,4 +1636,59 @@ extern "C" __global__ void k_attn_combine(const float *part, const float *proj, 
         float g = proj[h * 2 * hd + hd + i];
         out[h * hd + i] = a / L * (1.f / (1.f + expf(-g)));
     }
+}
+
+// ---- rotated expert inputs (src/qwen4/rot.zig): signs, Walsh-Hadamard, int8 per 64 ----
+
+__device__ __forceinline__ unsigned rotMix(unsigned x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+__device__ __forceinline__ float rotSign(unsigned seed, unsigned i) { return (rotMix(seed + i * 0x9E3779B9u) & 1u) ? -1.f : 1.f; }
+
+#define ROT_MAX 2048
+
+// s <- H s in shared memory (n a power of two), then int8 per 64 with the scales times k.
+__device__ void rotQuant(float *s, unsigned n, signed char *q, float *qs, float k) {
+    for (unsigned h = 1; h < n; h <<= 1) {
+        __syncthreads();
+        for (unsigned j = threadIdx.x; j < n / 2; j += blockDim.x) {
+            unsigned i = (j / h) * 2 * h + (j % h);
+            float a = s[i], b = s[i + h];
+            s[i] = a + b;
+            s[i + h] = a - b;
+        }
+    }
+    __syncthreads();
+    unsigned lane = threadIdx.x & 31;
+    for (unsigned g = threadIdx.x / 32; g < n / 64; g += blockDim.x / 32) {
+        float a = s[g * 64 + lane], b = s[g * 64 + 32 + lane];
+        float m = fmaxf(fabsf(a), fabsf(b));
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float inv = m > 0.f ? 127.f / m : 0.f;
+        q[g * 64 + lane] = (signed char)__float2int_rn(a * inv);
+        q[g * 64 + 32 + lane] = (signed char)__float2int_rn(b * inv);
+        if (lane == 0) qs[g] = m / 127.f * k;
+    }
+}
+
+// R x as int8 per 64 (one block, n <= ROT_MAX).
+extern "C" __global__ void __launch_bounds__(1024) k_rot_quant_x(const float *x, signed char *xq, float *xs, unsigned n, unsigned seed) {
+    __shared__ float s[ROT_MAX];
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) s[i] = x[i] * rotSign(seed, i);
+    rotQuant(s, n, xq, xs, rsqrtf((float)n));
+}
+
+// k_xc_act with h rotated: one block per hit (grid.x = max hits), I <= ROT_MAX.
+extern "C" __global__ void __launch_bounds__(1024) k_xc_act_rot(const float *gu, const unsigned *count, signed char *aq, float *as, unsigned I, unsigned seed) {
+    __shared__ float s[ROT_MAX];
+    unsigned i = blockIdx.x;
+    if (i >= count[0]) return;
+    const float *row = gu + (size_t)i * 2 * I;
+    for (unsigned j = threadIdx.x; j < I; j += blockDim.x) s[j] = siluf(row[j]) * row[I + j] * rotSign(seed, j);
+    rotQuant(s, I, aq + (size_t)i * I, as + (size_t)i * (I / 64), rsqrtf((float)I));
 }

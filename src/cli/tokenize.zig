@@ -1,7 +1,7 @@
 const std = @import("std");
 const bpe = @import("../tok/bpe.zig");
 
-/// `zinc tokenize --tokenizer FILE --text FILE`: the token ids, one line of JSON, for
+/// `zn tokenize --tokenizer FILE --text FILE`: the token ids, one line of JSON, for
 /// comparing with the reference `tokenizers` library.
 pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var tok_path: ?[]const u8 = null;
@@ -24,7 +24,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8, out: 
 }
 
 fn usage(out: *std.Io.Writer) !u8 {
-    try out.writeAll("usage: zinc tokenize --tokenizer tokenizer.json --text FILE\n");
+    try out.writeAll("usage: zn tokenize --tokenizer tokenizer.json --text FILE\n");
     try out.flush();
     return 1;
 }

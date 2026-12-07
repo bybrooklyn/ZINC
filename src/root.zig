@@ -8,6 +8,8 @@ pub const bp2 = @import("quant/bp2.zig");
 pub const bp3 = @import("quant/bp3.zig");
 pub const q4 = @import("quant/q4.zig");
 pub const rowq = @import("quant/rowq.zig");
+pub const shifter = @import("quant/shifter.zig");
+pub const weight_error = @import("quant/weight_error.zig");
 pub const barrier = @import("cpu/barrier.zig");
 pub const cpu_pool = @import("cpu/pool.zig");
 pub const gpu = @import("gpu/hal.zig");
@@ -50,6 +52,7 @@ pub const tokenize_cmd = @import("cli/tokenize.zig");
 pub const mtp_accept_cmd = @import("cli/mtp_accept.zig");
 pub const gpu_bench = @import("cli/gpu_bench.zig");
 pub const expert_bench = @import("cli/expert_bench.zig");
+pub const mtp_bench = @import("cli/mtp_bench.zig");
 pub const vision_check = @import("cli/vision_check.zig");
 
 test {
