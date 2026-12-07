@@ -604,9 +604,23 @@ fn sendHttpWith(fd: std.c.fd_t, status: []const u8, content_type: []const u8, ex
     writeAll(fd, body) catch {};
 }
 
-fn wantsStream(req: []const u8) bool {
-    return std.mem.indexOf(u8, req, "\"stream\":true") != null or
-        std.mem.indexOf(u8, req, "\"stream\": true") != null;
+/// The body's top-level "stream" is true (not a "stream" key inside messages or tools).
+fn wantsStream(alloc: std.mem.Allocator, req: []const u8) bool {
+    const at = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, req[at + 4 ..], .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const v = parsed.value.object.get("stream") orelse return false;
+    return v == .bool and v.bool;
+}
+
+test "wantsStream reads the top-level stream field only" {
+    const a = std.testing.allocator;
+    const head = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    try std.testing.expect(wantsStream(a, head ++ "{\"stream\" : true,\"messages\":[]}"));
+    try std.testing.expect(!wantsStream(a, head ++ "{\"stream\":false,\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"x\",\"input\":{\"stream\":true}}]}]}"));
+    try std.testing.expect(!wantsStream(a, head ++ "{\"messages\":[]}"));
+    try std.testing.expect(!wantsStream(a, head ++ "not json \"stream\":true"));
 }
 
 const sampler = @import("../tok/sampler.zig");
@@ -1098,7 +1112,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             return .{ .status = "200 OK", .content_type = "application/json", .body = try responses.format(alloc, raw_out, thinking, request_tools, ns, usage) };
         }
         if (api == .openai) {
-            if (wantsStream(req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSseWithThinking(alloc, raw_out, thinking) };
+            if (wantsStream(alloc, req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSseWithThinking(alloc, raw_out, thinking) };
             const base = try formatOpenAiContent(alloc, raw_out, thinking, gp.raw_reasoning);
             defer alloc.free(base);
             const stats = ChatTimings.measure(measurements, usage.input, usage.cached);
@@ -1117,7 +1131,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
                 .body = try std.mem.concat(alloc, u8, &.{ base[0 .. base.len - 1], ",", data[1..] }),
             };
         }
-        if (wantsStream(req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatAnthropicSseWithThinking(alloc, raw_out, thinking) };
+        if (wantsStream(alloc, req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatAnthropicSseWithThinking(alloc, raw_out, thinking) };
         return .{ .status = "200 OK", .content_type = "application/json", .body = try formatAnthropicResponseWithThinking(alloc, raw_out, thinking) };
     }
     return .{
@@ -1683,7 +1697,7 @@ fn rootSpaIndex(alloc: std.mem.Allocator, io: std.Io, asset: static_ui.Asset) !?
 fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
     const api = chatApi(req);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and
-        isAllowedLocalOrigin(req) and isAuthorized(cfg, req) and wantsStream(req))
+        isAllowedLocalOrigin(req) and isAuthorized(cfg, req) and wantsStream(alloc, req))
     {
         const tok = cfg.tokenizer.?;
         const api_now = api.?;
