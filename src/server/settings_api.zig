@@ -151,13 +151,13 @@ fn adminView(a: std.mem.Allocator, io: std.Io, home: []const u8, c: wizard.Saved
     try o.put(a, "tailscale", .{ .bool = c.tailscale });
     const ts = access.tailscaleAddr();
     try o.put(a, "tailscale_address", if (ts) |t| .{ .string = try std.fmt.allocPrint(a, "{d}.{d}.{d}.{d}", .{ t[0], t[1], t[2], t[3] }) } else .null);
-    // the last line of `zn compile`'s progress, if any
+    // status: the last line of `zn compile`s progress (WORK/status.jsonl), if any
     var compile: Value = .null;
     if (std.Io.Dir.cwd().readFileAlloc(io, try dataPath(a, io, home, "compile/status.jsonl"), a, .limited(16 << 20))) |raw| {
         var it = std.mem.splitBackwardsScalar(u8, std.mem.trimEnd(u8, raw, "\n"), '\n');
         if (it.next()) |l| compile = std.json.parseFromSliceLeaky(Value, a, l, .{}) catch .null;
     } else |_| {}
-    try o.put(a, "compile", compile);
+    try o.put(a, "status", compile);
     return .{ .object = o };
 }
 

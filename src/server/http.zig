@@ -130,7 +130,7 @@ var started_s: std.atomic.Value(i64) = .init(0);
 var last_rate: std.atomic.Value(u32) = .init(0);
 extern "c" fn time(t: ?*i64) i64;
 
-fn noteRate(u: engine.Session.GenerationUsage) void {
+pub fn noteRate(u: engine.Session.GenerationUsage) void {
     const ns = u.decodeNs();
     if (u.tokens < 2 or ns == 0) return;
     last_rate.store(@intFromFloat(@as(f64, @floatFromInt(u.tokens - 1)) * 1e10 / @as(f64, @floatFromInt(ns))), .monotonic);
@@ -2078,6 +2078,8 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
         return;
     }
     if (conv_turn.route(req)) |r| if (verdict(cfg, req, fd) == .ok) return conv_turn.serve(alloc, cfg, req, fd, r.kind, r.id);
+    if (std.mem.startsWith(u8, req, "GET ")) if (conv_api.split(std.mem.sliceTo(requestPath(req), '?'))) |sp| if (std.mem.eql(u8, sp.rest, "/stream") and verdict(cfg, req, fd) == .ok)
+        return conv_turn.follow(fd, sp.id);
     if (serveStatic(alloc, cfg, req, fd)) return;
     const resp = handleRequestWithSocket(alloc, cfg, req, fd) catch |err| {
         if (api) |route| reportChatFailure(fd, route, err, false);
@@ -3019,6 +3021,7 @@ test {
     _ = @import("settings_api.zig");
     _ = @import("conv_api.zig");
     _ = @import("conv_turn.zig");
+    _ = @import("conv_live.zig");
     _ = @import("conv_http_test.zig");
 }
 

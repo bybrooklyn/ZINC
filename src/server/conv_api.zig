@@ -53,6 +53,10 @@ pub fn handle(a: std.mem.Allocator, store: *cs.Store, method: []const u8, target
     if (s.rest.len == 0) {
         if (eq(u8, method, "GET")) {
             const c = store.load(a, s.id) catch |e| return try notFound(a, e);
+            // a reply left `streaming` by a server that stopped is not streaming any more
+            if (!@import("conv_live.zig").running(s.id)) for (c.msgs.items) |*m| if (m.object.getPtr("streaming")) |v| {
+                v.* = .{ .bool = false };
+            };
             return try json(a, "200 OK", .{ .id = c.id, .title = c.title, .created = c.created, .updated = c.updated, .messages = c.msgs.items });
         }
         if (eq(u8, method, "PATCH")) {

@@ -1,8 +1,9 @@
 //! POST /zinc/conversations/:id/messages and /regenerate: the prompt is the stored history
 //! (chat template, reasoning kept, so each turn extends the last one's prefix), the reply
 //! streams as OpenAI chunks plus `event: zinc` events (docs/29) and is stored when it ends,
-//! also on /stop or when the client leaves (the session state is kept: a normal end).
-//! The tool loop plugs in at `runTurn`.
+//! when it ends and every 2 s on the way (`streaming: true` until then). /stop ends it (the
+//! session state is kept: a normal end); a client that leaves does not: the turn goes on
+//! and GET .../stream reattaches (conv_live.zig). The tool loop plugs in at `runTurn`.
 const std = @import("std");
 const http = @import("http.zig");
 const cs = @import("conv_store.zig");
@@ -10,6 +11,7 @@ const settings_api = @import("settings_api.zig");
 const sd = @import("../tok/stream_decoder.zig");
 const engine = @import("../engine/model.zig");
 const Value = std.json.Value;
+const live = @import("conv_live.zig");
 
 pub const Kind = enum { message, regenerate };
 
@@ -22,50 +24,22 @@ pub fn route(req: []const u8) ?struct { kind: Kind, id: []const u8 } {
     return .{ .kind = kind, .id = s.id };
 }
 
-// Conversations with a turn running, and their stop flags.
-const Busy = struct { used: bool = false, id: [64]u8 = undefined, len: usize = 0, stop: std.atomic.Value(bool) = .init(false) };
-var busy: [32]Busy = @splat(.{});
-var busy_lock: std.atomic.Value(bool) = .init(false);
-
-fn lockBusy() void {
-    while (busy_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-}
-
-fn claim(id: []const u8) ?*Busy {
-    lockBusy();
-    defer busy_lock.store(false, .release);
-    for (&busy) |*b| if (b.used and std.mem.eql(u8, b.id[0..b.len], id)) return null;
-    for (&busy) |*b| if (!b.used) {
-        b.* = .{ .used = true, .len = id.len };
-        @memcpy(b.id[0..id.len], id);
-        return b;
-    };
-    return null;
-}
-
-fn release(b: *Busy) void {
-    lockBusy();
-    defer busy_lock.store(false, .release);
-    b.used = false;
-}
-
 /// POST /zinc/conversations/:id/stop: true when a turn was running.
 pub fn stop(id: []const u8) bool {
-    lockBusy();
-    defer busy_lock.store(false, .release);
-    for (&busy) |*b| if (b.used and std.mem.eql(u8, b.id[0..b.len], id)) {
-        b.stop.store(true, .release);
-        return true;
-    };
-    return false;
+    return live.stop(id);
 }
 
-/// SSE out to the client; once a write fails the client is gone and the rest is dropped.
+/// SSE out to the client and to the turn's replay buffer; a client that left gets no more.
 pub const Sink = struct {
     fd: std.c.fd_t,
     gone: bool = false,
+    live: ?*live.Live = null,
 
     pub fn write(s: *Sink, data: []const u8) void {
+        if (s.live) |l| live.append(l, data);
+        s.send(data);
+    }
+    fn send(s: *Sink, data: []const u8) void {
         if (s.gone) return;
         http.writeAll(s.fd, data) catch {
             s.gone = true;
@@ -96,7 +70,32 @@ const Delta = struct {
     }
 };
 
-pub const Stats = struct { prompt_n: usize = 0, cache_n: usize = 0, predicted_n: usize = 0, prompt_ms: f64 = 0, predicted_ms: f64 = 0, stopped: bool = false, truncated: bool = false };
+/// llama.cpp's `timings` (+ stopped, truncated): the final chunk's and the stored `stats`.
+pub const Stats = struct {
+    prompt_n: usize = 0,
+    prompt_ms: f64 = 0,
+    prompt_per_token_ms: f64 = 0,
+    prompt_per_second: f64 = 0,
+    predicted_n: usize = 0,
+    predicted_ms: f64 = 0,
+    predicted_per_token_ms: f64 = 0,
+    predicted_per_second: f64 = 0,
+    cache_n: usize = 0,
+    stopped: bool = false,
+    truncated: bool = false,
+
+    fn rates(s: *Stats) void {
+        const f = struct {
+            fn per(ms: f64, n: usize) [2]f64 {
+                if (n == 0 or ms <= 0) return .{ 0, 0 };
+                const k: f64 = @floatFromInt(n);
+                return .{ ms / k, k * 1000 / ms };
+            }
+        }.per;
+        s.prompt_per_token_ms, s.prompt_per_second = f(s.prompt_ms, s.prompt_n);
+        s.predicted_per_token_ms, s.predicted_per_second = f(s.predicted_ms, s.predicted_n);
+    }
+};
 
 /// One assistant turn: what runTurn reads and fills.
 pub const Turn = struct {
@@ -113,6 +112,9 @@ pub const Turn = struct {
     /// Tool steps (the tool_end records), stored on the message as `tools`.
     tools: std.ArrayList(Value) = .empty,
     stats: Stats = .{},
+    /// Called every 2 s while text comes (the server stores the reply so far).
+    progress: ?*const fn (*Turn) void = null,
+    progress_ctx: ?*anyopaque = null,
 };
 
 /// THE HOOK for the tool loop: today one plain generation over `t.body`.
@@ -147,7 +149,12 @@ pub fn generate(t: *Turn) !void {
         .stopped = g.stopped,
         .truncated = lm.truncated and !g.stopped,
     };
+    t.stats.rates();
+    zstats.record(t.stats.prompt_n, t.stats.cache_n, t.stats.prompt_ms, t.stats.predicted_n, t.stats.predicted_ms);
+    http.noteRate(usage);
 }
+
+const zstats = @import("stats.zig");
 
 const Gen = struct {
     t: *Turn,
@@ -155,18 +162,16 @@ const Gen = struct {
     dec: sd.StreamDecoder,
     buf: std.ArrayList(u8) = .empty,
     stopped: bool = false,
+    saved_ms: i64 = 0,
 
     fn halt(g: *Gen) bool {
-        if (!g.t.sink.gone) http.checkConnection(g.t.sink.fd) catch {
-            g.t.sink.gone = true;
-        };
-        g.stopped = g.stopped or g.t.stop.load(.acquire) or g.t.sink.gone;
+        g.stopped = g.stopped or g.t.stop.load(.acquire);
         return g.stopped;
     }
-    /// Between prefill chunks: a keep-alive, and stop or a gone client ends it there.
+    /// Between prefill chunks: a keep-alive, and /stop ends it there.
     fn onChunk(ctx: *anyopaque) anyerror!void {
         const g: *Gen = @ptrCast(@alignCast(ctx));
-        g.t.sink.write(": keep-alive\n\n");
+        g.t.sink.send(": keep-alive\n\n");
         if (g.halt()) return error.ClientDisconnected;
     }
     fn onToken(g: *Gen, id: u32) !void {
@@ -188,6 +193,11 @@ const Gen = struct {
             },
             .stop => {},
         }
+        const now = cs.nowMs();
+        if (g.t.progress) |f| if (now - g.saved_ms >= 2000) {
+            if (g.saved_ms != 0) f(g.t);
+            g.saved_ms = now;
+        };
     }
 };
 
@@ -198,6 +208,7 @@ const TurnSettings = struct {
     temperature: ?f64 = null,
     top_p: ?f64 = null,
     top_k: ?i64 = null,
+    seed: ?i64 = null,
     max_tokens: ?i64 = null,
 };
 
@@ -212,7 +223,7 @@ fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra
     try j.beginObject();
     try j.objectField("reasoning_effort");
     try j.write(effortName(if (extra != null) "off" else s.thinking));
-    inline for (.{ "temperature", "top_p", "top_k", "max_tokens" }) |k| if (@field(s, k)) |v| if (extra == null) {
+    inline for (.{ "temperature", "top_p", "top_k", "max_tokens", "seed" }) |k| if (@field(s, k)) |v| if (extra == null) {
         try j.objectField(k);
         try j.write(v);
     };
@@ -236,15 +247,15 @@ fn settingsFor(a: std.mem.Allocator, cfg: http.ServerConfig, req_settings: ?Valu
     const o = (req_settings orelse return s);
     if (o != .object) return s;
     if (cs.str(o.object, "instructions")) |v| s.instructions = v;
-    if (cs.str(o.object, "thinking")) |v| if (std.mem.indexOf(u8, "off low high xhigh", v) != null and v.len > 0) {
-        s.thinking = v;
+    if (cs.str(o.object, "thinking")) |v| for ([_][]const u8{ "off", "low", "high", "xhigh" }) |t| if (std.mem.eql(u8, t, v)) {
+        s.thinking = t;
     };
     inline for (.{ "temperature", "top_p" }) |k| if (o.object.get(k)) |v| switch (v) {
         .float => |f| @field(s, k) = f,
         .integer => |i| @field(s, k) = @floatFromInt(i),
         else => {},
     };
-    inline for (.{ "top_k", "max_tokens" }) |k| if (o.object.get(k)) |v| if (v == .integer) {
+    inline for (.{ "top_k", "max_tokens", "seed" }) |k| if (o.object.get(k)) |v| if (v == .integer) {
         @field(s, k) = v.integer;
     };
     return s;
@@ -271,8 +282,8 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     defer arena.deinit();
     const a = arena.allocator();
     var conv = store.load(a, id) catch return plain(fd, "404 Not Found", "no such conversation");
-    const b = claim(id) orelse return plain(fd, "409 Conflict", "a reply is already being written in this conversation");
-    defer release(b);
+    const b = live.claim(id) orelse return plain(fd, "409 Conflict", "a reply is already being written in this conversation");
+    defer live.finish(b);
 
     const body_text = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
     const body = std.json.parseFromSliceLeaky(Value, a, if (body_text.len == 0) "{}" else body_text, .{}) catch return plain(fd, "400 Bad Request", "body must be JSON");
@@ -283,7 +294,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
         .message => {
             const content = cs.str(body.object, "content") orelse return plain(fd, "400 Bad Request", "{\"content\": \"...\"} is required");
             var m = try cs.message(a, try cs.newId(a, cfg.io.?, 'm'), "user", content);
-            if (body.object.get("attachments")) |x| if (x == .array) try m.object.put(a, "attachments", x);
+            if (body.object.get("attachments")) |x| if (x == .array) try m.object.put(a, "attachments", try attachments(a, x));
             if (body.object.get("settings")) |x| if (x == .object) try m.object.put(a, "settings", x);
             try store.putMsg(a, id, m);
             try conv.msgs.append(a, m);
@@ -298,10 +309,13 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     }
 
     var sink: Sink = .{ .fd = fd };
-    sink.write(http.sse_headers);
+    sink.send(http.sse_headers);
+    sink.live = b;
     const reply_id = try cs.newId(a, cfg.io.?, 'm');
     sink.zinc(a, .{ .type = "start", .conversation = id, .user = user_id, .assistant = reply_id });
-    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try requestBody(a, conv.msgs.items, s, null), .sink = &sink, .stop = &b.stop };
+    var progress: Progress = .{ .store = store, .conv = id, .reply_id = reply_id };
+    progress.save(a, "", "") catch {};
+    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try requestBody(a, conv.msgs.items, s, null), .sink = &sink, .stop = &b.stop, .progress = Progress.f, .progress_ctx = &progress };
     const failed: ?anyerror = if (runTurn(&t)) |_| null else |e| e;
 
     // stored whatever happened: a stopped or broken reply keeps what was written
@@ -322,7 +336,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     // an automatic title after the first exchange, while the model is still ours
     var users: usize = 0;
     for (conv.msgs.items) |x| users += @intFromBool(std.mem.eql(u8, cs.str(x.object, "role") orelse "", "user"));
-    if (conv.title.len == 0 and users == 1 and failed == null and !sink.gone and !t.stats.stopped) {
+    if (conv.title.len == 0 and users == 1 and failed == null and !t.stats.stopped) {
         const title = makeTitle(a, cfg, conv.msgs.items, s) catch fallbackTitle(conv.msgs.items);
         if (title.len > 0) {
             store.rename(a, id, title) catch {};
@@ -331,6 +345,53 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
         primePrefix(a, cfg, conv.msgs.items, s) catch {};
     }
     sink.write("data: [DONE]\n\n");
+}
+
+/// The reply so far as a `streaming: true` message (replaced by the final one).
+const Progress = struct {
+    store: *cs.Store,
+    conv: []const u8,
+    reply_id: []const u8,
+
+    fn save(p: *Progress, a: std.mem.Allocator, content: []const u8, reasoning: []const u8) !void {
+        var m = try cs.message(a, p.reply_id, "assistant", content);
+        if (reasoning.len > 0) try m.object.put(a, "reasoning", .{ .string = reasoning });
+        try m.object.put(a, "streaming", .{ .bool = true });
+        try p.store.putMsg(a, p.conv, m);
+    }
+    fn f(t: *Turn) void {
+        const p: *Progress = @ptrCast(@alignCast(t.progress_ctx.?));
+        p.save(t.a, t.content.items, t.reasoning.items) catch {};
+    }
+};
+
+/// Attachments as stored: [{id, name?, kind?}] (a bare id becomes {id}).
+fn attachments(a: std.mem.Allocator, v: Value) !Value {
+    var out: std.json.Array = .init(a);
+    for (v.array.items) |x| switch (x) {
+        .string => |sid| {
+            var o: std.json.ObjectMap = .empty;
+            try o.put(a, "id", .{ .string = sid });
+            try out.append(.{ .object = o });
+        },
+        .object => try out.append(x),
+        else => {},
+    };
+    return .{ .array = out };
+}
+
+/// GET /zinc/conversations/:id/stream: the running reply's events so far, then the rest;
+/// 404 when none is running.
+pub fn follow(fd: std.c.fd_t, id: []const u8) void {
+    const W = struct {
+        fn w(f: std.c.fd_t, d: []const u8) bool {
+            http.writeAll(f, d) catch return false;
+            return true;
+        }
+    };
+    if (!live.running(id)) return plain(fd, "404 Not Found", "no reply is being written in this conversation");
+    http.writeAll(fd, http.sse_headers) catch return;
+    _ = live.follow(id, fd, W.w);
 }
 
 fn jsonValue(a: std.mem.Allocator, v: anytype) !Value {
@@ -348,6 +409,7 @@ fn makeTitle(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, 
     defer http.doneWith(cfg);
     if (prompt.ids.len + 12 >= lm.max_context) return error.ContextTooLong;
     const ids = try lm.generate(a, prompt.ids, 12, tok.special_to_id.get("<|im_end|>"), .{ .temperature = 0 });
+    demote(cfg, prompt.ids);
     const text = try tok.decode(a, ids);
     return clean(text) orelse fallbackTitle(msgs);
 }
@@ -363,6 +425,17 @@ fn primePrefix(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value
     defer http.doneWith(cfg);
     if (ids.len >= lm.max_context) return;
     _ = try lm.generate(a, ids, 0, null, .{ .temperature = 0 });
+}
+
+/// With slots, the title's state is of no further use: make its slot the first to reuse
+/// (the conversation goes on in the slot primePrefix picks).
+fn demote(cfg: http.ServerConfig, title_prompt: []const u32) void {
+    const sl = cfg.slots orelse return;
+    while (!sl.lock.tryLock()) std.atomic.spinLoopHint();
+    defer sl.lock.unlock();
+    for (sl.sessions, sl.stats) |*x, *st| if (x.*) |*sess| if (std.mem.eql(u32, sess.snap_tokens.items, title_prompt)) {
+        st.used = 0;
+    };
 }
 
 /// The first line, without quotes, markup or a closing period; null if nothing is left.
