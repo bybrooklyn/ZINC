@@ -18,6 +18,8 @@ pub const Sink = struct {
     text: *const fn (*anyopaque, []const u8) anyerror!void,
     /// true: stop at this token (Ctrl+C)
     stop: *const fn (*anyopaque) bool,
+    /// prompt tokens read so far, of the total
+    progress: ?*const fn (*anyopaque, usize, usize) void = null,
 };
 
 pub const Stats = struct {
@@ -131,7 +133,12 @@ pub const Engine = struct {
         s.generation_usage = &usage;
         defer s.generation_usage = null;
         const im_end = e.tok.special_to_id.get("<|im_end|>");
-        const n = try s.generateStream(arena, ids, e.max_tokens, im_end, e.params, &g, Gen.onToken);
+        if (sink.progress) |f| f(sink.ctx, 0, ids.len);
+        g.total = ids.len;
+        s.st.chunk_hook = .{ .ctx = &g, .f = Gen.onChunk };
+        defer s.st.chunk_hook = null;
+        const n = s.generateStream(arena, ids, e.max_tokens, im_end, e.params, &g, Gen.onToken) catch |err|
+            if (err == error.ClientDisconnected and g.stopped) 0 else return err; // Ctrl+C in the prefill
         try g.dec.flush(&g, Gen.onEvent);
         e.takeMark();
         e.last = .{
@@ -158,8 +165,22 @@ pub const Engine = struct {
         think: std.ArrayList(u8) = .empty,
         buf: std.ArrayList(u8) = .empty,
         stopped: bool = false,
+        total: usize = 0,
+
+        /// After each prefill chunk: progress, and with more to read Ctrl+C stops (the
+        /// chunks done are kept).
+        fn onChunk(ctx: *anyopaque) anyerror!void {
+            const g: *Gen = @ptrCast(@alignCast(ctx));
+            const pos = g.e.session.st.pos;
+            if (g.sink.progress) |f| f(g.sink.ctx, pos, g.total);
+            if (pos < g.total and g.sink.stop(g.sink.ctx)) {
+                g.stopped = true;
+                return error.ClientDisconnected;
+            }
+        }
 
         fn onToken(g: *Gen, id: u32) !void {
+            g.e.session.st.chunk_hook = null; // the prefill is over
             if (g.sink.stop(g.sink.ctx)) {
                 g.stopped = true;
                 return error.StopSequence; // a normal end: the reply so far stays

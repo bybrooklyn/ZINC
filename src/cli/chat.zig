@@ -240,6 +240,7 @@ const Ctx = struct {
         }
         c.disp.show_thinking = x.o.show_thinking;
         c.disp.width = if (x.out_tty) term.width(1) else 80;
+        c.disp.tty = x.out_tty;
         return c;
     }
 
@@ -296,6 +297,7 @@ test {
     _ = @import("chat/wrap.zig");
     _ = @import("chat/stats.zig");
     _ = @import("chat/live.zig");
+    _ = @import("chat/display.zig");
     _ = @import("chat/commands.zig");
     _ = @import("chat/convo.zig");
     _ = @import("chat/chat_test.zig");
