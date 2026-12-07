@@ -190,6 +190,7 @@ test "routing on the GPU picks the CPU's experts in its order, with its weights"
         try testing.expectEqualSlices(u32, sel[0..k], ids[1..][0..k]);
         try testing.expectEqualSlices(f32, wts[0..k], gw[0..k]);
     }
+}
 
 test {
     _ = @import("xpack.zig");
