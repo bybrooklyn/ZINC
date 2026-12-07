@@ -50,6 +50,7 @@ pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []con
             return e;
         };
         try out.print("q4z: experts from {s}: bitplane (gate_up 3-bit, down 4-bit, AVX-512 kernels), {d:.2} GiB\n", .{ path, @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+        try lockExperts(bytes, out);
         return bytes;
     }
     const l = qwen4.xfile.attach(m, bytes) catch |e| {
@@ -57,6 +58,7 @@ pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []con
         return e;
     };
     try out.print("q4z: experts from {s}: gate_up {s}, down {s}, {d:.2} GiB\n", .{ path, name(l.gate_up), name(l.down), @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+    try lockExperts(bytes, out);
     return bytes;
 }
 
@@ -80,4 +82,20 @@ pub fn name(f: Format) []const u8 {
         8 => "3-bit",
         else => "4-bit",
     };
+}
+
+/// Lock the experts in RAM as they are first touched (mlock2 MLOCK_ONFAULT), so under memory
+/// pressure the kernel swaps other programs instead of evicting experts mid-token.
+/// Q4Z_NO_MLOCK=1 skips it.
+fn lockExperts(bytes: []const u8, out: *std.Io.Writer) !void {
+    if (@import("builtin").os.tag != .linux or std.c.getenv("Q4Z_NO_MLOCK") != null) return;
+    const MLOCK_ONFAULT = 1;
+    const rc = std.os.linux.syscall3(.mlock2, @intFromPtr(bytes.ptr), bytes.len, MLOCK_ONFAULT);
+    if (std.os.linux.errno(rc) == .SUCCESS) {
+        try out.writeAll("q4z: experts locked in RAM as they load\n");
+    } else {
+        try out.print("q4z: could not lock the experts in RAM ({s}); raise the limit to keep them from being swapped out:\n" ++
+            "  /etc/security/limits.conf:  {s} - memlock unlimited   (then log in again)\n", .{ @tagName(std.os.linux.errno(rc)), std.mem.span(std.c.getenv("USER") orelse "youruser") });
+    }
+    try out.flush();
 }
