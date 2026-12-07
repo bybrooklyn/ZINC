@@ -78,6 +78,27 @@ zig_new_enough() {
   [ "$(printf '%s\n' "$ZIG_MIN" "${v%%-*}" | sort -V | head -n1)" = "$ZIG_MIN" ]
 }
 
+# The chat UI needs bun; without it zn serves only a small built-in page.
+build_ui() {
+  if ! command -v bun >/dev/null 2>&1; then
+    BUN_DIR="$DATA_DIR/toolchain/bun"
+    if [ ! -x "$BUN_DIR/bun" ]; then
+      case "$(uname -m)" in x86_64) BUN_ARCH=x64 ;; aarch64|arm64) BUN_ARCH=aarch64 ;; *) echo "no bun for $(uname -m): skipping the chat UI"; return 0 ;; esac
+      echo "Downloading bun to $DATA_DIR/toolchain (for the chat UI) ..."
+      mkdir -p "$BUN_DIR"
+      if ! curl -fsSL "https://github.com/oven-sh/bun/releases/latest/download/bun-linux-${BUN_ARCH}.zip" -o "$BUN_DIR/bun.zip"; then
+        echo "could not download bun: skipping the chat UI"; return 0
+      fi
+      if command -v unzip >/dev/null 2>&1; then unzip -qjo "$BUN_DIR/bun.zip" -d "$BUN_DIR"
+      else python3 -c 'import sys,zipfile,os;z=zipfile.ZipFile(sys.argv[1]);[open(os.path.join(sys.argv[2],os.path.basename(n)),"wb").write(z.read(n)) for n in z.namelist() if not n.endswith("/")]' "$BUN_DIR/bun.zip" "$BUN_DIR"; fi
+      rm -f "$BUN_DIR/bun.zip"; chmod +x "$BUN_DIR/bun"
+    fi
+    PATH="$BUN_DIR:$PATH"
+  fi
+  step "Building the chat UI with bun"
+  "$1/scripts/get-ui.sh" "$1/build/ui" || echo "the chat UI did not build: zn will serve its small built-in page"
+}
+
 build_source() {
   step "Checking Zig $ZIG_VER toolchain (bundles Zig + C23 Clang + ASM + linker)"
   ZIG_BIN="$(command -v zig || true)"
@@ -115,6 +136,7 @@ build_source() {
       git clone --depth 1 https://github.com/bybrooklyn/ZInC.git "$SRC_DIR"
     fi
   fi
+  build_ui "$SRC_DIR"
   (cd "$SRC_DIR" && "$ZIG_BIN" build -Dcpu=native --release=fast)
   install -m 755 "$SRC_DIR/zig-out/bin/zn" "$ZINC_BIN_DIR/zn"
   echo "Installed: $ZINC_BIN_DIR/zn (built for this CPU)"
