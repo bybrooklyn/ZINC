@@ -1,12 +1,14 @@
 //! `zn bench step`: the device decode step (devstep.zig) on random weights of the real
 //! shapes, no model needed: one GDN-GDN-GDN-attention period (ZINC_BENCH_LAYERS) and a
 //! quarter of the vocabulary (ZINC_BENCH_VOCAB), a 128 MB expert cache: about 0.5 GB of
-//! VRAM. Prints ms a token with graphs, the segments' GPU time and the host's between them,
-//! then each kernel's time and bandwidth, scaled to 40 layers and the full lm_head.
+//! VRAM. Prints ms a token with graphs, the handoff by copies against by kernels (a token,
+//! and one handoff alone), the segments' GPU time and the GPU's idle time, then each
+//! kernel's time and bandwidth, scaled to 40 layers and the full lm_head.
 const std = @import("std");
 const engine = @import("../engine/model.zig");
 const Mat = @import("../engine/mat.zig").Mat;
 const prof = @import("../engine/gpu_prof.zig");
+const handoff = @import("../engine/handoff.zig");
 const Gpu = engine.Gpu;
 const Config = engine.Config;
 const bpx = @import("../engine/bpx.zig");
@@ -229,23 +231,26 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     _ = try steps(&model, &st, 8, 1);
     const g = try steps(&model, &st, reps, 2);
     try out.print("graphs: {d:.3} ms a token: CPU experts {d:.3}, router waits {d:.3}, cache fills {d:.3}; {d} launches, {d} waits\n", .{ ms(g.wall, reps), ms(g.moe, reps), ms(g.wait, reps), ms(g.fill, reps), g.launches, g.waits });
+    try abHandoff(&model, &st, reps, out);
+    for ([_]u64{ 0, 300 }) |us| try handoffLoop(gpu, out, us);
 
-    // each segment timed whole: the GPU's part of the wall time, and the host's
+    // each segment timed whole: the GPU's part of the wall time, and its idle part (the
+    // CPU's experts past the shared expert, token-boundary work, the handoffs, events)
     prof.segs = true;
     prof.reset();
     const sg = try steps(&model, &st, reps, 3);
     prof.segs = false;
     prof.collect();
     const segs = try prof.entries(gpa);
-    var waited: f64 = 0;
+    var busy: f64 = 0;
     for (segs) |r| {
         if (r.t.n == 0) continue;
-        if (std.mem.indexOf(u8, r.k, "waited") != null) waited = r.t.ms / @as(f64, @floatFromInt(reps));
+        busy += r.t.ms / @as(f64, @floatFromInt(reps));
         try out.print("  {s:<30} {d:>4} a token {d:>8.3} ms\n", .{ r.k, r.t.n / reps, r.t.ms / @as(f64, @floatFromInt(reps)) });
     }
     gpa.free(segs);
-    const host = ms(sg.wall - sg.moe, reps) - waited;
-    try out.print("  host between segments: {d:.3} ms a token, {d:.1} us a wait\n", .{ host, host * 1e3 / @as(f64, @floatFromInt(sg.waits)) });
+    const idle = ms(sg.wall, reps) - busy;
+    try out.print("  GPU idle: {d:.3} ms a token\n", .{idle});
 
     try copies(gpa, gpu, out);
 
@@ -277,6 +282,70 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     }
     try out.print("kernels {d:.3} ms a token here; 40 layers and the full lm_head ~{d:.2} ms, {d:.2} of it above the bandwidth floor\n", .{ gpu_ms, est, lost });
     return 0;
+}
+
+/// ms a token with the handoff by copies and stream waits, then by kernels and a flag:
+/// 25 rounds of each, interleaved (the GPU is shared); medians and the paired difference.
+fn abHandoff(model: *const engine.Model, st: *engine.State, reps: usize, out: *std.Io.Writer) !void {
+    const keep = handoff.sync;
+    defer handoff.sync = keep;
+    const n = 25;
+    var t: [3][n]f64 = undefined;
+    var wins: usize = 0;
+    for (0..n) |r| {
+        for (0..2) |k| {
+            handoff.sync = k == 0;
+            _ = try steps(model, st, 4, 1); // the other mode's graphs are recorded again
+            const g = try steps(model, st, reps, 5 + r);
+            t[k][r] = ms(g.wall, reps);
+        }
+        t[2][r] = t[0][r] - t[1][r];
+        wins += @intFromBool(t[2][r] > 0);
+    }
+    for (&t) |*x| std.mem.sort(f64, x, {}, std.sort.asc(f64));
+    try out.print("handoff A/B (medians of {d}): sync {d:.3} ms a token, kernels {d:.3}; kernels faster by {d:.3} (in {d} of {d})\n", .{ n, t[0][n / 2], t[1][n / 2], t[2][n / 2], wins, n });
+}
+
+/// One handoff alone (put y, a kernel of `spin` us, get x and the router logits): us over
+/// the kernel, by copies and by kernels; blocks interleaved, the median handoff.
+fn handoffLoop(gpu: *Gpu, out: *std.Io.Writer, spin: u64) !void {
+    const hal = @import("../gpu/hal.zig");
+    const keep = handoff.sync;
+    defer handoff.sync = keep;
+    var ring = try hal.Backend.allocHostRing((2 * H + 256) * 4);
+    defer hal.Backend.freeHostRing(&ring);
+    gpu.hand.map(ring);
+    defer gpu.hand.unmap(ring);
+    const h = @as([*]f32, @ptrCast(@alignCast(ring.host_ptr.?)))[0 .. 2 * H + 256];
+    const dx = try gpu.allocF32(H + 256);
+    defer gpu.freeDev(dx);
+    const dy = try gpu.allocF32(H);
+    defer gpu.freeDev(dy);
+    const k = try gpu.func("k_add");
+    const ks = try gpu.func("k_spin");
+    const iters = 600;
+    var t: [2][iters]f64 = undefined;
+    for (0..iters / 40) |r| for (0..2) |m| {
+        handoff.sync = m == 0;
+        for (0..56) |i| {
+            const t0 = Gpu.now();
+            gpu.stepBeginAt(20);
+            try gpu.put(dy, h[H + 256 ..]);
+            var ns = spin * 1000;
+            var ps = [_]?*anyopaque{&ns};
+            if (spin > 0) try gpu.launch(ks, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &ps);
+            var py = dx;
+            var px = dy;
+            var n: u32 = H;
+            var p = [_]?*anyopaque{ &py, &px, &n };
+            try gpu.launch(k, .{ H / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+            try gpu.get(h[0 .. H + 256], dx);
+            // the first 16: the other mode's graph is recorded again
+            if (i >= 16) t[m][r * 40 + i - 16] = @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 - @as(f64, @floatFromInt(spin));
+        }
+    };
+    for (&t) |*x| std.mem.sort(f64, x, {}, std.sort.asc(f64));
+    try out.print("one handoff behind a {d} us kernel (median of {d}): copies {d:.1} us, kernels {d:.1} us over it\n", .{ spin, iters, t[0][iters / 2], t[1][iters / 2] });
 }
 
 /// Device -> host copies on an idle GPU (best of 50): the handoff's x and router logits,
