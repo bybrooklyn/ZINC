@@ -7,7 +7,7 @@ and publishing. Code: `src/zir/`, CLI `src/cli/zir.zig`.
 
 ```
 q4z zir build --model DIR --experts FILE --out DIR [--mtp FILE] [--no-vision] [--ple-q8]
-              [--shard-mib N] [--repo ID] [--revision SHA]
+              [--ple-codec q8g128|q4g32] [--shard-mib N] [--repo ID] [--revision SHA]
 q4z zir verify DIR
 ```
 
@@ -63,12 +63,15 @@ read it, because its chat format is built in (`src/tok/chat.zig`). `verify` igno
 |---|---|---|
 | `raw` | the source dtype (`bf16 f16 f32 f64 i64 i32 u8`), row-major | embeddings, norms, conv, PLE tables (default), routers, vision, MTP |
 | `q8r64` | per row: `cols` int8, then `cols/64` f16 scales, zero-padded to 16 bytes: `Gpu.q8RowBytes`, `gpu.quantRowQ8`, byte for byte | trunk matrices and lm_head (what `offload.zig` sends to VRAM as int8); PLE with `--ple-q8` |
+| `q8g128` | per row: `cols` int8, then one f16 scale per 128 (last group may be short), unpadded: `rowq.zig` | PLE with `--ple-codec q8g128` |
+| `q4g32` | per row: `ceil(cols/2)` bytes of nibbles (value i in byte i/2, even i low), then one f16 scale per 32; value = (nibble - 8) * scale: `rowq.zig` | PLE with `--ple-codec q4g32` |
 | `q4zb` | the Q4ZB experts file (`bpx.zig`): 4096-byte header, then each layer's gate_up BP3 planes and scales and down Q4 data and scales | routed experts |
 
 `exact: true` marks tensors that must never be requantized: the routers (`mlp.gate`) and the
 shared-expert gate (`offload.zig`'s `exact()`). They are `raw`. A `q8r64` tensor needs
 `cols % 64 == 0`; anything else falls back to `raw`. The `dtype` of a `q8r64` tensor is the
-source dtype, for provenance.
+source dtype, for provenance. `q8g128` and `q4g32` take 2-D tensors of any width (they need
+the capability of the same name); `--ple-codec` wins over `--ple-q8`.
 
 ### Components
 
@@ -124,18 +127,20 @@ pieces of that size.
 | component | GiB |
 |---|---|
 | experts (Q4ZB, `experts-bp.q4x`) | 12.97 |
-| PLE n-gram tables, bf16 / q8r64 | 38.15 / 21.46 |
+| PLE n-gram tables, bf16 / q8r64 / q8g128 / q4g32 | 38.15 / 21.46 / 19.37 / 10.73 |
 | trunk (q8r64 + exact raw) | 1.76 |
 | embed (bf16) | 0.95 |
 | lm_head (q8r64) | 0.49 |
 | vision (optional, bf16) | 0.83 |
 | **text-only total**, PLE bf16 / q8r64 | **54.3 / 37.6** (58.3 / 40.4 GB) |
+| **text-only total**, PLE q8g128 / q4g32 | **35.5 / 26.9** (38.1 / 28.9 GB) |
 
-This does not meet the 25-35 GB goal yet. The PLE tables are most of the gap. Their rows are
-128 wide, so the 16-byte row padding of `q8r64` costs 1.8 GiB, and an unpadded variant would
-reach about 35.9 GiB. A 4-bit row codec for PLE (about 10.7 GiB) would bring the total to
-about 27 GiB. Any PLE codec needs a quality gate (KL against BF16) before it ships, so
-`--ple-q8` is opt-in and bf16 is the default.
+The PLE tables are most of the size. `q8r64` pads each 128-wide row to 144 bytes; `q8g128`
+(130 bytes) does not. Only `q4g32` (72 bytes) meets the 25-35 GB goal. Relative RMS error on
+4096 real PLE rows (near Gaussian, std 0.246): q8g128 0.65%, q4g32 8.1%; symmetric groups of
+32 beat asymmetric groups of 64 at the same size (8.6%). Any PLE codec needs a quality gate
+(KL against BF16 on the real model) before it ships, so they are opt-in and bf16 is the
+default. Reading: `rowq.Table.init(codec, rows, cols, entry bytes)`, then `Ple.tables`.
 
 ## Relation to `.qpk`
 
@@ -167,8 +172,9 @@ loader lands, `q4z pack`/`inspect` and `src/pack/{qpk,packer}.zig` can be delete
    which a package does not have. Add an entry point that trusts the verified manifest's
    fingerprint instead. The model must not need `gate_up`/`down` BF16 tensors when experts
    come from Q4ZB.
-7. **PLE.** `ple.zig` reads rows from bf16. It needs a q8r64 row decode if `--ple-q8`
-   packages are allowed.
+7. **PLE.** `ple.zig` reads rows from bf16 `shards`, or from `tables` (`rowq.Table` per
+   shard) when set: a `q8g128`/`q4g32` entry becomes `rowq.Table.init(codec, rows, cols,
+   bytes)` and `shards` may stay empty. A `q8r64` PLE entry (`--ple-q8`) still needs a decode.
 8. **Tokenizer.** Read `tokenizer.json` (and the chat template) from the entry bytes, not from
    a directory path.
 9. **MTP and vision.** Optional components. When they are missing, the engine turns the
