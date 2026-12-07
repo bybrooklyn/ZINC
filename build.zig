@@ -139,6 +139,20 @@ pub fn build(b: *std.Build) void {
     ple_stream_run.addPassthruArgs();
     b.step("bench-ple-stream", "PLE row cache hit rate and gather times on a calibration token stream; extract vs checkpoint").dependOn(&ple_stream_run.step);
 
+    const grammar_bench = b.addExecutable(.{
+        .name = "bench-grammar",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_grammar.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "zinc", .module = lib }},
+        }),
+    });
+    const grammar_run = b.addRunArtifact(grammar_bench);
+    grammar_run.addPassthruArgs();
+    b.step("bench-grammar", "Time constraint masks on a real vocabulary and forced runs on the tiny model").dependOn(&grammar_run.step);
+
     const pages_bench = b.addExecutable(.{
         .name = "bench-kv-pages",
         .root_module = b.createModule(.{
