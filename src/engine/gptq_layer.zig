@@ -38,6 +38,8 @@ pub const Options = struct {
     err_samples: usize = 32,
     /// Write the experts (off: only the error table).
     write: bool = true,
+    /// The GPU-resident trunk for the walk (walk_dev.zig), or null: the CPU.
+    dev: ?*@import("devstep.zig").Dev = null,
 };
 
 /// Every routed expert's inputs of one layer, with token indices.
@@ -299,7 +301,15 @@ pub const Target = union(enum) {
     }
 };
 
-pub const Totals = struct { gate_up: Stats = .{}, down: Stats = .{}, rtn: usize = 0 };
+pub const Totals = struct {
+    gate_up: Stats = .{},
+    down: Stats = .{},
+    rtn: usize = 0,
+    /// Nanoseconds in the walk and in quantizing (fill only).
+    walk_ns: u64 = 0,
+    quant_ns: u64 = 0,
+};
+const now = @import("gpu.zig").Gpu.now;
 
 /// Quantize layer li's experts into buf (the layer's bytes in the target's layout).
 pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usize, col: *const Collector, o: Options, target: Target, buf: []u8) !Totals {
@@ -408,6 +418,7 @@ pub fn rotateInputs(gpa: std.mem.Allocator, pool: ?*Pool, col: *Collector, seed:
 pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, ids: []const u32, o: Options, target: Target, sink: anytype, log: ?*std.Io.Writer) !Totals {
     var walk = try Walk.init(gpa, m, st, ids, o.window, o.chunk);
     defer walk.deinit();
+    walk.dev = o.dev;
     var col = try Collector.init(gpa, m, &walk.base);
     defer col.deinit();
     const buf = try gpa.alloc(u8, target.maxLayerBytes());
@@ -417,7 +428,11 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
     defer st.collect = saved;
     for (0..m.layers.len) |li| {
         st.collect = col.hook();
+        const t0 = now();
         try walk.layer(li);
+        const t1 = now();
+        tot.walk_ns += t1 - t0;
+        defer tot.quant_ns += now() - t1;
         st.collect = null;
         if (col.failed) return error.OutOfMemory;
         if (o.rot_seed) |s| try rotateInputs(gpa, pool, &col, s, li);

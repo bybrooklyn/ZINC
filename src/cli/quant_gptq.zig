@@ -129,6 +129,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return fail(out);
     defer if (gpu) |g| g.deinit();
     st.gpu = gpu;
+    // the walk's trunk on the GPU when all of it is resident (ZINC_NO_DEVWALK=1: the CPU)
+    const dev = if (std.c.getenv("ZINC_NO_DEVWALK") == null) gpu_opt.devstep(gpa, gpu, &model, out) else null;
+    defer if (dev) |d| d.deinit();
+    o.dev = dev;
     const t0 = std.Io.Timestamp.now(io, .awake);
     if (probe) |li| {
         try out.print("zn quant: probe layer {d} over {d} tokens\n", .{ li, n });
@@ -204,7 +208,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     try f.sync(io);
     try cwd.rename(tmp, cwd, path.?, io);
     ok = true;
-    try out.print("done in {d:.0}s: relative output error gate_up {e:.3}, down {e:.3} (calibration tokens)\n", .{ secs(io, t0), tot.gate_up.rel(), tot.down.rel() });
+    try out.print("done in {d:.0}s (walk {d:.0}s, quantizing {d:.0}s): relative output error gate_up {e:.3}, down {e:.3} (calibration tokens)\n", .{ secs(io, t0), @as(f64, @floatFromInt(tot.walk_ns)) / 1e9, @as(f64, @floatFromInt(tot.quant_ns)) / 1e9, tot.gate_up.rel(), tot.down.rel() });
     try out.flush();
     return 0;
 }
