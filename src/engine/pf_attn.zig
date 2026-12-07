@@ -1,0 +1,135 @@
+//! Prefill attention on the GPU (matvec.cu k_pf_attend). The CPU keeps the norms, rope,
+//! cache rows and the indexer's selection (attn.chunkSelect), so the groups are the CPU's;
+//! each chunk's new K/V rows go up into a device copy held for the prefill, and the output
+//! stays in VRAM for the o projection. ZINC_PF_ATTN=0 keeps attention on the CPU.
+const std = @import("std");
+const hal = @import("../gpu/hal.zig");
+const B = hal.Backend;
+const Gpu = @import("gpu.zig").Gpu;
+const Config = @import("config.zig").Config;
+const AttnState = @import("attn.zig").AttnState;
+const Rows = @import("../kv/pages.zig").Rows;
+const diag = @import("diag.zig");
+const Ptr = hal.DevPtr;
+
+const reserve: u64 = 300 << 20; // VRAM left free
+
+pub const PfAttn = struct {
+    gpa: std.mem.Allocator,
+    gpu: *Gpu,
+    lix: []i32, // model layer -> attention layer, or -1
+    kv: []Ptr, // K then V of each attention layer, [cap][kv_dim] BF16
+    have: []usize, // rows up, each layer
+    cap: usize, // tokens of context
+    n_cap: usize, // tokens a chunk
+    qd: Ptr = 0, // [n][q_dim] queries, then [n][q_dim] gates
+    sd: Ptr = 0, // [n][kb] groups
+    f: hal.Func = null,
+    nh: u32,
+    nkv: u32,
+    hd: u32,
+    gsz: u32,
+    kb: u32,
+
+    /// Chunk-layers attended here (tests check the path ran).
+    pub var calls: usize = 0;
+
+    /// Bytes for `cap` tokens of context in chunks of `n` (what init asks for).
+    pub fn bytes(c: *const Config, n_attn: usize, cap: usize, n: usize) u64 {
+        const kvd = c.num_kv_heads * c.head_dim;
+        return n_attn * cap * kvd * 4 + n * (8 * c.num_heads * c.head_dim + 4 * (c.idx_budget / c.idx_group));
+    }
+
+    /// For contexts up to `cap` tokens in chunks of up to `n`; null when off, the shape is
+    /// not the kernel's, or VRAM is short (the CPU attends).
+    pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, c: *const Config, cap: usize, n: usize) !?*PfAttn {
+        if (std.c.getenv("ZINC_PF_ATTN")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return null;
+        const rep = c.num_heads / @max(1, c.num_kv_heads);
+        if (c.head_dim % 32 != 0 or c.head_dim > 256 or rep * 32 > 256 or c.num_heads % c.num_kv_heads != 0) return null;
+        var n_attn: usize = 0;
+        for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
+        if (n_attn == 0) return null;
+        const need = bytes(c, n_attn, cap, n);
+        if (need + reserve > gpu.freeVram()) {
+            diag.set("prefill attention wants {d} MB of VRAM, {d} MB free", .{ need >> 20, gpu.freeVram() >> 20 });
+            return null;
+        }
+        const x = try gpa.create(PfAttn);
+        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .kv = &.{}, .have = &.{}, .cap = cap, .n_cap = n, .nh = @intCast(c.num_heads), .nkv = @intCast(c.num_kv_heads), .hd = @intCast(c.head_dim), .gsz = @intCast(c.idx_group), .kb = @intCast(c.idx_budget / c.idx_group) };
+        errdefer x.deinit();
+        x.lix = try gpa.alloc(i32, c.layer_kinds.len);
+        var i: i32 = 0;
+        for (c.layer_kinds, x.lix) |k, *l| {
+            l.* = if (k == .indexed_attention) i else -1;
+            i += @intFromBool(k == .indexed_attention);
+        }
+        x.kv = try gpa.alloc(Ptr, 2 * n_attn);
+        @memset(x.kv, 0);
+        x.have = try gpa.alloc(usize, n_attn);
+        @memset(x.have, 0);
+        const rb = cap * c.num_kv_heads * c.head_dim * 2;
+        for (x.kv) |*p| p.* = try B.alloc(rb);
+        x.qd = try B.alloc(n * 8 * c.num_heads * c.head_dim);
+        x.sd = try B.alloc(n * 4 * x.kb);
+        x.f = try gpu.func("k_pf_attend");
+        return x;
+    }
+
+    pub fn deinit(x: *PfAttn) void {
+        B.syncStream(x.gpu.stream) catch {};
+        for (x.kv) |p| B.free(p);
+        B.free(x.qd);
+        B.free(x.sd);
+        x.gpa.free(x.lix);
+        x.gpa.free(x.kv);
+        x.gpa.free(x.have);
+        x.gpa.destroy(x);
+    }
+
+    /// Whether model layer li attends here.
+    pub fn has(x: *const PfAttn, li: usize) bool {
+        return li < x.lix.len and x.lix[li] >= 0;
+    }
+
+    /// out (device, [n][q_dim]) = layer li's attention for the n tokens from p0, from
+    /// chunkSelect's q (queries, then gates) and sel; as holds their cache rows already.
+    pub fn run(x: *PfAttn, li: usize, as: *const AttnState, p0: usize, n: usize, q: []const f32, sel: []const u32, out: Ptr) !void {
+        const ix: usize = @intCast(x.lix[li]);
+        calls += 1;
+        std.debug.assert(n <= x.n_cap and p0 + n <= x.cap);
+        const gpu = x.gpu;
+        try gpu.segEnd();
+        try up(gpu, x.kv[2 * ix], &as.k, x.have[ix], p0 + n);
+        try up(gpu, x.kv[2 * ix + 1], &as.v, x.have[ix], p0 + n);
+        x.have[ix] = p0 + n;
+        const qd = x.nh * x.hd;
+        try B.upload(x.qd, std.mem.sliceAsBytes(q[0 .. 2 * n * qd]), gpu.stream);
+        try B.upload(x.sd, std.mem.sliceAsBytes(sel[0 .. n * x.kb]), gpu.stream);
+        var pq = x.qd;
+        var pg = x.qd + 4 * n * qd;
+        var pk = x.kv[2 * ix];
+        var pv = x.kv[2 * ix + 1];
+        var ps = x.sd;
+        var po = out;
+        var first: u32 = @intCast(p0);
+        var nh = x.nh;
+        var nkv = x.nkv;
+        var hd = x.hd;
+        var gsz = x.gsz;
+        var kb = x.kb;
+        var scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(x.hd)));
+        var p = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &ps, &po, &first, &nh, &nkv, &hd, &gsz, &kb, &scale };
+        try gpu.launch(x.f, .{ @intCast(n), x.nkv, 1 }, .{ 32 * (x.nh / x.nkv), 1, 1 }, 0, &p);
+    }
+};
+
+/// Rows [from, to) of r to the device table d, a page's run at a time.
+fn up(gpu: *Gpu, d: Ptr, r: *const Rows, from: usize, to: usize) !void {
+    var t = from;
+    while (t < to) {
+        const end = @min(to, ((t >> r.shift) + 1) << r.shift);
+        const first = r.row(t);
+        try B.upload(d + t * r.row_bytes, first.ptr[0 .. (end - t) * r.row_bytes], gpu.stream);
+        t = end;
+    }
+}

@@ -2112,3 +2112,107 @@ extern "C" __global__ void k_xpf_sum(const float *yk, const float *w, const unsi
 }
 
 #include "vision.cu"
+
+// ---- prefill attention (pf_attn.zig): a chunk's tokens over their selected groups ----
+
+#define PF_T 32 // keys a tile
+
+// Block (token t, KV head g), warp w = query head g * rep + w; lane holds hd / 32 dims.
+// Token p0 + t sees its sel row's first min((p0+t+1)/gsz, kb) groups, then the open tail.
+// Tiles of 32 visible K and V rows go through shared memory once for the block's heads;
+// a warp's 32 partial dots are reduce-scattered so lane j ends with key j's score.
+// out = softmax-weighted V times sigmoid(gate). K, V: [cap][nkv*hd] BF16; hd <= 256.
+extern "C" __global__ void __launch_bounds__(256) k_pf_attend(const float *q, const float *gate,
+    const unsigned short *K, const unsigned short *V, const unsigned *sel, float *out, unsigned p0,
+    unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, float scale) {
+    __shared__ uint4 sk[PF_T][33], sv[PF_T][33];
+    __shared__ unsigned rows[PF_T];
+    unsigned t = blockIdx.x, g = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    unsigned h = g * (nh / nkv) + w, E = hd / 32, kvd = nkv * hd, u = hd / 8;
+    unsigned n_tok = p0 + t + 1, ng = n_tok / gsz, ns = min(ng, kb), ts = ng * gsz, nsg = ns * gsz;
+    unsigned nvis = nsg + n_tok - ts;
+    const unsigned *st = sel + (size_t)t * kb;
+    size_t qo = (size_t)t * nh * hd + h * hd + lane * E;
+    float qr[8], acc[8], m = -INFINITY, l = 0.f;
+#pragma unroll
+    for (unsigned e = 0; e < 8; e++) {
+        qr[e] = e < E ? q[qo + e] : 0.f;
+        acc[e] = 0.f;
+    }
+    for (unsigned base = 0; base < nvis; base += PF_T) {
+        unsigned cnt = min(PF_T, nvis - base);
+        for (unsigned i = threadIdx.x; i < cnt; i += blockDim.x) {
+            unsigned j = base + i;
+            rows[i] = j < nsg ? st[j / gsz] * gsz + j % gsz : ts + j - nsg;
+        }
+        __syncthreads();
+        for (unsigned i = threadIdx.x; i < cnt * u; i += blockDim.x) {
+            unsigned r = i / u, c = i % u;
+            size_t o = (size_t)rows[r] * kvd + g * hd;
+            sk[r][c] = ((const uint4 *)(K + o))[c];
+            sv[r][c] = ((const uint4 *)(V + o))[c];
+        }
+        __syncthreads();
+        float p[PF_T];
+#pragma unroll
+        for (unsigned k = 0; k < PF_T; k++) {
+            float d = 0.f;
+            if (k < cnt) {
+                if (E == 8) {
+                    uint4 a = sk[k][lane];
+                    unsigned ka[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+                    for (int e = 0; e < 4; e++) {
+                        d += qr[2 * e] * __uint_as_float(ka[e] << 16);
+                        d += qr[2 * e + 1] * __uint_as_float(ka[e] & 0xffff0000u);
+                    }
+                } else {
+                    const unsigned short *kr = (const unsigned short *)sk[k] + lane * E;
+#pragma unroll
+                    for (unsigned e = 0; e < 8; e++)
+                        if (e < E) d += qr[e] * __uint_as_float((unsigned)kr[e] << 16);
+                }
+            }
+            p[k] = d;
+        }
+#pragma unroll
+        for (unsigned o = 16; o > 0; o >>= 1) {
+            bool hi = lane & o;
+#pragma unroll
+            for (unsigned i = 0; i < o; i++) {
+                float send = hi ? p[i] : p[i + o], keep = hi ? p[i + o] : p[i];
+                p[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+            }
+        }
+        float s = lane < cnt ? p[0] * scale : -INFINITY, mt = s;
+        for (unsigned o = 16; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, o));
+        float mn = fmaxf(m, mt), c = m == -INFINITY ? 0.f : expf(m - mn);
+        float pr = lane < cnt ? expf(s - mn) : 0.f, ls = pr;
+        for (unsigned o = 16; o > 0; o >>= 1) ls += __shfl_xor_sync(0xffffffffu, ls, o);
+        l = l * c + ls;
+#pragma unroll
+        for (unsigned e = 0; e < 8; e++) acc[e] *= c;
+        for (unsigned k = 0; k < cnt; k++) {
+            float pk = __shfl_sync(0xffffffffu, pr, k);
+            if (E == 8) {
+                uint4 b = sv[k][lane];
+                unsigned va[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    acc[2 * e] += pk * __uint_as_float(va[e] << 16);
+                    acc[2 * e + 1] += pk * __uint_as_float(va[e] & 0xffff0000u);
+                }
+            } else {
+                const unsigned short *vr = (const unsigned short *)sv[k] + lane * E;
+#pragma unroll
+                for (unsigned e = 0; e < 8; e++)
+                    if (e < E) acc[e] += pk * __uint_as_float((unsigned)vr[e] << 16);
+            }
+        }
+        m = mn;
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned e = 0; e < 8; e++)
+        if (e < E) out[qo + e] = acc[e] / l * (1.f / (1.f + expf(-gate[qo + e])));
+}

@@ -313,7 +313,9 @@ test "prefill with the GDN recurrence on the GPU matches the CPU prefill" {
     gst.trunk = dev;
     gst.prefill_chunk = 5; // several chunks, so the state carries across them
     const a = (try model.prefill(&cpu, toks, true, null)).?;
+    const calls = @import("pf_attn.zig").PfAttn.calls;
     const b = (try model.prefill(&gst, toks, true, null)).?;
+    try testing.expect(@import("pf_attn.zig").PfAttn.calls > calls); // attention on the GPU
     for (a, b) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
     // the GDN state came back to the host at the end (decode and snapshots read it there)
     for (cpu.layers, gst.layers) |cl, gl| if (cl.gdn) |cg| {

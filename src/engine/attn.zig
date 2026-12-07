@@ -211,6 +211,11 @@ fn nSel(c: *const Config, pos: usize) usize {
 /// ZINC_IDX_SEQ=1 (or this): prefill attention runs core token by token.
 pub var idx_seq = false;
 
+/// Whether a chunk of n tokens selects all at once (chunkSelect), not token by token.
+pub fn batched(n: usize) bool {
+    return !(idx_seq or n < 4 or std.c.getenv("ZINC_IDX_SEQ") != null);
+}
+
 /// A prefill chunk's attention: n tokens from position p0, one row each in qg, kk, vv, iq
 /// and out (core's slices). Norms, rope, the cache and the index groups go token by token;
 /// then the indexer selects for the whole chunk and blocks of tokens attend in parallel.
@@ -221,7 +226,7 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
     const id = (c.idx_heads + 1) * D;
     const gsz = c.idx_group;
     const kb = c.idx_budget / gsz;
-    if (idx_seq or n < 4 or std.c.getenv("ZINC_IDX_SEQ") != null) { // few tokens: pool over groups
+    if (!batched(n)) { // few tokens: pool over groups
         for (0..n) |t| {
             st.pos = p0 + t;
             st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
@@ -233,15 +238,9 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
     const q = try alloc.alloc(f32, 2 * n * q_dim); // [n][q_dim] q, then [n][q_dim] gates
     defer alloc.free(q);
     const gate = q[n * q_dim ..];
-    for (0..n) |t| {
-        st.pos = p0 + t;
-        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
-        try prep(c, st, a, as, qg[t * 2 * q_dim ..][0 .. 2 * q_dim], kk[t * kv_dim ..][0..kv_dim], vv[t * kv_dim ..][0..kv_dim], iq[t * id ..][0..id], q[t * q_dim ..][0..q_dim], gate[t * q_dim ..][0..q_dim]);
-    }
     const sel = try alloc.alloc(u32, n * kb);
     defer alloc.free(sel);
-    try indexer.selectChunk(st.pool, alloc, iq, id, .of(&as.groups, D), c.idx_heads, D, p0, n, gsz, kb, sel);
-    traceGroups(c, st, li, sel[(n - 1) * kb ..][0..nSel(c, p0 + n - 1)]);
+    try chunkSelect(c, st, a, as, li, p0, n, qg, kk, vv, iq, q, sel);
 
     // blocks of tokens over the pool, each with its own softmax weights
     const blocks = @min(n, if (st.pool) |pl| 4 * (pl.threads.len + 1) else 1);
@@ -274,6 +273,25 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
     };
     var job: Job = .{ .c = c, .st = st, .as = as, .p0 = p0, .n = n, .blocks = blocks, .kb = kb, .sel = sel, .q = q, .gate = gate, .w = w, .out = out };
     if (st.pool) |pl| pl.run(blocks, &job, Job.work) else Job.work(&job, 0);
+}
+
+/// The chunk's norms, rope, cache rows and index groups token by token, then the indexer's
+/// selection for all of it: q gets [n][q_dim] queries then [n][q_dim] gates, sel [n][kb]
+/// groups (token t's first nSel). What attends next is the caller's (n >= 4).
+pub fn chunkSelect(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, p0: usize, n: usize, qg: []f32, kk: []f32, vv: []const f32, iq: []f32, q: []f32, sel: []u32) !void {
+    const q_dim = c.num_heads * c.head_dim;
+    const kv_dim = c.num_kv_heads * c.head_dim;
+    const D = c.idx_head_dim;
+    const id = (c.idx_heads + 1) * D;
+    const kb = c.idx_budget / c.idx_group;
+    const gate = q[n * q_dim ..];
+    for (0..n) |t| {
+        st.pos = p0 + t;
+        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
+        try prep(c, st, a, as, qg[t * 2 * q_dim ..][0 .. 2 * q_dim], kk[t * kv_dim ..][0..kv_dim], vv[t * kv_dim ..][0..kv_dim], iq[t * id ..][0..id], q[t * q_dim ..][0..q_dim], gate[t * q_dim ..][0..q_dim]);
+    }
+    try indexer.selectChunk(st.pool, st.allocator, iq, id, .of(&as.groups, D), c.idx_heads, D, p0, n, c.idx_group, kb, sel);
+    traceGroups(c, st, li, sel[(n - 1) * kb ..][0..nSel(c, p0 + n - 1)]);
 }
 
 /// A new row after the last, as T.

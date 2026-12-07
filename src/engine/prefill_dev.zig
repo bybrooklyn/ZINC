@@ -1,8 +1,9 @@
 //! Prefill with the trunk resident on the GPU, the batched counterpart of devstep.zig: a
 //! chunk's streams stay in VRAM through every layer; hyper-connections, GDN (batched
 //! projections, then the recurrence token by token) and the shared expert run there. Each
-//! layer crosses PCIe for its routed experts (x and router logits down, the sum up), and
-//! attention and the PLE layer still run on the CPU around their own copies.
+//! layer crosses PCIe for its routed experts (x and router logits down, the sum up). The PLE
+//! layer and attention's norms, cache rows and selection run on the CPU around their own
+//! copies; attention itself on the GPU when its K/V fit (pf_attn.zig).
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const Model = @import("model.zig").Model;
@@ -14,6 +15,7 @@ const hyper = @import("hyper.zig");
 const attn = @import("attn.zig");
 const moe = @import("moe.zig");
 const xpf = @import("xpf.zig");
+const PfAttn = @import("pf_attn.zig").PfAttn;
 const Ptr = hal.DevPtr;
 const off = Dev.off;
 const grid = Dev.grid;
@@ -145,6 +147,11 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     d.gdn_on_dev = true;
     defer d.gdn_on_dev = false;
     errdefer d.pull(st) catch {};
+    // attention first: it takes more off the CPU than the streamed experts
+    const pfa = if (st.kv_f32 or st.kv_codec != .bf16) null else PfAttn.init(st.allocator, gpu, c, st.pos + tokens.len, @min(tokens.len, per)) catch null;
+    defer if (pfa) |x| x.deinit();
+    const pq = try arena.allocator().alloc(f32, 2 * @min(tokens.len, per) * q_dim);
+    const psel = try arena.allocator().alloc(u32, @min(tokens.len, per) * (c.idx_budget / @max(1, c.idx_group)));
     const xp = streamer(m, st, d, @min(tokens.len, per));
     defer if (xp) |x| x.release(); // its VRAM back to decode
     var warm: @import("ple_warm.zig").Warm = undefined;
@@ -192,9 +199,14 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     try gpu.get(ch.vv[0 .. n * kv_dim], b.pv);
                     try gpu.get(ch.iq[0 .. n * idn], b.pi);
                     const t0 = @import("gpu.zig").Gpu.now();
-                    try attn.chunk(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim]);
+                    if (pfa != null and pfa.?.has(li) and attn.batched(n)) {
+                        try attn.chunkSelect(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], pq, psel);
+                        try pfa.?.run(li, &ls.attn.?, p0, n, pq, psel, b.o);
+                    } else {
+                        try attn.chunk(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim]);
+                        try gpu.put(b.o, ch.o[0 .. n * q_dim]);
+                    }
                     st.prof.attn += @import("gpu.zig").Gpu.now() - t0;
-                    try gpu.put(b.o, ch.o[0 .. n * q_dim]);
                     try gpu.mmDev(a.o, n, b.o, b.y);
                 },
             }

@@ -1,0 +1,73 @@
+//! k_pf_attend against the CPU's attention (attn.attend, gated) at the real shape.
+const std = @import("std");
+const testing = std.testing;
+const attn = @import("attn.zig");
+const Gpu = @import("gpu.zig").Gpu;
+const Config = @import("config.zig").Config;
+const PfAttn = @import("pf_attn.zig").PfAttn;
+const sigmoid = @import("math.zig").sigmoid;
+const f32ToBf16 = @import("../pack/safetensors.zig").f32ToBf16;
+
+test "GPU prefill attention matches the CPU's, real shape, groups and open tails" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var c: Config = undefined;
+    c.num_heads = 16;
+    c.num_kv_heads = 2;
+    c.head_dim = 256;
+    c.idx_group = 4;
+    c.idx_budget = 2048;
+    c.idx_head_dim = 128;
+    c.layer_kinds = &.{ .linear_attention, .indexed_attention };
+    const kb: usize = 512;
+    const qd = 16 * 256;
+    const p0 = 2995; // past the budget: 512 groups; tails of 0-3 tokens
+    const n = 37;
+    var prng = std.Random.DefaultPrng.init(11);
+    const r = prng.random();
+    var tail: [128]f32 = undefined;
+    var as = attn.AttnState.init(&c, &tail);
+    defer as.deinit(gpa);
+    var row: [512]u16 = undefined;
+    for (0..p0 + n) |t| for ([_]*@import("../kv/pages.zig").Rows{ &as.k, &as.v }) |rows| {
+        for (&row) |*v| v.* = f32ToBf16(r.floatNorm(f32));
+        @memcpy(try rows.put(gpa, t), std.mem.sliceAsBytes(&row));
+    };
+    const q = try gpa.alloc(f32, 2 * n * qd);
+    defer gpa.free(q);
+    for (q) |*v| v.* = r.floatNorm(f32) * 0.2;
+    const sel = try gpa.alloc(u32, n * kb);
+    defer gpa.free(sel);
+    for (0..n) |t| for (sel[t * kb ..][0..kb], 0..) |*s, i| {
+        s.* = @intCast((i * 7 + t) % ((p0 + t + 1) / 4)); // distinct, closed groups
+    };
+    const x = (try PfAttn.init(gpa, gpu, &c, p0 + n, n)) orelse return error.SkipZigTest;
+    defer x.deinit();
+    const out = try gpu.allocF32(n * qd);
+    defer gpu.freeDev(out);
+    // two calls: the second chunk's rows go up after the first's
+    try x.run(1, &as, p0 - 9, 9, q, sel, out);
+    const got1 = try gpa.alloc(f32, 9 * qd);
+    defer gpa.free(got1);
+    try gpu.get(got1, out);
+    try x.run(1, &as, p0, n, q, sel, out);
+    const got = try gpa.alloc(f32, n * qd);
+    defer gpa.free(got);
+    try gpu.get(got, out);
+    const w = try gpa.alloc(f32, 16 * (kb * 4 + 4));
+    defer gpa.free(w);
+    var want: [qd]f32 = undefined;
+    const kv = attn.Paged(u16).of(&as.k, &as.v, 2, 256);
+    var worst: f32 = 0;
+    for (0..n) |t| {
+        const n_tok = p0 + t + 1;
+        const ns: usize = @min(n_tok / 4, kb);
+        const ts = n_tok / 4 * 4;
+        const n_vis = ns * 4 + n_tok - ts;
+        attn.attend(attn.Paged(u16), kv, &c, null, sel[t * kb ..][0..ns], n_tok, ts, q[t * qd ..][0..qd], w[0 .. 16 * n_vis], n_vis, &want);
+        for (want, got[t * qd ..][0..qd], q[(n + t) * qd ..][0..qd]) |a, b, g| worst = @max(worst, @abs(a * sigmoid(g) - b));
+    }
+    try testing.expect(worst < 1e-5);
+    try testing.expect(!gpu.failed);
+}
