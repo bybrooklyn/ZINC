@@ -55,7 +55,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     const xh = try gpa.alloc(f32, N * H);
     for (xh) |*v| v.* = rnd.floatNorm(f32);
     try gpu.put(r.xd, xh);
-    const layer_mb = @as(f64, @floatFromInt(lay.layerBytes())) / 1e6;
+    const layer_mb = @as(f64, @floatFromInt(lay.layerBytes(0))) / 1e6;
     try out.print("prefill experts on the GPU: {d} of {d} experts a token, {d:.0} MB a layer ({d} layers in RAM stand in for {d})\n", .{ K, E, layer_mb, LH, L });
     const b = try chunk(gpa, rnd, N);
     for ([_]bool{ true, false }) |pin| {
