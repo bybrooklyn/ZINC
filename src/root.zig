@@ -80,6 +80,7 @@ pub const expert_bench = @import("cli/expert_bench.zig");
 pub const defer_bench = @import("cli/defer_bench.zig");
 pub const prefetch_bench = @import("cli/prefetch_bench.zig");
 pub const xpf_bench = @import("cli/xpf_bench.zig");
+pub const pf_bench = @import("cli/pf_bench.zig");
 pub const mtp_bench = @import("cli/mtp_bench.zig");
 pub const vision_check = @import("cli/vision_check.zig");
 pub const plan_cmd = @import("cli/plan.zig");

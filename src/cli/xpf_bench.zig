@@ -43,7 +43,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     var prng = std.Random.DefaultPrng.init(5);
     const rnd = prng.random();
     rnd.bytes(bytes);
-    var r: Rig = .{ .io = io, .gpa = gpa, .gpu = gpu, .pool = try Pool.create(gpa, io, threads), .layers = undefined, .xd = try gpu.allocF32(N * H), .yd = try gpu.allocF32(N * H), .cpu = try Cpu.init(gpa, rnd) };
+    var r: Rig = .{ .io = io, .gpa = gpa, .gpu = gpu, .pool = try Pool.create(gpa, io, threads), .layers = undefined, .xd = try gpu.allocF32(N * H), .yd = try gpu.allocF32(N * H), .cpu = try Cpu.init(gpa, rnd, N) };
     defer r.pool.destroy();
     for (0..LH) |li| {
         const h = try bpx.layerAt(gpa, bytes, lay, li, null);
@@ -162,7 +162,7 @@ fn chunkMs(r: *Rig, x: *xpf.XPf, b: *const moe.Batch, n: usize, trunk: f64) !f64
 }
 
 /// n tokens routed to K distinct random experts each.
-fn chunk(gpa: std.mem.Allocator, rnd: std.Random, n: usize) !moe.Batch {
+pub fn chunk(gpa: std.mem.Allocator, rnd: std.Random, n: usize) !moe.Batch {
     var b: moe.Batch = undefined;
     b.sel = try gpa.alloc(u32, n * K);
     b.wts = try gpa.alloc(f32, n * K);
@@ -183,17 +183,17 @@ fn chunk(gpa: std.mem.Allocator, rnd: std.Random, n: usize) !moe.Batch {
 }
 
 /// The CPU's batched kernels over a chunk's slots of some experts (as moe.bpBatch runs them).
-const Cpu = struct {
+pub const Cpu = struct {
     const G = H / bpx.ag + 1;
     aqx: []i8,
     sumx: []i32,
     scx: []f32,
     slot_y: []f32,
 
-    fn init(gpa: std.mem.Allocator, rnd: std.Random) !Cpu {
-        const c: Cpu = .{ .aqx = try gpa.alignedAlloc(i8, .@"64", N * H), .sumx = try gpa.alloc(i32, N * G), .scx = try gpa.alloc(f32, N * G), .slot_y = try gpa.alloc(f32, N * K * H) };
+    pub fn init(gpa: std.mem.Allocator, rnd: std.Random, n: usize) !Cpu {
+        const c: Cpu = .{ .aqx = try gpa.alignedAlloc(i8, .@"64", n * H), .sumx = try gpa.alloc(i32, n * G), .scx = try gpa.alloc(f32, n * G), .slot_y = try gpa.alloc(f32, n * K * H) };
         var x: [H]f32 = undefined;
-        for (0..N) |t| {
+        for (0..n) |t| {
             for (&x) |*v| v.* = rnd.floatNorm(f32);
             bpx.quantAct(&x, c.aqx[t * H ..][0..H], c.sumx[t * G ..][0 .. H / bpx.ag], c.scx[t * G ..][0 .. H / bpx.ag]);
         }
@@ -229,7 +229,7 @@ const Cpu = struct {
         }
     };
 
-    fn run(c: *const Cpu, pool: *Pool, l: bpx.Layer, b: *const moe.Batch, lo: usize, hi: usize) void {
+    pub fn run(c: *const Cpu, pool: *Pool, l: bpx.Layer, b: *const moe.Batch, lo: usize, hi: usize) void {
         var job: Job = .{ .c = c, .l = l, .b = b, .lo = lo };
         pool.run(hi - lo, &job, Job.work);
     }
