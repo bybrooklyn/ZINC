@@ -267,6 +267,10 @@ test "prefill with the GDN recurrence on the GPU matches the CPU prefill" {
     const a = (try model.prefill(&cpu, toks, true, null)).?;
     const b = (try model.prefill(&gst, toks, true, null)).?;
     for (a, b) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+    // the GDN state came back to the host at the end (decode and snapshots read it there)
+    for (cpu.layers, gst.layers) |cl, gl| if (cl.gdn) |cg| {
+        for (cg.s, gl.gdn.?.s) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+    };
     try testing.expect(!gpu.failed);
 }
 

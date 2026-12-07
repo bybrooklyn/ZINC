@@ -134,6 +134,12 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
 
     const own = st.streams;
     defer st.streams = own;
+    // the GDN state goes up once and comes back once (was 4 MB a layer a chunk); on an error
+    // too, so a disconnect between chunks keeps a consistent state to resume from
+    try d.push(st);
+    d.gdn_on_dev = true;
+    defer d.gdn_on_dev = false;
+    errdefer d.pull(st) catch {};
     var done: usize = 0;
     while (done < tokens.len) {
         const chunk = tokens[done..@min(tokens.len, done + per)];
@@ -221,4 +227,5 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         done += n;
         if (st.chunk_hook) |h| try h.f(h.ctx);
     }
+    try d.pull(st);
 }

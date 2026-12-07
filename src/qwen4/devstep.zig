@@ -60,6 +60,7 @@ pub const Dev = struct {
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
+    gdn_on_dev: bool = false, // GDN state lives in VRAM for a whole prefill (gdnRun skips copies)
     kn: ?[3]hal.Func = null, // chunk GDN kernels, looked up once
     k128: ?hal.Func = null,
     // prefill chunk buffers (grown on demand): projections in, head outputs out
@@ -88,6 +89,7 @@ pub const Dev = struct {
         d.cap = 0; // (d.* = undefined above drops the field defaults)
         d.pf = .{};
         d.xc = null;
+        d.gdn_on_dev = false;
         d.kn = null;
         d.k128 = null;
         errdefer d.deinit();
@@ -263,8 +265,10 @@ pub const Dev = struct {
         const gd = d.gdn[li].?;
         if (d.kn == null) d.kn = .{ try d.gpu.func("k_gdn_conv_n"), try d.gpu.func("k_l2norm_n"), try d.gpu.func("k_gdn_head_n") };
         const kn = d.kn.?;
-        try d.gpu.put(gd.s, gs.s);
-        try d.gpu.put(gd.hist, gs.hist);
+        if (!d.gdn_on_dev) {
+            try d.gpu.put(gd.s, gs.s);
+            try d.gpu.put(gd.hist, gs.hist);
+        }
         // three launches for the whole chunk: conv, the q/k norms, the recurrence
         var rawp = raw;
         var conv = gd.conv;
@@ -305,8 +309,10 @@ pub const Dev = struct {
             if (d.k128 == null) d.k128 = try d.gpu.func("k_gdn_head_n128");
             try d.gpu.launch(d.k128.?, .{ @intCast(nv), 1, 1 }, .{ 128, 1, 1 }, 0, &ph);
         } else try d.gpu.launch(kn[2], .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
-        try d.gpu.get(gs.s, gd.s);
-        try d.gpu.get(gs.hist, gd.hist);
+        if (!d.gdn_on_dev) {
+            try d.gpu.get(gs.s, gd.s);
+            try d.gpu.get(gs.hist, gd.hist);
+        }
     }
 
     pub fn off(p: Ptr, floats: usize) Ptr {
