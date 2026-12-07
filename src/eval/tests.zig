@@ -3,4 +3,6 @@ test {
     _ = @import("stats.zig");
     _ = @import("sandbox.zig");
     _ = @import("math.zig");
+    _ = @import("data.zig");
+    _ = @import("coding.zig");
 }
