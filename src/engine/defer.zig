@@ -34,6 +34,8 @@ pub const Defer = struct {
     due: ?usize = null, // layer whose sum is up, its inject not yet launched
     deferred: u64 = 0,
     routed: u64 = 0,
+    kicked: u64 = 0, // layers whose experts went out
+    landed: u64 = 0, // and whose sums came in
 
     /// ZINC_DEFER=k, ZINC_DEFER_MINW=x, ZINC_DEFER_THREADS=n (default 2; 0: the pool's idle
     /// workers, though the next Pool.run then waits for them); null when off.
@@ -106,6 +108,7 @@ pub const Defer = struct {
         @memcpy(f.w[0..wts.len], wts);
         f.nd = wts.len;
         f.run.?.kick(m.bp.?, sel, x);
+        f.kicked += 1;
         f.pend = li;
         if (f.same_layer) try f.collect(d, li);
     }
@@ -124,6 +127,7 @@ pub const Defer = struct {
     pub fn inject(f: *Defer, d: *Dev, c: anytype) !void {
         const l = f.due orelse return;
         f.due = null;
+        f.landed += 1;
         var streams = d.streams;
         var y = f.ydev;
         var raw = Dev.off(f.inj, (l % 2) * c.hc_count);

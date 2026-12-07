@@ -54,6 +54,27 @@ test "expert deferral is the same run to run, whatever its threads, and lands wh
     try testing.expect(!gpu.failed);
 }
 
+test "deferred sums land past a resident layer, and before a resident last layer" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: dt.Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const pool = try Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    defer dt.dfr = null;
+    defer dt.resident_mask = 0;
+    dt.resident_mask = 0b10010; // layers 1 and 4 (the last) resident
+    dt.dfr = .{ .k = 1 };
+    const a = try dt.run(&w, gpu, pool, 0, null);
+    defer gpa.free(a);
+    try testing.expect(dt.last_dfr[0] > 0);
+    try testing.expectEqual(dt.last_dfr[0], dt.last_dfr[1]); // every sum that went out came in
+    try testing.expect(!gpu.failed);
+}
+
 test "ZINC_DEFER_MINW and the expert cache: deferral stays deterministic" {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;

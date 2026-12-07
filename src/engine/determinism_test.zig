@@ -103,6 +103,9 @@ pub fn widen(a: std.mem.Allocator) ![]u8 {
 const n_tok = 96;
 var bf16_experts = false;
 var all_resident = false; // every layer's experts in VRAM instead of slots
+pub var resident_mask: u64 = 0; // these layers' experts in VRAM (defer_test.zig)
+/// The last run's deferral counts: layers kicked, sums landed (defer_test.zig).
+pub var last_dfr: [2]u64 = .{ 0, 0 };
 var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
 /// Expert deferral for run's device step (defer_test.zig).
 pub var dfr: ?struct { k: usize, minw: f32 = 0, threads: usize = 0, same: bool = false } = null;
@@ -140,6 +143,10 @@ pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![
         const sb = 2 * c.moe_inter * 72 + c.hidden_size * 72; // rows of 128: 64 + 2 bytes, padded
         if (slots > 0) d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, slots * m.layers.len * sb, c.top_k);
         if (slots > 0) try testing.expectEqual(slots, d.xc.?.quota);
+        if (resident_mask != 0) {
+            d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k);
+            for (m.layers, 0..) |*l, li| if (resident_mask >> @intCast(li) & 1 != 0) try d.xc.?.makeResident(li, l.moe.bp.?);
+        }
         if (all_resident) {
             d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k);
             for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try d.xc.?.makeResident(li, l.moe.bp.?);
@@ -153,6 +160,9 @@ pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![
     const out = try gpa.alloc(f32, n_tok * V);
     errdefer gpa.free(out);
     for (tokens(), 0..) |t, i| @memcpy(out[i * V ..][0..V], (try m.step(&st, t, true)).?);
+    if (dev) |d| if (d.dfr) |f| {
+        last_dfr = .{ f.kicked, f.landed };
+    };
     if (dev) |d| if (stats) |s| {
         s.* = .{ d.xc.?.hits, d.xc.?.fills };
     };

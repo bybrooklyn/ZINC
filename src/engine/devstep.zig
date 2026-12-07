@@ -765,6 +765,8 @@ pub const Dev = struct {
                     try gpu.put(d.y, d.host_y);
                     try xc.addInto(d.y);
                 }
+                // defers nothing itself, but the last layer's deferred sum lands here
+                if (d.dfr) |f| try f.land(d, li, m, d.host_xl[0..H], &.{}, &.{});
             } else if (d.xc != null and d.xc.?.quota > 0 and m.bp != null and bpx.cacheable(m.bp.?) and !st.bf16_experts and xs != null) {
                 // cached experts run on the GPU while the CPU runs the rest
                 const xc = d.xc.?;
