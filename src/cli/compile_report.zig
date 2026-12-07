@@ -1,0 +1,98 @@
+//! The end of `zn compile`: the report beside the new file, and the switch of experts.q4x
+//! to it when its KL is lower than the current file's (old file kept, link swapped atomically,
+//! so a running server keeps its mapping).
+const std = @import("std");
+const compile = @import("compile.zig");
+
+/// The real path of an existing file, or null.
+pub fn resolve(io: std.Io, a: std.mem.Allocator, path: []const u8) ?[]const u8 {
+    return std.Io.Dir.cwd().realPathFileAlloc(io, path, a) catch null;
+}
+
+pub fn sameFile(io: std.Io, x: []const u8, y: []const u8) bool {
+    const cwd = std.Io.Dir.cwd();
+    const s = cwd.statFile(io, x, .{}) catch return false;
+    const t = cwd.statFile(io, y, .{}) catch return false;
+    return s.inode == t.inode and s.size == t.size;
+}
+
+pub const Kl = struct { positions: usize = 0, kl: f64 = 0, top1: f64 = 0, ppl_ref: f64 = 0, ppl: f64 = 0 };
+
+fn readJson(comptime T: type, io: std.Io, a: std.mem.Allocator, path: []const u8) ?T {
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return null;
+    return std.json.parseFromSliceLeaky(T, a, raw, .{ .ignore_unknown_fields = true }) catch null;
+}
+
+/// Switch only to a measured improvement, or when there is no current file.
+pub fn better(new: ?Kl, cur: ?Kl, has_cur: bool) bool {
+    if (!has_cur) return true;
+    const n = new orelse return false;
+    const c = cur orelse return false;
+    return n.kl < c.kl;
+}
+
+/// Point `experts` at `final`: a regular file there is renamed aside (kept), then a
+/// symlink replaces the path atomically. Returns the kept file's path, if any.
+pub fn switchTo(io: std.Io, a: std.mem.Allocator, experts: []const u8, final: []const u8) !?[]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    var kept: ?[]const u8 = null;
+    if (cwd.statFile(io, experts, .{ .follow_symlinks = false })) |s| {
+        if (s.kind == .file) {
+            const t = std.Io.Timestamp.now(io, .real).toSeconds();
+            const aside = try std.fmt.allocPrint(a, "{s}-kept-{d}.q4x", .{ experts[0 .. experts.len - (std.fs.path.extension(experts)).len], t });
+            try cwd.rename(experts, cwd, aside, io);
+            kept = aside;
+        }
+    } else |_| {}
+    // relative target when both sit in one directory
+    const same_dir = std.mem.eql(u8, std.fs.path.dirname(experts) orelse ".", std.fs.path.dirname(final) orelse ".");
+    try cwd.symLinkAtomic(io, if (same_dir) std.fs.path.basename(final) else final, experts, .{});
+    return kept;
+}
+
+pub const Verdict = struct { verdict: []const u8, note: []const u8 };
+
+pub fn finish(io: std.Io, a: std.mem.Allocator, o: compile.Options, p: compile.Paths, cur: ?[]const u8, kl: bool, secs: f64) !Verdict {
+    const new = if (kl) readJson(Kl, io, a, p.kl_new) else null;
+    const old: ?Kl = if (cur != null and kl) readJson(Kl, io, a, p.kl_cur) else null;
+    const plan = readJson(std.json.Value, io, a, p.plan);
+    const size = if (std.Io.Dir.cwd().statFile(io, p.final, .{})) |s| s.size else |_| 0;
+    var v: Verdict = .{ .verdict = "kept", .note = "" };
+    var kept: ?[]const u8 = null;
+    if (!better(new, old, cur != null)) {
+        v.note = if (new != null and old != null)
+            try std.fmt.allocPrint(a, "KL {d:.4} is not below the current {d:.4}: {s} unchanged", .{ new.?.kl, old.?.kl, o.experts })
+        else
+            try std.fmt.allocPrint(a, "no KL for both files to compare: {s} unchanged", .{o.experts});
+    } else if (!o.switch_) {
+        v.verdict = "better";
+        v.note = try std.fmt.allocPrint(a, "KL {d:.4} beats {d:.4}; to use it: ln -sf {s} {s}", .{ new.?.kl, if (old) |c| c.kl else -1, std.fs.path.basename(p.final), o.experts });
+    } else {
+        kept = try switchTo(io, a, o.experts, p.final);
+        v.verdict = "switched";
+        v.note = try std.fmt.allocPrint(a, "KL {d:.4} (was {d:.4}): {s} -> {s}{s}{s}", .{ new.?.kl, if (old) |c| c.kl else -1, o.experts, p.final, if (kept != null) "; old file kept as " else "", kept orelse "" });
+    }
+    const rep = .{
+        .file = p.final,
+        .bytes = size,
+        .budget_gib = o.budget,
+        .tokens = o.tokens,
+        .options = .{ .refine = o.refine, .scale_tune = o.scale_tune, .gptaq = o.gptaq, .balance = o.balance, .sens = o.sens, .texts = o.texts },
+        .kl = new,
+        .current = .{ .path = cur, .kl = old },
+        .plan = plan,
+        .verdict = v.verdict,
+        .note = v.note,
+        .kept = kept,
+        .seconds = secs,
+    };
+    var f = try std.Io.Dir.cwd().createFileAtomic(io, try std.fmt.allocPrint(a, "{s}.json", .{p.final}), .{ .replace = true });
+    defer f.deinit(io);
+    var buf: [4096]u8 = undefined;
+    var w = f.file.writer(io, &buf);
+    try std.json.Stringify.value(rep, .{ .whitespace = .indent_2 }, &w.interface);
+    try w.interface.writeByte('\n');
+    try w.interface.flush();
+    try f.replace(io);
+    return v;
+}

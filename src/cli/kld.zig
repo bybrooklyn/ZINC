@@ -6,7 +6,7 @@ const bpe = @import("../tok/bpe.zig");
 
 const usage =
     \\usage: zn kld --model DIR --text FILE --save REF [--experts FILE] [--tokens N] [--batch N] [--threads N] [--gpu auto|off|N]
-    \\       zn kld --model DIR --experts FILE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
+    \\       zn kld --model DIR --experts FILE --ref REF [--json OUT] [--batch N] [--threads N] [--gpu auto|off|N]
     \\       zn kld --model PACKAGE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
     \\       zn kld --model DIR --experts FILE.q4zb --ref REF --xsens OUT [--xsens-layers A-B] [--batch N] [--threads N]
     \\  Default batch: 32. Batch 1 uses per-token decode. Device-resident decode uses batch 1.
@@ -239,9 +239,23 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     return runWithResult(io, gpa, arena, args, out, &res);
 }
 
+/// The comparison's headline figures as JSON (for `zn compile`).
+fn writeJson(io: std.Io, path: []const u8, r: *const engine.kld.Report) !void {
+    const n: f64 = @floatFromInt(@max(1, r.kls.items.len));
+    const v = .{ .positions = r.kls.items.len, .kl = r.mean(), .top1 = @as(f64, @floatFromInt(r.top1_same)) / n, .ppl_ref = @exp(r.nll_ref / n), .ppl = @exp(r.nll_got / n) };
+    var f = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+    defer f.deinit(io);
+    var buf: [512]u8 = undefined;
+    var w = f.file.writer(io, &buf);
+    try std.json.Stringify.value(v, .{}, &w.interface);
+    try w.interface.writeByte('\n');
+    try w.interface.flush();
+    try f.replace(io);
+}
+
 /// `run`, leaving a comparison's figures in `res`.
 fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, res: *Result) !u8 {
-    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null } = .{};
+    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null, json: ?[]const u8 = null } = .{};
     var xlayers: [2]usize = .{ 0, std.math.maxInt(usize) };
     var tokens: usize = 256;
     var batch: usize = 32;
@@ -259,6 +273,8 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
         } else if (std.mem.eql(u8, a, "--gpu")) {
             gpu_spec = gpu_opt.Spec.parse(v) orelse return bad(out);
+        } else if (std.mem.eql(u8, a, "--json")) {
+            o.json = v;
         } else if (std.mem.eql(u8, a, "--xsens")) {
             o.xsens = v;
         } else if (std.mem.eql(u8, a, "--xsens-layers")) {
@@ -347,6 +363,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     }
 
     res.* = try compareBatched(gpa, &model, &st, ref, fp, .{ .io = io, .out = out }, batch);
+    if (o.json) |p| try writeJson(io, p, &res.rep);
     try out.writeAll("\n");
     try res.rep.print(out);
     if (st.route_hist) |h| try printHist(out, h, model.cfg.numLayers(), model.cfg.num_experts);

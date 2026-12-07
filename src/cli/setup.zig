@@ -151,7 +151,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     const have_model = bad != null and bad.? == 0 and exists(io, try std.fmt.allocPrint(a, "{s}/config.json", .{p.model}));
     const have_experts = steps.expertsOk(io, a, p.model, p.experts);
     try out.print("  {s}checkpoint      {s}\n", .{ mark(have_model), if (have_model) "downloaded" else if (bad) |m| try std.fmt.allocPrint(a, "{d} shards missing or incomplete", .{m}) else "not downloaded (~104 GiB, BF16)" });
-    try out.print("  {s}experts file    {s}\n", .{ mark(have_experts), if (have_experts) "experts.q4x (3/4-bit bitplane)" else if (exists(io, p.experts)) "does not fit the checkpoint: rebuild" else "not built (13 GB; needed for speed)" });
+    try out.print("  {s}experts file    {s}\n", .{ mark(have_experts), if (have_experts) "experts.q4x (GPTQ bitplane)" else if (exists(io, p.experts)) "does not fit the checkpoint: rebuild" else "not built (15 GB; needed for speed)" });
     try out.print("  {s}MTP head        {s}\n", .{ mark(exists(io, p.mtp)), if (exists(io, p.mtp)) "mtp.safetensors" else "not downloaded (1.7 GB, for speculative decoding)" });
     try out.flush();
 
@@ -164,13 +164,12 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     }
     const model_ok = (steps.badShards(io, a, p.model) orelse 1) == 0;
     if (model_ok and !steps.expertsOk(io, a, p.model, p.experts)) {
-        const text = try std.fmt.allocPrint(a, "{s}/calib.txt", .{data_dir});
-        try steps.calibText(io, text);
         const cores = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
-        const q = try std.fmt.allocPrint(a, "Build the experts file with GPTQ (reads ~60 GB, writes 13 GB, about {d} min here)?", .{steps.gptqMinutes(@intCast(cores))});
+        const q = try std.fmt.allocPrint(a, "Compile the experts file (GPTQ, rotation, mixed precision; reads ~60 GB, writes 15 GB, about {d} min here)?", .{steps.gptqMinutes(@intCast(cores))});
         if (try ask.yes(out, q, true)) {
-            const args = [_][]const u8{ "quant", "--gptq", "--bitplane", "--model", p.model, "--out", p.experts, "--text", text, "--tokens", steps.calib_tokens };
-            if (!runSelf(io, a, &args, out)) try out.writeAll("zn: building the experts file failed; `zn setup` retries it\n");
+            const work = try std.fmt.allocPrint(a, "{s}/compile", .{data_dir});
+            const args = [_][]const u8{ "compile", "--model", p.model, "--experts", p.experts, "--work", work };
+            if (!runSelf(io, a, &args, out)) try out.writeAll("zn: compiling the experts file failed; `zn setup` resumes it\n");
         }
     }
     if (model_ok and !exists(io, p.mtp) and try ask.yes(out, "Download the MTP head (1.7 GB, only its tensors)?", true)) {
@@ -180,7 +179,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     // memory: the experts stay in RAM; locking them keeps a busy desktop from evicting them
     try out.print("\n{s}Memory{s}\n", .{ cyan, reset });
     const lock = memlockBytes();
-    const lock_ok = lock >= 14 << 30;
+    const lock_ok = lock >= 16 << 30;
     try out.print("  {s}memlock limit   {s}\n", .{ mark(lock_ok), if (lock_ok) "high enough to lock the experts" else "too low: experts are copied into RAM at start (6 s) instead of locked" });
     if (!lock_ok) try out.print("  {s}raise it: add `{s} - memlock 16777216` (16 GiB, in KiB) to /etc/security/limits.conf, log in again{s}\n", .{ dim, std.mem.span(std.c.getenv("USER") orelse "you"), reset });
 

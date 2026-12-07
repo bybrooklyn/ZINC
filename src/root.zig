@@ -68,6 +68,7 @@ pub const calib_cmd = @import("cli/calib.zig");
 pub const texts = @import("cli/texts.zig");
 pub const calib_conv = @import("cli/calib_conv.zig");
 pub const calib_gen = @import("cli/calib_gen.zig");
+pub const compile_cmd = @import("cli/compile.zig");
 pub const tokenize_cmd = @import("cli/tokenize.zig");
 pub const ple_extract_cmd = @import("cli/ple_extract.zig");
 pub const mtp_accept_cmd = @import("cli/mtp_accept.zig");
