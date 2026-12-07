@@ -32,7 +32,6 @@ pub fn add(b: *std.Build) void {
     b.step("tune-test", "Run the tuner CPU reference tests").dependOn(&b.addRunArtifact(tests).step);
 
     const run = b.addRunArtifact(harness);
-    run.addFileArg(b.path("src/gpu/matvec.ptx"));
     run.addFileArg(zig_ptx);
-    b.step("tune", "Compare Zig and nvcc BF16 and Q8 kernels on CUDA device 0").dependOn(&run.step);
+    b.step("tune", "Autotune BF16 and Q8 matvec variants on CUDA device 0").dependOn(&run.step);
 }
