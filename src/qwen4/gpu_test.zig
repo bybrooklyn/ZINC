@@ -402,11 +402,21 @@ const GdnIn = struct {
     s0: []f32,
     const dk = 128;
 
-    fn init(al: std.mem.Allocator, r: std.Random, n: usize, nv: usize) !GdnIn {
+    /// slow: decay near 1, so the state lives through all the tokens; alike: each key head's
+    /// keys one direction plus 0.2 noise (a far from diagonal triangular system).
+    const Kind = enum { plain, slow, alike };
+
+    fn init(al: std.mem.Allocator, r: std.Random, n: usize, nv: usize, kind: Kind) !GdnIn {
         const nk = nv / 2;
         const cd = (2 * nk + nv) * dk;
         const g: GdnIn = .{ .n = n, .nv = nv, .qkv = try gdnFill(al, r, n * cd, 1), .z = try gdnFill(al, r, n * nv * dk, 1), .a = try gdnFill(al, r, n * nv, 1), .b = try gdnFill(al, r, n * nv, 1), .aexp = try gdnFill(al, r, nv, 0.5), .dtb = try gdnFill(al, r, nv, 0.5), .nw = try gdnFill(al, r, dk, 1), .s0 = try gdnFill(al, r, nv * dk * dk, 0.05) };
-        for (g.aexp) |*x| x.* = @abs(x.*);
+        for (g.aexp) |*x| x.* = @abs(x.*) * @as(f32, if (kind == .slow) 0.01 else 1);
+        if (kind == .alike) {
+            const base = try gdnFill(al, r, nk * dk, 1);
+            for (0..n) |t| for (g.qkv[t * cd + nk * dk ..][0 .. nk * dk], base) |*x, y| {
+                x.* = y + 0.2 * x.*;
+            };
+        }
         for (0..n * 2 * nk) |i| {
             const v = g.qkv[(i / (2 * nk)) * cd + (i % (2 * nk)) * dk ..][0..dk];
             var ss: f32 = 0;
@@ -474,8 +484,11 @@ test "the chunkwise GDN recurrence matches the token-by-token kernel, ragged len
     defer arena.deinit();
     const a = arena.allocator();
     var prng = std.Random.DefaultPrng.init(0x6d4);
-    for ([_]usize{ 1, 7, 64, 65, 200, 512 }) |n| {
-        const g = try GdnIn.init(a, prng.random(), n, 4);
+    const Case = struct { n: usize, nv: usize = 4, kind: GdnIn.Kind = .plain };
+    const cases = [_]Case{ .{ .n = 1 }, .{ .n = 7 }, .{ .n = 64 }, .{ .n = 65 }, .{ .n = 200 }, .{ .n = 512 }, .{ .n = 512, .kind = .slow }, .{ .n = 200, .kind = .alike }, .{ .n = 512, .kind = .alike }, .{ .n = 512, .nv = 32 } };
+    for (cases) |cs| {
+        const n = cs.n;
+        const g = try GdnIn.init(a, prng.random(), n, cs.nv, cs.kind);
         var o: [2][]f32 = undefined;
         var s: [2][]f32 = undefined;
         for (0..2) |w| {
@@ -483,6 +496,11 @@ test "the chunkwise GDN recurrence matches the token-by-token kernel, ragged len
             s[w] = try a.alloc(f32, g.s0.len);
             _ = try g.run(gpu, w == 1, 0, o[w], s[w]);
         }
+        var eo: f32 = 0;
+        var es: f32 = 0;
+        for (o[0], o[1]) |x, y| eo = @max(eo, @abs(x - y) / (1 + @abs(x)));
+        for (s[0], s[1]) |x, y| es = @max(es, @abs(x - y) / (1 + @abs(x)));
+        if (std.c.getenv("Q4Z_GDN_BENCH") != null) std.debug.print("GDN chunkwise {d} tokens, {d} heads, {s}: out {e:.2} state {e:.2}\n", .{ n, cs.nv, @tagName(cs.kind), eo, es });
         for (o[0], o[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
         for (s[0], s[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
     }
@@ -550,7 +568,7 @@ test "Q4Z_GDN_BENCH=1: time the prefill GDN kernels at 512 tokens, 32 heads" {
     defer arena.deinit();
     const a = arena.allocator();
     var prng = std.Random.DefaultPrng.init(0xbe4c);
-    const g = try GdnIn.init(a, prng.random(), 512, 32);
+    const g = try GdnIn.init(a, prng.random(), 512, 32, .plain);
     const o = try a.alloc(f32, 512 * 32 * GdnIn.dk);
     const s = try a.alloc(f32, g.s0.len);
     // the best of several tries, taken in turn (a desktop GPU changes its clocks)
