@@ -81,6 +81,11 @@ kld-ref text="docs/04-quality-pipeline.md" tokens="256": build
 kld: build
     {{bin}} kld --model {{model}} --experts {{experts}} --ref {{ref}}
 
+# (real model) long-context check: a fact hidden at DEPTH (0-1) in CHARS of text (~4 chars a token)
+needle chars="40000" depth="0.5": build
+    python3 tools/needle.py {{chars}} {{depth}} > /tmp/q4z-needle.txt
+    {{bin}} gen --model {{model}} --user "$(cat /tmp/q4z-needle.txt)" --max-tokens 400 | tail -8
+
 # launch a coding agent against a running server (claude, codex, pi, hermes)
 agent name="claude": build
     {{bin}} {{name}}
