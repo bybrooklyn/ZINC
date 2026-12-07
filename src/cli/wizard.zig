@@ -171,7 +171,11 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bo
     const ram_gib = preflight.probeTotalRamGib(io);
     const nvcc = findNvcc(io);
 
-    try out.print("\x1b[1;36mzinc setup\x1b[0m\n\x1b[1mHardware\x1b[0m\n", .{});
+    try out.print("\x1b[1;36mzinc setup\x1b[0m\n", .{});
+    var ask = setup.Ask.open();
+    ask.auto = auto;
+    if (!list_only) try setup.whereAsk(ask, out);
+    try out.print("\x1b[1mHardware\x1b[0m\n", .{});
     try out.print("  RAM:  {d:.1} GiB\n", .{ram_gib});
     try out.print("  nvcc: {s}\n", .{nvcc orelse "not found (using built-in per-gen CUDA PTX via libcuda.so.1)"});
     try out.print("  GPUs: {d} detected\n", .{gpus.len});
@@ -208,8 +212,6 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bo
     try out.print("\nChoose target [a / 0..{d} / c] (Enter = auto): ", .{if (gpus.len > 0) gpus.len - 1 else 0});
     try out.flush();
 
-    var ask = setup.Ask.open();
-    ask.auto = auto;
     var in_buf: [64]u8 = undefined;
     const raw = ask.line(&in_buf);
     var cfg = parseChoice(raw, gpus.len) orelse {
@@ -236,7 +238,10 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bo
     } else {
         try out.print("zn: saved {t} {any} -> {s}/config.json\n", .{ cfg.mode, cfg.gpus(), data_dir });
     }
-    if (try setup.smokeTest(io, alloc, data_dir, out)) try setup.nextSteps(out);
+    if (try setup.smokeTest(io, alloc, data_dir, out)) {
+        try setup.claudeStep(alloc, ask, out);
+        try setup.nextSteps(out);
+    }
 }
 
 /// Where the model's parts would go with these choices (serve's defaults: 3 sessions).

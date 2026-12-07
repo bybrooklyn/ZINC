@@ -242,10 +242,51 @@ pub fn smokeTest(io: std.Io, a: std.mem.Allocator, data_dir: []const u8, out: *s
     return true;
 }
 
+/// The first question: set up here or in the browser.
+pub fn whereAsk(ask: Ask, out: *std.Io.Writer) !void {
+    if (ask.auto or !ask.tty) return;
+    try out.writeAll("Set up here in the terminal or in the browser? [T/b]: ");
+    try out.flush();
+    var buf: [16]u8 = undefined;
+    const ans = ask.line(&buf);
+    if (ans.len == 0 or (ans[0] != 'b' and ans[0] != 'B')) return;
+    // TODO: start `zn serve` in setup mode and open the web wizard once its --web hook
+    // is on main (another change builds it); until then the terminal path runs.
+    try out.writeAll("  the browser setup is not in this build yet; continuing here\n\n");
+    try out.flush();
+}
+
+/// After a working model: offer Claude Code on it, once.
+pub fn claudeStep(a: std.mem.Allocator, ask: Ask, out: *std.Io.Writer) !void {
+    if (ask.auto or !try ask.yes(out, "\nUse your local model with Claude Code?", false)) return;
+    if (!onPath(a, "claude")) {
+        try out.print("  {s}Claude Code is not installed:{s} curl -fsSL https://claude.ai/install.sh | bash\n", .{ yellow, reset });
+    }
+    try out.print("  with `zn serve` running, one command:  {s}zn claude{s}\n  a quick check:                          zn claude -p \"say hi\"\n", .{ bold, reset });
+    try out.flush();
+}
+
 pub fn nextSteps(out: *std.Io.Writer) !void {
     try out.print("\n{s}Ready.{s} Run `zn chat` or `zn serve`.\n", .{ bold, reset });
     try out.print("\n{s}Start{s}\n  zn serve            {s}# the server (OpenAI, Anthropic and Responses APIs) on :8080{s}\n  zn claude | codex | opencode | pi    {s}# a coding agent against it{s}\n  zn gen --user \"hi\"  {s}# one reply in the terminal{s}\n", .{ bold, reset, dim, reset, dim, reset, dim, reset });
     try out.flush();
+}
+
+test "browser or terminal, then Claude Code: answers from a pipe" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    _ = std.c.write(fds[1], "b\ny\n", 4);
+    _ = std.c.close(fds[1]);
+    var log: std.Io.Writer.Allocating = .init(arena.allocator());
+    const ask: Ask = .{ .fd = fds[0], .tty = true };
+    try whereAsk(ask, &log.writer);
+    try claudeStep(arena.allocator(), ask, &log.writer);
+    const t = log.written();
+    try std.testing.expect(std.mem.indexOf(u8, t, "continuing here") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "zn claude -p \"say hi\"") != null);
 }
 
 test "setup with no terminal and no model: no downloads, not ready" {
