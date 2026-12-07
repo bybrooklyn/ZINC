@@ -254,3 +254,18 @@ test "M5 HAL: live CUDA Driver API, zero-copy host ring, and sm_86 PTX kernel ex
         try std.testing.expectEqual(a_host[i] + b_host[i], out[i]);
     }
 }
+
+test "another thread can use the GPU (serve answers on connection threads)" {
+    if (!Backend.init(0)) return error.SkipZigTest;
+    const T = struct {
+        fn run(ok: *bool) void {
+            const p = Backend.alloc(1 << 20) catch return;
+            defer Backend.free(p);
+            ok.* = Backend.memInfo() != null;
+        }
+    };
+    var ok = false;
+    const th = try std.Thread.spawn(.{}, T.run, .{&ok});
+    th.join();
+    try std.testing.expect(ok);
+}
