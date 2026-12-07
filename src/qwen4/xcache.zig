@@ -50,8 +50,9 @@ pub const XCache = struct {
     pending: [fills_per_token]struct { li: usize, e: usize, slot: usize, bp: bpx.Layer } = undefined,
     n_pending: usize = 0,
 
+    /// Codes, then the f16 scales, padded to 8 bytes (the kernel reads codes as uint2).
     fn rowBytes(cols: usize) usize {
-        return cols / 2 + cols / G * 2;
+        return std.mem.alignForward(usize, cols / 2 + cols / G * 2, 8);
     }
 
     /// Up to `budget` bytes of slots; null if that is less than a slot a layer, or if a token
@@ -167,6 +168,7 @@ pub const XCache = struct {
             const codes = x.codes[0..cols];
             if (is_bp3) bpx.bp3Row(m, r, codes) else bpx.q4Row(m, r, codes);
             const row = out[r * rb ..][0..rb];
+            @memset(row, 0); // the pad bytes too
             // byte b of 16-weight chunk j: weight 16j+b low, 16j+8+b high
             for (0..cols / 16) |j| {
                 for (0..8) |b| row[j * 8 + b] = codes[16 * j + b] | (codes[16 * j + 8 + b] << 4);

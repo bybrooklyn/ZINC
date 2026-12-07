@@ -809,7 +809,8 @@ extern "C" __global__ void __launch_bounds__(256) k_gdn_out(const float *qkv, un
 // row's f16 scales, one per 128. w = s * (code - zp): zp 3.5 for gate_up, 7.5 for down.
 // The hit list (slot, weight) lives in VRAM, so the launches are the same every token.
 
-__device__ __forceinline__ size_t xcRow(unsigned cols) { return cols / 2 + cols / 128 * 2; }
+// rows padded to 8 bytes: the codes are read as uint2
+__device__ __forceinline__ size_t xcRow(unsigned cols) { return ((size_t)cols / 2 + cols / 128 * 2 + 7) & ~(size_t)7; }
 
 // Row `row` of one cached matrix against int8 x (scale per 64), lanes t, t+n, ...
 __device__ float xcPart(const unsigned char *m, const signed char *xq, const float *xs, unsigned row, unsigned cols, float zp, unsigned t, unsigned n) {
