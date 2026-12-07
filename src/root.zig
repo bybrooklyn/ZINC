@@ -17,6 +17,7 @@ pub const router = @import("sched/router.zig");
 pub const expert_cache = @import("sched/expert_cache.zig");
 pub const trace = @import("trace/trace.zig");
 pub const kv4 = @import("kv/kv4.zig");
+pub const kv_pages = @import("kv/pages.zig");
 pub const prefix_store = @import("kv/store.zig");
 pub const fp8 = @import("kv/fp8.zig");
 pub const nvfp4 = @import("kv/nvfp4.zig");
