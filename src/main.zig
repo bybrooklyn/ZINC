@@ -15,7 +15,8 @@ pub fn main(init: std.process.Init) !u8 {
     const stderr = &err_w.interface;
 
     if (args.len < 2) {
-        try stderr.print("usage: zn <gen --model DIR --prompt TEXT | chat [--prompt TEXT] | serve --model DIR [--port 8080] | quant | zir build / verify | kld | alloc | sensitivity | gate | calib | calib-gen | mtp-accept | claude | codex | pi [--persist] | hermes | opencode | status | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf>\n", .{});
+        try stderr.print("usage: zn <gen --model DIR --prompt TEXT [--spec N] [--mtp FILE] | chat [--prompt TEXT] | serve --model DIR [--port 8080] [--spec N] [--mtp FILE] | quant | zir build / verify | kld | alloc | sensitivity | gate | calib | calib-gen | mtp-accept | claude | codex | pi [--persist] | hermes | opencode | status | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf>\n", .{});
+        try stderr.writeAll("gen and serve use indexed prompt lookup at depth 8 by default. --mtp FILE selects MTP at depth 2 by default. --spec 0 disables speculative decoding.\n");
         try stderr.flush();
         return @backingInt(zinc.config.ExitCode.usage);
     }

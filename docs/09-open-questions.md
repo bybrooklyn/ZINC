@@ -36,7 +36,7 @@ Things that are decided enough to build on are in `01-decisions.md`. Updated **2
 - ~~**Engram/PLE at 4 or 8 bits (was 6).**~~ Neither: the PLE rows are read in BF16 from the checkpoint mmap, `MADV_RANDOM` plus a row prefetch at step start (27 -> ~1 ms a token).
 - ~~**2.7 GB spare VRAM for experts (was 7).**~~ There is no spare: the desktop holds ~2.7–3.3 GB and the trunk goes in as int8 (KL 0.114 vs 0.110). See open item 3.
 - ~~**2-bit KV (was 8).**~~ KV is BF16 by default (20 KiB a token); 4-bit NVFP4 is opt-in (2026-12-07). No 2-bit.
-- ~~**Speculative depth (was 9).**~~ `--spec N` sets it, default 2 with `--mtp`; the best depth waits for acceptance measurements (open item 4).
+- ~~**Speculative depth (was 9).**~~ `--spec N` sets it. For `gen` and `serve`, indexed lookup defaults to 8 and MTP defaults to 2. Use `--spec 0` to disable speculation.
 - ~~**Display VRAM (was 10).**~~ Measured 3.31 GiB (2026-12-04), ~2.7 GB (2026-12-06).
 - ~~**Long-context vs short turns (was 11).**~~ Agent turns: prompt snapshots in memory and on disk (`~/.zinc/cache`) make each turn prefill only what is new.
 - ~~**Determinism (was 12).**~~ Speed first.

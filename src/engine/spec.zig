@@ -67,6 +67,8 @@ pub const Stats = struct {
     }
 };
 
+pub const default_lookup_depth: usize = 8;
+
 pub const Lookup = @import("spec_ngram.zig").Lookup;
 
 /// Greedy MTP drafts, chained: the head reads the main model's streams for the last

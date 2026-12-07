@@ -784,6 +784,7 @@ pub const Dev = struct {
                 }
                 xc.zp = bpx.zeroPoints(m.bp.?);
                 try xc.run(hs[0..nh], hw[0..nh], xin.xq, xin.xs);
+                try gpu.segEnd();
                 const t0 = Gpu.now();
                 moe.runExperts(c, st, m, d.host_xl[0..H], cs[0..nc], cw[0..nc], d.host_y);
                 st.step_prof.moe += Gpu.now() - t0;
