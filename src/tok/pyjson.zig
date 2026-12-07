@@ -2,7 +2,14 @@ const std = @import("std");
 
 /// Python's `json.dumps(v, ensure_ascii=False)`: ", " and ": " separators, non-ASCII kept.
 /// The model saw tool schemas and arguments in exactly this form.
-pub fn dumps(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value) !void {
+/// Nesting past max_depth is error.InvalidRequest (a re-parsed argument string can nest
+/// however deep the request did).
+pub fn dumps(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value) error{ OutOfMemory, InvalidRequest }!void {
+    return dumpsAt(alloc, out, v, 0);
+}
+
+fn dumpsAt(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value, depth: usize) error{ OutOfMemory, InvalidRequest }!void {
+    if (depth > max_depth) return error.InvalidRequest;
     switch (v) {
         .null => try out.appendSlice(alloc, "null"),
         .bool => |b| try out.appendSlice(alloc, if (b) "true" else "false"),
@@ -14,7 +21,7 @@ pub fn dumps(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Valu
             try out.append(alloc, '[');
             for (a.items, 0..) |item, i| {
                 if (i > 0) try out.appendSlice(alloc, ", ");
-                try dumps(alloc, out, item);
+                try dumpsAt(alloc, out, item, depth + 1);
             }
             try out.append(alloc, ']');
         },
@@ -27,7 +34,7 @@ pub fn dumps(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Valu
                 first = false;
                 try string(alloc, out, kv.key_ptr.*);
                 try out.appendSlice(alloc, ": ");
-                try dumps(alloc, out, kv.value_ptr.*);
+                try dumpsAt(alloc, out, kv.value_ptr.*, depth + 1);
             }
             try out.append(alloc, '}');
         },

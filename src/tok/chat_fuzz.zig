@@ -77,6 +77,22 @@ test "deeply nested tools, arguments and content are a 400, not a stack overflow
     }
 }
 
+test "deep JSON inside a tool-call argument string is a 400 too (it is parsed again)" {
+    const gpa = std.testing.allocator;
+    const shapes = [_][3][]const u8{
+        .{ "{\"messages\":[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":", "}\"}}]}]}", "openai" },
+        .{ "{\"input\":[{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"f\",\"arguments\":\"{\\\"a\\\":", "}\"}]}", "responses" },
+    };
+    for (shapes) |s| {
+        const body = try nested(gpa, s[0], 1 << 20, s[1]);
+        defer gpa.free(body);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const api = std.meta.stringToEnum(chat.Api, s[2]).?;
+        try std.testing.expectError(error.InvalidRequest, chat.encode(arena.allocator(), api, body, .{}));
+    }
+}
+
 test "Responses namespaces nested deep flatten one level, without recursing" {
     const gpa = std.testing.allocator;
     const n = 1 << 18;
