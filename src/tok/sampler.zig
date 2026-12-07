@@ -1,4 +1,5 @@
 const std = @import("std");
+const scan = @import("scan.zig");
 
 pub const SampleParams = struct {
     temperature: f32 = 0.0, // 0.0 -> structural greedy argmax fast path (zero FP ops on logits)
@@ -10,15 +11,9 @@ pub const SampleParams = struct {
 /// Structural greedy argmax (zero expf/softmax/sort overhead). NaN never wins; the first
 /// of equal maxima does; all -inf/NaN gives 0.
 pub fn argmax(logits: []const f32) u32 {
-    var best_i: usize = 0;
-    var best_v: f32 = -std.math.inf(f32);
-    for (logits, 0..) |v, i| {
-        if (v > best_v) {
-            best_v = v;
-            best_i = i;
-        }
-    }
-    return @intCast(best_i);
+    const m = scan.max(logits);
+    if (m == -std.math.inf(f32)) return 0;
+    return @intCast(scan.first(logits, m).?);
 }
 
 pub fn sample(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, rnd: std.Random) !u32 {
@@ -45,10 +40,7 @@ const Candidate = struct { id: u32, p: f32 };
 /// 1/temperature is not finite.
 fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, cands: *std.ArrayList(Candidate)) !f32 {
     const inv_t = 1.0 / params.temperature;
-    var max_v = -std.math.inf(f32);
-    for (logits) |v| {
-        if (v > max_v) max_v = v;
-    }
+    const max_v = scan.max(logits);
     if (std.math.isInf(max_v) or !std.math.isFinite(inv_t)) return 0;
 
     // min_p filter before sorting (fast O(V) pass)
@@ -125,15 +117,23 @@ fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, 
 /// The k largest logits at or above min_logit into cands, in descending order (raw logits in .p).
 fn selectTop(alloc: std.mem.Allocator, logits: []const f32, k: u32, min_logit: f32, cands: *std.ArrayList(Candidate)) !void {
     try cands.ensureTotalCapacity(alloc, k);
-    for (logits, 0..) |v, i| {
-        if (v == -std.math.inf(f32) or !(v >= min_logit)) continue; // NaN too
-        const n = cands.items.len;
-        if (n == k and v <= cands.items[n - 1].p) continue;
-        if (n < k) cands.appendAssumeCapacity(undefined);
-        var j = cands.items.len - 1;
-        while (j > 0 and cands.items[j - 1].p < v) : (j -= 1) cands.items[j] = cands.items[j - 1];
-        cands.items[j] = .{ .id = @intCast(i), .p = v };
+    var i: usize = 0;
+    while (i < logits.len) : (i += scan.L) {
+        // skip 16 at a time while none can enter (the bar only rises)
+        const full = cands.items.len == k;
+        if (i + scan.L <= logits.len and !scan.any(logits, i, if (full) cands.items[k - 1].p else -std.math.inf(f32), min_logit)) continue;
+        for (logits[i..@min(i + scan.L, logits.len)], i..) |v, id| insert(cands, k, min_logit, v, id);
     }
+}
+
+fn insert(cands: *std.ArrayList(Candidate), k: u32, min_logit: f32, v: f32, i: usize) void {
+    if (v == -std.math.inf(f32) or !(v >= min_logit)) return; // NaN too
+    const n = cands.items.len;
+    if (n == k and v <= cands.items[n - 1].p) return;
+    if (n < k) cands.appendAssumeCapacity(undefined);
+    var j = cands.items.len - 1;
+    while (j > 0 and cands.items[j - 1].p < v) : (j -= 1) cands.items[j] = cands.items[j - 1];
+    cands.items[j] = .{ .id = @intCast(i), .p = v };
 }
 
 /// Verify a point-mass proposal. Partition the target distribution into the
@@ -299,4 +299,34 @@ test "top_p without top_k keeps the same tokens and mass as sorting the whole vo
         for (fast.items, full.items) |a, b| try std.testing.expectEqual(b.id, a.id);
         try std.testing.expectApproxEqRel(ms, mf, 1e-5);
     }
+}
+
+test "vector top-k scan keeps the scalar scan's candidates and order" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(17);
+    const r = prng.random();
+    var xs: [700]f32 = undefined;
+    for (0..300) |round| {
+        const n = 1 + r.uintLessThan(usize, xs.len);
+        for (xs[0..n]) |*v| v.* = switch (r.uintLessThan(u8, 10)) {
+            0 => std.math.nan(f32),
+            1 => -std.math.inf(f32),
+            2, 3 => @floatFromInt(r.uintLessThan(u8, 4)), // ties
+            else => r.floatNorm(f32) * 2,
+        };
+        const k: u32 = 1 + r.uintLessThan(u32, 40);
+        const lo: f32 = if (round % 3 == 0) 0.5 else -std.math.inf(f32);
+        var got: std.ArrayList(Candidate) = .empty;
+        defer got.deinit(a);
+        try selectTop(a, xs[0..n], k, lo, &got);
+        var want: std.ArrayList(Candidate) = .empty;
+        defer want.deinit(a);
+        try want.ensureTotalCapacity(a, k);
+        for (xs[0..n], 0..) |v, i| insert(&want, k, lo, v, i);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.items), std.mem.sliceAsBytes(got.items));
+    }
+}
+
+test {
+    _ = scan;
 }
