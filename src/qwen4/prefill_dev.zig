@@ -48,14 +48,17 @@ pub const Bufs = struct {
     }
 
     pub fn free(b: *Bufs, d: *Dev) void {
-        if (b.cap == 0) return;
-        for (b.all()) |p| d.gpu.freeDev(p.*);
+        for (b.all()) |p| {
+            if (p.* != 0) d.gpu.freeDev(p.*);
+            p.* = 0;
+        }
         b.cap = 0;
     }
 
     fn ensure(b: *Bufs, d: *Dev, c: anytype, n: usize) !void {
         if (n <= b.cap) return;
         b.free(d);
+        errdefer b.free(d); // a partial set: drop what was made
         const H = c.hidden_size;
         const H4 = H * c.hc_count;
         const vd = c.num_v_heads * c.v_head_dim;
@@ -228,4 +231,25 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         if (st.chunk_hook) |h| try h.f(h.ctx);
     }
     try d.pull(st);
+}
+
+test "chunk buffers that run out of memory partway are all freed" {
+    const testing = std.testing;
+    const Gpu = @import("gpu.zig").Gpu;
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var d: Dev = undefined;
+    d.gpu = gpu;
+    const c = .{ .hidden_size = 64, .hc_count = 2, .num_v_heads = 2, .v_head_dim = 8, .num_heads = 2, .head_dim = 8, .num_kv_heads = 1, .num_k_heads = 1, .k_head_dim = 8, .hc_lowrank = 4, .idx_heads = 1, .idx_head_dim = 8, .num_experts = 4, .shared_inter = 16 };
+    var b: Bufs = .{};
+    // allocF32 takes a host buffer from gpu.gpa: the sixth buffer fails
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 5 });
+    gpu.gpa = failing.allocator();
+    const r = b.ensure(&d, c, 3);
+    gpu.gpa = testing.allocator;
+    try testing.expectError(error.OutOfMemory, r);
+    for (b.all()) |p| try testing.expectEqual(@as(Ptr, 0), p.*);
+    try b.ensure(&d, c, 3);
+    try testing.expectEqual(@as(usize, 3), b.cap);
+    b.free(&d);
 }

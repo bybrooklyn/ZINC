@@ -87,6 +87,7 @@ pub const Dev = struct {
         d.gpu = gpu;
         d.owned = .empty;
         d.cap = 0; // (d.* = undefined above drops the field defaults)
+        for ([_]*Ptr{ &d.c_raw, &d.c_z, &d.c_a, &d.c_b, &d.c_o, &d.c_qkv }) |p| p.* = 0;
         d.pf = .{};
         d.xc = null;
         d.gdn_on_dev = false;
@@ -227,8 +228,10 @@ pub const Dev = struct {
     }
 
     fn freeChunk(d: *Dev) void {
-        if (d.cap == 0) return;
-        for ([_]Ptr{ d.c_raw, d.c_z, d.c_a, d.c_b, d.c_o, d.c_qkv }) |p| d.gpu.freeDev(p);
+        for ([_]*Ptr{ &d.c_raw, &d.c_z, &d.c_a, &d.c_b, &d.c_o, &d.c_qkv }) |p| {
+            if (p.* != 0) d.gpu.freeDev(p.*);
+            p.* = 0;
+        }
         d.cap = 0;
     }
 
@@ -256,6 +259,7 @@ pub const Dev = struct {
         const vd = c.num_v_heads * c.v_head_dim;
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
         d.freeChunk();
+        errdefer d.freeChunk(); // a partial set: drop what was made
         d.c_raw = try d.gpu.allocF32(n * cd);
         d.c_z = try d.gpu.allocF32(n * vd);
         d.c_a = try d.gpu.allocF32(n * c.num_v_heads);
