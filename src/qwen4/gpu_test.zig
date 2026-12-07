@@ -381,6 +381,129 @@ test "the register-resident GDN recurrence (dk 128) matches the general kernel" 
     for (states[0], states[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
 }
 
+fn gdnFill(al: std.mem.Allocator, r: std.Random, len: usize, scale: f32) ![]f32 {
+    const v = try al.alloc(f32, len);
+    for (v) |*x| x.* = r.floatNorm(f32) * scale;
+    return v;
+}
+
+/// Random prefill GDN inputs: nv value heads, nv/2 key heads, dk = dv = 128; q and k as
+/// k_l2norm_n leaves them (unit length, q times 1/sqrt(dk)).
+const GdnIn = struct {
+    n: usize,
+    nv: usize,
+    qkv: []f32,
+    z: []f32,
+    a: []f32,
+    b: []f32,
+    aexp: []f32,
+    dtb: []f32,
+    nw: []f32,
+    s0: []f32,
+    const dk = 128;
+
+    fn init(al: std.mem.Allocator, r: std.Random, n: usize, nv: usize) !GdnIn {
+        const nk = nv / 2;
+        const cd = (2 * nk + nv) * dk;
+        const g: GdnIn = .{ .n = n, .nv = nv, .qkv = try gdnFill(al, r, n * cd, 1), .z = try gdnFill(al, r, n * nv * dk, 1), .a = try gdnFill(al, r, n * nv, 1), .b = try gdnFill(al, r, n * nv, 1), .aexp = try gdnFill(al, r, nv, 0.5), .dtb = try gdnFill(al, r, nv, 0.5), .nw = try gdnFill(al, r, dk, 1), .s0 = try gdnFill(al, r, nv * dk * dk, 0.05) };
+        for (g.aexp) |*x| x.* = @abs(x.*);
+        for (0..n * 2 * nk) |i| {
+            const v = g.qkv[(i / (2 * nk)) * cd + (i % (2 * nk)) * dk ..][0..dk];
+            var ss: f32 = 0;
+            for (v) |x| ss += x * x;
+            const q: f32 = if (i % (2 * nk) < nk) 1.0 / @sqrt(@as(f32, dk)) else 1.0;
+            for (v) |*x| x.* *= q / @sqrt(ss + 1e-6);
+        }
+        return g;
+    }
+
+    /// Token by token (k_gdn_head_n128) or chunkwise (prep, state, out): outputs into o and
+    /// the final state into s after one run, or after 1 + reps runs, returning ms a run.
+    fn run(g: GdnIn, gpu: *Gpu, chunked: bool, reps: usize, o: []f32, s: []f32) !f64 {
+        const nk = g.nv / 2;
+        const nch = (g.n + 63) / 64;
+        var bufs: [10]hal.DevPtr = @splat(0);
+        defer for (bufs) |p| if (p != 0) gpu.freeDev(p);
+        for ([_][]const f32{ g.s0, g.qkv, g.z, g.a, g.b, g.aexp, g.dtb, g.nw }, 0..) |v, i| {
+            bufs[i] = try gpu.allocF32(v.len);
+            try gpu.put(bufs[i], v);
+        }
+        bufs[8] = try gpu.allocF32(g.n * g.nv * dk);
+        bufs[9] = try gpu.allocF32(g.nv * nch * 64 * (2 * dk + 1));
+        var ps, var pq, var pz, var pa, var pb, var pe, var pd, var pw, var po, var scr = bufs;
+        var cdu: u32 = @intCast((2 * nk + g.nv) * dk);
+        var kd: u32 = @intCast(nk * dk);
+        var dku: u32 = dk;
+        var dvu: u32 = dk;
+        var rep: u32 = 2;
+        var eps: f32 = 1e-6;
+        var gsl: u32 = 1;
+        var nvu: u32 = @intCast(g.nv);
+        var nn: u32 = @intCast(g.n);
+        var p_seq = [_]?*anyopaque{ &ps, &pq, &cdu, &kd, &pz, &pa, &pb, &pe, &pd, &pw, &po, &dku, &dvu, &rep, &eps, &gsl, &nvu, &nn };
+        var p_prep = [_]?*anyopaque{ &pq, &cdu, &kd, &pa, &pb, &pe, &pd, &scr, &rep, &nvu, &nn };
+        var p_state = [_]?*anyopaque{ &ps, &pq, &cdu, &kd, &scr, &po, &rep, &nvu, &nn };
+        var p_out = [_]?*anyopaque{ &pq, &cdu, &kd, &pz, &pw, &scr, &po, &rep, &nvu, &eps, &gsl, &nn };
+        const f = [_]hal.Func{ try gpu.func("k_gdn_head_n128"), try gpu.func("k_gdn_prep"), try gpu.func("k_gdn_state"), try gpu.func("k_gdn_out") };
+        const nvg: u32 = @intCast(g.nv);
+        const ncg: u32 = @intCast(nch);
+        var t0: u64 = 0;
+        for (0..reps + 1) |i| {
+            if (i == 1) {
+                try gpu.get(o[0..1], po); // waits for the warm-up run
+                t0 = Gpu.now();
+            }
+            if (chunked) {
+                try gpu.launch(f[1], .{ nvg, ncg, 1 }, .{ 256, 1, 1 }, 0, &p_prep);
+                try gpu.launch(f[2], .{ nvg, 4, 1 }, .{ 256, 1, 1 }, 0, &p_state);
+                try gpu.launch(f[3], .{ nvg, ncg, 1 }, .{ 256, 1, 1 }, 0, &p_out);
+            } else try gpu.launch(f[0], .{ nvg, 1, 1 }, .{ 128, 1, 1 }, 0, &p_seq);
+        }
+        try gpu.get(o[0..1], po);
+        const ms = if (reps == 0) 0 else @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e6 / @as(f64, @floatFromInt(reps));
+        try gpu.get(o, po);
+        try gpu.get(s, ps);
+        return ms;
+    }
+};
+
+test "the chunkwise GDN recurrence matches the token-by-token kernel, ragged lengths too" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x6d4);
+    for ([_]usize{ 1, 7, 64, 65, 200, 512 }) |n| {
+        const g = try GdnIn.init(a, prng.random(), n, 4);
+        var o: [2][]f32 = undefined;
+        var s: [2][]f32 = undefined;
+        for (0..2) |w| {
+            o[w] = try a.alloc(f32, n * g.nv * GdnIn.dk);
+            s[w] = try a.alloc(f32, g.s0.len);
+            _ = try g.run(gpu, w == 1, 0, o[w], s[w]);
+        }
+        for (o[0], o[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
+        for (s[0], s[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
+    }
+}
+
+test "Q4Z_GDN_BENCH=1: time the prefill GDN kernels at 512 tokens, 32 heads" {
+    if (std.c.getenv("Q4Z_GDN_BENCH") == null) return error.SkipZigTest;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xbe4c);
+    const g = try GdnIn.init(a, prng.random(), 512, 32);
+    const o = try a.alloc(f32, 512 * 32 * GdnIn.dk);
+    const s = try a.alloc(f32, g.s0.len);
+    const seq = try g.run(gpu, false, 20, o, s);
+    const chunked = try g.run(gpu, true, 20, o, s);
+    std.debug.print("GDN prefill 512 tokens x 32 heads: token by token {d:.3} ms, chunkwise {d:.3} ms\n", .{ seq, chunked });
+}
+
 test "decode GDN head kernels for dk 128 (one pass, norms folded in) match the general one" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();

@@ -524,6 +524,228 @@ extern "C" __global__ void __launch_bounds__(128) k_gdn_head_n128(float *S_all, 
     }
 }
 
+// ---- the same recurrence chunkwise (dk = dv = 128), WY form as in Gated DeltaNet ----
+// In a chunk of GC tokens with in-chunk log decay sums L_t and S0 the state at its start,
+// delta_t = beta_t (v_t - e^L_t S0^T k_t) - sum_{j<t} A_tj delta_j, A_tj = beta_t e^(L_t-L_j) k_t.k_j.
+// So Delta = W' - W S0 with (I+A) [W' | W] = [diag(beta) V | diag(beta e^L) K] (prep, every
+// chunk at once); then o_t = e^L_t q_t S0 + sum_{j<=t} e^(L_t-L_j) q_t.k_j delta_j and
+// S = e^L_end S0 + sum_j e^(L_end-L_j) k_j delta_j^T (state: the serial part, chunk by chunk).
+// Scratch: W [nv][np][128], U [nv][np][128] (W', then Delta), L [nv][np]; np = chunks * GC.
+#define GC 64
+
+// grid (nv, chunks): A by a Gram matrix, then forward substitution, a thread a column.
+extern "C" __global__ void __launch_bounds__(256) k_gdn_prep(const float *qkv, unsigned cd, unsigned key_dim, const float *a,
+                                                             const float *b, const float *a_exp, const float *dt_bias,
+                                                             float *scr, unsigned rep, unsigned nv, unsigned n) {
+    __shared__ float sk[GC][65], sA[GC][GC + 1], sL[GC], sB[GC];
+    unsigned h = blockIdx.x, t0 = blockIdx.y * GC, tid = threadIdx.x, np = gridDim.y * GC;
+    const float *kg = qkv + key_dim + (h / rep) * 128;
+    float *W = scr + (size_t)h * np * 128, *U = scr + ((size_t)nv + h) * np * 128;
+    if (tid < GC) {
+        unsigned t = t0 + tid;
+        float lg = 0.f, bt = 0.f; // padding: no decay, no write
+        if (t < n) {
+            float ax = a[(size_t)t * nv + h] + dt_bias[h];
+            lg = -a_exp[h] * (ax > 20.f ? ax : log1pf(__expf(ax)));
+            bt = sigm(b[(size_t)t * nv + h]);
+        }
+        sL[tid] = lg;
+        sB[tid] = bt;
+    }
+    __syncthreads();
+    if (tid == 0)
+        for (int i = 1; i < GC; i++) sL[i] += sL[i - 1];
+    // Gram K K^T: a 4x4 tile a thread (rows ti+16r, cols tj+16c), dk in two halves
+    unsigned ti = tid / 16, tj = tid % 16;
+    float g[4][4] = {};
+    for (unsigned hf = 0; hf < 2; hf++) {
+        __syncthreads();
+        for (unsigned e = tid; e < GC * 64; e += 256) {
+            unsigned t = e / 64, d = e % 64;
+            sk[t][d] = t0 + t < n ? kg[(size_t)(t0 + t) * cd + hf * 64 + d] : 0.f;
+        }
+        __syncthreads();
+        for (int d = 0; d < 64; d++) {
+            float x[4], y[4];
+#pragma unroll
+            for (int r = 0; r < 4; r++) x[r] = sk[ti + 16 * r][d], y[r] = sk[tj + 16 * r][d];
+#pragma unroll
+            for (int r = 0; r < 4; r++)
+#pragma unroll
+                for (int c = 0; c < 4; c++) g[r][c] += x[r] * y[c];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; r++)
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            unsigned i = ti + 16 * r, j = tj + 16 * c;
+            sA[i][j] = j < i ? sB[i] * expf(sL[i] - sL[j]) * g[r][c] : 0.f;
+        }
+    __syncthreads();
+    // (I+A) X = R, column tid of R = [diag(beta e^L) K | diag(beta) V]
+    float x[GC];
+    const float *src = tid < 128 ? kg + tid : qkv + 2 * key_dim + h * 128 + (tid - 128);
+#pragma unroll
+    for (int i = 0; i < GC; i++) {
+        float r = t0 + i < n ? src[(size_t)(t0 + i) * cd] * sB[i] : 0.f;
+        if (tid < 128) r *= expf(sL[i]);
+#pragma unroll
+        for (int j = 0; j < i; j++) r -= sA[i][j] * x[j];
+        x[i] = r;
+    }
+    float *dst = tid < 128 ? W + tid : U + (tid - 128);
+#pragma unroll
+    for (int i = 0; i < GC; i++) dst[(size_t)(t0 + i) * 128] = x[i];
+    if (tid < GC) scr[(size_t)2 * nv * np * 128 + (size_t)h * np + t0 + tid] = sL[tid];
+}
+
+// grid (nv, 4): columns 32*blockIdx.y.. of one head's state, through the chunks in order.
+// Per chunk: Delta = U - W S (into U), e^L Q S (into o), then the state update.
+extern "C" __global__ void __launch_bounds__(256) k_gdn_state(float *S_all, const float *qkv, unsigned cd, unsigned key_dim,
+                                                              float *scr, float *o_all, unsigned rep, unsigned nv, unsigned n) {
+    __shared__ float sS[128][32], sX[32][128], sD[GC][32], sL[GC];
+    unsigned h = blockIdx.x, col = blockIdx.y * 32, tid = threadIdx.x, ln = tid & 31, w = tid >> 5;
+    unsigned nch = (n + GC - 1) / GC, np = nch * GC;
+    const float *W = scr + (size_t)h * np * 128, *Lg = scr + (size_t)2 * nv * np * 128 + (size_t)h * np;
+    float *U = scr + ((size_t)nv + h) * np * 128, *S = S_all + (size_t)h * 128 * 128 + col;
+    const float *qg = qkv + (h / rep) * 128, *kg = qg + key_dim;
+    for (unsigned e = tid; e < 128 * 32; e += 256) sS[e / 32][e % 32] = S[(e / 32) * 128 + e % 32];
+    for (unsigned ch = 0; ch < nch; ch++) {
+        unsigned t0 = ch * GC;
+        __syncthreads();
+        if (tid < GC) sL[tid] = Lg[t0 + tid];
+        for (unsigned hf = 0; hf < 2; hf++) {
+            for (unsigned which = 0; which < 2; which++) { // W then Q, 32 tokens at a time
+                unsigned tb = t0 + hf * 32;
+                __syncthreads();
+                for (unsigned e = tid; e < 32 * 128; e += 256) {
+                    unsigned t = e / 128, d = e % 128;
+                    sX[t][d] = which == 0 ? W[(size_t)(tb + t) * 128 + d] : (tb + t < n ? qg[(size_t)(tb + t) * cd + d] : 0.f);
+                }
+                __syncthreads();
+                float acc[4] = {};
+                for (int d = 0; d < 128; d++) {
+                    float s = sS[d][ln];
+#pragma unroll
+                    for (int r = 0; r < 4; r++) acc[r] += sX[w * 4 + r][d] * s;
+                }
+#pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    unsigned tc = hf * 32 + w * 4 + r, t = t0 + tc;
+                    if (which == 0) {
+                        float dl = U[(size_t)t * 128 + col + ln] - acc[r];
+                        U[(size_t)t * 128 + col + ln] = dl;
+                        sD[tc][ln] = dl * expf(sL[GC - 1] - sL[tc]);
+                    } else if (t < n)
+                        o_all[(size_t)t * nv * 128 + h * 128 + col + ln] = expf(sL[tc]) * acc[r];
+                }
+            }
+        }
+        // S = e^L_end S + K^T D: a thread rows w*16.. of column ln
+        float s[16];
+        float ge = expf(sL[GC - 1]);
+#pragma unroll
+        for (int r = 0; r < 16; r++) s[r] = ge * sS[w * 16 + r][ln];
+        for (unsigned hf = 0; hf < 2; hf++) {
+            unsigned tb = t0 + hf * 32;
+            __syncthreads();
+            for (unsigned e = tid; e < 32 * 128; e += 256) {
+                unsigned t = e / 128, d = e % 128;
+                sX[t][d] = tb + t < n ? kg[(size_t)(tb + t) * cd + d] : 0.f;
+            }
+            __syncthreads();
+            for (int t = 0; t < 32; t++) {
+                float dl = sD[hf * 32 + t][ln];
+#pragma unroll
+                for (int r = 0; r < 16; r++) s[r] += sX[t][w * 16 + r] * dl;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < 16; r++) sS[w * 16 + r][ln] = s[r];
+    }
+    __syncthreads();
+    for (unsigned e = tid; e < 128 * 32; e += 256) S[(e / 32) * 128 + e % 32] = sS[e / 32][e % 32];
+}
+
+// grid (nv, chunks): o = (e^L Q S0, from o) + masked decayed (Q K^T) Delta, then the gated norm.
+extern "C" __global__ void __launch_bounds__(256) k_gdn_out(const float *qkv, unsigned cd, unsigned key_dim, const float *z,
+                                                            const float *normw, float *scr, float *o_all, unsigned rep,
+                                                            unsigned nv, float eps, unsigned gate_silu, unsigned n) {
+    __shared__ float sb[GC * 66], sP[GC][GC + 1], sL[GC];
+    float(*sq)[33] = (float(*)[33])sb, (*sk)[33] = (float(*)[33])(sb + GC * 33), (*sd)[64] = (float(*)[64])sb;
+    unsigned h = blockIdx.x, t0 = blockIdx.y * GC, tid = threadIdx.x, np = gridDim.y * GC;
+    const float *U = scr + ((size_t)nv + h) * np * 128, *qg = qkv + (h / rep) * 128, *kg = qg + key_dim;
+    if (tid < GC) sL[tid] = scr[(size_t)2 * nv * np * 128 + (size_t)h * np + t0 + tid];
+    unsigned ti = tid / 16, tj = tid % 16;
+    float g[4][4] = {};
+    for (unsigned qd = 0; qd < 4; qd++) { // Q K^T, dk in quarters
+        __syncthreads();
+        for (unsigned e = tid; e < GC * 32; e += 256) {
+            unsigned t = e / 32, d = qd * 32 + e % 32;
+            bool in = t0 + t < n;
+            sq[t][e % 32] = in ? qg[(size_t)(t0 + t) * cd + d] : 0.f;
+            sk[t][e % 32] = in ? kg[(size_t)(t0 + t) * cd + d] : 0.f;
+        }
+        __syncthreads();
+        for (int d = 0; d < 32; d++) {
+            float x[4], y[4];
+#pragma unroll
+            for (int r = 0; r < 4; r++) x[r] = sq[ti + 16 * r][d], y[r] = sk[tj + 16 * r][d];
+#pragma unroll
+            for (int r = 0; r < 4; r++)
+#pragma unroll
+                for (int c = 0; c < 4; c++) g[r][c] += x[r] * y[c];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; r++)
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            unsigned i = ti + 16 * r, j = tj + 16 * c;
+            sP[i][j] = j <= i ? expf(sL[i] - sL[j]) * g[r][c] : 0.f;
+        }
+    // P Delta: a warp 8 tokens, a lane columns ln + 32m
+    unsigned ln = tid & 31, w = tid >> 5;
+    float o[8][4] = {};
+    for (unsigned hf = 0; hf < 2; hf++) {
+        __syncthreads();
+        for (unsigned e = tid; e < GC * 64; e += 256) sd[e / 64][e % 64] = U[(size_t)(t0 + e / 64) * 128 + hf * 64 + e % 64];
+        __syncthreads();
+        for (unsigned j = 0; j < w * 8 + 8; j++) {
+            float d0 = sd[j][ln], d1 = sd[j][ln + 32];
+#pragma unroll
+            for (int r = 0; r < 8; r++) {
+                float p = sP[w * 8 + r][j];
+                o[r][hf * 2] += p * d0;
+                o[r][hf * 2 + 1] += p * d1;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; r++) {
+        unsigned t = t0 + w * 8 + r;
+        if (t >= n) break;
+        float *orow = o_all + (size_t)t * nv * 128 + h * 128;
+        const float *zr = z + (size_t)t * nv * 128 + h * 128;
+        float ss = 0.f;
+#pragma unroll
+        for (int m = 0; m < 4; m++) {
+            o[r][m] += orow[ln + 32 * m];
+            ss += o[r][m] * o[r][m];
+        }
+        for (int k = 16; k > 0; k >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, k); // in every lane
+        float inv = rsqrtf(ss / 128.f + eps);
+#pragma unroll
+        for (int m = 0; m < 4; m++) {
+            unsigned c = ln + 32 * m;
+            float gate = gate_silu ? siluf(zr[c]) : sigm(zr[c]);
+            orow[c] = normw[c] * (o[r][m] * inv) * gate;
+        }
+    }
+}
+
 // ---- the VRAM expert cache: routed experts in 4-bit codes, run on the GPU ----
 // A cached expert is gate_up (2I x H) then down (H x I): each row is cols/2 bytes of codes,
 // where byte b of a 16-weight chunk holds weight b (low nibble) and b+8 (high), then the
