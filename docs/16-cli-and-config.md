@@ -30,6 +30,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_NO_GEMM` | Prefill uses the old batched int8 kernel (float activations), not the tiled int8 GEMM. |
 | `ZINC_NO_GROUP` | Matrices uploaded together still run one launch each. |
 | `ZINC_GDN_SEQ`, `ZINC_IDX_SEQ` | `1`: the sequential GDN prefill kernel; prefill attention token by token, not the tiled chunk indexer. |
+| `ZINC_PLE_CACHE_MB` | PLE n-gram rows kept in RAM (as stored, 256 B a BF16 row); `0` off. Default 512, at most 1/8 of available RAM. Decode's read-ahead threads come with it. |
 | `ZINC_API_KEY` | `serve`: the API key, as `--api-key` (kept out of the process list). |
 
 `serve` (OpenAI chat, Anthropic messages, Responses): `max_tokens` (default 8192), `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop` / `stop_sequences` (up to 8; the stop text is not sent; Anthropic reports `stop_reason: stop_sequence`), tools, reasoning effort. Image parts (2026-12-07) in all three APIs as base64 data: OpenAI `image_url` data URLs, Anthropic `image` with a base64 source, Responses `input_image`; remote URLs are refused; PNG and JPEG, resized within a 2048x2048 pixel budget.
@@ -37,6 +38,8 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 `serve` flags besides `--model`, `--port`, `--threads`, `--ctx`, `--gpu`, `--experts`: `--spec N`, `--mtp FILE` (MTP drafting, depth `--spec`, default 2), `--read-timeout SECS` (whole request, default 60, then 408), `--queue-timeout SECS` (wait for the model, default 600, then 503, Anthropic 529, with Retry-After), `--api-key KEY` for `/v1` routes, `--ascii-only` / `--no-ascii-only` / `--ascii-output`, `--ui DIR`. The chat UI at `/` comes from `--ui DIR`, else the copy compiled in (`zig build -Dui=auto|on|off`, from `build/ui`), else `~/.zinc/ui`, else a built-in page; hashed assets under `/_app/immutable/` are sent `immutable`, embedded files gzipped when the client accepts it, and its MIT license is at `/licenses/llama-ui.txt`. It accepts only a local Host and Origin and at most 64 connections (503 past that). Every request reseeds sampling from its `seed`, else fresh entropy.
 
 `just` wraps the common tasks (`just --list`): `setup`, `ui`, `build`, `test`, `ci`, `serve`, `gen`, `quant` (GPTQ bitplane, rotated, over `ZINC_CALIB_TEXT`), `kld`, `gate`, `gate-refs`, `bench [gpu|experts|mtp]`, `ptx`, `install` (to `ZINC_BIN_DIR`, default `~/.local/bin`), `clean`.
+
+`zn ple-extract [--model DIR] [--codec bf16|q8|q4]`: writes the PLE n-gram table once, uncompressed (btrfs `FS_NOCOMP_FL`), to `~/.zinc/cache/ple/ple-<fingerprint>.<codec>`: 41 GB BF16, 21 GB q8g128, 11.5 GB q4g32. The loader uses it when its fingerprint matches and the codec is the one `ZINC_PLE_CODEC` asks for (BF16 when unset). Cold random rows: 4x faster than the zstd-compressed checkpoint.
 
 ## 1. Commands
 
