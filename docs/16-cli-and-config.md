@@ -2,7 +2,7 @@
 
 One binary, `quarry`, no daemon, no network, no plugin system. Every command either measures something or refuses to.
 
-**Superseded 2026-12-06.** The binary is `q4z` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `tokenize`, `preflight`, `pull`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench`, `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`, `opencode`. Options are flags and environment variables (`Q4Z_*`), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below only `preflight`, `inspect` and a `.qpk`-writing `pack` were built; the exit-code table matches `src/config.zig`. Kept as the original spec.
+**Superseded 2026-12-06.** The binary is `q4z` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `tokenize`, `preflight`, `pull`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench` (also `bench gpu`: int8 matvec and prefill GEMM on random matrices; `bench experts`: the decode expert phase without a model), `pull --mtp` (the base model's MTP head only), `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`, `opencode`. Options are flags and environment variables (`Q4Z_*`), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below only `preflight`, `inspect` and a `.qpk`-writing `pack` were built; the exit-code table matches `src/config.zig`. Kept as the original spec.
 
 ## 0. What is built: environment variables and request options (2026-12-06)
 
