@@ -41,7 +41,7 @@ fn open() ?Fns {
 }
 
 fn sym(comptime T: type, lib: *anyopaque, name: [*:0]const u8) ?T {
-    return @ptrCast(std.c.dlsym(lib, name) orelse return null);
+    return @ptrCast(@alignCast(std.c.dlsym(lib, name) orelse return null));
 }
 
 /// The first GPU's figures; null without NVML.
