@@ -100,6 +100,21 @@ pub fn build(b: *std.Build) void {
     indexer_run.addPassthruArgs();
     b.step("bench-indexer", "Time a prefill chunk's indexer selection, token by token and tiled").dependOn(&indexer_run.step);
 
+    const pages_bench = b.addExecutable(.{
+        .name = "bench-kv-pages",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_kv_pages.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    pages_bench.root_module.addIncludePath(b.path("src"));
+    pages_bench.root_module.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
+    const pages_run = b.addRunArtifact(pages_bench);
+    pages_run.addPassthruArgs();
+    b.step("bench-kv-pages", "Time attention over paged against contiguous KV").dependOn(&pages_run.step);
+
     const tests = b.addTest(.{ .root_module = lib });
     b.step("test", "Run unit, property, and oracle tests").dependOn(&b.addRunArtifact(tests).step);
 
