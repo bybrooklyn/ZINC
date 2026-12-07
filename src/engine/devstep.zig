@@ -691,7 +691,8 @@ pub const Dev = struct {
                     const kv_dim = c.num_kv_heads * c.head_dim;
                     const idn = (c.idx_heads + 1) * c.idx_head_dim;
                     try gpu.mvDevMany(&.{ a.q, a.k, a.v, a.idx }, d.xl, d.proj); // q | k | v | idx
-                    if (ga) |g| { // the core on the GPU too: nothing comes back
+                    if (ga != null and ga.?.has(li)) { // the core on the GPU too: nothing comes back
+                        const g = ga.?;
                         try g.layer(li, d.proj, d.aout);
                     } else {
                         const hp = d.host_xl[0 .. 2 * q_dim + 2 * kv_dim + idn];

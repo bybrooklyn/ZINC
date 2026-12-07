@@ -68,7 +68,8 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     if (d.ad) |a| if (!a.stale and a.pos != st.pos) try a.sync(st);
     var longest: usize = 0;
     for (segs) |l| longest = @max(longest, l);
-    const ga = if (devstep.gpu_attn) d.attnFor(m, st, longest) else null;
+    // rounds take the mirror whole: a part on the CPU would land rows before keep
+    const ga = if (devstep.gpu_attn) if (d.attnFor(m, st, longest)) |a| (if (a.full()) a else null) else null else null;
     if (segs.len > 1 and (ga == null or segs.len > 2 or longest > max_branch)) return error.TreeUnsupported;
     errdefer if (ga) |a| {
         a.stale = true;

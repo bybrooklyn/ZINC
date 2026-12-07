@@ -1,5 +1,6 @@
 //! Speculative rounds on the GPU-resident trunk (verify_dev.zig), on the tiny model.
 const std = @import("std");
+const KvCodec = @import("state.zig").KvCodec;
 const testing = std.testing;
 const hal = @import("../gpu/hal.zig");
 const Gpu = @import("gpu.zig").Gpu;
@@ -117,13 +118,14 @@ test "a cut-back round, or a tree's kept branch, leaves the state of a round of 
     const alt = [_]u32{ 17, 201, 202 }; // a second branch from the same root
     // start positions on every offset in an index group, so cuts straddle a group's close;
     // a chain, and a two-branch tree keeping either branch
-    for (0..gsz) |o| for (0..3) |mode| {
+    for (0..gsz) |o| for (0..3) |mode| for ([_]KvCodec{ .bf16, .nvfp4 }) |codec| {
         for ([_]usize{ 1, 2, 3 }) |kept| {
             var devs: [2]*devstep.Dev = undefined;
             var sts: [2]model_zig.State = undefined;
             for (&devs, &sts) |*d, *st| {
                 d.* = try devstep.Dev.init(gpa, rig.gpu, m);
                 st.* = try model_zig.State.init(gpa, m);
+                st.kv_codec = codec;
                 st.gpu = rig.gpu;
                 st.trunk = d.*;
                 st.prefill_chunk = 4;
@@ -166,6 +168,7 @@ test "a cut-back round, or a tree's kept branch, leaves the state of a round of 
             var cpu: [2]model_zig.State = undefined;
             for (&cpu) |*c| {
                 c.* = try model_zig.State.init(gpa, m);
+                c.kv_codec = codec;
                 for (0..8 + o) |t| _ = try m.step(c, @intCast(31 + 7 * t), false);
                 _ = try m.step(c, 5, false);
             }
@@ -188,7 +191,7 @@ fn expectSameState(a: *model_zig.State, b: *model_zig.State, devs: [2]*devstep.D
     for (a.layers, b.layers, devs[0].gdn, devs[1].gdn) |*la, *lb, ga, gb| {
         if (la.attn) |*x| {
             const y = &lb.attn.?;
-            for ([_]*const @TypeOf(x.k){ &x.k, &x.v, &x.groups }, [_]*const @TypeOf(x.k){ &y.k, &y.v, &y.groups }) |r, s| {
+            for ([_]*const @TypeOf(x.k){ &x.k, &x.v, &x.k4, &x.v4, &x.groups }, [_]*const @TypeOf(x.k){ &y.k, &y.v, &y.k4, &y.v4, &y.groups }) |r, s| {
                 try testing.expectEqual(r.len, s.len);
                 for (0..r.len) |t| if (exact) try testing.expectEqualSlices(u8, r.row(t), s.row(t));
             }
@@ -228,7 +231,8 @@ fn expectMirror(st: *const model_zig.State, d: *devstep.Dev) !void {
     var buf: [4096]u8 align(4) = undefined;
     for (st.layers, a.layers) |*ls, l| if (l) |x| {
         const as = &ls.attn.?;
-        for ([_]*const @TypeOf(as.k){ &as.k, &as.v, &as.groups }, [_]hal.DevPtr{ x.k, x.v, x.g }) |r, p| {
+        const nv4 = st.kv_codec == .nvfp4;
+        for ([_]*const @TypeOf(as.k){ if (nv4) &as.k4 else &as.k, if (nv4) &as.v4 else &as.v, &as.groups }, [_]hal.DevPtr{ x.k, x.v, x.g }) |r, p| {
             for (0..r.len) |t| {
                 const got = buf[0..r.row_bytes];
                 try hal.Backend.download(got, p + t * r.row_bytes, d.gpu.stream);
