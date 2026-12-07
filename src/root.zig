@@ -69,6 +69,7 @@ pub const train_test = @import("train/test.zig");
 pub const mtp_tune_cmd = @import("cli/mtp_tune.zig");
 pub const gpu_bench = @import("cli/gpu_bench.zig");
 pub const expert_bench = @import("cli/expert_bench.zig");
+pub const defer_bench = @import("cli/defer_bench.zig");
 pub const prefetch_bench = @import("cli/prefetch_bench.zig");
 pub const xpf_bench = @import("cli/xpf_bench.zig");
 pub const mtp_bench = @import("cli/mtp_bench.zig");

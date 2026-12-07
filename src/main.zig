@@ -159,6 +159,7 @@ pub fn main(init: std.process.Init) !u8 {
             if (args.len > 3 and std.mem.eql(u8, args[3], "--prefill-gpu")) return zinc.xpf_bench.run(io, arena, stdout);
             return zinc.expert_bench.run(io, arena, stdout);
         }
+        if (args.len > 2 and std.mem.eql(u8, args[2], "defer")) return zinc.defer_bench.run(io, arena, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "prefetch")) return zinc.prefetch_bench.main(io, arena, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "mtp")) return zinc.mtp_bench.run(io, init.gpa, stdout);
         try zinc.bp2.runBench(arena, stdout);
