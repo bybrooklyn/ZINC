@@ -2,7 +2,7 @@
 
 Target: **30–50 tokens/second at 1M context.** With the VRAM expert cache working (`12`), the design point is higher — but the cache's hit rate is an assumption until the replay harness measures it, so this document gives the whole curve, not one number.
 
-**Measured 2026-12-06** (short context, bitplane experts, no expert cache): decode best **30.9 tok/s**, 12–31 with memory pressure (expert pages faulted back from disk); prefill **65 tok/s** at 1,275 tokens. Decode keeps the trunk in VRAM (`devstep.zig`, ~78 round trips a token, was ~330); attention core, PLE and routed experts run on the CPU. Experts are DRAM-bound. Everything below is the pre-code model: its split dispatch, MTP and cache were not built.
+**Measured 2026-12-06** (short context, bitplane experts): decode best **30.9 tok/s**; on the loaded desktop 10–29 with the experts copied into anonymous RAM, 4–8 file-mapped (expert pages dropped and faulted back); GPU kernels ~13 ms a token (`Q4Z_GPU_PROF=1`); prefill **65 tok/s** at 1,275 tokens. Decode keeps the trunk in VRAM (`devstep.zig`, ~78 round trips a token, was ~330); attention core, PLE and routed experts run on the CPU. Experts are DRAM-bound. Everything below is the pre-code model: its split dispatch, MTP and cache were not built.
 
 ## The split
 

@@ -4,7 +4,7 @@ Things that are decided enough to build on are in `01-decisions.md`. Updated **2
 
 ## Open
 
-1. **Memlock limit.** Experts are locked as they load (`mlock2 MLOCK_ONFAULT`, `src/cli/load.zig`), but the default memlock limit is far below the 12.97 GiB file, so the lock fails and decode swings 12–31 tok/s with page faults under memory pressure. Needs `memlock unlimited` in limits.conf (this session: `ulimit -l` 8192 KiB) and a measurement with the lock held.
+1. **Memlock limit.** *2026-12-06: when the lock fails the experts are copied into anonymous memory (`load.zig` toRam): 6.4 s at startup, decode 10-29 tok/s instead of 4-8 on the loaded desktop. A run with the lock held is still to measure.* Earlier note: Experts are locked as they load (`mlock2 MLOCK_ONFAULT`, `src/cli/load.zig`), but the default memlock limit is far below the 12.97 GiB file, so the lock fails and decode swings 12–31 tok/s with page faults under memory pressure. Needs `memlock unlimited` in limits.conf (this session: `ulimit -l` 8192 KiB) and a measurement with the lock held.
 
 2. **Attention and PLE on the GPU.** Decode keeps the trunk in VRAM (`devstep.zig`, ~78 round trips a token), but the attention core and the PLE layer still run on the CPU around their own copies. Moving them is the next cut in round trips; unmeasured how much it buys while routed experts dominate.
 
