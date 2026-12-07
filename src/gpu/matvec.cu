@@ -418,6 +418,40 @@ extern "C" __global__ void k_add_scaled_sig(float *y, const float *sh, const flo
 
 // ---- int8 weights x int8 activations (dp4a): activation traffic equals weight traffic ----
 
+// sampler.argmax of each row of x ([rows][V], a block a row): the first of equal maxima;
+// NaN and -inf never win; a row of only those gives 0.
+__device__ __forceinline__ bool amBetter(float a, unsigned ai, float b, unsigned bi) {
+    bool va = !isnan(a) && a != -INFINITY, vb = !isnan(b) && b != -INFINITY;
+    return va && (!vb || a > b || (a == b && ai < bi));
+}
+
+extern "C" __global__ void __launch_bounds__(1024) k_argmax(const float *x, unsigned V, unsigned *out) {
+    __shared__ float bv[32];
+    __shared__ unsigned bi[32];
+    const float *r = x + (size_t)blockIdx.x * V;
+    float v = -INFINITY;
+    unsigned i = 0;
+    for (unsigned j = threadIdx.x; j < V; j += blockDim.x)
+        if (amBetter(r[j], j, v, i)) v = r[j], i = j;
+    for (int o = 16; o > 0; o >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, v, o);
+        unsigned oi = __shfl_down_sync(0xffffffffu, i, o);
+        if (amBetter(ov, oi, v, i)) v = ov, i = oi;
+    }
+    if ((threadIdx.x & 31) == 0) bv[threadIdx.x / 32] = v, bi[threadIdx.x / 32] = i;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        v = threadIdx.x < blockDim.x / 32 ? bv[threadIdx.x] : -INFINITY;
+        i = threadIdx.x < blockDim.x / 32 ? bi[threadIdx.x] : 0;
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, v, o);
+            unsigned oi = __shfl_down_sync(0xffffffffu, i, o);
+            if (amBetter(ov, oi, v, i)) v = ov, i = oi;
+        }
+        if (threadIdx.x == 0) out[blockIdx.x] = (isnan(v) || v == -INFINITY) ? 0 : i;
+    }
+}
+
 // Busy for ns nanoseconds (the profiler queues launches behind it).
 extern "C" __global__ void k_spin(unsigned long long ns) {
     unsigned long long t0, t;

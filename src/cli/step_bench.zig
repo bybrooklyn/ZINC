@@ -247,6 +247,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     const host = ms(sg.wall - sg.moe, reps) - waited;
     try out.print("  host between segments: {d:.3} ms a token, {d:.1} us a wait\n", .{ host, host * 1e3 / @as(f64, @floatFromInt(sg.waits)) });
 
+    try copies(gpa, gpu, out);
+
     // each kernel timed with events (graphs off, launches queued behind a spin)
     prof.on = true;
     prof.reset();
@@ -275,6 +277,33 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     }
     try out.print("kernels {d:.3} ms a token here; 40 layers and the full lm_head ~{d:.2} ms, {d:.2} of it above the bandwidth floor\n", .{ gpu_ms, est, lost });
     return 0;
+}
+
+/// Device -> host copies on an idle GPU (best of 50): the handoff's x and router logits,
+/// the attention mirror's new KV rows, a full logits row and a speculative round's nine.
+fn copies(gpa: std.mem.Allocator, gpu: *Gpu, out: *std.Io.Writer) !void {
+    const hal = @import("../gpu/hal.zig");
+    const n = 9 * full_vocab;
+    const dev = try gpu.allocF32(n);
+    defer gpu.freeDev(dev);
+    const page = try gpa.alloc(f32, n);
+    defer gpa.free(page);
+    var pin = try hal.Backend.allocHostRing(n * 4);
+    defer hal.Backend.freeHostRing(&pin);
+    const pinned = @as([*]f32, @ptrCast(@alignCast(pin.host_ptr.?)))[0..n];
+    try out.writeAll("copies to the host (idle GPU, best of 50):");
+    for ([_]struct { []const u8, usize }{ .{ "x+router", H + 256 }, .{ "KV rows", 5 * 1024 }, .{ "logits", full_vocab }, .{ "9 logits", n } }) |e| {
+        for ([_][]f32{ pinned, page }, 0..) |buf, k| {
+            var best: u64 = std.math.maxInt(u64);
+            for (0..50) |_| {
+                const t0 = Gpu.now();
+                try gpu.get(buf[0..e[1]], dev);
+                best = @min(best, Gpu.now() - t0);
+            }
+            try out.print(" {s} {s} {d:.0} us,", .{ e[0], if (k == 0) "pinned" else "pageable", @as(f64, @floatFromInt(best)) / 1e3 });
+        }
+    }
+    try out.writeAll("\n");
 }
 
 /// Weight (and GDN state) bytes a launch reads, from its profile key; 0 if unknown.

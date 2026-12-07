@@ -100,6 +100,8 @@ pub const Dev = struct {
     bank: usize = 0, // graph banks of its steps (Gpu.stepBeginAt): bank, bank + 1
     vf: ?*@import("verify_dev.zig").Verify = null, // speculative verify buffers, made on use
     dfr: ?*Defer = null, // expert deferral (defer.zig), ZINC_DEFER
+    greedy_rounds: bool = false, // rounds bring back each row's argmax, not the rows (session)
+    k_argmax: ?hal.Func = null,
 
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
@@ -133,6 +135,8 @@ pub const Dev = struct {
         d.bank = 0;
         d.vf = null;
         d.dfr = null;
+        d.greedy_rounds = false;
+        d.k_argmax = null;
         // everything deinit reads, empty until made (deinit also destroys d)
         d.attn_norm = &.{};
         d.mlp_norm = &.{};

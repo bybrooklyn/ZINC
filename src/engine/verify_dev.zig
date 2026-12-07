@@ -27,6 +27,8 @@ pub const Verify = struct {
     attn: []?AttnSave,
     ple: []?PleSave,
     logits: Ptr = 0, // [cap][V]
+    ids: Ptr = 0, // [cap] each row's argmax (Dev.greedy_rounds)
+    host_ids: []u32 = &.{},
     proj: Ptr = 0, // [cap][2 q | k | v | idx] attention projections
     ch: prefill.Chunk = undefined, // host rows: x, experts, PLE, the CPU attention core
     hproj: []f32 = &.{}, // [cap][pw] the projections, for the CPU core
@@ -71,6 +73,8 @@ pub const Verify = struct {
             if (ls.ple) |ps| p.* = .{ .hist = try a.alloc(u32, ps.hist.len), .ring = try a.alloc(f32, ps.ring.len), .nodes = try a.alloc(f32, cap * st.streams.len) };
         }
         v.logits = try v.alloc(d, cap * c.vocab_size);
+        v.ids = try v.alloc(d, cap);
+        v.host_ids = try a.alloc(u32, cap);
         const pw = 2 * c.num_heads * c.head_dim + 2 * c.num_kv_heads * c.head_dim + (c.idx_heads + 1) * c.idx_head_dim;
         v.proj = try v.alloc(d, cap * pw);
         v.hproj = try a.alloc(f32, cap * pw);
@@ -220,6 +224,17 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, segs: []co
     if (profile) |p| for (st.layers) |*ls| {
         if (ls.attn) |*a| p.device_save_bytes += tokens.len * std.mem.sliceAsBytes(a.tail).len;
     };
+}
+
+/// After a greedy run (Dev.greedy_rounds): each position's argmax, as sampler.argmax.
+pub fn ids(d: *const Dev) []const u32 {
+    const v = d.vf.?;
+    return v.host_ids[0..v.n];
+}
+
+/// After a greedy run: position i's full row (the rows stay in VRAM).
+pub fn rowTo(d: *Dev, i: usize, out: []f32) !void {
+    try d.gpu.get(out, d.vf.?.logits + i * out.len * 4);
 }
 
 /// After run: keep the first n nodes of path si (n >= 1), as if only they had been fed;

@@ -205,9 +205,19 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     // every position's logits, the new KV rows and the streams: one wait
     try prefill_dev.pre(d, b, c, &m.mixer, d.mixer_norm, n, false);
     try gpu.mmDev(m.lm_head, n, b.x, v.logits);
+    if (d.greedy_rounds) { // each row's argmax comes back, the rows stay (verify_dev.rowTo)
+        if (d.k_argmax == null) d.k_argmax = try gpu.func("k_argmax");
+        var lp = v.logits;
+        var Vu: u32 = @intCast(V);
+        var ip = v.ids;
+        var pa = [_]?*anyopaque{ &lp, &Vu, &ip };
+        try gpu.launch(d.k_argmax.?, .{ @intCast(n), 1, 1 }, .{ 1024, 1, 1 }, 0, &pa);
+    }
     if (ga) |a| try a.sendRound(n);
     try gpu.get(ch.streams[0 .. n * H4], b.streams);
-    try hal.Backend.download(std.mem.sliceAsBytes(logits[0 .. n * V]), v.logits, gpu.stream);
+    if (d.greedy_rounds) {
+        try hal.Backend.download(std.mem.sliceAsBytes(v.host_ids[0..n]), v.ids, gpu.stream);
+    } else try hal.Backend.download(std.mem.sliceAsBytes(logits[0 .. n * V]), v.logits, gpu.stream);
     if (streams) |out| @memcpy(out[0 .. n * H4], ch.streams[0 .. n * H4]);
     @memcpy(st.streams, row(ch.streams, n - 1, H4));
     st.pos = if (ga == null) p0 + n else p0; // the CPU core appended its rows

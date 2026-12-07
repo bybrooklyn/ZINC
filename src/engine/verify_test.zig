@@ -532,3 +532,37 @@ test "two-branch rounds (MTP and a second drafter) give plain device decoding's 
     }
     try testing.expect(!rig.gpu.failed);
 }
+
+test "k_argmax picks what sampler.argmax picks: ties, NaN, infinities, empty rows" {
+    const sampler = @import("../tok/sampler.zig");
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    const V = 5000;
+    const rows = 6;
+    var x: [rows * V]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xa9a);
+    for (&x) |*v| v.* = prng.random().floatNorm(f32);
+    x[3] = 9; // a tie: the first wins
+    x[4000] = 9;
+    for (x[V..][0..V], 0..) |*v, i| v.* = if (i % 3 == 0) std.math.nan(f32) else -std.math.inf(f32);
+    @memset(x[2 * V ..][0..V], -std.math.inf(f32));
+    x[3 * V + 77] = std.math.inf(f32);
+    x[3 * V + 900] = std.math.inf(f32);
+    x[4 * V + 10] = std.math.nan(f32);
+    @memset(x[5 * V ..][0..V], 0);
+    x[5 * V + 4999] = -0.0;
+    const dx = try gpu.allocF32(x.len);
+    defer gpu.freeDev(dx);
+    const di = try gpu.allocF32(rows);
+    defer gpu.freeDev(di);
+    try gpu.put(dx, &x);
+    const f = try gpu.func("k_argmax");
+    var p0 = dx;
+    var vu: u32 = V;
+    var p1 = di;
+    var ps = [_]?*anyopaque{ &p0, &vu, &p1 };
+    try gpu.launch(f, .{ rows, 1, 1 }, .{ 1024, 1, 1 }, 0, &ps);
+    var got: [rows]f32 = undefined;
+    try gpu.get(&got, di);
+    for (0..rows) |r| try testing.expectEqual(sampler.argmax(x[r * V ..][0..V]), @as(u32, @bitCast(got[r])));
+}

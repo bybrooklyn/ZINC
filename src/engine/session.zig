@@ -554,7 +554,14 @@ pub const Session = struct {
     /// samples (or up to a stop); position is the row of the next sample.
     const Walk = struct { position: usize, accepted: usize, next: u32, ns: u64 };
 
-    fn walk(self: *Session, alloc: std.mem.Allocator, params: sampler.SampleParams, stop_id: ?u32, path: []const u32, lg: []f32) !Walk {
+    /// Greedy rounds on the device can bring back each row's argmax instead of the rows
+    /// (nothing else reads them then); ZINC_ROUND_ROWS=1 keeps the rows (A/B).
+    fn greedyRounds(self: *const Session, params: sampler.SampleParams) bool {
+        return params.temperature <= 0 and self.constraint == null and self.output == null and std.c.getenv("ZINC_ROUND_ROWS") == null;
+    }
+
+    /// walk, where ids (if set) are the rows' argmaxes (what greedy sampling picks).
+    fn walk(self: *Session, alloc: std.mem.Allocator, params: sampler.SampleParams, stop_id: ?u32, path: []const u32, lg: []f32, ids: ?[]const u32) !Walk {
         const V = self.model.cfg.vocab_size;
         var w: Walk = .{ .position = 0, .accepted = 0, .next = 0, .ns = 0 };
         w.next = while (true) : (w.position += 1) {
@@ -562,7 +569,7 @@ pub const Session = struct {
             const start = self.st.decodeNow();
             const row = lg[w.position * V ..][0..V];
             if (self.constraint) |c| if (c.apply(row, null) == 0) break stop_id orelse self.model.cfg.eos_token_id;
-            const chosen = try self.sampleVerified(alloc, row, params, draft);
+            const chosen = if (ids) |g| g[w.position] else try self.sampleVerified(alloc, row, params, draft);
             if (self.constraint) |c| c.advance(chosen);
             w.ns += self.decodeElapsed(start);
             if (chosen != draft) break chosen;
@@ -634,6 +641,8 @@ pub const Session = struct {
                 self.spec_stats.plain_ns += self.decodeElapsed(start);
             } else {
                 const start = self.st.decodeNow();
+                d.greedy_rounds = self.greedyRounds(params);
+                defer d.greedy_rounds = false;
                 try verify_dev.run(self.model, &self.st, d, tokens[0 .. k + 1], &.{k + 1}, logits[0 .. (k + 1) * V], streams);
                 const ns = self.decodeElapsed(start);
                 self.spec_stats.device_verify_ns += ns;
@@ -659,7 +668,8 @@ pub const Session = struct {
             if (k > 0) self.spec_stats.verify_ns += ns else self.spec_stats.plain_ns += ns;
         }
 
-        const w = try self.walk(alloc, params, stop_id, tokens[0 .. k + 1], logits);
+        const gids = if (dev != null and k > 0 and self.greedyRounds(params)) verify_dev.ids(dev.?) else null;
+        const w = try self.walk(alloc, params, stop_id, tokens[0 .. k + 1], logits, gids);
         const accepted = w.accepted;
         const position = w.position;
         const sample_ns = w.ns;
@@ -686,7 +696,7 @@ pub const Session = struct {
             try self.model.decodeBatch(&self.st, tokens[0..consumed], null);
             if (self.st.decode_profile != null) self.spec_stats.replay_ns += self.decodeElapsed(replay_start);
         }
-        if (self.output == null) @memcpy(self.st.logits, logits[position * V ..][0..V]);
+        if (gids != null) try verify_dev.rowTo(dev.?, position, self.st.logits) else if (self.output == null) @memcpy(self.st.logits, logits[position * V ..][0..V]);
         tokens[consumed] = next;
         return .{ .consumed = consumed, .accepted = accepted, .sample_ns = sample_ns, .verified_draft = k > 0 };
     }
@@ -707,13 +717,17 @@ pub const Session = struct {
         nodes[la] = tokens[0];
         @memcpy(nodes[la + 1 ..][0..alt.len], alt);
         const start = self.st.decodeNow();
+        const greedy = self.greedyRounds(params);
+        d.greedy_rounds = greedy;
+        defer d.greedy_rounds = false;
         verify_dev.run(self.model, &self.st, d, nodes[0..n], &.{ la, lb }, logits[0 .. n * V], if (rows.len > 0) rows[0 .. n * W] else null) catch |e| {
             if (e == error.TreeUnsupported) return null;
             return e;
         };
         self.spec_stats.device_verify_ns += self.decodeElapsed(start);
-        const wa = try self.walk(alloc, params, stop_id, nodes[0..la], logits);
-        const wb = try self.walk(alloc, params, stop_id, nodes[la..n], logits[la * V ..]);
+        const gids = if (greedy) verify_dev.ids(d) else null;
+        const wa = try self.walk(alloc, params, stop_id, nodes[0..la], logits, if (gids) |g| g[0..la] else null);
+        const wb = try self.walk(alloc, params, stop_id, nodes[la..n], logits[la * V ..], if (gids) |g| g[la..n] else null);
         const b_wins = wb.accepted > wa.accepted;
         const w = if (b_wins) wb else wa;
         const consumed = w.position + 1;
@@ -724,7 +738,7 @@ pub const Session = struct {
         // the kept path in the places the caller reads
         @memcpy(tokens[0..consumed], nodes[o..][0..consumed]);
         if (rows.len > 0 and b_wins) std.mem.copyForwards(f32, rows[0 .. consumed * W], rows[o * W ..][0 .. consumed * W]);
-        if (self.output == null) @memcpy(self.st.logits, logits[(o + w.position) * V ..][0..V]);
+        if (greedy) try verify_dev.rowTo(d, o + w.position, self.st.logits) else if (self.output == null) @memcpy(self.st.logits, logits[(o + w.position) * V ..][0..V]);
         tokens[consumed] = w.next;
         self.spec_stats.tree_rounds += 1;
         self.spec_stats.alt_wins += @intFromBool(b_wins);
