@@ -53,23 +53,34 @@ fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, 
     if (k > 0 and k <= 1024) {
         // keep only the k best while scanning (descending): no sort of the whole vocabulary,
         // which cost several ms a token at 248K entries
-        try cands.ensureTotalCapacity(alloc, k);
-        // select on the raw logit (exp is monotonic) and exponentiate only the k kept
-        for (logits, 0..) |v, i| {
-            if (v == -std.math.inf(f32) or v < min_logit) continue;
-            const n = cands.items.len;
-            if (n == k and v <= cands.items[n - 1].p) continue;
-            if (n < k) cands.appendAssumeCapacity(undefined);
-            var j = cands.items.len - 1;
-            while (j > 0 and cands.items[j - 1].p < v) : (j -= 1) cands.items[j] = cands.items[j - 1];
-            cands.items[j] = .{ .id = @intCast(i), .p = v };
-        }
+        try selectTop(alloc, logits, k, min_logit, cands);
         if (cands.items.len == 0) return 0;
         for (cands.items) |*c| {
             c.p = @exp((c.p - max_v) * inv_t);
             sum += c.p;
         }
-    } else {
+    } else nucleus: {
+        // top_k off: the nucleus almost always lies in the best 1024, so find those without
+        // sorting the vocabulary and stop where their mass reaches top_p of the total
+        // (the total summed as the full path does); otherwise sort everything below
+        if (k == 0 and params.top_p < 1.0) {
+            try selectTop(alloc, logits, 1024, min_logit, cands);
+            var total: f32 = 0.0;
+            for (logits) |v| {
+                if (v != -std.math.inf(f32) and v >= min_logit) total += @exp((v - max_v) * inv_t);
+            }
+            const want = params.top_p * total;
+            var cum: f32 = 0.0;
+            for (cands.items, 0..) |*c, i| {
+                c.p = @exp((c.p - max_v) * inv_t);
+                cum += c.p;
+                if (cum >= want) {
+                    cands.shrinkRetainingCapacity(i + 1);
+                    return cum;
+                }
+            }
+            cands.clearRetainingCapacity();
+        }
         for (logits, 0..) |v, i| {
             // Masked tokens do not count toward top_k, even with min_p off.
             if (v != -std.math.inf(f32) and v >= min_logit) {
@@ -91,6 +102,7 @@ fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, 
             sum = 0.0;
             for (cands.items) |c| sum += c.p;
         }
+        break :nucleus;
     }
     const thresh = params.top_p * sum;
     var cum: f32 = 0.0;
@@ -103,6 +115,20 @@ fn weights(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, 
 
     cands.shrinkRetainingCapacity(keep);
     return cum;
+}
+
+/// The k largest logits at or above min_logit into cands, in descending order (raw logits in .p).
+fn selectTop(alloc: std.mem.Allocator, logits: []const f32, k: u32, min_logit: f32, cands: *std.ArrayList(Candidate)) !void {
+    try cands.ensureTotalCapacity(alloc, k);
+    for (logits, 0..) |v, i| {
+        if (v == -std.math.inf(f32) or v < min_logit) continue;
+        const n = cands.items.len;
+        if (n == k and v <= cands.items[n - 1].p) continue;
+        if (n < k) cands.appendAssumeCapacity(undefined);
+        var j = cands.items.len - 1;
+        while (j > 0 and cands.items[j - 1].p < v) : (j -= 1) cands.items[j] = cands.items[j - 1];
+        cands.items[j] = .{ .id = @intCast(i), .p = v };
+    }
 }
 
 /// Verify a point-mass proposal. Partition the target distribution into the
@@ -212,4 +238,26 @@ fn weightsSorted(alloc: std.mem.Allocator, logits: []const f32, params: SamplePa
     }
     cands.shrinkRetainingCapacity(keep);
     return cum;
+}
+
+test "top_p without top_k keeps the same tokens and mass as sorting the whole vocabulary" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(3);
+    const logits = try alloc.alloc(f32, 6000);
+    defer alloc.free(logits);
+    for (0..20) |round| {
+        for (logits) |*v| v.* = prng.random().floatNorm(f32) * @as(f32, @floatFromInt(1 + round % 5));
+        const p: SampleParams = .{ .temperature = 0.8, .top_p = if (round % 2 == 0) 0.9 else 0.995 };
+        var fast: std.ArrayList(Candidate) = .empty;
+        defer fast.deinit(alloc);
+        var full: std.ArrayList(Candidate) = .empty;
+        defer full.deinit(alloc);
+        const mf = try weights(alloc, logits, p, &fast);
+        var pf = p;
+        pf.top_k = 100000; // forces the sort of everything
+        const ms = try weights(alloc, logits, pf, &full);
+        try std.testing.expectEqual(full.items.len, fast.items.len);
+        for (fast.items, full.items) |a, b| try std.testing.expectEqual(b.id, a.id);
+        try std.testing.expectApproxEqRel(ms, mf, 1e-5);
+    }
 }
