@@ -35,6 +35,7 @@ static struct {
     CUresult (*cuMemcpyHtoDAsync)(uint64_t, const void *, size_t, void *);
     CUresult (*cuMemcpyDtoH)(void *, uint64_t, size_t);
     CUresult (*cuMemcpyDtoHAsync)(void *, uint64_t, size_t, void *);
+    CUresult (*cuMemcpyDtoDAsync)(uint64_t, uint64_t, size_t, void *);
     CUresult (*cuStreamCreate)(void **, unsigned);
     CUresult (*cuStreamDestroy)(void *);
     CUresult (*cuStreamSynchronize)(void *);
@@ -87,6 +88,7 @@ bool qwen4_cuda_init(int device_ordinal) {
         G.cuMemcpyHtoDAsync         = dlsym(G.lib, "cuMemcpyHtoDAsync_v2");
         G.cuMemcpyDtoH              = dlsym(G.lib, "cuMemcpyDtoH_v2");
         G.cuMemcpyDtoHAsync         = dlsym(G.lib, "cuMemcpyDtoHAsync_v2");
+        G.cuMemcpyDtoDAsync         = dlsym(G.lib, "cuMemcpyDtoDAsync_v2");
         G.cuStreamCreate            = dlsym(G.lib, "cuStreamCreate");
         G.cuStreamDestroy           = dlsym(G.lib, "cuStreamDestroy_v2");
         G.cuStreamSynchronize       = dlsym(G.lib, "cuStreamSynchronize");
@@ -208,6 +210,11 @@ bool qwen4_cuda_buf_download(void *dst, Qwen4DevPtr src, size_t bytes, Qwen4Stre
     if (!G.ready) return false;
     if (stream && G.cuMemcpyDtoHAsync) return G.cuMemcpyDtoHAsync(dst, src, bytes, stream) == 0;
     return G.cuMemcpyDtoH && G.cuMemcpyDtoH(dst, src, bytes) == 0;
+}
+
+bool qwen4_cuda_buf_copy(Qwen4DevPtr dst, Qwen4DevPtr src, size_t bytes, Qwen4Stream stream) {
+    if (!G.ready || !G.cuMemcpyDtoDAsync) return false;
+    return G.cuMemcpyDtoDAsync(dst, src, bytes, stream) == 0;
 }
 
 Qwen4Stream qwen4_cuda_stream_create(void) {

@@ -415,6 +415,12 @@ pub const Gpu = struct {
         try B.upload(d, std.mem.sliceAsBytes(data), self.stream);
     }
 
+    /// VRAM -> VRAM, n floats, ordered on the stream.
+    pub fn copy(self: *Gpu, dst: hal.DevPtr, src: hal.DevPtr, n: usize) !void {
+        try self.segEnd();
+        try B.copy(dst, src, n * 4, self.stream);
+    }
+
     /// Start of a device step: segments are numbered from here.
     pub fn stepBegin(self: *Gpu) void {
         self.segAbort(); // left open only by an error in the last step

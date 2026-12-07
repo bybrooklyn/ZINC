@@ -39,6 +39,7 @@ extern "c" fn qwen4_cuda_buf_alloc(bytes: usize) DevPtr;
 extern "c" fn qwen4_cuda_buf_free(ptr: DevPtr) void;
 extern "c" fn qwen4_cuda_buf_upload(dst: DevPtr, src: *const anyopaque, bytes: usize, s: Stream) bool;
 extern "c" fn qwen4_cuda_buf_download(dst: *anyopaque, src: DevPtr, bytes: usize, s: Stream) bool;
+extern "c" fn qwen4_cuda_buf_copy(dst: DevPtr, src: DevPtr, bytes: usize, s: Stream) bool;
 extern "c" fn qwen4_cuda_stream_create() Stream;
 extern "c" fn qwen4_cuda_graphs_available() bool;
 extern "c" fn qwen4_cuda_capture_begin(s: Stream) bool;
@@ -94,6 +95,10 @@ pub const Backend = struct {
     }
     pub fn download(dst: []u8, src: DevPtr, s: Stream) !void {
         if (!qwen4_cuda_buf_download(dst.ptr, src, dst.len, s)) return error.GpuTransferFailed;
+    }
+    /// VRAM -> VRAM, ordered on the stream.
+    pub fn copy(dst: DevPtr, src: DevPtr, bytes: usize, s: Stream) !void {
+        if (!qwen4_cuda_buf_copy(dst, src, bytes, s)) return error.GpuTransferFailed;
     }
     pub fn createStream() Stream {
         return qwen4_cuda_stream_create();

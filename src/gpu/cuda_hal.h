@@ -35,6 +35,7 @@ Qwen4DevPtr qwen4_cuda_buf_alloc(size_t bytes);
 void        qwen4_cuda_buf_free(Qwen4DevPtr ptr);
 bool        qwen4_cuda_buf_upload(Qwen4DevPtr dst, const void *src, size_t bytes, Qwen4Stream stream);
 bool        qwen4_cuda_buf_download(void *dst, Qwen4DevPtr src, size_t bytes, Qwen4Stream stream);
+bool        qwen4_cuda_buf_copy(Qwen4DevPtr dst, Qwen4DevPtr src, size_t bytes, Qwen4Stream stream);
 
 Qwen4Stream qwen4_cuda_stream_create(void);
 void        qwen4_cuda_stream_destroy(Qwen4Stream s);
