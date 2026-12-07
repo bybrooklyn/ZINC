@@ -328,6 +328,8 @@ export interface ApiChatCompletionRequest {
 	// Generation parameters
 	temperature?: number;
 	max_tokens?: number;
+	// ZInC: context window of the request, prompt plus reply
+	max_context?: number;
 	// Sampling parameters
 	dynatemp_range?: number;
 	dynatemp_exponent?: number;

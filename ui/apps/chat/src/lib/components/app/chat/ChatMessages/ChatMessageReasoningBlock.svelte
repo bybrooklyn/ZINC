@@ -49,6 +49,17 @@
 	});
 	const shimmerTitle = $derived(isPending && isStreaming);
 
+	// ZInC: the last lines of the reasoning under the closed header, live while it streams.
+	// Only the tail is looked at, so a long trace costs the same per token as a short one.
+	const PREVIEW_LINES = 3;
+	const PREVIEW_TAIL_CHARS = 600;
+	const preview = $derived.by(() => {
+		if (open || !section.content) return '';
+		const tail = section.content.slice(-PREVIEW_TAIL_CHARS);
+		const lines = tail.split('\n').filter((l) => l.trim() !== '');
+		return lines.slice(-PREVIEW_LINES).join('\n');
+	});
+
 	let scrollEl: HTMLDivElement | undefined = $state();
 
 	const SCROLL_BOTTOM_THRESHOLD_PX = REASONING_SCROLL_AT_BOTTOM_THRESHOLD_PX;
@@ -152,7 +163,29 @@
 	</div>
 </CollapsibleContentBlock>
 
+{#if preview}
+	<!-- ZInC: click opens the full trace, as the header does -->
+	<button
+		class="reasoning-preview -mt-1 mb-2 block w-full cursor-pointer border-l border-muted-foreground/25 pl-3 text-left text-caption leading-snug wrap-break-word whitespace-pre-wrap text-muted-foreground/70"
+		data-slot="zinc-reasoning-preview"
+		onclick={onToggle}
+		type="button"
+	>
+		{preview}
+	</button>
+{/if}
+
 <style>
+	.reasoning-preview {
+		/* the newest lines at the bottom, the oldest fading out at the top */
+		display: flex;
+		flex-direction: column;
+		justify-content: flex-end;
+		max-height: calc(3lh + 0.25rem);
+		overflow: hidden;
+		mask-image: linear-gradient(to bottom, transparent, black 45%);
+	}
+
 	.reasoning-content.is-clamped {
 		/* page zoom shrinks the viewport, keep the box inside it */
 		max-height: min(28rem, 50dvh);

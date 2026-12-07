@@ -20,7 +20,8 @@
 		ChatFormSystemMessageChip,
 		ChatFormToolsPopover,
 		DialogMcpResourcesBrowser,
-		ModelsSelector
+		ModelsSelector,
+		ZincThinkingLevel
 	} from '#lib/components/app/index.ts';
 	import {
 		CHAT_FORM_CONTROLS_EASE,
@@ -1162,15 +1163,9 @@
 					{/if}
 
 					{#if isModelSelectorShown && !deviceStore.isMobile}
-						<!-- the reasoning effort sits in the model picker, under the models -->
+						<!-- ZInC: the thinking level instead of the model picker (one model) -->
 						<div class="flex">
-							<ModelsSelector
-								bind:this={modelSelectorRef}
-								{disabled}
-								forceForegroundText
-								showReasoning
-								useGlobalSelection
-							/>
+							<ZincThinkingLevel {disabled} />
 						</div>
 					{/if}
 

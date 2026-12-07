@@ -1164,6 +1164,7 @@ export class ChatService {
 			enableThinking,
 			excludeReasoningFromContext,
 			frequency_penalty,
+			max_context,
 			max_tokens,
 			min_p,
 			onChunk,
@@ -1290,6 +1291,9 @@ export class ChatService {
 			// Set max_tokens to -1 (infinite) when explicitly configured as 0 or null
 			requestBody.max_tokens = max_tokens !== null && max_tokens !== 0 ? max_tokens : -1;
 		}
+
+		// ZInC: a context window for this request (the server enforces it)
+		if (max_context) requestBody.max_context = max_context;
 
 		if (dynatemp_range !== undefined) requestBody.dynatemp_range = dynatemp_range;
 

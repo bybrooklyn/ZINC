@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { ChatScreen, ChatTabs } from '#lib/components/app/index.ts';
+	import { ChatScreen, ChatTabs, ZincToolbar } from '#lib/components/app/index.ts';
 	import { NEW_CHAT_TAB_ID } from '#lib/constants/index.ts';
 	import { settingsStore, tabsStore } from '#lib/stores/index.ts';
 	import { page } from '$app/state';
@@ -32,5 +32,8 @@
 
 	<ChatScreen {showCenteredEmpty} />
 </div>
+
+<!-- ZInC: stats panel and model settings -->
+<ZincToolbar />
 
 {@render children?.()}

@@ -10,12 +10,16 @@ interface HeicToModule {
 }
 
 let modulePromise: Promise<HeicToModule> | null = null;
+const ZINC_NO_CDN = true;
 
 /**
  * Lazily load the heic-to decoder from the CDN and cache it
  * @returns Promise resolving to the heic-to module
  */
 function getHeicTo(): Promise<HeicToModule> {
+	// ZInC: the UI makes no calls off the server, so no HEIC decoder from the CDN
+	if (ZINC_NO_CDN) return Promise.reject(new Error('HEIC images are not supported'));
+
 	if (!modulePromise) {
 		modulePromise = import(/* @vite-ignore */ HEIC_TO_CDN_URL) as Promise<HeicToModule>;
 	}

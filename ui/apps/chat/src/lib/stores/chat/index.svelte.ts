@@ -485,6 +485,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		if (hasValue(currentConfig.max_tokens))
 			apiOptions.max_tokens = Number(currentConfig.max_tokens);
 
+		// ZInC: the server caps prompt plus reply at this many tokens
+		if (hasValue(currentConfig.zincMaxContext))
+			apiOptions.max_context = Number(currentConfig.zincMaxContext);
+
 		if (hasValue(currentConfig.dynatemp_range))
 			apiOptions.dynatemp_range = Number(currentConfig.dynatemp_range);
 

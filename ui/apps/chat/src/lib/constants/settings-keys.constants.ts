@@ -34,6 +34,8 @@ export const SETTINGS_KEYS = {
 	LIVE_MARKDOWN_PREVIEW: 'liveMarkdownPreview',
 	MAX_IMAGE_RESOLUTION: 'maxImageMPixels',
 	MAX_TOKENS: 'max_tokens',
+	// ZInC: the context window a request may use, sent as max_context
+	MAX_CONTEXT: 'zincMaxContext',
 	MCP_REQUEST_TIMEOUT_SECONDS: 'mcpRequestTimeoutSeconds',
 	// MCP
 	MCP_SERVERS: 'mcpServers',

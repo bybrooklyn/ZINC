@@ -6,7 +6,8 @@
 		ChatFormActionsAdd,
 		ChatFormActionSubmit,
 		ChatFormContextGauge,
-		ModelsSelector
+		ModelsSelector,
+		ZincThinkingLevel
 	} from '#lib/components/app/index.ts';
 	import {
 		CHAT_FORM_CONTROLS_FADE_MS,
@@ -199,14 +200,8 @@
 			class="flex items-center gap-0.5 md:mr-2 md:gap-1.5"
 		>
 			{#if showModelSelector}
-				<!-- the reasoning effort sits in the model picker, under the models -->
-				<ModelsSelector
-					bind:this={selectorModelRef}
-					{disabled}
-					forceForegroundText
-					showReasoning
-					useGlobalSelection
-				/>
+				<!-- ZInC: the thinking level instead of the model picker (one model) -->
+				<ZincThinkingLevel {disabled} />
 			{/if}
 
 			<!-- a phone shows the gauge pinned to the chat screen's top right instead -->

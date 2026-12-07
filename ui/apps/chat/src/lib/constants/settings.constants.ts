@@ -688,6 +688,14 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.INPUT
 			},
 			{
+				// ZInC
+				defaultValue: undefined,
+				help: 'Context window for each request, in tokens (prompt plus reply), up to the server limit. Empty: the server limit.',
+				key: SETTINGS_KEYS.MAX_CONTEXT,
+				label: 'Context window',
+				type: SettingsFieldType.INPUT
+			},
+			{
 				defaultValue: '',
 				help: 'The order at which samplers are applied, in simplified way. Default is "top_k;typ_p;top_p;min_p;temperature": top_k->typ_p->top_p->min_p->temperature',
 				key: SETTINGS_KEYS.SAMPLERS,
