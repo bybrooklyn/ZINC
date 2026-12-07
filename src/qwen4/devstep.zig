@@ -57,7 +57,7 @@ pub const Dev = struct {
     host_xl: []f32,
     host_y: []f32,
     pinned: [2]hal.HostRing = .{ .{}, .{} }, // page-locked memory behind host_xl, host_y
-    k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, rms_q: hal.Func, rank_q: hal.Func, mix_q: hal.Func, silu_q: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
+    k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, inject_raw: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, head1: hal.Func, rms_q: hal.Func, rank_q: hal.Func, mix_q: hal.Func, silu_q: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
@@ -163,6 +163,7 @@ pub const Dev = struct {
             .rank = try gpu.func("k_rank_act"),
             .mix = try gpu.func("k_mix"),
             .inj_act = try gpu.func("k_inject_act"),
+            .inject_raw = try gpu.func("k_inject_raw"),
             .inject = try gpu.func("k_inject"),
             .conv = try gpu.func("k_gdn_conv"),
             .l2 = try gpu.func("k_l2norm"),
@@ -382,11 +383,7 @@ pub const Dev = struct {
             var p3 = [_]?*anyopaque{ &normed, &gate, &x, &hh, &hcc, &one };
             try d.gpu.launch(d.k.mix, grid(H), .{ 256, 1, 1 }, 0, &p3);
         }
-        if (with_inject) {
-            var inj = d.inj;
-            var p4 = [_]?*anyopaque{ &inj, &hcc, &one };
-            try d.gpu.launch(d.k.inj_act, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p4);
-        }
+        // the inject weights' activation happens in inject (k_inject_raw)
     }
 
     /// The shared expert of x (d.xl): d.shy and its gate's input d.scale.
@@ -416,9 +413,8 @@ pub const Dev = struct {
         var inj = d.inj;
         var H: u32 = @intCast(c.hidden_size);
         var hc: u32 = @intCast(c.hc_count);
-        var one: u32 = 1;
-        var p = [_]?*anyopaque{ &streams, &y, &inj, &H, &hc, &one };
-        try d.gpu.launch(d.k.inject, grid(H * hc), .{ 256, 1, 1 }, 0, &p);
+        var p = [_]?*anyopaque{ &streams, &y, &inj, &H, &hc };
+        try d.gpu.launch(d.k.inject_raw, grid(H * hc), .{ 256, 1, 1 }, 0, &p);
     }
 
     fn gdnLayer(d: *Dev, c: anytype, g: anytype, gd: GdnDev) !void {

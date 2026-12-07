@@ -714,3 +714,10 @@ extern "C" __global__ void k_silu_mul_q(float *gt, const float *u, signed char *
     unsigned b0 = g * 64;
     put64q(gt, xq, xs, b0, lane, siluf(gt[b0 + lane]) * u[b0 + lane], siluf(gt[b0 + 32 + lane]) * u[b0 + 32 + lane]);
 }
+
+// k_inject_act then k_inject for one token: streams[s][j] += 2 sigmoid(raw[s] / hc) * y[j]
+extern "C" __global__ void k_inject_raw(float *streams, const float *y, const float *raw, unsigned H, unsigned hc) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= H * hc) return;
+    streams[i] += 2.f * sigm(raw[i / H] / hc) * y[i % H];
+}
