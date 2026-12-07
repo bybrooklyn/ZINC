@@ -39,6 +39,13 @@ pub fn write(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, manifest_raw: 
     try af.replace(io);
 }
 
+/// Drop the stamp (a verify starts with this, so a failed one leaves the package unloadable).
+pub fn remove(io: std.Io, dir: []const u8) !void {
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, "{s}/" ++ file_name, .{dir});
+    std.Io.Dir.cwd().deleteFile(io, path) catch |e| if (e != error.FileNotFound) return e;
+}
+
 /// Refuse the package unless its stamp matches what is on disk.
 pub fn check(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, manifest_raw: []const u8, m: *const mf.Manifest) !void {
     var pb: [std.fs.max_path_bytes]u8 = undefined;

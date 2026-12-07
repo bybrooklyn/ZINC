@@ -247,6 +247,18 @@ test "zir: verify writes a stamp; a missing, stale or damaged stamp is refused" 
     // a damaged stamp
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f.path("pkg/" ++ stamp.file_name), .data = "zir-stamp 1\ngarbage\n" });
     try testing.expectError(error.StaleStamp, stamp.check(io, gpa, dir, pkg.raw, m));
+    // a flipped byte that keeps size and mtime: only a verify sees it, and that drops the stamp
+    _ = try zv.verify(io, gpa, dir, null);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, s0, a, .unlimited);
+    const before = try std.Io.Dir.cwd().statFile(io, s0, .{});
+    bytes[bytes.len / 2] ^= 1;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = s0, .data = bytes });
+    const sf2 = try std.Io.Dir.cwd().openFile(io, s0, .{ .mode = .read_write });
+    try sf2.setTimestamps(io, .{ .modify_timestamp = .{ .new = before.mtime } });
+    sf2.close(io);
+    try stamp.check(io, gpa, dir, pkg.raw, m);
+    try testing.expectError(error.HashMismatch, zv.verify(io, gpa, dir, null));
+    try testing.expectError(error.NotVerified, stamp.check(io, gpa, dir, pkg.raw, m));
 }
 
 /// Parse the built manifest, change it with `edit`, and expect mf.parse to refuse it.
