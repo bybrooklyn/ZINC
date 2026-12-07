@@ -178,6 +178,7 @@ const App = struct {
     health: ?anyerror!transport.Health = null,
     next_health_ms: i64 = 0,
     model_requested: bool = false,
+    external_server: bool = false,
     layer_page: usize = 0,
     expanded_layer: ?u32 = null,
     expert_page: usize = 0,
@@ -192,7 +193,9 @@ const App = struct {
         self.health = null;
     }
 
+    /// A server started here, or one already answering on the configured port.
     fn serverActive(self: *App) bool {
+        if (self.external_server and !self.work.job(.server).running()) return true;
         return self.work.job(.server).running() and
             !self.work.job(.server).cancel.load(.acquire) and
             self.work.server_listening.load(.acquire);
@@ -203,26 +206,34 @@ const App = struct {
     }
 
     fn tick(self: *App) void {
-        const active = self.serverActive();
+        const owned = self.work.job(.server).running();
         const health_job = self.work.job(.health);
-        if (!active) {
-            health_job.stop();
-            self.clearHealth();
-            self.model_requested = false;
-            if (!self.work.job(.server).running()) {
-                self.work.job(.chat).stop();
-                self.work.job(.placement).stop();
+        if (!owned) {
+            const text = std.mem.sliceTo(&self.settings.port, 0);
+            const port = std.fmt.parseInt(u16, text, 10) catch 0;
+            if (port != 0 and port != self.work.server_port and !health_job.running()) {
+                self.external_server = false;
+                self.work.server_port = port;
             }
-        }
+        } else self.external_server = false;
         if (health_job.running()) return;
 
         if (self.work.health_result) |result| {
             self.clearHealth();
             self.health = result;
             self.work.health_result = null;
-            if (!active) self.clearHealth();
+            self.external_server = !owned and if (result) |value| value == .ready else |_| false;
         }
-        if (!active or self.requestBusy()) return;
+        if (!self.serverActive()) {
+            if (owned) self.clearHealth();
+            self.model_requested = false;
+            if (!owned) {
+                self.work.job(.chat).stop();
+                self.work.job(.placement).stop();
+            }
+        }
+        if (self.requestBusy()) return;
+        if (owned and !self.serverActive()) return;
         const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
         if (now >= self.next_health_ms) {
             self.next_health_ms = now + 1000;
@@ -919,7 +930,7 @@ const App = struct {
     }
 
     fn drawReport(self: *App, report: protocol.Placement.Report) void {
-        dvui.label(@src(), "Model pack size   {Bi:.2}", .{report.model.value.file_bytes}, .{ .padding = .{}, .margin = .{ .h = 16 } });
+        dvui.label(@src(), "Model weight files   {Bi:.2}", .{report.model.value.file_bytes}, .{ .padding = .{}, .margin = .{ .h = 16 } });
         heading(@src(), "Expert payload by placement");
         totals(@src(), report.by_placement);
         heading(@src(), "Expert tensor payload by layout");
@@ -975,8 +986,8 @@ const App = struct {
                     .font = dvui.themeGet().font_body.withSize(11),
                     .color_text = .{ .color = muted() },
                 });
-                details.format("{s}   {s}   {d} bits   {d} × {d}   {Bi:.2}", .{
-                    tensor.proj, tensor.layout, tensor.bits, tensor.rows, tensor.cols, tensor.bytes,
+                details.format("{s}   {s}   {s}   {d} bits   {d} × {d}   {Bi:.2}", .{
+                    tensor.proj, tensor.placement orelse expert.placement, tensor.layout, tensor.bits, tensor.rows, tensor.cols, tensor.bytes,
                 }, .{});
                 details.deinit();
             }
