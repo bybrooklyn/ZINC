@@ -37,8 +37,8 @@ pub const PleState = struct {
 pub fn step(c: *const Config, st: *State, p: *const Ple, ps: *PleState, token: u32) void {
     const H = c.hidden_size;
     gather(c, st, p, ps, token, st.ple_emb);
-    st.matvec(p.key, st.ple_emb, st.ple_a);
-    st.matvec(p.value, st.ple_emb, st.y[0..H]);
+    // one GPU round trip for both (same input)
+    st.matvecs(&.{ p.key, p.value }, st.ple_emb, &.{ st.ple_a, st.y[0..H] });
     core(c, p, ps, st.streams, st.ple_a, st.y[0..H], st.ple_b);
 }
 
