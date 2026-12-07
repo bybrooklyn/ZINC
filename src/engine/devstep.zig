@@ -839,6 +839,12 @@ pub const Dev = struct {
             return null;
         }
         try gpu.mvDev(model.lm_head, d.xl, d.logits);
+        if (d.xc) |x| if (x.n_pending > 0) { // converted while the lm_head runs
+            try gpu.segEnd();
+            const t0 = Gpu.now();
+            x.prepFills();
+            st.step_prof.fill += Gpu.now() - t0;
+        };
         if (ga) |a| try a.send();
         try gpu.get(st.logits, d.logits);
         try d.streamsOut(st);

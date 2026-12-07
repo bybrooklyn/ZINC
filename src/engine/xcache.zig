@@ -41,7 +41,9 @@ pub const XCache = struct {
     as: Ptr, // [max_hits][I/64] f32
     yk: Ptr, // [max_hits][H] f32
     yg: Ptr, // [H] f32
-    rowbuf: []u8,
+    rowbuf: []u8, // [fills_per_token][slot_bytes], page-locked if it can be (async uploads)
+    pin: hal.HostRing = .{},
+    n_staged: usize = 0, // pending fills converted into rowbuf already (prepFills)
     k: [5]hal.Func,
     hits: u64 = 0,
     lookups: u64 = 0,
@@ -89,7 +91,10 @@ pub const XCache = struct {
         x.as = try gpu.allocF32(max_hits * inter / 64);
         x.yk = try gpu.allocF32(max_hits * hidden);
         x.yg = try gpu.allocF32(hidden);
-        x.rowbuf = try gpa.alloc(u8, slot_bytes);
+        x.rowbuf = if (hal.Backend.allocHostRing(fills_per_token * slot_bytes)) |r| blk: {
+            x.pin = r;
+            break :blk @as([*]u8, @ptrCast(r.host_ptr.?))[0 .. fills_per_token * slot_bytes];
+        } else |_| try gpa.alloc(u8, fills_per_token * slot_bytes);
         x.k = .{ try gpu.func("k_xc_mv"), try gpu.func("k_xc_act"), try gpu.func("k_xc_sum"), try gpu.func("k_add"), try gpu.func("k_route") };
         @memset(x.slot_of, -1);
         @memset(x.owner, -1);
@@ -108,7 +113,10 @@ pub const XCache = struct {
         x.gpa.free(x.owner);
         x.gpa.free(x.used);
         x.gpa.free(x.misses);
-        x.gpa.free(x.rowbuf);
+        if (x.pin.host_ptr != null) {
+            hal.Backend.syncStream(x.gpu.stream) catch {}; // (an upload may still read it)
+            hal.Backend.freeHostRing(&x.pin);
+        } else x.gpa.free(x.rowbuf);
         x.gpa.destroy(x);
     }
 
@@ -120,8 +128,10 @@ pub const XCache = struct {
         }
         const p = try hal.Backend.alloc(x.experts * x.slot_bytes);
         errdefer hal.Backend.free(p);
-        for (0..x.experts) |e| try x.fillAt(p + e * x.slot_bytes, &bp.gu[e], &bp.dn[e]);
-        try hal.Backend.syncStream(x.gpu.stream);
+        for (0..x.experts) |e| {
+            try x.fillAt(p + e * x.slot_bytes, &bp.gu[e], &bp.dn[e], x.rowbuf[0..x.slot_bytes]);
+            try hal.Backend.syncStream(x.gpu.stream); // before rowbuf is written again
+        }
         x.res[li] = p;
     }
 
@@ -144,6 +154,7 @@ pub const XCache = struct {
     pub fn beginToken(x: *XCache) void {
         x.fills_left = fills_per_token;
         x.n_pending = 0; // left by a failed step: its slots stay empty
+        x.n_staged = 0;
     }
 
     /// After a miss: on the expert's second miss, put it in the layer's least recently used slot.
@@ -174,12 +185,24 @@ pub const XCache = struct {
         x.n_pending += 1;
     }
 
+    /// Convert the queued experts now (while the GPU runs the lm_head); flushFills uploads.
+    pub fn prepFills(x: *XCache) void {
+        for (x.pending[x.n_staged..x.n_pending], x.n_staged..) |p, i| x.convert(&p.bp.gu[p.e], &p.bp.dn[p.e], x.buf(i));
+        x.n_staged = x.n_pending;
+    }
+
+    fn buf(x: *XCache, i: usize) []u8 {
+        return x.rowbuf[i * x.slot_bytes ..][0..x.slot_bytes];
+    }
+
     /// After the step (outside any graph segment): upload the queued experts and only then
     /// let lookups find them.
     pub fn flushFills(x: *XCache) !void {
         defer x.n_pending = 0;
-        for (x.pending[0..x.n_pending]) |p| {
-            try x.fillAt(x.pool + p.slot * x.slot_bytes, &p.bp.gu[p.e], &p.bp.dn[p.e]);
+        defer x.n_staged = 0;
+        x.prepFills();
+        for (x.pending[0..x.n_pending], 0..) |p, i| {
+            try hal.Backend.upload(x.pool + p.slot * x.slot_bytes, x.buf(i), x.gpu.stream);
             x.fills += 1;
             x.owner[p.slot] = @intCast(p.e);
             x.slot_of[p.li * x.experts + p.e] = @intCast(p.slot);
@@ -187,12 +210,16 @@ pub const XCache = struct {
     }
 
     /// Convert one expert to 4-bit rows and upload it to dst.
-    fn fillAt(x: *XCache, dst: Ptr, gu: *const bpx.XMat, dn: *const bpx.XMat) !void {
+    fn fillAt(x: *XCache, dst: Ptr, gu: *const bpx.XMat, dn: *const bpx.XMat, b: []u8) !void {
+        x.convert(gu, dn, b);
+        try hal.Backend.upload(dst, b, x.gpu.stream);
+    }
+
+    fn convert(x: *XCache, gu: *const bpx.XMat, dn: *const bpx.XMat, b: []u8) void {
         var at: usize = 0;
-        at += rows(gu, 2 * x.inter, x.hidden, x.rowbuf[at..]);
-        at += rows(dn, x.hidden, x.inter, x.rowbuf[at..]);
+        at += rows(gu, 2 * x.inter, x.hidden, b[at..]);
+        at += rows(dn, x.hidden, x.inter, b[at..]);
         std.debug.assert(at == x.slot_bytes);
-        try hal.Backend.upload(dst, x.rowbuf, x.gpu.stream);
     }
 
     /// Run the hits (slots and weights, at most max_hits) on x, whose int8 copy is xq/xs;
