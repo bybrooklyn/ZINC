@@ -1,6 +1,6 @@
 # 03 — Quantization format
 
-**Built (2026-12-06):** experts only, uniform: gate_up 3-bit BP3 (the bitplane identity below), down 4-bit Q4, 128-weight groups, fitted scales weighted by `q4z calib` importance, in an experts file (`Q4ZB`, `src/qwen4/bpx.zig`) beside the BF16 checkpoint. 12.97 GiB, KL 0.108 vs BF16. No 2.67-bit tier, no per-expert allocation, no 6-bit trunk (the trunk is bf16, or int8 in VRAM), no `.qpk`. The rest of this doc is the plan.
+**Built (2026-12-06):** experts only, uniform: gate_up 3-bit BP3 (the bitplane identity below), down 4-bit Q4, 128-weight groups, fitted scales weighted by `q4z calib` importance, in an experts file (`Q4ZB`, `src/qwen4/bpx.zig`) beside the BF16 checkpoint. 12.97 GiB, KL 0.108 vs BF16. No 2.67-bit tier, no per-expert allocation, no 6-bit trunk (the trunk is bf16, or int8 in VRAM), no `.qpk`. **Since (2026-12-07):** the ZIR package (docs/23) replaces the pack idea: a manifest plus content-addressed shards holding the experts file, the trunk (raw, or `q8r64` rows the GPU uploads as they are), optional vision and MTP parts, and the PLE tables raw or in row codecs (q8g128 / q4g32, `src/quant/rowq.zig`; 0.65% / 8.1% relative RMS error on real rows; q4 waits for a real-model quality check). Tested on synthetic inputs, not yet built from the real model. The rest of this doc is the plan.
 
 ## Level counts: what is actually achievable
 
@@ -78,7 +78,7 @@ Anti-pattern, recorded so we do not do it: a 2026 study allocated precision by r
 
 ## Pack layout (`.qpk`)
 
-*Superseded 2026-12-06: `q4z pack` still writes this, but the engine cannot load it and its quality was never measured.*
+*Superseded 2026-12-06: `q4z pack` still writes this, but the engine cannot load it and its quality was never measured. The package the engine loads is ZIR (docs/23).*
 
 ```
 header (device-neutral; per-machine fingerprint and autotune live in <pack>.qprof)
@@ -104,7 +104,7 @@ Group size is 128 along the reduction dimension; scales are plain fp16 per group
 
 ## Tensor-level plan
 
-*Plan. Built: experts 12.97 GiB (BP3 + Q4); everything else BF16 from the checkpoint; no MTP block (not in the checkpoint).*
+*Plan. Built: experts 12.97 GiB (BP3 + Q4); everything else BF16 from the checkpoint (int8 per 64 in VRAM when bf16 does not fit). The MTP block is not in this checkpoint; the base model's head is a separate BF16 file (`q4z pull --mtp`, 1.7 GB). Estimated text-only ZIR package (docs/23): 54.3 GiB with BF16 PLE, 37.6 with q8r64, 35.5 / 26.9 with q8g128 / q4g32.*
 
 | Tensor | Bits | Layout | Params | GB |
 |---|---|---|---|---|
