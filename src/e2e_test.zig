@@ -37,8 +37,8 @@ const Server = struct {
     target: zinc.running.Target,
 };
 
-/// `zn serve` on the tiny model, up and answering /health.
-fn start(io: std.Io, a: std.mem.Allocator, root: []const u8) !Server {
+/// The tiny model with the byte tokenizer in ROOT/model.
+fn modelDir(io: std.Io, a: std.mem.Allocator, root: []const u8) ![]const u8 {
     const dir = try std.fmt.allocPrint(a, "{s}/model", .{root});
     try std.Io.Dir.cwd().createDirPath(io, dir);
     const files = .{ .{ "config.json", zinc.engine.testdata.config }, .{ "model.safetensors", zinc.engine.testdata.model } };
@@ -46,6 +46,12 @@ fn start(io: std.Io, a: std.mem.Allocator, root: []const u8) !Server {
     var tj: std.Io.Writer.Allocating = .init(a);
     try tokenizerJson(&tj.writer);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/tokenizer.json", .{dir}), .data = tj.written() });
+    return dir;
+}
+
+/// `zn serve` on the tiny model, up and answering /health.
+fn start(io: std.Io, a: std.mem.Allocator, root: []const u8) !Server {
+    const dir = try modelDir(io, a, root);
     const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
     try std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/.zinc", .{home}));
     const port = try freePort();
@@ -134,4 +140,46 @@ test "zn chat uses a running server; zn status and zn stop" {
     so.clearRetainingCapacity();
     try t.expectEqual(@as(u8, 1), try zinc.ctl.status(io, a, s.target, &so.writer));
     try t.expect(std.mem.indexOf(u8, so.written(), "not running") != null);
+}
+
+// `zn eval --dry --local` twice: it starts and stops its own server, runs every category
+// (coding through the sandbox), saves a JSON line each time, and the second compares.
+test "zn eval against the tiny model, end to end" {
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const dir = try modelDir(io, a, root);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, home);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const data = try std.fmt.allocPrint(a, "{s}/evals", .{cwd_buf[0..try std.Io.Dir.cwd().realPath(io, &cwd_buf)]});
+    const argv = [_][]const u8{ zn_exe, "eval", "--dry", "--local", dir, "--serve", "--gpu off --threads 1 --ctx 16384 --sessions 1", "--data", data, "--compare" };
+    var outs: [2][]const u8 = undefined;
+    for (&outs) |*o| {
+        const r = try std.process.run(a, io, .{ .argv = &argv, .environ_map = &env, .timeout = .{ .duration = .{ .raw = .fromSeconds(300), .clock = .awake } } });
+        o.* = r.stdout;
+        if (r.term != .exited or r.term.exited != 0) std.debug.print("zn eval:\n{s}{s}\n", .{ r.stdout, r.stderr });
+        try t.expect(r.term == .exited and r.term.exited == 0);
+        for ([_][]const u8{ "coding", "tools", "recall_1k", "math", "saved to" }) |w| try t.expect(std.mem.indexOf(u8, r.stdout, w) != null);
+        try t.expect(std.mem.indexOf(u8, r.stdout, "ERROR") == null);
+    }
+    try t.expect(std.mem.indexOf(u8, outs[0], "no earlier valid run") != null);
+    // greedy on the same server build: nothing flips
+    try t.expect(std.mem.indexOf(u8, outs[1], "lost 0, gained 0") != null);
+    try t.expect(std.mem.indexOf(u8, outs[1], "REGRESSION") == null);
+    const body = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/.zinc/evals/dry.jsonl", .{home}), a, .limited(1 << 20));
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, body, "\n"));
+    const rec = try std.json.parseFromSliceLeaky(zinc.eval_record.Record, a, body[0..std.mem.indexOfScalar(u8, body, '\n').?], .{ .ignore_unknown_fields = true });
+    try t.expect(rec.valid);
+    try t.expectEqual(@as(usize, 4), rec.cats.len);
+    try t.expectEqual(@as(usize, 3), rec.cats[0].n); // coding: 3 items scored in the sandbox
+    try t.expect(rec.commit.len > 0);
 }
