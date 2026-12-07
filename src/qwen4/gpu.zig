@@ -122,10 +122,8 @@ pub const Gpu = struct {
 
     pub fn deinit(self: *Gpu) void {
         prof.report();
-        if (self.bcap > 0) {
-            B.free(self.bq);
-            B.free(self.bs);
-        }
+        B.free(self.bq); // (0 is a no-op)
+        B.free(self.bs);
         if (prof.on) for (self.xslots[0..self.n_xslots]) |x| std.debug.print("xslot cols {d}\n", .{x.cols});
         for (self.xslots[0..self.n_xslots]) |x| {
             B.free(x.xq);
@@ -535,10 +533,12 @@ pub const Gpu = struct {
             // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
             const need = n * m.cols;
             if (need > self.bcap) {
-                if (self.bcap > 0) {
-                    B.free(self.bq);
-                    B.free(self.bs);
-                }
+                // freed and zeroed first: a failed alloc below leaves nothing freed twice
+                B.free(self.bq);
+                B.free(self.bs);
+                self.bq = 0;
+                self.bs = 0;
+                self.bcap = 0;
                 self.bq = try B.alloc(need);
                 self.bs = try B.alloc(need / 64 * 4);
                 self.bcap = need;
@@ -572,7 +572,9 @@ pub const Gpu = struct {
         }
         if (self.n_xslots == self.xslots.len) return null;
         const sl = &self.xslots[self.n_xslots];
-        sl.* = .{ .src = x, .cols = cols, .xq = try B.alloc(cols), .xs = try B.alloc(cols / 64 * 4) };
+        const xq = try B.alloc(cols);
+        errdefer B.free(xq);
+        sl.* = .{ .src = x, .cols = cols, .xq = xq, .xs = try B.alloc(cols / 64 * 4) };
         self.n_xslots += 1;
         return sl;
     }
