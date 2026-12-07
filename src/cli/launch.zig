@@ -4,7 +4,7 @@ const http = @import("../server/http.zig");
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 
-pub const Agent = enum { claude, codex, pi, hermes };
+pub const Agent = enum { claude, codex, pi, hermes, opencode };
 
 pub const LaunchSpec = struct {
     binary: [:0]const u8,
@@ -27,6 +27,11 @@ pub fn specFor(agent: Agent) LaunchSpec {
         .pi => .{
             .binary = "pi",
             .env_hint = "OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=q4z",
+            .default_url = "http://127.0.0.1:8080/v1",
+        },
+        .opencode => .{
+            .binary = "opencode",
+            .env_hint = "OPENCODE_CONFIG_CONTENT='{\"provider\":{\"q4z\":...}}'",
             .default_url = "http://127.0.0.1:8080/v1",
         },
         .hermes => .{
@@ -80,6 +85,32 @@ fn codexArgs(io: std.Io, a: std.mem.Allocator, port: u16) ![]const []const u8 {
         try list.appendSlice(a, &.{ "-c", try std.fmt.allocPrint(a, "mcp_servers.{s}.enabled=false", .{name}) });
     }
     return list.items;
+}
+
+/// opencode settings for q4z: an OpenAI-compatible provider pointing here as the model, and
+/// the user's MCP servers (from ~/.config/opencode/opencode.json) switched off.
+fn opencodeConfig(io: std.Io, a: std.mem.Allocator, port: u16) ![:0]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "{{\"model\":\"q4z/{s}\",\"provider\":{{\"q4z\":{{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"q4z (local)\",\"options\":{{\"baseURL\":\"http://127.0.0.1:{d}/v1\",\"apiKey\":\"q4z\"}},\"models\":{{\"{s}\":{{\"name\":\"Qwen4-35B-A3B (q4z)\",\"limit\":{{\"context\":32768,\"output\":8192}}}}}}}}}}", .{ http.model_id, port, http.model_id });
+    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const path = try std.fmt.allocPrint(a, "{s}/.config/opencode/opencode.json", .{home});
+    if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20))) |raw| {
+        if (std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{})) |v| {
+            if (v == .object) if (v.object.get("mcp")) |m| if (m == .object and m.object.count() > 0) {
+                try out.appendSlice(a, ",\"mcp\":{");
+                var it = m.object.iterator();
+                var first = true;
+                while (it.next()) |kv| {
+                    if (!first) try out.append(a, ',');
+                    first = false;
+                    try out.print(a, "\"{s}\":{{\"enabled\":false}}", .{kv.key_ptr.*});
+                }
+                try out.append(a, '}');
+            };
+        } else |_| {}
+    } else |_| {}
+    try out.append(a, '}');
+    return out.toOwnedSliceSentinel(a, 0);
 }
 
 /// Names of the `[mcp_servers.NAME]` tables in a Codex config.
@@ -165,6 +196,10 @@ pub fn runAgent(
         url_buf[u.len] = 0;
         _ = setenv("OPENAI_BASE_URL", @ptrCast(&url_buf), 1);
         _ = setenv("OPENAI_API_KEY", "q4z", 1);
+        if (agent == .opencode) {
+            const cfg = try opencodeConfig(io, arena.allocator(), port);
+            _ = setenv("OPENCODE_CONFIG_CONTENT", cfg.ptr, 1);
+        }
     }
 
     var argv = try alloc.alloc(?[*:0]const u8, passthru.items.len + 2);
@@ -194,4 +229,14 @@ test "LaunchSpec returns exact OpenAI/Anthropic endpoints per agent" {
     const names = try mcpServers(arena.allocator(), "[mcp_servers.rea]\nurl = 1\n[mcp_servers.blender]\n[mcp_servers.blender.env]\nX = 1\n[other]\n");
     try std.testing.expectEqual(@as(usize, 2), names.len);
     try std.testing.expectEqualStrings("blender", names[1]);
+}
+
+test "the opencode config is valid JSON with a q4z provider as the model" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg = try opencodeConfig(std.testing.io, a, 8080);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, cfg, .{});
+    try std.testing.expectEqualStrings("q4z/" ++ http.model_id, v.object.get("model").?.string);
+    try std.testing.expect(v.object.get("provider").?.object.get("q4z") != null);
 }
