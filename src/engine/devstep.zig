@@ -227,6 +227,8 @@ pub const Dev = struct {
         }
         if (d.ad) |a| a.deinit();
         if (d.vf) |v| v.deinit(d);
+        // int8 slots are found by buffer address: none may outlive the buffers freed here
+        d.gpu.dropSlots();
         d.pf.free(d);
         d.freeChunk();
         if (d.scr != 0) d.gpu.freeDev(d.scr);
