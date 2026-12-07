@@ -103,8 +103,8 @@ pub const Slots = struct {
         if (best == null and self.sessions[i] != null) self.evict(i);
         if (self.sessions[i] == null) self.sessions[i] = try self.make();
         self.clock += 1;
-        self.active = i;
         self.take();
+        self.active = i;
         self.stats[i].used = self.clock;
         self.lock.unlock();
         const s = &self.sessions[i].?;
@@ -121,6 +121,9 @@ pub const Slots = struct {
         const i = self.active orelse return;
         self.record(i);
         self.enforce(i, 0);
+        self.take();
+        self.active = null;
+        self.lock.unlock();
     }
 
     fn make(self: *Slots) !Session {
@@ -152,8 +155,8 @@ pub const Slots = struct {
     fn evict(self: *Slots, i: usize) void {
         self.sessions[i].?.deinit();
         self.sessions[i] = null;
-        if (self.active == i) self.active = null;
         self.take();
+        if (self.active == i) self.active = null;
         defer self.lock.unlock();
         const st = self.stats[i];
         self.retired.gen += st.gen;
@@ -187,6 +190,12 @@ pub const Slots = struct {
 
     fn take(self: *Slots) void {
         while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    pub fn processing(self: *Slots) ?usize {
+        self.take();
+        defer self.lock.unlock();
+        return self.active;
     }
 
     /// The slots and totals as JSON fields (no braces), for /health.

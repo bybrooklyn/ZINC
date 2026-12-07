@@ -17,6 +17,8 @@ pub const Session = struct {
         tokens: usize = 0,
         first_ns: u64 = 0,
         last_ns: u64 = 0,
+        prompt_ns: u64 = 0,
+        work_ns: u64 = 0,
 
         fn record(self: *GenerationUsage, now: u64) void {
             if (self.tokens == 0) self.first_ns = now;
@@ -182,6 +184,7 @@ pub const Session = struct {
             if (d.accept) |accept| sink = .{ .ctx = d.ctx, .f = accept };
         }
         const pos0 = self.st.pos;
+        const prompt_start = self.usageNow();
         var logits = (self.model.prefillFed(&self.st, prompt[start..], true, self.output, sink) catch |e| {
             if (e == error.ClientDisconnected or e == error.SocketWriteFailed) {
                 // every finished chunk left a consistent state: keep it, so the client's retry
@@ -192,6 +195,7 @@ pub const Session = struct {
             }
             return e;
         }).?;
+        if (self.generation_usage) |usage| usage.prompt_ns = self.generationNow() - prompt_start;
         try self.history.appendSlice(self.gpa, prompt[start..]);
         if (self.snap == null) self.snap = try Snapshot.init(self.gpa, &self.st);
         try self.snap.?.save(&self.st);
@@ -222,7 +226,8 @@ pub const Session = struct {
         }
         var produced: usize = 0;
         self.truncated = false;
-        defer self.truncated = produced >= budget;
+        defer self.truncated = budget != 0 and produced >= budget;
+        var work_start = self.usageNow();
         while (produced < budget) {
             const sample_start = self.st.decodeNow();
             const index = try sampler.sample(alloc, logits, params, self.prng.random());
@@ -233,7 +238,7 @@ pub const Session = struct {
             if (stop_id) |s| {
                 if (next == s) break;
             }
-            if (self.generation_usage) |usage| usage.record(self.generationNow());
+            self.recordWork(work_start);
             on_token(ctx, next) catch |e| {
                 if (e == error.StopSequence) break; // the client's stop string: a normal end
                 return e;
@@ -241,6 +246,7 @@ pub const Session = struct {
             produced += 1;
             self.tokens_generated += 1;
             if (produced == budget) break;
+            work_start = self.usageNow();
             self.st.decode_profile = self.decode_profile;
             logits = (try self.model.stepWithOutput(&self.st, next, true, self.output)).?;
             try self.history.append(self.gpa, next);
@@ -282,10 +288,11 @@ pub const Session = struct {
         ctx: anytype,
         comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
     ) !usize {
+        const first_start = self.usageNow();
         const index = try sampler.sample(alloc, first_logits, params, self.prng.random());
         var last = if (self.output) |o| o.ids[index] else index;
         if (self.isStop(last, stop_id)) return 0;
-        if (self.generation_usage) |usage| usage.record(self.generationNow());
+        self.recordWork(first_start);
         var cap = @min(options.max_draft, budget - 2);
         if (self.st.dev != null) cap = @min(cap, verify_dev.Verify.maxTokens(&self.st) - 1);
         const V = self.model.cfg.vocab_size;
@@ -306,6 +313,7 @@ pub const Session = struct {
         self.st.decode_profile = self.decode_profile;
         var gate: Gate = .{};
         while (produced < budget) {
+            const work_start = self.usageNow();
             const round_start = self.st.decodeNow();
             const out = tokens[1..][0..@min(cap, budget - produced - 1)];
             const history_len = self.history.items.len;
@@ -352,6 +360,7 @@ pub const Session = struct {
                 if (d.observe) |observe| observe(d.ctx, round.accepted, proposed);
                 gate.score(options, round.accepted, proposed);
             }
+            if (self.generation_usage) |usage| usage.work_ns += self.generationNow() - work_start;
             for (tokens[1 .. round.consumed + 1]) |token| {
                 if (self.isStop(token, stop_id)) return produced;
                 if (self.generation_usage) |usage| usage.record(generated_at);
@@ -363,6 +372,18 @@ pub const Session = struct {
             }
         }
         return produced;
+    }
+
+    fn usageNow(self: *const Session) u64 {
+        return if (self.generation_usage != null) self.generationNow() else 0;
+    }
+
+    fn recordWork(self: *Session, start: u64) void {
+        if (self.generation_usage) |usage| {
+            const now = self.generationNow();
+            usage.work_ns += now - start;
+            usage.record(now);
+        }
     }
 
     fn decodeElapsed(self: *const Session, start: u64) u64 {
