@@ -11,6 +11,9 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_EXPERTS_RAM` | `0`: keep the experts file mapped; `1`: copy it into anonymous RAM even on a small machine. Default: copy when `mlock` fails and available RAM (cgroup limit included) >= file + 4 GB. |
 | `ZINC_NO_MLOCK` | Do not try to lock the experts in RAM. |
 | `ZINC_GPU_WEIGHTS` | `bf16` or `q8` for the trunk in VRAM; default int8 when bf16 does not fit. |
+| `ZINC_GPU_EXACT` | With int8 weights, classes kept bf16 (default `gdn_ab,hyper_inj`; `none`). Classes: `lm_head mixer hyper_down hyper_up hyper_inj gdn_ab gdn_qkv gdn_z gdn_out attn shared ple`, groups `hyper gdn gdn_rest`. |
+| `ZINC_GPU_FINE` | Classes as int8 with a scale per `ZINC_GPU_FINE_GROUP` (16, 32 default, 64) and float activations (default `hyper_down,hyper_up`; `none`). |
+| `ZINC_GPU_SIZES` | Print each class's VRAM bytes as int8, fine int8 and bf16. |
 | `ZINC_GPU_ACT8` | `0`: float activations into the int8 matvecs (default int8, per 64). |
 | `ZINC_NO_DEVSTEP` | Decode with host copies per matvec instead of the GPU-resident trunk. |
 | `ZINC_NO_DEVPREFILL` | Prefill on the host path. |
@@ -25,7 +28,6 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_NO_GEMM` | Prefill uses the old batched int8 kernel (float activations), not the tiled int8 GEMM. |
 | `ZINC_NO_GROUP` | Matrices uploaded together still run one launch each. |
 | `ZINC_GDN_SEQ`, `ZINC_IDX_SEQ` | `1`: the sequential GDN prefill kernel; prefill attention token by token, not the tiled chunk indexer. |
-| `ZINC_PLE_CODEC` | `q8` or `q4`: BF16 PLE rows are encoded with q8g128 / q4g32 and decoded again as read, the same values as a ZIR package with those tables (to compare in `kld` without building one). `kld --save` refuses it. |
 | `ZINC_API_KEY` | `serve`: the API key, as `--api-key` (kept out of the process list). |
 
 `serve` (OpenAI chat, Anthropic messages, Responses): `max_tokens` (default 8192), `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop` / `stop_sequences` (up to 8; the stop text is not sent; Anthropic reports `stop_reason: stop_sequence`), tools, reasoning effort. Image parts (2026-12-07) in all three APIs as base64 data: OpenAI `image_url` data URLs, Anthropic `image` with a base64 source, Responses `input_image`; remote URLs are refused; PNG and JPEG, resized within a 2048x2048 pixel budget.

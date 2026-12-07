@@ -36,6 +36,7 @@ pub const spec = @import("spec.zig");
 pub const Session = @import("session.zig").Session;
 pub const Gpu = @import("gpu.zig").Gpu;
 pub const offload = @import("offload.zig");
+pub const gpu_prec = @import("gpu_prec.zig");
 pub const qmat = @import("qmat.zig");
 pub const quantize = @import("quantize.zig");
 pub const xfile = @import("xfile.zig");
@@ -463,6 +464,7 @@ pub const Model = struct {
 test {
     _ = @import("golden_test.zig");
     _ = @import("gpu_test.zig");
+    _ = @import("q8g_test.zig");
     _ = @import("verify_test.zig");
     _ = @import("qmat_test.zig");
     _ = @import("xfile_test.zig");
