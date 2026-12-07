@@ -65,6 +65,7 @@ pub const calib_gen = @import("cli/calib_gen.zig");
 pub const tokenize_cmd = @import("cli/tokenize.zig");
 pub const ple_extract_cmd = @import("cli/ple_extract.zig");
 pub const mtp_accept_cmd = @import("cli/mtp_accept.zig");
+pub const train_test = @import("train/test.zig");
 pub const gpu_bench = @import("cli/gpu_bench.zig");
 pub const expert_bench = @import("cli/expert_bench.zig");
 pub const prefetch_bench = @import("cli/prefetch_bench.zig");
