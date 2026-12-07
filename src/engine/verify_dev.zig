@@ -16,9 +16,9 @@ const Ptr = hal.DevPtr;
 const off = Dev.off;
 
 /// A GDN layer's state and conv history at the round's start, then the round's projections.
-const GdnSave = struct { s: Ptr, hist: Ptr, raw: Ptr, z: Ptr, a: Ptr, b: Ptr };
-const AttnSave = struct { tails: []f32 }; // [cap][D] the open group's sum after each token
-const PleSave = struct { hist: []u32, ring: []f32, next: usize = 0, nodes: []f32 }; // nodes [cap][hc H]: the ring slot each wrote
+pub const GdnSave = struct { s: Ptr, hist: Ptr, raw: Ptr, z: Ptr, a: Ptr, b: Ptr };
+pub const AttnSave = struct { tails: []f32 }; // [cap][D] the open group's sum after each token
+pub const PleSave = struct { hist: []u32, ring: []f32, next: usize = 0, nodes: []f32 }; // nodes [cap][hc H]: the ring slot each wrote
 
 pub const Verify = struct {
     arena: std.heap.ArenaAllocator,

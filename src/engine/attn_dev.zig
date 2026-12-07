@@ -111,6 +111,8 @@ pub const AttnDev = struct {
     off: bool = false, // building failed (out of VRAM): the CPU core until the next push
     st: ?*const State = null,
     pos: usize = 0, // the position the mirror takes next
+    /// VRAM this mirror may take (several conversations' mirrors share the budget).
+    limit: usize = std.math.maxInt(usize),
     // a speculative round's tokens: a meta and a staged row set each (made on use)
     rcap: usize = 0,
     metas: Ptr = 0,
@@ -221,6 +223,15 @@ pub const AttnDev = struct {
         return true;
     }
 
+    /// VRAM the mirror's rows take now.
+    pub fn bytes(a: *const AttnDev) usize {
+        var on: usize = 0;
+        for (a.layers) |l| if (l) |x| {
+            on += @intFromBool(x.on);
+        };
+        return if (on == 0) 0 else a.m.shape(a.nv4, a.f8).bytes(on, a.cap);
+    }
+
     /// Whether layer li's core runs on the mirror.
     pub fn has(a: *const AttnDev, li: usize) bool {
         return if (a.layers[li]) |x| x.on else false;
@@ -256,7 +267,7 @@ pub const AttnDev = struct {
             for (a.layers) |l| want += @intFromBool(l != null);
             const avail = if (B.memInfo()) |mi| mi.free -| vram_keep else std.math.maxInt(usize);
             const planned = std.math.mul(usize, max_cap, want * m.tokBytes()) catch std.math.maxInt(usize);
-            const bud = budget orelse @min(avail, planned);
+            const bud = budget orelse @min(avail, planned, a.limit);
             const p = fit.plan(sh, want, n, more, @max(min_room, n / 4), min_room, bud);
             if (p.layers == 0) return error.MirrorDoesNotFit;
             if (p.layers < want) std.debug.print("gpu attention: {d} of {d} layers fit in VRAM at {d} tokens, the rest on the CPU\n", .{ p.layers, want, n });

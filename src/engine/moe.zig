@@ -269,13 +269,47 @@ pub fn sortSlots(b: *const Batch, ns: usize, E: usize) void {
 
 /// out = the routed experts' weighted sums for n tokens, the router's logits already in b.logits.
 pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
+    const router_start = st.decodeNow();
+    routeBatch(c, b, n);
+    st.timeDecode(.shared_router, router_start);
+    batchChosen(c, st, m, li, b, n, x, out);
+}
+
+/// The n tokens' experts and weights (b.sel, b.wts) from their router logits in b.logits.
+pub fn routeBatch(c: *const Config, b: *const Batch, n: usize) void {
+    const E = c.num_experts;
+    const k = c.top_k;
+    for (0..n) |t| route(c, b.logits[t * E ..][0..E], b.sel[t * k ..][0..k], b.wts[t * k ..][0..k]);
+}
+
+/// batchRouted with the choice made (b.sel, b.wts); slots of weight 0 are skipped (their
+/// experts run elsewhere, e.g. from the VRAM cache).
+pub fn batchChosen(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
     const H = c.hidden_size;
     const E = c.num_experts;
     const I = c.moe_inter;
     const k = c.top_k;
-    group(c, st, li, b, n, x);
+    const router_start = st.decodeNow();
+    if (st.calib) |cb| for (0..n) |t| cb.addToken(li, x[t * H ..][0..H]);
+    if (st.collect) |h| h.tokens(h.ctx, x[0 .. n * H]);
+
+    st.timeDecode(.shared_router, router_start);
     const routed_start = st.decodeNow();
     defer st.timeDecode(.routed, routed_start);
+    // group the n*k (token, expert) slots by expert
+    @memset(b.start, 0);
+    for (b.sel[0 .. n * k], b.wts[0 .. n * k]) |e, w| b.start[e + 1] += @intFromBool(w != 0);
+    for (1..E + 1) |e| b.start[e] += b.start[e - 1];
+    {
+        var next: [1024]u32 = undefined;
+        std.debug.assert(E <= next.len);
+        @memcpy(next[0..E], b.start[0..E]);
+        for (b.sel[0 .. n * k], 0..) |e, slot| {
+            if (b.wts[slot] == 0) continue;
+            b.order[next[e]] = @intCast(slot);
+            next[e] += 1;
+        }
+    }
 
     const q = !st.bf16_experts and m.q_gate_up != null;
     const W = matmat.W;

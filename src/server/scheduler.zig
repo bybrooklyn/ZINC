@@ -335,7 +335,7 @@ pub const Scheduler = struct {
             var k: usize = 0;
             for (sts, toks, who) |st, tok, t| {
                 if (sts.len == 1 or b.where(st) == .host) {
-                    @memcpy(t.logits, (try b.single(s.model, st, tok, null)).?);
+                    @memcpy(t.logits, try b.single(s.model, st, tok, false));
                 } else {
                     in[k] = st;
                     it[k] = tok;
@@ -343,7 +343,7 @@ pub const Scheduler = struct {
                     k += 1;
                 }
             }
-            if (k == 1) @memcpy(iw[0].logits, (try b.single(s.model, in[0], it[0], null)).?);
+            if (k == 1) @memcpy(iw[0].logits, try b.single(s.model, in[0], it[0], false));
             if (k < 2) return;
             try b.step(s.model, in[0..k], it[0..k], s.logits);
             for (iw[0..k], 0..) |t, j| @memcpy(t.logits, s.logits[j * V ..][0..V]);

@@ -83,7 +83,7 @@ test "batched device streams decode as each would alone, through joins and solo 
                 if (n == 0) continue;
                 any = true;
                 if (n == 1) {
-                    next[which[0]] = argmax((try bd.single(&m, list[0], toks[0], null)).?);
+                    next[which[0]] = argmax(try bd.single(&m, list[0], toks[0], false));
                 } else {
                     try bd.step(&m, list[0..n], toks[0..n], logits);
                     for (which[0..n], 0..) |i, t| next[i] = argmax(logits[t * V ..][0..V]);
@@ -96,5 +96,193 @@ test "batched device streams decode as each would alone, through joins and solo 
         try testing.expect(bd.steps > 0);
         for (&sts, prompts) |st, p| try testing.expectEqual(p.len + T - 1, st.pos);
     }
+    try testing.expect(!gpu.failed);
+}
+
+test "batched speculative rounds: drafts kept or cut per stream give each stream's greedy run" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var m = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer m.deinit();
+    _ = try offload.upload(gpu, &m, .{ .reserve = 0 });
+    const dev = try devstep.Dev.init(gpa, gpu, &m);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    const V = m.cfg.vocab_size;
+    const T = 40;
+    const P = prompts.len;
+    for ([_]bool{ false, true }) |ga| {
+        devstep.gpu_attn = ga;
+        var want: [P][T + 8]u32 = undefined;
+        for (prompts, &want) |p, *w| try alone(gpa, &m, gpu, dev, p, w);
+        var bd = BatchDev.init(gpa, dev, &m);
+        defer bd.deinit();
+        var sts: [P]State = undefined;
+        var got: [P]std.ArrayList(u32) = @splat(.empty);
+        defer for (&got) |*g| g.deinit(gpa);
+        for (&sts, prompts, &got) |*st, p, *g| {
+            st.* = try State.init(gpa, &m);
+            st.gpu = gpu;
+            try g.append(gpa, argmax((try m.prefill(st, p, true, null)).?));
+            try bd.attach(st);
+        }
+        defer for (&sts) |*st| st.deinit();
+        const logits = try gpa.alloc(f32, 4 * P * V);
+        defer gpa.free(logits);
+        var tick: usize = 0;
+        while (tick < 200) : (tick += 1) {
+            // who joins (all, or one alone now and then), with 0..3 drafts, one maybe wrong
+            var items: [P]@import("batch_dev.zig").Item = undefined;
+            var bufs: [P][4]u32 = undefined;
+            var which: [P]usize = undefined;
+            var n: usize = 0;
+            for (0..P) |i| {
+                if (got[i].items.len >= T or (tick % 5 == 4 and i != tick % P)) continue;
+                const g = got[i].items.len;
+                const k = (tick + i) % 4;
+                bufs[i][0] = got[i].items[g - 1];
+                for (0..k) |j| bufs[i][1 + j] = if (j == (tick + 2 * i) % 5) (want[i][g + j] + 1) % @as(u32, @intCast(V)) else want[i][g + j];
+                const len = if (k > 0 and bd.canDraft(&m, &sts[i], k + 1)) k + 1 else 1;
+                items[n] = .{ .st = &sts[i], .tokens = bufs[i][0..len] };
+                which[n] = i;
+                n += 1;
+            }
+            if (n == 0) {
+                var all = true;
+                for (&got) |g| all = all and g.items.len >= T;
+                if (all) break else continue;
+            }
+            var rows: usize = 0;
+            if (n == 1 and items[0].tokens.len > 1) {
+                const len = items[0].tokens.len;
+                try testing.expect(bd.soloReady(&m, items[0].st, len, len));
+                try bd.soloRound(&m, items[0].st, items[0].tokens, &.{len}, logits, null);
+            } else if (n == 1) {
+                @memcpy(logits[0..V], try bd.single(&m, items[0].st, items[0].tokens[0], false));
+            } else try bd.round(&m, items[0..n], logits, null);
+            for (items[0..n], which[0..n]) |it, i| {
+                const len = it.tokens.len;
+                var pos: usize = 0;
+                const next = while (true) : (pos += 1) {
+                    const chosen = argmax(logits[(rows + pos) * V ..][0..V]);
+                    if (pos + 1 >= len or chosen != it.tokens[pos + 1]) break chosen;
+                };
+                rows += len;
+                try got[i].appendSlice(gpa, it.tokens[1 .. pos + 1]);
+                try got[i].append(gpa, next);
+                if (len > 1) {
+                    if (n == 1) try bd.soloKeep(&m, it.st, 0, it.tokens, pos + 1) else try bd.keep(&m, it.st, it.tokens, pos + 1);
+                }
+                try testing.expectEqual(prompts[i].len + got[i].items.len - 1, it.st.pos);
+            }
+        }
+        for (&want, &got) |w, g| try testing.expectEqualSlices(u32, w[0..g.items.len], g.items);
+        for (&got) |g| try testing.expect(g.items.len >= T);
+        for (&sts) |*st| try bd.detach(st);
+        try testing.expect(bd.steps > 0);
+    }
+    try testing.expect(!gpu.failed);
+}
+
+const N = 24;
+
+/// Each stream's logits for a fixed run of tokens (teacher-forced): alone on Dev.step, or
+/// all together through batch_dev. out: [stream][N][vocab].
+fn forced(gpa: std.mem.Allocator, m: *const model_zig.Model, gpu: *Gpu, dev: *devstep.Dev, bd: ?*BatchDev, toks: []const [N]u32, out: []f32) !void {
+    const V = m.cfg.vocab_size;
+    const P = prompts.len;
+    var sts: [P]State = undefined;
+    for (&sts, prompts) |*st, p| {
+        st.* = try State.init(gpa, m);
+        st.gpu = gpu;
+        _ = try m.prefill(st, p, false, null);
+        if (bd) |b| try b.attach(st);
+    }
+    defer for (&sts) |*st| {
+        if (bd) |b| b.detach(st) catch {};
+        st.deinit();
+    };
+    var lg: [P * 320]f32 = undefined;
+    var list: [P]*State = undefined;
+    for (&list, &sts) |*l, *st| l.* = st;
+    for (0..N) |t| {
+        var next: [P]u32 = undefined;
+        for (&next, toks) |*x, r| x.* = r[t];
+        if (bd) |b| {
+            try b.step(m, &list, &next, &lg);
+        } else for (&sts, 0..) |*st, i| {
+            try dev.push(st);
+            @memcpy(lg[i * V ..][0..V], (try dev.step(m, st, next[i], true, null)).?);
+            try dev.pull(st);
+        }
+        for (0..P) |i| @memcpy(out[(i * N + t) * V ..][0..V], lg[i * V ..][0..V]);
+    }
+}
+
+/// Mean KL of b against a over every position.
+fn meanKl(a: []const f32, b: []const f32, V: usize) f64 {
+    const kld = @import("kld.zig");
+    var s: f64 = 0;
+    for (0..a.len / V) |i| s += kld.kl(a[i * V ..][0..V], b[i * V ..][0..V]);
+    return s / @as(f64, @floatFromInt(a.len / V));
+}
+
+test "batched streams run resident layers and cached experts on the GPU, as one stream does" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: @import("determinism_test.zig").Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const m = &w.model;
+    _ = try offload.upload(gpu, m, .{ .reserve = 0 });
+    const dev = try devstep.Dev.init(gpa, gpu, m);
+    defer dev.deinit();
+    const xcache = @import("xcache.zig");
+    const c = &m.cfg;
+    const V = c.vocab_size;
+    var toks: [prompts.len][N]u32 = undefined;
+    var prng = std.Random.DefaultPrng.init(7);
+    for (&toks) |*r| for (r) |*x| {
+        x.* = prng.random().uintLessThan(u32, @intCast(V));
+    };
+    const a = try gpa.alloc(f32, 2 * prompts.len * N * V);
+    defer gpa.free(a);
+    const one = a[0 .. prompts.len * N * V];
+    const all = a[prompts.len * N * V ..];
+    // with the CPU's experts, then every layer resident (routed on the GPU, then the CPU)
+    if (dev.xc) |x| x.deinit();
+    dev.xc = null;
+    var kls: [3]f64 = undefined;
+    defer devstep.cpu_route = false;
+    for (0..3) |pass| {
+        if (pass == 1) {
+            dev.xc = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k)).?;
+            for (m.layers, 0..) |*l, li| try dev.xc.?.makeResident(li, l.moe.bp.?);
+        }
+        devstep.cpu_route = pass == 2;
+        try forced(gpa, m, gpu, dev, null, &toks, one);
+        var bd = BatchDev.init(gpa, dev, m);
+        defer bd.deinit();
+        try forced(gpa, m, gpu, dev, &bd, &toks, all);
+        kls[pass] = meanKl(one, all, V);
+    }
+    // the batched GEMMs round unlike the int8 matvecs (as speculative rounds do): close,
+    // not bit for bit; the experts add no gap of their own
+    std.debug.print("batched vs alone, mean KL: CPU experts {e:.2}, resident {e:.2}, resident routed on the CPU {e:.2}\n", .{ kls[0], kls[1], kls[2] });
+    for (kls) |k| try testing.expect(k < 1e-4);
+    // a cache of two slots a layer: hits served on the GPU, misses filling it
+    dev.xc.?.deinit();
+    const sb = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter);
+    dev.xc = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 2 * m.layers.len * sb, c.top_k)).?;
+    var bd = BatchDev.init(gpa, dev, m);
+    defer bd.deinit();
+    try forced(gpa, m, gpu, dev, &bd, &toks, all);
+    try testing.expect(dev.xc.?.hits > 0 and dev.xc.?.fills > 0);
+    try testing.expect(meanKl(one, all, V) < 1e-3);
     try testing.expect(!gpu.failed);
 }
