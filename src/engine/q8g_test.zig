@@ -33,7 +33,7 @@ test "int8 per 16/32/64 kernels match the scalar reference: warp, block, batch" 
     const rnd = prng.random();
     for ([_]u8{ 4, 5, 6 }) |gl| for ([_]usize{ 64, 2048 }) |cols| for ([_]usize{ 3, 1030 }) |rows| {
         const m = try bf16Mat(a, rnd, rows, cols);
-        try gpu.uploadQ8G(m, gl);
+        try gpu.uploadQ8G(m, gl, true);
         const n = 3;
         const x = try a.alloc(f32, n * cols);
         for (x) |*v| v.* = rnd.floatNorm(f32);
@@ -76,7 +76,7 @@ test "mvDevMany runs int8, fine int8 and bf16 groups each as one launch, outputs
     for (&ms, [_]usize{ 40, 24, 8, 8, 16, 4 }) |*m, r| m.* = try bf16Mat(a, rnd, r, cols);
     try gpu.uploadQ8Many(ms[0..2]);
     try gpu.uploadMany(ms[2..4]);
-    try gpu.uploadQ8ManyG(ms[4..6], 5);
+    try gpu.uploadQ8ManyG(ms[4..6], 5, true);
     const x = try a.alloc(f32, cols);
     for (x) |*v| v.* = rnd.floatNorm(f32);
     const dx = try gpu.allocF32(cols);
@@ -183,4 +183,52 @@ test "class sizes of the tiny model: int8 <= fine int8 <= bf16 and a scale" {
     const zs = model_zig.offload.classSizes(&model);
     for (zs) |z| try testing.expect(z.q8 <= z.fine and z.fine <= z.bf16 + z.bf16 / 2);
     try testing.expect(zs[@backingInt(model_zig.gpu_prec.Class.hyper_down)].bf16 > 0);
+}
+
+test "fine regions take float activations with act8 on: mvDev and the prefill multiply" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x9819);
+    const rnd = prng.random();
+    const rows = 1030;
+    const cols = 2048;
+    const n = 3;
+    const x = try a.alloc(f32, n * cols);
+    for (x, 0..) |*v, i| v.* = rnd.floatNorm(f32) * @as(f32, if (i % 97 == 0) 30 else 1);
+    const dx = try gpu.allocF32(n * cols);
+    defer gpu.freeDev(dx);
+    const dy = try gpu.allocF32(n * rows);
+    defer gpu.freeDev(dy);
+    try gpu.put(dx, x);
+    try gpu.quantX(dx, cols); // an int8 copy exists: fine regions must not read it
+    const got = try a.alloc(f32, n * rows);
+    const w = try a.alloc(f32, cols);
+    const tmp = try a.alloc(f32, cols);
+    for ([_]u8{ 5, 6 }) |gl| {
+        const m = try bf16Mat(a, rnd, rows, cols);
+        try gpu.uploadQ8G(m, gl, true);
+        const q = try a.alloc(u8, Gpu.q8gRowBytes(cols, gl));
+        const want = try a.alloc(f32, n * rows);
+        for (0..rows) |r| {
+            m.row(r, tmp);
+            @memset(q, 0);
+            gpu_zig.quantRowQ8G(tmp, q, @as(usize, 1) << @intCast(gl));
+            dequant(q, cols, gl, w);
+            for (0..n) |t| {
+                var s: f64 = 0;
+                for (w, x[t * cols ..][0..cols]) |wi, xi| s += wi * xi;
+                want[t * rows + r] = @floatCast(s);
+            }
+        }
+        try gpu.mvDev(m, dx, dy);
+        try gpu.get(got[0..rows], dy);
+        for (want[0..rows], got[0..rows]) |e, g| try testing.expectApproxEqAbs(e, g, 1e-4 * @max(1.0, @abs(e)));
+        try gpu.mmDev(m, n, dx, dy);
+        try gpu.get(got, dy);
+        for (want, got) |e, g| try testing.expectApproxEqAbs(e, g, 1e-4 * @max(1.0, @abs(e)));
+    }
 }

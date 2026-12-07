@@ -78,7 +78,7 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
             switch (k) {
                 .raw => try gpu.upload(m),
                 .q8 => try gpu.uploadQ8(m),
-                .fine => try gpu.uploadQ8G(m, prec.fineGl()),
+                .fine => try gpu.uploadQ8G(m, prec.fineGl(), true),
             }
             if (opts.release_host) m.dontNeed();
         }
@@ -129,8 +129,8 @@ fn group(gpu: *Gpu, model: *const Model, opts: Options, ms: []const Mat) void {
         if (opts.release_host) for (run) |m| m.willNeed();
         (switch (k) {
             .raw => gpu.uploadMany(run),
-            .q8 => gpu.uploadQ8ManyG(run, 6),
-            .fine => gpu.uploadQ8ManyG(run, prec.fineGl()),
+            .q8 => gpu.uploadQ8ManyG(run, 6, false),
+            .fine => gpu.uploadQ8ManyG(run, prec.fineGl(), true),
         }) catch {};
         if (opts.release_host) for (run) |m| m.dontNeed();
     }

@@ -88,8 +88,9 @@ pub const Gpu = struct {
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
-    const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, gl: u8 = 6, host_row: usize = 0, dev_row: usize = 0, owned: bool = true };
-    pub const Hit = struct { dev: hal.DevPtr, q8: bool, gl: u8 = 6 };
+    const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, gl: u8 = 6, fact: bool = false, host_row: usize = 0, dev_row: usize = 0, owned: bool = true };
+    /// fact: int8 weights read with float activations (never the dp4a kernels).
+    pub const Hit = struct { dev: hal.DevPtr, q8: bool, gl: u8 = 6, fact: bool = false };
     const Seg = struct { exec: ?*anyopaque = null, sig: u64 = 0 };
     pub const XSlot = struct { src: hal.DevPtr, cols: usize, xq: hal.DevPtr, xs: hal.DevPtr };
     const max_params = 20;
@@ -201,23 +202,24 @@ pub const Gpu = struct {
     /// Copy `m` to VRAM as int8 with an f16 scale per 64 weights: half of bf16, for when the
     /// weights would not otherwise fit. A q8r64 matrix is in this layout already: copied as is.
     pub fn uploadQ8(self: *Gpu, m: Mat) !void {
-        return self.uploadQ8G(m, 6);
+        return self.uploadQ8G(m, 6, false);
     }
 
-    /// uploadQ8 with an f16 scale per 2^gl weights (4 <= gl <= 6; q8r64 input keeps 6).
-    pub fn uploadQ8G(self: *Gpu, m: Mat, gl: u8) !void {
+    /// uploadQ8 with an f16 scale per 2^gl weights (4 <= gl <= 6; q8r64 input keeps 6);
+    /// fact: always float activations.
+    pub fn uploadQ8G(self: *Gpu, m: Mat, gl: u8, fact: bool) !void {
         if (self.find(m) != null) return;
         if (!q8Ok(m)) return self.uploadRaw(m);
-        return self.uploadQ8ManyG(&.{m}, gl);
+        return self.uploadQ8ManyG(&.{m}, gl, fact);
     }
 
     /// Matrices that read the same input, as int8 rows back to back in one buffer, so
     /// mvDevMany runs them as one matrix. Same width, all int8-able, none resident yet.
     pub fn uploadQ8Many(self: *Gpu, ms: []const Mat) !void {
-        return self.uploadQ8ManyG(ms, 6);
+        return self.uploadQ8ManyG(ms, 6, false);
     }
 
-    pub fn uploadQ8ManyG(self: *Gpu, ms: []const Mat, gl_want: u8) !void {
+    pub fn uploadQ8ManyG(self: *Gpu, ms: []const Mat, gl_want: u8, fact: bool) !void {
         const cols = ms[0].cols;
         for (ms) |m| if (m.cols != cols or !q8Ok(m) or self.find(m) != null) return error.CannotGroup;
         var pre = false; // q8r64 rows are copied as is: per 64
@@ -248,7 +250,7 @@ pub const Gpu = struct {
         try B.syncStream(self.stream);
         var off: usize = 0;
         for (ms, 0..) |m, i| {
-            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + off * rb, .q8 = true, .gl = gl, .host_row = m.rowBytes(), .dev_row = rb, .owned = i == 0 }) catch unreachable;
+            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + off * rb, .q8 = true, .gl = gl, .fact = fact, .host_row = m.rowBytes(), .dev_row = rb, .owned = i == 0 }) catch unreachable;
             off += m.rows;
         }
         self.resident_bytes += buf.len;
@@ -287,7 +289,7 @@ pub const Gpu = struct {
         var rows: usize = 0;
         for (ms) |m| {
             const h = self.findHit(m) orelse break;
-            if (h.dev != next or h.q8 != first.q8 or h.gl != first.gl or m.enc != ms[0].enc or m.cols != ms[0].cols) break;
+            if (h.dev != next or h.q8 != first.q8 or h.gl != first.gl or h.fact != first.fact or m.enc != ms[0].enc or m.cols != ms[0].cols) break;
             next += m.rows * (if (h.q8) q8gRowBytes(m.cols, h.gl) else m.rowBytes());
             n += 1;
             rows += m.rows;
@@ -333,7 +335,7 @@ pub const Gpu = struct {
         if (!r.q8) return .{ .dev = r.dev + (p - r.host), .q8 = false };
         // a row view: whole rows of the matrix, mapped by row index
         if ((p - r.host) % r.host_row != 0 or m.data.len % r.host_row != 0) return null;
-        return .{ .dev = r.dev + (p - r.host) / r.host_row * r.dev_row, .q8 = true, .gl = r.gl };
+        return .{ .dev = r.dev + (p - r.host) / r.host_row * r.dev_row, .q8 = true, .gl = r.gl, .fact = r.fact };
     }
     /// y = m x on the GPU when `m` is resident. False: the caller computes it.
     pub fn matvec(self: *Gpu, m: Mat, x: []const f32, y: []f32) bool {
@@ -626,7 +628,7 @@ pub const Gpu = struct {
         // enough 64-row x 32-token blocks to fill the GPU (zinc bench gpu: 256x8192 at 256
         // tokens 1090 -> 152 us; 4x8192 is slower on the GEMM at any count)
         const blocks = (m.rows + 63) / 64 * ((n + 31) / 32);
-        if (w.q8 and w.gl == 6 and self.act8 and m.cols % 64 == 0 and m.rows >= 256 and blocks >= 16 and !gemm_off) {
+        if (w.q8 and !w.fact and self.act8 and m.cols % 64 == 0 and m.rows >= 256 and blocks >= 16 and !gemm_off) {
             // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
             const need = n * m.cols;
             if (need > self.bcap) {
@@ -726,7 +728,7 @@ pub const Gpu = struct {
     }
 
     fn mvHit(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
-        if (w.q8 and w.gl == 6 and self.act8) if (self.xslot(x, cols_n)) |sl| {
+        if (w.q8 and !w.fact and self.act8) if (self.xslot(x, cols_n)) |sl| {
             return self.launchQ8(w.dev, sl.xq, sl.xs, y, rows_n, cols_n);
         };
         var pw = w.dev;
