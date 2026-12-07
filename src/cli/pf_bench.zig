@@ -145,6 +145,40 @@ fn cpuExperts(gpa: std.mem.Allocator, pool: *Pool, rnd: std.Random, ns: []const 
         try out.flush();
     }
     try out.writeAll("\n");
+    if (std.c.getenv("ZINC_BENCH_COLD")) |path| try cold(gpa, pool, rnd, bytes, lay, std.mem.span(path), ns, out);
+}
+
+/// ZINC_BENCH_COLD=FILE: the layer written to FILE and mapped, dropped from the page cache
+/// before each run: a mapped experts file gone cold, as a short prompt meets it after the
+/// page cache dropped the experts. FILE must be on a disk, not tmpfs.
+fn cold(gpa: std.mem.Allocator, pool: *Pool, rnd: std.Random, bytes: []const u8, lay: bpx.Layout, path: []const u8, ns: []const usize, out: *std.Io.Writer) !void {
+    const p = try gpa.dupeSentinel(u8, path, 0);
+    const fd = std.c.open(p, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return out.writeAll("  cold: cannot create the file\n");
+    defer _ = std.c.close(fd);
+    defer _ = std.c.unlink(p);
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const w = std.c.write(fd, bytes[off..].ptr, @min(bytes.len - off, 64 << 20));
+        if (w <= 0) return out.writeAll("  cold: write failed\n");
+        off += @intCast(w);
+    }
+    _ = std.c.fsync(fd);
+    const map = std.posix.mmap(null, bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0) catch return out.writeAll("  cold: mmap failed\n");
+    defer std.posix.munmap(map);
+    const l = try bpx.layerAt(gpa, map, lay, 0, null);
+    try out.writeAll("  same, from a cold mapped file:");
+    for (ns) |n| {
+        const cpu = try xb.Cpu.init(gpa, rnd, n);
+        const b = try xb.chunk(gpa, rnd, n);
+        std.posix.madvise(map.ptr, map.len, std.posix.MADV.DONTNEED) catch {};
+        _ = posix_fadvise(fd, 0, 0, 4); // POSIX_FADV_DONTNEED
+        const t0 = Gpu.now();
+        cpu.run(pool, l, &b, 0, E);
+        try out.print(" {d} tokens {d:.0}", .{ n, ms(t0) });
+        try out.flush();
+    }
+    try out.writeAll("\n");
 }
 
 /// Prefill attention core of one layer (indexer selection, then blocks of tokens attending
@@ -268,3 +302,5 @@ fn attendAll(gpa: std.mem.Allocator, pool: *Pool, c: *const Config, kr: *const R
     var job: Job = .{ .c = c, .kr = kr, .vr = vr, .sel = sel, .p0 = p0, .n = n, .kb = kb, .blocks = blocks, .q = q, .o = o, .w = w, .wn = wn };
     pool.run(blocks, &job, Job.work);
 }
+
+extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
