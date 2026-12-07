@@ -275,7 +275,7 @@ test "zir load: q8r64 entries give the logits of their decoded rows" {
     // its weights made int8 at upload: the same bytes in VRAM
     var rm = try engine.Model.init(gpa, &raw, f.cfg);
     defer rm.deinit();
-    try qwen4.bpx.attach(&rm, f.q4zb);
+    try engine.bpx.attach(&rm, f.q4zb);
     // (classes off: the package's int8 is per 64 throughout)
     const want_dev = (try gpuLogitsC(a, &rm, true, true, false)).?;
     const got_dev = (try gpuLogits(a, &model, false, true)).?;
@@ -357,15 +357,15 @@ fn meanKl(want: []const f32, got: []const f32, V: usize) f64 {
 
 /// Logits with `model` uploaded to a fresh GPU (int8 when `q8`), per matvec or, with `dev`,
 /// through the GPU-resident decode step; null without a GPU.
-fn gpuLogits(a: std.mem.Allocator, model: *const qwen4.Model, q8: bool, dev: bool) !?[]f32 {
+fn gpuLogits(a: std.mem.Allocator, model: *const engine.Model, q8: bool, dev: bool) !?[]f32 {
     return gpuLogitsC(a, model, q8, dev, true);
 }
 
-fn gpuLogitsC(a: std.mem.Allocator, model: *const qwen4.Model, q8: bool, dev: bool, classes: bool) !?[]f32 {
+fn gpuLogitsC(a: std.mem.Allocator, model: *const engine.Model, q8: bool, dev: bool, classes: bool) !?[]f32 {
     const gpa = testing.allocator;
     const gpu = engine.Gpu.init(gpa, 0) catch return null;
     defer gpu.deinit();
-    const s = try qwen4.offload.upload(gpu, model, .{ .reserve = 0, .q8 = q8, .classes = classes });
+    const s = try engine.offload.upload(gpu, model, .{ .reserve = 0, .q8 = q8, .classes = classes });
     try testing.expect(s.q8 and s.skipped_bytes == 0);
     var st = try engine.State.init(gpa, model);
     defer st.deinit();
