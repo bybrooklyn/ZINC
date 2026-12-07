@@ -1164,10 +1164,11 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     if (std.mem.startsWith(u8, req_line, "POST ") and std.mem.eql(u8, requestPath(req_line), "/tokenize")) return tokenize(alloc, cfg, req);
 
     if (getRoute(req_line, "/health")) {
-        var pre_buf: [128]u8 = undefined;
+        var pre_buf: [512]u8 = undefined;
         const st = started_s.load(.monotonic);
         const r = last_rate.load(.monotonic);
-        const pre = try std.fmt.bufPrint(&pre_buf, "\"pid\":{d},\"uptime_s\":{d},\"last_tok_s\":{d}.{d},", .{ std.c.getpid(), if (st > 0) time(null) - st else 0, r / 10, r % 10 });
+        const mapped = std.mem.eql(u8, cfg.experts_mode, "mapped");
+        const pre = try std.fmt.bufPrint(&pre_buf, "\"pid\":{d},\"uptime_s\":{d},\"last_tok_s\":{d}.{d},{s}{s}{s}", .{ std.c.getpid(), if (st > 0) time(null) - st else 0, r / 10, r % 10, if (mapped) "\"experts_warning\":\"" else "", if (mapped) engine.placement.not_resident else "", if (mapped) "\"," else "" });
         // while the experts move into RAM: "warming" (requests are served, slower) and progress
         const warm = try engine.warm.json(alloc);
         defer alloc.free(warm);

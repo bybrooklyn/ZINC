@@ -203,6 +203,7 @@ fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []cons
     }
     experts_mode = if (locked) "locked" else if (later or bytes.ptr != mapped.ptr) "ram" else "mapped";
     experts_bytes = bytes;
+    if (std.mem.eql(u8, experts_mode, "mapped")) try out.print("\n{s}\n\n", .{engine.placement.not_resident});
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
         engine.bpx.attach(m, bytes) catch |e| {
             try out.print("zn: cannot use '{s}': {s}\n", .{ path, engine.diag.last });

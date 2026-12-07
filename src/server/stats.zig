@@ -171,6 +171,7 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
             .generating = eng.generating,
             .context = .{ .used = eng.context_used, .limit = eng.context_limit },
             .experts = if (eng.experts.len > 0) eng.experts else null,
+            .experts_warning = if (std.mem.eql(u8, eng.experts, "mapped")) @as(?[]const u8, @import("../engine/placement.zig").not_resident) else null,
             .expert_cache = if (cache) |c| @as(?CacheOut, .{
                 .hits = c.hits,
                 .lookups = c.lookups,
@@ -233,4 +234,14 @@ test "stats JSON: cpu on the second call, last timings, nulls left out" {
     try std.testing.expect(std.mem.indexOf(u8, first, "\"experts\":\"locked\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, first, "\"context\":{\"used\":5,\"limit\":64}") != null);
     try std.testing.expect(std.mem.indexOf(u8, second, "null") == null);
+}
+
+test "stats JSON: mapped experts carry the warning, resident ones none" {
+    const a = std.testing.allocator;
+    const m = try json(a, .{ .experts = "mapped" });
+    defer a.free(m);
+    try std.testing.expect(std.mem.indexOf(u8, m, "\"experts_warning\":\"zn: WARNING: experts not resident") != null);
+    const l = try json(a, .{ .experts = "locked" });
+    defer a.free(l);
+    try std.testing.expect(std.mem.indexOf(u8, l, "experts_warning") == null);
 }

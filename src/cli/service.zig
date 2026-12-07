@@ -37,6 +37,8 @@ pub fn unitText(w: *std.Io.Writer, o: Opts) !void {
     try w.writeAll("\nEnvironmentFile=-");
     // a path, not a command line: only specifiers need escaping
     for (o.env_file) |c| if (c == '%') try w.writeAll("%%") else try w.writeByte(c);
+    // lock the experts in RAM (capped by the user manager's limit: zn doctor shows how to raise it)
+    try w.writeAll("\nLimitMEMLOCK=infinity");
     // usage (1) and a missing or bad model (4) do not get better by restarting
     try w.writeAll("\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus=1 4\nTimeoutStopSec=30\n\n[Install]\nWantedBy=default.target\n");
 }
@@ -134,6 +136,7 @@ test "unit text: restart policy, journal, escaping" {
     const t = w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, t, "ExecStart=\"/home/a b/.local/bin/zn\" serve --port 9000 --model \"/m/100%%\\\"$$x\" --sessions 2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "\nRestart=on-failure\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\nLimitMEMLOCK=infinity\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "\nRestartPreventExitStatus=1 4\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "\nEnvironmentFile=-/h/.zinc/serve.env\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, t, "[Install]\nWantedBy=default.target\n"));

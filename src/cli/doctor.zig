@@ -134,9 +134,9 @@ fn memory(r: *Report, pf: *const preflight.Result) !void {
         try r.line(.ok, "memlock", "{s}: the experts are locked in RAM", .{if (lock == std.math.maxInt(u64)) "unlimited" else "high enough"});
     } else {
         var buf: [128]u8 = undefined;
-        try r.line(.warn, "memlock", "{d} KiB: the experts are copied into RAM at start (6 s) and can be swapped out", .{lock >> 10});
-        try r.fix("add to /etc/security/limits.conf, then log in again:  {s}", .{chk.memlockLine(&buf, std.mem.span(std.c.getenv("USER") orelse "you"))});
-        try r.fix("for `zn service`: DefaultLimitMEMLOCK=16G in /etc/systemd/system.conf.d/zinc.conf, then reboot", .{});
+        try r.line(.warn, "memlock", "{d} KiB, the experts need {d} GiB: they are copied into RAM (6 s, can be swapped out), or with too little free RAM left file-mapped, and then the first token after idle takes seconds", .{ lock >> 10, chk.memlock_need >> 30 });
+        try r.fix("add to /etc/security/limits.conf, then log in again:  {s}", .{chk.memlockLine(&buf, userName())});
+        try r.fix("for `zn service` (a user unit, LimitMEMLOCK=infinity in it): DefaultLimitMEMLOCK=infinity under [Manager] in /etc/systemd/user.conf.d/zinc.conf, then log in again", .{});
     }
 }
 
@@ -271,4 +271,11 @@ fn savedConfig(io: std.Io, a: std.mem.Allocator, r: *Report, home: []const u8, d
 test {
     _ = chk;
     _ = fsinfo;
+}
+
+/// The login name: USER, else the password entry of our uid.
+fn userName() []const u8 {
+    if (std.c.getenv("USER")) |u| return std.mem.span(u);
+    const pw = std.c.getpwuid(std.c.getuid()) orelse return "you";
+    return std.mem.span(pw.name orelse return "you");
 }

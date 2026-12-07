@@ -307,3 +307,6 @@ test "the line names every decision" {
     const s = w.buffered();
     for ([_][]const u8{ "trunk bf16", "attention mirror 40K", "MTP", "layers resident", "expert cache", "experts in RAM", "sessions" }) |k| try t.expect(std.mem.indexOf(u8, s, k) != null);
 }
+
+/// Said at startup, in /health and /zinc/stats when the experts are only file-mapped.
+pub const not_resident = "zn: WARNING: experts not resident (mlock failed, no RAM copy): the first token after idle will be slow (seconds); fix: raise memlock, `zn doctor` shows how";
