@@ -39,7 +39,7 @@ From a checkout: `just build && just serve`. `just` lists every task.
 
 - **Chat UI** (our fork of llama.cpp's, built with bun and compiled into the binary: stats panel, model settings, thinking levels) and **APIs**: OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, `/v1/responses`. Works with Claude Code, Codex and pi (`zn claude`, `zn codex`, `zn pi`).
 - **Images** (PNG/JPEG), **tool calls**, **JSON / schema-constrained output**, thinking levels.
-- **Long context** with sparse attention and a paged KV cache; several conversations at once, each keeping its own prompt cache.
+- **Long context**: 1M tokens by default (`--ctx`), a cap, not a reservation; sparse attention and a paged KV cache that grows as used; several conversations at once, each keeping its own prompt cache.
 - **Quantizer** built in: GPTQ + Hadamard rotation, per-layer mixed precision (`zn quant`, `zn alloc`), quality checks (`zn kld`, `zn gate`).
 - **Speculative decoding** with the MTP head (`--mtp`), plus `zn mtp-tune` to adapt the head to your model.
 
