@@ -39,8 +39,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     const x = try gpa.alloc(f32, H);
     for (x) |*v| v.* = rnd.floatNorm(f32);
     const aq = try gpa.alignedAlloc(i8, .@"64", H);
-    var sum: [H / 128]i32 = undefined;
-    const sc = bpx.quantAct(x, aq, &sum);
+    var sum: [H / bpx.ag]i32 = undefined;
+    var sc: [H / bpx.ag]f32 = undefined;
+    bpx.quantAct(x, aq, &sum, &sc);
     const gu = try gpa.alloc(f32, K * 2 * I);
     const y = try gpa.alloc(f32, K * H);
     try out.print("decode expert phase: {d} of {d} random experts a layer ({d:.2} MB a layer), weights past L3\n", .{ K, E, @as(f64, @floatFromInt(K * bytes_e)) / 1e6 });
@@ -54,7 +55,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
             for (0..layers + 20) |li| {
                 if (li == 20) t0 = Gpu.now(); // after a warm-up
                 pick(rnd, &sel);
-                bpx.experts(pool, l, &sel, aq, &sum, sc, I, H, parts, gu, y);
+                bpx.experts(pool, l, &sel, aq, &sum, &sc, I, H, parts, gu, y);
             }
             const us = @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / layers;
             const gbs = @as(f64, @floatFromInt(K * bytes_e)) / us / 1e3;
@@ -76,17 +77,18 @@ fn rotCost(gpa: std.mem.Allocator, rnd: std.Random, out: *std.Io.Writer) !void {
     var x: [H]f32 align(64) = undefined;
     for (&x) |*v| v.* = rnd.floatNorm(f32);
     var aq: [H]i8 align(64) = undefined;
-    var sum: [H / 128]i32 = undefined;
+    var sum: [H / bpx.ag]i32 = undefined;
+    var sc: [H / bpx.ag]f32 = undefined;
     var ns: [2]u64 = undefined;
     for ([_]bool{ false, true }, 0..) |on, k| {
         const reps = 2000;
         const t0 = Gpu.now();
         for (0..reps) |_| {
             var v = x;
-            _ = bpx.quantRot(if (on) r.gu else null, &v, &aq, &sum);
+            bpx.quantRot(if (on) r.gu else null, &v, &aq, &sum, &sc);
             for (0..2 * K) |_| {
                 var h: [I]f32 align(64) = x[0..I].*;
-                _ = bpx.quantRot(if (on) r.dn else null, &h, aq[0..I], sum[0 .. I / 128]);
+                bpx.quantRot(if (on) r.dn else null, &h, aq[0..I], sum[0 .. I / bpx.ag], sc[0 .. I / bpx.ag]);
             }
         }
         ns[k] = (Gpu.now() - t0) / reps;
@@ -98,14 +100,14 @@ fn rotCost(gpa: std.mem.Allocator, rnd: std.Random, out: *std.Io.Writer) !void {
 
 /// The prefill expert phase of one 512-token chunk and layer, as moe.bpBatch runs it.
 fn prefill(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, l: bpx.Layer, out: *std.Io.Writer) !void {
-    const G = H / 128 + 1;
+    const G = comptime bpx.actGroups(H);
     const aqx = try gpa.alignedAlloc(i8, .@"64", N * H);
     const sumx = try gpa.alloc(i32, N * G);
-    const scx = try gpa.alloc(f32, N);
+    const scx = try gpa.alloc(f32, N * G);
     const x = try gpa.alloc(f32, H);
     for (0..N) |t| {
         for (x) |*v| v.* = rnd.floatNorm(f32);
-        scx[t] = bpx.quantAct(x, aqx[t * H ..][0..H], sumx[t * G ..][0 .. H / 128]);
+        bpx.quantAct(x, aqx[t * H ..][0..H], sumx[t * G ..][0..G], scx[t * G ..][0..G]);
     }
     const slot_y = try gpa.alloc(f32, N * K * H);
     const order = try gpa.alloc(u32, N * K);
@@ -122,7 +124,7 @@ fn prefill(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, l: bpx.Layer, ou
             const j: *@This() = @ptrCast(@alignCast(p));
             var ap: [bpx.max_tokens][*]const i8 = undefined;
             var sp: [bpx.max_tokens][*]const i32 = undefined;
-            var sc: [bpx.max_tokens]f32 = undefined;
+            var sc: [bpx.max_tokens][*]const f32 = undefined;
             var yp: [bpx.max_tokens][*]f32 = undefined;
             var slots = j.order[j.start[e]..j.start[e + 1]];
             while (slots.len > 0) {
@@ -131,7 +133,7 @@ fn prefill(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, l: bpx.Layer, ou
                     const t = slot / K;
                     ap[i] = j.aqx[t * H ..].ptr;
                     sp[i] = j.sumx[t * G ..].ptr;
-                    sc[i] = j.scx[t];
+                    sc[i] = j.scx[t * G ..].ptr;
                     yp[i] = j.slot_y[slot * H ..].ptr;
                 }
                 bpx.expertTokens(j.l, e, ap[0..nt], sp[0..nt], sc[0..nt], I, yp[0..nt]);
@@ -149,10 +151,12 @@ fn prefill(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, l: bpx.Layer, ou
     for (1..9) |nt| {
         var ap: [8][*]const i8 = undefined;
         var sp: [8][*]const i32 = undefined;
+        var cp: [8][*]const f32 = undefined;
         var yp: [8][*]f32 = undefined;
         for (0..nt) |t| {
             ap[t] = aqx[t * H ..].ptr;
             sp[t] = sumx[t * G ..].ptr;
+            cp[t] = scx[t * G ..].ptr;
             yp[t] = slot_y[t * H ..].ptr;
         }
         var us: [2]f64 = undefined;
@@ -160,7 +164,7 @@ fn prefill(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, l: bpx.Layer, ou
             bpx.gemm_min = gmin;
             const reps = 200;
             const t0 = Gpu.now();
-            for (0..reps) |r| bpx.expertTokens(l, (r * 7) % E, ap[0..nt], sp[0..nt], scx[0..nt], I, yp[0..nt]);
+            for (0..reps) |r| bpx.expertTokens(l, (r * 7) % E, ap[0..nt], sp[0..nt], cp[0..nt], I, yp[0..nt]);
             us[i] = @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / reps;
         }
         try out.print(" {d}: {d:.0}/{d:.0}", .{ nt, us[0], us[1] });

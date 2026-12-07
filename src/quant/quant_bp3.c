@@ -301,6 +301,28 @@ float quarry_quantize_act_i8(const float *x,
     return scale;
 }
 
+/* int8 with one scale and sum per 64 values (2 per weight group), aq padded to whole groups */
+void zinc_quantize_act_g64(const float *x, size_t cols, int8_t *aq, int32_t *sum, float *scale) {
+    const size_t na = 2 * quarry_bp3_num_groups(cols);
+    memset(aq, 0, na * 64);
+    for (size_t g = 0; g < na; g++) {
+        size_t s = g * 64, n = s < cols ? cols - s : 0;
+        if (n > 64) n = 64;
+        float m = 0.0f;
+        for (size_t i = 0; i < n; i++) if (fabsf(x[s + i]) > m) m = fabsf(x[s + i]);
+        sum[g] = 0;
+        scale[g] = m / 127.0f;
+        if (m == 0.0f) continue;
+        float inv = 127.0f / m;
+        for (size_t i = 0; i < n; i++) {
+            float q = roundf(x[s + i] * inv);
+            q = q < -127.0f ? -127.0f : q > 127.0f ? 127.0f : q;
+            aq[s + i] = (int8_t)q;
+            sum[g] += (int32_t)q;
+        }
+    }
+}
+
 void quarry_fwht_f32_inplace(float *x, size_t n) {
     for (size_t len = 1; len < n; len <<= 1) {
         for (size_t i = 0; i < n; i += (len << 1)) {

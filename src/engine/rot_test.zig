@@ -33,16 +33,18 @@ fn kernelErr(a: std.mem.Allocator, bits: u8, rows: usize, cols: usize, w: []cons
     @memcpy(xr, x);
     const aq = try a.alignedAlloc(i8, .@"64", cols);
     defer a.free(aq);
-    var sum: [64]i32 = undefined;
-    const s = bpx.quantRot(signs, xr, aq, sum[0 .. cols / G]);
+    var sum: [128]i32 = undefined;
+    var s: [128]f32 = undefined;
+    const na = cols / bpx.ag;
+    bpx.quantRot(signs, xr, aq, sum[0..na], s[0..na]);
     const y = try a.alloc(f32, rows);
     defer a.free(y);
     if (bits == 3) {
         const bm: bp3.Bp3Matrix = .{ .rows = rows, .cols = cols, .n_groups = cols / G, .n_row_tiles = rows / 8, .planes = data.ptr, .scales_f16 = sc.ptr, .zeros_f16 = null };
-        bpx.gemvGateUp(&bm, aq, &sum, s, y);
+        bpx.gemvGateUp(&bm, aq, sum[0..na], s[0..na], y);
     } else {
         const qm: q4.Q4Matrix = .{ .rows = rows, .cols = cols, .n_groups = cols / G, .n_row_tiles = rows / 8, .nibbles = data.ptr, .scales_f16 = sc.ptr, .zeros_f16 = null };
-        bpx.gemvDown(&qm, aq, &sum, s, y);
+        bpx.gemvDown(&qm, aq, sum[0..na], s[0..na], y);
     }
     var num: f64 = 0;
     var den: f64 = 0;
