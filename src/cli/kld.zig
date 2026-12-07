@@ -14,13 +14,151 @@ const usage =
     \\
 ;
 
-const Header = extern struct {
+pub const Header = extern struct {
     magic: [4]u8 = "Q4ZL".*,
     version: u32 = 1,
     tokens: u32,
     vocab: u32,
     fingerprint: u64,
 };
+
+/// The token ids of `ref` if it is reference logits for this vocab and fingerprint.
+pub fn refIds(ref: []const u8, vocab: usize, fp: u64) ?[]align(1) const u32 {
+    if (ref.len < @sizeOf(Header)) return null;
+    const h = std.mem.bytesToValue(Header, ref[0..@sizeOf(Header)]);
+    if (h.tokens < 2) return null;
+    const want = @sizeOf(Header) + h.tokens * 4 + (h.tokens - 1) * @as(usize, h.vocab) * 4;
+    if (!std.mem.eql(u8, &h.magic, "Q4ZL") or h.vocab != vocab or h.fingerprint != fp or ref.len != want) return null;
+    return std.mem.bytesAsSlice(u32, ref[@sizeOf(Header)..][0 .. h.tokens * 4]);
+}
+
+/// Indices of the 5 largest of `x`, largest first.
+fn top5(x: []const f32) [5]usize {
+    var t: [5]usize = @splat(0);
+    var n: usize = 0;
+    for (x, 0..) |v, i| {
+        if (n == 5 and !(v > x[t[4]])) continue;
+        var j: usize = @min(n, 4);
+        while (j > 0 and v > x[t[j - 1]]) : (j -= 1) t[j] = t[j - 1];
+        t[j] = i;
+        n = @min(n + 1, 5);
+    }
+    return t;
+}
+
+/// One comparison: the Report q4z kld prints, plus top-5 agreement and non-finite logits.
+pub const Result = struct {
+    rep: qwen4.kld.Report = .{},
+    top5_has: usize = 0, // the reference's top token is in this model's top 5
+    top5_shared: usize = 0, // sum of |top5(ref) & top5(got)|
+    nonfinite: usize = 0, // positions with a NaN or infinite logit (kl() reads those as 0)
+
+    pub fn deinit(r: *Result, gpa: std.mem.Allocator) void {
+        r.rep.deinit(gpa);
+    }
+
+    pub fn add(r: *Result, gpa: std.mem.Allocator, want: []const f32, got: []const f32, next: u32) !void {
+        for (got) |v| if (!std.math.isFinite(v)) {
+            r.nonfinite += 1;
+            break;
+        };
+        try r.rep.add(gpa, want, got, next);
+        const a = top5(want);
+        const b = top5(got);
+        if (std.mem.indexOfScalar(usize, &b, a[0]) != null) r.top5_has += 1;
+        for (a) |x| {
+            if (std.mem.indexOfScalar(usize, &b, x) != null) r.top5_shared += 1;
+        }
+    }
+
+    /// Pool `o` into `r`, for a figure over every position.
+    pub fn merge(r: *Result, gpa: std.mem.Allocator, o: *const Result) !void {
+        try r.rep.kls.appendSlice(gpa, o.rep.kls.items);
+        r.rep.top1_same += o.rep.top1_same;
+        r.rep.nll_ref += o.rep.nll_ref;
+        r.rep.nll_got += o.rep.nll_got;
+        r.top5_has += o.top5_has;
+        r.top5_shared += o.top5_shared;
+        r.nonfinite += o.nonfinite;
+    }
+
+    /// Report.print's figures (same percentiles) plus top-5. Sorts the KLs.
+    pub fn summary(r: *Result) Summary {
+        const k = r.rep.kls.items;
+        const n = k.len;
+        if (n == 0) return .{};
+        std.mem.sort(f64, k, {}, std.sort.asc(f64));
+        const nf: f64 = @floatFromInt(n);
+        return .{
+            .positions = n,
+            .kl_mean = r.rep.mean(),
+            .kl_median = k[n / 2],
+            .kl_p99 = k[(n * 99) / 100],
+            .kl_max = k[n - 1],
+            .top1 = @as(f64, @floatFromInt(r.rep.top1_same)) / nf,
+            .top5 = @as(f64, @floatFromInt(r.top5_has)) / nf,
+            .top5_overlap = @as(f64, @floatFromInt(r.top5_shared)) / (5 * nf),
+            .ppl_ref = @exp(r.rep.nll_ref / nf),
+            .ppl_got = @exp(r.rep.nll_got / nf),
+            .nonfinite = r.nonfinite,
+        };
+    }
+};
+
+pub const Summary = struct {
+    positions: usize = 0,
+    kl_mean: f64 = 0,
+    kl_median: f64 = 0,
+    kl_p99: f64 = 0,
+    kl_max: f64 = 0,
+    top1: f64 = 0,
+    top5: f64 = 0,
+    top5_overlap: f64 = 0,
+    ppl_ref: f64 = 0,
+    ppl_got: f64 = 0,
+    nonfinite: usize = 0,
+};
+
+/// Run the model over `ids`; write the reference (header, ids, logits of each position but
+/// the last) to `w`. Returns the perplexity.
+pub fn save(model: *const qwen4.Model, st: *qwen4.State, ids: []const u32, fp: u64, w: *std.Io.Writer, progress: ?*std.Io.Writer) !f64 {
+    const h: Header = .{ .tokens = @intCast(ids.len), .vocab = @intCast(model.cfg.vocab_size), .fingerprint = fp };
+    try w.writeAll(std.mem.asBytes(&h));
+    try w.writeAll(std.mem.sliceAsBytes(ids));
+    var nll: f64 = 0;
+    for (ids[0 .. ids.len - 1], 0..) |id, t| {
+        const logits = (try model.step(st, id, true)).?;
+        try w.writeAll(std.mem.sliceAsBytes(logits));
+        nll += qwen4.kld.nll(logits, ids[t + 1]);
+        try tick(progress, t + 1, ids.len - 1);
+    }
+    try w.flush();
+    return @exp(nll / @as(f64, @floatFromInt(ids.len - 1)));
+}
+
+/// Run the model over a reference's tokens and compare with its logits.
+pub fn compare(gpa: std.mem.Allocator, model: *const qwen4.Model, st: *qwen4.State, ref: []const u8, fp: u64, progress: ?*std.Io.Writer) !Result {
+    const V = model.cfg.vocab_size;
+    const ids = refIds(ref, V, fp) orelse return error.BadRef;
+    const base = @sizeOf(Header) + ids.len * 4;
+    var r: Result = .{};
+    errdefer r.deinit(gpa);
+    const want = try gpa.alloc(f32, V);
+    defer gpa.free(want);
+    for (0..ids.len - 1) |t| {
+        const logits = (try model.step(st, ids[t], true)).?;
+        @memcpy(std.mem.sliceAsBytes(want), ref[base + t * V * 4 ..][0 .. V * 4]);
+        try r.add(gpa, want, logits, ids[t + 1]);
+        try tick(progress, t + 1, ids.len - 1);
+    }
+    return r;
+}
+
+fn tick(progress: ?*std.Io.Writer, i: usize, n: usize) !void {
+    const p = progress orelse return;
+    try p.print("\r{d}/{d}", .{ i, n });
+    try p.flush();
+}
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null } = .{};
@@ -53,7 +191,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (saving) load.needRaw(&ckpt, "kld --save", out) catch return fail(out);
 
     var ref: []const u8 = &.{};
-    var hdr: Header = undefined;
+    var positions: usize = 0;
     if (comparing) {
         _ = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
         ref = ckpt.mapFile(io, o.ref.?) catch {
@@ -64,12 +202,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             try out.print("q4z kld: '{s}' is too short\n", .{o.ref.?});
             return fail(out);
         }
-        hdr = std.mem.bytesToValue(Header, ref[0..@sizeOf(Header)]);
-        const want = @sizeOf(Header) + hdr.tokens * 4 + (hdr.tokens - 1) * @as(usize, hdr.vocab) * 4;
-        if (!std.mem.eql(u8, &hdr.magic, "Q4ZL") or hdr.vocab != model.cfg.vocab_size or hdr.fingerprint != fp or ref.len != want) {
+        const ids = refIds(ref, model.cfg.vocab_size, fp) orelse {
             try out.print("q4z kld: '{s}' is not reference logits for this model\n", .{o.ref.?});
             return fail(out);
-        }
+        };
+        positions = ids.len - 1;
     }
 
     var st = try qwen4.State.init(gpa, &model);
@@ -92,7 +229,6 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         st.route_hist = h;
     }
 
-    const V = model.cfg.vocab_size;
     if (saving) {
         const tok_json = load.modelFile(io, arena, o.model.?, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
         var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
@@ -102,43 +238,22 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             try out.print("q4z kld: the text is only {d} tokens\n", .{all.len});
             return fail(out);
         }
-        const ids = all[0..tokens];
         const f = try std.Io.Dir.cwd().createFile(io, o.save.?, .{ .truncate = true });
         defer f.close(io);
-        const h: Header = .{ .tokens = @intCast(tokens), .vocab = @intCast(V), .fingerprint = fp };
-        try f.writePositionalAll(io, std.mem.asBytes(&h), 0);
-        try f.writePositionalAll(io, std.mem.sliceAsBytes(ids), @sizeOf(Header));
-        const base = @sizeOf(Header) + tokens * 4;
-        var nll: f64 = 0;
-        for (ids[0 .. tokens - 1], 0..) |id, t| {
-            const logits = (try model.step(&st, id, true)).?;
-            try f.writePositionalAll(io, std.mem.sliceAsBytes(logits), base + t * V * 4);
-            nll += qwen4.kld.nll(logits, ids[t + 1]);
-            try out.print("\r{d}/{d}", .{ t + 1, tokens - 1 });
-            try out.flush();
-        }
-        try out.print("\nsaved {s}; perplexity {d:.3}\n", .{ o.save.?, @exp(nll / @as(f64, @floatFromInt(tokens - 1))) });
+        var buf: [1 << 16]u8 = undefined;
+        var fw: std.Io.File.Writer = .init(f, io, &buf);
+        const ppl = try save(&model, &st, all[0..tokens], fp, &fw.interface, out);
+        try out.print("\nsaved {s}; perplexity {d:.3}\n", .{ o.save.?, ppl });
         try out.flush();
         return 0;
     }
 
-    const ids = std.mem.bytesAsSlice(u32, ref[@sizeOf(Header)..][0 .. hdr.tokens * 4]);
-    const base = @sizeOf(Header) + hdr.tokens * 4;
-    var rep: qwen4.kld.Report = .{};
-    defer rep.deinit(gpa);
-    const want_logits = try gpa.alloc(f32, V);
-    defer gpa.free(want_logits);
-    for (0..hdr.tokens - 1) |t| {
-        const logits = (try model.step(&st, ids[t], true)).?;
-        @memcpy(std.mem.sliceAsBytes(want_logits), ref[base + t * V * 4 ..][0 .. V * 4]);
-        try rep.add(gpa, want_logits, logits, ids[t + 1]);
-        try out.print("\r{d}/{d}", .{ t + 1, hdr.tokens - 1 });
-        try out.flush();
-    }
+    var res = try compare(gpa, &model, &st, ref, fp, out);
+    defer res.deinit(gpa);
     try out.writeAll("\n");
-    try rep.print(out);
+    try res.rep.print(out);
     if (st.route_hist) |h| try printHist(out, h, model.cfg.numLayers(), model.cfg.num_experts);
-    if (st.min_expert_w > 0) try out.print("experts skipped below weight {d}: {d} of {d} ({d:.1}%)\n", .{ st.min_expert_w, st.experts_skipped, (hdr.tokens - 1) * model.cfg.numLayers() * model.cfg.top_k, 100.0 * @as(f64, @floatFromInt(st.experts_skipped)) / @as(f64, @floatFromInt((hdr.tokens - 1) * model.cfg.numLayers() * model.cfg.top_k)) });
+    if (st.min_expert_w > 0) try out.print("experts skipped below weight {d}: {d} of {d} ({d:.1}%)\n", .{ st.min_expert_w, st.experts_skipped, positions * model.cfg.numLayers() * model.cfg.top_k, 100.0 * @as(f64, @floatFromInt(st.experts_skipped)) / @as(f64, @floatFromInt(positions * model.cfg.numLayers() * model.cfg.top_k)) });
     try out.flush();
     return 0;
 }
@@ -183,4 +298,18 @@ fn printHist(out: *std.Io.Writer, h: []u32, layers: usize, experts: usize) !void
     }
     const L: f64 = @floatFromInt(layers);
     try out.print("  mean: {d:.0}% / {d:.0}%, {d:.1} unused a layer (uniform would be 10% / 25%)\n", .{ 100 * tot10 / L, 100 * tot25 / L, @as(f64, @floatFromInt(unused)) / L });
+}
+
+test "top5 and the comparison's top-5 counts" {
+    const x = [_]f32{ 0.1, 5, -1, 3, 9, 2, 7, 4 };
+    try std.testing.expectEqual([5]usize{ 4, 6, 1, 7, 3 }, top5(&x));
+    const y = [_]f32{ 9, 5, -1, 3, 0, 2, 7, 4 }; // the reference's top (4) drops out
+    var r: Result = .{};
+    defer r.deinit(std.testing.allocator);
+    try r.add(std.testing.allocator, &x, &y, 1);
+    try std.testing.expectEqual(@as(usize, 0), r.top5_has);
+    try std.testing.expectEqual(@as(usize, 4), r.top5_shared);
+    const s = r.summary();
+    try std.testing.expectEqual(@as(usize, 1), s.positions);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.8), s.top5_overlap, 1e-12);
 }
