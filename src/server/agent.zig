@@ -9,6 +9,8 @@ const bpe = @import("../tok/bpe.zig");
 const tools = @import("../tools/tools.zig");
 const prefetch = @import("agent_input.zig");
 const Image = @import("../engine/session.zig").Image;
+const engine = @import("../engine/model.zig");
+const zstats = @import("stats.zig");
 const loop = tools.loop;
 const Value = std.json.Value;
 
@@ -128,10 +130,13 @@ const Gen = struct {
         const ka: http.KeepAlive = .{ .fd = g.fd orelse -1, .api = .openai };
         if (g.fd != null) http.setHook(lm, &ka);
         defer lm.st.chunk_hook = null;
+        var usage: engine.Session.GenerationUsage = .{};
+        lm.generation_usage = &usage;
+        defer lm.generation_usage = null;
         var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd };
         _ = lm.generateStream(a, prompt, g.gp.max_tokens, im_end, g.gp.sample, &live, Live.onToken) catch |e| if (e != error.StopSequence) return e;
         try live.dec.flush(&live, Live.onEvent);
-        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated, .reused = lm.reused_tokens };
+        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated, .reused = lm.reused_tokens, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns };
     }
 };
 
@@ -174,10 +179,28 @@ pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
         conv = c.string;
     };
     if (stream) http.writeAll(fd, http.sse_headers) catch return;
-    var out: Out = .{ .alloc = alloc, .fd = fd, .stream = stream };
+    const gp = http.parseGenParams(alloc, body, cfg.max_tokens, cfg.default_sample);
+    var out: Out = .{ .alloc = alloc, .fd = fd, .stream = stream, .usage = gp.include_usage, .timings = gp.include_usage or gp.timings_per_token };
     var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, stream);
     defer o.deinit();
     (if (stream) out.end(&o) else out.reply(&o)) catch {};
+}
+
+const Timings = struct { prompt_n: usize = 0, cache_n: usize = 0, prompt_ms: f64 = 0, predicted_n: usize = 0, predicted_ms: f64 = 0 };
+
+/// The turn's figures in llama.cpp's shape: prefill and decode over all steps; cache_n is
+/// what the first step reused (later steps reuse everything by construction).
+fn timingsOf(r: *const loop.Outcome) Timings {
+    var t: Timings = .{};
+    for (r.gens, 0..) |g, i| {
+        if (i == 0) t.cache_n = g.reused;
+        t.prompt_n += g.prompt -| g.reused;
+        t.predicted_n += g.produced;
+        t.prompt_ms += @as(f64, @floatFromInt(g.prompt_ns)) / std.time.ns_per_ms;
+        t.predicted_ms += @as(f64, @floatFromInt(g.work_ns)) / std.time.ns_per_ms;
+    }
+    zstats.record(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms);
+    return t;
 }
 
 const chunk_head = "data: {\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ http.model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":";
@@ -188,6 +211,8 @@ const Out = struct {
     fd: std.c.fd_t,
     stream: bool,
     calls: usize = 0,
+    usage: bool = false, // stream_options.include_usage
+    timings: bool = false, // and llama.cpp's timings chunk
 
     fn sink(o: *Out) loop.Sink {
         return .{ .ctx = o, .f = f, .tick = tick };
@@ -227,8 +252,21 @@ const Out = struct {
 
     fn end(o: *Out, r: *const loop.Outcome) !void {
         var b: [256]u8 = undefined;
+        const t = timingsOf(r);
+        if (o.timings) {
+            const rec = try std.json.Stringify.valueAlloc(o.alloc, .{ .choices = [0]u32{}, .timings = t }, .{});
+            defer o.alloc.free(rec);
+            try http.writeAll(o.fd, "data: ");
+            try http.writeAll(o.fd, rec);
+            try http.writeAll(o.fd, "\n\n");
+        }
         try http.writeAll(o.fd, chunk_head);
-        try http.writeAll(o.fd, try std.fmt.bufPrint(&b, "{{}},\"finish_reason\":\"{s}\"}}]}}\n\ndata: [DONE]\n\n", .{r.finish()}));
+        try http.writeAll(o.fd, try std.fmt.bufPrint(&b, "{{}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{r.finish()}));
+        if (o.usage) {
+            const prompt = if (r.gens.len > 0) r.gens[0].prompt else 0;
+            try http.writeAll(o.fd, try std.fmt.bufPrint(&b, "data: {{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\n", .{ prompt, t.predicted_n, prompt + t.predicted_n }));
+        }
+        try http.writeAll(o.fd, "data: [DONE]\n\n");
     }
 
     fn reply(o: *Out, r: *const loop.Outcome) !void {
@@ -252,6 +290,7 @@ const Out = struct {
             .model = http.model_id,
             .choices = .{.{ .index = 0, .message = msg, .finish_reason = r.finish() }},
             .usage = .{ .prompt_tokens = prompt, .completion_tokens = r.ids.len -| prompt, .total_tokens = r.ids.len },
+            .timings = timingsOf(r),
             .zinc_tools = r.steps,
         }, .{ .emit_null_optional_fields = false });
         defer a.free(doc);

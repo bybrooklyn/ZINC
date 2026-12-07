@@ -56,7 +56,7 @@ fn start(io: std.Io, a: std.mem.Allocator, root: []const u8) !Server {
     const log = try std.Io.Dir.cwd().createFile(io, try std.fmt.allocPrint(a, "{s}/serve.log", .{root}), .{});
     defer log.close(io);
     const child = try std.process.spawn(io, .{
-        .argv = &.{ zn_exe, "serve", "--model", dir, "--port", ps, "--gpu", "off", "--threads", "1", "--ctx", "2048", "--sessions", "2" },
+        .argv = &.{ zn_exe, "serve", "--model", dir, "--port", ps, "--gpu", "off", "--threads", "1", "--ctx", "2048", "--sessions", "2", "--no-tools" },
         .environ_map = &env,
         .stdin = .ignore,
         .stdout = .{ .file = log },

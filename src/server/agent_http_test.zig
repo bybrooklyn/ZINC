@@ -79,7 +79,7 @@ test "tools over HTTP: zinc events, approval, the JSON reply, files" {
     try agent_test.registry(&rt.reg);
     const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 40, .tools = &rt };
 
-    const stream_body = "{\"stream\":true," ++ agent_test.body[1..];
+    const stream_body = "{\"stream\":true,\"stream_options\":{\"include_usage\":true}," ++ agent_test.body[1..];
     const req = try request(alloc, "/v1/chat/completions", "", stream_body);
     defer alloc.free(req);
     const sse = try exchange(cfg, req, {}, ignore);
@@ -88,6 +88,7 @@ test "tools over HTTP: zinc events, approval, the JSON reply, files" {
     try testing.expect(std.mem.indexOf(u8, sse, "\"type\":\"tool_end\"") != null);
     try testing.expect(std.mem.indexOf(u8, sse, "\"tool_calls\"") == null); // built-ins never go to the client
     try testing.expect(std.mem.endsWith(u8, sse, "data: [DONE]\n\n"));
+    try testing.expect(std.mem.indexOf(u8, sse, "\"timings\":{\"prompt_n\":") != null and std.mem.indexOf(u8, sse, "\"usage\":{\"prompt_tokens\":") != null);
 
     // manual mode: the turn waits until the approve endpoint allows the call
     tools.settings.source = manual;

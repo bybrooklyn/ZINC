@@ -11,6 +11,7 @@ const gpu_opt = @import("gpu_opt.zig");
 const load = @import("load.zig");
 const slots = @import("../server/slots.zig");
 const Scheduler = @import("../server/scheduler.zig").Scheduler;
+const tools = @import("../tools/tools.zig");
 const gov = @import("../gov/governor.zig");
 const hal = @import("../gpu/hal.zig");
 const ple = @import("../engine/ple.zig");
@@ -43,7 +44,7 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
     return p;
 }
 
-/// `zn serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar]`
+/// `zn serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar] [--no-tools]`
 /// The API key may come from ZINC_API_KEY instead (kept out of the process list).
 /// --ctx N: the context cap (default 1M); nothing is reserved for it, KV grows in pages.
 /// --kv-nvfp4-after N: a conversation past N tokens (default 128K) whose BF16 KV would not
@@ -71,6 +72,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var gpu_spec: gpu_opt.Spec = if (saved.cpu_only) .{ .mode = .off } else .{ .ordinal = saved.gpu_ordinal };
     var ascii_output = false;
     var grammar = true;
+    var tools_on = true; // zn's own tools (docs/29); --no-tools: requests as clients send them
     var read_timeout_s: u32 = 60;
     var queue_timeout_s: u32 = 600;
     var n_sessions: usize = 3;
@@ -87,6 +89,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         }
         if (std.mem.eql(u8, a, "--no-grammar")) {
             grammar = false;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--no-tools")) {
+            tools_on = false;
             continue;
         }
         if (std.mem.eql(u8, a, "--ascii-only")) {
@@ -254,9 +260,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     std.Io.Dir.cwd().createDirPath(io, data) catch {};
     // written once the port is ours (a second server that fails to bind leaves it alone)
     const pid_file = try std.fmt.allocPrintSentinel(arena, "{s}/serve.pid", .{data}, 0);
+    // zn's own tools (docs/29): the built-ins, files and workspaces under the data dir
+    var store: tools.files.Store = .{ .root = data, .io = io };
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .env = .{ .io = io, .store = &store } };
+    defer rt.reg.deinit();
+    try tools.builtins.addAll(&rt.reg);
     // Ctrl+C / SIGTERM from here on stop the server gracefully (sys/shutdown.zig)
     try shutdown.install();
     const clean = try http.serve(gpa, .{
+        .tools = if (tools_on) &rt else null,
         .io = io,
         .ui_dir = ui_dir,
         .ui_bundle = bundle,
