@@ -118,6 +118,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     session.st.dev = dev;
+    session.st.trunk = dev;
     if (ascii_output) {
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
         session.output = try qwen4.RestrictedOutput.init(arena, allowed);

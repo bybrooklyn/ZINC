@@ -102,7 +102,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
             if (layer.ple) |*p| plePart(c, st, p, &ls.ple.?, &ch, chunk);
             pre(c, st, &layer.attn_hc, &ch, n, true);
             switch (layer.kind) {
-                .linear_attention => gdnPart(c, st, &layer.gdn.?, &ls.gdn.?, &ch, n),
+                .linear_attention => gdnPart(c, st, li, &layer.gdn.?, &ls.gdn.?, &ch, n),
                 .indexed_attention => try attnPart(c, st, &layer.attn.?, &ls.attn.?, li, &ch, n, p0),
             }
             inject(H, c.hc_count, &ch, n);
@@ -194,7 +194,7 @@ fn plePart(cfg: *const Config, st: *State, p: *const ple.Ple, ps: *ple.PleState,
     st.prof.ple += now() - t1;
 }
 
-fn gdnPart(cfg: *const Config, st: *State, g: *const gdn.Gdn, gs: *gdn.GdnState, ch: *Chunk, n: usize) void {
+fn gdnPart(cfg: *const Config, st: *State, li: usize, g: *const gdn.Gdn, gs: *gdn.GdnState, ch: *Chunk, n: usize) void {
     const H = cfg.hidden_size;
     const nv = cfg.num_v_heads;
     const vd = nv * cfg.v_head_dim;
@@ -206,7 +206,11 @@ fn gdnPart(cfg: *const Config, st: *State, g: *const gdn.Gdn, gs: *gdn.GdnState,
     st.matmat(g.b, n, xs, ch.gb[0 .. n * nv]);
     const t0 = now();
     defer st.prof.gdn += now() - t0;
-    for (0..n) |t| gdn.core(cfg, st.pool, g, gs, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], st.gdn_delta[0..cfg.v_head_dim], row(ch.o, t, vd));
+    const on_gpu = if (st.trunk) |d| blk: {
+        d.gdnChunk(cfg, li, gs, n, ch.raw, ch.z, ch.ga, ch.gb, ch.o) catch break :blk false;
+        break :blk true;
+    } else false;
+    if (!on_gpu) for (0..n) |t| gdn.core(cfg, st.pool, g, gs, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], st.gdn_delta[0..cfg.v_head_dim], row(ch.o, t, vd));
     st.matmat(g.out, n, ch.o[0 .. n * vd], ch.ys[0 .. n * H]);
 }
 

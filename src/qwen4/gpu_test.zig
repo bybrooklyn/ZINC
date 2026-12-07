@@ -234,3 +234,35 @@ test "decode on the GPU-resident trunk matches the CPU step" {
     for (a, b) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
     try testing.expect(!gpu.failed);
 }
+
+test "prefill with the GDN recurrence on the GPU matches the CPU prefill" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try model_zig.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, tiny.golden, .{});
+    defer parsed.deinit();
+    const items = parsed.value.object.get("tokens").?.array.items;
+    const toks = try gpa.alloc(u32, items.len);
+    defer gpa.free(toks);
+    for (items, toks) |v, *t| t.* = @intCast(v.integer);
+
+    var cpu = try model_zig.State.init(gpa, &model);
+    defer cpu.deinit();
+    var gst = try model_zig.State.init(gpa, &model);
+    defer gst.deinit();
+    gst.gpu = gpu;
+    gst.trunk = dev;
+    gst.prefill_chunk = 5; // several chunks, so the state carries across them
+    const a = (try model.prefill(&cpu, toks, true, null)).?;
+    const b = (try model.prefill(&gst, toks, true, null)).?;
+    for (a, b) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+    try testing.expect(!gpu.failed);
+}
