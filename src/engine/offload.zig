@@ -60,10 +60,11 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
     var s: Summary = .{ .q8 = opts.q8 };
     // matrices that read the same input go up together: the GPU runs each group as one
     for (model.layers) |*l| {
-        for ([_]*const Hyper{ &l.attn_hc, &l.mlp_hc }) |h| if (h.inject) |inj| group(gpu, model, opts, &.{ h.down, inj });
-        if (l.gdn) |g| group(gpu, model, opts, &.{ g.qkv, g.z, g.a, g.b });
-        if (l.attn) |at| group(gpu, model, opts, &.{ at.q, at.k, at.v, at.idx });
-        group(gpu, model, opts, &.{ l.moe.sh_gate, l.moe.sh_up });
+        for ([_]*const Hyper{ &l.attn_hc, &l.mlp_hc }) |h| if (h.inject) |inj| group(gpu, model, opts, false, &.{ h.down, inj });
+        if (l.gdn) |g| group(gpu, model, opts, false, &.{ g.qkv, g.z, g.a, g.b });
+        if (l.attn) |at| group(gpu, model, opts, false, &.{ at.q, at.k, at.v, at.idx });
+        group(gpu, model, opts, false, &.{ l.moe.sh_gate, l.moe.sh_up });
+        group(gpu, model, opts, true, &.{ l.moe.router, l.moe.sh_scale });
     }
     for (list.items) |m| {
         const k = kindOf(model, opts, m);
@@ -113,8 +114,8 @@ fn sizeOf(m: Mat, k: Kind) usize {
 }
 
 /// Upload each run of `ms` that shares a layout as one buffer, if it fits; the rest is left
-/// to the one-by-one loop. Float runs only with opts.q8 (the classes kept exact).
-fn group(gpu: *Gpu, model: *const Model, opts: Options, ms: []const Mat) void {
+/// to the one-by-one loop. Float runs are eligible when opts.q8 or allow_raw is set.
+fn group(gpu: *Gpu, model: *const Model, opts: Options, allow_raw: bool, ms: []const Mat) void {
     var i: usize = 0;
     while (i < ms.len) {
         const k = kindOf(model, opts, ms[i]);
@@ -122,7 +123,7 @@ fn group(gpu: *Gpu, model: *const Model, opts: Options, ms: []const Mat) void {
         while (j < ms.len and kindOf(model, opts, ms[j]) == k and ms[j].enc == ms[i].enc) j += 1;
         defer i = j;
         const run = ms[i..j];
-        if (run.len < 2 or (k == .raw and !opts.q8)) continue;
+        if (run.len < 2 or (k == .raw and !opts.q8 and !allow_raw)) continue;
         var size: usize = 0;
         for (run) |m| size += sizeOf(m, k);
         if (gpu.freeVram() < size + opts.reserve) continue;

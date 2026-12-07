@@ -1813,24 +1813,47 @@ extern "C" __global__ void __launch_bounds__(128) k_attn_attend(const float *q, 
 }
 
 // Merge each head's splits and gate: out = (sum of weighted V / sum of weights) * sigmoid(gate).
-extern "C" __global__ void k_attn_combine(const float *part, const float *proj, float *out, unsigned splits, unsigned hd) {
-    unsigned h = blockIdx.x;
-    const float *p = part + (size_t)h * splits * (hd + 2);
+__device__ __forceinline__ float ad_combine_max(const float *p, unsigned splits, unsigned hd) {
     float M = -INFINITY;
     for (unsigned s = 0; s < splits; s++)
         if (p[s * (hd + 2) + 1] > 0.f) M = fmaxf(M, p[s * (hd + 2)]);
-    for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
-        float L = 0.f, a = 0.f;
-        for (unsigned s = 0; s < splits; s++) {
-            const float *ps = p + s * (hd + 2);
-            if (ps[1] > 0.f) {
-                float c = expf(ps[0] - M);
-                L += ps[1] * c;
-                a += ps[2 + i] * c;
-            }
+    return M;
+}
+
+__device__ __forceinline__ float ad_combine_value(const float *p, float g, unsigned splits, unsigned hd, unsigned i, float M) {
+    float L = 0.f, a = 0.f;
+    for (unsigned s = 0; s < splits; s++) {
+        const float *ps = p + s * (hd + 2);
+        if (ps[1] > 0.f) {
+            float c = expf(ps[0] - M);
+            L += ps[1] * c;
+            a += ps[2 + i] * c;
         }
-        float g = proj[h * 2 * hd + hd + i];
-        out[h * hd + i] = a / L * (1.f / (1.f + expf(-g)));
+    }
+    return a / L * (1.f / (1.f + expf(-g)));
+}
+
+extern "C" __global__ void k_attn_combine(const float *part, const float *proj, float *out, unsigned splits, unsigned hd) {
+    unsigned h = blockIdx.x;
+    const float *p = part + (size_t)h * splits * (hd + 2);
+    const float *g = proj + h * 2 * hd + hd;
+    float M = ad_combine_max(p, splits, hd);
+    for (unsigned i = threadIdx.x; i < hd; i += blockDim.x)
+        out[h * hd + i] = ad_combine_value(p, g[i], splits, hd, i, M);
+}
+
+// Keep one thread per output for the split merge, then quantize 64 values per warp.
+extern "C" __global__ void k_attn_combine_q(const float *part, const float *proj, float *out, unsigned splits,
+                                          unsigned hd, signed char *xq, float *xs) {
+    __shared__ float merged[256];
+    unsigned h = blockIdx.x, i = threadIdx.x;
+    const float *p = part + (size_t)h * splits * (hd + 2);
+    const float *g = proj + h * 2 * hd + hd;
+    merged[i] = ad_combine_value(p, g[i], splits, hd, i, ad_combine_max(p, splits, hd));
+    __syncthreads();
+    if (i < hd / 2) {
+        unsigned lane = i & 31, base = i / 32 * 64;
+        put64q(out, xq, xs, h * hd + base, lane, merged[base + lane], merged[base + 32 + lane]);
     }
 }
 

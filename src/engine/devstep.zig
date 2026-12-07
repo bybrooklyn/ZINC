@@ -152,7 +152,7 @@ pub const Dev = struct {
             }
         };
         d.streams = try A.f(d, H4);
-        d.xl = try A.f(d, H + c.num_experts);
+        d.xl = try A.f(d, H + c.num_experts + 1);
         d.y = try A.f(d, H);
         d.normed = try A.f(d, H4);
         // outputs of matrices uploaded together sit back to back (Gpu.mvDevMany)
@@ -167,7 +167,7 @@ pub const Dev = struct {
         d.o = try A.f(d, vd);
         d.sg = try A.f(d, 2 * c.shared_inter);
         d.su = off(d.sg, c.shared_inter);
-        d.scale = try A.f(d, 1);
+        d.scale = off(d.xl, H + c.num_experts);
         d.shy = try A.f(d, H);
         d.logits = try A.f(d, c.vocab_size);
         const q_dim = c.num_heads * c.head_dim;
@@ -530,10 +530,10 @@ pub const Dev = struct {
     }
 
     /// The shared expert of x (d.xl): d.shy and its gate's input d.scale.
-    fn shared(d: *Dev, c: anytype, m: anytype) !void {
+    fn shared(d: *Dev, c: anytype, m: anytype, scale_done: bool) !void {
         const gpu = d.gpu;
         try gpu.mvDevMany(&.{ m.sh_gate, m.sh_up }, d.xl, d.sg);
-        try gpu.mvDev(m.sh_scale, d.xl, d.scale);
+        if (!scale_done) try gpu.mvDev(m.sh_scale, d.xl, d.scale);
         var sg = d.sg;
         var su = d.su;
         var S: u32 = @intCast(c.shared_inter);
@@ -645,6 +645,7 @@ pub const Dev = struct {
         const H = c.hidden_size;
         const E = c.num_experts;
         const gpu = d.gpu;
+        const pinned_xl = d.pinned[0].host_ptr != null;
         gpu.stepBeginAt(d.bank + @intFromBool(!want_logits));
         errdefer gpu.segAbort(); // no half-recorded segment outlives a failed step
         if (fuse) |f| {
@@ -699,17 +700,18 @@ pub const Dev = struct {
                     try gpu.mvDevMany(&.{ a.q, a.k, a.v, a.idx }, d.xl, d.proj); // q | k | v | idx
                     if (ga != null and ga.?.has(li)) { // the core on the GPU too: nothing comes back
                         const g = ga.?;
-                        try g.layer(li, d.proj, d.aout);
+                        try g.layerWithQuant(li, d.proj, d.aout, !no_fuse);
+                        if (no_fuse) try gpu.quantX(d.aout, q_dim);
                     } else {
                         const hp = d.host_xl[0 .. 2 * q_dim + 2 * kv_dim + idn];
-                        try gpu.get(hp, d.proj);
+                        try gpu.getWithPinned(hp, d.proj, pinned_xl);
                         const ao = st.attn_out[0..q_dim];
                         const t0 = Gpu.now();
                         try attn.core(c, st, a, &ls.attn.?, li, hp[0 .. 2 * q_dim], hp[2 * q_dim ..][0..kv_dim], hp[2 * q_dim + kv_dim ..][0..kv_dim], hp[2 * q_dim + 2 * kv_dim ..][0..idn], ao);
                         st.step_prof.mixer += Gpu.now() - t0;
                         try gpu.put(d.aout, ao);
+                        try gpu.quantX(d.aout, q_dim);
                     }
-                    try gpu.quantX(d.aout, q_dim);
                     try gpu.mvDev(a.o, d.aout, d.y);
                 },
             }
@@ -717,7 +719,8 @@ pub const Dev = struct {
             try d.pre(c, &layer.mlp_hc, d.mlp_norm[li], true, normed);
             // router and shared-expert inputs on the GPU; the routed experts on the CPU
             const m = &layer.moe;
-            try gpu.mvDev(m.router, d.xl, off(d.xl, H));
+            const scale_done = try gpu.mvDevSmallPair(.{ m.router, m.sh_scale }, d.xl, off(d.xl, H));
+            if (!scale_done) try gpu.mvDev(m.router, d.xl, off(d.xl, H));
             const xs = gpu.xslot(d.xl, H);
             const res = if (d.xc) |x| x.resident(li) and m.bp != null and bpx.cacheable(m.bp.?) and !st.bf16_experts and xs != null else false;
             // a resident layer routes on the GPU too, and nothing comes back (the CPU routes
@@ -725,13 +728,13 @@ pub const Dev = struct {
             const groute = res and !cpu_route and st.trace == null and st.route_hist == null and st.min_expert_w == 0 and c.top_k <= 32;
             // routed as soon as the logits are made
             if (groute) try d.xc.?.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob) else {
-                if (res) try gpu.get(d.host_xl[H..][0..E], off(d.xl, H)) else try gpu.get(d.host_xl[0 .. H + E], d.xl);
+                if (res) try gpu.getWithPinned(d.host_xl[H..][0..E], off(d.xl, H), pinned_xl) else try gpu.getWithPinned(d.host_xl[0 .. H + E], d.xl, pinned_xl);
             }
-            // the shared expert needs nothing from the CPU: it runs while the CPU runs the
-            // routed experts (segEnd sends it now rather than with the next copy)
+            // Submit the shared work before CPU routing or expert work. Keep it in the
+            // current graph segment when routing and experts both stay on the GPU.
             if (!serial_shared) {
-                try d.shared(c, m);
-                try gpu.segEnd();
+                try d.shared(c, m, scale_done);
+                if (!groute) try gpu.segEnd();
             }
             const nsel = if (groute) 0 else moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
             const sel = st.moe_sel[0..nsel];
@@ -797,7 +800,7 @@ pub const Dev = struct {
                 try gpu.put(d.y, d.host_y);
             }
             if (ahead) |a| a.release();
-            if (serial_shared) try d.shared(c, m);
+            if (serial_shared) try d.shared(c, m, scale_done);
             // the gated shared expert, the inject and the next norm (not past a PLE layer)
             const last = li + 1 == model.layers.len;
             const next: ?Ptr = if (last) d.mixer_norm else if (model.layers[li + 1].ple == null) d.attn_norm[li + 1] else null;
@@ -808,7 +811,7 @@ pub const Dev = struct {
         // the new KV rows come down just before the step's last copy
         if (!want_logits) {
             if (ga) |a| try a.send();
-            try gpu.get(d.host_xl[0..1], d.xl); // keep the step synchronous
+            try gpu.getWithPinned(d.host_xl[0..1], d.xl, pinned_xl); // keep the step synchronous
             try d.streamsOut(st);
             if (ga) |a| try a.land(st, pos);
             if (d.xc) |x| try x.flushFills();
