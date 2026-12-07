@@ -555,6 +555,9 @@ pub const Gpu = struct {
         try self.segEnd();
         const t0 = now();
         defer self.busy_ns += now() - t0;
+        // wait (polled, with its deadline) first: a copy into pageable memory would block
+        // in the driver until the queued work is done, with no limit
+        try B.syncStream(self.stream);
         try B.download(std.mem.sliceAsBytes(data), d, self.stream);
         try B.syncStream(self.stream);
         self.trips += 1;

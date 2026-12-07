@@ -610,6 +610,12 @@ pub const Dev = struct {
         try d.gpu.quantX(d.o, vd);
     }
 
+    /// After the step's last wait: the final streams too, if wanted (an MTP head reads them).
+    /// The stream is idle, so the copy waits on nothing.
+    fn streamsOut(d: *Dev, st: *State) !void {
+        if (d.want_streams) try hal.Backend.download(std.mem.sliceAsBytes(st.streams), d.streams, d.gpu.stream);
+    }
+
     /// One decode step; same result as Model.stepWithOutput.
     pub fn step(d: *Dev, model: *const Model, st: *State, token: u32, want_logits: bool, output: anytype) !?[]const f32 {
         return d.stepFused(model, st, token, want_logits, output, null);
@@ -771,15 +777,11 @@ pub const Dev = struct {
         }
         try d.pre(c, &model.mixer, d.mixer_norm, false, normed);
         st.pos += 1;
-        // the final streams too (an MTP head reads them), landing with the last download
-        if (d.want_streams) {
-            try gpu.segEnd();
-            try hal.Backend.download(std.mem.sliceAsBytes(st.streams), d.streams, gpu.stream);
-        }
         // the new KV rows come down just before the step's last copy
         if (!want_logits) {
             if (ga) |a| try a.send();
             try gpu.get(d.host_xl[0..1], d.xl); // keep the step synchronous
+            try d.streamsOut(st);
             if (ga) |a| try a.land(st, pos);
             if (d.xc) |x| try x.flushFills();
             return null;
@@ -787,6 +789,7 @@ pub const Dev = struct {
         try gpu.mvDev(model.lm_head, d.xl, d.logits);
         if (ga) |a| try a.send();
         try gpu.get(st.logits, d.logits);
+        try d.streamsOut(st);
         if (ga) |a| try a.land(st, pos);
         if (d.xc) |x| try x.flushFills();
         if (output) |o| {

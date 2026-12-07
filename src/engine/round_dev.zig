@@ -150,9 +150,8 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
         var ps = [_]?*anyopaque{ &sg, &su, &S };
         try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
         try gpu.mmDev(mo.sh_down, n, b.sg, b.shy);
-        try gpu.segEnd();
+        try gpu.get(ch.mb.logits[0 .. n * E], b.logits); // the wait, then x (idle stream)
         try hal.Backend.download(std.mem.sliceAsBytes(ch.xs[0 .. n * H]), b.x, gpu.stream);
-        try gpu.get(ch.mb.logits[0 .. n * E], b.logits); // one wait for both
         const t0 = now();
         moe.batchRouted(c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
         st.step_prof.moe += now() - t0;
@@ -173,9 +172,8 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     try prefill_dev.pre(d, b, c, &m.mixer, d.mixer_norm, n, false);
     try gpu.mmDev(m.lm_head, n, b.x, v.logits);
     if (ga) |a| try a.sendRound(n);
-    try gpu.segEnd();
-    try hal.Backend.download(std.mem.sliceAsBytes(logits[0 .. n * V]), v.logits, gpu.stream);
     try gpu.get(ch.streams[0 .. n * H4], b.streams);
+    try hal.Backend.download(std.mem.sliceAsBytes(logits[0 .. n * V]), v.logits, gpu.stream);
     if (streams) |out| @memcpy(out[0 .. n * H4], ch.streams[0 .. n * H4]);
     @memcpy(st.streams, row(ch.streams, n - 1, H4));
     st.pos = if (ga == null) p0 + n else p0; // the CPU core appended its rows
