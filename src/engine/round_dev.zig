@@ -16,10 +16,13 @@ const moe = @import("moe.zig");
 const row = prefill.row;
 const grid = Dev.grid;
 
-/// Graph banks (Gpu.stepBeginAt): the device step 0 and 1, a round of n tokens 2 + n, a
-/// cut back to n cut_bank + n, an MTP head's steps head_bank and head_bank + 1.
+/// Graph banks (Gpu.stepBeginAt): the device step 0 and 1, a chain of n tokens 2 + n, a
+/// cut back to n of branch b cut_bank + 10 b + n, an MTP head's steps head_bank and
+/// head_bank + 1, a two-branch tree tree_bank + 10 len0 + len1.
 pub const cut_bank = 16;
-pub const head_bank = 32;
+pub const head_bank = 40;
+pub const tree_bank = 50;
+pub const max_branch = 9;
 
 /// Where rounds' time goes (summed): wall, the routed experts on the CPU (routing included),
 /// inside GPU calls (copies and waits: the trunk's kernels show up here), the rest is host
@@ -35,7 +38,10 @@ pub const Prof = struct {
     distinct: u64 = 0,
 };
 
-pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, v: *Verify, logits: []f32, streams: ?[]f32) !void {
+/// Feed `tokens` at st.pos: one chain, or a tree's branches back to back, each from st.pos
+/// (segs: their lengths). Each node's logits and streams come out; the host state takes
+/// nothing yet (verify_dev.keep lands the kept path), except from the CPU attention core.
+pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []const usize, v: *Verify, logits: []f32, streams: ?[]f32) !void {
     const now = @import("gpu.zig").Gpu.now;
     const w0 = now();
     const g0 = d.gpu.busy_ns;
@@ -60,24 +66,38 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, v: *Verify
     try b.ensure(d, c, n);
     // the mirror before any launch (building syncs): rows from earlier rounds go up first
     if (d.ad) |a| if (!a.stale and a.pos != st.pos) try a.sync(st);
-    const ga = if (devstep.gpu_attn) d.attnFor(m, st, n) else null;
+    var longest: usize = 0;
+    for (segs) |l| longest = @max(longest, l);
+    const ga = if (devstep.gpu_attn) d.attnFor(m, st, longest) else null;
+    if (segs.len > 1 and (ga == null or segs.len > 2 or longest > max_branch)) return error.TreeUnsupported;
     errdefer if (ga) |a| {
         a.stale = true;
     };
-    gpu.stepBeginAt(2 + n);
+    const bank = if (segs.len == 1) 2 + n else tree_bank + 10 * segs[0] + segs[1];
+    gpu.stepBeginAt(bank);
     const graphs = gpu.graphs_on;
-    if (2 + n >= cut_bank) gpu.graphs_on = false;
+    if (segs.len == 1 and 2 + n >= cut_bank) gpu.graphs_on = false;
     defer gpu.graphs_on = graphs;
     errdefer gpu.segAbort();
     d.gdn_on_dev = true;
     defer d.gdn_on_dev = false;
 
-    for (tokens, 0..) |tok, t| {
-        st.embed(m.embed, tok, p0 + t, st.x[0..H]);
-        for (0..c.hc_count) |s| @memcpy(row(ch.streams, t, H4)[s * H ..][0..H], st.x[0..H]);
+    v.landed = ga == null;
+    v.n_segs = segs.len;
+    {
+        var t: usize = 0;
+        for (segs, 0..) |len, si| {
+            v.seg_off[si] = t;
+            v.seg_len[si] = len;
+            for (0..len) |j| {
+                st.embed(m.embed, tokens[t], p0 + j, st.x[0..H]);
+                for (0..c.hc_count) |s| @memcpy(row(ch.streams, t, H4)[s * H ..][0..H], st.x[0..H]);
+                t += 1;
+            }
+        }
     }
     try gpu.put(b.streams, ch.streams[0 .. n * H4]);
-    if (ga) |a| try a.beginRound(st, n);
+    if (ga) |a| try a.beginRound(st, segs);
     const q_dim = c.num_heads * c.head_dim;
     const kv_dim = c.num_kv_heads * c.head_dim;
     const idn = (c.idx_heads + 1) * c.idx_head_dim;
@@ -85,7 +105,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, v: *Verify
     for (m.layers, st.layers, 0..) |*layer, *ls, li| {
         if (layer.ple) |*p| {
             try gpu.get(ch.streams[0 .. n * H4], b.streams);
-            prefill.plePart(c, st, p, &ls.ple.?, ch, tokens);
+            for (0..segs.len) |si| try v.plePath(c, st, p, li, si, tokens);
             try gpu.put(b.streams, ch.streams[0 .. n * H4]);
         }
         try prefill_dev.pre(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true);
@@ -98,14 +118,20 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, v: *Verify
                 try gpu.mmDev(g.z, n, b.x, sv.z);
                 try gpu.mmDev(g.a, n, b.x, sv.a);
                 try gpu.mmDev(g.b, n, b.x, sv.b);
-                try d.gdnRun(c, li, &ls.gdn.?, n, sv.raw, sv.z, sv.a, sv.b, b.o, b.qkv);
+                for (0..segs.len) |si| { // each branch from the round's starting state
+                    if (si > 0) try v.restartGdn(d, ls, li);
+                    try v.gdnPath(d, c, ls, li, si, b.o, b.qkv);
+                }
                 try gpu.mmDev(g.out, n, b.o, b.y);
             },
             .indexed_attention => {
                 const a = &layer.attn.?;
                 try gpu.mmDevMany(&.{ a.q, a.k, a.v, a.idx }, n, b.x, v.proj); // [n][q | k | v | idx]
                 if (ga) |g| {
-                    for (0..n) |t| try g.layerAt(li, t, v.proj + t * pw * 4, b.o + t * q_dim * 4);
+                    for (0..segs.len) |si| {
+                        if (si > 0) try g.restartTail(li);
+                        for (v.seg_off[si]..v.seg_off[si] + v.seg_len[si]) |t| try g.layerAt(li, t, v.proj + t * pw * 4, b.o + t * q_dim * 4);
+                    }
                 } else try cpuAttn(gpu, c, st, a, &ls.attn.?, li, v, p0, n, pw, b.o);
                 try gpu.mmDev(a.o, n, b.o, b.y);
             },
@@ -150,15 +176,9 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, v: *Verify
     try gpu.segEnd();
     try hal.Backend.download(std.mem.sliceAsBytes(logits[0 .. n * V]), v.logits, gpu.stream);
     try gpu.get(ch.streams[0 .. n * H4], b.streams);
-    if (ga) |a| {
-        try a.landRound(st, p0, n);
-        for (st.layers, 0..) |*ls, li| if (ls.attn != null) {
-            for (0..n) |t| v.keepTail(li, t, a.tailAfter(li, t));
-        };
-    }
     if (streams) |out| @memcpy(out[0 .. n * H4], ch.streams[0 .. n * H4]);
     @memcpy(st.streams, row(ch.streams, n - 1, H4));
-    st.pos = p0 + n;
+    st.pos = if (ga == null) p0 + n else p0; // the CPU core appended its rows
 }
 
 /// The attention core on the CPU (no mirror): projections down, each token in turn, out up.

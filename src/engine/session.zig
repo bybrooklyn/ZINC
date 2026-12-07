@@ -183,6 +183,7 @@ pub const Session = struct {
             if (d.prompt) |begin| begin(d.ctx, prompt[0..start], kept);
             if (d.accept) |accept| sink = .{ .ctx = d.ctx, .f = accept };
         }
+        if (options) |o| if (o.alt) |a| if (a.prompt) |begin| begin(a.ctx, prompt[0..start], kept);
         const pos0 = self.st.pos;
         const prompt_start = self.usageNow();
         var logits = (self.model.prefillFed(&self.st, prompt[start..], true, self.output, sink) catch |e| {
@@ -256,7 +257,14 @@ pub const Session = struct {
     }
 
     pub fn specOptions(self: *Session) ?spec.Options {
-        return self.speculative orelse if (self.lookup) |*lookup| lookup.specOptions() else null;
+        if (self.speculative) |o| { // with a lookup drafter too, it is the second branch
+            var x = o;
+            if (x.alt == null) if (self.lookup) |*lookup| {
+                x.alt = lookup.specOptions().drafter;
+            };
+            return x;
+        }
+        return if (self.lookup) |*lookup| lookup.specOptions() else null;
     }
 
     fn isStop(self: *const Session, token: u32, stop_id: ?u32) bool {
@@ -296,13 +304,20 @@ pub const Session = struct {
         var cap = @min(options.max_draft, budget - 2);
         if (self.st.dev != null) cap = @min(cap, verify_dev.Verify.maxTokens(&self.st) - 1);
         const V = self.model.cfg.vocab_size;
+        // a second drafter's branch (greedy, on the device trunk): room for two paths
+        const tree = options.alt != null and params.temperature == 0 and self.st.dev != null;
+        const paths: usize = if (tree) 2 else 1;
         const tokens = try alloc.alloc(u32, cap + 2);
         defer alloc.free(tokens);
-        const logits = try alloc.alloc(f32, try std.math.mul(usize, cap + 1, V));
+        const alt_out = try alloc.alloc(u32, if (tree) cap else 0);
+        defer alloc.free(alt_out);
+        const nodes = try alloc.alloc(u32, if (tree) 2 * (cap + 1) else 0);
+        defer alloc.free(nodes);
+        const logits = try alloc.alloc(f32, try std.math.mul(usize, paths * (cap + 1), V));
         defer alloc.free(logits);
         // the main model's final streams of each verified position, for an MTP drafter
         const d = options.drafter;
-        const rows = try alloc.alloc(f32, if (d.accept != null) (cap + 1) * self.st.streams.len else 0);
+        const rows = try alloc.alloc(f32, if (d.accept != null) paths * (cap + 1) * self.st.streams.len else 0);
         defer alloc.free(rows);
         var snapshot: ?Snapshot = null;
         defer if (snapshot) |*snap| snap.deinit();
@@ -330,6 +345,12 @@ pub const Session = struct {
                 break :blk count;
             } else 0;
             gate.paused -|= 1;
+            var alt_n: usize = 0;
+            if (tree and out.len > 0) {
+                const a = options.alt.?;
+                const got = @min(a.propose(a.ctx, self.history.items, alt_out[0..out.len]), out.len);
+                while (alt_n < got and alt_out[alt_n] < V) alt_n += 1; // up to an invalid ID
+            }
             self.history.shrinkRetainingCapacity(history_len);
             if (proposed > out.len) return error.InvalidDraftCount;
 
@@ -337,8 +358,17 @@ pub const Session = struct {
             // prefix and sample the next token from the corresponding row.
             var k: usize = 0;
             while (k < proposed and out[k] < V) : (k += 1) {}
+            // a branch that is a prefix of the other adds nothing; one alone is a chain
+            var alt: []const u32 = alt_out[0..alt_n];
+            if (alt.len <= k and std.mem.eql(u32, alt, out[0..alt.len])) alt = &.{};
+            if (alt.len > k and std.mem.eql(u32, alt[0..k], out[0..k])) {
+                @memcpy(out[0..alt.len], alt);
+                k = alt.len;
+                alt = &.{};
+            }
             tokens[0] = last;
-            const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot);
+            const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot, alt, nodes);
+            if (alt_n > 0) if (options.alt.?.observe) |observe| observe(options.alt.?.ctx, if (round.tree) round.alt_accepted else round.accepted, alt_n);
             // All output IDs from one verification round become available together.
             const generated_at = if (self.generation_usage != null) self.generationNow() else 0;
             self.history.appendSliceAssumeCapacity(tokens[0..round.consumed]);
@@ -396,7 +426,26 @@ pub const Session = struct {
         return self.st.decodeNow() - start;
     }
 
-    const Round = struct { consumed: usize, accepted: usize, sample_ns: u64, verified_draft: bool };
+    const Round = struct { consumed: usize, accepted: usize, sample_ns: u64, verified_draft: bool, tree: bool = false, alt_won: bool = false, alt_accepted: usize = 0 };
+
+    /// A path's verification: the drafts after its root accepted while they match the
+    /// samples (or up to a stop); position is the row of the next sample.
+    const Walk = struct { position: usize, accepted: usize, next: u32, ns: u64 };
+
+    fn walk(self: *Session, alloc: std.mem.Allocator, params: sampler.SampleParams, stop_id: ?u32, path: []const u32, lg: []const f32) !Walk {
+        const V = self.model.cfg.vocab_size;
+        var w: Walk = .{ .position = 0, .accepted = 0, .next = 0, .ns = 0 };
+        w.next = while (true) : (w.position += 1) {
+            const draft = if (w.position + 1 < path.len) path[w.position + 1] else null;
+            const start = self.st.decodeNow();
+            const chosen = try self.sampleVerified(alloc, lg[w.position * V ..][0..V], params, draft);
+            w.ns += self.decodeElapsed(start);
+            if (chosen != draft) break chosen;
+            w.accepted += 1;
+            if (self.isStop(chosen, stop_id)) break chosen;
+        };
+        return w;
+    }
 
     /// Time and GPU round trips spent in the drafter (spec_stats.head_*).
     const HeadClock = struct {
@@ -436,10 +485,16 @@ pub const Session = struct {
         logits: []f32,
         rows: []f32,
         snapshot: *?Snapshot,
+        alt: []const u32,
+        nodes: []u32,
     ) !Round {
         const V = self.model.cfg.vocab_size;
         const W = self.st.streams.len;
         const dev = self.st.dev;
+        // greedy with a second drafter's branch: both verified in one round (a tree)
+        if (dev != null and k_in > 0 and alt.len > 0 and params.temperature == 0) {
+            if (try self.verifyTree(alloc, params, stop_id, tokens, k_in, logits, rows, alt, nodes)) |r| return r;
+        }
         // no VRAM for a round's buffers: the drafts go unverified, a plain step instead
         const k = if (dev != null and k_in > 0 and !verify_dev.ready(self.model, &self.st, dev.?, k_in + 1)) 0 else k_in;
         const streams = if (rows.len > 0) rows[0 .. (k + 1) * W] else null;
@@ -454,7 +509,7 @@ pub const Session = struct {
                 self.spec_stats.plain_ns += self.decodeElapsed(start);
             } else {
                 const start = self.st.decodeNow();
-                try verify_dev.run(self.model, &self.st, d, tokens[0 .. k + 1], logits[0 .. (k + 1) * V], streams);
+                try verify_dev.run(self.model, &self.st, d, tokens[0 .. k + 1], &.{k + 1}, logits[0 .. (k + 1) * V], streams);
                 const ns = self.decodeElapsed(start);
                 self.spec_stats.device_verify_ns += ns;
                 if (self.st.decode_profile) |profile| {
@@ -479,27 +534,20 @@ pub const Session = struct {
             if (k > 0) self.spec_stats.verify_ns += ns else self.spec_stats.plain_ns += ns;
         }
 
-        var accepted: usize = 0;
-        var position: usize = 0;
-        var sample_ns: u64 = 0;
-        const next = while (true) : (position += 1) {
-            const draft = if (position < k) tokens[position + 1] else null;
-            const start = self.st.decodeNow();
-            const chosen = try self.sampleVerified(alloc, logits[position * V ..][0..V], params, draft);
-            sample_ns += self.decodeElapsed(start);
-            if (chosen != draft) break chosen;
-            accepted += 1;
-            if (self.isStop(chosen, stop_id)) break chosen;
-        };
+        const w = try self.walk(alloc, params, stop_id, tokens[0 .. k + 1], logits);
+        const accepted = w.accepted;
+        const position = w.position;
+        const sample_ns = w.ns;
+        const next = w.next;
 
         // Keep the last sample pending, as in generateStream. Replay the old
         // pending token and the accepted non-stop prefix. The replacement or
         // bonus token enters the model at the start of the next round.
         const consumed = position + 1;
         if (dev) |d| {
-            if (consumed < k + 1) {
+            if (k > 0) { // the kept rows go into the host state (and a cut back if short)
                 const start = self.st.decodeNow();
-                try verify_dev.keep(self.model, &self.st, d, tokens[0 .. k + 1], consumed);
+                try verify_dev.keep(self.model, &self.st, d, 0, tokens[0 .. k + 1], consumed);
                 self.spec_stats.device_cutback_ns += self.decodeElapsed(start);
             }
         } else if (consumed < k + 1) {
@@ -516,6 +564,46 @@ pub const Session = struct {
         if (self.output == null) @memcpy(self.st.logits, logits[position * V ..][0..V]);
         tokens[consumed] = next;
         return .{ .consumed = consumed, .accepted = accepted, .sample_ns = sample_ns, .verified_draft = k > 0 };
+    }
+
+    /// Two branches from the pending token, tokens[0..k+1] and [tokens[0], alt...], in one
+    /// device round; the one accepting more is kept (the first on a tie), written back into
+    /// tokens and rows. Null: no room for it (the caller verifies the first branch alone).
+    fn verifyTree(self: *Session, alloc: std.mem.Allocator, params: sampler.SampleParams, stop_id: ?u32, tokens: []u32, k: usize, logits: []f32, rows: []f32, alt: []const u32, nodes: []u32) !?Round {
+        const V = self.model.cfg.vocab_size;
+        const W = self.st.streams.len;
+        const d = self.st.dev.?;
+        const la = k + 1;
+        const lb = alt.len + 1;
+        const n = la + lb;
+        if (nodes.len < n or logits.len < n * V or (rows.len > 0 and rows.len < n * W)) return null;
+        if (!verify_dev.readyTree(self.model, &self.st, d, n, @max(la, lb))) return null;
+        @memcpy(nodes[0..la], tokens[0..la]);
+        nodes[la] = tokens[0];
+        @memcpy(nodes[la + 1 ..][0..alt.len], alt);
+        const start = self.st.decodeNow();
+        verify_dev.run(self.model, &self.st, d, nodes[0..n], &.{ la, lb }, logits[0 .. n * V], if (rows.len > 0) rows[0 .. n * W] else null) catch |e| {
+            if (e == error.TreeUnsupported) return null;
+            return e;
+        };
+        self.spec_stats.device_verify_ns += self.decodeElapsed(start);
+        const wa = try self.walk(alloc, params, stop_id, nodes[0..la], logits);
+        const wb = try self.walk(alloc, params, stop_id, nodes[la..n], logits[la * V ..]);
+        const b_wins = wb.accepted > wa.accepted;
+        const w = if (b_wins) wb else wa;
+        const consumed = w.position + 1;
+        const o: usize = if (b_wins) la else 0;
+        const cut = self.st.decodeNow();
+        try verify_dev.keep(self.model, &self.st, d, @intFromBool(b_wins), nodes[o..][0..consumed], consumed);
+        self.spec_stats.device_cutback_ns += self.decodeElapsed(cut);
+        // the kept path in the places the caller reads
+        @memcpy(tokens[0..consumed], nodes[o..][0..consumed]);
+        if (rows.len > 0 and b_wins) std.mem.copyForwards(f32, rows[0 .. consumed * W], rows[o * W ..][0 .. consumed * W]);
+        if (self.output == null) @memcpy(self.st.logits, logits[(o + w.position) * V ..][0..V]);
+        tokens[consumed] = w.next;
+        self.spec_stats.tree_rounds += 1;
+        self.spec_stats.alt_wins += @intFromBool(b_wins);
+        return .{ .consumed = consumed, .accepted = w.accepted, .sample_ns = wa.ns + wb.ns, .verified_draft = true, .tree = true, .alt_won = b_wins, .alt_accepted = wb.accepted };
     }
 
     pub fn generate(self: *Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, params: sampler.SampleParams) ![]u32 {

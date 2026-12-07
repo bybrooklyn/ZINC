@@ -101,7 +101,7 @@ test "speculative rounds on the device trunk give plain device decoding's tokens
     try testing.expect(!rig.gpu.failed);
 }
 
-test "a cut-back round leaves the state of a round of only the kept tokens" {
+test "a cut-back round, or a tree's kept branch, leaves the state of a round of only the kept tokens" {
     const gpa = testing.allocator;
     var rig: Rig = undefined;
     try rig.init(gpa);
@@ -111,8 +111,10 @@ test "a cut-back round leaves the state of a round of only the kept tokens" {
     const m = &rig.model;
     const gsz = m.cfg.idx_group;
     const toks = [_]u32{ 17, 250, 99, 4 };
-    // start positions on every offset in an index group, so cuts straddle a group's close
-    for (0..gsz) |o| {
+    const alt = [_]u32{ 17, 201, 202 }; // a second branch from the same root
+    // start positions on every offset in an index group, so cuts straddle a group's close;
+    // a chain, and a two-branch tree keeping either branch
+    for (0..gsz) |o| for (0..3) |mode| {
         for ([_]usize{ 1, 2, 3 }) |kept| {
             var devs: [2]*devstep.Dev = undefined;
             var sts: [2]model_zig.State = undefined;
@@ -135,15 +137,19 @@ test "a cut-back round leaves the state of a round of only the kept tokens" {
             };
             const V = m.cfg.vocab_size;
             const W = sts[0].streams.len;
-            var logits: [4 * 320]f32 = undefined;
-            const rows = try gpa.alloc(f32, 3 * W);
+            var logits: [6 * 320]f32 = undefined;
+            const rows = try gpa.alloc(f32, 6 * W);
             defer gpa.free(rows);
-            // a: three tokens, cut to `kept`; b: only the kept ones
-            try verify_dev.run(m, &sts[0], devs[0], toks[0..3], logits[0 .. 3 * V], rows);
-            try verify_dev.keep(m, &sts[0], devs[0], toks[0..3], kept);
-            try devs[0].ad.?.sync(&sts[0]);
-            try verify_dev.run(m, &sts[1], devs[1], toks[0..kept], logits[0 .. kept * V], null);
-            try devs[1].ad.?.sync(&sts[1]);
+            // a: three tokens (or two branches of three), cut to `kept`; b: only the kept ones
+            const nodes = toks[0..3].* ++ alt;
+            const path: []const u32 = if (mode == 2) &alt else toks[0..3];
+            if (mode == 0) {
+                try verify_dev.run(m, &sts[0], devs[0], toks[0..3], &.{3}, logits[0 .. 3 * V], rows);
+            } else try verify_dev.run(m, &sts[0], devs[0], &nodes, &.{ 3, 3 }, logits[0 .. 6 * V], rows);
+            try verify_dev.keep(m, &sts[0], devs[0], if (mode == 2) 1 else 0, path, kept);
+            if (mode == 2) @memcpy(rows[0 .. 3 * W], rows[3 * W ..][0 .. 3 * W]);
+            try verify_dev.run(m, &sts[1], devs[1], path[0..kept], &.{kept}, logits[0 .. kept * V], null);
+            try verify_dev.keep(m, &sts[1], devs[1], 0, path[0..kept], kept);
             const exact = kept > 1; // one token takes the matvec, not the batched multiply
             try expectSameState(&sts[0], &sts[1], devs, exact);
             try expectMirror(&sts[0], devs[0]);
@@ -161,15 +167,15 @@ test "a cut-back round leaves the state of a round of only the kept tokens" {
                 _ = try m.step(c, 5, false);
             }
             defer for (&cpu) |*c| c.deinit();
-            for (toks[0..3], 0..) |t, i| {
+            for (path, 0..) |t, i| {
                 _ = try m.step(&cpu[0], t, false);
                 try near(cpu[0].streams, rows[i * W ..][0..W], false);
             }
-            for (toks[0..kept]) |t| _ = try m.step(&cpu[1], t, false);
+            for (path[0..kept]) |t| _ = try m.step(&cpu[1], t, false);
             _ = try m.step(&cpu[1], 9, false);
             try near(cpu[1].streams, sts[0].streams, false);
         }
-    }
+    };
     try testing.expect(!rig.gpu.failed);
 }
 
@@ -416,6 +422,85 @@ test "indexed lookup gives plain greedy tokens on the device trunk" {
         try testing.expect(s.spec_stats.drafted > 0);
         try testing.expect(s.spec_stats.accepted > 0);
         try testing.expect(dev.vf != null);
+    }
+    try testing.expect(!rig.gpu.failed);
+}
+
+/// Proposes the known greedy continuation, wrong from its second token every third round.
+const Oracle = struct {
+    continuation: []const u32,
+    prompt_len: usize,
+    round: usize = 0,
+
+    fn drafter(self: *Oracle) @import("spec.zig").Drafter {
+        return .{ .ctx = self, .propose = propose };
+    }
+    fn propose(ctx: *anyopaque, history: []const u32, out: []u32) usize {
+        const self: *Oracle = @ptrCast(@alignCast(ctx));
+        const offset = history.len - self.prompt_len;
+        const n = @min(out.len, self.continuation.len -| offset);
+        for (out[0..n], self.continuation[offset..][0..n], 0..) |*id, want, i| {
+            id.* = if (self.round % 3 == 2 and i >= 1) (want + 7) % 320 else want;
+        }
+        self.round += 1;
+        return n;
+    }
+};
+
+test "two-branch rounds (MTP and a second drafter) give plain device decoding's tokens" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = true;
+    var mtp: session_zig.TinyMtp = undefined;
+    try mtp.init(gpa, &rig.model);
+    defer mtp.deinit(gpa);
+    const prompts = [_][]const u32{ &.{ 11, 22, 33, 44, 55 }, &.{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 } };
+    var rr: [2]u64 = undefined;
+    for (prompts) |prompt| {
+        var plain = try rig.session(gpa, dev);
+        defer plain.deinit();
+        const want = try plain.generate(gpa, prompt, 24, null, .{});
+        defer gpa.free(want);
+        for (1..4) |depth| for (0..2) |turn| {
+            rr[turn] = rig.gpu.rerecords;
+            var o: Oracle = .{ .continuation = want, .prompt_len = prompt.len };
+            var s = try rig.session(gpa, dev);
+            defer s.deinit();
+            s.st.prefill_chunk = 5;
+            s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = depth, .alt = o.drafter() };
+            const got = try s.generate(gpa, prompt, 24, null, .{});
+            defer gpa.free(got);
+            try testing.expectEqualSlices(u32, want, got);
+            try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+            try testing.expectEqual(s.history.items.len - 1, mtp.head.state.pos);
+            const ss = s.spec_stats;
+            try testing.expect(ss.tree_rounds > 0 and ss.alt_wins > 0);
+            if (depth == 3 and turn == 1 and prompt.len == 5) {
+                const p = dev.vf.?.prof;
+                std.debug.print("tiny, two branches of up to 4: {d} rounds ({d} two-branch, {d} won by the second), {d:.2} tokens a round, {d:.1} trips and {d:.1} nodes a device round\n", .{ ss.rounds, ss.tree_rounds, ss.alt_wins, ss.tokensPerRound(), @as(f64, @floatFromInt(p.trips)) / @as(f64, @floatFromInt(p.rounds)), @as(f64, @floatFromInt(p.tokens)) / @as(f64, @floatFromInt(p.rounds)) });
+            }
+            // the same turn again replays the round shapes the first recorded
+            if (turn == 1 and rig.gpu.graphs_on) try testing.expect(rig.gpu.rerecords - rr[1] <= 2);
+        };
+        // the real pair: MTP first, the session's prompt lookup the second branch
+        var s = try rig.session(gpa, dev);
+        defer s.deinit();
+        s.lookup = try @import("spec.zig").Lookup.init(gpa, 3, .{ .min_match = 1 });
+        s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 3 };
+        var rep: [40]u32 = undefined; // the prompt and its continuation twice: lookup has matches
+        for (&rep, 0..) |*t, i| t.* = if (i < 20) prompt[i % prompt.len] else want[(i - 20) % want.len];
+        const got = try s.generate(gpa, &rep, 16, null, .{});
+        defer gpa.free(got);
+        var ref = try rig.session(gpa, dev);
+        defer ref.deinit();
+        const ref_out = try ref.generate(gpa, &rep, 16, null, .{});
+        defer gpa.free(ref_out);
+        try testing.expectEqualSlices(u32, ref_out, got);
     }
     try testing.expect(!rig.gpu.failed);
 }

@@ -18,7 +18,7 @@ const off = Dev.off;
 /// A GDN layer's state and conv history at the round's start, then the round's projections.
 const GdnSave = struct { s: Ptr, hist: Ptr, raw: Ptr, z: Ptr, a: Ptr, b: Ptr };
 const AttnSave = struct { tails: []f32 }; // [cap][D] the open group's sum after each token
-const PleSave = struct { hist: []u32, ring: []f32, next: usize = 0 };
+const PleSave = struct { hist: []u32, ring: []f32, next: usize = 0, nodes: []f32 }; // nodes [cap][hc H]: the ring slot each wrote
 
 pub const Verify = struct {
     arena: std.heap.ArenaAllocator,
@@ -34,6 +34,11 @@ pub const Verify = struct {
     prof: round_dev.Prof = .{},
     p0: usize = 0,
     n: usize = 0,
+    // the round's paths: a chain, or a tree's branches (round_dev.run)
+    n_segs: usize = 1,
+    seg_off: [2]usize = .{ 0, 0 },
+    seg_len: [2]usize = .{ 0, 0 },
+    landed: bool = false, // the CPU attention core put the rows in the host state already
 
     fn init(d: *Dev, m: *const Model, st: *const State, cap: usize) !*Verify {
         const c = &m.cfg;
@@ -63,7 +68,7 @@ pub const Verify = struct {
                 g.* = .{ .s = base, .hist = off(base, ns), .raw = raw, .z = z, .a = ga, .b = off(ga, cap * nv) };
             }
             if (ls.attn) |as| at.* = .{ .tails = try a.alloc(f32, cap * as.tail.len) };
-            if (ls.ple) |ps| p.* = .{ .hist = try a.alloc(u32, ps.hist.len), .ring = try a.alloc(f32, ps.ring.len) };
+            if (ls.ple) |ps| p.* = .{ .hist = try a.alloc(u32, ps.hist.len), .ring = try a.alloc(f32, ps.ring.len), .nodes = try a.alloc(f32, cap * st.streams.len) };
         }
         v.logits = try v.alloc(d, cap * c.vocab_size);
         const pw = 2 * c.num_heads * c.head_dim + 2 * c.num_kv_heads * c.head_dim + (c.idx_heads + 1) * c.idx_head_dim;
@@ -115,6 +120,56 @@ pub const Verify = struct {
         }
     }
 
+    /// Branch si's PLE part from the round's starting PLE state (the rows of ch past the
+    /// branch's offset); the ring slot each node writes is kept for keep.
+    pub fn plePath(v: *Verify, c: anytype, st: *State, p: anytype, li: usize, si: usize, tokens: []const u32) !void {
+        const x = v.ple[li].?;
+        const ps = &st.layers[li].ple.?;
+        if (si > 0) {
+            @memcpy(ps.hist, x.hist);
+            @memcpy(ps.ring, x.ring);
+            ps.next = x.next;
+        }
+        const o = v.seg_off[si];
+        const len = v.seg_len[si];
+        const H4 = st.streams.len;
+        const E = c.ple_embed_dim;
+        var sub = v.ch;
+        sub.streams = v.ch.streams[o * H4 ..];
+        sub.emb = v.ch.emb[o * E ..];
+        sub.pkey = v.ch.pkey[o * H4 ..];
+        sub.pval = v.ch.pval[o * c.hidden_size ..];
+        prefill.plePart(c, st, p, ps, &sub, tokens[o..][0..len]);
+        const frames = ps.ring.len / H4;
+        for (0..len) |j| {
+            const slot = (x.next + j) % frames;
+            @memcpy(x.nodes[(o + j) * H4 ..][0..H4], ps.ring[slot * H4 ..][0..H4]);
+        }
+    }
+
+    /// Layer li's GDN state back to the round's start (the next branch, or a cut back).
+    pub fn restartGdn(v: *Verify, d: *Dev, ls: anytype, li: usize) !void {
+        const x = v.gdn[li].?;
+        const gd = d.gdn[li].?;
+        try d.gpu.copy(gd.s, x.s, ls.gdn.?.s.len);
+        try d.gpu.copy(gd.hist, x.hist, ls.gdn.?.hist.len);
+    }
+
+    /// Branch si through layer li's GDN recurrence; head outputs into o, scratch qkv (both
+    /// [cap][...], at the branch's rows).
+    pub fn gdnPath(v: *Verify, d: *Dev, c: anytype, ls: anytype, li: usize, si: usize, o: Ptr, qkv: Ptr) !void {
+        try v.gdnRows(d, c, ls, li, si, v.seg_len[si], o, qkv);
+    }
+
+    fn gdnRows(v: *Verify, d: *Dev, c: anytype, ls: anytype, li: usize, si: usize, n: usize, o: Ptr, qkv: Ptr) !void {
+        const x = v.gdn[li].?;
+        const nv = c.num_v_heads;
+        const vd = nv * c.v_head_dim;
+        const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+        const r = v.seg_off[si];
+        try d.gdnRun(c, li, &ls.gdn.?, n, off(x.raw, r * cd), off(x.z, r * vd), off(x.a, r * nv), off(x.b, r * nv), off(o, r * vd), off(qkv, r * cd));
+    }
+
     /// Layer li's open-group sum after the round's token t, kept for a cut back.
     pub fn keepTail(v: *Verify, li: usize, t: usize, tail: []const f32) void {
         @memcpy(v.attn[li].?.tails[t * tail.len ..][0..tail.len], tail);
@@ -137,15 +192,20 @@ fn ensure(d: *Dev, m: *const Model, st: *const State, n: usize) !*Verify {
 
 /// Whether rounds of n tokens can run (their buffers made); false on running out of VRAM.
 pub fn ready(m: *const Model, st: *const State, d: *Dev, n: usize) bool {
-    if (n > Verify.maxTokens(st)) return false;
+    return readyTree(m, st, d, n, n);
+}
+
+/// ready for n nodes whose longest path has `longest`.
+pub fn readyTree(m: *const Model, st: *const State, d: *Dev, n: usize, longest: usize) bool {
+    if (longest > Verify.maxTokens(st)) return false;
     _ = ensure(d, m, st, n) catch return false;
     return true;
 }
 
 /// Feed `tokens` (the pending sample, then the drafts) at st.pos with the GDN state in
 /// VRAM: logits gets each position's full row ([n][V]), streams (if set) its final streams.
-pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, logits: []f32, streams: ?[]f32) !void {
-    if (tokens.len > Verify.maxTokens(st)) return error.TooManyDrafts;
+pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, segs: []const usize, logits: []f32, streams: ?[]f32) !void {
+    for (segs) |l| if (l > Verify.maxTokens(st)) return error.TooManyDrafts;
     for (tokens) |t| if (t >= m.cfg.vocab_size) return error.TokenOutOfRange;
     const v = try ensure(d, m, st, tokens.len);
     try v.save(d, st);
@@ -154,56 +214,61 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, logits: []
     const profile = st.decode_profile;
     st.decode_profile = null;
     defer st.decode_profile = profile;
-    try round_dev.run(d, m, st, tokens, v, logits, streams);
+    try round_dev.run(d, m, st, tokens, segs, v, logits, streams);
     if (profile) |p| for (st.layers) |*ls| {
         if (ls.attn) |*a| p.device_save_bytes += tokens.len * std.mem.sliceAsBytes(a.tail).len;
     };
 }
 
-/// After run: keep only the first n of its tokens (n >= 1), as if only they had been fed.
-pub fn keep(m: *const Model, st: *State, d: *Dev, tokens: []const u32, n: usize) !void {
+/// After run: keep the first n nodes of path si (n >= 1), as if only they had been fed;
+/// tokens are that path's. Always called: the host state takes the kept rows here.
+pub fn keep(m: *const Model, st: *State, d: *Dev, si: usize, tokens: []const u32, n: usize) !void {
     const v = d.vf.?;
-    std.debug.assert(n >= 1 and n <= v.n and st.pos == v.p0 + v.n);
-    if (n == v.n) return;
+    std.debug.assert(si < v.n_segs and n >= 1 and n <= v.seg_len[si]);
     const c = &m.cfg;
     const P = v.p0 + n;
     const gsz = c.idx_group;
     const b = &d.pf;
-    d.gpu.stepBeginAt(round_dev.cut_bank + n); // its own graphs, for each kept count
+    const o = v.seg_off[si];
+    // the device GDN state is the last path's end: rerun unless that is what is kept
+    const rerun = si + 1 != v.n_segs or n != v.seg_len[si];
+    d.gpu.stepBeginAt(round_dev.cut_bank + 10 * si + n); // its own graphs, for each cut
     errdefer d.gpu.segAbort();
     d.gdn_on_dev = true;
     defer d.gdn_on_dev = false;
-    for (st.layers, v.gdn, v.attn, v.ple, d.gdn, 0..) |*ls, g, at, p, gd, li| {
-        if (g) |x| { // back to the round's start, then the kept tokens again
-            try d.gpu.copy(gd.?.s, x.s, ls.gdn.?.s.len);
-            try d.gpu.copy(gd.?.hist, x.hist, ls.gdn.?.hist.len);
+    for (st.layers, v.gdn, v.attn, v.ple, 0..) |*ls, g, at, p, li| {
+        if (g != null and rerun) {
+            try v.restartGdn(d, ls, li);
             if (st.decode_profile) |profile| profile.device_restore_bytes += (ls.gdn.?.s.len + ls.gdn.?.hist.len) * @sizeOf(f32);
-            try d.gdnRun(c, li, &ls.gdn.?, n, x.raw, x.z, x.a, x.b, b.o, b.qkv);
+            try v.gdnRows(d, c, ls, li, si, n, b.o, b.qkv);
         }
-        if (at) |x| {
+        if (at) |x| if (v.landed) {
             const as = &ls.attn.?;
             as.truncate(P);
             as.groups.truncate(P / gsz);
             @memcpy(as.tail, x.tails[(n - 1) * as.tail.len ..][0..as.tail.len]);
-            if (st.decode_profile) |profile| profile.device_restore_bytes += std.mem.sliceAsBytes(as.tail).len;
             as.tail_n = P % gsz;
             as.tail_pos3 = st.pos3(P - as.tail_n);
-        }
+        };
         if (p) |x| {
             const ps = &ls.ple.?;
             @memcpy(ps.hist, x.hist);
             for (tokens[0..n]) |t| ple.push(ps.hist, t);
+            @memcpy(ps.ring, x.ring);
             const H4 = st.streams.len;
             const frames = ps.ring.len / H4;
-            for (n..v.n) |j| {
-                const slot = (x.next + j) % frames;
-                @memcpy(ps.ring[slot * H4 ..][0..H4], x.ring[slot * H4 ..][0..H4]);
-            }
+            for (0..n) |j| @memcpy(ps.ring[(x.next + j) % frames * H4 ..][0..H4], x.nodes[(o + j) * H4 ..][0..H4]);
             ps.next = (x.next + n) % frames;
-            if (st.decode_profile) |profile| profile.device_restore_bytes += std.mem.sliceAsBytes(ps.hist).len + (v.n - n) * H4 * @sizeOf(f32);
         }
     }
     try d.gpu.segEnd();
+    // the kept rows into the host state; the mirror follows (rows the last path did not
+    // write for this one go up again, the open group always)
+    if (!v.landed) if (d.ad) |a| {
+        for (0..n) |j| try a.landNode(st, o + j, v.p0 + j);
+        a.pos = if (si + 1 == v.n_segs) P else v.p0;
+    };
     st.pos = P;
+    if (!v.landed) if (d.ad) |a| try a.sync(st);
     v.n = n;
 }

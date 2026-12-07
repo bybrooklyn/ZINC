@@ -55,7 +55,7 @@ pub const Dims = struct {
 };
 
 /// A layer's mirror (K, V BF16 rows; group keys; the open group's sum) and its norms.
-pub const Layer = struct { k: Ptr = 0, v: Ptr = 0, g: Ptr = 0, tail: Ptr = 0, norms: Ptr = 0 };
+pub const Layer = struct { k: Ptr = 0, v: Ptr = 0, g: Ptr = 0, tail: Ptr = 0, norms: Ptr = 0, tail0: Ptr = 0 };
 
 /// Tokens of room past the context when the mirror is (re)built (tests shrink it).
 pub var min_room: usize = 1024;
@@ -138,7 +138,10 @@ pub const AttnDev = struct {
 
     fn free(a: *AttnDev) void {
         a.dropMirror();
-        for (a.layers) |l| if (l) |x| if (x.norms != 0) B.free(x.norms);
+        for (a.layers) |l| if (l) |x| {
+            if (x.norms != 0) B.free(x.norms);
+            if (x.tail0 != 0) B.free(x.tail0);
+        };
         a.gpa.free(a.layers);
         for ([_]Ptr{ a.meta, a.sel, a.q, a.part, a.stage }) |p| if (p != 0) B.free(p);
         a.gpa.free(a.host_meta);
@@ -378,7 +381,10 @@ pub const AttnDev = struct {
     }
 
     /// A round of n tokens from st.pos: their positions and rope tables go up (one copy).
-    pub fn beginRound(a: *AttnDev, st: *State, n: usize) !void {
+    /// segs: the round's paths, each from st.pos (a tree's branches; one for a chain).
+    pub fn beginRound(a: *AttnDev, st: *State, segs: []const usize) !void {
+        var n: usize = 0;
+        for (segs) |l| n += l;
         const mw = a.metaWords();
         const sw = a.layers.len * a.m.stageWords();
         if (n > a.rcap) {
@@ -392,18 +398,40 @@ pub const AttnDev = struct {
                 a.host_stages = @as([*]u32, @ptrCast(@alignCast(r.host_ptr.?)))[0 .. n * sw];
             } else |_| a.host_stages = try a.gpa.alloc(u32, n * sw);
             a.rcap = n;
+            for (a.layers) |*l| if (l.*) |*x| {
+                if (x.tail0 == 0) x.tail0 = try a.gpu.allocF32(a.m.D);
+            };
         }
         const r2 = a.m.rot / 2;
         const one = a.host_meta;
         defer a.host_meta = one;
-        for (0..n) |t| {
-            const pos = st.pos + t;
+        var t: usize = 0;
+        for (segs) |len| for (0..len) |j| {
+            defer t += 1;
+            const pos = st.pos + j;
             a.host_meta = a.host_metas[t * mw ..][0..mw];
             a.setMeta(pos + 1);
             st.ropeAt(st.pos3(pos), a.host_meta[4..][0..r2], a.host_meta[4 + r2 ..][0..r2]);
             st.ropeAt(st.pos3(pos - pos % a.m.gsz), a.host_meta[4 + 2 * r2 ..][0..r2], a.host_meta[4 + 3 * r2 ..][0..r2]);
-        }
+        };
         try a.gpu.put(a.metas, a.host_metas[0 .. n * mw]);
+        // each branch starts from the open group as it is now
+        if (segs.len > 1) for (a.layers) |l| if (l) |x| try a.gpu.copy(x.tail0, x.tail, a.m.D);
+    }
+
+    /// Layer li's open group back to the round's start (the next branch).
+    pub fn restartTail(a: *AttnDev, li: usize) !void {
+        const x = a.layers[li].?;
+        try a.gpu.copy(x.tail, x.tail0, a.m.D);
+    }
+
+    /// The round's node t into the host state at pos, as attn.core leaves it.
+    pub fn landNode(a: *AttnDev, st: *State, t: usize, pos: usize) !void {
+        const one = a.host_stage;
+        defer a.host_stage = one;
+        const sw = a.layers.len * a.m.stageWords();
+        a.host_stage = a.host_stages[t * sw ..][0..sw];
+        try a.land(st, pos);
     }
 
     /// Layer li's core for the round's token t.
@@ -424,17 +452,6 @@ pub const AttnDev = struct {
         try a.gpu.segEnd();
         const sw = a.layers.len * a.m.stageWords();
         try B.download(std.mem.sliceAsBytes(a.host_stages[0 .. n * sw]), a.stages, a.gpu.stream);
-    }
-
-    /// After that download: the round's n tokens from pos into the host state.
-    pub fn landRound(a: *AttnDev, st: *State, pos: usize, n: usize) !void {
-        const one = a.host_stage;
-        defer a.host_stage = one;
-        const sw = a.layers.len * a.m.stageWords();
-        for (0..n) |t| {
-            a.host_stage = a.host_stages[t * sw ..][0..sw];
-            try a.land(st, pos + t);
-        }
     }
 
     /// Layer li's open-group sum after the round's token t (from the staged rows).
