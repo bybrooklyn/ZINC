@@ -39,7 +39,7 @@ const Wide = struct {
             }
         };
         var sink: Sink = .{ .buf = bytes };
-        _ = try bpx.fill(gpa, null, &w.model, null, false, &sink, null);
+        _ = try bpx.fillRot(gpa, null, &w.model, null, rotate_seed, false, &sink, null);
         try bpx.attach(&w.model, bytes);
     }
 
@@ -103,6 +103,7 @@ fn widen(a: std.mem.Allocator) ![]u8 {
 const n_tok = 96;
 var bf16_experts = false;
 var all_resident = false; // every layer's experts in VRAM instead of slots
+var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
 
 fn tokens() [n_tok]u32 {
     var t: [n_tok]u32 = undefined;
@@ -137,6 +138,9 @@ fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32
             d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k);
             for (m.layers, 0..) |*l, li| try d.xc.?.makeResident(li, l.moe.bp.?);
         }
+        if (d.xc) |x| if (m.layers[0].moe.bp.?.rot != null) {
+            x.rot = try @import("xrot.zig").XRot.init(gpa, g, c.hidden_size, c.moe_inter) orelse return error.SkipZigTest;
+        };
         try d.push(&st);
         st.dev = d;
     }
@@ -232,10 +236,13 @@ test "with cached experts decode is no further from the original experts than wi
     try testing.expect(g[1][0] <= 1.1 * g[0][0] and g[2][0] <= 1.1 * g[0][0]);
 }
 
-test "with every layer's experts resident in VRAM decode is as close as with cached experts" {
+/// KL of resident layers and of every expert cached, each against the CPU's experts.
+fn residentGaps(seed: ?u64) ![2]f64 {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
+    rotate_seed = seed;
+    defer rotate_seed = null;
     var w: Wide = undefined;
     try w.init();
     defer w.deinit();
@@ -245,12 +252,22 @@ test "with every layer's experts resident in VRAM decode is as close as with cac
     const every = try run(&w, gpu, null, 8, null); // 8 slots: every expert, after warm-up
     defer gpa.free(every);
     all_resident = true;
-    const res = try run(&w, gpu, null, 0, null);
+    const res = run(&w, gpu, null, 0, null);
     all_resident = false;
-    defer gpa.free(res);
-    const r = gap(none, res);
-    const e = gap(none, every);
+    const r = try res;
+    defer gpa.free(r);
+    return .{ gap(none, r)[0], gap(none, every)[0] };
+}
+
+test "with every layer's experts resident in VRAM decode is as close as with cached experts" {
     // the same 4-bit rows as cached experts: no further from the CPU's experts than they are
-    try testing.expect(r[0] <= 1.1 * e[0] + 1e-6);
-    std.debug.print("resident layers: mean KL vs CPU experts {e:.3} (every expert cached {e:.3})\n", .{ r[0], e[0] });
+    const g = try residentGaps(null);
+    std.debug.print("resident layers: mean KL vs CPU experts {e:.3} (every expert cached {e:.3})\n", .{ g[0], g[1] });
+    try testing.expect(g[0] <= 1.1 * g[1] + 1e-6);
+}
+
+test "resident layers take the rotated input of rotated experts" {
+    const g = try residentGaps(0x5eed);
+    std.debug.print("rotated experts, resident layers: mean KL vs CPU experts {e:.3} (every expert cached {e:.3})\n", .{ g[0], g[1] });
+    try testing.expect(g[0] <= 1.5 * g[1]); // unrotated input gave 50x (0.236 vs 0.0049)
 }
