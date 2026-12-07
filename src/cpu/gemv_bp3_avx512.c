@@ -42,18 +42,19 @@ void quarry_gemv_bp3_avx512(const QuarryBp3Matrix *mat,
 
     size_t rt = 0;
     for (; (rt + 4) * 8 <= rows; rt += 4) {
+        const uint8_t *tb[4] = { planes + (rt+0)*ng*384, planes + (rt+1)*ng*384, planes + (rt+2)*ng*384, planes + (rt+3)*ng*384 };
         __m512 y[4] = { _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps() };
         for (size_t g = 0; g < ng; g++) {
             const int64_t *ag64 = (const int64_t *)(aq + g * 128);
             __m512i lo[4], hi[4];
             for (int k = 0; k < 4; k++) lo[k] = hi[k] = _mm512_setzero_si512();
             for (size_t s = 0; s < 8; s++) {
-                __m512i al = _mm512_set1_epi64(ag64[s]), ah = _mm512_set1_epi64(ag64[s + 8]);
-                for (int k = 0; k < 4; k++) {
-                    const uint8_t *p = planes + ((rt + k) * ng + g) * 384 + s * 24;
-                    lo[k] = step8x8(p, al, shuf, bsel, lo[k]);
-                    hi[k] = step8x8(p + 192, ah, shuf, bsel, hi[k]);
-                }
+                __m512i a8 = _mm512_set1_epi64(ag64[s]);
+                for (int k = 0; k < 4; k++) lo[k] = step8x8(tb[k] + g*384 + s*24, a8, shuf, bsel, lo[k]);
+            }
+            for (size_t s = 8; s < 16; s++) {
+                __m512i a8 = _mm512_set1_epi64(ag64[s]);
+                for (int k = 0; k < 4; k++) hi[k] = step8x8(tb[k] + g*384 + s*24, a8, shuf, bsel, hi[k]);
             }
             __m512 as = dup2f(act_scale + 2 * g), s16 = dup2i(sum_a + 2 * g), off = _mm512_mul_ps(zp, s16);
             for (int k = 0; k < 4; k++) {
@@ -70,10 +71,8 @@ void quarry_gemv_bp3_avx512(const QuarryBp3Matrix *mat,
             const int64_t *ag64 = (const int64_t *)(aq + g * 128);
             const uint8_t *p = planes + (rt * ng + g) * 384;
             __m512i lo = _mm512_setzero_si512(), hi = _mm512_setzero_si512();
-            for (size_t s = 0; s < 8; s++) {
-                lo = step8x8(p + s * 24, _mm512_set1_epi64(ag64[s]), shuf, bsel, lo);
-                hi = step8x8(p + s * 24 + 192, _mm512_set1_epi64(ag64[s + 8]), shuf, bsel, hi);
-            }
+            for (size_t s = 0; s < 8; s++) lo = step8x8(p + s * 24, _mm512_set1_epi64(ag64[s]), shuf, bsel, lo);
+            for (size_t s = 8; s < 16; s++) hi = step8x8(p + s * 24, _mm512_set1_epi64(ag64[s]), shuf, bsel, hi);
             __m512 as = dup2f(act_scale + 2 * g), s16 = dup2i(sum_a + 2 * g);
             const size_t si = (rt * ng + g) * 8;
             y = group(lo, hi, scales + si, zeros ? zeros + si : 0, as, s16, _mm512_mul_ps(zp, s16), y);

@@ -16,31 +16,43 @@ enum { NB = 8, MAXG = 32 };
 #include "act64.h"
 
 /* nr row tiles (w: per tile ng groups x 16 steps of decoded codes) against nb tokens; each
- * (tile, token) sums steps 0-7 and 8-15 apart (the two 64-value halves of a group). */
-static inline __attribute__((always_inline)) void tile(const __m512i *w, size_t ng, int nr, int nb, int sh5, float zp,
+ * (tile, token) sums steps 0-7 and 8-15 apart (a group's two 64-value halves), in ns dpbusd
+ * chains a half: the integer sums do not depend on how they are split. */
+static inline __attribute__((always_inline)) void tile(const __m512i *w, size_t ng, int nr, int nb, int ns, int sh5, float zp,
         const uint16_t *sb, const uint16_t *zb, Aq aq, Sums sum, Scales scale, Ys y, size_t r0, size_t rows) {
     __m512 yv[2][NB];
     for (int r = 0; r < nr; r++) for (int t = 0; t < nb; t++) yv[r][t] = _mm512_setzero_ps();
     for (size_t g = 0; g < ng; g++) {
-        __m512i acc[2][NB][2];
-        for (int r = 0; r < nr; r++) for (int t = 0; t < nb; t++) acc[r][t][0] = acc[r][t][1] = _mm512_setzero_si512();
-        for (int s = 0; s < 8; s++) {
-            for (int k = 0; k < 2; k++) {
-                __m512i wr[2];
-                for (int r = 0; r < nr; r++) wr[r] = _mm512_load_si512(w + (size_t)r * ng * 16 + g * 16 + s + 8 * k);
-                for (int t = 0; t < nb; t++) {
-                    __m512i a = _mm512_broadcastq_epi64(_mm_loadl_epi64((const __m128i *)(aq[t] + g * 128 + (s + 8 * k) * 8)));
-                    for (int r = 0; r < nr; r++) acc[r][t][k] = _mm512_dpbusd_epi32(acc[r][t][k], wr[r], a);
+        __m512i acc[2][NB][4];
+        for (int r = 0; r < nr; r++) for (int t = 0; t < nb; t++) for (int k = 0; k < 2 * ns; k++) acc[r][t][k] = _mm512_setzero_si512();
+        for (int h = 0; h < 2; h++) {
+            for (int s = 0; s < 8; s += ns) {
+                for (int k = 0; k < ns; k++) {
+                    const int st = 8 * h + s + k;
+                    __m512i wr[2];
+                    for (int r = 0; r < nr; r++) wr[r] = _mm512_load_si512(w + (size_t)r * ng * 16 + g * 16 + st);
+                    for (int t = 0; t < nb; t++) {
+                        __m512i a = _mm512_broadcastq_epi64(_mm_loadl_epi64((const __m128i *)(aq[t] + g * 128 + st * 8)));
+                        for (int r = 0; r < nr; r++) acc[r][t][h * ns + k] = _mm512_dpbusd_epi32(acc[r][t][h * ns + k], wr[r], a);
+                    }
                 }
             }
+        }
+        if (ns == 2) for (int r = 0; r < nr; r++) for (int t = 0; t < nb; t++) {
+            acc[r][t][0] = _mm512_add_epi32(acc[r][t][0], acc[r][t][1]);
+            acc[r][t][1] = _mm512_add_epi32(acc[r][t][2], acc[r][t][3]);
+        }
+        __m512 ws[2], zs[2];
+        for (int r = 0; r < nr; r++) {
+            ws[r] = ws16(sb + (size_t)r * ng * 8 + g * 8);
+            zs[r] = zb ? ws16(zb + (size_t)r * ng * 8 + g * 8) : _mm512_set1_ps(zp);
         }
         for (int t = 0; t < nb; t++) {
             __m512 as = dup2f(scale[t] + 2 * g), s16 = dup2i(sum[t] + 2 * g);
             for (int r = 0; r < nr; r++) {
-                const size_t si = (size_t)r * ng * 8 + g * 8;
                 __m512 tf = _mm512_cvtepi32_ps(fold16(acc[r][t][0], acc[r][t][1], sh5));
-                __m512 gs = _mm512_mul_ps(as, ws16(sb + si));
-                __m512 off = zb ? _mm512_mul_ps(ws16(zb + si), s16) : _mm512_mul_ps(_mm512_set1_ps(zp), s16);
+                __m512 gs = _mm512_mul_ps(as, ws[r]);
+                __m512 off = _mm512_mul_ps(zs[r], s16);
                 yv[r][t] = _mm512_add_ps(yv[r][t], _mm512_mul_ps(gs, _mm512_sub_ps(tf, off)));
             }
         }
@@ -55,22 +67,22 @@ static inline __attribute__((always_inline)) void tile(const __m512i *w, size_t 
     }
 }
 
-#define TILE(nr, nb) tile(w, ng, nr, nb, sh5, zp, sb, zb, aq + t, sum + t, scale + t, y + t, r0, rows)
+#define TILE(nr, nb, ns) tile(w, ng, nr, nb, ns, sh5, zp, sb, zb, aq + t, sum + t, scale + t, y + t, r0, rows)
 
 /* All nt tokens through nr (1 or 2) decoded row tiles. */
-static void tokens(const __m512i *w, size_t ng, int nr, int sh5, float zp, const uint16_t *sb, const uint16_t *zb,
+static inline __attribute__((always_inline)) void tokens(const __m512i *w, size_t ng, int nr, int sh5, float zp, const uint16_t *sb, const uint16_t *zb,
                    size_t nt, Aq aq, Sums sum, Scales scale, Ys y, size_t r0, size_t rows) {
     size_t t = 0;
     if (nr == 2) {
-        for (; t + 4 <= nt; t += 4) TILE(2, 4);
-        if (t + 2 <= nt) { TILE(2, 2); t += 2; }
-        if (t < nt) TILE(2, 1);
+        for (; t + 4 <= nt; t += 4) TILE(2, 4, 1);
+        if (t + 2 <= nt) { TILE(2, 2, 2); t += 2; }
+        if (t < nt) TILE(2, 1, 2);
         return;
     }
-    for (; t + NB <= nt; t += NB) TILE(1, NB);
-    if (t + 4 <= nt) { TILE(1, 4); t += 4; }
-    if (t + 2 <= nt) { TILE(1, 2); t += 2; }
-    if (t < nt) TILE(1, 1);
+    for (; t + NB <= nt; t += NB) TILE(1, NB, 1);
+    if (t + 4 <= nt) { TILE(1, 4, 2); t += 4; }
+    if (t + 2 <= nt) { TILE(1, 2, 2); t += 2; }
+    if (t < nt) TILE(1, 1, 2);
 }
 
 void zinc_gemm_bp3(const QuarryBp3Matrix *m, size_t nt, Aq aq, Sums sum, Scales scale, Ys y) {

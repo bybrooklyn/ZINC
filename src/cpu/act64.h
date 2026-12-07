@@ -6,9 +6,8 @@
 /* lo, hi: dpbusd sums of 8 rows (2 lanes a row) -> 16 dots, >> 5 for BP3's shifted codes */
 static inline __m512i fold16(__m512i lo, __m512i hi, int sh5) {
     const __m512i ev = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
-    __m512i a = _mm512_add_epi32(lo, _mm512_shuffle_epi32(lo, (_MM_PERM_ENUM)0xB1));
-    __m512i b = _mm512_add_epi32(hi, _mm512_shuffle_epi32(hi, (_MM_PERM_ENUM)0xB1));
-    __m512i s = _mm512_permutex2var_epi32(a, ev, b);
+    const __m512i od = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    __m512i s = _mm512_add_epi32(_mm512_permutex2var_epi32(lo, ev, hi), _mm512_permutex2var_epi32(lo, od, hi));
     return sh5 ? _mm512_srai_epi32(s, 5) : s;
 }
 
