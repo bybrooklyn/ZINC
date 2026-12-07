@@ -154,10 +154,21 @@ pub const Session = struct {
         const cs = self.conv orelse return .no;
         const gain = 256; // less is quicker to prefill than to read
         if (prompt.len < have + gain) return .no;
-        const e = cs.match(prompt, self.st.kv_codec) orelse return .no;
+        // either codec: kv_room may have switched the saved conversation to NVFP4
+        var codec = self.kv_base;
+        var best: ?@import("conv_store.zig").Entry = null;
+        for ([_]@TypeOf(codec){ self.kv_base, if (self.kv_base == .bf16) .nvfp4 else .bf16 }) |k| {
+            const x = cs.match(prompt, k) orelse continue;
+            if (best == null or x.n > best.?.n) {
+                best = x;
+                codec = k;
+            }
+        }
+        const e = best orelse return .no;
         if (e.n < have + gain or (self.images.len > 0 and self.images[0].start < e.n)) return .no;
         const t0 = self.generationNow();
         self.forget();
+        self.st.kv_codec = codec; // the file's (forget went back to kv_base)
         const n = cs.load(&self.st, prompt, e) orelse {
             self.forget(); // a file that failed halfway may have touched the state
             return .wiped;

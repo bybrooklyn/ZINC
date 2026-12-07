@@ -100,3 +100,44 @@ test "conv slots: a damaged file is dropped and the reply is a fresh session's" 
     try testing.expectEqualSlices(u32, want, got);
     try testing.expect(store.match(&a, .bf16) == null); // deleted
 }
+
+test "conv slots: an NVFP4 conversation comes back in a fresh BF16 session" {
+    var ckpt = engine.Checkpoint.init(testing.allocator);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(testing.allocator, &ckpt, testdata.config);
+    defer model.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(dir);
+    var store = Store.init(testing.io, testing.allocator, dir, 1, 1 << 40);
+    store.min_tokens = 8;
+    const a = prompt(330, 2);
+    const Nv = struct { // a session kv_room switched to NVFP4
+        fn init(m: *const engine.Model) !engine.Session {
+            var s = try engine.Session.init(testing.allocator, m, null);
+            s.kv_base = .nvfp4;
+            s.st.kv_codec = .nvfp4;
+            return s;
+        }
+    };
+    var long = try Nv.init(&model);
+    defer long.deinit();
+    long.conv = &store;
+    testing.allocator.free(try long.generate(testing.allocator, a[0..300], 1, null, .{}));
+    long.saveConv();
+
+    var s = try engine.Session.init(testing.allocator, &model, null);
+    defer s.deinit();
+    s.conv = &store;
+    const got = try s.generate(testing.allocator, &a, 3, null, .{});
+    defer testing.allocator.free(got);
+    try testing.expectEqual(@as(usize, 300), s.restored_tokens);
+    var fresh = try Nv.init(&model);
+    defer fresh.deinit();
+    const want = try fresh.generate(testing.allocator, &a, 3, null, .{});
+    defer testing.allocator.free(want);
+    try testing.expectEqualSlices(u32, want, got);
+    try testing.expect(store.match(&a, .nvfp4) != null); // kept
+}
