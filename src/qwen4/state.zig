@@ -244,7 +244,7 @@ pub const State = struct {
             }
             if (ls.attn) |*as| {
                 as.truncate(0); // pages go back (a few to each table's free list)
-                as.groups.clearRetainingCapacity();
+                as.groups.truncate(0);
                 @memset(as.tail, 0.0);
                 as.tail_n = 0;
             }

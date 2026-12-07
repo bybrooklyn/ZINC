@@ -245,8 +245,10 @@ test "paged kv: snapshots and forks share pages, copy tails on write, reset free
         defer snap.deinit();
         try snap.save(&st);
         try testing.expectEqual(base + held(&st), live()); // shared, not copied
-        for (st.layers) |*ls| if (ls.attn) |*as| for (active(as, m).pages.items) |p| {
-            try testing.expectEqual(@as(u32, 2), pages.refs(p));
+        for (st.layers) |*ls| if (ls.attn) |*as| {
+            try testing.expect(as.groups.pages.items.len > 1); // 5 groups, 4 a page
+            for (active(as, m).pages.items) |p| try testing.expectEqual(@as(u32, 2), pages.refs(p));
+            for (as.groups.pages.items) |p| try testing.expectEqual(@as(u32, 2), pages.refs(p));
         };
 
         for (toks[n0..], 0..) |t, i| @memcpy(want[i * V ..][0..V], (try model.step(&st, t, true)).?);
@@ -263,10 +265,6 @@ test "paged kv: snapshots and forks share pages, copy tails on write, reset free
         // tail copied on its first write, the same continuation
         var other = try initMode(gpa, &model, m);
         defer other.deinit();
-        for (st.layers, other.layers) |*ls, *lo| if (ls.attn) |*as| {
-            // index keys are not paged: restore only shortens them, so they come over here
-            try lo.attn.?.groups.appendSlice(gpa, as.groups.items[0 .. n0 / model.cfg.idx_group * model.cfg.idx_head_dim]);
-        };
         try snap.restore(&other);
         _ = try model.step(&other, toks[n0], false);
         for (st.layers, other.layers) |*ls, *lo| if (ls.attn) |*as| {
@@ -277,6 +275,13 @@ test "paged kv: snapshots and forks share pages, copy tails on write, reset free
                 try testing.expectEqual(@as(u32, 3), pages.refs(a[i]));
             }
             try testing.expect(a[n0 / 4] != b[n0 / 4]);
+            // index keys alike: the full page shared three ways, the same keys so far
+            const ga = as.groups.pages.items;
+            const gb = lo.attn.?.groups.pages.items;
+            try testing.expectEqual(ga[0], gb[0]);
+            try testing.expectEqual(@as(u32, 3), pages.refs(ga[0]));
+            try testing.expectEqual(@as(usize, (n0 + 1) / 4), lo.attn.?.groups.len);
+            for (0..lo.attn.?.groups.len) |g| try testing.expectEqualSlices(u8, as.groups.row(g), lo.attn.?.groups.row(g));
         };
         for (toks[n0 + 1 ..], 1..) |t, i| try testing.expectEqualSlices(f32, want[i * V ..][0..V], (try model.step(&other, t, true)).?);
 

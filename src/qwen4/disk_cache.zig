@@ -62,8 +62,8 @@ pub fn save(io: std.Io, a: std.mem.Allocator, dir: []const u8, st: *const State,
                 try o.int(as.k.len * as.k.row_bytes / 2); // BF16 values
                 for (0..as.k.pages.items.len) |i| try o.put(as.k.used(i));
                 for (0..as.v.pages.items.len) |i| try o.put(as.v.used(i));
-                try o.int(as.groups.items.len);
-                try o.put(std.mem.sliceAsBytes(as.groups.items));
+                try o.int(as.groups.len * as.tail.len); // floats
+                for (0..as.groups.pages.items.len) |i| try o.put(as.groups.used(i));
                 try o.put(std.mem.sliceAsBytes(as.tail));
                 try o.int(as.tail_n);
             }
@@ -168,8 +168,8 @@ fn fill(a: std.mem.Allocator, st: *State, in: *In, prompt: []const u32, variant:
             const gl = try in.int();
             const D = as.tail.len;
             if (gl % D != 0 or gl / D > n) return error.BadState;
-            try as.groups.resize(st.allocator, @intCast(gl));
-            try in.get(std.mem.sliceAsBytes(as.groups.items));
+            try as.groups.resetTo(st.allocator, @intCast(gl / D));
+            for (0..as.groups.pages.items.len) |i| try in.get(as.groups.fresh(i));
             try in.get(std.mem.sliceAsBytes(as.tail));
             const tn = try in.int();
             if (idx) |x| {
@@ -227,13 +227,14 @@ fn testBytes(a: std.mem.Allocator, st: *const State, tokens: []const u32, f: For
         if (ls.attn) |*as| {
             const k_vals = as.k.len * as.k.row_bytes / 2;
             const kl: u64 = if (first) f.kl orelse k_vals else k_vals;
-            const gl: u64 = if (first) f.gl orelse as.groups.items.len else as.groups.items.len;
+            const g_vals = as.groups.len * as.tail.len;
+            const gl: u64 = if (first) f.gl orelse g_vals else g_vals;
             const tn: u64 = if (first) f.tail_n orelse as.tail_n else as.tail_n;
             try b.appendSlice(a, std.mem.asBytes(&kl));
             for (0..as.k.pages.items.len) |i| try b.appendSlice(a, as.k.used(i));
             for (0..as.v.pages.items.len) |i| try b.appendSlice(a, as.v.used(i));
             try b.appendSlice(a, std.mem.asBytes(&gl));
-            try b.appendSlice(a, std.mem.sliceAsBytes(as.groups.items));
+            for (0..as.groups.pages.items.len) |i| try b.appendSlice(a, as.groups.used(i));
             try b.appendSlice(a, std.mem.sliceAsBytes(as.tail));
             try b.appendSlice(a, std.mem.asBytes(&tn));
             first = false;
@@ -259,10 +260,10 @@ fn testShape(st: *State, c: anytype, n: usize) !void {
     for (st.layers) |*ls| if (ls.attn) |*as| {
         try as.k.resetTo(st.allocator, n);
         try as.v.resetTo(st.allocator, n);
-        try as.groups.resize(st.allocator, n / c.idx_group * c.idx_head_dim);
+        try as.groups.resetTo(st.allocator, n / c.idx_group);
         for (0..as.k.pages.items.len) |i| @memset(std.mem.bytesAsSlice(u16, as.k.fresh(i)), 1);
         for (0..as.v.pages.items.len) |i| @memset(std.mem.bytesAsSlice(u16, as.v.fresh(i)), 2);
-        @memset(as.groups.items, 3);
+        for (0..as.groups.pages.items.len) |i| @memset(std.mem.bytesAsSlice(f32, as.groups.fresh(i)), 3);
         as.tail_n = n % c.idx_group;
     };
 }
@@ -296,7 +297,8 @@ test "disk cache: save then load through the file" {
         try std.testing.expectEqual(xa.k.len, y.attn.?.k.len);
         for (0..xa.k.len) |t| try std.testing.expectEqualSlices(u8, xa.k.row(t), y.attn.?.k.row(t));
         for (0..xa.v.len) |t| try std.testing.expectEqualSlices(u8, xa.v.row(t), y.attn.?.v.row(t));
-        try std.testing.expectEqualSlices(f32, xa.groups.items, y.attn.?.groups.items);
+        try std.testing.expectEqual(xa.groups.len, y.attn.?.groups.len);
+        for (0..xa.groups.len) |g| try std.testing.expectEqualSlices(u8, xa.groups.row(g), y.attn.?.groups.row(g));
     };
     dst.reset(&model);
     try std.testing.expectEqual(@as(?usize, null), try load(io, gpa, dir, &dst, &prompt, 8)); // other weights

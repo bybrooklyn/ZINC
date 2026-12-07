@@ -569,7 +569,7 @@ test "speculative greedy matches plain output and next logits across drafter qua
                     const actual = verified.attn.?;
                     try testing.expectEqual(cache.k.len, actual.k.len);
                     try testing.expectEqual(cache.v.len, actual.v.len);
-                    try testing.expectEqual(cache.groups.items.len, actual.groups.items.len);
+                    try testing.expectEqual(cache.groups.len, actual.groups.len);
                     try testing.expectEqual(cache.tail_n, actual.tail_n);
                 }
             }

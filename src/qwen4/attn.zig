@@ -40,7 +40,7 @@ pub const AttnState = struct {
     vf: Rows,
     k4: Rows, // NVFP4 rows (kv_heads each) when State.kv_codec == .nvfp4
     v4: Rows,
-    groups: std.ArrayList(f32) = .empty, // [complete groups * D] pooled index keys
+    groups: Rows, // f32 rows of D: the pooled index key of each complete group
     tail: []f32, // [D] running sum of the unfinished group
     tail_n: usize = 0,
     tail_pos3: [3]i64 = .{ 0, 0, 0 }, // rope position of the unfinished group's first token
@@ -48,7 +48,7 @@ pub const AttnState = struct {
     pub fn init(c: *const Config, tail: []f32) AttnState {
         const kv_dim = c.num_kv_heads * c.head_dim;
         const r4 = c.num_kv_heads * nvfp4.rowBytes(c.head_dim);
-        return .{ .k = .init(2 * kv_dim), .v = .init(2 * kv_dim), .kf = .init(4 * kv_dim), .vf = .init(4 * kv_dim), .k4 = .init(r4), .v4 = .init(r4), .tail = tail };
+        return .{ .k = .init(2 * kv_dim), .v = .init(2 * kv_dim), .kf = .init(4 * kv_dim), .vf = .init(4 * kv_dim), .k4 = .init(r4), .v4 = .init(r4), .groups = .init(4 * c.idx_head_dim), .tail = tail };
     }
 
     /// The KV tables, every codec's.
@@ -56,9 +56,13 @@ pub const AttnState = struct {
         return .{ &as.k, &as.v, &as.kf, &as.vf, &as.k4, &as.v4 };
     }
 
+    /// The KV tables and the index keys: what a snapshot forks.
+    pub fn tables(as: *AttnState) [7]*Rows {
+        return as.rows() ++ [_]*Rows{&as.groups};
+    }
+
     pub fn deinit(as: *AttnState, alloc: std.mem.Allocator) void {
-        for (as.rows()) |r| r.deinit(alloc);
-        as.groups.deinit(alloc);
+        for (as.tables()) |r| r.deinit(alloc);
     }
 
     /// Keep the first n tokens' KV rows (index groups are the caller's).
@@ -66,10 +70,10 @@ pub const AttnState = struct {
         for (as.rows()) |r| r.truncate(n);
     }
 
-    /// Bytes of KV pages held (shared ones too).
+    /// Bytes of KV and index key pages held (shared ones too).
     pub fn heldBytes(as: *AttnState) usize {
         var n: usize = 0;
-        for (as.rows()) |r| n += r.heldBytes();
+        for (as.tables()) |r| n += r.heldBytes();
         return n;
     }
 };
@@ -107,7 +111,7 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
     } else {
         try st.idx_scores.resize(alloc, n_groups);
         const scores = st.idx_scores.items;
-        scoreGroups(st.pool, iq[0 .. ih * D], .flat(&as.groups.items.ptr, D, as.groups.items.len / D), ih, D, scores);
+        scoreGroups(st.pool, iq[0 .. ih * D], .of(&as.groups, D), ih, D, scores);
         selectTopK(scores, sel);
     }
     traceGroups(c, st, li, sel);
@@ -164,7 +168,7 @@ fn prep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, qg: []cons
         rmsNorm(as.tail, a.idx_k1p, eps);
         st.ropeAt(as.tail_pos3, st.cos2, st.sin2);
         rotate(as.tail[0..rot], st.cos2, st.sin2);
-        try as.groups.appendSlice(alloc, as.tail);
+        @memcpy(try rowOf(f32, &as.groups, alloc), as.tail);
         @memset(as.tail, 0.0);
         as.tail_n = 0;
     }
@@ -236,7 +240,7 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
     }
     const sel = try alloc.alloc(u32, n * kb);
     defer alloc.free(sel);
-    try indexer.selectChunk(st.pool, alloc, iq, id, .flat(&as.groups.items.ptr, D, as.groups.items.len / D), c.idx_heads, D, p0, n, gsz, kb, sel);
+    try indexer.selectChunk(st.pool, alloc, iq, id, .of(&as.groups, D), c.idx_heads, D, p0, n, gsz, kb, sel);
     traceGroups(c, st, li, sel[(n - 1) * kb ..][0..nSel(c, p0 + n - 1)]);
 
     // blocks of tokens over the pool, each with its own softmax weights

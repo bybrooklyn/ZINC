@@ -67,7 +67,7 @@ pub const Mtp = struct {
         cache.truncate(n);
         const complete = n / c.idx_group;
         const d = c.idx_head_dim;
-        cache.groups.items.len = complete * d;
+        cache.groups.truncate(complete);
         cache.tail_n = n % c.idx_group;
         cache.tail_pos3 = self.state.pos3(complete * c.idx_group);
         self.index_keys.items.len = n * d;
