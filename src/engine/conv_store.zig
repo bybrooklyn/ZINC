@@ -159,7 +159,7 @@ fn touch(io: std.Io, path: []const u8) void {
 /// chattr +m (btrfs: no compression for files made here); a no-op elsewhere.
 fn noCompress(io: std.Io, dir: []const u8) void {
     const linux = std.os.linux;
-    var d = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return;
+    var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return; // not O_PATH: ioctl needs a real fd
     defer d.close(io);
     var flags: c_long = 0;
     if (linux.errno(linux.ioctl(d.handle, 0x80086601, @intFromPtr(&flags))) != .SUCCESS) return; // FS_IOC_GETFLAGS

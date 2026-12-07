@@ -184,6 +184,20 @@ pub fn build(b: *std.Build) void {
     pages_run.addPassthruArgs();
     b.step("bench-kv-pages", "Time attention over paged against contiguous KV").dependOn(&pages_run.step);
 
+    const conv_bench = b.addExecutable(.{
+        .name = "bench-conv",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_conv.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    conv_bench.root_module.addIncludePath(b.path("src"));
+    const conv_run = b.addRunArtifact(conv_bench);
+    conv_run.addPassthruArgs();
+    b.step("bench-conv", "Restore time of saved conversations at 8K/32K/128K tokens (synthetic files)").dependOn(&conv_run.step);
+
     const gptq_bench = b.addExecutable(.{
         .name = "bench-gptq",
         .root_module = b.createModule(.{

@@ -120,7 +120,7 @@ pub const Source = struct {
     size: u64,
     at: u64 = 0,
 
-    fn get(s: *Source, dst: []u8) !void {
+    pub fn get(s: *Source, dst: []u8) !void {
         if (dst.len > s.size - s.at) return error.BadState;
         const f = s.f orelse {
             @memcpy(dst, s.b[@intCast(s.at)..][0..dst.len]);
