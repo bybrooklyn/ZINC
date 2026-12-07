@@ -88,7 +88,7 @@ pub fn field(text: []const u8, name: []const u8) ?u64 {
     return null;
 }
 
-fn readFile(path: [*:0]const u8, buf: []u8) []const u8 {
+pub fn readFile(path: [*:0]const u8, buf: []u8) []const u8 {
     const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
     if (fd < 0) return "";
     defer _ = std.c.close(fd);

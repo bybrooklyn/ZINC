@@ -30,6 +30,8 @@ pub fn main(init: std.process.Init) !u8 {
         var auto = false;
         for (args[2..]) |a| {
             if (std.mem.eql(u8, a, "--list")) list_only = true else if (std.mem.eql(u8, a, "--yes")) auto = true;
+            // setup in the browser: a server in setup mode (src/cli/setup_web.zig)
+            if (std.mem.eql(u8, a, "--web")) return zinc.setup_web_cmd.run(io, init.gpa, arena, args[2..], stdout);
         }
         try zinc.wizard.runWizard(io, arena, list_only, auto, stdout);
         return 0;

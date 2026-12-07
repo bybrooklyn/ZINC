@@ -8,6 +8,7 @@ const moe = @import("../engine/moe.zig");
 const stops = @import("stops.zig");
 const zstats = @import("stats.zig");
 const ctx_limit = @import("ctx_limit.zig");
+const setup_web = @import("setup_web.zig");
 const chat_resp = @import("../tok/chat_resp.zig");
 const grammar_req = @import("../tok/grammar_req.zig");
 const bpe = @import("../tok/bpe.zig");
@@ -1112,6 +1113,13 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     if (getRoute(req_line, "/props")) return props(alloc, cfg);
     if (getRoute(req_line, "/slots")) return slotsResponse(alloc, cfg);
     if (getRoute(req_line, "/zinc/stats")) return .{ .status = "200 OK", .content_type = "application/json", .body = try zstats.json(alloc, engineStats(cfg)) };
+    if (getRoute(req_line, "/zinc/setup/status")) return .{ .status = "200 OK", .content_type = "application/json", .body = try setup_web.status(alloc, hasModel(cfg)) };
+    if (std.mem.startsWith(u8, req_line, "POST ") and std.mem.startsWith(u8, requestPath(req_line), "/zinc/setup/")) {
+        const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
+        const route = requestPath(req_line)["/zinc/setup/".len..];
+        const r: ?setup_web.Reply = if (std.mem.eql(u8, route, "start")) setup_web.start(body, hasModel(cfg)) else if (std.mem.eql(u8, route, "finish")) setup_web.finish(body, hasModel(cfg)) else null;
+        if (r) |x| return .{ .status = x.status, .content_type = "application/json", .body = try alloc.dupe(u8, x.body) };
+    }
     if (std.mem.startsWith(u8, req_line, "POST ") and std.mem.eql(u8, requestPath(req_line), "/tokenize")) return tokenize(alloc, cfg, req);
 
     if (getRoute(req_line, "/health")) {
@@ -2711,6 +2719,7 @@ test {
     _ = @import("http_sched_test.zig");
     _ = @import("stats.zig");
     _ = @import("ctx_limit.zig");
+    _ = @import("setup_web.zig");
     _ = @import("zinc_api_test.zig");
 }
 

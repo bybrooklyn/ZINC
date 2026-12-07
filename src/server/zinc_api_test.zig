@@ -36,6 +36,11 @@ test "/zinc/stats: same key as /v1, JSON shape without a model" {
     const e = o.get("engine").?.object;
     try std.testing.expectEqual(false, e.get("loaded").?.bool);
     try std.testing.expectEqual(@as(i64, 0), e.get("context").?.object.get("limit").?.integer);
+    // the setup routes are behind the same key
+    try expectReply(cfg, "GET /zinc/setup/status HTTP/1.1\r\nHost: localhost\r\n\r\n", "HTTP/1.1 401", "authentication_error");
+    try expectReply(cfg, "POST /zinc/setup/start HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 401", "authentication_error");
+    try expectReply(cfg, "GET /zinc/setup/status HTTP/1.1\r\nHost: localhost\r\nx-api-key: k\r\n\r\n", "HTTP/1.1 200", "\"set_up\":false");
+    try expectReply(cfg, "POST /zinc/setup/start HTTP/1.1\r\nHost: localhost\r\nx-api-key: k\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 409", "not in setup mode");
 }
 
 test "max_context: caps the reply, refuses a prompt over it, must fit the server's" {
