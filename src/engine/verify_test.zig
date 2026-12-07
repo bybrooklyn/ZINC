@@ -20,9 +20,12 @@ const Rig = struct {
         r.gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
         errdefer r.gpu.deinit();
         r.ckpt = model_zig.Checkpoint.init(gpa);
+        errdefer r.ckpt.deinit();
         try r.ckpt.addSafetensors(tiny.model);
         r.model = try model_zig.Model.init(gpa, &r.ckpt, tiny.config);
-        _ = try offload.upload(r.gpu, &r.model, .{ .reserve = 0 });
+        errdefer r.model.deinit();
+        // (a failed test that leaks hangs the test runner printing the leaks)
+        _ = offload.upload(r.gpu, &r.model, .{ .reserve = 0 }) catch return error.SkipZigTest;
     }
 
     fn deinit(r: *Rig) void {
@@ -426,10 +429,13 @@ test "indexed lookup gives plain greedy tokens on the device trunk" {
     try testing.expect(!rig.gpu.failed);
 }
 
-/// Proposes the known greedy continuation, wrong from its second token every third round.
+/// Proposes the known greedy continuation: wrong from its second token every third round,
+/// from its first every fourth (then the other branch must win); with `prefix`, only its
+/// first token (a prefix of a right draft: the branches fold into one chain).
 const Oracle = struct {
     continuation: []const u32,
     prompt_len: usize,
+    prefix: bool = false,
     round: usize = 0,
 
     fn drafter(self: *Oracle) @import("spec.zig").Drafter {
@@ -437,12 +443,13 @@ const Oracle = struct {
     }
     fn propose(ctx: *anyopaque, history: []const u32, out: []u32) usize {
         const self: *Oracle = @ptrCast(@alignCast(ctx));
+        defer self.round += 1;
         const offset = history.len - self.prompt_len;
-        const n = @min(out.len, self.continuation.len -| offset);
+        const n = @min(if (self.prefix) 1 else out.len, self.continuation.len -| offset);
         for (out[0..n], self.continuation[offset..][0..n], 0..) |*id, want, i| {
-            id.* = if (self.round % 3 == 2 and i >= 1) (want + 7) % 320 else want;
+            const wrong = !self.prefix and ((self.round % 3 == 2 and i >= 1) or self.round % 4 == 3);
+            id.* = if (wrong) (want + 7) % 320 else want;
         }
-        self.round += 1;
         return n;
     }
 };
@@ -455,52 +462,69 @@ test "two-branch rounds (MTP and a second drafter) give plain device decoding's 
     const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
     defer dev.deinit();
     defer devstep.gpu_attn = false;
-    devstep.gpu_attn = true;
     var mtp: session_zig.TinyMtp = undefined;
     try mtp.init(gpa, &rig.model);
     defer mtp.deinit(gpa);
     const prompts = [_][]const u32{ &.{ 11, 22, 33, 44, 55 }, &.{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 } };
-    var rr: [2]u64 = undefined;
-    for (prompts) |prompt| {
-        var plain = try rig.session(gpa, dev);
-        defer plain.deinit();
-        const want = try plain.generate(gpa, prompt, 24, null, .{});
-        defer gpa.free(want);
-        for (1..4) |depth| for (0..2) |turn| {
-            rr[turn] = rig.gpu.rerecords;
-            var o: Oracle = .{ .continuation = want, .prompt_len = prompt.len };
+    var printed = false;
+    // GPU attention off: no tree (the round needs the mirror), chains only, same tokens
+    for ([_]bool{ true, false }) |ga| {
+        devstep.gpu_attn = ga;
+        for (prompts) |prompt| {
+            var plain = try rig.session(gpa, dev);
+            defer plain.deinit();
+            const free_run = try plain.generate(gpa, prompt, 24, null, .{});
+            defer gpa.free(free_run);
+            for ([_]?u32{ null, free_run[2] }) |stop| for ([_]usize{ 2, 3, 24 }) |max_tokens| {
+                const want = try plain.generate(gpa, prompt, max_tokens, stop, .{});
+                defer gpa.free(want);
+                for (1..4) |depth| for ([_]bool{ false, true }) |prefix| for (0..2) |turn| {
+                    const rr = rig.gpu.rerecords;
+                    var o: Oracle = .{ .continuation = free_run, .prompt_len = prompt.len, .prefix = prefix };
+                    var om: session_zig.OracleMtp = .{ .inner = mtp.drafter.drafter(), .continuation = free_run, .prompt_len = prompt.len, .vocab = 320 };
+                    var s = try rig.session(gpa, dev);
+                    defer s.deinit();
+                    s.st.prefill_chunk = 5;
+                    // first branch: the random head, or (prefix case) the head's oracle
+                    const first = if (prefix) om.drafter() else mtp.drafter.drafter();
+                    s.speculative = .{ .drafter = first, .max_draft = depth, .alt = o.drafter() };
+                    const got = try s.generate(gpa, prompt, max_tokens, stop, .{});
+                    defer gpa.free(got);
+                    try testing.expectEqualSlices(u32, want, got);
+                    try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+                    try testing.expectEqual(plain.truncated, s.truncated);
+                    try testing.expectEqual(s.history.items.len - 1, mtp.head.state.pos);
+                    const ss = s.spec_stats;
+                    try testing.expect(ss.accepted <= ss.drafted and ss.alt_wins <= ss.tree_rounds);
+                    if (!ga) try testing.expectEqual(@as(u64, 0), ss.tree_rounds);
+                    if (ga and max_tokens == 24 and stop == null and !prefix) {
+                        // (a mirror that cannot be built, e.g. no VRAM, leaves chains only)
+                        if (dev.ad == null or dev.ad_failed) return error.SkipZigTest;
+                        try testing.expect(ss.tree_rounds > 0 and ss.alt_wins > 0 and ss.alt_wins < ss.tree_rounds);
+                        // the same turn again replays the round shapes the first recorded
+                        if (turn == 1 and rig.gpu.graphs_on) try testing.expect(rig.gpu.rerecords - rr <= 2);
+                        if (turn == 1 and depth == 3 and !printed) {
+                            printed = true;
+                            std.debug.print("tiny, two branches of up to 4 tokens: {d} rounds, {d} with two branches ({d} won by the second), {d:.2} tokens a round\n", .{ ss.rounds, ss.tree_rounds, ss.alt_wins, ss.tokensPerRound() });
+                        }
+                    }
+                };
+            };
+            // the real pair: MTP first, the session's prompt lookup the second branch
             var s = try rig.session(gpa, dev);
             defer s.deinit();
-            s.st.prefill_chunk = 5;
-            s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = depth, .alt = o.drafter() };
-            const got = try s.generate(gpa, prompt, 24, null, .{});
+            s.lookup = try @import("spec.zig").Lookup.init(gpa, 3, .{ .min_match = 1 });
+            s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 3 };
+            var rep: [40]u32 = undefined; // the prompt and its continuation twice: lookup has matches
+            for (&rep, 0..) |*t, i| t.* = if (i < 20) prompt[i % prompt.len] else free_run[(i - 20) % free_run.len];
+            const got = try s.generate(gpa, &rep, 16, null, .{});
             defer gpa.free(got);
-            try testing.expectEqualSlices(u32, want, got);
-            try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
-            try testing.expectEqual(s.history.items.len - 1, mtp.head.state.pos);
-            const ss = s.spec_stats;
-            try testing.expect(ss.tree_rounds > 0 and ss.alt_wins > 0);
-            if (depth == 3 and turn == 1 and prompt.len == 5) {
-                const p = dev.vf.?.prof;
-                std.debug.print("tiny, two branches of up to 4: {d} rounds ({d} two-branch, {d} won by the second), {d:.2} tokens a round, {d:.1} trips and {d:.1} nodes a device round\n", .{ ss.rounds, ss.tree_rounds, ss.alt_wins, ss.tokensPerRound(), @as(f64, @floatFromInt(p.trips)) / @as(f64, @floatFromInt(p.rounds)), @as(f64, @floatFromInt(p.tokens)) / @as(f64, @floatFromInt(p.rounds)) });
-            }
-            // the same turn again replays the round shapes the first recorded
-            if (turn == 1 and rig.gpu.graphs_on) try testing.expect(rig.gpu.rerecords - rr[1] <= 2);
-        };
-        // the real pair: MTP first, the session's prompt lookup the second branch
-        var s = try rig.session(gpa, dev);
-        defer s.deinit();
-        s.lookup = try @import("spec.zig").Lookup.init(gpa, 3, .{ .min_match = 1 });
-        s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 3 };
-        var rep: [40]u32 = undefined; // the prompt and its continuation twice: lookup has matches
-        for (&rep, 0..) |*t, i| t.* = if (i < 20) prompt[i % prompt.len] else want[(i - 20) % want.len];
-        const got = try s.generate(gpa, &rep, 16, null, .{});
-        defer gpa.free(got);
-        var ref = try rig.session(gpa, dev);
-        defer ref.deinit();
-        const ref_out = try ref.generate(gpa, &rep, 16, null, .{});
-        defer gpa.free(ref_out);
-        try testing.expectEqualSlices(u32, ref_out, got);
+            var ref = try rig.session(gpa, dev);
+            defer ref.deinit();
+            const ref_out = try ref.generate(gpa, &rep, 16, null, .{});
+            defer gpa.free(ref_out);
+            try testing.expectEqualSlices(u32, ref_out, got);
+        }
     }
     try testing.expect(!rig.gpu.failed);
 }

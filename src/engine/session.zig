@@ -311,6 +311,8 @@ pub const Session = struct {
         defer alloc.free(tokens);
         const alt_out = try alloc.alloc(u32, if (tree) cap else 0);
         defer alloc.free(alt_out);
+        const own_buf = try alloc.alloc(u32, cap);
+        defer alloc.free(own_buf);
         const nodes = try alloc.alloc(u32, if (tree) 2 * (cap + 1) else 0);
         defer alloc.free(nodes);
         const logits = try alloc.alloc(f32, try std.math.mul(usize, paths * (cap + 1), V));
@@ -358,6 +360,8 @@ pub const Session = struct {
             // prefix and sample the next token from the corresponding row.
             var k: usize = 0;
             while (k < proposed and out[k] < V) : (k += 1) {}
+            const own = own_buf[0..k]; // the first drafter's drafts, for its own score
+            @memcpy(own, out[0..k]);
             // a branch that is a prefix of the other adds nothing; one alone is a chain
             var alt: []const u32 = alt_out[0..alt_n];
             if (alt.len <= k and std.mem.eql(u32, alt, out[0..alt.len])) alt = &.{};
@@ -368,7 +372,10 @@ pub const Session = struct {
             }
             tokens[0] = last;
             const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot, alt, nodes);
-            if (alt_n > 0) if (options.alt.?.observe) |observe| observe(options.alt.?.ctx, if (round.tree) round.alt_accepted else round.accepted, alt_n);
+            // each drafter scored by how many of its own drafts lead what came out
+            const emitted = tokens[1 .. round.consumed + 1];
+            const own_accepted = leading(own, emitted);
+            if (alt_n > 0) if (options.alt.?.observe) |observe| observe(options.alt.?.ctx, leading(alt_out[0..alt_n], emitted), alt_n);
             // All output IDs from one verification round become available together.
             const generated_at = if (self.generation_usage != null) self.generationNow() else 0;
             self.history.appendSliceAssumeCapacity(tokens[0..round.consumed]);
@@ -388,10 +395,10 @@ pub const Session = struct {
             }
             self.spec_stats.rounds += 1;
             self.spec_stats.drafted += proposed;
-            self.spec_stats.accepted += round.accepted;
+            self.spec_stats.accepted += own_accepted;
             if (proposed > 0) {
-                if (d.observe) |observe| observe(d.ctx, round.accepted, proposed);
-                gate.score(options, round.accepted, proposed);
+                if (d.observe) |observe| observe(d.ctx, own_accepted, proposed);
+                gate.score(options, own_accepted, proposed);
             }
             if (self.generation_usage) |usage| usage.work_ns += self.generationNow() - work_start;
             for (tokens[1 .. round.consumed + 1]) |token| {
@@ -408,6 +415,13 @@ pub const Session = struct {
             }
         }
         return produced;
+    }
+
+    /// How many of drafts lead `emitted` (the round's tokens after its root).
+    fn leading(drafts: []const u32, emitted: []const u32) usize {
+        var i: usize = 0;
+        while (i < drafts.len and i < emitted.len and drafts[i] == emitted[i]) i += 1;
+        return i;
     }
 
     fn usageNow(self: *const Session) u64 {
