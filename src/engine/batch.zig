@@ -31,21 +31,37 @@ pub const Scratch = struct {
     }
 };
 
-/// Feed tokens[i] to sts[i] (all distinct States); logits gets [n][vocab]. sts[0] lends
-/// its pool and GPU to the shared projections.
+/// A stream's rows: its tokens from st.pos (a pending token and drafts, or one).
+pub const Item = struct { st: *State, tokens: []const u32 };
+
+/// Feed tokens[i] to sts[i] (all distinct States); logits gets [n][vocab].
 pub fn step(m: *const Model, sc: *Scratch, sts: []const *State, tokens: []const u32, logits: []f32) !void {
+    var items: [64]Item = undefined;
+    for (sts, tokens, items[0..sts.len]) |st, *t, *it| it.* = .{ .st = st, .tokens = t[0..1] };
+    try round(m, sc, items[0..sts.len], logits, null);
+}
+
+/// Feed each item's tokens to its State; logits gets every row's [rows][vocab], streams
+/// (if set) every row's final streams. The first State lends its pool and GPU to the
+/// shared projections.
+pub fn round(m: *const Model, sc: *Scratch, items: []const Item, logits: []f32, streams: ?[]f32) !void {
     const c = &m.cfg;
     const H = c.hidden_size;
     const H4 = H * c.hc_count;
-    const n = sts.len;
-    std.debug.assert(n == tokens.len and n <= sc.cap);
-    for (tokens) |t| if (t >= c.vocab_size) return error.TokenOutOfRange;
-    const ch = &sc.ch;
-    const st0 = sts[0];
-    for (sts, tokens, 0..) |st, tok, t| {
-        st.embed(m.embed, tok, st.pos, st.x[0..H]);
-        for (0..c.hc_count) |s| @memcpy(row(ch.streams, t, H4)[s * H ..][0..H], st.x[0..H]);
+    var n: usize = 0;
+    var off: [64]usize = undefined;
+    for (items, 0..) |it, i| {
+        for (it.tokens) |t| if (t >= c.vocab_size) return error.TokenOutOfRange;
+        off[i] = n;
+        n += it.tokens.len;
     }
+    std.debug.assert(n <= sc.cap);
+    const ch = &sc.ch;
+    const st0 = items[0].st;
+    for (items, 0..) |it, i| for (it.tokens, 0..) |tok, j| {
+        it.st.embed(m.embed, tok, it.st.pos + j, it.st.x[0..H]);
+        for (0..c.hc_count) |s| @memcpy(row(ch.streams, off[i] + j, H4)[s * H ..][0..H], it.st.x[0..H]);
+    };
     const vd = c.num_v_heads * c.v_head_dim;
     const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
     const nv = c.num_v_heads;
@@ -56,9 +72,12 @@ pub fn step(m: *const Model, sc: *Scratch, sts: []const *State, tokens: []const 
     const xs = ch.xs[0 .. n * H];
     for (m.layers, 0..) |*layer, li| {
         if (layer.ple) |*p| { // each stream's own n-gram history; the projections shared
-            for (sts, tokens, 0..) |st, tok, t| ple.gather(c, st, p, &st.layers[li].ple.?, tok, row(ch.emb, t, E));
+            for (items, 0..) |it, i| ple.gatherChunk(c, it.st, p, &it.st.layers[li].ple.?, it.tokens, ch.emb[off[i] * E ..][0 .. it.tokens.len * E]);
             st0.matmats(&.{ p.key, p.value }, n, ch.emb[0 .. n * E], &.{ ch.pkey[0 .. n * H4], ch.pval[0 .. n * H] });
-            for (sts, 0..) |st, t| ple.core(c, p, &st.layers[li].ple.?, row(ch.streams, t, H4), row(ch.pkey, t, H4), row(ch.pval, t, H), st.ple_b);
+            for (items, 0..) |it, i| for (0..it.tokens.len) |j| {
+                const t = off[i] + j;
+                ple.core(c, p, &it.st.layers[li].ple.?, row(ch.streams, t, H4), row(ch.pkey, t, H4), row(ch.pval, t, H), it.st.ple_b);
+            };
         }
         prefill.pre(c, st0, &layer.attn_hc, ch, n, true);
         switch (layer.kind) {
@@ -68,7 +87,11 @@ pub fn step(m: *const Model, sc: *Scratch, sts: []const *State, tokens: []const 
                 st0.matmat(g.z, n, xs, ch.z[0 .. n * vd]);
                 st0.matmat(g.a, n, xs, ch.ga[0 .. n * nv]);
                 st0.matmat(g.b, n, xs, ch.gb[0 .. n * nv]);
-                for (sts, 0..) |st, t| gdn.core(c, st.pool, g, &st.layers[li].gdn.?, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], st.gdn_delta[0..c.v_head_dim], row(ch.o, t, vd));
+                for (items, 0..) |it, i| for (0..it.tokens.len) |j| {
+                    const t = off[i] + j;
+                    const st = it.st;
+                    gdn.core(c, st.pool, g, &st.layers[li].gdn.?, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], st.gdn_delta[0..c.v_head_dim], row(ch.o, t, vd));
+                };
                 st0.matmat(g.out, n, ch.o[0 .. n * vd], ch.ys[0 .. n * H]);
             },
             .indexed_attention => {
@@ -77,10 +100,13 @@ pub fn step(m: *const Model, sc: *Scratch, sts: []const *State, tokens: []const 
                 st0.matmat(a.k, n, xs, ch.kk[0 .. n * kv_dim]);
                 st0.matmat(a.v, n, xs, ch.vv[0 .. n * kv_dim]);
                 st0.matmat(a.idx, n, xs, ch.iq[0 .. n * idn]);
-                for (sts, 0..) |st, t| {
+                for (items, 0..) |it, i| {
+                    const st = it.st;
                     const p0 = st.pos;
                     defer st.pos = p0;
-                    try attn.chunk(c, st, a, &st.layers[li].attn.?, li, p0, 1, row(ch.qg, t, 2 * q_dim), row(ch.kk, t, kv_dim), row(ch.vv, t, kv_dim), row(ch.iq, t, idn), row(ch.o, t, q_dim));
+                    const o = off[i];
+                    const k = it.tokens.len;
+                    try attn.chunk(c, st, a, &st.layers[li].attn.?, li, p0, k, ch.qg[o * 2 * q_dim ..][0 .. k * 2 * q_dim], ch.kk[o * kv_dim ..][0 .. k * kv_dim], ch.vv[o * kv_dim ..][0 .. k * kv_dim], ch.iq[o * idn ..][0 .. k * idn], ch.o[o * q_dim ..][0 .. k * q_dim]);
                 }
                 st0.matmat(a.o, n, ch.o[0 .. n * q_dim], ch.ys[0 .. n * H]);
             },
@@ -90,11 +116,15 @@ pub fn step(m: *const Model, sc: *Scratch, sts: []const *State, tokens: []const 
         moe.batch(c, st0, &layer.moe, li, &ch.mb, n, xs, ch.ys[0 .. n * H]);
         prefill.inject(st0, H, c.hc_count, ch, n);
     }
-    for (sts, 0..) |st, t| {
-        @memcpy(st.streams, row(ch.streams, t, H4));
-        hyper.pre(c, st, &m.mixer, st.x[0..H], null);
-        @memcpy(row(ch.xs, t, H), st.x[0..H]);
-        st.pos += 1;
+    if (streams) |out| @memcpy(out[0 .. n * H4], ch.streams[0 .. n * H4]);
+    for (items, 0..) |it, i| {
+        const st = it.st;
+        for (0..it.tokens.len) |j| { // each row's final mix (the last stays in st)
+            @memcpy(st.streams, row(ch.streams, off[i] + j, H4));
+            hyper.pre(c, st, &m.mixer, st.x[0..H], null);
+            @memcpy(row(ch.xs, off[i] + j, H), st.x[0..H]);
+        }
+        st.pos += it.tokens.len;
     }
     st0.matmat(m.lm_head, n, xs, logits[0 .. n * c.vocab_size]);
 }

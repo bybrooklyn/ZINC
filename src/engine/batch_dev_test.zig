@@ -47,6 +47,7 @@ test "batched device streams decode as each would alone, through joins and solo 
         for (prompts, &want) |p, *w| try alone(gpa, &m, gpu, dev, p, w);
 
         var bd = BatchDev.init(gpa, dev, &m);
+        bd.margin = 0;
         defer bd.deinit();
         var sts: [prompts.len]State = undefined;
         var next: [prompts.len]u32 = undefined;
@@ -120,6 +121,7 @@ test "batched speculative rounds: drafts kept or cut per stream give each stream
         var want: [P][T + 8]u32 = undefined;
         for (prompts, &want) |p, *w| try alone(gpa, &m, gpu, dev, p, w);
         var bd = BatchDev.init(gpa, dev, &m);
+        bd.margin = 0;
         defer bd.deinit();
         var sts: [P]State = undefined;
         var got: [P]std.ArrayList(u32) = @splat(.empty);
@@ -267,6 +269,7 @@ test "batched streams run resident layers and cached experts on the GPU, as one 
         devstep.cpu_route = pass == 2;
         try forced(gpa, m, gpu, dev, null, &toks, one);
         var bd = BatchDev.init(gpa, dev, m);
+        bd.margin = 0;
         defer bd.deinit();
         try forced(gpa, m, gpu, dev, &bd, &toks, all);
         kls[pass] = meanKl(one, all, V);
@@ -280,6 +283,7 @@ test "batched streams run resident layers and cached experts on the GPU, as one 
     const sb = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter);
     dev.xc = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 2 * m.layers.len * sb, c.top_k)).?;
     var bd = BatchDev.init(gpa, dev, m);
+    bd.margin = 0;
     defer bd.deinit();
     try forced(gpa, m, gpu, dev, &bd, &toks, all);
     try testing.expect(dev.xc.?.hits > 0 and dev.xc.?.fills > 0);
@@ -311,6 +315,7 @@ test "per-stream mirrors share the plan's budget; a stream without room takes th
     var want: [prompts.len][24]u32 = undefined;
     for (prompts, &want) |p, *o| try alone(gpa, &m, gpu, dev, p, o);
     var bd = BatchDev.init(gpa, dev, &m);
+    bd.margin = 0;
     defer bd.deinit();
     var sts: [prompts.len]State = undefined;
     var next: [prompts.len]u32 = undefined;

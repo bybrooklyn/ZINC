@@ -65,19 +65,27 @@ pub const Drafts = struct {
         return o;
     }
 
-    /// Around slot i's drafter calls: its head's mirror on the shared device step.
-    pub fn enter(d: *Drafts, i: usize) ?*AttnDev {
-        const s = d.slots[i] orelse return null;
-        const dv = s.head.dev orelse return null;
-        const saved = dv.ad;
+    /// Around slot i's drafter calls: its head's mirror on the shared device step, and
+    /// graph banks of its own (each mirror's pointers would re-record a shared bank).
+    pub fn enter(d: *Drafts, i: usize) Saved {
+        const s = d.slots[i] orelse return .{};
+        const dv = s.head.dev orelse return .{};
+        const saved: Saved = .{ .ad = dv.ad, .bank = dv.bank };
         dv.ad = s.ad;
+        dv.bank = head_bank + 2 * i;
         return saved;
     }
 
-    pub fn leave(d: *Drafts, i: usize, saved: ?*AttnDev) void {
+    pub fn leave(d: *Drafts, i: usize, saved: Saved) void {
         const s = d.slots[i] orelse return;
         const dv = s.head.dev orelse return;
         s.ad = dv.ad;
-        dv.ad = saved;
+        dv.ad = saved.ad;
+        dv.bank = saved.bank;
     }
 };
+
+pub const Saved = struct { ad: ?*AttnDev = null, bank: usize = 0 };
+
+/// Graph banks of the slots' heads (Gpu.stepBeginAt): head_bank + 2 slot, + 1.
+const head_bank = 300;

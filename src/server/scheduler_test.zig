@@ -111,6 +111,7 @@ fn check(on_gpu: bool) !void {
     const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
     defer s.destroy();
     s.cache.min_len = 8;
+    if (s.bd) |*b| b.margin = 0; // other users of the GPU leave little free
     try s.start();
 
     // four at once, prompts of every length (prefill interleaves with decode), one sampled
@@ -244,6 +245,7 @@ test "scheduler: a small prefix budget evicts and stays bounded" {
     const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8, .boundary = 999 });
     defer s.destroy();
     s.cache.min_len = 8;
+    if (s.bd) |*b| b.margin = 0; // other users of the GPU leave little free
     try s.start();
     // each prompt's "system block" ends at token 999: a cache entry each
     var ps: [4][24]u32 = undefined;
@@ -277,6 +279,7 @@ fn checkSpec(on_gpu: bool, mtp_on: bool, lookup: usize) !void {
     var mtp: @import("../engine/session.zig").TinyMtp = undefined;
     try mtp.init(gpa, &rig.model);
     defer mtp.deinit(gpa);
+    if (on_gpu and mtp_on) mtp.head.useGpu(rig.gpu.?); // its own device step, shared by the slots
     var set = rig.settings();
     if (mtp_on) set.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 3 };
     set.lookup_depth = lookup;
@@ -284,6 +287,7 @@ fn checkSpec(on_gpu: bool, mtp_on: bool, lookup: usize) !void {
     defer slots.deinit();
     const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5, .mtp = if (mtp_on) &mtp.head else null });
     defer s.destroy();
+    if (s.bd) |*b| b.margin = 0; // other users of the GPU leave little free
     try s.start();
     // repetitive prompts, so lookup finds drafts; long replies, so rounds batch
     var rep: [24]u32 = undefined;
@@ -385,6 +389,7 @@ test "scheduler: drafts kept and cut per request in the batch, two branches alon
         defer slots.deinit();
         const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
         defer s.destroy();
+        if (s.bd) |*b| b.margin = 0; // other users of the GPU leave little free
         try s.start();
         try runAll(s, &rig.model, &cs);
         for (&cs, rs) |*c, r| {
@@ -401,13 +406,35 @@ test "scheduler: drafts kept and cut per request in the batch, two branches alon
             try testing.expectEqualSlices(u32, r, one[0].got.items);
         }
         if (on_gpu) try testing.expect(s.trees > 0 and s.bd.?.steps > 0);
+        if (!on_gpu) continue;
+        // streams without a VRAM slot beside one with: each round alone, kept in turn
+        var slots2 = try Slots.init(gpa, &rig.model, set, 4, std.math.maxInt(usize));
+        defer slots2.deinit();
+        const s2 = try Scheduler.create(gpa, testing.io, &slots2, .{ .chunk = 5 });
+        defer s2.destroy();
+        s2.bd.?.margin = 0;
+        try s2.start();
+        var first_one = [_]Client{.{ .prompt = cs[0].prompt, .max = 4 }};
+        defer first_one[0].got.deinit(gpa);
+        try runAll(s2, &rig.model, &first_one);
+        s2.bd.?.margin = std.math.maxInt(u64);
+        var again: [cs.len]Client = undefined;
+        for (&again, &cs) |*a, c| a.* = .{ .prompt = c.prompt, .max = c.max };
+        defer for (&again) |*c| c.got.deinit(gpa);
+        try runAll(s2, &rig.model, &again);
+        for (&again, rs) |*c, r| try testing.expectEqualSlices(u32, r, c.got.items);
+        try testing.expect(s2.bd.?.on_host > 0 and s2.accepted > 0);
     }
 }
 
 test "scheduler: tokens a second for 1, 2, 4 streams (ZINC_BENCH_BATCH=1)" {
     if (std.c.getenv("ZINC_BENCH_BATCH") == null) return error.SkipZigTest;
     const gpa = testing.allocator;
-    for ([_]bool{ false, true }) |on_gpu| {
+    const names = [_][]const u8{ "host", "gpu", "gpu+mirrors" };
+    defer devstep.gpu_attn = false;
+    for ([_]u8{ 0, 1, 2 }) |mode| { // host, GPU, GPU with attention mirrors
+        const on_gpu = mode > 0;
+        devstep.gpu_attn = mode == 2;
         var rig: Rig = undefined;
         rig.init(gpa, on_gpu) catch continue;
         defer rig.deinit();
@@ -422,6 +449,7 @@ test "scheduler: tokens a second for 1, 2, 4 streams (ZINC_BENCH_BATCH=1)" {
         defer slots.deinit();
         const s = try Scheduler.create(gpa, testing.io, &slots, .{});
         defer s.destroy();
+        if (s.bd) |*b| b.margin = 0; // other users of the GPU leave little free
         try s.start();
         for (0..2) |rep| { // the session alone, without the scheduler (once to warm up)
             var x = try Session.init(gpa, &rig.model, null);
@@ -434,7 +462,7 @@ test "scheduler: tokens a second for 1, 2, 4 streams (ZINC_BENCH_BATCH=1)" {
             const out = try x.generate(gpa, long[0..8], 400, null, .{});
             defer gpa.free(out);
             const ns: f64 = @floatFromInt(std.Io.Timestamp.now(testing.io, .awake).nanoseconds - t0);
-            if (rep == 1) std.debug.print("{s} session alone: {d} tokens, {d:.0} tok/s\n", .{ if (on_gpu) "gpu" else "host", out.len, @as(f64, @floatFromInt(out.len)) / ns * 1e9 });
+            if (rep == 1) std.debug.print("{s} session alone: {d} tokens, {d:.0} tok/s\n", .{ names[mode], out.len, @as(f64, @floatFromInt(out.len)) / ns * 1e9 });
         }
         for ([_]usize{ 1, 2, 4 }) |n| {
             var cs: [4]Client = undefined;
@@ -445,7 +473,7 @@ test "scheduler: tokens a second for 1, 2, 4 streams (ZINC_BENCH_BATCH=1)" {
             const ns: f64 = @floatFromInt(std.Io.Timestamp.now(testing.io, .awake).nanoseconds - t0);
             var toks: usize = 0;
             for (cs[0..n]) |*c| toks += c.got.items.len;
-            std.debug.print("{s} {d} streams: {d} tokens, {d:.0} tok/s\n", .{ if (on_gpu) "gpu" else "host", n, toks, @as(f64, @floatFromInt(toks)) / ns * 1e9 });
+            std.debug.print("{s} {d} streams: {d} tokens, {d:.0} tok/s\n", .{ names[mode], n, toks, @as(f64, @floatFromInt(toks)) / ns * 1e9 });
         }
     }
 }

@@ -27,7 +27,7 @@ const grid = Dev.grid;
 const row = prefill.row;
 
 /// Graph banks (Gpu.stepBeginAt): bank + rows, past round_dev's.
-pub const bank = 70;
+pub const bank = 200;
 const max_graph_rows = 16;
 
 pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, streams: ?[]f32) !void {
@@ -288,16 +288,21 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
     // hits leave the CPU's share (weight 0 there) for the cache; misses may fill it
     moe.routeBatch(c, &ch.mb, n);
     const x = xc.?;
-    var hs: [64][xcache.max_hits]u32 = undefined;
-    var hw: [64][xcache.max_hits]f32 = undefined;
-    var nh: [64]usize = @splat(0);
-    var miss: [64 * xcache.max_hits]u32 = undefined;
+    const mh = xcache.max_hits;
+    const hs = try b.gpa.alloc(u32, n * mh + n * k);
+    defer b.gpa.free(hs);
+    const miss = hs[n * mh ..];
+    const hw = try b.gpa.alloc(f32, n * mh);
+    defer b.gpa.free(hw);
+    const nh = try b.gpa.alloc(usize, n);
+    defer b.gpa.free(nh);
+    @memset(nh, 0);
     var nm: usize = 0;
     for (0..n) |r| for (0..k) |j| {
         const e = ch.mb.sel[r * k + j];
         if (x.lookup(li, e)) |slot| {
-            hs[r][nh[r]] = slot;
-            hw[r][nh[r]] = ch.mb.wts[r * k + j];
+            hs[r * mh + nh[r]] = slot;
+            hw[r * mh + nh[r]] = ch.mb.wts[r * k + j];
             nh[r] += 1;
             ch.mb.wts[r * k + j] = 0;
         } else {
@@ -309,7 +314,7 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
     try gpu.put(bf.y, ch.ys[0 .. n * H]);
     for (0..n) |r| if (nh[r] > 0) {
         const q = try rowX(b, x, mo, H, r);
-        try x.run(hs[r][0..nh[r]], hw[r][0..nh[r]], q[0], q[1]);
+        try x.run(hs[r * mh ..][0..nh[r]], hw[r * mh ..][0..nh[r]], q[0], q[1]);
         try x.addInto(off(bf.y, r * H));
     };
     for (miss[0..nm]) |e| try x.missed(li, e, mo.bp.?);

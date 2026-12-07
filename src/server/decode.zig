@@ -87,13 +87,17 @@ pub fn tick(s: *Scheduler) void {
         t.rd.?.alt_n = 0;
         t.rd.?.proposed = 0;
     };
-    run(s, ts) catch |e| {
-        for (ts) |t| s.fail(t, e);
-        return;
-    };
-    for (ts) |t| finish(s, t) catch |e| s.fail(t, e);
+    if (s.bd) |*b| onDevice(s, b, ts) else onHost(s, ts);
     s.steps += 1;
-    s.max_batch = @max(s.max_batch, n);
+}
+
+/// Drop t's drafts this round (no room to verify them): not scored as rejected.
+fn undraft(s: *Scheduler, r: *Round) void {
+    if (r.len > 1) s.undrafted += 1;
+    r.len = 1;
+    r.k = 0;
+    r.alt_n = 0;
+    r.proposed = 0;
 }
 
 /// t's drafts for this round into its buffers (the second branch too when it is alone).
@@ -106,11 +110,13 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     r.toks[0] = t.next;
     const o = r.opts orelse return;
     const room = t.budget - t.produced; // the pending token is handed over already
-    const out = r.toks[1..][0..@min(r.cap, room -| 1)];
+    const ss = s.sessionOf(t.slot);
+    // a rejected token's PLE ring slot must not overwrite a kept one's (as Session)
+    const most = if (s.bd != null) @import("../engine/verify_dev.zig").Verify.maxTokens(&ss.st) - 1 else r.cap;
+    const out = r.toks[1..][0..@min(r.cap, room -| 1, most)];
     if (out.len == 0) return;
     const paused = r.paused > 0;
     r.paused -|= 1;
-    const ss = s.sessionOf(t.slot);
     const V = s.model.cfg.vocab_size;
     try ss.history.append(s.gpa, t.next);
     defer _ = ss.history.pop();
@@ -139,73 +145,110 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     r.len = k + 1;
 }
 
-/// Every request's round: together where they can, alone where they must.
-fn run(s: *Scheduler, ts: []*Ticket) !void {
+/// The device trunk: streams with a VRAM slot together, then each other one alone, each
+/// solo round verified and kept before the next uses Dev's buffers. A ticket is not
+/// touched after its own finish (its connection may free it).
+fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
+    const m = s.model;
+    const V = m.cfg.vocab_size;
+    const W = m.cfg.hidden_size * m.cfg.hc_count;
+    var items: [64]batch_dev.Item = undefined;
+    var group: [64]*Ticket = undefined;
+    var rest: [64]*Ticket = undefined;
+    var k: usize = 0;
+    var nr: usize = 0;
+    for (ts) |t| {
+        const st = &s.sessionOf(t.slot).st;
+        if (ts.len == 1 or b.where(st) == .host) { // no VRAM slot: alone
+            rest[nr] = t;
+            nr += 1;
+            continue;
+        }
+        const r = t.rd.?;
+        if (r.len > 1 and !b.canDraft(m, st, r.len)) undraft(s, r);
+        r.alt_n = 0;
+        items[k] = .{ .st = st, .tokens = r.toks[0..r.len] };
+        group[k] = t;
+        k += 1;
+    }
+    if (k == 1) { // one in a slot: alone too
+        rest[nr] = group[0];
+        nr += 1;
+        k = 0;
+    }
+    if (k >= 2) batched: {
+        const fed = streamFed(group[0..k]);
+        var o: usize = 0;
+        for (group[0..k]) |t| {
+            t.rd.?.o = o;
+            t.rd.?.batched = true;
+            o += t.rd.?.len;
+        }
+        b.round(m, items[0..k], s.logits[0 .. o * V], if (fed) s.rows[0 .. o * W] else null) catch |e| {
+            for (group[0..k]) |t| s.fail(t, e);
+            break :batched;
+        };
+        for (group[0..k]) |t| {
+            const r = t.rd.?;
+            r.lg = s.logits[r.o * V ..][0 .. r.len * V];
+            r.rw = if (fed) s.rows[r.o * W ..][0 .. r.len * W] else &.{};
+        }
+        for (group[0..k]) |t| finish(s, t) catch |e| s.fail(t, e);
+        s.max_batch = @max(s.max_batch, k);
+    }
+    for (rest[0..nr]) |t| {
+        t.rd.?.batched = false;
+        solo(s, b, t) catch |e| {
+            s.fail(t, e);
+            continue;
+        };
+        finish(s, t) catch |e| s.fail(t, e);
+    }
+}
+
+/// The host: one request alone as Session runs it; several in one batch.round (drafts
+/// included, cut back by snapshot and replay).
+fn onHost(s: *Scheduler, ts: []*Ticket) void {
     const m = s.model;
     const V = m.cfg.vocab_size;
     const W = m.cfg.hidden_size * m.cfg.hc_count;
     for (ts) |t| t.rd.?.batched = false;
-    if (s.bd) |*b| {
-        var items: [64]batch_dev.Item = undefined;
-        var who: [64]*Ticket = undefined;
-        var k: usize = 0;
-        if (ts.len > 1) for (ts) |t| {
-            const st = &s.sessionOf(t.slot).st;
-            if (b.where(st) == .host) continue; // no VRAM slot: alone
-            const r = t.rd.?;
-            if (r.len > 1 and !b.canDraft(m, st, r.len)) r.len = 1;
-            r.alt_n = 0;
-            items[k] = .{ .st = st, .tokens = r.toks[0..r.len] };
-            who[k] = t;
-            k += 1;
-        };
-        if (k >= 2) {
-            const fed = streamFed(s, who[0..k]);
-            var o: usize = 0;
-            for (who[0..k]) |t| {
-                t.rd.?.o = o;
-                t.rd.?.batched = true;
-                o += t.rd.?.len;
-            }
-            try b.round(m, items[0..k], s.logits[0 .. o * V], if (fed) s.rows[0 .. o * W] else null);
-            for (who[0..k]) |t| {
-                const r = t.rd.?;
-                r.lg = s.logits[r.o * V ..][0 .. r.len * V];
-                r.rw = if (fed) s.rows[r.o * W ..][0 .. r.len * W] else &.{};
-            }
-        }
-        for (ts) |t| if (!t.rd.?.batched) try solo(s, b, t);
-        return;
+    if (ts.len == 1) {
+        hostRound(s, ts[0]) catch |e| return s.fail(ts[0], e);
+        return finish(s, ts[0]) catch |e| s.fail(ts[0], e);
     }
-    // the host: requests with drafts alone (snapshot and replay), the others together
-    var sts: [64]*engine.State = undefined;
-    var toks: [64]u32 = undefined;
-    var who: [64]*Ticket = undefined;
-    var k: usize = 0;
+    var items: [64]batch.Item = undefined;
+    var o: usize = 0;
+    for (ts, items[0..ts.len]) |t, *it| {
+        const r = t.rd.?;
+        const st = &s.sessionOf(t.slot).st;
+        if (r.len > 1) saveHost(s, r, st) catch undraft(s, r);
+        it.* = .{ .st = st, .tokens = r.toks[0..r.len] };
+        r.o = o;
+        r.batched = true;
+        o += r.len;
+    }
+    const fed = streamFed(ts);
+    batch.round(m, &s.sc, items[0..ts.len], s.logits[0 .. o * V], if (fed) s.rows[0 .. o * W] else null) catch |e| {
+        for (ts) |t| s.fail(t, e);
+        return;
+    };
     for (ts) |t| {
         const r = t.rd.?;
-        if (r.len > 1 or ts.len == 1) {
-            try hostRound(s, t);
-            continue;
-        }
-        sts[k] = &s.sessionOf(t.slot).st;
-        toks[k] = r.toks[0];
-        who[k] = t;
-        k += 1;
+        r.lg = s.logits[r.o * V ..][0 .. r.len * V];
+        r.rw = if (fed) s.rows[r.o * W ..][0 .. r.len * W] else &.{};
     }
-    if (k == 1) return hostRound(s, who[0]);
-    if (k == 0) return;
-    try batch.step(m, &s.sc, sts[0..k], toks[0..k], s.logits);
-    for (who[0..k], 0..) |t, j| {
-        const r = t.rd.?;
-        r.lg = s.logits[j * V ..][0..V];
-        r.rw = sts[j].streams;
-    }
+    for (ts) |t| finish(s, t) catch |e| s.fail(t, e);
+    s.max_batch = @max(s.max_batch, ts.len);
 }
 
-fn streamFed(s: *Scheduler, ts: []const *Ticket) bool {
+fn saveHost(s: *Scheduler, r: *Round, st: *engine.State) !void {
+    if (r.snap == null) r.snap = try Snapshot.init(s.gpa, st);
+    try r.snap.?.save(st);
+}
+
+fn streamFed(ts: []const *Ticket) bool {
     for (ts) |t| if (t.rd.?.opts) |o| if (o.drafter.accept != null) return true;
-    _ = s;
     return false;
 }
 
@@ -216,7 +259,7 @@ fn solo(s: *Scheduler, b: *batch_dev.BatchDev, t: *Ticket) !void {
     const W = m.cfg.hidden_size * m.cfg.hc_count;
     const r = t.rd.?;
     const st = &s.sessionOf(t.slot).st;
-    const fed = streamFed(s, &.{t});
+    const fed = streamFed(&.{t});
     if (r.len > 1 and r.alt_n > 0) { // two branches
         const la = r.len;
         const lb = r.alt_n + 1;
@@ -233,7 +276,7 @@ fn solo(s: *Scheduler, b: *batch_dev.BatchDev, t: *Ticket) !void {
         r.alt_n = 0;
     }
     r.alt_n = 0;
-    if (r.len > 1 and !b.soloReady(m, st, r.len, r.len)) r.len = 1; // no VRAM for a round
+    if (r.len > 1 and !b.soloReady(m, st, r.len, r.len)) undraft(s, r); // no VRAM for a round
     if (r.len > 1) {
         try b.soloRound(m, st, r.toks[0..r.len], &.{r.len}, r.logits[0 .. r.len * V], if (fed) r.rows[0 .. r.len * W] else null);
         r.lg = r.logits[0 .. r.len * V];
@@ -252,11 +295,8 @@ fn hostRound(s: *Scheduler, t: *Ticket) !void {
     const W = m.cfg.hidden_size * m.cfg.hc_count;
     const r = t.rd.?;
     const st = &s.sessionOf(t.slot).st;
-    if (r.len > 1) {
-        if (r.snap == null) r.snap = try Snapshot.init(s.gpa, st);
-        try r.snap.?.save(st);
-    }
-    const fed = streamFed(s, &.{t});
+    if (r.len > 1) try saveHost(s, r, st);
+    const fed = streamFed(&.{t});
     try m.decodeBatchStreams(st, r.toks[0..r.len], r.logits[0 .. r.len * V], if (fed) r.rows[0 .. r.len * W] else null);
     r.lg = r.logits[0 .. r.len * V];
     r.rw = if (fed) r.rows[0 .. r.len * W] else st.streams;

@@ -55,17 +55,18 @@ pub const Scheduler = struct {
     drafted: u64 = 0,
     accepted: u64 = 0,
     trees: u64 = 0, // rounds with a second branch
+    undrafted: u64 = 0, // rounds whose drafts had no room to be verified
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, slots: *Slots, opts: Options) !*Scheduler {
         const m = slots.model;
         const n = slots.sessions.len;
         const s = try gpa.create(Scheduler);
         errdefer gpa.destroy(s);
-        var sc = try batch.Scratch.init(gpa, m, n);
-        errdefer sc.deinit();
         const set = slots.settings;
         const depth = @max(if (set.speculative) |o| o.max_draft else 0, set.lookup_depth);
-        const per = n * (depth + 1);
+        const per = n * (depth + 1); // rows of a round
+        var sc = try batch.Scratch.init(gpa, m, per);
+        errdefer sc.deinit();
         const logits = try gpa.alloc(f32, per * m.cfg.vocab_size);
         errdefer gpa.free(logits);
         const rows = try gpa.alloc(f32, per * m.cfg.hidden_size * m.cfg.hc_count);
@@ -394,7 +395,7 @@ pub const Scheduler = struct {
 
     /// Figures as JSON fields (no braces), for /health. Read without the scheduler's lock.
     pub fn report(s: *Scheduler, alloc: std.mem.Allocator) ![]u8 {
-        return std.fmt.allocPrint(alloc, "\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d}}},\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"budget\":{d},\"hits\":{d},\"puts\":{d},\"evictions\":{d},\"too_large\":{d}}}", .{ s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.cache.entries.items.len, s.cache.held, s.cache.budget, s.cache.hits, s.cache.puts, s.cache.evictions, s.cache.rejected });
+        return std.fmt.allocPrint(alloc, "\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"budget\":{d},\"hits\":{d},\"puts\":{d},\"evictions\":{d},\"too_large\":{d}}}", .{ s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, s.cache.entries.items.len, s.cache.held, s.cache.budget, s.cache.hits, s.cache.puts, s.cache.evictions, s.cache.rejected });
     }
 };
 
