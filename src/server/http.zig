@@ -2000,6 +2000,28 @@ test "HTTP API: OpenAI & Anthropic formatting with <think> and <tool_call>" {
     try std.testing.expect(std.mem.indexOf(u8, ant, "\"input\":{\"path\": \"src/main.zig\"}") != null);
 }
 
+test "health says warming, with progress, while the experts move into RAM" {
+    const alloc = std.testing.allocator;
+    const warm = engine.warm;
+    defer warm.reset();
+    const fake: [4096]u8 = @splat(0);
+    warm.plan(&fake, .copy);
+    warm.done_bytes.store(1024, .release);
+    const h = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(h.body);
+    const v = try std.json.parseFromSlice(std.json.Value, alloc, h.body, .{});
+    defer v.deinit();
+    try std.testing.expectEqualStrings("warming", v.value.object.get("status").?.string);
+    try std.testing.expectEqual(@as(i64, 4096), v.value.object.get("warming").?.object.get("total_bytes").?.integer);
+    const p = try handleRequest(alloc, .{}, "GET /props HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(p.body);
+    try std.testing.expect(std.mem.indexOf(u8, p.body, "\"warming\":{\"active\":true") != null);
+    warm.phase.store(.done, .release);
+    const d = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(d.body);
+    try std.testing.expect(std.mem.startsWith(u8, d.body, "{\"status\":\"ok\""));
+}
+
 test "HTTP router: health, models, 503 without model, and SSE streaming" {
     const alloc = std.testing.allocator;
     const h = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
