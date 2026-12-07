@@ -96,7 +96,6 @@ pub const XCache = struct {
     }
 
     pub fn deinit(x: *XCache) void {
-        if (x.pinned[0].host_ptr != null) hal.Backend.syncStream(x.gpu.stream) catch {}; // no copy reads a freed buffer
         if (x.rot) |r| r.deinit(x.gpa);
         if (x.pool != 0) hal.Backend.free(x.pool);
         for (x.res) |p| if (p != 0) hal.Backend.free(p);
