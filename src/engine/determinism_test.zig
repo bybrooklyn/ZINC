@@ -102,6 +102,7 @@ fn widen(a: std.mem.Allocator) ![]u8 {
 
 const n_tok = 96;
 var bf16_experts = false;
+var all_resident = false; // every layer's experts in VRAM instead of slots
 
 fn tokens() [n_tok]u32 {
     var t: [n_tok]u32 = undefined;
@@ -132,6 +133,10 @@ fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32
         const sb = 2 * c.moe_inter * 72 + c.hidden_size * 72; // rows of 128: 64 + 2 bytes, padded
         if (slots > 0) d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, slots * m.layers.len * sb, c.top_k);
         if (slots > 0) try testing.expectEqual(slots, d.xc.?.quota);
+        if (all_resident) {
+            d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k);
+            for (m.layers, 0..) |*l, li| try d.xc.?.makeResident(li, l.moe.bp.?);
+        }
         try d.push(&st);
         st.dev = d;
     }
@@ -225,4 +230,27 @@ test "with cached experts decode is no further from the original experts than wi
     std.debug.print("mean KL vs the original experts: cache off {e:.3}, 2 slots {e:.3}, every expert {e:.3}; " ++
         "CPU vs GPU trunk {e:.2}, cache off vs every expert {e:.2}\n", .{ g[0][0], g[1][0], g[2][0], t[0], x[0] });
     try testing.expect(g[1][0] <= 1.1 * g[0][0] and g[2][0] <= 1.1 * g[0][0]);
+}
+
+test "with every layer's experts resident in VRAM decode is as close as with cached experts" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const none = try run(&w, gpu, null, 0, null);
+    defer gpa.free(none);
+    const every = try run(&w, gpu, null, 8, null); // 8 slots: every expert, after warm-up
+    defer gpa.free(every);
+    all_resident = true;
+    const res = try run(&w, gpu, null, 0, null);
+    all_resident = false;
+    defer gpa.free(res);
+    const r = gap(none, res);
+    const e = gap(none, every);
+    // the same 4-bit rows as cached experts: no further from the CPU's experts than they are
+    try testing.expect(r[0] <= 1.1 * e[0] + 1e-6);
+    std.debug.print("resident layers: mean KL vs CPU experts {e:.3} (every expert cached {e:.3})\n", .{ r[0], e[0] });
 }

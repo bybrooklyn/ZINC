@@ -1,7 +1,8 @@
 //! Where the weights and caches go, decided once from free VRAM, free RAM and the model's
 //! sizes. VRAM, in order: trunk precision (bf16 > tiered > int8; real-model KL vs bf16
-//! ~0.001 / 0.0167 / 0.027), the GPU attention mirror for the context, the MTP head, then
-//! the expert cache. RAM: the experts' copy, the session slots, the PLE cache.
+//! ~0.001 / 0.0167 / 0.027), the GPU attention mirror for the context, the MTP head, whole
+//! layers of experts, then the expert cache. RAM: the experts' copy, the session slots, the
+//! PLE cache.
 const std = @import("std");
 
 pub const Tier = enum { int8, tiered, bf16 };
@@ -55,6 +56,7 @@ pub const Want = struct {
     gpu_attn: bool = true,
     trunk: enum { auto, bf16, q8 } = .auto, // ZINC_GPU_WEIGHTS
     xcache_mb: ?u64 = null, // ZINC_XCACHE_MB pins it
+    xres_layers: ?usize = null, // ZINC_XRES_LAYERS pins it
     experts_ram: ?bool = null, // ZINC_EXPERTS_RAM
     ple: u64 = 0, // what the PLE cache would hold (0: none)
 
@@ -62,6 +64,7 @@ pub const Want = struct {
         var o = w;
         if (env("ZINC_GPU_WEIGHTS")) |v| o.trunk = if (std.mem.eql(u8, v, "bf16")) .bf16 else if (std.mem.eql(u8, v, "q8")) .q8 else .auto;
         if (env("ZINC_XCACHE_MB")) |v| o.xcache_mb = std.fmt.parseInt(u64, v, 10) catch 0;
+        if (env("ZINC_XRES_LAYERS")) |v| o.xres_layers = std.fmt.parseInt(usize, v, 10) catch 0;
         if (env("ZINC_EXPERTS_RAM")) |v| o.experts_ram = !std.mem.eql(u8, v, "0");
         if (env("ZINC_GPU_ATTN")) |v| o.gpu_attn = !std.mem.eql(u8, v, "0");
         return o;
@@ -82,6 +85,8 @@ pub const Plan = struct {
     attn_bytes: u64 = 0,
     attn_full: bool = false, // covers the whole context
     mtp_bytes: u64 = 0,
+    xres_layers: usize = 0, // layers with every expert in VRAM (no CPU experts)
+    xres_bytes: u64 = 0,
     xcache_mb: u64 = 0,
     xcache_slots: usize = 0, // a layer
     xcache_pinned: bool = false,
@@ -125,6 +130,12 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
             left -= m;
         }
     }
+    // whole layers of experts first: they take the layer's expert work off the CPU
+    const per = z.slot * z.experts;
+    const auto_res = if (per == 0 or w.xcache_mb != null) 0 else @min(z.layers, left / per);
+    p.xres_layers = @min(z.layers, w.xres_layers orelse auto_res);
+    p.xres_bytes = p.xres_layers * per;
+    left -|= p.xres_bytes;
     if (w.xcache_mb) |mb| {
         p.xcache_pinned = true;
         p.xcache_mb = mb;
@@ -152,6 +163,7 @@ pub fn format(p: Plan, out: *std.Io.Writer) !void {
         try out.print(" VRAM {d:.1} GiB free: trunk {t} {d:.2} GiB{s}", .{ gib(v), p.tier, gib(p.trunk_bytes), if (p.trunk_fits) "" else " (does not all fit)" });
         if (p.attn_cap == 0) try out.writeAll(", attention on the CPU") else try out.print(", attention mirror {d}K tokens {d:.2} GiB{s}", .{ p.attn_cap / 1024, gib(p.attn_bytes), if (p.attn_full) "" else " (short of the context)" });
         if (p.mtp_bytes > 0) try out.print(", MTP {d:.2} GiB", .{gib(p.mtp_bytes)});
+        if (p.xres_layers > 0) try out.print(", experts of {d} layers resident {d:.2} GiB", .{ p.xres_layers, gib(p.xres_bytes) });
         if (p.xcache_mb == 0) try out.writeAll(", no expert cache") else try out.print(", expert cache {d} MB ({d} a layer){s}", .{ p.xcache_mb, p.xcache_slots, if (p.xcache_pinned) " pinned" else "" });
         try out.writeAll(";");
     }
@@ -210,14 +222,17 @@ test "owner: tiered trunk, a short mirror, no expert cache; experts copied" {
     try t.expect(!plan(qwen4, owner_vram, 15 * GiB, .{}).experts_ram);
 }
 
-test "collaborator: bf16 trunk, full mirror, MTP and a cache of several GB" {
+test "collaborator: bf16 trunk, full mirror, MTP and ~22 layers of experts in VRAM" {
     const p = plan(qwen4, collab_vram, 55 * GiB, .{ .sessions = 3, .mtp = true, .ple = 19 * GiB });
     try t.expectEqual(Tier.bf16, p.tier);
     try t.expect(p.attn_full and p.mtp_bytes > 0);
-    try t.expect(p.xcache_mb >= 8 * 1024 and p.xcache_mb % 256 == 0);
-    try t.expect(p.xcache_slots > 128 and p.xcache_slots < 256); // the old 3072 MB cap gave 49
-    const used = p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.xcache_mb * MiB;
+    try t.expect(p.xres_layers >= 20 and p.xres_layers <= 24); // 396 MiB a layer as 4-bit rows
+    const used = p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.xres_bytes + p.xcache_mb * MiB;
     try t.expect(used <= collab_vram);
+    // with resident layers off, the cache takes it: several GB (the old 3072 MB cap gave 49)
+    const q = plan(qwen4, collab_vram, null, .{ .mtp = true, .xres_layers = 0 });
+    try t.expect(q.xcache_mb >= 8 * 1024 and q.xcache_mb % 256 == 0);
+    try t.expect(q.xcache_slots > 128 and q.xcache_slots < 256);
     try t.expect(p.experts_ram and p.session_bytes == 3 * (32768 * qwen4.conv_tok + qwen4.conv_fixed));
     try t.expectEqual(@as(u64, 19 * GiB), p.ple_bytes);
 }
@@ -229,9 +244,12 @@ test "overrides: forced trunk, pinned cache, CPU attention, no GPU" {
     try t.expectEqual(Tier.int8, plan(qwen4, 3 * GiB, null, .{}).tier);
     const c = plan(qwen4, null, 50 * GiB, .{});
     try t.expect(c.vram == null and c.experts_ram);
-    // a bigger cache never takes the trunk's or the mirror's room
+    // resident layers and the cache never take the trunk's or the mirror's room
     const big = plan(qwen4, 24 * GiB, null, .{ .ctx = 1 << 18 });
-    try t.expect(big.tier == .bf16 and big.attn_full and big.xcache_slots >= min_slots);
+    try t.expect(big.tier == .bf16 and big.attn_full and big.xres_layers > 20);
+    try t.expectEqual(@as(usize, 40), plan(qwen4, 48 * GiB, null, .{}).xres_layers);
+    try t.expectEqual(@as(usize, 0), plan(qwen4, owner_vram, null, .{}).xres_layers);
+    try t.expectEqual(@as(usize, 0), f.xres_layers); // a pinned cache: none unless asked
 }
 
 test "mirror capacity follows attn_dev's growth; sizes parse" {
@@ -248,5 +266,5 @@ test "the line names every decision" {
     var w: std.Io.Writer = .fixed(&buf);
     try format(plan(qwen4, collab_vram, 55 * GiB, .{ .mtp = true }), &w);
     const s = w.buffered();
-    for ([_][]const u8{ "trunk bf16", "attention mirror 40K", "MTP", "expert cache", "experts in RAM", "sessions" }) |k| try t.expect(std.mem.indexOf(u8, s, k) != null);
+    for ([_][]const u8{ "trunk bf16", "attention mirror 40K", "MTP", "layers resident", "expert cache", "experts in RAM", "sessions" }) |k| try t.expect(std.mem.indexOf(u8, s, k) != null);
 }

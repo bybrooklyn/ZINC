@@ -26,6 +26,7 @@ pub const XCache = struct {
     quota: usize, // slots per layer
     slot_bytes: usize,
     pool: Ptr,
+    res: []Ptr = &.{}, // [L] every expert of a resident layer, by expert; 0: not resident
     slot_of: []i32, // [L][E] slot or -1
     owner: []i32, // [slots] expert of the layer, or -1
     used: []u64, // [slots] last use
@@ -65,18 +66,19 @@ pub const XCache = struct {
     }
 
     /// Up to `budget` bytes of slots; null if that is less than a slot a layer, or if a token
-    /// can route to more than max_hits experts (the hit lists are that long).
+    /// can route to more than max_hits experts (the hit lists are that long). A budget of 0
+    /// gives no slots, for resident layers only (makeResident).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, layers: usize, experts: usize, hidden: usize, inter: usize, budget: u64, top_k: usize) !?*XCache {
         if (top_k > max_hits) return null;
         const slot_bytes = slotBytes(hidden, inter);
         const quota: usize = @intCast(@min(experts, budget / slot_bytes / layers));
-        if (quota == 0) return null;
+        if (quota == 0 and budget != 0) return null;
         const x = try gpa.create(XCache);
         const n = quota * layers;
         // empty first, so deinit can unwind a partial init (it also destroys x)
         x.* = .{ .gpa = gpa, .gpu = gpu, .layers = layers, .experts = experts, .hidden = hidden, .inter = inter, .quota = quota, .slot_bytes = slot_bytes, .pool = 0, .slot_of = &.{}, .owner = &.{}, .used = &.{}, .misses = &.{}, .table = 0, .wts = 0, .gu = 0, .aq = 0, .as = 0, .yk = 0, .yg = 0, .rowbuf = &.{}, .codes = &.{}, .k = undefined };
         errdefer x.deinit();
-        x.pool = try hal.Backend.alloc(n * slot_bytes);
+        if (n > 0) x.pool = try hal.Backend.alloc(n * slot_bytes);
         x.slot_of = try gpa.alloc(i32, layers * experts);
         x.owner = try gpa.alloc(i32, n);
         x.used = try gpa.alloc(u64, n);
@@ -100,7 +102,9 @@ pub const XCache = struct {
 
     pub fn deinit(x: *XCache) void {
         if (x.rot) |r| r.deinit(x.gpa);
-        hal.Backend.free(x.pool);
+        if (x.pool != 0) hal.Backend.free(x.pool);
+        for (x.res) |p| if (p != 0) hal.Backend.free(p);
+        x.gpa.free(x.res);
         for ([_]Ptr{ x.table, x.wts, x.gu, x.aq, x.as, x.yk, x.yg }) |p| x.gpu.freeDev(p);
         x.gpa.free(x.slot_of);
         x.gpa.free(x.owner);
@@ -109,6 +113,23 @@ pub const XCache = struct {
         x.gpa.free(x.rowbuf);
         x.gpa.free(x.codes);
         x.gpa.destroy(x);
+    }
+
+    /// Every expert of layer li in VRAM, indexed by expert: no lookups, fills or CPU work.
+    pub fn makeResident(x: *XCache, li: usize, bp: bpx.Layer) !void {
+        if (x.res.len == 0) {
+            x.res = try x.gpa.alloc(Ptr, x.layers);
+            @memset(x.res, 0);
+        }
+        const p = try hal.Backend.alloc(x.experts * x.slot_bytes);
+        errdefer hal.Backend.free(p);
+        for (0..x.experts) |e| try x.fillAt(p + e * x.slot_bytes, &bp.gu[e], &bp.dn[e]);
+        try hal.Backend.syncStream(x.gpu.stream);
+        x.res[li] = p;
+    }
+
+    pub fn resident(x: *const XCache, li: usize) bool {
+        return li < x.res.len and x.res[li] != 0;
     }
 
     /// The slot of (layer, expert) if cached (and mark it used).
@@ -131,7 +152,7 @@ pub const XCache = struct {
     /// After a miss: on the expert's second miss, put it in the layer's least recently used slot.
     pub fn missed(x: *XCache, li: usize, e: usize, bp: bpx.Layer) !void {
         const i = li * x.experts + e;
-        if (x.fills_left == 0) return;
+        if (x.fills_left == 0 or x.quota == 0) return;
         if (x.misses[i] < 1) {
             x.misses[i] += 1;
             return;
@@ -156,20 +177,20 @@ pub const XCache = struct {
     pub fn flushFills(x: *XCache) !void {
         defer x.n_pending = 0;
         for (x.pending[0..x.n_pending]) |p| {
-            try x.fill(p.slot, &p.bp.gu[p.e], &p.bp.dn[p.e]);
+            try x.fillAt(x.pool + p.slot * x.slot_bytes, &p.bp.gu[p.e], &p.bp.dn[p.e]);
             x.fills += 1;
             x.owner[p.slot] = @intCast(p.e);
             x.slot_of[p.li * x.experts + p.e] = @intCast(p.slot);
         }
     }
 
-    /// Convert one expert to 4-bit rows and upload it into a slot.
-    fn fill(x: *XCache, slot: usize, gu: anytype, dn: anytype) !void {
+    /// Convert one expert to 4-bit rows and upload it to dst.
+    fn fillAt(x: *XCache, dst: Ptr, gu: anytype, dn: anytype) !void {
         var at: usize = 0;
         at += x.rows(gu, 2 * x.inter, x.hidden, true, x.rowbuf[at..]);
         at += x.rows(dn, x.hidden, x.inter, false, x.rowbuf[at..]);
         std.debug.assert(at == x.slot_bytes);
-        try hal.Backend.upload(x.pool + slot * x.slot_bytes, x.rowbuf, x.gpu.stream);
+        try hal.Backend.upload(dst, x.rowbuf, x.gpu.stream);
     }
 
     fn rows(x: *XCache, m: anytype, nrows: usize, cols: usize, comptime is_bp3: bool, out: []u8) usize {
@@ -192,6 +213,15 @@ pub const XCache = struct {
     /// Run the hits (slots and weights, at most max_hits) on x, whose int8 copy is xq/xs;
     /// the weighted sum lands in yg. The launches are the same whatever the hits.
     pub fn run(x: *XCache, slots: []const u32, weights: []const f32, xq: Ptr, xs: Ptr) !void {
+        return x.runOn(x.pool, slots, weights, xq, xs);
+    }
+
+    /// run on resident layer li: `experts` are expert numbers.
+    pub fn runLayer(x: *XCache, li: usize, experts: []const u32, weights: []const f32, xq: Ptr, xs: Ptr) !void {
+        return x.runOn(x.res[li], experts, weights, xq, xs);
+    }
+
+    fn runOn(x: *XCache, pool_: Ptr, slots: []const u32, weights: []const f32, xq: Ptr, xs: Ptr) !void {
         var tbl: [1 + max_hits]u32 = @splat(0);
         tbl[0] = @intCast(slots.len);
         @memcpy(tbl[1..][0..slots.len], slots);
@@ -201,7 +231,7 @@ pub const XCache = struct {
         try x.gpu.put(x.wts, &w);
         const I = x.inter;
         const H = x.hidden;
-        var pool = x.pool;
+        var pool = pool_;
         var sl = x.table + 4;
         var cnt = x.table;
         var sb: u64 = x.slot_bytes;

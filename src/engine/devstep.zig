@@ -695,7 +695,10 @@ pub const Dev = struct {
             // router and shared-expert inputs on the GPU; the routed experts on the CPU
             const m = &layer.moe;
             try gpu.mvDev(m.router, d.xl, off(d.xl, H));
-            try gpu.get(d.host_xl[0 .. H + E], d.xl);
+            const xs = gpu.xslot(d.xl, H);
+            const res = if (d.xc) |x| x.resident(li) and m.bp != null and !st.bf16_experts and xs != null else false;
+            // a resident layer's experts all run on the GPU: only the router comes back
+            if (res) try gpu.get(d.host_xl[H..][0..E], off(d.xl, H)) else try gpu.get(d.host_xl[0 .. H + E], d.xl);
             // the shared expert needs nothing from the CPU: it runs while the CPU runs the
             // routed experts (segEnd sends it now rather than with the next copy)
             if (!serial_shared) {
@@ -705,9 +708,16 @@ pub const Dev = struct {
             const nsel = moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
             const sel = st.moe_sel[0..nsel];
             const wts = st.moe_w[0..nsel];
-            // cached experts run on the GPU while the CPU runs the rest
-            const xs = gpu.xslot(d.xl, H);
-            if (d.xc != null and m.bp != null and !st.bf16_experts and xs != null) {
+            if (res) {
+                const xc = d.xc.?;
+                var es: [xcache.max_hits]u32 = undefined;
+                for (sel, 0..) |e, i| es[i] = @intCast(e);
+                try xc.runLayer(li, es[0..nsel], wts, xs.?.xq, xs.?.xs);
+                @memset(d.host_y, 0);
+                try gpu.put(d.y, d.host_y);
+                try xc.addInto(d.y);
+            } else if (d.xc != null and m.bp != null and !st.bf16_experts and xs != null) {
+                // cached experts run on the GPU while the CPU runs the rest
                 const xc = d.xc.?;
                 var hs: [xcache.max_hits]u32 = undefined;
                 var hw: [xcache.max_hits]f32 = undefined;
@@ -795,12 +805,14 @@ fn hostBuf(gpa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
 fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.XCache {
     if (model.layers.len == 0 or model.layers[0].moe.bp == null or !gpu.act8) return null;
     const c = &model.cfg;
-    const mb: u64 = if (std.c.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else if (placement.current) |p| planned(p, gpu, model) else blk: {
+    const nres = residentLayers(gpu, model);
+    const per = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter) * c.num_experts;
+    const mb: u64 = if (std.c.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else if (placement.current) |p| planned(p, gpu, model, nres * per) else blk: {
         const free = gpu.freeVram();
         const keep: u64 = 700 << 20;
         break :blk if (free > keep) @min((free - keep) >> 20, 3072) / 256 * 256 else 0;
     };
-    if (mb == 0) return null;
+    if (mb == 0 and nres == 0) return null;
     const x = (xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k) catch |e| {
         std.debug.print("expert cache: {d} MB failed ({s}); none
 ", .{ mb, @errorName(e) });
@@ -813,17 +825,34 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
             return null;
         };
     }
-    if (!@import("builtin").is_test) std.debug.print("expert cache: {d} MB, {d} slots a layer\n", .{ mb, x.quota });
+    for (model.layers[0..nres], 0..) |*l, li| x.makeResident(li, l.moe.bp.?) catch |e| {
+        std.debug.print("expert cache: layer {d} not resident ({s})
+", .{ li, @errorName(e) });
+        break;
+    };
+    if (!@import("builtin").is_test) std.debug.print("expert cache: {d} MB, {d} slots a layer; {d} layers' experts resident
+", .{ mb, x.quota, nres });
     return x;
 }
 
 /// The plan's cache, shrunk if VRAM is short now of the mirror's and MTP head's room
 /// still to come (the desktop may have grown since).
-fn planned(p: placement.Plan, gpu: *Gpu, model: *const Model) u64 {
-    const keep = placement.headroom + p.attn_bytes + placement.mtp_pending;
+fn planned(p: placement.Plan, gpu: *Gpu, model: *const Model, resident: u64) u64 {
+    const keep = placement.headroom + p.attn_bytes + placement.mtp_pending + resident;
     const mb = @min(p.xcache_mb, (gpu.freeVram() -| keep) >> 20) / 256 * 256;
     const slot = xcache.XCache.slotBytes(model.cfg.hidden_size, model.cfg.moe_inter);
     return if ((mb << 20) / slot / model.layers.len >= placement.min_slots) mb else 0;
+}
+
+/// Layers whose experts all go to VRAM (ZINC_XRES_LAYERS, else the plan's), as many as
+/// fit now beside the room still to come; they come before the cache's slots.
+fn residentLayers(gpu: *Gpu, model: *const Model) usize {
+    const want: usize = if (std.c.getenv("ZINC_XRES_LAYERS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else if (placement.current) |p| p.xres_layers else 0;
+    if (want == 0) return 0;
+    const c = &model.cfg;
+    const per = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter) * c.num_experts;
+    const keep = placement.headroom + placement.mtp_pending + (if (placement.current) |p| p.attn_bytes else 0);
+    return @min(want, model.layers.len, (gpu.freeVram() -| keep) / per);
 }
 
 /// Whether every per-token weight is in VRAM (the device step needs all of them).
