@@ -53,9 +53,10 @@ fn roundHalfEven(x: f64) f64 {
 }
 
 /// Target (height, width) for an image of h x w pixels (the reference's smart_resize).
-pub fn smartResize(h: usize, w: usize, max_px: usize) [2]usize {
+pub fn smartResize(h: usize, w: usize, max_px: usize) ![2]usize {
     const hf: f64 = @floatFromInt(h);
     const wf: f64 = @floatFromInt(w);
+    if (@min(h, w) == 0 or @max(hf, wf) / @min(hf, wf) > 200) return error.InvalidImage;
     const f: f64 = factor;
     var hb = roundHalfEven(hf / f) * f;
     var wb = roundHalfEven(wf / f) * f;
@@ -72,35 +73,60 @@ pub fn smartResize(h: usize, w: usize, max_px: usize) [2]usize {
 }
 
 /// Keys cubic with a = -0.5 (PIL's and torchvision's antialiased bicubic).
-fn cubic(x: f32) f32 {
-    const a: f32 = -0.5;
+fn cubic(x: f64) f64 {
+    const a: f64 = -0.5;
     const t = @abs(x);
     if (t < 1) return ((a + 2) * t - (a + 3)) * t * t + 1;
     if (t < 2) return (((t - 5) * t + 8) * t - 4) * a;
     return 0;
 }
 
-/// One axis of an antialiased resample: out[o] = sum of w * in[i] (the support widens by the
-/// downscale factor, so shrinking averages instead of skipping pixels).
-fn resampleAxis(a: std.mem.Allocator, src: []const f32, n_in: usize, n_out: usize, stride_in: usize, lines: usize, line_stride: usize, out: []f32, out_stride: usize, out_line_stride: usize) !void {
-    const scale = @as(f32, @floatFromInt(n_in)) / @as(f32, @floatFromInt(n_out));
+/// Torchvision's CPU bicubic resize uses signed 16-bit coefficients and rounds and clamps
+/// to RGB8 after each axis. The support widens when downsampling.
+fn resampleAxis(a: std.mem.Allocator, src: []const u8, n_in: usize, n_out: usize, stride_in: usize, lines: usize, line_stride: usize, out: []u8, out_stride: usize, out_line_stride: usize) !void {
+    const scale = @as(f64, @floatFromInt(n_in)) / @as(f64, @floatFromInt(n_out));
     const fs = @max(scale, 1.0);
     const support = 2.0 * fs;
-    const ws = try a.alloc(f32, @as(usize, @intFromFloat(@ceil(support))) * 2 + 2);
-    defer a.free(ws);
-    for (0..n_out) |o| {
-        const center = (@as(f32, @floatFromInt(o)) + 0.5) * scale;
+    const max_taps = @as(usize, @intFromFloat(@ceil(support))) * 2 + 1;
+    const ranges = try a.alloc(struct { start: usize, len: usize }, n_out);
+    defer a.free(ranges);
+    const weights = try a.alloc(f64, n_out * max_taps);
+    defer a.free(weights);
+    var max_weight: f64 = 0;
+    for (ranges, 0..) |*range, o| {
+        const center = (@as(f64, @floatFromInt(o)) + 0.5) * scale;
         const lo: usize = @intFromFloat(@max(0, @floor(center - support + 0.5)));
         const hi: usize = @min(n_in, @as(usize, @intFromFloat(@max(0, @floor(center + support + 0.5)))));
-        var total: f32 = 0;
-        for (lo..hi, 0..) |i, k| {
-            ws[k] = cubic((@as(f32, @floatFromInt(i)) - center + 0.5) / fs);
-            total += ws[k];
+        range.* = .{ .start = lo, .len = hi - lo };
+        const row = weights[o * max_taps ..][0..range.len];
+        var total: f64 = 0;
+        for (row, lo..) |*weight, i| {
+            weight.* = cubic((@as(f64, @floatFromInt(i)) - center + 0.5) / fs);
+            total += weight.*;
+        }
+        for (row) |*weight| {
+            weight.* /= total;
+            max_weight = @max(max_weight, weight.*);
+        }
+    }
+    // Use the most fractional bits that keep the rounded coefficients in i16.
+    var precision: u5 = 1;
+    var unit: i32 = 2;
+    while (precision < 22 and max_weight * @as(f64, @floatFromInt(unit * 2)) < 32767.5) {
+        precision += 1;
+        unit *= 2;
+    }
+    const coeffs = try a.alloc(i16, max_taps);
+    defer a.free(coeffs);
+    for (ranges, 0..) |range, o| {
+        const taps = coeffs[0..range.len];
+        for (weights[o * max_taps ..][0..range.len], taps) |weight, *tap| {
+            tap.* = @intFromFloat(@round(weight * @as(f64, @floatFromInt(unit))));
         }
         for (0..lines) |l| {
-            var s: f32 = 0;
-            for (lo..hi, 0..) |i, k| s += ws[k] * src[l * line_stride + i * stride_in];
-            out[l * out_line_stride + o * out_stride] = if (total != 0) s / total else 0;
+            var sum = unit >> 1;
+            for (taps, range.start..) |tap, i| sum += @as(i32, tap) * src[l * line_stride + i * stride_in];
+            out[l * out_line_stride + o * out_stride] = @intCast(std.math.clamp(sum >> precision, 0, 255));
         }
     }
 }
@@ -108,24 +134,21 @@ fn resampleAxis(a: std.mem.Allocator, src: []const f32, n_in: usize, n_out: usiz
 /// RGB8 pixels (h x w x 3) -> patches [gh * gw][3 * 16 * 16] in 2x2-merge-block order, scaled
 /// to [-1, 1]. Returns gh and gw (in patches).
 pub fn patches(a: std.mem.Allocator, rgb: []const u8, h: usize, w: usize, out: *std.ArrayList(f32)) ![2]usize {
-    const t = smartResize(h, w, max_pixels);
+    const t = try smartResize(h, w, max_pixels);
     const th = t[0];
     const tw = t[1];
-    // planar float, then resize rows (width) and columns (height)
-    const plane = try a.alloc(f32, 3 * h * w);
+    // Planar RGB8, then resize rows (width) and columns (height).
+    const plane = try a.alloc(u8, 3 * h * w);
     defer a.free(plane);
     for (0..h * w) |i| for (0..3) |ch| {
-        plane[ch * h * w + i] = @floatFromInt(rgb[i * 3 + ch]);
+        plane[ch * h * w + i] = rgb[i * 3 + ch];
     };
-    const mid = try a.alloc(f32, 3 * h * tw);
+    const mid = try a.alloc(u8, 3 * h * tw);
     defer a.free(mid);
     try resampleAxis(a, plane, w, tw, 1, 3 * h, w, mid, 1, tw);
-    const img = try a.alloc(f32, 3 * th * tw);
+    const img = try a.alloc(u8, 3 * th * tw);
     defer a.free(img);
     for (0..3) |ch| try resampleAxis(a, mid[ch * h * tw ..], h, th, tw, tw, 1, img[ch * th * tw ..], tw, 1);
-    // the reference resizes uint8 images: round and clamp, then scale
-    for (img) |*p| p.* = std.math.clamp(@round(p.*), 0, 255) / 127.5 - 1.0;
-
     const P = 16;
     const gh = th / P;
     const gw = tw / P;
@@ -138,7 +161,8 @@ pub fn patches(a: std.mem.Allocator, rgb: []const u8, h: usize, w: usize, out: *
             const pr = br + ir;
             const pc = bc + ic;
             for (0..3) |ch| for (0..P) |y| for (0..P) |x| {
-                out.appendAssumeCapacity(img[ch * th * tw + (pr * P + y) * tw + pc * P + x]);
+                const pixel: f32 = @floatFromInt(img[ch * th * tw + (pr * P + y) * tw + pc * P + x]);
+                out.appendAssumeCapacity((pixel - 127.5) / 127.5);
             };
         };
     }
@@ -279,10 +303,50 @@ test "smart_resize matches the reference, Python rounding included" {
         .{ 33, 1000, 64, 1440 },     .{ 256, 256, 256, 256 },     .{ 48, 48, 256, 256 },
         .{ 4000, 6000, 3328, 4992 }, .{ 5000, 5000, 4096, 4096 },
     };
-    for (cases) |c| try std.testing.expectEqual([2]usize{ c[2], c[3] }, smartResize(c[0], c[1], 16777216));
+    for (cases) |c| try std.testing.expectEqual([2]usize{ c[2], c[3] }, try smartResize(c[0], c[1], 16777216));
     // the cap q4z uses
-    const capped = smartResize(5000, 5000, max_pixels);
+    const capped = try smartResize(5000, 5000, max_pixels);
     try std.testing.expect(capped[0] * capped[1] <= max_pixels);
+    _ = try smartResize(1, 200, max_pixels);
+    try std.testing.expectError(error.InvalidImage, smartResize(1, 201, max_pixels));
+    try std.testing.expectError(error.InvalidImage, smartResize(201, 1, max_pixels));
+}
+
+test "RGB8 bicubic upsampling and downsampling match Torchvision CPU" {
+    const a = std.testing.allocator;
+    const src = [3][4]u8{
+        .{ 0, 255, 10, 240 },
+        .{ 250, 5, 225, 20 },
+        .{ 30, 210, 15, 255 },
+    };
+    // Torchvision 0.28.0, bicubic with antialiasing on a uint8 RGB tensor.
+    var up_mid: [3 * 7]u8 = undefined;
+    var up: [5 * 7]u8 = undefined;
+    try resampleAxis(a, std.mem.asBytes(&src), 4, 7, 1, 3, 4, &up_mid, 1, 7);
+    try resampleAxis(a, &up_mid, 3, 5, 7, 7, 1, &up, 7, 1);
+    const want_up = [5][7]u8{
+        .{ 0, 80, 255, 136, 0, 166, 255 },
+        .{ 100, 118, 157, 127, 95, 132, 156 },
+        .{ 255, 168, 9, 113, 222, 90, 4 },
+        .{ 111, 122, 127, 109, 100, 142, 156 },
+        .{ 0, 86, 223, 109, 5, 181, 255 },
+    };
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want_up), &up);
+
+    var tiled: [6][8]u8 = undefined;
+    for (&tiled, 0..) |*row, y| for (row, 0..) |*pixel, x| {
+        pixel.* = src[y % 3][x % 4];
+    };
+    var down_mid: [6 * 5]u8 = undefined;
+    var down: [3 * 5]u8 = undefined;
+    try resampleAxis(a, std.mem.asBytes(&tiled), 8, 5, 1, 6, 8, &down_mid, 1, 5);
+    try resampleAxis(a, &down_mid, 6, 3, 5, 5, 1, &down, 5, 1);
+    const want_down = [3][5]u8{
+        .{ 125, 122, 130, 124, 128 },
+        .{ 114, 120, 132, 124, 141 },
+        .{ 124, 119, 137, 117, 132 },
+    };
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want_down), &down);
 }
 
 test "patches: a flat image stays flat, in merge-block order, scaled to [-1, 1]" {
