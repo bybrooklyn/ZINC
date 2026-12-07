@@ -27,7 +27,6 @@ src/
 tools/golden/   NumPy oracle, transformers check, tokenizer comparison, vision reference
 tools/gate/     held-out gate texts and thresholds
 tools/needle.py long-context check
-gui/            desktop client for zinc serve (PR #6)
 ```
 
 Language split held: Zig for control, C for kernels and oracles, PTX built from CUDA C, hand-written assembly for BP3/BP2 (`src/cpu/*_zen5.S`).
