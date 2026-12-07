@@ -102,7 +102,10 @@ pub const Config = struct {
         const kinds = try alloc.alloc(LayerKind, n_layers);
         for (kinds, lt.array.items[0..n_layers]) |*k, v| {
             if (v != .string) return Error.InvalidConfig;
-            k.* = std.meta.stringToEnum(LayerKind, v.string) orelse {
+            // transformers reads "full_attention" as an indexed layer (the released checkpoints
+            // name their indexed layers that way)
+            const name = if (std.mem.eql(u8, v.string, "full_attention")) "indexed_attention" else v.string;
+            k.* = std.meta.stringToEnum(LayerKind, name) orelse {
                 diag.set("config.json: unsupported layer type '{s}'", .{v.string});
                 return Error.UnsupportedConfig;
             };
@@ -181,7 +184,8 @@ pub const Config = struct {
             .moe_inter = try int(o, "moe_intermediate_size"),
             .shared_inter = try int(o, "shared_expert_intermediate_size"),
             .norm_topk_prob = blk: {
-                const v = o.get("norm_topk_prob") orelse break :blk false;
+                // transformers' default for qwen4_moe when the field is absent
+                const v = o.get("norm_topk_prob") orelse break :blk true;
                 break :blk v == .bool and v.bool;
             },
             .ple_layer_ids = ple_ids,
