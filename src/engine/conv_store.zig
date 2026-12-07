@@ -1,0 +1,168 @@
+//! Saved conversations (~/.zinc/cache/conv): each idle, evicted or shut-down conversation's
+//! end-of-prompt state in one file named by a hash of its tokens and their count, so any
+//! later prompt that extends it (another client, a restart) restores it instead of
+//! prefilling. Files past the byte budget go oldest first; a hit refreshes its mtime.
+const std = @import("std");
+const conv_file = @import("conv_file.zig");
+const State = @import("state.zig").State;
+const KvCodec = @import("state.zig").KvCodec;
+const Snapshot = @import("snapshot.zig").Snapshot;
+
+pub const Entry = struct { hash: u64, n: u64, size: u64 = 0, mtime: i96 = 0 };
+
+pub const Store = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    dir: []const u8,
+    variant: u64,
+    budget: u64,
+    /// Shorter conversations are cheap to prefill again (each file has ~60 MB of fixed state).
+    min_tokens: usize = 2048,
+    lock: std.atomic.Mutex = .unlocked, // one budget pass at a time
+    saves: std.atomic.Value(u64) = .init(0),
+    loads: std.atomic.Value(u64) = .init(0),
+
+    /// The directory is made uncompressed (chattr +m) so restores read at disk speed.
+    pub fn init(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, variant: u64, budget: u64) Store {
+        std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+        noCompress(io, dir);
+        return .{ .io = io, .gpa = gpa, .dir = dir, .variant = variant, .budget = budget };
+    }
+
+    fn seed(self: *const Store, codec: KvCodec) u64 {
+        return self.variant ^ (@as(u64, @backingInt(codec)) +% 0x9E37_79B9_7F4A_7C15);
+    }
+
+    /// The longest saved conversation `prompt` extends (with a token left to feed).
+    pub fn match(self: *const Store, prompt: []const u32, codec: KvCodec) ?Entry {
+        var d = std.Io.Dir.cwd().openDir(self.io, self.dir, .{ .iterate = true }) catch return null;
+        defer d.close(self.io);
+        var best: ?Entry = null;
+        var it = d.iterate();
+        while (it.next(self.io) catch null) |e| {
+            const x = parseName(e.name) orelse continue;
+            if (x.n >= prompt.len or (best != null and x.n <= best.?.n)) continue;
+            if (keyHash(self.seed(codec), prompt[0..@intCast(x.n)]) == x.hash) best = x;
+        }
+        return best;
+    }
+
+    /// Restore `st` (freshly reset) from the file `e`: tokens covered, null if it is no use.
+    pub fn load(self: *Store, st: *State, prompt: []const u32, e: Entry) ?usize {
+        var buf: [64]u8 = undefined;
+        const p = std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ self.dir, nameOf(&buf, e) }) catch return null;
+        defer self.gpa.free(p);
+        const n = (conv_file.load(self.io, self.gpa, p, st, prompt, self.variant) catch null) orelse return null;
+        touch(self.io, p);
+        _ = self.loads.fetchAdd(1, .monotonic);
+        return n;
+    }
+
+    /// Save `snap` (the state after `tokens`); the files it extends go, then the budget is kept.
+    pub fn save(self: *Store, snap: *const Snapshot, tokens: []const u32) !void {
+        if (tokens.len < self.min_tokens) return;
+        const e: Entry = .{ .hash = keyHash(self.seed(snap.codec), tokens), .n = tokens.len };
+        var buf: [64]u8 = undefined;
+        const final = try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ self.dir, nameOf(&buf, e) });
+        defer self.gpa.free(final);
+        var r: [8]u8 = undefined;
+        self.io.random(&r);
+        const tmp = try std.fmt.allocPrint(self.gpa, "{s}.{x}.tmp", .{ final, std.mem.readInt(u64, &r, .little) });
+        defer self.gpa.free(tmp);
+        const cwd = std.Io.Dir.cwd();
+        _ = conv_file.save(self.io, self.gpa, tmp, snap, tokens, self.variant) catch |err| {
+            cwd.deleteFile(self.io, tmp) catch {};
+            return err;
+        };
+        try cwd.rename(tmp, cwd, final, self.io);
+        _ = self.saves.fetchAdd(1, .monotonic);
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.lock.unlock();
+        self.prune(tokens, e, snap.codec) catch {};
+    }
+
+    fn prune(self: *Store, tokens: []const u32, keep: Entry, codec: KvCodec) !void {
+        var d = try std.Io.Dir.cwd().openDir(self.io, self.dir, .{ .iterate = true });
+        defer d.close(self.io);
+        var list: std.ArrayList(Entry) = .empty;
+        defer list.deinit(self.gpa);
+        var it = d.iterate();
+        var buf: [64]u8 = undefined;
+        while (try it.next(self.io)) |f| {
+            const st = d.statFile(self.io, f.name, .{}) catch continue;
+            var x = parseName(f.name) orelse {
+                // a save that never finished (a crash): gone after an hour
+                const age = std.Io.Timestamp.now(self.io, .real).nanoseconds - st.mtime.nanoseconds;
+                if (std.mem.endsWith(u8, f.name, ".tmp") and age > std.time.ns_per_hour) d.deleteFile(self.io, f.name) catch {};
+                continue;
+            };
+            // a shorter state of this conversation: the new file covers it
+            if (x.n < keep.n and keyHash(self.seed(codec), tokens[0..@intCast(x.n)]) == x.hash) {
+                d.deleteFile(self.io, nameOf(&buf, x)) catch {};
+                continue;
+            }
+            x.size = st.size;
+            x.mtime = st.mtime.nanoseconds;
+            try list.append(self.gpa, x);
+        }
+        const gone = try victims(self.gpa, list.items, self.budget, keep);
+        defer self.gpa.free(gone);
+        for (gone) |x| d.deleteFile(self.io, nameOf(&buf, x)) catch {};
+    }
+};
+
+/// Oldest first, the files to delete so the rest fit `budget`; `keep` (just saved) goes last.
+pub fn victims(a: std.mem.Allocator, files: []Entry, budget: u64, keep: Entry) ![]Entry {
+    const Ctx = struct {
+        keep: Entry,
+        fn older(c: @This(), x: Entry, y: Entry) bool {
+            const xk = x.hash == c.keep.hash and x.n == c.keep.n;
+            const yk = y.hash == c.keep.hash and y.n == c.keep.n;
+            if (xk != yk) return yk;
+            return x.mtime < y.mtime;
+        }
+    };
+    std.mem.sort(Entry, files, Ctx{ .keep = keep }, Ctx.older);
+    var total: u64 = 0;
+    for (files) |f| total += f.size;
+    var out: std.ArrayList(Entry) = .empty;
+    errdefer out.deinit(a);
+    for (files) |f| {
+        if (total <= budget) break;
+        try out.append(a, f);
+        total -= f.size;
+    }
+    return out.toOwnedSlice(a);
+}
+
+pub fn keyHash(seed: u64, tokens: []const u32) u64 {
+    return std.hash.Wyhash.hash(seed, std.mem.sliceAsBytes(tokens));
+}
+
+pub fn nameOf(buf: *[64]u8, e: Entry) []const u8 {
+    return std.fmt.bufPrint(buf, "{x:0>16}-{d}.conv", .{ e.hash, e.n }) catch unreachable;
+}
+
+pub fn parseName(name: []const u8) ?Entry {
+    if (!std.mem.endsWith(u8, name, ".conv") or name.len < 23 or name[16] != '-') return null;
+    const hash = std.fmt.parseInt(u64, name[0..16], 16) catch return null;
+    const n = std.fmt.parseInt(u64, name[17 .. name.len - 5], 10) catch return null;
+    return .{ .hash = hash, .n = n };
+}
+
+fn touch(io: std.Io, path: []const u8) void {
+    const f = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write }) catch return;
+    defer f.close(io);
+    f.setTimestampsNow(io) catch {};
+}
+
+/// chattr +m (btrfs: no compression for files made here); a no-op elsewhere.
+fn noCompress(io: std.Io, dir: []const u8) void {
+    const linux = std.os.linux;
+    var d = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return;
+    defer d.close(io);
+    var flags: c_long = 0;
+    if (linux.errno(linux.ioctl(d.handle, 0x80086601, @intFromPtr(&flags))) != .SUCCESS) return; // FS_IOC_GETFLAGS
+    flags |= 0x400; // FS_NOCOMP_FL
+    _ = linux.ioctl(d.handle, 0x40086602, @intFromPtr(&flags)); // FS_IOC_SETFLAGS
+}

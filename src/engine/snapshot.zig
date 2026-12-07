@@ -23,6 +23,7 @@ pub const Snapshot = struct {
     pos: usize = 0,
     spans_len: usize = 0, // images so far (they only grow)
     codec: KvCodec = .bf16, // the state's at save (kv_room may switch it later)
+    kv_f32: bool = false,
     layers: []LayerSnap,
     /// Payload bytes copied in either direction. KV pages are shared.
     copy_bytes: usize,
@@ -75,6 +76,7 @@ pub const Snapshot = struct {
         };
         self.pos = st.pos;
         self.codec = st.kv_codec;
+        self.kv_f32 = st.kv_f32;
         for (self.layers, st.layers) |*l, *ls| {
             if (ls.gdn) |g| {
                 @memcpy(l.gdn_s, g.s);

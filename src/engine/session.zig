@@ -12,6 +12,7 @@ const Tokenizer = @import("../tok/bpe.zig").Tokenizer;
 const constrained = @import("constrained.zig");
 const PrefixCache = @import("prefix_cache.zig").Cache;
 const kv_room = @import("kv_room.zig");
+const ConvStore = @import("conv_store.zig").Store;
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -78,6 +79,14 @@ pub const Session = struct {
     /// or a new agent launch with the same system prompt skips that prefill.
     disk: ?struct { io: std.Io, dir: []const u8, variant: u64 } = null,
     disk_loads: u64 = 0,
+    /// Saved conversations (serve and chat set it): saveConv files the end-of-prompt state,
+    /// reuse restores the longest one a prompt extends when memory has less.
+    conv: ?*ConvStore = null,
+    conv_saved: usize = 0, // snap_tokens.len when last saved (0: not saved)
+    conv_loads: u64 = 0,
+    /// The last restore from `conv`: its tokens and time (0 when there was none).
+    restored_tokens: usize = 0,
+    restore_ns: u64 = 0,
     snap_tokens: std.ArrayList(u32) = .empty,
     /// The next prompt's images (set before generate, cleared by it): where each starts in
     /// the prompt, its merged-patch grid, its encoder output and a hash of its bytes.
@@ -118,6 +127,41 @@ pub const Session = struct {
         if (self.snap) |*sn| sn.release(); // and its KV pages with them
         self.img_hashes.clearRetainingCapacity();
         self.reused_tokens = 0;
+        self.conv_saved = 0;
+    }
+
+    /// File the end-of-prompt state in `conv` unless it is there already (an idle,
+    /// evicted or shut-down conversation; the state must be on the host).
+    pub fn saveConv(self: *Session) void {
+        const cs = self.conv orelse return;
+        const sn = if (self.snap) |*x| x else return;
+        const n = self.snap_tokens.items.len;
+        if (n < cs.min_tokens or n == self.conv_saved or n != sn.pos or sn.spans_len > 0 or sn.kv_f32) return;
+        cs.save(sn, self.snap_tokens.items) catch return;
+        self.conv_saved = n;
+    }
+
+    /// Restore from `conv` if it holds more of `prompt` than `have` tokens by a margin.
+    fn convRestore(self: *Session, prompt: []const u32, have: usize) bool {
+        const cs = self.conv orelse return false;
+        const gain = 256; // less is quicker to prefill than to read
+        if (prompt.len < have + gain) return false;
+        const e = cs.match(prompt, self.st.kv_codec) orelse return false;
+        if (e.n < have + gain or (self.images.len > 0 and self.images[0].start < e.n)) return false;
+        const t0 = self.generationNow();
+        self.forget();
+        const n = cs.load(&self.st, prompt, e) orelse {
+            self.forget(); // a file that failed halfway may have touched the state
+            return false;
+        };
+        self.history.appendSlice(self.gpa, prompt[0..n]) catch {
+            self.forget();
+            return false;
+        };
+        self.restore_ns = self.generationNow() - t0;
+        self.restored_tokens = n;
+        self.conv_loads += 1;
+        return true;
     }
 
     /// Whether the state's images match the prompt's images that start before `upto`.
@@ -146,7 +190,12 @@ pub const Session = struct {
         // not one a switched conversation left (kv_room): this one starts in its own codec
         const shared = if (self.prefixes) |pc| (if (pc.match(prompt, images)) |e| (if (e.snap.codec == self.kv_base) e else null) else null) else null;
         const snap_len = if (self.snap != null and extends(self.snap_tokens.items, prompt)) self.snap_tokens.items.len else 0;
-        if (own > 0 and (shared == null or shared.?.len <= own)) {
+        self.restored_tokens = 0;
+        self.restore_ns = 0;
+        if (self.convRestore(prompt, @max(own, snap_len, if (shared) |x| x.len else 0))) {
+            start = self.history.items.len;
+            kept = false;
+        } else if (own > 0 and (shared == null or shared.?.len <= own)) {
             start = own;
         } else if (shared != null and shared.?.len > snap_len) {
             try shared.?.snap.restore(&self.st);
@@ -207,6 +256,7 @@ pub const Session = struct {
         try self.snap.?.save(&self.st);
         self.snap_tokens.clearRetainingCapacity();
         try self.snap_tokens.appendSlice(self.gpa, prompt);
+        self.conv_saved = 0;
         // only after real work: a routine turn that added a little should not rewrite 300 MB
         if (self.disk) |d| {
             if (prompt.len - start >= 1024) disk_cache.save(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch {};

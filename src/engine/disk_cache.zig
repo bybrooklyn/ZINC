@@ -201,7 +201,7 @@ fn fill(a: std.mem.Allocator, st: *State, in: *In, prompt: []const u32, variant:
 
 /// `groups` whole index groups and `tail_n` more tokens must make `n` tokens for one group
 /// size, and that size must divide the state's per-head group scratch (heads * group).
-fn checkGroups(st: *const State, n: usize, groups: u64, tail_n: u64) !void {
+pub fn checkGroups(st: *const State, n: usize, groups: u64, tail_n: u64) !void {
     const heads_x_group = st.attn_w.len / (st.idx_sel.len + 1);
     if (tail_n > n) return error.BadState;
     if (groups == 0) {
