@@ -20,7 +20,7 @@ jobs:
           echo "$sum  $f" | sha256sum -c -
           tar -xJf "$f"
           echo "$PWD/zig-x86_64-linux-$ZIG_VER" >> "$GITHUB_PATH"
-      - run: zig fmt --check src build.zig gui/src
+      - run: zig fmt --check src build.zig
       - run: bash -n install.sh
       - run: zig build check -Dcpu=x86_64_v4+avx512vnni+gfni
       - run: zig build test -Dcpu=x86_64_v3 --release=fast --summary all

@@ -52,19 +52,15 @@ check:
 
 # format the sources
 fmt:
-    zig fmt src build.zig tools/uipack.zig gui/src
+    zig fmt src build.zig tools/uipack.zig
 
 # fail if anything is not formatted
 fmt-check:
-    zig fmt --check src build.zig tools/uipack.zig gui/src
+    zig fmt --check src build.zig tools/uipack.zig
 
 # rebuild src/gpu/matvec.ptx from matvec.cu
 ptx:
     NVCC="${NVCC:-/opt/cuda/bin/nvcc}" zig build ptx
-
-# desktop GUI
-gui:
-    cd gui && zig build run
 
 # everything before a push: format, tests, release build
 ci: fmt-check test
