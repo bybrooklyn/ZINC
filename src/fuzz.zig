@@ -84,7 +84,7 @@ pub fn run(
         var rng = std.Random.DefaultPrng.init(base +% i *% 0x9E3779B97F4A7C15);
         const input = try mutate(gpa, rng.random(), seeds, o);
         defer gpa.free(input);
-        if (env("ZN_FUZZ_SAVE") != null) save(name, input);
+        if (std.c.getenv("ZN_FUZZ_SAVE")) |dir| save(std.mem.span(dir), name, input);
         var c: Capped = .{ .back = gpa, .cap = o.cap };
         const s = std.Io.Clock.awake.now(std.testing.io);
         f(ctx, c.allocator(), input) catch |err| if (err == error.Invariant) {
@@ -106,9 +106,11 @@ pub fn run(
     });
 }
 
-/// The input about to run, for replay after a crash (ZN_FUZZ_SAVE=1).
-fn save(comptime name: []const u8, input: []const u8) void {
-    const f = std.Io.Dir.cwd().createFile(std.testing.io, "/tmp/zn-fuzz-" ++ name ++ ".bin", .{}) catch return;
+/// The input about to run, for replay after a crash (ZN_FUZZ_SAVE=DIR: DIR/NAME.bin).
+fn save(dir: []const u8, comptime name: []const u8, input: []const u8) void {
+    var buf: [4096]u8 = undefined;
+    const p = std.fmt.bufPrint(&buf, "{s}/" ++ name ++ ".bin", .{dir}) catch return;
+    const f = std.Io.Dir.cwd().createFile(std.testing.io, p, .{}) catch return;
     defer f.close(std.testing.io);
     f.writePositionalAll(std.testing.io, input, 0) catch {};
 }

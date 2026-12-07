@@ -162,6 +162,22 @@ fn smallJsonOne(_: void, a: std.mem.Allocator, in: []const u8) !void {
     a.free(shards);
 }
 
+test "a million nested brackets in each model-file JSON is an error, not a stack overflow" {
+    const gpa = std.testing.allocator;
+    const deep = try @import("../tok/chat_fuzz.zig").nested(gpa, "{\"model\":{\"vocab\":{},\"merges\":", 1 << 20, "}}");
+    defer gpa.free(deep);
+    const body = deep[std.mem.indexOfScalar(u8, deep, '[').?..][0 .. 2 << 20];
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidTokenizerJson, @import("../tok/bpe.zig").Tokenizer.loadHuggingFaceJson(gpa, deep));
+    try std.testing.expect(std.meta.isError(m.Config.parse(arena.allocator(), deep)));
+    try std.testing.expect(std.meta.isError(safetensors.parseHeader(gpa, deep, 1 << 30)));
+    try std.testing.expect(std.meta.isError(@import("../zir/manifest.zig").parse(gpa, deep)));
+    try std.testing.expect(std.meta.isError(pull.parseShardIndex(gpa, body)));
+    _ = serve.sampleDefaults(arena.allocator(), body);
+    _ = wizard.parseConfig(body);
+}
+
 test "generation_config.json values out of range are clamped, not a panic" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

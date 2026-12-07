@@ -124,6 +124,12 @@ test "fuzz: --ui DIR never serves a file outside it (symlinks, encodings, NULs)"
     _ = std.c.symlinkat("../secret.txt", root.handle, "link.txt");
     _ = std.c.symlinkat("..", root.handle, "up");
     _ = std.c.symlinkat("/etc", root.handle, "etc");
+    { // positive control: the invariant is not passing on 404s alone
+        const r = try hf.exchange(std.testing.allocator, .{ .io = io, .ui_dir = root }, "GET /_app/a.js HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        defer std.testing.allocator.free(r);
+        try std.testing.expectEqualStrings("200", status(r));
+        try std.testing.expect(std.mem.endsWith(u8, r, "\r\n\r\njs"));
+    }
     const seeds = [_][]const u8{ "/", "/_app/a.js", "/link.txt", "/up/secret.txt", "/etc/passwd", "/.env", "/%2e%2e/secret.txt", "/_app/%2e%2e/%2e%2e/secret.txt", "/%2fetc/passwd", "/a.js%00.html", "//secret.txt" };
     try fuzz.run("ui_dir", &seeds, .{ .iters = 300 }, UiCtx{ .cfg = .{ .io = io, .ui_dir = root } }, uiOne);
 }
