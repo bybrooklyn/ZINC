@@ -48,6 +48,8 @@ pub const rot = @import("rot.zig");
 pub const devstep = @import("devstep.zig");
 pub const calib = @import("calib.zig");
 pub const gptq_layer = @import("gptq_layer.zig");
+pub const xerr = @import("xerr.zig");
+pub const xalloc = @import("xalloc.zig");
 pub const gptq_probe = @import("gptq_probe.zig");
 pub const testdata = @import("testdata.zig");
 pub const diag = @import("diag.zig");
@@ -483,6 +485,8 @@ test {
     _ = @import("xmat.zig");
     _ = @import("xlayout.zig");
     _ = @import("xmixed_test.zig");
+    _ = @import("xalloc.zig");
+    _ = @import("xerr.zig");
     _ = @import("rot.zig");
     _ = @import("rot_test.zig");
     _ = @import("xrot_test.zig");

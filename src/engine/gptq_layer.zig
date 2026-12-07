@@ -32,6 +32,12 @@ pub const Options = struct {
     rot_seed: ?u64 = null,
     /// Passes of rounding refinement after GPTQ (refine.zig); 0: off.
     refine: u8 = 0,
+    /// Also measure every format's held-out error per layer (xerr.zig) into this table,
+    /// over this many experts a layer.
+    errors: ?*@import("xerr.zig").Table = null,
+    err_samples: usize = 32,
+    /// Write the experts (off: only the error table).
+    write: bool = true,
 };
 
 /// Every routed expert's inputs of one layer, with token indices.
@@ -159,7 +165,7 @@ pub fn avgRows(gpa: std.mem.Allocator, pool: ?*Pool, x: []const f32, d: usize) !
 }
 
 /// H for inputs x [n x d] (lower), blended with the layer average; xt gets X^T.
-fn buildH(x: []const f32, n: usize, d: usize, avg: ?[]const f32, prior: f32, xt: []f32, h: []f32) void {
+pub fn buildH(x: []const f32, n: usize, d: usize, avg: ?[]const f32, prior: f32, xt: []f32, h: []f32) void {
     gptq.gram(x, n, d, xt, h);
     const nf: f32 = @floatFromInt(n);
     const p: f32 = if (avg != null) prior else 0;
@@ -415,10 +421,11 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
         st.collect = null;
         if (col.failed) return error.OutOfMemory;
         if (o.rot_seed) |s| try rotateInputs(gpa, pool, &col, s, li);
+        if (o.errors) |t| try @import("xerr.zig").layer(gpa, pool, m, li, &col, o, o.err_samples, &t.rows[li]);
         const lb = buf[0..target.layerBytes(li)];
-        const lt = try quantLayer(gpa, pool, m, li, &col, o, target, lb);
+        const lt = if (o.write) try quantLayer(gpa, pool, m, li, &col, o, target, lb) else Totals{};
         col.clear();
-        try sink.put(target.layerOffset(li), lb);
+        if (o.write) try sink.put(target.layerOffset(li), lb);
         tot.gate_up.add(lt.gate_up);
         tot.down.add(lt.down);
         tot.rtn += lt.rtn;
@@ -427,12 +434,13 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
             m.layers[li].moe.down.dontNeed();
         }
         if (log) |w| {
-            try w.print("layer {d}/{d}: relative output error on the calibration tokens: gate_up {e:.3}, down {e:.3}\n", .{ li + 1, m.layers.len, lt.gate_up.rel(), lt.down.rel() });
+            if (o.errors) |t| try logErrs(w, li, &t.rows[li]);
+            if (o.write) try w.print("layer {d}/{d}: relative output error on the calibration tokens: gate_up {e:.3}, down {e:.3}\n", .{ li + 1, m.layers.len, lt.gate_up.rel(), lt.down.rel() });
             if (lt.rtn > 0) try w.print("  {d} experts under {d} tokens: imatrix rounding\n", .{ lt.rtn, o.min_tokens });
             try w.flush();
         }
     }
-    switch (target) {
+    if (o.write) switch (target) {
         .bpx => |l| {
             const h = bpx.Header.make(xfile.fingerprint(m), l, o.rot_seed);
             try sink.put(0, std.mem.asBytes(&h));
@@ -441,6 +449,14 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
             const h = l.header(xfile.fingerprint(m));
             try sink.put(0, std.mem.asBytes(&h));
         },
-    }
+    };
     return tot;
+}
+
+fn logErrs(w: *std.Io.Writer, li: usize, r: *const @import("xerr.zig").Row) !void {
+    try w.print("layer {d} held-out GPTQ error ({d} tokens) gate_up", .{ li + 1, r.held_tokens });
+    for (bpx.Kind.all, r.gate_up) |k, e| try w.print(" {s} {e:.3}", .{ @tagName(k), e });
+    try w.writeAll(", down");
+    for (bpx.Kind.all, r.down) |k, e| try w.print(" {s} {e:.3}", .{ @tagName(k), e });
+    try w.writeAll("\n");
 }

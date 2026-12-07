@@ -15,7 +15,7 @@ pub fn main(init: std.process.Init) !u8 {
     const stderr = &err_w.interface;
 
     if (args.len < 2) {
-        try stderr.print("usage: zn <gen --model DIR --prompt TEXT | chat [--prompt TEXT] | serve --model DIR [--port 8080] | quant | zir build / verify | kld | sensitivity | gate | calib | calib-gen | mtp-accept | claude | codex | pi [--persist] | hermes | opencode | status | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf>\n", .{});
+        try stderr.print("usage: zn <gen --model DIR --prompt TEXT | chat [--prompt TEXT] | serve --model DIR [--port 8080] | quant | zir build / verify | kld | alloc | sensitivity | gate | calib | calib-gen | mtp-accept | claude | codex | pi [--persist] | hermes | opencode | status | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf>\n", .{});
         try stderr.flush();
         return @backingInt(zinc.config.ExitCode.usage);
     }
@@ -129,6 +129,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "quant")) return zinc.quant_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "zir")) return zinc.zir_cmd.run(io, init.gpa, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "kld")) return zinc.kld_cmd.run(io, init.gpa, arena, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "alloc")) return zinc.alloc_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "sensitivity")) return zinc.sensitivity_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "gate")) return zinc.gate_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "calib")) return zinc.calib_cmd.run(io, init.gpa, arena, args[2..], stdout);

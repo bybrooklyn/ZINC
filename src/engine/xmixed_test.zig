@@ -6,6 +6,8 @@ const bpx = @import("bpx.zig");
 const tiny = @import("testdata.zig");
 const widen = @import("determinism_test.zig").widen;
 const kl = @import("kld.zig").kl;
+const xerr = @import("xerr.zig");
+const gl = @import("gptq_layer.zig");
 
 const T = 24;
 
@@ -63,6 +65,49 @@ const Fix = struct {
         return s / T;
     }
 };
+
+test "the GPTQ walk measures every format's held-out error and writes a mixed plan" {
+    const gpa = testing.allocator;
+    var f: Fix = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const L = f.model.layers.len;
+    const truth = try f.logits(false, true);
+    var prng = std.Random.DefaultPrng.init(77);
+    const ids = try a.alloc(u32, 512);
+    for (ids) |*t| t.* = prng.random().uintLessThan(u32, @intCast(f.model.cfg.vocab_size));
+    var st = try qwen4.State.init(gpa, &f.model);
+    defer st.deinit();
+    st.bf16_experts = true;
+    var l = bpx.Layout.forModel(&f.model);
+    for (0..L) |li| {
+        l.plan.gu[li] = if (li % 2 == 0) .bp2 else .q4;
+        l.plan.dn[li] = if (li % 2 == 0) .q8 else .bp3;
+    }
+    for ([_]?u64{ null, @import("rot.zig").default_seed }) |seed| {
+        var t: xerr.Table = .{ .layers = L, .experts = 8, .hidden = 128, .inter = 128, .rotated = seed != null, .samples = 8, .rows = try a.alloc(xerr.Row, L) };
+        const bytes = try a.alignedAlloc(u8, .@"64", l.fileBytes());
+        @memset(bytes, 0);
+        var sink: bpx.MemSink = .{ .bytes = bytes };
+        _ = try gl.fill(gpa, null, &f.model, &st, ids, .{ .window = 256, .chunk = 100, .min_tokens = 4, .rot_seed = seed, .errors = &t, .err_samples = 8 }, .{ .bpx = l }, &sink, null);
+        for (t.rows) |r| {
+            try testing.expect(r.held_tokens > 0);
+            for (0..xerr.nk - 1) |k| {
+                try testing.expect(r.gate_up[k] > r.gate_up[k + 1] and r.down[k] > r.down[k + 1]);
+                try testing.expect(r.gate_up_rtn[k] > r.gate_up_rtn[k + 1]);
+            }
+        }
+        try bpx.attach(&f.model, bytes);
+        try testing.expectEqual(bpx.Kind.bp2, f.model.layers[0].moe.bp.?.gu[0].kind);
+        try testing.expect(f.meanKl(truth, try f.logits(true, false)) < 0.2);
+        // the table survives JSON
+        var w: std.Io.Writer.Allocating = .init(a);
+        try std.json.Stringify.value(t, .{}, &w.writer);
+        const back = try xerr.parse(a, w.written());
+        try testing.expectEqual(t.rows[1].down[2], back.rows[1].down[2]);
+    }
+}
 
 test "a mixed-format experts file loads, decodes and prefills; legacy plans keep the old bytes" {
     var f: Fix = undefined;

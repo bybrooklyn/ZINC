@@ -194,7 +194,8 @@ fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []cons
             try out.print("zn: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
             return e;
         };
-        try out.print("zn: experts from {s}: bitplane (gate_up 3-bit, down 4-bit, AVX-512 kernels), {d:.2} GiB\n", .{ path, @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+        const mixed = std.mem.readInt(u32, bytes[4..8], .little) == 2;
+        try out.print("zn: experts from {s}: bitplane ({s}, AVX-512 kernels), {d:.2} GiB\n", .{ path, if (mixed) "per-layer formats" else "gate_up 3-bit, down 4-bit", @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
         return bytes;
     }
     const l = engine.xfile.attach(m, bytes) catch |e| {
@@ -216,6 +217,15 @@ pub fn parseFormat(s: []const u8) ?Format {
     };
     if (it.next()) |g| f.group = std.fmt.parseInt(u16, g, 10) catch return null;
     return if (f.valid()) f else null;
+}
+
+/// Per-layer bitplane formats: a `zn alloc` plan file, or "GU,DN" for every layer.
+pub fn plan(io: std.Io, arena: std.mem.Allocator, spec: []const u8, layers: usize, out: *std.Io.Writer) !engine.bpx.Plan {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, spec, arena, .limited(1 << 20)) catch spec;
+    return engine.xalloc.parsePlan(arena, text, layers) catch |e| {
+        try out.print("zn: '{s}' is neither a plan for {d} layers nor GU,DN (bp2|bp3|q4|q8)\n", .{ spec, layers });
+        return e;
+    };
 }
 
 pub fn name(f: Format) []const u8 {

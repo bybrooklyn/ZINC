@@ -6,16 +6,20 @@ const bpe = @import("../tok/bpe.zig");
 const gl = engine.gptq_layer;
 
 pub const usage =
-    \\usage: zn quant --gptq [--bitplane [--rotate] | --gate-up F --down F] --model DIR --out FILE --text FILE... [options]
+    \\usage: zn quant --gptq [--bitplane [--rotate] [--alloc PLAN] | --gate-up F --down F] --model DIR --out FILE --text FILE... [options]
+    \\       zn quant --gptq --bitplane [--rotate] --errors JSON --model DIR --text FILE... [options]
     \\       zn quant --probe LAYER --model DIR --text FILE... [--samples N] [--down-bits 4,6,8] [options]
     \\  options: [--tokens N] [--threads N] [--gpu auto|off|N] [--damp X] [--prior X] [--min-tokens N]
     \\           [--refine] [--refine-passes N]
+    \\           [--errors JSON] [--err-samples N (32)]
     \\  GPTQ with per-expert Hessians from a teacher-forced layer-major walk over the text
     \\  (each layer's inputs come from the original weights). Never calibrate on the KL text.
     \\  --text FILE:W gives that file W shares of --tokens (default 1 each).
     \\  --probe compares imatrix rounding with GPTQ on one layer (held-out output error).
     \\  --refine: after GPTQ, move codes by a level and refit scales where that lowers the
     \\  output error on the calibration tokens (2 passes, or --refine-passes N).
+    \\  --alloc: each layer's formats, a `zn alloc` plan or "GU,DN" (bp2|bp3|q4|q8) for all.
+    \\  --errors: every format's held-out error per layer, for `zn alloc` (alone: no file).
     \\
 ;
 
@@ -38,6 +42,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     var gpu_spec: gpu_opt.Spec = .{};
     var o: gl.Options = .{ .release = true };
+    var alloc: ?[]const u8 = null;
+    var errors: ?[]const u8 = null;
     var rest: std.ArrayList([]const u8) = .empty;
     for (args) |a| {
         if (std.mem.eql(u8, a, "--bitplane")) bitplane = true else if (std.mem.eql(u8, a, "--rotate")) {
@@ -87,9 +93,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             o.refine = std.fmt.parseInt(u8, v, 10) catch return bad(out);
         } else if (eq(a, "--min-tokens")) {
             o.min_tokens = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (eq(a, "--alloc")) {
+            alloc = v;
+        } else if (eq(a, "--errors")) {
+            errors = v;
+        } else if (eq(a, "--err-samples")) {
+            o.err_samples = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
         } else return bad(out);
     }
-    if (i != argv.len or dir == null or texts.items.len == 0 or (path == null) == (probe == null)) return bad(out);
+    const errs_only = errors != null and path == null and probe == null;
+    if (i != argv.len or dir == null or texts.items.len == 0 or (!errs_only and (path == null) == (probe == null))) return bad(out);
+    if ((alloc != null or errors != null) and (!bitplane or probe != null)) return bad(out);
     if (path != null and !bitplane and (gu == null or dn == null)) return bad(out);
     if (o.rot_seed != null and (!bitplane or probe != null)) return bad(out);
     if (down_bits.items.len == 0) try down_bits.append(arena, 4);
@@ -125,7 +139,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return 0;
     }
     const c = &model.cfg;
-    const target: gl.Target = if (bitplane) .{ .bpx = engine.bpx.Layout.forModel(&model) } else .{ .xfile = engine.xfile.Layout.forModel(&model, gu.?, dn.?) };
+    var lay = engine.bpx.Layout.forModel(&model);
+    if (alloc) |spec| lay.plan = load.plan(io, arena, spec, lay.layers, out) catch return fail(out);
+    const target: gl.Target = if (bitplane) .{ .bpx = lay } else .{ .xfile = engine.xfile.Layout.forModel(&model, gu.?, dn.?) };
     const bytes = switch (target) {
         .bpx => |l| blk: {
             if (!l.ok()) {
@@ -142,6 +158,21 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     };
     // RAM: streams, the layer's routed inputs and activations, its output, 8 expert workers
     const ram = n * c.hidden_size * c.hc_count * 4 + n * (c.top_k * (c.hidden_size + c.moe_inter) + c.hidden_size) * 4;
+    var table: engine.xerr.Table = .{ .layers = lay.layers, .experts = lay.experts, .hidden = lay.hidden, .inter = lay.inter, .rotated = o.rot_seed != null, .samples = o.err_samples, .rows = try arena.alloc(engine.xerr.Row, lay.layers) };
+    if (errors != null) o.errors = &table;
+    if (errs_only) {
+        try out.print("zn quant: held-out error of every expert format over {d} tokens, {d} experts a layer -> {s}\n", .{ n, o.err_samples, errors.? });
+        try out.flush();
+        o.write = false;
+        var none: struct {
+            pub fn put(_: *@This(), _: usize, _: []const u8) !void {}
+        } = .{};
+        _ = try gl.fill(gpa, pool, &model, &st, ids, o, target, &none, out);
+        try engine.xerr.write(io, errors.?, &table);
+        try out.print("done in {d:.0}s\n", .{secs(io, t0)});
+        try out.flush();
+        return 0;
+    }
     try out.print("zn quant: GPTQ experts{s}{s}{s} over {d} tokens: {d:.2} GiB -> {s} (~{d:.1} GiB of activations)\n", .{ if (bitplane) " (bitplane)" else "", if (o.rot_seed != null) " (rotated)" else "", if (o.refine > 0) " (refined)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, @as(f64, @floatFromInt(ram)) / (1 << 30) });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path.?});
@@ -169,6 +200,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // a full-size file even if a layer's tail bytes stay zero
     try f.setLength(io, bytes);
     const tot = try gl.fill(gpa, pool, &model, &st, ids, o, target, &sink, out);
+    if (errors) |e| try engine.xerr.write(io, e, &table);
     try f.sync(io);
     try cwd.rename(tmp, cwd, path.?, io);
     ok = true;
