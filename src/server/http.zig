@@ -7,6 +7,8 @@ const stops = @import("stops.zig");
 const chat_resp = @import("../tok/chat_resp.zig");
 const bpe = @import("../tok/bpe.zig");
 const qwen4 = @import("../qwen4/model.zig");
+const Slots = @import("slots.zig").Slots;
+const Image = @import("../qwen4/session.zig").Image;
 
 pub const model_id = "qwen4-35b-a3b";
 const ui_html = @embedFile("ui.html");
@@ -20,7 +22,10 @@ pub const ServerConfig = struct {
     port: u16 = 8080,
     model_path: ?[]const u8 = null,
     tensors_loaded: usize = 0,
+    /// One session for every request (tests), unless `slots` is set.
     loaded_model: ?*qwen4.Session = null,
+    /// A session per conversation (serve): each request goes to the one it continues.
+    slots: ?*Slots = null,
     tokenizer: ?*const bpe.Tokenizer = null,
     max_tokens: usize = 256,
     default_sample: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 },
@@ -67,6 +72,27 @@ fn nowMs() i64 {
 }
 
 var model_lock: std.Io.Mutex = .init;
+
+fn hasModel(cfg: ServerConfig) bool {
+    return cfg.slots != null or cfg.loaded_model != null;
+}
+
+/// The session for `prompt` (its images set on it); call doneWith after generating.
+fn sessionFor(cfg: ServerConfig, prompt: []const u32, images: []const Image) !*qwen4.Session {
+    if (cfg.slots) |sl| return sl.pick(prompt, images);
+    const lm = cfg.loaded_model.?;
+    lm.images = images;
+    return lm;
+}
+
+fn doneWith(cfg: ServerConfig) void {
+    if (cfg.slots) |sl| sl.finish();
+}
+
+fn cpuPool(cfg: ServerConfig) ?*qwen4.Pool {
+    if (cfg.slots) |sl| return sl.settings.pool;
+    return if (cfg.loaded_model) |lm| lm.st.pool else null;
+}
 
 /// Streams send a keep-alive between prefill chunks: agents drop a stream that sends no
 /// event for minutes (comments do not count for all of them), and a write that fails means
@@ -593,18 +619,17 @@ const Prompt = struct {
     }
 };
 
-/// Encode the prompt's images (under the model lock), expand each pad to its patch count
-/// and give the session the images. Null when there are none; deinit the result after the
-/// request (the session's images point into it).
-fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: *Prompt) !?qwen4.vision_input.Out {
+/// Encode the prompt's images (under the model lock) and expand each pad to its patch count.
+/// Null when there are none; deinit the result after the request (the session's images
+/// point into it).
+fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt) !?qwen4.vision_input.Out {
     if (prompt.images.len == 0) return null;
     const v = cfg.vision orelse return error.NoVision;
-    var vis = try qwen4.vision_input.prepare(alloc, v, lm.st.pool, prompt.ids, tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision, prompt.images);
+    var vis = try qwen4.vision_input.prepare(alloc, v, cpuPool(cfg), prompt.ids, tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision, prompt.images);
     errdefer vis.deinit(alloc);
     const expanded = try alloc.dupe(u32, vis.ids);
     alloc.free(prompt.ids);
     prompt.ids = expanded;
-    lm.images = vis.images;
     return vis;
 }
 
@@ -778,10 +803,18 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     const req_line = req[0..line_end];
 
     if (std.mem.startsWith(u8, req_line, "GET /health")) {
+        const head = "{{\"status\":\"ok\",\"engine\":\"q4z\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},";
+        // the slots' figures as of their last request: read without the model lock
+        if (cfg.slots) |sl| {
+            const fields = try sl.report(alloc);
+            defer alloc.free(fields);
+            const body = try std.fmt.allocPrint(alloc, head ++ "{s}}}", .{ model_id, cfg.model_path != null, cfg.tensors_loaded, fields });
+            return .{ .status = "200 OK", .content_type = "application/json", .body = body };
+        }
         const reuses = if (cfg.loaded_model) |lm| lm.prefix_reuses else 0;
         const toks = if (cfg.loaded_model) |lm| lm.tokens_generated else 0;
         const loads = if (cfg.loaded_model) |lm| lm.disk_loads else 0;
-        const body = try std.fmt.allocPrint(alloc, "{{\"status\":\"ok\",\"engine\":\"q4z\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},\"prefix_reuses\":{d},\"disk_cache_loads\":{d},\"tokens_generated\":{d}}}", .{
+        const body = try std.fmt.allocPrint(alloc, head ++ "\"prefix_reuses\":{d},\"disk_cache_loads\":{d},\"tokens_generated\":{d}}}", .{
             model_id, cfg.model_path != null, cfg.tensors_loaded, reuses, loads, toks,
         });
         return .{ .status = "200 OK", .content_type = "application/json", .body = body };
@@ -798,7 +831,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     }
     if (chatApi(req_line)) |api| {
         const api_now = api;
-        const lm = cfg.loaded_model orelse return .{
+        if (!hasModel(cfg)) return .{
             .status = "503 Service Unavailable",
             .content_type = "application/json",
             .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"No model loaded. Start with: q4z serve --model <checkpoint dir>\"}}"),
@@ -816,15 +849,17 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         defer request_tools = null;
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
-        reseed(cfg, lm, gp.seed);
 
         var usage: responses.Usage = .{};
         const raw_out = if (cfg.tokenizer) |tok| blk: {
             var prompt = try promptIds(alloc, tok, api, req_body, cfg.chat);
             defer prompt.deinit(alloc);
-            var vis = try withImages(alloc, cfg, lm, tok, &prompt);
+            var vis = try withImages(alloc, cfg, tok, &prompt);
             defer if (vis) |*o| o.deinit(alloc);
+            const lm = try sessionFor(cfg, prompt.ids, if (vis) |o| o.images else &.{});
+            defer doneWith(cfg);
             defer lm.images = &.{};
+            reseed(cfg, lm, gp.seed);
             const stop_id = tok.special_to_id.get("<|im_end|>");
             const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample, tok, gp.stops);
             defer alloc.free(gen_ids);
@@ -835,6 +870,9 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             // the prompt already opened the think block, so the reply starts inside it
             break :blk try std.mem.concat(alloc, u8, &.{ if (prompt.thinking) "<think>" else "", cutAtStop(text, gp.stops) });
         } else blk: {
+            const lm = try sessionFor(cfg, &.{1}, &.{});
+            defer doneWith(cfg);
+            reseed(cfg, lm, gp.seed);
             const gen_ids = try generateBuffered(fd, lm, alloc, &.{1}, @min(gp.max_tokens, 16), null, gp.sample, null, &.{});
             defer alloc.free(gen_ids);
             break :blk try std.fmt.allocPrint(alloc, "generated {d} tokens (pass --tokenizer tokenizer.json to decode text)<|im_end|>", .{gen_ids.len});
@@ -1232,10 +1270,9 @@ fn waitForModel(io: std.Io, fd: std.c.fd_t, timeout_ms: u32) enum { locked, time
 
 fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
     const api = chatApi(req);
-    if (api != null and cfg.loaded_model != null and cfg.tokenizer != null and
+    if (api != null and hasModel(cfg) and cfg.tokenizer != null and
         isAllowedLocalOrigin(req) and isAuthorized(cfg, req) and wantsStream(req))
     {
-        const lm = cfg.loaded_model.?;
         const tok = cfg.tokenizer.?;
         const api_now = api.?;
         const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
@@ -1252,11 +1289,16 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
             return;
         };
         defer prompt.deinit(alloc);
-        var vis = withImages(alloc, cfg, lm, tok, &prompt) catch |err| {
+        var vis = withImages(alloc, cfg, tok, &prompt) catch |err| {
             reportChatFailure(fd, api.?, err, false);
             return;
         };
         defer if (vis) |*o| o.deinit(alloc);
+        const lm = sessionFor(cfg, prompt.ids, if (vis) |o| o.images else &.{}) catch |err| {
+            reportChatFailure(fd, api.?, err, false);
+            return;
+        };
+        defer doneWith(cfg);
         defer lm.images = &.{};
         if (prompt.ids.len == 0 or prompt.ids.len >= lm.max_context) {
             reportChatFailure(fd, api.?, if (prompt.ids.len == 0) error.EmptyPrompt else error.ContextTooLong, false);
@@ -1862,6 +1904,43 @@ fn expectSocketResponse(alloc: std.mem.Allocator, cfg: ServerConfig, req: []cons
     try std.testing.expectStringStartsWith(response.items, "HTTP/1.1 ");
     try std.testing.expectStringStartsWith(response.items["HTTP/1.1 ".len..], status);
     try std.testing.expect(std.mem.indexOf(u8, response.items, body_fragment) != null);
+}
+
+test "two clients taking turns each keep their own session, as /health shows" {
+    const alloc = std.testing.allocator;
+    var tok = try fixtureTokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = qwen4.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(qwen4.testdata.model);
+    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    defer model.deinit();
+    var sl = try Slots.init(alloc, &model, .{}, 3, std.math.maxInt(usize));
+    defer sl.deinit();
+    const cfg: ServerConfig = .{ .slots = &sl, .tokenizer = &tok, .max_tokens = 2 };
+    const head = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n{\"messages\":[";
+    const turns = [_][]const u8{
+        "{\"role\":\"user\",\"content\":\"abc\"}]}",
+        "{\"role\":\"user\",\"content\":\"hi hi\"}]}",
+        "{\"role\":\"user\",\"content\":\"abc\"},{\"role\":\"assistant\",\"content\":\"a\"},{\"role\":\"user\",\"content\":\"b\"}]}",
+        "{\"role\":\"user\",\"content\":\"hi hi\"},{\"role\":\"assistant\",\"content\":\"c\"},{\"role\":\"user\",\"content\":\"a\"}]}",
+    };
+    for (turns, 0..) |t, i| {
+        const req = try std.mem.concat(alloc, u8, &.{ head, t });
+        defer alloc.free(req);
+        const r = try handleRequest(alloc, cfg, req);
+        defer alloc.free(r.body);
+        try std.testing.expectEqualStrings("200 OK", r.status);
+        // the second turn of each conversation starts from its first turn's prompt
+        if (i >= 2) try std.testing.expect(sl.sessions[sl.active.?].?.reused_tokens > 0);
+    }
+    try std.testing.expectEqual(@as(u64, 0), sl.evictions);
+    const h = try handleRequest(alloc, cfg, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(h.body);
+    try std.testing.expect(std.mem.indexOf(u8, h.body, "\"slot\":1,\"live\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h.body, "\"slot\":2,\"live\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h.body, "\"prefix_reuses\":2,") != null);
+    (try std.json.parseFromSlice(std.json.Value, alloc, h.body, .{})).deinit();
 }
 
 test "live streams stop on peer close and the fixture session can generate again" {
