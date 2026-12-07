@@ -20,14 +20,16 @@ pub const Cmd = union(enum) {
     retry,
     undo,
     model,
+    history: []const u8, // empty: list; N or an id: continue it
     exit,
     /// a malformed or unknown command, with what to say
     bad: []const u8,
 };
 
 pub const names = [_][]const u8{
-    "/help",  "/clear", "/system", "/think", "/temp",  "/top_p", "/top_k", "/seed", "/max",
-    "/image", "/save",  "/load",   "/stats", "/retry", "/undo",  "/model", "/exit", "/quit",
+    "/help",  "/clear", "/system", "/think", "/temp",  "/top_p", "/top_k", "/seed",    "/max",
+    "/image", "/save",  "/load",   "/stats", "/retry", "/undo",  "/model", "/history", "/exit",
+    "/quit",
 };
 
 pub const help =
@@ -44,6 +46,7 @@ pub const help =
     \\  /retry                sample the last reply again
     \\  /undo                 drop the last exchange
     \\  /model info           model, experts, placement, context
+    \\  /history [N|id]       saved conversations; N or an id continues one
     \\  /exit                 quit (also Ctrl+D)
     \\  keys: Alt+Enter or a trailing \ for a new line, Ctrl+C clears / stops a reply,
     \\        Up/Down history, Tab completes commands; //text sends a line starting with /
@@ -84,6 +87,7 @@ pub fn parse(line: []const u8) ?Cmd {
     if (eq(name, "retry") or eq(name, "regen")) return .retry;
     if (eq(name, "undo")) return .undo;
     if (eq(name, "model")) return .model;
+    if (eq(name, "history")) return .{ .history = arg };
     if (eq(name, "exit") or eq(name, "quit") or eq(name, "q")) return .exit;
     return .{ .bad = "unknown command; /help lists them" };
 }

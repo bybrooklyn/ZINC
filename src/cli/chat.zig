@@ -17,6 +17,7 @@ const cmds = @import("chat/commands.zig");
 const Remote = @import("chat/remote.zig").Remote;
 const running = @import("running.zig");
 const conv_setup = @import("conv_setup.zig");
+const Store = @import("../server/conv_store.zig").Store;
 
 pub const usage_text =
     \\usage: zn chat [--local] [--model DIR] [--experts FILE|none] [--gpu auto|off|N] [--threads N]
@@ -24,10 +25,13 @@ pub const usage_text =
     \\               [--mtp FILE [--spec N]] [--system TEXT] [--think on|off|low|high|xhigh]
     \\               [--temp T] [--top-p P] [--top-k K] [--seed N] [--max-tokens N]
     \\               [--prompt TEXT [--image FILE]] [--show-thinking] [--no-color] [--ascii-only]
+    \\               [--resume [ID]]
     \\  With --prompt, or with stdin piped, it prints one reply and exits (piped stdin is
     \\  appended to --prompt). Otherwise an interactive session: /help lists the commands.
     \\  A running `zn serve` answers if there is one (its port: ZINC_PORT or the config);
     \\  --local, or any engine flag (--model ... --spec), loads the model here instead.
+    \\  Conversations are saved with the server's (~/.zinc/conversations); --resume continues
+    \\  the latest or ID, /history lists them.
     \\
 ;
 
@@ -53,6 +57,8 @@ const Opts = struct {
     ascii_only: bool = false,
     /// --local or an engine flag: load the model in this process
     local: bool = false,
+    /// --resume [ID]: continue a saved conversation ("": the latest)
+    resume_id: ?[]const u8 = null,
 };
 
 fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
@@ -74,6 +80,12 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
             hit = true;
         }
         if (hit) continue;
+        if (std.mem.eql(u8, a, "--resume")) { // its ID is optional
+            const has_id = i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "--");
+            o.resume_id = if (has_id) args[i + 1] else "";
+            i += @intFromBool(has_id);
+            continue;
+        }
         if (i + 1 >= args.len) return null;
         i += 1;
         const v = args[i];
@@ -246,6 +258,11 @@ const Ctx = struct {
         c.disp.width = if (x.out_tty) term.width(1) else 80;
         c.disp.tty = x.out_tty;
         c.notify = true;
+        // saved with the server's conversations (not plain one-shot replies)
+        if (!x.one_shot or x.o.resume_id != null) if (x.arena.create(Store)) |st| {
+            st.* = .{ .io = x.io, .dir = Store.defaultDir(x.arena, x.io, x.home) catch return c };
+            c.store = st;
+        } else |_| {};
         return c;
     }
 
@@ -264,6 +281,7 @@ const Ctx = struct {
             _ = try c.run(cmd);
         };
         c.quiet = false;
+        if (x.o.resume_id) |id| try @import("chat/saved.zig").resumeFrom(c, id);
 
         if (x.one_shot) {
             if (x.o.image) |path| {
@@ -306,6 +324,7 @@ test {
     _ = @import("chat/display.zig");
     _ = @import("chat/commands.zig");
     _ = @import("chat/convo.zig");
+    _ = @import("chat/saved.zig");
     _ = @import("chat/chat_test.zig");
     _ = @import("chat/remote.zig");
     _ = @import("running.zig");

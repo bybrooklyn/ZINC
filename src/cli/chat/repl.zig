@@ -12,6 +12,8 @@ const Display = @import("display.zig").Display;
 const stats_line = @import("stats.zig");
 const Renderer = @import("render.zig").Renderer;
 const Convo = convo_zig.Convo;
+const saved = @import("saved.zig");
+const Store = @import("../../server/conv_store.zig").Store;
 
 pub const Info = struct {
     model: []const u8 = "",
@@ -70,6 +72,11 @@ pub const Chat = struct {
     quiet: bool = false,
     /// a desktop notification after replies over notify.min_ns
     notify: bool = false,
+    /// The conversation store (saved.zig); null: nothing is saved.
+    store: ?*Store = null,
+    conv_id: ?[]u8 = null,
+    conv_title: []const u8 = "",
+    conv_created: i64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, eng: Backend, out: *std.Io.Writer, color: bool) Chat {
         return .{ .gpa = gpa, .io = io, .eng = eng, .convo = .init(gpa), .disp = .{ .out = out, .io = io, .color = color }, .log = out, .log_color = color };
@@ -78,6 +85,19 @@ pub const Chat = struct {
     pub fn deinit(c: *Chat) void {
         if (c.image) |img| c.gpa.free(img.b64);
         c.convo.deinit();
+        c.newConversation();
+    }
+
+    /// The next save starts a new stored conversation.
+    pub fn newConversation(c: *Chat) void {
+        if (c.conv_id) |id| c.gpa.free(id);
+        if (c.conv_title.len > 0) c.gpa.free(c.conv_title);
+        c.conv_id = null;
+        c.conv_title = "";
+    }
+
+    fn save(c: *Chat) !void {
+        saved.persist(c) catch |e| try c.fail("not saved: {s}", .{@errorName(e)});
     }
 
     pub fn note(c: *Chat, comptime fmt: []const u8, args: anytype) !void {
@@ -147,6 +167,7 @@ pub const Chat = struct {
         defer r.deinit(c.gpa);
         try c.disp.end();
         try c.convo.add(.{ .role = .assistant, .content = r.text, .reasoning = r.reasoning });
+        try c.save();
         try c.status(r.stats);
         const took = r.stats.prefill_ns + r.stats.decode_ns;
         if (c.notify and took > notify.min_ns) {
@@ -178,6 +199,7 @@ pub const Chat = struct {
             .bad => |msg| try c.fail("{s}", .{msg}),
             .clear => {
                 try c.convo.clear();
+                c.newConversation();
                 try c.note("new conversation", .{});
             },
             .system => |s| {
@@ -230,6 +252,7 @@ pub const Chat = struct {
                     try c.fail("{s} is not a saved conversation", .{path});
                     return true;
                 };
+                c.newConversation();
                 try c.note("loaded {d} messages", .{c.convo.msgs.items.len});
             },
             .stats => try c.stats(),
@@ -247,9 +270,11 @@ pub const Chat = struct {
                     dropped += 1;
                     if (m.role == .user) break;
                 }
+                if (dropped > 0 and c.conv_id != null) try c.save();
                 try c.note("{s}", .{if (dropped > 0) "dropped the last exchange" else "nothing to undo"});
             },
             .model => try c.model(),
+            .history => |arg| try saved.history(c, arg),
         }
         const setting = cmd == .temp or cmd == .top_p or cmd == .top_k or cmd == .seed or cmd == .max or (cmd == .think and cmd.think != null);
         if (setting and !c.quiet)
