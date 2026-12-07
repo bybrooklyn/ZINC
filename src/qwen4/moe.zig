@@ -293,10 +293,19 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
             expertBp(j.c, j.bp, j.sel[i], j.aq, j.sum, j.scale, j.st.moe_gu[i * 2 * j.c.moe_inter ..][0 .. 2 * j.c.moe_inter], j.st.moe_y[i * j.c.hidden_size ..][0..j.c.hidden_size]);
         }
     };
-    var job: Job = .{ .c = c, .st = st, .bp = bp, .sel = sel, .aq = aq[0..H], .sum = sum[0 .. H / 128], .scale = scale };
     // (timed by the caller, moe.step)
+    if (parts == null) parts = if (std.c.getenv("Q4Z_EXPERT_PARTS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4 else 4;
+    if (parts.? > 1) {
+        // each expert's rows in parts: 8 * parts tasks a phase, so every thread gets work
+        bpx.experts(st.pool, bp, sel, aq[0..H], sum[0 .. H / 128], scale, c.moe_inter, H, parts.?, st.moe_gu[0 .. sel.len * 2 * c.moe_inter], st.moe_y[0 .. sel.len * H]);
+        return;
+    }
+    var job: Job = .{ .c = c, .st = st, .bp = bp, .sel = sel, .aq = aq[0..H], .sum = sum[0 .. H / 128], .scale = scale };
     if (st.pool) |pl| pl.run(sel.len, &job, Job.work) else for (0..sel.len) |i| Job.work(&job, i);
 }
+
+/// Row ranges per expert in decode (Q4Z_EXPERT_PARTS; 1 = one task an expert, as before).
+var parts: ?usize = null;
 
 /// One expert: y = down(silu(gate) * up) with int8 activations.
 fn expertBp(c: *const Config, bp: bpx.Layer, e: u32, aq: []const i8, sum: []const i32, scale: f32, gu: []f32, y: []f32) void {

@@ -408,3 +408,134 @@ test "bitplane rows unpack to the codes that were packed" {
         try std.testing.expectEqualSlices(u8, &codes[r], &got);
     }
 }
+
+/// Row tiles [t0, t1) of a BP3 matrix as a matrix of its own (rows are stored in 8-row tiles).
+pub fn bp3Tiles(m: *const bp3.Bp3Matrix, t0: usize, t1: usize) bp3.Bp3Matrix {
+    var v = m.*;
+    v.rows = (t1 - t0) * 8;
+    v.n_row_tiles = t1 - t0;
+    v.planes = m.planes + t0 * m.n_groups * bp3.tile_bytes;
+    v.scales_f16 = m.scales_f16 + t0 * m.n_groups * 8;
+    if (m.zeros_f16) |z| v.zeros_f16 = z + t0 * m.n_groups * 8;
+    return v;
+}
+
+/// Row tiles [t0, t1) of a Q4 matrix.
+pub fn q4Tiles(m: *const q4.Q4Matrix, t0: usize, t1: usize) q4.Q4Matrix {
+    var v = m.*;
+    v.rows = (t1 - t0) * 8;
+    v.n_row_tiles = t1 - t0;
+    v.nibbles = m.nibbles + t0 * m.n_groups * q4.tile_bytes;
+    v.scales_f16 = m.scales_f16 + t0 * m.n_groups * 8;
+    if (m.zeros_f16) |z| v.zeros_f16 = z + t0 * m.n_groups * 8;
+    return v;
+}
+
+/// One token through the experts `sel`: y[i] = down_i(silu(gate_i) * up_i)(x), x given as
+/// int8 (aq, sum, scale). Each expert's rows are split in `parts` row ranges, so 8 experts
+/// make 8 * parts tasks per phase: every thread gets work, and one slow thread no longer
+/// holds up the layer. gu is [sel][2I], y is [sel][H].
+pub fn experts(pool: ?*Pool, l: Layer, sel: []const u32, aq: []const i8, sum: []const i32, scale: f32, inter: usize, hidden: usize, parts: usize, gu: []f32, y: []f32) void {
+    const Job = struct {
+        l: Layer,
+        sel: []const u32,
+        aq: []const i8,
+        sum: []const i32,
+        scale: f32,
+        I: usize,
+        H: usize,
+        parts: usize,
+        gu: []f32,
+        y: []f32,
+        fn range(nt: usize, np: usize, part: usize) [2]usize {
+            return .{ part * nt / np, (part + 1) * nt / np };
+        }
+        fn gateUp(p: *anyopaque, i: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            const e = i / j.parts;
+            const m = &j.l.gu[j.sel[e]];
+            const t = range(m.n_row_tiles, j.parts, i % j.parts);
+            if (t[0] == t[1]) return;
+            const v = bp3Tiles(m, t[0], t[1]);
+            gemvGateUp(&v, j.aq, j.sum, j.scale, j.gu[e * 2 * j.I + t[0] * 8 ..][0 .. (t[1] - t[0]) * 8]);
+        }
+        fn down(p: *anyopaque, i: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            const e = i / j.parts;
+            const m = &j.l.dn[j.sel[e]];
+            const t = range(m.n_row_tiles, j.parts, i % j.parts);
+            if (t[0] == t[1]) return;
+            // each part redoes the expert's activation (I values): nothing shared, no barrier
+            const g = j.gu[e * 2 * j.I ..][0 .. 2 * j.I];
+            var act: [8192]f32 = undefined;
+            for (act[0..j.I], g[0..j.I], g[j.I..]) |*a, gv, u| a.* = @import("math.zig").silu(gv) * u;
+            var aq2: [8192]i8 align(64) = undefined;
+            var sum2: [64]i32 = undefined;
+            const s2 = quantAct(act[0..j.I], aq2[0..j.I], sum2[0 .. j.I / G]);
+            const v = q4Tiles(m, t[0], t[1]);
+            gemvDown(&v, aq2[0..j.I], sum2[0 .. j.I / G], s2, j.y[e * j.H + t[0] * 8 ..][0 .. (t[1] - t[0]) * 8]);
+        }
+    };
+    var job: Job = .{ .l = l, .sel = sel, .aq = aq, .sum = sum, .scale = scale, .I = inter, .H = hidden, .parts = parts, .gu = gu, .y = y };
+    const n = sel.len * parts;
+    if (pool) |pl| pl.run(n, &job, Job.gateUp) else for (0..n) |i| Job.gateUp(&job, i);
+    if (pool) |pl| pl.run(n, &job, Job.down) else for (0..n) |i| Job.down(&job, i);
+}
+
+test "experts split into row ranges give exactly the whole-matrix result" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(11);
+    const rnd = prng.random();
+    const H = 256;
+    const I = 128;
+    const E = 3;
+    const Mat = @import("mat.zig").Mat;
+    var gus: [E]bp3.Bp3Matrix = undefined;
+    var dns: [E]q4.Q4Matrix = undefined;
+    for (0..E) |e| {
+        const wg = try a.alloc(f32, 2 * I * H);
+        for (wg) |*v| v.* = rnd.floatNorm(f32);
+        const wd = try a.alloc(f32, H * I);
+        for (wd) |*v| v.* = rnd.floatNorm(f32);
+        const gd = try a.alloc(u8, 2 * I / 8 * (H / G) * bp3.tile_bytes);
+        const gs = try a.alloc(u16, 2 * I * (H / G));
+        _ = quantExpert(null, .{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 3, null, gd, gs);
+        const dd = try a.alloc(u8, H / 8 * (I / G) * q4.tile_bytes);
+        const ds = try a.alloc(u16, H * (I / G));
+        _ = quantExpert(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, dd, ds);
+        gus[e] = .{ .rows = 2 * I, .cols = H, .n_groups = H / G, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null };
+        dns[e] = .{ .rows = H, .cols = I, .n_groups = I / G, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null };
+    }
+    const l: Layer = .{ .gu = &gus, .dn = &dns };
+    const x = try a.alloc(f32, H);
+    for (x) |*v| v.* = rnd.floatNorm(f32);
+    var aq: [H]i8 align(64) = undefined;
+    var sum: [H / G]i32 = undefined;
+    const scale = quantAct(x, &aq, &sum);
+    const sel = [_]u32{ 2, 0 };
+    // reference: whole matrices, as moe.expertBp does
+    var want: [sel.len * H]f32 = undefined;
+    for (sel, 0..) |e, i| {
+        var gu: [2 * I]f32 = undefined;
+        gemvGateUp(&gus[e], &aq, &sum, scale, &gu);
+        var act: [I]f32 = undefined;
+        for (&act, gu[0..I], gu[I..]) |*o, g, u| o.* = @import("math.zig").silu(g) * u;
+        var aq2: [I]i8 align(64) = undefined;
+        var sum2: [I / G]i32 = undefined;
+        const s2 = quantAct(&act, &aq2, &sum2);
+        gemvDown(&dns[e], &aq2, &sum2, s2, want[i * H ..][0..H]);
+    }
+    const pool = try Pool.create(gpa, std.testing.io, 4);
+    defer pool.destroy();
+    for ([_]?*Pool{ null, pool }) |pl| {
+        for ([_]usize{ 1, 3, 4 }) |parts| {
+            var gu: [sel.len * 2 * I]f32 = undefined;
+            var got: [sel.len * H]f32 = undefined;
+            experts(pl, l, &sel, &aq, &sum, scale, I, H, parts, &gu, &got);
+            try std.testing.expectEqualSlices(f32, &want, &got);
+        }
+    }
+}
