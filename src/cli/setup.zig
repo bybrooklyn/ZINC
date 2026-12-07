@@ -243,16 +243,24 @@ pub fn smokeTest(io: std.Io, a: std.mem.Allocator, data_dir: []const u8, out: *s
 }
 
 /// The first question: set up here or in the browser.
-pub fn whereAsk(ask: Ask, out: *std.Io.Writer) !void {
-    if (ask.auto or !ask.tty) return;
+/// True: the browser was picked (the caller hands over to `zn setup --web`).
+pub fn whereAsk(ask: Ask, out: *std.Io.Writer) !bool {
+    if (ask.auto or !ask.tty) return false;
     try out.writeAll("Set up here in the terminal or in the browser? [T/b]: ");
     try out.flush();
     var buf: [16]u8 = undefined;
     const ans = ask.line(&buf);
-    if (ans.len == 0 or (ans[0] != 'b' and ans[0] != 'B')) return;
-    // TODO: start `zn serve` in setup mode and open the web wizard once its --web hook
-    // is on main (another change builds it); until then the terminal path runs.
-    try out.writeAll("  the browser setup is not in this build yet; continuing here\n\n");
+    return ans.len > 0 and (ans[0] == 'b' or ans[0] == 'B');
+}
+
+/// Replace this process with `zn setup --web` (the browser wizard); returns only on failure.
+pub fn execWeb(out: *std.Io.Writer) !void {
+    try out.writeAll("  starting the browser setup...\n");
+    try out.flush();
+    const argv = [_:null]?[*:0]const u8{ "zn", "setup", "--web", null };
+    const envp: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    _ = std.c.execve("/proc/self/exe", &argv, envp);
+    try out.writeAll("  could not start it; continuing here\n\n");
     try out.flush();
 }
 
@@ -282,10 +290,9 @@ test "browser or terminal, then Claude Code: answers from a pipe" {
     _ = std.c.close(fds[1]);
     var log: std.Io.Writer.Allocating = .init(arena.allocator());
     const ask: Ask = .{ .fd = fds[0], .tty = true };
-    try whereAsk(ask, &log.writer);
+    try std.testing.expect(try whereAsk(ask, &log.writer));
     try claudeStep(arena.allocator(), ask, &log.writer);
     const t = log.written();
-    try std.testing.expect(std.mem.indexOf(u8, t, "continuing here") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "zn claude -p \"say hi\"") != null);
 }
 

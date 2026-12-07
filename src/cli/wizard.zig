@@ -174,7 +174,7 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bo
     try out.print("\x1b[1;36mzinc setup\x1b[0m\n", .{});
     var ask = setup.Ask.open();
     ask.auto = auto;
-    if (!list_only) try setup.whereAsk(ask, out);
+    if (!list_only and try setup.whereAsk(ask, out)) try setup.execWeb(out);
     try out.print("\x1b[1mHardware\x1b[0m\n", .{});
     try out.print("  RAM:  {d:.1} GiB\n", .{ram_gib});
     try out.print("  nvcc: {s}\n", .{nvcc orelse "not found (using built-in per-gen CUDA PTX via libcuda.so.1)"});
