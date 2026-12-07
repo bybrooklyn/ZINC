@@ -1,0 +1,146 @@
+//! Resident cache of PLE n-gram rows, as stored (BF16 or a row codec's bytes), keyed by
+//! global row id. 8-way set associative, a spin lock and a clock hand a set. Memory is
+//! anonymous and committed as slots fill, so the budget is a ceiling.
+const std = @import("std");
+
+const ways = 8;
+const ref_bit: u64 = 1 << 63;
+
+const Set = struct {
+    lock: std.atomic.Value(u32) = .init(0),
+    hand: u32 = 0,
+    tags: [ways]u64 = @splat(0), // row id + 1 (0: empty), ref_bit when used since the hand passed
+
+    fn acquire(s: *Set) void {
+        var spins: usize = 0;
+        while (s.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            spins += 1;
+            if (spins % 64 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        }
+    }
+    fn release(s: *Set) void {
+        s.lock.store(0, .release);
+    }
+    fn find(s: *const Set, tag: u64) ?usize {
+        for (s.tags, 0..) |t, w| if (t & ~ref_bit == tag) return w;
+        return null;
+    }
+};
+
+pub const RowCache = struct {
+    sets: []Set,
+    data: []align(std.heap.page_size_min) u8, // [sets * ways * row_bytes]
+    row_bytes: usize,
+    src: usize, // identifies the table the rows came from (ple.cacheSrc)
+    hits: std.atomic.Value(u64) = .init(0),
+    misses: std.atomic.Value(u64) = .init(0),
+
+    /// A cache of at most `budget` bytes of `row_bytes` rows; null if it holds no set.
+    pub fn create(budget: usize, row_bytes: usize, src: usize) !?*RowCache {
+        const per_set = ways * row_bytes + @sizeOf(Set);
+        const want = budget / per_set;
+        if (want == 0 or row_bytes == 0) return null;
+        const n_sets = std.math.floorPowerOfTwo(usize, want);
+        // zeroed anonymous maps (an empty Set is all zero), committed as touched
+        const sm = try anon(n_sets * @sizeOf(Set));
+        errdefer std.posix.munmap(sm);
+        const dm = try anon(n_sets * ways * row_bytes);
+        errdefer std.posix.munmap(dm);
+        const c = try std.heap.page_allocator.create(RowCache);
+        const sets: [*]Set = @ptrCast(sm.ptr);
+        c.* = .{ .sets = sets[0..n_sets], .data = dm, .row_bytes = row_bytes, .src = src };
+        return c;
+    }
+
+    pub fn destroy(c: *RowCache) void {
+        std.posix.munmap(c.data);
+        std.posix.munmap(@alignCast(std.mem.sliceAsBytes(c.sets)));
+        std.heap.page_allocator.destroy(c);
+    }
+
+    pub fn bytes(c: *const RowCache) usize {
+        return c.data.len + c.sets.len * @sizeOf(Set);
+    }
+
+    fn anon(len: usize) ![]align(std.heap.page_size_min) u8 {
+        return std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    }
+
+    fn setOf(c: *const RowCache, r: usize) usize {
+        const h = (@as(u64, r) +% 1) *% 0x9E3779B97F4A7C15;
+        return @intCast((h >> 32) & (c.sets.len - 1));
+    }
+
+    fn slot(c: *const RowCache, si: usize, w: usize) []u8 {
+        return c.data[(si * ways + w) * c.row_bytes ..][0..c.row_bytes];
+    }
+
+    /// Row r into out (row_bytes); false if not cached.
+    pub fn get(c: *RowCache, r: usize, out: []u8) bool {
+        const si = c.setOf(r);
+        const s = &c.sets[si];
+        s.acquire();
+        const w = s.find(@as(u64, r) + 1) orelse {
+            s.release();
+            _ = c.misses.fetchAdd(1, .monotonic);
+            return false;
+        };
+        s.tags[w] |= ref_bit;
+        @memcpy(out, c.slot(si, w));
+        s.release();
+        _ = c.hits.fetchAdd(1, .monotonic);
+        return true;
+    }
+
+    pub fn has(c: *RowCache, r: usize) bool {
+        const s = &c.sets[c.setOf(r)];
+        s.acquire();
+        defer s.release();
+        return s.find(@as(u64, r) + 1) != null;
+    }
+
+    /// Cache row r's bytes, evicting the set's first unused row past the hand.
+    pub fn put(c: *RowCache, r: usize, row: []const u8) void {
+        const tag = @as(u64, r) + 1;
+        const si = c.setOf(r);
+        const s = &c.sets[si];
+        s.acquire();
+        defer s.release();
+        if (s.find(tag) != null) return;
+        const w = while (true) {
+            const h = s.hand;
+            s.hand = (h + 1) % ways;
+            if (s.tags[h] & ref_bit == 0) break h;
+            s.tags[h] &= ~ref_bit;
+        };
+        s.tags[w] = tag;
+        @memcpy(c.slot(si, w), row);
+    }
+};
+
+test "rows come back as put; a tiny cache evicts" {
+    const t = std.testing;
+    const c = (try RowCache.create(2 * (ways * 4 + @sizeOf(Set)), 4, 0)).?;
+    defer c.destroy();
+    try t.expectEqual(@as(usize, 2), c.sets.len);
+    var buf: [4]u8 = undefined;
+    try t.expect(!c.get(5, &buf));
+    for (0..100) |r| c.put(r, std.mem.asBytes(&@as(u32, @intCast(r * 3))));
+    var n: usize = 0;
+    for (0..100) |r| if (c.get(r, &buf)) {
+        n += 1;
+        try t.expectEqual(@as(u32, @intCast(r * 3)), std.mem.bytesToValue(u32, &buf));
+    };
+    try t.expectEqual(@as(usize, 2 * ways), n); // full, every row it has is right
+    // after one sweep clears the read marks, a row read between inserts stays
+    const keep = for (100..1000) |r| {
+        if (c.setOf(r) == 0) break r;
+    } else unreachable;
+    c.put(keep, &buf);
+    for (1000..3000) |r| if (c.setOf(r) == 0) {
+        _ = c.get(keep, &buf);
+        c.put(r, &buf);
+        try t.expect(c.has(keep));
+    };
+    try t.expect((try RowCache.create(10, 4, 0)) == null);
+}

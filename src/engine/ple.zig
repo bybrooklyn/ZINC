@@ -10,6 +10,8 @@ const silu = math.silu;
 const dot = math.dot;
 const groupRms = math.groupRms;
 const rowq = @import("../quant/rowq.zig");
+pub const RowCache = @import("ple_cache.zig").RowCache;
+pub const Ahead = @import("ple_ahead.zig").Ahead;
 
 pub const Ple = struct {
     shards: []const Mat, // each [rows_per_shard, row_dim]; global row r lives in shard r / rows_per_shard
@@ -29,9 +31,45 @@ pub const Ple = struct {
     kernel: usize,
     dilation: usize,
     recode: ?rowq.Codec = null, // BF16 rows go through this codec as read (setRecode)
+    cache: ?*RowCache = null, // rows as stored, when attachCache made one for these tables
+    ahead: ?*Ahead = null, // decode's read-ahead threads (prefetch)
 };
 
 const max_recode_bytes = 4096;
+pub const max_row_bytes = 4096;
+
+/// What a cache's rows were read from: the first shard's or table's address.
+pub fn cacheSrc(p: *const Ple) usize {
+    if (p.tables.len != 0) return @intFromPtr(p.tables[0].data.ptr);
+    return if (p.shards.len != 0) @intFromPtr(p.shards[0].data.ptr) else 0;
+}
+
+fn storedBytes(p: *const Ple) usize {
+    if (p.tables.len != 0) return p.tables[0].codec.rowBytes(p.row_dim);
+    return p.shards[0].rowBytes();
+}
+
+/// A row cache of up to `budget` bytes and decode's read-ahead threads for p, after its
+/// tables are final (the cache is tied to them). Undo with release.
+pub fn attachCache(io: std.Io, c: *const Config, p: *Ple, budget: usize) !void {
+    release(p);
+    if (storedBytes(p) > max_row_bytes) return;
+    p.cache = try RowCache.create(budget, storedBytes(p), cacheSrc(p));
+    p.ahead = try Ahead.create(io, c, p);
+}
+
+pub fn release(p: *Ple) void {
+    if (p.ahead) |a| a.destroy();
+    if (p.cache) |cc| cc.destroy();
+    p.ahead = null;
+    p.cache = null;
+}
+
+/// p's cache if it holds p's tables' rows (a copy of a Ple given other tables keeps it).
+pub fn cacheOf(p: *const Ple) ?*RowCache {
+    const cc = p.cache orelse return null;
+    return if (cc.src == cacheSrc(p)) cc else null;
+}
 
 /// BF16 rows are encoded with `codec` and decoded again as read: the values a package with
 /// that codec's tables gives, without building one (ZINC_PLE_CODEC). Null turns it off.
@@ -119,11 +157,28 @@ pub fn rowBytes(p: *const Ple, r: usize) []const u8 {
     return p.shards[s].rowsView(r % p.rows_per_shard, 1).data;
 }
 
-/// Global row r of the n-gram table, decoded.
+/// Global row r of the n-gram table, decoded; through the row cache if there is one (not
+/// with a weight probe, which must see every row).
 fn readRow(st: *const State, p: *const Ple, r: usize, out: []f32) void {
     const s = r / p.rows_per_shard;
+    if (st.weight_probe == null) if (cacheOf(p)) |cc| {
+        var buf: [max_row_bytes]u8 align(16) = undefined;
+        const raw = buf[0..cc.row_bytes];
+        if (!cc.get(r, raw)) {
+            @memcpy(raw, rowBytes(p, r));
+            cc.put(r, raw);
+        }
+        if (p.tables.len != 0) return rowq.decodeRow(p.tables[0].codec, raw, out);
+        const one: Mat = .{ .enc = p.shards[s].enc, .rows = 1, .cols = p.row_dim, .data = raw };
+        one.row(0, out);
+        return recodeRow(p, out);
+    };
     if (p.tables.len != 0) return p.tables[s].row(r % p.rows_per_shard, out);
     st.weightRow(p.shards[s], r % p.rows_per_shard, out);
+    recodeRow(p, out);
+}
+
+fn recodeRow(p: *const Ple, out: []f32) void {
     const cd = p.recode orelse return;
     var buf: [max_recode_bytes]u8 = undefined;
     const raw = buf[0..cd.rowBytes(out.len)];
@@ -184,8 +239,10 @@ pub fn freeTables(gpa: std.mem.Allocator, ts: []const rowq.Table) void {
 }
 
 /// Start reading `token`'s rows (it has not joined the history yet). Called before the
-/// first layers run, so the disk reads overlap them instead of stalling the PLE layer.
+/// first layers run, so the disk reads overlap them instead of stalling the PLE layer:
+/// on p's read-ahead threads, else by madvise(WILLNEED).
 pub fn prefetch(c: *const Config, p: *const Ple, ps: *const PleState, token: u32) void {
+    if (p.ahead) |a| if (a.p == p and cacheOf(p) != null) return a.post(ps.hist, token);
     var it = RowIds.init(c, p, ps.hist, token);
     while (it.next()) |r| {
         if (p.tables.len != 0) {
@@ -265,4 +322,6 @@ pub fn core(c: *const Config, p: *const Ple, ps: *PleState, streams: []f32, key:
 
 test {
     _ = @import("ple_test.zig");
+    _ = @import("ple_cache.zig");
+    _ = @import("ple_cache_test.zig");
 }

@@ -304,6 +304,7 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
+        for (self.layers) |*l| if (l.ple) |*p| ple.release(p); // threads read the mappings
         self.arena.deinit();
         self.* = undefined;
     }
