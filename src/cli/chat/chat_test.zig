@@ -118,3 +118,33 @@ test "chat turns on the tiny model reuse the prefix; retry, undo, stop, save and
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "no vision encoder") != null);
     try std.testing.expect(!try c.line("/exit"));
 }
+
+test "Ctrl+C during a speculative reply ends it normally" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.lookup = try engine.spec.Lookup.init(gpa, 4, .{});
+    var tok = try tinyTokenizer(arena_state.allocator());
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 32, .keep = 0 };
+    defer eng.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var c = Chat.init(gpa, std.testing.io, &eng, &out.writer, false);
+    defer c.deinit();
+    try std.testing.expect(try c.line("/temp 0"));
+    for ([_]usize{ 1, 4 }) |at| {
+        var stop: Stopper = .{ .at = at };
+        c.disp.poll = .{ .ctx = &stop, .f = Stopper.f };
+        try std.testing.expect(try c.line("tell me more"));
+        try std.testing.expect(eng.last.tokens < at);
+        try std.testing.expectEqual(@as(?@import("convo.zig").Role, .assistant), if (c.convo.last()) |m| m.role else null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "error") == null);
+}
