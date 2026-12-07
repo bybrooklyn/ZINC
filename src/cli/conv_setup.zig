@@ -9,7 +9,7 @@ const Store = @import("../engine/conv_store.zig").Store;
 pub const default_budget_gb = 20;
 pub const default_idle_min = 5;
 
-/// States are keyed to these weights, the experts file and the PLE codec.
+/// States are keyed to these weights, the experts file and the PLE codec and hot rows.
 pub fn variant(ckpt: *const engine.Checkpoint, model: *const engine.Model, xbytes: []const u8) u64 {
     var vh = std.hash.Wyhash.init(engine.xfile.fingerprint(model));
     vh.update(xbytes[0..@min(xbytes.len, 4096)]);
@@ -17,6 +17,7 @@ pub fn variant(ckpt: *const engine.Checkpoint, model: *const engine.Model, xbyte
     for (model.layers) |*l| if (l.ple) |p| {
         const ext = if (p.tables.len != 0 and !load.isPackage(ckpt)) p.tables[0].codec else null;
         if (p.recode orelse ext) |c| vh.update(@tagName(c));
+        if (ext != null) vh.update(std.mem.asBytes(&p.tables[0].hot.len)); // hot rows
     };
     return vh.final();
 }

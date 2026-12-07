@@ -336,4 +336,5 @@ test {
     _ = @import("ple_test.zig");
     _ = @import("ple_cache.zig");
     _ = @import("ple_cache_test.zig");
+    _ = @import("ple_extract_test.zig");
 }

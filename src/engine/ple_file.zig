@@ -1,6 +1,7 @@
 //! An uncompressed copy of the PLE n-gram table (`zn ple-extract`): a 4 KiB header, then
-//! every shard's rows in order, as BF16 or in a row codec. The checkpoint's copy sits on
-//! zstd-compressed btrfs, where each missed row decompresses up to 128 KB.
+//! every shard's rows in order, as BF16 or in a row codec, then the hot rows' BF16 side
+//! rows (rowq.markHot). The checkpoint's copy sits on zstd-compressed btrfs, where each
+//! missed row decompresses up to 128 KB.
 const std = @import("std");
 const ple = @import("ple.zig");
 const Mat = @import("mat.zig").Mat;
@@ -18,7 +19,48 @@ pub const Header = extern struct {
     rows_per_shard: u64,
     row_dim: u64,
     row_bytes: u64,
+    // zero in files from before these
+    n_hot: u64 = 0,
+    hot_hash: u64 = 0, // ple_hot.hash of the hot ids
+    pending: u64 = 0, // while written: 1 + rows done (resume there); 0 when complete
+
+    /// The same rows in the same encoding (hot rows and progress aside).
+    pub fn sameRows(a: Header, b: Header) bool {
+        var x = a;
+        var y = b;
+        x.n_hot = 0;
+        x.hot_hash = 0;
+        x.pending = 0;
+        y.n_hot = 0;
+        y.hot_hash = 0;
+        y.pending = 0;
+        return std.meta.eql(x, y);
+    }
+
+    pub fn rows(h: Header) u64 {
+        return h.n_shards * h.rows_per_shard;
+    }
+
+    /// Bytes of the whole file.
+    pub fn fileBytes(h: Header) u64 {
+        return header_size + h.rows() * h.row_bytes + h.n_hot * 2 * h.row_dim;
+    }
+
+    pub fn hotOffset(h: Header) u64 {
+        return header_size + h.rows() * h.row_bytes;
+    }
+
+    pub fn codecOf(h: Header) ?rowq.Codec {
+        if (h.codec == 0) return null;
+        return std.enums.fromInt(rowq.Codec, h.codec - 1);
+    }
 };
+
+pub fn read(bytes: []const u8) ?Header {
+    if (bytes.len < @sizeOf(Header)) return null;
+    const h = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
+    return if (std.mem.eql(u8, &h.magic, "ZPLE") and h.version == 1) h else null;
+}
 
 pub fn codecId(codec: ?rowq.Codec) u32 {
     return if (codec) |c| @as(u32, @backingInt(c)) + 1 else 0;
@@ -60,15 +102,16 @@ pub fn path(a: std.mem.Allocator, dir: []const u8, fp: u64, codec: ?rowq.Codec) 
 }
 
 /// Point p (BF16 shards from the checkpoint) at `bytes`, a mapped extract of it with
-/// header `want`. Arrays come from `a`. error.Mismatch if the file is for other rows.
+/// header `want` (hot rows aside). Arrays come from `a`. error.Mismatch if the file is
+/// for other rows or unfinished.
 pub fn use(a: std.mem.Allocator, p: *ple.Ple, bytes: []const u8, want: Header) !void {
     if (bytes.len < header_size) return error.Mismatch;
-    const h = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
-    if (!std.meta.eql(h, want)) return error.Mismatch;
+    const h = read(bytes) orelse return error.Mismatch;
+    if (!h.sameRows(want) or h.pending != 0 or bytes.len != h.fileBytes()) return error.Mismatch;
     const per = h.rows_per_shard * h.row_bytes;
-    if (bytes.len != header_size + h.n_shards * per) return error.Mismatch;
     const body = bytes[header_size..];
     if (h.codec == 0) {
+        if (h.n_hot != 0) return error.Mismatch;
         const shards = try a.alloc(Mat, h.n_shards);
         for (shards, 0..) |*m, s| {
             m.* = .{ .enc = p.shards[0].enc, .rows = h.rows_per_shard, .cols = h.row_dim, .data = body[s * per ..][0..per] };
@@ -78,10 +121,12 @@ pub fn use(a: std.mem.Allocator, p: *ple.Ple, bytes: []const u8, want: Header) !
         p.shards = shards;
         return;
     }
-    const codec: rowq.Codec = @fromBackingInt(@intCast(h.codec - 1));
+    const codec = h.codecOf() orelse return error.Mismatch;
+    const hot = bytes[h.hotOffset()..];
     const ts = try a.alloc(rowq.Table, h.n_shards);
     for (ts, 0..) |*t, s| {
         t.* = rowq.Table.init(codec, h.rows_per_shard, h.row_dim, body[s * per ..][0..per]) catch return error.Mismatch;
+        t.hot = hot;
         t.randomAccess();
         @import("filemap.zig").droppable(t.data);
     }

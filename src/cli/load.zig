@@ -91,9 +91,14 @@ fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
     };
 }
 
-/// The codec ZINC_PLE_CODEC asks for (null: BF16 or unset).
-fn envCodec() ?rowq.Codec {
-    return rowq.Codec.parse(std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse return null));
+/// The extracts to look for, best first: ZINC_PLE_CODEC's codec (bf16: BF16 only), else
+/// q8 (q8g32), then BF16.
+fn extractCodecs(buf: *[2]?rowq.Codec) []const ?rowq.Codec {
+    const v = std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse "");
+    buf.* = .{ .q8g32, null };
+    if (v.len == 0) return buf;
+    buf[0] = rowq.Codec.parse(v);
+    return buf[0..1];
 }
 
 /// Where `zn ple-extract` writes: ~/.zinc/cache/ple.
@@ -103,13 +108,14 @@ pub fn pleDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
 }
 
 /// Read the n-gram rows from an uncompressed extract (`zn ple-extract`) when there is one
-/// for these rows in the codec asked for.
+/// for these rows (extractCodecs).
 fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, out: *std.Io.Writer) !void {
-    const codec = envCodec();
+    var buf: [2]?rowq.Codec = undefined;
+    const codecs = extractCodecs(&buf);
     const dir = pleDir(io, arena) catch return;
     std.Io.Dir.cwd().access(io, dir, .{}) catch return; // (the fingerprint reads 16 rows)
-    for (m.layers) |*l| if (l.ple) |*p| {
-        if (p.tables.len != 0) continue;
+    for (m.layers) |*l| if (l.ple) |*p| for (codecs) |codec| {
+        if (p.tables.len != 0) break;
         const want = ple_file.header(p, codec);
         const path = try ple_file.path(arena, dir, want.fingerprint, codec);
         std.Io.Dir.cwd().access(io, path, .{}) catch continue;
@@ -121,7 +127,8 @@ fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m:
             try out.print("zn: PLE extract '{s}' does not fit ({s}); reading the checkpoint\n", .{ path, @errorName(e) });
             continue;
         };
-        try out.print("zn: PLE rows from {s}\n", .{path});
+        try out.print("zn: PLE rows from {s}{s}\n", .{ path, if (p.tables.len != 0 and p.tables[0].hot.len != 0) " (hot rows BF16)" else "" });
+        break;
     };
 }
 

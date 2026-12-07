@@ -8,14 +8,14 @@ const px = @import("ple_extract.zig");
 const rowq = @import("../quant/rowq.zig");
 const tiny = @import("testdata.zig");
 
-const Fixture = struct {
+pub const Fixture = struct {
     ckpt: model_zig.Checkpoint,
     model: model_zig.Model,
     st: model_zig.State,
     pool: *model_zig.Pool,
     seq: [96]u32,
 
-    fn init(f: *Fixture) !void {
+    pub fn init(f: *Fixture) !void {
         const gpa = testing.allocator;
         f.ckpt = model_zig.Checkpoint.init(gpa);
         try f.ckpt.addSafetensors(tiny.model);
@@ -27,18 +27,18 @@ const Fixture = struct {
         const r = prng.random();
         for (&f.seq, 0..) |*t, i| t.* = if (i % 9 == 4) c.eos_token_id else if (i >= 48) f.seq[i - 48] else r.uintLessThan(u32, @intCast(c.vocab_size));
     }
-    fn deinit(f: *Fixture) void {
+    pub fn deinit(f: *Fixture) void {
         f.pool.destroy();
         f.st.deinit();
         f.model.deinit();
         f.ckpt.deinit();
     }
-    fn ple0(f: *Fixture) *ple.Ple {
+    pub fn ple0(f: *Fixture) *ple.Ple {
         for (f.model.layers) |*l| if (l.ple) |*p| return p;
         unreachable;
     }
     /// Every token's rows, one by one (prefetching each first), then again in chunks.
-    fn gatherAll(f: *Fixture, p: *const ple.Ple, out: []f32) !void {
+    pub fn gatherAll(f: *Fixture, p: *const ple.Ple, out: []f32) !void {
         const c = &f.model.cfg;
         const E = c.ple_embed_dim;
         var h: [2]u32 = .{ 0, 0 };
@@ -70,7 +70,7 @@ test "cached rows equal uncached ones, BF16, recoded and tables, a tiny cache to
     const got = try gpa.alloc(f32, n);
     defer gpa.free(got);
     const rb = p.shards[0].rowBytes();
-    for ([_]?rowq.Codec{ null, .q8g128, .q4g32 }) |cd| for ([_]bool{ false, true }) |as_tables| {
+    for ([_]?rowq.Codec{ null, .q8g128, .q4g32, .q8g32 }) |cd| for ([_]bool{ false, true }) |as_tables| {
         const ts = if (as_tables) try ple.encodeTables(gpa, p, cd orelse continue) else &.{};
         defer if (as_tables) ple.freeTables(gpa, ts);
         var q = p.*;
@@ -122,13 +122,14 @@ test "an extract holds the checkpoint's rows bit for bit, or their codec encodin
     const got = try gpa.alloc(f32, n);
     defer gpa.free(got);
     const total = p.shards.len * p.rows_per_shard;
-    for ([_]?rowq.Codec{ null, .q8g128, .q4g32 }) |cd| {
+    for ([_]?rowq.Codec{ null, .q8g128, .q4g32, .q8g32 }) |cd| {
         const file = try tmp.dir.createFile(testing.io, "t.ple", .{ .truncate = true });
-        try px.write(p, cd, file.handle, total, null);
+        const hd = px.headerFor(px.Src.of(p), pf.fingerprint(p), cd, &.{});
+        try px.write(px.Src.of(p), hd, file.handle, total, .{});
         file.close(testing.io);
         const bytes = try tmp.dir.readFileAlloc(testing.io, "t.ple", gpa, .unlimited);
         defer gpa.free(bytes);
-        try testing.expectEqual(px.fileBytes(p, cd, total), bytes.len);
+        try testing.expectEqual(hd.fileBytes(), bytes.len);
         const body = bytes[pf.header_size..];
         if (cd) |codec| {
             const ts = try ple.encodeTables(gpa, p, codec);
