@@ -146,6 +146,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     try out.print("\n{s}Model files{s} {s}(in {s}, {d:.0} GiB free on disk){s}\n", .{ cyan, reset, dim, data_dir, free, reset });
     const models = std.fs.path.dirname(p.model) orelse p.model;
     try steps.noCompress(io, a, models, out);
+    try steps.noCompress(io, a, p.model, out); // an existing raw/ does not inherit +m
     const bad = steps.badShards(io, a, p.model);
     const have_model = bad != null and bad.? == 0 and exists(io, try std.fmt.allocPrint(a, "{s}/config.json", .{p.model}));
     const have_experts = steps.expertsOk(io, a, p.model, p.experts);
@@ -172,7 +173,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
             if (!runSelf(io, a, &args, out)) try out.writeAll("zn: building the experts file failed; `zn setup` retries it\n");
         }
     }
-    if (!exists(io, p.mtp) and try ask.yes(out, "Download the MTP head (1.7 GB, only its tensors)?", true)) {
+    if (model_ok and !exists(io, p.mtp) and try ask.yes(out, "Download the MTP head (1.7 GB, only its tensors)?", true)) {
         if (!runSelf(io, a, &.{ "pull", "--mtp" }, out)) try out.writeAll("zn: the MTP download failed; `zn setup` retries it\n");
     }
 
@@ -245,4 +246,25 @@ pub fn nextSteps(out: *std.Io.Writer) !void {
     try out.print("\n{s}Ready.{s} Run `zn chat` or `zn serve`.\n", .{ bold, reset });
     try out.print("\n{s}Start{s}\n  zn serve            {s}# the server (OpenAI, Anthropic and Responses APIs) on :8080{s}\n  zn claude | codex | opencode | pi    {s}# a coding agent against it{s}\n  zn gen --user \"hi\"  {s}# one reply in the terminal{s}\n", .{ bold, reset, dim, reset, dim, reset, dim, reset });
     try out.flush();
+}
+
+test "setup with no terminal and no model: no downloads, not ready" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const fd = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY });
+    defer _ = std.c.close(fd);
+    var log: std.Io.Writer.Allocating = .init(a);
+    const ctx = try run(io, a, .{ .fd = fd }, dir, dir, 32, &log.writer);
+    try std.testing.expectEqual(@as(usize, 262144), ctx); // the default for 32 GiB
+    try std.testing.expect(!try smokeTest(io, a, dir, &log.writer));
+    const t = log.written();
+    try std.testing.expect(std.mem.indexOf(u8, t, "no terminal to ask on") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "Not ready yet") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "MTP head (1.7 GB") == null);
 }

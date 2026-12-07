@@ -169,7 +169,11 @@ fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: 
     const mi = readAll(io, a, "/proc/self/mountinfo", 1 << 20) orelse return;
     const m = chk.mountFor(mi, at) orelse return;
     const c = chk.compression(m) orelse return;
-    const nocomp = if (fsinfo.flags(models)) |f| f.nocomp else false;
+    // an existing raw/ does not inherit +m from models/: both need it
+    const nocomp = for ([_][]const u8{ models, raw }) |d| {
+        const f = fsinfo.flags(d) orelse continue;
+        if (!f.nocomp) break false;
+    } else true;
     if (nocomp and !c.force) {
         try r.line(.ok, "compression", "btrfs compress={s}, but {s} has +m (no compression)", .{ c.algo, models });
         return;
@@ -234,7 +238,7 @@ fn expertsFile(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, r: *Rep
     const v = chk.checkExperts(head[0..got], n, l);
     const why: []const u8 = switch (v) {
         .bitplane => |b| if (b.rotated) "bitplane 3/4-bit, rotated" else "bitplane 3/4-bit",
-        .qmat => "older qmat format (loads; `zn setup` builds the faster bitplane file)",
+        .qmat => "older qmat format (loads; remove it and run `zn setup` for the faster bitplane file)",
         .not_experts => "not a zinc experts file",
         .newer => "made by a newer zn: update zn",
         .wrong_shape => "made for a different model shape: rebuild it (zn setup)",

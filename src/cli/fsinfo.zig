@@ -81,6 +81,17 @@ pub fn setNoCompress(path: []const u8) bool {
     return linux.errno(linux.ioctl(fd, fs_ioc_setflags, @intFromPtr(&f))) == .SUCCESS;
 }
 
+test "chattr +m on btrfs" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    if ((stat(path) orelse return error.SkipZigTest).magic != btrfs_magic) return error.SkipZigTest;
+    try std.testing.expect(setNoCompress(path));
+    try std.testing.expect(flags(path).?.nocomp);
+}
+
 test "statfs and flags on the temp dir" {
     const st = stat("/tmp") orelse return error.SkipZigTest;
     try std.testing.expect(st.magic != 0);
