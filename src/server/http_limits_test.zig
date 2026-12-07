@@ -87,6 +87,17 @@ test "fuzz: static UI request targets never name a parent, a dotfile or an absol
     try fuzz.run("static_path", &seeds, .{ .iters = 2000 }, {}, pathOne);
 }
 
+fn pathSmith(_: void, s: *std.testing.Smith) !void {
+    var buf: [512]u8 = undefined;
+    const n = s.slice(&buf);
+    try pathOne({}, std.testing.allocator, buf[0..n]);
+}
+
+// coverage-guided under `zig build test --fuzz`; one input otherwise
+test "fuzz (std): static UI request targets" {
+    try std.testing.fuzz({}, pathSmith, .{ .corpus = &.{ "/", "/%2e%2e/x", "/a/b.js?v=1" } });
+}
+
 const UiCtx = struct { cfg: http.ServerConfig };
 
 fn uiOne(c: UiCtx, a: std.mem.Allocator, in: []const u8) !void {
