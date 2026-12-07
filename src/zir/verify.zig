@@ -1,8 +1,8 @@
-//! Open a ZIR package and check every shard against the manifest (`q4z zir verify`).
+//! Open a ZIR package and check every shard against the manifest (`zinc zir verify`).
 const std = @import("std");
 const mf = @import("manifest.zig");
-const diag = @import("../qwen4/diag.zig");
-const bpx = @import("../qwen4/bpx.zig");
+const diag = @import("../engine/diag.zig");
+const bpx = @import("../engine/bpx.zig");
 const stamp = @import("stamp.zig");
 
 pub const Package = struct {

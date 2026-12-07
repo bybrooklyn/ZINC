@@ -109,10 +109,10 @@ fn exact(model: *const Model, m: Mat) bool {
     return inClasses(model, m);
 }
 
-/// Q4Z_GPU_EXACT=lm_head,mixer,hyper,gdn,attn,shared,ple: those classes go up as bf16, not
+/// ZINC_GPU_EXACT=lm_head,mixer,hyper,gdn,attn,shared,ple: those classes go up as bf16, not
 /// int8 (to measure what int8 costs each).
 fn inClasses(model: *const Model, m: Mat) bool {
-    const v = std.mem.span(std.c.getenv("Q4Z_GPU_EXACT") orelse return false);
+    const v = std.mem.span(std.c.getenv("ZINC_GPU_EXACT") orelse return false);
     const p = m.data.ptr;
     var it = std.mem.splitScalar(u8, v, ',');
     while (it.next()) |c| {

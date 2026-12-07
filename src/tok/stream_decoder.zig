@@ -28,7 +28,11 @@ pub const StreamDecoder = struct {
     allocator: std.mem.Allocator,
 
     pub fn init(alloc: std.mem.Allocator) StreamDecoder {
-        return .{ .allocator = alloc };
+        return initWithThinking(alloc, false);
+    }
+
+    pub fn initWithThinking(alloc: std.mem.Allocator, thinking: bool) StreamDecoder {
+        return .{ .allocator = alloc, .mode = if (thinking) .thinking else .text };
     }
 
     pub fn deinit(self: *StreamDecoder) void {
@@ -114,12 +118,23 @@ pub const StreamDecoder = struct {
                 },
                 .thinking => {
                     const tags = [_][]const u8{ close_think, stop_im_end, stop_eot };
-                    if (std.mem.indexOf(u8, buf, close_think)) |p| {
-                        if (p > 0) try on_event(ctx, .{ .kind = .thinking, .data = buf[0..p] });
-                        const skip = p + close_think.len;
+                    var pos: usize = buf.len;
+                    var next_tag: usize = 0;
+                    for (tags, 0..) |tag, i| {
+                        if (std.mem.indexOf(u8, buf, tag)) |p| {
+                            if (p < pos) {
+                                pos = p;
+                                next_tag = i;
+                            }
+                        }
+                    }
+                    if (pos < buf.len) {
+                        if (pos > 0) try on_event(ctx, .{ .kind = .thinking, .data = buf[0..pos] });
+                        const skip = pos + tags[next_tag].len;
                         std.mem.copyForwards(u8, buf[0 .. buf.len - skip], buf[skip..]);
                         self.pending.items.len -= skip;
-                        self.mode = .text;
+                        self.mode = if (next_tag == 0) .text else .stopped;
+                        if (self.mode == .stopped) try on_event(ctx, .{ .kind = .stop, .data = "" });
                     } else {
                         const keep = partialTagSuffix(buf, &tags);
                         const emit_len = utf8SafeLen(buf[0 .. buf.len - keep]);
@@ -207,13 +222,15 @@ test "StreamDecoder: split UTF-8, <think>, multi-<tool_call>, and stop tag fuzz"
     // Test every chunk size 1..17 + 200 random chunk splits
     var prng = std.Random.DefaultPrng.init(0x57EA_3D0C);
     const rnd = prng.random();
-    for (0..217) |trial| {
-        var dec = StreamDecoder.init(alloc);
+    for (0..434) |i| {
+        const prefilled = i >= 217;
+        const trial = i % 217;
+        var dec = StreamDecoder.initWithThinking(alloc, prefilled);
         defer dec.deinit();
         var col = Collector{ .alloc = alloc };
         defer col.deinit();
 
-        var pos: usize = 0;
+        var pos: usize = if (prefilled) "<think>".len else 0;
         while (pos < sample.len) {
             const step = if (trial < 17) trial + 1 else rnd.intRangeAtMost(usize, 1, 9);
             const end = @min(sample.len, pos + step);
@@ -228,5 +245,20 @@ test "StreamDecoder: split UTF-8, <think>, multi-<tool_call>, and stop tag fuzz"
         try std.testing.expectEqual(@as(usize, 2), col.tools.items.len);
         try std.testing.expectEqualStrings("{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/main.zig\"}}", col.tools.items[0]);
         try std.testing.expectEqualStrings("{\"name\":\"run\",\"arguments\":{\"cmd\":\"zig build test\"}}", col.tools.items[1]);
+    }
+
+    for ([_][]const u8{ "Plan 🚀<|im_end|></think>ignored", "Plan 🚀<|endoftext|></think>ignored" }) |interrupted| {
+        for (0..interrupted.len + 1) |split| {
+            var dec = StreamDecoder.initWithThinking(alloc, true);
+            defer dec.deinit();
+            var col = Collector{ .alloc = alloc };
+            defer col.deinit();
+            try dec.feed(interrupted[0..split], &col, Collector.cb);
+            try dec.feed(interrupted[split..], &col, Collector.cb);
+            try dec.flush(&col, Collector.cb);
+            try std.testing.expect(col.stopped);
+            try std.testing.expectEqualStrings("Plan 🚀", col.think.items);
+            try std.testing.expectEqualStrings("", col.text.items);
+        }
     }
 }

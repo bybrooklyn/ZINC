@@ -547,13 +547,13 @@ test "the chunkwise GDN recurrence matches the token-by-token kernel, ragged len
         var es: f32 = 0;
         for (o[0], o[1]) |x, y| eo = @max(eo, @abs(x - y) / (1 + @abs(x)));
         for (s[0], s[1]) |x, y| es = @max(es, @abs(x - y) / (1 + @abs(x)));
-        if (std.c.getenv("Q4Z_GDN_BENCH") != null) std.debug.print("GDN chunkwise {d} tokens, {d} heads, {s}: out {e:.2} state {e:.2}\n", .{ n, cs.nv, @tagName(cs.kind), eo, es });
+        if (std.c.getenv("ZINC_GDN_BENCH") != null) std.debug.print("GDN chunkwise {d} tokens, {d} heads, {s}: out {e:.2} state {e:.2}\n", .{ n, cs.nv, @tagName(cs.kind), eo, es });
         for (o[0], o[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
         for (s[0], s[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
     }
 }
 
-test "gdnRun gives the same outputs and state chunkwise as with Q4Z_GDN_SEQ" {
+test "gdnRun gives the same outputs and state chunkwise as with ZINC_GDN_SEQ" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -607,8 +607,8 @@ test "gdnRun gives the same outputs and state chunkwise as with Q4Z_GDN_SEQ" {
     for (s[0], s[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
 }
 
-test "Q4Z_GDN_BENCH=1: time the prefill GDN kernels at 512 tokens, 32 heads" {
-    if (std.c.getenv("Q4Z_GDN_BENCH") == null) return error.SkipZigTest;
+test "ZINC_GDN_BENCH=1: time the prefill GDN kernels at 512 tokens, 32 heads" {
+    if (std.c.getenv("ZINC_GDN_BENCH") == null) return error.SkipZigTest;
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1073,8 +1073,8 @@ test "a streams update and the next norm in one launch match the separate launch
     }
 }
 
-test "Q4Z_FUSE_BENCH=1: time the fused decode GDN and layer-boundary launches" {
-    if (std.c.getenv("Q4Z_FUSE_BENCH") == null) return error.SkipZigTest;
+test "ZINC_FUSE_BENCH=1: time the fused decode GDN and layer-boundary launches" {
+    if (std.c.getenv("ZINC_FUSE_BENCH") == null) return error.SkipZigTest;
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
     gpu.act8 = true;
@@ -1493,8 +1493,8 @@ test "the GPU attention core at the real shapes: prep to the bit, output within 
     try testing.expect(!gpu.failed);
 }
 
-test "Q4Z_ATTN_BENCH=1: time a decode attention core at 4K and 32K tokens, GPU and CPU" {
-    if (std.c.getenv("Q4Z_ATTN_BENCH") == null) return error.SkipZigTest;
+test "ZINC_ATTN_BENCH=1: time a decode attention core at 4K and 32K tokens, GPU and CPU" {
+    if (std.c.getenv("ZINC_ATTN_BENCH") == null) return error.SkipZigTest;
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();
     defer gpu.deinit();

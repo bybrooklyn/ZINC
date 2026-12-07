@@ -1,13 +1,13 @@
 const std = @import("std");
-const qwen4 = @import("../qwen4/model.zig");
+const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
 const gpu_opt = @import("gpu_opt.zig");
 const bpe = @import("../tok/bpe.zig");
 
 const usage =
-    \\usage: q4z kld --model DIR --text FILE --save REF [--tokens N] [--batch N] [--threads N] [--gpu auto|off|N]
-    \\       q4z kld --model DIR --experts FILE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
-    \\       q4z kld --model PACKAGE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
+    \\usage: zinc kld --model DIR --text FILE --save REF [--tokens N] [--batch N] [--threads N] [--gpu auto|off|N]
+    \\       zinc kld --model DIR --experts FILE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
+    \\       zinc kld --model PACKAGE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
     \\  Default batch: 32. Batch 1 uses per-token decode. Device-resident decode uses batch 1.
     \\  The first runs the original weights over the text and saves their logits (1 MB a token);
     \\  the others run with the experts file (or the ZIR package) and report KL, top-token
@@ -51,9 +51,9 @@ fn top5(x: []const f32) [5]usize {
     return t;
 }
 
-/// One comparison: the Report q4z kld prints, plus top-5 agreement and non-finite logits.
+/// One comparison: the Report zinc kld prints, plus top-5 agreement and non-finite logits.
 pub const Result = struct {
-    rep: qwen4.kld.Report = .{},
+    rep: engine.kld.Report = .{},
     top5_has: usize = 0, // the reference's top token is in this model's top 5
     top5_shared: usize = 0, // sum of |top5(ref) & top5(got)|
     nonfinite: usize = 0, // positions with a NaN or infinite logit (kl() reads those as 0)
@@ -126,11 +126,11 @@ pub const Summary = struct {
 
 /// Run the model over `ids`; write the reference (header, ids, logits of each position but
 /// the last) to `w`. Returns the perplexity.
-pub fn save(model: *const qwen4.Model, st: *qwen4.State, ids: []const u32, fp: u64, w: *std.Io.Writer, progress: ?*std.Io.Writer) !f64 {
+pub fn save(model: *const engine.Model, st: *engine.State, ids: []const u32, fp: u64, w: *std.Io.Writer, progress: ?*std.Io.Writer) !f64 {
     return saveBatched(model, st, ids, fp, w, progress, 1);
 }
 
-pub fn saveBatched(model: *const qwen4.Model, st: *qwen4.State, ids: []const u32, fp: u64, w: *std.Io.Writer, progress: ?*std.Io.Writer, batch: usize) !f64 {
+pub fn saveBatched(model: *const engine.Model, st: *engine.State, ids: []const u32, fp: u64, w: *std.Io.Writer, progress: ?*std.Io.Writer, batch: usize) !f64 {
     var chunks = try Chunks.init(st.allocator, ids, batch, model.cfg.vocab_size);
     defer st.allocator.free(chunks.logits);
     for (ids) |id| if (id >= model.cfg.vocab_size) return error.BadRef;
@@ -142,7 +142,7 @@ pub fn saveBatched(model: *const qwen4.Model, st: *qwen4.State, ids: []const u32
         try w.writeAll(std.mem.sliceAsBytes(rows));
         for (0..rows.len / h.vocab) |i| {
             const t = chunks.pos - rows.len / h.vocab + i;
-            nll += qwen4.kld.nll(rows[i * h.vocab ..][0..h.vocab], ids[t + 1]);
+            nll += engine.kld.nll(rows[i * h.vocab ..][0..h.vocab], ids[t + 1]);
         }
         try tick(progress, chunks.pos, ids.len - 1);
     }
@@ -151,11 +151,11 @@ pub fn saveBatched(model: *const qwen4.Model, st: *qwen4.State, ids: []const u32
 }
 
 /// Run the model over a reference's tokens and compare with its logits.
-pub fn compare(gpa: std.mem.Allocator, model: *const qwen4.Model, st: *qwen4.State, ref: []const u8, fp: u64, progress: ?*std.Io.Writer) !Result {
+pub fn compare(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, progress: ?*std.Io.Writer) !Result {
     return compareBatched(gpa, model, st, ref, fp, progress, 1);
 }
 
-pub fn compareBatched(gpa: std.mem.Allocator, model: *const qwen4.Model, st: *qwen4.State, ref: []const u8, fp: u64, progress: ?*std.Io.Writer, batch: usize) !Result {
+pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, progress: ?*std.Io.Writer, batch: usize) !Result {
     const V = model.cfg.vocab_size;
     const ids = refIds(ref, V, fp) orelse return error.BadRef;
     for (ids) |id| if (id >= V) return error.BadRef;
@@ -191,7 +191,7 @@ const Chunks = struct {
         };
     }
 
-    fn next(c: *Chunks, model: *const qwen4.Model, st: *qwen4.State) !?[]const f32 {
+    fn next(c: *Chunks, model: *const engine.Model, st: *engine.State) !?[]const f32 {
         if (c.pos == c.tokens.len) return null;
         const vocab = model.cfg.vocab_size;
         const count = if (st.dev != null or st.route_hist != null or st.min_expert_w > 0)
@@ -237,11 +237,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const comparing = o.ref != null and o.text == null and o.save == null;
     if (i != args.len or o.model == null or saving == comparing or tokens < 2 or batch == 0 or batch > 256) return bad(out);
 
-    var ckpt: qwen4.Checkpoint = undefined;
+    var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, o.model.?, &ckpt, out) catch return fail(out);
     defer ckpt.deinit();
     defer model.deinit();
-    const fp = qwen4.xfile.fingerprint(&model);
+    const fp = engine.xfile.fingerprint(&model);
     // a package brings its experts; reference logits need the original weights
     if (comparing and o.experts == null and !load.isPackage(&ckpt)) return bad(out);
     if (saving) load.needRaw(&ckpt, "kld --save", out) catch return fail(out);
@@ -251,23 +251,23 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (comparing) {
         _ = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
         ref = ckpt.mapFile(io, o.ref.?) catch {
-            try out.print("q4z kld: cannot open '{s}'\n", .{o.ref.?});
+            try out.print("zinc kld: cannot open '{s}'\n", .{o.ref.?});
             return fail(out);
         };
         if (ref.len < @sizeOf(Header)) {
-            try out.print("q4z kld: '{s}' is too short\n", .{o.ref.?});
+            try out.print("zinc kld: '{s}' is too short\n", .{o.ref.?});
             return fail(out);
         }
         const ids = refIds(ref, model.cfg.vocab_size, fp) orelse {
-            try out.print("q4z kld: '{s}' is not reference logits for this model\n", .{o.ref.?});
+            try out.print("zinc kld: '{s}' is not reference logits for this model\n", .{o.ref.?});
             return fail(out);
         };
         positions = ids.len - 1;
     }
 
-    var st = try qwen4.State.init(gpa, &model);
+    var st = try engine.State.init(gpa, &model);
     defer st.deinit();
-    const pool = try qwen4.Pool.create(gpa, io, threads);
+    const pool = try engine.Pool.create(gpa, io, threads);
     defer pool.destroy();
     st.pool = pool;
     st.prefetch = true;
@@ -278,8 +278,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     st.dev = dev;
-    if (std.c.getenv("Q4Z_MIN_EXPERT_W")) |v| st.min_expert_w = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
-    if (std.c.getenv("Q4Z_ROUTE_HIST") != null) {
+    if (std.c.getenv("ZINC_MIN_EXPERT_W")) |v| st.min_expert_w = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+    if (std.c.getenv("ZINC_ROUTE_HIST") != null) {
         const h = try arena.alloc(u32, model.cfg.numLayers() * model.cfg.num_experts);
         @memset(h, 0);
         st.route_hist = h;
@@ -291,7 +291,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         const text = try std.Io.Dir.cwd().readFileAlloc(io, o.text.?, arena, .limited(64 << 20));
         const all = try tok.encode(arena, text);
         if (all.len < tokens) {
-            try out.print("q4z kld: the text is only {d} tokens\n", .{all.len});
+            try out.print("zinc kld: the text is only {d} tokens\n", .{all.len});
             return fail(out);
         }
         const f = try std.Io.Dir.cwd().createFile(io, o.save.?, .{ .truncate = true });
@@ -372,12 +372,12 @@ test "top5 and the comparison's top-5 counts" {
 
 test "tiny model batched KL and perplexity match token decode" {
     const a = std.testing.allocator;
-    var ckpt = qwen4.Checkpoint.init(a);
+    var ckpt = engine.Checkpoint.init(a);
     defer ckpt.deinit();
-    try ckpt.addSafetensors(qwen4.testdata.model);
-    var model = try qwen4.Model.init(a, &ckpt, qwen4.testdata.config);
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(a, &ckpt, engine.testdata.config);
     defer model.deinit();
-    var st = try qwen4.State.init(a, &model);
+    var st = try engine.State.init(a, &model);
     defer st.deinit();
     var ids: [263]u32 = undefined;
     var rng = std.Random.DefaultPrng.init(9);

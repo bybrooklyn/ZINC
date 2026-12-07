@@ -34,6 +34,7 @@ pub const Placement = struct {
 
     pub const Tensor = struct {
         proj: []const u8,
+        placement: ?[]const u8 = null,
         layout: []const u8,
         bits: u32,
         rows: u64,
@@ -68,8 +69,12 @@ pub const Placement = struct {
         const experts = report.model.value.experts;
         for (experts) |expert| {
             if (expert.shared != (expert.expert == null)) return error.InvalidExpertId;
-            try addTotal(&report.by_placement, allocator, expert.placement, expert.bytes);
+            const mixed = std.mem.eql(u8, expert.placement, "mixed");
+            if (!mixed) try addTotal(&report.by_placement, allocator, expert.placement, expert.bytes);
             for (expert.tensors) |tensor| {
+                if (mixed) {
+                    try addTotal(&report.by_placement, allocator, tensor.placement orelse expert.placement, tensor.bytes);
+                }
                 try addTotal(&report.by_layout, allocator, tensor.layout, tensor.bytes);
             }
         }
@@ -274,14 +279,14 @@ test "placement groups layers and sums reported bytes" {
 test "health retains exact engine telemetry after response buffer is released" {
     const allocator = std.testing.allocator;
     const body = try allocator.dupe(u8,
-        \\{"status":"ok","engine":"q4z","model":"qwen4-35b-a3b","model_loaded":false,
+        \\{"status":"ok","engine":"zinc","model":"qwen4-35b-a3b","model_loaded":false,
         \\"tensors":0,"prefix_reuses":42,"tokens_generated":0}
     );
     const parsed = Health.parse(allocator, body);
     allocator.free(body);
     const health = try parsed;
     defer health.deinit();
-    try std.testing.expectEqualStrings("q4z", health.value.engine);
+    try std.testing.expectEqualStrings("zinc", health.value.engine);
     try std.testing.expectEqualStrings("qwen4-35b-a3b", health.value.model);
     try std.testing.expect(!health.value.model_loaded);
     try std.testing.expectEqual(42, health.value.prefix_reuses);
@@ -298,4 +303,18 @@ test "SSE rejects lines above its byte limit" {
     defer allocator.free(bytes);
     @memset(bytes, 'x');
     try std.testing.expectError(error.EventTooLarge, stream.feed(allocator, bytes, {}, Capture.emit));
+}
+
+test "placement totals split mixed experts by projection" {
+    const allocator = std.testing.allocator;
+    var report = try Placement.parse(allocator,
+        \\{"file_bytes":100,"experts":[
+        \\{"layer":0,"expert":null,"shared":true,"placement":"mixed","bytes":12,"tensors":[
+        \\{"proj":"gate","placement":"gpu_vram","layout":"q8r64","bits":8,"rows":1,"cols":1,"bytes":4},
+        \\{"proj":"down","placement":"cpu","layout":"bf16","bits":16,"rows":1,"cols":1,"bytes":8}]}]}
+    );
+    defer report.deinit(allocator);
+    try std.testing.expectEqual(4, report.by_placement.get("gpu_vram").?);
+    try std.testing.expectEqual(8, report.by_placement.get("cpu").?);
+    try std.testing.expectEqual(null, report.by_placement.get("mixed"));
 }

@@ -1,4 +1,4 @@
-//! The guided part of `q4z wizard` (install.sh runs it): what is set up, what is missing, and
+//! The guided part of `zinc wizard` (install.sh runs it): what is set up, what is missing, and
 //! the command for each missing piece, run on request. Answers come from /dev/tty, so it
 //! works under `curl ... | bash` too.
 const std = @import("std");
@@ -53,10 +53,10 @@ pub const Paths = struct {
     pub fn init(a: std.mem.Allocator, home: []const u8) !Paths {
         return .{
             .home = home,
-            .model = try std.fmt.allocPrint(a, "{s}/.q4z/models/raw", .{home}),
-            .experts = try std.fmt.allocPrint(a, "{s}/.q4z/models/experts.q4x", .{home}),
-            .imatrix = try std.fmt.allocPrint(a, "{s}/.q4z/imatrix.cal", .{home}),
-            .mtp = try std.fmt.allocPrint(a, "{s}/.q4z/models/mtp.safetensors", .{home}),
+            .model = try std.fmt.allocPrint(a, "{s}/models/raw", .{home}),
+            .experts = try std.fmt.allocPrint(a, "{s}/models/experts.q4x", .{home}),
+            .imatrix = try std.fmt.allocPrint(a, "{s}/imatrix.cal", .{home}),
+            .mtp = try std.fmt.allocPrint(a, "{s}/models/mtp.safetensors", .{home}),
         };
     }
 };
@@ -117,19 +117,19 @@ fn runArgv(io: std.Io, argv: []const []const u8) !std.process.Child.Term {
     return child.wait(io);
 }
 
-/// Run this q4z binary with `args`; true on success, else says how it ended.
+/// Run this zinc binary with `args`; true on success, else says how it ended.
 fn runSelf(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = std.c.readlink("/proc/self/exe", &buf, buf.len);
     const argv = a.alloc([]const u8, args.len + 1) catch return false;
-    argv[0] = if (n > 0) buf[0..@intCast(n)] else "q4z";
+    argv[0] = if (n > 0) buf[0..@intCast(n)] else "zinc";
     @memcpy(argv[1..], args);
     const term = runArgv(io, argv) catch |e| {
-        out.print("q4z: cannot run q4z {s}: {s}\n", .{ args[0], @errorName(e) }) catch {};
+        out.print("zinc: cannot run zinc {s}: {s}\n", .{ args[0], @errorName(e) }) catch {};
         return false;
     };
     if (term.success()) return true;
-    out.print("q4z {s}: {f}\n", .{ args[0], term }) catch {};
+    out.print("zinc {s}: {f}\n", .{ args[0], term }) catch {};
     return false;
 }
 
@@ -142,11 +142,11 @@ fn mark(ok: bool) []const u8 {
 const kv_bytes_per_token = 10 * 2 * 2 * 256 * 2;
 
 /// Walk the setup; returns the chosen context length.
-pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, ram_gib: f64, out: *std.Io.Writer) !usize {
-    const p = try Paths.init(a, home);
+pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_dir: []const u8, ram_gib: f64, out: *std.Io.Writer) !usize {
+    const p = try Paths.init(a, data_dir);
     const free = freeDiskGib(home);
 
-    try out.print("\n{s}Model files{s} {s}(in ~/.q4z, {d:.0} GiB free on disk){s}\n", .{ cyan, reset, dim, free, reset });
+    try out.print("\n{s}Model files{s} {s}(in {s}, {d:.0} GiB free on disk){s}\n", .{ cyan, reset, dim, data_dir, free, reset });
     const missing = missingShards(io, a, p.model);
     const have_model = missing != null and missing.? == 0 and exists(io, try std.fmt.allocPrint(a, "{s}/config.json", .{p.model}));
     try out.print("  {s}checkpoint      {s}\n", .{ mark(have_model), if (have_model) "downloaded" else if (missing) |m| try std.fmt.allocPrint(a, "{d} shards missing", .{m}) else "not downloaded (~105 GB, BF16)" });
@@ -156,21 +156,21 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, ram_gib
     try out.flush();
 
     if (!have_model and try ask.yes(out, "Download the checkpoint now (resumable; ~105 GB)?", false)) {
-        if (!runSelf(io, a, &.{"pull"}, out)) try out.writeAll("q4z: the download stopped; run `q4z pull` to resume\n");
+        if (!runSelf(io, a, &.{"pull"}, out)) try out.writeAll("zinc: the download stopped; run `zinc pull` to resume\n");
     }
     const model_ok = missingShards(io, a, p.model) orelse 1 == 0;
     if (model_ok and !exists(io, p.imatrix) and !exists(io, p.experts) and
         try ask.yes(out, "Calibrate first (reads the model once; makes the experts file more accurate)?", true))
     {
-        if (!runSelf(io, a, &.{ "calib", "--model", p.model, "--out", p.imatrix }, out)) try out.writeAll("q4z: calibration failed; the experts can be built without it\n");
+        if (!runSelf(io, a, &.{ "calib", "--model", p.model, "--out", p.imatrix }, out)) try out.writeAll("zinc: calibration failed; the experts can be built without it\n");
     }
     if (model_ok and !exists(io, p.experts) and try ask.yes(out, "Build the experts file (reads ~60 GB, writes 13 GB)?", true)) {
         const base = [_][]const u8{ "quant", "--bitplane", "--model", p.model, "--out", p.experts, "--imatrix", p.imatrix };
         const args = if (exists(io, p.imatrix)) base[0..] else base[0..6];
-        if (!runSelf(io, a, args, out)) try out.writeAll("q4z: building the experts file failed\n");
+        if (!runSelf(io, a, args, out)) try out.writeAll("zinc: building the experts file failed\n");
     }
     if (!exists(io, p.mtp) and try ask.yes(out, "Download the MTP head (1.7 GB, only its tensors)?", true)) {
-        if (!runSelf(io, a, &.{ "pull", "--mtp" }, out)) try out.writeAll("q4z: the MTP download failed; run `q4z pull --mtp` to retry\n");
+        if (!runSelf(io, a, &.{ "pull", "--mtp" }, out)) try out.writeAll("zinc: the MTP download failed; run `zinc pull --mtp` to retry\n");
     }
 
     // memory: the experts stay in RAM; locking them keeps a busy desktop from evicting them
@@ -197,10 +197,10 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, ram_gib
     const pick = if (c.len == 1 and c[0] >= '1' and c[0] <= '4') c[0] - '1' else best;
 
     // coding agents
-    try out.print("\n{s}Coding agents{s} {s}(each runs against `q4z serve` on localhost:8080){s}\n", .{ cyan, reset, dim, reset });
+    try out.print("\n{s}Coding agents{s} {s}(each runs against `zinc serve` on localhost:8080){s}\n", .{ cyan, reset, dim, reset });
     for ([_][2][]const u8{ .{ "claude", "Claude Code" }, .{ "codex", "Codex" }, .{ "opencode", "opencode" }, .{ "pi", "pi" }, .{ "hermes", "hermes" } }) |ag| {
         const found = onPath(a, ag[0]);
-        try out.print("  {s}{s: <12}{s}\n", .{ mark(found), ag[1], if (found) try std.fmt.allocPrint(a, "q4z {s}", .{ag[0]}) else "not installed" });
+        try out.print("  {s}{s: <12}{s}\n", .{ mark(found), ag[1], if (found) try std.fmt.allocPrint(a, "zinc {s}", .{ag[0]}) else "not installed" });
     }
     try out.flush();
     return opts[pick];
@@ -214,6 +214,6 @@ test "runArgv passes arguments as-is and reports the exit status" {
 }
 
 pub fn nextSteps(out: *std.Io.Writer) !void {
-    try out.print("\n{s}Start{s}\n  q4z serve            {s}# the server (OpenAI, Anthropic and Responses APIs) on :8080{s}\n  q4z claude | codex | opencode | pi    {s}# a coding agent against it{s}\n  q4z gen --user \"hi\"  {s}# one reply in the terminal{s}\n", .{ bold, reset, dim, reset, dim, reset, dim, reset });
+    try out.print("\n{s}Start{s}\n  zinc serve            {s}# the server (OpenAI, Anthropic and Responses APIs) on :8080{s}\n  zinc claude | codex | opencode | pi    {s}# a coding agent against it{s}\n  zinc gen --user \"hi\"  {s}# one reply in the terminal{s}\n", .{ bold, reset, dim, reset, dim, reset, dim, reset });
     try out.flush();
 }

@@ -36,6 +36,7 @@ fn shardName(s: []const u8) bool {
 pub const Checkpoint = struct {
     arena: std.heap.ArenaAllocator,
     map: std.StringHashMapUnmanaged(Tensor) = .empty,
+    file_bytes: u64 = 0,
     mappings: std.ArrayList([]align(std.heap.page_size_min) const u8) = .empty,
     /// From a ZIR package (src/zir/mount.zig): its file entries and its Q4ZB experts. A
     /// package has no BF16 routed experts.
@@ -89,6 +90,7 @@ pub const Checkpoint = struct {
         const m = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
         errdefer std.posix.munmap(m);
         try self.mappings.append(self.arena.allocator(), m);
+        self.file_bytes += len;
         return m;
     }
 

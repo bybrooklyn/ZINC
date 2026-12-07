@@ -1,4 +1,4 @@
-//! Q4Z_GPU_PROF=1: time every kernel with CUDA events (graphs off) and print totals per
+//! ZINC_GPU_PROF=1: time every kernel with CUDA events (graphs off) and print totals per
 //! kernel and grid width (the width tells matrices apart) when the GPU closes.
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
@@ -14,7 +14,7 @@ var pend: std.ArrayList(Rec) = .empty;
 var spare: std.ArrayList(hal.Event) = .empty;
 
 pub fn init() void {
-    on = if (std.c.getenv("Q4Z_GPU_PROF")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    on = if (std.c.getenv("ZINC_GPU_PROF")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
 }
 
 var next_shape: ?[2]usize = null;

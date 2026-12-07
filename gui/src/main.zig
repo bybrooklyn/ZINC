@@ -29,7 +29,18 @@ const Turn = struct {
 
 pub fn main(init: std.process.Init) !void {
     const home = init.environ_map.get("HOME");
-    const config_dir = if (home) |path| try std.fs.path.join(init.arena.allocator(), &.{ path, ".config", "q4z-gui" }) else null;
+    const arena = init.arena.allocator();
+    const config_dir = if (home) |path| dir: {
+        const current = try std.fs.path.join(arena, &.{ path, ".config", "zinc-gui" });
+        std.Io.Dir.cwd().access(init.io, current, .{}) catch |err| {
+            if (err == error.FileNotFound) {
+                const legacy = try std.fs.path.join(arena, &.{ path, ".config", "q4z-gui" });
+                std.Io.Dir.cwd().access(init.io, legacy, .{}) catch break :dir current;
+                break :dir legacy;
+            }
+        };
+        break :dir current;
+    } else null;
     const app = try init.gpa.create(App);
     defer init.gpa.destroy(app);
     app.* = .{ .io = init.io };
@@ -57,9 +68,9 @@ pub fn main(init: std.process.Init) !void {
         .size = .{ .w = 960, .h = 720 },
         .min_size = .{ .w = 540, .h = 480 },
         .vsync = false,
-        .title = "q4z GUI",
-        .app = "q4z-gui",
-        .org = "q4z",
+        .title = "ZInC GUI",
+        .app = "zinc-gui",
+        .org = "zinc",
         .persist_window_geometry = false,
     });
     defer backend.deinit();
@@ -167,6 +178,7 @@ const App = struct {
     health: ?anyerror!transport.Health = null,
     next_health_ms: i64 = 0,
     model_requested: bool = false,
+    external_server: bool = false,
     layer_page: usize = 0,
     expanded_layer: ?u32 = null,
     expert_page: usize = 0,
@@ -181,7 +193,9 @@ const App = struct {
         self.health = null;
     }
 
+    /// A server started here, or one already answering on the configured port.
     fn serverActive(self: *App) bool {
+        if (self.external_server and !self.work.job(.server).running()) return true;
         return self.work.job(.server).running() and
             !self.work.job(.server).cancel.load(.acquire) and
             self.work.server_listening.load(.acquire);
@@ -192,26 +206,34 @@ const App = struct {
     }
 
     fn tick(self: *App) void {
-        const active = self.serverActive();
+        const owned = self.work.job(.server).running();
         const health_job = self.work.job(.health);
-        if (!active) {
-            health_job.stop();
-            self.clearHealth();
-            self.model_requested = false;
-            if (!self.work.job(.server).running()) {
-                self.work.job(.chat).stop();
-                self.work.job(.placement).stop();
+        if (!owned) {
+            const text = std.mem.sliceTo(&self.settings.port, 0);
+            const port = std.fmt.parseInt(u16, text, 10) catch 0;
+            if (port != 0 and port != self.work.server_port and !health_job.running()) {
+                self.external_server = false;
+                self.work.server_port = port;
             }
-        }
+        } else self.external_server = false;
         if (health_job.running()) return;
 
         if (self.work.health_result) |result| {
             self.clearHealth();
             self.health = result;
             self.work.health_result = null;
-            if (!active) self.clearHealth();
+            self.external_server = !owned and if (result) |value| value == .ready else |_| false;
         }
-        if (!active or self.requestBusy()) return;
+        if (!self.serverActive()) {
+            if (owned) self.clearHealth();
+            self.model_requested = false;
+            if (!owned) {
+                self.work.job(.chat).stop();
+                self.work.job(.placement).stop();
+            }
+        }
+        if (self.requestBusy()) return;
+        if (owned and !self.serverActive()) return;
         const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
         if (now >= self.next_health_ms) {
             self.next_health_ms = now + 1000;
@@ -280,7 +302,7 @@ const App = struct {
                 .color_fill = .{ .color = rail() },
                 .color_fill_hover = .{ .color = dvui.themeGet().border },
             })) self.sidebar_open = !wide;
-            if (wide) dvui.label(@src(), "q4z", .{}, .{ .font = dvui.themeGet().font_heading.withSize(16), .margin = .{ .x = 8 }, .padding = .{}, .gravity_y = 0.5 });
+            if (wide) dvui.label(@src(), "ZInC", .{}, .{ .font = dvui.themeGet().font_heading.withSize(16), .margin = .{ .x = 8 }, .padding = .{}, .gravity_y = 0.5 });
         }
 
         for (std.enums.values(Page), 0..) |page, index| {
@@ -524,7 +546,7 @@ const App = struct {
         if (dvui.checkbox(@src(), &dark, "Dark mode", .{ .margin = .{ .h = 24 } })) self.toggleTheme();
 
         heading(@src(), "Server");
-        input(@src(), "q4z binary", &self.settings.binary, null, false);
+        input(@src(), "zinc binary", &self.settings.binary, null, false);
         input(@src(), "Model directory", &self.settings.model, "Required", false);
         input(@src(), "Port", &self.settings.port, null, true);
         _ = dvui.spacer(@src(), .{ .min_size_content = .{ .h = 16 } });
@@ -908,7 +930,7 @@ const App = struct {
     }
 
     fn drawReport(self: *App, report: protocol.Placement.Report) void {
-        dvui.label(@src(), "Model pack size   {Bi:.2}", .{report.model.value.file_bytes}, .{ .padding = .{}, .margin = .{ .h = 16 } });
+        dvui.label(@src(), "Model weight files   {Bi:.2}", .{report.model.value.file_bytes}, .{ .padding = .{}, .margin = .{ .h = 16 } });
         heading(@src(), "Expert payload by placement");
         totals(@src(), report.by_placement);
         heading(@src(), "Expert tensor payload by layout");
@@ -964,8 +986,8 @@ const App = struct {
                     .font = dvui.themeGet().font_body.withSize(11),
                     .color_text = .{ .color = muted() },
                 });
-                details.format("{s}   {s}   {d} bits   {d} × {d}   {Bi:.2}", .{
-                    tensor.proj, tensor.layout, tensor.bits, tensor.rows, tensor.cols, tensor.bytes,
+                details.format("{s}   {s}   {s}   {d} bits   {d} × {d}   {Bi:.2}", .{
+                    tensor.proj, tensor.placement orelse expert.placement, tensor.layout, tensor.bits, tensor.rows, tensor.cols, tensor.bytes,
                 }, .{});
                 details.deinit();
             }

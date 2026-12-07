@@ -246,9 +246,8 @@ pub fn format(alloc: std.mem.Allocator, raw: []const u8, thinking: bool, tools: 
     };
     var em: Emitter(Null) = .{ .alloc = alloc, .sink = null, .tools = tools, .namespaces = namespaces, .id = newId(), .model = "qwen4-35b-a3b" };
     defer em.deinit();
-    var dec = stream_decoder.StreamDecoder.init(alloc);
+    var dec = stream_decoder.StreamDecoder.initWithThinking(alloc, thinking);
     defer dec.deinit();
-    if (thinking) dec.mode = .thinking;
     try dec.feed(raw, &em, Emitter(Null).onEvent);
     try dec.flush(&em, Emitter(Null).onEvent);
     return em.finish(usage);
@@ -264,7 +263,7 @@ test "a reply with thinking, text and a tool call becomes three output items" {
     const items = v.value.object.get("output").?.array.items;
     try std.testing.expectEqual(@as(usize, 3), items.len);
     try std.testing.expectEqualStrings("reasoning", items[0].object.get("type").?.string);
-    try std.testing.expectEqualStrings("q4z:let me check", items[0].object.get("encrypted_content").?.string);
+    try std.testing.expectEqualStrings("zinc:let me check", items[0].object.get("encrypted_content").?.string);
     try std.testing.expectEqualStrings("Looking now.", items[1].object.get("content").?.array.items[0].object.get("text").?.string);
     try std.testing.expectEqualStrings("exec_command", items[2].object.get("name").?.string);
     try std.testing.expectEqualStrings("{\"cmd\": \"ls\"}", items[2].object.get("arguments").?.string);

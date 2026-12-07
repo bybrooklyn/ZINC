@@ -18,7 +18,7 @@ static inline __m512i step_q4_8x8(const uint8_t * restrict p, __m512i act8, __m5
     return _mm512_dpbusd_epi32(acc, c, act8);
 }
 
-void qwen4_gemv_q4_avx512(const Qwen4Q4Matrix *mat,
+void zinc_gemv_q4_avx512(const ZincQ4Matrix *mat,
                           const int8_t * restrict aq,
                           const int32_t * restrict sum_a,
                           float act_scale,
@@ -83,7 +83,7 @@ void qwen4_gemv_q4_avx512(const Qwen4Q4Matrix *mat,
 #elif defined(__AVX2__) && defined(__F16C__)
 #include <immintrin.h>
 
-void qwen4_gemv_q4_avx512(const Qwen4Q4Matrix *mat,
+void zinc_gemv_q4_avx512(const ZincQ4Matrix *mat,
                           const int8_t * restrict aq,
                           const int32_t * restrict sum_a,
                           float act_scale,
@@ -121,8 +121,8 @@ void qwen4_gemv_q4_avx512(const Qwen4Q4Matrix *mat,
     }
 }
 #else
-void qwen4_gemv_q4_avx512(const Qwen4Q4Matrix *mat, const int8_t *aq,
+void zinc_gemv_q4_avx512(const ZincQ4Matrix *mat, const int8_t *aq,
                           const int32_t *sum_a, float act_scale, float *out_y) {
-    qwen4_gemv_q4_oracle(mat, aq, sum_a, act_scale, out_y);
+    zinc_gemv_q4_oracle(mat, aq, sum_a, act_scale, out_y);
 }
 #endif

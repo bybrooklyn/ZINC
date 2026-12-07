@@ -71,6 +71,8 @@ test "speculative rounds on the device trunk give plain device decoding's tokens
                             var s = try rig.session(gpa, dev);
                             defer s.deinit();
                             s.st.prefill_chunk = 5;
+                            var profile: model_zig.DecodeProfile = .{};
+                            s.decode_profile = &profile;
                             s.speculative = .{ .drafter = if (oracle) o.drafter() else mtp.drafter.drafter(), .max_draft = depth };
                             const got = try s.generate(gpa, prompt, max_tokens, stop, .{});
                             defer gpa.free(got);
@@ -80,7 +82,15 @@ test "speculative rounds on the device trunk give plain device decoding's tokens
                             try testing.expectEqual(plain.truncated, s.truncated);
                             try testing.expectEqual(s.history.items.len - 1, mtp.head.state.pos);
                             const stats = s.spec_stats;
-                            if (oracle and max_tokens == 20 and stop == null) try testing.expect(stats.accepted > 0 and stats.accepted < stats.drafted);
+                            try testing.expectEqual(stats.rounds, stats.draft.rounds + stats.no_draft.rounds);
+                            try testing.expectEqual(stats.rounds, profile.device_calls);
+                            try testing.expectEqual(0, profile.host_calls);
+                            try testing.expectEqual(0, stats.save_bytes);
+                            if (oracle and max_tokens == 20 and stop == null) {
+                                try testing.expect(stats.accepted > 0 and stats.accepted < stats.drafted);
+                                try testing.expect(profile.device_save_bytes > 0);
+                                try testing.expect(profile.device_restore_bytes > 0);
+                            }
                         }
                     }
                 }
@@ -370,6 +380,39 @@ test "the MTP head on its own device step: after truncations, a straight-fed hea
         for (ds, &out) |d, *o| try testing.expectEqual(@as(usize, 3), d.propose(d.ctx, history.items, o));
         try testing.expectEqualSlices(u32, &out[1], &out[0]);
         try testing.expectEqualSlices(f32, heads[1].head.state.logits, heads[0].head.state.logits);
+    }
+    try testing.expect(!rig.gpu.failed);
+}
+
+test "indexed lookup gives plain greedy tokens on the device trunk" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    defer devstep.gpu_attn = false;
+
+    // The tiny checkpoint continues this run with token 305, giving lookup
+    // a matching suffix and a correct draft from the first round.
+    const prompt: [60]u32 = @splat(305);
+    for ([_]bool{ false, true }) |gpu_attn| {
+        devstep.gpu_attn = gpu_attn;
+        const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+        defer dev.deinit();
+        var plain = try rig.session(gpa, dev);
+        defer plain.deinit();
+        const want = try plain.generate(gpa, &prompt, 24, null, .{});
+        defer gpa.free(want);
+
+        var s = try rig.session(gpa, dev);
+        defer s.deinit();
+        s.lookup = try @import("spec.zig").Lookup.init(gpa, 4, .{});
+        const got = try s.generate(gpa, &prompt, 24, null, .{});
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u32, want, got);
+        try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+        try testing.expect(s.spec_stats.drafted > 0);
+        try testing.expect(s.spec_stats.accepted > 0);
+        try testing.expect(dev.vf != null);
     }
     try testing.expect(!rig.gpu.failed);
 }

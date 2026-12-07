@@ -32,7 +32,7 @@ pub const KvCodec = enum { bf16, nvfp4 };
 fn kvCodecEnv() KvCodec {
     // tests choose their codec themselves; the environment must not change their bounds
     if (@import("builtin").is_test) return .bf16;
-    const v = std.c.getenv("Q4Z_KV") orelse return .bf16;
+    const v = std.c.getenv("ZINC_KV") orelse return .bf16;
     return if (std.mem.eql(u8, std.mem.span(v), "nvfp4")) .nvfp4 else .bf16;
 }
 
@@ -59,7 +59,31 @@ pub const WeightProbe = struct {
 /// embeddings start at `emb` in State.img_emb.
 pub const Span = struct { start: usize, h: usize, w: usize, emb: usize = 0 };
 
+pub const DecodeProfile = struct {
+    gdn: u64 = 0,
+    attn: u64 = 0,
+    routed: u64 = 0,
+    shared_router: u64 = 0,
+    hyper: u64 = 0,
+    ple: u64 = 0,
+    final_norm: u64 = 0,
+    head: u64 = 0,
+    sample: u64 = 0,
+    device: u64 = 0,
+    device_save_bytes: u64 = 0,
+    device_restore_bytes: u64 = 0,
+    host_calls: usize = 0,
+    device_calls: usize = 0,
+    /// Includes terminal samples and excludes the initial sample from prefill logits.
+    samples: usize = 0,
+
+    pub fn msPerToken(self: *const DecodeProfile, ns: u64) f64 {
+        return @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(@max(1, self.samples))) / 1e6;
+    }
+};
+
 pub const State = struct {
+    decode_profile: ?*DecodeProfile = null,
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     pos: usize = 0,
@@ -89,19 +113,19 @@ pub const State = struct {
     /// that left); an error stops the prefill.
     chunk_hook: ?Hook = null,
     weight_probe: ?WeightProbe = null,
-    /// Gather expert input statistics during prefill (q4z calib).
+    /// Gather expert input statistics during prefill (zinc calib).
     calib: ?*Calib = null,
     /// Gets every routed expert's inputs during prefill (GPTQ Hessians; bf16 experts only).
     collect: ?Collect = null,
     /// Skip routed experts whose (normalized) weight is below this in decode (0: off).
     min_expert_w: f32 = 0,
     experts_skipped: u64 = 0,
-    /// Count of each (layer, expert) routing choice in decode, [L][E] (q4z kld --route-hist).
+    /// Count of each (layer, expert) routing choice in decode, [L][E] (zinc kld --route-hist).
     route_hist: ?[]u32 = null,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
     kv_f32: bool = false,
     /// How the KV cache is stored when not kv_f32; set before the first token.
-    /// Q4Z_KV=nvfp4 picks NVFP4 at init.
+    /// ZINC_KV=nvfp4 picks NVFP4 at init.
     kv_codec: KvCodec = .bf16,
     /// Tokens per prefill chunk: more reads each expert fewer times but needs more scratch.
     prefill_chunk: usize = 512,
@@ -147,6 +171,16 @@ pub const State = struct {
     ple_emb: []f32,
     ple_a: []f32,
     ple_b: []f32,
+
+    pub inline fn decodeNow(self: *const State) u64 {
+        if (self.decode_profile == null) return 0;
+        const io = if (self.pool) |pool| pool.io else std.Io.Threaded.global_single_threaded.io();
+        return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+    }
+
+    pub inline fn timeDecode(self: *const State, comptime phase: std.meta.FieldEnum(DecodeProfile), start: u64) void {
+        if (self.decode_profile) |profile| @field(profile, @tagName(phase)) += self.decodeNow() - start;
+    }
 
     pub fn init(gpa: std.mem.Allocator, model: *const Model) !State {
         const c = &model.cfg;

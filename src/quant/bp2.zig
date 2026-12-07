@@ -18,8 +18,8 @@ pub const Bp2Matrix = extern struct {
 
 extern "c" fn quarry_bp2_quantize_matrix(w: [*]const f32, rows: usize, cols: usize, ternary: bool, planes: [*]u8, scales: [*]u16, zeros: ?[*]u16) void;
 extern "c" fn quarry_quantize_act_i8(x: [*]const f32, cols: usize, aq: [*]i8, sum_a: [*]i32) f32;
-extern "c" fn qwen4_pin_thread_cpu(cpu_id: c_int) void;
-extern "c" fn qwen4_now_sec() f64;
+extern "c" fn zinc_pin_thread_cpu(cpu_id: c_int) void;
+extern "c" fn zinc_now_sec() f64;
 
 pub extern "c" fn quarry_gemv_bp2_oracle(mat: *const Bp2Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void;
 pub extern "c" fn quarry_gemv_bp2_avx512(mat: *const Bp2Matrix, aq: [*]const i8, sum_a: [*]const i32, act_scale: f32, out_y: [*]f32) void;
@@ -102,7 +102,7 @@ pub const OwnedBp2 = struct {
 };
 
 pub fn runBench(alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
-    qwen4_pin_thread_cpu(0);
+    zinc_pin_thread_cpu(0);
     const M: usize = 2048;
     const K: usize = 512;
     const ng = numGroups(K);
@@ -132,15 +132,15 @@ pub fn runBench(alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
 
     const iters: usize = 600;
     for (0..20) |_| quarry_gemv_bp2_avx512(&m.mat, aq.ptr, sa.ptr, asc, y.ptr);
-    const t0 = qwen4_now_sec();
+    const t0 = zinc_now_sec();
     for (0..iters) |_| quarry_gemv_bp2_avx512(&m.mat, aq.ptr, sa.ptr, asc, y.ptr);
-    const dt_c = qwen4_now_sec() - t0;
+    const dt_c = zinc_now_sec() - t0;
     const gmac_c = (@as(f64, @floatFromInt(iters * M * K)) / dt_c) / 1e9;
 
     for (0..20) |_| gemvBest(&m.mat, aq.ptr, sa.ptr, asc, y.ptr);
-    const t1 = qwen4_now_sec();
+    const t1 = zinc_now_sec();
     for (0..iters) |_| gemvBest(&m.mat, aq.ptr, sa.ptr, asc, y.ptr);
-    const dt_a = qwen4_now_sec() - t1;
+    const dt_a = zinc_now_sec() - t1;
     const gmac_a = (@as(f64, @floatFromInt(iters * M * K)) / dt_a) / 1e9;
     try w.print("gemv_bp2 (ternary/2-bitplane, 2048x512, core 0, bit-exact):\n  c23 avx512:  {d:6.2} G-MAC/s\n  zen5 asm:    {d:6.2} G-MAC/s\n", .{ gmac_c, gmac_a });
     try w.flush();

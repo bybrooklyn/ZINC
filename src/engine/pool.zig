@@ -8,13 +8,13 @@ const spin_limit = 40000;
 /// Task index of a job being set up: no index is below it, so nothing can be claimed.
 const closed: u64 = std.math.maxInt(u32);
 
-extern "c" fn qwen4_pin_thread_cpu(cpu_id: c_int) void;
+extern "c" fn zinc_pin_thread_cpu(cpu_id: c_int) void;
 
-/// Q4Z_PIN=1: worker i runs on logical CPU i (0..n-1 are separate physical cores here), so
+/// ZINC_PIN=1: worker i runs on logical CPU i (0..n-1 are separate physical cores here), so
 /// two expert threads never share a core. Off by default: on a busy desktop a pinned thread
 /// cannot move away from a loaded core.
 fn pinned() bool {
-    const v = std.c.getenv("Q4Z_PIN") orelse return false;
+    const v = std.c.getenv("ZINC_PIN") orelse return false;
     return std.mem.eql(u8, std.mem.span(v), "1");
 }
 
@@ -40,7 +40,7 @@ pub const Pool = struct {
         errdefer gpa.free(threads);
         self.* = .{ .io = io, .gpa = gpa, .threads = threads[0..0] }; // grows as workers start
         const pin = pinned() and n_threads <= (std.Thread.getCpuCount() catch 0) / 2;
-        if (pin) qwen4_pin_thread_cpu(0);
+        if (pin) zinc_pin_thread_cpu(0);
         for (threads, 1..) |*t, cpu| {
             t.* = std.Thread.spawn(.{}, worker, .{ self, if (pin) @as(c_int, @intCast(cpu)) else -1 }) catch |e| {
                 self.stopWorkers();
@@ -111,7 +111,7 @@ pub const Pool = struct {
     }
 
     fn worker(self: *Pool, cpu: c_int) void {
-        if (cpu >= 0) qwen4_pin_thread_cpu(cpu);
+        if (cpu >= 0) zinc_pin_thread_cpu(cpu);
         var seen: u32 = 0;
         while (true) {
             var spins: u32 = 0;

@@ -208,7 +208,7 @@ fn nSel(c: *const Config, pos: usize) usize {
     return @min((pos + 1) / c.idx_group, c.idx_budget / c.idx_group);
 }
 
-/// Q4Z_IDX_SEQ=1 (or this): prefill attention runs core token by token.
+/// ZINC_IDX_SEQ=1 (or this): prefill attention runs core token by token.
 pub var idx_seq = false;
 
 /// A prefill chunk's attention: n tokens from position p0, one row each in qg, kk, vv, iq
@@ -221,7 +221,7 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
     const id = (c.idx_heads + 1) * D;
     const gsz = c.idx_group;
     const kb = c.idx_budget / gsz;
-    if (idx_seq or n < 4 or std.c.getenv("Q4Z_IDX_SEQ") != null) { // few tokens: pool over groups
+    if (idx_seq or n < 4 or std.c.getenv("ZINC_IDX_SEQ") != null) { // few tokens: pool over groups
         for (0..n) |t| {
             st.pos = p0 + t;
             st.ropeAt(st.pos3(st.pos), st.cos, st.sin);

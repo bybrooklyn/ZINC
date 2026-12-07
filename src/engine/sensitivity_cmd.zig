@@ -1,12 +1,12 @@
 const std = @import("std");
-const qwen4 = @import("../qwen4/model.zig");
-const probe = @import("../qwen4/sensitivity.zig");
+const engine = @import("model.zig");
+const probe = @import("sensitivity.zig");
 const bpe = @import("../tok/bpe.zig");
-const kld = @import("kld.zig");
-const load = @import("load.zig");
+const kld = @import("../cli/kld.zig");
+const load = @import("../cli/load.zig");
 
 const usage =
-    \\usage: q4z sensitivity --model DIR --text FILE --out JSON
+    \\usage: zinc sensitivity --model DIR --text FILE --out JSON
     \\  [--tokens 128] [--batch 32] [--threads 4] [--kl-budget 0.02]
     \\  [--shortlist 4] [--screen-error 0.20]
     \\  Runs on CPU. Repeat the same command to resume from JSON.
@@ -64,7 +64,7 @@ const Journal = struct {
     dir: std.Io.Dir,
     name: []const u8,
     progress: Progress,
-    st: *qwen4.State,
+    st: *engine.State,
     weights: *probe.Probe,
     out: *std.Io.Writer,
     started: std.Io.Timestamp,
@@ -130,10 +130,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (!options.valid() or model_dir == null or text_file == null or output == null) return help(out);
 
     const path = model_dir.?;
-    var ckpt = try qwen4.Checkpoint.openDir(io, gpa, path);
+    var ckpt = try engine.Checkpoint.openDir(io, gpa, path);
     defer ckpt.deinit();
     const config = load.readFirst(io, arena, path, &.{"config.json"}) orelse return error.MissingConfig;
-    var model = try qwen4.Model.init(gpa, &ckpt, config);
+    var model = try engine.Model.init(gpa, &ckpt, config);
     defer model.deinit();
 
     const tokenizer = load.readFirst(io, arena, path, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return error.MissingTokenizer;
@@ -167,7 +167,7 @@ fn search(
     io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
-    model: *const qwen4.Model,
+    model: *const engine.Model,
     groups: []const probe.Group,
     ids: []const u32,
     config: []const u8,
@@ -223,11 +223,11 @@ fn search(
         if (progress.selection) |selection| return show(out, selection);
     }
 
-    var st = try qwen4.State.init(gpa, model);
+    var st = try engine.State.init(gpa, model);
     defer st.deinit();
     st.kv_codec = .bf16;
     st.prefetch = true;
-    const pool = try qwen4.Pool.create(gpa, io, options.threads);
+    const pool = try engine.Pool.create(gpa, io, options.threads);
     defer pool.destroy();
     st.pool = pool;
     var weights = try probe.Probe.init(arena, groups, progress.screens, options.threads);
@@ -367,7 +367,7 @@ fn cheaper(a: f64, b: f64, a_bytes: usize, b_bytes: usize) bool {
     return if (a == b) a_bytes > b_bytes else a < b;
 }
 
-fn measure(gpa: std.mem.Allocator, model: *const qwen4.Model, st: *qwen4.State, ref: []const u8, fp: u64, batch: usize) !kld.Summary {
+fn measure(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, batch: usize) !kld.Summary {
     st.reset(model);
     var result = try kld.compareBatched(gpa, model, st, ref, fp, null, batch);
     defer result.deinit(gpa);
@@ -397,8 +397,8 @@ test "tiny sensitivity screens all precisions and resumes a saved stage" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = qwen4.testdata.config });
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = qwen4.testdata.model });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = engine.testdata.config });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = engine.testdata.model });
     try tmp.dir.writeFile(io, .{
         .sub_path = "tokenizer.json",
         .data =

@@ -3,12 +3,14 @@ const stream_decoder = @import("../tok/stream_decoder.zig");
 const chat = @import("../tok/chat.zig");
 const tool_call = @import("tool_call.zig");
 const responses = @import("responses.zig");
+const placement = @import("placement.zig");
+const moe = @import("../engine/moe.zig");
 const stops = @import("stops.zig");
 const chat_resp = @import("../tok/chat_resp.zig");
 const bpe = @import("../tok/bpe.zig");
-const qwen4 = @import("../qwen4/model.zig");
+const engine = @import("../engine/model.zig");
 const Slots = @import("slots.zig").Slots;
-const Image = @import("../qwen4/session.zig").Image;
+const Image = @import("../engine/session.zig").Image;
 
 pub const model_id = "qwen4-35b-a3b";
 const ui_html = @embedFile("ui.html");
@@ -22,8 +24,9 @@ pub const ServerConfig = struct {
     port: u16 = 8080,
     model_path: ?[]const u8 = null,
     tensors_loaded: usize = 0,
+    model_file_bytes: u64 = 0,
     /// One session for every request (tests), unless `slots` is set.
-    loaded_model: ?*qwen4.Session = null,
+    loaded_model: ?*engine.Session = null,
     /// A session per conversation (serve): each request goes to the one it continues.
     slots: ?*Slots = null,
     tokenizer: ?*const bpe.Tokenizer = null,
@@ -31,7 +34,7 @@ pub const ServerConfig = struct {
     default_sample: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 },
     chat: chat.Options = .{},
     /// The vision encoder, when the model has one and it loaded (images are refused without).
-    vision: ?*const qwen4.vision.Vision = null,
+    vision: ?*const engine.vision.Vision = null,
     /// With io, connections get their own threads and generation takes `model_lock`,
     /// so health checks and model lists answer while a long prompt is prefilled.
     io: ?std.Io = null,
@@ -49,7 +52,7 @@ pub const ServerConfig = struct {
 /// (the same seed, prompt and settings give the same reply) or else from fresh entropy, so
 /// a reply never depends on what other clients asked before. Sampling settings are read
 /// from each request over the server defaults; nothing carries over.
-fn reseed(cfg: ServerConfig, lm: *qwen4.Session, seed: ?u64) void {
+fn reseed(cfg: ServerConfig, lm: *engine.Session, seed: ?u64) void {
     lm.prng = .init(seed orelse cfg.fresh_seed(cfg.io));
 }
 
@@ -78,7 +81,7 @@ fn hasModel(cfg: ServerConfig) bool {
 }
 
 /// The session for `prompt` (its images set on it); call doneWith after generating.
-fn sessionFor(cfg: ServerConfig, prompt: []const u32, images: []const Image) !*qwen4.Session {
+fn sessionFor(cfg: ServerConfig, prompt: []const u32, images: []const Image) !*engine.Session {
     if (cfg.slots) |sl| return sl.pick(prompt, images);
     const lm = cfg.loaded_model.?;
     lm.images = images;
@@ -89,7 +92,7 @@ fn doneWith(cfg: ServerConfig) void {
     if (cfg.slots) |sl| sl.finish();
 }
 
-fn cpuPool(cfg: ServerConfig) ?*qwen4.Pool {
+fn cpuPool(cfg: ServerConfig) ?*engine.Pool {
     if (cfg.slots) |sl| return sl.settings.pool;
     return if (cfg.loaded_model) |lm| lm.st.pool else null;
 }
@@ -104,12 +107,12 @@ fn keepAlive(ctx: *anyopaque) anyerror!void {
     try checkConnection(k.fd);
     try writeAll(k.fd, switch (k.api) {
         .anthropic => "event: ping\ndata: {\"type\":\"ping\"}\n\n",
-        .responses => "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_q4z\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"" ++ model_id ++ "\",\"output\":[]}}\n\n",
+        .responses => "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_zinc\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"" ++ model_id ++ "\",\"output\":[]}}\n\n",
         .openai => ": keep-alive\n\n",
     });
 }
 
-fn setHook(lm: *qwen4.Session, k: *const KeepAlive) void {
+fn setHook(lm: *engine.Session, k: *const KeepAlive) void {
     lm.st.chunk_hook = .{ .ctx = @ptrCast(@constCast(k)), .f = keepAlive };
 }
 
@@ -252,6 +255,10 @@ pub fn appendJsonEscaped(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: [
 
 /// Format decoded Qwen4 output stream into an OpenAI /v1/chat/completions JSON response.
 pub fn formatOpenAiResponse(alloc: std.mem.Allocator, raw_model_output: []const u8) ![]u8 {
+    return formatOpenAiResponseWithThinking(alloc, raw_model_output, false);
+}
+
+fn formatOpenAiResponseWithThinking(alloc: std.mem.Allocator, raw_model_output: []const u8, thinking: bool) ![]u8 {
     const Ctx = struct {
         alloc: std.mem.Allocator,
         text: std.ArrayList(u8) = .empty,
@@ -273,7 +280,7 @@ pub fn formatOpenAiResponse(alloc: std.mem.Allocator, raw_model_output: []const 
         }
     };
 
-    var dec = stream_decoder.StreamDecoder.init(alloc);
+    var dec = stream_decoder.StreamDecoder.initWithThinking(alloc, thinking);
     defer dec.deinit();
     var ctx = Ctx{ .alloc = alloc };
     defer ctx.deinit();
@@ -284,7 +291,7 @@ pub fn formatOpenAiResponse(alloc: std.mem.Allocator, raw_model_output: []const 
     errdefer out.deinit(alloc);
 
     const finish = if (ctx.tools.items.len > 0) "tool_calls" else if (reply_truncated) "length" else "stop";
-    try out.appendSlice(alloc, "{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"");
+    try out.appendSlice(alloc, "{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"");
     try appendJsonEscaped(alloc, &out, ctx.text.items);
     try out.appendSlice(alloc, "\"");
 
@@ -301,7 +308,7 @@ pub fn formatOpenAiResponse(alloc: std.mem.Allocator, raw_model_output: []const 
             const tc = try parseToolCallAlloc(alloc, raw_tc);
             defer tc.deinit(alloc);
             var id_buf: [48]u8 = undefined;
-            const call_id = std.fmt.bufPrint(&id_buf, "call_q4z_{x}_{d}", .{ responses.newId(), idx }) catch "call_q4z";
+            const call_id = std.fmt.bufPrint(&id_buf, "call_zinc_{x}_{d}", .{ responses.newId(), idx }) catch "call_zinc";
             try out.appendSlice(alloc, "{\"id\":\"");
             try out.appendSlice(alloc, call_id);
             try out.appendSlice(alloc, "\",\"type\":\"function\",\"function\":{\"name\":\"");
@@ -321,6 +328,10 @@ pub fn formatOpenAiResponse(alloc: std.mem.Allocator, raw_model_output: []const 
 
 /// Format decoded Qwen4 output stream into an Anthropic /v1/messages JSON response.
 pub fn formatAnthropicResponse(alloc: std.mem.Allocator, raw_model_output: []const u8) ![]u8 {
+    return formatAnthropicResponseWithThinking(alloc, raw_model_output, false);
+}
+
+fn formatAnthropicResponseWithThinking(alloc: std.mem.Allocator, raw_model_output: []const u8, thinking: bool) ![]u8 {
     const Ctx = struct {
         alloc: std.mem.Allocator,
         text: std.ArrayList(u8) = .empty,
@@ -342,7 +353,7 @@ pub fn formatAnthropicResponse(alloc: std.mem.Allocator, raw_model_output: []con
         }
     };
 
-    var dec = stream_decoder.StreamDecoder.init(alloc);
+    var dec = stream_decoder.StreamDecoder.initWithThinking(alloc, thinking);
     defer dec.deinit();
     var ctx = Ctx{ .alloc = alloc };
     defer ctx.deinit();
@@ -353,7 +364,7 @@ pub fn formatAnthropicResponse(alloc: std.mem.Allocator, raw_model_output: []con
     errdefer out.deinit(alloc);
 
     const stop_reason = if (ctx.tools.items.len > 0) "tool_use" else if (reply_truncated) "max_tokens" else "end_turn";
-    try out.appendSlice(alloc, "{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[");
+    try out.appendSlice(alloc, "{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[");
 
     var first = true;
     if (ctx.think.items.len > 0) {
@@ -375,7 +386,7 @@ pub fn formatAnthropicResponse(alloc: std.mem.Allocator, raw_model_output: []con
         const tc = try parseToolCallAlloc(alloc, raw_tc);
         defer tc.deinit(alloc);
         var id_buf: [48]u8 = undefined;
-        const call_id = std.fmt.bufPrint(&id_buf, "toolu_q4z_{x}_{d}", .{ responses.newId(), idx }) catch "toolu_q4z";
+        const call_id = std.fmt.bufPrint(&id_buf, "toolu_zinc_{x}_{d}", .{ responses.newId(), idx }) catch "toolu_zinc";
         try out.appendSlice(alloc, "{\"type\":\"tool_use\",\"id\":\"");
         try out.appendSlice(alloc, call_id);
         try out.appendSlice(alloc, "\",\"name\":\"");
@@ -412,6 +423,10 @@ fn writeAll(fd: std.c.fd_t, data: []const u8) error{SocketWriteFailed}!void {
 
 /// Format decoded Qwen4 output stream into OpenAI SSE chunks (data: {...}\n\n ... data: [DONE]\n\n).
 pub fn formatOpenAiSse(alloc: std.mem.Allocator, raw_model_output: []const u8) ![]u8 {
+    return formatOpenAiSseWithThinking(alloc, raw_model_output, false);
+}
+
+fn formatOpenAiSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []const u8, thinking: bool) ![]u8 {
     const Ctx = struct {
         alloc: std.mem.Allocator,
         out: std.ArrayList(u8) = .empty,
@@ -419,12 +434,12 @@ pub fn formatOpenAiSse(alloc: std.mem.Allocator, raw_model_output: []const u8) !
         fn cb(self: *@This(), ev: stream_decoder.Event) !void {
             switch (ev.kind) {
                 .thinking => {
-                    try self.out.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"");
+                    try self.out.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"");
                     try appendJsonEscaped(self.alloc, &self.out, ev.data);
                     try self.out.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
                 },
                 .text => {
-                    try self.out.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
+                    try self.out.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
                     try appendJsonEscaped(self.alloc, &self.out, ev.data);
                     try self.out.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
                 },
@@ -432,7 +447,7 @@ pub fn formatOpenAiSse(alloc: std.mem.Allocator, raw_model_output: []const u8) !
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
                     defer tc.deinit(self.alloc);
                     var buf: [256]u8 = undefined;
-                    const head = std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_q4z_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ self.tool_idx, self.tool_idx }) catch return;
+                    const head = std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_zinc_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ self.tool_idx, self.tool_idx }) catch return;
                     self.tool_idx += 1;
                     try self.out.appendSlice(self.alloc, head);
                     try appendJsonEscaped(self.alloc, &self.out, tc.name);
@@ -445,7 +460,7 @@ pub fn formatOpenAiSse(alloc: std.mem.Allocator, raw_model_output: []const u8) !
         }
     };
 
-    var dec = stream_decoder.StreamDecoder.init(alloc);
+    var dec = stream_decoder.StreamDecoder.initWithThinking(alloc, thinking);
     defer dec.deinit();
     var ctx = Ctx{ .alloc = alloc };
     errdefer ctx.out.deinit(alloc);
@@ -453,7 +468,7 @@ pub fn formatOpenAiSse(alloc: std.mem.Allocator, raw_model_output: []const u8) !
     try dec.flush(&ctx, Ctx.cb);
 
     const finish = if (ctx.tool_idx > 0) "tool_calls" else if (reply_truncated) "length" else "stop";
-    try ctx.out.appendSlice(alloc, "data: {\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"");
+    try ctx.out.appendSlice(alloc, "data: {\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"");
     try ctx.out.appendSlice(alloc, finish);
     try ctx.out.appendSlice(alloc, "\"}]}\n\ndata: [DONE]\n\n");
     return ctx.out.toOwnedSlice(alloc);
@@ -461,6 +476,10 @@ pub fn formatOpenAiSse(alloc: std.mem.Allocator, raw_model_output: []const u8) !
 
 /// Format decoded Qwen4 output stream into Anthropic Messages SSE events.
 pub fn formatAnthropicSse(alloc: std.mem.Allocator, raw_model_output: []const u8) ![]u8 {
+    return formatAnthropicSseWithThinking(alloc, raw_model_output, false);
+}
+
+fn formatAnthropicSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []const u8, thinking: bool) ![]u8 {
     const Ctx = struct {
         alloc: std.mem.Allocator,
         out: std.ArrayList(u8) = .empty,
@@ -500,7 +519,7 @@ pub fn formatAnthropicSse(alloc: std.mem.Allocator, raw_model_output: []const u8
                     defer tc.deinit(self.alloc);
                     try self.out.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
                     try self.out.appendSlice(self.alloc, idx_s);
-                    try self.out.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_q4z_");
+                    try self.out.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_zinc_");
                     try self.out.appendSlice(self.alloc, idx_s);
                     try self.out.appendSlice(self.alloc, "\",\"name\":\"");
                     try appendJsonEscaped(self.alloc, &self.out, tc.name);
@@ -518,11 +537,11 @@ pub fn formatAnthropicSse(alloc: std.mem.Allocator, raw_model_output: []const u8
         }
     };
 
-    var dec = stream_decoder.StreamDecoder.init(alloc);
+    var dec = stream_decoder.StreamDecoder.initWithThinking(alloc, thinking);
     defer dec.deinit();
     var ctx = Ctx{ .alloc = alloc };
     errdefer ctx.out.deinit(alloc);
-    try ctx.out.appendSlice(alloc, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
+    try ctx.out.appendSlice(alloc, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
     try dec.feed(raw_model_output, &ctx, Ctx.cb);
     try dec.flush(&ctx, Ctx.cb);
 
@@ -622,10 +641,10 @@ const Prompt = struct {
 /// Encode the prompt's images (under the model lock) and expand each pad to its patch count.
 /// Null when there are none; deinit the result after the request (the session's images
 /// point into it).
-fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt) !?qwen4.vision_input.Out {
+fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt) !?engine.vision_input.Out {
     if (prompt.images.len == 0) return null;
     const v = cfg.vision orelse return error.NoVision;
-    var vis = try qwen4.vision_input.prepare(alloc, v, cpuPool(cfg), prompt.ids, tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision, prompt.images);
+    var vis = try engine.vision_input.prepare(alloc, v, cpuPool(cfg), prompt.ids, tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision, prompt.images);
     errdefer vis.deinit(alloc);
     const expanded = try alloc.dupe(u32, vis.ids);
     alloc.free(prompt.ids);
@@ -639,7 +658,7 @@ fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api,
     defer arena.deinit();
     const prompt = try chat.encode(arena.allocator(), api, body, opts);
     if (opts.ascii_only) {
-        std.debug.print("q4z serve: ASCII-only input: {d} dropped, {d} replaced\n", .{
+        std.debug.print("zinc serve: ASCII-only input: {d} dropped, {d} replaced\n", .{
             prompt.ascii_stats.dropped, prompt.ascii_stats.replaced,
         });
     }
@@ -658,7 +677,7 @@ fn clientGone(ctx: *anyopaque) anyerror!void {
     try checkConnection(@as(*const std.c.fd_t, @ptrCast(@alignCast(ctx))).*);
 }
 
-fn generateBuffered(fd: ?std.c.fd_t, lm: *qwen4.Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, sample: sampler.SampleParams, tok: ?*const bpe.Tokenizer, stop_list: []const []const u8) ![]u32 {
+fn generateBuffered(fd: ?std.c.fd_t, lm: *engine.Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, sample: sampler.SampleParams, tok: ?*const bpe.Tokenizer, stop_list: []const []const u8) ![]u32 {
     const Buffer = struct {
         fd: ?std.c.fd_t,
         alloc: std.mem.Allocator,
@@ -741,6 +760,11 @@ const ChatFailure = struct {
     fn fromError(api: chat.Api, err: anyerror) ChatFailure {
         return switch (err) {
             error.InvalidRequest => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "could not read messages (text content only)"),
+            error.InvalidChatTemplateKwargs => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "expected an object or null for chat_template_kwargs"),
+            error.InvalidEnableThinking => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "expected true, false or null for enable_thinking"),
+            error.InvalidPreserveThinking => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "expected true, false or null for preserve_thinking"),
+            error.InvalidReasoningEffort => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "invalid reasoning_effort"),
+            error.ConflictingThinkingSettings => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "conflicting thinking settings"),
             error.UnsupportedContent => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported content: images must be base64 data (no remote URLs); no audio or files"),
             error.NoVision => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "this server was started without the vision encoder"),
             error.InvalidImage, error.BadImage => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "the image could not be decoded (PNG or JPEG, base64)"),
@@ -803,7 +827,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     const req_line = req[0..line_end];
 
     if (std.mem.startsWith(u8, req_line, "GET /health")) {
-        const head = "{{\"status\":\"ok\",\"engine\":\"q4z\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},";
+        const head = "{{\"status\":\"ok\",\"engine\":\"zinc\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},";
         // the slots' figures as of their last request: read without the model lock
         if (cfg.slots) |sl| {
             const fields = try sl.report(alloc);
@@ -826,17 +850,28 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         return .{
             .status = "200 OK",
             .content_type = "application/json",
-            .body = try alloc.dupe(u8, "{\"object\":\"list\",\"data\":[{\"id\":\"" ++ model_id ++ "\",\"object\":\"model\",\"owned_by\":\"q4z\"}],\"models\":[]}"),
+            .body = try alloc.dupe(u8, "{\"object\":\"list\",\"data\":[{\"id\":\"" ++ model_id ++ "\",\"object\":\"model\",\"owned_by\":\"zinc\"}],\"models\":[]}"),
         };
+    }
+    const path = std.mem.cutScalar(u8, req_line, ' ');
+    if (path) |method| {
+        const target = std.mem.sliceTo(method[1], ' ');
+        if (std.mem.eql(u8, method[0], "GET") and std.mem.eql(u8, std.mem.sliceTo(target, '?'), "/v1/model/placement")) {
+            const body = if (cfg.slots) |sl|
+                try placement.format(alloc, sl.model, sl.settings.gpu, cfg.model_file_bytes, false, moe.bf16Down())
+            else if (cfg.loaded_model) |lm|
+                try placement.format(alloc, lm.model, lm.st.gpu, cfg.model_file_bytes, lm.st.bf16_experts, moe.bf16Down())
+            else
+                return .{
+                    .status = "503 Service Unavailable",
+                    .content_type = "application/json",
+                    .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"No model loaded.\"}}"),
+                };
+            return .{ .status = "200 OK", .content_type = "application/json", .body = body };
+        }
     }
     if (chatApi(req_line)) |api| {
         const api_now = api;
-        if (!hasModel(cfg)) return .{
-            .status = "503 Service Unavailable",
-            .content_type = "application/json",
-            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"No model loaded. Start with: q4z serve --model <checkpoint dir>\"}}"),
-        };
-
         const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
         const req_body = if (body_off) |o| req[o + 4 ..] else "";
         var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
@@ -845,15 +880,25 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         var tools_arena = std.heap.ArenaAllocator.init(alloc);
         defer tools_arena.deinit();
         const req_root: ?std.json.ObjectMap = if (req_json) |j| (if (j.value == .object) j.value.object else null) else null;
+        if (cfg.tokenizer == null or !hasModel(cfg)) {
+            if (req_root) |root| _ = try chat.thinkingControls(api, root);
+        }
+        if (!hasModel(cfg)) return .{
+            .status = "503 Service Unavailable",
+            .content_type = "application/json",
+            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"model_not_loaded\",\"message\":\"No model loaded. Start with: zinc serve --model <checkpoint dir>\"}}"),
+        };
         request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
 
         var usage: responses.Usage = .{};
+        var thinking = false;
         const raw_out = if (cfg.tokenizer) |tok| blk: {
             var prompt = try promptIds(alloc, tok, api, req_body, cfg.chat);
             defer prompt.deinit(alloc);
+            thinking = prompt.thinking;
             var vis = try withImages(alloc, cfg, tok, &prompt);
             defer if (vis) |*o| o.deinit(alloc);
             const lm = try sessionFor(cfg, prompt.ids, if (vis) |o| o.images else &.{});
@@ -866,9 +911,12 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             usage = .{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = gen_ids.len, .truncated = lm.truncated };
             reply_truncated = lm.truncated;
             const text = try tok.decode(alloc, gen_ids);
-            defer alloc.free(text);
-            // the prompt already opened the think block, so the reply starts inside it
-            break :blk try std.mem.concat(alloc, u8, &.{ if (prompt.thinking) "<think>" else "", cutAtStop(text, gp.stops) });
+            errdefer alloc.free(text);
+            const cut = cutAtStop(text, gp.stops);
+            if (cut.len == text.len) break :blk text;
+            const result = try alloc.dupe(u8, cut);
+            alloc.free(text);
+            break :blk result;
         } else blk: {
             const lm = try sessionFor(cfg, &.{1}, &.{});
             defer doneWith(cfg);
@@ -881,14 +929,14 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
 
         if (api == .responses) {
             const ns = chat_resp.namespaces(tools_arena.allocator(), req_root orelse .empty) catch &.{};
-            return .{ .status = "200 OK", .content_type = "application/json", .body = try responses.format(alloc, raw_out, false, request_tools, ns, usage) };
+            return .{ .status = "200 OK", .content_type = "application/json", .body = try responses.format(alloc, raw_out, thinking, request_tools, ns, usage) };
         }
         if (api == .openai) {
-            if (wantsStream(req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSse(alloc, raw_out) };
-            return .{ .status = "200 OK", .content_type = "application/json", .body = try formatOpenAiResponse(alloc, raw_out) };
+            if (wantsStream(req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSseWithThinking(alloc, raw_out, thinking) };
+            return .{ .status = "200 OK", .content_type = "application/json", .body = try formatOpenAiResponseWithThinking(alloc, raw_out, thinking) };
         }
-        if (wantsStream(req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatAnthropicSse(alloc, raw_out) };
-        return .{ .status = "200 OK", .content_type = "application/json", .body = try formatAnthropicResponse(alloc, raw_out) };
+        if (wantsStream(req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatAnthropicSseWithThinking(alloc, raw_out, thinking) };
+        return .{ .status = "200 OK", .content_type = "application/json", .body = try formatAnthropicResponseWithThinking(alloc, raw_out, thinking) };
     }
     return .{
         .status = "404 Not Found",
@@ -904,7 +952,7 @@ fn toolsValue(arena: std.mem.Allocator, api: chat.Api, root: ?std.json.ObjectMap
     return .{ .array = std.json.Array.fromOwnedSlice(arena, arena.dupe(std.json.Value, list) catch return null) };
 }
 
-fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams, namespaces: []const []const u8) !void {
+fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams, namespaces: []const []const u8) !void {
     try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     const ka: KeepAlive = .{ .fd = fd, .api = .responses };
     setHook(lm, &ka);
@@ -935,14 +983,13 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
     var live: Live = .{
         .em = .{ .alloc = alloc, .sink = .{ .fd = fd }, .tools = request_tools, .namespaces = namespaces, .id = responses.newId(), .model = model_id },
         .tok = tok,
-        .dec = stream_decoder.StreamDecoder.init(alloc),
+        .dec = stream_decoder.StreamDecoder.initWithThinking(alloc, prompt.thinking),
         .filt = .{ .stops = gp.stops },
     };
     defer live.em.deinit();
     defer live.dec.deinit();
     defer live.filt.deinit(alloc);
     defer live.safe.deinit(alloc);
-    if (prompt.thinking) live.dec.mode = .thinking;
     try live.em.begin();
     const produced = try lm.generateStream(alloc, prompt.ids, gp.max_tokens, tok.special_to_id.get("<|im_end|>"), gp.sample, &live, Live.onToken);
     live.em.truncated = lm.truncated;
@@ -952,7 +999,7 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
     alloc.free(final);
 }
 
-fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
+fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
     try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     const ka: KeepAlive = .{ .fd = fd, .api = .openai };
     setHook(lm, &ka);
@@ -973,13 +1020,13 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
             defer buf.deinit(self.alloc);
             switch (ev.kind) {
                 .thinking => {
-                    try buf.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"");
+                    try buf.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"");
                     try appendJsonEscaped(self.alloc, &buf, ev.data);
                     try buf.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
                     try writeAll(self.fd, buf.items);
                 },
                 .text => {
-                    try buf.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
+                    try buf.appendSlice(self.alloc, "data: {\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
                     try appendJsonEscaped(self.alloc, &buf, ev.data);
                     try buf.appendSlice(self.alloc, "\"},\"finish_reason\":null}]}\n\n");
                     try writeAll(self.fd, buf.items);
@@ -988,7 +1035,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
                     defer tc.deinit(self.alloc);
                     var hbuf: [256]u8 = undefined;
-                    const head = std.fmt.bufPrint(&hbuf, "data: {{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_q4z_{x}_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ self.tool_idx, responses.newId(), self.tool_idx }) catch return;
+                    const head = std.fmt.bufPrint(&hbuf, "data: {{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_zinc_{x}_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ self.tool_idx, responses.newId(), self.tool_idx }) catch return;
                     self.tool_idx += 1;
                     try buf.appendSlice(self.alloc, head);
                     try appendJsonEscaped(self.alloc, &buf, tc.name);
@@ -1011,10 +1058,9 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
         }
     };
 
-    var ctx = LiveCtx{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.init(alloc), .filt = .{ .stops = gp.stops } };
+    var ctx = LiveCtx{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.initWithThinking(alloc, prompt.thinking), .filt = .{ .stops = gp.stops } };
     defer ctx.filt.deinit(alloc);
     defer ctx.safe.deinit(alloc);
-    if (prompt.thinking) ctx.dec.mode = .thinking;
     defer ctx.dec.deinit();
     _ = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveCtx.onToken);
     reply_truncated = lm.truncated;
@@ -1023,16 +1069,16 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
 
     const finish = if (ctx.tool_idx > 0) "tool_calls" else if (reply_truncated) "length" else "stop";
     var end_buf: [192]u8 = undefined;
-    const end_msg = std.fmt.bufPrint(&end_buf, "data: {{\"id\":\"chatcmpl-q4z\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\ndata: [DONE]\n\n", .{finish}) catch return;
+    const end_msg = std.fmt.bufPrint(&end_buf, "data: {{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\ndata: [DONE]\n\n", .{finish}) catch return;
     try writeAll(fd, end_msg);
 }
 
-fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
+fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
     try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     const ka: KeepAlive = .{ .fd = fd, .api = .anthropic };
     setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
-    try writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q4z\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
+    try writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
 
     const prompt_ids = prompt.ids;
     const stop_id = tok.special_to_id.get("<|im_end|>");
@@ -1053,7 +1099,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
             if (self.open == .none) return;
             var b: [160]u8 = undefined;
             if (self.open == .thinking) { // clients expect a signature to hand back on later turns
-                try writeAll(self.fd, std.fmt.bufPrint(&b, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"q4z\"}}}}\n\n", .{self.block_idx}) catch unreachable);
+                try writeAll(self.fd, std.fmt.bufPrint(&b, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"zinc\"}}}}\n\n", .{self.block_idx}) catch unreachable);
             }
             try writeAll(self.fd, std.fmt.bufPrint(&b, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{self.block_idx}) catch unreachable);
             self.block_idx += 1;
@@ -1089,7 +1135,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
                     const is = std.fmt.bufPrint(&ib, "{d}", .{self.block_idx}) catch "0";
                     try buf.appendSlice(self.alloc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":");
                     try buf.appendSlice(self.alloc, is);
-                    try buf.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_q4z_");
+                    try buf.appendSlice(self.alloc, ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_zinc_");
                     try buf.print(self.alloc, "{x}_{s}", .{ responses.newId(), is });
                     try buf.appendSlice(self.alloc, "\",\"name\":\"");
                     try appendJsonEscaped(self.alloc, &buf, tc.name);
@@ -1117,10 +1163,9 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
         }
     };
 
-    var ctx = LiveAnt{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.init(alloc), .filt = .{ .stops = gp.stops } };
+    var ctx = LiveAnt{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.initWithThinking(alloc, prompt.thinking), .filt = .{ .stops = gp.stops } };
     defer ctx.filt.deinit(alloc);
     defer ctx.safe.deinit(alloc);
-    if (prompt.thinking) ctx.dec.mode = .thinking;
     defer ctx.dec.deinit();
     const produced = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveAnt.onToken);
     reply_truncated = lm.truncated;
@@ -1135,6 +1180,8 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
 }
 
 pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !void {
+    // Cache the expert fallback setting before any request threads read it.
+    _ = moe.bf16Down();
     try ignoreSigpipe(null);
     const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
     if (sock < 0) return error.SocketFailed;
@@ -1151,7 +1198,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     if (std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) < 0) return error.BindFailed;
     if (std.c.listen(sock, 32) < 0) return error.ListenFailed;
 
-    try out.print("q4z serve: listening on http://{d}.{d}.{d}.{d}:{d} (OpenAI /v1 + Anthropic /v1/messages)\n", .{
+    try out.print("zinc serve: listening on http://{d}.{d}.{d}.{d}:{d} (OpenAI /v1 + Anthropic /v1/messages)\n", .{
         cfg.host[0], cfg.host[1], cfg.host[2], cfg.host[3], cfg.port,
     });
     try out.flush();
@@ -1365,7 +1412,7 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
     const h = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
     defer alloc.free(h.body);
     try std.testing.expectEqualStrings("200 OK", h.status);
-    try std.testing.expect(std.mem.indexOf(u8, h.body, "\"engine\":\"q4z\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h.body, "\"engine\":\"zinc\"") != null);
 
     const no_model = try handleRequest(alloc, .{}, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n");
     defer alloc.free(no_model.body);
@@ -1414,12 +1461,12 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(alloc, hf_tok);
     defer tok.deinit();
 
-    var ckpt = qwen4.Checkpoint.init(alloc);
+    var ckpt = engine.Checkpoint.init(alloc);
     defer ckpt.deinit();
-    try ckpt.addSafetensors(qwen4.testdata.model);
-    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
     defer model.deinit();
-    var session = try qwen4.Session.init(alloc, &model, null);
+    var session = try engine.Session.init(alloc, &model, null);
     defer session.deinit();
 
     const cfg = ServerConfig{ .model_path = "fixture", .tensors_loaded = ckpt.map.count(), .loaded_model = &session, .tokenizer = &tok, .max_tokens = 3 };
@@ -1659,12 +1706,12 @@ test "a client that leaves mid-stream ends generation and frees the model" {
     const alloc = std.testing.allocator;
     var tok = try fixtureTokenizer(alloc);
     defer tok.deinit();
-    var ckpt = qwen4.Checkpoint.init(alloc);
+    var ckpt = engine.Checkpoint.init(alloc);
     defer ckpt.deinit();
-    try ckpt.addSafetensors(qwen4.testdata.model);
-    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
     defer model.deinit();
-    var session = try qwen4.Session.init(alloc, &model, null);
+    var session = try engine.Session.init(alloc, &model, null);
     defer session.deinit();
     const cfg: ServerConfig = .{ .io = std.testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 4000, .default_sample = .{} };
     const Peer = struct { // reads `limit` bytes of the reply, then hangs up
@@ -1712,12 +1759,12 @@ test "a reply without a seed does not depend on earlier requests' sampling" {
     const alloc = std.testing.allocator;
     var tok = try fixtureTokenizer(alloc);
     defer tok.deinit();
-    var ckpt = qwen4.Checkpoint.init(alloc);
+    var ckpt = engine.Checkpoint.init(alloc);
     defer ckpt.deinit();
-    try ckpt.addSafetensors(qwen4.testdata.model);
-    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
     defer model.deinit();
-    var session = try qwen4.Session.init(alloc, &model, null);
+    var session = try engine.Session.init(alloc, &model, null);
     defer session.deinit();
     const Fixed = struct {
         var seed: u64 = 1;
@@ -1752,12 +1799,12 @@ test "malformed UTF-8 in a request body is 400, never a panic" {
     const alloc = std.testing.allocator;
     var tok = try fixtureTokenizer(alloc);
     defer tok.deinit();
-    var ckpt = qwen4.Checkpoint.init(alloc);
+    var ckpt = engine.Checkpoint.init(alloc);
     defer ckpt.deinit();
-    try ckpt.addSafetensors(qwen4.testdata.model);
-    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
     defer model.deinit();
-    var session = try qwen4.Session.init(alloc, &model, null);
+    var session = try engine.Session.init(alloc, &model, null);
     defer session.deinit();
     const bad = [_][]const u8{ "\xff", "a\xc3", "\xc0\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\x80", "\\ud800", "\\udc00", "\\ud800x" };
     const heads = [_][]const u8{
@@ -1780,12 +1827,12 @@ test "malformed UTF-8 in a request body is 400, never a panic" {
 
 test "a character split across tokens streams whole; a reply cut inside one stays valid UTF-8" {
     const alloc = std.testing.allocator;
-    var ckpt = qwen4.Checkpoint.init(alloc);
+    var ckpt = engine.Checkpoint.init(alloc);
     defer ckpt.deinit();
-    try ckpt.addSafetensors(qwen4.testdata.model);
-    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
     defer model.deinit();
-    var session = try qwen4.Session.init(alloc, &model, null);
+    var session = try engine.Session.init(alloc, &model, null);
     defer session.deinit();
     var ids = [_]u32{ 11, 22, 33, 44, 55 };
     const gen = try session.generate(alloc, &ids, 4, null, .{}); // greedy: the same each time
@@ -1802,7 +1849,7 @@ test "a character split across tokens streams whole; a reply cut inside one stay
     var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
     defer tok.deinit();
     const Run = struct {
-        fn responses(fd: std.c.fd_t, a: std.mem.Allocator, lm: *qwen4.Session, t: *const bpe.Tokenizer, p: Prompt, gp: ReqGenParams) !void {
+        fn responses(fd: std.c.fd_t, a: std.mem.Allocator, lm: *engine.Session, t: *const bpe.Tokenizer, p: Prompt, gp: ReqGenParams) !void {
             return streamLiveResponses(fd, a, lm, t, p, gp, &.{});
         }
     };
@@ -1910,10 +1957,10 @@ test "two clients taking turns each keep their own session, as /health shows" {
     const alloc = std.testing.allocator;
     var tok = try fixtureTokenizer(alloc);
     defer tok.deinit();
-    var ckpt = qwen4.Checkpoint.init(alloc);
+    var ckpt = engine.Checkpoint.init(alloc);
     defer ckpt.deinit();
-    try ckpt.addSafetensors(qwen4.testdata.model);
-    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
     defer model.deinit();
     var sl = try Slots.init(alloc, &model, .{}, 3, std.math.maxInt(usize));
     defer sl.deinit();
@@ -1947,10 +1994,10 @@ test "streamed turns of one conversation come back to its slot" {
     const alloc = std.testing.allocator;
     var tok = try fixtureTokenizer(alloc);
     defer tok.deinit();
-    var ckpt = qwen4.Checkpoint.init(alloc);
+    var ckpt = engine.Checkpoint.init(alloc);
     defer ckpt.deinit();
-    try ckpt.addSafetensors(qwen4.testdata.model);
-    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
     defer model.deinit();
     var sl = try Slots.init(alloc, &model, .{}, 2, std.math.maxInt(usize));
     defer sl.deinit();
@@ -1978,12 +2025,12 @@ test "live streams stop on peer close and the fixture session can generate again
     defer _ = std.c.sigaction(.PIPE, &previous, null);
 
     const alloc = std.testing.allocator;
-    var ckpt = qwen4.Checkpoint.init(alloc);
+    var ckpt = engine.Checkpoint.init(alloc);
     defer ckpt.deinit();
-    try ckpt.addSafetensors(qwen4.testdata.model);
-    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
     defer model.deinit();
-    var session = try qwen4.Session.init(alloc, &model, null);
+    var session = try engine.Session.init(alloc, &model, null);
     defer session.deinit();
 
     var ids = [_]u32{ 11, 22, 33, 44, 55 };
@@ -2046,4 +2093,176 @@ test "live streams stop on peer close and the fixture session can generate again
 
 test {
     _ = @import("slots.zig");
+}
+
+test "Prefilled thinking separates reasoning from answers in both JSON and SSE formats" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        format: *const fn (std.mem.Allocator, []const u8, bool) anyerror![]u8,
+        reasoning_field: []const u8,
+        answer_field: []const u8,
+    }{
+        .{ .format = formatOpenAiResponseWithThinking, .reasoning_field = "reasoning_content", .answer_field = "content" },
+        .{ .format = formatOpenAiSseWithThinking, .reasoning_field = "reasoning_content", .answer_field = "content" },
+        .{ .format = formatAnthropicResponseWithThinking, .reasoning_field = "thinking", .answer_field = "text" },
+        .{ .format = formatAnthropicSseWithThinking, .reasoning_field = "thinking", .answer_field = "text" },
+    };
+    for (cases) |case| {
+        const reasoning = try std.fmt.allocPrint(alloc, "\"{s}\":\"private\"", .{case.reasoning_field});
+        defer alloc.free(reasoning);
+        const answer = try std.fmt.allocPrint(alloc, "\"{s}\":\"answer\"", .{case.answer_field});
+        defer alloc.free(answer);
+
+        const output = try case.format(alloc, "private</think>answer<|im_end|>", true);
+        defer alloc.free(output);
+        try std.testing.expect(std.mem.indexOf(u8, output, reasoning) != null);
+        try std.testing.expect(std.mem.indexOf(u8, output, answer) != null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "private"));
+
+        const interrupted = try case.format(alloc, "private<|im_end|>ignored</think>answer", true);
+        defer alloc.free(interrupted);
+        try std.testing.expect(std.mem.indexOf(u8, interrupted, reasoning) != null);
+        try std.testing.expect(std.mem.indexOf(u8, interrupted, "ignored") == null);
+        try std.testing.expect(std.mem.indexOf(u8, interrupted, answer) == null);
+
+        const off = try case.format(alloc, "answer", false);
+        defer alloc.free(off);
+        try std.testing.expect(std.mem.indexOf(u8, off, answer) != null);
+    }
+}
+
+test "chat returns structured 400 errors for invalid thinking controls" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { body: []const u8, message: []const u8 }{
+        .{ .body = "{\"chat_template_kwargs\":false}", .message = "chat_template_kwargs" },
+        .{ .body = "{\"reasoning_effort\":\"unknown\"}", .message = "reasoning_effort" },
+        .{ .body = "{\"enable_thinking\":0}", .message = "enable_thinking" },
+        .{ .body = "{\"chat_template_kwargs\":{\"preserve_thinking\":\"true\"}}", .message = "preserve_thinking" },
+        .{ .body = "{\"enable_thinking\":true,\"reasoning_effort\":\"off\"}", .message = "conflicting thinking settings" },
+        .{ .body = "{\"enable_thinking\":false,\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"}}", .message = "conflicting thinking settings" },
+        .{ .body = "{\"reasoning_effort\":\"high\",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .message = "conflicting thinking settings" },
+    };
+    for (cases) |case| {
+        const req = try std.mem.concat(alloc, u8, &.{ "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n", case.body });
+        defer alloc.free(req);
+        const result = try handleRequest(alloc, .{}, req);
+        defer alloc.free(result.body);
+        try std.testing.expectEqualStrings("400 Bad Request", result.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.body, .{});
+        defer parsed.deinit();
+        const failure = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("invalid_request_error", failure.get("type").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, failure.get("message").?.string, case.message) != null);
+    }
+
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    var tok = try fixtureTokenizer(alloc);
+    defer tok.deinit();
+    try expectSocketResponse(alloc, .{ .loaded_model = &session, .tokenizer = &tok }, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n" ++
+        "{\"stream\":true,\"thinking\":{\"type\":\"disabled\"},\"enable_thinking\":true}", "400 Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"conflicting thinking settings\"}}");
+}
+
+test "model placement reports expert projections and requires local authorized access" {
+    const alloc = std.testing.allocator;
+    const request = "GET /v1/model/placement HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const unavailable = try handleRequest(alloc, .{}, request);
+    defer alloc.free(unavailable.body);
+    try std.testing.expectEqualStrings("503 Service Unavailable", unavailable.status);
+    const forbidden = try handleRequest(alloc, .{}, "GET /v1/model/placement HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.com\r\n\r\n");
+    defer alloc.free(forbidden.body);
+    try std.testing.expectEqualStrings("403 Forbidden", forbidden.status);
+    const unauthorized = try handleRequest(alloc, .{ .api_key = "key" }, request);
+    defer alloc.free(unauthorized.body);
+    try std.testing.expectEqualStrings("401 Unauthorized", unauthorized.status);
+
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var slots = try Slots.init(alloc, &model, .{}, 1, 0);
+    defer slots.deinit();
+    const result = try handleRequest(alloc, .{ .slots = &slots, .model_file_bytes = engine.testdata.model.len }, request);
+    defer alloc.free(result.body);
+    try std.testing.expectEqualStrings("200 OK", result.status);
+    try std.testing.expectEqualStrings("application/json", result.content_type);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.body, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, engine.testdata.model.len), root.get("file_bytes").?.integer);
+    const experts = root.get("experts").?.array.items;
+    try std.testing.expectEqual(model.layers.len * (model.cfg.num_experts + 1), experts.len);
+    const shared = experts[model.cfg.num_experts].object;
+    try std.testing.expect(shared.get("shared").?.bool);
+    try std.testing.expect(shared.get("expert").? == .null);
+    const first = experts[0].object;
+    try std.testing.expectEqual(@as(i64, 0), first.get("expert").?.integer);
+    try std.testing.expectEqualStrings("cpu", first.get("placement").?.string);
+    const tensors = first.get("tensors").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), tensors.len);
+    var bytes: i64 = 0;
+    for (tensors, [_][]const u8{ "gate", "up", "down" }) |tensor, proj| {
+        try std.testing.expectEqualStrings(proj, tensor.object.get("proj").?.string);
+        try std.testing.expectEqualStrings("bf16", tensor.object.get("layout").?.string);
+        try std.testing.expectEqual(@as(i64, 16), tensor.object.get("bits").?.integer);
+        bytes += tensor.object.get("bytes").?.integer;
+    }
+    try std.testing.expectEqual(bytes, first.get("bytes").?.integer);
+}
+
+test "live OpenAI and Anthropic streams start inside prefilled thinking" {
+    const alloc = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    var ids = [_]u32{ 11, 22, 33, 44, 55 };
+    const gen = try session.generate(alloc, &ids, 4, null, .{});
+    defer alloc.free(gen);
+    const vocab = try alloc.alloc([]const u8, model.cfg.vocab_size);
+    defer alloc.free(vocab);
+    @memset(vocab, "Z");
+    for (gen, [_][]const u8{ "private", "</think>", "answer", "<|endoftext|>" }) |id, piece| {
+        try std.testing.expectEqualStrings("Z", vocab[id]);
+        vocab[id] = piece;
+    }
+    var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
+    defer tok.deinit();
+
+    for ([_]struct {
+        stream: *const fn (std.c.fd_t, std.mem.Allocator, *engine.Session, *const bpe.Tokenizer, Prompt, ReqGenParams) anyerror!void,
+        reasoning: []const u8,
+        answer: []const u8,
+    }{
+        .{ .stream = streamLiveOpenAi, .reasoning = "\"reasoning_content\":\"private\"", .answer = "\"content\":\"answer\"" },
+        .{ .stream = streamLiveAnthropic, .reasoning = "\"thinking\":\"private\"", .answer = "\"text\":\"answer\"" },
+    }) |case| {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer _ = std.c.close(fds[1]);
+        {
+            defer _ = std.c.close(fds[0]);
+            try case.stream(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = true }, .{ .max_tokens = 4, .sample = .{} });
+        }
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        var buf: [1024]u8 = undefined;
+        while (true) {
+            const n = std.c.read(fds[1], &buf, buf.len);
+            if (n <= 0) break;
+            try out.appendSlice(alloc, buf[0..@intCast(n)]);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, out.items, case.reasoning) != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, case.answer) != null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "private"));
+    }
 }

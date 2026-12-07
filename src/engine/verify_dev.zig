@@ -103,11 +103,13 @@ pub const Verify = struct {
             if (g) |x| {
                 try d.gpu.copy(x.s, gd.?.s, ls.gdn.?.s.len);
                 try d.gpu.copy(x.hist, gd.?.hist, ls.gdn.?.hist.len);
+                if (st.decode_profile) |profile| profile.device_save_bytes += (ls.gdn.?.s.len + ls.gdn.?.hist.len) * @sizeOf(f32);
             }
             if (p.*) |*x| {
                 @memcpy(x.hist, ls.ple.?.hist);
                 @memcpy(x.ring, ls.ple.?.ring);
                 x.next = ls.ple.?.next;
+                if (st.decode_profile) |profile| profile.device_save_bytes += std.mem.sliceAsBytes(x.hist).len + std.mem.sliceAsBytes(x.ring).len;
             }
         }
     }
@@ -144,7 +146,14 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, logits: []
     const v = try ensure(d, m, st, tokens.len);
     try v.save(d, st);
     v.n = tokens.len;
+    // Time the whole round at the caller. Its host helpers overlap device work.
+    const profile = st.decode_profile;
+    st.decode_profile = null;
+    defer st.decode_profile = profile;
     try round_dev.run(d, m, st, tokens, v, logits, streams);
+    if (profile) |p| for (st.layers) |*ls| {
+        if (ls.attn) |*a| p.device_save_bytes += tokens.len * std.mem.sliceAsBytes(a.tail).len;
+    };
 }
 
 /// After run: keep only the first n of its tokens (n >= 1), as if only they had been fed.
@@ -164,6 +173,7 @@ pub fn keep(m: *const Model, st: *State, d: *Dev, tokens: []const u32, n: usize)
         if (g) |x| { // back to the round's start, then the kept tokens again
             try d.gpu.copy(gd.?.s, x.s, ls.gdn.?.s.len);
             try d.gpu.copy(gd.?.hist, x.hist, ls.gdn.?.hist.len);
+            if (st.decode_profile) |profile| profile.device_restore_bytes += (ls.gdn.?.s.len + ls.gdn.?.hist.len) * @sizeOf(f32);
             try d.gdnRun(c, li, &ls.gdn.?, n, x.raw, x.z, x.a, x.b, b.o, b.qkv);
         }
         if (at) |x| {
@@ -171,6 +181,7 @@ pub fn keep(m: *const Model, st: *State, d: *Dev, tokens: []const u32, n: usize)
             as.truncate(P);
             as.groups.truncate(P / gsz);
             @memcpy(as.tail, x.tails[(n - 1) * as.tail.len ..][0..as.tail.len]);
+            if (st.decode_profile) |profile| profile.device_restore_bytes += std.mem.sliceAsBytes(as.tail).len;
             as.tail_n = P % gsz;
             as.tail_pos3 = st.pos3(P - as.tail_n);
         }
@@ -185,6 +196,7 @@ pub fn keep(m: *const Model, st: *State, d: *Dev, tokens: []const u32, n: usize)
                 @memcpy(ps.ring[slot * H4 ..][0..H4], x.ring[slot * H4 ..][0..H4]);
             }
             ps.next = (x.next + n) % frames;
+            if (st.decode_profile) |profile| profile.device_restore_bytes += std.mem.sliceAsBytes(ps.hist).len + (v.n - n) * H4 * @sizeOf(f32);
         }
     }
     try d.gpu.segEnd();

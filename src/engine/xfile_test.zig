@@ -103,7 +103,7 @@ test "calibrated importance lowers the KL of the same format" {
     defer gpa.free(weighted);
     _ = try xfile.attach(&model, weighted);
     const kl_cal = try meanKl(gpa, &model);
-    // random tiny weights say little about quality (the real model is measured with q4z kld);
+    // random tiny weights say little about quality (the real model is measured with zinc kld);
     // this checks the plumbing: the importance changes the result and keeps it sane
     try testing.expect(!std.mem.eql(u8, plain, weighted));
     try testing.expect(kl_cal > 0 and kl_cal < 2 * kl_plain);

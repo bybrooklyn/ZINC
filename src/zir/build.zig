@@ -1,13 +1,13 @@
-//! `q4z zir build`: a ZIR package from the raw checkpoint and a Q4ZB experts file. Streams:
+//! `zinc zir build`: a ZIR package from the raw checkpoint and a Q4ZB experts file. Streams:
 //! weights are read through mmap or 4 MiB reads and written through one shard buffer.
 const std = @import("std");
 const mf = @import("manifest.zig");
-const diag = @import("../qwen4/diag.zig");
-const bpx = @import("../qwen4/bpx.zig");
-const Config = @import("../qwen4/config.zig").Config;
-const ckpt_zig = @import("../qwen4/checkpoint.zig");
-const mat = @import("../qwen4/mat.zig");
-const gpu = @import("../qwen4/gpu.zig");
+const diag = @import("../engine/diag.zig");
+const bpx = @import("../engine/bpx.zig");
+const Config = @import("../engine/config.zig").Config;
+const ckpt_zig = @import("../engine/checkpoint.zig");
+const mat = @import("../engine/mat.zig");
+const gpu = @import("../engine/gpu.zig");
 const rowq = @import("../quant/rowq.zig");
 
 pub const Options = struct {
@@ -30,7 +30,7 @@ pub const Options = struct {
 
 pub const notice = "Derived from the upstream model named above, licensed under the Apache License 2.0; " ++
     "its LICENSE and NOTICE files ship in the config component when upstream has them. " ++
-    "Modified: quantized by q4z (see 'modified'). Not endorsed by the original publisher.";
+    "Modified: quantized by zinc (see 'modified'). Not endorsed by the original publisher.";
 
 const lm = "model.language_model.";
 // matrices offload.zig sends to the GPU as int8 (with lm_head); the rest stays raw
@@ -464,7 +464,7 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
                 .q8g128 => "trunk and lm_head int8 rows, PLE int8 rows (q8g128), routed experts Q4ZB bitplanes",
                 .q4g32 => "trunk and lm_head int8 rows, PLE 4-bit rows (q4g32), routed experts Q4ZB bitplanes",
             } else if (o.ple_q8) "trunk and lm_head int8 rows, PLE int8 rows, routed experts Q4ZB bitplanes" else "trunk and lm_head int8 rows, routed experts Q4ZB bitplanes",
-            .converter = "q4z zir build",
+            .converter = "zinc zir build",
         },
         .requires = caps.items,
         .shards = b.shards.items,

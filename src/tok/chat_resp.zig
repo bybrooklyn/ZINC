@@ -11,7 +11,7 @@ const Error = m.Error;
 
 /// Our reasoning goes back to the client in `encrypted_content` behind this marker,
 /// so the next request returns it verbatim.
-pub const reasoning_tag = "q4z:";
+pub const reasoning_tag = "zinc:";
 
 fn str(o: Obj, key: []const u8) ?[]const u8 {
     const v = o.get(key) orelse return null;
@@ -72,7 +72,7 @@ fn openAssistant(a: std.mem.Allocator, out: *std.ArrayList(Msg)) Error!*Msg {
     return &out.items[n];
 }
 
-pub fn fromResponses(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!m.Effort {
+pub fn fromResponses(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!void {
     if (str(root, "instructions")) |s| {
         if (s.len > 0) try out.append(a, .{ .role = .system, .parts = try texts(a, .{ .string = s }) });
     }
@@ -126,6 +126,9 @@ pub fn fromResponses(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
         .null => {},
         else => return Error.InvalidRequest,
     }
+}
+
+pub fn effort(root: Obj) m.Effort {
     const map = std.StaticStringMap(m.Effort).initComptime(.{
         .{ "none", .off },    .{ "minimal", .low }, .{ "low", .low },
         .{ "medium", .high }, .{ "high", .high },   .{ "xhigh", .xhigh },
@@ -196,7 +199,7 @@ test "a Codex turn becomes system, user, assistant-with-calls and tool messages"
         \\  {"type":"web_search"},{"type":"namespace","name":"mcp__x","tools":[{"type":"function","name":"go","parameters":{}}]}],
         \\ "input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"rules"}]},
         \\  {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
-        \\  {"type":"reasoning","summary":[],"encrypted_content":"q4z:let me look"},
+        \\  {"type":"reasoning","summary":[],"encrypted_content":"zinc:let me look"},
         \\  {"type":"function_call","call_id":"c1","name":"exec_command","arguments":"{\"cmd\":\"ls\"}"},
         \\  {"type":"function_call","call_id":"c2","name":"exec_command","arguments":"{\"cmd\":\"pwd\"}"},
         \\  {"type":"function_call_output","call_id":"c1","output":"a b"},
@@ -205,7 +208,8 @@ test "a Codex turn becomes system, user, assistant-with-calls and tool messages"
     ;
     const root = (try std.json.parseFromSliceLeaky(Value, a, body, .{})).object;
     var msgs: std.ArrayList(Msg) = .empty;
-    try std.testing.expectEqual(m.Effort.low, try fromResponses(a, root, &msgs));
+    try fromResponses(a, root, &msgs);
+    try std.testing.expectEqual(m.Effort.low, effort(root));
     const want = [_]m.Role{ .system, .system, .user, .assistant, .tool, .tool, .assistant };
     try std.testing.expectEqual(want.len, msgs.items.len);
     for (want, msgs.items) |r, msg| try std.testing.expectEqual(r, msg.role);

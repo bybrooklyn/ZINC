@@ -31,7 +31,7 @@ fn str(o: Obj, key: []const u8) ?[]const u8 {
 /// An image content part of any of the three APIs, as a Part with its base64 data:
 /// OpenAI {"type":"image_url","image_url":{"url":"data:...;base64,..."}}, Anthropic
 /// {"type":"image","source":{"type":"base64","data":...}}, Responses {"type":"input_image",
-/// "image_url":"data:..."}. Null when `o` is not an image; remote URLs are refused (q4z does
+/// "image_url":"data:..."}. Null when `o` is not an image; remote URLs are refused (zinc does
 /// not fetch from the network).
 pub fn imagePart(o: Obj) Error!?Part {
     const kind = str(o, "type") orelse return null;
@@ -82,6 +82,33 @@ fn textParts(a: std.mem.Allocator, v: ?Value) Error![]const Part {
     return list.items;
 }
 
+fn reasoningPart(a: std.mem.Allocator, value: Value) Error!Part {
+    var out: std.ArrayList(u8) = .empty;
+    var structured = false;
+    switch (value) {
+        .null => {},
+        .string => |text| return .{ .text = text },
+        .array => |array_value| for (array_value.items) |item| switch (item) {
+            .string => |text| try out.appendSlice(a, text),
+            .object => |o| {
+                const kind = o.get("type") orelse .null;
+                if (kind == .null or (kind == .string and std.mem.eql(u8, kind.string, "text"))) {
+                    try out.appendSlice(a, str(o, "text") orelse "");
+                } else {
+                    try pyjson.dumps(a, &out, item);
+                    structured = true;
+                }
+            },
+            else => return error.InvalidRequest,
+        },
+        else => {
+            try pyjson.dumps(a, &out, value);
+            structured = true;
+        },
+    }
+    return .{ .text = out.items, .structured = structured };
+}
+
 /// Tool arguments arrive as a JSON string (OpenAI) or an object.
 fn arguments(a: std.mem.Allocator, v: ?Value) Error!?Obj {
     switch (v orelse return null) {
@@ -101,7 +128,7 @@ fn array(o: Obj, key: []const u8) []const Value {
     return if (v == .array) v.array.items else &.{};
 }
 
-pub fn fromOpenAi(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!Effort {
+pub fn fromOpenAi(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!void {
     for (array(root, "messages")) |mv| {
         if (mv != .object) return Error.InvalidRequest;
         const m = mv.object;
@@ -109,12 +136,7 @@ pub fn fromOpenAi(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Err
         const role: Role = if (std.mem.eql(u8, role_s, "developer")) .system else std.meta.stringToEnum(Role, role_s) orelse return Error.UnsupportedRole;
         var msg: Msg = .{ .role = role, .parts = try textParts(a, m.get("content")) };
         if (role == .assistant) {
-            var reasoning: std.ArrayList(u8) = .empty;
-            for (try textParts(a, m.get("reasoning_content") orelse m.get("reasoning"))) |part| {
-                try reasoning.appendSlice(a, part.text);
-                msg.reasoning.structured = part.structured;
-            }
-            msg.reasoning.text = reasoning.items;
+            msg.reasoning = try reasoningPart(a, m.get("reasoning_content") orelse m.get("reasoning") orelse .null);
             var calls: std.ArrayList(Call) = .empty;
             for (array(m, "tool_calls")) |cv| {
                 if (cv != .object) return Error.InvalidRequest;
@@ -126,17 +148,9 @@ pub fn fromOpenAi(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Err
         if (role == .tool) msg.call_id = str(m, "tool_call_id") orelse str(m, "id");
         try out.append(a, msg);
     }
-    if (root.get("enable_thinking")) |v| {
-        if (v == .bool and !v.bool) return .off;
-    }
-    const map = std.StaticStringMap(Effort).initComptime(.{
-        .{ "none", .off },    .{ "off", .off },   .{ "minimal", .low }, .{ "low", .low },
-        .{ "medium", .high }, .{ "high", .high }, .{ "xhigh", .xhigh },
-    });
-    return map.get(str(root, "reasoning_effort") orelse "high") orelse .high;
 }
 
-pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!Effort {
+pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!void {
     if (root.get("system")) |s| {
         const empty = switch (s) {
             .string => |t| t.len == 0,
@@ -179,9 +193,9 @@ pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
             try out.append(a, .{ .role = role, .parts = texts.items, .calls = calls.items, .reasoning = .{ .text = thinking.items } });
         }
     }
-    if (root.get("thinking")) |t| {
-        if (t == .object and std.mem.eql(u8, str(t.object, "type") orelse "", "disabled")) return .off;
-    }
+}
+
+pub fn anthropicEffort(root: Obj) Effort {
     // Claude Code: "output_config": {"effort": "low" | "medium" | "high" | "max"}
     if (root.get("output_config")) |o| {
         if (o == .object) {
