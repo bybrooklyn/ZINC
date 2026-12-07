@@ -9,7 +9,8 @@ const loss = @import("loss.zig");
 const data = @import("data.zig");
 const testing = std.testing;
 
-/// The tiny model with an indexer budget past the windows used here (dense attention).
+/// The tiny model with an indexer budget past the windows used here (dense attention) and
+/// lm_head scaled by `sharpen` (the random model's next-token odds are nearly flat).
 pub const Tiny = struct {
     arena: std.heap.ArenaAllocator,
     base: engine.Checkpoint,
@@ -17,14 +18,20 @@ pub const Tiny = struct {
     model: engine.Model,
     mtp: engine.Mtp,
 
-    pub fn init(t: *Tiny, gpa: std.mem.Allocator) !void {
+    pub fn init(t: *Tiny, gpa: std.mem.Allocator, sharpen: f32) !void {
         t.arena = std.heap.ArenaAllocator.init(gpa);
         const a = t.arena.allocator();
         var parsed = try std.json.parseFromSlice(std.json.Value, a, engine.testdata.config, .{});
         try parsed.value.object.getPtr("text_config").?.object.put(a, "indexer_budget", .{ .integer = 64 });
         const json = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
         t.base = engine.Checkpoint.init(gpa);
-        try t.base.addSafetensors(engine.testdata.model);
+        try t.base.addSafetensors(try a.dupe(u8, engine.testdata.model));
+        const bf = @import("../pack/safetensors.zig");
+        const lm: []u8 = @constCast(t.base.get("lm_head.weight").?.data);
+        for (0..lm.len / 2) |i| {
+            const v = bf.bf16ToF32(std.mem.readInt(u16, lm[i * 2 ..][0..2], .little));
+            std.mem.writeInt(u16, lm[i * 2 ..][0..2], bf.f32ToBf16(v * sharpen), .little);
+        }
         t.model = try engine.Model.init(gpa, &t.base, json);
         t.ckpt = engine.Checkpoint.init(gpa);
         try t.ckpt.addSafetensors(try @import("../engine/mtp.zig").tinyMtpFile(a, t.model.cfg));
@@ -60,7 +67,7 @@ const seq = [_]u32{ 231, 101, 88, 175, 303, 257, 283, 173, 28, 7, 7, 34, 175, 19
 test "train head: forward matches the engine's draft logits" {
     const gpa = testing.allocator;
     var t: Tiny = undefined;
-    try t.init(gpa);
+    try t.init(gpa, 1);
     defer t.deinit();
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
@@ -101,7 +108,7 @@ fn lossOf(net: *const head.Net, gpa: std.mem.Allocator, w: data.Window, n: usize
 test "train head: gradients match finite differences" {
     const gpa = testing.allocator;
     var t: Tiny = undefined;
-    try t.init(gpa);
+    try t.init(gpa, 1);
     defer t.deinit();
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
@@ -161,4 +168,100 @@ test "train head: gradients match finite differences" {
         bad += 1;
     }
     try testing.expectEqual(@as(usize, 0), bad);
+}
+
+/// n tokens sampled from the main model at temperature 0.8.
+fn sample(gpa: std.mem.Allocator, model: *const engine.Model, n: usize, seed: u64) ![]u32 {
+    var st = try engine.State.init(gpa, model);
+    defer st.deinit();
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const out = try gpa.alloc(u32, n);
+    var t: u32 = @intCast(rnd.uintLessThan(usize, model.cfg.vocab_size));
+    for (out) |*o| {
+        o.* = t;
+        const z = (try model.step(&st, t, true)).?;
+        var mx: f32 = -std.math.inf(f32);
+        for (z) |v| mx = @max(mx, v);
+        var s: f32 = 0;
+        for (z) |v| s += @exp((v - mx) / 0.8);
+        var u = rnd.float(f32) * s;
+        t = @intCast(z.len - 1);
+        for (z, 0..) |v, i| {
+            u -= @exp((v - mx) / 0.8);
+            if (u <= 0) {
+                t = @intCast(i);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+/// Depth-1 drafts over `toks` as mtp-accept runs them: hits on the text's tokens and on the
+/// main model's top-1 (from the step after the draft).
+fn accept(gpa: std.mem.Allocator, model: *const engine.Model, mtp: *engine.Mtp, toks: []const u32) ![2]usize {
+    var st = try engine.State.init(gpa, model);
+    defer st.deinit();
+    mtp.reset();
+    var hits: [2]usize = .{ 0, 0 };
+    var next: u32 = 0;
+    for (0..toks.len - 2) |t| {
+        const z = (try model.step(&st, toks[t], true)).?;
+        if (t > 0) hits[1] += @intFromBool(next == @import("../tok/sampler.zig").argmax(z));
+        next = try mtp.draftNext(st.streams, toks[t + 1], t);
+        hits[0] += @intFromBool(next == toks[t + 2]);
+    }
+    return hits;
+}
+
+test "train head: tuning lowers held-out KL and keeps or raises acceptance of the written file" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var t: Tiny = undefined;
+    try t.init(gpa, 3);
+    defer t.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
+    const src = try std.fmt.allocPrint(a, "{s}/mtp.safetensors", .{dir});
+    const dst = try std.fmt.allocPrint(a, "{s}/tuned.safetensors", .{dir});
+    const dpath = try std.fmt.allocPrint(a, "{s}/d.bin", .{dir});
+    try tmp.dir.writeFile(io, .{ .sub_path = "mtp.safetensors", .data = try @import("../engine/mtp.zig").tinyMtpFile(a, t.model.cfg) });
+
+    const n = 31;
+    const text = try sample(gpa, &t.model, 24 * (n + 1), 1);
+    defer gpa.free(text);
+    {
+        var st = try engine.State.init(gpa, &t.model);
+        defer st.deinit();
+        const f = try tmp.dir.createFile(io, "d.bin", .{});
+        defer f.close(io);
+        var buf: [4096]u8 = undefined;
+        var fw = f.writer(io, &buf);
+        try testing.expectEqual(@as(u32, 24), try data.collect(gpa, &t.model, &st, text, n, 16, &fw.interface, null));
+    }
+    var rd = try data.Reader.open(io, a, dpath);
+    defer rd.close();
+    var net = try head.Net.init(gpa, &t.mtp, 2, 1);
+    defer net.deinit();
+    const r = try @import("tune.zig").train(gpa, null, &net, &rd, .{ .steps = 400, .lr = 1e-2, .warmup = 10 }, null);
+    try testing.expect(r.after.loss < r.before.loss);
+    try @import("write.zig").write(io, gpa, &net, src, dst);
+
+    var ck = engine.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addFile(io, dst);
+    var tuned = try engine.Mtp.init(gpa, &t.model, &ck);
+    defer tuned.deinit();
+    const held = try sample(gpa, &t.model, 160, 2);
+    defer gpa.free(held);
+    const before = try accept(gpa, &t.model, &t.mtp, held);
+    const after = try accept(gpa, &t.model, &tuned, held);
+    // measured: KL 5.70 -> 3.62, text hits 1 -> 4, top-1 hits 2 -> 7 of 158
+    try testing.expect(after[0] >= before[0]);
+    try testing.expect(after[1] > before[1]);
 }
