@@ -9,6 +9,7 @@ const LayerSnap = struct {
     gdn_hist: []f32 = &.{},
     k_len: usize = 0,
     kf_len: usize = 0,
+    k4_len: usize = 0,
     groups_len: usize = 0,
     tail: []f32 = &.{},
     tail_n: usize = 0,
@@ -59,6 +60,7 @@ pub const Snapshot = struct {
             if (ls.attn) |as| {
                 l.k_len = as.k.items.len;
                 l.kf_len = as.kf.items.len;
+                l.k4_len = as.k4.items.len;
                 l.groups_len = as.groups.items.len;
                 @memcpy(l.tail, as.tail);
                 l.tail_n = as.tail_n;
@@ -86,6 +88,8 @@ pub const Snapshot = struct {
                 as.v.shrinkRetainingCapacity(l.k_len);
                 as.kf.shrinkRetainingCapacity(l.kf_len);
                 as.vf.shrinkRetainingCapacity(l.kf_len);
+                as.k4.shrinkRetainingCapacity(l.k4_len);
+                as.v4.shrinkRetainingCapacity(l.k4_len);
                 as.groups.shrinkRetainingCapacity(l.groups_len);
                 @memcpy(as.tail, l.tail);
                 as.tail_n = l.tail_n;
