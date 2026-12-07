@@ -430,6 +430,7 @@ const ReqGenParams = struct {
     max_tokens: usize,
     sample: sampler.SampleParams,
     stops: []const []const u8 = &.{}, // request stop strings (point into the request JSON)
+    seed: ?u64 = null,
 };
 
 fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize, default_sample: sampler.SampleParams) ReqGenParams {
@@ -458,6 +459,17 @@ fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize
             else => 0.95,
         };
         out.sample.top_p = std.math.clamp(pf, 0.05, 1.0);
+    }
+    if (obj.get("min_p")) |mp| {
+        const f: f32 = switch (mp) {
+            .float => @floatCast(mp.float),
+            .integer => @floatFromInt(mp.integer),
+            else => 0,
+        };
+        out.sample.min_p = std.math.clamp(f, 0.0, 1.0);
+    }
+    if (obj.get("seed")) |sd| {
+        if (sd == .integer) out.seed = @bitCast(sd.integer);
     }
     if (obj.get("top_k")) |tk| {
         if (tk == .integer and tk.integer >= 0) out.sample.top_k = @intCast(@min(tk.integer, 1 << 20));
@@ -656,6 +668,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         defer request_tools = null;
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
+        if (gp.seed) |sd| lm.prng = .init(sd);
 
         var usage: responses.Usage = .{};
         const raw_out = if (cfg.tokenizer) |tok| blk: {
@@ -1037,6 +1050,7 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
         var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
+        if (gp.seed) |sd| lm.prng = .init(sd);
         // Both stream handlers write headers before any fallible generation work.
         (switch (api.?) {
             .openai => streamLiveOpenAi(fd, alloc, lm, tok, prompt, gp),
