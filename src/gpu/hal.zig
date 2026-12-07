@@ -288,3 +288,19 @@ test "another thread can use the GPU (serve answers on connection threads)" {
     th.join();
     try std.testing.expect(ok);
 }
+
+test "a thread's first GPU call can be a device copy" {
+    if (!Backend.init(0)) return error.SkipZigTest;
+    const p = try Backend.alloc(4096);
+    defer Backend.free(p);
+    const T = struct {
+        fn run(q: DevPtr, ok: *bool) void {
+            Backend.copy(q + 2048, q, 2048, null) catch return;
+            ok.* = true;
+        }
+    };
+    var ok = false;
+    const th = try std.Thread.spawn(.{}, T.run, .{ p, &ok });
+    th.join();
+    try std.testing.expect(ok);
+}

@@ -225,6 +225,7 @@ bool zinc_cuda_buf_download(void *dst, ZincDevPtr src, size_t bytes, ZincStream 
 }
 
 bool zinc_cuda_buf_copy(ZincDevPtr dst, ZincDevPtr src, size_t bytes, ZincStream stream) {
+    bind();
     if (!G.ready || !G.cuMemcpyDtoDAsync) return false;
     return G.cuMemcpyDtoDAsync(dst, src, bytes, stream) == 0;
 }
