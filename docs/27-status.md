@@ -112,6 +112,8 @@ A run is marked INVALID, and `zn` exits 2, when the experts stayed file-mapped (
 
 `just perf-compare` adds `--compare`. It compares against the last valid record with the same machine and config and flags a regression when a median drops by more than the noise. The noise is the larger of 3%, either run's spread, and the spread of the last 5 records. For KL, a rise above 0.02 counts as a regression. A regression exits with 3. `just perf-dry` runs the whole harness on the tiny model and writes to `~/.zinc/perf/dry.jsonl`.
 
+`zn eval` (`just eval`) measures task quality through a running `zn serve`'s OpenAI API, so templates, grammar and tool parsing are in the path (`--local DIR` starts its own server). Categories: coding (55 HumanEval + 13 original Python tasks, hidden tests run in bubblewrap with no network), tool calls (22 scenarios with stubbed tools: choice, arguments, final answer), long-context recall (generated haystacks at 8K/32K, 128K with `--long`; codes with decoys and two-hop facts) and math (100 GSM8K + 16 harder, thinking on, exact answers). Decoding is greedy. `--quick` runs a subset (~5-10 min). Each run appends one JSON line to `~/.zinc/evals/history.jsonl` with per-category scores, 95% intervals and the failed item ids. `--compare` pairs the items with the last valid run of the same key (machine, model, config, data) and flags a regression when the items lost outnumber those gained by an exact sign test at p < 0.05 (exit 3). Datasets, licences and generators: `evals/`.
+
 ## Docs & License
 
 Design notes are in [`docs/`](docs/): mostly the plan, each opening with a dated status of what is built. [`docs/22`](docs/22-roadmap-status.md) tracks the audit backlog.

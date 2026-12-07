@@ -92,6 +92,10 @@ perf-compare *flags: build
 perf-dry *flags: build
     {{bin}} bench model --dry --compare {{flags}}
 
+# (real model) task evals through a running `zn serve` (--quick ~5-10 min; default full ~1 h)
+eval *flags: build
+    {{bin}} eval --compare {{flags}}
+
 # (real model) one chat reply; pass extra flags after the message
 gen msg="What is 17 * 3?" *flags: build
     {{bin}} gen --model {{model}} --user "{{msg}}" {{flags}}
