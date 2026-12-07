@@ -141,6 +141,13 @@ fn mark(ok: bool) []const u8 {
 /// The 30 GDN layers keep a fixed-size state instead, whatever the context.
 const kv_bytes_per_token = 10 * 2 * 2 * 256 * 2;
 
+/// The download command, only after an explicit yes (Enter and end of input mean no).
+/// Without --run, `zinc pull` only prints what it would do.
+fn confirmPull(ask: Ask, out: *std.Io.Writer) !?[]const []const u8 {
+    if (!try ask.yes(out, "Download the checkpoint now (resumable; ~104 GiB)?", false)) return null;
+    return &.{ "pull", "--run" };
+}
+
 /// Walk the setup; returns the chosen context length.
 pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_dir: []const u8, ram_gib: f64, out: *std.Io.Writer) !usize {
     const p = try Paths.init(a, data_dir);
@@ -149,20 +156,25 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     try out.print("\n{s}Model files{s} {s}(in {s}, {d:.0} GiB free on disk){s}\n", .{ cyan, reset, dim, data_dir, free, reset });
     const missing = missingShards(io, a, p.model);
     const have_model = missing != null and missing.? == 0 and exists(io, try std.fmt.allocPrint(a, "{s}/config.json", .{p.model}));
-    try out.print("  {s}checkpoint      {s}\n", .{ mark(have_model), if (have_model) "downloaded" else if (missing) |m| try std.fmt.allocPrint(a, "{d} shards missing", .{m}) else "not downloaded (~105 GB, BF16)" });
-    try out.print("  {s}calibration     {s}\n", .{ mark(exists(io, p.imatrix)), if (exists(io, p.imatrix)) "imatrix.cal" else "none (better experts with it)" });
+    try out.print("  {s}checkpoint      {s}\n", .{ mark(have_model), if (have_model) "downloaded" else if (missing) |m| try std.fmt.allocPrint(a, "{d} shards missing", .{m}) else "not downloaded (~104 GiB, BF16)" });
+    try out.print("  {s}calibration     {s}\n", .{ mark(exists(io, p.imatrix)), if (exists(io, p.imatrix)) "imatrix.cal" else "none (optional; needs a text of your own)" });
     try out.print("  {s}experts file    {s}\n", .{ mark(exists(io, p.experts)), if (exists(io, p.experts)) "experts.q4x (3/4-bit bitplane)" else "not built (13 GB; needed for speed)" });
     try out.print("  {s}MTP head        {s}\n", .{ mark(exists(io, p.mtp)), if (exists(io, p.mtp)) "mtp.safetensors" else "not downloaded (1.7 GB, for speculative decoding)" });
     try out.flush();
 
-    if (!have_model and try ask.yes(out, "Download the checkpoint now (resumable; ~105 GB)?", false)) {
-        if (!runSelf(io, a, &.{"pull"}, out)) try out.writeAll("zinc: the download stopped; run `zinc pull` to resume\n");
+    if (!have_model) {
+        if (try confirmPull(ask, out)) |args| {
+            if (!runSelf(io, a, args, out)) try out.writeAll("zinc: the download stopped; run `zinc pull --run` to resume\n");
+        }
     }
     const model_ok = missingShards(io, a, p.model) orelse 1 == 0;
-    if (model_ok and !exists(io, p.imatrix) and !exists(io, p.experts) and
-        try ask.yes(out, "Calibrate first (reads the model once; makes the experts file more accurate)?", true))
-    {
-        if (!runSelf(io, a, &.{ "calib", "--model", p.model, "--out", p.imatrix }, out)) try out.writeAll("zinc: calibration failed; the experts can be built without it\n");
+    if (model_ok and !exists(io, p.imatrix) and !exists(io, p.experts)) {
+        try out.print(
+            \\Calibration skipped: it needs a text of your own. For more accurate experts, answer no
+            \\to the next question, run this, then run `zinc wizard` again:
+            \\  zinc calib --model {s} --text YOUR_TEXT_FILE --out {s}
+            \\
+        , .{ p.model, p.imatrix });
     }
     if (model_ok and !exists(io, p.experts) and try ask.yes(out, "Build the experts file (reads ~60 GB, writes 13 GB)?", true)) {
         const base = [_][]const u8{ "quant", "--bitplane", "--model", p.model, "--out", p.experts, "--imatrix", p.imatrix };
@@ -204,6 +216,25 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     }
     try out.flush();
     return opts[pick];
+}
+
+test "the checkpoint download needs a yes and passes --run" {
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    const answers = "\nn\ny\n";
+    try std.testing.expectEqual(@as(isize, answers.len), std.c.write(fds[1], answers, answers.len));
+    _ = std.c.close(fds[1]);
+    const ask: Ask = .{ .fd = fds[0] };
+    var buf: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    try std.testing.expect(try confirmPull(ask, &out) == null); // Enter
+    try std.testing.expect(try confirmPull(ask, &out) == null); // n
+    const args = (try confirmPull(ask, &out)).?; // y
+    try std.testing.expectEqual(@as(usize, 2), args.len);
+    try std.testing.expectEqualStrings("pull", args[0]);
+    try std.testing.expectEqualStrings("--run", args[1]);
+    try std.testing.expect(try confirmPull(ask, &out) == null); // end of input
 }
 
 test "runArgv passes arguments as-is and reports the exit status" {

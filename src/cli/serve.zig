@@ -9,6 +9,11 @@ const gpu_opt = @import("gpu_opt.zig");
 const load = @import("load.zig");
 const slots = @import("../server/slots.zig");
 
+/// Where scripts/get-ui.sh installs the chat UI.
+fn defaultUiDir(io: std.Io, arena: std.mem.Allocator, home: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}/{s}/ui", .{ home, config.dataDirName(io, home) });
+}
+
 /// Sampling defaults from the checkpoint's generation_config.json.
 fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SampleParams {
     var p: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 };
@@ -77,7 +82,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // default: where `zinc pull` puts the checkpoint
     const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
 
-    const default_ui = try std.fmt.allocPrint(arena, "{s}/.zinc/ui", .{home});
+    const default_ui = try defaultUiDir(io, arena, home);
     const ui_dir: ?std.Io.Dir = std.Io.Dir.cwd().openDir(io, ui_path orelse default_ui, .{}) catch |e| blk: {
         if (ui_path == null and e == error.FileNotFound) break :blk null;
         try err.print("zinc serve: cannot open UI directory '{s}' ({s})\n", .{ ui_path orelse default_ui, @errorName(e) });
@@ -172,4 +177,19 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
     }, out);
     return 0;
+}
+
+test "the default UI directory follows the data directory" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try std.testing.expect(std.mem.endsWith(u8, try defaultUiDir(io, a, home), "/.zinc/ui"));
+    try tmp.dir.createDirPath(io, ".q4z");
+    try std.testing.expect(std.mem.endsWith(u8, try defaultUiDir(io, a, home), "/.q4z/ui"));
+    try tmp.dir.createDirPath(io, ".zinc");
+    try std.testing.expect(std.mem.endsWith(u8, try defaultUiDir(io, a, home), "/.zinc/ui"));
 }

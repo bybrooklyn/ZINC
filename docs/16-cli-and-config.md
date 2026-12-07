@@ -2,7 +2,7 @@
 
 One binary, `quarry`, no daemon, no network, no plugin system. Every command either measures something or refuses to.
 
-**Superseded 2026-12-06; status 2026-12-07.** The binary is `zinc` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `gate`, `zir build` / `zir verify` (docs/23), `tokenize`, `preflight`, `pull`, `pull --mtp` (the base model's MTP head only), `mtp-accept`, `vision-check`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench` (also `bench gpu`: int8 matvec and prefill GEMM on random matrices; `bench experts`: the expert phase without a model, decode and prefill), `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`, `opencode`. `gen`, `serve`, `kld` and `gate` take `--model` as a checkpoint directory or a verified ZIR package. Options are flags and environment variables (`ZINC_*`); `zinc wizard` saves devices, ASCII mode and context length in `~/.zinc/config.json` (JSON, schema 2), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below, `preflight`, `inspect`, a `.qpk`-writing `pack` and a `gate` were built; `zinc gate` takes a model and reference logits, not a pack, and exits 3 on a hard fail. The exit-code table matches `src/config.zig`. Kept as the original spec.
+**Superseded 2026-12-06; status 2026-12-07.** The binary is `zinc` and its commands are `gen`, `serve`, `quant`, `calib`, `kld`, `sensitivity`, `gate`, `zir build` / `zir verify` (docs/23), `tokenize`, `preflight`, `pull`, `pull --mtp` (the base model's MTP head only), `mtp-accept`, `vision-check`, `pack`/`inspect` (old `.qpk`, unused by the engine), `bench` (also `bench gpu`: int8 matvec and prefill GEMM on random matrices; `bench experts`: the expert phase without a model, decode and prefill), `wizard`/`devices`, `status`, and agent launchers `claude`, `codex`, `pi`, `hermes`, `opencode`. `gen`, `serve`, `kld` and `gate` take `--model` as a checkpoint directory or a verified ZIR package. Options are flags and environment variables (`ZINC_*`); `zinc wizard` saves devices, ASCII mode and context length in `~/.zinc/config.json` (JSON, schema 2), not `quarry.toml`. `serve` and `pull` exist despite §5. Of the commands below, `preflight`, `inspect`, a `.qpk`-writing `pack` and a `gate` were built; `zinc gate` takes a model and reference logits, not a pack, and exits 3 on a hard fail. The exit-code table matches `src/config.zig`. Kept as the original spec.
 
 ## 0. What is built: environment variables and request options (2026-12-07)
 
@@ -26,10 +26,20 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_NO_GROUP` | Matrices uploaded together still run one launch each. |
 | `ZINC_GDN_SEQ`, `ZINC_IDX_SEQ` | `1`: the sequential GDN prefill kernel; prefill attention token by token, not the tiled chunk indexer. |
 | `ZINC_API_KEY` | `serve`: the API key, as `--api-key` (kept out of the process list). |
+| `ZINC_GPU_ATTN` | `0`: decode attention on the CPU. Default: on the GPU. |
+| `ZINC_NO_FUSE` | A/B switch: no fused decode kernels. |
+| `ZINC_GPU_EXACT` | Comma list of `lm_head`, `mixer`, `hyper`, `gdn`, `attn`, `shared`, `ple`: those matrices go to VRAM as BF16, not int8. |
+| `ZINC_BF16_DOWN` | With a qmat experts file, keep `down` BF16. |
+| `ZINC_MTP_HOST` | Keep the MTP head off the GPU-resident path. |
+| `ZINC_HOST_VERIFY` | Verify speculative drafts on the host path (A/B). |
+| `ZINC_SPEC_MIN_ACCEPT` | Plain steps while the share of accepted drafts is below this (e.g. `0.5`); default off. |
+| `ZINC_COMMIT` | `gate`: the commit recorded in the report. |
+| `ZINC_BENCH_TOKENS` | `bench gpu`: tokens in the prefill GEMM (default 32). |
+| `ZINC_GDN_BENCH`, `ZINC_FUSE_BENCH`, `ZINC_ATTN_BENCH`, `ZINC_NO_THP` | Tests and benchmark programs only. |
 
 `serve` (OpenAI chat, Anthropic messages, Responses): `max_tokens` (default 8192), `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop` / `stop_sequences` (up to 8; the stop text is not sent; Anthropic reports `stop_reason: stop_sequence`), tools, reasoning effort. Image parts (2026-12-07) in all three APIs as base64 data: OpenAI `image_url` data URLs, Anthropic `image` with a base64 source, Responses `input_image`; remote URLs are refused; PNG and JPEG, resized within a 2048x2048 pixel budget.
 
-`serve` flags besides `--model`, `--port`, `--threads`, `--ctx`, `--gpu`, `--experts`: `--spec N`, `--mtp FILE` (MTP drafting, depth `--spec`, default 2), `--read-timeout SECS` (whole request, default 60, then 408), `--queue-timeout SECS` (wait for the model, default 600, then 503, Anthropic 529, with Retry-After), `--api-key KEY` for `/v1` routes, `--ascii-only` / `--no-ascii-only` / `--ascii-output`. It accepts only a local Host and Origin and at most 64 connections (503 past that). Every request reseeds sampling from its `seed`, else fresh entropy.
+`serve` flags besides `--model`, `--port`, `--threads`, `--ctx`, `--gpu`, `--experts`: `--spec N`, `--mtp FILE` (MTP drafting, depth `--spec`, default 2), `--read-timeout SECS` (whole request, default 60, then 408), `--queue-timeout SECS` (wait for the model, default 600, then 503, Anthropic 529, with Retry-After), `--api-key KEY` for `/v1` routes, `--ui DIR` (chat UI build to serve; default `~/.zinc/ui` or `~/.q4z/ui` by data directory, else the built-in page), `--sessions N` (client state slots, 1-64, default 3), `--ascii-only` / `--no-ascii-only` / `--ascii-output`. It accepts only a local Host and Origin and at most 64 connections (503 past that). Every request reseeds sampling from its `seed`, else fresh entropy.
 
 ## 1. Commands
 
@@ -213,6 +223,6 @@ Three rules, because a memory-hungry tool that lies about its footprint is worse
 ## 5. What there is deliberately no command for
 
 - ~~**No `serve`.**~~ Built: `zinc serve` (OpenAI chat, Anthropic messages, Responses), one request generating at a time; agents need it.
-- ~~**No `download`.**~~ Built: `zinc pull` (resumable download from Hugging Face; compiled, not yet exercised).
+- ~~**No `download`.**~~ Built: `zinc pull --run` (resumable download from Hugging Face; without `--run` it only prints the plan; compiled, not yet exercised).
 - **No `export`.** The pack is the format. If another tool wants the weights, it can read the spec.
 - **No `convert`.** No GGUF in either direction (D1).

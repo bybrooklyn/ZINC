@@ -21,14 +21,14 @@ What the installer does automatically (no manual flags, no GCC/Clang/Make/CMake/
 2. Compiles `zinc` with `-Dcpu=native --release=fast` (auto-selects Zen 5 AVX-512 GFNI+VNNI ASM, AVX2 fallback, or portable C23; CUDA Driver API via `libcuda.so.1` with CPU-only fallback).
 3. Runs hardware preflight (RAM, VRAM, physical cores, DDR5/NVMe bandwidth) and prints a 3-line summary.
 4. Acquires the model via either:
-   - ~~Pre-packed `.qpk` download, or shard-by-shard streaming pack~~ *Built: `zinc pull` downloads the BF16 checkpoint (resumable, deletes nothing; not yet exercised), then `zinc quant --bitplane` writes the experts file.*
+   - ~~Pre-packed `.qpk` download, or shard-by-shard streaming pack~~ *Built: `zinc pull --run` downloads the BF16 checkpoint (resumable, deletes nothing; not yet exercised), then `zinc quant --bitplane` writes the experts file.*
 5. *(Not built.)* **Hardware-tailored bit budget:** During packing, `zinc` automatically sizes the per-expert `BP2` / `BP3` / `Q4` mix to the user's exact RAM/VRAM budget (within strict KLD ship gates) so it never silently swaps.
-6. Wires up the user's preferred coding agent (`claude`, `codex`, `pi`, `hermes`) — with optional permanent config. *Built as `zinc wizard` (2026-12-07): checkpoint, calibration, experts file, optional MTP head, devices, ASCII mode and context length, saved in `~/.zinc/config.json`; lists the agents it finds. Not re-tested end to end on a fresh machine.*
+6. Wires up the user's preferred coding agent (`claude`, `codex`, `pi`, `hermes`) — with optional permanent config. *Built as `zinc wizard` (2026-12-07): checkpoint, experts file (calibration is manual: `zinc calib --text FILE`), optional MTP head, devices, ASCII mode and context length, saved in `~/.zinc/config.json`; lists the agents it finds. Not re-tested end to end on a fresh machine.*
 
 Daily commands:
 - `zinc serve` — Local HTTP server on `127.0.0.1:8080` exposing **OpenAI** (`/v1/chat/completions`, `/v1/models`, `/v1/responses`) and **Anthropic** (`/v1/messages`) with streaming, `<think>` blocks, and `<tool_call>` JSON tool use.
-- `zinc claude` / `zinc codex` / `zinc pi [--persist]` / `zinc hermes` — Auto-starts `zinc serve` if not running and launches the agent pointed at localhost.
-- `zinc status` — Server health, VRAM/RAM headroom, prefix cache hit %, live tok/s.
+- `zinc claude` / `zinc codex` / `zinc pi [--persist]` / `zinc hermes` — ~~Auto-starts `zinc serve` if not running~~ Launches the agent pointed at localhost. *Built: they do not start the server; if none is running they say so, so run `zinc serve` first. `zinc opencode` too.*
+- `zinc status` — ~~Server health, VRAM/RAM headroom, prefix cache hit %, live tok/s.~~ *Built: only reports whether the server on port 8080 is RUNNING or STOPPED.*
 
 ---
 

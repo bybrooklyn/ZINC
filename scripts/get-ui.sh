@@ -19,16 +19,19 @@ for package in lib/ui lib/voice lib/harness lib/huggingface apps/chat; do
 done
 (cd "$ui/apps/chat" && VITE_PUBLIC_AGENTIC=false npm run build)
 
-mkdir -p "$HOME/.zinc"
-staging=$(mktemp -d "$HOME/.zinc/.ui.XXXXXXXX")
+# same choice as config.dataDirName: creating ~/.zinc would hide an existing ~/.q4z
+data_dir="$HOME/.zinc"
+if [[ ! -e "$data_dir" && -e "$HOME/.q4z" ]]; then data_dir="$HOME/.q4z"; fi
+mkdir -p "$data_dir"
+staging=$(mktemp -d "$data_dir/.ui.XXXXXXXX")
 cp -R "$ui/apps/chat/dist/." "$staging/"
 git -C "$work/repo" show "$commit:LICENSE" > "$staging/LICENSE.txt"
 
 # Keep the old install available if the final move fails. A running server
 # holds the old directory open, so restart zinc serve after an update.
-destination="$HOME/.zinc/ui"
+destination="$data_dir/ui"
 if [[ -e "$destination" || -L "$destination" ]]; then
-    backup=$(mktemp -d "$HOME/.zinc/.ui-backup.XXXXXXXX")
+    backup=$(mktemp -d "$data_dir/.ui-backup.XXXXXXXX")
     mv -- "$destination" "$backup/ui"
     if ! mv -- "$staging" "$destination"; then
         mv -- "$backup/ui" "$destination"

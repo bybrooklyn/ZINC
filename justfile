@@ -69,9 +69,10 @@ measure layer="10": build
 calib +texts: build
     {{bin}} calib --model {{model}} --out {{imatrix}} {{prepend("--text ", texts)}}
 
-# (real model) write the experts file; reads 60 GiB, writes 8-16 GiB (uses the imatrix if present)
-quant gate_up="3" down="3": build
-    {{bin}} quant --model {{model}} --out {{experts}} --gate-up {{gate_up}} --down {{down}} {{ if path_exists(imatrix) == "true" { "--imatrix " + imatrix } else { "" } }}
+# (real model) write the bitplane experts file; reads 60 GiB, writes 13 GiB (uses the imatrix if present)
+quant: build
+    mkdir -p "{{parent_directory(experts)}}"
+    {{bin}} quant --bitplane --model {{model}} --out {{experts}} {{ if path_exists(imatrix) == "true" { "--imatrix " + imatrix } else { "" } }}
 
 # (real model) save the original weights' logits over a text (1 MB a token)
 kld-ref text="docs/04-quality-pipeline.md" tokens="256": build
