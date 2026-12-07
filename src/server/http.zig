@@ -986,6 +986,7 @@ fn props(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
         .modalities = .{ .vision = ready and cfg.vision != null, .audio = false, .video = false },
         .cors_proxy_enabled = false,
         .ui_agent = false,
+        .warming = engine.warm.status(),
     });
 }
 
@@ -1142,7 +1143,11 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         const st = started_s.load(.monotonic);
         const r = last_rate.load(.monotonic);
         const pre = try std.fmt.bufPrint(&pre_buf, "\"pid\":{d},\"uptime_s\":{d},\"last_tok_s\":{d}.{d},", .{ std.c.getpid(), if (st > 0) time(null) - st else 0, r / 10, r % 10 });
-        const head = "{{\"status\":\"ok\",\"engine\":\"zinc\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},{s}";
+        // while the experts move into RAM: "warming" (requests are served, slower) and progress
+        const warm = try engine.warm.json(alloc);
+        defer alloc.free(warm);
+        const state: []const u8 = if (warm.len > 0) "warming" else "ok";
+        const head = "{{\"status\":\"{s}\",\"engine\":\"zinc\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},{s}{s}";
         // the slots' figures as of their last request: read without the model lock
         if (cfg.slots) |sl| {
             const fields = try sl.report(alloc);
@@ -1152,14 +1157,14 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             const mem = if (cfg.governor) |g| try g.json(alloc) else null;
             defer if (mem) |m| alloc.free(m);
             const mem_pre = if (mem != null) "\"memory\":" else "";
-            const body = try std.fmt.allocPrint(alloc, head ++ "{s}{s}{s}{s}{s}{s}}}", .{ model_id, cfg.model_path != null, cfg.tensors_loaded, pre, mem_pre, mem orelse "", if (mem != null) "," else "", fields, if (more.len > 0) "," else "", more });
+            const body = try std.fmt.allocPrint(alloc, head ++ "{s}{s}{s}{s}{s}{s}}}", .{ state, model_id, cfg.model_path != null, cfg.tensors_loaded, pre, warm, mem_pre, mem orelse "", if (mem != null) "," else "", fields, if (more.len > 0) "," else "", more });
             return .{ .status = "200 OK", .content_type = "application/json", .body = body };
         }
         const reuses = if (cfg.loaded_model) |lm| lm.prefix_reuses else 0;
         const toks = if (cfg.loaded_model) |lm| lm.tokens_generated else 0;
         const loads = if (cfg.loaded_model) |lm| lm.disk_loads else 0;
         const body = try std.fmt.allocPrint(alloc, head ++ "\"prefix_reuses\":{d},\"disk_cache_loads\":{d},\"tokens_generated\":{d}}}", .{
-            model_id, cfg.model_path != null, cfg.tensors_loaded, pre, reuses, loads, toks,
+            state, model_id, cfg.model_path != null, cfg.tensors_loaded, pre, warm, reuses, loads, toks,
         });
         return .{ .status = "200 OK", .content_type = "application/json", .body = body };
     }

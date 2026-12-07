@@ -1,0 +1,181 @@
+//! Warm start: serve answers once the trunk is on the GPU; the experts get into RAM behind
+//! it. Copied: chunk by chunk into anonymous memory, each chunk moved over the file mapping
+//! with mremap, so every address stays valid and readers see the same bytes throughout.
+//! Locked: the pages are faulted in under their lock. /health shows the progress.
+const std = @import("std");
+const linux = std.os.linux;
+
+pub const Mode = enum { copy, populate };
+pub const Phase = enum(u8) { idle, pending, experts, done };
+
+pub var phase: std.atomic.Value(Phase) = .init(.idle);
+pub var done_bytes: std.atomic.Value(u64) = .init(0);
+pub var total_bytes: u64 = 0;
+/// Called (on the warm thread) when it finishes: the memory governor's hook.
+pub var on_done: ?*const fn () void = null;
+
+var dest: []const u8 = &.{};
+var mode: Mode = .copy;
+var thread: ?std.Thread = null;
+var stopping: std.atomic.Value(bool) = .init(false);
+var t_start: u64 = 0;
+
+/// Chunk size, and a test hook run after each chunk.
+pub var chunk: usize = 64 << 20;
+pub var after_chunk: ?*const fn () void = null;
+
+/// Warm `bytes` later (start) as `m`. Until then, budgets leave room for it (pending).
+pub fn plan(bytes: []const u8, m: Mode) void {
+    dest = bytes;
+    mode = m;
+    total_bytes = bytes.len;
+    done_bytes.store(0, .release);
+    phase.store(.pending, .release);
+}
+
+/// RAM the planned copy will still take (0 when populating: the file pages count already).
+pub fn pendingBytes() u64 {
+    const p = phase.load(.acquire);
+    if (mode != .copy or (p != .pending and p != .experts)) return 0;
+    return total_bytes -| done_bytes.load(.acquire);
+}
+
+pub fn start() void {
+    if (phase.load(.acquire) != .pending) return;
+    stopping.store(false, .release);
+    phase.store(.experts, .release);
+    t_start = @import("startup.zig").now();
+    thread = std.Thread.spawn(.{}, run, .{}) catch {
+        run();
+        return;
+    };
+}
+
+/// Stop early (shutdown) and wait: the thread must be gone before the mapping is.
+pub fn stop() void {
+    stopping.store(true, .release);
+    wait();
+}
+
+pub fn wait() void {
+    if (thread) |t| t.join();
+    thread = null;
+    if (phase.load(.acquire) == .pending) phase.store(.idle, .release);
+}
+
+pub fn busy() bool {
+    const p = phase.load(.acquire);
+    return p == .pending or p == .experts;
+}
+
+pub const Status = struct { active: bool, phase: []const u8, done_bytes: u64, total_bytes: u64, progress: f64 };
+
+/// For /props (the UI's stats): idle and done show active false.
+pub fn status() Status {
+    const d = done_bytes.load(.acquire);
+    return .{ .active = busy(), .phase = @tagName(phase.load(.acquire)), .done_bytes = d, .total_bytes = total_bytes, .progress = if (total_bytes == 0) 1 else @as(f64, @floatFromInt(d)) / @as(f64, @floatFromInt(total_bytes)) };
+}
+
+/// `"warming":{...},` while busy, else nothing; for /health and /props.
+pub fn json(a: std.mem.Allocator) ![]u8 {
+    if (!busy()) return a.dupe(u8, "");
+    const d = done_bytes.load(.acquire);
+    const frac = if (total_bytes == 0) 0 else @as(f64, @floatFromInt(d)) / @as(f64, @floatFromInt(total_bytes));
+    return std.fmt.allocPrint(a, "\"warming\":{{\"phase\":\"experts\",\"mode\":\"{s}\",\"done_bytes\":{d},\"total_bytes\":{d},\"progress\":{d:.3}}},", .{ @tagName(mode), d, total_bytes, frac });
+}
+
+fn run() void {
+    const ok = if (mode == .copy) swapIn(dest) else populate(dest);
+    const secs = @as(f64, @floatFromInt(@import("startup.zig").now() - t_start)) / 1e9;
+    if (!stopping.load(.acquire) and !@import("builtin").is_test) std.debug.print("zn: experts {s} in {d:.1}s (in the background){s}\n", .{ if (mode == .copy) "copied to RAM" else "faulted in", secs, if (ok) "" else "; some stay file-mapped" });
+    phase.store(.done, .release);
+    if (on_done) |f| f();
+}
+
+const huge = 2 << 20;
+
+/// The next chunk end after `at`: on a 2 MB boundary where it can be (huge pages move whole).
+fn chunkEnd(at: usize, hi: usize) usize {
+    if (chunk < huge) return @min(hi, at + chunk); // (tests)
+    const want = std.mem.alignBackward(usize, at + chunk, huge);
+    return @min(hi, if (want > at) want else std.mem.alignForward(usize, at + 1, huge));
+}
+
+/// Move `bytes` (a read-only file mapping) into anonymous memory in place. False if a
+/// step failed: the rest stays file-mapped, which reads the same.
+pub fn swapIn(bytes: []const u8) bool {
+    if (@import("builtin").os.tag != .linux) return false;
+    const page = std.heap.pageSize();
+    const lo = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), page);
+    const hi = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
+    var at = lo;
+    done_bytes.store(lo - @intFromPtr(bytes.ptr), .release);
+    while (at < hi and !stopping.load(.acquire)) {
+        const end = chunkEnd(at, hi);
+        if (!moveChunk(at, end - at)) return false;
+        done_bytes.store(end - @intFromPtr(bytes.ptr), .release);
+        at = end;
+        if (after_chunk) |f| f();
+    }
+    if (at >= hi) done_bytes.store(bytes.len, .release);
+    return true;
+}
+
+fn moveChunk(at: usize, n: usize) bool {
+    const raw = std.posix.mmap(null, n + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return false;
+    const r0 = @intFromPtr(raw.ptr);
+    // the same offset within a 2 MB page as the destination
+    var base = std.mem.alignForward(usize, r0, huge) + at % huge;
+    if (base + n > r0 + raw.len) base -= huge;
+    const tmp: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(base);
+    std.posix.madvise(tmp, n, std.posix.MADV.HUGEPAGE) catch {};
+    const src: [*]const u8 = @ptrFromInt(at);
+    @memcpy(tmp[0..n], src[0..n]);
+    // drop the file's cached pages first (no 2x RAM); a read in between faults them back
+    _ = linux.madvise(@ptrFromInt(at), n, 21); // MADV_PAGEOUT
+    const rc = linux.mremap(tmp, n, n, .{ .MAYMOVE = true, .FIXED = true }, @ptrFromInt(at));
+    const moved = linux.errno(rc) == .SUCCESS;
+    // what is left of the temporary mapping: the slack around it (all of it on failure)
+    if (moved) {
+        if (base > r0) _ = linux.munmap(@ptrFromInt(r0), base - r0);
+        if (base + n < r0 + raw.len) _ = linux.munmap(@ptrFromInt(base + n), r0 + raw.len - base - n);
+    } else std.posix.munmap(raw);
+    return moved;
+}
+
+/// Fault every page in (they lock as they come, under mlock ONFAULT).
+fn populate(bytes: []const u8) bool {
+    if (@import("builtin").os.tag != .linux) return false;
+    const page = std.heap.pageSize();
+    const lo = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
+    const hi = @intFromPtr(bytes.ptr) + bytes.len;
+    var at = lo;
+    while (at < hi and !stopping.load(.acquire)) {
+        const end = @min(hi, at + chunk);
+        const len = std.mem.alignForward(usize, end - at, page);
+        if (linux.errno(linux.madvise(@ptrFromInt(at), len, 22)) != .SUCCESS) { // MADV_POPULATE_READ
+            const p: [*]const volatile u8 = @ptrFromInt(at);
+            var i: usize = 0;
+            while (i < end - at) : (i += page) _ = p[i];
+        }
+        done_bytes.store(end - @intFromPtr(bytes.ptr), .release);
+        at = end;
+        if (after_chunk) |f| f();
+    }
+    return true;
+}
+
+/// Back to idle (tests).
+pub fn reset() void {
+    stop();
+    phase.store(.idle, .release);
+    done_bytes.store(0, .release);
+    total_bytes = 0;
+    dest = &.{};
+    after_chunk = null;
+    chunk = 64 << 20;
+}
+
+test {
+    _ = @import("warm_test.zig");
+}

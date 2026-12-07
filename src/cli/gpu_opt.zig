@@ -2,6 +2,8 @@ const std = @import("std");
 const engine = @import("../engine/model.zig");
 const hal = @import("../gpu/hal.zig");
 const plan = @import("plan.zig");
+const config = @import("../config.zig");
+const tc = engine.trunk_cache;
 
 /// `--gpu auto|off|N`. auto: GPU 0 if there is one, else the CPU (and it says so).
 pub const Spec = struct {
@@ -17,6 +19,7 @@ pub const Spec = struct {
 
 /// Copy the per-token weights to VRAM. Null means everything runs on the CPU.
 pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out: *std.Io.Writer) !?*engine.Gpu {
+    defer tc.source = null; // a pointer to the caller's checkpoint: used once
     if (spec.mode == .off) {
         _ = try plan.startup(model, null, out);
         return null;
@@ -29,6 +32,7 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
         return e;
     };
     errdefer gpu.deinit();
+    engine.startup.mark("cuda");
     // the trunk's tier (ZINC_GPU_WEIGHTS=bf16|q8 overrides): tiered puts hyper and GDN bf16
     const p = try plan.startup(model, gpu.freeVram(), out);
     const reserve: u64 = 512 << 20;
@@ -36,11 +40,16 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     if (p.tier == .tiered) engine.gpu_prec.auto_exact = engine.gpu_prec.roomy_exact;
     try out.print("zn: copying weights to GPU {d}...\n", .{spec.ordinal});
     try out.flush();
+    engine.startup.mark("plan");
+    gpu.cache = openCache(gpa, model);
     const s = engine.offload.upload(gpu, model, .{ .release_host = true, .q8 = q8, .reserve = reserve }) catch |e| {
+        closeCache(gpu, out);
         try out.print("zn: copying weights to the GPU failed ({s}); use --gpu off to run on the CPU\n", .{@errorName(e)});
         try out.flush();
         return e;
     };
+    closeCache(gpu, out);
+    engine.startup.mark("trunk");
     const gib = 1024.0 * 1024.0 * 1024.0;
     const info = hal.Backend.info();
     const name = if (info) |*d| d.nameSlice() else "?";
@@ -53,6 +62,36 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     };
     try out.flush();
     return gpu;
+}
+
+/// The converted trunk on disk (trunk_cache.zig) for the checkpoint load.model opened:
+/// ~/.zinc/cache/gpu, or ZINC_GPU_CACHE=DIR; =0 turns it off.
+fn openCache(gpa: std.mem.Allocator, model: *const engine.Model) ?*tc.Cache {
+    const ck = tc.source orelse return null;
+    if (ck.mappings.items.len == 0 or @import("builtin").is_test) return null;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const env = if (std.c.getenv("ZINC_GPU_CACHE")) |v| std.mem.span(v) else "";
+    if (std.mem.eql(u8, env, "0")) return null;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = if (env.len > 0) env else blk: {
+        const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+        break :blk std.fmt.bufPrint(&buf, "{s}/{s}/cache/gpu", .{ home, config.dataDirName(io, home) }) catch return null;
+    };
+    var h = std.hash.Wyhash.init(ck.ident);
+    h.update(std.mem.asBytes(&engine.xfile.fingerprint(model)));
+    const bases: []const []const u8 = @ptrCast(ck.mappings.items);
+    return tc.Cache.open(gpa, io, dir, h.final(), bases) catch null;
+}
+
+fn closeCache(gpu: *engine.Gpu, out: *std.Io.Writer) void {
+    const c = gpu.cache orelse return;
+    gpu.cache = null;
+    c.finish();
+    const z = c.stats;
+    const gib = 1024.0 * 1024.0 * 1024.0;
+    if (z.hits > 0) out.print("zn: trunk read from the cache ({d:.2} GiB, {d} matrices)\n", .{ @as(f64, @floatFromInt(z.read)) / gib, z.hits }) catch {};
+    if (z.written > 0 and !c.broken) out.print("zn: trunk cached for the next start ({d:.2} GiB in {s})\n", .{ @as(f64, @floatFromInt(z.written)) / gib, std.fs.path.dirname(c.path) orelse "." }) catch {};
+    c.deinit();
 }
 
 /// The GPU-resident decode step, when every per-token weight is in VRAM

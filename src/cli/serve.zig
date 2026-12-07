@@ -122,12 +122,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer if (ui_dir) |d| d.close(io);
     if (ui_dir != null) try out.print("zn serve: chat UI from {s}\n", .{ui_path orelse default_ui}) else if (bundle != null) try out.print("zn serve: chat UI built in ({d} files)\n", .{bundle.?.entries.len});
 
+    const sp = engine.startup;
+    sp.begin();
     var ckpt = load.open(io, gpa, model_dir) catch |e| {
         try err.print("zn serve: cannot open checkpoint in '{s}' ({s}) {s}\n", .{ model_dir, @errorName(e), engine.diag.last });
         try err.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer ckpt.deinit();
+    defer engine.warm.stop(); // before the mappings go
+    engine.trunk_cache.source = &ckpt;
+    sp.mark("open");
     const cfg_json = load.modelFile(io, arena, model_dir, &ckpt, &.{"config.json"}) orelse return @backingInt(config.ExitCode.pack_invalid);
     var model = engine.Model.init(gpa, &ckpt, cfg_json) catch |e| {
         try err.print("zn serve: cannot load model: {s} ({s})\n", .{ @errorName(e), engine.diag.last });
@@ -135,11 +140,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer model.deinit();
+    sp.mark("model");
+    load.background = true;
     const xbytes = (load.useExperts(io, arena, &ckpt, &model, experts, out) catch return @backingInt(config.ExitCode.pack_invalid)) orelse &.{};
+    sp.mark("experts");
     // after the experts: the row cache's size goes by the RAM they leave
     load.pleSetup(io, arena, &ckpt, &model, out) catch return @backingInt(config.ExitCode.usage);
+    sp.mark("ple");
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
+    engine.warm.start(); // the experts into RAM while the rest loads and requests come
     model.preload(gpu);
 
     const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
@@ -148,6 +158,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
+    sp.mark("tokenizer");
 
     const pool = try engine.Pool.create(gpa, io, threads);
     defer pool.destroy();
@@ -165,6 +176,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             return @backingInt(config.ExitCode.pack_invalid);
         };
     }
+    sp.mark("mtp");
     // long prompts' states go to ~/.zinc/cache, keyed to these weights and experts file
     var vh = std.hash.Wyhash.init(engine.xfile.fingerprint(&model));
     vh.update(xbytes[0..@min(xbytes.len, 4096)]);
@@ -178,6 +190,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     settings.dev = dev;
+    sp.mark("devstep");
     if (ascii_output) {
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
         settings.output = try engine.RestrictedOutput.init(arena, allowed);
@@ -195,6 +208,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     }
     var image_cache: engine.vision_input.Cache = .{ .a = gpa };
     defer image_cache.deinit();
+    sp.mark("vision");
     // the plan's share, else after the vision encoder: what is free now
     const planned = if (engine.placement.current) |p| (if (p.ram != null) p.session_bytes else null) else null;
     const budget = planned orelse slots.defaultBudget(&model, ctx, n_sessions, slots.availableRam(io));
@@ -214,11 +228,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         null;
     defer if (sched) |s| s.destroy();
     if (sched) |s| try s.start();
+    sp.mark("slots");
     try out.print("zn serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null) ", images on" else "", if (sched != null) ", batched" else "" });
     if (vis != null) try out.print("zn serve: images resized to at most {d} pixels (--image-max-pixels), encoded on the GPU when its VRAM allows\n", .{image_px});
     // the vocab trie for constrained output (response_format, tool calls): built once
     var gv: ?Vocab = if (grammar) try Vocab.init(gpa, &tok, model.cfg.vocab_size) else null;
     defer if (gv) |*v| v.deinit();
+    sp.mark("grammar");
+    sp.report(out);
     // for `zn status` / `zn stop` (a stale file is noticed and removed there)
     const data = try std.fmt.allocPrint(arena, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     std.Io.Dir.cwd().createDirPath(io, data) catch {};

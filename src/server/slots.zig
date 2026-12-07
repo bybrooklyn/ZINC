@@ -343,7 +343,7 @@ pub fn availableRam(io: std.Io) usize {
         if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
         var it = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \t");
         const kb = std.fmt.parseInt(usize, it.next() orelse break, 10) catch break;
-        return kb * 1024;
+        return (kb * 1024) -| @import("../engine/warm.zig").pendingBytes(); // the experts copy to come
     }
     return std.math.maxInt(usize);
 }

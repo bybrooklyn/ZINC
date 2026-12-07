@@ -57,6 +57,9 @@ pub const xalloc = @import("xalloc.zig");
 pub const gptq_probe = @import("gptq_probe.zig");
 pub const testdata = @import("testdata.zig");
 pub const diag = @import("diag.zig");
+pub const startup = @import("startup.zig");
+pub const trunk_cache = @import("trunk_cache.zig");
+pub const warm = @import("warm.zig");
 const Mat = mat.Mat;
 const matvec = mat.matvec;
 const Hyper = hyper.Hyper;
@@ -523,6 +526,9 @@ test {
     _ = @import("state.zig");
     _ = placement;
     _ = kv_room;
+    _ = startup;
+    _ = trunk_cache;
+    _ = warm;
 }
 
 test "decodeBatchStreams gives each position's final streams, as step does" {

@@ -37,6 +37,8 @@ pub const Checkpoint = struct {
     arena: std.heap.ArenaAllocator,
     map: std.StringHashMapUnmanaged(Tensor) = .empty,
     file_bytes: u64 = 0,
+    /// The mapped files' sizes and times, in order (the trunk cache's key).
+    ident: u64 = 0,
     mappings: std.ArrayList([]align(std.heap.page_size_min) const u8) = .empty,
     /// From a ZIR package (src/zir/mount.zig): its file entries and its Q4ZB experts. A
     /// package has no BF16 routed experts.
@@ -87,6 +89,9 @@ pub const Checkpoint = struct {
         const st = try f.stat(io);
         if (st.size < 8) return Error.InvalidCheckpoint;
         const len: usize = @intCast(st.size);
+        var h = std.hash.Wyhash.init(self.ident);
+        for ([_]u64{ st.size, @bitCast(@as(i64, @truncate(st.mtime.nanoseconds))), st.inode }) |v| h.update(std.mem.asBytes(&v));
+        self.ident = h.final();
         const m = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
         errdefer std.posix.munmap(m);
         try self.mappings.append(self.arena.allocator(), m);

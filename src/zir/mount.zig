@@ -104,6 +104,7 @@ const Shards = struct {
             errdefer std.posix.munmap(mp);
             try s.ck.mappings.append(s.ck.arena.allocator(), mp);
             s.maps[p.shard] = mp;
+            s.ck.ident = std.hash.Wyhash.hash(s.ck.ident, s.m.shards[p.shard].sha256); // content-named
         }
         return s.maps[p.shard].?[@intCast(p.offset)..][0..@intCast(p.bytes)];
     }

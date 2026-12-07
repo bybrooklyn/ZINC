@@ -138,6 +138,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
 
     const model_dir = o.dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
     engine.placement.want.ctx = o.ctx;
+    engine.startup.begin();
     var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, model_dir, &ckpt, log) catch {
         try log.flush();
@@ -145,10 +146,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     };
     defer ckpt.deinit();
     defer model.deinit();
+    defer engine.warm.stop(); // before the mappings go
+    engine.startup.mark("model");
+    load.background = true;
     const xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, log) catch {
         try log.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
+    engine.startup.mark("experts");
     const pool = try engine.Pool.create(gpa, io, o.threads);
     defer pool.destroy();
     var session = try engine.Session.init(gpa, &model, pool);
@@ -159,6 +164,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     session.prng = .init(@bitCast(seed_bytes));
     const gpu = gpu_opt.setup(gpa, &model, o.gpu, log) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
+    engine.warm.start();
     session.st.gpu = gpu;
     model.preload(gpu);
     const dev = gpu_opt.devstep(gpa, gpu, &model, log);
@@ -174,6 +180,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
             return @backingInt(config.ExitCode.pack_invalid);
         };
     } else if (o.spec > 0) session.lookup = try engine.spec.Lookup.init(gpa, o.spec, .{});
+    engine.startup.mark("mtp");
 
     const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
         try log.print("zn chat: no tokenizer.json in '{s}'\n", .{model_dir});
@@ -186,6 +193,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     if (std.json.parseFromSliceLeaky(std.json.Value, arena, cfg_json, .{}) catch null) |root| {
         if (engine.vision.VConfig.parse(root)) |vc| vis = engine.vision.Vision.init(arena, &ckpt, vc) catch null;
     }
+    engine.startup.mark("vision");
+    engine.startup.report(log);
 
     var eng: turn.Engine = .{
         .gpa = gpa,

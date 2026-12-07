@@ -3,6 +3,7 @@ const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 const Mat = @import("mat.zig").Mat;
 const diag = @import("diag.zig");
+const tcache = @import("trunk_cache.zig");
 
 const ptx: [:0]const u8 = @embedFile("../gpu/matvec.ptx");
 /// Below this many rows, a block per row keeps the card busy; above, a warp per row.
@@ -85,6 +86,7 @@ pub const Gpu = struct {
     n_xslots: usize = 0,
     k8: ?[3]hal.Func = null, // k_quant_x, mv_warp_q8q8, mv_block_q8q8 (looked up once)
     params: std.AutoHashMapUnmanaged(hal.Func, Params) = .empty, // sizes for graph records
+    cache: ?*tcache.Cache = null, // the converted trunk on disk, during gpu_opt.setup
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
@@ -160,11 +162,14 @@ pub const Gpu = struct {
 
     fn uploadRaw(self: *Gpu, m: Mat) !void {
         if (self.find(m) != null) return;
+        var hold: ?[]u8 = null;
+        defer if (hold) |h| self.gpa.free(h);
+        const src = try tcache.rawBytes(self.gpa, self.cache, &.{m}, &hold);
         const dev = try B.alloc(m.data.len);
         errdefer B.free(dev);
         // On the kernels' stream, and waited for: a default-stream copy from pageable memory
         // can return before the data lands, and a non-blocking stream does not wait for it.
-        try B.upload(dev, m.data, self.stream);
+        try B.upload(dev, src, self.stream);
         try B.syncStream(self.stream);
         const r: Region = .{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev };
         var i = self.regions.items.len;
@@ -199,13 +204,6 @@ pub const Gpu = struct {
     /// Device bytes of an int8 row with a scale per 2^gl.
     pub fn q8gRowBytes(cols: usize, gl: u8) usize {
         return std.mem.alignForward(usize, cols + 2 * (cols >> @intCast(gl)), 16);
-    }
-
-    /// Row r of `m` as int8 into `out`: copied if `m` is q8r64 already (then gl is 6).
-    fn q8Row(m: Mat, r: usize, tmp: []f32, out: []u8, gl: u8) void {
-        if (m.enc == .q8r64) return @memcpy(out, m.data[r * out.len ..][0..out.len]);
-        m.row(r, tmp);
-        quantRowQ8G(tmp, out, @as(usize, 1) << @intCast(gl));
     }
 
     /// Whether `m` can be stored as int8 (whole 64-weight groups only).
@@ -243,19 +241,10 @@ pub const Gpu = struct {
         const rb = q8gRowBytes(cols, gl);
         var rows: usize = 0;
         for (ms) |m| rows += m.rows;
-        const owned = if (pre and ms.len == 1) null else try self.gpa.alloc(u8, rows * rb);
-        defer if (owned) |b| self.gpa.free(b);
-        if (owned) |buf| {
-            @memset(buf, 0);
-            const row = try self.gpa.alloc(f32, cols);
-            defer self.gpa.free(row);
-            var at: usize = 0;
-            for (ms) |m| for (0..m.rows) |r| {
-                q8Row(m, r, row, buf[at * rb ..][0..rb], gl);
-                at += 1;
-            };
-        }
-        const buf = owned orelse ms[0].data;
+        var hold: ?[]u8 = null;
+        defer if (hold) |b| self.gpa.free(b);
+        const buf = try tcache.q8Rows(self.gpa, self.cache, ms, gl, rb, &hold);
+        std.debug.assert(buf.len == rows * rb);
         // room first: the inserts below cannot fail, so no record outlives a freed buffer
         try self.regions.ensureUnusedCapacity(self.gpa, ms.len);
         const dev = try B.alloc(buf.len);
@@ -273,15 +262,11 @@ pub const Gpu = struct {
     /// Float matrices of one encoding and width back to back in one buffer (as uploadQ8Many).
     pub fn uploadMany(self: *Gpu, ms: []const Mat) !void {
         for (ms) |m| if (m.enc != ms[0].enc or m.enc == .q8r64 or m.cols != ms[0].cols or self.find(m) != null) return error.CannotGroup;
-        var len: usize = 0;
-        for (ms) |m| len += m.data.len;
-        const buf = try self.gpa.alloc(u8, len);
-        defer self.gpa.free(buf);
+        var hold: ?[]u8 = null;
+        defer if (hold) |b| self.gpa.free(b);
+        const buf = try tcache.rawBytes(self.gpa, self.cache, ms, &hold);
+        const len = buf.len;
         var at: usize = 0;
-        for (ms) |m| {
-            @memcpy(buf[at..][0..m.data.len], m.data);
-            at += m.data.len;
-        }
         try self.regions.ensureUnusedCapacity(self.gpa, ms.len);
         const dev = try B.alloc(len);
         errdefer B.free(dev);

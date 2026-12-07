@@ -47,6 +47,7 @@ pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: 
         return e;
     };
     errdefer ckpt.deinit();
+    engine.trunk_cache.source = ckpt;
     const cfg = modelFile(io, arena, dir, ckpt, &.{"config.json"}) orelse {
         try out.print("zn: no config.json in '{s}'\n", .{dir});
         return error.FileNotFound;
@@ -182,12 +183,25 @@ pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []c
 pub var experts_mode: []const u8 = "none";
 pub var experts_bytes: []const u8 = &.{};
 
+/// serve and chat set it: the experts copy into RAM (or fault in under their lock) after
+/// startup, in the background (engine/warm.zig); until then they are read from the file.
+/// ZINC_WARM=0 copies them before serving, as other commands do.
+pub var background = false;
+
 /// Lock or copy `mapped` into RAM, then point every layer at it.
 fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     engine.placement.experts_file = mapped.len;
+    const bg = background and builtinLinux() and !envIs("ZINC_WARM", "0");
     const locked = try lockExperts(mapped, out);
-    const bytes = if (locked) mapped else toRam(io, ckpt, mapped, out) catch mapped;
-    experts_mode = if (locked) "locked" else if (bytes.ptr != mapped.ptr) "ram" else "mapped";
+    const ram = !locked and wantRam(io, mapped.len, out);
+    const later = ram and bg;
+    const bytes = if (ram and !later) toRam(ckpt, mapped, out) catch mapped else mapped;
+    if (bg and locked) engine.warm.plan(mapped, .populate);
+    if (later) {
+        engine.warm.plan(mapped, .copy);
+        try out.writeAll("zn: experts copy to RAM in the background once serving starts\n");
+    }
+    experts_mode = if (locked) "locked" else if (later or bytes.ptr != mapped.ptr) "ram" else "mapped";
     experts_bytes = bytes;
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
         engine.bpx.attach(m, bytes) catch |e| {
@@ -244,14 +258,7 @@ pub fn name(f: Format) []const u8 {
 /// =1 copies even on a small machine; by default as placement.zig plans: when available RAM
 /// (cgroup limit included) holds the file + 4 GB, so other programs are not pushed to swap.
 /// The whole mapping goes to `ckpt`, which unmaps it with the file mappings.
-fn toRam(io: std.Io, ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
-    var z = std.mem.zeroes(engine.placement.Sizes);
-    z.experts_file = file.len;
-    const avail = availableRam(io);
-    if (!engine.placement.plan(z, null, avail, engine.placement.want.fromEnv()).experts_ram) {
-        if (std.c.getenv("ZINC_EXPERTS_RAM") == null) try out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)});
-        return error.Off;
-    }
+fn toRam(ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
     const huge = 2 << 20;
     const len = std.mem.alignForward(usize, file.len, huge);
     const raw = try std.posix.mmap(null, len + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
@@ -286,6 +293,24 @@ fn toRam(io: std.Io, ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Wr
     return dst[0..file.len];
 }
 
+/// Whether the plan copies an experts file of `len` bytes into RAM (else it says why).
+fn wantRam(io: std.Io, len: usize, out: *std.Io.Writer) bool {
+    var z = std.mem.zeroes(engine.placement.Sizes);
+    z.experts_file = len;
+    const avail = availableRam(io);
+    if (engine.placement.plan(z, null, avail, engine.placement.want.fromEnv()).experts_ram) return true;
+    if (std.c.getenv("ZINC_EXPERTS_RAM") == null) out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)}) catch {};
+    return false;
+}
+
+fn builtinLinux() bool {
+    return @import("builtin").os.tag == .linux;
+}
+
+fn envIs(key: [*:0]const u8, v: []const u8) bool {
+    return std.mem.eql(u8, std.mem.span(std.c.getenv(key) orelse return false), v);
+}
+
 fn nonZero(x: u64) ?u64 {
     return if (x == 0) null else x;
 }
@@ -295,6 +320,7 @@ pub fn availableRam(io: std.Io) u64 {
     const cwd = std.Io.Dir.cwd();
     var buf: [8192]u8 = undefined;
     var avail = parseMemAvailable(cwd.readFile(io, "/proc/meminfo", &buf) catch return 0) orelse return 0;
+    avail -|= engine.warm.pendingBytes(); // the background experts copy will take it
     const dir = cgroupDir(cwd.readFile(io, "/proc/self/cgroup", &buf) catch return avail) orelse return avail;
     var pbuf: [1024]u8 = undefined;
     const max_p = std.fmt.bufPrint(&pbuf, "/sys/fs/cgroup{s}/memory.max", .{dir}) catch return avail;

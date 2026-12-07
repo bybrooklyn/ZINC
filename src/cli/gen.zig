@@ -67,6 +67,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, out);
         return 0;
     }
+    engine.startup.begin();
     var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, model_dir, &ckpt, out) catch {
         try out.flush();
@@ -74,7 +75,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     };
     defer ckpt.deinit();
     defer model.deinit();
+    engine.startup.mark("model");
     _ = load.useExperts(io, arena, &ckpt, &model, experts, out) catch return 4;
+    engine.startup.mark("experts");
     const pool = try engine.Pool.create(gpa, io, threads);
     defer pool.destroy();
     var session = try engine.Session.init(gpa, &model, pool);
@@ -105,6 +108,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 
     const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return error.FileNotFound;
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
+    engine.startup.mark("mtp+tokenizer");
+    engine.startup.report(out);
     const output = if (ascii_output) blk: {
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
         break :blk try engine.RestrictedOutput.init(arena, allowed);
