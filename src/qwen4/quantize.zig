@@ -93,3 +93,22 @@ fn group(fmt: Format, opts: Options, w: []const f32, imp: ?[]const f32, codes: [
     for (w, codes[0..w.len]) |v, *c| c.* = code(v, df, L);
     return best;
 }
+
+/// Quantize `w` into codes (one per weight, padded to whole groups) and one scale per
+/// group, w ~= d (2c - (levels - 1)). Returns the squared error (weighted if opts.imp).
+pub fn rowCodes(fmt: Format, opts: Options, w: []const f32, codes: []u8, d: []f16) f64 {
+    var err: f64 = 0;
+    var g: usize = 0;
+    var col: usize = 0;
+    while (col < w.len) : ({
+        col += fmt.group;
+        g += 1;
+    }) {
+        const n = @min(fmt.group, w.len - col);
+        const imp = if (opts.imp) |m| m[col..][0..n] else null;
+        const fit = group(fmt, opts, w[col..][0..n], imp, codes[col..][0..fmt.group]);
+        d[g] = fit.d;
+        err += fit.err;
+    }
+    return err;
+}

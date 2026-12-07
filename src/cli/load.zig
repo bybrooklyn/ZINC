@@ -44,6 +44,14 @@ pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []con
         try out.print("q4z: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
     };
+    if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
+        qwen4.bpx.attach(m, bytes) catch |e| {
+            try out.print("q4z: cannot use '{s}': {s}\n", .{ path, qwen4.diag.last });
+            return e;
+        };
+        try out.print("q4z: experts from {s}: bitplane (gate_up 3-bit, down 4-bit, AVX-512 kernels), {d:.2} GiB\n", .{ path, @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
+        return bytes;
+    }
     const l = qwen4.xfile.attach(m, bytes) catch |e| {
         try out.print("q4z: cannot use '{s}': {s}\n", .{ path, qwen4.diag.last });
         return e;

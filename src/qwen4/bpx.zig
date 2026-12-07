@@ -1,0 +1,339 @@
+//! Experts in the bitplane formats of the hand-written AVX-512 kernels (src/quant, src/cpu):
+//! gate_up as BP3 (3-bit, 128-weight groups), down as Q4 (4-bit, docs/01 D6). They run at
+//! 176-189 GMAC/s a core against ~20 for qmat's kernel. Activations go in as int8 with one
+//! scale per vector, which measured no loss on the real model (KL 0.107 vs 0.114).
+const std = @import("std");
+const bp3 = @import("../quant/bp3.zig");
+const q4 = @import("../quant/q4.zig");
+const Model = @import("model.zig").Model;
+const Pool = @import("pool.zig").Pool;
+const quantize = @import("quantize.zig");
+const qmat = @import("qmat.zig");
+const xfile = @import("xfile.zig");
+const Calib = @import("calib.zig").Calib;
+const diag = @import("diag.zig");
+
+const G = 128; // weights per group in both formats
+
+pub const Header = extern struct {
+    magic: [4]u8 = "Q4ZB".*,
+    version: u32 = 1,
+    fingerprint: u64,
+    layers: u32,
+    experts: u32,
+    hidden: u32,
+    inter: u32,
+    _pad: [4096 - 32]u8 = @splat(0),
+};
+
+pub const Layout = struct {
+    layers: usize,
+    experts: usize,
+    hidden: usize,
+    inter: usize,
+
+    pub fn forModel(m: *const Model) Layout {
+        const c = &m.cfg;
+        return .{ .layers = c.numLayers(), .experts = c.num_experts, .hidden = c.hidden_size, .inter = c.moe_inter };
+    }
+    pub fn ok(l: Layout) bool {
+        return l.hidden % G == 0 and l.inter % G == 0 and (2 * l.inter) % 8 == 0 and l.hidden % 8 == 0;
+    }
+    fn guTiles(l: Layout) usize {
+        return 2 * l.inter / 8;
+    }
+    fn dnTiles(l: Layout) usize {
+        return l.hidden / 8;
+    }
+    pub fn guPlanes(l: Layout) usize { // bytes per expert
+        return l.guTiles() * (l.hidden / G) * bp3.tile_bytes;
+    }
+    pub fn guScales(l: Layout) usize { // f16 count per expert
+        return l.guTiles() * (l.hidden / G) * 8;
+    }
+    pub fn dnData(l: Layout) usize {
+        return l.dnTiles() * (l.inter / G) * q4.tile_bytes;
+    }
+    pub fn dnScales(l: Layout) usize {
+        return l.dnTiles() * (l.inter / G) * 8;
+    }
+    pub fn layerBytes(l: Layout) usize {
+        return l.experts * (l.guPlanes() + 2 * l.guScales() + l.dnData() + 2 * l.dnScales());
+    }
+    pub fn layerOffset(l: Layout, li: usize) usize {
+        return @sizeOf(Header) + li * l.layerBytes();
+    }
+    pub fn fileBytes(l: Layout) usize {
+        return @sizeOf(Header) + l.layers * l.layerBytes();
+    }
+    // within a layer: all gate_up planes, all gate_up scales, all down data, all down scales
+    fn guPlanesAt(l: Layout, li: usize, e: usize) usize {
+        return l.layerOffset(li) + e * l.guPlanes();
+    }
+    fn guScalesAt(l: Layout, li: usize, e: usize) usize {
+        return l.layerOffset(li) + l.experts * l.guPlanes() + e * 2 * l.guScales();
+    }
+    fn dnDataAt(l: Layout, li: usize, e: usize) usize {
+        return l.layerOffset(li) + l.experts * (l.guPlanes() + 2 * l.guScales()) + e * l.dnData();
+    }
+    fn dnScalesAt(l: Layout, li: usize, e: usize) usize {
+        return l.layerOffset(li) + l.experts * (l.guPlanes() + 2 * l.guScales() + l.dnData()) + e * 2 * l.dnScales();
+    }
+};
+
+/// One layer's experts, ready for the kernels.
+pub const Layer = struct {
+    gu: []const bp3.Bp3Matrix,
+    dn: []const q4.Q4Matrix,
+};
+
+/// Use a bitplane experts file for every layer (sets moe.bp). The bytes must outlive the model.
+pub fn attach(model: *Model, bytes: []const u8) !void {
+    const l = Layout.forModel(model);
+    if (bytes.len < @sizeOf(Header)) return bad("too short");
+    const h = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
+    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != 1) return bad("not a bitplane experts file");
+    if (h.layers != l.layers or h.experts != l.experts or h.hidden != l.hidden or h.inter != l.inter) return bad("made for another model shape");
+    if (h.fingerprint != xfile.fingerprint(model)) return bad("made from other weights");
+    if (bytes.len != l.fileBytes()) return bad("wrong size (damaged or truncated)");
+    const a = model.arena.allocator();
+    for (model.layers, 0..) |*layer, li| {
+        const gu = try a.alloc(bp3.Bp3Matrix, l.experts);
+        const dn = try a.alloc(q4.Q4Matrix, l.experts);
+        for (0..l.experts) |e| {
+            gu[e] = .{
+                .rows = 2 * l.inter,
+                .cols = l.hidden,
+                .n_groups = l.hidden / G,
+                .n_row_tiles = l.guTiles(),
+                .planes = @constCast(bytes.ptr + l.guPlanesAt(li, e)),
+                .scales_f16 = @ptrCast(@alignCast(@constCast(bytes.ptr + l.guScalesAt(li, e)))),
+                .zeros_f16 = null,
+            };
+            dn[e] = .{
+                .rows = l.hidden,
+                .cols = l.inter,
+                .n_groups = l.inter / G,
+                .n_row_tiles = l.dnTiles(),
+                .nibbles = @constCast(bytes.ptr + l.dnDataAt(li, e)),
+                .scales_f16 = @ptrCast(@alignCast(@constCast(bytes.ptr + l.dnScalesAt(li, e)))),
+                .zeros_f16 = null,
+            };
+        }
+        layer.moe.bp = .{ .gu = gu, .dn = dn };
+    }
+}
+
+fn bad(msg: []const u8) error{BadExpertsFile} {
+    diag.set("{s}", .{msg});
+    return error.BadExpertsFile;
+}
+
+/// Put 8 rows' codes (one group of 128 each) into a BP3 tile (the oracle's layout).
+fn packBp3(codes: *const [8][G]u8, tile: []u8) void {
+    @memset(tile[0..bp3.tile_bytes], 0);
+    for (0..8) |rr| {
+        const half = rr >> 2;
+        const lr = rr & 3;
+        for (0..16) |step| {
+            const sub = step * 24 + half * 12;
+            for (0..8) |b| {
+                const c = codes[rr][step * 8 + b];
+                const bit: u8 = @as(u8, 1) << @intCast(b);
+                if (c & 1 != 0) tile[sub + lr] |= bit;
+                if (c & 2 != 0) tile[sub + 4 + lr] |= bit;
+                if (c & 4 != 0) tile[sub + 8 + lr] |= bit;
+            }
+        }
+    }
+}
+
+/// Put 8 rows' codes into a Q4 tile (the oracle's layout).
+fn packQ4(codes: *const [8][G]u8, tile: []u8) void {
+    for (0..8) |rr| {
+        for (0..16) |step| {
+            for (0..4) |k| {
+                const lo = codes[rr][step * 8 + 2 * k];
+                const hi = codes[rr][step * 8 + 2 * k + 1];
+                tile[step * 32 + rr * 4 + k] = lo | (hi << 4);
+            }
+        }
+    }
+}
+
+/// Quantize one expert matrix (rows x cols of `m`, from row r0) into tiles and scales.
+/// `bits` 3 -> BP3, 4 -> Q4. Returns the error stats.
+fn quantExpert(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: usize, bits: u8, imp: ?[]const f32, data: []u8, scales: []u16) Stats {
+    const Job = struct {
+        m: @import("mat.zig").Mat,
+        r0: usize,
+        bits: u8,
+        imp: ?[]const f32,
+        data: []u8,
+        scales: []u16,
+        stats: [512]Stats = @splat(.{}),
+        tiles: usize,
+        fn work(p: *anyopaque, rt: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            const cols = j.m.cols;
+            const ng = cols / G;
+            const fmt: qmat.Format = .{ .bits = j.bits, .levels = @as(u8, 1) << @intCast(j.bits), .group = G };
+            var w: [qmat.max_cols]f32 = undefined;
+            var codes: [8][qmat.max_cols]u8 = undefined;
+            var d: [8][qmat.max_cols / G]f16 = undefined;
+            const slot = rt;
+            for (0..8) |rr| {
+                const row = w[0..cols];
+                j.m.row(j.r0 + rt * 8 + rr, row);
+                for (row, 0..) |v, c| j.stats[slot].energy += (if (j.imp) |im| im[c] else 1) * v * v;
+                j.stats[slot].err += quantize.rowCodes(fmt, .{ .imp = j.imp }, row, codes[rr][0..cols], d[rr][0..ng]);
+            }
+            const tb: usize = if (j.bits == 3) bp3.tile_bytes else q4.tile_bytes;
+            for (0..ng) |g| {
+                var tc: [8][G]u8 = undefined;
+                for (0..8) |rr| @memcpy(&tc[rr], codes[rr][g * G ..][0..G]);
+                const tile = j.data[(rt * ng + g) * tb ..][0..tb];
+                if (j.bits == 3) packBp3(&tc, tile) else packQ4(&tc, tile);
+                // kernel: w = ws (c - zp), ours: w = d (2c - (L-1)) = 2d (c - (L-1)/2)
+                for (0..8) |rr| j.scales[(rt * ng + g) * 8 + rr] = @bitCast(@as(f16, @floatCast(2.0 * @as(f32, d[rr][g]))));
+            }
+        }
+    };
+    var job: Job = .{ .m = m, .r0 = r0, .bits = bits, .imp = imp, .data = data, .scales = scales, .tiles = rows / 8 };
+    std.debug.assert(job.tiles <= job.stats.len and m.cols <= qmat.max_cols);
+    if (pool) |p| p.run(job.tiles, &job, Job.work) else for (0..job.tiles) |t| Job.work(&job, t);
+    var s: Stats = .{};
+    for (job.stats) |t| s.add(t);
+    return s;
+}
+
+const Stats = @import("xwrite.zig").Stats;
+pub const Totals = struct { gate_up: Stats = .{}, down: Stats = .{} };
+
+/// Quantize every expert into `sink` (`put(offset, bytes)`), weighted by `calib` if given.
+pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal: ?*const Calib, release: bool, sink: anytype, log: ?*std.Io.Writer) !Totals {
+    const l = Layout.forModel(model);
+    const I2 = 2 * l.inter;
+    const gu_d = try gpa.alloc(u8, l.guPlanes());
+    defer gpa.free(gu_d);
+    const gu_s = try gpa.alloc(u16, l.guScales());
+    defer gpa.free(gu_s);
+    const dn_d = try gpa.alloc(u8, l.dnData());
+    defer gpa.free(dn_d);
+    const dn_s = try gpa.alloc(u16, l.dnScales());
+    defer gpa.free(dn_s);
+    const imp_gu = try gpa.alloc(f32, l.hidden);
+    defer gpa.free(imp_gu);
+    const imp_dn = try gpa.alloc(f32, l.inter);
+    defer gpa.free(imp_dn);
+    var tot: Totals = .{};
+    for (model.layers, 0..) |*layer, li| {
+        var lt: Totals = .{};
+        for (0..l.experts) |e| {
+            if (release and e + 1 < l.experts) {
+                layer.moe.gate_up.rowsView((e + 1) * I2, I2).willNeed();
+                layer.moe.down.rowsView((e + 1) * l.hidden, l.hidden).willNeed();
+            }
+            if (cal) |cb| {
+                cb.importance(li, e, false, imp_gu);
+                cb.importance(li, e, true, imp_dn);
+            }
+            lt.gate_up.add(quantExpert(pool, layer.moe.gate_up, e * I2, I2, 3, if (cal != null) imp_gu else null, gu_d, gu_s));
+            lt.down.add(quantExpert(pool, layer.moe.down, e * l.hidden, l.hidden, 4, if (cal != null) imp_dn else null, dn_d, dn_s));
+            try sink.put(l.guPlanesAt(li, e), gu_d);
+            try sink.put(l.guScalesAt(li, e), std.mem.sliceAsBytes(gu_s));
+            try sink.put(l.dnDataAt(li, e), dn_d);
+            try sink.put(l.dnScalesAt(li, e), std.mem.sliceAsBytes(dn_s));
+            if (release) {
+                layer.moe.gate_up.rowsView(e * I2, I2).dontNeed();
+                layer.moe.down.rowsView(e * l.hidden, l.hidden).dontNeed();
+            }
+        }
+        tot.gate_up.add(lt.gate_up);
+        tot.down.add(lt.down);
+        if (log) |w| {
+            try w.print("layer {d}/{d}: relative error gate_up (3-bit) {e:.3}, down (4-bit) {e:.3}\n", .{ li + 1, l.layers, lt.gate_up.rel(), lt.down.rel() });
+            try w.flush();
+        }
+    }
+    const h: Header = .{ .fingerprint = xfile.fingerprint(model), .layers = @intCast(l.layers), .experts = @intCast(l.experts), .hidden = @intCast(l.hidden), .inter = @intCast(l.inter) };
+    try sink.put(0, std.mem.asBytes(&h));
+    return tot;
+}
+
+// ---- kernels ----
+
+const cpu = @import("builtin").cpu;
+const avx512 = cpu.arch == .x86_64 and std.Target.x86.featureSetHas(cpu.features, .avx512f) and
+    std.Target.x86.featureSetHas(cpu.features, .avx512bw) and std.Target.x86.featureSetHas(cpu.features, .avx512vnni);
+
+extern "c" fn quarry_quantize_act_i8(x: [*]const f32, cols: usize, aq: [*]i8, sum_a: [*]i32) f32;
+
+/// x as int8 with one scale (aq padded to whole groups); returns the scale.
+pub fn quantAct(x: []const f32, aq: []i8, sum: []i32) f32 {
+    return quarry_quantize_act_i8(x.ptr, x.len, aq.ptr, sum.ptr);
+}
+
+pub fn gemvGateUp(m: *const bp3.Bp3Matrix, aq: []const i8, sum: []const i32, scale: f32, y: []f32) void {
+    bp3.gemvBest(m, aq.ptr, sum.ptr, scale, y.ptr);
+}
+
+pub fn gemvDown(m: *const q4.Q4Matrix, aq: []const i8, sum: []const i32, scale: f32, y: []f32) void {
+    if (avx512) q4.qwen4_gemv_q4_avx512(m, aq.ptr, sum.ptr, scale, y.ptr) else q4.qwen4_gemv_q4_oracle(m, aq.ptr, sum.ptr, scale, y.ptr);
+}
+
+/// A sink over a byte buffer.
+pub const MemSink = struct {
+    bytes: []u8,
+    pub fn put(self: *MemSink, at: usize, data: []const u8) !void {
+        @memcpy(self.bytes[at..][0..data.len], data);
+    }
+};
+
+test "bitplane packing: kernels equal a float dot of the same codes, scales and int8 x" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(5);
+    const rnd = prng.random();
+    const rows = 16;
+    const cols = 256;
+    const w = try gpa.alloc(f32, rows * cols);
+    defer gpa.free(w);
+    for (w) |*v| v.* = rnd.floatNorm(f32);
+    const m: @import("mat.zig").Mat = .{ .enc = .f32, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(w) };
+    var x: [cols]f32 = undefined;
+    for (&x) |*v| v.* = rnd.floatNorm(f32);
+    var aq: [cols]i8 align(64) = undefined; // the kernels read it in 8-byte words
+    var sum: [cols / G]i32 = undefined;
+    const scale = quantAct(&x, &aq, &sum);
+    inline for ([_]u8{ 3, 4 }) |bits| {
+        const tb = if (bits == 3) bp3.tile_bytes else q4.tile_bytes;
+        const data = try gpa.alloc(u8, rows / 8 * cols / G * tb);
+        defer gpa.free(data);
+        const scales = try gpa.alloc(u16, rows / 8 * cols / G * 8);
+        defer gpa.free(scales);
+        _ = quantExpert(null, m, 0, rows, bits, null, data, scales);
+        var got: [rows]f32 = undefined;
+        var oracle: [rows]f32 = undefined;
+        if (bits == 3) {
+            const bm: bp3.Bp3Matrix = .{ .rows = rows, .cols = cols, .n_groups = cols / G, .n_row_tiles = rows / 8, .planes = data.ptr, .scales_f16 = scales.ptr, .zeros_f16 = null };
+            gemvGateUp(&bm, &aq, &sum, scale, &got);
+            bp3.quarry_gemv_bp3_oracle(&bm, &aq, &sum, scale, &oracle);
+        } else {
+            const qm: q4.Q4Matrix = .{ .rows = rows, .cols = cols, .n_groups = cols / G, .n_row_tiles = rows / 8, .nibbles = data.ptr, .scales_f16 = scales.ptr, .zeros_f16 = null };
+            gemvDown(&qm, &aq, &sum, scale, &got);
+            q4.qwen4_gemv_q4_oracle(&qm, &aq, &sum, scale, &oracle);
+        }
+        // reference from our own quantizer: same codes and scales, same int8 x
+        const fmt: qmat.Format = .{ .bits = bits, .levels = @as(u8, 1) << bits, .group = G };
+        const lm1: f32 = @floatFromInt(fmt.levels - 1);
+        for (0..rows) |r| {
+            var codes: [cols]u8 = undefined;
+            var d: [cols / G]f16 = undefined;
+            _ = quantize.rowCodes(fmt, .{}, w[r * cols ..][0..cols], &codes, &d);
+            var ref: f64 = 0;
+            for (0..cols) |c| ref += @as(f64, @as(f32, d[c / G]) * (2.0 * @as(f32, @floatFromInt(codes[c])) - lm1)) * @as(f64, @as(f32, @floatFromInt(aq[c])) * scale);
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), oracle[r], 2e-3 * (1 + @abs(oracle[r])));
+            try std.testing.expectApproxEqAbs(oracle[r], got[r], 1e-4 * (1 + @abs(oracle[r])));
+        }
+    }
+}

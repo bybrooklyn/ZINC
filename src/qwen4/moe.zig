@@ -5,6 +5,7 @@ const Mat = mat.Mat;
 const QMat = @import("qmat.zig").QMat;
 const matmat = @import("matmat.zig");
 const Gpu = @import("gpu.zig").Gpu;
+const bpx = @import("bpx.zig");
 const matvec = mat.matvec;
 const State = @import("state.zig").State;
 const math = @import("math.zig");
@@ -23,6 +24,7 @@ pub const Moe = struct {
     sh_scale: Mat, // [1, H]
     q_gate_up: ?QMat = null, // quantized copies of gate_up and down, from an experts file
     q_down: ?QMat = null,
+    bp: ?bpx.Layer = null, // bitplane copies for the AVX-512 kernels, from a bitplane experts file
 };
 
 const max_k = 64;
@@ -64,7 +66,7 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
     }
 
     const q = !st.bf16_experts and m.q_gate_up != null;
-    if (st.prefetch) for (sel) |e| {
+    if (st.prefetch and (m.bp == null or st.bf16_experts)) for (sel) |e| {
         if (q) {
             m.q_gate_up.?.rowsView(e * 2 * I, 2 * I).willNeed();
             m.q_down.?.rowsView(e * H, H).willNeed();
@@ -79,7 +81,10 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
     const y = st.moe_y[0..H];
     const t0 = Gpu.now();
     defer st.expert_ns += Gpu.now() - t0;
-    if (st.pool) |pool| {
+    if (m.bp != null and !st.bf16_experts) {
+        bpStep(c, st, m.bp.?, sel, x);
+        for (wts, 0..) |wt, i| axpy(wt, st.moe_y[i * H ..][0..H], out);
+    } else if (st.pool) |pool| {
         // every expert's gate_up in one dispatch, then every down in another
         const W = matmat.W;
         var ws: [max_k]W = undefined;
@@ -133,10 +138,18 @@ pub const Batch = struct {
     sg: []f32, // [n][S]
     su: []f32, // [n][S]
     scale: []f32, // [n]
+    aqx: []align(64) i8, // [n][H] int8 inputs for the bitplane kernels
+    sumx: []i32, // [n][H/128]
+    scx: []f32, // [n]
+    slot_y: []f32, // [n*k][H] one output per (token, expert) slot
 
     pub fn init(a: std.mem.Allocator, c: *const Config, n: usize) !Batch {
         const k = c.top_k;
         return .{
+            .aqx = try a.alignedAlloc(i8, .fromByteUnits(64), n * c.hidden_size), // kernels read 8-byte words
+            .sumx = try a.alloc(i32, n * (c.hidden_size / 128 + 1)),
+            .scx = try a.alloc(f32, n),
+            .slot_y = try a.alloc(f32, n * k * c.hidden_size),
             .logits = try a.alloc(f32, n * c.num_experts),
             .sg = try a.alloc(f32, n * c.shared_inter),
             .su = try a.alloc(f32, n * c.shared_inter),
@@ -191,7 +204,9 @@ pub fn batch(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const B
 
     @memset(out[0 .. n * H], 0);
     const t0 = Gpu.now();
-    for (0..E) |e| {
+    if (m.bp != null and !st.bf16_experts) {
+        bpBatch(c, st, m.bp.?, b, n, x, out);
+    } else for (0..E) |e| {
         const slots = b.order[b.start[e]..b.start[e + 1]];
         const ne = slots.len;
         if (ne == 0) continue;
@@ -215,4 +230,69 @@ pub fn batch(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const B
     st.matmat(m.sh_down, n, b.sg[0 .. n * S], b.ys[0 .. n * H]);
     st.matmat(m.sh_scale, n, x[0 .. n * H], b.scale[0..n]);
     for (0..n) |t| axpy(sigmoid(b.scale[t]), b.ys[t * H ..][0..H], out[t * H ..][0..H]);
+}
+
+/// Decode: each selected expert on one pool thread with the bitplane kernels; outputs to
+/// moe_y[i]. The shared input is quantized to int8 once.
+fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []const f32) void {
+    const H = c.hidden_size;
+    var aq: [8192]i8 align(64) = undefined;
+    var sum: [64]i32 = undefined;
+    const scale = bpx.quantAct(x, aq[0..H], sum[0 .. H / 128]);
+    const Job = struct {
+        c: *const Config,
+        st: *State,
+        bp: bpx.Layer,
+        sel: []const u32,
+        aq: []const i8,
+        sum: []const i32,
+        scale: f32,
+        fn work(p: *anyopaque, i: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            expertBp(j.c, j.bp, j.sel[i], j.aq, j.sum, j.scale, j.st.moe_gu[i * 2 * j.c.moe_inter ..][0 .. 2 * j.c.moe_inter], j.st.moe_y[i * j.c.hidden_size ..][0..j.c.hidden_size]);
+        }
+    };
+    var job: Job = .{ .c = c, .st = st, .bp = bp, .sel = sel, .aq = aq[0..H], .sum = sum[0 .. H / 128], .scale = scale };
+    const t0 = Gpu.now();
+    if (st.pool) |pl| pl.run(sel.len, &job, Job.work) else for (0..sel.len) |i| Job.work(&job, i);
+    st.expert_ns += Gpu.now() - t0;
+}
+
+/// One expert: y = down(silu(gate) * up) with int8 activations.
+fn expertBp(c: *const Config, bp: bpx.Layer, e: u32, aq: []const i8, sum: []const i32, scale: f32, gu: []f32, y: []f32) void {
+    const I = c.moe_inter;
+    bpx.gemvGateUp(&bp.gu[e], aq, sum, scale, gu);
+    for (gu[0..I], gu[I..]) |*a, u| a.* = silu(a.*) * u;
+    var aq2: [8192]i8 align(64) = undefined;
+    var sum2: [64]i32 = undefined;
+    const s2 = bpx.quantAct(gu[0..I], aq2[0..I], sum2[0 .. I / 128]);
+    bpx.gemvDown(&bp.dn[e], aq2[0..I], sum2[0 .. I / 128], s2, y);
+}
+
+/// Prefill: each active expert on a pool thread, its tokens one by one through the bitplane
+/// kernels (at 8-32 tokens an expert this beats a batched multiply with a slower kernel).
+fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
+    const H = c.hidden_size;
+    const k = c.top_k;
+    const gH = H / 128 + 1;
+    for (0..n) |t| b.scx[t] = bpx.quantAct(x[t * H ..][0..H], b.aqx[t * H ..][0..H], b.sumx[t * gH ..][0 .. H / 128]);
+    const Job = struct {
+        c: *const Config,
+        bp: bpx.Layer,
+        b: *const Batch,
+        fn work(p: *anyopaque, e: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            const HH = j.c.hidden_size;
+            const kk = j.c.top_k;
+            const g = HH / 128 + 1;
+            var gu: [16384]f32 align(64) = undefined;
+            for (j.b.order[j.b.start[e]..j.b.start[e + 1]]) |slot| {
+                const t = slot / kk;
+                expertBp(j.c, j.bp, @intCast(e), j.b.aqx[t * HH ..][0..HH], j.b.sumx[t * g ..][0 .. HH / 128], j.b.scx[t], gu[0 .. 2 * j.c.moe_inter], j.b.slot_y[slot * HH ..][0..HH]);
+            }
+        }
+    };
+    var job: Job = .{ .c = c, .bp = bp, .b = b };
+    if (st.pool) |pl| pl.run(c.num_experts, &job, Job.work) else for (0..c.num_experts) |e| Job.work(&job, e);
+    for (0..n * k) |slot| axpy(b.wts[slot], b.slot_y[slot * H ..][0..H], out[(slot / k) * H ..][0..H]);
 }

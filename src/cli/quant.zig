@@ -5,10 +5,11 @@ const Format = qwen4.qmat.Format;
 const xwrite = qwen4.xwrite;
 
 const usage =
-    \\usage: q4z quant --model DIR --out FILE [--gate-up F] [--down F] [--imatrix FILE] [--threads N]
+    \\usage: q4z quant [--bitplane] --model DIR --out FILE [--gate-up F] [--down F] [--imatrix FILE] [--threads N]
     \\       q4z quant --model DIR --measure LAYER [--threads N]
     \\  F is t (ternary), 2, 3 or 4 bits, optionally /128 or /256 for the group size (default 3/64)
     \\  --imatrix weights errors by input importance from `q4z calib`
+    \\  --bitplane writes gate_up 3-bit / down 4-bit for the AVX-512 kernels (ignores --gate-up/--down)
     \\  --measure prints the weight error of each format on 32 of that layer's experts
     \\
 ;
@@ -19,13 +20,19 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var path: ?[]const u8 = null;
     var measure: ?usize = null;
     var imatrix: ?[]const u8 = null;
+    var bitplane = false;
     var gu: Format = .{ .bits = 3, .levels = 8 };
     var dn: Format = gu;
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     var i: usize = 0;
-    while (i + 1 < args.len) : (i += 2) {
-        const a = args[i];
-        const v = args[i + 1];
+    var rest: std.ArrayList([]const u8) = .empty;
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--bitplane")) bitplane = true else try rest.append(arena, a);
+    }
+    const argv = rest.items;
+    while (i + 1 < argv.len) : (i += 2) {
+        const a = argv[i];
+        const v = argv[i + 1];
         if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--out")) path = v else if (std.mem.eql(u8, a, "--measure")) {
             measure = std.fmt.parseInt(usize, v, 10) catch null;
         } else if (std.mem.eql(u8, a, "--gate-up")) {
@@ -38,7 +45,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             imatrix = v;
         } else return bad(out);
     }
-    if (i != args.len or dir == null or (path == null) == (measure == null)) return bad(out);
+    if (i != argv.len or dir == null or (path == null) == (measure == null)) return bad(out);
 
     var ckpt: qwen4.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, dir.?, &ckpt, out) catch {
@@ -66,6 +73,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         };
     }
 
+    if (bitplane) return writeBitplane(io, gpa, arena, pool, &model, if (cal) |*cb| cb else null, path.?, out);
     const l = qwen4.xfile.Layout.forModel(&model, gu, dn);
     try out.print("q4z quant: gate_up {s}/{d}, down {s}/{d}: {d:.2} GiB -> {s}\n", .{ load.name(gu), gu.group, load.name(dn), dn.group, @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path.? });
     try out.flush();
@@ -135,5 +143,39 @@ fn measureLayer(gpa: std.mem.Allocator, pool: *qwen4.Pool, model: *const qwen4.M
         });
         try out.flush();
     }
+    return 0;
+}
+
+fn writeBitplane(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, pool: *qwen4.Pool, model: *const qwen4.Model, cal: ?*const qwen4.calib.Calib, path: []const u8, out: *std.Io.Writer) !u8 {
+    const bpx = qwen4.bpx;
+    const l = bpx.Layout.forModel(model);
+    if (!l.ok()) {
+        try out.writeAll("q4z quant: --bitplane needs hidden and expert sizes that are multiples of 128\n");
+        return fail(out);
+    }
+    try out.print("q4z quant: bitplane experts (gate_up 3-bit, down 4-bit, groups of 128){s}: {d:.2} GiB -> {s}\n", .{ if (cal != null) ", calibrated" else "", @as(f64, @floatFromInt(l.fileBytes())) / (1 << 30), path });
+    try out.flush();
+    const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path});
+    const cwd = std.Io.Dir.cwd();
+    const f = try cwd.createFile(io, tmp, .{ .truncate = true });
+    var ok = false;
+    defer if (!ok) cwd.deleteFile(io, tmp) catch {};
+    defer f.close(io);
+    const Sink = struct {
+        f: std.Io.File,
+        io: std.Io,
+        pub fn put(s: *@This(), at: usize, data: []const u8) !void {
+            try s.f.writePositionalAll(s.io, data, at);
+        }
+    };
+    var sink: Sink = .{ .f = f, .io = io };
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const tot = try bpx.fill(gpa, pool, model, cal, true, &sink, out);
+    try f.sync(io);
+    try cwd.rename(tmp, cwd, path, io);
+    ok = true;
+    const secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
+    try out.print("done in {d:.0}s: relative error gate_up {e:.3}, down {e:.3}\n", .{ secs, tot.gate_up.rel(), tot.down.rel() });
+    try out.flush();
     return 0;
 }
