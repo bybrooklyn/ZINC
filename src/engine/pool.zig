@@ -8,14 +8,18 @@ const spin_limit = 40000;
 /// Task index of a job being set up: no index is below it, so nothing can be claimed.
 const closed: u64 = std.math.maxInt(u32);
 
-extern "c" fn zinc_pin_thread_cpu(cpu_id: c_int) void;
+const topo = @import("../gov/topo.zig");
 
-/// ZINC_PIN=1: worker i runs on logical CPU i (0..n-1 are separate physical cores here), so
-/// two expert threads never share a core. Off by default: on a busy desktop a pinned thread
+/// Thread i (the caller is 0) on physical core i (sysfs topology): `.core` lets it use both
+/// SMT siblings, `.cpu` only the first. Off by default: on a busy desktop a pinned thread
 /// cannot move away from a loaded core.
-fn pinned() bool {
-    const v = std.c.getenv("ZINC_PIN") orelse return false;
-    return std.mem.eql(u8, std.mem.span(v), "1");
+pub const Pin = enum { off, core, cpu };
+
+/// ZINC_PIN=1 (or core): .core; ZINC_PIN=cpu: .cpu.
+pub fn pinFromEnv() Pin {
+    const v = std.mem.span(std.c.getenv("ZINC_PIN") orelse return .off);
+    if (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "core")) return .core;
+    return if (std.mem.eql(u8, v, "cpu")) .cpu else .off;
 }
 
 /// Worker threads for row-parallel matvecs. Idle workers sleep on a futex.
@@ -36,15 +40,25 @@ pub const Pool = struct {
     /// `n_threads` counts the calling thread, so it spawns `n_threads - 1` workers. If a spawn
     /// fails, the workers already started are stopped and everything is freed once.
     pub fn create(gpa: std.mem.Allocator, io: std.Io, n_threads: usize) !*Pool {
+        return createPinned(gpa, io, n_threads, pinFromEnv(), true);
+    }
+
+    /// With `caller`, the calling thread is pinned to core 0 too, for good.
+    pub fn createPinned(gpa: std.mem.Allocator, io: std.Io, n_threads: usize, pin: Pin, caller: bool) !*Pool {
         const self = try gpa.create(Pool);
         errdefer gpa.destroy(self);
         const threads = try gpa.alloc(std.Thread, n_threads -| 1);
         errdefer gpa.free(threads);
         self.* = .{ .io = io, .gpa = gpa, .threads = threads[0..0] }; // grows as workers start
-        const pin = pinned() and n_threads <= (std.Thread.getCpuCount() catch 0) / 2;
-        if (pin) zinc_pin_thread_cpu(0);
-        for (threads, 1..) |*t, cpu| {
-            t.* = std.Thread.spawn(.{}, worker, .{ self, if (pin) @as(c_int, @intCast(cpu)) else -1 }) catch |e| {
+        var cores: [topo.max_cpus]topo.Mask = undefined;
+        const n_cores = if (pin == .off) 0 else topo.cores(io, &cores);
+        const on = n_cores >= n_threads; // one core each, or none pinned
+        for (cores[0..n_cores]) |*m| if (pin == .cpu) {
+            m.* = topo.first(m.*);
+        };
+        if (on and caller) _ = topo.pin(cores[0]);
+        for (threads, 1..) |*t, i| {
+            t.* = std.Thread.spawn(.{}, worker, .{ self, if (on) cores[i] else null }) catch |e| {
                 self.stopWorkers();
                 return e;
             };
@@ -143,8 +157,8 @@ pub const Pool = struct {
         }
     }
 
-    fn worker(self: *Pool, cpu: c_int) void {
-        if (cpu >= 0) zinc_pin_thread_cpu(cpu);
+    fn worker(self: *Pool, core: ?topo.Mask) void {
+        if (core) |m| _ = topo.pin(m);
         var seen: u32 = 0;
         while (true) {
             var spins: u32 = 0;
@@ -318,4 +332,19 @@ test "every task of every job runs exactly once, whatever the task count" {
         for (job.hits[0..n]) |h| try std.testing.expectEqual(@as(u32, 1), h.load(.monotonic));
         for (job.hits[n..]) |h| try std.testing.expectEqual(@as(u32, 0), h.load(.monotonic));
     }
+}
+
+test "a pinned pool runs every task (or runs unpinned where it cannot pin)" {
+    const pool = try Pool.createPinned(std.testing.allocator, std.testing.io, 2, .core, false);
+    defer pool.destroy();
+    const Job = struct {
+        n: std.atomic.Value(u32) = .init(0),
+        fn work(p: *anyopaque, _: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            _ = j.n.fetchAdd(1, .monotonic);
+        }
+    };
+    var job: Job = .{};
+    pool.run(10, &job, Job.work);
+    try std.testing.expectEqual(@as(u32, 10), job.n.load(.monotonic));
 }

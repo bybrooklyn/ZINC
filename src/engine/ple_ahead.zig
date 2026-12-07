@@ -2,6 +2,7 @@
 //! while the layers before the PLE layer run. Replaces madvise(WILLNEED), which reads
 //! synchronously on a compressed btrfs file (320-800 ms for 8192 rows).
 const std = @import("std");
+const prio = @import("../gov/prio.zig");
 const ple = @import("ple.zig");
 const Config = @import("config.zig").Config;
 
@@ -58,6 +59,7 @@ pub const Ahead = struct {
     }
 
     fn worker(a: *Ahead) void {
+        _ = prio.set(.helper); // docs/26 §5.3 says normal (critical path); one line to flip
         const cache = a.p.cache.?;
         var buf: [ple.max_row_bytes]u8 align(16) = undefined;
         while (!a.stopping.load(.acquire)) {

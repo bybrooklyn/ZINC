@@ -3,6 +3,7 @@
 //! synchronously on a btrfs-compressed file. These threads touch the rows of the chunk
 //! being computed and the next one while the pool runs the layers before PLE.
 const std = @import("std");
+const prio = @import("../gov/prio.zig");
 const ple = @import("ple.zig");
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
@@ -57,6 +58,7 @@ pub const Warm = struct {
     }
 
     fn worker(w: *Warm) void {
+        _ = prio.set(.helper);
         const c = &w.m.cfg;
         while (true) {
             const i = w.next.fetchAdd(1, .monotonic);

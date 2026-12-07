@@ -1,6 +1,7 @@
 //! When the experts' RAM cannot be page-locked, pieces go up through two pinned buffers that
 //! a thread fills, so the main thread never copies (memcpy ~10 GB/s against PCIe's ~24).
 const std = @import("std");
+const prio = @import("../gov/prio.zig");
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 
@@ -71,6 +72,7 @@ pub const Stager = struct {
     }
 
     fn run(s: *Stager) void {
+        _ = prio.set(.helper);
         var done: u32 = 0;
         var hb: usize = 0;
         while (true) {
