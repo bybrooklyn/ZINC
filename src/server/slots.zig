@@ -55,6 +55,14 @@ pub const Slots = struct {
     evictions: u64 = 0,
     retired: Stat = .{}, // counters of evicted sessions
     lock: std.atomic.Mutex = .unlocked, // guards stats, retired, evictions
+    /// Told when a request starts and ends (the memory governor, gov/governor.zig).
+    hook: ?Hook = null,
+
+    pub const Hook = struct {
+        ctx: *anyopaque,
+        enter: *const fn (*anyopaque) void,
+        leave: *const fn (*anyopaque) void,
+    };
 
     pub fn init(gpa: std.mem.Allocator, model: *const engine.Model, settings: Settings, n: usize, budget: usize) !Slots {
         const sessions = try gpa.alloc(?Session, @max(1, n));
@@ -88,6 +96,8 @@ pub const Slots = struct {
     pub fn pickIndex(self: *Slots, prompt: []const u32, images: []const Image) !usize {
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.settings.max_context) return error.ContextTooLong;
+        if (self.hook) |h| h.enter(h.ctx);
+        errdefer if (self.hook) |h| h.leave(h.ctx);
         var best: ?usize = null;
         var best_len: usize = 0;
         var free: ?usize = null;
@@ -142,6 +152,20 @@ pub const Slots = struct {
         self.busy[i] = false;
         self.lock.unlock();
         self.enforce(i, 0);
+        if (self.hook) |h| h.leave(h.ctx);
+    }
+
+    /// A new budget, enforced now: between requests only (the governor holds its gate).
+    /// The most recently used slot always stays.
+    pub fn setBudget(self: *Slots, b: usize) void {
+        self.take();
+        self.budget = b;
+        self.lock.unlock();
+        var mru: ?usize = null;
+        for (self.sessions, 0..) |s, i| {
+            if (s != null and (mru == null or self.stats[i].used > self.stats[mru.?].used)) mru = i;
+        }
+        self.enforce(self.active orelse mru orelse return, 0);
     }
 
     fn make(self: *Slots) !Session {

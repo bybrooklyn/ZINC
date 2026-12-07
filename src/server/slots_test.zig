@@ -282,3 +282,42 @@ test "slots: the default budget holds one conversation at least, n at most" {
     try testing.expectEqual(3 * one, slots.defaultBudget(&t.model, 1024, 3, std.math.maxInt(usize)));
     try testing.expectEqual(2 * one, slots.defaultBudget(&t.model, 1024, 3, 4 * one));
 }
+
+test "slots: setBudget drops idle slots but the latest; the hook brackets requests" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var sl = try Slots.init(testing.allocator, &t.model, .{}, 3, std.math.maxInt(usize));
+    defer sl.deinit();
+    const H = struct {
+        in: i32 = 0,
+        n: u32 = 0,
+        fn enter(p: *anyopaque) void {
+            const h: *@This() = @ptrCast(@alignCast(p));
+            h.in += 1;
+            h.n += 1;
+        }
+        fn leave(p: *anyopaque) void {
+            const h: *@This() = @ptrCast(@alignCast(p));
+            h.in -= 1;
+        }
+    };
+    var h: H = .{};
+    sl.hook = .{ .ctx = &h, .enter = H.enter, .leave = H.leave };
+    var a = try conv(&.{ 11, 22, 33, 44, 55 });
+    defer a.deinit();
+    var b = try conv(&.{ 3, 141, 59, 26, 5, 35 });
+    defer b.deinit();
+    _ = try a.turn(&sl, .{});
+    _ = try b.turn(&sl, .{});
+    try testing.expectError(error.EmptyPrompt, sl.pick(&.{}, &.{}));
+    try testing.expectEqual(@as(i32, 0), h.in);
+    try testing.expectEqual(@as(u32, 2), h.n);
+    const full = sl.budget;
+    sl.setBudget(0);
+    try testing.expectEqual(@as(u64, 1), sl.evictions);
+    try testing.expect(try b.turn(&sl, .{}) > 0); // b was the latest: kept
+    sl.setBudget(full);
+    try testing.expectEqual(@as(usize, 0), try a.turn(&sl, .{}));
+    try testing.expectEqual(@as(u64, 1), sl.evictions);
+}
