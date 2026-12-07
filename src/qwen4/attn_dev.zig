@@ -205,6 +205,31 @@ pub const AttnDev = struct {
         a.stale = false;
     }
 
+    /// Catch up with host rows written or cut since the mirror last matched (a speculative
+    /// round): only rows from min(pos, st.pos) and the open group go up. A mirror that
+    /// cannot (stale, another state, no room) is left to ready's rebuild.
+    pub fn sync(a: *AttnDev, st: *const State) !void {
+        if (a.stale or a.off or a.st != st or st.pos + 1 > a.cap) {
+            a.stale = true;
+            return;
+        }
+        errdefer a.stale = true;
+        const m = a.m;
+        const from = @min(a.pos, st.pos);
+        try a.gpu.segEnd();
+        const s = a.gpu.stream;
+        for (st.layers, a.layers) |*ls, l| if (l) |x| {
+            const as = &ls.attn.?;
+            if (as.k.len != st.pos or as.groups.len != st.pos / m.gsz) return error.KvMismatch;
+            for ([_]*const @TypeOf(as.k){ &as.k, &as.v, &as.groups }, [_]Ptr{ x.k, x.v, x.g }, [_]usize{ from, from, from / m.gsz }) |r, d, lo| {
+                for (lo..r.len) |t| try B.upload(d + t * r.row_bytes, r.row(t), s);
+            }
+            try B.upload(x.tail, std.mem.sliceAsBytes(as.tail), s);
+        };
+        try B.syncStream(s); // the host pages may change once this returns
+        a.pos = st.pos;
+    }
+
     /// This token's position and rope tables (st.cos/sin hold its rotation).
     pub fn begin(a: *AttnDev, st: *const State) !void {
         const r2 = a.m.rot / 2;
