@@ -130,6 +130,16 @@ test "an OpenAI SSE tool-call chunk is valid JSON (it closed the choice twice)" 
     try expectSse(a, s);
 }
 
+test "a tool argument cut inside a character stays JSON, so Anthropic keeps it" {
+    const a = std.testing.allocator;
+    const p = try http.parseToolCallAlloc(a, "<function=f>\n<parameter=x\xe6>\nab\xe6\x97\n</parameter>\n</function>");
+    defer p.deinit(a);
+    try std.testing.expectEqualStrings("{\"x\xef\xbf\xbd\": \"ab\xef\xbf\xbd\"}", p.arguments);
+    const s = try http.formatAnthropicResponse(a, "<tool_call>\n<function=f>\n<parameter=x>\n\xff\n</parameter>\n</function>\n</tool_call>");
+    defer a.free(s);
+    try std.testing.expect(std.mem.indexOf(u8, s, "\"input\":{\"x\": \"\xef\xbf\xbd\"}") != null);
+}
+
 test "fuzz: model output to OpenAI, Anthropic and Responses JSON and SSE" {
     const seeds = [_][]const u8{
         "<think>Check main.zig</think>Opening caf\xc3\xa9.<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.zig\n</parameter>\n</function>\n</tool_call><|im_end|>",

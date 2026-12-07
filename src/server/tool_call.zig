@@ -62,6 +62,15 @@ fn isJson(alloc: std.mem.Allocator, s: []const u8) bool {
     return true;
 }
 
+/// Model output cut inside a character: its bad bytes become U+FFFD, so the arguments
+/// stay JSON (else Anthropic clients get `{}`).
+fn utf8String(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    if (std.unicode.utf8ValidateSlice(s)) return pyjson.string(alloc, out, s);
+    const fixed = try std.fmt.allocPrint(alloc, "{f}", .{std.unicode.fmtUtf8(s)});
+    defer alloc.free(fixed);
+    try pyjson.string(alloc, out, fixed);
+}
+
 pub fn parse(alloc: std.mem.Allocator, body: []const u8, tools: ?Value) !Parsed {
     var args: std.ArrayList(u8) = .empty;
     errdefer args.deinit(alloc);
@@ -89,13 +98,13 @@ pub fn parse(alloc: std.mem.Allocator, body: []const u8, tools: ?Value) !Parsed 
 
         if (!first) try args.appendSlice(alloc, ", ");
         first = false;
-        try pyjson.string(alloc, &args, key);
+        try utf8String(alloc, &args, key);
         try args.appendSlice(alloc, ": ");
         const ty = declaredType(tools, name, key) orelse "string";
         const typed = std.mem.trim(u8, value, " \t\r\n");
         if (!std.mem.eql(u8, ty, "string") and isJson(alloc, typed)) {
             try args.appendSlice(alloc, typed);
-        } else try pyjson.string(alloc, &args, value);
+        } else try utf8String(alloc, &args, value);
     }
     try args.append(alloc, '}');
     return .{ .name = name, .arguments = try args.toOwnedSlice(alloc) };
