@@ -1,6 +1,17 @@
 # 04 — Quality pipeline
 
-**Status 2026-12-06:** none of S0–S3 or the gate is built. What exists: `q4z calib` (input importance), `q4z quant` (fitted, importance-weighted scales), `q4z kld` (KL, top-1 and perplexity against saved BF16 logits). Measured on this doc (511 positions, experts only quantized): bitplane BP3/Q4 **KL 0.108**, top-1 86.5%, ppl 6.357 vs 6.340. Against the gates below that is a hard fail on mean KLD and top-1; nothing enforces them, and the only end-to-end check is a Codex session that fixed a planted bug. The estimates below are the plan.
+**Status 2026-12-07:** none of S0–S3 is built. What exists: `q4z calib` (input importance), `q4z quant` (fitted, importance-weighted scales), `q4z kld` (KL, top-1 and perplexity against saved BF16 logits) and the fast gate, `q4z gate` (below). Measured on this doc (511 positions, experts only quantized): bitplane BP3/Q4 **KL 0.108**, top-1 86.5%, ppl 6.357 vs 6.340. **The current experts fail the original gate:** KL 0.108 is over twice the 0.050 hard fail, and top-1 is under 92%. The gate reports that failure as it is, with exit code 2; the thresholds were not loosened to let them pass. The per-set figures wait for a run on the real model. The estimates below are the plan.
+
+### Running the gate
+
+`q4z gate --model DIR [--experts FILE|none] --refs DIR [--json OUT] [--thresholds FILE]` compares the model with every `DIR/<set>.logits` reference that `q4z kld --save` wrote from the BF16 model. For each set and for all positions pooled it reports KL mean, median, p99 and max, top-1, top-5 (the reference's top token in our top 5), top-5 overlap and perplexity before and after. It judges mean KL (the code bound for `code*` sets), p99 KL, top-1, top-5 and non-finite logits against the ship gates below. Defaults are built in; `tools/gate/thresholds.json` holds the same values. A value between target and hard fail is a MISS. A hard fail, a missing set (prose, code, tools, math) or a NaN logit gives exit 2; a pass gives exit 0. The text report and the `--json` file record the commit, the model and experts fingerprints, the KV codec (`Q4Z_KV`), the PLE codec, int8 activations and the thresholds used.
+
+```
+just gate-refs   # real model, BF16: tools/gate/*.txt -> ~/.q4z/gate/*.logits (~1 MB a token)
+just gate        # real model: ~/.q4z/gate/report.txt and report.json, exit 2 on a hard fail
+```
+
+The texts in `tools/gate/` are held out: never use them for `q4z calib`. The gate covers the five fast (unmarked) rows of the ship-gate table. Needle, IFEval, HumanEval+ and the agentic trace are not built.
 
 The goal is not "a 3.55-bit model". The goal is **a model that behaves like 4.5-bit while weighing 16 GB**, and a number that proves it before it is allowed to run.
 
