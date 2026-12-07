@@ -29,6 +29,6 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (std.process.spawn(io, .{ .argv = &.{ "xdg-open", url }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore })) |child| {
         _ = child;
     } else |_| {}
-    try http.serve(gpa, .{ .port = port, .io = io, .ui_bundle = bundle, .ui_dir = ui_dir }, out);
+    _ = try http.serve(gpa, .{ .port = port, .io = io, .ui_bundle = bundle, .ui_dir = ui_dir }, out);
     return 0;
 }
