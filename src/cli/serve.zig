@@ -105,8 +105,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer pool.destroy();
     var settings: slots.Settings = .{ .pool = pool, .max_context = ctx };
     // --spec N: draft up to N tokens a step by prompt lookup, verified in one batched pass
-    var lookup: engine.spec.Lookup = .{};
-    if (spec_n > 0) settings.speculative = .{ .drafter = lookup.drafter(), .max_draft = spec_n };
+    if (mtp_path == null) settings.lookup_depth = spec_n;
     // --mtp FILE: the MTP head drafts instead, --spec N tokens a round (default 2)
     var mtp: @import("gen.zig").Mtp = .{};
     defer mtp.deinit(gpa);

@@ -80,8 +80,6 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer if (dev) |d| d.deinit();
     st.dev = dev;
     st.trunk = dev;
-    var lookup: engine.spec.Lookup = .{};
-    if (spec_n > 0) session.speculative = .{ .drafter = lookup.drafter(), .max_draft = spec_n };
     var mtp: Mtp = .{};
     defer mtp.deinit(gpa);
     if (mtp_path) |path| {
@@ -90,6 +88,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             try out.flush();
             return 4;
         };
+    } else if (spec_n > 0) {
+        session.lookup = try engine.spec.Lookup.init(gpa, spec_n, .{});
     }
 
     const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return error.FileNotFound;
@@ -159,7 +159,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         @as(f64, @floatFromInt(st.prof.hyper)) / s9, @as(f64, @floatFromInt(st.prof.attn)) / s9,
         @as(f64, @floatFromInt(st.prof.gdn)) / s9,   @as(f64, @floatFromInt(st.prof.ple)) / s9,
     });
-    if (session.speculative != null) {
+    if (session.specOptions() != null) {
         const ss = session.spec_stats;
         try out.print("speculative: {d} rounds, {d} drafted, {d} accepted, {d:.2} tokens a round; drafter {d:.2}s, {d} GPU trips\n", .{ ss.rounds, ss.drafted, ss.accepted, ss.tokensPerRound(), @as(f64, @floatFromInt(ss.head_ns)) / 1e9, ss.head_trips });
         try out.print("  breakdown (ns, cumulative): draft {d} rounds, total {d}, propose {d}, sample {d}; no draft {d} rounds, total {d}, propose {d}, step + output copies {d}, sample {d}\n", .{
@@ -233,3 +233,46 @@ pub const Mtp = struct {
         if (self.ckpt) |*c| c.deinit();
     }
 };
+
+test "gen --spec preserves tiny-model greedy bytes and accepts a draft" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const testdata = @import("../engine/testdata.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = testdata.config });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = testdata.model });
+
+    // The checkpoint has no tokenizer. Give each token a distinct spelling.
+    var tokenizer: std.Io.Writer.Allocating = .init(gpa);
+    defer tokenizer.deinit();
+    try tokenizer.writer.writeAll("{\"model\":{\"vocab\":{\"g\":103");
+    for (0..320) |id| {
+        if (id != 103) try tokenizer.writer.print(",\"\\u{x:0>4}\":{d}", .{ 0x4e00 + id, id });
+    }
+    try tokenizer.writer.writeAll("},\"merges\":[]}}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = tokenizer.written() });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const prompt = "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg";
+    const args = [_][]const u8{ "--model", path, "--prompt", prompt, "--gpu", "off", "--experts", "none", "--threads", "1", "--no-ascii-only", "--max-tokens", "48" };
+    var plain: std.Io.Writer.Allocating = .init(gpa);
+    defer plain.deinit();
+    var speculative: std.Io.Writer.Allocating = .init(gpa);
+    defer speculative.deinit();
+    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &args, &plain.writer));
+    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &(args ++ .{ "--spec", "4" }), &speculative.writer));
+
+    const profile = "\nprefill breakdown: ";
+    const plain_end = std.mem.indexOf(u8, plain.written(), profile) orelse return error.MissingTiming;
+    const spec_end = std.mem.indexOf(u8, speculative.written(), profile) orelse return error.MissingTiming;
+    try testing.expectEqualSlices(u8, plain.written()[0..plain_end], speculative.written()[0..spec_end]);
+
+    const accepted_key = " drafted, ";
+    const stats = std.mem.indexOf(u8, speculative.written()[spec_end..], accepted_key) orelse return error.MissingSpecStats;
+    const accepted = speculative.written()[spec_end + stats + accepted_key.len ..];
+    const end = std.mem.indexOfScalar(u8, accepted, ' ') orelse return error.MissingSpecStats;
+    try testing.expect(try std.fmt.parseInt(u64, accepted[0..end], 10) > 0);
+}
