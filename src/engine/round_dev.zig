@@ -16,13 +16,46 @@ const moe = @import("moe.zig");
 const row = prefill.row;
 const grid = Dev.grid;
 
-/// Graph banks (Gpu.stepBeginAt): the device step 0 and 1, a chain of n tokens 2 + n, a
-/// cut back to n of branch b cut_bank + 10 b + n, an MTP head's steps head_bank and
-/// head_bank + 1, a two-branch tree tree_bank + 10 len0 + len1.
-pub const cut_bank = 16;
-pub const head_bank = 40;
-pub const tree_bank = 50;
+/// Graph banks (Gpu.stepBeginAt), in disjoint ranges: the device step 0 and 1, an MTP
+/// head's steps head_bank and head_bank + 1, then chains, cuts and two-branch trees.
+/// Lengths past graph_len get no bank: those run without graphs.
+pub const head_bank = 2;
+pub const graph_len = 14;
 pub const max_branch = 9;
+const chain_bank = head_bank + 2;
+const cut_bank = chain_bank + graph_len;
+const tree_bank = cut_bank + 2 * graph_len;
+
+/// A chain of n tokens.
+pub fn chainBank(n: usize) ?usize {
+    return if (n < graph_len) chain_bank + n else null;
+}
+
+/// A cut back to n nodes of branch si (0 or 1).
+pub fn cutBank(si: usize, n: usize) ?usize {
+    return if (si < 2 and n < graph_len) cut_bank + si * graph_len + n else null;
+}
+
+/// A tree of two branches of len0 and len1 tokens (at most max_branch each).
+pub fn treeBank(len0: usize, len1: usize) usize {
+    return tree_bank + len0 * (max_branch + 1) + len1;
+}
+
+test "graph banks never collide" {
+    var seen = std.AutoHashMap(usize, void).init(std.testing.allocator);
+    defer seen.deinit();
+    const put = struct {
+        fn f(s: *std.AutoHashMap(usize, void), b: ?usize) !void {
+            const k = b orelse return;
+            try std.testing.expect(!s.contains(k));
+            try s.put(k, {});
+        }
+    }.f;
+    for ([_]usize{ 0, 1, head_bank, head_bank + 1 }) |b| try put(&seen, b);
+    for (0..64) |n| try put(&seen, chainBank(n));
+    for (0..2) |si| for (0..64) |n| try put(&seen, cutBank(si, n));
+    for (0..max_branch + 1) |a| for (0..max_branch + 1) |b| try put(&seen, treeBank(a, b));
+}
 
 /// Where rounds' time goes (summed): wall, the routed experts on the CPU (routing included),
 /// inside GPU calls (copies and waits: the trunk's kernels show up here), the rest is host
@@ -74,10 +107,10 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     errdefer if (ga) |a| {
         a.stale = true;
     };
-    const bank = if (segs.len == 1) 2 + n else tree_bank + 10 * segs[0] + segs[1];
-    gpu.stepBeginAt(bank);
+    const bank = if (segs.len == 1) chainBank(n) else treeBank(segs[0], segs[1]);
+    gpu.stepBeginAt(bank orelse 0);
     const graphs = gpu.graphs_on;
-    if (segs.len == 1 and 2 + n >= cut_bank) gpu.graphs_on = false;
+    if (bank == null) gpu.graphs_on = false;
     defer gpu.graphs_on = graphs;
     errdefer gpu.segAbort();
     d.gdn_on_dev = true;

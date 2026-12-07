@@ -232,7 +232,11 @@ pub fn keep(m: *const Model, st: *State, d: *Dev, si: usize, tokens: []const u32
     const o = v.seg_off[si];
     // the device GDN state is the last path's end: rerun unless that is what is kept
     const rerun = si + 1 != v.n_segs or n != v.seg_len[si];
-    d.gpu.stepBeginAt(round_dev.cut_bank + 10 * si + n); // its own graphs, for each cut
+    const bank = round_dev.cutBank(si, n); // its own graphs, for each cut
+    d.gpu.stepBeginAt(bank orelse 0);
+    const graphs = d.gpu.graphs_on;
+    if (bank == null) d.gpu.graphs_on = false;
+    defer d.gpu.graphs_on = graphs;
     errdefer d.gpu.segAbort();
     d.gdn_on_dev = true;
     defer d.gdn_on_dev = false;
