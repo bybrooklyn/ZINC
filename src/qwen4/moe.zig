@@ -198,7 +198,9 @@ pub fn batch(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const B
     const W = matmat.W;
     const wgu: W = if (q) .{ .q = m.q_gate_up.? } else .{ .m = m.gate_up };
     const wdn: W = if (q) .{ .q = m.q_down.? } else .{ .m = m.down };
-    if (st.prefetch) for (0..E) |e| {
+    // only bf16 experts stream from disk; with a bitplane or quantized file this would read
+    // the 60 GB checkpoint's experts for nothing (and push the real ones out of RAM)
+    if (st.prefetch and !q and (m.bp == null or st.bf16_experts)) for (0..E) |e| {
         if (b.start[e + 1] == b.start[e]) continue;
         wgu.rowsView(e * 2 * I, 2 * I).willNeed();
         wdn.rowsView(e * H, H).willNeed();
