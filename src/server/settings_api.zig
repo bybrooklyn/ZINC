@@ -87,6 +87,7 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
             if (o.get("mtp")) |x| c.mtp = (if (x == .string) std.meta.stringToEnum(@TypeOf(c.mtp), x.string) else null) orelse return try bad(a, "mtp: auto, on or off");
             if (o.get("host")) |x| c.host = (if (x == .string) access.parse4(x.string) else null) orelse return try bad(a, "host: an IPv4 address");
             if (o.get("tailscale")) |x| c.tailscale = if (x == .bool) x.bool else return try bad(a, "tailscale: a boolean");
+            if (try unusable(a, io, home, c)) |msg| return try bad(a, msg);
             try wizard.saveDeviceConfig(io, home, c);
         } else if (!get) return null;
         return try ok(a, try adminView(a, io, home, c));
@@ -109,6 +110,20 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
         return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, v, .{}) };
     }
     if (std.mem.eql(u8, path, "/zinc/mcp/tools") and get) return .{ .status = "200 OK", .body = try a.dupe(u8, "[]") };
+    return null;
+}
+
+/// What would keep serve from starting with `c` (a restart could not come back), or null.
+fn unusable(a: std.mem.Allocator, io: std.Io, home: []const u8, c: wizard.SavedConfig) !?[]const u8 {
+    const e = c.experts();
+    if (e.len > 0 and !std.mem.eql(u8, e, "none")) std.Io.Dir.cwd().access(io, e, .{}) catch return "experts: no such file";
+    if (c.mtp == .on) std.Io.Dir.cwd().access(io, try dataPath(a, io, home, "models/mtp.safetensors"), .{}) catch return "mtp: on needs the MTP head (zn pull --mtp)";
+    // the address must be this machine's: bind it on any free port
+    const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+    if (sock < 0) return null;
+    defer _ = std.c.close(sock);
+    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = 0, .addr = @bitCast(c.host) };
+    if (std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return "host: not an address of this machine";
     return null;
 }
 
@@ -187,6 +202,9 @@ test "settings, admin and MCP: read defaults, validate, persist" {
     try std.testing.expect(c.ctx == 65536 and c.mtp == .off and c.ram_mib == 20000);
     try std.testing.expectEqualStrings("none", c.experts());
     try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/admin", "{\"host\":\"box\"}")).status);
+    try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/admin", "{\"host\":\"203.0.113.9\"}")).status);
+    try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/admin", "{\"experts\":\"/no/such.q4x\"}")).status);
+    try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/admin", "{\"mtp\":\"on\"}")).status);
     try std.testing.expectEqualStrings("501 Not Implemented", (try T.call(a, home, "POST", "/zinc/admin/restart", "")).status);
 
     try std.testing.expectEqualStrings("{\"servers\":[]}", (try T.call(a, home, "GET", "/zinc/mcp", "")).body);
