@@ -5,6 +5,17 @@ pub const settings = @import("settings.zig");
 pub const approvals = @import("approvals.zig");
 pub const web = @import("web.zig");
 pub const files = @import("files.zig");
+pub const extract = @import("extract.zig");
+pub const pdf = @import("pdf.zig");
+pub const html = @import("html.zig");
+pub const zipr = @import("zipr.zig");
+
+/// What serve hands the HTTP layer: the built-ins (and MCP tools) and what they reach.
+pub const Runtime = struct {
+    reg: tool.Registry,
+    env: tool.Env = .{},
+    max_steps: usize = 8,
+};
 
 test {
     @import("std").testing.refAllDecls(@This());
