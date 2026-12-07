@@ -13,17 +13,17 @@ pub fn wilson(pass: usize, n: usize) [2]f64 {
     return .{ @max(0, c - h), @min(1, c + h) };
 }
 
-/// Two-sided exact sign test: the chance of a split at least as uneven as `b` vs `c`
-/// flips if each flip went either way with probability 1/2.
-pub fn signP(b: usize, c: usize) f64 {
-    const n = b + c;
+/// One-sided exact sign test: the chance of losing at least `lost` of the `lost + won`
+/// flipped items if each flip went either way with probability 1/2.
+pub fn lossP(lost: usize, won: usize) f64 {
+    const n = lost + won;
     if (n == 0) return 1;
-    const k = @min(b, c);
+    const k = won;
     // sum C(n, i) / 2^n for i <= k, in logs (n can be a few hundred)
     var s: f64 = 0;
     var i: usize = 0;
     while (i <= k) : (i += 1) s += @exp(lnChoose(n, i) - @as(f64, @floatFromInt(n)) * std.math.ln2);
-    return @min(1, 2 * s);
+    return @min(1, s);
 }
 
 fn lnChoose(n: usize, k: usize) f64 {
@@ -43,8 +43,9 @@ test "wilson interval" {
 }
 
 test "sign test" {
-    try std.testing.expectEqual(@as(f64, 1), signP(0, 0));
-    try std.testing.expectApproxEqAbs(@as(f64, 0.125), signP(4, 0), 1e-12); // 2 / 2^4
-    try std.testing.expectApproxEqAbs(@as(f64, 18.0 / 256.0), signP(7, 1), 1e-12); // 2 * (1 + 8) / 2^8
-    try std.testing.expectEqual(@as(f64, 1), signP(3, 3));
+    try std.testing.expectEqual(@as(f64, 1), lossP(0, 0));
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0 / 32.0), lossP(5, 0), 1e-12); // the smallest flagged
+    try std.testing.expectApproxEqAbs(@as(f64, 9.0 / 256.0), lossP(7, 1), 1e-12); // (1 + 8) / 2^8
+    try std.testing.expectApproxEqAbs(@as(f64, 0.65625), lossP(3, 3), 1e-12); // 42 / 64
+    try std.testing.expect(lossP(0, 5) > 0.99);
 }

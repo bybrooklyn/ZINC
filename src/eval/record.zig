@@ -44,6 +44,7 @@ pub const Record = struct {
     config: []const u8 = "", // counts, token caps, thinking, seed, recall sizes
     data: []const u8 = "", // hash of the datasets
     env: []const []const u8 = &.{},
+    trace: []const u8 = "", // every reply, one JSON line an item
     secs: f64 = 0,
     cats: []const Cat = &.{},
 };
@@ -91,8 +92,9 @@ pub fn flips(a: std.mem.Allocator, old: Cat, new: Cat) ![]const []const u8 {
 /// Significance of the paired sign test that flags a category.
 pub const alpha = 0.05;
 
-/// Print `cur` against the last of `prev`; true when a category lost significantly more
-/// items than it gained (exact sign test on the flipped items).
+/// Print `cur` against the last of `prev`; true when a category, or all pooled, lost
+/// significantly more items than it gained (one-sided exact sign test on the flips).
+/// With nothing gained, 5 lost is the smallest flagged loss.
 pub fn compare(a: std.mem.Allocator, cur: Record, prev: []const Record, out: *std.Io.Writer) !bool {
     if (prev.len == 0) {
         try out.writeAll("compare: no earlier valid run with this key (machine, model, config, data)\n");
@@ -101,6 +103,8 @@ pub fn compare(a: std.mem.Allocator, cur: Record, prev: []const Record, out: *st
     const last = prev[prev.len - 1];
     try out.print("compare: against {s} ({d} s earlier; {d} comparable runs)\n", .{ last.commit, cur.time - last.time, prev.len });
     var bad = false;
+    var tl: usize = 0;
+    var tw: usize = 0;
     for (cur.cats) |c| {
         const o = for (last.cats) |x| {
             if (std.mem.eql(u8, x.name, c.name)) break x;
@@ -108,18 +112,29 @@ pub fn compare(a: std.mem.Allocator, cur: Record, prev: []const Record, out: *st
         if (c.n == 0 or o.n == 0) continue;
         const lost = try flips(a, o, c);
         const won = try flips(a, c, o);
-        const p = stats.signP(lost.len, won.len);
-        const verdict = if (p < alpha and lost.len > won.len) "REGRESSION" else if (p < alpha) "better" else "within noise";
-        bad = bad or (p < alpha and lost.len > won.len);
-        try out.print("  {s:<12} {d:>5.1}% -> {d:>5.1}%  lost {d}, gained {d}  (p {d:.3})  {s}", .{ c.name, 100 * o.rate(), 100 * c.rate(), lost.len, won.len, p, verdict });
-        if (lost.len > 0) {
-            try out.writeAll("  lost:");
-            for (lost[0..@min(lost.len, 6)]) |id| try out.print(" {s}", .{id});
-            if (lost.len > 6) try out.writeAll(" ...");
-        }
-        try out.writeAll("\n");
+        bad = (try row(out, c.name, 100 * o.rate(), 100 * c.rate(), lost, won.len, null)) or bad;
+        tl += lost.len;
+        tw += won.len;
     }
+    try out.writeAll("  -- all categories pooled --\n");
+    bad = (try row(out, "all", 0, 0, &.{}, tw, tl)) or bad;
     return bad;
+}
+
+/// One compare line; true when the loss is significant (one-sided, p < alpha).
+fn row(out: *std.Io.Writer, name: []const u8, was: f64, now: f64, lost: []const []const u8, won: usize, n_lost: ?usize) !bool {
+    const nl = n_lost orelse lost.len;
+    const p = stats.lossP(nl, won);
+    const verdict = if (p < alpha) "REGRESSION" else if (stats.lossP(won, nl) < alpha) "better" else "within noise";
+    if (n_lost == null) try out.print("  {s:<12} {d:>5.1}% -> {d:>5.1}%", .{ name, was, now }) else try out.print("  {s:<12} {s:>17}", .{ name, "" });
+    try out.print("  lost {d}, gained {d}  (p {d:.3})  {s}", .{ nl, won, p, verdict });
+    if (lost.len > 0) {
+        try out.writeAll("  lost:");
+        for (lost[0..@min(lost.len, 6)]) |id| try out.print(" {s}", .{id});
+        if (lost.len > 6) try out.writeAll(" ...");
+    }
+    try out.writeAll("\n");
+    return p < alpha;
 }
 
 /// The run's table: score, interval, errors and truncations per category.
@@ -150,7 +165,7 @@ test "record: paired compare flags a significant loss only" {
     // two items swap: noise
     var cur: Record = .{ .cats = &.{.{ .name = "math", .n = 20, .pass = 15, .fail = &.{ "a", "b", "c", "f", "g" } }} };
     try t.expect(!try compare(a, cur, &.{old}, &w.writer));
-    // six newly failing, none gained: p = 2/64
+    // six newly failing, none gained: p = 1/64
     cur = .{ .cats = &.{.{ .name = "math", .n = 20, .pass = 9, .fail = &.{ "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k" } }} };
     try t.expect(try compare(a, cur, &.{old}, &w.writer));
     try t.expect(std.mem.indexOf(u8, w.written(), "REGRESSION") != null);
