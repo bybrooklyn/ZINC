@@ -49,16 +49,18 @@ fn refExpert(gu: *const bp3.Bp3Matrix, dn: *const q4.Q4Matrix, x: []const f32, y
 
 fn cpuExpert(gu: *const bp3.Bp3Matrix, dn: *const q4.Q4Matrix, x: []const f32, y: []f32) void {
     var aq: [H]i8 align(64) = undefined;
-    var sum: [H / 128]i32 = undefined;
-    const sc = bpx.quantAct(x, &aq, &sum);
+    var sum: [H / bpx.ag]i32 = undefined;
+    var sc: [H / bpx.ag]f32 = undefined;
+    bpx.quantAct(x, &aq, &sum, &sc);
     var g: [2 * I]f32 = undefined;
-    bpx.gemvGateUp(gu, &aq, &sum, sc, &g);
+    bpx.gemvGateUp(gu, &aq, &sum, &sc, &g);
     var act: [I]f32 = undefined;
     for (&act, g[0..I], g[I..]) |*a, gv, u| a.* = silu(gv) * u;
     var aq2: [I]i8 align(64) = undefined;
-    var sum2: [I / 128]i32 = undefined;
-    const s2 = bpx.quantAct(&act, &aq2, &sum2);
-    bpx.gemvDown(dn, &aq2, &sum2, s2, y);
+    var sum2: [I / bpx.ag]i32 = undefined;
+    var s2: [I / bpx.ag]f32 = undefined;
+    bpx.quantAct(&act, &aq2, &sum2, &s2);
+    bpx.gemvDown(dn, &aq2, &sum2, &s2, y);
 }
 
 fn relErr(y: []const f32, ref: []const f64) f64 {
@@ -120,7 +122,7 @@ test "cached experts at the real shape: the slots hold the right experts, error 
     var cpu: [H]f32 = undefined;
     for ([_]bool{ false, true }) |outliers| {
         for (&xv) |*v| v.* = rnd.floatNorm(f32);
-        // hidden states carry a few large channels: one int8 scale a vector suffers
+        // hidden states carry a few large channels: one int8 scale per 64 values limits the harm
         if (outliers) for (0..8) |i| {
             xv[i * 251] = 40;
         };
@@ -148,6 +150,8 @@ test "cached experts at the real shape: the slots hold the right experts, error 
         std.debug.print("expert error vs f64 of the same codes (outliers {}): GPU cache {e:.3}, CPU {e:.3}; GPU vs CPU {e:.3}\n", .{ outliers, eg, ec, ed });
         // a wrong or mixed-up slot is off by ~100%
         try testing.expect(eg < 0.05 and eg <= 1.5 * ec + 1e-3);
+        // both quantize x per 64 values: the same int8 math, float rounding apart
+        try testing.expect(ed < 1e-5);
         // every hit at once, weighted: the sum of the single runs
         try x.run(&slots, &wts, xs.xq, xs.xs);
         try gpu.get(&y, x.yg);

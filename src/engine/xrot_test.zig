@@ -69,13 +69,15 @@ test "the cache's rotated x and expert match the CPU's rotated expert" {
     const cpu = try a.alloc(f32, H);
     {
         var aq: [H]i8 align(64) = undefined;
-        var sum: [H / G]i32 = undefined;
+        var sum: [H / bpx.ag]i32 = undefined;
+        var s: [H / bpx.ag]f32 = undefined;
         const xc = try a.dupe(f32, x);
-        const s = bpx.quantRot(r.gu, xc, &aq, &sum);
+        bpx.quantRot(r.gu, xc, &aq, &sum, &s);
         const ap = [_][*]const i8{&aq};
         const sp = [_][*]const i32{&sum};
+        const cp = [_][*]const f32{&s};
         const yp = [_][*]f32{cpu.ptr};
-        bpx.expertTokens(l, 0, &ap, &sp, &.{s}, I, &yp);
+        bpx.expertTokens(l, 0, &ap, &sp, &cp, I, &yp);
     }
     const xc = (try xcache.XCache.init(gpa, gpu, 1, 1, H, I, 8 << 20, 2)).?;
     defer xc.deinit();

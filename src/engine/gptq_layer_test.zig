@@ -70,24 +70,25 @@ test "GPTQ bitplane tiles: H = I gives quantExpert's bytes; codes, scales and ke
             var xa: [d]f32 = undefined;
             for (&xa) |*vv| vv.* = rnd.floatNorm(f32);
             var aq: [d]i8 align(64) = undefined;
-            var sum: [ng]i32 = undefined;
-            const s = bpx.quantAct(&xa, &aq, &sum);
+            var sum: [2 * ng]i32 = undefined;
+            var s: [2 * ng]f32 = undefined;
+            bpx.quantAct(&xa, &aq, &sum, &s);
             if (bits == 3) {
                 const bm: bp3.Bp3Matrix = .{ .rows = rows, .cols = d, .n_groups = ng, .n_row_tiles = rows / 8, .planes = data.ptr, .scales_f16 = sc.ptr, .zeros_f16 = null };
                 for (0..rows) |r| {
                     bpx.bp3Row(&bm, r, &got);
                     try testing.expectEqualSlices(u8, codes[r * d ..][0..d], &got);
                 }
-                bpx.gemvGateUp(&bm, &aq, &sum, s, &y);
-                bp3.quarry_gemv_bp3_oracle(&bm, &aq, &sum, s, &yo);
+                bpx.gemvGateUp(&bm, &aq, &sum, &s, &y);
+                bp3.quarry_gemv_bp3_oracle(&bm, &aq, &sum, &s, &yo);
             } else {
                 const qm: q4.Q4Matrix = .{ .rows = rows, .cols = d, .n_groups = ng, .n_row_tiles = rows / 8, .nibbles = data.ptr, .scales_f16 = sc.ptr, .zeros_f16 = null };
                 for (0..rows) |r| {
                     bpx.q4Row(&qm, r, &got);
                     try testing.expectEqualSlices(u8, codes[r * d ..][0..d], &got);
                 }
-                bpx.gemvDown(&qm, &aq, &sum, s, &y);
-                q4.zinc_gemv_q4_oracle(&qm, &aq, &sum, s, &yo);
+                bpx.gemvDown(&qm, &aq, &sum, &s, &y);
+                q4.zinc_gemv_q4_oracle(&qm, &aq, &sum, &s, &yo);
             }
             for (0..rows) |r| {
                 for (0..ng) |g| {
@@ -95,7 +96,7 @@ test "GPTQ bitplane tiles: H = I gives quantExpert's bytes; codes, scales and ke
                     try testing.expectEqual(@as(u16, @bitCast(want)), bpx.scaleAt(sc.ptr, r, g, ng));
                 }
                 var ref: f64 = 0;
-                for (0..d) |j| ref += @as(f64, w[r * d + j] - e[r * d + j]) * @as(f64, @as(f32, @floatFromInt(aq[j])) * s);
+                for (0..d) |j| ref += @as(f64, w[r * d + j] - e[r * d + j]) * @as(f64, @as(f32, @floatFromInt(aq[j])) * s[j / bpx.ag]);
                 try testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), yo[r], 2e-3 * (1 + @abs(yo[r])));
             }
             try testing.expectEqualSlices(f32, &yo, &y);

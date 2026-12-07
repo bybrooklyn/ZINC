@@ -1,7 +1,7 @@
 //! Experts in the bitplane formats of the hand-written AVX-512 kernels (src/quant, src/cpu):
 //! gate_up as BP3 (3-bit, 128-weight groups), down as Q4 (4-bit, docs/01 D6). They run at
 //! 176-189 GMAC/s a core against ~20 for qmat's kernel. Activations go in as int8 with one
-//! scale per vector, which measured no loss on the real model (KL 0.107 vs 0.114).
+//! scale per 64 values (quantAct), as the GPU's int8 path.
 const std = @import("std");
 const bp3 = @import("../quant/bp3.zig");
 const q4 = @import("../quant/q4.zig");
@@ -15,6 +15,12 @@ const diag = @import("diag.zig");
 const rot = @import("rot.zig");
 
 const G = 128; // weights per group in both formats
+/// Activation values per int8 scale (quantAct).
+pub const ag = 64;
+/// Sums and scales quantAct writes for cols values (whole 128-groups).
+pub fn actGroups(cols: usize) usize {
+    return 2 * ((cols + G - 1) / G);
+}
 
 pub const Header = extern struct {
     magic: [4]u8 = "Q4ZB".*,
@@ -301,19 +307,27 @@ const cpu = @import("builtin").cpu;
 const avx512 = cpu.arch == .x86_64 and std.Target.x86.featureSetHas(cpu.features, .avx512f) and
     std.Target.x86.featureSetHas(cpu.features, .avx512bw) and std.Target.x86.featureSetHas(cpu.features, .avx512vnni);
 
-extern "c" fn quarry_quantize_act_i8(x: [*]const f32, cols: usize, aq: [*]i8, sum_a: [*]i32) f32;
-
-/// x as int8 with one scale (aq padded to whole groups); returns the scale.
-pub fn quantAct(x: []const f32, aq: []i8, sum: []i32) f32 {
-    return quarry_quantize_act_i8(x.ptr, x.len, aq.ptr, sum.ptr);
+/// x as int8 (aq, padded to whole 128-groups) with one scale and sum per `ag` values
+/// (actGroups(x.len) of each). Callers may transform x first: it only sees the floats.
+pub fn quantAct(x: []const f32, aq: []i8, sum: []i32, scale: []f32) void {
+    const n = actGroups(x.len);
+    std.debug.assert(aq.len >= n * ag and sum.len >= n and scale.len >= n);
+    bp3.zinc_quantize_act_g64(x.ptr, x.len, aq.ptr, sum.ptr, scale.ptr);
 }
 
-/// quantAct of v, first rotated in place (R v; the 1/sqrt(n) goes into the scale) when
+/// quantAct of v, first rotated in place (R v; the 1/sqrt(n) goes into the scales) when
 /// `signs` is given.
-pub fn quantRot(signs: ?[]const f32, v: []f32, aq: []i8, sum: []i32) f32 {
-    const s = signs orelse return quantAct(v, aq, sum);
-    rot.apply(s, v);
-    return quantAct(v, aq, sum) / @sqrt(@as(f32, @floatFromInt(v.len)));
+pub fn quantRot(signs: ?[]const f32, v: []f32, aq: []i8, sum: []i32, scale: []f32) void {
+    quantAct(rotIf(signs, v), aq, sum, scale);
+    if (signs != null) {
+        const k = 1 / @sqrt(@as(f32, @floatFromInt(v.len)));
+        for (scale[0..actGroups(v.len)]) |*s| s.* *= k;
+    }
+}
+
+fn rotIf(signs: ?[]const f32, v: []f32) []f32 {
+    if (signs) |s| rot.apply(s, v);
+    return v;
 }
 
 /// The layer's sign vectors for x (gate_up) and h (down), or null.
@@ -324,62 +338,64 @@ pub fn dnSigns(l: Layer) ?[]const f32 {
     return if (l.rot) |r| r.dn else null;
 }
 
-pub fn gemvGateUp(m: *const bp3.Bp3Matrix, aq: []const i8, sum: []const i32, scale: f32, y: []f32) void {
-    bp3.gemvBest(m, aq.ptr, sum.ptr, scale, y.ptr);
+pub fn gemvGateUp(m: *const bp3.Bp3Matrix, aq: []const i8, sum: []const i32, scale: []const f32, y: []f32) void {
+    bp3.gemvBest(m, aq.ptr, sum.ptr, scale.ptr, y.ptr);
 }
 
-pub fn gemvDown(m: *const q4.Q4Matrix, aq: []const i8, sum: []const i32, scale: f32, y: []f32) void {
-    if (avx512) q4.zinc_gemv_q4_avx512(m, aq.ptr, sum.ptr, scale, y.ptr) else q4.zinc_gemv_q4_oracle(m, aq.ptr, sum.ptr, scale, y.ptr);
+pub fn gemvDown(m: *const q4.Q4Matrix, aq: []const i8, sum: []const i32, scale: []const f32, y: []f32) void {
+    if (avx512) q4.zinc_gemv_q4_avx512(m, aq.ptr, sum.ptr, scale.ptr, y.ptr) else q4.zinc_gemv_q4_oracle(m, aq.ptr, sum.ptr, scale.ptr, y.ptr);
 }
 
 const gemm_ok = avx512 and std.Target.x86.featureSetHas(cpu.features, .gfni) and std.Target.x86.featureSetHas(cpu.features, .f16c);
-extern "c" fn zinc_gemm_bp3(m: *const bp3.Bp3Matrix, nt: usize, aq: [*]const [*]const i8, sum: [*]const [*]const i32, scale: [*]const f32, y: [*]const [*]f32) void;
-extern "c" fn zinc_gemm_q4(m: *const q4.Q4Matrix, nt: usize, aq: [*]const [*]const i8, sum: [*]const [*]const i32, scale: [*]const f32, y: [*]const [*]f32) void;
+extern "c" fn zinc_gemm_bp3(m: *const bp3.Bp3Matrix, nt: usize, aq: [*]const [*]const i8, sum: [*]const [*]const i32, scale: [*]const [*]const f32, y: [*]const [*]f32) void;
+extern "c" fn zinc_gemm_q4(m: *const q4.Q4Matrix, nt: usize, aq: [*]const [*]const i8, sum: [*]const [*]const i32, scale: [*]const [*]const f32, y: [*]const [*]f32) void;
 
 /// gemvGateUp for several tokens at once (each tile decoded once); bit for bit the same y.
-pub fn gemmGateUp(m: *const bp3.Bp3Matrix, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const f32, y: []const [*]f32) void {
+pub fn gemmGateUp(m: *const bp3.Bp3Matrix, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const [*]const f32, y: []const [*]f32) void {
     if (gemm_ok) return zinc_gemm_bp3(m, aq.len, aq.ptr, sum.ptr, scale.ptr, y.ptr);
     for (aq, sum, scale, y) |a, s, sc, o| bp3.gemvBest(m, a, s, sc, o);
 }
 
 /// gemvDown for several tokens at once.
-pub fn gemmDown(m: *const q4.Q4Matrix, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const f32, y: []const [*]f32) void {
+pub fn gemmDown(m: *const q4.Q4Matrix, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const [*]const f32, y: []const [*]f32) void {
     if (gemm_ok) return zinc_gemm_q4(m, aq.len, aq.ptr, sum.ptr, scale.ptr, y.ptr);
-    for (aq, sum, scale, y) |a, s, sc, o| gemvDown(m, a[0..m.cols], s[0..m.n_groups], sc, o[0..m.rows]);
+    for (aq, sum, scale, y) |a, s, sc, o| gemvDown(m, a[0..m.cols], s[0 .. 2 * m.n_groups], sc[0 .. 2 * m.n_groups], o[0..m.rows]);
 }
 
 /// Tokens per expertTokens call, and the count from which it uses the batched kernels.
 pub const max_tokens = 64;
 const max_inter = 1024; // bounds expertTokens' stack buffers (~600 KB)
-const ng2 = max_inter / G;
+const ng2 = max_inter / ag;
 pub var gemm_min: usize = 2; // zn bench experts: batched wins from 2 tokens
 
 /// Expert e over up to max_tokens tokens (int8 inputs aq/sum/scale, outputs y[t][H]):
 /// y = down(silu(gate) * up)(x), one gemv a token below gemm_min tokens, batched from it.
-pub fn expertTokens(l: Layer, e: usize, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const f32, inter: usize, y: []const [*]f32) void {
+pub fn expertTokens(l: Layer, e: usize, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const [*]const f32, inter: usize, y: []const [*]f32) void {
     const nt = aq.len;
     std.debug.assert(nt <= max_tokens and inter <= max_inter);
     const silu = @import("math.zig").silu;
     var gu: [max_tokens * 2 * max_inter]f32 align(64) = undefined;
     var aq2: [max_tokens * max_inter]i8 align(64) = undefined;
     var sum2: [max_tokens * ng2]i32 = undefined;
-    var s2: [max_tokens]f32 = undefined;
+    var s2: [max_tokens * ng2]f32 = undefined;
     var gp: [max_tokens][*]f32 = undefined;
     var ap: [max_tokens][*]const i8 = undefined;
     var sp: [max_tokens][*]const i32 = undefined;
+    var cp: [max_tokens][*]const f32 = undefined;
     const batched = nt >= gemm_min;
     for (0..nt) |t| gp[t] = gu[t * 2 * inter ..].ptr;
     if (batched) gemmGateUp(&l.gu[e], aq, sum, scale, gp[0..nt]) else for (0..nt) |t| bp3.gemvBest(&l.gu[e], aq[t], sum[t], scale[t], gp[t]);
     for (0..nt) |t| {
         const g = gu[t * 2 * inter ..][0 .. 2 * inter];
         for (g[0..inter], g[inter..]) |*a, u| a.* = silu(a.*) * u;
-        s2[t] = quantRot(dnSigns(l), g[0..inter], aq2[t * inter ..][0..inter], sum2[t * ng2 ..][0 .. inter / G]);
+        quantRot(dnSigns(l), g[0..inter], aq2[t * inter ..][0..inter], sum2[t * ng2 ..][0 .. inter / ag], s2[t * ng2 ..][0 .. inter / ag]);
         ap[t] = aq2[t * inter ..].ptr;
         sp[t] = sum2[t * ng2 ..].ptr;
+        cp[t] = s2[t * ng2 ..].ptr;
     }
-    if (batched) gemmDown(&l.dn[e], ap[0..nt], sp[0..nt], s2[0..nt], y) else for (0..nt) |t| {
+    if (batched) gemmDown(&l.dn[e], ap[0..nt], sp[0..nt], cp[0..nt], y) else for (0..nt) |t| {
         const m = &l.dn[e];
-        gemvDown(m, ap[t][0..inter], sp[t][0 .. inter / G], s2[t], y[t][0..m.rows]);
+        gemvDown(m, ap[t][0..inter], sp[t][0 .. inter / ag], cp[t][0 .. inter / ag], y[t][0..m.rows]);
     }
 }
 
@@ -404,8 +420,10 @@ test "bitplane packing: kernels equal a float dot of the same codes, scales and 
     var x: [cols]f32 = undefined;
     for (&x) |*v| v.* = rnd.floatNorm(f32);
     var aq: [cols]i8 align(64) = undefined; // the kernels read it in 8-byte words
-    var sum: [cols / G]i32 = undefined;
-    const scale = quantAct(&x, &aq, &sum);
+    for (0..4) |i| x[i * 61] = 30; // outliers: groups' scales differ
+    var sum: [cols / ag]i32 = undefined;
+    var scale: [cols / ag]f32 = undefined;
+    quantAct(&x, &aq, &sum, &scale);
     inline for ([_]u8{ 3, 4 }) |bits| {
         const tb = if (bits == 3) bp3.tile_bytes else q4.tile_bytes;
         const data = try gpa.alloc(u8, rows / 8 * cols / G * tb);
@@ -417,12 +435,12 @@ test "bitplane packing: kernels equal a float dot of the same codes, scales and 
         var oracle: [rows]f32 = undefined;
         if (bits == 3) {
             const bm: bp3.Bp3Matrix = .{ .rows = rows, .cols = cols, .n_groups = cols / G, .n_row_tiles = rows / 8, .planes = data.ptr, .scales_f16 = scales.ptr, .zeros_f16 = null };
-            gemvGateUp(&bm, &aq, &sum, scale, &got);
-            bp3.quarry_gemv_bp3_oracle(&bm, &aq, &sum, scale, &oracle);
+            gemvGateUp(&bm, &aq, &sum, &scale, &got);
+            bp3.quarry_gemv_bp3_oracle(&bm, &aq, &sum, &scale, &oracle);
         } else {
             const qm: q4.Q4Matrix = .{ .rows = rows, .cols = cols, .n_groups = cols / G, .n_row_tiles = rows / 8, .nibbles = data.ptr, .scales_f16 = scales.ptr, .zeros_f16 = null };
-            gemvDown(&qm, &aq, &sum, scale, &got);
-            q4.zinc_gemv_q4_oracle(&qm, &aq, &sum, scale, &oracle);
+            gemvDown(&qm, &aq, &sum, &scale, &got);
+            q4.zinc_gemv_q4_oracle(&qm, &aq, &sum, &scale, &oracle);
         }
         // reference from our own quantizer: same codes and scales, same int8 x
         const fmt: qmat.Format = .{ .bits = bits, .levels = @as(u8, 1) << bits, .group = G };
@@ -432,7 +450,7 @@ test "bitplane packing: kernels equal a float dot of the same codes, scales and 
             var d: [cols / G]f16 = undefined;
             _ = quantize.rowCodes(fmt, .{}, w[r * cols ..][0..cols], &codes, &d);
             var ref: f64 = 0;
-            for (0..cols) |c| ref += @as(f64, @as(f32, d[c / G]) * (2.0 * @as(f32, @floatFromInt(codes[c])) - lm1)) * @as(f64, @as(f32, @floatFromInt(aq[c])) * scale);
+            for (0..cols) |c| ref += @as(f64, @as(f32, d[c / G]) * (2.0 * @as(f32, @floatFromInt(codes[c])) - lm1)) * @as(f64, @as(f32, @floatFromInt(aq[c])) * scale[c / ag]);
             try std.testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), oracle[r], 2e-3 * (1 + @abs(oracle[r])));
             try std.testing.expectApproxEqAbs(oracle[r], got[r], 1e-4 * (1 + @abs(oracle[r])));
         }
@@ -533,16 +551,16 @@ pub fn q4Tiles(m: *const q4.Q4Matrix, t0: usize, t1: usize) q4.Q4Matrix {
 }
 
 /// One token through the experts `sel`: y[i] = down_i(silu(gate_i) * up_i)(x), x given as
-/// int8 (aq, sum, scale). Each expert's rows are split in `parts` row ranges, so 8 experts
+/// int8 (aq, sum, scale: see quantAct). Each expert's rows are split in `parts` row ranges, so 8 experts
 /// make 8 * parts tasks per phase: every thread gets work, and one slow thread no longer
 /// holds up the layer. gu is [sel][2I], y is [sel][H].
-pub fn experts(pool: ?*Pool, l: Layer, sel: []const u32, aq: []const i8, sum: []const i32, scale: f32, inter: usize, hidden: usize, parts: usize, gu: []f32, y: []f32) void {
+pub fn experts(pool: ?*Pool, l: Layer, sel: []const u32, aq: []const i8, sum: []const i32, scale: []const f32, inter: usize, hidden: usize, parts: usize, gu: []f32, y: []f32) void {
     const Job = struct {
         l: Layer,
         sel: []const u32,
         aq: []const i8,
         sum: []const i32,
-        scale: f32,
+        scale: []const f32,
         I: usize,
         H: usize,
         parts: usize,
@@ -571,10 +589,12 @@ pub fn experts(pool: ?*Pool, l: Layer, sel: []const u32, aq: []const i8, sum: []
             var act: [8192]f32 = undefined;
             for (act[0..j.I], g[0..j.I], g[j.I..]) |*a, gv, u| a.* = @import("math.zig").silu(gv) * u;
             var aq2: [8192]i8 align(64) = undefined;
-            var sum2: [64]i32 = undefined;
-            const s2 = quantRot(dnSigns(j.l), act[0..j.I], aq2[0..j.I], sum2[0 .. j.I / G]);
+            var sum2: [8192 / ag]i32 = undefined;
+            var s2: [8192 / ag]f32 = undefined;
+            const n2 = j.I / ag;
+            quantRot(dnSigns(j.l), act[0..j.I], aq2[0..j.I], sum2[0..n2], s2[0..n2]);
             const v = q4Tiles(m, t[0], t[1]);
-            gemvDown(&v, aq2[0..j.I], sum2[0 .. j.I / G], s2, j.y[e * j.H + t[0] * 8 ..][0 .. (t[1] - t[0]) * 8]);
+            gemvDown(&v, aq2[0..j.I], sum2[0..n2], s2[0..n2], j.y[e * j.H + t[0] * 8 ..][0 .. (t[1] - t[0]) * 8]);
         }
     };
     var job: Job = .{ .l = l, .sel = sel, .aq = aq, .sum = sum, .scale = scale, .I = inter, .H = hidden, .parts = parts, .gu = gu, .y = y };
@@ -616,20 +636,22 @@ test "experts split into row ranges give exactly the whole-matrix result" {
     const x = try a.alloc(f32, H);
     for (x) |*v| v.* = rnd.floatNorm(f32);
     var aq: [H]i8 align(64) = undefined;
-    var sum: [H / G]i32 = undefined;
-    const scale = quantAct(x, &aq, &sum);
+    var sum: [H / ag]i32 = undefined;
+    var scale: [H / ag]f32 = undefined;
+    quantAct(x, &aq, &sum, &scale);
     const sel = [_]u32{ 2, 0 };
     // reference: whole matrices, as moe.expertBp does
     var want: [sel.len * H]f32 = undefined;
     for (sel, 0..) |e, i| {
         var gu: [2 * I]f32 = undefined;
-        gemvGateUp(&gus[e], &aq, &sum, scale, &gu);
+        gemvGateUp(&gus[e], &aq, &sum, &scale, &gu);
         var act: [I]f32 = undefined;
         for (&act, gu[0..I], gu[I..]) |*o, g, u| o.* = @import("math.zig").silu(g) * u;
         var aq2: [I]i8 align(64) = undefined;
-        var sum2: [I / G]i32 = undefined;
-        const s2 = quantAct(&act, &aq2, &sum2);
-        gemvDown(&dns[e], &aq2, &sum2, s2, want[i * H ..][0..H]);
+        var sum2: [I / ag]i32 = undefined;
+        var s2: [I / ag]f32 = undefined;
+        quantAct(&act, &aq2, &sum2, &s2);
+        gemvDown(&dns[e], &aq2, &sum2, &s2, want[i * H ..][0..H]);
     }
     const pool = try Pool.create(gpa, std.testing.io, 4);
     defer pool.destroy();
@@ -637,7 +659,7 @@ test "experts split into row ranges give exactly the whole-matrix result" {
         for ([_]usize{ 1, 3, 4 }) |parts| {
             var gu: [sel.len * 2 * I]f32 = undefined;
             var got: [sel.len * H]f32 = undefined;
-            experts(pl, l, &sel, &aq, &sum, scale, I, H, parts, &gu, &got);
+            experts(pl, l, &sel, &aq, &sum, &scale, I, H, parts, &gu, &got);
             try std.testing.expectEqualSlices(f32, &want, &got);
         }
     }
@@ -668,16 +690,20 @@ test "batched kernels give exactly the per-token gemv results" {
     const x = try a.alloc(f32, T * H);
     for (x) |*v| v.* = rnd.floatNorm(f32);
     const aq = try a.alignedAlloc(i8, .@"64", T * H);
-    const sum = try a.alloc(i32, T * H / G);
-    var sc: [T]f32 = undefined;
+    const na = H / ag;
+    const sum = try a.alloc(i32, T * na);
+    const sc = try a.alloc(f32, T * na);
     var ap: [T][*]const i8 = undefined;
     var sp: [T][*]const i32 = undefined;
+    var cp: [T][*]const f32 = undefined;
     for (0..T) |t| {
-        sc[t] = quantAct(x[t * H ..][0..H], aq[t * H ..][0..H], sum[t * H / G ..][0 .. H / G]);
+        if (t % 3 == 0) x[t * H + 7 * t] = 25; // some outliers
+        quantAct(x[t * H ..][0..H], aq[t * H ..][0..H], sum[t * na ..][0..na], sc[t * na ..][0..na]);
         ap[t] = aq[t * H ..].ptr;
-        sp[t] = sum[t * H / G ..].ptr;
+        sp[t] = sum[t * na ..].ptr;
+        cp[t] = sc[t * na ..].ptr;
     }
-    // down reads the first I values (I / G groups) of each token's x
+    // down reads the first I values (I / ag sums and scales) of each token's x
     const want = try a.alloc(f32, T * 2 * I);
     const got = try a.alloc(f32, T * 2 * I);
     const want2 = try a.alloc(f32, T * H);
@@ -690,16 +716,16 @@ test "batched kernels give exactly the per-token gemv results" {
     vd.rows -= 3;
     for ([_]bp3.Bp3Matrix{ gu[0], vg }, [_]q4.Q4Matrix{ dn[0], vd }) |mg, md| {
         for (0..T) |t| {
-            gemvGateUp(&mg, aq[t * H ..][0..H], sum[t * H / G ..][0 .. H / G], sc[t], want[t * 2 * I ..][0..mg.rows]);
-            gemvDown(&md, aq[t * H ..][0..I], sum[t * H / G ..][0 .. I / G], sc[t], want2[t * H ..][0..md.rows]);
+            gemvGateUp(&mg, aq[t * H ..][0..H], sum[t * na ..][0..na], sc[t * na ..][0..na], want[t * 2 * I ..][0..mg.rows]);
+            gemvDown(&md, aq[t * H ..][0..I], sum[t * na ..][0 .. I / ag], sc[t * na ..][0 .. I / ag], want2[t * H ..][0..md.rows]);
         }
         for ([_]usize{ 1, 2, 5, 16, 33 }) |nt| {
             @memset(got, 0);
             @memset(got2, 0);
             for (0..nt) |t| yp[t] = got[t * 2 * I ..].ptr;
-            gemmGateUp(&mg, ap[0..nt], sp[0..nt], sc[0..nt], yp[0..nt]);
+            gemmGateUp(&mg, ap[0..nt], sp[0..nt], cp[0..nt], yp[0..nt]);
             for (0..nt) |t| yp[t] = got2[t * H ..].ptr;
-            gemmDown(&md, ap[0..nt], sp[0..nt], sc[0..nt], yp[0..nt]);
+            gemmDown(&md, ap[0..nt], sp[0..nt], cp[0..nt], yp[0..nt]);
             for (0..nt) |t| {
                 try std.testing.expectEqualSlices(u32, @ptrCast(want[t * 2 * I ..][0..mg.rows]), @ptrCast(got[t * 2 * I ..][0..mg.rows]));
                 try std.testing.expectEqualSlices(u32, @ptrCast(want2[t * H ..][0..md.rows]), @ptrCast(got2[t * H ..][0..md.rows]));
@@ -712,10 +738,10 @@ test "batched kernels give exactly the per-token gemv results" {
     defer gemm_min = saved;
     for (0..T) |t| yp[t] = want2[t * H ..].ptr;
     gemm_min = max_tokens + 1;
-    expertTokens(l, 0, &ap, &sp, &sc, I, &yp);
+    expertTokens(l, 0, &ap, &sp, &cp, I, &yp);
     for (0..T) |t| yp[t] = got2[t * H ..].ptr;
     gemm_min = 1;
-    expertTokens(l, 0, &ap, &sp, &sc, I, &yp);
+    expertTokens(l, 0, &ap, &sp, &cp, I, &yp);
     try std.testing.expectEqualSlices(u32, @ptrCast(want2), @ptrCast(got2));
 }
 

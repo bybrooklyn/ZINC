@@ -192,16 +192,16 @@ pub const Batch = struct {
     su: []f32, // [n][S]
     scale: []f32, // [n]
     aqx: []align(64) i8, // [n][H] int8 inputs for the bitplane kernels
-    sumx: []i32, // [n][H/128]
-    scx: []f32, // [n]
+    sumx: []i32, // [n][gH] (bpBatch), per 64 values
+    scx: []f32, // [n][gH]
     slot_y: []f32, // [n*k][H] one output per (token, expert) slot
 
     pub fn init(a: std.mem.Allocator, c: *const Config, n: usize) !Batch {
         const k = c.top_k;
         return .{
             .aqx = try a.alignedAlloc(i8, .fromByteUnits(64), n * c.hidden_size), // kernels read 8-byte words
-            .sumx = try a.alloc(i32, n * (c.hidden_size / 128 + 1)),
-            .scx = try a.alloc(f32, n),
+            .sumx = try a.alloc(i32, n * bpx.actGroups(c.hidden_size)),
+            .scx = try a.alloc(f32, n * bpx.actGroups(c.hidden_size)),
             .slot_y = try a.alloc(f32, n * k * c.hidden_size),
             .logits = try a.alloc(f32, n * c.num_experts),
             .sg = try a.alloc(f32, n * c.shared_inter),
@@ -315,10 +315,12 @@ fn projectExpert(st: *const State, w: matmat.W, n: usize, x: []const f32, y: []f
 fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []const f32) void {
     const H = c.hidden_size;
     var aq: [8192]i8 align(64) = undefined;
-    var sum: [64]i32 = undefined;
+    var sum: [8192 / bpx.ag]i32 = undefined;
+    var scale: [8192 / bpx.ag]f32 = undefined;
+    const na = H / bpx.ag;
     var xr: [8192]f32 align(64) = undefined;
     @memcpy(xr[0..H], x);
-    const scale = bpx.quantRot(bpx.guSigns(bp), xr[0..H], aq[0..H], sum[0 .. H / 128]);
+    bpx.quantRot(bpx.guSigns(bp), xr[0..H], aq[0..H], sum[0..na], scale[0..na]);
     const Job = struct {
         c: *const Config,
         st: *State,
@@ -326,7 +328,7 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
         sel: []const u32,
         aq: []const i8,
         sum: []const i32,
-        scale: f32,
+        scale: []const f32,
         fn work(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
             expertBp(j.c, j.bp, j.sel[i], j.aq, j.sum, j.scale, j.st.moe_gu[i * 2 * j.c.moe_inter ..][0 .. 2 * j.c.moe_inter], j.st.moe_y[i * j.c.hidden_size ..][0..j.c.hidden_size]);
@@ -336,10 +338,10 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
     if (parts == null) parts = if (std.c.getenv("ZINC_EXPERT_PARTS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2 else 2;
     if (parts.? > 1) {
         // each expert's rows in parts (zn bench experts, 8 threads: 2 beat 1 and 4)
-        bpx.experts(st.pool, bp, sel, aq[0..H], sum[0 .. H / 128], scale, c.moe_inter, H, parts.?, st.moe_gu[0 .. sel.len * 2 * c.moe_inter], st.moe_y[0 .. sel.len * H]);
+        bpx.experts(st.pool, bp, sel, aq[0..H], sum[0..na], scale[0..na], c.moe_inter, H, parts.?, st.moe_gu[0 .. sel.len * 2 * c.moe_inter], st.moe_y[0 .. sel.len * H]);
         return;
     }
-    var job: Job = .{ .c = c, .st = st, .bp = bp, .sel = sel, .aq = aq[0..H], .sum = sum[0 .. H / 128], .scale = scale };
+    var job: Job = .{ .c = c, .st = st, .bp = bp, .sel = sel, .aq = aq[0..H], .sum = sum[0..na], .scale = scale[0..na] };
     if (st.pool) |pl| pl.run(sel.len, &job, Job.work) else for (0..sel.len) |i| Job.work(&job, i);
 }
 
@@ -347,14 +349,16 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
 var parts: ?usize = null;
 
 /// One expert: y = down(silu(gate) * up) with int8 activations.
-fn expertBp(c: *const Config, bp: bpx.Layer, e: u32, aq: []const i8, sum: []const i32, scale: f32, gu: []f32, y: []f32) void {
+fn expertBp(c: *const Config, bp: bpx.Layer, e: u32, aq: []const i8, sum: []const i32, scale: []const f32, gu: []f32, y: []f32) void {
     const I = c.moe_inter;
     bpx.gemvGateUp(&bp.gu[e], aq, sum, scale, gu);
     for (gu[0..I], gu[I..]) |*a, u| a.* = silu(a.*) * u;
     var aq2: [8192]i8 align(64) = undefined;
-    var sum2: [64]i32 = undefined;
-    const s2 = bpx.quantRot(bpx.dnSigns(bp), gu[0..I], aq2[0..I], sum2[0 .. I / 128]);
-    bpx.gemvDown(&bp.dn[e], aq2[0..I], sum2[0 .. I / 128], s2, y);
+    var sum2: [8192 / bpx.ag]i32 = undefined;
+    var s2: [8192 / bpx.ag]f32 = undefined;
+    const n2 = I / bpx.ag;
+    bpx.quantRot(bpx.dnSigns(bp), gu[0..I], aq2[0..I], sum2[0..n2], s2[0..n2]);
+    bpx.gemvDown(&bp.dn[e], aq2[0..I], sum2[0..n2], s2[0..n2], y);
 }
 
 /// Prefill: each active expert on a pool thread, its tokens through the bitplane kernels:
@@ -362,11 +366,11 @@ fn expertBp(c: *const Config, bp: bpx.Layer, e: u32, aq: []const i8, sum: []cons
 fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
     const H = c.hidden_size;
     const k = c.top_k;
-    const gH = H / 128 + 1;
+    const gH = bpx.actGroups(H);
     var xr: [8192]f32 align(64) = undefined;
     for (0..n) |t| {
         @memcpy(xr[0..H], x[t * H ..][0..H]);
-        b.scx[t] = bpx.quantRot(bpx.guSigns(bp), xr[0..H], b.aqx[t * H ..][0..H], b.sumx[t * gH ..][0 .. H / 128]);
+        bpx.quantRot(bpx.guSigns(bp), xr[0..H], b.aqx[t * H ..][0..H], b.sumx[t * gH ..][0..gH], b.scx[t * gH ..][0..gH]);
     }
     const Job = struct {
         c: *const Config,
@@ -376,11 +380,11 @@ fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usiz
             const j: *@This() = @ptrCast(@alignCast(p));
             const HH = j.c.hidden_size;
             const kk = j.c.top_k;
-            const g = HH / 128 + 1;
+            const g = bpx.actGroups(HH);
             const N = bpx.max_tokens;
             var ap: [N][*]const i8 = undefined;
             var sp: [N][*]const i32 = undefined;
-            var sc: [N]f32 = undefined;
+            var sc: [N][*]const f32 = undefined;
             var yp: [N][*]f32 = undefined;
             var slots = j.b.order[j.b.start[e]..j.b.start[e + 1]];
             while (slots.len > 0) {
@@ -389,7 +393,7 @@ fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usiz
                     const t = slot / kk;
                     ap[i] = j.b.aqx[t * HH ..].ptr;
                     sp[i] = j.b.sumx[t * g ..].ptr;
-                    sc[i] = j.b.scx[t];
+                    sc[i] = j.b.scx[t * g ..].ptr;
                     yp[i] = j.b.slot_y[slot * HH ..].ptr;
                 }
                 bpx.expertTokens(j.bp, e, ap[0..nt], sp[0..nt], sc[0..nt], j.c.moe_inter, yp[0..nt]);
