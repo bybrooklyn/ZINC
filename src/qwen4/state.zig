@@ -159,7 +159,7 @@ pub const State = struct {
                     .s = try zeroed(a, c.num_v_heads * c.k_head_dim * c.v_head_dim),
                     .hist = try zeroed(a, (c.conv_kernel - 1) * conv_dim),
                 },
-                .indexed_attention => ls.attn = .{ .tail = try zeroed(a, c.idx_head_dim) },
+                .indexed_attention => ls.attn = .init(c, try zeroed(a, c.idx_head_dim)),
             }
             if (layer.ple) |p| {
                 const hist = try a.alloc(u32, c.ngram_size - 1);
@@ -222,15 +222,7 @@ pub const State = struct {
 
     pub fn deinit(self: *State) void {
         for (self.layers) |*ls| {
-            if (ls.attn) |*as| {
-                as.k.deinit(self.allocator);
-                as.v.deinit(self.allocator);
-                as.kf.deinit(self.allocator);
-                as.vf.deinit(self.allocator);
-                as.k4.deinit(self.allocator);
-                as.v4.deinit(self.allocator);
-                as.groups.deinit(self.allocator);
-            }
+            if (ls.attn) |*as| as.deinit(self.allocator);
         }
         self.idx_scores.deinit(self.allocator);
         self.spans.deinit(self.allocator);
@@ -249,12 +241,7 @@ pub const State = struct {
                 @memset(g.hist, 0.0);
             }
             if (ls.attn) |*as| {
-                as.k.clearRetainingCapacity();
-                as.v.clearRetainingCapacity();
-                as.kf.clearRetainingCapacity();
-                as.vf.clearRetainingCapacity();
-                as.k4.clearRetainingCapacity();
-                as.v4.clearRetainingCapacity();
+                as.truncate(0); // pages go back (a few to each table's free list)
                 as.groups.clearRetainingCapacity();
                 @memset(as.tail, 0.0);
                 as.tail_n = 0;

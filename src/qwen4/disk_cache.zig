@@ -3,6 +3,7 @@
 //! skips the prefill it already did. About 20 KiB a token plus ~60 MB of recurrent state.
 const std = @import("std");
 const State = @import("state.zig").State;
+const Rows = @import("../kv/pages.zig").Rows;
 
 const key_tokens = 512;
 
@@ -57,10 +58,10 @@ pub fn save(io: std.Io, a: std.mem.Allocator, dir: []const u8, st: *const State,
                 try o.put(std.mem.sliceAsBytes(g.s));
                 try o.put(std.mem.sliceAsBytes(g.hist));
             }
-            if (ls.attn) |as| {
-                try o.int(as.k.items.len);
-                try o.put(std.mem.sliceAsBytes(as.k.items));
-                try o.put(std.mem.sliceAsBytes(as.v.items));
+            if (ls.attn) |*as| {
+                try o.int(as.k.len * as.k.row_bytes / 2); // BF16 values
+                for (0..as.k.pages.items.len) |i| try o.put(as.k.used(i));
+                for (0..as.v.pages.items.len) |i| try o.put(as.v.used(i));
                 try o.int(as.groups.items.len);
                 try o.put(std.mem.sliceAsBytes(as.groups.items));
                 try o.put(std.mem.sliceAsBytes(as.tail));
@@ -160,10 +161,10 @@ fn fill(a: std.mem.Allocator, st: *State, in: *In, prompt: []const u32, variant:
         }
         if (ls.attn) |*as| {
             if (try in.int() != n * kv_dim) return error.BadState;
-            try as.k.resize(st.allocator, n * kv_dim);
-            try as.v.resize(st.allocator, n * kv_dim);
-            try in.get(std.mem.sliceAsBytes(as.k.items));
-            try in.get(std.mem.sliceAsBytes(as.v.items));
+            for ([_]*Rows{ &as.k, &as.v }) |r| {
+                try r.resetTo(st.allocator, n);
+                for (0..r.pages.items.len) |i| try in.get(r.fresh(i));
+            }
             const gl = try in.int();
             const D = as.tail.len;
             if (gl % D != 0 or gl / D > n) return error.BadState;
@@ -223,13 +224,14 @@ fn testBytes(a: std.mem.Allocator, st: *const State, tokens: []const u32, f: For
             try b.appendSlice(a, std.mem.sliceAsBytes(g.s));
             try b.appendSlice(a, std.mem.sliceAsBytes(g.hist));
         }
-        if (ls.attn) |as| {
-            const kl: u64 = if (first) f.kl orelse as.k.items.len else as.k.items.len;
+        if (ls.attn) |*as| {
+            const k_vals = as.k.len * as.k.row_bytes / 2;
+            const kl: u64 = if (first) f.kl orelse k_vals else k_vals;
             const gl: u64 = if (first) f.gl orelse as.groups.items.len else as.groups.items.len;
             const tn: u64 = if (first) f.tail_n orelse as.tail_n else as.tail_n;
             try b.appendSlice(a, std.mem.asBytes(&kl));
-            try b.appendSlice(a, std.mem.sliceAsBytes(as.k.items));
-            try b.appendSlice(a, std.mem.sliceAsBytes(as.v.items));
+            for (0..as.k.pages.items.len) |i| try b.appendSlice(a, as.k.used(i));
+            for (0..as.v.pages.items.len) |i| try b.appendSlice(a, as.v.used(i));
             try b.appendSlice(a, std.mem.asBytes(&gl));
             try b.appendSlice(a, std.mem.sliceAsBytes(as.groups.items));
             try b.appendSlice(a, std.mem.sliceAsBytes(as.tail));
@@ -255,11 +257,11 @@ fn testFill(a: std.mem.Allocator, st: *State, bytes: []const u8, prompt: []const
 fn testShape(st: *State, c: anytype, n: usize) !void {
     st.pos = n;
     for (st.layers) |*ls| if (ls.attn) |*as| {
-        try as.k.resize(st.allocator, n * c.num_kv_heads * c.head_dim);
-        try as.v.resize(st.allocator, n * c.num_kv_heads * c.head_dim);
+        try as.k.resetTo(st.allocator, n);
+        try as.v.resetTo(st.allocator, n);
         try as.groups.resize(st.allocator, n / c.idx_group * c.idx_head_dim);
-        @memset(as.k.items, 1);
-        @memset(as.v.items, 2);
+        for (0..as.k.pages.items.len) |i| @memset(std.mem.bytesAsSlice(u16, as.k.fresh(i)), 1);
+        for (0..as.v.pages.items.len) |i| @memset(std.mem.bytesAsSlice(u16, as.v.fresh(i)), 2);
         @memset(as.groups.items, 3);
         as.tail_n = n % c.idx_group;
     };
@@ -291,7 +293,9 @@ test "disk cache: save then load through the file" {
     try std.testing.expectEqual(@as(?usize, n), try load(io, gpa, dir, &dst, &prompt, 7));
     try std.testing.expectEqual(@as(usize, n), dst.pos);
     for (st.layers, dst.layers) |x, y| if (x.attn) |xa| {
-        try std.testing.expectEqualSlices(u16, xa.k.items, y.attn.?.k.items);
+        try std.testing.expectEqual(xa.k.len, y.attn.?.k.len);
+        for (0..xa.k.len) |t| try std.testing.expectEqualSlices(u8, xa.k.row(t), y.attn.?.k.row(t));
+        for (0..xa.v.len) |t| try std.testing.expectEqualSlices(u8, xa.v.row(t), y.attn.?.v.row(t));
         try std.testing.expectEqualSlices(f32, xa.groups.items, y.attn.?.groups.items);
     };
     dst.reset(&model);

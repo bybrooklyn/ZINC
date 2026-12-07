@@ -1,15 +1,15 @@
 //! A State saved at one position and put back later, so a prompt that extends an earlier
-//! prompt (an agent's next turn) skips the shared part. Recurrent state is copied; the
-//! append-only caches (KV, pooled index keys) only need their lengths.
+//! prompt (an agent's next turn) skips the shared part. Recurrent state is copied; the KV
+//! pages are shared (kv/pages.zig: a fork of the page tables), and the append-only index
+//! keys only need their length.
 const std = @import("std");
 const State = @import("state.zig").State;
+const Rows = @import("../kv/pages.zig").Rows;
 
 const LayerSnap = struct {
     gdn_s: []f32 = &.{},
     gdn_hist: []f32 = &.{},
-    k_len: usize = 0,
-    kf_len: usize = 0,
-    k4_len: usize = 0,
+    kv: ?[6]Rows = null, // AttnState.rows(), forked
     groups_len: usize = 0,
     tail: []f32 = &.{},
     tail_n: usize = 0,
@@ -20,8 +20,9 @@ const LayerSnap = struct {
 
 pub const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
+    gpa: std.mem.Allocator,
     pos: usize = 0,
-    spans_len: usize = 0, // images so far (they only grow, as the caches do)
+    spans_len: usize = 0, // images so far (they only grow, as the index keys do)
     layers: []LayerSnap,
 
     /// Buffers shaped like `st`'s; `save` fills them.
@@ -36,31 +37,44 @@ pub const Snapshot = struct {
                 l.gdn_s = try a.alloc(f32, g.s.len);
                 l.gdn_hist = try a.alloc(f32, g.hist.len);
             }
-            if (ls.attn) |as| l.tail = try a.alloc(f32, as.tail.len);
+            if (ls.attn) |as| {
+                l.tail = try a.alloc(f32, as.tail.len);
+                l.kv = @splat(.init(0)); // assign takes the shapes
+            }
             if (ls.ple) |p| {
                 l.ple_hist = try a.alloc(u32, p.hist.len);
                 l.ple_ring = try a.alloc(f32, p.ring.len);
             }
         }
-        return .{ .arena = arena, .layers = layers };
+        return .{ .arena = arena, .gpa = gpa, .layers = layers };
     }
 
     pub fn deinit(self: *Snapshot) void {
+        for (self.layers) |*l| if (l.kv) |*kv| for (kv) |*r| r.deinit(self.gpa);
         self.arena.deinit();
         self.* = undefined;
     }
 
-    pub fn save(self: *Snapshot, st: *const State) void {
+    /// Drop the KV pages held (the snapshot can no longer be restored).
+    pub fn release(self: *Snapshot) void {
+        for (self.layers) |*l| if (l.kv) |*kv| for (kv) |*r| {
+            r.truncate(0);
+            r.trim();
+        };
+    }
+
+    pub fn save(self: *Snapshot, st: *State) !void {
+        for (self.layers, st.layers) |*l, *ls| if (ls.attn) |*as| {
+            for (&l.kv.?, as.rows()) |*r, src| try r.reserve(self.gpa, src.pages.items.len);
+        };
         self.pos = st.pos;
         for (self.layers, st.layers) |*l, *ls| {
             if (ls.gdn) |g| {
                 @memcpy(l.gdn_s, g.s);
                 @memcpy(l.gdn_hist, g.hist);
             }
-            if (ls.attn) |as| {
-                l.k_len = as.k.items.len;
-                l.kf_len = as.kf.items.len;
-                l.k4_len = as.k4.items.len;
+            if (ls.attn) |*as| {
+                for (&l.kv.?, as.rows()) |*r, src| r.assign(src);
                 l.groups_len = as.groups.items.len;
                 @memcpy(l.tail, as.tail);
                 l.tail_n = as.tail_n;
@@ -74,8 +88,13 @@ pub const Snapshot = struct {
         }
     }
 
-    /// Put `st` back where it was at `save`. The caches must only have grown since.
-    pub fn restore(self: *const Snapshot, st: *State) void {
+    /// Put `st` back where it was at `save`: its KV tables become forks of the saved ones
+    /// (pages past the saved length dropped, shared ones kept). The index keys must only
+    /// have grown since.
+    pub fn restore(self: *const Snapshot, st: *State) !void {
+        for (self.layers, st.layers) |*l, *ls| if (ls.attn) |*as| {
+            for (&l.kv.?, as.rows()) |*r, dst| try dst.reserve(st.allocator, r.pages.items.len);
+        };
         st.pos = self.pos;
         st.truncateSpans(self.spans_len);
         for (self.layers, st.layers) |*l, *ls| {
@@ -84,12 +103,7 @@ pub const Snapshot = struct {
                 @memcpy(g.hist, l.gdn_hist);
             }
             if (ls.attn) |*as| {
-                as.k.shrinkRetainingCapacity(l.k_len);
-                as.v.shrinkRetainingCapacity(l.k_len);
-                as.kf.shrinkRetainingCapacity(l.kf_len);
-                as.vf.shrinkRetainingCapacity(l.kf_len);
-                as.k4.shrinkRetainingCapacity(l.k4_len);
-                as.v4.shrinkRetainingCapacity(l.k4_len);
+                for (&l.kv.?, as.rows()) |*r, dst| dst.assign(r);
                 as.groups.shrinkRetainingCapacity(l.groups_len);
                 @memcpy(as.tail, l.tail);
                 as.tail_n = l.tail_n;

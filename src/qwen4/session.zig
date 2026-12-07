@@ -113,7 +113,7 @@ pub const Session = struct {
         if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) {
             start = self.history.items.len;
         } else if (self.snap != null and extends(self.snap_tokens.items, prompt) and blk: {
-            self.snap.?.restore(&self.st);
+            try self.snap.?.restore(&self.st);
             self.img_hashes.shrinkRetainingCapacity(self.st.spans.items.len);
             break :blk self.imagesMatch(self.snap_tokens.items.len);
         }) {
@@ -162,7 +162,7 @@ pub const Session = struct {
         }).?;
         try self.history.appendSlice(self.gpa, prompt[start..]);
         if (self.snap == null) self.snap = try Snapshot.init(self.gpa, &self.st);
-        self.snap.?.save(&self.st);
+        try self.snap.?.save(&self.st);
         if (fed) |d| if (d.mark) |m| m(d.ctx);
         self.snap_tokens.clearRetainingCapacity();
         try self.snap_tokens.appendSlice(self.gpa, prompt);
@@ -313,7 +313,7 @@ pub const Session = struct {
         // headless replay. Per-position recurrent snapshots could skip replay.
         if (k > 0) {
             if (snapshot.* == null) snapshot.* = try Snapshot.init(self.gpa, &self.st);
-            snapshot.*.?.save(&self.st);
+            try snapshot.*.?.save(&self.st);
         }
         const V = self.model.cfg.vocab_size;
         const W = self.st.streams.len;
@@ -335,7 +335,7 @@ pub const Session = struct {
         // bonus token enters the model at the start of the next round.
         const consumed = position + 1;
         if (consumed < k + 1) {
-            snapshot.*.?.restore(&self.st);
+            try snapshot.*.?.restore(&self.st);
             try self.model.decodeBatch(&self.st, tokens[0..consumed], null);
         }
         if (self.output == null) @memcpy(self.st.logits, logits[position * V ..][0..V]);
@@ -547,8 +547,8 @@ test "speculative greedy matches plain output and next logits across drafter qua
             for (plain.st.layers, session.st.layers) |reference, verified| {
                 if (reference.attn) |cache| {
                     const actual = verified.attn.?;
-                    try testing.expectEqual(cache.k.items.len, actual.k.items.len);
-                    try testing.expectEqual(cache.v.items.len, actual.v.items.len);
+                    try testing.expectEqual(cache.k.len, actual.k.len);
+                    try testing.expectEqual(cache.v.len, actual.v.len);
                     try testing.expectEqual(cache.groups.items.len, actual.groups.items.len);
                     try testing.expectEqual(cache.tail_n, actual.tail_n);
                 }
@@ -567,11 +567,11 @@ test "speculative greedy matches plain output and next logits across drafter qua
 
             var snapshot = try Snapshot.init(gpa, &plain.st);
             defer snapshot.deinit();
-            snapshot.save(&plain.st);
+            try snapshot.save(&plain.st);
             const want = (try model.step(&plain.st, next_input, true)).?;
             const actual = (try model.step(&session.st, next_input, true)).?;
             for (want, actual) |x, y| try testing.expectApproxEqAbs(x, y, 2e-4);
-            snapshot.restore(&plain.st);
+            try snapshot.restore(&plain.st);
         }
     }
 }
@@ -590,7 +590,7 @@ test "point-mass verification samples the filtered distribution of a tiny model 
     const first = sampler.argmax((try model.prefill(&session.st, &prompt, true, null)).?);
     var snap = try Snapshot.init(gpa, &session.st);
     defer snap.deinit();
-    snap.save(&session.st);
+    try snap.save(&session.st);
     const logits = try gpa.dupe(f32, (try model.step(&session.st, first, true)).?);
     defer gpa.free(logits);
     const best = sampler.argmax(logits);
@@ -599,7 +599,7 @@ test "point-mass verification samples the filtered distribution of a tiny model 
         if (id != best and value > logits[second]) second = @intCast(id);
     }
 
-    snap.restore(&session.st);
+    try snap.restore(&session.st);
     var batch_logits: [2 * 320]f32 = undefined;
     try model.decodeBatch(&session.st, &.{ first, second }, &batch_logits);
 

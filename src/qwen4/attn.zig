@@ -18,6 +18,8 @@ const safetensors = @import("../pack/safetensors.zig");
 const f32ToBf16 = safetensors.f32ToBf16;
 const bf16ToF32 = safetensors.bf16ToF32;
 const nvfp4 = @import("../kv/nvfp4.zig");
+const pages = @import("../kv/pages.zig");
+const Rows = pages.Rows;
 
 pub const Attn = struct {
     q: Mat, // [heads * 2*hd, H]   per head: [query | output gate]
@@ -32,16 +34,44 @@ pub const Attn = struct {
 };
 
 pub const AttnState = struct {
-    k: std.ArrayList(u16) = .empty, // [tokens * kv_dim] BF16, as the model was trained
-    v: std.ArrayList(u16) = .empty,
-    kf: std.ArrayList(f32) = .empty, // the same in f32 when State.kv_f32 (reference checks)
-    vf: std.ArrayList(f32) = .empty,
-    k4: std.ArrayList(u8) = .empty, // [tokens * kv_heads] NVFP4 rows when State.kv_codec == .nvfp4
-    v4: std.ArrayList(u8) = .empty,
+    k: Rows, // BF16 rows of kv_dim, as the model was trained
+    v: Rows,
+    kf: Rows, // the same in f32 when State.kv_f32 (reference checks)
+    vf: Rows,
+    k4: Rows, // NVFP4 rows (kv_heads each) when State.kv_codec == .nvfp4
+    v4: Rows,
     groups: std.ArrayList(f32) = .empty, // [complete groups * D] pooled index keys
     tail: []f32, // [D] running sum of the unfinished group
     tail_n: usize = 0,
     tail_pos3: [3]i64 = .{ 0, 0, 0 }, // rope position of the unfinished group's first token
+
+    pub fn init(c: *const Config, tail: []f32) AttnState {
+        const kv_dim = c.num_kv_heads * c.head_dim;
+        const r4 = c.num_kv_heads * nvfp4.rowBytes(c.head_dim);
+        return .{ .k = .init(2 * kv_dim), .v = .init(2 * kv_dim), .kf = .init(4 * kv_dim), .vf = .init(4 * kv_dim), .k4 = .init(r4), .v4 = .init(r4), .tail = tail };
+    }
+
+    /// The KV tables, every codec's.
+    pub fn rows(as: *AttnState) [6]*Rows {
+        return .{ &as.k, &as.v, &as.kf, &as.vf, &as.k4, &as.v4 };
+    }
+
+    pub fn deinit(as: *AttnState, alloc: std.mem.Allocator) void {
+        for (as.rows()) |r| r.deinit(alloc);
+        as.groups.deinit(alloc);
+    }
+
+    /// Keep the first n tokens' KV rows (index groups are the caller's).
+    pub fn truncate(as: *AttnState, n: usize) void {
+        for (as.rows()) |r| r.truncate(n);
+    }
+
+    /// Bytes of KV pages held (shared ones too).
+    pub fn heldBytes(as: *AttnState) usize {
+        var n: usize = 0;
+        for (as.rows()) |r| n += r.heldBytes();
+        return n;
+    }
 };
 
 pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, x: []const f32, out: []f32) !void {
@@ -108,13 +138,13 @@ fn prep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, qg: []cons
         rotate(kh[0..rot], st.cos, st.sin);
     }
     if (st.kv_f32) {
-        try as.kf.appendSlice(alloc, kk);
-        try as.vf.appendSlice(alloc, vv);
+        @memcpy(try rowOf(f32, &as.kf, alloc), kk);
+        @memcpy(try rowOf(f32, &as.vf, alloc), vv);
     } else if (st.kv_codec == .nvfp4) {
         try putNvfp4(alloc, as, st.pos, hd, kk, vv);
     } else {
-        try appendBf16(alloc, &as.k, kk);
-        try appendBf16(alloc, &as.v, vv);
+        for (try rowOf(u16, &as.k, alloc), kk) |*d, x| d.* = f32ToBf16(x);
+        for (try rowOf(u16, &as.v, alloc), vv) |*d, x| d.* = f32ToBf16(x);
     }
 
     const D = c.idx_head_dim;
@@ -159,14 +189,12 @@ fn finish(c: *const Config, st: *const State, as: *const AttnState, pool: ?*Pool
     // pool and w come from the caller: chunk() runs finish from several tasks at once
     const nkv = c.num_kv_heads;
     const hd = c.head_dim;
-    const kv_dim = nkv * hd;
     if (st.kv_f32) {
-        attend(Plain(f32), .{ .K = as.kf.items, .V = as.vf.items, .kv_dim = kv_dim, .hd = hd }, c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
+        attend(Paged(f32), .of(&as.kf, &as.vf, nkv, hd), c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
     } else if (st.kv_codec == .nvfp4) {
-        const rb = nvfp4.rowBytes(hd);
-        attend(Nv4, .{ .K = as.k4.items, .V = as.v4.items, .stride = nkv * rb, .rb = rb }, c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
+        attend(Paged(u8), .of(&as.k4, &as.v4, nkv, hd), c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
     } else {
-        attend(Plain(u16), .{ .K = as.k.items, .V = as.v.items, .kv_dim = kv_dim, .hd = hd }, c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
+        attend(Paged(u16), .of(&as.k, &as.v, nkv, hd), c, pool, sel, n_tok, tail_start, q, w, n_vis, attn_out);
     }
     for (attn_out, gate) |*o, g| o.* *= sigmoid(g);
 }
@@ -244,9 +272,9 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
     if (st.pool) |pl| pl.run(blocks, &job, Job.work) else Job.work(&job, 0);
 }
 
-fn appendBf16(alloc: std.mem.Allocator, list: *std.ArrayList(u16), x: []const f32) !void {
-    try list.ensureUnusedCapacity(alloc, x.len);
-    for (x) |v| list.appendAssumeCapacity(f32ToBf16(v));
+/// A new row after the last, as T.
+fn rowOf(comptime T: type, r: *Rows, alloc: std.mem.Allocator) ![]T {
+    return @alignCast(std.mem.bytesAsSlice(T, try r.put(alloc, r.len)));
 }
 
 const V16 = @Vector(16, f32);
@@ -281,12 +309,8 @@ fn axpyBf16(w: f32, b: []const u16, y: []f32) void {
 fn putNvfp4(alloc: std.mem.Allocator, as: *AttnState, pos: usize, hd: usize, kk: []const f32, vv: []const f32) !void {
     if (hd % nvfp4.blk != 0) return error.UnsupportedHeadDim;
     const rb = nvfp4.rowBytes(hd);
-    const stride = kk.len / hd * rb;
-    if (as.k4.items.len < pos * stride) return error.KvCacheGap;
-    try as.k4.resize(alloc, (pos + 1) * stride);
-    try as.v4.resize(alloc, (pos + 1) * stride);
-    const ko = as.k4.items[pos * stride ..];
-    const vo = as.v4.items[pos * stride ..];
+    const ko = try as.k4.put(alloc, pos);
+    const vo = try as.v4.put(alloc, pos);
     for (0..kk.len / hd) |h| {
         nvfp4.encodeRow(kk[h * hd ..][0..hd], ko[h * rb ..][0..rb]);
         nvfp4.encodeRow(vv[h * hd ..][0..hd], vo[h * rb ..][0..rb]);
@@ -301,8 +325,45 @@ pub fn kvBytesPerToken(codec: @import("state.zig").KvCodec, hd: usize, kv_heads:
     };
 }
 
-/// K and V stored as BF16 (u16) or f32 rows of kv_dim per token.
-fn Plain(comptime T: type) type {
+/// K and V rows through page tables: token t is row t & mask of page t >> shift. T is the
+/// element: u16 BF16, f32, or u8 NVFP4 rows (one per KV head).
+pub fn Paged(comptime T: type) type {
+    return struct {
+        K: []const pages.Page,
+        V: []const pages.Page,
+        shift: u5,
+        mask: usize,
+        rb: usize, // bytes a token row
+        hb: usize, // bytes a head
+        hd: usize,
+        pub fn of(k: *const Rows, v: *const Rows, nkv: usize, hd: usize) @This() {
+            return .{ .K = k.pages.items, .V = v.pages.items, .shift = k.shift, .mask = k.pageRows() - 1, .rb = k.row_bytes, .hb = k.row_bytes / nkv, .hd = hd };
+        }
+        inline fn at(r: @This(), p: []const pages.Page, t: usize, h: usize) [*]const u8 {
+            return p[t >> r.shift] + (t & r.mask) * r.rb + h * r.hb;
+        }
+        fn dotK(r: @This(), q: []const f32, t: usize, h: usize) f32 {
+            const b = r.at(r.K, t, h);
+            return switch (T) {
+                u8 => nvfp4.dotRow(q, b[0..r.hb]),
+                u16 => dotBf16(q, @as([*]const u16, @ptrCast(@alignCast(b)))[0..r.hd]),
+                else => dot(q, @as([*]const f32, @ptrCast(@alignCast(b)))[0..r.hd]),
+            };
+        }
+        fn axpyV(r: @This(), w: f32, t: usize, h: usize, y: []f32) void {
+            const b = r.at(r.V, t, h);
+            switch (T) {
+                u8 => nvfp4.axpyRow(w, b[0..r.hb], y),
+                u16 => axpyBf16(w, @as([*]const u16, @ptrCast(@alignCast(b)))[0..r.hd], y),
+                else => axpy(w, @as([*]const f32, @ptrCast(@alignCast(b)))[0..r.hd], y),
+            }
+        }
+    };
+}
+
+/// K and V as contiguous BF16 (u16) or f32 rows of kv_dim per token: the layout before
+/// pages, kept to check and time Paged against.
+pub fn Plain(comptime T: type) type {
     return struct {
         K: []const T,
         V: []const T,
@@ -319,8 +380,8 @@ fn Plain(comptime T: type) type {
     };
 }
 
-/// K and V as NVFP4 rows, `stride` bytes per token.
-const Nv4 = struct {
+/// K and V as contiguous NVFP4 rows, `stride` bytes per token (as Plain).
+pub const Nv4 = struct {
     K: []const u8,
     V: []const u8,
     stride: usize,
@@ -334,7 +395,7 @@ const Nv4 = struct {
 };
 
 /// Softmax attention of every query head over the selected groups and the open tail.
-fn attend(comptime R: type, kv: R, c: *const Config, pool: ?*Pool, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w_all: []f32, n_vis: usize, attn_out: []f32) void {
+pub fn attend(comptime R: type, kv: R, c: *const Config, pool: ?*Pool, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w_all: []f32, n_vis: usize, attn_out: []f32) void {
     const Ctx = struct {
         c: *const Config,
         kv: R,

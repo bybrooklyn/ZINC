@@ -1,6 +1,5 @@
 //! Qwen4 multi-token prediction with a separate one-layer decoder and KV cache.
 const std = @import("std");
-const nvfp4 = @import("../kv/nvfp4.zig");
 const qwen4 = @import("model.zig");
 const Mat = @import("mat.zig").Mat;
 const math = @import("math.zig");
@@ -65,19 +64,7 @@ pub const Mtp = struct {
     fn rewind(self: *Mtp, n: usize) void {
         const c = &self.decoder.cfg;
         const cache = &self.state.layers[0].attn.?;
-        const kv_len = n * c.num_kv_heads * c.head_dim;
-        if (self.state.kv_f32) {
-            cache.kf.items.len = kv_len;
-            cache.vf.items.len = kv_len;
-        } else if (self.state.kv_codec == .nvfp4) {
-            // the BF16 lists are empty in this mode: setting their length would run past them
-            const len = n * c.num_kv_heads * nvfp4.rowBytes(c.head_dim);
-            cache.k4.shrinkRetainingCapacity(@min(len, cache.k4.items.len));
-            cache.v4.shrinkRetainingCapacity(@min(len, cache.v4.items.len));
-        } else {
-            cache.k.items.len = kv_len;
-            cache.v.items.len = kv_len;
-        }
+        cache.truncate(n);
         const complete = n / c.idx_group;
         const d = c.idx_head_dim;
         cache.groups.items.len = complete * d;

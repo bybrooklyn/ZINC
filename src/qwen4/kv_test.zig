@@ -121,7 +121,7 @@ test "nvfp4 kv: snapshot restore continues identically; bytes per token" {
     _ = try model.prefill(&st, toks[0..n0], true, null);
     var snap = try Snapshot.init(gpa, &st);
     defer snap.deinit();
-    snap.save(&st);
+    try snap.save(&st);
 
     const rest = toks[n0..];
     const want = try gpa.alloc(f32, rest.len * c.vocab_size);
@@ -134,26 +134,20 @@ test "nvfp4 kv: snapshot restore continues identically; bytes per token" {
     const per = attn.kvBytesPerToken(.nvfp4, c.head_dim, c.num_kv_heads);
     try testing.expectEqual(@as(usize, 88), per); // 2 * 2 * (16 + 2 + 4)
     for (st.layers) |ls| if (ls.attn) |as| {
-        try testing.expectEqual(toks.len * per, as.k4.items.len + as.v4.items.len);
-        try testing.expectEqual(@as(usize, 0), as.k.items.len);
+        try testing.expectEqual(toks.len * per, as.k4.len * as.k4.row_bytes + as.v4.len * as.v4.row_bytes);
+        try testing.expectEqual(@as(usize, 0), as.k.len);
     };
 
-    snap.restore(&st);
-    for (st.layers) |ls| if (ls.attn) |as| try testing.expectEqual(n0 * per, as.k4.items.len + as.v4.items.len);
+    try snap.restore(&st);
+    for (st.layers) |ls| if (ls.attn) |as| try testing.expectEqual(n0 * per, as.k4.len * as.k4.row_bytes + as.v4.len * as.v4.row_bytes);
     for (rest, 0..) |t, i| try testing.expectEqualSlices(f32, want[i * c.vocab_size ..][0..c.vocab_size], (try model.step(&st, t, true)).?);
 
-    // a rewind that leaves rows past pos (as mtp's, which only moves k/v lengths) is
-    // safe: the row at pos is overwritten in place
-    snap.restore(&st);
-    for (rest[0..5]) |t| _ = try model.step(&st, t, false);
-    var stale: [8]usize = undefined;
-    for (st.layers, 0..) |ls, li| if (ls.attn) |as| {
-        stale[li] = as.k4.items.len;
-    };
-    snap.restore(&st);
-    for (st.layers, 0..) |*ls, li| if (ls.attn) |*as| {
-        as.k4.items.len = stale[li]; // capacity is kept, so these are the old rows
-        as.v4.items.len = stale[li];
+    // a rewind that leaves rows past pos (as one that only moves st.pos) is safe: the
+    // row at pos is written in place and the rows after it dropped
+    try snap.restore(&st);
+    for (st.layers) |*ls| if (ls.attn) |*as| for (n0..n0 + 5) |t| {
+        @memset(try as.k4.put(gpa, t), 0x5a);
+        @memset(try as.v4.put(gpa, t), 0xa5);
     };
     for (rest, 0..) |t, i| try testing.expectEqualSlices(f32, want[i * c.vocab_size ..][0..c.vocab_size], (try model.step(&st, t, true)).?);
 }

@@ -314,11 +314,11 @@ test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-
 
         // verify all k drafts in one batch, as Session does, but accept only a of them
         tokens[0] = last;
-        snap.save(&st);
+        try snap.save(&st);
         try model.decodeBatchStreams(&st, tokens[0 .. k + 1], logits[0 .. (k + 1) * V], rows[0 .. (k + 1) * W]);
         const consumed = a + 1;
         if (consumed < k + 1) {
-            snap.restore(&st);
+            try snap.restore(&st);
             try model.decodeBatch(&st, tokens[0..consumed], null);
         }
         da.accept.?(da.ctx, tokens[0..consumed], rows[0 .. consumed * W]);
