@@ -7,6 +7,7 @@ const config = @import("../config.zig");
 const wizard = @import("wizard.zig");
 const gpu_opt = @import("gpu_opt.zig");
 const load = @import("load.zig");
+const slots = @import("../server/slots.zig");
 
 /// Sampling defaults from the checkpoint's generation_config.json.
 fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SampleParams {
@@ -28,8 +29,10 @@ fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.SamplePar
     return p;
 }
 
-/// `q4z serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY]`
+/// `q4z serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N]`
 /// The API key may come from Q4Z_API_KEY instead (kept out of the process list).
+/// --sessions N: conversations kept at once (default 3), each with its own state, within
+/// half the RAM free after loading (at least one --ctx conversation; server/slots.zig).
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
@@ -47,6 +50,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var ascii_output = false;
     var read_timeout_s: u32 = 60;
     var queue_timeout_s: u32 = 600;
+    var n_sessions: usize = 3;
     var api_key: ?[]const u8 = if (std.c.getenv("Q4Z_API_KEY")) |k| std.mem.span(k) else null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -66,7 +70,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (i + 1 >= args.len) return usage;
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else return usage;
+        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else return usage;
     }
     if (saved.mode == .multi_gpu and gpu_spec.mode != .off) try out.print("q4z: the config asks for several GPUs; serve runs on one (GPU {d})\n", .{gpu_spec.ordinal});
     // default: where `q4z pull` puts the checkpoint
@@ -99,34 +103,31 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
 
     const pool = try qwen4.Pool.create(gpa, io, threads);
     defer pool.destroy();
-    var session = try qwen4.Session.init(gpa, &model, pool);
+    var settings: slots.Settings = .{ .pool = pool, .max_context = ctx };
     // --spec N: draft up to N tokens a step by prompt lookup, verified in one batched pass
     var lookup: qwen4.spec.Lookup = .{};
-    if (spec_n > 0) session.speculative = .{ .drafter = lookup.drafter(), .max_draft = spec_n };
-    defer session.deinit();
+    if (spec_n > 0) settings.speculative = .{ .drafter = lookup.drafter(), .max_draft = spec_n };
     // --mtp FILE: the MTP head drafts instead, --spec N tokens a round (default 2)
     var mtp: @import("gen.zig").Mtp = .{};
     defer mtp.deinit(gpa);
     if (mtp_path) |path| {
-        session.speculative = mtp.load(io, gpa, &model, pool, path, spec_n) catch |e| {
+        settings.speculative = mtp.load(io, gpa, &model, pool, path, spec_n) catch |e| {
             try err.print("q4z serve: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), qwen4.diag.last });
             try err.flush();
             return @backingInt(config.ExitCode.pack_invalid);
         };
     }
-    session.max_context = ctx;
     // long prompts' states go to ~/.q4z/cache, keyed to these weights and experts file
     var vh = std.hash.Wyhash.init(qwen4.xfile.fingerprint(&model));
     vh.update(xbytes[0..@min(xbytes.len, 4096)]);
-    session.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/.q4z/cache", .{home}), .variant = vh.final() };
-    session.st.gpu = gpu;
+    settings.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/.q4z/cache", .{home}), .variant = vh.final() };
+    settings.gpu = gpu;
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
-    session.st.dev = dev;
-    session.st.trunk = dev;
+    settings.dev = dev;
     if (ascii_output) {
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
-        session.output = try qwen4.RestrictedOutput.init(arena, allowed);
+        settings.output = try qwen4.RestrictedOutput.init(arena, allowed);
         try out.print("ascii-output: {d} of {d} tokens\n", .{ allowed.len, model.cfg.vocab_size });
         try out.flush();
     }
@@ -139,7 +140,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             break :blk null;
         };
     }
-    try out.print("q4z serve: {d} layers from {s}, {d} threads, context {d}{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, if (ascii_only) ", ASCII-only input" else "", if (vis != null) ", images on" else "" });
+    // after the vision encoder: what is free now is what the conversations can have
+    const budget = slots.defaultBudget(&model, ctx, n_sessions, slots.availableRam(io));
+    var sessions = try slots.Slots.init(gpa, &model, settings, n_sessions, budget);
+    defer sessions.deinit();
+    try out.print("q4z serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null) ", images on" else "" });
     try http.serve(gpa, .{
         .io = io,
         .max_tokens = 8192, // agents often send no limit; their replies run long
@@ -149,7 +154,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .api_key = if (api_key) |k| (if (k.len > 0) k else null) else null,
         .model_path = model_dir,
         .tensors_loaded = ckpt.map.count(),
-        .loaded_model = &session,
+        .slots = &sessions,
         .tokenizer = &tok,
         .chat = .{ .ascii_only = ascii_only },
         .vision = if (vis) |*v| v else null,
