@@ -66,6 +66,7 @@ pub const Session = struct {
         self.st.reset(self.model);
         self.history.clearRetainingCapacity();
         self.snap_tokens.clearRetainingCapacity(); // the caches it pointed into are gone
+        if (self.snap) |*sn| sn.release(); // and its KV pages with them
         self.img_hashes.clearRetainingCapacity();
         self.reused_tokens = 0;
     }
@@ -422,6 +423,25 @@ test "Session: greedy output is the argmax chain, and an extended prompt reuses 
         s.max_context = 8;
         break :blk s.generate(gpa, &longer, 4, null, .{});
     });
+}
+
+test "Session: forgetting a conversation frees its KV pages, the snapshot's too" {
+    const gpa = testing.allocator;
+    const pages = @import("../kv/pages.zig");
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const base = pages.live_bytes.load(.monotonic);
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    const a = try s.generate(gpa, &prompt, 6, null, .{});
+    defer gpa.free(a);
+    try testing.expect(pages.live_bytes.load(.monotonic) > base);
+    s.forget();
+    try testing.expectEqual(base, pages.live_bytes.load(.monotonic));
 }
 
 test "restricted tiny model matches full logits and masked greedy generation" {
