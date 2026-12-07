@@ -22,6 +22,7 @@ pub fn argmax(logits: []const f32) u32 {
 }
 
 pub fn sample(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, rnd: std.Random) !u32 {
+    if (logits.len == 0) return error.EmptyLogits;
     if (params.temperature <= 0.0) return argmax(logits);
 
     var cands: std.ArrayList(Candidate) = .empty;
@@ -138,6 +139,7 @@ fn selectTop(alloc: std.mem.Allocator, logits: []const f32, k: u32, min_logit: f
 /// Verify a point-mass proposal. Partition the target distribution into the
 /// proposed token and its complement, using a single uniform draw.
 pub fn verify(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, proposal: ?u32, rnd: std.Random) !u32 {
+    if (logits.len == 0) return error.EmptyLogits;
     if (proposal == null or params.temperature <= 0.0) return sample(alloc, logits, params, rnd);
 
     var cands: std.ArrayList(Candidate) = .empty;
@@ -207,6 +209,8 @@ test "NaN is masked, +inf wins, all-masked and tiny temperatures stay in range" 
         try std.testing.expectEqual(@as(u32, 0), try sample(a, &.{ -inf, nan, -inf }, p, prng.random()));
         try std.testing.expectEqual(@as(u32, 1), try verify(a, &.{ 3, inf, 0 }, p, 0, prng.random()));
     }
+    try std.testing.expectError(error.EmptyLogits, sample(a, &.{}, .{}, prng.random()));
+    try std.testing.expectError(error.EmptyLogits, verify(a, &.{}, .{ .temperature = 1 }, 0, prng.random()));
     // a denormal temperature makes 1/t infinite: greedy
     try std.testing.expectEqual(@as(u32, 1), try sample(a, &.{ 0, 5, 1 }, .{ .temperature = 1e-45, .top_p = 0.9 }, prng.random()));
 }
