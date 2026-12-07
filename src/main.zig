@@ -137,6 +137,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (std.mem.eql(u8, cmd, "vision-check")) return qwen4.vision_check.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "bench")) {
         if (args.len > 2 and std.mem.eql(u8, args[2], "gpu")) return qwen4.gpu_bench.run(arena, stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "experts")) return qwen4.expert_bench.run(io, arena, stdout);
