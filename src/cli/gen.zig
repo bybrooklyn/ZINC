@@ -15,7 +15,7 @@ fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
-/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--ascii-only | --no-ascii-only] [--ascii-output]`
+/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--spec N] [--mtp FILE] [--ascii-only | --no-ascii-only] [--ascii-output]`
 /// Greedy completion from the original safetensors weights or a ZIR package.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -32,7 +32,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var gpu_spec: gpu_opt.Spec = .{};
     var experts: ?[]const u8 = null;
     var ascii_output = false;
-    var spec_n: usize = 0;
+    var spec_n: ?usize = null;
     var mtp_path: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) {
@@ -55,6 +55,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else return 1;
         i += 2;
     }
+    if (spec_n == 0) mtp_path = null;
+    const lookup_depth = spec_n orelse if (mtp_path == null) engine.spec.default_lookup_depth else 0;
     // default: where `zn pull` puts the checkpoint
     const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
 
@@ -88,15 +90,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var mtp: Mtp = .{};
     defer mtp.deinit(gpa);
     if (mtp_path) |path| {
-        session.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n) catch |e| {
+        session.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n orelse 0) catch |e| {
             try out.print("zn gen: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
             try out.flush();
             return 4;
         };
     }
     // prompt lookup alone, or (ZINC_SPEC_TREE=1, greedy) as a second branch beside MTP's
-    if (spec_n > 0 and (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null)) {
-        session.lookup = try engine.spec.Lookup.init(gpa, spec_n, .{});
+    if (lookup_depth > 0 and (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null)) {
+        session.lookup = try engine.spec.Lookup.init(gpa, lookup_depth, .{});
     }
 
     const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return error.FileNotFound;
@@ -265,7 +267,7 @@ pub const Mtp = struct {
     }
 };
 
-test "gen --spec preserves tiny-model greedy bytes and accepts a draft" {
+test "gen defaults to lookup drafts and --spec 0 preserves plain greedy output" {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -293,13 +295,15 @@ test "gen --spec preserves tiny-model greedy bytes and accepts a draft" {
     defer plain.deinit();
     var speculative: std.Io.Writer.Allocating = .init(gpa);
     defer speculative.deinit();
-    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &args, &plain.writer));
-    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &(args ++ .{ "--spec", "4" }), &speculative.writer));
+    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &(args ++ .{ "--spec", "0" }), &plain.writer));
+    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &args, &speculative.writer));
 
     const profile = "\nprefill breakdown: ";
     const plain_end = std.mem.indexOf(u8, plain.written(), profile) orelse return error.MissingTiming;
     const spec_end = std.mem.indexOf(u8, speculative.written(), profile) orelse return error.MissingTiming;
     try testing.expectEqualSlices(u8, plain.written()[0..plain_end], speculative.written()[0..spec_end]);
+
+    try testing.expect(std.mem.indexOf(u8, plain.written(), "\nspeculative: ") == null);
 
     const accepted_key = " drafted, ";
     const stats = std.mem.indexOf(u8, speculative.written()[spec_end..], accepted_key) orelse return error.MissingSpecStats;
