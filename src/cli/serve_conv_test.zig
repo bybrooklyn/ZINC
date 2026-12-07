@@ -75,10 +75,16 @@ test "serve: SIGINT mid batched stream saves the conversation; a restart restore
             if (n <= 0) return error.StreamEndedEarly;
             try got.appendSlice(gpa, chunk[0..@intCast(n)]);
         }
+        { // listening: serve.pid names it
+            const said = try tmp.dir.readFileAlloc(io, "home/.zinc/serve.pid", gpa, .limited(64));
+            defer gpa.free(said);
+            try std.testing.expectEqual(pid, try std.fmt.parseInt(c.pid_t, std.mem.trim(u8, said, "\n"), 10));
+        }
         try std.testing.expectEqual(@as(c_int, 0), c.kill(pid, .INT));
         try readAll(gpa, s, &got);
         try std.testing.expect(std.mem.endsWith(u8, got.items, "data: [DONE]\n\n"));
         try std.testing.expectEqual(@as(?u8, 0), waitExit(pid, 5000));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "home/.zinc/serve.pid", .{}));
         const said = try tmp.dir.readFileAlloc(io, "child.log", gpa, .limited(1 << 20));
         defer gpa.free(said);
         try std.testing.expect(std.mem.indexOf(u8, said, ", batched") != null);
@@ -102,6 +108,15 @@ test "serve: SIGINT mid batched stream saves the conversation; a restart restore
         const s = st.connectWait(port);
         try std.testing.expect(s >= 0);
         defer _ = c.close(s);
+        { // another server on the taken port fails and leaves this one's serve.pid
+            const other = c.fork();
+            if (other == 0) st.child(home, root, port, log);
+            const code = waitExit(other, 20_000);
+            try std.testing.expect(code != null and code.? != 0);
+            const said = try tmp.dir.readFileAlloc(io, "home/.zinc/serve.pid", gpa, .limited(64));
+            defer gpa.free(said);
+            try std.testing.expectEqual(pid, try std.fmt.parseInt(c.pid_t, std.mem.trim(u8, said, "\n"), 10));
+        }
         const body = try std.fmt.allocPrint(gpa, "{{" ++ opts ++ "\"max_tokens\":2,\"messages\":[{s},{{\"role\":\"assistant\",\"content\":\"hh\"}},{{\"role\":\"user\",\"content\":\"{s}\"}}]}}", .{ user1, more });
         defer gpa.free(body);
         try send(s, body);

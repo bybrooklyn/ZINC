@@ -252,7 +252,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // for `zn status` / `zn stop` (a stale file is noticed and removed there)
     const data = try std.fmt.allocPrint(arena, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     std.Io.Dir.cwd().createDirPath(io, data) catch {};
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/serve.pid", .{data}), .data = try std.fmt.allocPrint(arena, "{d}\n", .{std.c.getpid()}) }) catch {};
+    // written once the port is ours (a second server that fails to bind leaves it alone)
+    const pid_file = try std.fmt.allocPrintSentinel(arena, "{s}/serve.pid", .{data}, 0);
     // Ctrl+C / SIGTERM from here on stop the server gracefully (sys/shutdown.zig)
     try shutdown.install();
     const clean = try http.serve(gpa, .{
@@ -261,6 +262,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .ui_bundle = bundle,
         .max_tokens = 8192, // agents often send no limit; their replies run long
         .port = port,
+        .pid_file = pid_file,
         .read_timeout_ms = read_timeout_s * 1000,
         .queue_timeout_ms = queue_timeout_s * 1000,
         .api_key = if (api_key) |k| (if (k.len > 0) k else null) else null,
@@ -294,6 +296,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         const left = sessions.saveAll();
         if (left > 0) try out.print("zn serve: {d} conversation(s) not saved (out of time)\n", .{left});
     }
+    _ = std.c.unlink(pid_file); // ours: only reached after a successful bind
     if (!clean) { // a reply still holds the model: skip the frees, the OS takes it all back
         try out.writeAll("zn serve: a request did not stop in time; exiting without cleanup\n");
         try out.flush();

@@ -34,6 +34,8 @@ pub const ServerConfig = struct {
     /// Chat UI files: a directory (`--ui`) wins over a bundle compiled in; neither, the built-in page.
     ui_dir: ?std.Io.Dir = null,
     ui_bundle: ?*const ui_embed.Bundle = null,
+    /// Written with our pid once listening (`zn status` / `zn stop`); the caller removes it.
+    pid_file: ?[:0]const u8 = null,
     model_path: ?[]const u8 = null,
     tensors_loaded: usize = 0,
     model_file_bytes: u64 = 0,
@@ -1705,6 +1707,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     if (std.c.listen(sock, 32) < 0) return error.ListenFailed;
 
     started_s.store(time(null), .monotonic);
+    if (cfg.pid_file) |p| writePid(p);
     try out.print("zn serve: listening on http://{d}.{d}.{d}.{d}:{d} (OpenAI /v1 + Anthropic /v1/messages)\n", .{
         cfg.host[0], cfg.host[1], cfg.host[2], cfg.host[3], cfg.port,
     });
@@ -1721,6 +1724,15 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
     _ = std.c.close(sock);
     sock_open = false;
     return drained(cfg.io, 1500);
+}
+
+fn writePid(path: [:0]const u8) void {
+    const f = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    if (f < 0) return;
+    defer _ = std.c.close(f);
+    var b: [24]u8 = undefined;
+    const s = std.fmt.bufPrint(&b, "{d}\n", .{std.c.getpid()}) catch return;
+    _ = std.c.write(f, s.ptr, s.len);
 }
 
 /// After a stop: whether every connection ended within `ms` (else the model is still in use).
