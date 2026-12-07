@@ -143,7 +143,10 @@ pub const Session = struct {
             if (stop_id) |s| {
                 if (next == s) break;
             }
-            try on_token(ctx, next);
+            on_token(ctx, next) catch |e| {
+                if (e == error.StopSequence) break; // the client's stop string: a normal end
+                return e;
+            };
             produced += 1;
             self.tokens_generated += 1;
             if (produced == budget) break;

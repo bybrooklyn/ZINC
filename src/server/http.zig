@@ -3,6 +3,7 @@ const stream_decoder = @import("../tok/stream_decoder.zig");
 const chat = @import("../tok/chat.zig");
 const tool_call = @import("tool_call.zig");
 const responses = @import("responses.zig");
+const stops = @import("stops.zig");
 const chat_resp = @import("../tok/chat_resp.zig");
 const bpe = @import("../tok/bpe.zig");
 const qwen4 = @import("../qwen4/model.zig");
@@ -428,6 +429,7 @@ const sampler = @import("../tok/sampler.zig");
 const ReqGenParams = struct {
     max_tokens: usize,
     sample: sampler.SampleParams,
+    stops: []const []const u8 = &.{}, // request stop strings (point into the request JSON)
 };
 
 fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize, default_sample: sampler.SampleParams) ReqGenParams {
@@ -484,24 +486,46 @@ fn checkConnection(fd: std.c.fd_t) !void {
     if (std.c.poll(&fds, fds.len, 0) > 0) return error.ClientDisconnected;
 }
 
-fn generateBuffered(fd: ?std.c.fd_t, lm: *qwen4.Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, sample: sampler.SampleParams) ![]u32 {
-    const socket = fd orelse return lm.generate(alloc, prompt, max_tokens, stop_id, sample);
-    try checkConnection(socket);
+fn generateBuffered(fd: ?std.c.fd_t, lm: *qwen4.Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, sample: sampler.SampleParams, tok: ?*const bpe.Tokenizer, stop_list: []const []const u8) ![]u32 {
     const Buffer = struct {
-        fd: std.c.fd_t,
+        fd: ?std.c.fd_t,
         alloc: std.mem.Allocator,
+        tok: ?*const bpe.Tokenizer,
+        filt: stops.StopFilter,
+        safe: std.ArrayList(u8) = .empty,
+        tmp: std.ArrayList(u8) = .empty,
         ids: std.ArrayList(u32) = .empty,
 
         fn onToken(self: *@This(), id: u32) !void {
-            try checkConnection(self.fd);
+            if (self.fd) |f| try checkConnection(f);
             try self.ids.append(self.alloc, id);
+            // with stop strings, watch the text and end at the first one
+            if (self.tok == null or self.filt.stops.len == 0) return;
+            self.tmp.clearRetainingCapacity();
+            try self.tok.?.appendDecodedToken(self.alloc, &self.tmp, id);
+            try self.filt.push(self.alloc, self.tmp.items, &self.safe);
+            if (self.filt.hit != null) return error.StopSequence;
         }
     };
-    var buffer = Buffer{ .fd = socket, .alloc = alloc };
+    if (fd) |f| try checkConnection(f);
+    var buffer = Buffer{ .fd = fd, .alloc = alloc, .tok = tok, .filt = .{ .stops = stop_list } };
     defer buffer.ids.deinit(alloc);
+    defer buffer.filt.deinit(alloc);
+    defer buffer.safe.deinit(alloc);
+    defer buffer.tmp.deinit(alloc);
     _ = try lm.generateStream(alloc, prompt, max_tokens, stop_id, sample, &buffer, Buffer.onToken);
-    try checkConnection(socket);
+    if (fd) |f| try checkConnection(f);
     return buffer.ids.toOwnedSlice(alloc);
+}
+
+/// `text` up to the earliest stop string (the stop string is not part of the reply).
+fn cutAtStop(text: []const u8, stop_list: []const []const u8) []const u8 {
+    var end = text.len;
+    for (stop_list) |st| {
+        if (st.len == 0) continue;
+        if (std.mem.indexOf(u8, text, st)) |i| end = @min(end, i);
+    }
+    return text[0..end];
 }
 
 const Response = struct { status: []const u8, content_type: []const u8, body: []u8 };
@@ -622,7 +646,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
 
         const body_off = std.mem.indexOf(u8, req, "\r\n\r\n");
         const req_body = if (body_off) |o| req[o + 4 ..] else "";
-        const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
+        var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
         var req_json = std.json.parseFromSlice(std.json.Value, alloc, req_body, .{}) catch null;
         defer if (req_json) |*j| j.deinit();
         var tools_arena = std.heap.ArenaAllocator.init(alloc);
@@ -630,22 +654,24 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         const req_root: ?std.json.ObjectMap = if (req_json) |j| (if (j.value == .object) j.value.object else null) else null;
         request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
+        var stop_buf: [stops.max_stops][]const u8 = undefined;
+        if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
 
         var usage: responses.Usage = .{};
         const raw_out = if (cfg.tokenizer) |tok| blk: {
             const prompt = try promptIds(alloc, tok, api, req_body, cfg.chat);
             defer alloc.free(prompt.ids);
             const stop_id = tok.special_to_id.get("<|im_end|>");
-            const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample);
+            const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample, tok, gp.stops);
             defer alloc.free(gen_ids);
             usage = .{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = gen_ids.len, .truncated = lm.truncated };
             reply_truncated = lm.truncated;
             const text = try tok.decode(alloc, gen_ids);
             defer alloc.free(text);
             // the prompt already opened the think block, so the reply starts inside it
-            break :blk try std.mem.concat(alloc, u8, &.{ if (prompt.thinking) "<think>" else "", text });
+            break :blk try std.mem.concat(alloc, u8, &.{ if (prompt.thinking) "<think>" else "", cutAtStop(text, gp.stops) });
         } else blk: {
-            const gen_ids = try generateBuffered(fd, lm, alloc, &.{1}, @min(gp.max_tokens, 16), null, gp.sample);
+            const gen_ids = try generateBuffered(fd, lm, alloc, &.{1}, @min(gp.max_tokens, 16), null, gp.sample, null, &.{});
             defer alloc.free(gen_ids);
             break :blk try std.fmt.allocPrint(alloc, "generated {d} tokens (pass --tokenizer tokenizer.json to decode text)<|im_end|>", .{gen_ids.len});
         };
@@ -692,11 +718,15 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
         em: Em,
         tok: *const bpe.Tokenizer,
         dec: stream_decoder.StreamDecoder,
+        filt: stops.StopFilter = .{ .stops = &.{} },
+        safe: std.ArrayList(u8) = .empty,
         fn onToken(self: *@This(), id: u32) !void {
             var tmp: std.ArrayList(u8) = .empty;
             defer tmp.deinit(self.em.alloc);
             try self.tok.appendDecodedToken(self.em.alloc, &tmp, id);
-            try self.dec.feed(tmp.items, &self.em, Em.onEvent);
+            try self.filt.push(self.em.alloc, tmp.items, &self.safe);
+            try self.dec.feed(self.safe.items, &self.em, Em.onEvent);
+            if (self.filt.hit != null) return error.StopSequence;
             try checkConnection(self.em.sink.?.fd);
         }
     };
@@ -704,13 +734,17 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
         .em = .{ .alloc = alloc, .sink = .{ .fd = fd }, .tools = request_tools, .namespaces = namespaces, .id = responses.newId(), .model = model_id },
         .tok = tok,
         .dec = stream_decoder.StreamDecoder.init(alloc),
+        .filt = .{ .stops = gp.stops },
     };
     defer live.em.deinit();
     defer live.dec.deinit();
+    defer live.filt.deinit(alloc);
+    defer live.safe.deinit(alloc);
     if (prompt.thinking) live.dec.mode = .thinking;
     try live.em.begin();
     const produced = try lm.generateStream(alloc, prompt.ids, gp.max_tokens, tok.special_to_id.get("<|im_end|>"), gp.sample, &live, Live.onToken);
     live.em.truncated = lm.truncated;
+    try live.dec.feed(live.filt.rest(), &live.em, Em.onEvent);
     try live.dec.flush(&live.em, Em.onEvent);
     const final = try live.em.finish(.{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = produced });
     alloc.free(final);
@@ -729,6 +763,8 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
         alloc: std.mem.Allocator,
         tok: *const bpe.Tokenizer,
         dec: stream_decoder.StreamDecoder,
+        filt: stops.StopFilter = .{ .stops = &.{} },
+        safe: std.ArrayList(u8) = .empty,
         tool_idx: usize = 0,
         fn onEvent(self: *@This(), ev: stream_decoder.Event) !void {
             var buf: std.ArrayList(u8) = .empty;
@@ -766,16 +802,21 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Session
             var tmp: std.ArrayList(u8) = .empty;
             defer tmp.deinit(self.alloc);
             try self.tok.appendDecodedToken(self.alloc, &tmp, id);
-            try self.dec.feed(tmp.items, self, onEvent);
+            try self.filt.push(self.alloc, tmp.items, &self.safe);
+            try self.dec.feed(self.safe.items, self, onEvent);
+            if (self.filt.hit != null) return error.StopSequence;
             try checkConnection(self.fd);
         }
     };
 
-    var ctx = LiveCtx{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.init(alloc) };
+    var ctx = LiveCtx{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.init(alloc), .filt = .{ .stops = gp.stops } };
+    defer ctx.filt.deinit(alloc);
+    defer ctx.safe.deinit(alloc);
     if (prompt.thinking) ctx.dec.mode = .thinking;
     defer ctx.dec.deinit();
     _ = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveCtx.onToken);
     reply_truncated = lm.truncated;
+    try ctx.dec.feed(ctx.filt.rest(), &ctx, LiveCtx.onEvent);
     try ctx.dec.flush(&ctx, LiveCtx.onEvent);
 
     const finish = if (ctx.tool_idx > 0) "tool_calls" else if (reply_truncated) "length" else "stop";
@@ -799,6 +840,8 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
         alloc: std.mem.Allocator,
         tok: *const bpe.Tokenizer,
         dec: stream_decoder.StreamDecoder,
+        filt: stops.StopFilter = .{ .stops = &.{} },
+        safe: std.ArrayList(u8) = .empty,
         block_idx: usize = 0,
         open: enum { none, thinking, text } = .none,
         saw_tool: bool = false,
@@ -865,20 +908,25 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *qwen4.Sess
             var tmp: std.ArrayList(u8) = .empty;
             defer tmp.deinit(self.alloc);
             try self.tok.appendDecodedToken(self.alloc, &tmp, id);
-            try self.dec.feed(tmp.items, self, onEvent);
+            try self.filt.push(self.alloc, tmp.items, &self.safe);
+            try self.dec.feed(self.safe.items, self, onEvent);
+            if (self.filt.hit != null) return error.StopSequence;
             try checkConnection(self.fd);
         }
     };
 
-    var ctx = LiveAnt{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.init(alloc) };
+    var ctx = LiveAnt{ .fd = fd, .alloc = alloc, .tok = tok, .dec = stream_decoder.StreamDecoder.init(alloc), .filt = .{ .stops = gp.stops } };
+    defer ctx.filt.deinit(alloc);
+    defer ctx.safe.deinit(alloc);
     if (prompt.thinking) ctx.dec.mode = .thinking;
     defer ctx.dec.deinit();
     const produced = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveAnt.onToken);
     reply_truncated = lm.truncated;
+    try ctx.dec.feed(ctx.filt.rest(), &ctx, LiveAnt.onEvent);
     try ctx.dec.flush(&ctx, LiveAnt.onEvent);
     try ctx.close();
 
-    const stop_reason = if (ctx.saw_tool) "tool_use" else if (reply_truncated) "max_tokens" else "end_turn";
+    const stop_reason = if (ctx.saw_tool) "tool_use" else if (reply_truncated) "max_tokens" else if (ctx.filt.hit != null) "stop_sequence" else "end_turn";
     var end_buf: [256]u8 = undefined;
     const end_msg = std.fmt.bufPrint(&end_buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{ stop_reason, produced }) catch return;
     try writeAll(fd, end_msg);
@@ -986,7 +1034,9 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
             reportChatFailure(fd, api.?, if (prompt.ids.len == 0) error.EmptyPrompt else error.ContextTooLong, false);
             return;
         }
-        const gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
+        var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
+        var stop_buf: [stops.max_stops][]const u8 = undefined;
+        if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
         // Both stream handlers write headers before any fallible generation work.
         (switch (api.?) {
             .openai => streamLiveOpenAi(fd, alloc, lm, tok, prompt, gp),

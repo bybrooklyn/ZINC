@@ -58,6 +58,9 @@ pub const State = struct {
     chunk_hook: ?Hook = null,
     /// Gather expert input statistics during prefill (q4z calib).
     calib: ?*Calib = null,
+    /// Skip routed experts whose (normalized) weight is below this in decode (0: off).
+    min_expert_w: f32 = 0,
+    experts_skipped: u64 = 0,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
     kv_f32: bool = false,
     /// Tokens per prefill chunk: more reads each expert fewer times but needs more scratch.

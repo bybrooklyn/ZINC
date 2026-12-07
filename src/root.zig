@@ -27,6 +27,7 @@ pub const stream_decoder = @import("tok/stream_decoder.zig");
 pub const sampler = @import("tok/sampler.zig");
 pub const http = @import("server/http.zig");
 pub const responses = @import("server/responses.zig");
+pub const stops = @import("server/stops.zig");
 pub const launch = @import("cli/launch.zig");
 pub const pull = @import("cli/pull.zig");
 pub const wizard = @import("cli/wizard.zig");

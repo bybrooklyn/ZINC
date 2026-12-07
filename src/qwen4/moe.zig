@@ -62,14 +62,30 @@ pub fn routed(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const
     const H = c.hidden_size;
     const I = c.moe_inter;
     const top_k = c.top_k;
-    const sel = st.moe_sel[0..top_k];
-    const wts = st.moe_w[0..top_k];
+    var sel = st.moe_sel[0..top_k];
+    var wts = st.moe_w[0..top_k];
     route(c, logits, sel, wts);
 
     if (st.trace) |tr| {
         if (tr.router) |r| {
             for (sel, 0..) |e, i| r[li * top_k + i] = e;
         }
+    }
+    // dynamic top-k: drop experts whose weight is below the threshold (fewer bytes read)
+    if (st.min_expert_w > 0) {
+        var kept: usize = 0;
+        var sum: f32 = 0;
+        for (sel, wts, 0..) |e, w, i| {
+            if (w < st.min_expert_w and !(i == 0 and kept == 0)) continue;
+            sel[kept] = e;
+            wts[kept] = w;
+            sum += w;
+            kept += 1;
+        }
+        st.experts_skipped += top_k - kept;
+        sel = sel[0..kept];
+        wts = wts[0..kept];
+        for (wts) |*w| w.* /= sum;
     }
 
     const q = !st.bf16_experts and m.q_gate_up != null;
@@ -99,7 +115,7 @@ pub fn routed(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const
             xs[i] = x;
             ys[i] = st.moe_gu[i * 2 * I ..][0 .. 2 * I];
         }
-        matmat.several(pool, ws[0..top_k], xs[0..top_k], ys[0..top_k]);
+        matmat.several(pool, ws[0..sel.len], xs[0..sel.len], ys[0..sel.len]);
         for (sel, 0..) |e, i| {
             const g = ys[i];
             for (g[0..I], g[I..]) |*a, u| a.* = silu(a.*) * u;
@@ -107,7 +123,7 @@ pub fn routed(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const
             xs[i] = g[0..I];
             ys[i] = st.moe_y[i * H ..][0..H];
         }
-        matmat.several(pool, ws[0..top_k], xs[0..top_k], ys[0..top_k]);
+        matmat.several(pool, ws[0..sel.len], xs[0..sel.len], ys[0..sel.len]);
         for (wts, 0..) |wt, i| axpy(wt, ys[i], out);
     } else for (sel, wts) |e, wt| {
         if (q) st.qmatvec(m.q_gate_up.?.rowsView(e * 2 * I, 2 * I), x, gu) else st.matvec(m.gate_up.rowsView(e * 2 * I, 2 * I), x, gu);

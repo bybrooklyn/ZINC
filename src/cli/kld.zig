@@ -80,6 +80,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     st.dev = dev;
+    if (std.c.getenv("Q4Z_MIN_EXPERT_W")) |v| st.min_expert_w = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
 
     const V = model.cfg.vocab_size;
     if (saving) {
@@ -126,6 +127,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     }
     try out.writeAll("\n");
     try rep.print(out);
+    if (st.min_expert_w > 0) try out.print("experts skipped below weight {d}: {d} of {d} ({d:.1}%)\n", .{ st.min_expert_w, st.experts_skipped, (hdr.tokens - 1) * model.cfg.numLayers() * model.cfg.top_k, 100.0 * @as(f64, @floatFromInt(st.experts_skipped)) / @as(f64, @floatFromInt((hdr.tokens - 1) * model.cfg.numLayers() * model.cfg.top_k)) });
     try out.flush();
     return 0;
 }
