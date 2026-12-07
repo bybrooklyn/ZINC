@@ -227,6 +227,9 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal: ?*co
     const imp_dn = try gpa.alloc(f32, l.inter);
     defer gpa.free(imp_dn);
     var tot: Totals = .{};
+    // writes of one expert overlap the quantization of the next
+    var aw: AsyncSink(@TypeOf(sink.*)) = .{ .gpa = gpa, .inner = sink };
+    defer aw.deinit();
     for (model.layers, 0..) |*layer, li| {
         var lt: Totals = .{};
         for (0..l.experts) |e| {
@@ -240,10 +243,11 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal: ?*co
             }
             lt.gate_up.add(quantExpert(pool, layer.moe.gate_up, e * I2, I2, 3, if (cal != null) imp_gu else null, gu_d, gu_s));
             lt.down.add(quantExpert(pool, layer.moe.down, e * l.hidden, l.hidden, 4, if (cal != null) imp_dn else null, dn_d, dn_s));
-            try sink.put(l.guPlanesAt(li, e), gu_d);
-            try sink.put(l.guScalesAt(li, e), std.mem.sliceAsBytes(gu_s));
-            try sink.put(l.dnDataAt(li, e), dn_d);
-            try sink.put(l.dnScalesAt(li, e), std.mem.sliceAsBytes(dn_s));
+            try aw.put(l.guPlanesAt(li, e), gu_d);
+            try aw.put(l.guScalesAt(li, e), std.mem.sliceAsBytes(gu_s));
+            try aw.put(l.dnDataAt(li, e), dn_d);
+            try aw.put(l.dnScalesAt(li, e), std.mem.sliceAsBytes(dn_s));
+            try aw.commit();
             if (release) {
                 layer.moe.gate_up.rowsView(e * I2, I2).dontNeed();
                 layer.moe.down.rowsView(e * l.hidden, l.hidden).dontNeed();
@@ -256,6 +260,7 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal: ?*co
             try w.flush();
         }
     }
+    try aw.finish();
     const h: Header = .{ .fingerprint = xfile.fingerprint(model), .layers = @intCast(l.layers), .experts = @intCast(l.experts), .hidden = @intCast(l.hidden), .inter = @intCast(l.inter) };
     try sink.put(0, std.mem.asBytes(&h));
     return tot;
@@ -538,4 +543,92 @@ test "experts split into row ranges give exactly the whole-matrix result" {
             try std.testing.expectEqualSlices(f32, &want, &got);
         }
     }
+}
+
+/// Wraps a sink so the file writes of one expert run on a thread while the next expert is
+/// quantized: put() copies, commit() hands the expert's pieces over (after the previous
+/// expert's writes finished), finish() waits for the last.
+pub fn AsyncSink(comptime S: type) type {
+    return struct {
+        const Self = @This();
+        const Piece = struct { at: usize, off: usize, len: usize };
+        gpa: std.mem.Allocator,
+        inner: *S,
+        bytes: [2]std.ArrayList(u8) = .{ .empty, .empty },
+        pieces: [2]std.ArrayList(Piece) = .{ .empty, .empty },
+        cur: usize = 0,
+        thread: ?std.Thread = null,
+        failed: ?anyerror = null,
+
+        pub fn deinit(s: *Self) void {
+            s.finish() catch {};
+            for (&s.bytes, &s.pieces) |*b, *p| {
+                b.deinit(s.gpa);
+                p.deinit(s.gpa);
+            }
+        }
+
+        pub fn put(s: *Self, at: usize, data: []const u8) !void {
+            const b = &s.bytes[s.cur];
+            try s.pieces[s.cur].append(s.gpa, .{ .at = at, .off = b.items.len, .len = data.len });
+            try b.appendSlice(s.gpa, data);
+        }
+
+        fn write(s: *Self, which: usize) void {
+            for (s.pieces[which].items) |p| {
+                s.inner.put(p.at, s.bytes[which].items[p.off..][0..p.len]) catch |e| {
+                    s.failed = e;
+                    return;
+                };
+            }
+        }
+
+        pub fn commit(s: *Self) !void {
+            try s.wait();
+            s.thread = try std.Thread.spawn(.{}, write, .{ s, s.cur });
+            s.cur ^= 1;
+            s.bytes[s.cur].clearRetainingCapacity();
+            s.pieces[s.cur].clearRetainingCapacity();
+        }
+
+        fn wait(s: *Self) !void {
+            if (s.thread) |t| t.join();
+            s.thread = null;
+            if (s.failed) |e| return e;
+        }
+
+        pub fn finish(s: *Self) !void {
+            try s.wait();
+        }
+    };
+}
+
+test "the async sink writes the same bytes as writing directly" {
+    const gpa = std.testing.allocator;
+    const want = try gpa.alloc(u8, 1 << 16);
+    defer gpa.free(want);
+    const got = try gpa.alloc(u8, 1 << 16);
+    defer gpa.free(got);
+    @memset(want, 0);
+    @memset(got, 0);
+    var direct: MemSink = .{ .bytes = want };
+    var inner: MemSink = .{ .bytes = got };
+    var s: AsyncSink(MemSink) = .{ .gpa = gpa, .inner = &inner };
+    defer s.deinit();
+    var prng = std.Random.DefaultPrng.init(4);
+    const rnd = prng.random();
+    var data: [700]u8 = undefined;
+    for (0..60) |round| {
+        for (0..4) |_| { // an expert's four pieces
+            const n = rnd.intRangeAtMost(usize, 1, data.len);
+            const at = rnd.uintLessThan(usize, want.len - n);
+            rnd.bytes(data[0..n]);
+            try direct.put(at, data[0..n]);
+            try s.put(at, data[0..n]);
+        }
+        if (round % 2 == 0) try s.commit();
+    }
+    try s.commit();
+    try s.finish();
+    try std.testing.expectEqualSlices(u8, want, got);
 }
