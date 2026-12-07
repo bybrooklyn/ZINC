@@ -184,15 +184,14 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     try out.print("  {s}memlock limit   {s}\n", .{ mark(lock_ok), if (lock_ok) "high enough to lock the experts" else "too low: experts are copied into RAM at start (6 s) instead of locked" });
     if (!lock_ok) try out.print("  {s}raise it: add `{s} - memlock 16777216` (16 GiB, in KiB) to /etc/security/limits.conf, log in again{s}\n", .{ dim, std.mem.span(std.c.getenv("USER") orelse "you"), reset });
 
-    // context: the model handles 1M tokens natively; the KV cache costs RAM per token
-    try out.print("\n{s}Context length{s} {s}(native up to 1M tokens; the KV cache takes 20 KiB of RAM a token, on top of the model){s}\n", .{ cyan, reset, dim, reset });
+    // context: the model handles 1M tokens natively; the limit is a cap, KV grows as used
+    try out.print("\n{s}Context limit{s} {s}(native 1M; a cap, nothing reserved: KV takes 20 KiB of RAM a token, ~6 KiB as NVFP4 past 128K when RAM runs short){s}\n", .{ cyan, reset, dim, reset });
     const opts = [_]usize{ 32768, 131072, 262144, 1048576 };
     const spare = @max(0, ram_gib - 13 - 6); // experts and the rest of the system
-    var best: usize = 0;
+    const best: usize = opts.len - 1; // the cap: a long conversation fails cleanly, never swaps
     for (opts, 0..) |n, i| {
         const gib = @as(f64, @floatFromInt(n * kv_bytes_per_token)) / (1 << 30);
-        if (gib <= spare / 2) best = i; // half of what is spare: a desktop needs room too
-        try out.print("    [{d}] {d:>7} tokens  {d:>5.1} GiB{s}\n", .{ i + 1, n, gib, if (gib > spare) "  (more than this machine can spare)" else "" });
+        try out.print("    [{d}] {d:>7} tokens  {d:>5.1} GiB at full length{s}\n", .{ i + 1, n, gib, if (gib > spare) "  (more than this machine can spare in BF16)" else "" });
     }
     try out.print("Choose [1-4] (Enter = {d}): ", .{best + 1});
     try out.flush();
@@ -309,7 +308,7 @@ test "setup with no terminal and no model: no downloads, not ready" {
     defer _ = std.c.close(fd);
     var log: std.Io.Writer.Allocating = .init(a);
     const ctx = try run(io, a, .{ .fd = fd }, dir, dir, 32, &log.writer);
-    try std.testing.expectEqual(@as(usize, 262144), ctx); // the default for 32 GiB
+    try std.testing.expectEqual(@as(usize, 1 << 20), ctx); // the default: 1M
     try std.testing.expect(!try smokeTest(io, a, dir, &log.writer));
     const t = log.written();
     try std.testing.expect(std.mem.indexOf(u8, t, "no terminal to ask on") != null);

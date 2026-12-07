@@ -41,10 +41,13 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
     return p;
 }
 
-/// `zn serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar]`
+/// `zn serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar]`
 /// The API key may come from ZINC_API_KEY instead (kept out of the process list).
+/// --ctx N: the context cap (default 1M); nothing is reserved for it, KV grows in pages.
+/// --kv-nvfp4-after N: a conversation past N tokens (default 128K) whose BF16 KV would not
+/// fit in free RAM switches to NVFP4 (engine/kv_room.zig); never: refuse instead.
 /// --sessions N: conversations kept at once (default 3), each with its own state, within
-/// half the RAM free after loading (at least one --ctx conversation; server/slots.zig).
+/// half the RAM free after loading (server/slots.zig).
 /// Their requests decode together in one batch (server/scheduler.zig), drafts included.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = @backingInt(config.ExitCode.usage);
@@ -53,7 +56,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     var port: u16 = @import("running.zig").servePort(io, arena, home); // ZINC_PORT, config.json
     var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
-    var ctx: usize = 32768;
+    var ctx: usize = 1 << 20;
     const saved = wizard.loadDeviceConfig(io, home);
     var ascii_only = saved.ascii_only;
     if (saved.ctx > 0) ctx = saved.ctx; // chosen in the wizard; --ctx overrides
@@ -90,7 +93,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (i + 1 >= args.len) return usage;
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, engine.image.min_pixels, engine.image.max_pixels) else return usage;
+        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, engine.image.min_pixels, engine.image.max_pixels) else return usage;
     }
     if (spec_n == 0) mtp_path = null;
     const lookup_depth = spec_n orelse if (mtp_path == null) engine.spec.default_lookup_depth else 0;

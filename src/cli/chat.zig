@@ -19,7 +19,8 @@ const running = @import("running.zig");
 
 pub const usage_text =
     \\usage: zn chat [--local] [--model DIR] [--experts FILE|none] [--gpu auto|off|N] [--threads N]
-    \\               [--ctx N] [--mtp FILE [--spec N]] [--system TEXT] [--think on|off|low|high|xhigh]
+    \\               [--ctx N] [--kv-nvfp4-after N|never]
+    \\               [--mtp FILE [--spec N]] [--system TEXT] [--think on|off|low|high|xhigh]
     \\               [--temp T] [--top-p P] [--top-k K] [--seed N] [--max-tokens N]
     \\               [--prompt TEXT [--image FILE]] [--show-thinking] [--no-color] [--ascii-only]
     \\  With --prompt, or with stdin piped, it prints one reply and exits (piped stdin is
@@ -34,7 +35,7 @@ const Opts = struct {
     experts: ?[]const u8 = null,
     gpu: gpu_opt.Spec = .{},
     threads: usize = 1,
-    ctx: usize = 32768,
+    ctx: usize = 1 << 20, // a cap: KV grows as used
     mtp: ?[]const u8 = null,
     spec: usize = 0,
     prompt: ?[]const u8 = null,
@@ -89,7 +90,7 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
             continue;
         }
         o.local = true; // the rest configure the engine
-        if (std.mem.eql(u8, a, "--gpu")) o.gpu = gpu_opt.Spec.parse(v) orelse return null else if (std.mem.eql(u8, a, "--threads")) o.threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return null) else if (std.mem.eql(u8, a, "--ctx")) o.ctx = std.fmt.parseInt(usize, v, 10) catch return null else if (std.mem.eql(u8, a, "--spec")) o.spec = std.fmt.parseInt(usize, v, 10) catch return null else return null;
+        if (std.mem.eql(u8, a, "--gpu")) o.gpu = gpu_opt.Spec.parse(v) orelse return null else if (std.mem.eql(u8, a, "--threads")) o.threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return null) else if (std.mem.eql(u8, a, "--ctx")) o.ctx = std.fmt.parseInt(usize, v, 10) catch return null else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return null else if (std.mem.eql(u8, a, "--spec")) o.spec = std.fmt.parseInt(usize, v, 10) catch return null else return null;
     }
     return o;
 }
@@ -136,6 +137,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     }
 
     const model_dir = o.dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
+    engine.placement.want.ctx = o.ctx;
     var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, model_dir, &ckpt, log) catch {
         try log.flush();
