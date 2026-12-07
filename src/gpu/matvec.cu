@@ -1289,3 +1289,277 @@ extern "C" __global__ void k_moe_out(float *streams, const float *y, const float
     unsigned j = i % H;
     streams[i] += 2.f * sigm(raw[i / H] / hc) * (y[j] + sigm(scale[0]) * shy[j]);
 }
+
+// ===== Decode attention core on the GPU (src/qwen4/attn_dev.zig) =====
+// Norms, rope and the indexer use _rn ops in the CPU's order, so the index keys, scores
+// and selected groups match attn.zig bit for bit. meta: [0] n_tok (u32), [4..] cos, sin
+// (this token), cos2, sin2 (the open group's first token), rot/2 floats each.
+
+__device__ __forceinline__ unsigned short ad_bf16(float f) {
+    unsigned b = __float_as_uint(f);
+    return (unsigned short)((b + 0x7fffu + ((b >> 16) & 1u)) >> 16);
+}
+
+__device__ __forceinline__ float ad_f32(unsigned short b) { return __uint_as_float((unsigned)b << 16); }
+
+// y = rmsNorm(x, w), then y[0..rot) rotated (math.rmsNorm, math.rotate); y in shared memory.
+__device__ void ad_norm_rope(const float *x, const float *w, float *y, unsigned n, unsigned rot, float eps,
+                             const float *cs, const float *sn) {
+    __shared__ float inv;
+    if (threadIdx.x == 0) {
+        float ss = 0.f;
+        for (unsigned i = 0; i < n; i++) ss = __fadd_rn(ss, __fmul_rn(x[i], x[i]));
+        inv = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, (float)n), eps)));
+    }
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) y[i] = __fmul_rn(__fmul_rn(x[i], inv), w[i]);
+    __syncthreads();
+    unsigned half = rot / 2;
+    for (unsigned i = threadIdx.x; i < half; i += blockDim.x) {
+        float a = y[i], b = y[i + half];
+        y[i] = __fsub_rn(__fmul_rn(a, cs[i]), __fmul_rn(b, sn[i]));
+        y[i + half] = __fadd_rn(__fmul_rn(b, cs[i]), __fmul_rn(a, sn[i]));
+    }
+    __syncthreads();
+}
+
+// One block a head: q heads, k heads (K and V rows into the cache), index queries, then the
+// open group (closed into a key when full). proj is [qg 2q_dim | k | v | iq ih*D | ik D];
+// norms [q hd | k hd | iq D | ik D]; stage gets [K row | V row | group | tail] for the host.
+extern "C" __global__ void __launch_bounds__(256) k_attn_prep(float *proj, float *q, unsigned short *K, unsigned short *V,
+    float *groups, float *tail, unsigned *stage, const unsigned *meta, const float *norms, unsigned nh, unsigned nkv,
+    unsigned hd, unsigned rot, unsigned ih, unsigned D, unsigned gsz, float eps) {
+    __shared__ float y[1024];
+    unsigned b = blockIdx.x, n_tok = meta[0], pos = n_tok - 1, r2 = rot / 2;
+    const float *cs = (const float *)meta + 4, *sn = cs + r2;
+    unsigned qd = nh * hd, kvd = nkv * hd;
+    float *kp = proj + 2 * qd, *vp = kp + kvd, *iq = vp + kvd;
+    if (b < nh) {
+        ad_norm_rope(proj + b * 2 * hd, norms, y, hd, rot, eps, cs, sn);
+        for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) q[b * hd + i] = y[i];
+    } else if (b < nh + nkv) {
+        unsigned h = b - nh;
+        ad_norm_rope(kp + h * hd, norms + hd, y, hd, rot, eps, cs, sn);
+        unsigned short *ks = (unsigned short *)stage, *vs = ks + kvd;
+        for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
+            unsigned short kb = ad_bf16(y[i]), vb = ad_bf16(vp[h * hd + i]);
+            K[(size_t)pos * kvd + h * hd + i] = kb;
+            V[(size_t)pos * kvd + h * hd + i] = vb;
+            ks[h * hd + i] = kb;
+            vs[h * hd + i] = vb;
+        }
+    } else if (b < nh + nkv + ih) {
+        float *x = iq + (b - nh - nkv) * D;
+        ad_norm_rope(x, norms + 2 * hd, y, D, rot, eps, cs, sn);
+        for (unsigned i = threadIdx.x; i < D; i += blockDim.x) x[i] = y[i];
+    } else {
+        const float *ik = iq + ih * D;
+        float *sg = (float *)stage + kvd, *st = sg + D;
+        for (unsigned i = threadIdx.x; i < D; i += blockDim.x) tail[i] = __fadd_rn(tail[i], ik[i]);
+        __syncthreads();
+        if (n_tok % gsz == 0) {
+            float inv_g = __fdiv_rn(1.f, (float)gsz);
+            for (unsigned i = threadIdx.x; i < D; i += blockDim.x) tail[i] = __fmul_rn(tail[i], inv_g);
+            __syncthreads();
+            ad_norm_rope(tail, norms + 2 * hd + D, y, D, rot, eps, cs + 2 * r2, sn + 2 * r2);
+            for (unsigned i = threadIdx.x; i < D; i += blockDim.x) {
+                groups[(size_t)(n_tok / gsz - 1) * D + i] = y[i];
+                sg[i] = y[i];
+                tail[i] = 0.f;
+            }
+            __syncthreads();
+        }
+        for (unsigned i = threadIdx.x; i < D; i += blockDim.x) st[i] = tail[i];
+    }
+}
+
+// Indexer score of each closed group (indexer.scoreGroups' sums); nothing under budget.
+extern "C" __global__ void __launch_bounds__(256) k_attn_score(const float *groups, const float *iq, const unsigned *meta,
+    float *scores, unsigned ih, unsigned D, unsigned gsz, unsigned kb, float inv_sqrt_d) {
+    __shared__ float sq[1024];
+    unsigned ng = meta[0] / gsz;
+    if (ng <= kb) return;
+    for (unsigned i = threadIdx.x; i < ih * D; i += blockDim.x) sq[i] = iq[i];
+    __syncthreads();
+    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= ng) return;
+    const float *key = groups + (size_t)g * D;
+    float sum = 0.f;
+    for (unsigned h = 0; h < ih; h++) {
+        float d = 0.f;
+        for (unsigned i = 0; i < D; i++) d = __fadd_rn(d, __fmul_rn(sq[h * D + i], key[i]));
+        sum = __fadd_rn(sum, fmaxf(d, 0.f));
+    }
+    scores[g] = __fmul_rn(sum, inv_sqrt_d);
+}
+
+// Bits that order as the floats do (+0 and -0 as one).
+__device__ __forceinline__ unsigned ad_ord(float f) {
+    unsigned u = __float_as_uint(f == 0.f ? 0.f : f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Exclusive count of flag over the block's threads before this one; *total the whole count.
+__device__ unsigned ad_scan(bool flag, unsigned *ws, unsigned *total) {
+    unsigned lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    unsigned m = __ballot_sync(0xffffffffu, flag);
+    if (lane == 0) ws[w] = __popc(m);
+    __syncthreads();
+    if (w == 0) {
+        unsigned v = lane < (blockDim.x >> 5) ? ws[lane] : 0, x = v;
+        for (unsigned o = 1; o < 32; o <<= 1) {
+            unsigned t = __shfl_up_sync(0xffffffffu, x, o);
+            if (lane >= o) x += t;
+        }
+        ws[lane] = x - v;
+        if (lane == 31) ws[32] = x;
+    }
+    __syncthreads();
+    unsigned r = ws[w] + __popc(m & ((1u << lane) - 1));
+    *total = ws[32];
+    __syncthreads();
+    return r;
+}
+
+// The top kb groups by score, ties to the lower index, ascending (math.selectTopK); every
+// group when under budget. One block: radix select of the kb-th score, then an ordered pass.
+extern "C" __global__ void __launch_bounds__(1024) k_attn_topk(const float *scores, const unsigned *meta, unsigned *sel,
+    unsigned gsz, unsigned kb) {
+    __shared__ unsigned hist[256], ws[33], s_need, s_pre;
+    unsigned n = meta[0] / gsz, tid = threadIdx.x;
+    if (n <= kb) {
+        for (unsigned i = tid; i < n; i += blockDim.x) sel[i] = i;
+        return;
+    }
+    unsigned pre = 0, mask = 0, need = kb;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        for (unsigned i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (unsigned i = tid; i < n; i += blockDim.x) {
+            unsigned k = ad_ord(scores[i]);
+            if ((k & mask) == pre) atomicAdd(&hist[(k >> sh) & 255], 1);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned cum = 0, d = 255;
+            for (; d > 0; d--) {
+                if (cum + hist[d] >= need) break;
+                cum += hist[d];
+            }
+            s_need = need - cum;
+            s_pre = pre | (d << sh);
+        }
+        __syncthreads();
+        need = s_need;
+        pre = s_pre;
+        mask |= 255u << sh;
+        __syncthreads();
+    }
+    unsigned out = 0, eq_seen = 0;
+    for (unsigned base = 0; base < n; base += blockDim.x) {
+        unsigned i = base + tid, k = i < n ? ad_ord(scores[i]) : 0, eq_tot, tk_tot;
+        bool gt = i < n && k > pre, eq = i < n && k == pre;
+        unsigned er = ad_scan(eq, ws, &eq_tot);
+        bool take = gt || (eq && eq_seen + er < need);
+        unsigned tr = ad_scan(take, ws, &tk_tot);
+        if (take) sel[out + tr] = i;
+        out += tk_tot;
+        eq_seen += eq_tot;
+    }
+}
+
+// Online-softmax attention of query head blockIdx.x over visible tokens [y*chunk, +chunk):
+// the selected groups' tokens, then the open tail. Writes (max, sum, acc[hd]) to part.
+extern "C" __global__ void __launch_bounds__(128) k_attn_attend(const float *q, const unsigned short *K, const unsigned short *V,
+    const unsigned *sel, const unsigned *meta, float *part, unsigned nh, unsigned nkv, unsigned hd, unsigned gsz,
+    unsigned kb, unsigned chunk, float scale) {
+    __shared__ float sm[4], sl[4], sacc[4][256];
+    unsigned h = blockIdx.x, s = blockIdx.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    unsigned n_tok = meta[0], ng = n_tok / gsz, ns = min(ng, kb), ts = ng * gsz, nsg = ns * gsz;
+    unsigned nvis = nsg + n_tok - ts, kvd = nkv * hd, E = hd / 32;
+    size_t col = (size_t)(h / (nh / nkv)) * hd + lane * E;
+    float qr[8], acc[8], m = -INFINITY, l = 0.f;
+#pragma unroll
+    for (unsigned e = 0; e < 8; e++) {
+        qr[e] = e < E ? q[h * hd + lane * E + e] : 0.f;
+        acc[e] = 0.f;
+    }
+    unsigned j1 = min(nvis, (s + 1) * chunk);
+    for (unsigned j = s * chunk + w; j < j1; j += 4) {
+        unsigned t = j < nsg ? sel[j / gsz] * gsz + j % gsz : ts + j - nsg;
+        const unsigned short *kr = K + (size_t)t * kvd + col, *vr = V + (size_t)t * kvd + col;
+        float kf[8], vf[8];
+        if (E == 8) {
+            uint4 a = *(const uint4 *)kr, b = *(const uint4 *)vr;
+            unsigned ka[4] = {a.x, a.y, a.z, a.w}, va[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                kf[2 * e] = __uint_as_float(ka[e] << 16);
+                kf[2 * e + 1] = __uint_as_float(ka[e] & 0xffff0000u);
+                vf[2 * e] = __uint_as_float(va[e] << 16);
+                vf[2 * e + 1] = __uint_as_float(va[e] & 0xffff0000u);
+            }
+        } else {
+#pragma unroll
+            for (unsigned e = 0; e < 8; e++) {
+                kf[e] = e < E ? ad_f32(kr[e]) : 0.f;
+                vf[e] = e < E ? ad_f32(vr[e]) : 0.f;
+            }
+        }
+        float d = 0.f;
+#pragma unroll
+        for (unsigned e = 0; e < 8; e++) d += qr[e] * kf[e];
+        for (unsigned o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        d *= scale;
+        float mn = fmaxf(m, d), c = m == -INFINITY ? 0.f : expf(m - mn), p = expf(d - mn);
+        l = l * c + p;
+#pragma unroll
+        for (unsigned e = 0; e < 8; e++) acc[e] = acc[e] * c + p * vf[e];
+        m = mn;
+    }
+    if (lane == 0) {
+        sm[w] = m;
+        sl[w] = l;
+    }
+#pragma unroll
+    for (unsigned e = 0; e < 8; e++)
+        if (e < E) sacc[w][lane * E + e] = acc[e];
+    __syncthreads();
+    float M = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+    float *o = part + ((size_t)h * gridDim.y + s) * (hd + 2);
+    for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
+        float a = 0.f;
+        for (unsigned k = 0; k < 4; k++)
+            if (sl[k] > 0.f) a += sacc[k][i] * expf(sm[k] - M);
+        o[2 + i] = a;
+    }
+    if (threadIdx.x == 0) {
+        float L = 0.f;
+        for (unsigned k = 0; k < 4; k++)
+            if (sl[k] > 0.f) L += sl[k] * expf(sm[k] - M);
+        o[0] = M;
+        o[1] = L;
+    }
+}
+
+// Merge each head's splits and gate: out = (sum of weighted V / sum of weights) * sigmoid(gate).
+extern "C" __global__ void k_attn_combine(const float *part, const float *proj, float *out, unsigned splits, unsigned hd) {
+    unsigned h = blockIdx.x;
+    const float *p = part + (size_t)h * splits * (hd + 2);
+    float M = -INFINITY;
+    for (unsigned s = 0; s < splits; s++)
+        if (p[s * (hd + 2) + 1] > 0.f) M = fmaxf(M, p[s * (hd + 2)]);
+    for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
+        float L = 0.f, a = 0.f;
+        for (unsigned s = 0; s < splits; s++) {
+            const float *ps = p + s * (hd + 2);
+            if (ps[1] > 0.f) {
+                float c = expf(ps[0] - M);
+                L += ps[1] * c;
+                a += ps[2 + i] * c;
+            }
+        }
+        float g = proj[h * 2 * hd + hd + i];
+        out[h * hd + i] = a / L * (1.f / (1.f + expf(-g)));
+    }
+}
