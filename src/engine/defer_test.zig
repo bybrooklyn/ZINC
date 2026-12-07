@@ -48,6 +48,9 @@ test "expert deferral is the same run to run, whatever its threads, and lands wh
     // summed in another order, which now and then flips a near-tied route: far below
     // deferral's own change (the wrong layer's inject weights or dropped weights are not)
     try testing.expect(gs[0] < ga[0] / 20);
+    var w0: f32 = 0; // the first token, before any route can flip: rounding only (2e-7)
+    for (off[0..320], s[0..320]) |x, y| w0 = @max(w0, @abs(x - y) / (1 + @abs(x)));
+    try testing.expect(w0 < 1e-5);
     try testing.expect(!gpu.failed);
 }
 

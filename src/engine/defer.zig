@@ -1,6 +1,6 @@
 //! Expert deferral (KTransformers, SOSP'25; docs/24): a layer's lowest-weight routed experts
-//! (ZINC_DEFER=k of them, or those under ZINC_DEFER_MINW=x; at least 2 stay) run on the
-//! pool's idle workers (defer_run.zig) while the GPU runs the next layer. Their weighted sum
+//! (ZINC_DEFER=k of them, or those under ZINC_DEFER_MINW=x; at least 2 stay) run on threads
+//! of their own (defer_run.zig) while the GPU runs the next layer. Their weighted sum
 //! lands at the end of that layer's MoE block, with its own layer's inject weights: it reaches
 //! the input of layer L+2, as the paper's "k+2", so the CPU never holds up the next trunk.
 //! Lossy, deterministic. Not in the last layer, resident layers, verify rounds or prefill.
@@ -35,13 +35,13 @@ pub const Defer = struct {
     deferred: u64 = 0,
     routed: u64 = 0,
 
-    /// ZINC_DEFER=k, ZINC_DEFER_MINW=x, ZINC_DEFER_THREADS=n (default 0: the pool's idle
-    /// workers); null when off.
+    /// ZINC_DEFER=k, ZINC_DEFER_MINW=x, ZINC_DEFER_THREADS=n (default 2; 0: the pool's idle
+    /// workers, though the next Pool.run then waits for them); null when off.
     pub fn fromEnv(gpa: std.mem.Allocator) !?*Defer {
         const k = envInt("ZINC_DEFER") orelse 0;
         const mw: f32 = if (std.c.getenv("ZINC_DEFER_MINW")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
         if (k == 0 and mw <= 0) return null;
-        return try create(gpa, k, mw, envInt("ZINC_DEFER_THREADS") orelse 0);
+        return try create(gpa, k, mw, envInt("ZINC_DEFER_THREADS") orelse 2);
     }
 
     pub fn create(gpa: std.mem.Allocator, k: usize, minw: f32, threads: usize) !*Defer {
