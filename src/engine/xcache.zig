@@ -115,6 +115,7 @@ pub const XCache = struct {
     /// At the start of a token: refill the budget of fills.
     pub fn beginToken(x: *XCache) void {
         x.fills_left = fills_per_token;
+        x.n_pending = 0; // left by a failed step: its slots stay empty
     }
 
     /// After a miss: on the expert's second miss, put it in the layer's least recently used slot.

@@ -781,16 +781,20 @@ fn hostBuf(gpa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
 
 /// The VRAM expert cache for bitplane experts: what VRAM is left after the trunk, keeping
 /// 700 MB for the desktop and scratch (ZINC_XCACHE_MB sets the size; 0 turns it off).
+/// Its size decides which experts run on the GPU, and so the logits: the default is whole
+/// 256 MB steps, and it is printed (pin it with ZINC_XCACHE_MB to compare runs).
 fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.XCache {
     if (model.layers.len == 0 or model.layers[0].moe.bp == null or !gpu.act8) return null;
     const c = &model.cfg;
     const mb: u64 = if (std.c.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else blk: {
         const free = gpu.freeVram();
         const keep: u64 = 700 << 20;
-        break :blk if (free > keep) @min((free - keep) >> 20, 3072) else 0;
+        break :blk if (free > keep) @min((free - keep) >> 20, 3072) / 256 * 256 else 0;
     };
     if (mb == 0) return null;
-    return xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k);
+    const x = try xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k) orelse return null;
+    if (!@import("builtin").is_test) std.debug.print("expert cache: {d} MB, {d} slots a layer\n", .{ mb, x.quota });
+    return x;
 }
 
 /// Whether every per-token weight is in VRAM (the device step needs all of them).
