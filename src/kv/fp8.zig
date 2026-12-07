@@ -73,6 +73,28 @@ pub const IdxRow = struct {
     }
 };
 
+/// Bytes of a key row of n values as IdxRow lays it out: the codes, then the f32 scale.
+pub fn rowBytes(n: usize) usize {
+    return n + 4;
+}
+
+/// IdxRow.encodeF32 for any length.
+pub fn encodeRow(x: []const f32, out: []u8) void {
+    std.debug.assert(out.len == rowBytes(x.len));
+    var m: f32 = 0;
+    for (x) |v| {
+        if (std.math.isFinite(v)) m = @max(m, @abs(v));
+    }
+    const s = m / max;
+    for (out[0..x.len], x) |*b, v| b.* = if (s > 0) encode(v / s) else 0;
+    std.mem.writeInt(u32, out[x.len..][0..4], @bitCast(s), .little);
+}
+
+pub fn decodeRow(row: []const u8, out: []f32) void {
+    const s: f32 = @bitCast(std.mem.readInt(u32, row[out.len..][0..4], .little));
+    for (out, row[0..out.len]) |*o, b| o.* = decode(b) * s;
+}
+
 const t = std.testing;
 
 const neg0 = -@as(f32, 0);
@@ -168,4 +190,14 @@ test "index key row: gaussian error, zero row, deterministic" {
     a.encodeF32(&z);
     a.decodeF32(&y);
     for (y) |v| try t.expectEqual(@as(f32, 0), v);
+
+    var row: [rowBytes(IdxRow.dim)]u8 = undefined; // encodeRow is IdxRow's bytes
+    b.encodeF32(&x);
+    encodeRow(&x, &row);
+    try t.expectEqualSlices(u8, &b.q, row[0..IdxRow.dim]);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&b.scale), row[IdxRow.dim..]);
+    var w: [IdxRow.dim]f32 = undefined;
+    b.decodeF32(&y);
+    decodeRow(&row, &w);
+    try t.expectEqualSlices(f32, &y, &w);
 }
