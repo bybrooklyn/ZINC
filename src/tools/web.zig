@@ -60,7 +60,7 @@ fn fetch(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options) !Pag
         defer req.deinit();
         try req.sendBodiless();
         var resp = try req.receiveHead(&.{});
-        const status: u16 = @intFromEnum(resp.head.status);
+        const status: u16 = @backingInt(resp.head.status);
         if (status >= 300 and status < 400) if (resp.head.location) |loc| {
             if (hops >= o.max_redirects) return error.TooManyRedirects;
             cur = try join(arena, cur, uri, loc);

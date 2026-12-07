@@ -92,6 +92,10 @@ pub const Outcome = struct {
     /// The last prompt + reply: the conversation's tokens so far.
     ids: []const u32 = &.{},
     truncated: bool = false,
+    /// Untrusted content (web pages, files, MCP results) entered the context this turn.
+    tainted: bool = false,
+    /// The next source number ([n]), counted over the turn.
+    next_source: usize = 1,
 
     pub fn deinit(o: *Outcome) void {
         o.arena.deinit();
@@ -132,10 +136,17 @@ const Tee = struct {
 pub fn run(gpa: std.mem.Allocator, env: Env, turn: Turn, out: Sink) !Outcome {
     var o: Outcome = .{ .arena = .init(gpa) };
     errdefer o.deinit();
+    try runInto(&o, env, turn, out);
+    return o;
+}
+
+/// run, into an outcome that may hold steps already (pasted URLs fetched before).
+pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     const a = o.arena.allocator();
     var tee: Tee = .{ .a = a, .out = out };
     const sink = tee.sink();
     var steps: std.ArrayList(Step) = .empty;
+    try steps.appendSlice(a, o.steps);
     var gens: std.ArrayList(Gen) = .empty;
     var ids: []const u32 = turn.prompt;
     var n: usize = 0;
@@ -167,7 +178,7 @@ pub fn run(gpa: std.mem.Allocator, env: Env, turn: Turn, out: Sink) !Outcome {
         var segs: std.ArrayList(Seg) = .empty;
         try segs.append(a, .{ .text = "<|im_end|>\n", .special = true });
         for (builtin.items) |p| {
-            const s = try callOne(a, env, turn, p, sink);
+            const s = try callOne(o, env, turn.conversation, p.name, p.arguments, true, sink);
             try steps.append(a, s.step);
             try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
             try segs.append(a, .{ .text = s.text, .special = false });
@@ -181,7 +192,6 @@ pub fn run(gpa: std.mem.Allocator, env: Env, turn: Turn, out: Sink) !Outcome {
     o.reasoning = tee.reasoning.items;
     o.steps = steps.items;
     o.gens = gens.items;
-    return o;
 }
 
 const Seg = struct { text: []const u8, special: bool };
@@ -192,18 +202,26 @@ fn nowMs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 
-/// Approve (manual mode), run, report one built-in call; its text for the model.
-fn callOne(a: std.mem.Allocator, env: Env, turn: Turn, p: tool_call.Parsed, sink: Sink) !struct { step: Step, text: []const u8 } {
-    const t = env.reg.find(p.name).?;
+/// Approve when asked to, run, report one built-in call; its text for the model. Manual
+/// mode asks for every call (unless "always"); auto mode asks for gated tools (MCP) once
+/// untrusted content is in the context. `ask` false: the user's own request (pasted URLs).
+pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink) !struct { step: Step, text: []const u8 } {
+    const a = o.arena.allocator();
+    const t = env.reg.find(name) orelse return error.NoSuchTool;
     var idb: [24]u8 = undefined;
     const id = try a.dupe(u8, approvals.nextId(&idb));
-    const args: Value = std.json.parseFromSliceLeaky(Value, a, p.arguments, .{}) catch .{ .object = .empty };
+    const args: Value = std.json.parseFromSliceLeaky(Value, a, arguments, .{}) catch .{ .object = .empty };
     const obj = if (args == .object) args.object else std.json.ObjectMap.empty;
     var step: Step = .{ .id = id, .name = t.name, .args = args, .ok = false, .summary = "", .ms = 0, .preview = "" };
 
-    if (env.mode == .manual and !approvals.alwaysAllowed(t.name)) {
-        try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = turn.conversation }, .{}) });
-        const d = try approvals.wait(id, turn.conversation, t.name, env.approval_timeout_ms, sink.ctx, sink.tick);
+    const untrusted = env.mode == .auto and o.tainted and t.gated;
+    if (ask and (env.mode == .manual or untrusted) and !approvals.alwaysAllowed(t.name)) {
+        const ev = if (untrusted)
+            try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation, .reason = "untrusted_content" }, .{})
+        else
+            try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation }, .{});
+        try sink.send(.{ .zinc = ev });
+        const d = try approvals.wait(id, conversation, t.name, env.approval_timeout_ms, sink.ctx, sink.tick);
         if (d == .deny) {
             step.summary = "Denied";
             try sendEnd(a, sink, step);
@@ -214,7 +232,7 @@ fn callOne(a: std.mem.Allocator, env: Env, turn: Turn, p: tool_call.Parsed, sink
     const start = if (subject.len > 0) try std.fmt.allocPrint(a, "{s} \u{201c}{s}\u{201d}", .{ t.verb, subject }) else t.verb;
     try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_start", .id = id, .name = t.name, .args = args, .summary = start }, .{}) });
     const t0 = nowMs();
-    var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = turn.conversation };
+    var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source };
     const res: tool.Result = t.call(t, &ctx, obj) catch |e| .{ .ok = false, .text = try std.fmt.allocPrint(a, "error: {s}", .{@errorName(e)}), .summary = @errorName(e) };
     const text = try tool.clip(a, res.text, env.tenv.max_result);
     step.ok = res.ok;
@@ -223,6 +241,8 @@ fn callOne(a: std.mem.Allocator, env: Env, turn: Turn, p: tool_call.Parsed, sink
     step.preview = try tool.clip(a, text, 300);
     step.sources = res.sources;
     step.files = res.files;
+    o.next_source += res.sources.len;
+    if (t.untrusted) o.tainted = true;
     try sendEnd(a, sink, step);
     return .{ .step = step, .text = text };
 }

@@ -9,6 +9,7 @@ pub const extract = @import("extract.zig");
 pub const pdf = @import("pdf.zig");
 pub const html = @import("html.zig");
 pub const zipr = @import("zipr.zig");
+pub const guard = @import("guard.zig");
 
 /// What serve hands the HTTP layer: the built-ins (and MCP tools) and what they reach.
 pub const Runtime = struct {

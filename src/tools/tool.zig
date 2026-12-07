@@ -28,6 +28,8 @@ pub const Ctx = struct {
     arena: std.mem.Allocator,
     env: *const Env,
     conversation: []const u8,
+    /// Number this call's sources from here ([n] in the text, n in Result.sources).
+    first_source: usize = 1,
 };
 
 pub const Tool = struct {
@@ -37,6 +39,10 @@ pub const Tool = struct {
     /// tool_start's summary: `verb “args[subject]”`.
     verb: []const u8 = "Running",
     subject: []const u8 = "",
+    /// Its output is untrusted (web pages, files, MCP results): see Loop's injection policy.
+    untrusted: bool = false,
+    /// In auto mode it still asks once untrusted content is in the context (MCP tools).
+    gated: bool = false,
     ctx: ?*anyopaque = null,
     call: *const fn (t: *const Tool, c: *Ctx, args: std.json.ObjectMap) anyerror!Result,
 };

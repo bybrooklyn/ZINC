@@ -155,3 +155,43 @@ test "manual mode: a denied call reaches the model as denied" {
     const p1 = try tok.decode(a, script.prompts.items[1]);
     try testing.expect(std.mem.indexOf(u8, p1, "The user denied this tool call.") != null);
 }
+
+test "auto mode: an MCP tool asks once untrusted content is in the context" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try reg.add(.{ .name = "read_file", .description = "r", .schema = "{}", .untrusted = true, .call = Echo.call });
+    try reg.add(.{ .name = "mcp__s__t", .description = "m", .schema = "{}", .untrusted = true, .gated = true, .call = Echo.call });
+    const tenv: tool.Env = .{};
+    const mcp = "<tool_call>\n<function=mcp__s__t>\n</function>\n</tool_call>";
+    const Allow = struct {
+        log: Events,
+        fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
+            const d: *@This() = @ptrCast(@alignCast(ctx));
+            try Events.f(&d.log, ev);
+        }
+        fn tick(ctx: *anyopaque) anyerror!void {
+            const d: *@This() = @ptrCast(@alignCast(ctx));
+            const key = "tool_approval\",\"id\":\"";
+            const at = std.mem.lastIndexOf(u8, d.log.log.items, key) orelse return;
+            _ = approvals.decide(std.mem.sliceTo(d.log.log.items[at + key.len ..], '"'), null, .allow);
+        }
+    };
+    // the MCP call before anything untrusted runs at once
+    var s1: Script = .{ .tok = &tok, .replies = &.{ mcp, "done" } };
+    var d1: Allow = .{ .log = .{ .a = a } };
+    var o1 = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s1, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &d1, .f = Allow.f, .tick = Allow.tick });
+    defer o1.deinit();
+    try testing.expect(std.mem.indexOf(u8, d1.log.log.items, "tool_approval") == null);
+    // a file read taints the turn: the MCP call after it waits for approval
+    var s2: Script = .{ .tok = &tok, .replies = &.{ call_rf, mcp, "done" } };
+    var d2: Allow = .{ .log = .{ .a = a } };
+    var o2 = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s2, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &d2, .f = Allow.f, .tick = Allow.tick });
+    defer o2.deinit();
+    try testing.expect(std.mem.indexOf(u8, d2.log.log.items, "\"reason\":\"untrusted_content\"") != null);
+    try testing.expect(o2.tainted and o2.steps[1].ok);
+}
