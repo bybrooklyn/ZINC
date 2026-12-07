@@ -128,7 +128,8 @@ fn schemaRequest(cfg: http.ServerConfig, seed: usize, err: *?anyerror) void {
     };
 }
 
-test "constrained requests through the batching scheduler return valid JSON too" {
+/// Three schema requests at once through the scheduler, with and without a drafter.
+fn throughScheduler(on_gpu: bool) !void {
     const alloc = testing.allocator;
     var tok = try fixture.tokenizer(alloc);
     defer tok.deinit();
@@ -137,11 +138,22 @@ test "constrained requests through the batching scheduler return valid JSON too"
     try ckpt.addSafetensors(engine.testdata.model);
     var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
     defer model.deinit();
+    const Gpu = @import("../engine/gpu.zig").Gpu;
+    const devstep = @import("../engine/devstep.zig");
+    const gpu: ?*Gpu = if (on_gpu) Gpu.init(alloc, 0) catch return error.SkipZigTest else null;
+    defer if (gpu) |g| g.deinit();
+    var dev: ?*devstep.Dev = null;
+    defer if (dev) |d| d.deinit();
+    if (gpu) |g| {
+        _ = try @import("../engine/offload.zig").upload(g, &model, .{ .reserve = 0 });
+        dev = try devstep.Dev.init(alloc, g, &model);
+    }
     for ([_]usize{ 0, 4 }) |lookup| { // forced runs go in as drafts with a drafter
-        var slots = try Slots.init(alloc, &model, .{ .max_context = 4096, .lookup_depth = lookup }, 3, std.math.maxInt(usize));
+        var slots = try Slots.init(alloc, &model, .{ .max_context = 4096, .lookup_depth = lookup, .gpu = gpu, .dev = dev }, 3, std.math.maxInt(usize));
         defer slots.deinit();
         const s = try Scheduler.create(alloc, testing.io, &slots, .{});
         defer s.destroy();
+        if (s.bd) |*b| b.margin = 0;
         try s.start();
         const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 300, .queue_timeout_ms = 30_000 };
         var errs: [3]?anyerror = @splat(null);
@@ -153,5 +165,14 @@ test "constrained requests through the batching scheduler return valid JSON too"
         for (ts) |t| t.join();
         for (errs) |e| if (e) |x| return x;
         try testing.expect(s.max_batch >= 2);
+        if (s.bd) |b| try testing.expect(b.steps > 0);
     }
+}
+
+test "constrained requests through the batching scheduler return valid JSON too" {
+    try throughScheduler(false);
+}
+
+test "constrained requests through the scheduler on the GPU trunk return valid JSON" {
+    try throughScheduler(true);
 }
