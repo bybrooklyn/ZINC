@@ -43,6 +43,7 @@ pub const serve_cmd = @import("cli/serve.zig");
 pub const quant_cmd = @import("cli/quant.zig");
 pub const zir_cmd = @import("cli/zir.zig");
 pub const kld_cmd = @import("cli/kld.zig");
+pub const sensitivity_cmd = @import("engine/sensitivity_cmd.zig");
 pub const gate_cmd = @import("cli/gate.zig");
 pub const calib_cmd = @import("cli/calib.zig");
 pub const tokenize_cmd = @import("cli/tokenize.zig");

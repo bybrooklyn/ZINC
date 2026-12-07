@@ -449,7 +449,7 @@ pub const Model = struct {
     /// ([n][hidden * hc_count]), for an MTP drafter. Needs st.dev == null (the host step).
     pub fn decodeBatchStreams(self: *const Model, st: *State, tokens: []const u32, logits: ?[]f32, streams: ?[]f32) !void {
         if (tokens.len == 0) return;
-        if (tokens.len == 1) {
+        if (tokens.len == 1 and st.weight_probe == null) {
             const result = try self.step(st, tokens[0], logits != null);
             if (logits) |all| @memcpy(all, result.?);
             if (streams) |out| @memcpy(out[0..st.streams.len], st.streams);

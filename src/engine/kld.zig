@@ -22,7 +22,7 @@ fn logSumExp(x: []const f32) f64 {
     var m: f32 = -std.math.inf(f32);
     for (x) |v| m = @max(m, v);
     var s: f64 = 0;
-    for (x) |v| s += @exp(@as(f64, v - m));
+    for (x) |v| s += @exp(@as(f64, v) - @as(f64, m));
     return @as(f64, m) + @log(s);
 }
 

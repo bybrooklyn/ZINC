@@ -69,7 +69,7 @@ fn gatherWith(c: *const Config, st: *const State, p: *const Ple, hist: []const u
         mixed ^= @as(u64, tok) * p.mult[ngram - 1];
         for (0..c.heads_per_ngram) |_| {
             const r = mixed % p.sizes[col] + p.offs[col];
-            readRow(p, r, emb[col * p.row_dim ..][0..p.row_dim]);
+            readRow(st, p, r, emb[col * p.row_dim ..][0..p.row_dim]);
             if (st.trace) |tr| {
                 if (tr.ple_ids) |ids| ids[col] = r;
             }
@@ -79,9 +79,9 @@ fn gatherWith(c: *const Config, st: *const State, p: *const Ple, hist: []const u
 }
 
 /// Global row r of the n-gram table, decoded.
-fn readRow(p: *const Ple, r: usize, out: []f32) void {
+fn readRow(st: *const State, p: *const Ple, r: usize, out: []f32) void {
     const s = r / p.rows_per_shard;
-    if (p.tables.len != 0) p.tables[s].row(r % p.rows_per_shard, out) else p.shards[s].row(r % p.rows_per_shard, out);
+    if (p.tables.len != 0) p.tables[s].row(r % p.rows_per_shard, out) else st.weightRow(p.shards[s], r % p.rows_per_shard, out);
 }
 
 /// The shards row-encoded with `codec`, for `Ple.tables`. Free with freeTables.
@@ -180,7 +180,11 @@ pub fn gatherChunk(c: *const Config, st: *const State, p: *const Ple, ps: *PleSt
         }
     };
     var ctx: Ctx = .{ .c = c, .st = st, .p = p, .before = ps.hist, .tokens = tokens, .emb = emb };
-    if (st.pool) |pl| pl.run(tokens.len, &ctx, Ctx.work) else for (0..tokens.len) |t| Ctx.work(&ctx, t);
+    if (st.weight_probe == null) {
+        if (st.pool) |pl| {
+            pl.run(tokens.len, &ctx, Ctx.work);
+        } else for (0..tokens.len) |t| Ctx.work(&ctx, t);
+    } else for (0..tokens.len) |t| Ctx.work(&ctx, t);
     for (tokens) |t| push(ps.hist, t);
 }
 

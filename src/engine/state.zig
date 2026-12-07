@@ -48,6 +48,13 @@ pub const Hook = struct {
     f: *const fn (*anyopaque) anyerror!void,
 };
 
+/// CPU-only projection and lookup interception for the sensitivity search.
+pub const WeightProbe = struct {
+    ctx: *anyopaque,
+    project: *const fn (*anyopaque, *const State, mat.Mat, usize, []const f32, []f32) bool,
+    lookup: *const fn (*anyopaque, mat.Mat, usize, []f32) void,
+};
+
 /// An image's tokens in the sequence: from `start`, h x w merged patches (row-major); their
 /// embeddings start at `emb` in State.img_emb.
 pub const Span = struct { start: usize, h: usize, w: usize, emb: usize = 0 };
@@ -105,6 +112,7 @@ pub const State = struct {
     /// Called after each prefill chunk (the server sends keep-alives and notices a client
     /// that left); an error stops the prefill.
     chunk_hook: ?Hook = null,
+    weight_probe: ?WeightProbe = null,
     /// Gather expert input statistics during prefill (zinc calib).
     calib: ?*Calib = null,
     /// Gets every routed expert's inputs during prefill (GPTQ Hessians; bf16 experts only).
@@ -328,9 +336,16 @@ pub const State = struct {
 
     /// Y[t] = m X[t] for n tokens (X is [n][cols], Y is [n][rows]).
     pub fn matmat(self: *const State, m: mat.Mat, n: usize, x: []const f32, y: []f32) void {
+        if (self.weight_probe) |p| {
+            if (p.project(p.ctx, self, m, n, x, y)) return;
+        }
         if (self.gpu) |g| {
             if (g.matmat(m, n, x, y)) return;
         }
+        self.matmatCpu(m, n, x, y);
+    }
+
+    pub fn matmatCpu(self: *const State, m: mat.Mat, n: usize, x: []const f32, y: []f32) void {
         if (std.mem.alignForward(usize, m.cols, 16) > qmat.max_cols) {
             for (0..n) |t| self.matvec(m, x[t * m.cols ..][0..m.cols], y[t * m.rows ..][0..m.rows]);
             return;
@@ -374,7 +389,12 @@ pub const State = struct {
                 return;
             }
         }
-        table.row(token, out);
+        self.weightRow(table, token, out);
+    }
+
+    pub fn weightRow(self: *const State, table: mat.Mat, index: usize, out: []f32) void {
+        table.row(index, out);
+        if (self.weight_probe) |p| p.lookup(p.ctx, table, index, out);
     }
 
     /// The rope position (t, h, w) of sequence index `i` (the reference's get_rope_index):
@@ -452,6 +472,7 @@ test "image pad tokens take the image's embeddings; truncating spans drops them"
     st.allocator = a;
     st.spans = .empty;
     st.img_emb = .empty;
+    st.weight_probe = null;
     defer st.spans.deinit(a);
     defer st.img_emb.deinit(a);
     var table = [_]f32{ 1, 1, 2, 2, 3, 3 }; // 3 tokens x 2 dims

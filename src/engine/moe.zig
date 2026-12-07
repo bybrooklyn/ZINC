@@ -285,17 +285,24 @@ pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *c
         if (ne == 0) continue;
         for (slots, 0..) |slot, j| @memcpy(b.xs[j * H ..][0..H], x[(slot / k) * H ..][0..H]);
         if (st.calib) |cb| for (0..ne) |j| cb.addGateUp(li, e, b.xs[j * H ..][0..H]);
-        matmat.run(st.pool, wgu.rowsView(e * 2 * I, 2 * I), ne, b.xs[0 .. ne * H], b.gu[0 .. ne * 2 * I]);
+        projectExpert(st, wgu.rowsView(e * 2 * I, 2 * I), ne, b.xs[0 .. ne * H], b.gu[0 .. ne * 2 * I]);
         for (0..ne) |j| {
             const g = b.gu[j * 2 * I ..][0 .. 2 * I];
             for (b.act[j * I ..][0..I], g[0..I], g[I..]) |*a, gv, u| a.* = silu(gv) * u;
             if (st.calib) |cb| cb.addDown(li, e, b.act[j * I ..][0..I]);
         }
         if (st.collect) |h| h.expert(h.ctx, e, slots, b.xs[0 .. ne * H], b.act[0 .. ne * I]);
-        matmat.run(st.pool, wdn.rowsView(e * H, H), ne, b.act[0 .. ne * I], b.ys[0 .. ne * H]);
+        projectExpert(st, wdn.rowsView(e * H, H), ne, b.act[0 .. ne * I], b.ys[0 .. ne * H]);
         for (slots, 0..) |slot, j| axpy(b.wts[slot], b.ys[j * H ..][0..H], out[(slot / k) * H ..][0..H]);
     }
     st.expert_ns += Gpu.now() - t0;
+}
+
+fn projectExpert(st: *const State, w: matmat.W, n: usize, x: []const f32, y: []f32) void {
+    if (st.weight_probe) |p| {
+        if (w == .m and p.project(p.ctx, st, w.m, n, x, y)) return;
+    }
+    matmat.run(st.pool, w, n, x, y);
 }
 
 /// Decode: each selected expert on one pool thread with the bitplane kernels; outputs to
