@@ -11,7 +11,10 @@ pub const usage =
     \\  options: [--tokens N] [--threads N] [--gpu auto|off|N] [--damp X] [--prior X] [--min-tokens N]
     \\  GPTQ with per-expert Hessians from a teacher-forced layer-major walk over the text
     \\  (each layer's inputs come from the original weights). Never calibrate on the KL text.
+    \\           [--refine] [--refine-passes N]
     \\  --probe compares imatrix rounding with GPTQ on one layer (held-out output error).
+    \\  --refine: after GPTQ, move codes by a level and refit scales where that lowers the
+    \\  output error on the calibration tokens (2 passes, or --refine-passes N).
     \\
 ;
 
@@ -38,6 +41,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     for (args) |a| {
         if (std.mem.eql(u8, a, "--bitplane")) bitplane = true else if (std.mem.eql(u8, a, "--rotate")) {
             o.rot_seed = engine.rot.default_seed;
+        } else if (std.mem.eql(u8, a, "--refine")) {
+            if (o.refine == 0) o.refine = 2;
         } else if (!std.mem.eql(u8, a, "--gptq")) try rest.append(arena, a);
     }
     const argv = rest.items;
@@ -77,6 +82,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             o.damp = std.fmt.parseFloat(f32, v) catch return bad(out);
         } else if (eq(a, "--prior")) {
             o.prior = std.fmt.parseFloat(f32, v) catch return bad(out);
+        } else if (eq(a, "--refine-passes")) {
+            o.refine = std.fmt.parseInt(u8, v, 10) catch return bad(out);
         } else if (eq(a, "--min-tokens")) {
             o.min_tokens = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else return bad(out);

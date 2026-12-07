@@ -1,6 +1,7 @@
 //! One layer's quality before a full run: walk to layer li, collect its expert inputs, and
 //! for a sample of experts compare imatrix RTN with GPTQ by relative output error
 //! ||(W - Q) X^T||^2 / ||W X^T||^2, on tokens not used to fit (every 4th block of 64).
+//! With o.refine, GPTQ + refinement is a third column.
 const std = @import("std");
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
@@ -16,14 +17,23 @@ fn heldOut(t: u32) bool {
     return (t / 64) % 4 == 3;
 }
 
-/// Per sampled expert: [gate, up, down formats...][rtn, gptq] held-out, and in-sample.
+/// Per sampled expert: [gate, up, down formats...][rtn, gptq, refined] held-out, and in-sample.
 const Res = struct {
     e: usize = 0,
     n: usize = 0,
     ne: usize = 0,
-    held: [2 + max_dn][2]Stats = @splat(@splat(.{})),
-    fit: [2 + max_dn][2]Stats = @splat(@splat(.{})),
+    held: [2 + max_dn][3]Stats = @splat(@splat(.{})),
+    fit: [2 + max_dn][3]Stats = @splat(@splat(.{})),
 };
+
+const pad: [64]u8 = @splat(' ');
+fn modes(o: gl.Options) usize {
+    return if (o.refine > 0) 3 else 2;
+}
+
+fn arrows(out: *std.Io.Writer, s: [3]Stats, nm: usize) !void {
+    for (0..nm) |mi| try out.print("{s}{e:.3}", .{ if (mi == 0) "  " else " -> ", s[mi].rel() });
+}
 
 pub fn run(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, ids: []const u32, li: usize, o: gl.Options, samples: usize, down_bits: []const u8, out: *std.Io.Writer) !void {
     const c = &m.cfg;
@@ -125,8 +135,10 @@ pub fn run(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, id
                 defer j.gpa.free(scales);
                 const ybuf = try j.gpa.alloc(f32, 64 * @max(ne, 1));
                 defer j.gpa.free(ybuf);
-                for ([_]gl.Mode{ .rtn, .gptq }, 0..) |mode, mi| {
-                    const s = try gl.quantW(j.gpa, mode, fmt, rows, d, w[0 .. rows * d], xtr.items, n, j.avg[@min(k, 1)], j.o, ew, codes, scales);
+                for (0..modes(j.o)) |mi| {
+                    var jo = j.o;
+                    if (mi < 2) jo.refine = 0;
+                    const s = try gl.quantW(j.gpa, if (mi == 0) .rtn else .gptq, fmt, rows, d, w[0 .. rows * d], xtr.items, n, j.avg[@min(k, 1)], jo, ew, codes, scales);
                     if (k == 0) {
                         // gate rows then up rows
                         for (0..2) |h| {
@@ -148,16 +160,17 @@ pub fn run(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, id
     if (job.failed) |err| return err;
 
     try out.print("\nlayer {d}, {d} tokens ({d} fit, rest held out), damp {d}, prior {d}, min tokens {d}\n", .{ li, ids.len, train.items.len / H, o.damp, o.prior, o.min_tokens });
-    try out.print("relative output error on held-out tokens, imatrix RTN -> GPTQ (gate_up 3-bit/128)\n", .{});
-    try out.print("expert  fit/held   gate                  up                 ", .{});
-    for (down_bits) |b| try out.print("  down {d}-bit           ", .{b});
+    const nm = modes(o);
+    try out.print("relative output error on held-out tokens, imatrix RTN -> GPTQ{s} (gate_up 3-bit/128)\n", .{if (nm == 3) " -> GPTQ + refinement" else ""});
+    try out.print("expert  fit/held   gate{s}  up{s}", .{ pad[0 .. 20 + 13 * (nm - 2)], pad[0 .. 22 + 13 * (nm - 2)] });
+    for (down_bits) |b| try out.print("down {d}-bit{s}", .{ b, pad[0 .. 17 + 13 * (nm - 2)] });
     try out.writeAll("\n");
     var tot: Res = .{};
     for (res) |r| {
         try out.print("{d:>6} {d:>5}/{d:<5}", .{ r.e, r.n, r.ne });
         for (0..2 + down_bits.len) |k| {
-            try out.print("  {e:.3} -> {e:.3}", .{ r.held[k][0].rel(), r.held[k][1].rel() });
-            for (0..2) |mi| {
+            try arrows(out, r.held[k], nm);
+            for (0..nm) |mi| {
                 tot.held[k][mi].add(r.held[k][mi]);
                 tot.fit[k][mi].add(r.fit[k][mi]);
             }
@@ -165,9 +178,13 @@ pub fn run(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, id
         try out.writeAll("\n");
     }
     try out.print("all held out    ", .{});
-    for (0..2 + down_bits.len) |k| try out.print("  {e:.3} -> {e:.3}", .{ tot.held[k][0].rel(), tot.held[k][1].rel() });
-    try out.print("\nall fit tokens  gate_up {e:.3} -> {e:.3}", .{ tot.fit[0][0].rel(), tot.fit[0][1].rel() });
-    for (down_bits, 0..) |b, i| try out.print(", down {d}-bit {e:.3} -> {e:.3}", .{ b, tot.fit[2 + i][0].rel(), tot.fit[2 + i][1].rel() });
+    for (0..2 + down_bits.len) |k| try arrows(out, tot.held[k], nm);
+    try out.writeAll("\nall fit tokens  gate_up");
+    try arrows(out, tot.fit[0], nm);
+    for (down_bits, 0..) |b, i| {
+        try out.print(", down {d}-bit", .{b});
+        try arrows(out, tot.fit[2 + i], nm);
+    }
     try out.writeAll("\n");
     try out.flush();
 }
