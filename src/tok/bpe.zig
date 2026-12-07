@@ -288,6 +288,19 @@ pub const Tokenizer = struct {
         return buf.toOwnedSlice(alloc);
     }
 
+    /// Give `id` the string `s`. The old string is dropped from the reverse map first, so
+    /// no key there points at freed memory.
+    fn setToken(alloc: std.mem.Allocator, id_to_bytes: [][]u8, rev: *std.StringHashMap(u32), id: u32, s: []const u8) !void {
+        const old = id_to_bytes[id];
+        if (std.mem.eql(u8, old, s) and old.len > 0) return;
+        const new = try alloc.dupe(u8, s);
+        if (rev.getEntry(old)) |e| {
+            if (e.value_ptr.* == id and e.key_ptr.ptr == old.ptr) rev.removeByPtr(e.key_ptr);
+        }
+        alloc.free(old);
+        id_to_bytes[id] = new;
+    }
+
     /// Load directly from a Hugging Face `tokenizer.json` payload (zero external deps).
     pub fn loadHuggingFaceJson(alloc: std.mem.Allocator, json_bytes: []const u8) !Tokenizer {
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_bytes, .{});
@@ -311,34 +324,37 @@ pub const Tokenizer = struct {
         }
 
         const id_to_bytes = try alloc.alloc([]u8, max_id);
-        errdefer alloc.free(id_to_bytes);
-        for (id_to_bytes) |*slot| slot.* = try alloc.dupe(u8, "");
-
+        @memset(id_to_bytes, &.{});
         var bytes_to_id = std.StringHashMap(u32).init(alloc);
-        errdefer bytes_to_id.deinit();
+        var special_to_id = std.StringHashMap(u32).init(alloc);
+        var merges = std.AutoHashMap(u64, u32).init(alloc);
+        errdefer {
+            var t: Tokenizer = .{ .id_to_bytes = id_to_bytes, .bytes_to_id = bytes_to_id, .merges = merges, .special_to_id = special_to_id, .allocator = alloc };
+            t.deinit();
+        }
+
         var vit2 = vocab_obj.iterator();
         while (vit2.next()) |kv| {
-            const id: usize = @intCast(kv.value_ptr.integer);
-            alloc.free(id_to_bytes[id]);
-            id_to_bytes[id] = try alloc.dupe(u8, kv.key_ptr.*);
-            try bytes_to_id.put(id_to_bytes[id], @intCast(id));
+            const id: u32 = @intCast(kv.value_ptr.integer);
+            try setToken(alloc, id_to_bytes, &bytes_to_id, id, kv.key_ptr.*);
+            try bytes_to_id.put(id_to_bytes[id], id);
         }
 
-        var special_to_id = std.StringHashMap(u32).init(alloc);
-        errdefer special_to_id.deinit();
         if (parsed.value.object.get("added_tokens")) |at| {
             for (at.array.items) |item| {
-                const id: usize = @intCast(item.object.get("id").?.integer);
+                const id: u32 = @intCast(item.object.get("id").?.integer);
                 const content = item.object.get("content").?.string;
-                alloc.free(id_to_bytes[id]);
-                id_to_bytes[id] = try alloc.dupe(u8, content);
-                const sp_key = try alloc.dupe(u8, content);
-                try special_to_id.put(sp_key, @intCast(id));
+                try setToken(alloc, id_to_bytes, &bytes_to_id, id, content);
+                const gop = try special_to_id.getOrPut(content);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = alloc.dupe(u8, content) catch |e| {
+                        special_to_id.removeByPtr(gop.key_ptr);
+                        return e;
+                    };
+                }
+                gop.value_ptr.* = id;
             }
         }
-
-        var merges = std.AutoHashMap(u64, u32).init(alloc);
-        errdefer merges.deinit();
         if (model_obj.get("merges")) |mval| {
             for (mval.array.items) |m| {
                 const pair = m.string;
@@ -394,6 +410,23 @@ test "ASCII raw input keeps existing special tokens and cannot create new ones" 
     const ids = try tok.encodeAscii(alloc, "<é><ok><o🙂k>é");
     defer alloc.free(ids);
     try std.testing.expectEqualSlices(u32, &.{ 6, 5, 0, 1, 2, 3, 4 }, ids);
+}
+
+fn loadAndCheck(alloc: std.mem.Allocator, json: []const u8) !void {
+    var tok = try Tokenizer.loadHuggingFaceJson(alloc, json);
+    defer tok.deinit();
+    // every reverse-map key is the live string of the id it maps to
+    var it = tok.bytes_to_id.iterator();
+    while (it.next()) |kv| try std.testing.expect(kv.key_ptr.ptr == tok.id_to_bytes[kv.value_ptr.*].ptr);
+}
+
+test "added tokens and repeated ids leave no dangling reverse-map keys" {
+    const json =
+        \\{"added_tokens":[{"id":1,"content":"<x>"},{"id":2,"content":"c"},{"id":4,"content":"<y>"}],
+        \\ "model":{"vocab":{"a":0,"b":1,"c":2,"d":3,"e":3},"merges":["a b"]}}
+    ;
+    try loadAndCheck(std.testing.allocator, json);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, loadAndCheck, .{json});
 }
 
 test "ASCII output uses decoded bytes and keeps ASCII control tokens and EOS" {
