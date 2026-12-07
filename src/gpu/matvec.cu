@@ -145,9 +145,15 @@ MM(F32, f32)
 // padded to 16 bytes. cols is a multiple of 64. Half the bytes of bf16.
 __device__ __forceinline__ size_t q8RowBytes(unsigned cols) { return ((size_t)cols + cols / 32 + 15) & ~(size_t)15; }
 
+// int8 -> float without the quarter-rate convert: put the byte (offset by 128) into the
+// mantissa of 2^23 with one byte permute, then subtract 2^23 + 128.
+__device__ __forceinline__ float b2f(unsigned u, unsigned k) {
+    return __int_as_float(__byte_perm(u, 0x4B000000u, 0x7540u + k)) - 8388736.f;
+}
+
 __device__ __forceinline__ float dot4i8(int w, float4 a) {
-    return (float)(signed char)(w) * a.x + (float)(signed char)(w >> 8) * a.y +
-           (float)(signed char)(w >> 16) * a.z + (float)(signed char)(w >> 24) * a.w;
+    unsigned u = (unsigned)w ^ 0x80808080u;
+    return b2f(u, 0) * a.x + b2f(u, 1) * a.y + b2f(u, 2) * a.z + b2f(u, 3) * a.w;
 }
 
 // Partial dot of one int8 row, 16 weights per step, threads t, t+n, ...
