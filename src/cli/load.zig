@@ -44,7 +44,7 @@ pub fn experts(io: std.Io, ckpt: *qwen4.Checkpoint, m: *qwen4.Model, path: []con
         try out.print("q4z: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
     };
-    const bytes = if (try lockExperts(mapped, out)) mapped else toRam(mapped, out) catch mapped;
+    const bytes = if (try lockExperts(mapped, out)) mapped else toRam(ckpt, mapped, out) catch mapped;
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
         qwen4.bpx.attach(m, bytes) catch |e| {
             try out.print("q4z: cannot use '{s}': {s}\n", .{ path, qwen4.diag.last });
@@ -88,13 +88,15 @@ pub fn name(f: Format) []const u8 {
 /// pressure, thousands of refaults a token; hot anonymous pages stay (decode 4-8 -> 12-23
 /// tok/s on the loaded desktop, 6 s at startup). Q4Z_EXPERTS_RAM=0 keeps the file mapping,
 /// =1 copies even on a small machine; by default only with file + 8 GB of RAM.
-fn toRam(file: []const u8, out: *std.Io.Writer) ![]const u8 {
+/// The whole mapping goes to `ckpt`, which unmaps it with the file mappings.
+fn toRam(ckpt: *qwen4.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
     if (std.c.getenv("Q4Z_EXPERTS_RAM")) |v| {
         if (std.mem.eql(u8, std.mem.span(v), "0")) return error.Off;
     } else if (totalRam() < file.len + (8 << 30)) return error.Off;
     const huge = 2 << 20;
     const len = std.mem.alignForward(usize, file.len, huge);
     const raw = try std.posix.mmap(null, len + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    errdefer std.posix.munmap(raw);
     const base = std.mem.alignForward(usize, @intFromPtr(raw.ptr), huge);
     const dst: [*]align(huge) u8 = @ptrFromInt(base);
     std.posix.madvise(dst, len, std.posix.MADV.HUGEPAGE) catch {};
@@ -121,6 +123,7 @@ fn toRam(file: []const u8, out: *std.Io.Writer) ![]const u8 {
     };
     for (ts) |t| if (t) |th| th.join();
     try out.print("q4z: experts copied to RAM on 2 MB pages in {d:.1}s\n", .{monoSecs() - t0});
+    try ckpt.mappings.append(ckpt.arena.allocator(), raw); // last: nothing fails after it
     return dst[0..file.len];
 }
 
