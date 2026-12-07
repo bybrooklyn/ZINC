@@ -85,7 +85,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var mtp: Mtp = .{};
     defer mtp.deinit(gpa);
     if (mtp_path) |path| {
-        session.speculative = mtp.load(io, gpa, &model, pool, path, spec_n) catch |e| {
+        session.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n) catch |e| {
             try out.print("zinc gen: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
             try out.flush();
             return 4;
@@ -159,7 +159,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     });
     if (session.speculative != null) {
         const ss = session.spec_stats;
-        try out.print("speculative: {d} rounds, {d} drafted, {d} accepted, {d:.2} tokens a round\n", .{ ss.rounds, ss.drafted, ss.accepted, ss.tokensPerRound() });
+        try out.print("speculative: {d} rounds, {d} drafted, {d} accepted, {d:.2} tokens a round; drafter {d:.2}s, {d} GPU trips\n", .{ ss.rounds, ss.drafted, ss.accepted, ss.tokensPerRound(), @as(f64, @floatFromInt(ss.head_ns)) / 1e9, ss.head_trips });
     }
     try out.print("\n\nprefill {d} tok in {d:.1}s ({d:.2} tok/s), generated {d} tok in {d:.1}s ({d:.2} tok/s)\n", .{
         ids.len,  prefill_s, @as(f64, @floatFromInt(ids.len)) / prefill_s,
@@ -188,13 +188,17 @@ pub const Mtp = struct {
     head: ?engine.Mtp = null,
     drafter: ?engine.spec.MtpDrafter = null,
 
-    pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, path: []const u8, depth: usize) !engine.spec.Options {
+    /// With a GPU the head's dense matrices and the shared lm_head run there.
+    pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, gpu: ?*engine.Gpu, path: []const u8, depth: usize) !engine.spec.Options {
         self.ckpt = engine.Checkpoint.init(gpa);
         try self.ckpt.?.addFile(io, path);
         self.head = try engine.Mtp.init(gpa, model, &self.ckpt.?);
         self.head.?.setPool(pool);
+        if (gpu) |g| self.head.?.useGpu(g);
         self.drafter = try engine.spec.MtpDrafter.init(gpa, &self.head.?);
-        return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else 2 };
+        // ZINC_SPEC_MIN_ACCEPT=0.5: plain steps while fewer drafts are accepted (default off)
+        const min: f32 = if (std.c.getenv("ZINC_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
+        return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else 2, .min_accept = min };
     }
 
     pub fn deinit(self: *Mtp, gpa: std.mem.Allocator) void {

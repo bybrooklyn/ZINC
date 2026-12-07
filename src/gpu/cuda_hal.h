@@ -35,6 +35,7 @@ ZincDevPtr zinc_cuda_buf_alloc(size_t bytes);
 void        zinc_cuda_buf_free(ZincDevPtr ptr);
 bool        zinc_cuda_buf_upload(ZincDevPtr dst, const void *src, size_t bytes, ZincStream stream);
 bool        zinc_cuda_buf_download(void *dst, ZincDevPtr src, size_t bytes, ZincStream stream);
+bool        zinc_cuda_buf_copy(ZincDevPtr dst, ZincDevPtr src, size_t bytes, ZincStream stream);
 
 ZincStream zinc_cuda_stream_create(void);
 void        zinc_cuda_stream_destroy(ZincStream s);

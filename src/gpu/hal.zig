@@ -39,6 +39,7 @@ extern "c" fn zinc_cuda_buf_alloc(bytes: usize) DevPtr;
 extern "c" fn zinc_cuda_buf_free(ptr: DevPtr) void;
 extern "c" fn zinc_cuda_buf_upload(dst: DevPtr, src: *const anyopaque, bytes: usize, s: Stream) bool;
 extern "c" fn zinc_cuda_buf_download(dst: *anyopaque, src: DevPtr, bytes: usize, s: Stream) bool;
+extern "c" fn zinc_cuda_buf_copy(dst: DevPtr, src: DevPtr, bytes: usize, s: Stream) bool;
 extern "c" fn zinc_cuda_stream_create() Stream;
 extern "c" fn zinc_cuda_graphs_available() bool;
 extern "c" fn zinc_cuda_capture_begin(s: Stream) bool;
@@ -94,6 +95,10 @@ pub const Backend = struct {
     }
     pub fn download(dst: []u8, src: DevPtr, s: Stream) !void {
         if (!zinc_cuda_buf_download(dst.ptr, src, dst.len, s)) return error.GpuTransferFailed;
+    }
+    /// VRAM -> VRAM, ordered on the stream.
+    pub fn copy(dst: DevPtr, src: DevPtr, bytes: usize, s: Stream) !void {
+        if (!zinc_cuda_buf_copy(dst, src, bytes, s)) return error.GpuTransferFailed;
     }
     pub fn createStream() Stream {
         return zinc_cuda_stream_create();
@@ -253,4 +258,19 @@ test "M5 HAL: live CUDA Driver API, zero-copy host ring, and sm_86 PTX kernel ex
     for (0..N) |i| {
         try std.testing.expectEqual(a_host[i] + b_host[i], out[i]);
     }
+}
+
+test "another thread can use the GPU (serve answers on connection threads)" {
+    if (!Backend.init(0)) return error.SkipZigTest;
+    const T = struct {
+        fn run(ok: *bool) void {
+            const p = Backend.alloc(1 << 20) catch return;
+            defer Backend.free(p);
+            ok.* = Backend.memInfo() != null;
+        }
+    };
+    var ok = false;
+    const th = try std.Thread.spawn(.{}, T.run, .{&ok});
+    th.join();
+    try std.testing.expect(ok);
 }

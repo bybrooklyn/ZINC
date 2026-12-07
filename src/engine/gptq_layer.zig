@@ -1,0 +1,400 @@
+//! GPTQ experts: a teacher-forced layer-major walk collects each expert's inputs, then
+//! every expert of the layer is quantized with its own Hessians (gate_up from the MoE
+//! input, down from silu(gate) * up of the original weights), one expert per pool task.
+//! H = (X^T X + prior * layer average) / (n + prior), damped by damp * mean(diag).
+const std = @import("std");
+const Model = @import("model.zig").Model;
+const State = @import("state.zig").State;
+const Pool = @import("pool.zig").Pool;
+const Mat = @import("mat.zig").Mat;
+const qmat = @import("qmat.zig");
+const Format = qmat.Format;
+const gptq = @import("gptq.zig");
+const bpx = @import("bpx.zig");
+const xfile = @import("xfile.zig");
+const Walk = @import("walk.zig").Walk;
+const Stats = @import("xwrite.zig").Stats;
+
+pub const Options = struct {
+    damp: f32 = 0.01,
+    /// Pseudo-tokens of the layer-average Hessian mixed into each expert's.
+    prior: f32 = 64,
+    /// Experts with fewer tokens get imatrix RTN (diag(H) importance).
+    min_tokens: usize = 8,
+    window: usize = 2048,
+    chunk: usize = 1024,
+    /// Drop each layer's source pages when done (mmapped checkpoints only).
+    release: bool = false,
+};
+
+/// Every routed expert's inputs of one layer, with token indices.
+pub const Collector = struct {
+    gpa: std.mem.Allocator,
+    k: usize,
+    H: usize,
+    I: usize,
+    base: *const usize,
+    xs: []std.ArrayList(f32),
+    act: []std.ArrayList(f32),
+    tok: []std.ArrayList(u32),
+    all: std.ArrayList(f32) = .empty,
+    failed: bool = false,
+
+    pub fn init(gpa: std.mem.Allocator, m: *const Model, base: *const usize) !Collector {
+        const E = m.cfg.num_experts;
+        const c: Collector = .{ .gpa = gpa, .k = m.cfg.top_k, .H = m.cfg.hidden_size, .I = m.cfg.moe_inter, .base = base, .xs = try gpa.alloc(std.ArrayList(f32), E), .act = try gpa.alloc(std.ArrayList(f32), E), .tok = try gpa.alloc(std.ArrayList(u32), E) };
+        for (c.xs, c.act, c.tok) |*a, *b, *t| {
+            a.* = .empty;
+            b.* = .empty;
+            t.* = .empty;
+        }
+        return c;
+    }
+
+    pub fn clear(c: *Collector) void {
+        for (c.xs, c.act, c.tok) |*a, *b, *t| {
+            a.clearAndFree(c.gpa);
+            b.clearAndFree(c.gpa);
+            t.clearAndFree(c.gpa);
+        }
+        c.all.clearAndFree(c.gpa);
+    }
+
+    pub fn deinit(c: *Collector) void {
+        c.clear();
+        c.gpa.free(c.xs);
+        c.gpa.free(c.act);
+        c.gpa.free(c.tok);
+    }
+
+    pub fn count(c: *const Collector, e: usize) usize {
+        return c.tok[e].items.len;
+    }
+
+    pub fn hook(c: *Collector) @import("state.zig").Collect {
+        return .{ .ctx = c, .tokens = tokens, .expert = expert };
+    }
+
+    fn tokens(ctx: *anyopaque, x: []const f32) void {
+        const c: *Collector = @ptrCast(@alignCast(ctx));
+        c.all.appendSlice(c.gpa, x) catch {
+            c.failed = true;
+        };
+    }
+
+    fn expert(ctx: *anyopaque, e: usize, slots: []const u32, xs: []const f32, act: []const f32) void {
+        const c: *Collector = @ptrCast(@alignCast(ctx));
+        c.xs[e].appendSlice(c.gpa, xs) catch {
+            c.failed = true;
+        };
+        c.act[e].appendSlice(c.gpa, act) catch {
+            c.failed = true;
+        };
+        for (slots) |s| c.tok[e].append(c.gpa, @intCast(c.base.* + s / c.k)) catch {
+            c.failed = true;
+        };
+    }
+};
+
+/// Mean of x x^T over the rows of all parts (lower triangle), across the pool.
+pub fn avgGram(gpa: std.mem.Allocator, pool: ?*Pool, parts: []const []const f32, d: usize) ![]f32 {
+    const T = 8;
+    const Job = struct {
+        parts: []const []const f32,
+        d: usize,
+        part: [T][]f32,
+        xt: [T][]f32,
+        fn work(p: *anyopaque, g: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            var i = g;
+            while (i < j.parts.len) : (i += T) {
+                const x = j.parts[i];
+                const n = x.len / j.d;
+                if (n == 0) continue;
+                for (0..n) |t| for (0..j.d) |c| {
+                    j.xt[g][c * n + t] = x[t * j.d + c];
+                };
+                @import("linalg.zig").gemmLower(j.d, n, 1, j.xt[g].ptr, n, x.ptr, j.d, j.part[g].ptr, j.d);
+            }
+        }
+    };
+    var job: Job = .{ .parts = parts, .d = d, .part = undefined, .xt = undefined };
+    var most: usize = 0;
+    var rows: usize = 0;
+    for (parts) |x| {
+        most = @max(most, x.len);
+        rows += x.len / d;
+    }
+    const buf = try gpa.alloc(f32, T * (d * d + most));
+    defer gpa.free(buf);
+    @memset(buf, 0);
+    for (0..T) |g| {
+        job.part[g] = buf[g * d * d ..][0 .. d * d];
+        job.xt[g] = buf[T * d * d + g * most ..][0..most];
+    }
+    if (pool) |p| p.run(T, &job, Job.work) else for (0..T) |g| Job.work(&job, g);
+    const out = try gpa.alloc(f32, d * d);
+    @memset(out, 0);
+    for (0..T) |g| for (out, job.part[g]) |*o, v| {
+        o.* += v;
+    };
+    const inv: f32 = 1 / @as(f32, @floatFromInt(@max(1, rows)));
+    for (out) |*o| o.* *= inv;
+    return out;
+}
+
+/// avgGram of the rows of x [n x d], cut in 64 slices.
+pub fn avgRows(gpa: std.mem.Allocator, pool: ?*Pool, x: []const f32, d: usize) ![]f32 {
+    var parts: [64][]const f32 = undefined;
+    const n = x.len / d;
+    for (&parts, 0..) |*p, i| p.* = x[i * n / 64 * d .. (i + 1) * n / 64 * d];
+    return avgGram(gpa, pool, &parts, d);
+}
+
+/// H for inputs x [n x d] (lower), blended with the layer average; xt gets X^T.
+fn buildH(x: []const f32, n: usize, d: usize, avg: ?[]const f32, prior: f32, xt: []f32, h: []f32) void {
+    gptq.gram(x, n, d, xt, h);
+    const nf: f32 = @floatFromInt(n);
+    const p: f32 = if (avg != null) prior else 0;
+    const inv = 1 / @max(nf + p, 1);
+    if (avg) |a| {
+        for (h, a) |*o, v| o.* = (o.* + p * v) * inv;
+    } else for (h) |*o| {
+        o.* *= inv;
+    }
+}
+
+pub const Mode = enum { gptq, rtn };
+
+/// Quantize w [rows x d] for inputs x [n x d]; e gets w - q. Returns in-sample
+/// [||W X^T||^2, ||E X^T||^2]. Falls back to diag-weighted RTN below min_tokens or when
+/// H stays indefinite after raising the damping.
+pub fn quantW(gpa: std.mem.Allocator, mode: Mode, fmt: Format, rows: usize, d: usize, w: []const f32, x: []const f32, n: usize, avg: ?[]const f32, o: Options, e: []f32, codes: []u8, scales: []f16) ![2]f64 {
+    const h = try gpa.alloc(f32, d * d);
+    defer gpa.free(h);
+    const xt = try gpa.alloc(f32, d * @max(n, 1));
+    defer gpa.free(xt);
+    buildH(x, n, d, avg, o.prior, xt, h);
+    var done = false;
+    if (mode == .gptq and n >= o.min_tokens) {
+        const sc = try gpa.alloc(f32, 128 * d + d + rows * fmt.group);
+        defer gpa.free(sc);
+        const v = sc[128 * d ..][0..d];
+        const t = sc[128 * d + d ..];
+        var damp = o.damp;
+        for (0..4) |_| {
+            if (gptq.prepare(h, d, damp, sc[0 .. 128 * d], v)) {
+                _ = gptq.solve(fmt, rows, d, w, h, v, e, t, codes, scales);
+                done = true;
+                break;
+            } else |_| {
+                damp *= 10;
+                buildH(x, n, d, avg, o.prior, xt, h);
+            }
+        }
+    }
+    if (!done) {
+        const imp = try gpa.alloc(f32, d);
+        defer gpa.free(imp);
+        var mean: f64 = 0;
+        for (0..d) |i| mean += h[i * d + i];
+        mean /= @floatFromInt(d);
+        const inv: f32 = if (mean > 0) @floatCast(1 / mean) else 1;
+        for (imp, 0..) |*m, i| m.* = @max(h[i * d + i] * inv, 1e-3);
+        gptq.rtn(fmt, rows, d, w, imp, e, codes, scales);
+    }
+    const ybuf = try gpa.alloc(f32, 64 * @max(n, 1));
+    defer gpa.free(ybuf);
+    return gptq.outErr(rows, d, w, e, xt, n, ybuf);
+}
+
+/// Codes [rows][cols] and scales [rows][cols/128] into kernel tiles (bits 3: BP3, 4: Q4).
+pub fn packBpx(bits: u8, rows: usize, cols: usize, codes: []const u8, scales: []const f16, data: []u8, sc: []u16) void {
+    const G = 128;
+    const ng = cols / G;
+    const tb: usize = if (bits == 3) @import("../quant/bp3.zig").tile_bytes else @import("../quant/q4.zig").tile_bytes;
+    for (0..rows / 8) |rt| for (0..ng) |g| {
+        var tc: [8][G]u8 = undefined;
+        for (0..8) |rr| @memcpy(&tc[rr], codes[(rt * 8 + rr) * cols + g * G ..][0..G]);
+        const tile = data[(rt * ng + g) * tb ..][0..tb];
+        if (bits == 3) bpx.packBp3(&tc, tile) else bpx.packQ4(&tc, tile);
+        // kernel: w = s (c - zp); ours: w = d (2c - (L-1)), so s = 2d
+        for (0..8) |rr| sc[(rt * ng + g) * 8 + rr] = @bitCast(@as(f16, @floatCast(2.0 * @as(f32, scales[(rt * 8 + rr) * ng + g]))));
+    };
+}
+
+/// Expert e's gate_up (or down) codes and scales into layer li's bytes (buf starts at the layer).
+pub fn putBpx(l: bpx.Layout, li: usize, e: usize, down: bool, codes: []const u8, scales: []const f16, buf: []u8) void {
+    const at = l.layerOffset(li);
+    if (!down) {
+        packBpx(3, 2 * l.inter, l.hidden, codes, scales, buf[l.guPlanesAt(li, e) - at ..][0..l.guPlanes()], @alignCast(std.mem.bytesAsSlice(u16, buf[l.guScalesAt(li, e) - at ..][0 .. 2 * l.guScales()])));
+    } else {
+        packBpx(4, l.hidden, l.inter, codes, scales, buf[l.dnDataAt(li, e) - at ..][0..l.dnData()], @alignCast(std.mem.bytesAsSlice(u16, buf[l.dnScalesAt(li, e) - at ..][0 .. 2 * l.dnScales()])));
+    }
+}
+
+/// Codes [rows][padded cols] and scales into qmat rows (xfile).
+pub fn packRows(fmt: Format, rows: usize, cols: usize, codes: []const u8, scales: []const f16, out: []u8) void {
+    const pc = fmt.paddedCols(cols);
+    const ng = pc / fmt.group;
+    var p: usize = 0;
+    for (0..rows) |r| for (0..ng) |g| {
+        std.mem.writeInt(u16, out[p..][0..2], @bitCast(scales[r * ng + g]), .little);
+        p += 2;
+        for (0..fmt.group / qmat.block) |b| {
+            qmat.packBlock(fmt.bits, codes[r * pc + g * fmt.group + b * qmat.block ..][0..qmat.block], out[p..]);
+            p += fmt.blockBytes();
+        }
+    };
+}
+
+/// Where the experts go: the bitplane file or a qmat experts file.
+pub const Target = union(enum) {
+    bpx: bpx.Layout,
+    xfile: xfile.Layout,
+
+    fn formats(t: Target) [2]Format {
+        return switch (t) {
+            .bpx => .{ .{ .bits = 3, .levels = 8, .group = 128 }, .{ .bits = 4, .levels = 16, .group = 128 } },
+            .xfile => |l| .{ l.gate_up, l.down },
+        };
+    }
+    fn layerBytes(t: Target) usize {
+        return switch (t) {
+            .bpx => |l| l.layerBytes(),
+            .xfile => |l| l.gateUpBytes() + l.downBytes(),
+        };
+    }
+    fn layerOffset(t: Target, li: usize) usize {
+        return switch (t) {
+            inline else => |l| l.layerOffset(li),
+        };
+    }
+};
+
+pub const Totals = struct { gate_up: Stats = .{}, down: Stats = .{}, rtn: usize = 0 };
+
+/// Quantize layer li's experts into buf (the layer's bytes in the target's layout).
+pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usize, col: *const Collector, o: Options, target: Target, buf: []u8) !Totals {
+    const c = &m.cfg;
+    const E = c.num_experts;
+    const avg_gu = try avgRows(gpa, pool, col.all.items, c.hidden_size);
+    defer gpa.free(avg_gu);
+    const parts = try gpa.alloc([]const f32, E);
+    defer gpa.free(parts);
+    for (parts, col.act) |*p, a| p.* = a.items;
+    const avg_dn = try avgGram(gpa, pool, parts[0..E], c.moe_inter);
+    defer gpa.free(avg_dn);
+    const Job = struct {
+        gpa: std.mem.Allocator,
+        m: *const Model,
+        li: usize,
+        col: *const Collector,
+        o: Options,
+        target: Target,
+        buf: []u8,
+        avg: [2][]const f32,
+        res: []Totals,
+        failed: ?anyerror = null,
+        fn work(p: *anyopaque, e: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            j.one(e) catch |err| {
+                j.failed = err;
+            };
+        }
+        fn one(j: *@This(), e: usize) !void {
+            const cf = &j.m.cfg;
+            const hid = cf.hidden_size;
+            const I = cf.moe_inter;
+            const moe = &j.m.layers[j.li].moe;
+            const fmts = j.target.formats();
+            const n = j.col.count(e);
+            for (0..2) |k| {
+                const rows = if (k == 0) 2 * I else hid;
+                const d = if (k == 0) hid else I;
+                const mat: Mat = if (k == 0) moe.gate_up.rowsView(e * rows, rows) else moe.down.rowsView(e * rows, rows);
+                const fmt = fmts[k];
+                const pc = fmt.paddedCols(d);
+                const w = try j.gpa.alloc(f32, 2 * rows * d);
+                defer j.gpa.free(w);
+                const codes = try j.gpa.alloc(u8, rows * pc);
+                defer j.gpa.free(codes);
+                const scales = try j.gpa.alloc(f16, rows * pc / fmt.group);
+                defer j.gpa.free(scales);
+                for (0..rows) |r| mat.row(r, w[r * d ..][0..d]);
+                const x = if (k == 0) j.col.xs[e].items else j.col.act[e].items;
+                const s = try quantW(j.gpa, .gptq, fmt, rows, d, w[0 .. rows * d], x, n, j.avg[k], j.o, w[rows * d ..], codes, scales);
+                const st: Stats = .{ .energy = s[0], .err = s[1] };
+                if (k == 0) j.res[e].gate_up = st else j.res[e].down = st;
+                if (k == 0 and n < j.o.min_tokens) j.res[e].rtn = 1;
+                switch (j.target) {
+                    .bpx => |l| putBpx(l, j.li, e, k == 1, codes, scales, j.buf),
+                    .xfile => |l| {
+                        const rb = fmt.rowBytes(d);
+                        const off = if (k == 0) e * rows * rb else l.gateUpBytes() + e * rows * rb;
+                        packRows(fmt, rows, d, codes, scales, j.buf[off..][0 .. rows * rb]);
+                    },
+                }
+            }
+        }
+    };
+    const res = try gpa.alloc(Totals, E);
+    defer gpa.free(res);
+    @memset(res, .{});
+    var job: Job = .{ .gpa = gpa, .m = m, .li = li, .col = col, .o = o, .target = target, .buf = buf, .avg = .{ avg_gu, avg_dn }, .res = res };
+    if (pool) |p| p.run(E, &job, Job.work) else for (0..E) |e| Job.work(&job, e);
+    if (job.failed) |err| return err;
+    var tot: Totals = .{};
+    for (res) |r| {
+        tot.gate_up.add(r.gate_up);
+        tot.down.add(r.down);
+        tot.rtn += r.rtn;
+    }
+    return tot;
+}
+
+/// Walk ids through the model (teacher-forced) and write every layer's GPTQ experts to
+/// sink (`put(offset, bytes)`), then the header. st must run bf16 experts.
+pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, ids: []const u32, o: Options, target: Target, sink: anytype, log: ?*std.Io.Writer) !Totals {
+    var walk = try Walk.init(gpa, m, st, ids, o.window, o.chunk);
+    defer walk.deinit();
+    var col = try Collector.init(gpa, m, &walk.base);
+    defer col.deinit();
+    const buf = try gpa.alloc(u8, target.layerBytes());
+    defer gpa.free(buf);
+    var tot: Totals = .{};
+    const saved = st.collect;
+    defer st.collect = saved;
+    for (0..m.layers.len) |li| {
+        st.collect = col.hook();
+        try walk.layer(li);
+        st.collect = null;
+        if (col.failed) return error.OutOfMemory;
+        const lt = try quantLayer(gpa, pool, m, li, &col, o, target, buf);
+        col.clear();
+        try sink.put(target.layerOffset(li), buf);
+        tot.gate_up.add(lt.gate_up);
+        tot.down.add(lt.down);
+        tot.rtn += lt.rtn;
+        if (o.release) {
+            m.layers[li].moe.gate_up.dontNeed();
+            m.layers[li].moe.down.dontNeed();
+        }
+        if (log) |w| {
+            try w.print("layer {d}/{d}: relative output error on the calibration tokens: gate_up {e:.3}, down {e:.3}\n", .{ li + 1, m.layers.len, lt.gate_up.rel(), lt.down.rel() });
+            if (lt.rtn > 0) try w.print("  {d} experts under {d} tokens: imatrix rounding\n", .{ lt.rtn, o.min_tokens });
+            try w.flush();
+        }
+    }
+    switch (target) {
+        .bpx => |l| {
+            const h: bpx.Header = .{ .fingerprint = xfile.fingerprint(m), .layers = @intCast(l.layers), .experts = @intCast(l.experts), .hidden = @intCast(l.hidden), .inter = @intCast(l.inter) };
+            try sink.put(0, std.mem.asBytes(&h));
+        },
+        .xfile => |l| {
+            const h = l.header(xfile.fingerprint(m));
+            try sink.put(0, std.mem.asBytes(&h));
+        },
+    }
+    return tot;
+}

@@ -35,6 +35,7 @@ static struct {
     CUresult (*cuMemcpyHtoDAsync)(uint64_t, const void *, size_t, void *);
     CUresult (*cuMemcpyDtoH)(void *, uint64_t, size_t);
     CUresult (*cuMemcpyDtoHAsync)(void *, uint64_t, size_t, void *);
+    CUresult (*cuMemcpyDtoDAsync)(uint64_t, uint64_t, size_t, void *);
     CUresult (*cuStreamCreate)(void **, unsigned);
     CUresult (*cuStreamDestroy)(void *);
     CUresult (*cuStreamSynchronize)(void *);
@@ -58,6 +59,13 @@ static struct {
     CUresult (*cuGraphDestroy)(void *);
 } G = {0};
 
+// A context is current only on the thread that made it current; serve's connection
+// threads call in too, so each entry point binds it once per thread.
+static __thread CUcontext tl_ctx;
+static void bind(void) {
+    if (G.ctx && tl_ctx != G.ctx && G.cuCtxSetCurrent && G.cuCtxSetCurrent(G.ctx) == 0) tl_ctx = G.ctx;
+}
+
 bool zinc_cuda_init(int device_ordinal) {
     if (device_ordinal < 0 || device_ordinal >= ZINC_MAX_CUDA_DEVS) return false;
     if (!G.lib) {
@@ -80,6 +88,7 @@ bool zinc_cuda_init(int device_ordinal) {
         G.cuMemcpyHtoDAsync         = dlsym(G.lib, "cuMemcpyHtoDAsync_v2");
         G.cuMemcpyDtoH              = dlsym(G.lib, "cuMemcpyDtoH_v2");
         G.cuMemcpyDtoHAsync         = dlsym(G.lib, "cuMemcpyDtoHAsync_v2");
+        G.cuMemcpyDtoDAsync         = dlsym(G.lib, "cuMemcpyDtoDAsync_v2");
         G.cuStreamCreate            = dlsym(G.lib, "cuStreamCreate");
         G.cuStreamDestroy           = dlsym(G.lib, "cuStreamDestroy_v2");
         G.cuStreamSynchronize       = dlsym(G.lib, "cuStreamSynchronize");
@@ -124,6 +133,7 @@ bool zinc_cuda_init(int device_ordinal) {
     G.cur_dev = device_ordinal;
     G.dev = G.devs[device_ordinal];
     G.ctx = G.ctxs[device_ordinal];
+    tl_ctx = G.ctx;
     G.ready = true;
     return true;
 }
@@ -138,6 +148,7 @@ bool zinc_cuda_set_device(int device_ordinal) {
 }
 
 void zinc_cuda_shutdown(void) {
+    bind();
     if (!G.ready) return;
     if (G.cuCtxDestroy) {
         for (int i = 0; i < ZINC_MAX_CUDA_DEVS; i++) {
@@ -149,6 +160,7 @@ void zinc_cuda_shutdown(void) {
 }
 
 bool zinc_cuda_mem_info(uint64_t *out_free, uint64_t *out_total) {
+    bind();
     if (!G.ready || !G.cuMemGetInfo) return false;
     size_t f = 0, t = 0;
     if (G.cuMemGetInfo(&f, &t) != 0) return false;
@@ -158,6 +170,7 @@ bool zinc_cuda_mem_info(uint64_t *out_free, uint64_t *out_total) {
 }
 
 bool zinc_cuda_dev_info(ZincDevInfo *out) {
+    bind();
     if (!G.ready || !out) return false;
     memset(out, 0, sizeof(*out));
     if (G.cuDeviceGetName) G.cuDeviceGetName(out->name, (int)sizeof(out->name), G.dev);
@@ -174,42 +187,55 @@ bool zinc_cuda_dev_info(ZincDevInfo *out) {
 }
 
 ZincDevPtr zinc_cuda_buf_alloc(size_t bytes) {
+    bind();
     if (!G.ready || !G.cuMemAlloc || bytes == 0) return 0;
     uint64_t ptr = 0;
     return G.cuMemAlloc(&ptr, bytes) == 0 ? ptr : 0;
 }
 
 void zinc_cuda_buf_free(ZincDevPtr ptr) {
+    bind();
     if (G.ready && G.cuMemFree && ptr) G.cuMemFree(ptr);
 }
 
 bool zinc_cuda_buf_upload(ZincDevPtr dst, const void *src, size_t bytes, ZincStream stream) {
+    bind();
     if (!G.ready) return false;
     if (stream && G.cuMemcpyHtoDAsync) return G.cuMemcpyHtoDAsync(dst, src, bytes, stream) == 0;
     return G.cuMemcpyHtoD && G.cuMemcpyHtoD(dst, src, bytes) == 0;
 }
 
 bool zinc_cuda_buf_download(void *dst, ZincDevPtr src, size_t bytes, ZincStream stream) {
+    bind();
     if (!G.ready) return false;
     if (stream && G.cuMemcpyDtoHAsync) return G.cuMemcpyDtoHAsync(dst, src, bytes, stream) == 0;
     return G.cuMemcpyDtoH && G.cuMemcpyDtoH(dst, src, bytes) == 0;
 }
 
+bool zinc_cuda_buf_copy(ZincDevPtr dst, ZincDevPtr src, size_t bytes, ZincStream stream) {
+    if (!G.ready || !G.cuMemcpyDtoDAsync) return false;
+    return G.cuMemcpyDtoDAsync(dst, src, bytes, stream) == 0;
+}
+
 ZincStream zinc_cuda_stream_create(void) {
+    bind();
     void *s = nullptr;
     if (!G.ready || !G.cuStreamCreate) return nullptr;
     return G.cuStreamCreate(&s, 1 /* CU_STREAM_NON_BLOCKING */) == 0 ? s : nullptr;
 }
 
 void zinc_cuda_stream_destroy(ZincStream s) {
+    bind();
     if (G.ready && G.cuStreamDestroy && s) G.cuStreamDestroy(s);
 }
 
 bool zinc_cuda_stream_sync(ZincStream s) {
+    bind();
     return G.ready && G.cuStreamSynchronize && G.cuStreamSynchronize(s) == 0;
 }
 
 ZincEvent zinc_cuda_event_create(void) {
+    bind();
     void *e = nullptr;
     if (!G.ready || !G.cuEventCreate) return nullptr;
     return G.cuEventCreate(&e, 2 /* CU_EVENT_DISABLE_TIMING */) == 0 ? e : nullptr;
@@ -217,28 +243,34 @@ ZincEvent zinc_cuda_event_create(void) {
 
 /* an event that records time (for the kernel profiler) */
 ZincEvent zinc_cuda_event_create_timed(void) {
+    bind();
     void *e = nullptr;
     if (!G.ready || !G.cuEventCreate) return nullptr;
     return G.cuEventCreate(&e, 0) == 0 ? e : nullptr;
 }
 
 bool zinc_cuda_event_elapsed(ZincEvent a, ZincEvent b, float *ms) {
+    bind();
     return G.ready && G.cuEventElapsedTime && G.cuEventElapsedTime(ms, a, b) == 0;
 }
 
 void zinc_cuda_event_destroy(ZincEvent e) {
+    bind();
     if (G.ready && G.cuEventDestroy && e) G.cuEventDestroy(e);
 }
 
 bool zinc_cuda_event_record(ZincEvent e, ZincStream s) {
+    bind();
     return G.ready && G.cuEventRecord && G.cuEventRecord(e, s) == 0;
 }
 
 bool zinc_cuda_event_sync(ZincEvent e) {
+    bind();
     return G.ready && G.cuEventSynchronize && G.cuEventSynchronize(e) == 0;
 }
 
 bool zinc_cuda_host_ring_alloc(size_t bytes, ZincHostRing *out) {
+    bind();
     if (!G.ready || !out || !G.cuMemHostAlloc || !G.cuMemHostGetDevicePointer) return false;
     memset(out, 0, sizeof(*out));
     void *hp = nullptr;
@@ -257,6 +289,7 @@ bool zinc_cuda_host_ring_alloc(size_t bytes, ZincHostRing *out) {
 }
 
 void zinc_cuda_host_ring_free(ZincHostRing *ring) {
+    bind();
     if (G.ready && ring && ring->host_ptr && G.cuMemFreeHost) {
         G.cuMemFreeHost(ring->host_ptr);
         memset(ring, 0, sizeof(*ring));
@@ -264,16 +297,19 @@ void zinc_cuda_host_ring_free(ZincHostRing *ring) {
 }
 
 ZincModule zinc_cuda_load_ptx(const char *ptx_src) {
+    bind();
     void *mod = nullptr;
     if (!G.ready || !G.cuModuleLoadData || !ptx_src) return nullptr;
     return G.cuModuleLoadData(&mod, ptx_src) == 0 ? mod : nullptr;
 }
 
 void zinc_cuda_unload_module(ZincModule mod) {
+    bind();
     if (G.ready && G.cuModuleUnload && mod) G.cuModuleUnload(mod);
 }
 
 ZincFunc zinc_cuda_get_func(ZincModule mod, const char *name) {
+    bind();
     void *fn = nullptr;
     if (!G.ready || !G.cuModuleGetFunction || !mod || !name) return nullptr;
     return G.cuModuleGetFunction(&fn, mod, name) == 0 ? fn : nullptr;
@@ -284,21 +320,25 @@ bool zinc_cuda_launch(ZincFunc fn,
                        uint32_t bx, uint32_t by, uint32_t bz,
                        uint32_t smem_bytes, ZincStream stream,
                        void **kernel_params) {
+    bind();
     if (!G.ready || !G.cuLaunchKernel || !fn) return false;
     return G.cuLaunchKernel(fn, gx, gy, gz, bx, by, bz, smem_bytes, stream, kernel_params, nullptr) == 0;
 }
 
 // CUDA graphs: record a stream's launches once, replay them with one call.
 bool zinc_cuda_graphs_available(void) {
+    bind();
     return G.ready && G.cuStreamBeginCapture && G.cuStreamEndCapture && G.cuGraphInstantiate && G.cuGraphLaunch;
 }
 
 bool zinc_cuda_capture_begin(ZincStream stream) {
+    bind();
     return zinc_cuda_graphs_available() && G.cuStreamBeginCapture(stream, 2 /* RELAXED */) == 0;
 }
 
 // Ends the capture and instantiates it; *exec is null on failure.
 bool zinc_cuda_capture_end(ZincStream stream, void **exec) {
+    bind();
     *exec = nullptr;
     void *graph = nullptr;
     if (G.cuStreamEndCapture(stream, &graph) != 0 || !graph) return false;
@@ -308,9 +348,11 @@ bool zinc_cuda_capture_end(ZincStream stream, void **exec) {
 }
 
 bool zinc_cuda_graph_launch(void *exec, ZincStream stream) {
+    bind();
     return G.cuGraphLaunch(exec, stream) == 0;
 }
 
 void zinc_cuda_graph_destroy(void *exec) {
+    bind();
     if (exec && G.cuGraphExecDestroy) G.cuGraphExecDestroy(exec);
 }

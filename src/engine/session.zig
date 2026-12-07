@@ -5,6 +5,7 @@ const sampler = @import("../tok/sampler.zig");
 const Snapshot = @import("snapshot.zig").Snapshot;
 const disk_cache = @import("disk_cache.zig");
 const prefill = @import("prefill.zig");
+const verify_dev = @import("verify_dev.zig");
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -25,9 +26,10 @@ pub const Session = struct {
     tokens_generated: u64 = 0,
     /// The last reply stopped because it reached max_tokens (or the context), not on its own.
     truncated: bool = false,
-    /// Optional verifier. Tracing and calibration use ordinary decoding. Decode then runs on
-    /// the host (no device step). Sampling verifies any drafter's tokens, MTP's included, as
-    /// point masses (sampler.verify); greedy output equals plain decoding.
+    /// Optional verifier. Tracing and calibration use ordinary decoding. With a device step
+    /// rounds verify on the GPU trunk (verify_dev.zig), else on the host. Sampling verifies
+    /// any drafter's tokens, MTP's included, as point masses (sampler.verify); greedy output
+    /// equals plain decoding.
     speculative: ?spec.Options = null,
     spec_stats: spec.Stats = .{},
     prefix_reuses: u64 = 0,
@@ -173,8 +175,10 @@ pub const Session = struct {
         }
 
         // decode on the GPU-resident trunk: its GDN state goes over now and comes back after.
-        // Speculation verifies on the host, where the batch exposes each position's streams.
-        const dev = if (self.speculative == null) saved_dev else null;
+        // Speculation verifies there too (verify_dev.zig), unless traced, calibrating or
+        // ZINC_HOST_VERIFY=1 (the host batch, for A/B).
+        const host_verify = self.st.trace != null or self.st.calib != null or std.c.getenv("ZINC_HOST_VERIFY") != null;
+        const dev = if (self.speculative == null or !host_verify) saved_dev else null;
         self.st.dev = dev;
         if (dev) |d| try d.push(&self.st);
         defer if (dev) |d| d.pull(&self.st) catch {};
@@ -248,7 +252,8 @@ pub const Session = struct {
         const index = try sampler.sample(alloc, first_logits, params, self.prng.random());
         var last = if (self.output) |o| o.ids[index] else index;
         if (self.isStop(last, stop_id)) return 0;
-        const cap = @min(options.max_draft, budget - 2);
+        var cap = @min(options.max_draft, budget - 2);
+        if (self.st.dev != null) cap = @min(cap, verify_dev.Verify.maxTokens(&self.st) - 1);
         const V = self.model.cfg.vocab_size;
         const tokens = try alloc.alloc(u32, cap + 2);
         defer alloc.free(tokens);
@@ -264,12 +269,16 @@ pub const Session = struct {
         try on_token(ctx, last);
         self.tokens_generated += 1;
         var produced: usize = 1;
+        var gate: Gate = .{};
         while (produced < budget) {
             const out = tokens[1..][0..@min(cap, budget - produced - 1)];
             const history_len = self.history.items.len;
             try self.history.ensureUnusedCapacity(self.gpa, out.len + 1);
             self.history.appendAssumeCapacity(last);
-            const proposed = if (out.len > 0) options.drafter.propose(options.drafter.ctx, self.history.items, out) else 0;
+            var clock = HeadClock.start(self);
+            const proposed = if (out.len > 0 and gate.paused == 0) options.drafter.propose(options.drafter.ctx, self.history.items, out) else 0;
+            clock.stop(self);
+            gate.paused -|= 1;
             self.history.shrinkRetainingCapacity(history_len);
             if (proposed > out.len) return error.InvalidDraftCount;
 
@@ -280,10 +289,13 @@ pub const Session = struct {
             tokens[0] = last;
             const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot);
             self.history.appendSliceAssumeCapacity(tokens[0..round.consumed]);
+            clock = HeadClock.start(self);
             if (d.accept) |accept| accept(d.ctx, tokens[0..round.consumed], rows[0 .. round.consumed * self.st.streams.len]);
+            clock.stop(self);
             self.spec_stats.rounds += 1;
             self.spec_stats.drafted += proposed;
             self.spec_stats.accepted += round.accepted;
+            if (proposed > 0) gate.score(options, round.accepted, proposed);
             for (tokens[1 .. round.consumed + 1]) |token| {
                 if (self.isStop(token, stop_id)) return produced;
                 try on_token(ctx, token);
@@ -298,28 +310,67 @@ pub const Session = struct {
 
     const Round = struct { consumed: usize, accepted: usize };
 
+    /// Time and GPU round trips spent in the drafter (spec_stats.head_*).
+    const HeadClock = struct {
+        t: u64,
+        trips: u64,
+        fn start(self: *const Session) HeadClock {
+            return .{ .t = @import("gpu.zig").Gpu.now(), .trips = if (self.st.gpu) |g| g.trips else 0 };
+        }
+        fn stop(c: HeadClock, self: *Session) void {
+            self.spec_stats.head_ns += @import("gpu.zig").Gpu.now() - c.t;
+            if (self.st.gpu) |g| self.spec_stats.head_trips += g.trips - c.trips;
+        }
+    };
+
+    /// Drafting pauses while the running share of drafts accepted is under min_accept.
+    const Gate = struct {
+        rate: f32 = 1,
+        paused: u32 = 0,
+        fn score(g: *Gate, o: spec.Options, accepted: usize, proposed: usize) void {
+            const r = @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(proposed));
+            g.rate = 0.7 * g.rate + 0.3 * r;
+            if (g.rate >= o.min_accept) return;
+            g.paused = o.pause;
+            g.rate = o.min_accept; // a clean slate after the pause
+        }
+    };
+
     fn verifyRound(
         self: *Session,
         alloc: std.mem.Allocator,
         params: sampler.SampleParams,
         stop_id: ?u32,
         tokens: []u32,
-        k: usize,
+        k_in: usize,
         logits: []f32,
         rows: []f32,
         snapshot: *?Snapshot,
     ) !Round {
-        // Save one copy of the recurrent buffers per batch. On rejection,
-        // restore them and truncate the append-only caches, then run one
-        // headless replay. Per-position recurrent snapshots could skip replay.
-        if (k > 0) {
-            if (snapshot.* == null) snapshot.* = try Snapshot.init(self.gpa, &self.st);
-            try snapshot.*.?.save(&self.st);
-        }
         const V = self.model.cfg.vocab_size;
         const W = self.st.streams.len;
+        const dev = self.st.dev;
+        // no VRAM for a round's buffers: the drafts go unverified, a plain step instead
+        const k = if (dev != null and k_in > 0 and !verify_dev.ready(self.model, &self.st, dev.?, k_in + 1)) 0 else k_in;
         const streams = if (rows.len > 0) rows[0 .. (k + 1) * W] else null;
-        try self.model.decodeBatchStreams(&self.st, tokens[0 .. k + 1], logits[0 .. (k + 1) * V], streams);
+        if (dev) |d| { // on the GPU trunk: one device step, or a batched round
+            if (k == 0) {
+                if (d.ad) |a| if (a.pos != self.st.pos) try a.sync(&self.st); // rows from rounds
+                d.want_streams = streams != null;
+                defer d.want_streams = false;
+                @memcpy(logits[0..V], (try self.model.step(&self.st, tokens[0], true)).?);
+                if (streams) |out| @memcpy(out, self.st.streams);
+            } else try verify_dev.run(self.model, &self.st, d, tokens[0 .. k + 1], logits[0 .. (k + 1) * V], streams);
+        } else {
+            // Save one copy of the recurrent buffers per batch. On rejection,
+            // restore them and truncate the append-only caches, then run one
+            // headless replay.
+            if (k > 0) {
+                if (snapshot.* == null) snapshot.* = try Snapshot.init(self.gpa, &self.st);
+                try snapshot.*.?.save(&self.st);
+            }
+            try self.model.decodeBatchStreams(&self.st, tokens[0 .. k + 1], logits[0 .. (k + 1) * V], streams);
+        }
 
         var accepted: usize = 0;
         var position: usize = 0;
@@ -335,7 +386,9 @@ pub const Session = struct {
         // pending token and the accepted non-stop prefix. The replacement or
         // bonus token enters the model at the start of the next round.
         const consumed = position + 1;
-        if (consumed < k + 1) {
+        if (dev) |d| {
+            if (consumed < k + 1) try verify_dev.keep(self.model, &self.st, d, tokens[0 .. k + 1], consumed);
+        } else if (consumed < k + 1) {
             try snapshot.*.?.restore(&self.st);
             try self.model.decodeBatch(&self.st, tokens[0..consumed], null);
         }
@@ -672,13 +725,13 @@ test "the prompt-lookup drafter leaves greedy output unchanged" {
 }
 
 /// The tiny model's random MTP head; the checkpoint reads the file bytes in `arena`.
-const TinyMtp = struct {
+pub const TinyMtp = struct {
     arena: std.heap.ArenaAllocator,
     ckpt: model_zig.Checkpoint,
     head: model_zig.Mtp,
     drafter: spec.MtpDrafter,
 
-    fn init(self: *TinyMtp, gpa: std.mem.Allocator, model: *const model_zig.Model) !void {
+    pub fn init(self: *TinyMtp, gpa: std.mem.Allocator, model: *const model_zig.Model) !void {
         self.arena = .init(gpa);
         self.ckpt = model_zig.Checkpoint.init(gpa);
         try self.ckpt.addSafetensors(try @import("mtp.zig").tinyMtpFile(self.arena.allocator(), model.cfg));
@@ -686,7 +739,7 @@ const TinyMtp = struct {
         self.drafter = try spec.MtpDrafter.init(gpa, &self.head);
     }
 
-    fn deinit(self: *TinyMtp, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *TinyMtp, gpa: std.mem.Allocator) void {
         self.drafter.deinit(gpa);
         self.head.deinit();
         self.ckpt.deinit();
@@ -742,14 +795,14 @@ test "MTP drafts leave greedy output, stops and max_tokens unchanged at depths 1
 
 /// Proposes the known greedy continuation (wrong at the end every other round) while the
 /// MTP drafter runs alongside on the same hooks, so rounds accept 0..k tokens.
-const OracleMtp = struct {
+pub const OracleMtp = struct {
     inner: spec.Drafter,
     continuation: []const u32,
     prompt_len: usize,
     vocab: u32,
     round: usize = 0,
 
-    fn drafter(self: *OracleMtp) spec.Drafter {
+    pub fn drafter(self: *OracleMtp) spec.Drafter {
         return .{ .ctx = self, .propose = propose, .prompt = prompt, .accept = accept, .mark = mark };
     }
     fn mark(ctx: *anyopaque) void {

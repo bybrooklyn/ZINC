@@ -1,0 +1,6 @@
+Vendored C, unmodified:
+
+wuffs-v0.4.c  Wuffs v0.4.0-alpha.12: release/c/wuffs-v0.4.c from github.com/google/wuffs at tag
+              v0.4.0-alpha.12. Apache-2.0 OR MIT (see its header).
+              sha256 458066457347bd6d9bc3c906aa8292bea4488577727569ddd9436fdd89d5f04d
+              Compiled only through wuffs_image.c (PNG and JPEG decode).

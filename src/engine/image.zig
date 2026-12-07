@@ -3,29 +3,40 @@
 //! bicubic), scale to [-1, 1] (mean 0.5, std 0.5), cut 16x16 patches in 2x2-merge-block order.
 const std = @import("std");
 
-extern "c" fn stbi_load_from_memory(buf: [*]const u8, len: c_int, x: *c_int, y: *c_int, comp: *c_int, req: c_int) ?[*]u8;
-extern "c" fn stbi_image_free(p: ?*anyopaque) void;
+extern "c" fn zinc_image_decode(data: [*]const u8, len: usize, max_dim: u32, rgb: *?[*]u8, w: *u32, h: *u32) c_int;
+extern "c" fn zinc_image_free(p: ?[*]u8) void;
 
-/// 8-bit RGB pixels (h x w x 3) decoded by stb_image; free with deinit.
+/// Longest side accepted from the decoder (checked before any pixel memory is allocated).
+pub const max_dim = 8192;
+
+/// 8-bit RGB pixels (h x w x 3) decoded by Wuffs; free with deinit.
 pub const Rgb = struct {
     pixels: []u8,
     w: usize,
     h: usize,
 
     pub fn deinit(self: Rgb) void {
-        stbi_image_free(self.pixels.ptr);
+        zinc_image_free(self.pixels.ptr);
     }
 };
 
-/// A PNG or JPEG (any channel count) as RGB.
+/// A PNG or JPEG (any channel count) as RGB; alpha is dropped, not composited.
 pub fn decode(bytes: []const u8) !Rgb {
-    if (bytes.len == 0 or bytes.len > std.math.maxInt(c_int)) return error.BadImage;
-    var w: c_int = 0;
-    var h: c_int = 0;
-    var comp: c_int = 0;
-    const p = stbi_load_from_memory(bytes.ptr, @intCast(bytes.len), &w, &h, &comp, 3) orelse return error.BadImage;
-    const n: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 3;
-    return .{ .pixels = p[0..n], .w = @intCast(w), .h = @intCast(h) };
+    return decodeMax(bytes, max_dim);
+}
+
+fn decodeMax(bytes: []const u8, max_side: u32) !Rgb {
+    var p: ?[*]u8 = null;
+    var w: u32 = 0;
+    var h: u32 = 0;
+    switch (zinc_image_decode(bytes.ptr, bytes.len, max_side, &p, &w, &h)) {
+        0 => {},
+        3 => return error.ImageTooLarge,
+        4 => return error.OutOfMemory,
+        else => return error.BadImage,
+    }
+    const n = @as(usize, w) * h * 3;
+    return .{ .pixels = p.?[0..n], .w = w, .h = h };
 }
 
 pub const factor = 32;
@@ -143,6 +154,123 @@ test "decode a tiny PNG to RGB; junk is refused" {
     try std.testing.expectEqual(@as(usize, 1), img.h);
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0, 0, 255 }, img.pixels);
     try std.testing.expectError(error.BadImage, decode("not an image"));
+}
+
+/// A PNG (8-bit, color type ct) of w x h around `raw` (filter bytes included), stored deflate.
+fn testPng(a: std.mem.Allocator, w: u32, h: u32, ct: u8, raw: []const u8) ![]u8 {
+    var z: std.ArrayList(u8) = .empty;
+    defer z.deinit(a);
+    try z.appendSlice(a, &.{ 0x78, 0x01 });
+    var i: usize = 0;
+    while (true) {
+        const n: u16 = @intCast(@min(raw.len - i, 65535));
+        const last = i + n == raw.len;
+        try z.append(a, @intFromBool(last));
+        try z.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, n)));
+        try z.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, ~n)));
+        try z.appendSlice(a, raw[i..][0..n]);
+        i += n;
+        if (last) break;
+    }
+    try z.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u32, std.hash.Adler32.hash(raw))));
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, "\x89PNG\r\n\x1a\n");
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], w, .big);
+    std.mem.writeInt(u32, ihdr[4..8], h, .big);
+    ihdr[8..].* = .{ 8, ct, 0, 0, 0 };
+    for ([_][]const u8{ "IHDR", "IDAT", "IEND" }, [_][]const u8{ &ihdr, z.items, "" }) |t, d| {
+        try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u32, @intCast(d.len))));
+        try out.appendSlice(a, t);
+        try out.appendSlice(a, d);
+        var c = std.hash.Crc32.init();
+        c.update(t);
+        c.update(d);
+        try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u32, c.final())));
+    }
+    return out.toOwnedSlice(a);
+}
+
+const grad_jpg = @embedFile("testdata/grad16.jpg"); // 16x16 (16x, 16y, 128), q95 4:4:4
+
+test "PNG decodes exactly; RGBA drops alpha without compositing" {
+    const a = std.testing.allocator;
+    var raw: [3 * (1 + 5 * 4)]u8 = undefined;
+    for (0..3) |y| {
+        raw[y * 21] = 0;
+        for (0..20) |x| raw[y * 21 + 1 + x] = @intCast(y * 80 + x * 3 + 1);
+    }
+    const png = try testPng(a, 5, 3, 6, &raw);
+    defer a.free(png);
+    const img = try decode(png);
+    defer img.deinit();
+    try std.testing.expectEqual([2]usize{ 3, 5 }, .{ img.h, img.w });
+    for (0..15) |p| for (0..3) |c| {
+        try std.testing.expectEqual(raw[(p / 5) * 21 + 1 + (p % 5) * 4 + c], img.pixels[p * 3 + c]);
+    };
+}
+
+test "baseline JPEG decodes close to its source" {
+    const img = try decode(grad_jpg);
+    defer img.deinit();
+    try std.testing.expectEqual([2]usize{ 16, 16 }, .{ img.h, img.w });
+    for (0..16) |y| for (0..16) |x| {
+        const want = [3]i32{ @intCast(x * 16), @intCast(y * 16), 128 };
+        for (0..3) |c| try std.testing.expect(@abs(@as(i32, img.pixels[(y * 16 + x) * 3 + c]) - want[c]) <= 4);
+    };
+}
+
+test "oversized headers are refused before allocation" {
+    const a = std.testing.allocator;
+    const png = try testPng(a, max_dim + 1, 1, 2, &.{ 0, 0, 0, 0 });
+    defer a.free(png);
+    try std.testing.expectError(error.ImageTooLarge, decode(png));
+    var jpg = grad_jpg.*;
+    const sof = std.mem.indexOf(u8, &jpg, "\xff\xc0").?;
+    std.mem.writeInt(u16, jpg[sof + 5 ..][0..2], 9000, .big); // height
+    try std.testing.expectError(error.ImageTooLarge, decode(&jpg));
+}
+
+/// Recompute the CRC of every whole PNG chunk, so mutations get past the checksums.
+fn fixCrcs(m: []u8) void {
+    var p: usize = 8;
+    while (p + 12 <= m.len) {
+        const n = std.mem.readInt(u32, m[p..][0..4], .big);
+        if (n > m.len - p - 12) break;
+        std.mem.writeInt(u32, m[p + 8 + n ..][0..4], std.hash.Crc32.hash(m[p + 4 .. p + 8 + n]), .big);
+        p += 12 + n;
+    }
+}
+
+test "truncated and mutated images fail cleanly" {
+    const a = std.testing.allocator;
+    var raw: [8 * (1 + 8 * 3)]u8 = undefined;
+    for (&raw, 0..) |*b, i| b.* = @truncate(i * 7);
+    for (0..8) |y| raw[y * 25] = @intCast(y % 5); // every filter type
+    const png = try testPng(a, 8, 8, 2, &raw);
+    defer a.free(png);
+    const fixtures = [_][]const u8{ png, @embedFile("testdata/noise16.png"), grad_jpg };
+    for (fixtures) |f| for (0..f.len) |n| {
+        if (decodeMax(f[0..n], 64)) |img| img.deinit() else |_| {}
+    };
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const r = prng.random();
+    var buf: [1024]u8 = undefined;
+    var ok: usize = 0;
+    for (0..3000) |i| {
+        const f = fixtures[i % 3];
+        const m = buf[0..f.len];
+        @memcpy(m, f);
+        for (0..r.intRangeAtMost(usize, 1, 8)) |_| m[r.uintLessThan(usize, m.len)] = r.int(u8);
+        if (f[0] == 0x89) fixCrcs(m);
+        const len = if (r.uintLessThan(u8, 4) != 0) m.len else r.uintLessThan(usize, m.len);
+        if (decodeMax(m[0..len], 64)) |img| {
+            ok += 1;
+            img.deinit();
+        } else |_| {}
+    }
+    try std.testing.expect(ok > 0); // some mutations reach a full decode
 }
 
 test "smart_resize matches the reference, Python rounding included" {

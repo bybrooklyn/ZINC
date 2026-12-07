@@ -42,13 +42,13 @@ pub fn row(fmt: Format, opts: Options, w: []const f32, out: []u8) f64 {
 const Fit = struct { d: f16, err: f64 };
 
 /// q = 2c - (levels - 1), nearest to v / d.
-fn code(v: f32, d: f32, levels: u8) u8 {
+pub fn code(v: f32, d: f32, levels: u8) u8 {
     const lm1: f32 = @floatFromInt(levels - 1);
     const c = @round((v / d + lm1) / 2.0);
     return @intFromFloat(std.math.clamp(c, 0.0, lm1));
 }
 
-fn qval(c: u8, levels: u8) f32 {
+pub fn qval(c: u8, levels: u8) f32 {
     return 2.0 * @as(f32, @floatFromInt(c)) - @as(f32, @floatFromInt(levels - 1));
 }
 

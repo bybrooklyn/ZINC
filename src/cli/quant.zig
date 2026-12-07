@@ -11,11 +11,14 @@ const usage =
     \\  --imatrix weights errors by input importance from `zinc calib`
     \\  --bitplane writes gate_up 3-bit / down 4-bit for the AVX-512 kernels (ignores --gate-up/--down)
     \\  --measure prints the weight error of each format on 32 of that layer's experts
+    \\  --gptq / --probe LAYER: see `zinc quant --gptq` (GPTQ with per-expert Hessians)
     \\
 ;
 
 /// `zinc quant`: write the experts file that `--experts` loads, or compare formats on one layer.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    const gptq_cmd = @import("quant_gptq.zig");
+    if (gptq_cmd.wants(args)) return gptq_cmd.run(io, gpa, arena, args, out);
     var dir: ?[]const u8 = null;
     var path: ?[]const u8 = null;
     var measure: ?usize = null;

@@ -92,6 +92,7 @@ pub const Gpu = struct {
     const Seg = struct { exec: ?*anyopaque = null, sig: u64 = 0 };
     pub const XSlot = struct { src: hal.DevPtr, cols: usize, xq: hal.DevPtr, xs: hal.DevPtr };
     const max_params = 20;
+    pub const bank_segs = 1024;
     const Pending = struct { f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, n: usize, vals: [max_params]u64 };
 
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
@@ -367,10 +368,15 @@ pub const Gpu = struct {
     /// ys[i] = ms[i] x, all on the GPU in one round trip; false (nothing done) unless every
     /// matrix is resident.
     pub fn matvecs(self: *Gpu, ms: []const Mat, x: []const f32, ys: []const []f32) bool {
+        return self.matmats(ms, 1, x, ys);
+    }
+
+    /// matvecs for n tokens (x [n][cols], each ys[i] [n][rows]).
+    pub fn matmats(self: *Gpu, ms: []const Mat, n: usize, x: []const f32, ys: []const []f32) bool {
         if (self.failed or ms.len > max_group) return false;
         var ws: [max_group]Hit = undefined;
         for (ms, 0..) |m, i| ws[i] = self.findHit(m) orelse return false;
-        self.runMany(ws[0..ms.len], ms, 1, x, ys) catch |e| {
+        self.runMany(ws[0..ms.len], ms, n, x, ys) catch |e| {
             self.failed = true;
             std.debug.print("zinc: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
             return false;
@@ -415,10 +421,22 @@ pub const Gpu = struct {
         try B.upload(d, std.mem.sliceAsBytes(data), self.stream);
     }
 
+    /// VRAM -> VRAM, n floats, ordered on the stream.
+    pub fn copy(self: *Gpu, dst: hal.DevPtr, src: hal.DevPtr, n: usize) !void {
+        try self.segEnd();
+        try B.copy(dst, src, n * 4, self.stream);
+    }
+
     /// Start of a device step: segments are numbered from here.
     pub fn stepBegin(self: *Gpu) void {
+        self.stepBeginAt(0);
+    }
+
+    /// Start of a run of launches with its own graphs (bank): a speculative round of each
+    /// size records its segments apart from the device step's.
+    pub fn stepBeginAt(self: *Gpu, bank: usize) void {
         self.segAbort(); // left open only by an error in the last step
-        self.seg = 0;
+        self.seg = bank * bank_segs;
     }
 
     /// Drop an open segment after an error: end a capture (its launches never ran) and
@@ -525,10 +543,41 @@ pub const Gpu = struct {
         }
     }
 
+    /// Y[t] = [ms[0]; ms[1]; ...] X[t] for n tokens: each token's outputs back to back, as
+    /// mvDevMany's. One multiply when the matrices went up together, a matvec each otherwise.
+    pub fn mmDevMany(self: *Gpu, ms: []const Mat, n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
+        var rows: usize = 0;
+        for (ms) |m| rows += m.rows;
+        if (n == 1) return self.mvDevMany(ms, x, y);
+        if (!group_off) one: {
+            const first = self.findHit(ms[0]) orelse break :one;
+            const rb = q8RowBytes(ms[0].cols);
+            var next = first.dev;
+            for (ms) |m| {
+                const h = self.findHit(m) orelse break :one;
+                if (!h.q8 or h.dev != next or m.cols != ms[0].cols) break :one;
+                next += m.rows * rb;
+            }
+            return self.mmHit(first, ms[0].enc, rows, ms[0].cols, n, x, y);
+        }
+        for (0..n) |t| {
+            var off: usize = 0;
+            for (ms) |m| {
+                try self.mvDev(m, x + t * m.cols * 4, y + (t * rows + off) * 4);
+                off += m.rows;
+            }
+        }
+    }
+
     /// Y[t] = m X[t] for n tokens, X [n][cols] and Y [n][rows] in VRAM; no copy, no wait.
     pub fn mmDev(self: *Gpu, m: Mat, n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
         if (n == 1) return self.mvDev(m, x, y);
         const w = self.findHit(m) orelse return error.NotResident;
+        return self.mmHit(w, m.enc, m.rows, m.cols, n, x, y);
+    }
+
+    fn mmHit(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
+        const m = struct { rows: usize, cols: usize }{ .rows = rows_n, .cols = cols_n };
         var pw = w.dev;
         var px = x;
         var py = y;
@@ -543,6 +592,7 @@ pub const Gpu = struct {
             // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
             const need = n * m.cols;
             if (need > self.bcap) {
+                try self.segEnd(); // allocating syncs: not inside a capture
                 // freed and zeroed first: a failed alloc below leaves nothing freed twice
                 B.free(self.bq);
                 B.free(self.bs);
@@ -562,7 +612,7 @@ pub const Gpu = struct {
             var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
             return self.launch(self.k_gemm.?, .{ (rows + 63) / 64, (nn + 31) / 32, 1 }, .{ 256, 1, 1 }, 0, &pg);
         }
-        const f = if (w.q8) self.q8[2] else self.batch[@backingInt(m.enc)];
+        const f = if (w.q8) self.q8[2] else self.batch[@backingInt(enc)];
         try self.launch(f, .{ (rows + 7) / 8, (nn + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, &params);
     }
 
