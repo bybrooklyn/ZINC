@@ -68,6 +68,18 @@ Quantized experts (one-time conversion, then load the file each run):
 ./zig-out/bin/zn serve --model model                                     # picks up experts.q4x
 ```
 
+## Chat in the terminal
+
+`zn chat` is an interactive chat on one engine session: each turn prefills only what is new. It loads like `zn serve` (`--model`, `--experts`, `--gpu`, `--ctx`, `--mtp`; `just chat` runs it).
+
+```sh
+./zig-out/bin/zn chat                          # interactive; /help lists the commands
+./zig-out/bin/zn chat --prompt "What is 17 * 3?"
+git diff | ./zig-out/bin/zn chat --prompt "Review this" --think low
+```
+
+Replies stream with light Markdown (headings, bold, inline code, fenced code blocks, lists) wrapped to the terminal; thinking collapses to one line (`/think show` shows it). A status line follows each reply: tokens, tok/s, prefill time, new and reused prompt tokens, context used. Keys: Alt+Enter or a trailing `\` for a new line (pasted text stays one message), Up/Down history (kept in `~/.zinc/chat_history`), Tab completes commands, Ctrl+C clears the line or stops a reply at the next token (the partial reply stays), Ctrl+D quits. Commands: `/clear`, `/system`, `/think on|off|low|high|xhigh|show|hide`, `/temp`, `/top_p`, `/top_k`, `/seed`, `/max`, `/image FILE`, `/save FILE` and `/load FILE` (an OpenAI chat request as JSON), `/stats`, `/retry`, `/undo`, `/model info`, `/exit`. With `--prompt` or piped stdin it prints one reply on stdout (status on stderr). Without a color terminal (`TERM=dumb`, `NO_COLOR`) it reads plain lines.
+
 ## llama.cpp chat UI
 
 `zn` carries llama.cpp's chat UI inside the binary (gzipped, about 2.8 MB) and serves it at `/`. `just ui` (or `scripts/get-ui.sh build/ui`) builds it with Node.js 24 and npm at a pinned llama.cpp commit; `zig build` embeds `build/ui` when it exists. `-Dui=auto` (default) embeds it if built, `-Dui=on` builds it first and fails without Node, `-Dui=off` leaves only the built-in page. `zn serve --ui DIR` serves another build from disk instead; a binary without the UI still serves `~/.zinc/ui` if present (`scripts/get-ui.sh` with no argument installs there).

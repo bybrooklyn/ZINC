@@ -86,6 +86,10 @@ bench which="gpu": build
 gen msg="What is 17 * 3?" *flags: build
     {{bin}} gen --model {{model}} --user "{{msg}}" {{flags}}
 
+# (real model) interactive chat in the terminal; flags after, e.g. just chat --think low
+chat *flags: build
+    {{bin}} chat --model {{model}} {{flags}}
+
 # (real model) chat UI and API on http://127.0.0.1:8080 (ZINC_PORT); extra flags pass through
 serve *flags: build
     {{bin}} serve --model {{model}} --port {{port}} {{flags}}
