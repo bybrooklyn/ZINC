@@ -30,6 +30,8 @@ pub const Pool = struct {
     func: *const fn (*anyopaque, usize) void = undefined,
     ctx: *anyopaque = undefined,
     stop: bool = false,
+    bg: ?u32 = null, // epoch of a started job not waited for (start), its tasks
+    bg_n: u32 = 0,
 
     /// `n_threads` counts the calling thread, so it spawns `n_threads - 1` workers. If a spawn
     /// fails, the workers already started are stopped and everything is freed once.
@@ -59,6 +61,7 @@ pub const Pool = struct {
     }
 
     pub fn destroy(self: *Pool) void {
+        self.finish();
         self.stopWorkers();
         self.gpa.free(self.threads);
         self.gpa.destroy(self);
@@ -67,10 +70,38 @@ pub const Pool = struct {
     /// Run `func(ctx, i)` for i in [0, n_tasks) across all threads; returns when all are done.
     /// It waits for the tasks, not the workers: a worker that wakes late finds the job taken.
     pub fn run(self: *Pool, n_tasks: usize, ctx: *anyopaque, func: *const fn (*anyopaque, usize) void) void {
+        self.finish();
         if (n_tasks <= 1 or self.threads.len == 0) {
             for (0..n_tasks) |i| func(ctx, i);
             return;
         }
+        const e = self.post(n_tasks, ctx, func, n_tasks - 1);
+        self.drain(e);
+        self.wait(@intCast(n_tasks));
+    }
+
+    /// run without waiting: the workers take the tasks, finish (or the next run) waits for
+    /// them; ctx must live until then. With no workers the tasks run here.
+    pub fn start(self: *Pool, n_tasks: usize, ctx: *anyopaque, func: *const fn (*anyopaque, usize) void) void {
+        self.finish();
+        if (n_tasks == 0 or self.threads.len == 0) {
+            for (0..n_tasks) |i| func(ctx, i);
+            return;
+        }
+        self.bg = self.post(n_tasks, ctx, func, n_tasks);
+        self.bg_n = @intCast(n_tasks);
+    }
+
+    /// Wait for start's tasks, taking what is left of them.
+    pub fn finish(self: *Pool) void {
+        const e = self.bg orelse return;
+        self.bg = null;
+        self.drain(e);
+        self.wait(self.bg_n);
+    }
+
+    /// Publish a job and wake `wake` workers; its epoch.
+    fn post(self: *Pool, n_tasks: usize, ctx: *anyopaque, func: *const fn (*anyopaque, usize) void, wake: usize) u32 {
         const e = self.epoch.load(.monotonic) +% 1;
         // Close the last job before changing n_tasks: a late worker holding its counter
         // would otherwise check its index against the new count and claim a task again.
@@ -82,9 +113,11 @@ pub const Pool = struct {
         self.next.store(@as(u64, e) << 32, .release);
         self.epoch.store(e, .release);
         // as many workers as there are tasks beyond the caller's own
-        self.io.futexWake(u32, &self.epoch.raw, @intCast(@min(n_tasks - 1, self.threads.len)));
-        self.drain(e);
-        const n: u32 = @intCast(n_tasks);
+        self.io.futexWake(u32, &self.epoch.raw, @intCast(@min(wake, self.threads.len)));
+        return e;
+    }
+
+    fn wait(self: *Pool, n: u32) void {
         var spins: u32 = 0;
         while (true) {
             const d = self.done.load(.acquire);
@@ -240,6 +273,29 @@ test "runThen: each second task sees its group's first tasks done" {
         var j: J = .{ .a = @splat(.init(0)), .ok = .init(0), .g = g };
         pool.runThen(n, g, &j, J.f, J.f2);
         try std.testing.expectEqual(@as(u32, @intCast(n)), j.ok.load(.monotonic));
+    }
+}
+
+test "started jobs run every task once, waited for by finish or the next run" {
+    const gpa = std.testing.allocator;
+    const pool = try Pool.create(gpa, std.testing.io, 4);
+    defer pool.destroy();
+    const Job = struct {
+        hits: [24]std.atomic.Value(u32) = @splat(.init(0)),
+        fn work(p: *anyopaque, i: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            for (0..100 * (i % 4)) |_| std.atomic.spinLoopHint();
+            _ = j.hits[i].fetchAdd(1, .monotonic);
+        }
+    };
+    for (0..2000) |round| {
+        var a: Job = .{};
+        var b: Job = .{};
+        const n = 1 + round % 24;
+        pool.start(n, &a, Job.work);
+        if (round % 2 == 0) pool.finish() else pool.run(n, &b, Job.work);
+        for (a.hits[0..n]) |h| try std.testing.expectEqual(@as(u32, 1), h.load(.monotonic));
+        for (b.hits[0..n]) |h| try std.testing.expectEqual(@as(u32, @intCast(round % 2)), h.load(.monotonic));
     }
 }
 

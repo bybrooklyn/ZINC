@@ -1,8 +1,10 @@
-//! Threads of their own for deferred experts (defer.zig): kick returns at once, join waits.
-//! Apart from the Pool, so the next layer's immediate experts never queue behind them.
+//! Deferred experts (defer.zig) off the critical path: kick returns at once, join waits.
+//! On threads of their own, or with `pool` set on its idle workers (Pool.start; the next
+//! Pool.run waits for them first).
 const std = @import("std");
 const bpx = @import("bpx.zig");
 const silu = @import("math.zig").silu;
+const Pool = @import("pool.zig").Pool;
 
 pub const max_n = 16; // experts a job
 const spin_limit = 40000; // as Pool: bridges a layer's GPU phase
@@ -19,6 +21,7 @@ pub const Runner = struct {
     done: U32 = .init(0),
     n: u32 = 0,
     stop: bool = false,
+    pool: ?*Pool = null,
     // the job: written before kick, read by the threads
     bp: bpx.Layer = undefined,
     sel: [max_n]u32 = undefined,
@@ -77,13 +80,15 @@ pub const Runner = struct {
 
     /// Start the experts sel of layer bp on x (copied): ys[i] = expert sel[i](x).
     pub fn kick(r: *Runner, bp: bpx.Layer, sel: []const u32, x: []const f32) void {
-        std.debug.assert(sel.len <= max_n and r.done.load(.acquire) == r.n);
+        std.debug.assert(sel.len <= max_n);
+        r.join(); // the last job still reads aq, sel
         var xr: [8192]f32 align(64) = undefined;
         @memcpy(xr[0..r.H], x);
         bpx.quantRot(bpx.guSigns(bp), xr[0..r.H], r.aq, r.sum, r.scale);
         r.bp = bp;
         @memcpy(r.sel[0..sel.len], sel);
         const n: u32 = @intCast(sel.len);
+        if (r.pool) |p| return p.start(n, r, task);
         if (r.nt == 0 or n == 0) {
             for (0..n) |i| r.work(i);
             r.n = n;
@@ -101,6 +106,7 @@ pub const Runner = struct {
 
     /// Wait for the last kick's experts.
     pub fn join(r: *Runner) void {
+        if (r.pool) |p| return p.finish();
         var spins: u32 = 0;
         while (true) {
             const d = r.done.load(.acquire);
@@ -110,6 +116,11 @@ pub const Runner = struct {
                 std.atomic.spinLoopHint();
             } else r.io.futexWaitUncancelable(u32, &r.done.raw, d);
         }
+    }
+
+    fn task(p: *anyopaque, i: usize) void {
+        const r: *Runner = @ptrCast(@alignCast(p));
+        r.work(i);
     }
 
     fn work(r: *Runner, i: usize) void {
@@ -186,9 +197,12 @@ test "the runner's experts match bpx.experts bit for bit, whatever its threads" 
     var gu: [sel.len * 2 * I]f32 = undefined;
     var want: [sel.len * H]f32 = undefined;
     bpx.experts(null, l, &sel, &aq, &sum, &sc, I, H, 2, &gu, &want);
-    for ([_]usize{ 0, 1, 3 }) |t| {
+    const pool = try Pool.create(gpa, std.testing.io, 3);
+    defer pool.destroy();
+    for ([_]usize{ 0, 1, 3, 0 }, 0..) |t, k| {
         const r = try Runner.create(gpa, std.testing.io, t, H, I);
         defer r.destroy();
+        if (k == 3) r.pool = pool;
         for (0..20) |_| {
             r.kick(l, &sel, &x);
             r.join();

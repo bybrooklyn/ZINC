@@ -105,7 +105,7 @@ var bf16_experts = false;
 var all_resident = false; // every layer's experts in VRAM instead of slots
 var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
 /// Expert deferral for run's device step (defer_test.zig).
-pub var dfr: ?struct { k: usize, minw: f32 = 0, threads: usize = 4, same: bool = false } = null;
+pub var dfr: ?struct { k: usize, minw: f32 = 0, threads: usize = 0, same: bool = false } = null;
 
 fn tokens() [n_tok]u32 {
     var t: [n_tok]u32 = undefined;

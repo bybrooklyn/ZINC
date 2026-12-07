@@ -46,15 +46,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     const pool = try Pool.create(gpa, io, threads);
     defer pool.destroy();
     const Cfg = struct { k: usize, dt: usize };
-    const cfgs = [_]Cfg{ .{ .k = 0, .dt = 0 }, .{ .k = 1, .dt = 2 }, .{ .k = 2, .dt = 2 }, .{ .k = 3, .dt = 2 }, .{ .k = 4, .dt = 2 }, .{ .k = 2, .dt = 4 }, .{ .k = 3, .dt = 4 }, .{ .k = 4, .dt = 4 } };
-    const runners: [2]*Runner = .{ try Runner.create(gpa, io, 2, H, I), try Runner.create(gpa, io, 4, H, I) };
+    // dt: the runner's own threads, 0 for the pool's idle workers
+    const cfgs = [_]Cfg{ .{ .k = 0, .dt = 0 }, .{ .k = 1, .dt = 0 }, .{ .k = 2, .dt = 0 }, .{ .k = 3, .dt = 0 }, .{ .k = 4, .dt = 0 }, .{ .k = 2, .dt = 2 }, .{ .k = 3, .dt = 2 }, .{ .k = 4, .dt = 2 }, .{ .k = 4, .dt = 4 } };
+    const runners: [3]*Runner = .{ try Runner.create(gpa, io, 0, H, I), try Runner.create(gpa, io, 2, H, I), try Runner.create(gpa, io, 4, H, I) };
     defer for (runners) |r| r.destroy();
+    runners[0].pool = pool;
     try out.print("expert deferral, critical path a layer: {d} pool threads, {d} experts a layer ({d:.2} MB each); median of {d}\n", .{ threads, K, @as(f64, @floatFromInt(bytes_e)) / 1e6, rounds });
     for (gpu_us[0..n_gpu]) |g| {
         var us: [cfgs.len][rounds]f64 = undefined;
         var wait: [cfgs.len][rounds]f64 = undefined;
         for (0..rounds) |r| for (cfgs, 0..) |c, ci| {
-            const run_ = runners[@intFromBool(c.dt == 4)];
+            const run_ = runners[@min(2, c.dt / 2)];
             var sel: [K]u32 = undefined;
             var t0: u64 = 0;
             var waited: u64 = 0;
@@ -86,7 +88,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         for (cfgs, us, wait) |c, u, w| {
             const m = u[rounds / 2];
             const cpu = m - @as(f64, @floatFromInt(g));
-            try out.print("    k {d}, {d} deferral threads: {d:>6.1} us a layer (CPU part {d:>5.1}, waiting on deferred {d:>4.1}); saves {d:>5.1} us = {d:.2} ms a token at {d} layers\n", .{ c.k, c.dt, m, cpu, w[rounds / 2], base - m, (base - m) * n_layers / 1e3, n_layers });
+            try out.print("    k {d}, {s}: {d:>6.1} us a layer (CPU part {d:>5.1}, waiting on deferred {d:>4.1}); saves {d:>5.1} us = {d:.2} ms a token at {d} layers\n", .{ c.k, if (c.dt == 0) "pool     " else if (c.dt == 2) "2 threads" else "4 threads", m, cpu, w[rounds / 2], base - m, (base - m) * n_layers / 1e3, n_layers });
         }
     }
     try out.flush();
