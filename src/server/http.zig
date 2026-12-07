@@ -1943,6 +1943,35 @@ test "two clients taking turns each keep their own session, as /health shows" {
     (try std.json.parseFromSlice(std.json.Value, alloc, h.body, .{})).deinit();
 }
 
+test "streamed turns of one conversation come back to its slot" {
+    const alloc = std.testing.allocator;
+    var tok = try fixtureTokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = qwen4.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(qwen4.testdata.model);
+    var model = try qwen4.Model.init(alloc, &ckpt, qwen4.testdata.config);
+    defer model.deinit();
+    var sl = try Slots.init(alloc, &model, .{}, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    const cfg: ServerConfig = .{ .slots = &sl, .tokenizer = &tok, .max_tokens = 2 };
+    const head = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n{\"stream\":true,\"messages\":[";
+    const turns = [_][]const u8{
+        "{\"role\":\"user\",\"content\":\"abc\"}]}",
+        "{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "{\"role\":\"user\",\"content\":\"abc\"},{\"role\":\"assistant\",\"content\":\"a\"},{\"role\":\"user\",\"content\":\"b\"}]}",
+    };
+    for (turns) |t| {
+        const req = try std.mem.concat(alloc, u8, &.{ head, t });
+        defer alloc.free(req);
+        try expectSocketResponse(alloc, cfg, req, "200 OK", "event: message_stop");
+    }
+    const i = sl.active.?;
+    try std.testing.expect(sl.sessions[i].?.reused_tokens > 0);
+    try std.testing.expectEqual(@as(u64, 2), sl.stats[i].requests);
+    try std.testing.expectEqual(@as(u64, 0), sl.evictions);
+}
+
 test "live streams stop on peer close and the fixture session can generate again" {
     var previous: std.c.Sigaction = undefined;
     try ignoreSigpipe(&previous);
