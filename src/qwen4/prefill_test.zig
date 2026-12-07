@@ -104,3 +104,38 @@ test "decode with the thread pool matches decode without it" {
         try expectClose((try model.step(&a, t, true)).?, (try model.step(&b, t, true)).?);
     }
 }
+
+test "prefill's chunked indexer gives the same logits as attention token by token" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const attn = @import("attn.zig");
+    defer attn.idx_seq = false;
+    const pool = try model_zig.Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    var tokens: [301]u32 = undefined; // 75 groups, far past the tiny budget of 2
+    var prng = std.Random.DefaultPrng.init(5);
+    for (&tokens) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    try testing.expect(300 / model.cfg.idx_group > 4 * model.cfg.idx_budget / model.cfg.idx_group);
+    const V = model.cfg.vocab_size;
+    const out = try gpa.alloc(f32, 4 * V); // per path: the prefill's logits, the next step's
+    defer gpa.free(out);
+    for ([_]?*model_zig.Pool{ null, pool }) |pl| {
+        for ([_]usize{ 1, 7, 64, 512 }) |chunk| {
+            for ([_]bool{ true, false }, 0..) |seq, k| {
+                attn.idx_seq = seq;
+                var st = try model_zig.State.init(gpa, &model);
+                defer st.deinit();
+                st.pool = pl;
+                st.prefill_chunk = chunk;
+                @memcpy(out[2 * k * V ..][0..V], (try model.prefill(&st, tokens[0..300], true, null)).?);
+                @memcpy(out[(2 * k + 1) * V ..][0..V], (try model.step(&st, tokens[300], true)).?);
+            }
+            try testing.expectEqualSlices(f32, out[0 .. 2 * V], out[2 * V ..]);
+        }
+    }
+    try check(gpa, &model, pool, null, &tokens, 64); // and close to step by step
+}
