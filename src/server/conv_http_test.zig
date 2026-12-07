@@ -95,11 +95,14 @@ test "conversations over HTTP: turns reuse the prefix, title, search, rename, ex
     try std.testing.expectEqual(@as(usize, 4), msgs.len);
     try std.testing.expect(stats(msgs[3]).get("cache_n").?.integer > first_prompt); // the reply too
     const second_prompt = stats(msgs[3]).get("prompt_n").?.integer + stats(msgs[3]).get("cache_n").?.integer;
-    // later turns start at least from the last prompt (the reply's text is encoded anew)
+    const second_reply = stats(msgs[3]).get("predicted_n").?.integer;
+    // the next turn extends the session's own tokens: the last prompt and its reply as
+    // generated (the stored ids), not the reply's text encoded again
     _ = try f.call(f.cfg, "POST", try f.path("/zinc/conversations/{s}/messages", .{id}), "{\"content\":\"third\",\"settings\":{\"thinking\":\"off\"}}");
     c = try f.json("GET", try f.path("/zinc/conversations/{s}", .{id}), "");
     msgs = c.object.get("messages").?.array.items;
-    try std.testing.expect(stats(msgs[5]).get("cache_n").?.integer >= second_prompt);
+    try std.testing.expect(stats(msgs[5]).get("cache_n").?.integer >= second_prompt + second_reply - 1);
+    try std.testing.expect(msgs[3].object.get("ids") != null);
 
     // regenerate replaces the last reply
     _ = try f.call(f.cfg, "POST", try f.path("/zinc/conversations/{s}/regenerate", .{id}), "{\"settings\":{\"thinking\":\"off\"}}");
@@ -273,4 +276,83 @@ test "conversations over HTTP with slots and the scheduler: turns extend, titles
     // a title's state stays in its slot (the conversation goes on in another), demoted so
     // that slot is the next reused: at most one eviction a title, never a conversation
     try std.testing.expect(sl.evictions <= ids.len);
+}
+
+test "conversations over HTTP: after a restart the next turn restores the saved state" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = std.testing.allocator;
+    const dir = try f.path("{s}/convcache", .{f.cfg.home.?});
+    var cache = @import("../engine/conv_store.zig").Store.init(std.testing.io, gpa, dir, 1, 1 << 40);
+    cache.min_tokens = 8;
+    var cfg = f.cfg;
+    cfg.loaded_model = null;
+    const long = "{\"content\":\"" ++ "a long question about zebras and their stripes, a long question about zebras and their stripes, a long question about zebras and their stripes, a long question about zebras and their stripes, a long question about zebras and their stripes, a long question about zebras and their stripes, a long question about zebras and their stripes, a long question about zebras and their stripes, " ++ "\",\"settings\":{\"thinking\":\"off\",\"seed\":3}}";
+    const id = (try f.json("POST", "/zinc/conversations", "{}")).object.get("id").?.string;
+    {
+        var sl = try Slots.init(gpa, &f.model, .{ .max_context = 4096, .conv = &cache }, 1, std.math.maxInt(usize));
+        defer sl.deinit();
+        cfg.slots = &sl;
+        _ = try f.call(cfg, "POST", try f.path("/zinc/conversations/{s}/messages", .{id}), long);
+        try std.testing.expectEqual(@as(usize, 0), sl.saveAll()); // what serve does at a stop
+    }
+    // a new process: the stored conversation's next turn reads its state back
+    var sl = try Slots.init(gpa, &f.model, .{ .max_context = 4096, .conv = &cache }, 1, std.math.maxInt(usize));
+    defer sl.deinit();
+    cfg.slots = &sl;
+    _ = try f.call(cfg, "POST", try f.path("/zinc/conversations/{s}/messages", .{id}), "{\"content\":\"and then?\",\"settings\":{\"thinking\":\"off\"}}");
+    const c = try f.json("GET", try f.path("/zinc/conversations/{s}", .{id}), "");
+    const msgs = c.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), msgs.len);
+    const st = stats(msgs[3]);
+    try std.testing.expect(st.get("restored_n").?.integer > 300);
+    try std.testing.expect(st.get("cache_n").?.integer >= st.get("restored_n").?.integer);
+}
+
+test "conversations over HTTP: a server stop ends a turn at its next token, partial stored" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const shutdown = @import("../sys/shutdown.zig");
+    defer shutdown.reset();
+    var cfg = f.cfg;
+    cfg.max_tokens = 100_000;
+    f.session.max_context = 1 << 20;
+    const id = (try f.json("POST", "/zinc/conversations", "{}")).object.get("id").?.string;
+    const a = f.arena.allocator();
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    const body = "{\"content\":\"tell me everything\",\"settings\":{\"thinking\":\"off\",\"seed\":1}}";
+    try http.writeAll(fds[1], try std.fmt.allocPrint(a, "POST /zinc/conversations/{s}/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}", .{ id, body.len, body }));
+    const Reader = struct {
+        fn run(fd: std.c.fd_t, out: *std.ArrayList(u8)) void {
+            var stopped = false;
+            var b: [4096]u8 = undefined;
+            while (true) {
+                const n = std.c.read(fd, &b, b.len);
+                if (n <= 0) break;
+                out.appendSlice(std.testing.allocator, b[0..@intCast(n)]) catch break;
+                if (!stopped and std.mem.indexOf(u8, out.items, "\"delta\":{\"") != null) {
+                    stopped = true;
+                    shutdown.request();
+                }
+            }
+        }
+    };
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(std.testing.allocator);
+    const r = try std.Thread.spawn(.{}, Reader.run, .{ fds[1], &got });
+    http.testConnection(std.testing.allocator, cfg, fds[0]);
+    r.join();
+    _ = std.c.close(fds[1]);
+    shutdown.reset();
+    try std.testing.expect(std.mem.endsWith(u8, got.items, "data: [DONE]\n\n"));
+    try std.testing.expect(std.mem.indexOf(u8, got.items, "\"type\":\"title\"") == null);
+    const c = try f.json("GET", try f.path("/zinc/conversations/{s}", .{id}), "");
+    const msgs = c.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), msgs.len);
+    try std.testing.expect(stats(msgs[1]).get("stopped").?.bool);
+    try std.testing.expect(stats(msgs[1]).get("predicted_n").?.integer > 0);
+    try std.testing.expect(msgs[1].object.get("streaming") == null);
 }

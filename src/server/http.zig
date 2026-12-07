@@ -3022,6 +3022,7 @@ test {
     _ = @import("conv_api.zig");
     _ = @import("conv_turn.zig");
     _ = @import("conv_live.zig");
+    _ = @import("conv_ids.zig");
     _ = @import("conv_http_test.zig");
 }
 

@@ -12,6 +12,8 @@ const sd = @import("../tok/stream_decoder.zig");
 const engine = @import("../engine/model.zig");
 const Value = std.json.Value;
 const live = @import("conv_live.zig");
+const conv_ids = @import("conv_ids.zig");
+const shutdown = @import("../sys/shutdown.zig");
 
 pub const Kind = enum { message, regenerate };
 
@@ -81,6 +83,9 @@ pub const Stats = struct {
     predicted_per_token_ms: f64 = 0,
     predicted_per_second: f64 = 0,
     cache_n: usize = 0,
+    restored_n: usize = 0,
+    restore_ms: f64 = 0,
+    total_ms: f64 = 0,
     stopped: bool = false,
     truncated: bool = false,
 
@@ -105,6 +110,8 @@ pub const Turn = struct {
     conv_id: []const u8,
     /// The OpenAI chat request for the history (messages, reasoning_effort, sampling).
     body: []const u8,
+    /// The stored history `body` was made from (its replies' generated ids are reused).
+    msgs: []const Value = &.{},
     sink: *Sink,
     stop: *const std.atomic.Value(bool),
     content: std.ArrayList(u8) = .empty,
@@ -112,6 +119,10 @@ pub const Turn = struct {
     /// Tool steps (the tool_end records), stored on the message as `tools`.
     tools: std.ArrayList(Value) = .empty,
     stats: Stats = .{},
+    /// The reply's generated ids (stored with it); a tool loop that generates more than
+    /// once should leave them empty. after_end_think: generated after `</think>`.
+    ids: std.ArrayList(u32) = .empty,
+    after_end_think: bool = false,
     /// Called every 2 s while text comes (the server stores the reply so far).
     progress: ?*const fn (*Turn) void = null,
     progress_ctx: ?*anyopaque = null,
@@ -125,7 +136,9 @@ pub fn runTurn(t: *Turn) !void {
 /// Stream one reply to `t.body` into the sink and `t`.
 pub fn generate(t: *Turn) !void {
     const tok = t.cfg.tokenizer orelse return error.NoTokenizer;
-    const prompt = try http.promptIds(t.a, tok, .openai, t.body, t.cfg.chat);
+    var prompt = try http.promptIds(t.a, tok, .openai, t.body, t.cfg.chat);
+    prompt.ids = @constCast(try spliced(t.a, tok, prompt.ids, t.msgs));
+    t.after_end_think = !prompt.thinking;
     const gp = http.parseGenParams(t.a, t.body, t.cfg.max_tokens, t.cfg.default_sample);
     const lm = try http.sessionFor(t.cfg, prompt.ids, &.{});
     defer http.doneWith(t.cfg);
@@ -137,8 +150,14 @@ pub fn generate(t: *Turn) !void {
     var g: Gen = .{ .t = t, .lm = lm, .dec = .initWithThinking(t.a, prompt.thinking) };
     lm.st.chunk_hook = .{ .ctx = &g, .f = Gen.onChunk };
     defer lm.st.chunk_hook = null;
-    const n = lm.generateStream(t.a, prompt.ids, gp.max_tokens, tok.special_to_id.get("<|im_end|>"), gp.sample, &g, Gen.onToken) catch |e|
-        if (e == error.ClientDisconnected and g.stopped) 0 else return e; // stopped in the prefill
+    const n = lm.generateStream(t.a, prompt.ids, gp.max_tokens, tok.special_to_id.get("<|im_end|>"), gp.sample, &g, Gen.onToken) catch |e| blk: {
+        // /stop in the prefill, or a server stop (sys/shutdown.zig) anywhere: what came stays
+        if ((e == error.ClientDisconnected and g.stopped) or shutdown.requested()) {
+            g.stopped = true;
+            break :blk t.ids.items.len;
+        }
+        return e;
+    };
     try g.dec.flush(&g, Gen.onEvent);
     t.stats = .{
         .prompt_n = prompt.ids.len -| lm.reused_tokens,
@@ -146,6 +165,9 @@ pub fn generate(t: *Turn) !void {
         .predicted_n = n,
         .prompt_ms = @as(f64, @floatFromInt(usage.prompt_ns)) / std.time.ns_per_ms,
         .predicted_ms = @as(f64, @floatFromInt(usage.work_ns)) / std.time.ns_per_ms,
+        .restored_n = lm.restored_tokens,
+        .restore_ms = @as(f64, @floatFromInt(lm.restore_ns)) / std.time.ns_per_ms,
+        .total_ms = if (usage.begin_ns == 0) 0 else @as(f64, @floatFromInt(engine.Session.monoNs() -| usage.begin_ns)) / std.time.ns_per_ms,
         .stopped = g.stopped,
         .truncated = lm.truncated and !g.stopped,
     };
@@ -156,6 +178,13 @@ pub fn generate(t: *Turn) !void {
 
 const zstats = @import("stats.zig");
 
+/// The template's prompt with the stored replies' own ids (conv_ids.zig).
+fn spliced(a: std.mem.Allocator, tok: anytype, ids: []const u32, msgs: []const Value) ![]const u32 {
+    const st = tok.special_to_id;
+    const m: conv_ids.Marks = .{ .think = st.get("<think>") orelse return ids, .end_think = st.get("</think>") orelse return ids, .im_end = st.get("<|im_end|>") orelse return ids };
+    return conv_ids.splice(a, ids, msgs, m);
+}
+
 const Gen = struct {
     t: *Turn,
     lm: *engine.Session,
@@ -165,7 +194,7 @@ const Gen = struct {
     saved_ms: i64 = 0,
 
     fn halt(g: *Gen) bool {
-        g.stopped = g.stopped or g.t.stop.load(.acquire);
+        g.stopped = g.stopped or g.t.stop.load(.acquire) or shutdown.requested();
         return g.stopped;
     }
     /// Between prefill chunks: a keep-alive, and /stop ends it there.
@@ -177,6 +206,7 @@ const Gen = struct {
     fn onToken(g: *Gen, id: u32) !void {
         g.lm.st.chunk_hook = null;
         if (g.halt()) return error.StopSequence; // a normal end: the reply so far stays
+        try g.t.ids.append(g.t.a, id);
         g.buf.clearRetainingCapacity();
         try g.t.cfg.tokenizer.?.appendDecodedToken(g.t.a, &g.buf, id);
         try g.dec.feed(g.buf.items, g, onEvent);
@@ -315,12 +345,16 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     sink.zinc(a, .{ .type = "start", .conversation = id, .user = user_id, .assistant = reply_id });
     var progress: Progress = .{ .store = store, .conv = id, .reply_id = reply_id };
     progress.save(a, "", "") catch {};
-    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try requestBody(a, conv.msgs.items, s, null), .sink = &sink, .stop = &b.stop, .progress = Progress.f, .progress_ctx = &progress };
+    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try requestBody(a, conv.msgs.items, s, null), .msgs = conv.msgs.items, .sink = &sink, .stop = &b.stop, .progress = Progress.f, .progress_ctx = &progress };
     const failed: ?anyerror = if (runTurn(&t)) |_| null else |e| e;
 
     // stored whatever happened: a stopped or broken reply keeps what was written
     var m = try cs.message(a, reply_id, "assistant", t.content.items);
     if (t.reasoning.items.len > 0) try m.object.put(a, "reasoning", .{ .string = t.reasoning.items });
+    if (t.ids.items.len > 0) {
+        try m.object.put(a, "ids", .{ .string = try conv_ids.encode(a, t.ids.items) });
+        if (t.after_end_think) try m.object.put(a, "ids_after", .{ .string = "end_think" });
+    }
     if (t.tools.items.len > 0) try m.object.put(a, "tools", .{ .array = .fromOwnedSlice(a, t.tools.items) });
     var stats = try @import("conv_io.zig").cloneValue(a, try jsonValue(a, t.stats));
     if (failed) |e| try stats.object.put(a, "error", .{ .string = @errorName(e) });
@@ -404,7 +438,8 @@ const title_ask = "Write a title of at most six words for this conversation. Rep
 /// off, greedy, at most 12 tokens.
 fn makeTitle(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, s: TurnSettings) ![]const u8 {
     const tok = cfg.tokenizer.?;
-    const prompt = try http.promptIds(a, tok, .openai, try requestBody(a, msgs, s, title_ask), cfg.chat);
+    var prompt = try http.promptIds(a, tok, .openai, try requestBody(a, msgs, s, title_ask), cfg.chat);
+    prompt.ids = @constCast(try spliced(a, tok, prompt.ids, msgs));
     const lm = try http.sessionFor(cfg, prompt.ids, &.{});
     defer http.doneWith(cfg);
     if (prompt.ids.len + 12 >= lm.max_context) return error.ContextTooLong;
@@ -420,7 +455,11 @@ fn primePrefix(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value
     const p = try @import("../tok/chat.zig").encode(a, .openai, try requestBody(a, msgs, s, null), cfg.chat);
     const k: usize = if (p.effort == .off) 3 else 2; // the open assistant turn: im_start, <think>[, </think>]
     if (p.segments.len <= k) return;
-    const ids = try cfg.tokenizer.?.encodeSegments(a, p.segments[0 .. p.segments.len - k]);
+    const tok = cfg.tokenizer.?;
+    const all = try spliced(a, tok, try tok.encodeSegments(a, p.segments), msgs);
+    const open_turn = try tok.encodeSegments(a, p.segments[p.segments.len - k ..]);
+    if (all.len <= open_turn.len) return;
+    const ids = all[0 .. all.len - open_turn.len];
     const lm = try http.sessionFor(cfg, ids, &.{});
     defer http.doneWith(cfg);
     if (ids.len >= lm.max_context) return;

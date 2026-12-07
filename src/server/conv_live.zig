@@ -116,7 +116,7 @@ pub fn follow(id: []const u8, ctx: anytype, comptime write: fn (@TypeOf(ctx), []
             if (!write(ctx, chunk[0..n])) return true;
             sent += n;
         }
-        if (over) return true;
+        if (over or @import("../sys/shutdown.zig").requested()) return true;
         if (n == 0) {
             var ts: std.c.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
             _ = std.c.nanosleep(&ts, null);
