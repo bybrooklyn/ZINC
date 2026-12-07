@@ -506,6 +506,7 @@ test {
     _ = @import("pool.zig");
     _ = @import("session.zig");
     _ = @import("sensitivity.zig");
+    _ = @import("batch.zig");
     _ = Mtp;
     _ = vision;
     _ = image;

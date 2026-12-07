@@ -186,7 +186,7 @@ pub fn layerOne(m: *const Model, st: *State, li: usize, ch: *Chunk, chunk: []con
 const PreCtx = struct { cfg: *const Config, h: *const hyper.Hyper, ch: *Chunk };
 
 /// hyper.pre for every token: xs gets the mixed input, injs the inject weights.
-fn pre(cfg: *const Config, st: *State, h: *const hyper.Hyper, ch: *Chunk, n: usize, with_inject: bool) void {
+pub fn pre(cfg: *const Config, st: *State, h: *const hyper.Hyper, ch: *Chunk, n: usize, with_inject: bool) void {
     const t0 = now();
     defer st.prof.hyper += now() - t0;
     const start = st.decodeNow();
@@ -237,7 +237,7 @@ fn perToken(st: *State, n: usize, ctx: anytype, comptime f: anytype) void {
     if (st.pool) |pl| pl.run(n, &job, Job.work) else for (0..n) |t| Job.work(&job, t);
 }
 
-fn inject(st: *const State, H: usize, hc: usize, ch: *Chunk, n: usize) void {
+pub fn inject(st: *const State, H: usize, hc: usize, ch: *Chunk, n: usize) void {
     const start = st.decodeNow();
     defer st.timeDecode(.hyper, start);
     for (0..n) |t| hyper.inject(row(ch.streams, t, H * hc), row(ch.ys, t, H), row(ch.injs, t, hc));
