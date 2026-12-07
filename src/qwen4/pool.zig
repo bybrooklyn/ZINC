@@ -5,6 +5,16 @@ const mat = @import("mat.zig");
 /// decode layer's GPU phase, so the next dispatch does not pay a futex wake.
 const spin_limit = 40000;
 
+extern "c" fn qwen4_pin_thread_cpu(cpu_id: c_int) void;
+
+/// Q4Z_PIN=1: worker i runs on logical CPU i (0..n-1 are separate physical cores here), so
+/// two expert threads never share a core. Off by default: on a busy desktop a pinned thread
+/// cannot move away from a loaded core.
+fn pinned() bool {
+    const v = std.c.getenv("Q4Z_PIN") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
 /// Worker threads for row-parallel matvecs. Idle workers sleep on a futex.
 pub const Pool = struct {
     io: std.Io,
@@ -28,8 +38,10 @@ pub const Pool = struct {
             self.threads.len = started;
             self.destroy();
         }
-        for (self.threads) |*t| {
-            t.* = try std.Thread.spawn(.{}, worker, .{self});
+        const pin = pinned() and n_threads <= (std.Thread.getCpuCount() catch 0) / 2;
+        if (pin) qwen4_pin_thread_cpu(0);
+        for (self.threads, 1..) |*t, cpu| {
+            t.* = try std.Thread.spawn(.{}, worker, .{ self, if (pin) @as(c_int, @intCast(cpu)) else -1 });
             started += 1;
         }
         return self;
@@ -77,7 +89,8 @@ pub const Pool = struct {
         }
     }
 
-    fn worker(self: *Pool) void {
+    fn worker(self: *Pool, cpu: c_int) void {
+        if (cpu >= 0) qwen4_pin_thread_cpu(cpu);
         var seen: u32 = 0;
         while (true) {
             var spins: u32 = 0;
