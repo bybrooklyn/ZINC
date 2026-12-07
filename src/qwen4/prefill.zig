@@ -79,11 +79,12 @@ pub fn row(buf: []f32, t: usize, dim: usize) []f32 {
 }
 
 /// Feed `tokens` into st; afterwards st.x holds the last token's final mix, as after `step`.
-pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits: ?[]f32) !void {
-    // the trunk resident on the GPU when there is one (calibration and per-token logits use
-    // the host path)
+/// `streams`, if set, gets each token's final HC streams ([n][hidden * hc_count]).
+pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits: ?[]f32, streams: ?[]f32) !void {
+    // the trunk resident on the GPU when there is one (calibration, per-token logits and
+    // streams use the host path)
     if (st.trunk) |d| {
-        if (logits == null and st.calib == null and std.c.getenv("Q4Z_NO_DEVPREFILL") == null) return @import("prefill_dev.zig").run(m, st, d, tokens, per);
+        if (logits == null and streams == null and st.calib == null and std.c.getenv("Q4Z_NO_DEVPREFILL") == null) return @import("prefill_dev.zig").run(m, st, d, tokens, per);
     }
     const c = &m.cfg;
     const H = c.hidden_size;
@@ -117,6 +118,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
             st.prof.moe += now() - tm;
             inject(H, c.hc_count, &ch, n);
         }
+        if (streams) |out| @memcpy(out[done * H4 ..][0 .. n * H4], ch.streams[0 .. n * H4]);
         st.streams = row(ch.streams, n - 1, H4);
         if (logits) |all| {
             pre(c, st, &m.mixer, &ch, n, false);

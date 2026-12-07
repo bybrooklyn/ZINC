@@ -369,7 +369,7 @@ pub const Model = struct {
             return out;
         }
         for (tokens) |t| if (t >= self.cfg.vocab_size) return Error.TokenOutOfRange;
-        try @import("prefill.zig").run(self, st, tokens, @max(1, st.prefill_chunk), null);
+        try @import("prefill.zig").run(self, st, tokens, @max(1, st.prefill_chunk), null, null);
         if (!want_logits) return null;
         return self.head(st, output);
     }
@@ -377,14 +377,21 @@ pub const Model = struct {
     /// One chunk, with an optional full vocabulary row for each input token.
     /// A null output replays the chunk without running the vocabulary head.
     pub fn decodeBatch(self: *const Model, st: *State, tokens: []const u32, logits: ?[]f32) !void {
+        return self.decodeBatchStreams(st, tokens, logits, null);
+    }
+
+    /// decodeBatch that also copies each token's final HC streams into `streams`
+    /// ([n][hidden * hc_count]), for an MTP drafter. Needs st.dev == null (the host step).
+    pub fn decodeBatchStreams(self: *const Model, st: *State, tokens: []const u32, logits: ?[]f32, streams: ?[]f32) !void {
         if (tokens.len == 0) return;
         if (tokens.len == 1) {
             const result = try self.step(st, tokens[0], logits != null);
             if (logits) |all| @memcpy(all, result.?);
+            if (streams) |out| @memcpy(out[0..st.streams.len], st.streams);
             return;
         }
         for (tokens) |t| if (t >= self.cfg.vocab_size) return Error.TokenOutOfRange;
-        try @import("prefill.zig").run(self, st, tokens, tokens.len, logits);
+        try @import("prefill.zig").run(self, st, tokens, tokens.len, logits, streams);
     }
 };
 
@@ -407,4 +414,32 @@ test {
     _ = image;
     _ = vision_input;
     _ = @import("state.zig");
+}
+
+test "decodeBatchStreams gives each position's final streams, as step does" {
+    const gpa = std.testing.allocator;
+    var ckpt = Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var a = try State.init(gpa, &model);
+    defer a.deinit();
+    var b = try State.init(gpa, &model);
+    defer b.deinit();
+    const tokens = [_]u32{ 11, 22, 33, 44, 55 };
+    const W = a.streams.len;
+    const rows = try gpa.alloc(f32, tokens.len * W);
+    defer gpa.free(rows);
+    _ = try model.step(&a, 7, false);
+    _ = try model.step(&b, 7, false);
+    try model.decodeBatchStreams(&a, &tokens, null, rows);
+    for (tokens, 0..) |t, i| {
+        _ = try model.step(&b, t, false);
+        for (b.streams, rows[i * W ..][0..W]) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-4);
+    }
+    try model.decodeBatchStreams(&a, tokens[0..1], null, rows[0..W]);
+    _ = try model.step(&b, tokens[0], false);
+    try std.testing.expectEqualSlices(f32, a.streams, rows[0..W]);
+    for (b.streams, rows[0..W]) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-4);
 }
