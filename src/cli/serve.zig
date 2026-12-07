@@ -228,6 +228,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .image_cache = &image_cache,
         .grammar = grammar,
         .grammar_vocab = if (gv) |*v| v else null,
+        .experts_mode = load.experts_mode,
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
     }, out);
     return 0;

@@ -6,6 +6,8 @@ const responses = @import("responses.zig");
 const placement = @import("placement.zig");
 const moe = @import("../engine/moe.zig");
 const stops = @import("stops.zig");
+const zstats = @import("stats.zig");
+const ctx_limit = @import("ctx_limit.zig");
 const chat_resp = @import("../tok/chat_resp.zig");
 const grammar_req = @import("../tok/grammar_req.zig");
 const bpe = @import("../tok/bpe.zig");
@@ -63,6 +65,8 @@ pub const ServerConfig = struct {
     grammar: bool = true,
     /// The vocab trie for that (serve builds it); null: each constrained request builds one.
     grammar_vocab: ?*const grammar_req.Vocab = null,
+    /// Where the experts live (load.experts_mode), for /zinc/stats; "" unknown.
+    experts_mode: []const u8 = "",
 };
 
 /// Set the request's constraint on `lm`, if it asks for one; `unconstrain` after.
@@ -228,7 +232,7 @@ fn isAllowedLocalOrigin(req: []const u8) bool {
 fn isAuthorized(cfg: ServerConfig, req: []const u8) bool {
     const key = cfg.api_key orelse return true;
     const path = requestPath(req);
-    if (!std.mem.startsWith(u8, path, "/v1/") and
+    if (!std.mem.startsWith(u8, path, "/v1/") and !std.mem.startsWith(u8, path, "/zinc/") and
         !std.mem.eql(u8, path, "/props") and !std.mem.eql(u8, path, "/slots") and
         !std.mem.eql(u8, path, "/tokenize")) return true;
     const hdr_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
@@ -914,6 +918,34 @@ fn contextSize(cfg: ServerConfig) usize {
     return 0;
 }
 
+/// The engine's side of /zinc/stats (slot figures as of their last request).
+fn engineStats(cfg: ServerConfig) zstats.Engine {
+    var e: zstats.Engine = .{ .model = model_id, .loaded = hasModel(cfg), .context_limit = contextSize(cfg), .experts = cfg.experts_mode };
+    var dev: ?*engine.devstep.Dev = null;
+    if (cfg.slots) |sl| {
+        while (!sl.lock.tryLock()) std.atomic.spinLoopHint();
+        defer sl.lock.unlock();
+        e.generating = sl.active != null;
+        var newest: u64 = 0;
+        for (sl.stats) |st| if (st.live and st.used >= newest) {
+            newest = st.used;
+            e.context_used = st.tokens;
+        };
+        dev = sl.settings.dev;
+    } else if (cfg.loaded_model) |lm| {
+        e.context_used = lm.history.items.len;
+        dev = lm.st.dev;
+    }
+    if (dev) |d| if (d.xc) |xc| {
+        e.expert_cache = .{
+            .hits = @atomicLoad(u64, &xc.hits, .monotonic),
+            .lookups = @atomicLoad(u64, &xc.lookups, .monotonic),
+            .fills = @atomicLoad(u64, &xc.fills, .monotonic),
+        };
+    };
+    return e;
+}
+
 fn props(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
     const ready = hasModel(cfg) and cfg.tokenizer != null;
     return jsonResponse(alloc, .{
@@ -1021,6 +1053,7 @@ const ChatFailure = struct {
             error.UnsupportedRole => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported message role"),
             error.EmptyPrompt => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "prompt contains no tokens"),
             error.ContextTooLong => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "prompt exceeds the context limit (raise it with --ctx)"),
+            error.InvalidContextLimit => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_context must be a whole number from 1 to the server's context (n_ctx in /props)"),
             error.InvalidResponseFormat => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported response_format, tool_choice or tool schema"),
             else => init(api, "500 Internal Server Error", "server_error", "api_error", "chat generation failed"),
         };
@@ -1078,6 +1111,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
 
     if (getRoute(req_line, "/props")) return props(alloc, cfg);
     if (getRoute(req_line, "/slots")) return slotsResponse(alloc, cfg);
+    if (getRoute(req_line, "/zinc/stats")) return .{ .status = "200 OK", .content_type = "application/json", .body = try zstats.json(alloc, engineStats(cfg)) };
     if (std.mem.startsWith(u8, req_line, "POST ") and std.mem.eql(u8, requestPath(req_line), "/tokenize")) return tokenize(alloc, cfg, req);
 
     if (getRoute(req_line, "/health")) {
@@ -1167,6 +1201,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             thinking = prompt.thinking;
             var vis = try withImages(alloc, cfg, tok, &prompt);
             defer if (vis) |*o| o.deinit(alloc);
+            if (try ctx_limit.budget(req_root, prompt.ids.len, contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
             const lm = try sessionFor(cfg, prompt.ids, if (vis) |o| o.images else &.{});
             defer doneWith(cfg);
             defer lm.images = &.{};
@@ -1293,13 +1328,15 @@ const ChatTimings = struct {
     predicted_ms: f64,
 
     fn measure(usage: engine.Session.GenerationUsage, total: usize, cached: usize) ChatTimings {
-        return .{
+        const t: ChatTimings = .{
             .prompt_n = total -| cached,
             .cache_n = cached,
             .prompt_ms = @as(f64, @floatFromInt(usage.prompt_ns)) / std.time.ns_per_ms,
             .predicted_n = usage.tokens,
             .predicted_ms = @as(f64, @floatFromInt(usage.work_ns)) / std.time.ns_per_ms,
         };
+        zstats.record(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms);
+        return t;
     }
 };
 
@@ -1793,7 +1830,7 @@ fn serveEmbedded(alloc: std.mem.Allocator, bundle: *const ui_embed.Bundle, req: 
 }
 
 const static_api_names = std.StaticStringMap(void).initComptime(.{
-    .{"health"}, .{"props"}, .{"slots"}, .{"tokenize"}, .{"v1"}, .{"tools"}, .{"cors-proxy"},
+    .{"health"}, .{"props"}, .{"slots"}, .{"tokenize"}, .{"v1"}, .{"tools"}, .{"cors-proxy"}, .{"zinc"},
 });
 
 fn rootSpaIndex(alloc: std.mem.Allocator, io: std.Io, asset: static_ui.Asset) !?[]u8 {
@@ -1849,6 +1886,10 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
             return;
         } else null;
         defer if (vis) |*o| o.deinit(alloc);
+        const room = ctx_limit.budget(req_root, prompt.ids.len, contextSize(cfg)) catch |err| {
+            reportChatFailure(fd, api.?, err, false);
+            return;
+        };
         const lm = sessionFor(cfg, prompt.ids, if (vis) |o| o.images else &.{}) catch |err| {
             reportChatFailure(fd, api.?, err, hs);
             return;
@@ -1860,6 +1901,7 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
             return;
         }
         var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
+        if (room) |b| gp.max_tokens = @min(gp.max_tokens, b);
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
         reseed(cfg, lm, gp.seed);
@@ -2667,6 +2709,9 @@ test {
     _ = @import("slots.zig");
     _ = @import("scheduler.zig");
     _ = @import("http_sched_test.zig");
+    _ = @import("stats.zig");
+    _ = @import("ctx_limit.zig");
+    _ = @import("zinc_api_test.zig");
 }
 
 test "Prefilled thinking separates reasoning from answers in both JSON and SSE formats" {
