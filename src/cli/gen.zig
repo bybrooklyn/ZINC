@@ -88,6 +88,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer if (gpu) |g| g.deinit();
     st.gpu = gpu;
     model.preload(gpu);
+    const dev = gpu_opt.devstep(gpa, gpu, &model, out);
+    defer if (dev) |d| d.deinit();
+    st.dev = dev;
     var lookup: qwen4.spec.Lookup = .{};
     if (spec_n > 0) session.speculative = .{ .drafter = lookup.drafter(), .max_draft = spec_n };
 

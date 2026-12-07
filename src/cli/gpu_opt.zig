@@ -44,3 +44,17 @@ pub fn setup(gpa: std.mem.Allocator, model: *const qwen4.Model, spec: Spec, out:
     try out.flush();
     return gpu;
 }
+
+/// The GPU-resident decode step, when every per-token weight is in VRAM
+/// (Q4Z_NO_DEVSTEP=1 keeps decode on the per-matvec path).
+pub fn devstep(gpa: std.mem.Allocator, gpu: ?*qwen4.Gpu, model: *const qwen4.Model, out: *std.Io.Writer) ?*qwen4.devstep.Dev {
+    const g = gpu orelse return null;
+    if (std.c.getenv("Q4Z_NO_DEVSTEP") != null or !qwen4.devstep.allResident(g, model)) return null;
+    const d = qwen4.devstep.Dev.init(gpa, g, model) catch |e| {
+        out.print("q4z: GPU-resident decode unavailable ({s}); using per-matvec GPU calls\n", .{@errorName(e)}) catch {};
+        return null;
+    };
+    out.writeAll("q4z: decode runs the trunk on the GPU\n") catch {};
+    out.flush() catch {};
+    return d;
+}

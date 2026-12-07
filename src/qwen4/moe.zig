@@ -47,14 +47,21 @@ fn route(c: *const Config, logits: []const f32, sel: []u32, wts: []f32) void {
 pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f32, out: []f32) void {
     const H = c.hidden_size;
     const E = c.num_experts;
-    const I = c.moe_inter;
-    const top_k = c.top_k;
 
     const logits = st.moe_logits[0..E];
     const S = c.shared_inter;
     var scale: [1]f32 = undefined;
     // the router and the shared expert's input projections read the same x: one GPU trip
     st.matvecs(&.{ m.router, m.sh_gate, m.sh_up, m.sh_scale }, x, &.{ logits, st.moe_sg[0..S], st.moe_su[0..S], &scale });
+    routed(c, st, m, li, x, logits, out);
+    sharedOut(c, st, m, scale[0], st.moe_y[0..H], out);
+}
+
+/// out = the routed experts' weighted sum for x, given the router's logits for x.
+pub fn routed(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f32, logits: []const f32, out: []f32) void {
+    const H = c.hidden_size;
+    const I = c.moe_inter;
+    const top_k = c.top_k;
     const sel = st.moe_sel[0..top_k];
     const wts = st.moe_w[0..top_k];
     route(c, logits, sel, wts);
@@ -108,8 +115,6 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
         if (q) st.qmatvec(m.q_down.?.rowsView(e * H, H), gu[0..I], y) else st.matvec(m.down.rowsView(e * H, H), gu[0..I], y);
         axpy(wt, y, out);
     }
-
-    sharedOut(c, st, m, scale[0], y, out);
 }
 
 /// out += the shared expert's output, its gate/up already in moe_sg/moe_su.

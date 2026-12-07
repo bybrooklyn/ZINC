@@ -238,6 +238,65 @@ pub const Gpu = struct {
 
     const max_group = 8;
 
+    // ---- device-resident work (devstep.zig): inputs and outputs stay in VRAM ----
+
+    pub fn func(self: *Gpu, name: [*:0]const u8) !hal.Func {
+        return B.getFunc(self.mod, name);
+    }
+
+    /// n floats of VRAM, zeroed.
+    pub fn allocF32(self: *Gpu, n: usize) !hal.DevPtr {
+        const d = try B.alloc(@max(1, n) * 4);
+        errdefer B.free(d);
+        const z = try self.gpa.alloc(f32, @max(1, n));
+        defer self.gpa.free(z);
+        @memset(z, 0);
+        try B.upload(d, std.mem.sliceAsBytes(z), self.stream);
+        try B.syncStream(self.stream);
+        return d;
+    }
+
+    pub fn freeDev(_: *Gpu, d: hal.DevPtr) void {
+        B.free(d);
+    }
+
+    /// Host -> VRAM, ordered on the stream.
+    pub fn put(self: *Gpu, d: hal.DevPtr, data: []const f32) !void {
+        try B.upload(d, std.mem.sliceAsBytes(data), self.stream);
+    }
+
+    /// VRAM -> host; waits for everything queued before it.
+    pub fn get(self: *Gpu, data: []f32, d: hal.DevPtr) !void {
+        const t0 = now();
+        defer self.busy_ns += now() - t0;
+        try B.download(std.mem.sliceAsBytes(data), d, self.stream);
+        try B.syncStream(self.stream);
+        self.trips += 1;
+    }
+
+    pub fn launch(self: *Gpu, f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, params: []?*anyopaque) !void {
+        try B.launch(f, grid, block, smem, self.stream, params);
+        self.launches += 1;
+    }
+
+    /// y = m x with x and y in VRAM; no copy, no wait. `m` must be resident.
+    pub fn mvDev(self: *Gpu, m: Mat, x: hal.DevPtr, y: hal.DevPtr) !void {
+        const w = self.findHit(m) orelse return error.NotResident;
+        var pw = w.dev;
+        var px = x;
+        var py = y;
+        var rows: u32 = @intCast(m.rows);
+        var cols: u32 = @intCast(m.cols);
+        var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols };
+        const e = @backingInt(m.enc);
+        const f: [3]hal.Func = if (w.q8) self.q8 else .{ self.warp[e], self.block[e], self.batch[e] };
+        if (m.rows >= warp_rows_min) {
+            try self.launch(f[0], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+        } else {
+            try self.launch(f[1], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+        }
+    }
+
     pub fn now() u64 {
         if (@import("builtin").os.tag != .linux) return 0;
         var ts: std.os.linux.timespec = undefined;

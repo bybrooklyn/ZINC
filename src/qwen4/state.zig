@@ -48,6 +48,8 @@ pub const State = struct {
     prof: struct { attn: u64 = 0, gdn: u64 = 0, ple: u64 = 0, hyper: u64 = 0, moe: u64 = 0 } = .{},
     /// Wall time per part of single-token steps (GPU calls included in each part).
     step_prof: struct { ple: u64 = 0, mixer: u64 = 0, hyper: u64 = 0, moe: u64 = 0 } = .{},
+    /// Decode on the GPU-resident trunk (devstep.zig) when set.
+    dev: ?*@import("devstep.zig").Dev = null,
     /// Called after each prefill chunk (the server sends keep-alives and notices a client
     /// that left); an error stops the prefill.
     chunk_hook: ?Hook = null,

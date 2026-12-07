@@ -1,0 +1,341 @@
+//! Decode with the trunk resident on the GPU: the residual streams, hyper-connections, GDN
+//! (state included) and the shared expert never leave VRAM within a token. Each layer meets
+//! the CPU once for its routed experts (x and the router logits down, the routed sum up);
+//! attention and the PLE layer still run on the CPU around their own copies. About 52 waits a
+//! token instead of ~330 round trips. GDN state moves to the GPU after prefill (push) and back
+//! after decode (pull), so prefill, snapshots and the disk cache are unchanged.
+const std = @import("std");
+const hal = @import("../gpu/hal.zig");
+const Gpu = @import("gpu.zig").Gpu;
+const Model = @import("model.zig").Model;
+const State = @import("state.zig").State;
+const Hyper = @import("hyper.zig").Hyper;
+const Mat = @import("mat.zig").Mat;
+const moe = @import("moe.zig");
+const attn = @import("attn.zig");
+const ple = @import("ple.zig");
+
+const Ptr = hal.DevPtr;
+
+const GdnDev = struct { s: Ptr, hist: Ptr, conv: Ptr, a_exp: Ptr, dt_bias: Ptr, norm: Ptr };
+
+pub const Dev = struct {
+    gpa: std.mem.Allocator,
+    gpu: *Gpu,
+    // per token
+    streams: Ptr,
+    xl: Ptr, // [H + E]: x, then router logits (downloaded together)
+    y: Ptr,
+    normed: Ptr,
+    rank: Ptr,
+    gate: Ptr,
+    inj: Ptr,
+    raw: Ptr,
+    qkv: Ptr,
+    z: Ptr,
+    ga: Ptr,
+    gb: Ptr,
+    o: Ptr,
+    sg: Ptr,
+    su: Ptr,
+    scale: Ptr,
+    shy: Ptr,
+    logits: Ptr,
+    // weights that are vectors, uploaded once
+    attn_norm: []Ptr, // per layer, attn_hc then mlp_hc norm1p
+    mlp_norm: []Ptr,
+    mixer_norm: Ptr,
+    gdn: []?GdnDev,
+    host_xl: []f32,
+    host_y: []f32,
+    k: struct { rms: hal.Func, rank: hal.Func, mix: hal.Func, inj_act: hal.Func, inject: hal.Func, conv: hal.Func, l2: hal.Func, head: hal.Func, silu_mul: hal.Func, add_sig: hal.Func },
+    owned: std.ArrayList(Ptr) = .empty,
+
+    /// Needs every per-token weight resident (offload.upload with nothing skipped).
+    pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
+        const c = &model.cfg;
+        const H = c.hidden_size;
+        const H4 = H * c.hc_count;
+        const vd = c.num_v_heads * c.v_head_dim;
+        const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+        if (gpu.find(model.lm_head) == null) return error.NotResident;
+        const d = try gpa.create(Dev);
+        errdefer gpa.destroy(d);
+        d.* = undefined;
+        d.gpa = gpa;
+        d.gpu = gpu;
+        d.owned = .empty;
+        errdefer d.deinit();
+        const A = struct {
+            fn f(dv: *Dev, n: usize) !Ptr {
+                const p = try dv.gpu.allocF32(n);
+                try dv.owned.append(dv.gpa, p);
+                return p;
+            }
+            fn up(dv: *Dev, v: []const f32) !Ptr {
+                const p = try f(dv, v.len);
+                try dv.gpu.put(p, v);
+                return p;
+            }
+        };
+        d.streams = try A.f(d, H4);
+        d.xl = try A.f(d, H + c.num_experts);
+        d.y = try A.f(d, H);
+        d.normed = try A.f(d, H4);
+        d.rank = try A.f(d, c.hc_lowrank);
+        d.gate = try A.f(d, H4);
+        d.inj = try A.f(d, c.hc_count);
+        d.raw = try A.f(d, cd);
+        d.qkv = try A.f(d, cd);
+        d.z = try A.f(d, vd);
+        d.ga = try A.f(d, c.num_v_heads);
+        d.gb = try A.f(d, c.num_v_heads);
+        d.o = try A.f(d, vd);
+        d.sg = try A.f(d, c.shared_inter);
+        d.su = try A.f(d, c.shared_inter);
+        d.scale = try A.f(d, 1);
+        d.shy = try A.f(d, H);
+        d.logits = try A.f(d, c.vocab_size);
+        const L = model.layers.len;
+        d.attn_norm = try gpa.alloc(Ptr, L);
+        d.mlp_norm = try gpa.alloc(Ptr, L);
+        d.gdn = try gpa.alloc(?GdnDev, L);
+        for (model.layers, 0..) |*l, li| {
+            d.attn_norm[li] = try A.up(d, l.attn_hc.norm1p);
+            d.mlp_norm[li] = try A.up(d, l.mlp_hc.norm1p);
+            d.gdn[li] = null;
+            if (l.gdn) |g| d.gdn[li] = .{
+                .s = try A.f(d, c.num_v_heads * c.k_head_dim * c.v_head_dim),
+                .hist = try A.f(d, (c.conv_kernel - 1) * cd),
+                .conv = try A.up(d, g.conv),
+                .a_exp = try A.up(d, g.a_exp),
+                .dt_bias = try A.up(d, g.dt_bias),
+                .norm = try A.up(d, g.norm),
+            };
+        }
+        d.mixer_norm = try A.up(d, model.mixer.norm1p);
+        d.host_xl = try gpa.alloc(f32, H + c.num_experts);
+        d.host_y = try gpa.alloc(f32, H);
+        d.k = .{
+            .rms = try gpu.func("k_group_rms"),
+            .rank = try gpu.func("k_rank_act"),
+            .mix = try gpu.func("k_mix"),
+            .inj_act = try gpu.func("k_inject_act"),
+            .inject = try gpu.func("k_inject"),
+            .conv = try gpu.func("k_gdn_conv"),
+            .l2 = try gpu.func("k_l2norm"),
+            .head = try gpu.func("k_gdn_head"),
+            .silu_mul = try gpu.func("k_silu_mul"),
+            .add_sig = try gpu.func("k_add_scaled_sig"),
+        };
+        return d;
+    }
+
+    pub fn deinit(d: *Dev) void {
+        for (d.owned.items) |p| d.gpu.freeDev(p);
+        d.owned.deinit(d.gpa);
+        d.gpa.free(d.attn_norm);
+        d.gpa.free(d.mlp_norm);
+        d.gpa.free(d.gdn);
+        d.gpa.free(d.host_xl);
+        d.gpa.free(d.host_y);
+        d.gpa.destroy(d);
+    }
+
+    /// GDN state host -> GPU (after a prefill on the CPU).
+    pub fn push(d: *Dev, st: *const State) !void {
+        for (st.layers, d.gdn) |*ls, g| {
+            if (g) |gd| {
+                try d.gpu.put(gd.s, ls.gdn.?.s);
+                try d.gpu.put(gd.hist, ls.gdn.?.hist);
+            }
+        }
+    }
+
+    /// GDN state GPU -> host (before the CPU prefills or snapshots again).
+    pub fn pull(d: *Dev, st: *State) !void {
+        for (st.layers, d.gdn) |*ls, g| {
+            if (g) |gd| {
+                try d.gpu.get(ls.gdn.?.s, gd.s);
+                try d.gpu.get(ls.gdn.?.hist, gd.hist);
+            }
+        }
+    }
+
+    fn off(p: Ptr, floats: usize) Ptr {
+        return p + floats * 4;
+    }
+
+    fn grid(n: usize) [3]u32 {
+        return .{ @intCast((n + 255) / 256), 1, 1 };
+    }
+
+    /// hyper.pre on the GPU: x (in xl) gets the mixed input; inj the inject weights if wanted.
+    fn pre(d: *Dev, c: anytype, h: *const Hyper, norm: Ptr, with_inject: bool) !void {
+        const H: u32 = @intCast(c.hidden_size);
+        const hc: u32 = @intCast(c.hc_count);
+        var streams = d.streams;
+        var nrm = norm;
+        var normed = d.normed;
+        var group = H;
+        var eps: f32 = c.rms_norm_eps;
+        var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &group, &eps };
+        try d.gpu.launch(d.k.rms, .{ hc, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        try d.gpu.mvDev(h.down, d.normed, d.rank);
+        if (with_inject) try d.gpu.mvDev(h.inject.?, d.normed, d.inj);
+        var rank = d.rank;
+        var nr: u32 = @intCast(c.hc_lowrank);
+        var inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(hc));
+        var p2 = [_]?*anyopaque{ &rank, &nr, &inv_hc };
+        try d.gpu.launch(d.k.rank, grid(nr), .{ 256, 1, 1 }, 0, &p2);
+        try d.gpu.mvDev(h.up, d.rank, d.gate);
+        var gate = d.gate;
+        var x = d.xl;
+        var hh = H;
+        var hcc = hc;
+        var p3 = [_]?*anyopaque{ &normed, &gate, &x, &hh, &hcc };
+        try d.gpu.launch(d.k.mix, grid(H), .{ 256, 1, 1 }, 0, &p3);
+        if (with_inject) {
+            var inj = d.inj;
+            var p4 = [_]?*anyopaque{ &inj, &hcc };
+            try d.gpu.launch(d.k.inj_act, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p4);
+        }
+    }
+
+    fn inject(d: *Dev, c: anytype) !void {
+        var streams = d.streams;
+        var y = d.y;
+        var inj = d.inj;
+        var H: u32 = @intCast(c.hidden_size);
+        var hc: u32 = @intCast(c.hc_count);
+        var p = [_]?*anyopaque{ &streams, &y, &inj, &H, &hc };
+        try d.gpu.launch(d.k.inject, grid(H * hc), .{ 256, 1, 1 }, 0, &p);
+    }
+
+    fn gdnLayer(d: *Dev, c: anytype, g: anytype, gd: GdnDev) !void {
+        const nk = c.num_k_heads;
+        const dk = c.k_head_dim;
+        const nv = c.num_v_heads;
+        const dv = c.v_head_dim;
+        const key_dim = nk * dk;
+        const vd = nv * dv;
+        const cd = 2 * key_dim + vd;
+        try d.gpu.mvDev(g.qkv, d.xl, d.raw);
+        try d.gpu.mvDev(g.z, d.xl, d.z);
+        try d.gpu.mvDev(g.a, d.xl, d.ga);
+        try d.gpu.mvDev(g.b, d.xl, d.gb);
+        var raw = d.raw;
+        var conv = gd.conv;
+        var hist = gd.hist;
+        var qkv = d.qkv;
+        var cdu: u32 = @intCast(cd);
+        var K: u32 = @intCast(c.conv_kernel);
+        var p1 = [_]?*anyopaque{ &raw, &conv, &hist, &qkv, &cdu, &K };
+        try d.gpu.launch(d.k.conv, grid(cd), .{ 256, 1, 1 }, 0, &p1);
+        var qp = d.qkv;
+        var kp = off(d.qkv, key_dim);
+        var dku: u32 = @intCast(dk);
+        var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+        var one: f32 = 1.0;
+        const nb: u32 = @intCast(@min(1024, std.mem.alignForward(usize, dk, 32)));
+        var pq = [_]?*anyopaque{ &qp, &dku, &qs };
+        try d.gpu.launch(d.k.l2, .{ @intCast(nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pq);
+        var pk = [_]?*anyopaque{ &kp, &dku, &one };
+        try d.gpu.launch(d.k.l2, .{ @intCast(nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pk);
+        var s = gd.s;
+        var vp = off(d.qkv, 2 * key_dim);
+        var z = d.z;
+        var a = d.ga;
+        var b = d.gb;
+        var aexp = gd.a_exp;
+        var dtb = gd.dt_bias;
+        var nw = gd.norm;
+        var o = d.o;
+        var dvu: u32 = @intCast(dv);
+        var rep: u32 = @intCast(nv / nk);
+        var eps: f32 = c.rms_norm_eps;
+        var gs: u32 = if (c.gate_act == .silu) 1 else 0;
+        var ph = [_]?*anyopaque{ &s, &qp, &kp, &vp, &z, &a, &b, &aexp, &dtb, &nw, &o, &dku, &dvu, &rep, &eps, &gs };
+        const hb: u32 = @intCast(std.mem.alignForward(usize, dv, 32));
+        try d.gpu.launch(d.k.head, .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
+        try d.gpu.mvDev(g.out, d.o, d.y);
+    }
+
+    /// One decode step; same result as Model.stepWithOutput.
+    pub fn step(d: *Dev, model: *const Model, st: *State, token: u32, want_logits: bool, output: anytype) !?[]const f32 {
+        const c = &model.cfg;
+        const H = c.hidden_size;
+        const E = c.num_experts;
+        const gpu = d.gpu;
+        model.embed.row(token, st.x[0..H]);
+        for (0..c.hc_count) |s| @memcpy(st.streams[s * H ..][0..H], st.x[0..H]);
+        try gpu.put(d.streams, st.streams);
+        st.rope(st.pos, st.cos, st.sin);
+        for (model.layers, st.layers, 0..) |*layer, *ls, li| {
+            if (layer.ple) |*p| {
+                ple.prefetch(c, p, &ls.ple.?, token);
+                try gpu.get(st.streams, d.streams);
+                ple.step(c, st, p, &ls.ple.?, token);
+                try gpu.put(d.streams, st.streams);
+            }
+            try d.pre(c, &layer.attn_hc, d.attn_norm[li], true);
+            switch (layer.kind) {
+                .linear_attention => try d.gdnLayer(c, &layer.gdn.?, d.gdn[li].?),
+                .indexed_attention => {
+                    try gpu.get(d.host_xl[0..H], d.xl);
+                    try attn.step(c, st, &layer.attn.?, &ls.attn.?, li, d.host_xl[0..H], d.host_y);
+                    try gpu.put(d.y, d.host_y);
+                },
+            }
+            try d.inject(c);
+            try d.pre(c, &layer.mlp_hc, d.mlp_norm[li], true);
+            // router and shared-expert inputs on the GPU; the routed experts on the CPU
+            const m = &layer.moe;
+            try gpu.mvDev(m.router, d.xl, off(d.xl, H));
+            try gpu.mvDev(m.sh_gate, d.xl, d.sg);
+            try gpu.mvDev(m.sh_up, d.xl, d.su);
+            try gpu.mvDev(m.sh_scale, d.xl, d.scale);
+            try gpu.get(d.host_xl, d.xl);
+            const t0 = Gpu.now();
+            moe.routed(c, st, m, li, d.host_xl[0..H], d.host_xl[H..][0..E], d.host_y);
+            st.step_prof.moe += Gpu.now() - t0;
+            try gpu.put(d.y, d.host_y);
+            var sg = d.sg;
+            var su = d.su;
+            var S: u32 = @intCast(c.shared_inter);
+            var p1 = [_]?*anyopaque{ &sg, &su, &S };
+            try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &p1);
+            try gpu.mvDev(m.sh_down, d.sg, d.shy);
+            var y = d.y;
+            var shy = d.shy;
+            var sc = d.scale;
+            var Hu: u32 = @intCast(H);
+            var p2 = [_]?*anyopaque{ &y, &shy, &sc, &Hu };
+            try gpu.launch(d.k.add_sig, grid(H), .{ 256, 1, 1 }, 0, &p2);
+            try d.inject(c);
+        }
+        try d.pre(c, &model.mixer, d.mixer_norm, false);
+        st.pos += 1;
+        if (!want_logits) {
+            try gpu.get(d.host_xl[0..1], d.xl); // keep the step synchronous
+            return null;
+        }
+        try gpu.mvDev(model.lm_head, d.xl, d.logits);
+        try gpu.get(st.logits, d.logits);
+        if (output) |o| {
+            for (o.ids, o.logits) |id, *l| l.* = st.logits[id];
+            return o.logits;
+        }
+        return st.logits;
+    }
+};
+
+/// Whether every per-token weight is in VRAM (the device step needs all of them).
+pub fn allResident(gpu: *const Gpu, model: *const Model) bool {
+    if (gpu.find(model.lm_head) == null) return false;
+    for (model.layers) |*l| {
+        if (gpu.find(l.moe.router) == null or gpu.find(l.moe.sh_down) == null or gpu.find(l.attn_hc.down) == null) return false;
+        if (l.gdn) |g| if (gpu.find(g.qkv) == null or gpu.find(g.out) == null) return false;
+    }
+    return true;
+}

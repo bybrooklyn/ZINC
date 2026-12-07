@@ -194,3 +194,43 @@ test "the tiny model with int8 weights on the GPU stays close to the CPU" {
     try testing.expect(sum / @as(f64, @floatFromInt(toks.len)) < 0.01);
     try testing.expect(!gpu.failed); // (the experts stay on the CPU here, so misses are expected)
 }
+
+test "decode on the GPU-resident trunk matches the CPU step" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const s = try offload.upload(gpu, &model, .{ .reserve = 0 });
+    try testing.expectEqual(@as(u64, 0), s.skipped_bytes);
+    const dev = try model_zig.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+
+    var cpu = try model_zig.State.init(gpa, &model);
+    defer cpu.deinit();
+    var gst = try model_zig.State.init(gpa, &model);
+    defer gst.deinit();
+    gst.gpu = gpu;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, tiny.golden, .{});
+    defer parsed.deinit();
+    const toks = parsed.value.object.get("tokens").?.array.items;
+    try dev.push(&gst);
+    gst.dev = dev;
+    var worst: f32 = 0;
+    for (toks) |t| {
+        const a = (try model.step(&cpu, @intCast(t.integer), true)).?;
+        const b = (try model.step(&gst, @intCast(t.integer), true)).?;
+        for (a, b) |x, y| worst = @max(worst, @abs(x - y) / (1 + @abs(x)));
+    }
+    try testing.expect(worst < 2e-3);
+    // the GDN state comes back and the CPU carries on from it
+    gst.dev = null;
+    try dev.pull(&gst);
+    const a = (try model.step(&cpu, 7, true)).?;
+    const b = (try model.step(&gst, 7, true)).?;
+    for (a, b) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+    try testing.expect(!gpu.failed);
+}

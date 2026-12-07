@@ -115,6 +115,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     vh.update(xbytes[0..@min(xbytes.len, 4096)]);
     session.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/.q4z/cache", .{home}), .variant = vh.final() };
     session.st.gpu = gpu;
+    const dev = gpu_opt.devstep(gpa, gpu, &model, out);
+    defer if (dev) |d| d.deinit();
+    session.st.dev = dev;
     if (ascii_output) {
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
         session.output = try qwen4.RestrictedOutput.init(arena, allowed);

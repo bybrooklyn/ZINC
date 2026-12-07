@@ -36,6 +36,7 @@ pub const xfile = @import("xfile.zig");
 pub const xwrite = @import("xwrite.zig");
 pub const kld = @import("kld.zig");
 pub const bpx = @import("bpx.zig");
+pub const devstep = @import("devstep.zig");
 pub const calib = @import("calib.zig");
 pub const testdata = @import("testdata.zig");
 pub const diag = @import("diag.zig");
@@ -265,6 +266,9 @@ pub const Model = struct {
     }
 
     pub fn stepWithOutput(self: *const Model, st: *State, token: u32, want_logits: bool, output: ?RestrictedOutput) !?[]const f32 {
+        if (st.dev) |d| {
+            if (st.trace == null) return d.step(self, st, token, want_logits, output);
+        }
         const c = &self.cfg;
         const H = c.hidden_size;
         if (token >= c.vocab_size) return Error.TokenOutOfRange;

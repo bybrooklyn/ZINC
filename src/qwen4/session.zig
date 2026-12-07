@@ -69,6 +69,10 @@ pub const Session = struct {
     ) !usize {
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.max_context) return error.ContextTooLong;
+        // prefill runs on the CPU state; the device step is for decode only (set below)
+        const saved_dev = self.st.dev;
+        self.st.dev = null;
+        defer self.st.dev = saved_dev;
         var keep = false; // a client that left mid-prefill keeps the chunks already done
         errdefer if (!keep) self.forget();
 
@@ -114,6 +118,11 @@ pub const Session = struct {
             if (prompt.len - start >= 1024) disk_cache.save(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch {};
         }
 
+        // decode on the GPU-resident trunk: its GDN state goes over now and comes back after
+        const dev = if (self.speculative == null) saved_dev else null;
+        self.st.dev = dev;
+        if (dev) |d| try d.push(&self.st);
+        defer if (dev) |d| d.pull(&self.st) catch {};
         const budget = @min(max_tokens, self.max_context - prompt.len);
         if (self.speculative) |options| {
             if (self.st.trace == null and self.st.calib == null and budget > 1) {
