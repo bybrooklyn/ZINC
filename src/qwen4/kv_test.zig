@@ -151,3 +151,141 @@ test "nvfp4 kv: snapshot restore continues identically; bytes per token" {
     };
     for (rest, 0..) |t, i| try testing.expectEqualSlices(f32, want[i * c.vocab_size ..][0..c.vocab_size], (try model.step(&st, t, true)).?);
 }
+
+const pages = @import("../kv/pages.zig");
+
+/// Logits of `toks` through a fresh state: one step at a time, or prefilled in chunks
+/// of 37 (then only the last), pooled when given, into `out` ([n][vocab]).
+fn run(gpa: std.mem.Allocator, model: *const Model, m: Mode, toks: []const u32, chunked: bool, pool: ?*model_zig.Pool, out: []f32) !void {
+    var st = try initMode(gpa, model, m);
+    defer st.deinit();
+    st.pool = pool;
+    st.prefill_chunk = 37;
+    const V = model.cfg.vocab_size;
+    if (chunked) {
+        @memcpy(out[0..V], (try model.prefill(&st, toks, true, null)).?);
+    } else for (toks, 0..) |t, i| @memcpy(out[i * V ..][0..V], (try model.step(&st, t, true)).?);
+}
+
+test "paged kv: 4-token pages give the logits of 256-token pages" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    var model = try loadTiny(gpa, &ckpt);
+    defer model.deinit();
+    const V = model.cfg.vocab_size;
+    defer pages.default_shift = 8;
+    var toks: [300]u32 = undefined; // past 256: attention runs on the pool, big pages split
+    var prng = std.Random.DefaultPrng.init(3);
+    for (&toks) |*t| t.* = prng.random().uintLessThan(u32, @intCast(V));
+    const pool = try model_zig.Pool.create(gpa, testing.io, 3);
+    defer pool.destroy();
+    const want = try gpa.alloc(f32, toks.len * V);
+    defer gpa.free(want);
+    const got = try gpa.alloc(f32, toks.len * V);
+    defer gpa.free(got);
+    for ([_]Mode{ .f32, .bf16, .nvfp4 }) |m| for ([_]bool{ false, true }) |chunked| for ([_]?*model_zig.Pool{ null, pool }) |pl| {
+        pages.default_shift = 8;
+        try run(gpa, &model, m, &toks, chunked, pl, want);
+        pages.default_shift = 2;
+        try run(gpa, &model, m, &toks, chunked, pl, got);
+        const n = if (chunked) V else toks.len * V; // a prefill gives its last logits
+        try testing.expectEqualSlices(f32, want[0..n], got[0..n]);
+    };
+
+    // and the reference still matches on every layer
+    var st = try State.init(gpa, &model);
+    defer st.deinit();
+    try @import("golden_test.zig").expectGolden(gpa, &model, &st);
+}
+
+fn live() usize {
+    return pages.live_bytes.load(.monotonic);
+}
+
+fn held(st: *State) usize {
+    var n: usize = 0;
+    for (st.layers) |*ls| if (ls.attn) |*as| {
+        n += as.heldBytes();
+    };
+    return n;
+}
+
+/// The table `m` writes.
+fn active(as: *attn.AttnState, m: Mode) *pages.Rows {
+    return switch (m) {
+        .f32 => &as.kf,
+        .bf16 => &as.k,
+        .nvfp4 => &as.k4,
+    };
+}
+
+test "paged kv: snapshots and forks share pages, copy tails on write, reset frees" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    var model = try loadTiny(gpa, &ckpt);
+    defer model.deinit();
+    const V = model.cfg.vocab_size;
+    pages.default_shift = 2; // 4 tokens a page
+    defer pages.default_shift = 8;
+    var toks: [31]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast((i * 53 + 7) % V);
+    const n0 = 21; // mid page
+    const want = try gpa.alloc(f32, (toks.len - n0) * V);
+    defer gpa.free(want);
+
+    for ([_]Mode{ .f32, .bf16, .nvfp4 }) |m| {
+        const base = live();
+        var st = try initMode(gpa, &model, m);
+        defer st.deinit();
+        _ = try model.prefill(&st, toks[0..n0], false, null);
+        try testing.expectEqual(base + held(&st), live());
+        var snap = try Snapshot.init(gpa, &st);
+        defer snap.deinit();
+        try snap.save(&st);
+        try testing.expectEqual(base + held(&st), live()); // shared, not copied
+        for (st.layers) |*ls| if (ls.attn) |*as| for (active(as, m).pages.items) |p| {
+            try testing.expectEqual(@as(u32, 2), pages.refs(p));
+        };
+
+        for (toks[n0..], 0..) |t, i| @memcpy(want[i * V ..][0..V], (try model.step(&st, t, true)).?);
+        try testing.expectEqual(base + held(&st), live()); // the shared tail grew in place
+
+        // restore: the same continuation, and still no page copied
+        for (0..2) |_| {
+            try snap.restore(&st);
+            for (toks[n0..], 0..) |t, i| try testing.expectEqualSlices(f32, want[i * V ..][0..V], (try model.step(&st, t, true)).?);
+            try testing.expectEqual(base + held(&st), live());
+        }
+
+        // a second sequence forked from the snapshot: full pages shared three ways, its
+        // tail copied on its first write, the same continuation
+        var other = try initMode(gpa, &model, m);
+        defer other.deinit();
+        for (st.layers, other.layers) |*ls, *lo| if (ls.attn) |*as| {
+            // index keys are not paged: restore only shortens them, so they come over here
+            try lo.attn.?.groups.appendSlice(gpa, as.groups.items[0 .. n0 / model.cfg.idx_group * model.cfg.idx_head_dim]);
+        };
+        try snap.restore(&other);
+        _ = try model.step(&other, toks[n0], false);
+        for (st.layers, other.layers) |*ls, *lo| if (ls.attn) |*as| {
+            const a = active(as, m).pages.items;
+            const b = active(&lo.attn.?, m).pages.items;
+            for (0..n0 / 4) |i| {
+                try testing.expectEqual(a[i], b[i]);
+                try testing.expectEqual(@as(u32, 3), pages.refs(a[i]));
+            }
+            try testing.expect(a[n0 / 4] != b[n0 / 4]);
+        };
+        for (toks[n0 + 1 ..], 1..) |t, i| try testing.expectEqualSlices(f32, want[i * V ..][0..V], (try model.step(&other, t, true)).?);
+
+        // reset frees what only the state held; the snapshot's go with it
+        st.reset(&model);
+        other.reset(&model);
+        try testing.expectEqual(@as(usize, 0), held(&st) + held(&other));
+        try testing.expect(live() > base);
+        snap.release();
+        try testing.expectEqual(base, live());
+    }
+}
