@@ -332,7 +332,8 @@ pub const Dev = struct {
         var group = H;
         var eps: f32 = c.rms_norm_eps;
         var wmod = hc;
-        if (try d.gpu.slotFor(d.normed, H * hc)) |sl| { // norm and int8 copy in one launch
+        // norm and int8 copy in one launch (each group must split into 64s)
+        if (if (H % 64 == 0) try d.gpu.slotFor(d.normed, H * hc) else null) |sl| {
             var xq = sl.xq;
             var xs = sl.xs;
             var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &group, &eps, &wmod };
@@ -340,6 +341,7 @@ pub const Dev = struct {
         } else {
             var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &group, &eps, &wmod };
             try d.gpu.launch(d.k.rms, .{ hc, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+            try d.gpu.quantX(d.normed, H * hc);
         }
         try d.gpu.mvDev(h.down, d.normed, d.rank);
         if (with_inject) try d.gpu.mvDev(h.inject.?, d.normed, d.inj);
