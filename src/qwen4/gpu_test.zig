@@ -499,8 +499,13 @@ test "Q4Z_GDN_BENCH=1: time the prefill GDN kernels at 512 tokens, 32 heads" {
     const g = try GdnIn.init(a, prng.random(), 512, 32);
     const o = try a.alloc(f32, 512 * 32 * GdnIn.dk);
     const s = try a.alloc(f32, g.s0.len);
-    const seq = try g.run(gpu, false, 20, o, s);
-    const chunked = try g.run(gpu, true, 20, o, s);
+    // the best of several tries, taken in turn (a desktop GPU changes its clocks)
+    var seq: f64 = 1e9;
+    var chunked: f64 = 1e9;
+    for (0..5) |_| {
+        seq = @min(seq, try g.run(gpu, false, 50, o, s));
+        chunked = @min(chunked, try g.run(gpu, true, 50, o, s));
+    }
     std.debug.print("GDN prefill 512 tokens x 32 heads: token by token {d:.3} ms, chunkwise {d:.3} ms\n", .{ seq, chunked });
 }
 
