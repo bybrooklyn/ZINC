@@ -17,6 +17,7 @@ const bpx = @import("../engine/bpx.zig");
 const sandbox = @import("../tools/sandbox.zig");
 
 const GiB = 1 << 30;
+const mac = @import("../sys/os.zig").darwin;
 
 fn gib(b: u64) f64 {
     return @as(f64, @floatFromInt(b)) / GiB;
@@ -80,7 +81,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
     preflight.probeBasic(io, &pf);
 
     try r.section("Machine");
-    if (@import("../sys/os.zig").darwin) try @import("doctor_mac.zig").machine(&r) else {
+    if (mac) try @import("doctor_mac.zig").machine(&r) else {
         try cpu(io, a, &r, &pf);
         try memory(&r, &pf);
         try @import("doctor_resid.zig").check(&r, readAll(io, a, "/proc/meminfo", 1 << 16) orelse "", userName());
@@ -96,7 +97,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
     try r.section("Config");
     try savedConfig(io, a, &r, home, data);
     try r.section("Tools");
-    if (@import("builtin").os.tag.isDarwin()) {
+    if (mac) {
         try r.line(.info, "run_code", "the code tool is off on macOS: its sandbox is bubblewrap, which is Linux only", .{});
     } else if (sandbox.check(a, io)) |why| {
         try r.line(.warn, "run_code", "{s}: the code tool is off", .{why});
@@ -174,8 +175,9 @@ fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: 
         return;
     };
     const fs = chk.fsName(st.magic);
-    const need: u64 = if (size(io, try std.fmt.allocPrint(a, "{s}/config.json", .{raw})) == null) 125 * GiB else 0;
-    try r.line(if (st.free < need) .block else .ok, "disk", "{s}: {s}, {d:.0} GiB free{s}", .{ data, fs, gib(st.free), if (st.free < need) " (the checkpoint and experts need ~120 GiB)" else "" });
+    const none = size(io, try std.fmt.allocPrint(a, "{s}/config.json", .{raw})) == null;
+    const need: u64 = if (!none) 0 else if (mac) 30 * GiB else 125 * GiB;
+    try r.line(if (st.free < need) .block else .ok, "disk", "{s}: {s}, {d:.0} GiB free{s}", .{ data, fs, gib(st.free), if (st.free < need) (if (mac) " (a ZIR package needs ~25-30 GiB)" else " (the checkpoint and experts need ~120 GiB)") else "" });
     if (st.magic != fsinfo.btrfs_magic) return;
     const mi = readAll(io, a, "/proc/self/mountinfo", 1 << 20) orelse return;
     const m = chk.mountFor(mi, at) orelse return;
@@ -204,7 +206,11 @@ fn files(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, r: *Report, d
         const cfg_raw = readAll(io, a, try std.fmt.allocPrint(a, "{s}/config.json", .{dir}), 1 << 20);
         const idx = readAll(io, a, try std.fmt.allocPrint(a, "{s}/model.safetensors.index.json", .{dir}), 64 << 20);
         const single = size(io, try std.fmt.allocPrint(a, "{s}/model.safetensors", .{dir})) != null;
-        if (cfg_raw == null or (idx == null and !single)) {
+        if ((cfg_raw == null or (idx == null and !single)) and mac) {
+            try r.line(.block, "model", "none in {s}: a Mac runs a ZIR package (~25-30 GiB), not the 104 GiB checkpoint", .{dir});
+            try r.fix("build it on a Linux box (docs/32 §6), copy it here, then zn doctor --model DIR", .{});
+            return;
+        } else if (cfg_raw == null or (idx == null and !single)) {
             try r.line(.block, "checkpoint", "not downloaded in {s} (~104 GiB)", .{dir});
             try r.fix("zn setup   (or: zn pull --run)", .{});
         } else {
