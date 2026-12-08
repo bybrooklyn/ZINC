@@ -329,15 +329,15 @@ const Tests = struct {
         b.step(name, desc).dependOn(&rep.step);
     }
 
-    /// `c` for one tier after `after`. ZINC_PTX and ZINC_REQUIRE_GPU pass through (and key the
-    /// cache); temp files go under the zig cache (on disk: /tmp may be a ramdisk).
+    /// `c` for one tier after `after`. ZINC_PTX, ZINC_REQUIRE_GPU, ZINC_METAL, ZINC_ISA and
+    /// ZINC_KERN_LIST pass through (and key the cache); temp files go under the zig cache (on disk: /tmp may be a ramdisk).
     fn run(t: Tests, c: *std.Build.Step.Compile, x: []const u8, after: *std.Build.Step, rep: *std.Build.Step.Run) *std.Build.Step {
         const b = t.b;
         const r = b.addRunArtifact(c);
         r.setName(b.fmt("test {s} ({s})", .{ c.name, x }));
         r.step.dependOn(after);
         r.setEnvironmentVariable("ZINC_TEST_TIER", x);
-        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN" }) |k|
+        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN", "ZINC_METAL", "ZINC_ISA", "ZINC_KERN_LIST" }) |k|
             if (b.graph.environ_map.get(k)) |v| r.setEnvironmentVariable(k, v);
         const root = b.root.toString(b.allocator) catch @panic("oom");
         const tmp = b.fmt("{s}/.zig-cache/tmp", .{if (root.len == 0) "." else root});
