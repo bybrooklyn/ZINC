@@ -149,7 +149,7 @@ pub const Governor = struct {
         while (!g.tryGate()) std.Io.sleep(g.io, .fromMilliseconds(5), .awake) catch {};
         defer g.gate.store(0, .release);
         i.release(.paused);
-        return true;
+        return i.state.load(.acquire) == .paused;
     }
 
     /// Undo pause or idle (`zn resume`); a request does it too.

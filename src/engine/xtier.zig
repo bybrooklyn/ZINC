@@ -22,12 +22,17 @@ pub const Tiers = struct {
     moves: u64 = 0,
     drops: u64 = 0,
     last_li: std.atomic.Value(usize) = .init(0),
+    span: []const u8, // the experts file's mapping
+    total: u64 = 0, // every expert's movable bytes
+    max_hot: usize, // experts a partial tier may hold apart (mapping count)
+    /// WILLNEED on route: only on an uncompressed file (compressed, it reads synchronously).
+    willneed: bool = false,
 
-    pub fn create(gpa: std.mem.Allocator, layers: []const bpx.Layer, budget: u64, all_hot: bool) !*Tiers {
+    pub fn create(gpa: std.mem.Allocator, layers: []const bpx.Layer, span: []const u8, budget: u64, all_hot: bool) !*Tiers {
         const ne = layers[0].gu.len;
         const n = layers.len * ne;
         const t = try gpa.create(Tiers);
-        t.* = .{ .layers = layers, .counts = try gpa.alloc(std.atomic.Value(u32), n), .hot = try gpa.alloc(bool, n), .expert_bytes = try gpa.alloc(u64, n), .budget = .init(budget) };
+        t.* = .{ .layers = layers, .span = span, .max_hot = maxHot(), .counts = try gpa.alloc(std.atomic.Value(u32), n), .hot = try gpa.alloc(bool, n), .expert_bytes = try gpa.alloc(u64, n), .budget = .init(budget) };
         @memset(t.counts, .init(0));
         @memset(t.hot, all_hot);
         var total: u64 = 0;
@@ -37,10 +42,24 @@ pub const Tiers = struct {
             var b: u64 = 0;
             for (rs) |r| b += interior(r)[1] - interior(r)[0];
             t.expert_bytes[li * ne + e] = b;
-            if (all_hot) total += b;
+            total += b;
         };
-        t.resident.store(total, .release);
+        t.total = total;
+        t.resident.store(if (all_hot) total else 0, .release);
         return t;
+    }
+
+    /// (vm.max_map_count - 16384 for the rest of the process) / 8 pieces an expert.
+    fn maxHot() usize {
+        var buf: [32]u8 = undefined;
+        const fd = std.c.open("/proc/sys/vm/max_map_count", .{});
+        var lim: usize = 65530;
+        if (fd >= 0) {
+            defer _ = std.c.close(fd);
+            const k = std.c.read(fd, &buf, buf.len);
+            if (k > 0) lim = std.fmt.parseInt(usize, std.mem.trim(u8, buf[0..@intCast(k)], " \n"), 10) catch lim;
+        }
+        return (lim -| 16384) / 8;
     }
 
     pub fn destroy(t: *Tiers, gpa: std.mem.Allocator) void {
@@ -66,7 +85,7 @@ pub const Tiers = struct {
         const ne = t.layers[0].gu.len;
         for (sel) |e| if (e < ne) {
             _ = t.counts[li * ne + e].fetchAdd(1, .monotonic);
-            if (!t.hot[li * ne + e]) willNeed(t.layers[li], e);
+            if (t.willneed and !t.hot[li * ne + e]) willNeed(t.layers[li], e);
         };
     }
 
@@ -81,18 +100,40 @@ pub const Tiers = struct {
         }
     }
 
-    /// Keep the hottest experts within `budget` bytes resident (0: none).
+    /// Keep the hottest experts within `budget` bytes resident (0: none); waits for a
+    /// round in progress. All or none move the whole span at once (one mapping, 2 MB
+    /// pages, warm.swapIn's 4 threads), not expert by expert.
     pub fn setBudget(t: *Tiers, budget: u64) void {
         t.budget.store(budget, .release);
-        t.rebalance(std.math.maxInt(u64));
+        while (!t.mu.tryLock()) std.Thread.yield() catch {};
+        defer t.mu.unlock();
+        if (t.span.len > 0 and (budget == 0 or budget >= t.total)) return t.whole(budget > 0);
+        t.round(std.math.maxInt(u64));
     }
 
-    /// Move at most `max_move` bytes toward the hottest set within the budget: drop the
-    /// cold first, then copy the hot. Halves the counts after (recent use weighs most).
+    fn whole(t: *Tiers, hot: bool) void {
+        const lo, const hi = interior(t.span);
+        const ok = if (hot) warm.swapIn(t.span) else hi <= lo or unmove(lo, hi - lo);
+        if (!ok) return;
+        @memset(t.hot, hot);
+        t.resident.store(if (hot) t.total else 0, .release);
+        if (hot) t.moves += 1 else t.drops += 1;
+    }
+
+    /// Move at most `max_move` bytes toward the hottest set within the budget (the driver).
     pub fn rebalance(t: *Tiers, max_move: u64) void {
         if (!t.mu.tryLock()) return;
         defer t.mu.unlock();
+        t.round(max_move);
+    }
+
+    /// Drop the cold first, then copy the hot, at most max_hot experts (each splits the
+    /// mapping into up to 8 pieces: vm.max_map_count). Halves the counts after.
+    fn round(t: *Tiers, max_move: u64) void {
+        if (!os.linux) return;
         const n = t.counts.len;
+        // from a whole copy, cold holes would split the mapping as badly: start from none
+        if (t.span.len > 0 and std.mem.allEqual(bool, t.hot, true)) t.whole(false);
         const order = std.heap.page_allocator.alloc(u32, n) catch return;
         defer std.heap.page_allocator.free(order);
         for (order, 0..) |*o, i| o.* = @intCast(i);
@@ -109,9 +150,11 @@ pub const Tiers = struct {
         defer std.heap.page_allocator.free(want);
         @memset(want, false);
         var sum: u64 = 0;
-        for (order) |i| if (sum + t.expert_bytes[i] <= budget) {
+        var nw: usize = 0;
+        for (order) |i| if (sum + t.expert_bytes[i] <= budget and nw < t.max_hot) {
             want[i] = true;
             sum += t.expert_bytes[i];
+            nw += 1;
         };
         var moved: u64 = 0;
         for (0..n) |i| if (t.hot[i] and !want[i]) {
@@ -125,6 +168,7 @@ pub const Tiers = struct {
     }
 
     fn apply(t: *Tiers, i: usize, hot: bool) bool {
+        if (!os.linux) return false;
         const ne = t.layers[0].gu.len;
         var rs: [4][]const u8 = undefined;
         _ = prefetch.ranges(t.layers[i / ne], &.{@intCast(i % ne)}, &rs);
@@ -148,7 +192,7 @@ pub const Tiers = struct {
     pub fn json(t: *const Tiers, w: *std.Io.Writer) !void {
         var nh: usize = 0;
         for (t.hot) |h| nh += @intFromBool(h);
-        try w.print("{{\"resident_mb\":{d},\"budget_mb\":{d},\"hot\":{d},\"experts\":{d},\"moves\":{d},\"drops\":{d}}}", .{ t.resident.load(.acquire) >> 20, t.budget.load(.acquire) >> 20, nh, t.hot.len, t.moves, t.drops });
+        try w.print("{{\"resident_mb\":{d},\"budget_mb\":{d},\"hot\":{d},\"experts\":{d},\"max_hot\":{d},\"moves\":{d},\"drops\":{d}}}", .{ t.resident.load(.acquire) >> 20, t.budget.load(.acquire) >> 20, nh, t.hot.len, t.max_hot, t.moves, t.drops });
     }
 };
 

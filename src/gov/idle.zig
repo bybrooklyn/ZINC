@@ -34,6 +34,7 @@ pub const Idle = struct {
         defer i.mu.unlock();
         const from = i.state.load(.acquire);
         if (from == to or (from == .paused and to == .idle)) return;
+        if (@import("../engine/warm.zig").busy()) return; // the copy is still moving in
         i.join();
         const t0 = os.monoNs();
         if (from == .active) {
@@ -117,12 +118,14 @@ fn experts(t: *const xtier.Tiers) []const u8 {
 
 /// Read the experts' file pages in at idle priority (clean cache the kernel can take).
 fn fill(b: []const u8) void {
+    if (!os.linux) return;
     _ = @import("prio.zig").set(.background);
     const f = filemap.lookup(@intFromPtr(b.ptr)) orelse return;
     _ = readahead(f.fd, @intCast(f.off), b.len);
 }
 
 fn dropCache(b: []const u8) void {
+    if (!os.linux) return;
     const f = filemap.lookup(@intFromPtr(b.ptr)) orelse return;
     _ = posix_fadvise(f.fd, @intCast(f.off), @intCast(b.len), 4); // DONTNEED
 }

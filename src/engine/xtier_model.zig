@@ -4,16 +4,24 @@
 //! f^0.152), misses are read serially at `read_gb_s` (bench-lowram experts measures it).
 const std = @import("std");
 
-pub const skew = 0.152; // ln 0.81 / ln 0.25
+pub const skew = 0.152; // ln 0.81 / ln 0.25 (docs/09, a document's choices)
+/// The other anchor: 8 cache slots a layer (3%) serve ~20% of uses (placement.zig, zn bench
+/// xcache): ln 0.2 / ln 0.03. The truth for a RAM tier lies between.
+pub const skew_flat = 0.459;
 
 /// Share of routed uses the hottest fraction `f` of experts serves.
 pub fn hitRate(f: f64) f64 {
+    return hitRateK(f, skew);
+}
+
+pub fn hitRateK(f: f64, k: f64) f64 {
     if (f <= 0) return 0;
-    return @min(1, std.math.pow(f64, f, skew));
+    return @min(1, std.math.pow(f64, f, k));
 }
 
 pub const In = struct {
     resident: f64, // fraction of the experts' bytes in RAM
+    skew: f64 = skew,
     base_tok_s: f64 = 42.5, // all in RAM (docs/27, real model, plain decode, prose)
     read_gb_s: f64 = 2.0, // 1.6 MB random reads on the SSD (synthetic, this box under load)
     expert_bytes: f64 = 1_622_016,
@@ -22,7 +30,7 @@ pub const In = struct {
 
 /// Tokens a second: the all-in-RAM step plus the misses' reads.
 pub fn tokS(in: In) f64 {
-    const miss = in.routed * (1 - hitRate(in.resident));
+    const miss = in.routed * (1 - hitRateK(in.resident, in.skew));
     const read_s = miss * in.expert_bytes / (in.read_gb_s * 1e9);
     return 1 / (1 / in.base_tok_s + read_s);
 }

@@ -7,7 +7,8 @@ const xtier = @import("../engine/xtier.zig");
 const load = @import("load.zig");
 
 pub fn setup(io: std.Io, m: *const engine.Model, bytes: []const u8, out: *std.Io.Writer) !void {
-    if (@import("builtin").os.tag != .linux or xtier.current != null) return;
+    if (@import("builtin").os.tag != .linux) return;
+    if (xtier.current != null) return;
     if (std.c.getenv("ZINC_XTIER")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return;
     const layers = try std.heap.page_allocator.alloc(engine.bpx.Layer, m.layers.len);
     for (layers, m.layers) |*d, l| d.* = l.moe.bp orelse return;
@@ -23,11 +24,22 @@ pub fn setup(io: std.Io, m: *const engine.Model, bytes: []const u8, out: *std.Io
         budget = engine.placement.plan(z, null, load.availableRam(io), engine.placement.want.fromEnv()).experts_tier;
         if (budget == 0) return;
     }
-    xtier.current = try xtier.Tiers.create(std.heap.page_allocator, layers, budget, copied);
+    const t = try xtier.Tiers.create(std.heap.page_allocator, layers, bytes, budget, copied);
+    t.willneed = uncompressed(bytes) or std.c.getenv("ZINC_XTIER_WILLNEED") != null;
+    xtier.current = t;
     if (mapped) {
         xtier.startDriver(2000);
         try out.print("zn: experts tiered: the hottest {d:.2} GiB of {d:.2} move into RAM as they are used, the rest read from the file\n", .{ gib(budget), gib(bytes.len) });
     }
+}
+
+/// The file is marked not to compress (`chattr +m`): readahead is then asynchronous.
+fn uncompressed(bytes: []const u8) bool {
+    const f = @import("../engine/filemap.zig").lookup(@intFromPtr(bytes.ptr)) orelse return false;
+    const linux = std.os.linux;
+    var v: c_long = 0;
+    if (linux.errno(linux.ioctl(f.fd, 0x80086601, @intFromPtr(&v))) != .SUCCESS) return false; // FS_IOC_GETFLAGS
+    return v & 0x400 != 0; // FS_NOCOMP_FL
 }
 
 fn gib(b: u64) f64 {

@@ -294,6 +294,7 @@ pub var gemm_min: usize = 2; // zn bench experts: batched wins from 2 tokens
 pub fn expertTokens(l: Layer, e: usize, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const [*]const f32, inter: usize, y: []const [*]f32) void {
     const nt = aq.len;
     std.debug.assert(nt <= max_tokens and inter <= max_inter);
+    @import("xtier.zig").note(l, &.{@intCast(e)}); // prefill's uses count too
     const silu = @import("math.zig").silu;
     var gu: [max_tokens * 2 * max_inter]f32 align(64) = undefined;
     var aq2: [max_tokens * max_inter]i8 align(64) = undefined;

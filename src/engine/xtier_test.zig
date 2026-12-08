@@ -42,13 +42,17 @@ test "expert tiers: hottest resident, none, all; tokens equal the file-mapped ru
 
     var want: [10]u32 = undefined;
     try greedy(&model, &want);
-    const t = try xtier.Tiers.create(gpa, layers, 0, false);
+    const t = try xtier.Tiers.create(gpa, layers, mapped, 0, false);
     defer t.destroy(gpa);
     xtier.current = t;
     defer xtier.current = null;
     var got: [10]u32 = undefined;
+    t.willneed = true;
     try greedy(&model, &got); // counts the routes
     try testing.expectEqualSlices(u32, &want, &got);
+    var used: u64 = 0;
+    for (t.counts) |*c| used += c.load(.monotonic);
+    try testing.expect(used >= 10 * model.layers.len); // the hook ran on every layer's experts
     var total: u64 = 0;
     for (t.expert_bytes) |b| total += b;
     try testing.expect(total > 0);

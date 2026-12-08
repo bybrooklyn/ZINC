@@ -117,11 +117,15 @@ pub fn probe(f: File, span: u64, n: usize, depth: usize) !Probe {
 }
 
 /// Reads one random page every `period_ms` when nothing else was read for that long, so a
-/// drive that powers down after ~250 ms idle does not stall the next token 50-150 ms.
+/// drive that powers down after ~250 ms idle does not stall the next token 50-150 ms. Only
+/// while in use: `linger_ms` after the last real read it stops pinging (an idle server
+/// lets the drive sleep).
 pub const KeepAlive = struct {
     f: File,
     period_ms: u64,
-    last: std.atomic.Value(u64) = .init(0), // monoNs of the last read (touch)
+    linger_ms: u64 = 10_000,
+    last: std.atomic.Value(u64) = .init(0), // monoNs of the last read (touch or ping)
+    real: std.atomic.Value(u64) = .init(0), // ... of the last real read
     stop_flag: std.atomic.Value(bool) = .init(false),
     pings: std.atomic.Value(u64) = .init(0),
     thread: ?std.Thread = null,
@@ -138,7 +142,9 @@ pub const KeepAlive = struct {
 
     /// A real read just happened.
     pub fn touch(k: *KeepAlive) void {
-        k.last.store(os.monoNs(), .monotonic);
+        const now = os.monoNs();
+        k.last.store(now, .monotonic);
+        k.real.store(now, .monotonic);
     }
 
     fn run(k: *KeepAlive) void {
@@ -148,10 +154,12 @@ pub const KeepAlive = struct {
         const ns = k.period_ms * std.time.ns_per_ms;
         while (!k.stop_flag.load(.acquire)) {
             sleepMs(@max(1, k.period_ms / 2));
-            if (os.monoNs() -| k.last.load(.monotonic) < ns) continue;
+            const now = os.monoNs();
+            if (now -| k.last.load(.monotonic) < ns) continue;
+            if (now -| k.real.load(.monotonic) > k.linger_ms * std.time.ns_per_ms) continue;
             _ = k.f.readPages(rng.random().uintLessThan(u64, np) * page, &buf) catch {};
             _ = k.pings.fetchAdd(1, .monotonic);
-            k.touch();
+            k.last.store(os.monoNs(), .monotonic);
         }
     }
 };
@@ -195,9 +203,14 @@ test "direct reads match the bytes; rows across a page boundary; probe and keep-
     try t.expect(!f.readAt(8 * page - 10, &row, &tmp)); // past the end
     const p = try probe(f, f.size, 64, 4);
     try t.expect(p.mb_s > 0 and p.p99_us >= p.p50_us);
-    var k: KeepAlive = .{ .f = f, .period_ms = 2 };
+    var k: KeepAlive = .{ .f = f, .period_ms = 2, .linger_ms = 40 };
+    k.touch();
     k.start();
     sleepMs(30);
+    try t.expect(k.pings.load(.monotonic) > 0); // pings while in use
+    sleepMs(60);
+    const n = k.pings.load(.monotonic);
+    sleepMs(40);
     k.stop();
-    try t.expect(k.pings.load(.monotonic) > 0);
+    try t.expectEqual(n, k.pings.load(.monotonic)); // then lets the drive sleep
 }

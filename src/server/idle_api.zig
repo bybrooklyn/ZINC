@@ -13,11 +13,12 @@ pub fn handle(a: std.mem.Allocator, g: ?*Governor, method: []const u8, path: []c
     const gv = g orelse return unavailable(a);
     const i = gv.o.idle orelse return unavailable(a);
     const t0 = @import("../sys/os.zig").monoNs();
-    switch (which) {
-        .pause => _ = gv.pause(),
-        .@"resume" => _ = gv.@"resume"(),
-        .power => {},
-    }
+    const done = switch (which) {
+        .pause => gv.pause(),
+        .@"resume" => gv.@"resume"(),
+        .power => true,
+    };
+    if (!done) return .{ .status = "409 Conflict", .body = try a.dupe(u8, "{\"error\":{\"message\":\"not paused: the experts are still being copied into RAM; try again shortly\"}}") };
     const ms = @as(f64, @floatFromInt(@import("../sys/os.zig").monoNs() - t0)) / 1e6;
     var buf: [640]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
