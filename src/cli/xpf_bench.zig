@@ -125,7 +125,7 @@ fn hotCold(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
         try out.print("    {d:>6} {d:>3}", .{ n, used });
         for ([_]bool{ false, true, true, true }, [_]@import("../engine/xpf_cost.zig").Order{ .id, .hot, .auto, .auto }, 0..) |ad, od, vi| {
             var o = xpf.Opts.fromEnv() orelse xpf.Opts{};
-            o.cpu = null;
+            if (std.c.getenv("ZINC_XPF_CPU") == null) o.cpu = null; // (set: one share for all)
             o.adapt = ad;
             o.order = od;
             o.skip = vi == 3;
