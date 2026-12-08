@@ -119,6 +119,22 @@ eval *flags: build
 eval-fetch: build
     {{bin}} eval fetch
 
+# the benchmark scorers on reference answers (canonical solutions, ground truths); no model
+eval-check *flags: build
+    {{bin}} eval check {{flags}}
+
+# (real model) quality gate, ~20 min: a subset of every benchmark against a running `zn serve`
+eval-quick *flags: build
+    {{bin}} eval --suite quick --baseline {{data_dir}}/evals/baseline-quick.json {{flags}}
+
+# (real model) quality gate, overnight: every benchmark item
+eval-full *flags: build
+    {{bin}} eval --suite full --baseline {{data_dir}}/evals/baseline-full.json {{flags}}
+
+# the benchmark harness end to end on the tiny model (two items a suite, short replies)
+eval-dry *flags: build
+    {{bin}} eval --suite dry {{flags}}
+
 # (real model) one chat reply; pass extra flags after the message
 gen msg="What is 17 * 3?" *flags: build
     {{bin}} gen --model {{model}} --user "{{msg}}" {{flags}}

@@ -19,6 +19,8 @@ const usage =
     \\         [--no-think] [--temp T] [--seed N] [--data DIR] [--history FILE] [--json FILE]
     \\         [--compare] [--no-save] [--dry]
     \\       zn eval fetch [--data DIR]   download the benchmark datasets (evals/manifest.json)
+    \\       zn eval check [--data DIR]   score reference answers through the scorers (no model)
+    \\       zn eval --suite quick|full|dry ...   the public benchmarks (`zn eval --suite x`: help)
     \\  Greedy, scored: coding (Python in bwrap, hidden tests), tool calls (stubbed tools),
     \\  recall (generated haystacks), math (thinking on, exact answers). --quick: a subset
     \\  (~5-10 min on the real model); default full; --long adds a 128K haystack.
@@ -95,6 +97,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer arena_state.deinit();
     const a = arena_state.allocator();
     if (args.len > 0 and std.mem.eql(u8, args[0], "fetch")) return fetchCmd(io, a, args[1..], out);
+    if (args.len > 0 and std.mem.eql(u8, args[0], "check")) return @import("eval_check.zig").run(io, a, args[1..], out);
+    for (args) |x| if (std.mem.eql(u8, x, "--suite")) return @import("eval_bench.zig").run(io, a, args, out);
     const o = parse(a, args) orelse {
         try out.writeAll(usage);
         try out.flush();
@@ -174,7 +178,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     return if (!r.valid) 2 else if (regressed) 3 else 0;
 }
 
-fn evalsDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
+pub fn evalsDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     return std.fmt.allocPrint(a, "{s}/{s}/evals", .{ home, config.dataDirName(io, home) });
 }
@@ -195,13 +199,13 @@ fn fetchCmd(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *st
     return if (ok) 0 else 2;
 }
 
-fn str(v: ?std.json.Value) []const u8 {
+pub fn str(v: ?std.json.Value) []const u8 {
     const x = v orelse return "";
     return if (x == .string) x.string else "";
 }
 
 /// DIR as given if it exists, else evals/ next to the binary's repo (zig-out/bin/zn).
-fn findData(io: std.Io, a: std.mem.Allocator, d: []const u8) []const u8 {
+pub fn findData(io: std.Io, a: std.mem.Allocator, d: []const u8) []const u8 {
     std.Io.Dir.cwd().access(io, d, .{}) catch {
         const exe = std.process.executablePathAlloc(io, a) catch return d;
         const p = std.fs.path.join(a, &.{ std.fs.path.dirname(exe) orelse ".", "..", "..", "evals" }) catch return d;
@@ -212,7 +216,7 @@ fn findData(io: std.Io, a: std.mem.Allocator, d: []const u8) []const u8 {
 }
 
 /// While the experts load into RAM the server answers slowly: wait (up to 15 min).
-fn waitWarm(io: std.Io, a: std.mem.Allocator, c: *client.Client, out: *std.Io.Writer) !void {
+pub fn waitWarm(io: std.Io, a: std.mem.Allocator, c: *client.Client, out: *std.Io.Writer) !void {
     var said = false;
     for (0..15 * 60) |_| {
         const h = c.get(a, "/health") catch return;
@@ -231,11 +235,11 @@ fn tail(io: std.Io, a: std.mem.Allocator, dir: []const u8, out: *std.Io.Writer) 
 }
 
 /// `zn serve` started for the run: a free port, its log in DIR/serve.log.
-const Local = struct {
+pub const Local = struct {
     child: std.process.Child,
     port: u16,
 
-    fn start(io: std.Io, a: std.mem.Allocator, model: []const u8, extra: []const u8, dir: []const u8, out: *std.Io.Writer) !Local {
+    pub fn start(io: std.Io, a: std.mem.Allocator, model: []const u8, extra: []const u8, dir: []const u8, out: *std.Io.Writer) !Local {
         const port = try freePort();
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(a, &.{ try std.process.executablePathAlloc(io, a), "serve", "--model", model, "--port", try std.fmt.allocPrint(a, "{d}", .{port}) });
@@ -265,7 +269,7 @@ const Local = struct {
         return s;
     }
 
-    fn stop(s: *Local, io: std.Io) void {
+    pub fn stop(s: *Local, io: std.Io) void {
         _ = std.c.kill(s.child.id.?, .TERM);
         _ = s.child.wait(io) catch {};
     }

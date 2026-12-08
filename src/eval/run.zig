@@ -43,18 +43,18 @@ pub const Ctx = struct {
 };
 
 /// Counts for one category while it runs.
-const Tally = struct {
+pub const Tally = struct {
     cat: Cat,
     fail: std.ArrayList([]const u8) = .empty,
     err: std.ArrayList([]const u8) = .empty,
     t0: std.Io.Timestamp,
 
-    fn init(x: *Ctx, name: []const u8) Tally {
+    pub fn init(x: anytype, name: []const u8) Tally {
         return .{ .cat = .{ .name = name }, .t0 = std.Io.Timestamp.now(x.io, .awake) };
     }
 
     /// `what`: the reply (or the tool calls) as scored.
-    fn item(t: *Tally, x: *Ctx, id: []const u8, ok: bool, r: client.Reply, what: []const u8) !void {
+    pub fn item(t: *Tally, x: anytype, id: []const u8, ok: bool, r: client.Reply, what: []const u8) !void {
         try x.trace.appendSlice(x.a, try std.json.Stringify.valueAlloc(x.a, .{ .cat = t.cat.name, .id = id, .ok = ok, .finish = r.finish, .tokens = r.tokens, .prompt = r.prompt_tokens, .cached = r.cached, .reply = what[0..@min(what.len, 4000)] }, .{}));
         try x.trace.append(x.a, '\n');
         t.cat.n += 1;
@@ -68,7 +68,7 @@ const Tally = struct {
         try x.out.flush();
     }
 
-    fn failed(t: *Tally, x: *Ctx, id: []const u8, e: anyerror) !void {
+    pub fn failed(t: *Tally, x: anytype, id: []const u8, e: anyerror) !void {
         t.cat.errors += 1;
         try t.err.append(x.a, id);
         try x.out.print("  {s:<12} {s:<14} ERROR {s} {s}\n", .{ t.cat.name, id, @errorName(e), x.c.last_error });
@@ -76,7 +76,7 @@ const Tally = struct {
         x.c.last_error = "";
     }
 
-    fn done(t: *Tally, x: *Ctx) Cat {
+    pub fn done(t: *Tally, x: anytype) Cat {
         var c = t.cat;
         c.fail = t.fail.items;
         c.err = t.err.items;
