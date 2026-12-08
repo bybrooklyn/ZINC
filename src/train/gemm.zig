@@ -293,6 +293,7 @@ test "gemm: fwd, bwdX and dW against loops, BF16 and f32 weights, pooled or not"
             try std.testing.expectApproxEqAbs(s, dx[i * C + c], 1e-3);
         };
     };
+    try q8Case(gpa, pool);
     var dw: [R * C]f32 = @splat(0);
     dW(pool, n, &dy, R, &x, C, &dw);
     for (0..R) |r| for (0..C) |c| {
@@ -300,4 +301,59 @@ test "gemm: fwd, bwdX and dW against loops, BF16 and f32 weights, pooled or not"
         for (0..n) |i| s += dy[i * R + r] * x[i * C + c];
         try std.testing.expectApproxEqAbs(s, dw[r * C + c], 1e-3);
     };
+}
+
+/// q8r64 weights (a draft vocabulary's lm_head) against loops over their decoded rows.
+fn q8Case(gpa: std.mem.Allocator, pool: *Pool) !void {
+    const n = 9;
+    const R = 70;
+    const C = 128;
+    var prng = std.Random.DefaultPrng.init(4);
+    const rnd = prng.random();
+    const rb = @import("../engine/mat.zig").q8RowBytes(C);
+    const raw = try gpa.alloc(u8, R * rb);
+    defer gpa.free(raw);
+    @memset(raw, 0);
+    var row: [C]f32 = undefined;
+    for (0..R) |r| {
+        for (&row) |*v| v.* = rnd.floatNorm(f32);
+        @import("../engine/gpu.zig").quantRowQ8(&row, raw[r * rb ..][0..rb]);
+    }
+    const m: Mat = .{ .enc = .q8r64, .rows = R, .cols = C, .data = raw };
+    var w: [R * C]f32 = undefined;
+    for (0..R) |r| m.row(r, w[r * C ..][0..C]);
+    var x: [n * C]f32 = undefined;
+    var dy: [n * R]f32 = undefined;
+    for (&x) |*v| v.* = rnd.floatNorm(f32);
+    for (&dy) |*v| v.* = rnd.floatNorm(f32);
+    var y: [n * R]f32 = undefined;
+    try fwd(gpa, pool, m, n, &x, &y);
+    var dx: [n * C]f32 = @splat(0);
+    try bwdX(gpa, pool, m, n, &dy, &dx);
+    for (0..n) |i| for (0..R) |r| {
+        var s: f32 = 0;
+        for (0..C) |c| s += x[i * C + c] * w[r * C + c];
+        try std.testing.expectApproxEqAbs(s, y[i * R + r], 1e-3);
+    };
+    for (0..n) |i| for (0..C) |c| {
+        var s: f32 = 0;
+        for (0..R) |r| s += dy[i * R + r] * w[r * C + c];
+        try std.testing.expectApproxEqAbs(s, dx[i * C + c], 1e-3);
+    };
+    // ZINC_TIME_LM=1: a 512-position window through a 32K x 2048 q8r64 lm_head (mtp-tune)
+    if (std.c.getenv("ZINC_TIME_LM") == null) return;
+    const big: Mat = .{ .enc = .q8r64, .rows = 32768, .cols = 2048, .data = try gpa.alloc(u8, 32768 * @import("../engine/mat.zig").q8RowBytes(2048)) };
+    defer gpa.free(big.data);
+    @memset(@constCast(big.data), 1);
+    const bx = try gpa.alloc(f32, 512 * 2048);
+    defer gpa.free(bx);
+    @memset(bx, 0.01);
+    const by = try gpa.alloc(f32, 512 * 32768);
+    defer gpa.free(by);
+    const now = @import("../engine/gpu.zig").Gpu.now;
+    const t0 = now();
+    try fwd(gpa, pool, big, 512, bx, by);
+    const t1 = now();
+    try bwdX(gpa, pool, big, 512, by, bx);
+    std.debug.print("lm_head 32K x 2048, 512 positions: fwd {d:.2} s, bwdX {d:.2} s\n", .{ @as(f64, @floatFromInt(t1 - t0)) / 1e9, @as(f64, @floatFromInt(now() - t1)) / 1e9 });
 }

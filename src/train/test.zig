@@ -279,3 +279,8 @@ test "train head: tuning lowers held-out KL and keeps or raises acceptance of th
     try testing.expect(after[0] >= before[0]);
     try testing.expect(after[1] > before[1]);
 }
+
+test {
+    _ = gemm;
+    _ = @import("loss.zig");
+}
