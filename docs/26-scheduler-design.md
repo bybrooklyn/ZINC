@@ -348,6 +348,34 @@ conversations. Ping-pong costs:
 
 For one user with one conversation, none of this helps. Agents running side by side do benefit.
 
+*Built 2026-12-07, opt-in (`ZINC_PINGPONG=1`, `batch_pp.zig`).* A round's streams split into
+two halves on one CUDA stream: half A's router logits and x come down by a flag of their own
+(`Handoff.post`) queued before half B's trunk, so the CPU runs A's experts while the GPU runs
+B's trunk, then B's while the GPU runs A's next layer. Same per-row math as a batched round;
+tests match each stream alone. A PLE layer or the CPU attention core waits for the queue (no
+overlap in that layer); deferral rounds run batched. `zn bench step streams` (synthetic,
+loaded box): two streams 1.68-1.77 ms a token ping-ponged against 2.37-2.50 batched (+40%),
+1.78-2.00 for one stream alone. The real model is not measured yet.
+
+### 6.1.1 What overlaps inside one token, exactly
+
+A layer is trunk (GPU) then routed experts (CPU), and the next layer's trunk needs this
+layer's sum, so within one token the two sides can only overlap on work that does not feed
+that sum's consumer:
+
+- the shared expert (GPU) beside the routed experts (CPU): built in `Dev.step`; rounds queued
+  it before the router wait until 2026-12-07 and now send it after x comes down (~1-3% on a
+  two-stream round in `zn bench step streams`);
+- VRAM-cached experts (GPU) beside the CPU's misses: built in `Dev.step`; in batched rounds
+  the hits run after the CPU's batch (each row's sum goes to one shared buffer), left as is;
+- expert-cache fills, the lm_head with fill conversion, PLE row prefetch, expert read-ahead:
+  built;
+- not exact: anything of layer L+1 (its norms, K/V or GDN projections read the streams after
+  layer L's sum). Expert deferral (`defer.zig`) moves a sum one layer later, so it changes
+  outputs; it stays opt-in until its KL is measured on the real model.
+
+Two tokens' chains (ping-pong above) are the exact way to fill the waits.
+
 ### 6.2 Prefill and decode together
 
 The branch alternates one prefill chunk with decode steps and shares time evenly. A 256-token
