@@ -499,6 +499,7 @@ test {
     _ = @import("attn_dev_test.zig");
     _ = @import("q8g_test.zig");
     _ = @import("verify_test.zig");
+    _ = @import("gdn_round.zig");
     _ = @import("round_x_test.zig");
     _ = @import("spec_cost.zig");
     _ = @import("qmat_test.zig");
