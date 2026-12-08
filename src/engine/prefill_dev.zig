@@ -228,6 +228,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     const t0 = @import("gpu.zig").Gpu.now();
                     if (pfa != null and pfa.?.has(li) and attn.batched(n)) {
                         try attn.chunkPrep(c, st, a, &ls.attn.?, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], pq);
+                        ttft.addInner(.attn_prep, @import("gpu.zig").Gpu.now() - t0);
                         try attnParts(c, st, pfa.?, &ls.attn.?, li, p0, n, ch.iq[0 .. n * idn], pq, psel, b.o, stage != null);
                     } else {
                         try attn.chunk(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim]);
@@ -346,6 +347,11 @@ fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *pre
     const tm = @import("gpu.zig").Gpu.now();
     defer st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
     moe.group(c, st, li, &ch.mb, n, ch.xs[0 .. n * H]); // (x only for hooks, off here)
+    if (ttft.on()) {
+        var used: usize = 0;
+        for (0..x.eg) |e| used += @intFromBool(ch.mb.start[e + 1] > ch.mb.start[e]);
+        ttft.experts(used, x.eg);
+    }
     try x.launch(li, &ch.mb, n, b.x);
     if (share) {
         const ys = ch.ys[0 .. n * H];

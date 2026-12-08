@@ -5,12 +5,13 @@ const std = @import("std");
 pub const now = @import("gpu.zig").Gpu.now;
 
 pub const Phase = enum { parse, tokenize, lookup, setup, chunks, finish, head, snapshot, push };
-pub const Inner = enum { gpu_wait, experts, attn, gdn, ple, hyper };
+pub const Inner = enum { gpu_wait, experts, attn, attn_prep, gdn, ple, hyper };
 
 pub var enabled: ?bool = null; // (tests set it)
 var t0: u64 = 0;
 var acc: [std.enums.values(Phase).len]u64 = @splat(0);
 var inner: [std.enums.values(Inner).len]u64 = @splat(0);
+var routed: [2]u64 = @splat(0); // streamed experts with tokens, of all streamed
 var info: struct { new: usize = 0, reused: usize = 0, chunks: usize = 0, path: []const u8 = "" } = .{};
 
 pub fn on() bool {
@@ -24,6 +25,7 @@ pub fn begin() void {
     t0 = now();
     acc = @splat(0);
     inner = @splat(0);
+    routed = @splat(0);
     info = .{};
 }
 
@@ -38,6 +40,13 @@ pub fn add(p: Phase, since: u64) void {
 
 pub fn addInner(p: Inner, ns: u64) void {
     if (on() and t0 != 0) inner[@backingInt(p)] += ns;
+}
+
+/// A streamed layer: `used` of its `of` streamed experts had tokens.
+pub fn experts(used: usize, of: usize) void {
+    if (!on() or t0 == 0) return;
+    routed[0] += used;
+    routed[1] += of;
 }
 
 pub fn note(new: usize, reused: usize, chunks: usize, path: []const u8) void {
@@ -58,6 +67,7 @@ pub fn report() void {
     for (std.enums.values(Phase), acc) |p, a| if (a > 0) std.debug.print(" {s} {d:.1}", .{ @tagName(p), ms(a) });
     std.debug.print(" other {d:.1}\n  in chunks:", .{ms(total -| sum)});
     for (std.enums.values(Inner), inner) |p, a| std.debug.print(" {s} {d:.1}", .{ @tagName(p), ms(a) });
+    if (routed[1] > 0) std.debug.print(" (streamed experts routed {d} of {d})", .{ routed[0], routed[1] });
     std.debug.print("\n", .{});
     t0 = 0;
 }
