@@ -34,6 +34,7 @@ pub const Runner = struct {
     aq: []align(64) i8 = &.{}, // [rows][H] x, int8 (rotated if the experts are)
     sum: []i32 = &.{}, // [rows][H / ag]
     scale: []f32 = &.{},
+    seen: []bool = &.{}, // [rows] quantized this kick (x rotates in place: once a row)
     gu: []f32 = &.{}, // [jobs][2I]
     ys: []f32 = &.{}, // [jobs][H] one output a job
     aq2: []align(64) i8 = &.{}, // [jobs][I] each job's down input, int8
@@ -67,15 +68,18 @@ pub const Runner = struct {
             g.free(r.aq);
             g.free(r.sum);
             g.free(r.scale);
+            g.free(r.seen);
             r.rows = 0;
             r.xr = &.{};
             r.aq = &.{};
             r.sum = &.{};
             r.scale = &.{};
+            r.seen = &.{};
             r.xr = try g.alignedAlloc(f32, .@"64", nr * H);
             r.aq = try g.alignedAlloc(i8, .@"64", nr * H);
             r.sum = try g.alloc(i32, nr * H / bpx.ag);
             r.scale = try g.alloc(f32, nr * H / bpx.ag);
+            r.seen = try g.alloc(bool, nr);
             r.rows = nr;
         }
         if (jobs > r.jobs) {
@@ -116,6 +120,7 @@ pub const Runner = struct {
         r.gpa.free(r.aq);
         r.gpa.free(r.sum);
         r.gpa.free(r.scale);
+        r.gpa.free(r.seen);
         r.freeJobs();
     }
 
@@ -149,10 +154,10 @@ pub const Runner = struct {
         const nr = x.len / H;
         try r.grow(nr, sel.len);
         @memcpy(r.xr[0..x.len], x);
-        var seen: [64]bool = @splat(false); // rows quantized (beyond 64: every row)
+        @memset(r.seen[0..nr], false);
         for (row) |i| {
-            if (i < seen.len and seen[i]) continue;
-            if (i < seen.len) seen[i] = true;
+            if (r.seen[i]) continue;
+            r.seen[i] = true;
             const g = H / bpx.ag;
             bpx.quantRot(bpx.guSigns(bp), r.xr[i * H ..][0..H], r.aq[i * H ..][0..H], r.sum[i * g ..][0..g], r.scale[i * g ..][0..g]);
         }
@@ -337,4 +342,41 @@ test "the runner takes a hidden size or expert width past 8192 (its buffers from
         r.join();
         try std.testing.expectEqualSlices(f32, ys, r.ys[0 .. 2 * H]);
     }
+}
+
+test "rows past 64, rotated experts: a row with two jobs rotates once" {
+    const gpa = std.testing.allocator;
+    const H = 256;
+    const I = 128;
+    var prng = std.Random.DefaultPrng.init(5);
+    const rnd = prng.random();
+    const gp = try gpa.alignedAlloc(u8, .@"64", 2 * I / 8 * (H / 128) * bpx.Kind.bp3.tileBytes() + 4);
+    defer gpa.free(gp);
+    const dp = try gpa.alignedAlloc(u8, .@"64", H / 8 * (I / 128) * bpx.Kind.q4.tileBytes());
+    defer gpa.free(dp);
+    const sc = try gpa.alignedAlloc(u16, .@"64", 2 * I * H / 128);
+    defer gpa.free(sc);
+    rnd.bytes(gp);
+    rnd.bytes(dp);
+    @memset(sc, @bitCast(@as(f16, 0.01)));
+    var gus = [_]bpx.XMat{.init(.bp3, 2 * I, H, gp.ptr, sc.ptr)};
+    var dns = [_]bpx.XMat{.init(.q4, H, I, dp.ptr, sc.ptr)};
+    const rt = try @import("rot.zig").Rot.init(gpa, 7, 0, H, I);
+    defer gpa.free(rt.gu);
+    defer gpa.free(rt.dn);
+    const l: bpx.Layer = .{ .gu = &gus, .dn = &dns, .rot = rt };
+    const rows = 70;
+    const xs = try gpa.alloc(f32, rows * H);
+    defer gpa.free(xs);
+    for (xs) |*v| v.* = rnd.floatNorm(f32);
+    const r = try Runner.create(gpa, std.testing.io, 0, H, I);
+    defer r.destroy();
+    const sel = [_]u32{ 0, 0 };
+    try r.kick(l, &sel, xs[(rows - 1) * H ..][0..H]);
+    r.join();
+    const want = try gpa.dupe(f32, r.ys[0 .. 2 * H]);
+    defer gpa.free(want);
+    try r.kickRows(l, &sel, &.{ rows - 1, rows - 1 }, xs);
+    r.join();
+    try std.testing.expectEqualSlices(f32, want, r.ys[0 .. 2 * H]);
 }
