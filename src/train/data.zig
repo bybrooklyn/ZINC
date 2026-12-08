@@ -71,6 +71,22 @@ pub fn records(io: std.Io, f: std.Io.File, h: Header) !u32 {
     return @intCast((size - @sizeOf(Header)) / recordBytes(h));
 }
 
+/// Held-out windows: every 20th (so each part of a joined text has some), else the last.
+pub fn isHeld(nw: usize, i: usize) bool {
+    return if (nw < 20) nw >= 2 and i + 1 == nw else i % 20 == 19;
+}
+
+/// Up to `most` held-out windows, spread evenly.
+pub fn heldList(a: std.mem.Allocator, nw: usize, most: usize) ![]u32 {
+    var all: std.ArrayList(u32) = .empty;
+    defer all.deinit(a);
+    for (0..nw) |i| if (isHeld(nw, i)) try all.append(a, @intCast(i));
+    const n = @min(most, all.items.len);
+    const out = try a.alloc(u32, n);
+    for (out, 0..) |*o, j| o.* = all.items[j * all.items.len / n];
+    return out;
+}
+
 /// The hash Header.src holds for a token stream.
 pub fn srcHash(tokens: []const u32) u32 {
     return @truncate(std.hash.Wyhash.hash(0x6d7470, std.mem.sliceAsBytes(tokens)));

@@ -1,5 +1,5 @@
 //! Self-distillation of the head on stored windows: AdamW over the trained values, a window
-//! a step, the last ~5% of windows held out for the loss and agreement it reports. Keeps the
+//! a step, every 20th window held out (data.isHeld) for the loss and agreement it reports. Keeps the
 //! values with the best held-out agreement (the draft's acceptance at depth 1); stops after
 //! `patience` evaluations without a better one.
 const std = @import("std");
@@ -55,11 +55,11 @@ const Run = struct {
         return s;
     }
 
-    fn eval(r: *Run, lo: usize, hi: usize) !Eval {
+    fn eval(r: *Run, list: []const u32) !Eval {
         var l: f64 = 0;
         var a: usize = 0;
         var n: usize = 0;
-        for (lo..hi) |i| {
+        for (list) |i| {
             const s = try r.window(i, false);
             l += s.loss;
             a += s.agree;
@@ -74,9 +74,9 @@ pub fn train(gpa: std.mem.Allocator, pool: ?*Pool, net: *head.Net, rd: *data.Rea
     const nw: usize = rd.h.windows;
     if (nw == 0) return error.NoData;
     if (rd.h.width != net.cfg.hidden_size * net.cfg.hc_count or rd.h.vocab != net.cfg.vocab_size) return error.DataMismatch;
-    const held = if (nw >= 2) @max(1, nw / 20) else 0;
+    var held: usize = 0;
+    for (0..nw) |i| held += @intFromBool(data.isHeld(nw, i));
     const n_train = nw - held;
-    const ev_lo = if (held == 0) 0 else n_train + held - @min(held, o.eval_windows);
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
     var r: Run = .{ .gpa = gpa, .pool = pool, .net = net, .rd = rd, .win = try data.Window.alloc(ar.allocator(), rd.h), .arena = std.heap.ArenaAllocator.init(gpa), .map = o.map };
@@ -85,12 +85,17 @@ pub fn train(gpa: std.mem.Allocator, pool: ?*Pool, net: *head.Net, rd: *data.Rea
     const v = try ar.allocator().alloc(f32, net.theta.len);
     @memset(m, 0);
     @memset(v, 0);
+    const ev = try data.heldList(ar.allocator(), nw, o.eval_windows);
     const order = try ar.allocator().alloc(u32, n_train);
-    for (order, 0..) |*x, i| x.* = @intCast(i);
+    var j: usize = 0;
+    for (0..nw) |i| if (!data.isHeld(nw, i)) {
+        order[j] = @intCast(i);
+        j += 1;
+    };
     var prng = std.Random.DefaultPrng.init(o.seed);
     const rnd = prng.random();
 
-    const before = try r.eval(ev_lo, nw);
+    const before = try r.eval(ev);
     const best_theta = try ar.allocator().dupe(f32, net.theta);
     var best = before;
     var stale: usize = 0;
@@ -127,7 +132,7 @@ pub fn train(gpa: std.mem.Allocator, pool: ?*Pool, net: *head.Net, rd: *data.Rea
         }
         const last = s + 1 == o.steps;
         if ((s + 1) % o.eval_every == 0 or last) {
-            const e = try r.eval(ev_lo, nw);
+            const e = try r.eval(ev);
             const better = e.agree > best.agree or (e.agree == best.agree and e.loss < best.loss);
             if (better) {
                 best = e;

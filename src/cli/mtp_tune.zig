@@ -163,7 +163,10 @@ fn collect(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, o: Opts
     const f = try std.Io.Dir.cwd().createFile(io, dpath, .{ .truncate = false, .read = true });
     defer f.close(io);
     const want: data.Header = .{ .n = @intCast(o.window), .width = @intCast(st.streams.len), .vocab = @intCast(model.cfg.vocab_size), .k = @intCast(o.topk), .windows = 0, .src = data.srcHash(use[0 .. use.len / (o.window + 1) * (o.window + 1)]) };
-    const start = try resumeAt(io, f, want);
+    const start = resumeAt(io, f, want) catch |e| {
+        if (e == error.DataMismatch) try out.print("zn mtp-tune: '{s}' holds windows of another text or shape; move it or name another --data\n", .{dpath});
+        return e;
+    };
     try f.setLength(io, @sizeOf(data.Header) + start * data.recordBytes(want));
     var buf: [1 << 16]u8 = undefined;
     var fw = f.writer(io, &buf);
@@ -178,12 +181,14 @@ fn collect(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, o: Opts
     try out.flush();
 }
 
-/// Windows already in f for this stream (0: none, or another text or shape).
+/// Windows already in f for this stream (0: a new file); error.DataMismatch if f holds
+/// another text's or shape's (never wiped: a changed text is a new --data).
 fn resumeAt(io: std.Io, f: std.Io.File, want: data.Header) !u32 {
     var hb: [@sizeOf(data.Header)]u8 = undefined;
-    if (try f.readPositionalAll(io, &hb, 0) != hb.len) return 0;
+    const got = try f.readPositionalAll(io, &hb, 0);
+    if (got == 0) return 0;
     const h = std.mem.bytesToValue(data.Header, &hb);
-    if (!std.mem.eql(u8, &h.magic, "ZMTD") or h.n != want.n or h.width != want.width or h.vocab != want.vocab or h.k != want.k or h.src != want.src) return 0;
+    if (got != hb.len or !std.mem.eql(u8, &h.magic, "ZMTD") or h.n != want.n or h.width != want.width or h.vocab != want.vocab or h.k != want.k or h.src != want.src) return error.DataMismatch;
     return @min(try data.records(io, f, h), h.windows);
 }
 
@@ -231,10 +236,10 @@ fn train(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, o: Opts, 
     var rd = try data.Reader.open(io, arena, dpath);
     defer rd.close();
     const nw: usize = rd.h.windows;
-    const lo = nw - @min(nw, o.accept_windows);
+    const held = try data.heldList(arena, nw, o.accept_windows);
     var win = try data.Window.alloc(arena, rd.h);
     const t0 = engine.Gpu.now();
-    const before = try accept.measure(&mtp, &rd, &win, lo, nw);
+    const before = try accept.measure(&mtp, &rd, &win, held);
     try before.print(out, "acceptance before (held-out windows)");
     try out.print("({d:.1} s)\n", .{@as(f64, @floatFromInt(engine.Gpu.now() - t0)) / 1e9});
     try out.flush();
@@ -252,7 +257,7 @@ fn train(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, o: Opts, 
     defer tuned.deinit();
     tuned.setPool(pool);
     if (vocab) |v| try tuned.setVocab(v);
-    const after = try accept.measure(&tuned, &rd, &win, lo, nw);
+    const after = try accept.measure(&tuned, &rd, &win, held);
     try after.print(out, "acceptance after (held-out windows)");
     try out.flush();
 }
@@ -335,6 +340,9 @@ test "mtp-tune: collection resumes after the windows on disk" {
     try f.setLength(io, @sizeOf(data.Header) + data.recordBytes(h) + 10);
     const start = try resumeAt(io, f, h);
     try std.testing.expectEqual(@as(u32, 1), start);
+    var other = h;
+    other.src +%= 1;
+    try std.testing.expectError(error.DataMismatch, resumeAt(io, f, other));
     try f.setLength(io, @sizeOf(data.Header) + start * data.recordBytes(h));
     var fw2 = f.writer(io, &buf);
     try fw2.seekTo(@sizeOf(data.Header) + start * data.recordBytes(h));

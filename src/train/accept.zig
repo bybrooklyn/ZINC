@@ -25,13 +25,13 @@ pub const Acc = struct {
     }
 };
 
-/// Windows lo..hi of rd through `mtp` (reset for each).
-pub fn measure(mtp: *Mtp, rd: *data.Reader, win: *data.Window, lo: usize, hi: usize) !Acc {
+/// Windows `list` of rd through `mtp` (reset for each).
+pub fn measure(mtp: *Mtp, rd: *data.Reader, win: *data.Window, list: []const u32) !Acc {
     var a: Acc = .{};
     const n: usize = rd.h.n;
     const k: usize = rd.h.k;
     const W: usize = rd.h.width;
-    for (lo..hi) |wi| {
+    for (list) |wi| {
         try rd.read(wi, win);
         mtp.reset();
         for (0..n) |p| {
