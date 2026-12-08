@@ -1,5 +1,5 @@
 <script lang="ts">
-	import '#lib/styles/katex-custom.scss';
+	import 'katex/dist/katex.min.css';
 	import {
 		getDiagramButtonAction,
 		renderMermaidDiagrams,
