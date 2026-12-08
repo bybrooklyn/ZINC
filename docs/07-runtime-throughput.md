@@ -81,7 +81,7 @@ With zero cache, 443 MB of expert weights must cross a 70 GB/s bus: **93 tok/s i
 
 ## MTP drafts (2026-12-07)
 
-A draft costs the head's one layer plus its lm_head. Built since: the lm_head covers only a 32K draft vocabulary (`<head>.vocab`, made from token counts plus the added tokens; `ZINC_DRAFT_VOCAB=N`, `0` for the whole vocabulary; verification is unchanged, so output is exact), and the head's routed experts can live in VRAM as 4-bit bitplane rows while drafting (`mtp_x.zig`; the plan reserves 0.39 GiB when it fits after the attention mirror, i.e. at 16 GB, not at 8 GB; given back after 128 rounds with only Depth's probes drafting, or when held is not 5% faster per head entry than the CPU's 4-bit rows; `ZINC_MTP_XHOST=1` keeps them on the CPU). `zn bench mtp` (random weights, 3070 Ti, two runs while other agents kept the GPU ~70% busy, so noisy):
+A draft costs the head's one layer plus its lm_head. Built since: the lm_head covers only a 32K draft vocabulary (`<head>.vocab`, made from token counts plus the added tokens; `ZINC_DRAFT_VOCAB=N`, `0` for the whole vocabulary; verification is unchanged, so output is exact), and the head's routed experts can live in VRAM as 4-bit bitplane rows while drafting (`mtp_x.zig`; the plan reserves 0.39 GiB when it fits after the attention mirror, i.e. at 16 GB, not at 8 GB; taken once rounds draft, given back after 128 rounds with only Depth's probes drafting, or when held is not 5% faster per head entry than the CPU's 4-bit rows; `ZINC_MTP_XHOST=1` keeps them on the CPU). `zn bench mtp` (random weights, 3070 Ti, two runs while other agents kept the GPU ~70% busy, so noisy):
 
 | | a draft | a feed (cut back + entry) |
 |---|---|---|
@@ -101,7 +101,7 @@ Modelled tok/s (spec_cost, constant acceptance p, best depth; plain step 18.9 ms
 
 Plain: 53 and 70. Real chained acceptance falls with depth, so these are upper bounds.
 
-### Measurement run (needs the box to itself, ~1.5 h)
+### Measurement run (from the repo root; needs the box to itself, ~1.5 h, times estimated)
 
 ```
 S=/home/brook/data/zinc-scratch/mtp; M=~/.zinc/models; mkdir -p $S
@@ -120,7 +120,7 @@ zn gen --model $M/raw --spec 0 --user "Write a Python LRU cache" --max-tokens 40
 #   gen prints "depth: draft 1..4 accepted ..., X ms a draft" and tok/s
 ```
 
-The gate texts are held out of the training text (calib-gen skips seeds that quote them).
+The gate texts are held out of the training text (calib-gen skips seeds that quote them); every 20th collected window is held out for early stopping. Training is CPU only: the 32K lm_head takes ~0.7 s of a 512-position step (ZINC_TIME_LM=1), so ~1 s a step, 1500 steps at most ~25 min (early stopping usually sooner). A changed text needs a new --data (a mismatching file is refused).
 
 ## What is worth doing later
 
