@@ -1,4 +1,4 @@
-# Prefill: where a chunk's time goes (2026-12-07)
+# Prefill: where a chunk's time goes (2026-12-07; round 3 below)
 
 Synthetic, no model: `zn bench prefill`, `zn bench experts --prefill-gpu`
 (`ZINC_XPF_BENCH_N`), `ZINC_GDN_BENCH=1 zig build test --release=fast -Dtest-filter=ZINC_GDN_BENCH`.
@@ -67,6 +67,44 @@ costs ~0.8 GB of VRAM. The PCIe ceiling (40 x 13.1 ms a chunk) is ~3,900 tok/s a
 3. Attend with bf16 mma (8 query heads share K/V): 17-19 ms a layer.
 4. Routing on the GPU: the round trip's sync, 1.7 ms x 40.
 
+## Round 3: tensor cores on Ampere+, selection and routing on the GPU
+
+matvec_sm80.ptx (compute_80) loads beside matvec.ptx on cc >= 8.0. Same bench, a GPU
+shared with other agents' runs (best of runs; some at 32K could not get VRAM).
+
+| part, a layer at 2048 tokens | round 2 | round 3 |
+|---|---|---|
+| trunk GEMMs, GDN layer (int8 m16n8k32, one int8 copy of each input) | 6.6-7.0 | 3.4-3.8 |
+| trunk GEMMs, attention layer | 5.5-6.0 | 3.2-3.5 |
+| routing (streamed experts): logits down + CPU top-8 / k_route_n | 1.3-1.4 | 0.12-0.19 |
+| attention, 4K context: CPU select + attend in halves / GPU select + attend | 21.2 | 17.4 (F32), 9.9 (TC) |
+| attention, 32K context: same | 36.6 | 22.0 (F32 attend), ~15 est (TC) |
+| streamed expert kernels (m16n8k32 tried: 3.98 vs 4.02, not kept) | 4.0 | 4.0 |
+
+GEMMs alone (2048 tokens): 8192x2048 2.1 -> 0.95 ms, 4096x2048 0.81 -> 0.43, 65-86 TOPS
+of ~190 at the card's clock. The epilogue (a float scale per 64 columns, exact) costs
+~15%; without it ~97. GPU selection is the CPU's to the bit (scores without FMA; decode's
+radix top-k); TC attend is F16 Q/P/K/V with F32 sums, worst 2.5e-5 vs the CPU's F32.
+
+A chunk, 2048 tokens (3070 Ti, est from the parts): a GDN layer's serial GPU work is
+~11.7 ms (3.6 + 2.5 + 1.5 + 0.15 + 4.0), now under the expert copy (13.1): PCIe-bound.
+An attention layer ~23 ms at 8K, ~28 at 32K, ~38 at 128K (selection grows with the
+groups: ~5 ms at 32K, ~20 at 128K).
+
+| projected tok/s | 8K | 32K | 128K |
+|---|---|---|---|
+| 3070 Ti, 2048 chunks | ~3,100 | ~2,900 | ~2,500 if K/V fit (else CPU attention) |
+| 3070 Ti, 4096 chunks (GDN 23.9 ms, 5.8 us a token) | ~3,400 | ~3,100 | VRAM-short |
+| 16 GB card (4070 Ti Super), 4096 chunks, est | ~4,500-5,500 | ~4,000 | ~3,000 |
+
+4096-token chunks now pay (the copy is hidden and the GPU work per token is lower), so
+chunkFor's preference for them when VRAM allows stands.
+
+Next: selection's top-k at 128K (a row in shared memory, fewer passes); the expert
+kernels' 32-slot tiles (decode a weight tile for 64 slots); routing tables built on the
+GPU (the one sync a GDN layer still has); attention's CPU prep (K norms, rope, group
+keys: ~2 ms a layer).
+
 ## Real-model checks (owner's runs)
 
     just perf --long 8192 && just perf --long 32768                   # tok/s, history
@@ -76,3 +114,7 @@ costs ~0.8 GB of VRAM. The PCIe ceiling (40 x 13.1 ms a chunk) is ~3,900 tok/s a
     ZINC_XPF_CPU=0 ...     # no CPU expert share (auto otherwise)
     ZINC_PREFILL_CHUNK=2048 / 4096 ...
     ZINC_PF_ATTN=0 ...     # attention on the CPU
+    ZINC_PTX=75 ...        # sm_75 kernels on an Ampere/Ada card (no m16n8k32, no TC attend)
+    ZINC_PF_GSEL=0 ...     # attention's groups picked on the CPU
+    ZINC_PF_TC=0 ...       # F32 attend (exact path)
+    ZINC_PF_ROUTE=0 ...    # streamed experts routed on the CPU
