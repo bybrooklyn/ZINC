@@ -4,8 +4,9 @@ const flate = std.compress.flate;
 
 pub fn inflate(a: std.mem.Allocator, data: []const u8, container: flate.Container, limit: usize) ![]u8 {
     var in: std.Io.Reader = .fixed(data);
-    const win = try a.alloc(u8, flate.max_window_len);
-    defer a.free(win);
+    // not from `a`: an arena kept each stream's 64 KiB window (2000 tiny streams: 128 MiB)
+    const win = try std.heap.page_allocator.alloc(u8, flate.max_window_len);
+    defer std.heap.page_allocator.free(win);
     var d: flate.Decompress = .init(&in, container, win);
     return d.reader.allocRemaining(a, .limited(limit)) catch |e| switch (e) {
         error.OutOfMemory => e,
@@ -79,4 +80,11 @@ test "a stored and a deflated entry read back" {
     const b = try z.read(a, z.find("dir/b.txt").?, 10_000);
     try std.testing.expectEqual(@as(usize, 2000), b.len);
     try std.testing.expectError(error.TooLarge, z.read(a, z.find("dir/b.txt").?, 100));
+}
+
+test "inflate keeps no window in the caller's arena" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for (0..200) |_| try std.testing.expectEqualStrings("a", try inflate(arena.allocator(), "\x78\x9c\x4b\x04\x00\x00\x62\x00\x62", .zlib, 10));
+    try std.testing.expect(arena.queryCapacity() < 1 << 20); // was 200 x 64 KiB
 }
