@@ -106,6 +106,12 @@
 		}
 	}
 
+	/* ZInC: the page never scrolls sideways; wide code and tables scroll in their own boxes */
+	html,
+	body {
+		overflow-x: clip;
+	}
+
 	/* no elastic bounce past the ends of the page: it drags the sticky and
 	   fixed bars (tab bar, chat form) along and they jump back on release */
 	html,

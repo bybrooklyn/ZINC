@@ -3,7 +3,7 @@
 	// first (Allow / Always / Deny), Off sends none. Kept in zn's settings.
 	import { buttonVariants } from '#lib/llama-ui/components/ui/button/index.ts';
 	import * as DropdownMenu from '#lib/llama-ui/components/ui/dropdown-menu/index.ts';
-	import { Check } from '@lucide/svelte';
+	import { Check, Wrench } from '@lucide/svelte';
 	import { CHAT_FORM_CONTROL_TEXT_CLASS, ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
 
@@ -32,6 +32,8 @@
 		]}
 		{disabled}
 	>
+		<!-- ZInC: the wrench says it is the tools' mode -->
+		<Wrench class="size-3.25 shrink-0 max-md:size-icon-md" />
 		{MODES.find((m) => m.value === mode)?.label}
 	</DropdownMenu.Trigger>
 

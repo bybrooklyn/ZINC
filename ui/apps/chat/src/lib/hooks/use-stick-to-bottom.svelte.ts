@@ -222,6 +222,14 @@ export class StickToBottom {
 		this.syncAnchor();
 	}
 
+	/** ZInC: stop following (a glide too) until the reader is back at the bottom or sends */
+	release(): void {
+		this.stopGlide();
+		this.glideSettleUntil = 0;
+		this.stick = false;
+		untrack(() => this.syncAnchor());
+	}
+
 	setEnabled(enabled: boolean): void {
 		this.enabled = enabled;
 		untrack(() => this.syncAnchor());

@@ -338,6 +338,19 @@ div.markdown-user-content :global(table) {
 	line-height: 1.3;
 }
 
+/* ZInC: where there is no hover (a phone), a shadow at the edge a wide block scrolls on to:
+   the covers scroll with the text and lift off the shadows once there is more that way */
+@media (hover: none) {
+	.markdown-content :global(.code-block-scroll-container),
+	.markdown-content :global(.streaming-code-scroll-container) {
+		background:
+			linear-gradient(to right, var(--surface-code) 40%, transparent) left / 2rem 100% no-repeat local,
+			linear-gradient(to left, var(--surface-code) 40%, transparent) right / 2rem 100% no-repeat local,
+			radial-gradient(farthest-side at 0 50%, color-mix(in srgb, var(--fg-default) 22%, transparent), transparent) left / 0.75rem 100% no-repeat scroll,
+			radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--fg-default) 22%, transparent), transparent) right / 0.75rem 100% no-repeat scroll;
+	}
+}
+
 .full-height-code-blocks :global(.code-block-wrapper) {
 	max-height: none;
 }

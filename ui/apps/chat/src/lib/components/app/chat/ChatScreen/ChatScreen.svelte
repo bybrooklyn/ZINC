@@ -221,6 +221,30 @@
 		stick.setEnabled(!settingsStore.config.disableAutoScroll);
 	});
 
+	// ZInC: on a phone a long reply stops following once its prompt reaches the header, so the
+	// prompt stays in view under it; the reader scrolls on from there
+	$effect(() => {
+		if (!deviceStore.isMobile || !chatStore.isLoading) return;
+		let frame = 0;
+		// where a phone's page starts under the header (--page-top), in pixels
+		const probe = document.body.appendChild(document.createElement('div'));
+		probe.style.cssText = 'position:absolute;visibility:hidden;height:var(--page-top)';
+		const limit = probe.offsetHeight;
+		probe.remove();
+		const check = () => {
+			const prompt = [...document.querySelectorAll<HTMLElement>('.chat-message-user')].at(-1);
+			const top = prompt?.getBoundingClientRect().top ?? limit;
+			if (top < limit - 1) {
+				stick.release();
+				window.scrollTo({ behavior: 'instant', top: window.scrollY + top - limit });
+			}
+			frame = requestAnimationFrame(check);
+		};
+		frame = requestAnimationFrame(check);
+		// the reply's stats and keys land just after it ends: keep watching through that
+		return () => setTimeout(() => cancelAnimationFrame(frame), 1500);
+	});
+
 	$effect(() => {
 		stick.attach(document.documentElement, document.body, stickPin);
 		return () => stick.detach();
@@ -299,11 +323,12 @@
 				// on a phone the expanded form is a sheet: flush with the screen's sides and bottom
 				uiStore.isComposerExpanded
 					? 'bottom-0 right-0 left-0'
-					: deviceStore.isStandalone
-						? 'bottom-6 right-4 left-4'
+					: // ZInC: never over the home indicator (env(safe-area-inset-bottom))
+						deviceStore.isStandalone
+						? 'bottom-[max(1.5rem,var(--safe-area-bottom))] right-4 left-4'
 						: deviceStore.isIOSSafari
-							? 'bottom-2 left-2 right-2'
-							: 'bottom-3 right-2 left-2',
+							? 'bottom-[max(0.5rem,var(--safe-area-bottom))] left-2 right-2'
+							: 'bottom-[max(0.75rem,var(--safe-area-bottom))] right-2 left-2',
 				// Lifted on a new chat until the resting card's top edge is on the screen's middle,
 				// by its sticky bottom offset and not a translate, which a quick reversal starts a
 				// frame ahead of the card's height
