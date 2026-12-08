@@ -51,8 +51,9 @@ const Ctx = struct {
     }
 };
 
-pub fn run(io: std.Io, a: std.mem.Allocator, out: *std.Io.Writer) !u8 {
-    _ = io;
+/// `zn metal-check [--bench]`: --bench times the expert phase on the GPU and the CPU (metal_bench.zig).
+pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    const bench = args.len > 0 and std.mem.eql(u8, args[0], "--bench");
     if (!hal.metal) {
         try out.writeAll("zn metal-check: Metal is only on macOS\n");
         try out.flush();
@@ -72,6 +73,10 @@ pub fn run(io: std.Io, a: std.mem.Allocator, out: *std.Io.Writer) !u8 {
         try out.flush();
         return 1;
     };
+    if (bench) {
+        try @import("metal_bench.zig").run(io, a, mod, out);
+        return 0;
+    }
     var prng = std.Random.DefaultPrng.init(1);
     var c: Ctx = .{ .out = out, .mod = mod, .a = a, .rnd = prng.random() };
     inline for (.{ matvecs, q8s, glue, experts }, .{ "matvecs", "q8", "glue", "experts" }) |f, name| f(&c) catch |e| {
