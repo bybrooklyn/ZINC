@@ -118,7 +118,7 @@ The runner's 3070 Ti (5.5-5.7 GiB free, bf16 trunk, no expert cache), the untune
 | plain (`--spec 0`) | 47.6 (46.9, 47.6, 49.1) | 48.5 |
 | prompt lookup (default) | 47.6 (46.0, 47.6, 48.9) | |
 | lookup + token recycling | 46.8 (46.4, 47.1; a third run planned the tiered trunk) | |
-| MTP, adaptive depth up to 4 | 49.0 (48.5, 49.5; warm-up run 51.1; a third planned the tiered trunk: 19.3) | 55 at depth 2-3 |
+| MTP, adaptive depth up to 4 | 49.0 (48.5, 49.5; warm-up run 51.1; a third, discarded: the first tiered-trunk run, writing that trunk's cache as it went, 89 ms of host time a round: 19.3) | 55 at depth 2-3 |
 | MTP, up to 6 | 50.0 (49.8, 50.0, 51.0) | |
 | MTP + lookup branch (`ZINC_SPEC_TREE=1`) | 49.1 (44.4, 49.7, 49.1) | |
 
@@ -149,9 +149,11 @@ A CPU expert costs ~0.027 ms and consecutive tokens share few (8 n^0.66 a layer,
 
 gen's verify cost table (one run, adaptive MTP, context under 4K) against spec_cost's bench-rig shape: 1 / 2 / 3 / 4 rows 21.9 / 32.0 / 40.3 / 52.1 ms measured, 18.9 / 24.1 / 28.6 / 32.7 modelled; 0.023 ms a CPU expert (fit). The shape assumes 20% of expert uses from VRAM and more overlap than this card sees. With the head's 32K lm_head rows now counted (MTP 0.21 GiB) and the bf16 trunk pinned, 5.3 GiB free left the main mirror 5K tokens: on this card the head comes at the cost of the mirror past a few thousand tokens of context.
 
-Depth 2 is best, and the adaptive depth leaves ~5-10% of it: it starts every position at p = 0.5, and with a second row costing ~11-15 ms a deeper position only pays above ~0.55-0.6, so it stays shallow and learns deeper positions from one probe in 8 rounds. `ZINC_SPEC_PRIOR=1` starts it at the chat reply's rates (`spec.mtp_prior`).
+Depth 2 is best, and the adaptive depth leaves ~5-10% of it. Likely (not shown): it starts every position at p = 0.5, and with a second row costing ~11-15 ms a deeper position only pays above ~0.55-0.6, so it stays shallow and learns deeper positions from one probe in 8 rounds; the `ZINC_SPEC_EVICT=0` runs do not separate Depth from spec_pick. `ZINC_SPEC_PRIOR=1` starts it at the chat reply's rates (`spec.mtp_prior`); not yet measured.
 
-Greedy outputs of every speculative mode, prompt lookup included, part from plain decoding's within the first ~50 tokens at near ties (batched verify rounds logits differently, docs/16); plain runs match each other. Free VRAM drifts by ~0.5 GiB with other GPU users and the plan then picks the tiered trunk; later runs pin `ZINC_GPU_WEIGHTS=bf16`.
+Not measured yet: the head before the mirror at long context (past the smaller mirror, attention layers go to the CPU: 37 against 50 tok/s at 8K in placement.zig's note, more than MTP gains here), the head's own mirror cap past a few hundred tokens, the low-rank head (`ZINC_MTP_LOWRANK`) and the runner-up branch (`ZINC_SPEC_SIBLING`) on the real model.
+
+Greedy outputs of every speculative mode, prompt lookup included, part from plain decoding's within the first ~50 tokens at near ties (batched verify rounds logits differently, docs/16); plain runs match each other, and so do two runs at the same fixed depth. Free VRAM drifts by ~0.5 GiB with other GPU users and the plan then picks the tiered trunk; later runs pin `ZINC_GPU_WEIGHTS=bf16`.
 
 ### Measurement run (from the repo root; needs the box to itself, ~1.5 h, times estimated)
 
