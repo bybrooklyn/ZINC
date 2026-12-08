@@ -3,9 +3,9 @@
 //! of their own (defer_run.zig) while the GPU runs the next layer. Their weighted sum
 //! lands at the end of that layer's MoE block, with its own layer's inject weights: it reaches
 //! the input of layer L+2, as the paper's "k+2", so the CPU never holds up the next trunk.
-//! Lossy, deterministic. Not in the last layer, resident layers or prefill. Dev.step only: with
-//! it on, batched and verify rounds refuse and every stream steps alone with no drafts, so a
-//! stream's tokens are the same whether it ran alone or among others.
+//! Lossy, deterministic. Not in the last layer, resident layers or prefill. Rounds (batched,
+//! verify) defer each row as Dev.step would (defer_rows.zig), so a stream's tokens do not
+//! hang on whether it ran alone, among others or with drafts.
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const devstep = @import("devstep.zig");
@@ -25,12 +25,15 @@ pub const Defer = struct {
     hc: usize = 0,
     same_layer: bool = false, // tests: land in the layer itself (within rounding of off)
     run: ?*Runner = null,
-    inj: hal.DevPtr = 0, // [2][hc] inject weights saved, by layer parity
-    ydev: hal.DevPtr = 0, // [H] the landing sum
+    cap: usize = 0, // rows the buffers below hold (1 for Dev.step)
+    inj: hal.DevPtr = 0, // [2][cap][hc] inject weights saved, by layer parity
+    ydev: hal.DevPtr = 0, // [cap][H] the landing sums
     hy: []f32 = &.{},
     ring: hal.HostRing = .{},
-    w: [max_n]f32 = undefined,
+    w: []f32 = &.{}, // [jobs] the job's weights (Runner.row: their rows)
     nd: usize = 0,
+    nrows: usize = 1, // rows of the pending job
+    stage: @import("defer_rows.zig").Stage = .{}, // a round's next job
     on: bool = false, // this layer defers (split said so)
     pend: ?usize = null, // layer whose experts are out
     due: ?usize = null, // layer whose sum is up, its inject not yet launched
@@ -63,17 +66,33 @@ pub const Defer = struct {
 
     pub fn deinit(f: *Defer, d: *Dev) void {
         if (f.run) |r| r.destroy();
-        if (f.inj != 0) d.gpu.freeDev(f.inj);
-        if (f.ydev != 0) d.gpu.freeDev(f.ydev);
-        if (f.ring.host_ptr != null) hal.Backend.freeHostRing(&f.ring) else f.gpa.free(f.hy);
+        f.freeBufs(d);
+        f.gpa.free(f.w);
+        f.stage.deinit(f.gpa);
         if (f.routed > 0) std.debug.print("expert deferral: {d} of {d} routed experts deferred (k {d}, minw {d})\n", .{ f.deferred, f.routed, f.k, f.minw });
         f.gpa.destroy(f);
     }
 
+    fn freeBufs(f: *Defer, d: *Dev) void {
+        if (f.inj != 0) d.gpu.freeDev(f.inj);
+        if (f.ydev != 0) d.gpu.freeDev(f.ydev);
+        if (f.ring.host_ptr != null) hal.Backend.freeHostRing(&f.ring) else f.gpa.free(f.hy);
+        f.inj = 0;
+        f.ydev = 0;
+        f.ring = .{};
+        f.hy = &.{};
+        f.cap = 0;
+    }
+
     /// Step start, before any launch: buffers on first use; a failed step's job dropped.
     pub fn begin(f: *Defer, d: *Dev, model: *const Model, st: *const State) !void {
+        return f.beginRows(d, model, st, 1);
+    }
+
+    /// begin for a round of n rows.
+    pub fn beginRows(f: *Defer, d: *Dev, model: *const Model, st: *const State, n: usize) !void {
         f.abort();
-        if (f.hy.len > 0) return;
+        if (f.cap >= n) return;
         const c = &model.cfg;
         const io = if (st.pool) |p| p.io else std.Io.Threaded.global_single_threaded.io();
         if (f.run == null) {
@@ -81,9 +100,16 @@ pub const Defer = struct {
             if (f.threads == 0) f.run.?.pool = st.pool; // the pool's idle workers
         }
         f.hc = c.hc_count;
-        if (f.inj == 0) f.inj = try d.gpu.allocF32(2 * c.hc_count);
-        if (f.ydev == 0) f.ydev = try d.gpu.allocF32(c.hidden_size);
-        f.hy = try devstep.hostBuf(f.gpa, &f.ring, c.hidden_size);
+        f.freeBufs(d);
+        f.inj = try d.gpu.allocF32(2 * n * c.hc_count);
+        f.ydev = try d.gpu.allocF32(n * c.hidden_size);
+        f.hy = try devstep.hostBuf(f.gpa, &f.ring, n * c.hidden_size);
+        if (f.w.len < n * max_n) {
+            f.gpa.free(f.w);
+            f.w = &.{};
+            f.w = try f.gpa.alloc(f32, n * max_n);
+        }
+        f.cap = n;
     }
 
     pub fn abort(f: *Defer) void {
@@ -95,8 +121,7 @@ pub const Defer = struct {
 
     /// Reorders sel/wts: the immediate experts first (returns their count), deferred after.
     pub fn split(f: *Defer, model: *const Model, st: *const State, li: usize, res: bool, sel: []u32, wts: []f32) usize {
-        const m = &model.layers[li].moe;
-        f.on = li + 1 < model.layers.len and !res and m.bp != null and !st.bf16_experts;
+        f.on = layerOn(model, st, li, res);
         if (!f.on) return sel.len;
         f.routed += sel.len;
         const nd = pick(sel, wts, f.k, f.minw);
@@ -109,22 +134,25 @@ pub const Defer = struct {
     pub fn land(f: *Defer, d: *Dev, li: usize, m: *const Moe, x: []const f32, sel: []const u32, wts: []const f32) !void {
         if (f.pend) |l| try f.collect(d, l);
         if (!f.on) return;
-        try d.gpu.copy(Dev.off(f.inj, (li % 2) * f.hc), d.inj, f.hc);
+        try d.gpu.copy(Dev.off(f.inj, (li % 2) * f.cap * f.hc), d.inj, f.hc);
         f.owner[li % 2] = li;
         @memcpy(f.w[0..wts.len], wts);
         f.nd = wts.len;
-        f.run.?.kick(m.bp.?, sel, x);
+        f.nrows = 1;
+        try f.run.?.kick(m.bp.?, sel, x);
         f.kicked += 1;
         f.pend = li;
         if (f.same_layer) try f.collect(d, li);
     }
 
-    fn collect(f: *Defer, d: *Dev, l: usize) !void {
+    /// The pending job's sums, each row's in job order, up to ydev; due at layer l's end.
+    pub fn collect(f: *Defer, d: *Dev, l: usize) !void {
         const r = f.run.?;
         r.join();
-        @memset(f.hy, 0);
-        for (f.w[0..f.nd], 0..) |w, i| axpy(w, r.ys[i * r.H ..][0..r.H], f.hy);
-        try d.gpu.put(f.ydev, f.hy);
+        const H = r.H;
+        @memset(f.hy[0 .. f.nrows * H], 0);
+        for (f.w[0..f.nd], r.row[0..f.nd], 0..) |w, x, i| axpy(w, r.ys[i * H ..][0..H], f.hy[x * H ..][0..H]);
+        try d.gpu.put(f.ydev, f.hy[0 .. f.nrows * H]);
         f.pend = null;
         f.due = l;
     }
@@ -137,13 +165,18 @@ pub const Defer = struct {
         if (f.owner[l % 2] != l or li != l + @intFromBool(!f.same_layer)) f.wrong += 1;
         var streams = d.streams;
         var y = f.ydev;
-        var raw = Dev.off(f.inj, (l % 2) * c.hc_count);
+        var raw = Dev.off(f.inj, (l % 2) * f.cap * c.hc_count);
         var H: u32 = @intCast(c.hidden_size);
         var hc: u32 = @intCast(c.hc_count);
         var p = [_]?*anyopaque{ &streams, &y, &raw, &H, &hc };
         try d.gpu.launch(d.k.inject_raw, Dev.grid(c.hidden_size * c.hc_count), .{ 256, 1, 1 }, 0, &p);
     }
 };
+
+/// Whether layer li defers: not the last, not resident, bitplane experts.
+pub fn layerOn(model: *const Model, st: *const State, li: usize, res: bool) bool {
+    return li + 1 < model.layers.len and !res and model.layers[li].moe.bp != null and !st.bf16_experts;
+}
 
 /// Moves the deferred experts to the tail of sel/wts (each part in its old order); their
 /// count. The lowest weights go first (ties: the later slot), at most k (0: no cap) and

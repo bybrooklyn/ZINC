@@ -109,7 +109,6 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     r.alt_n = 0;
     r.toks[0] = t.next;
     const o = r.opts orelse return;
-    if (s.bd) |*b| if (b.defers()) return; // no rounds to verify drafts in
     const room = t.budget - t.produced; // the pending token is handed over already
     const ss = s.sessionOf(t.slot);
     // a rejected token's PLE ring slot must not overwrite a kept one's (as Session)
@@ -170,8 +169,8 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
     var nr: usize = 0;
     for (ts) |t| {
         const st = &s.sessionOf(t.slot).st;
-        // no VRAM slot (after a step alone, resident), or expert deferral: alone
-        if (ts.len == 1 or !b.slotted(st) or b.defers()) {
+        // no VRAM slot (after a step alone, resident): alone
+        if (ts.len == 1 or !b.slotted(st)) {
             rest[nr] = t;
             nr += 1;
             continue;

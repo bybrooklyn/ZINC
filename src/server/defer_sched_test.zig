@@ -1,5 +1,5 @@
-//! The scheduler with expert deferral (ZINC_DEFER) on the widened tiny model: deferral is in
-//! Dev.step only, so streams step alone with no drafts and each reply is Session's alone.
+//! The scheduler with expert deferral (ZINC_DEFER) on the widened tiny model: batched and
+//! verify rounds defer each row as Dev.step does, so each reply is Session's alone.
 const std = @import("std");
 const testing = std.testing;
 const Slots = @import("slots.zig").Slots;
@@ -10,7 +10,7 @@ const devstep = @import("../engine/devstep.zig");
 const dt = @import("../engine/determinism_test.zig");
 const sch = @import("scheduler_test.zig");
 
-test "scheduler: with expert deferral every stream steps alone, as Session decodes it" {
+test "scheduler: with expert deferral streams batch, as Session decodes each" {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
@@ -45,7 +45,8 @@ test "scheduler: with expert deferral every stream steps alone, as Session decod
         try testing.expectEqualSlices(u32, want, c.got.items);
     }
     try testing.expect(dev.dfr.?.deferred > 0);
-    try testing.expectEqual(@as(u64, 0), s.bd.?.steps); // no batched rounds
-    try testing.expectEqual(@as(u64, 0), s.drafted);
+    const f = dev.dfr.?;
+    try testing.expect(f.kicked == f.landed and f.wrong == 0);
+    try testing.expect(s.bd.?.steps > 0); // (drafts in rounds: defer_round_test.zig)
     try testing.expect(!gpu.failed);
 }

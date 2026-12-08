@@ -299,12 +299,6 @@ pub const BatchDev = struct {
         return (try b.d.step(m, st, token, true, null)).?;
     }
 
-    /// Expert deferral is on: only Dev.step defers, so every stream steps alone (single), one
-    /// token a step, and rounds refuse; a stream's tokens then do not hang on its path.
-    pub fn defers(b: *const BatchDev) bool {
-        return b.d.dfr != null;
-    }
-
     /// Whether st alone can verify n nodes (paths of at most `longest`) in a round.
     pub fn soloReady(b: *BatchDev, m: *const Model, st: *State, n: usize, longest: usize) bool {
         return verify_dev.readyTree(m, st, b.d, n, longest);
@@ -335,7 +329,6 @@ pub const BatchDev = struct {
     /// Whether st can join rounds with n tokens (drafts): in a slot, copies made to cut
     /// back (false when VRAM is short: it then joins with its pending token only).
     pub fn canDraft(b: *BatchDev, m: *const Model, st: *State, n: usize) bool {
-        if (b.defers()) return false;
         const s = b.find(st) orelse return false;
         if (s.where == .host or n > verify_dev.Verify.maxTokens(st)) return false;
         if (s.scap >= n) return true;

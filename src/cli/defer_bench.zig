@@ -73,7 +73,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
                 const w0 = Gpu.now();
                 run_.join();
                 waited += Gpu.now() - w0;
-                if (c.k > 0) run_.kick(l, sel[K - c.k ..], x);
+                if (c.k > 0) try run_.kick(l, sel[K - c.k ..], x);
             }
             run_.join();
             us[ci][r] = @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / steps;

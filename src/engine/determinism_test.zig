@@ -111,7 +111,7 @@ var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotat
 /// Expert deferral for run's device step (defer_test.zig).
 pub var dfr: ?struct { k: usize, minw: f32 = 0, threads: usize = 0, same: bool = false } = null;
 
-fn tokens() [n_tok]u32 {
+pub fn tokens() [n_tok]u32 {
     var t: [n_tok]u32 = undefined;
     var prng = std.Random.DefaultPrng.init(0xde7);
     for (&t) |*v| v.* = prng.random().uintLessThan(u32, 320);

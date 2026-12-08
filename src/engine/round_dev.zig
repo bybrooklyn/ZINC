@@ -13,6 +13,7 @@ const prefill_dev = @import("prefill_dev.zig");
 const Verify = @import("verify_dev.zig").Verify;
 const attn = @import("attn.zig");
 const moe = @import("moe.zig");
+const defer_rows = @import("defer_rows.zig");
 const row = prefill.row;
 const grid = Dev.grid;
 
@@ -97,6 +98,8 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     const ch = &v.ch;
     const p0 = st.pos;
     try b.ensure(d, c, n);
+    if (d.dfr) |f| try f.beginRows(d, m, st, n);
+    errdefer if (d.dfr) |f| f.abort();
     // the mirror before any launch (building syncs): rows from earlier rounds go up first
     if (d.ad) |a| if (!a.stale and a.pos != st.pos) try a.sync(st);
     var longest: usize = 0;
@@ -187,11 +190,13 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
         try gpu.get(ch.mb.logits[0 .. n * E], b.logits); // the wait, then x (idle stream)
         try hal.Backend.download(std.mem.sliceAsBytes(ch.xs[0 .. n * H]), b.x, gpu.stream);
         const t0 = now();
-        moe.batchRouted(c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
+        const res = defer_rows.resident(d, m, st, li);
+        try defer_rows.routed(d.dfr, c, st, m, li, res, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
         st.step_prof.moe += now() - t0;
         v.prof.expert_ns += now() - t0;
         v.prof.slots += n * c.top_k;
         for (0..E) |e| v.prof.distinct += @intFromBool(ch.mb.start[e + 1] > ch.mb.start[e]);
+        if (d.dfr) |f| try defer_rows.land(f, d, li, mo.bp, ch.xs[0 .. n * H], b.inj, n);
         try gpu.put(b.y, ch.ys[0 .. n * H]);
         var y = b.y;
         var shy = b.shy;
@@ -200,6 +205,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
         var nn: u32 = @intCast(n);
         var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
         try gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
+        if (d.dfr) |f| try defer_rows.inject(f, d, c, li, b.streams, n);
         try prefill_dev.inject(d, b, c, n);
     }
     // every position's logits, the new KV rows and the streams: one wait

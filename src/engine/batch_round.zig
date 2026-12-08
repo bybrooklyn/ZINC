@@ -19,6 +19,7 @@ const moe = @import("moe.zig");
 const route_trace = @import("route_trace.zig");
 const xcache = @import("xcache.zig");
 const bpx = @import("bpx.zig");
+const defer_rows = @import("defer_rows.zig");
 const bd_zig = @import("batch_dev.zig");
 const BatchDev = bd_zig.BatchDev;
 const Item = bd_zig.Item;
@@ -36,7 +37,6 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
     const c = &m.cfg;
     const d = b.d;
     const gpu = d.gpu;
-    if (d.dfr != null) return error.ExpertDeferral; // streams step alone (BatchDev.defers)
     try b.quiesce();
     var n: usize = 0;
     var slots: [64]*Slot = undefined;
@@ -53,6 +53,8 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
     }
     const ss = slots[0..items.len];
     try b.ensure(m, n);
+    if (d.dfr) |f| try f.beginRows(d, m, items[0].st, n);
+    errdefer if (d.dfr) |f| f.abort();
     // the mirrors before any launch (building syncs); a stream with drafts takes its
     // mirror whole or the CPU core (a part on the CPU would land rows before keep)
     for (items, ss) |it, s| {
@@ -176,6 +178,7 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
         try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
         try gpu.mmDev(mo.sh_down, n, bf.sg, bf.shy);
         try experts(b, m, items, li, n);
+        if (d.dfr) |f| try defer_rows.land(f, d, li, mo.bp, ch.xs[0 .. n * H], bf.inj, n);
         var y = bf.y;
         var shy = bf.shy;
         var sc = bf.scale;
@@ -183,6 +186,7 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
         var nn: u32 = @intCast(n);
         var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
         try gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
+        if (d.dfr) |f| try defer_rows.inject(f, d, c, li, bf.streams, n);
         try prefill_dev.inject(d, bf, c, n);
     }
     try prefill_dev.pre(d, bf, c, &m.mixer, d.mixer_norm, n, false);
@@ -240,7 +244,7 @@ fn plePart(c: anytype, items: []const Item, ss: []const *Slot, ch: *prefill.Chun
 }
 
 /// The routed experts of every row into bf.y: resident layers on the GPU (routed there
-/// when allowed), cached experts on the GPU, the rest on the CPU.
+/// when allowed), cached experts on the GPU, the rest on the CPU (deferring as Dev.step).
 fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usize) !void {
     const c = &m.cfg;
     const d = b.d;
@@ -262,6 +266,7 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
     const xc = if (plain) null else d.xc;
     if (xc) |x| x.zp = bpx.zeroPoints(mo.bp.?); // this layer's format (as Dev.step)
     const res = if (xc) |x| x.resident(li) else false;
+    if (d.dfr) |f| f.on = false; // until split says otherwise
     if (res and !devstep.cpu_route and !thin and k <= 32) { // nothing comes back
         for (0..n) |r| {
             const q = try rowX(b, xc.?, mo, H, r);
@@ -287,11 +292,12 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
     try hal.Backend.download(std.mem.sliceAsBytes(ch.xs[0 .. n * H]), bf.x, gpu.stream);
     const cached = if (xc) |x| x.quota > 0 else false;
     if (!cached) {
-        moe.batchRouted(c, st0, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
+        try defer_rows.routed(d.dfr, c, st0, m, li, res, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
         return gpu.put(bf.y, ch.ys[0 .. n * H]);
     }
     // hits leave the CPU's share (weight 0 there) for the cache; misses may fill it
     moe.routeBatch(c, li, &ch.mb, n);
+    if (d.dfr) |f| try defer_rows.split(f, m, st0, li, res, &ch.mb, n); // deferred: weight 0
     const x = xc.?;
     const mh = xcache.max_hits;
     const hs = try b.gpa.alloc(u32, n * mh + n * k);
@@ -305,6 +311,7 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
     var nm: usize = 0;
     for (0..n) |r| for (0..k) |j| {
         const e = ch.mb.sel[r * k + j];
+        if (ch.mb.wts[r * k + j] == 0) continue; // deferred
         if (x.lookupW(li, e, ch.mb.wts[r * k + j])) |slot| {
             hs[r * mh + nh[r]] = slot;
             hw[r * mh + nh[r]] = ch.mb.wts[r * k + j];
