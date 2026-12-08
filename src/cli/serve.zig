@@ -127,7 +127,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     }
     if (saved.mode == .multi_gpu and gpu_spec.mode != .off) try out.print("zn: the config asks for several GPUs; serve runs on one (GPU {d})\n", .{gpu_spec.ordinal});
     // default: where `zn pull` puts the checkpoint
-    const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
+    const model_dir = dir orelse try load.defaultModelDir(io, arena, home);
 
     // UI: --ui DIR, else the bundle compiled in, else <data dir>/ui (older installs), else the built-in page
     const bundle: ?*const ui_embed.Bundle = if (ui_embed.embedded.entries.len > 0) &ui_embed.embedded else null;

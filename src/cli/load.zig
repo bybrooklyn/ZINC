@@ -18,6 +18,15 @@ pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: [
     return null;
 }
 
+/// The model `--model` defaults to: the package `zn pull` installs (models/zir), if there is
+/// one, else the raw checkpoint (models/raw).
+pub fn defaultModelDir(io: std.Io, arena: std.mem.Allocator, home: []const u8) ![]const u8 {
+    const data = config.dataDirName(io, home);
+    const pkg = try std.fmt.allocPrint(arena, "{s}/{s}/models/zir", .{ home, data });
+    if (mount.isPackage(io, pkg)) return pkg;
+    return std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, data });
+}
+
 /// The weights in `dir`: a ZIR package (it has a manifest.json) or a safetensors directory.
 pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !engine.Checkpoint {
     return if (mount.isPackage(io, dir)) mount.open(io, gpa, dir) else engine.Checkpoint.openDir(io, gpa, dir);

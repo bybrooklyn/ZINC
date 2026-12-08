@@ -60,7 +60,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (spec_n == 0) mtp_path = null;
     const lookup_depth = spec_n orelse if (mtp_path == null) engine.spec.default_lookup_depth else 0;
     // default: where `zn pull` puts the checkpoint
-    const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
+    const model_dir = dir orelse try load.defaultModelDir(io, arena, home);
 
     engine.placement.want.mtp = mtp_path != null;
     engine.placement.want.ctx = ctx;

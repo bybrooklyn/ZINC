@@ -149,7 +149,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         try log.flush();
     }
 
-    const model_dir = o.dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
+    const model_dir = o.dir orelse try load.defaultModelDir(io, arena, home);
     engine.placement.want.ctx = o.ctx;
     engine.startup.begin();
     var ckpt: engine.Checkpoint = undefined;

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ZInC installer: installs the release binary for this CPU (checksum verified), or builds
-# zn from source with a local Zig; then `zn doctor` and `zn setup` (model, experts, MTP head).
+# zn from source with a local Zig; then `zn doctor` and `zn setup` (the signed package via `zn pull`, or model + experts + MTP head).
 #   ZINC_FROM_SOURCE=1   always build from source
 #   ZINC_RELEASE_URL     where the binaries and SHA256SUMS are (default: latest GitHub release)
 
@@ -159,7 +159,7 @@ fi
 step "2/3 Checking this machine (zn doctor)"
 "$ZINC_BIN_DIR/zn" doctor || true
 
-step "3/3 Setup: model, experts, MTP head, devices, context (zn setup)"
+step "3/3 Setup: model (package or checkpoint), devices, context (zn setup)"
 # the setup reads answers from the terminal, so it works under `curl ... | bash` too
 if [ -r /dev/tty ] && [ -w /dev/tty ]; then
   "$ZINC_BIN_DIR/zn" setup </dev/tty || true
