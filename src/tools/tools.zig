@@ -15,6 +15,10 @@ pub const ddg = @import("ddg.zig");
 pub const bm25 = @import("bm25.zig");
 pub const domains = @import("domains.zig");
 pub const cites = @import("cites.zig");
+pub const reader = @import("reader.zig");
+pub const passages = @import("passages.zig");
+pub const tags = @import("tags.zig");
+pub const dates = @import("dates.zig");
 
 /// What serve hands the HTTP layer: the built-ins (and MCP tools) and what they reach.
 pub const Runtime = struct {
