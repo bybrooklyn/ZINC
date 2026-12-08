@@ -174,7 +174,7 @@ fn prep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, qg: []cons
     }
 }
 
-fn traceGroups(c: *const Config, st: *const State, li: usize, sel: []const u32) void {
+pub fn traceGroups(c: *const Config, st: *const State, li: usize, sel: []const u32) void {
     const budget_groups = c.idx_budget / c.idx_group;
     if (st.trace) |tr| {
         if (tr.groups) |tg| {

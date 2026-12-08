@@ -16,6 +16,7 @@ test "GPU prefill attention matches the CPU's, real shape, groups and open tails
     c.num_heads = 16;
     c.num_kv_heads = 2;
     c.head_dim = 256;
+    c.idx_heads = 4;
     c.idx_group = 4;
     c.idx_budget = 2048;
     c.idx_head_dim = 128;
@@ -82,6 +83,60 @@ test "GPU prefill attention matches the CPU's, real shape, groups and open tails
     try x.attend(1, p0 + h, n - h, q[h * qd .. n * qd], q[(n + h) * qd ..][0 .. (n - h) * qd], sel[h * kb ..], out, h);
     try gpu.get(parts, out);
     try testing.expectEqualSlices(f32, got, parts);
+    try testing.expect(!gpu.failed);
+}
+
+test "GPU selection picks the CPU's groups, across the budget and in short passes" {
+    const gpa = testing.allocator;
+    const indexer = @import("indexer.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var c: Config = undefined;
+    c.num_heads = 16;
+    c.num_kv_heads = 2;
+    c.head_dim = 256;
+    c.idx_heads = 4;
+    c.idx_group = 4;
+    c.idx_budget = 2048;
+    c.idx_head_dim = 128;
+    c.rotary_dim = 64;
+    c.rms_norm_eps = 1e-6;
+    c.layer_kinds = &.{.indexed_attention};
+    const kb = 512;
+    const D = 128;
+    const idn = 5 * D;
+    var prng = std.Random.DefaultPrng.init(12);
+    const r = prng.random();
+    var tail: [D]f32 = undefined;
+    var as = attn.AttnState.init(&c, &tail);
+    defer as.deinit(gpa);
+    const n = 300;
+    const iq = try gpa.alloc(f32, n * idn);
+    defer gpa.free(iq);
+    for (iq) |*v| v.* = r.floatNorm(f32);
+    const want = try gpa.alloc(u32, n * kb);
+    defer gpa.free(want);
+    const got = try gpa.alloc(u32, n * kb);
+    defer gpa.free(got);
+    const x = (try PfAttn.init(gpa, gpu, &c, 4096, n)) orelse return error.SkipZigTest;
+    defer x.deinit();
+    var key: [D]f32 = undefined;
+    // 1900: the chunk crosses the budget (512 groups at token 148); then a later chunk in
+    // passes of 64 tokens, its first groups already up
+    for ([_]usize{ 1900, 3500 }, [_]usize{ n, 64 }) |p0, sub| {
+        while (as.groups.len < (p0 + n) / 4) {
+            for (&key) |*v| v.* = r.floatNorm(f32);
+            @memcpy(try as.groups.put(gpa, as.groups.len), std.mem.sliceAsBytes(&key));
+        }
+        x.tsub = sub;
+        try x.select(0, &as, p0, n, iq);
+        try gpu.get(@as([]f32, @ptrCast(got)), x.sd);
+        try indexer.selectChunk(null, gpa, iq, idn, .of(&as.groups, D), 4, D, p0, n, 4, kb, want);
+        for (0..n) |t| {
+            const ns = @min((p0 + t + 1) / 4, kb);
+            try testing.expectEqualSlices(u32, want[t * kb ..][0..ns], got[t * kb ..][0..ns]);
+        }
+    }
     try testing.expect(!gpu.failed);
 }
 
@@ -186,8 +241,10 @@ test "qprep: q's norm and rope on the GPU equal attn.prep's to the bit, gates co
     c.num_heads = 16;
     c.num_kv_heads = 2;
     c.head_dim = 256;
+    c.idx_heads = 4;
     c.idx_group = 4;
     c.idx_budget = 2048;
+    c.idx_head_dim = 128;
     c.rotary_dim = 64;
     c.rms_norm_eps = 1e-6;
     c.layer_kinds = &.{.indexed_attention};

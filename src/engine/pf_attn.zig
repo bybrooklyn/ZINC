@@ -1,6 +1,7 @@
 //! Prefill attention on the GPU (matvec.cu k_pf_attend). Queries are normed and roped here
-//! (qprep); the CPU keeps K's norms and rope, the cache rows and the indexer's selection
-//! (attn.chunkPrep, chunkSelPart), so the groups are the CPU's;
+//! (qprep); the CPU keeps K's norms and rope, the cache rows and the group keys
+//! (attn.chunkPrep); the indexer's selection runs here too (select: the CPU's groups,
+//! k_pf_score's sums are its own; ZINC_PF_GSEL=0 picks them on the CPU);
 //! each chunk's new K/V rows go up into a device copy held for the prefill, and the output
 //! stays in VRAM for the o projection. ZINC_PF_ATTN=0 keeps attention on the CPU. While
 //! more of a prompt follows (State.pf_ahead) the copy is kept for the next call (take).
@@ -39,6 +40,15 @@ pub const PfAttn = struct {
     kb: u32,
     owner: ?*const anyopaque = null, // the State whose rows these are (take)
     stage: hal.HostRing = .{}, // pinned groups: a part's upload never waits
+    grp: []Ptr = &.{}, // each attention layer's group keys, [cap / gsz][D] f32
+    have_g: []usize = &.{}, // keys up, each layer
+    iqd: Ptr = 0, // [n][idn] the chunk's index queries
+    scd: Ptr = 0, // [tsub][cap / gsz] scores
+    tsub: usize = 0, // tokens a score pass
+    fs: hal.Func = null, // k_pf_score, k_pf_topk
+    ft: hal.Func = null,
+    ih: u32,
+    D: u32,
     last: []u8 = &.{}, // each layer's last K and V row up, to check they still stand
 
     /// Chunk-layers attended here (tests check the path ran).
@@ -49,7 +59,18 @@ pub const PfAttn = struct {
     /// Bytes for `cap` tokens of context in chunks of `n` (what init asks for).
     pub fn bytes(c: *const Config, n_attn: usize, cap: usize, n: usize) u64 {
         const kvd = c.num_kv_heads * c.head_dim;
-        return n_attn * cap * kvd * 4 + n * (8 * c.num_heads * c.head_dim + 4 * (c.idx_budget / c.idx_group) + 4 * c.rotary_dim) + 4 * c.head_dim;
+        const idn = (c.idx_heads + 1) * c.idx_head_dim;
+        const keys = n_attn * (cap / c.idx_group) * c.idx_head_dim * 4;
+        return n_attn * cap * kvd * 4 + n * (8 * c.num_heads * c.head_dim + 4 * (c.idx_budget / c.idx_group) + 4 * c.rotary_dim + 4 * idn) + 4 * c.head_dim + keys + scoreBytes(cap / c.idx_group, n);
+    }
+
+    /// The score buffer: up to 32 MB, a row of ng groups a token.
+    fn scoreBytes(ng: usize, n: usize) usize {
+        return @max(1, ng) * 4 * subTokens(ng, n);
+    }
+
+    fn subTokens(ng: usize, n: usize) usize {
+        return std.math.clamp((32 << 20) / (@max(1, ng) * 4), 1, @max(1, n));
     }
 
     /// For contexts up to `cap` tokens in chunks of up to `n`; null when off, the shape is
@@ -67,7 +88,7 @@ pub const PfAttn = struct {
             return null;
         }
         const x = try gpa.create(PfAttn);
-        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .kv = &.{}, .have = &.{}, .cap = cap, .n_cap = n, .nh = @intCast(c.num_heads), .nkv = @intCast(c.num_kv_heads), .hd = @intCast(c.head_dim), .gsz = @intCast(c.idx_group), .rot = @intCast(c.rotary_dim), .eps = c.rms_norm_eps, .kb = @intCast(c.idx_budget / c.idx_group) };
+        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .kv = &.{}, .have = &.{}, .cap = cap, .n_cap = n, .nh = @intCast(c.num_heads), .nkv = @intCast(c.num_kv_heads), .hd = @intCast(c.head_dim), .gsz = @intCast(c.idx_group), .rot = @intCast(c.rotary_dim), .eps = c.rms_norm_eps, .kb = @intCast(c.idx_budget / c.idx_group), .ih = @intCast(c.idx_heads), .D = @intCast(c.idx_head_dim) };
         errdefer x.deinit();
         x.lix = try gpa.alloc(i32, c.layer_kinds.len);
         var i: i32 = 0;
@@ -89,6 +110,16 @@ pub const PfAttn = struct {
         x.tab = try B.alloc(n * 4 * c.rotary_dim);
         x.nrm = try B.alloc(4 * c.head_dim);
         x.stage = B.allocHostRing(n * 4 * x.kb) catch .{};
+        x.grp = try gpa.alloc(Ptr, n_attn);
+        @memset(x.grp, 0);
+        x.have_g = try gpa.alloc(usize, n_attn);
+        @memset(x.have_g, 0);
+        for (x.grp) |*p| p.* = try B.alloc(@max(1, cap / c.idx_group) * c.idx_head_dim * 4);
+        x.iqd = try B.alloc(n * (c.idx_heads + 1) * c.idx_head_dim * 4);
+        x.tsub = subTokens(cap / c.idx_group, n);
+        x.scd = try B.alloc(scoreBytes(cap / c.idx_group, n));
+        x.fs = try gpu.func("k_pf_score");
+        x.ft = try gpu.func("k_pf_topk");
         return x;
     }
 
@@ -100,6 +131,11 @@ pub const PfAttn = struct {
         B.free(x.tab);
         B.free(x.nrm);
         if (x.stage.host_ptr != null) B.freeHostRing(&x.stage);
+        for (x.grp) |p| B.free(p);
+        B.free(x.iqd);
+        B.free(x.scd);
+        x.gpa.free(x.grp);
+        x.gpa.free(x.have_g);
         x.gpa.free(x.lix);
         x.gpa.free(x.kv);
         x.gpa.free(x.have);
@@ -138,7 +174,10 @@ pub const PfAttn = struct {
             const keep = h <= p0 and h <= as.k.len and
                 std.mem.eql(u8, as.k.row(h - 1), x.last[2 * ix * rb ..][0..rb]) and
                 std.mem.eql(u8, as.v.row(h - 1), x.last[(2 * ix + 1) * rb ..][0..rb]);
-            if (!keep) x.have[ix] = 0;
+            if (!keep) {
+                x.have[ix] = 0;
+                x.have_g[ix] = 0;
+            }
         };
     }
 
@@ -196,6 +235,50 @@ pub const PfAttn = struct {
         try gpu.launch(x.fq, .{ @intCast(n), x.nh, 1 }, .{ @min(256, x.hd), 1, 1 }, 0, &p);
     }
 
+    /// Whether select picks the groups (ZINC_PF_GSEL=0: the CPU does).
+    pub fn gpuSelect() bool {
+        return if (std.c.getenv("ZINC_PF_GSEL")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    }
+
+    /// The groups of the chunk's n tokens from p0 into the device's sel (attend then takes
+    /// an empty one): as's new group keys and the chunk's index queries iq ([n][idn],
+    /// chunkPrep's) go up, then scores and top-kb in passes of tsub tokens.
+    pub fn select(x: *PfAttn, li: usize, as: *const AttnState, p0: usize, n: usize, iq: []const f32) !void {
+        const ix: usize = @intCast(x.lix[li]);
+        const gpu = x.gpu;
+        try gpu.segEnd();
+        const to = (p0 + n) / x.gsz;
+        std.debug.assert(to <= as.groups.len and n <= x.n_cap);
+        try up(gpu, x.grp[ix], &as.groups, @min(x.have_g[ix], p0 / x.gsz), to);
+        x.have_g[ix] = to;
+        const idn = (x.ih + 1) * x.D;
+        try B.upload(x.iqd, std.mem.sliceAsBytes(iq[0 .. n * idn]), gpu.stream);
+        var at: usize = 0;
+        while (at < n) : (at += x.tsub) {
+            const cnt = @min(x.tsub, n - at);
+            const ng: u32 = @intCast((p0 + at + cnt) / x.gsz);
+            var piq = x.iqd + 4 * at * idn;
+            var stride = idn;
+            var keys = x.grp[ix];
+            var sc = x.scd;
+            var ld: u32 = @intCast(x.cap / x.gsz);
+            var first: u32 = @intCast(p0 + at);
+            var nn: u32 = @intCast(cnt);
+            var gsz = x.gsz;
+            var kb = x.kb;
+            var ih = x.ih;
+            var D = x.D;
+            var inv: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(x.D)));
+            if (ng > kb) {
+                var p = [_]?*anyopaque{ &piq, &stride, &keys, &sc, &ld, &first, &nn, &gsz, &kb, &ih, &D, &inv };
+                try gpu.launch(x.fs, .{ (ng + 63) / 64, (nn + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, &p);
+            }
+            var ps = x.sd + 4 * at * kb;
+            var pt = [_]?*anyopaque{ &sc, &ld, &ps, &first, &gsz, &kb };
+            try gpu.launch(x.ft, .{ nn, 1, 1 }, .{ 1024, 1, 1 }, 0, &pt);
+        }
+    }
+
     /// Attention for the n tokens from p0, `at` tokens into the chunk (K/V up, kvUp): its own
     /// regions of the device buffers and out, so a part goes up while the one before attends.
     pub fn attend(x: *PfAttn, li: usize, p0: usize, n: usize, q: []const f32, gate: []const f32, sel: []const u32, out: Ptr, at: usize) !void {
@@ -211,7 +294,7 @@ pub const PfAttn = struct {
             try B.upload(pq, std.mem.sliceAsBytes(q[0 .. n * qd]), gpu.stream);
             try B.upload(pg, std.mem.sliceAsBytes(gate[0 .. n * qd]), gpu.stream);
         }
-        try B.upload(ps, std.mem.sliceAsBytes(sel[0 .. n * x.kb]), gpu.stream);
+        if (sel.len > 0) try B.upload(ps, std.mem.sliceAsBytes(sel[0 .. n * x.kb]), gpu.stream); // (else select's)
         var pk = x.kv[2 * ix];
         var pv = x.kv[2 * ix + 1];
         var po = out + 4 * at * qd;

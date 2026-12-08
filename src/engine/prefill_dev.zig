@@ -2,8 +2,8 @@
 //! chunk's streams stay in VRAM through every layer; hyper-connections, GDN (batched
 //! projections, then the recurrence token by token) and the shared expert run there. Each
 //! layer crosses PCIe for its routed experts (x and router logits down, the sum up). The PLE
-//! layer and attention's norms, cache rows and selection run on the CPU around their own
-//! copies; attention itself on the GPU when its K/V fit (pf_attn.zig).
+//! layer and attention's norms, cache rows and group keys run on the CPU around their own
+//! copies; the indexer's selection and attention on the GPU when its K/V fit (pf_attn.zig).
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const Model = @import("model.zig").Model;
@@ -134,6 +134,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const gpu = d.gpu;
     const t_setup = ttft.now();
     split_off = if (std.c.getenv("ZINC_PF_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    gsel_off = !PfAttn.gpuSelect();
     const prof0 = Prof.take(st, gpu);
     defer Prof.take(st, gpu).since(prof0);
     try gpu.segEnd();
@@ -277,10 +278,21 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     try d.pull(st);
 }
 
-/// Groups and attention of a chunk prepared (queries on the GPU, qprep); staged (pinned
-/// groups), in two parts: the second half's groups are picked while the GPU attends the first.
+/// Groups and attention of a chunk prepared (queries on the GPU, qprep): groups picked on
+/// the GPU; or on the CPU, staged (pinned), in two parts: the second half's groups are
+/// picked while the GPU attends the first.
 fn attnParts(c: anytype, st: *State, x: *PfAttn, as: *attn.AttnState, li: usize, p0: usize, n: usize, iq: []const f32, sel: []u32, out: Ptr, staged: bool) !void {
     const kb = c.idx_budget / c.idx_group;
+    if (!gsel_off) { // the groups on the GPU too: nothing waits on the CPU
+        try x.kvUp(li, as, p0, n);
+        try x.select(li, as, p0, n, iq);
+        try x.attend(li, p0, n, &.{}, &.{}, &.{}, out, 0);
+        if (st.trace != null) { // the last token's groups for the trace
+            try x.gpu.get(@ptrCast(sel[0..kb]), x.sd + 4 * (n - 1) * kb);
+            attn.traceGroups(c, st, li, sel[0..@min((p0 + n) / c.idx_group, kb)]);
+        }
+        return;
+    }
     const h = if (staged and n >= 128 and !split_off) n / 2 else n;
     try x.kvUp(li, as, p0, n); // all of it first: K/V from pageable RAM may wait on the stream
     var at: usize = 0;
@@ -294,6 +306,8 @@ fn attnParts(c: anytype, st: *State, x: *PfAttn, as: *attn.AttnState, li: usize,
 
 /// ZINC_PF_SPLIT=0: attention's groups and GPU work in one part (A/B).
 var split_off = false;
+/// ZINC_PF_GSEL=0: attention's groups picked on the CPU (A/B).
+var gsel_off = false;
 
 /// Free attention's device K/V kept for st's next slice (a prompt cut short).
 pub fn dropKept(st: *const State) void {

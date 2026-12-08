@@ -1824,10 +1824,9 @@ __device__ unsigned ad_scan(bool flag, unsigned *ws, unsigned *total) {
 
 // The top kb groups by score, ties to the lower index, ascending (math.selectTopK); every
 // group when under budget. One block: radix select of the kb-th score, then an ordered pass.
-extern "C" __global__ void __launch_bounds__(1024) k_attn_topk(const float *scores, const unsigned *meta, unsigned *sel,
-    unsigned gsz, unsigned kb) {
+__device__ void ad_topk(const float *scores, unsigned n, unsigned *sel, unsigned kb) {
     __shared__ unsigned hist[256], ws[33], s_need, s_pre;
-    unsigned n = meta[0] / gsz, tid = threadIdx.x;
+    unsigned tid = threadIdx.x;
     if (n <= kb) {
         for (unsigned i = tid; i < n; i += blockDim.x) sel[i] = i;
         return;
@@ -1867,6 +1866,11 @@ extern "C" __global__ void __launch_bounds__(1024) k_attn_topk(const float *scor
         out += tk_tot;
         eq_seen += eq_tot;
     }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) k_attn_topk(const float *scores, const unsigned *meta, unsigned *sel,
+    unsigned gsz, unsigned kb) {
+    ad_topk(scores, meta[0] / gsz, sel, kb);
 }
 
 // Online-softmax attention of query head blockIdx.x over visible tokens [y*chunk, +chunk):
@@ -2414,6 +2418,67 @@ extern "C" __global__ void __launch_bounds__(256) k_pf_attend(const float *q, co
 #pragma unroll
     for (unsigned e = 0; e < 8; e++)
         if (e < E) out[qo + e] = acc[e] / l * (1.f / (1.f + expf(-gate[qo + e])));
+}
+
+// Indexer scores of a chunk's tokens over their closed groups, indexer.scoreBlock's sums
+// (d in order, no fused multiply-add): s[t][g] = sum_h relu(q_th . key_g) * inv for g under
+// the tile's last token's count. Tiles over budget only. A block 64 tokens x 64 groups, a
+// thread 4 x 4; iq rows of `stride` floats (ih heads of D first), keys [ng][D].
+extern "C" __global__ void __launch_bounds__(256) k_pf_score(const float *iq, unsigned stride, const float *keys, float *s, unsigned ld,
+    unsigned p0, unsigned n, unsigned gsz, unsigned kb, unsigned ih, unsigned D, float inv) {
+    __shared__ float sq[32][65], sk[32][65]; // [d][token], [d][group]
+    unsigned t0 = blockIdx.y * 64, g0 = blockIdx.x * 64, tid = threadIdx.x;
+    unsigned ng = (p0 + min(n, t0 + 64)) / gsz;
+    if (ng <= kb || g0 >= ng) return;
+    unsigned tx = tid & 15, ty = tid >> 4; // groups g0 + tx + 16j, tokens t0 + ty + 16i
+    float sum[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) sum[i][j] = 0.f;
+    for (unsigned h = 0; h < ih; h++) {
+        float acc[4][4];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
+        for (unsigned d0 = 0; d0 < D; d0 += 32) {
+            for (unsigned i = tid; i < 64 * 32; i += 256) {
+                unsigned r = i >> 5, d = i & 31;
+                sq[d][r] = t0 + r < n && d0 + d < D ? iq[(size_t)(t0 + r) * stride + h * D + d0 + d] : 0.f;
+                sk[d][r] = g0 + r < ng && d0 + d < D ? keys[(size_t)(g0 + r) * D + d0 + d] : 0.f;
+            }
+            __syncthreads();
+            unsigned dn = min(32u, D - d0);
+            for (unsigned d = 0; d < dn; d++) {
+                float a[4], b[4];
+#pragma unroll
+                for (int i = 0; i < 4; i++) a[i] = sq[d][ty + 16 * i], b[i] = sk[d][tx + 16 * i];
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+#pragma unroll
+                    for (int j = 0; j < 4; j++) acc[i][j] = __fadd_rn(acc[i][j], __fmul_rn(a[i], b[j]));
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) sum[i][j] = __fadd_rn(sum[i][j], fmaxf(acc[i][j], 0.f));
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            unsigned t = t0 + ty + 16 * i, g = g0 + tx + 16 * j;
+            if (t < n && g < ng) s[(size_t)t * ld + g] = __fmul_rn(sum[i][j], inv);
+        }
+}
+
+// Each chunk token's groups from k_pf_score's row (block t): k_attn_topk's selection over
+// its (p0 + t + 1) / gsz groups, into sel [n][kb].
+extern "C" __global__ void __launch_bounds__(1024) k_pf_topk(const float *s, unsigned ld, unsigned *sel, unsigned p0, unsigned gsz, unsigned kb) {
+    ad_topk(s + (size_t)blockIdx.x * ld, (p0 + blockIdx.x + 1) / gsz, sel + (size_t)blockIdx.x * kb, kb);
 }
 
 // n floats from VRAM to mapped host memory, then *flag = 1 (the host spins on it). One block.

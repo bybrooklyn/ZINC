@@ -236,6 +236,7 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
     c.num_heads = 16;
     c.num_kv_heads = 2;
     c.head_dim = 256;
+    c.idx_heads = 4;
     c.idx_group = 4;
     c.idx_budget = 2048;
     c.idx_head_dim = 128;
@@ -247,7 +248,7 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
     const kb = 512;
     const kvd = c.num_kv_heads * c.head_dim;
     const qd = c.num_heads * c.head_dim;
-    try out.writeAll("  a layer's chunk attention, CPU: select + attend; GPU: attend (one part), the context's K/V sent whole, select + attend in halves, qprep:\n");
+    try out.writeAll("  a layer's chunk attention, CPU: select + attend; GPU: attend (one part), the context's K/V sent whole, select + attend in halves, groups and attend on the GPU, qprep:\n");
     for ([_]usize{ 4096, 32768 }) |p0| {
         try out.print("    context {d:>5}:", .{p0});
         const nmax = std.mem.max(usize, ns);
@@ -257,8 +258,7 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
         defer as.deinit(gpa);
         const kr = &as.k;
         const vr = &as.v;
-        var gr: Rows = .init(D * 4);
-        defer gr.deinit(gpa);
+        const gr = &as.groups;
         const pa: ?*PfAttn = if (gpu) |g| try PfAttn.init(gpa, g, &c, tot, nmax) else null;
         defer if (pa) |x| x.deinit();
         const od: u64 = if (gpu) |g| try g.allocF32(nmax * qd) else 0;
@@ -289,7 +289,7 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
             var t_att: f64 = 1e9;
             for (0..2) |_| {
                 const t0 = Gpu.now();
-                try indexer.selectChunk(pool, gpa, iq, (ih + 1) * D, .of(&gr, D), ih, D, p0, n, 4, kb, sel);
+                try indexer.selectChunk(pool, gpa, iq, (ih + 1) * D, .of(gr, D), ih, D, p0, n, 4, kb, sel);
                 const t1 = Gpu.now();
                 try attendAll(gpa, pool, &c, kr, vr, sel, p0, n, kb, q, o);
                 t_att = @min(t_att, ms(t1));
@@ -325,13 +325,27 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
                     const h = n / 2;
                     try x.kvUp(0, &as, p0, n);
                     for ([_]usize{ 0, h }, [_]usize{ h, n - h }) |at, cnt| {
-                        try indexer.selectChunk(pool, gpa, iq[at * (ih + 1) * D ..], (ih + 1) * D, .of(&gr, D), ih, D, p0 + at, cnt, 4, kb, s[at * kb ..]);
+                        try indexer.selectChunk(pool, gpa, iq[at * (ih + 1) * D ..], (ih + 1) * D, .of(gr, D), ih, D, p0 + at, cnt, 4, kb, s[at * kb ..]);
                         try x.attend(0, p0 + at, cnt, &.{}, &.{}, s[at * kb ..], od, at);
                     }
                     try B.syncStream(gpu.?.stream);
                     t_split = @min(t_split, ms(t0));
                 }
             };
+            // groups and attend on the GPU (pf_attn select): the CPU picks none
+            var t_gsel: f64 = 0;
+            if (pa) |x| {
+                t_gsel = 1e9;
+                for (0..3) |_| {
+                    try B.syncStream(gpu.?.stream);
+                    const t0 = Gpu.now();
+                    try x.kvUp(0, &as, p0, n);
+                    try x.select(0, &as, p0, n, iq);
+                    try x.attend(0, p0, n, &.{}, &.{}, &.{}, od, 0);
+                    try B.syncStream(gpu.?.stream);
+                    t_gsel = @min(t_gsel, ms(t0));
+                }
+            }
             // the context's K/V sent again, as each slice did before it was kept (pf_attn take)
             var t_up: f64 = 0;
             if (pa) |x| {
@@ -360,7 +374,7 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
                     t_q = @min(t_q, ms(t0));
                 }
             }
-            try out.print(" {d} tokens {d:.1} + {d:.1} (GPU {d:.2}, K/V {d:.1}, halves {d:.1}, qprep {d:.2})", .{ n, t_sel, t_att, t_gpu, t_up, t_split, t_q });
+            try out.print(" {d} tokens {d:.1} + {d:.1} (GPU {d:.2}, K/V {d:.1}, halves {d:.1}, GPU groups {d:.1}, qprep {d:.2})", .{ n, t_sel, t_att, t_gpu, t_up, t_split, t_gsel, t_q });
             try out.flush();
         }
         try out.writeAll("\n");
