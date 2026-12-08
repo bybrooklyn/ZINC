@@ -77,6 +77,7 @@ test "conversations over HTTP: turns reuse the prefix, title, search, rename, ex
     const s1 = try f.call(f.cfg, "POST", try f.path("/zinc/conversations/{s}/messages", .{id}), "{\"content\":\"hello zebra\",\"settings\":{\"thinking\":\"off\"}}");
     try std.testing.expect(std.mem.indexOf(u8, s1, "text/event-stream") != null);
     try std.testing.expect(std.mem.indexOf(u8, s1, "\"type\":\"start\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "\"delta\":{},\"finish_reason\":\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, s1, "event: zinc\ndata: {\"type\":\"title\"") != null);
     try std.testing.expect(std.mem.endsWith(u8, s1, "data: [DONE]\n\n"));
 

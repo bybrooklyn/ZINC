@@ -35,6 +35,11 @@ pub fn splice(a: std.mem.Allocator, ids: []const u32, msgs: []const Value, m: Ma
     var at: usize = 0; // searched up to here
     for (msgs) |msg| {
         if (!std.mem.eql(u8, cs.str(msg.object, "role") orelse "", "assistant")) continue;
+        // its tool steps are an assistant turn of their own before it (conv_tools.writeSteps)
+        if (msg.object.get("tools")) |st| if (st == .array and st.array.items.len > 0) {
+            const q = std.mem.indexOfScalarPos(u32, ids, at, m.think) orelse break;
+            at = std.mem.indexOfScalarPos(u32, ids, q + 1, m.im_end) orelse break;
+        };
         const p = std.mem.indexOfScalarPos(u32, ids, at, m.think) orelse break;
         var start = p + 1;
         const end = std.mem.indexOfScalarPos(u32, ids, start, m.im_end) orelse break;

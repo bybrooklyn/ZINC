@@ -14,6 +14,8 @@ const Value = std.json.Value;
 const live = @import("conv_live.zig");
 const conv_ids = @import("conv_ids.zig");
 const shutdown = @import("../sys/shutdown.zig");
+const conv_tools = @import("conv_tools.zig");
+const tools_mod = @import("../tools/tools.zig");
 
 pub const Kind = enum { message, regenerate };
 
@@ -89,7 +91,7 @@ pub const Stats = struct {
     stopped: bool = false,
     truncated: bool = false,
 
-    fn rates(s: *Stats) void {
+    pub fn rates(s: *Stats) void {
         const f = struct {
             fn per(ms: f64, n: usize) [2]f64 {
                 if (n == 0 or ms <= 0) return .{ 0, 0 };
@@ -123,13 +125,20 @@ pub const Turn = struct {
     /// once should leave them empty. after_end_think: generated after `</think>`.
     ids: std.ArrayList(u32) = .empty,
     after_end_think: bool = false,
+    /// Through zn's tool loop (conv_tools.zig) when serve has tools and they are on.
+    use_tools: bool = false,
+    attachments: []const []const u8 = &.{},
+    /// Untrusted content is in the history already / came in this turn.
+    history_tainted: bool = false,
+    tainted: bool = false,
     /// Called every 2 s while text comes (the server stores the reply so far).
     progress: ?*const fn (*Turn) void = null,
     progress_ctx: ?*anyopaque = null,
 };
 
-/// THE HOOK for the tool loop: today one plain generation over `t.body`.
+/// One turn: zn's tool loop, or a plain generation over `t.body`.
 pub fn runTurn(t: *Turn) !void {
+    if (t.use_tools and t.cfg.tools != null and tools_mod.settings.get().enabled) return conv_tools.run(t, t.attachments, t.history_tainted);
     return generate(t);
 }
 
@@ -240,6 +249,8 @@ const TurnSettings = struct {
     top_k: ?i64 = null,
     seed: ?i64 = null,
     max_tokens: ?i64 = null,
+    tools: bool = true,
+    tool_choice: ?[]const u8 = null,
 };
 
 fn effortName(thinking: []const u8) []const u8 {
@@ -253,7 +264,7 @@ fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra
     try j.beginObject();
     try j.objectField("reasoning_effort");
     try j.write(effortName(if (extra != null) "off" else s.thinking));
-    inline for (.{ "temperature", "top_p", "top_k", "max_tokens", "seed" }) |k| if (@field(s, k)) |v| if (extra == null) {
+    inline for (.{ "temperature", "top_p", "top_k", "max_tokens", "seed", "tool_choice" }) |k| if (@field(s, k)) |v| if (extra == null) {
         try j.objectField(k);
         try j.write(v);
     };
@@ -263,6 +274,8 @@ fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra
     for (msgs) |m| {
         const role = cs.str(m.object, "role") orelse continue;
         if (!std.mem.eql(u8, role, "user") and !std.mem.eql(u8, role, "assistant") and !std.mem.eql(u8, role, "system")) continue;
+        // a reply's tool steps go first: its calls, then their results
+        if (m.object.get("tools")) |st| if (st == .array and std.mem.eql(u8, role, "assistant")) try conv_tools.writeSteps(&j, a, st.array.items);
         try j.write(.{ .role = role, .content = cs.str(m.object, "content") orelse "", .reasoning_content = if (std.mem.eql(u8, role, "assistant")) cs.str(m.object, "reasoning") else null });
     }
     if (extra) |e| try j.write(.{ .role = "user", .content = e });
@@ -273,10 +286,14 @@ fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra
 
 fn settingsFor(a: std.mem.Allocator, cfg: http.ServerConfig, req_settings: ?Value) TurnSettings {
     const saved: settings_api.Settings = if (cfg.home) |h| settings_api.load(a, cfg.io.?, h) else .{};
-    var s: TurnSettings = .{ .instructions = saved.instructions, .thinking = saved.thinking };
+    var s: TurnSettings = .{ .instructions = saved.instructions, .thinking = saved.thinking, .tools = saved.tools.enabled };
     const o = (req_settings orelse return s);
     if (o != .object) return s;
     if (cs.str(o.object, "instructions")) |v| s.instructions = v;
+    if (o.object.get("tools")) |v| if (v == .bool) {
+        s.tools = v.bool;
+    };
+    if (cs.str(o.object, "tool_choice")) |v| s.tool_choice = v;
     if (cs.str(o.object, "thinking")) |v| for ([_][]const u8{ "off", "low", "high", "xhigh" }) |t| if (std.mem.eql(u8, t, v)) {
         s.thinking = t;
     };
@@ -345,7 +362,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     sink.zinc(a, .{ .type = "start", .conversation = id, .user = user_id, .assistant = reply_id });
     var progress: Progress = .{ .store = store, .conv = id, .reply_id = reply_id };
     progress.save(a, "", "") catch {};
-    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try requestBody(a, conv.msgs.items, s, null), .msgs = conv.msgs.items, .sink = &sink, .stop = &b.stop, .progress = Progress.f, .progress_ctx = &progress };
+    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try requestBody(a, conv.msgs.items, s, null), .msgs = conv.msgs.items, .use_tools = s.tools, .attachments = try conv_tools.lastAttachments(a, conv.msgs.items), .history_tainted = conv_tools.taintedHistory(conv.msgs.items), .sink = &sink, .stop = &b.stop, .progress = Progress.f, .progress_ctx = &progress };
     const failed: ?anyerror = if (runTurn(&t)) |_| null else |e| e;
 
     // stored whatever happened: a stopped or broken reply keeps what was written
@@ -355,6 +372,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
         try m.object.put(a, "ids", .{ .string = try conv_ids.encode(a, t.ids.items) });
         if (t.after_end_think) try m.object.put(a, "ids_after", .{ .string = "end_think" });
     }
+    if (t.tainted) try m.object.put(a, "tainted", .{ .bool = true });
     if (t.tools.items.len > 0) try m.object.put(a, "tools", .{ .array = .fromOwnedSlice(a, t.tools.items) });
     var stats = try @import("conv_io.zig").cloneValue(a, try jsonValue(a, t.stats));
     if (failed) |e| try stats.object.put(a, "error", .{ .string = @errorName(e) });
@@ -364,7 +382,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
 
     if (failed) |e| sink.write(try std.fmt.allocPrint(a, "data: {{\"error\":{{\"message\":\"{s}\"}}}}\n\n", .{@errorName(e)}));
     const finish = if (t.stats.truncated) "length" else "stop";
-    sink.write(try std.fmt.allocPrint(a, "data: {f}\n\n", .{std.json.fmt(.{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .model = http.model_id, .choices = .{.{ .index = 0, .delta = .{}, .finish_reason = finish }}, .timings = t.stats }, .{})}));
+    sink.write(try std.fmt.allocPrint(a, "data: {f}\n\n", .{std.json.fmt(.{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .model = http.model_id, .choices = .{.{ .index = 0, .delta = struct {}{}, .finish_reason = finish }}, .timings = t.stats }, .{})}));
     sink.zinc(a, .{ .type = "stored", .id = reply_id, .stats = t.stats });
 
     // an automatic title after the first exchange, while the model is still ours
