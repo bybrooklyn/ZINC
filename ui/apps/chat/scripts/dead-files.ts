@@ -115,7 +115,7 @@ const entries = all.filter(
 	(f) =>
 		(f.startsWith(join(app, 'src/routes')) && /\/\+[^/]+$/.test(f)) ||
 		/apps\/chat\/src\/(hooks\.client\.ts|app\.css|app\.d\.ts)$/.test(f) ||
-		/apps\/chat\/(vite\.config\.ts|scripts\/dead-files\.ts|mock\/server\.ts|tests\/.*\.test\.ts|static\/.*)$/.test(f)
+		/apps\/chat\/(vite\.config\.ts|scripts\/dead-files\.ts|mock\/server\.ts|.*\.test\.ts|static\/.*)$/.test(f)
 );
 for (const e of entries) use(e, '*');
 const dead = all.filter((f) => !live.has(f));
