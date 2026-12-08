@@ -10,7 +10,7 @@ export { copyToClipboard, copyCodeToClipboard } from './clipboard';
 export { getFileTypeLabel } from './file-preview';
 export { getPreviewText } from './text';
 export { getFileTypeCategory, getFileTypeCategoryByExtension } from './file-type';
-export { formatFileSize, formatElapsedTime, formatPerformanceTime, formatRelativeTime } from './formatters';
+export { formatFileSize, formatPerformanceTime, formatRelativeTime } from './formatters';
 export { isIMEComposing } from './is-ime-composing';
 export { shouldTypeToFocus } from './type-to-focus';
 export { maskInlineLaTeX, preprocessLaTeX } from './latex-protection';

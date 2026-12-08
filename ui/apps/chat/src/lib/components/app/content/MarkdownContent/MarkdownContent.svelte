@@ -14,7 +14,6 @@
 		isAppendMode
 	} from './markdown-utils';
 	import MarkdownSurface from './MarkdownSurface.svelte';
-	import { SAFE_HTML_CONFIG } from './safe-html-config';
 	import {
 		ActionIconCopyToClipboard,
 		CodeBlockActions,
@@ -49,7 +48,6 @@
 	} from '#lib/utils/index.ts';
 	import { sanitizeSvg } from '#lib/utils/sanitize-svg.ts';
 	import { mountSvgShadow } from '#lib/utils/svg-shadow.ts';
-	import DOMPurify from 'dompurify';
 	import type { Root as HastRoot, RootContent as HastRootContent } from 'hast';
 	import type { Root as MdastRoot } from 'mdast';
 	import { mode } from 'mode-watcher';
@@ -60,9 +58,6 @@
 		attachments?: DatabaseMessageExtra[];
 		content: string;
 		class?: string;
-		disableMath?: boolean;
-		/** Render raw HTML found in the markdown (sanitized) instead of escaping it. */
-		allowHtml?: boolean;
 	}
 
 	interface MarkdownBlock {
@@ -72,11 +67,9 @@
 	}
 
 	let {
-		allowHtml = false,
 		attachments,
 		class: className = '',
-		content,
-		disableMath = false
+		content
 	}: Props = $props();
 
 	let containerRef = $state<HTMLDivElement>();
@@ -126,8 +119,6 @@
 
 	// Per-instance transform cache, avoids re-transforming stable blocks during streaming
 	// Garbage collected when component is destroyed (on conversation change)
-	const CACHE_KEY_PLAIN = 'plain';
-	const CACHE_KEY_ALLOW_HTML = 'allow-html';
 	const transformCache = new SvelteMap<string, string>();
 	let previousContent = '';
 
@@ -149,21 +140,15 @@
 		index: number
 	): Promise<{ html: string; hash: string }> {
 		const hash = getMdastNodeHash(node, index);
-		// the rendered HTML also depends on allowHtml (sanitized raw vs escaped),
-		// so the cache is keyed per mode
-		const cacheKey = `${allowHtml ? CACHE_KEY_ALLOW_HTML : CACHE_KEY_PLAIN}:${hash}`;
-		const cached = transformCache.get(cacheKey);
+		const cached = transformCache.get(hash);
 		if (cached) {
 			return { hash, html: cached };
 		}
 		const singleNodeRoot = { children: [node], type: 'root' };
 		const transformedRoot = (await processorInstance.run(singleNodeRoot as MdastRoot)) as HastRoot;
 		const html = processorInstance.stringify(transformedRoot);
-		const safeHtml = allowHtml
-			? (DOMPurify.sanitize(html, SAFE_HTML_CONFIG) as unknown as string)
-			: html;
-		transformCache.set(cacheKey, safeHtml);
-		return { hash, html: safeHtml };
+		transformCache.set(hash, html);
+		return { hash, html };
 	}
 
 	async function handleCopyClick(event: Event) {
@@ -230,7 +215,7 @@
 			const prefixMarkdown = markdown.slice(0, incompleteBlock.openingIndex);
 			if (prefixMarkdown.trim()) {
 				const normalizedPrefix = preprocessLaTeX(prefixMarkdown);
-				const processorInstance = getMarkdownProcessor({ allowHtml, attachments, disableMath });
+				const processorInstance = getMarkdownProcessor({ attachments });
 				const ast = processorInstance.parse(normalizedPrefix) as MdastRoot;
 				const mdastChildren = (ast as { children?: unknown[] }).children ?? [];
 				const nextBlocks: MarkdownBlock[] = [];
@@ -269,7 +254,7 @@
 		// No incomplete code block - use standard processing
 		incompleteCodeBlock = null;
 		const normalized = preprocessLaTeX(markdown);
-		const processorInstance = getMarkdownProcessor({ allowHtml, attachments, disableMath });
+		const processorInstance = getMarkdownProcessor({ attachments });
 		const ast = processorInstance.parse(normalized) as MdastRoot;
 		const mdastChildren = (ast as { children?: unknown[] }).children ?? [];
 		const stableCount = Math.max(mdastChildren.length - 1, 0);
@@ -304,9 +289,6 @@
 				singleNodeRoot as MdastRoot
 			)) as HastRoot;
 			unstableHtml = processorInstance.stringify(transformedRoot);
-			if (allowHtml) {
-				unstableHtml = DOMPurify.sanitize(unstableHtml, SAFE_HTML_CONFIG) as unknown as string;
-			}
 		}
 		renderedBlocks = nextBlocks;
 		previousContent = markdown;

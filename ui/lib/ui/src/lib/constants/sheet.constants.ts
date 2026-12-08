@@ -1,6 +1,3 @@
-/** How far (px) a sheet page slides as it fades in; nothing with reduced motion. */
-export const SHEET_PAGE_SLIDE_PX = 12;
-
 /** How long (ms) the page a sheet leaves takes to fade out, before the next one comes in. */
 export const SHEET_PAGE_FADE_OUT_MS = 120;
 
@@ -15,5 +12,3 @@ export const SHEET_TEXT = {
 
 export const SHEET_CONTENT_CLASS = '[&>div:first-child]:mt-2';
 
-/** Placeholder of a NativeSelect with no option picked. */
-export const NATIVE_SELECT_PLACEHOLDER = 'Select';

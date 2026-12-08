@@ -31,39 +31,20 @@ export interface MarkdownProcessor {
 
 export interface MarkdownProcessorOptions {
 	attachments?: DatabaseMessageExtra[];
-	disableMath?: boolean;
-	/** Render raw HTML found in the markdown instead of escaping it. */
-	allowHtml?: boolean;
 }
 
-const sharedPipelines = new Map<string, MarkdownProcessor>();
-const attachmentPipelines = new WeakMap<object, Map<string, MarkdownProcessor>>();
+let sharedPipeline: MarkdownProcessor | undefined;
+const attachmentPipelines = new WeakMap<object, MarkdownProcessor>();
 
-function buildPipeline({
-	allowHtml = false,
-	attachments,
-	disableMath = false
-}: MarkdownProcessorOptions): MarkdownProcessor {
+function buildPipeline({ attachments }: MarkdownProcessorOptions): MarkdownProcessor {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
-	let proc: any = remark().use(remarkGfm); // GitHub Flavored Markdown
-
-	if (!disableMath) {
-		proc = proc.use(remarkMath); // Parse $inline$ and $$block$$ math
-	}
-
-	proc = proc.use(remarkBreaks); // Convert line breaks to <br>
-
-	if (!allowHtml) {
-		// Treat raw HTML as literal text with preserved indentation
-		proc = proc.use(remarkLiteralHtml);
-	}
-
-	proc = proc.use(remarkRehype, allowHtml ? { allowDangerousHtml: true } : undefined);
-
-	if (!disableMath) {
-		proc = proc.use(rehypeLazyKatex); // Render math using KaTeX, loaded on the first message with math
-	}
-
+	const proc: any = remark()
+		.use(remarkGfm) // GitHub Flavored Markdown
+		.use(remarkMath) // Parse $inline$ and $$block$$ math
+		.use(remarkBreaks) // Convert line breaks to <br>
+		.use(remarkLiteralHtml) // raw HTML stays literal text
+		.use(remarkRehype)
+		.use(rehypeLazyKatex); // Render math using KaTeX, loaded on the first message with math
 	const pipeline = proc
 		.use(rehypeLazyHighlight, {
 			aliases: { [FileTypeText.XML]: [FileTypeText.SVELTE, FileTypeText.VUE] }
@@ -83,30 +64,9 @@ function buildPipeline({
 	return pipeline as MarkdownProcessor;
 }
 
-export function getMarkdownProcessor(options: MarkdownProcessorOptions): MarkdownProcessor {
-	if (options.attachments && options.attachments.length > 0) {
-		let byOptions = attachmentPipelines.get(options.attachments);
-		if (!byOptions) {
-			byOptions = new Map<string, MarkdownProcessor>();
-			attachmentPipelines.set(options.attachments, byOptions);
-		}
-		const key = `${Boolean(options.disableMath)}:${Boolean(options.allowHtml)}`;
-		let cached = byOptions.get(key);
-		if (!cached) {
-			cached = buildPipeline(options);
-			byOptions.set(key, cached);
-		}
-		return cached;
-	}
-
-	const key = `${Boolean(options.disableMath)}:${Boolean(options.allowHtml)}`;
-
-	let cached = sharedPipelines.get(key);
-
-	if (!cached) {
-		cached = buildPipeline(options);
-		sharedPipelines.set(key, cached);
-	}
-
+export function getMarkdownProcessor({ attachments }: MarkdownProcessorOptions): MarkdownProcessor {
+	if (!attachments?.length) return (sharedPipeline ??= buildPipeline({}));
+	let cached = attachmentPipelines.get(attachments);
+	if (!cached) attachmentPipelines.set(attachments, (cached = buildPipeline({ attachments })));
 	return cached;
 }

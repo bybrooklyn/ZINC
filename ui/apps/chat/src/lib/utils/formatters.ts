@@ -85,10 +85,3 @@ export function formatPerformanceTime(ms: number): string {
 	return parts.join(' ');
 }
 
-export function formatElapsedTime(ms: number): string {
-	const elapsedMs = Math.max(0, ms);
-
-	return elapsedMs < SECONDS_PER_MINUTE * MS_PER_SECOND
-		? `${Math.floor(elapsedMs / MS_PER_SECOND)}s`
-		: formatPerformanceTime(elapsedMs);
-}
