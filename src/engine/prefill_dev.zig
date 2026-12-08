@@ -171,6 +171,9 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     defer gpu.graphs_on = graphs;
     gpu.bf_tc = true; // a bf16 trunk's GEMMs on the tensor cores
     defer gpu.bf_tc = false;
+    // decode's attention mirror is rebuilt from the host after every prefill (push marks it
+    // stale): a long prompt takes its VRAM meanwhile (~300 MB at 11K tokens)
+    if (tokens.len >= 1024) if (d.ad) |a| a.dropMirror();
     const per = chunkFor(m, st, d, tokens.len, @max(1, per_in));
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
