@@ -102,22 +102,42 @@ pub fn routeSel(c: *const Config, st: *State, li: usize, logits: []const f32) us
     };
     // dynamic top-k: drop experts whose weight is below the threshold (fewer bytes read)
     if (st.min_expert_w > 0) {
-        var kept: usize = 0;
-        var sum: f32 = 0;
-        for (sel, wts, 0..) |e, w, i| {
-            if (w < st.min_expert_w and !(i == 0 and kept == 0)) continue;
-            sel[kept] = e;
-            wts[kept] = w;
-            sum += w;
-            kept += 1;
-        }
+        const kept = prune(sel, wts, st.min_expert_w);
         st.experts_skipped += top_k - kept;
         sel = sel[0..kept];
         wts = wts[0..kept];
-        for (wts) |*w| w.* /= sum;
     }
     if (route_trace.on()) route_trace.add(c.layer_kinds.len, c.num_experts, top_k, li, 1, top_k, sel.len, sel, wts);
     return sel.len;
+}
+
+/// Drop experts weighted below thr (the heaviest stays), renormalize; how many are kept.
+/// sel is in expert order, so the heaviest is found, not taken as the first.
+fn prune(sel: []u32, wts: []f32, thr: f32) usize {
+    const top = std.mem.indexOfMax(f32, wts);
+    var kept: usize = 0;
+    var sum: f32 = 0;
+    for (sel, wts, 0..) |e, w, i| {
+        if (w < thr and i != top) continue;
+        sel[kept] = e;
+        wts[kept] = w;
+        sum += w;
+        kept += 1;
+    }
+    for (wts[0..kept]) |*w| w.* /= sum;
+    return kept;
+}
+
+test "prune keeps the heaviest expert, not the first in expert order" {
+    var sel = [_]u32{ 3, 10, 20 };
+    var wts = [_]f32{ 0.05, 0.9, 0.05 };
+    try std.testing.expectEqual(@as(usize, 1), prune(&sel, &wts, 0.1));
+    try std.testing.expectEqual(@as(u32, 10), sel[0]);
+    try std.testing.expectEqual(@as(f32, 1), wts[0]);
+    var sel2 = [_]u32{ 1, 2 };
+    var wts2 = [_]f32{ 0.4, 0.6 }; // none passes: the heavier stays
+    try std.testing.expectEqual(@as(usize, 1), prune(&sel2, &wts2, 0.9));
+    try std.testing.expectEqual(@as(u32, 2), sel2[0]);
 }
 
 /// out = sum of wts[i] * expert sel[i](x).
