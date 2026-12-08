@@ -821,7 +821,7 @@ test "the expert cache's init frees exactly what it made when an allocation fail
     defer gpu.deinit();
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn f(a: std.mem.Allocator, g: *Gpu) !void {
-            const x = (try xcache.XCache.init(a, g, 2, 4, 128, 128, 4 << 20, 2)).?;
+            const x = (try xcache.XCache.init(a, g, 2, 4, 128, 128, 4 << 20, 2, .{})).?;
             x.deinit();
         }
     }.f, .{gpu});
@@ -835,7 +835,7 @@ test "an admitted expert is found only after its fill lands, after the step" {
     const H = 128;
     const I = 128;
     // one slot (an expert is ~25 KB here), two experts
-    const x = (try xcache.XCache.init(testing.allocator, gpu, 1, 2, H, I, 30000, 2)).?;
+    const x = (try xcache.XCache.init(testing.allocator, gpu, 1, 2, H, I, 30000, 2, .{ .policy = .lru2 })).?;
     defer x.deinit();
     try testing.expectEqual(@as(usize, 1), x.quota);
     var planes: [2 * I / 8 * bp3.tile_bytes]u8 = @splat(0);
@@ -849,12 +849,12 @@ test "an admitted expert is found only after its fill lands, after the step" {
     try x.missed(0, 0, bp);
     try x.missed(0, 0, bp);
     try testing.expect(x.lookup(0, 0) == null);
-    try testing.expectEqual(@as(i32, -1), x.owner[0]);
-    try testing.expectEqual(@as(u64, 0), x.fills);
+    try testing.expectEqual(@as(i32, -2), x.s.owner[0]); // being filled
+    try testing.expectEqual(@as(u64, 0), x.s.fills);
     // after the step the fill lands and lookups find it
     try x.flushFills();
     try testing.expectEqual(@as(?u32, 0), x.lookup(0, 0));
-    try testing.expectEqual(@as(u64, 1), x.fills);
+    try testing.expectEqual(@as(u64, 1), x.s.fills);
     // expert 1 takes the only slot: expert 0 is gone at once, 1 appears after the flush
     x.beginToken();
     try x.missed(0, 1, bp);
@@ -862,7 +862,7 @@ test "an admitted expert is found only after its fill lands, after the step" {
     try testing.expect(x.lookup(0, 0) == null and x.lookup(0, 1) == null);
     try x.flushFills();
     try testing.expectEqual(@as(?u32, 0), x.lookup(0, 1));
-    try testing.expectEqual(@as(u64, 2), x.fills);
+    try testing.expectEqual(@as(u64, 2), x.s.fills);
 }
 
 test "a grouped upload that runs out of memory leaves no region behind" {

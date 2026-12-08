@@ -103,6 +103,7 @@ pub fn widen(a: std.mem.Allocator) ![]u8 {
 const n_tok = 96;
 var bf16_experts = false;
 var all_resident = false; // every layer's experts in VRAM instead of slots
+var cache_opts: @import("xslots.zig").Opts = .{};
 pub var resident_mask: u64 = 0; // these layers' experts in VRAM (defer_test.zig)
 /// The last run's deferral counts: layers kicked, sums landed, landed wrong (defer_test.zig).
 pub var last_dfr: [3]u64 = .{ 0, 0, 0 };
@@ -141,14 +142,14 @@ pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![
         d.xc = null;
         const c = &m.cfg;
         const sb = 2 * c.moe_inter * 72 + c.hidden_size * 72; // rows of 128: 64 + 2 bytes, padded
-        if (slots > 0) d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, slots * m.layers.len * sb, c.top_k);
+        if (slots > 0) d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, slots * m.layers.len * sb, c.top_k, cache_opts);
         if (slots > 0) try testing.expectEqual(slots, d.xc.?.quota);
         if (resident_mask != 0) {
-            d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k);
+            d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{});
             for (m.layers, 0..) |*l, li| if (resident_mask >> @intCast(li) & 1 != 0) try d.xc.?.makeResident(li, l.moe.bp.?);
         }
         if (all_resident) {
-            d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k);
+            d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{});
             for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try d.xc.?.makeResident(li, l.moe.bp.?);
         }
         if (d.xc) |x| if (m.layers[0].moe.bp.?.rot != null) {
@@ -164,7 +165,7 @@ pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![
         last_dfr = .{ f.kicked, f.landed, f.wrong };
     };
     if (dev) |d| if (stats) |s| {
-        s.* = .{ d.xc.?.hits, d.xc.?.fills };
+        s.* = .{ d.xc.?.s.hits, d.xc.?.s.fills };
     };
     return out;
 }
@@ -289,7 +290,12 @@ fn residentGaps(seed: ?u64) ![2]f64 {
     _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
     const none = try run(&w, gpu, null, 0, null);
     defer gpa.free(none);
-    const every = try run(&w, gpu, null, 8, null); // 8 slots: every expert, after warm-up
+    // 8 slots: every expert, after warm-up. The old policy: with lfu the cached run is ~1e-8
+    // from the CPU's, which the resident path (and lru2, 2+ fills a token) is not (unexplained)
+    cache_opts = .{ .policy = .lru2, .fills = 2 };
+    const ev = run(&w, gpu, null, 8, null);
+    cache_opts = .{};
+    const every = try ev;
     defer gpa.free(every);
     all_resident = true;
     const res = run(&w, gpu, null, 0, null);

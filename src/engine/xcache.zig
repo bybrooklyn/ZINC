@@ -1,8 +1,7 @@
 //! VRAM expert cache. Routing is concentrated (the busiest 10% of a layer's experts take about
 //! half its choices), so a few percent of the experts in VRAM serve much of the expert work on
-//! the GPU while the CPU runs the rest. Each layer owns a fixed number of slots (docs/01 D24),
-//! least recently used inside the layer; an expert is admitted on its second miss. Cached
-//! experts hold the same codes and scales as the bitplane file, as 4-bit rows (so layers with
+//! the GPU while the CPU runs the rest. Each layer owns a fixed number of slots (docs/01 D24);
+//! xslots.zig picks what they hold. Cached experts hold the same codes and scales as the bitplane file, as 4-bit rows (so layers with
 //! 8-bit experts are not cached: bpx.cacheable).
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
@@ -10,12 +9,19 @@ const Gpu = @import("gpu.zig").Gpu;
 const bpx = @import("bpx.zig");
 const xrot = @import("xrot.zig");
 const xpack = @import("xpack.zig");
+const xslots = @import("xslots.zig");
 
 const Ptr = hal.DevPtr;
 pub const max_hits = 8;
-/// A fill converts and uploads 1.6 MB on the main thread mid-token (~0.2-1 ms): at most this
-/// many a token, so admission cannot churn on the critical path.
-const fills_per_token = 2;
+
+/// ZINC_XCACHE_POLICY (lfu, lru2), ZINC_XCACHE_FILLS (a token), ZINC_XCACHE_HALF (tokens).
+pub fn envOpts() xslots.Opts {
+    var o: xslots.Opts = .{};
+    if (std.c.getenv("ZINC_XCACHE_POLICY")) |v| o.policy = std.meta.stringToEnum(xslots.Policy, std.mem.span(v)) orelse o.policy;
+    if (std.c.getenv("ZINC_XCACHE_FILLS")) |v| o.fills = std.fmt.parseInt(usize, std.mem.span(v), 10) catch o.fills;
+    if (std.c.getenv("ZINC_XCACHE_HALF")) |v| o.half = std.fmt.parseFloat(f32, std.mem.span(v)) catch o.half;
+    return o;
+}
 
 pub const XCache = struct {
     gpa: std.mem.Allocator,
@@ -28,11 +34,8 @@ pub const XCache = struct {
     slot_bytes: usize,
     pool: Ptr,
     res: []Ptr = &.{}, // [L] every expert of a resident layer, by expert; 0: not resident
-    slot_of: []i32, // [L][E] slot or -1
-    owner: []i32, // [slots] expert of the layer, or -1
-    used: []u64, // [slots] last use
-    misses: []u8, // [L][E]
-    clock: u64 = 0,
+    s: xslots.Slots, // what the slots hold; fills land after the step (flushFills)
+    lbp: []bpx.Layer, // [L] each layer's experts, for its fills
     // per-layer work buffers in VRAM
     table: Ptr, // [count | slots..] u32
     wts: Ptr, // [max_hits] f32
@@ -41,19 +44,11 @@ pub const XCache = struct {
     as: Ptr, // [max_hits][I/64] f32
     yk: Ptr, // [max_hits][H] f32
     yg: Ptr, // [H] f32
-    rowbuf: []u8, // [fills_per_token][slot_bytes], page-locked if it can be (async uploads)
+    rowbuf: []u8, // [fills a token][slot_bytes], page-locked if it can be (async uploads)
     pin: hal.HostRing = .{},
     n_staged: usize = 0, // pending fills converted into rowbuf already (prepFills)
     sent: hal.Event = null, // recorded after the last fills' uploads (rowbuf free again)
     k: [5]hal.Func,
-    hits: u64 = 0,
-    lookups: u64 = 0,
-    fills: u64 = 0,
-    fills_left: u32 = fills_per_token,
-    /// Admissions decided this token, run by flushFills after the step: an upload ends a
-    /// graph segment, and tokens with a fill would shift every later segment's recording.
-    pending: [fills_per_token]struct { li: usize, e: usize, slot: usize, bp: bpx.Layer } = undefined,
-    n_pending: usize = 0,
     /// Rotated experts (xrot.zig): h goes in rotated by the layer's rot_seed (set per layer).
     rot: ?*xrot.XRot = null,
     rot_seed: u32 = 0,
@@ -67,24 +62,29 @@ pub const XCache = struct {
         return 2 * inter * rowBytes(hidden) + hidden * rowBytes(inter);
     }
 
-    /// Up to `budget` bytes of slots; null if that is less than a slot a layer, or if a token
-    /// can route to more than max_hits experts (the hit lists are that long). A budget of 0
-    /// gives no slots, for resident layers only (makeResident).
-    pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, layers: usize, experts: usize, hidden: usize, inter: usize, budget: u64, top_k: usize) !?*XCache {
+    /// Up to `budget` bytes of slots, for the layers past o.res_layers; null if that is less
+    /// than a slot a layer, or if a token can route to more than max_hits experts (the hit
+    /// lists are that long). A budget of 0 gives no slots, for resident layers only.
+    pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, layers: usize, experts: usize, hidden: usize, inter: usize, budget: u64, top_k: usize, o: xslots.Opts) !?*XCache {
         if (top_k > max_hits) return null;
         const slot_bytes = slotBytes(hidden, inter);
-        const quota: usize = @intCast(@min(experts, budget / slot_bytes / layers));
+        const nres = @min(o.res_layers, layers);
+        const quota: usize = if (nres == layers) 0 else @intCast(@min(experts, budget / slot_bytes / (layers - nres)));
         if (quota == 0 and budget != 0) return null;
+        const q = try gpa.alloc(usize, layers);
+        defer gpa.free(q);
+        for (q, 0..) |*v, l| v.* = if (l < nres) 0 else quota;
         const x = try gpa.create(XCache);
-        const n = quota * layers;
+        const n = quota * (layers - nres);
         // empty first, so deinit can unwind a partial init (it also destroys x)
-        x.* = .{ .gpa = gpa, .gpu = gpu, .layers = layers, .experts = experts, .hidden = hidden, .inter = inter, .quota = quota, .slot_bytes = slot_bytes, .pool = 0, .slot_of = &.{}, .owner = &.{}, .used = &.{}, .misses = &.{}, .table = 0, .wts = 0, .gu = 0, .aq = 0, .as = 0, .yk = 0, .yg = 0, .rowbuf = &.{}, .k = undefined };
+        x.* = .{ .gpa = gpa, .gpu = gpu, .layers = layers, .experts = experts, .hidden = hidden, .inter = inter, .quota = quota, .slot_bytes = slot_bytes, .pool = 0, .s = undefined, .lbp = &.{}, .table = 0, .wts = 0, .gu = 0, .aq = 0, .as = 0, .yk = 0, .yg = 0, .rowbuf = &.{}, .k = undefined };
+        x.s = xslots.Slots.init(gpa, experts, q, o) catch |e| {
+            gpa.destroy(x);
+            return e;
+        };
         errdefer x.deinit();
         if (n > 0) x.pool = try hal.Backend.alloc(n * slot_bytes);
-        x.slot_of = try gpa.alloc(i32, layers * experts);
-        x.owner = try gpa.alloc(i32, n);
-        x.used = try gpa.alloc(u64, n);
-        x.misses = try gpa.alloc(u8, layers * experts);
+        x.lbp = try gpa.alloc(bpx.Layer, layers);
         x.table = try gpu.allocF32(1 + max_hits);
         x.wts = try gpu.allocF32(max_hits);
         x.gu = try gpu.allocF32(max_hits * 2 * inter);
@@ -92,15 +92,12 @@ pub const XCache = struct {
         x.as = try gpu.allocF32(max_hits * inter / 64);
         x.yk = try gpu.allocF32(max_hits * hidden);
         x.yg = try gpu.allocF32(hidden);
-        x.rowbuf = if (hal.Backend.allocHostRing(fills_per_token * slot_bytes)) |r| blk: {
+        const nb = @max(1, x.s.o.fills) * slot_bytes;
+        x.rowbuf = if (hal.Backend.allocHostRing(nb)) |r| blk: {
             x.pin = r;
-            break :blk @as([*]u8, @ptrCast(r.host_ptr.?))[0 .. fills_per_token * slot_bytes];
-        } else |_| try gpa.alloc(u8, fills_per_token * slot_bytes);
+            break :blk @as([*]u8, @ptrCast(r.host_ptr.?))[0..nb];
+        } else |_| try gpa.alloc(u8, nb);
         x.k = .{ try gpu.func("k_xc_mv"), try gpu.func("k_xc_act"), try gpu.func("k_xc_sum"), try gpu.func("k_add"), try gpu.func("k_route") };
-        @memset(x.slot_of, -1);
-        @memset(x.owner, -1);
-        @memset(x.used, 0);
-        @memset(x.misses, 0);
         return x;
     }
 
@@ -110,10 +107,8 @@ pub const XCache = struct {
         for (x.res) |p| if (p != 0) hal.Backend.free(p);
         x.gpa.free(x.res);
         for ([_]Ptr{ x.table, x.wts, x.gu, x.aq, x.as, x.yk, x.yg }) |p| x.gpu.freeDev(p);
-        x.gpa.free(x.slot_of);
-        x.gpa.free(x.owner);
-        x.gpa.free(x.used);
-        x.gpa.free(x.misses);
+        x.s.deinit(x.gpa);
+        x.gpa.free(x.lbp);
         if (x.sent != null) hal.Backend.destroyEvent(x.sent);
         if (x.pin.host_ptr != null) {
             hal.Backend.syncStream(x.gpu.stream) catch {}; // (an upload may still read it)
@@ -141,57 +136,40 @@ pub const XCache = struct {
         return li < x.res.len and x.res[li] != 0;
     }
 
-    /// The slot of (layer, expert) if cached (and mark it used).
+    /// The slot of (layer, expert) if cached (and count the use).
     pub fn lookup(x: *XCache, li: usize, e: usize) ?u32 {
-        x.lookups += 1;
-        const s = x.slot_of[li * x.experts + e];
-        if (s < 0) return null;
-        x.clock += 1;
-        x.used[@intCast(s)] = x.clock;
-        x.hits += 1;
-        return @intCast(s);
+        return x.s.lookup(li, e);
     }
 
     /// At the start of a token: refill the budget of fills.
     pub fn beginToken(x: *XCache) void {
-        x.fills_left = fills_per_token;
-        x.n_pending = 0; // left by a failed step: its slots stay empty
+        x.s.beginToken();
         x.n_staged = 0;
     }
 
-    /// After a miss: on the expert's second miss, put it in the layer's least recently used slot.
+    /// After a miss: the expert may be admitted (xslots), filled after the step.
     pub fn missed(x: *XCache, li: usize, e: usize, bp: bpx.Layer) !void {
-        const i = li * x.experts + e;
-        if (x.fills_left == 0 or x.quota == 0) return;
-        if (x.misses[i] < 1) {
-            x.misses[i] += 1;
-            return;
-        }
-        x.misses[i] = 0;
-        x.fills_left -= 1;
-        var victim = li * x.quota;
-        for (li * x.quota..(li + 1) * x.quota) |s| {
-            if (x.used[s] < x.used[victim]) victim = s;
-        }
-        // the slot is taken now (no lookup can hit it until it is filled), filled after the step
-        if (x.owner[victim] >= 0) x.slot_of[li * x.experts + @as(usize, @intCast(x.owner[victim]))] = -1;
-        x.owner[victim] = -1; // empty until the fill lands (a failed fill leaves it so)
-        x.clock += 1;
-        x.used[victim] = x.clock;
-        // a layer of one slot can pick it twice a token: the later expert takes it
-        for (x.pending[0..x.n_pending]) |*p| if (p.slot == victim) {
-            p.* = .{ .li = li, .e = e, .slot = victim, .bp = bp };
-            return;
-        };
-        x.pending[x.n_pending] = .{ .li = li, .e = e, .slot = victim, .bp = bp };
-        x.n_pending += 1;
+        x.lbp[li] = bp;
+        _ = x.s.missed(li, e);
     }
 
-    /// Convert the queued experts now (while the GPU runs the lm_head); flushFills uploads.
+    /// Decide the token's fills (xslots.endToken); how many.
+    pub fn decide(x: *XCache) usize {
+        x.s.endToken();
+        return x.s.n_pending;
+    }
+
+    /// Decide the token's fills and convert them now (while the GPU runs the lm_head);
+    /// flushFills uploads.
     pub fn prepFills(x: *XCache) !void {
-        if (x.n_staged < x.n_pending and x.sent != null) try hal.Backend.syncEvent(x.sent);
-        for (x.pending[x.n_staged..x.n_pending], x.n_staged..) |p, i| x.convert(&p.bp.gu[p.e], &p.bp.dn[p.e], x.buf(i));
-        x.n_staged = x.n_pending;
+        x.s.endToken();
+        const s = &x.s;
+        if (x.n_staged < s.n_pending and x.sent != null) try hal.Backend.syncEvent(x.sent);
+        for (s.pending[x.n_staged..s.n_pending], x.n_staged..) |p, i| {
+            const bp = x.lbp[p.li];
+            x.convert(&bp.gu[p.e], &bp.dn[p.e], x.buf(i));
+        }
+        x.n_staged = s.n_pending;
     }
 
     fn buf(x: *XCache, i: usize) []u8 {
@@ -201,18 +179,13 @@ pub const XCache = struct {
     /// After the step (outside any graph segment): upload the queued experts and only then
     /// let lookups find them.
     pub fn flushFills(x: *XCache) !void {
-        defer x.n_pending = 0;
         defer x.n_staged = 0;
-        if (x.n_pending == 0) return;
         try x.prepFills();
+        if (x.s.n_pending == 0) return;
         if (x.sent == null) x.sent = hal.Backend.createEvent();
         defer hal.Backend.recordEvent(x.sent, x.gpu.stream) catch {};
-        for (x.pending[0..x.n_pending], 0..) |p, i| {
-            try hal.Backend.upload(x.pool + p.slot * x.slot_bytes, x.buf(i), x.gpu.stream);
-            x.fills += 1;
-            x.owner[p.slot] = @intCast(p.e);
-            x.slot_of[p.li * x.experts + p.e] = @intCast(p.slot);
-        }
+        for (x.s.pending[0..x.s.n_pending], 0..) |p, i| try hal.Backend.upload(x.pool + p.slot * x.slot_bytes, x.buf(i), x.gpu.stream);
+        x.s.land();
     }
 
     /// Convert one expert to 4-bit rows and upload it to dst.
@@ -341,5 +314,5 @@ fn rows(m: *const bpx.XMat, nrows: usize, cols: usize, out: []u8) usize {
 test "no cache when a token can pick more experts than the hit lists hold" {
     // returns before touching the GPU
     const gpu: *Gpu = undefined;
-    try std.testing.expect(try XCache.init(std.testing.allocator, gpu, 2, 64, 128, 128, 1 << 30, max_hits + 1) == null);
+    try std.testing.expect(try XCache.init(std.testing.allocator, gpu, 2, 64, 128, 128, 1 << 30, max_hits + 1, .{}) == null);
 }

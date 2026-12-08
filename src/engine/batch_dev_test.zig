@@ -263,7 +263,7 @@ test "batched streams run resident layers and cached experts on the GPU, as one 
     defer devstep.cpu_route = false;
     for (0..3) |pass| {
         if (pass == 1) {
-            dev.xc = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k)).?;
+            dev.xc = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{})).?;
             for (m.layers, 0..) |*l, li| try dev.xc.?.makeResident(li, l.moe.bp.?);
         }
         devstep.cpu_route = pass == 2;
@@ -281,12 +281,12 @@ test "batched streams run resident layers and cached experts on the GPU, as one 
     // a cache of two slots a layer: hits served on the GPU, misses filling it
     dev.xc.?.deinit();
     const sb = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter);
-    dev.xc = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 2 * m.layers.len * sb, c.top_k)).?;
+    dev.xc = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 2 * m.layers.len * sb, c.top_k, .{})).?;
     var bd = BatchDev.init(gpa, dev, m);
     bd.margin = 0;
     defer bd.deinit();
     try forced(gpa, m, gpu, dev, &bd, &toks, all);
-    try testing.expect(dev.xc.?.hits > 0 and dev.xc.?.fills > 0);
+    try testing.expect(dev.xc.?.s.hits > 0 and dev.xc.?.s.fills > 0);
     try testing.expect(meanKl(one, all, V) < 1e-3);
     try testing.expect(!gpu.failed);
 }
@@ -333,7 +333,7 @@ test "batched streams on a mixed-format file: each layer's zero point, Q8 layers
     // the last layer's zero points behind
     const sb = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter);
     for (0..2) |pass| {
-        dev.xc = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, if (pass == 0) 8 * m.layers.len * sb else 0, c.top_k)).?;
+        dev.xc = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, if (pass == 0) 8 * m.layers.len * sb else 0, c.top_k, .{})).?;
         defer {
             dev.xc.?.deinit();
             dev.xc = null;
@@ -347,7 +347,7 @@ test "batched streams on a mixed-format file: each layer's zero point, Q8 layers
         const kl = meanKl(one, all, V);
         std.debug.print("mixed formats batched, {s}: mean KL vs the CPU's experts alone {e:.2}\n", .{ if (pass == 0) "cached" else "resident", kl });
         try testing.expect(kl < 1e-3); // a wrong zero point is off by far more
-        if (pass == 0) try testing.expect(dev.xc.?.hits > 0);
+        if (pass == 0) try testing.expect(dev.xc.?.s.hits > 0);
     }
     try testing.expect(!gpu.failed);
 }

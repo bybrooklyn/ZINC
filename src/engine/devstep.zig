@@ -244,7 +244,7 @@ pub const Dev = struct {
     pub fn deinit(d: *Dev) void {
         if (d.dfr) |f| f.deinit(d); // its threads stop before anything is freed
         if (d.xc) |x| {
-            if (x.lookups > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of expert uses served from VRAM, {d} fills\n", .{ x.quota, 100 * @as(f64, @floatFromInt(x.hits)) / @as(f64, @floatFromInt(x.lookups)), x.fills });
+            if (x.s.lookups > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of expert uses served from VRAM, {d} fills\n", .{ x.quota, 100 * @as(f64, @floatFromInt(x.s.hits)) / @as(f64, @floatFromInt(x.s.lookups)), x.s.fills });
             x.deinit();
         }
         if (d.xpf) |x| x.deinit();
@@ -846,7 +846,7 @@ pub const Dev = struct {
             return null;
         }
         try gpu.mvDev(model.lm_head, d.xl, d.logits);
-        if (d.xc) |x| if (x.n_pending > 0) { // converted while the lm_head runs
+        if (d.xc) |x| if (x.decide() > 0) { // converted while the lm_head runs
             gpu.waiting = true; // (the logits' copy waits on this segment)
             defer gpu.waiting = false;
             try gpu.segEnd();
@@ -891,7 +891,7 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
         break :blk if (free > keep) @min((free - keep) >> 20, 3072) / 256 * 256 else 0;
     };
     if (mb == 0 and nres == 0) return null;
-    const x = (xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k) catch |e| {
+    const x = (xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k, xcache.envOpts()) catch |e| {
         std.debug.print("expert cache: {d} MB failed ({s}); none\n", .{ mb, @errorName(e) });
         return null;
     }) orelse return null;

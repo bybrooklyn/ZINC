@@ -936,9 +936,9 @@ fn engineStats(cfg: ServerConfig) zstats.Engine {
     }
     if (dev) |d| if (d.xc) |xc| {
         e.expert_cache = .{
-            .hits = @atomicLoad(u64, &xc.hits, .monotonic),
-            .lookups = @atomicLoad(u64, &xc.lookups, .monotonic),
-            .fills = @atomicLoad(u64, &xc.fills, .monotonic),
+            .hits = @atomicLoad(u64, &xc.s.hits, .monotonic),
+            .lookups = @atomicLoad(u64, &xc.s.lookups, .monotonic),
+            .fills = @atomicLoad(u64, &xc.s.fills, .monotonic),
         };
     };
     return e;

@@ -414,7 +414,7 @@ pub const Slot = struct {
         s.a = Ahead.create(gpa, pool.io, ls, rt, c.top_k, c.hidden_size, o) catch null;
         const a = s.a orelse return skip("out of memory");
         made += 1;
-        if (xc) |x| a.cached = x.slot_of;
+        if (xc) |x| a.cached = x.s.slot_of;
         return a;
     }
 
