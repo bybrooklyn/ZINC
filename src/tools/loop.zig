@@ -175,7 +175,8 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         var client: std.ArrayList(Call) = .empty;
         for (r.calls) |raw| {
             const p = try tool_call.parse(a, raw, turn.tools);
-            if (env.reg.find(p.name) != null) try builtin.append(a, p) else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
+            // only built-ins this turn offered: without the grammar a page could name any
+            if (env.reg.find(p.name) != null and offered(turn.tools, p.name)) try builtin.append(a, p) else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
         }
         if (client.items.len > 0) { // the client's tools: back to it (built-ins beside them wait)
             for (client.items) |c| try out.send(.{ .client_call = .{ .name = c.name, .arguments = c.arguments } });
@@ -202,6 +203,18 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
 }
 
 const Seg = struct { text: []const u8, special: bool };
+
+/// `name` is among the turn's tools (OpenAI shape); no list: every built-in.
+fn offered(tools: ?Value, name: []const u8) bool {
+    const t = tools orelse return true;
+    if (t != .array) return true;
+    for (t.array.items) |x| {
+        const f = if (x == .object) x.object.get("function") orelse continue else continue;
+        const n = if (f == .object) f.object.get("name") orelse continue else continue;
+        if (n == .string and std.mem.eql(u8, n.string, name)) return true;
+    }
+    return false;
+}
 
 fn nowMs() u64 {
     var ts: std.c.timespec = undefined;

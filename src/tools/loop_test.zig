@@ -198,6 +198,26 @@ test "auto mode: an MCP tool asks once untrusted content is in the context" {
     try testing.expect(o2.tainted and o2.steps[1].ok);
 }
 
+test "a built-in the turn did not offer never runs (web-search-only, no grammar)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    try reg.add(.{ .name = "mcp__s__t", .description = "m", .schema = "{}", .untrusted = true, .gated = true, .call = Echo.call });
+    const tenv: tool.Env = .{};
+    const offered = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\"}}]", .{});
+    var script: Script = .{ .tok = &tok, .replies = &.{ "<tool_call>\n<function=mcp__s__t>\n</function>\n</tool_call>", "done" } };
+    var ev: Events = .{ .a = a };
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false, .tools = offered }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqual(@as(usize, 0), o.steps.len);
+    try testing.expectEqual(@as(usize, 1), o.client_calls.len);
+}
+
 test "run_code through the loop: real code in the sandbox, its files, no host files" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
