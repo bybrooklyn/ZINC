@@ -205,3 +205,28 @@ test "governor: the VRAM hook decides every poll and applies only between reques
     defer t.allocator.free(j);
     try t.expect(std.mem.indexOf(u8, j, "\"vram_adapt\":{\"slabs\":3}") != null);
 }
+
+const Tier = struct {
+    b: u64 = 1000,
+    fn set(p: *anyopaque, b: u64) void {
+        const x: *Tier = @ptrCast(@alignCast(p));
+        x.b = b;
+    }
+};
+
+test "governor: a rung shrinks the experts' tier to half and gives it back" {
+    var f: Fake = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    var tier: Tier = .{};
+    var g = gov.Governor.init(t.io, .{ .tier_ctx = &tier, .set_tier = Tier.set, .tier_budget = 1000, .root = f.root });
+    defer g.deinit();
+    try t.expectEqual(@as(u8, 1), g.lad.rungs);
+    try f.set(3, 0); // tight: under the 4 GiB target
+    g.tick(false, 10_000);
+    try t.expectEqual(@as(u64, 500), tier.b);
+    try f.set(20, 0);
+    var now: u64 = 12_000;
+    while (now < 400_000) : (now += 2000) g.tick(false, now);
+    try t.expectEqual(@as(u64, 1000), tier.b);
+}

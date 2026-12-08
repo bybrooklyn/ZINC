@@ -19,7 +19,8 @@ pub const Sample = struct {
 };
 
 pub const Config = struct {
-    target: u64 = 4 << 30, // placement.ram_margin
+    pub const target_default: u64 = 4 << 30; // placement.ram_margin
+    target: u64 = target_default,
     green: u64 = 2 << 30, // above target for ok
     tight_some: f32 = 5,
     crit_full: f32 = 10,

@@ -502,6 +502,9 @@ fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions
             const sl: *slots.Slots = @ptrCast(@alignCast(p));
             sl.setBudget(b);
         }
+        fn setTier(_: *anyopaque, b: u64) void {
+            if (engine.xtier.current) |t| t.setBudget(b);
+        }
         fn vram() ?u64 {
             const free = (hal.Backend.memInfo() orelse return null).free;
             return if (vram_cap > 0) @min(free, vram_cap) else free;
@@ -512,6 +515,9 @@ fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions
         .slots_ctx = sessions,
         .set_budget = S.setBudget,
         .budget = sessions.budget,
+        .tier_ctx = sessions,
+        .set_tier = if (engine.xtier.current != null) S.setTier else null,
+        .tier_budget = if (engine.xtier.current) |t| t.budget.load(.acquire) else 0,
         .experts = if (std.mem.eql(u8, load.experts_mode, "locked") or load.floor_cg != null) load.experts_bytes else null,
         .floor_cg = load.floor_cg,
         .floor = load.floor_bytes,

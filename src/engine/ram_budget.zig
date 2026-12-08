@@ -6,6 +6,8 @@ const placement = @import("placement.zig");
 
 const MiB = 1 << 20;
 const GiB = 1 << 30;
+/// With a budget the governor's ladder acts under this much free RAM (not placement.ram_margin).
+pub const ladder_target: u64 = GiB;
 /// `--lite`'s budget.
 pub const lite: u64 = 8 * GiB;
 
