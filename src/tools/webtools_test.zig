@@ -35,6 +35,8 @@ const replies = [_]@import("fake_server.zig").Reply{
     .{ .path = "/news", .body = @embedFile("testdata/web/news.html") },
     .{ .path = "/search", .ctype = "application/json", .body = "{\"results\":[{\"url\":\"https://searx.example/a\",\"title\":\"From SearXNG\",\"content\":\"a hit\",\"publishedDate\":null}]}" },
     .{ .path = "/brave", .status = "401 Unauthorized", .ctype = "application/json", .body = "{}" },
+    .{ .path = "/blocked/", .status = "202 Accepted", .body = "<div class=\"anomaly-modal\">bots</div>" },
+    .{ .path = "/lite/", .body = "<table><tr><td><a rel=\"nofollow\" href=\"https://example.org/llm-news\" class='result-link'>LLM news this week</a></td></tr><tr><td class='result-snippet'>What is new in language models.</td></tr></table>" },
 };
 
 test "web_search: junk out, one number per page, dates, a repeat costs nothing" {
@@ -47,7 +49,8 @@ test "web_search: junk out, one number per page, dates, a repeat costs nothing" 
     f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .search_url = try a.dupe(u8, f.s.url(&f.buf, "/html/?q=")) } };
     const r = try f.call(a, "web_search", "{\"query\":\"newest large language model research\",\"recency\":\"month\",\"n\":8}");
     try testing.expect(r.ok);
-    try testing.expect(std.mem.startsWith(u8, r.text, "Results for \"newest large language model research\" (past month; today is 20"));
+    try testing.expect(std.mem.startsWith(u8, r.text, "Results for \"newest large language model research 20")); // the year added
+    try testing.expect(has(r.text, "\" (past month; today is 20") and has(r.text, "(the newest asked: added the year)\n"));
     try testing.expect(!has(r.text, "arxiv.org/list") and !has(r.text, "/tag/llm") and !has(r.text, "Sign in"));
     try testing.expect(has(r.text, "arxiv.org \u{b7} 2026-12-03\n"));
     try testing.expect(!has(r.text, "[9]")); // Wikipedia's footnote marks are not citations
@@ -109,4 +112,13 @@ test "backends: SearXNG on a private address, a failing one falls back to DuckDu
     const fb = try f.call(a, "web_search", "{\"query\":\"llm research\"}");
     try testing.expect(has(fb.text, "(Brave failed (Unauthorized); these are from DuckDuckGo)"));
     try testing.expect(!has(fb.text, "secret-key"));
+    // DuckDuckGo's 202: once more after a pause, then the lite page; "latest": year and a month
+    var b3: [128]u8 = undefined;
+    var b4: [128]u8 = undefined;
+    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .retry_ms = 10, .search_url = try a.dupe(u8, f.s.url(&b3, "/blocked/?q=")), .lite_url = try a.dupe(u8, f.s.url(&b4, "/lite/?q=")) } };
+    const lt = try f.call(a, "web_search", "{\"query\":\"latest LLM news\"}");
+    try testing.expect(lt.ok);
+    try testing.expect(has(lt.text, " (past month; today is ") and has(lt.text, "(the newest asked: added the year and kept to the past month)"));
+    try testing.expect(has(lt.text, "(DuckDuckGo refused its html page; these are from its lite page)"));
+    try testing.expect(has(lt.text, "] LLM news this week\nhttps://example.org/llm-news"));
 }

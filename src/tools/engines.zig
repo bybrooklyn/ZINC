@@ -48,8 +48,18 @@ pub fn search(a: std.mem.Allocator, io: std.Io, cfg: Config, o: web.Options, que
 
 fn duck(a: std.mem.Allocator, io: std.Io, o: web.Options, query: []const u8, recency: ?Recency) !Found {
     const df: ?u8 = if (recency) |r| @tagName(r)[0] else null; // d w m y
-    const page = try web.get(a, io, try ddg.searchUrl(a, o.search_url, query, df), o);
-    if (ddg.refused(page.status, page.body)) return error.SearchRefused;
+    const url = try ddg.searchUrl(a, o.search_url, query, df);
+    var page = try web.get(a, io, url, o);
+    // a 202/bot page: once more after a pause, then the lite page
+    if (ddg.refused(page.status, page.body)) {
+        std.Io.sleep(io, .fromMilliseconds(@intCast(o.retry_ms)), .awake) catch {};
+        page = try web.get(a, io, url, o);
+    }
+    if (ddg.refused(page.status, page.body)) {
+        const lite = try web.get(a, io, try ddg.searchUrl(a, o.lite_url, query, df), o);
+        if (ddg.refused(lite.status, lite.body) or lite.status != 200) return error.SearchRefused;
+        return .{ .hits = try ddg.parseLite(a, lite.body, 30), .engine = "DuckDuckGo", .note = "DuckDuckGo refused its html page; these are from its lite page" };
+    }
     if (page.status != 200) return .{ .hits = &.{}, .engine = "DuckDuckGo", .status = page.status };
     return .{ .hits = try ddg.parse(a, page.body, 30), .engine = "DuckDuckGo" };
 }

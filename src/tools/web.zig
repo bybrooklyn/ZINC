@@ -10,6 +10,9 @@ pub const Options = struct {
     max_bytes: usize = 4 << 20,
     max_redirects: usize = 5,
     search_url: []const u8 = "https://html.duckduckgo.com/html/?q=",
+    /// DuckDuckGo's lite page, asked after the html page refused twice, `retry_ms` apart.
+    lite_url: []const u8 = "https://lite.duckduckgo.com/lite/?q=",
+    retry_ms: u64 = 1500,
     /// Tests: let the fake server on loopback through.
     allow_private: bool = false,
     /// Tests: false skips the check by name (a DNS answer that changed after it).

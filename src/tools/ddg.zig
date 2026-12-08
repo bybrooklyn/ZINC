@@ -102,6 +102,49 @@ pub fn parse(a: std.mem.Allocator, page: []const u8, max: usize) ![]Hit {
     return out.items;
 }
 
+/// The lite page: a table of `a.result-link` rows, each followed by a `td.result-snippet`.
+/// (Its shape as last seen; on 2026-12-08 DuckDuckGo sent this machine only its bot page.)
+pub fn parseLite(a: std.mem.Allocator, page: []const u8, max: usize) ![]Hit {
+    const tags = @import("tags.zig");
+    var out: std.ArrayList(Hit) = .empty;
+    var it: tags.Iter = .{ .s = page };
+    while (it.next()) |t| {
+        if (out.items.len >= max) break;
+        if (t.closing or !t.is("a") or std.mem.indexOf(u8, t.attr("class") orelse "", "result-link") == null) continue;
+        const end = std.mem.indexOfPos(u8, page, t.end, "</a>") orelse break;
+        const url = try target(a, t.attr("href") orelse continue);
+        if (std.mem.indexOf(u8, url, "duckduckgo.com/y.js") != null or !std.mem.startsWith(u8, url, "http")) continue;
+        const next = std.mem.indexOfPos(u8, page, end, "result-link") orelse page.len;
+        var snippet: []const u8 = "";
+        if (std.mem.indexOfPos(u8, page[0..next], end, "result-snippet")) |s| {
+            if (std.mem.indexOfScalarPos(u8, page, s, '>')) |sg| if (std.mem.indexOfPos(u8, page, sg, "</td>")) |se| {
+                snippet = try plain(a, page[sg + 1 .. se]);
+            };
+        }
+        try out.append(a, .{ .title = try plain(a, page[t.end..end]), .url = url, .snippet = snippet });
+        it.i = end;
+    }
+    return out.items;
+}
+
+test "the lite page's rows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const page =
+        \\<table><tr><td valign="top">1.&nbsp;</td><td>
+        \\<a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fziglang.org%2F&amp;rut=1" class='result-link'>Home &#x26A1; Zig</a></td></tr>
+        \\<tr><td>&nbsp;</td><td class='result-snippet'>Zig is a <b>general-purpose</b> language.</td></tr>
+        \\<tr><td>&nbsp;</td><td><span class='link-text'>ziglang.org</span></td></tr>
+        \\<tr><td valign="top">2.&nbsp;</td><td><a rel="nofollow" href="https://example.org/b" class='result-link'>B</a></td></tr></table>
+    ;
+    const h = try parseLite(arena.allocator(), page, 10);
+    try std.testing.expectEqual(@as(usize, 2), h.len);
+    try std.testing.expectEqualStrings("https://ziglang.org/", h[0].url);
+    try std.testing.expectEqualStrings("Home \u{26a1} Zig", h[0].title);
+    try std.testing.expectEqualStrings("Zig is a general-purpose language.", h[0].snippet);
+    try std.testing.expectEqualStrings("", h[1].snippet);
+}
+
 test "results from a captured page" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

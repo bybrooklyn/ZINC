@@ -37,7 +37,14 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
     const io = c.env.io orelse return error.NoNetwork;
     const q = try need(args, "query");
     const n: usize = @intCast(std.math.clamp(tool.int(args, "n") orelse 6, 1, 10));
-    const recency = std.meta.stringToEnum(engines.Recency, tool.str(args, "recency") orelse "");
+    var recency = std.meta.stringToEnum(engines.Recency, tool.str(args, "recency") orelse "");
+    var day: [10]u8 = undefined;
+    const today = dates.today(&day);
+    // "newest", "latest": the model has no clock, so the year and a month's window go in
+    const fresh = isFresh(q);
+    const auto = fresh and recency == null;
+    if (auto) recency = .month;
+    const asked = if (fresh and !hasYear(q)) try std.fmt.allocPrint(a, "{s} {s}", .{ q, today[0..4] }) else q;
     const t = c.table();
     if (c.turn) |turn| if (turn.repeated(q)) |ns| {
         var out: std.ArrayList(u8) = .empty;
@@ -46,11 +53,13 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
         try out.appendSlice(a, ". Open one with fetch_url, or search with different words.");
         return .{ .text = out.items, .summary = "Same search again" };
     };
-    const query = if (c.domains) |d| try d.query(a, q) else q;
-    const found = engines.search(a, io, c.env.search, c.env.web, query, recency) catch |e| switch (e) {
-        error.SearchRefused => return .{ .ok = false, .text = "The search engine refused the request (too many searches). Answer from what you have, or try once more later.", .summary = "Search refused (rate limit)" },
-        else => return e,
-    };
+    const query = if (c.domains) |d| try d.query(a, asked) else asked;
+    const refused: tool.Result = .{ .ok = false, .text = "The search engine refused the request (too many searches). Answer from what you have, or try once more later.", .summary = "Search refused (rate limit)" };
+    var found = (try ask(a, io, c, query, recency)) orelse return refused;
+    if (auto and found.status == 200 and found.hits.len == 0) { // nothing that new: any date
+        recency = null;
+        found = (try ask(a, io, c, query, null)) orelse return refused;
+    }
     if (found.status != 200) return .{ .ok = false, .text = try std.fmt.allocPrint(a, "search failed: HTTP {d}", .{found.status}), .summary = "Search failed" };
     var hits = found.hits;
     if (c.domains) |d| { // the engine may ignore site:
@@ -63,9 +72,10 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
     }
     const r = try rank.rerank(a, hits, q, n);
     if (r.hits.len == 0) return .{ .ok = false, .text = if (recency != null) "No results in that time range. Try a wider recency or other words." else "No results. Try other words.", .summary = "No results" };
-    var day: [10]u8 = undefined;
     var out: std.ArrayList(u8) = .empty;
-    try out.print(a, "Results for \"{s}\" ({s}{s}today is {s}):\n", .{ q, if (recency) |x| pastName(x) else "", if (recency != null) "; " else "", dates.today(&day) });
+    try out.print(a, "Results for \"{s}\" ({s}{s}today is {s}):\n", .{ asked, if (recency) |x| pastName(x) else "", if (recency != null) "; " else "", today });
+    if (asked.len != q.len or (auto and recency != null))
+        try out.print(a, "(the newest asked: {s}{s}{s})\n", .{ if (asked.len != q.len) "added the year" else "", if (asked.len != q.len and auto and recency != null) " and " else "", if (auto and recency != null) "kept to the past month" else "" });
     if (found.note.len > 0) try out.print(a, "({s})\n", .{found.note});
     var preview: std.ArrayList(u8) = .empty;
     const src = try a.alloc(tool.Source, r.hits.len);
@@ -81,6 +91,40 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
     }
     if (r.junk + r.dupes > 0) try out.print(a, "\n(Left out: {d} listing, search or login pages; {d} duplicates or more from the same site.)\n", .{ r.junk, r.dupes });
     return .{ .text = out.items, .summary = try std.fmt.allocPrint(a, "Found {d} results", .{r.hits.len}), .sources = src, .preview = preview.items, .search = q };
+}
+
+fn ask(a: std.mem.Allocator, io: std.Io, c: *tool.Ctx, query: []const u8, recency: ?engines.Recency) !?engines.Found {
+    return engines.search(a, io, c.env.search, c.env.web, query, recency) catch |e| switch (e) {
+        error.SearchRefused => null,
+        else => e,
+    };
+}
+
+const fresh_words = [_][]const u8{ "latest", "newest", "recent", "recently", "today", "breaking", "upcoming" };
+
+/// The query asks for what is new ("newest LLM research", "this week").
+fn isFresh(q: []const u8) bool {
+    var b: [256]u8 = undefined;
+    const l = std.ascii.lowerString(&b, q[0..@min(q.len, b.len)]);
+    for ([_][]const u8{ "this week", "this month", "this year" }) |p| if (std.mem.indexOf(u8, l, p) != null) return true;
+    var it = std.mem.tokenizeAny(u8, l, " \t,.?!:;\"'()");
+    while (it.next()) |w| for (fresh_words) |f| if (std.mem.eql(u8, w, f)) return true;
+    return false;
+}
+
+/// A year (1990..2100) as a word of the query.
+fn hasYear(q: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, q, " \t,.?!:;\"'()");
+    while (it.next()) |w| if (w.len == 4) if (std.fmt.parseInt(u16, w, 10)) |y| {
+        if (y >= 1990 and y <= 2100) return true;
+    } else |_| {};
+    return false;
+}
+
+test "newest/latest queries get the year; others do not" {
+    try std.testing.expect(isFresh("newest LLM research") and isFresh("What happened THIS WEEK in AI") and isFresh("latest, zig release"));
+    try std.testing.expect(!isFresh("new york pizza") and !isFresh("current density"));
+    try std.testing.expect(hasYear("llm research 2025") and !hasYear("gpt-4 results 12345"));
 }
 
 fn pastName(r: engines.Recency) []const u8 {
