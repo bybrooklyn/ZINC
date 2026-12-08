@@ -213,3 +213,20 @@ clang -std=c23 -O3 -march=native -pthread tools/xq_bench.c src/cpu/gemv_bp3_zen5
 How to read the probe: the "all held out" line gives gate, up and down as arrows in this order:
 RTN -> GPTQ -> GPTQ + LUT -> TCQ. For down, the TCQ column is 3-bit against a 4-bit baseline;
 it is shown only for scale. Build 2 and 3 by the rules in section 4.
+
+## 6. Real-model probe (2026-12-08)
+
+`zn quant --probe L --rotate --formats --model /mnt/Secondary_Drive/qwen4_35b_a3b --text
+qwen4_35b_a3b_work/gptq/calib.txt --tokens 16384 --samples 16 --threads 8` (the same text and
+tokens as the GPTQ experts file; 12288 fit tokens, 4096 held out; 16 experts a layer). Held-out
+relative output error, GPTQ today -> GPTQ + LUT -> tcqs7 (gate_up 3.125 bpw; down 4-bit):
+
+| layer | gate | up | down 4-bit (GPTQ -> + LUT) |
+|---|---|---|---|
+| 5 | 6.769e-3 -> 6.097e-3 (-9.9%) -> **5.282e-3 (-22.0%)** | 9.384e-3 -> 8.471e-3 (-9.7%) -> **7.296e-3 (-22.3%)** | 6.246e-3 -> 4.935e-3 (-21.0%) |
+| 20 | 1.137e-2 -> 1.028e-2 (-9.6%) -> **8.939e-3 (-21.4%)** | 1.449e-2 -> 1.311e-2 (-9.5%) -> **1.133e-2 (-21.8%)** | 7.287e-3 -> 5.719e-3 (-21.5%) |
+| 35 | 9.208e-3 -> 8.310e-3 (-9.8%) -> **7.173e-3 (-22.1%)** | 1.399e-2 -> 1.258e-2 (-10.1%) -> **1.092e-2 (-21.9%)** | 6.951e-3 -> 5.470e-3 (-21.3%) |
+
+On the fit tokens, gate_up GPTQ -> tcqs7: L5 2.643e-3 -> 2.029e-3, L20 5.003e-3 -> 3.859e-3,
+L35 3.211e-3 -> 2.455e-3. The synthetic ratios (section 2) held on real weights: tcqs7 clears
+the -15% bar of section 4 on all three layers, and LUT on down clears it too.
