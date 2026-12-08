@@ -25,6 +25,7 @@ pub const StreamDecoder = struct {
     mode: Mode = .text,
     pending: std.ArrayList(u8) = .empty,
     tool_buf: std.ArrayList(u8) = .empty,
+    fix: std.ArrayList(u8) = .empty, // clean()'s copy
     allocator: std.mem.Allocator,
 
     pub fn init(alloc: std.mem.Allocator) StreamDecoder {
@@ -38,6 +39,26 @@ pub const StreamDecoder = struct {
     pub fn deinit(self: *StreamDecoder) void {
         self.pending.deinit(self.allocator);
         self.tool_buf.deinit(self.allocator);
+        self.fix.deinit(self.allocator);
+    }
+
+    /// `s`, or a copy with U+FFFD for invalid bytes (a reply cut inside a character):
+    /// JSON writers would make an invalid string a number array.
+    fn clean(self: *StreamDecoder, s: []const u8) ![]const u8 {
+        if (std.unicode.utf8ValidateSlice(s)) return s;
+        self.fix.clearRetainingCapacity();
+        var i: usize = 0;
+        while (i < s.len) {
+            const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
+            if (n > 0 and i + n <= s.len and std.unicode.utf8ValidateSlice(s[i..][0..n])) {
+                try self.fix.appendSlice(self.allocator, s[i..][0..n]);
+                i += n;
+            } else {
+                try self.fix.appendSlice(self.allocator, "\u{fffd}");
+                i += 1;
+            }
+        }
+        return self.fix.items;
     }
 
     fn utf8SafeLen(s: []const u8) usize {
@@ -92,7 +113,7 @@ pub const StreamDecoder = struct {
                         }
                     }
                     if (earliest_pos) |p| {
-                        if (p > 0) try on_event(ctx, .{ .kind = .text, .data = buf[0..p] });
+                        if (p > 0) try on_event(ctx, .{ .kind = .text, .data = try self.clean(buf[0..p]) });
                         const skip = p + tags[earliest_tag].len;
                         std.mem.copyForwards(u8, buf[0 .. buf.len - skip], buf[skip..]);
                         self.pending.items.len -= skip;
@@ -111,7 +132,7 @@ pub const StreamDecoder = struct {
                         const keep = partialTagSuffix(buf, &tags);
                         const emit_len = utf8SafeLen(buf[0 .. buf.len - keep]);
                         if (emit_len == 0) break;
-                        try on_event(ctx, .{ .kind = .text, .data = buf[0..emit_len] });
+                        try on_event(ctx, .{ .kind = .text, .data = try self.clean(buf[0..emit_len]) });
                         std.mem.copyForwards(u8, buf[0 .. buf.len - emit_len], buf[emit_len..]);
                         self.pending.items.len -= emit_len;
                     }
@@ -129,7 +150,7 @@ pub const StreamDecoder = struct {
                         }
                     }
                     if (pos < buf.len) {
-                        if (pos > 0) try on_event(ctx, .{ .kind = .thinking, .data = buf[0..pos] });
+                        if (pos > 0) try on_event(ctx, .{ .kind = .thinking, .data = try self.clean(buf[0..pos]) });
                         const skip = pos + tags[next_tag].len;
                         std.mem.copyForwards(u8, buf[0 .. buf.len - skip], buf[skip..]);
                         self.pending.items.len -= skip;
@@ -139,7 +160,7 @@ pub const StreamDecoder = struct {
                         const keep = partialTagSuffix(buf, &tags);
                         const emit_len = utf8SafeLen(buf[0 .. buf.len - keep]);
                         if (emit_len == 0) break;
-                        try on_event(ctx, .{ .kind = .thinking, .data = buf[0..emit_len] });
+                        try on_event(ctx, .{ .kind = .thinking, .data = try self.clean(buf[0..emit_len]) });
                         std.mem.copyForwards(u8, buf[0 .. buf.len - emit_len], buf[emit_len..]);
                         self.pending.items.len -= emit_len;
                     }
@@ -152,7 +173,7 @@ pub const StreamDecoder = struct {
                         std.mem.copyForwards(u8, buf[0 .. buf.len - skip], buf[skip..]);
                         self.pending.items.len -= skip;
                         const trimmed = std.mem.trim(u8, self.tool_buf.items, " \t\r\n");
-                        try on_event(ctx, .{ .kind = .tool_call, .data = trimmed });
+                        try on_event(ctx, .{ .kind = .tool_call, .data = try self.clean(trimmed) });
                         self.tool_buf.clearRetainingCapacity();
                         self.mode = .text;
                     } else {
@@ -176,7 +197,7 @@ pub const StreamDecoder = struct {
             .tool_call => .tool_call,
             else => .text,
         };
-        try on_event(ctx, .{ .kind = kind, .data = self.pending.items });
+        try on_event(ctx, .{ .kind = kind, .data = try self.clean(self.pending.items) });
         self.pending.clearRetainingCapacity();
     }
 };
@@ -261,4 +282,21 @@ test "StreamDecoder: split UTF-8, <think>, multi-<tool_call>, and stop tag fuzz"
             try std.testing.expectEqualStrings("", col.text.items);
         }
     }
+}
+
+test "StreamDecoder: a reply cut inside a character flushes U+FFFD, not raw bytes" {
+    const C = struct {
+        out: std.ArrayList(u8) = .empty,
+        fn cb(self: *@This(), ev: Event) !void {
+            try self.out.appendSlice(std.testing.allocator, ev.data);
+        }
+    };
+    var c: C = .{};
+    defer c.out.deinit(std.testing.allocator);
+    var d = StreamDecoder.init(std.testing.allocator);
+    defer d.deinit();
+    try d.feed("ok \xf0\x9f", &c, C.cb);
+    try d.flush(&c, C.cb);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(c.out.items));
+    try std.testing.expectEqualStrings("ok \u{fffd}\u{fffd}", c.out.items);
 }
