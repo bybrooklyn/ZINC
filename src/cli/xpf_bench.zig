@@ -97,10 +97,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
 }
 
 /// Skewed routing, one popularity for every chunk (xsim_gen's global shape, rank^-0.3
-/// exp(-rank/60) over a random order): the auto share in id order (today) against ranked
-/// by the chunk before (xpf adapt; a prompt whose chunks route alike, the best case).
+/// exp(-rank/60) over a random order; ZINC_XPF_BENCH_SKEW=D: exp(-rank/D), 30 routes 66%
+/// of the experts at 512 tokens, the real 32K prompt 68%): the auto share in id order
+/// (today) against ranked by the chunk before (xpf adapt; a prompt whose chunks route
+/// alike, the best case), then that with skip (late pieces copy only routed experts).
 fn hotCold(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
     const t512: f64 = if (std.c.getenv("ZINC_XPF_BENCH_TRUNK")) |v| std.fmt.parseFloat(f64, std.mem.span(v)) catch 3 else 3;
+    const dk: ?f32 = if (std.c.getenv("ZINC_XPF_BENCH_SKEW")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch null else null;
     var p: [E]f32 = undefined;
     var perm: [E]u16 = undefined;
     for (&perm, 0..) |*v, i| v.* = @intCast(i);
@@ -108,38 +111,35 @@ fn hotCold(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
     var sum: f32 = 0;
     for (perm, 1..) |e, rk| {
         const x: f32 = @floatFromInt(rk);
-        p[e] = std.math.pow(f32, x, -0.3) * @exp(-x / 60);
+        p[e] = if (dk) |d| @exp(-x / d) else std.math.pow(f32, x, -0.3) * @exp(-x / 60);
         sum += p[e];
     }
     var top: f32 = 0;
     for (perm[0 .. E / 4]) |e| top += p[e] / sum;
-    try out.print("  skewed routing (busiest quarter {d:.0}% of choices), auto share; tokens, eg and tok/s (a layer's copy alone): id order, hottest first by the chunk before, the faster a layer (auto):\n", .{100 * top});
+    try out.print("  skewed routing (busiest quarter {d:.0}% of choices), auto share; tokens, experts routed, then eg, tok/s and MB copied a layer: id order, hottest first by the chunk before, the faster a layer (auto), auto with skip:\n", .{100 * top});
     for ([_]usize{ N / 4, N / 2, N }) |n| {
         const b = try skewed(r.gpa, rnd, n, &p);
         const trunk = t512 * @as(f64, @floatFromInt(n)) / 512;
-        try out.print("    {d:>6}", .{n});
-        for ([_]bool{ false, true, true }, [_]@import("../engine/xpf_cost.zig").Order{ .id, .hot, .auto }) |ad, od| {
+        var used: usize = 0;
+        for (0..E) |e| used += @intFromBool(b.start[e + 1] > b.start[e]);
+        try out.print("    {d:>6} {d:>3}", .{ n, used });
+        for ([_]bool{ false, true, true, true }, [_]@import("../engine/xpf_cost.zig").Order{ .id, .hot, .auto, .auto }, 0..) |ad, od, vi| {
             var o = xpf.Opts.fromEnv() orelse xpf.Opts{};
             o.cpu = null;
             o.adapt = ad;
             o.order = od;
+            o.skip = vi == 3;
             const x = try xpf.XPf.init(r.gpa, r.gpu, r.io, &r.layers, E, H, I, K, N, o) orelse {
                 _ = try refused(out);
                 return;
             };
             defer x.deinit();
-            _ = try chunkMs(r, x, &b, n, trunk); // (adapt learns the chunk)
+            _ = try chunkMs(r, x, &b, n, trunk); // (adapt learns the chunk, skip the gaps)
             var best: f64 = 1e9;
-            for (0..2) |_| best = @min(best, try chunkMs(r, x, &b, n, trunk));
-            // the copies alone, a layer (runs of adjacent experts: one call a span each)
-            const t0 = Gpu.now();
-            for (0..L * x.ppl) |g| {
-                if (x.stager) |st| if (g >= 32) try st.wait(@intCast(g - 32));
-                try x.issue(g);
-            }
-            if (x.stager) |st| try st.wait(@intCast(L * x.ppl - 1));
-            try B.syncStream(x.copy);
-            try out.print("  {d:>3} {d:>7.0} (copy {d:.1} ms)", .{ x.eg, tps(n, best), ms(t0) / L });
+            const c0 = x.copied;
+            for (0..3) |_| best = @min(best, try chunkMs(r, x, &b, n, trunk));
+            const mb = @as(f64, @floatFromInt(x.copied - c0)) / 3e6 / L;
+            try out.print("  {d:>3} {d:>7.0} {d:>4.0}", .{ x.eg, tps(n, best), mb });
         }
         try out.writeAll("\n");
         try out.flush();

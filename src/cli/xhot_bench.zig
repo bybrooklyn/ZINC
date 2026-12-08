@@ -2,7 +2,8 @@
 //! model, no GPU; traces from ZINC_ROUTE_TRACE or `zn bench xcache --gen`.
 //!   --out P.zxh TRACE...   a profile (prefill records; every record if a trace has none)
 //!   --check A B            does A's hotness hold on B? the CPU's share of B's choices
-//!   --gain B [--from A | --profile P]   modelled ms a chunk, id order vs hottest first
+//!   --gain B [--from A | --profile P]   modelled ms a chunk, id order vs hottest first vs
+//!     skip (ZINC_XPF_SKIP: late pieces copy only routed experts)
 //! [--window N] chunk for --check (512); ZINC_XPF_COST sets the rates (xpf_cost.zig).
 const std = @import("std");
 const rt = @import("../engine/route_trace.zig");
@@ -164,7 +165,8 @@ fn check(a: std.mem.Allocator, ta: *const rt.Trace, tb: *const rt.Trace, window:
 
 /// Modelled ms of a chunk's streamed-expert layers on B's chunks: id order with eg from
 /// uniform shares (today); hottest first by the profile alone; as xpf runs it (profile and
-/// the chunk before, each layer in its faster order).
+/// the chunk before, each layer in its faster order); that with skip (early pieces by the
+/// modelled trunk, late ones only their routed experts).
 fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std.Io.Writer) !void {
     const L = tb.layers;
     const E = tb.experts;
@@ -193,15 +195,18 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
     const asc = try a.alloc(f32, L * E); // as xpf: shares by id and rank
     const ark = try a.alloc(u16, L * E);
     const sc = try a.alloc(u32, E);
+    const pl = try a.alloc(u16, E); // skip: places
+    const mp = try a.alloc(f32, E);
     for ([_]f64{ base.trunk_us, 3.8 }, 0..) |tu, pass| {
         if (pass == 1 and tu == base.trunk_us) break;
         var c = base;
         c.trunk_us = tu;
-        try out.print("modelled, {d} layers, trunk {d:.1} us a token; eg and ms a chunk: id order (today), hottest first by the profile, as xpf runs (profile, chunk before, faster order a layer)\n", .{ L, tu });
+        try out.print("modelled, {d} layers, trunk {d:.1} us a token; eg and ms a chunk: id order (today), hottest first by the profile, as xpf runs (profile, chunk before, faster order a layer), that with skip; experts routed in a chunk\n", .{ L, tu });
         for ([_]usize{ 256, 512, 1024, 2048, 4096 }) |n| {
             const eu = xc.pick(c, s, uni, idl, n, 32, .id);
             const ep = xc.pick(c, s, psc, prk, n, 32, .hot);
-            var t = [3]f64{ 0, 0, 0 };
+            var t = [4]f64{ 0, 0, 0, 0 };
+            var routed: f64 = 0;
             var hot: usize = 0;
             var nw: usize = 0;
             const step = n * tb.k;
@@ -226,11 +231,18 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
                     for (mr, pr) |*v, e| v.* = m[e];
                     t[1] += xc.layerMs(c, s, mr, n, ep, xc.runsOf(pr, ep, 32));
                     const ar = ark[l * E ..][0..E];
-                    if (xc.layerBest(c, s, asc[l * E ..][0..E], ar, n, ea, 32, .auto).hot) {
+                    const lh = xc.layerBest(c, s, asc[l * E ..][0..E], ar, n, ea, 32, .auto).hot;
+                    if (lh) {
                         for (mr, ar) |*v, e| v.* = m[e];
                         t[2] += xc.layerMs(c, s, mr, n, ea, xc.runsOf(ar, ea, 32));
                         hot += 1;
                     } else t[2] += xc.layerMs(c, s, m, n, ea, (ea + 31) / 32);
+                    const early = @min(ea, 32 * xc.earlyPieces(c, s, n, ea, 32, null));
+                    if (lh) xhot.split(ar, early, ea, pl) else for (pl, 0..) |*v, e| v.* = @intCast(e);
+                    for (mp, pl) |*v, e| v.* = m[e];
+                    const rs = xc.runsSkip(pl, mp, early, ea, 32);
+                    t[3] += xc.layerSkipMs(c, s, mp, n, ea, early, 32, rs[0], rs[1]);
+                    for (cw) |v| routed += @floatFromInt(@intFromBool(v > 0));
                     @memcpy(prev[l * E ..][0..E], cw);
                 }
                 nw += 1;
@@ -240,7 +252,8 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
                 continue;
             }
             const f: f64 = @floatFromInt(nw);
-            try out.print("  {d:>5}  {d:>3} {d:>7.1}   {d:>3} {d:>7.1} ({d:>5.1}%)   {d:>7.1} ({d:>5.1}%, {d:.0}% of layers hottest first)\n", .{ n, eu, t[0] / f, ep, t[1] / f, 100 * (t[0] - t[1]) / t[0], t[2] / f, 100 * (t[0] - t[2]) / t[0], 100 * @as(f64, @floatFromInt(hot)) / f / @as(f64, @floatFromInt(L)) });
+            const fl = f * @as(f64, @floatFromInt(L));
+            try out.print("  {d:>5}  {d:>3} {d:>7.1}   {d:>3} {d:>7.1} ({d:>5.1}%)   {d:>7.1} ({d:>5.1}%, {d:.0}% of layers hottest first)   {d:>7.1} ({d:>5.1}%)   {d:.0}%\n", .{ n, eu, t[0] / f, ep, t[1] / f, 100 * (t[0] - t[1]) / t[0], t[2] / f, 100 * (t[0] - t[2]) / t[0], 100 * @as(f64, @floatFromInt(hot)) / fl, t[3] / f, 100 * (t[0] - t[3]) / t[0], 100 * routed / fl / @as(f64, @floatFromInt(E)) });
         }
     }
     try out.writeAll("(every layer as a GDN layer; attention layers hide more of the copy)\n");
