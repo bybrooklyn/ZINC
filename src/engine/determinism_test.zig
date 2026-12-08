@@ -112,6 +112,7 @@ pub var resident_mask: u64 = 0; // these layers' experts in VRAM (defer_test.zig
 pub var last_dfr: [3]u64 = .{ 0, 0, 0 };
 /// The last run's GPU-routed layers and, of them, those with every expert cached (xroute.zig).
 pub var last_xr: [2]u64 = .{ 0, 0 };
+pub var last_xr_made = false;
 pub var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
 /// Expert deferral for run's device step (defer_test.zig).
 pub var dfr: ?struct { k: usize, minw: f32 = 0, threads: usize = 0, same: bool = false } = null;
@@ -173,6 +174,7 @@ pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![
         s.* = .{ d.xc.?.s.hits, d.xc.?.s.fills };
     };
     last_xr = if (dev) |d| if (d.xr) |r| .{ r.routed, r.all_hit } else .{ 0, 0 } else .{ 0, 0 };
+    last_xr_made = if (dev) |d| d.xr != null else false;
     return out;
 }
 

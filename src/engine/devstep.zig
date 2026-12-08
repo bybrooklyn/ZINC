@@ -579,6 +579,9 @@ pub const Dev = struct {
         if (!xroute.on or d.xr_off or cpu_route or serial_shared or d.dfr != null or @import("handoff.zig").sync or hal.metal) return null;
         if (st.trace != null or route_trace.on() or st.route_hist != null or st.min_expert_w != 0) return null;
         if (x.s.o.policy != .lfu or d.pinned[0].host_ptr == null or d.pinned[1].host_ptr == null) return null;
+        // slots to look up, for this model's layers (an MTP head's cache is one resident layer)
+        if (x.quota == 0 or x.layers != model.layers.len or x.experts != model.cfg.num_experts) return null;
+        try d.gpu.segEnd(); // its allocations sync the stream: no capture may be open
         if (d.xr == null) d.xr = xroute.XRoute.init(d.gpa, d.gpu, model.layers.len, model.cfg.num_experts) catch |e| {
             std.debug.print("gpu routing: {s}, on the CPU instead\n", .{@errorName(e)});
             d.xr_off = true;

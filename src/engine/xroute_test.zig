@@ -174,3 +174,18 @@ test "with the attention core on the GPU too, GPU routing still decodes as the C
     const n = try same(&w, gpu, null, 6);
     try t.expect(n[0] > 0 and n[1] > 0);
 }
+
+test "a cache of resident layers only (an MTP head's) makes no GPU routing" {
+    const gpa = t.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: det.Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    det.resident_mask = 0b101;
+    defer det.resident_mask = 0;
+    const n = try same(&w, gpu, null, 0);
+    try t.expectEqual(@as(u64, 0), n[0]);
+    try t.expect(!det.last_xr_made); // nothing allocated mid-step (the head's fused step)
+}
