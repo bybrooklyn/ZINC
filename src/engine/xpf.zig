@@ -535,7 +535,12 @@ pub const XPf = struct {
     }
 
     fn fill(x: *XPf) !void {
-        while (x.issued < x.cur + x.R and !x.waits(x.issued)) : (x.issued += 1) {
+        return x.fillTo(std.math.maxInt(u64));
+    }
+
+    /// Copies queued up to piece `end` at most.
+    fn fillTo(x: *XPf, end: u64) !void {
+        while (x.issued < @min(end, x.cur + x.R) and !x.waits(x.issued)) : (x.issued += 1) {
             if (!x.skip_copy) try x.issue(x.issued);
         }
     }
@@ -608,7 +613,7 @@ pub const XPf = struct {
             try gpu.segEnd();
             try B.recordEvent(x.ev_beg[ix], gpu.stream);
             x.from_ix = x.last_ix;
-            try x.fill();
+            try x.fillTo(x.known[1]); // (the next layer's early pieces go between its kernels)
         }
         // tables: work items, order (the GPU's slots by place), inv (slot -> its index
         // there, ~0 on the CPU), wts
