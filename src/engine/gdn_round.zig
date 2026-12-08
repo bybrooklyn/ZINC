@@ -3,7 +3,9 @@
 //! the pass runs every node, a chain or branches from the round's start, from the base
 //! state read only (each head on a scratch copy); keep replays the kept rows in place
 //! from their saved projections with gdn.core, so the state is sequential decoding's to
-//! the bit. A rejected round leaves nothing to undo. ZINC_GDN_SNAP=1: the old copies.
+//! the bit. Each layer's scratch then holds the last branch's end state, so keeping that
+//! branch whole is one copy instead. A rejected round leaves nothing to undo.
+//! ZINC_GDN_SNAP=1: the old copies.
 const std = @import("std");
 const gdn = @import("gdn.zig");
 const Config = @import("config.zig").Config;
@@ -20,21 +22,21 @@ pub fn old() bool {
 
 pub const max_segs = 8;
 
-/// A layer's projections for the round's rows: [cap][cd], [cap][vd], [cap][nv] twice.
-const Rows = struct { raw: []f32, z: []f32, a: []f32, b: []f32 };
+/// A layer's projections for the round's rows ([cap][cd], [cap][vd], [cap][nv] twice) and
+/// its heads' scratch state [nv][dk][dv] (the last branch's end after the pass).
+const Rows = struct { raw: []f32, z: []f32, a: []f32, b: []f32, s: []f32 };
 
 pub const Round = struct {
     arena: std.heap.ArenaAllocator,
     cap: usize,
     layers: []?Rows,
     qkv: []f32, // [cap][cd] each node's conv output
-    s: []f32, // [nv][dk][dv] the heads' scratch state
     seg_len: [max_segs]usize = @splat(0),
     n_segs: usize = 0,
     n: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, c: *const Config, nlayers: []const bool, cap: usize) !Round {
-        var r: Round = .{ .arena = .init(gpa), .cap = cap, .layers = &.{}, .qkv = &.{}, .s = &.{} };
+        var r: Round = .{ .arena = .init(gpa), .cap = cap, .layers = &.{}, .qkv = &.{} };
         errdefer r.arena.deinit();
         const a = r.arena.allocator();
         const vd = c.num_v_heads * c.v_head_dim;
@@ -46,9 +48,9 @@ pub const Round = struct {
             .z = try a.alloc(f32, cap * vd),
             .a = try a.alloc(f32, cap * nv),
             .b = try a.alloc(f32, cap * nv),
+            .s = try a.alloc(f32, nv * c.k_head_dim * c.v_head_dim),
         } else null;
         r.qkv = try a.alloc(f32, cap * cd);
-        r.s = try a.alloc(f32, nv * c.k_head_dim * c.v_head_dim);
         return r;
     }
 
@@ -112,6 +114,7 @@ pub const Round = struct {
         }
         const Ctx = struct {
             r: *Round,
+            s: []f32,
             c: *const Config,
             g: *const gdn.Gdn,
             base: []const f32,
@@ -130,16 +133,16 @@ pub const Round = struct {
                 var buf: [gdn.max_dv]f32 = undefined;
                 var t: usize = 0;
                 for (x.r.seg_len[0..x.r.n_segs]) |len| {
-                    @memcpy(x.r.s[h * hs ..][0..hs], x.base[h * hs ..][0..hs]);
+                    @memcpy(x.s[h * hs ..][0..hs], x.base[h * hs ..][0..hs]);
                     for (0..len) |_| {
                         const q = x.r.qkv[t * cdim ..][0..cdim];
-                        gdn.head(cc, x.g, x.r.s, h, q[0..key_dim], q[key_dim .. 2 * key_dim], q[2 * key_dim ..], x.z[t * vdim ..][0..vdim], x.a[t * nvh ..][0..nvh], x.b[t * nvh ..][0..nvh], x.o[t * vdim ..][0..vdim], buf[0..cc.v_head_dim]);
+                        gdn.head(cc, x.g, x.s, h, q[0..key_dim], q[key_dim .. 2 * key_dim], q[2 * key_dim ..], x.z[t * vdim ..][0..vdim], x.a[t * nvh ..][0..nvh], x.b[t * nvh ..][0..nvh], x.o[t * vdim ..][0..vdim], buf[0..cc.v_head_dim]);
                         t += 1;
                     }
                 }
             }
         };
-        var ctx: Ctx = .{ .r = r, .c = c, .g = g, .base = gs.s, .z = z, .a = a, .b = b, .o = o };
+        var ctx: Ctx = .{ .r = r, .s = sv.s, .c = c, .g = g, .base = gs.s, .z = z, .a = a, .b = b, .o = o };
         if (pool) |pl| pl.run(nv, &ctx, Ctx.work) else for (0..nv) |h| Ctx.work(&ctx, h);
     }
 
@@ -151,8 +154,19 @@ pub const Round = struct {
         const vd = nv * c.v_head_dim;
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
         const o0 = r.segOff(si);
+        const whole = si + 1 == r.n_segs and n == r.seg_len[si];
+        const K = c.conv_kernel;
         for (layers, st_layers, r.layers) |*layer, *ls, sv| {
             const x = sv orelse continue;
+            if (whole) { // the pass's end state, and the history as core leaves it
+                const gs = &ls.gdn.?;
+                @memcpy(gs.s, x.s);
+                if (K > 1) for (o0..o0 + n) |t| {
+                    std.mem.copyForwards(f32, gs.hist[0 .. (K - 2) * cd], gs.hist[cd..]);
+                    @memcpy(gs.hist[(K - 2) * cd ..], x.raw[t * cd ..][0..cd]);
+                };
+                continue;
+            }
             for (o0..o0 + n) |t| gdn.core(c, pool, &layer.gdn.?, &ls.gdn.?, x.raw[t * cd ..][0..cd], x.z[t * vd ..][0..vd], x.a[t * nv ..][0..nv], x.b[t * nv ..][0..nv], qkv[0..cd], delta, o[0..vd]);
         }
     }
@@ -177,4 +191,5 @@ pub fn commitChain(r: *Round, m: anytype, st: anytype, n: usize) void {
 
 test {
     _ = @import("gdn_round_test.zig");
+    _ = @import("gdn_round_bench.zig");
 }
