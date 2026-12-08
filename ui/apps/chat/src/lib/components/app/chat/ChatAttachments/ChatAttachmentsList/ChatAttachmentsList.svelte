@@ -1,19 +1,12 @@
 <script lang="ts">
-	import {
-		ChatAttachmentsListItem,
-		DialogChatAttachmentsPreview,
-		DialogMcpResourcePreview,
-		ScrollCarousel
-	} from '#lib/components/app/index.ts';
+	import { ChatAttachmentsListItem, ScrollCarousel } from '#lib/components/app/index.ts';
 	import { ScrollCarouselVariant } from '#lib/enums/index.ts';
-	import { mediaGalleryStore } from '#lib/stores/index.ts';
-	import type { DatabaseMessageExtraMcpResource } from '#lib/types/index.ts';
-	import {
-		getAttachmentDisplayItems,
-		isMcpPrompt,
-		isMcpResource,
-		isMediaExtra
-	} from '#lib/utils/index.ts';
+	import type {
+		ChatAttachmentDisplayItem,
+		ChatUploadedFile,
+		DatabaseMessageExtra
+	} from '#lib/types/index.ts';
+	import { getAttachmentDisplayItems } from '#lib/utils/index.ts';
 	import type { Snippet } from 'svelte';
 
 	interface Props {
@@ -31,19 +24,13 @@
 		imageWidth?: string;
 		// Limit display to single row with "+ X more" button
 		limitToSingleRow?: boolean;
-		// For vision modality check
-		activeModelId?: string;
-		/** A message's attachments: media opens the conversation's slideshow at it */
-		conversationGallery?: boolean;
 		/** Rendered before the attachments, e.g. the chat form's system message */
 		leading?: Snippet;
 	}
 
 	let {
-		activeModelId,
 		attachments = [],
 		class: className = '',
-		conversationGallery = false,
 		// Default to small size for form previews
 		imageClass = '',
 		imageHeight = 'h-24',
@@ -57,35 +44,8 @@
 	}: Props = $props();
 
 	let carouselRef: ScrollCarousel | undefined = $state();
-	let mcpResourcePreviewOpen = $state(false);
-	let mcpResourcePreviewExtra = $state<DatabaseMessageExtraMcpResource | null>(null);
-	let previewFocusIndex = $state(0);
-	let viewAllDialogOpen = $state(false);
 
 	let displayItems = $derived(getAttachmentDisplayItems({ attachments, uploadedFiles }));
-
-	function openPreview(item: ChatAttachmentDisplayItem, event?: MouseEvent) {
-		event?.stopPropagation();
-		event?.preventDefault();
-
-		if (conversationGallery && item.attachment && isMediaExtra(item.attachment)) {
-			mediaGalleryStore.show(item.attachment);
-
-			return;
-		}
-
-		// Find the index of the clicked item among non-MCP attachments
-		const nonMcpItems = displayItems.filter((i) => !isMcpPrompt(i) && !isMcpResource(i));
-		const index = nonMcpItems.findIndex((i) => i.id === item.id);
-
-		previewFocusIndex = index >= 0 ? index : 0;
-		viewAllDialogOpen = true;
-	}
-
-	function openMcpResourcePreview(extra: DatabaseMessageExtraMcpResource) {
-		mcpResourcePreviewExtra = extra;
-		mcpResourcePreviewOpen = true;
-	}
 
 	$effect(() => {
 		if (carouselRef && displayItems.length) {
@@ -102,8 +62,6 @@
 		{item}
 		{limitToSingleRow}
 		{onFileRemove}
-		onMcpResourcePreview={openMcpResourcePreview}
-		onPreview={(i: ChatAttachmentDisplayItem, event?: MouseEvent) => openPreview(i, event)}
 		{readonly}
 	/>
 {/snippet}
@@ -128,16 +86,4 @@
 			</div>
 		{/if}
 	</div>
-{/if}
-
-<DialogChatAttachmentsPreview
-	bind:open={viewAllDialogOpen}
-	{activeModelId}
-	{attachments}
-	{previewFocusIndex}
-	{uploadedFiles}
-/>
-
-{#if mcpResourcePreviewExtra}
-	<DialogMcpResourcePreview bind:open={mcpResourcePreviewOpen} extra={mcpResourcePreviewExtra} />
 {/if}

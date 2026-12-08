@@ -4,12 +4,10 @@
 	import ChatScreenGreeting from './ChatScreenGreeting.svelte';
 	import ChatScreenMobileHeader from './ChatScreenMobileHeader.svelte';
 	import {
-		ChatFormContextGauge,
 		ChatMessages,
 		ChatScreenDragOverlay,
 		ChatScreenForm,
 		ChatScreenServerError,
-		ChatScreenStreamResumeStatus,
 		ServerLoadingSplash
 	} from '#lib/components/app/index.ts';
 	import {
@@ -27,10 +25,8 @@
 		ROUTES
 	} from '#lib/constants/index.ts';
 	import { MessageRole } from '#lib/enums/index.ts';
-	import { useChatScreenActiveModel } from '#lib/hooks/use-chat-screen-active-model.svelte.ts';
 	import { useChatScreenDragAndDrop } from '#lib/hooks/use-chat-screen-drag-and-drop.svelte.ts';
 	import { useChatScreenFileUpload } from '#lib/hooks/use-chat-screen-file-upload.svelte.ts';
-	import { useShowContextGauge } from '#lib/hooks/use-context-gauge.svelte.ts';
 	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
 	import { createStickToBottom } from '#lib/hooks/use-stick-to-bottom.svelte.ts';
 	import {
@@ -41,7 +37,7 @@
 		settingsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
-	import { parseFilesToMessageExtras } from '#lib/utils/browser-only.ts';
+	import type { ChatUploadedFile } from '#lib/types/index.ts';
 	import { disableScrollHandling, onNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 	import { tick, untrack } from 'svelte';
@@ -49,9 +45,7 @@
 
 	let { showCenteredEmpty = false } = $props();
 
-	let emptyFileNames = $state<string[]>([]);
 	let showDeleteDialog = $state(false);
-	let showEmptyFileDialog = $state(false);
 	let isEmpty = $derived(
 		showCenteredEmpty && conversationsStore.activeMessages.length === 0 && !chatStore.isLoading
 	);
@@ -84,17 +78,8 @@
 	// The page is the scroller: it follows new content while the reader sits at
 	// the bottom, and otherwise leaves their position alone.
 	const stick = createStickToBottom();
-	const showContextGauge = useShowContextGauge();
 	let stickPin: HTMLDivElement | undefined = $state();
-	const activeModel = useChatScreenActiveModel();
-	const fileUpload = useChatScreenFileUpload({
-		activeModelId: () => activeModel.activeModelId,
-		capabilities: () => ({
-			hasAudio: activeModel.hasAudioModality,
-			hasVideo: activeModel.hasVideoModality,
-			hasVision: activeModel.hasVisionModality
-		})
-	});
+	const fileUpload = useChatScreenFileUpload();
 	const dragAndDrop = useChatScreenDragAndDrop({
 		onDrop: fileUpload.handleFileUpload
 	});
@@ -129,26 +114,6 @@
 	}
 
 	async function sendMessage(message: string, files?: ChatUploadedFile[]): Promise<boolean> {
-		const plainFiles = files ? $state.snapshot(files) : undefined;
-		const result = plainFiles
-			? await parseFilesToMessageExtras(plainFiles, activeModel.activeModelId ?? undefined)
-			: undefined;
-
-		if (result?.emptyFiles && result.emptyFiles.length > 0) {
-			emptyFileNames = result.emptyFiles;
-			showEmptyFileDialog = true;
-
-			if (files) {
-				const emptyFileNamesSet = new Set(result.emptyFiles);
-
-				fileUpload.uploadedFiles = fileUpload.uploadedFiles.filter(
-					(file) => !emptyFileNamesSet.has(file.name)
-				);
-			}
-
-			return false;
-		}
-
 		// Sending glides to the bottom; a new conversation's first message lands at the top instead
 		const sendLanding = conversationsStore.activeConversation ? null : { id: null };
 
@@ -160,7 +125,7 @@
 		}
 
 		try {
-			await chatStore.sendMessage(message, result?.extras);
+			await chatStore.sendMessage(message, files ? $state.snapshot(files) : []);
 		} finally {
 			// the send ended without its message landing (it failed or was aborted)
 			if (sendLanding && landing === sendLanding) {
@@ -337,25 +302,12 @@
 		ondrop={dragAndDrop.dragHandlers.drop}
 		role="main"
 	>
-		<!-- a phone pins the gauge to the top right, across from the menu toggle; like the toggle,
-		     it steps aside while the expanded chat form covers the screen and its collapse key -->
-		{#if deviceStore.isMobile && showContextGauge.current && !uiStore.isComposerExpanded}
-			<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
-				<ChatFormContextGauge
-					class="sidebar-reveal-pin-top fixed top-(--corner-control-top) right-4 z-20"
-					corner
-				/>
-			</div>
-		{/if}
-
 		<!-- a phone's chat shows its title and working directory between the corner keys; a new
 		     chat has neither yet, and offers the directory in the + menu instead. Like the keys,
 		     it steps aside while the expanded chat form covers the screen -->
 		{#if deviceStore.isMobile && page.params.id && !uiStore.isComposerExpanded}
 			<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
-				<ChatScreenMobileHeader
-					onWorkingDirectoryClick={() => chatScreenForm?.openWorkingDirectoryPicker()}
-				/>
+				<ChatScreenMobileHeader />
 			</div>
 		{/if}
 
@@ -408,10 +360,6 @@
 
 			<ChatScreenServerError />
 
-			{#if page.params.id}
-				<ChatScreenStreamResumeStatus />
-			{/if}
-
 			<div class="pointer-events-none flex flex-col gap-6 items-center w-full">
 				{#if stick.farFromBottom && page.route.id === ROUTES.CHAT && page.params.id}
 					<ChatScreenActionScrollDown onclick={() => stick.scrollToBottom('smooth')} />
@@ -422,7 +370,7 @@
 				bind:this={chatScreenForm}
 				bind:uploadedFiles={fileUpload.uploadedFiles}
 				class="pointer-events-auto conversation-chat-form"
-				disabled={hasPropsError || chatStore.isEditing()}
+				disabled={hasPropsError}
 				isLoading={isCurrentConversationLoading}
 				onFileRemove={fileUpload.handleFileRemove}
 				onFileUpload={fileUpload.handleFileUpload}
@@ -435,10 +383,7 @@
 
 <ChatScreenDialogsAndAlerts
 	{activeErrorDialog}
-	{emptyFileNames}
-	{fileUpload}
 	{handleDeleteConfirm}
 	{handleErrorDialogOpenChange}
 	{showDeleteDialog}
-	{showEmptyFileDialog}
 />

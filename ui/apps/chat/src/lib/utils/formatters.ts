@@ -8,8 +8,6 @@ import {
 	SHORT_DURATION_THRESHOLD
 } from '#lib/constants/index.ts';
 
-export { formatParameters } from '@ggml-org/llama-ui/models';
-
 /**
  * A speed in tokens per second. A run generating text is read to its decimal; reading a prompt runs
  * orders faster, where a decimal is one more digit of noise. The unit is the caller's (STATS_UNITS).

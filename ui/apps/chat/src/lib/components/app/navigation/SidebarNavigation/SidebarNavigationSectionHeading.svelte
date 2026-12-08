@@ -1,13 +1,10 @@
 <script lang="ts">
 	import { ChevronDown } from '@lucide/svelte';
 	import { TruncatedText } from '#lib/components/app/index.ts';
-	import { sidebarDragStore } from '#lib/stores/index.ts';
 	import type { Component, Snippet } from 'svelte';
 
 	interface Props {
 		class?: string;
-		/** Section id the heading drags its section by. */
-		dragId: string;
 		/** Keeps the heading lit, e.g. while its menu is open. */
 		highlighted?: boolean;
 		icon?: Component;
@@ -20,7 +17,6 @@
 
 	let {
 		class: className = '',
-		dragId,
 		highlighted = false,
 		icon: Icon,
 		label,
@@ -34,7 +30,6 @@
      follows the title, not the far end, as it folds what the title names. It
      shows on hover, and stays while the section is folded so a folded
      section still reads as one -->
-<!-- dragging the title moves the whole section among the others -->
 <div
 	class="group/heading flex h-8 min-w-0 shrink-0 items-center gap-0.5 pr-1 text-body-sm font-semibold text-foreground max-md:h-9 max-md:text-body max-md:font-medium max-md:text-muted-foreground {highlighted
 		? 'text-foreground'
@@ -44,7 +39,6 @@
 		aria-expanded={open}
 		class="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-md pl-2 text-left max-md:pl-3.5 transition-colors hover:text-foreground"
 		onclick={onToggle}
-		onpointerdown={(event) => sidebarDragStore.pressSection(event, dragId)}
 		type="button"
 	>
 		{#if Icon}

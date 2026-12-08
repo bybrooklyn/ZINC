@@ -1,9 +1,3 @@
-/**
- * Unified exports for all type definitions
- * Import types from '#lib/types/index.ts' for cleaner imports
- */
-
-// API types
 export type {
 	ApiChatMessageContentPart,
 	ApiContextSizeError,
@@ -34,23 +28,6 @@ export type {
 	AudioInputFormat,
 	ApiStreamSession
 } from './api';
-
-// HuggingFace types
-export type {
-	HfCatalogBuild,
-	HfCatalogEntry,
-	HfCatalogSize,
-	HfModelCardData,
-	HfModelDetailInfo,
-	HfModelGguf,
-	HfModelInfo,
-	HfModelSearchParams,
-	HfMmprojEncoders,
-	HfModelSibling,
-	HfModelSiblingRef
-} from './huggingface';
-
-// Chat types
 export type {
 	AttachmentMenuItem,
 	ChatUploadedFile,
@@ -81,8 +58,6 @@ export type {
 	ChatFormCommand,
 	ChatCommandsOptions
 } from './chat.d';
-
-// Database types
 export type {
 	McpServerOverride,
 	DatabaseConversation,
@@ -96,33 +71,11 @@ export type {
 	DatabaseMessageExtraTextFile,
 	DatabaseMessageExtra,
 	DatabaseMessage,
+	Source,
+	ToolStep,
 	ExportedConversation,
 	ExportedConversations
 } from './database';
-
-// Model types
-export type {
-	ModelCapabilities,
-	ModelModalities,
-	ModelOption,
-	ModelDownloadEntry,
-	ModelDownloadFileProgress,
-	ModelDownloadFilesProgress,
-	ModelLoadProgress,
-	ModelSidecarBadge,
-	ModalityCapabilities
-} from './models';
-
-// Models discover types
-export type {
-	ModelBitDepthRow,
-	ModelCompanionDraft,
-	ModelDownloadEntryState,
-	ModelQuantChip,
-	ModelSelectableFile
-} from './models-discover';
-
-// Settings types
 export type {
 	SettingsConfigValue,
 	SettingsFieldConfig,
@@ -139,8 +92,6 @@ export type {
 	SettingsSection,
 	SettingsTarget
 } from './settings';
-
-// Common types
 export type {
 	KeyValuePair,
 	BinaryDetectionOptions,
@@ -149,90 +100,7 @@ export type {
 	ClipboardAttachment,
 	ParsedClipboardContent
 } from './common';
-
-// MCP types
-export type {
-	ClientCapabilities,
-	ServerCapabilities,
-	Implementation,
-	MCPConnectionLog,
-	MCPServerInfo,
-	MCPCapabilitiesInfo,
-	MCPToolInfo,
-	MCPPromptInfo,
-	MCPPhaseCallback,
-	MCPConnection,
-	HealthCheckState,
-	HealthCheckParams,
-	MCPServerConfig,
-	MCPClientConfig,
-	MCPServerSettingsEntry,
-	MCPServerDisplayInfo,
-	RecommendedMCPServer,
-	MCPToolCall,
-	OpenAIToolDefinition,
-	ServerStatus,
-	ToolCallParams,
-	ToolExecutionResult,
-	ServerToolInfo,
-	Tool,
-	Prompt,
-	GetPromptResult,
-	PromptMessage,
-	MCPResourceAnnotations,
-	MCPResourceIcon,
-	MCPResource,
-	MCPResourceTemplate,
-	MCPTextResourceContent,
-	MCPBlobResourceContent,
-	MCPResourceContent,
-	MCPReadResourceResult,
-	MCPResourceInfo,
-	MCPResourceTemplateInfo,
-	MCPCachedResource,
-	MCPResourceAttachment,
-	MCPResourceSubscription,
-	MCPServerResources
-} from './mcp';
-
-// Group types
-export type { Group } from './groups';
-
-// Search result types
-export type { SearchResult } from './search';
-
-// Glob search types (working-directory / mention pickers)
-export type {
-	GlobEntry,
-	GlobSearchArgs,
-	GlobSearchResult,
-	GlobEntryResult,
-	GlobSearchChildOptions,
-	GlobSearchChildResult
-} from './glob';
-
-// Agentic types
-export type {
-	AgenticConfig,
-	AgenticToolCallPayload,
-	AgenticMessage,
-	AgenticAssistantMessage,
-	AgenticSession,
-	AgenticFlowCallbacks,
-	AgenticFlowOptions,
-	AgenticFlowParams,
-	AgenticFlowResult,
-	SteeringMessage,
-	PendingPermissionRequest,
-	AgenticSection,
-	ToolResultLine,
-	ContinueIntent
-} from './agentic';
-
-// Navigation types
 export type { DesktopIconStripItem, MenuAction } from './navigation';
-
-// Tools types
 export type {
 	BackgroundTask,
 	BackgroundTaskLog,
@@ -247,9 +115,4 @@ export type {
 	WriteFileMeta,
 	WriteFileTitleMeta
 } from './tools';
-
-// Reasoning
 export type { ReasoningEffortLevel } from './reasoning';
-
-// Splash
-export type { SplashDimensions } from './splash';

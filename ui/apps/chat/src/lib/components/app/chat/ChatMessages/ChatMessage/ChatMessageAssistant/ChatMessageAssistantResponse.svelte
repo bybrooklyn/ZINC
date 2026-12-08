@@ -1,86 +1,59 @@
 <script lang="ts">
-	// A basic chat reply: the model's reasoning, if any, and its answer. A reply
-	// that ran the agentic loop renders as an Agent Trace (ChatMessageAgentTrace)
-	// instead, with its tool calls grouped into rows.
-
+	// A reply: the model's reasoning, ZInC's tool steps (one line each, with the approval card in
+	// manual mode), the answer, and the numbered sources under it.
 	import ChatMessageReasoningBlock from '../../ChatMessageReasoningBlock.svelte';
 	import ChatMessageAssistantProcessingInfo from './ChatMessageAssistantProcessingInfo.svelte';
-	import { MarkdownContent } from '#lib/components/app/index.ts';
-	import { REPLY_STATUS_FALLBACK } from '#lib/constants/index.ts';
-	import { AgenticSectionType } from '#lib/enums/index.ts';
-	import { agenticStore, settingsStore } from '#lib/stores/index.ts';
-	import type { AgenticSection, DatabaseMessage } from '#lib/types/index.ts';
-	import {
-		deriveAgenticSections,
-		isSectionExpandedByDefault,
-		showsReplyStatus
-	} from '#lib/utils/index.ts';
+	import { ChatMessageSources, ChatMessageToolSteps, MarkdownContent } from '#lib/components/app/index.ts';
+	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+	import { settingsStore } from '#lib/stores/index.ts';
+	import type { DatabaseMessage } from '#lib/types/index.ts';
 
 	interface Props {
 		message: DatabaseMessage;
+		/** this is the reply streaming now */
 		isStreaming?: boolean;
-		isLastAssistantMessage?: boolean;
-		/**
-		 * What the server is doing while this reply waits on it ( "Processing
-		 * 40%" ), empty while tokens stream, null when the reply is not live.
-		 */
-		statusText?: string | null;
 	}
 
-	let {
-		isLastAssistantMessage = false,
-		isStreaming: isChatStreaming = false,
-		message,
-		statusText = null
-	}: Props = $props();
+	let { isStreaming = false, message }: Props = $props();
 
-	// only the last assistant message is live; the chat-level flag is shared
-	const isStreaming = $derived(isChatStreaming && isLastAssistantMessage);
-
-	let expandedStates: Record<number, boolean> = $state({});
-
-	const showWorkInProgress = $derived(Boolean(settingsStore.config.showWorkInProgress));
-
-	const hasReasoningError = $derived(
-		isLastAssistantMessage ? !!agenticStore.getLastError(message.convId) : false
+	let reasoningOpen = $state<boolean | undefined>(undefined);
+	const showWorkInProgress = $derived(
+		Boolean(settingsStore.config[SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS])
 	);
-
-	const sections = $derived(deriveAgenticSections(message, [], [], isStreaming));
-
-	function isExpanded(index: number, section: AgenticSection): boolean {
-		if (expandedStates[index] !== undefined) return expandedStates[index];
-
-		// a basic reply has no tool sections, so only the thought expands
-		return isSectionExpandedByDefault(section, { showWorkInProgress });
-	}
-
-	function toggleExpanded(index: number, section: AgenticSection) {
-		expandedStates[index] = !isExpanded(index, section);
-	}
-
-	const showStatus = $derived(showsReplyStatus(statusText, sections.at(-1), isStreaming));
+	const reasoning = $derived(message.reasoningContent ?? '');
+	const thinking = $derived(isStreaming && !!reasoning && !message.content);
+	const sources = $derived((message.tools ?? []).flatMap((t) => t.sources ?? []));
+	const waiting = $derived((message.tools ?? []).some((t) => t.waiting || t.ok === undefined));
+	const showStatus = $derived(isStreaming && !message.content && !reasoning && !waiting);
 </script>
 
 <div class="assistant-response">
-	{#each sections as section, index (index)}
-		{#if section.type === AgenticSectionType.TEXT}
-			<div class="assistant-response-text">
-				<MarkdownContent attachments={message?.extra} content={section.content} />
-			</div>
-		{:else if section.type === AgenticSectionType.REASONING || section.type === AgenticSectionType.REASONING_PENDING}
-			<ChatMessageReasoningBlock
-				attachments={message?.extra}
-				{hasReasoningError}
-				{isStreaming}
-				onToggle={() => toggleExpanded(index, section)}
-				open={isExpanded(index, section)}
-				{section}
-			/>
-		{/if}
-	{/each}
+	{#if reasoning}
+		<ChatMessageReasoningBlock
+			attachments={message.extra}
+			isStreaming={thinking}
+			onToggle={() => (reasoningOpen = !(reasoningOpen ?? showWorkInProgress))}
+			open={reasoningOpen ?? showWorkInProgress}
+			section={{ content: reasoning, pending: thinking }}
+		/>
+	{/if}
+
+	{#if message.tools?.length}
+		<ChatMessageToolSteps steps={message.tools} />
+	{/if}
+
+	{#if message.content}
+		<div class="assistant-response-text">
+			<MarkdownContent attachments={message.extra} content={message.content} />
+		</div>
+	{/if}
+
+	{#if sources.length && !isStreaming}
+		<ChatMessageSources {sources} />
+	{/if}
 
 	{#if showStatus}
-		<ChatMessageAssistantProcessingInfo text={statusText || REPLY_STATUS_FALLBACK} />
+		<ChatMessageAssistantProcessingInfo text="Processing…" />
 	{/if}
 </div>
 

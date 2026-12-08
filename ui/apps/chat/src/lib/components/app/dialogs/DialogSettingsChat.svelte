@@ -2,21 +2,19 @@
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import { X } from '@lucide/svelte';
 	import { SettingsChat } from '#lib/components/app/settings/index.ts';
-	import { PANEL_CLOSE_MOBILE_CLASS, SETTINGS_KEYS } from '#lib/constants/index.ts';
-	import { deviceStore, settingsStore } from '#lib/stores/index.ts';
+	import { PANEL_CLOSE_MOBILE_CLASS } from '#lib/constants/index.ts';
+	import { deviceStore } from '#lib/stores/index.ts';
 
 	interface Props {
 		open?: boolean;
 		onOpenChange?: (open: boolean) => void;
 		initialSection?: string;
-		/** The setting to bring into view in that section. */
-		initialKey?: string;
 	}
 
-	let { initialKey, initialSection, onOpenChange, open = $bindable(false) }: Props = $props();
+	let { initialSection, onOpenChange, open = $bindable(false) }: Props = $props();
 
-	// the menu rides the advanced switch, and the dialog widens for it
-	let showMenu = $state(settingsStore.config[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] === true);
+	// the dialog widens for the section menu
+	let showMenu = $state(false);
 
 	const TITLE = 'Settings';
 
@@ -35,7 +33,7 @@
 			: 'md:max-w-180!'} flex flex-col p-0 md:p-6 gap-0"
 		onOpenAutoFocus={(event) => {
 			// a phone keeps its keyboard down; a setting picked in the search takes the focus itself
-			if (deviceStore.isMobile || initialKey) event.preventDefault();
+			if (deviceStore.isMobile) event.preventDefault();
 		}}
 	>
 		<!-- the header keeps the close at the top right, pinned as always; with General alone the
@@ -56,7 +54,6 @@
 		</Dialog.Header>
 
 		<SettingsChat
-			{initialKey}
 			{initialSection}
 			onMenuVisibilityChange={(shown) => (showMenu = shown)}
 			onSectionChange={() => {}}

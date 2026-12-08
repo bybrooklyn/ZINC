@@ -1,6 +1,4 @@
-import { MODEL_ICON } from './icons.constants';
 import {
-	SHORTCUT_MODELS,
 	SHORTCUT_NEW_CHAT,
 	SHORTCUT_SEARCH,
 	SHORTCUT_SETTINGS
@@ -10,7 +8,6 @@ import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants
 import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
-import McpLogo from '#lib/components/app/mcp/McpLogo.svelte';
 import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
@@ -175,18 +172,6 @@ export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 		tooltip: 'New'
 	},
 	{ action: SidebarAction.SEARCH, icon: Search, keys: SHORTCUT_SEARCH, tooltip: 'Search' },
-	{
-		action: SidebarAction.MANAGE_MODELS,
-		activeRouteId: ROUTES.MODELS,
-		icon: MODEL_ICON,
-		keys: SHORTCUT_MODELS,
-		tooltip: 'Models'
-	},
-	{
-		action: SidebarAction.MCP_SERVERS,
-		icon: McpLogo,
-		tooltip: 'MCP'
-	},
 	{
 		action: SidebarAction.SETTINGS,
 		activeRouteId: ROUTES.SETTINGS,

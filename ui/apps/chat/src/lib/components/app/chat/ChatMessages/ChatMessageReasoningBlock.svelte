@@ -1,12 +1,12 @@
 <script lang="ts">
 	import { CollapsibleContentBlock, MarkdownContent } from '#lib/components/app/index.ts';
 	import { REASONING_SCROLL_AT_BOTTOM_THRESHOLD_PX, SETTINGS_KEYS } from '#lib/constants/index.ts';
-	import { AgenticSectionType } from '#lib/enums/index.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
-	import type { AgenticSection, DatabaseMessageExtra } from '#lib/types/index.ts';
+	import type { DatabaseMessageExtra } from '#lib/types/index.ts';
 
 	interface Props {
-		section: AgenticSection;
+		/** ZInC: the reasoning text; pending while it streams */
+		section: { content: string; pending?: boolean; wasInterrupted?: boolean };
 		open: boolean;
 		isStreaming: boolean;
 		hasReasoningError?: boolean;
@@ -34,7 +34,7 @@
 	const REASONING_SUBTITLE_ERROR = 'Error';
 	const REASONING_SUBTITLE_CANCELLED = 'Cancelled';
 
-	const isPending = $derived(section.type === AgenticSectionType.REASONING_PENDING);
+	const isPending = $derived(!!section.pending);
 	const title = $derived(isPending && isStreaming ? REASONING_HEADER_PENDING : REASONING_HEADER);
 	const subtitle = $derived.by(() => {
 		if (isPending && !isStreaming) {

@@ -1,8 +1,6 @@
 <script lang="ts">
 	import ChatMessage from './ChatMessage/ChatMessage.svelte';
-	import { MessageType } from '#lib/enums/index.ts';
-	import { chatStore } from '#lib/stores/index.ts';
-	import type { ChatMessageActions } from '#lib/types/index.ts';
+	import type { ChatMessageActions, DatabaseMessage } from '#lib/types/index.ts';
 
 	interface Props {
 		chatActions: ChatMessageActions;
@@ -12,9 +10,6 @@
 		isLastAssistantMessage?: boolean;
 		isLastUserMessage?: boolean;
 		message: DatabaseMessage;
-		nextAssistantMessage?: DatabaseMessage | null;
-		siblingInfo?: ChatMessageSiblingInfo | null;
-		toolMessages?: DatabaseMessage[];
 	}
 
 	let {
@@ -23,10 +18,7 @@
 		eager = false,
 		isLastAssistantMessage = false,
 		isLastUserMessage = false,
-		message,
-		nextAssistantMessage = null,
-		siblingInfo = null,
-		toolMessages = []
+		message
 	}: Props = $props();
 
 	// A mounted message row is a whole component tree (contexts, effects,
@@ -67,22 +59,11 @@
 		return () => observer.disconnect();
 	});
 
-	// Flows that target a row by id (pending edit) expect the message
-	// component and its effects to exist; mount the target row first
-	$effect(() => {
-		if (chatStore.pendingEditMessageId === message.id) {
-			mounted = true;
-		}
-	});
 </script>
 
 <div
 	bind:this={wrapperEl}
-	class={[
-		'chat-message',
-		eager && 'chat-message--eager',
-		message.isSynthetic && message.type !== MessageType.COMPACTION && 'chat-message--synthetic'
-	]}
+	class={['chat-message', eager && 'chat-message--eager']}
 >
 	{#if shouldMount}
 		<ChatMessage
@@ -91,9 +72,6 @@
 			{isLastAssistantMessage}
 			{isLastUserMessage}
 			{message}
-			{nextAssistantMessage}
-			{siblingInfo}
-			{toolMessages}
 		/>
 	{/if}
 </div>
@@ -108,15 +86,6 @@
 		--chat-message-intrinsic-size: 500px;
 		content-visibility: auto;
 		contain-intrinsic-size: auto var(--chat-message-intrinsic-size);
-	}
-
-	/*
-	 * Synthetic rows (e.g. the working-directory change) are small, so an
-	 * accurate placeholder keeps the injected row from inflating the
-	 * auto-scroll offset; the 500px default is for ordinary bubbles.
-	 */
-	.chat-message--synthetic {
-		--chat-message-intrinsic-size: 40px;
 	}
 
 	/*

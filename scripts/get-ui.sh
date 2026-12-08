@@ -36,7 +36,7 @@ trap 'rm -rf -- "$shim"; if [[ -n "$staging" ]]; then rm -rf -- "$staging"; fi' 
 ln -s "$bun" "$shim/node"
 export PATH="$shim:$PATH"
 
-for package in lib/ui lib/voice lib/harness lib/huggingface lib/demo apps/chat; do
+for package in lib/ui apps/chat; do
     # install again only when the lock file changed
     dir="$ui/$package"
     lock=$(sha1sum "$dir/bun.lock" | cut -d' ' -f1)
@@ -46,7 +46,7 @@ for package in lib/ui lib/voice lib/harness lib/huggingface lib/demo apps/chat; 
     fi
 done
 # --bun: the build's tools (vite, svelte-kit, pwa-assets-generator) run on bun, not Node
-(cd "$ui/apps/chat" && VITE_PUBLIC_AGENTIC=false "$bun" --bun run build)
+(cd "$ui/apps/chat" && "$bun" --bun run build)
 
 parent=$(dirname -- "$destination")
 mkdir -p "$parent"

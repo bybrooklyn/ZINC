@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { CHAT_FORM_RESIZE_MS, CHAT_GREETING_ENTER_DELAY_MS } from '#lib/constants/index.ts';
-	import { serverStore } from '#lib/stores/index.ts';
 
 	interface Props {
 		/** Transparent but still in place, e.g. behind the expanded chat form. */
@@ -63,7 +62,7 @@
 		<h1 class="mb-2 text-heading tracking-tight md:text-display">Hello there</h1>
 
 		<p class="text-muted-foreground md:text-title md:font-normal">
-			{serverStore.props?.modalities?.audio ? 'Record audio, type a message ' : 'Type a message'} or upload
+			Type a message or upload
 			files to get started
 		</p>
 	</div>

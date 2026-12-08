@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { Server } from '@lucide/svelte';
-	import { ServerStatus } from '#lib/components/app/index.ts';
 	import { fade } from 'svelte/transition';
 
 	interface Props {
@@ -26,7 +25,6 @@
 		</div>
 
 		<div class="mt-4">
-			<ServerStatus class="justify-center" />
 		</div>
 	</div>
 </div>

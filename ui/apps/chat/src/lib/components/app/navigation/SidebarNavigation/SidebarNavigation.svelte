@@ -3,25 +3,16 @@
 	import { PanelLeftClose, PanelLeftOpen, Search, Settings, SquarePen } from '@lucide/svelte';
 	import {
 		ActionIcon,
-		DialogConversationArchive,
 		DialogConversationDelete,
 		DialogConversationRename,
-		DialogConversationShare,
-		DialogDiscoverModels,
-		DialogGroup,
-		DialogGroupPicker,
-		DialogMcpServers,
 		DialogSearch,
 		DialogSettingsChat,
 		Logo,
-		ModelsManagerModelDrawer,
-		SettingsSheet,
 		SidebarNavigationActions,
 		SidebarNavigationConversationList
 	} from '#lib/components/app/index.ts';
 	import {
 		ROUTES,
-		SETTINGS_SECTION_SLUGS,
 		SIDEBAR_COLLAPSE_WIDTH,
 		SIDEBAR_COLLAPSED_WIDTH,
 		SIDEBAR_CONTENT_FADE_MS,
@@ -35,20 +26,17 @@
 	} from '#lib/constants/index.ts';
 	import { SidebarAction, TooltipSide } from '#lib/enums/index.ts';
 	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
-	import { useMarqueeSelection } from '#lib/hooks/use-marquee-selection.svelte.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
 	import { chatStore, conversationsStore, deviceStore, uiStore } from '#lib/stores/index.ts';
 	import type { SettingsTarget } from '#lib/types/index.ts';
-	import { buildConversationTree, hapticTap, remToPx } from '#lib/utils/index.ts';
+	import { hapticTap, remToPx } from '#lib/utils/index.ts';
 	import { goto } from '#lib/utils/navigation.ts';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { tick, untrack } from 'svelte';
-	import { SvelteSet } from 'svelte/reactivity';
 	import { fade } from 'svelte/transition';
 
 	const { handleKeydown } = useKeyboardShortcuts({
-		openModelsManager: () => handleSidebarAction(SidebarAction.MANAGE_MODELS),
 		openSearch: () => handleSidebarAction(SidebarAction.SEARCH),
 		openSettings: () => handleSidebarAction(SidebarAction.SETTINGS),
 		toggleSidebar: () => toggleExpandedMode()
@@ -139,18 +127,6 @@
 		}
 	}
 
-	$effect(() => {
-		if (!uiStore.isSidebarExpanded) {
-			if (isSelectionMode) exitSelectionMode();
-		}
-	});
-
-	$effect(() => {
-		if (deviceStore.isMobile && page.route.id === ROUTES.SEARCH) {
-			uiStore.isSidebarExpanded = false;
-		}
-	});
-
 	let currentChatId = $derived(page.params.id);
 	let searchOpen = $state(false);
 
@@ -159,169 +135,12 @@
 		afterMobileClose(() => (searchOpen = true));
 	}
 
-	let isSelectionMode = $state(false);
-	let selectedIds = new SvelteSet<string>();
-
 	let settingsDialogOpen = $state(false);
 	// where the settings open: a setting picked in the search, or their first page
 	let settingsTarget = $state<SettingsTarget | null>(null);
 	// a phone's settings: a sheet over the page, where a desktop or tablet opens the dialog
-	let settingsSheetOpen = $state(false);
 	let renameDraft = $state('');
 	let renameOriginalTitle = $state('');
-
-	// a filed-away chat shows in no section, so a selection never reaches it
-	const sidebarConversations = $derived(
-		conversationsStore.conversations.filter((c) => !c.archived)
-	);
-
-	const renderedOrderIds = $derived(
-		buildConversationTree(sidebarConversations).map((t) => t.conversation.id)
-	);
-
-	const allSelectedArePinned = $derived.by(() => {
-		if (selectedIds.size === 0) return false;
-
-		const convs = conversationsStore.conversations;
-
-		for (const id of selectedIds) {
-			const c = convs.find((conv) => conv.id === id);
-
-			if (c && !c.pinned) return false;
-		}
-
-		return true;
-	});
-
-	const pinStateIsMixed = $derived.by(() => {
-		if (selectedIds.size === 0) return false;
-
-		const convs = conversationsStore.conversations;
-
-		let anyPinned = false;
-		let anyUnpinned = false;
-
-		for (const id of selectedIds) {
-			const c = convs.find((conv) => conv.id === id);
-
-			if (!c) continue;
-
-			if (c.pinned) anyPinned = true;
-			else anyUnpinned = true;
-
-			if (anyPinned && anyUnpinned) return true;
-		}
-
-		return false;
-	});
-
-	const visibleSelectionStats = $derived.by(() => {
-		const visibleIds = sidebarConversations.map((c) => c.id);
-
-		let selectedVisible = 0;
-
-		for (const id of visibleIds) {
-			if (selectedIds.has(id)) selectedVisible++;
-		}
-
-		return {
-			selectedVisibleCount: selectedVisible,
-			visibleCount: visibleIds.length
-		};
-	});
-
-	function enterSelectionMode(id?: string) {
-		isSelectionMode = true;
-
-		if (id !== undefined) {
-			selectedIds.add(id);
-		}
-	}
-
-	function exitSelectionMode() {
-		isSelectionMode = false;
-		selectedIds.clear();
-	}
-
-	function toggleSelected(id: string) {
-		if (selectedIds.has(id)) {
-			selectedIds.delete(id);
-		} else {
-			selectedIds.add(id);
-		}
-	}
-
-	function toggleSelectAllVisible() {
-		const visibleIds = sidebarConversations.map((c) => c.id);
-		const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
-
-		if (allSelected) {
-			for (const id of visibleIds) selectedIds.delete(id);
-		} else {
-			for (const id of visibleIds) selectedIds.add(id);
-		}
-	}
-
-	async function handleBulkDelete() {
-		const ids = Array.from(selectedIds);
-
-		if (ids.length === 0) return;
-
-		await conversationsStore.bulkDeleteConversations(ids);
-		exitSelectionMode();
-	}
-
-	async function handleBulkPinToggle() {
-		const ids = Array.from(selectedIds);
-
-		if (ids.length === 0) return;
-
-		await conversationsStore.bulkToggleConversationPin(ids);
-	}
-
-	/** A chat filed away, with its fork family, leaves the sidebar and so the selection. */
-	function dropArchivedFromSelection() {
-		const shown = new Set(sidebarConversations.map((c) => c.id));
-
-		for (const id of [...selectedIds]) {
-			if (!shown.has(id)) selectedIds.delete(id);
-		}
-	}
-
-	async function handleBulkArchive() {
-		const ids = Array.from(selectedIds);
-
-		if (ids.length === 0) return;
-
-		await conversationsStore.bulkSetConversationsArchived(ids, true);
-		dropArchivedFromSelection();
-	}
-
-	async function handleBulkExport() {
-		const ids = Array.from(selectedIds);
-
-		if (ids.length === 0) return;
-
-		await conversationsStore.bulkExportConversations(ids);
-	}
-
-	const marquee = useMarqueeSelection({
-		enabled: () => isSelectionMode,
-		orderedIds: () => renderedOrderIds,
-		selectedIds: () => selectedIds
-	});
-
-	function handleRowMouseDown(id: string, event: MouseEvent) {
-		if (!isSelectionMode) return;
-
-		marquee.rowMouseDown(id, event);
-	}
-
-	function handleSelectionClick(id: string, options: { shiftKey: boolean }): void {
-		if (!isSelectionMode) return;
-
-		marquee.rowClick(id, options.shiftKey);
-	}
 
 	function selectConversation(id: string) {
 		navigateBehind(() => goto(RouterService.chat(id)));
@@ -371,26 +190,11 @@
 
 		if (!id) return;
 
-		await conversationsStore.deleteConversation(id, { deleteWithForks: false });
+		await conversationsStore.deleteConversation(id);
 	}
 
 	function handleDeleteCancel() {
 		uiStore.conversationDeleteId = null;
-	}
-
-	async function handleArchiveConfirm() {
-		const id = uiStore.conversationArchiveId;
-
-		uiStore.conversationArchiveId = null;
-
-		if (!id) return;
-
-		await conversationsStore.setConversationArchived(id, true);
-		dropArchivedFromSelection();
-	}
-
-	function handleArchiveCancel() {
-		uiStore.conversationArchiveId = null;
 	}
 
 	function handleStopGeneration(id: string) {
@@ -553,19 +357,11 @@
 	function handleSidebarAction(action: SidebarAction): void {
 		switch (action) {
 			case SidebarAction.NEW_CHAT:
-				navigateBehind(() => conversationsStore.openNewChat({ inNewTab: true }));
+				navigateBehind(() => conversationsStore.openNewChat());
 
 				break;
 			case SidebarAction.SEARCH:
 				openSearch();
-
-				break;
-			case SidebarAction.MANAGE_MODELS:
-				openDialog(() => uiStore.openModelsManager());
-
-				break;
-			case SidebarAction.MCP_SERVERS:
-				openDialog(() => uiStore.openMcpServers());
 
 				break;
 			// a dialog on a desktop or tablet; on a phone, a sheet
@@ -580,25 +376,17 @@
 	function openSettingsAt(target: SettingsTarget | null): void {
 		// the MCP servers have a dialog of their own, reached from the sidebar while Enable MCP is
 		// on; while it is off, the settings open on their first page, where its switch is
-		const isMcpServers = target?.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS;
-
-		if (isMcpServers && uiStore.isSidebarActionShown(SidebarAction.MCP_SERVERS)) {
-			openDialog(() => uiStore.openMcpServers());
-
-			return;
-		}
-
-		settingsTarget = isMcpServers ? null : target;
+		settingsTarget = target;
 
 		// the sheet rises over the sidebar, which stays open behind it
-		if (isOnMobile) settingsSheetOpen = true;
+		if (isOnMobile) navigateBehind(() => goto(resolve(ROUTES.SETTINGS)));
 		else openDialog(() => (settingsDialogOpen = true));
 	}
 </script>
 
 <svelte:window bind:innerWidth onkeydown={handleKeydown} />
 
-{#if innerWidth > 768 || page.route.id !== ROUTES.SEARCH}
+{#if true}
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<aside
 		bind:this={asideEl}
@@ -719,30 +507,11 @@
 					class="flex min-h-0 flex-1 flex-col overflow-y-auto opacity-(--sidebar-fade) max-md:pb-6 max-md:mask-[linear-gradient(to_bottom,black_calc(100%-1.5rem),transparent)]"
 				>
 					<SidebarNavigationConversationList
-						{allSelectedArePinned}
-						allVisibleSelected={visibleSelectionStats.visibleCount > 0 &&
-							visibleSelectionStats.selectedVisibleCount === visibleSelectionStats.visibleCount}
 						class="px-2"
 						conversations={conversationsStore.conversations}
 						{currentChatId}
-						{isSelectionMode}
-						onBulkArchive={handleBulkArchive}
-						onBulkDelete={handleBulkDelete}
-						onBulkExport={handleBulkExport}
-						onBulkPinToggle={handleBulkPinToggle}
-						onCloseSelection={exitSelectionMode}
-						onEnterSelectionMode={enterSelectionMode}
-						onRowMouseDown={handleRowMouseDown}
 						onSelect={selectConversation}
-						onSelectAllToggle={toggleSelectAllVisible}
-						onSelectionClick={handleSelectionClick}
 						onStop={handleStopGeneration}
-						onToggleSelect={toggleSelected}
-						{pinStateIsMixed}
-						{selectedIds}
-						someVisibleSelected={visibleSelectionStats.selectedVisibleCount > 0 &&
-							visibleSelectionStats.selectedVisibleCount < visibleSelectionStats.visibleCount}
-						visibleCount={visibleSelectionStats.visibleCount}
 					/>
 				</div>
 
@@ -818,12 +587,6 @@
 	onConfirm={handleRenameConfirm}
 />
 
-<DialogConversationArchive
-	bind:open={() => uiStore.conversationArchiveId !== null, (open) => !open && handleArchiveCancel()}
-	onCancel={handleArchiveCancel}
-	onConfirm={handleArchiveConfirm}
-/>
-
 <DialogConversationDelete
 	bind:open={() => uiStore.conversationDeleteId !== null, (open) => !open && handleDeleteCancel()}
 	onCancel={handleDeleteCancel}
@@ -832,31 +595,11 @@
 
 <DialogSettingsChat
 	bind:open={settingsDialogOpen}
-	initialKey={settingsTarget?.key}
 	initialSection={settingsTarget?.slug}
 />
 
-{#if isOnMobile}
-	<SettingsSheet bind:open={settingsSheetOpen} target={settingsTarget} />
-{/if}
+<DialogSearch bind:open={searchOpen} />
 
-<DialogSearch
-	bind:open={searchOpen}
-	onAction={handleSidebarAction}
-	onOpenSetting={openSettingsAt}
-/>
-
-<DialogMcpServers bind:open={uiStore.mcpServersOpen} />
-
-<DialogDiscoverModels bind:open={uiStore.discoverModelsOpen} />
-
-<DialogGroup />
-
-<DialogGroupPicker />
-
-<DialogConversationShare />
-
-<ModelsManagerModelDrawer />
 
 <style>
 	aside {

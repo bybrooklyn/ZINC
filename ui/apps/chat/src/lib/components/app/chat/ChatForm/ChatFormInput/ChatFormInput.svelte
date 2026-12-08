@@ -1,11 +1,7 @@
 <script lang="ts">
-	import { fileMentionWidgets } from './mention-badge-widget';
-	import { EditorView } from '@codemirror/view';
-	import { MarkdownEditor } from '#lib/components/app/index.ts';
-	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+	// ZInC: a plain textarea, as upstream's input was before its markdown editor; it reads
+	// the same for plain text.
 	import { deviceStore } from '#lib/stores/index.ts';
-	import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
-	import { toolsStore } from '#lib/stores/tools.svelte.ts';
 	import { onMount } from 'svelte';
 	import type { ClassValue } from 'svelte/elements';
 
@@ -38,88 +34,24 @@
 		value = $bindable('')
 	}: Props = $props();
 
-	let editor: MarkdownEditor | undefined = $state();
+	let area: HTMLTextAreaElement | undefined = $state();
 	let box: HTMLDivElement | undefined = $state();
 
-	let livePreview = $derived(settingsStore.config[SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW] === true);
-
-	// Rendered mention badges label paths by these, so the blocks render again on a change
-	let renderKey = $derived(
-		`${settingsStore.config[SETTINGS_KEYS.SHOW_FULL_PATH_IN_MENTIONS]}|${toolsStore.serverHome ?? ''}`
-	);
-
-	// The editor's content height, mirrored onto this wrapper as a length and reported to the
-	// form, which picks its rows by it
+	// the text's height: the textarea grows with it, and the form picks its rows by it
 	$effect(() => {
-		const content = editor?.getContentDOM();
-
-		if (!content) return;
-
-		const observer = new ResizeObserver(() => (contentHeight = content.offsetHeight));
-
-		observer.observe(content);
-
-		return () => observer.disconnect();
+		void value;
+		if (!area) return;
+		area.style.height = 'auto';
+		area.style.height = `${area.scrollHeight}px`;
+		contentHeight = area.scrollHeight;
 	});
 
-	// The form gets the keys and pastes first: whatever it handles (submit, pickers,
-	// pasted files) never reaches the editor
-	const extensions = [
-		EditorView.domEventHandlers({
-			keydown: (event) => {
-				onKeydown?.(event);
-
-				return event.defaultPrevented;
-			},
-			paste: (event) => {
-				onPaste?.(event);
-
-				return event.defaultPrevented;
-			}
-		}),
-		// CodeMirror turns spellcheck, autocorrect and autocapitalize off for code; the
-		// message input is prose, so it gets a textarea's defaults back
-		EditorView.contentAttributes.of({
-			autocapitalize: 'on',
-			autocorrect: 'on',
-			spellcheck: 'true'
-		})
-	];
-
-	function handleChange(next: string) {
-		value = next;
-		onInput?.();
-	}
-
-	// The box is larger than its text (padding, and the room below it when expanded): a press
-	// on it outside the text continues writing at the end, as in a textarea. A press on a
-	// scrollbar, past the target's client width, still drags it
-	function handleMouseDown(event: MouseEvent) {
-		const content = editor?.getContentDOM();
-		const target = event.target as HTMLElement;
-
-		if (
-			event.button !== 0 ||
-			disabled ||
-			!content ||
-			content.contains(target) ||
-			event.offsetX >= target.clientWidth
-		) {
-			return;
-		}
-
-		event.preventDefault();
-		editor?.focusAt();
-	}
-
 	onMount(() => {
-		if (!deviceStore.isMobile) editor?.focus();
+		if (!deviceStore.isMobile) area?.focus();
 	});
 
 	export function focus() {
-		if (deviceStore.isMobile) return;
-
-		editor?.focus();
+		if (!deviceStore.isMobile) area?.focus();
 	}
 
 	/** The element that sets the editor's height. */
@@ -128,35 +60,12 @@
 	}
 
 	export function getContentDOM() {
-		return editor?.getContentDOM();
-	}
-
-	export function getCaretRect() {
-		return editor?.getCaretRect() ?? null;
-	}
-
-	/** Cursor offset in the markdown source. */
-	export function getCaretOffset(): number {
-		return editor?.getCaretOffset() ?? 0;
-	}
-
-	export function setCaretOffset(offset: number) {
-		editor?.focusAt(offset);
-	}
-
-	/** Replace the text as one undoable edit with the cursor at `caret` (e.g. a picked mention). */
-	export function replaceText(next: string, caret: number) {
-		if (editor) {
-			editor.replaceText(next, caret);
-		} else {
-			handleChange(next);
-		}
+		return area;
 	}
 </script>
 
 <div
 	bind:this={box}
-	style:height={contentHeight === null ? undefined : `${contentHeight}px`}
 	class={[
 		'chat-form-input',
 		compact ? 'compact' : 'mb-0.5',
@@ -164,27 +73,21 @@
 		disabled && 'cursor-not-allowed',
 		className
 	]}
-	onmousedown={handleMouseDown}
-	role="presentation"
 >
-	<MarkdownEditor
-		bind:this={editor}
-		class="chat-form-editor"
+	<textarea
+		bind:this={area}
+		bind:value
+		class="block w-full resize-none border-0 bg-transparent p-0 text-base leading-6 outline-none placeholder:text-muted-foreground focus:ring-0"
 		{disabled}
-		editingWidgets={fileMentionWidgets}
-		{extensions}
-		{livePreview}
-		onChange={handleChange}
+		oninput={onInput}
+		onkeydown={onKeydown}
+		onpaste={onPaste}
 		{placeholder}
-		{renderKey}
-		value={value ?? ''}
-	/>
+		rows="1"
+	></textarea>
 </div>
 
 <style>
-	/* Plain text reads exactly like the former textarea. The height (set from the
-	   content) excludes the padding, which the form sets around it; expanded, it grows
-	   into the room the form gives the editor */
 	.chat-form-input {
 		display: flex;
 		flex: 1 1 auto;
@@ -193,8 +96,7 @@
 		min-height: 2.25rem;
 		max-height: var(--max-message-height);
 		line-height: 1.5rem;
-		/* No height transition: each of its frames fires the form's ResizeObservers, and each of
-		   those lays out the whole conversation again */
+		overflow-y: auto;
 	}
 
 	.chat-form-input.expanded {
@@ -203,34 +105,5 @@
 
 	.chat-form-input.compact {
 		min-height: 1.5rem;
-	}
-
-	/* Every box down to the editor takes the wrapper's height, so the editor scrolls inside it */
-	.chat-form-input :global(:is(.chat-form-editor, .markdown-content)) {
-		display: flex;
-		flex: 1;
-		flex-direction: column;
-		min-height: 0;
-	}
-
-	.chat-form-input :global(.cm-editor) {
-		flex: 1;
-		min-height: 0;
-	}
-
-	.chat-form-input :global(.cm-scroller) {
-		overflow-y: auto;
-	}
-
-	/* The content keeps the height of its text: CodeMirror stretches it over the whole
-	   editor by default, which would feed the editor's own height back as the content
-	   height and hold the form at its expanded size */
-	.chat-form-input :global(.cm-content) {
-		min-height: 0;
-	}
-
-	/* Rendered paragraphs and lists keep the line height of the text being typed */
-	.chat-form-input :global(.cm-md-block :is(p, li)) {
-		line-height: inherit;
 	}
 </style>

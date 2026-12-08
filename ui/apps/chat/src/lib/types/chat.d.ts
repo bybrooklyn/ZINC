@@ -281,32 +281,8 @@ export interface ChatMessageDeletionInfo {
  * refresh + user-action notification), passed to each ChatMessage as a prop.
  */
 export interface ChatMessageActions {
-	copy: (message: DatabaseMessage, contentOverride?: string) => void;
-	delete: (message: DatabaseMessage) => void;
-	navigateToSibling: (siblingId: string) => void;
-	editWithBranching: (
-		message: DatabaseMessage,
-		newContent: string,
-		newExtras?: DatabaseMessageExtra[]
-	) => void;
-	editWithReplacement: (
-		message: DatabaseMessage,
-		newContent: string,
-		shouldBranch: boolean
-	) => void;
-	editUserMessagePreserveResponses: (
-		message: DatabaseMessage,
-		newContent: string,
-		newExtras?: DatabaseMessageExtra[]
-	) => void;
-	regenerateWithBranching: (message: DatabaseMessage, modelOverride?: string) => void;
-	/** Re-runs the summary of an existing compaction node and replaces it. */
-	regenerateCompaction: (message: DatabaseMessage) => void;
-	continueAssistantMessage: (message: DatabaseMessage) => void;
-	forkConversation: (
-		message: DatabaseMessage,
-		options: { name: string; includeAttachments: boolean }
-	) => void;
+	copy: (message: DatabaseMessage) => void;
+	regenerate: (message: DatabaseMessage) => void;
 }
 
 /**
@@ -314,19 +290,7 @@ export interface ChatMessageActions {
  * consumed by its descendants (action icons, branching controls).
  */
 export interface ChatMessageActionsContext {
-	readonly siblingInfo: ChatMessageSiblingInfo | null;
-	readonly deletionInfo: ChatMessageDeletionInfo | null;
-	readonly showDeleteDialog: boolean;
-	readonly showForkDialog: boolean;
 	copy: () => void;
-	requestDelete: () => void;
-	confirmDelete: () => void;
-	setShowDeleteDialog: (show: boolean) => void;
-	setShowForkDialog: (show: boolean) => void;
-	navigateToSibling: (siblingId: string) => void;
-	forkConversation?: (options: { name: string; includeAttachments: boolean }) => void;
-	/** Shares the conversation up to this message; absent in a build without sharing. */
-	share?: () => void;
 }
 
 export interface ChatMessageEditState {
@@ -368,19 +332,8 @@ export type ChatMessageEditContext = ChatMessageEditState &
  */
 export interface ChatFormActionsContext {
 	readonly disabled: boolean;
-	readonly hasAudioModality: boolean;
-	readonly hasVideoModality: boolean;
-	readonly hasVisionModality: boolean;
 	onFileUpload?: () => void;
-	/** Adds files picked outside the form's own file input, such as the camera or photo library. */
+	onFolderUpload?: () => void;
+	/** Adds files picked outside the form's own file input, such as the camera. */
 	onFilesSelect?: (files: File[]) => void;
-	onSystemPromptClick?: () => void;
-	/** Opens the tools panel under the chat form. */
-	onToolsClick?: () => void;
-	/** Opens the working directory picker; set where the + menu offers it. */
-	onWorkingDirectoryClick?: () => void;
-	/** The working directory's name in the + menu, or what sets one. */
-	readonly workingDirectoryLabel: string;
-	/** The working directory's abbreviated path, or null when none is set. */
-	readonly workingDirectory: string | null;
 }

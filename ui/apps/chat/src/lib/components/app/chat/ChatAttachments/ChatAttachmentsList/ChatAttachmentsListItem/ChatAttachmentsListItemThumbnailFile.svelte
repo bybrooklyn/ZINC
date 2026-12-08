@@ -68,7 +68,7 @@
 
 	let pdfProcessingMode = $derived.by(() => {
 		if (attachment?.type === AttachmentType.PDF) {
-			const pdfAttachment = attachment as DatabaseMessageExtraPdfFile;
+			const pdfAttachment = attachment as { processedAsImages?: boolean };
 
 			return pdfAttachment.processedAsImages ? 'Sent as Image' : 'Sent as Text';
 		}

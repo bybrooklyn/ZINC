@@ -1,92 +1,27 @@
 <script lang="ts">
 	import {
 		ChatMessageActionIcons,
-		ChatMessageAgentTrace,
-		ChatMessageAssistantModel,
-		ChatMessageAssistantProcessingInfo,
-		ChatMessageAssistantRawOutput,
 		ChatMessageAssistantResponse,
-		ChatMessageAssistantStatistics,
-		ChatMessageContextMenu,
-		ChatMessageEditForm
+		ChatMessageStatistics
 	} from '#lib/components/app/index.ts';
 	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
-	import { getChatMessageEditContext } from '#lib/contexts/index.ts';
-	import { MessageRole } from '#lib/enums/index.ts';
-	import { useProcessingState } from '#lib/hooks/use-processing-state.svelte.ts';
-	import { chatStore, modelsStore, serverStore, settingsStore } from '#lib/stores/index.ts';
-	import { hasAgenticContent, modelLoadProgressText } from '#lib/utils/index.ts';
+	import { ChatMessageStatisticsMode } from '#lib/enums/index.ts';
+	import { chatStore, settingsStore } from '#lib/stores/index.ts';
+	import type { DatabaseMessage } from '#lib/types/index.ts';
 
 	interface Props {
 		class?: string;
 		isLastAssistantMessage?: boolean;
 		message: DatabaseMessage;
-		toolMessages?: DatabaseMessage[];
-		onContinue?: () => void;
-		onRegenerate: (modelOverride?: string) => void;
-		textareaElement?: HTMLTextAreaElement;
+		onRegenerate: () => void;
 	}
 
-	let {
-		class: className = '',
-		isLastAssistantMessage = false,
-		message,
-		onContinue,
-		onRegenerate,
-		textareaElement = $bindable(),
-		toolMessages = []
-	}: Props = $props();
-
-	// Get edit context
-	const editCtx = getChatMessageEditContext();
-
-	const processingState = useProcessingState();
+	let { class: className = '', isLastAssistantMessage = false, message, onRegenerate }: Props =
+		$props();
 
 	let currentConfig = $derived(settingsStore.config);
-	let isRouter = $derived(serverStore.isRouterMode);
-
-	let showRawOutput = $state(false);
-
-	// A reply that ran the agentic loop ( it called tools ) is an Agent Trace;
-	// a basic chat reply is just its reasoning and its answer. A live reply
-	// becomes a trace the moment its first tool call streams in.
-	const isAgentTrace = $derived(hasAgenticContent(message, toolMessages));
-
-	let isCurrentlyLoading = $derived(chatStore.isLoading);
-	let isStreaming = $derived(chatStore.isStreaming());
-	let isActivelyProcessing = $derived(isCurrentlyLoading || isStreaming);
-	// A compaction summary reports its own progress on the compaction row, so
-	// this turn stays quiet while it runs instead of duplicating the indicator.
-	let isCompacting = $derived(chatStore.isCompacting(message.convId));
-
-	// during a router auto-load the message has no model yet: target the model frozen in the
-	// persisted stream state (survives a reload), then fall back to the dropdown selection
-	let loadTargetModel = $derived(
-		message.model ?? chatStore.getResumeModel(message.convId) ?? modelsStore.selectedModelName
-	);
-	let modelLoadProgress = $derived(
-		isRouter && loadTargetModel ? modelsStore.status.getLoadProgress(loadTargetModel) : null
-	);
-	let modelLoadingText = $derived(modelLoadProgressText(modelLoadProgress));
-
-	// The model badge shows from the start of a live reply, before the first
-	// chunk names the model, so the stats row does not pop in under the status
-	let displayedModel = $derived(
-		message.model ?? (isLastAssistantMessage && isActivelyProcessing ? loadTargetModel : null)
-	);
-
-	// What the server is doing while nothing is generated yet; null when this
-	// message is not the live one. Empty while tokens are streaming.
-	let statusText = $derived(
-		message?.role === MessageRole.ASSISTANT &&
-			isActivelyProcessing &&
-			!isCompacting &&
-			isLastAssistantMessage
-			? modelLoadingText ||
-					processingState.getPromptProgressText() ||
-					processingState.getProcessingMessage()
-			: null
-	);
+	let isLive = $derived(isLastAssistantMessage && chatStore.isLoading);
+	let timings = $derived(message.timings);
 
 	// the latest exchange keeps its stats and actions in view; earlier messages
 	// show them on hover, and the setting can keep their stats in view as well
@@ -160,11 +95,6 @@
 		};
 	});
 
-	$effect(() => {
-		if (statusText !== null) {
-			processingState.startMonitoring();
-		}
-	});
 </script>
 
 <div
@@ -177,70 +107,28 @@
 	class="chat-message-assistant text-md group w-full leading-7.5 {className}"
 	role="group"
 >
-	{#if editCtx.isEditing}
-		<ChatMessageEditForm />
-	{:else}
-		<ChatMessageContextMenu
-			disabled={!message.timestamp}
-			onContinue={currentConfig.enableContinueGeneration ? onContinue : undefined}
-			{onRegenerate}
-			role={MessageRole.ASSISTANT}
-		>
-			{#if showRawOutput}
-				<ChatMessageAssistantRawOutput {message} {toolMessages} />
+	<ChatMessageAssistantResponse isStreaming={isLive} {message} />
 
-				{#if statusText}
-					<ChatMessageAssistantProcessingInfo text={statusText} />
-				{/if}
-			{:else if isAgentTrace}
-				<ChatMessageAgentTrace
-					{isLastAssistantMessage}
-					isStreaming={chatStore.isStreaming()}
-					{message}
-					{statusText}
-					{toolMessages}
-				/>
-			{:else}
-				<ChatMessageAssistantResponse
-					{isLastAssistantMessage}
-					isStreaming={chatStore.isStreaming()}
-					{message}
-					{statusText}
-				/>
-			{/if}
-		</ChatMessageContextMenu>
-	{/if}
-
-	{#if displayedModel}
+	{#if currentConfig.showMessageStats && timings?.predicted_n && timings.predicted_ms}
 		<div class={['info my-4 grid gap-4 tabular-nums', hidesStatsUntilHover && 'message-meta']}>
 			<div class="inline-flex flex-wrap items-start gap-2 text-caption text-muted-foreground">
-				<ChatMessageAssistantModel
-					{displayedModel}
-					isLoading={chatStore.isLoading}
-					{isRouter}
-					{onRegenerate}
-				/>
-
-				<ChatMessageAssistantStatistics
-					isLoading={chatStore.isLoading}
-					{message}
-					{processingState}
-					showMessageStats={currentConfig.showMessageStats}
+				<ChatMessageStatistics
+					mode={ChatMessageStatisticsMode.GENERATION}
+					predictedMs={timings.predicted_ms}
+					predictedTokens={timings.predicted_n}
+					promptMs={timings.prompt_ms}
+					promptTokens={timings.prompt_n}
 				/>
 			</div>
 		</div>
 	{/if}
 
-	{#if message.timestamp && !editCtx.isEditing}
+	{#if !isLive && (message.content || message.timings)}
 		<div class={isLastAssistantMessage ? undefined : 'message-meta'}>
 			<ChatMessageActionIcons
 				actionsPosition="left"
 				justify="start"
-				onContinue={currentConfig.enableContinueGeneration ? onContinue : undefined}
-				onRawOutputToggle={(enabled) => (showRawOutput = enabled)}
-				{onRegenerate}
-				rawOutputEnabled={showRawOutput}
-				showRawOutputSwitch={currentConfig.showRawOutputSwitch}
+				onRegenerate={isLastAssistantMessage ? onRegenerate : undefined}
 			/>
 		</div>
 	{/if}

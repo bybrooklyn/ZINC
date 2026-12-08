@@ -152,6 +152,30 @@ export interface DatabaseMessage {
 	extra?: DatabaseMessageExtra[];
 	timings?: ChatMessageTimings;
 	model?: string;
+	/** ZInC: the tool calls zn ran for this reply */
+	tools?: ToolStep[];
+}
+
+/** ZInC: a numbered source under the answer */
+export interface Source {
+	n: number;
+	title: string;
+	url: string;
+}
+
+/** ZInC: one tool call zn ran (docs/29's tool_start / tool_approval / tool_end) */
+export interface ToolStep {
+	id: string;
+	name: string;
+	args?: unknown;
+	summary?: string;
+	ok?: boolean;
+	ms?: number;
+	preview?: string;
+	sources?: Source[];
+	files?: { name: string; url: string }[];
+	/** waiting for Allow / Deny / Always (manual mode) */
+	waiting?: boolean;
 }
 
 export type ExportedConversation = {

@@ -1,5 +1,3 @@
-// public API of the library; grows as pieces are extracted from Llama UI (ui/apps/chat in llama.cpp) and llama.pages.
-// Styles are separate entry points: @ggml-org/llama-ui/theme.css (everything), tokens.css, fonts.css, surfaces.css.
 export { cn, tv, type WithElementRef, type WithoutChild, type WithoutChildren, type WithoutChildrenOrChild } from './components/ui/utils.js';
 export { ActionIcon } from './components/app/actions/index.js';
 export { SyntaxHighlightedCode } from './components/app/content/index.js';
@@ -38,6 +36,3 @@ export { Textarea } from './components/ui/textarea/index.js';
 export { Toggle, toggleVariants } from './components/ui/toggle/index.js';
 export * as ToggleGroup from './components/ui/toggle-group/index.js';
 export * as Tooltip from './components/ui/tooltip/index.js';
-export * from './components/mockups/index.js';
-export * from './components/models/index.js';
-export * from './components/voice/index.js';

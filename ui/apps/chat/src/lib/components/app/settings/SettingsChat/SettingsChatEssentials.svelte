@@ -3,14 +3,14 @@
 	row's end, a text under its label. Changes apply as they are made, as every other field's.
 -->
 <script lang="ts">
-	import SettingsFieldRevert from './SettingsFieldRevert.svelte';
+	import { Input } from '@ggml-org/llama-ui/ui/input';
 	import { Label } from '@ggml-org/llama-ui/ui/label';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { Textarea } from '@ggml-org/llama-ui/ui/textarea';
 	import * as ToggleGroup from '@ggml-org/llama-ui/ui/toggle-group';
 	import { ICON_CLASS_DEFAULT, SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
-	import { useSettingsFieldDefaults } from '#lib/hooks/use-settings-field-defaults.svelte.ts';
+	import type { SettingsConfigType, SettingsFieldConfig } from '#lib/types/index.ts';
 
 	interface Props {
 		fields: SettingsFieldConfig[];
@@ -21,11 +21,9 @@
 
 	let { fields, localConfig, onConfigChange, onThemeChange }: Props = $props();
 
-	const fieldDefaults = useSettingsFieldDefaults(() => localConfig);
-
 	// typed text is handed on once the field is left, as in the other fields, so the Revert puts
 	// back the text from before the edit rather than from before its last keystroke
-	function handleTextChange(event: Event & { currentTarget: HTMLTextAreaElement }) {
+	function handleTextChange(event: Event & { currentTarget: HTMLTextAreaElement | HTMLInputElement }) {
 		const input = event.currentTarget;
 		const key = input.name;
 
@@ -51,8 +49,6 @@
 				<Label class="text-label" for={field.key}>{field.label}</Label>
 
 				<div class="flex items-center gap-2">
-					<SettingsFieldRevert fieldKey={field.key} />
-
 					<ToggleGroup.Root
 						class="w-fit"
 						id={field.key}
@@ -77,14 +73,13 @@
 				<div class="grid gap-1.5">
 					<Label class="text-label" for={field.key}>{field.label}</Label>
 
-					{#if fieldDefaults.helpOf(field)}
-						<p class="text-caption text-muted-foreground">{fieldDefaults.helpOf(field)}</p>
+					{#if field.help}
+						<p class="text-caption text-muted-foreground">{field.help}</p>
 					{/if}
 				</div>
 
 				<Switch
 					checked={Boolean(localConfig[field.key])}
-					disabled={fieldDefaults.isLocked(field)}
 					id={field.key}
 					onCheckedChange={(checked) => onConfigChange(field.key, checked)}
 					size="md"
@@ -101,7 +96,6 @@
 						{/if}
 					</div>
 
-					<SettingsFieldRevert fieldKey={field.key} />
 				</div>
 
 				<Textarea
@@ -111,6 +105,27 @@
 					onblur={handleTextChange}
 					onchange={handleTextChange}
 					placeholder={field.placeholder ?? ''}
+					value={String(localConfig[field.key] ?? '')}
+				/>
+			</div>
+		{:else if field.type === SettingsFieldType.INPUT}
+			<div class="grid gap-2">
+				<div class="grid gap-1.5">
+					<Label class="text-label" for={field.key}>{field.label}</Label>
+
+					{#if field.help}
+						<p class="text-caption text-muted-foreground">{field.help}</p>
+					{/if}
+				</div>
+
+				<Input
+					autocomplete="off"
+					id={field.key}
+					name={field.key}
+					onblur={handleTextChange}
+					onchange={handleTextChange}
+					placeholder={field.placeholder ?? ''}
+					type={field.key === SETTINGS_KEYS.API_KEY ? 'password' : 'text'}
 					value={String(localConfig[field.key] ?? '')}
 				/>
 			</div>

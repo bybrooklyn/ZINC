@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Card } from '@ggml-org/llama-ui/ui/card';
-	import { ChatAttachmentsList, MarkdownContent, MentionText } from '#lib/components/app/index.ts';
+	import { ChatAttachmentsList, MarkdownContent } from '#lib/components/app/index.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessageExtra } from '#lib/types/database.js';
 
@@ -56,7 +56,6 @@
 	<div class="mb-2 max-w-4/5">
 		<ChatAttachmentsList
 			{attachments}
-			conversationGallery
 			imageHeight="max-h-40"
 			imageWidth="w-auto max-w-full"
 			readonly
@@ -76,7 +75,7 @@
 			</div>
 		{:else}
 			<span bind:this={messageElement} class="text-md whitespace-pre-wrap"
-				><MentionText {content} /></span
+				>{content}</span
 			>
 		{/if}
 	</Card>

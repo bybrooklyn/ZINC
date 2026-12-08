@@ -1,116 +1,34 @@
 <script lang="ts">
 	import '../app.css';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
-	import {
-		DialogConfirmation,
-		DialogConfirmToolChange,
-		DialogConversationSelection,
-		DialogImportConversationPreview,
-		DialogImportConversationsResult,
-		DialogSettingsImportPreview,
-		DropImportOverlay,
-		GlassKey,
-		MenuIcon,
-		SidebarNavigation
-	} from '#lib/components/app/index.ts';
-	import { PwaMetaTags, PwaRefreshAlert } from '#lib/components/pwa/index.ts';
+	import { GlassKey, MenuIcon, SidebarNavigation, ZincImportOld } from '#lib/components/app/index.ts';
 	import {
 		BOX_BORDER,
 		CHAT_FORM_CHROME_FADE_MS,
-		FAVICON_PATHS,
-		FAVICON_SELECTORS,
-		HEADERS,
-		HTTP_STATUS,
-		NEW_CHAT_TAB_ID,
 		ROUTES,
-		SETTINGS_KEYS,
 		TOOLTIP_DELAY_DURATION
 	} from '#lib/constants/index.ts';
-	import { MimeTypeApplication } from '#lib/enums/index.ts';
-	import { useDropImport } from '#lib/hooks/use-drop-import.svelte.ts';
 	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
-	import { usePwa } from '#lib/hooks/use-pwa.svelte.ts';
 	import { useSidebarReveal } from '#lib/hooks/use-sidebar-reveal.svelte.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
-	import { startHuggingFace } from '#lib/stores/huggingface.svelte.ts';
-	import {
-		chatStore,
-		conversationsStore,
-		deviceStore,
-		mcpStore,
-		modelsStore,
-		serverStore,
-		settingsStore,
-		tabsStore,
-		uiStore,
-		versionStore
-	} from '#lib/stores/index.ts';
+	import { conversationsStore, deviceStore, settingsStore, uiStore } from '#lib/stores/index.ts';
 	import { initStores } from '#lib/stores/init.ts';
 	import { hapticTap } from '#lib/utils/index.ts';
 	import { goto, syncLinkHistoryMode } from '#lib/utils/navigation.ts';
-	import { serverUrl } from '#lib/utils/server-config.ts';
-	import { browser } from '$app/env';
-	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 	import { mode, ModeWatcher } from 'mode-watcher';
-	import { untrack } from 'svelte';
-	import { onMount } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import { Toaster } from 'svelte-sonner';
 
 	let { children } = $props();
 
-	// migrations and store startup, ordered explicitly instead of import side effects
+	// store startup, ordered explicitly instead of import side effects
 	void initStores();
 
 	let innerHeight = $state<number | undefined>();
-	let innerWidth = $state(browser ? window.innerWidth : 0);
+	let innerWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 0);
 
 	let chatSidebar: { editActiveConversation?: () => void } | undefined = $state();
-
-	let showBuildVersion = $derived(
-		settingsStore.config[SETTINGS_KEYS.SHOW_BUILD_VERSION] as boolean
-	);
-
-	// Keep the hook object intact: destructuring would read its getters once and freeze them
-	const pwa = usePwa();
-
-	function updateFavicon() {
-		const dark = deviceStore.systemTheme.isDark;
-
-		let icoLink = document.querySelector(FAVICON_SELECTORS.ICO_48X48) as HTMLLinkElement | null;
-
-		if (icoLink) {
-			icoLink.href = dark ? FAVICON_PATHS.ICO_DARK : FAVICON_PATHS.ICO_LIGHT;
-		}
-
-		let svgLink = document.querySelector(FAVICON_SELECTORS.SVG_ANY) as HTMLLinkElement | null;
-
-		if (svgLink) {
-			svgLink.href = dark ? FAVICON_PATHS.SVG_DARK : FAVICON_PATHS.SVG_LIGHT;
-		}
-	}
-
-	function navigateToTab(direction: -1 | 1) {
-		// only makes sense with conversation tabs enabled
-		if (!settingsStore.config.conversationTabs) return;
-
-		const openTabs = tabsStore.openTabs;
-
-		if (openTabs.length === 0) return;
-
-		const activeId = page.params.id ?? NEW_CHAT_TAB_ID;
-		const idx = openTabs.indexOf(activeId);
-		// active tab not in list (e.g. a non-chat route): start from an edge
-		const targetIdx =
-			idx === -1
-				? direction === 1
-					? 0
-					: openTabs.length - 1
-				: (idx + direction + openTabs.length) % openTabs.length;
-
-		void tabsStore.activate(openTabs[targetIdx]);
-	}
 
 	function navigateToConversation(direction: -1 | 1) {
 		const allConvs = conversationsStore.conversations;
@@ -159,87 +77,10 @@
 		return uiStore.isSidebarExpanded ? 'translateX(var(--sidebar-reveal))' : undefined;
 	});
 
-	// the models page returns to wherever it was reached from, by any kind of navigation
-	afterNavigate(({ shallow, type }) => {
-		// clearing deep-link params is a shallow goto, not a visit to another page
-		if (shallow && type === 'goto') return;
-
-		uiStore.rememberModelsReturnRoute();
-	});
-
-	// Global drag-and-drop import (works on any route)
-	const dropImport = useDropImport();
-
-	// Global keyboard shortcuts
 	const { handleKeydown } = useKeyboardShortcuts({
 		editActiveConversation: () => chatSidebar?.editActiveConversation?.(),
 		navigateToNextConversation: () => navigateToConversation(1),
-		navigateToNextTab: () => navigateToTab(1),
-		navigateToPrevConversation: () => navigateToConversation(-1),
-		navigateToPrevTab: () => navigateToTab(-1)
-	});
-
-	function checkApiKey() {
-		const apiKey = settingsStore.config.apiKey;
-
-		// Without a stored key there is nothing to re-validate here; the keyless
-		// 401 case is handled by validateApiKey() at navigation time, and the
-		// reload below must never fire in a keyless loop.
-		if (!apiKey || apiKey.trim() === '') {
-			return;
-		}
-
-		untrack(() => {
-			if (
-				(page.route.id === ROUTES.START ||
-					page.route.id === ROUTES.CHAT ||
-					page.route.id === ROUTES.MODELS) &&
-				page.status !== HTTP_STATUS.UNAUTHORIZED &&
-				page.status !== HTTP_STATUS.FORBIDDEN
-			) {
-				const headers: Record<string, string> = {
-					[HEADERS.CONTENT_TYPE]: MimeTypeApplication.JSON,
-					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKey.trim()}`
-				};
-
-				fetch(serverUrl('/props'), { headers })
-					.then((response) => {
-						if (
-							response.status === HTTP_STATUS.UNAUTHORIZED ||
-							response.status === HTTP_STATUS.FORBIDDEN
-						) {
-							window.location.reload();
-						}
-					})
-					.catch((e) => {
-						console.error('Error checking API key:', e);
-					});
-			}
-		});
-	}
-
-	onMount(() => {
-		updateFavicon();
-
-		startHuggingFace();
-
-		// snapshot of every backend running stream on first load, populates the sidebar spinners
-		// so the user sees each conv that has a live inference, even ones not opened yet
-		void chatStore.syncRemoteRunningStreams();
-	});
-
-	// refresh that snapshot when the tab returns to the foreground, a stream may have advanced
-	// or ended while it was hidden. snapshot only, no polling
-	function handleVisibilityChange() {
-		if (document.visibilityState !== 'visible') return;
-
-		void chatStore.syncRemoteRunningStreams();
-	}
-
-	$effect(() => {
-		void deviceStore.systemTheme.isDark;
-
-		updateFavicon();
+		navigateToPrevConversation: () => navigateToConversation(-1)
 	});
 
 	// an installed app replaces history on link clicks too, see #lib/utils/navigation.ts
@@ -249,102 +90,11 @@
 		syncLinkHistoryMode();
 	});
 
-	// Initialize server properties on app load (run once)
-	$effect(() => {
-		// Only fetch if we don't already have props
-		if (!serverStore.props) {
-			untrack(() => {
-				serverStore.fetch();
-			});
-		}
-	});
-
-	// Sync settings when server props are loaded
-	$effect(() => {
-		const serverProps = serverStore.props;
-
-		if (serverProps) {
-			untrack(() => {
-				settingsStore.syncWithServerDefaults();
-			});
-		}
-	});
-
 	// Inject custom CSS at runtime through an attachment on the head style node, which reruns when
 	// the setting changes; textContent keeps the value as text, never parsed as HTML
 	function customCss(node: HTMLStyleElement) {
 		node.textContent = (settingsStore.config.customCss as string | undefined) ?? '';
 	}
-
-	// Fetch router models when in router mode (for status and modalities)
-	// Wait for models to be loaded first, run only once
-	let routerModelsFetched = false;
-
-	$effect(() => {
-		const isRouter = serverStore.isRouterMode;
-		const modelsCount = modelsStore.models.length;
-
-		// Only fetch router models once when we have models loaded and in router mode
-		if (isRouter && modelsCount > 0 && !routerModelsFetched) {
-			routerModelsFetched = true;
-
-			untrack(() => {
-				modelsStore.fetchRouterModels();
-			});
-		}
-	});
-
-	// Live model status and load progress via the /models/sse feed (router mode)
-	$effect(() => {
-		if (!browser) return;
-
-		if (!serverStore.isRouterMode) return;
-
-		untrack(() => {
-			modelsStore.status.subscribe();
-		});
-
-		return () => {
-			modelsStore.status.unsubscribe();
-		};
-	});
-
-	// Background MCP server health checks on app load.
-	// Health-check every configured server with a URL - including disabled ones -
-	// so the MCP servers dialog can display health metadata for servers that are
-	// currently turned off. Disabled servers never get promoted to active
-	// connections (see runHealthCheck), so their tools/prompts/resources stay
-	// out of the chat-side stores.
-	// Only IDLE servers are checked; already-resolved (SUCCESS / ERROR) servers
-	// keep their existing state, so adding or removing a server does not flash
-	// every other card back through skeleton state.
-	$effect(() => {
-		if (!browser) return;
-
-		// Enable MCP off: no server is checked or connected, open connections close
-		if (!mcpStore.isFeatureEnabled) {
-			untrack(() => void mcpStore.shutdown());
-
-			return;
-		}
-
-		const mcpServers = mcpStore.getServers();
-		const serversWithUrls = mcpServers.filter((s) => s.url.trim());
-
-		if (serversWithUrls.length > 0) {
-			untrack(() => {
-				// Run health checks in background (don't await)
-				mcpStore.runHealthChecksForServers(serversWithUrls, true).catch((error) => {
-					console.warn('[layout] MCP health checks failed:', error);
-				});
-			});
-		}
-	});
-
-	// Monitor API key changes and redirect to error page if removed or changed when required
-	$effect(() => {
-		checkApiKey();
-	});
 </script>
 
 <svelte:head>
@@ -352,17 +102,9 @@
 		<style {@attach customCss}></style>
 	{/if}
 
-	<PwaMetaTags />
 </svelte:head>
 
 <svelte:window bind:innerHeight bind:innerWidth onkeydown={handleKeydown} />
-<svelte:document
-	ondragenter={dropImport.dragHandlers.dragenter}
-	ondragleave={dropImport.dragHandlers.dragleave}
-	ondragover={dropImport.dragHandlers.dragover}
-	ondrop={dropImport.dragHandlers.drop}
-	onvisibilitychange={handleVisibilityChange}
-/>
 
 <Tooltip.Provider delayDuration={TOOLTIP_DELAY_DURATION}>
 	<!-- clip, not hide: the page slid aside for the phone sidebar must not widen the document,
@@ -428,7 +170,7 @@
 
 			<!-- the phone sidebar sits under the page, so its toggle rides on the page; it steps
 			     aside while the expanded chat form covers the screen -->
-			{#if deviceStore.isMobile && page.route.id !== ROUTES.SEARCH && !uiStore.isComposerExpanded}
+			{#if deviceStore.isMobile && !uiStore.isComposerExpanded}
 				<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
 					<GlassKey
 						class="sidebar-reveal-pin-top fixed top-(--corner-control-top) left-4 z-30"
@@ -486,70 +228,7 @@
 
 	<Toaster closeButton richColors theme={mode.current} />
 
-	{#if dropImport.isDragOver}
-		<DropImportOverlay />
-	{/if}
-
-	<DialogConversationSelection
-		bind:open={dropImport.ui.showSelection}
-		conversations={dropImport.ui.availableConversations}
-		messageCountMap={dropImport.ui.selectionMessageCountMap}
-		mode="import"
-		onCancel={dropImport.cancelSelection}
-		onConfirm={dropImport.handleSelectionConfirm}
-	/>
-
-	<DialogSettingsImportPreview
-		bind:open={dropImport.ui.showSettingsPreview}
-		diff={dropImport.ui.settingsDiff}
-		onCancel={dropImport.cancelSettingsImport}
-		onConfirm={dropImport.confirmSettingsImport}
-	/>
-
-	<DialogImportConversationPreview
-		bind:open={dropImport.ui.showPreview}
-		messages={dropImport.ui.previewData?.messages}
-		onCancel={dropImport.cancelPreview}
-		onConfirm={dropImport.confirmImportSingle}
-	/>
-
-	<DialogConfirmation
-		bind:open={dropImport.ui.showOpenImported}
-		cancelText="Not now"
-		confirmText="Open"
-		description={dropImport.ui.openImported?.alreadyInLibrary
-			? `"${dropImport.ui.openImported.conv.name}" was already in your library. Open it now?`
-			: `"${dropImport.ui.openImported?.conv.name ?? ''}" is now in your library. Open it now?`}
-		onCancel={dropImport.cancelOpenImported}
-		onConfirm={dropImport.confirmOpenImported}
-		title={dropImport.ui.openImported?.alreadyInLibrary
-			? 'Already in your library'
-			: 'Conversation imported'}
-	/>
-
-	<DialogImportConversationsResult
-		bind:open={dropImport.ui.showOpenBulk}
-		conversations={dropImport.ui.importedConversations}
-		messageCountMap={dropImport.ui.bulkMessageCountMap}
-		onClose={dropImport.cancelBulk}
-		onOpen={dropImport.openConversation}
-	/>
-
-	<DialogConfirmToolChange />
-
-	<!-- a debug tool, kept with the tests and loaded on demand, so it stays out of the production bundle -->
-	{#if import.meta.env.DEV && import.meta.env.VITE_DEBUG}
-		{#await import('../../tests/debug/ViewportProbe.svelte') then { default: ViewportProbe }}
-			<ViewportProbe />
-		{/await}
+	{#if conversationsStore.offerOldImport}
+		<ZincImportOld />
 	{/if}
 </Tooltip.Provider>
-
-<!-- PWA update prompt + version -->
-<div class="fixed right-4 bottom-4 z-9999 flex flex-col items-end gap-1">
-	{#if showBuildVersion && versionStore.build}
-		<span class="text-caption-sm tabular-nums text-muted-foreground">{versionStore.build}</span>
-	{/if}
-
-	<PwaRefreshAlert needRefresh={pwa.needRefresh} updateServiceWorker={pwa.updateServiceWorker} />
-</div>

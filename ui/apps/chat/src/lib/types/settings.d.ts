@@ -79,7 +79,7 @@ export interface SettingsFieldConfig {
 	help?: string;
 	/** The longer explanation, in a tooltip beside the title. */
 	details?: string;
-	options?: Array<{ value: string; label: string; icon?: typeof Icon }>;
+	options?: Array<{ value: string; label: string; icon?: import('svelte').Component<{ class?: string }> }>;
 	/** Options rendered for RADIO fields. Each entry maps a `value` (the radio's selected value) to the underlying config `key` whose boolean state mirrors it. */
 	radioOptions?: Array<{ value: string; label: string; key: string; isExperimental?: boolean }>;
 }

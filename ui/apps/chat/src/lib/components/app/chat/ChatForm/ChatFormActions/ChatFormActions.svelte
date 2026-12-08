@@ -1,32 +1,15 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { LoaderCircle, SkipForward, Square } from '@lucide/svelte';
+	import { Square } from '@lucide/svelte';
 	import {
-		ChatFormActionRecord,
 		ChatFormActionsAdd,
 		ChatFormActionSubmit,
-		ChatFormContextGauge,
-		ModelsSelector,
-		ZincThinkingLevel
+		ZincThinkingLevel,
+		ZincToolsMode
 	} from '#lib/components/app/index.ts';
-	import {
-		CHAT_FORM_CONTROLS_FADE_MS,
-		CHAT_FORM_CONTROLS_GROW_MS,
-		ICON_CLASS_DEFAULT,
-		SET_WORKING_DIRECTORY_LABEL,
-		VOICE_MODE_MESSAGE
-	} from '#lib/constants/index.ts';
+	import { CHAT_FORM_CONTROLS_FADE_MS, CHAT_FORM_CONTROLS_GROW_MS } from '#lib/constants/index.ts';
 	import { setChatFormActionsContext } from '#lib/contexts/index.ts';
-	import { useChatFormModel } from '#lib/hooks/use-chat-form-model.svelte.ts';
-	import { useShowContextGauge } from '#lib/hooks/use-context-gauge.svelte.ts';
-	import { ChatService } from '#lib/services/index.ts';
-	import {
-		contextStatsStore,
-		conversationsStore,
-		deviceStore,
-		toolsStore
-	} from '#lib/stores/index.ts';
-	import { abbreviateWorkingDir } from '#lib/utils/index.ts';
+	import { conversationsStore } from '#lib/stores/index.ts';
 	import { cubicInOut } from 'svelte/easing';
 	import { fade } from 'svelte/transition';
 
@@ -37,37 +20,11 @@
 		/** Lay the actions out in the row around them, the add button first, the rest last. */
 		inline?: boolean;
 		isLoading?: boolean;
-		isReasoning?: boolean;
-		/** A send was asked for and waits for the dictated text to be refined. */
-		isSendWaiting?: boolean;
-		/** The dictated text in the message is still being refined. */
-		isVoiceRefining?: boolean;
-		/** Why the microphone can't record, shown on its button. */
-		micWarning?: string | null;
-		/** Voice input: whether the microphone shows, what it does, and why it can't. */
-		voice?: {
-			action: string;
-			hint: string | null;
-			show: boolean;
-			unavailableReason: string | null;
-			/** The pointer or the focus came to the microphone button, a press may follow */
-			prepare?: () => void;
-			/** It left without a press */
-			unprepare?: () => void;
-		};
 		showAddButton?: boolean;
-		showModelSelector?: boolean;
-		/** Draws the context gauge and model selector here; off when the form shows them below. */
-		showModelControls?: boolean;
-		/** The chat's working directory, which the + menu names. */
-		workingDirectory?: string | null;
 		onFileUpload?: () => void;
+		onFolderUpload?: () => void;
 		onFilesSelect?: (files: File[]) => void;
-		onMicClick?: () => void;
 		onStop?: () => void;
-		onSystemPromptClick?: () => void;
-		onToolsClick?: () => void;
-		onWorkingDirectoryClick?: () => void;
 	}
 
 	let {
@@ -76,75 +33,18 @@
 		disabled = false,
 		inline = false,
 		isLoading = false,
-		isReasoning = false,
-		isSendWaiting = false,
-		isVoiceRefining = false,
-		micWarning = null,
 		onFilesSelect,
 		onFileUpload,
-		onMicClick,
+		onFolderUpload,
 		onStop,
-		onSystemPromptClick,
-		onToolsClick,
-		onWorkingDirectoryClick,
-		showAddButton = true,
-		showModelControls = true,
-		showModelSelector = true,
-		voice,
-		workingDirectory = null
+		showAddButton = true
 	}: Props = $props();
 
-	const formModel = useChatFormModel();
-
-	let hasAudioModality = $derived(formModel.hasAudioModality);
-	let hasVideoModality = $derived(formModel.hasVideoModality);
-	let hasVisionModality = $derived(formModel.hasVisionModality);
-	let hasModelSelected = $derived(formModel.hasModelSelected);
-	let isSelectedModelInCache = $derived(formModel.isSelectedModelInCache);
-	let submitTooltip = $derived.by(() => {
-		if (!hasModelSelected) return 'Please select a model first';
-
-		if (!isSelectedModelInCache) return 'Selected model is not available, please select another';
-
-		return '';
-	});
-
-	// the microphone sits beside the send or stop button: on an empty message whenever the
-	// server has a model that hears, and while a reply streams or the message has text or a
-	// recording, disabled with its reason when no model can take a recording, so more can be
-	// said without clearing it
 	let showStop = $derived(isLoading && !canSend);
-	let showRecord = $derived.by(() => {
-		if (!voice?.show) return false;
-
-		return showStop || canSend ? !voice.unavailableReason : true;
-	});
-
-	let selectorModelRef: ModelsSelector | undefined = $state(undefined);
-
-	export function openModelSelector() {
-		selectorModelRef?.open();
-	}
-	// the streaming assistant message carries both the completion id and the model that
-	// produced it, targeting reasoning control from the same source keeps them consistent
-	let activeMessage = $derived(
-		conversationsStore.activeMessages[conversationsStore.activeMessages.length - 1]
-	);
-
-	const showContextGauge = useShowContextGauge();
 
 	setChatFormActionsContext({
 		get disabled() {
 			return disabled;
-		},
-		get hasAudioModality() {
-			return hasAudioModality;
-		},
-		get hasVideoModality() {
-			return hasVideoModality;
-		},
-		get hasVisionModality() {
-			return hasVisionModality;
 		},
 		get onFilesSelect() {
 			return onFilesSelect;
@@ -152,22 +52,8 @@
 		get onFileUpload() {
 			return onFileUpload;
 		},
-		get onSystemPromptClick() {
-			return onSystemPromptClick;
-		},
-		get onToolsClick() {
-			return onToolsClick;
-		},
-		get onWorkingDirectoryClick() {
-			return onWorkingDirectoryClick;
-		},
-		get workingDirectory() {
-			return workingDirectory
-				? abbreviateWorkingDir(workingDirectory, toolsStore.serverHome)
-				: null;
-		},
-		get workingDirectoryLabel() {
-			return this.workingDirectory ?? SET_WORKING_DIRECTORY_LABEL;
+		get onFolderUpload() {
+			return onFolderUpload;
 		}
 	});
 </script>
@@ -186,78 +72,21 @@
 		</div>
 	{/if}
 
-	<!-- the model and its gauge leave the form before the room under it opens for them, and come
-	     back once that room has closed. They stand a little apart from the keys, and from each
-	     other, as what the message goes to rather than what sends it -->
-	{#if showModelControls}
-		<div
-			in:fade={{
-				delay: CHAT_FORM_CONTROLS_FADE_MS + CHAT_FORM_CONTROLS_GROW_MS,
-				duration: CHAT_FORM_CONTROLS_FADE_MS,
-				easing: cubicInOut
-			}}
-			out:fade={{ duration: CHAT_FORM_CONTROLS_FADE_MS, easing: cubicInOut }}
-			class="flex items-center gap-0.5 md:mr-2 md:gap-1.5"
-		>
-			{#if showModelSelector}
-				<!-- ZInC: the thinking level instead of the model picker (one model) -->
-				<ZincThinkingLevel {disabled} />
-			{/if}
-
-			<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
-			{#if (showContextGauge.current || contextStatsStore.activeModelId) && !deviceStore.isMobile}
-				<ChatFormContextGauge />
-			{/if}
-		</div>
-	{/if}
-
-	{#if isVoiceRefining}
-		<span
-			class="flex items-center gap-1.5 text-caption whitespace-nowrap text-muted-foreground"
-			data-slot="voice-refining"
-			role="status"
-		>
-			<LoaderCircle class="size-icon-sm animate-spin" />
-
-			{isSendWaiting ? VOICE_MODE_MESSAGE.sendAfterRefining : VOICE_MODE_MESSAGE.refining}
-		</span>
-	{/if}
-
-	{#if isReasoning && !canSend}
-		<Button
-			class="group size-8 rounded-full p-0 max-md:size-9"
-			onclick={() =>
-				ChatService.stopReasoning(activeMessage?.completionId ?? '', activeMessage?.model)}
-			title="Skip reasoning"
-			type="button"
-			variant="secondary"
-		>
-			<span class="sr-only">Skip reasoning</span>
-
-			<SkipForward
-				class="{ICON_CLASS_DEFAULT} stroke-muted-foreground group-hover:stroke-foreground"
-			/>
-		</Button>
-	{/if}
-
-	{#snippet record(filled: boolean)}
-		<ChatFormActionRecord
-			action={voice?.action}
-			{disabled}
-			{filled}
-			hint={voice?.hint}
-			{micWarning}
-			{onMicClick}
-			onPrepare={voice?.prepare}
-			onPrepareEnd={voice?.unprepare}
-			secondary
-			unavailableReason={voice?.unavailableReason}
-		/>
-	{/snippet}
-
-	{#if showRecord && !showStop}
-		{@render record(false)}
-	{/if}
+	<!-- ZInC: the thinking level and the tools, where the model and its gauge were -->
+	<div
+		in:fade={{
+			delay: CHAT_FORM_CONTROLS_FADE_MS + CHAT_FORM_CONTROLS_GROW_MS,
+			duration: CHAT_FORM_CONTROLS_FADE_MS,
+			easing: cubicInOut
+		}}
+		out:fade={{ duration: CHAT_FORM_CONTROLS_FADE_MS, easing: cubicInOut }}
+		class="flex items-center gap-0.5 md:mr-2 md:gap-1.5"
+	>
+		{#if conversationsStore.mode === 'full'}
+			<ZincToolsMode {disabled} />
+		{/if}
+		<ZincThinkingLevel {disabled} />
+	</div>
 
 	{#if showStop}
 		<Button
@@ -273,17 +102,6 @@
 			/>
 		</Button>
 	{:else}
-		<ChatFormActionSubmit
-			canSend={canSend && (showModelSelector ? hasModelSelected && isSelectedModelInCache : true)}
-			{disabled}
-			loading={isSendWaiting}
-			showErrorState={showModelSelector && hasModelSelected && !isSelectedModelInCache}
-			tooltipLabel={submitTooltip}
-		/>
-	{/if}
-
-	<!-- while a reply streams, the microphone is the last button, filled like stop -->
-	{#if showRecord && showStop}
-		{@render record(true)}
+		<ChatFormActionSubmit {canSend} {disabled} />
 	{/if}
 </div>

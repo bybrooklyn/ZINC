@@ -2,8 +2,7 @@
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import { Plus } from '@lucide/svelte';
-	import { attachmentTooltipText, ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
-	import { mcpStore, toolsStore } from '#lib/stores/index.ts';
+	import { ATTACHMENT_MENU_TEXT, ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 
 	interface Props {
 		disabled?: boolean;
@@ -22,15 +21,13 @@
 			type="button"
 			variant="ghost"
 		>
-			<span class="sr-only"
-				>{attachmentTooltipText(toolsStore.isAvailable, mcpStore.isFeatureEnabled)}</span
-			>
+			<span class="sr-only">{ATTACHMENT_MENU_TEXT.TOOLTIP}</span>
 
 			<Plus class={ICON_CLASS_DEFAULT} />
 		</Button>
 	</Tooltip.Trigger>
 
 	<Tooltip.Content>
-		<p>{attachmentTooltipText(toolsStore.isAvailable, mcpStore.isFeatureEnabled)}</p>
+		<p>{ATTACHMENT_MENU_TEXT.TOOLTIP}</p>
 	</Tooltip.Content>
 </Tooltip.Root>

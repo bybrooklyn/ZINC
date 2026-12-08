@@ -32,7 +32,7 @@
 	} from '#lib/constants/index.ts';
 	import { AttachmentType, BooleanString, ColorMode, UrlProtocol } from '#lib/enums/index.ts';
 	import { createStickToBottom } from '#lib/hooks/use-stick-to-bottom.svelte.ts';
-	import { mediaGalleryStore, settingsStore } from '#lib/stores/index.ts';
+	import { settingsStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessageExtra } from '#lib/types/database.js';
 	import {
 		copyCodeToClipboard,
@@ -469,7 +469,7 @@
 
 		if (attachment) {
 			event.preventDefault();
-			mediaGalleryStore.show(attachment);
+			if ('base64Url' in attachment) window.open(attachment.base64Url, '_blank', 'noopener');
 
 			return;
 		}
