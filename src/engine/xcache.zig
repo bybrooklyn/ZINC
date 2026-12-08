@@ -15,7 +15,7 @@ const Ptr = hal.DevPtr;
 pub const max_hits = 8;
 
 /// ZINC_XCACHE_POLICY (lfu, lru2), ZINC_XCACHE_FILLS (a token), ZINC_XCACHE_HALF (tokens),
-/// ZINC_XCACHE_WEIGHTED=0 (lfu counts uses, not router weight).
+/// ZINC_XCACHE_WEIGHTED=1 (lfu counts router weight, not uses).
 /// lru2 is the old cache exactly: 2 fills a token unless ZINC_XCACHE_FILLS says otherwise.
 pub fn envOpts() xslots.Opts {
     var o: xslots.Opts = .{};

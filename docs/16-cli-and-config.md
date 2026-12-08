@@ -19,7 +19,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_NO_DEVPREFILL` | Prefill on the host path. |
 | `ZINC_NO_GRAPHS` | No CUDA graphs. |
 | `ZINC_XCACHE_MB` | VRAM expert cache size; `0` off. Default: the plan's (what is left after the trunk, the attention mirror and the MTP head, 700 MB kept; none under 8 experts a layer). |
-| `ZINC_XCACHE_POLICY` | `lfu` (default: router-weighted use counts halved every 128 tokens, the token's best 3 misses filled after it) or `lru2` (the old cache: LRU, second-miss admission, 2 fills a token). `ZINC_XCACHE_FILLS`, `ZINC_XCACHE_HALF`, `ZINC_XCACHE_WEIGHTED=0` tune `lfu`. |
+| `ZINC_XCACHE_POLICY` | `lfu` (default: use counts halved every 64 tokens, the token's best 3 misses filled after it) or `lru2` (the old cache: LRU, second-miss admission, 2 fills a token). `ZINC_XCACHE_FILLS`, `ZINC_XCACHE_HALF`, `ZINC_XCACHE_WEIGHTED=1` (count router weight) tune `lfu`. |
 | `ZINC_XRES_LAYERS` | Layers whose 256 experts all sit in VRAM (4-bit rows, ~396 MiB a layer), run there with no CPU experts. Default: the plan's (only past 96 cache slots a layer; a layer if there is no room for 8). |
 | `ZINC_ROUTE_TRACE` | File: every routing choice, for `zn bench xcache --trace FILE`. |
 | `ZINC_DEFER`, `ZINC_DEFER_MINW` | Expert deferral (`engine/defer.zig`, docs/24), off by default, lossy: each layer's `k` lowest-weight routed experts (or those under weight `x`; with both, at most `k` under `x`; 2 always stay) run while the GPU runs the next layer, and land at the end of that layer's MoE block with their own layer's inject weights. Device-step decode only (not prefill, verify rounds, resident layers or the last layer). `zn bench defer`: synthetic critical path. |
