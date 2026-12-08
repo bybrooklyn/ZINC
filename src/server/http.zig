@@ -1907,6 +1907,10 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
         sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"the request ended before its headers or Content-Length\"}}");
         return;
     }
+    if (tooDeep(req_buf.items[hdr_end.?..]) and !std.mem.startsWith(u8, requestPath(req_buf.items), "/zinc/files")) {
+        sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"JSON nested deeper than 256 levels\"}}");
+        return;
+    }
     // generation is one at a time; everything else answers at once
     const api = chatApi(req_buf.items);
     const locked = cfg.io != null and (api != null or conv_turn.route(req_buf.items) != null) and verdict(cfg, req_buf.items, cfd) == .ok;
@@ -1932,6 +1936,30 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
     };
     if (api != null and shutdown.requested()) return sendShuttingDown(cfd, api.?);
     serveRequest(alloc, cfg, req_buf.items, cfd);
+}
+
+/// A JSON body nested past 256: parsing is iterative, but writing a Value out (or copying
+/// one) recurses: 4M levels of "[" overflowed a thread's stack in Stringify.
+fn tooDeep(body: []const u8) bool {
+    var depth: usize = 0;
+    var in_str = false;
+    var esc = false;
+    for (body) |c| {
+        if (in_str) {
+            if (esc) esc = false else if (c == '\\') esc = true else if (c == '"') in_str = false;
+            continue;
+        }
+        switch (c) {
+            '"' => in_str = true,
+            '[', '{' => {
+                depth += 1;
+                if (depth > 256) return true;
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return false;
 }
 
 fn sendShuttingDown(fd: std.c.fd_t, api: chat.Api) void {
@@ -2478,6 +2506,15 @@ fn expectConnection(cfg: ServerConfig, req: []const u8, status: []const u8) !voi
     try std.testing.expect(n > 0);
     try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 ");
     try std.testing.expectStringStartsWith(buf["HTTP/1.1 ".len..@intCast(n)], status);
+}
+
+test "a JSON body nested past 256 levels is a 400, not a stack overflow" {
+    const open: [300]u8 = @splat('[');
+    const close: [300]u8 = @splat(']');
+    const deep = open ++ close;
+    try expectConnection(.{}, std.fmt.comptimePrint("POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n", .{deep.len}) ++ deep, "400");
+    try std.testing.expect(!tooDeep("{\"a\":\"" ++ open ++ "\\\"\"}"));
+    try std.testing.expect(!tooDeep(open[0..256] ++ close[0..256]));
 }
 
 test "Content-Length: overflow is 413, garbage or conflicting values are 400" {
