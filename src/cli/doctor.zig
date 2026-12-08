@@ -96,7 +96,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
     try r.section("Config");
     try savedConfig(io, a, &r, home, data);
     try r.section("Tools");
-    if (sandbox.check(a, io)) |why| {
+    if (@import("builtin").os.tag.isDarwin()) {
+        try r.line(.info, "run_code", "the code tool is off on macOS: its sandbox is bubblewrap, which is Linux only", .{});
+    } else if (sandbox.check(a, io)) |why| {
         try r.line(.warn, "run_code", "{s}: the code tool is off", .{why});
         try r.fix("install bubblewrap (pacman -S bubblewrap, apt install bubblewrap) and allow user namespaces", .{});
     } else try r.line(.ok, "run_code", "bubblewrap sandbox works (no network, workspace only)", .{});
