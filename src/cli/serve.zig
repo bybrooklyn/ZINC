@@ -266,6 +266,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // the memory governor (docs/26 §5.1); ZINC_GOV=0: off
     var g = governor(arena, io, &model, &sessions, gpu != null, adapt);
     defer g.deinit();
+    if (dev) |d| idle_state.unpin = .{ .ctx = d, .f = struct {
+        fn f(p: *anyopaque) void {
+            @as(*engine.devstep.Dev, @ptrCast(@alignCast(p))).dropXpf();
+        }
+    }.f };
     const gov_off = if (std.c.getenv("ZINC_GOV")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     if (!gov_off) g.start();
     if (g.thread != null) sessions.hook = g.hook();

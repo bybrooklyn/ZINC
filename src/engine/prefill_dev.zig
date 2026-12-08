@@ -436,7 +436,7 @@ fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
         const same = for (m.layers, 0..) |*l, li| {
             if (x.has(li)) break if (l.moe.bp) |bp| x.spans[0][0].ptr == bp.gu[0].data else false;
         } else false;
-        const rewarm = x.unpinned_warm and !@import("warm.zig").busy(); // can pin now
+        const rewarm = x.unpinned_warm and !@import("warm.zig").pinUnsafe(); // can pin now
         if (x.cap >= cap and same and !rewarm) return x;
         x.deinit();
         d.xpf = null;

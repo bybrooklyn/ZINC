@@ -164,8 +164,8 @@ pub const XPf = struct {
             x.deinit();
             return null;
         }
-        // no page-lock over pages warm.zig is about to replace (mremap)
-        x.unpinned_warm = o.pin and @import("warm.zig").busy();
+        // no page-lock over pages warm.zig or xtier is about to replace (mremap, mmap)
+        x.unpinned_warm = o.pin and @import("warm.zig").pinUnsafe();
         if (o.pin and !x.unpinned_warm) x.pin();
         if (x.reg == null) {
             const i = io orelse {

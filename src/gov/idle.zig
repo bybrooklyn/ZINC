@@ -9,6 +9,7 @@ const std = @import("std");
 const RowCache = @import("../engine/ple_cache.zig").RowCache;
 const ways = @import("../engine/ple_cache.zig").ways;
 const xtier = @import("../engine/xtier.zig");
+const warm = @import("../engine/warm.zig");
 const xadapt = @import("../engine/xadapt.zig");
 const filemap = @import("../engine/filemap.zig");
 const os = @import("../sys/os.zig");
@@ -26,6 +27,9 @@ pub const Idle = struct {
     resume_ms: f64 = 0, // until every expert was back (background)
     mu: std.atomic.Mutex = .unlocked,
     filler: ?std.Thread = null,
+    /// First in a release (gate held): drop what page-locks the experts copy (serve: the
+    /// prefill streamer, Dev.dropXpf), or the remap frees nothing and the refill doubles it.
+    unpin: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque) void } = null,
 
     /// Give memory back (the caller holds the governor's gate: no request runs).
     pub fn release(i: *Idle, to: State) void {
@@ -39,6 +43,7 @@ pub const Idle = struct {
         const t0 = os.monoNs();
         if (from == .active) {
             if (xtier.current) |t| {
+                if (i.unpin) |h| h.f(h.ctx);
                 i.budget = t.budget.load(.acquire);
                 t.setBudget(0);
             }
@@ -67,7 +72,13 @@ pub const Idle = struct {
         i.join();
         for (i.caches) |c| c.setWays(ways);
         if (xadapt.active) |a| a.ceiling.store(i.ceiling, .monotonic);
-        if (xtier.current != null) i.filler = std.Thread.spawn(.{}, refill, .{ i, i.budget }) catch null;
+        if (xtier.current != null) {
+            _ = warm.moving.fetchAdd(1, .acq_rel); // the request may start a prefill first
+            i.filler = std.Thread.spawn(.{}, refill, .{ i, i.budget }) catch blk: {
+                _ = warm.moving.fetchSub(1, .acq_rel);
+                break :blk null;
+            };
+        }
         i.resumes += 1;
         i.state.store(.active, .release);
     }
@@ -82,6 +93,7 @@ pub const Idle = struct {
     }
 
     fn refill(i: *Idle, budget: u64) void {
+        defer _ = warm.moving.fetchSub(1, .acq_rel);
         const t0 = os.monoNs();
         if (xtier.current) |t| t.setBudget(budget);
         i.resume_ms = @as(f64, @floatFromInt(os.monoNs() - t0)) / 1e6;

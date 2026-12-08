@@ -71,19 +71,31 @@ test "expert tiers: hottest resident, none, all; tokens equal the file-mapped ru
     try testing.expectEqualSlices(u32, &want, &got);
     try testing.expectEqualSlices(u8, bytes, mapped); // every byte as in the file
 
-    // pause mid-conversation (a token while paused), resume, go on: the same tokens
-    var idle: @import("../gov/idle.zig").Idle = .{};
+    // pause mid-conversation (a token while paused), resume, go on: the same tokens; what
+    // page-locks the copy goes before it moves, and none may start while it moves back
+    const Unpin = struct {
+        var at: ?u64 = null; // the resident bytes when unpin ran
+        fn f(p: *anyopaque) void {
+            at = @as(*xtier.Tiers, @ptrCast(@alignCast(p))).resident.load(.acquire);
+        }
+    };
+    var idle: @import("../gov/idle.zig").Idle = .{ .unpin = .{ .ctx = t, .f = Unpin.f } };
+    const warm = @import("warm.zig");
     var st = try mz.State.init(testing.allocator, &model);
     defer st.deinit();
     var tok: u32 = 7;
     for (&got, 0..) |*o, i| {
         if (i == 4) {
+            try testing.expect(!warm.pinUnsafe());
             idle.release(.paused);
             try testing.expectEqual(@as(u64, 0), t.resident.load(.acquire));
+            try testing.expectEqual(total, Unpin.at.?); // before the copy went
         }
         if (i == 6) {
             idle.wake();
+            try testing.expect(warm.pinUnsafe()); // from wake until the refill is done
             idle.deinit(); // the experts are back
+            try testing.expect(!warm.pinUnsafe());
             try testing.expectEqual(total, t.resident.load(.acquire));
         }
         tok = @intCast(std.mem.indexOfMax(f32, (try model.step(&st, tok, true)).?));

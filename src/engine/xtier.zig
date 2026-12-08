@@ -104,6 +104,8 @@ pub const Tiers = struct {
     /// round in progress. All or none move the whole span at once (one mapping, 2 MB
     /// pages, warm.swapIn's 4 threads), not expert by expert.
     pub fn setBudget(t: *Tiers, budget: u64) void {
+        _ = warm.moving.fetchAdd(1, .acq_rel); // no page-lock may start over pages moving
+        defer _ = warm.moving.fetchSub(1, .acq_rel);
         t.budget.store(budget, .release);
         while (!t.mu.tryLock()) std.Thread.yield() catch {};
         defer t.mu.unlock();
@@ -122,6 +124,8 @@ pub const Tiers = struct {
 
     /// Move at most `max_move` bytes toward the hottest set within the budget (the driver).
     pub fn rebalance(t: *Tiers, max_move: u64) void {
+        _ = warm.moving.fetchAdd(1, .acq_rel);
+        defer _ = warm.moving.fetchSub(1, .acq_rel);
         if (!t.mu.tryLock()) return;
         defer t.mu.unlock();
         t.round(max_move);
@@ -221,6 +225,7 @@ pub var round_bytes: u64 = 256 << 20;
 
 /// Rebalance `current` every `period_ms` on a background thread while experts are routed.
 pub fn startDriver(period_ms: u64) void {
+    warm.no_pin = true; // it moves pages under the span at any time: never page-lock it
     stopping.store(false, .release);
     driver = std.Thread.spawn(.{}, drive, .{period_ms}) catch null;
 }
@@ -229,6 +234,7 @@ pub fn stopDriver() void {
     stopping.store(true, .release);
     if (driver) |d| d.join();
     driver = null;
+    warm.no_pin = false;
 }
 
 fn drive(period_ms: u64) void {

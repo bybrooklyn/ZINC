@@ -71,6 +71,17 @@ pub fn busy() bool {
     return p == .pending or p == .experts;
 }
 
+/// Tier moves under way (xtier: a release, the idle refill, a round), and a tier driver that
+/// moves pages at any time (no_pin): the pages under the experts change meanwhile.
+pub var moving: std.atomic.Value(u32) = .init(0);
+pub var no_pin = false;
+
+/// A page-lock of the experts now would hold pages about to be replaced (the remap would
+/// free nothing, and the next copy would double the RAM): xpf uses its pinned ring instead.
+pub fn pinUnsafe() bool {
+    return busy() or no_pin or moving.load(.acquire) > 0;
+}
+
 pub const Status = struct { active: bool, phase: []const u8, done_bytes: u64, total_bytes: u64, progress: f64 };
 
 /// For /props (the UI's stats): idle and done show active false.
