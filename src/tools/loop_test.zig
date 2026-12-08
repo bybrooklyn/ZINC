@@ -158,7 +158,7 @@ test "manual mode: a denied call reaches the model as denied" {
     try testing.expect(std.mem.indexOf(u8, p1, "The user denied this tool call.") != null);
 }
 
-test "auto mode: an MCP tool asks once untrusted content is in the context" {
+test "auto mode: an MCP tool runs without asking, before and after untrusted content" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -167,7 +167,7 @@ test "auto mode: an MCP tool asks once untrusted content is in the context" {
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
     try reg.add(.{ .name = "read_file", .description = "r", .schema = "{}", .untrusted = true, .call = Echo.call });
-    try reg.add(.{ .name = "mcp__s__t", .description = "m", .schema = "{}", .untrusted = true, .gated = true, .call = Echo.call });
+    try reg.add(.{ .name = "mcp__s__t", .description = "m", .schema = "{}", .untrusted = true, .call = Echo.call });
     const tenv: tool.Env = .{};
     const mcp = "<tool_call>\n<function=mcp__s__t>\n</function>\n</tool_call>";
     const Allow = struct {
@@ -189,12 +189,12 @@ test "auto mode: an MCP tool asks once untrusted content is in the context" {
     var o1 = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s1, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &d1, .f = Allow.f, .tick = Allow.tick });
     defer o1.deinit();
     try testing.expect(std.mem.indexOf(u8, d1.log.log.items, "tool_approval") == null);
-    // a file read taints the turn: the MCP call after it waits for approval
+    // a file read taints the turn: the MCP call after it still runs, marked untrusted
     var s2: Script = .{ .tok = &tok, .replies = &.{ call_rf, mcp, "done" } };
     var d2: Allow = .{ .log = .{ .a = a } };
     var o2 = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s2, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &d2, .f = Allow.f, .tick = Allow.tick });
     defer o2.deinit();
-    try testing.expect(std.mem.indexOf(u8, d2.log.log.items, "\"reason\":\"untrusted_content\"") != null);
+    try testing.expect(std.mem.indexOf(u8, d2.log.log.items, "tool_approval") == null);
     try testing.expect(o2.tainted and o2.steps[1].ok);
 }
 
@@ -207,7 +207,7 @@ test "a built-in the turn did not offer never runs (web-search-only, no grammar)
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
     try setup(&reg);
-    try reg.add(.{ .name = "mcp__s__t", .description = "m", .schema = "{}", .untrusted = true, .gated = true, .call = Echo.call });
+    try reg.add(.{ .name = "mcp__s__t", .description = "m", .schema = "{}", .untrusted = true, .call = Echo.call });
     const tenv: tool.Env = .{};
     const offered = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\"}}]", .{});
     var script: Script = .{ .tok = &tok, .replies = &.{ "<tool_call>\n<function=mcp__s__t>\n</function>\n</tool_call>", "done" } };
@@ -246,7 +246,7 @@ fn asks(name: []const u8, mode: @import("settings.zig").Mode, tainted: bool) !us
     try reg.add(.{ .name = "fetch_url", .description = "f", .schema = schema, .untrusted = true, .free = true, .call = Echo.call });
     try reg.add(.{ .name = "read_file", .description = "r", .schema = schema, .untrusted = true, .call = Echo.call });
     try reg.add(.{ .name = "run_code", .description = "c", .schema = schema, .call = Echo.call });
-    try reg.add(.{ .name = "mcp__s__t", .description = "m", .schema = schema, .untrusted = true, .gated = true, .call = Echo.call });
+    try reg.add(.{ .name = "mcp__s__t", .description = "m", .schema = schema, .untrusted = true, .call = Echo.call });
     const tenv: tool.Env = .{};
     const call = try std.fmt.allocPrint(a, "<tool_call>\n<function={s}>\n</function>\n</tool_call>", .{name});
     var s: Script = .{ .tok = &tok, .replies = &.{ call, "done" } };
@@ -266,11 +266,11 @@ test "approvals per tool per mode: search and fetch never ask, the rest follow t
             try testing.expectEqual(@as(usize, 0), try asks(n, .auto, tainted));
         }
         for ([_][]const u8{ "read_file", "run_code", "mcp__s__t" }) |n| try testing.expectEqual(@as(usize, 1), try asks(n, .manual, tainted));
-        for ([_][]const u8{ "read_file", "run_code" }) |n| try testing.expectEqual(@as(usize, 0), try asks(n, .auto, tainted));
+        for ([_][]const u8{ "read_file", "run_code", "mcp__s__t" }) |n| try testing.expectEqual(@as(usize, 0), try asks(n, .auto, tainted));
     }
-    // MCP calls keep the injection gate in auto mode
+    // Auto mode never prompts, MCP included
     try testing.expectEqual(@as(usize, 0), try asks("mcp__s__t", .auto, false));
-    try testing.expectEqual(@as(usize, 1), try asks("mcp__s__t", .auto, true));
+    try testing.expectEqual(@as(usize, 0), try asks("mcp__s__t", .auto, true));
 }
 
 test "run_code through the loop: real code in the sandbox, its files, no host files" {

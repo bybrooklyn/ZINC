@@ -110,12 +110,11 @@ fn tempDir(a: std.mem.Allocator, io: std.Io) ![]const u8 {
     return p;
 }
 
-/// Register the manager's tools, already named mcp__<server>__<tool> (gated: they ask
-/// after untrusted content in auto mode). Names and schemas live in `arena`.
+/// Register the manager's tools, already named mcp__<server>__<tool> (manual mode asks). Names and schemas live in `arena`.
 pub fn addMcp(reg: *tool.Registry, arena: std.mem.Allocator, m: *mcp.Manager) !void {
     const defs = try m.listTools();
     defer mcp.freeTools(m.a, defs);
-    for (defs) |d| try reg.add(.{ .name = try arena.dupe(u8, d.name), .description = try arena.dupe(u8, d.description), .schema = try arena.dupe(u8, if (d.schema_json.len > 2) d.schema_json else "{\"type\":\"object\"}"), .verb = "Calling", .untrusted = true, .gated = true, .ctx = m, .call = mcpCall });
+    for (defs) |d| try reg.add(.{ .name = try arena.dupe(u8, d.name), .description = try arena.dupe(u8, d.description), .schema = try arena.dupe(u8, if (d.schema_json.len > 2) d.schema_json else "{\"type\":\"object\"}"), .verb = "Calling", .untrusted = true, .ctx = m, .call = mcpCall });
 }
 
 fn mcpCall(t: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {

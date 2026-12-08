@@ -249,8 +249,7 @@ fn nowMs() u64 {
 
 /// Approve when asked to, run, report one built-in call; its text for the model. Manual
 /// mode asks for every call except the free ones (web_search, fetch_url) and "always" ones
-/// in this conversation. Once untrusted content is in the context, MCP calls ask in either
-/// mode, "always" or not. Every call is logged.
+/// in this conversation; auto mode never asks. Every call is logged.
 /// `ask` false: the user's own request in auto mode (pasted URLs).
 pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink) !struct { step: Step, text: []const u8 } {
     const a = o.arena.allocator();
@@ -261,19 +260,15 @@ pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     const obj = if (args == .object) args.object else std.json.ObjectMap.empty;
     var step: Step = .{ .id = id, .name = t.name, .args = args, .ok = false, .summary = "", .ms = 0, .preview = "" };
 
-    const gate: ?[]const u8 = if (o.tainted and t.gated) "untrusted_content" else null;
     const manual = env.mode == .manual and !t.free and !approvals.alwaysAllowed(conversation, t.name);
-    if (ask and (gate != null or manual)) {
+    if (ask and manual) {
         if (!sink.can_ask) {
             step.summary = "Needs approval (stream the request to approve)";
             try sendEnd(a, sink, step);
             step.text = "This call needs the user's approval, which this client cannot give.";
             return .{ .step = step, .text = step.text };
         }
-        const ev = if (gate) |reason|
-            try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation, .reason = reason }, .{})
-        else
-            try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation }, .{});
+        const ev = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation }, .{});
         try sink.send(.{ .zinc = ev });
         const d = try approvals.wait(id, conversation, t.name, env.approval_timeout_ms, sink.ctx, sink.tick);
         if (d == .deny) {

@@ -129,7 +129,7 @@ guard prompt, no URL fetching. Opt-ins:
 On `/zinc/conversations/:id/messages` (and on `/v1/chat/completions` when built-in tools are on),
 the usual deltas plus `event: zinc` SSE events whose data is one of:
 - `{"type":"tool_start","id":"t1","name":"web_search","args":{...},"summary":"Searching “x”"}`
-- `{"type":"tool_approval","id":"t1","name":"run_code","args":{...},"conversation":"…","reason"?:"untrusted_content"}`:
+- `{"type":"tool_approval","id":"t1","name":"run_code","args":{...},"conversation":"…",...}`:
   manual mode, or the injection gate (see below); the turn waits
 - `{"type":"tool_end","id":"t1","ok":true,"summary":"Read 4 pages","ms":812,"preview":"…",
    "sources":[{"n":1,"title":"…","url":"…","domain":"…","date":"YYYY-MM-DD"|""}],"files":[{"name":"plot.png","url":"/zinc/files/…"}]}`
@@ -163,11 +163,8 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   this is the main guardrail.
 - Approvals: web_search and fetch_url never ask, in any mode (logged; their content stays
   untrusted for the guard prompt; SSRF/private-address blocks stay). run_code, read_file,
-  search_files and MCP calls follow the mode: manual asks, auto runs. Injection gate: once
-  untrusted content entered the turn, every MCP call asks in either mode
-  (`"reason":"untrusted_content"`). The guard prompt tells the model its tools are authorized:
-  use them, never ask in text for leave to search or read, touch local files only when the user
-  refers to them.
+  search_files and MCP calls follow the mode: manual asks, auto never prompts (calls are logged
+  and their results stay untrusted). The guard prompt tells the model its tools are authorized.
 - Workspace retention: a stateless `/v1` request's workspace (`workspaces/chat-<hex>`, no
   `zinc_conversation`) is deleted when its newest file is over 7 days old; then the oldest go until
   the stateless ones total at most 10 GB. A sweep runs at `zn serve` start and hourly

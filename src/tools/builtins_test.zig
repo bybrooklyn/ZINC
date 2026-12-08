@@ -130,7 +130,7 @@ test "addMcp: a fake server's tools registered, called and restarted through the
     try builtins.addMcp(&reg, a, &m);
     try testing.expectEqual(@as(usize, 5), reg.list.items.len);
     const t = reg.find("mcp__fk__echo").?;
-    try testing.expect(t.gated and t.untrusted);
+    try testing.expect(t.untrusted and !t.free);
     const env: tool.Env = .{ .io = testing.io };
     const r = try call(&reg, &env, a, "mcp__fk__echo", "{\"text\":\"yo\"}");
     try testing.expectEqualStrings("echo: yo (pinged)", r.text);
