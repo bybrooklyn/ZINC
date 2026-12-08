@@ -1,6 +1,6 @@
 //! The expert kernels by instruction set, picked once at run time: x86 (AVX-512 + GFNI where
 //! the build has it, as before), aarch64 NEON, + SDOT, + SMMLA, and the scalar oracles. Every
-//! table gives the oracles' y bit for bit. ZINC_ISA=scalar|neon|dot|i8mm forces one.
+//! table gives the oracles' y bit for bit. ZINC_ISA=scalar|x86|zen5|neon|dot|i8mm forces one.
 const std = @import("std");
 const builtin = @import("builtin");
 const bp2 = @import("../quant/bp2.zig");
@@ -9,7 +9,7 @@ const q4 = @import("../quant/q4.zig");
 const xmat = @import("../engine/xmat.zig");
 const Q8Matrix = xmat.Q8Matrix;
 
-pub const Isa = enum { scalar, x86, neon, dot, i8mm };
+pub const Isa = enum { scalar, x86, zen5, neon, dot, i8mm };
 
 fn Gemv(comptime T: type) type {
     return *const fn (*const T, [*]const i8, [*]const i32, [*]const f32, [*]f32) callconv(.c) void;
@@ -65,6 +65,18 @@ pub const x86 = struct {
         .mm_q4 = if (gemm_ok) zinc_gemm_q4 else null,
         .mm_q8 = zinc_gemm_q8,
     };
+    // the .S Q4 gemv and Q4/BP3/BP2 gemm (zen5 builds); the C above stays their oracle
+    const asm_table: Table = .{
+        .isa = .zen5,
+        .bp2 = zinc_gemv_bp2g_avx512,
+        .bp3 = bp3Best,
+        .q4 = zinc_gemv_q4_zen5,
+        .q8 = zinc_gemv_q8_avx512,
+        .mm_bp2 = zinc_gemm_bp2_zen5,
+        .mm_bp3 = zinc_gemm_bp3_zen5,
+        .mm_q4 = zinc_gemm_q4_zen5,
+        .mm_q8 = zinc_gemm_q8,
+    };
 };
 
 fn Arm(comptime sfx: []const u8, comptime isa: Isa) type {
@@ -93,6 +105,10 @@ pub fn available(buf: *[4]*const Table) []*const Table {
     if (builtin.cpu.arch == .x86_64) {
         buf[n] = &x86.table;
         n += 1;
+        if (x86.zen5) { // not the default until measured on the real model
+            buf[n] = &x86.asm_table;
+            n += 1;
+        }
     } else if (arm) {
         const f = zinc_arm_features();
         if (f & 3 == 3) {
