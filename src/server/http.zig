@@ -1299,7 +1299,11 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             };
         }
         if (wantsStream(alloc, req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatAnthropicSseWithThinking(alloc, raw_out, thinking) };
-        return .{ .status = "200 OK", .content_type = "application/json", .body = try formatAnthropicResponseWithThinking(alloc, raw_out, thinking) };
+        const ant = try formatAnthropicResponseWithThinking(alloc, raw_out, thinking);
+        defer alloc.free(ant);
+        const zero = "{\"input_tokens\":0,\"output_tokens\":0}}";
+        std.debug.assert(std.mem.endsWith(u8, ant, zero));
+        return .{ .status = "200 OK", .content_type = "application/json", .body = try std.fmt.allocPrint(alloc, "{s}{f}}}", .{ ant[0 .. ant.len - zero.len], AntUsage{ .u = usage } }) };
     }
     return .{
         .status = "404 Not Found",
@@ -1664,10 +1668,19 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
     try ctx.close();
 
     const stop_reason = if (ctx.saw_tool) "tool_use" else if (reply_truncated) "max_tokens" else if (ctx.filt.hit != null) "stop_sequence" else "end_turn";
-    var end_buf: [256]u8 = undefined;
-    const end_msg = std.fmt.bufPrint(&end_buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{ stop_reason, produced }) catch return;
+    var end_buf: [512]u8 = undefined;
+    const u: AntUsage = .{ .u = .{ .input = prompt_ids.len, .cached = lm.reused_tokens, .output = produced } };
+    const end_msg = std.fmt.bufPrint(&end_buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{f}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{ stop_reason, u }) catch return;
     try writeAll(fd, end_msg);
 }
+
+/// Anthropic usage: input_tokens are the ones not read from a cache.
+const AntUsage = struct {
+    u: responses.Usage,
+    pub fn format(a: AntUsage, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":{d}}}", .{ a.u.input -| a.u.cached, a.u.cached, a.u.output });
+    }
+};
 
 /// Until Ctrl+C / SIGTERM; then new connections stop, replies end at their next token, and
 /// it returns whether every connection finished in time (false: the model is still in use).
