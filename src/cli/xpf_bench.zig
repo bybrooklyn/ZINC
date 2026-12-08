@@ -15,7 +15,7 @@ const H = 2048;
 const I = 512;
 const E = 256;
 const K = 8;
-const N = 512;
+var N: usize = 512; // ZINC_XPF_BENCH_N: the first part's chunk
 const LH = 4; // layers in RAM
 const L = 40; // layers a chunk
 const threads = 8; // the engine's default on a 16-thread CPU
@@ -37,6 +37,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
         return 1;
     };
     defer gpu.deinit();
+    if (std.c.getenv("ZINC_XPF_BENCH_N")) |v| N = std.fmt.parseInt(usize, std.mem.span(v), 10) catch N;
     const lay: bpx.Layout = .{ .layers = LH, .experts = E, .hidden = H, .inter = I };
     const bytes = try gpa.alignedAlloc(u8, .fromByteUnits(4096), lay.fileBytes());
     defer gpa.free(bytes);
@@ -83,10 +84,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
         x.issued = 0;
         const both = try chunkMs(&r, x, &b, N, 0) / L;
         const overlap = (copy + compute - both) / @min(copy, compute);
-        try out.print("    a layer: copy {d:.2} ms ({d:.1} GB/s), kernels {d:.2} ms, pipelined {d:.2} ms (overlap {d:.0}%, {s}-bound): ~{d:.0} tok/s for the experts alone\n", .{ copy, layer_mb / copy, compute, both, 100 * std.math.clamp(overlap, 0, 1), if (copy > compute) "copy" else "compute", N / (both * L / 1e3) });
+        try out.print("    a layer: copy {d:.2} ms ({d:.1} GB/s), kernels {d:.2} ms, pipelined {d:.2} ms (overlap {d:.0}%, {s}-bound): ~{d:.0} tok/s for the experts alone\n", .{ copy, layer_mb / copy, compute, both, 100 * std.math.clamp(overlap, 0, 1), if (copy > compute) "copy" else "compute", @as(f64, @floatFromInt(N)) / (both * L / 1e3) });
         try out.flush();
     }
-    try sweep(&r, rnd, out);
+    if (N == 512) try sweep(&r, rnd, out); // (its sizes are 512's)
     return 0;
 }
 
@@ -99,7 +100,7 @@ fn sweep(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
     const cfgs = [_]struct { cpu: f32, mb: ?u64 }{ .{ .cpu = 0, .mb = null }, .{ .cpu = 0.25, .mb = null }, .{ .cpu = 0.5, .mb = null }, .{ .cpu = 0, .mb = 420 } };
     for ([_]usize{ 128, 256, 512 }) |n| {
         const b = try chunk(r.gpa, rnd, n);
-        const trunk = t512 * @as(f64, @floatFromInt(n)) / N;
+        const trunk = t512 * @as(f64, @floatFromInt(n)) / 512;
         var t0 = Gpu.now();
         for (0..L) |li| {
             try sleep(r.io, trunk);
