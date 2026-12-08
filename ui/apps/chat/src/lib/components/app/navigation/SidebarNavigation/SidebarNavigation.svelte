@@ -530,7 +530,7 @@
 	initialSection={settingsTarget?.slug}
 />
 
-<DialogSearch bind:open={searchOpen} />
+<DialogSearch bind:open={searchOpen} onAction={handleSidebarAction} />
 
 
 <style>
