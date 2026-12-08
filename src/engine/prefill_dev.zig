@@ -186,10 +186,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     if (lent) |l| xpf.lent = .{ .dev = l.dev, .bytes = l.host.len };
     defer if (lent) |l| { // (an error: the streamer released first, below)
         xpf.lent = null;
-        gpu.restore(l) catch {
-            gpu.failed = true;
-            std.debug.print("zn: prefill: the lm_head could not go back to VRAM\n", .{});
-        };
+        gpu.restore(l) catch restoreFailed(gpu, m);
     };
     // the chunk's VRAM before any chunk runs (so none fails halfway, its state half-advanced),
     // halved while short (another process, the desktop); none at all: the caller's host path
@@ -378,10 +375,21 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         lent = null;
         xpf.lent = null;
         const t0 = ttft.now();
-        try gpu.restore(l);
+        gpu.restore(l) catch |e| { // (its region dropped: no garbage read as the lm_head)
+            restoreFailed(gpu, m);
+            return e;
+        };
         if (ttft.on()) std.debug.print("prefill: lm_head back in VRAM in {d} ms\n", .{(ttft.now() - t0) / 1_000_000});
     }
     try d.pull(st);
+}
+
+/// The lm_head's bytes did not go back up: its region goes (the device step then fails as
+/// not resident, loudly, rather than reading what the ring left there).
+fn restoreFailed(gpu: anytype, m: *const Model) void {
+    gpu.failed = true;
+    gpu.drop(m.lm_head);
+    std.debug.print("zn: prefill: the lm_head could not go back to VRAM\n", .{});
 }
 
 /// prefill.plePart with its two projections on the device (the tensor cores for bf16): x
