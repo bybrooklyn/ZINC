@@ -595,9 +595,7 @@ pub const Session = struct {
                 break :blk n;
             } else if (out.len > 0 and gate.paused == 0) blk: {
                 const most = @min(out.len, options.max_draft);
-                // expert deferral steps alone (verify_dev.ready): no drafts to drop
-                const defers = if (self.st.dev) |dv| dv.dfr != null else false;
-                const want = if (defers) 0 else if (options.adapt) self.spec_depth.pick(most) else most;
+                const want = if (options.adapt) self.spec_depth.pick(most) else most;
                 if (want == 0) break :blk 0;
                 const clock = HeadClock.start(self);
                 const t0 = Gpu.now();
