@@ -318,6 +318,52 @@ test "DFlash2 in a mix with lookup: greedy output unchanged, its context the tea
     try Heads.expectNear(try teacherForced(a, &model, ref, s.history.items, 42), got_heads, 1e-3);
 }
 
+test "DFlash2 beside an MTP head in a mix: the head gets streams, the drafter taps" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const df = try tinyDrafter(a, &model);
+    defer df.deinit();
+    const ref = try tinyDrafter(a, &model);
+    defer ref.deinit();
+    var mtp: @import("session.zig").TinyMtp = undefined;
+    try mtp.init(gpa, &model);
+    defer mtp.deinit(gpa);
+    const prompt = [_]u32{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264, 9, 10, 11, 12 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    const want = try plain.generate(gpa, &prompt, 30, null, .{});
+    defer gpa.free(want);
+    var o: Oracle = .{ .inner = df.drafter(), .continuation = want, .prompt_len = prompt.len };
+    var mix: Mix = .{};
+    mix.add(.mtp, mtp.drafter.drafter());
+    mix.add(.dflash, o.drafter());
+    try testing.expect(!mix.primary().taps); // (the head reads the streams)
+    // each source in turn, so both draft and both are fed every round
+    for ([_]usize{ 0, 1 }) |first| {
+        mix.fixed = .{ .a = .{ .src = first, .k = 3 } };
+        var s = try Session.init(gpa, &model, null);
+        defer s.deinit();
+        s.st.taps = &df.taps;
+        s.st.prefill_chunk = 5; // the prompt reaches both in 4 chunks
+        s.speculative = .{ .drafter = mix.primary(), .mix = &mix, .max_draft = 3, .adapt = true };
+        const got = try s.generate(gpa, &prompt, 30, null, .{});
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u32, want, got);
+        try testing.expectEqual(s.history.items.len - 1, mtp.head.state.pos);
+        try testing.expectEqualSlices(u32, s.history.items, df.seen.items);
+        try testing.expect(mix.srcs[first].picked > 0);
+        const got_heads = try Heads.of(a, df, 42, df.seen.items.len);
+        try Heads.expectNear(try teacherForced(a, &model, ref, s.history.items, 42), got_heads, 1e-3);
+    }
+}
+
 test "DFlash2 in a two-branch mix on the device trunk: the kept branch's taps feed it" {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
