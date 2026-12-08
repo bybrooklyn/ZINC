@@ -651,6 +651,7 @@ pub const Dev = struct {
     /// The stream is idle, so the copy waits on nothing.
     fn streamsOut(d: *Dev, st: *State) !void {
         if (d.want_streams) try hal.Backend.download(std.mem.sliceAsBytes(st.streams), d.streams, d.gpu.stream);
+        if (st.taps) |tp| try tp.fetch(d.gpu, 1);
     }
 
     /// The expert cache's fills of this step (timed).
@@ -699,6 +700,7 @@ pub const Dev = struct {
             try gpu.put(d.streams, st.streams);
         }
         if (d.xc) |x| x.beginToken();
+        if (st.taps) |tp| try tp.ensureDev(gpu, 1, c.hc_count);
         st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
         const pos = st.pos;
         const ga = if (gpu_attn) d.attnFor(model, st, 1) else null;
@@ -721,6 +723,7 @@ pub const Dev = struct {
                 try gpu.put(d.streams, st.streams);
             }
             try d.pre(c, &layer.attn_hc, d.attn_norm[li], true, normed);
+            if (st.taps) |tp| try tp.capture(gpu, d.k.mix, li, 1, c.hc_count, d.normed, d.gate, d.streams);
             switch (layer.kind) {
                 .linear_attention => try d.gdnLayer(c, &layer.gdn.?, d.gdn[li].?),
                 .indexed_attention => {

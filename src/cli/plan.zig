@@ -48,7 +48,7 @@ fn tier(z: anytype, exact: []const u8, fine: []const u8) u64 {
 pub fn startup(model: *const engine.Model, free_vram: ?u64, out: *std.Io.Writer) !placement.Plan {
     const p = placement.plan(sizesOf(model, placement.experts_file), free_vram, placement.ram_free, placement.want.fromEnv());
     placement.current = p;
-    placement.mtp_pending = p.mtp_bytes;
+    placement.mtp_pending = p.mtp_bytes + p.dflash_bytes;
     attn_dev.max_cap = if (p.vram != null) p.attn_cap else std.math.maxInt(usize);
     try placement.format(p, out);
     try out.flush();

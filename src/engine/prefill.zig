@@ -140,9 +140,10 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
             st.embed(m.embed, tok, p0 + t, st.x[0..H]);
             for (0..c.hc_count) |s| @memcpy(row(ch.streams, t, H4)[s * H ..][0..H], st.x[0..H]);
         }
+        if (st.taps) |tp| try tp.ensure(n);
         try layers(m, st, &ch, chunk, p0);
         if (streams) |out| @memcpy(out[done * H4 ..][0 .. n * H4], ch.streams[0 .. n * H4]);
-        if (sink) |s| s.put(chunk, ch.streams[0 .. n * H4]);
+        if (sink) |s| s.put(chunk, if (st.taps) |tp| tp.rows[0 .. n * tp.width()] else ch.streams[0 .. n * H4]);
         st.streams = row(ch.streams, n - 1, H4);
         if (logits) |all| {
             pre(c, st, &m.mixer, &ch, n, false);
@@ -176,6 +177,7 @@ pub fn layerOne(m: *const Model, st: *State, li: usize, ch: *Chunk, chunk: []con
     const ls = &st.layers[li];
     if (layer.ple) |*p| plePart(c, st, p, &ls.ple.?, ch, chunk);
     pre(c, st, &layer.attn_hc, ch, n, true);
+    if (st.taps) |tp| for (0..n) |t| tp.put(li, t, row(ch.xs, t, H), row(ch.streams, t, H * c.hc_count));
     switch (layer.kind) {
         .linear_attention => gdnPart(c, st, li, &layer.gdn.?, &ls.gdn.?, ch, n),
         .indexed_attention => try attnPart(c, st, &layer.attn.?, &ls.attn.?, li, ch, n, p0),

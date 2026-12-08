@@ -16,7 +16,7 @@ fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
-/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--spec N] [--mtp FILE] [--ascii-only | --no-ascii-only] [--ascii-output]`
+/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--spec N] [--mtp FILE | --dflash DIR] [--ascii-only | --no-ascii-only] [--ascii-output]`
 /// Greedy completion from the original safetensors weights or a ZIR package.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -35,6 +35,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var ascii_output = false;
     var spec_n: ?usize = null;
     var mtp_path: ?[]const u8 = null;
+    var dflash_dir: ?[]const u8 = null;
     var ctx: usize = 1 << 20;
     var i: usize = 0;
     while (i < args.len) {
@@ -54,15 +55,24 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             continue;
         }
         if (i + 1 >= args.len) return 1;
-        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--ctx")) ctx = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(args[i + 1]) orelse return 1 else return 1;
+        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--dflash")) dflash_dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--ctx")) ctx = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(args[i + 1]) orelse return 1 else return 1;
         i += 2;
     }
-    if (spec_n == 0) mtp_path = null;
-    const lookup_depth = spec_n orelse if (mtp_path == null) engine.spec.default_lookup_depth else 0;
+    if (spec_n == 0) {
+        mtp_path = null;
+        dflash_dir = null;
+    }
+    if (mtp_path != null and dflash_dir != null) return 1;
+    const lookup_depth = spec_n orelse if (mtp_path == null and dflash_dir == null) engine.spec.default_lookup_depth else 0;
     // default: where `zn pull` puts the checkpoint
     const model_dir = dir orelse try load.defaultModelDir(io, arena, home);
 
     engine.placement.want.mtp = mtp_path != null;
+    if (dflash_dir) |d| engine.placement.want.dflash = DFlash.vramFor(io, arena, d) catch |e| {
+        try out.print("zn gen: cannot read the DFlash2 drafter's config in '{s}': {s}\n", .{ d, @errorName(e) });
+        try out.flush();
+        return 4;
+    };
     engine.placement.want.ctx = ctx;
     // one prompt and its reply (a token is at least a byte): the mirror's room goes to experts
     engine.placement.want.need = prompt.len + (if (user) |u| u.len else 0) + max_tokens + 1024;
@@ -106,8 +116,18 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             return 4;
         };
     }
+    var dflash: DFlash = .{};
+    defer dflash.deinit();
+    if (dflash_dir) |path| {
+        session.speculative = dflash.load(io, gpa, &model, pool, gpu, path, spec_n orelse 0) catch |e| {
+            try out.print("zn gen: cannot load the DFlash2 drafter '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
+            try out.flush();
+            return 4;
+        };
+        st.taps = &dflash.df.?.taps;
+    }
     // prompt lookup alone, or (ZINC_SPEC_TREE=1, greedy) as a second branch beside MTP's
-    if (lookup_depth > 0 and (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null)) {
+    if (lookup_depth > 0 and dflash_dir == null and (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null)) {
         session.lookup = try engine.spec.Lookup.init(gpa, lookup_depth, .{});
     }
 
@@ -211,6 +231,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
                 ms(p.wall_ns -| p.expert_ns -| p.gpu_ns) / r, @as(f64, @floatFromInt(p.trips)) / r,  @as(f64, @floatFromInt(p.distinct)) / r, @as(f64, @floatFromInt(p.gpu_uses)) / r, @as(f64, @floatFromInt(p.slots)) / r,
             });
         };
+        if (dflash.df) |df| try out.print("  DFlash2 drafter: {d} blocks, {d:.2} ms a block; commits {d:.2}s ({s})\n", .{
+            df.drafts, ms(df.draft_ns) / @as(f64, @floatFromInt(@max(df.drafts, 1))), @as(f64, @floatFromInt(df.commit_ns)) / 1e9, if (df.dev != null) "GPU" else "CPU",
+        });
         if (mtp.head) |*h| if (h.dev != null) {
             const p = h.prof;
             const e: f64 = @floatFromInt(@max(p.entries, 1));
@@ -320,6 +343,39 @@ pub const Mtp = struct {
         if (self.head) |*h| h.deinit();
         if (self.ckpt) |*c| c.deinit();
         if (self.vocab) |v| gpa.free(v);
+    }
+};
+
+/// `--dflash DIR`: the DFlash2 block drafter (dflash.zig) drafts up to its block size - 1
+/// tokens a round (`--spec N` caps it) from the target's taps.
+pub const DFlash = struct {
+    df: ?*engine.dflash.DFlash = null,
+
+    /// The VRAM the drafter takes, from DIR/config.json (the plan reserves it).
+    pub fn vramFor(io: std.Io, arena: std.mem.Allocator, dir: []const u8) !u64 {
+        const path = try std.fs.path.join(arena, &.{ dir, "config.json" });
+        const json = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
+        const c = try engine.dflash.parseConfig(arena, json);
+        return engine.dflash.DFlash.gpuBytes(c, std.c.getenv("ZINC_DFLASH_BF16") != null);
+    }
+
+    pub fn load(self: *DFlash, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, gpu: ?*engine.Gpu, dir: []const u8, depth: usize) !engine.spec.Options {
+        const df = try engine.dflash.DFlash.load(io, gpa, dir, model.embed, model.lm_head, model.layers.len);
+        self.df = df;
+        df.pool = pool;
+        df.bf16 = std.c.getenv("ZINC_DFLASH_BF16") != null;
+        if (gpu) |g| {
+            if (engine.placement.current) |p| if (p.vram != null and p.dflash_bytes == 0) return error.NoVramForDrafter;
+            defer engine.placement.mtp_pending = 0; // its room is taken now
+            try df.useGpu(g);
+        }
+        const most = df.cfg.block - 1;
+        const adapt = engine.spec.adaptDefault();
+        return .{ .drafter = df.drafter(), .max_draft = if (depth > 0) @min(depth, most) else most, .adapt = adapt };
+    }
+
+    pub fn deinit(self: *DFlash) void {
+        if (self.df) |df| df.deinit();
     }
 };
 
