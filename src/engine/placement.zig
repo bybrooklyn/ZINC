@@ -76,6 +76,7 @@ pub const Want = struct {
     ctx: usize = 1 << 20,
     sessions: usize = 1,
     mtp: bool = false,
+    dflash: u64 = 0, // the DFlash2 drafter's VRAM (gen --dflash; 0: none)
     gpu_attn: bool = true,
     trunk: enum { auto, bf16, q8 } = .auto, // ZINC_GPU_WEIGHTS
     xcache_mb: ?u64 = null, // ZINC_XCACHE_MB pins it
@@ -110,6 +111,7 @@ pub const Plan = struct {
     ctx: usize = 0, // the cap (--ctx)
     mtp_bytes: u64 = 0, // the head's matrices and mirror, and its experts if mtp_x
     mtp_x: bool = false, // the head's experts in VRAM (drafts never wait on the CPU)
+    dflash_bytes: u64 = 0, // the DFlash2 drafter's (0: none, or no room)
     xres_layers: usize = 0, // layers with every expert in VRAM (no CPU experts)
     xres_bytes: u64 = 0,
     xcache_mb: u64 = 0,
@@ -170,6 +172,10 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
             left -= z.mtp_experts;
         }
     }
+    if (w.dflash > 0 and w.dflash <= left) {
+        p.dflash_bytes = w.dflash;
+        left -= w.dflash;
+    }
     const e = split(z, left, w);
     p.xres_layers = e.layers;
     p.xres_bytes = e.layers * z.slot * z.experts;
@@ -180,7 +186,7 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
 
 /// What `split` gets out of `v` bytes of VRAM after the plan's fixed parts (the admin cap).
 pub fn adaptRoom(p: Plan, v: u64) u64 {
-    return v -| (p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes);
+    return v -| (p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.dflash_bytes);
 }
 
 pub const Split = struct { layers: usize = 0, cache_mb: u64 = 0, slots: usize = 0 };
@@ -227,6 +233,7 @@ pub fn format(p: Plan, out: *std.Io.Writer) !void {
         if (p.attn_cap == 0) try out.writeAll(", attention on the CPU") else try out.print(", attention mirror {d}K tokens {d:.2} GiB{s}", .{ p.attn_cap / 1024, gib(p.attn_bytes), if (p.attn_full) "" else " (short of the working context)" });
         if (p.attn_cap > 0 and p.ctx > p.attn_cap) try out.print(" (longer: fewer layers on the GPU, then the CPU, up to {d}K)", .{p.ctx / 1024});
         if (p.mtp_bytes > 0) try out.print(", MTP {d:.2} GiB{s}", .{ gib(p.mtp_bytes), if (p.mtp_x) " (its experts too)" else "" });
+        if (p.dflash_bytes > 0) try out.print(", DFlash2 drafter {d:.2} GiB", .{gib(p.dflash_bytes)});
         if (p.xres_layers > 0) try out.print(", experts of {d} layer{s} resident {d:.2} GiB", .{ p.xres_layers, if (p.xres_layers == 1) "" else "s", gib(p.xres_bytes) });
         if (p.xcache_mb == 0) try out.writeAll(", no expert cache") else try out.print(", expert cache {d} MB ({d} a layer){s}", .{ p.xcache_mb, p.xcache_slots, if (p.xcache_pinned) " pinned" else "" });
         try out.writeAll(";");
@@ -253,7 +260,7 @@ pub var ram_free: ?u64 = null;
 pub var ram_slack: u64 = 0;
 /// Bytes of the attached experts file (load.zig).
 pub var experts_file: u64 = 0;
-/// The MTP head's VRAM until it is uploaded (the cache must leave it room).
+/// The MTP head's (or DFlash2 drafter's) VRAM until it is uploaded (the cache must leave it room).
 pub var mtp_pending: u64 = 0;
 /// VRAM the MTP head waits for to take its experts back (xadapt's reserve: the cache shrinks).
 pub var mtp_want: std.atomic.Value(u64) = .init(0);

@@ -198,6 +198,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             for (0..c.hc_count) |s| @memcpy(row(ch.streams, t, H4)[s * H ..][0..H], st.x[0..H]);
         }
         try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+        if (st.taps) |tp| try tp.ensureDev(gpu, n, c.hc_count);
         const on_gpu = if (xp) |x| n >= x.min_tokens and try x.begin(n) else false;
         for (m.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
@@ -206,6 +207,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                 try gpu.put(b.streams, ch.streams[0 .. n * H4]);
             }
             try pre(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true);
+            if (st.taps) |tp| try tp.capture(gpu, d.k.mix, li, n, c.hc_count, b.normed, b.gate, b.streams);
             switch (layer.kind) {
                 .linear_attention => {
                     const g = &layer.gdn.?;
@@ -266,8 +268,9 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             try gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
             try inject(d, b, c, n);
         }
+        if (st.taps) |tp| try tp.fetch(gpu, n);
         try gpu.get(ch.streams[0 .. n * H4], b.streams);
-        if (sink) |s| s.put(chunk, ch.streams[0 .. n * H4]);
+        if (sink) |s| s.put(chunk, if (st.taps) |tp| tp.rows[0 .. n * tp.width()] else ch.streams[0 .. n * H4]);
         st.streams = row(ch.streams, n - 1, H4);
         hyper.pre(c, st, &m.mixer, st.x[0..H], null);
         @memcpy(own, st.streams);

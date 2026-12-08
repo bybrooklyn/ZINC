@@ -13,6 +13,9 @@ pub const Drafter = struct {
     mark: ?*const fn (ctx: *anyopaque) void = null,
     /// Feedback from a verifier round that received a proposal.
     observe: ?*const fn (ctx: *anyopaque, accepted: usize, drafted: usize) void = null,
+    /// A block drafter (DFlash2): accept's rows are the target's taps (State.taps, taps.zig)
+    /// instead of its final streams, and a proposal costs the same at any depth.
+    taps: bool = false,
 };
 
 /// Each batch with drafts copies the recurrent state once. Rejection
@@ -54,6 +57,9 @@ pub const Depth = struct {
     seen: [max + 2]u8 = @splat(0),
     draft_ms: f64 = 0,
     rounds: u64 = 0,
+    /// A proposal's time does not grow with its depth (a block drafter): draft_ms is a
+    /// proposal's, not a draft's.
+    fixed_draft: bool = false,
 
     pub fn observe(d: *Depth, accepted: usize, drafted: usize) void {
         for (0..@min(drafted, max, accepted + 1)) |i| {
@@ -65,7 +71,7 @@ pub const Depth = struct {
     /// A round of `rows` took ns, its drafts draft_ns.
     pub fn timed(d: *Depth, rows: usize, ns: u64, draft_ns: u64, drafted: usize) void {
         if (rows == 0 or rows >= d.ms.len) return;
-        if (drafted > 0) ema(&d.draft_ms, @as(f64, @floatFromInt(draft_ns)) / 1e6 / @as(f64, @floatFromInt(drafted)));
+        if (drafted > 0) ema(&d.draft_ms, @as(f64, @floatFromInt(draft_ns)) / 1e6 / @as(f64, @floatFromInt(if (d.fixed_draft) 1 else drafted)));
         d.seen[rows] +|= 1;
         if (d.seen[rows] > 1) ema(&d.ms[rows], @as(f64, @floatFromInt(ns)) / 1e6);
     }
@@ -97,7 +103,8 @@ pub const Depth = struct {
         var k: usize = 0;
         var best: f64 = 1 / d.roundMs(1);
         for (1..top + 1) |i| {
-            const v = cost.chainTokens(&d.p, i) / (d.roundMs(i + 1) + @as(f64, @floatFromInt(i)) * d.draft_ms);
+            const draft = if (d.fixed_draft) d.draft_ms else @as(f64, @floatFromInt(i)) * d.draft_ms;
+            const v = cost.chainTokens(&d.p, i) / (d.roundMs(i + 1) + draft);
             if (v > best) {
                 best = v;
                 k = i;

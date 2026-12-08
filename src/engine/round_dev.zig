@@ -137,6 +137,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
         }
     }
     try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+    if (st.taps) |tp| try tp.ensureDev(gpu, n, c.hc_count);
     if (ga) |a| try a.beginRound(st, segs);
     const q_dim = c.num_heads * c.head_dim;
     const kv_dim = c.num_kv_heads * c.head_dim;
@@ -149,6 +150,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
             try gpu.put(b.streams, ch.streams[0 .. n * H4]);
         }
         try prefill_dev.pre(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true);
+        if (st.taps) |tp| try tp.capture(gpu, d.k.mix, li, n, c.hc_count, b.normed, b.gate, b.streams);
         switch (layer.kind) {
             .linear_attention => {
                 // the projections land in the round's saves (a cut back reruns from them)
@@ -206,6 +208,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     try gpu.mmDev(m.lm_head, n, b.x, v.logits);
     if (d.greedy_rounds) try argmax(d, v.logits, V, n, v.am_part, v.ids); // the rows stay (verify_dev.rowTo)
     if (ga) |a| try a.sendRound(n);
+    if (st.taps) |tp| try tp.fetch(gpu, n);
     try gpu.get(ch.streams[0 .. n * H4], b.streams);
     if (d.greedy_rounds) {
         try hal.Backend.download(std.mem.sliceAsBytes(v.host_ids[0..n]), v.ids, gpu.stream);
