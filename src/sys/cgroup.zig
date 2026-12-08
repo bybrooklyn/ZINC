@@ -134,4 +134,5 @@ fn write(root: []const u8, p: []const u8, name: []const u8, v: []const u8) bool 
 
 test {
     _ = @import("cgroup_test.zig");
+    _ = @import("resid_test.zig");
 }
