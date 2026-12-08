@@ -467,6 +467,7 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         const saved = s.drafts.enter(t.slot);
         defer s.drafts.leave(t.slot, saved);
         if (o.drafter.accept) |accept| accept(o.drafter.ctx, path[0..consumed], rows[0 .. consumed * W]);
+        recycle(s, r, o);
         // (the head's feed counts in the round's time)
         if (r.adapted and !r.batched) ss.spec_depth.timed(r.len + if (r.alt_n > 0) r.alt_n + 1 else 0, Gpu.now() - r.t0, r.draft_ns, r.proposed, r.distinct);
         if (r.drafted > 0) {
@@ -486,6 +487,18 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         return;
     }
     if (s.emitWatched(t, w.next)) t.next = w.next;
+}
+
+/// Recycling drafters (Drafter.rows): each verified node and the top token after it.
+fn recycle(s: *Scheduler, r: *Round, o: spec.Options) void {
+    const nodes = if (r.alt_n > 0) r.nodes[0 .. r.len + r.alt_n + 1] else r.toks[0..r.len];
+    const alt = if (o.alt) |x| x.rows else null;
+    var top: [64]u32 = undefined;
+    if (nodes.len > top.len or (o.drafter.rows == null and alt == null)) return;
+    const V = s.model.cfg.vocab_size;
+    for (top[0..nodes.len], 0..) |*x, i| x.* = sampler.argmax(r.lg[i * V ..][0..V]);
+    if (o.drafter.rows) |f| f(o.drafter.ctx, nodes, top[0..nodes.len]);
+    if (alt) |f| f(o.alt.?.ctx, nodes, top[0..nodes.len]);
 }
 
 fn leading(drafts: []const u32, emitted: []const u32) usize {

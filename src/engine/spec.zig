@@ -19,6 +19,8 @@ pub const Drafter = struct {
     /// The last proposal's confidences (each draft's probability under the drafter), one
     /// a draft; the count written (spec_pick cuts low ones).
     confidence: ?*const fn (ctx: *anyopaque, out: []f32) usize = null,
+    /// After a round: each verified node and the model's top token after it (recycling).
+    rows: ?*const fn (ctx: *anyopaque, nodes: []const u32, top: []const u32) void = null,
 };
 
 /// Each batch with drafts copies the recurrent state once. Rejection

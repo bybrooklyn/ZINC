@@ -584,6 +584,8 @@ pub const Session = struct {
         defer alloc.free(own_buf);
         const nodes = try alloc.alloc(u32, if (tree) 2 * (cap + 1) else 0);
         defer alloc.free(nodes);
+        const chain = try alloc.alloc(u32, cap + 1); // a chain round's nodes, for recycling
+        defer alloc.free(chain);
         const logits = try alloc.alloc(f32, try std.math.mul(usize, paths * (cap + 1), V));
         defer alloc.free(logits);
         // the main model's final streams of each verified position, for an MTP drafter
@@ -670,6 +672,7 @@ pub const Session = struct {
             }
             const alt_v = spec_sel.altVerified(alt_out[0..alt_n], alt.len, out[0..k]);
             tokens[0] = last;
+            @memcpy(chain[0 .. k + 1], tokens[0 .. k + 1]);
             const verify_start = Gpu.now();
             const round = self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot, alt, nodes) catch |e| {
                 if (sel) |s| s.abort(&self.st);
@@ -681,6 +684,7 @@ pub const Session = struct {
             const distinct = if (sel) |s| s.end(&self.spec_depth, &self.st) else null;
             // a round's rows as verified (drafts dropped for want of room: a plain step)
             const rows_n = if (!round.verified_draft) 1 else if (round.tree) k + alt.len + 2 else k + 1;
+            self.recycle(options, params, round, if (round.tree) nodes[0..rows_n] else chain[0..rows_n], logits);
             // each drafter scored by how many of its own drafts lead what came out
             const emitted = tokens[1 .. round.consumed + 1];
             const own_accepted = leading(own, emitted);
@@ -735,6 +739,19 @@ pub const Session = struct {
             }
         }
         return produced;
+    }
+
+    /// Drafters that recycle (Drafter.rows) get each verified node and the top token after it.
+    fn recycle(self: *Session, options: spec.Options, params: sampler.SampleParams, round: Round, toks: []const u32, logits: []const f32) void {
+        const a = options.drafter.rows;
+        const b = if (options.alt) |x| x.rows else null;
+        var top: [64]u32 = undefined;
+        if (a == null and b == null or toks.len > top.len) return;
+        const V = self.model.cfg.vocab_size;
+        const ids = if (self.st.dev != null and round.verified_draft and self.greedyRounds(params)) verify_dev.ids(self.st.dev.?) else null;
+        for (top[0..toks.len], 0..) |*t, r| t.* = if (ids) |g| g[r] else sampler.argmax(logits[r * V ..][0..V]);
+        if (a) |f| f(options.drafter.ctx, toks, top[0..toks.len]);
+        if (b) |f| f(options.alt.?.ctx, toks, top[0..toks.len]);
     }
 
     pub fn specSel(self: *Session) ?*spec_sel.Sel {

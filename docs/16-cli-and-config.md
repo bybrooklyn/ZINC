@@ -56,6 +56,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_SPEC_FIXED` | `1`: always draft `--spec N` (MTP default 2) with the acceptance gate, instead of the adaptive depth (`spec.Depth`: per-position acceptance and measured round times, 0 when plain steps win; MTP up to `--spec N`, else 4). |
 | `ZINC_SPEC_EVICT` | `0`: verify every draft, as before. Default (with the adaptive depth): `spec_pick` keeps the prefixes of both branches with the most tokens per ms, each draft priced by the distinct CPU experts it is guessed to add (a token's last routing; resident and cached experts free). |
 | `ZINC_SPEC_CONF` | `0`: the MTP head reports no draft confidences (`spec_pick` then uses each position's mean acceptance). |
+| `ZINC_SPEC_RECYCLE` | `1`: prompt lookup with no match drafts a chain of the model's last top token after each token (token recycling, arXiv 2408.08696; every verified row's argmax is kept). Default off. `zn bench recycle TOKENIZER FILE...`: lookup with and without it on recorded text, no model. |
 | `ZINC_SPEC_ROUTE_KEY`, `ZINC_SPEC_ROUTE_STATS` | `pair`: guess a draft's experts by (previous, token) instead of token. `1`: print the guesses' recall and how many rounds were cut, at exit. |
 | `ZINC_BENCH_PROF`, `ZINC_BENCH_VRAM`, `ZINC_BENCH_DRAFT_US` | `bench round`: kernel times of a 1- and 9-row round; the model's VRAM share of expert uses (%, default 20) and draft cost. |
 | `ZINC_COMMIT` | `gate`: the commit recorded in the report. |

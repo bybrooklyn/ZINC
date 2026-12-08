@@ -120,3 +120,47 @@ test "drafts chosen at random keep the sampled distribution" {
     try testing.expect(seen > trials * 9 / 10);
     try testing.expect(drafted > trials and accepted > 0); // rounds did verify drafts
 }
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "token recycling: greedy output unchanged; acceptance against lookup alone (tiny)" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    _ = setenv("ZINC_SPEC_FIXED", "1", 1); // a fixed depth: acceptance, not timing
+    defer _ = unsetenv("ZINC_SPEC_FIXED");
+    const Lookup = @import("spec.zig").Lookup;
+    const prompts = [_][]const u32{ &.{ 11, 22, 33, 44, 55 }, &.{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38 }, &.{ 200, 7, 19, 250, 64 } };
+    var tok: [2]u64 = .{ 0, 0 };
+    var rounds: [2]u64 = .{ 0, 0 };
+    var recycled: u64 = 0;
+    for (prompts) |prompt| {
+        var plain = try Session.init(gpa, &model, null);
+        defer plain.deinit();
+        const want = try plain.generate(gpa, prompt, 120, null, .{});
+        defer gpa.free(want);
+        for (0..2) |on| {
+            var s = try Session.init(gpa, &model, null);
+            defer s.deinit();
+            s.lookup = try Lookup.init(gpa, 4, .{});
+            s.lookup.?.recycle = on == 1;
+            const got = try s.generate(gpa, prompt, 120, null, .{});
+            defer gpa.free(got);
+            try testing.expectEqualSlices(u32, want, got);
+            tok[on] += s.spec_stats.tokens;
+            rounds[on] += s.spec_stats.rounds;
+            if (on == 1) recycled += s.lookup.?.recycled;
+        }
+    }
+    const f = struct {
+        fn r(t: u64, n: u64) f64 {
+            return @as(f64, @floatFromInt(t)) / @as(f64, @floatFromInt(@max(n, 1)));
+        }
+    }.r;
+    std.debug.print("tiny, tokens a round: lookup {d:.2}, lookup + recycling {d:.2} ({d} recycled proposals)\n", .{ f(tok[0], rounds[0]), f(tok[1], rounds[1]), recycled });
+    try testing.expect(recycled > 0);
+}
