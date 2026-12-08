@@ -77,10 +77,10 @@ test "dates in the forms pages use" {
     defer arena.deinit();
     const a = arena.allocator();
     const cases = [_][2][]const u8{
-        .{ "2026-12-08T17:14:00+00:00", "2026-12-08" }, .{ "2026/12/07", "2026-12-07" },
-        .{ "Dec 8, 2026 12:14 pm", "2026-12-08" },      .{ "7th December 2026", "2026-12-07" },
+        .{ "2026-12-08T17:14:00+00:00", "2026-12-08" },    .{ "2026/12/07", "2026-12-07" },
+        .{ "Dec 8, 2026 12:14 pm", "2026-12-08" },         .{ "7th December 2026", "2026-12-07" },
         .{ "Mon, 7 Dec 2026 18:59:22 UTC", "2026-12-07" }, .{ "1796687852", "2026-12-07" },
-        .{ "[Submitted on 7 Dec 2026]", "2026-12-07" }, .{ "1796687852000", "2026-12-07" },
+        .{ "[Submitted on 7 Dec 2026]", "2026-12-07" },    .{ "1796687852000", "2026-12-07" },
     };
     for (cases) |c| try std.testing.expectEqualStrings(c[1], norm(a, c[0]) orelse return error.TestUnexpectedResult);
     try std.testing.expect(norm(a, "yesterday") == null);

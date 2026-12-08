@@ -40,7 +40,8 @@ pub fn search(a: std.mem.Allocator, io: std.Io, cfg: Config, o: web.Options, que
     if (cfg.backend == .ddg) return duck(a, io, o, query, recency);
     const why: []const u8 = if (other(a, io, cfg, o, query, recency)) |hs|
         return .{ .hits = hs, .engine = name(cfg.backend) } // no results is an answer too
-    else |e| @errorName(e);
+    else |e|
+        @errorName(e);
     var f = try duck(a, io, o, query, recency);
     f.note = try std.fmt.allocPrint(a, "{s} failed ({s}); these are from DuckDuckGo", .{ name(cfg.backend), why });
     return f;
