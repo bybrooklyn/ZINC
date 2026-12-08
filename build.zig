@@ -146,6 +146,19 @@ pub fn build(b: *std.Build) void {
     ple_stream_run.addPassthruArgs();
     b.step("bench-ple-stream", "PLE row cache hit rate and gather times on a calibration token stream; extract vs checkpoint").dependOn(&ple_stream_run.step);
 
+    const lowram = b.addExecutable(.{
+        .name = "bench-lowram",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_lowram.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const lowram_run = b.addRunArtifact(lowram);
+    lowram_run.addPassthruArgs();
+    b.step("bench-lowram", "Synthetic low-RAM benches: PLE direct reads, expert tiers, resume, KV spill").dependOn(&lowram_run.step);
+
     const grammar_bench = b.addExecutable(.{
         .name = "bench-grammar",
         .root_module = b.createModule(.{
