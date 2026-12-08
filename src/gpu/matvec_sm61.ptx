@@ -64338,11 +64338,11 @@ $L__BB92_33:
 	cvta.to.global.u64 	%rd3, %rd6;
 	mov.u32 	%r1, %tid.x;
 	setp.ge.u32 	%p1, %r1, %r3;
-	@%p1 bra 	$L__BB92_3;
+	@%p1 bra 	$L__BB93_3;
 // %bb.1:
 	mov.u32 	%r2, %ntid.x;
 	mov.b32 	%r5, %r1;
-$L__BB92_2:                             // =>This Inner Loop Header: Depth=1
+$L__BB93_2:                             // =>This Inner Loop Header: Depth=1
 	mul.wide.u32 	%rd7, %r5, 4;
 	add.s64 	%rd8, %rd1, %rd7;
 	ld.global.b32 	%r4, [%rd8];
@@ -64350,15 +64350,15 @@ $L__BB92_2:                             // =>This Inner Loop Header: Depth=1
 	st.global.b32 	[%rd9], %r4;
 	add.s32 	%r5, %r5, %r2;
 	setp.lt.u32 	%p2, %r5, %r3;
-	@%p2 bra 	$L__BB92_2;
-$L__BB92_3:
+	@%p2 bra 	$L__BB93_2;
+$L__BB93_3:
 	membar.sys;
 	bar.sync 	0;
 	setp.eq.b32 	%p3, %r1, 0;
-	@!%p3 bra 	$L__BB92_5;
+	@!%p3 bra 	$L__BB93_5;
 // %bb.4:
 	st.volatile.global.b32 	[%rd3], 1;
-$L__BB92_5:
+$L__BB93_5:
 	ret;
                                         // -- End function
 }
@@ -64384,14 +64384,14 @@ $L__BB92_5:
 	mov.u32 	%r4, %tid.x;
 	mad.lo.s32 	%r5, %r2, %r3, %r4;
 	setp.ge.u32 	%p1, %r5, %r1;
-	@%p1 bra 	$L__BB93_2;
+	@%p1 bra 	$L__BB94_2;
 // %bb.1:
 	mul.wide.u32 	%rd7, %r5, 4;
 	add.s64 	%rd1, %rd5, %rd7;
 	add.s64 	%rd2, %rd6, %rd7;
 	ld.global.b32 	%r6, [%rd2];
 	st.global.b32 	[%rd1], %r6;
-$L__BB93_2:
+$L__BB94_2:
 	ret;
                                         // -- End function
 }
