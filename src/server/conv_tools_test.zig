@@ -1,6 +1,6 @@
 //! A stored conversation turn through zn's tool loop on the tiny model: a built-in call
 //! (a stub web_search) is stored as the reply's step, with its result, and the next turn
-//! sends the call and the result again.
+//! sends the call and the result again, reusing the turn's tokens.
 const std = @import("std");
 const testing = std.testing;
 const http = @import("http.zig");
@@ -60,7 +60,16 @@ test "conversation turns with tools: the step is stored and sent again next turn
     try testing.expectEqualStrings("web_search", cs.str(step, "name").?);
     try testing.expect(std.mem.indexOf(u8, cs.str(step, "text").?, "zebras have stripes") != null);
     try testing.expect(reply.get("tainted").?.bool);
-    try testing.expect(reply.get("ids") == null); // two generations: no single reply's ids
+    try testing.expectEqualStrings("steps", cs.str(reply, "ids_span").?); // replies + tool turns
+
+    // the next turn with tools reuses the last prompt + reply, tool turns included
+    const s1 = reply.get("stats").?.object;
+    const all1 = s1.get("cache_n").?.integer + s1.get("prompt_n").?.integer + s1.get("predicted_n").?.integer;
+    _ = try post(a, cfg, path, "{\"content\":\"more\",\"settings\":{\"thinking\":\"off\",\"tool_choice\":\"none\"}}");
+    var c2 = try store.load(gpa, id);
+    defer c2.deinit();
+    const s2 = c2.msgs.items[3].object.get("stats").?.object;
+    try testing.expect(s2.get("cache_n").?.integer >= all1 - 1);
 
     // tools off for the next turn: its prompt still holds the call and its result
     _ = try post(a, cfg, path, "{\"content\":\"and?\",\"settings\":{\"thinking\":\"off\",\"tools\":false}}");
@@ -70,5 +79,5 @@ test "conversation turns with tools: the step is stored and sent again next turn
     try testing.expect(std.mem.indexOf(u8, shown, "web_search") != null);
     var d = try store.load(gpa, id);
     defer d.deinit();
-    try testing.expectEqual(@as(usize, 4), d.msgs.items.len);
+    try testing.expectEqual(@as(usize, 6), d.msgs.items.len);
 }

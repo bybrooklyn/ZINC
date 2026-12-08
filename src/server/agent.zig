@@ -13,6 +13,7 @@ const engine = @import("../engine/model.zig");
 const zstats = @import("stats.zig");
 const stops = @import("stops.zig");
 const shutdown = @import("../sys/shutdown.zig");
+const conv_ids = @import("conv_ids.zig");
 const loop = tools.loop;
 const Value = std.json.Value;
 
@@ -27,6 +28,8 @@ pub const Request = struct {
     fd: ?std.c.fd_t = null,
     /// Untrusted content is already in the conversation (earlier turns' pages and files).
     tainted: bool = false,
+    /// The stored history `body` came from: its replies' own ids go in (conv_ids.zig).
+    msgs: []const Value = &.{},
 };
 
 /// Whether this /v1/chat/completions request runs zn's tools: only when it opts in, with
@@ -78,11 +81,36 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     const conv = if (req.conversation.len > 0) req.conversation else try freshId(a, cfg.io);
     const env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps };
     try prefetch.input(a, env, &o, &root, conv, req.attachments, sink);
-    try tools.guard.inject(a, &root);
+    const list = try withTools(a, rt, &root);
+    const merged = root.get("tools").?;
+    const body = try std.json.Stringify.valueAlloc(a, Value{ .object = root }, .{});
 
-    // the built-ins after the request's own tools (a client tool of the same name wins);
-    // a server-tool entry ({"type":"web_search"}) brings web_search and fetch_url only
-    const web_only = webSearchOnly(root);
+    var prompt = try http.promptIds(alloc, tok, .openai, body, cfg.chat);
+    defer prompt.deinit(alloc);
+    if (req.msgs.len > 0) {
+        const ids = try alloc.dupe(u32, try conv_ids.spliceTok(a, tok, prompt.ids, req.msgs));
+        alloc.free(prompt.ids);
+        prompt.ids = ids;
+    }
+    var vis = try http.withImages(alloc, cfg, tok, &prompt);
+    defer if (vis) |*v| v.deinit(alloc);
+    var gp = http.parseGenParams(alloc, body, cfg.max_tokens, cfg.default_sample);
+    var stop_buf: [stops.max_stops][]const u8 = undefined;
+    gp.stops = stops.parse(root, &stop_buf);
+    if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
+    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .tools = list, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io) };
+    var e = env;
+    e.gen = .{ .ctx = &gen, .step = Gen.step };
+    try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv }, sink);
+    return o;
+}
+
+/// The guard first, the built-ins after the request's own tools (a client tool of the same
+/// name wins); a server-tool entry ({"type":"web_search"}) brings web_search and fetch_url
+/// only. Returns the merged list, also put in `root`.
+fn withTools(a: std.mem.Allocator, rt: *const tools.Runtime, root: *std.json.ObjectMap) ![]Value {
+    try tools.guard.inject(a, root);
+    const web_only = webSearchOnly(root.*);
     var list: std.ArrayList(Value) = .empty;
     if (root.get("tools")) |t| if (t == .array) for (t.array.items) |x| if (!isWebSearchEntry(x)) try list.append(a, x);
     for (try rt.reg.values(a)) |b| {
@@ -90,23 +118,19 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
         if (web_only and !std.mem.eql(u8, name, "web_search") and !std.mem.eql(u8, name, "fetch_url")) continue;
         if (!hasTool(list.items, name)) try list.append(a, b);
     }
-    const merged: Value = .{ .array = std.json.Array.fromOwnedSlice(a, list.items) };
-    try root.put(a, "tools", merged);
-    const body = try std.json.Stringify.valueAlloc(a, Value{ .object = root }, .{});
+    try root.put(a, "tools", .{ .array = std.json.Array.fromOwnedSlice(a, list.items) });
+    return list.items;
+}
 
-    var prompt = try http.promptIds(alloc, tok, .openai, body, cfg.chat);
-    defer prompt.deinit(alloc);
-    var vis = try http.withImages(alloc, cfg, tok, &prompt);
-    defer if (vis) |*v| v.deinit(alloc);
-    var gp = http.parseGenParams(alloc, body, cfg.max_tokens, cfg.default_sample);
-    var stop_buf: [stops.max_stops][]const u8 = undefined;
-    gp.stops = stops.parse(root, &stop_buf);
-    if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
-    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .tools = list.items, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io) };
-    var e = env;
-    e.gen = .{ .ctx = &gen, .step = Gen.step };
-    try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv }, sink);
-    return o;
+/// `body` as chatTurn renders it (guard and tools; no pasted URLs or attachments), for a
+/// prefix that matches its prompts.
+pub fn toolBody(a: std.mem.Allocator, cfg: http.ServerConfig, body: []const u8) ![]const u8 {
+    const rt = cfg.tools orelse return body;
+    const v = try std.json.parseFromSliceLeaky(Value, a, body, .{});
+    if (v != .object) return error.InvalidRequest;
+    var root = v.object;
+    _ = try withTools(a, rt, &root);
+    return std.json.Stringify.valueAlloc(a, Value{ .object = root }, .{});
 }
 
 fn hasTool(list: []const Value, name: []const u8) bool {

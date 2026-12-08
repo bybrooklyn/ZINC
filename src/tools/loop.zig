@@ -98,6 +98,8 @@ pub const Outcome = struct {
     client_calls: []const Call = &.{},
     /// The last prompt + reply: the conversation's tokens so far.
     ids: []const u32 = &.{},
+    /// The first prompt ended inside <think> (else after "<think></think>").
+    thinking: bool = true,
     truncated: bool = false,
     /// Untrusted content (web pages, files, MCP results) entered the context this turn.
     tainted: bool = false,
@@ -150,6 +152,7 @@ pub fn run(gpa: std.mem.Allocator, env: Env, turn: Turn, out: Sink) !Outcome {
 /// run, into an outcome that may hold steps already (pasted URLs fetched before).
 pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     const a = o.arena.allocator();
+    o.thinking = turn.thinking;
     var tee: Tee = .{ .a = a, .out = out };
     const sink = tee.sink();
     var steps: std.ArrayList(Step) = .empty;

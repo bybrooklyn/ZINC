@@ -122,14 +122,16 @@ with its id, `{"t":"drop",id}`, `{"t":"title",title}`; a torn or bad line is ski
 `index.json` (atomic) lists them (title, preview, search text, size) and is rebuilt from the
 files when stale. Code: `src/server/conv_*.zig`.
 - Message: `{id, role, content, time, reasoning?, tools?, attachments?:[{id,name?,kind?}], stats?,
-  settings?, streaming?, tainted?, ids?, ids_after?}`. `stats` = llama.cpp `timings` (prompt_n,
+  settings?, streaming?, tainted?, ids?, ids_after?, ids_span?}`. `stats` = llama.cpp `timings` (prompt_n,
   prompt_ms, prompt_per_token_ms, prompt_per_second, predicted_n, predicted_ms,
   predicted_per_token_ms, predicted_per_second, cache_n, restored_n, restore_ms, total_ms) +
   `stopped`, `truncated`, `error?`. `tools` = the steps (tool_end fields + `text`, the whole result,
   resent next turns as an assistant `tool_calls` message + `tool` messages). `ids`/`ids_after`
   (internal): the reply's generated token ids, spliced into the next prompt so it extends the
-  session's and the saved state's tokens exactly (left out when the tool loop generated more
-  than once). `tainted`: untrusted content came in (later turns keep the injection policy).
+  session's and the saved state's tokens exactly; after a tool loop (`ids_span: "steps"`) they
+  are every reply and tool turn after the first prompt, spliced from the steps turn's `<think>`
+  to the answer's `<|im_end|>` (chatTurn splices too; the title's prefix prime renders the
+  guard and tools when they are on). `tainted`: untrusted content came in (later turns keep the injection policy).
 - `GET  /zinc/conversations?q=TEXT` → `[{id,title,updated,messages,preview}]` newest first, searches titles and text
 - `POST /zinc/conversations` `{title?}` → `{id}`
 - `GET  /zinc/conversations/:id` → `{id,title,created,updated,messages}`

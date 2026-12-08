@@ -13,7 +13,7 @@ const Value = std.json.Value;
 /// Run `t` with the tools (the caller holds the model, as for any conversation turn).
 pub fn run(t: *ct.Turn, attachments: []const []const u8, tainted: bool) !void {
     var tap: Tap = .{ .t = t };
-    var o = try agent.chatTurn(t.a, t.cfg, .{ .body = t.body, .conversation = t.conv_id, .attachments = attachments, .tainted = tainted }, tap.sink());
+    var o = try agent.chatTurn(t.a, t.cfg, .{ .body = t.body, .msgs = t.msgs, .conversation = t.conv_id, .attachments = attachments, .tainted = tainted }, tap.sink());
     defer o.deinit();
     const a = t.a;
     t.content.clearRetainingCapacity();
@@ -22,9 +22,13 @@ pub fn run(t: *ct.Turn, attachments: []const []const u8, tainted: bool) !void {
     try t.reasoning.appendSlice(a, o.reasoning);
     for (o.steps) |s| try t.tools.append(a, try std.json.parseFromSliceLeaky(Value, a, try std.json.Stringify.valueAlloc(a, s, .{}), .{}));
     t.tainted = o.tainted;
-    // one generation: its ids are the reply as the session holds it; more: none (conv_ids)
+    // the turn's tokens after its first prompt: replies and tool turns (conv_ids.splice)
     t.ids.clearRetainingCapacity();
-    if (o.gens.len == 1 and o.ids.len >= o.gens[0].prompt) try t.ids.appendSlice(a, o.ids[o.gens[0].prompt..]);
+    if (o.gens.len > 0 and o.ids.len >= o.gens[0].prompt and o.client_calls.len == 0) {
+        try t.ids.appendSlice(a, o.ids[o.gens[0].prompt..]);
+        t.after_end_think = !o.thinking;
+        t.ids_steps = o.gens.len > 1;
+    }
     var s: ct.Stats = .{ .stopped = tap.stopped, .truncated = o.truncated and !tap.stopped };
     for (o.gens, 0..) |g, i| {
         if (i == 0) s.cache_n = g.reused;

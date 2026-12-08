@@ -16,6 +16,7 @@ const conv_ids = @import("conv_ids.zig");
 const shutdown = @import("../sys/shutdown.zig");
 const conv_tools = @import("conv_tools.zig");
 const tools_mod = @import("../tools/tools.zig");
+const agent = @import("agent.zig");
 
 pub const Kind = enum { message, regenerate };
 
@@ -121,10 +122,11 @@ pub const Turn = struct {
     /// Tool steps (the tool_end records), stored on the message as `tools`.
     tools: std.ArrayList(Value) = .empty,
     stats: Stats = .{},
-    /// The reply's generated ids (stored with it); a tool loop that generates more than
-    /// once should leave them empty. after_end_think: generated after `</think>`.
+    /// The reply's generated ids (stored with it). after_end_think: generated after
+    /// `</think>`; ids_steps: they start in the tool steps' turn (replies + tool turns).
     ids: std.ArrayList(u32) = .empty,
     after_end_think: bool = false,
+    ids_steps: bool = false,
     /// Through zn's tool loop (conv_tools.zig) when serve has tools and they are on.
     use_tools: bool = false,
     attachments: []const []const u8 = &.{},
@@ -146,7 +148,7 @@ pub fn runTurn(t: *Turn) !void {
 pub fn generate(t: *Turn) !void {
     const tok = t.cfg.tokenizer orelse return error.NoTokenizer;
     var prompt = try http.promptIds(t.a, tok, .openai, t.body, t.cfg.chat);
-    prompt.ids = @constCast(try spliced(t.a, tok, prompt.ids, t.msgs));
+    prompt.ids = @constCast(try conv_ids.spliceTok(t.a, tok, prompt.ids, t.msgs));
     t.after_end_think = !prompt.thinking;
     const gp = http.parseGenParams(t.a, t.body, t.cfg.max_tokens, t.cfg.default_sample);
     const lm = try http.sessionFor(t.cfg, prompt.ids, &.{});
@@ -186,13 +188,6 @@ pub fn generate(t: *Turn) !void {
 }
 
 const zstats = @import("stats.zig");
-
-/// The template's prompt with the stored replies' own ids (conv_ids.zig).
-fn spliced(a: std.mem.Allocator, tok: anytype, ids: []const u32, msgs: []const Value) ![]const u32 {
-    const st = tok.special_to_id;
-    const m: conv_ids.Marks = .{ .think = st.get("<think>") orelse return ids, .end_think = st.get("</think>") orelse return ids, .im_end = st.get("<|im_end|>") orelse return ids };
-    return conv_ids.splice(a, ids, msgs, m);
-}
 
 const Gen = struct {
     t: *Turn,
@@ -371,6 +366,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     if (t.ids.items.len > 0) {
         try m.object.put(a, "ids", .{ .string = try conv_ids.encode(a, t.ids.items) });
         if (t.after_end_think) try m.object.put(a, "ids_after", .{ .string = "end_think" });
+        if (t.ids_steps) try m.object.put(a, "ids_span", .{ .string = "steps" });
     }
     if (t.tainted) try m.object.put(a, "tainted", .{ .bool = true });
     if (t.tools.items.len > 0) try m.object.put(a, "tools", .{ .array = .fromOwnedSlice(a, t.tools.items) });
@@ -457,7 +453,7 @@ const title_ask = "Write a title of at most six words for this conversation. Rep
 fn makeTitle(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, s: TurnSettings) ![]const u8 {
     const tok = cfg.tokenizer.?;
     var prompt = try http.promptIds(a, tok, .openai, try requestBody(a, msgs, s, title_ask), cfg.chat);
-    prompt.ids = @constCast(try spliced(a, tok, prompt.ids, msgs));
+    prompt.ids = @constCast(try conv_ids.spliceTok(a, tok, prompt.ids, msgs));
     const lm = try http.sessionFor(cfg, prompt.ids, &.{});
     defer http.doneWith(cfg);
     if (prompt.ids.len + 12 >= lm.max_context) return error.ContextTooLong;
@@ -470,11 +466,13 @@ fn makeTitle(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, 
 /// After the title: the conversation so far (to its last <|im_end|>) back into the session,
 /// so the next turn extends it. Once, on a short history.
 fn primePrefix(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, s: TurnSettings) !void {
-    const p = try @import("../tok/chat.zig").encode(a, .openai, try requestBody(a, msgs, s, null), cfg.chat);
+    const body = try requestBody(a, msgs, s, null);
+    const with_tools = s.tools and cfg.tools != null and tools_mod.settings.get().enabled; // as runTurn
+    const p = try @import("../tok/chat.zig").encode(a, .openai, if (with_tools) try agent.toolBody(a, cfg, body) else body, cfg.chat);
     const k: usize = if (p.effort == .off) 3 else 2; // the open assistant turn: im_start, <think>[, </think>]
     if (p.segments.len <= k) return;
     const tok = cfg.tokenizer.?;
-    const all = try spliced(a, tok, try tok.encodeSegments(a, p.segments), msgs);
+    const all = try conv_ids.spliceTok(a, tok, try tok.encodeSegments(a, p.segments), msgs);
     const open_turn = try tok.encodeSegments(a, p.segments[p.segments.len - k ..]);
     if (all.len <= open_turn.len) return;
     const ids = all[0 .. all.len - open_turn.len];

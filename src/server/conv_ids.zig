@@ -25,6 +25,13 @@ pub fn decode(a: std.mem.Allocator, s: []const u8) ?[]u32 {
 
 pub const Marks = struct { think: u32, end_think: u32, im_end: u32 };
 
+/// splice, with the marks from the tokenizer (`ids` as is without them).
+pub fn spliceTok(a: std.mem.Allocator, tok: anytype, ids: []const u32, msgs: []const Value) ![]const u32 {
+    const st = tok.special_to_id;
+    const m: Marks = .{ .think = st.get("<think>") orelse return ids, .end_think = st.get("</think>") orelse return ids, .im_end = st.get("<|im_end|>") orelse return ids };
+    return splice(a, ids, msgs, m);
+}
+
 /// `ids` (a prompt from the template) with each assistant message's body replaced by its
 /// stored ids: from after `<think>` (or after `</think>` when it was generated with
 /// thinking off: `ids_after: "end_think"`) up to its `<|im_end|>`. Assistant turns are the
@@ -35,14 +42,17 @@ pub fn splice(a: std.mem.Allocator, ids: []const u32, msgs: []const Value, m: Ma
     var at: usize = 0; // searched up to here
     for (msgs) |msg| {
         if (!std.mem.eql(u8, cs.str(msg.object, "role") orelse "", "assistant")) continue;
-        // its tool steps are an assistant turn of their own before it (conv_tools.writeSteps)
+        // its tool steps are an assistant turn of their own before it (conv_tools.writeSteps);
+        // ids_span "steps": the ids cover that turn, the tool turns and the answer
+        var p0: ?usize = null;
         if (msg.object.get("tools")) |st| if (st == .array and st.array.items.len > 0) {
             const q = std.mem.indexOfScalarPos(u32, ids, at, m.think) orelse break;
             at = std.mem.indexOfScalarPos(u32, ids, q + 1, m.im_end) orelse break;
+            if (std.mem.eql(u8, cs.str(msg.object, "ids_span") orelse "", "steps")) p0 = q;
         };
         const p = std.mem.indexOfScalarPos(u32, ids, at, m.think) orelse break;
-        var start = p + 1;
-        const end = std.mem.indexOfScalarPos(u32, ids, start, m.im_end) orelse break;
+        var start = (p0 orelse p) + 1;
+        const end = std.mem.indexOfScalarPos(u32, ids, p + 1, m.im_end) orelse break;
         at = end;
         const gen = decode(a, cs.str(msg.object, "ids") orelse "") orelse continue;
         if (std.mem.eql(u8, cs.str(msg.object, "ids_after") orelse "", "end_think")) {
@@ -71,6 +81,20 @@ test "splice puts the generated ids in place of the re-encoded reply" {
     try msgs[1].object.put(a, "ids_after", .{ .string = "end_think" });
     try msgs[1].object.put(a, "ids", .{ .string = try encode(a, &.{ 60, 61 }) });
     try std.testing.expectEqualSlices(u32, &.{ 1, 92, 2, 3, 92, 4, 90, 5, 91, 60, 61, 92, 8, 92, 4, 90 }, try splice(a, &ids, &msgs, m));
+    // ids_span "steps": from the steps turn's <think> to the answer's <|im_end|>
+    // (sys, user, steps <think></think> call <im_end>, tool <im_end>, answer, user, open)
+    const st = [_]u32{ 1, 92, 2, 3, 92, 4, 90, 91, 7, 92, 4, 8, 92, 4, 90, 91, 9, 92, 2, 92, 4, 90 };
+    var s: std.json.ObjectMap = .empty;
+    try s.put(a, "name", .{ .string = "web_search" });
+    var steps = std.json.Array.init(a);
+    try steps.append(.{ .object = s });
+    var r = try cs.message(a, "r", "assistant", "x");
+    try r.object.put(a, "tools", .{ .array = steps });
+    try r.object.put(a, "ids_span", .{ .string = "steps" });
+    try r.object.put(a, "ids_after", .{ .string = "end_think" });
+    try r.object.put(a, "ids", .{ .string = try encode(a, &.{ 70, 92, 71, 92, 72 }) });
+    const two = [_]Value{ msgs[0], r, msgs[2] };
+    try std.testing.expectEqualSlices(u32, &.{ 1, 92, 2, 3, 92, 4, 90, 91, 70, 92, 71, 92, 72, 92, 2, 92, 4, 90 }, try splice(a, &st, &two, m));
     // no ids: the template's tokens stay
     _ = msgs[1].object.orderedRemove("ids");
     try std.testing.expectEqualSlices(u32, &ids, try splice(a, &ids, &msgs, m));
