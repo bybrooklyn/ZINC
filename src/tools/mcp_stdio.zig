@@ -71,7 +71,7 @@ fn readLine(s: *Stdio, deadline: i64) ![]u8 {
         if (s.dead) return error.ServerDied;
         const left = deadline - rpc.now(s.io);
         if (left <= 0) return error.Timeout;
-        var p = [1]std.c.pollfd{.{ .fd = s.child.stdout.?.handle, .events = linux.POLL.IN, .revents = 0 }};
+        var p = [1]std.c.pollfd{.{ .fd = s.child.stdout.?.handle, .events = std.c.POLL.IN, .revents = 0 }};
         if (std.c.poll(&p, 1, @intCast(@min(left, 1000))) <= 0) continue;
         const n = std.c.read(p[0].fd, &chunk, chunk.len);
         if (n <= 0) {
@@ -106,14 +106,27 @@ pub fn deinit(s: *Stdio) void {
         f.close(s.io);
         s.child.stdin = null;
     }
-    const rc = linux.pidfd_open(s.child.id.?, 0);
-    var exited = false;
-    if (linux.errno(rc) == .SUCCESS) {
-        const fd: i32 = @intCast(rc);
-        var p = [1]std.c.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
-        exited = std.c.poll(&p, 1, 2000) > 0;
-        _ = std.c.close(fd);
-    }
-    if (exited) _ = s.child.wait(s.io) catch {} else s.child.kill(s.io);
+    if (exitsWithin(s.child.id.?, 2000)) _ = s.child.wait(s.io) catch {} else s.child.kill(s.io);
     s.buf.deinit(s.a);
+}
+
+/// Whether `pid` exits within `ms` (pidfd on Linux, kqueue on macOS), without reaping it.
+fn exitsWithin(pid: std.c.pid_t, ms: u32) bool {
+    const os = @import("builtin").os.tag;
+    if (os == .linux) {
+        const rc = linux.pidfd_open(pid, 0);
+        if (linux.errno(rc) != .SUCCESS) return false;
+        const fd: i32 = @intCast(rc);
+        defer _ = std.c.close(fd);
+        var p = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+        return std.c.poll(&p, 1, @intCast(ms)) > 0;
+    }
+    if (!os.isDarwin()) return false;
+    const kq = std.c.kqueue();
+    if (kq < 0) return false;
+    defer _ = std.c.close(kq);
+    const ch = [1]std.c.Kevent{.{ .ident = @intCast(pid), .filter = std.c.EVFILT.PROC, .flags = std.c.EV.ADD | std.c.EV.ONESHOT, .fflags = std.c.NOTE.EXIT, .data = 0, .udata = 0 }};
+    var ev: [1]std.c.Kevent = undefined;
+    const ts: std.c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(ms % 1000 * std.time.ns_per_ms) };
+    return std.c.kevent(kq, &ch, 1, &ev, 1, &ts) == 1; // a failure (already gone): the kill path reaps
 }
