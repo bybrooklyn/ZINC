@@ -5,6 +5,8 @@ const testing = std.testing;
 const loop = @import("loop.zig");
 const tool = @import("tool.zig");
 const approvals = @import("approvals.zig");
+const builtins = @import("builtins.zig");
+const files_test = @import("files_test.zig");
 const fixture = @import("../tok/grammar_fixture.zig");
 
 const Script = struct {
@@ -194,4 +196,34 @@ test "auto mode: an MCP tool asks once untrusted content is in the context" {
     defer o2.deinit();
     try testing.expect(std.mem.indexOf(u8, d2.log.log.items, "\"reason\":\"untrusted_content\"") != null);
     try testing.expect(o2.tainted and o2.steps[1].ok);
+}
+
+test "run_code through the loop: real code in the sandbox, its files, no host files" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (builtins.sandbox.check(a, testing.io) != null) return error.SkipZigTest;
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(a, &tmp);
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addAll(&reg);
+    const tenv: tool.Env = .{ .io = testing.io, .store = &store };
+    const py = "<tool_call>\n<function=run_code>\n<parameter=language>\npython\n</parameter>\n<parameter=code>\nopen('sq.txt','w').write(str(sum(i*i for i in range(10))))\nprint('sum', 285)\n</parameter>\n</function>\n</tool_call>";
+    const sh = "<tool_call>\n<function=run_code>\n<parameter=language>\nbash\n</parameter>\n<parameter=code>\ncat sq.txt; cat /etc/passwd ~/.ssh/id_rsa\n</parameter>\n</function>\n</tool_call>";
+    var script: Script = .{ .tok = &tok, .replies = &.{ py, sh, "done" } };
+    var ev: Events = .{ .a = a };
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false, .conversation = "c1" }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqual(@as(usize, 2), o.steps.len);
+    try testing.expect(o.steps[0].ok and std.mem.indexOf(u8, o.steps[0].text, "stdout:\nsum 285\n") != null);
+    try testing.expectEqualStrings("/zinc/files/w/c1/sq.txt", o.steps[0].files[0].url);
+    // the workspace persists between calls; the host's files do not exist inside
+    try testing.expect(!o.steps[1].ok);
+    try testing.expect(std.mem.indexOf(u8, o.steps[1].text, "stdout:\n285") != null);
+    try testing.expect(std.mem.indexOf(u8, o.steps[1].text, "root:") == null);
+    try testing.expectEqualStrings("done", o.content);
 }
