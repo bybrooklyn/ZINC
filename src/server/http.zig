@@ -20,6 +20,7 @@ const Image = @import("../engine/session.zig").Image;
 const shutdown = @import("../sys/shutdown.zig");
 const tools_mod = @import("../tools/tools.zig");
 const agent = @import("agent.zig");
+const agent_api = @import("agent_api.zig");
 const tools_http = @import("tools_http.zig");
 const access = @import("access.zig");
 const conv_store = @import("conv_store.zig");
@@ -1070,6 +1071,8 @@ const ChatFailure = struct {
             error.InvalidContextLimit => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_context must be a whole number from 1 to the server's context (n_ctx in /props)"),
             error.ContextTooLargeForMemory => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "context too large for available memory (free RAM, or --kv-nvfp4-after to allow 4-bit KV sooner)"),
             error.InvalidResponseFormat => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported response_format, tool_choice or tool schema"),
+            error.UnsupportedServerTool => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "zinc runs only the web_search and web_fetch server tools"),
+            error.BadDomains => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "allowed_domains or blocked_domains (not both): bare domains, * only in a path"),
             error.ShuttingDown => shuttingDown(api),
             else => init(api, "500 Internal Server Error", "server_error", "api_error", "chat generation failed"),
         };
@@ -2017,6 +2020,7 @@ fn rootSpaIndex(alloc: std.mem.Allocator, io: std.Io, asset: static_ui.Asset) !?
 fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
     const api = chatApi(req);
     if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent.wants(alloc, cfg, req)) return agent.serve(alloc, cfg, req, fd);
+    if (api != null and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent_api.wants(alloc, cfg, req, api.?)) return agent_api.serve(alloc, cfg, req, fd, api.?);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and
         verdict(cfg, req, fd) == .ok and wantsStream(alloc, req))
     {
@@ -3424,6 +3428,7 @@ test "streamed requests with a forced tool are constrained too" {
 test {
     _ = @import("agent.zig");
     _ = @import("agent_input.zig");
+    _ = @import("agent_api.zig");
     _ = @import("tools_http.zig");
     _ = @import("agent_http_test.zig");
     _ = @import("grammar_http_test.zig");

@@ -40,10 +40,30 @@ guard prompt, no URL fetching. Opt-ins:
 - A standard server-tool entry in `tools`: OpenAI `{"type":"web_search"}` /
   `"web_search_preview"`, Anthropic `{"type":"web_search_YYYYMMDD",...}`: web_search and
   fetch_url only, for that request; the entry itself is not sent to the template.
-Built so far for `/v1/chat/completions` only (results as normal tool steps / zinc events);
-Anthropic `server_tool_use`/`web_search_tool_result` blocks, Responses `web_search_call` items,
-and max_uses/allowed_domains/blocked_domains are follow-ups (/v1/messages and /v1/responses do
-not run the loop yet).
+`/v1/chat/completions` answers with normal tool steps / zinc events. `/v1/messages` and
+`/v1/responses` (src/server/agent_api.zig, srv_*.zig) run the loop on their own entries:
+- Anthropic `web_search_YYYYMMDD` offers web_search, `web_fetch_YYYYMMDD` offers fetch_url
+  (shown to the client as `web_fetch`), each alone; Responses `web_search*` offers both (a page
+  opened is a `web_search_call` with an `open_page` action). Other server tools (code_execution,
+  tool_search_tool, mcp_toolset, advisor; file_search, code_interpreter, image_generation, mcp)
+  are a 400. The entry is consent: no approvals (auto mode), no guard-listed extras, no pasted-URL
+  fetching. `max_uses` per entry (over it: the call is answered `max_uses_exceeded`, not run);
+  `allowed_domains`/`blocked_domains` (Responses: `filters.*`; both: 400) filter search hits
+  (and add `site:` to the query) and refuse fetches (`url_not_allowed`, checked after redirects);
+  `user_location` is ignored (DuckDuckGo).
+- Anthropic: `server_tool_use` (id `srvtoolu_<step id>`, input streamed as one input_json_delta),
+  then `web_search_tool_result` (`web_search_result` url/title/page_age null; the first result's
+  `encrypted_content` is `zinc:` + base64 of the text the model saw, the rest `zinc:`; errors as
+  `web_search_tool_result_error`) or `web_fetch_tool_result` (the text as a `document`). Text
+  that cites `[n]` gets `web_search_result_location` citations (`citations_delta` before the
+  block's stop). `usage.server_tool_use.{web_search,web_fetch}_requests`. Sent back in a later
+  request, these blocks become the call and tool turn again (src/tok/chat_srv.zig).
+- Responses: `web_search_call` items (output_item.added, web_search_call.in_progress/searching/
+  completed, output_item.done with `action:{type:"search",query,sources:[{type:"url",url}]}`);
+  `[n]` in the text becomes `url_citation` annotations. Input `web_search_call` items are still
+  dropped on later requests (their results do not come back).
+- Client tools beside them still go back unchanged (tool_use / function_call); built-in calls in
+  that same step are not run or shown. No `event: zinc` on these two APIs.
 `--no-tools` turns the built-ins off everywhere, /zinc included.
 
 ## Streaming events
@@ -67,8 +87,8 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
 - A step that calls any client tool ends the turn: those calls go back as `tool_calls`; built-in
   calls in the same message are not run. Built-in calls are never sent as `tool_calls`; the finish
   chunk and `[DONE]` go out once, after the last step.
-- `/v1/chat/completions` (OpenAI only so far; Anthropic and Responses are unchanged) runs the loop
-  only on an opt-in (above).
+- `/v1/chat/completions` runs the loop only on an opt-in (above); /v1/messages and /v1/responses
+  on a server-tool entry.
   `"zinc_conversation": id` picks the workspace; else each request gets a fresh one. The JSON
   (non-stream) reply adds `"zinc_tools": [steps]`.
 - `tool_approval` also carries `"conversation"`. Tool ids are unique for the server's life, so the

@@ -14,12 +14,16 @@ const zstats = @import("stats.zig");
 const stops = @import("stops.zig");
 const shutdown = @import("../sys/shutdown.zig");
 const conv_ids = @import("conv_ids.zig");
+const chat = @import("../tok/chat.zig");
+const agent_api = @import("agent_api.zig");
 const loop = tools.loop;
 const Value = std.json.Value;
 
 pub const Request = struct {
-    /// An OpenAI chat-completions body: messages, tools?, tool_choice?, sampling.
+    /// A chat request body in `api`'s shape: messages, tools?, tool_choice?, sampling.
     body: []const u8,
+    /// Anthropic and Responses: their server-tool entries pick the tools (agent_api.zig).
+    api: chat.Api = .openai,
     /// Names the workspace and the approvals; "" makes a fresh one for this turn.
     conversation: []const u8 = "",
     /// File ids from POST /zinc/files, for the last user message.
@@ -79,13 +83,21 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     if (root_v != .object) return error.InvalidRequest;
     var root = root_v.object;
     const conv = if (req.conversation.len > 0) req.conversation else try freshId(a, cfg.io);
-    const env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps };
-    try prefetch.input(a, env, &o, &root, conv, req.attachments, sink);
-    const list = try withTools(a, rt, &root);
-    const merged = root.get("tools").?;
+    var env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps };
+    var list: []Value = undefined;
+    if (req.api == .openai) {
+        try prefetch.input(a, env, &o, &root, conv, req.attachments, sink);
+        list = try withTools(a, rt, &root);
+    } else { // the app's server-tool entry is its consent: no approvals
+        const p = try agent_api.prepare(a, req.api, rt, &root);
+        env.reg = p.reg;
+        env.mode = .auto;
+        list = p.list;
+    }
+    const merged: Value = .{ .array = std.json.Array.fromOwnedSlice(a, list) };
     const body = try std.json.Stringify.valueAlloc(a, Value{ .object = root }, .{});
 
-    var prompt = try http.promptIds(alloc, tok, .openai, body, cfg.chat);
+    var prompt = try http.promptIds(alloc, tok, req.api, body, cfg.chat);
     defer prompt.deinit(alloc);
     if (req.msgs.len > 0) {
         const ids = try alloc.dupe(u32, try conv_ids.spliceTok(a, tok, prompt.ids, req.msgs));
@@ -98,7 +110,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     var stop_buf: [stops.max_stops][]const u8 = undefined;
     gp.stops = stops.parse(root, &stop_buf);
     if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
-    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .tools = list, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io) };
+    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io) };
     var e = env;
     e.gen = .{ .ctx = &gen, .step = Gen.step };
     try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv }, sink);
@@ -133,7 +145,7 @@ pub fn toolBody(a: std.mem.Allocator, cfg: http.ServerConfig, body: []const u8) 
     return std.json.Stringify.valueAlloc(a, Value{ .object = root }, .{});
 }
 
-fn hasTool(list: []const Value, name: []const u8) bool {
+pub fn hasTool(list: []const Value, name: []const u8) bool {
     for (list) |t| {
         if (t != .object) continue;
         const f = t.object.get("function") orelse t;
@@ -153,6 +165,7 @@ const Gen = struct {
     cfg: http.ServerConfig,
     tok: *const bpe.Tokenizer,
     root: std.json.ObjectMap,
+    api: chat.Api = .openai,
     tools: []const Value,
     images: []const Image,
     gp: http.ReqGenParams,
@@ -176,7 +189,7 @@ const Gen = struct {
         }
         const eos = lm.model.cfg.eos_token_id;
         const im_end = g.tok.special_to_id.get("<|im_end|>");
-        const active = if (g.cfg.grammar) try grammar_req.start(g.gpa, g.tok, g.cfg.grammar_vocab, lm.model.cfg.vocab_size, .openai, root, g.tools, g.thinking, .{ im_end orelse eos, eos }) else null;
+        const active = if (g.cfg.grammar) try grammar_req.start(g.gpa, g.tok, g.cfg.grammar_vocab, lm.model.cfg.vocab_size, g.api, root, g.tools, g.thinking, .{ im_end orelse eos, eos }) else null;
         lm.constraint = if (active) |x| &x.c else null;
         defer {
             lm.constraint = null;
@@ -337,6 +350,7 @@ const Out = struct {
                 return o.text("content", s);
             },
             .zinc => |z| try b.print(o.alloc, "event: zinc\ndata: {s}\n\n", .{z}),
+            .step => return,
             .client_call => |c| {
                 try o.closeThink();
                 try b.appendSlice(o.alloc, chunk_head);

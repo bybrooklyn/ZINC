@@ -25,6 +25,8 @@ pub fn Emitter(comptime Sink: type) type {
         text: std.ArrayList(u8) = .empty,
         calls: usize = 0,
         truncated: bool = false, // hit max_output_tokens: status "incomplete"
+        /// Search results the text may cite as [n] (url_citation annotations).
+        sources: []const Source = &.{},
 
         pub fn deinit(self: *Self) void {
             self.items.deinit(self.alloc);
@@ -138,16 +140,23 @@ pub fn Emitter(comptime Sink: type) type {
             } else {
                 try b.print(self.alloc, "\"item_id\":\"{s}\",\"output_index\":{d},\"content_index\":0,\"text\":{s}", .{ id, self.n_items, t });
                 try self.emit("response.output_text.done", b.items);
-                try item.print(self.alloc, "{{\"type\":\"message\",\"id\":\"{s}\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":{s},\"annotations\":[]}}]}}", .{ id, t });
+                const ann = try annotations(self.alloc, trimmed, self.sources);
+                defer self.alloc.free(ann);
+                try item.print(self.alloc, "{{\"type\":\"message\",\"id\":\"{s}\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":{s},\"annotations\":{s}}}]}}", .{ id, t, ann });
             }
             try self.finishItem(item.items);
         }
 
         fn call(self: *Self, raw: []const u8) !void {
-            try self.close();
             const tc = try tool_call.parse(self.alloc, raw, self.tools);
             defer tc.deinit(self.alloc);
-            var name = tc.name;
+            try self.callParsed(tc.name, tc.arguments);
+        }
+
+        /// A function_call item for the client (`args`: JSON text).
+        pub fn callParsed(self: *Self, full_name: []const u8, arguments: []const u8) !void {
+            try self.close();
+            var name = full_name;
             var ns: ?[]const u8 = null;
             for (self.namespaces) |space| {
                 if (name.len > space.len + resp_req.ns_sep.len and std.mem.startsWith(u8, name, space) and
@@ -162,7 +171,7 @@ pub fn Emitter(comptime Sink: type) type {
             const id = self.itemId(&ib, "fc");
             const n = try self.esc(name);
             defer self.alloc.free(n);
-            const args = try self.esc(tc.arguments);
+            const args = try self.esc(arguments);
             defer self.alloc.free(args);
             var nsj: std.ArrayList(u8) = .empty;
             defer nsj.deinit(self.alloc);
@@ -180,6 +189,35 @@ pub fn Emitter(comptime Sink: type) type {
             try b.print(self.alloc, "\"item_id\":\"{s}\",\"output_index\":{d},\"arguments\":{s}", .{ id, self.n_items, args });
             try self.emit("response.function_call_arguments.done", b.items);
             try self.finishItem(item.items);
+        }
+
+        /// A web_search_call item starts (searching); webDone finishes it.
+        pub fn webStart(self: *Self) !void {
+            try self.close();
+            var ib: [64]u8 = undefined;
+            const id = self.itemId(&ib, "ws");
+            var b: std.ArrayList(u8) = .empty;
+            defer b.deinit(self.alloc);
+            try b.print(self.alloc, "\"output_index\":{d},\"item\":{{\"type\":\"web_search_call\",\"id\":\"{s}\",\"status\":\"in_progress\"}}", .{ self.n_items, id });
+            try self.emit("response.output_item.added", b.items);
+            for ([_][]const u8{ "response.web_search_call.in_progress", "response.web_search_call.searching" }) |ev| {
+                b.clearRetainingCapacity();
+                try b.print(self.alloc, "\"output_index\":{d},\"item_id\":\"{s}\"", .{ self.n_items, id });
+                try self.emit(ev, b.items);
+            }
+        }
+
+        /// The web_search_call item done: `action` is its action object (JSON).
+        pub fn webDone(self: *Self, ok: bool, action: []const u8) !void {
+            var ib: [64]u8 = undefined;
+            const id = self.itemId(&ib, "ws");
+            var b: std.ArrayList(u8) = .empty;
+            defer b.deinit(self.alloc);
+            try b.print(self.alloc, "\"output_index\":{d},\"item_id\":\"{s}\"", .{ self.n_items, id });
+            try self.emit("response.web_search_call.completed", b.items);
+            b.clearRetainingCapacity();
+            try b.print(self.alloc, "{{\"type\":\"web_search_call\",\"id\":\"{s}\",\"status\":\"{s}\",\"action\":{s}}}", .{ id, if (ok) "completed" else "failed", action });
+            try self.finishItem(b.items);
         }
 
         pub fn onEvent(self: *Self, ev: stream_decoder.Event) !void {
@@ -227,6 +265,28 @@ pub fn Emitter(comptime Sink: type) type {
             return obj.toOwnedSlice(self.alloc);
         }
     };
+}
+
+pub const Source = struct { n: usize = 0, title: []const u8, url: []const u8 };
+
+/// url_citation annotations (JSON array) for each [n] in `text` that names a source;
+/// indices count characters.
+fn annotations(a: std.mem.Allocator, text: []const u8, sources: []const Source) ![]u8 {
+    const Ann = struct { type: []const u8 = "url_citation", start_index: usize, end_index: usize, url: []const u8, title: []const u8 };
+    var list: std.ArrayList(Ann) = .empty;
+    defer list.deinit(a);
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, text, i, '[')) |p| {
+        i = p + 1;
+        const e = std.mem.indexOfScalarPos(u8, text, i, ']') orelse break;
+        const n = std.fmt.parseInt(usize, text[i..e], 10) catch continue;
+        for (sources) |s| if (s.n == n) {
+            const start = std.unicode.utf8CountCodepoints(text[0..p]) catch p;
+            try list.append(a, .{ .start_index = start, .end_index = start + (e + 1 - p), .url = s.url, .title = s.title });
+            break;
+        };
+    }
+    return std.json.Stringify.valueAlloc(a, list.items, .{});
 }
 
 /// A unique-enough id for one response (also stamps item and call ids).

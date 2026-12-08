@@ -44,9 +44,18 @@ fn webSearch(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     const io = c.env.io orelse return error.NoNetwork;
     const q = try need(args, "query");
     const n: usize = @intCast(std.math.clamp(tool.int(args, "n") orelse 6, 1, 10));
-    const page = try web.get(a, io, try ddg.searchUrl(a, c.env.web.search_url, q), c.env.web);
+    const query = if (c.domains) |d| try d.query(a, q) else q;
+    const page = try web.get(a, io, try ddg.searchUrl(a, c.env.web.search_url, query), c.env.web);
     if (page.status != 200) return .{ .ok = false, .text = try std.fmt.allocPrint(a, "search failed: HTTP {d}", .{page.status}), .summary = "Search failed" };
-    const hits = try ddg.parse(a, page.body, n);
+    var hits = try ddg.parse(a, page.body, n);
+    if (c.domains) |d| { // the engine may ignore site:
+        var k: usize = 0;
+        for (hits) |h| if (d.allows(h.url, false)) {
+            hits[k] = h;
+            k += 1;
+        };
+        hits = hits[0..k];
+    }
     if (hits.len == 0) return .{ .ok = false, .text = "No results (the search engine may have refused the request).", .summary = "No results" };
     var out: std.ArrayList(u8) = .empty;
     const src = try a.alloc(tool.Source, hits.len);
@@ -61,7 +70,10 @@ fn fetchUrl(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     const a = c.arena;
     const io = c.env.io orelse return error.NoNetwork;
     const url = try need(args, "url");
+    const refused: tool.Result = .{ .ok = false, .text = "error: url_not_allowed (outside the allowed domains)", .summary = "url_not_allowed" };
+    if (c.domains) |d| if (!d.allows(url, true)) return refused;
     const page = try web.get(a, io, url, c.env.web);
+    if (c.domains) |d| if (!d.allows(page.url, true)) return refused; // redirected out
     if (page.status >= 400) return .{ .ok = false, .text = try std.fmt.allocPrint(a, "HTTP {d} for {s}", .{ page.status, url }), .summary = try std.fmt.allocPrint(a, "HTTP {d}", .{page.status}) };
     const ct = page.content_type;
     var title: []const u8 = page.url;

@@ -16,6 +16,7 @@ pub const Event = union(enum) {
     content: []const u8,
     zinc: []const u8, // one `event: zinc` payload (JSON)
     client_call: struct { name: []const u8, arguments: []const u8 },
+    step: Step, // a built-in call ran (after its tool_end): for API-shaped results
 };
 
 pub const Sink = struct {
@@ -191,6 +192,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         for (builtin.items) |p| {
             const s = try callOne(o, env, turn.conversation, p.name, p.arguments, true, sink);
             try steps.append(a, s.step);
+            try sink.send(.{ .step = s.step });
             try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
             try segs.append(a, .{ .text = s.text, .special = false });
             try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });

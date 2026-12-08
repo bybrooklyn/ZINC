@@ -2,6 +2,7 @@
 const std = @import("std");
 const files = @import("files.zig");
 const web = @import("web.zig");
+const Domains = @import("domains.zig").Domains;
 
 pub const Source = struct { n: usize = 0, title: []const u8, url: []const u8 };
 pub const FileOut = struct { name: []const u8, url: []const u8 };
@@ -30,6 +31,8 @@ pub const Ctx = struct {
     conversation: []const u8,
     /// Number this call's sources from here ([n] in the text, n in Result.sources).
     first_source: usize = 1,
+    /// The pages web_search may show and fetch_url may read (a server-tool entry's lists).
+    domains: ?*const Domains = null,
 };
 
 pub const Tool = struct {

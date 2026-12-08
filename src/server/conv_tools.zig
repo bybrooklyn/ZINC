@@ -64,7 +64,7 @@ const Tap = struct {
                 t.sink.delta(t.a, "content", x);
             },
             .zinc => |z| t.sink.write(try std.fmt.allocPrint(t.a, "event: zinc\ndata: {s}\n\n", .{z})),
-            .client_call => {}, // conversations send no client tools
+            .client_call, .step => {}, // conversations send no client tools
         }
         const now = cs.nowMs();
         if (t.progress) |cb| if (now - p.saved_ms >= 2000) {
