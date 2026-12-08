@@ -4,7 +4,7 @@
 
 export type RichBlock =
 	| { type: 'table'; title?: string; columns: string[]; rows: string[][] }
-	| { type: 'chart'; title?: string; kind: 'bar' | 'line'; labels: string[]; series: { name: string; values: number[] }[] }
+	| { type: 'chart'; title?: string; kind: 'bar' | 'line'; unit?: string; labels: string[]; series: { name: string; values: number[] }[] }
 	| { type: 'card'; title?: string; items: { label: string; value: string }[] }
 	| { type: 'steps'; title?: string; items: { text: string; done?: boolean }[] }
 	| { type: 'buttons'; title?: string; items: { label: string; prompt: string }[] };
@@ -66,7 +66,7 @@ function block(v: unknown): RichBlock {
 			return { type: 'table', ...title(o), columns, rows };
 		}
 		case 'chart': {
-			const o = shape(v, ['type', 'title', 'kind', 'labels', 'series'], ['kind', 'labels', 'series']);
+			const o = shape(v, ['type', 'title', 'kind', 'unit', 'labels', 'series'], ['kind', 'labels', 'series']);
 			if (o.kind !== 'bar' && o.kind !== 'line') fail();
 			const labels = list(o.labels, LIMITS.labels).map((l) => text(l, 80));
 			const series = list(o.series, LIMITS.series).map((s) => {
@@ -75,7 +75,8 @@ function block(v: unknown): RichBlock {
 				if (values.length !== labels.length) fail();
 				return { name: has(x, 'name') ? text(x.name, 80) : '', values };
 			});
-			return { type: 'chart', ...title(o), kind: o.kind as 'bar' | 'line', labels, series };
+			const unit = has(o, 'unit') ? { unit: text(o.unit, 20) } : {};
+			return { type: 'chart', ...title(o), kind: o.kind as 'bar' | 'line', ...unit, labels, series };
 		}
 		case 'card': {
 			const o = shape(v, ['type', 'title', 'items'], ['items']);
@@ -107,6 +108,17 @@ function block(v: unknown): RichBlock {
 		}
 	}
 	return fail();
+}
+
+// a number as people write one in a table: 1,234.5, -3, 12%, 4.2k, $9 (a column of these aligns right)
+const NUMERIC = /^[-+]?[$€£]?\d[\d,]*(\.\d+)?\s?(%|[kKMBGT])?$/;
+
+/** For each column: every filled cell is a number, and at least one is filled. */
+export function numericColumns(columns: string[], rows: string[][]): boolean[] {
+	return columns.map((_, j) => {
+		const cells = rows.map((r) => r[j].trim()).filter(Boolean);
+		return cells.length > 0 && cells.every((c) => NUMERIC.test(c));
+	});
 }
 
 /** A block's JSON source as a RichBlock, or null when it is not one exactly. */

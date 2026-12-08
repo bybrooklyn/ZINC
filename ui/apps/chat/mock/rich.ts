@@ -5,7 +5,9 @@ export const RICH = `Here is how the two engines compare on this machine.
 
 ${block({ type: 'table', title: 'Decode speed', columns: ['Engine', 'Context', 'tok/s'], rows: [['ZInC', '32k', 28.4], ['llama.cpp', '32k', 21.7], ['ZInC', '128k', 24.9]] })}
 
-${block({ type: 'chart', kind: 'bar', title: 'tok/s by context', labels: ['8k', '32k', '128k', '256k'], series: [{ name: 'ZInC', values: [30.1, 28.4, 24.9, 21.2] }, { name: 'llama.cpp', values: [23.0, 21.7, 17.5, 12.8] }] })}
+${block({ type: 'chart', kind: 'bar', title: 'Decode speed by context', unit: 'tok/s', labels: ['8k', '32k', '128k', '256k'], series: [{ name: 'ZInC', values: [30.1, 28.4, 24.9, 21.2] }, { name: 'llama.cpp', values: [23.0, 21.7, 17.5, 12.8] }] })}
+
+${block({ type: 'chart', kind: 'line', title: 'Over one long reply', unit: 'tok/s', labels: ['0', '2k', '4k', '6k', '8k', '10k', '12k', '14k', '16k'], series: [{ name: 'ZInC', values: [31.2, 30.6, 30.1, 29.8, 29.1, 28.9, 28.2, 27.9, 27.5] }, { name: 'llama.cpp', values: [24.1, 23.2, 22.6, 21.8, 21.1, 20.2, 19.6, 18.9, 18.1] }] })}
 
 ${block({ type: 'card', title: 'This run', items: [{ label: 'Model', value: 'Qwen4-35B-A3B' }, { label: 'Experts', value: '13.9 GB in RAM' }, { label: 'VRAM', value: '7.2 GB' }, { label: 'Prompt', value: '512 tok/s' }] })}
 

@@ -4,7 +4,7 @@
 	import { Check, Circle } from '@lucide/svelte';
 	import MarkdownSurface from '#lib/components/app/content/MarkdownContent/MarkdownSurface.svelte';
 	import { Button } from '#lib/llama-ui/components/ui/button/index.ts';
-	import type { RichBlock } from './rich-blocks.ts';
+	import { numericColumns, type RichBlock } from './rich-blocks.ts';
 	import { offerPrompt } from './rich-prompt.svelte.ts';
 	import RichChart from './RichChart.svelte';
 
@@ -17,18 +17,19 @@
 	{/if}
 
 	{#if block.type === 'table'}
+		{@const right = numericColumns(block.columns, block.rows)}
 		<MarkdownSurface class="rich-table">
 			<div class="table-wrapper">
 				<table>
 					<thead>
 						<tr>
-							{#each block.columns as c, i (i)}<th>{c}</th>{/each}
+							{#each block.columns as c, i (i)}<th align={right[i] ? 'right' : undefined}>{c}</th>{/each}
 						</tr>
 					</thead>
 					<tbody>
 						{#each block.rows as r, i (i)}
 							<tr>
-								{#each r as c, j (j)}<td>{c}</td>{/each}
+								{#each r as c, j (j)}<td align={right[j] ? 'right' : undefined}>{c}</td>{/each}
 							</tr>
 						{/each}
 					</tbody>
@@ -36,7 +37,7 @@
 			</div>
 		</MarkdownSurface>
 	{:else if block.type === 'chart'}
-		<div class="rich-surface"><RichChart {block} /></div>
+		<RichChart {block} />
 	{:else if block.type === 'card'}
 		<dl class="rich-surface rich-card">
 			{#each block.items as it, i (i)}
@@ -72,11 +73,31 @@
 </div>
 
 <style>
+	/* the prose's rhythm: 1rem between blocks and paragraphs (margins collapse), none at the ends */
 	.rich-block {
 		display: flex;
 		flex-direction: column;
 		gap: 0.5rem;
 		margin-block: 1rem;
+		animation: rich-in 240ms ease-out;
+	}
+	:global(.rich-content) > .rich-block:first-child {
+		margin-top: 0;
+	}
+	:global(.rich-content) > .rich-block:last-child {
+		margin-bottom: 0;
+	}
+	/* a block that just closed while streaming fades in */
+	@keyframes rich-in {
+		from {
+			opacity: 0;
+			transform: translateY(4px);
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.rich-block {
+			animation: none;
+		}
 	}
 	.rich-title {
 		font-weight: 600;
@@ -95,7 +116,8 @@
 	}
 	.rich-card {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr));
+		/* two columns on a phone, up to five on a desktop */
+		grid-template-columns: repeat(auto-fill, minmax(8rem, 1fr));
 		gap: 0.75rem 1.5rem;
 	}
 	.rich-card dt {

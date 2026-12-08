@@ -2,8 +2,8 @@
 import { describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { LIMITS, parseRichBlock, splitRich } from '../src/lib/components/app/zinc/rich/rich-blocks.ts';
-import { layout, short, ticks } from '../src/lib/components/app/zinc/rich/rich-chart.ts';
+import { LIMITS, numericColumns, parseRichBlock, splitRich } from '../src/lib/components/app/zinc/rich/rich-blocks.ts';
+import { barPath, layout, short, smooth, ticks } from '../src/lib/components/app/zinc/rich/rich-chart.ts';
 
 const fence = (v: unknown, lang = 'zinc-ui') => `\`\`\`${lang}\n${typeof v === 'string' ? v : JSON.stringify(v)}\n\`\`\``;
 const table = { type: 'table', columns: ['A', 'B'], rows: [['x', 1]] };
@@ -16,6 +16,13 @@ describe('parseRichBlock', () => {
 			kind: 'line',
 			labels: ['a', 'b'],
 			series: [{ name: '', values: [1, -2.5] }]
+		});
+		expect(parseRichBlock('{"type":"chart","kind":"bar","unit":"tok/s","labels":["a"],"series":[{"name":"x","values":[2]}]}')).toEqual({
+			type: 'chart',
+			kind: 'bar',
+			unit: 'tok/s',
+			labels: ['a'],
+			series: [{ name: 'x', values: [2] }]
 		});
 		expect(parseRichBlock('{"type":"card","title":"T","items":[{"label":"RAM","value":64}]}')).toEqual({ type: 'card', title: 'T', items: [{ label: 'RAM', value: '64' }] });
 		expect(parseRichBlock('{"type":"steps","items":[{"text":"a","done":true},{"text":"b"}]}')).toEqual({ type: 'steps', items: [{ text: 'a', done: true }, { text: 'b' }] });
@@ -42,6 +49,8 @@ describe('parseRichBlock', () => {
 			'{"type":"chart","kind":"bar","labels":["a","b"],"series":[{"values":[1]}]}',
 			'{"type":"chart","kind":"bar","labels":["a"],"series":[{"values":["1"]}]}',
 			'{"type":"chart","kind":"bar","labels":["a"],"series":[{"values":[1e400]}]}',
+			'{"type":"chart","kind":"bar","unit":["tok/s"],"labels":["a"],"series":[{"values":[1]}]}',
+			'{"type":"chart","kind":"bar","unit":"a very long unit name here","labels":["a"],"series":[{"values":[1]}]}',
 			'{"type":"card","items":[{"label":"a"}]}',
 			'{"type":"steps","items":[{"text":"a","done":"yes"}]}',
 			'{"type":"buttons","items":[{"label":"a","prompt":"b","url":"https://x"}]}',
@@ -145,17 +154,53 @@ describe('chart geometry', () => {
 	test('every coordinate is a finite number', () => {
 		const c = parseRichBlock('{"type":"chart","kind":"bar","labels":["a","b","c"],"series":[{"name":"x","values":[-1e15,0,1e15]},{"values":[0,0,0]}]}');
 		if (c?.type !== 'chart') throw new Error('not a chart');
-		const g = layout(c);
-		const nums = [...g.bars.flatMap((b) => [b.x, b.y, b.w, b.h]), ...g.yTicks.map((t) => t.y), g.zero, ...g.xLabels.map((l) => l.x)];
-		expect(nums.every(Number.isFinite)).toBe(true);
-		expect(g.lines.every((l) => !l.points.includes('NaN'))).toBe(true);
+		for (const w of [200, 600, 1200]) {
+			const g = layout(c, w);
+			const nums = [...g.bars.flatMap((b) => [b.x, b.w, b.label.x, b.label.y]), ...g.yTicks.map((t) => t.y), g.zero, ...g.xLabels.map((l) => l.x), ...g.slots.flatMap((s) => [s.x, s.w, s.cx, s.top, ...s.points.flat()])];
+			expect(nums.every(Number.isFinite)).toBe(true);
+			expect([...g.bars.map((b) => b.d), ...g.lines.map((l) => l.d + l.area)].some((d) => /NaN|Infinity/.test(d))).toBe(false);
+		}
+	});
+
+	test('bars: at most 24 px, 2 px apart in a group, data end rounded, values on few bars', () => {
+		const c = parseRichBlock('{"type":"chart","kind":"bar","labels":["a","b"],"series":[{"values":[1,2]},{"values":[3,-4]}]}');
+		if (c?.type !== 'chart') throw new Error('not a chart');
+		const g = layout(c, 600);
+		expect(g.bars.every((b) => b.w <= 24)).toBe(true);
+		const [a0, a1] = [g.bars.find((b) => b.i === 0 && b.series === 0)!, g.bars.find((b) => b.i === 0 && b.series === 1)!];
+		expect(a1.x - (a0.x + a0.w)).toBeCloseTo(2);
+		expect(g.labelled).toBe(true);
+		expect(barPath(0, 10, 20, 100)).toBe('M0.0,100.0V24.0Q0.0,20.0 4.0,20.0H6.0Q10.0,20.0 10.0,24.0V100.0Z');
+		expect(barPath(0, 10, 120, 100)).toBe('M0.0,100.0V116.0Q0.0,120.0 4.0,120.0H6.0Q10.0,120.0 10.0,116.0V100.0Z');
+	});
+
+	test('smooth lines never overshoot their points', () => {
+		const p: [number, number][] = [[0, 50], [10, 10], [20, 10], [30, 90], [40, 85]];
+		const d = smooth(p);
+		const ys = [...d.matchAll(/C([^C]+)/g)].flatMap((m) => m[1].trim().split(' ').map((q) => Number(q.split(',')[1])));
+		expect(Math.min(...ys)).toBeGreaterThanOrEqual(10);
+		expect(Math.max(...ys)).toBeLessThanOrEqual(90);
+		expect(smooth([[1, 2]])).toBe('M1.0,2.0');
+		expect(smooth([])).toBe('');
+	});
+});
+
+describe('tables', () => {
+	test('numeric columns align right: numbers, money, percent, k/M; a word makes a column text', () => {
+		const cols = ['Name', 'n', 'Share', 'Mixed', 'Empty'];
+		const rows = [
+			['a', '1,234.5', '12%', '3', ''],
+			['b', '-3', '4.2k', 'n/a', ''],
+			['c', '$9', '0.5 M', '7', '']
+		];
+		expect(numericColumns(cols, rows)).toEqual([false, true, true, false, false]);
 	});
 });
 
 test('the server prompt (src/server/rich.zig) names every type and its fields', () => {
 	const zig = readFileSync(join(import.meta.dir, '../../../../src/server/rich.zig'), 'utf8');
 	expect(zig).toContain('zinc-ui');
-	for (const w of ['table:', 'columns', 'rows', 'chart:', '"bar"', '"line"', 'labels', 'series', 'values', 'card:', 'label, value', 'steps:', 'text, done', 'buttons:', 'label, prompt'])
+	for (const w of ['table:', 'columns', 'rows', 'chart:', '"bar"', '"line"', 'labels', 'series', 'values', 'unit', 'card:', 'label, value', 'steps:', 'text, done', 'buttons:', 'label, prompt'])
 		expect(zig).toContain(w);
 	for (const n of [LIMITS.columns, LIMITS.rows, LIMITS.series, LIMITS.labels, LIMITS.items, LIMITS.buttons]) expect(zig).toMatch(new RegExp(`at most (\\d+ \\w+ and )?${n}\\b`));
 	// the prompt's own example is a valid block
