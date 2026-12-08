@@ -24,7 +24,7 @@ pub const Options = struct {
     /// of drafts accepted falls under this (0: never).
     min_accept: f32 = 0,
     pause: u32 = 16,
-    /// A second drafter (prompt lookup next to MTP): when greedy on the device trunk, its
+    /// A second drafter (prompt lookup next to MTP): on the device trunk, its
     /// draft is verified as a second branch of the same round (a two-branch tree).
     alt: ?Drafter = null,
     /// Depth from measured acceptance and round times (Depth), instead of max_draft always.

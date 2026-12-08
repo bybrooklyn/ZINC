@@ -549,9 +549,9 @@ pub const Session = struct {
         var cap = @min(depth, budget - 2);
         if (self.st.dev != null) cap = @min(cap, verify_dev.Verify.maxTokens(&self.st) - 1);
         const V = self.model.cfg.vocab_size;
-        // a second drafter's branch (greedy, on the device trunk): room for two paths
+        // a second drafter's branch (on the device trunk): room for two paths
         // a grammar constraint advances while walking, so one path only
-        const tree = options.alt != null and params.temperature == 0 and self.st.dev != null and self.constraint == null;
+        const tree = options.alt != null and self.st.dev != null and self.constraint == null;
         const paths: usize = if (tree) 2 else 1;
         const tokens = try alloc.alloc(u32, cap + 2);
         defer alloc.free(tokens);
@@ -700,7 +700,7 @@ pub const Session = struct {
         return self.st.decodeNow() - start;
     }
 
-    const Round = struct { consumed: usize, accepted: usize, sample_ns: u64, verified_draft: bool, tree: bool = false, alt_won: bool = false, alt_accepted: usize = 0 };
+    const Round = struct { consumed: usize, accepted: usize, sample_ns: u64, verified_draft: bool, tree: bool = false, alt_won: bool = false };
 
     /// A path's verification: the drafts after its root accepted while they match the
     /// samples (or up to a stop); position is the row of the next sample.
@@ -729,6 +729,32 @@ pub const Session = struct {
             if (self.isStop(chosen, stop_id)) break chosen;
         };
         return w;
+    }
+
+    /// walk over a two-branch tree (nodes[0..la], then the second branch): one sample a
+    /// position from a live branch's row (both share the prefix), each branch whose draft it
+    /// is followed on. Exact at any temperature: the drafts are point masses. b: the second
+    /// branch is the one kept (the first on a tie).
+    fn walkTree(self: *Session, alloc: std.mem.Allocator, params: sampler.SampleParams, stop_id: ?u32, nodes: []const u32, la: usize, lg: []f32, ids: ?[]const u32) !struct { w: Walk, b: bool } {
+        const V = self.model.cfg.vocab_size;
+        const lb = nodes.len - la;
+        var w: Walk = .{ .position = 0, .accepted = 0, .next = 0, .ns = 0 };
+        var on = [2]bool{ true, true };
+        w.next = while (true) : (w.position += 1) {
+            const p = w.position;
+            const da: ?u32 = if (on[0] and p + 1 < la) nodes[p + 1] else null;
+            const db: ?u32 = if (on[1] and p + 1 < lb) nodes[la + p + 1] else null;
+            const r = if (on[0]) p else la + p;
+            const start = self.st.decodeNow();
+            const chosen = if (ids) |g| g[r] else try self.sampleVerified(alloc, lg[r * V ..][0..V], params, da orelse db);
+            w.ns += self.decodeElapsed(start);
+            const next = [2]bool{ da != null and da.? == chosen, db != null and db.? == chosen };
+            if (!next[0] and !next[1]) break chosen;
+            on = next;
+            w.accepted += 1;
+            if (self.isStop(chosen, stop_id)) break chosen;
+        };
+        return .{ .w = w, .b = !on[0] };
     }
 
     /// Time and GPU round trips spent in the drafter (spec_stats.head_*).
@@ -775,8 +801,8 @@ pub const Session = struct {
         const V = self.model.cfg.vocab_size;
         const W = self.st.streams.len;
         const dev = self.st.dev;
-        // greedy with a second drafter's branch: both verified in one round (a tree)
-        if (dev != null and k_in > 0 and alt.len > 0 and params.temperature == 0) {
+        // a second drafter's branch: both verified in one round (a tree)
+        if (dev != null and k_in > 0 and alt.len > 0) {
             if (try self.verifyTree(alloc, params, stop_id, tokens, k_in, logits, rows, alt, nodes)) |r| return r;
         }
         // no VRAM for a round's buffers: the drafts go unverified, a plain step instead
@@ -854,8 +880,8 @@ pub const Session = struct {
     }
 
     /// Two branches from the pending token, tokens[0..k+1] and [tokens[0], alt...], in one
-    /// device round; the one accepting more is kept (the first on a tie), written back into
-    /// tokens and rows. Null: no room for it (the caller verifies the first branch alone).
+    /// device round, walked together (walkTree); the kept one is written back into tokens
+    /// and rows. Null: no room for it (the caller verifies the first branch alone).
     fn verifyTree(self: *Session, alloc: std.mem.Allocator, params: sampler.SampleParams, stop_id: ?u32, tokens: []u32, k: usize, logits: []f32, rows: []f32, alt: []const u32, nodes: []u32) !?Round {
         const V = self.model.cfg.vocab_size;
         const W = self.st.streams.len;
@@ -878,10 +904,9 @@ pub const Session = struct {
         };
         self.spec_stats.device_verify_ns += self.decodeElapsed(start);
         const gids = if (greedy) verify_dev.ids(d) else null;
-        const wa = try self.walk(alloc, params, stop_id, nodes[0..la], logits, if (gids) |g| g[0..la] else null);
-        const wb = try self.walk(alloc, params, stop_id, nodes[la..n], logits[la * V ..], if (gids) |g| g[la..n] else null);
-        const b_wins = wb.accepted > wa.accepted;
-        const w = if (b_wins) wb else wa;
+        const tw = try self.walkTree(alloc, params, stop_id, nodes[0..n], la, logits, if (gids) |g| g[0..n] else null);
+        const b_wins = tw.b;
+        const w = tw.w;
         const consumed = w.position + 1;
         const o: usize = if (b_wins) la else 0;
         const cut = self.st.decodeNow();
@@ -894,7 +919,7 @@ pub const Session = struct {
         tokens[consumed] = w.next;
         self.spec_stats.tree_rounds += 1;
         self.spec_stats.alt_wins += @intFromBool(b_wins);
-        return .{ .consumed = consumed, .accepted = w.accepted, .sample_ns = wa.ns + wb.ns, .verified_draft = true, .tree = true, .alt_won = b_wins, .alt_accepted = wb.accepted };
+        return .{ .consumed = consumed, .accepted = w.accepted, .sample_ns = w.ns, .verified_draft = true, .tree = true, .alt_won = b_wins };
     }
 
     pub fn generate(self: *Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, params: sampler.SampleParams) ![]u32 {
@@ -1785,4 +1810,39 @@ test "session ngram proposals match a fresh search across history reuse and repl
 
 test {
     _ = @import("constrained_test.zig");
+}
+
+test "walkTree: one sample a position, from the target at temperature > 0" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    const V = model.cfg.vocab_size;
+    // root row: 101 and 103 likely; after either, its branch's next draft certain
+    const nodes = [_]u32{ 100, 101, 102, 100, 103, 104 };
+    const lg = try gpa.alloc(f32, nodes.len * V);
+    defer gpa.free(lg);
+    @memset(lg, 0);
+    for ([_]usize{ 0, 3 }) |r| {
+        lg[r * V + 101] = 3;
+        lg[r * V + 103] = 2.5;
+    }
+    lg[1 * V + 102] = 60;
+    lg[4 * V + 104] = 60;
+    const p: sampler.SampleParams = .{ .temperature = 1, .top_p = 1 };
+    var seen: [3]f64 = @splat(0);
+    const trials = 4000;
+    for (0..trials) |_| {
+        const t = try s.walkTree(gpa, p, null, &nodes, 3, lg, null);
+        const i: usize = if (t.w.accepted == 0) 2 else @intFromBool(t.b);
+        if (t.w.accepted > 0) try testing.expectEqual(2, t.w.accepted); // the sure draft too
+        seen[i] += 1;
+    }
+    const z = @exp(3.0) + @exp(2.5) + @as(f64, @floatFromInt(V - 2));
+    try testing.expectApproxEqAbs(@exp(3.0) / z, seen[0] / trials, 0.03);
+    try testing.expectApproxEqAbs(@exp(2.5) / z, seen[1] / trials, 0.03);
 }

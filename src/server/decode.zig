@@ -145,9 +145,9 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     var k: usize = 0;
     while (k < r.proposed and out[k] < V) k += 1; // up to an invalid ID
     @memcpy(r.own[0..k], out[0..k]);
-    // a second branch: alone, greedy, on the device trunk (Session's two-branch rounds);
-    // a grammar advances while walking, so one path only
-    if (alone and s.bd != null and t.params.temperature == 0 and t.constraint == null) if (o.alt) |a| {
+    // a second branch: alone, on the device trunk (Session's two-branch rounds); a grammar
+    // advances while walking, so one path only
+    if (alone and s.bd != null and t.constraint == null) if (o.alt) |a| {
         const got = @min(a.propose(a.ctx, ss.history.items, r.alt[0..out.len]), out.len);
         while (r.alt_n < got and r.alt[r.alt_n] < V) r.alt_n += 1;
         const alt = r.alt[0..r.alt_n];
@@ -338,26 +338,45 @@ fn walk(s: *Scheduler, t: *Ticket, path: []const u32, lg: []f32) !Walk {
     return w;
 }
 
+/// Walk a two-branch tree (Session.walkTree): one sample a position, each branch whose
+/// draft it is followed on; b: the second branch kept (the first on a tie).
+fn walkTree(s: *Scheduler, t: *Ticket, nodes: []const u32, la: usize, lg: []f32) !struct { w: Walk, b: bool } {
+    const V = s.model.cfg.vocab_size;
+    const lb = nodes.len - la;
+    var w: Walk = .{ .pos = 0, .accepted = 0, .next = 0 };
+    var on = [2]bool{ true, true };
+    w.next = while (true) : (w.pos += 1) {
+        const p = w.pos;
+        const da: ?u32 = if (on[0] and p + 1 < la) nodes[p + 1] else null;
+        const db: ?u32 = if (on[1] and p + 1 < lb) nodes[la + p + 1] else null;
+        const r = if (on[0]) p else la + p;
+        const chosen = try s.verify(t, lg[r * V ..][0..V], da orelse db);
+        const next = [2]bool{ da != null and da.? == chosen, db != null and db.? == chosen };
+        if (!next[0] and !next[1]) break chosen;
+        on = next;
+        w.accepted += 1;
+        if (chosen == s.model.cfg.eos_token_id or chosen == t.stop_id) break chosen;
+    };
+    return .{ .w = w, .b = !on[0] };
+}
+
 /// After the round: verify, cut back, feed the drafter, hand the tokens over.
 fn finish(s: *Scheduler, t: *Ticket) !void {
     const m = s.model;
-    const V = m.cfg.vocab_size;
     const W = m.cfg.hidden_size * m.cfg.hc_count;
     const r = t.rd.?;
     const ss = s.sessionOf(t.slot);
     const st = &ss.st;
     var path: []u32 = r.toks[0..r.len];
-    var w = try walk(s, t, path, r.lg);
+    var w: Walk = undefined;
     var rows = r.rw;
     var bo: usize = 0; // the kept branch's first node
-    if (r.alt_n > 0) { // the branch that accepts more (the first on a tie)
-        const wb = try walk(s, t, r.nodes[r.len..][0 .. r.alt_n + 1], r.lg[r.len * V ..]);
-        if (wb.accepted > w.accepted) {
-            w = wb;
-            bo = r.len;
-        }
+    if (r.alt_n > 0) { // both branches walked together
+        const tw = try walkTree(s, t, r.nodes[0 .. r.len + r.alt_n + 1], r.len, r.lg);
+        w = tw.w;
+        if (tw.b) bo = r.len;
         path = r.nodes[bo..][0 .. w.pos + 1];
-    }
+    } else w = try walk(s, t, path, r.lg);
     // a stop string in the accepted drafts: the stream ends there, nothing past it kept
     var cut: ?usize = null;
     for (path[1 .. w.pos + 1], 1..) |tok, j| if (try t.watch.hit(s.gpa, tok)) {
