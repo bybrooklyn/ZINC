@@ -173,7 +173,7 @@ pub const Backend = struct {
 
 test "Vulkan HAL: transfers, a kernel, mapped memory, events" {
     const B = Backend;
-    if (!B.init(0)) return error.SkipZigTest;
+    if (!@import("../testkit.zig").gpuAllowed() or !B.init(0)) return error.SkipZigTest;
     const R = 37;
     const C = 64;
     var w: [R * C]f32 = undefined;

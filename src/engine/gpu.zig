@@ -1145,7 +1145,7 @@ test "ZINC_PTX=61 loads the sm_61 kernels" {
 test "every Vulkan kernel has its PTX twin's parameter sizes" {
     if (hal.metal) return error.SkipZigTest;
     const V = @import("../gpu/vulkan.zig");
-    if (!V.Backend.init(0)) return error.SkipZigTest;
+    if (!@import("../testkit.zig").gpuAllowed() or !V.Backend.init(0)) return error.SkipZigTest;
     const m = try V.Backend.loadModule();
     defer V.Backend.unloadModule(m);
     for (V.table) |e| {

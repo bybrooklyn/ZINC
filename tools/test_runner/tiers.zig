@@ -26,7 +26,8 @@ const gpu = [_][]const u8{
     // and these tests in mixed files
             "ZINC_PTX=61 loads",               "on the GPU",               "GPU trunk",
     "device",                       "drafts kept and cut per request", "VRAM slot",                "specialized matvecs match",
-    "prefill matches step-by-step", "q8r64 entries give the logits",   "bitplane head experts",
+    "prefill matches step-by-step", "q8r64 entries give the logits",   "bitplane head experts",    "PTX twin",
+    "engine.fused_q_test.",         "gpu.vulkan.",
 };
 
 pub fn of(name: []const u8) Tier {

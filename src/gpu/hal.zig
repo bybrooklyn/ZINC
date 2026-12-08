@@ -128,11 +128,18 @@ fn choose(ordinal: c_int) void {
 /// Each call goes to the HAL `api` names.
 const Dispatch = struct {
     pub fn init(ordinal: c_int) bool {
+        const kit = @import("../testkit.zig"); // tests: as Cuda.init, the tier may hide the GPU
+        const t = @import("builtin").is_test;
+        if (t and !kit.gpuAllowed()) return false;
         if (!chosen) choose(ordinal);
         return switch (api) {
             .none => false,
             .cuda => Cuda.init(ordinal),
-            .vulkan => Vk.init(ordinal),
+            .vulkan => blk: {
+                const ok = Vk.init(ordinal) and (!t or kit.vramOk());
+                if (t and !ok) kit.gpuRefused();
+                break :blk ok;
+            },
         };
     }
     pub fn deviceCount() c_int {
