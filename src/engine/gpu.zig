@@ -835,7 +835,7 @@ pub const Gpu = struct {
         self.bq_keep = false;
         if (n <= skinny_max and !skinny_off and !hal.metal) return self.skinny(w, enc, m.rows, m.cols, n, x, y, keep);
         // (fewer rows from 64 tokens: int8 as decode's matvecs, not float activations)
-        if (w.q8 and !w.fact and self.act8 and m.cols % 64 == 0 and (m.rows >= 256 or n >= 64) and blocks >= 16 and !gemm_off) {
+        if (w.q8 and !w.fact and w.gl == 6 and self.act8 and m.cols % 64 == 0 and (m.rows >= 256 or n >= 64) and blocks >= 16 and !gemm_off) {
             // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
             try self.quantRows(x, m.cols, n, keep);
             var pq = self.bq;
@@ -1017,7 +1017,7 @@ pub const Gpu = struct {
     }
 
     fn mvHit(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
-        if (w.q8 and !w.fact and self.act8) if (self.xslot(x, cols_n)) |sl| {
+        if (w.q8 and !w.fact and w.gl == 6 and self.act8) if (self.xslot(x, cols_n)) |sl| {
             return self.launchQ8(w.dev, sl.xq, sl.xs, y, rows_n, cols_n);
         };
         var pw = w.dev;
