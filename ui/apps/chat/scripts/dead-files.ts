@@ -71,7 +71,7 @@ function parse(file: string) {
 			imps.push({ spec: m[3], names: parts });
 		}
 	}
-	for (const m of src.matchAll(/(?:import|@import|@source)\s*\(?\s*['"]([^'"]+)['"]/g)) imps.push({ spec: m[1], names: '*' });
+	for (const m of src.matchAll(/(?:import|@import)\s*\(?\s*['"]([^'"]+)['"]/g)) imps.push({ spec: m[1], names: '*' });
 	// barrel: only re-exports
 	const body = src.replace(/export\s+(type\s+)?(\*|\{[\s\S]*?\})(\s+as\s+\w+)?\s+from\s+['"][^'"]+['"];?/g, '').trim();
 	const isBarrel = /index\.ts$/.test(file) && body === '';

@@ -3,7 +3,6 @@ export * from './badges';
 export * from './chat';
 export * from './content';
 export * from './dialogs';
-export * from './forms';
 export * from './misc';
 export * from './settings';
 export * from './navigation';
