@@ -3,7 +3,9 @@
 //! quarter of the vocabulary (ZINC_BENCH_VOCAB), a 128 MB expert cache: about 0.5 GB of
 //! VRAM. Prints ms a token with graphs, the handoff by copies against by kernels (a token,
 //! and one handoff alone), the segments' GPU time and the GPU's idle time, then each
-//! kernel's time and bandwidth, scaled to 40 layers and the full lm_head.
+//! kernel's time and bandwidth, scaled to 40 layers and the full lm_head. `defer` and
+//! `streams`: step_modes.zig instead. ZINC_BENCH_XCOPIES: distinct expert copies (default 1,
+//! cache-resident; 64 or more make the CPU experts read memory as the real model's do).
 const std = @import("std");
 const engine = @import("../engine/model.zig");
 const Mat = @import("../engine/mat.zig").Mat;
@@ -100,22 +102,26 @@ fn config(kinds: []const engine.LayerKind, vocab: usize) Config {
     };
 }
 
-/// One random bitplane expert (bp3 gate_up, q4 down) that every slot of every layer shares.
-fn experts(a: std.mem.Allocator, n: usize) !bpx.Layer {
+/// Random bitplane experts (bp3 gate_up, q4 down): `ncopy` of them, expert e the e % ncopy
+/// th, shared by every layer.
+fn experts(a: std.mem.Allocator, n: usize, ncopy: usize) !bpx.Layer {
     const I = D.moe_inter;
-    const gp = try a.alignedAlloc(u8, .@"64", 2 * I / 8 * (H / 128) * bp3.tile_bytes + 4); // kernels read 4 past
-    const gs = try a.alignedAlloc(u16, .@"64", 2 * I * (H / 128));
-    const dp = try a.alignedAlloc(u8, .@"64", H / 8 * (I / 128) * q4.tile_bytes);
-    const ds = try a.alignedAlloc(u16, .@"64", H * (I / 128));
-    for (gp) |*x| x.* = @truncate(next());
-    for (dp) |*x| x.* = @truncate(next());
-    @memset(gs, @bitCast(@as(f16, 0.01)));
-    @memset(ds, @bitCast(@as(f16, 0.01)));
     const gu = try a.alloc(bpx.XMat, n);
     const dn = try a.alloc(bpx.XMat, n);
-    for (gu, dn) |*g, *d| {
-        g.* = .init(.bp3, 2 * I, H, gp.ptr, gs.ptr);
-        d.* = .init(.q4, H, I, dp.ptr, ds.ptr);
+    for (0..@min(ncopy, n)) |k| {
+        const gp = try a.alignedAlloc(u8, .@"64", 2 * I / 8 * (H / 128) * bp3.tile_bytes + 4); // kernels read 4 past
+        const gs = try a.alignedAlloc(u16, .@"64", 2 * I * (H / 128));
+        const dp = try a.alignedAlloc(u8, .@"64", H / 8 * (I / 128) * q4.tile_bytes);
+        const ds = try a.alignedAlloc(u16, .@"64", H * (I / 128));
+        for (gp) |*x| x.* = @truncate(next());
+        for (dp) |*x| x.* = @truncate(next());
+        @memset(gs, @bitCast(@as(f16, 0.01)));
+        @memset(ds, @bitCast(@as(f16, 0.01)));
+        var e = k;
+        while (e < n) : (e += ncopy) {
+            gu[e] = .init(.bp3, 2 * I, H, gp.ptr, gs.ptr);
+            dn[e] = .init(.q4, H, I, dp.ptr, ds.ptr);
+        }
     }
     return .{ .gu = gu, .dn = dn };
 }
@@ -133,7 +139,7 @@ fn build(gpa: std.mem.Allocator, n_layers: usize, vocab: usize) !engine.Model {
     const nv = D.v_heads;
     const hd = D.head_dim;
     const none: Mat = .{ .enc = .bf16, .rows = 0, .cols = H, .data = &.{} };
-    const bp = try experts(a, c.num_experts);
+    const bp = try experts(a, c.num_experts, @max(1, env("ZINC_BENCH_XCOPIES", 1)));
     const layers = try a.alloc(engine.Layer, n_layers);
     for (layers, kinds) |*l, k| {
         l.* = .{ .kind = k, .attn_hc = try hyper(a, &c, true), .mlp_hc = try hyper(a, &c, true), .moe = .{
@@ -198,7 +204,7 @@ fn steps(model: *const engine.Model, st: *engine.State, n: usize, salt: usize) !
     return .{ .wall = Gpu.now() - w0, .moe = p.moe - p0.moe, .wait = p.wait - p0.wait, .fill = p.fill - p0.fill, .launches = (gpu.launches - l0) / n, .waits = (gpu.trips - t0) / n };
 }
 
-pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
+pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     defer out.flush() catch {};
     if (std.c.getenv("ZINC_XCACHE_MB") == null) _ = setenv("ZINC_XCACHE_MB", "128", 0);
     const gpu = Gpu.init(gpa, 0) catch {
@@ -230,6 +236,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     for (0..ctx) |i| _ = try model.step(&st, @intCast((i * 7919) % vocab), false);
     const f_l = @as(f64, @floatFromInt(n_layers));
     try out.print("{d} layers, vocab {d}, {d} MB of weights ({s}), context {d}\n", .{ n_layers, vocab, s.bytes >> 20, if (bf) "bf16" else "int8", ctx });
+    if (args.len > 0) {
+        const modes = @import("step_modes.zig");
+        const r = env("ZINC_BENCH_STEPS", 64);
+        if (std.mem.eql(u8, args[0], "defer")) try modes.deferSweep(gpa, &model, &st, dev, r, out) else if (std.mem.eql(u8, args[0], "streams")) try modes.streams(gpa, &model, dev, pool, r, out) else {
+            try out.writeAll("zn bench step [defer|streams]\n");
+            return 1;
+        }
+        return 0;
+    }
 
     const reps = env("ZINC_BENCH_STEPS", 64);
     _ = try steps(&model, &st, 8, 1);
