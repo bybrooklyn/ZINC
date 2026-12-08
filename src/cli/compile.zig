@@ -195,6 +195,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     try cwd.createDirPath(io, o.work);
     const p0 = try Paths.init(arena, o);
     if (o.texts.len == 0) try setup_steps.calibText(io, p0.calib);
+    // calibration never sees the benchmark KL texts (docs/34)
+    const held = try @import("../eval/kltext.zig").heldOut(io, arena);
+    for (if (o.texts.len > 0) o.texts else &.{p0.calib}) |tf| {
+        const body = cwd.readFileAlloc(io, std.mem.sliceTo(tf, ':'), arena, .limited(256 << 20)) catch continue;
+        const n = try @import("../eval/kltext.zig").shared(arena, body, held);
+        if (n > 0) {
+            try out.print("zn compile: calibration text {s} shares {d} 13-grams with ~/.zinc/evals/kl: pick another text\n", .{ tf, n });
+            return 4;
+        }
+    }
     // the current file, if it loads with this checkpoint (else it is only moved aside)
     const cur: ?[]const u8 = if (setup_steps.expertsOk(io, arena, o.model, o.experts)) report.resolve(io, arena, o.experts) else null;
     // never rebuild the file experts.q4x points at: alternate with a second name

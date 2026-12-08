@@ -34,6 +34,28 @@ pub fn writeAll(io: std.Io, a: std.mem.Allocator, m: man.Manifest, dir: []const 
     return clean;
 }
 
+/// The KL texts `zn eval fetch` wrote (~/.zinc/evals/kl/*.txt), none when absent: what
+/// calibration must not see (zn compile, zn calib-gen).
+pub fn heldOut(io: std.Io, a: std.mem.Allocator) ![]const []const u8 {
+    const home = std.mem.span(std.c.getenv("HOME") orelse return &.{});
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}/evals/kl", .{ home, @import("../config.zig").dataDirName(io, home) });
+    var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return &.{};
+    defer d.close(io);
+    var l: std.ArrayList([]const u8) = .empty;
+    var it = d.iterate();
+    while (try it.next(io)) |e| if (std.mem.endsWith(u8, e.name, ".txt")) try l.append(a, try d.readFileAlloc(io, e.name, a, .limited(64 << 20)));
+    return l.items;
+}
+
+/// 13-grams `text` shares with any of `held`.
+pub fn shared(a: std.mem.Allocator, text: []const u8, held: []const []const u8) !usize {
+    var s = try ngram.Set.init(a, text);
+    defer s.deinit(a);
+    var n: usize = 0;
+    for (held) |h| n += s.count(h);
+    return n;
+}
+
 /// One domain's text from its source files' bytes.
 pub fn build(a: std.mem.Allocator, domain: []const u8, srcs: []const []const u8) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(a);
