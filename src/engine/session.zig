@@ -3,6 +3,7 @@ const model_zig = @import("model.zig");
 const spec = @import("spec.zig");
 const sampler = @import("../tok/sampler.zig");
 const Snapshot = @import("snapshot.zig").Snapshot;
+const gdn_round = @import("gdn_round.zig");
 const ttft = @import("ttft.zig");
 const disk_cache = @import("disk_cache.zig");
 const prefill = @import("prefill.zig");
@@ -85,6 +86,8 @@ pub const Session = struct {
     /// The state at the end of the last prompt, and that prompt: the next request usually
     /// repeats it and adds a reply and a tool result, re-rendered a little differently.
     snap: ?Snapshot = null,
+    /// Host rounds through the GDN layers (gdn_round), made on the first.
+    gdn_rd: ?gdn_round.Round = null,
     /// Long prompts' end states are also kept on disk here (serve sets it), so a restart
     /// or a new agent launch with the same system prompt skips that prefill.
     disk: ?struct { io: std.Io, dir: []const u8, variant: u64 } = null,
@@ -129,6 +132,7 @@ pub const Session = struct {
 
     pub fn deinit(self: *Session) void {
         if (self.snap) |*sn| sn.deinit();
+        if (self.gdn_rd) |*r| r.deinit();
         self.snap_tokens.deinit(self.gpa);
         if (self.lookup) |*lookup| lookup.deinit();
         self.history.deinit(self.gpa);
@@ -849,13 +853,18 @@ pub const Session = struct {
             // Save one copy of the recurrent buffers per batch. On rejection,
             // restore them and truncate the append-only caches, then run one
             // headless replay.
+            // Without ZINC_GDN_SNAP the GDN state is not copied: the round leaves it as it
+            // was (gdn_round), and keeping every row commits them; a cut back's replay
+            // starts from it.
             if (k > 0) {
-                if (snapshot.* == null) snapshot.* = try Snapshot.init(self.gpa, &self.st);
+                if (snapshot.* == null) snapshot.* = try Snapshot.initGdn(self.gpa, &self.st, gdn_round.old());
                 const start = self.st.decodeNow();
                 try snapshot.*.?.save(&self.st);
                 self.spec_stats.save_ns += self.decodeElapsed(start);
                 if (self.st.decode_profile != null) self.spec_stats.save_bytes += snapshot.*.?.copy_bytes;
+                if (!snapshot.*.?.gdn) try gdn_round.beginChain(&self.gdn_rd, self.gpa, self.model, &self.st, k + 1);
             }
+            defer self.st.gdn_round = null;
             const start = self.st.decodeNow();
             try self.model.decodeBatchStreams(&self.st, tokens[0 .. k + 1], logits[0 .. (k + 1) * V], streams);
             const ns = self.decodeElapsed(start);
@@ -889,6 +898,10 @@ pub const Session = struct {
             const replay_start = self.st.decodeNow();
             try self.model.decodeBatch(&self.st, tokens[0..consumed], null);
             if (self.st.decode_profile != null) self.spec_stats.replay_ns += self.decodeElapsed(replay_start);
+        } else if (k > 0 and !snapshot.*.?.gdn) {
+            const start = self.st.decodeNow();
+            gdn_round.commitChain(&self.gdn_rd.?, self.model, &self.st, consumed);
+            if (self.st.decode_profile != null) self.spec_stats.replay_ns += self.decodeElapsed(start);
         }
         if (gids != null) try verify_dev.rowTo(dev.?, position, self.st.logits) else if (self.output == null) @memcpy(self.st.logits, logits[position * V ..][0..V]);
         tokens[consumed] = next;
@@ -1154,7 +1167,9 @@ test "speculative greedy matches plain output and next logits across drafter qua
     defer gpa.free(continuation);
     try testing.expect(continuation.len >= 9);
 
-    for ([_]?u32{ null, continuation[3] }) |stop| {
+    defer gdn_round.snap = null;
+    for ([_]bool{ false, true }) |old| for ([_]?u32{ null, continuation[3] }) |stop| {
+        gdn_round.snap = old;
         const expected = try plain.generate(gpa, &prompt, 20, stop, .{});
         defer gpa.free(expected);
         try testing.expect(expected.len > 0);
@@ -1213,7 +1228,7 @@ test "speculative greedy matches plain output and next logits across drafter qua
             for (want, actual) |x, y| try testing.expectApproxEqAbs(x, y, 2e-4);
             try snapshot.restore(&plain.st);
         }
-    }
+    };
 }
 
 test "point-mass verification samples the filtered distribution of a tiny model step" {

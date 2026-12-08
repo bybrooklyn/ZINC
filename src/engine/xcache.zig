@@ -10,6 +10,7 @@ const bpx = @import("bpx.zig");
 const xrot = @import("xrot.zig");
 const xpack = @import("xpack.zig");
 const xslots = @import("xslots.zig");
+const xshares = @import("xshares.zig");
 const xslab = @import("xslab.zig");
 
 const Ptr = hal.DevPtr;
@@ -22,15 +23,19 @@ pub var slot_stride: ?usize = null;
 pub var keep_empty = false;
 
 /// ZINC_XCACHE_POLICY (lfu, lru2), ZINC_XCACHE_FILLS (a token), ZINC_XCACHE_HALF (tokens),
-/// ZINC_XCACHE_WEIGHTED=1 (lfu counts router weight, not uses).
+/// ZINC_XCACHE_WEIGHTED=1 (lfu counts router weight, not uses), ZINC_XCACHE_STRATA=N (Strata's
+/// batched swaps, N fills a round), ZINC_XCACHE_REBAL=N (per-layer quotas every N tokens).
 /// lru2 is the old cache exactly: 2 fills a token unless ZINC_XCACHE_FILLS says otherwise.
 pub fn envOpts() xslots.Opts {
     var o: xslots.Opts = .{};
     if (std.c.getenv("ZINC_XCACHE_POLICY")) |v| o.policy = std.meta.stringToEnum(xslots.Policy, std.mem.span(v)) orelse o.policy;
     if (o.policy == .lru2) o.fills = 2;
-    if (std.c.getenv("ZINC_XCACHE_FILLS")) |v| o.fills = std.fmt.parseInt(usize, std.mem.span(v), 10) catch o.fills;
+    if (std.c.getenv("ZINC_XCACHE_FILLS")) |v| o.fills = @min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch o.fills);
     if (std.c.getenv("ZINC_XCACHE_HALF")) |v| o.half = std.fmt.parseFloat(f32, std.mem.span(v)) catch o.half;
     if (std.c.getenv("ZINC_XCACHE_WEIGHTED")) |v| o.weighted = v[0] != '0';
+    if (std.c.getenv("ZINC_XCACHE_STRATA")) |v| o = xslots.Opts.strata(@min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16)); // (rowbuf: fills x 1.6 MB pinned)
+    if (std.c.getenv("ZINC_XCACHE_REBAL")) |v| o.rebal = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+    if (std.c.getenv("ZINC_XCACHE_FLOOR")) |v| xshares.floor = std.fmt.parseInt(usize, std.mem.span(v), 10) catch xshares.floor;
     return o;
 }
 
@@ -68,6 +73,10 @@ pub const XCache = struct {
     rot_seed: u32 = 0,
     /// The layer's zero points (gate_up, down): its formats' (set per layer, bpx.zeroPoints).
     zp: [2]f32 = .{ 3.5, 7.5 },
+    /// Routed decode entries of every layer (note), and those on resident layers: with
+    /// s.hits, the hit rate per routed entry as Strata counts it.
+    uses: u64 = 0,
+    res_uses: u64 = 0,
     /// Run after every step's fills (xadapt.zig resizes here, between steps).
     after_step: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque) void } = null,
 
@@ -153,6 +162,17 @@ pub const XCache = struct {
         x.res[li] = p;
     }
 
+    /// n routed entries of layer li (decode, verify rows included).
+    pub fn note(x: *XCache, li: usize, n: usize) void {
+        x.uses += n;
+        if (x.resident(li)) x.res_uses += n;
+    }
+
+    /// Share of the noted entries served from VRAM (resident layers and slot hits).
+    pub fn hitRate(x: *const XCache) f64 {
+        return if (x.uses == 0) 0 else @as(f64, @floatFromInt(x.s.hits + x.res_uses)) / @as(f64, @floatFromInt(x.uses));
+    }
+
     pub fn resident(x: *const XCache, li: usize) bool {
         return li < x.res.len and x.res[li] != 0;
     }
@@ -180,11 +200,14 @@ pub const XCache = struct {
     pub fn setQuota(x: *XCache, nres: usize, quota: usize) !void {
         const q = try x.gpa.alloc(usize, x.layers);
         defer x.gpa.free(q);
+        for (q, 0..) |*v, l| v.* = if (l < nres) 0 else @min(quota, x.experts);
+        try x.setQuotas(q, quota);
+    }
+
+    /// setQuota with each layer's own quota (xshares); `quota` is the nominal one a layer.
+    pub fn setQuotas(x: *XCache, q: []const usize, quota: usize) !void {
         var total: usize = 0;
-        for (q, 0..) |*v, l| {
-            v.* = if (l < nres) 0 else @min(quota, x.experts);
-            total += v.*;
-        }
+        for (q) |v| total += @min(v, x.experts);
         const r = &x.region;
         const slabs = if (r.fixed) r.mapped else std.math.divCeil(usize, total * x.stride, r.slab) catch unreachable;
         if (r.fixed and total * x.stride > r.bytes()) return error.Fixed;
@@ -270,6 +293,7 @@ pub const XCache = struct {
     /// let lookups find them.
     pub fn flushFills(x: *XCache) !void {
         defer if (x.after_step) |h| h.f(h.ctx); // last: after the fills' uploads are queued
+        defer x.rebalance();
         defer x.n_staged = 0;
         try x.prepFills();
         if (x.s.n_pending == 0) return;
@@ -277,6 +301,18 @@ pub const XCache = struct {
         defer hal.Backend.recordEvent(x.sent, x.gpu.stream) catch {};
         for (x.s.pending[0..x.s.n_pending], 0..) |p, i| try hal.Backend.upload(x.pool + x.phys[p.slot] * x.stride, x.buf(i), x.gpu.stream);
         x.s.land();
+    }
+
+    /// Every o.rebal tokens: the layers' quotas follow their counts (xshares), same total.
+    fn rebalance(x: *XCache) void {
+        const rb = x.s.o.rebal;
+        if (rb == 0 or x.s.token % rb != 0 or x.s.n_pending != 0) return;
+        const q = x.gpa.alloc(usize, x.layers) catch return;
+        defer x.gpa.free(q);
+        xshares.shares(x.gpa, &x.s, xshares.floor, q) catch return;
+        var same = true;
+        for (q, 0..) |v, l| same = same and v == x.s.base[l + 1] - x.s.base[l];
+        if (!same) x.setQuotas(q, x.quota) catch {};
     }
 
     /// Convert one expert to 4-bit rows and upload it to dst.

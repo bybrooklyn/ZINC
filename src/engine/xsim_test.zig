@@ -110,3 +110,39 @@ test "replay: bounds hold, resident layers always hit, lfu beats lru2 on skewed 
     try t.expectEqual(res.uses / 4, res.hits);
     try t.expectEqual(@as(u64, 3 * 600), res.trips);
 }
+
+test "replay: shares, one pool, heat, Strata rounds and a seed" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(t.allocator);
+    // flat and peaked layers side by side
+    var tr = try traceOf(.{ .layers = 4, .experts = 64, .tokens = 800, .lam_lo = 3, .lam_hi = 60 }, &buf);
+    defer tr.deinit(t.allocator);
+    const q = [_]usize{ 8, 8, 8, 8 };
+    const run = struct {
+        fn f(x: *const rt.Trace, c: xsim.Cfg) !xsim.Result {
+            return xsim.run(t.allocator, x, c);
+        }
+    }.f;
+    const lfu = try run(&tr, .{ .quota = &q, .skip = 200 });
+    const reb = try run(&tr, .{ .quota = &q, .skip = 200, .o = .{ .rebal = 32 } });
+    const bel = try run(&tr, .{ .quota = &q, .mode = .belady, .skip = 200 });
+    try t.expect(reb.uses == lfu.uses and reb.hits * 100 >= lfu.hits * 95); // (replay: within ~1 point)
+    for ([_]xsim.Mode{ .pool, .heat }) |m| {
+        const p = try run(&tr, .{ .quota = &q, .mode = m, .skip = 200 });
+        try t.expect(p.uses == lfu.uses and p.hits > 0 and p.fills <= 3 * 800);
+    }
+    const sr = try run(&tr, .{ .quota = &q, .skip = 200, .o = xslots.Opts.strata(32) });
+    try t.expect(sr.hits > 0 and sr.hits <= bel.hits and sr.fills <= 32 * 400);
+    // the trace's own frequencies as a saved profile: a cold start hits more
+    const sd = try t.allocator.alloc(f32, 4 * 64);
+    defer t.allocator.free(sd);
+    @memset(sd, 0);
+    const acc = try xsim.accesses(t.allocator, &tr);
+    defer t.allocator.free(acc);
+    for (acc) |a| sd[@as(usize, a.li) * 64 + a.e] += 0.1;
+    const cold = try run(&tr, .{ .quota = &q });
+    const warm = try run(&tr, .{ .quota = &q, .seed = sd });
+    try t.expect(warm.hits > cold.hits);
+    const hw = try run(&tr, .{ .quota = &q, .seed = sd, .mode = .heat });
+    try t.expect(hw.hits > 0);
+}

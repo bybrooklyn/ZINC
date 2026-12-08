@@ -1,0 +1,88 @@
+//! Per-layer slot quotas from the lfu counts (Opts.rebal): the slots the layers hold go to
+//! the strongest (layer, expert) counts of all layers, at least `floor` a used layer. A layer
+//! holding no slots (resident, or not cacheable) keeps none.
+const std = @import("std");
+const Slots = @import("xslots.zig").Slots;
+
+/// Slots a used layer keeps whatever its counts (ZINC_XCACHE_FLOOR).
+pub var floor: usize = 2;
+
+/// Rebalance s now (between tokens, nothing pending); returns resize's map, or null if
+/// nothing moved. The caller frees it.
+pub fn rebalance(gpa: std.mem.Allocator, s: *Slots) !?[]i32 {
+    const q = try gpa.alloc(usize, s.layers);
+    defer gpa.free(q);
+    try shares(gpa, s, floor, q);
+    var same = true;
+    for (q, 0..) |v, l| same = same and v == s.base[l + 1] - s.base[l];
+    return if (same) null else try s.resize(gpa, q);
+}
+
+pub fn shares(gpa: std.mem.Allocator, s: *const Slots, least: usize, out: []usize) !void {
+    const L = s.layers;
+    const E = s.experts;
+    const sc = try gpa.alloc(f32, L * E);
+    defer gpa.free(sc);
+    const at = try gpa.alloc(usize, L);
+    defer gpa.free(at);
+    var total: usize = 0;
+    var used: usize = 0;
+    for (0..L) |l| {
+        const q = s.base[l + 1] - s.base[l];
+        total += q;
+        const row = sc[l * E ..][0..E];
+        for (row, 0..) |*v, e| v.* = s.score(l * E + e);
+        std.mem.sort(f32, row, {}, std.sort.desc(f32));
+        out[l] = 0;
+        at[l] = if (q == 0) E else 0;
+        used += @intFromBool(q > 0 and row[0] > 0);
+    }
+    const fl = if (used == 0) 0 else @min(least, E, total / used);
+    var left = total;
+    for (0..L) |l| if (at[l] < E and sc[l * E] > 0) {
+        out[l] = fl;
+        at[l] = fl;
+        left -= fl;
+    };
+    while (left > 0) : (left -= 1) {
+        var b: ?usize = null;
+        for (0..L) |l| {
+            if (at[l] >= E) continue;
+            const v = sc[l * E + at[l]];
+            const bb = b orelse {
+                b = l;
+                continue;
+            };
+            const w = sc[bb * E + at[bb]];
+            if (v > w or (v == w and out[l] < out[bb])) b = l;
+        }
+        const l = b orelse break;
+        out[l] += 1;
+        at[l] += 1;
+    }
+}
+
+test "the slots follow the counts; floors, empty layers and the total hold" {
+    const t = std.testing;
+    var s = try Slots.init(t.allocator, 8, &.{ 4, 4, 0, 4 }, .{ .half = 1e9 });
+    defer s.deinit(t.allocator);
+    // layer 0: one hot expert; layer 1: six warm ones; layer 3: unused
+    for (0..6) |_| {
+        s.beginToken();
+        _ = s.lookup(0, 1);
+        for (0..6) |e| _ = s.lookup(1, e);
+        _ = s.lookup(2, 0);
+        s.land();
+    }
+    var q: [4]usize = undefined;
+    try shares(t.allocator, &s, 1, &q);
+    // six to the warm layer, the unused slots spread evenly
+    try t.expectEqualSlices(usize, &.{ 3, 6, 0, 3 }, q[0..]);
+    var s2 = try Slots.init(t.allocator, 8, &.{ 2, 2, 0, 2 }, .{ .half = 1e9 });
+    defer s2.deinit(t.allocator);
+    s2.beginToken();
+    for (0..6) |e| _ = s2.lookup(1, e);
+    _ = s2.lookup(0, 1);
+    try shares(t.allocator, &s2, 1, &q);
+    try t.expectEqualSlices(usize, &.{ 1, 5, 0, 0 }, q[0..]);
+}

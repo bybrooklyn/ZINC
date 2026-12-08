@@ -27,9 +27,16 @@ pub const Snapshot = struct {
     layers: []LayerSnap,
     /// Payload bytes copied in either direction. KV pages are shared.
     copy_bytes: usize,
+    /// The GDN state too (a round without it leaves that to gdn_round).
+    gdn: bool = true,
 
     /// Buffers shaped like `st`'s; `save` fills them.
     pub fn init(gpa: std.mem.Allocator, st: *const State) !Snapshot {
+        return initGdn(gpa, st, true);
+    }
+
+    /// init, the GDN state left out unless gdn.
+    pub fn initGdn(gpa: std.mem.Allocator, st: *const State, gdn: bool) !Snapshot {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
@@ -37,10 +44,10 @@ pub const Snapshot = struct {
         var copy_bytes: usize = 0;
         for (layers, st.layers) |*l, *ls| {
             l.* = .{};
-            if (ls.gdn) |g| {
+            if (ls.gdn) |g| if (gdn) {
                 l.gdn_s = try a.alloc(f32, g.s.len);
                 l.gdn_hist = try a.alloc(f32, g.hist.len);
-            }
+            };
             if (ls.attn) |as| {
                 l.tail = try a.alloc(f32, as.tail.len);
                 l.kv = @splat(.init(0)); // assign takes the shapes
@@ -53,7 +60,7 @@ pub const Snapshot = struct {
                 std.mem.sliceAsBytes(l.tail).len + std.mem.sliceAsBytes(l.ple_hist).len +
                 std.mem.sliceAsBytes(l.ple_ring).len;
         }
-        return .{ .arena = arena, .gpa = gpa, .layers = layers, .copy_bytes = copy_bytes };
+        return .{ .arena = arena, .gpa = gpa, .layers = layers, .copy_bytes = copy_bytes, .gdn = gdn };
     }
 
     pub fn deinit(self: *Snapshot) void {
@@ -78,10 +85,10 @@ pub const Snapshot = struct {
         self.codec = st.kv_codec;
         self.kv_f32 = st.kv_f32;
         for (self.layers, st.layers) |*l, *ls| {
-            if (ls.gdn) |g| {
+            if (ls.gdn) |g| if (self.gdn) {
                 @memcpy(l.gdn_s, g.s);
                 @memcpy(l.gdn_hist, g.hist);
-            }
+            };
             if (ls.attn) |*as| {
                 for (&l.kv.?, as.tables()) |*r, src| r.assign(src);
                 @memcpy(l.tail, as.tail);
@@ -106,10 +113,10 @@ pub const Snapshot = struct {
         st.kv_codec = self.codec;
         st.truncateSpans(self.spans_len);
         for (self.layers, st.layers) |*l, *ls| {
-            if (ls.gdn) |*g| {
+            if (ls.gdn) |*g| if (self.gdn) {
                 @memcpy(g.s, l.gdn_s);
                 @memcpy(g.hist, l.gdn_hist);
-            }
+            };
             if (ls.attn) |*as| {
                 for (&l.kv.?, as.tables()) |*r, dst| dst.assign(r);
                 @memcpy(as.tail, l.tail);

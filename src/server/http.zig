@@ -940,6 +940,8 @@ fn engineStats(cfg: ServerConfig) zstats.Engine {
             .hits = @atomicLoad(u64, &xc.s.hits, .monotonic),
             .lookups = @atomicLoad(u64, &xc.s.lookups, .monotonic),
             .fills = @atomicLoad(u64, &xc.s.fills, .monotonic),
+            .uses = @atomicLoad(u64, &xc.uses, .monotonic),
+            .served = @atomicLoad(u64, &xc.s.hits, .monotonic) + @atomicLoad(u64, &xc.res_uses, .monotonic),
         };
     };
     if (engine.xadapt.active) |a| e.vram_plan = a.report();

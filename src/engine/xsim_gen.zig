@@ -23,11 +23,12 @@ pub const Gen = struct {
     stick: f32 = 3.0,
     topic_len: f32 = 512,
     topics: usize = 64, // pool; a switch revisits one of the last 4 half the time
+    walk: u64 = 0, // another session of the same model: same popularity, other tokens
 };
 
 pub fn write(gpa: std.mem.Allocator, g: Gen, out: *std.Io.Writer) !void {
     var prng = std.Random.DefaultPrng.init(g.seed);
-    const r = prng.random();
+    const r0 = prng.random();
     const L = g.layers;
     const E = g.experts;
     // log popularity [topic][L][E], the global order mixed in
@@ -40,11 +41,11 @@ pub fn write(gpa: std.mem.Allocator, g: Gen, out: *std.Io.Writer) !void {
     const perm = try gpa.alloc(u16, E);
     defer gpa.free(perm);
     for (0..L) |l| {
-        const u = r.float(f32);
+        const u = r0.float(f32);
         const s = if (g.lam_hi > 0) -(g.lam_lo + (g.lam_hi - g.lam_lo) * u) else g.s_lo + (g.s_hi - g.s_lo) * u;
-        zipf(r, perm, glob, s, g.head);
+        zipf(r0, perm, glob, s, g.head);
         for (0..g.topics) |t| {
-            zipf(r, perm, top, s, g.head);
+            zipf(r0, perm, top, s, g.head);
             for (lp[(t * L + l) * E ..][0..E], glob, top) |*o, a, b| o.* = @log(g.mix * b + (1 - g.mix) * a);
         }
     }
@@ -55,6 +56,8 @@ pub fn write(gpa: std.mem.Allocator, g: Gen, out: *std.Io.Writer) !void {
     const prev = try gpa.alloc(bool, L * E);
     defer gpa.free(prev);
     @memset(prev, false);
+    var prng2 = std.Random.DefaultPrng.init(g.seed ^ (g.walk *% 0x9e3779b97f4a7c15));
+    const r = if (g.walk == 0) r0 else prng2.random();
     var recent: [4]usize = .{ 0, 0, 0, 0 };
     var topic: usize = 0;
     const lg = try gpa.alloc(f32, E);

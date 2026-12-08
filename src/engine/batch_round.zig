@@ -21,6 +21,8 @@ const xcache = @import("xcache.zig");
 const bpx = @import("bpx.zig");
 const defer_rows = @import("defer_rows.zig");
 const batch_pp = @import("batch_pp.zig");
+const gdn_round = @import("gdn_round.zig");
+const gdn_tree = @import("gdn_tree.zig");
 const bd_zig = @import("batch_dev.zig");
 const BatchDev = bd_zig.BatchDev;
 const Item = bd_zig.Item;
@@ -67,7 +69,7 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
     errdefer for (ss) |s| if (s.ga) |a| {
         a.stale = true;
     };
-    for (items, ss) |it, s| if (s.len > 1) try save(b, it.st, s);
+    for (items, ss) |it, s| if (s.len > 1) try save(b, m, it.st, s);
     for (ss) |s| {
         if (s.ga == null) b.cpu_rows += s.len else b.mirror_rows += s.len;
     }
@@ -183,7 +185,9 @@ pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev,
                     x.b = gb;
                 }
                 swap[li] = s.gdn[li];
-                try d.gdnRun(c, li, &it.st.layers[li].gdn.?, s.len, raw, z, ga, gb, off(bf.o, s.o * vd), off(bf.qkv, s.o * cd));
+                if (s.len > 1 and s.gtree) {
+                    try gdn_tree.run(d, c, li, s.len, 0, raw, z, ga, gb, off(bf.o, s.o * vd), off(bf.qkv, s.o * cd), s.gsave[li].?.s);
+                } else try d.gdnRun(c, li, &it.st.layers[li].gdn.?, s.len, raw, z, ga, gb, off(bf.o, s.o * vd), off(bf.qkv, s.o * cd));
             }
             swap[li] = saved[li];
             try gpu.mmDev(g.out, n, off(bf.o, p.r0 * vd), v.y);
@@ -269,13 +273,16 @@ fn layerOf(b: *BatchDev, m: *const Model, items: []const Item, li: usize) Layer 
 /// Host inputs already landed (ping-pong): [n][E] router logits, [n][H] x.
 pub const Host = struct { logits: []f32, x: []f32 };
 
-/// Before a stream's round with drafts: its GDN state copied in VRAM, its PLE state copied.
-fn save(b: *BatchDev, st: *const State, s: *Slot) !void {
+/// Before a stream's round with drafts: its PLE state copied, and its GDN state in VRAM
+/// with ZINC_GDN_SNAP (else the round's pass leaves it alone: gdn_tree).
+fn save(b: *BatchDev, m: *const Model, st: *const State, s: *Slot) !void {
+    s.gtree = !gdn_round.old();
+    if (!s.gtree or gdn_tree.scratchFloats(&m.cfg) > 0) try b.stateSaves(s);
     for (st.layers, s.gsave, s.psave, s.gdn) |*ls, g, *p, gd| {
-        if (g) |x| {
+        if (g) |x| if (!s.gtree) {
             try b.d.gpu.copy(x.s, gd.?.s, b.slen);
             try b.d.gpu.copy(x.hist, gd.?.hist, b.hlen);
-        }
+        };
         if (p.*) |*x| {
             @memcpy(x.hist, ls.ple.?.hist);
             @memcpy(x.ring, ls.ple.?.ring);
@@ -327,6 +334,7 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
     const l = layerOf(b, m, p.items, li);
     const xc = l.xc;
     if (xc) |x| x.zp = bpx.zeroPoints(mo.bp.?); // this layer's format (as Dev.step)
+    if (d.xc) |x| x.note(li, n * k); // (uncached layers too: misses)
     const res = l.res;
     if (d.dfr) |f| f.on = false; // until split says otherwise
     var mb = ch.mb; // this part's rows

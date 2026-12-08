@@ -87,7 +87,12 @@ pub fn round(m: *const Model, sc: *Scratch, items: []const Item, logits: []f32, 
                 st0.matmat(g.z, n, xs, ch.z[0 .. n * vd]);
                 st0.matmat(g.a, n, xs, ch.ga[0 .. n * nv]);
                 st0.matmat(g.b, n, xs, ch.gb[0 .. n * nv]);
-                for (items, 0..) |it, i| for (0..it.tokens.len) |j| {
+                for (items, 0..) |it, i| if (it.st.gdn_round) |r| {
+                    const o = off[i];
+                    const k = it.tokens.len;
+                    std.debug.assert(r.n == k);
+                    r.pass(c, it.st.pool, li, g, &it.st.layers[li].gdn.?, ch.raw[o * cd ..][0 .. k * cd], ch.z[o * vd ..][0 .. k * vd], ch.ga[o * nv ..][0 .. k * nv], ch.gb[o * nv ..][0 .. k * nv], ch.o[o * vd ..][0 .. k * vd]);
+                } else for (0..it.tokens.len) |j| {
                     const t = off[i] + j;
                     const st = it.st;
                     gdn.core(c, st.pool, g, &st.layers[li].gdn.?, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], st.gdn_delta[0..c.v_head_dim], row(ch.o, t, vd));

@@ -83,6 +83,7 @@ pub const Want = struct {
     xres_layers: ?usize = null, // ZINC_XRES_LAYERS pins it
     experts_ram: ?bool = null, // ZINC_EXPERTS_RAM
     ple: u64 = 0, // what the PLE cache would hold (0: none)
+    need: ?usize = null, // the context this run can reach (gen): the mirror past it goes to experts
 
     pub fn fromEnv(w: Want) Want {
         var o = w;
@@ -154,7 +155,7 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
     p.trunk_fits = p.trunk_bytes + headroom <= v;
     var left = v -| (p.trunk_bytes + headroom);
     if (mirror) {
-        const full = mirrorCap(ctx, z.mirror_align);
+        const full = mirrorCap(@min(ctx, w.need orelse ctx), z.mirror_align);
         p.attn_cap = @min(full, std.mem.alignBackward(usize, @intCast(left / z.mirror_tok), z.mirror_align));
         p.attn_full = p.attn_cap == full;
         p.attn_bytes = p.attn_cap * z.mirror_tok;
@@ -359,6 +360,13 @@ test "a 1M cap plans what a 32K one does, within free RAM" {
     var w: std.Io.Writer = .fixed(&buf);
     try format(plan(qwen4, owner_vram, null, .{}), &w);
     try t.expect(std.mem.indexOf(u8, w.buffered(), "then the CPU, up to 1024K") != null);
+}
+
+test "a run that needs 4K tokens: the same int8 trunk, the mirror's room to the cache" {
+    const a = plan(qwen4, owner_vram, null, .{});
+    const b = plan(qwen4, owner_vram, null, .{ .need = 4096 });
+    try t.expect(b.tier == a.tier and b.attn_full and b.attn_cap < a.attn_cap);
+    try t.expect(a.xcache_mb == 512 and b.xcache_mb == 1280);
 }
 
 test "too little VRAM for 8 slots a layer: a resident layer instead, as before" {

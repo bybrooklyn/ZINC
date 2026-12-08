@@ -160,7 +160,9 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
                 try gpu.mmDev(g.z, n, b.x, sv.z);
                 try gpu.mmDev(g.a, n, b.x, sv.a);
                 try gpu.mmDev(g.b, n, b.x, sv.b);
-                for (0..segs.len) |si| { // each branch from the round's starting state
+                if (v.tree != null) {
+                    try v.gdnTree(d, c, li, b.o, b.qkv); // every node, the state untouched
+                } else for (0..segs.len) |si| { // each branch from the round's starting state
                     if (si > 0) try v.restartGdn(d, ls, li);
                     try v.gdnPath(d, c, ls, li, si, b.o, b.qkv);
                 }

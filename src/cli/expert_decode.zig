@@ -21,20 +21,25 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, ls: [L]bpx.Layer
     bpx.quantAct(x, aq, sum, sc);
     const gu = try gpa.alloc(f32, K * 2 * I);
     const y = try gpa.alloc(f32, K * H);
-    const Cfg = struct { threads: usize, parts: usize, read: bool, pin: bool = false };
+    const Cfg = struct { threads: usize, parts: usize, read: bool, pin: bool = false, first: bool = false };
     const cfgs = [_]Cfg{
-        .{ .threads = 8, .parts = 2, .read = true },   .{ .threads = 8, .parts = 1, .read = false },
-        .{ .threads = 8, .parts = 2, .read = false },  .{ .threads = 8, .parts = 4, .read = false },
-        .{ .threads = 16, .parts = 2, .read = true },  .{ .threads = 16, .parts = 2, .read = false },
+        .{ .threads = 8, .parts = 2, .read = true },
+        .{ .threads = 8, .parts = 1, .read = false },
+        .{ .threads = 8, .parts = 2, .read = false },
+        .{ .threads = 8, .parts = 4, .read = false },
+        .{ .threads = 16, .parts = 2, .read = true },
+        .{ .threads = 16, .parts = 2, .read = false },
         .{ .threads = 16, .parts = 4, .read = false },
         // ZINC_PIN A/B: workers 1-7 on cores 1-7 (both siblings), the caller free
         .{ .threads = 8, .parts = 2, .read = false, .pin = true },
+        // ZINC_PIN=cpu: the first sibling only (SMT siblings left to the OS)
+        .{ .threads = 8, .parts = 2, .read = false, .pin = true, .first = true },
     };
     var us: [cfgs.len][rounds]f64 = undefined;
-    const pools: [3]*Pool = .{ try Pool.createPinned(gpa, io, 8, .off, false), try Pool.createPinned(gpa, io, 16, .off, false), try Pool.createPinned(gpa, io, 8, .core, false) };
+    const pools: [4]*Pool = .{ try Pool.createPinned(gpa, io, 8, .off, false), try Pool.createPinned(gpa, io, 16, .off, false), try Pool.createPinned(gpa, io, 8, .core, false), try Pool.createPinned(gpa, io, 8, .cpu, false) };
     defer for (pools) |p| p.destroy();
     for (0..rounds) |r| for (cfgs, 0..) |c, ci| {
-        const pool = pools[if (c.pin) 2 else @intFromBool(c.threads == 16)];
+        const pool = pools[if (c.first) 3 else if (c.pin) 2 else @intFromBool(c.threads == 16)];
         var sel: [K]u32 = undefined;
         var t0: u64 = 0;
         var w: Walk = .init(rnd, ls[0].gu.len);
@@ -49,7 +54,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, ls: [L]bpx.Layer
     for (cfgs, &us) |c, *u| {
         std.mem.sort(f64, u, {}, std.sort.asc(f64));
         const gb = @as(f64, @floatFromInt(layer_bytes)) / 1e3;
-        try out.print("  {d:>2} threads{s}, {d} part(s), {s}: {d:>6.1} / {d:>6.1} us a layer ({d:>5.1} / {d:>5.1} GB/s; x40 = {d:.1} ms a token)\n", .{ c.threads, if (c.pin) " pinned" else "", c.parts, if (c.read) "read  " else "kernel", u[0], u[rounds / 2], gb / u[0], gb / u[rounds / 2], u[0] * 40 / 1e3 });
+        try out.print("  {d:>2} threads{s}, {d} part(s), {s}: {d:>6.1} / {d:>6.1} us a layer ({d:>5.1} / {d:>5.1} GB/s; x40 = {d:.1} ms a token)\n", .{ c.threads, if (c.first) " pin cpu" else if (c.pin) " pinned" else "", c.parts, if (c.read) "read  " else "kernel", u[0], u[rounds / 2], gb / u[0], gb / u[rounds / 2], u[0] * 40 / 1e3 });
     }
     try out.flush();
 }
