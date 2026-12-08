@@ -13,6 +13,7 @@ pub const usage =
     \\  options: [--tokens N] [--threads N] [--gpu auto|off|N] [--damp X] [--prior X] [--min-tokens N]
     \\           [--refine] [--refine-passes N] [--scale-tune] [--gptaq] [--balance M]
     \\           [--errors JSON] [--err-samples N (32)]
+    \\           [--awq] [--autoround matrix|expert|gptq] [--iters N (200)] [--batch N (256)]
     \\  GPTQ with per-expert Hessians from a teacher-forced layer-major walk over the text
     \\  (each layer's inputs come from the original weights). Never calibrate on the KL text.
     \\  --text FILE:W gives that file W shares of --tokens (default 1 each).
@@ -27,6 +28,11 @@ pub const usage =
     \\  --tokens (at least hidden_size), so rare experts see more tokens (walk time x M).
     \\  --alloc: each layer's formats, a `zn alloc` plan or "GU,DN" (bp2|bp3|q4|q8) for all.
     \\  --errors: every format's held-out error per layer, for `zn alloc` (alone: no file).
+    \\  --awq: AWQ input scaling of each expert's down_proj, folded into its up rows.
+    \\  --autoround: sign-gradient rounding instead of GPTQ: on each matrix's Hessian
+    \\  (matrix), on the expert's output (expert), or that from GPTQ's codes (gptq).
+    \\  --probe LAYER --methods LIST|all: held-out error of whole experts, comma list of
+    \\  gptq,refine,gptaq,awq,ar-matrix,ar,ar-gptq,awq-ar-gptq.
     \\
 ;
 
@@ -54,6 +60,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var balance: usize = 1;
     var rest: std.ArrayList([]const u8) = .empty;
     var alt = false;
+    const Method = engine.xtune_probe.Method;
+    var methods: std.ArrayList(Method) = .empty;
     for (args) |a| {
         if (std.mem.eql(u8, a, "--bitplane")) bitplane = true else if (std.mem.eql(u8, a, "--formats")) alt = true else if (std.mem.eql(u8, a, "--rotate")) {
             o.rot_seed = engine.rot.default_seed;
@@ -61,6 +69,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             o.scale_tune = true;
         } else if (std.mem.eql(u8, a, "--gptaq")) {
             o.gptaq = true;
+        } else if (std.mem.eql(u8, a, "--awq")) {
+            o.awq = true;
         } else if (std.mem.eql(u8, a, "--refine")) {
             if (o.refine == 0) o.refine = 2;
         } else if (!std.mem.eql(u8, a, "--gptq")) try rest.append(arena, a);
@@ -106,6 +116,22 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             o.refine = std.fmt.parseInt(u8, v, 10) catch return bad(out);
         } else if (eq(a, "--min-tokens")) {
             o.min_tokens = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (eq(a, "--autoround")) {
+            o.round = if (eq(v, "matrix")) .ar_matrix else if (eq(v, "expert")) .ar else if (eq(v, "gptq")) .ar_gptq else return bad(out);
+        } else if (eq(a, "--iters")) {
+            o.iters = std.fmt.parseInt(u16, v, 10) catch return bad(out);
+            if (o.iters == 0) return bad(out);
+        } else if (eq(a, "--batch")) {
+            o.batch = std.fmt.parseInt(u16, v, 10) catch return bad(out);
+            if (o.batch == 0) return bad(out);
+        } else if (eq(a, "--methods")) {
+            if (eq(v, "all")) {
+                try methods.appendSlice(arena, std.enums.values(Method));
+            } else {
+                var it = std.mem.splitScalar(u8, v, ',');
+                while (it.next()) |name| try methods.append(arena, std.meta.stringToEnum(Method, name) orelse return bad(out));
+                if (methods.items.len > std.enums.values(Method).len) return bad(out);
+            }
         } else if (eq(a, "--balance")) {
             balance = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (eq(a, "--alloc")) {
@@ -122,6 +148,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (path != null and !bitplane and (gu == null or dn == null)) return bad(out);
     if (o.rot_seed != null and !bitplane and probe == null) return bad(out);
     if (alt and (probe == null or (down_bits.items.len > 0 and !std.mem.allEqual(u8, down_bits.items, 4)))) return bad(out);
+    // the method probe is 3/4-bit only; the error tables measure plain GPTQ
+    if (methods.items.len > 0 and (probe == null or alt or down_bits.items.len > 0)) return bad(out);
+    if (gl.whole(o) and (errors != null or (probe != null and methods.items.len == 0))) return bad(out);
     if (down_bits.items.len == 0) try down_bits.append(arena, 4);
 
     var ckpt: engine.Checkpoint = undefined;
@@ -158,7 +187,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (probe) |li| {
         try out.print("zn quant: probe layer {d} over {d} tokens\n", .{ li, n });
         try out.flush();
-        try engine.gptq_probe.run(gpa, pool, &model, &st, ids, li, o, alt, samples, down_bits.items, out);
+        if (methods.items.len > 0)
+            try engine.xtune_probe.run(gpa, pool, &model, &st, ids, li, o, methods.items, samples, out)
+        else
+            try engine.gptq_probe.run(gpa, pool, &model, &st, ids, li, o, alt, samples, down_bits.items, out);
         try out.print("{d:.0}s\n", .{secs(io, t0)});
         try out.flush();
         return 0;
@@ -198,7 +230,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.flush();
         return 0;
     }
-    try out.print("zn quant: GPTQ experts{s}{s}{s} over {d} tokens: {d:.2} GiB -> {s} (~{d:.1} GiB of activations)\n", .{ if (bitplane) " (bitplane)" else "", if (o.rot_seed != null) " (rotated)" else "", if (o.refine > 0) " (refined)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, @as(f64, @floatFromInt(ram)) / (1 << 30) });
+    try out.print("zn quant: GPTQ experts{s}{s}{s} over {d} tokens: {d:.2} GiB -> {s} (~{d:.1} GiB of activations)\n", .{ if (bitplane) " (bitplane)" else "", if (o.rot_seed != null) " (rotated)" else "", if (o.awq) " (AWQ)" else if (o.round != .gptq) " (AutoRound)" else if (o.refine > 0) " (refined)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, @as(f64, @floatFromInt(ram)) / (1 << 30) });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path.?});
     const cwd = std.Io.Dir.cwd();

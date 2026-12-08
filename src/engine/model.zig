@@ -64,6 +64,7 @@ pub const gptq_layer = @import("gptq_layer.zig");
 pub const xerr = @import("xerr.zig");
 pub const xalloc = @import("xalloc.zig");
 pub const gptq_probe = @import("gptq_probe.zig");
+pub const xtune_probe = @import("xtune_probe.zig");
 pub const testdata = @import("testdata.zig");
 pub const diag = @import("diag.zig");
 pub const startup = @import("startup.zig");
@@ -541,6 +542,7 @@ test {
     _ = @import("linalg.zig");
     _ = @import("gptq.zig");
     _ = @import("refine.zig");
+    _ = @import("xtune.zig");
     _ = @import("stune.zig");
     _ = @import("gptaq.zig");
     _ = @import("walk.zig");
