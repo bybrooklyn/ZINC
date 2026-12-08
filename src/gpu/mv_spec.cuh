@@ -40,7 +40,7 @@ __host__ __device__ constexpr unsigned clampU(unsigned v, unsigned hi) { return 
 // Weight rows a group takes in mms_ (they share each x load): float x only (L = 4: q8g,
 // L = 2: bf16), as many as fit in registers.
 template <unsigned N, unsigned T, unsigned L> __host__ __device__ constexpr unsigned skinnyRW() {
-    return L == 4 ? (T > 32 ? clampU(4 / N, 4) : clampU(8 / N, 8)) : L == 2 && T <= 32 ? (N >= 8 ? 2 : clampU(16 / N, 4)) : 1;
+    return L == 4 ? (T > 32 ? clampU(4 / N, 4) : clampU(8 / N, 8)) : L == 2 && T <= 32 ? (N >= 8 ? 2 : clampU(16 / N, 4)) : L == 1 && T <= 32 && N >= 8 ? 2 : 1;
 }
 
 template <unsigned T, unsigned N, unsigned L, unsigned RW, class F> __device__ __forceinline__ void rowsOut(float *y, unsigned rows, unsigned row0, unsigned n, F part) {
@@ -190,7 +190,7 @@ template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void m
     extern "C" __global__ void __launch_bounds__(256) mms_q8q8_##C##_##T(const unsigned char *w, const signed char *xq,   \
                                                                          const float *xs, float *y, unsigned rows,        \
                                                                          unsigned n) {                                    \
-        mvsQ8Q8<C, T, 1>(w, xq, xs, y, rows, n);                                                                          \
+        mvsQ8Q8<C, T, skinnyRW<C / 16 / T, T, 1>()>(w, xq, xs, y, rows, n);                                                                    \
     }                                                                                                                     \
     extern "C" __global__ void __launch_bounds__(256) mms_q8g_##C##_##T(const unsigned char *w, const float *x, float *y, \
                                                                         unsigned rows, unsigned n) {                      \

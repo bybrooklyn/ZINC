@@ -96,7 +96,7 @@ pub fn shapeMulti(fmt: Fmt, rows: usize, cols: usize, t: u16) struct { grid: [3]
     const rw: usize = switch (fmt) { // mv_spec.cuh skinnyRW
         .q8g => if (t > 32) std.math.clamp(4 / n, 1, 4) else std.math.clamp(8 / n, 1, 8),
         .bf16 => if (t > 32) 1 else if (n >= 8) 2 else std.math.clamp(16 / n, 1, 4),
-        .q8q8 => 1,
+        .q8q8 => if (t <= 32 and n >= 8) 2 else 1,
     };
     const s = shape((rows + rw - 1) / rw, t);
     return .{ .grid = s.grid, .block = s.block };
