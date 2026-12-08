@@ -6,11 +6,12 @@ const std = @import("std");
 
 pub const Tier = enum { unit, gpu, e2e, all };
 
-/// Processes: forked servers, signals, sandboxes (bwrap), MCP servers over stdio.
+/// Processes: forked servers, signals, sandboxes (bwrap; "in the sandbox": the eval
+/// judges), MCP servers over stdio.
 const e2e = [_][]const u8{
     "cli.serve_stop_test.", "cli.serve_conv_test.",          "cli.serve_prefix_test.", "sys.shutdown_test.",
     "sys.resid_test.",      "sys.child.",                    "tools.sandbox_test.",    "eval.sandbox.",
-    "eval.coding.",         "tools.mcp_test.test.mcp stdio", "run_code",
+    "eval.coding.",         "tools.mcp_test.test.mcp stdio", "run_code",               "in the sandbox",
 };
 
 const gpu = [_][]const u8{
