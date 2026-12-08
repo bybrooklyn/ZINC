@@ -79,6 +79,7 @@ pub const XPf = struct {
     last: []u32 = &.{}, // [layer][E] this prompt's last chunk's choices
     adapt: bool = true, // rank by the last chunk too (Opts.adapt)
     pend: ?usize = null, // streamed layer launched, its CPU share not yet finished
+    profiled: bool = false, // setHot ran
     ids: []u16 = &.{}, // [layer][E] place -> expert: hottest eg first (xhot.split), or id order
     ranked: []bool = &.{}, // [layer] ids hottest first (else id order: fewer copy runs)
     order: xcost.Order = .auto,
@@ -346,6 +347,7 @@ pub const XPf = struct {
             for (id[0..x.E], 0..) |*v, e| v.* = @intCast(e);
             xcost.shares(h.row(li), id[0..x.E], x.cost.trust, x.pshare[o..][0..x.E]);
         };
+        x.profiled = true;
         x.forget();
     }
 
@@ -361,13 +363,14 @@ pub const XPf = struct {
     }
 
     /// Streamed layer ix's rank and shares from the profile and, with adapt, the last chunk
-    /// (half each). Equal scores keep id order: no profile, no chunk yet is today's order.
+    /// (half each; without a profile, trust of the chunk and the rest uniform: chunks drift).
+    /// Equal scores keep id order: no profile, no chunk yet is today's order.
     fn rerank(x: *XPf, ix: usize) void {
         const o = ix * x.E;
         const last = x.last[o..][0..x.E];
         var tot: f64 = 0;
         for (last) |v| tot += @floatFromInt(v);
-        const w: f64 = if (x.adapt and tot > 0) 0.5 else 0;
+        const w: f64 = if (!x.adapt or tot == 0) 0 else if (x.profiled) 0.5 else x.cost.trust;
         var sc: [1024]u32 = undefined;
         for (sc[0..x.E], x.pshare[o..][0..x.E], last) |*s, p, v| {
             s.* = @intFromFloat(@round(1e8 * ((1 - w) * p + w * @as(f64, @floatFromInt(v)) / @max(tot, 1))));

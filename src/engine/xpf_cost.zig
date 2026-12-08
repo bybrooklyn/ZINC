@@ -11,7 +11,7 @@ pub const Cost = struct {
     slot_us: f64 = 2.1, // the CPU's kernels a slot when compute-bound (17 us a token at 2048)
     read_us: f64 = 40, // the CPU reading an expert's weights (fits the sweep: 1/2, 3/8, 1/4 at 256-1024)
     trip_us: f64 = 0.5, // x down and y up a token when the CPU has a share
-    trust: f64 = 0.5, // a profile's shares, blended with uniform: chunks are not the profile
+    trust: f64 = 0.5, // of a profile (else of the chunk before), the rest uniform: chunks drift
     run_us: f64 = 7, // a run of adjacent experts' four copies (6.7 -> 7.0 ms a layer, 256 tokens)
 
     /// ZINC_XPF_COST=copy_gbs,trunk_us,gpu_us,slot_us,read_us,trip_us,trust,run_us (empty

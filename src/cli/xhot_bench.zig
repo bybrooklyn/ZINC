@@ -185,6 +185,7 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
         h.rank(l, prk[l * E ..][0..E]);
         xc.shares(h.row(l), id, base.trust, psc[l * E ..][0..E]);
     }
+    const profiled = std.mem.indexOfNone(u32, h.counts, &.{0}) != null;
     const cw = try a.alloc(u32, E);
     const m = try a.alloc(f32, E);
     const mr = try a.alloc(f32, E);
@@ -206,11 +207,11 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
             const step = n * tb.k;
             var w: usize = 0;
             while (w + step <= sb[0].len) : (w += step) {
-                for (0..L) |l| { // xpf's rerank: half profile, half the chunk before
+                for (0..L) |l| { // xpf's rerank: half profile, half the chunk before (all without one)
                     const pr = prev[l * E ..][0..E];
                     var tot: f64 = 0;
                     for (pr) |v| tot += @floatFromInt(v);
-                    const wl: f64 = if (nw > 0 and tot > 0) 0.5 else 0;
+                    const wl: f64 = if (nw == 0 or tot == 0) 0 else if (profiled) 0.5 else c.trust;
                     for (sc, pr, psc[l * E ..][0..E]) |*o, v, p| o.* = @intFromFloat(@round(1e8 * ((1 - wl) * p + wl * @as(f64, @floatFromInt(v)) / @max(tot, 1))));
                     xhot.rankOf(sc, ark[l * E ..][0..E]);
                     xc.shares(sc, id, 1, asc[l * E ..][0..E]);
