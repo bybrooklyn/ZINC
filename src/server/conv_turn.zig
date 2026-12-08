@@ -183,7 +183,7 @@ pub fn generate(t: *Turn) !void {
         .truncated = lm.truncated and !g.stopped,
     };
     t.stats.rates();
-    zstats.record(t.stats.prompt_n, t.stats.cache_n, t.stats.prompt_ms, t.stats.predicted_n, t.stats.predicted_ms);
+    zstats.record(t.stats.prompt_n, t.stats.cache_n, t.stats.prompt_ms, t.stats.predicted_n, t.stats.predicted_ms, null); // TTFT not tracked for conversation turns yet
     http.noteRate(usage);
 }
 
