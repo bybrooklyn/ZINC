@@ -5,7 +5,10 @@ const kern = @import("kern.zig");
 const xmat = @import("../engine/xmat.zig");
 const os = @import("../sys/os.zig");
 
+extern "c" fn zinc_pin_thread_cpu(cpu_id: c_int) void;
+
 pub fn run(a: std.mem.Allocator, out: *std.Io.Writer) !void {
+    zinc_pin_thread_cpu(0); // macOS: a performance core (QoS)
     const rows = 2048;
     const cols = 512;
     const T = 8;
@@ -40,13 +43,16 @@ pub fn run(a: std.mem.Allocator, out: *std.Io.Writer) !void {
         try out.print("  {s}:", .{@tagName(kd)});
         for (kern.available(&buf)) |k| {
             const reps: usize = if (k.isa == .scalar) 20 else 400;
-            const t0 = os.monoNs();
-            for (0..reps) |_| switch (kd) {
-                .bp2 => k.bp2(&m.asBp2(), ap[0], sp[0], cp[0], yp[0]),
-                .bp3 => k.bp3(&m.asBp3(), ap[0], sp[0], cp[0], yp[0]),
-                .q4 => k.q4(&m.asQ4(), ap[0], sp[0], cp[0], yp[0]),
-                .q8 => k.q8(&m.asQ8(), ap[0], sp[0], cp[0], yp[0]),
-            };
+            var t0: u64 = 0;
+            for (0..reps + reps / 4) |r| { // a quarter more first: the clocks and caches warm
+                if (r == reps / 4) t0 = os.monoNs();
+                switch (kd) {
+                    .bp2 => k.bp2(&m.asBp2(), ap[0], sp[0], cp[0], yp[0]),
+                    .bp3 => k.bp3(&m.asBp3(), ap[0], sp[0], cp[0], yp[0]),
+                    .q4 => k.q4(&m.asQ4(), ap[0], sp[0], cp[0], yp[0]),
+                    .q8 => k.q8(&m.asQ8(), ap[0], sp[0], cp[0], yp[0]),
+                }
+            }
             const g1 = gmac(rows * cols * reps, os.monoNs() - t0);
             var g8: f64 = 0;
             const t1 = os.monoNs();
