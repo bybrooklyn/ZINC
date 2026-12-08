@@ -1,5 +1,5 @@
 //! Run untrusted Python in bubblewrap: no network, read-only /usr, a fresh /tmp,
-//! a CPU and memory rlimit, a wall-clock kill and capped output.
+//! CPU, memory, process and file-size rlimits, a 64 MB /tmp, a wall-clock kill, capped output.
 const std = @import("std");
 
 pub const Result = struct {
@@ -9,21 +9,24 @@ pub const Result = struct {
 };
 
 // set first and hard, so the program cannot raise them
-const prelude = "import resource as _r\n_r.setrlimit(_r.RLIMIT_AS, (1 << 30, 1 << 30))\n_r.setrlimit(_r.RLIMIT_CPU, (10, 10))\ndel _r\n";
+// (NPROC counts in the sandbox's user namespace: a fork bomb stops at 32)
+const prelude = "import resource as _r\n_r.setrlimit(_r.RLIMIT_AS, (1 << 30, 1 << 30))\n_r.setrlimit(_r.RLIMIT_CPU, (10, 10))\n" ++
+    "_r.setrlimit(_r.RLIMIT_NPROC, (32, 32))\n_r.setrlimit(_r.RLIMIT_FSIZE, (16 << 20, 16 << 20))\ndel _r\n";
 
 /// Run `prog` with python3 inside bwrap; `timeout_s` of wall clock.
 pub fn python(io: std.Io, a: std.mem.Allocator, prog: []const u8, timeout_s: i64) !Result {
     if (prog.len > 100_000) return .{ .ok = false, .out = "program too long" };
     const src = try std.mem.concat(a, u8, &.{ prelude, prog });
     const argv = [_][]const u8{
-        "bwrap",            "--unshare-all", "--die-with-parent", "--new-session",
-        "--ro-bind",        "/usr",          "/usr",              "--symlink",
-        "usr/lib",          "/lib",          "--symlink",         "usr/lib64",
-        "/lib64",           "--symlink",     "usr/bin",           "/bin",
-        "--proc",           "/proc",         "--dev",             "/dev",
-        "--tmpfs",          "/tmp",          "--chdir",           "/tmp",
-        "--clearenv",       "--setenv",      "PATH",              "/usr/bin",
-        "/usr/bin/python3", "-I",            "-c",                src,
+        "bwrap",     "--unshare-all", "--die-with-parent", "--new-session",
+        "--ro-bind", "/usr",          "/usr",              "--symlink",
+        "usr/lib",   "/lib",          "--symlink",         "usr/lib64",
+        "/lib64",    "--symlink",     "usr/bin",           "/bin",
+        "--proc",    "/proc",         "--dev",             "/dev",
+        "--size",    "67108864",      "--tmpfs",           "/tmp",
+        "--chdir",   "/tmp",          "--clearenv",        "--setenv",
+        "PATH",      "/usr/bin",      "/usr/bin/python3",  "-I",
+        "-c",        src,
     };
     const r = std.process.run(a, io, .{
         .argv = &argv,
@@ -58,6 +61,8 @@ test "sandbox: exit codes, no network, no home, timeouts" {
     try std.testing.expect(!(try python(io, a, "import socket; socket.create_connection(('1.1.1.1', 80), 2)", 20)).ok);
     try std.testing.expect(!(try python(io, a, "open('/etc/passwd').read()", 20)).ok);
     try std.testing.expect(!(try python(io, a, "x = bytearray(2 << 30)", 20)).ok);
+    // /tmp is small (a tmpfs is RAM): 100 MB of output does not fit
+    try std.testing.expect(!(try python(io, a, "open('/tmp/x', 'wb').write(bytes(100 << 20))", 20)).ok);
     const slow = try python(io, a, "import time; time.sleep(30)", 1);
     try std.testing.expect(slow.timed_out);
 }
