@@ -8,6 +8,7 @@ const slots = @import("../server/slots.zig");
 const load = @import("load.zig");
 const placement = engine.placement;
 const prec = engine.gpu_prec;
+const os = @import("../sys/os.zig");
 
 /// The model's sizes as the allocators count them.
 pub fn sizesOf(model: *const engine.Model, experts_file: u64) placement.Sizes {
@@ -57,10 +58,22 @@ pub fn startup(model: *const engine.Model, free_vram: ?u64, out: *std.Io.Writer)
 
 /// The plan for the real model's sizes: free figures as given, else this machine's.
 pub fn dry(io: std.Io, gpa: std.mem.Allocator, w: placement.Want, vram: ?u64, ram: ?u64, gpu: bool, out: *std.Io.Writer) !void {
+    if (os.darwin) return macDry(w.ctx, gpu, out);
     const v = vram orelse if (gpu) probeVram(gpa) else null;
     const r = ram orelse nonZero(load.availableRam(io));
     try placement.format(placement.plan(placement.qwen4, v, r, w.fromEnv()), out);
     try @import("../engine/xtier_plan.zig").table(out);
+    try out.flush();
+}
+
+/// One pool on a Mac (placement_mac.zig): its RAM and, with gpu, Metal's working set.
+fn macDry(ctx: usize, gpu: bool, out: *std.Io.Writer) !void {
+    const hal = @import("../gpu/hal.zig");
+    const pm = @import("../engine/placement_mac.zig");
+    const ram = if (os.macMem()) |m| m.total else 0;
+    const ws = if (gpu and hal.metal and hal.Backend.init(0)) hal.Backend.info().?.vram_total else 0;
+    const m: pm.Mac = .{ .ram = ram, .working_set = ws };
+    try pm.format(pm.plan(placement.qwen4, pm.qwen4_weights, m, ctx), m, ctx, out);
     try out.flush();
 }
 
@@ -80,6 +93,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var vram: ?u64 = null;
     var ram: ?u64 = null;
     var gpu = true;
+    var ctx_set = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -94,8 +108,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (i + 1 >= args.len) return usage(out);
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--vram-free")) vram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ram-free")) ram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ple")) w.ple = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ctx")) w.ctx = std.fmt.parseInt(usize, v, 10) catch return usage(out) else if (std.mem.eql(u8, a, "--sessions")) w.sessions = std.fmt.parseInt(usize, v, 10) catch return usage(out) else return usage(out);
+        if (std.mem.eql(u8, a, "--vram-free")) vram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ram-free")) ram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ple")) w.ple = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ctx")) {
+            w.ctx = std.fmt.parseInt(usize, v, 10) catch return usage(out);
+            ctx_set = true;
+        } else if (std.mem.eql(u8, a, "--sessions")) w.sessions = std.fmt.parseInt(usize, v, 10) catch return usage(out) else return usage(out);
     }
+    if (os.darwin and !ctx_set) w.ctx = 8192; // 1M tokens of KV do not fit beside the model in 16-24 GB
     try dry(io, gpa, w, vram, ram, gpu, out);
     return 0;
 }
