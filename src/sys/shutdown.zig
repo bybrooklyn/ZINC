@@ -168,7 +168,23 @@ pub fn restoreTerm() void {
     if (tfd < 0) return;
     const off = "\x1b[?2004l";
     _ = c.write(tfd, off, off.len);
-    std.posix.tcsetattr(tfd, .NOW, term_saved) catch {};
+    tcset(tfd, term_saved) catch {};
+}
+
+const linux = @import("builtin").os.tag == .linux;
+
+/// tcgetattr. On Linux the ioctl itself: glibc's writes its own 60-byte termios into Zig's
+/// 44-byte (kernel) one and overran the caller's stack (a SEGV in ReleaseFast).
+pub fn tcget(h: c.fd_t) !std.posix.termios {
+    if (!linux) return std.posix.tcgetattr(h);
+    var t: std.posix.termios = undefined;
+    if (std.os.linux.errno(std.os.linux.tcgetattr(h, &t)) != .SUCCESS) return error.NotATerminal;
+    return t;
+}
+
+pub fn tcset(h: c.fd_t, t: std.posix.termios) !void {
+    if (!linux) return std.posix.tcsetattr(h, .NOW, t);
+    if (std.os.linux.errno(std.os.linux.tcsetattr(h, .NOW, &t)) != .SUCCESS) return error.NotATerminal;
 }
 
 test "request, check and reset" {

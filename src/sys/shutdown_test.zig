@@ -122,19 +122,18 @@ pub const Pty = struct {
 };
 
 test "restoreTerm puts back the settings from before raw mode" {
-    const posix = std.posix;
     const p = Pty.open() orelse return error.SkipZigTest;
     defer p.close();
-    const before = try posix.tcgetattr(p.s);
+    const before = try sd.tcget(p.s);
     try std.testing.expect(before.lflag.ECHO and before.lflag.ICANON);
     var raw = before;
     raw.lflag.ECHO = false;
     raw.lflag.ICANON = false;
     raw.lflag.ISIG = false;
-    try posix.tcsetattr(p.s, .NOW, raw);
+    try sd.tcset(p.s, raw);
     sd.trackTerm(p.s, before);
     sd.restoreTerm();
-    const after = try posix.tcgetattr(p.s);
+    const after = try sd.tcget(p.s);
     try std.testing.expect(after.lflag.ECHO and after.lflag.ICANON and after.lflag.ISIG);
     sd.restoreTerm(); // a second call is a no-op
 }
