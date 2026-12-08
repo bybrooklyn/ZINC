@@ -39,7 +39,7 @@ is the churn and two syscalls a row, not gigabytes.
 ## 2. Expert residency tiers (`xtier.zig`, `xtier_plan.zig`, `xtier_model.zig`)
 
 When the experts (12.97 GiB) do not fit with 2 GiB to spare, the plan keeps the hottest
-part in RAM: free - 2 GiB - one 32K conversation - 0.5 GiB for PLE. Experts start
+part in RAM: free - 4 GiB (the governor ladder's target, 2026-12-08: it was 2 GiB, so the governor sat at tight for good; a ladder rung now halves the tier under pressure) - one 32K conversation - 0.5 GiB for PLE. Experts start
 file-mapped; `bpx.experts` and `bpx.expertTokens` (prefill) count each use; every 2 s a
 helper thread moves at most 256 MB toward the hottest set (counts halved each round), in
 place (`warm.moveChunk`); cold ones go back by mapping the file over them. All or none (the
@@ -61,7 +61,7 @@ top of 42.5 tok/s. The range is wide; a run on the real model decides.
 
 | machine (free = total - 3 GiB) | experts | RAM: experts + 1 conversation + PLE | decode (modelled) |
 |---|---|---|---|
-| 16 GB | 75% hottest resident, 9.76 GiB | 9.76 + 0.74 + 0.5 = 11.0 GiB | 4-31 tok/s |
+| 16 GB | 60% hottest resident, 7.76 GiB | 7.76 + 0.74 + 0.5 = 9.0 GiB | `zn plan` prints it (the 4-31 tok/s above was for 9.76 GiB) |
 | 24 GB | all in RAM | 12.97 + 0.74 + 0.5 = 14.2 GiB | ~42 tok/s |
 | 32 GB | all in RAM | as 24 GB, more sessions | ~42 tok/s |
 
