@@ -19,6 +19,7 @@ const placement = @import("placement.zig");
 const prefetch = @import("prefetch.zig");
 const bpx = @import("bpx.zig");
 const Defer = @import("defer.zig").Defer;
+const xroute = @import("xroute.zig");
 
 /// ZINC_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
 var old_head = false;
@@ -35,6 +36,8 @@ pub var no_fuse = false;
 pub var cpu_route = false;
 /// Decode's attention core on the GPU too (attn_dev.zig); ZINC_GPU_ATTN=0 keeps it on the CPU.
 pub var gpu_attn = false;
+/// zn bench step: the router's logits replaced by these, [layers][experts] in VRAM.
+pub var bench_logits: ?hal.DevPtr = null;
 const attn = @import("attn.zig");
 const attn_dev = @import("attn_dev.zig");
 const ple = @import("ple.zig");
@@ -108,6 +111,8 @@ pub const Dev = struct {
     k_argmax: ?[2]hal.Func = null,
     kt: ?[3]hal.Func = null, // round GDN (gdn_tree.zig): conv, head, head for dk 128
     gdn_regs: bool = false, // gdnRun on the register kernel (a round's commit, as its pass)
+    xr: ?*xroute.XRoute = null, // routing and cache lookups on the GPU (xroute.zig)
+    xr_off: bool = false, // refused once: not asked again
 
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
@@ -146,6 +151,8 @@ pub const Dev = struct {
         d.dfr = null;
         d.greedy_rounds = false;
         d.k_argmax = null;
+        d.xr = null;
+        d.xr_off = false;
         // everything deinit reads, empty until made (deinit also destroys d)
         d.attn_norm = &.{};
         d.mlp_norm = &.{};
@@ -228,6 +235,10 @@ pub const Dev = struct {
         gpu.spec.model = @import("descr.zig").match(c); // its shape-specialized kernels
         if (!@import("builtin").is_test) std.debug.print("kernels: {s}\n", .{if (gpu.spec.model) |m| m.name else "generic"});
         if (std.c.getenv("ZINC_CPU_ROUTE") != null) cpu_route = true;
+        if (std.c.getenv("ZINC_XROUTE")) |v| {
+            xroute.on = v[0] != '0';
+            xroute.pipe = v[0] != '1';
+        }
         d.xc = try makeCache(gpa, gpu, model);
         d.dfr = try Defer.fromEnv(gpa);
         d.k = try kernels(gpu);
@@ -263,6 +274,7 @@ pub const Dev = struct {
         if (d.ad) |a| a.deinit();
         d.ahead.deinit();
         if (d.vf) |v| v.deinit(d);
+        if (d.xr) |r| r.deinit(d.gpu);
         // int8 slots are found by buffer address: none may outlive the buffers freed here
         d.gpu.dropSlots();
         d.pf.free(d);
@@ -560,8 +572,33 @@ pub const Dev = struct {
         return false;
     }
 
+    /// Routing on the GPU for this step's cached layers (xroute.zig), or null: the CPU
+    /// routes when something on the host needs its choices, or for lru2.
+    fn xrFor(d: *Dev, model: *const Model, st: *const State) !?*xroute.XRoute {
+        const x = d.xc orelse return null;
+        if (!xroute.on or d.xr_off or cpu_route or serial_shared or d.dfr != null or @import("handoff.zig").sync or hal.metal) return null;
+        if (st.trace != null or route_trace.on() or st.route_hist != null or st.min_expert_w != 0) return null;
+        if (x.s.o.policy != .lfu or d.pinned[0].host_ptr == null or d.pinned[1].host_ptr == null) return null;
+        if (d.xr == null) d.xr = xroute.XRoute.init(d.gpa, d.gpu, model.layers.len, model.cfg.num_experts) catch |e| {
+            std.debug.print("gpu routing: {s}, on the CPU instead\n", .{@errorName(e)});
+            d.xr_off = true;
+            return null;
+        };
+        try d.xr.?.begin(d.gpu, x);
+        return d.xr;
+    }
+
+    /// n floats from src to dst in VRAM, by kernel (inside the segment).
+    fn copyIn(d: *Dev, src: Ptr, dst: Ptr, n: usize) !void {
+        var s = src;
+        var t = dst;
+        var nn: u32 = @intCast(n);
+        var p = [_]?*anyopaque{ &s, &t, &nn };
+        try d.gpu.launch(try d.gpu.func("k_fetch"), grid(n), .{ 256, 1, 1 }, 0, &p);
+    }
+
     /// The shared expert of x (d.xl): d.shy and its gate's input d.scale.
-    fn shared(d: *Dev, c: anytype, m: anytype, scale_done: bool) !void {
+    pub fn shared(d: *Dev, c: anytype, m: anytype, scale_done: bool) !void {
         const gpu = d.gpu;
         try gpu.mvDevMany(&.{ m.sh_gate, m.sh_up }, d.xl, d.sg);
         if (!scale_done) try gpu.mvDev(m.sh_scale, d.xl, d.scale);
@@ -720,9 +757,12 @@ pub const Dev = struct {
         }
         var normed = false; // the last addInto did the next pre's norm
         const ahead = d.ahead.get(d.gpa, model, st, d.xc);
+        const xr = if (ahead == null) try d.xrFor(model, st) else null;
+        errdefer if (xr) |r| r.release(gpu); // no kernel left waiting for its go
         for (model.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
                 std.debug.assert(!normed); // (the streams change on the CPU first)
+                if (xr) |r| try xroute.drain(d, c, st, r);
                 try gpu.get(st.streams, d.streams);
                 const t0 = Gpu.now();
                 ple.step(c, st, p, &ls.ple.?, token);
@@ -747,6 +787,7 @@ pub const Dev = struct {
                         if (no_fuse) try gpu.quantX(d.aout, q_dim);
                     } else {
                         const hp = d.host_xl[0 .. 2 * q_dim + 2 * kv_dim + idn];
+                        if (xr) |r| try xroute.drain(d, c, st, r);
                         try gpu.getWithPinned(hp, d.proj, pinned_xl);
                         const ao = st.attn_out[0..q_dim];
                         const t0 = Gpu.now();
@@ -764,14 +805,24 @@ pub const Dev = struct {
             const m = &layer.moe;
             const scale_done = try gpu.mvDevSmallPair(.{ m.router, m.sh_scale }, d.xl, off(d.xl, H));
             if (!scale_done) try gpu.mvDev(m.router, d.xl, off(d.xl, H));
+            if (bench_logits) |b| try d.copyIn(off(b, li * E), off(d.xl, H), E);
             const xs = gpu.xslot(d.xl, H);
             const res = if (d.xc) |x| x.resident(li) and m.bp != null and bpx.cacheable(m.bp.?) and !st.bf16_experts and xs != null else false;
             // a resident layer routes on the GPU too, and nothing comes back (the CPU routes
             // when tracing, counting or thinning the experts, or with ZINC_CPU_ROUTE=1)
             const groute = res and !cpu_route and st.trace == null and !route_trace.on() and st.route_hist == null and st.min_expert_w == 0 and c.top_k <= 32;
+            const cached = !res and d.xc != null and d.xc.?.quota > 0 and m.bp != null and bpx.cacheable(m.bp.?) and !st.bf16_experts and xs != null;
+            if (cached and xr != null) {
+                try xroute.layer(d, c, st, xr.?, li, m, xs.?);
+                const last = li + 1 == model.layers.len;
+                const next: ?Ptr = if (last) d.mixer_norm else if (model.layers[li + 1].ple == null) d.attn_norm[li + 1] else null;
+                normed = try d.addInto(c, true, next);
+                continue;
+            }
             // routed as soon as the logits are made
             const tw = Gpu.now();
             if (groute) try d.xc.?.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob) else {
+                if (xr) |r| try xroute.drain(d, c, st, r);
                 if (res) try gpu.getWithPinned(d.host_xl[H..][0..E], off(d.xl, H), pinned_xl) else try gpu.getWithPinned(d.host_xl[0 .. H + E], d.xl, pinned_xl);
             }
             st.step_prof.wait += Gpu.now() - tw;
@@ -860,6 +911,7 @@ pub const Dev = struct {
             if (d.dfr) |f| try f.inject(d, c, li);
             normed = try d.addInto(c, true, next);
         }
+        if (xr) |r| try xroute.drain(d, c, st, r);
         try d.pre(c, &model.mixer, d.mixer_norm, false, normed);
         st.pos += 1;
         // the new KV rows come down just before the step's last copy

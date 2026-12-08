@@ -363,6 +363,11 @@ pub const XCache = struct {
         return x.runOn(x.pool, x.stride, xq, xs, x.yg);
     }
 
+    /// run on the hits already in table/wts (xroute.zig's lookup put them there).
+    pub fn runHits(x: *XCache, xq: Ptr, xs: Ptr) !void {
+        return x.runOn(x.pool, x.stride, xq, xs, x.yg);
+    }
+
     /// run on resident layer li: `experts` are expert numbers.
     pub fn runLayer(x: *XCache, li: usize, experts: []const u32, weights: []const f32, xq: Ptr, xs: Ptr) !void {
         try x.putHits(experts, weights);

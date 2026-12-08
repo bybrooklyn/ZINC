@@ -106,11 +106,13 @@ pub fn widen(a: std.mem.Allocator) ![]u8 {
 const n_tok = 96;
 var bf16_experts = false;
 var all_resident = false; // every layer's experts in VRAM instead of slots
-var cache_opts: @import("xslots.zig").Opts = .{};
+pub var cache_opts: @import("xslots.zig").Opts = .{};
 pub var resident_mask: u64 = 0; // these layers' experts in VRAM (defer_test.zig)
 /// The last run's deferral counts: layers kicked, sums landed, landed wrong (defer_test.zig).
 pub var last_dfr: [3]u64 = .{ 0, 0, 0 };
-var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
+/// The last run's GPU-routed layers and, of them, those with every expert cached (xroute.zig).
+pub var last_xr: [2]u64 = .{ 0, 0 };
+pub var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
 /// Expert deferral for run's device step (defer_test.zig).
 pub var dfr: ?struct { k: usize, minw: f32 = 0, threads: usize = 0, same: bool = false } = null;
 
@@ -170,6 +172,7 @@ pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![
     if (dev) |d| if (stats) |s| {
         s.* = .{ d.xc.?.s.hits, d.xc.?.s.fills };
     };
+    last_xr = if (dev) |d| if (d.xr) |r| .{ r.routed, r.all_hit } else .{ 0, 0 } else .{ 0, 0 };
     return out;
 }
 

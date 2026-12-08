@@ -247,6 +247,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     }
 
     const reps = env("ZINC_BENCH_STEPS", 64);
+    if (std.c.getenv("ZINC_BENCH_HITS")) |v| return @import("step_hits.zig").run(gpa, &model, &st, std.mem.span(v), reps, out);
     _ = try steps(&model, &st, 8, 1);
     const g = try steps(&model, &st, reps, 2);
     try out.print("graphs: {d:.3} ms a token: CPU experts {d:.3}, router waits {d:.3}, cache fills {d:.3}; {d} launches, {d} waits\n", .{ ms(g.wall, reps), ms(g.moe, reps), ms(g.wait, reps), ms(g.fill, reps), g.launches, g.waits });
