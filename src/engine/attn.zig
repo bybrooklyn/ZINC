@@ -279,19 +279,30 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
 /// selection for all of it: q gets [n][q_dim] queries then [n][q_dim] gates, sel [n][kb]
 /// groups (token t's first nSel). What attends next is the caller's (n >= 4).
 pub fn chunkSelect(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, p0: usize, n: usize, qg: []f32, kk: []f32, vv: []const f32, iq: []f32, q: []f32, sel: []u32) !void {
+    try chunkPrep(c, st, a, as, p0, n, qg, kk, vv, iq, q);
+    try chunkSelPart(c, st, as, li, p0, n, iq, sel, 0, n);
+}
+
+/// chunkSelect's first part: the n tokens' norms, rope, cache rows and group keys.
+pub fn chunkPrep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, p0: usize, n: usize, qg: []f32, kk: []f32, vv: []const f32, iq: []f32, q: []f32) !void {
     const q_dim = c.num_heads * c.head_dim;
     const kv_dim = c.num_kv_heads * c.head_dim;
-    const D = c.idx_head_dim;
-    const id = (c.idx_heads + 1) * D;
-    const kb = c.idx_budget / c.idx_group;
+    const id = (c.idx_heads + 1) * c.idx_head_dim;
     const gate = q[n * q_dim ..];
     for (0..n) |t| {
         st.pos = p0 + t;
         st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
         try prep(c, st, a, as, qg[t * 2 * q_dim ..][0 .. 2 * q_dim], kk[t * kv_dim ..][0..kv_dim], vv[t * kv_dim ..][0..kv_dim], iq[t * id ..][0..id], q[t * q_dim ..][0..q_dim], gate[t * q_dim ..][0..q_dim]);
     }
-    try indexer.selectChunk(st.pool, st.allocator, iq, id, .of(&as.groups, D), c.idx_heads, D, p0, n, c.idx_group, kb, sel);
-    traceGroups(c, st, li, sel[(n - 1) * kb ..][0..nSel(c, p0 + n - 1)]);
+}
+
+/// The groups of tokens [from, from + cnt) of a prepared chunk of n (chunkPrep).
+pub fn chunkSelPart(c: *const Config, st: *State, as: *AttnState, li: usize, p0: usize, n: usize, iq: []const f32, sel: []u32, from: usize, cnt: usize) !void {
+    const D = c.idx_head_dim;
+    const id = (c.idx_heads + 1) * D;
+    const kb = c.idx_budget / c.idx_group;
+    try indexer.selectChunk(st.pool, st.allocator, iq[from * id ..], id, .of(&as.groups, D), c.idx_heads, D, p0 + from, cnt, c.idx_group, kb, sel[from * kb ..]);
+    if (from + cnt == n) traceGroups(c, st, li, sel[(n - 1) * kb ..][0..nSel(c, p0 + n - 1)]);
 }
 
 /// A new row after the last, as T.

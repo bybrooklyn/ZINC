@@ -32,6 +32,7 @@ pub const PfAttn = struct {
     gsz: u32,
     kb: u32,
     owner: ?*const anyopaque = null, // the State whose rows these are (take)
+    stage: hal.HostRing = .{}, // pinned queries, gates and groups: a part's upload never waits
     last: []u8 = &.{}, // each layer's last K and V row up, to check they still stand
 
     /// Chunk-layers attended here (tests check the path ran).
@@ -78,6 +79,7 @@ pub const PfAttn = struct {
         x.qd = try B.alloc(n * 8 * c.num_heads * c.head_dim);
         x.sd = try B.alloc(n * 4 * x.kb);
         x.f = try gpu.func("k_pf_attend");
+        x.stage = B.allocHostRing(n * (8 * x.nh * x.hd + 4 * x.kb)) catch .{};
         return x;
     }
 
@@ -86,6 +88,7 @@ pub const PfAttn = struct {
         for (x.kv) |p| B.free(p);
         B.free(x.qd);
         B.free(x.sd);
+        if (x.stage.host_ptr != null) B.freeHostRing(&x.stage);
         x.gpa.free(x.lix);
         x.gpa.free(x.kv);
         x.gpa.free(x.have);
@@ -128,6 +131,13 @@ pub const PfAttn = struct {
         };
     }
 
+    /// Pinned room for a chunk's queries then gates ([2][n_cap][q_dim]) and groups, or null.
+    pub fn staged(x: *const PfAttn) ?struct { q: []f32, sel: []u32 } {
+        const p: [*]u8 = @ptrCast(x.stage.host_ptr orelse return null);
+        const nq = 2 * x.n_cap * x.nh * x.hd;
+        return .{ .q = @as([*]f32, @ptrCast(@alignCast(p)))[0..nq], .sel = @as([*]u32, @ptrCast(@alignCast(p + 4 * nq)))[0 .. x.n_cap * x.kb] };
+    }
+
     /// Whether model layer li attends here.
     pub fn has(x: *const PfAttn, li: usize) bool {
         return li < x.lix.len and x.lix[li] >= 0;
@@ -136,27 +146,42 @@ pub const PfAttn = struct {
     /// out (device, [n][q_dim]) = layer li's attention for the n tokens from p0, from
     /// chunkSelect's q (queries, then gates) and sel; as holds their cache rows already.
     pub fn run(x: *PfAttn, li: usize, as: *const AttnState, p0: usize, n: usize, q: []const f32, sel: []const u32, out: Ptr) !void {
+        const qd = x.nh * x.hd;
+        try x.kvUp(li, as, p0, n);
+        return x.attend(li, p0, n, q[0 .. n * qd], q[n * qd ..][0 .. n * qd], sel, out, 0);
+    }
+
+    /// Layer li's K/V rows up to p0 + n on the device: those from p0 (or the first missing).
+    pub fn kvUp(x: *PfAttn, li: usize, as: *const AttnState, p0: usize, n: usize) !void {
         const ix: usize = @intCast(x.lix[li]);
-        calls += 1;
-        std.debug.assert(n <= x.n_cap and p0 + n <= x.cap);
-        const gpu = x.gpu;
-        try gpu.segEnd();
+        std.debug.assert(p0 + n <= x.cap);
+        try x.gpu.segEnd();
         const from = @min(x.have[ix], p0);
-        try up(gpu, x.kv[2 * ix], &as.k, from, p0 + n);
-        try up(gpu, x.kv[2 * ix + 1], &as.v, from, p0 + n);
+        try up(x.gpu, x.kv[2 * ix], &as.k, from, p0 + n);
+        try up(x.gpu, x.kv[2 * ix + 1], &as.v, from, p0 + n);
         x.have[ix] = p0 + n;
         const rb = as.k.row_bytes;
         @memcpy(x.last[2 * ix * rb ..][0..rb], as.k.row(p0 + n - 1));
         @memcpy(x.last[(2 * ix + 1) * rb ..][0..rb], as.v.row(p0 + n - 1));
+    }
+
+    /// Attention for the n tokens from p0, `at` tokens into the chunk (K/V up, kvUp): its own
+    /// regions of the device buffers and out, so a part goes up while the one before attends.
+    pub fn attend(x: *PfAttn, li: usize, p0: usize, n: usize, q: []const f32, gate: []const f32, sel: []const u32, out: Ptr, at: usize) !void {
+        const ix: usize = @intCast(x.lix[li]);
+        calls += 1;
+        std.debug.assert(at + n <= x.n_cap and p0 + n <= x.have[ix]);
+        const gpu = x.gpu;
         const qd = x.nh * x.hd;
-        try B.upload(x.qd, std.mem.sliceAsBytes(q[0 .. 2 * n * qd]), gpu.stream);
-        try B.upload(x.sd, std.mem.sliceAsBytes(sel[0 .. n * x.kb]), gpu.stream);
-        var pq = x.qd;
-        var pg = x.qd + 4 * n * qd;
+        var pq = x.qd + 4 * at * qd;
+        var pg = x.qd + 4 * (x.n_cap + at) * qd;
+        var ps = x.sd + 4 * at * x.kb;
+        try B.upload(pq, std.mem.sliceAsBytes(q[0 .. n * qd]), gpu.stream);
+        try B.upload(pg, std.mem.sliceAsBytes(gate[0 .. n * qd]), gpu.stream);
+        try B.upload(ps, std.mem.sliceAsBytes(sel[0 .. n * x.kb]), gpu.stream);
         var pk = x.kv[2 * ix];
         var pv = x.kv[2 * ix + 1];
-        var ps = x.sd;
-        var po = out;
+        var po = out + 4 * at * qd;
         var first: u32 = @intCast(p0);
         var nh = x.nh;
         var nkv = x.nkv;

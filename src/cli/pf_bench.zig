@@ -261,6 +261,23 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
                     if (i > 0) t_gpu = @min(t_gpu, B.elapsedMs(e0, e1));
                 }
             }
+            // groups then GPU attend in two halves, the second's groups beside the first's attend
+            var t_split: f64 = 0;
+            if (pa) |x| if (x.staged()) |s| {
+                @memcpy(s.q[0 .. 2 * n * qd], q);
+                t_split = 1e9;
+                for (0..3) |_| {
+                    const t0 = Gpu.now();
+                    const h = n / 2;
+                    try x.kvUp(0, &as, p0, n);
+                    for ([_]usize{ 0, h }, [_]usize{ h, n - h }) |at, cnt| {
+                        try indexer.selectChunk(pool, gpa, iq[at * (ih + 1) * D ..], (ih + 1) * D, .of(&gr, D), ih, D, p0 + at, cnt, 4, kb, s.sel[at * kb ..]);
+                        try x.attend(0, p0 + at, cnt, s.q[at * qd ..][0 .. cnt * qd], s.q[(n + at) * qd ..][0 .. cnt * qd], s.sel[at * kb ..], od, at);
+                    }
+                    try B.syncStream(gpu.?.stream);
+                    t_split = @min(t_split, ms(t0));
+                }
+            };
             // the context's K/V sent again, as each slice did before it was kept (pf_attn take)
             var t_up: f64 = 0;
             if (pa) |x| {
@@ -270,7 +287,7 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
                 try B.syncStream(gpu.?.stream);
                 t_up = ms(t0) - t_gpu;
             }
-            try out.print(" {d} tokens {d:.1} + {d:.1} ({d:.2}, K/V resent +{d:.1})", .{ n, t_sel, t_att, t_gpu, t_up });
+            try out.print(" {d} tokens {d:.1} + {d:.1} (GPU {d:.2}, K/V resent +{d:.1}; select + GPU in halves {d:.1})", .{ n, t_sel, t_att, t_gpu, t_up, t_split });
             try out.flush();
         }
         try out.writeAll("\n");

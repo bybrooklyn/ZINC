@@ -134,6 +134,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const E = c.num_experts;
     const gpu = d.gpu;
     const t_setup = ttft.now();
+    split_off = if (std.c.getenv("ZINC_PF_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     const prof0 = Prof.take(st, gpu);
     defer Prof.take(st, gpu).since(prof0);
     try gpu.segEnd();
@@ -170,8 +171,10 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     // kept for the prompt's next slice, else its VRAM back to decode
     defer if (ahead == 0 or pfa == null) dropKept(st);
     errdefer dropKept(st);
-    const pq = try arena.allocator().alloc(f32, 2 * @min(tokens.len, per) * q_dim);
-    const psel = try arena.allocator().alloc(u32, @min(tokens.len, per) * (c.idx_budget / @max(1, c.idx_group)));
+    const kb = c.idx_budget / @max(1, c.idx_group);
+    const stage = if (pfa) |x| x.staged() else null; // pinned: attention in two parts (attnParts)
+    const pq = if (stage) |s| s.q else try arena.allocator().alloc(f32, 2 * @min(tokens.len, per) * q_dim);
+    const psel = if (stage) |s| s.sel else try arena.allocator().alloc(u32, @min(tokens.len, per) * kb);
     const xp = streamer(m, st, d, @min(tokens.len, per));
     defer if (xp) |x| x.release(); // its VRAM back to decode
     var warm: @import("ple_warm.zig").Warm = undefined;
@@ -224,8 +227,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     try gpu.get(ch.iq[0 .. n * idn], b.pi);
                     const t0 = @import("gpu.zig").Gpu.now();
                     if (pfa != null and pfa.?.has(li) and attn.batched(n)) {
-                        try attn.chunkSelect(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], pq, psel);
-                        try pfa.?.run(li, &ls.attn.?, p0, n, pq, psel, b.o);
+                        try attn.chunkPrep(c, st, a, &ls.attn.?, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], pq);
+                        try attnParts(c, st, pfa.?, &ls.attn.?, li, p0, n, ch.iq[0 .. n * idn], pq, psel, b.o, stage != null);
                     } else {
                         try attn.chunk(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim]);
                         try gpu.put(b.o, ch.o[0 .. n * q_dim]);
@@ -280,6 +283,25 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     defer ttft.add(.finish, t_fin);
     try d.pull(st);
 }
+
+/// Groups and attention of a prepared chunk; staged (pinned uploads), in two parts: the
+/// second half's groups are picked on the CPU while the GPU attends the first.
+fn attnParts(c: anytype, st: *State, x: *PfAttn, as: *attn.AttnState, li: usize, p0: usize, n: usize, iq: []const f32, q: []const f32, sel: []u32, out: Ptr, staged: bool) !void {
+    const qd = c.num_heads * c.head_dim;
+    const kb = c.idx_budget / c.idx_group;
+    const h = if (staged and n >= 128 and !split_off) n / 2 else n;
+    try x.kvUp(li, as, p0, n); // all of it first: K/V from pageable RAM may wait on the stream
+    var at: usize = 0;
+    while (at < n) {
+        const cnt = if (at == 0) h else n - h;
+        try attn.chunkSelPart(c, st, as, li, p0, n, iq, sel, at, cnt);
+        try x.attend(li, p0 + at, cnt, q[at * qd ..][0 .. cnt * qd], q[(n + at) * qd ..][0 .. cnt * qd], sel[at * kb ..], out, at);
+        at += cnt;
+    }
+}
+
+/// ZINC_PF_SPLIT=0: attention's groups and GPU work in one part (A/B).
+var split_off = false;
 
 /// Free attention's device K/V kept for st's next slice (a prompt cut short).
 pub fn dropKept(st: *const State) void {

@@ -69,6 +69,17 @@ test "GPU prefill attention matches the CPU's, real shape, groups and open tails
         for (want, got[t * qd ..][0..qd], q[(n + t) * qd ..][0..qd]) |a, b, g| worst = @max(worst, @abs(a * sigmoid(g) - b));
     }
     try testing.expect(worst < 1e-5);
+    // in two parts (prefill_dev.attnParts): the same floats
+    const parts = try gpa.alloc(f32, n * qd);
+    defer gpa.free(parts);
+    @memset(parts, 0);
+    try gpu.put(out, parts);
+    try x.kvUp(1, &as, p0, n);
+    const h = 20;
+    try x.attend(1, p0, h, q[0 .. h * qd], q[n * qd ..][0 .. h * qd], sel, out, 0);
+    try x.attend(1, p0 + h, n - h, q[h * qd .. n * qd], q[(n + h) * qd ..][0 .. (n - h) * qd], sel[h * kb ..], out, h);
+    try gpu.get(parts, out);
+    try testing.expectEqualSlices(f32, got, parts);
     try testing.expect(!gpu.failed);
 }
 
