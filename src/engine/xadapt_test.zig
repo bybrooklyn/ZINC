@@ -158,4 +158,80 @@ test "adaptive VRAM: a refused allocation shrinks on the step thread and retries
     defer hal.oom_hook = null;
     try t.expectError(error.GpuOom, hal.Backend.alloc(1 << 50));
     try t.expectEqual(@as(u32, 1), H.calls);
+    // growth leaves the attention mirror's planned room
+    const old = placement.current;
+    defer placement.current = old;
+    placement.current = .{ .attn_bytes = 100 << 20 };
+    try t.expectEqual(@as(u64, (100 << 20) + placement.mtp_pending), a.reserve());
+}
+
+/// Every slot the cache holds, and every expert of a resident layer, as uploaded bytes
+/// against the host's conversion of that expert.
+fn expectIntact(x: *xcache.XCache, m: *const qwen4.Model) !void {
+    const gpa = t.allocator;
+    const want = try gpa.alloc(u8, x.slot_bytes);
+    defer gpa.free(want);
+    const got = try gpa.alloc(u8, x.slot_bytes);
+    defer gpa.free(got);
+    var n: usize = 0;
+    for (0..x.layers) |li| {
+        const bp = m.layers[li].moe.bp.?;
+        for (0..x.experts) |e| {
+            const at: u64 = if (x.resident(li)) x.res[li] + e * x.slot_bytes else blk: {
+                const sl = x.s.slot_of[li * x.experts + e];
+                if (sl < 0) continue;
+                break :blk x.pool + x.phys[@intCast(sl)] * x.stride;
+            };
+            x.convert(&bp.gu[e], &bp.dn[e], want);
+            try hal.Backend.download(got, at, x.gpu.stream);
+            try hal.Backend.syncStream(x.gpu.stream);
+            try t.expectEqualSlices(u8, want, got);
+            n += 1;
+        }
+    }
+    try t.expect(n > 0);
+}
+
+test "adaptive VRAM: entries moved out of a dropped slab and filled layers hold the exact bytes" {
+    const gpa = t.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    if (hal.Backend.vmmGranularity() == 0) return error.SkipZigTest;
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const m = &w.model;
+    const c = &m.cfg;
+    xadapt.policy = codes;
+    defer xadapt.policy = placement.split;
+    xcache.slot_stride = 419328;
+    xcache.slab_bytes = 2 << 20;
+    defer xcache.slot_stride = null;
+    defer xcache.slab_bytes = 64 << 20;
+    const x = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{})).?;
+    defer x.deinit();
+    try x.setQuota(0, 8); // every expert fits
+    // fill every slot through the policy: misses, then the fills after each token
+    var prng = std.Random.DefaultPrng.init(3);
+    for (0..200) |_| {
+        x.beginToken();
+        for (0..m.layers.len) |li| for (0..3) |_| {
+            const e = prng.random().uintLessThan(usize, c.num_experts);
+            if (x.lookup(li, e) == null) try x.missed(li, e, m.layers[li].moe.bp.?);
+        };
+        try x.flushFills();
+    }
+    try expectIntact(x, m);
+    // down to 3 a layer: kept entries in the dropped slabs move down before the unmap
+    const mapped = x.region.mapped;
+    try x.setQuota(0, 3);
+    try t.expect(x.region.mapped < mapped);
+    try expectIntact(x, m);
+    // a layer made resident through the adapter, a few experts a step
+    const a = try xadapt.Adapt.create(gpa, x, m, 0, .{});
+    defer a.destroy();
+    a.setBudget(code(2, 3));
+    while (a.work(false)) {}
+    try t.expect(x.resident(0) and x.resident(1));
+    try expectIntact(x, m);
 }

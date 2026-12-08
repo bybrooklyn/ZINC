@@ -544,6 +544,10 @@ logit difference 2e-2), logits are bit-identical up to the first resize, and the
 schedule gives the same logits run to run. At a fixed size the slab cache gives the old
 logits (golden hash at 2, 3 and 8 slots, one slab and many).
 
+Limits: no shrink during a prefill (no step ends, the gate is held) unless one of its own
+allocations is refused; a grown cache leaves prefill's ring only what is free less 300 MB
+(effect unmeasured); a leading 8-bit expert layer stops resident layers (`max_layers`).
+
 Not built: trunk tier changes (int8 <-> bf16) at idle (seconds of re-upload and every graph
 re-recorded; left out); the attention mirror's layers; growth from a live admin `vram` change
 (it applies at restart, as before).
@@ -553,7 +557,8 @@ Verifying on the owner's box (no model run done yet):
 - `zn serve`, then `watch -n1 'curl -s localhost:8080/zinc/stats | jq .engine.vram_plan'`.
 - Close Discord or a browser: ~30 s later `budget_mb` rises, `cache_mb` or `resident_layers`
   grow, `grows` counts.
-- Start a game (or `zn bench vram` in another shell, a ~1.4 GB hog): `shrinks` rises within a
-  poll, `last_shrink_ms` should be tens of ms, `last_freed_mb` at least the deficit.
+- Start a game (or any app that holds 1-2 GB of VRAM for seconds; `zn bench vram` holds its
+  1 GB only ~20 ms, too short for the 250 ms poll): `shrinks` rises within a poll,
+  `last_shrink_ms` should be tens of ms, `last_freed_mb` at least the deficit.
   `nvidia-smi` shows zn's share fall.
 - `ZINC_VRAM_ADAPT=0` for the old fixed plan, to compare tok/s.

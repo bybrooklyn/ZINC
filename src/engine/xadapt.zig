@@ -55,6 +55,7 @@ pub const Adapt = struct {
     sbuf: []u8,
     pin: hal.HostRing = .{},
     ev: hal.Event = null,
+    dev: ?*const @import("devstep.zig").Dev = null, // its attention mirror (reserve)
     st: Stats = .{},
 
     pub fn create(gpa: std.mem.Allocator, x: *XCache, model: *const Model, nres: usize, cfg: vram.Config) !*Adapt {
@@ -104,8 +105,16 @@ pub const Adapt = struct {
     pub fn decide(a: *Adapt, now: u64, free: u64) void {
         a.free.store(free, .monotonic);
         if (a.refused.swap(false, .acq_rel)) a.ctl.refused(now, a.held.load(.monotonic));
-        const b = a.ctl.step(.{ .now_ms = now, .free = free, .held = a.held.load(.monotonic), .reserve = placement.mtp_pending, .ceiling = a.ceiling.load(.monotonic), .busy = a.busy.load(.monotonic) }) orelse return;
+        const b = a.ctl.step(.{ .now_ms = now, .free = free, .held = a.held.load(.monotonic), .reserve = a.reserve(), .ceiling = a.ceiling.load(.monotonic), .busy = a.busy.load(.monotonic) }) orelse return;
         a.budget.store(b, .release);
+    }
+
+    /// VRAM of ours still to come: the MTP head, and the attention mirror's planned room
+    /// (it sizes itself from free VRAM, so growth must not take it).
+    pub fn reserve(a: *const Adapt) u64 {
+        const planned = if (placement.current) |p| p.attn_bytes else 0;
+        const made = if (a.dev) |d| (if (d.ad) |ad| ad.bytes() else 0) else 0;
+        return placement.mtp_pending + (planned -| made);
     }
 
     const Target = struct { layers: usize, slots: usize };
@@ -166,13 +175,19 @@ pub const Adapt = struct {
         return left;
     }
 
+    /// A grow was refused: no retry until the governor decides again (its calm restarts).
+    fn refuse(a: *Adapt) void {
+        a.refused.store(true, .release);
+        a.budget.store(none, .release);
+    }
+
     fn stageBytes(a: *const Adapt) u64 {
         return if (a.stage != null) a.x.experts * a.x.slot_bytes else 0;
     }
 
     fn setQuota(a: *Adapt, q: usize) void {
         a.x.setQuota(a.nres, q) catch |e| {
-            if (e != error.Fixed) a.refused.store(true, .release);
+            if (e != error.Fixed) a.refuse();
             // the old quota for the new set of layers, else none (frees, never maps)
             a.x.setQuota(a.nres, a.x.quota) catch a.x.setQuota(a.nres, 0) catch {};
         };
@@ -183,7 +198,7 @@ pub const Adapt = struct {
         const x = a.x;
         if (a.stage == null) {
             const p = B.alloc(x.experts * x.slot_bytes) catch {
-                a.refused.store(true, .release);
+                a.refuse();
                 return;
             };
             a.stage = .{ .li = a.nres, .p = p };
@@ -199,7 +214,7 @@ pub const Adapt = struct {
                 const buf = a.sbuf[i * x.slot_bytes ..][0..x.slot_bytes];
                 x.convert(&bp.gu[e], &bp.dn[e], buf);
                 B.upload(s.p + e * x.slot_bytes, buf, x.gpu.stream) catch {
-                    a.refused.store(true, .release);
+                    a.refuse();
                     return;
                 };
             }

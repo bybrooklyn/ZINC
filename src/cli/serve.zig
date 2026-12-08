@@ -441,6 +441,7 @@ fn startAdapt(gpa: std.mem.Allocator, dev: ?*engine.devstep.Dev, model: *const e
     while (nres < x.layers and x.resident(nres)) nres += 1;
     const a = engine.xadapt.Adapt.create(gpa, x, model, nres, .{ .headroom = engine.placement.headroom }) catch return null;
     a.setCap(vram_cap);
+    a.dev = dev;
     engine.xadapt.active = a;
     hal.oom_hook = engine.xadapt.oomHook;
     @import("../engine/xpf.zig").planner = engine.xadapt.xpfGrant;
