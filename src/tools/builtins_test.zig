@@ -45,7 +45,8 @@ test "web_search, fetch_url, read_file, search_files" {
     const r = try call(&reg, &env, a, "web_search", "{\"query\":\"zig lang\",\"n\":2}");
     try testing.expectEqual(@as(usize, 2), r.sources.len);
     try testing.expectEqual(@as(usize, 3), r.sources[0].n);
-    try testing.expect(std.mem.startsWith(u8, r.text, "[3] Home"));
+    try testing.expect(std.mem.startsWith(u8, r.text, "Results for \"zig lang\""));
+    try testing.expect(std.mem.indexOf(u8, r.text, "\n[3] ") != null);
 
     // one table for the turn: pages found twice keep their numbers
     var t: tool.Cites = .{};
@@ -58,8 +59,8 @@ test "web_search, fetch_url, read_file, search_files" {
     try testing.expect(wiki);
 
     const p = try call(&reg, &env, a, "fetch_url", try std.fmt.allocPrint(a, "{{\"url\":\"{s}\"}}", .{s.url(&b, "/page")}));
-    try testing.expect(std.mem.startsWith(u8, p.text, "[3] A & B ("));
-    try testing.expect(std.mem.endsWith(u8, p.text, "Body text"));
+    try testing.expect(std.mem.startsWith(u8, p.text, "[3] A & B\n"));
+    try testing.expect(std.mem.indexOf(u8, p.text, "\nBody text\n") != null);
     try testing.expectEqualStrings("Read 127.0.0.1", p.summary);
     const d = try call(&reg, &env, a, "fetch_url", try std.fmt.allocPrint(a, "{{\"url\":\"{s}\"}}", .{s.url(&b, "/doc.pdf")}));
     try testing.expect(std.mem.indexOf(u8, d.text, "Hello PDF world") != null);
