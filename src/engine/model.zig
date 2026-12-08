@@ -518,6 +518,7 @@ test {
     _ = @import("xtier_model.zig");
     _ = @import("golden_test.zig");
     _ = @import("gpu_test.zig");
+    _ = @import("fused_q_test.zig");
     _ = @import("attn_fit.zig");
     _ = @import("attn_dev_test.zig");
     _ = @import("q8g_test.zig");

@@ -149,7 +149,7 @@ test "q8r64 matrices go up as they are: same results as uploadQ8 of the source r
     try testing.expectEqualSlices(f32, want, got);
 }
 
-test "GPU batched multiply matches matvec per token" {
+test "GPU batched multiply matches matvec per token, bf16, f16 and f32" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -157,14 +157,19 @@ test "GPU batched multiply matches matvec per token" {
     const a = arena.allocator();
     var prng = std.Random.DefaultPrng.init(0x6b1);
     const rnd = prng.random();
-    for ([_]usize{ 1, 17, 64, 2048 }) |cols| {
+    for ([_]Mat.Enc{ .bf16, .f16, .f32 }) |enc| for ([_]usize{ 1, 17, 64, 2048 }) |cols| {
         for ([_]usize{ 3, 1030 }) |rows| {
             for ([_]usize{ 2, 9, 17 }) |n| {
                 const x = try a.alloc(f32, n * cols);
                 for (x) |*v| v.* = rnd.floatNorm(f32);
-                const raw = try a.alloc(u16, rows * cols);
-                for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
-                const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+                const data = try a.alloc(u8, rows * cols * @as(usize, if (enc == .f32) 4 else 2));
+                if (enc == .f32) {
+                    for (std.mem.bytesAsSlice(f32, data)) |*v| v.* = rnd.floatNorm(f32);
+                } else for (std.mem.bytesAsSlice(u16, data)) |*v| {
+                    const f = rnd.floatNorm(f32);
+                    v.* = if (enc == .bf16) safetensors.f32ToBf16(f) else @bitCast(@as(f16, @floatCast(f)));
+                }
+                const m: Mat = .{ .enc = enc, .rows = rows, .cols = cols, .data = data };
                 try gpu.upload(m);
                 const got = try a.alloc(f32, n * rows);
                 @memset(got, std.math.nan(f32));
@@ -176,7 +181,7 @@ test "GPU batched multiply matches matvec per token" {
                 }
             }
         }
-    }
+    };
 }
 
 test "tiny Qwen4 with every matrix on the GPU matches the reference" {
