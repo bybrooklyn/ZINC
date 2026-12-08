@@ -1383,6 +1383,38 @@ test "MTP drafts leave greedy output, stops and max_tokens unchanged at depths 1
     }
 }
 
+test "MTP over a draft vocabulary without the likely tokens: greedy output unchanged, Depth drops to plain steps" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var mtp: TinyMtp = undefined;
+    try mtp.init(gpa, &model);
+    defer mtp.deinit(gpa);
+    const prompt = [_]u32{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    const expected = try plain.generate(gpa, &prompt, 160, null, .{});
+    defer gpa.free(expected);
+    // every id but those greedy decoding emits: no draft can be accepted
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    for (0..model.cfg.vocab_size) |t| if (std.mem.indexOfScalar(u32, expected, @intCast(t)) == null) try ids.append(gpa, @intCast(t));
+    try mtp.head.setVocab(ids.items);
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 4, .adapt = true };
+    const got = try s.generate(gpa, &prompt, 160, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u32, expected, got);
+    try testing.expectEqual(@as(u64, 0), s.spec_stats.accepted);
+    try testing.expect(s.spec_depth.p[0] < 0.1);
+    // after the first ones, rounds draft only as Depth's probes (1 in 8)
+    try testing.expect(s.spec_stats.drafted < 40);
+}
+
 /// Proposes the known greedy continuation (wrong at the end every other round) while the
 /// MTP drafter runs alongside on the same hooks, so rounds accept 0..k tokens.
 pub const OracleMtp = struct {
