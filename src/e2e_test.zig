@@ -292,7 +292,7 @@ test "POST /zinc/admin/restart stops gracefully and comes back in the same proce
         const log = std.Io.Dir.cwd().readFileAlloc(io, log_path, a, .limited(1 << 20)) catch "";
         // the new process (it may write over the old one's lines): --ctx 2048 is dropped
         // on the way (the admin page owns it), so config.json's default applies
-        if (std.mem.indexOf(u8, log, "restarting") != null and std.mem.indexOf(u8, log, "context 1048576") != null and std.mem.indexOf(u8, log, "listening on") != null) break;
+        if (std.mem.indexOf(u8, log, "restarting") != null and std.mem.indexOf(u8, log, "context 1M") != null and std.mem.indexOf(u8, log, " ready ") != null) break;
         if (i > 600) {
             std.debug.print("serve.log:\n{s}\n", .{log});
             return error.NoRestart;

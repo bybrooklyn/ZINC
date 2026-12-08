@@ -8,6 +8,8 @@ const sampler = @import("../tok/sampler.zig");
 const config = @import("../config.zig");
 const wizard = @import("wizard.zig");
 const gpu_opt = @import("gpu_opt.zig");
+const ui = @import("../sys/ui.zig");
+const startup_ui = @import("startup_ui.zig");
 const load = @import("load.zig");
 const slots = @import("../server/slots.zig");
 const Scheduler = @import("../server/scheduler.zig").Scheduler;
@@ -45,7 +47,7 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
     return p;
 }
 
-/// `zn serve --model <hf snapshot dir | ZIR package> [--host IP] [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar] [--no-tools]`
+/// `zn serve --model <hf snapshot dir | ZIR package> [--host IP] [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--verbose] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar] [--no-tools]`
 /// The API key may come from ZINC_API_KEY instead (kept out of the process list).
 /// --host IP: the bind address (config "host", default 127.0.0.1); config "tailscale": also
 /// the Tailscale address. Peers other than loopback and Tailscale need the key (access.zig).
@@ -65,7 +67,7 @@ fn badFlag(err: *std.Io.Writer, flag: []const u8, code: u8) u8 {
     return code;
 }
 
-pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
     var ui_path: ?[]const u8 = null;
@@ -94,6 +96,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
+        if (std.mem.eql(u8, a, "--verbose")) {
+            ui.verbose_flag = true;
+            continue;
+        }
         if (std.mem.eql(u8, a, "--ascii-output")) {
             ascii_output = true;
             continue;
@@ -119,6 +125,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         const v = args[i];
         if (std.mem.eql(u8, a, "--host")) host = @import("../server/access.zig").parse4(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage)) else return badFlag(err, a, usage);
     }
+    // the startup log: header, one row a stage, the ready line (--verbose: every line)
+    ui.force_ascii = ascii_only or ascii_output;
+    var filt: startup_ui.Filter = undefined;
+    var filt_buf: [1024]u8 = undefined;
+    filt.init(stdout, 1, &filt_buf);
+    const out = filt.writer();
+    filt.facts.cpu = @import("perf_env.zig").cpuName(arena, io);
     if (spec_n == 0 or saved.mtp == .off) mtp_path = null;
     const lookup_depth = spec_n orelse if (mtp_path == null) engine.spec.default_lookup_depth else 0;
     // the startup plan's knobs (placement.zig); ZINC_PLAN_DRY=1 only prints the plan
@@ -129,7 +142,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (saved.ram_mib > 0) engine.placement.ram_free = @min(engine.placement.ram_free orelse std.math.maxInt(u64), saved.ram_mib << 20);
     vram_cap = saved.vram_mib << 20;
     if (std.c.getenv("ZINC_PLAN_DRY") != null) {
-        try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, out);
+        try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, stdout);
         return 0;
     }
     if (saved.mode == .multi_gpu and gpu_spec.mode != .off) try out.print("zn: the config asks for several GPUs; serve runs on one (GPU {d})\n", .{gpu_spec.ordinal});
@@ -158,6 +171,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer ckpt.deinit();
     defer idle_state.deinit(); // the idle refill, then the tiers' driver and moves end (after
     defer @import("../engine/xtier.zig").stop(); // warm.stop cuts them short), all before the unmap
+    filt.facts.model = load.modelName(model_dir);
+    filt.facts.model_bytes = ckpt.file_bytes;
     defer engine.warm.stop(); // before the mappings go
     engine.trunk_cache.source = &ckpt;
     sp.mark("open");
@@ -294,6 +309,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer if (gv) |*v| v.deinit();
     sp.mark("grammar");
     sp.report(out);
+    filt.facts.ctx = ctx;
+    filt.facts.sessions = n_sessions;
+    filt.facts.mtp = mtp_path != null;
+    filt.facts.batched = sched != null;
+    filt.finish();
     // for `zn status` / `zn stop` (a stale file is noticed and removed there)
     const data = try std.fmt.allocPrint(arena, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     std.Io.Dir.cwd().createDirPath(io, data) catch {};

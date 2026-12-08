@@ -126,4 +126,6 @@ test {
     _ = @import("engine/skinny_test.zig");
     _ = @import("engine/attn.zig"); // its tests were not reached from root
     _ = @import("eval/tests.zig");
+    _ = @import("sys/ui.zig");
+    _ = @import("cli/startup_ui.zig");
 }

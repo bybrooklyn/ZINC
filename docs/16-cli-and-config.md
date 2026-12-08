@@ -30,6 +30,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_DEFER_THREADS` | Threads of deferral's own (default 2, so the pool never waits for them); `0`: the pool's idle workers (steadier on a busy box, but a pool job in the GPU phase, PLE or CPU attention, waits for them first). |
 | `ZINC_CPU_ROUTE` | `1`: resident layers route on the CPU (router logits come back) instead of the GPU's k_route; same logits either way. |
 | `ZINC_PLAN_DRY` | `serve`/`gen` print the plan for the real model's sizes and exit, loading nothing (also `zn plan [--vram-free 12G --ram-free 50G --ctx N --mtp]`). |
+| `ZINC_VERBOSE` | `1` (or `--verbose` on `serve` and `chat`): the startup log as every `zn: ...` line the loaders print. Default: a header, one aligned row a stage, warnings marked `!`, a ready line. One line per generating request goes to stderr either way (time, route, client, prompt tokens and cached, tokens out, tok/s, tools, finish). Color and the check mark only on a terminal; `NO_COLOR`, pipes, `--no-color` and `--ascii-only` give plain ASCII. |
 | `ZINC_GPU_PROF` | `1`: time every kernel (graphs off), print totals per kernel and matrix shape. |
 | `ZINC_PIN` | Default on: pool worker i on physical core i (both SMT siblings), core 0 left to the step thread. `0`: off; `cpu`: the first sibling only. |
 | `ZINC_SERIAL_SHARED`, `ZINC_OLD_GDN_HEAD` | A/B switches: shared expert after the routed ones; two-pass GDN head kernel. |

@@ -20,6 +20,19 @@ pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: [
 
 /// The model `--model` defaults to: the package `zn pull` installs (models/zir), if there is
 /// one, else the raw checkpoint (models/raw).
+/// "Qwen3.6-35B" from ".../models--org--Qwen3.6-35B/snapshots/<hash>", else the last directory.
+pub fn modelName(dir: []const u8) []const u8 {
+    const d = std.mem.trimEnd(u8, dir, "/");
+    var it = std.mem.splitScalar(u8, d, '/');
+    while (it.next()) |part| if (std.mem.startsWith(u8, part, "models--")) return part[(std.mem.lastIndexOf(u8, part, "--") orelse 0) + 2 ..];
+    return d[(std.mem.lastIndexOfScalar(u8, d, '/') orelse return d) + 1 ..];
+}
+
+test "model names from a directory" {
+    try std.testing.expectEqualStrings("Qwen3.6-35B", modelName("/h/.cache/models--Qwen--Qwen3.6-35B/snapshots/abc123"));
+    try std.testing.expectEqualStrings("tiny", modelName("/x/tiny/"));
+}
+
 pub fn defaultModelDir(io: std.Io, arena: std.mem.Allocator, home: []const u8) ![]const u8 {
     const data = config.dataDirName(io, home);
     const pkg = try std.fmt.allocPrint(arena, "{s}/{s}/models/zir", .{ home, data });

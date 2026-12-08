@@ -98,6 +98,19 @@ pub fn json(a: std.mem.Allocator) ![]u8 {
     return std.fmt.allocPrint(a, "\"warming\":{{\"phase\":\"experts\",\"mode\":\"{s}\",\"done_bytes\":{d},\"total_bytes\":{d},\"progress\":{d:.3}}},", .{ @tagName(mode), d, total_bytes, frac });
 }
 
+/// The background copy's end, as a startup row (--verbose: the old line).
+fn say(what: []const u8, secs: f64, ok: bool) void {
+    const ui = @import("../sys/ui.zig");
+    if (ui.verbose()) return std.debug.print("zn: experts {s} in {d:.1}s (in the background){s}\n", .{ what, secs, if (ok) "" else "; some stay file-mapped" });
+    var buf: [200]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const st = ui.Style.detect(2);
+    w.writeAll("  ") catch return;
+    st.mark(&w, if (ok) .ok else .warn) catch return;
+    w.print(" {s: <9} {s: >11}  {s: <20}{d: >6.1} s{s}\n", .{ "experts", "", what, secs, if (ok) "" else "  some stay file-mapped" }) catch return;
+    std.debug.print("{s}", .{w.buffered()});
+}
+
 fn run() void {
     const ok = switch (mode) {
         .copy => swapIn(dest),
@@ -105,7 +118,7 @@ fn run() void {
         .charge => charge(dest),
     };
     const secs = @as(f64, @floatFromInt(@import("startup.zig").now() - t_start)) / 1e9;
-    if (!quiet and !stopping.load(.acquire) and !@import("builtin").is_test) std.debug.print("zn: experts {s} in {d:.1}s (in the background){s}\n", .{ if (mode == .copy) "copied to RAM" else "faulted in", secs, if (ok) "" else "; some stay file-mapped" });
+    if (!quiet and !stopping.load(.acquire) and !@import("builtin").is_test) say(if (mode == .copy) "copied to RAM" else "faulted in", secs, ok);
     phase.store(.done, .release);
     if (on_done) |f| f();
 }
