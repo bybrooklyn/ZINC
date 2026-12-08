@@ -106,6 +106,8 @@ pub const Dev = struct {
     dfr: ?*Defer = null, // expert deferral (defer.zig), ZINC_DEFER
     greedy_rounds: bool = false, // rounds bring back each row's argmax, not the rows (session)
     k_argmax: ?[2]hal.Func = null,
+    kt: ?[3]hal.Func = null, // round GDN (gdn_tree.zig): conv, head, head for dk 128
+    gdn_regs: bool = false, // gdnRun on the register kernel (a round's commit, as its pass)
 
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
@@ -132,6 +134,8 @@ pub const Dev = struct {
         d.kn = null;
         d.k128 = null;
         d.kc = null;
+        d.kt = null;
+        d.gdn_regs = false;
         d.scr = 0;
         d.scr_cap = 0;
         d.ad = null;
@@ -397,7 +401,7 @@ pub const Dev = struct {
         var nvu: u32 = @intCast(nv);
         var ph = [_]?*anyopaque{ &s, &qkvp, &cdu, &kd, &zz, &aa, &bb, &aexp, &dtb, &nw, &oo, &dku, &dvu, &rep, &eps, &gsl, &nvu, &nn };
         const hb: u32 = @intCast(std.mem.alignForward(usize, dv, 32));
-        if (dk == 128 and dv == 128 and n > gdn_seq_max and !gdn_seq) { // chunkwise: prep, state, out
+        if (dk == 128 and dv == 128 and n > gdn_seq_max and !gdn_seq and !d.gdn_regs) { // chunkwise: prep, state, out
             const nch: u32 = @intCast((n + 63) / 64);
             const need = nv * nch * 64 * (2 * 128 + 1);
             if (need > d.scr_cap) {
