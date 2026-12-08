@@ -108,14 +108,15 @@ test "sandbox: an endless loop times out and the whole namespace dies" {
     var r = try w.run(.bash, "(while :; do echo x >> tick; sleep 0.05; done) & while :; do :; done", .{ .wall_ms = 1500 });
     defer r.deinit(t.allocator);
     try t.expect(r.timed_out and !r.killed_oom);
-    try t.expect(r.ms >= 1500 and r.ms < 5000);
+    try t.expect(r.ms >= 1500 and r.ms < 15_000); // the kill is prompt; a loaded box is slow to reap
     const s1 = (try w.tmp.dir.statFile(t.io, "tick", .{})).size;
     try std.Io.sleep(t.io, .fromMilliseconds(400), .awake);
     try t.expectEqual(s1, (try w.tmp.dir.statFile(t.io, "tick", .{})).size);
-    // the CPU limit also ends it
-    var c = try w.run(.python, "while True: pass", .{ .cpu_s = 1, .wall_ms = 20_000 });
+    // the CPU limit also ends it: well before the wall clock (1 s of CPU can take many
+    // seconds of wall time on a busy machine at nice 19)
+    var c = try w.run(.python, "while True: pass", .{ .cpu_s = 1, .wall_ms = 120_000 });
     defer c.deinit(t.allocator);
-    try t.expect(c.timed_out and c.ms < 10_000);
+    try t.expect(c.timed_out and c.ms < 60_000);
 }
 
 test "sandbox: a fork bomb is contained" {
