@@ -11,9 +11,10 @@ pub const helper_nice = 10;
 
 /// Apply `role` to the calling thread; false if it could not (no permission, not Linux).
 pub fn set(role: Role) bool {
+    if (role == .decode) return true; // nothing to change, on any system
     if (builtin.os.tag != .linux) return false;
     return switch (role) {
-        .decode => true,
+        .decode => unreachable,
         .helper => niceAtLeast(helper_nice),
         .background => idle() or niceAtLeast(19),
     };

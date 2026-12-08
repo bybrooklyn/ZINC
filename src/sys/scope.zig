@@ -80,8 +80,9 @@ fn guarded(k: [*:0]const u8) ?[*:0]const u8 {
 
 test "scope: eligibility, the loop guard, argv" {
     const t = std.testing;
-    try t.expect(eligible("serve", noEnv));
-    try t.expect(eligible("chat", noEnv));
+    const lin = @import("builtin").os.tag == .linux; // systemd scopes: Linux only
+    try t.expectEqual(lin, eligible("serve", noEnv));
+    try t.expectEqual(lin, eligible("chat", noEnv));
     try t.expect(!eligible("gen", noEnv));
     try t.expect(!eligible("serve", guarded)); // already re-run: never again
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -91,5 +92,5 @@ test "scope: eligibility, the loop guard, argv" {
     try t.expectEqual(want.len, v.len);
     for (want, v) |w, x| try t.expectEqualStrings(w, x);
     var b: [std.fs.max_path_bytes]u8 = undefined;
-    try t.expect(exePath(&b) != null);
+    if (lin) try t.expect(exePath(&b) != null);
 }
