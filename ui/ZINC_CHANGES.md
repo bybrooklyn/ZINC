@@ -1,40 +1,31 @@
 # ZInC changes to the llama.cpp UI
 
-Upstream: see NOTICE. Code we added or changed carries a `ZInC` comment, so
-`git grep -n ZInC ui/` finds every change.
+Upstream: see NOTICE. Code we added or changed carries a `ZInC` comment (`git grep -n ZInC ui/`).
 
-New, in `apps/chat/src/lib/components/app/zinc/`:
+Removed: the model picker, switching and manager, Hugging Face, voice, browser-side MCP, tools
+and the agentic harness, conversation tabs, groups, pins, archive, branching and edits,
+compaction, the CodeMirror input, PWA, Storybook, tests, the demo and CLI packages, IndexedDB
+storage, and every file, primitive and dependency nothing reached after that.
 
-- `ZincToolbar`: buttons at the top right for the stats panel and the model settings
-  (mounted in `routes/(chat)/+layout.svelte`).
-- `ZincStatsPanel` + `zinc-stats.ts`: polls `GET /zinc/stats` every 1.5 s, only while it is
-  open. Shows CPU (overall and per core), RAM, ZInC's RSS, swap, GPU use, VRAM,
-  temperature and power, prefill and decode tok/s, context, where the experts are, and
-  expert-cache hits.
-- `ZincModelSettingsDialog`: instructions (the system message), context window, temperature,
-  top P, top K, max reply tokens. Stored in local storage by the settings store.
-- `ZincSetupWizard`: first-run setup over the chat while `GET /zinc/setup/status` says the
-  server is in setup mode (`zn setup --web`): model download, experts file, MTP head, GPU and
-  context choice with progress, then "Start chatting" restarts the server as `zn serve`.
-- `ZincThinkingLevel`: Off / Low / High / Extra high in the composer, in place of the model
-  picker (which showed the checkpoint folder name, e.g. "raw"). Off is sent as
-  `enable_thinking: false`; the others go as `reasoning_effort`.
-- `zinc-notify.ts`: a browser notification when a reply that took over 10 s finishes while
-  the tab is hidden. Opt-in: a switch in `ZincModelSettingsDialog` (it asks the browser for
-  permission when turned on), stored as the `zincNotify` setting.
+State lives in zn (docs/29); the stores are thin clients:
 
-Changed:
+- `stores/conversations`: `/zinc/conversations` (list, search, rename, delete, export). Without
+  that API (an older zn) there is one unsaved chat over `/v1/chat/completions` and the old UI's
+  chats read-only. Once, it offers to import the old IndexedDB chats (`utils/old-chats.ts`,
+  `POST /zinc/conversations/import`).
+- `stores/chat`: a turn is one POST; the SSE carries deltas and `event: zinc` tool steps,
+  approvals and the title; a reply still running is replayed from `…/stream`.
+- `stores/settings`: instructions, thinking, tools and theme from `/zinc/settings`; the rest stays
+  in the browser.
 
-- `ChatForm.svelte`, `ChatFormActions.svelte`: `ZincThinkingLevel` in place of `ModelsSelector`.
-- `ChatMessageReasoningBlock.svelte`: a closed reasoning block shows the last 3 lines of the
-  trace, live while it streams (it reads only the last 600 characters), fading at the top.
-  Click it to open the full trace.
-- Settings: a new `zincMaxContext` key (`settings-keys`, `settings.constants`). The chat store
-  sends it as `max_context`, and `chat.service.ts` puts it in the request (types in
-  `api.d.ts` and `settings.d.ts`).
-- `chat/index.svelte.ts`: times each reply and calls `zinc-notify.ts` when it is done;
-  `settings-keys`: `NOTIFY` (`zincNotify`).
-- `app.constants.ts`: the app is called ZInC.
-- `heic-to-jpeg.ts`: no HEIC decoder from the CDN (the UI calls nothing but the server); HEIC
-  attachments are refused.
-- Builds with bun: `bun.lock` replaces `package-lock.json` in each package.
+Added, in upstream's components and style (`components/app/zinc/` unless named):
+
+- `ZincToolsMode` (Off / Auto / Manual) and `ZincThinkingLevel` in the composer, where the model
+  picker was; `ZincContextGauge`, upstream's context dial fed by the last reply and `/props`.
+- `ChatMessageToolSteps`, `ChatMessageSources`: compact tool-step lines (upstream's trace row),
+  numbered sources under the answer; the permission card asks Allow / Always / Deny and badges
+  an approval asked after untrusted content.
+- Settings sections Admin (`/zinc/admin`, restart) and MCP servers (`/zinc/mcp`).
+- `ZincStatsPanel` (`/zinc/stats`), `ZincSetupWizard` (`zn setup --web`), `ZincNotifySetting`
+  (opt-in "Notify when a reply is ready", key `zincNotify`).
+- `mock/server.ts`: a dev mock of docs/29; `scripts/dead-files.ts`: the reachability check.
