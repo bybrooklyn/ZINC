@@ -12,6 +12,15 @@ const BatchDev = @import("batch_dev.zig").BatchDev;
 const argmax = @import("../tok/sampler.zig").argmax;
 const dt = @import("determinism_test.zig");
 
+test "Stage.ensure after a failed one makes every buffer again" {
+    var fa: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 1 });
+    var s: @import("defer_rows.zig").Stage = .{};
+    defer s.deinit(testing.allocator);
+    try testing.expectError(error.OutOfMemory, s.ensure(fa.allocator(), 8));
+    try s.ensure(testing.allocator, 8);
+    try testing.expect(s.sel.len >= 8 and s.row.len >= 8 and s.w.len >= 8);
+}
+
 /// cache: 0 none, 1 the first half of the layers resident, 2 two slots a layer.
 const Opt = struct { k: usize = 0, same: bool = false, cache: u8 = 0 };
 const Got = struct { logits: []f32, kicked: u64 = 0, landed: u64 = 0, wrong: u64 = 0, deferred: u64 = 0 };

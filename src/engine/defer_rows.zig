@@ -27,8 +27,8 @@ pub const Stage = struct {
         s.* = .{};
     }
 
-    fn ensure(s: *Stage, gpa: std.mem.Allocator, n: usize) !void {
-        if (s.sel.len >= n) return;
+    pub fn ensure(s: *Stage, gpa: std.mem.Allocator, n: usize) !void {
+        if (s.w.len >= n) return; // (w last: a failed ensure leaves it short)
         s.deinit(gpa);
         s.sel = try gpa.alloc(u32, n);
         s.row = try gpa.alloc(u32, n);
