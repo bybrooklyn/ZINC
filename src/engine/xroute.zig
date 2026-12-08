@@ -15,7 +15,7 @@ const XCache = @import("xcache.zig").XCache;
 const Moe = @import("moe.zig").Moe;
 
 /// ZINC_XROUTE=0: the CPU routes cached layers (A/B); =1: the host takes each flag at once.
-pub var on = true;
+pub var on = false; // off until measured on the real model (ZINC_XROUTE=1 turns it on)
 pub var pipe = true;
 const stride = 32; // u32 words of a layer's log: ids 8 | wts 8 | hit mask | k
 const none = std.math.maxInt(u32);
