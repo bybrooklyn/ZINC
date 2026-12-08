@@ -52,11 +52,15 @@ fn valid(s: Settings) bool {
     return t and (std.mem.eql(u8, s.tools.mode, "auto") or std.mem.eql(u8, s.tools.mode, "manual"));
 }
 
-fn writeAtomic(a: std.mem.Allocator, io: std.Io, p: []const u8, data: []const u8) !void {
+pub fn writeAtomic(a: std.mem.Allocator, io: std.Io, p: []const u8, data: []const u8) !void {
     if (std.fs.path.dirname(p)) |d| std.Io.Dir.cwd().createDirPath(io, d) catch {};
-    const tmp = try std.fmt.allocPrint(a, "{s}.tmp", .{p});
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = data });
-    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), p, io);
+    // one temp name per write: two PUTs at once must not share (and tear) a file
+    const tmp = try std.fmt.allocPrint(a, "{s}.{x}.tmp", .{ p, @import("responses.zig").newId() });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = data, .flags = .{ .exclusive = true } });
+    std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), p, io) catch |e| {
+        std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+        return e;
+    };
 }
 
 fn ok(a: std.mem.Allocator, v: anytype) !Reply {
