@@ -362,6 +362,9 @@ test "zir load: q8g32 PLE with hot rows: marked rows read back exact BF16" {
         var needs = false;
         for (pkg.manifest().requires) |r| needs = needs or std.mem.eql(u8, r, "ple.hot1");
         try testing.expect(needs);
+        // hot rows without the capability: refused
+        const bad = try std.mem.replaceOwned(u8, a, pkg.raw, "\"ple.hot1\"", "\"codec.raw\"");
+        try testing.expectError(error.BadEntry, @import("manifest.zig").parse(gpa, bad));
     }
     var ck = try mount.open(io, gpa, o.out_dir);
     defer ck.deinit();
@@ -400,6 +403,46 @@ test "zir load: q8g32 PLE with hot rows: marked rows read back exact BF16" {
         }
     }
     try testing.expectEqual(n, hot_seen);
+}
+
+test "zir load: --mtp PKG drafts with the package's head and draft vocabulary" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const a = f.arena.allocator();
+    var raw = Checkpoint.init(gpa);
+    defer raw.deinit();
+    try raw.addSafetensors(f.st);
+    var rm = try engine.Model.init(gpa, &raw, f.cfg);
+    defer rm.deinit();
+    const head = f.path("head.safetensors");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = head, .data = try @import("../engine/mtp.zig").tinyMtpFile(a, rm.cfg) });
+    const ids = [_]u32{ 0, 7, 101, 303 };
+    try engine.draft_vocab.save(io, f.path("head.safetensors.vocab"), &ids);
+    var o = opts(&f, "pm", false);
+    o.mtp = head;
+    _ = try zb.build(io, gpa, &o, null);
+    _ = try zv.verify(io, gpa, o.out_dir, null);
+    var ck = try mount.open(io, gpa, o.out_dir);
+    defer ck.deinit();
+    var model = try pkgModel(&ck);
+    defer model.deinit();
+    const pool = try engine.Pool.create(gpa, io, 1);
+    defer pool.destroy();
+    var from_pkg: gen.Mtp = .{};
+    defer from_pkg.deinit(gpa);
+    const so = try from_pkg.load(io, gpa, &model, pool, null, o.out_dir, 2, null);
+    try testing.expectEqual(@as(usize, 2), so.max_draft);
+    try testing.expectEqualSlices(u32, &ids, from_pkg.vocab.?);
+    // only the mtp component is mapped (no second copy of the experts)
+    try testing.expect(from_pkg.ckpt.?.experts == null and from_pkg.ckpt.?.get("lm_head.weight") == null);
+    // the same head as from the file
+    var from_file: gen.Mtp = .{};
+    defer from_file.deinit(gpa);
+    _ = try from_file.load(io, gpa, &model, pool, null, head, 2, null);
+    var it = from_file.ckpt.?.map.iterator();
+    while (it.next()) |kv| try testing.expectEqualSlices(u8, kv.value_ptr.data, from_pkg.ckpt.?.get(kv.key_ptr.*).?.data);
 }
 
 fn plePtr(model: *engine.Model) *ple.Ple {

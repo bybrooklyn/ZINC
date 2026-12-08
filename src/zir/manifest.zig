@@ -312,6 +312,8 @@ fn checkEntry(m: *const Manifest, e: *const Entry) Error!void {
             const want = tensorBytes(dt, shape, codec) orelse return fail(Error.BadEntry, "'{s}': shape cannot use codec {s}", .{ e.name, @tagName(codec) });
             if (want != total) return fail(Error.BadEntry, "'{s}': {d} bytes, shape says {d}", .{ e.name, total, want });
             if (!needs(m, codec.cap())) return fail(Error.BadEntry, "'{s}': codec not in requires", .{e.name});
+            const hot = std.mem.endsWith(u8, e.name, ".ngram_embedding.hot_rows") or std.mem.endsWith(u8, e.name, ".ngram_embedding.hot_ids");
+            if (hot and !needs(m, "ple.hot1")) return fail(Error.BadEntry, "'{s}': ple.hot1 not in requires", .{e.name});
         },
         .q4zb => {
             if (e.dtype != null or e.shape != null or e.codec != null) return fail(Error.BadEntry, "'{s}': experts with tensor fields", .{e.name});

@@ -15,6 +15,7 @@ const hot = @import("hot.zig");
 const ple_hot = @import("../engine/ple_hot.zig");
 const draft_vocab = @import("../engine/draft_vocab.zig");
 const mount = @import("mount.zig");
+const bpe = @import("../tok/bpe.zig");
 
 pub const Options = struct {
     model_dir: []const u8,
@@ -23,6 +24,8 @@ pub const Options = struct {
     mtp: ?[]const u8 = null,
     /// The head's draft vocabulary; default `<mtp>.vocab` when it exists (mount.draftVocab).
     mtp_vocab: ?[]const u8 = null,
+    /// No side file: make the vocabulary as gen does (the CLI's default).
+    make_vocab: bool = false,
     vision: bool = true,
     ple_q8: bool = false,
     /// PLE n-gram tables in a compact row codec (q8g128 or q4g32); wins over ple_q8.
@@ -413,6 +416,19 @@ fn plan(a: std.mem.Allocator, ck: *const ckpt_zig.Checkpoint, o: *const Options)
     return .{ names.items, classes };
 }
 
+/// The head's draft vocabulary as `gen.vocabFor` makes it when there is no side file: the
+/// built-in calibration text's counts, the added tokens always, default_n ids.
+fn makeVocab(io: std.Io, a: std.mem.Allocator, tok_path: []const u8, vocab_size: usize) ![]const u32 {
+    const tj = try std.Io.Dir.cwd().readFileAlloc(io, tok_path, a, .limited(64 << 20));
+    var t = try bpe.Tokenizer.loadHuggingFaceJson(a, tj);
+    const ids = try t.encode(a, hot.calib_text);
+    const counts = try draft_vocab.count(a, vocab_size, ids);
+    var always: std.ArrayList(u32) = .empty;
+    var it = t.special_to_id.valueIterator();
+    while (it.next()) |id| try always.append(a, id.*);
+    return draft_vocab.build(a, vocab_size, draft_vocab.default_n, counts, always.items);
+}
+
 fn badTensor(name: []const u8) error{BadTensor} {
     diag.set("tensor '{s}' has a shape ZIR cannot store", .{name});
     return error.BadTensor;
@@ -461,6 +477,7 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
             return e;
         };
         if (vocab == null and o.mtp_vocab != null) return error.FileNotFound;
+        if (vocab == null and o.make_vocab) vocab = try makeVocab(io, a, tok, cfg.vocab_size);
     }
     var hot_layers: []const hot.Layer = &.{};
     if (o.ple_rows != null) if (o.ple_hot) |n| {

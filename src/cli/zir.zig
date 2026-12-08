@@ -13,7 +13,8 @@ const usage =
     \\       zn zir sign --key FILE DIR
     \\       zn zir keygen FILE
     \\       zn zir publish --repo ID [--variant NAME] [--private] [--yes] DIR
-    \\  build: PLE q8g32 with 1% hot rows BF16 by default; --mtp FILE takes FILE.vocab too.
+    \\  build: PLE q8g32 with 1% hot rows BF16 by default; --mtp FILE takes FILE.vocab, else
+    \\  makes the draft vocabulary as gen does.
     \\  verify re-hashes every shard, checks the signature (manifest.json.sig) against the keys
     \\  built into zn and writes the stamp loading checks. --allow-unsigned: a local build.
     \\  keygen writes a private key (0600; keep it out of any repository); sign signs DIR.
@@ -33,7 +34,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 }
 
 fn build(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    var o: zir.build.Options = .{ .model_dir = "", .experts = "", .out_dir = "", .ple_rows = .q8g32, .ple_hot = zir.hot.auto };
+    var o: zir.build.Options = .{ .model_dir = "", .experts = "", .out_dir = "", .ple_rows = .q8g32, .ple_hot = zir.hot.auto, .make_vocab = true };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -73,7 +74,7 @@ fn build(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std
     for (zir.manifest.components, s.comp_bytes) |k, b| {
         if (b > 0) try out.print("  {s:<10} {d:>8.2} GiB\n", .{ k[0], gib(b) });
     }
-    try out.print("{d} shards, {d:.2} GiB in {s}\nNext: zn zir sign --key KEY {s}, or zn zir verify --allow-unsigned {s}\n", .{ s.shards, gib(s.bytes), o.out_dir, o.out_dir, o.out_dir });
+    try out.print("{d} shards, {d:.2} GiB in {s}\nNext: zn zir verify --allow-unsigned {s} (before signing: once signed, verify needs the key built into zn)\n", .{ s.shards, gib(s.bytes), o.out_dir, o.out_dir });
     try out.flush();
     return 0;
 }

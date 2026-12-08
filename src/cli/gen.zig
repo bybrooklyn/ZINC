@@ -279,7 +279,7 @@ pub const Mtp = struct {
         const mount = @import("../zir/mount.zig");
         const pkg = mount.isPackage(io, path);
         if (pkg) {
-            self.ckpt = try mount.open(io, gpa, path);
+            self.ckpt = try mount.openOnly(io, gpa, path, "mtp");
             if (!mount.present(&self.ckpt.?, "mtp")) return error.NoMtpComponent;
         } else {
             self.ckpt = engine.Checkpoint.init(gpa);

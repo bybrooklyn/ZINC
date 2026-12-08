@@ -45,6 +45,12 @@ pub fn draftVocab(gpa: std.mem.Allocator, ck: *const Checkpoint, vocab: usize) !
 
 /// Open the package in `dir`. Its stamp must match (`zn zir verify` writes it).
 pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
+    return openOnly(io, gpa, dir, null);
+}
+
+/// `open`, with only component `only` (the MTP head beside a model already loaded: its
+/// experts are not mapped or copied twice).
+pub fn openOnly(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, only: ?[]const u8) !Checkpoint {
     var pkg = try zv.open(io, gpa, dir);
     defer pkg.deinit();
     const m = pkg.manifest();
@@ -64,6 +70,7 @@ pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
     var sh: Shards = .{ .io = io, .ck = &ck, .dir = dir, .m = m, .maps = maps, .seen = seen };
     for (m.components, 0..) |c, ci| for (c.entries) |*e| {
         if (!stamp.has(set, ci)) break; // optional and not installed: its features are off
+        if (only) |o| if (!std.mem.eql(u8, o, c.name)) break;
         const name = try a.dupe(u8, e.name);
         switch (e.kind) {
             .file => try ck.files.put(a, name, try sh.bytes(e.parts[0])),
