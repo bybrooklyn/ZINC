@@ -32,5 +32,7 @@ test "get follows redirects, caps the size, gives up on a server that never answ
     try testing.expectError(error.Timeout, web.get(a, testing.io, s.url(&b, "/slow"), slow));
     // without the test override, loopback is refused
     try testing.expectError(error.PrivateAddress, web.get(a, testing.io, s.url(&b, "/page"), .{}));
+    // a name that passed the check but connects to loopback (DNS rebinding) is refused too
+    try testing.expectError(error.PrivateAddress, web.get(a, testing.io, s.url(&b, "/page"), .{ .name_check = false }));
     try testing.expectError(error.UnsupportedScheme, web.get(a, testing.io, "file:///etc/passwd", o));
 }

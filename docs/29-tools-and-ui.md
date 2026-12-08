@@ -88,8 +88,8 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   under 24k tokens (about bytes/4), else a note pointing at search_files (BM25 over ~1.5 KB
   chunks) and read_file. Archives unpack into the workspace.
 - fetch_url/web_search: http(s) only; loopback, private, link-local, CGNAT/Tailscale and ULA
-  addresses refused (checked per redirect hop; a DNS answer could still change between check and
-  connect), 15 s deadline, 4 MiB cap, User-Agent `Mozilla/5.0 (compatible; zinc-tools/1.0)`.
+  addresses refused (checked per redirect hop, by name and again on the connected socket's peer,
+  before the request goes out), 15 s deadline, 4 MiB cap, User-Agent `Mozilla/5.0 (compatible; zinc-tools/1.0)`.
 - For the conversations API: `agent.chatTurn(alloc, cfg, .{ .body, .conversation, .attachments,
   .fd }, sink) !loop.Outcome` with the model held (`http.lockModel`/`unlockModel`). The Outcome
   has content, reasoning, steps, client_calls, ids (the conversation's tokens), finish().

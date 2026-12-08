@@ -12,6 +12,8 @@ pub const Options = struct {
     search_url: []const u8 = "https://html.duckduckgo.com/html/?q=",
     /// Tests: let the fake server on loopback through.
     allow_private: bool = false,
+    /// Tests: false skips the check by name (a DNS answer that changed after it).
+    name_check: bool = true,
 };
 
 pub const Page = struct {
@@ -51,7 +53,7 @@ fn fetch(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options) !Pag
         const uri = std.Uri.parse(cur) catch return error.BadUrl;
         if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) return error.UnsupportedScheme;
         const host = try (uri.host orelse return error.BadUrl).toRawMaybeAlloc(arena);
-        if (!o.allow_private) try checkHost(io, host);
+        if (!o.allow_private and o.name_check) try checkHost(io, host);
         var req = try client.request(.GET, uri, .{
             .redirect_behavior = .unhandled,
             .keep_alive = false,
@@ -59,6 +61,8 @@ fn fetch(arena: std.mem.Allocator, io: std.Io, url: []const u8, o: Options) !Pag
             .extra_headers = &.{.{ .name = "Accept", .value = "text/html,application/xhtml+xml,application/pdf,text/plain;q=0.9,*/*;q=0.5" }},
         });
         defer req.deinit();
+        // the address connected to: the name was resolved again (DNS rebinding)
+        if (!o.allow_private) try checkPeer(req.connection.?.stream_reader.stream.socket.handle);
         try req.sendBodiless();
         var resp = try req.receiveHead(&.{});
         const status: u16 = @backingInt(resp.head.status);
@@ -119,6 +123,17 @@ pub fn checkHost(io: std.Io, host: []const u8) !void {
         else => {},
     } else |_| {}
     if (!any) return error.UnknownHostName;
+}
+
+/// The connected socket's peer, by the same rules (fails closed).
+fn checkPeer(fd: std.c.fd_t) !void {
+    var ss: std.c.sockaddr.storage = undefined;
+    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
+    if (std.c.getpeername(fd, @ptrCast(&ss), &len) != 0) return error.PrivateAddress;
+    const fam = @as(*const std.c.sockaddr, @ptrCast(&ss)).family;
+    if (fam == std.c.AF.INET) return check4(@bitCast(@as(*const std.c.sockaddr.in, @ptrCast(&ss)).addr));
+    if (fam == std.c.AF.INET6) return checkIp(.{ .ip6 = .{ .port = 0, .bytes = @as(*const std.c.sockaddr.in6, @ptrCast(&ss)).addr } });
+    return error.PrivateAddress;
 }
 
 pub fn checkIp(ip: net.IpAddress) !void {
