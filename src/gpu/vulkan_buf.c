@@ -46,6 +46,14 @@ static void drop_buf(Buf *b) {
     vkFreeMemory(dev, b->mem, NULL);
 }
 
+/* b's buffer and memory freed, its entry removed */
+static void remove_buf(Buf *b) {
+    drop_buf(b);
+    used_bytes -= b->size;
+    memmove(b, b + 1, (nbufs - (size_t)(b - bufs) - 1) * sizeof *b);
+    nbufs--;
+}
+
 static void add_buf(Buf b) {
     if (nbufs == capbufs) {
         capbufs = capbufs ? 2 * capbufs : 64;
@@ -72,17 +80,15 @@ uint64_t zinc_vk_buf_alloc(size_t bytes) {
     return p;
 }
 
+static bool idle_locked(void);
+
+/* as cuMemFree: work queued or recorded before it may still use the buffer, so it runs first */
 void zinc_vk_buf_free(uint64_t p) {
     if (!p) return;
     lock(&mu);
+    idle_locked();
     Buf *b = find(p);
-    if (b && b->addr == p) {
-        drop_buf(b);
-        used_bytes -= b->size;
-        size_t i = (size_t)(b - bufs);
-        memmove(b, b + 1, (nbufs - i - 1) * sizeof *b);
-        nbufs--;
-    }
+    if (b && b->addr == p) remove_buf(b);
     unlock(&mu);
 }
 
@@ -101,7 +107,8 @@ typedef struct {
     Buf stage;
     uint64_t stage_used;
 } Stream;
-static Stream *def;
+static Stream *def, **streams; /* the default stream; every live one (frees wait for them) */
+static int nstreams;
 
 static Stream *st(void *s) { return s ? (Stream *)s : def; }
 
@@ -184,7 +191,14 @@ static bool sync_locked(Stream *s) {
     return ok;
 }
 
-void *zinc_vk_stream_create(void) {
+/* every stream's work submitted and done (mu held, released while waiting) */
+static bool idle_locked(void) {
+    bool ok = true;
+    for (int i = 0; i < nstreams; i++) ok = sync_locked(streams[i]) && ok;
+    return ok;
+}
+
+static Stream *stream_new(void) {
     if (!dev) return NULL;
     Stream *s = calloc(1, sizeof *s);
     s->rec = -1;
@@ -197,6 +211,15 @@ void *zinc_vk_stream_create(void) {
     ai.commandPool = s->pool;
     if (vkAllocateCommandBuffers(dev, &ai, cbs) != 0) return free(s), NULL;
     for (int i = 0; i < NCB; i++) s->ring[i].cb = cbs[i];
+    streams = realloc(streams, (size_t)(nstreams + 1) * sizeof *streams);
+    streams[nstreams++] = s;
+    return s;
+}
+
+void *zinc_vk_stream_create(void) {
+    lock(&mu);
+    Stream *s = stream_new();
+    unlock(&mu);
     return s;
 }
 
@@ -208,9 +231,20 @@ bool zinc_vk_stream_sync(void *sp) {
     return ok;
 }
 
-/* the pool, semaphore and buffers stay (a few KB): streams are made rarely */
+/* its work done, then its staging buffer and command buffers go; the timeline semaphore
+ * stays, as events recorded on the stream may still be waited on */
 void zinc_vk_stream_destroy(void *sp) {
-    if (sp && sp != def) zinc_vk_stream_sync(sp);
+    Stream *s = sp;
+    if (!s || s == def || !dev) return;
+    lock(&mu);
+    sync_locked(s);
+    for (int i = 0; i < nstreams; i++)
+        if (streams[i] == s) streams[i] = streams[--nstreams];
+    Buf *b = s->stage.size ? find(s->stage.addr) : NULL;
+    if (b) remove_buf(b);
+    vkDestroyCommandPool(dev, s->pool, NULL);
+    unlock(&mu);
+    free(s);
 }
 
 /* ---- events: a point on a stream's timeline; timed ones also write a timestamp ---- */

@@ -39,6 +39,7 @@ typedef const void *A; /* allocation callbacks (always NULL) */
     X(VkResult, vkCreatePipelineLayout, (VkDevice, const VkPipelineLayoutCreateInfo *, A, VkPipelineLayout *))         \
     X(VkResult, vkCreateComputePipelines, (VkDevice, uint64_t, uint32_t, const VkComputePipelineCreateInfo *, A, VkPipeline *)) \
     X(VkResult, vkCreateCommandPool, (VkDevice, const VkCommandPoolCreateInfo *, A, VkCommandPool *))                  \
+    X(void, vkDestroyCommandPool, (VkDevice, VkCommandPool, A))                                                        \
     X(VkResult, vkAllocateCommandBuffers, (VkDevice, const VkCommandBufferAllocateInfo *, CB *))                       \
     X(VkResult, vkBeginCommandBuffer, (CB, const VkCommandBufferBeginInfo *))                                          \
     X(VkResult, vkEndCommandBuffer, (CB))                                                                              \
@@ -284,7 +285,7 @@ bool zinc_vk_init(int ordinal) {
                 cur = ordinal;
                 if (getenv("ZINC_VK_EAGER")) eager = atoi(getenv("ZINC_VK_EAGER"));
                 if (eager <= 0) eager = 1 << 30;
-                def = zinc_vk_stream_create();
+                def = stream_new();
                 ok = def != NULL;
             }
         }

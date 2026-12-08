@@ -53,6 +53,7 @@ bool zinc_vk_host_register(void *ptr, size_t bytes) {
 
 void zinc_vk_host_unregister(void *ptr) {
     lock(&mu);
+    idle_locked(); /* (copies from it may be queued) */
     drop_hosts((uintptr_t)ptr);
     unlock(&mu);
 }
@@ -91,13 +92,7 @@ static bool stage_room(Stream *s, uint64_t want) {
     if (cap - s->stage_used >= want && cap) return true;
     if (s->stage_used && !sync_locked(s)) return false;
     if (cap >= want || cap >= STAGE_MAX) return true;
-    if (cap) {
-        Buf *b = find(s->stage.addr);
-        used_bytes -= b->size;
-        drop_buf(b);
-        memmove(b, b + 1, (nbufs - (size_t)(b - bufs) - 1) * sizeof *b);
-        nbufs--;
-    }
+    if (cap) remove_buf(find(s->stage.addr));
     uint64_t sz = want < (4 << 20) ? (4 << 20) : want > STAGE_MAX ? STAGE_MAX : want;
     if (!make_buf(sz, true, &s->stage)) return memset(&s->stage, 0, sizeof s->stage), false;
     add_buf(s->stage);

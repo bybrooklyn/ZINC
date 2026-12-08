@@ -100,6 +100,7 @@ pub const GpuKernels = struct {
 
 test "GPU per-gen PTX: live RTX 3070 Ti tests sm80_ampere + sm75_turing + sm61_pascal" {
     if (hal.metal or !hal.Backend.init(0)) return;
+    if (hal.vulkan()) return; // (PTX by generation: CUDA's only)
     defer hal.Backend.shutdown();
     if (hal.hip) return @import("../testkit.zig").skip("PTX only", .{});
 
