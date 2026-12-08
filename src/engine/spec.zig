@@ -13,8 +13,8 @@ pub const Drafter = struct {
     mark: ?*const fn (ctx: *anyopaque) void = null,
     /// Feedback from a verifier round that received a proposal.
     observe: ?*const fn (ctx: *anyopaque, accepted: usize, drafted: usize) void = null,
-    /// A block drafter (DFlash2): accept's rows are the target's taps (State.taps, taps.zig)
-    /// instead of its final streams, and a proposal costs the same at any depth.
+    /// A block drafter (DFlash2): accept reads the target's taps of the tokens (State.taps,
+    /// taps.zig, its own), not the final streams, and a proposal costs the same at any depth.
     taps: bool = false,
 };
 

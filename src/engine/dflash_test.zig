@@ -23,6 +23,14 @@ fn tinyDrafter(arena: std.mem.Allocator, model: *const model_zig.Model) !*dflash
     return dflash.DFlash.fromCheckpoint(testing.allocator, json, ck, model.embed, model.lm_head, model.layers.len);
 }
 
+/// toks into df's context from given taps rows (as a pass that fed them leaves its taps).
+fn feed(df: *dflash.DFlash, toks: []const u32, rows: []const f32) !void {
+    try df.taps.ensure(toks.len);
+    @memcpy(df.taps.rows[0..rows.len], rows);
+    const d = df.drafter();
+    d.accept.?(d.ctx, toks, &.{});
+}
+
 /// The block's heads after `anchor` at position p, copied.
 const Heads = struct {
     cand: []u32,
@@ -61,7 +69,7 @@ fn teacherForced(a: std.mem.Allocator, model: *const model_zig.Model, df: *dflas
     }
     const d = df.drafter();
     d.prompt.?(d.ctx, &.{}, false);
-    d.accept.?(d.ctx, history[0..n], rows);
+    try feed(df, history[0..n], rows);
     return Heads.of(a, df, anchor, n);
 }
 
@@ -149,10 +157,7 @@ test "the DFlash2 drafter on the GPU (BF16 weights) matches the CPU one, across 
     // commits of 4, then 1, then 6 positions: the window of 6 wraps the ring
     var at: usize = 2;
     for ([_]usize{ 4, 1, 6 }) |n| {
-        for ([_]*dflash.DFlash{ cpu, dev }) |df| {
-            const d = df.drafter();
-            d.accept.?(d.ctx, toks[at..][0..n], rows[at * W ..][0 .. n * W]);
-        }
+        for ([_]*dflash.DFlash{ cpu, dev }) |df| try feed(df, toks[at..][0..n], rows[at * W ..][0 .. n * W]);
         at += n;
         const anchor = toks[at];
         try Heads.expectNear(try Heads.of(a, cpu, anchor, at), try Heads.of(a, dev, anchor, at), 2e-3);

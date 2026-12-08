@@ -270,7 +270,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         }
         if (st.taps) |tp| try tp.fetch(gpu, n);
         try gpu.get(ch.streams[0 .. n * H4], b.streams);
-        if (sink) |s| s.put(chunk, if (st.taps) |tp| tp.rows[0 .. n * tp.width()] else ch.streams[0 .. n * H4]);
+        if (sink) |s| s.put(chunk, ch.streams[0 .. n * H4]);
         st.streams = row(ch.streams, n - 1, H4);
         hyper.pre(c, st, &m.mixer, st.x[0..H], null);
         @memcpy(own, st.streams);

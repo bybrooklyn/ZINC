@@ -143,7 +143,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
         if (st.taps) |tp| try tp.ensure(n);
         try layers(m, st, &ch, chunk, p0);
         if (streams) |out| @memcpy(out[done * H4 ..][0 .. n * H4], ch.streams[0 .. n * H4]);
-        if (sink) |s| s.put(chunk, if (st.taps) |tp| tp.rows[0 .. n * tp.width()] else ch.streams[0 .. n * H4]);
+        if (sink) |s| s.put(chunk, ch.streams[0 .. n * H4]);
         st.streams = row(ch.streams, n - 1, H4);
         if (logits) |all| {
             pre(c, st, &m.mixer, &ch, n, false);

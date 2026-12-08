@@ -476,7 +476,7 @@ pub const Model = struct {
             var out: ?[]const f32 = null;
             for (tokens, 0..) |*t, i| {
                 out = try self.stepWithOutput(st, t.*, want_logits and i + 1 == tokens.len, output);
-                if (sink) |s| s.put(t[0..1], if (st.taps) |tp| tp.rows[0..tp.width()] else st.streams);
+                if (sink) |s| s.put(t[0..1], st.streams);
             }
             return out;
         }

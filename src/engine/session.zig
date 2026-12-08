@@ -483,17 +483,9 @@ pub const Session = struct {
             self.st.decode_profile = self.decode_profile;
             logits = (try self.model.stepWithOutput(&self.st, next, true, self.output)).?;
             try self.history.append(self.gpa, next);
-            if (drafter) |d| if (d.accept) |accept| accept(d.ctx, &.{next}, self.drafterRows(d, 1, self.st.streams));
+            if (drafter) |d| if (d.accept) |accept| accept(d.ctx, &.{next}, self.st.streams);
         }
         return produced;
-    }
-
-    /// What a stream-fed drafter takes for n tokens just fed: the target's taps (a block
-    /// drafter), else their final streams (`streams`).
-    fn drafterRows(self: *const Session, d: spec.Drafter, n: usize, streams: []const f32) []const f32 {
-        if (!d.taps) return streams;
-        const tp = self.st.taps.?;
-        return tp.rows[0 .. n * tp.width()];
     }
 
     pub fn specOptions(self: *Session) ?spec.Options {
@@ -658,7 +650,7 @@ pub const Session = struct {
             const feed_start = Gpu.now();
             if (d.accept) |accept| {
                 const clock = HeadClock.start(self);
-                accept(d.ctx, tokens[0..round.consumed], if (d.taps) self.drafterRows(d, round.consumed, &.{}) else rows[0 .. round.consumed * self.st.streams.len]);
+                accept(d.ctx, tokens[0..round.consumed], if (rows.len > 0) rows[0 .. round.consumed * self.st.streams.len] else &.{});
                 _ = clock.stop(self);
             }
             // the head's feed is part of a round's time (plain rounds feed it too)
