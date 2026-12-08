@@ -244,7 +244,7 @@ pub const Session = struct {
             try self.history.appendSlice(self.gpa, prompt[0..shared.?.len]);
             start = shared.?.len;
             kept = false;
-            self.prefixes.?.hits += 1;
+            self.prefixes.?.hit(shared.?);
         } else if (snap_len > 0 and blk: {
             try self.snap.?.restore(&self.st);
             self.img_hashes.shrinkRetainingCapacity(self.st.spans.items.len);

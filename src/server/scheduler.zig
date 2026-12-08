@@ -460,7 +460,9 @@ pub const Scheduler = struct {
 
     /// Figures as JSON fields (no braces), for /health. Read without the scheduler's lock.
     pub fn report(s: *Scheduler, alloc: std.mem.Allocator) ![]u8 {
-        return std.fmt.allocPrint(alloc, "\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"budget\":{d},\"hits\":{d},\"puts\":{d},\"evictions\":{d},\"too_large\":{d}}}", .{ s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, s.cache.entries.items.len, s.cache.held, s.cache.budget, s.cache.hits, s.cache.puts, s.cache.evictions, s.cache.rejected });
+        const pc = try s.cache.json(alloc);
+        defer alloc.free(pc);
+        return std.fmt.allocPrint(alloc, "\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},{s}", .{ s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, pc });
     }
 };
 

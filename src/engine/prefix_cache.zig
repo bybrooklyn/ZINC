@@ -1,7 +1,8 @@
 //! States at the end of prompt prefixes that conversations share (an agent's system prompt
 //! and tool list), for every slot: a new conversation whose prompt starts with one restores
 //! it instead of prefilling it. GDN state is a copy at that position; KV pages are forks
-//! (refcounted, kv/pages.zig). Least recently used entries go past the byte budget.
+//! (refcounted, kv/pages.zig), counted once however many entries share them. Past the
+//! byte budget, entries never restored go first, then the least recently used.
 const std = @import("std");
 const State = @import("state.zig").State;
 const Snapshot = @import("snapshot.zig").Snapshot;
@@ -14,6 +15,7 @@ pub const Entry = struct {
     bytes: usize,
     used: u64,
     len: usize,
+    uses: u64 = 0, // restores
 };
 
 /// Where a chat prompt's shareable prefixes end (0: none): after its first turn (the
@@ -76,6 +78,17 @@ pub const Cache = struct {
         return best;
     }
 
+    /// Its figures as a JSON field, for /health. Read without a lock.
+    pub fn json(c: *const Cache, alloc: std.mem.Allocator) ![]u8 {
+        return std.fmt.allocPrint(alloc, "\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"budget\":{d},\"hits\":{d},\"puts\":{d},\"evictions\":{d},\"too_large\":{d}}}", .{ c.entries.items.len, c.held, c.budget, c.hits, c.puts, c.evictions, c.rejected });
+    }
+
+    /// e was restored.
+    pub fn hit(c: *Cache, e: *Entry) void {
+        c.hits += 1;
+        e.uses += 1;
+    }
+
     /// Keep st's state as the end of `tokens` (st.pos == tokens.len), unless held already.
     pub fn put(c: *Cache, st: *State, tokens: []const u32) !void {
         std.debug.assert(st.pos == tokens.len);
@@ -99,20 +112,38 @@ pub const Cache = struct {
             return error.TooLarge;
         }
         try c.entries.append(c.gpa, e);
-        c.held += e.bytes;
         c.puts += 1;
-        while (c.held > c.budget) c.evict();
+        c.recount();
+        while (c.held > c.budget and c.entries.items.len > 1) c.evict(e);
     }
 
-    fn evict(c: *Cache) void {
-        var at: usize = 0;
-        for (c.entries.items, 0..) |e, i| if (e.used < c.entries.items[at].used) {
-            at = i;
+    /// Drop one entry other than `keep`: never restored first, then least recently used.
+    fn evict(c: *Cache, keep: *Entry) void {
+        var at: ?usize = null;
+        for (c.entries.items, 0..) |e, i| if (e != keep) {
+            const b = if (at) |j| c.entries.items[j] else e;
+            const first = if ((e.uses > 0) != (b.uses > 0)) b.uses > 0 else e.used < b.used;
+            if (at == null or first) at = i;
         };
-        const e = c.entries.swapRemove(at);
-        c.held -= e.bytes;
+        const e = c.entries.swapRemove(at.?);
         c.evictions += 1;
         c.drop(e);
+        c.recount();
+    }
+
+    /// held: the copies plus every KV page, each once.
+    fn recount(c: *Cache) void {
+        var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
+        defer seen.deinit(c.gpa);
+        var n: usize = 0;
+        for (c.entries.items) |e| {
+            n += e.snap.copy_bytes;
+            for (e.snap.layers) |l| if (l.kv) |kv| for (kv) |r| for (r.pages.items) |p| {
+                const g = seen.getOrPut(c.gpa, @intFromPtr(p)) catch null;
+                if (g == null or !g.?.found_existing) n += r.pageBytes();
+            };
+        }
+        c.held = n;
     }
 };
 
@@ -129,7 +160,7 @@ const testing = std.testing;
 const testdata = @import("testdata.zig");
 const model_zig = @import("model.zig");
 
-test "prefix cache: a longest proper prefix restores, LRU entries go past the budget" {
+test "prefix cache: a longest proper prefix restores; past the budget unrestored entries go first" {
     const gpa = testing.allocator;
     var ckpt = model_zig.Checkpoint.init(gpa);
     defer ckpt.deinit();
@@ -145,11 +176,13 @@ test "prefix cache: a longest proper prefix restores, LRU entries go past the bu
     defer c.deinit();
     c.min_len = 8;
     try c.put(&st, toks[0..16]);
-    c.budget = c.held * 5 / 2; // room for two entries
+    const one = c.held;
     try c.put(&st, toks[0..16]); // held already
     try testing.expectEqual(@as(u64, 1), c.puts);
     _ = try m.prefill(&st, toks[16..24], false, null);
     try c.put(&st, toks[0..24]);
+    // shared KV pages count once: the second entry adds less than the first
+    try testing.expect(c.held - one < one);
     try testing.expectEqual(@as(usize, 24), c.match(&toks, &.{}).?.len);
     try testing.expectEqual(@as(usize, 16), c.match(toks[0..20], &.{}).?.len);
     try testing.expect(c.match(toks[0..16], &.{}) == null); // not a proper prefix
@@ -166,12 +199,15 @@ test "prefix cache: a longest proper prefix restores, LRU entries go past the bu
     defer gpa.free(want);
     const got = (try m.prefill(&a, toks[24..30], true, null)).?;
     for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4);
-    // the budget: older entries go, the newest stays
+    // the budget: entries never restored go first (the 16 was, the 24 not), the newest stays
+    c.hit(c.match(toks[0..20], &.{}).?);
     _ = try m.prefill(&st, toks[30..36], false, null);
+    c.budget = c.held + (c.held - one) / 2; // no room for a third
     try c.put(&st, toks[0..36]);
     try testing.expect(c.held <= c.budget);
-    try testing.expect(c.evictions > 0);
+    try testing.expectEqual(@as(u64, 1), c.evictions);
     try testing.expectEqual(@as(usize, 36), c.match(&toks, &.{}).?.len);
+    try testing.expectEqual(@as(usize, 16), c.match(toks[0..30], &.{}).?.len);
 }
 
 test "prefix cache: turn marks end the first and the leading system turns" {
