@@ -184,6 +184,7 @@ pub fn Emitter(comptime Sink: type) type {
             defer item.deinit(self.alloc);
             try item.print(self.alloc, "{{\"type\":\"function_call\",\"id\":\"{s}\",\"call_id\":\"call_{x}_{d}\",\"name\":{s}{s},\"arguments\":{s},\"status\":\"completed\"}}", .{ id, self.id, self.calls, n, nsj.items, args });
             self.calls += 1;
+            @import("reqlog.zig").tool();
             var b: std.ArrayList(u8) = .empty;
             defer b.deinit(self.alloc);
             try b.print(self.alloc, "\"item_id\":\"{s}\",\"output_index\":{d},\"arguments\":{s}", .{ id, self.n_items, args });

@@ -128,4 +128,5 @@ test {
     _ = @import("eval/tests.zig");
     _ = @import("sys/ui.zig");
     _ = @import("cli/startup_ui.zig");
+    _ = @import("server/reqlog.zig");
 }

@@ -515,6 +515,7 @@ fn formatOpenAiSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []con
                     var buf: [256]u8 = undefined;
                     const head = std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_zinc_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ self.tool_idx, self.tool_idx }) catch return;
                     self.tool_idx += 1;
+                    reqlog.tool();
                     try self.out.appendSlice(self.alloc, head);
                     try appendJsonEscaped(self.alloc, &self.out, tc.name);
                     try self.out.appendSlice(self.alloc, "\",\"arguments\":\"");
@@ -580,6 +581,7 @@ fn formatAnthropicSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []
                     self.block_idx += 1;
                 },
                 .tool_call => {
+                    if (!self.saw_tool) reqlog.tool();
                     self.saw_tool = true;
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
                     defer tc.deinit(self.alloc);
@@ -654,6 +656,7 @@ test "wantsStream reads the top-level stream field only" {
 }
 
 const sampler = @import("../tok/sampler.zig");
+const reqlog = @import("reqlog.zig");
 
 pub const ReqGenParams = struct {
     max_tokens: usize,
@@ -1298,12 +1301,13 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             const active = try constrain(alloc, cfg, lm, tok, api, req_root, prompt.thinking);
             defer unconstrain(alloc, lm, active);
             const stop_id = tok.special_to_id.get("<|im_end|>");
-            if (api == .openai) lm.generation_usage = &measurements;
+            lm.generation_usage = &measurements;
             defer lm.generation_usage = null;
             const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample, tok, gp.stops);
             defer alloc.free(gen_ids);
             usage = .{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = gen_ids.len, .truncated = lm.truncated };
             cached = ChatTimings.cachedOf(lm);
+            logUsage(measurements, prompt.ids.len, lm);
             reply_truncated = lm.truncated;
             const text = try tok.decode(alloc, gen_ids);
             errdefer alloc.free(text);
@@ -1436,12 +1440,23 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
     defer live.filt.deinit(alloc);
     defer live.safe.deinit(alloc);
     try live.em.begin();
+    var meas: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() };
+    lm.generation_usage = &meas;
+    defer lm.generation_usage = null;
+    defer logUsage(meas, prompt.ids.len, lm);
     const produced = try lm.generateStream(alloc, prompt.ids, gp.max_tokens, tok.special_to_id.get("<|im_end|>"), gp.sample, &live, Live.onToken);
     live.em.truncated = lm.truncated;
     try live.dec.feed(live.filt.rest(), &live.em, Em.onEvent);
     try live.dec.flush(&live.em, Em.onEvent);
     const final = try live.em.finish(.{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = produced });
     alloc.free(final);
+}
+
+/// The request line's figures from a reply's usage (reqlog.zig).
+fn logUsage(u: engine.Session.GenerationUsage, total: usize, lm: *const engine.Session) void {
+    const c = ChatTimings.cachedOf(lm);
+    const ms = std.time.ns_per_ms;
+    reqlog.timings(total -| c.reused, c.reused, @as(f64, @floatFromInt(u.prompt_ns)) / ms, u.tokens, @as(f64, @floatFromInt(u.work_ns)) / ms);
 }
 
 /// llama.cpp's timings, plus restored_n/restore_ms (of cache_n, tokens read back from a
@@ -1553,6 +1568,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
                     var hbuf: [256]u8 = undefined;
                     const head = std.fmt.bufPrint(&hbuf, "data: {{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ model_id ++ "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_zinc_{x}_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ self.tool_idx, responses.newId(), self.tool_idx }) catch return;
                     self.tool_idx += 1;
+                    reqlog.tool();
                     try buf.appendSlice(self.alloc, head);
                     try appendJsonEscaped(self.alloc, &buf, tc.name);
                     try buf.appendSlice(self.alloc, "\",\"arguments\":\"");
@@ -1597,6 +1613,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
     lm.generation_usage = &usage;
     defer lm.generation_usage = null;
     defer noteRate(usage);
+    defer logUsage(usage, prompt_ids.len, lm);
     if (lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveCtx.onToken)) |_| {
         reply_truncated = lm.truncated;
     } else |err| {
@@ -1680,6 +1697,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
                 },
                 .tool_call => {
                     try self.close();
+                    if (!self.saw_tool) reqlog.tool();
                     self.saw_tool = true;
                     const tc = try parseToolCallAlloc(self.alloc, ev.data);
                     defer tc.deinit(self.alloc);
@@ -1721,6 +1739,10 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
     defer ctx.filt.deinit(alloc);
     defer ctx.safe.deinit(alloc);
     defer ctx.dec.deinit();
+    var meas: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() };
+    lm.generation_usage = &meas;
+    defer lm.generation_usage = null;
+    defer logUsage(meas, prompt_ids.len, lm);
     const produced = try lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveAnt.onToken);
     reply_truncated = lm.truncated;
     try ctx.dec.feed(ctx.filt.rest(), &ctx, LiveAnt.onEvent);
@@ -2105,6 +2127,13 @@ fn rootSpaIndex(alloc: std.mem.Allocator, io: std.Io, asset: static_ui.Asset) !?
 }
 
 fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
+    reqlog.begin(req);
+    reply_truncated = false;
+    defer reqlog.end(reply_truncated);
+    serveRequestInner(alloc, cfg, req, fd);
+}
+
+fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
     const api = chatApi(req);
     if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent.wants(alloc, cfg, req)) return agent.serve(alloc, cfg, req, fd);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent_api.wants(alloc, cfg, req, api.?)) return agent_api.serve(alloc, cfg, req, fd, api.?);

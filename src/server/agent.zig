@@ -2,6 +2,7 @@
 //! chatTurn is the one entry: request in, events out through a Sink, the turn back.
 const std = @import("std");
 const http = @import("http.zig");
+const reqlog = @import("reqlog.zig");
 const ctx_limit = @import("ctx_limit.zig");
 const grammar_req = @import("../tok/grammar_req.zig");
 const stream_decoder = @import("../tok/stream_decoder.zig");
@@ -294,6 +295,7 @@ fn timingsOf(r: *const loop.Outcome) Timings {
         t.predicted_ms += @as(f64, @floatFromInt(g.work_ns)) / std.time.ns_per_ms;
     }
     zstats.record(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms, t.ttft_ms);
+    reqlog.timings(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms);
     return t;
 }
 
@@ -365,6 +367,7 @@ const Out = struct {
                 try http.appendJsonEscaped(o.alloc, &b, c.arguments);
                 try b.appendSlice(o.alloc, "\"}}]},\"finish_reason\":null}]}\n\n");
                 o.calls += 1;
+                reqlog.tool();
             },
         }
         try http.writeAll(o.fd, b.items);
