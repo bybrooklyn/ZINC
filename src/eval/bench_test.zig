@@ -84,4 +84,18 @@ test "bench: suites scored from fixture data through a scripted client" {
     // full: all three gsm8k ids
     x.o = .{ .quick = false, .only = "gsm8k" };
     try t.expectEqual(@as(usize, 2), (try x.every())[0].n);
+
+    // the real client against a canned HTTP server: one reply for every request
+    const fake = @import("../tools/fake_server.zig");
+    var srv: fake.Server = .{ .sock = undefined, .port = 0, .replies = &.{.{ .path = "/v1/chat/completions", .ctype = "application/json", .body =
+        \\{"choices":[{"message":{"role":"assistant","content":"so\nAnswer: 13"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":5}}
+    }} };
+    try srv.start();
+    defer srv.stop();
+    var c: client.Client = .{ .port = srv.port, .timeout_s = 10 };
+    var y: bench.Ctx(client.Client) = .{ .io = t.io, .a = a, .c = &c, .m = x.m, .dir = dir, .o = .{ .quick = false, .only = "gsm8k" }, .out = &w.writer, .n_ctx = 4096 };
+    const g = (try y.every())[0];
+    try t.expectEqual(@as(usize, 3), g.n);
+    try t.expectEqual(@as(usize, 1), g.pass);
+    try t.expectEqual(@as(usize, 15), g.tokens);
 }
