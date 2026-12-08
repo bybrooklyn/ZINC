@@ -88,7 +88,7 @@ pub fn split(f: *Defer, model: *const Model, st: *const State, li: usize, res: b
 pub fn land(f: *Defer, d: *Dev, li: usize, bp: ?bpx.Layer, xs: []const f32, inj: hal.DevPtr, n: usize) !void {
     if (f.pend) |l| try f.collect(d, l);
     if (!f.on) return;
-    try d.gpu.copy(Dev.off(f.inj, (li % 2) * f.cap * f.hc), inj, n * f.hc);
+    try f.save(d, li, inj, n * f.hc);
     f.owner[li % 2] = li;
     const m = f.stage.n;
     @memcpy(f.w[0..m], f.stage.w[0..m]);

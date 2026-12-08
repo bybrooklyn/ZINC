@@ -28,12 +28,13 @@ pub const Defer = struct {
     cap: usize = 0, // rows the buffers below hold (1 for Dev.step)
     inj: hal.DevPtr = 0, // [2][cap][hc] inject weights saved, by layer parity
     ydev: hal.DevPtr = 0, // [cap][H] the landing sums
-    hy: []f32 = &.{},
+    hy: []f32 = &.{}, // [2][cap][H] by job parity: a put may still read the other half
     ring: hal.HostRing = .{},
     w: []f32 = &.{}, // [jobs] the job's weights (Runner.row: their rows)
     nd: usize = 0,
     nrows: usize = 1, // rows of the pending job
     stage: @import("defer_rows.zig").Stage = .{}, // a round's next job
+    kf: ?hal.Func = null, // k_fetch
     on: bool = false, // this layer defers (split said so)
     pend: ?usize = null, // layer whose experts are out
     due: ?usize = null, // layer whose sum is up, its inject not yet launched
@@ -76,6 +77,7 @@ pub const Defer = struct {
     fn freeBufs(f: *Defer, d: *Dev) void {
         if (f.inj != 0) d.gpu.freeDev(f.inj);
         if (f.ydev != 0) d.gpu.freeDev(f.ydev);
+        d.gpu.hand.unmap(f.ring);
         if (f.ring.host_ptr != null) hal.Backend.freeHostRing(&f.ring) else f.gpa.free(f.hy);
         f.inj = 0;
         f.ydev = 0;
@@ -103,7 +105,8 @@ pub const Defer = struct {
         f.freeBufs(d);
         f.inj = try d.gpu.allocF32(2 * n * c.hc_count);
         f.ydev = try d.gpu.allocF32(n * c.hidden_size);
-        f.hy = try devstep.hostBuf(f.gpa, &f.ring, n * c.hidden_size);
+        f.hy = try devstep.hostBuf(f.gpa, &f.ring, 2 * n * c.hidden_size);
+        d.gpu.hand.map(f.ring); // the sums go up by kernel, inside the segment
         if (f.w.len < n * max_n) {
             f.gpa.free(f.w);
             f.w = &.{};
@@ -134,7 +137,7 @@ pub const Defer = struct {
     pub fn land(f: *Defer, d: *Dev, li: usize, m: *const Moe, x: []const f32, sel: []const u32, wts: []const f32) !void {
         if (f.pend) |l| try f.collect(d, l);
         if (!f.on) return;
-        try d.gpu.copy(Dev.off(f.inj, (li % 2) * f.cap * f.hc), d.inj, f.hc);
+        try f.save(d, li, d.inj, f.hc);
         f.owner[li % 2] = li;
         @memcpy(f.w[0..wts.len], wts);
         f.nd = wts.len;
@@ -145,14 +148,25 @@ pub const Defer = struct {
         if (f.same_layer) try f.collect(d, li);
     }
 
+    /// Layer li's inject weights (n floats at src) kept by a kernel in the segment.
+    pub fn save(f: *Defer, d: *Dev, li: usize, src: hal.DevPtr, n: usize) !void {
+        if (f.kf == null) f.kf = try d.gpu.func("k_fetch");
+        var s = src;
+        var dst = Dev.off(f.inj, (li % 2) * f.cap * f.hc);
+        var nn: u32 = @intCast(n);
+        var p = [_]?*anyopaque{ &s, &dst, &nn };
+        try d.gpu.launch(f.kf.?, .{ (nn + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+    }
+
     /// The pending job's sums, each row's in job order, up to ydev; due at layer l's end.
     pub fn collect(f: *Defer, d: *Dev, l: usize) !void {
         const r = f.run.?;
         r.join();
         const H = r.H;
-        @memset(f.hy[0 .. f.nrows * H], 0);
-        for (f.w[0..f.nd], r.row[0..f.nd], 0..) |w, x, i| axpy(w, r.ys[i * H ..][0..H], f.hy[x * H ..][0..H]);
-        try d.gpu.put(f.ydev, f.hy[0 .. f.nrows * H]);
+        const hy = f.hy[(l % 2) * f.cap * H ..][0 .. f.nrows * H];
+        @memset(hy, 0);
+        for (f.w[0..f.nd], r.row[0..f.nd], 0..) |w, x, i| axpy(w, r.ys[i * H ..][0..H], hy[x * H ..][0..H]);
+        try d.gpu.put(f.ydev, hy);
         f.pend = null;
         f.due = l;
     }
