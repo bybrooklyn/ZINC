@@ -17,6 +17,8 @@ const shutdown = @import("../sys/shutdown.zig");
 const conv_tools = @import("conv_tools.zig");
 const tools_mod = @import("../tools/tools.zig");
 const agent = @import("agent.zig");
+const sys_prompt = @import("sys_prompt.zig");
+const prompt_srv = @import("prompt_srv.zig");
 
 pub const Kind = enum { message, regenerate };
 
@@ -237,8 +239,12 @@ const Gen = struct {
 };
 
 /// Turn settings: the saved /zinc/settings under the request's `settings`.
-const TurnSettings = struct {
-    instructions: []const u8,
+pub const TurnSettings = struct {
+    prompt: sys_prompt.Options = .{},
+    /// The system turns made from `prompt` (prompt_srv.forChat): the stable text, then the
+    /// runtime block, dated by the conversation's start so each turn extends the last.
+    system: []const u8 = "",
+    runtime: []const u8 = "",
     thinking: []const u8,
     temperature: ?f64 = null,
     top_p: ?f64 = null,
@@ -247,7 +253,7 @@ const TurnSettings = struct {
     max_tokens: ?i64 = null,
     tools: bool = true,
     tool_choice: ?[]const u8 = null,
-    /// The web UI's rich answers: rich.zig's section after the instructions.
+    /// The web UI's rich answers: rich.zig's section after the stable text, before the runtime block.
     rich: bool = false,
 };
 
@@ -256,7 +262,7 @@ fn effortName(thinking: []const u8) []const u8 {
 }
 
 /// The OpenAI request for `msgs` (+ `extra` user text, for titles).
-fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra: ?[]const u8) ![]u8 {
+pub fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra: ?[]const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     var j: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .emit_null_optional_fields = false } };
     try j.beginObject();
@@ -268,8 +274,9 @@ fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra
     };
     try j.objectField("messages");
     try j.beginArray();
-    if (s.instructions.len > 0) try j.write(.{ .role = "system", .content = s.instructions });
+    if (s.system.len > 0) try j.write(.{ .role = "system", .content = s.system });
     if (s.rich) try j.write(.{ .role = "system", .content = @import("rich.zig").text });
+    if (s.runtime.len > 0) try j.write(.{ .role = "system", .content = s.runtime });
     for (msgs) |m| {
         const role = cs.str(m.object, "role") orelse continue;
         if (!std.mem.eql(u8, role, "user") and !std.mem.eql(u8, role, "assistant") and !std.mem.eql(u8, role, "system")) continue;
@@ -285,10 +292,10 @@ fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra
 
 fn settingsFor(a: std.mem.Allocator, cfg: http.ServerConfig, req_settings: ?Value) TurnSettings {
     const saved: settings_api.Settings = if (cfg.home) |h| settings_api.load(a, cfg.io.?, h) else .{};
-    var s: TurnSettings = .{ .instructions = saved.instructions, .thinking = saved.thinking, .tools = saved.tools.enabled };
+    var s: TurnSettings = .{ .prompt = settings_api.promptOptions(saved), .thinking = saved.thinking, .tools = saved.tools.enabled };
     const o = (req_settings orelse return s);
     if (o != .object) return s;
-    if (cs.str(o.object, "instructions")) |v| s.instructions = v;
+    if (cs.str(o.object, "instructions")) |v| s.prompt.instructions = v;
     if (o.object.get("tools")) |v| if (v == .bool) {
         s.tools = v.bool;
     };
@@ -347,7 +354,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     const body_text = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
     const body = std.json.parseFromSliceLeaky(Value, a, if (body_text.len == 0) "{}" else body_text, .{}) catch return plain(fd, "400 Bad Request", "body must be JSON");
     if (body != .object) return plain(fd, "400 Bad Request", "body must be an object");
-    const s = settingsFor(a, cfg, body.object.get("settings"));
+    var s = settingsFor(a, cfg, body.object.get("settings"));
     var user_id: ?[]const u8 = null;
     switch (kind) {
         .message => {
@@ -366,6 +373,10 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
             if (conv.msgs.items.len == 0) return plain(fd, "400 Bad Request", "nothing to regenerate");
         },
     }
+    const tools_on = s.tools and cfg.tools != null and tools_mod.settings.get().enabled; // as runTurn
+    const parts = try prompt_srv.forChat(a, cfg, s.prompt, tools_on, prompt_srv.startedMs(conv.msgs.items, conv.created));
+    s.system = parts.system;
+    s.runtime = parts.runtime;
 
     var sink: Sink = .{ .fd = fd };
     sink.send(http.sse_headers);
@@ -554,13 +565,15 @@ test "rich answers: a system section only when the turn asks" {
     defer arena.deinit();
     const a = arena.allocator();
     const msgs = [_]Value{try cs.message(a, "m", "user", "hi")};
-    const off = try requestBody(a, &msgs, .{ .instructions = "Be brief.", .thinking = "high" }, null);
-    try std.testing.expectEqualStrings("{\"reasoning_effort\":\"high\",\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"hi\"}]}", off);
-    const on = try requestBody(a, &msgs, .{ .instructions = "Be brief.", .thinking = "high", .rich = true }, null);
+    const off = try requestBody(a, &msgs, .{ .system = "Be brief.", .runtime = "Now.", .thinking = "high" }, null);
+    try std.testing.expectEqualStrings("{\"reasoning_effort\":\"high\",\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"system\",\"content\":\"Now.\"},{\"role\":\"user\",\"content\":\"hi\"}]}", off);
+    // after the stable text (the prefix new chats share), before the runtime block
+    const on = try requestBody(a, &msgs, .{ .system = "Be brief.", .runtime = "Now.", .thinking = "high", .rich = true }, null);
     const v = try std.json.parseFromSliceLeaky(Value, a, on, .{});
     const m = v.object.get("messages").?.array.items;
-    try std.testing.expectEqual(3, m.len);
+    try std.testing.expectEqual(4, m.len);
     try std.testing.expectEqualStrings(@import("rich.zig").text, m[1].object.get("content").?.string);
+    try std.testing.expectEqualStrings("Now.", m[2].object.get("content").?.string);
     const req = try std.json.parseFromSliceLeaky(Value, a, "{\"rich\":true}", .{});
     try std.testing.expect(settingsFor(a, .{}, req).rich);
     try std.testing.expect(!settingsFor(a, .{}, null).rich);

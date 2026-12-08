@@ -361,7 +361,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         gc.done.store(true, .release);
         t.join();
     };
-    const clean = try http.serve(gpa, .{
+    const scfg: http.ServerConfig = .{
         .tools = if (tools_on) &rt else null,
         .io = io,
         .ui_dir = ui_dir,
@@ -394,7 +394,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .home = home,
         .restart = restart,
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
-    }, out);
+        .machine = @import("../server/runtime_info.zig").machine(arena, io, if (gpu != null) gpuFacts(arena) else null) catch "",
+    };
+    const clean = try http.serve(gpa, scfg, out);
     // stopped (sys/shutdown.zig): streams ended at their next token, the queue got 503s;
     // the scheduler and the governor stop, then conversations are saved until a second
     // before the watchdog's forced exit (5 s after the signal)
@@ -470,6 +472,12 @@ test "restart drops the flags the admin page owns" {
     try std.testing.expectEqual(@as(usize, 4), argv.len);
     try std.testing.expectEqualStrings("--port", std.mem.span(argv[2].?));
     try std.testing.expectEqualStrings("9000", std.mem.span(argv[3].?));
+}
+
+/// The GPU serve runs on, for the system prompt's runtime block.
+fn gpuFacts(arena: std.mem.Allocator) ?@import("../server/runtime_info.zig").Gpu {
+    const d = hal.Backend.info() orelse return null;
+    return .{ .name = arena.dupe(u8, d.nameSlice()) catch return null, .vram = d.vram_total };
 }
 
 /// Config "vram_mib": the governor sees at most this much VRAM free (0: no cap).

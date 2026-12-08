@@ -27,6 +27,7 @@ const conv_store = @import("conv_store.zig");
 const conv_api = @import("conv_api.zig");
 const conv_turn = @import("conv_turn.zig");
 const settings_api = @import("settings_api.zig");
+const prompt_srv = @import("prompt_srv.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 const static_ui = @import("static_ui.zig");
@@ -121,6 +122,8 @@ pub const ServerConfig = struct {
     home: ?[]const u8 = null,
     /// POST /zinc/admin/restart (serve re-execs itself); null: 501.
     restart: settings_api.Restart = null,
+    /// This computer for the system prompt's runtime block (runtime_info.machine); "" none.
+    machine: []const u8 = "",
 };
 
 /// Set the request's constraint on `lm`, if it asks for one; `unconstrain` after.
@@ -1446,8 +1449,11 @@ fn zincRoutes(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !?Re
             return try jsonResponse(alloc, .{ .stopped = conv_turn.stop(sp.id) });
         if (try conv_api.handle(a, st, method, target, body)) |r| return .{ .status = r.status, .content_type = r.content_type, .body = try alloc.dupe(u8, r.body) };
     }
-    if (cfg.home) |h| if (try settings_api.handle(a, io, h, method, std.mem.sliceTo(target, '?'), body, cfg.restart)) |r|
+    const path = std.mem.sliceTo(target, '?');
+    if (cfg.home) |h| if (try settings_api.handle(a, io, h, method, path, body, cfg.restart)) |r| {
         return .{ .status = r.status, .content_type = "application/json", .body = try alloc.dupe(u8, r.body) };
+    };
+    if (try prompt_srv.handle(a, cfg, method, path)) |r| return .{ .status = r.status, .content_type = "application/json", .body = try alloc.dupe(u8, r.body) };
     return null;
 }
 
@@ -2204,7 +2210,11 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
     serveRequestInner(alloc, cfg, req, fd);
 }
 
-fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
+fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []const u8, fd: std.c.fd_t) void {
+    // settings prompt.api: Zinc's system prompt before a /v1/chat/completions client's own
+    var pa = std.heap.ArenaAllocator.init(alloc);
+    defer pa.deinit();
+    const req = (prompt_srv.forApi(pa.allocator(), cfg, req_in) catch null) orelse req_in;
     const api = chatApi(req);
     if (api == .openai) if (badParams(alloc, req)) |e| return reportChatFailure(fd, .openai, e, false);
     if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent.wants(alloc, cfg, req)) return agent.serve(alloc, cfg, req, fd);
@@ -3288,6 +3298,9 @@ test {
     _ = @import("scheduler.zig");
     _ = @import("http_sched_test.zig");
     _ = @import("prefix_http_test.zig");
+    _ = @import("sys_prompt.zig");
+    _ = @import("prompt_srv.zig");
+    _ = @import("runtime_info.zig");
     _ = @import("stats.zig");
     _ = @import("ctx_limit.zig");
     _ = @import("setup_web.zig");

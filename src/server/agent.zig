@@ -35,6 +35,8 @@ pub const Request = struct {
     tainted: bool = false,
     /// The stored history `body` came from: its replies' own ids go in (conv_ids.zig).
     msgs: []const Value = &.{},
+    /// Put tools.guard first; false: the body's system prompt has it (ZInC's chats).
+    guard: bool = true,
 };
 
 /// Whether this /v1/chat/completions request runs zn's tools: only when it opts in, with
@@ -90,7 +92,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
         try prefetch.input(a, env, &o, &root, conv, req.attachments, sink);
         const sub = try a.create(tools.tool.Registry);
         sub.* = .{ .gpa = a };
-        list = try withTools(a, rt, &root, sub);
+        list = try withTools(a, rt, &root, sub, req.guard);
         env.reg = sub; // a client tool named like a built-in goes back to the client
     } else { // the app's server-tool entry is its consent: no approvals
         const p = try agent_api.prepare(a, req.api, rt, &root);
@@ -121,11 +123,11 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     return o;
 }
 
-/// The guard first, the built-ins after the request's own tools (a client tool of the same
-/// name wins); a server-tool entry ({"type":"web_search"}) brings web_search and fetch_url
-/// only. Returns the merged list, also put in `root`; `added` gets the built-ins in it.
-fn withTools(a: std.mem.Allocator, rt: *const tools.Runtime, root: *std.json.ObjectMap, added: ?*tools.tool.Registry) ![]Value {
-    try tools.guard.inject(a, root);
+/// The guard first (if `guard`), the built-ins after the request's own tools (a client tool
+/// of the same name wins); a server-tool entry ({"type":"web_search"}) brings web_search and
+/// fetch_url only. Returns the merged list, also put in `root`; `added` gets the built-ins in it.
+fn withTools(a: std.mem.Allocator, rt: *const tools.Runtime, root: *std.json.ObjectMap, added: ?*tools.tool.Registry, guard: bool) ![]Value {
+    if (guard) try tools.guard.inject(a, root);
     const web_only = webSearchOnly(root.*);
     var list: std.ArrayList(Value) = .empty;
     if (root.get("tools")) |t| if (t == .array) for (t.array.items) |x| if (!isWebSearchEntry(x)) try list.append(a, x);
@@ -140,14 +142,14 @@ fn withTools(a: std.mem.Allocator, rt: *const tools.Runtime, root: *std.json.Obj
     return list.items;
 }
 
-/// `body` as chatTurn renders it (guard and tools; no pasted URLs or attachments), for a
-/// prefix that matches its prompts.
+/// A chat's `body` as chatTurn renders it (tools; its system prompt has the guard; no pasted
+/// URLs or attachments), for a prefix that matches its prompts.
 pub fn toolBody(a: std.mem.Allocator, cfg: http.ServerConfig, body: []const u8) ![]const u8 {
     const rt = cfg.tools orelse return body;
     const v = try std.json.parseFromSliceLeaky(Value, a, body, .{});
     if (v != .object) return error.InvalidRequest;
     var root = v.object;
-    _ = try withTools(a, rt, &root, null);
+    _ = try withTools(a, rt, &root, null, false);
     return std.json.Stringify.valueAlloc(a, Value{ .object = root }, .{});
 }
 
@@ -465,7 +467,7 @@ test "a client tool named like a built-in is not run as the built-in" {
     for ([_][]const u8{ "web_search", "fetch_url", "run_code", "read_file" }) |n| try rt.reg.add(.{ .name = n, .description = "", .schema = "{}", .call = T.call });
     var root = (try std.json.parseFromSliceLeaky(Value, a, "{\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"function\":{\"name\":\"run_code\"}}]}", .{})).object;
     var sub: tools.tool.Registry = .{ .gpa = a };
-    _ = try withTools(a, &rt, &root, &sub);
+    _ = try withTools(a, &rt, &root, &sub, true);
     try std.testing.expect(sub.find("web_search") != null and sub.find("fetch_url") != null);
     try std.testing.expect(sub.find("run_code") == null and sub.find("read_file") == null);
 }
