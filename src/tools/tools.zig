@@ -5,6 +5,7 @@ pub const settings = @import("settings.zig");
 pub const approvals = @import("approvals.zig");
 pub const web = @import("web.zig");
 pub const files = @import("files.zig");
+pub const workspace_gc = @import("workspace_gc.zig");
 pub const extract = @import("extract.zig");
 pub const pdf = @import("pdf.zig");
 pub const html = @import("html.zig");

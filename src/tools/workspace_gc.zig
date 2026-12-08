@@ -1,0 +1,135 @@
+//! Retention for stateless /v1 run_code workspaces (`workspaces/chat-<hex>`, one per request
+//! without "zinc_conversation"): older than `max_age_s` go, then the oldest until the rest
+//! fit `cap_bytes`. A workspace named by a stored conversation is never touched.
+const std = @import("std");
+const sf = @import("sandbox_files.zig");
+
+pub const max_age_s: i64 = 7 * 24 * 3600;
+pub const cap_bytes: u64 = 10 << 30;
+pub const prefix = "chat-";
+
+pub const Stats = struct { removed: usize = 0, bytes: u64 = 0, kept: usize = 0 };
+
+const Ws = struct { name: []const u8, bytes: u64, newest_s: i64 };
+
+fn oldestFirst(_: void, x: Ws, y: Ws) bool {
+    return x.newest_s < y.newest_s;
+}
+
+/// One pass over `<data>/workspaces`. `referenced`: conversation ids that own workspaces.
+pub fn sweep(gpa: std.mem.Allocator, io: std.Io, data: []const u8, referenced: []const []const u8, now_s: i64, age_s: i64, cap: u64) !Stats {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try std.fs.path.join(a, &.{ data, "workspaces" });
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch return .{};
+    defer dir.close(io);
+    var list: std.ArrayList(Ws) = .empty;
+    var it = dir.iterate();
+    outer: while (try it.next(io)) |e| {
+        if (e.kind != .directory or !std.mem.startsWith(u8, e.name, prefix)) continue;
+        for (referenced) |r| if (std.mem.eql(u8, r, e.name)) continue :outer;
+        const name = try a.dupe(u8, e.name);
+        const path = try std.fs.path.join(a, &.{ root, name });
+        var cut = false;
+        const snap = sf.snapshotCut(a, io, path, &cut) catch continue;
+        var newest: i96 = (dir.statFile(io, name, .{}) catch continue).mtime.nanoseconds;
+        var vit = snap.valueIterator();
+        while (vit.next()) |v| newest = @max(newest, v.mtime);
+        try list.append(a, .{ .name = name, .bytes = if (cut) std.math.maxInt(u64) / 4 else sf.usage(snap, false), .newest_s = @intCast(@divTrunc(newest, std.time.ns_per_s)) });
+    }
+    std.mem.sort(Ws, list.items, {}, oldestFirst);
+    var total: u64 = 0;
+    for (list.items) |w| total +|= w.bytes;
+    var st: Stats = .{};
+    for (list.items) |w| {
+        const old = now_s - w.newest_s > age_s;
+        if (!old and total <= cap) {
+            st.kept += 1;
+            continue;
+        }
+        dir.deleteTree(io, w.name) catch {
+            st.kept += 1;
+            continue;
+        };
+        total -|= w.bytes;
+        st.removed += 1;
+        st.bytes +|= w.bytes;
+    }
+    return st;
+}
+
+fn nowS(io: std.Io) i64 {
+    return @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+}
+
+/// The ids of the stored conversations (the store's own list).
+pub const Referenced = *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror![]const []const u8;
+
+pub const Job = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    data: []const u8,
+    ctx: *anyopaque,
+    referenced: Referenced,
+    every_s: u64 = 3600,
+    done: std.atomic.Value(bool) = .init(false),
+
+    pub fn once(j: *Job) void {
+        var arena = std.heap.ArenaAllocator.init(j.gpa);
+        defer arena.deinit();
+        const refs = j.referenced(j.ctx, arena.allocator()) catch return; // unsure what is owned: touch nothing
+        const st = sweep(j.gpa, j.io, j.data, refs, nowS(j.io), max_age_s, cap_bytes) catch return;
+        if (st.removed > 0) std.debug.print("zn serve: removed {d} stale run_code workspaces ({d} MB)\n", .{ st.removed, st.bytes >> 20 });
+    }
+
+    /// At start, then every `every_s` until `done` is set.
+    pub fn run(j: *Job) void {
+        j.once();
+        var waited: u64 = 0;
+        while (!j.done.load(.acquire)) {
+            var ts: std.c.timespec = .{ .sec = 1, .nsec = 0 };
+            _ = std.c.nanosleep(&ts, null);
+            waited += 1;
+            if (waited >= j.every_s) {
+                waited = 0;
+                j.once();
+            }
+        }
+    }
+};
+
+test "sweep: old and over-cap stateless workspaces go, referenced and others stay" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    for ([_][]const u8{ "chat-aaaa", "chat-bbbb", "chat-cccc", "chat-owned", "c1" }) |n| {
+        const p = try std.fmt.allocPrint(a, "{s}/workspaces/{s}", .{ data, n });
+        try std.Io.Dir.cwd().createDirPath(io, p);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/f.txt", .{p}), .data = "0123456789" });
+    }
+    const refs: []const []const u8 = &.{"chat-owned"};
+    // a week later than the files: everything stateless and unreferenced is stale
+    const later = nowS(io) + max_age_s + 60;
+    const st = try sweep(std.testing.allocator, io, data, refs, later, max_age_s, cap_bytes);
+    try std.testing.expectEqual(@as(usize, 3), st.removed);
+    var ws = try std.Io.Dir.cwd().openDir(io, try std.fmt.allocPrint(a, "{s}/workspaces", .{data}), .{ .iterate = true });
+    defer ws.close(io);
+    try std.testing.expect(!std.meta.isError(ws.statFile(io, "chat-owned", .{})));
+    try std.testing.expect(!std.meta.isError(ws.statFile(io, "c1", .{})));
+    try std.testing.expect(std.meta.isError(ws.statFile(io, "chat-aaaa", .{})));
+    // fresh ones stay; over the cap the oldest go first
+    for ([_][]const u8{ "chat-n1", "chat-n2" }) |n| {
+        const p = try std.fmt.allocPrint(a, "{s}/workspaces/{s}", .{ data, n });
+        try std.Io.Dir.cwd().createDirPath(io, p);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/f.txt", .{p}), .data = "0123456789" });
+    }
+    const keep = try sweep(std.testing.allocator, io, data, refs, nowS(io), max_age_s, 1 << 20);
+    try std.testing.expectEqual(@as(usize, 0), keep.removed);
+    const cut = try sweep(std.testing.allocator, io, data, refs, nowS(io), max_age_s, 10);
+    try std.testing.expectEqual(@as(usize, 1), cut.removed); // 20 bytes over a 10-byte cap: one goes
+}

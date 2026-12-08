@@ -337,6 +337,24 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // the tools switch and mode for ZInC's clients come from /zinc/settings (settings.json)
     @import("../server/settings_api.zig").loadTools(io, home);
     @import("../tools/settings.zig").source = @import("../server/settings_api.zig").toolSettings;
+    const cstore = try arena.create(@import("../server/conv_store.zig").Store);
+    cstore.* = .{ .io = io, .dir = try @import("../server/conv_store.zig").Store.defaultDir(arena, io, home) };
+    // stateless /v1 run_code workspaces: swept at start and hourly (docs/29)
+    const Refs = struct {
+        fn ids(c: *anyopaque, a: std.mem.Allocator) anyerror![]const []const u8 {
+            const st: *@import("../server/conv_store.zig").Store = @ptrCast(@alignCast(c));
+            const entries = try st.list(a, "");
+            const names = try a.alloc([]const u8, entries.len);
+            for (entries, names) |e, *o| o.* = e.id;
+            return names;
+        }
+    };
+    var gc: tools.workspace_gc.Job = .{ .gpa = gpa, .io = io, .data = data, .ctx = cstore, .referenced = Refs.ids };
+    const gc_thread: ?std.Thread = if (tools_on) std.Thread.spawn(.{}, tools.workspace_gc.Job.run, .{&gc}) catch null else null;
+    defer if (gc_thread) |t| {
+        gc.done.store(true, .release);
+        t.join();
+    };
     const clean = try http.serve(gpa, .{
         .tools = if (tools_on) &rt else null,
         .io = io,
@@ -366,11 +384,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .grammar = grammar,
         .grammar_vocab = if (gv) |*v| v else null,
         .experts_mode = load.experts_mode,
-        .conv_store = conv_store: {
-            const st = try arena.create(@import("../server/conv_store.zig").Store);
-            st.* = .{ .io = io, .dir = try @import("../server/conv_store.zig").Store.defaultDir(arena, io, home) };
-            break :conv_store st;
-        },
+        .conv_store = cstore,
         .home = home,
         .restart = restart,
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
