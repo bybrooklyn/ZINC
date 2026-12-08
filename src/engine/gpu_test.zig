@@ -800,6 +800,7 @@ test "the tensor-core GEMM gives mm_q8q8's floats, ragged rows and token counts"
 test "mmDevEach failing part way leaves no int8 copy for the next mmDev to reuse" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
+    _ = try gpu.func("mm_q8q8"); // (not on Metal yet: it would fail before the case tested)
     gpu.act8 = true;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -586,7 +586,11 @@ pub const Gpu = struct {
     // ---- device-resident work (devstep.zig): inputs and outputs stay in VRAM ----
 
     pub fn func(self: *Gpu, name: [*:0]const u8) !hal.Func {
-        const f = try B.getFunc(self.mod, name);
+        const f = B.getFunc(self.mod, name) catch |e| {
+            // ZINC_METAL=1 tests: a kernel not ported to MSL yet (docs/32 §3) skips, as no GPU does
+            if (hal.metal and @import("builtin").is_test and e == error.PtxFuncNotFound) return error.SkipZigTest;
+            return e;
+        };
         prof.name(f, name);
         const g = try self.params.getOrPut(self.gpa, f);
         if (!g.found_existing) g.value_ptr.* = kernelParams(f, self.src, std.mem.span(name)) orelse {
