@@ -204,10 +204,13 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
     var ch = try prefill.Chunk.init(arena.allocator(), m, @min(tokens.len, per));
-    // raised chunks' buffers go back to decode afterwards (int8 slots may point into them)
+    // raised chunks' buffers go back to decode afterwards (int8 slots may point into them),
+    // the GEMMs' F16 copy and the GDN scratch too (~50 KB a token: ~200 MB at 4096)
     defer if (per > per_in and b.cap > per_in) {
         gpu.dropSlots();
         b.free(d);
+        gpu.dropBq();
+        d.dropScratch();
     };
     const row = prefill.row;
     const q_dim = c.num_heads * c.head_dim;

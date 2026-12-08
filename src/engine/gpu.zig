@@ -953,14 +953,9 @@ pub const Gpu = struct {
     /// prefill makes it before its first chunk.
     pub fn ensureBq(self: *Gpu, bytes: usize) !void {
         if (bytes <= self.bcap) return;
-        self.bq_of = @splat(0);
         try self.segEnd(); // allocating syncs: not inside a capture
         // freed and zeroed first: a failed alloc below leaves nothing freed twice
-        B.free(self.bq);
-        B.free(self.bs);
-        self.bq = 0;
-        self.bs = 0;
-        self.bcap = 0;
+        self.dropBq();
         self.bq = try B.alloc(bytes);
         self.bs = try B.alloc(bytes / 16);
         self.bcap = bytes;
@@ -1047,6 +1042,16 @@ pub const Gpu = struct {
     }
 
     /// Forget every int8 slot (benchmarks that make many short-lived inputs).
+    /// Free bq and bs (a raised prefill's: the next GEMM makes them at its own size).
+    pub fn dropBq(self: *Gpu) void {
+        self.bq_of = @splat(0);
+        B.free(self.bq);
+        B.free(self.bs);
+        self.bq = 0;
+        self.bs = 0;
+        self.bcap = 0;
+    }
+
     pub fn dropSlots(self: *Gpu) void {
         for (self.xslots[0..self.n_xslots]) |x| {
             B.free(x.xq);

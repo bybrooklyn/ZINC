@@ -229,6 +229,43 @@ test "VRAM short at setup: the chunk halves, then the host path; logits match th
     }
 }
 
+test "a raised chunk's buffers, F16 copy and GDN scratch go back after the prompt" {
+    const gpa = testing.allocator;
+    const mz = @import("model.zig");
+    const tiny = @import("testdata.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try mz.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try mz.offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const toks = try gpa.alloc(u32, 2100);
+    defer gpa.free(toks);
+    var prng = std.Random.DefaultPrng.init(11);
+    for (toks) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var cpu = try mz.State.init(gpa, &model);
+    defer cpu.deinit();
+    const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
+    defer gpa.free(want);
+    const pd = @import("prefill_dev.zig");
+    pd.pin = 2048; // raised from the caller's 512
+    defer pd.pin = null;
+    var g = try mz.State.init(gpa, &model);
+    defer g.deinit();
+    g.gpu = gpu;
+    g.trunk = dev;
+    g.prefill_chunk = 512;
+    const got = (try model.prefill(&g, toks, true, null)).?;
+    for (want, got) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+    try testing.expectEqual(@as(usize, 0), dev.pf.cap);
+    try testing.expectEqual(@as(usize, 0), gpu.bcap);
+    try testing.expectEqual(@as(usize, 0), dev.scr_cap);
+}
+
 test "a prompt fed in slices keeps attention's device K/V; rows changed under it go up again" {
     const gpa = testing.allocator;
     const mz = @import("model.zig");

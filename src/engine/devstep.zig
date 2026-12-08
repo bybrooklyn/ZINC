@@ -298,11 +298,16 @@ pub const Dev = struct {
         const need = nv * ((n + 63) / 64) * 64 * (2 * 128 + 1);
         if (need <= d.scr_cap) return;
         try d.gpu.segEnd(); // allocF32 syncs the stream: not inside a graph capture
+        d.dropScratch();
+        d.scr = try d.gpu.allocF32(need);
+        d.scr_cap = need;
+    }
+
+    /// Free that scratch (a raised prefill's: the next long chunk makes it again).
+    pub fn dropScratch(d: *Dev) void {
         if (d.scr != 0) d.gpu.freeDev(d.scr);
         d.scr = 0;
         d.scr_cap = 0;
-        d.scr = try d.gpu.allocF32(need);
-        d.scr_cap = need;
     }
 
     /// GDN state host -> GPU (after a prefill on the CPU). The attention mirror is rebuilt
