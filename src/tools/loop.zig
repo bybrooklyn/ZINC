@@ -41,6 +41,7 @@ pub const StepOut = struct {
     reused: usize = 0, // prompt tokens the session already had
     prompt_ns: u64 = 0,
     work_ns: u64 = 0,
+    ttft_ns: ?u64 = null,
 };
 
 /// One generation: stream reasoning/content to the sink, return the reply. Allocate from
@@ -84,7 +85,7 @@ pub const Step = struct {
 };
 
 /// A generation's figures: the reuse test checks `reused` covers all of the last history.
-pub const Gen = struct { prompt: usize, reused: usize, produced: usize, prompt_ns: u64 = 0, work_ns: u64 = 0 };
+pub const Gen = struct { prompt: usize, reused: usize, produced: usize, prompt_ns: u64 = 0, work_ns: u64 = 0, ttft_ns: ?u64 = null };
 
 pub const Call = struct { name: []const u8, arguments: []const u8 };
 
@@ -164,7 +165,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             if (n > 0 and (e == error.ContextTooLong or e == error.ContextTooLargeForMemory)) break;
             return e;
         };
-        try gens.append(a, .{ .prompt = ids.len, .reused = r.reused, .produced = r.ids.len, .prompt_ns = r.prompt_ns, .work_ns = r.work_ns });
+        try gens.append(a, .{ .prompt = ids.len, .reused = r.reused, .produced = r.ids.len, .prompt_ns = r.prompt_ns, .work_ns = r.work_ns, .ttft_ns = r.ttft_ns });
         const history = try std.mem.concat(a, u32, &.{ ids, r.ids });
         o.ids = history;
         o.truncated = r.truncated;

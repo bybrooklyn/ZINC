@@ -170,7 +170,7 @@ const Gen = struct {
         try live.dec.feed(live.filt.rest(), &live, Live.onEvent);
         try live.dec.flush(&live, Live.onEvent);
         if (live.filt.hit != null or live.stopped) live.calls.clearRetainingCapacity(); // a stop string ends the turn
-        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated, .reused = lm.reused_tokens, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns };
+        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated, .reused = lm.reused_tokens, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
     }
 };
 
@@ -235,7 +235,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
     (if (stream) out.end(&o) else out.reply(&o)) catch {};
 }
 
-const Timings = struct { prompt_n: usize = 0, cache_n: usize = 0, prompt_ms: f64 = 0, predicted_n: usize = 0, predicted_ms: f64 = 0 };
+const Timings = struct { prompt_n: usize = 0, cache_n: usize = 0, prompt_ms: f64 = 0, predicted_n: usize = 0, predicted_ms: f64 = 0, ttft_ms: ?f64 = null };
 
 /// The turn's figures in llama.cpp's shape: prefill and decode over all steps; cache_n is
 /// what the first step reused (later steps reuse everything by construction).
@@ -243,12 +243,15 @@ fn timingsOf(r: *const loop.Outcome) Timings {
     var t: Timings = .{};
     for (r.gens, 0..) |g, i| {
         if (i == 0) t.cache_n = g.reused;
+        if (i == 0) if (g.ttft_ns) |ns| {
+            t.ttft_ms = @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
+        };
         t.prompt_n += g.prompt -| g.reused;
         t.predicted_n += g.produced;
         t.prompt_ms += @as(f64, @floatFromInt(g.prompt_ns)) / std.time.ns_per_ms;
         t.predicted_ms += @as(f64, @floatFromInt(g.work_ns)) / std.time.ns_per_ms;
     }
-    zstats.record(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms);
+    zstats.record(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms, t.ttft_ms);
     return t;
 }
 
