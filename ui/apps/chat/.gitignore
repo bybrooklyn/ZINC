@@ -9,6 +9,8 @@ node_modules
 /.svelte-kit
 /build
 dev-dist
+/builds
+.dist-*
 dist
 
 # OS

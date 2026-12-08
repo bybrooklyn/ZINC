@@ -2,6 +2,7 @@
 // bun mock/server.ts [--port 9932] [--legacy] [--key SECRET] [--setup] [--dist DIR]
 // Serves dist/ too, so `bun run build && bun mock/server.ts` is the whole app.
 // --legacy answers only /v1 (an old zn); --key wants a Bearer key; --setup shows the wizard.
+import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 const argv = process.argv.slice(2);
@@ -263,8 +264,15 @@ Bun.serve({
 			if (r) return r;
 		}
 		// the UI; unknown paths get index.html, like zn
-		const file = Bun.file(join(DIST, url.pathname === '/' ? 'index.html' : url.pathname));
-		return (await file.exists()) && !url.pathname.includes('..') ? new Response(file) : new Response(Bun.file(join(DIST, 'index.html')));
+		// an immutable chunk of a build a page still runs may be in an older one under builds/
+		if (url.pathname.includes('..')) return E(400, 'bad path');
+		const builds = join(DIST, '..', 'builds');
+		const dirs = [DIST, ...(existsSync(builds) ? readdirSync(builds).map((d) => join(builds, d)) : [])];
+		for (const d of url.pathname === '/' ? [DIST] : dirs) {
+			const file = Bun.file(join(d, url.pathname === '/' ? 'index.html' : url.pathname));
+			if (await file.exists()) return new Response(file);
+		}
+		return url.pathname.startsWith('/_app/') ? E(404, 'no such file') : new Response(Bun.file(join(DIST, 'index.html')));
 	}
 });
 console.log(`mock zn on http://127.0.0.1:${PORT}${LEGACY ? ' (legacy)' : ''}`);

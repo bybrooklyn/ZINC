@@ -5,7 +5,7 @@
 	"license": "MIT",
 	"type": "module",
 	"scripts": {
-		"build": "vite build",
+		"build": "bun scripts/build.ts",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"dead": "bun scripts/dead-files.ts --exports",
 		"dev": "vite dev",

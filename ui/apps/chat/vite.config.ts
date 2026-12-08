@@ -7,7 +7,8 @@ import { defineConfig, type Plugin, searchForWorkspaceRoot } from 'vite';
 
 // `bun run dev` proxies the API to ZN (default: the mock, `bun mock/server.ts`)
 const zn = process.env.ZN ?? 'http://127.0.0.1:9932';
-const outDir = './dist';
+// scripts/build.ts builds into builds/<time> and swaps the dist link to it
+const outDir = process.env.ZINC_OUT ?? './dist';
 
 // KaTeX's CSS lists woff2, woff and ttf; keep woff2 only
 const katexWoff2: Plugin = {
