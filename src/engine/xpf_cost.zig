@@ -73,20 +73,22 @@ pub fn layerMs(c: Cost, s: Shape, m: []const f32, n: usize, eg: usize, runs: usi
 pub fn earlyPieces(c: Cost, s: Shape, n: usize, eg: usize, pe: usize, trunk_ms: ?f64) usize {
     const ppl = (eg + pe - 1) / pe;
     const per = @as(f64, @floatFromInt(s.expert_bytes * pe)) / (c.copy_gbs * 1e6);
-    const j: usize = @intFromFloat(@min(1e6, @ceil(gap(c, s, n, ppl, trunk_ms) / per)));
+    const nf: f64 = @floatFromInt(n);
+    const gap = (trunk_ms orelse (c.trunk_us * nf + c.late_us) / 1e3) + tail(c, s, n, ppl);
+    const j: usize = @intFromFloat(@min(1e6, @ceil(gap / per)));
     return std.math.clamp(j, 1, ppl);
 }
 
-fn gap(c: Cost, s: Shape, n: usize, ppl: usize, trunk_ms: ?f64) f64 {
-    const nf: f64 = @floatFromInt(n);
-    const tail = c.gpu_us * nf * s.work / @as(f64, @floatFromInt(ppl)) / 1e3;
-    return (trunk_ms orelse (c.trunk_us * nf + c.late_us) / 1e3) + tail;
+/// A piece's kernels (after its copy, the last of a layer ends it).
+fn tail(c: Cost, s: Shape, n: usize, ppl: usize) f64 {
+    return c.gpu_us * @as(f64, @floatFromInt(n)) * s.work / @as(f64, @floatFromInt(ppl)) / 1e3;
 }
 
 /// ms for a layer of n tokens with skip: shares m and routing odds pr by place (1 or 0 when
 /// known), the first `early` places copied whatever the routing (runs_e copy runs), the
-/// routed late ones in runs_l. The copy stream, or the gap (earlyPieces) then the late copies
-/// or the kernels.
+/// routed late ones in runs_l. The copy stream, or the trunk then the late copies and the
+/// last piece's kernels, the GPU's kernels or the CPU's (the trunk as layerMs has it, or
+/// trunk_ms; the host's turn to launch is in both).
 pub fn layerSkipMs(c: Cost, s: Shape, m: []const f32, pr: []const f32, n: usize, eg: usize, early: usize, pe: usize, runs_e: f64, runs_l: f64, trunk_ms: ?f64) f64 {
     const nf: f64 = @floatFromInt(n);
     const slots = nf * @as(f64, @floatFromInt(s.k));
@@ -106,7 +108,8 @@ pub fn layerSkipMs(c: Cost, s: Shape, m: []const f32, pr: []const f32, n: usize,
     const gpu = c.gpu_us * nf * s.work * hot;
     const cl = (late * xb / c.copy_gbs + c.run_us * runs_l * 1e3) / 1e6;
     const copy = (@as(f64, @floatFromInt(early)) * xb / c.copy_gbs + c.run_us * runs_e * 1e3) / 1e6 + cl;
-    return @max(copy, gap(c, s, n, (eg + pe - 1) / pe, trunk_ms) + @max(cl, @max(gpu, cpu) / 1e3));
+    const tr = trunk_ms orelse c.trunk_us * nf / 1e3;
+    return @max(copy, tr + @max(cl + tail(c, s, n, (eg + pe - 1) / pe), @max(gpu, cpu) / 1e3));
 }
 
 /// Copy runs with skip, early and late (expected), places ids with routing odds pr.
