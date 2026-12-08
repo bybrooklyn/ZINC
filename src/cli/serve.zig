@@ -211,6 +211,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const adapt = if (adapt_on) startAdapt(gpa, dev, &model) else null;
     defer if (adapt) |a| {
         hal.oom_hook = null;
+        @import("../engine/xpf.zig").planner = null;
         a.destroy();
     };
     sp.mark("devstep");
@@ -442,6 +443,7 @@ fn startAdapt(gpa: std.mem.Allocator, dev: ?*engine.devstep.Dev, model: *const e
     a.setCap(vram_cap);
     engine.xadapt.active = a;
     hal.oom_hook = engine.xadapt.oomHook;
+    @import("../engine/xpf.zig").planner = engine.xadapt.xpfGrant;
     return a;
 }
 

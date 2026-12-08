@@ -294,6 +294,15 @@ pub fn oomHook(bytes: usize) bool {
     return a.x.heldBytes() + a.stageBytes() < h;
 }
 
+/// xpf.planner: prefill's expert ring gets free VRAM less 300 MB; if that is short of its
+/// least, the cache gives the rest back first (the governor regrows it after the calm).
+pub fn xpfGrant(min: u64, want: u64) u64 {
+    const avail = (if (B.memInfo()) |m| m.free else 0) -| (300 * MiB);
+    if (avail >= min) return @min(want, avail);
+    if (!oomHook(min - avail)) return avail;
+    return (if (B.memInfo()) |m| m.free else 0) -| (300 * MiB);
+}
+
 test {
     _ = @import("xadapt_test.zig");
 }
