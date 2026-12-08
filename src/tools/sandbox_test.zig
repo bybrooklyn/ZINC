@@ -207,8 +207,9 @@ test "sandbox: the user scope caps memory across many processes" {
         std.debug.print("scope test skipped: no systemd user manager\n", .{});
         return error.SkipZigTest;
     }
-    // 6 x 100 MiB, each under its own 1 GiB RLIMIT_AS; the scope allows 256 MiB in all
-    var r = try w.run(.bash, "for i in 1 2 3 4 5 6; do python3 -c 'import time; b = b\"x\" * (100 << 20); print(\"held\", flush=True); time.sleep(3)' & done; wait", .{ .mem_bytes = 1 << 30, .scope_mem_bytes = 256 << 20, .wall_ms = 30_000 });
+    // 4 x 40 MiB, each under its own 1 GiB RLIMIT_AS; the scope allows 96 MiB in all
+    // (kept small: the kernel logs a memory cgroup OOM kill each run)
+    var r = try w.run(.bash, "for i in 1 2 3 4; do python3 -c 'import time; b = b\"x\" * (40 << 20); print(\"held\", flush=True); time.sleep(1)' & done; wait", .{ .mem_bytes = 1 << 30, .scope_mem_bytes = 96 << 20, .wall_ms = 20_000 });
     defer r.deinit(t.allocator);
     try t.expect(r.scoped);
     try t.expect(std.mem.count(u8, r.stdout, "held") <= 2);
