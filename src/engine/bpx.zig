@@ -115,7 +115,7 @@ pub fn quantExpertRot(pool: ?*Pool, m: @import("mat.zig").Mat, r0: usize, rows: 
         signs: ?[]const f32,
         data: []u8,
         scales: []u16,
-        stats: [512]Stats = @splat(.{}),
+        stats: [xl.max_hidden / 8]Stats = @splat(.{}),
         tiles: usize,
         fn work(p: *anyopaque, rt: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
@@ -285,7 +285,7 @@ pub fn gemmDown(m: *const q4.Q4Matrix, aq: []const [*]const i8, sum: []const [*]
 
 /// Tokens per expertTokens call, and the count from which it uses the batched kernels.
 pub const max_tokens = 64;
-const max_inter = 1024; // bounds expertTokens' stack buffers (~600 KB)
+const max_inter = xl.max_inter; // bounds expertTokens' stack buffers (~600 KB)
 const ng2 = max_inter / ag;
 pub var gemm_min: usize = 2; // zn bench experts: batched wins from 2 tokens
 
