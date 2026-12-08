@@ -18,7 +18,36 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, mode, "ple")) return ple(a, gib);
     if (std.mem.eql(u8, mode, "experts")) return experts(a, gib);
     if (std.mem.eql(u8, mode, "resume")) return @"resume"(a, gib);
-    std.debug.print("modes: ple, experts, resume\n", .{});
+    if (std.mem.eql(u8, mode, "spill")) return spill(a, gib);
+    std.debug.print("modes: ple, experts, resume, spill\n", .{});
+}
+
+/// KV spill: `gib` GiB of 512 KiB pages written out, then a token's selected groups (8 KiB:
+/// 4 rows of 2 KiB) read back at 1 and 8 in flight, for 5% and 100% of 5120 groups cold.
+fn spill(a: std.mem.Allocator, gib: u64) !void {
+    const Spill = @import("kv/spill.zig").Spill;
+    const page = 512 << 10;
+    const s = try Spill.create(std.heap.page_allocator, scratch, page);
+    defer s.destroy();
+    const buf = try std.heap.page_allocator.alloc(u8, page);
+    var rng = std.Random.DefaultPrng.init(5);
+    const n_pages: u32 = @intCast((gib << 30) / page);
+    const t0 = os.monoNs();
+    for (0..n_pages) |_| {
+        rng.random().bytes(buf[0..4096]);
+        _ = try s.put(buf);
+    }
+    std.debug.print("spilled {d} pages of 512 KiB in {d:.2} s\n", .{ n_pages, @as(f64, @floatFromInt(os.monoNs() - t0)) / 1e9 });
+    const group = 8192;
+    const outs = try a.alloc(u8, 5120 * group);
+    const items = try a.alloc(Spill.Item, 5120);
+    for ([_]usize{ 256, 5120 }) |n| for ([_]usize{ 1, 8, 16 }) |qd| {
+        for (items[0..n], 0..) |*it, i| it.* = .{ .slot = rng.random().uintLessThan(u32, n_pages), .off = rng.random().uintLessThan(usize, page / group) * group, .out = outs[i * group ..][0..group] };
+        const t1 = os.monoNs();
+        try s.getMany(items[0..n], qd);
+        const ms = @as(f64, @floatFromInt(os.monoNs() - t1)) / 1e6;
+        std.debug.print("{d} groups cold, {d} in flight: {d:.1} ms a token ({d:.1} us a group)\n", .{ n, qd, ms, ms * 1e3 / @as(f64, @floatFromInt(n)) });
+    };
 }
 
 const xbytes = 1_622_016; // an expert (Qwen4, 4-bit rows)
