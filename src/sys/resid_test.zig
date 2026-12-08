@@ -21,13 +21,14 @@ test "cgroup floor: a file's cached pages survive a hog that evicts them without
     defer sleep.kill(t.io);
     var db: [512]u8 = undefined;
     const d = scopeDir(&db, sleep.id) orelse return error.SkipZigTest;
-    defer for ([_][]const u8{ "box/a", "box/b", "box", "idle" }) |s| rmdir(d, s);
+    defer for ([_][]const u8{ "box/a", "box/b", "box/mid/a", "box/mid", "box", "idle" }) |s| rmdir(d, s);
     var pid_b: [16]u8 = undefined;
     const sleep_pid = try std.fmt.bufPrint(&pid_b, "{d}", .{sleep.id.?});
     // no process may stay in a cgroup that hands controllers down
     const ok = mk(d, "idle") and put(d, "idle/cgroup.procs", sleep_pid) and put(d, "cgroup.subtree_control", "+memory") and
         mk(d, "box") and put(d, "box/cgroup.subtree_control", "+memory") and put(d, "box/memory.max", "402653184") and
-        put(d, "box/memory.swap.max", "0") and mk(d, "box/a") and mk(d, "box/b");
+        put(d, "box/memory.swap.max", "0") and mk(d, "box/a") and mk(d, "box/b") and
+        mk(d, "box/mid") and put(d, "box/mid/cgroup.subtree_control", "+memory") and mk(d, "box/mid/a");
     if (!ok) return error.SkipZigTest;
 
     const f = try tmp.dir.createFile(t.io, "experts", .{ .read = true });
@@ -38,20 +39,24 @@ test "cgroup floor: a file's cached pages survive a hog that evicts them without
     const map = try std.posix.mmap(null, file_len, .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
     defer std.posix.munmap(map);
 
-    var paths: [2][600]u8 = undefined;
-    const a_procs = try std.fmt.bufPrintSentinel(&paths[0], "{s}/box/a/cgroup.procs", .{d}, 0);
-    const b_procs = try std.fmt.bufPrintSentinel(&paths[1], "{s}/box/b/cgroup.procs", .{d}, 0);
-    // without a floor the hog pushes the file out; with one the file stays
-    const without = try round(d, f.handle, map, a_procs, b_procs, 0) orelse return error.SkipZigTest;
-    const with = try round(d, f.handle, map, a_procs, b_procs, 320 * MiB) orelse return error.SkipZigTest;
+    // without a floor the hog pushes the file out; with one the file stays; a floor under a
+    // level that grants none does nothing (resid.zig's ancestor rule)
+    const without = try round(d, "box/a", f.handle, map, 0) orelse return error.SkipZigTest;
+    const with = try round(d, "box/a", f.handle, map, 320 * MiB) orelse return error.SkipZigTest;
+    const nested = try round(d, "box/mid/a", f.handle, map, 320 * MiB) orelse return error.SkipZigTest;
     try t.expect(without < 0.6);
     try t.expect(with > 0.95);
+    try t.expect(nested < 0.6);
 }
 
-/// The fraction of the file resident after a reader in a/ caches it and a hog in b/ runs.
-fn round(d: []const u8, fd: std.posix.fd_t, map: []const u8, a: [*:0]const u8, b: [*:0]const u8, floor: u64) !?f64 {
+/// The fraction of the file resident after a reader in `sub` caches it and a hog in box/b runs.
+fn round(d: []const u8, sub: []const u8, fd: std.posix.fd_t, map: []const u8, floor: u64) !?f64 {
     var pb: [600]u8 = undefined;
-    const g = cgroup.Cg.at("", try std.fmt.bufPrint(&pb, "{s}/box/a", .{d["/sys/fs/cgroup".len..]})).?;
+    const g = cgroup.Cg.at("", try std.fmt.bufPrint(&pb, "{s}/{s}", .{ d["/sys/fs/cgroup".len..], sub })).?;
+    var ab: [600]u8 = undefined;
+    var bb: [600]u8 = undefined;
+    const a = try std.fmt.bufPrintSentinel(&ab, "{s}/{s}/cgroup.procs", .{ d, sub }, 0);
+    const b = try std.fmt.bufPrintSentinel(&bb, "{s}/box/b/cgroup.procs", .{d}, 0);
     if (!g.setFloor(floor)) return null;
     _ = linux.fadvise(fd, 0, 0, 4); // DONTNEED: uncached, so the reader is charged
     if (!inChild(a, fd, reader)) return null;
