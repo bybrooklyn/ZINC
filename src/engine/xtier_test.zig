@@ -1,0 +1,70 @@
+//! Tiers move experts between the file mapping and RAM in place: tokens stay the same.
+const std = @import("std");
+const testing = std.testing;
+const mz = @import("model.zig");
+const bpx = @import("bpx.zig");
+const rot = @import("rot.zig");
+const xtier = @import("xtier.zig");
+
+fn greedy(m: *const mz.Model, out: []u32) !void {
+    var st = try mz.State.init(testing.allocator, m);
+    defer st.deinit();
+    var tok: u32 = 7;
+    for (out) |*o| {
+        tok = @intCast(std.mem.indexOfMax(f32, (try m.step(&st, tok, true)).?));
+        o.* = tok;
+    }
+}
+
+test "expert tiers: hottest resident, none, all; tokens equal the file-mapped run" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const rt = @import("rot_test.zig");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ck = mz.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(try rt.widen(a));
+    var model = try mz.Model.init(gpa, &ck, try rt.wideConfig(a));
+    defer model.deinit();
+    const l = bpx.Layout.forModel(&model);
+    const bytes = try a.alignedAlloc(u8, .fromByteUnits(4096), l.fileBytes());
+    var sink: bpx.MemSink = .{ .bytes = bytes };
+    _ = try bpx.fillRot(gpa, null, &model, null, rot.default_seed, false, &sink, null);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "x.q4x", .data = bytes });
+    const mapped = try ck.mapFile(testing.io, try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/x.q4x", .{tmp.sub_path}));
+    try bpx.attach(&model, mapped);
+    const layers = try a.alloc(bpx.Layer, model.layers.len);
+    for (layers, model.layers) |*d, ly| d.* = ly.moe.bp.?;
+
+    var want: [10]u32 = undefined;
+    try greedy(&model, &want);
+    const t = try xtier.Tiers.create(gpa, layers, 0, false);
+    defer t.destroy(gpa);
+    xtier.current = t;
+    defer xtier.current = null;
+    var got: [10]u32 = undefined;
+    try greedy(&model, &got); // counts the routes
+    try testing.expectEqualSlices(u32, &want, &got);
+    var total: u64 = 0;
+    for (t.expert_bytes) |b| total += b;
+    try testing.expect(total > 0);
+    t.setBudget(total / 3);
+    const third = t.resident.load(.acquire);
+    try testing.expect(third > 0 and third <= total / 3);
+    try greedy(&model, &got);
+    try testing.expectEqualSlices(u32, &want, &got);
+    t.setBudget(0);
+    try testing.expectEqual(@as(u64, 0), t.resident.load(.acquire));
+    try greedy(&model, &got);
+    try testing.expectEqualSlices(u32, &want, &got);
+    t.setBudget(std.math.maxInt(u64));
+    try testing.expectEqual(total, t.resident.load(.acquire));
+    try greedy(&model, &got);
+    try testing.expectEqualSlices(u32, &want, &got);
+    try testing.expectEqualSlices(u8, bytes, mapped); // every byte as in the file
+    t.setBudget(0); // the file mapping back before the checkpoint unmaps it
+}

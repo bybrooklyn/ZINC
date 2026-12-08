@@ -16,7 +16,92 @@ pub fn main(init: std.process.Init) !void {
     const gib = if (args.next()) |s| try std.fmt.parseInt(u64, s, 10) else 4;
     scratch = if (std.c.getenv("ZINC_SCRATCH")) |s| std.mem.span(s) else try std.fmt.allocPrint(a, "{s}/data/zinc-scratch", .{std.mem.span(std.c.getenv("HOME").?)});
     if (std.mem.eql(u8, mode, "ple")) return ple(a, gib);
-    std.debug.print("modes: ple\n", .{});
+    if (std.mem.eql(u8, mode, "experts")) return experts(a, gib);
+    if (std.mem.eql(u8, mode, "resume")) return @"resume"(a, gib);
+    std.debug.print("modes: ple, experts, resume\n", .{});
+}
+
+const xbytes = 1_622_016; // an expert (Qwen4, 4-bit rows)
+
+/// Cold experts: 1.6 MB faulted in from a file mapping (the tier's cold path) and read
+/// directly, at 1, 4 and 8 in flight; then modelled tok/s by resident fraction.
+fn experts(a: std.mem.Allocator, gib: u64) !void {
+    const path = try makeFile(a, "experts-synth.bin", gib);
+    const f = try dio.File.open(path);
+    defer f.close();
+    const m = try std.posix.mmap(null, f.size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.fd, 0);
+    defer std.posix.munmap(m);
+    const n_exp = f.size / xbytes;
+    var fault_gb_s: f64 = 0;
+    for ([_]usize{ 1, 4, 8 }) |qd| for ([_]bool{ false, true }) |direct| {
+        dropCache(path);
+        const W = struct {
+            fn run(file: dio.File, map: []const u8, ne: u64, n: usize, seed: u64, d: bool) void {
+                const buf = std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(dio.page), 2 << 20) catch return;
+                defer std.heap.page_allocator.free(buf);
+                var rng = std.Random.DefaultPrng.init(seed);
+                var s: u64 = 0;
+                for (0..n) |_| {
+                    const off = rng.random().uintLessThan(u64, ne) * xbytes;
+                    if (d) {
+                        const lo = std.mem.alignBackward(u64, off, dio.page);
+                        _ = file.readPages(lo, buf[0..std.mem.alignForward(usize, xbytes + (off - lo), dio.page)]) catch 0;
+                    } else {
+                        // the prefetcher's hint first: one large read instead of 4 KiB faults
+                        const lo = std.mem.alignBackward(usize, @intFromPtr(map.ptr) + off, dio.page);
+                        std.posix.madvise(@ptrFromInt(lo), xbytes + dio.page, std.posix.MADV.WILLNEED) catch {};
+                        var i: usize = 0;
+                        while (i < xbytes) : (i += dio.page) s +%= map[off + i];
+                    }
+                }
+                std.mem.doNotOptimizeAway(s);
+            }
+        };
+        const per = 64 / qd;
+        var ts: [8]std.Thread = undefined;
+        const t0 = os.monoNs();
+        for (ts[0..qd], 0..) |*t, i| t.* = try std.Thread.spawn(.{}, W.run, .{ f, m, n_exp, per, 11 + i * 7 + @intFromBool(direct), direct });
+        for (ts[0..qd]) |t| t.join();
+        const secs = @as(f64, @floatFromInt(os.monoNs() - t0)) / 1e9;
+        const gbs = @as(f64, @floatFromInt(per * qd * xbytes)) / 1e9 / secs;
+        if (!direct and qd == 1) fault_gb_s = gbs;
+        std.debug.print("{s} {d} in flight: {d:.2} GB/s, {d:.2} ms an expert\n", .{ if (direct) "direct" else "faults", qd, gbs, secs * 1e3 / @as(f64, @floatFromInt(per)) });
+    };
+    dropCache(path);
+    const xm = @import("engine/xtier_model.zig");
+    std.debug.print("modelled decode (base 42.5 tok/s, misses read serially at {d:.2} GB/s):\n", .{fault_gb_s});
+    for ([_]f64{ 1, 0.9, 0.75, 0.6, 0.5, 0.4, 0.25, 0.1, 0 }) |r|
+        std.debug.print("  resident {d:>3.0}%: hit {d:>5.1}%, {d:>5.1} tok/s\n", .{ r * 100, xm.hitRate(r) * 100, xm.tokS(.{ .resident = r, .read_gb_s = fault_gb_s }) });
+}
+
+/// Resume after a release: experts moved back into RAM (warm.moveChunk, 4 threads) from
+/// the SSD (cold) and from the page cache (the idle release leaves it there).
+fn @"resume"(a: std.mem.Allocator, gib: u64) !void {
+    const warm = @import("engine/warm.zig");
+    const xt = @import("engine/xtier.zig");
+    const filemap = @import("engine/filemap.zig");
+    const path = try makeFile(a, "experts-synth.bin", gib);
+    const f = try dio.File.open(path);
+    defer f.close();
+    const m = try std.posix.mmap(null, f.size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.fd, 0);
+    defer std.posix.munmap(m);
+    filemap.add(m, f.fd, 0);
+    defer filemap.remove(m);
+    for ([_]bool{ false, true }) |cached| {
+        dropCache(path);
+        if (cached) {
+            std.posix.madvise(m.ptr, m.len, 22) catch {}; // MADV_POPULATE_READ: what idle leaves
+        }
+        const t0 = os.monoNs();
+        warm.threads = 4;
+        _ = warm.swapIn(m);
+        const secs = @as(f64, @floatFromInt(os.monoNs() - t0)) / 1e9;
+        std.debug.print("resume {d} GiB from {s}: {d:.2} s ({d:.2} GB/s)\n", .{ gib, if (cached) "page cache" else "SSD", secs, @as(f64, @floatFromInt(m.len)) / 1e9 / secs });
+        const t1 = os.monoNs();
+        _ = xt.unmove(@intFromPtr(m.ptr), m.len);
+        std.debug.print("  release (file mapped back): {d:.1} ms\n", .{@as(f64, @floatFromInt(os.monoNs() - t1)) / 1e6});
+    }
+    dropCache(path);
 }
 
 /// A file of `gib` GiB of random bytes, not compressed (O_DIRECT needs plain extents).

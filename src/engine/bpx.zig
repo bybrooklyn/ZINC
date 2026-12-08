@@ -444,6 +444,7 @@ pub fn q4Tiles(m: *const q4.Q4Matrix, t0: usize, t1: usize) q4.Q4Matrix {
 /// make 8 * parts tasks per phase: every thread gets work, and one slow thread no longer
 /// holds up the layer. gu is [sel][2I], y is [sel][H].
 pub fn experts(pool: ?*Pool, l: Layer, sel: []const u32, aq: []const i8, sum: []const i32, scale: []const f32, inter: usize, hidden: usize, parts: usize, gu: []f32, y: []f32) void {
+    @import("xtier.zig").note(l, sel); // residency tiers count uses
     const Job = struct {
         l: Layer,
         sel: []const u32,

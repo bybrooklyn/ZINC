@@ -504,6 +504,9 @@ pub const Model = struct {
 };
 
 test {
+    _ = @import("xtier.zig");
+    _ = @import("xtier_plan.zig");
+    _ = @import("xtier_model.zig");
     _ = @import("golden_test.zig");
     _ = @import("gpu_test.zig");
     _ = @import("attn_fit.zig");
