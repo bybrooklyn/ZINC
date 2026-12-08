@@ -5,8 +5,6 @@
 //! results never change. ZINC_PREFETCH=1 turns it on (ZINC_PF_THREADS, ZINC_PF_MODE=load|
 //! hint, ZINC_PF_MIN: % hit rate under which it pauses); ZINC_ROUTE_PREDICT=1 prints, at
 //! exit, how well the prediction and the last token's experts matched (route_stats.zig).
-//! Speculative rounds (round_dev) hand over all their rows: the union of each row's top k
-//! is read ahead, after the layer's experts ran.
 const std = @import("std");
 const prio = @import("../gov/prio.zig");
 const bpx = @import("bpx.zig");
@@ -21,9 +19,7 @@ pub const max_k = 16; // predicted experts kept (top-16 recall is logged)
 const max_e = 1024;
 const max_h = 8192;
 const unit = 16 << 10; // bytes a helper claims at a time (a cancel waits for at most one)
-pub const max_set = 64; // a round's union of predictions
-pub const max_rows = 16;
-const max_ranges = 4 * max_set;
+const max_ranges = 4 * max_k;
 const window = 32; // tokens between hit-rate checks
 const probe = 16; // paused: predict one token in this many
 
@@ -93,13 +89,11 @@ pub const Ahead = struct {
     ev: U32 = .init(0),
     lock: std.atomic.Value(bool) = .init(false), // job_*, x
     x: []f32,
-    job: struct { gen: u32 = 0, li: usize = 0, n: usize = 0, rows: usize = 1, touch: bool = false, set: [max_set]u32 = undefined, skip: Skip = undefined } = .{},
+    job: struct { gen: u32 = 0, li: usize = 0, n: usize = 0, touch: bool = false, set: [max_k]u32 = undefined, skip: Skip = undefined } = .{},
     // leader -> main
-    pred: []u32, // [L][max_set]: a row's top max_k, or rows' union of top k
-    pred_n: []usize, // [L] experts in the prediction's top k (or union)
+    pred: []u32, // [L][max_k]
     tag: []U32, // [L] gen of the job that wrote pred
-    logits: []f32, // the leader's, and its copy of x
-    lx: []f32,
+    logits: []f32, // the leader's
     // leader -> touchers: tseq is the job being touched, 0 while rg is rewritten
     tseq: U32 = .init(0),
     active: U32 = .init(0),
@@ -118,7 +112,7 @@ pub const Ahead = struct {
     cached: ?[]const i32 = null, // [L][E] VRAM cache slot or -1 (xcache.slot_of): not read ahead
     paused: u64 = 0, // tokens not read ahead
     st: []rs.Layer,
-    prev: []u32, // [L][max_set] last token's (round's) experts
+    prev: []u32, // [L][max_k] last token's experts
     prev_n: []usize,
     main_logits: []f32,
     tokens: u64 = 0,
@@ -130,7 +124,7 @@ pub const Ahead = struct {
         std.debug.assert(k <= max_k and hidden <= max_h and layers.len >= 2);
         const L = layers.len;
         const a = try gpa.create(Ahead);
-        a.* = .{ .gpa = gpa, .io = io, .o = o, .k = k, .layers = &.{}, .routers = &.{}, .x = &.{}, .pred = &.{}, .pred_n = &.{}, .tag = &.{}, .logits = &.{}, .lx = &.{}, .asked = &.{}, .st = &.{}, .prev = &.{}, .prev_n = &.{}, .main_logits = &.{} };
+        a.* = .{ .gpa = gpa, .io = io, .o = o, .k = k, .layers = &.{}, .routers = &.{}, .x = &.{}, .pred = &.{}, .tag = &.{}, .logits = &.{}, .asked = &.{}, .st = &.{}, .prev = &.{}, .prev_n = &.{}, .main_logits = &.{} };
         errdefer a.free(); // what is allocated so far: the rest is empty
         a.layers = try gpa.dupe(bpx.Layer, layers);
         a.routers = try gpa.alloc(Mat, routers.len);
@@ -142,22 +136,19 @@ pub const Ahead = struct {
         if (routers.len > 1) for (a.routers[1..], routers[1..]) |*d, r| {
             d.data = try gpa.dupe(u8, r.data);
         };
-        a.x = try gpa.alloc(f32, max_rows * hidden);
-        a.pred = try gpa.alloc(u32, L * max_set);
-        a.pred_n = try gpa.alloc(usize, L);
+        a.x = try gpa.alloc(f32, hidden);
+        a.pred = try gpa.alloc(u32, L * max_k);
         a.tag = try gpa.alloc(U32, L);
         a.logits = try gpa.alloc(f32, max_e);
-        a.lx = try gpa.alloc(f32, max_rows * hidden);
         a.asked = try gpa.alloc(u32, L);
         a.st = try gpa.alloc(rs.Layer, L);
-        a.prev = try gpa.alloc(u32, L * max_set);
+        a.prev = try gpa.alloc(u32, L * max_k);
         a.prev_n = try gpa.alloc(usize, L);
         a.main_logits = try gpa.alloc(f32, max_e);
         @memset(a.tag, .init(0));
         @memset(a.asked, 0);
         @memset(a.st, .{});
         @memset(a.prev_n, 0);
-        @memset(a.pred_n, 0);
         if (o.threads > 0) {
             a.threads[0] = try std.Thread.spawn(.{}, leader, .{a});
             a.n_threads = 1;
@@ -183,7 +174,7 @@ pub const Ahead = struct {
 
     fn free(a: *Ahead) void {
         for (a.routers) |r| a.gpa.free(r.data); // router 0 is not copied: empty
-        inline for (.{ "layers", "routers", "x", "pred", "pred_n", "tag", "logits", "lx", "asked", "st", "prev", "prev_n", "main_logits" }) |f| a.gpa.free(@field(a, f));
+        inline for (.{ "layers", "routers", "x", "pred", "tag", "logits", "asked", "st", "prev", "prev_n", "main_logits" }) |f| a.gpa.free(@field(a, f));
         a.gpa.destroy(a);
     }
 
@@ -196,22 +187,16 @@ pub const Ahead = struct {
     /// prediction, cancel its prefetch, and ask for the next layer's (`given`, else
     /// predicted from x; layer 0 gets this token's layer 0).
     pub fn handoff(a: *Ahead, li: usize, x: ?[]const f32, given: ?[]const u32, sel: []const u32) void {
-        a.handoffRows(li, x, 1, given, sel);
-    }
-
-    /// handoff for `rows` rows (x: [rows][H]; sel: their experts, any order, repeats ok).
-    pub fn handoffRows(a: *Ahead, li: usize, x: ?[]const f32, rows: usize, given: ?[]const u32, sel: []const u32) void {
-        std.debug.assert(rows >= 1 and rows <= max_rows);
         const g = a.cancel();
         if (li == 0) a.token();
-        var u: [max_set]u32 = undefined;
-        a.score(li, u[0..unite(&u, 0, sel)]);
+        a.score(li, sel);
         if (!(a.on or a.o.stats or a.tokens % probe == 0)) return;
         const t = (li + 1) % a.layers.len;
         const set = given orelse if (t == 0) a.prev[0..a.prev_n[0]] else null;
         if (set == null and (x == null or a.routers.len <= t)) return;
         if (a.o.threads == 0) { // stats only: predict here
-            a.predictInto(t, set, x, rows, a.main_logits);
+            const pr = a.pred[t * max_k ..][0..max_k];
+            if (set) |s| copySet(pr, s) else predictAll(a.routers[t], x.?, a.main_logits, pr);
             a.tag[t].store(g, .monotonic);
         } else if (a.lock.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return; // being read
         a.asked[t] = g;
@@ -221,13 +206,12 @@ pub const Ahead = struct {
         a.job.li = t;
         a.job.touch = a.on;
         a.job.n = if (set) |s| s.len else 0;
-        a.job.rows = rows;
         a.job.skip = @splat(0);
         const E = a.layers[0].gu.len;
         if (a.cached) |cs| for (cs[t * E ..][0..E], 0..) |slot, e| {
             if (slot >= 0) a.job.skip[e / 64] |= @as(u64, 1) << @intCast(e % 64);
         };
-        if (set) |s| @memcpy(a.job.set[0..s.len], s) else @memcpy(a.x[0..x.?.len], x.?);
+        if (set) |s| @memcpy(a.job.set[0..s.len], s) else @memcpy(a.x, x.?);
         a.lock.store(false, .release);
         a.post.store(g, .release);
         a.io.futexWake(u32, &a.post.raw, 1);
@@ -247,10 +231,10 @@ pub const Ahead = struct {
     }
 
     fn score(a: *Ahead, li: usize, sel: []const u32) void {
-        std.debug.assert(sel.len <= max_set);
+        std.debug.assert(sel.len <= max_k);
         const s = &a.st[li];
         s.actual += sel.len;
-        const prev = a.prev[li * max_set ..][0..max_set];
+        const prev = a.prev[li * max_k ..][0..max_k];
         if (a.prev_n[li] > 0) {
             s.reuse += rs.overlap(sel, prev[0..a.prev_n[li]]);
             s.reuse_n += sel.len;
@@ -266,11 +250,11 @@ pub const Ahead = struct {
             return;
         }
         if (a.done.load(.acquire) == g) s.done += 1;
-        const pr = a.pred[li * max_set ..][0..max_set];
-        const h = rs.overlap(sel, pr[0..a.pred_n[li]]);
+        const pr = a.pred[li * max_k ..][0..max_k];
+        const h = rs.overlap(sel, pr[0..a.k]);
         s.scored += sel.len;
         s.hit8 += h;
-        s.hit16 += rs.overlap(sel, pr[0..@max(a.pred_n[li], max_k)]);
+        s.hit16 += rs.overlap(sel, pr);
         a.win_hit += h;
     }
 
@@ -287,7 +271,7 @@ pub const Ahead = struct {
     fn leader(a: *Ahead) void {
         _ = prio.set(.helper);
         var seen: u32 = 0;
-        const x = a.lx;
+        var x: [max_h]f32 = undefined;
         while (true) {
             var p = a.post.load(.acquire);
             while (p == seen and !a.stop.load(.acquire)) {
@@ -298,48 +282,22 @@ pub const Ahead = struct {
             seen = p;
             while (a.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
             const j = a.job;
-            const xn = j.rows * (a.x.len / max_rows);
-            if (j.n == 0) @memcpy(x[0..xn], a.x[0..xn]);
+            if (j.n == 0) @memcpy(x[0..a.x.len], a.x);
             a.lock.store(false, .release);
             if (a.gen.load(.acquire) != j.gen) continue; // stale
-            a.predictInto(j.li, if (j.n > 0) j.set[0..j.n] else null, x[0..xn], j.rows, a.logits);
-            const pr = a.pred[j.li * max_set ..][0..max_set];
+            const pr = a.pred[j.li * max_k ..][0..max_k];
+            if (j.n > 0) copySet(pr, j.set[0..j.n]) else predictAll(a.routers[j.li], x[0..a.x.len], a.logits, pr);
             a.tag[j.li].store(j.gen, .release);
             if (!j.touch or !a.waitRelease(j.gen)) continue;
-            var go: [max_set]u32 = undefined; // the prediction, less experts the GPU runs
+            var go: [max_k]u32 = undefined; // the top k, less experts the GPU runs
             var n: usize = 0;
-            for (pr[0..a.pred_n[j.li]]) |e| if (e < max_e and j.skip[e / 64] >> @intCast(e % 64) & 1 == 0) {
+            for (pr[0..a.k]) |e| if (e < max_e and j.skip[e / 64] >> @intCast(e % 64) & 1 == 0) {
                 go[n] = e;
                 n += 1;
             };
             a.publish(j.gen, j.li, go[0..n]);
             a.work(j.gen);
         }
-    }
-
-    /// Layer t's prediction: the given set, one row's top max_k, or rows' union of top k.
-    fn predictInto(a: *Ahead, t: usize, set: ?[]const u32, x: ?[]const f32, rows: usize, logits: []f32) void {
-        const pr = a.pred[t * max_set ..][0..max_set];
-        if (set) |s| {
-            copySet(pr, s);
-            a.pred_n[t] = @min(s.len, max_set);
-            return;
-        }
-        const H = x.?.len / rows;
-        if (rows == 1) {
-            @memset(pr[max_k..], std.math.maxInt(u32));
-            predictAll(a.routers[t], x.?, logits, pr[0..max_k]);
-            a.pred_n[t] = a.k;
-            return;
-        }
-        var n: usize = 0;
-        for (0..rows) |r| {
-            var top: [max_k]u32 = undefined;
-            predictAll(a.routers[t], x.?[r * H ..][0..H], logits, top[0..a.k]);
-            n = unite(pr, n, top[0..a.k]);
-        }
-        @memset(pr[n..], std.math.maxInt(u32));
-        a.pred_n[t] = n;
     }
 
     /// Wait until job g's layer has run its experts; false if the job went stale first.
@@ -419,16 +377,6 @@ fn predictAll(router: Mat, x: []const f32, logits: []f32, pr: []u32) void {
     const n = @min(pr.len, router.rows);
     predict(router, x, logits[0..router.rows], pr[0..n]);
     @memset(pr[n..], std.math.maxInt(u32));
-}
-
-/// Add the experts of s not yet in u[0..n] (while room); the new count.
-fn unite(u: []u32, n0: usize, s: []const u32) usize {
-    var n = n0;
-    for (s) |e| if (n < u.len and e != std.math.maxInt(u32) and std.mem.indexOfScalar(u32, u[0..n], e) == null) {
-        u[n] = e;
-        n += 1;
-    };
-    return n;
 }
 
 fn copySet(pr: []u32, s: []const u32) void {

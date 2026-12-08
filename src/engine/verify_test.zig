@@ -587,21 +587,6 @@ test "two-branch rounds cut or swapped by spec_sel (its pick or random) give pla
         try testing.expect(s.spec_sel.?.rounds > 0);
         if (random_pick) try testing.expect(s.spec_sel.?.trimmed > 0);
     }
-    // rounds read ahead each next layer's experts (rows' union): same tokens
-    const prefetch = @import("prefetch.zig");
-    defer prefetch.force = null;
-    prefetch.force = .{ .min_pct = 0, .stats = true };
-    const made = prefetch.made;
-    const pd = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
-    defer pd.deinit();
-    var o: Oracle = .{ .continuation = want, .prompt_len = prompt.len };
-    var s = try rig.session(gpa, pd);
-    defer s.deinit();
-    s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 4, .alt = o.drafter(), .adapt = true };
-    const got = try s.generate(gpa, &prompt, 32, null, .{});
-    defer gpa.free(got);
-    try testing.expectEqualSlices(u32, want, got);
-    if (rig.model.layers[0].moe.bp != null) try testing.expectEqual(made + 1, prefetch.made);
     try testing.expect(!rig.gpu.failed);
 }
 
