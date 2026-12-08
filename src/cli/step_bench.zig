@@ -239,8 +239,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (args.len > 0) {
         const modes = @import("step_modes.zig");
         const r = env("ZINC_BENCH_STEPS", 64);
-        if (std.mem.eql(u8, args[0], "defer")) try modes.deferSweep(gpa, &model, &st, dev, r, out) else if (std.mem.eql(u8, args[0], "streams")) try modes.streams(gpa, &model, dev, pool, r, out) else {
-            try out.writeAll("zn bench step [defer|streams]\n");
+        if (std.mem.eql(u8, args[0], "defer")) try modes.deferSweep(gpa, &model, &st, dev, r, out) else if (std.mem.eql(u8, args[0], "streams")) try modes.streams(gpa, &model, dev, pool, r, out) else if (std.mem.eql(u8, args[0], "rounds")) try @import("step_rounds.zig").run(gpa, &model, &st, dev, out) else {
+            try out.writeAll("zn bench step [defer|streams|rounds]\n");
             return 1;
         }
         return 0;

@@ -25,6 +25,8 @@ var old_head = false;
 /// ZINC_SERIAL_SHARED=1: the shared expert after the routed ones instead of beside them (A/B).
 pub var serial_shared = false;
 /// ZINC_GDN_SEQ=1: prefill GDN token by token (k_gdn_head_n128), not chunkwise (A/B).
+/// Rounds (at most this many tokens) always go token by token: one launch, the state read once.
+pub const gdn_seq_max = 16;
 pub var gdn_seq = false;
 /// ZINC_NO_FUSE=1: decode's conv, head and int8 copy, and each streams update and the next
 /// norm, as separate launches (A/B).
@@ -394,7 +396,7 @@ pub const Dev = struct {
         var nvu: u32 = @intCast(nv);
         var ph = [_]?*anyopaque{ &s, &qkvp, &cdu, &kd, &zz, &aa, &bb, &aexp, &dtb, &nw, &oo, &dku, &dvu, &rep, &eps, &gsl, &nvu, &nn };
         const hb: u32 = @intCast(std.mem.alignForward(usize, dv, 32));
-        if (dk == 128 and dv == 128 and n > 0 and !gdn_seq) { // chunkwise: prep, state, out
+        if (dk == 128 and dv == 128 and n > gdn_seq_max and !gdn_seq) { // chunkwise: prep, state, out
             const nch: u32 = @intCast((n + 63) / 64);
             const need = nv * nch * 64 * (2 * 128 + 1);
             if (need > d.scr_cap) {
