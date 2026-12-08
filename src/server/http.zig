@@ -1720,7 +1720,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !
         for ([_]usize{ 0, 2 }) |k| {
             if (fds[k].revents == 0) continue;
             // CLOEXEC: a restart (exec) must not inherit the sockets
-            const cfd = std.c.accept4(fds[k].fd, null, null, std.c.SOCK.CLOEXEC);
+            const cfd = acceptCloexec(fds[k].fd);
             if (cfd < 0) continue;
             if (cfg.io != null) dispatch(alloc, cfg, cfd) else connection(alloc, cfg, cfd);
         }
@@ -3425,4 +3425,12 @@ test {
     _ = @import("agent_http_test.zig");
     _ = @import("grammar_http_test.zig");
     _ = @import("vision_http_test.zig");
+}
+
+/// accept with CLOEXEC set (accept4 is Linux-only; elsewhere accept + fcntl).
+fn acceptCloexec(fd: std.c.fd_t) std.c.fd_t {
+    if (@import("builtin").os.tag == .linux) return std.c.accept4(fd, null, null, std.c.SOCK.CLOEXEC);
+    const c = std.c.accept(fd, null, null);
+    if (c >= 0) _ = std.c.fcntl(c, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    return c;
 }
