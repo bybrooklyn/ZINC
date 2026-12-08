@@ -17,7 +17,6 @@ pub const shifter = @import("quant/shifter.zig");
 pub const weight_error = @import("quant/weight_error.zig");
 pub const tcq = @import("quant/tcq.zig");
 pub const barrier = @import("cpu/barrier.zig");
-pub const cpu_pool = @import("cpu/pool.zig");
 pub const kern = @import("cpu/kern.zig");
 pub const kern_bench = @import("cpu/kern_bench.zig");
 pub const sys_os = @import("sys/os.zig");
