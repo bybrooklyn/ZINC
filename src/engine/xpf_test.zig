@@ -251,7 +251,7 @@ test "widened tiny model: a GPU-resident prefill with streamed experts matches t
     var kls: [4]f64 = undefined;
     var outs: [4][]f32 = undefined;
     for ([_]f32{ 0, 0.5, -1, 0.5 }, &kls, &outs, 0..) |share, *kl, *out, i| {
-        xpf.Opts.override = if (share < 0) .{ .min_tokens = 1000 } else .{ .min_tokens = 4, .piece = 5, .mb = 64, .cpu = share, .adapt = i == 3 };
+        xpf.Opts.override = if (share < 0) .{ .min_tokens = 1000 } else .{ .min_tokens = 4, .piece = 5, .mb = 64, .cpu = share, .adapt = i == 3, .order = if (i == 3) .hot else .auto };
         if (dev.xpf) |x| x.deinit();
         dev.xpf = null;
         var g = try mz.State.init(gpa, &model);
@@ -286,7 +286,9 @@ test "the CPU's share by chunk at the real shape: half at 256, 3/8 at 512, a qua
     x.k = 8;
     x.pe = 32;
     x.per = .{ 2 * 512 / 8 * 16 * 384, 2 * 512 * 16 * 2, 2048 / 8 * 4 * 512, 2048 * 4 * 2 };
-    x.hshare = &.{};
+    x.hsc = &.{};
+    x.rank = &.{};
+    x.order = .auto;
     x.eg = 0; // (no current share to keep)
     x.cost = .{};
     for ([_]usize{ 256, 512, 1024, 1536, 2048, 4096 }, [_]usize{ 128, 160, 192, 224, 256, 256 }) |n, eg| {
@@ -309,7 +311,7 @@ test "a route profile: the CPU takes the cold experts, all on the GPU is bit-ide
     var cs: [L]Chunk = undefined;
     for (&cs) |*c| c.* = try chunk(a, rnd, N);
     for ([_]bool{ true, false }) |pin| {
-        const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .pin = pin, .cpu = 0, .mb = 64, .adapt = false })).?;
+        const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .pin = pin, .cpu = 0, .mb = 64, .adapt = false, .order = .hot })).?;
         defer x.deinit();
         var base: [L][]f32 = undefined;
         try testing.expect(try x.begin(N));
@@ -342,7 +344,7 @@ test "the CPU takes what the prompt's last chunk used least; a new prompt starts
     var prng = std.Random.DefaultPrng.init(7);
     const rnd = prng.random();
     const r = try rig(a, rnd);
-    const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 5, .cpu = 0.5, .mb = 64 })).?;
+    const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 5, .cpu = 0.5, .mb = 64, .order = .hot })).?;
     defer x.deinit();
     try testing.expectEqualSlices(u16, &.{ 4, 5, 6, 7 }, x.cpuIds(0));
     for (0..2) |_| {

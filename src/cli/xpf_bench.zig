@@ -113,15 +113,16 @@ fn hotCold(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
     }
     var top: f32 = 0;
     for (perm[0 .. E / 4]) |e| top += p[e] / sum;
-    try out.print("  skewed routing (busiest quarter {d:.0}% of choices), auto share; tokens, eg and tok/s in id order, then ranked by the chunk before:\n", .{100 * top});
+    try out.print("  skewed routing (busiest quarter {d:.0}% of choices), auto share; tokens, eg and tok/s (a layer's copy alone): id order, hottest first by the chunk before, the faster a layer (auto):\n", .{100 * top});
     for ([_]usize{ N / 4, N / 2, N }) |n| {
         const b = try skewed(r.gpa, rnd, n, &p);
         const trunk = t512 * @as(f64, @floatFromInt(n)) / 512;
         try out.print("    {d:>6}", .{n});
-        for ([_]bool{ false, true }) |ad| {
+        for ([_]bool{ false, true, true }, [_]@import("../engine/xpf_cost.zig").Order{ .id, .hot, .auto }) |ad, od| {
             var o = xpf.Opts.fromEnv() orelse xpf.Opts{};
             o.cpu = null;
             o.adapt = ad;
+            o.order = od;
             const x = try xpf.XPf.init(r.gpa, r.gpu, r.io, &r.layers, E, H, I, K, N, o) orelse {
                 _ = try refused(out);
                 return;
@@ -130,7 +131,15 @@ fn hotCold(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
             _ = try chunkMs(r, x, &b, n, trunk); // (adapt learns the chunk)
             var best: f64 = 1e9;
             for (0..2) |_| best = @min(best, try chunkMs(r, x, &b, n, trunk));
-            try out.print("  {d:>3} {d:>7.0}", .{ x.eg, tps(n, best) });
+            // the copies alone, a layer (runs of adjacent experts: one call a span each)
+            const t0 = Gpu.now();
+            for (0..L * x.ppl) |g| {
+                if (x.stager) |st| if (g >= 32) try st.wait(@intCast(g - 32));
+                try x.issue(g);
+            }
+            if (x.stager) |st| try st.wait(@intCast(L * x.ppl - 1));
+            try B.syncStream(x.copy);
+            try out.print("  {d:>3} {d:>7.0} (copy {d:.1} ms)", .{ x.eg, tps(n, best), ms(t0) / L });
         }
         try out.writeAll("\n");
         try out.flush();
@@ -163,8 +172,8 @@ fn skewed(gpa: std.mem.Allocator, rnd: std.Random, n: usize, p: *const [E]f32) !
 fn sweep(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
     const t512: f64 = if (std.c.getenv("ZINC_XPF_BENCH_TRUNK")) |v| std.fmt.parseFloat(f64, std.mem.span(v)) catch 3 else 3;
     try out.print("  chunks, tok/s, with a {d:.0} ms trunk a layer at 512 tokens (a host sleep, in proportion):\n", .{t512});
-    try out.writeAll("    tokens  CPU only       GPU  GPU+CPU 1/8  GPU+CPU 1/4  GPU+CPU 1/2\n");
-    const shares = [_]f32{ 0, 0.125, 0.25, 0.5 };
+    try out.writeAll("    tokens  CPU only       GPU  GPU+CPU 1/8  GPU+CPU 1/4  GPU+CPU 3/8  GPU+CPU 1/2  GPU+CPU 5/8\n");
+    const shares = [_]f32{ 0, 0.125, 0.25, 0.375, 0.5, 0.625 };
     for ([_]usize{ N / 4, N / 2, N }) |n| {
         const b = try chunk(r.gpa, rnd, n);
         const trunk = t512 * @as(f64, @floatFromInt(n)) / 512;

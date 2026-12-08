@@ -162,8 +162,9 @@ fn check(a: std.mem.Allocator, ta: *const rt.Trace, tb: *const rt.Trace, window:
     try out.writeAll("(A on B near B on B: hotness holds across the texts; near uniform: it does not)\n");
 }
 
-/// Modelled ms of a chunk's streamed-expert layers on B's chunks: experts in id order with
-/// eg from uniform shares (today) vs hottest first by the profile, eg from its shares.
+/// Modelled ms of a chunk's streamed-expert layers on B's chunks: id order with eg from
+/// uniform shares (today); hottest first by the profile alone; as xpf runs it (profile and
+/// the chunk before, each layer in its faster order).
 fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std.Io.Writer) !void {
     const L = tb.layers;
     const E = tb.experts;
@@ -171,58 +172,64 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
     s.E = E;
     s.k = tb.k;
     const sb = try streams(a, tb);
-    const uni = try a.alloc(f32, E);
-    @memset(uni, 1 / @as(f32, @floatFromInt(E)));
     const base = xc.Cost.fromEnv();
-    const hs = try a.alloc(f32, L * E);
-    const rank = try a.alloc(u16, L * E);
-    for (0..L) |l| {
-        h.rank(l, rank[l * E ..][0..E]);
-        xc.shares(h.row(l), rank[l * E ..][0..E], base.trust, hs[l * E ..][0..E]);
-    }
     const id = try a.alloc(u16, E);
     for (id, 0..) |*v, e| v.* = @intCast(e);
+    const uni = try a.alloc(f32, L * E);
+    @memset(uni, 1 / @as(f32, @floatFromInt(E)));
+    const idl = try a.alloc(u16, L * E);
+    const psc = try a.alloc(f32, L * E); // the profile's shares by id
+    const prk = try a.alloc(u16, L * E);
+    for (0..L) |l| {
+        @memcpy(idl[l * E ..][0..E], id);
+        h.rank(l, prk[l * E ..][0..E]);
+        xc.shares(h.row(l), id, base.trust, psc[l * E ..][0..E]);
+    }
     const cw = try a.alloc(u32, E);
     const m = try a.alloc(f32, E);
+    const mr = try a.alloc(f32, E);
     const prev = try a.alloc(u32, L * E); // the last chunk's counts
-    const ar = try a.alloc(u16, L * E); // ranked by the profile and the last chunk
-    const as = try a.alloc(f32, L * E);
+    const asc = try a.alloc(f32, L * E); // as xpf: shares by id and rank
+    const ark = try a.alloc(u16, L * E);
     const sc = try a.alloc(u32, E);
-    const ps = try a.alloc(f32, E); // the profile's shares by id
     for ([_]f64{ base.trunk_us, 3.8 }, 0..) |tu, pass| {
         if (pass == 1 and tu == base.trunk_us) break;
         var c = base;
         c.trunk_us = tu;
-        try out.print("modelled, {d} layers, trunk {d:.1} us a token; eg and ms a chunk: id order (today), hottest first by the profile, by the profile and the chunk before\n", .{ L, tu });
+        try out.print("modelled, {d} layers, trunk {d:.1} us a token; eg and ms a chunk: id order (today), hottest first by the profile, as xpf runs (profile, chunk before, faster order a layer)\n", .{ L, tu });
         for ([_]usize{ 256, 512, 1024, 2048, 4096 }) |n| {
-            const eu = xc.pick(c, s, uni, n, 32);
-            const ep = xc.pick(c, s, hs, n, 32);
+            const eu = xc.pick(c, s, uni, idl, n, 32, .id);
+            const ep = xc.pick(c, s, psc, prk, n, 32, .hot);
             var t = [3]f64{ 0, 0, 0 };
+            var hot: usize = 0;
             var nw: usize = 0;
             const step = n * tb.k;
             var w: usize = 0;
             while (w + step <= sb[0].len) : (w += step) {
-                const ea = if (nw == 0) ep else blk: {
-                    for (0..L) |l| {
-                        const pr = prev[l * E ..][0..E];
-                        var tot: f64 = 0;
-                        for (pr) |v| tot += @floatFromInt(v);
-                        for (rank[l * E ..][0..E], hs[l * E ..][0..E]) |e, v| ps[e] = v;
-                        for (sc, pr, ps) |*o, v, p| o.* = @intFromFloat(1e6 * (p + @as(f64, @floatFromInt(v)) / @max(tot, 1)));
-                        xhot.rankOf(sc, ar[l * E ..][0..E]);
-                        xc.shares(sc, ar[l * E ..][0..E], 1, as[l * E ..][0..E]);
-                    }
-                    break :blk xc.pick(c, s, as, n, 32);
-                };
+                for (0..L) |l| { // xpf's rerank: half profile, half the chunk before
+                    const pr = prev[l * E ..][0..E];
+                    var tot: f64 = 0;
+                    for (pr) |v| tot += @floatFromInt(v);
+                    const wl: f64 = if (nw > 0 and tot > 0) 0.5 else 0;
+                    for (sc, pr, psc[l * E ..][0..E]) |*o, v, p| o.* = @intFromFloat(@round(1e8 * ((1 - wl) * p + wl * @as(f64, @floatFromInt(v)) / @max(tot, 1))));
+                    xhot.rankOf(sc, ark[l * E ..][0..E]);
+                    xc.shares(sc, id, 1, asc[l * E ..][0..E]);
+                }
+                const ea = xc.pick(c, s, asc, ark, n, 32, .auto);
                 for (0..L) |l| {
                     if (w + step > sb[l].len) continue;
                     countWin(sb[l][w..][0..step], E, cw);
                     xc.shares(cw, id, 1, m);
-                    t[0] += xc.layerMs(c, s, m, n, eu);
-                    xc.shares(cw, rank[l * E ..][0..E], 1, m);
-                    t[1] += xc.layerMs(c, s, m, n, ep);
-                    xc.shares(cw, if (nw == 0) rank[l * E ..][0..E] else ar[l * E ..][0..E], 1, m);
-                    t[2] += xc.layerMs(c, s, m, n, ea);
+                    t[0] += xc.layerMs(c, s, m, n, eu, (eu + 31) / 32);
+                    const pr = prk[l * E ..][0..E];
+                    for (mr, pr) |*v, e| v.* = m[e];
+                    t[1] += xc.layerMs(c, s, mr, n, ep, xc.runsOf(pr, ep, 32));
+                    const ar = ark[l * E ..][0..E];
+                    if (xc.layerBest(c, s, asc[l * E ..][0..E], ar, n, ea, 32, .auto).hot) {
+                        for (mr, ar) |*v, e| v.* = m[e];
+                        t[2] += xc.layerMs(c, s, mr, n, ea, xc.runsOf(ar, ea, 32));
+                        hot += 1;
+                    } else t[2] += xc.layerMs(c, s, m, n, ea, (ea + 31) / 32);
                     @memcpy(prev[l * E ..][0..E], cw);
                 }
                 nw += 1;
@@ -232,7 +239,7 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
                 continue;
             }
             const f: f64 = @floatFromInt(nw);
-            try out.print("  {d:>5}  {d:>3} {d:>7.1}   {d:>3} {d:>7.1} ({d:>5.1}%)   {d:>7.1} ({d:>5.1}%)\n", .{ n, eu, t[0] / f, ep, t[1] / f, 100 * (t[0] - t[1]) / t[0], t[2] / f, 100 * (t[0] - t[2]) / t[0] });
+            try out.print("  {d:>5}  {d:>3} {d:>7.1}   {d:>3} {d:>7.1} ({d:>5.1}%)   {d:>7.1} ({d:>5.1}%, {d:.0}% of layers hottest first)\n", .{ n, eu, t[0] / f, ep, t[1] / f, 100 * (t[0] - t[1]) / t[0], t[2] / f, 100 * (t[0] - t[2]) / t[0], 100 * @as(f64, @floatFromInt(hot)) / f / @as(f64, @floatFromInt(L)) });
         }
     }
     try out.writeAll("(every layer as a GDN layer; attention layers hide more of the copy)\n");
