@@ -772,11 +772,11 @@ pub const Gpu = struct {
     /// mmDev of each ms[i] into ys[i], all on x: x goes to int8 once.
     pub fn mmDevEach(self: *Gpu, ms: []const Mat, n: usize, x: hal.DevPtr, ys: []const hal.DevPtr) !void {
         self.bq_of = .{ 0, 0, 0 }; // (x may have changed since bq was made)
+        defer self.bq_keep = false; // (on an error too: the next mmDev's x may differ)
         for (ms, ys, 0..) |m, y, i| {
             self.bq_keep = i > 0;
             try self.mmDev(m, n, x, y);
         }
-        self.bq_keep = false;
     }
 
     /// Y[t] = m X[t] for n tokens, X [n][cols] and Y [n][rows] in VRAM; no copy, no wait.

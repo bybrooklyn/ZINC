@@ -796,6 +796,48 @@ test "the tensor-core GEMM gives mm_q8q8's floats, ragged rows and token counts"
     try testing.expect(!gpu.failed);
 }
 
+test "mmDevEach failing part way leaves no int8 copy for the next mmDev to reuse" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x5e1);
+    const rnd = prng.random();
+    const rows = 256;
+    const cols = 64;
+    const n = 128; // enough blocks for the GEMM (its int8 copy)
+    const raw = try a.alloc(u16, rows * cols);
+    for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+    const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+    try gpu.uploadQ8(m);
+    const gone: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(try a.dupe(u16, raw)) };
+    const x = try a.alloc(f32, n * cols);
+    var dx: [2]hal.DevPtr = undefined;
+    var dy: [2]hal.DevPtr = undefined;
+    for (&dx, &dy) |*p, *q| {
+        p.* = try gpu.allocF32(n * cols);
+        q.* = try gpu.allocF32(n * rows);
+    }
+    defer for (dx, dy) |p, q| {
+        gpu.freeDev(p);
+        gpu.freeDev(q);
+    };
+    for (x) |*v| v.* = rnd.floatNorm(f32);
+    try gpu.put(dx[0], x);
+    try testing.expectError(error.NotResident, gpu.mmDevEach(&.{ m, gone }, n, dx[0], &.{ dy[0], dy[0] }));
+    for (x) |*v| v.* = rnd.floatNorm(f32); // x changes: its int8 copy must be made again
+    for (dx) |p| try gpu.put(p, x);
+    var got: [2][]f32 = undefined;
+    for (&got, dx, dy) |*g, p, q| {
+        try gpu.mmDev(m, n, p, q);
+        g.* = try a.alloc(f32, n * rows);
+        try gpu.get(g.*, q);
+    }
+    try testing.expectEqualSlices(f32, got[1], got[0]);
+}
+
 test "matrices uploaded as a group run as one and match the CPU; ungrouped ones too" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
