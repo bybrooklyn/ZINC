@@ -131,10 +131,15 @@ fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     const store = c.env.store orelse return error.NoFileStore;
     const io = c.env.io orelse return error.NoIo;
     const lang = std.meta.stringToEnum(sandbox.Language, try need(args, "language")) orelse return error.BadLanguage;
-    const r = sandbox.run(a, io, .{ .workspace = try store.workspace(a, c.conversation), .language = lang, .code = try need(args, "code") }) catch |e| switch (e) {
+    // no conversation (a plain API call): a throwaway workspace, never another's
+    const temp = c.conversation.len == 0;
+    const work = if (temp) try tempDir(a, io) else try store.workspace(a, c.conversation);
+    defer if (temp) std.Io.Dir.cwd().deleteTree(io, work) catch {};
+    var r = sandbox.run(a, io, .{ .workspace = work, .language = lang, .code = try need(args, "code") }) catch |e| switch (e) {
         error.BwrapMissing => return .{ .ok = false, .text = sandbox.missing_hint, .summary = "No sandbox" },
         else => return e,
     };
+    if (temp) r.files = r.files[0..0];
     const out = try a.alloc(tool.FileOut, r.files.len);
     for (r.files, out) |f, *o| o.* = .{ .name = f.name, .url = try std.fmt.allocPrint(a, "/zinc/files/w/{s}/{s}", .{ c.conversation, f.name }) };
     var w: std.Io.Writer.Allocating = .init(a);
@@ -147,6 +152,14 @@ fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     for (r.files) |f| try w.writer.print(" {s}", .{f.name});
     const text = try tool.clip(a, w.written(), c.env.max_result);
     return .{ .ok = r.exit_code == 0, .text = text, .summary = try std.fmt.allocPrint(a, "Exit {d} in {d} ms", .{ r.exit_code, r.ms }), .files = out };
+}
+
+fn tempDir(a: std.mem.Allocator, io: std.Io) ![]const u8 {
+    var rnd: [8]u8 = undefined;
+    io.random(&rnd);
+    const p = try std.fmt.allocPrint(a, "{s}/zinc-ws-{x}", .{ std.mem.span(std.c.getenv("TMPDIR") orelse "/tmp"), rnd });
+    try std.Io.Dir.cwd().createDir(io, p, .fromMode(0o700));
+    return p;
 }
 
 /// Register the manager's tools, already named mcp__<server>__<tool> (gated: they ask

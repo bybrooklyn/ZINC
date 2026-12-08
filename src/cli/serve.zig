@@ -398,8 +398,8 @@ test "restart drops the flags the admin page owns" {
 var vram_cap: u64 = 0;
 
 /// The memory governor over the PLE row caches, the slots and the experts if locked.
-/// Starts the servers in `<data>/mcp.json` and registers their tools; one that fails is
-/// reported and left out (the manager retries it on a call).
+/// Starts the servers in `<data>/mcp.json` (read once: a PUT applies on restart) and
+/// registers their tools; one that fails to start is reported and has no tools.
 fn startMcp(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, data: []const u8, reg: *tools.tool.Registry, slot: *?tools.builtins.mcp.Manager, out: *std.Io.Writer) !void {
     const mcp = tools.builtins.mcp;
     const cfgs = try mcp.config.load(arena, io, try std.fmt.allocPrint(arena, "{s}/mcp.json", .{data}));

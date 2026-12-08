@@ -85,6 +85,13 @@ test "run_code: real code in the sandbox, files back as workspace links" {
     const b = try call(&reg, &env, a, "run_code", "{\"language\":\"bash\",\"code\":\"cat out.txt; exit 3\"}");
     try testing.expect(!b.ok and std.mem.startsWith(u8, b.text, "exit code 3\nstdout:\nhi"));
     try testing.expectError(error.BadLanguage, call(&reg, &env, a, "run_code", "{\"language\":\"ruby\",\"code\":\"1\"}"));
+    // no conversation: a fresh, empty workspace (not the parent of all of them), no files
+    const t = reg.find("run_code").?;
+    var c: tool.Ctx = .{ .arena = a, .env = &env, .conversation = "", .first_source = 1 };
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"language\":\"bash\",\"code\":\"ls -A; echo x > y\"}", .{});
+    const e = try t.call(t, &c, v.object);
+    try testing.expect(e.ok and e.files.len == 0);
+    try testing.expect(std.mem.startsWith(u8, e.text, "exit code 0\nstdout:\n\nstderr:\n"));
 }
 
 test "addMcp: a fake server's tools registered, called and restarted through the manager" {
@@ -97,7 +104,7 @@ test "addMcp: a fake server's tools registered, called and restarted through the
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "fake.py", .data = @embedFile("../testdata/mcp_fake.py") });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const script = try std.fmt.allocPrint(a, "{s}/fake.py", .{buf[0..try tmp.dir.realPath(testing.io, &buf)]});
-    const cfgs = [_]builtins.mcp.Config{.{ .name = "fk", .command = "/usr/bin/python3", .args = &.{script} }};
+    const cfgs = [_]builtins.mcp.Config{.{ .name = "fk", .command = "python3", .args = &.{script} }}; // found on PATH
     var m = try builtins.mcp.Manager.init(testing.allocator, testing.io, &cfgs);
     defer m.deinit();
     var reg: tool.Registry = .{ .gpa = testing.allocator };
