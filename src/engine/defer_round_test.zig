@@ -12,7 +12,8 @@ const BatchDev = @import("batch_dev.zig").BatchDev;
 const argmax = @import("../tok/sampler.zig").argmax;
 const dt = @import("determinism_test.zig");
 
-const Opt = struct { k: usize = 0, same: bool = false };
+/// cache: 0 none, 1 the first half of the layers resident, 2 two slots a layer.
+const Opt = struct { k: usize = 0, same: bool = false, cache: u8 = 0 };
 const Got = struct { logits: []f32, kicked: u64 = 0, landed: u64 = 0, wrong: u64 = 0, deferred: u64 = 0 };
 
 /// dt.run's tokens, chunk at a time: Dev.step (1) or verify rounds kept whole.
@@ -28,6 +29,13 @@ fn run(w: *dt.Wide, gpu: *Gpu, pool: *Pool, chunk: usize, o: Opt) !Got {
     defer d.deinit();
     if (d.xc) |x| x.deinit();
     d.xc = null;
+    if (o.cache > 0) {
+        const c = &m.cfg;
+        const xcache = @import("xcache.zig");
+        const sb = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter);
+        d.xc = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, if (o.cache == 2) 2 * m.layers.len * sb else 0, c.top_k, .{})).?;
+        if (o.cache == 1) for (m.layers[0 .. m.layers.len / 2], 0..) |*l, li| try d.xc.?.makeResident(li, l.moe.bp.?);
+    }
     if (o.k > 0) {
         d.dfr = try Defer.create(gpa, o.k, 0, 0);
         d.dfr.?.same_layer = o.same;
@@ -82,6 +90,33 @@ test "verify rounds defer each row as Dev.step does" {
     try testing.expect(r_on.kicked > 0 and r_on.kicked == r_on.landed and r_on.wrong == 0);
     try testing.expectEqual(s_on.kicked, 4 * r_on.kicked); // a kick a layer for 4 rows
     try testing.expectEqual(s_on.deferred, r_on.deferred);
+    try testing.expect(!gpu.failed);
+}
+
+test "verify rounds defer each row with resident layers and cached experts, as Dev.step" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: dt.Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const pool = try Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    for ([_]u8{ 1, 2 }) |cache| {
+        const s_off = try run(&w, gpu, pool, 1, .{ .cache = cache });
+        defer gpa.free(s_off.logits);
+        const s_on = try run(&w, gpu, pool, 1, .{ .k = 1, .cache = cache });
+        defer gpa.free(s_on.logits);
+        const r_on = try run(&w, gpu, pool, 4, .{ .k = 1, .cache = cache });
+        defer gpa.free(r_on.logits);
+        const effect = dt.gap(s_off.logits, s_on.logits)[0];
+        const on = dt.gap(s_on.logits, r_on.logits)[0];
+        std.debug.print("deferral in rounds, cache {d}: its effect {e:.3}; round vs step {e:.3}\n", .{ cache, effect, on });
+        try testing.expect(on < effect / 20);
+        try testing.expect(r_on.kicked > 0 and r_on.kicked == r_on.landed and r_on.wrong == 0);
+        try testing.expectEqual(s_on.deferred, r_on.deferred);
+    }
     try testing.expect(!gpu.failed);
 }
 
