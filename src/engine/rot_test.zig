@@ -250,3 +250,49 @@ test "widened tiny model: a rotated bitplane file is close to bf16 and beats the
     std.mem.writeInt(u32, rotated[32..36], 2, .little);
     try testing.expectError(error.BadExpertsFile, bpx.attach(&model, rotated));
 }
+
+test "bpSplit: experts' rows across the pool give the one-expert-a-thread outputs bit for bit" {
+    const gpa = testing.allocator;
+    const moe = @import("moe.zig");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ck = mz.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(try widen(a));
+    var model = try mz.Model.init(gpa, &ck, try wideConfig(a));
+    defer model.deinit();
+    const l = bpx.Layout.forModel(&model);
+    const file = try a.alignedAlloc(u8, .@"64", l.fileBytes());
+    var s: Sink = .{ .bytes = file };
+    _ = try bpx.fillRot(gpa, null, &model, null, rot.default_seed, false, &s, null);
+    try bpx.attach(&model, file);
+    const c = &model.cfg;
+    const H = c.hidden_size;
+    const k = c.top_k;
+    const pool = try @import("pool.zig").Pool.create(gpa, testing.io, 8);
+    defer pool.destroy();
+    var st = try mz.State.init(gpa, &model);
+    defer st.deinit();
+    const n = 3;
+    var prng = std.Random.DefaultPrng.init(11);
+    const x = try a.alloc(f32, n * H);
+    for (x) |*v| v.* = prng.random().floatNorm(f32);
+    // 2 experts (4 row parts each), then 3 (2 parts); one expert with a single token (gemv)
+    for ([_][n * 3]u32{ .{ 1, 5, 0, 5, 1, 0, 1, 5, 0 }, .{ 1, 5, 2, 5, 1, 2, 6, 5, 2 } }) |sel| {
+        var out: [2][]f32 = undefined;
+        for (&out, [_]?*@import("pool.zig").Pool{ pool, null }) |*o, p| {
+            var b = try moe.Batch.init(a, c, n);
+            @memset(b.slot_y, 0);
+            for (0..n * k) |i| {
+                b.sel[i] = sel[i];
+                b.wts[i] = if (i % k == 2) 0 else 0.25 + 0.1 * @as(f32, @floatFromInt(i)); // a hit: weight 0
+            }
+            st.pool = p;
+            o.* = try a.alloc(f32, n * H);
+            moe.batchChosen(c, &st, &model.layers[1].moe, 1, &b, n, x, o.*);
+        }
+        try testing.expectEqualSlices(f32, out[1], out[0]);
+    }
+    st.pool = null;
+}
