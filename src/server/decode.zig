@@ -28,7 +28,6 @@ pub const Round = struct {
     snap: ?Snapshot = null, // the host's cut back
     rate: f32 = 1, // the gate (Session.Gate)
     paused: u32 = 0,
-    depth: spec.Depth = .{}, // with opts.adapt, instead of the gate
     t0: u64 = 0, // a round alone: its start, its drafts' time
     draft_ns: u64 = 0,
     // this tick
@@ -136,7 +135,7 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     const saved = s.drafts.enter(t.slot);
     defer s.drafts.leave(t.slot, saved);
     if (!paused) {
-        const want = if (o.adapt) r.depth.pick(out.len) else out.len;
+        const want = if (o.adapt) ss.spec_depth.pick(out.len) else out.len; // the slot's
         const t0 = Gpu.now();
         if (want > 0) r.proposed = o.drafter.propose(o.drafter.ctx, ss.history.items, out[0..want]);
         r.draft_ns = Gpu.now() - t0;
@@ -147,7 +146,7 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     @memcpy(r.own[0..k], out[0..k]);
     // a second branch: alone, on the device trunk (Session's two-branch rounds); a grammar
     // advances while walking, so one path only
-    if (alone and s.bd != null and t.constraint == null) if (o.alt) |a| {
+    if (alone and s.bd != null and t.constraint == null and spec.treeAt(t.params.temperature)) if (o.alt) |a| {
         const got = @min(a.propose(a.ctx, ss.history.items, r.alt[0..out.len]), out.len);
         while (r.alt_n < got and r.alt[r.alt_n] < V) r.alt_n += 1;
         const alt = r.alt[0..r.alt_n];
@@ -400,7 +399,7 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
             try m.decodeBatch(st, path[0..consumed], null);
         }
     }
-    if (r.opts) |o| if (o.adapt and !r.batched) r.depth.timed(r.len + if (r.alt_n > 0) r.alt_n + 1 else 0, Gpu.now() - r.t0, r.draft_ns, r.proposed);
+    if (r.opts) |o| if (o.adapt and !r.batched) ss.spec_depth.timed(r.len + if (r.alt_n > 0) r.alt_n + 1 else 0, Gpu.now() - r.t0, r.draft_ns, r.proposed);
     try ss.history.appendSlice(s.gpa, path[0..consumed]);
     if (r.opts) |o| {
         const saved = s.drafts.enter(t.slot);
@@ -409,7 +408,7 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         if (r.proposed > 0) {
             const own = leading(r.own[0..@min(r.proposed, r.k)], path[1..consumed]);
             if (o.drafter.observe) |ob| ob(o.drafter.ctx, own, r.proposed);
-            if (o.adapt) r.depth.observe(own, r.proposed) else r.score(own, r.proposed);
+            if (o.adapt) ss.spec_depth.observe(own, r.proposed) else r.score(own, r.proposed);
             s.drafted += r.proposed;
             s.accepted += own;
         }

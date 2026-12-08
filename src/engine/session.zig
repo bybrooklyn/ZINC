@@ -551,7 +551,7 @@ pub const Session = struct {
         const V = self.model.cfg.vocab_size;
         // a second drafter's branch (on the device trunk): room for two paths
         // a grammar constraint advances while walking, so one path only
-        const tree = options.alt != null and self.st.dev != null and self.constraint == null;
+        const tree = options.alt != null and self.st.dev != null and self.constraint == null and spec.treeAt(params.temperature);
         const paths: usize = if (tree) 2 else 1;
         const tokens = try alloc.alloc(u32, cap + 2);
         defer alloc.free(tokens);
@@ -662,7 +662,8 @@ pub const Session = struct {
             self.spec_stats.accepted += own_accepted;
             if (proposed > 0) {
                 if (d.observe) |observe| observe(d.ctx, own_accepted, proposed);
-                if (!options.adapt) gate.score(options, own_accepted, proposed) else if (round.verified_draft) self.spec_depth.observe(own_accepted, proposed);
+                // a grammar's forced run holds by construction: not the drafter's to score
+                if (!options.adapt) gate.score(options, own_accepted, proposed) else if (round.verified_draft and forced.len == 0) self.spec_depth.observe(own_accepted, proposed);
             }
             if (self.generation_usage) |usage| usage.work_ns += self.generationNow() - work_start;
             for (tokens[1 .. round.consumed + 1]) |token| {
@@ -806,7 +807,7 @@ pub const Session = struct {
         const W = self.st.streams.len;
         const dev = self.st.dev;
         // a second drafter's branch: both verified in one round (a tree)
-        if (dev != null and k_in > 0 and alt.len > 0) {
+        if (dev != null and k_in > 0 and alt.len > 0 and spec.treeAt(params.temperature)) {
             if (try self.verifyTree(alloc, params, stop_id, tokens, k_in, logits, rows, alt, nodes)) |r| return r;
         }
         // no VRAM for a round's buffers: the drafts go unverified, a plain step instead
@@ -1831,9 +1832,9 @@ test "walkTree: one sample a position, from the target at temperature > 0" {
     const lg = try gpa.alloc(f32, nodes.len * V);
     defer gpa.free(lg);
     @memset(lg, 0);
-    for ([_]usize{ 0, 3 }) |r| {
-        lg[r * V + 101] = 3;
-        lg[r * V + 103] = 2.5;
+    for ([_]usize{ 0, 3 }) |r| { // ~45% each: walking each branch alone gives the second ~25%
+        lg[r * V + 101] = 7.3;
+        lg[r * V + 103] = 7.2;
     }
     lg[1 * V + 102] = 60;
     lg[4 * V + 104] = 60;
@@ -1846,7 +1847,7 @@ test "walkTree: one sample a position, from the target at temperature > 0" {
         if (t.w.accepted > 0) try testing.expectEqual(2, t.w.accepted); // the sure draft too
         seen[i] += 1;
     }
-    const z = @exp(3.0) + @exp(2.5) + @as(f64, @floatFromInt(V - 2));
-    try testing.expectApproxEqAbs(@exp(3.0) / z, seen[0] / trials, 0.03);
-    try testing.expectApproxEqAbs(@exp(2.5) / z, seen[1] / trials, 0.03);
+    const z = @exp(7.3) + @exp(7.2) + @as(f64, @floatFromInt(V - 2));
+    try testing.expectApproxEqAbs(@exp(7.3) / z, seen[0] / trials, 0.03);
+    try testing.expectApproxEqAbs(@exp(7.2) / z, seen[1] / trials, 0.03);
 }

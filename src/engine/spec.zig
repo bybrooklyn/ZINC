@@ -36,15 +36,22 @@ pub fn adaptDefault() bool {
     return std.c.getenv("ZINC_SPEC_FIXED") == null;
 }
 
+/// Two-branch rounds at this temperature (ZINC_TREE_GREEDY=1: only greedy ones, as before).
+pub fn treeAt(temperature: f32) bool {
+    return temperature <= 0 or std.c.getenv("ZINC_TREE_GREEDY") == null;
+}
+
 /// Online draft depth (Options.adapt): each draft position's acceptance (given the ones
-/// before it held) and the ms of a round of n rows, running averages; picks the depth with
-/// the most tokens a second (spec_cost), 0 when plain steps win. Every 8th round goes one
-/// deeper than the best, so the next position's acceptance stays known (and plain steps
-/// try a draft). Sizes not timed yet take the cost model's shape through the timed ones.
+/// before it held) and the ms of a round of n rows, running averages (a size's first time
+/// dropped: graphs record then); picks the depth with the most tokens a second (spec_cost),
+/// 0 when plain steps win. Plain steps come first, until one is timed, and every 64th round
+/// after; every 8th goes one deeper than the best, so the next position's acceptance stays
+/// known. Sizes not timed yet take the cost model's shape through the closest timed one.
 pub const Depth = struct {
     pub const max = 8;
     p: [max]f64 = @splat(0.5),
     ms: [max + 2]f64 = @splat(0), // [rows], 0: not timed yet
+    seen: [max + 2]u8 = @splat(0),
     draft_ms: f64 = 0,
     rounds: u64 = 0,
 
@@ -58,8 +65,9 @@ pub const Depth = struct {
     /// A round of `rows` took ns, its drafts draft_ns.
     pub fn timed(d: *Depth, rows: usize, ns: u64, draft_ns: u64, drafted: usize) void {
         if (rows == 0 or rows >= d.ms.len) return;
-        ema(&d.ms[rows], @as(f64, @floatFromInt(ns)) / 1e6);
         if (drafted > 0) ema(&d.draft_ms, @as(f64, @floatFromInt(draft_ns)) / 1e6 / @as(f64, @floatFromInt(drafted)));
+        d.seen[rows] +|= 1;
+        if (d.seen[rows] > 1) ema(&d.ms[rows], @as(f64, @floatFromInt(ns)) / 1e6);
     }
 
     fn ema(x: *f64, v: f64) void {
@@ -68,7 +76,8 @@ pub const Depth = struct {
 
     pub fn roundMs(d: *const Depth, n: usize) f64 {
         if (d.ms[n] > 0) return d.ms[n];
-        const shape: cost.Costs = .{ .trunk_ms = 10.9, .row_ms = 0.6, .expert_ms = 0.031, .vram = 0.2 };
+        // zn bench round's rig at 40 layers, 20% of expert uses from VRAM
+        const shape: cost.Costs = .{ .trunk_ms = 11.7, .row_ms = 1.5, .expert_ms = 0.028, .vram = 0.2 };
         var near: usize = 0; // the closest timed size
         for (1..d.ms.len) |i| if (d.ms[i] > 0 and (near == 0 or absDiff(i, n) < absDiff(near, n))) {
             near = i;
@@ -84,6 +93,7 @@ pub const Depth = struct {
     pub fn pick(d: *Depth, most: usize) usize {
         const top = @min(most, max);
         d.rounds += 1;
+        if (d.ms[1] == 0 or d.rounds % 64 == 0) return 0; // a plain step's time first
         var k: usize = 0;
         var best: f64 = 1 / d.roundMs(1);
         for (1..top + 1) |i| {
@@ -96,35 +106,41 @@ pub const Depth = struct {
         if (d.rounds % 8 == 0) return @min(top, k + 1);
         return k;
     }
+
+    /// The most common pick of n (tests).
+    fn usual(d: *Depth, n: usize) usize {
+        var c: [max + 1]usize = @splat(0);
+        for (0..n) |_| c[d.pick(max)] += 1;
+        return std.mem.indexOfMax(usize, &c);
+    }
 };
 
 const cost = @import("spec_cost.zig");
 
-test "Depth: deep while drafts hold, plain steps once they miss, back when they hold again" {
+test "Depth: plain steps first; deep while drafts hold, plain once they miss, back after" {
     var d: Depth = .{};
-    for (1..10) |n| d.timed(n, (10 + n) * std.time.ns_per_ms, 0, 0); // cheap rows
+    try std.testing.expectEqual(0, d.pick(8)); // nothing timed
+    for (0..2) |_| for (1..10) |n| d.timed(n, (10 + n) * std.time.ns_per_ms, 0, 0); // cheap rows
     for (0..60) |_| {
         const k = d.pick(8);
         d.observe(k, k); // every draft holds
     }
-    try std.testing.expect(d.pick(8) >= 6);
+    try std.testing.expect(d.usual(16) >= 6);
     for (0..60) |_| {
         const k = d.pick(8);
         d.observe(0, k);
     }
-    var plain: usize = 0;
-    for (0..16) |_| plain += @intFromBool(d.pick(8) == 0);
-    try std.testing.expect(plain >= 14);
+    try std.testing.expectEqual(0, d.usual(16));
     for (0..200) |_| {
         const k = d.pick(8);
         d.observe(k, k);
     }
-    try std.testing.expect(d.pick(8) >= 4);
+    try std.testing.expect(d.usual(16) >= 4);
     // dear rows: shallower
     var e: Depth = .{};
-    for (1..10) |n| e.timed(n, 10 * n * std.time.ns_per_ms, 0, 0);
+    for (0..2) |_| for (1..10) |n| e.timed(n, 10 * n * std.time.ns_per_ms, 0, 0);
     @memset(&e.p, 0.7);
-    try std.testing.expect(e.pick(8) <= 1);
+    try std.testing.expect(e.usual(16) <= 1);
 }
 
 pub const RoundTiming = struct {
