@@ -1130,6 +1130,60 @@ extern "C" __global__ void k_route_n(const float *l, unsigned E, unsigned k, uns
     ad_route(l + t * E, E, k, norm, sel + t * k, w + t * k);
 }
 
+// Decode routing for a cached layer (k <= 8), one block: ad_route on warp 0, then the
+// choice against the layer's cache map (expert -> slot, ~0u: none). The hits go to table/w
+// in route order (runOn's input, zero-padded to 8); st[0] = misses. To mapped host memory:
+// log [ids 8 | wts 8 | hit mask | k], x into hx if anything missed, then *flag = 1 (all
+// hit) or 2.
+extern "C" __global__ void k_xroute(const float *l, unsigned E, unsigned k, unsigned norm, const unsigned *map,
+                                    unsigned *table, float *w, unsigned *st, unsigned *log, const float *x, float *hx,
+                                    unsigned n, volatile unsigned *flag) {
+    __shared__ unsigned sel[8], miss;
+    __shared__ float wv[8];
+    unsigned t = threadIdx.x;
+    if (t < 32) ad_route(l, E, k, norm, sel, wv);
+    __syncthreads();
+    if (t < 32) {
+        unsigned e = t < k ? sel[t] : 0, s = t < k ? map[e] : ~0u;
+        float wt = t < k ? wv[t] : 0.f;
+        unsigned mask = __ballot_sync(0xffffffffu, s != ~0u), nh = __popc(mask);
+        if (s != ~0u) {
+            unsigned p = __popc(mask & ((1u << t) - 1));
+            table[1 + p] = s, w[p] = wt;
+        }
+        if (t >= nh && t < 8) table[1 + t] = 0, w[t] = 0.f;
+        if (t < k) log[t] = e, log[8 + t] = __float_as_uint(wt);
+        if (t == 0) table[0] = nh, log[16] = mask, log[17] = k, st[0] = miss = k - nh;
+    }
+    __syncthreads();
+    if (miss)
+        for (unsigned i = t; i < n; i += blockDim.x) hx[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (t == 0) *flag = miss ? 2 : 1;
+}
+
+// y = the CPU's sum (mapped hy) if k_xroute saw misses, else 0, plus the cached sum yg:
+// the put of hy and k_add in one launch. With misses it first waits for the host's *go.
+extern "C" __global__ void k_xland(const unsigned *st, const volatile unsigned *go, const float *hy, const float *yg,
+                                   float *y, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned miss = st[0];
+    if (miss) {
+        if (threadIdx.x == 0)
+            while (*go == 0) {
+#if __CUDA_ARCH__ >= 700
+                __nanosleep(256);
+#endif
+            }
+        __syncthreads();
+        __threadfence_system();
+    }
+    if (i >= n) return;
+    float h = miss ? ((const volatile float *)hy)[i] : 0.f;
+    y[i] = h + yg[i];
+}
+
 extern "C" __global__ void k_add(float *y, const float *x, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += x[i];
