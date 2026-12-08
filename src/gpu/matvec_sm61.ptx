@@ -134,18 +134,18 @@
 .weak .shared .align 4 .b8 _ZZ9ad_attendILb1EEvPKfPKvS3_PKjS5_PfjjjjjjfjE2sm[16];
 .weak .shared .align 4 .b8 _ZZ9ad_attendILb1EEvPKfPKvS3_PKjS5_PfjjjjjjfjE2sl[16];
 .weak .shared .align 4 .b8 _ZZ9ad_attendILb1EEvPKfPKvS3_PKjS5_PfjjjjjjfjE4sacc[4096];
-.weak .shared .align 16 .b8 _ZZ6xpTileILb1EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3raw[4096];
-.weak .shared .align 16 .b8 _ZZ6xpTileILb1EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sW[9216];
-.weak .shared .align 16 .b8 _ZZ6xpTileILb1EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sX[4608];
-.weak .shared .align 4 .b8 _ZZ6xpTileILb1EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sws[256];
-.weak .shared .align 4 .b8 _ZZ6xpTileILb1EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sxs[256];
-.weak .shared .align 4 .b8 _ZZ6xpTileILb1EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE4srow[128];
-.weak .shared .align 16 .b8 _ZZ6xpTileILb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3raw[4096];
-.weak .shared .align 16 .b8 _ZZ6xpTileILb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sW[9216];
-.weak .shared .align 16 .b8 _ZZ6xpTileILb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sX[4608];
-.weak .shared .align 4 .b8 _ZZ6xpTileILb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sws[256];
-.weak .shared .align 4 .b8 _ZZ6xpTileILb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sxs[256];
-.weak .shared .align 4 .b8 _ZZ6xpTileILb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE4srow[128];
+.weak .shared .align 16 .b8 _ZZ6xpTileILb1ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3raw[4096];
+.weak .shared .align 16 .b8 _ZZ6xpTileILb1ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sW[9216];
+.weak .shared .align 16 .b8 _ZZ6xpTileILb1ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sX[4608];
+.weak .shared .align 4 .b8 _ZZ6xpTileILb1ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sws[256];
+.weak .shared .align 4 .b8 _ZZ6xpTileILb1ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sxs[256];
+.weak .shared .align 4 .b8 _ZZ6xpTileILb1ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE4srow[128];
+.weak .shared .align 16 .b8 _ZZ6xpTileILb0ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3raw[4096];
+.weak .shared .align 16 .b8 _ZZ6xpTileILb0ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sW[9216];
+.weak .shared .align 16 .b8 _ZZ6xpTileILb0ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sX[4608];
+.weak .shared .align 4 .b8 _ZZ6xpTileILb0ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sws[256];
+.weak .shared .align 4 .b8 _ZZ6xpTileILb0ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sxs[256];
+.weak .shared .align 4 .b8 _ZZ6xpTileILb0ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE4srow[128];
 .weak .shared .align 16 .b8 _ZZ5vgRefILi0EEvPKvPK6__halfPvPKfjjjjE2xs[4352];
 .weak .shared .align 16 .b8 _ZZ5vgRefILi0EEvPKvPK6__halfPvPKfjjjjE2ws[4352];
 .weak .shared .align 16 .b8 _ZZ5vgRefILi1EEvPKvPK6__halfPvPKfjjjjE2xs[4352];
@@ -36345,7 +36345,7 @@ $L__BB77_13:
 	cvt.u64.u32 	%rd5, %r27;
 	setp.gt.u32 	%p1, %r3, 31;
 	mul.wide.u32 	%rd146, %r3, 4;
-	mov.b64 	%rd147, _ZZ6xpTileILb1EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE4srow;
+	mov.b64 	%rd147, _ZZ6xpTileILb1ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE4srow;
 	@%p1 bra 	$L__BB78_5;
 // %bb.1:
 	setp.ge.u32 	%p2, %r3, %r2;
@@ -36392,7 +36392,7 @@ $L__BB78_5:
 	cvt.u64.u32 	%rd11, %r22;
 	mul.wide.u32 	%rd12, %r32, 16;
 	mul.wide.u32 	%rd61, %r31, 144;
-	mov.b64 	%rd62, _ZZ6xpTileILb1EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sX;
+	mov.b64 	%rd62, _ZZ6xpTileILb1ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sX;
 	add.s64 	%rd63, %rd62, %rd61;
 	add.s64 	%rd13, %rd63, %rd12;
 	add.s32 	%r33, %r3, -64;
@@ -36404,7 +36404,7 @@ $L__BB78_5:
 	and.b32 	%r36, %r3, 1;
 	cvt.u64.u32 	%rd16, %r36;
 	mul.wide.u32 	%rd65, %r33, 4;
-	mov.b64 	%rd66, _ZZ6xpTileILb1EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sxs;
+	mov.b64 	%rd66, _ZZ6xpTileILb1ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sxs;
 	add.s64 	%rd17, %rd66, %rd65;
 	or.b32 	%r37, %r5, %r31;
 	cvt.u64.u32 	%rd67, %r37;
@@ -36412,10 +36412,10 @@ $L__BB78_5:
 	mul.wide.u32 	%rd68, %r32, 2;
 	add.s64 	%rd19, %rd8, %rd68;
 	cvt.u64.u32 	%rd69, %r3;
-	mov.b64 	%rd70, _ZZ6xpTileILb1EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sws;
+	mov.b64 	%rd70, _ZZ6xpTileILb1ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sws;
 	add.s64 	%rd20, %rd70, %rd146;
 	mul.wide.u32 	%rd71, %r6, 144;
-	mov.b64 	%rd72, _ZZ6xpTileILb1EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sW;
+	mov.b64 	%rd72, _ZZ6xpTileILb1ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sW;
 	add.s64 	%rd21, %rd72, %rd71;
 	shl.b32 	%r38, %r7, 1;
 	and.b32 	%r39, %r3, 64;
@@ -36435,7 +36435,7 @@ $L__BB78_5:
 	mul.wide.u32 	%rd74, %r45, 16;
 	add.s64 	%rd23, %rd6, %rd74;
 	mul.wide.u32 	%rd75, %r3, 16;
-	mov.b64 	%rd76, _ZZ6xpTileILb1EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3raw;
+	mov.b64 	%rd76, _ZZ6xpTileILb1ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3raw;
 	add.s64 	%rd24, %rd76, %rd75;
 	mul.wide.u32 	%rd77, %r40, 24;
 	setp.eq.b32 	%p5, %r39, 0;
@@ -39493,7 +39493,7 @@ $L__BB78_37:
 	cvt.u64.u32 	%rd4, %r28;
 	setp.gt.u32 	%p1, %r27, 31;
 	cvt.u64.u32 	%rd8, %r27;
-	mov.b64 	%rd57, _ZZ6xpTileILb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE4srow;
+	mov.b64 	%rd57, _ZZ6xpTileILb0ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE4srow;
 	@%p1 bra 	$L__BB79_2;
 // %bb.1:
 	setp.lt.u32 	%p2, %r27, %r2;
@@ -39530,7 +39530,7 @@ $L__BB79_2:
 	cvt.u64.u32 	%rd11, %r22;
 	mul.wide.u32 	%rd12, %r34, 16;
 	mul.wide.u32 	%rd59, %r33, 144;
-	mov.b64 	%rd60, _ZZ6xpTileILb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sX;
+	mov.b64 	%rd60, _ZZ6xpTileILb0ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sX;
 	add.s64 	%rd61, %rd60, %rd59;
 	add.s64 	%rd13, %rd61, %rd12;
 	add.s32 	%r35, %r31, -64;
@@ -39541,7 +39541,7 @@ $L__BB79_2:
 	cvt.u64.u32 	%rd15, %r37;
 	and.b64 	%rd16, %rd8, 1;
 	mul.wide.u32 	%rd63, %r35, 4;
-	mov.b64 	%rd64, _ZZ6xpTileILb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sxs;
+	mov.b64 	%rd64, _ZZ6xpTileILb0ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sxs;
 	add.s64 	%rd17, %rd64, %rd63;
 	or.b32 	%r38, %r4, %r33;
 	cvt.u64.u32 	%rd65, %r38;
@@ -39549,10 +39549,10 @@ $L__BB79_2:
 	mul.wide.u32 	%rd66, %r34, 2;
 	add.s64 	%rd19, %rd7, %rd66;
 	shl.b64 	%rd67, %rd8, 2;
-	mov.b64 	%rd68, _ZZ6xpTileILb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sws;
+	mov.b64 	%rd68, _ZZ6xpTileILb0ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3sws;
 	add.s64 	%rd20, %rd68, %rd67;
 	mul.wide.u32 	%rd69, %r6, 144;
-	mov.b64 	%rd70, _ZZ6xpTileILb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sW;
+	mov.b64 	%rd70, _ZZ6xpTileILb0ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE2sW;
 	add.s64 	%rd21, %rd70, %rd69;
 	shl.b32 	%r39, %r7, 1;
 	and.b32 	%r40, %r31, 15;
@@ -39565,7 +39565,7 @@ $L__BB79_2:
 	mul.wide.u32 	%rd72, %r6, 16;
 	add.s64 	%rd23, %rd5, %rd72;
 	shl.b64 	%rd73, %rd8, 4;
-	mov.b64 	%rd74, _ZZ6xpTileILb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3raw;
+	mov.b64 	%rd74, _ZZ6xpTileILb0ELb0EEvPKhPKtPK5uint4PKaPKfPKjjPfjjE3raw;
 	add.s64 	%rd24, %rd74, %rd73;
 	mul.wide.u32 	%rd75, %r40, 32;
 	add.s64 	%rd76, %rd74, %rd75;

@@ -2108,7 +2108,15 @@ __device__ __forceinline__ unsigned long long spread8(unsigned b) {
     return ((v + 0x7f7f7f7f7f7f7f7full) >> 7) & 0x0101010101010101ull;
 }
 
-template <bool BP3>
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+#define XP_MMA 1
+#else
+#define XP_MMA 0
+#endif
+
+// TC: the tensor cores (mma m8n8k16, sm_75+), warp w on rows 16 (w % 4), slots 16 (w / 4);
+// the same int32 sums and scale order as dp4a: the same floats
+template <bool BP3, bool TC>
 __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
                                        const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols) {
     const unsigned TB = BP3 ? 384 : 512;
@@ -2163,6 +2171,34 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
             *(uint2 *)(sW + r * XP_S + s * 8) = make_uint2(lo, hi);
         }
         __syncthreads();
+#if XP_MMA
+        if (TC) {
+            unsigned lane = tid & 31, wr = (tt & 3) * 16, wt = (tt >> 2) * 16;
+            unsigned lo = (lane & 7) * XP_S + (lane >> 3) * 16;
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                unsigned fa[2][4], fb[2][4];
+#pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    ldsm4(fa[i][0], fa[i][1], fa[i][2], fa[i][3], sW + (wr + 8 * i) * XP_S + h * 64 + lo);
+                    ldsm4(fb[i][0], fb[i][1], fb[i][2], fb[i][3], sX + (wt + 8 * i) * XP_S + h * 64 + lo);
+                }
+#pragma unroll
+                for (int i = 0; i < 2; i++)
+#pragma unroll
+                    for (int j = 0; j < 2; j++) {
+                        int ci[2] = {0, 0};
+#pragma unroll
+                        for (int q = 0; q < 4; q++) mma8816(ci, fa[i][q], fb[j][q]);
+                        float s = sws[wr + 8 * i + (lane >> 2)];
+#pragma unroll
+                        for (int e = 0; e < 2; e++) acc[i][2 * j + e] += (float)ci[e] * s * sxs[(wt + 8 * j + 2 * (lane & 3) + e) * 2 + h];
+                    }
+            }
+            __syncthreads();
+            continue;
+        }
+#endif
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             int ai[2][4];
@@ -2188,6 +2224,19 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
         }
         __syncthreads();
     }
+#if XP_MMA
+    if (TC) { // acc[i][2 j + e]: row 16 (w % 4) + 8 i + lane / 4, slot 16 (w / 4) + 8 j + 2 (lane % 4) + e
+        unsigned lane = tid & 31;
+#pragma unroll
+        for (int i = 0; i < 2; i++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                unsigned t = (tt >> 2) * 16 + 8 * (q >> 1) + 2 * (lane & 3) + (q & 1);
+                if (t < it.z) out[(size_t)(it.y + t) * rows + blockIdx.x * 64 + (tt & 3) * 16 + 8 * i + (lane >> 2)] = acc[i][q];
+            }
+        return;
+    }
+#endif
 #pragma unroll
     for (int r = 0; r < 2; r++)
 #pragma unroll
@@ -2200,14 +2249,26 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
 // gate_up (BP3) of each slot's token: x rows from order[slot] / k
 extern "C" __global__ void __launch_bounds__(256) k_xpf_gu(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
                                                            const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols) {
-    xpTile<true>(w, sc, work, xq, xs, order, k, out, rows, cols);
+    xpTile<true, false>(w, sc, work, xq, xs, order, k, out, rows, cols);
 }
 
 // down (Q4) of each slot's activation (row = slot)
 extern "C" __global__ void __launch_bounds__(256) k_xpf_dn(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
                                                            const float *xs, float *out, unsigned rows, unsigned cols) {
-    xpTile<false>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols);
+    xpTile<false, false>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols);
 }
+
+#if XP_MMA
+extern "C" __global__ void __launch_bounds__(256) k_xpf_gu_tc(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
+                                                              const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols) {
+    xpTile<true, true>(w, sc, work, xq, xs, order, k, out, rows, cols);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_xpf_dn_tc(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
+                                                              const float *xs, float *out, unsigned rows, unsigned cols) {
+    xpTile<false, true>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols);
+}
+#endif
 
 // y[t] = (acc ? y[t] : 0) + sum over t's slots on the GPU (inv != ~0) of w * yk[inv]
 extern "C" __global__ void k_xpf_sum(const float *yk, const float *w, const unsigned *inv, float *y, unsigned H, unsigned k, unsigned n, unsigned acc) {

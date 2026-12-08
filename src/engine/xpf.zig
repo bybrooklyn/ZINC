@@ -154,6 +154,10 @@ pub const XPf = struct {
             b.* = B.createEvent() orelse return error.GpuEventFailed;
         }
         inline for (.{ "k_quant_x", "k_rot_quant_xn", "k_xpf_gu", "k_xc_act", "k_xc_act_rot", "k_xpf_dn", "k_xpf_sum" }, 0..) |name, i| x.k_[i] = try gpu.func(name);
+        if (gpu.hasMma() and !@import("gpu.zig").tc_off) { // the tensor cores, same floats
+            x.k_[2] = try gpu.func("k_xpf_gu_tc");
+            x.k_[5] = try gpu.func("k_xpf_dn_tc");
+        }
         if (!try x.acquire()) {
             x.deinit();
             return null;
