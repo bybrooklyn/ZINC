@@ -16,6 +16,7 @@ pub const Costs = struct {
     pair_ms: f64 = 0, // each (row, expert) pair's compute on the CPU
     vram: f64 = 0, // share of expert uses served from VRAM
     draft_ms: f64 = 0, // a drafted token (MTP head step; 0 for lookup)
+    feed_ms: f64 = 0, // each emitted token fed to the MTP head (plain steps too, while it drafts)
 
     pub fn distinct(c: Costs, n: f64) f64 {
         return @min(c.experts, c.top_k * std.math.pow(f64, n, c.beta));
@@ -55,7 +56,8 @@ pub fn treeTokens(pa: []const f64, ka: usize, pb: []const f64, kb: usize) f64 {
 }
 
 pub fn tokPerSec(c: Costs, p: []const f64, k: usize) f64 {
-    return 1000 * chainTokens(p, k) / c.roundMs(k + 1);
+    const e = chainTokens(p, k);
+    return 1000 * e / (c.roundMs(k + 1) + c.feed_ms * e);
 }
 
 /// The depth (0..max) with the most tokens a second.
@@ -94,4 +96,18 @@ test "depth: plain steps when drafts miss, deeper as they hit, shallower as draf
     try tt.expect(best(dear, &.{0.9}, 8) < hi);
     // one row: a plain step's time
     try tt.expectApproxEqAbs(10.9 + 40 * 0.8 * 8 * 0.031, c.roundMs(1), 1e-9);
+}
+
+test "the head's feed: cheaper drafts and feeds go deeper and faster (bench mtp's costs)" {
+    const c: Costs = .{ .trunk_ms = 11.7, .row_ms = 1.5, .expert_ms = 0.028, .vram = 0.2 };
+    var before = c;
+    before.draft_ms = 1.9;
+    before.feed_ms = 1.0;
+    var after = c;
+    after.draft_ms = 0.6;
+    after.feed_ms = 0.47;
+    const p = [_]f64{0.75};
+    const kb = best(before, &p, 8);
+    const ka = best(after, &p, 8);
+    try tt.expect(ka >= kb and tokPerSec(after, &p, ka) > 1.1 * tokPerSec(before, &p, kb));
 }
