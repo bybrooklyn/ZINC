@@ -7,6 +7,7 @@ const Http = @import("mcp_http.zig");
 
 pub const KV = jr.KV;
 pub const Manager = @import("mcp_manager.zig").Manager;
+pub const config = @import("mcp_config.zig");
 
 /// Protocol versions we speak, newest first.
 pub const versions = [_][]const u8{ "2025-06-18", "2025-03-26", "2024-11-05" };
@@ -261,5 +262,6 @@ fn summarize(a: std.mem.Allocator, res: std.json.ObjectMap) ![]u8 {
 
 test {
     _ = jr;
+    _ = config;
     _ = @import("mcp_test.zig");
 }

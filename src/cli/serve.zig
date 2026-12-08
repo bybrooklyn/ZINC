@@ -271,6 +271,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .env = .{ .io = io, .store = &store } };
     defer rt.reg.deinit();
     try tools.builtins.addAll(&rt.reg);
+    // the user's MCP servers (<data>/mcp.json, PUT /zinc/mcp), started now
+    var mcps: ?tools.builtins.mcp.Manager = null;
+    defer if (mcps) |*m| m.deinit();
+    if (tools_on) try startMcp(arena, gpa, io, data, &rt.reg, &mcps, out);
     // Ctrl+C / SIGTERM from here on stop the server gracefully (sys/shutdown.zig)
     try shutdown.install();
     // the tools switch and mode for ZInC's clients come from /zinc/settings (settings.json)
@@ -394,6 +398,25 @@ test "restart drops the flags the admin page owns" {
 var vram_cap: u64 = 0;
 
 /// The memory governor over the PLE row caches, the slots and the experts if locked.
+/// Starts the servers in `<data>/mcp.json` and registers their tools; one that fails is
+/// reported and left out (the manager retries it on a call).
+fn startMcp(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, data: []const u8, reg: *tools.tool.Registry, slot: *?tools.builtins.mcp.Manager, out: *std.Io.Writer) !void {
+    const mcp = tools.builtins.mcp;
+    const cfgs = try mcp.config.load(arena, io, try std.fmt.allocPrint(arena, "{s}/mcp.json", .{data}));
+    if (cfgs.len == 0) return;
+    slot.* = try mcp.Manager.init(gpa, io, cfgs);
+    const m = &slot.*.?;
+    try tools.builtins.addMcp(reg, arena, m);
+    for (cfgs) |c| if (c.enabled) if (m.status(c.name)) |e| try out.print("zn serve: MCP server {s} did not start: {s}\n", .{ c.name, @errorName(e) });
+    try out.print("zn serve: {d} MCP server(s), {d} tools\n", .{ cfgs.len, countMcp(reg) });
+}
+
+fn countMcp(reg: *const tools.tool.Registry) usize {
+    var n: usize = 0;
+    for (reg.list.items) |t| n += @intFromBool(std.mem.startsWith(u8, t.name, "mcp__"));
+    return n;
+}
+
 fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions: *slots.Slots, has_gpu: bool) gov.Governor {
     var caches: std.ArrayList(*ple.RowCache) = .empty;
     for (model.layers) |*l| if (l.ple) |*p| if (ple.cacheOf(p)) |c| {
