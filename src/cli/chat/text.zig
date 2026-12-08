@@ -6,6 +6,12 @@ pub fn seqLen(b: u8) usize {
     return std.unicode.utf8ByteSequenceLength(b) catch 1;
 }
 
+/// The second byte of U+0080-U+009F (after 0xC2): the C1 controls, CSI and OSC among
+/// them, which xterm and VTE obey in UTF-8 too.
+pub fn c1(b: u8) bool {
+    return b >= 0x80 and b <= 0x9f;
+}
+
 /// Terminal columns for a codepoint: 0 for combining marks, 2 for wide East Asian and emoji.
 pub fn cpWidth(cp: u21) usize {
     if (cp < 0x20 or cp == 0x7f) return 0;

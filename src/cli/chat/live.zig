@@ -21,6 +21,10 @@ pub const State = struct {
     pub fn addThinking(st: *State, bytes: []const u8) void {
         for (bytes) |b| {
             const c: u8 = if (b < 0x20 or b == 0x7f) ' ' else b; // no escapes in the live area
+            if (st.tn > 0 and st.tail[st.tn - 1] == 0xc2 and text.c1(c)) { // U+0080-U+009F
+                st.tail[st.tn - 1] = ' ';
+                continue;
+            }
             if (c == ' ' and (st.tn == 0 or st.tail[st.tn - 1] == ' ')) continue;
             if (st.tn == st.tail.len) { // keep the second half, from a codepoint start
                 var k = st.tail.len / 2;
@@ -91,6 +95,15 @@ test "the prompt frame shows progress when known" {
     const st: State = .{ .done = 512, .total = 2048 };
     try std.testing.expectEqual(@as(usize, 1), try frame(&out.writer, &st, 0, 0.5, 80));
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "reading prompt · 512/2K tokens · 25% · 0.5s") != null);
+}
+
+test "the live area drops C1 controls in UTF-8, split or not" {
+    var st: State = .{ .phase = .thinking };
+    st.addThinking("a\xc2");
+    st.addThinking("\x9d52;c;eA==\xc2\x9c b\xc2\x9b2J \xc3\xa9");
+    const got = st.tail[0..st.tn];
+    try std.testing.expect(std.mem.indexOfScalar(u8, got, 0xc2) == null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "52;c;") != null and std.mem.indexOf(u8, got, "\xc3\xa9") != null);
 }
 
 /// `s` without its escape sequences and carriage returns (tests).

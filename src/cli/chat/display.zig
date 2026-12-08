@@ -137,7 +137,9 @@ pub const Display = struct {
         if (d.think == .done) return;
         for (bytes) |b| if (d.hn < d.head.len) {
             const c: u8 = if (b < 0x20 or b == 0x7f) ' ' else b;
-            if (!(c == ' ' and (d.hn == 0 or d.head[d.hn - 1] == ' '))) {
+            if (d.hn > 0 and d.head[d.hn - 1] == 0xc2 and text.c1(c)) { // U+0080-U+009F
+                d.head[d.hn - 1] = ' ';
+            } else if (!(c == ' ' and (d.hn == 0 or d.head[d.hn - 1] == ' '))) {
                 d.head[d.hn] = c;
                 d.hn += 1;
             }
