@@ -114,7 +114,7 @@ pub const Adapt = struct {
     pub fn reserve(a: *const Adapt) u64 {
         const planned = if (placement.current) |p| p.attn_bytes else 0;
         const made = if (a.dev) |d| (if (d.ad) |ad| ad.bytes() else 0) else 0;
-        return placement.mtp_pending + (planned -| made);
+        return placement.mtp_pending + placement.mtp_want.load(.monotonic) + (planned -| made);
     }
 
     const Target = struct { layers: usize, slots: usize };

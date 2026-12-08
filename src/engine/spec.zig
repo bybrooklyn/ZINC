@@ -202,6 +202,7 @@ pub const MtpDrafter = struct {
     fed: bool = false, // the cache already holds the entry for `hidden`
     mark_len: usize = 0, // seen.len at the last mark (0: none), and `hidden` then
     mark_hidden: []f32,
+    drafted: bool = false, // since the last accept (the head's experts follow it: Mtp.roundDone)
 
     pub fn init(alloc: std.mem.Allocator, mtp: *Mtp) !MtpDrafter {
         const w = mtp.state.streams.len;
@@ -267,6 +268,7 @@ pub const MtpDrafter = struct {
             out[n] = m.draftNext(m.hidden(), out[n - 1], pos + n) catch break;
         }
         m.truncate(pos + 1) catch unreachable; // keep only the teacher-forced entry
+        self.drafted = true;
         return n;
     }
 
@@ -282,6 +284,8 @@ pub const MtpDrafter = struct {
         @memcpy(self.hidden, streams[(tokens.len - 1) * w ..][0..w]);
         self.seen.appendSliceAssumeCapacity(tokens);
         self.fed = false;
+        m.roundDone(self.drafted);
+        self.drafted = false;
     }
 
     fn stop(self: *MtpDrafter) void {

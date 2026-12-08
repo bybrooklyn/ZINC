@@ -90,6 +90,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     try dev_head.truncate(dev_head.state.pos - 1);
     try out.print("32K draft vocabulary: its logits within {d:.4} of the full head's\n", .{err});
     try measure(out, &dev_head, "device step, 4-bit experts, 32K draft vocabulary", hid, toks);
+    try dev_head.bitplaneExperts(null);
+    try measure(out, &dev_head, "device step, bitplane experts (CPU), 32K draft vocabulary", hid, toks);
+    dev_head.takeExperts();
+    if (dev_head.expertsHeld()) {
+        try measure(out, &dev_head, "device step, experts in VRAM, 32K draft vocabulary", hid, toks);
+    } else try out.print("(no VRAM for the head's experts: {d} MiB free)\n", .{gpu.freeVram() >> 20});
 
     // the parts alone: the BF16 routed experts on the CPU, the lm_head on the GPU
     const st = &dev_head.state;

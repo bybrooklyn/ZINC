@@ -29,6 +29,7 @@ pub const State = state.State;
 pub const DecodeProfile = state.DecodeProfile;
 pub const Mtp = @import("mtp.zig").Mtp;
 pub const draft_vocab = @import("draft_vocab.zig");
+pub const mtp_x = @import("mtp_x.zig");
 pub const vision = @import("vision.zig");
 pub const vision_lazy = @import("vision_lazy.zig");
 pub const image = @import("image.zig");
@@ -553,6 +554,7 @@ test {
     _ = @import("conv_file.zig");
     _ = Mtp;
     _ = draft_vocab;
+    _ = mtp_x;
     _ = vision;
     _ = vision_lazy;
     _ = image;

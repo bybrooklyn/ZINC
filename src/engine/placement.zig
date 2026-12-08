@@ -44,6 +44,7 @@ pub const Sizes = struct {
     mirror_align: usize = 8, // the mirror's capacity rounds up to this many tokens
     mtp_dense: u64, // the MTP head's int8 matrices
     mtp_tok: u64, // its one-layer mirror a token
+    mtp_experts: u64 = 0, // its routed experts as one resident layer (mtp_x.zig)
     slot: u64, // an expert in the VRAM cache
     layers: usize,
     experts: usize,
@@ -62,6 +63,7 @@ pub const qwen4: Sizes = .{
     .mirror_align = 32,
     .mtp_dense = 70 * MiB + 66 * MiB, // + the 32K draft vocabulary's lm_head rows
     .mtp_tok = 2048 + 128,
+    .mtp_experts = 256 * 1_622_016,
     .slot = 1_622_016,
     .layers = 40,
     .experts = 256,
@@ -106,7 +108,8 @@ pub const Plan = struct {
     attn_bytes: u64 = 0,
     attn_full: bool = false, // covers the working context
     ctx: usize = 0, // the cap (--ctx)
-    mtp_bytes: u64 = 0,
+    mtp_bytes: u64 = 0, // the head's matrices and mirror, and its experts if mtp_x
+    mtp_x: bool = false, // the head's experts in VRAM (drafts never wait on the CPU)
     xres_layers: usize = 0, // layers with every expert in VRAM (no CPU experts)
     xres_bytes: u64 = 0,
     xcache_mb: u64 = 0,
@@ -160,6 +163,11 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
         if (m <= left) {
             p.mtp_bytes = m;
             left -= m;
+        }
+        if (p.mtp_bytes > 0 and z.mtp_experts > 0 and z.mtp_experts <= left) {
+            p.mtp_bytes += z.mtp_experts;
+            p.mtp_x = true;
+            left -= z.mtp_experts;
         }
     }
     const e = split(z, left, w);
@@ -218,7 +226,7 @@ pub fn format(p: Plan, out: *std.Io.Writer) !void {
         try out.print(" VRAM {d:.1} GiB free: trunk {t} {d:.2} GiB{s}", .{ gib(v), p.tier, gib(p.trunk_bytes), if (p.trunk_fits) "" else " (does not all fit)" });
         if (p.attn_cap == 0) try out.writeAll(", attention on the CPU") else try out.print(", attention mirror {d}K tokens {d:.2} GiB{s}", .{ p.attn_cap / 1024, gib(p.attn_bytes), if (p.attn_full) "" else " (short of the working context)" });
         if (p.attn_cap > 0 and p.ctx > p.attn_cap) try out.print(" (longer: fewer layers on the GPU, then the CPU, up to {d}K)", .{p.ctx / 1024});
-        if (p.mtp_bytes > 0) try out.print(", MTP {d:.2} GiB", .{gib(p.mtp_bytes)});
+        if (p.mtp_bytes > 0) try out.print(", MTP {d:.2} GiB{s}", .{ gib(p.mtp_bytes), if (p.mtp_x) " (its experts too)" else "" });
         if (p.xres_layers > 0) try out.print(", experts of {d} layer{s} resident {d:.2} GiB", .{ p.xres_layers, if (p.xres_layers == 1) "" else "s", gib(p.xres_bytes) });
         if (p.xcache_mb == 0) try out.writeAll(", no expert cache") else try out.print(", expert cache {d} MB ({d} a layer){s}", .{ p.xcache_mb, p.xcache_slots, if (p.xcache_pinned) " pinned" else "" });
         try out.writeAll(";");
@@ -247,6 +255,8 @@ pub var ram_slack: u64 = 0;
 pub var experts_file: u64 = 0;
 /// The MTP head's VRAM until it is uploaded (the cache must leave it room).
 pub var mtp_pending: u64 = 0;
+/// VRAM the MTP head waits for to take its experts back (xadapt's reserve: the cache shrinks).
+pub var mtp_want: std.atomic.Value(u64) = .init(0);
 
 /// "12G", "512M", "4096" (MiB) to bytes.
 pub fn parseSize(s: []const u8) ?u64 {

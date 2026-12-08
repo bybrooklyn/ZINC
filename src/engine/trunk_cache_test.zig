@@ -34,7 +34,7 @@ fn bytes(a: std.mem.Allocator, c: ?*tc.Cache, k: Case) ![]u8 {
     const b = switch (k.kind) {
         .q8 => try tc.q8Rows(a, c, k.ms, k.gl, Gpu.q8gRowBytes(k.ms[0].cols, k.gl), &hold),
         .raw => try tc.rawBytes(a, c, k.ms, &hold),
-        .q4 => unreachable,
+        .q4, .bp4 => unreachable,
     };
     return a.dupe(u8, b);
 }
