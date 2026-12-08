@@ -23,7 +23,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     defer out.flush() catch {};
     _ = setenv("ZINC_XCACHE_MB", "0", 0); // every expert on the CPU unless asked
     const gpu = Gpu.init(gpa, 0) catch {
-        try out.writeAll("zn bench round: no CUDA GPU\n");
+        try out.writeAll("zn bench round: no GPU (CUDA or Vulkan)\n");
         return 1;
     };
     defer gpu.deinit();

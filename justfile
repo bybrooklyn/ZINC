@@ -75,6 +75,10 @@ fmt-check:
 ptx:
     NVCC="${NVCC:-/opt/cuda/bin/nvcc}" zig build ptx
 
+# rebuild src/gpu/vk/spv/*.spv (the Vulkan kernels) from src/gpu/vk/*.comp with glslc
+spirv:
+    zig build spirv
+
 # before a push: format, every test (GPU ones must run where there is a GPU, also on sm_61 PTX), release + aarch64 builds
 ci: fmt-check
     #!/usr/bin/env bash

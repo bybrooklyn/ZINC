@@ -208,7 +208,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer out.flush() catch {};
     if (std.c.getenv("ZINC_XCACHE_MB") == null) _ = setenv("ZINC_XCACHE_MB", "128", 0);
     const gpu = Gpu.init(gpa, 0) catch {
-        try out.writeAll("zn bench step: no CUDA GPU\n");
+        try out.writeAll("zn bench step: no GPU (CUDA or Vulkan)\n");
         return 1;
     };
     defer gpu.deinit();

@@ -218,12 +218,11 @@ const Dispatch = struct {
     pub fn waitEvent(s: Stream, e: Event) !void {
         return if (vulkan()) Vk.waitEvent(s, e) else Cuda.waitEvent(s, e);
     }
-    /// Vulkan: false (copies stage through its own buffers).
     pub fn hostRegister(p: []const u8) bool {
-        return if (vulkan()) false else Cuda.hostRegister(p);
+        return if (vulkan()) Vk.hostRegister(p) else Cuda.hostRegister(p);
     }
     pub fn hostUnregister(p: []const u8) void {
-        if (!vulkan()) Cuda.hostUnregister(p);
+        if (vulkan()) Vk.hostUnregister(p) else Cuda.hostUnregister(p);
     }
     pub fn allocHostRing(bytes: usize) !HostRing {
         return if (vulkan()) Vk.allocHostRing(bytes) else Cuda.allocHostRing(bytes);

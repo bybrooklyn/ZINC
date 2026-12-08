@@ -52,6 +52,8 @@ extern "c" fn zinc_vk_event_record(e: Event, s: Stream) bool;
 extern "c" fn zinc_vk_event_sync(e: Event) bool;
 extern "c" fn zinc_vk_event_elapsed(a: Event, b: Event, ms: *f32) bool;
 extern "c" fn zinc_vk_stream_wait_event(s: Stream, e: Event) bool;
+extern "c" fn zinc_vk_host_register(p: *const anyopaque, n: usize) bool;
+extern "c" fn zinc_vk_host_unregister(p: *const anyopaque) void;
 extern "c" fn zinc_vk_host_ring_alloc(n: usize, out: *hal.HostRing) bool;
 extern "c" fn zinc_vk_host_ring_free(r: *hal.HostRing) void;
 extern "c" fn zinc_vk_load(e: [*]const Entry, n: usize) Module;
@@ -135,6 +137,13 @@ pub const Backend = struct {
     }
     pub fn waitEvent(s: Stream, e: Event) !void {
         if (!zinc_vk_stream_wait_event(s, e)) return error.GpuEventFailed;
+    }
+    /// Import host memory in place: uploads from it skip the staging copy (false: unsupported).
+    pub fn hostRegister(p: []const u8) bool {
+        return zinc_vk_host_register(p.ptr, p.len);
+    }
+    pub fn hostUnregister(p: []const u8) void {
+        zinc_vk_host_unregister(p.ptr);
     }
     pub fn allocHostRing(bytes: usize) !hal.HostRing {
         var r = hal.HostRing{};
