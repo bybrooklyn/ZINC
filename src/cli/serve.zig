@@ -392,11 +392,14 @@ pub fn restartArgv(a: std.mem.Allocator, cmdline: []const u8) ![:null]?[*:0]cons
     var out: std.ArrayList(?[*:0]const u8) = .empty;
     var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cmdline, "\x00"), 0);
     while (it.next()) |arg| {
-        const owned = for ([_][]const u8{ "--host", "--ctx", "--experts", "--mtp" }) |f| (if (std.mem.eql(u8, arg, f)) break true) else false;
+        const flags = [_][]const u8{ "--host", "--ctx", "--experts", "--mtp" };
+        const owned = for (flags) |f| (if (std.mem.eql(u8, arg, f)) break true) else false;
         if (owned) {
             _ = it.next();
             continue;
         }
+        const joined = for (flags) |f| (if (std.mem.startsWith(u8, arg, f) and arg.len > f.len and arg[f.len] == '=') break true) else false;
+        if (joined) continue; // --host=x
         try out.append(a, (try a.dupeSentinel(u8, arg, 0)).ptr);
     }
     return out.toOwnedSliceSentinel(a, null);
@@ -405,7 +408,7 @@ pub fn restartArgv(a: std.mem.Allocator, cmdline: []const u8) ![:null]?[*:0]cons
 test "restart drops the flags the admin page owns" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const argv = try restartArgv(arena.allocator(), "zn\x00serve\x00--ctx\x0032768\x00--port\x009000\x00--host\x000.0.0.0\x00--mtp\x00x\x00");
+    const argv = try restartArgv(arena.allocator(), "zn\x00serve\x00--ctx\x0032768\x00--port\x009000\x00--host\x000.0.0.0\x00--mtp\x00x\x00--host=1.2.3.4\x00--ctx=9\x00");
     try std.testing.expectEqual(@as(usize, 4), argv.len);
     try std.testing.expectEqualStrings("--port", std.mem.span(argv[2].?));
     try std.testing.expectEqualStrings("9000", std.mem.span(argv[3].?));
