@@ -111,5 +111,47 @@ test "fast rows are byte for byte the reference packing" {
         _ = rows(&m4, R, C, got);
         rowsRef(&m4, R, C, want);
         try std.testing.expectEqualSlices(u8, want, got);
+        // compact rows: each 32 weights' code bit p is bit i of plane p
+        const got3 = try a.alloc(u8, R * rowBytes3(C));
+        defer a.free(got3);
+        @memset(got3, 0xAA);
+        try std.testing.expectEqual(R * rowBytes3(C), rows3(&m3, R, C, got3));
+        var codes: [512]u8 = undefined;
+        for (0..R) |r| {
+            const row = got3[r * rowBytes3(C) ..][0..rowBytes3(C)];
+            bpx.bp3Row(&m3, r, codes[0..C]);
+            for (0..C) |i| for (0..3) |p| {
+                const plane = std.mem.readInt(u32, row[(i / 32) * 12 + p * 4 ..][0..4], .little);
+                try std.testing.expectEqual((codes[i] >> @intCast(p)) & 1, @as(u8, @intCast((plane >> @intCast(i % 32)) & 1)));
+            };
+            for (0..C / G) |g| try std.testing.expectEqual(bpx.scaleAt(m3.scales_f16, r, g, C / G), std.mem.readInt(u16, row[C / 32 * 12 + 2 * g ..][0..2], .little));
+            try std.testing.expect(std.mem.allEqual(u8, row[C / 32 * 12 + 2 * (C / G) ..], 0));
+        }
     }
+}
+
+/// Row bytes of a bp3 matrix's compact rows (k_xc_mv3): per 32 weights its 3 bit planes
+/// (u32 each, bit i weight i), then the f16 scales, padded to 8.
+pub fn rowBytes3(cols: usize) usize {
+    return std.mem.alignForward(usize, cols / 32 * 12 + cols / G * 2, 8);
+}
+
+/// nrows rows of a bp3.Bp3Matrix as compact rows into out; returns the bytes written. The
+/// tiles keep each 8 weights' planes as bytes (bp3Codes), so this only moves bytes.
+pub fn rows3(m: anytype, nrows: usize, cols: usize, out: []u8) usize {
+    const rb = rowBytes3(cols);
+    const ng = cols / G;
+    for (0..nrows) |r| {
+        const row = out[r * rb ..][0..rb];
+        const rr = r % 8;
+        for (0..ng) |g| {
+            const t = m.planes + ((r / 8) * ng + g) * bp3.tile_bytes + (rr >> 2) * 12 + (rr & 3);
+            for (0..4) |c| for (0..3) |p| for (0..4) |q| {
+                row[(g * 4 + c) * 12 + p * 4 + q] = t[(4 * c + q) * 24 + p * 4];
+            };
+            std.mem.writeInt(u16, row[cols / 32 * 12 + 2 * g ..][0..2], bpx.scaleAt(m.scales_f16, r, g, ng), .little);
+        }
+        @memset(row[cols / 32 * 12 + 2 * ng ..], 0);
+    }
+    return nrows * rb;
 }

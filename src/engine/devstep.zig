@@ -911,7 +911,7 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
     if (model.layers.len == 0 or model.layers[0].moe.bp == null or !gpu.act8) return null;
     const c = &model.cfg;
     const nres = residentLayers(gpu, model);
-    const per = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter) * c.num_experts;
+    const per = xcache.XCache.slotBytesFor(c.hidden_size, c.moe_inter, xcache.gu3For(model)) * c.num_experts;
     const mb: u64 = if (std.c.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else if (placement.current) |p| planned(p, gpu, model, nres, per) else blk: {
         const free = gpu.freeVram();
         const keep: u64 = 700 << 20;
@@ -921,6 +921,7 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
     const x = (xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k, opts: {
         var o = xcache.envOpts();
         o.res_layers = nres;
+        o.gu3 = xcache.gu3For(model);
         break :opts o;
     }) catch |e| {
         std.debug.print("expert cache: {d} MB failed ({s}); none\n", .{ mb, @errorName(e) });
@@ -954,7 +955,7 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
 fn planned(p: placement.Plan, gpu: *Gpu, model: *const Model, nres: usize, per: u64) u64 {
     const keep = placement.headroom + p.attn_bytes + placement.mtp_pending + nres * per;
     const mb = @min(p.xcache_mb, (gpu.freeVram() -| keep) >> 20) / 256 * 256;
-    const slot = xcache.XCache.slotBytes(model.cfg.hidden_size, model.cfg.moe_inter);
+    const slot = xcache.XCache.slotBytesFor(model.cfg.hidden_size, model.cfg.moe_inter, xcache.gu3For(model));
     if (nres >= model.layers.len) return 0;
     return if ((mb << 20) / slot / (model.layers.len - nres) >= placement.min_slots) mb else 0;
 }
@@ -965,7 +966,7 @@ fn residentLayers(gpu: *Gpu, model: *const Model) usize {
     const want: usize = if (std.c.getenv("ZINC_XRES_LAYERS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else if (placement.current) |p| p.xres_layers else 0;
     if (want == 0) return 0;
     const c = &model.cfg;
-    const per = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter) * c.num_experts;
+    const per = xcache.XCache.slotBytesFor(c.hidden_size, c.moe_inter, xcache.gu3For(model)) * c.num_experts;
     const keep = placement.headroom + placement.mtp_pending + (if (placement.current) |p| p.attn_bytes else 0);
     return @min(want, model.layers.len, (gpu.freeVram() -| keep) / per);
 }

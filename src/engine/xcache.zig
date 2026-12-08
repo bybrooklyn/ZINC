@@ -26,6 +26,17 @@ pub var keep_empty = false;
 /// ZINC_XCACHE_WEIGHTED=1 (lfu counts router weight, not uses), ZINC_XCACHE_STRATA=N (Strata's
 /// batched swaps, N fills a round), ZINC_XCACHE_REBAL=N (per-layer quotas every N tokens).
 /// lru2 is the old cache exactly: 2 fills a token unless ZINC_XCACHE_FILLS says otherwise.
+/// Whether model's cache takes compact gate_up rows: every expert's gate_up is BP3
+/// (ZINC_XC_GU3=0: 4-bit rows, for A/B).
+pub fn gu3For(model: anytype) bool {
+    if (std.c.getenv("ZINC_XC_GU3")) |v| if (v[0] == '0') return false;
+    for (model.layers) |*l| {
+        const bp = l.moe.bp orelse return false;
+        for (bp.gu) |m| if (m.kind != .bp3) return false;
+    }
+    return model.layers.len > 0;
+}
+
 pub fn envOpts() xslots.Opts {
     var o: xslots.Opts = .{};
     if (std.c.getenv("ZINC_XCACHE_POLICY")) |v| o.policy = std.meta.stringToEnum(xslots.Policy, std.mem.span(v)) orelse o.policy;
@@ -68,6 +79,9 @@ pub const XCache = struct {
     n_staged: usize = 0, // pending fills converted into rowbuf already (prepFills)
     sent: hal.Event = null, // recorded after the last fills' uploads (rowbuf free again)
     k: [5]hal.Func,
+    /// gate_up slots hold compact BP3 rows (k3: k_xc_mv3); every layer's gate_up is BP3.
+    gu3: bool = false,
+    k3: hal.Func = null,
     /// Rotated experts (xrot.zig): h goes in rotated by the layer's rot_seed (set per layer).
     rot: ?*xrot.XRot = null,
     rot_seed: u32 = 0,
@@ -83,9 +97,18 @@ pub const XCache = struct {
 
     const rowBytes = xpack.rowBytes;
 
-    /// VRAM bytes of one cached expert.
+    /// VRAM bytes of one cached expert (4-bit rows).
     pub fn slotBytes(hidden: usize, inter: usize) usize {
-        return 2 * inter * rowBytes(hidden) + hidden * rowBytes(inter);
+        return slotBytesFor(hidden, inter, false);
+    }
+
+    /// VRAM bytes of one cached expert; gu3: gate_up as compact BP3 rows (xpack.rows3).
+    pub fn slotBytesFor(hidden: usize, inter: usize, gu3: bool) usize {
+        return 2 * inter * guRowBytes(hidden, gu3) + hidden * rowBytes(inter);
+    }
+
+    fn guRowBytes(cols: usize, gu3: bool) usize {
+        return if (gu3) xpack.rowBytes3(cols) else rowBytes(cols);
     }
 
     /// Up to `budget` bytes of slots, for the layers past o.res_layers; null if that is less
@@ -93,7 +116,7 @@ pub const XCache = struct {
     /// lists are that long). A budget of 0 gives no slots, for resident layers only.
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, layers: usize, experts: usize, hidden: usize, inter: usize, budget: u64, top_k: usize, o: xslots.Opts) !?*XCache {
         if (top_k > max_hits) return null;
-        const slot_bytes = slotBytes(hidden, inter);
+        const slot_bytes = slotBytesFor(hidden, inter, o.gu3);
         const nres = @min(o.res_layers, layers);
         const quota: usize = if (nres == layers) 0 else @intCast(@min(experts, budget / slot_bytes / (layers - nres)));
         if (quota == 0 and budget != 0) return null;
@@ -127,6 +150,10 @@ pub const XCache = struct {
             break :blk @as([*]u8, @ptrCast(r.host_ptr.?))[0..nb];
         } else |_| try gpa.alloc(u8, nb);
         x.k = .{ try gpu.func("k_xc_mv"), try gpu.func("k_xc_act"), try gpu.func("k_xc_sum"), try gpu.func("k_add"), try gpu.func("k_route") };
+        if (o.gu3) {
+            x.gu3 = true;
+            x.k3 = try gpu.func("k_xc_mv3");
+        }
         return x;
     }
 
@@ -324,7 +351,7 @@ pub const XCache = struct {
 
     pub fn convert(x: *const XCache, gu: *const bpx.XMat, dn: *const bpx.XMat, b: []u8) void {
         var at: usize = 0;
-        at += rows(gu, 2 * x.inter, x.hidden, b[at..]);
+        at += if (x.gu3) xpack.rows3(&gu.asBp3(), 2 * x.inter, x.hidden, b[at..]) else rows(gu, 2 * x.inter, x.hidden, b[at..]);
         at += rows(dn, x.hidden, x.inter, b[at..]);
         std.debug.assert(at == x.slot_bytes);
     }
@@ -401,13 +428,13 @@ pub const XCache = struct {
         var cols: u32 = @intCast(H);
         var zp: f32 = x.layer_zp[0];
         var p1 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff, &pxq, &pxs, &xstride, &gu, &nrow, &cols, &zp };
-        try x.gpu.launch(x.k[0], .{ @intCast((2 * I + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        try x.gpu.launch(if (x.gu3) x.k3 else x.k[0], .{ @intCast((2 * I + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p1);
         var aq = x.aq;
         var as = x.as;
         var Iu: u32 = @intCast(I);
         var p2 = [_]?*anyopaque{ &gu, &cnt, &aq, &as, &Iu };
         if (x.rot) |r| try r.act(gu, cnt, aq, as, I, max_hits, x.rot_seed) else try x.gpu.launch(x.k[1], .{ @intCast((I / 64 + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p2);
-        var moff2: u64 = 2 * I * rowBytes(H);
+        var moff2: u64 = 2 * I * guRowBytes(H, x.gu3);
         var xstride2: u64 = I;
         var yk = x.yk;
         var rows2: u32 = @intCast(H);

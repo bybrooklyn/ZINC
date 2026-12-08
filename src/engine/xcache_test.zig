@@ -309,3 +309,73 @@ test "cached experts in other formats (BP2 gate_up, BP3 down) match the CPU kern
     std.debug.print("cached bp2/bp3 expert vs CPU: {e:.3} (wrong zero points {e:.3})\n", .{ e, e0 });
     try testing.expect(e < 0.06 and e0 > 0.3);
 }
+
+test "compact BP3 gate_up rows (gu3) match the 4-bit rows and the CPU kernels" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x3b3);
+    const rnd = prng.random();
+    const Mat = @import("mat.zig").Mat;
+    const X = bpx.XMat;
+    const wg = try a.alloc(f32, 2 * I * H);
+    for (wg) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+    const wd = try a.alloc(f32, H * I);
+    for (wd) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+    const gd = try a.alignedAlloc(u8, .@"64", 2 * I / 8 * (H / 128) * bpx.Kind.bp3.tileBytes() + 64);
+    const gs = try a.alloc(u16, 2 * I * (H / 128));
+    _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 3, null, gd, gs);
+    const dd = try a.alignedAlloc(u8, .@"64", H / 8 * (I / 128) * bpx.Kind.q4.tileBytes());
+    const ds = try a.alloc(u16, H * (I / 128));
+    _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, dd, ds);
+    const gu = [_]X{.init(.bp3, 2 * I, H, gd.ptr, gs.ptr)};
+    const dn = [_]X{.init(.q4, H, I, dd.ptr, ds.ptr)};
+    const bp: bpx.Layer = .{ .gu = &gu, .dn = &dn };
+    var xv: [H]f32 = undefined;
+    for (&xv) |*v| v.* = rnd.floatNorm(f32);
+    const dx = try gpu.allocF32(H);
+    defer gpu.freeDev(dx);
+    try gpu.put(dx, &xv);
+    try gpu.quantX(dx, H);
+    const xs = gpu.xslot(dx, H).?;
+    var y: [2][H]f32 = undefined;
+    for (&y, [_]bool{ true, false }) |*yo, gu3| {
+        const x = (try xcache.XCache.init(gpa, gpu, 1, 1, H, I, 8 << 20, 2, .{ .gu3 = gu3 })).?;
+        defer x.deinit();
+        try testing.expectEqual(xcache.XCache.slotBytesFor(H, I, gu3), x.slot_bytes);
+        try x.missed(0, 0, bp);
+        try x.missed(0, 0, bp);
+        try x.flushFills();
+        x.layer_zp = bpx.zeroPoints(bp);
+        try x.run(&.{x.lookup(0, 0).?}, &.{1}, xs.xq, xs.xs);
+        try gpu.get(yo, x.yg);
+    }
+    try testing.expect(xcache.XCache.slotBytesFor(H, I, true) < xcache.XCache.slotBytesFor(H, I, false));
+    var aq: [H]i8 align(64) = undefined;
+    var sum: [H / bpx.ag]i32 = undefined;
+    var sc: [H / bpx.ag]f32 = undefined;
+    bpx.quantAct(&xv, &aq, &sum, &sc);
+    var g: [2 * I]f32 = undefined;
+    bpx.xmat.gemv(&gu[0], &aq, &sum, &sc, &g);
+    var act: [I]f32 = undefined;
+    for (&act, g[0..I], g[I..]) |*o, gv, u| o.* = silu(gv) * u;
+    var aq2: [I]i8 align(64) = undefined;
+    var sum2: [I / bpx.ag]i32 = undefined;
+    var s2: [I / bpx.ag]f32 = undefined;
+    bpx.quantAct(&act, &aq2, &sum2, &s2);
+    var cpu: [H]f32 = undefined;
+    bpx.xmat.gemv(&dn[0], &aq2, &sum2, &s2, &cpu);
+    var ref: [H]f64 = undefined;
+    for (&ref, cpu) |*r, v| r.* = v;
+    var ref4: [H]f64 = undefined;
+    for (&ref4, y[1]) |*r, v| r.* = v;
+    const e = relErr(&y[0], &ref);
+    const e4 = relErr(&y[1], &ref);
+    const d = relErr(&y[0], &ref4);
+    std.debug.print("compact bp3 gate_up vs CPU {e:.3}, 4-bit rows vs CPU {e:.3}, compact vs 4-bit {e:.3}\n", .{ e, e4, d });
+    try testing.expect(e < 0.06 and d < 1e-4);
+}
