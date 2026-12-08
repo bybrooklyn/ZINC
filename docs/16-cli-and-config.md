@@ -44,7 +44,9 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_BF16_DOWN` | With a qmat experts file, keep `down` BF16. |
 | `ZINC_MTP_HOST` | Keep the MTP head off the GPU-resident path. |
 | `ZINC_HOST_VERIFY` | Verify speculative drafts on the host path (A/B). |
-| `ZINC_SPEC_MIN_ACCEPT` | Plain steps while the share of accepted drafts is below this (e.g. `0.5`); default off. |
+| `ZINC_SPEC_MIN_ACCEPT` | Plain steps while the share of accepted drafts is below this (e.g. `0.5`); default off. Only with `ZINC_SPEC_FIXED=1`. |
+| `ZINC_SPEC_FIXED` | `1`: always draft `--spec N` (MTP default 2) with the acceptance gate, instead of the adaptive depth (`spec.Depth`: per-position acceptance and measured round times, 0 when plain steps win; MTP up to `--spec N`, else 4). |
+| `ZINC_BENCH_PROF`, `ZINC_BENCH_VRAM`, `ZINC_BENCH_DRAFT_US` | `bench round`: kernel times of a 1- and 9-row round; the model's VRAM share of expert uses (%, default 20) and draft cost. |
 | `ZINC_COMMIT` | `gate`: the commit recorded in the report. |
 | `ZINC_BENCH_TOKENS` | `bench gpu`: tokens in the prefill GEMM (default 32). |
 | `ZINC_GDN_BENCH`, `ZINC_FUSE_BENCH`, `ZINC_ATTN_BENCH`, `ZINC_NO_THP` | Tests and benchmark programs only. |
