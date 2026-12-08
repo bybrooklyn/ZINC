@@ -301,7 +301,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const pid_file = try std.fmt.allocPrintSentinel(arena, "{s}/serve.pid", .{data}, 0);
     // zn's own tools (docs/29): the built-ins, files and workspaces under the data dir
     var store: tools.files.Store = .{ .root = data, .io = io };
-    var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .env = .{ .io = io, .store = &store } };
+    // web_search's backend: <data>/search.json (SearXNG, Brave, Tavily), else DuckDuckGo
+    const search = tools.engines.load(arena, io, try std.fmt.allocPrint(arena, "{s}/search.json", .{data}));
+    if (tools_on and search.backend != .ddg) try out.print("zn serve: web search through {s} (search.json)\n", .{tools.engines.name(search.backend)});
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .env = .{ .io = io, .store = &store, .search = search } };
     defer rt.reg.deinit();
     try tools.builtins.addAll(&rt.reg);
     // the user's MCP servers (<data>/mcp.json, PUT /zinc/mcp), started now

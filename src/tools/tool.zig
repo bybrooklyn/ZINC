@@ -25,6 +25,8 @@ pub const Env = struct {
     io: ?std.Io = null,
     store: ?*files.Store = null,
     web: web.Options = .{},
+    /// web_search's backend (<data>/search.json; DuckDuckGo when unset).
+    search: @import("engines.zig").Config = .{},
     /// A tool result's cap, in bytes (about 4 per token).
     max_result: usize = 32 * 1024,
 };

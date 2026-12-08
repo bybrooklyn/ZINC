@@ -20,6 +20,7 @@ pub const passages = @import("passages.zig");
 pub const tags = @import("tags.zig");
 pub const dates = @import("dates.zig");
 pub const rank = @import("rank.zig");
+pub const engines = @import("engines.zig");
 
 /// What serve hands the HTTP layer: the built-ins (and MCP tools) and what they reach.
 pub const Runtime = struct {
