@@ -1,8 +1,10 @@
 //! run_code: Python or bash in a bubblewrap sandbox. No network, no host files but /usr and a
-//! read-write workspace at /work; limits via prlimit inside the sandbox; a wall clock that
-//! kills the whole pid namespace.
+//! read-write workspace at /work; per-process limits via prlimit, totals via a transient
+//! systemd user scope (when there is a user manager), a seccomp filter (seccomp.zig), a
+//! workspace quota, and a wall clock that kills the whole pid namespace.
 const std = @import("std");
 const ws = @import("sandbox_files.zig");
+const seccomp = @import("seccomp.zig");
 const linux = std.os.linux;
 
 pub const File = ws.File;
@@ -17,6 +19,12 @@ pub const Limits = struct {
     tmp_bytes: u64 = 64 << 20, // /tmp and /dev/shm tmpfs each
     output_bytes: usize = 256 << 10, // per stream
     files_bytes: usize = 16 << 20, // all reported files together
+    // all processes of one run together (the user scope; prlimit-only without one)
+    scope_mem_bytes: u64 = 4 << 30, // MemoryMax, no swap
+    scope_tasks: u32 = 128, // TasksMax
+    scope_cpu_pct: u32 = 400, // CPUQuota
+    /// The workspace's size: past it a run gets no writes (RLIMIT_FSIZE 0) until files go.
+    quota_bytes: u64 = 1 << 30,
 };
 
 pub const Language = enum { python, bash };
@@ -41,6 +49,10 @@ pub const Result = struct {
     killed_oom: bool,
     /// stdout or stderr was cut at `output_bytes`.
     truncated: bool,
+    /// The workspace is at its quota: this run could not write (or filled it).
+    quota_full: bool = false,
+    /// The run had a user scope (total memory/task/CPU limits).
+    scoped: bool = false,
 
     pub fn deinit(r: *Result, a: std.mem.Allocator) void {
         a.free(r.stdout);
@@ -93,7 +105,12 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
     defer arena_state.deinit();
     const ar = arena_state.allocator();
     const work = try std.Io.Dir.cwd().realPathFileAlloc(io, o.workspace, ar);
-    const before = try ws.snapshot(ar, io, work);
+    var cut = false;
+    const before = try ws.snapshotCut(ar, io, work, &cut);
+    const used = ws.usage(before, cut);
+    var opts = o;
+    // writes only up to the quota (per file; the size is checked again after the run)
+    opts.limits.file_bytes = @min(o.limits.file_bytes, o.limits.quota_bytes -| used);
 
     // The script: a private host temp file, bound read-only outside /work.
     var rnd: [8]u8 = undefined;
@@ -107,11 +124,21 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
     }
     defer std.Io.Dir.cwd().deleteFile(io, code_path) catch {};
 
-    const argv = try buildArgv(ar, bwrap, prlimit, work, code_path, o);
-    // bwrap is pid 1 inside, and its /proc/1/environ is readable: give it nothing of ours.
+    const filter = try seccomp.memfd(ar);
+    defer if (filter >= 0) {
+        _ = std.c.close(filter);
+    };
+    const scope = scoped(a, io);
+    var argv: std.ArrayList([]const u8) = .empty;
+    if (scope) try argv.appendSlice(ar, try scopeArgv(ar, io, opts.limits));
+    try argv.appendSlice(ar, try buildArgv(ar, bwrap, prlimit, work, code_path, filter, opts));
+    // bwrap is pid 1 inside, and its /proc/1/environ is readable: give it nothing of ours
+    // (systemd-run gets the user bus, then `env -i` clears it).
     var env = std.process.Environ.Map.init(ar);
     try env.put("PATH", "/usr/bin:/bin");
-    var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+    if (scope) for ([_][]const u8{ "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS" }) |k|
+        if (std.c.getenv(try ar.dupeSentinel(u8, k, 0))) |v| try env.put(k, std.mem.span(v));
+    var child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &env, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     var err: std.ArrayList(u8) = .empty;
@@ -134,6 +161,10 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
             std.mem.indexOf(u8, err.items, "Cannot allocate memory") != null or
             std.mem.indexOf(u8, err.items, "out of memory") != null)));
     const files = try ws.changed(a, io, work, before, o.limits.files_bytes);
+    var after_arena = std.heap.ArenaAllocator.init(a);
+    defer after_arena.deinit();
+    const after = try ws.snapshotCut(after_arena.allocator(), io, work, &cut);
+    const full = used >= o.limits.quota_bytes or ws.usage(after, cut) >= o.limits.quota_bytes;
     return .{
         .stdout = try out.toOwnedSlice(a),
         .stderr = try err.toOwnedSlice(a),
@@ -143,13 +174,54 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
         .timed_out = timed_out or xcpu,
         .killed_oom = oom,
         .truncated = truncated,
+        .quota_full = full,
+        .scoped = scope,
     };
 }
 
-fn buildArgv(ar: std.mem.Allocator, bwrap: []const u8, prlimit: []const u8, work: []const u8, code_path: []const u8, o: Options) ![]const []const u8 {
+var scope_state: std.atomic.Value(u8) = .init(0); // 0 unknown, 1 yes, 2 no
+
+/// Whether `systemd-run --user --scope` works here (probed once, with the real properties).
+pub fn scoped(a: std.mem.Allocator, io: std.Io) bool {
+    switch (scope_state.load(.acquire)) {
+        1 => return true,
+        2 => return false,
+        else => {},
+    }
+    const yes = probeScope(a, io);
+    scope_state.store(if (yes) 1 else 2, .release);
+    return yes;
+}
+
+fn probeScope(a: std.mem.Allocator, io: std.Io) bool {
+    if (std.c.getenv("XDG_RUNTIME_DIR") == null) return false;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var argv: std.ArrayList([]const u8) = .empty;
+    argv.appendSlice(ar, scopeArgv(ar, io, .{}) catch return false) catch return false;
+    argv.append(ar, "true") catch return false;
+    const r = std.process.run(ar, io, .{ .argv = argv.items }) catch return false;
+    return r.term == .exited and r.term.exited == 0;
+}
+
+/// `systemd-run --user --scope ... -- env -i PATH=...`: the run's totals.
+fn scopeArgv(ar: std.mem.Allocator, io: std.Io, L: Limits) ![]const []const u8 {
+    const run_ = which(ar, io, "systemd-run") orelse return error.NoSystemdRun;
+    const env = which(ar, io, "env") orelse return error.NoSystemdRun;
+    return ar.dupe([]const u8, &.{
+        run_,                                                         "--user",                                                          "--scope",                                                       "--quiet",         "--collect",
+        "-p",                                                         try std.fmt.allocPrint(ar, "MemoryMax={d}", .{L.scope_mem_bytes}), "-p",                                                            "MemorySwapMax=0", "-p",
+        try std.fmt.allocPrint(ar, "TasksMax={d}", .{L.scope_tasks}), "-p",                                                              try std.fmt.allocPrint(ar, "CPUQuota={d}%", .{L.scope_cpu_pct}), "--",              env,
+        "-i",                                                         "PATH=/usr/bin:/bin",
+    });
+}
+
+fn buildArgv(ar: std.mem.Allocator, bwrap: []const u8, prlimit: []const u8, work: []const u8, code_path: []const u8, filter: i32, o: Options) ![]const []const u8 {
     var v: std.ArrayList([]const u8) = .empty;
     const L = o.limits;
     try v.appendSlice(ar, &.{ bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--hostname", "zinc", "--ro-bind", "/usr", "/usr" });
+    if (filter >= 0) try v.appendSlice(ar, &.{ "--seccomp", try std.fmt.allocPrint(ar, "{d}", .{filter}) });
     // /bin, /lib... are symlinks into /usr on merged systems, real dirs elsewhere.
     for ([_][]const u8{ "/bin", "/sbin", "/lib", "/lib64", "/lib32" }) |p| {
         var buf: [256]u8 = undefined;
@@ -213,4 +285,5 @@ fn pump(a: std.mem.Allocator, io: std.Io, child: *std.process.Child, out: *std.A
 
 test {
     _ = @import("sandbox_test.zig");
+    _ = @import("seccomp.zig");
 }

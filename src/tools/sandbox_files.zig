@@ -44,6 +44,12 @@ fn openRegular(io: std.Io, dir: std.Io.Dir, name: [:0]const u8) ?std.Io.File {
 /// Regular files under `root`; unreadable dirs are skipped and the walk stops at `max_walk`
 /// entries or any other error, so code in the sandbox cannot break later runs.
 pub fn snapshot(ar: std.mem.Allocator, io: std.Io, root: []const u8) !Snapshot {
+    var cut = false;
+    return snapshotCut(ar, io, root, &cut);
+}
+
+/// snapshot; `cut` is set when the walk stopped at `max_walk`.
+pub fn snapshotCut(ar: std.mem.Allocator, io: std.Io, root: []const u8, cut: *bool) !Snapshot {
     var s: Snapshot = .empty;
     var d = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer d.close(io);
@@ -51,7 +57,10 @@ pub fn snapshot(ar: std.mem.Allocator, io: std.Io, root: []const u8) !Snapshot {
     defer w.deinit();
     var seen: usize = 0;
     while (w.next(io) catch null) |e| : (seen += 1) {
-        if (seen >= max_walk) break;
+        if (seen >= max_walk) {
+            cut.* = true;
+            break;
+        }
         if (e.kind == .directory) {
             w.enter(io, e) catch {};
             continue;
@@ -63,6 +72,15 @@ pub fn snapshot(ar: std.mem.Allocator, io: std.Io, root: []const u8) !Snapshot {
         try s.put(ar, try ar.dupe(u8, e.path), .{ .size = st.size, .mtime = st.mtime.nanoseconds, .inode = st.inode });
     }
     return s;
+}
+
+/// The snapshot's bytes; a walk that was cut counts as full (maxInt).
+pub fn usage(s: Snapshot, cut: bool) u64 {
+    if (cut) return std.math.maxInt(u64);
+    var n: u64 = 0;
+    var it = s.valueIterator();
+    while (it.next()) |v| n +|= v.size;
+    return n;
 }
 
 /// Files new or changed since `before`, contents included while under `budget` bytes in all.

@@ -22,7 +22,17 @@ Names the model sees (JSON schema args), executed by zn:
   to a token budget; pasted URLs in a user message are fetched automatically.
 - `run_code {language: "python"|"bash", code}`: bubblewrap, no network, workspace
   `~/.zinc/workspaces/<conversation>/` read-write, rest of the system read-only or absent,
-  CPU/RAM/time limits; returns stdout/stderr/exit code and new files.
+  CPU/RAM/time limits; returns stdout/stderr/exit code and new files. Per process: prlimit
+  (CPU 30 s, 2 GiB address space, 64 MiB a file, 64 procs). The whole run: a transient
+  `systemd-run --user --scope` (MemoryMax 4 GiB, no swap, TasksMax 128, CPUQuota 400%) when a
+  user manager answers (probed once), else prlimit only. A seccomp filter (`--seccomp`,
+  src/tools/seccomp.zig) returns EPERM for unshare/setns, clone with CLONE_NEW*, mount and the
+  new mount API, io_uring_*, keyctl/add_key/request_key, bpf, perf_event_open, ptrace,
+  process_vm_*, kexec, modules, userfaultfd and the like; clone3 gets ENOSYS (glibc falls back
+  to clone); other ABIs (x32, i386) are killed. Workspace quota 1 GiB: a run may write files up
+  to what is left (RLIMIT_FSIZE per file); once the workspace is at the quota, runs get
+  RLIMIT_FSIZE 0 (deleting still works) and the result says so. A single run can still go past
+  it with many files (checked after the run); uploads are not counted against it.
 - `read_file {name, offset?, limit?}`: an attached file or a workspace file, by lines/pages.
 - `search_files {query}`: only when attached documents are too large for the context (RAG).
 - MCP tools: `mcp__<server>__<tool>`, from servers in the MCP settings (stdio command or HTTP URL).

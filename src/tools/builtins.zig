@@ -160,6 +160,7 @@ fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     if (r.killed_oom) try w.writer.writeAll(" (likely out of memory)");
     try w.writer.print("\nstdout:\n{s}\nstderr:\n{s}", .{ r.stdout, r.stderr });
     if (r.truncated) try w.writer.writeAll("\n[output cut]");
+    if (r.quota_full) try w.writer.writeAll("\n[the workspace is at its 1 GiB quota: runs cannot write until files are deleted]");
     if (r.files.len > 0) try w.writer.writeAll("\nnew or changed workspace files (shown to the user):");
     for (r.files) |f| try w.writer.print(" {s}", .{f.name});
     const text = try tool.clip(a, w.written(), c.env.max_result);

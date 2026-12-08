@@ -171,3 +171,70 @@ test "sandbox: an unreadable dir in the workspace does not break this or later r
     defer again.deinit(t.allocator);
     try t.expectEqualStrings("x\n", again.stdout);
 }
+
+test "sandbox: seccomp refuses namespaces, io_uring, keyrings, bpf, perf, ptrace, mount" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var r = try w.run(.python,
+        \\import ctypes, os, platform
+        \\libc = ctypes.CDLL(None, use_errno=True)
+        \\x86 = platform.machine() == "x86_64"
+        \\calls = {"unshare": (272 if x86 else 97, 0x10000000), "io_uring_setup": (425, 1, 0),
+        \\  "keyctl": (250 if x86 else 219, 0, 0), "bpf": (321 if x86 else 280, 0, 0, 0),
+        \\  "perf_event_open": (298 if x86 else 241, 0, 0, -1, -1, 0), "ptrace": (101 if x86 else 117, 0),
+        \\  "mount": (165 if x86 else 40, 0, 0, 0, 0, 0), "clone": (56 if x86 else 220, 0x10000000 | 17, 0, 0, 0, 0)}
+        \\for name, (nr, *args) in calls.items():
+        \\    ret = libc.syscall(nr, *[ctypes.c_long(a) for a in args])
+        \\    if ret == 0 and name == "clone": os._exit(0)
+        \\    print(name, ret, ctypes.get_errno())
+        \\pid = os.fork()
+        \\if pid == 0: os._exit(7)
+        \\print("fork", os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+    , .{});
+    defer r.deinit(t.allocator);
+    try t.expectEqualStrings("", r.stderr);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, r.stdout, "\n"), '\n');
+    for (0..8) |_| try t.expect(std.mem.endsWith(u8, lines.next().?, " -1 1")); // EPERM
+    try t.expectEqualStrings("fork 7", lines.next().?);
+}
+
+test "sandbox: the user scope caps memory across many processes" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    if (!sb.scoped(t.allocator, t.io)) {
+        std.debug.print("scope test skipped: no systemd user manager\n", .{});
+        return error.SkipZigTest;
+    }
+    // 6 x 100 MiB, each under its own 1 GiB RLIMIT_AS; the scope allows 256 MiB in all
+    var r = try w.run(.bash, "for i in 1 2 3 4 5 6; do python3 -c 'import time; b = b\"x\" * (100 << 20); print(\"held\", flush=True); time.sleep(3)' & done; wait", .{ .mem_bytes = 1 << 30, .scope_mem_bytes = 256 << 20, .wall_ms = 30_000 });
+    defer r.deinit(t.allocator);
+    try t.expect(r.scoped);
+    try t.expect(std.mem.count(u8, r.stdout, "held") <= 2);
+}
+
+test "sandbox: the workspace quota stops writes until files are removed" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    const L: sb.Limits = .{ .quota_bytes = 1 << 20 };
+    var big = try w.run(.python, "open('big', 'wb').write(b'x' * (2 << 20))", L);
+    defer big.deinit(t.allocator);
+    try t.expect(big.exit_code != 0);
+    try t.expect((try w.tmp.dir.statFile(t.io, "big", .{})).size <= 1 << 20);
+    try w.tmp.dir.deleteFile(t.io, "big");
+    var three = try w.run(.python, "for i in range(3): open(f'f{i}', 'wb').write(b'x' * 600_000)", L);
+    defer three.deinit(t.allocator);
+    try t.expect(three.exit_code == 0 and three.quota_full);
+    var more = try w.run(.bash, "echo x > g", L);
+    defer more.deinit(t.allocator);
+    try t.expect(more.exit_code != 0 and more.quota_full);
+    var rm = try w.run(.bash, "rm f0 f1 f2 g", L); // still allowed: deleting
+    defer rm.deinit(t.allocator);
+    try t.expect(rm.exit_code == 0 and rm.quota_full);
+    var ok = try w.run(.bash, "echo x > g && echo ok", L);
+    defer ok.deinit(t.allocator);
+    try t.expectEqualStrings("ok\n", ok.stdout);
+    try t.expect(!ok.quota_full);
+}
