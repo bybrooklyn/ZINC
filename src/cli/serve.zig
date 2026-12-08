@@ -391,16 +391,14 @@ fn restart() void {
 var restart_pending: std.atomic.Value(bool) = .init(false);
 
 fn reexec() void {
+    const os = @import("../sys/os.zig");
     var buf: [64 << 10]u8 = undefined;
-    const fd = std.c.open("/proc/self/cmdline", .{ .ACCMODE = .RDONLY });
-    if (fd < 0) return;
-    const n = std.c.read(fd, &buf, buf.len - 1);
-    _ = std.c.close(fd);
-    if (n <= 0) return;
+    const cmd = os.cmdline(&buf) orelse return;
     var mem: [64 << 10]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&mem);
-    const argv = restartArgv(fba.allocator(), buf[0..@intCast(n)]) catch return;
-    _ = std.c.execve("/proc/self/exe", argv.ptr, @ptrCast(std.c.environ));
+    const argv = restartArgv(fba.allocator(), cmd) catch return;
+    var eb: [std.fs.max_path_bytes]u8 = undefined;
+    _ = std.c.execve(if (os.darwin) (os.selfExe(&eb) orelse return).ptr else "/proc/self/exe", argv.ptr, @ptrCast(std.c.environ));
 }
 
 /// NUL-separated argv without --host, --ctx, --experts and --mtp (and their values).

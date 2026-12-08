@@ -59,6 +59,44 @@ pub fn tcpSocket() std.c.fd_t {
     return s;
 }
 
+/// This executable's path, NUL-terminated in buf (/proc/self/exe on Linux, which a restart
+/// can exec even after an update; _NSGetExecutablePath on macOS), or null.
+pub fn selfExe(buf: []u8) ?[:0]const u8 {
+    if (darwin) {
+        var n: u32 = @intCast(buf.len);
+        if (std.c._NSGetExecutablePath(buf.ptr, &n) != 0) return null;
+        const len = std.mem.indexOfScalar(u8, buf, 0) orelse return null;
+        return buf[0..len :0];
+    }
+    const n = std.c.readlink("/proc/self/exe", buf.ptr, buf.len - 1);
+    if (n <= 0) return null;
+    buf[@intCast(n)] = 0;
+    return buf[0..@intCast(n) :0];
+}
+
+extern "c" fn _NSGetArgc() *c_int;
+extern "c" fn _NSGetArgv() *[*][*:0]u8;
+
+/// Our argv, NUL-separated as /proc/self/cmdline has it; null if it does not fit.
+pub fn cmdline(buf: []u8) ?[]const u8 {
+    if (!darwin) {
+        const fd = std.c.open("/proc/self/cmdline", .{ .ACCMODE = .RDONLY });
+        if (fd < 0) return null;
+        defer _ = std.c.close(fd);
+        const n = std.c.read(fd, buf.ptr, buf.len);
+        return if (n <= 0 or n == buf.len) null else buf[0..@intCast(n)];
+    }
+    var at: usize = 0;
+    for (_NSGetArgv().*[0..@intCast(_NSGetArgc().*)]) |arg| {
+        const s = std.mem.span(arg);
+        if (at + s.len + 1 > buf.len) return null;
+        @memcpy(buf[at..][0..s.len], s);
+        buf[at + s.len] = 0;
+        at += s.len + 1;
+    }
+    return buf[0..at];
+}
+
 extern "c" fn zinc_mac_cpu_ticks(busy: [*]u64, total: [*]u64, cap: c_int) c_int;
 extern "c" fn zinc_mac_rss() u64;
 
@@ -105,4 +143,13 @@ test "the clocks move forward" {
     try std.testing.expect(b >= a and a > 0);
     try std.testing.expect(realNs() > 1_600_000_000 * std.time.ns_per_s);
     try std.testing.expect(freeBytes(".") > 0);
+}
+
+test "our executable and argv, as a restart re-execs them" {
+    var b: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = selfExe(&b).?;
+    try std.testing.expect(std.fs.path.isAbsolute(exe));
+    var c: [64 << 10]u8 = undefined;
+    const cmd = cmdline(&c).?;
+    try std.testing.expect(cmd.len > 0 and cmd[cmd.len - 1] == 0);
 }
