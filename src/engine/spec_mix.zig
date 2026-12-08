@@ -61,6 +61,8 @@ pub const Mix = struct {
     look_n: usize = 0,
     /// Set: always this plan, its depths cut to what each source has (tests, A/B).
     fixed: ?Plan = null,
+    /// Rounds left without trees (a tree went unverified: no mirror or no room for it).
+    no_trees: u32 = 0,
 
     pub fn add(m: *Mix, kind: Kind, d: spec.Drafter) void {
         std.debug.assert(m.n < m.srcs.len);
@@ -122,12 +124,13 @@ pub const Mix = struct {
             if (pl.a != null and pl.a.?.k == 0) pl.* = .{ .a = b };
             return pl.*;
         }
+        m.no_trees -|= 1;
         var best: Plan = .{ .value = 1 / roundMs(depth, 1) };
         for (0..m.n) |s| for (1..avail[s] + 1) |k| {
             const v = m.chainValue(depth, s, k);
             if (v > best.value) best = .{ .a = .{ .src = s, .k = k }, .value = v };
         };
-        if (tree) for (0..m.n) |s1| for (0..m.n) |s2| {
+        if (tree and m.no_trees == 0) for (0..m.n) |s1| for (0..m.n) |s2| {
             if (s1 == s2) continue;
             for (1..avail[s1] + 1) |k1| for (1..avail[s2] + 1) |k2| {
                 const v = m.treeValue(depth, .{ .src = s1, .k = k1 }, .{ .src = s2, .k = k2 });
@@ -147,6 +150,11 @@ pub const Mix = struct {
         };
         m.plan_now = best;
         return best;
+    }
+
+    /// The session verified a planned tree as one chain: no trees for 256 rounds.
+    pub fn treeFailed(m: *Mix) void {
+        m.no_trees = 256;
     }
 
     /// A round planned without the mix (a grammar's forced run, a paused gate): no source

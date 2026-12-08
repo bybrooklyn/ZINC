@@ -638,6 +638,8 @@ pub const Session = struct {
             tokens[0] = last;
             const verify_start = Gpu.now();
             const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot, alt, nodes);
+            // two branches that went as one (no mirror, no room): the mix stops planning trees
+            if (options.mix) |mx| if (k > 0 and alt.len > 0 and !round.tree) mx.treeFailed();
             // a round's rows as verified (drafts dropped for want of room: a plain step)
             const rows_n = if (!round.verified_draft) 1 else if (round.tree) k + alt.len + 2 else k + 1;
             const verify_ns = Gpu.now() - verify_start;
