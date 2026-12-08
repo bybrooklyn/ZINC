@@ -1,0 +1,85 @@
+#version 460
+// mm_q8q8 on cooperative matrices (VK_KHR_cooperative_matrix, int8 x int8 -> int32 16x16xCK):
+// matvec.cu's mm_q8q8_tc. A workgroup takes 64 rows x 64 tokens, 4 subgroups of 32 x 32.
+// Per 64-column group each subgroup's int32 sums go to shared memory and take the scales as
+// mm_q8q8 does (same products, same order: same floats).
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(constant_id = 4) const uint CK = 32; // the device's int8 K (the HAL sets it)
+
+#ifdef K_mm_q8q8_tc
+PC { ptr w, xq, xs, y; uint rows, cols, n; } p;
+#define S 20 // words a row (80 bytes)
+shared uint sW[2 * 64 * S], sX[2 * 64 * S];
+shared float sws[2 * 64], sxs[2 * 64];
+shared int sC[4 * 32 * 32]; // each subgroup's sums, [token][row]
+
+uint tid, r0, t0, lr, lc, ng;
+uint64_t rb;
+uvec4 vw[2], vx[2];
+float vs;
+
+// group g into registers (rows and tokens lr, lr + 32; scale tid & 63), then buffer b
+void fetch(uint g) {
+    for (uint i = 0; i < 2; i++) {
+        uint r = r0 + lr + 32 * i, t = t0 + lr + 32 * i;
+        vw[i] = r < p.rows ? U32x4(p.w + uint64_t(r) * rb + g * 64 + lc * 16).v[0] : uvec4(0);
+        vx[i] = t < p.n ? U32x4(p.xq + uint64_t(t) * p.cols + g * 64 + lc * 16).v[0] : uvec4(0);
+    }
+    uint k = tid & 63;
+    if (tid < 64) vs = r0 + k < p.rows ? float(F16(p.w + uint64_t(r0 + k) * rb + p.cols).v[g]) : 0.f;
+    else vs = t0 + k < p.n ? F32(p.xs + (uint64_t(t0 + k) * ng + g) * 4).v[0] : 0.f;
+}
+void stash(uint b) {
+    for (uint i = 0; i < 2; i++) {
+        uint o = b * 64 * S + (lr + 32 * i) * S + lc * 4;
+        sW[o] = vw[i].x, sW[o + 1] = vw[i].y, sW[o + 2] = vw[i].z, sW[o + 3] = vw[i].w;
+        sX[o] = vx[i].x, sX[o + 1] = vx[i].y, sX[o + 2] = vx[i].z, sX[o + 3] = vx[i].w;
+    }
+    if (tid < 64) sws[b * 64 + tid] = vs;
+    else sxs[b * 64 + tid - 64] = vs;
+}
+
+void main() {
+    tid = TID.x, r0 = BID.x * 64, t0 = BID.y * 64, lr = tid >> 2, lc = tid & 3, ng = p.cols / 64;
+    rb = (uint64_t(p.cols) + p.cols / 32 + 15) & ~uint64_t(15);
+    uint lane = tid & 31, sg = tid >> 5, wr = (sg & 1) * 32, wt = (sg >> 1) * 32, cb = sg * 1024;
+    float acc[32];
+    for (int j = 0; j < 32; j++) acc[j] = 0.f;
+    fetch(0);
+    stash(0);
+    barrier();
+    for (uint g = 0; g < ng; g++) {
+        uint b = g & 1;
+        if (g + 1 < ng) fetch(g + 1);
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[2][2];
+        for (int i = 0; i < 2; i++)
+            for (int j = 0; j < 2; j++) c[i][j] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        for (uint k = 0; k < 64; k += CK) {
+            coopmat<int8_t, gl_ScopeSubgroup, 16, CK, gl_MatrixUseA> a[2];
+            coopmat<int8_t, gl_ScopeSubgroup, CK, 16, gl_MatrixUseB> x[2];
+            for (uint i = 0; i < 2; i++) {
+                coopMatLoad(a[i], sW, b * 64 * S + (wr + 16 * i) * S + k / 4, S, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(x[i], sX, b * 64 * S + (wt + 16 * i) * S + k / 4, S, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            for (int i = 0; i < 2; i++)
+                for (int j = 0; j < 2; j++) c[i][j] = coopMatMulAdd(a[i], x[j], c[i][j]);
+        }
+        for (uint i = 0; i < 2; i++)
+            for (uint j = 0; j < 2; j++) coopMatStore(c[i][j], sC, cb + 16 * j * 32 + 16 * i, 32, gl_CooperativeMatrixLayoutColumnMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        float s = sws[b * 64 + wr + lane]; // lane: row wr + lane
+        for (uint j = 0; j < 32; j++) acc[j] += float(sC[cb + j * 32 + lane]) * s * sxs[b * 64 + wt + j];
+        if (g + 1 < ng) stash(b ^ 1);
+        barrier();
+    }
+    uint row = r0 + wr + lane;
+    for (uint j = 0; j < 32; j++) {
+        uint t = t0 + wt + j;
+        if (row < p.rows && t < p.n) F32(p.y + (uint64_t(t) * p.rows + row) * 4).v[0] = acc[j];
+    }
+}
+#endif

@@ -12,6 +12,7 @@ typedef struct {
     uint8_t size[MAXP];
     Pipe pipes[MAXPIPE];
     int npipes;
+    bool coop; /* uses cooperative matrices */
     char name[64];
 } Func;
 
@@ -40,6 +41,7 @@ static bool reflect(const uint32_t *w, size_t nw, Func *f) {
         else if (op == 32) sz[a[0]] = 8, ptr_to[a[0]] = a[2] | (a[1] == 9 ? 0x80000000u : 0); /* OpTypePointer */
         else if (op == 30) is_struct[a[0]] = true;                                /* OpTypeStruct */
         else if (op == 59 && a[2] == 9) pc_ptr = a[0];                            /* OpVariable PushConstant */
+        else if (op == 17 && a[0] == 6022) f->coop = true;                        /* OpCapability CooperativeMatrixKHR */
         i += len;
     }
     if (pc_ptr) pc_struct = ptr_to[pc_ptr] & 0x7fffffff;
@@ -82,6 +84,7 @@ void *zinc_vk_get_func(void *mp, const char *name) {
     Func *f = calloc(1, sizeof *f);
     snprintf(f->name, sizeof f->name, "%s", name);
     bool ok = reflect(w, e->len / 4, f) && f->push <= props.properties.limits.maxPushConstantsSize;
+    if (f->coop && !has_coop) return free(w), free(f), NULL; /* (no cooperative matrices here) */
     if (!ok) fprintf(stderr, "zn: Vulkan kernel %s: parameters unreadable or over %u bytes\n", name, props.properties.limits.maxPushConstantsSize);
     VkShaderModuleCreateInfo si = { ST_SHADER_MODULE_CREATE_INFO, NULL, 0, e->len, w };
     VkPushConstantRange pr = { SHADER_STAGE_COMPUTE, 0, (f->push + 3) & ~3u };
@@ -101,14 +104,15 @@ int zinc_vk_param_sizes(void *fp, unsigned char *sizes) {
     return f->n;
 }
 
-/* the pipeline for a block shape and shared size (specialization constants 0-3) */
+/* the pipeline for a block shape and shared size (specialization constants 0-3; 4: coop_k) */
 static VkPipeline pipeline(Func *f, uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem) {
     uint32_t key[4] = { bx, by, bz, smem / 4 > 0 ? (smem + 3) / 4 : 1 };
     for (int i = 0; i < f->npipes; i++)
         if (!memcmp(f->pipes[i].key, key, sizeof key)) return f->pipes[i].p;
-    VkSpecializationMapEntry me[4];
-    for (uint32_t i = 0; i < 4; i++) me[i] = (VkSpecializationMapEntry){ i, 4 * i, 4 };
-    VkSpecializationInfo spi = { 4, me, sizeof key, key };
+    uint32_t data[5] = { key[0], key[1], key[2], key[3], coop_k ? coop_k : 32 };
+    VkSpecializationMapEntry me[5];
+    for (uint32_t i = 0; i < 5; i++) me[i] = (VkSpecializationMapEntry){ i, 4 * i, 4 };
+    VkSpecializationInfo spi = { 5, me, sizeof data, data };
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs = { ST_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, NULL, 32 };
     VkComputePipelineCreateInfo ci = { ST_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
                                        { ST_PIPELINE_SHADER_STAGE_CREATE_INFO, sg32 ? &rs : NULL, 0, SHADER_STAGE_COMPUTE, f->sm, "main", &spi },

@@ -23,6 +23,7 @@ typedef const void *A; /* allocation callbacks (always NULL) */
     X(VkResult, vkEnumerateDeviceExtensionProperties, (PD, const char *, uint32_t *, VkExtensionProperties *))         \
     X(VkResult, vkEnumeratePhysicalDevices, (VkInstance, uint32_t *, PD *))                                            \
     X(VkResult, vkCreateDevice, (PD, const VkDeviceCreateInfo *, A, VkDevice *))                                       \
+    X(VkResult, vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR, (PD, uint32_t *, VkCooperativeMatrixPropertiesKHR *)) \
     X(PFN_vkVoid, vkGetDeviceProcAddr, (VkDevice, const char *))
 #define DFNS(X)                                                                                                        \
     X(void, vkGetDeviceQueue, (VkDevice, uint32_t, uint32_t, VkQueue *))                                               \
@@ -71,8 +72,9 @@ static VkQueue queue;
 static uint32_t qfam, ts_bits;
 static VkPhysicalDeviceProperties2 props;
 static VkPhysicalDeviceMemoryProperties2 memp;
-static uint32_t sg_min, sg_max, sg_size;
-static bool has_dot, has_sgctl, has_budget, has_coop, has_hostmem, sg32;
+static uint32_t sg_min, sg_max, sg_size, sg_stages;
+static bool has_dot, has_sgctl, has_budget, has_coop, has_hostmem, has_bf16, sg32;
+static uint32_t coop_k; /* int8 cooperative matrices 16 x 16 x coop_k (16 or 32), when has_coop */
 static uint64_t host_align;
 static char driver[256];
 static int eager = 4; /* ZINC_VK_EAGER: commands before an early submit (0: none) */
@@ -109,7 +111,7 @@ static bool open_instance(void) {
     getInstanceProcAddr = (PFN_vkVoid(*)(VkInstance, const char *))lib_sym(lib, "vkGetInstanceProcAddr");
     if (!getInstanceProcAddr) return false;
     createInstance = (VkResult(*)(const VkInstanceCreateInfo *, const void *, VkInstance *))getInstanceProcAddr(NULL, "vkCreateInstance");
-    VkApplicationInfo app = { ST_APPLICATION_INFO, NULL, "zn", 1, "ZInC", 1, VK_API(1, 2) };
+    VkApplicationInfo app = { ST_APPLICATION_INFO, NULL, "zn", 1, "ZInC", 1, VK_API(1, 3) };
     const char *layer = "VK_LAYER_KHRONOS_validation";
     bool val = getenv("ZINC_VK_VALIDATE") != NULL;
     VkInstanceCreateInfo ci = { ST_INSTANCE_CREATE_INFO, NULL, 0, &app, val ? 1u : 0u, &layer, 0, NULL };
@@ -164,13 +166,31 @@ static uint32_t pick_type(uint32_t bits, uint32_t want, uint32_t prefer) {
     return UINT32_MAX;
 }
 
+/* the K of a subgroup-scope int8 x int8 -> int32 16 x 16 x K cooperative matrix (32 preferred), or 0 */
+static uint32_t coop_int8_k(void) {
+    uint32_t n = 0, k = 0;
+    if (!vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR || vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(pd, &n, NULL) != 0) return 0;
+    VkCooperativeMatrixPropertiesKHR *c = calloc(n ? n : 1, sizeof *c);
+    for (uint32_t i = 0; i < n; i++) c[i].sType = ST_COOPERATIVE_MATRIX_PROPERTIES;
+    if (vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(pd, &n, c) == 0)
+        for (uint32_t i = 0; i < n; i++)
+            if (c[i].MSize == 16 && c[i].NSize == 16 && (c[i].KSize == 16 || c[i].KSize == 32) && c[i].AType == COMPONENT_SINT8 &&
+                c[i].BType == COMPONENT_SINT8 && c[i].CType == COMPONENT_SINT32 && c[i].ResultType == COMPONENT_SINT32 &&
+                !c[i].saturatingAccumulation && c[i].scope == SCOPE_SUBGROUP && c[i].KSize > k)
+                k = c[i].KSize;
+    free(c);
+    return k;
+}
+
 static bool make_device(void) {
     VkPhysicalDeviceVulkan11Features f11 = { ST_VULKAN_1_1_FEATURES, NULL, {0} };
     VkPhysicalDeviceVulkan12Features f12 = { ST_VULKAN_1_2_FEATURES, &f11, {0} };
     VkPhysicalDeviceVulkan13Features f13 = { ST_VULKAN_1_3_FEATURES, &f12, {0} };
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR fc = { ST_COOPERATIVE_MATRIX_FEATURES, NULL, {0} };
     VkPhysicalDeviceFeatures2 f = { ST_FEATURES_2, NULL, {0} };
-    bool v13 = props.properties.apiVersion >= VK_API(1, 3);
+    bool v13 = props.properties.apiVersion >= VK_API(1, 3), coop_ext = has_ext(pd, "VK_KHR_cooperative_matrix");
     f.pNext = v13 ? (void *)&f13 : (void *)&f12;
+    if (coop_ext) fc.pNext = f.pNext, f.pNext = &fc;
     vkGetPhysicalDeviceFeatures2(pd, &f);
     if (!f12.f[F12_bufferDeviceAddress] || !f12.f[F12_timelineSemaphore] || !f12.f[F12_storageBuffer8BitAccess] ||
         !f11.f[F11_storageBuffer16BitAccess] || !f12.f[F12_shaderInt8] || !f.f[F_shaderInt64] || !f12.f[F12_shaderFloat16]) {
@@ -179,6 +199,11 @@ static bool make_device(void) {
     }
     has_dot = v13 && f13.f[F13_shaderIntegerDotProduct] && !getenv("ZINC_VK_NO_DOT");
     has_sgctl = v13 && f13.f[F13_subgroupSizeControl];
+    sg32 = has_sgctl && sg_min <= 32 && sg_max >= 32 && (sg_stages & SHADER_STAGE_COMPUTE);
+    /* the coop kernels take a subgroup as 32 lanes and use the Vulkan memory model */
+    coop_k = coop_ext && fc.f[0] && f12.f[F12_vulkanMemoryModel] && (sg32 || sg_size == 32) && !getenv("ZINC_VK_NO_COOP") ? coop_int8_k() : 0;
+    has_coop = coop_k != 0;
+    has_bf16 = has_ext(pd, "VK_KHR_shader_bfloat16");
     /* enable only what the kernels use */
     VkPhysicalDeviceFeatures2 e = { ST_FEATURES_2, NULL, {0} };
     VkPhysicalDeviceVulkan11Features e11 = { ST_VULKAN_1_1_FEATURES, NULL, {0} };
@@ -191,10 +216,15 @@ static bool make_device(void) {
     e12.f[F12_timelineSemaphore] = 1, e12.f[F12_bufferDeviceAddress] = 1, e12.f[F12_hostQueryReset] = f12.f[F12_hostQueryReset];
     e13.f[F13_subgroupSizeControl] = has_sgctl, e13.f[F13_computeFullSubgroups] = v13 && f13.f[F13_computeFullSubgroups];
     e13.f[F13_shaderIntegerDotProduct] = has_dot;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR ec = { ST_COOPERATIVE_MATRIX_FEATURES, e.pNext, { 1, 0 } };
+    if (has_coop) {
+        e.pNext = &ec;
+        e12.f[F12_vulkanMemoryModel] = 1, e12.f[F12_vulkanMemoryModelDeviceScope] = f12.f[F12_vulkanMemoryModelDeviceScope];
+    }
     const char *exts[4];
     uint32_t ne = 0;
     if ((has_budget = has_ext(pd, "VK_EXT_memory_budget"))) exts[ne++] = "VK_EXT_memory_budget";
-    has_coop = has_ext(pd, "VK_KHR_cooperative_matrix");
+    if (has_coop) exts[ne++] = "VK_KHR_cooperative_matrix";
     if ((has_hostmem = has_ext(pd, "VK_EXT_external_memory_host") && !getenv("ZINC_VK_NO_IMPORT"))) {
         exts[ne++] = "VK_EXT_external_memory_host";
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = { ST_EXTERNAL_MEMORY_HOST_PROPERTIES, NULL, 0 };
@@ -244,10 +274,10 @@ bool zinc_vk_init(int ordinal) {
         props.pNext = NULL;
         snprintf(driver, sizeof driver, "%s %s", dp.driverName, dp.driverInfo);
         sg_size = sp.subgroupSize, sg_min = sc.minSubgroupSize ? sc.minSubgroupSize : sg_size, sg_max = sc.maxSubgroupSize ? sc.maxSubgroupSize : sg_size;
+        sg_stages = sc.requiredSubgroupSizeStages;
         memp.sType = ST_MEMORY_PROPERTIES_2;
         vkGetPhysicalDeviceMemoryProperties2(pd, &memp);
         if (make_device()) {
-            sg32 = has_sgctl && sg_min <= 32 && sg_max >= 32 && (sc.requiredSubgroupSizeStages & SHADER_STAGE_COMPUTE);
             if (!sg32 && sg_size < 32) {
                 fprintf(stderr, "zn: Vulkan device %s: subgroups of %u, the kernels need 32 or more\n", props.properties.deviceName, sg_size);
             } else {
@@ -307,9 +337,11 @@ void zinc_vk_describe(char *out, size_t n) {
         return;
     }
     const VkPhysicalDeviceLimits *l = &props.properties.limits;
-    snprintf(out, n, "%s, Vulkan %u.%u, driver %s; subgroups %u-%u%s, int8 dot %s, cooperative matrix %s, shared %u KB, push %u B",
+    char cm[32] = "no";
+    if (has_coop) snprintf(cm, sizeof cm, "int8 16x16x%u", coop_k);
+    snprintf(out, n, "%s, Vulkan %u.%u, driver %s; subgroups %u-%u%s, int8 dot %s, cooperative matrix %s, fp16 yes, bf16 %s, shared %u KB, push %u B",
              props.properties.deviceName, props.properties.apiVersion >> 22, props.properties.apiVersion >> 12 & 0x3ff, driver,
-             sg_min, sg_max, sg32 ? " (32 required)" : "", has_dot ? "yes" : "no", has_coop ? "yes" : "no",
+             sg_min, sg_max, sg32 ? " (32 required)" : "", has_dot ? "yes" : "no", cm, has_bf16 ? "yes" : "no",
              l->maxComputeSharedMemorySize >> 10, l->maxPushConstantsSize);
 }
 #endif

@@ -34,10 +34,13 @@ enum { F_shaderInt64 = 40, F_shaderInt16 = 41 };
 typedef struct { HDR; VkBool32 f[12]; } VkPhysicalDeviceVulkan11Features;
 enum { F11_storageBuffer16BitAccess = 0 };
 typedef struct { HDR; VkBool32 f[47]; } VkPhysicalDeviceVulkan12Features;
-enum { F12_storageBuffer8BitAccess = 2, F12_shaderFloat16 = 7, F12_shaderInt8 = 8, F12_hostQueryReset = 36, F12_timelineSemaphore = 37, F12_bufferDeviceAddress = 38 };
+enum { F12_storageBuffer8BitAccess = 2, F12_shaderFloat16 = 7, F12_shaderInt8 = 8, F12_hostQueryReset = 36, F12_timelineSemaphore = 37, F12_bufferDeviceAddress = 38,
+    F12_vulkanMemoryModel = 41, F12_vulkanMemoryModelDeviceScope = 42 };
 typedef struct { HDR; VkBool32 f[15]; } VkPhysicalDeviceVulkan13Features;
 enum { F13_subgroupSizeControl = 7, F13_computeFullSubgroups = 8, F13_shaderIntegerDotProduct = 13 };
 typedef struct { HDR; VkBool32 f[2]; } VkPhysicalDeviceCooperativeMatrixFeaturesKHR;
+typedef struct { HDR; uint32_t MSize, NSize, KSize, AType, BType, CType, ResultType; VkBool32 saturatingAccumulation; uint32_t scope; } VkCooperativeMatrixPropertiesKHR;
+enum { COMPONENT_SINT8 = 3, COMPONENT_SINT32 = 5, SCOPE_SUBGROUP = 3 };
 
 typedef struct { uint32_t propertyFlags, heapIndex; } VkMemoryType;
 typedef struct { uint64_t size; uint32_t flags; } VkMemoryHeap;
@@ -98,7 +101,7 @@ enum { /* sType */
     ST_DRIVER_PROPERTIES = 1000196000, ST_SEMAPHORE_TYPE_CREATE_INFO = 1000207002, ST_TIMELINE_SEMAPHORE_SUBMIT_INFO = 1000207003,
     ST_SEMAPHORE_WAIT_INFO = 1000207004, ST_SUBGROUP_SIZE_CONTROL_PROPERTIES = 1000225000,
     ST_REQUIRED_SUBGROUP_SIZE_CREATE_INFO = 1000225001, ST_MEMORY_BUDGET_PROPERTIES = 1000237000,
-    ST_BUFFER_DEVICE_ADDRESS_INFO = 1000244001, ST_COOPERATIVE_MATRIX_FEATURES = 1000506000,
+    ST_BUFFER_DEVICE_ADDRESS_INFO = 1000244001, ST_COOPERATIVE_MATRIX_FEATURES = 1000506000, ST_COOPERATIVE_MATRIX_PROPERTIES = 1000506001,
 };
 
 enum {

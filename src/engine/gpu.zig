@@ -114,6 +114,7 @@ pub const Gpu = struct {
     rerecords: u64 = 0,
     k_gemm: ?hal.Func = null, // mm_q8q8
     k_gemm_tc: ?hal.Func = null, // mm_q8q8_tc
+    coop: bool = false, // Vulkan: int8 cooperative matrices (mm_q8q8_tc)
     k_gemm80: ?[2]hal.Func = null, // mm_q8q8_tc80, mm_q8q8_tc80s
     bq: hal.DevPtr = 0, // int8 copy of a token chunk for mm_q8q8, and its scales
     bs: hal.DevPtr = 0,
@@ -170,6 +171,7 @@ pub const Gpu = struct {
         self.* = .{ .gpa = gpa, .mod = mod, .src = src, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .q8g = undefined, .stream = B.createStream() orelse return error.NoGpu };
         errdefer self.params.deinit(gpa);
         self.mod80 = load80(self);
+        self.coop = hal.vulkan() and if (B.info()) |d| d.has_fp16_mma else false;
         errdefer if (self.mod80 != null) B.unloadModule(self.mod80);
         // float encodings only: q8r64 matrices always go up as int8 (uploadQ8)
         inline for ([_]Mat.Enc{ .bf16, .f16, .f32 }, 0..) |enc, i| {
@@ -231,6 +233,11 @@ pub const Gpu = struct {
     /// Whether the tensor-core kernels (vision) are loaded.
     pub fn hasMma(self: *const Gpu) bool {
         return !hal.metal and !hal.vulkan() and self.src.ptr == ptx.ptr;
+    }
+
+    /// Whether mm_q8q8_tc runs: CUDA's tensor cores or Vulkan's cooperative matrices.
+    pub fn hasTc(self: *const Gpu) bool {
+        return self.hasMma() or self.coop;
     }
 
     /// zn tune's picks for this GPU, driver and PTX (none in tests).
@@ -841,7 +848,7 @@ pub const Gpu = struct {
             var pq = self.bq;
             var ps = self.bs;
             var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
-            if (n >= 64 and !tc_off and self.hasMma()) {
+            if (n >= 64 and !tc_off and self.hasTc()) {
                 tc_calls += 1;
                 if (self.k_gemm80 == null and self.mod80 != null) self.k_gemm80 = .{ (try self.func80("mm_q8q8_tc80")).?, (try self.func80("mm_q8q8_tc80s")).? };
                 if (self.k_gemm80) |k| { // m16n8k32: 128 x 128 tiles, 64 x 128 under 1024 rows
@@ -1146,7 +1153,12 @@ test "every Vulkan kernel has its PTX twin's parameter sizes" {
         if (std.mem.endsWith(u8, name, ".dot")) continue;
         const want = ptxParams(ptx, name) orelse return error.NoPtxTwin;
         var sz: [24]u8 = undefined;
-        const n = V.Backend.paramSizes(try V.Backend.getFunc(m, e.name), &sz).?;
+        const f = V.Backend.getFunc(m, e.name) catch |err| {
+            // (cooperative-matrix kernels load only where the device has them)
+            if (std.mem.endsWith(u8, name, "_tc") and !V.Backend.info().?.has_fp16_mma) continue;
+            return err;
+        };
+        const n = V.Backend.paramSizes(f, &sz).?;
         std.testing.expectEqualSlices(u8, want.size[0..want.n], sz[0..n]) catch |err| {
             std.debug.print("kernel {s}\n", .{name});
             return err;
