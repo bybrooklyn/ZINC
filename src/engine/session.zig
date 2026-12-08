@@ -672,13 +672,13 @@ pub const Session = struct {
             tokens[0] = last;
             const verify_start = Gpu.now();
             const round = self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot, alt, nodes) catch |e| {
-                if (sel) |s| s.log.on = false;
+                if (sel) |s| s.abort(&self.st);
                 return e;
             };
             const verify_ns = Gpu.now() - verify_start;
             // two branches that went as one (no mirror, no room): the mix stops planning trees
             if (options.mix) |mx| if (k > 0 and alt.len > 0 and !round.tree) mx.treeFailed();
-            const distinct = if (sel) |s| s.end(&self.spec_depth) else null;
+            const distinct = if (sel) |s| s.end(&self.spec_depth, &self.st) else null;
             // a round's rows as verified (drafts dropped for want of room: a plain step)
             const rows_n = if (!round.verified_draft) 1 else if (round.tree) k + alt.len + 2 else k + 1;
             // each drafter scored by how many of its own drafts lead what came out

@@ -208,7 +208,8 @@ fn selBegin(r: *Round, st: *engine.State) void {
 fn selEnd(s: *Scheduler, t: *Ticket) void {
     const r = t.rd.?;
     const sl = r.sel orelse return;
-    r.distinct = sl.end(&s.sessionOf(t.slot).spec_depth);
+    const ss = s.sessionOf(t.slot);
+    r.distinct = sl.end(&ss.spec_depth, &ss.st);
 }
 
 /// The device trunk: streams with a VRAM slot together, then each other one alone, each

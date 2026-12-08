@@ -76,13 +76,13 @@ pub const Log = struct {
     }
 };
 
-/// Token -> its last routing ([slots][L][k] expert ids, 0xff unknown), direct mapped.
+/// Token -> its last routing ([slots][L][k] expert ids, none: unknown), direct mapped.
 pub const Table = struct {
     L: usize,
     k: usize,
     mask: usize,
     key: []u32,
-    ex: []u8,
+    ex: []u16,
 
     pub const empty: u32 = std.math.maxInt(u32);
 
@@ -90,7 +90,7 @@ pub const Table = struct {
         const n = @as(usize, 1) << slots_log2;
         const key = try gpa.alloc(u32, n);
         errdefer gpa.free(key);
-        const ex = try gpa.alloc(u8, n * L * k);
+        const ex = try gpa.alloc(u16, n * L * k);
         @memset(key, empty);
         return .{ .L = L, .k = k, .mask = n - 1, .key = key, .ex = ex };
     }
@@ -104,8 +104,8 @@ pub const Table = struct {
         return @as(usize, @truncate((@as(u64, key) *% 0x9e3779b97f4a7c15) >> 32)) & t.mask;
     }
 
-    /// The token's [L][k] experts, if seen (0xff: that layer not seen).
-    pub fn get(t: *const Table, key: u32) ?[]const u8 {
+    /// The token's [L][k] experts, if seen (none: that layer not seen).
+    pub fn get(t: *const Table, key: u32) ?[]const u16 {
         const s = t.slot(key);
         if (t.key[s] != key) return null;
         return t.ex[s * t.L * t.k ..][0 .. t.L * t.k];
@@ -115,12 +115,12 @@ pub const Table = struct {
     pub fn learn(t: *Table, key: u32, r: []const u16) void {
         const s = t.slot(key);
         const ex = t.ex[s * t.L * t.k ..][0 .. t.L * t.k];
-        if (t.key[s] != key) @memset(ex, 0xff);
+        if (t.key[s] != key) @memset(ex, none);
         t.key[s] = key;
         for (0..t.L) |li| {
             const src = r[li * t.k ..][0..t.k];
             if (src[0] == none) continue;
-            for (ex[li * t.k ..][0..t.k], src) |*d, v| d.* = @intCast(v & 0xff);
+            for (ex[li * t.k ..][0..t.k], src) |*d, v| d.* = v & ~cached_bit;
         }
     }
 };
@@ -139,7 +139,7 @@ pub const Recall = struct {
     hit: u64 = 0,
     all: u64 = 0, // experts scored (known rows, layers seen both times)
 
-    pub fn score(s: *Recall, guess: ?[]const u8, r: []const u16, k: usize) void {
+    pub fn score(s: *Recall, guess: ?[]const u16, r: []const u16, k: usize) void {
         s.rows += 1;
         const g = guess orelse return;
         s.known += 1;
@@ -147,10 +147,10 @@ pub const Recall = struct {
         while (li * k < r.len) : (li += 1) {
             const a = r[li * k ..][0..k];
             const p = g[li * k ..][0..k];
-            if (a[0] == none or p[0] == 0xff) continue;
+            if (a[0] == none or p[0] == none) continue;
             for (a) |v| {
                 s.all += 1;
-                s.hit += @intFromBool(std.mem.indexOfScalar(u8, p, @intCast(v & 0xff)) != null);
+                s.hit += @intFromBool(std.mem.indexOfScalar(u16, p, v & ~cached_bit) != null);
             }
         }
     }
@@ -180,9 +180,9 @@ test "Log rows into a Table; recall and CPU distinct" {
     defer t.deinit(gpa);
     try tt.expect(t.get(7) == null);
     t.learn(7, g.row(0));
-    try tt.expectEqualSlices(u8, &.{ 1, 2, 5, 6 }, t.get(7).?);
+    try tt.expectEqualSlices(u16, &.{ 1, 2, 5, 6 }, t.get(7).?);
     t.learn(7, g.row(1)); // layer 1 unseen: kept
-    try tt.expectEqualSlices(u8, &.{ 2, 3, 5, 6 }, t.get(7).?);
+    try tt.expectEqualSlices(u16, &.{ 2, 3, 5, 6 }, t.get(7).?);
     var s: Recall = .{};
     s.score(t.get(7), g.row(0), 2); // layer 0: {1,2} vs guess {2,3}
     try tt.expectEqual(4, s.all);
@@ -190,4 +190,17 @@ test "Log rows into a Table; recall and CPU distinct" {
     g.begin(null); // cleared
     try tt.expectEqual(none, g.row(0)[0]);
     try tt.expect(keyOf(1, 2, true) != keyOf(2, 2, true) and keyOf(1, 2, false) == 2);
+    // 256 experts (Qwen4's): the last one is an expert, not "unknown"
+    var w = try Log.init(gpa, 1, 256, 2, 1);
+    defer w.deinit(gpa);
+    w.begin(null);
+    w.put(0, 1, &.{ 255, 0 }, 2);
+    try tt.expectEqual(2, w.cpuDistinct(&.{0}));
+    var u = try Table.init(gpa, 1, 2, 4);
+    defer u.deinit(gpa);
+    u.learn(9, w.row(0));
+    try tt.expectEqualSlices(u16, &.{ 255, 0 }, u.get(9).?);
+    var r: Recall = .{};
+    r.score(u.get(9), w.row(0), 2);
+    try tt.expectEqual(r.all, r.hit);
 }

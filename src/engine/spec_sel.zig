@@ -39,7 +39,7 @@ pub const Sel = struct {
     pub fn create(gpa: std.mem.Allocator, m: *const Model) ?*Sel {
         const c = &m.cfg;
         const L = m.layers.len;
-        if (!on() or c.num_experts > 255 or L > pick.max_layers or c.top_k == 0) return null;
+        if (!on() or c.num_experts > 256 or L > pick.max_layers or c.top_k == 0) return null;
         const s = gpa.create(Sel) catch return null;
         s.* = .{ .gpa = gpa, .log = undefined, .table = undefined, .pair = env("ZINC_SPEC_ROUTE_KEY", "pair"), .stats = env("ZINC_SPEC_ROUTE_STATS", "1") };
         s.log = sr.Log.init(gpa, L, c.num_experts, c.top_k, max_rows) catch return fail(s);
@@ -63,13 +63,13 @@ pub const Sel = struct {
     }
 
     /// The best prefixes of a and b (root after prev) by d's model; ka >= min_a.
-    pub fn choose(s: *Sel, d: *const Depth, st: *const State, prev: u32, root: u32, a: []const u32, b: []const u32, min_a: usize, pa: ?[]const f64) pick.Pick {
+    pub fn choose(s: *Sel, d: *const Depth, st: *const State, prev: u32, root: u32, a: []const u32, b: []const u32, min_a: usize, min_b: usize, pa: ?[]const f64) pick.Pick {
         if (pick.rows(a.len, b.len) >= Depth.sizes) return .{ .ka = a.len, .kb = b.len, .guess = -1 };
         s.log.xc = if (st.dev) |dv| dv.xc else null;
         var base: [Depth.sizes]f64 = undefined;
         for (&base, 0..) |*x, n| x.* = if (n == 0) 0 else d.baseMs(n);
         const m: pick.Model = .{ .L = s.log.L, .k = s.log.k, .log = &s.log, .table = &s.table, .pair = s.pair, .pa = pa orelse &d.p, .pb = &d.pb, .base = &base, .expert_ms = d.expertMs(), .ratio = d.ratio(), .miss = s.miss(), .recall = s.recall.estimate() };
-        return pick.choose(&m, prev, root, a, b, min_a);
+        return pick.choose(&m, prev, root, a, b, min_a, min_b);
     }
 
     /// choose on a round's drafts in place: out[0..k] the chain (the second branch moves
@@ -82,7 +82,7 @@ pub const Sel = struct {
         var pa: [max_rows]f64 = undefined;
         const np = @min(k, max_rows);
         for (pa[0..np], 0..) |*x, i| x.* = if (i < conf.len and i < own.len) d.confAccept(i, conf[i]) else d.p[@min(i, Depth.max - 1)];
-        var p = s.choose(d, st, prev, root, out[0..k], alt, if (d.probe) k else 0, if (np > 0 and conf.len > 0) pa[0..np] else null);
+        var p = s.choose(d, st, prev, root, out[0..k], alt, if (d.probe) k else 0, if (d.probe) alt.len else 0, if (np > 0 and conf.len > 0) pa[0..np] else null);
         if (chaos) |c| p = .{ .ka = c.uintAtMost(usize, k), .kb = c.uintAtMost(usize, alt.len), .guess = -1 };
         s.rounds += 1;
         s.trimmed += @intFromBool(p.ka < k or p.kb < alt.len);
@@ -129,9 +129,15 @@ pub const Sel = struct {
         st.routes = &s.log;
     }
 
-    /// After the round: learn its rows; the distinct CPU experts it read (for Depth.timed).
-    pub fn end(s: *Sel, d: *Depth) ?usize {
+    /// The round failed: stop logging (st holds the log only for a round).
+    pub fn abort(s: *Sel, st: *State) void {
         s.log.on = false;
+        st.routes = null;
+    }
+
+    /// After the round: learn its rows; the distinct CPU experts it read (for Depth.timed).
+    pub fn end(s: *Sel, d: *Depth, st: *State) ?usize {
+        s.abort(st);
         const rows = s.log.rows;
         if (s.n == 0 or rows == 0) return null;
         // a tree that ran as a chain, or a plain step instead: the first rows

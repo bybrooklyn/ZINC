@@ -98,7 +98,8 @@ pub const Ahead = struct {
     pred: []u32, // [L][max_set]: a row's top max_k, or rows' union of top k
     pred_n: []usize, // [L] experts in the prediction's top k (or union)
     tag: []U32, // [L] gen of the job that wrote pred
-    logits: []f32, // the leader's
+    logits: []f32, // the leader's, and its copy of x
+    lx: []f32,
     // leader -> touchers: tseq is the job being touched, 0 while rg is rewritten
     tseq: U32 = .init(0),
     active: U32 = .init(0),
@@ -129,7 +130,7 @@ pub const Ahead = struct {
         std.debug.assert(k <= max_k and hidden <= max_h and layers.len >= 2);
         const L = layers.len;
         const a = try gpa.create(Ahead);
-        a.* = .{ .gpa = gpa, .io = io, .o = o, .k = k, .layers = &.{}, .routers = &.{}, .x = &.{}, .pred = &.{}, .pred_n = &.{}, .tag = &.{}, .logits = &.{}, .asked = &.{}, .st = &.{}, .prev = &.{}, .prev_n = &.{}, .main_logits = &.{} };
+        a.* = .{ .gpa = gpa, .io = io, .o = o, .k = k, .layers = &.{}, .routers = &.{}, .x = &.{}, .pred = &.{}, .pred_n = &.{}, .tag = &.{}, .logits = &.{}, .lx = &.{}, .asked = &.{}, .st = &.{}, .prev = &.{}, .prev_n = &.{}, .main_logits = &.{} };
         errdefer a.free(); // what is allocated so far: the rest is empty
         a.layers = try gpa.dupe(bpx.Layer, layers);
         a.routers = try gpa.alloc(Mat, routers.len);
@@ -146,6 +147,7 @@ pub const Ahead = struct {
         a.pred_n = try gpa.alloc(usize, L);
         a.tag = try gpa.alloc(U32, L);
         a.logits = try gpa.alloc(f32, max_e);
+        a.lx = try gpa.alloc(f32, max_rows * hidden);
         a.asked = try gpa.alloc(u32, L);
         a.st = try gpa.alloc(rs.Layer, L);
         a.prev = try gpa.alloc(u32, L * max_set);
@@ -181,7 +183,7 @@ pub const Ahead = struct {
 
     fn free(a: *Ahead) void {
         for (a.routers) |r| a.gpa.free(r.data); // router 0 is not copied: empty
-        inline for (.{ "layers", "routers", "x", "pred", "pred_n", "tag", "logits", "asked", "st", "prev", "prev_n", "main_logits" }) |f| a.gpa.free(@field(a, f));
+        inline for (.{ "layers", "routers", "x", "pred", "pred_n", "tag", "logits", "lx", "asked", "st", "prev", "prev_n", "main_logits" }) |f| a.gpa.free(@field(a, f));
         a.gpa.destroy(a);
     }
 
@@ -285,8 +287,7 @@ pub const Ahead = struct {
     fn leader(a: *Ahead) void {
         _ = prio.set(.helper);
         var seen: u32 = 0;
-        const x = a.gpa.alloc(f32, a.x.len) catch return;
-        defer a.gpa.free(x);
+        const x = a.lx;
         while (true) {
             var p = a.post.load(.acquire);
             while (p == seen and !a.stop.load(.acquire)) {

@@ -45,7 +45,7 @@ fn add(m: *const Model, set: *Set, prev: u32, token: u32, j: usize) f64 {
     for (0..m.L) |li| {
         if (m.log.xc) |x| if (x.resident(li)) continue;
         const p = if (g) |e| e[li * m.k ..][0..m.k] else null;
-        if (p == null or p.?[0] == 0xff) {
+        if (p == null or p.?[0] == sr.none) {
             n += unknown;
             continue;
         }
@@ -61,9 +61,9 @@ fn add(m: *const Model, set: *Set, prev: u32, token: u32, j: usize) f64 {
     return n;
 }
 
-/// The best (ka, kb) for root (after prev), first branch a, second b; ka >= min_a.
-pub fn choose(m: *const Model, prev: u32, root: u32, a: []const u32, b: []const u32, min_a: usize) Pick {
-    std.debug.assert(m.L <= max_layers and min_a <= a.len and rows(a.len, b.len) < m.base.len);
+/// The best (ka, kb) for root (after prev), first branch a, second b; ka >= min_a, kb >= min_b.
+pub fn choose(m: *const Model, prev: u32, root: u32, a: []const u32, b: []const u32, min_a: usize, min_b: usize) Pick {
+    std.debug.assert(m.L <= max_layers and min_a <= a.len and min_b <= b.len and rows(a.len, b.len) < m.base.len);
     var sa: Set = undefined;
     for (sa[0..m.L]) |*s| s.* = @splat(0);
     var da = add(m, &sa, prev, root, 0);
@@ -76,7 +76,7 @@ pub fn choose(m: *const Model, prev: u32, root: u32, a: []const u32, b: []const 
         for (0..b.len + 1) |kb| {
             // B alone is a chain from the root; beside A its root row repeats A's
             if (kb > 0) d += add(m, &sb, if (kb == 1) root else b[kb - 2], b[kb - 1], kb);
-            if (ka < min_a) continue;
+            if (ka < min_a or kb < min_b) continue;
             const t = if (kb == 0) cost.chainTokens(m.pa, ka) else if (ka == 0) cost.chainTokens(m.pb, kb) else cost.treeTokens(m.pa, ka, m.pb, kb);
             const v = t / (m.base[rows(ka, kb)] + m.expert_ms * m.ratio * d);
             if (v > top) {
@@ -106,29 +106,29 @@ test "choose: drops drafts that bring new experts, keeps ones that reuse the set
     const base = [_]f64{ 0, 10, 10.5, 11, 11.5, 12, 12.5 };
     var m: Model = .{ .L = 2, .k = 2, .log = &log, .table = &t, .pa = &.{0.5}, .pb = &.{0.5}, .base = &base, .expert_ms = 2 };
     // a = [reuse, far]: the far one adds 4 experts (8 ms) for 0.25 tokens
-    var p = choose(&m, 0, 100, &.{ 101, 102 }, &.{}, 0);
+    var p = choose(&m, 0, 100, &.{ 101, 102 }, &.{}, 0, 0);
     try tt.expectEqual(1, p.ka);
     try tt.expectEqual(4, p.guess);
     // cheap experts: both
     m.expert_ms = 0.01;
-    p = choose(&m, 0, 100, &.{ 101, 102 }, &.{}, 0);
+    p = choose(&m, 0, 100, &.{ 101, 102 }, &.{}, 0, 0);
     try tt.expectEqual(2, p.ka);
     // two branches: the second's node that reuses wins over a far first branch
     m.expert_ms = 2;
-    p = choose(&m, 0, 100, &.{103}, &.{101}, 0);
+    p = choose(&m, 0, 100, &.{103}, &.{101}, 0, 0);
     try tt.expect(p.ka == 0 and p.kb == 1);
     // a probe keeps the first branch whole
-    p = choose(&m, 0, 100, &.{ 101, 102 }, &.{}, 2);
+    p = choose(&m, 0, 100, &.{ 101, 102 }, &.{}, 2, 0);
     try tt.expectEqual(2, p.ka);
     // per-draft acceptance (confidence): an unsure draft is cut where a sure one is kept
     m.expert_ms = 0.3;
     m.pa = &.{ 0.9, 0.9 };
-    try tt.expectEqual(2, choose(&m, 0, 100, &.{ 101, 102 }, &.{}, 0).ka);
+    try tt.expectEqual(2, choose(&m, 0, 100, &.{ 101, 102 }, &.{}, 0, 0).ka);
     m.pa = &.{ 0.9, 0.05 };
-    try tt.expectEqual(1, choose(&m, 0, 100, &.{ 101, 102 }, &.{}, 0).ka);
+    try tt.expectEqual(1, choose(&m, 0, 100, &.{ 101, 102 }, &.{}, 0, 0).ka);
     m.expert_ms = 2;
     m.pa = &.{0.5};
     // unknown tokens: the n^beta prior
-    p = choose(&m, 0, 999, &.{998}, &.{}, 0);
+    p = choose(&m, 0, 999, &.{998}, &.{}, 0, 0);
     try tt.expectApproxEqAbs(2 * (2 + 2 * (std.math.pow(f64, 2, 0.6) - 1)), p.guess, 1e-9);
 }

@@ -141,7 +141,7 @@ pub fn run(gpa: std.mem.Allocator, recall: f64, pa: f64, pb: f64, rounds: usize,
             } else {
                 const ratio = if (guessed < 1) 1 else std.math.clamp(got / guessed, 0.25, 4);
                 const m: pick.Model = .{ .L = L, .k = K, .log = &log, .table = &table, .pa = if (st == C) &conf else &pva, .pb = &pvb, .base = &base, .expert_ms = expert, .ratio = ratio, .recall = rec.estimate() };
-                const p = pick.choose(&m, prev, root, &br[0], &br[1], 0);
+                const p = pick.choose(&m, prev, root, &br[0], &br[1], 0, 0);
                 ka = p.ka;
                 kb = p.kb;
                 if (st == D + 1) guessed = 0.95 * guessed + p.guess;

@@ -84,7 +84,7 @@ test "drafts chosen at random keep the sampled distribution" {
     const params: sampler.SampleParams = .{ .temperature = 1.0, .top_k = 3 };
     var greedy = try Session.init(gpa, &model, null);
     defer greedy.deinit();
-    const cont = try greedy.generate(gpa, &prompt, 4, null, .{});
+    const cont = try greedy.generate(gpa, &prompt, 8, null, .{});
     defer gpa.free(cont);
     var prng = std.Random.DefaultPrng.init(78);
     defer spec_sel.chaos = null;
@@ -94,6 +94,8 @@ test "drafts chosen at random keep the sampled distribution" {
     var counts = try gpa.alloc(u32, 2 * V * V);
     defer gpa.free(counts);
     @memset(counts, 0);
+    var drafted: u64 = 0;
+    var accepted: u64 = 0;
     for (0..2) |side| for (0..trials) |i| {
         var s = try Session.init(gpa, &model, null);
         defer s.deinit();
@@ -104,9 +106,11 @@ test "drafts chosen at random keep the sampled distribution" {
             s.speculative = .{ .drafter = .{ .ctx = &d, .propose = Drafter.propose }, .max_draft = 3, .adapt = true };
             eager(&s);
         }
-        const got = try s.generate(gpa, &prompt, 3, null, params);
+        const got = try s.generate(gpa, &prompt, 6, null, params);
         defer gpa.free(got);
-        if (got.len == 3) counts[side * V * V + got[1] * V + got[2]] += 1;
+        drafted += s.spec_stats.drafted;
+        accepted += s.spec_stats.accepted;
+        if (got.len >= 3) counts[side * V * V + got[1] * V + got[2]] += 1;
     };
     var seen: u32 = 0;
     for (counts[0 .. V * V], counts[V * V ..]) |a, b| {
@@ -114,4 +118,5 @@ test "drafts chosen at random keep the sampled distribution" {
         try testing.expect(@max(a, b) - @min(a, b) <= trials / 20);
     }
     try testing.expect(seen > trials * 9 / 10);
+    try testing.expect(drafted > trials and accepted > 0); // rounds did verify drafts
 }
