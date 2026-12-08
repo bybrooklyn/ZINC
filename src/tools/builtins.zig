@@ -45,7 +45,7 @@ fn webSearch(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     const q = try need(args, "query");
     const n: usize = @intCast(std.math.clamp(tool.int(args, "n") orelse 6, 1, 10));
     const query = if (c.domains) |d| try d.query(a, q) else q;
-    const page = try web.get(a, io, try ddg.searchUrl(a, c.env.web.search_url, query), c.env.web);
+    const page = try web.get(a, io, try ddg.searchUrl(a, c.env.web.search_url, query, null), c.env.web);
     if (page.status != 200) return .{ .ok = false, .text = try std.fmt.allocPrint(a, "search failed: HTTP {d}", .{page.status}), .summary = "Search failed" };
     var hits = try ddg.parse(a, page.body, n);
     if (c.domains) |d| { // the engine may ignore site:
