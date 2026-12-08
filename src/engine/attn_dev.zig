@@ -447,7 +447,7 @@ pub const AttnDev = struct {
         var pr = proj;
         var o = out;
         var sp: u32 = @intCast(a.splits);
-        if (quant and m.hd % 64 == 0) {
+        if (quant and m.hd % 64 == 0 and m.hd <= 256) { // k_attn_combine_q's merged[256]
             if (try a.gpu.slotFor(out, m.nh * m.hd)) |sl| {
                 var xq = sl.xq;
                 var xs = sl.xs;
