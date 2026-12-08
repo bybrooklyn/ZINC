@@ -203,3 +203,7 @@ needle chars="40000" depth="0.5": build
 # launch a coding agent against a running server (claude, codex, pi, hermes)
 agent name="claude": build
     {{bin}} {{name}}
+
+# peak RSS and tok/s at --ram 8, 12, 16 (real model; BUDGETS="8 12" to pick)
+lite-bench *args:
+    scripts/lite_bench.sh {{args}}
