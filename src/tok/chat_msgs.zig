@@ -1,6 +1,7 @@
 //! OpenAI / Anthropic request bodies -> one message list in the model's own terms.
 const std = @import("std");
 const pyjson = @import("pyjson.zig");
+const srv = @import("chat_srv.zig");
 const Value = std.json.Value;
 const Obj = std.json.ObjectMap;
 
@@ -68,7 +69,12 @@ fn textParts(a: std.mem.Allocator, v: ?Value) Error![]const Part {
                     try list.append(a, img);
                     continue;
                 }
-                if (!std.mem.eql(u8, str(o, "type") orelse "", "text")) return Error.UnsupportedContent;
+                const kind = str(o, "type") orelse "";
+                if (std.mem.eql(u8, kind, "tool_reference")) { // Claude Code's tool search: the tool is in `tools`
+                    try list.append(a, .{ .text = try std.fmt.allocPrint(a, "Loaded tool: {s}\n", .{str(o, "tool_name") orelse "?"}) });
+                    continue;
+                }
+                if (!std.mem.eql(u8, kind, "text")) return Error.UnsupportedContent;
                 try list.append(a, .{ .text = str(o, "text") orelse "" });
             },
             else => return Error.UnsupportedContent,
@@ -180,6 +186,7 @@ pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
         var calls: std.ArrayList(Call) = .empty;
         var thinking: std.ArrayList(u8) = .empty;
         var results: usize = 0;
+        var split = false;
         switch (m.get("content") orelse Value{ .null = {} }) {
             .string => |t| try texts.append(a, .{ .text = t }),
             .array => |blocks| for (blocks.items) |bv| {
@@ -194,6 +201,16 @@ pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
                     try thinking.appendSlice(a, str(b, "thinking") orelse "");
                 } else if (std.mem.eql(u8, kind, "tool_use")) {
                     try calls.append(a, .{ .id = str(b, "id"), .name = str(b, "name") orelse "", .args = try arguments(a, b.get("input")) });
+                } else if (std.mem.eql(u8, kind, "server_tool_use")) {
+                    try calls.append(a, .{ .id = str(b, "id"), .name = srv.modelName(str(b, "name") orelse ""), .args = try arguments(a, b.get("input")) });
+                } else if (srv.isResult(kind)) {
+                    // the turn so far, then the result as a tool turn; the reply goes on after it
+                    try out.append(a, .{ .role = role, .parts = texts.items, .calls = calls.items, .reasoning = .{ .text = thinking.items } });
+                    try out.append(a, .{ .role = .tool, .call_id = str(b, "tool_use_id"), .parts = try a.dupe(Part, &.{.{ .text = try srv.resultText(a, b) }}) });
+                    texts = .empty;
+                    calls = .empty;
+                    thinking = .empty;
+                    split = true;
                 } else if (std.mem.eql(u8, kind, "tool_result")) {
                     // results go first, as their own tool turns; any text follows as the user turn
                     try out.append(a, .{ .role = .tool, .call_id = str(b, "tool_use_id"), .parts = try textParts(a, b.get("content")) });
@@ -202,7 +219,7 @@ pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
             },
             else => return Error.InvalidRequest,
         }
-        if (texts.items.len > 0 or calls.items.len > 0 or thinking.items.len > 0 or results == 0) {
+        if (texts.items.len > 0 or calls.items.len > 0 or thinking.items.len > 0 or (results == 0 and !split)) {
             try out.append(a, .{ .role = role, .parts = texts.items, .calls = calls.items, .reasoning = .{ .text = thinking.items } });
         }
     }
@@ -250,4 +267,27 @@ pub fn reorderToolResults(a: std.mem.Allocator, msgs: []Msg) Error!void {
             }
         }
     }
+}
+
+test "Anthropic history: server-tool blocks become a call and a tool turn; tool_reference loads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sealed = try srv.seal(a, "[1] Zig\nhttps://ziglang.org/\n\n");
+    const body = try std.fmt.allocPrint(a,
+        \\{{"messages":[{{"role":"user","content":"zig?"}},{{"role":"assistant","content":[{{"type":"text","text":"Searching."}},
+        \\ {{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{{"query":"zig"}}}},
+        \\ {{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{{"type":"web_search_result","url":"https://ziglang.org/","title":"Zig","encrypted_content":"{s}"}}]}},
+        \\ {{"type":"text","text":"Zig [1]."}}]}},
+        \\ {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":[{{"type":"tool_reference","tool_name":"WebSearch"}}]}}]}}]}}
+    , .{sealed});
+    var msgs: std.ArrayList(Msg) = .empty;
+    try fromAnthropic(a, (try std.json.parseFromSliceLeaky(Value, a, body, .{})).object, &msgs);
+    const want = [_]Role{ .user, .assistant, .tool, .assistant, .tool };
+    try std.testing.expectEqual(want.len, msgs.items.len);
+    for (want, msgs.items) |r, m| try std.testing.expectEqual(r, m.role);
+    try std.testing.expectEqualStrings("web_search", msgs.items[1].calls[0].name);
+    try std.testing.expectEqualStrings("[1] Zig\nhttps://ziglang.org/\n\n", msgs.items[2].parts[0].text);
+    try std.testing.expectEqualStrings("Zig [1].", msgs.items[3].parts[0].text);
+    try std.testing.expectEqualStrings("Loaded tool: WebSearch\n", msgs.items[4].parts[0].text);
 }
