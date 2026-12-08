@@ -4,7 +4,7 @@ Question this doc answers: **can this be optimised for CUDA and ROCm and compute
 
 Short answer: **CUDA now, ROCm as a port path, no general-purpose abstraction.** The format is already device-neutral and the CPU oracle is already the portable reference implementation, so about 80% of the project is portable today. The 20% that is not — six GPU kernels and the performance model — is exactly the 20% where portability costs speed. Keep it isolated behind a small HAL and a second backend is a fortnight, not a rewrite. Build a Vulkan/OpenCL abstraction now and it costs 2–4× on the hot path for a device you do not own.
 
-**Status 2026-12-07:** `src/gpu/hal.zig` over the CUDA Driver API (`cuda_hal.c`, PTX from `matvec.cu`: compute 7.5+, and an sm_61 module for Pascal and old drivers, docs/31), with CUDA graphs and page-locked host buffers; no spinning host ring. `rocm_hal.c` (alloc/copy) and `intel_hal.c` (device probe) load at runtime with no kernels. One GPU at a time: a config that asks for several runs on one. No profile. The engine reads the safetensors checkpoint plus an experts file, or a ZIR package (docs/23), which is device-neutral and carries no tuning numbers. The VRAM table in §5 is the pre-code estimate.
+**Status 2026-12-07:** `src/gpu/hal.zig` over the CUDA Driver API (`cuda_hal.c`, PTX from `matvec.cu`: compute 7.5+, and an sm_61 module for Pascal and old drivers, docs/31), with CUDA graphs and page-locked host buffers; no spinning host ring. A Vulkan backend (`vulkan_hal.c`, GLSL kernels in `src/gpu/vk` built to SPIR-V; `ZINC_GPU=vulkan`, the default without an NVIDIA driver) runs the same device step on AMD, Intel and any Vulkan 1.2 GPU, see `31` §4. `rocm_hal.c` (alloc/copy) and `intel_hal.c` (device probe) load at runtime with no kernels. One GPU at a time: a config that asks for several runs on one. No profile. The engine reads the safetensors checkpoint plus an experts file, or a ZIR package (docs/23), which is device-neutral and carries no tuning numbers. The VRAM table in §5 is the pre-code estimate.
 
 ## 1. What is portable already, and what is not
 
@@ -58,7 +58,7 @@ That is the whole surface. The scheduler calls `k->gemm_bundled(...)` through a 
 |---|---|---|---|
 | **CUDA** (sm_86, 3070 Ti) | Primary | — | Build this. |
 | **HIP / ROCm** | Port path | ~10–14 days of kernel work, then re-tuning | Structure for it now, write it when there is an AMD card in the machine. |
-| **Vulkan / SPIR-V compute** | Rejected | 2–4× on the dequant path | No. |
+| **Vulkan / SPIR-V compute** | Built 2026-12-07 (`31` §4) | measured against CUDA on the 3070 Ti in `31` §4 | Rejected here first; the reasons below did not hold (`31`). |
 | **Metal** | Rejected | TQF measured 0.96× because the GPU shares memory | Different machine class, no transferable win. |
 | **CPU-only** | Nearly free | 25 tok/s decode, 20–60 min prefill at 1M | Ship it as the correctness baseline. |
 

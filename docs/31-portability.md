@@ -69,7 +69,7 @@ The rest is design: what each port needs, what it costs, and the order to do the
 
 | Where | Dependency | Effect elsewhere |
 |---|---|---|
-| `src/gpu/cuda_hal.c` | CUDA Driver API via dlopen(libcuda.so.1): graphs, pinned/mapped host memory, events | the only GPU backend; `rocm_hal.c`/`intel_hal.c` probe or alloc only |
+| `src/gpu/cuda_hal.c` | CUDA Driver API via dlopen(libcuda.so.1): graphs, pinned/mapped host memory, events | NVIDIA; `vulkan_hal.c` (§4) covers the rest; `rocm_hal.c`/`intel_hal.c` probe or alloc only |
 | `src/gpu/matvec.cu` + `vision.cu` (84 entry points) | CUDA C, PTX; dp4a; mma/ldmatrix (vision) | every GPU kernel |
 | ~45 files import `gpu/hal.zig` or `engine/gpu.zig` | `hal.Backend` is the CUDA struct, `DevPtr` a CUdeviceptr, `Func` a CUfunction; launch geometry assumes warps of 32 | the backend seam exists but is CUDA-shaped |
 | `engine/gpu.zig` `ptxParams` | parses PTX for graph-record parameter sizes | per-backend |
@@ -125,7 +125,64 @@ oracles.
 The trunk-on-GPU, experts-on-CPU split (per-layer handoff, graphs, int8 trunk) is what has to
 map onto each API.
 
-### Vulkan compute (recommended first)
+### Vulkan compute: built 2026-12-07
+
+`ZINC_GPU=cuda|vulkan|metal|cpu` picks the backend; unset, CUDA when an NVIDIA driver
+answers and Vulkan otherwise. `ZINC_VK_DEVICE=1` or a name (`radv`, `Arc`) picks the device
+(discrete GPUs first). What was built:
+- **`vulkan_hal.c`** opens `libvulkan.so.1` at run time; `vk_defs.h` declares the slice of
+  the API it uses, so building needs no SDK. `hal.Backend` dispatches each call to CUDA or
+  Vulkan, chosen once at init; the engine is unchanged.
+  - **Device pointers are buffer device addresses** (Vulkan 1.2 core), so `dev + off`
+    arithmetic still works. Each allocation is a buffer of its own; a sorted table maps an
+    address back to its buffer for copies.
+  - **Parameters are push constants.** A kernel keeps its CUDA twin's name and parameter
+    order, pointers as `uint64_t`; the HAL reads the push-constant block's offsets and sizes
+    from the SPIR-V, and a test checks every kernel against its PTX twin's sizes.
+  - **A stream** is a command buffer being recorded, with a full barrier before each
+    command (CUDA's in-order streams). It submits every 64 commands or at a sync; a
+    timeline semaphore counts its submissions, and events are points on it (timed events
+    add a timestamp query). Waits spin ~2 ms, then nap, as the CUDA HAL's do.
+  - **Transfers** go through a per-stream host-visible staging buffer (up to 64 MiB, in
+    chunks above that). Host rings are host-visible coherent buffers with a device address,
+    so `k_handoff` writes the floats and the flag straight into host memory and the host
+    spins on it, as with CUDA's mapped memory.
+  - **No graphs** (`captureBegin` is false) and no virtual memory (`vmmGranularity` 0:
+    the expert slab is one allocation). `hostRegister` imports the range with
+    `VK_EXT_external_memory_host` (1 GiB pieces), and uploads from it copy straight from
+    host memory with no staging copy; without the extension it is false and they stage.
+  - **Submission:** besides every 64 commands, a stream submits early (from 4 commands,
+    `ZINC_VK_EAGER`) when its previous submission has finished, so the GPU starts while the
+    CPU is still recording.
+- **Kernels:** GLSL in `src/gpu/vk/*.comp`, one SPIR-V per kernel (`-DK_<name>`), listed in
+  `vk/kernels.zig` and built by `zig build spirv` (`just spirv`, `/usr/bin/glslc`) into
+  `vk/spv/`, committed like the PTX. Block size and dynamic shared memory are
+  specialization constants, so one SPIR-V serves every launch shape.
+  - A warp is 32 lanes: the HAL asks for 32-lane subgroups where the device can
+    (`subgroupSizeControl`: RDNA, Intel), and reductions are `subgroupClustered*(v, 32)`
+    with xor shuffles, so 64-lane subgroups (GCN) work too.
+  - The int8 kernels exist twice: `name.dot.spv` uses `VK_KHR_shader_integer_dot_product`
+    and is loaded when the device has it; the other unpacks bytes.
+  - Where the CUDA kernels round each op as the CPU does (the indexer, norms, ropes, NVFP4
+    and FP8 encoding, routing weights), the GLSL marks them `precise`, and division, sqrt
+    and `exp` (as f64 rounded once) go through float-float corrections (`vk/exact.glsl`):
+    Vulkan lets those be a few ulp off. The bit-exact tests pass on the 3070 Ti.
+- **Ported (77 kernels):** float and int8 matvecs and batches, `k_quant_x`, `q8q8`, the trunk
+  glue and its fused int8 variants, GDN (per token, one-pass dk 128, conv+head, the
+  prefill token loop and the chunkwise WY kernels), routing (`k_route`, `k_route_n`), the
+  VRAM expert cache (`k_xc_*`, rotated inputs), the decode attention core (bf16 and NVFP4
+  K/V, f32 and FP8 index keys), prefill attention (`k_pf_*`), the prefill GEMM `mm_q8q8`
+  and the streamed experts' tiles (`k_xpf_*`), handoff and argmax.
+- **Not ported:** the tensor-core kernels (`mm_q8q8_tc`, `*_tc80`, `k_xpf_*_tc`,
+  `k_pf_attend_tc`; `hasMma()` is false, so the dp4a versions run), the shape-specialized
+  matvecs of `mv_spec.cuh` (`ZINC_SPEC` is off on Vulkan), vision (`vision.cu`), and
+  `VK_KHR_cooperative_matrix`.
+- **Testing:** `ZINC_GPU=vulkan zig build test` runs the whole suite on Vulkan: every GPU
+  test compares against the CPU oracles at the CUDA tests' tolerances, including the tiny
+  model's device decode. `ZINC_VK_DEVICE=radv` ran it on this box's AMD iGPU (Raphael,
+  RDNA2) as well. `ZINC_VK_VALIDATE=1` turns on the Khronos validation layer.
+
+The plan it followed:
 - **Reach:** AMD (RADV/AMDVLK), Intel Arc and iGPUs, NVIDIA too, Android (Adreno/Mali), and
   macOS through MoltenVK. llama.cpp's Vulkan backend shows decode within ~10-30% of
   ROCm/CUDA on the same card. That answers `13`'s 2-4x worry, which was about dequant-heavy
@@ -249,7 +306,7 @@ It already works: no CUDA means the whole model runs on the CPU. What it needs i
 | 3 | CPU-only polish (int8 trunk on the CPU, planner) | 1 wk | machines with no usable GPU; the reference |
 | 4 | ARM: probe/sys layer + NEON (+i8mm) kernels | 2 wk | Linux ARM servers, Snapdragon laptops, Mac CPU path |
 | 5 | HAL as an interface (kernel ids, segments, caps) | 1 wk | groundwork for 6 and 7 |
-| 6 | Vulkan backend: decode, then prefill and vision | 7-11 wk | AMD, Intel Arc, Android; NVIDIA as a check |
+| 6 | Vulkan backend: decode, then prefill and vision | built 2026-12-07 but vision and the tensor-core paths (§4) | AMD, Intel Arc, Android; NVIDIA as a check |
 | 7 | Metal backend + unified placement | 5-7 wk | Apple Silicon (likely the fastest non-NVIDIA box) |
 | 8 | HIP | 2-3 wk | only if Vulkan trails ROCm by more than ~20% on AMD |
 
