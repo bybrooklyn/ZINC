@@ -233,6 +233,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (session.specOptions().?.adapt) {
             const dp = &session.spec_depth;
             try out.print("  depth: draft 1..4 accepted {d:.2} / {d:.2} / {d:.2} / {d:.2} (running), {d:.2} ms a draft; a round of 1..5 rows {d:.1} / {d:.1} / {d:.1} / {d:.1} / {d:.1} ms\n", .{ dp.p[0], dp.p[1], dp.p[2], dp.p[3], dp.draft_ms, dp.roundMs(1), dp.roundMs(2), dp.roundMs(3), dp.roundMs(4), dp.roundMs(5) });
+            try dp.table(out);
         }
         try out.print("  breakdown (ns, cumulative): draft {d} rounds, total {d}, propose {d}, sample {d}; no draft {d} rounds, total {d}, propose {d}, step + output copies {d}, sample {d}\n", .{
             ss.draft.rounds,       ss.draft.total_ns,    ss.draft.propose_ns,    ss.draft.sample_ns,

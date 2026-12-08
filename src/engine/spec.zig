@@ -80,6 +80,13 @@ pub const Depth = struct {
     fit_dd: f64 = 0,
     guessed: f64 = 0, // decayed sums of spec_pick's guesses and the distinct that came
     got: f64 = 0,
+    /// Round costs by context (below 4K, 16K, 64K tokens, past): ms, dist and seen are the
+    /// bucket's in use; atContext swaps them (a bucket new to it starts from the last one's).
+    tab: [ctx_edges.len + 1]Costs = @splat(.{}),
+    bucket: usize = 0,
+
+    pub const ctx_edges = [_]usize{ 4096, 16384, 65536 };
+    const Costs = struct { ms: [sizes]f64 = @splat(0), dist: [sizes]f64 = @splat(-1), seen: [sizes]u8 = @splat(0), used: bool = false };
 
     // zn bench round's rig at 40 layers, 20% of expert uses from VRAM
     const shape: cost.Costs = .{ .trunk_ms = 11.7, .row_ms = 1.5, .expert_ms = 0.028, .vram = 0.2 };
@@ -212,6 +219,37 @@ pub const Depth = struct {
         return k;
     }
 
+    /// Round costs for a context of pos tokens from here on.
+    pub fn atContext(d: *Depth, pos: usize) void {
+        var b: usize = 0;
+        while (b < ctx_edges.len and pos >= ctx_edges[b]) b += 1;
+        if (b == d.bucket) return;
+        d.tab[d.bucket] = .{ .ms = d.ms, .dist = d.dist, .seen = d.seen, .used = true };
+        if (d.tab[b].used) {
+            d.ms = d.tab[b].ms;
+            d.dist = d.tab[b].dist;
+            d.seen = d.tab[b].seen;
+        }
+        d.bucket = b;
+    }
+
+    /// The measured round costs by context and rows (ms, distinct CPU experts) beside the
+    /// model's (spec_cost at the bench rig's shape), one line a context seen.
+    pub fn table(d: *const Depth, out: *std.Io.Writer) !void {
+        var t = d.tab;
+        t[d.bucket] = .{ .ms = d.ms, .dist = d.dist, .seen = d.seen, .used = true };
+        for (t, 0..) |c, b| {
+            if (!c.used) continue;
+            if (b < ctx_edges.len) try out.print("  verify cost, context < {d}K:", .{ctx_edges[b] / 1024}) else try out.print("  verify cost, context >= {d}K:", .{ctx_edges[b - 1] / 1024});
+            for (1..9) |n| if (c.seen[n] > 1) {
+                try out.print(" {d} rows {d:.1} ms", .{ n, c.ms[n] });
+                if (c.dist[n] >= 0) try out.print(" ({d:.0} experts)", .{c.dist[n]});
+                try out.print(" [modelled {d:.1}]", .{shape.roundMs(n)});
+            };
+            try out.print("; {d:.3} ms a CPU expert (fit)\n", .{d.expertMs()});
+        }
+    }
+
     /// The most common pick of n (tests).
     fn usual(d: *Depth, n: usize) usize {
         var c: [max + 1]usize = @splat(0);
@@ -221,6 +259,26 @@ pub const Depth = struct {
 };
 
 const cost = @import("spec_cost.zig");
+
+test "Depth: round costs by context, each bucket kept, a new one starting from the last" {
+    var d: Depth = .{};
+    for (0..3) |_| for (1..4) |n| d.timed(n, 10 * n * std.time.ns_per_ms, 0, 0, null);
+    const short = d.ms;
+    d.atContext(20000);
+    try std.testing.expectEqual(short, d.ms); // the start
+    for (0..20) |_| for (1..4) |n| d.timed(n, 30 * n * std.time.ns_per_ms, 0, 0, null);
+    try std.testing.expect(d.ms[2] > 50);
+    const long = d.ms;
+    d.atContext(100);
+    try std.testing.expectEqual(short, d.ms);
+    d.atContext(17000);
+    try std.testing.expectEqual(long, d.ms);
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try d.table(&w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "context < 4K: 1 rows 10.0 ms") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "context < 64K:") != null);
+}
 
 test "Depth: plain steps first; deep while drafts hold, plain once they miss, back after" {
     var d: Depth = .{};
