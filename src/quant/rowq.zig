@@ -261,6 +261,7 @@ pub const Table = struct {
     cols: usize,
     data: []const u8,
     hot: []const u8 = &.{}, // side rows of marked rows, BF16 (shared by a file's shards)
+    hot_id: u64 = 0, // ple_hot.hash of the hot row ids (the file header's hot_hash)
 
     pub fn init(codec: Codec, rows: usize, cols: usize, data: []const u8) error{BadTable}!Table {
         if (cols == 0 or data.len != rows * codec.rowBytes(cols)) return error.BadTable;

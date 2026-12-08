@@ -77,6 +77,7 @@ test "q8 extract: hot rows exact, the rest q8g32, cached or not; a stopped run r
 
     var q = p.*;
     try pf.use(a, &q, bytes, pf.header(p, .q8g32));
+    try testing.expectEqual(hot_zig.hash(hot), q.tables[0].hot_id); // conv states key on it
     var x: [ple.max_row_bytes]f32 = undefined;
     var y: [ple.max_row_bytes]f32 = undefined;
     var enc: [ple.max_row_bytes]u8 = undefined;

@@ -17,7 +17,7 @@ pub fn variant(ckpt: *const engine.Checkpoint, model: *const engine.Model, xbyte
     for (model.layers) |*l| if (l.ple) |p| {
         const ext = if (p.tables.len != 0 and !load.isPackage(ckpt)) p.tables[0].codec else null;
         if (p.recode orelse ext) |c| vh.update(@tagName(c));
-        if (ext != null) vh.update(std.mem.asBytes(&p.tables[0].hot.len)); // hot rows
+        if (ext != null) vh.update(std.mem.asBytes(&p.tables[0].hot_id)); // which rows are hot
     };
     return vh.final();
 }

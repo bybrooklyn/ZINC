@@ -127,6 +127,7 @@ pub fn use(a: std.mem.Allocator, p: *ple.Ple, bytes: []const u8, want: Header) !
     for (ts, 0..) |*t, s| {
         t.* = rowq.Table.init(codec, h.rows_per_shard, h.row_dim, body[s * per ..][0..per]) catch return error.Mismatch;
         t.hot = hot;
+        t.hot_id = h.hot_hash;
         t.randomAccess();
         @import("filemap.zig").droppable(t.data);
     }
