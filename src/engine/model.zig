@@ -268,6 +268,16 @@ pub const Model = struct {
                     t.randomAccess();
                     filemap.droppable(t.data);
                 }
+                // a package's BF16 hot rows (zir/hot.zig): the marked rows point into them
+                if (ckpt.get(ld.name("ple.ple_embedding.ngram_embedding.hot_rows"))) |h| {
+                    const ids = ckpt.get(ld.name("ple.ple_embedding.ngram_embedding.hot_ids")) orelse return checkpoint.Error.MissingTensor;
+                    if (tables.items.len == 0 or h.dtype != .bf16 or h.shape.len != 2 or h.shape[1] != row_dim or ids.shape.len != 1 or ids.shape[0] != h.shape[0])
+                        return checkpoint.Error.ShapeMismatch;
+                    for (tables.items) |*t| {
+                        t.hot = h.data;
+                        t.hot_id = @import("ple_hot.zig").hashBytes(ids.data);
+                    }
+                }
                 const total_rows = rows_per_shard * n_shards;
                 if (offs[n_heads - 1] + sizes[n_heads - 1] > total_rows) return checkpoint.Error.ShapeMismatch;
 

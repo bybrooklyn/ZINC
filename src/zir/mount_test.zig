@@ -343,6 +343,65 @@ test "zir load: PLE tables in q8g128/q4g32 load as rowq tables, close to BF16" {
     try testing.expectError(error.ShapeMismatch, engine.Model.init(gpa, &ck, f.cfg));
 }
 
+test "zir load: q8g32 PLE with hot rows: marked rows read back exact BF16" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const a = f.arena.allocator();
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "hot.txt", .data = "hi go\nhigo hi go hi\n" });
+    var o = opts(&f, "phot", false);
+    o.ple_rows = .q8g32;
+    o.ple_hot = 6;
+    o.hot_text = f.path("hot.txt");
+    _ = try zb.build(io, gpa, &o, null);
+    _ = try zv.verify(io, gpa, o.out_dir, null);
+    {
+        var pkg = try zv.open(io, gpa, o.out_dir);
+        defer pkg.deinit();
+        var needs = false;
+        for (pkg.manifest().requires) |r| needs = needs or std.mem.eql(u8, r, "ple.hot1");
+        try testing.expect(needs);
+    }
+    var ck = try mount.open(io, gpa, o.out_dir);
+    defer ck.deinit();
+    var model = try pkgModel(&ck);
+    defer model.deinit();
+    var raw = Checkpoint.init(gpa);
+    defer raw.deinit();
+    try raw.addSafetensors(f.st);
+    var rm = try engine.Model.init(gpa, &raw, f.cfg);
+    defer rm.deinit();
+    const p = plePtr(&model);
+    const rp = plePtr(&rm);
+    const ids_t = ck.get("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.hot_ids").?;
+    const n = ids_t.shape[0];
+    try testing.expect(n > 0 and n <= 6);
+    try testing.expectEqual(@import("../engine/ple_hot.zig").hashBytes(ids_t.data), p.tables[0].hot_id);
+    try testing.expectEqual(n * 2 * p.row_dim, p.tables[0].hot.len);
+    const want = try a.alloc(f32, p.row_dim);
+    const got = try a.alloc(f32, p.row_dim);
+    var hot_seen: usize = 0;
+    for (0..rp.shards.len * rp.rows_per_shard) |r| {
+        rp.shards[r / rp.rows_per_shard].row(r % rp.rows_per_shard, want);
+        p.tables[r / p.rows_per_shard].row(r % p.rows_per_shard, got);
+        const is_hot = for (0..n) |i| {
+            if (std.mem.readInt(u32, ids_t.data[4 * i ..][0..4], .little) == r) break true;
+        } else false;
+        if (is_hot) {
+            hot_seen += 1;
+            try testing.expectEqualSlices(f32, want, got);
+        } else {
+            var enc: [64]u8 = undefined;
+            const raw_row = enc[0..rowq.Codec.q8g32.rowBytes(p.row_dim)];
+            rowq.encodeRow(.q8g32, want, raw_row);
+            rowq.decodeRow(.q8g32, raw_row, want);
+            try testing.expectEqualSlices(f32, want, got);
+        }
+    }
+    try testing.expectEqual(n, hot_seen);
+}
+
 fn plePtr(model: *engine.Model) *ple.Ple {
     for (model.layers) |*l| if (l.ple) |*p| return p;
     unreachable;
