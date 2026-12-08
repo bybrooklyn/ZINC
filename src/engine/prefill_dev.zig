@@ -347,6 +347,11 @@ const Prof = struct {
 
 /// b.y = layer li's routed experts for the chunk: routed on the CPU, experts [0, eg)
 /// streamed to the GPU, the rest on the CPU meanwhile.
+/// Whether k_route_n picks the experts (ad_route holds 32 a token; ZINC_PF_ROUTE=0: no).
+pub fn gpuRoutes(k: usize) bool {
+    return !route_off and k <= 32;
+}
+
 fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *prefill.Chunk, b: *Bufs, li: usize, n: usize) !void {
     const H = c.hidden_size;
     const E = c.num_experts;
@@ -354,7 +359,7 @@ fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *pre
     const share = x.eg < E;
     const k = c.top_k;
     if (share) try gpu.get(ch.xs[0 .. n * H], b.x);
-    if (route_off) {
+    if (!gpuRoutes(k)) {
         try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
         moe.group(c, st, li, &ch.mb, n, ch.xs[0 .. n * H]); // (x only for hooks, off here)
     } else { // routed on the GPU (moe.route's picks and weights): n x k of each down, not the logits

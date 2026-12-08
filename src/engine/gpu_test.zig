@@ -1699,6 +1699,11 @@ test "a dropped matrix is forgotten: a new one at its address goes up afresh" {
     try testing.expectEqual(@as(f32, 128), y[0]);
 }
 
+test "prefill routes on the GPU only up to 32 experts a token (ad_route's room)" {
+    const pd = @import("prefill_dev.zig");
+    try testing.expect(pd.gpuRoutes(32) and !pd.gpuRoutes(33));
+}
+
 test "k_route_n: moe.route's experts and weights for every token, bit for bit" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
