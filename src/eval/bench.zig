@@ -113,12 +113,16 @@ pub fn Ctx(comptime C: type) type {
             }
             const items = try std.fs.path.join(x.a, &.{ x.dir, "data", "lcb", "items" });
             for (try x.ids("livecodebench")) |id| {
-                const p = try lcb.load(x.io, x.a, items, id);
-                const r = x.ask(try lcb.prompt(x.a, p), .{ .max_tokens = x.o.lcb_tokens }) catch |e| {
+                // a problem's tests reach 32 MB: freed after each
+                var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer arena.deinit();
+                const pa = arena.allocator();
+                const p = try lcb.load(x.io, pa, items, id);
+                const r = x.ask(try lcb.prompt(pa, p), .{ .max_tokens = x.o.lcb_tokens }) catch |e| {
                     try t.failed(x, id, e);
                     continue;
                 };
-                const v = lcb.score(x.io, x.a, try x.work(), p, r.content) catch |e| {
+                const v = lcb.score(x.io, pa, try x.work(), p, r.content) catch |e| {
                     try t.failed(x, id, e);
                     continue;
                 };
@@ -156,8 +160,8 @@ pub fn Ctx(comptime C: type) type {
         /// One Cat a length: every task's samples at it (sub: passes per task).
         pub fn rulerCat(x: *Self, len: usize, per_task: usize) !Cat {
             var t = Tally.init(x, try std.fmt.allocPrint(x.a, "ruler_{d}k", .{len / 1024}));
-            if (len + 512 > x.n_ctx) {
-                t.cat.skipped = try std.fmt.allocPrint(x.a, "needs {d} tokens of context, the server has {d}", .{ len + 512, x.n_ctx });
+            if (len > x.n_ctx) { // the prompt is sized to len - 300 tokens, the reply to 128
+                t.cat.skipped = try std.fmt.allocPrint(x.a, "needs {d} tokens of context, the server has {d} (zn serve --ctx)", .{ len, x.n_ctx });
                 return t.done(x);
             }
             const tasks = [_]ruler.Task{ .niah_single, .niah_multikey, .vt };

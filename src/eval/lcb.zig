@@ -86,7 +86,13 @@ pub fn files(a: std.mem.Allocator, p: Problem, reply: []const u8) ![]judge.File 
 }
 
 pub fn score(io: std.Io, a: std.mem.Allocator, root: []const u8, p: Problem, reply: []const u8) !judge.Verdict {
-    return judge.run(io, a, root, try files(a, p, reply), driver, judge.limits);
+    const f = try files(a, p, reply);
+    // 6 s a test, as LiveCodeBench, not one budget for all (up to 20 min a problem)
+    var l = judge.limits;
+    const n: u32 = @intCast(@min(160, std.mem.count(u8, f[1].data, "\"input\":")));
+    l.wall_ms = 60_000 + 7_000 * n;
+    l.cpu_s = l.wall_ms / 1000;
+    return judge.run(io, a, root, f, driver, l);
 }
 
 /// LiveCodeBench's import_string, before every solution.

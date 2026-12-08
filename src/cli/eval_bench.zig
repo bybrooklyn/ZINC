@@ -151,7 +151,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
     try cwd.createDirPath(io, std.fs.path.dirname(results).?);
     try cwd.writeFile(io, .{ .sub_path = results, .data = body });
     if (o.json) |p| try cwd.writeFile(io, .{ .sub_path = p, .data = body });
-    if (o.save_baseline) |p| try cwd.writeFile(io, .{ .sub_path = p, .data = body });
+    if (o.save_baseline) |p| if (r.valid) try cwd.writeFile(io, .{ .sub_path = p, .data = body }) else try out.print("gate: an invalid run is not saved as the baseline\n", .{});
     try rec.append(io, a, try std.fmt.allocPrint(a, "{s}/bench-history.jsonl", .{dir}), r);
 
     try rec.summary(r, out);

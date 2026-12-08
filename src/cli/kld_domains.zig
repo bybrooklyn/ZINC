@@ -108,8 +108,8 @@ pub fn compare(io: std.Io, a: std.mem.Allocator, model: *const engine.Model, st:
             try names.append(a, dom);
             try accs.append(a, .{});
         }
-        const ref = try d.readFileAlloc(io, f, a, .limited(1 << 30));
-        defer a.free(ref);
+        const ref = try d.readFileAlloc(io, f, st.allocator, .limited(1 << 30));
+        defer st.allocator.free(ref);
         try reset(model, st);
         try topk.compareWindow(a, model, st, ref, fp, batch, &accs.items[accs.items.len - 1]);
         try out.print("\r{d}/{d} windows ({s})   ", .{ i + 1, files.items.len, dom });
@@ -133,6 +133,11 @@ pub fn compare(io: std.Io, a: std.mem.Allocator, model: *const engine.Model, st:
         const body = try cwd.readFileAlloc(io, p, a, .limited(16 << 20));
         const b = try std.json.parseFromSliceLeaky(struct { domains: []const topk.Summary }, a, body, .{ .ignore_unknown_fields = true });
         try out.print("gate: against {s}\n", .{p});
+        for (sums.items) |c| for (b.domains) |x| if (std.mem.eql(u8, x.name, c.name) and x.positions != c.positions) {
+            try out.print("gate: {s} has {d} positions, the baseline {d}: another reference, not compared\n", .{ c.name, c.positions, x.positions });
+            try out.flush();
+            return 2;
+        };
         bad = try topk.regressed(sums.items, b.domains, out);
     }
     try out.flush();

@@ -6,16 +6,13 @@ const std = @import("std");
 const coding = @import("coding.zig");
 const judge = @import("judge.zig");
 const zipr = @import("../tools/zipr.zig");
-const Value = std.json.Value;
 
 pub const Task = struct {
     task_id: []const u8,
     prompt: []const u8,
     entry_point: []const u8,
     canonical_solution: []const u8,
-    base_input: Value,
-    plus_input: Value,
-    atol: Value = .{ .integer = 0 },
+    raw: []const u8 = "", // the dataset line: inputs and atol are read from it in the sandbox
 };
 
 /// The tasks for `ids`, in order, from the .jsonl.gz bytes.
@@ -24,7 +21,8 @@ pub fn load(a: std.mem.Allocator, gz: []const u8, ids: []const []const u8) ![]Ta
     var all = std.StringHashMap(Task).init(a);
     var it = std.mem.tokenizeScalar(u8, body, '\n');
     while (it.next()) |l| {
-        const x = try std.json.parseFromSliceLeaky(Task, a, l, .{ .ignore_unknown_fields = true });
+        var x = try std.json.parseFromSliceLeaky(Task, a, l, .{ .ignore_unknown_fields = true });
+        x.raw = l;
         try all.put(x.task_id, x);
     }
     const out = try a.alloc(Task, ids.len);
@@ -41,20 +39,12 @@ pub fn program(a: std.mem.Allocator, x: Task, reply: []const u8) ![]u8 {
     const code = coding.extract(reply, x.entry_point);
     const it: coding.Item = .{ .id = x.task_id, .prompt = x.prompt, .entry = x.entry_point, .@"test" = "" };
     const p = try coding.program(a, it, code);
-    return p[0 .. std.mem.indexOf(u8, p, "\ncheck(").? + 1];
+    return p[0 .. std.mem.lastIndexOf(u8, p, "\ncheck(").? + 1];
 }
 
+/// The dataset line as is (re-serialised JSON would turn 1.0 into 1) and the code.
 pub fn files(a: std.mem.Allocator, x: Task, code: []const u8) ![]judge.File {
-    var inputs = std.json.Array.init(a);
-    for ([_]Value{ x.base_input, x.plus_input }) |v| if (v == .array) try inputs.appendSlice(v.array.items);
-    const atol: f64 = switch (x.atol) {
-        .integer => |i| @floatFromInt(i),
-        .float => |f| f,
-        .string => |s| std.fmt.parseFloat(f64, s) catch 0,
-        else => 0,
-    };
-    const task = try std.json.Stringify.valueAlloc(a, .{ .entry = x.entry_point, .canonical = try std.mem.concat(a, u8, &.{ x.prompt, x.canonical_solution }), .code = code, .inputs = Value{ .array = inputs }, .atol = atol }, .{});
-    return a.dupe(judge.File, &.{.{ .name = "task.json", .data = task }});
+    return a.dupe(judge.File, &.{ .{ .name = "task.json", .data = x.raw }, .{ .name = "code.py", .data = code } });
 }
 
 pub fn score(io: std.Io, a: std.mem.Allocator, root: []const u8, x: Task, code: []const u8) !judge.Verdict {
@@ -63,7 +53,9 @@ pub fn score(io: std.Io, a: std.mem.Allocator, root: []const u8, x: Task, code: 
 
 pub const driver =
     \\import json, math, copy, signal, time, sys, io, contextlib
-    \\D = json.load(open('/work/task.json'))
+    \\X = json.load(open('/work/task.json'))
+    \\D = {'entry': X['entry_point'], 'canonical': X['prompt'] + X['canonical_solution'], 'code': open('/work/code.py').read(),
+    \\     'inputs': (X.get('base_input') or []) + (X.get('plus_input') or []), 'atol': float(X.get('atol') or 0)}
     \\class TO(Exception): pass
     \\def _alarm(s, f): raise TO()
     \\signal.signal(signal.SIGALRM, _alarm)
@@ -116,7 +108,7 @@ pub const driver =
 
 const t = std.testing;
 
-const sq: Task = .{ .task_id = "t/0", .prompt = "def sq(x):\n    \"\"\"x squared\"\"\"\n", .entry_point = "sq", .canonical_solution = "    return x * x\n", .base_input = .null, .plus_input = .null };
+const sq: Task = .{ .task_id = "t/0", .prompt = "def sq(x):\n    \"\"\"x squared\"\"\"\n", .entry_point = "sq", .canonical_solution = "    return x * x\n" };
 
 test "heplus: program from a reply" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -135,8 +127,12 @@ test "heplus: replies judged against the canonical outputs in the sandbox" {
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(a, "{s}/{s}", .{ t.TmpDir.parent_dir_path, tmp.sub_path });
     var x = sq;
-    x.base_input = try std.json.parseFromSliceLeaky(Value, a, "[[3], [0.5]]", .{});
-    x.plus_input = try std.json.parseFromSliceLeaky(Value, a, "[[-7], [1e3]]", .{});
+    x.raw = "{\"task_id\":\"t/0\",\"prompt\":\"def sq(x):\\n    \\\"\\\"\\\"x squared\\\"\\\"\\\"\\n\",\"entry_point\":\"sq\",\"canonical_solution\":\"    return x * x\\n\",\"base_input\":[[3],[0.5]],\"plus_input\":[[-7],[1e3]],\"atol\":0}";
+    // 2.0 stays a float: str(2.0 * 2.0) is "4.0", not "4"
+    var s = x;
+    s.raw = "{\"prompt\":\"def s(x):\\n\",\"entry_point\":\"s\",\"canonical_solution\":\"    return str(x * x)\\n\",\"base_input\":[[2.0],[3]],\"plus_input\":[],\"atol\":0}";
+    s.entry_point = "s";
+    try t.expect((try score(t.io, a, root, s, "def s(x):\n    return '4.0' if x == 2 else str(x * x)\n")).ok);
     try t.expect((try score(t.io, a, root, x, try program(a, x, "def sq(x):\n    return x ** 2\n"))).ok);
     try t.expect((try score(t.io, a, root, x, try program(a, x, "    return x * x\n"))).ok); // a bare body
     try t.expect(!(try score(t.io, a, root, x, try program(a, x, "def sq(x):\n    return abs(x) * x\n"))).ok); // plus input -7

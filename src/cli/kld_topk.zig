@@ -112,8 +112,8 @@ pub fn compareWindow(gpa: std.mem.Allocator, model: *const engine.Model, st: *en
     const ids = std.mem.bytesAsSlice(u32, ref[@sizeOf(Header)..][0 .. n * 4]);
     for (ids) |id| if (id >= V) return error.BadRef;
     const base = @sizeOf(Header) + n * 4;
-    var ch = try kld.Chunks.init(gpa, ids, batch, V);
-    defer gpa.free(ch.logits);
+    var ch = try kld.Chunks.init(st.allocator, ids, batch, V); // not the caller's arena: 32 MB a window
+    defer st.allocator.free(ch.logits);
     var w_kl: f64 = 0;
     var w_top1: usize = 0;
     var w_ref: f64 = 0;

@@ -42,7 +42,9 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
         const work = try std.fs.path.join(a, &.{ dir, "work" });
         const tasks = try heplus.load(a, try file(io, a, m, dir, "humanevalplus"), m.suite("humanevalplus").?.ids);
         for (tasks) |x| {
-            const v = try heplus.score(io, a, work, x, try std.mem.concat(a, u8, &.{ x.prompt, x.canonical_solution }));
+            // as a model would reply: one fenced block, through the same program() a reply takes
+            const reply = try std.mem.concat(a, u8, &.{ "```python\n", x.prompt, x.canonical_solution, "```\n" });
+            const v = try heplus.score(io, a, work, x, try heplus.program(a, x, reply));
             // EvalPlus's own Newton find_zero leaves |poly| 2.3e-3 > atol 1e-4 on plus input 219
             if (!v.ok and std.mem.eql(u8, x.task_id, "HumanEval/32")) {
                 try out.print("  humanevalplus {s}: fails as upstream does ({s}): known\n", .{ x.task_id, v.why });

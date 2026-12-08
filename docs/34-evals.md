@@ -63,12 +63,15 @@ What each one measures, and how it is scored:
   key, in a haystack made only of such lines), and `vt` (one chain of five variables,
   four hops, in the noise). The context is sized with the server's tokenizer. Scoring is
   binary: all the expected strings must appear, so Wilson intervals apply (RULER's own
-  `string_match_all` gives partial credit). A length the server's context cannot hold
-  is skipped, and the run is then invalid, not passed.
+  `string_match_all` gives partial credit). A length over the server's n_ctx is
+  skipped, and the run is then invalid, not passed. Full runs need `zn serve --ctx 65536`
+  or more; quick runs need 16384.
 
 The sandbox is the one `run_code` uses (`src/tools/sandbox.zig`): bwrap with no network,
-read-only `/usr`, seccomp, 120 s CPU and 2 GB address space per process, a wall clock of
-180 s, and a 3 GB systemd scope when there is a user manager. The test data goes into a
+read-only `/usr`, seccomp, 2 GB address space per process, and a 3 GB systemd scope when
+there is a user manager. HumanEval+ gets 120 s of CPU and 180 s of wall clock a task.
+LiveCodeBench gets 60 s plus 7 s a test (6 s a test, as upstream, plus start-up), at most
+20 min a problem. The test data goes into a
 fresh workspace under `~/.zinc/evals/work`, on disk, because LiveCodeBench tests reach
 32 MB. The workspace is removed afterwards.
 
@@ -188,4 +191,5 @@ depends on the text:
 
 Eval texts must stay under `evals/` (or `tools/gate/`). `make.py` reads `docs/*.md` and
 `src/**`, so anything checked in there ends up in the calibration text the next time it
-is regenerated.
+is regenerated. It now holds out `src/eval/*.zig` (prompt templates, RULER's recipes)
+and this doc. The current `calib.txt` predates both, and neither has been regenerated.
