@@ -96,6 +96,7 @@ fn run(init: std.process.Init) !u8 {
         try stdout.flush();
         return 0;
     }
+    if (std.mem.eql(u8, cmd, "pull") and zinc.zir_pull.wanted(args[2..])) return zinc.zir_pull.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "pull")) {
         var repo: []const u8 = zinc.pull.default_repo;
         var out_dir: []const u8 = try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, zinc.config.dataDirName(io, home) });

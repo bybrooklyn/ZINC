@@ -56,6 +56,7 @@ pub const ui_embed = @import("server/ui_embed.zig");
 pub const launch = @import("cli/launch.zig");
 pub const pull = @import("cli/pull.zig");
 pub const pull_mtp = @import("cli/pull_mtp.zig");
+pub const zir_pull = @import("cli/zir_pull.zig");
 pub const wizard = @import("cli/wizard.zig");
 pub const doctor = @import("cli/doctor.zig");
 pub const metal_check = @import("cli/metal_check.zig");
