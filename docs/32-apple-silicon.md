@@ -218,37 +218,43 @@ For scale: 46-49 tok/s measured on the Linux box (8 GB 3070 Ti + DDR5) with the 
 
 ## 7. First run on the M4 (2026-12-08)
 
-MacBook Air M4 (4 P + 6 E cores, GPU family 9), 16 GB, macOS 27.2, Zig 0.17.1 native, no
-Xcode. All numbers **measured** there, with ~6 of background load (mediaanalysisd, suggestd).
+MacBook Air M4 (4 P + 6 E cores, GPU family 9), 16 GB, macOS 27.2, Zig 0.17.1 native; Xcode
+is installed but not its Metal toolchain, which nothing needs. All numbers **measured** there.
+It is fanless and had 5-13 of background load (mediaanalysisd, suggestd): the same bench run
+again, or in another order, moves 20-30%, so the tables give the best of several runs.
 
 - **Tests:** `zig build test` 711 pass, 143 skip; `ZINC_METAL=1` 725 pass, 129 skip (a test
   that needs an unported kernel skips). Tables found: i8mm, dot, neon, scalar.
 - **Metal:** working set 11.8 GiB (not 10.7), largest buffer 8.9 GiB. `zn metal-check`: 18 of
-  18 PASS, `k_mx` bit-exact in all formats. With `ZINC_METAL=1` the tiny model decodes on
-  per-matvec GPU calls (the device step needs unported kernels): the same tokens as the CPU,
-  at 119 tok/s against 6500, because each round trip costs ~180 µs.
+  18 PASS (`k_mx` bit-exact in all formats). Compiled but never run: `k_gdn_*`, `k_mix`,
+  `k_inject*`, `k_rank_act`, `k_l2norm`, `k_add_scaled_sig`. With `ZINC_METAL=1` the tiny
+  model decodes on per-matvec GPU calls (the device step needs unported kernels): the same 24
+  token ids as the CPU, at 119 tok/s against 6500, as each round trip costs ~180 µs.
 - **What broke on first run** (fixed, one commit each): `zn serve` could not listen
   (`SOCK.CLOEXEC` is a std.posix shim on Darwin); the file tools' openat2 and stdio MCP's
   pidfd_open ran raw Linux syscalls (now `O_RESOLVE_BENEATH` and kqueue); `zn status`, `zn
   stop` and restart read `/proc`; `/zinc/stats` and `zn bench model` read only `/proc`; `zn
   plan` counted the working set as VRAM; doctor said 0 GiB free and sent you to `zn setup`;
   three test harnesses hung (8 KiB socket pairs, `accept` not woken by `shutdown`, warm's hook).
+- **Not yet:** the runtime plan under `ZINC_METAL=1` still counts the working set as VRAM
+  beside RAM (only `zn plan` uses `placement_mac`); `install.sh` refuses macOS.
 
 | One P-core, 2048x512, GMAC/s (gemv / gemm of 8) | BP2 | BP3 | Q4 | Q8 |
 |---|---|---|---|---|
 | i8mm | 32.6 / 87.8 | 21.7 / 75.2 | 72.1 / 103.7 | 77.0 / 94.5 |
+| dot | 32.6 / 84.1 | 21.7 / 72.3 | 72.1 / 99.4 | 77.0 / 92.8 |
 | neon | 23.6 / 40.2 | 17.3 / 37.3 | 42.8 / 43.8 | 43.3 / 42.1 |
 | scalar | 1.8 | 2.5 | 6.8 | 2.3 |
 
 | Decode expert phase, 8 of 64 random experts (10.9 MB a layer) | 4 P threads | 10 threads |
 |---|---|---|
 | memory read alone | 72 GB/s | 100 GB/s |
-| i8mm table | 270 µs a layer (10.8 ms a token) | 189 µs (7.6 ms) |
-| dot / neon | 323 / 442 µs | 217 / 271 µs |
+| i8mm or dot (the same gemv) | 270-345 µs a layer (11-14 ms a token) | 189-218 µs (7.6-8.7 ms) |
+| neon | 318-442 µs | 232-271 µs |
 | Metal `k_mx_sel`, queued / a sync each layer | 552 / 830 µs | |
 
-- The CPU kernels are compute-bound (2x the read time). The GPU's `k_mx` runs at half the
-  CPU's speed: a bit at a time, one simdgroup a row tile. It needs the CPU's decode tricks.
+- The CPU kernels are compute-bound (about 2x the read time). The GPU's `k_mx` runs at half
+  the CPU's speed: a bit at a time, one simdgroup a row tile. It needs the CPU's decode tricks.
 - Prefill, batched (SMMLA): 285 GMAC/s on 4 P threads, 436 on 10 (dot 238 / 397, neon 115 / 196).
 - Metal int8 matvec (`zn bench gpu`): 23-25 GB/s on 1 MB matrices, 63-72 at 16-32 MB, with a
   ~12 µs floor a call. The 32-token column waits for `mm_q8q8`.
