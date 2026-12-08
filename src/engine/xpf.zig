@@ -457,18 +457,21 @@ pub const XPf = struct {
         const c = x.rates();
         const sc = x.hsc[o..][0..x.E];
         const rk = x.rank[o..][0..x.E];
+        const ahead = xcost.layerBest(c, s, sc, rk, n, x.eg, x.pe, x.order);
+        x.ranked[ix] = ahead.hot;
         x.je[ix] = @intCast(x.ppl);
-        if (!x.skip) {
-            x.ranked[ix] = xcost.layerBest(c, s, sc, rk, n, x.eg, x.pe, x.order).hot;
-            return x.place(ix);
-        }
+        defer x.place(ix);
+        if (!x.skip) return;
         const t: ?f64 = if (x.tr[ix] > 0) x.tr[ix] * @as(f64, @floatFromInt(n)) else null;
         const j = if (x.early) |e| std.math.clamp(@as(usize, e), 1, x.ppl) else xcost.earlyPieces(c, s, n, x.eg, x.pe, t);
         var od: [1024]f32 = undefined; // the odds a token routes to each, by the chunk before
         xcost.odds(x.last[o..][0..x.E], sc, n, x.k, od[0..x.E]);
-        x.ranked[ix] = xcost.skipBest(c, s, sc, od[0..x.E], rk, n, x.eg, x.pe, j, x.order, t).hot;
+        const sk = xcost.skipBest(c, s, sc, od[0..x.E], rk, n, x.eg, x.pe, j, x.order, null);
+        // where the model has it faster than copying ahead (both on its trunk; always at a
+        // fixed ZINC_XPF_EARLY)
+        if (x.early == null and sk.ms >= ahead.ms) return;
+        x.ranked[ix] = sk.hot;
         x.je[ix] = @intCast(j);
-        x.place(ix);
     }
 
     /// The cost model's rates, the CPU's scaled by its measured time.

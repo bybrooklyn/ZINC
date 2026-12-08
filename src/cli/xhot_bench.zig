@@ -234,25 +234,30 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
                     for (mr, pr) |*v, e| v.* = m[e];
                     t[1] += xc.layerMs(c, s, mr, n, ep, xc.runsOf(pr, ep, 32));
                     const ar = ark[l * E ..][0..E];
-                    const lh = xc.layerBest(c, s, asc[l * E ..][0..E], ar, n, ea, 32, .auto).hot;
+                    const lb = xc.layerBest(c, s, asc[l * E ..][0..E], ar, n, ea, 32, .auto);
+                    const lh = lb.hot;
+                    var ahead: f64 = 0;
                     if (lh) {
                         for (mr, ar) |*v, e| v.* = m[e];
-                        t[2] += xc.layerMs(c, s, mr, n, ea, xc.runsOf(ar, ea, 32));
+                        ahead = xc.layerMs(c, s, mr, n, ea, xc.runsOf(ar, ea, 32));
                         hot += 1;
-                    } else t[2] += xc.layerMs(c, s, m, n, ea, (ea + 31) / 32);
+                    } else ahead = xc.layerMs(c, s, m, n, ea, (ea + 31) / 32);
+                    t[2] += ahead;
                     // skip: the order from the chunk before's odds, scored on this chunk's routing
                     const je = xc.earlyPieces(c, s, n, ea, 32, null);
                     const early = @min(ea, 32 * je);
                     xc.odds(prev[l * E ..][0..E], asc[l * E ..][0..E], n, tb.k, od);
-                    const sh = xc.skipBest(c, s, asc[l * E ..][0..E], od, ar, n, ea, 32, je, .auto, null).hot;
+                    const sk = xc.skipBest(c, s, asc[l * E ..][0..E], od, ar, n, ea, 32, je, .auto, null);
+                    const sh = sk.hot;
                     if (sh) xhot.split(ar, early, ea, pl) else for (pl, 0..) |*v, e| v.* = @intCast(e);
                     for (mp, pp, pl) |*v, *q, e| {
                         v.* = m[e];
                         q.* = if (m[e] > 0) 1 else 0;
                     }
                     const rs = xc.runsSkip(pl, pp, early, ea, 32);
-                    t[3] += xc.layerSkipMs(c, s, mp, pp, n, ea, early, 32, rs[0], rs[1], null);
-                    hot_s += @intFromBool(sh);
+                    // skip where the model has it faster, as xpf decides
+                    t[3] += if (sk.ms < lb.ms) xc.layerSkipMs(c, s, mp, pp, n, ea, early, 32, rs[0], rs[1], null) else ahead;
+                    hot_s += @intFromBool(sk.ms < lb.ms);
                     for (cw) |v| routed += @floatFromInt(@intFromBool(v > 0));
                     @memcpy(prev[l * E ..][0..E], cw);
                 }
@@ -264,7 +269,7 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
             }
             const f: f64 = @floatFromInt(nw);
             const fl = f * @as(f64, @floatFromInt(L));
-            try out.print("  {d:>5}  {d:>3} {d:>7.1}   {d:>3} {d:>7.1} ({d:>5.1}%)   {d:>7.1} ({d:>5.1}%, {d:.0}% of layers hottest first)   {d:>7.1} ({d:>5.1}%, {d:.0}% hottest first)   {d:.0}%\n", .{ n, eu, t[0] / f, ep, t[1] / f, 100 * (t[0] - t[1]) / t[0], t[2] / f, 100 * (t[0] - t[2]) / t[0], 100 * @as(f64, @floatFromInt(hot)) / fl, t[3] / f, 100 * (t[0] - t[3]) / t[0], 100 * @as(f64, @floatFromInt(hot_s)) / fl, 100 * routed / fl / @as(f64, @floatFromInt(E)) });
+            try out.print("  {d:>5}  {d:>3} {d:>7.1}   {d:>3} {d:>7.1} ({d:>5.1}%)   {d:>7.1} ({d:>5.1}%, {d:.0}% of layers hottest first)   {d:>7.1} ({d:>5.1}%, {d:.0}% of layers skip)   {d:.0}%\n", .{ n, eu, t[0] / f, ep, t[1] / f, 100 * (t[0] - t[1]) / t[0], t[2] / f, 100 * (t[0] - t[2]) / t[0], 100 * @as(f64, @floatFromInt(hot)) / fl, t[3] / f, 100 * (t[0] - t[3]) / t[0], 100 * @as(f64, @floatFromInt(hot_s)) / fl, 100 * routed / fl / @as(f64, @floatFromInt(E)) });
         }
     }
     try out.writeAll("(every layer as a GDN layer; attention layers hide more of the copy)\n");
