@@ -2,9 +2,10 @@
 //! layer's experts stream from RAM in pieces through a ring of VRAM slots on a copy stream
 //! while earlier pieces compute; the kernels read the file's bitplane tiles as they are
 //! (matvec.cu k_xpf_gu, k_xpf_dn). A real layer is ~348 MB (256 experts of 1.36 MB), ~15 ms
-//! over PCIe 4.0: a chunk's experts take ~0.6 s whatever its length. Experts from
-//! (1 - ZINC_XPF_CPU) of the way up stay on the CPU, which runs them beside the GPU; unset,
-//! each chunk picks its share (autoEg).
+//! over PCIe 4.0: a chunk's experts take ~0.6 s whatever its length. A share of the experts
+//! (ZINC_XPF_CPU; unset, picked by chunk: autoEg) stays on the CPU, which runs them beside
+//! the GPU: the coldest by a route profile (ZINC_XPF_HOT, xhot.zig), else the highest ids.
+//! Positions: ids[p] is the expert in place p; [0, eg) stream, in ascending id.
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
@@ -12,6 +13,9 @@ const Gpu = @import("gpu.zig").Gpu;
 const bpx = @import("bpx.zig");
 const moe = @import("moe.zig");
 const Stager = @import("xpf_stage.zig").Stager;
+const Seg = @import("xpf_stage.zig").Seg;
+const xhot = @import("xhot.zig");
+const xcost = @import("xpf_cost.zig");
 const diag = @import("diag.zig");
 
 const Ptr = hal.DevPtr;
@@ -30,6 +34,8 @@ pub const Opts = struct {
     cpu: ?f32 = null, // share of experts left to the CPU, ZINC_XPF_CPU; null: by chunk (autoEg)
     pin: bool = true, // page-lock the experts' RAM; ZINC_XPF_PIN=0 copies through a pinned ring
     mb: ?u64 = null, // VRAM budget, ZINC_XPF_MB
+    hot: ?[:0]const u8 = null, // route profile (xhot.zig), ZINC_XPF_HOT
+    adapt: bool = true, // the CPU also takes what the prompt's last chunk used least; ZINC_XPF_ADAPT=0
 
     /// Tests set this in place of the environment.
     pub var override: ?Opts = null;
@@ -44,6 +50,8 @@ pub const Opts = struct {
         if (env("ZINC_XPF_CPU")) |v| o.cpu = std.math.clamp(std.fmt.parseFloat(f32, v) catch 0, 0, 1);
         if (env("ZINC_XPF_PIN")) |v| o.pin = !std.mem.eql(u8, v, "0");
         if (env("ZINC_XPF_MB")) |v| o.mb = std.fmt.parseInt(u64, v, 10) catch null;
+        if (std.c.getenv("ZINC_XPF_HOT")) |v| o.hot = std.mem.span(v);
+        if (env("ZINC_XPF_ADAPT")) |v| o.adapt = !std.mem.eql(u8, v, "0");
         return o;
     }
     fn env(name: [*:0]const u8) ?[]const u8 {
@@ -62,8 +70,18 @@ pub const XPf = struct {
     H: usize,
     I: usize,
     k: usize,
-    eg: usize, // experts [0, eg) on the GPU
+    eg: usize, // experts in places [0, eg) on the GPU
     auto: bool = false, // eg by chunk (Opts.cpu null)
+    rank: []u16 = &.{}, // [layer][E] hottest first by pshare + last (ties: lower id)
+    pshare: []f32 = &.{}, // [layer][E] the profile's shares by id (uniform without one)
+    last: []u32 = &.{}, // [layer][E] this prompt's last chunk's choices
+    adapt: bool = true, // rank by the last chunk too (Opts.adapt)
+    pend: ?usize = null, // streamed layer launched, its CPU share not yet finished
+    ids: []u16 = &.{}, // [layer][E] place -> expert at eg (xhot.split)
+    hshare: []f32 = &.{}, // [layer][E] route shares in rank order, for autoEg
+    pst: []u32 = &.{}, // [E + 1] a launch's places' first slots in its order
+    segs: []Seg = &.{}, // a piece's copies (4 a run of adjacent experts)
+    cost: xcost.Cost = .{},
     pe: usize, // experts a piece
     ppl: usize, // pieces a layer
     R: usize, // ring slots
@@ -146,6 +164,18 @@ pub const XPf = struct {
             x.spans[@intCast(ix)] = spansOf(l.?, E, H, I).?;
             x.seeds[@intCast(ix)] = if (l.?.rot) |r| .{ r.gu_seed, r.dn_seed } else null;
         };
+        x.rank = try gpa.alloc(u16, n * E);
+        x.ids = try gpa.alloc(u16, n * E);
+        x.hshare = try gpa.alloc(f32, n * E);
+        x.pst = try gpa.alloc(u32, E + 1);
+        x.segs = try gpa.alloc(Seg, 4 * pe);
+        x.pshare = try gpa.alloc(f32, n * E);
+        x.last = try gpa.alloc(u32, n * E);
+        x.cost = xcost.Cost.fromEnv();
+        x.adapt = o.adapt;
+        @memset(x.pshare, 1 / @as(f32, @floatFromInt(E)));
+        x.forget();
+        if (o.hot) |p| x.loadHot(p);
         x.host = try gpa.alloc(u32, tab_words);
         x.wstart = try gpa.alloc(u32, ppl + 1);
         x.all = try gpu.allocF32(1);
@@ -172,7 +202,7 @@ pub const XPf = struct {
                 x.deinit();
                 return refuse("cannot page-lock the experts, and no thread pool for the pinned ring");
             };
-            x.stager = try Stager.init(gpa, i, x.copy);
+            x.stager = try Stager.init(gpa, i, x.copy, 4 * pe);
         }
         return x;
     }
@@ -215,6 +245,7 @@ pub const XPf = struct {
         }
         x.cur = 0;
         x.issued = 0;
+        x.forget(); // the next prefill is another prompt
     }
 
     /// Page-lock the RAM every span lies in (one range: the experts file).
@@ -248,6 +279,11 @@ pub const XPf = struct {
         x.gpa.free(x.seeds);
         x.gpa.free(x.host);
         x.gpa.free(x.wstart);
+        for ([_][]u16{ x.rank, x.ids }) |s| x.gpa.free(s);
+        for ([_][]f32{ x.hshare, x.pshare }) |s| x.gpa.free(s);
+        x.gpa.free(x.last);
+        x.gpa.free(x.pst);
+        x.gpa.free(x.segs);
         x.gpa.destroy(x);
     }
 
@@ -265,35 +301,100 @@ pub const XPf = struct {
         return true;
     }
 
-    /// Experts [0, eg) on the GPU from now on; copies in flight are drained first.
+    /// Places [0, eg) on the GPU from now on; copies in flight are drained first.
     pub fn share(x: *XPf, eg: usize) !void {
         if (eg == x.eg) return;
+        try x.drain();
+        x.eg = eg;
+        x.ppl = (eg + x.pe - 1) / x.pe;
+        x.retable();
+    }
+
+    fn drain(x: *XPf) !void {
         if (x.stager) |st| {
             const n = st.pushed.load(.acquire);
             if (n > 0) try st.wait(n - 1);
         }
-        try B.syncStream(x.copy);
+        if (x.copy != null) try B.syncStream(x.copy);
         try B.syncStream(x.gpu.stream);
-        x.eg = eg;
-        x.ppl = (eg + x.pe - 1) / x.pe;
         x.cur = 0;
         x.issued = 0;
     }
 
-    /// The GPU's experts for a chunk of n: the CPU takes what the copy would not hide under
-    /// the trunk, f = (copy - trunk) / (copy + CPU), at most half, whole pieces. Constants
-    /// from zn bench prefill and experts --prefill-gpu (3070 Ti, 8 threads): copy at 26
-    /// GB/s, trunk 6 us a token (a GDN layer), CPU 19 us a token for 8 of 256 2048x512
-    /// experts. The sweep's best: 1/2 at 512 tokens, 1/8-1/4 at 1024, none at 2048.
+    /// Rank each streamed layer's experts by a route profile (model layers; a layer it
+    /// lacks keeps id order). Between chunks only.
+    pub fn setHot(x: *XPf, h: *const xhot.Hot) !void {
+        if (h.experts != x.E) return error.ShapeMismatch;
+        try x.drain();
+        for (x.lix, 0..) |ix, li| if (ix >= 0 and li < h.layers) {
+            const o = @as(usize, @intCast(ix)) * x.E;
+            var id: [1024]u16 = undefined;
+            for (id[0..x.E], 0..) |*v, e| v.* = @intCast(e);
+            xcost.shares(h.row(li), id[0..x.E], x.cost.trust, x.pshare[o..][0..x.E]);
+        };
+        x.forget();
+    }
+
+    /// A new prompt: rank by the profile alone.
+    fn forget(x: *XPf) void {
+        if (x.last.len != x.spans.len * x.E) return; // (init failed partway)
+        @memset(x.last, 0);
+        x.pend = null;
+        for (0..x.spans.len) |ix| x.rerank(ix);
+        x.retable();
+    }
+
+    /// Streamed layer ix's rank and shares from the profile and, with adapt, the last chunk
+    /// (half each). Equal scores keep id order: no profile, no chunk yet is today's order.
+    fn rerank(x: *XPf, ix: usize) void {
+        const o = ix * x.E;
+        const last = x.last[o..][0..x.E];
+        var tot: f64 = 0;
+        for (last) |v| tot += @floatFromInt(v);
+        const w: f64 = if (x.adapt and tot > 0) 0.5 else 0;
+        var sc: [1024]u32 = undefined;
+        for (sc[0..x.E], x.pshare[o..][0..x.E], last) |*s, p, v| {
+            s.* = @intFromFloat(@round(1e8 * ((1 - w) * p + w * @as(f64, @floatFromInt(v)) / @max(tot, 1))));
+        }
+        xhot.rankOf(sc[0..x.E], x.rank[o..][0..x.E]);
+        xcost.shares(sc[0..x.E], x.rank[o..][0..x.E], 1, x.hshare[o..][0..x.E]);
+    }
+
+    fn loadHot(x: *XPf, path: [:0]const u8) void {
+        var h = xhot.load(x.gpa, path) catch |e| {
+            std.debug.print("ZINC_XPF_HOT: cannot use {s} ({s}); experts stay in id order\n", .{ path, @errorName(e) });
+            return;
+        };
+        defer h.deinit(x.gpa);
+        x.setHot(&h) catch |e| std.debug.print("ZINC_XPF_HOT: {s} ({s})\n", .{ path, @errorName(e) });
+    }
+
+    fn retable(x: *XPf) void {
+        var o: usize = 0;
+        while (o < x.ids.len) : (o += x.E) xhot.split(x.rank[o..][0..x.E], x.eg, x.ids[o..][0..x.E]);
+    }
+
+    /// Model layer li's experts on the GPU (ascending), then the CPU's.
+    pub fn gpuIds(x: *const XPf, li: usize) []const u16 {
+        return x.ids[@as(usize, @intCast(x.lix[li])) * x.E ..][0..x.eg];
+    }
+    pub fn cpuIds(x: *const XPf, li: usize) []const u16 {
+        return x.ids[@as(usize, @intCast(x.lix[li])) * x.E ..][x.eg..x.E];
+    }
+
+    /// The GPU's experts for a chunk of n: the least summed layer time (xpf_cost.zig) over
+    /// whole pieces, from hshare (profile and chunk before; uniform without either). The
+    /// current eg stays unless 2% slower: a change drains the copies in flight.
     pub fn autoEg(x: *const XPf, n: usize) usize {
-        var bytes: usize = 0;
-        for (x.per) |p| bytes += p * x.E;
-        const nf: f64 = @floatFromInt(n);
-        const copy = @as(f64, @floatFromInt(bytes)) / 26e6; // ms
-        const cpu = 0.019 * nf * @as(f64, @floatFromInt(x.k * x.H * x.I)) / (8 * 2048 * 512);
-        const f = std.math.clamp((copy - 0.006 * nf) / (copy + cpu), 0, 0.5);
-        const pieces: usize = @intFromFloat(@round(f * @as(f64, @floatFromInt(x.E)) / @as(f64, @floatFromInt(x.pe))));
-        return @max(x.pe, x.E -| pieces * x.pe);
+        var xb: usize = 0;
+        for (x.per) |p| xb += p;
+        const s = xcost.Shape.of(x.E, x.k, x.H, x.I, xb);
+        var u: [1024]f32 = undefined;
+        @memset(u[0..x.E], 1 / @as(f32, @floatFromInt(x.E)));
+        const m = if (x.hshare.len > 0) x.hshare else u[0..x.E];
+        const eg = xcost.pick(x.cost, s, m, n, x.pe);
+        if (eg == x.eg or x.eg == 0 or x.eg > x.E) return eg;
+        return if (xcost.sumMs(x.cost, s, m, n, eg) < 0.98 * xcost.sumMs(x.cost, s, m, n, x.eg)) eg else x.eg;
     }
 
     /// Make piece (layer ix, 0) the next to compute, and keep the ring's copies going.
@@ -331,23 +432,29 @@ pub const XPf = struct {
         const e0 = (g % x.ppl) * x.pe;
         const np = @min(x.pe, x.eg - e0);
         const s = g % x.R;
-        var src: [4][]const u8 = undefined;
-        var dst: [4]Ptr = undefined;
-        for (0..4) |i| {
-            src[i] = x.spans[ix][i][e0 * x.per[i] ..][0 .. np * x.per[i]];
-            dst[i] = x.slot(s) + x.off(i);
+        const ids = x.ids[ix * x.E ..][0..x.E];
+        var ns: usize = 0;
+        var p = e0;
+        while (p < e0 + np) { // a run of adjacent experts: one copy a span
+            var q = p + 1;
+            while (q < e0 + np and ids[q] == ids[q - 1] + 1) q += 1;
+            for (0..4) |i| {
+                x.segs[ns] = .{ .src = x.spans[ix][i][ids[p] * x.per[i] ..][0 .. (q - p) * x.per[i]], .dst = x.slot(s) + x.off(i) + (p - e0) * x.per[i] };
+                ns += 1;
+            }
+            p = q;
         }
         if (x.stager) |st| {
-            x.job[s] = st.push(.{ .src = src, .dst = dst, .free = x.ev_free[s], .done = x.ev_copied[s] });
+            x.job[s] = st.push(.{ .segs = x.segs[0..ns], .free = x.ev_free[s], .done = x.ev_copied[s] });
             return;
         }
         try B.waitEvent(x.copy, x.ev_free[s]);
-        for (src, dst) |sr, d| try B.upload(d, sr, x.copy);
+        for (x.segs[0..ns]) |sg| try B.upload(sg.dst, sg.src, x.copy);
         try B.recordEvent(x.ev_copied[s], x.copy);
     }
 
-    /// Queue model layer li's experts [0, eg) for the n tokens of x (device, [n][H]), routed
-    /// and grouped in b (moe.group). The slots of the other experts are the caller's.
+    /// Queue model layer li's GPU experts (gpuIds) for the n tokens of x (device, [n][H]),
+    /// routed and grouped in b (moe.group). The slots of the others (cpuIds) are the caller's.
     pub fn launch(x: *XPf, li: usize, b: *const moe.Batch, n: usize, xd: Ptr) !void {
         const gpu = x.gpu;
         const ix: usize = @intCast(x.lix[li]);
@@ -357,23 +464,34 @@ pub const XPf = struct {
         std.debug.assert(n <= x.cap);
         launches += 1;
         try x.seek(ix);
-        // tables: work items, order, inv (slot -> position, ~0 on the CPU), wts
+        // tables: work items, order (the GPU's slots by place), inv (slot -> its index
+        // there, ~0 on the CPU), wts
         const Pc = x.cap * x.k;
         const work = x.host[0 .. 4 * x.wmax];
         const order = x.host[4 * x.wmax ..][0..Pc];
         const inv = x.host[4 * x.wmax + Pc ..][0..Pc];
         const wts = x.host[4 * x.wmax + 2 * Pc ..][0..Pc];
-        @memcpy(order[0..P], b.order[0..P]);
+        const ids = x.ids[ix * x.E ..][0..x.E];
+        const pst = x.pst;
+        var q: u32 = 0;
+        for (ids[0..x.eg], 0..) |e, p| {
+            pst[p] = q;
+            const run = b.order[b.start[e]..b.start[e + 1]];
+            @memcpy(order[q..][0..run.len], run);
+            q += @intCast(run.len);
+        }
+        pst[x.eg] = q;
         @memcpy(wts[0..P], @as([]const u32, @ptrCast(b.wts[0..P])));
-        for (b.order[0..P], 0..) |sl, p| inv[sl] = if (b.sel[sl] < x.eg) @intCast(p) else 0xffffffff;
+        @memset(inv[0..P], 0xffffffff);
+        for (order[0..q], 0..) |sl, i| inv[sl] = @intCast(i);
         var nw: u32 = 0;
         for (0..x.ppl) |j| {
             x.wstart[j] = nw;
             const e0 = j * x.pe;
-            for (e0..@min(x.eg, e0 + x.pe)) |e| {
-                var t = b.start[e];
-                while (t < b.start[e + 1]) : (t += TN) {
-                    work[4 * nw ..][0..4].* = .{ @intCast(e - e0), t, @min(TN, b.start[e + 1] - t), 0 };
+            for (e0..@min(x.eg, e0 + x.pe)) |p| {
+                var t = pst[p];
+                while (t < pst[p + 1]) : (t += TN) {
+                    work[4 * nw ..][0..4].* = .{ @intCast(p - e0), t, @min(TN, pst[p + 1] - t), 0 };
                     nw += 1;
                 }
             }
@@ -406,8 +524,8 @@ pub const XPf = struct {
             const nwj = x.wstart[j + 1] - w0;
             if (nwj > 0) {
                 const e0 = j * x.pe;
-                const p0 = b.start[e0];
-                const np = b.start[@min(x.eg, e0 + x.pe)] - p0;
+                const p0 = pst[e0];
+                const np = pst[@min(x.eg, e0 + x.pe)] - p0;
                 var w = x.slot(s);
                 var sc = w + x.off(1);
                 var wk = x.tab + 16 * w0;
@@ -446,11 +564,24 @@ pub const XPf = struct {
             x.cur += 1;
             try x.fill();
         }
+        for (x.last[ix * x.E ..][0..x.E], 0..) |*c, e| c.* = b.start[e + 1] - b.start[e];
+        x.pend = ix;
+    }
+
+    /// After the caller's CPU share (cpuIds): the next chunk's places for the layer just
+    /// launched, if its copies are not queued yet (a ring under the rest of the cycle).
+    fn adaptLast(x: *XPf) void {
+        const ix = x.pend orelse return;
+        x.pend = null;
+        if (!x.adapt or x.R + x.ppl > x.spans.len * x.ppl) return;
+        x.rerank(ix);
+        xhot.split(x.rank[ix * x.E ..][0..x.E], x.eg, x.ids[ix * x.E ..][0..x.E]);
     }
 
     /// y (device, [n][H]) = the weighted sums of the experts launch queued, plus y if acc
     /// (the CPU's share, uploaded in between).
     pub fn finish(x: *XPf, n: usize, y: Ptr, acc: bool) !void {
+        x.adaptLast();
         const Pc = x.cap * x.k;
         var yk = x.yk;
         var w = x.tab + 4 * (4 * x.wmax + 2 * Pc);

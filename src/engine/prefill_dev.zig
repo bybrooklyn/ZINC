@@ -378,18 +378,20 @@ fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *pre
         try gpu.get(ch.mb.wts[0 .. n * k], b.rw);
         moe.sortSlots(&ch.mb, n * k, E);
     }
+    const rtr = @import("route_trace.zig");
+    if (rtr.on()) rtr.add(c.layer_kinds.len, E, k, li, n, k, k, ch.mb.sel, ch.mb.wts);
     const tm = @import("gpu.zig").Gpu.now();
     defer st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
     if (ttft.on()) {
         var used: usize = 0;
-        for (0..x.eg) |e| used += @intFromBool(ch.mb.start[e + 1] > ch.mb.start[e]);
+        for (x.gpuIds(li)) |e| used += @intFromBool(ch.mb.start[e + 1] > ch.mb.start[e]);
         ttft.experts(used, x.eg);
     }
     try x.launch(li, &ch.mb, n, b.x);
     if (share) {
         const ys = ch.ys[0 .. n * H];
         @memset(ys, 0);
-        moe.bpBatch(c, st, mo.bp.?, &ch.mb, n, ch.xs[0 .. n * H], ys, x.eg, E);
+        moe.bpBatchIds(c, st, mo.bp.?, &ch.mb, n, ch.xs[0 .. n * H], ys, x.cpuIds(li));
         try gpu.put(b.y, ys);
     }
     try x.finish(n, b.y, share);

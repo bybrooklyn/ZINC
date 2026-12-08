@@ -559,6 +559,8 @@ test {
     _ = @import("rot_test.zig");
     _ = @import("xrot_test.zig");
     _ = @import("xpf_test.zig");
+    _ = @import("xhot.zig");
+    _ = @import("xpf_cost.zig");
     _ = @import("pf_attn_test.zig");
     _ = @import("ttft_test.zig");
     _ = @import("ple_drop_test.zig");

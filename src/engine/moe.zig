@@ -414,6 +414,15 @@ fn expertBp(c: *const Config, bp: bpx.Layer, e: u32, aq: []const i8, sum: []cons
 /// bitplane kernels: batched (each tile decoded once) from bpx.gemm_min tokens, one by one
 /// below. out += their weighted outputs.
 pub fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out: []f32, e_lo: usize, e_hi: usize) void {
+    bpBatchOf(c, st, bp, b, n, x, out, e_lo, e_hi, null);
+}
+
+/// bpBatch over the experts `ids` (xpf's CPU share).
+pub fn bpBatchIds(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out: []f32, ids: []const u16) void {
+    bpBatchOf(c, st, bp, b, n, x, out, 0, ids.len, ids);
+}
+
+fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: usize, x: []const f32, out: []f32, e_lo: usize, e_hi: usize, ids: ?[]const u16) void {
     const H = c.hidden_size;
     const k = c.top_k;
     const gH = bpx.actGroups(H);
@@ -427,9 +436,10 @@ pub fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: 
         bp: bpx.Layer,
         b: *const Batch,
         e_lo: usize,
+        ids: ?[]const u16,
         fn work(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
-            const e = j.e_lo + i;
+            const e = if (j.ids) |d| d[i] else j.e_lo + i;
             const HH = j.c.hidden_size;
             const kk = j.c.top_k;
             const g = bpx.actGroups(HH);
@@ -453,10 +463,16 @@ pub fn bpBatch(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: 
             }
         }
     };
-    var job: Job = .{ .c = c, .bp = bp, .b = b, .e_lo = e_lo };
+    var job: Job = .{ .c = c, .bp = bp, .b = b, .e_lo = e_lo, .ids = ids };
     if (st.pool) |pl| pl.run(e_hi - e_lo, &job, Job.work) else for (0..e_hi - e_lo) |i| Job.work(&job, i);
+    var mine: [1024]bool = undefined;
+    if (ids) |d| {
+        @memset(mine[0..c.num_experts], false);
+        for (d) |e| mine[e] = true;
+    }
     for (0..n * k) |slot| {
-        if (b.sel[slot] < e_lo or b.sel[slot] >= e_hi) continue;
+        const e = b.sel[slot];
+        if (if (ids != null) !mine[e] else e < e_lo or e >= e_hi) continue;
         axpy(b.wts[slot], b.slot_y[slot * H ..][0..H], out[(slot / k) * H ..][0..H]);
     }
 }

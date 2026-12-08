@@ -5,6 +5,7 @@ const bpx = @import("bpx.zig");
 const rot = @import("rot.zig");
 const moe = @import("moe.zig");
 const xpf = @import("xpf.zig");
+const xhot = @import("xhot.zig");
 const Gpu = @import("gpu.zig").Gpu;
 const Mat = @import("mat.zig").Mat;
 
@@ -75,13 +76,13 @@ fn notFive(rnd: std.Random) u32 {
     return if (e >= 5) e + 1 else e;
 }
 
-/// The CPU's sum over the slots whose expert is in [lo, hi).
-fn cpuRef(a: std.mem.Allocator, l: bpx.Layer, c: Chunk, n: usize, lo: usize, hi: usize) ![]f32 {
+/// The CPU's sum over the slots whose expert is in `ids` (null: all).
+fn cpuRef(a: std.mem.Allocator, l: bpx.Layer, c: Chunk, n: usize, ids: ?[]const u16) ![]f32 {
     const out = try a.alloc(f32, n * H);
     @memset(out, 0);
     for (0..n * K) |slot| {
         const e = c.b.sel[slot];
-        if (e < lo or e >= hi) continue;
+        if (ids) |d| if (std.mem.indexOfScalar(u16, d, @intCast(e)) == null) continue;
         const t = slot / K;
         var xr: [H]f32 align(64) = c.x[t * H ..][0..H].*;
         var aq: [H]i8 align(64) = undefined;
@@ -113,7 +114,7 @@ fn run(gpu: *Gpu, x: *xpf.XPf, a: std.mem.Allocator, r: Rig, c: Chunk, n: usize,
     try gpu.put(xd, c.x);
     try x.launch(li, &c.b, n, xd);
     const acc = x.eg < E;
-    if (acc) try gpu.put(yd, try cpuRef(a, r.layers[li].?, c, n, x.eg, E));
+    if (acc) try gpu.put(yd, try cpuRef(a, r.layers[li].?, c, n, x.cpuIds(li)));
     try x.finish(n, yd, acc);
     const got = try a.alloc(f32, n * H);
     try gpu.get(got, yd);
@@ -147,7 +148,7 @@ test "streamed experts match the CPU's, plain and rotated, pinned and staged, wi
             for (0..L) |li| {
                 if (round == 1 and li == 1) continue;
                 const c = try chunk(a, rnd, n);
-                const want = try cpuRef(a, r.layers[li].?, c, n, 0, E);
+                const want = try cpuRef(a, r.layers[li].?, c, n, null);
                 const e = relErr(want, try run(gpu, x, a, r, c, n, li));
                 worst = @max(worst, e);
                 if (e >= 0.03) std.debug.print("pin {} cpu {d} layer {d}: relative difference {d:.4}\n", .{ pin, cpu, li, e });
@@ -245,11 +246,12 @@ test "widened tiny model: a GPU-resident prefill with streamed experts matches t
     defer cpu.deinit();
     const want = try a.dupe(f32, (try model.prefill(&cpu, &toks, true, null)).?);
     defer xpf.Opts.override = null;
-    // streamed experts, all of them and half (the rest on the CPU beside), then none, for scale
-    var kls: [3]f64 = undefined;
-    var outs: [3][]f32 = undefined;
-    for ([_]f32{ 0, 0.5, -1 }, &kls, &outs) |share, *kl, *out| {
-        xpf.Opts.override = if (share < 0) .{ .min_tokens = 1000 } else .{ .min_tokens = 4, .piece = 5, .mb = 64, .cpu = share };
+    // streamed experts, all of them and half (the rest on the CPU beside), then none, for
+    // scale; last half again, the CPU's half picked by the chunk before (adapt)
+    var kls: [4]f64 = undefined;
+    var outs: [4][]f32 = undefined;
+    for ([_]f32{ 0, 0.5, -1, 0.5 }, &kls, &outs, 0..) |share, *kl, *out, i| {
+        xpf.Opts.override = if (share < 0) .{ .min_tokens = 1000 } else .{ .min_tokens = 4, .piece = 5, .mb = 64, .cpu = share, .adapt = i == 3 };
         if (dev.xpf) |x| x.deinit();
         dev.xpf = null;
         var g = try mz.State.init(gpa, &model);
@@ -264,16 +266,19 @@ test "widened tiny model: a GPU-resident prefill with streamed experts matches t
         try testing.expectEqual(share >= 0, xpf.XPf.launches > l0);
     }
     std.debug.print("widened tiny resident prefill vs CPU prefill: KL {e:.2} streamed experts, {e:.2} half streamed, {e:.2} CPU experts\n", .{ kls[0], kls[1], kls[2] });
-    try testing.expect(kls[0] < 1e-3 and kls[1] < 1e-3);
+    try testing.expect(kls[0] < 1e-3 and kls[1] < 1e-3 and kls[3] < 1e-3);
     // the trunk's rounding dominates those (they agree to 3 digits): the experts' own error,
     // against the same trunk with its experts on the CPU
     const kld = @import("kld.zig");
-    const own = [2]f64{ kld.kl(outs[2], outs[0]), kld.kl(outs[2], outs[1]) };
-    std.debug.print("vs the resident prefill with CPU experts: KL {e:.2} streamed, {e:.2} half\n", .{ own[0], own[1] });
+    const own = [3]f64{ kld.kl(outs[2], outs[0]), kld.kl(outs[2], outs[1]), kld.kl(outs[2], outs[3]) };
+    std.debug.print("vs the resident prefill with CPU experts: KL {e:.2} streamed, {e:.2} half, {e:.2} half adapted\n", .{ own[0], own[1], own[2] });
     try testing.expect(own[0] < 1e-9 and own[1] < 1e-9);
+    // adapted, token 0's experts of one layer land on the GPU, whose rotated int8 inputs
+    // round one value the other way (sums in another order): ~7e-3 on its slots
+    try testing.expect(own[2] < 1e-4);
 }
 
-test "the CPU's share by chunk at the real shape: half at 512, a quarter at 1024, none from 2048" {
+test "the CPU's share by chunk at the real shape: half at 256, 3/8 at 512, a quarter at 1024, none from 2048" {
     var x: xpf.XPf = undefined;
     x.E = 256;
     x.H = 2048;
@@ -281,7 +286,110 @@ test "the CPU's share by chunk at the real shape: half at 512, a quarter at 1024
     x.k = 8;
     x.pe = 32;
     x.per = .{ 2 * 512 / 8 * 16 * 384, 2 * 512 * 16 * 2, 2048 / 8 * 4 * 512, 2048 * 4 * 2 };
-    for ([_]usize{ 256, 512, 1024, 1536, 2048, 4096 }, [_]usize{ 128, 128, 192, 224, 256, 256 }) |n, eg| {
+    x.hshare = &.{};
+    x.eg = 0; // (no current share to keep)
+    x.cost = .{};
+    for ([_]usize{ 256, 512, 1024, 1536, 2048, 4096 }, [_]usize{ 128, 160, 192, 224, 256, 256 }) |n, eg| {
         try testing.expectEqual(eg, x.autoEg(n));
+    }
+}
+
+test "a route profile: the CPU takes the cold experts, all on the GPU is bit-identical" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(6);
+    const rnd = prng.random();
+    const r = try rig(a, rnd);
+    var h = try xhot.Hot.init(a, L, E);
+    for (h.counts, 0..) |*c, i| c.* = if (i % E == 2) 1000 else rnd.uintLessThan(u32, 100);
+    var cs: [L]Chunk = undefined;
+    for (&cs) |*c| c.* = try chunk(a, rnd, N);
+    for ([_]bool{ true, false }) |pin| {
+        const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3, .pin = pin, .cpu = 0, .mb = 64, .adapt = false })).?;
+        defer x.deinit();
+        var base: [L][]f32 = undefined;
+        try testing.expect(try x.begin(N));
+        for (0..L) |li| base[li] = try run(gpu, x, a, r, cs[li], N, li);
+        try x.setHot(&h);
+        try testing.expect(try x.begin(N));
+        for (0..L) |li| try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(base[li]), std.mem.sliceAsBytes(try run(gpu, x, a, r, cs[li], N, li)));
+        try x.share(E - 3);
+        try testing.expect(try x.begin(N));
+        for (0..L) |li| {
+            var rank: [E]u16 = undefined;
+            h.rank(li, &rank);
+            var cold = rank[E - 3 ..].*;
+            std.mem.sort(u16, &cold, {}, std.sort.asc(u16));
+            try testing.expectEqualSlices(u16, &cold, x.cpuIds(li));
+            const want = try cpuRef(a, r.layers[li].?, cs[li], N, null);
+            const e = relErr(want, try run(gpu, x, a, r, cs[li], N, li));
+            try testing.expect(e < 0.03);
+        }
+    }
+}
+
+test "the CPU takes what the prompt's last chunk used least; a new prompt starts in id order" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(7);
+    const rnd = prng.random();
+    const r = try rig(a, rnd);
+    const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 5, .cpu = 0.5, .mb = 64 })).?;
+    defer x.deinit();
+    try testing.expectEqualSlices(u16, &.{ 4, 5, 6, 7 }, x.cpuIds(0));
+    for (0..2) |_| {
+        try testing.expect(try x.begin(N));
+        for (0..L) |li| {
+            const c = try chunk(a, rnd, N);
+            const want = try cpuRef(a, r.layers[li].?, c, N, null);
+            try testing.expect(relErr(want, try run(gpu, x, a, r, c, N, li)) < 0.03);
+            // next: the 3 least used (expert 5 none, then the fewest; ties by id)
+            var cnt: [E]u32 = undefined;
+            for (&cnt, 0..) |*v, e| v.* = c.b.start[e + 1] - c.b.start[e];
+            var rank: [E]u16 = undefined;
+            xhot.rankOf(&cnt, &rank);
+            var cold = rank[E - 4 ..].*;
+            std.mem.sort(u16, &cold, {}, std.sort.asc(u16));
+            try testing.expectEqualSlices(u16, &cold, x.cpuIds(li));
+        }
+    }
+    x.release();
+    try testing.expectEqualSlices(u16, &.{ 4, 5, 6, 7 }, x.cpuIds(1));
+}
+
+test "the CPU's batched experts over a scattered set match one by one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(9);
+    const rnd = prng.random();
+    const r = try rig(a, rnd);
+    var c = try chunk(a, rnd, N);
+    var cfg: @import("config.zig").Config = undefined;
+    cfg.hidden_size = H;
+    cfg.top_k = K;
+    cfg.moe_inter = I;
+    cfg.num_experts = E;
+    var st: @import("model.zig").State = undefined;
+    st.pool = null;
+    c.b.aqx = try a.alignedAlloc(i8, .fromByteUnits(64), N * H);
+    c.b.sumx = try a.alloc(i32, N * bpx.actGroups(H));
+    c.b.scx = try a.alloc(f32, N * bpx.actGroups(H));
+    c.b.slot_y = try a.alloc(f32, N * K * H);
+    for (0..L) |li| {
+        const ids = [_]u16{ 1, 3, 4, 6 };
+        const want = try cpuRef(a, r.layers[li].?, c, N, &ids);
+        const got = try a.alloc(f32, N * H);
+        @memset(got, 0);
+        moe.bpBatchIds(&cfg, &st, r.layers[li].?, &c.b, N, c.x, got, &ids);
+        try testing.expect(relErr(want, got) < 1e-6);
     }
 }
