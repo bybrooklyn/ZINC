@@ -31,8 +31,8 @@ The refusal reason shows in the startup diagnostic.
 | Check | How | Result |
 |---|---|---|
 | Kernel source compiles for gfx1030, gfx1100, gfx1201 | the real `libhiprtc` (ROCm 7.x Arch packages, device libs, extracted into scratch) run offline | all three: 216 kernels each, wavefront size 32 |
-| Source change leaves CUDA output alone | nvcc sm_75 PTX and clang sm_61 PTX of `matvec.cu`, before and after | see commit message |
-| HAL and kernel source run | `src/gpu/hip/nv_shim.c`: a `libamdhip64`/`libhiprtc` stand-in over the CUDA driver and nvrtc, on an RTX 3070 Ti | see section below |
+| Source change leaves CUDA output alone | nvcc sm_75 PTX and clang sm_61 PTX of `matvec.cu`, before and after | byte-identical both times |
+| HAL and kernel source run | `src/gpu/hip/nv_shim.c`: a `libamdhip64`/`libhiprtc` stand-in over the CUDA driver and nvrtc, on an RTX 3070 Ti | gpu tier through HIP: 111 pass, 13 skip (no VMM, no vision kernels, benches), 0 fail after the two PTX-only tests skip |
 
 The NVIDIA-platform run tests `hip_hal.c`, the dispatch, the source's portable fallbacks and the
 engine's HIP path. It does not run any AMD-specific code (wave32 shuffles, hipRTC itself, the code
