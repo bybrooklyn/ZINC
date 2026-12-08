@@ -314,17 +314,24 @@ pub const MtpDrafter = struct {
     conf: [32]f32 = undefined, // the last proposal's top probabilities (ZINC_SPEC_CONF=0: none)
     n_conf: usize = 0,
     conf_on: bool = true,
+    /// The first draft's runner-up as a second branch (sibling(); ZINC_SPEC_SIBLING=n): sib_len
+    /// tokens, the head drafting on from it; sib_at: the history length they are for.
+    sib_len: usize = 0,
+    sib: [8]u32 = undefined,
+    sib_n: usize = 0,
+    sib_at: usize = 0,
+    sib_hidden: []f32 = &.{}, // the head's streams after the first draft's entry
 
     pub fn init(alloc: std.mem.Allocator, mtp: *Mtp) !MtpDrafter {
         const w = mtp.state.streams.len;
-        const hidden = try alloc.alloc(f32, 2 * w);
+        const hidden = try alloc.alloc(f32, 3 * w);
         const min_p: f32 = if (std.c.getenv("ZINC_SPEC_MIN_P")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
         const off = if (std.c.getenv("ZINC_SPEC_CONF")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
-        return .{ .mtp = mtp, .alloc = alloc, .hidden = hidden[0..w], .mark_hidden = hidden[w..], .min_p = min_p, .conf_on = !off };
+        return .{ .mtp = mtp, .alloc = alloc, .hidden = hidden[0..w], .mark_hidden = hidden[w..][0..w], .sib_hidden = hidden[2 * w ..], .min_p = min_p, .conf_on = !off };
     }
 
     pub fn deinit(self: *MtpDrafter, alloc: std.mem.Allocator) void {
-        alloc.free(self.hidden.ptr[0 .. 2 * self.hidden.len]);
+        alloc.free(self.hidden.ptr[0 .. 3 * self.hidden.len]);
         self.seen.deinit(self.alloc);
     }
 
@@ -394,10 +401,17 @@ pub const MtpDrafter = struct {
         const pos = m.state.pos;
         var path: f32 = 1;
         self.n_conf = 0;
+        self.sib_n = 0;
         var n: usize = 0;
         while (n < out.len) : (n += 1) {
             const tok = self.next(if (n == 0) self.hidden else m.hidden(), if (n == 0) history[history.len - 1] else out[n - 1], pos + n, n) catch break;
             self.fed = true;
+            if (n == 0 and self.sib_len > 0) if (self.runnerUp(tok)) |t| {
+                self.sib[0] = t;
+                self.sib_n = 1;
+                self.sib_at = history.len;
+                @memcpy(self.sib_hidden, m.hidden());
+            };
             if (self.min_p > 0 and n < self.n_conf) {
                 path *= self.conf[n];
                 if (path < self.min_p) break;
@@ -406,7 +420,42 @@ pub const MtpDrafter = struct {
         }
         if (!self.fed) return 0;
         m.truncate(pos + 1) catch unreachable; // keep only the teacher-forced entry
+        if (self.sib_n > 0 and self.sib_len > 1) { // the sibling's own chain, then cut back
+            while (self.sib_n < @min(self.sib_len, self.sib.len)) : (self.sib_n += 1) {
+                const h = if (self.sib_n == 1) self.sib_hidden else m.hidden();
+                self.sib[self.sib_n] = m.draftNext(h, self.sib[self.sib_n - 1], pos + self.sib_n) catch break;
+            }
+            m.truncate(pos + 1) catch unreachable;
+        }
         self.drafted = true;
+        return n;
+    }
+
+    /// The best draft but `best` of the last draft's logits (as a token id).
+    fn runnerUp(self: *MtpDrafter, best: u32) ?u32 {
+        const m = self.mtp;
+        const lg = m.state.logits[0..m.decoder.lm_head.rows];
+        var j: ?usize = null;
+        for (lg, 0..) |v, i| {
+            const t: u32 = if (m.vocab) |vv| vv[i] else @intCast(i);
+            if (t == best or !std.math.isFinite(v)) continue;
+            if (j == null or v > lg[j.?]) j = i;
+        }
+        const i = j orelse return null;
+        return if (m.vocab) |vv| vv[i] else @intCast(i);
+    }
+
+    /// The second branch: the last proposal's runner-up chain (a two-branch round's).
+    pub fn sibling(self: *MtpDrafter) Drafter {
+        return .{ .ctx = self, .propose = sibPropose };
+    }
+
+    fn sibPropose(ctx: *anyopaque, history: []const u32, out: []u32) usize {
+        const self: *MtpDrafter = @ptrCast(@alignCast(ctx));
+        if (self.sib_n == 0 or history.len != self.sib_at) return 0;
+        const n = @min(self.sib_n, out.len);
+        @memcpy(out[0..n], self.sib[0..n]);
+        self.sib_n = 0;
         return n;
     }
 

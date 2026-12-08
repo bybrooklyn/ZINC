@@ -1426,6 +1426,39 @@ pub const TinyMtp = struct {
     }
 };
 
+test "MTP sibling branch: the first draft's runner-up and its chain, once, for its history" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var mtp: TinyMtp = undefined;
+    try mtp.init(gpa, &model);
+    defer mtp.deinit(gpa);
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 3 };
+    gpa.free(try s.generate(gpa, &.{ 11, 22, 33, 44, 55 }, 12, null, .{}));
+    const d = &mtp.drafter;
+    const hist = try std.mem.concat(gpa, u32, &.{ d.seen.items, &.{7} });
+    defer gpa.free(hist);
+    var out: [3]u32 = undefined;
+    var alt: [3]u32 = undefined;
+    const main = d.drafter();
+    try testing.expectEqual(@as(usize, 3), main.propose(main.ctx, hist, &out));
+    const pos = mtp.head.state.pos;
+    const sib = d.sibling();
+    try testing.expectEqual(@as(usize, 0), sib.propose(sib.ctx, hist, &alt)); // off
+    d.sib_len = 3;
+    try testing.expectEqual(@as(usize, 3), main.propose(main.ctx, hist, &out));
+    try testing.expectEqual(pos, mtp.head.state.pos); // only the teacher-forced entry stays
+    try testing.expectEqual(@as(usize, 0), sib.propose(sib.ctx, hist[0 .. hist.len - 1], &alt)); // not its history
+    try testing.expectEqual(@as(usize, 3), sib.propose(sib.ctx, hist, &alt));
+    try testing.expect(alt[0] != out[0] and alt[0] < model.cfg.vocab_size);
+    try testing.expectEqual(@as(usize, 0), sib.propose(sib.ctx, hist, &alt)); // once
+}
+
 test "MTP drafts leave greedy output, stops and max_tokens unchanged at depths 1..4" {
     const gpa = testing.allocator;
     var ckpt = model_zig.Checkpoint.init(gpa);

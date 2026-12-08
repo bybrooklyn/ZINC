@@ -119,6 +119,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             return 4;
         };
         try mtp.head.?.where(out);
+        // ZINC_SPEC_SIBLING=n: the first draft's runner-up and n - 1 head drafts after it as
+        // the second branch (cost-aware: spec_pick prices its experts); off by default
+        if (std.c.getenv("ZINC_SPEC_SIBLING")) |v| {
+            mtp.drafter.?.sib_len = std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1, 1, 8);
+            session.speculative.?.alt = mtp.drafter.?.sibling();
+        }
     }
     var dflash: DFlash = .{};
     defer dflash.deinit();
@@ -223,7 +229,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (session.specOptions() != null) {
         const ss = session.spec_stats;
         try out.print("speculative: {d} rounds, {d} drafted, {d} accepted, {d:.2} tokens a round; drafter {d:.2}s, {d} GPU trips\n", .{ ss.rounds, ss.drafted, ss.accepted, ss.tokensPerRound(), @as(f64, @floatFromInt(ss.head_ns)) / 1e9, ss.head_trips });
-        if (ss.tree_rounds > 0) try out.print("  two-branch rounds {d}, won by the lookup branch {d}\n", .{ ss.tree_rounds, ss.alt_wins });
+        if (ss.tree_rounds > 0) try out.print("  two-branch rounds {d}, won by the second branch {d}\n", .{ ss.tree_rounds, ss.alt_wins });
         if (session.specOptions().?.adapt) {
             const dp = &session.spec_depth;
             try out.print("  depth: draft 1..4 accepted {d:.2} / {d:.2} / {d:.2} / {d:.2} (running), {d:.2} ms a draft; a round of 1..5 rows {d:.1} / {d:.1} / {d:.1} / {d:.1} / {d:.1} ms\n", .{ dp.p[0], dp.p[1], dp.p[2], dp.p[3], dp.draft_ms, dp.roundMs(1), dp.roundMs(2), dp.roundMs(3), dp.roundMs(4), dp.roundMs(5) });
