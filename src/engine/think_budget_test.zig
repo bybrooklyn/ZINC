@@ -1,0 +1,69 @@
+//! The thinking budget on the tiny model: the bridge and </think> go in at the cap, the
+//! reply carries on from the same state, and the answer cap cuts it.
+const std = @import("std");
+const testing = std.testing;
+const model_zig = @import("model.zig");
+const testdata = @import("testdata.zig");
+const Session = @import("session.zig").Session;
+const Budget = @import("think_budget.zig").Budget;
+
+const Rec = struct {
+    ids: std.ArrayList(u32) = .empty,
+    fn on(r: *Rec, id: u32) !void {
+        try r.ids.append(testing.allocator, id);
+    }
+};
+
+test "at the cap the bridge and </think> go in; only they are prefilled" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55, 66, 77 };
+
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    const free = try plain.generate(gpa, &prompt, 12, null, .{});
+    defer gpa.free(free);
+    try testing.expect(free.len >= 4);
+    // an end token the model does not pick by itself
+    var end: u32 = 3;
+    while (std.mem.indexOfScalar(u32, free, end) != null) end += 1;
+
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    const bridge = [_]u32{ 5, 6 };
+    var b: Budget = .{ .limit = 3, .end = end, .bridge = &bridge, .answer = 4 };
+    s.think = &b;
+    var r: Rec = .{};
+    defer r.ids.deinit(gpa);
+    const n = try s.generateStream(gpa, &prompt, 40, null, .{}, &r, Rec.on);
+    try testing.expectEqual(n, r.ids.items.len);
+    try testing.expect(s.think == &b);
+    try testing.expect(b.cut);
+    try testing.expectEqual(@as(usize, 3), b.thought);
+    // greedy: the same first tokens, then the injected ones, then up to 4 answer tokens
+    try testing.expectEqualSlices(u32, free[0..3], r.ids.items[0..3]);
+    try testing.expectEqualSlices(u32, &.{ 5, 6, end }, r.ids.items[3..6]);
+    try testing.expect(r.ids.items.len <= 6 + 4);
+    if (b.answered == 4) try testing.expect(s.truncated);
+    // the continuation reused the whole first part
+    try testing.expectEqual(prompt.len + 3, s.reused_tokens);
+    // the end-of-prompt snapshot is still the user's prompt (/retry comes back to it)
+    try testing.expectEqualSlices(u32, &prompt, s.snap_tokens.items);
+    try testing.expectEqualSlices(u32, &prompt, s.history.items[0..prompt.len]);
+    try testing.expectEqualSlices(u32, r.ids.items[0..6], s.history.items[prompt.len..][0..6]);
+
+    // a model that ends thinking by itself gets no bridge
+    var s2 = try Session.init(gpa, &model, null);
+    defer s2.deinit();
+    var b2: Budget = .{ .limit = 50, .end = free[1], .bridge = &bridge };
+    s2.think = &b2;
+    var r2: Rec = .{};
+    defer r2.ids.deinit(gpa);
+    _ = try s2.generateStream(gpa, &prompt, 12, null, .{}, &r2, Rec.on);
+    try testing.expect(!b2.cut);
+    try testing.expectEqualSlices(u32, free, r2.ids.items);
+}

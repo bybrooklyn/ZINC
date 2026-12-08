@@ -17,6 +17,7 @@ const PrefixCache = prefix_cache.Cache;
 const kv_room = @import("kv_room.zig");
 const ConvStore = @import("conv_store.zig").Store;
 const spec_sel = @import("spec_sel.zig");
+const think_budget = @import("think_budget.zig");
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -114,6 +115,10 @@ pub const Session = struct {
     /// <|im_start|>: chat prompts leave entries there at their system turns' ends.
     turn: ?u32 = null,
     runner: ?Runner = null,
+    /// A cap on thinking tokens (think_budget.zig), set and cleared by the caller.
+    think: ?*think_budget.Budget = null,
+    /// The prompt continues a reply (think_budget): the end-of-prompt snapshot stays put.
+    mid_reply: bool = false,
     /// Hashes of the images in the state, in order (st.spans): pad tokens are the same for
     /// every image, so reuse also needs the images to match.
     img_hashes: std.ArrayList(u64) = .empty,
@@ -420,6 +425,7 @@ pub const Session = struct {
     /// real work, the disk cache.
     pub fn endPrompt(self: *Session, prompt: []const u32, start: usize) !void {
         try self.history.appendSlice(self.gpa, prompt[start..]);
+        if (self.mid_reply) return;
         if (self.snap == null) self.snap = try Snapshot.init(self.gpa, &self.st);
         try self.snap.?.save(&self.st);
         self.snap_tokens.clearRetainingCapacity();
@@ -447,6 +453,22 @@ pub const Session = struct {
     /// Feed `prompt`, then sample up to `max_tokens`, calling `on_token` for each.
     /// Stops at `stop_id` or the model's EOS; neither is reported.
     pub fn generateStream(
+        self: *Session,
+        alloc: std.mem.Allocator,
+        prompt: []const u32,
+        max_tokens: usize,
+        stop_id: ?u32,
+        params: sampler.SampleParams,
+        ctx: anytype,
+        comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
+    ) !usize {
+        if (self.think) |b| return think_budget.run(self, b, alloc, prompt, max_tokens, stop_id, params, ctx, on_token);
+        return self.streamPlain(alloc, prompt, max_tokens, stop_id, params, ctx, on_token);
+    }
+
+    /// generateStream without the thinking budget (what think_budget.run calls: a call back
+    /// into generateStream would instantiate run again with each wrapper, without end).
+    pub fn streamPlain(
         self: *Session,
         alloc: std.mem.Allocator,
         prompt: []const u32,
@@ -2045,6 +2067,8 @@ test "session ngram proposals match a fresh search across history reuse and repl
 
 test {
     _ = @import("constrained_test.zig");
+    _ = @import("think_budget.zig");
+    _ = @import("think_budget_test.zig");
 }
 
 test "walkTree: one sample a position, from the target at temperature > 0" {
