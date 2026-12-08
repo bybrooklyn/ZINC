@@ -96,13 +96,13 @@ pub fn program(a: std.mem.Allocator) !?[]Insn {
     return try p.toOwnedSlice(a);
 }
 
-/// The program in a memfd (inheritable, at offset 0) for bwrap; -1 when there is none.
+/// The program in a memfd (CLOEXEC: spawn passes it to bwrap with inherit_files, at offset 0); -1 when there is none.
 pub fn memfd(a: std.mem.Allocator) !i32 {
     if (builtin.os.tag != .linux) return -1;
     const prog = try program(a) orelse return -1;
     defer a.free(prog);
     const linux = std.os.linux;
-    const rc = linux.memfd_create("zinc-seccomp", 0);
+    const rc = linux.memfd_create("zinc-seccomp", linux.MFD.CLOEXEC);
     if (linux.errno(rc) != .SUCCESS) return error.MemfdFailed;
     const fd: i32 = @intCast(rc);
     errdefer _ = std.c.close(fd);

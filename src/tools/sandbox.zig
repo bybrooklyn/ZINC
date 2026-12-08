@@ -138,7 +138,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
     try env.put("PATH", "/usr/bin:/bin");
     if (scope) for ([_][]const u8{ "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS" }) |k|
         if (std.c.getenv(try ar.dupeSentinel(u8, k, 0))) |v| try env.put(k, std.mem.span(v));
-    var child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &env, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+    // the filter memfd is CLOEXEC; only bwrap gets it
+    const pass: []const std.Io.File = if (filter >= 0) &.{.{ .handle = filter, .flags = .{ .nonblocking = false } }} else &.{};
+    var child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &env, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe, .inherit_files = pass });
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     var err: std.ArrayList(u8) = .empty;
