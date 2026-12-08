@@ -33,8 +33,11 @@ pub const list = [_]Kernel{
     "k_xc_act", "k_xc_sum", "k_route", "k_route_n", "k_rot_quant_x", "k_xc_act_rot", "k_rot_quant_xn",
 }) ++ each("attn", &.{
     "k_attn_prep",   "k_attn_prepq",   "k_attn_key8",    "k_nv4_rows", "k_attn_score", "k_attn_score8", "k_attn_topk",
-    "k_attn_attend", "k_attn_attend4", "k_attn_combine",
-}) ++ [_]Kernel{
+    "k_attn_attend", "k_attn_attend4", "k_attn_combine", "k_pf_topk",  "k_pf_qprep",   "k_pf_score",    "k_pf_attend",
+}) ++ each("prefill", &.{"k_xpf_sum"}) ++ each("gdnc", &.{ "k_gdn_prep", "k_gdn_state", "k_gdn_out" }) ++ [_]Kernel{
+    .{ .name = "mm_q8q8", .src = "prefill", .dot = true },
+    .{ .name = "k_xpf_gu", .src = "prefill", .dot = true },
+    .{ .name = "k_xpf_dn", .src = "prefill", .dot = true },
     .{ .name = "k_xc_mv", .src = "moe", .dot = true },
 };
 

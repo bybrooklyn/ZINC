@@ -230,7 +230,7 @@ pub const Gpu = struct {
 
     /// Whether the tensor-core kernels (vision) are loaded.
     pub fn hasMma(self: *const Gpu) bool {
-        return !hal.metal and self.src.ptr == ptx.ptr;
+        return !hal.metal and !hal.vulkan() and self.src.ptr == ptx.ptr;
     }
 
     /// zn tune's picks for this GPU, driver and PTX (none in tests).

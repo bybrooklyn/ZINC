@@ -1,0 +1,189 @@
+#version 460
+// Prefill GEMMs (matvec.cu): mm_q8q8 (int8 weights x int8 tokens, scale per 64) and the
+// streamed experts' tiles (k_xpf_*). Shared tiles are uint words; int8 dot by dp4a.
+#include "common.glsl"
+
+int dp4a4(ivec4 a, ivec4 b, int acc) {
+    acc = dp4a(a.x, b.x, acc);
+    acc = dp4a(a.y, b.y, acc);
+    acc = dp4a(a.z, b.z, acc);
+    return dp4a(a.w, b.w, acc);
+}
+
+// A workgroup takes 64 rows x 32 tokens; per 64-column group the tiles go to shared memory
+// (rows padded to 80 bytes) and a thread accumulates 2 rows x 4 tokens
+#ifdef K_mm_q8q8
+PC { ptr w, xq, xs, y; uint rows, cols, n; } p;
+#define S 20 // words a row
+shared uint sW[64 * S], sX[32 * S];
+shared float sws[64], sxs[32];
+ivec4 ld4(bool x, uint o) { return x ? ivec4(sX[o], sX[o + 1], sX[o + 2], sX[o + 3]) : ivec4(sW[o], sW[o + 1], sW[o + 2], sW[o + 3]); }
+void main() {
+    uint tid = TID.x, r0 = BID.x * 64, t0 = BID.y * 32, rows = p.rows, cols = p.cols, n = p.n;
+    uint64_t rb = (uint64_t(cols) + cols / 32 + 15) & ~uint64_t(15);
+    uint ng = cols / 64, tr = tid & 31, tt = tid >> 5;
+    float acc[2][4];
+    for (int r = 0; r < 2; r++)
+        for (int k = 0; k < 4; k++) acc[r][k] = 0.f;
+    for (uint g = 0; g < ng; g++) {
+        {
+            uint r = tid >> 2, c = tid & 3;
+            uvec4 v = uvec4(0);
+            if (r0 + r < rows) v = U32x4(p.w + uint64_t(r0 + r) * rb + g * 64 + c * 16).v[0];
+            sW[r * S + c * 4] = v.x, sW[r * S + c * 4 + 1] = v.y, sW[r * S + c * 4 + 2] = v.z, sW[r * S + c * 4 + 3] = v.w;
+        }
+        if (tid < 128) {
+            uint t = tid >> 2, c = tid & 3;
+            uvec4 v = uvec4(0);
+            if (t0 + t < n) v = U32x4(p.xq + uint64_t(t0 + t) * cols + g * 64 + c * 16).v[0];
+            sX[t * S + c * 4] = v.x, sX[t * S + c * 4 + 1] = v.y, sX[t * S + c * 4 + 2] = v.z, sX[t * S + c * 4 + 3] = v.w;
+        } else if (tid < 192) {
+            uint r = tid - 128;
+            sws[r] = r0 + r < rows ? float(F16(p.w + uint64_t(r0 + r) * rb + cols).v[g]) : 0.f;
+        } else if (tid < 224) {
+            uint t = tid - 192;
+            sxs[t] = t0 + t < n ? F32(p.xs + (uint64_t(t0 + t) * ng + g) * 4).v[0] : 0.f;
+        }
+        barrier();
+        int ai[2][4];
+        for (int r = 0; r < 2; r++)
+            for (int k = 0; k < 4; k++) ai[r][k] = 0;
+        for (uint c = 0; c < 4; c++) {
+            ivec4 w0 = ld4(false, tr * S + c * 4), w1 = ld4(false, (tr + 32) * S + c * 4);
+            for (uint k = 0; k < 4; k++) {
+                ivec4 xv = ld4(true, (tt + 8 * k) * S + c * 4);
+                ai[0][k] = dp4a4(w0, xv, ai[0][k]);
+                ai[1][k] = dp4a4(w1, xv, ai[1][k]);
+            }
+        }
+        for (uint r = 0; r < 2; r++)
+            for (uint k = 0; k < 4; k++) acc[r][k] += float(ai[r][k]) * sws[tr + 32 * r] * sxs[tt + 8 * k];
+        barrier();
+    }
+    for (uint r = 0; r < 2; r++)
+        for (uint k = 0; k < 4; k++) {
+            uint row = r0 + tr + 32 * r, t = t0 + tt + 8 * k;
+            if (row < rows && t < n) F32(p.y + (uint64_t(t) * rows + row) * 4).v[0] = acc[r][k];
+        }
+}
+#endif
+
+// ---- prefill's routed experts streamed through VRAM (xpf.zig) ----
+// A work item (expert in the piece, first slot, slot count) is up to 32 of one expert's
+// slots; a workgroup does 64 rows of one item. Codes go in as 2c - (L-1) with half the scale.
+#if defined(K_k_xpf_gu) || defined(K_k_xpf_dn)
+#ifdef K_k_xpf_gu
+PC { ptr w, sc, work, xq, xs, order; uint k; ptr out_; uint rows, cols; } p;
+#define BP3 true
+#define TB 384u
+#else
+PC { ptr w, sc, work, xq, xs, out_; uint rows, cols; } p;
+#define BP3 false
+#define TB 512u
+#endif
+#define XS 36 // words a row (144 bytes)
+shared uint raw[8 * 512 / 4], sW[64 * XS], sX[32 * XS];
+shared float sws[64], sxs[64];
+shared uint srow[32];
+
+uint rawByte(uint i) { return (raw[i >> 2] >> 8 * (i & 3)) & 0xffu; }
+// byte i = bit i of b
+uint64_t spread8(uint b) {
+    uint64_t v = uint64_t(b & 0xff) * 0x0101010101010101ul & 0x8040201008040201ul;
+    return ((v + 0x7f7f7f7f7f7f7f7ful) >> 7) & 0x0101010101010101ul;
+}
+uint vsub4(uint a, uint b) { return ((a | 0x80808080u) - (b & 0x7f7f7f7fu)) ^ ((a ^ ~b) & 0x80808080u); }
+ivec4 ld4(bool x, uint o) { return x ? ivec4(sX[o], sX[o + 1], sX[o + 2], sX[o + 3]) : ivec4(sW[o], sW[o + 1], sW[o + 2], sW[o + 3]); }
+
+void main() {
+    uvec4 it = U32x4(p.work).v[BID.y];
+    uint tid = TID.x, rows = p.rows, cols = p.cols, ng = cols / 128, rt0 = BID.x * 8;
+    uint64_t m = p.w + uint64_t(it.x) * (rows / 8) * ng * TB, ms = p.sc + uint64_t(it.x) * rows * ng * 2;
+#ifdef K_k_xpf_gu
+    if (tid < 32) srow[tid] = tid < it.z ? (p.order != 0 ? U32(p.order).v[it.y + tid] / p.k : it.y + tid) : 0xffffffffu;
+#else
+    if (tid < 32) srow[tid] = tid < it.z ? it.y + tid : 0xffffffffu;
+#endif
+    barrier();
+    uint tr = tid & 31, tt = tid >> 5;
+    float acc[2][4];
+    for (int r = 0; r < 2; r++)
+        for (int q = 0; q < 4; q++) acc[r][q] = 0.f;
+    for (uint g = 0; g < ng; g++) {
+        for (uint i = tid; i < 8 * TB / 16; i += 256) {
+            uint t = i / (TB / 16), o = i % (TB / 16);
+            uvec4 v = U32x4(m + (uint64_t(rt0 + t) * ng + g) * TB).v[o];
+            raw[4 * i] = v.x, raw[4 * i + 1] = v.y, raw[4 * i + 2] = v.z, raw[4 * i + 3] = v.w;
+        }
+        {
+            uint t = tid >> 3, c = tid & 7;
+            uvec4 v = uvec4(0);
+            if (srow[t] != 0xffffffffu) v = U32x4(p.xq + uint64_t(srow[t]) * cols + g * 128 + c * 16).v[0];
+            sX[t * XS + c * 4] = v.x, sX[t * XS + c * 4 + 1] = v.y, sX[t * XS + c * 4 + 2] = v.z, sX[t * XS + c * 4 + 3] = v.w;
+        }
+        if (tid < 64) {
+            sws[tid] = 0.5f * hf(uint(U16(ms + ((uint64_t(rt0 + (tid >> 3)) * ng + g) * 8 + (tid & 7)) * 2).v[0]));
+        } else if (tid < 128) {
+            uint j = tid - 64, t = j >> 1;
+            sxs[j] = srow[t] != 0xffffffffu ? F32(p.xs + (uint64_t(srow[t]) * (cols / 64) + g * 2 + (j & 1)) * 4).v[0] : 0.f;
+        }
+        barrier();
+        for (uint i = tid; i < 64 * 16; i += 256) {
+            uint r = i >> 4, s = i & 15, rt = r >> 3, rr = r & 7, lo, hi;
+            if (BP3) {
+                uint q = rt * 384 + s * 24 + (rr >> 2) * 12 + (rr & 3);
+                uint64_t c = spread8(rawByte(q)) | spread8(rawByte(q + 4)) << 1 | spread8(rawByte(q + 8)) << 2;
+                lo = vsub4(uint(c) << 1, 0x07070707u);
+                hi = vsub4(uint(c >> 32) << 1, 0x07070707u);
+            } else {
+                uint v = raw[(rt * 512 + s * 32 + rr * 4) >> 2];
+                uint a = v & 0x0F0F0F0Fu, b = (v >> 4) & 0x0F0F0F0Fu;
+                uint l = (a & 0xffu) | (b & 0xffu) << 8 | (a & 0xff00u) << 8 | (b & 0xff00u) << 16;
+                uint h = (a >> 16 & 0xffu) | (b >> 16 & 0xffu) << 8 | (a >> 24) << 16 | (b >> 24) << 24;
+                lo = vsub4(l << 1, 0x0F0F0F0Fu);
+                hi = vsub4(h << 1, 0x0F0F0F0Fu);
+            }
+            sW[r * XS + s * 2] = lo, sW[r * XS + s * 2 + 1] = hi;
+        }
+        barrier();
+        for (uint h = 0; h < 2; h++) {
+            int ai[2][4];
+            for (int r = 0; r < 2; r++)
+                for (int q = 0; q < 4; q++) ai[r][q] = 0;
+            for (uint c = 0; c < 4; c++) {
+                ivec4 w0 = ld4(false, tr * XS + h * 16 + c * 4), w1 = ld4(false, (tr + 32) * XS + h * 16 + c * 4);
+                for (uint q = 0; q < 4; q++) {
+                    ivec4 xv = ld4(true, (tt + 8 * q) * XS + h * 16 + c * 4);
+                    ai[0][q] = dp4a4(w0, xv, ai[0][q]);
+                    ai[1][q] = dp4a4(w1, xv, ai[1][q]);
+                }
+            }
+            for (uint r = 0; r < 2; r++)
+                for (uint q = 0; q < 4; q++) acc[r][q] += float(ai[r][q]) * sws[tr + 32 * r] * sxs[(tt + 8 * q) * 2 + h];
+        }
+        barrier();
+    }
+    for (uint r = 0; r < 2; r++)
+        for (uint q = 0; q < 4; q++) {
+            uint t = tt + 8 * q;
+            if (t < it.z) F32(p.out_ + (uint64_t(it.y + t) * rows + BID.x * 64 + tr + 32 * r) * 4).v[0] = acc[r][q];
+        }
+}
+#endif
+
+// y[t] = (acc ? y[t] : 0) + sum over t's slots on the GPU (inv != ~0) of w * yk[inv]
+#ifdef K_k_xpf_sum
+PC { ptr yk, w, inv, y; uint H, k, n, acc; } p;
+void main() {
+    uint64_t i = uint64_t(BID.x) * BDIM.x + TID.x;
+    if (i >= uint64_t(p.n) * p.H) return;
+    uint t = uint(i / p.H), j = uint(i % p.H);
+    F32 y = F32(p.y + i * 4);
+    float s = p.acc != 0 ? y.v[0] : 0.f;
+    for (uint q = 0; q < p.k; q++) {
+        uint pp = U32(p.inv).v[t * p.k + q];
+        if (pp != 0xffffffffu) s += F32(p.w).v[t * p.k + q] * F32(p.yk + (uint64_t(pp) * p.H + j) * 4).v[0];
+    }
+    y.v[0] = s;
+}
+#endif

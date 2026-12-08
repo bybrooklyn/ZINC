@@ -54,7 +54,7 @@ float sqrtRn(float x) {
     return s1;
 }
 
-#if defined(K_k_attn_prep) || defined(K_k_attn_prepq) || defined(K_k_attn_key8) || defined(K_k_nv4_rows)
+#if defined(K_k_attn_prep) || defined(K_k_attn_prepq) || defined(K_k_attn_key8) || defined(K_k_nv4_rows) || defined(K_k_pf_qprep)
 shared float y[1024];
 shared float s_inv, s_g;
 
@@ -255,6 +255,180 @@ void main() {
 PC { ptr scores, meta, sel; uint gsz, kb; } p;
 #include "topk.glsl"
 void main() { topk(p.scores, U32(p.meta).v[0] / p.gsz, p.sel, p.kb); }
+#endif
+
+// ---- prefill attention (pf_attn.zig): a chunk's tokens over their selected groups ----
+
+// each chunk token's groups from k_pf_score's row (workgroup t), into sel [n][kb]
+#ifdef K_k_pf_topk
+PC { ptr s; uint ld; ptr sel; uint p0, gsz, kb; } p;
+#include "topk.glsl"
+void main() { topk(p.s + uint64_t(BID.x) * p.ld * 4, (p.p0 + BID.x + 1) / p.gsz, p.sel + uint64_t(BID.x) * p.kb * 4, p.kb); }
+#endif
+
+// workgroup (token t, head h): q's norm and rope (to the bit) and its gate, from qg
+// [n][nh][q hd | gate hd]; tab [n][cos rot/2 | sin rot/2]
+#ifdef K_k_pf_qprep
+PC { ptr qg, tab, norm, q, gate; uint nh, hd, rot; float eps; } p;
+void main() {
+    uint t = BID.x, h = BID.y, hd = p.hd;
+    uint64_t x = p.qg + (uint64_t(t) * p.nh + h) * 2 * hd * 4, cs = p.tab + uint64_t(t) * p.rot * 4;
+    normRope(F32(x), F32(p.norm), hd, p.rot, p.eps, F32(cs), F32(cs + p.rot / 2 * 4));
+    uint64_t o = (uint64_t(t) * p.nh + h) * hd * 4;
+    for (uint i = TID.x; i < hd; i += BDIM.x) {
+        F32(p.q + o).v[i] = y[i];
+        F32(p.gate + o).v[i] = F32(x).v[hd + i];
+    }
+}
+#endif
+
+// indexer scores of a chunk's tokens over their closed groups (indexer.scoreBlock's sums, in
+// order, no fused multiply-add); a workgroup 64 tokens x 64 groups, a thread 4 x 4
+#ifdef K_k_pf_score
+PC { ptr iq; uint stride; ptr keys, s; uint ld, p0, n, gsz, kb, ih, D; float inv; } p;
+shared float sq[32][65], sk[32][65];
+void main() {
+    uint t0 = BID.y * 64, g0 = BID.x * 64, tid = TID.x, n = p.n, D = p.D;
+    uint ng = (p.p0 + min(n, t0 + 64)) / p.gsz;
+    if (ng <= p.kb || g0 >= ng) return;
+    uint tx = tid & 15, ty = tid >> 4;
+    float sum[4][4];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) sum[i][j] = 0.f;
+    for (uint h = 0; h < p.ih; h++) {
+        float acc[4][4];
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
+        for (uint d0 = 0; d0 < D; d0 += 32) {
+            for (uint i = tid; i < 64 * 32; i += 256) {
+                uint r = i >> 5, d = i & 31;
+                sq[d][r] = t0 + r < n && d0 + d < D ? F32(p.iq + (uint64_t(t0 + r) * p.stride + h * D + d0 + d) * 4).v[0] : 0.f;
+                sk[d][r] = g0 + r < ng && d0 + d < D ? F32(p.keys + (uint64_t(g0 + r) * D + d0 + d) * 4).v[0] : 0.f;
+            }
+            barrier();
+            uint dn = min(32u, D - d0);
+            for (uint d = 0; d < dn; d++) {
+                float a[4], b[4];
+                for (int i = 0; i < 4; i++) a[i] = sq[d][ty + 16 * i], b[i] = sk[d][tx + 16 * i];
+                for (int i = 0; i < 4; i++)
+                    for (int j = 0; j < 4; j++) {
+                        precise float v = acc[i][j] + a[i] * b[j];
+                        acc[i][j] = v;
+                    }
+            }
+            barrier();
+        }
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++) {
+                precise float v = sum[i][j] + max(acc[i][j], 0.f);
+                sum[i][j] = v;
+            }
+    }
+    for (uint i = 0; i < 4; i++)
+        for (uint j = 0; j < 4; j++) {
+            uint t = t0 + ty + 16 * i, g = g0 + tx + 16 * j;
+            precise float v = sum[i][j] * p.inv;
+            if (t < n && g < ng) F32(p.s + (uint64_t(t) * p.ld + g) * 4).v[0] = v;
+        }
+}
+#endif
+
+// workgroup (token t, KV head g), warp w = query head g * rep + w; a lane holds hd / 32 dims.
+// Tiles of 32 visible K and V rows go through shared memory once for the workgroup's heads;
+// a warp's 32 partial dots are reduce-scattered so lane j ends with key j's score.
+#ifdef K_k_pf_attend
+PC { ptr q, gate, K, V, sel, out_; uint p0, nh, nkv, hd, gsz, kb; float scale; } p;
+shared uvec4 sk[32 * 33], sv[32 * 33];
+shared uint rows[32];
+float p_[32];
+// lane i ends with the sum over lanes of p_[i]
+void rsStep(uint O, uint ln) {
+    bool hi = (ln & O) != 0;
+    for (uint i = 0; i < O; i++) {
+        float send = hi ? p_[i] : p_[i + O], keep = hi ? p_[i + O] : p_[i];
+        p_[i] = keep + subgroupShuffleXor(send, O);
+    }
+}
+float row16(bool v, uint k, uint i) { // element i (bf16) of tile row k
+    uvec4 q = v ? sv[k * 33 + (i >> 3)] : sk[k * 33 + (i >> 3)];
+    uint wd = q[(i >> 1) & 3];
+    return (i & 1) != 0 ? uintBitsToFloat(wd & 0xffff0000u) : bf(wd & 0xffffu);
+}
+void main() {
+    uint t = BID.x, g = BID.y, w = TID.x >> 5, ln = TID.x & 31, hd = p.hd, gsz = p.gsz, kb = p.kb;
+    uint h = g * (p.nh / p.nkv) + w, E = hd / 32, kvd = p.nkv * hd, u = hd / 8;
+    uint n_tok = p.p0 + t + 1, ng = n_tok / gsz, ns = min(ng, kb), ts = ng * gsz, nsg = ns * gsz;
+    uint nvis = nsg + n_tok - ts, sub0 = gl_SubgroupInvocationID & ~31u;
+    U32 st = U32(p.sel + uint64_t(t) * kb * 4);
+    uint64_t qo = uint64_t(t) * p.nh * hd + h * hd + ln * E;
+    float qr[8], acc[8], m = uintBitsToFloat(0xff800000u), l = 0.f;
+    for (uint e = 0; e < 8; e++) {
+        qr[e] = e < E ? F32(p.q + (qo + e) * 4).v[0] : 0.f;
+        acc[e] = 0.f;
+    }
+    for (uint base = 0; base < nvis; base += 32) {
+        uint cnt = min(32u, nvis - base);
+        for (uint i = TID.x; i < cnt; i += BDIM.x) {
+            uint j = base + i;
+            rows[i] = j < nsg ? st.v[j / gsz] * gsz + j % gsz : ts + j - nsg;
+        }
+        barrier();
+        for (uint i = TID.x; i < cnt * u; i += BDIM.x) {
+            uint r = i / u, c = i % u;
+            uint64_t o = (uint64_t(rows[r]) * kvd + g * hd) * 2;
+            sk[r * 33 + c] = U32x4(p.K + o).v[c];
+            sv[r * 33 + c] = U32x4(p.V + o).v[c];
+        }
+        barrier();
+        for (uint k = 0; k < 32; k++) {
+            float d = 0.f;
+            if (k < cnt) {
+                if (E == 8) {
+                    uvec4 a = sk[k * 33 + ln];
+                    uint ka[4] = uint[4](a.x, a.y, a.z, a.w);
+                    for (int e = 0; e < 4; e++) {
+                        d += qr[2 * e] * bf(ka[e] & 0xffffu);
+                        d += qr[2 * e + 1] * uintBitsToFloat(ka[e] & 0xffff0000u);
+                    }
+                } else {
+                    for (uint e = 0; e < 8; e++)
+                        if (e < E) d += qr[e] * row16(false, k, ln * E + e);
+                }
+            }
+            p_[k] = d;
+        }
+        rsStep(16, ln);
+        rsStep(8, ln);
+        rsStep(4, ln);
+        rsStep(2, ln);
+        rsStep(1, ln);
+        float s = ln < cnt ? p_[0] * p.scale : uintBitsToFloat(0xff800000u);
+        float mt = warpMax(s);
+        float mn = max(m, mt), c = isinf(m) ? 0.f : exp(m - mn);
+        float pr = ln < cnt ? exp(s - mn) : 0.f;
+        float ls = warpSum(pr);
+        l = l * c + ls;
+        for (uint e = 0; e < 8; e++) acc[e] *= c;
+        for (uint k = 0; k < cnt; k++) {
+            float pk = subgroupShuffle(pr, sub0 | k);
+            if (E == 8) {
+                uvec4 b = sv[k * 33 + ln];
+                uint va[4] = uint[4](b.x, b.y, b.z, b.w);
+                for (int e = 0; e < 4; e++) {
+                    acc[2 * e] += pk * bf(va[e] & 0xffffu);
+                    acc[2 * e + 1] += pk * uintBitsToFloat(va[e] & 0xffff0000u);
+                }
+            } else {
+                for (uint e = 0; e < 8; e++)
+                    if (e < E) acc[e] += pk * row16(true, k, ln * E + e);
+            }
+        }
+        m = mn;
+        barrier();
+    }
+    for (uint e = 0; e < 8; e++)
+        if (e < E) F32(p.out_ + (qo + e) * 4).v[0] = acc[e] / l * (1.f / (1.f + exp(-F32(p.gate + (qo + e) * 4).v[0])));
+}
 #endif
 
 // online-softmax attention of query head BID.x over visible tokens [y*chunk, +chunk): the
