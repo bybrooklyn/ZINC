@@ -20,6 +20,7 @@ const route_trace = @import("route_trace.zig");
 const xcache = @import("xcache.zig");
 const bpx = @import("bpx.zig");
 const defer_rows = @import("defer_rows.zig");
+const batch_pp = @import("batch_pp.zig");
 const bd_zig = @import("batch_dev.zig");
 const BatchDev = bd_zig.BatchDev;
 const Item = bd_zig.Item;
@@ -71,7 +72,8 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
         if (s.ga == null) b.cpu_rows += s.len else b.mirror_rows += s.len;
     }
     if (d.xc) |x| x.beginToken();
-    gpu.stepBeginAt(bank + n);
+    const pp = batch_pp.split(b, m, items); // before any launch (it may allocate)
+    gpu.stepBeginAt(if (pp != null) batch_pp.bank + n else bank + n);
     const graphs = gpu.graphs_on;
     if (n > max_graph_rows) gpu.graphs_on = false;
     defer gpu.graphs_on = graphs;
@@ -95,91 +97,16 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
     };
     try gpu.put(bf.streams, ch.streams[0 .. n * H4]);
     for (items, ss) |it, s| if (s.ga) |a| try a.beginRound(it.st, &.{s.len});
-    const vd = c.num_v_heads * c.v_head_dim;
-    const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
-    const nv = c.num_v_heads;
-    const q_dim = c.num_heads * c.head_dim;
-    const kv_dim = c.num_kv_heads * c.head_dim;
-    const pw = bd_zig.projWidth(c);
-    for (m.layers, 0..) |*layer, li| {
-        if (layer.ple) |*p| {
-            try gpu.get(ch.streams[0 .. n * H4], bf.streams);
-            try plePart(c, items, ss, ch, p, li, n);
-            try gpu.put(bf.streams, ch.streams[0 .. n * H4]);
-        }
-        try prefill_dev.pre(d, bf, c, &layer.attn_hc, d.attn_norm[li], n, true);
-        switch (layer.kind) {
-            .linear_attention => {
-                const g = &layer.gdn.?;
-                const gp = b.gproj[li].?;
-                try gpu.mmDev(g.qkv, n, bf.x, gp.raw);
-                try gpu.mmDev(g.z, n, bf.x, gp.z);
-                try gpu.mmDev(g.a, n, bf.x, gp.a);
-                try gpu.mmDev(g.b, n, bf.x, gp.b);
-                for (items, ss) |it, s| { // each stream on its own state
-                    const raw = off(gp.raw, s.o * cd);
-                    const z = off(gp.z, s.o * vd);
-                    const ga = off(gp.a, s.o * nv);
-                    const gb = off(gp.b, s.o * nv);
-                    if (s.len > 1) {
-                        const x = &s.gsave[li].?;
-                        x.raw = raw;
-                        x.z = z;
-                        x.a = ga;
-                        x.b = gb;
-                    }
-                    swap[li] = s.gdn[li];
-                    try d.gdnRun(c, li, &it.st.layers[li].gdn.?, s.len, raw, z, ga, gb, off(bf.o, s.o * vd), off(bf.qkv, s.o * cd));
-                }
-                swap[li] = saved[li];
-                try gpu.mmDev(g.out, n, bf.o, bf.y);
-            },
-            .indexed_attention => {
-                const a = &layer.attn.?;
-                try gpu.mmDevMany(&.{ a.q, a.k, a.v, a.idx }, n, bf.x, b.proj);
-                var cpu = false;
-                for (ss) |s| {
-                    if (s.ga != null and s.ga.?.has(li)) {
-                        for (0..s.len) |j| try s.ga.?.layerAt(li, j, b.proj + (s.o + j) * pw * 4, bf.o + (s.o + j) * q_dim * 4);
-                    } else cpu = true;
-                }
-                if (cpu) {
-                    const hp = b.hproj[0 .. n * pw];
-                    try gpu.get(hp, b.proj);
-                    for (items, ss) |it, s| {
-                        if (s.ga != null and s.ga.?.has(li)) continue;
-                        const st = it.st;
-                        const as = &st.layers[li].attn.?;
-                        for (0..s.len) |j| {
-                            const r = hp[(s.o + j) * pw ..][0..pw];
-                            st.pos = s.p0 + j;
-                            st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
-                            try attn.core(c, st, a, as, li, r[0 .. 2 * q_dim], r[2 * q_dim ..][0..kv_dim], r[2 * q_dim + kv_dim ..][0..kv_dim], r[2 * q_dim + 2 * kv_dim ..], row(ch.o, s.o + j, q_dim));
-                            if (s.len > 1) @memcpy(s.asave[li].?.tails[j * as.tail.len ..][0..as.tail.len], as.tail);
-                        }
-                        st.pos = s.p0;
-                        try gpu.put(off(bf.o, s.o * q_dim), ch.o[s.o * q_dim ..][0 .. s.len * q_dim]);
-                    }
-                }
-                try gpu.mmDev(a.o, n, bf.o, bf.y);
-            },
-        }
-        try prefill_dev.inject(d, bf, c, n);
-        try prefill_dev.pre(d, bf, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
-        const mo = &layer.moe;
-        try gpu.mmDev(mo.router, n, bf.x, bf.logits);
-        if (devstep.serial_shared) try shared(d, bf, c, mo, n);
-        try experts(b, m, items, li, n);
-        if (d.dfr) |f| try defer_rows.land(f, d, li, mo.bp, ch.xs[0 .. n * H], bf.inj, n);
-        var y = bf.y;
-        var shy = bf.shy;
-        var sc = bf.scale;
-        var Hu: u32 = @intCast(H);
-        var nn: u32 = @intCast(n);
-        var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
-        try gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
-        if (d.dfr) |f| try defer_rows.inject(f, d, c, li, bf.streams, n);
-        try prefill_dev.inject(d, bf, c, n);
+    const all: Part = .{ .items = items, .ss = ss, .r0 = 0, .n = n };
+    if (pp) |h| try batch_pp.layers(b, m, .{
+        .{ .items = items[0..h], .ss = ss[0..h], .r0 = 0, .n = ss[h].o },
+        .{ .items = items[h..], .ss = ss[h..], .r0 = ss[h].o, .n = n - ss[h].o },
+    }, swap, saved) else for (m.layers, 0..) |*layer, li| {
+        try trunk(b, m, all, li, swap, saved);
+        if (devstep.serial_shared) try shared(d, bf, c, &layer.moe, n);
+        try experts(b, m, all, li, null);
+        if (d.dfr) |f| try defer_rows.land(f, d, li, layer.moe.bp, ch.xs[0 .. n * H], bf.inj, n);
+        try finish(b, m, all, li);
     }
     try prefill_dev.pre(d, bf, c, &m.mixer, d.mixer_norm, n, false);
     try gpu.mmDev(m.lm_head, n, bf.x, b.logits);
@@ -202,6 +129,146 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
     b.rows += n;
 }
 
+/// A run of the round's rows, [r0, r0 + n): its streams' (all, or a ping-pong half).
+pub const Part = struct { items: []const Item, ss: []const *Slot, r0: usize, n: usize };
+
+/// bf from row r0 on (every buffer; o is [n][vd] in GDN layers, [n][q_dim] in attention:
+/// not through a view).
+pub fn view(bf: *const prefill_dev.Bufs, c: anytype, r0: usize) prefill_dev.Bufs {
+    var v = bf.*;
+    const sz = prefill_dev.Bufs.sizes(c);
+    const fs = @typeInfo(prefill_dev.Bufs).@"struct".field_names;
+    comptime std.debug.assert(fs.len == sz.len + 1 and std.mem.eql(u8, fs[0], "cap"));
+    inline for (fs[1..], 0..) |f, i| @field(v, f) += r0 * sz[i] * 4;
+    return v;
+}
+
+/// Part p's layer li up to its router logits: hyper-connections, the mixer (GDN on each
+/// stream's VRAM state, attention on its mirror or the CPU core), the router.
+pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev, saved: []const ?GdnDev) !void {
+    const c = &m.cfg;
+    const d = b.d;
+    const gpu = d.gpu;
+    const bf = &d.pf;
+    const ch = &b.sc.?.ch;
+    const layer = &m.layers[li];
+    const n = p.n;
+    var v = view(bf, c, p.r0);
+    const vd = c.num_v_heads * c.v_head_dim;
+    const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+    const nv = c.num_v_heads;
+    const q_dim = c.num_heads * c.head_dim;
+    const kv_dim = c.num_kv_heads * c.head_dim;
+    const pw = bd_zig.projWidth(c);
+    if (layer.ple) |*pl| try plePart(b, c, p, pl, li); // (a wait: no overlap in this layer)
+    try prefill_dev.pre(d, &v, c, &layer.attn_hc, d.attn_norm[li], n, true);
+    switch (layer.kind) {
+        .linear_attention => {
+            const g = &layer.gdn.?;
+            const gp = b.gproj[li].?;
+            try gpu.mmDev(g.qkv, n, v.x, off(gp.raw, p.r0 * cd));
+            try gpu.mmDev(g.z, n, v.x, off(gp.z, p.r0 * vd));
+            try gpu.mmDev(g.a, n, v.x, off(gp.a, p.r0 * nv));
+            try gpu.mmDev(g.b, n, v.x, off(gp.b, p.r0 * nv));
+            for (p.items, p.ss) |it, s| { // each stream on its own state
+                const raw = off(gp.raw, s.o * cd);
+                const z = off(gp.z, s.o * vd);
+                const ga = off(gp.a, s.o * nv);
+                const gb = off(gp.b, s.o * nv);
+                if (s.len > 1) {
+                    const x = &s.gsave[li].?;
+                    x.raw = raw;
+                    x.z = z;
+                    x.a = ga;
+                    x.b = gb;
+                }
+                swap[li] = s.gdn[li];
+                try d.gdnRun(c, li, &it.st.layers[li].gdn.?, s.len, raw, z, ga, gb, off(bf.o, s.o * vd), off(bf.qkv, s.o * cd));
+            }
+            swap[li] = saved[li];
+            try gpu.mmDev(g.out, n, off(bf.o, p.r0 * vd), v.y);
+        },
+        .indexed_attention => {
+            const a = &layer.attn.?;
+            try gpu.mmDevMany(&.{ a.q, a.k, a.v, a.idx }, n, v.x, off(b.proj, p.r0 * pw));
+            var cpu = false;
+            for (p.ss) |s| {
+                if (s.ga != null and s.ga.?.has(li)) {
+                    for (0..s.len) |j| try s.ga.?.layerAt(li, j, b.proj + (s.o + j) * pw * 4, bf.o + (s.o + j) * q_dim * 4);
+                } else cpu = true;
+            }
+            if (cpu) {
+                try gpu.get(b.hproj[p.r0 * pw ..][0 .. n * pw], off(b.proj, p.r0 * pw));
+                const hp = b.hproj;
+                for (p.items, p.ss) |it, s| {
+                    if (s.ga != null and s.ga.?.has(li)) continue;
+                    const st = it.st;
+                    const as = &st.layers[li].attn.?;
+                    for (0..s.len) |j| {
+                        const r = hp[(s.o + j) * pw ..][0..pw];
+                        st.pos = s.p0 + j;
+                        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
+                        try attn.core(c, st, a, as, li, r[0 .. 2 * q_dim], r[2 * q_dim ..][0..kv_dim], r[2 * q_dim + kv_dim ..][0..kv_dim], r[2 * q_dim + 2 * kv_dim ..], row(ch.o, s.o + j, q_dim));
+                        if (s.len > 1) @memcpy(s.asave[li].?.tails[j * as.tail.len ..][0..as.tail.len], as.tail);
+                    }
+                    st.pos = s.p0;
+                    try gpu.put(off(bf.o, s.o * q_dim), ch.o[s.o * q_dim ..][0 .. s.len * q_dim]);
+                }
+            }
+            try gpu.mmDev(a.o, n, off(bf.o, p.r0 * q_dim), v.y);
+        },
+    }
+    try prefill_dev.inject(d, &v, c, n);
+    try prefill_dev.pre(d, &v, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
+    try gpu.mmDev(layer.moe.router, n, v.x, v.logits);
+}
+
+/// Part p's layer li after its routed experts: + the gated shared expert, the inject.
+pub fn finish(b: *BatchDev, m: *const Model, p: Part, li: usize) !void {
+    const c = &m.cfg;
+    const d = b.d;
+    var v = view(&d.pf, c, p.r0);
+    var y = v.y;
+    var shy = v.shy;
+    var sc = v.scale;
+    var Hu: u32 = @intCast(c.hidden_size);
+    var nn: u32 = @intCast(p.n);
+    var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
+    try d.gpu.launch(d.k.add_sig, grid(c.hidden_size * p.n), .{ 256, 1, 1 }, 0, &pa);
+    if (d.dfr) |f| try defer_rows.inject(f, d, c, li, v.streams, p.n);
+    try prefill_dev.inject(d, &v, c, p.n);
+}
+
+/// What part p's experts at layer li need on the host: nothing (resident, routed on the
+/// GPU), the router logits (resident), or the logits and x.
+pub const Need = enum { none, logits, both };
+
+pub fn needs(b: *BatchDev, m: *const Model, p: Part, li: usize) Need {
+    const l = layerOf(b, m, p.items, li);
+    if (!l.res) return .both;
+    return if (l.groute) .none else .logits;
+}
+
+const Layer = struct { xc: ?*xcache.XCache, res: bool, groute: bool };
+
+fn layerOf(b: *BatchDev, m: *const Model, items: []const Item, li: usize) Layer {
+    const c = &m.cfg;
+    const mo = &m.layers[li].moe;
+    // 8-bit layers are not cached (bpx.cacheable): the CPU's
+    var plain = mo.bp == null or !bpx.cacheable(mo.bp.?) or !b.d.gpu.act8 or c.hidden_size % 64 != 0;
+    var thin = false; // tracing, counting or thinning: the CPU routes
+    for (items) |it| {
+        plain = plain or it.st.bf16_experts;
+        thin = thin or route_trace.on() or it.st.trace != null or it.st.route_hist != null or it.st.min_expert_w != 0;
+    }
+    const xc = if (plain) null else b.d.xc;
+    const res = if (xc) |x| x.resident(li) else false;
+    return .{ .xc = xc, .res = res, .groute = res and !devstep.cpu_route and !thin and c.top_k <= 32 };
+}
+
+/// Host inputs already landed (ping-pong): [n][E] router logits, [n][H] x.
+pub const Host = struct { logits: []f32, x: []f32 };
+
 /// Before a stream's round with drafts: its GDN state copied in VRAM, its PLE state copied.
 fn save(b: *BatchDev, st: *const State, s: *Slot) !void {
     for (st.layers, s.gsave, s.psave, s.gdn) |*ls, g, *p, gd| {
@@ -217,15 +284,21 @@ fn save(b: *BatchDev, st: *const State, s: *Slot) !void {
     }
 }
 
-/// The PLE layer on the host rows: each stream's n-gram history and ring its own, the
-/// projections shared; a stream with drafts records each node's ring slot for keep.
-fn plePart(c: anytype, items: []const Item, ss: []const *Slot, ch: *prefill.Chunk, p: anytype, li: usize, n: usize) !void {
+/// The PLE layer on part q's rows, down to the host and back: each stream's n-gram history
+/// and ring its own, the projections shared; a stream with drafts records each node's ring
+/// slot for keep.
+fn plePart(b: *BatchDev, c: anytype, q: Part, p: anytype, li: usize) !void {
     const H = c.hidden_size;
     const H4 = H * c.hc_count;
     const E = c.ple_embed_dim;
-    for (items, ss) |it, s| ple.gatherChunk(c, it.st, p, &it.st.layers[li].ple.?, it.tokens, ch.emb[s.o * E ..][0 .. s.len * E]);
-    items[0].st.matmats(&.{ p.key, p.value }, n, ch.emb[0 .. n * E], &.{ ch.pkey[0 .. n * H4], ch.pval[0 .. n * H] });
-    for (items, ss) |it, s| {
+    const ch = &b.sc.?.ch;
+    const gpu = b.d.gpu;
+    const n = q.n;
+    const rs = view(&b.d.pf, c, q.r0).streams;
+    try gpu.get(ch.streams[q.r0 * H4 ..][0 .. n * H4], rs);
+    for (q.items, q.ss) |it, s| ple.gatherChunk(c, it.st, p, &it.st.layers[li].ple.?, it.tokens, ch.emb[s.o * E ..][0 .. s.len * E]);
+    q.items[0].st.matmats(&.{ p.key, p.value }, n, ch.emb[q.r0 * E ..][0 .. n * E], &.{ ch.pkey[q.r0 * H4 ..][0 .. n * H4], ch.pval[q.r0 * H ..][0 .. n * H] });
+    for (q.items, q.ss) |it, s| {
         const ps = &it.st.layers[li].ple.?;
         for (0..s.len) |j| ple.core(c, p, ps, row(ch.streams, s.o + j, H4), row(ch.pkey, s.o + j, H4), row(ch.pval, s.o + j, H), it.st.ple_b);
         if (s.len == 1) continue;
@@ -233,65 +306,73 @@ fn plePart(c: anytype, items: []const Item, ss: []const *Slot, ch: *prefill.Chun
         const frames = ps.ring.len / H4;
         for (0..s.len) |j| @memcpy(x.nodes[j * H4 ..][0..H4], ps.ring[(x.next + j) % frames * H4 ..][0..H4]);
     }
+    try gpu.put(rs, ch.streams[q.r0 * H4 ..][0 .. n * H4]);
 }
 
-/// The routed experts of every row into bf.y: resident layers on the GPU (routed there
+/// Part p's routed experts into its rows of bf.y: resident layers on the GPU (routed there
 /// when allowed), cached experts on the GPU, the rest on the CPU (deferring as Dev.step).
-fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usize) !void {
+/// host: its inputs already landed and its shared expert queued (ping-pong).
+pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !void {
     const c = &m.cfg;
     const d = b.d;
     const gpu = d.gpu;
-    const bf = &d.pf;
+    const n = p.n;
+    const bf = view(&d.pf, c, p.r0);
     const ch = &b.sc.?.ch;
     const H = c.hidden_size;
     const E = c.num_experts;
     const k = c.top_k;
     const mo = &m.layers[li].moe;
-    const st0 = items[0].st;
-    // 8-bit layers are not cached (bpx.cacheable): the CPU's
-    var plain = st0.bf16_experts or mo.bp == null or !bpx.cacheable(mo.bp.?) or !gpu.act8 or H % 64 != 0;
-    var thin = false; // tracing, counting or thinning: the CPU routes
-    for (items) |it| {
-        plain = plain or it.st.bf16_experts;
-        thin = thin or route_trace.on() or it.st.trace != null or it.st.route_hist != null or it.st.min_expert_w != 0;
-    }
-    const xc = if (plain) null else d.xc;
+    const st0 = p.items[0].st;
+    const l = layerOf(b, m, p.items, li);
+    const xc = l.xc;
     if (xc) |x| x.zp = bpx.zeroPoints(mo.bp.?); // this layer's format (as Dev.step)
-    const res = if (xc) |x| x.resident(li) else false;
+    const res = l.res;
     if (d.dfr) |f| f.on = false; // until split says otherwise
-    if (res and !devstep.cpu_route and !thin and k <= 32) { // nothing comes back
-        if (!devstep.serial_shared) try shared(d, bf, c, mo, n);
+    var mb = ch.mb; // this part's rows
+    mb.logits = mb.logits[p.r0 * E ..];
+    mb.sel = mb.sel[p.r0 * k ..];
+    mb.wts = mb.wts[p.r0 * k ..];
+    var xs = ch.xs[p.r0 * H ..][0 .. n * H];
+    const ys = ch.ys[p.r0 * H ..][0 .. n * H];
+    if (l.groute) { // nothing comes back
+        if (host == null and !devstep.serial_shared) try shared(d, &bf, c, mo, n);
         for (0..n) |r| {
-            const q = try rowX(b, xc.?, mo, H, r);
+            const q = try rowX(b, xc.?, mo, H, p.r0 + r);
             try xc.?.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
             try xc.?.runRouted(li, q[0], q[1], off(bf.y, r * H));
         }
         return;
     }
-    try gpu.get(ch.mb.logits[0 .. n * E], bf.logits); // the wait, then x (idle stream)
-    if (!res) try hal.Backend.download(std.mem.sliceAsBytes(ch.xs[0 .. n * H]), bf.x, gpu.stream);
-    try sharedBeside(d, bf, c, mo, n);
+    if (host) |h| {
+        mb.logits = h.logits;
+        xs = h.x;
+    } else {
+        try gpu.get(mb.logits[0 .. n * E], bf.logits); // the wait, then x (idle stream)
+        if (!res) try hal.Backend.download(std.mem.sliceAsBytes(xs), bf.x, gpu.stream);
+        try sharedBeside(d, &bf, c, mo, n);
+    }
     if (res) {
-        moe.routeBatch(c, li, &ch.mb, n);
-        @memset(ch.ys[0 .. n * H], 0);
-        try gpu.put(bf.y, ch.ys[0 .. n * H]);
+        moe.routeBatch(c, li, &mb, n);
+        @memset(ys, 0);
+        try gpu.put(bf.y, ys);
         for (0..n) |r| {
             var es: [xcache.max_hits]u32 = undefined;
-            for (ch.mb.sel[r * k ..][0..k], 0..) |e, i| es[i] = @intCast(e);
-            const q = try rowX(b, xc.?, mo, H, r);
-            try xc.?.runLayer(li, es[0..k], ch.mb.wts[r * k ..][0..k], q[0], q[1]);
+            for (mb.sel[r * k ..][0..k], 0..) |e, i| es[i] = @intCast(e);
+            const q = try rowX(b, xc.?, mo, H, p.r0 + r);
+            try xc.?.runLayer(li, es[0..k], mb.wts[r * k ..][0..k], q[0], q[1]);
             try xc.?.addInto(off(bf.y, r * H));
         }
         return;
     }
     const cached = if (xc) |x| x.quota > 0 else false;
     if (!cached) {
-        try defer_rows.routed(d.dfr, c, st0, m, li, res, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
-        return gpu.put(bf.y, ch.ys[0 .. n * H]);
+        try defer_rows.routed(d.dfr, c, st0, m, li, res, &mb, n, xs, ys);
+        return gpu.put(bf.y, ys);
     }
     // hits leave the CPU's share (weight 0 there) for the cache; misses may fill it
-    moe.routeBatch(c, li, &ch.mb, n);
-    if (d.dfr) |f| try defer_rows.split(f, m, st0, li, res, &ch.mb, n); // deferred: weight 0
+    moe.routeBatch(c, li, &mb, n);
+    if (d.dfr) |f| try defer_rows.split(f, m, st0, li, res, &mb, n); // deferred: weight 0
     const x = xc.?;
     const mh = xcache.max_hits;
     const hs = try b.gpa.alloc(u32, n * mh + n * k);
@@ -304,22 +385,22 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
     @memset(nh, 0);
     var nm: usize = 0;
     for (0..n) |r| for (0..k) |j| {
-        const e = ch.mb.sel[r * k + j];
-        if (ch.mb.wts[r * k + j] == 0) continue; // deferred
-        if (x.lookupW(li, e, ch.mb.wts[r * k + j])) |slot| {
+        const e = mb.sel[r * k + j];
+        if (mb.wts[r * k + j] == 0) continue; // deferred
+        if (x.lookupW(li, e, mb.wts[r * k + j])) |slot| {
             hs[r * mh + nh[r]] = slot;
-            hw[r * mh + nh[r]] = ch.mb.wts[r * k + j];
+            hw[r * mh + nh[r]] = mb.wts[r * k + j];
             nh[r] += 1;
-            ch.mb.wts[r * k + j] = 0;
+            mb.wts[r * k + j] = 0;
         } else {
             miss[nm] = e;
             nm += 1;
         }
     };
-    moe.batchChosen(c, st0, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
-    try gpu.put(bf.y, ch.ys[0 .. n * H]);
+    moe.batchChosen(c, st0, mo, li, &mb, n, xs, ys);
+    try gpu.put(bf.y, ys);
     for (0..n) |r| if (nh[r] > 0) {
-        const q = try rowX(b, x, mo, H, r);
+        const q = try rowX(b, x, mo, H, p.r0 + r);
         try x.run(hs[r * mh ..][0..nh[r]], hw[r * mh ..][0..nh[r]], q[0], q[1]);
         try x.addInto(off(bf.y, r * H));
     };

@@ -10,7 +10,7 @@ const Gpu = @import("gpu.zig").Gpu;
 /// Copies and stream waits, not kernels and a flag.
 pub var sync = false;
 /// Above this many floats a get takes the copy engine.
-const max_n = 1 << 14;
+pub const max_n = 1 << 14;
 
 pub const Handoff = struct {
     maps: [6]hal.HostRing = @splat(.{}),
@@ -80,6 +80,40 @@ pub const Handoff = struct {
         h.armed = false;
         h.gets += 1;
         return true;
+    }
+
+    /// Whether gets into (puts from) p take the kernels.
+    pub fn mapped(h: *const Handoff, p: []const f32) bool {
+        return h.dev(p) != null;
+    }
+
+    /// A get in two halves (batch_pp.zig): post queues the kernel that writes data, then
+    /// flag `slot` (1..15; get's is 0), and sends the segment; wait spins on that flag.
+    /// Other work may be queued between. false: not mapped.
+    pub fn post(h: *Handoff, g: *Gpu, data: []f32, d: hal.DevPtr, slot: usize) !bool {
+        std.debug.assert(slot > 0 and slot < 16);
+        const dst = h.dev(data) orelse return false;
+        const k = try h.funcs(g) orelse return false;
+        h.flagAt(slot).* = 0;
+        var src = d;
+        var out = dst;
+        var n: u32 = @intCast(data.len);
+        var fp = h.flag.dev_ptr + 4 * slot;
+        var p = [_]?*anyopaque{ &src, &out, &n, &fp };
+        try g.launch(k[0], .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, &p);
+        try g.segEnd();
+        return true;
+    }
+
+    pub fn wait(h: *Handoff, g: *Gpu, slot: usize) !void {
+        try B.waitFlag(h.flagAt(slot), g.stream);
+        g.trips += 1;
+        h.gets += 1;
+    }
+
+    fn flagAt(h: *const Handoff, i: usize) *volatile u32 {
+        const f: [*]volatile u32 = @ptrCast(@alignCast(h.flag.host_ptr.?));
+        return &f[i];
     }
 
     /// put by kernel (queued in the segment, no copy call); false: not mapped.

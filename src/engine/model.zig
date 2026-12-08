@@ -544,6 +544,7 @@ test {
     _ = @import("sensitivity.zig");
     _ = @import("batch.zig");
     _ = @import("batch_dev_test.zig");
+    _ = @import("batch_pp_test.zig");
     _ = @import("prefix_cache.zig");
     _ = @import("conv_file.zig");
     _ = Mtp;

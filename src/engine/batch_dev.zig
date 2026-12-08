@@ -63,6 +63,9 @@ pub const BatchDev = struct {
     on_host: u64 = 0, // streams that got no VRAM slot
     mirror_rows: u64 = 0, // rows whose attention ran on their mirror, or the CPU core
     cpu_rows: u64 = 0,
+    pingpong: bool = false, // rounds as two halves in turn (batch_pp.zig), ZINC_PINGPONG=1
+    pp_rounds: u64 = 0,
+    pp: @import("batch_pp.zig").Bufs = .{},
     /// VRAM left free when making a slot (the desktop, scratch).
     margin: u64 = 256 << 20,
     /// Most streams with GDN slots (tests: some streams without one).
@@ -74,7 +77,7 @@ pub const BatchDev = struct {
         const c = &m.cfg;
         const cd = 2 * c.num_k_heads * c.k_head_dim + c.num_v_heads * c.v_head_dim;
         if (d.ad) |a| a.dropMirror(); // the streams' own mirrors take its place
-        return .{ .gpa = gpa, .d = d, .slen = c.num_v_heads * c.k_head_dim * c.v_head_dim, .hlen = (c.conv_kernel - 1) * cd };
+        return .{ .gpa = gpa, .d = d, .slen = c.num_v_heads * c.k_head_dim * c.v_head_dim, .hlen = (c.conv_kernel - 1) * cd, .pingpong = std.c.getenv("ZINC_PINGPONG") != null };
     }
 
     pub fn deinit(b: *BatchDev) void {
@@ -85,6 +88,7 @@ pub const BatchDev = struct {
         b.slots.deinit(b.gpa);
         b.freeBufs();
         b.owned.deinit(b.gpa);
+        b.pp.deinit(b.d.gpu);
         b.* = undefined;
     }
 
