@@ -78,7 +78,7 @@ pub var request: ?u64 = null;
 pub var current: ?Budget = null;
 
 /// Take `--ram N` and `--lite` out of `args`, set `request`. Null: a bad value (said on `err`).
-pub fn strip(a: std.mem.Allocator, args: anytype, err: *std.Io.Writer) !?[]const []const u8 {
+pub fn strip(a: std.mem.Allocator, args: []const []const u8, err: *std.Io.Writer) !?[]const []const u8 {
     var v: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -126,9 +126,10 @@ test "budget: lite is a real plan; strip and parse" {
     const saved = request;
     defer request = saved;
     request = null;
-    const out = (try strip(t.allocator, &.{ "--ram", "12", "--port", "1" }, &w)).?;
-    defer t.allocator.free(out);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const out = (try strip(arena.allocator(), &[_][]const u8{ "--ram", "12", "--port", "1" }, &w)).?;
     try t.expectEqual(@as(usize, 2), out.len);
     try t.expectEqual(@as(?u64, 12 * GiB), request);
-    try t.expect((try strip(t.allocator, &.{"--ram"}, &w)) == null);
+    try t.expect((try strip(arena.allocator(), &[_][]const u8{"--ram"}, &w)) == null);
 }

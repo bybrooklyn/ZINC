@@ -46,7 +46,7 @@ fn run(init: std.process.Init) !u8 {
     const takes_ram = for ([_][]const u8{ "serve", "chat", "gen", "bench", "perf", "plan" }) |c| {
         if (std.mem.eql(u8, cmd, c)) break true;
     } else false;
-    const rest: []const []const u8 = if (takes_ram) (try rb.strip(arena, args[2..], stderr)) orelse {
+    const rest: []const []const u8 = if (takes_ram) (try rb.strip(arena, @ptrCast(args[2..]), stderr)) orelse {
         try stderr.flush();
         return @backingInt(zinc.config.ExitCode.usage);
     } else @ptrCast(args[2..]);
