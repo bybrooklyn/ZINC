@@ -13,6 +13,8 @@ const safetensors = @import("../pack/safetensors.zig");
 
 /// The tiny model at hidden 128, expert width 128 (whole bitplane groups), with Q4ZB experts.
 pub const Wide = struct {
+    /// Experts a token (of 8); defer_test raises it to defer up to 4.
+    pub var top_k: usize = 3;
     arena: std.heap.ArenaAllocator,
     ckpt: qwen4.Checkpoint,
     model: qwen4.Model,
@@ -24,6 +26,7 @@ pub const Wide = struct {
         const a = w.arena.allocator();
         var cfg = try std.mem.replaceOwned(u8, a, tiny.config, "\"hidden_size\": 48", "\"hidden_size\": 128");
         cfg = try std.mem.replaceOwned(u8, a, cfg, "\"moe_intermediate_size\": 20", "\"moe_intermediate_size\": 128");
+        cfg = try std.mem.replaceOwned(u8, a, cfg, "\"num_experts_per_tok\": 3", try std.fmt.allocPrint(a, "\"num_experts_per_tok\": {d}", .{top_k}));
         w.ckpt = qwen4.Checkpoint.init(gpa);
         errdefer w.ckpt.deinit();
         try w.ckpt.addSafetensors(try widen(a));

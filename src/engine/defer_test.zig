@@ -101,3 +101,31 @@ test "ZINC_DEFER_MINW and the expert cache: deferral stays deterministic" {
         try testing.expect(same(a, b) and !same(off, a));
     }
 }
+
+test "deferral's KL at k = 1..4 on the widened tiny model, 6 of 8 experts a token" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    dt.Wide.top_k = 6;
+    defer dt.Wide.top_k = 3;
+    var w: dt.Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const pool = try Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    defer dt.dfr = null;
+    const off = try dt.run(&w, gpu, pool, 0, null);
+    defer gpa.free(off);
+    var last: f64 = 0;
+    for (1..5) |k| {
+        dt.dfr = .{ .k = k };
+        const a = try dt.run(&w, gpu, pool, 0, null);
+        defer gpa.free(a);
+        const g = dt.gap(off, a);
+        std.debug.print("expert deferral, 6 of 8, k {d}: mean KL vs off {e:.3} (worst logit {e:.2})\n", .{ k, g[0], g[1] });
+        try testing.expect(g[0] > last); // each more deferred expert costs more
+        last = g[0];
+    }
+    try testing.expect(!gpu.failed);
+}
