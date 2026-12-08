@@ -1,6 +1,7 @@
 //! `zn service install|uninstall|status|print`: `zn serve` as a systemd user service.
 const std = @import("std");
 const config = @import("../config.zig");
+const resid = @import("../sys/resid.zig");
 
 const unit_name = "zn.service";
 
@@ -38,7 +39,10 @@ pub fn unitText(w: *std.Io.Writer, o: Opts) !void {
     // a path, not a command line: only specifiers need escaping
     for (o.env_file) |c| if (c == '%') try w.writeAll("%%") else try w.writeByte(c);
     // usage (1) and a missing or bad model (4) do not get better by restarting
-    try w.writeAll("\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus=1 4\nTimeoutStopSec=30\n\n[Install]\nWantedBy=default.target\n");
+    try w.writeAll("\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus=1 4\nTimeoutStopSec=30\n");
+    // a floor for the experts' pages: it holds where the slices above grant one (zn doctor)
+    const floor = resid.need(@import("../engine/placement.zig").qwen4.experts_file);
+    try w.print("MemoryMin={d}\nMemoryLow={d}\n\n[Install]\nWantedBy=default.target\n", .{ floor, floor });
 }
 
 fn systemctl(io: std.Io, a: std.mem.Allocator, args: []const []const u8) bool {
@@ -136,6 +140,7 @@ test "unit text: restart policy, journal, escaping" {
     try std.testing.expect(std.mem.indexOf(u8, t, "\nRestart=on-failure\n") != null);
     // no LimitMEMLOCK: past the user manager's hard limit systemd refuses to start the unit
     try std.testing.expect(std.mem.indexOf(u8, t, "LimitMEMLOCK") == null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\nMemoryMin=18221105152\nMemoryLow=18221105152\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "\nRestartPreventExitStatus=1 4\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "\nEnvironmentFile=-/h/.zinc/serve.env\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, t, "[Install]\nWantedBy=default.target\n"));
