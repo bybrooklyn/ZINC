@@ -44,7 +44,11 @@ class ChatStore {
 	/** the settings a turn runs with: thinking level and tools, from the composer */
 	private turnSettings() {
 		const c = settingsStore.config;
-		return { thinking: c.zincThinking ?? 'high', tools: { enabled: c.zincTools !== false, mode: c.zincToolMode ?? 'auto' } };
+		// the tools' mode is in zn's settings already; a turn takes on/off and the sampling basics
+		const sampling = Object.fromEntries(
+			['temperature', 'top_p', 'top_k', 'max_tokens'].flatMap((k) => (String(c[k] ?? '').trim() !== '' && Number.isFinite(Number(c[k])) ? [[k, Number(c[k])]] : []))
+		);
+		return { thinking: c.zincThinking ?? 'high', tools: c.zincTools !== false, ...sampling };
 	}
 
 	async sendMessage(content: string, files: ChatUploadedFile[] = []): Promise<void> {
@@ -162,6 +166,13 @@ class ChatStore {
 				path,
 				body,
 				(event, data) => {
+					// zn still runs the reply: its stored partial gives way to the replay
+					const partial = quietIfNone && conversationsStore.partialId;
+					if (partial) {
+						conversationsStore.partialId = null;
+						const i = msgs.findIndex((x) => x.id === partial);
+						if (i >= 0) msgs.splice(i, 1);
+					}
 					if (event === 'zinc') return this.onZinc(convId, m, data as ZincEvent);
 					const d = data as Delta;
 					if (d.error) throw new Error(d.error.message ?? 'server error');

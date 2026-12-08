@@ -65,13 +65,15 @@ const E = (status: number, message: string) => J({ error: { message } }, status)
 
 function sse(conv: Conv | null, user: string, wantSettings: typeof settings): Response {
 	const enc = new TextEncoder();
-	const tools = wantSettings?.tools ?? settings.tools;
+	// a turn's settings.tools is on/off (docs/29); the mode is the saved one
+	const want = (wantSettings as { tools?: unknown } | undefined)?.tools;
+	const tools = { ...settings.tools, enabled: typeof want === 'boolean' ? want : settings.tools.enabled };
 	return new Response(
 		new ReadableStream({
 			async start(ctl) {
 				const send = (data: unknown, event?: string) =>
 					ctl.enqueue(enc.encode(`${event ? `event: ${event}\n` : ''}data: ${JSON.stringify(data)}\n\n`));
-				const delta = (d: Record<string, string>) => send({ object: 'chat.completion.chunk', choices: [{ index: 0, delta: d }] });
+				const delta = (d: Record<string, string>) => send({ object: 'chat.completion.chunk', model: 'qwen3.6-35b-a3b', choices: [{ index: 0, delta: d }] });
 				const msg: Msg = { id: id(), role: 'assistant', content: '', reasoning: '', tools: [] };
 				const cid = conv?.id ?? '';
 				const steps = msg.tools as Record<string, unknown>[];
@@ -115,7 +117,7 @@ function sse(conv: Conv | null, user: string, wantSettings: typeof settings): Re
 					}
 					msg.stats = { predicted_ms: 5634, predicted_n: 160, predicted_per_second: 28.4, prompt_ms: 82, prompt_n: 42, prompt_per_second: 512.3 };
 					if (conv) send({ type: 'stored', id: msg.id, stats: msg.stats }, 'zinc');
-					send({ object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], timings: msg.stats });
+					send({ object: 'chat.completion.chunk', model: 'qwen3.6-35b-a3b', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], timings: msg.stats });
 					if (conv && !conv.title) {
 						conv.title = user.slice(0, 40) || 'New chat';
 						send({ type: 'title', title: conv.title }, 'zinc');

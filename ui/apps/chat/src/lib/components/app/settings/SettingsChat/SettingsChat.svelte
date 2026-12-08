@@ -75,6 +75,13 @@
 			type: SettingsFieldType.TEXTAREA
 		}
 	];
+	// ZInC: sent with each turn; empty leaves zn's default
+	const SAMPLING: SettingsFieldConfig[] = [
+		['temperature', 'Temperature', 'Randomness; 0 always picks the likeliest token.'],
+		['top_p', 'Top P', 'Sample from the smallest set of tokens this likely in total.'],
+		['top_k', 'Top K', 'Sample from this many likeliest tokens.'],
+		['max_tokens', 'Max reply tokens', 'Stop a reply at this length.']
+	].map(([key, label, help]) => ({ help, key, label, placeholder: 'Default', type: SettingsFieldType.INPUT }));
 	const API_KEY: SettingsFieldConfig[] = [
 		{
 			help: 'Only needed from addresses that are neither this machine nor Tailscale.',
@@ -172,6 +179,14 @@
 						<SettingsGroup sub title="System message">
 							<SettingsChatEssentials
 								fields={INSTRUCTIONS}
+								localConfig={settingsStore.config}
+								onConfigChange={handleConfigChange}
+							/>
+						</SettingsGroup>
+
+						<SettingsGroup sub title="Sampling">
+							<SettingsChatEssentials
+								fields={SAMPLING}
 								localConfig={settingsStore.config}
 								onConfigChange={handleConfigChange}
 							/>

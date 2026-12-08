@@ -19,7 +19,7 @@ export interface ZnMessage {
 	tools?: ToolStep[];
 	attachments?: { id: string; name: string; kind: string }[];
 	stats?: ChatMessageTimings;
-	/** a reply still running: the reattach stream replays it */
+	/** a reply stored while running: the reattach stream replays it, if zn still runs it */
 	streaming?: boolean;
 }
 interface ZnSummary {
@@ -34,8 +34,7 @@ const ms = (t: number | string) =>
 	typeof t === 'number' ? (t < 1e12 ? t * 1000 : t) : Date.parse(t) || Date.now();
 
 /** zn's linear messages in the shape the components read */
-export function toDbMessages(convId: string, all: ZnMessage[]): DatabaseMessage[] {
-	const list = all.filter((m) => !m.streaming);
+export function toDbMessages(convId: string, list: ZnMessage[]): DatabaseMessage[] {
 	return list.map((m, i) => ({
 		children: list[i + 1] ? [list[i + 1].id] : [],
 		content: m.content,
@@ -66,6 +65,8 @@ class ConversationsStore {
 	/** the old UI's chats in this browser, offered once for import */
 	oldChats = $state<OldChat[]>([]);
 	offerOldImport = $state(false);
+	/** the active chat's reply stored while running, until the reattach stream takes over */
+	partialId: string | null = null;
 	private initPromise: Promise<void> | null = null;
 
 	initialize(): Promise<void> {
@@ -120,6 +121,7 @@ class ConversationsStore {
 				name: c.title
 			};
 			this.activeMessages = toDbMessages(c.id, c.messages);
+			this.partialId = c.messages.findLast((m) => m.streaming)?.id ?? null;
 			return true;
 		} catch (e) {
 			console.error('Failed to load conversation:', e);
