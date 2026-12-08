@@ -162,7 +162,7 @@ const Gen = struct {
         var hook_sink = sink;
         if (sink.tick != null) lm.st.chunk_hook = .{ .ctx = @ptrCast(&hook_sink), .f = Live.ping };
         defer lm.st.chunk_hook = null;
-        var usage: engine.Session.GenerationUsage = .{};
+        var usage: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() }; // (ttft: from the step's start)
         lm.generation_usage = &usage;
         defer lm.generation_usage = null;
         var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd, .filt = .{ .stops = g.gp.stops } };
