@@ -14,6 +14,9 @@ const GiB = 1 << 30;
 pub const headroom: u64 = 700 * MiB;
 /// RAM kept free for the rest of the system.
 pub const ram_margin: u64 = 4 * GiB;
+/// Free RAM the experts' copy leaves. Smaller than ram_margin: file-mapped experts in use
+/// take the same RAM as page cache, and the copy drops the file's cached pages as it goes.
+pub const copy_margin: u64 = 2 * GiB;
 /// Fewer expert-cache slots a layer than this serve too little to pay (3-4 measured no
 /// speedup, docs/21): no cache then.
 pub const min_slots = 16;
@@ -166,7 +169,7 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
 }
 
 fn ram(p: *Plan, z: Sizes, r: u64, w: Want) void {
-    p.experts_ram = w.experts_ram orelse (z.experts_file > 0 and z.experts_file + ram_margin <= r);
+    p.experts_ram = w.experts_ram orelse (z.experts_file > 0 and z.experts_file + copy_margin <= r + ram_slack);
     const left = r -| ram_margin -| (if (p.experts_ram) z.experts_file else 0);
     // half the spare RAM, at least one working conversation, at most n of --ctx
     const one = @min(w.ctx, working) * z.conv_tok + z.conv_fixed;
@@ -204,6 +207,9 @@ pub var current: ?Plan = null;
 pub var want: Want = .{};
 /// Free RAM before the experts were attached (load.zig records it).
 pub var ram_free: ?u64 = null;
+/// Swap the experts' copy may push cold pages of other programs to: min(SwapFree,
+/// MemTotal/8) (load.zig). The copy itself can be swapped under extreme pressure.
+pub var ram_slack: u64 = 0;
 /// Bytes of the attached experts file (load.zig).
 pub var experts_file: u64 = 0;
 /// The MTP head's VRAM until it is uploaded (the cache must leave it room).
@@ -242,8 +248,17 @@ test "owner: int8 trunk, the whole mirror, no expert cache; experts copied" {
     try t.expect(p.experts_ram);
     const one = 32768 * qwen4.conv_tok + qwen4.conv_fixed;
     try t.expect(p.session_bytes > one and p.session_bytes < 3 * one); // half the spare RAM
-    // a busy day: the experts stay file-mapped
-    try t.expect(!plan(qwen4, owner_vram, 15 * GiB, .{}).experts_ram);
+    // a busy day: 12 GiB free and no swap, the experts stay file-mapped
+    try t.expect(!plan(qwen4, owner_vram, 12 * GiB, .{}).experts_ram);
+}
+
+test "experts copy: 12 GiB free on a 30 GiB box with swap still copies" {
+    defer ram_slack = 0;
+    ram_slack = @min(30 * GiB, 30 * GiB / 8); // SwapFree, MemTotal/8
+    try t.expect(plan(qwen4, owner_vram, 12 * GiB, .{}).experts_ram);
+    try t.expect(!plan(qwen4, owner_vram, 10 * GiB, .{}).experts_ram);
+    ram_slack = 0;
+    try t.expect(plan(qwen4, owner_vram, 15 * GiB, .{}).experts_ram); // 12.97 + 2 GiB
 }
 
 test "collaborator: bf16 trunk, full mirror, MTP and ~22 layers of experts in VRAM" {
@@ -309,4 +324,4 @@ test "the line names every decision" {
 }
 
 /// Said at startup, in /health and /zinc/stats when the experts are only file-mapped.
-pub const not_resident = "zn: WARNING: experts not resident (mlock failed, no RAM copy): the first token after idle will be slow (seconds); fix: raise memlock, `zn doctor` shows how";
+pub const not_resident = "zn: WARNING: experts not resident (not locked, no cgroup floor, no RAM copy): the first token after idle will be slow (seconds); `zn doctor` shows the options";

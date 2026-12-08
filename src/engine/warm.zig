@@ -5,7 +5,8 @@
 const std = @import("std");
 const linux = std.os.linux;
 
-pub const Mode = enum { copy, populate };
+/// charge: populate under a cgroup floor, making sure the pages count to our cgroup.
+pub const Mode = enum { copy, populate, charge };
 pub const Phase = enum(u8) { idle, pending, experts, done };
 
 pub var phase: std.atomic.Value(Phase) = .init(.idle);
@@ -87,7 +88,11 @@ pub fn json(a: std.mem.Allocator) ![]u8 {
 }
 
 fn run() void {
-    const ok = if (mode == .copy) swapIn(dest) else populate(dest);
+    const ok = switch (mode) {
+        .copy => swapIn(dest),
+        .populate => populate(dest),
+        .charge => charge(dest),
+    };
     const secs = @as(f64, @floatFromInt(@import("startup.zig").now() - t_start)) / 1e9;
     if (!quiet and !stopping.load(.acquire) and !@import("builtin").is_test) std.debug.print("zn: experts {s} in {d:.1}s (in the background){s}\n", .{ if (mode == .copy) "copied to RAM" else "faulted in", secs, if (ok) "" else "; some stay file-mapped" });
     phase.store(.done, .release);
@@ -186,6 +191,20 @@ fn populate(bytes: []const u8) bool {
         if (after_chunk) |f| f();
     }
     return true;
+}
+
+/// Populate, then check the pages count to our cgroup: its floor guards only those, and a
+/// page cached earlier stays charged to whoever read it first. If short, page out (pages
+/// only we map) and fault in again.
+fn charge(bytes: []const u8) bool {
+    _ = populate(bytes);
+    const g = @import("../sys/cgroup.zig").Cg.self("") orelse return true;
+    const have = g.fileCharge() orelse return true;
+    if (have >= bytes.len / 10 * 9 or stopping.load(.acquire)) return true;
+    const page = std.heap.pageSize();
+    const lo = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
+    _ = linux.madvise(@ptrFromInt(lo), @intFromPtr(bytes.ptr) + bytes.len - lo, 21); // MADV_PAGEOUT
+    return populate(bytes);
 }
 
 /// Back to idle (tests).
