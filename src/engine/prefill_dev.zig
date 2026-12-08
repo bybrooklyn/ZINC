@@ -235,7 +235,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         for (m.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
                 try gpu.get(ch.streams[0 .. n * H4], b.streams);
-                prefill.plePart(c, st, p, &ls.ple.?, &ch, chunk);
+                try plePart(c, st, d, b, p, &ls.ple.?, &ch, chunk);
                 try gpu.put(b.streams, ch.streams[0 .. n * H4]);
                 pp.mark(.ple);
             }
@@ -329,6 +329,25 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const t_fin = ttft.now();
     defer ttft.add(.finish, t_fin);
     try d.pull(st);
+}
+
+/// prefill.plePart with its two projections on the device (the tensor cores for bf16): x
+/// takes the embeddings, normed and y the keys and values (all free until pre).
+fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, ch: *prefill.Chunk, chunk: []const u32) !void {
+    const H = c.hidden_size;
+    const H4 = H * c.hc_count;
+    const E = c.ple_embed_dim;
+    const n = chunk.len;
+    if (E > H or d.gpu.find(p.key) == null or d.gpu.find(p.value) == null) return prefill.plePart(c, st, p, ps, ch, chunk);
+    const t0 = @import("gpu.zig").Gpu.now();
+    defer st.prof.ple += @import("gpu.zig").Gpu.now() - t0;
+    @import("ple.zig").gatherChunk(c, st, p, ps, chunk, ch.emb[0 .. n * E]);
+    try d.gpu.put(b.x, ch.emb[0 .. n * E]);
+    try d.gpu.mmDevEach(&.{ p.key, p.value }, n, b.x, &.{ b.normed, b.y });
+    try d.gpu.get(ch.pkey[0 .. n * H4], b.normed);
+    try d.gpu.get(ch.pval[0 .. n * H], b.y);
+    const row = prefill.row;
+    for (0..n) |t| @import("ple.zig").core(c, p, ps, row(ch.streams, t, H4), row(ch.pkey, t, H4), row(ch.pval, t, H), st.ple_b);
 }
 
 /// Groups and attention of a chunk prepared (queries on the GPU, qprep): groups picked on
