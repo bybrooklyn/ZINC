@@ -27,36 +27,6 @@ export const THEME_COLORS = {
 	}
 } as const;
 
-export const PWA_MANIFEST = {
-	background_color: THEME_COLORS.BACKGROUND_LIGHT,
-	description: 'Local AI chat interface powered by llama.cpp',
-	display: 'standalone' as const,
-	icons: [
-		{ sizes: '64x64', src: 'pwa-64x64.png', type: 'image/png' },
-		{ sizes: '192x192', src: 'pwa-192x192.png', type: 'image/png' },
-		{ purpose: 'any' as const, sizes: '512x512', src: 'pwa-512x512.png', type: 'image/png' },
-		{
-			purpose: 'maskable' as const,
-			sizes: '512x512',
-			src: 'maskable-icon-512x512.png',
-			type: 'image/png'
-		}
-	],
-	lang: 'en',
-	name: APP_NAME,
-	scope: './',
-	short_name: APP_NAME,
-	start_url: './',
-	theme_color: THEME_COLORS.BACKGROUND_LIGHT
-};
-
-/** PWA_MANIFEST with the name a build sets (VITE_PUBLIC_APP_NAME) */
-export function pwaManifest(env: Record<string, string | undefined>) {
-	const name = env.VITE_PUBLIC_APP_NAME || PWA_MANIFEST.name;
-
-	return { ...PWA_MANIFEST, name, short_name: name };
-}
-
 export const BUILD_CONFIG = {
 	GUIDE_COMMENT: `
 <!--

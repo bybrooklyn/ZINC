@@ -4,7 +4,6 @@ export * from './storage.constants';
 export * from './icons.constants';
 export * from './attachment-menu.constants';
 export * from './auto-scroll.constants';
-export * from './tool-ui.constants';
 export * from './chat-form.constants';
 export * from './code-block.constants';
 export * from './css-classes.constants';

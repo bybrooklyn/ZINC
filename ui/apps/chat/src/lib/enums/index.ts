@@ -7,4 +7,4 @@ export { ServerRole, ServerModelSource, ServerModelStatus, ServerModelsSseEventT
 export { ParameterSource, SettingsFieldType, SettingsPlatform, SyncableParameterType } from './settings.enums';
 export { ColorMode, MenuKind, MouseButton, PointerType, ScrollCarouselVariant, SidebarAction, TooltipSide, UrlProtocol } from './ui.enums';
 export { KeyboardKey } from './keyboard.enums';
-export { BackgroundTaskStatus, BackgroundTasksServerEvent, BuiltInTool, ToolSource } from './tools.enums';
+export { ToolSource } from './tools.enums';

@@ -9,8 +9,6 @@ import type {
 	ServerRole
 } from '#lib/enums/index.ts';
 
-export type ApiModelLoadStage = 'text_model' | 'spec_model' | 'mmproj_model';
-
 export interface ApiChatCompletionToolCallFunctionDelta {
 	name?: string;
 	arguments?: string;

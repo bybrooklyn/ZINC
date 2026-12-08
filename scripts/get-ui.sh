@@ -36,7 +36,7 @@ trap 'rm -rf -- "$shim"; if [[ -n "$staging" ]]; then rm -rf -- "$staging"; fi' 
 ln -s "$bun" "$shim/node"
 export PATH="$shim:$PATH"
 
-for package in lib/ui apps/chat; do
+for package in apps/chat; do
     # install again only when the lock file changed
     dir="$ui/$package"
     lock=$(sha1sum "$dir/bun.lock" | cut -d' ' -f1)
