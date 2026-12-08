@@ -441,3 +441,15 @@ test "zir: --ple-codec q4g32 stores rowq rows a Table reads back" {
         tab.row(rows - 1, &row);
     }
 }
+
+// testdata/v1_manifest.json: this fixture's manifest from the builder before stage 3
+test "zir: legacy options still give the stage-2 manifest byte for byte, and it parses" {
+    var f = try fixture();
+    defer f.deinit();
+    _ = try zb.build(testing.io, testing.allocator, &f.opts, null);
+    const m = try std.Io.Dir.cwd().readFileAlloc(testing.io, f.path("pkg/manifest.json"), f.arena.allocator(), .unlimited);
+    const old = @embedFile("testdata/v1_manifest.json");
+    try testing.expectEqualStrings(old, m);
+    const p = try mf.parse(testing.allocator, old);
+    p.deinit();
+}

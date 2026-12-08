@@ -1,0 +1,415 @@
+{
+ "format": "zir",
+ "schema": 1,
+ "arch": "qwen4_moe",
+ "provenance": {
+  "upstream_repo": "Qwen/Qwen4-35B-A3B",
+  "upstream_revision": "0123456789abcdef0123456789abcdef01234567",
+  "license": "Apache-2.0",
+  "notice": "Derived from the upstream model named above, licensed under the Apache License 2.0; its LICENSE and NOTICE files ship in the config component when upstream has them. Modified: quantized by zinc (see 'modified'). Not endorsed by the original publisher.",
+  "modified": "trunk and lm_head int8 rows, routed experts Q4ZB bitplanes",
+  "converter": "zn zir build"
+ },
+ "requires": [
+  "arch.qwen4_moe",
+  "experts.q4zb1",
+  "codec.raw",
+  "codec.q8r64"
+ ],
+ "shards": [
+  {
+   "sha256": "04eea8ee8abaa505caaad6e56c9c351e7ed1040c889c46bdaa19131508b3d940",
+   "bytes": 1682
+  },
+  {
+   "sha256": "1cbdb617a5edf4b710a3529b18649c9da31409592ccdf03b45584e3cffcef9fe",
+   "bytes": 78
+  },
+  {
+   "sha256": "46bde545043ead36384054dc64dbe1b9ac48b84deaeec1281d803417574bed6b",
+   "bytes": 2048
+  },
+  {
+   "sha256": "c5c130aaffd26cb3da942e2676400acf99f2953f9817f138e2df9433803ac577",
+   "bytes": 1688
+  },
+  {
+   "sha256": "cbf2c04e1542120f9d572a9e1e267179513cc6741973ae8ac40f09c43e8d44ae",
+   "bytes": 1152
+  },
+  {
+   "sha256": "f7161b846c419d586984c3eddb30805ed3804692718b8cdfff9d53f78a45a341",
+   "bytes": 76800
+  },
+  {
+   "sha256": "4a8442ddc1d891a1e1d10981463bccbb3df11c131e11850f10dfd0a3edd408ca",
+   "bytes": 51200
+  },
+  {
+   "sha256": "d14b874c2013aac961da36481c6dd7ccb95272afb3f3b59bb603c25fe0be3f0f",
+   "bytes": 65536
+  },
+  {
+   "sha256": "a949d8516abc9847c7883b599501e212eb4d1136bbece2b533cb3e368371fdd2",
+   "bytes": 65536
+  },
+  {
+   "sha256": "674017e0987602e25c58a6feac9c2f88368073719656da7d3740c3e2a33451cc",
+   "bytes": 65536
+  },
+  {
+   "sha256": "8024cfb8b118095867f7fab29428ab7a460aded688b304c943abd06f9cad19f1",
+   "bytes": 65536
+  },
+  {
+   "sha256": "f07bb40a1f2c071e9fb063e4b6e2c692335844c93062c085d0000f3eae939224",
+   "bytes": 65536
+  },
+  {
+   "sha256": "4aaf04dcdbba55ed9340c2e8602ee80bec0dcf032998d536a8cf7df20589060c",
+   "bytes": 65536
+  },
+  {
+   "sha256": "b65ae5b98cbfc19df44e3b53a88224bb4d0171c52f312111b53db2cb646a103a",
+   "bytes": 35840
+  },
+  {
+   "sha256": "b1f35320a8e32c0a086fb1c0476ba253da59e9dc1f014734b1969b4fee3c7594",
+   "bytes": 1024
+  },
+  {
+   "sha256": "d0f0b1ecb4f5613af86a72f5b8d11ed7f1231df50c7b3d06fc73f197913bdd92",
+   "bytes": 256
+  }
+ ],
+ "components": [
+  {
+   "name": "config",
+   "optional": false,
+   "entries": [
+    {
+     "name": "config.json",
+     "kind": "file",
+     "exact": false,
+     "parts": [
+      {
+       "shard": 0,
+       "offset": 0,
+       "bytes": 1659
+      }
+     ]
+    },
+    {
+     "name": "LICENSE",
+     "kind": "file",
+     "exact": false,
+     "parts": [
+      {
+       "shard": 0,
+       "offset": 1664,
+       "bytes": 18
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "tokenizer",
+   "optional": false,
+   "entries": [
+    {
+     "name": "tokenizer.json",
+     "kind": "file",
+     "exact": false,
+     "parts": [
+      {
+       "shard": 1,
+       "offset": 0,
+       "bytes": 12
+      }
+     ]
+    },
+    {
+     "name": "chat_template.jinja",
+     "kind": "file",
+     "exact": false,
+     "parts": [
+      {
+       "shard": 1,
+       "offset": 64,
+       "bytes": 14
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "embed",
+   "optional": false,
+   "entries": [
+    {
+     "name": "model.language_model.embed_tokens.weight",
+     "kind": "tensor",
+     "dtype": "bf16",
+     "shape": [
+      8,
+      128
+     ],
+     "codec": "raw",
+     "exact": false,
+     "parts": [
+      {
+       "shard": 2,
+       "offset": 0,
+       "bytes": 2048
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "trunk",
+   "optional": false,
+   "entries": [
+    {
+     "name": "model.language_model.layers.0.linear_attn.A_log",
+     "kind": "tensor",
+     "dtype": "bf16",
+     "shape": [
+      4
+     ],
+     "codec": "raw",
+     "exact": false,
+     "parts": [
+      {
+       "shard": 3,
+       "offset": 0,
+       "bytes": 8
+      }
+     ]
+    },
+    {
+     "name": "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+     "kind": "tensor",
+     "dtype": "bf16",
+     "shape": [
+      4,
+      128
+     ],
+     "codec": "q8r64",
+     "exact": false,
+     "parts": [
+      {
+       "shard": 3,
+       "offset": 64,
+       "bytes": 576
+      }
+     ]
+    },
+    {
+     "name": "model.language_model.layers.0.mlp.gate.weight",
+     "kind": "tensor",
+     "dtype": "bf16",
+     "shape": [
+      4,
+      128
+     ],
+     "codec": "raw",
+     "exact": true,
+     "parts": [
+      {
+       "shard": 3,
+       "offset": 640,
+       "bytes": 1024
+      }
+     ]
+    },
+    {
+     "name": "model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
+     "kind": "tensor",
+     "dtype": "i64",
+     "shape": [
+      3
+     ],
+     "codec": "raw",
+     "exact": false,
+     "parts": [
+      {
+       "shard": 3,
+       "offset": 1664,
+       "bytes": 24
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "lm_head",
+   "optional": false,
+   "entries": [
+    {
+     "name": "lm_head.weight",
+     "kind": "tensor",
+     "dtype": "bf16",
+     "shape": [
+      8,
+      128
+     ],
+     "codec": "q8r64",
+     "exact": false,
+     "parts": [
+      {
+       "shard": 4,
+       "offset": 0,
+       "bytes": 1152
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "ple",
+   "optional": false,
+   "entries": [
+    {
+     "name": "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+     "kind": "tensor",
+     "dtype": "bf16",
+     "shape": [
+      300,
+      128
+     ],
+     "codec": "raw",
+     "exact": false,
+     "parts": [
+      {
+       "shard": 5,
+       "offset": 0,
+       "bytes": 76800
+      }
+     ]
+    },
+    {
+     "name": "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight",
+     "kind": "tensor",
+     "dtype": "bf16",
+     "shape": [
+      200,
+      128
+     ],
+     "codec": "raw",
+     "exact": false,
+     "parts": [
+      {
+       "shard": 6,
+       "offset": 0,
+       "bytes": 51200
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "experts",
+   "optional": false,
+   "entries": [
+    {
+     "name": "experts",
+     "kind": "q4zb",
+     "exact": false,
+     "q4zb": {
+      "layers": 5,
+      "experts": 4,
+      "hidden": 128,
+      "inter": 128,
+      "fingerprint": "a4b35ad212f2281e"
+     },
+     "parts": [
+      {
+       "shard": 7,
+       "offset": 0,
+       "bytes": 65536
+      },
+      {
+       "shard": 8,
+       "offset": 0,
+       "bytes": 65536
+      },
+      {
+       "shard": 9,
+       "offset": 0,
+       "bytes": 65536
+      },
+      {
+       "shard": 10,
+       "offset": 0,
+       "bytes": 65536
+      },
+      {
+       "shard": 11,
+       "offset": 0,
+       "bytes": 65536
+      },
+      {
+       "shard": 12,
+       "offset": 0,
+       "bytes": 65536
+      },
+      {
+       "shard": 13,
+       "offset": 0,
+       "bytes": 35840
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "mtp",
+   "optional": true,
+   "entries": [
+    {
+     "name": "mtp.fc_hidden.weight",
+     "kind": "tensor",
+     "dtype": "bf16",
+     "shape": [
+      4,
+      128
+     ],
+     "codec": "raw",
+     "exact": false,
+     "parts": [
+      {
+       "shard": 14,
+       "offset": 0,
+       "bytes": 1024
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "vision",
+   "optional": true,
+   "entries": [
+    {
+     "name": "model.visual.blocks.0.norm1.weight",
+     "kind": "tensor",
+     "dtype": "bf16",
+     "shape": [
+      128
+     ],
+     "codec": "raw",
+     "exact": false,
+     "parts": [
+      {
+       "shard": 15,
+       "offset": 0,
+       "bytes": 256
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
