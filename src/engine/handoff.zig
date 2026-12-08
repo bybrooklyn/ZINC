@@ -44,7 +44,7 @@ pub const Handoff = struct {
 
     /// The device address of host floats `p` if a mapped ring holds them.
     fn dev(h: *const Handoff, p: []const f32) ?hal.DevPtr {
-        if (sync or p.len == 0 or p.len > max_n) return null;
+        if (sync or hal.metal or p.len == 0 or p.len > max_n) return null;
         const a = @intFromPtr(p.ptr);
         for (h.maps) |m| {
             const b = @intFromPtr(m.host_ptr orelse continue);

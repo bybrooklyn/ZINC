@@ -66,7 +66,7 @@ pub fn overdue() bool {
 pub fn install() !void {
     // once per process (a forked child has no watchdog thread of its own yet)
     if (owner != c.getpid()) {
-        if (c.pipe2(&pipe_fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return error.PipeFailed;
+        try openPipe();
         (try std.Thread.spawn(.{}, watch, .{})).detach();
         owner = c.getpid();
     }
@@ -74,6 +74,18 @@ pub fn install() !void {
 }
 
 var owner: c.pid_t = 0;
+
+fn openPipe() !void {
+    if (@import("builtin").os.tag == .linux) {
+        if (c.pipe2(&pipe_fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return error.PipeFailed;
+        return;
+    }
+    if (c.pipe(&pipe_fds) != 0) return error.PipeFailed; // macOS: no pipe2
+    for (pipe_fds) |p| {
+        _ = c.fcntl(p, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        _ = c.fcntl(p, c.F.SETFL, c.fcntl(p, c.F.GETFL) | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+    }
+}
 
 /// Back to the default action (the process dies on the next signal).
 pub fn uninstall() void {

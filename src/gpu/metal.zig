@@ -98,6 +98,10 @@ pub const Backend = struct {
     pub fn syncStream(s: Stream) !void {
         if (!zinc_mtl_stream_sync(s)) return error.GpuSyncFailed;
     }
+    /// The flag is set once s drains (handoff.zig takes copies on Metal).
+    pub fn waitFlag(_: *const volatile u32, s: Stream) !void {
+        try syncStream(s);
+    }
     pub fn createEvent() Event {
         return zinc_mtl_event_create();
     }
