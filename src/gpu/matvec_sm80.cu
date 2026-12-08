@@ -150,3 +150,130 @@ extern "C" __global__ void __launch_bounds__(256) mm_q8q8_tc80s(const unsigned c
     gemm80<64, 128, 3, 2>(w, xq, xs, y, rows, cols, n);
 }
 
+// ---- prefill attention (pf_attn.zig) on f16 mma m16n8k16 ----
+
+// BF16 to F16 in place (pf_attn's device K/V for k_pf_attend_tc), saturated
+extern "C" __global__ void k_bf16_f16(unsigned short *p, unsigned long long n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) p[i] = __half_as_ushort(__float2half_rn(fminf(fmaxf(__uint_as_float((unsigned)p[i] << 16), -65504.f), 65504.f)));
+}
+
+__device__ __forceinline__ void ldsm4t(unsigned *r, const void *p) {
+    unsigned s = (unsigned)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+// rows 8-15 of A zero
+__device__ __forceinline__ void mma16816(float *d, unsigned a0, unsigned a2, unsigned b0, unsigned b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ unsigned h2(float a, float b) {
+    __half2 v = __floats2half2_rn(a, b);
+    return *(unsigned *)&v;
+}
+
+#define PA_K 16 // keys a tile
+// a K or V row of 256 halves: 32 chunks of 16 bytes, chunk c of row r at c ^ (r & 7)
+__device__ __forceinline__ unsigned paOff(unsigned r, unsigned c) { return r * 512 + ((c ^ (r & 7)) << 4); }
+
+// k_pf_attend (matvec.cu) for 8 query heads a KV head and hd 256 on the tensor cores: block
+// (token t, KV head g), 4 warps; the heads are rows 0-7 of an m16 tile. Warp w takes dims
+// 64w..64w+63: its part of S = Q K^T over a 16-key tile, summed across warps in shared
+// memory, the online softmax (each warp the same), its dims of O += P V. Q and P in F16, K
+// and V F16 rows (k_bf16_f16), F32 sums. Tiles through cp.async, two stages.
+extern "C" __global__ void __launch_bounds__(128) k_pf_attend_tc(const float *q, const float *gate,
+    const unsigned short *K, const unsigned short *V, const unsigned *sel, float *out, unsigned p0,
+    unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, float scale) {
+    __shared__ __align__(16) unsigned char sk[2][PA_K * 512], sv[2][PA_K * 512];
+    __shared__ float ss[4][32][9];
+    unsigned t = blockIdx.x, g = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    unsigned r = lane >> 2, c = lane & 3, kvd = nkv * 256;
+    unsigned n_tok = p0 + t + 1, ng = n_tok / gsz, ns = min(ng, kb), ts = ng * gsz, nsg = ns * gsz;
+    unsigned nvis = nsg + n_tok - ts, tiles = (nvis + PA_K - 1) / PA_K;
+    const unsigned *st = sel + (size_t)t * kb;
+    // Q row r (head 8g + r), this warp's dims, scale and log2(e) folded in (exp2 below)
+    const float *qr = q + ((size_t)t * nh + g * 8 + r) * 256 + 64 * w;
+    float qs = scale * 1.4426950408889634f;
+    unsigned fq[4][2];
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        fq[k][0] = h2(qr[16 * k + 2 * c] * qs, qr[16 * k + 2 * c + 1] * qs);
+        fq[k][1] = h2(qr[16 * k + 8 + 2 * c] * qs, qr[16 * k + 9 + 2 * c] * qs);
+    }
+    auto load = [&](unsigned tile, int s) { // a warp a key row of 512 bytes
+#pragma unroll
+        for (int i = 0; i < PA_K * 32 / 128; i++) {
+            unsigned e = tid + 128 * i, kr = e >> 5, ch = e & 31, j = tile * PA_K + kr;
+            bool ok = j < nvis;
+            unsigned row = ok ? (j < nsg ? st[j / gsz] * gsz + j % gsz : ts + j - nsg) : 0;
+            size_t o = (size_t)row * kvd + g * 256 + ch * 8;
+            cpa16(sk[s] + paOff(kr, ch), K + o, ok);
+            cpa16(sv[s] + paOff(kr, ch), V + o, ok);
+        }
+    };
+    float o[8][4], m = -INFINITY, l = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
+    load(0, 0);
+    cpaCommit();
+    // ldmatrix lanes: K key l%8 + 8(l/16), chunk + (l/8)&1; V (trans) key l%8 + 8((l/8)&1), chunk + l/16
+    unsigned kk = (lane & 7) + 8 * (lane >> 4), kc = (lane >> 3) & 1;
+    unsigned vk = (lane & 7) + 8 * ((lane >> 3) & 1), vc = lane >> 4;
+    for (unsigned i = 0; i < tiles; i++) {
+        int s = i & 1;
+        if (i + 1 < tiles) load(i + 1, s ^ 1);
+        cpaCommit();
+        cpaWait<1>();
+        __syncthreads();
+        float sp[2][4] = {};
+#pragma unroll
+        for (int k = 0; k < 4; k++) { // keys 0-7 and 8-15 over dims 64w + 16k
+            unsigned b[4];
+            ldsm4(b, sk[s] + paOff(kk, 8 * w + 2 * k + kc));
+            mma16816(sp[0], fq[k][0], fq[k][1], b[0], b[1]);
+            mma16816(sp[1], fq[k][0], fq[k][1], b[2], b[3]);
+        }
+#pragma unroll
+        for (int e = 0; e < 4; e++) ss[w][lane][e] = sp[0][e], ss[w][lane][4 + e] = sp[1][e];
+        __syncthreads();
+        // row r's keys 2c, 2c+1, 8+2c, 9+2c: the P fragment's
+        float sc[4], p[4], ps = 0.f;
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            int x = (e >> 1) * 4 + (e & 1);
+            float v = ss[0][lane][x] + ss[1][lane][x] + ss[2][lane][x] + ss[3][lane][x];
+            sc[e] = i * PA_K + 8 * (e >> 1) + 2 * c + (e & 1) < nvis ? v : -INFINITY;
+        }
+        float mt = fmaxf(fmaxf(sc[0], sc[1]), fmaxf(sc[2], sc[3]));
+        mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, 1));
+        mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, 2));
+        float mn = fmaxf(m, mt), cr = exp2f(m - mn);
+#pragma unroll
+        for (int e = 0; e < 4; e++) ps += p[e] = exp2f(sc[e] - mn);
+        ps += __shfl_xor_sync(0xffffffffu, ps, 1);
+        ps += __shfl_xor_sync(0xffffffffu, ps, 2);
+        l = l * cr + ps;
+        m = mn;
+        unsigned pa0 = h2(p[0], p[1]), pa2 = h2(p[2], p[3]);
+#pragma unroll
+        for (int j = 0; j < 8; j += 2) { // dims 64w + 8j: two n-tiles a ldmatrix
+            unsigned b[4];
+            ldsm4t(b, sv[s] + paOff(vk, 8 * w + j + vc));
+#pragma unroll
+            for (int e = 0; e < 4; e++) o[j][e] *= cr, o[j + 1][e] *= cr;
+            mma16816(o[j], pa0, pa2, b[0], b[1]);
+            mma16816(o[j + 1], pa0, pa2, b[2], b[3]);
+        }
+        __syncthreads();
+    }
+    size_t ob = ((size_t)t * nh + g * 8 + r) * 256 + 64 * w + 2 * c; // O row r: dims 8j + 2c, +1
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            size_t i = ob + 8 * j + e;
+            out[i] = o[j][e] / l * (1.f / (1.f + expf(-gate[i])));
+        }
+}
+

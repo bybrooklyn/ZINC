@@ -71,7 +71,9 @@ test "GPU prefill attention matches the CPU's, real shape, groups and open tails
         attn.attend(attn.Paged(u16), kv, &c, null, sel[t * kb ..][0..ns], n_tok, ts, q[t * qd ..][0..qd], w[0 .. 16 * n_vis], n_vis, &want);
         for (want, got[t * qd ..][0..qd], q[(n + t) * qd ..][0..qd]) |a, b, g| worst = @max(worst, @abs(a * sigmoid(g) - b));
     }
-    try testing.expect(worst < 1e-5);
+    // F16 Q, P, K and V on the tensor cores; F32 dots otherwise
+    if (x.ftc != null) std.debug.print("TC prefill attention vs the CPU's: worst {e:.2}\n", .{worst});
+    try testing.expect(worst < @as(f32, if (x.ftc != null) 2e-4 else 1e-5));
     // in two parts (prefill_dev.attnParts): the same floats
     const parts = try gpa.alloc(f32, n * qd);
     defer gpa.free(parts);

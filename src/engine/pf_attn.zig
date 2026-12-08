@@ -1,4 +1,5 @@
-//! Prefill attention on the GPU (matvec.cu k_pf_attend). Queries are normed and roped here
+//! Prefill attention on the GPU (matvec.cu k_pf_attend; k_pf_attend_tc on cc 8.0+, F16 on
+//! the tensor cores, its K/V kept F16 on the device). Queries are normed and roped here
 //! (qprep); the CPU keeps K's norms and rope, the cache rows and the group keys
 //! (attn.chunkPrep); the indexer's selection runs here too (select: the CPU's groups,
 //! k_pf_score's sums are its own; ZINC_PF_GSEL=0 picks them on the CPU);
@@ -28,6 +29,8 @@ pub const PfAttn = struct {
     qd: Ptr = 0, // [n][q_dim] queries, then [n][q_dim] gates
     sd: Ptr = 0, // [n][kb] groups
     f: hal.Func = null,
+    ftc: hal.Func = null, // k_pf_attend_tc (cc 8.0+), K/V F16 on the device then
+    cvt: hal.Func = null, // k_bf16_f16
     fq: hal.Func = null, // k_pf_qprep
     tab: Ptr = 0, // [n][rot] cos | sin, for qprep
     nrm: Ptr = 0, // q's norm weights
@@ -106,6 +109,10 @@ pub const PfAttn = struct {
         x.qd = try B.alloc(n * 8 * c.num_heads * c.head_dim);
         x.sd = try B.alloc(n * 4 * x.kb);
         x.f = try gpu.func("k_pf_attend");
+        if (rep == 8 and c.head_dim == 256 and tcOn()) if (try gpu.func80("k_pf_attend_tc")) |f| {
+            x.ftc = f;
+            x.cvt = (try gpu.func80("k_bf16_f16")).?;
+        };
         x.fq = try gpu.func("k_pf_qprep");
         x.tab = try B.alloc(n * 4 * c.rotary_dim);
         x.nrm = try B.alloc(4 * c.head_dim);
@@ -209,6 +216,12 @@ pub const PfAttn = struct {
         try up(x.gpu, x.kv[2 * ix], &as.k, from, p0 + n);
         try up(x.gpu, x.kv[2 * ix + 1], &as.v, from, p0 + n);
         x.have[ix] = p0 + n;
+        if (x.cvt != null) for ([_]Ptr{ x.kv[2 * ix], x.kv[2 * ix + 1] }) |d| { // F16 for the TC attend
+            var p = d + from * as.k.row_bytes;
+            var cnt: u64 = (p0 + n - from) * as.k.row_bytes / 2;
+            var pa = [_]?*anyopaque{ &p, &cnt };
+            try x.gpu.launch(x.cvt, .{ @intCast((cnt + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &pa);
+        };
         const rb = as.k.row_bytes;
         @memcpy(x.last[2 * ix * rb ..][0..rb], as.k.row(p0 + n - 1));
         @memcpy(x.last[(2 * ix + 1) * rb ..][0..rb], as.v.row(p0 + n - 1));
@@ -306,7 +319,14 @@ pub const PfAttn = struct {
         var kb = x.kb;
         var scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(x.hd)));
         var p = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &ps, &po, &first, &nh, &nkv, &hd, &gsz, &kb, &scale };
+        if (x.ftc) |f| return gpu.launch(f, .{ @intCast(n), x.nkv, 1 }, .{ 128, 1, 1 }, 0, &p);
         try gpu.launch(x.f, .{ @intCast(n), x.nkv, 1 }, .{ 32 * (x.nh / x.nkv), 1, 1 }, 0, &p);
+    }
+
+    /// Whether attend may take the tensor cores (ZINC_PF_TC=0 or ZINC_NO_TC=1: F32 dots).
+    fn tcOn() bool {
+        if (@import("gpu.zig").tc_off) return false;
+        return if (std.c.getenv("ZINC_PF_TC")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
     }
 };
 
