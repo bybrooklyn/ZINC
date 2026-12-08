@@ -4,6 +4,7 @@ const B = hal.Backend;
 const Mat = @import("mat.zig").Mat;
 const diag = @import("diag.zig");
 const tcache = @import("trunk_cache.zig");
+const spec = @import("mv_spec.zig");
 
 /// The kernels: PTX, or MSL on Apple GPUs (the same names and parameters).
 const ptx: [:0]const u8 = if (hal.metal) @import("../gpu/metal.zig").source else @embedFile("../gpu/matvec.ptx");
@@ -110,6 +111,7 @@ pub const Gpu = struct {
     waiting: bool = false, // segEnd called by get (profiles tell such segments apart)
     k_spin: hal.Func = null,
     hand: handoff.Handoff = .{}, // gets and puts by kernel (handoff.zig)
+    spec: spec.Table = .{}, // matvecs built for the model's widths (mv_spec.zig)
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
@@ -155,6 +157,8 @@ pub const Gpu = struct {
         }
         self.q8 = .{ try self.func("mv_warp_q8"), try self.func("mv_block_q8"), try self.func("mm_q8") };
         self.q8g = .{ try self.func("mv_warp_q8g"), try self.func("mv_block_q8g"), try self.func("mm_q8g") };
+        self.spec.off = if (std.c.getenv("ZINC_SPEC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        self.loadTune();
         return self;
     }
 
@@ -177,9 +181,34 @@ pub const Gpu = struct {
         return !hal.metal and self.src.ptr == ptx.ptr;
     }
 
+    /// zn tune's picks for this GPU, driver and PTX (none in tests).
+    fn loadTune(self: *Gpu) void {
+        if (@import("builtin").is_test) return;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const p = self.tunePath(&buf) catch return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const text = std.Io.Dir.cwd().readFileAlloc(io, p, self.gpa, .limited(1 << 20)) catch return;
+        defer self.gpa.free(text);
+        self.spec.parse(self.gpa, text) catch {};
+    }
+
+    /// Where zn tune keeps this machine's picks.
+    pub fn tunePath(self: *const Gpu, buf: []u8) ![]u8 {
+        const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const d = B.info() orelse return error.NoGpu;
+        return spec.path(buf, home, @import("../config.zig").dataDirName(io, home), d.nameSlice(), self.src);
+    }
+
+    /// A specialized kernel for this shape, null for the generic one (spec.Table.pick).
+    pub fn specFor(self: *Gpu, fmt: spec.Fmt, rows: usize, cols: usize) !?spec.Pick {
+        return self.spec.pick(self.gpa, .{ .fmt = fmt, .rows = @intCast(rows), .cols = @intCast(cols) }, self, func);
+    }
+
     pub fn deinit(self: *Gpu) void {
         prof.report();
         self.hand.deinit();
+        self.spec.deinit(self.gpa);
         B.free(self.bq); // (0 is a no-op)
         B.free(self.bs);
         if (prof.on) for (self.xslots[0..self.n_xslots]) |x| std.debug.print("xslot cols {d}\n", .{x.cols});
@@ -653,8 +682,13 @@ pub const Gpu = struct {
 
     /// Queue a 500 us spin so the launches after it queue up behind it (ZINC_GPU_PROF=1).
     fn spin(self: *Gpu) !void {
+        return self.spinNs(500_000);
+    }
+
+    /// Queue an ns-long spin (launches after it queue behind it: zn tune times them so).
+    pub fn spinNs(self: *Gpu, ns_: u64) !void {
         if (self.k_spin == null) self.k_spin = try self.func("k_spin");
-        var ns: u64 = 500_000;
+        var ns = ns_;
         var p = [_]?*anyopaque{&ns};
         try B.launch(self.k_spin, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, self.stream, &p);
         prof.primed = true;
@@ -794,6 +828,10 @@ pub const Gpu = struct {
         var rows: u32 = @intCast(rows_n);
         var cols: u32 = @intCast(cols_n);
         var params = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols };
+        if (try self.specFor(.q8q8, rows_n, cols_n)) |k| {
+            const sh = spec.shape(rows_n, k.t);
+            return self.launch(k.f, sh.grid, sh.block, 0, params[0..5]);
+        }
         if (rows_n >= warp_rows_min) return self.launch((try self.act8Funcs())[1], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
         return self.launch((try self.act8Funcs())[2], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
     }
@@ -826,6 +864,11 @@ pub const Gpu = struct {
         var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &gl };
         const f = self.funcs(w, enc);
         const np: usize = if (w.q8 and w.gl != 6) 6 else 5;
+        const sf: ?spec.Fmt = if (w.q8) (if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
+        if (sf) |fmt| if (try self.specFor(fmt, rows_n, cols_n)) |k| {
+            const sh = spec.shape(rows_n, k.t);
+            return self.launch(k.f, sh.grid, sh.block, 0, params[0..4]);
+        };
         if (rows_n >= warp_rows_min) {
             try self.launch(f[0], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, params[0..np]);
         } else {

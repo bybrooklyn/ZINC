@@ -264,12 +264,14 @@ pub fn build(b: *std.Build) void {
     // The PTX is committed so building needs no CUDA toolkit; this regenerates it.
     const nvcc = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_75", "-O3" });
     nvcc.addFileArg(b.path("src/gpu/matvec.cu"));
+    nvcc.addFileInput(b.path("src/gpu/mv_spec.cuh"));
     nvcc.addArgs(&.{ "-o", "src/gpu/matvec.ptx" });
     // compute_61 (Pascal) and PTX ISA 6.4 for old drivers: CUDA 13 nvcc dropped sm_61, clang has it
     const env = b.graph.environ_map;
     const clang = b.addSystemCommand(&.{ env.get("CLANG") orelse "clang++", "-x", "cuda", "--cuda-device-only", "--cuda-gpu-arch=sm_61", "--cuda-feature=+ptx64", "-O3", "-S", "-Wno-unknown-cuda-version" });
     clang.addArg(b.fmt("--cuda-path={s}", .{env.get("CUDA_PATH") orelse "/opt/cuda"}));
     clang.addFileArg(b.path("src/gpu/matvec.cu"));
+    clang.addFileInput(b.path("src/gpu/mv_spec.cuh"));
     clang.addArgs(&.{ "-o", "src/gpu/matvec_sm61.ptx" });
     const ptx = b.step("ptx", "Rebuild src/gpu/matvec.ptx (nvcc; NVCC=path) and matvec_sm61.ptx (clang++; CLANG, CUDA_PATH)");
     ptx.dependOn(&nvcc.step);

@@ -529,6 +529,8 @@ extern "C" __global__ void mv_block_q8q8(const unsigned char *w, const signed ch
     }
 }
 
+#include "mv_spec.cuh"
+
 // ---- GDN over a prefill chunk: one launch per stage instead of per token ----
 
 // Causal conv + SiLU for n tokens (one thread a channel walks them in order); updates hist.

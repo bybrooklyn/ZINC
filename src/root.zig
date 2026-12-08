@@ -110,6 +110,7 @@ pub const mcp = @import("tools/mcp.zig");
 test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("fuzz_tests.zig");
+    _ = @import("engine/mv_spec_test.zig");
     _ = @import("engine/attn.zig"); // its tests were not reached from root
     _ = @import("eval/tests.zig");
 }
