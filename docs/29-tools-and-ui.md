@@ -46,8 +46,8 @@ guard prompt, no URL fetching. Opt-ins:
   (shown to the client as `web_fetch`), each alone; Responses `web_search*` offers both (a page
   opened is a `web_search_call` with an `open_page` action). Other server tools (code_execution,
   tool_search_tool, mcp_toolset, advisor; file_search, code_interpreter, image_generation, mcp)
-  are a 400. The entry is consent: no approvals (auto mode), no guard-listed extras, no pasted-URL
-  fetching. `max_uses` per entry (over it: the call is answered `max_uses_exceeded`, not run);
+  are a 400. The entry is consent: no approvals (auto mode, whatever /zinc/settings says), no pasted-URL
+  fetching; the guard goes first in `system` / `instructions` (it still names every built-in). `max_uses` per entry (over it: the call is answered `max_uses_exceeded`, not run);
   `allowed_domains`/`blocked_domains` (Responses: `filters.*`; both: 400) filter search hits
   (and add `site:` to the query) and refuse fetches (`url_not_allowed`, checked after redirects);
   `user_location` is ignored (DuckDuckGo).

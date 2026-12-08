@@ -19,11 +19,12 @@ pub const Domains = struct {
         return false;
     }
 
-    /// The query with site: operators, so the engine returns pages we may show.
+    /// The query with site: operators, so the engine returns pages we may show (one
+    /// allowed domain; several are left to the filter).
     pub fn query(d: Domains, a: std.mem.Allocator, q: []const u8) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(a, q);
-        for (d.allowed, 0..) |e, i| try out.print(a, "{s}site:{s}", .{ if (i == 0) " " else " OR ", host(e) });
+        if (d.allowed.len == 1) try out.print(a, " site:{s}", .{host(d.allowed[0])});
         for (d.blocked) |e| try out.print(a, " -site:{s}", .{host(e)});
         return out.items;
     }
@@ -79,5 +80,7 @@ test "domains: subdomains, paths, wildcards, fetch on the domain alone" {
     try std.testing.expect(valid("example.com/*/articles") and !valid("*.example.com") and !valid("https://a.com"));
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectEqualStrings("zig site:example.com OR site:docs.python.org OR site:blog.org", try d.query(arena.allocator(), "zig"));
+    try std.testing.expectEqualStrings("zig", try d.query(arena.allocator(), "zig"));
+    try std.testing.expectEqualStrings("zig site:a.org", try (Domains{ .allowed = &.{"a.org/x"} }).query(arena.allocator(), "zig"));
+    try std.testing.expectEqualStrings("zig -site:bad.com", try b.query(arena.allocator(), "zig"));
 }

@@ -205,7 +205,8 @@ pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
                     try calls.append(a, .{ .id = str(b, "id"), .name = srv.modelName(str(b, "name") orelse ""), .args = try arguments(a, b.get("input")) });
                 } else if (srv.isResult(kind)) {
                     // the turn so far, then the result as a tool turn; the reply goes on after it
-                    try out.append(a, .{ .role = role, .parts = texts.items, .calls = calls.items, .reasoning = .{ .text = thinking.items } });
+                    if (texts.items.len > 0 or calls.items.len > 0 or thinking.items.len > 0)
+                        try out.append(a, .{ .role = role, .parts = texts.items, .calls = calls.items, .reasoning = .{ .text = thinking.items } });
                     try out.append(a, .{ .role = .tool, .call_id = str(b, "tool_use_id"), .parts = try a.dupe(Part, &.{.{ .text = try srv.resultText(a, b) }}) });
                     texts = .empty;
                     calls = .empty;
