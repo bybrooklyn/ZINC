@@ -352,6 +352,16 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
         try out.print("zn kld: the reference needs BF16 PLE rows (unset ZINC_PLE_CODEC)\n", .{});
         return fail(out);
     }
+    // and the BF16 trunk, however little VRAM is free (the tier would pick int8)
+    const want = engine.placement.want;
+    defer engine.placement.want = want;
+    if (saving) {
+        if (std.c.getenv("ZINC_GPU_WEIGHTS")) |v| if (!std.mem.eql(u8, std.mem.span(v), "bf16")) {
+            try out.print("zn kld: the reference needs the BF16 trunk (unset ZINC_GPU_WEIGHTS)\n", .{});
+            return fail(out);
+        };
+        engine.placement.want.trunk = .bf16;
+    }
 
     var ref: []const u8 = &.{};
     var positions: usize = 0;
@@ -376,6 +386,10 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
 
     var st = try engine.State.init(gpa, &model);
     defer st.deinit();
+    if (saving and st.kv_codec != .bf16) {
+        try out.print("zn kld: the reference needs the BF16 KV cache (unset ZINC_KV)\n", .{});
+        return fail(out);
+    }
     const pool = try engine.Pool.create(gpa, io, threads);
     defer pool.destroy();
     st.pool = pool;
@@ -383,6 +397,14 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return fail(out);
     defer if (gpu) |g| g.deinit();
     st.gpu = gpu;
+    if (saving) {
+        const w = if (gpu == null) "bf16 (CPU)" else @import("gate.zig").gpuWeights(gpu);
+        try out.print("zn kld: reference: trunk {s}, experts {s}, PLE rows bf16, KV bf16\n", .{ w, o.experts orelse "bf16" });
+        if (std.mem.eql(u8, w, "int8")) {
+            try out.print("zn kld: an int8 trunk is not a reference (free the GPU or use --gpu off)\n", .{});
+            return fail(out);
+        }
+    }
     if (o.xsens) |p| return @import("kld_xsens.zig").run(io, gpa, arena, &model, &st, ref, xbytes orelse return bad(out), fp, batch, p, xlayers, out);
     // measure what decode runs: the GPU-resident trunk when it is available
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
