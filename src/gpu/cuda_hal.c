@@ -64,6 +64,15 @@ static struct {
     CUresult (*cuGraphLaunch)(void *, void *);
     CUresult (*cuGraphExecDestroy)(void *);
     CUresult (*cuGraphDestroy)(void *);
+    // virtual memory management (xslab.zig): a reserved range, slabs mapped into it
+    CUresult (*cuMemGetAllocationGranularity)(size_t *, const void *, int);
+    CUresult (*cuMemAddressReserve)(uint64_t *, size_t, size_t, uint64_t, unsigned long long);
+    CUresult (*cuMemAddressFree)(uint64_t, size_t);
+    CUresult (*cuMemCreate)(uint64_t *, size_t, const void *, unsigned long long);
+    CUresult (*cuMemRelease)(uint64_t);
+    CUresult (*cuMemMap)(uint64_t, size_t, size_t, uint64_t, unsigned long long);
+    CUresult (*cuMemUnmap)(uint64_t, size_t);
+    CUresult (*cuMemSetAccess)(uint64_t, size_t, const void *, size_t);
 } G = {0};
 
 // A context is current only on the thread that made it current; serve's connection
@@ -122,6 +131,14 @@ bool zinc_cuda_init(int device_ordinal) {
         G.cuGraphLaunch             = dlsym(G.lib, "cuGraphLaunch");
         G.cuGraphExecDestroy        = dlsym(G.lib, "cuGraphExecDestroy");
         G.cuGraphDestroy            = dlsym(G.lib, "cuGraphDestroy");
+        G.cuMemGetAllocationGranularity = dlsym(G.lib, "cuMemGetAllocationGranularity");
+        G.cuMemAddressReserve       = dlsym(G.lib, "cuMemAddressReserve");
+        G.cuMemAddressFree          = dlsym(G.lib, "cuMemAddressFree");
+        G.cuMemCreate               = dlsym(G.lib, "cuMemCreate");
+        G.cuMemRelease              = dlsym(G.lib, "cuMemRelease");
+        G.cuMemMap                  = dlsym(G.lib, "cuMemMap");
+        G.cuMemUnmap                = dlsym(G.lib, "cuMemUnmap");
+        G.cuMemSetAccess            = dlsym(G.lib, "cuMemSetAccess");
 
         int count = 0;
         if (!G.cuInit || !G.cuDeviceGetCount || !G.cuDeviceGet || !G.cuCtxCreate ||
@@ -455,4 +472,62 @@ bool zinc_cuda_graph_launch(void *exec, ZincStream stream) {
 void zinc_cuda_graph_destroy(void *exec) {
     bind();
     if (exec && G.cuGraphExecDestroy) G.cuGraphExecDestroy(exec);
+}
+
+// CUmemAllocationProp / CUmemAccessDesc for pinned device memory on the current device.
+typedef struct { int type, handle_types, loc_type, loc_id; void *win32; unsigned char flags[8]; } VmmProp;
+typedef struct { int loc_type, loc_id, flags; } VmmAccess;
+
+static VmmProp vmm_prop(void) {
+    VmmProp p = {1 /* PINNED */, 0, 1 /* DEVICE */, G.dev, 0, {0}};
+    return p;
+}
+
+size_t zinc_cuda_vmm_granularity(void) {
+    bind();
+    if (!G.ready || !G.cuMemGetAllocationGranularity || !G.cuMemAddressReserve || !G.cuMemCreate ||
+        !G.cuMemMap || !G.cuMemSetAccess || !G.cuMemUnmap || !G.cuMemRelease || !G.cuMemAddressFree) return 0;
+    int ok = 0; // CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
+    if (!G.cuDeviceGetAttribute || G.cuDeviceGetAttribute(&ok, 102, G.dev) != 0 || !ok) return 0;
+    VmmProp p = vmm_prop();
+    size_t g = 0;
+    return G.cuMemGetAllocationGranularity(&g, &p, 0) == 0 ? g : 0;
+}
+
+ZincDevPtr zinc_cuda_va_reserve(size_t bytes) {
+    bind();
+    uint64_t p = 0;
+    return G.ready && G.cuMemAddressReserve && G.cuMemAddressReserve(&p, bytes, 0, 0, 0) == 0 ? p : 0;
+}
+
+void zinc_cuda_va_free(ZincDevPtr p, size_t bytes) {
+    bind();
+    if (G.ready && G.cuMemAddressFree && p) G.cuMemAddressFree(p, bytes);
+}
+
+// Back [p, p + bytes) with new device memory; its handle, 0 if refused.
+uint64_t zinc_cuda_vmm_map(ZincDevPtr p, size_t bytes) {
+    bind();
+    if (!G.ready || !G.cuMemCreate) return 0;
+    VmmProp prop = vmm_prop();
+    uint64_t h = 0;
+    if (G.cuMemCreate(&h, bytes, &prop, 0) != 0) return 0;
+    VmmAccess a = {1, G.dev, 3 /* READWRITE */};
+    if (G.cuMemMap(p, bytes, 0, h, 0) != 0) {
+        G.cuMemRelease(h);
+        return 0;
+    }
+    if (G.cuMemSetAccess(p, bytes, &a, 1) != 0) {
+        G.cuMemUnmap(p, bytes);
+        G.cuMemRelease(h);
+        return 0;
+    }
+    return h;
+}
+
+void zinc_cuda_vmm_unmap(ZincDevPtr p, size_t bytes, uint64_t h) {
+    bind();
+    if (!G.ready || !h) return;
+    G.cuMemUnmap(p, bytes);
+    G.cuMemRelease(h);
 }

@@ -40,6 +40,11 @@ extern "c" fn zinc_cuda_buf_free(ptr: DevPtr) void;
 extern "c" fn zinc_cuda_buf_upload(dst: DevPtr, src: *const anyopaque, bytes: usize, s: Stream) bool;
 extern "c" fn zinc_cuda_buf_download(dst: *anyopaque, src: DevPtr, bytes: usize, s: Stream) bool;
 extern "c" fn zinc_cuda_buf_copy(dst: DevPtr, src: DevPtr, bytes: usize, s: Stream) bool;
+extern "c" fn zinc_cuda_vmm_granularity() usize;
+extern "c" fn zinc_cuda_va_reserve(bytes: usize) DevPtr;
+extern "c" fn zinc_cuda_va_free(p: DevPtr, bytes: usize) void;
+extern "c" fn zinc_cuda_vmm_map(p: DevPtr, bytes: usize) u64;
+extern "c" fn zinc_cuda_vmm_unmap(p: DevPtr, bytes: usize, h: u64) void;
 extern "c" fn zinc_cuda_stream_create() Stream;
 extern "c" fn zinc_cuda_graphs_available() bool;
 extern "c" fn zinc_cuda_capture_begin(s: Stream) bool;
@@ -64,6 +69,9 @@ extern "c" fn zinc_cuda_load_ptx(ptx_src: [*:0]const u8) Module;
 extern "c" fn zinc_cuda_unload_module(mod: Module) void;
 extern "c" fn zinc_cuda_get_func(mod: Module, name: [*:0]const u8) Func;
 extern "c" fn zinc_cuda_launch(fn_ptr: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
+
+/// Called when an allocation is refused, with its size; true: VRAM was given back, retry.
+pub var oom_hook: ?*const fn (bytes: usize) bool = null;
 
 /// Apple GPUs run the Metal HAL (metal.zig); everything else the CUDA one below.
 pub const metal = @import("builtin").os.tag.isDarwin();
@@ -91,9 +99,34 @@ const Cuda = struct {
         var t: u64 = 0;
         return if (zinc_cuda_mem_info(&f, &t)) .{ .free = f, .total = t } else null;
     }
+    /// On a refusal `oom_hook` may give VRAM back (xadapt.zig); then one retry.
     pub fn alloc(bytes: usize) !DevPtr {
         const p = zinc_cuda_buf_alloc(bytes);
+        if (p != 0) return p;
+        if (oom_hook) |h| if (h(bytes)) {
+            const q = zinc_cuda_buf_alloc(bytes);
+            if (q != 0) return q;
+        };
+        return error.GpuOom;
+    }
+    /// Virtual memory (xslab.zig): slab granularity, 0 if unsupported.
+    pub fn vmmGranularity() usize {
+        return zinc_cuda_vmm_granularity();
+    }
+    pub fn vaReserve(bytes: usize) !DevPtr {
+        const p = zinc_cuda_va_reserve(bytes);
         return if (p != 0) p else error.GpuOom;
+    }
+    pub fn vaFree(p: DevPtr, bytes: usize) void {
+        zinc_cuda_va_free(p, bytes);
+    }
+    /// Back [p, p + bytes) with VRAM: its handle.
+    pub fn vmmMap(p: DevPtr, bytes: usize) !u64 {
+        const h = zinc_cuda_vmm_map(p, bytes);
+        return if (h != 0) h else error.GpuOom;
+    }
+    pub fn vmmUnmap(p: DevPtr, bytes: usize, h: u64) void {
+        zinc_cuda_vmm_unmap(p, bytes, h);
     }
     pub fn free(ptr: DevPtr) void {
         zinc_cuda_buf_free(ptr);

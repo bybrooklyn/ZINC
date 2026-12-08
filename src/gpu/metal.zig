@@ -80,6 +80,18 @@ pub const Backend = struct {
     pub fn free(ptr: DevPtr) void {
         zinc_mtl_buf_free(ptr);
     }
+    /// No virtual memory here: xslab.zig falls back to one fixed allocation.
+    pub fn vmmGranularity() usize {
+        return 0;
+    }
+    pub fn vaReserve(_: usize) !DevPtr {
+        return error.Unsupported;
+    }
+    pub fn vaFree(_: DevPtr, _: usize) void {}
+    pub fn vmmMap(_: DevPtr, _: usize) !u64 {
+        return error.Unsupported;
+    }
+    pub fn vmmUnmap(_: DevPtr, _: usize, _: u64) void {}
     pub fn upload(dst: DevPtr, src: []const u8, s: Stream) !void {
         if (!zinc_mtl_buf_upload(dst, src.ptr, src.len, s)) return error.GpuTransferFailed;
     }
