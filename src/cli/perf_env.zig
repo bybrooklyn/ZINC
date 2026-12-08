@@ -12,7 +12,7 @@ pub const Counters = struct {
     anon_refault: u64 = 0, // anonymous pages faulted back in: our cgroup's, else the system's
 
     pub fn now(io: std.Io) Counters {
-        if (os.macMem()) |m| return .{ .majflt = majflt(), .swap_pages = m.swapins + m.swapouts };
+        if (os.macMem()) |m| return .{ .majflt = majflt(), .swap_pages = m.swapins + m.swapouts, .swap_out = m.swapouts };
         var buf: [16384]u8 = undefined;
         const vm = read(io, "/proc/vmstat", &buf);
         var c: Counters = .{ .majflt = majflt(), .swap_pages = field(vm, "pswpin ") + field(vm, "pswpout "), .swap_out = field(vm, "pswpout ") };
