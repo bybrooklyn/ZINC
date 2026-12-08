@@ -331,7 +331,11 @@ pub const Session = struct {
         // the snapshot shares the BF16 pages: drop it so they go back
         if (self.snap) |*sn| sn.release();
         self.snap_tokens.clearRetainingCapacity();
-        try kv_room.toNvfp4(&self.st, self.model);
+        // it converts layer by layer: failed half way, the KV is neither codec's
+        kv_room.toNvfp4(&self.st, self.model) catch |e| {
+            self.forget();
+            return e;
+        };
     }
 
     /// After prefilling prompt[start..]: the history, the end-of-prompt snapshot and, after
