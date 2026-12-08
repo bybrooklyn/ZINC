@@ -405,7 +405,6 @@ test "restart drops the flags the admin page owns" {
 /// Config "vram_mib": the governor sees at most this much VRAM free (0: no cap).
 var vram_cap: u64 = 0;
 
-/// The memory governor over the PLE row caches, the slots and the experts if locked.
 /// Starts the servers in `<data>/mcp.json` (read once: a PUT applies on restart) and
 /// registers their tools; one that fails to start is reported and has no tools.
 fn startMcp(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, data: []const u8, reg: *tools.tool.Registry, slot: *?tools.builtins.mcp.Manager, out: *std.Io.Writer) !void {
