@@ -28,6 +28,8 @@ pub const Settings = struct {
     prefill_chunk: usize = 512,
     /// Saved conversations: idle, evicted and shut-down slots go there (Session.saveConv).
     conv: @FieldType(Session, "conv") = null,
+    /// <|im_start|>: where chat prompts' turns start (Session.turn).
+    turn: ?u32 = null,
 };
 
 /// A slot's figures as of its last request (read by /health without the model lock).
@@ -181,6 +183,7 @@ pub const Slots = struct {
         s.speculative = c.speculative;
         s.disk = c.disk;
         s.conv = c.conv;
+        s.turn = c.turn;
         s.output = c.output;
         s.st.gpu = c.gpu;
         s.st.dev = c.dev;

@@ -2,8 +2,8 @@
 //! Each tick either prefills one chunk of a new prompt or takes every decoding request one
 //! round further (decode.zig: drafts verified per request, the rounds batched). Prefill
 //! and decode share time evenly while both have work, so a long prompt does not stall the
-//! streams. Prompts restore shared prefixes from the prefix cache, and leave one there at
-//! the end of their system block or where they part from another conversation.
+//! streams. Prompts restore shared prefixes from the prefix cache, and leave them there at
+//! the end of their system turns or where they part from another conversation.
 const std = @import("std");
 const engine = @import("../engine/model.zig");
 const batch = @import("../engine/batch.zig");
@@ -22,8 +22,6 @@ const shutdown = @import("../sys/shutdown.zig");
 pub const Options = struct {
     chunk: usize = 256, // prefill tokens a tick
     prefix_budget: usize = 256 << 20,
-    /// A prompt's first such token (<|im_end|>) ends its shareable system block.
-    boundary: ?u32 = null,
     /// The MTP head: each slot drafts with a copy of its own (settings.speculative's depth).
     mtp: ?*engine.Mtp = null,
     /// Conversations idle this long are saved (slots' conv store), checked when idle.
@@ -43,7 +41,7 @@ pub const Scheduler = struct {
     lock: std.atomic.Mutex = .unlocked,
     incoming: std.ArrayList(*Ticket) = .empty,
     active: std.ArrayList(*Ticket) = .empty,
-    marks: std.AutoHashMapUnmanaged(*Ticket, usize) = .empty,
+    marks: std.AutoHashMapUnmanaged(*Ticket, [3]usize) = .empty, // Session.marks
     drafts: Drafts,
     logits: []f32, // a batched round's [rows][vocab]
     rows: []f32, // and final streams
@@ -255,6 +253,7 @@ pub const Scheduler = struct {
         defer ss.images = &.{};
         ttft.ensure();
         const t_look = ttft.now();
+        const part = s.near(t.prompt); // before reuse replaces this slot's state
         const r = try ss.reuse(t.prompt);
         ttft.add(.lookup, t_look);
         ttft.note(t.prompt.len - r.start, r.start, 0, "");
@@ -281,24 +280,24 @@ pub const Scheduler = struct {
         t.budget = @min(t.max_tokens, ss.max_context - t.prompt.len);
         t.t0 = now(s.io);
         try s.active.append(s.gpa, t);
-        const mk = s.mark(t, slot);
-        if (mk > t.fed) s.marks.put(s.gpa, t, mk) catch {};
+        const mk = ss.marks(t.prompt, t.fed, part);
+        if (mk[2] > 0) s.marks.put(s.gpa, t, mk) catch {};
     }
 
-    /// Where t's prompt should leave a prefix-cache entry (0: nowhere): where it parts from
-    /// another conversation, else the end of its system block.
-    fn mark(s: *Scheduler, t: *const Ticket, slot: usize) usize {
+    /// Where prompt parts from every slot's conversation (its own included).
+    fn near(s: *Scheduler, prompt: []const u32) usize {
         var best: usize = 0;
-        for (s.slots.sessions, 0..) |*x, i| if (i != slot) if (x.*) |*o| {
-            best = @max(best, lcp(o.history.items, t.prompt), lcp(o.snap_tokens.items, t.prompt));
+        for (s.slots.sessions) |*x| if (x.*) |*o| {
+            best = @max(best, o.near(prompt));
         };
-        if (best < s.cache.min_len) best = 0;
-        if (best == 0) if (s.opts.boundary) |b| {
-            if (std.mem.indexOfScalar(u32, t.prompt, b)) |at| best = at + 1;
-        };
-        if (best < s.cache.min_len or best >= t.prompt.len) return 0;
-        if (t.images.len > 0 and t.images[0].start < best) return 0;
         return best;
+    }
+
+    /// t's next prefix-cache mark past what it has fed (0: none).
+    fn nextMark(s: *Scheduler, t: *Ticket) usize {
+        const mk = s.marks.get(t) orelse return 0;
+        for (mk) |m| if (m > t.fed) return m;
+        return 0;
     }
 
     /// Prefill t's next slice: opts.chunk tokens beside decoding streams, else a few of
@@ -307,7 +306,7 @@ pub const Scheduler = struct {
         const ss = s.sessionOf(t.slot);
         const per = if (alone) 4 * @max(1, ss.st.prefill_chunk) else @max(1, s.opts.chunk);
         var end = @min(t.prompt.len, t.fed + per);
-        const mk = s.marks.get(t) orelse 0;
+        const mk = s.nextMark(t);
         if (mk > t.fed and mk < end) end = mk;
         const last = end == t.prompt.len;
         if (s.bd) |*b| b.quiesce() catch |e| return s.fail(t, e);
@@ -328,11 +327,7 @@ pub const Scheduler = struct {
             return s.finish(t);
         };
         t.fed = end;
-        if (end == mk) {
-            // a state switched to NVFP4 (kv_room) is no start for other conversations
-            if (ss.st.kv_codec == ss.kv_base) s.cache.put(&ss.st, t.prompt[0..end]) catch {};
-            _ = s.marks.remove(t);
-        }
+        if (end == mk) ss.share(t.prompt);
         t.take();
         t.pings += 1;
         t.lock.unlock();
@@ -468,12 +463,6 @@ pub const Scheduler = struct {
         return std.fmt.allocPrint(alloc, "\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"budget\":{d},\"hits\":{d},\"puts\":{d},\"evictions\":{d},\"too_large\":{d}}}", .{ s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, s.cache.entries.items.len, s.cache.held, s.cache.budget, s.cache.hits, s.cache.puts, s.cache.evictions, s.cache.rejected });
     }
 };
-
-fn lcp(a: []const u32, b: []const u32) usize {
-    const n = @min(a.len, b.len);
-    for (0..n) |i| if (a[i] != b[i]) return i;
-    return n;
-}
 
 fn now(io: std.Io) u64 {
     return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);

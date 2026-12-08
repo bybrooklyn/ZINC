@@ -16,6 +16,22 @@ pub const Entry = struct {
     len: usize,
 };
 
+/// Where a chat prompt's shareable prefixes end (0: none): after its first turn (the
+/// tools) and after its leading system turns, each at the next turn's <|im_start|> (`turn`).
+/// Turns are told apart by their role's first token; data never holds control tokens.
+pub fn turnMarks(prompt: []const u32, turn: u32) [2]usize {
+    var m: [2]usize = @splat(0);
+    if (prompt.len < 2 or prompt[0] != turn) return m;
+    var i: usize = 1;
+    while (std.mem.indexOfScalarPos(u32, prompt, i, turn)) |at| {
+        if (m[0] == 0) m[0] = at;
+        m[1] = at;
+        if (at + 1 >= prompt.len or prompt[at + 1] != prompt[1]) break;
+        i = at + 1;
+    }
+    return m;
+}
+
 pub const Cache = struct {
     gpa: std.mem.Allocator,
     entries: std.ArrayList(*Entry) = .empty,
@@ -156,4 +172,12 @@ test "prefix cache: a longest proper prefix restores, LRU entries go past the bu
     try testing.expect(c.held <= c.budget);
     try testing.expect(c.evictions > 0);
     try testing.expectEqual(@as(usize, 36), c.match(&toks, &.{}).?.len);
+}
+
+test "prefix cache: turn marks end the first and the leading system turns" {
+    const t = 9; // <|im_start|>; 1: system, 2: user
+    try testing.expectEqual([2]usize{ 4, 8 }, turnMarks(&.{ t, 1, 5, 6, t, 1, 5, 6, t, 2, 7 }, t));
+    try testing.expectEqual([2]usize{ 3, 3 }, turnMarks(&.{ t, 1, 5, t, 2, 7, t, 1 }, t));
+    try testing.expectEqual([2]usize{ 0, 0 }, turnMarks(&.{ 1, 5, t, 2 }, t)); // no chat
+    try testing.expectEqual([2]usize{ 0, 0 }, turnMarks(&.{ t, 1, 5 }, t));
 }

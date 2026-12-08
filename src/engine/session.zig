@@ -10,7 +10,8 @@ const verify_dev = @import("verify_dev.zig");
 const Constraint = @import("../tok/grammar_constraint.zig").Constraint;
 const Tokenizer = @import("../tok/bpe.zig").Tokenizer;
 const constrained = @import("constrained.zig");
-const PrefixCache = @import("prefix_cache.zig").Cache;
+const prefix_cache = @import("prefix_cache.zig");
+const PrefixCache = prefix_cache.Cache;
 const kv_room = @import("kv_room.zig");
 const ConvStore = @import("conv_store.zig").Store;
 
@@ -95,6 +96,8 @@ pub const Session = struct {
     images: []const Image = &.{},
     /// Prompt prefixes' states shared by every slot (server/scheduler.zig).
     prefixes: ?*PrefixCache = null,
+    /// <|im_start|>: chat prompts leave entries there at their system turns' ends.
+    turn: ?u32 = null,
     runner: ?Runner = null,
     /// Hashes of the images in the state, in order (st.spans): pad tokens are the same for
     /// every image, so reuse also needs the images to match.
@@ -201,6 +204,12 @@ pub const Session = struct {
         return n == self.st.spans.items.len or (n < self.st.spans.items.len and self.st.spans.items[n].start >= upto);
     }
 
+    pub fn lcp(a: []const u32, b: []const u32) usize {
+        const n = @min(a.len, b.len);
+        for (0..n) |i| if (a[i] != b[i]) return i;
+        return n;
+    }
+
     fn extends(prefix: []const u32, prompt: []const u32) bool {
         return prefix.len > 0 and prefix.len < prompt.len and std.mem.eql(u32, prefix, prompt[0..prefix.len]);
     }
@@ -266,6 +275,30 @@ pub const Session = struct {
             try self.img_hashes.append(self.gpa, img.hash);
         }
         return .{ .start = start, .kept = kept };
+    }
+
+    /// How much of `prompt` this state's last prompt or history shares (before reuse).
+    pub fn near(self: *const Session, prompt: []const u32) usize {
+        return @max(lcp(self.history.items, prompt), lcp(self.snap_tokens.items, prompt));
+    }
+
+    /// Where prompt[from..] leaves prefix-cache entries, ascending (0: unused): the system
+    /// turns' ends (turn) and `part`, where it parts from another conversation.
+    pub fn marks(self: *const Session, prompt: []const u32, from: usize, part: usize) [3]usize {
+        const pc = self.prefixes orelse return @splat(0);
+        const tm = if (self.turn) |t| prefix_cache.turnMarks(prompt, t) else [2]usize{ 0, 0 };
+        var m = [3]usize{ part, tm[0], tm[1] };
+        for (&m) |*x| {
+            const img = self.images.len > 0 and self.images[0].start < x.*;
+            if (x.* <= from or x.* < pc.min_len or x.* >= prompt.len or img) x.* = 0;
+        }
+        std.mem.sort(usize, &m, {}, std.sort.asc(usize));
+        return m;
+    }
+
+    /// File the state as the end of prompt[0..pos] (not one kv_room switched to NVFP4).
+    pub fn share(self: *Session, prompt: []const u32) void {
+        if (self.st.kv_codec == self.kv_base) self.prefixes.?.put(&self.st, prompt[0..self.st.pos]) catch {};
     }
 
     /// Room in RAM for the prompt's and the reply's KV (after reuse, before prefill): keep

@@ -307,20 +307,22 @@ test "scheduler: a small prefix budget evicts and stays bounded" {
     var rig: Rig = undefined;
     try rig.init(gpa, false);
     defer rig.deinit();
-    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 2, std.math.maxInt(usize));
+    var set = rig.settings();
+    set.turn = 231;
+    var slots = try Slots.init(gpa, &rig.model, set, 2, std.math.maxInt(usize));
     defer slots.deinit();
-    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8, .boundary = 999 });
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8 });
     defer s.destroy();
     s.cache.min_len = 8;
     if (s.bd) |*b| b.margin = 0; // other users of the GPU leave little free
     try s.start();
-    // each prompt's "system block" ends at token 999: a cache entry each
+    // each prompt's "system turn" ends where the next turn (231) starts: a cache entry each
     var ps: [4][24]u32 = undefined;
     for (&ps, 0..) |*p, i| {
         for (p, 0..) |*t, j| t.* = @intCast((i * 31 + j * 7) % 250);
-        p[12] = 999 % 256;
+        p[0] = 231;
+        p[12] = 231;
     }
-    s.opts.boundary = 999 % 256;
     for (&ps, 0..) |*p, i| {
         var one = [_]Client{.{ .prompt = p, .max = 2 }};
         defer one[0].got.deinit(gpa);

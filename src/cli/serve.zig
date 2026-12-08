@@ -235,6 +235,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const planned = if (engine.placement.current) |p| (if (p.ram != null) p.session_bytes else null) else null;
     const free_ram = if (saved.ram_mib > 0) @min(slots.availableRam(io), saved.ram_mib << 20) else slots.availableRam(io);
     const budget = planned orelse slots.defaultBudget(&model, ctx, n_sessions, free_ram);
+    settings.turn = tok.special_to_id.get("<|im_start|>");
     var sessions = try slots.Slots.init(gpa, &model, settings, n_sessions, budget);
     defer sessions.deinit();
     // the memory governor (docs/26 §5.1); ZINC_GOV=0: off
@@ -246,7 +247,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // continuous batching (drafts too: each slot its own MTP head, rounds batched);
     // ZINC_SERIAL=1 serves one request at a time instead
     const sched: ?*Scheduler = if (std.c.getenv("ZINC_SERIAL") == null)
-        try Scheduler.create(gpa, io, &sessions, .{ .prefix_budget = budget / 4, .boundary = tok.special_to_id.get("<|im_end|>"), .mtp = if (mtp.head) |*h| h else null, .conv_idle_ns = conv_idle_min * 60 * std.time.ns_per_s })
+        try Scheduler.create(gpa, io, &sessions, .{ .prefix_budget = budget / 4, .mtp = if (mtp.head) |*h| h else null, .conv_idle_ns = conv_idle_min * 60 * std.time.ns_per_s })
     else
         null;
     defer if (sched) |s| s.destroy();
