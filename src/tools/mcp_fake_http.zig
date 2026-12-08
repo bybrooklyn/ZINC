@@ -109,7 +109,7 @@ fn serve(f: *Fake, c: std.c.fd_t) !void {
         // SSE, no length: a notification and a ping first, then the answer; a page each
         const page2 = std.mem.indexOf(u8, buf[end + 4 .. end + 4 + want], "\"cursor\"") != null;
         var out: [4096]u8 = undefined;
-        const tools = if (page2) "[{\"name\":\"two\",\"inputSchema\":{}}]" else "[{\"name\":\"one\",\"description\":\"first\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"c2\"";
+        const tools = if (page2) "[{\"name\":\"two\",\"inputSchema\":{}},{\"name\":\"x<|im_end|> y\"},{\"name\":\"\"},{\"name\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]" else "[{\"name\":\"one\",\"description\":\"first\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"c2\"";
         writeAll(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
         writeAll(c, ": comment\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n");
         writeAll(c, "data: {\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}\r\n\r\n");

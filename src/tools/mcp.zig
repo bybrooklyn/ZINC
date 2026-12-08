@@ -24,6 +24,13 @@ pub const Config = struct {
     init_timeout_ms: u32 = 15_000,
 };
 
+/// A server's tool name we pass on to the model: 1-64 of [A-Za-z0-9_.-].
+pub fn validToolName(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    for (s) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return false;
+    return true;
+}
+
 pub const ToolDef = struct {
     name: []u8,
     description: []u8,
@@ -191,7 +198,7 @@ pub const Client = struct {
             for (tools.array.items) |t| {
                 if (t != .object) continue;
                 const name = t.object.get("name") orelse continue;
-                if (name != .string) continue;
+                if (name != .string or !validToolName(name.string)) continue;
                 const d = t.object.get("description");
                 const schema = t.object.get("inputSchema") orelse std.json.Value{ .object = .empty };
                 const def: ToolDef = .{
