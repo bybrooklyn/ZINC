@@ -247,6 +247,8 @@ const TurnSettings = struct {
     max_tokens: ?i64 = null,
     tools: bool = true,
     tool_choice: ?[]const u8 = null,
+    /// The web UI's rich answers: rich.zig's section after the instructions.
+    rich: bool = false,
 };
 
 fn effortName(thinking: []const u8) []const u8 {
@@ -267,6 +269,7 @@ fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, extra
     try j.objectField("messages");
     try j.beginArray();
     if (s.instructions.len > 0) try j.write(.{ .role = "system", .content = s.instructions });
+    if (s.rich) try j.write(.{ .role = "system", .content = @import("rich.zig").text });
     for (msgs) |m| {
         const role = cs.str(m.object, "role") orelse continue;
         if (!std.mem.eql(u8, role, "user") and !std.mem.eql(u8, role, "assistant") and !std.mem.eql(u8, role, "system")) continue;
@@ -288,6 +291,9 @@ fn settingsFor(a: std.mem.Allocator, cfg: http.ServerConfig, req_settings: ?Valu
     if (cs.str(o.object, "instructions")) |v| s.instructions = v;
     if (o.object.get("tools")) |v| if (v == .bool) {
         s.tools = v.bool;
+    };
+    if (o.object.get("rich")) |v| if (v == .bool) {
+        s.rich = v.bool;
     };
     if (cs.str(o.object, "tool_choice")) |v| s.tool_choice = v;
     if (cs.str(o.object, "thinking")) |v| for ([_][]const u8{ "off", "low", "high", "xhigh" }) |t| if (std.mem.eql(u8, t, v)) {
@@ -530,4 +536,21 @@ test "titles: cleaned, else the first words" {
     defer arena.deinit();
     const msgs = [_]Value{try cs.message(arena.allocator(), "m", "user", "why do cats purr when they are happy?")};
     try std.testing.expectEqualStrings("why do cats purr when they", fallbackTitle(&msgs));
+}
+
+test "rich answers: a system section only when the turn asks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = [_]Value{try cs.message(a, "m", "user", "hi")};
+    const off = try requestBody(a, &msgs, .{ .instructions = "Be brief.", .thinking = "high" }, null);
+    try std.testing.expectEqualStrings("{\"reasoning_effort\":\"high\",\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"hi\"}]}", off);
+    const on = try requestBody(a, &msgs, .{ .instructions = "Be brief.", .thinking = "high", .rich = true }, null);
+    const v = try std.json.parseFromSliceLeaky(Value, a, on, .{});
+    const m = v.object.get("messages").?.array.items;
+    try std.testing.expectEqual(3, m.len);
+    try std.testing.expectEqualStrings(@import("rich.zig").text, m[1].object.get("content").?.string);
+    const req = try std.json.parseFromSliceLeaky(Value, a, "{\"rich\":true}", .{});
+    try std.testing.expect(settingsFor(a, .{}, req).rich);
+    try std.testing.expect(!settingsFor(a, .{}, null).rich);
 }

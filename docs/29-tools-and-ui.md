@@ -214,7 +214,8 @@ files when stale. Code: `src/server/conv_*.zig`.
   delta.reasoning_content), `event: zinc` records (`start` {conversation,user,assistant}, the tool
   events, `stored` {id,stats}, `title`), the final chunk with `timings`, `[DONE]`. Per-turn
   `settings`: instructions, thinking, temperature, top_p, top_k, max_tokens, seed, tools (bool),
-  tool_choice. 409 while a turn runs in that conversation.
+  tool_choice, rich (bool: the web UI's opt-in rich answers add `src/server/rich.zig` as a system
+  message; docs/research/openui-2026-12.md). 409 while a turn runs in that conversation.
 - A turn runs through the tool loop when serve has tools and the settings have them on. The
   client leaving does not stop it (reload and reattach); `POST …/stop` or a server stop ends it at
   the next token, the reply so far stored with `stopped:true`. The reply is stored as
