@@ -61,7 +61,7 @@ fn check(m: *model_zig.Model, name: []const u8) !void {
     for (0..4) |pass| {
         if (dev.xc) |x| x.deinit();
         dev.xc = null;
-        if (pass > 0) dev.xc = (try xcache.XCache.init(gpa, gpu, L, c.num_experts, c.hidden_size, c.moe_inter, if (pass == 3) 2 * L * sb else 0, c.top_k)).?;
+        if (pass > 0) dev.xc = (try xcache.XCache.init(gpa, gpu, L, c.num_experts, c.hidden_size, c.moe_inter, if (pass == 3) 2 * L * sb else 0, c.top_k, .{})).?;
         if (pass == 1 or pass == 2) for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try dev.xc.?.makeResident(li, l.moe.bp.?);
         devstep.cpu_route = pass == 2;
         for (0..2) |k| {
