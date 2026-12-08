@@ -200,9 +200,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (st.dev) |d| if (d.vf) |v| {
             const p = v.prof;
             const r: f64 = @floatFromInt(@max(p.rounds, 1));
-            try out.print("  rounds (ms a round, {d} rounds, {d:.2} tokens each): wall {d:.2}, routed experts {d:.2}, in GPU calls {d:.2}, rest {d:.2}; {d:.1} trips; experts read {d:.0} of {d:.0} slots a round\n", .{
-                p.rounds,                                     @as(f64, @floatFromInt(p.tokens)) / r, ms(p.wall_ns) / r,                       ms(p.expert_ns) / r,                  ms(p.gpu_ns) / r,
-                ms(p.wall_ns -| p.expert_ns -| p.gpu_ns) / r, @as(f64, @floatFromInt(p.trips)) / r,  @as(f64, @floatFromInt(p.distinct)) / r, @as(f64, @floatFromInt(p.slots)) / r,
+            try out.print("  rounds (ms a round, {d} rounds, {d:.2} tokens each): wall {d:.2}, routed experts {d:.2}, in GPU calls {d:.2}, rest {d:.2}; {d:.1} trips; CPU experts read {d:.0}, VRAM uses {d:.0}, of {d:.0} slots a round\n", .{
+                p.rounds,                                     @as(f64, @floatFromInt(p.tokens)) / r, ms(p.wall_ns) / r,                       ms(p.expert_ns) / r,                     ms(p.gpu_ns) / r,
+                ms(p.wall_ns -| p.expert_ns -| p.gpu_ns) / r, @as(f64, @floatFromInt(p.trips)) / r,  @as(f64, @floatFromInt(p.distinct)) / r, @as(f64, @floatFromInt(p.gpu_uses)) / r, @as(f64, @floatFromInt(p.slots)) / r,
             });
         };
         if (mtp.head) |*h| if (h.dev != null) {

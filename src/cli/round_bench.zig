@@ -95,29 +95,39 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
         try out.print("{s:>4} {d:>6.2} {d:>8.2} {d:>10.2} {d:>6.0}   {d:>6.1} / {d:<6.1}  {d:>12.2}\n", .{ if (n == 0) "step" else rowName(n), m.wall, m.expert, m.gpu, m.trips, m.distinct, m.gpu_uses, m.wall / rows });
     }
     if (std.c.getenv("ZINC_BENCH_PROF") != null) for ([_]usize{ 1, max_n }) |n| try kernels(gpa, &model, &st, d, logits, n, out);
+    try out.print("graphs: {d} replays, {d} re-records\n", .{ gpu.replays, gpu.rerecords });
     try trees(&model, &st, d, logits, reps, out);
     const e = try expertPass(gpa, &model, &st, out);
 
-    // the model on this rig: trunk = round - its CPU experts, scaled to 40 layers
+    // the model on this rig: each size's trunk (round - its CPU experts) as measured, scaled
+    // to 40 layers (the lm_head too: compare two ZINC_BENCH_LAYERS); experts by spec_cost
     const sc = 40 / fl;
-    const trunk1 = (med[1].wall - med[1].expert) * sc;
-    const trunk9 = (med[max_n].wall - med[max_n].expert) * sc;
     const vram = @as(f64, @floatFromInt(sb.env("ZINC_BENCH_VRAM", 20))) / 100;
-    const c: cost.Costs = .{ .trunk_ms = trunk1, .row_ms = (trunk9 - trunk1) / (max_n - 1), .expert_ms = e[0], .pair_ms = e[1], .vram = vram, .draft_ms = @as(f64, @floatFromInt(sb.env("ZINC_BENCH_DRAFT_US", 0))) / 1000 };
-    try out.print("model (40 layers): trunk {d:.2} ms + {d:.3} a row, {d:.4} ms an expert, {d:.4} a pair, {d:.0}% from VRAM (ZINC_BENCH_VRAM), draft {d:.2} ms\n", .{ c.trunk_ms, c.row_ms, c.expert_ms, c.pair_ms, 100 * vram, c.draft_ms });
-    try out.print("  plain {d:.1} tok/s\n", .{cost.tokPerSec(c, &.{0}, 0)});
+    const draft = @as(f64, @floatFromInt(sb.env("ZINC_BENCH_DRAFT_US", 0))) / 1000;
+    const c: cost.Costs = .{ .trunk_ms = 0, .row_ms = 0, .expert_ms = e[0], .pair_ms = e[1], .vram = vram };
+    var tm: [max_n + 1]f64 = undefined; // [rows] ms, the drafts' included
+    tm[0] = 0;
+    for (1..max_n + 1) |n| tm[n] = (med[n].wall - med[n].expert) * sc + c.roundMs(n) + @as(f64, @floatFromInt(n - 1)) * draft;
+    tm[1] = (med[0].wall - med[0].expert) * sc + c.roundMs(1); // no drafts: a plain step
+    try out.print("model (40 layers): {d:.4} ms an expert, {d:.4} a pair, {d:.0}% of uses from VRAM (ZINC_BENCH_VRAM), draft {d:.2} ms; a round of n rows, ms:", .{ c.expert_ms, c.pair_ms, 100 * vram, draft });
+    for (tm[1..]) |x| try out.print(" {d:.1}", .{x});
+    try out.print("\n  plain {d:.1} tok/s\n", .{1000 / tm[1]});
     for ([_]f64{ 0.5, 0.7, 0.85 }) |a| {
-        const k = cost.best(c, &.{a}, 8);
-        try out.print("  acceptance {d:.2}: best depth {d}, {d:.1} tok/s ({d:.2} tokens a round)\n", .{ a, k, cost.tokPerSec(c, &.{a}, k), cost.chainTokens(&.{a}, k) });
+        var k: usize = 0;
+        for (1..max_n) |i| if (cost.chainTokens(&.{a}, i) / tm[i + 1] > cost.chainTokens(&.{a}, k) / tm[k + 1]) {
+            k = i;
+        };
+        try out.print("  acceptance {d:.2}: best depth {d}, {d:.1} tok/s ({d:.2} tokens a round)\n", .{ a, k, 1000 * cost.chainTokens(&.{a}, k) / tm[k + 1], cost.chainTokens(&.{a}, k) });
     }
-    try simulate(c, out);
+    for ([_]usize{ 4000, 200 }) |rounds| try simulate(&tm, rounds, out);
     return 0;
 }
 
-/// Depth policies on the model's round times, drafts held with probability a each:
-/// tok/s of a fixed depth 2 and 8 (gen's MTP and lookup defaults) and spec.Depth.
-fn simulate(c: cost.Costs, out: *std.Io.Writer) !void {
-    try out.writeAll("simulated tok/s (fixed 2 / fixed 8 / adaptive):");
+/// Depth policies on these round times, drafts held with probability a each: tok/s of a
+/// fixed depth 2 and 8 (gen's MTP and lookup defaults) and spec.Depth from cold, each
+/// reply `rounds` long (averaged over 4000 rounds).
+fn simulate(tm: []const f64, rounds: usize, out: *std.Io.Writer) !void {
+    try out.print("simulated tok/s, replies of {d} rounds (fixed 2 / fixed 8 / adaptive):", .{rounds});
     var prng = std.Random.DefaultPrng.init(5);
     const rnd = prng.random();
     for ([_]f64{ 0.2, 0.5, 0.7, 0.85 }) |a| {
@@ -126,7 +136,8 @@ fn simulate(c: cost.Costs, out: *std.Io.Writer) !void {
             var dp: engine.spec.Depth = .{};
             var toks: f64 = 0;
             var time: f64 = 0;
-            for (0..4000) |_| {
+            for (0..4000) |r| {
+                if (r % rounds == 0) dp = .{};
                 const k = switch (pol) {
                     0 => 2,
                     1 => 8,
@@ -134,7 +145,7 @@ fn simulate(c: cost.Costs, out: *std.Io.Writer) !void {
                 };
                 var acc: usize = 0;
                 while (acc < k and rnd.float(f64) < a) acc += 1;
-                const t = c.roundMs(k + 1);
+                const t = tm[k + 1] * (0.95 + 0.1 * rnd.float(f64));
                 dp.timed(k + 1, @intFromFloat(t * 1e6), 0, k);
                 dp.observe(acc, k);
                 toks += @floatFromInt(acc + 1);
