@@ -137,9 +137,12 @@ fn hotCold(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
             _ = try chunkMs(r, x, &b, n, trunk); // (adapt learns the chunk, skip the gaps)
             var best: f64 = 1e9;
             const c0 = x.copied;
+            launch_ms = 0;
+            wait_ms = 0;
             for (0..3) |_| best = @min(best, try chunkMs(r, x, &b, n, trunk));
             const mb = @as(f64, @floatFromInt(x.copied - c0)) / 3e6 / L;
-            try out.print("  {d:>3} {d:>7.0} {d:>4.0} k{d:.2}", .{ x.eg, tps(n, best), mb, x.cpu_k });
+            try out.print("  {d:>3} {d:>7.0} {d:>4.0} k{d:.2} l{d:.1} w{d:.1}", .{ x.eg, tps(n, best), mb, x.cpu_k, launch_ms / 3 / L, wait_ms / 3 / L });
+            if (x.skip) try out.print(" je{d}/{d} gap{d:.1}", .{ x.je[1], x.ppl, x.tr[1] * @as(f32, @floatFromInt(n)) });
         }
         try out.writeAll("\n");
         try out.flush();
@@ -223,19 +226,26 @@ fn sleep(io: std.Io, t_ms: f64) !void {
 
 /// ms for L layers of n tokens as prefill_dev runs them: trunk (a sleep), launch, the CPU's
 /// share, finish, and the next layer's wait.
+var launch_ms: f64 = 0; // host time in launch, summed (chunkMs)
+var wait_ms: f64 = 0; // host time in the layer's last sync
+
 fn chunkMs(r: *Rig, x: *xpf.XPf, b: *const moe.Batch, n: usize, trunk: f64) !f64 {
     const t0 = Gpu.now();
     if (!try x.begin(n)) return error.GpuOom;
     for (0..L) |li| {
         try sleep(r.io, trunk);
+        const tl = Gpu.now();
         try x.launch(li, b, n, r.xd);
+        launch_ms += ms(tl);
         if (x.eg < E) {
             const t1 = Gpu.now();
             r.cpu.runIds(r.pool, r.layers[li].?, b, x.cpuIds(li));
             x.noteCpu(li, b, ms(t1));
         }
         try x.finish(n, r.yd, x.eg < E);
+        const tw = Gpu.now();
         try B.syncStream(r.gpu.stream);
+        wait_ms += ms(tw);
     }
     return ms(t0);
 }
