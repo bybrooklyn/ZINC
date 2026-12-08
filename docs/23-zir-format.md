@@ -1,15 +1,21 @@
-# 23 — ZIR, the downloadable model package (stages 1 and 2)
+# 23 — ZIR, the downloadable model package (stages 1, 2 and 3)
 
 The audit's §6 (IR-01, IR-02, IR-03, IR-08, IR-09). Users download ready-to-run quantized files
 instead of the 104 GiB BF16 checkpoint plus a `zn quant` run. Stage 1 (built) is the format, a
-converter and a verifier. Stage 2 (built) is the engine loading a package. Stage 3 is download,
-signing and publishing. Code: `src/zir/`, CLI `src/cli/zir.zig`.
+converter and a verifier. Stage 2 (built) is the engine loading a package. Stage 3 (built,
+synthetic tests only) is download, signing and publishing. Code: `src/zir/`, CLI
+`src/cli/zir.zig`, `zir_pull.zig`, `zir_publish.zig`.
 
 ```
-zn zir build --model DIR --experts FILE --out DIR [--mtp FILE] [--no-vision] [--ple-q8]
-              [--ple-codec q8g128|q4g32] [--shard-mib N] [--repo ID] [--revision SHA]
-zn zir verify [--allow-missing-optional] DIR
-zn gen|serve|kld --model PKG ...
+zn zir build --model DIR --experts FILE --out DIR [--mtp FILE] [--mtp-vocab FILE] [--no-vision]
+              [--ple-codec q8g32|q8g128|q4g32|bf16] [--ple-hot N|0] [--hot-text FILE]
+              [--ple-q8] [--shard-mib N] [--repo ID] [--revision SHA]
+zn zir verify [--allow-missing-optional] [--allow-unsigned] DIR
+zn zir keygen FILE | zn zir sign --key FILE DIR
+zn zir publish --repo ID [--variant NAME] [--private] [--yes] DIR
+zn pull [REPO|URL] [--revision REV] [--from DIR] [--out DIR] [--variant NAME]
+        [--no-vision] [--no-mtp] [--jobs N] [--allow-unsigned]
+zn gen|serve|kld|chat --model PKG ... [--mtp PKG]
 ```
 
 ## Layout
@@ -66,7 +72,24 @@ read it, because its chat format is built in (`src/tok/chat.zig`). `verify` igno
 | `q8r64` | per row: `cols` int8, then `cols/64` f16 scales, zero-padded to 16 bytes: `Gpu.q8RowBytes`, `gpu.quantRowQ8`, byte for byte | trunk matrices and lm_head (what `offload.zig` sends to VRAM as int8); PLE with `--ple-q8` |
 | `q8g128` | per row: `cols` int8, then one f16 scale per 128 (last group may be short), unpadded: `rowq.zig` | PLE with `--ple-codec q8g128` |
 | `q4g32` | per row: `ceil(cols/2)` bytes of nibbles (value i in byte i/2, even i low), then one f16 scale per 32; value = (nibble - 8) * scale: `rowq.zig` | PLE with `--ple-codec q4g32` |
-| `q4zb` | the Q4ZB experts file (`bpx.zig`): 4096-byte header, then each layer's gate_up BP3 planes and scales and down Q4 data and scales | routed experts |
+| `q8g32` | as `q8g128` in groups of 32 (0.47% row error): `rowq.zig` | PLE, the build default, with hot rows |
+| `q4zb` | the Q4ZB experts file (`bpx.zig`, `xlayout.zig`): 4096-byte header, then each layer's gate_up planes and scales and down data and scales, in the layer's formats | routed experts |
+
+### Capabilities (`requires`)
+
+| capability | means |
+|---|---|
+| `arch.qwen4_moe`, `experts.q4zb1`, `codec.*` | as in stage 1 |
+| `experts.rot1` | the experts' inputs are Hadamard-rotated (`rot.zig`); the entry's `q4zb.rot_seed` (16 hex) is the header's seed. The GPTQ+rotation file (`experts-gptq-rot.q4x`, today's default) needs it |
+| `experts.plan1` | per-layer formats (a version 2 header); `q4zb.plan` lists each layer's `"gate_up/down"` (`bp2 bp3 q4 q8`) and the layout's size follows it |
+| `ple.hot1` | PLE row tables hold marked hot rows (`rowq.markHot`) that point into BF16 side rows |
+
+A new expert format (the trellis `tcqs7`, not on main yet) gets its own capability in
+`manifest.kindCap`; that switch is exhaustive, so adding the format to `xmat.Kind` does not
+compile until it is named there. Schema stays 1: the new fields are optional, an old reader
+refuses a package that needs them by its `requires`, and stage-2 packages load as before
+(`testdata/v1_manifest.json`: the old builder's manifest, which legacy options still produce
+byte for byte).
 
 `exact: true` marks tensors that must never be requantized: the routers (`mlp.gate`) and the
 shared-expert gate (`offload.zig`'s `exact()`). They are `raw`. A `q8r64` tensor needs
@@ -77,8 +100,11 @@ the capability of the same name); `--ple-codec` wins over `--ple-q8`.
 ### Components
 
 `config` (config.json, generation_config.json, LICENSE, NOTICE), `tokenizer` (tokenizer.json,
-tokenizer_config.json, chat_template.jinja), `embed`, `trunk`, `lm_head`, `ple` (n-gram tables),
-`experts`, and the optional `mtp` and `vision`. Components never share a shard, so a client can
+tokenizer_config.json, chat_template.jinja), `embed`, `trunk`, `lm_head`, `ple` (n-gram tables,
+and with `ple.hot1` each layer's `...ngram_embedding.hot_rows` bf16 [n, row_dim] and `hot_ids`
+i32 [n], ascending global row ids), `experts`, and the optional `mtp` (the head's tensors from
+`--mtp FILE`, a tuned head from `zn mtp-tune` the same way, and `mtp.draft_vocab` i32 [n] from
+`FILE.vocab`) and `vision`. Components never share a shard, so a client can
 leave out `vision` or `mtp` and skip their shards. The raw BF16 routed experts are left out,
 because Q4ZB replaces them (one canonical copy of the packed weights). Every checkpoint tensor
 must map to a component, or the build stops.
@@ -188,8 +214,7 @@ loader in, `zn pack`/`inspect` and `src/pack/{qpk,packer}.zig` can be deleted.
    components' entries, so their features are off: no vision tensors, and serve refuses
    images, as with a raw checkpoint without vision; no MTP tensors. `mount.present(ckpt,
    "vision"|"mtp")` tells, and `load.model` prints "the package has no ... component". MTP
-   tensors that are installed load with the rest, but no command that takes a package uses
-   them yet.
+   tensors that are installed load with the rest; `--mtp PKG` drafts with them (stage 3).
 7. **Raw only.** `quant`, `calib`, `mtp-accept` and `kld --save` need the BF16 experts and
    refuse a package.
 
@@ -226,10 +251,60 @@ Open: `kld` numbers for `--ple-q8` and for q8r64 against
 bf16 on the real model are still to be measured. Found on the way: at width 128 the GPU expert
 cache's 66-byte rows misalign `k_xc_mv`'s 8-byte loads. This does not affect the real model.
 
-## Stage 3 (not built)
+## Stage 3: today's formats, download, signing, publishing (built)
 
-`zn pull` of a package: choose a profile and components (leaving out `vision` or `mtp` is
-built: the install verifies with `--allow-missing-optional`), show the bytes and the free space,
-download shards by hash with resume, verify each shard before the rename, install atomically,
-and verify a signature over the manifest hash (IR-08, IR-09). Fuzzing malformed manifests
-(IR-09) also waits for stage 3. The unit tests cover each refusal path by hand.
+**Build defaults.** `zir build` stores the PLE tables as `q8g32` with hot rows: each PLE
+layer's rows that the built-in calibration text (`src/cli/calib.txt`, so builds are
+reproducible) reads most, at most 1% (`--ple-hot N`; `0`: none), stay BF16, as `zn ple-extract`
+keeps them (KL 0.06425 against 0.06512 for BF16 rows). `--ple-codec bf16` keeps raw tables.
+The experts file's header decides `experts.rot1`/`experts.plan1`. `--mtp FILE` takes
+`FILE.vocab` (`draft_vocab.zig`) when it exists. `--mtp PKG` makes gen, serve and chat draft
+with the package's head and vocabulary (`mount.draftVocab`).
+
+**Download.** `zn pull REPO` reads `https://huggingface.co/REPO/resolve/REV/` (`--revision`,
+default `main`; `HF_TOKEN` goes to huggingface.co only, not to the CDN it redirects to); a URL
+works the same, and `--from DIR` reads a mirror directory. Order: `variants.json` if any,
+`manifest.json` and `manifest.json.sig`, the signature checked over the raw bytes before the
+manifest is parsed, then the free space (what is left to fetch + 1 GiB), then the shards of the
+chosen components, 4 at a time (`--jobs`). Each shard streams into `shards/<sha>.part`, hashed
+as it goes; a later run hashes the part and continues with `Range: bytes=N-` (a 200 reply
+starts over), network errors retry 3 times, each resuming. A shard is renamed only when its
+hash matches; a damaged part is fetched again once from zero, a damaged download is deleted
+(`HashMismatch`). The manifest is written last (its signature first), then a full `verify`
+(with `--allow-missing-optional` after `--no-vision`/`--no-mtp`) writes the stamp. Default
+destination `~/.zinc/models/zir`, which `gen`/`serve`/`chat` then open by default. `zn pull`
+with `--run` or `--mtp` is the raw checkpoint or MTP head as before. `zn setup` offers the
+package first once `official_repo` (`cli/zir_pull.zig`) is set; it is empty until published.
+
+**Variants.** A repository may hold several packages: `variants.json` at its root,
+`{"variants":[{"name","path","bytes","min_ram_gib"}]}`, best first; each `path/manifest.json`
+(and `.sig`), all sharing the root `shards/` (identical shards, such as the experts, are stored
+once). `zn pull` takes the first whose `min_ram_gib` fits the machine's total RAM, else the
+last (smallest); `--variant NAME` overrides. `min_ram_gib` = experts + half the PLE table +
+placement's 4 GiB margin (`pull.minRamGib`): the experts in RAM as `zn plan` wants them, and
+half the PLE table cacheable. So a 30 GB machine takes q8g32 PLE and a 16 GB one q4g32.
+
+**Trust model.** The publisher signs a package with an Ed25519 key kept offline:
+`zn zir keygen FILE` writes the seed (mode 0600, never overwrites; never commit it), `zn zir
+sign --key FILE DIR` writes `manifest.json.sig` (`zir-sig 1`, the public key, the signature
+over `"zinc zir manifest v1\0" || SHA-256(manifest.json)`). The manifest pins every shard's
+SHA-256, so one signature covers every byte. zn trusts only the public keys compiled into it
+(`sign.trusted`); the list is **empty** until the owner adds the release key, so nothing
+verifies yet. `zn pull` and `zn zir verify` refuse a bad signature or an unknown key always,
+and a missing one unless `--allow-unsigned` (local builds, mirrors of one's own packages). The
+signature is detached, so the manifest's hash and the stamp are unchanged. Not covered: a
+compromised release key (rotate by shipping a zn with the new key), rollback to an older signed
+manifest (pin `--revision`), and the zn binary itself (the installer's SHA256SUMS).
+
+**Publishing.** `zn zir publish --repo ID DIR` checks the package is verified and signed, then
+prints the `hf` steps: `hf auth whoami`, `hf repos create ID --type model --exist-ok`
+(`--private` adds it), `hf upload` of `shards/` (no `.part` files), then the signature, then
+the manifest last, so a half-finished upload never names a missing shard; with `--variant` it
+prints the `variants.json` entry. `--yes` runs them. Nothing is uploaded without it.
+
+Tests (`pull_test.zig`, an in-process HTTP server with Range and faults; no network): install
+and a second run that fetches nothing; a shard cut mid-body resumes with Range on the next run
+and within a run; a damaged shard is refused and not kept, a garbage part is refetched; missing,
+untrusted and tampered signatures; `--no-vision --no-mtp`; a mirror directory with variants;
+no space. CLI: keygen (0600, no overwrite), sign, verify against the empty trust list, publish
+dry run. Fuzzing malformed manifests (`manifest_fuzz.zig`) covers the parser.
