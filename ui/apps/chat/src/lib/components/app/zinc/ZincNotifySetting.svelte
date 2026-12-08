@@ -1,8 +1,8 @@
 <script lang="ts">
 	// ZInC: "Notify when a reply is ready" (key zincNotify). Turning it on asks the browser; a
 	// refusal turns it back off. Browsers allow it only over HTTPS or on localhost.
-	import { Label } from '@ggml-org/llama-ui/ui/label';
-	import { Switch } from '@ggml-org/llama-ui/ui/switch';
+	import { Label } from '#lib/llama-ui/components/ui/label/index.ts';
+	import { Switch } from '#lib/llama-ui/components/ui/switch/index.ts';
 	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
 	import { allowNotifications } from './zinc-notify.ts';

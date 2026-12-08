@@ -1,7 +1,7 @@
 <script lang="ts">
-	import * as AlertDialog from '@ggml-org/llama-ui/ui/alert-dialog';
-	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { Input } from '@ggml-org/llama-ui/ui/input';
+	import * as AlertDialog from '#lib/llama-ui/components/ui/alert-dialog/index.ts';
+	import { Button } from '#lib/llama-ui/components/ui/button/index.ts';
+	import { Input } from '#lib/llama-ui/components/ui/input/index.ts';
 	import { Pencil } from '@lucide/svelte';
 
 	interface Props {

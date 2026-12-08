@@ -7,7 +7,7 @@ export {
 	loadHighlightLanguages,
 	resolveHighlightLanguage,
 	trimCodePadding
-} from '@ggml-org/llama-ui/code';
+} from '#lib/llama-ui/utils/index.ts';
 
 export interface IncompleteCodeBlock {
 	language: string;

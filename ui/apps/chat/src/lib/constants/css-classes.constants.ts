@@ -5,7 +5,7 @@ export {
 	ICON_CLASS_DEFAULT,
 	INPUT_CLASSES,
 	PANEL_CLOSE_MOBILE_CLASS
-} from '@ggml-org/llama-ui/constants';
+} from '#lib/llama-ui/constants/index.ts';
 
 /** A round matte glass key (see GlassKey): white glass over the page, a faint hairline, and
  *  matte-key's blur and saturation with its small shadow, so what scrolls under it softens. */

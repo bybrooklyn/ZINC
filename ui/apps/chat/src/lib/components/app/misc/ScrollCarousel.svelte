@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { cn } from '@ggml-org/llama-ui/utils';
+	import { cn } from '#lib/llama-ui/components/ui/utils.ts';
 	import { ChevronLeft, ChevronRight } from '@lucide/svelte';
 	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import { ScrollCarouselVariant } from '#lib/enums/index.ts';

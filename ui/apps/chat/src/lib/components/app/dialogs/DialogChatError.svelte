@@ -1,5 +1,5 @@
 <script lang="ts">
-	import * as AlertDialog from '@ggml-org/llama-ui/ui/alert-dialog';
+	import * as AlertDialog from '#lib/llama-ui/components/ui/alert-dialog/index.ts';
 	import { AlertTriangle, TimerOff } from '@lucide/svelte';
 	import { ErrorDialogType } from '#lib/enums/index.ts';
 

@@ -1,6 +1,6 @@
 <script lang="ts">
 	// ZInC: a top-right button for the stats panel.
-	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import { Button } from '#lib/llama-ui/components/ui/button/index.ts';
 	import { Activity } from '@lucide/svelte';
 	import ZincStatsPanel from './ZincStatsPanel.svelte';
 

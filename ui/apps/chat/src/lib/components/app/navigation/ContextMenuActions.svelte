@@ -1,6 +1,6 @@
 <script lang="ts">
 	import MenuActionsList from './MenuActionsList.svelte';
-	import * as ContextMenu from '@ggml-org/llama-ui/ui/context-menu';
+	import * as ContextMenu from '#lib/llama-ui/components/ui/context-menu/index.ts';
 	import { MenuKind } from '#lib/enums/index.ts';
 	import { deviceStore } from '#lib/stores/index.ts';
 	import type { MenuAction } from '#lib/types/index.ts';

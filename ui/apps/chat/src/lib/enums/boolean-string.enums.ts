@@ -1,1 +1,1 @@
-export { BooleanString } from '@ggml-org/llama-ui/enums';
+export { BooleanString } from '#lib/llama-ui/enums/index.ts';

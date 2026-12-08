@@ -1,9 +1,9 @@
 <script lang="ts">
 	// ZInC: GET/PUT /zinc/admin, the server's own settings; most apply after a restart.
-	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { Input } from '@ggml-org/llama-ui/ui/input';
-	import { Label } from '@ggml-org/llama-ui/ui/label';
-	import { Switch } from '@ggml-org/llama-ui/ui/switch';
+	import { Button } from '#lib/llama-ui/components/ui/button/index.ts';
+	import { Input } from '#lib/llama-ui/components/ui/input/index.ts';
+	import { Label } from '#lib/llama-ui/components/ui/label/index.ts';
+	import { Switch } from '#lib/llama-ui/components/ui/switch/index.ts';
 	import SettingsGroup from '#lib/components/app/settings/SettingsGroup.svelte';
 	import { json } from '#lib/services/zn.service.ts';
 	import { onMount } from 'svelte';

@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { buttonVariants } from '@ggml-org/llama-ui/ui/button';
-	import * as DropdownMenu from '@ggml-org/llama-ui/ui/dropdown-menu';
-	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
-	import { cn } from '@ggml-org/llama-ui/utils';
+	import { buttonVariants } from '#lib/llama-ui/components/ui/button/index.ts';
+	import * as DropdownMenu from '#lib/llama-ui/components/ui/dropdown-menu/index.ts';
+	import * as Tooltip from '#lib/llama-ui/components/ui/tooltip/index.ts';
+	import { cn } from '#lib/llama-ui/components/ui/utils.ts';
 	import { File, Folder, Plus } from '@lucide/svelte';
 	import { ATTACHMENT_MENU_TEXT, ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import { getChatFormActionsContext } from '#lib/contexts/index.ts';

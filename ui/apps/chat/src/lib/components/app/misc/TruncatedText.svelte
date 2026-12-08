@@ -1,5 +1,5 @@
 <script lang="ts">
-	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
+	import * as Tooltip from '#lib/llama-ui/components/ui/tooltip/index.ts';
 
 	interface Props {
 		text: string;

@@ -5,7 +5,6 @@ import { dirname, join, relative, resolve } from 'node:path';
 
 const app = resolve(import.meta.dir, '..');
 const ui = resolve(app, '../..');
-const lib = join(ui, 'lib/ui/src/lib');
 const EXT = /\.(ts|js|svelte|css)$/;
 
 const walk = (d: string): string[] =>
@@ -15,24 +14,11 @@ const walk = (d: string): string[] =>
 		return statSync(p).isDirectory() ? walk(p) : EXT.test(n) ? [p] : [];
 	});
 
-const ALIASES: [RegExp, string][] = [
-	[/^@ggml-org\/llama-ui\/ui\/(.+)$/, `${lib}/components/ui/$1/index.ts`],
-	[/^@ggml-org\/llama-ui\/app\/(.+)$/, `${lib}/components/app/$1/index.ts`],
-	[/^@ggml-org\/llama-ui\/constants$/, `${lib}/constants/index.ts`],
-	[/^@ggml-org\/llama-ui\/enums$/, `${lib}/enums/index.ts`],
-	[/^@ggml-org\/llama-ui\/code$/, `${lib}/utils/index.ts`],
-	[/^@ggml-org\/llama-ui\/utils$/, `${lib}/components/ui/utils.ts`],
-	[/^@ggml-org\/llama-ui\/(theme|tokens|fonts|surfaces)\.css$/, `${lib}/styles/$1.css`],
-	[/^@ggml-org\/llama-ui\/styles\/(.+)$/, `${lib}/styles/$1`],
-	[/^@ggml-org\/llama-ui$/, `${lib}/index.ts`],
-];
-
 function resolveSpec(spec: string, from: string): string | null {
 	let base: string | null = null;
 	if (spec.startsWith('.')) base = resolve(dirname(from), spec);
-	else if (spec.startsWith('#lib')) base = (from.startsWith(lib) ? lib : join(app, 'src/lib')) + spec.slice(4);
+	else if (spec.startsWith('#lib')) base = join(app, 'src/lib') + spec.slice(4);
 	else if (spec.startsWith('$lib')) base = join(app, 'src/lib') + spec.slice(4);
-	else for (const [re, to] of ALIASES) if (re.test(spec)) base = spec.replace(re, to);
 	if (!base) return null;
 	base = base.split('?')[0];
 	for (const c of [base, `${base}.d.ts`, base.replace(/\.js$/, '.ts'), `${base}.ts`, `${base}.js`, `${base}.svelte`, `${base}/index.ts`, `${base}/index.js`])

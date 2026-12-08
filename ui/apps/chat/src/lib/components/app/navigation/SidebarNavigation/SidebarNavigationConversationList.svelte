@@ -2,7 +2,7 @@
 	import SidebarNavigationConversationItem from './SidebarNavigationConversationItem.svelte';
 	import SidebarNavigationSectionHeading from './SidebarNavigationSectionHeading.svelte';
 	import SidebarNavigationShowMore from './SidebarNavigationShowMore.svelte';
-	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
+	import * as Collapsible from '#lib/llama-ui/components/ui/collapsible/index.ts';
 	import { MoreHorizontal, Upload } from '@lucide/svelte';
 	import { ContextMenuActions, DropdownMenuActions } from '#lib/components/app/index.ts';
 	import {

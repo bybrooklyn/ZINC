@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { InsetListRow } from '@ggml-org/llama-ui/app/sheets';
-	import { Button, type ButtonVariant } from '@ggml-org/llama-ui/ui/button';
+	import { InsetListRow } from '#lib/llama-ui/components/app/sheets/index.ts';
+	import { Button, type ButtonVariant } from '#lib/llama-ui/components/ui/button/index.ts';
 	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import type { Component } from 'svelte';
 

@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
+	import { Button } from '#lib/llama-ui/components/ui/button/index.ts';
+	import * as Tooltip from '#lib/llama-ui/components/ui/tooltip/index.ts';
 	import { ArrowUp, LoaderCircle } from '@lucide/svelte';
 
 	interface Props {

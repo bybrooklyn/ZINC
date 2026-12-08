@@ -1,17 +1,5 @@
-/*
- * Llama UI's theme: fonts, tokens, surfaces and the Tailwind theme the components read.
- * Consumers import it after Tailwind, tw-animate-css, which the components' enter and exit
- * animations come from (a peer dependency, like Tailwind), and @ggml-org/llama-brand's colours,
- * which the primitives build on. Stylesheets here import no package, so an app that compiles
- * these sources itself resolves all three from its own node_modules:
- *
- *   @import 'tailwindcss';
- *   @import 'tw-animate-css';
- *   @import '@ggml-org/llama-brand/css/colors.css';
- *   @import '@ggml-org/llama-ui/theme.css';
- *
- * Dark mode is the `dark` class on <html>.
- */
+/* Llama UI's theme: fonts, tokens, surfaces and the Tailwind theme the components read; app.css
+   imports it after Tailwind, tw-animate-css and the brand's colours. Dark mode is `dark` on <html>. */
 
 @import './fonts.css';
 @import './tokens.css';

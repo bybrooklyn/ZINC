@@ -1,5 +1,5 @@
 <script lang="ts">
-	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
+	import * as Dialog from '#lib/llama-ui/components/ui/dialog/index.ts';
 	import { MermaidPreview } from '#lib/components/app/content/index.ts';
 
 	interface Props {

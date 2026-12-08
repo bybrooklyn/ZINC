@@ -4,14 +4,14 @@ import {
 	SHORTCUT_SETTINGS
 } from './keyboard-shortcuts.constants';
 import { ROUTES } from './routes.constants';
-import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants';
+import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '#lib/llama-ui/constants/index.ts';
 import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
 import { SidebarAction } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
-export { COLLAPSIBLE_TRANSITION_MS } from '@ggml-org/llama-ui/constants';
+export { COLLAPSIBLE_TRANSITION_MS } from '#lib/llama-ui/constants/index.ts';
 
 /** Delay before a copied affordance resets from its check to the copy icon. */
 export const COPY_FEEDBACK_RESET_MS = 1500;

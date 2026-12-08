@@ -1,5 +1,5 @@
 <script lang="ts">
-	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
+	import * as Dialog from '#lib/llama-ui/components/ui/dialog/index.ts';
 	import { X } from '@lucide/svelte';
 	import { SettingsChat } from '#lib/components/app/settings/index.ts';
 	import { PANEL_CLOSE_MOBILE_CLASS } from '#lib/constants/index.ts';

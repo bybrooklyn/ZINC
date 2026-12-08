@@ -1,7 +1,7 @@
 <script lang="ts">
-	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { Input } from '@ggml-org/llama-ui/ui/input';
-	import { Label } from '@ggml-org/llama-ui/ui/label';
+	import { Button } from '#lib/llama-ui/components/ui/button/index.ts';
+	import { Input } from '#lib/llama-ui/components/ui/input/index.ts';
+	import { Label } from '#lib/llama-ui/components/ui/label/index.ts';
 	import { AlertTriangle, CheckCircle, Key, RefreshCw, XCircle } from '@lucide/svelte';
 	import {
 		HEADERS,

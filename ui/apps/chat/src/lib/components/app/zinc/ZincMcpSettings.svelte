@@ -1,10 +1,10 @@
 <script lang="ts">
 	// ZInC: GET/PUT /zinc/mcp, the MCP servers zn starts (a stdio command) or calls (an HTTP URL);
 	// their tools reach the model as mcp__<server>__<tool>.
-	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { Input } from '@ggml-org/llama-ui/ui/input';
-	import { Switch } from '@ggml-org/llama-ui/ui/switch';
-	import { Textarea } from '@ggml-org/llama-ui/ui/textarea';
+	import { Button } from '#lib/llama-ui/components/ui/button/index.ts';
+	import { Input } from '#lib/llama-ui/components/ui/input/index.ts';
+	import { Switch } from '#lib/llama-ui/components/ui/switch/index.ts';
+	import { Textarea } from '#lib/llama-ui/components/ui/textarea/index.ts';
 	import { Plus, Trash2 } from '@lucide/svelte';
 	import SettingsGroup from '#lib/components/app/settings/SettingsGroup.svelte';
 	import { json } from '#lib/services/zn.service.ts';

@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Search the chats: titles and text, by zn (GET /zinc/conversations?q=); the recent ones
 	// while nothing is typed.
-	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
+	import * as Dialog from '#lib/llama-ui/components/ui/dialog/index.ts';
 	import { ArrowDown, ArrowUp, CornerDownLeft, Loader2, MessageSquare, X } from '@lucide/svelte';
 	import { ActionIcon } from '#lib/components/app/index.ts';
 	import { ICON_CLASS_DEFAULT, ICON_CLASS_SM, ICON_CLASS_XS } from '#lib/constants/index.ts';

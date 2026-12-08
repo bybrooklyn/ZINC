@@ -1,7 +1,7 @@
 <script lang="ts">
 	// ZInC: first-run setup (`zn setup --web`). Shown over the chat while the server reports
 	// "not set up"; runs the same steps as `zn setup`, then restarts the server as `zn serve`.
-	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import { Button } from '#lib/llama-ui/components/ui/button/index.ts';
 	import { getAuthHeaders, getJsonHeaders } from '#lib/utils/api-headers.ts';
 	import { onDestroy, onMount } from 'svelte';
 

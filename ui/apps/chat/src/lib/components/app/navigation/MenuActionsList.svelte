@@ -1,7 +1,7 @@
 <script lang="ts">
-	import * as ContextMenu from '@ggml-org/llama-ui/ui/context-menu';
-	import * as DropdownMenu from '@ggml-org/llama-ui/ui/dropdown-menu';
-	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
+	import * as ContextMenu from '#lib/llama-ui/components/ui/context-menu/index.ts';
+	import * as DropdownMenu from '#lib/llama-ui/components/ui/dropdown-menu/index.ts';
+	import * as Tooltip from '#lib/llama-ui/components/ui/tooltip/index.ts';
 	import { KeyboardShortcutInfo } from '#lib/components/app/index.ts';
 	import { MenuKind } from '#lib/enums/index.ts';
 	import { deviceStore } from '#lib/stores/index.ts';

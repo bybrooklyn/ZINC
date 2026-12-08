@@ -5,8 +5,8 @@
 @import 'tw-animate-css';
 /* the brand's colours, which Llama UI's primitives build on */
 @import '@ggml-org/llama-brand/css/colors.css';
-/* Llama UI's theme (ui/lib/ui): fonts, tokens, surfaces, the shadcn names and base styles */
-@import '../../../lib/ui/src/lib/styles/theme.css';
+/* Llama UI's theme (lib/llama-ui): fonts, tokens, surfaces, the shadcn names and base styles */
+@import './lib/llama-ui/styles/theme.css';
 @import './lib/styles/safe-area.css';
 
 :root {

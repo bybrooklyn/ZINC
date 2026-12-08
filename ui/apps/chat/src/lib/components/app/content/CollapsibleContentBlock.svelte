@@ -1,6 +1,6 @@
 <script lang="ts">
-	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
-	import { cn } from '@ggml-org/llama-ui/utils';
+	import * as Collapsible from '#lib/llama-ui/components/ui/collapsible/index.ts';
+	import { cn } from '#lib/llama-ui/components/ui/utils.ts';
 	import ChevronDown from '@lucide/svelte/icons/chevron-down';
 	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import type { Snippet } from 'svelte';

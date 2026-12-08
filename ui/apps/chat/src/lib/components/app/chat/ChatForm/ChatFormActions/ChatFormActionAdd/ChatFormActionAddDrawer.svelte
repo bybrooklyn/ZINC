@@ -1,7 +1,7 @@
 <script lang="ts">
-	import { InsetList, InsetListRow, SheetHeader } from '@ggml-org/llama-ui/app/sheets';
-	import { SHEET_CONTENT_CLASS } from '@ggml-org/llama-ui/constants';
-	import * as Drawer from '@ggml-org/llama-ui/ui/drawer';
+	import { InsetList, InsetListRow, SheetHeader } from '#lib/llama-ui/components/app/sheets/index.ts';
+	import { SHEET_CONTENT_CLASS } from '#lib/llama-ui/constants/index.ts';
+	import * as Drawer from '#lib/llama-ui/components/ui/drawer/index.ts';
 	import { Camera, File, Folder } from '@lucide/svelte';
 	import { ATTACHMENT_MENU_TEXT, SHEET_SHORT_HEIGHT_CLASS } from '#lib/constants/index.ts';
 	import { getChatFormActionsContext } from '#lib/contexts/index.ts';

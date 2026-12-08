@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Card } from '@ggml-org/llama-ui/ui/card';
+	import { Card } from '#lib/llama-ui/components/ui/card/index.ts';
 	import { ChatAttachmentsList, MarkdownContent } from '#lib/components/app/index.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessageExtra } from '#lib/types/database.js';

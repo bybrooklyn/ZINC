@@ -1,8 +1,8 @@
 <script lang="ts">
 	// ZInC: a small key in the composer that opens a menu of choices (thinking level, tools),
 	// styled as upstream's model picker key.
-	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import * as DropdownMenu from '@ggml-org/llama-ui/ui/dropdown-menu';
+	import { Button } from '#lib/llama-ui/components/ui/button/index.ts';
+	import * as DropdownMenu from '#lib/llama-ui/components/ui/dropdown-menu/index.ts';
 	import { Check } from '@lucide/svelte';
 	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import type { Component } from 'svelte';

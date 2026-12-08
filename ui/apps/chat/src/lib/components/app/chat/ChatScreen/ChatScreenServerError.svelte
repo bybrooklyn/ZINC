@@ -1,5 +1,5 @@
 <script lang="ts">
-	import * as Alert from '@ggml-org/llama-ui/ui/alert';
+	import * as Alert from '#lib/llama-ui/components/ui/alert/index.ts';
 	import { AlertTriangle, Loader2, RefreshCw } from '@lucide/svelte';
 	import { HTTP_STATUS, ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import { serverStore } from '#lib/stores/index.ts';

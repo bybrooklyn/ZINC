@@ -1,4 +1,3 @@
-import { llamaUiPlugin } from './scripts/vite-plugin-llama-ui.ts';
 import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
@@ -36,7 +35,6 @@ const relativeIndex: Plugin = {
 export default defineConfig({
 	build: { assetsInlineLimit: 32000, chunkSizeWarningLimit: 3072, minify: true },
 	plugins: [
-		llamaUiPlugin(),
 		katexWoff2,
 		tailwindcss(),
 		sveltekit({

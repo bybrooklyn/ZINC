@@ -1,6 +1,6 @@
 <script lang="ts">
 	// A tool call waiting for approval (manual mode): Allow, Deny, or always allow this tool.
-	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import { Button } from '#lib/llama-ui/components/ui/button/index.ts';
 	import { ShieldQuestion } from '@lucide/svelte';
 	import { ChatMessageActionCard } from '#lib/components/app/index.ts';
 

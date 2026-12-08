@@ -1,6 +1,6 @@
 <script lang="ts">
 	import '../app.css';
-	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
+	import * as Tooltip from '#lib/llama-ui/components/ui/tooltip/index.ts';
 	import { GlassKey, MenuIcon, SidebarNavigation, ZincImportOld } from '#lib/components/app/index.ts';
 	import {
 		BOX_BORDER,

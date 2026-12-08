@@ -1,9 +1,9 @@
 <script lang="ts">
-	import { Input } from '@ggml-org/llama-ui/ui/input';
-	import { Label } from '@ggml-org/llama-ui/ui/label';
-	import { Switch } from '@ggml-org/llama-ui/ui/switch';
-	import { Textarea } from '@ggml-org/llama-ui/ui/textarea';
-	import * as ToggleGroup from '@ggml-org/llama-ui/ui/toggle-group';
+	import { Input } from '#lib/llama-ui/components/ui/input/index.ts';
+	import { Label } from '#lib/llama-ui/components/ui/label/index.ts';
+	import { Switch } from '#lib/llama-ui/components/ui/switch/index.ts';
+	import { Textarea } from '#lib/llama-ui/components/ui/textarea/index.ts';
+	import * as ToggleGroup from '#lib/llama-ui/components/ui/toggle-group/index.ts';
 	import { ICON_CLASS_DEFAULT, SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import type { SettingsConfigType, SettingsFieldConfig } from '#lib/types/index.ts';

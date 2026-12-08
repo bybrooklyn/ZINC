@@ -1,6 +1,6 @@
 <script lang="ts">
 	// ZInC: upstream's context dial (ContextGaugeDial), fed by the last reply's timings and /props
-	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
+	import * as Tooltip from '#lib/llama-ui/components/ui/tooltip/index.ts';
 	import GlassKey from '#lib/components/app/actions/GlassKey.svelte';
 	import { conversationsStore, serverStore } from '#lib/stores/index.ts';
 

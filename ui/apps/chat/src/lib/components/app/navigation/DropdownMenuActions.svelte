@@ -1,9 +1,9 @@
 <script lang="ts">
 	import MenuActionsList from './MenuActionsList.svelte';
-	import * as Drawer from '@ggml-org/llama-ui/ui/drawer';
-	import * as DropdownMenu from '@ggml-org/llama-ui/ui/dropdown-menu';
-	import { Separator } from '@ggml-org/llama-ui/ui/separator';
-	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
+	import * as Drawer from '#lib/llama-ui/components/ui/drawer/index.ts';
+	import * as DropdownMenu from '#lib/llama-ui/components/ui/dropdown-menu/index.ts';
+	import { Separator } from '#lib/llama-ui/components/ui/separator/index.ts';
+	import * as Tooltip from '#lib/llama-ui/components/ui/tooltip/index.ts';
 	import { KeyboardShortcutInfo } from '#lib/components/app/index.ts';
 	import { MenuKind } from '#lib/enums/index.ts';
 	import { deviceStore } from '#lib/stores/index.ts';

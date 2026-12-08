@@ -1,4 +1,4 @@
-export { ColorMode, MouseButton, PointerType, TooltipSide } from '@ggml-org/llama-ui/enums';
+export { ColorMode, MouseButton, PointerType, TooltipSide } from '#lib/llama-ui/enums/index.ts';
 
 export enum ScrollCarouselVariant {
 	CENTER = 'center',
