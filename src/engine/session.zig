@@ -433,6 +433,7 @@ pub const Session = struct {
             return e;
         }).?;
         if (self.generation_usage) |usage| usage.prompt_ns = self.generationNow() - prompt_start;
+        if (std.c.getenv("ZINC_LOGITS_OUT")) |p| dumpLogits(p, logits);
         const snap_start = ttft.now();
         try self.endPrompt(prompt, start);
         if (drafter) |d| if (d.mark) |m| m(d.ctx);
@@ -490,6 +491,13 @@ pub const Session = struct {
             if (drafter) |d| if (d.accept) |accept| accept(d.ctx, &.{next}, self.st.streams);
         }
         return produced;
+    }
+
+    /// ZINC_LOGITS_OUT=FILE: the logits after each prompt, raw F32 (two prefill paths' A/B).
+    fn dumpLogits(path: [*:0]const u8, lg: []const f32) void {
+        const f = std.c.fopen(path, "wb") orelse return;
+        defer _ = std.c.fclose(f);
+        _ = std.c.fwrite(lg.ptr, 4, lg.len, f);
     }
 
     pub fn specOptions(self: *Session) ?spec.Options {
