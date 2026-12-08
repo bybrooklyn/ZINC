@@ -324,7 +324,7 @@ const Tests = struct {
         r.setName(b.fmt("test {s} ({s})", .{ c.name, x }));
         r.step.dependOn(after);
         r.setEnvironmentVariable("ZINC_TEST_TIER", x);
-        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_RUN" }) |k|
+        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN" }) |k|
             if (b.graph.environ_map.get(k)) |v| r.setEnvironmentVariable(k, v);
         const root = b.root.toString(b.allocator) catch @panic("oom");
         const tmp = b.fmt("{s}/.zig-cache/tmp", .{if (root.len == 0) "." else root});

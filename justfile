@@ -39,13 +39,25 @@ build:
     if command -v bun >/dev/null || [[ -x "$HOME/.bun/bin/bun" ]]; then scripts/get-ui.sh build/ui || echo "just: chat UI build failed; zn gets the built-in page"; fi
     zig build --release=fast -Dcpu=native
 
-# unit, oracle, golden and GPU tests (tiny model, ~200 MB)
+# the fast unit tier, while iterating: no GPU, no spawned servers (docs/TESTING.md)
 test:
-    zig build test --release=fast --summary all
+    nice -n 19 zig build test --release=fast --summary all --test-timeout 10m
 
-# debug tests (bounds checks on)
+# the GPU tier (ZINC_REQUIRE_GPU=1: a skip fails)
+test-gpu:
+    nice -n 19 zig build test-gpu --release=fast --summary all --test-timeout 10m
+
+# forked serve, eval and shutdown tests
+test-e2e:
+    nice -n 19 zig build test-e2e --release=fast --summary all --test-timeout 10m
+
+# every test, before reporting work done
+test-all:
+    nice -n 19 zig build test-all --release=fast --summary all --test-timeout 10m
+
+# the unit tier in debug (bounds checks on)
 test-debug:
-    zig build test --summary all
+    nice -n 19 zig build test --summary all --test-timeout 10m
 
 # compile tests and binary without running
 check:
@@ -53,19 +65,26 @@ check:
 
 # format the sources
 fmt:
-    zig fmt src build.zig tools/uipack.zig
+    zig fmt src build.zig tools/uipack.zig tools/test_runner
 
 # fail if anything is not formatted
 fmt-check:
-    zig fmt --check src build.zig tools/uipack.zig
+    zig fmt --check src build.zig tools/uipack.zig tools/test_runner
 
 # rebuild src/gpu/matvec.ptx (nvcc, sm_75), matvec_sm80.ptx (nvcc, Ampere+) and matvec_sm61.ptx (clang++, Pascal) from matvec.cu
 ptx:
     NVCC="${NVCC:-/opt/cuda/bin/nvcc}" zig build ptx
 
-# everything before a push: format, tests, release build
-ci: fmt-check test
-    zig build --release=fast
+# before a push: format, every test (GPU ones must run where there is a GPU, also on sm_61 PTX), release + aarch64 builds
+ci: fmt-check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    gpu=0
+    if nvidia-smi -L >/dev/null 2>&1; then gpu=1; export ZINC_REQUIRE_GPU=1; fi
+    nice -n 19 zig build test-all --release=fast --summary all --test-timeout 10m
+    if [[ $gpu == 1 ]]; then ZINC_PTX=61 nice -n 19 zig build test-gpu --release=fast --summary all --test-timeout 10m; fi
+    nice -n 19 zig build --release=fast
+    for t in aarch64-macos aarch64-linux; do nice -n 19 zig build -Dtarget=$t --release=fast --prefix .zig-cache/cross/$t; done
 
 # copy zn to ~/.local/bin (or ZINC_BIN_DIR)
 install: build

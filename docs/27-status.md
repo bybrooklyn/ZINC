@@ -97,10 +97,10 @@ The llama.cpp chat UI is copyright © 2023–2026 The ggml authors and licensed 
 
 ## Tests
 
-`just` lists the common tasks (`just ci` before a push; recipes marked "real model" map the 112 GB checkpoint).
+`just` lists the common tasks (`just ci` before a push; recipes marked "real model" map the 112 GB checkpoint). Tests come in tiers (docs/TESTING.md): `just test` is the unit tier (no GPU, no spawned servers; ~40 s of tests after a ~3 min build), `just test-gpu`, `just test-e2e` (forked `zn serve`, `zn eval --local`, sandboxes) and `just test-all` (every test). After a run a report lists every skip with its reason and the slowest tests. `just ci` runs `test-all` with `ZINC_REQUIRE_GPU=1` where there is a GPU (a GPU skip fails), the GPU tier again on the sm_61 PTX, and the aarch64 macOS/Linux cross builds; GitHub Actions runs the CPU tests, formatting and the cross builds.
 
 ```sh
-zig build test --release=fast
+zig build test --release=fast         # the unit tier; test-gpu, test-e2e, test-all
 python3 tools/golden/make_golden.py   # regenerate the reference fixture (needs numpy)
 ```
 
