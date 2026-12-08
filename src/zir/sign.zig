@@ -63,6 +63,13 @@ pub fn check(manifest: []const u8, sig_text: ?[]const u8, keys: []const [32]u8) 
     return fail(Error.BadSignature, "the signature does not match the manifest", .{});
 }
 
+/// The key a signature file names (not checked).
+pub fn keyOf(sig_text: []const u8) ?[32]u8 {
+    var pk: [32]u8 = undefined;
+    field(sig_text, "key", &pk) catch return null;
+    return pk;
+}
+
 /// Policy for a package: a good trusted signature, or none at all with `allow_unsigned`.
 pub fn require(manifest: []const u8, sig_text: ?[]const u8, keys: []const [32]u8, allow_unsigned: bool) Error!?[32]u8 {
     return check(manifest, sig_text, keys) catch |e| {

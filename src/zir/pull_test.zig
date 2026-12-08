@@ -201,3 +201,36 @@ test "pull: from a directory with variants; no room is refused before any shard"
     o.variant = "nope";
     try testing.expectError(error.NoVariant, pull.run(io, testing.allocator, &o));
 }
+
+test "zir CLI: keygen, sign, verify against the built-in keys, publish dry run" {
+    var f = try zt.fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const a = f.arena.allocator();
+    const zcli = @import("../cli/zir.zig");
+    var sink: std.Io.Writer.Allocating = .init(a);
+    const w = &sink.writer;
+    const dir = f.opts.out_dir;
+    _ = try zb.build(io, gpa, &f.opts, null);
+    try testing.expect(try zcli.run(io, gpa, &.{ "verify", dir }, w) != 0); // unsigned
+    try testing.expectEqual(0, try zcli.run(io, gpa, &.{ "verify", "--allow-unsigned", dir }, w));
+    // publishing needs a signature
+    try testing.expect(try zcli.run(io, gpa, &.{ "publish", "--repo", "o/n", dir }, w) != 0);
+    const key = f.path("k.key");
+    try testing.expectEqual(0, try zcli.run(io, gpa, &.{ "keygen", key }, w));
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), (try std.Io.Dir.cwd().statFile(io, key, .{})).permissions.toMode() & 0o777);
+    try testing.expect(try zcli.run(io, gpa, &.{ "keygen", key }, w) != 0); // never overwrites
+    try testing.expectEqual(0, try zcli.run(io, gpa, &.{ "sign", "--key", key, dir }, w));
+    // signed, but not by a key this build trusts (its list is empty): refused, even allowed
+    try testing.expect(try zcli.run(io, gpa, &.{ "verify", dir }, w) != 0);
+    try testing.expect(try zcli.run(io, gpa, &.{ "verify", "--allow-unsigned", dir }, w) != 0);
+    sink.clearRetainingCapacity();
+    try testing.expectEqual(0, try zcli.run(io, gpa, &.{ "publish", "--repo", "o/n", "--variant", "q8", dir }, w));
+    const t = sink.written();
+    const shards = std.mem.indexOf(u8, t, "hf upload o/n") orelse return error.TestUnexpectedResult;
+    const man = std.mem.indexOf(u8, t, "q8/manifest.json --type") orelse return error.TestUnexpectedResult;
+    try testing.expect(shards < man and std.mem.indexOf(u8, t, "dry run") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "not in this zn's trusted list") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "\"name\":\"q8\"") != null);
+}

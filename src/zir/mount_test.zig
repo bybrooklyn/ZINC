@@ -563,8 +563,9 @@ test "zir load: vision and mtp may be left out at install, required parts may no
     try testing.expectError(error.StaleStamp, mount.open(io, gpa, o.out_dir));
     const zcli = @import("../cli/zir.zig");
     var sink: std.Io.Writer.Allocating = .init(a);
-    try testing.expect(try zcli.run(io, gpa, &.{ "verify", o.out_dir }, &sink.writer) != 0);
-    try testing.expectEqual(0, try zcli.run(io, gpa, &.{ "verify", "--allow-missing-optional", o.out_dir }, &sink.writer));
+    try testing.expect(try zcli.run(io, gpa, &.{ "verify", "--allow-unsigned", o.out_dir }, &sink.writer) != 0);
+    try testing.expect(try zcli.run(io, gpa, &.{ "verify", "--allow-missing-optional", o.out_dir }, &sink.writer) != 0); // unsigned
+    try testing.expectEqual(0, try zcli.run(io, gpa, &.{ "verify", "--allow-missing-optional", "--allow-unsigned", o.out_dir }, &sink.writer));
     try testing.expect(std.mem.indexOf(u8, sink.written(), "mtp: not installed") != null);
     {
         var ck: Checkpoint = undefined;
