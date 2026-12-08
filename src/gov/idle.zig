@@ -140,13 +140,24 @@ fn fill(b: []const u8, cancel: *const std.atomic.Value(bool)) void {
     fillRange(f.fd, @intCast(f.off), b.len, cancel);
 }
 
-/// readahead in chunks: one call over the whole span is capped by the kernel (a couple of
-/// MB per call), and only chunks can be cancelled.
+/// readahead in chunks: one call over the whole span is capped by the kernel, and only
+/// chunks can be cancelled. Where readahead leaves a chunk mostly uncached (compressed
+/// btrfs: the test below failed with readahead alone) the chunk is read through instead.
 pub fn fillRange(fd: c_int, off: i64, len: usize, cancel: *const std.atomic.Value(bool)) void {
+    const dio = @import("../sys/dio.zig");
     const chunk = 8 << 20;
+    const scratch = std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(dio.page), 1 << 20) catch return;
+    defer std.heap.page_allocator.free(scratch);
     var at: usize = 0;
     while (at < len and !cancel.load(.acquire)) : (at += chunk) {
-        if (readahead(fd, off + @as(i64, @intCast(at)), @min(chunk, len - at)) < 0) return;
+        const n = @min(chunk, len - at);
+        const o = off + @as(i64, @intCast(at));
+        if (readahead(fd, o, n) < 0) return;
+        if (dio.cachedPages(fd, @intCast(o), n) * dio.page * 10 >= n * 9) continue;
+        var p: usize = 0;
+        while (p < n and !cancel.load(.acquire)) : (p += scratch.len) {
+            if (std.c.pread(fd, scratch.ptr, @min(scratch.len, n - p), o + @as(i64, @intCast(p))) <= 0) return;
+        }
     }
 }
 
