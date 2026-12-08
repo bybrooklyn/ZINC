@@ -104,6 +104,16 @@ pub fn drop(b: []const u8) void {
 
 extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
 
+pub const At = struct { fd: c_int, off: usize };
+
+/// The registered file and offset behind address `p` (the fd lives with the mapping).
+pub fn lookup(p: usize) ?At {
+    acquire();
+    defer release();
+    for (maps[0..n]) |x| if (p >= x.lo and p < x.hi) return .{ .fd = x.fd, .off = x.off + p - x.lo };
+    return null;
+}
+
 test "the kept descriptor closes on exec (a restart re-execs serve)" {
     const fd = std.c.open("/proc/self/exe", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
     defer _ = std.c.close(fd);

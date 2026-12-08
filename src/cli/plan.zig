@@ -60,6 +60,7 @@ pub fn dry(io: std.Io, gpa: std.mem.Allocator, w: placement.Want, vram: ?u64, ra
     const v = vram orelse if (gpu) probeVram(gpa) else null;
     const r = ram orelse nonZero(load.availableRam(io));
     try placement.format(placement.plan(placement.qwen4, v, r, w.fromEnv()), out);
+    try @import("../engine/xtier_plan.zig").table(out);
     try out.flush();
 }
 

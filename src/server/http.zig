@@ -36,6 +36,8 @@ const ui_html = @embedFile("ui.html");
 /// The reply being formatted hit its token limit (set from the session after generation;
 /// per connection thread).
 threadlocal var reply_truncated: bool = false;
+/// The stop string a buffered reply ended at (Anthropic stop_sequence).
+threadlocal var reply_stop: ?[]const u8 = null;
 
 pub const ServerConfig = struct {
     host: [4]u8 = .{ 127, 0, 0, 1 },
@@ -421,7 +423,7 @@ fn formatAnthropicResponseWithThinking(alloc: std.mem.Allocator, raw_model_outpu
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
 
-    const stop_reason = if (ctx.tools.items.len > 0) "tool_use" else if (reply_truncated) "max_tokens" else "end_turn";
+    const stop_reason = if (ctx.tools.items.len > 0) "tool_use" else if (reply_truncated) "max_tokens" else if (reply_stop != null) "stop_sequence" else "end_turn";
     try out.appendSlice(alloc, "{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[");
 
     var first = true;
@@ -456,7 +458,13 @@ fn formatAnthropicResponseWithThinking(alloc: std.mem.Allocator, raw_model_outpu
 
     try out.appendSlice(alloc, "],\"stop_reason\":\"");
     try out.appendSlice(alloc, stop_reason);
-    try out.appendSlice(alloc, "\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}");
+    try out.appendSlice(alloc, "\",\"stop_sequence\":");
+    if (std.mem.eql(u8, stop_reason, "stop_sequence")) {
+        try out.append(alloc, '"');
+        try appendJsonEscaped(alloc, &out, reply_stop.?);
+        try out.append(alloc, '"');
+    } else try out.appendSlice(alloc, "null");
+    try out.appendSlice(alloc, ",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}");
     return out.toOwnedSlice(alloc);
 }
 
@@ -670,39 +678,41 @@ pub fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: u
     }
     if (obj.get("timings_per_token")) |v| out.timings_per_token = v == .bool and v.bool;
     if (obj.get("reasoning_format")) |v| out.raw_reasoning = v == .string and std.mem.eql(u8, v.string, "none");
-    if (obj.get("max_tokens") orelse obj.get("max_completion_tokens") orelse obj.get("max_output_tokens") orelse obj.get("n_predict")) |mt| {
-        if (mt == .integer and mt.integer == -1) out.max_tokens = std.math.maxInt(usize);
-        if (mt == .integer and mt.integer > 0) {
-            out.max_tokens = @min(@as(usize, @intCast(mt.integer)), 16384);
-        }
+    // the first one given as a number (null skips); the context bounds any size
+    for ([_][]const u8{ "max_tokens", "max_completion_tokens", "max_output_tokens", "n_predict" }) |k| {
+        const mt = obj.get(k) orelse continue;
+        if (mt != .integer) continue;
+        if (mt.integer == -1) out.max_tokens = std.math.maxInt(usize);
+        if (mt.integer > 0) out.max_tokens = @intCast(mt.integer);
+        break;
     }
     if (obj.get("n_predict")) |v| {
         if (v == .integer and v.integer == 0) out.max_tokens = 0;
     }
-    if (obj.get("temperature")) |t| {
+    if (obj.get("temperature")) |t| if (t != .null) {
         const tf: f32 = switch (t) {
             .float => @floatCast(t.float),
             .integer => @floatFromInt(t.integer),
             else => 0.0,
         };
         out.sample.temperature = std.math.clamp(tf, 0.0, 2.0);
-    }
-    if (obj.get("top_p")) |tp| {
+    };
+    if (obj.get("top_p")) |tp| if (tp != .null) {
         const pf: f32 = switch (tp) {
             .float => @floatCast(tp.float),
             .integer => @floatFromInt(tp.integer),
             else => 0.95,
         };
         out.sample.top_p = std.math.clamp(pf, 0.05, 1.0);
-    }
-    if (obj.get("min_p")) |mp| {
+    };
+    if (obj.get("min_p")) |mp| if (mp != .null) {
         const f: f32 = switch (mp) {
             .float => @floatCast(mp.float),
             .integer => @floatFromInt(mp.integer),
             else => 0,
         };
         out.sample.min_p = std.math.clamp(f, 0.0, 1.0);
-    }
+    };
     if (obj.get("seed")) |sd| {
         if (sd == .integer) out.seed = @bitCast(sd.integer);
     }
@@ -880,9 +890,13 @@ fn generateBuffered(fd: ?std.c.fd_t, lm: *engine.Session, alloc: std.mem.Allocat
 /// `text` up to the earliest stop string (the stop string is not part of the reply).
 fn cutAtStop(text: []const u8, stop_list: []const []const u8) []const u8 {
     var end = text.len;
+    reply_stop = null;
     for (stop_list) |st| {
         if (st.len == 0) continue;
-        if (std.mem.indexOf(u8, text, st)) |i| end = @min(end, i);
+        if (std.mem.indexOf(u8, text, st)) |i| if (i < end) {
+            end = i;
+            reply_stop = st;
+        };
     }
     return text[0..end];
 }
@@ -1096,8 +1110,9 @@ pub fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming
         return;
     }
     var buf: [512]u8 = undefined;
-    if (api == .responses) {
-        const ev = std.fmt.bufPrint(&buf, "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\",\"error\":{s}}}}}\n\n", .{failure.body}) catch unreachable;
+    if (api == .responses) { // response.error is {code, message}: unwrap {"error":{"type":..}}
+        const inner = failure.body["{\"error\":{\"type\"".len .. failure.body.len - 1];
+        const ev = std.fmt.bufPrint(&buf, "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\",\"error\":{{\"code\"{s}}}}}\n\n", .{inner}) catch unreachable;
         writeAll(fd, ev) catch {};
         return;
     }
@@ -1107,6 +1122,22 @@ pub fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming
         if (api == .openai) "data: [DONE]\n\n" else "",
     }) catch unreachable;
     writeAll(fd, event) catch {};
+}
+
+test "a failed Responses stream: response.error is {code, message}" {
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    reportChatFailure(fds[0], .responses, error.InvalidRequest, true);
+    _ = std.c.close(fds[0]);
+    var buf: [1024]u8 = undefined;
+    const n: usize = @intCast(std.c.read(fds[1], &buf, buf.len));
+    const line = buf[std.mem.indexOf(u8, buf[0..n], "data: ").? + 6 .. std.mem.lastIndexOf(u8, buf[0..n], "\n\n").?];
+    const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+    defer v.deinit();
+    const e = v.value.object.get("response").?.object.get("error").?.object;
+    try std.testing.expectEqualStrings("invalid_request_error", e.get("code").?.string);
+    try std.testing.expect(e.get("message") != null and e.get("error") == null);
 }
 
 pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !Response {
@@ -1137,6 +1168,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     const line_end = std.mem.indexOf(u8, req, "\r\n") orelse req.len;
     const req_line = req[0..line_end];
 
+    if (try idleRoute(alloc, cfg, req_line)) |r| return r;
     if (try zincRoutes(alloc, cfg, req)) |r| return r;
     if (getRoute(req_line, "/props")) return props(alloc, cfg);
     if (getRoute(req_line, "/slots")) return slotsResponse(alloc, cfg);
@@ -1243,6 +1275,8 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         defer request_tools = null;
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
+        reply_stop = null;
+        defer reply_stop = null;
 
         var usage: responses.Usage = .{};
         var measurements: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() };
@@ -1324,6 +1358,14 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         .content_type = "application/json",
         .body = try alloc.dupe(u8, "{\"error\":{\"message\":\"not found\"}}"),
     };
+}
+
+/// /zinc/pause, /zinc/resume, /zinc/power (idle_api.zig).
+fn idleRoute(alloc: std.mem.Allocator, cfg: ServerConfig, line: []const u8) !?Response {
+    const method = std.mem.sliceTo(line, ' ');
+    const target = std.mem.sliceTo(line[@min(line.len, method.len + 1)..], ' ');
+    const r = try @import("idle_api.zig").handle(alloc, cfg.governor, method, std.mem.sliceTo(target, '?')) orelse return null;
+    return .{ .status = r.status, .content_type = "application/json", .body = r.body };
 }
 
 /// /zinc/conversations (all but generating), /zinc/settings, /zinc/admin, /zinc/mcp.
@@ -1587,7 +1629,9 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
     const ka: KeepAlive = .{ .fd = fd, .api = .anthropic };
     setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
-    try writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
+    // SDK stream helpers read usage from message_start, then message_delta's (which has the
+    // input figures too: what the cache served is known only after the prefill)
+    try writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n");
 
     const prompt_ids = prompt.ids;
     const stop_id = tok.special_to_id.get("<|im_end|>");
@@ -1684,10 +1728,17 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
     try ctx.close();
 
     const stop_reason = if (ctx.saw_tool) "tool_use" else if (reply_truncated) "max_tokens" else if (ctx.filt.hit != null) "stop_sequence" else "end_turn";
-    var end_buf: [512]u8 = undefined;
+    var end: std.ArrayList(u8) = .empty;
+    defer end.deinit(alloc);
     const u: AntUsage = .{ .u = .{ .input = prompt_ids.len, .cached = lm.reused_tokens, .output = produced } };
-    const end_msg = std.fmt.bufPrint(&end_buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{f}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{ stop_reason, u }) catch return;
-    try writeAll(fd, end_msg);
+    try end.print(alloc, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\",\"stop_sequence\":", .{stop_reason});
+    if (ctx.filt.hit != null and std.mem.eql(u8, stop_reason, "stop_sequence")) {
+        try end.append(alloc, '"');
+        try appendJsonEscaped(alloc, &end, ctx.filt.hit.?);
+        try end.append(alloc, '"');
+    } else try end.appendSlice(alloc, "null");
+    try end.print(alloc, "}},\"usage\":{f}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{u});
+    try writeAll(fd, end.items);
 }
 
 /// Anthropic usage: input_tokens are the ones not read from a cache.
@@ -1865,6 +1916,10 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
         sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"the request ended before its headers or Content-Length\"}}");
         return;
     }
+    if (tooDeep(req_buf.items[hdr_end.?..]) and !std.mem.startsWith(u8, requestPath(req_buf.items), "/zinc/files")) {
+        sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"JSON nested deeper than 256 levels\"}}");
+        return;
+    }
     // generation is one at a time; everything else answers at once
     const api = chatApi(req_buf.items);
     const locked = cfg.io != null and (api != null or conv_turn.route(req_buf.items) != null) and verdict(cfg, req_buf.items, cfd) == .ok;
@@ -1890,6 +1945,30 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
     };
     if (api != null and shutdown.requested()) return sendShuttingDown(cfd, api.?);
     serveRequest(alloc, cfg, req_buf.items, cfd);
+}
+
+/// A JSON body nested past 256: parsing is iterative, but writing a Value out (or copying
+/// one) recurses: 4M levels of "[" overflowed a thread's stack in Stringify.
+fn tooDeep(body: []const u8) bool {
+    var depth: usize = 0;
+    var in_str = false;
+    var esc = false;
+    for (body) |c| {
+        if (in_str) {
+            if (esc) esc = false else if (c == '\\') esc = true else if (c == '"') in_str = false;
+            continue;
+        }
+        switch (c) {
+            '"' => in_str = true,
+            '[', '{' => {
+                depth += 1;
+                if (depth > 256) return true;
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return false;
 }
 
 fn sendShuttingDown(fd: std.c.fd_t, api: chat.Api) void {
@@ -2266,6 +2345,19 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_stop") != null);
 }
 
+test "Anthropic reply cut at a stop string: stop_sequence names it" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqualStrings("ab", cutAtStop("abENDcd", &.{ "zz", "END" }));
+    defer reply_stop = null;
+    const r = try formatAnthropicResponseWithThinking(alloc, "ab", false);
+    defer alloc.free(r);
+    try std.testing.expect(std.mem.indexOf(u8, r, "\"stop_reason\":\"stop_sequence\",\"stop_sequence\":\"END\"") != null);
+    _ = cutAtStop("abcd", &.{"END"});
+    const r2 = try formatAnthropicResponseWithThinking(alloc, "ab", false);
+    defer alloc.free(r2);
+    try std.testing.expect(std.mem.indexOf(u8, r2, "\"stop_reason\":\"end_turn\",\"stop_sequence\":null") != null);
+}
+
 test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, context limit" {
     const alloc = std.testing.allocator;
     const hf_tok =
@@ -2423,6 +2515,15 @@ fn expectConnection(cfg: ServerConfig, req: []const u8, status: []const u8) !voi
     try std.testing.expect(n > 0);
     try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 ");
     try std.testing.expectStringStartsWith(buf["HTTP/1.1 ".len..@intCast(n)], status);
+}
+
+test "a JSON body nested past 256 levels is a 400, not a stack overflow" {
+    const open: [300]u8 = @splat('[');
+    const close: [300]u8 = @splat(']');
+    const deep = open ++ close;
+    try expectConnection(.{}, std.fmt.comptimePrint("POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n", .{deep.len}) ++ deep, "400");
+    try std.testing.expect(!tooDeep("{\"a\":\"" ++ open ++ "\\\"\"}"));
+    try std.testing.expect(!tooDeep(open[0..256] ++ close[0..256]));
 }
 
 test "Content-Length: overflow is 413, garbage or conflicting values are 400" {
@@ -2771,6 +2872,10 @@ test "sampling settings do not carry over between requests" {
     try std.testing.expectEqual(@as(?u64, null), b.seed);
     try std.testing.expectEqual(@as(usize, 256), b.max_tokens);
     try std.testing.expectEqual(@as(usize, 0), b.stops.len);
+    // no silent 16K cap; null means unset, not 0 (greedy) or a hidden fallback
+    const c = parseGenParams(alloc, "{\"max_tokens\":null,\"max_completion_tokens\":32000,\"temperature\":null,\"top_p\":null}", 256, defaults);
+    try std.testing.expectEqual(@as(usize, 32000), c.max_tokens);
+    try std.testing.expectEqual(defaults, c.sample);
 }
 
 test "--api-key: a remote peer needs the key as Bearer or x-api-key, on every route" {
@@ -2965,6 +3070,39 @@ test "Ctrl+C mid-stream: each API's stream gets its normal end" {
     }
 }
 
+test "Anthropic live stream: usage in message_start, the matched stop_sequence at the end" {
+    const alloc = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    const vocab = try alloc.alloc([]const u8, model.cfg.vocab_size);
+    defer alloc.free(vocab);
+    @memset(vocab, "Z");
+    var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
+    defer tok.deinit();
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    var ids = [_]u32{ 11, 22, 33, 44, 55 };
+    const gp: ReqGenParams = .{ .max_tokens = 8, .sample = .{}, .stops = &.{"ZZ"} };
+    try streamLiveAnthropic(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = false }, gp);
+    _ = std.c.close(fds[0]);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(alloc);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fds[1], &buf, buf.len);
+        if (n <= 0) break;
+        try got.appendSlice(alloc, buf[0..@intCast(n)]);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, got.items, "\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.items, "\"stop_reason\":\"stop_sequence\",\"stop_sequence\":\"ZZ\"") != null);
+}
+
 fn streamLiveResponsesNoNs(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
     return streamLiveResponses(fd, alloc, lm, tok, prompt, gp, &.{});
 }
@@ -3057,6 +3195,7 @@ test {
     _ = @import("conv_store.zig");
     _ = @import("conv_io.zig");
     _ = @import("settings_api.zig");
+    _ = @import("idle_api_test.zig");
     _ = @import("conv_api.zig");
     _ = @import("conv_turn.zig");
     _ = @import("conv_live.zig");

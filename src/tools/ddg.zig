@@ -65,9 +65,10 @@ pub fn parse(a: std.mem.Allocator, page: []const u8, max: usize) ![]Hit {
         const next = std.mem.indexOfPos(u8, page, end, "class=\"result__a\"") orelse page.len;
         var snippet: []const u8 = "";
         if (std.mem.indexOfPos(u8, page[0..next], end, "class=\"result__snippet\"")) |s| {
-            const sg = std.mem.indexOfScalarPos(u8, page, s, '>') orelse s;
-            const se = std.mem.indexOfPos(u8, page, sg, "</a>") orelse sg;
-            snippet = try plain(a, page[sg + 1 .. se]);
+            // no '>' or "</a>" (a cut or hostile page): no snippet, not a reversed slice
+            if (std.mem.indexOfScalarPos(u8, page, s, '>')) |sg| if (std.mem.indexOfPos(u8, page, sg, "</a>")) |se| {
+                snippet = try plain(a, page[sg + 1 .. se]);
+            };
         }
         try out.append(a, .{ .title = try plain(a, page[gt + 1 .. end]), .url = url, .snippet = snippet });
     }
@@ -87,4 +88,10 @@ test "results from a captured page" {
     try std.testing.expectEqualStrings("Download & Documentation \u{26a1} Zig Programming Language", hits[2].title);
     try std.testing.expect(std.mem.indexOf(u8, hits[2].snippet, "If you're automating") != null);
     try std.testing.expectEqualStrings("https://h/?q=a+b%26c", try searchUrl(a, "https://h/?q=", "a b&c"));
+    // a snippet without its closing tag, or without '>'
+    for ([_][]const u8{ "<a class=\"result__a\" href=\"http://x\">t</a> class=\"result__snippet\">x", "<a class=\"result__a\" href=\"http://x\">t</a> class=\"result__snippet\"" }) |page| {
+        const h = try parse(a, page, 10);
+        try std.testing.expectEqual(@as(usize, 1), h.len);
+        try std.testing.expectEqualStrings("", h[0].snippet);
+    }
 }

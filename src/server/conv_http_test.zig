@@ -133,6 +133,33 @@ test "conversations over HTTP: turns reuse the prefix, title, search, rename, ex
     try std.testing.expect(std.mem.startsWith(u8, try f.call(f.cfg, "GET", "/zinc/conversations/..%2fx", ""), "HTTP/1.1 404"));
 }
 
+/// Waits until `v` reaches `want`, polling, for at most `ms` (generous: loaded machines).
+fn waitFor(v: *std.atomic.Value(u8), want: u8, ms: u64) !void {
+    var waited: u64 = 0;
+    while (v.load(.acquire) < want) : (waited += 1) {
+        if (waited >= ms) return error.Timeout;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+}
+
+/// After a token: until the reader stops (`seen` 2), or the ticket's tokens are taken and the
+/// reader has had nothing new for 300 ms (the token made no delta). At most 30 s.
+fn settle(seen: *std.atomic.Value(u8), got: *std.atomic.Value(usize), t: *@import("lane.zig").Ticket) void {
+    var last = got.load(.acquire);
+    var quiet: u64 = 0;
+    for (0..30_000) |_| {
+        if (seen.load(.acquire) >= 2) return;
+        t.take();
+        const pending = t.out.items.len;
+        t.lock.unlock();
+        const n = got.load(.acquire);
+        quiet = if (n != last or pending > 0) 0 else quiet + 1;
+        last = n;
+        if (quiet >= 300) return;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+}
+
 test "conversations over HTTP: a client that leaves does not stop the turn; reattach; stop" {
     var f: Fixture = undefined;
     try f.init();
@@ -166,10 +193,10 @@ test "conversations over HTTP: a client that leaves does not stop the turn; reat
     while (!live.running(id)) std.Thread.yield() catch {};
 
     // a second client reattaches: everything from the start, then on; it shows as streaming,
-    // and /stop after the first delta ends it with the reply so far stored
+    // and /stop after the first delta ends it with the reply so far stored. The scheduler stays
+    // held: this thread steps it a tick at a time, so the turn cannot end before the stop.
     const Second = struct {
-        fn run(fx: *Fixture, c2: http.ServerConfig, conv: []const u8, out: *std.ArrayList(u8), streaming: *bool, attached: *std.atomic.Value(bool)) void {
-            const hold = &c2.scheduler.?.hold;
+        fn run(fx: *Fixture, c2: http.ServerConfig, conv: []const u8, out: *std.ArrayList(u8), streaming: *bool, seen: *std.atomic.Value(u8), got: *std.atomic.Value(usize)) void {
             var p: [2]std.c.fd_t = undefined;
             _ = std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &p);
             var rb: [256]u8 = undefined;
@@ -178,21 +205,19 @@ test "conversations over HTTP: a client that leaves does not stop the turn; reat
             const t = std.Thread.spawn(.{}, http.testConnection, .{ std.testing.allocator, c2, p[0] }) catch return;
             defer t.join();
             defer _ = std.c.close(p[1]);
-            var stopped = false;
             var b: [4096]u8 = undefined;
             while (true) {
                 const n = std.c.read(p[1], &b, b.len);
                 if (n <= 0) break;
                 out.appendSlice(std.testing.allocator, b[0..@intCast(n)]) catch break;
-                attached.store(true, .release);
-                if (!stopped and std.mem.indexOf(u8, out.items, "\"delta\":{\"") != null) {
-                    stopped = true;
-                    hold.store(true, .release);
-                    defer hold.store(false, .release);
+                got.store(out.items.len, .release);
+                if (seen.load(.acquire) == 0) seen.store(1, .release); // attached
+                if (seen.load(.acquire) == 1 and std.mem.indexOf(u8, out.items, "\"delta\":{\"") != null) {
                     const g = fx.json("GET", fx.path("/zinc/conversations/{s}", .{conv}) catch return, "") catch return;
                     const ms = g.object.get("messages").?.array.items;
                     streaming.* = ms[ms.len - 1].object.get("streaming").?.bool;
                     _ = live.stop(conv);
+                    seen.store(2, .release); // stopped
                 }
             }
         }
@@ -200,9 +225,22 @@ test "conversations over HTTP: a client that leaves does not stop the turn; reat
     var again: std.ArrayList(u8) = .empty;
     defer again.deinit(std.testing.allocator);
     var was_streaming = false;
-    var attached: std.atomic.Value(bool) = .init(false);
-    const second = try std.Thread.spawn(.{}, Second.run, .{ &f, cfg, id, &again, &was_streaming, &attached });
-    while (!attached.load(.acquire)) std.Thread.yield() catch {};
+    var seen: std.atomic.Value(u8) = .init(0);
+    var got: std.atomic.Value(usize) = .init(0);
+    const second = try std.Thread.spawn(.{}, Second.run, .{ &f, cfg, id, &again, &was_streaming, &seen, &got });
+    try waitFor(&seen, 1, 60_000);
+    var made: usize = 0;
+    var had = false;
+    while (seen.load(.acquire) < 2) {
+        sched.pause();
+        _ = sched.tick();
+        const t: ?*@import("lane.zig").Ticket = if (sched.active.items.len > 0) sched.active.items[0] else null;
+        const now = if (t) |x| x.produced else made;
+        sched.unpause();
+        if (t != null) had = true else if (had) break; // ended unstopped: the checks below fail
+        if (now > made) settle(&seen, &got, t.?); // let the reader see this token before the next
+        made = now;
+    }
     sched.hold.store(false, .release);
     second.join();
     turn.join();

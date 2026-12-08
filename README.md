@@ -33,7 +33,7 @@ zn status     # or zn stop
 
 From a checkout: `just build && just serve`. `just` lists every task.
 
-**Needs:** Linux, an AVX-512 CPU with VNNI/GFNI (Zen 4+ / Ice Lake+), an NVIDIA GPU (compute 6.1+, i.e. GTX 10-series or newer; 8 GB+), ~30 GB RAM, ~150 GB disk. No root needed to keep the experts in RAM: zn locks them if the memlock limit allows, else uses a cgroup floor where the slices above grant one, else copies them into RAM; `zn doctor` says which, and lists the optional root-only changes (a `limits.conf` memlock line, or `MemoryMin=` on the user slices).
+**Needs:** Linux, an x86-64 CPU with AVX2 (AVX-512 with VNNI/GFNI, Zen 4+ / Ice Lake+, runs the experts faster), an NVIDIA GPU (compute 6.1+, i.e. GTX 10-series or newer; 8 GB+), ~30 GB RAM, ~150 GB disk. No root needed to keep the experts in RAM: zn locks them if the memlock limit allows, else uses a cgroup floor where the slices above grant one, else copies them into RAM; `zn doctor` says which, and lists the optional root-only changes (a `limits.conf` memlock line, or `MemoryMin=` on the user slices).
 
 ## What it does
 

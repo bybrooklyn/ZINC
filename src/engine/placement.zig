@@ -119,6 +119,8 @@ pub const Plan = struct {
     experts_ram: bool = false,
     session_bytes: u64 = 0,
     ple_bytes: u64 = 0,
+    experts_tier: u64 = 0, // not all in RAM: bytes of the hottest experts kept (xtier.zig)
+    experts_bytes: u64 = 0, // the experts file
 };
 
 /// The mirror's capacity once it holds `n` tokens (attn_dev's growth rule).
@@ -212,9 +214,11 @@ pub fn split(z: Sizes, left_: u64, w: Want) Split {
 
 fn ram(p: *Plan, z: Sizes, r: u64, w: Want) void {
     p.experts_ram = w.experts_ram orelse (z.experts_file > 0 and z.experts_file + copy_margin <= r + ram_slack);
-    const left = r -| ram_margin -| (if (p.experts_ram) z.experts_file else 0);
-    // half the spare RAM, at least one working conversation, at most n of --ctx
     const one = @min(w.ctx, working) * z.conv_tok + z.conv_fixed;
+    p.experts_bytes = z.experts_file;
+    if (!p.experts_ram and w.experts_ram == null) p.experts_tier = @import("xtier_plan.zig").tierBytes(z.experts_file, r, one);
+    const left = r -| ram_margin -| (if (p.experts_ram) z.experts_file else p.experts_tier);
+    // half the spare RAM, at least one working conversation, at most n of --ctx
     const most = (w.ctx * z.conv_tok + z.conv_fixed) * @max(1, w.sessions);
     p.session_bytes = std.math.clamp(left / 2, one, @max(one, most));
     p.ple_bytes = @min(w.ple, left -| p.session_bytes);
@@ -233,7 +237,9 @@ pub fn format(p: Plan, out: *std.Io.Writer) !void {
         try out.writeAll(";");
     }
     if (p.ram) |r| {
-        try out.print(" RAM {d:.1} GiB free: experts {s}, sessions {d:.2} GiB", .{ gib(r), if (p.experts_ram) "in RAM" else "file-mapped", gib(p.session_bytes) });
+        try out.print(" RAM {d:.1} GiB free: experts {s}", .{ gib(r), if (p.experts_ram) "in RAM" else "file-mapped" });
+        if (p.experts_tier > 0) try @import("xtier_plan.zig").formatTier(p.experts_tier, p.experts_bytes, out);
+        try out.print(", sessions {d:.2} GiB", .{gib(p.session_bytes)});
         if (p.ple_bytes > 0) try out.print(", PLE cache {d:.2} GiB", .{gib(p.ple_bytes)});
     }
     try out.writeAll("\n");

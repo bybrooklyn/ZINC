@@ -58,6 +58,7 @@ fn start(io: std.Io, a: std.mem.Allocator, root: []const u8) !Server {
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", home);
     try env.put("PATH", "/usr/bin:/bin");
+    try zinc.child.mark(&env); // it dies with the test runner
     const ps = try std.fmt.allocPrint(a, "{d}", .{port});
     const log = try std.Io.Dir.cwd().createFile(io, try std.fmt.allocPrint(a, "{s}/serve.log", .{root}), .{});
     defer log.close(io);
@@ -189,6 +190,68 @@ test "zn eval against the tiny model, end to end" {
     for (rec.cats) |c| n += c.n;
     try t.expectEqual(n, std.mem.count(u8, trace, "\n"));
     try t.expect(std.mem.indexOf(u8, trace, "\"id\":\"gsm/0\"") != null);
+}
+
+// The serve that `zn eval --local` starts dies with it, even when eval is SIGKILLed
+// (sys/child.zig): no 13 GB orphan after a killed eval.
+test "zn eval --local: a killed eval takes its server with it" {
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const dir = try modelDir(io, a, root);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, home);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    var eval = try std.process.spawn(io, .{
+        .argv = &.{ zn_exe, "eval", "--dry", "--local", dir, "--serve", "--gpu off --threads 1 --ctx 4096 --sessions 1" },
+        .environ_map = &env,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    var killed = false;
+    defer if (!killed) eval.kill(io);
+    // its "starting zn serve on port N", then that server's pid from /health
+    var out: std.ArrayList(u8) = .empty;
+    const port = while (true) {
+        var pf = [_]std.c.pollfd{.{ .fd = eval.stdout.?.handle, .events = std.c.POLL.IN, .revents = 0 }};
+        if (std.c.poll(&pf, 1, 60_000) != 1) return error.NoServeLine;
+        var b: [512]u8 = undefined;
+        const n = std.c.read(pf[0].fd, &b, b.len);
+        if (n <= 0) return error.EvalExited;
+        try out.appendSlice(a, b[0..@intCast(n)]);
+        const k = "starting zn serve on port ";
+        const i = std.mem.indexOf(u8, out.items, k) orelse continue;
+        const rest = out.items[i + k.len ..];
+        const end = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
+        break try std.fmt.parseInt(u16, rest[0..end], 10);
+    };
+    var pid: std.c.pid_t = 0;
+    for (0..600) |_| {
+        if (zinc.running.probe(a, port)) |h| {
+            pid = @intCast(h.get("pid").?.integer);
+            break;
+        }
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+    try t.expect(pid > 0);
+    _ = std.c.kill(eval.id.?, .KILL);
+    _ = eval.wait(io) catch {};
+    killed = true;
+    for (0..300) |_| {
+        if (!zinc.running.alive(pid)) break;
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    } else {
+        _ = std.c.kill(pid, .KILL);
+        return error.ServeOrphaned;
+    }
 }
 
 /// One raw request; the reply's status line.

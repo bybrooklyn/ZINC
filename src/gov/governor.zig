@@ -36,7 +36,11 @@ pub const Options = struct {
     /// Adaptive VRAM (engine/xadapt.zig), polled every vram_ms between the RAM ticks.
     vram_adapt: ?VramHook = null,
     vram_ms: u32 = 250,
+    /// Releases memory after idle_release_ms with no request, and on pause (idle.zig).
+    idle: ?*Idle = null,
+    idle_release_ms: u64 = 15 * 60_000,
 };
+const Idle = @import("idle.zig").Idle;
 
 /// decide: read free VRAM, set a budget; apply: work toward it while no request runs
 /// (bounded; true if more is left); json: its state for /health.
@@ -135,7 +139,25 @@ pub const Governor = struct {
             if (n != gov_held and g.gate.cmpxchgWeak(n, n + 1, .acquire, .monotonic) == null) break;
             if (n == gov_held) std.Io.sleep(g.io, .fromMilliseconds(1), .awake) catch {};
         }
+        if (g.o.idle) |i| i.wake();
         if (g.xl) |*x| _ = x.relock(g.level.load(.monotonic) == @backingInt(Level.ok));
+    }
+
+    /// Free RAM and VRAM now (`zn pause`): waits for running requests to finish.
+    pub fn pause(g: *Governor) bool {
+        const i = g.o.idle orelse return false;
+        while (!g.tryGate()) std.Io.sleep(g.io, .fromMilliseconds(5), .awake) catch {};
+        defer g.gate.store(0, .release);
+        i.release(.paused);
+        return i.state.load(.acquire) == .paused;
+    }
+
+    /// Undo pause or idle (`zn resume`); a request does it too.
+    pub fn @"resume"(g: *Governor) bool {
+        const i = g.o.idle orelse return false;
+        i.wake();
+        g.idle_since.store(nowMs(), .monotonic);
+        return true;
     }
 
     pub fn leave(g: *Governor) void {
@@ -204,6 +226,10 @@ pub const Governor = struct {
             _ = l.unlock();
             g.gate.store(0, .release);
         };
+        if (g.o.idle) |i| if (g.o.idle_release_ms > 0 and i.state.load(.acquire) == .active and now -| g.idle_since.load(.monotonic) >= g.o.idle_release_ms and g.tryGate()) {
+            i.release(.idle);
+            g.gate.store(0, .release);
+        };
         const vram = if (g.o.vram_free) |f| f() else null;
         while (!g.mu.tryLock()) std.atomic.spinLoopHint();
         defer g.mu.unlock();
@@ -249,18 +275,21 @@ pub const Governor = struct {
         const vram = if (s.vram) |v| try std.fmt.bufPrint(&vbuf, "{d},\"vram_level\":\"{s}\"", .{ v, @tagName(g.vramLevel(v)) }) else "null";
         const va = if (g.o.vram_adapt) |h| try h.json(h.ctx, alloc) else try alloc.dupe(u8, "null");
         defer alloc.free(va);
-        return std.fmt.allocPrint(alloc, "{{\"level\":\"{s}\",\"raw\":{d},\"rung\":{d},\"rungs\":{d},\"shrinks\":{d},\"grows\":{d},\"mem_available\":{d},\"mem_total\":{d},\"swap_free\":{d},\"psi_some10\":{d:.2},\"psi_full10\":{d:.2},\"psi_trigger\":{},\"psi_events\":{d},\"swapin_per_s\":{d:.0},\"swapout_per_s\":{d:.0},\"majflt_per_s\":{d:.0},\"cgroup_high\":{d},\"cgroup_max\":{d},\"ple_ways\":{d},\"experts\":\"{s}\",\"idle_s\":{d},\"vram_free\":{s},\"vram_adapt\":{s}}}", .{
-            @tagName(g.lad.level), s.raw,         g.lad.rung,                                        g.lad.rungs,  g.shrinks,    g.grows,
-            s.r.mem.avail,         s.r.mem.total, s.r.mem.swap_free,                                 s.r.p.some10, s.r.p.full10, g.psi_fd != null,
-            s.triggers,            s.x.swapin,    s.x.swapout,                                       s.x.majflt,   s.r.ev.high,  s.r.ev.max,
-            ple_ways,              xs,            (nowMs() -| g.idle_since.load(.monotonic)) / 1000, vram,         va,
+        var ib: [512]u8 = undefined;
+        var iw: std.Io.Writer = .fixed(&ib);
+        if (g.o.idle) |i| i.json(&iw) catch {} else iw.writeAll("null") catch {};
+        return std.fmt.allocPrint(alloc, "{{\"idle\":{s},\"level\":\"{s}\",\"raw\":{d},\"rung\":{d},\"rungs\":{d},\"shrinks\":{d},\"grows\":{d},\"mem_available\":{d},\"mem_total\":{d},\"swap_free\":{d},\"psi_some10\":{d:.2},\"psi_full10\":{d:.2},\"psi_trigger\":{},\"psi_events\":{d},\"swapin_per_s\":{d:.0},\"swapout_per_s\":{d:.0},\"majflt_per_s\":{d:.0},\"cgroup_high\":{d},\"cgroup_max\":{d},\"ple_ways\":{d},\"experts\":\"{s}\",\"idle_s\":{d},\"vram_free\":{s},\"vram_adapt\":{s}}}", .{
+            iw.buffered(),                                     @tagName(g.lad.level), s.raw,             g.lad.rung,   g.lad.rungs,  g.shrinks,        g.grows,
+            s.r.mem.avail,                                     s.r.mem.total,         s.r.mem.swap_free, s.r.p.some10, s.r.p.full10, g.psi_fd != null, s.triggers,
+            s.x.swapin,                                        s.x.swapout,           s.x.majflt,        s.r.ev.high,  s.r.ev.max,   ple_ways,         xs,
+            (nowMs() -| g.idle_since.load(.monotonic)) / 1000, vram,                  va,
         });
     }
 };
 
 /// A PSI trigger: 500 ms stalled in a 2 s window (a 1 s window needs privilege). Null if refused.
 fn armTrigger() ?std.posix.fd_t {
-    const fd = std.c.open("/proc/pressure/memory", .{ .ACCMODE = .RDWR, .NONBLOCK = true });
+    const fd = std.c.open("/proc/pressure/memory", .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true }); // CLOEXEC: not into tool sandboxes
     if (fd < 0) return null;
     const t = "some 500000 2000000";
     if (std.c.write(fd, t, t.len + 1) < 0) {

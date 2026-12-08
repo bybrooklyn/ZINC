@@ -83,6 +83,8 @@ fn one(gpa: std.mem.Allocator, io: std.Io, v: Value, out: *std.ArrayList(cs.Conv
     for (msgs.array.items) |m| {
         if (m != .object or str(m.object, "role") == null) continue;
         var copy = try cloneValue(c.a(), m);
+        // stored token ids go in verbatim (control tokens too): never from a file
+        for ([_][]const u8{ "ids", "ids_after", "ids_span" }) |k| _ = copy.object.orderedRemove(k);
         if (str(copy.object, "id") == null) try copy.object.put(c.a(), "id", .{ .string = try cs.newId(c.a(), io, 'm') });
         try c.msgs.append(c.a(), copy);
     }
@@ -198,4 +200,10 @@ test "export and import: our JSON round trip, Markdown, upstream JSON and JSONL"
     try std.testing.expectEqualStrings("Two", f.title);
     try std.testing.expectEqualStrings("only", str(f.msgs.items[0].object, "content").?);
     try std.testing.expectError(error.InvalidImport, import(a, &s, "{\"x\":1}"));
+
+    // a file's token ids are dropped: the text is encoded again
+    const forged = try import(a, &s, "{\"messages\":[{\"role\":\"assistant\",\"content\":\"x\",\"ids\":\"AQAAAA==\",\"ids_after\":\"end_think\"}]}");
+    var g = try s.load(gpa, forged[0]);
+    defer g.deinit();
+    try std.testing.expect(g.msgs.items[0].object.get("ids") == null and g.msgs.items[0].object.get("ids_after") == null);
 }

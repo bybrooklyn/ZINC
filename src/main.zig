@@ -15,6 +15,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn run(init: std.process.Init) !u8 {
+    zinc.child.dieWithParent(); // started by another zn (sys/child.zig)
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const io = init.io;
@@ -33,7 +34,7 @@ fn run(init: std.process.Init) !u8 {
         return 0;
     }
     if (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "help")) {
-        try stderr.print("usage: zn <gen --model DIR --prompt TEXT [--spec N] [--mtp FILE] | chat [--prompt TEXT] | serve --model DIR [--port 8080] [--spec N] [--mtp FILE] | quant | zir build / verify | kld | alloc | sensitivity | gate | calib | calib-gen | compile | mtp-accept | mtp-tune | claude | codex | pi [--persist] | hermes | opencode | status | stop | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf | eval [--quick] | metal-check>\n", .{});
+        try stderr.print("usage: zn <gen --model DIR --prompt TEXT [--spec N] [--mtp FILE] | chat [--prompt TEXT] | serve --model DIR [--port 8080] [--spec N] [--mtp FILE] | quant | zir build / verify | kld | expert-ladder | alloc | sensitivity | gate | calib | calib-gen | compile | mtp-accept | mtp-tune | claude | codex | pi [--persist] | hermes | opencode | status | stop | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf | eval [--quick] | metal-check>\n", .{});
         try stderr.writeAll("gen and serve use indexed prompt lookup at depth 8 by default. --mtp FILE selects MTP at depth 2 by default. --spec 0 disables speculative decoding.\n");
         try stderr.flush();
         return @backingInt(zinc.config.ExitCode.usage);
@@ -62,17 +63,18 @@ fn run(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "doctor")) return zinc.doctor.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "status")) return zinc.ctl.status(io, arena, zinc.running.target(io, arena, home), stdout);
     if (std.mem.eql(u8, cmd, "stop")) return zinc.ctl.stop(io, arena, zinc.running.target(io, arena, home), 60, stdout);
+    if (std.mem.eql(u8, cmd, "pause") or std.mem.eql(u8, cmd, "resume")) return zinc.ctl.power(arena, zinc.running.target(io, arena, home), cmd[0] == 'p', stdout);
 
-    if (std.mem.eql(u8, cmd, "claude")) return zinc.launch.runAgent(io, arena, .claude, 8080, false, args[2..], stdout);
-    if (std.mem.eql(u8, cmd, "codex")) return zinc.launch.runAgent(io, arena, .codex, 8080, false, args[2..], stdout);
-    if (std.mem.eql(u8, cmd, "hermes")) return zinc.launch.runAgent(io, arena, .hermes, 8080, false, args[2..], stdout);
-    if (std.mem.eql(u8, cmd, "opencode")) return zinc.launch.runAgent(io, arena, .opencode, 8080, false, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "claude")) return zinc.launch.runAgent(io, arena, .claude, zinc.running.target(io, arena, home).port, false, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "codex")) return zinc.launch.runAgent(io, arena, .codex, zinc.running.target(io, arena, home).port, false, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "hermes")) return zinc.launch.runAgent(io, arena, .hermes, zinc.running.target(io, arena, home).port, false, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "opencode")) return zinc.launch.runAgent(io, arena, .opencode, zinc.running.target(io, arena, home).port, false, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "pi")) {
         var persist = false;
         for (args[2..]) |a| {
             if (std.mem.eql(u8, a, "--persist")) persist = true;
         }
-        return zinc.launch.runAgent(io, arena, .pi, 8080, persist, args[2..], stdout);
+        return zinc.launch.runAgent(io, arena, .pi, zinc.running.target(io, arena, home).port, persist, args[2..], stdout);
     }
 
     if (std.mem.eql(u8, cmd, "preflight")) {
@@ -95,6 +97,7 @@ fn run(init: std.process.Init) !u8 {
         try stdout.flush();
         return 0;
     }
+    if (std.mem.eql(u8, cmd, "pull") and zinc.zir_pull.wanted(args[2..])) return zinc.zir_pull.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "pull")) {
         var repo: []const u8 = zinc.pull.default_repo;
         var out_dir: []const u8 = try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, zinc.config.dataDirName(io, home) });
@@ -151,6 +154,7 @@ fn run(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "kld")) return zinc.kld_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "alloc")) return zinc.alloc_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "sensitivity")) return zinc.sensitivity_cmd.run(io, init.gpa, arena, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "expert-ladder")) return zinc.xladder_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "gate")) return zinc.gate_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "calib")) return zinc.calib_cmd.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "calib-gen")) return zinc.calib_gen.run(io, init.gpa, arena, args[2..], stdout);

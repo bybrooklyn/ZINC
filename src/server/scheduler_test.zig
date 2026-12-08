@@ -19,10 +19,13 @@ pub const Rig = struct {
 
     pub fn init(r: *Rig, gpa: std.mem.Allocator, on_gpu: bool) !void {
         r.* = .{ .ckpt = engine.Checkpoint.init(gpa), .model = undefined };
+        errdefer r.ckpt.deinit();
         try r.ckpt.addSafetensors(engine.testdata.model);
         r.model = try engine.Model.init(gpa, &r.ckpt, engine.testdata.config);
+        errdefer r.model.deinit();
         if (!on_gpu) return;
-        r.gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+        r.gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest; // no GPU: nothing leaks
+        errdefer r.gpu.?.deinit();
         _ = try offload.upload(r.gpu.?, &r.model, .{ .reserve = 0 });
         r.dev = try devstep.Dev.init(gpa, r.gpu.?, &r.model);
     }
@@ -102,12 +105,17 @@ pub fn aloneOn(gpa: std.mem.Allocator, m: *const engine.Model, gpu: ?*Gpu, dev: 
     return s.generate(gpa, c.prompt, c.max, null, c.params);
 }
 
-/// The clients at once: none starts before all are queued.
+/// The clients at once: none starts before all are queued, admitted in order (the first
+/// prefills alone, so the next joins it: batches that do not hang on thread timing).
 pub fn runAll(s: *Scheduler, m: *const engine.Model, cs: []Client) !void {
     var ts: [8]std.Thread = undefined;
     s.hold.store(true, .release);
-    for (cs, 0..) |*c, i| ts[i] = try std.Thread.spawn(.{}, Client.run, .{ c, s, m });
-    while (s.waiting() < cs.len) std.Thread.yield() catch {};
+    s.pause(); // waits out a tick already running
+    s.unpause();
+    for (cs, 0..) |*c, i| {
+        ts[i] = try std.Thread.spawn(.{}, Client.run, .{ c, s, m });
+        while (s.waiting() < i + 1) std.Thread.yield() catch {};
+    }
     s.hold.store(false, .release);
     for (ts[0..cs.len]) |t| t.join();
 }

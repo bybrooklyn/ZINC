@@ -149,7 +149,7 @@ const Swap = struct {
     }
 };
 
-fn moveChunk(at: usize, n: usize) bool {
+pub fn moveChunk(at: usize, n: usize) bool {
     const raw = std.posix.mmap(null, n + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return false;
     const r0 = @intFromPtr(raw.ptr);
     // the same offset within a 2 MB page as the destination

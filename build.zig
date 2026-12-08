@@ -148,6 +148,19 @@ pub fn build(b: *std.Build) void {
     ple_stream_run.addPassthruArgs();
     b.step("bench-ple-stream", "PLE row cache hit rate and gather times on a calibration token stream; extract vs checkpoint").dependOn(&ple_stream_run.step);
 
+    const lowram = b.addExecutable(.{
+        .name = "bench-lowram",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_lowram.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const lowram_run = b.addRunArtifact(lowram);
+    lowram_run.addPassthruArgs();
+    b.step("bench-lowram", "Synthetic low-RAM benches: PLE direct reads, expert tiers, resume, KV spill").dependOn(&lowram_run.step);
+
     const grammar_bench = b.addExecutable(.{
         .name = "bench-grammar",
         .root_module = b.createModule(.{
@@ -247,21 +260,27 @@ pub fn build(b: *std.Build) void {
     b.step("bench-weight-error", "Relative weight error of int8, int4, NVFP4 and SQ4 on checkpoint matrices").dependOn(&weight_error_run.step);
 
     const filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this") orelse &.{};
-    const tests = b.addTest(.{ .root_module = lib, .filters = filters });
-    const test_step = b.step("test", "Run unit, property, and oracle tests");
-    test_step.dependOn(&ptxEnv(b, b.addRunArtifact(tests)).step);
-    test_step.dependOn(uipack_tests);
+    // tiers (tools/test_runner/tiers.zig, docs/TESTING.md): one binary, the runner picks the tests
+    const runner: std.Build.Step.Compile.TestRunner = .{ .path = b.path("tools/test_runner/runner.zig"), .mode = .server };
+    const tests = b.addTest(.{ .root_module = lib, .filters = filters, .test_runner = runner });
     // the CLI against a spawned `zn serve` of the tiny model (needs the binary's path)
     const exe_path = b.addOptions();
     exe_path.addOptionPath("zn_exe", exe.getEmittedBin());
-    const e2e = b.addTest(.{ .filters = filters, .root_module = b.createModule(.{
+    const e2e = b.addTest(.{ .name = "e2e", .filters = filters, .test_runner = runner, .root_module = b.createModule(.{
         .root_source_file = b.path("src/e2e_test.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{ .{ .name = "zinc", .module = lib }, .{ .name = "zn_exe", .module = exe_path.createModule() } },
     }) });
-    test_step.dependOn(&ptxEnv(b, b.addRunArtifact(e2e)).step);
+    const T = Tests{ .b = b, .lib = tests, .e2e = e2e, .ui = uipack_tests, .report = b.addExecutable(.{
+        .name = "test-report",
+        .root_module = b.createModule(.{ .root_source_file = b.path("tools/test_runner/report.zig"), .target = b.graph.host, .link_libc = true }),
+    }) };
+    T.tier("test", "Fast unit tier: no GPU, no spawned servers (docs/TESTING.md)", &.{"unit"}, false);
+    T.tier("test-gpu", "GPU tier (ZINC_REQUIRE_GPU=1 turns its skips into failures)", &.{"gpu"}, false);
+    T.tier("test-e2e", "End-to-end tier: forked serve, eval, shutdown", &.{"e2e"}, true);
+    T.tier("test-all", "Every test: the push gate", &.{"all"}, true);
 
     // The PTX is committed so building needs no CUDA toolkit; this regenerates it.
     const nvcc = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_75", "-O3" });
@@ -293,11 +312,45 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&exe.step);
 }
 
-/// ZINC_PTX reaches the tests and is part of their cache key (ZINC_PTX=61 reruns them).
-fn ptxEnv(b: *std.Build, r: *std.Build.Step.Run) *std.Build.Step.Run {
-    if (b.graph.environ_map.get("ZINC_PTX")) |v| r.setEnvironmentVariable("ZINC_PTX", v);
-    return r;
-}
+/// The test steps: each runs its tiers one after another (one heavy run at a time), then
+/// prints the skips and the slowest tests (tools/test_runner/report.zig).
+const Tests = struct {
+    b: *std.Build,
+    lib: *std.Build.Step.Compile,
+    e2e: *std.Build.Step.Compile,
+    ui: *std.Build.Step,
+    report: *std.Build.Step.Compile,
+
+    fn tier(t: Tests, name: []const u8, desc: []const u8, tiers: []const []const u8, with_e2e: bool) void {
+        const b = t.b;
+        const rep = b.addRunArtifact(t.report);
+        var prev: *std.Build.Step = t.ui;
+        for (tiers) |x| prev = t.run(t.lib, x, prev, rep);
+        if (with_e2e) prev = t.run(t.e2e, "all", prev, rep);
+        rep.step.dependOn(prev);
+        b.step(name, desc).dependOn(&rep.step);
+    }
+
+    /// `c` for one tier after `after`. ZINC_PTX and ZINC_REQUIRE_GPU pass through (and key the
+    /// cache); temp files go under the zig cache (on disk: /tmp may be a ramdisk).
+    fn run(t: Tests, c: *std.Build.Step.Compile, x: []const u8, after: *std.Build.Step, rep: *std.Build.Step.Run) *std.Build.Step {
+        const b = t.b;
+        const r = b.addRunArtifact(c);
+        r.setName(b.fmt("test {s} ({s})", .{ c.name, x }));
+        r.step.dependOn(after);
+        r.setEnvironmentVariable("ZINC_TEST_TIER", x);
+        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN" }) |k|
+            if (b.graph.environ_map.get(k)) |v| r.setEnvironmentVariable(k, v);
+        const root = b.root.toString(b.allocator) catch @panic("oom");
+        const tmp = b.fmt("{s}/.zig-cache/tmp", .{if (root.len == 0) "." else root});
+        std.Io.Dir.cwd().createDirPath(b.graph.io, tmp) catch {};
+        r.setEnvironmentVariable("TMPDIR", tmp);
+        const tsv = b.fmt("{s}/test-{s}-{s}.tsv", .{ tmp, c.name, x });
+        r.setEnvironmentVariable("ZINC_TEST_REPORT", tsv);
+        rep.addArg(tsv);
+        return &r.step;
+    }
+};
 
 const UiMode = enum { auto, on, off };
 

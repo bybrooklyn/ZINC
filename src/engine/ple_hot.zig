@@ -45,5 +45,10 @@ pub fn lowerBound(hot: []const u32, r: usize) usize {
 
 /// Identifies a hot list (a file's header keeps it).
 pub fn hash(hot: []const u32) u64 {
-    return if (hot.len == 0) 0 else std.hash.Wyhash.hash(0x686f74, std.mem.sliceAsBytes(hot));
+    return hashBytes(std.mem.sliceAsBytes(hot));
+}
+
+/// hash of the ids as stored (u32 little-endian, as a package's hot_ids).
+pub fn hashBytes(ids: []const u8) u64 {
+    return if (ids.len == 0) 0 else std.hash.Wyhash.hash(0x686f74, ids);
 }

@@ -156,7 +156,16 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     try out.print("  {s}MTP head        {s}\n", .{ mark(exists(io, p.mtp)), if (exists(io, p.mtp)) "mtp.safetensors" else "not downloaded (1.7 GB, for speculative decoding)" });
     try out.flush();
 
-    if (!have_model) {
+    // the ready-made package (zn pull) replaces the checkpoint, experts and MTP head
+    const pkg_dir = try std.fmt.allocPrint(a, "{s}/zir", .{models});
+    var have_pkg = @import("../zir/mount.zig").isPackage(io, pkg_dir);
+    const official = @import("zir_pull.zig").official_repo;
+    if (!have_pkg and !have_model and official.len > 0 and try ask.yes(out, "Download the ready-made package (signed, ~38 GB: no checkpoint or experts build needed)?", true)) {
+        if (!runSelf(io, a, &.{ "pull", official }, out)) try out.writeAll("zn: the download stopped; run `zn setup` again to resume\n");
+        have_pkg = @import("../zir/mount.zig").isPackage(io, pkg_dir);
+    }
+    if (have_pkg) try out.print("  {s}package         {s} (zn chat and zn serve use it)\n", .{ mark(true), pkg_dir });
+    if (!have_pkg and !have_model) {
         if (free < 125) try out.print("  {s}only {d:.0} GiB free: the checkpoint and experts need ~120 GiB{s}\n", .{ yellow, free, reset });
         // only a typed yes or --yes downloads; Enter and EOF do not
         if (try ask.yes(out, "Download the checkpoint now (resumable; ~104 GiB)?", false)) {

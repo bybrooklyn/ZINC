@@ -79,7 +79,12 @@ pub const Backend = if (metal) @import("metal.zig").Backend else Cuda;
 
 const Cuda = struct {
     pub fn init(ordinal: c_int) bool {
-        return zinc_cuda_init(ordinal);
+        const kit = @import("../testkit.zig"); // tests: the tier may hide the GPU; VRAM budget
+        const t = @import("builtin").is_test;
+        if (t and !kit.gpuAllowed()) return false;
+        const ok = zinc_cuda_init(ordinal) and (!t or kit.vramOk());
+        if (t and !ok) kit.gpuRefused();
+        return ok;
     }
     pub fn deviceCount() c_int {
         return zinc_cuda_device_count();
