@@ -58,7 +58,7 @@ That is the whole surface. The scheduler calls `k->gemm_bundled(...)` through a 
 |---|---|---|---|
 | **CUDA** (sm_86, 3070 Ti) | Primary | — | Build this. |
 | **HIP / ROCm** | Port path | ~10–14 days of kernel work, then re-tuning | Structure for it now, write it when there is an AMD card in the machine. |
-| **Vulkan / SPIR-V compute** | Built 2026-12-07/08 (`31` §4) | 3070 Ti: decode matvecs at CUDA's speed, the synthetic device step 1.2x CUDA's time (no graphs) | Rejected here first; the reasons below did not hold (`31`). |
+| **Vulkan / SPIR-V compute** | Built 2026-12-07/08 (`31` §4) | 3070 Ti: bandwidth-bound decode matvecs at CUDA's speed, the synthetic device step 1.5x CUDA's time (no graphs) | Rejected here first; the reasons below did not hold (`31`). |
 | **Metal** | Rejected | TQF measured 0.96× because the GPU shares memory | Different machine class, no transferable win. |
 | **CPU-only** | Nearly free | 25 tok/s decode, 20–60 min prefill at 1M | Ship it as the correctness baseline. |
 

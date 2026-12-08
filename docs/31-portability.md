@@ -169,9 +169,11 @@ answers and Vulkan otherwise (a Mac: Metal with `ZINC_GPU=metal` or `ZINC_METAL=
     too, as CUDA's IEEE division does.
   - **Tensor cores:** `mm_q8q8_tc` (`vk/coop.comp`) and `k_xpf_gu_tc`/`k_xpf_dn_tc`
     (`prefill.comp` with `COOP`) use cooperative matrices: int8 x int8 -> int32 tiles of
-    16x16xK (K 32 on the 3070 Ti's driver; 16 where a driver lists only that), the sums taking the scales through
-    shared memory in the dp4a kernels' order, so the floats are the same (two tests say so).
-    `gpu.hasTc()` picks them on either backend; `ZINC_VK_NO_COOP` turns them off.
+    16x16xK (K 32 on the 3070 Ti's driver; 16 where a driver lists only that, untested: no
+    device here offers it), the sums taking the scales through shared memory in the dp4a
+    kernels' order, so the floats are the same (two tests say so). `gpu.hasTc()` picks them
+    on either backend, on by default where the device has them; `ZINC_VK_NO_COOP` turns them
+    off.
 - **Ported:** 99 kernels: float and int8 matvecs, batches and skinny multiplies, `k_quant_x`,
   `q8q8`, the trunk glue and its fused int8 variants, GDN (decode, one-pass dk 128,
   conv+head, the prefill token loop, the chunkwise WY kernels, speculative rounds), routing,
@@ -184,29 +186,33 @@ answers and Vulkan otherwise (a Mac: Metal with `ZINC_GPU=metal` or `ZINC_METAL=
 - **Testing** (3070 Ti, NVIDIA 620.85; Radeon iGPU, RADV Mesa 26.3): `ZINC_GPU=vulkan zig build
   test-all` runs the whole suite on Vulkan, every GPU test against the CPU oracles at the CUDA
   tests' tolerances (bit for bit where they are), the tiny model's device decode included.
-  On the 3070 Ti: 923 of 946 pass, none fail; 23 skip (12 opt-in benches or env-gated, 11
+  On the 3070 Ti: 931 of 956 pass, none fail; 25 skip (14 opt-in or env-gated, HIP's too; 11
   CUDA-only: vision, `mv_spec`, graphs, VMM slabs and adaptive VRAM, the CUDA HAL and sm_61
   tests). Before main's last kernels landed, `ZINC_VK_NO_DOT=1 ZINC_VK_NO_COOP=1` (byte
   unpacking, no cooperative matrices) passed the GPU tests too, and `ZINC_VK_DEVICE=radv` ran
-  them on the iGPU (no cooperative matrices there: RADV does not offer the extension on RDNA2). `ZINC_VK_TRACE=file` lists each kernel's first launch: the
-  suite launches 98 of the 99 (not `k_spin`, a profiling helper). `ZINC_VK_VALIDATE=1` turns
-  on the Khronos validation layer: over the HAL, cooperative-matrix GEMM, trunk, tiny-model,
-  streamed-expert and twin tests it reports nothing (it found one wrong sType, fixed).
-- **Speed against CUDA** (measured 2026-12-08: 3070 Ti, driver 620.85.02, `--release=fast`,
-  `zn bench gpu` and `zn bench step` on synthetic weights; medians of 3 interleaved rounds, no
-  other GPU process at each round's start, other agents' builds on the CPU):
+  them on the iGPU (no cooperative matrices there: RADV does not offer the extension on
+  RDNA2). `ZINC_VK_TRACE=file` lists each kernel's first launch: the suite launches 98 of the
+  99 (not `k_spin`, a profiling helper). `ZINC_VK_VALIDATE=1` turns on the Khronos validation
+  layer: over the HAL, cooperative-matrix GEMM, trunk, tiny-model, streamed-expert and twin
+  tests, before main's last kernels, it reported nothing (it had found one wrong sType,
+  fixed).
+- **Speed against CUDA** (measured 2026-12-08 at 321ce330: 3070 Ti, driver 620.85.02,
+  `--release=fast`, `zn bench gpu` and `zn bench step` on synthetic weights; medians of 5
+  interleaved rounds, no other GPU process at each round's start, other agents' builds on the
+  CPU):
 
   | | CUDA | Vulkan |
   |---|---|---|
-  | int8 x int8 decode matvec, 8192x2048 / 4096x2048 / 2048x4096 | 34.7 / 20.5 / 20.0 us | 36.2 / 19.7 / 20.2 us |
-  | the same, 1024x2048 / 512x2048 / 4x8192 | 6.3 / 3.9 / 2.3 us | 7.2 / 5.4 / 3.6 us |
-  | int8 GEMM, 512 tokens, 8192x2048 / 4096x2048 / 2048x4096 | 484 / 247 / 353 us (`_tc80`) | 757 / 320 / 346 us (coop); 907 / 401 / 463 (dp4a) |
-  | device step, 4 layers, 62080 vocab (ms a token) | 1.68 (1.48-2.05, graphs) | 2.05 (2.03-2.11); 2.22 without early submits |
+  | int8 x int8 decode matvec, 8192x2048 / 4096x2048 / 2048x4096 | 35.1 / 19.4 / 19.3 us | 33.7 / 18.6 / 19.0 us |
+  | the same, 1024x2048 / 512x2048 / 8192x256 | 5.8 / 4.0 / 5.9 us | 7.1 / 5.3 / 7.5 us |
+  | int8 GEMM, 512 tokens, 8192x2048 / 4096x2048 / 2048x4096 | 527 / 266 / 371 us (`_tc80`) | 673 / 325 / 338 us (coop); 860 / 387 / 460 (dp4a) |
+  | device step, 4 layers, 62080 vocab (ms a token) | 1.53 (1.46-1.60, graphs) | 2.32 (2.20-2.99); 2.43 without early submits |
 
-  The bandwidth-bound matvecs run at CUDA's speed; small launches cost a few us more (no
-  graphs: each is recorded and barriered). The per-kernel table of `zn bench step` and its
-  "handoff behind a kernel" lines mean nothing on Vulkan: `k_spin` is a no-op there (no
-  global timer), so launches do not queue up behind it.
+  The bandwidth-bound matvecs run at CUDA's speed; small ones take 1.2-1.3x as long, and the
+  step 1.5x (1.4-2.0x over the rounds' ranges): no graphs, so each launch is recorded and
+  barriered. The cooperative-matrix GEMM beat the dp4a one at every shape benched. The
+  per-kernel table of `zn bench step` and its "handoff behind a kernel" lines mean nothing on
+  Vulkan: `k_spin` is a no-op there (no global timer), so launches do not queue behind it.
 
 The plan it followed:
 - **Reach:** AMD (RADV/AMDVLK), Intel Arc and iGPUs, NVIDIA too, Android (Adreno/Mali), and
