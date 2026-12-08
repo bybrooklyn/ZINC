@@ -250,4 +250,5 @@ pub fn nowMs() u64 {
 
 test {
     _ = @import("governor_test.zig");
+    _ = @import("vram.zig");
 }
