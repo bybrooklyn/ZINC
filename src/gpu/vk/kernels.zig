@@ -31,6 +31,9 @@ pub const list = [_]Kernel{
     "k_gdn_head1", "k_gdn_head1n", "k_gdn_conv_head1n", "k_gdn_conv_n", "k_l2norm_n", "k_gdn_head_n", "k_gdn_head_n128",
 }) ++ each("moe", &.{
     "k_xc_act", "k_xc_sum", "k_route", "k_route_n", "k_rot_quant_x", "k_xc_act_rot", "k_rot_quant_xn",
+}) ++ each("attn", &.{
+    "k_attn_prep",   "k_attn_prepq",   "k_attn_key8",    "k_nv4_rows", "k_attn_score", "k_attn_score8", "k_attn_topk",
+    "k_attn_attend", "k_attn_attend4", "k_attn_combine",
 }) ++ [_]Kernel{
     .{ .name = "k_xc_mv", .src = "moe", .dot = true },
 };

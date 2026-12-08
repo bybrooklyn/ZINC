@@ -1,0 +1,375 @@
+#version 460
+// The decode attention core (matvec.cu, attn_dev.zig). Norms, rope and the indexer round
+// each op as the CPU does (precise, divRn, sqrtRn), so keys, scores and the selected groups
+// match attn.zig bit for bit. meta: [0] n_tok, [4..] cos, sin, cos2, sin2 (rot/2 floats each).
+#include "common.glsl"
+#include "exact.glsl"
+
+uint ad_bf16(float f) {
+    uint b = floatBitsToUint(f);
+    return (b + 0x7fffu + ((b >> 16) & 1u)) >> 16;
+}
+float ad_e4m3f(uint b) {
+    uint e = (b >> 3) & 15, m = b & 7;
+    if (e == 15 && m == 7) return uintBitsToFloat(0x7fc00000u);
+    precise float v = e == 0 ? float(m) * 0.001953125 : float(8 + m) * uintBitsToFloat((e + 117) << 23);
+    return (b & 0x80) != 0 ? -v : v;
+}
+float ad_e2m1f(uint c) {
+    uint e = (c >> 1) & 3, mb = c & 1;
+    uint b = e != 0 ? (e + 126) << 23 | mb << 22 : mb * (126u << 23);
+    return uintBitsToFloat(b | (c & 8) << 28);
+}
+uint ad_e4m3(float x) {
+    if (isnan(x)) return 0x7F;
+    uint s = (floatBitsToUint(x) & 0x80000000u) != 0 ? 0x80 : 0;
+    float a = abs(x);
+    if (a >= 448.f) return s | 0x7E;
+    precise float lo = a * 512.f;
+    if (a < 0.015625f) return s | uint(roundEven(lo));
+    int e = int(floatBitsToUint(a) >> 23) - 127;
+    precise float t = a * uintBitsToFloat(uint(130 - e) << 23);
+    return s | uint((e + 6) * 8 + int(roundEven(t)));
+}
+uint ad_e2m1(float x) {
+    if (isnan(x)) return 0;
+    float a = abs(x);
+    uint m = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3 : a <= 2.5f ? 4 : a < 3.5f ? 5 : a <= 5.f ? 6 : 7;
+    return ((floatBitsToUint(x) & 0x80000000u) != 0 ? 8 : 0) | m;
+}
+void put32(uint64_t q, float f) {
+    uint u = floatBitsToUint(f);
+    for (uint k = 0; k < 4; k++) U8(q).v[k] = uint8_t(u >> 8 * k);
+}
+float get32(uint64_t q) {
+    U8 b = U8(q);
+    return uintBitsToFloat(uint(b.v[0]) | uint(b.v[1]) << 8 | uint(b.v[2]) << 16 | uint(b.v[3]) << 24);
+}
+float sqrtRn(float x) {
+    if (x <= 0.f || isinf(x) || isnan(x)) return sqrt(x);
+    float s = sqrt(x);
+    vec2 pe = twoProd(s, s);
+    precise float r = (x - pe.x) - pe.y;
+    precise float s1 = s + r / (2.f * s);
+    return s1;
+}
+
+#if defined(K_k_attn_prep) || defined(K_k_attn_prepq) || defined(K_k_attn_key8) || defined(K_k_nv4_rows)
+shared float y[1024];
+shared float s_inv, s_g;
+
+// y = rmsNorm(x, w), then y[0..rot) rotated (math.rmsNorm, math.rotate)
+void normRope(F32 x, F32 w, uint n, uint rot, float eps, F32 cs, F32 sn) {
+    if (TID.x == 0) {
+        precise float ss = 0.f;
+        for (uint i = 0; i < n; i++) ss = ss + x.v[i] * x.v[i];
+        s_inv = divRn(1.f, sqrtRn(divRn(ss, float(n)) + eps));
+    }
+    barrier();
+    for (uint i = TID.x; i < n; i += BDIM.x) {
+        precise float v = (x.v[i] * s_inv) * w.v[i];
+        y[i] = v;
+    }
+    barrier();
+    uint half_ = rot / 2;
+    for (uint i = TID.x; i < half_; i += BDIM.x) {
+        float a = y[i], b = y[i + half_];
+        precise float u = a * cs.v[i] - b * sn.v[i];
+        precise float v = b * cs.v[i] + a * sn.v[i];
+        y[i] = u, y[i + half_] = v;
+    }
+    barrier();
+}
+
+// nvfp4.encodeRow of x[0..n) (in y if x is 0) into dst, a thread a 16-value block
+float xv(uint64_t x, uint i) { return x == 0 ? y[i] : F32(x).v[i]; }
+void nv4Row(uint64_t x, uint n, uint64_t dst) {
+    if (TID.x == 0) {
+        float m = 0.f;
+        for (uint i = 0; i < n; i++)
+            if (!isinf(xv(x, i)) && !isnan(xv(x, i))) m = max(m, abs(xv(x, i)));
+        s_g = divRn(m, 2688.f);
+        put32(dst + n / 2 + n / 16, s_g);
+    }
+    barrier();
+    float g = s_g;
+    U8 o = U8(dst);
+    for (uint b = TID.x; b < n / 16; b += BDIM.x) {
+        float bm = 0.f;
+        for (uint i = 0; i < 16; i++)
+            if (!isnan(xv(x, b * 16 + i))) bm = max(bm, abs(xv(x, b * 16 + i)));
+        precise float g6 = 6.f * g;
+        uint sb = g > 0.f ? ad_e4m3(divRn(bm, g6)) : 0;
+        precise float ds = ad_e4m3f(sb) * g;
+        for (uint j = 0; j < 8; j++) {
+            uint lo = ds > 0.f ? ad_e2m1(divRn(xv(x, b * 16 + 2 * j), ds)) : 0;
+            uint hi = ds > 0.f ? ad_e2m1(divRn(xv(x, b * 16 + 2 * j + 1), ds)) : 0;
+            o.v[b * 8 + j] = uint8_t(lo | hi << 4);
+        }
+        o.v[n / 2 + b] = uint8_t(sb);
+    }
+    barrier();
+}
+
+// fp8.encodeRow of x[0..n) (y if 0) into dst: n codes, the scale amax/448
+void fp8Row(uint64_t x, uint n, uint64_t dst) {
+    if (TID.x == 0) {
+        float m = 0.f;
+        for (uint i = 0; i < n; i++)
+            if (!isinf(xv(x, i)) && !isnan(xv(x, i))) m = max(m, abs(xv(x, i)));
+        s_g = divRn(m, 448.f);
+        put32(dst + n, s_g);
+    }
+    barrier();
+    float s = s_g;
+    for (uint i = TID.x; i < n; i += BDIM.x) U8(dst).v[i] = uint8_t(s > 0.f ? ad_e4m3(divRn(xv(x, i), s)) : 0);
+    barrier();
+}
+#endif
+
+#if defined(K_k_attn_prep) || defined(K_k_attn_prepq)
+#ifdef K_k_attn_prep
+PC { ptr proj, q, K, V, groups, tail, stage, meta, norms; uint nh, nkv, hd, rot, ih, D, gsz; float eps; } p;
+#define NV4 false
+#define F8 false
+#define rb 0u
+#else
+PC { ptr proj, q, K, V, groups, tail, stage, meta, norms; uint nh, nkv, hd, rot, ih, D, gsz; float eps; uint rb, flags; } p;
+#define NV4 (p.flags != 2)
+#define F8 (p.flags != 1)
+#define rb p.rb
+#endif
+// a workgroup a head: q heads, k heads (K and V rows into the cache), index queries, then the
+// open group. proj is [qg 2q_dim | k | v | iq ih*D | ik D]; norms [q hd | k hd | iq D | ik D];
+// stage gets [K row | V row | group | tail] for the host
+void main() {
+    uint b = BID.x, n_tok = U32(p.meta).v[0], pos = n_tok - 1, r2 = p.rot / 2, hd = p.hd, D = p.D;
+    F32 cs = F32(p.meta + 16), sn = F32(p.meta + 16 + r2 * 4);
+    uint qd = p.nh * hd, kvd = p.nkv * hd;
+    uint64_t kp = p.proj + 2 * qd * 4, vp = kp + kvd * 4, iq = vp + kvd * 4;
+    if (b < p.nh) {
+        normRope(F32(p.proj + b * 2 * hd * 4), F32(p.norms), hd, p.rot, p.eps, cs, sn);
+        for (uint i = TID.x; i < hd; i += BDIM.x) F32(p.q).v[b * hd + i] = y[i];
+    } else if (b < p.nh + p.nkv) {
+        uint h = b - p.nh;
+        normRope(F32(kp + h * hd * 4), F32(p.norms + hd * 4), hd, p.rot, p.eps, cs, sn);
+        if (NV4) {
+            uint64_t ro = (uint64_t(pos) * p.nkv + h) * rb, kd = p.K + ro, vd = p.V + ro;
+            nv4Row(0, hd, kd);
+            nv4Row(vp + h * hd * 4, hd, vd);
+            U8 ks = U8(p.stage + h * rb), vs = U8(p.stage + (p.nkv + h) * rb);
+            for (uint i = TID.x; i < rb; i += BDIM.x) ks.v[i] = U8(kd).v[i], vs.v[i] = U8(vd).v[i];
+        } else {
+            U16 ks = U16(p.stage), vs = U16(p.stage + kvd * 2);
+            U16 Kb = U16(p.K + uint64_t(pos) * kvd * 2), Vb = U16(p.V + uint64_t(pos) * kvd * 2);
+            for (uint i = TID.x; i < hd; i += BDIM.x) {
+                uint16_t kb = uint16_t(ad_bf16(y[i])), vb = uint16_t(ad_bf16(F32(vp).v[h * hd + i]));
+                Kb.v[h * hd + i] = kb, Vb.v[h * hd + i] = vb;
+                ks.v[h * hd + i] = kb, vs.v[h * hd + i] = vb;
+            }
+        }
+    } else if (b < p.nh + p.nkv + p.ih) {
+        uint64_t x = iq + (b - p.nh - p.nkv) * D * 4;
+        normRope(F32(x), F32(p.norms + 2 * hd * 4), D, p.rot, p.eps, cs, sn);
+        for (uint i = TID.x; i < D; i += BDIM.x) F32(x).v[i] = y[i];
+    } else {
+        F32 ik = F32(iq + p.ih * D * 4), tail = F32(p.tail);
+        F32 sg = F32(p.stage + kvd * 4), st = F32(p.stage + (kvd + D) * 4);
+        for (uint i = TID.x; i < D; i += BDIM.x) {
+            precise float v = tail.v[i] + ik.v[i];
+            tail.v[i] = v;
+        }
+        memoryBarrierBuffer();
+        barrier();
+        if (n_tok % p.gsz == 0) {
+            float inv_g = divRn(1.f, float(p.gsz));
+            for (uint i = TID.x; i < D; i += BDIM.x) {
+                precise float v = tail.v[i] * inv_g;
+                tail.v[i] = v;
+            }
+            memoryBarrierBuffer();
+            barrier();
+            normRope(tail, F32(p.norms + (2 * hd + D) * 4), D, p.rot, p.eps, F32(p.meta + 16 + 2 * r2 * 4), F32(p.meta + 16 + 3 * r2 * 4));
+            if (F8) fp8Row(0, D, p.groups + uint64_t(n_tok / p.gsz - 1) * (D + 4));
+            for (uint i = TID.x; i < D; i += BDIM.x) {
+                if (!F8) F32(p.groups).v[(n_tok / p.gsz - 1) * D + i] = y[i];
+                sg.v[i] = y[i];
+                tail.v[i] = 0.f;
+            }
+            memoryBarrierBuffer();
+            barrier();
+        }
+        for (uint i = TID.x; i < D; i += BDIM.x) st.v[i] = tail.v[i];
+    }
+}
+#endif
+
+#ifdef K_k_attn_key8
+PC { ptr src, dst; uint D; } p;
+void main() { fp8Row(p.src + uint64_t(BID.x) * p.D * 4, p.D, p.dst + uint64_t(BID.x) * (p.D + 4)); }
+#endif
+
+#ifdef K_k_nv4_rows
+PC { ptr src, dst; uint n; } p;
+void main() { nv4Row(p.src + uint64_t(BID.x) * p.n * 4, p.n, p.dst + uint64_t(BID.x) * (p.n / 2 + p.n / 16 + 4)); }
+#endif
+
+// indexer score of each closed group; nothing under budget. A workgroup takes 64 groups, a
+// thread one (group, head). Shared: 64(D+1) + ih(D+64) floats. F8: FP8 keys of D+4 bytes.
+#if defined(K_k_attn_score) || defined(K_k_attn_score8)
+PC { ptr groups, iq, meta, scores; uint ih, D, gsz, kb; float inv_sqrt_d; } p;
+shared float sh[SMEM];
+void main() {
+    uint D = p.D, ih = p.ih, sq = 64 * (D + 1), sd = sq + ih * D;
+    uint ng = U32(p.meta).v[0] / p.gsz, g0 = BID.x * 64;
+    if (ng <= p.kb || g0 >= ng) return;
+    uint rows = min(64u, ng - g0);
+    for (uint j = TID.x; j < ih * D; j += BDIM.x) sh[sq + j] = F32(p.iq).v[j];
+    for (uint j = TID.x; j < rows * D; j += BDIM.x) {
+#ifdef K_k_attn_score8
+        uint64_t r = p.groups + uint64_t(g0 + j / D) * (D + 4);
+        precise float v = ad_e4m3f(uint(U8(r).v[j % D])) * get32(r + D);
+#else
+        float v = F32(p.groups).v[g0 * D + j];
+#endif
+        sh[j / D * (D + 1) + j % D] = v;
+    }
+    barrier();
+    uint gl = TID.x & 63, h = TID.x >> 6;
+    if (gl < rows) {
+        precise float d = 0.f;
+        for (uint i = 0; i < D; i++) d = d + sh[sq + h * D + i] * sh[gl * (D + 1) + i];
+        sh[sd + h * 64 + gl] = max(d, 0.f);
+    }
+    barrier();
+    if (TID.x < rows) {
+        precise float sum = 0.f;
+        for (uint k = 0; k < ih; k++) sum = sum + sh[sd + k * 64 + TID.x];
+        precise float sc = sum * p.inv_sqrt_d;
+        F32(p.scores).v[g0 + TID.x] = sc;
+    }
+}
+#endif
+
+#ifdef K_k_attn_topk
+PC { ptr scores, meta, sel; uint gsz, kb; } p;
+#include "topk.glsl"
+void main() { topk(p.scores, U32(p.meta).v[0] / p.gsz, p.sel, p.kb); }
+#endif
+
+// online-softmax attention of query head BID.x over visible tokens [y*chunk, +chunk): the
+// selected groups' tokens, then the open tail; (max, sum, acc[hd]) into part
+#if defined(K_k_attn_attend) || defined(K_k_attn_attend4)
+#ifdef K_k_attn_attend
+PC { ptr q, K, V, sel, meta, part; uint nh, nkv, hd, gsz, kb, chunk; float scale; } p;
+#define NV4 false
+#define rb 0u
+#else
+PC { ptr q, K, V, sel, meta, part; uint nh, nkv, hd, gsz, kb, chunk; float scale; uint rb; } p;
+#define NV4 true
+#define rb p.rb
+#endif
+shared float sm[4], sl[4], sacc[4][256];
+// a lane's E values of NVFP4 head row r (code x block scale); returns the row scale g
+float nv4Lane(uint64_t r, uint hd, uint ln, uint E, bool al, inout float f[8]) {
+    uint64_t sc = r + hd / 2, gp = sc + hd / 16;
+    if (E == 8 && al) {
+        uint c = U32(r + ln * 4).v[0];
+        float s = ad_e4m3f(uint(U8(sc).v[ln / 2]));
+        for (uint e = 0; e < 8; e++) f[e] = ad_e2m1f(c >> 4 * e) * s;
+        return F32(gp).v[0];
+    }
+    for (uint e = 0; e < 8; e++) {
+        uint i = ln * E + e;
+        f[e] = e < E ? ad_e2m1f(uint(U8(r).v[i / 2]) >> 4 * (i & 1)) * ad_e4m3f(uint(U8(sc).v[i / 16])) : 0.f;
+    }
+    return get32(gp);
+}
+void main() {
+    uint h = BID.x, s = BID.y, ln = TID.x & 31, w = TID.x >> 5, hd = p.hd, gsz = p.gsz;
+    uint n_tok = U32(p.meta).v[0], ng = n_tok / gsz, ns = min(ng, p.kb), ts = ng * gsz, nsg = ns * gsz;
+    uint nvis = nsg + n_tok - ts, kvd = p.nkv * hd, E = hd / 32, kvh = h / (p.nh / p.nkv);
+    uint col = kvh * hd + ln * E;
+    float qr[8], acc[8], m = uintBitsToFloat(0xff800000u), l = 0.f;
+    for (uint e = 0; e < 8; e++) {
+        qr[e] = e < E ? F32(p.q).v[h * hd + ln * E + e] : 0.f;
+        acc[e] = 0.f;
+    }
+    uint j1 = min(nvis, (s + 1) * p.chunk);
+    for (uint j = s * p.chunk + w; j < j1; j += 4) {
+        uint t = j < nsg ? U32(p.sel).v[j / gsz] * gsz + j % gsz : ts + j - nsg;
+        float kf[8], vf[8], gk = 1.f, gv = 1.f;
+        if (NV4) {
+            uint64_t ro = (uint64_t(t) * p.nkv + kvh) * rb;
+            gk = nv4Lane(p.K + ro, hd, ln, E, rb % 4 == 0, kf);
+            gv = nv4Lane(p.V + ro, hd, ln, E, rb % 4 == 0, vf);
+        } else if (E == 8) {
+            uvec4 a = U32x4(p.K + (uint64_t(t) * kvd + col) * 2).v[0], b = U32x4(p.V + (uint64_t(t) * kvd + col) * 2).v[0];
+            uint ka[4] = uint[4](a.x, a.y, a.z, a.w), va[4] = uint[4](b.x, b.y, b.z, b.w);
+            for (int e = 0; e < 4; e++) {
+                kf[2 * e] = bf(ka[e] & 0xffffu), kf[2 * e + 1] = uintBitsToFloat(ka[e] & 0xffff0000u);
+                vf[2 * e] = bf(va[e] & 0xffffu), vf[2 * e + 1] = uintBitsToFloat(va[e] & 0xffff0000u);
+            }
+        } else {
+            U16 kr = U16(p.K + (uint64_t(t) * kvd + col) * 2), vr = U16(p.V + (uint64_t(t) * kvd + col) * 2);
+            for (uint e = 0; e < 8; e++) {
+                kf[e] = e < E ? bf(uint(kr.v[e])) : 0.f;
+                vf[e] = e < E ? bf(uint(vr.v[e])) : 0.f;
+            }
+        }
+        float d = 0.f;
+        for (uint e = 0; e < 8; e++) d += qr[e] * kf[e];
+        d = warpSum(d);
+        if (NV4) d *= gk;
+        d *= p.scale;
+        float mn = max(m, d), c = isinf(m) ? 0.f : exp(m - mn), pp = exp(d - mn);
+        l = l * c + pp;
+        float pv = NV4 ? pp * gv : pp;
+        for (uint e = 0; e < 8; e++) acc[e] = acc[e] * c + pv * vf[e];
+        m = mn;
+    }
+    if (ln == 0) sm[w] = m, sl[w] = l;
+    for (uint e = 0; e < 8; e++)
+        if (e < E) sacc[w][ln * E + e] = acc[e];
+    barrier();
+    float M = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
+    F32 o = F32(p.part + (uint64_t(h) * GDIM.y + s) * (hd + 2) * 4);
+    for (uint i = TID.x; i < hd; i += BDIM.x) {
+        float a = 0.f;
+        for (uint k = 0; k < 4; k++)
+            if (sl[k] > 0.f) a += sacc[k][i] * exp(sm[k] - M);
+        o.v[2 + i] = a;
+    }
+    if (TID.x == 0) {
+        float L = 0.f;
+        for (uint k = 0; k < 4; k++)
+            if (sl[k] > 0.f) L += sl[k] * exp(sm[k] - M);
+        o.v[0] = M, o.v[1] = L;
+    }
+}
+#endif
+
+// merge each head's splits and gate: out = (weighted V / weights) * sigmoid(gate)
+#ifdef K_k_attn_combine
+PC { ptr part, proj, out_; uint splits, hd; } p;
+void main() {
+    uint h = BID.x, hd = p.hd;
+    F32 q = F32(p.part + uint64_t(h) * p.splits * (hd + 2) * 4);
+    float M = uintBitsToFloat(0xff800000u);
+    for (uint s = 0; s < p.splits; s++)
+        if (q.v[s * (hd + 2) + 1] > 0.f) M = max(M, q.v[s * (hd + 2)]);
+    for (uint i = TID.x; i < hd; i += BDIM.x) {
+        float L = 0.f, a = 0.f;
+        for (uint s = 0; s < p.splits; s++) {
+            uint o = s * (hd + 2);
+            if (q.v[o + 1] > 0.f) {
+                float c = exp(q.v[o] - M);
+                L += q.v[o + 1] * c;
+                a += q.v[o + 2 + i] * c;
+            }
+        }
+        float g = F32(p.proj).v[h * 2 * hd + hd + i];
+        F32(p.out_).v[h * hd + i] = a / L * (1.f / (1.f + exp(-g)));
+    }
+}
+#endif
