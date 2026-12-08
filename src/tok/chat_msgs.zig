@@ -150,8 +150,21 @@ pub fn fromOpenAi(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Err
     }
 }
 
+/// Claude Code's first system block, "x-anthropic-billing-header: ...; cch=...;", changes
+/// from request to request: kept, no system prompt after it would be reused.
+fn dropBilling(a: std.mem.Allocator, s: Value) Error!Value {
+    if (s != .array) return s;
+    var keep = std.json.Array.init(a);
+    for (s.array.items) |b| {
+        const t = if (b == .object) str(b.object, "text") orelse "" else "";
+        if (!std.mem.startsWith(u8, t, "x-anthropic-billing-header:")) try keep.append(b);
+    }
+    return .{ .array = keep };
+}
+
 pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!void {
-    if (root.get("system")) |s| {
+    if (root.get("system")) |s0| {
+        const s = try dropBilling(a, s0);
         const empty = switch (s) {
             .string => |t| t.len == 0,
             .array => |arr| arr.items.len == 0,

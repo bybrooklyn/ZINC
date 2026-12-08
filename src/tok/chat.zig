@@ -454,6 +454,19 @@ test "preserve_thinking drops reasoning before the last user and keeps structure
     );
 }
 
+test "Claude Code's billing-header system block is dropped" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prompt = try encode(a, .anthropic,
+        \\{"thinking":{"type":"disabled"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2; cch=1f;"},
+        \\{"type":"text","text":"Be brief."}],"messages":[{"role":"user","content":"Hi"}]}
+    , .{});
+    const text = try prompt.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, text, "billing") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "<|im_start|>system\nBe brief.<|im_end|>") != null);
+}
+
 test {
     _ = @import("chat_resume_test.zig");
 }
