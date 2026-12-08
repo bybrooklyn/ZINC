@@ -18,7 +18,7 @@ published numbers), **guess**.
 | macOS memory signals (hw.memsize, host_statistics64, vm.swapusage, pressure level) | `src/sys/mac_mem.c`, `os.zig` | run on the M4 (doctor, plan, /zinc/stats) |
 | Metal HAL through the Objective-C runtime | `src/gpu/metal_hal.c`, `metal.zig` | runs on the M4 |
 | MSL kernels (34) | `src/gpu/metal/*.metal` | compile at run time on the M4 (no Xcode Metal toolchain needed) |
-| `zn metal-check` (every MSL kernel against a CPU reference) | `src/cli/metal_check.zig` | 18 of 18 PASS on the M4; `--bench` times the experts |
+| `zn metal-check` (every MSL kernel against a CPU reference) | `src/cli/metal_check.zig` | 36 of 36 PASS on the M4; `--bench` times the experts |
 | Unified-memory plan | `src/engine/placement_mac.zig` | `zn plan` and doctor on the M4 |
 | `zn doctor` on macOS | `src/cli/doctor_mac.zig` | runs on the M4 |
 
@@ -225,9 +225,9 @@ again, or in another order, moves 20-30%, so the tables give the best of several
 
 - **Tests:** `zig build test` 711 pass, 143 skip; `ZINC_METAL=1` 725 pass, 129 skip (a test
   that needs an unported kernel skips). Tables found: i8mm, dot, neon, scalar.
-- **Metal:** working set 11.8 GiB (not 10.7), largest buffer 8.9 GiB. `zn metal-check`: 18 of
-  18 PASS (`k_mx` bit-exact in all formats). Compiled but never run: `k_gdn_*`, `k_mix`,
-  `k_inject*`, `k_rank_act`, `k_l2norm`, `k_add_scaled_sig`. With `ZINC_METAL=1` the tiny
+- **Metal:** working set 11.8 GiB (not 10.7), largest buffer 8.9 GiB. `zn metal-check`: 36 of
+  36 PASS, every MSL kernel but the empty `k_spin` (`k_mx` bit-exact in all formats; the
+  hyper-connection and GDN kernels against `hyper.zig` and `gdn.core`). With `ZINC_METAL=1` the tiny
   model decodes on per-matvec GPU calls (the device step needs unported kernels): the same 24
   token ids as the CPU, at 119 tok/s against 6500, as each round trip costs ~180 µs.
 - **What broke on first run** (fixed, one commit each): `zn serve` could not listen
