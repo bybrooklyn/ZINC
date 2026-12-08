@@ -571,8 +571,9 @@ fn streamer(m: *const Model, st: *State, d: *Dev, cap: usize) ?*xpf.XPf {
         break :blk null;
     };
     const x = d.xpf orelse {
-        d.xpf_off = true;
-        if (!@import("builtin").is_test) std.debug.print("prefill experts stay on the CPU: {s}\n", .{@import("diag.zig").last});
+        // VRAM short now: this prompt's experts on the CPU, the next asks again
+        if (!xpf.XPf.short) d.xpf_off = true;
+        if (!@import("builtin").is_test) std.debug.print("prefill experts stay on the CPU{s}: {s}\n", .{ if (xpf.XPf.short) " for this prompt" else "", @import("diag.zig").last });
         return null;
     };
     x.min_tokens = o.min_tokens;

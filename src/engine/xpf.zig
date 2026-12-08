@@ -153,10 +153,13 @@ pub const XPf = struct {
 
     /// Layers launched (tests check the experts streamed).
     pub var launches: usize = 0;
+    /// The last init's null was VRAM refused (a later prompt may get it), not the formats.
+    pub var short: bool = false;
 
     /// For chunks of up to `cap` tokens over `layers` (null: on the CPU); null if no layer
     /// streams or the budget refuses. `io` runs the pinned ring when pinning fails.
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, io: ?std.Io, layers: []const ?bpx.Layer, E: usize, H: usize, I: usize, k: usize, cap: usize, o: Opts) !?*XPf {
+        short = false;
         const P = cap * k;
         if (P == 0 or P > 65535 or H % 128 != 0 or I % 128 != 0) return refuse("chunk or expert shape out of range");
         const per = [4]usize{ 2 * I / 8 * (H / 128) * 384, 2 * I * (H / 128) * 2, H / 8 * (I / 128) * 512, H * (I / 128) * 2 };
@@ -242,6 +245,7 @@ pub const XPf = struct {
         }
         if (!try x.acquire()) {
             x.deinit();
+            short = true;
             return null;
         }
         // no page-lock over pages warm.zig or xtier is about to replace (mremap, mmap)
@@ -267,7 +271,17 @@ pub const XPf = struct {
             return false;
         }
         x.R = @intCast(@min(x.want_r, (got - x.act) / x.slot_bytes));
-        errdefer x.release();
+        x.allocAll() catch |e| {
+            x.release();
+            if (e != error.GpuOom) return e;
+            // (VRAM taken since it was counted: the chunk's experts run on the CPU)
+            diag.set("{d} MB of VRAM for the ring and buffers refused", .{(x.act + x.R * x.slot_bytes) >> 20});
+            return false;
+        };
+        return true;
+    }
+
+    fn allocAll(x: *XPf) !void {
         const P = x.cap * x.k;
         x.ring = try B.alloc(x.R * x.slot_bytes);
         x.xq = try B.alloc(x.cap * x.H);
@@ -277,7 +291,6 @@ pub const XPf = struct {
         x.as = try B.alloc(P * x.I / 16);
         x.yk = try B.alloc(P * 4 * x.H);
         x.tab = try B.alloc(4 * x.host.len);
-        return true;
     }
 
     /// Give the VRAM back between prefills (decode's cache and attention want it); the next
