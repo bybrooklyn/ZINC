@@ -297,7 +297,7 @@ test "the CPU's share by chunk at the real shape: half at 256, 3/8 at 512, a qua
     for ([_]usize{ 256, 512, 1024, 1536, 2048, 4096 }, [_]usize{ 128, 160, 192, 224, 256, 256 }) |n, eg| {
         try testing.expectEqual(eg, x.autoEg(n));
     }
-    // the CPU's share measured twice the model's time: cpu_k moves a tenth of the way, and
+    // the CPU's share measured twice the model's time: cpu_k moves half way, and
     // a CPU that slow gets fewer experts
     var id: [256]u16 = undefined;
     for (&id, 0..) |*v, e| v.* = @intCast(e);
@@ -309,8 +309,10 @@ test "the CPU's share by chunk at the real shape: half at 256, 3/8 at 512, a qua
     for (&start, 0..) |*v, e| v.* = @intCast(16 * e); // 512 tokens, 16 slots an expert
     var b: moe.Batch = undefined;
     b.start = &start;
+    x.cpu_t = .{ 0, 0 };
     x.noteCpu(0, &b, 2 * 128 * 40e-3); // the model: 128 experts read-bound at 40 us
-    try testing.expectApproxEqAbs(@as(f64, 1.1), x.cpu_k, 1e-9);
+    x.settle();
+    try testing.expectApproxEqAbs(@as(f64, 1.5), x.cpu_k, 1e-9);
     x.eg = 0;
     x.cpu_k = 2;
     try testing.expect(x.autoEg(512) > 160);

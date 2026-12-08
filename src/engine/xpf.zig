@@ -107,6 +107,7 @@ pub const XPf = struct {
     segs: []Seg = &.{}, // a piece's copies (4 a run of adjacent experts)
     cost: xcost.Cost = .{},
     cpu_k: f64 = 1, // the CPU share's measured time over the model's (noteCpu), on its rates
+    cpu_t: [2]f64 = .{ 0, 0 }, // this chunk's CPU shares: ms measured, ms modelled
     pe: usize, // experts a piece
     ppl: usize, // pieces a layer
     R: usize, // ring slots
@@ -354,6 +355,7 @@ pub const XPf = struct {
     /// False: no VRAM for it now (the chunk's experts run on the CPU).
     pub fn begin(x: *XPf, n: usize) !bool {
         if (x.ring == 0 and !try x.acquire()) return false;
+        x.settle();
         if (x.auto) try x.share(autoEg(x, n));
         if (x.fresh) { // nothing in flight: each layer's order for this chunk
             for (0..x.spans.len) |ix| x.decide(ix, n);
@@ -482,12 +484,18 @@ pub const XPf = struct {
         return c;
     }
 
-    /// The caller's CPU share of model layer li (cpuIds) took ms: it moves cpu_k a tenth of
-    /// the way to measured over modelled, so the split follows this machine and its load.
+    /// The caller's CPU share of model layer li (cpuIds) took ms (summed over the chunk).
     pub fn noteCpu(x: *XPf, li: usize, b: *const moe.Batch, ms: f64) void {
-        const us = xcost.cpuUs(x.cost, x.shape(), b.start, x.cpuIds(li));
-        if (us < 200) return; // too little to judge
-        x.cpu_k = 0.9 * x.cpu_k + 0.1 * std.math.clamp(ms * 1e3 / us, 0.25, 4);
+        x.cpu_t[0] += ms;
+        x.cpu_t[1] += xcost.cpuUs(x.cost, x.shape(), b.start, x.cpuIds(li)) / 1e3;
+    }
+
+    /// Between chunks: cpu_k half way to the last chunk's measured over modelled CPU time,
+    /// so the split follows this machine and its load, not one layer's noise.
+    pub fn settle(x: *XPf) void {
+        defer x.cpu_t = .{ 0, 0 };
+        if (x.cpu_t[1] < 1) return; // too little to judge
+        x.cpu_k = 0.5 * x.cpu_k + 0.5 * std.math.clamp(x.cpu_t[0] / x.cpu_t[1], 0.25, 4);
     }
 
     fn shape(x: *const XPf) xcost.Shape {
