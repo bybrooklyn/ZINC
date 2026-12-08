@@ -161,4 +161,31 @@ test "bitplane head experts: drafts close to the BF16 ones" {
         }
     }
     try std.testing.expect(err < 0.1 * mag);
+
+    // on the GPU: the head's device step with its experts in VRAM, then given back
+    const gpu = Gpu.init(gpa, 0) catch return;
+    defer gpu.deinit();
+    try gpu.uploadQ8(m);
+    var h = try engine.Mtp.init(gpa, &base, &ck);
+    defer h.deinit();
+    try h.bitplaneExperts(null);
+    h.useGpu(gpu);
+    if (h.dev == null) return error.SkipZigTest;
+    try std.testing.expect(h.expertsHeld());
+    const t: u32 = 7;
+    const on = try a.dupe(f32, try h.draftLogits(hid, t, 0));
+    try std.testing.expectEqual(0, h.state.step_prof.moe); // no CPU experts
+    try h.truncate(0);
+    h.giveExperts();
+    try std.testing.expect(!h.expertsHeld());
+    const off = try h.draftLogits(hid, t, 0);
+    try std.testing.expect(h.state.step_prof.moe > 0); // the CPU's rows ran
+    err = 0;
+    mag = 0;
+    for (on, off) |x, y| {
+        err += @abs(x - y);
+        mag += @abs(y);
+    }
+    std.debug.print("head experts in VRAM vs the CPU's rows: relative L1 {e:.2}\n", .{err / mag});
+    try std.testing.expect(err < 0.02 * mag);
 }
