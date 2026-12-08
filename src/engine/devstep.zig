@@ -103,6 +103,7 @@ pub const Dev = struct {
     c_qkv: Ptr = 0,
     ad: ?*attn_dev.AttnDev = null, // made at the first step with gpu_attn
     ad_failed: bool = false,
+    ad_cap: ?usize = null, // the mirror's AttnDev.own_cap
     want_streams: bool = false, // step leaves the final streams in st.streams
     bank: usize = 0, // graph banks of its steps (Gpu.stepBeginAt): bank, bank + 1
     vf: ?*@import("verify_dev.zig").Verify = null, // speculative verify buffers, made on use
@@ -470,6 +471,7 @@ pub const Dev = struct {
                 d.ad_failed = true;
                 break :blk null;
             };
+            if (d.ad) |a| a.own_cap = d.ad_cap;
         }
         const a = d.ad orelse return null;
         return if (a.readyFor(st, n)) a else null;

@@ -114,6 +114,7 @@ pub const Plan = struct {
     mtp_bytes: u64 = 0, // the head's matrices and mirror, and its experts if mtp_x
     mtp_x: bool = false, // the head's experts in VRAM (drafts never wait on the CPU)
     dflash_bytes: u64 = 0, // the DFlash2 drafter's (0: none, or no room)
+    mtp_cap: usize = 0, // tokens the head's mirror holds (its own, not attn_cap)
     xres_layers: usize = 0, // layers with every expert in VRAM (no CPU experts)
     xres_bytes: u64 = 0,
     xcache_mb: u64 = 0,
@@ -162,6 +163,7 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
     const mtp_m: u64 = z.mtp_dense + mirrorCap(ctx, z.mirror_align) * z.mtp_tok;
     if (w.mtp and mtp_m <= left) {
         p.mtp_bytes = mtp_m;
+        p.mtp_cap = mirrorCap(ctx, z.mirror_align);
         left -= mtp_m;
     }
     if (mirror) {
@@ -342,6 +344,7 @@ test "collaborator: int8 trunk, full mirror, MTP, ~16 layers resident and a cach
     // less: the head before the mirror's 16K, the trunk not lowered for it
     const s = plan(qwen4, 5600 * MiB, null, .{ .ctx = 32768, .mtp = true });
     try t.expect(s.tier == .bf16 and s.mtp_bytes > 0 and s.attn_cap > 8192 and s.attn_cap < mirror_first);
+    try t.expect(s.mtp_cap == mirrorCap(32768, qwen4.mirror_align)); // its mirror: the working context
     try t.expectEqual(s.tier, plan(qwen4, 5600 * MiB, null, .{ .ctx = 32768 }).tier);
     // past cache_first slots a layer, whole layers (396 MiB as 4-bit rows) go resident
     try t.expect(p.xres_layers >= 14 and p.xres_layers <= 18 and p.xcache_slots + 8 >= cache_first); // (256 MB steps)

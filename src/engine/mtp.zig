@@ -107,6 +107,10 @@ pub const Mtp = struct {
         self.host_why = "its device step did not start";
         const d = engine.devstep.Dev.init(self.state.allocator, gpu, &self.decoder) catch return;
         self.host_why = null;
+        // its mirror: the working context the plan gave it, past the main mirror's cap
+        if (engine.placement.current) |p| if (p.mtp_cap > 0) {
+            d.ad_cap = p.mtp_cap;
+        };
         d.want_streams = true; // chained drafts read them
         d.bank = @import("round_dev.zig").head_bank;
         self.dev = d;
