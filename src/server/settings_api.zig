@@ -118,15 +118,80 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
     }
     if (std.mem.eql(u8, path, "/zinc/mcp")) {
         const p = try dataPath(a, io, home, "mcp.json");
+        const empty: Value = .{ .object = .empty };
+        const old: Value = if (std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20))) |raw|
+            std.json.parseFromSliceLeaky(Value, a, raw, .{}) catch empty
+        else |_|
+            empty;
+        var v = old;
         if (put) {
-            const v = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return try bad(a, "body must be JSON");
+            v = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return try bad(a, "body must be JSON");
             if (checkMcp(v)) |msg| return try bad(a, msg);
+            keepSecrets(v, old);
             try writeAtomic(a, io, p, try std.json.Stringify.valueAlloc(a, v, .{ .whitespace = .indent_2 }));
-            return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, v, .{}) };
         } else if (!get) return null;
-        const raw = std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20)) catch return .{ .status = "200 OK", .body = try a.dupe(u8, "{\"servers\":[]}") };
-        const v = std.json.parseFromSliceLeaky(Value, a, raw, .{}) catch return .{ .status = "200 OK", .body = try a.dupe(u8, "{\"servers\":[]}") };
-        return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, v, .{}) };
+        if (v != .object or v.object.get("servers") == null) return .{ .status = "200 OK", .body = try a.dupe(u8, "{\"servers\":[]}") };
+        return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, try redacted(a, v), .{}) };
+    }
+    return null;
+}
+
+/// What GET /zinc/mcp shows for a stored header or env value; PUT it back to keep the value.
+pub const hidden = "(hidden)";
+const secret_maps = [_][]const u8{ "headers", "env" };
+
+/// A copy of `v` with header and env values hidden (names only).
+fn redacted(a: std.mem.Allocator, v: Value) !Value {
+    const list = v.object.get("servers") orelse return v;
+    if (list != .array) return v;
+    var out = try std.json.Array.initCapacity(a, list.array.items.len);
+    for (list.array.items) |srv| {
+        if (srv != .object) continue;
+        var o = try srv.object.clone(a);
+        for (secret_maps) |k| if (o.get(k)) |m| if (m == .object) {
+            var h: std.json.ObjectMap = .empty;
+            for (m.object.keys()) |name| try h.put(a, name, .{ .string = hidden });
+            try o.put(a, k, .{ .object = h });
+        };
+        out.appendAssumeCapacity(.{ .object = o });
+    }
+    var top = try v.object.clone(a);
+    try top.put(a, "servers", .{ .array = out });
+    return .{ .object = top };
+}
+
+/// A PUT that sends `hidden` back keeps the stored value (same server name and key);
+/// with nothing stored the entry is dropped.
+fn keepSecrets(v: Value, old: Value) void {
+    const olds = if (old == .object) old.object.get("servers") else null;
+    for (v.object.get("servers").?.array.items) |*srv| for (secret_maps) |k| {
+        const m = srv.object.getPtr(k) orelse continue;
+        var i: usize = 0;
+        while (i < m.object.count()) {
+            const name = m.object.keys()[i];
+            if (!std.mem.eql(u8, m.object.values()[i].string, hidden)) {
+                i += 1;
+                continue;
+            }
+            if (storedSecret(olds, srv.object.get("name").?.string, k, name)) |val| {
+                m.object.values()[i] = .{ .string = val };
+                i += 1;
+            } else _ = m.object.orderedRemove(name);
+        }
+    };
+}
+
+fn storedSecret(olds: ?Value, server: []const u8, map: []const u8, name: []const u8) ?[]const u8 {
+    const list = olds orelse return null;
+    if (list != .array) return null;
+    for (list.array.items) |s| {
+        if (s != .object) continue;
+        const n = s.object.get("name") orelse continue;
+        if (n != .string or !std.mem.eql(u8, n.string, server)) continue;
+        const m = s.object.get(map) orelse return null;
+        if (m != .object) return null;
+        const val = m.object.get(name) orelse return null;
+        return if (val == .string and !std.mem.eql(u8, val.string, hidden)) val.string else null;
     }
     return null;
 }
@@ -167,6 +232,10 @@ fn checkMcp(v: Value) ?[]const u8 {
         if (o.get("env")) |x| {
             if (x != .object) return "env: an object of strings";
             for (x.object.values()) |e| if (e != .string) return "env: an object of strings";
+        }
+        if (o.get("headers")) |x| {
+            if (x != .object) return "headers: an object of strings";
+            for (x.object.values()) |e| if (e != .string) return "headers: an object of strings";
         }
         if (o.get("enabled")) |x| if (x != .bool) return "enabled: a boolean";
     }
@@ -231,5 +300,17 @@ test "settings, admin and MCP: read defaults, validate, persist" {
     try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/mcp", "{\"servers\":[{\"name\":\"x\"}]}")).status);
     _ = try T.call(a, home, "PUT", "/zinc/mcp", "{\"servers\":[{\"name\":\"fs\",\"command\":\"mcp-fs\",\"args\":[\"/tmp\"],\"enabled\":true}]}");
     try std.testing.expect(std.mem.indexOf(u8, (try T.call(a, home, "GET", "/zinc/mcp", "")).body, "\"command\":\"mcp-fs\"") != null);
+    // header and env values are never shown; sent back hidden they are kept
+    const put = try T.call(a, home, "PUT", "/zinc/mcp", "{\"servers\":[{\"name\":\"w\",\"url\":\"http://h/mcp\",\"headers\":{\"Authorization\":\"Bearer s3\"},\"env\":{\"T\":\"e1\"}}]}");
+    try std.testing.expect(std.mem.indexOf(u8, put.body, "s3") == null and std.mem.indexOf(u8, put.body, "e1") == null);
+    const got = (try T.call(a, home, "GET", "/zinc/mcp", "")).body;
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"Authorization\":\"(hidden)\"") != null and std.mem.indexOf(u8, got, "s3") == null);
+    _ = try T.call(a, home, "PUT", "/zinc/mcp", got);
+    const mcp_path = try dataPath(a, io, home, "mcp.json");
+    const stored = try std.Io.Dir.cwd().readFileAlloc(io, mcp_path, a, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, stored, "Bearer s3") != null and std.mem.indexOf(u8, stored, "\"e1\"") != null);
+    _ = try T.call(a, home, "PUT", "/zinc/mcp", "{\"servers\":[{\"name\":\"other\",\"url\":\"http://h\",\"headers\":{\"X\":\"(hidden)\"}}]}");
+    try std.testing.expect(std.mem.indexOf(u8, try std.Io.Dir.cwd().readFileAlloc(io, mcp_path, a, .limited(1 << 20)), "\"X\"") == null);
+    try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/mcp", "{\"servers\":[{\"name\":\"w\",\"url\":\"u\",\"headers\":{\"A\":1}}]}")).status);
     try std.testing.expect((try handle(a, io, home, "GET", "/zinc/other", "", null)) == null);
 }

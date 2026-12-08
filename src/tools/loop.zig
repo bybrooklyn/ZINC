@@ -235,7 +235,7 @@ fn nowMs() u64 {
 pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink) !struct { step: Step, text: []const u8 } {
     const a = o.arena.allocator();
     const t = env.reg.find(name) orelse return error.NoSuchTool;
-    var idb: [24]u8 = undefined;
+    var idb: [approvals.id_len]u8 = undefined;
     const id = try a.dupe(u8, approvals.nextId(&idb));
     const args: Value = std.json.parseFromSliceLeaky(Value, a, arguments, .{}) catch .{ .object = .empty };
     const obj = if (args == .object) args.object else std.json.ObjectMap.empty;

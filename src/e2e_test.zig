@@ -213,10 +213,15 @@ test "POST /zinc/admin/restart stops gracefully and comes back in the same proce
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    // the key from serve.env (zn setup's), read by a serve started by hand
+    try tmp.dir.createDirPath(io, "home/.zinc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.zinc/serve.env", .data = "ZINC_API_KEY=k1\n" });
     var s = try start(io, a, root);
     defer s.child.kill(io);
     var rb: [512]u8 = undefined;
-    try t.expectEqualStrings("HTTP/1.1 202 Accepted", try request(s.port, "POST /zinc/admin/restart HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", &rb));
+    const rst = "POST /zinc/admin/restart HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n";
+    try t.expectEqualStrings("HTTP/1.1 401 Unauthorized", try request(s.port, rst ++ "\r\n", &rb)); // loopback too
+    try t.expectEqualStrings("HTTP/1.1 202 Accepted", try request(s.port, rst ++ "x-api-key: k1\r\n\r\n", &rb));
     // the stop path, then exec: the same pid answers again
     const log_path = try std.fmt.allocPrint(a, "{s}/serve.log", .{root});
     var i: usize = 0;

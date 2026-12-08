@@ -79,6 +79,30 @@ pub fn envFileKey(text: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The key `zn serve` uses when neither --api-key nor ZINC_API_KEY gives one: serve.env,
+/// then config.json "api_key".
+pub fn storedKey(io: std.Io, a: std.mem.Allocator, data: []const u8) ?[]const u8 {
+    return envFileKey(readFile(io, a, data, "serve.env")) orelse jsonStr(a, readFile(io, a, data, "config.json"), "api_key");
+}
+
+/// `zn setup`: a random key appended to `<data>/serve.env` (0600) when none is stored;
+/// returns the file's path when it wrote one, else null.
+pub fn ensureKey(io: std.Io, a: std.mem.Allocator, data: []const u8) !?[]const u8 {
+    if (storedKey(io, a, data) != null) return null;
+    var rnd: [24]u8 = undefined;
+    io.random(&rnd);
+    const p = try std.fmt.allocPrint(a, "{s}/serve.env", .{data});
+    const old = readFile(io, a, data, "serve.env");
+    const sep = if (old.len > 0 and old[old.len - 1] != '\n') "\n" else "";
+    const text = try std.fmt.allocPrint(a, "{s}{s}ZINC_API_KEY={x}\n", .{ old, sep, rnd });
+    std.Io.Dir.cwd().createDirPath(io, data) catch {};
+    const f = try std.Io.Dir.cwd().createFile(io, p, .{ .permissions = .fromMode(0o600) });
+    defer f.close(io);
+    _ = std.c.fchmod(f.handle, 0o600);
+    try f.writeStreamingAll(io, text);
+    return p;
+}
+
 /// /health of a ZInC server on the port, or null (nothing there, or not ZInC).
 pub fn probe(a: std.mem.Allocator, port: u16) ?std.json.ObjectMap {
     const r = hc.fetch(a, "GET", port, "/health", null, "", 3) catch return null;
@@ -155,6 +179,23 @@ test "unit port and env file key" {
     try std.testing.expectEqual(@as(?u16, null), unitPort("ExecStart=zn serve\n"));
     try std.testing.expectEqualStrings("k1", envFileKey("# x\nZINC_API_KEY=\"k1\"\n").?);
     try std.testing.expectEqual(@as(?[]const u8, null), envFileKey("ZINC_API_KEY=\n"));
+}
+
+test "setup stores a key once, kept with the file's other lines" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try tmp.dir.writeFile(io, .{ .sub_path = "serve.env", .data = "OTHER=1" });
+    try std.testing.expect((try ensureKey(io, a, data)) != null);
+    const k = storedKey(io, a, data).?;
+    try std.testing.expectEqual(@as(usize, 48), k.len);
+    try std.testing.expect((try ensureKey(io, a, data)) == null);
+    try std.testing.expectEqualStrings(k, storedKey(io, a, data).?);
+    try std.testing.expect(std.mem.startsWith(u8, try tmp.dir.readFileAlloc(io, "serve.env", a, .unlimited), "OTHER=1\nZINC_API_KEY="));
 }
 
 test "only `zn serve` counts as the server (a reused pid is left alone)" {

@@ -1122,6 +1122,11 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             .content_type = "application/json",
             .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"forbidden\",\"message\":\"Host or Origin rejected, or a remote peer while no API key is set\"}}"),
         },
+        .no_key => return .{
+            .status = "403 Forbidden",
+            .content_type = "application/json",
+            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"no_api_key\",\"message\":\"MCP edits and restarts need an API key, and none is set: add ZINC_API_KEY=... to ~/.zinc/serve.env (zn setup makes one) and restart zn serve\"}}"),
+        },
         .unauthorized => {
             const f = ChatFailure.init(chatApi(req) orelse .openai, "401 Unauthorized", "authentication_error", "authentication_error", "missing or wrong API key");
             return .{ .status = f.status, .content_type = "application/json", .body = try alloc.dupe(u8, f.body) };

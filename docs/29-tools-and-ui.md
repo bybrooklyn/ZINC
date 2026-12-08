@@ -11,6 +11,14 @@ parallel against this file; change it only together.
   assets; a browser off the tailnet cannot send the key). Keyless peers still get the Host/Origin
   check (localhost names; for Tailscale peers also 100.64/10 literals, `*.ts.net`, one-label
   MagicDNS names). Code: `src/server/access.zig`.
+- Except `PUT /zinc/mcp` (it names commands zn runs) and `POST /zinc/admin/restart`: these need
+  the key from every peer, loopback and Tailscale included (owner decision 2026-12-07): 401
+  without it; with no key set, 403 `{"error":{"type":"no_api_key",...}}` saying how to set one.
+  `zn setup` makes a key when none is stored (`ZINC_API_KEY=` in `~/.zinc/serve.env`, 0600) and
+  prints the path; `zn serve` reads it from there (or config.json `api_key`) when neither
+  `--api-key` nor `ZINC_API_KEY` is given. The UI asks for the key once when these routes say
+  401, and shows the message on `no_api_key`. The existing UI (llama.cpp fork) makes no such
+  calls yet; its stored key goes out on every request (`getAuthHeaders`).
 - `--host IP` (IPv4; config.json `host`, default 127.0.0.1). config `tailscale: true` (asked by
   `zn setup` when a Tailscale address exists) adds a second listener on the tailscale0 address;
   127.0.0.1 stays (zn chat/status/stop use it).
@@ -101,7 +109,7 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   on a server-tool entry.
   `"zinc_conversation": id` picks the workspace; else each request gets a fresh one. The JSON
   (non-stream) reply adds `"zinc_tools": [steps]`.
-- `tool_approval` also carries `"conversation"`. Tool ids are unique for the server's life, so the
+- `tool_approval` also carries `"conversation"`. Tool ids are `t` + 128 random bits in hex, so the
   approve endpoint finds the call by id. A waiting turn holds its seat (or the model lock), sends
   keep-alives, ends when the client leaves, and is denied after 10 minutes. "always" lasts until
   restart (in memory: `approvals.alwaysAllowed`).
@@ -136,7 +144,7 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   and recreated in the workspace; `..` and absolute paths are refused (base name kept). Bodies are
   capped by the 16 MiB request limit. Workspace writes go through `RESOLVE_BENEATH`, so a symlink
   left by run_code cannot lead out.
-- Approval ids are unique for the server's life: `/v1` turns approve with the id alone
+- Approval ids are random and unguessable: `/v1` turns approve with the id alone
   (`conversation` may be omitted or "").
 - `GET /zinc/mcp/tools` → `[{server, name, description, schema}]`, from the registered
   `mcp__<server>__<tool>` entries (filled once mcp.zig registers its servers).
@@ -199,7 +207,9 @@ saved state (docs/28).
   a host not of this machine, a missing experts file, `mtp:on` without the head.
   `POST /zinc/admin/restart` → 202, then the graceful stop (turns stored, conversations saved) and
   an exec without the flags the page owns.
-- `GET/PUT /zinc/mcp` `{servers:[{name, command|url, args?, env?, enabled?}]}` (`~/.zinc/mcp.json`);
+- `GET/PUT /zinc/mcp` `{servers:[{name, command|url, args?, env?, headers?, enabled?}]}`
+  (`~/.zinc/mcp.json`). GET (and PUT's reply) shows `env` and `headers` names only, each value
+  `"(hidden)"`; a PUT that sends `"(hidden)"` back keeps the stored value (same server name);
   `GET /zinc/mcp/tools` lists the registered MCP tools.
 Existing: `/zinc/stats`, `/health`, `/props`, `/zinc/setup/*`.
 

@@ -1,10 +1,11 @@
 //! Who may use the server (docs/29): loopback and Tailscale peers need no key, admin
 //! included; any other peer needs the API key. Host/Origin are checked for keyless peers
-//! (a DNS-rebinding guard for browsers).
+//! (a DNS-rebinding guard for browsers). MCP edits and restarts need the key from every peer.
 const std = @import("std");
 
 pub const Peer = enum { loopback, tailscale, other };
-pub const Verdict = enum { ok, forbidden, unauthorized };
+/// no_key: a route that needs the key while none is set.
+pub const Verdict = enum { ok, forbidden, unauthorized, no_key };
 
 pub fn classify4(a: [4]u8) Peer {
     if (a[0] == 127) return .loopback;
@@ -34,9 +35,25 @@ pub fn ofFd(fd: std.c.fd_t) Peer {
 
 /// The access decision for one request from `peer`.
 pub fn check(key: ?[]const u8, peer: Peer, req: []const u8) Verdict {
+    if (keyRoute(req)) {
+        if (peer != .other and !hostsOk(peer, req)) return .forbidden;
+        const k = key orelse return .no_key;
+        return if (hasKey(k, req)) .ok else .unauthorized;
+    }
     if (peer != .other) return if (hostsOk(peer, req)) .ok else .forbidden;
     const k = key orelse return .forbidden; // no key set: only local and Tailscale peers
     return if (hasKey(k, req)) .ok else .unauthorized;
+}
+
+/// PUT /zinc/mcp (it names commands zn runs) and POST /zinc/admin/restart: key always.
+pub fn keyRoute(req: []const u8) bool {
+    const line = req[0 .. std.mem.indexOf(u8, req, "\r\n") orelse req.len];
+    var it = std.mem.splitScalar(u8, line, ' ');
+    const method = it.next() orelse return false;
+    const target = it.next() orelse return false;
+    const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+    return (std.mem.eql(u8, method, "PUT") and std.mem.eql(u8, path, "/zinc/mcp")) or
+        (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/zinc/admin/restart"));
 }
 
 /// `localhost`, `127.0.0.1`, `[::1]`; for Tailscale peers also a 100.64/10 literal, a
@@ -164,6 +181,22 @@ pub fn tailscaleAddr() ?[4]u8 {
         best = best orelse a;
     }
     return best;
+}
+
+test "MCP edits and restarts need the key from every peer" {
+    const put = "PUT /zinc/mcp HTTP/1.1\r\nHost: localhost\r\n";
+    const rst = "POST /zinc/admin/restart?x=1 HTTP/1.1\r\nHost: 100.101.1.2\r\n";
+    for ([_]Peer{ .loopback, .tailscale, .other }) |p| {
+        try std.testing.expectEqual(Verdict.no_key, check(null, p, put ++ "\r\n"));
+        try std.testing.expectEqual(Verdict.unauthorized, check("k", p, put ++ "\r\n"));
+        try std.testing.expectEqual(Verdict.ok, check("k", p, put ++ "x-api-key: k\r\n\r\n"));
+    }
+    try std.testing.expectEqual(Verdict.unauthorized, check("k", .tailscale, rst ++ "\r\n"));
+    try std.testing.expectEqual(Verdict.ok, check("k", .tailscale, rst ++ "Authorization: Bearer k\r\n\r\n"));
+    try std.testing.expectEqual(Verdict.forbidden, check("k", .loopback, "PUT /zinc/mcp HTTP/1.1\r\nHost: evil.com\r\nx-api-key: k\r\n\r\n"));
+    // reads stay keyless there
+    try std.testing.expectEqual(Verdict.ok, check("k", .loopback, "GET /zinc/mcp HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    try std.testing.expectEqual(Verdict.ok, check(null, .loopback, "PUT /zinc/settings HTTP/1.1\r\nHost: localhost\r\n\r\n"));
 }
 
 test "peers: loopback, Tailscale v4 and v6, others" {

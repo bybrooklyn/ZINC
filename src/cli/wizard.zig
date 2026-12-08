@@ -296,6 +296,10 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bo
     } else {
         try out.print("zn: saved {t} {any} -> {s}/config.json\n", .{ cfg.mode, cfg.gpus(), data_dir });
     }
+    if (try @import("running.zig").ensureKey(io, alloc, data_dir)) |p| {
+        try out.print("zn: made an API key (needed for MCP edits and restarts, and remote clients) -> {s}\n", .{p});
+        alloc.free(p);
+    }
     if (try setup.smokeTest(io, alloc, data_dir, out)) {
         try setup.claudeStep(alloc, ask, out);
         try setup.nextSteps(out);

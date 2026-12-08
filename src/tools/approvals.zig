@@ -1,5 +1,5 @@
 //! Manual mode: a call waits here until POST /zinc/tools/approve decides it. Tool ids are
-//! unique for the server's life, so a decision finds its call by id alone.
+//! random (128 bits, unguessable), so a decision finds its call by id alone.
 const std = @import("std");
 
 pub const Decision = enum { pending, allow, deny, always };
@@ -9,16 +9,23 @@ const Pending = struct { conversation: []const u8, name: []const u8, decision: D
 var lock: std.atomic.Mutex = .unlocked;
 var pending: std.StringHashMapUnmanaged(*Pending) = .empty;
 var always: std.StringHashMapUnmanaged(void) = .empty; // tool names, owned
-var counter: std.atomic.Value(u64) = .init(0);
 const gpa = std.heap.c_allocator;
 
 fn take() void {
     while (!lock.tryLock()) std.atomic.spinLoopHint();
 }
 
-/// A new tool id ("t1", "t2", ...), unique while the server runs.
-pub fn nextId(buf: []u8) []const u8 {
-    return std.fmt.bufPrint(buf, "t{d}", .{counter.fetchAdd(1, .monotonic) + 1}) catch "t";
+pub const id_len = 33; // "t" + 32 hex digits
+
+extern "c" fn getentropy(buf: [*]u8, len: usize) c_int; // glibc 2.25+, macOS
+
+/// A new tool id: "t" + 128 random bits in hex (the OS's CSPRNG).
+pub fn nextId(buf: *[id_len]u8) []const u8 {
+    var r: [16]u8 = undefined;
+    if (getentropy(&r, r.len) != 0) @panic("getentropy failed");
+    buf[0] = 't';
+    _ = std.fmt.bufPrint(buf[1..], "{x}", .{r}) catch unreachable;
+    return buf;
 }
 
 /// The user chose "always" for this tool name (kept until restart).
@@ -86,8 +93,10 @@ test "a waiting call gets its decision; always is remembered" {
             out.* = wait(id, "c1", "web_search", 5000, undefined, null) catch .deny;
         }
     };
-    var buf: [16]u8 = undefined;
+    var buf: [id_len]u8 = undefined;
     const id = try std.testing.allocator.dupe(u8, nextId(&buf));
+    var buf2: [id_len]u8 = undefined;
+    try std.testing.expect(id.len == 33 and !std.mem.eql(u8, id, nextId(&buf2)));
     defer std.testing.allocator.free(id);
     var got: Decision = .pending;
     const t = try std.Thread.spawn(.{}, T.run, .{ id, &got });
