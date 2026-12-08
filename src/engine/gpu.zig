@@ -106,6 +106,8 @@ pub const Gpu = struct {
     bq: hal.DevPtr = 0, // int8 copy of a token chunk for mm_q8q8, and its scales
     bs: hal.DevPtr = 0,
     bcap: usize = 0, // segments whose launches changed (run directly, recorded again)
+    bq_of: [3]usize = .{ 0, 0, 0 }, // x, cols, n that bq holds; reused by mmDevEach
+    bq_keep: bool = false,
     // int8 activations for int8 weights (dp4a): set by the device step
     act8: bool = false,
     xslots: [8]XSlot = undefined,
@@ -754,6 +756,16 @@ pub const Gpu = struct {
         }
     }
 
+    /// mmDev of each ms[i] into ys[i], all on x: x goes to int8 once.
+    pub fn mmDevEach(self: *Gpu, ms: []const Mat, n: usize, x: hal.DevPtr, ys: []const hal.DevPtr) !void {
+        self.bq_of = .{ 0, 0, 0 }; // (x may have changed since bq was made)
+        for (ms, ys, 0..) |m, y, i| {
+            self.bq_keep = i > 0;
+            try self.mmDev(m, n, x, y);
+        }
+        self.bq_keep = false;
+    }
+
     /// Y[t] = m X[t] for n tokens, X [n][cols] and Y [n][rows] in VRAM; no copy, no wait.
     pub fn mmDev(self: *Gpu, m: Mat, n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
         if (n == 1) return self.mvDev(m, x, y);
@@ -774,10 +786,14 @@ pub const Gpu = struct {
         // enough 64-row x 32-token blocks to fill the GPU (zn bench gpu: 256x8192 at 256
         // tokens 1090 -> 152 us; 4x8192 is slower on the GEMM at any count)
         const blocks = (m.rows + 63) / 64 * ((n + 31) / 32);
-        if (w.q8 and !w.fact and self.act8 and m.cols % 64 == 0 and m.rows >= 256 and blocks >= 16 and !gemm_off) {
+        const keep = self.bq_keep and self.bq_of[0] == x and self.bq_of[1] == m.cols and self.bq_of[2] == n;
+        self.bq_keep = false;
+        // (fewer rows from 64 tokens: int8 as decode's matvecs, not float activations)
+        if (w.q8 and !w.fact and self.act8 and m.cols % 64 == 0 and (m.rows >= 256 or n >= 64) and blocks >= 16 and !gemm_off) {
             // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
             const need = n * m.cols;
             if (need > self.bcap) {
+                self.bq_of = .{ 0, 0, 0 };
                 try self.segEnd(); // allocating syncs: not inside a capture
                 // freed and zeroed first: a failed alloc below leaves nothing freed twice
                 B.free(self.bq);
@@ -793,7 +809,8 @@ pub const Gpu = struct {
             var ps = self.bs;
             var flat: u32 = @intCast(need);
             var pqx = [_]?*anyopaque{ &px, &pq, &ps, &flat };
-            try self.launch((try self.act8Funcs())[0], .{ @intCast((need / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &pqx);
+            if (!keep) try self.launch((try self.act8Funcs())[0], .{ @intCast((need / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &pqx);
+            self.bq_of = .{ x, m.cols, n };
             var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
             if (n >= 64 and !tc_off and self.hasMma()) {
                 tc_calls += 1;

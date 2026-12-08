@@ -133,16 +133,40 @@ fn gpuParts(gpa: std.mem.Allocator, gpu: *Gpu, rnd: std.Random, ns: []const usiz
 }
 
 fn chain(gpu: *Gpu, common: []const Mat, own: []const Mat, n: usize, xd: u64, yd: u64) !f64 {
+    if (std.c.getenv("ZINC_BENCH_EACH") != null) for ([_][]const Mat{ common, own }) |set| for (set) |m| {
+        var b1: f64 = 1e9;
+        var o1: [1]f32 = undefined;
+        for (0..4) |_| {
+            const t0 = Gpu.now();
+            for (0..5) |_| try gpu.mmDev(m, n, xd, yd);
+            try gpu.get(&o1, yd);
+            b1 = @min(b1, ms(t0) / 5);
+        }
+        std.debug.print("      {d} x {d}: {d:.3} ms\n", .{ m.rows, m.cols, b1 });
+    };
     var best: f64 = 1e9;
     var one: [1]f32 = undefined;
     for (0..4) |r| {
         const t0 = Gpu.now();
-        for (common) |m| try gpu.mmDev(m, n, xd, yd);
-        for (own) |m| try gpu.mmDev(m, n, xd, yd);
+        try layer(gpu, common, own, n, xd, yd);
         try gpu.get(&one, yd);
         if (r > 0) best = @min(best, ms(t0));
     }
     return best;
+}
+
+/// A layer's GEMMs as prefill_dev runs them: those on one input share its int8 copy.
+fn layer(gpu: *Gpu, common: []const Mat, own: []const Mat, n: usize, xd: u64, yd: u64) !void {
+    const ys: [4]u64 = @splat(yd);
+    for (0..2) |h| { // hyper-connections: down and inject on the normed streams, then up
+        const m = common[h * 3 ..][0..3];
+        try gpu.mmDevEach(&.{ m[0], m[2] }, n, xd, ys[0..2]);
+        try gpu.mmDev(m[1], n, xd, yd);
+    }
+    for ([_][]const Mat{ common[6..11], own }) |g| { // four on x, then the output
+        try gpu.mmDevEach(g[0..4], n, xd, &ys);
+        try gpu.mmDev(g[4], n, xd, yd);
+    }
 }
 
 /// A layer's routed experts on the CPU's batched kernels (8 threads, ~1.4 GB of RAM).

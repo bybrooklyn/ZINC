@@ -91,8 +91,7 @@ pub fn pre(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, 
     var eps: f32 = c.rms_norm_eps;
     var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &H, &eps, &hc };
     try gpu.launch(d.k.rms, .{ hc * nn, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
-    try gpu.mmDev(h.down, n, b.normed, b.rank);
-    if (with_inject) try gpu.mmDev(h.inject.?, n, b.normed, b.inj);
+    if (with_inject) try gpu.mmDevEach(&.{ h.down, h.inject.? }, n, b.normed, &.{ b.rank, b.inj }) else try gpu.mmDev(h.down, n, b.normed, b.rank);
     var rank = b.rank;
     var nr: u32 = @intCast(c.hc_lowrank * n);
     var inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(hc));
@@ -206,10 +205,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             switch (layer.kind) {
                 .linear_attention => {
                     const g = &layer.gdn.?;
-                    try gpu.mmDev(g.qkv, n, b.x, b.raw);
-                    try gpu.mmDev(g.z, n, b.x, b.z);
-                    try gpu.mmDev(g.a, n, b.x, b.ga);
-                    try gpu.mmDev(g.b, n, b.x, b.gb);
+                    try gpu.mmDevEach(&.{ g.qkv, g.z, g.a, g.b }, n, b.x, &.{ b.raw, b.z, b.ga, b.gb });
                     const t0 = @import("gpu.zig").Gpu.now();
                     try d.gdnRun(c, li, &ls.gdn.?, n, b.raw, b.z, b.ga, b.gb, b.o, b.qkv);
                     st.prof.gdn += @import("gpu.zig").Gpu.now() - t0;
@@ -217,10 +213,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                 },
                 .indexed_attention => {
                     const a = &layer.attn.?;
-                    try gpu.mmDev(a.q, n, b.x, b.pq);
-                    try gpu.mmDev(a.k, n, b.x, b.pk);
-                    try gpu.mmDev(a.v, n, b.x, b.pv);
-                    try gpu.mmDev(a.idx, n, b.x, b.pi);
+                    try gpu.mmDevEach(&.{ a.q, a.k, a.v, a.idx }, n, b.x, &.{ b.pq, b.pk, b.pv, b.pi });
                     const on_dev = pfa != null and pfa.?.has(li) and attn.batched(n);
                     if (!on_dev) try gpu.get(ch.qg[0 .. n * 2 * q_dim], b.pq); // (else they stay: qprep)
                     try gpu.get(ch.kk[0 .. n * kv_dim], b.pk);
@@ -243,10 +236,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             try inject(d, b, c, n);
             try pre(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
             const mo = &layer.moe;
-            try gpu.mmDev(mo.router, n, b.x, b.logits);
-            try gpu.mmDev(mo.sh_gate, n, b.x, b.sg);
-            try gpu.mmDev(mo.sh_up, n, b.x, b.su);
-            try gpu.mmDev(mo.sh_scale, n, b.x, b.scale);
+            try gpu.mmDevEach(&.{ mo.router, mo.sh_gate, mo.sh_up, mo.sh_scale }, n, b.x, &.{ b.logits, b.sg, b.su, b.scale });
             var sg = b.sg;
             var su = b.su;
             var S: u32 = @intCast(c.shared_inter * n);
