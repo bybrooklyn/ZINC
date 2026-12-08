@@ -183,6 +183,82 @@ Real-model commands (owner's; traces need prompts of 256+ tokens for the streame
     ZINC_XPF_ORDER=id ZINC_PREFILL_CHUNK=1024 just perf --long 8192   # id order, new eg
     ZINC_XPF_COST=,,,,,,0.8 ...                                       # trust the chunk before more
 
+## Round 5: skip the experts no token routes to (2026-12-08)
+
+The real 32K prompt routed only 68% of its streamed experts at ~512-token chunks (282,080
+of 414,720, `ZINC_TTFT_PROF`), yet every one was copied: copies run a layer or two ahead of
+routing. `ZINC_XPF_SKIP=1` splits each layer's pieces. The first je copy ahead as before;
+the rest wait until launch has the layer's routing, then copy only the experts some token
+routes to (adjacent routed experts still one copy a span). The other places keep stale
+bytes that no work item reads, so outputs are bit-identical (tested: the rig at both orders,
+pinned and staged, and the widened tiny model's whole prefill).
+
+The late copies cannot start before the routing, so the early ones must cover the gap from
+the layer before's last copy to this layer's routing: that layer's last piece of kernels,
+then the trunk, the router and the host's read-back. je is the fewest whole pieces that do
+(`xpf_cost.earlyPieces`). The gap is measured per layer with timed events (the layer
+before's experts done, to launch), else modelled (trunk_us x n + late_us, 100 us), so an
+attention layer at long context keeps copying ahead. A layer skips only where the model has
+it faster than copying ahead (`skipBest` against `layerBest`); hottest first then puts the
+experts a token surely routes to early and the unlikely ones late, by the odds of the chunk
+before. `ZINC_XPF_EARLY=j` fixes je and always skips. The TTFT breakdown prints the GB
+copied. Opt-in until measured on the real model.
+
+The CPU's share now follows its measured time: each chunk, cpu_k moves half way to the
+CPU kernels' measured over modelled time and scales slot_us and read_us in autoEg. Per
+layer it swung 0.7-2.0 on the loaded desktop and eg flipped between chunks, each flip
+draining the copies in flight.
+
+Modelled (`zn bench xhot --gain`, as round 4 but traces with a steeper popularity,
+`--lam-lo 20 --lam-hi 40`, that route 69% of the experts at 512 tokens like the real
+prompt; ms a chunk, round 4's "as xpf runs" -> with skip):
+
+| chunk | routed | trunk 6 us | trunk 3.8 us |
+|---|---|---|---|
+| 256 | 56% | 273.6 -> 242.7 (-11.3%) | 268.9 -> 215.3 (-19.9%) |
+| 512 | 69% | 302.8 -> 294.6 (-2.7%) | 286.6 -> 276.4 (-3.6%) |
+| 1024 | 81% | 419.0 -> 407.8 (-2.7%) | 363.8 -> 356.1 (-2.1%) |
+| 2048, 4096 | 90%, 97% | no change | no change |
+
+On round 4's traces (90% routed at 512) skip gains 1.6-2.1% at 256-512 with the 6 us trunk,
+13.7% at 256 with 3.8 us, nothing from 1024.
+
+Measured (`zn bench experts --prefill-gpu`, `ZINC_XPF_BENCH_SKEW=30`: 57%, 61% and 75% of
+the experts routed at 256, 512 and 1024 tokens; tok/s copying ahead -> skip, median of 3,
+MB copied a layer; load average 5-8 from other jobs, another process on the GPU at 10-42%):
+
+| chunk | all on the GPU (`ZINC_XPF_CPU=0`) | MB | auto share |
+|---|---|---|---|
+| 256 | 484 -> 602 (+24%) | 348 -> 198 | 951 -> 954 |
+| 512 | 963 -> 969 (+1%) | 348 -> 213 | 1513 -> 1512 |
+| 1024 | 1925 -> 1367 (-29%) | 348 -> 260 | 2464 -> 1365 (-45%) |
+| 2048 | 3200 -> 3157 (no late pieces) | 348 | |
+| 4096 | 3300 -> 3296 | 348 | |
+
+At 1024 skip held ~1365 tok/s whatever eg, je or the late copies' time. The late copies ran
+at full speed with no backlog (timed events), and the layer finished about its kernels'
+time after them: the early pieces' kernels did not overlap them. Launch queued the late
+copies before the tables' upload that every kernel waits on; it now queues them after the
+tables and the quant kernel. Again, after that (median of 3; load average 9-10, another
+process on the GPU at 34-100%, so the spread is wider):
+
+| chunk | all on the GPU | auto share | auto share, the bench's default skew (79-95% routed) |
+|---|---|---|---|
+| 256 | 477 -> 668 (+40%) | 947 -> 930 (-2%) | 933 -> 950 (+2%) |
+| 512 | 960 -> 1073 (+12%) | 1483 -> 1241 (-16%) | 1387 -> 1336 (-4%) |
+| 1024 | 1906 -> 1380 (-28%) | 2453 -> 1658 (-32%) | 2451 -> 2422 (-1%) |
+
+So skip pays at 256-512 tokens with every expert on the GPU, and loses at 1024 and beside
+the CPU share; the model does not yet see why (at 1024 the layer still ends about its
+kernels' time after the late copies). It stays off by default. Next: a timeline of the
+1024 case (nsys) before trusting the model's choice there.
+
+Real-model commands (owner's):
+
+    ZINC_XPF_SKIP=1 ZINC_TTFT_PROF=1 zn gen --model M --prompt-file P --max-tokens 1   # routed, GB copied
+    ZINC_XPF_SKIP=1 ZINC_PREFILL_CHUNK=512 just perf --long 8192
+    ZINC_XPF_SKIP=1 ZINC_PREFILL_CHUNK=1024 just perf --long 8192
+
 ## Real-model checks (owner's runs)
 
     just perf --long 8192 && just perf --long 32768                   # tok/s, history
