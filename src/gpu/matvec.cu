@@ -2294,6 +2294,24 @@ extern "C" __global__ void k_xpf_sum(const float *yk, const float *w, const unsi
 // Tiles of 32 visible K and V rows go through shared memory once for the block's heads;
 // a warp's 32 partial dots are reduce-scattered so lane j ends with key j's score.
 // out = softmax-weighted V times sigmoid(gate). K, V: [cap][nkv*hd] BF16; hd <= 256.
+// lane i ends with the sum over lanes of p[i]; a step a template (77 registers, not 90)
+template <unsigned O> __device__ __forceinline__ void rsStep(float (&p)[PF_T], unsigned lane) {
+    bool hi = lane & O;
+#pragma unroll
+    for (unsigned i = 0; i < O; i++) {
+        float send = hi ? p[i] : p[i + O], keep = hi ? p[i + O] : p[i];
+        p[i] = keep + __shfl_xor_sync(0xffffffffu, send, O);
+    }
+}
+
+__device__ __forceinline__ void rscatter(float (&p)[PF_T], unsigned lane) {
+    rsStep<16>(p, lane);
+    rsStep<8>(p, lane);
+    rsStep<4>(p, lane);
+    rsStep<2>(p, lane);
+    rsStep<1>(p, lane);
+}
+
 extern "C" __global__ void __launch_bounds__(256) k_pf_attend(const float *q, const float *gate,
     const unsigned short *K, const unsigned short *V, const unsigned *sel, float *out, unsigned p0,
     unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, float scale) {
@@ -2347,15 +2365,7 @@ extern "C" __global__ void __launch_bounds__(256) k_pf_attend(const float *q, co
             }
             p[k] = d;
         }
-#pragma unroll
-        for (unsigned o = 16; o > 0; o >>= 1) {
-            bool hi = lane & o;
-#pragma unroll
-            for (unsigned i = 0; i < o; i++) {
-                float send = hi ? p[i] : p[i + o], keep = hi ? p[i + o] : p[i];
-                p[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
-            }
-        }
+        rscatter(p, lane);
         float s = lane < cnt ? p[0] * scale : -INFINITY, mt = s;
         for (unsigned o = 16; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, o));
         float mn = fmaxf(m, mt), c = m == -INFINITY ? 0.f : expf(m - mn);
