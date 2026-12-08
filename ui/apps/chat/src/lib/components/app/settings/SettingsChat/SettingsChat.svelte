@@ -64,6 +64,13 @@
 			key: SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS,
 			label: 'Show work in progress',
 			type: SettingsFieldType.CHECKBOX
+		},
+		{
+			// ZInC: zn adds a short system prompt section to this browser's turns (src/server/rich.zig)
+			help: 'Replies may include tables, charts, cards, checklists and follow-up buttons. Adds a short section to the system prompt.',
+			key: SETTINGS_KEYS.RICH,
+			label: 'Rich answers (experimental)',
+			type: SettingsFieldType.CHECKBOX
 		}
 	];
 	const INSTRUCTIONS: SettingsFieldConfig[] = [

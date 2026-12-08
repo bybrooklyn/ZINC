@@ -10,6 +10,8 @@ export const SETTINGS_KEYS = {
 	PASTE_LONG_TEXT_TO_FILE_LEN: 'pasteLongTextToFileLen',
 	RENDER_THINKING_AS_MARKDOWN: 'renderThinkingAsMarkdown',
 	RENDER_USER_CONTENT_AS_MARKDOWN: 'renderUserContentAsMarkdown',
+	/** ZInC: rich answers (tables, charts, cards, steps, buttons from zinc-ui blocks), opt-in */
+	RICH: 'zincRich',
 	SEND_ON_ENTER: 'sendOnEnter',
 	SHOW_MESSAGE_STATS: 'showMessageStats',
 	SHOW_WORK_IN_PROGRESS: 'showWorkInProgress',

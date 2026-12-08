@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { ChatForm } from '#lib/components/app/index.ts';
+	import { offered, takePrompt } from '#lib/components/app/zinc/rich/rich-prompt.svelte.ts';
 	import { useDraftMessages } from '#lib/hooks/use-draft-messages.svelte.ts';
 	import { deviceStore } from '#lib/stores/index.ts';
 	import type { ChatUploadedFile } from '#lib/types/index.ts';
@@ -126,6 +127,14 @@
 		if (navigation?.from != null && !deviceStore.isMobile) {
 			setTimeout(focusFormUnlessCaptured, 100);
 		}
+	});
+
+	// ZInC: a rich answer's button puts its prompt in the box (after what is there), not sent
+	$effect(() => {
+		if (!offered.text) return;
+		const t = takePrompt();
+		message = message.trim() ? `${message.trimEnd()}\n${t}` : t;
+		tick().then(() => chatFormRef?.focus());
 	});
 
 	$effect(() => {
