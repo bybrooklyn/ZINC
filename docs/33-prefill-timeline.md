@@ -105,6 +105,84 @@ kernels' 32-slot tiles (decode a weight tile for 64 slots); routing tables built
 GPU (the one sync a GDN layer still has); attention's CPU prep (K norms, rope, group
 keys: ~2 ms a layer).
 
+## Round 4: the CPU takes the cold experts (2026-12-08)
+
+The CPU's share used to be experts [eg, E) by id. Now each streamed layer has places
+(`xpf.ids`). The GPU streams the hottest eg, in ascending id so adjacent experts copy as one
+span, and the CPU runs the rest (`moe.bpBatchIds`). Hotness is a route profile
+(`ZINC_XPF_HOT`, built with `zn bench xhot --out`) blended half with uniform, plus half the
+prompt's chunk before for the same layer. Without a profile it is `trust` (0.5) of the chunk
+before and the rest uniform. `ZINC_XPF_ADAPT=0` turns the chunk before off. Rankings reset at
+each prefill, so a prompt's output depends only on its own tokens.
+
+A scattered GPU set costs a copy call per span per run. A layer's copy went from 6.7 to
+7.0 ms at 256 tokens, which is a loss where the layer is copy-bound. So each layer takes
+hottest first or id order, whichever `xpf_cost.zig` says is faster for the next chunk
+(`ZINC_XPF_ORDER=auto|hot|id`). eg is the least summed max(copy + runs x 7 us, trunk +
+max(GPU kernels, CPU)). Here CPU is the sum, over the cold experts, of max(slots x 2.1 us,
+40 us x P(touched)): a lightly used expert is bound by reading its 1.36 MB. eg changes only
+when it is 2% faster, since a change drains the copies in flight. `ZINC_XPF_COST` overrides
+the rates (copy_gbs, trunk_us, gpu_us, slot_us, read_us, trip_us, trust, run_us).
+
+Outputs: with every expert on the GPU, a profile changes nothing (bit-identical, tested).
+With no profile and before any chunk, the order is today's. With a CPU share the split moves.
+CPU and GPU kernels then differ at rounding level, the tolerance `xpf_test` already used.
+One case is larger: GPU and CPU rotate a token's int8 inputs in different orders, so one
+value can round the other way. That gives ~7e-3 on that token's slots and 1.3e-5 KL on the
+widened tiny model, where a fixed split happened to dodge it.
+
+Uniform share sweep, measured (`zn bench experts --prefill-gpu`, 3 ms trunk at 512, load 3,
+tok/s):
+
+| tokens | CPU 1/4 | 3/8 | 1/2 | 5/8 | auto |
+|---|---|---|---|---|---|
+| 256 | 642 | 766 | 953 | 951 | 1/2 |
+| 512 | 1281 | 1530 | 1495 | 1301 | 3/8 |
+| 1024 | 2454 | 2053 | 1766 | 1542 | 1/4 |
+
+read_us 40 makes the model's picks match these bests. With 48 or 30 one pick missed by about 2%.
+
+Skewed routing, measured: the busiest quarter takes 78% of choices, the same popularity in
+every chunk (a prompt whose chunks route alike), auto share. tok/s, id order -> auto:
+
+| trunk a token | 256 | 512 | 1024 | 2048 | 4096 |
+|---|---|---|---|---|---|
+| 6 us (round 2) | 951 -> 952 | 1523 -> 1537 | 1904 -> 2467 (+30%; +8% in a second run) | 3144 -> 3152 | 3275 -> 3277 |
+| 3.8 us (round 3) | | | 2528 -> 2872 (+14%) | 3584 -> 4199 (+17%) | 4489 -> 4455 |
+
+Forcing hottest first at 512 gave +17% on this stationary routing. Auto keeps id order there
+because it trusts the chunk before only half. On topic-switching traces, trusting it more
+loses: trust 0.8 costs 7.7% at 2048. Modelled on those traces (`zn bench xcache --gen --seed 1
+--text 11/22`, 32K tokens each, profile from one, scored on the other; ms change of a chunk,
+negative is faster):
+
+| chunk | trunk 6 us: profile only (hot) | as xpf runs | no profile | trunk 3.8 us: profile only | as xpf runs | no profile |
+|---|---|---|---|---|---|---|
+| 256 | +6.4% | +0.3% | +0.4% | +6.5% | 0% | 0% |
+| 512 | +3.2% | 0% | 0% | -10.2% | -15.5% | -15.1% |
+| 1024 | -8.6% | -10.8% | -10.2% | +2.0% | -8.6% | -8.1% |
+| 2048 | +1.5% | -0.3% | +0.2% | -8.7% | -10.1% | -9.1% |
+| 4096 | +0.1% | -0.7% | -0.4% | +0.1% | -0.9% | -0.6% |
+
+The chunk before carries most of it. A profile alone loses where its eg overshoots, because
+a chunk routes more burstily than the profile's means. On the generator, A's top quarter
+holds 53% of B's top quarter. With A's coldest quarter of the experts on the CPU, the CPU gets
+16.8% of B's choices: 25% if uniform, 9.4% with B's own profile. These figures check the
+tools; the generator's 0.7 topic mix sets them by construction. Whether hotness holds across
+real texts is the owner's check below.
+
+Real-model commands (owner's; traces need prompts of 256+ tokens for the streamed path):
+
+    ZINC_ROUTE_TRACE=/home/brook/data/zinc-scratch/rt_a.zrt zn gen --model M --prompt-file A --max-tokens 1
+    ZINC_ROUTE_TRACE=/home/brook/data/zinc-scratch/rt_b.zrt zn gen --model M --prompt-file B --max-tokens 1
+    zn bench xhot --check rt_a.zrt rt_b.zrt          # does hotness hold across texts?
+    zn bench xhot --gain rt_b.zrt --from rt_a.zrt    # modelled ms a chunk, three orders
+    zn bench xhot --out hot.zxh rt_a.zrt rt_b.zrt     # the profile
+    ZINC_PREFILL_CHUNK=1024 just perf --long 8192                     # auto, no profile
+    ZINC_XPF_HOT=hot.zxh ZINC_PREFILL_CHUNK=1024 just perf --long 8192
+    ZINC_XPF_ORDER=id ZINC_PREFILL_CHUNK=1024 just perf --long 8192   # id order, new eg
+    ZINC_XPF_COST=,,,,,,0.8 ...                                       # trust the chunk before more
+
 ## Real-model checks (owner's runs)
 
     just perf --long 8192 && just perf --long 32768                   # tok/s, history
