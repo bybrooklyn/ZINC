@@ -142,7 +142,8 @@ pub fn checkIp(ip: net.IpAddress) !void {
         .ip6 => |a| {
             const b = a.bytes;
             if (std.mem.allEqual(u8, b[0..10], 0) and b[10] == 0xff and b[11] == 0xff) return check4(b[12..16].*);
-            if (std.mem.allEqual(u8, b[0..15], 0) and b[15] <= 1) return error.PrivateAddress; // :: and ::1
+            if (std.mem.allEqual(u8, b[0..12], 0)) return error.PrivateAddress; // ::/96: ::, ::1, ::a.b.c.d
+            if (std.mem.eql(u8, b[0..12], &[12]u8{ 0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 })) return error.PrivateAddress; // 64:ff9b::/96 (NAT64)
             if ((b[0] & 0xfe) == 0xfc) return error.PrivateAddress; // fc00::/7 (Tailscale's fd7a::/48 too)
             if (b[0] == 0xfe and (b[1] & 0xc0) == 0x80) return error.PrivateAddress; // fe80::/10
             if (b[0] == 0xff) return error.PrivateAddress;
@@ -153,13 +154,14 @@ pub fn checkIp(ip: net.IpAddress) !void {
 fn check4(b: [4]u8) !void {
     const bad = b[0] == 0 or b[0] == 10 or b[0] == 127 or b[0] >= 224 or
         (b[0] == 169 and b[1] == 254) or (b[0] == 172 and (b[1] & 0xf0) == 16) or
-        (b[0] == 192 and b[1] == 168) or (b[0] == 100 and (b[1] & 0xc0) == 64);
+        (b[0] == 192 and b[1] == 168) or (b[0] == 100 and (b[1] & 0xc0) == 64) or
+        (b[0] == 198 and (b[1] & 0xfe) == 18) or (b[0] == 192 and b[1] == 0 and b[2] == 0);
     if (bad) return error.PrivateAddress;
 }
 
 test "private, loopback and Tailscale addresses are refused" {
     const io = std.testing.io;
-    for ([_][]const u8{ "127.0.0.1", "10.1.2.3", "192.168.0.1", "172.20.0.1", "100.100.1.1", "169.254.1.1", "::1", "fd7a:115c:a1e4::1", "fe80::1", "::ffff:127.0.0.1", "0.0.0.0" }) |h|
+    for ([_][]const u8{ "127.0.0.1", "10.1.2.3", "192.168.0.1", "172.20.0.1", "100.100.1.1", "169.254.1.1", "::1", "fd7a:115c:a1e4::1", "fe80::1", "::ffff:127.0.0.1", "0.0.0.0", "198.18.0.1", "198.19.255.1", "192.0.0.8", "64:ff9b::a00:1", "::10.0.0.1", "::8.8.8.8" }) |h|
         try std.testing.expectError(error.PrivateAddress, checkHost(io, h));
     try checkHost(io, "93.184.215.14");
     try checkHost(io, "2606:4700::1111");
