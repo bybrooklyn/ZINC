@@ -155,6 +155,7 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
         // alone: the slot session's Depth; in a batch, max_draft and the gate as before
         r.adapted = o.adapt and alone;
         if (r.adapted) ss.spec_depth.atContext(ss.st.pos);
+        if (o.prior) |pr| ss.spec_depth.seed(pr);
         const want = if (r.adapted) ss.spec_depth.pick(out.len) else out.len;
         const t0 = Gpu.now();
         if (want > 0) r.proposed = o.drafter.propose(o.drafter.ctx, ss.history.items, out[0..want]);

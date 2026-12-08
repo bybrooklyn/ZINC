@@ -622,6 +622,7 @@ pub const Session = struct {
             } else if (out.len > 0 and gate.paused == 0) blk: {
                 const most = @min(out.len, options.max_draft);
                 if (options.adapt) self.spec_depth.atContext(self.st.pos);
+                if (options.prior) |pr| self.spec_depth.seed(pr);
                 const want = if (options.mix) |mx| (if (mx.plan(&self.spec_depth, most, tree, self.history.items).a) |a| a.k else 0) else if (options.adapt) self.spec_depth.pick(most) else most;
                 if (want == 0) break :blk 0;
                 const clock = HeadClock.start(self);

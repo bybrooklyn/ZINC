@@ -39,7 +39,13 @@ pub const Options = struct {
     adapt: bool = false,
     /// Several sources (spec_mix.zig): it plans each round; drafter and alt are its two.
     mix: ?*@import("spec_mix.zig").Mix = null,
+    /// Depth's acceptance by position before its first round (null: 0.5 each).
+    prior: ?[]const f64 = null,
 };
+
+/// The untuned Qwen4 MTP head's chained acceptance on a chat reply (zn mtp-accept, 400
+/// positions, 2026-12-08): ZINC_SPEC_PRIOR=1 starts Depth there (code accepts ~0.8).
+pub const mtp_prior = [_]f64{ 0.69, 0.65, 0.63, 0.58 };
 
 /// gen and serve adapt the depth unless ZINC_SPEC_FIXED=1 (always max_draft, and the gate).
 pub fn adaptDefault() bool {
@@ -219,6 +225,12 @@ pub const Depth = struct {
         return k;
     }
 
+    /// Acceptance by position before the first round (the last repeats).
+    pub fn seed(d: *Depth, prior: []const f64) void {
+        if (d.rounds > 0 or prior.len == 0) return;
+        for (&d.p, 0..) |*x, i| x.* = prior[@min(i, prior.len - 1)];
+    }
+
     /// Round costs for a context of pos tokens from here on.
     pub fn atContext(d: *Depth, pos: usize) void {
         var b: usize = 0;
@@ -259,6 +271,18 @@ pub const Depth = struct {
 };
 
 const cost = @import("spec_cost.zig");
+
+test "Depth: a prior seeds acceptance before the first round only" {
+    var d: Depth = .{};
+    d.seed(&mtp_prior);
+    try std.testing.expectEqual(@as(f64, 0.69), d.p[0]);
+    try std.testing.expectEqual(@as(f64, 0.58), d.p[7]);
+    _ = d.pick(4);
+    d.observe(0, 1);
+    const p0 = d.p[0];
+    d.seed(&.{0.9});
+    try std.testing.expectEqual(p0, d.p[0]);
+}
 
 test "Depth: round costs by context, each bucket kept, a new one starting from the last" {
     var d: Depth = .{};
