@@ -75,7 +75,8 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = std.c.readlink("/proc/self/exe", &exe_buf, exe_buf.len);
-    var o: Opts = .{ .exe = if (n > 0) exe_buf[0..@intCast(n)] else "zn", .env_file = try std.fmt.allocPrint(a, "{s}/serve.env", .{data}) };
+    // the port zn serve would take (ZINC_PORT, config.json), so zn chat/status find it
+    var o: Opts = .{ .exe = if (n > 0) exe_buf[0..@intCast(n)] else "zn", .port = @import("running.zig").servePort(io, a, home), .env_file = try std.fmt.allocPrint(a, "{s}/serve.env", .{data}) };
     var start = true;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
