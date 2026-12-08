@@ -70,18 +70,22 @@ pub fn run(gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     }.f;
     const H4 = 4 * H;
     const lr = D.hc_lowrank;
-    // a period: three GDN layers and an attention one (x10 for 40 layers)
+    // a period: three GDN layers and an attention one (x10 for 40 layers); ZINC_BENCH_ROOMY=1:
+    // hyper and GDN in bf16 (gpu_prec.roomy_exact, cards with room)
+    const roomy = std.c.getenv("ZINC_BENCH_ROOMY") != null;
+    const hp: Prec = if (roomy) .bf16 else .fine;
+    const gp: Prec = if (roomy) .bf16 else .q8;
     for (0..4) |li| {
         for (0..2) |_| { // the attention block's hyper-connection, then the MoE block's
-            try add(a, gpu, &calls, &.{.{ lr, H4 }}, .fine, 1);
+            try add(a, gpu, &calls, &.{.{ lr, H4 }}, hp, 1);
             try add(a, gpu, &calls, &.{.{ D.hc, H4 }}, .bf16, 1);
-            try add(a, gpu, &calls, &.{.{ H4, lr }}, .fine, 2);
+            try add(a, gpu, &calls, &.{.{ H4, lr }}, hp, 2);
         }
         if (li < 3) {
-            try add(a, gpu, &calls, &.{.{ 8192, H }}, .q8, 0);
-            try add(a, gpu, &calls, &.{.{ 4096, H }}, .q8, 0);
+            try add(a, gpu, &calls, &.{.{ 8192, H }}, gp, 0);
+            try add(a, gpu, &calls, &.{.{ 4096, H }}, gp, 0);
             try add(a, gpu, &calls, &.{ .{ 32, H }, .{ 32, H } }, .bf16, 0);
-            try add(a, gpu, &calls, &.{.{ H, 4096 }}, .q8, 3);
+            try add(a, gpu, &calls, &.{.{ H, 4096 }}, gp, 3);
         } else {
             try add(a, gpu, &calls, &.{ .{ 8192, H }, .{ 512, H }, .{ 512, H }, .{ 640, H } }, .q8, 0);
             try add(a, gpu, &calls, &.{.{ H, 4096 }}, .q8, 3);

@@ -90,10 +90,14 @@ pub fn shape(rows: usize, t: u16) struct { grid: [3]u32, block: [3]u32 } {
     return .{ .grid = .{ @intCast((rows * t + 255) / 256), 1, 1 }, .block = .{ 256, 1, 1 } };
 }
 
-/// shape for a skinny kernel (mms_): a group of T threads takes skinnyRW rows (q8g).
+/// shape for a skinny kernel (mms_): a group of T threads takes skinnyRW rows.
 pub fn shapeMulti(fmt: Fmt, rows: usize, cols: usize, t: u16) struct { grid: [3]u32, block: [3]u32 } {
     const n = cols / @as(usize, if (fmt == .bf16) 8 else 16) / t; // 16-byte loads a thread
-    const rw = if (fmt != .q8g) 1 else if (t > 32) std.math.clamp(4 / n, 1, 4) else std.math.clamp(16 / n, 1, 8); // mv_spec.cuh skinnyRW
+    const rw: usize = switch (fmt) { // mv_spec.cuh skinnyRW
+        .q8g => if (t > 32) std.math.clamp(4 / n, 1, 4) else std.math.clamp(8 / n, 1, 8),
+        .bf16 => if (t > 32) 1 else if (n >= 8) 2 else std.math.clamp(16 / n, 1, 4),
+        .q8q8 => 1,
+    };
     const s = shape((rows + rw - 1) / rw, t);
     return .{ .grid = s.grid, .block = s.block };
 }

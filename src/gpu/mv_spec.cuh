@@ -37,7 +37,11 @@ template <unsigned T, unsigned R> __device__ __forceinline__ void rowSums(float 
 // sums it. mvs: RW = 1, n = 1; mms (skinny rounds): RW and R by the registers they take.
 // L: 16-byte x loads a weight load.
 __host__ __device__ constexpr unsigned clampU(unsigned v, unsigned hi) { return v < 1 ? 1 : v > hi ? hi : v; }
-template <unsigned N, unsigned T> __host__ __device__ constexpr unsigned skinnyRW() { return T > 32 ? clampU(4 / N, 4) : clampU(16 / N, 8); }
+// Weight rows a group takes in mms_ (they share each x load): float x only (L = 4: q8g,
+// L = 2: bf16), as many as fit in registers.
+template <unsigned N, unsigned T, unsigned L> __host__ __device__ constexpr unsigned skinnyRW() {
+    return L == 4 ? (T > 32 ? clampU(4 / N, 4) : clampU(8 / N, 8)) : L == 2 && T <= 32 ? (N >= 8 ? 2 : clampU(16 / N, 4)) : 1;
+}
 
 template <unsigned T, unsigned N, unsigned L, unsigned RW, class F> __device__ __forceinline__ void rowsOut(float *y, unsigned rows, unsigned row0, unsigned n, F part) {
     constexpr unsigned R = clampU(32 / (N * L), RW > 2 ? 8 / RW : 4);
@@ -137,8 +141,10 @@ template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void m
             float4 x0 = xx[0], x1 = xx[1], x2 = xx[2], x3 = xx[3];
 #pragma unroll
             for (unsigned q = 0; q < RW; q++) {
+                int4 c = v[q][k];
+                if (!F) asm volatile("" : "+r"(c.x), "+r"(c.y), "+r"(c.z), "+r"(c.w)); // converted here, not hoisted
                 float part = F ? dot4f(f[q][4 * k], x0) + dot4f(f[q][4 * k + 1], x1) + dot4f(f[q][4 * k + 2], x2) + dot4f(f[q][4 * k + 3], x3)
-                               : dot4i8(v[q][k].x, x0) + dot4i8(v[q][k].y, x1) + dot4i8(v[q][k].z, x2) + dot4i8(v[q][k].w, x3);
+                               : dot4i8(c.x, x0) + dot4i8(c.y, x1) + dot4i8(c.z, x2) + dot4i8(c.w, x3);
                 acc[q] += s[q][k] * part;
             }
         }
@@ -173,31 +179,31 @@ template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void m
 
 // mvs_<fmt>_<C>_<T>: one row of x; mms_<fmt>_<C>_<T>: n rows, RW weight rows a group.
 #define MVS_Q(C, T)                                                                                                       \
-    extern "C" __global__ void __launch_bounds__(256) mvs_q8q8_##C##_##T(const unsigned char *w, const signed char *xq,  \
-                                                                         const float *xs, float *y, unsigned rows) {     \
+    extern "C" __global__ void __launch_bounds__(256) mvs_q8q8_##C##_##T(const unsigned char *w, const signed char *xq,   \
+                                                                         const float *xs, float *y, unsigned rows) {      \
         mvsQ8Q8<C, T, 1>(w, xq, xs, y, rows, 1);                                                                          \
     }                                                                                                                     \
     extern "C" __global__ void __launch_bounds__(256) mvs_q8g_##C##_##T(const unsigned char *w, const float *x, float *y, \
                                                                         unsigned rows) {                                  \
         mvsQ8G<C, T, 1>(w, x, y, rows, 1);                                                                                \
     }                                                                                                                     \
-    extern "C" __global__ void __launch_bounds__(256) mms_q8q8_##C##_##T(const unsigned char *w, const signed char *xq,  \
-                                                                         const float *xs, float *y, unsigned rows,       \
+    extern "C" __global__ void __launch_bounds__(256) mms_q8q8_##C##_##T(const unsigned char *w, const signed char *xq,   \
+                                                                         const float *xs, float *y, unsigned rows,        \
                                                                          unsigned n) {                                    \
         mvsQ8Q8<C, T, 1>(w, xq, xs, y, rows, n);                                                                          \
     }                                                                                                                     \
     extern "C" __global__ void __launch_bounds__(256) mms_q8g_##C##_##T(const unsigned char *w, const float *x, float *y, \
                                                                         unsigned rows, unsigned n) {                      \
-        mvsQ8G<C, T, skinnyRW<C / 16 / T, T>()>(w, x, y, rows, n);                                                           \
+        mvsQ8G<C, T, skinnyRW<C / 16 / T, T, 4>()>(w, x, y, rows, n);                                                     \
     }
 #define MVS_B(C, T)                                                                                                       \
-    extern "C" __global__ void __launch_bounds__(256) mvs_bf16_##C##_##T(const void *w, const float *x, float *y,        \
+    extern "C" __global__ void __launch_bounds__(256) mvs_bf16_##C##_##T(const void *w, const float *x, float *y,         \
                                                                          unsigned rows) {                                 \
         mvsBf16<C, T, 1>(w, x, y, rows, 1);                                                                               \
     }                                                                                                                     \
-    extern "C" __global__ void __launch_bounds__(256) mms_bf16_##C##_##T(const void *w, const float *x, float *y,        \
+    extern "C" __global__ void __launch_bounds__(256) mms_bf16_##C##_##T(const void *w, const float *x, float *y,         \
                                                                          unsigned rows, unsigned n) {                     \
-        mvsBf16<C, T, 1>(w, x, y, rows, n);                                                                               \
+        mvsBf16<C, T, skinnyRW<C / 8 / T, T, 2>()>(w, x, y, rows, n);                                                     \
     }
 
 // Instances: descr.zig's widths x mv_spec.choices (a test checks the PTX has each).
