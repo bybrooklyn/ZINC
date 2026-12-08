@@ -515,3 +515,45 @@ Verifying on the real model (owner's go):
   `/proc/$(pgrep -f 'zn serve')/status` falls by ~13 GiB). The next request should relock it.
   Time the first token after the relock.
 - For tok/s, p99 TPOT and swap-in under desktop load, compare governor on and off (§8).
+
+## 11. Built (2026-12-07): adaptive VRAM
+
+The expert cache and the resident expert layers follow free VRAM while serve runs
+(`ZINC_VRAM_ADAPT=0`: off). Tiny-model and synthetic tests only: no real-model run yet.
+
+| Piece | Where | What it does |
+|---|---|---|
+| Slabs | `xslab.zig`, `hal` VMM calls | One reserved address range; 64 MB slabs mapped and unmapped at its top (`cuMemCreate`/`cuMemMap`). The base never moves, so kernels and graphs keep their pointers. Without VMM: one fixed allocation |
+| Cache on slabs | `xcache.zig` `setQuota`, `xslots.zig` `resize` | xslots slot ids map to pool slots. A resize keeps each layer's strongest entries (lfu count, lru2 recency), copies kept ones out of a dropped slab, then unmaps it |
+| Decision | `gov/vram.zig` (pure) | Free < `headroom` (700 MB): shrink by the deficit + 256 MB at once. Free > headroom + 256 MB + reserve (MTP head to come) for 30 s since the last shrink: grow into it. Admin `vram` cap (read at startup): growth stops at the cap less the plan's fixed parts |
+| Layers or slots | `placement.split` (swappable: `xadapt.policy`) | The startup plan's rule over the budget: the cache first, whole layers past 96 slots a layer |
+| Apply | `xadapt.zig` | Step thread after each step's fills (`XCache.after_step`): shrinks whole; grows 256 MB of slabs and 4 experts of a new resident layer a step (published when whole). Governor thread between requests (gate): all slabs, 32 experts a chunk. One lock, try-locked on both sides |
+| Poll | `governor.zig` `vramTick` | Every 250 ms (the RAM tick stays at 2 s) |
+| OOM | `hal.oom_hook` -> `xadapt.oomHook` | A refused `Backend.alloc` on the step thread, outside a capture: budget less the size + 64 MB, applied at once, one retry. Other threads: no retry |
+| Prefill ring | `xpf.planner` -> `xadapt.xpfGrant` | Free less 300 MB; if short of the ring's least, the cache gives the rest back first |
+| Reporting | `/health` `memory.vram_adapt`, `/zinc/stats` `engine.vram_plan` | budget, held, free, cache MB, slab MB, slots a layer, resident layers, layer being filled, grows, shrinks, OOM retries, last/max shrink ms, MB freed |
+
+`zn bench vram` (3070 Ti, desktop running): `cuMemGetInfo` 18 us; 1 GB of slabs grows in ~5 ms
+and gives 1 GB back in 18 ms; a 396 MB resident layer allocates in 0.2 ms and frees in 0.3 ms;
+an expert converts in 0.24 ms (+1 ms of CPU a step while a layer fills, 64 steps a layer).
+
+Output: which experts run on the GPU changes the logits slightly (as `ZINC_XCACHE_MB` did).
+The tiny-model test (`xadapt_test.zig`) grows, adds two resident layers, drops them and most
+slots, and grows again mid-generation: all 96 greedy tokens equal the fixed cache's (worst
+logit difference 2e-2), logits are bit-identical up to the first resize, and the same
+schedule gives the same logits run to run. At a fixed size the slab cache gives the old
+logits (golden hash at 2, 3 and 8 slots, one slab and many).
+
+Not built: trunk tier changes (int8 <-> bf16) at idle (seconds of re-upload and every graph
+re-recorded; left out); the attention mirror's layers; growth from a live admin `vram` change
+(it applies at restart, as before).
+
+Verifying on the owner's box (no model run done yet):
+
+- `zn serve`, then `watch -n1 'curl -s localhost:8080/zinc/stats | jq .engine.vram_plan'`.
+- Close Discord or a browser: ~30 s later `budget_mb` rises, `cache_mb` or `resident_layers`
+  grow, `grows` counts.
+- Start a game (or `zn bench vram` in another shell, a ~1.4 GB hog): `shrinks` rises within a
+  poll, `last_shrink_ms` should be tens of ms, `last_freed_mb` at least the deficit.
+  `nvidia-smi` shows zn's share fall.
+- `ZINC_VRAM_ADAPT=0` for the old fixed plan, to compare tok/s.
