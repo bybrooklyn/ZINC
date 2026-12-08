@@ -11,6 +11,16 @@ fn kvs(a: std.mem.Allocator, v: ?Value) ![]const mcp.KV {
     return out.items;
 }
 
+/// Headers std.http accepts: a name without ':', no CR or LF anywhere.
+fn headerKvs(a: std.mem.Allocator, v: ?Value) ![]const mcp.KV {
+    var out: std.ArrayList(mcp.KV) = .empty;
+    for (try kvs(a, v)) |kv| {
+        const bad = kv.name.len == 0 or std.mem.indexOfAny(u8, kv.name, ":\r\n") != null or std.mem.indexOfAny(u8, kv.value, "\r\n") != null;
+        if (!bad) try out.append(a, kv);
+    }
+    return out.items;
+}
+
 fn str(o: std.json.ObjectMap, k: []const u8) ?[]const u8 {
     const v = o.get(k) orelse return null;
     return if (v == .string) v.string else null;
@@ -36,7 +46,7 @@ pub fn parse(a: std.mem.Allocator, raw: []const u8) ![]mcp.Config {
             .url = str(o, "url"),
             .args = args.items,
             .env = try kvs(a, o.get("env")),
-            .headers = try kvs(a, o.get("headers")),
+            .headers = try headerKvs(a, o.get("headers")),
             .enabled = en == null or en.? != .bool or en.?.bool,
             .timeout_ms = if (to != null and to.? == .integer and to.?.integer > 0) @intCast(@min(to.?.integer, 600_000)) else 60_000,
         });
@@ -67,5 +77,11 @@ test "mcp.json: servers parsed, bad entries skipped" {
     try std.testing.expectEqualStrings("Bearer x", cs[1].headers[0].value);
     try std.testing.expectEqual(@as(u32, 5000), cs[1].timeout_ms);
     try std.testing.expectEqual(@as(usize, 0), (try parse(a, "not json")).len);
+    // headers std.http would assert on (a crash at every start) are dropped
+    const h = try parse(a,
+        \\{"servers":[{"name":"w","url":"http://h/","headers":{"X":"a\r\nInjected: 1","":"v","A:B":"v","Ok":"y"}}]}
+    );
+    try std.testing.expectEqual(@as(usize, 1), h[0].headers.len);
+    try std.testing.expectEqualStrings("Ok", h[0].headers[0].name);
     try std.testing.expectEqual(@as(usize, 0), (try load(a, std.testing.io, "/nonexistent/mcp.json")).len);
 }
