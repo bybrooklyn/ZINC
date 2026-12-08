@@ -12,13 +12,15 @@ pub const Gen = struct {
     k: usize = 8,
     tokens: usize = 8192,
     seed: u64 = 1,
-    lam_lo: f32 = 30, // with head 0.3 these fit docs/09's 53% / 81% / 72 unused
-    lam_hi: f32 = 60,
+    // with stick 3 these give 58% / 80% (docs/09: 53% / 81%), lru2 f2 at 102 slots 16%
+    // (~15-20% measured on chat) and unlimited lru2 at 4 slots 12% (docs/21: 14-22%)
+    lam_lo: f32 = 40,
+    lam_hi: f32 = 80,
     head: f32 = 0.3,
     s_lo: f32 = 0.6,
     s_hi: f32 = 1.2,
     mix: f32 = 0.7, // topic share of the popularity
-    stick: f32 = 1.0,
+    stick: f32 = 3.0,
     topic_len: f32 = 512,
     topics: usize = 64, // pool; a switch revisits one of the last 4 half the time
 };
