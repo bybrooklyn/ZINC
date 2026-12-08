@@ -20,12 +20,12 @@ fn samples(a: std.mem.Allocator, rnd: std.Random, mix: []const f32, d: usize, n:
     return x;
 }
 
-const Case = struct {
+pub const Case = struct {
     w: []f32,
     x: []f32,
     xe: []f32,
     pool: []f32, // the "layer": many more rows, for the prior
-    fn init(a: std.mem.Allocator, seed: u64, rows: usize, d: usize, n: usize) !Case {
+    pub fn init(a: std.mem.Allocator, seed: u64, rows: usize, d: usize, n: usize) !Case {
         var prng = std.Random.DefaultPrng.init(seed);
         const rnd = prng.random();
         const mix = try a.alloc(f32, d * d);
@@ -35,12 +35,12 @@ const Case = struct {
         for (w) |*v| v.* = rnd.floatNorm(f32);
         return .{ .w = w, .x = try samples(a, rnd, mix, d, n), .xe = try samples(a, rnd, mix, d, 256), .pool = try samples(a, rnd, mix, d, 1024) };
     }
-    fn deinit(c: Case, a: std.mem.Allocator) void {
+    pub fn deinit(c: Case, a: std.mem.Allocator) void {
         for ([_][]f32{ c.w, c.x, c.xe, c.pool }) |s| a.free(s);
     }
 };
 
-fn objective(h: []const f32, d: usize, rows: usize, e: []const f32) f64 {
+pub fn objective(h: []const f32, d: usize, rows: usize, e: []const f32) f64 {
     var s: f64 = 0;
     for (0..rows) |r| for (0..d) |i| for (0..d) |j| {
         s += @as(f64, e[r * d + i]) * h[i * d + j] * e[r * d + j];
@@ -90,7 +90,7 @@ test "refinement never raises e^T H e; codes stay in range and within one level 
     }
 }
 
-fn heldOut(a: std.mem.Allocator, rows: usize, d: usize, w: []const f32, e: []const f32, xe: []const f32) !f64 {
+pub fn heldOut(a: std.mem.Allocator, rows: usize, d: usize, w: []const f32, e: []const f32, xe: []const f32) !f64 {
     const ne = xe.len / d;
     const xt = try a.alloc(f32, d * ne);
     defer a.free(xt);

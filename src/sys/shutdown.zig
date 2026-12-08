@@ -1,0 +1,227 @@
+//! Ctrl+C / SIGTERM: the first asks for a graceful stop, the second (or the watchdog) exits.
+//! The handler only counts and writes a byte to a self-pipe that is never drained, so every
+//! poll() that includes `fd()` wakes. A watchdog thread prints the notice and forces the exit.
+const std = @import("std");
+const c = std.c;
+
+var count: std.atomic.Value(u32) = .init(0);
+var pipe_fds: [2]c.fd_t = .{ -1, -1 };
+/// Grace before the forced exit.
+pub var watchdog_ms: u32 = 5000;
+pub const forced_code = 130;
+
+pub const Interrupted = error{Interrupted};
+
+/// A stop was asked for (a signal, or `request`).
+pub fn requested() bool {
+    return count.load(.acquire) > 0;
+}
+
+pub fn check() Interrupted!void {
+    if (requested()) return error.Interrupted;
+}
+
+/// For `State.chunk_hook`: a long prefill stops between chunks.
+pub fn chunkCheck(_: *anyopaque) anyerror!void {
+    try check();
+}
+
+/// The self-pipe's read end, or -1 before `install` (poll ignores it).
+pub fn fd() c.fd_t {
+    return pipe_fds[0];
+}
+
+/// Tests: ask for a stop without a signal (no poll wakes, no watchdog).
+pub fn request() void {
+    if (count.fetchAdd(1, .acq_rel) == 0) since.store(monoMs(), .release);
+}
+
+/// Tests: forget a request (the watchdog only runs after `install`).
+pub fn reset() void {
+    count.store(0, .release);
+}
+
+fn onSignal(_: c.SIG) callconv(.c) void {
+    if (count.fetchAdd(1, .acq_rel) == 0) since.store(monoMs(), .release);
+    if (pipe_fds[1] >= 0) _ = c.write(pipe_fds[1], "x", 1);
+}
+
+// when the first stop came (monotonic ms; clock_gettime is async-signal-safe)
+var since: std.atomic.Value(i64) = .init(0);
+/// Work at a stop (saving conversations) ends this long before the forced exit.
+pub const margin_ms = 1000;
+
+fn monoMs() i64 {
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
+}
+
+/// A stop came and less than `margin_ms` is left before the watchdog's forced exit.
+pub fn overdue() bool {
+    return requested() and monoMs() - since.load(.acquire) >= @as(i64, watchdog_ms) - margin_ms;
+}
+
+/// Catch SIGINT and SIGTERM from here on (idempotent).
+pub fn install() !void {
+    // once per process (a forked child has no watchdog thread of its own yet)
+    if (owner != c.getpid()) {
+        try openPipe();
+        (try std.Thread.spawn(.{}, watch, .{})).detach();
+        owner = c.getpid();
+    }
+    setHandler(onSignal);
+}
+
+var owner: c.pid_t = 0;
+
+fn openPipe() !void {
+    if (@import("builtin").os.tag == .linux) {
+        if (c.pipe2(&pipe_fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return error.PipeFailed;
+        return;
+    }
+    if (c.pipe(&pipe_fds) != 0) return error.PipeFailed; // macOS: no pipe2
+    for (pipe_fds) |p| {
+        _ = c.fcntl(p, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        _ = c.fcntl(p, c.F.SETFL, c.fcntl(p, c.F.GETFL) | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+    }
+}
+
+/// Back to the default action (the process dies on the next signal).
+pub fn uninstall() void {
+    setHandler(null);
+}
+
+/// Whether the handler is installed.
+pub fn active() bool {
+    return handled;
+}
+
+var handled = false;
+
+fn setHandler(h: ?c.Sigaction.handler_fn) void {
+    const act: c.Sigaction = .{
+        .handler = .{ .handler = h orelse c.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = c.SA.RESTART,
+    };
+    _ = c.sigaction(.INT, &act, null);
+    _ = c.sigaction(.TERM, &act, null);
+    handled = h != null;
+}
+
+fn watch() void {
+    var p = [_]c.pollfd{.{ .fd = pipe_fds[0], .events = c.POLL.IN, .revents = 0 }};
+    while (c.poll(&p, 1, -1) <= 0) {}
+    say("\nzn: shutting down (Ctrl+C again to force)\n");
+    var waited: u32 = 0;
+    while (count.load(.acquire) < 2 and waited < watchdog_ms) : (waited += 10) {
+        var ts: c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = c.nanosleep(&ts, null);
+    }
+    say(if (count.load(.acquire) >= 2) "zn: forced exit\n" else "zn: shutdown took too long; forced exit\n");
+    force();
+}
+
+fn say(msg: []const u8) void {
+    _ = c.write(2, msg.ptr, msg.len);
+}
+
+/// Exit now: the terminal back, the registered partial file removed, no other cleanup.
+pub fn force() noreturn {
+    exit(forced_code);
+}
+
+/// Exit with `code` the same way: terminal back, partial file gone, nothing else.
+pub fn exit(code: u8) noreturn {
+    restoreTerm();
+    if (temp_len > 0) _ = c.unlink(@ptrCast(&temp_buf));
+    c._exit(code);
+}
+
+// a partial output removed on a forced exit
+var temp_buf: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+var temp_len: usize = 0;
+
+/// Register (or with null, forget) a partial file that a forced exit should delete.
+pub fn temp(path: ?[]const u8) void {
+    temp_len = 0;
+    const p = path orelse return;
+    if (p.len >= temp_buf.len) return;
+    @memcpy(temp_buf[0..p.len], p);
+    temp_buf[p.len] = 0;
+    temp_len = p.len;
+}
+
+// the terminal's settings before raw mode, put back on every exit
+var term_fd: std.atomic.Value(c.fd_t) = .init(-1);
+var term_saved: std.posix.termios = undefined;
+
+pub fn trackTerm(tfd: c.fd_t, saved: std.posix.termios) void {
+    term_saved = saved;
+    term_fd.store(tfd, .release);
+}
+
+/// Put the terminal back (idempotent): bracketed paste off, the cursor shown (a reply
+/// hides it), the saved settings.
+pub fn restoreTerm() void {
+    const tfd = term_fd.swap(-1, .acq_rel);
+    if (tfd < 0) return;
+    const off = "\x1b[?2004l\x1b[?25h";
+    _ = c.write(tfd, off, off.len);
+    tcset(tfd, term_saved) catch {};
+}
+
+const linux = @import("builtin").os.tag == .linux;
+
+/// tcgetattr. On Linux the ioctl itself: glibc's writes its own 60-byte termios into Zig's
+/// 44-byte (kernel) one and overran the caller's stack (a SEGV in ReleaseFast).
+pub fn tcget(h: c.fd_t) !std.posix.termios {
+    if (!linux) return std.posix.tcgetattr(h);
+    var t: std.posix.termios = undefined;
+    if (std.os.linux.errno(std.os.linux.tcgetattr(h, &t)) != .SUCCESS) return error.NotATerminal;
+    return t;
+}
+
+pub fn tcset(h: c.fd_t, t: std.posix.termios) !void {
+    if (!linux) return std.posix.tcsetattr(h, .NOW, t);
+    if (std.os.linux.errno(std.os.linux.tcsetattr(h, .NOW, &t)) != .SUCCESS) return error.NotATerminal;
+}
+
+test "restoreTerm shows the cursor again" {
+    var p: [2]c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&p));
+    defer _ = c.close(p[0]);
+    defer _ = c.close(p[1]);
+    trackTerm(p[1], std.mem.zeroes(std.posix.termios));
+    restoreTerm();
+    var buf: [32]u8 = undefined;
+    const n = c.read(p[0], &buf, buf.len);
+    try std.testing.expect(n > 0 and std.mem.indexOf(u8, buf[0..@intCast(n)], "\x1b[?25h") != null);
+}
+
+test "request, check and reset" {
+    reset();
+    try check();
+    request();
+    try std.testing.expect(requested());
+    try std.testing.expectError(error.Interrupted, check());
+    reset();
+    try std.testing.expect(!requested());
+}
+
+test "overdue only after a stop, near the watchdog" {
+    reset();
+    defer reset();
+    try std.testing.expect(!overdue());
+    request();
+    try std.testing.expect(!overdue());
+    const keep = watchdog_ms;
+    defer watchdog_ms = keep;
+    watchdog_ms = margin_ms;
+    try std.testing.expect(overdue());
+}
+
+test {
+    _ = @import("shutdown_test.zig");
+}

@@ -12,7 +12,9 @@ const prefill = @import("prefill.zig");
 const prefill_dev = @import("prefill_dev.zig");
 const Verify = @import("verify_dev.zig").Verify;
 const attn = @import("attn.zig");
-const moe = @import("moe.zig");
+const defer_rows = @import("defer_rows.zig");
+const batch_round = @import("batch_round.zig");
+const round_x = @import("round_x.zig");
 const row = prefill.row;
 const grid = Dev.grid;
 
@@ -59,7 +61,8 @@ test "graph banks never collide" {
 
 /// Where rounds' time goes (summed): wall, the routed experts on the CPU (routing included),
 /// inside GPU calls (copies and waits: the trunk's kernels show up here), the rest is host
-/// work and launches. slots: (token, expert) pairs; distinct: experts read, layer by layer.
+/// work and launches. slots: (token, expert) pairs; distinct: CPU experts read, layer by
+/// layer; gpu_uses: pairs served from VRAM (resident layers, cache hits).
 pub const Prof = struct {
     rounds: u64 = 0,
     tokens: u64 = 0,
@@ -69,6 +72,7 @@ pub const Prof = struct {
     trips: u64 = 0,
     slots: u64 = 0,
     distinct: u64 = 0,
+    gpu_uses: u64 = 0,
 };
 
 /// Feed `tokens` at st.pos: one chain, or a tree's branches back to back, each from st.pos
@@ -89,7 +93,6 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     const c = &m.cfg;
     const H = c.hidden_size;
     const H4 = H * c.hc_count;
-    const E = c.num_experts;
     const V = c.vocab_size;
     const n = tokens.len;
     const gpu = d.gpu;
@@ -97,6 +100,8 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     const ch = &v.ch;
     const p0 = st.pos;
     try b.ensure(d, c, n);
+    if (d.dfr) |f| try f.beginRows(d, m, st, n);
+    errdefer if (d.dfr) |f| f.abort();
     // the mirror before any launch (building syncs): rows from earlier rounds go up first
     if (d.ad) |a| if (!a.stale and a.pos != st.pos) try a.sync(st);
     var longest: usize = 0;
@@ -115,6 +120,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     errdefer gpu.segAbort();
     d.gdn_on_dev = true;
     defer d.gdn_on_dev = false;
+    if (d.xc) |x| x.beginToken();
 
     v.landed = ga == null;
     v.n_segs = segs.len;
@@ -152,7 +158,9 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
                 try gpu.mmDev(g.z, n, b.x, sv.z);
                 try gpu.mmDev(g.a, n, b.x, sv.a);
                 try gpu.mmDev(g.b, n, b.x, sv.b);
-                for (0..segs.len) |si| { // each branch from the round's starting state
+                if (v.tree != null) {
+                    try v.gdnTree(d, c, li, b.o, b.qkv); // every node, the state untouched
+                } else for (0..segs.len) |si| { // each branch from the round's starting state
                     if (si > 0) try v.restartGdn(d, ls, li);
                     try v.gdnPath(d, c, ls, li, si, b.o, b.qkv);
                 }
@@ -174,25 +182,17 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
         try prefill_dev.pre(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
         const mo = &layer.moe;
         try gpu.mmDev(mo.router, n, b.x, b.logits);
-        // the shared expert runs while the CPU runs the routed ones
-        try gpu.mmDev(mo.sh_gate, n, b.x, b.sg);
-        try gpu.mmDev(mo.sh_up, n, b.x, b.su);
-        try gpu.mmDev(mo.sh_scale, n, b.x, b.scale);
-        var sg = b.sg;
-        var su = b.su;
-        var S: u32 = @intCast(c.shared_inter * n);
-        var ps = [_]?*anyopaque{ &sg, &su, &S };
-        try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
-        try gpu.mmDev(mo.sh_down, n, b.sg, b.shy);
-        try gpu.get(ch.mb.logits[0 .. n * E], b.logits); // the wait, then x (idle stream)
-        try hal.Backend.download(std.mem.sliceAsBytes(ch.xs[0 .. n * H]), b.x, gpu.stream);
+        if (devstep.serial_shared) try batch_round.shared(d, b, c, mo, n);
+        try round_x.begin(d, c, st, mo, li, n, ch); // the wait, then x (idle stream)
+        try batch_round.sharedBeside(d, b, c, mo, n); // runs while the CPU runs the routed ones
         const t0 = now();
-        moe.batchRouted(c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
+        const xn = try round_x.end(d, m, st, li, n, ch, &v.rx);
         st.step_prof.moe += now() - t0;
         v.prof.expert_ns += now() - t0;
-        v.prof.slots += n * c.top_k;
-        for (0..E) |e| v.prof.distinct += @intFromBool(ch.mb.start[e + 1] > ch.mb.start[e]);
-        try gpu.put(b.y, ch.ys[0 .. n * H]);
+        v.prof.slots += xn.slots;
+        v.prof.distinct += xn.distinct;
+        v.prof.gpu_uses += xn.gpu;
+        if (d.dfr) |f| try defer_rows.land(f, d, li, mo.bp, ch.xs[0 .. n * H], b.inj, n);
         var y = b.y;
         var shy = b.shy;
         var sc = b.scale;
@@ -200,17 +200,39 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
         var nn: u32 = @intCast(n);
         var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
         try gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
+        if (d.dfr) |f| try defer_rows.inject(f, d, c, li, b.streams, n);
         try prefill_dev.inject(d, b, c, n);
     }
     // every position's logits, the new KV rows and the streams: one wait
     try prefill_dev.pre(d, b, c, &m.mixer, d.mixer_norm, n, false);
     try gpu.mmDev(m.lm_head, n, b.x, v.logits);
+    if (d.greedy_rounds) try argmax(d, v.logits, V, n, v.am_part, v.ids); // the rows stay (verify_dev.rowTo)
     if (ga) |a| try a.sendRound(n);
     try gpu.get(ch.streams[0 .. n * H4], b.streams);
-    try hal.Backend.download(std.mem.sliceAsBytes(logits[0 .. n * V]), v.logits, gpu.stream);
+    if (d.greedy_rounds) {
+        try hal.Backend.download(std.mem.sliceAsBytes(v.host_ids[0..n]), v.ids, gpu.stream);
+    } else try hal.Backend.download(std.mem.sliceAsBytes(logits[0 .. n * V]), v.logits, gpu.stream);
+    if (d.xc) |x| try x.flushFills();
     if (streams) |out| @memcpy(out[0 .. n * H4], ch.streams[0 .. n * H4]);
     @memcpy(st.streams, row(ch.streams, n - 1, H4));
     st.pos = if (ga == null) p0 + n else p0; // the CPU core appended its rows
+}
+
+/// Blocks a row in k_argmax's first stage (at most 32).
+pub const argmax_split = 32;
+
+/// ids[r] = sampler.argmax of row r of x ([n][V]); part is [n][argmax_split][2] scratch.
+pub fn argmax(d: *Dev, x: hal.DevPtr, V: usize, n: usize, part: hal.DevPtr, ids: hal.DevPtr) !void {
+    if (d.k_argmax == null) d.k_argmax = .{ try d.gpu.func("k_argmax"), try d.gpu.func("k_argmax_fin") };
+    var xp = x;
+    var Vu: u32 = @intCast(V);
+    var pp = part;
+    var p1 = [_]?*anyopaque{ &xp, &Vu, &pp };
+    try d.gpu.launch(d.k_argmax.?[0], .{ argmax_split, @intCast(n), 1 }, .{ 1024, 1, 1 }, 0, &p1);
+    var s: u32 = argmax_split;
+    var ip = ids;
+    var p2 = [_]?*anyopaque{ &pp, &s, &ip };
+    try d.gpu.launch(d.k_argmax.?[1], .{ @intCast(n), 1, 1 }, .{ 32, 1, 1 }, 0, &p2);
 }
 
 /// The attention core on the CPU (no mirror): projections down, each token in turn, out up.

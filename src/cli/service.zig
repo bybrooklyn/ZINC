@@ -1,6 +1,7 @@
 //! `zn service install|uninstall|status|print`: `zn serve` as a systemd user service.
 const std = @import("std");
 const config = @import("../config.zig");
+const resid = @import("../sys/resid.zig");
 
 const unit_name = "zn.service";
 
@@ -38,7 +39,11 @@ pub fn unitText(w: *std.Io.Writer, o: Opts) !void {
     // a path, not a command line: only specifiers need escaping
     for (o.env_file) |c| if (c == '%') try w.writeAll("%%") else try w.writeByte(c);
     // usage (1) and a missing or bad model (4) do not get better by restarting
-    try w.writeAll("\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus=1 4\nTimeoutStopSec=30\n\n[Install]\nWantedBy=default.target\n");
+    try w.writeAll("\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus=1 4\nTimeoutStopSec=30\n");
+    // a floor for the experts' pages: it holds where the slices above grant one (zn doctor)
+    const floor = resid.need(@import("../engine/placement.zig").qwen4.experts_file);
+    // the unit's own cgroup takes the floor: never re-run into a scope outside it
+    try w.print("MemoryMin={d}\nMemoryLow={d}\nEnvironment=ZINC_NO_SCOPE=1\n\n[Install]\nWantedBy=default.target\n", .{ floor, floor });
 }
 
 fn systemctl(io: std.Io, a: std.mem.Allocator, args: []const []const u8) bool {
@@ -70,7 +75,8 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
     const data = try std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = std.c.readlink("/proc/self/exe", &exe_buf, exe_buf.len);
-    var o: Opts = .{ .exe = if (n > 0) exe_buf[0..@intCast(n)] else "zn", .env_file = try std.fmt.allocPrint(a, "{s}/serve.env", .{data}) };
+    // the port zn serve would take (ZINC_PORT, config.json), so zn chat/status find it
+    var o: Opts = .{ .exe = if (n > 0) exe_buf[0..@intCast(n)] else "zn", .port = @import("running.zig").servePort(io, a, home), .env_file = try std.fmt.allocPrint(a, "{s}/serve.env", .{data}) };
     var start = true;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -134,6 +140,9 @@ test "unit text: restart policy, journal, escaping" {
     const t = w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, t, "ExecStart=\"/home/a b/.local/bin/zn\" serve --port 9000 --model \"/m/100%%\\\"$$x\" --sessions 2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "\nRestart=on-failure\n") != null);
+    // no LimitMEMLOCK: past the user manager's hard limit systemd refuses to start the unit
+    try std.testing.expect(std.mem.indexOf(u8, t, "LimitMEMLOCK") == null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\nMemoryMin=18221105152\nMemoryLow=18221105152\nEnvironment=ZINC_NO_SCOPE=1\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "\nRestartPreventExitStatus=1 4\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "\nEnvironmentFile=-/h/.zinc/serve.env\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, t, "[Install]\nWantedBy=default.target\n"));

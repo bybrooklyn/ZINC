@@ -19,6 +19,35 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+/* no THP, no affinity, no posix_fadvise / O_DIRECT, no pthread barriers */
+#include <pthread/qos.h>
+#define madvise(p, n, a) ((void)(p), (void)(n), -1)
+#define posix_fadvise(fd, o, n, a) fcntl(fd, F_NOCACHE, 1)
+#define POSIX_FADV_DONTNEED 0
+#define O_DIRECT 0
+typedef struct { pthread_mutex_t m; pthread_cond_t c; unsigned n, k, gen; } pthread_barrier_t;
+static void pthread_barrier_init(pthread_barrier_t *b, void *attr, unsigned n) {
+    (void)attr;
+    pthread_mutex_init(&b->m, 0);
+    pthread_cond_init(&b->c, 0);
+    b->n = n, b->k = 0, b->gen = 0;
+}
+static void pthread_barrier_wait(pthread_barrier_t *b) {
+    pthread_mutex_lock(&b->m);
+    unsigned g = b->gen;
+    if (++b->k == b->n) {
+        b->k = 0, b->gen++;
+        pthread_cond_broadcast(&b->c);
+    } else
+        while (g == b->gen) pthread_cond_wait(&b->c, &b->m);
+    pthread_mutex_unlock(&b->m);
+}
+static void pthread_barrier_destroy(pthread_barrier_t *b) {
+    pthread_mutex_destroy(&b->m);
+    pthread_cond_destroy(&b->c);
+}
+#endif
 #ifndef MADV_HUGEPAGE
 #define MADV_HUGEPAGE 14
 #endif
@@ -33,10 +62,15 @@ double zinc_now_sec(void) {
 }
 
 void zinc_pin_thread_cpu(int cpu_id) {
+#if defined(__APPLE__)
+    (void)cpu_id; /* no affinity on macOS: ask for the performance cores instead */
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#else
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu_id, &set);
     pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#endif
 }
 
 bool zinc_set_high_priority(int target_nice, int *out_actual_nice) {
@@ -82,6 +116,11 @@ void zinc_probe_hugepages(ZincHugepageProbe *out) {
     }
 }
 
+uint64_t zinc_free_bytes(const char *path) {
+    struct statvfs st;
+    return statvfs(path, &st) == 0 ? (uint64_t)st.f_bavail * (uint64_t)st.f_frsize : 0;
+}
+
 void zinc_probe_storage(ZincStorageProbe *out, bool run_bench) {
     memset(out, 0, sizeof(*out));
     struct statvfs st;
@@ -105,6 +144,9 @@ void zinc_probe_storage(ZincStorageProbe *out, bool run_bench) {
 
     int rfd = open(path, O_RDONLY | O_DIRECT);
     bool odirect = true;
+#if defined(__APPLE__)
+    if (rfd >= 0) fcntl(rfd, F_NOCACHE, 1);
+#endif
     if (rfd < 0) {
         odirect = false;
         rfd = open(path, O_RDONLY);

@@ -128,13 +128,13 @@ fn prep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, qg: []cons
     const eps = c.rms_norm_eps;
     const alloc = st.allocator;
 
-    for (0..nh) |h| {
+    if (q.len > 0) for (0..nh) |h| { // (empty: the GPU's, chunkPrep)
         const qh = q[h * hd ..][0..hd];
         @memcpy(qh, qg[h * 2 * hd ..][0..hd]);
         @memcpy(gate[h * hd ..][0..hd], qg[h * 2 * hd + hd ..][0..hd]);
         rmsNorm(qh, a.q_norm1p, eps);
         rotate(qh[0..rot], st.cos, st.sin);
-    }
+    };
 
     for (0..nkv) |h| {
         const kh = kk[h * hd ..][0..hd];
@@ -174,7 +174,7 @@ fn prep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, qg: []cons
     }
 }
 
-fn traceGroups(c: *const Config, st: *const State, li: usize, sel: []const u32) void {
+pub fn traceGroups(c: *const Config, st: *const State, li: usize, sel: []const u32) void {
     const budget_groups = c.idx_budget / c.idx_group;
     if (st.trace) |tr| {
         if (tr.groups) |tg| {
@@ -211,6 +211,11 @@ fn nSel(c: *const Config, pos: usize) usize {
 /// ZINC_IDX_SEQ=1 (or this): prefill attention runs core token by token.
 pub var idx_seq = false;
 
+/// Whether a chunk of n tokens selects all at once (chunkSelect), not token by token.
+pub fn batched(n: usize) bool {
+    return !(idx_seq or n < 4 or std.c.getenv("ZINC_IDX_SEQ") != null);
+}
+
 /// A prefill chunk's attention: n tokens from position p0, one row each in qg, kk, vv, iq
 /// and out (core's slices). Norms, rope, the cache and the index groups go token by token;
 /// then the indexer selects for the whole chunk and blocks of tokens attend in parallel.
@@ -221,7 +226,7 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
     const id = (c.idx_heads + 1) * D;
     const gsz = c.idx_group;
     const kb = c.idx_budget / gsz;
-    if (idx_seq or n < 4 or std.c.getenv("ZINC_IDX_SEQ") != null) { // few tokens: pool over groups
+    if (!batched(n)) { // few tokens: pool over groups
         for (0..n) |t| {
             st.pos = p0 + t;
             st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
@@ -233,15 +238,9 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
     const q = try alloc.alloc(f32, 2 * n * q_dim); // [n][q_dim] q, then [n][q_dim] gates
     defer alloc.free(q);
     const gate = q[n * q_dim ..];
-    for (0..n) |t| {
-        st.pos = p0 + t;
-        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
-        try prep(c, st, a, as, qg[t * 2 * q_dim ..][0 .. 2 * q_dim], kk[t * kv_dim ..][0..kv_dim], vv[t * kv_dim ..][0..kv_dim], iq[t * id ..][0..id], q[t * q_dim ..][0..q_dim], gate[t * q_dim ..][0..q_dim]);
-    }
     const sel = try alloc.alloc(u32, n * kb);
     defer alloc.free(sel);
-    try indexer.selectChunk(st.pool, alloc, iq, id, .of(&as.groups, D), c.idx_heads, D, p0, n, gsz, kb, sel);
-    traceGroups(c, st, li, sel[(n - 1) * kb ..][0..nSel(c, p0 + n - 1)]);
+    try chunkSelect(c, st, a, as, li, p0, n, qg, kk, vv, iq, q, sel);
 
     // blocks of tokens over the pool, each with its own softmax weights
     const blocks = @min(n, if (st.pool) |pl| 4 * (pl.threads.len + 1) else 1);
@@ -274,6 +273,44 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
     };
     var job: Job = .{ .c = c, .st = st, .as = as, .p0 = p0, .n = n, .blocks = blocks, .kb = kb, .sel = sel, .q = q, .gate = gate, .w = w, .out = out };
     if (st.pool) |pl| pl.run(blocks, &job, Job.work) else Job.work(&job, 0);
+}
+
+/// The chunk's norms, rope, cache rows and index groups token by token, then the indexer's
+/// selection for all of it: q gets [n][q_dim] queries then [n][q_dim] gates, sel [n][kb]
+/// groups (token t's first nSel). What attends next is the caller's (n >= 4).
+pub fn chunkSelect(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, p0: usize, n: usize, qg: []f32, kk: []f32, vv: []const f32, iq: []f32, q: []f32, sel: []u32) !void {
+    try chunkPrep(c, st, a, as, p0, n, qg, kk, vv, iq, q, null);
+    try chunkSelPart(c, st, as, li, p0, n, iq, sel, 0, n);
+}
+
+/// chunkSelect's first part: the n tokens' norms, rope, cache rows and group keys. With
+/// tab the queries are the GPU's (pf_attn qprep): tab gets each token's cos then sin
+/// ([n][rotary_dim]), qg and q go untouched.
+pub fn chunkPrep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, p0: usize, n: usize, qg: []f32, kk: []f32, vv: []const f32, iq: []f32, q: []f32, tab: ?[]f32) !void {
+    const q_dim = c.num_heads * c.head_dim;
+    const kv_dim = c.num_kv_heads * c.head_dim;
+    const id = (c.idx_heads + 1) * c.idx_head_dim;
+    const r2 = c.rotary_dim / 2;
+    for (0..n) |t| {
+        st.pos = p0 + t;
+        st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
+        if (tab) |tb| {
+            @memcpy(tb[t * 2 * r2 ..][0..r2], st.cos[0..r2]);
+            @memcpy(tb[t * 2 * r2 + r2 ..][0..r2], st.sin[0..r2]);
+        }
+        const qt = if (tab == null) q[t * q_dim ..][0..q_dim] else q[0..0];
+        const gt = if (tab == null) q[(n + t) * q_dim ..][0..q_dim] else q[0..0];
+        try prep(c, st, a, as, qg[t * 2 * q_dim ..][0 .. 2 * q_dim], kk[t * kv_dim ..][0..kv_dim], vv[t * kv_dim ..][0..kv_dim], iq[t * id ..][0..id], qt, gt);
+    }
+}
+
+/// The groups of tokens [from, from + cnt) of a prepared chunk of n (chunkPrep).
+pub fn chunkSelPart(c: *const Config, st: *State, as: *AttnState, li: usize, p0: usize, n: usize, iq: []const f32, sel: []u32, from: usize, cnt: usize) !void {
+    const D = c.idx_head_dim;
+    const id = (c.idx_heads + 1) * D;
+    const kb = c.idx_budget / c.idx_group;
+    try indexer.selectChunk(st.pool, st.allocator, iq[from * id ..], id, .of(&as.groups, D), c.idx_heads, D, p0 + from, cnt, c.idx_group, kb, sel[from * kb ..]);
+    if (from + cnt == n) traceGroups(c, st, li, sel[(n - 1) * kb ..][0..nSel(c, p0 + n - 1)]);
 }
 
 /// A new row after the last, as T.
@@ -343,7 +380,7 @@ pub fn Paged(comptime T: type) type {
         pub fn of(k: *const Rows, v: *const Rows, nkv: usize, hd: usize) @This() {
             return .{ .K = k.pages.items, .V = v.pages.items, .shift = k.shift, .mask = k.pageRows() - 1, .rb = k.row_bytes, .hb = k.row_bytes / nkv, .hd = hd };
         }
-        inline fn at(r: @This(), p: []const pages.Page, t: usize, h: usize) [*]const u8 {
+        pub inline fn at(r: @This(), p: []const pages.Page, t: usize, h: usize) [*]const u8 {
             return p[t >> r.shift] + (t & r.mask) * r.rb + h * r.hb;
         }
         fn dotK(r: @This(), q: []const f32, t: usize, h: usize) f32 {
@@ -417,8 +454,84 @@ pub fn attend(comptime R: type, kv: R, c: *const Config, pool: ?*Pool, sel: []co
     };
     var ctx: Ctx = .{ .c = c, .kv = kv, .sel = sel, .n_tok = n_tok, .tail_start = tail_start, .q = q, .w_all = w_all, .n_vis = n_vis, .attn_out = attn_out };
     // heads are independent; spread them once there is enough context to pay for it
-    if (pool != null and n_tok >= 256) pool.?.run(c.num_heads, &ctx, Ctx.work) else for (0..c.num_heads) |h| Ctx.work(&ctx, h);
+    if (pool != null and n_tok >= 256) return pool.?.run(c.num_heads, &ctx, Ctx.work);
+    const rep = c.num_heads / c.num_kv_heads;
+    if (R == Paged(u16) and c.head_dim % 16 == 0 and c.head_dim <= 256 and rep <= 16 and !noGroup()) {
+        for (0..c.num_kv_heads) |g| attendGroup(kv, c, sel, n_tok, tail_start, q, w_all, n_vis, attn_out, g);
+    } else for (0..c.num_heads) |h| Ctx.work(&ctx, h);
 }
+
+/// ZINC_ATTN_HEADS=1 (or this, true): BF16 attention head by head, not a KV head's group.
+pub var no_group: ?bool = null;
+fn noGroup() bool {
+    if (no_group == null) no_group = std.c.getenv("ZINC_ATTN_HEADS") != null;
+    return no_group.?;
+}
+
+/// attendHead for every query head of KV head g: each BF16 K and V row is widened once for
+/// all of them (was once a head: 8x the cache traffic). Each head's operations are the same
+/// in the same order, so the result is bit for bit attendHead's.
+fn attendGroup(kv: Paged(u16), c: *const Config, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w_all: []f32, n_vis: usize, attn_out: []f32, g: usize) void {
+    const hd = c.head_dim;
+    const gsz = c.idx_group;
+    const rep = c.num_heads / c.num_kv_heads;
+    const nb = hd / 16;
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const h0 = g * rep;
+    var max_s: [16]f32 = @splat(-std.math.inf(f32));
+    var row: [16]V16 = undefined;
+    var n: usize = 0;
+    var it = Visible{ .sel = sel, .gsz = gsz, .tail_start = tail_start, .n_tok = n_tok };
+    while (it.next()) |t| : (n += 1) {
+        const b: [*]const u16 = @ptrCast(@alignCast(kv.at(kv.K, t, g)));
+        for (row[0..nb], 0..) |*r, i| r.* = widen(b[i * 16 ..][0..16]);
+        for (0..rep) |r| {
+            const qh = q[(h0 + r) * hd ..];
+            var acc: V16 = @splat(0);
+            for (row[0..nb], 0..) |k, i| acc += @as(V16, qh[i * 16 ..][0..16].*) * k;
+            const s = @reduce(.Add, acc) * scale;
+            w_all[(h0 + r) * n_vis + n] = s;
+            max_s[r] = @max(max_s[r], s);
+        }
+    }
+    var inv: [16]f32 = undefined;
+    for (0..rep) |r| {
+        var sum: f32 = 0.0;
+        for (w_all[(h0 + r) * n_vis ..][0..n_vis]) |*s| {
+            s.* = @exp(s.* - max_s[r]);
+            sum += s.*;
+        }
+        inv[r] = 1.0 / sum;
+        @memset(attn_out[(h0 + r) * hd ..][0..hd], 0.0);
+    }
+    n = 0;
+    it = .{ .sel = sel, .gsz = gsz, .tail_start = tail_start, .n_tok = n_tok };
+    while (it.next()) |t| : (n += 1) {
+        const b: [*]const u16 = @ptrCast(@alignCast(kv.at(kv.V, t, g)));
+        for (row[0..nb], 0..) |*r, i| r.* = widen(b[i * 16 ..][0..16]);
+        for (0..rep) |r| {
+            const wv: V16 = @splat(w_all[(h0 + r) * n_vis + n] * inv[r]);
+            const oh = attn_out[(h0 + r) * hd ..];
+            for (row[0..nb], 0..) |v, i| oh[i * 16 ..][0..16].* = @as(V16, oh[i * 16 ..][0..16].*) + wv * v;
+        }
+    }
+}
+
+/// The tokens a query sees, in attendHead's order: the selected groups', then the open tail.
+const Visible = struct {
+    sel: []const u32,
+    gsz: usize,
+    tail_start: usize,
+    n_tok: usize,
+    i: usize = 0,
+    fn next(v: *Visible) ?usize {
+        const in_sel = v.sel.len * v.gsz;
+        defer v.i += 1;
+        if (v.i < in_sel) return v.sel[v.i / v.gsz] * v.gsz + v.i % v.gsz;
+        const t = v.tail_start + (v.i - in_sel);
+        return if (t < v.n_tok) t else null;
+    }
+};
 
 /// One query head's softmax attention over the selected groups and the open tail.
 fn attendHead(comptime R: type, kv: R, c: *const Config, sel: []const u32, n_tok: usize, tail_start: usize, q: []const f32, w: []f32, attn_out: []f32, h: usize) void {
@@ -468,6 +581,43 @@ fn attendHead(comptime R: type, kv: R, c: *const Config, sel: []const u32, n_tok
             n += 1;
         }
     }
+}
+
+test "attend: a KV head's query heads at once give head-by-head bits, real shape" {
+    const gpa = std.testing.allocator;
+    var c: Config = undefined;
+    c.num_heads = 16;
+    c.num_kv_heads = 2;
+    c.head_dim = 256;
+    c.idx_group = 4;
+    const n_tok = 203;
+    const kvd = 2 * 256;
+    var prng = std.Random.DefaultPrng.init(9);
+    const r = prng.random();
+    var kp: Rows = .init(kvd * 2);
+    defer kp.deinit(gpa);
+    var vp: Rows = .init(kvd * 2);
+    defer vp.deinit(gpa);
+    var row: [kvd]u16 = undefined;
+    for (0..n_tok) |t| for ([_]*Rows{ &kp, &vp }) |rows| {
+        for (&row) |*v| v.* = f32ToBf16(r.floatNorm(f32));
+        @memcpy(try rows.put(gpa, t), std.mem.sliceAsBytes(&row));
+    };
+    var q: [16 * 256]f32 = undefined;
+    for (&q) |*v| v.* = r.floatNorm(f32);
+    var sel: [30]u32 = undefined;
+    for (&sel, 0..) |*s, i| s.* = @intCast(i + r.uintLessThan(u32, 20));
+    const n_vis = sel.len * 4 + 3;
+    var w: [16 * n_vis]f32 = undefined;
+    var want: [16 * 256]f32 = undefined;
+    var got: [16 * 256]f32 = undefined;
+    const kv = Paged(u16).of(&kp, &vp, 2, 256);
+    defer no_group = null;
+    no_group = true;
+    attend(Paged(u16), kv, &c, null, &sel, n_tok, 200, &q, &w, n_vis, &want);
+    no_group = false;
+    attend(Paged(u16), kv, &c, null, &sel, n_tok, 200, &q, &w, n_vis, &got);
+    try std.testing.expectEqualSlices(f32, &want, &got);
 }
 
 test "attend: paged rows give the contiguous layout's output, pooled or not" {

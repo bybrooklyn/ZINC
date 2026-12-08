@@ -8,6 +8,7 @@ const offload = @import("offload.zig");
 const model_zig = @import("model.zig");
 const devstep = @import("devstep.zig");
 const verify_dev = @import("verify_dev.zig");
+const gdn_round = @import("gdn_round.zig");
 const session_zig = @import("session.zig");
 const Session = session_zig.Session;
 const tiny = @import("testdata.zig");
@@ -57,7 +58,9 @@ test "speculative rounds on the device trunk give plain device decoding's tokens
     defer mtp.deinit(gpa);
 
     const prompts = [_][]const u32{ &.{ 11, 22, 33, 44, 55 }, &.{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 }, &.{200} };
-    for ([_]bool{ false, true }) |ga| {
+    defer gdn_round.snap = null;
+    for ([_]bool{ false, true }) |old| for ([_]bool{ false, true }) |ga| {
+        gdn_round.snap = old;
         devstep.gpu_attn = ga;
         for (prompts) |prompt| {
             var plain = try rig.session(gpa, dev);
@@ -93,14 +96,14 @@ test "speculative rounds on the device trunk give plain device decoding's tokens
                             if (oracle and max_tokens == 20 and stop == null) {
                                 try testing.expect(stats.accepted > 0 and stats.accepted < stats.drafted);
                                 try testing.expect(profile.device_save_bytes > 0);
-                                try testing.expect(profile.device_restore_bytes > 0);
+                                try testing.expectEqual(old, profile.device_restore_bytes > 0); // no copies without ZINC_GDN_SNAP
                             }
                         }
                     }
                 }
             }
         }
-    }
+    };
     try testing.expect(dev.vf != null); // rounds ran on the device
     try testing.expect(!rig.gpu.failed);
 }
@@ -118,7 +121,9 @@ test "a cut-back round, or a tree's kept branch, leaves the state of a round of 
     const alt = [_]u32{ 17, 201, 202 }; // a second branch from the same root
     // start positions on every offset in an index group, so cuts straddle a group's close;
     // a chain, and a two-branch tree keeping either branch
-    for (0..gsz) |o| for (0..3) |mode| for ([_]KvCodec{ .bf16, .nvfp4 }) |codec| {
+    defer gdn_round.snap = null;
+    for ([_]bool{ false, true }) |old| for (0..gsz) |o| for (0..3) |mode| for ([_]KvCodec{ .bf16, .nvfp4 }) |codec| {
+        gdn_round.snap = old;
         for ([_]usize{ 1, 2, 3 }) |kept| {
             var devs: [2]*devstep.Dev = undefined;
             var sts: [2]model_zig.State = undefined;
@@ -291,6 +296,17 @@ test "speculative turns replay the device step's graphs rather than record them 
         try testing.expect(g.spec_stats.drafted > 0 and g.spec_stats.drafted < g.spec_stats.rounds); // paused rounds draft nothing
         if (rig.gpu.graphs_on) try testing.expect(rig.gpu.replays > rp);
         gr.* = rig.gpu.rerecords - rr;
+    }
+    // an adaptive depth (spec.Depth): the same tokens whatever depths it picks
+    for ([_]bool{ true, false }) |oracle| {
+        o.round = 0;
+        var a = try rig.session(gpa, dev);
+        defer a.deinit();
+        a.speculative = .{ .drafter = if (oracle) o.drafter() else mtp.drafter.drafter(), .max_draft = 4, .adapt = true };
+        const got = try a.generate(gpa, &prompt, 24, null, .{});
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u32, cont, got);
+        try testing.expect(a.spec_stats.drafted > 0 and a.spec_depth.rounds > 0);
     }
     std.debug.print("gated turns, graph re-records: {any}\n", .{gated});
     if (rig.gpu.graphs_on) try testing.expect(gated[2] <= 2);
@@ -472,7 +488,9 @@ test "two-branch rounds (MTP and a second drafter) give plain device decoding's 
     const prompts = [_][]const u32{ &.{ 11, 22, 33, 44, 55 }, &.{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 } };
     var printed = false;
     // GPU attention off: no tree (the round needs the mirror), chains only, same tokens
-    for ([_]bool{ true, false }) |ga| {
+    defer gdn_round.snap = null;
+    for ([_]bool{ false, true }) |old| for ([_]bool{ true, false }) |ga| {
+        gdn_round.snap = old;
         devstep.gpu_attn = ga;
         for (prompts) |prompt| {
             var plain = try rig.session(gpa, dev);
@@ -529,6 +547,40 @@ test "two-branch rounds (MTP and a second drafter) give plain device decoding's 
             defer gpa.free(ref_out);
             try testing.expectEqualSlices(u32, ref_out, got);
         }
-    }
+    };
     try testing.expect(!rig.gpu.failed);
+}
+
+test "k_argmax picks what sampler.argmax picks: ties, NaN, infinities, empty rows" {
+    const sampler = @import("../tok/sampler.zig");
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    const V = 5000;
+    const rows = 6;
+    var x: [rows * V]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xa9a);
+    for (&x) |*v| v.* = prng.random().floatNorm(f32);
+    x[3] = 9; // a tie: the first wins
+    x[4000] = 9;
+    for (x[V..][0..V], 0..) |*v, i| v.* = if (i % 3 == 0) std.math.nan(f32) else -std.math.inf(f32);
+    @memset(x[2 * V ..][0..V], -std.math.inf(f32));
+    x[3 * V + 77] = std.math.inf(f32);
+    x[3 * V + 900] = std.math.inf(f32);
+    x[4 * V + 10] = std.math.nan(f32);
+    @memset(x[5 * V ..][0..V], 0);
+    x[5 * V + 4999] = -0.0;
+    const dx = try gpu.allocF32(x.len);
+    defer gpu.freeDev(dx);
+    const di = try gpu.allocF32(rows);
+    defer gpu.freeDev(di);
+    try gpu.put(dx, &x);
+    const part = try gpu.allocF32(rows * 64);
+    defer gpu.freeDev(part);
+    var d: devstep.Dev = undefined;
+    d.gpu = gpu;
+    d.k_argmax = null;
+    try @import("round_dev.zig").argmax(&d, dx, V, rows, part, di);
+    var got: [rows]f32 = undefined;
+    try gpu.get(&got, di);
+    for (0..rows) |r| try testing.expectEqual(sampler.argmax(x[r * V ..][0..V]), @as(u32, @bitCast(got[r])));
 }

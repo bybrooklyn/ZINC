@@ -4,6 +4,7 @@ const Mat = @import("mat.zig").Mat;
 const Hyper = @import("hyper.zig").Hyper;
 const Gpu = @import("gpu.zig").Gpu;
 const prec = @import("gpu_prec.zig");
+const tc = @import("trunk_cache.zig");
 
 pub const Options = struct {
     /// Also the routed experts (only sensible for small test models).
@@ -58,6 +59,10 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
     try collect(gpu.gpa, &list, model, opts.experts);
 
     var s: Summary = .{ .q8 = opts.q8 };
+    var total: u64 = 0;
+    for (list.items) |m| total += sizeOf(m, kindOf(model, opts, m));
+    var bar: @import("startup.zig").Progress = .{ .what = "zn: copying weights to the GPU", .total = total };
+    defer bar.update(total);
     // matrices that read the same input go up together: the GPU runs each group as one
     for (model.layers) |*l| {
         for ([_]*const Hyper{ &l.attn_hc, &l.mlp_hc }) |h| if (h.inject) |inj| group(gpu, model, opts, false, &.{ h.down, inj });
@@ -75,7 +80,7 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
                 s.skipped_bytes += size;
                 continue;
             }
-            if (opts.release_host) m.willNeed();
+            if (opts.release_host and !cached(gpu, &.{m}, k)) m.willNeed();
             switch (k) {
                 .raw => try gpu.upload(m),
                 .q8 => try gpu.uploadQ8(m),
@@ -85,6 +90,7 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
         }
         s.matrices += 1;
         s.bytes += size;
+        bar.update(s.bytes);
         if (k == .fine) s.fine_bytes += size;
         if (k == .raw) s.raw_bytes += size;
     }
@@ -92,6 +98,20 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
 }
 
 const Kind = enum { raw, q8, fine };
+
+/// Whether the trunk cache holds `ms` as `k`: then the checkpoint is not read ahead.
+fn cached(gpu: *const Gpu, ms: []const Mat, k: Kind) bool {
+    const gl: u8 = switch (k) {
+        .raw => return tc.has(gpu.cache, ms, .raw, 0, 0),
+        .q8 => 6,
+        .fine => prec.fineGl(),
+    };
+    const pre = for (ms) |m| {
+        if (m.enc == .q8r64) break true;
+    } else false;
+    const g: u8 = if (pre) 6 else gl;
+    return tc.has(gpu.cache, ms, .q8, g, Gpu.q8gRowBytes(ms[0].cols, g));
+}
 
 /// q8r64 (from a package) is int8 already; without opts.q8 the rest goes up as stored.
 fn kindOf(model: *const Model, opts: Options, m: Mat) Kind {
@@ -127,7 +147,7 @@ fn group(gpu: *Gpu, model: *const Model, opts: Options, allow_raw: bool, ms: []c
         var size: usize = 0;
         for (run) |m| size += sizeOf(m, k);
         if (gpu.freeVram() < size + opts.reserve) continue;
-        if (opts.release_host) for (run) |m| m.willNeed();
+        if (opts.release_host and !cached(gpu, run, k)) for (run) |m| m.willNeed();
         (switch (k) {
             .raw => gpu.uploadMany(run),
             .q8 => gpu.uploadQ8ManyG(run, 6, false),

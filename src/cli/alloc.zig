@@ -44,6 +44,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         } else return bad(out);
     }
     if (errors == null or budget == null or (sens_path != null and base_kl != null)) return bad(out);
+    // a usize of bytes: not negative, NaN, infinite or past 2^64
+    if (!(budget.? > 0 and budget.? < 1 << 33)) {
+        try out.print("zn alloc: --budget-gib must be a positive number of GiB, under 2^33 (got {d})\n", .{budget.?});
+        return bad(out);
+    }
     const cwd = std.Io.Dir.cwd();
     const t = xerr.parse(arena, try cwd.readFileAlloc(io, errors.?, arena, .limited(16 << 20))) catch {
         try out.print("zn alloc: '{s}' is not an error table\n", .{errors.?});
@@ -59,7 +64,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return fail(out);
     };
     var l: engine.bpx.Layout = .{ .layers = t.layers, .experts = t.experts, .hidden = t.hidden, .inter = t.inter };
-    if (!l.ok()) return fail(out);
+    if (!l.ok() or t.rows.len != t.layers) {
+        try out.print("zn alloc: '{s}' has no valid layout ({d} layers, {d} rows, hidden {d}, inter {d}: both multiples of 128)\n", .{ errors.?, t.layers, t.rows.len, t.hidden, t.inter });
+        return fail(out);
+    }
     const bytes: usize = @intFromFloat(budget.? * (1 << 30));
     l.plan = xa.allocate(arena, &pred, l, bytes, o) catch |e| {
         try out.print("zn alloc: no plan fits {d:.2} GiB ({s})\n", .{ budget.?, @errorName(e) });

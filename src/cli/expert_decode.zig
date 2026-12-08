@@ -1,10 +1,9 @@
 //! Decode half of `zn bench experts`: 8 random experts a layer from 4 layers' worth (~350 MB,
-//! 10x the L3), rounds interleaved (the box is shared: min and median of 7). "read" streams the
-//! same bytes in the same tasks with no compute: the memory ceiling for the kernels.
+//! 10x the L3), rounds interleaved (the box is shared: min and median of 7). An expert comes
+//! back only after the other 255 (Walk): no L3 hits. "read" streams the same bytes in the same
+//! tasks with no compute: the memory ceiling for the kernels.
 const std = @import("std");
 const bpx = @import("../engine/bpx.zig");
-const bp3 = @import("../quant/bp3.zig");
-const q4 = @import("../quant/q4.zig");
 const Pool = @import("../engine/pool.zig").Pool;
 const Gpu = @import("../engine/gpu.zig").Gpu;
 
@@ -22,25 +21,32 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, ls: [L]bpx.Layer
     bpx.quantAct(x, aq, sum, sc);
     const gu = try gpa.alloc(f32, K * 2 * I);
     const y = try gpa.alloc(f32, K * H);
-    const Cfg = struct { threads: usize, parts: usize, read: bool };
+    const Cfg = struct { threads: usize, parts: usize, read: bool, pin: bool = false, first: bool = false };
     const cfgs = [_]Cfg{
-        .{ .threads = 8, .parts = 2, .read = true },   .{ .threads = 8, .parts = 1, .read = false },
-        .{ .threads = 8, .parts = 2, .read = false },  .{ .threads = 8, .parts = 4, .read = false },
-        .{ .threads = 16, .parts = 2, .read = true },  .{ .threads = 16, .parts = 2, .read = false },
+        .{ .threads = 8, .parts = 2, .read = true },
+        .{ .threads = 8, .parts = 1, .read = false },
+        .{ .threads = 8, .parts = 2, .read = false },
+        .{ .threads = 8, .parts = 4, .read = false },
+        .{ .threads = 16, .parts = 2, .read = true },
+        .{ .threads = 16, .parts = 2, .read = false },
         .{ .threads = 16, .parts = 4, .read = false },
+        // ZINC_PIN A/B: workers 1-7 on cores 1-7 (both siblings), the caller free
+        .{ .threads = 8, .parts = 2, .read = false, .pin = true },
+        // ZINC_PIN=cpu: the first sibling only (SMT siblings left to the OS)
+        .{ .threads = 8, .parts = 2, .read = false, .pin = true, .first = true },
     };
     var us: [cfgs.len][rounds]f64 = undefined;
-    const pools: [2]*Pool = .{ try Pool.create(gpa, io, 8), try Pool.create(gpa, io, 16) };
+    const pools: [4]*Pool = .{ try Pool.createPinned(gpa, io, 8, .off, false), try Pool.createPinned(gpa, io, 16, .off, false), try Pool.createPinned(gpa, io, 8, .core, false), try Pool.createPinned(gpa, io, 8, .cpu, false) };
     defer for (pools) |p| p.destroy();
     for (0..rounds) |r| for (cfgs, 0..) |c, ci| {
-        const pool = pools[@intFromBool(c.threads == 16)];
+        const pool = pools[if (c.first) 3 else if (c.pin) 2 else @intFromBool(c.threads == 16)];
         var sel: [K]u32 = undefined;
         var t0: u64 = 0;
+        var w: Walk = .init(rnd, ls[0].gu.len);
         for (0..steps + 10) |li| {
             if (li == 10) t0 = Gpu.now();
-            pick(rnd, ls[0].gu.len, &sel);
-            const l = ls[rnd.uintLessThan(usize, L)];
-            if (c.read) read(pool, l, &sel, c.parts) else bpx.experts(pool, l, &sel, aq, sum, sc, I, H, c.parts, gu, y);
+            const l = ls[w.next(rnd, &sel)];
+            if (c.read) _ = read(pool, l, &sel, c.parts) else bpx.experts(pool, l, &sel, aq, sum, sc, I, H, c.parts, gu, y);
         }
         us[ci][r] = @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / steps;
     };
@@ -48,13 +54,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, ls: [L]bpx.Layer
     for (cfgs, &us) |c, *u| {
         std.mem.sort(f64, u, {}, std.sort.asc(f64));
         const gb = @as(f64, @floatFromInt(layer_bytes)) / 1e3;
-        try out.print("  {d:>2} threads, {d} part(s), {s}: {d:>6.1} / {d:>6.1} us a layer ({d:>5.1} / {d:>5.1} GB/s; x40 = {d:.1} ms a token)\n", .{ c.threads, c.parts, if (c.read) "read  " else "kernel", u[0], u[rounds / 2], gb / u[0], gb / u[rounds / 2], u[0] * 40 / 1e3 });
+        try out.print("  {d:>2} threads{s}, {d} part(s), {s}: {d:>6.1} / {d:>6.1} us a layer ({d:>5.1} / {d:>5.1} GB/s; x40 = {d:.1} ms a token)\n", .{ c.threads, if (c.first) " pin cpu" else if (c.pin) " pinned" else "", c.parts, if (c.read) "read  " else "kernel", u[0], u[rounds / 2], gb / u[0], gb / u[rounds / 2], u[0] * 40 / 1e3 });
     }
     try out.flush();
 }
 
-/// The tasks of bpx.experts (one dispatch), each only summing its bytes.
-fn read(pool: *Pool, l: bpx.Layer, sel: []const u32, parts: usize) void {
+/// The tasks of bpx.experts (one dispatch), each only summing its bytes (in the layer's own
+/// formats); their wrapping sum.
+fn read(pool: *Pool, l: bpx.Layer, sel: []const u32, parts: usize) u64 {
     const Job = struct {
         l: bpx.Layer,
         sel: []const u32,
@@ -66,25 +73,68 @@ fn read(pool: *Pool, l: bpx.Layer, sel: []const u32, parts: usize) void {
             while (i + 64 <= n) : (i += 64) acc +%= @as(*align(1) const @Vector(8, u64), @ptrCast(p + i)).*;
             _ = j.sink.fetchAdd(@reduce(.Add, acc), .monotonic);
         }
+        fn part(j: *@This(), ms: []const bpx.XMat, i: usize) void {
+            const m = ms[j.sel[i / j.parts]];
+            const v = m.tiles(i % j.parts * m.n_row_tiles / j.parts, (i % j.parts + 1) * m.n_row_tiles / j.parts);
+            j.sumBytes(v.data, v.n_row_tiles * v.n_groups * v.kind.tileBytes());
+            j.sumBytes(@ptrCast(v.scales), v.n_row_tiles * v.n_groups * 16);
+        }
         fn gateUp(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
-            const m = &j.l.gu[j.sel[i / j.parts]].asBp3();
-            const t0 = i % j.parts * m.n_row_tiles / j.parts;
-            const v = bpx.bp3Tiles(m, t0, (i % j.parts + 1) * m.n_row_tiles / j.parts);
-            j.sumBytes(v.planes, v.n_row_tiles * v.n_groups * bp3.tile_bytes);
-            j.sumBytes(@ptrCast(v.scales_f16), v.n_row_tiles * v.n_groups * 16);
+            j.part(j.l.gu, i);
         }
         fn down(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
-            const m = &j.l.dn[j.sel[i / j.parts]].asQ4();
-            const t0 = i % j.parts * m.n_row_tiles / j.parts;
-            const v = bpx.q4Tiles(m, t0, (i % j.parts + 1) * m.n_row_tiles / j.parts);
-            j.sumBytes(v.nibbles, v.n_row_tiles * v.n_groups * q4.tile_bytes);
-            j.sumBytes(@ptrCast(v.scales_f16), v.n_row_tiles * v.n_groups * 16);
+            j.part(j.l.dn, i);
         }
     };
     var job: Job = .{ .l = l, .sel = sel, .parts = parts };
     pool.runThen(sel.len * parts, parts, &job, Job.gateUp, Job.down);
+    return job.sink.load(.monotonic);
+}
+
+/// Layers in turn, each layer's experts in a shuffled order (reshuffled when used up): an
+/// expert is read again only after every other one, the pool far past L3 in between.
+pub const Walk = struct {
+    perm: [L][256]u32,
+    at: [L]usize = @splat(0),
+    li: usize = 0,
+    e: usize,
+
+    pub fn init(rnd: std.Random, e: usize) Walk {
+        std.debug.assert(e <= 256);
+        var w: Walk = .{ .perm = undefined, .e = e };
+        for (&w.perm) |*p| {
+            for (p[0..e], 0..) |*v, i| v.* = @intCast(i);
+            rnd.shuffle(u32, p[0..e]);
+        }
+        return w;
+    }
+
+    /// The next layer's index; sel gets its next experts (e a multiple of sel.len).
+    pub fn next(w: *Walk, rnd: std.Random, sel: []u32) usize {
+        const l = w.li;
+        w.li = (l + 1) % L;
+        if (w.at[l] + sel.len > w.e) {
+            rnd.shuffle(u32, w.perm[l][0..w.e]);
+            w.at[l] = 0;
+        }
+        @memcpy(sel, w.perm[l][w.at[l]..][0..sel.len]);
+        w.at[l] += sel.len;
+        return l;
+    }
+};
+
+test "Walk gives distinct experts and every expert once a lap" {
+    var prng = std.Random.DefaultPrng.init(1);
+    var w: Walk = .init(prng.random(), 64);
+    var seen: [L][64]u8 = @splat(@splat(0));
+    var sel: [8]u32 = undefined;
+    for (0..L * 8) |_| {
+        const l = w.next(prng.random(), &sel);
+        for (sel) |e| seen[l][e] += 1;
+    }
+    for (seen) |row| for (row) |n| try std.testing.expectEqual(@as(u8, 1), n);
 }
 
 /// sel.len distinct experts of e.
@@ -96,5 +146,32 @@ pub fn pick(rnd: std.Random, e: usize, sel: []u32) void {
             sel[n] = v;
             n += 1;
         }
+    }
+}
+
+test "read sums each layer's own formats: a BP2 gate_up and a Q8 down, not past their ends" {
+    const gpa = std.testing.allocator;
+    const H = 256;
+    const I = 128;
+    const gb = 2 * I / 8 * (H / 128) * bpx.Kind.bp2.tileBytes();
+    const db = H / 8 * (I / 128) * bpx.Kind.q8.tileBytes();
+    const ns = 2 * I * (H / 128); // scales a matrix (at most)
+    const data = try gpa.alignedAlloc(u8, .@"64", 2 * (gb + db));
+    defer gpa.free(data);
+    @memset(data, 0xff); // what lies past each matrix
+    @memset(data[0..gb], 1);
+    @memset(data[2 * gb ..][0..db], 2);
+    const scales = try gpa.alignedAlloc(u16, .@"64", 4 * ns);
+    defer gpa.free(scales);
+    @memset(scales, 0xffff);
+    @memset(scales[0..ns], 0);
+    @memset(scales[2 * ns ..][0..ns], 0);
+    var gu = [_]bpx.XMat{.init(.bp2, 2 * I, H, data.ptr, scales.ptr)};
+    var dn = [_]bpx.XMat{.init(.q8, H, I, data[2 * gb ..].ptr, scales[2 * ns ..].ptr)};
+    const pool = try Pool.create(gpa, std.testing.io, 2);
+    defer pool.destroy();
+    const lanes: u64 = (gb + 2 * db) / 8; // u64 lanes of 0x0101.. (gate_up) and twice that (down)
+    for ([_]usize{ 1, 2 }) |parts| {
+        try std.testing.expectEqual(lanes *% 0x0101010101010101, read(pool, .{ .gu = &gu, .dn = &dn }, &.{0}, parts));
     }
 }

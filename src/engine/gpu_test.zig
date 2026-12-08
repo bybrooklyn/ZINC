@@ -3,6 +3,7 @@ const testing = std.testing;
 const mat = @import("mat.zig");
 const Mat = mat.Mat;
 const Gpu = @import("gpu.zig").Gpu;
+const gpu_zig = @import("gpu.zig");
 const hal = @import("../gpu/hal.zig");
 const offload = @import("offload.zig");
 const xcache = @import("xcache.zig");
@@ -313,7 +314,12 @@ test "prefill with the GDN recurrence on the GPU matches the CPU prefill" {
     gst.trunk = dev;
     gst.prefill_chunk = 5; // several chunks, so the state carries across them
     const a = (try model.prefill(&cpu, toks, true, null)).?;
+    const PfAttn = @import("pf_attn.zig").PfAttn;
+    PfAttn.min_tokens = 0;
+    defer PfAttn.min_tokens = 64;
+    const calls = PfAttn.calls;
     const b = (try model.prefill(&gst, toks, true, null)).?;
+    try testing.expect(PfAttn.calls > calls); // attention on the GPU
     for (a, b) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
     // the GDN state came back to the host at the end (decode and snapshots read it there)
     for (cpu.layers, gst.layers) |cl, gl| if (cl.gdn) |cg| {
@@ -590,6 +596,7 @@ test "gdnRun gives the same outputs and state chunkwise as with ZINC_GDN_SEQ" {
     d.kc = null;
     d.scr = 0;
     d.scr_cap = 0;
+    d.gdn_regs = false;
     defer if (d.scr != 0) gpu.freeDev(d.scr);
     defer devstep.gdn_seq = false;
     var o: [2][]f32 = undefined;
@@ -607,7 +614,7 @@ test "gdnRun gives the same outputs and state chunkwise as with ZINC_GDN_SEQ" {
     for (s[0], s[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
 }
 
-test "ZINC_GDN_BENCH=1: time the prefill GDN kernels at 512 tokens, 32 heads" {
+test "ZINC_GDN_BENCH=1: time the prefill GDN kernels at 512, 2048 and 4096 tokens, 32 heads" {
     if (std.c.getenv("ZINC_GDN_BENCH") == null) return error.SkipZigTest;
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
@@ -615,17 +622,19 @@ test "ZINC_GDN_BENCH=1: time the prefill GDN kernels at 512 tokens, 32 heads" {
     defer arena.deinit();
     const a = arena.allocator();
     var prng = std.Random.DefaultPrng.init(0xbe4c);
-    const g = try GdnIn.init(a, prng.random(), 512, 32, .plain);
-    const o = try a.alloc(f32, 512 * 32 * GdnIn.dk);
-    const s = try a.alloc(f32, g.s0.len);
-    // the best of several tries, taken in turn (a desktop GPU changes its clocks)
-    var seq: f64 = 1e9;
-    var chunked: f64 = 1e9;
-    for (0..5) |_| {
-        seq = @min(seq, try g.run(gpu, false, 50, o, s));
-        chunked = @min(chunked, try g.run(gpu, true, 50, o, s));
+    for ([_]usize{ 512, 2048, 4096 }) |n| {
+        const g = try GdnIn.init(a, prng.random(), n, 32, .plain);
+        const o = try a.alloc(f32, n * 32 * GdnIn.dk);
+        const s = try a.alloc(f32, g.s0.len);
+        // the best of several tries, taken in turn (a desktop GPU changes its clocks)
+        var seq: f64 = 1e9;
+        var chunked: f64 = 1e9;
+        for (0..5) |_| {
+            seq = @min(seq, try g.run(gpu, false, 50, o, s));
+            chunked = @min(chunked, try g.run(gpu, true, 50, o, s));
+        }
+        std.debug.print("GDN prefill {d} tokens x 32 heads: token by token {d:.3} ms, chunkwise {d:.3} ms\n", .{ n, seq, chunked });
     }
-    std.debug.print("GDN prefill 512 tokens x 32 heads: token by token {d:.3} ms, chunkwise {d:.3} ms\n", .{ seq, chunked });
 }
 
 test "decode GDN head kernels for dk 128 (one pass, norms folded in) match the general one" {
@@ -723,7 +732,8 @@ test "the int8 prefill GEMM matches the CPU per token, ragged rows and token cou
             for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
             const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
             try gpu.uploadQ8(m);
-            for ([_]usize{ 2, 9, 33, 40 }) |n| {
+            for ([_]usize{ 2, 9, 33, 40, 2049 }) |n| {
+                if (n > 40 and cols > 64) continue; // a 2048-token chunk's grid, cheaply
                 const x = try a.alloc(f32, n * cols);
                 for (x) |*v| v.* = rnd.floatNorm(f32);
                 const want = try a.alloc(f32, n * rows);
@@ -743,6 +753,90 @@ test "the int8 prefill GEMM matches the CPU per token, ragged rows and token cou
         }
     }
     try testing.expect(!gpu.failed);
+}
+
+test "the tensor-core GEMM gives mm_q8q8's floats, ragged rows and token counts" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    defer gpu_zig.tc_off = false;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const calls0 = gpu_zig.tc_calls;
+    const calls80 = gpu_zig.tc80_calls;
+    var prng = std.Random.DefaultPrng.init(0x7c1);
+    const rnd = prng.random();
+    for ([_][2]usize{ .{ 256, 64 }, .{ 1030, 512 }, .{ 300, 2048 } }) |rc| {
+        const rows = rc[0];
+        const cols = rc[1];
+        const raw = try a.alloc(u16, rows * cols);
+        for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+        const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+        try gpu.uploadQ8(m);
+        for ([_]usize{ 64, 100, 513 }) |n| {
+            const x = try a.alloc(f32, n * cols);
+            for (x) |*v| v.* = rnd.floatNorm(f32);
+            const dx = try gpu.allocF32(n * cols);
+            defer gpu.freeDev(dx);
+            const dy = try gpu.allocF32(n * rows);
+            defer gpu.freeDev(dy);
+            try gpu.put(dx, x);
+            var got: [2][]f32 = undefined;
+            for (&got, [_]bool{ true, false }) |*g, off| {
+                gpu_zig.tc_off = off;
+                try gpu.mmDev(m, n, dx, dy);
+                g.* = try a.alloc(f32, n * rows);
+                try gpu.get(g.*, dy);
+            }
+            try testing.expectEqualSlices(f32, got[1], got[0]); // bit for bit
+        }
+    }
+    try testing.expect(gpu_zig.tc_calls > calls0 or !gpu.hasMma());
+    try testing.expect(gpu_zig.tc80_calls > calls80 or gpu.mod80 == null); // m16n8k32 on cc >= 8.0
+    try testing.expect(!gpu.failed);
+}
+
+test "mmDevEach failing part way leaves no int8 copy for the next mmDev to reuse" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x5e1);
+    const rnd = prng.random();
+    const rows = 256;
+    const cols = 64;
+    const n = 128; // enough blocks for the GEMM (its int8 copy)
+    const raw = try a.alloc(u16, rows * cols);
+    for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+    const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+    try gpu.uploadQ8(m);
+    const gone: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(try a.dupe(u16, raw)) };
+    const x = try a.alloc(f32, n * cols);
+    var dx: [2]hal.DevPtr = undefined;
+    var dy: [2]hal.DevPtr = undefined;
+    for (&dx, &dy) |*p, *q| {
+        p.* = try gpu.allocF32(n * cols);
+        q.* = try gpu.allocF32(n * rows);
+    }
+    defer for (dx, dy) |p, q| {
+        gpu.freeDev(p);
+        gpu.freeDev(q);
+    };
+    for (x) |*v| v.* = rnd.floatNorm(f32);
+    try gpu.put(dx[0], x);
+    try testing.expectError(error.NotResident, gpu.mmDevEach(&.{ m, gone }, n, dx[0], &.{ dy[0], dy[0] }));
+    for (x) |*v| v.* = rnd.floatNorm(f32); // x changes: its int8 copy must be made again
+    for (dx) |p| try gpu.put(p, x);
+    var got: [2][]f32 = undefined;
+    for (&got, dx, dy) |*g, p, q| {
+        try gpu.mmDev(m, n, p, q);
+        g.* = try a.alloc(f32, n * rows);
+        try gpu.get(g.*, q);
+    }
+    try testing.expectEqualSlices(f32, got[1], got[0]);
 }
 
 test "matrices uploaded as a group run as one and match the CPU; ungrouped ones too" {
@@ -847,7 +941,7 @@ test "the expert cache's init frees exactly what it made when an allocation fail
     defer gpu.deinit();
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn f(a: std.mem.Allocator, g: *Gpu) !void {
-            const x = (try xcache.XCache.init(a, g, 2, 4, 128, 128, 4 << 20, 2)).?;
+            const x = (try xcache.XCache.init(a, g, 2, 4, 128, 128, 4 << 20, 2, .{})).?;
             x.deinit();
         }
     }.f, .{gpu});
@@ -861,7 +955,7 @@ test "an admitted expert is found only after its fill lands, after the step" {
     const H = 128;
     const I = 128;
     // one slot (an expert is ~25 KB here), two experts
-    const x = (try xcache.XCache.init(testing.allocator, gpu, 1, 2, H, I, 30000, 2)).?;
+    const x = (try xcache.XCache.init(testing.allocator, gpu, 1, 2, H, I, 30000, 2, .{ .policy = .lru2 })).?;
     defer x.deinit();
     try testing.expectEqual(@as(usize, 1), x.quota);
     var planes: [2 * I / 8 * bp3.tile_bytes]u8 = @splat(0);
@@ -875,12 +969,12 @@ test "an admitted expert is found only after its fill lands, after the step" {
     try x.missed(0, 0, bp);
     try x.missed(0, 0, bp);
     try testing.expect(x.lookup(0, 0) == null);
-    try testing.expectEqual(@as(i32, -1), x.owner[0]);
-    try testing.expectEqual(@as(u64, 0), x.fills);
+    try testing.expectEqual(@as(i32, -2), x.s.owner[0]); // being filled
+    try testing.expectEqual(@as(u64, 0), x.s.fills);
     // after the step the fill lands and lookups find it
     try x.flushFills();
     try testing.expectEqual(@as(?u32, 0), x.lookup(0, 0));
-    try testing.expectEqual(@as(u64, 1), x.fills);
+    try testing.expectEqual(@as(u64, 1), x.s.fills);
     // expert 1 takes the only slot: expert 0 is gone at once, 1 appears after the flush
     x.beginToken();
     try x.missed(0, 1, bp);
@@ -888,7 +982,7 @@ test "an admitted expert is found only after its fill lands, after the step" {
     try testing.expect(x.lookup(0, 0) == null and x.lookup(0, 1) == null);
     try x.flushFills();
     try testing.expectEqual(@as(?u32, 0), x.lookup(0, 1));
-    try testing.expectEqual(@as(u64, 2), x.fills);
+    try testing.expectEqual(@as(u64, 2), x.s.fills);
 }
 
 test "a grouped upload that runs out of memory leaves no region behind" {
@@ -1654,4 +1748,52 @@ test "a dropped matrix is forgotten: a new one at its address goes up afresh" {
     var y: [64]f32 = undefined;
     try testing.expect(gpu.matvec(m, &x, &y));
     try testing.expectEqual(@as(f32, 128), y[0]);
+}
+
+test "prefill routes on the GPU only up to 32 experts a token (ad_route's room)" {
+    const pd = @import("prefill_dev.zig");
+    try testing.expect(pd.gpuRoutes(32) and !pd.gpuRoutes(33));
+}
+
+test "k_route_n: moe.route's experts and weights for every token, bit for bit" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    const moe = @import("moe.zig");
+    const n = 300;
+    const E = 256;
+    const k = 8;
+    var prng = std.Random.DefaultPrng.init(0x40);
+    const r = prng.random();
+    const a = testing.allocator;
+    const l = try a.alloc(f32, n * E);
+    defer a.free(l);
+    for (l, 0..) |*v, i| v.* = if (i % 97 == 3) 0.5 else r.floatNorm(f32) * 2; // some ties
+    const got = try a.alloc(f32, 2 * n * k);
+    defer a.free(got);
+    const dl = try gpu.allocF32(n * E);
+    defer gpu.freeDev(dl);
+    const dsw = try gpu.allocF32(2 * n * k);
+    defer gpu.freeDev(dsw);
+    try gpu.put(dl, l);
+    for ([_]bool{ true, false }) |norm| {
+        var c: @import("config.zig").Config = undefined;
+        c.norm_topk_prob = norm;
+        var pl = dl;
+        var Eu: u32 = E;
+        var ku: u32 = k;
+        var nu: u32 = @intFromBool(norm);
+        var ps = dsw;
+        var pw = dsw + 4 * n * k;
+        var p = [_]?*anyopaque{ &pl, &Eu, &ku, &nu, &ps, &pw };
+        try gpu.launch(try gpu.func("k_route_n"), .{ n, 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+        try gpu.get(got, dsw);
+        for (0..n) |t| {
+            var sel: [k]u32 = undefined;
+            var w: [k]f32 = undefined;
+            moe.route(&c, l[t * E ..][0..E], &sel, &w);
+            try testing.expectEqualSlices(u32, &sel, @ptrCast(got[t * k ..][0..k]));
+            try testing.expectEqualSlices(f32, &w, got[n * k + t * k ..][0..k]);
+        }
+    }
+    try testing.expect(!gpu.failed);
 }

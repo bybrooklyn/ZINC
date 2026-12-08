@@ -6,6 +6,9 @@ const mount = @import("../zir/mount.zig");
 const ple = @import("../engine/ple.zig");
 const ple_file = @import("../engine/ple_file.zig");
 const rowq = @import("../quant/rowq.zig");
+const cgroup = @import("../sys/cgroup.zig");
+const resid = @import("../sys/resid.zig");
+const psi = @import("../gov/psi.zig");
 
 pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: []const []const u8) ?[]u8 {
     for (names) |n| {
@@ -13,6 +16,15 @@ pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: [
         if (std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(256 * 1024 * 1024))) |raw| return raw else |_| {}
     }
     return null;
+}
+
+/// The model `--model` defaults to: the package `zn pull` installs (models/zir), if there is
+/// one, else the raw checkpoint (models/raw).
+pub fn defaultModelDir(io: std.Io, arena: std.mem.Allocator, home: []const u8) ![]const u8 {
+    const data = config.dataDirName(io, home);
+    const pkg = try std.fmt.allocPrint(arena, "{s}/{s}/models/zir", .{ home, data });
+    if (mount.isPackage(io, pkg)) return pkg;
+    return std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, data });
 }
 
 /// The weights in `dir`: a ZIR package (it has a manifest.json) or a safetensors directory.
@@ -47,6 +59,7 @@ pub fn model(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: 
         return e;
     };
     errdefer ckpt.deinit();
+    engine.trunk_cache.source = ckpt;
     const cfg = modelFile(io, arena, dir, ckpt, &.{"config.json"}) orelse {
         try out.print("zn: no config.json in '{s}'\n", .{dir});
         return error.FileNotFound;
@@ -71,7 +84,7 @@ pub fn pleSetup(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, 
     try pleCache(io, m, out);
 }
 
-/// ZINC_PLE_CODEC=q8|q4 (q8g128|q4g32): BF16 PLE rows go through that row codec as read,
+/// ZINC_PLE_CODEC=q8|q8g128|q4 (q8 is q8g32): BF16 PLE rows go through that codec as read,
 /// the values a package with those tables gives (so zn kld can compare without one).
 fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
     const v = std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse return);
@@ -90,9 +103,25 @@ fn pleCodecEnv(m: *engine.Model, out: *std.Io.Writer) !void {
     };
 }
 
-/// The codec ZINC_PLE_CODEC asks for (null: BF16 or unset).
-fn envCodec() ?rowq.Codec {
-    return rowq.Codec.parse(std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse return null));
+/// Set before loading by commands that need the exact PLE rows (references, calibration):
+/// with ZINC_PLE_CODEC unset they take the BF16 extract, not the q8 one.
+pub var ple_exact = false;
+
+/// The extracts to look for, best first: ZINC_PLE_CODEC's codec (else q8g32), then BF16
+/// (re-encoded as read when a codec was asked for). ZINC_PLE_CODEC=bf16: BF16 only.
+pub fn extractCodecs(buf: *[2]?rowq.Codec, env: []const u8) []const ?rowq.Codec {
+    buf.* = .{ if (env.len == 0) (if (ple_exact) null else .q8g32) else rowq.Codec.parse(env), null };
+    return if (buf[0] == null) buf[1..] else buf;
+}
+
+test extractCodecs {
+    var b: [2]?rowq.Codec = undefined;
+    try std.testing.expectEqualSlices(?rowq.Codec, &.{ .q8g32, null }, extractCodecs(&b, ""));
+    try std.testing.expectEqualSlices(?rowq.Codec, &.{null}, extractCodecs(&b, "bf16"));
+    try std.testing.expectEqualSlices(?rowq.Codec, &.{ .q8g128, null }, extractCodecs(&b, "q8g128"));
+    ple_exact = true;
+    defer ple_exact = false;
+    try std.testing.expectEqualSlices(?rowq.Codec, &.{null}, extractCodecs(&b, ""));
 }
 
 /// Where `zn ple-extract` writes: ~/.zinc/cache/ple.
@@ -102,13 +131,14 @@ pub fn pleDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
 }
 
 /// Read the n-gram rows from an uncompressed extract (`zn ple-extract`) when there is one
-/// for these rows in the codec asked for.
+/// for these rows (extractCodecs).
 fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m: *engine.Model, out: *std.Io.Writer) !void {
-    const codec = envCodec();
+    var buf: [2]?rowq.Codec = undefined;
+    const codecs = extractCodecs(&buf, std.mem.span(std.c.getenv("ZINC_PLE_CODEC") orelse ""));
     const dir = pleDir(io, arena) catch return;
     std.Io.Dir.cwd().access(io, dir, .{}) catch return; // (the fingerprint reads 16 rows)
-    for (m.layers) |*l| if (l.ple) |*p| {
-        if (p.tables.len != 0) continue;
+    for (m.layers) |*l| if (l.ple) |*p| for (codecs) |codec| {
+        if (p.tables.len != 0) break;
         const want = ple_file.header(p, codec);
         const path = try ple_file.path(arena, dir, want.fingerprint, codec);
         std.Io.Dir.cwd().access(io, path, .{}) catch continue;
@@ -120,7 +150,9 @@ fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m:
             try out.print("zn: PLE extract '{s}' does not fit ({s}); reading the checkpoint\n", .{ path, @errorName(e) });
             continue;
         };
-        try out.print("zn: PLE rows from {s}\n", .{path});
+        try out.print("zn: PLE rows from {s}{s}\n", .{ path, if (p.tables.len != 0 and p.tables[0].hot.len != 0) " (hot rows BF16)" else "" });
+        p.file = try arena.dupeSentinel(u8, path, 0);
+        break;
     };
 }
 
@@ -139,6 +171,12 @@ fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
     }
     if (mb == 0) return;
     for (m.layers) |*l| if (l.ple) |*p| try ple.attachCache(io, &m.cfg, p, mb << 20);
+    for (m.layers) |*l| if (l.ple) |*p| if (p.direct) |d| {
+        const pr = @import("../sys/dio.zig").probe(d.f, d.f.size, 256, 16) catch break;
+        try out.print("zn: PLE rows read directly{s} (4 KiB random reads {d:.0} MB/s, p99 {d:.0} us; ZINC_PLE_IO=mmap maps them)\n", .{ if (d.f.direct) "" else " (buffered: no O_DIRECT here)", pr.mb_s, pr.p99_us });
+        if (pr.slow()) try out.writeAll("zn: WARNING: slow drive for PLE rows: with RAM to spare, ZINC_PLE_IO=mmap ZINC_PLE_DROP=0 keeps them in the page cache\n");
+        break;
+    };
 }
 
 /// The experts file to use: `flag` if given ("none" means the original BF16 experts),
@@ -178,22 +216,40 @@ pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []c
     return attach(io, ckpt, m, mapped, path, out);
 }
 
-/// Where the last attached experts live: none, locked, ram (copied) or mapped (zn bench model).
+/// Where the last attached experts live: none, locked, cgroup (a floor), ram (copied) or
+/// mapped (zn bench model).
 pub var experts_mode: []const u8 = "none";
 pub var experts_bytes: []const u8 = &.{};
+
+/// serve and chat set it: the experts copy into RAM (or fault in under their lock) after
+/// startup, in the background (engine/warm.zig); until then they are read from the file.
+/// ZINC_WARM=0 copies them before serving, as other commands do.
+pub var background = false;
 
 /// Lock or copy `mapped` into RAM, then point every layer at it.
 fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     engine.placement.experts_file = mapped.len;
+    const bg = background and builtinLinux() and !envIs("ZINC_WARM", "0");
     const locked = try lockExperts(mapped, out);
-    const bytes = if (locked) mapped else toRam(io, ckpt, mapped, out) catch mapped;
-    experts_mode = if (locked) "locked" else if (bytes.ptr != mapped.ptr) "ram" else "mapped";
+    const floored = !locked and bg and try floorHere(mapped.len, out);
+    const ram = !locked and !floored and wantRam(io, mapped.len, out);
+    const later = ram and bg;
+    const bytes = if (ram and !later) toRam(ckpt, mapped, out) catch mapped else mapped;
+    if (bg and (locked or floored)) engine.warm.plan(mapped, if (floored) .charge else .populate);
+    if (later) {
+        engine.warm.plan(mapped, .copy);
+        try out.writeAll("zn: experts copy to RAM in the background once serving starts\n");
+    }
+    experts_mode = if (locked) "locked" else if (floored) "cgroup" else if (later or bytes.ptr != mapped.ptr) "ram" else "mapped";
     experts_bytes = bytes;
+    try out.print("zn: experts residency: {s}\n", .{experts_mode});
+    if (std.mem.eql(u8, experts_mode, "mapped")) try out.print("\n{s}\n\n", .{engine.placement.not_resident});
     if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "Q4ZB")) {
         engine.bpx.attach(m, bytes) catch |e| {
             try out.print("zn: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
             return e;
         };
+        if (bg) try @import("load_tier.zig").setup(io, m, bytes, out);
         const mixed = std.mem.readInt(u32, bytes[4..8], .little) == 2;
         try out.print("zn: experts from {s}: bitplane ({s}, AVX-512 kernels), {d:.2} GiB\n", .{ path, if (mixed) "per-layer formats" else "gate_up 3-bit, down 4-bit", @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
         return bytes;
@@ -242,23 +298,17 @@ pub fn name(f: Format) []const u8 {
 /// pressure, thousands of refaults a token; hot anonymous pages stay (decode 4-8 -> 12-23
 /// tok/s on the loaded desktop, 6 s at startup). ZINC_EXPERTS_RAM=0 keeps the file mapping,
 /// =1 copies even on a small machine; by default as placement.zig plans: when available RAM
-/// (cgroup limit included) holds the file + 4 GB, so other programs are not pushed to swap.
+/// (cgroup limit included) plus some swap (ramSlack) holds the file + 2 GB. Unlike a lock or
+/// a cgroup floor, the copy can itself be swapped out under extreme pressure.
 /// The whole mapping goes to `ckpt`, which unmaps it with the file mappings.
-fn toRam(io: std.Io, ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
-    var z = std.mem.zeroes(engine.placement.Sizes);
-    z.experts_file = file.len;
-    const avail = availableRam(io);
-    if (!engine.placement.plan(z, null, avail, engine.placement.want.fromEnv()).experts_ram) {
-        if (std.c.getenv("ZINC_EXPERTS_RAM") == null) try out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)});
-        return error.Off;
-    }
+fn toRam(ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]const u8 {
     const huge = 2 << 20;
     const len = std.mem.alignForward(usize, file.len, huge);
     const raw = try std.posix.mmap(null, len + huge, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
     errdefer std.posix.munmap(raw);
     const base = std.mem.alignForward(usize, @intFromPtr(raw.ptr), huge);
     const dst: [*]align(huge) u8 = @ptrFromInt(base);
-    std.posix.madvise(dst, len, std.posix.MADV.HUGEPAGE) catch {};
+    @import("../sys/os.zig").adviseLinux(dst, len, "HUGEPAGE");
     std.posix.madvise(@ptrCast(@alignCast(@constCast(file.ptr))), file.len, std.posix.MADV.SEQUENTIAL) catch {};
     const t0 = monoSecs();
     // 8 threads take 64 MB chunks in turn: parallel faults keep the disk busy
@@ -286,15 +336,74 @@ fn toRam(io: std.Io, ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Wr
     return dst[0..file.len];
 }
 
+/// Whether the plan copies an experts file of `len` bytes into RAM (else it says why).
+fn wantRam(io: std.Io, len: usize, out: *std.Io.Writer) bool {
+    var z = std.mem.zeroes(engine.placement.Sizes);
+    z.experts_file = len;
+    const avail = availableRam(io);
+    engine.placement.ram_slack = ramSlack(io, avail);
+    if (engine.placement.plan(z, null, avail, engine.placement.want.fromEnv()).experts_ram) return true;
+    if (std.c.getenv("ZINC_EXPERTS_RAM") == null) out.print("zn: experts stay file-mapped: {d:.1} GiB of RAM available (ZINC_EXPERTS_RAM=1 copies anyway)\n", .{@as(f64, @floatFromInt(avail)) / (1 << 30)}) catch {};
+    return false;
+}
+
+/// min(SwapFree, MemTotal/8): cold pages of other programs the copy may push to swap. None
+/// when a cgroup limit is what caps `avail`.
+fn ramSlack(io: std.Io, avail: u64) u64 {
+    var buf: [8192]u8 = undefined;
+    const m = psi.meminfo(std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buf) catch return 0) orelse return 0;
+    return slackOf(m, avail);
+}
+
+fn slackOf(m: psi.Mem, avail: u64) u64 {
+    if (avail + engine.warm.pendingBytes() + (256 << 20) < m.avail) return 0; // (two reads apart)
+    return @min(m.swap_free, m.total / 8);
+}
+
+test "copy slack: swap, capped at an eighth of RAM, none under a cgroup cap" {
+    const g: u64 = 1 << 30;
+    try std.testing.expectEqual(30 * g / 8, slackOf(.{ .total = 30 * g, .avail = 12 * g, .swap_free = 30 * g }, 12 * g));
+    try std.testing.expectEqual(g, slackOf(.{ .total = 30 * g, .avail = 12 * g, .swap_free = g }, 12 * g));
+    try std.testing.expectEqual(@as(u64, 0), slackOf(.{ .total = 30 * g, .avail = 12 * g, .swap_free = 30 * g }, 8 * g));
+}
+
+/// Our cgroup, when its floor (memory.min/low) keeps the experts (serve, chat).
+pub var floor_cg: ?cgroup.Cg = null;
+pub var floor_bytes: u64 = 0;
+
+/// Set our cgroup's floor if the route says so: writable, zn alone in it, the ancestors
+/// grant it (a `zn service` unit with MemoryMin=, or the scope main.zig re-ran us in).
+fn floorHere(len: usize, out: *std.Io.Writer) !bool {
+    if (!builtinLinux() or std.c.getenv("ZINC_NO_FLOOR") != null) return false;
+    const g = cgroup.Cg.self("") orelse return false;
+    var f: resid.Facts = .{ .need = resid.need(len) };
+    resid.here(&g, &f);
+    if (resid.route(f) != .floor_here or !g.setFloor(f.need)) return false;
+    floor_cg = g;
+    floor_bytes = f.need;
+    try out.print("zn: experts kept in RAM by a cgroup floor: memory.min {d:.1} GiB on {s}\n", .{ @as(f64, @floatFromInt(f.need)) / (1 << 30), g.path() });
+    return true;
+}
+
+fn builtinLinux() bool {
+    return @import("builtin").os.tag == .linux;
+}
+
+fn envIs(key: [*:0]const u8, v: []const u8) bool {
+    return std.mem.eql(u8, std.mem.span(std.c.getenv(key) orelse return false), v);
+}
+
 fn nonZero(x: u64) ?u64 {
     return if (x == 0) null else x;
 }
 
 /// MemAvailable, capped by the cgroup v2 headroom (memory.max - memory.current); 0 if unknown.
 pub fn availableRam(io: std.Io) u64 {
+    if (@import("../sys/os.zig").macMem()) |m| return m.avail -| engine.warm.pendingBytes();
     const cwd = std.Io.Dir.cwd();
     var buf: [8192]u8 = undefined;
     var avail = parseMemAvailable(cwd.readFile(io, "/proc/meminfo", &buf) catch return 0) orelse return 0;
+    avail -|= engine.warm.pendingBytes(); // the background experts copy will take it
     const dir = cgroupDir(cwd.readFile(io, "/proc/self/cgroup", &buf) catch return avail) orelse return avail;
     var pbuf: [1024]u8 = undefined;
     const max_p = std.fmt.bufPrint(&pbuf, "/sys/fs/cgroup{s}/memory.max", .{dir}) catch return avail;
@@ -360,8 +469,7 @@ fn lockExperts(bytes: []const u8, out: *std.Io.Writer) !bool {
         try out.flush();
         return true;
     }
-    try out.print("zn: could not lock the experts in RAM ({s}); copying them instead. Raising the limit skips the copy:\n" ++
-        "  /etc/security/limits.conf:  {s} - memlock 16777216   (16 GiB in KiB; then log in again)\n", .{ @tagName(std.os.linux.errno(rc)), std.mem.span(std.c.getenv("USER") orelse "youruser") });
+    try out.print("zn: experts not locked ({s}: memlock limit; raising it is optional, see `zn doctor`)\n", .{@tagName(std.os.linux.errno(rc))});
     try out.flush();
     return false;
 }

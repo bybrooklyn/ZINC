@@ -79,7 +79,7 @@ test "the cache's rotated x and expert match the CPU's rotated expert" {
         const yp = [_][*]f32{cpu.ptr};
         bpx.expertTokens(l, 0, &ap, &sp, &cp, I, &yp);
     }
-    const xc = (try xcache.XCache.init(gpa, gpu, 1, 1, H, I, 8 << 20, 2)).?;
+    const xc = (try xcache.XCache.init(gpa, gpu, 1, 1, H, I, 8 << 20, 2, .{})).?;
     defer xc.deinit();
     xc.rot = xr;
     try xc.missed(0, 0, l);

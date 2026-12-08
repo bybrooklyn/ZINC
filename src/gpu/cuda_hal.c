@@ -64,6 +64,15 @@ static struct {
     CUresult (*cuGraphLaunch)(void *, void *);
     CUresult (*cuGraphExecDestroy)(void *);
     CUresult (*cuGraphDestroy)(void *);
+    // virtual memory management (xslab.zig): a reserved range, slabs mapped into it
+    CUresult (*cuMemGetAllocationGranularity)(size_t *, const void *, int);
+    CUresult (*cuMemAddressReserve)(uint64_t *, size_t, size_t, uint64_t, unsigned long long);
+    CUresult (*cuMemAddressFree)(uint64_t, size_t);
+    CUresult (*cuMemCreate)(uint64_t *, size_t, const void *, unsigned long long);
+    CUresult (*cuMemRelease)(uint64_t);
+    CUresult (*cuMemMap)(uint64_t, size_t, size_t, uint64_t, unsigned long long);
+    CUresult (*cuMemUnmap)(uint64_t, size_t);
+    CUresult (*cuMemSetAccess)(uint64_t, size_t, const void *, size_t);
 } G = {0};
 
 // A context is current only on the thread that made it current; serve's connection
@@ -122,6 +131,14 @@ bool zinc_cuda_init(int device_ordinal) {
         G.cuGraphLaunch             = dlsym(G.lib, "cuGraphLaunch");
         G.cuGraphExecDestroy        = dlsym(G.lib, "cuGraphExecDestroy");
         G.cuGraphDestroy            = dlsym(G.lib, "cuGraphDestroy");
+        G.cuMemGetAllocationGranularity = dlsym(G.lib, "cuMemGetAllocationGranularity");
+        G.cuMemAddressReserve       = dlsym(G.lib, "cuMemAddressReserve");
+        G.cuMemAddressFree          = dlsym(G.lib, "cuMemAddressFree");
+        G.cuMemCreate               = dlsym(G.lib, "cuMemCreate");
+        G.cuMemRelease              = dlsym(G.lib, "cuMemRelease");
+        G.cuMemMap                  = dlsym(G.lib, "cuMemMap");
+        G.cuMemUnmap                = dlsym(G.lib, "cuMemUnmap");
+        G.cuMemSetAccess            = dlsym(G.lib, "cuMemSetAccess");
 
         int count = 0;
         if (!G.cuInit || !G.cuDeviceGetCount || !G.cuDeviceGet || !G.cuCtxCreate ||
@@ -259,20 +276,22 @@ static double wait_limit_s(void) {
     return limit;
 }
 
-/* Wait until query says done: spin a little, then nap, and give up past the limit, so work
-   that never finishes (a hung kernel, a GPU taken by another process) fails the call
-   instead of blocking forever. 600 is CUDA_ERROR_NOT_READY. */
+/* Wait until query says done: spin 2 ms (a query costs ~35 ns; decode's segments run
+   0.1-1 ms, and a nap overshoots by up to the timer slack), then nap, and give up past the
+   limit, so work that never finishes (a hung kernel, a GPU taken by another process) fails
+   the call instead of blocking forever. 600 is CUDA_ERROR_NOT_READY. */
 static bool wait_done(CUresult (*query)(void *), void *h) {
-    double t0 = 0;
+    double t0 = mono_s();
     for (unsigned spins = 0;; spins++) {
         CUresult r = query(h);
         if (r == 0) return true;
         if (r != 600) return false;
-        if (spins < 4096) continue;
-        if (t0 == 0) t0 = mono_s();
-        struct timespec nap = {0, 50000};
+        if (spins % 64) continue;
+        double t = mono_s() - t0;
+        if (t < 2e-3) continue;
+        struct timespec nap = {0, 20000};
         nanosleep(&nap, nullptr);
-        if (mono_s() - t0 > wait_limit_s()) return false;
+        if (t > wait_limit_s()) return false;
     }
 }
 
@@ -281,6 +300,34 @@ bool zinc_cuda_stream_sync(ZincStream s) {
     if (!G.ready) return false;
     if (G.cuStreamQuery) return wait_done(G.cuStreamQuery, s);
     return G.cuStreamSynchronize && G.cuStreamSynchronize(s) == 0;
+}
+
+/* Wait for a kernel to set *f (mapped host memory): spin ~2 ms, then nap; the stream is
+   queried every 20 us for errors, and done-without-the-flag fails the call. */
+bool zinc_cuda_wait_flag(const volatile uint32_t *f, ZincStream s) {
+    bind();
+    if (!G.ready || !G.cuStreamQuery) return false;
+    double t0 = mono_s(), tq = -1;
+    for (;;) {
+        for (int i = 0; i < 64; i++) {
+            if (*f) return true;
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
+        double t = mono_s() - t0;
+        if (t > 2e-3) {
+            struct timespec nap = {0, 20000};
+            nanosleep(&nap, nullptr);
+        } else if (t - tq < 20e-6) continue;
+        tq = t;
+        CUresult r = G.cuStreamQuery(s);
+        if (r == 0) { /* done: the flag's write is visible by now */
+            for (int i = 0; i < 1000 && !*f; i++) {}
+            return *f != 0;
+        }
+        if (r != 600 || t > wait_limit_s()) return false;
+    }
 }
 
 ZincEvent zinc_cuda_event_create(void) {
@@ -425,4 +472,62 @@ bool zinc_cuda_graph_launch(void *exec, ZincStream stream) {
 void zinc_cuda_graph_destroy(void *exec) {
     bind();
     if (exec && G.cuGraphExecDestroy) G.cuGraphExecDestroy(exec);
+}
+
+// CUmemAllocationProp / CUmemAccessDesc for pinned device memory on the current device.
+typedef struct { int type, handle_types, loc_type, loc_id; void *win32; unsigned char flags[8]; } VmmProp;
+typedef struct { int loc_type, loc_id, flags; } VmmAccess;
+
+static VmmProp vmm_prop(void) {
+    VmmProp p = {1 /* PINNED */, 0, 1 /* DEVICE */, G.dev, 0, {0}};
+    return p;
+}
+
+size_t zinc_cuda_vmm_granularity(void) {
+    bind();
+    if (!G.ready || !G.cuMemGetAllocationGranularity || !G.cuMemAddressReserve || !G.cuMemCreate ||
+        !G.cuMemMap || !G.cuMemSetAccess || !G.cuMemUnmap || !G.cuMemRelease || !G.cuMemAddressFree) return 0;
+    int ok = 0; // CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
+    if (!G.cuDeviceGetAttribute || G.cuDeviceGetAttribute(&ok, 102, G.dev) != 0 || !ok) return 0;
+    VmmProp p = vmm_prop();
+    size_t g = 0;
+    return G.cuMemGetAllocationGranularity(&g, &p, 0) == 0 ? g : 0;
+}
+
+ZincDevPtr zinc_cuda_va_reserve(size_t bytes) {
+    bind();
+    uint64_t p = 0;
+    return G.ready && G.cuMemAddressReserve && G.cuMemAddressReserve(&p, bytes, 0, 0, 0) == 0 ? p : 0;
+}
+
+void zinc_cuda_va_free(ZincDevPtr p, size_t bytes) {
+    bind();
+    if (G.ready && G.cuMemAddressFree && p) G.cuMemAddressFree(p, bytes);
+}
+
+// Back [p, p + bytes) with new device memory; its handle, 0 if refused.
+uint64_t zinc_cuda_vmm_map(ZincDevPtr p, size_t bytes) {
+    bind();
+    if (!G.ready || !G.cuMemCreate) return 0;
+    VmmProp prop = vmm_prop();
+    uint64_t h = 0;
+    if (G.cuMemCreate(&h, bytes, &prop, 0) != 0) return 0;
+    VmmAccess a = {1, G.dev, 3 /* READWRITE */};
+    if (G.cuMemMap(p, bytes, 0, h, 0) != 0) {
+        G.cuMemRelease(h);
+        return 0;
+    }
+    if (G.cuMemSetAccess(p, bytes, &a, 1) != 0) {
+        G.cuMemUnmap(p, bytes);
+        G.cuMemRelease(h);
+        return 0;
+    }
+    return h;
+}
+
+void zinc_cuda_vmm_unmap(ZincDevPtr p, size_t bytes, uint64_t h) {
+    bind();
+    if (!G.ready || !h) return;
+    G.cuMemUnmap(p, bytes);
+    G.cuMemRelease(h);
 }

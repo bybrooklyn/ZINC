@@ -17,33 +17,47 @@ bin := "./zig-out/bin/zn"
 default:
     @just --list
 
-# check the tools: zig (needed), nvcc (only for `just ptx`), node 24 + npm (for the chat UI)
+# check the tools: zig (needed), nvcc and clang++ (only for `just ptx`), bun (for the chat UI)
 setup:
     #!/usr/bin/env bash
     have() { command -v "$1" >/dev/null; }
     if have zig; then echo "zig   $(zig version)"; else echo "zig   MISSING: install Zig 0.17 (or run ./install.sh)"; exit 1; fi
     nvcc=${NVCC:-/opt/cuda/bin/nvcc}
     if have "$nvcc" || have nvcc; then echo "nvcc  found (just ptx)"; else echo "nvcc  none (optional: the PTX is committed)"; fi
-    if have node && have npm; then echo "node  $(node --version) (needs v24+ for the chat UI)"; else echo "node  none (optional: zn serves its built-in page)"; fi
+    if have "${CLANG:-clang++}"; then echo "clang found (just ptx: the sm_61 PTX)"; else echo "clang none (optional: the PTX is committed)"; fi
+    bun=$(command -v bun || echo "$HOME/.bun/bin/bun")
+    if [[ -x "$bun" ]]; then echo "bun   $("$bun" --version) (the chat UI)"; else echo "bun   none (optional: zn serves its built-in page; https://bun.sh)"; fi
 
-# build the chat UI bundle into build/ui (pinned llama.cpp commit; needs node 24 + npm)
+# build the chat UI in ui/ (our llama.cpp fork) into build/ui (needs bun)
 ui:
     scripts/get-ui.sh build/ui
 
-# release build, chat UI compiled in when node is here (else the built-in page)
+# release build, chat UI compiled in when bun is here (else the built-in page)
 build:
     #!/usr/bin/env bash
     set -euo pipefail
-    if command -v npm >/dev/null; then scripts/get-ui.sh build/ui || echo "just: chat UI build failed; zn gets the built-in page"; fi
+    if command -v bun >/dev/null || [[ -x "$HOME/.bun/bin/bun" ]]; then scripts/get-ui.sh build/ui || echo "just: chat UI build failed; zn gets the built-in page"; fi
     zig build --release=fast -Dcpu=native
 
-# unit, oracle, golden and GPU tests (tiny model, ~200 MB)
+# the fast unit tier, while iterating: no GPU, no spawned servers (docs/TESTING.md)
 test:
-    zig build test --release=fast --summary all
+    nice -n 19 zig build test --release=fast --summary all --test-timeout 10m
 
-# debug tests (bounds checks on)
+# the GPU tier (ZINC_REQUIRE_GPU=1: a skip fails)
+test-gpu:
+    nice -n 19 zig build test-gpu --release=fast --summary all --test-timeout 10m
+
+# forked serve, eval and shutdown tests
+test-e2e:
+    nice -n 19 zig build test-e2e --release=fast --summary all --test-timeout 10m
+
+# every test, before reporting work done
+test-all:
+    nice -n 19 zig build test-all --release=fast --summary all --test-timeout 10m
+
+# the unit tier in debug (bounds checks on)
 test-debug:
-    zig build test --summary all
+    nice -n 19 zig build test --summary all --test-timeout 10m
 
 # compile tests and binary without running
 check:
@@ -51,23 +65,26 @@ check:
 
 # format the sources
 fmt:
-    zig fmt src build.zig tools/uipack.zig gui/src
+    zig fmt src build.zig tools/uipack.zig tools/test_runner
 
 # fail if anything is not formatted
 fmt-check:
-    zig fmt --check src build.zig tools/uipack.zig gui/src
+    zig fmt --check src build.zig tools/uipack.zig tools/test_runner
 
-# rebuild src/gpu/matvec.ptx from matvec.cu
+# rebuild src/gpu/matvec.ptx (nvcc, sm_75), matvec_sm80.ptx (nvcc, Ampere+) and matvec_sm61.ptx (clang++, Pascal) from matvec.cu
 ptx:
     NVCC="${NVCC:-/opt/cuda/bin/nvcc}" zig build ptx
 
-# desktop GUI
-gui:
-    cd gui && zig build run
-
-# everything before a push: format, tests, release build
-ci: fmt-check test
-    zig build --release=fast
+# before a push: format, every test (GPU ones must run where there is a GPU, also on sm_61 PTX), release + aarch64 builds
+ci: fmt-check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    gpu=0
+    if nvidia-smi -L >/dev/null 2>&1; then gpu=1; export ZINC_REQUIRE_GPU=1; fi
+    nice -n 19 zig build test-all --release=fast --summary all --test-timeout 10m
+    if [[ $gpu == 1 ]]; then ZINC_PTX=61 nice -n 19 zig build test-gpu --release=fast --summary all --test-timeout 10m; fi
+    nice -n 19 zig build --release=fast
+    for t in aarch64-macos aarch64-linux; do nice -n 19 zig build -Dtarget=$t --release=fast --prefix .zig-cache/cross/$t; done
 
 # copy zn to ~/.local/bin (or ZINC_BIN_DIR)
 install: build
@@ -93,6 +110,30 @@ perf-compare *flags: build
 # the perf harness end to end on the tiny model (no real model; its own history file)
 perf-dry *flags: build
     {{bin}} bench model --dry --compare {{flags}}
+
+# (real model) task evals through a running `zn serve` (--quick ~5-10 min; default full ~1 h)
+eval *flags: build
+    {{bin}} eval --compare {{flags}}
+
+# download the benchmark and KL datasets (~200 MB, sha256-checked) into ~/.zinc/evals/data
+eval-fetch: build
+    {{bin}} eval fetch
+
+# the benchmark scorers on reference answers (canonical solutions, ground truths); no model
+eval-check *flags: build
+    {{bin}} eval check {{flags}}
+
+# (real model) quality gate, ~20 min: a subset of every benchmark against a running `zn serve`
+eval-quick *flags: build
+    {{bin}} eval --suite quick --baseline {{data_dir}}/evals/baseline-quick.json {{flags}}
+
+# (real model) quality gate, overnight: every benchmark item
+eval-full *flags: build
+    {{bin}} eval --suite full --baseline {{data_dir}}/evals/baseline-full.json {{flags}}
+
+# the benchmark harness end to end on the tiny model (two items a suite, short replies)
+eval-dry *flags: build
+    {{bin}} eval --suite dry {{flags}}
 
 # (real model) one chat reply; pass extra flags after the message
 gen msg="What is 17 * 3?" *flags: build

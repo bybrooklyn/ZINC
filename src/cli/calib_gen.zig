@@ -1,6 +1,7 @@
 //! `zn calib-gen`: a calibration corpus written by the model itself, in the chat format it
 //! is used with (calib_conv.zig), from a list of seed requests, until --tokens.
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
 const chat = @import("../tok/chat.zig");
@@ -14,7 +15,7 @@ const usage =
     \\  Samples conversations (temperature 0.6-1.0, top_p 0.95, top_k 20) from the seed requests
     \\  (JSONL of chat request bodies; default calib/seeds.jsonl) and appends each, rendered with
     \\  the chat template, to FILE until it holds N tokens (default 200000). Seeds that quote
-    \\  an --exclude file (default tools/gate/*.txt, the KL texts) are skipped.
+    \\  an --exclude file (default tools/gate/*.txt and ~/.zinc/evals/kl/*.txt, the KL texts) are skipped.
     \\
 ;
 
@@ -82,6 +83,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         };
         try excl.append(arena, t);
     }
+    // and the benchmark KL texts (`zn eval fetch`), when there
+    if (excl_paths.items.len == 0) try excl.appendSlice(arena, try @import("../eval/kltext.zig").heldOut(io, arena));
     const seed_text = cwd.readFileAlloc(io, seeds_path, arena, .limited(64 << 20)) catch {
         try out.print("zn calib-gen: cannot read '{s}'\n", .{seeds_path});
         return fail(out);
@@ -133,7 +136,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var n: usize = 0;
     var fails: usize = 0;
     const t0 = std.Io.Timestamp.now(io, .awake);
+    try shutdown.install();
+    defer shutdown.uninstall();
     while (total < tokens) : (n += 1) {
+        if (shutdown.requested()) break;
         // a fresh shuffle each pass over the seeds
         if (n % order.len == 0) rnd.shuffle(usize, order);
         var conv_arena = std.heap.ArenaAllocator.init(gpa);
@@ -148,6 +154,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             continue;
         };
         fails = 0;
+        if (shutdown.requested()) break; // a conversation cut short is not written
         try f.writePositionalAll(io, text.items, at);
         at += text.items.len;
         total += ids.len;
@@ -156,9 +163,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.flush();
     }
     try f.sync(io);
-    try out.print("\nwrote {s}: {d} conversations, {d} tokens in {d:.0}s\n", .{ path.?, n, total, secs(io, t0) });
+    try out.print("\nwrote {s}: {d} conversations, {d} tokens in {d:.0}s{s}\n", .{ path.?, n, total, secs(io, t0), if (shutdown.requested()) " (stopped: whole conversations only)" else "" });
     try out.flush();
-    return 0;
+    return if (shutdown.requested()) shutdown.forced_code else 0;
 }
 
 fn secs(io: std.Io, t0: std.Io.Timestamp) f64 {

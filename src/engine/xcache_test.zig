@@ -108,7 +108,7 @@ test "cached experts at the real shape: the slots hold the right experts, error 
     }
     const bp: bpx.Layer = .{ .gu = &xg, .dn = &xd };
     const slot_bytes = 2 * I * 1056 + H * 264;
-    const x = (try xcache.XCache.init(gpa, gpu, 1, E, H, I, E * slot_bytes, 8)).?;
+    const x = (try xcache.XCache.init(gpa, gpu, 1, E, H, I, E * slot_bytes, 8, .{})).?;
     defer x.deinit();
     try testing.expectEqual(@as(usize, E), x.quota);
     // two fills a flush, as decode does: 0 and 1, then 2 and 3
@@ -170,7 +170,7 @@ test "routing on the GPU picks the CPU's experts in its order, with its weights"
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
     const moe = @import("moe.zig");
-    const x = (try xcache.XCache.init(gpa, gpu, 1, 256, H, I, 0, 8)).?;
+    const x = (try xcache.XCache.init(gpa, gpu, 1, 256, H, I, 0, 8, .{})).?;
     defer x.deinit();
     const lg = try gpu.allocF32(256);
     defer gpu.freeDev(lg);
@@ -223,7 +223,7 @@ test "two fills into a layer's only slot in one token leave one expert mapped" {
     }
     const bp: bpx.Layer = .{ .gu = &gus, .dn = &dns };
     const slot_bytes = 2 * I * 1056 + H * 264;
-    const x = (try xcache.XCache.init(gpa, gpu, 1, 2, H, I, slot_bytes, 8)).?;
+    const x = (try xcache.XCache.init(gpa, gpu, 1, 2, H, I, slot_bytes, 8, .{ .policy = .lru2 })).?;
     defer x.deinit();
     try testing.expectEqual(@as(usize, 1), x.quota);
     x.beginToken();
@@ -267,7 +267,7 @@ test "cached experts in other formats (BP2 gate_up, BP3 down) match the CPU kern
     const dn = [_]X{.init(.bp3, H, I, dd.ptr, ds.ptr)};
     const bp: bpx.Layer = .{ .gu = &gu, .dn = &dn };
     try testing.expect(bpx.cacheable(bp));
-    const x = (try xcache.XCache.init(gpa, gpu, 1, 1, H, I, 8 << 20, 2)).?;
+    const x = (try xcache.XCache.init(gpa, gpu, 1, 1, H, I, 8 << 20, 2, .{})).?;
     defer x.deinit();
     try x.missed(0, 0, bp);
     try x.missed(0, 0, bp);

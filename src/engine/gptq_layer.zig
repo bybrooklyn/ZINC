@@ -3,6 +3,7 @@
 //! input, down from silu(gate) * up of the original weights), one expert per pool task.
 //! H = (X^T X + prior * layer average) / (n + prior), damped by damp * mean(diag).
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
 const Pool = @import("pool.zig").Pool;
@@ -32,12 +33,28 @@ pub const Options = struct {
     rot_seed: ?u64 = null,
     /// Passes of rounding refinement after GPTQ (refine.zig); 0: off.
     refine: u8 = 0,
+    /// Then refit each row's scales jointly with the codes fixed (stune.zig).
+    scale_tune: bool = false,
+    /// down from the quantized gate_up's activations with original targets (gptaq.zig).
+    gptaq: bool = false,
+    /// AWQ input scaling of down, folded into the up rows (awq.zig).
+    awq: bool = false,
+    /// Rounding: GPTQ or AutoRound (xtune.zig), its iterations and tokens a step.
+    round: @import("xtune.zig").Round = .gptq,
+    iters: u16 = 200,
+    batch: u16 = 256,
+    /// Keep at most this many tokens an expert (evenly spaced; 0: all). With a calibration
+    /// text several times longer, rare experts get more samples while common ones stay
+    /// capped: expert-balanced calibration at the cost of a longer walk.
+    cap: usize = 0,
     /// Also measure every format's held-out error per layer (xerr.zig) into this table,
     /// over this many experts a layer.
     errors: ?*@import("xerr.zig").Table = null,
     err_samples: usize = 32,
     /// Write the experts (off: only the error table).
     write: bool = true,
+    /// The GPU-resident trunk for the walk (walk_dev.zig), or null: the CPU.
+    dev: ?*@import("devstep.zig").Dev = null,
 };
 
 /// Every routed expert's inputs of one layer, with token indices.
@@ -78,6 +95,23 @@ pub const Collector = struct {
         c.gpa.free(c.xs);
         c.gpa.free(c.act);
         c.gpa.free(c.tok);
+    }
+
+    /// Every expert down to at most `cap` evenly spaced tokens.
+    pub fn capTo(c: *Collector, cap: usize) void {
+        for (c.xs, c.act, c.tok) |*a, *b, *t| {
+            const n = t.items.len;
+            if (n <= cap) continue;
+            for (0..cap) |i| {
+                const s = i * n / cap;
+                @memmove(a.items[i * c.H ..][0..c.H], a.items[s * c.H ..][0..c.H]);
+                @memmove(b.items[i * c.I ..][0..c.I], b.items[s * c.I ..][0..c.I]);
+                t.items[i] = t.items[s];
+            }
+            a.shrinkAndFree(c.gpa, cap * c.H);
+            b.shrinkAndFree(c.gpa, cap * c.I);
+            t.shrinkAndFree(c.gpa, cap);
+        }
     }
 
     pub fn count(c: *const Collector, e: usize) usize {
@@ -195,17 +229,17 @@ pub fn quantW(gpa: std.mem.Allocator, mode: Mode, fmt: Format, rows: usize, d: u
         const v = sc[128 * d ..][0..d];
         const t = sc[128 * d + d ..];
         // prepare consumes H: refinement keeps a copy
-        const hc = try gpa.alloc(f32, if (o.refine > 0) d * d else 0);
+        const keep_h = o.refine > 0 or o.scale_tune;
+        const hc = try gpa.alloc(f32, if (keep_h) d * d else 0);
         defer gpa.free(hc);
         var damp = o.damp;
         for (0..4) |_| {
-            if (o.refine > 0) @memcpy(hc, h);
+            if (keep_h) @memcpy(hc, h);
             if (gptq.prepare(h, d, damp, sc[0 .. 128 * d], v)) {
                 _ = gptq.solve(fmt, rows, d, w, h, v, e, t, codes, scales);
-                if (o.refine > 0) {
-                    refine.regularize(hc, d, damp);
-                    _ = try refine.refine(gpa, fmt, rows, d, w, hc, o.refine, e, codes, scales);
-                }
+                if (keep_h) refine.regularize(hc, d, damp);
+                if (o.refine > 0) _ = try refine.refine(gpa, fmt, rows, d, w, hc, o.refine, e, codes, scales);
+                if (o.scale_tune) _ = try @import("stune.zig").tune(gpa, fmt, rows, d, hc, codes, scales, e);
                 done = true;
                 break;
             } else |_| {
@@ -299,7 +333,20 @@ pub const Target = union(enum) {
     }
 };
 
-pub const Totals = struct { gate_up: Stats = .{}, down: Stats = .{}, rtn: usize = 0 };
+pub const Totals = struct {
+    gate_up: Stats = .{},
+    down: Stats = .{},
+    rtn: usize = 0,
+    /// Nanoseconds in the walk and in quantizing (fill only).
+    walk_ns: u64 = 0,
+    quant_ns: u64 = 0,
+};
+const now = @import("gpu.zig").Gpu.now;
+
+/// Whether experts go through xtune.expert, which takes down's inputs unrotated.
+pub fn whole(o: Options) bool {
+    return o.awq or o.round != .gptq;
+}
 
 /// Quantize layer li's experts into buf (the layer's bytes in the target's layout).
 pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usize, col: *const Collector, o: Options, target: Target, buf: []u8) !Totals {
@@ -312,6 +359,7 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
     for (parts, col.act) |*p, a| p.* = a.items;
     const avg_dn = try avgGram(gpa, pool, parts[0..E], c.moe_inter);
     defer gpa.free(avg_dn);
+    if (whole(o)) @import("linalg.zig").symmetrize(avg_dn, c.moe_inter);
     const Job = struct {
         gpa: std.mem.Allocator,
         m: *const Model,
@@ -331,12 +379,16 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
             };
         }
         fn one(j: *@This(), e: usize) !void {
+            try shutdown.check(); // Ctrl+C: the caller drops the partial file
             const cf = &j.m.cfg;
             const hid = cf.hidden_size;
             const I = cf.moe_inter;
             const moe = &j.m.layers[j.li].moe;
             const fmts = j.target.formats(j.li);
             const n = j.col.count(e);
+            if (whole(j.o)) return j.wholeExpert(e);
+            var xq: ?[]f32 = null; // down's inputs through the quantized gate_up (gptaq)
+            defer if (xq) |v| j.gpa.free(v);
             for (0..2) |k| {
                 const rows = if (k == 0) 2 * I else hid;
                 const d = if (k == 0) hid else I;
@@ -352,19 +404,61 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
                 for (0..rows) |r| mat.row(r, w[r * d ..][0..d]);
                 if (j.rot) |ro| rot.rotateRows(if (k == 0) ro.gu else ro.dn, w[0 .. rows * d]);
                 const x = if (k == 0) j.col.xs[e].items else j.col.act[e].items;
-                const s = try quantW(j.gpa, .gptq, fmt, rows, d, w[0 .. rows * d], x, n, j.avg[k], j.o, w[rows * d ..], codes, scales);
+                const s = if (k == 1 and xq != null)
+                    try @import("gptaq.zig").quantDown(j.gpa, fmt, rows, d, w[0 .. rows * d], x, xq.?, n, j.avg[k], j.o, w[rows * d ..], codes, scales)
+                else
+                    try quantW(j.gpa, .gptq, fmt, rows, d, w[0 .. rows * d], x, n, j.avg[k], j.o, w[rows * d ..], codes, scales);
+                if (k == 0 and j.o.gptaq and n >= j.o.min_tokens) {
+                    xq = try @import("gptaq.zig").actQ(j.gpa, x, n, hid, I, w[0 .. rows * d], w[rows * d ..]);
+                    if (j.rot) |ro| rot.rotateRows(ro.dn, xq.?);
+                }
                 const st: Stats = .{ .energy = s[0], .err = s[1] };
                 if (k == 0) j.res[e].gate_up = st else j.res[e].down = st;
                 if (k == 0 and n < j.o.min_tokens) j.res[e].rtn = 1;
-                switch (j.target) {
-                    .bpx => |l| putBpx(l, j.li, e, k == 1, codes, scales, j.buf),
-                    .xfile => |l| {
-                        const rb = fmt.rowBytes(d);
-                        const off = if (k == 0) e * rows * rb else l.gateUpBytes() + e * rows * rb;
-                        packRows(fmt, rows, d, codes, scales, j.buf[off..][0 .. rows * rb]);
-                    },
-                }
+                j.put(e, k, rows, d, codes, scales);
             }
+        }
+        fn put(j: *@This(), e: usize, k: usize, rows: usize, d: usize, codes: []const u8, scales: []const f16) void {
+            switch (j.target) {
+                .bpx => |l| putBpx(l, j.li, e, k == 1, codes, scales, j.buf),
+                .xfile => |l| {
+                    const fmt = j.target.formats(j.li)[k];
+                    const rb = fmt.rowBytes(d);
+                    const off = if (k == 0) e * rows * rb else l.gateUpBytes() + e * rows * rb;
+                    packRows(fmt, rows, d, codes, scales, j.buf[off..][0 .. rows * rb]);
+                },
+            }
+        }
+        fn wholeExpert(j: *@This(), e: usize) !void {
+            const hid = j.m.cfg.hidden_size;
+            const I = j.m.cfg.moe_inter;
+            const moe = &j.m.layers[j.li].moe;
+            const n = j.col.count(e);
+            const w = try j.gpa.alloc(f32, 3 * I * hid);
+            defer j.gpa.free(w);
+            const gu = moe.gate_up.rowsView(e * 2 * I, 2 * I);
+            for (0..2 * I) |r| gu.row(r, w[r * hid ..][0..hid]);
+            const dn = moe.down.rowsView(e * hid, hid);
+            for (0..hid) |r| dn.row(r, w[2 * I * hid + r * I ..][0..I]);
+            var out = try @import("xtune.zig").expert(j.gpa, j.o, .{ .fmts = j.target.formats(j.li), .hid = hid, .inter = I, .n = n, .gu = w[0 .. 2 * I * hid], .dn = w[2 * I * hid ..], .x = j.col.xs[e].items, .act = j.col.act[e].items, .avg_gu = j.avg[0], .avg_dn = j.avg[1], .ro = j.rot, .seed = j.li * j.m.cfg.num_experts + e });
+            defer out.deinit(j.gpa);
+            for (0..2) |k| {
+                const rows = if (k == 0) 2 * I else hid;
+                const d = if (k == 0) hid else I;
+                const x = if (k == 0) j.col.xs[e].items else out.xdn;
+                const xt = try j.gpa.alloc(f32, d * @max(n, 1));
+                defer j.gpa.free(xt);
+                for (0..n) |t| for (0..d) |cc| {
+                    xt[cc * n + t] = x[t * d + cc];
+                };
+                const ybuf = try j.gpa.alloc(f32, 64 * @max(n, 1));
+                defer j.gpa.free(ybuf);
+                const s = gptq.outErr(rows, d, out.w[k], out.e[k], xt, n, ybuf);
+                const st: Stats = .{ .energy = s[0], .err = s[1] };
+                if (k == 0) j.res[e].gate_up = st else j.res[e].down = st;
+                j.put(e, k, rows, d, out.codes[k], out.scales[k]);
+            }
+            if (n < j.o.min_tokens) j.res[e].rtn = 1;
         }
     };
     const res = try gpa.alloc(Totals, E);
@@ -385,20 +479,22 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
 }
 
 /// The collected inputs of layer li, rotated in place (x by R1, h by R2), one expert a task.
-pub fn rotateInputs(gpa: std.mem.Allocator, pool: ?*Pool, col: *Collector, seed: u64, li: usize) !void {
+/// With act false, down's inputs stay as they are (xtune.expert scales them first).
+pub fn rotateInputs(gpa: std.mem.Allocator, pool: ?*Pool, col: *Collector, seed: u64, li: usize, act: bool) !void {
     const r = try rot.Rot.init(gpa, seed, li, col.H, col.I);
     defer r.deinit(gpa);
     const Job = struct {
         col: *Collector,
         r: rot.Rot,
+        act: bool,
         fn work(p: *anyopaque, e: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
             if (e == j.col.xs.len) return rot.rotateRows(j.r.gu, j.col.all.items);
             rot.rotateRows(j.r.gu, j.col.xs[e].items);
-            rot.rotateRows(j.r.dn, j.col.act[e].items);
+            if (j.act) rot.rotateRows(j.r.dn, j.col.act[e].items);
         }
     };
-    var job: Job = .{ .col = col, .r = r };
+    var job: Job = .{ .col = col, .r = r, .act = act };
     const n = col.xs.len + 1;
     if (pool) |p| p.run(n, &job, Job.work) else for (0..n) |e| Job.work(&job, e);
 }
@@ -408,6 +504,7 @@ pub fn rotateInputs(gpa: std.mem.Allocator, pool: ?*Pool, col: *Collector, seed:
 pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, ids: []const u32, o: Options, target: Target, sink: anytype, log: ?*std.Io.Writer) !Totals {
     var walk = try Walk.init(gpa, m, st, ids, o.window, o.chunk);
     defer walk.deinit();
+    walk.dev = o.dev;
     var col = try Collector.init(gpa, m, &walk.base);
     defer col.deinit();
     const buf = try gpa.alloc(u8, target.maxLayerBytes());
@@ -416,11 +513,17 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
     const saved = st.collect;
     defer st.collect = saved;
     for (0..m.layers.len) |li| {
+        try shutdown.check();
         st.collect = col.hook();
+        const t0 = now();
         try walk.layer(li);
+        const t1 = now();
+        tot.walk_ns += t1 - t0;
+        defer tot.quant_ns += now() - t1;
         st.collect = null;
         if (col.failed) return error.OutOfMemory;
-        if (o.rot_seed) |s| try rotateInputs(gpa, pool, &col, s, li);
+        if (o.cap > 0) col.capTo(o.cap);
+        if (o.rot_seed) |s| try rotateInputs(gpa, pool, &col, s, li, !whole(o));
         if (o.errors) |t| try @import("xerr.zig").layer(gpa, pool, m, li, &col, o, o.err_samples, &t.rows[li]);
         const lb = buf[0..target.layerBytes(li)];
         const lt = if (o.write) try quantLayer(gpa, pool, m, li, &col, o, target, lb) else Totals{};

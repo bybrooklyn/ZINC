@@ -1,0 +1,226 @@
+//! `zn chat` as a client of a running `zn serve`: each turn is one streamed OpenAI chat
+//! request with the whole conversation, so the server's slots and prefix cache apply.
+const std = @import("std");
+const hc = @import("../hclient.zig");
+const sampler = @import("../../tok/sampler.zig");
+const turn = @import("turn.zig");
+const Convo = @import("convo.zig").Convo;
+
+pub const Remote = struct {
+    gpa: std.mem.Allocator,
+    port: u16,
+    key: ?[]const u8 = null,
+    params: sampler.SampleParams = .{},
+    max_tokens: usize = 8192,
+    seed: ?u64 = null,
+    n_ctx: usize = 0,
+    vision: bool = false,
+    model_path: []const u8 = "",
+    slots: usize = 0,
+    last: turn.Stats = .{},
+    /// the server's message for the last failed reply
+    err_buf: [256]u8 = undefined,
+    err_msg: []const u8 = "",
+
+    /// The server's defaults from /props (sampling, context, images).
+    pub fn init(gpa: std.mem.Allocator, arena: std.mem.Allocator, port: u16, key: ?[]const u8) !Remote {
+        var r: Remote = .{ .gpa = gpa, .port = port, .key = key };
+        const resp = try hc.fetch(arena, "GET", port, "/props", key, "", 10);
+        if (resp.status == 401) return error.Unauthorized;
+        if (resp.status != 200) return error.BadReply;
+        const v = std.json.parseFromSliceLeaky(std.json.Value, arena, resp.body, .{}) catch return error.BadReply;
+        if (v != .object) return error.BadReply;
+        const o = v.object;
+        if (o.get("model_path")) |m| if (m == .string) {
+            r.model_path = m.string;
+        };
+        r.slots = @intCast(int(o.get("total_slots")) orelse 0);
+        if (o.get("modalities")) |m| if (m == .object) if (m.object.get("vision")) |x| {
+            r.vision = x == .bool and x.bool;
+        };
+        const d = o.get("default_generation_settings") orelse return r;
+        if (d != .object) return r;
+        r.n_ctx = @intCast(int(d.object.get("n_ctx")) orelse 0);
+        const p = d.object.get("params") orelse return r;
+        if (p != .object) return r;
+        if (num(p.object.get("temperature"))) |t| r.params.temperature = t;
+        if (num(p.object.get("top_p"))) |t| r.params.top_p = t;
+        if (num(p.object.get("min_p"))) |t| r.params.min_p = t;
+        if (int(p.object.get("top_k"))) |k| r.params.top_k = @intCast(k);
+        if (int(p.object.get("n_predict"))) |n| r.max_tokens = @intCast(n);
+        return r;
+    }
+
+    pub fn limit(r: *const Remote) usize {
+        return r.n_ctx;
+    }
+
+    pub fn hasVision(r: *const Remote) bool {
+        return r.vision;
+    }
+
+    /// The request: sampling settings, then the conversation's own fields.
+    pub fn body(r: *const Remote, a: std.mem.Allocator, convo: *const Convo) ![]u8 {
+        const c = try convo.toJson(a);
+        var out: std.Io.Writer.Allocating = .init(a);
+        const w = &out.writer;
+        try w.print("{{\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"temperature\":{d},\"top_p\":{d},\"min_p\":{d},\"top_k\":{d},\"max_tokens\":{d},", .{ r.params.temperature, r.params.top_p, r.params.min_p, r.params.top_k, @min(r.max_tokens, 16384) });
+        if (r.seed) |s| try w.print("\"seed\":{d},", .{@as(i64, @bitCast(s))});
+        try w.writeAll(std.mem.trimStart(u8, c[1..], " \n"));
+        return out.toOwnedSlice();
+    }
+
+    pub fn reply(r: *Remote, convo: *const Convo, sink: turn.Sink) !turn.Reply {
+        var arena_state = std.heap.ArenaAllocator.init(r.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        r.err_msg = "";
+        const fd = hc.connect(r.port, 600) orelse return r.fail("the server stopped answering", .{});
+        defer _ = std.c.close(fd);
+        try hc.send(a, fd, "POST", r.port, "/v1/chat/completions", r.key, try r.body(a, convo));
+        var s: Stream = .{ .r = r, .sink = sink, .a = a };
+        errdefer s.out.deinit(r.gpa);
+        errdefer s.think.deinit(r.gpa);
+        try s.run(fd);
+        r.last = s.stats;
+        r.last.limit = r.n_ctx;
+        return .{ .text = try s.out.toOwnedSlice(r.gpa), .reasoning = try s.think.toOwnedSlice(r.gpa), .stats = r.last };
+    }
+
+    fn fail(r: *Remote, comptime fmt: []const u8, args: anytype) error{Server} {
+        r.err_msg = std.fmt.bufPrint(&r.err_buf, fmt, args) catch "server error";
+        return error.Server;
+    }
+};
+
+/// Reading the SSE reply: deltas to the sink, timings to the stats.
+const Stream = struct {
+    r: *Remote,
+    sink: turn.Sink,
+    a: std.mem.Allocator,
+    out: std.ArrayList(u8) = .empty,
+    think: std.ArrayList(u8) = .empty,
+    stats: turn.Stats = .{},
+    head: bool = false,
+    status: u16 = 0,
+
+    fn run(s: *Stream, fd: std.c.fd_t) !void {
+        var pending: std.ArrayList(u8) = .empty;
+        var buf: [8192]u8 = undefined;
+        while (true) {
+            if (s.sink.stop(s.sink.ctx)) { // hanging up cancels the request
+                s.stats.interrupted = true;
+                return;
+            }
+            var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+            if (std.c.poll(&pfd, 1, 100) == 0) continue;
+            const n = std.c.read(fd, &buf, buf.len);
+            if (n <= 0) break;
+            try pending.appendSlice(s.a, buf[0..@intCast(n)]);
+            if (!s.head) {
+                const at = std.mem.indexOf(u8, pending.items, "\r\n\r\n") orelse continue;
+                s.status = hc.status(pending.items);
+                s.head = true;
+                pending.replaceRangeAssumeCapacity(0, at + 4, &.{});
+            }
+            if (s.status != 200) continue; // a JSON error body: read it whole
+            while (std.mem.indexOf(u8, pending.items, "\n\n")) |end| {
+                const done = try s.event(pending.items[0..end]);
+                pending.replaceRangeAssumeCapacity(0, end + 2, &.{});
+                if (done) return;
+            }
+        }
+        if (s.status != 200) return s.r.fail("{s}", .{errorText(s.a, pending.items) orelse "the server refused the request"});
+        if (!s.head) return s.r.fail("the server closed the connection", .{});
+    }
+
+    /// One SSE event; true at [DONE].
+    fn event(s: *Stream, ev: []const u8) !bool {
+        var lines = std.mem.splitScalar(u8, ev, '\n');
+        while (lines.next()) |l| {
+            if (!std.mem.startsWith(u8, l, "data: ")) continue; // keep-alives
+            const d = l[6..];
+            if (std.mem.eql(u8, d, "[DONE]")) return true;
+            const v = std.json.parseFromSliceLeaky(std.json.Value, s.a, d, .{}) catch continue;
+            if (v != .object) continue;
+            if (errorText(s.a, d)) |m| return s.r.fail("{s}", .{m});
+            if (v.object.get("timings")) |t| if (t == .object) s.timings(t.object);
+            const ch = v.object.get("choices") orelse continue;
+            if (ch != .array or ch.array.items.len == 0 or ch.array.items[0] != .object) continue;
+            const c = ch.array.items[0].object;
+            if (c.get("finish_reason")) |f| if (f == .string and std.mem.eql(u8, f.string, "length")) {
+                s.stats.truncated = true;
+            };
+            const delta = c.get("delta") orelse continue;
+            if (delta != .object) continue;
+            if (str(delta.object.get("reasoning_content"))) |t| {
+                try s.think.appendSlice(s.r.gpa, t);
+                try s.sink.thinking(s.sink.ctx, t);
+            }
+            if (str(delta.object.get("content"))) |t| {
+                try s.out.appendSlice(s.r.gpa, t);
+                try s.sink.text(s.sink.ctx, t);
+            }
+        }
+        return false;
+    }
+
+    fn timings(s: *Stream, t: std.json.ObjectMap) void {
+        const new: usize = @intCast(int(t.get("prompt_n")) orelse 0);
+        s.stats.reused = @intCast(int(t.get("cache_n")) orelse 0);
+        s.stats.prompt = new + s.stats.reused;
+        s.stats.tokens = @intCast(int(t.get("predicted_n")) orelse 0);
+        s.stats.prefill_ns = @intFromFloat(@max(0, (num(t.get("prompt_ms")) orelse 0) * 1e6));
+        s.stats.decode_ns = @intFromFloat(@max(0, (num(t.get("predicted_ms")) orelse 0) * 1e6));
+        s.stats.context = s.stats.prompt + s.stats.tokens;
+    }
+};
+
+/// {"error":{"message":...}} -> the message.
+fn errorText(a: std.mem.Allocator, json: []const u8) ?[]const u8 {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch return null;
+    if (v != .object) return null;
+    const e = v.object.get("error") orelse return null;
+    if (e == .string) return e.string;
+    if (e != .object) return null;
+    return str(e.object.get("message"));
+}
+
+fn str(v: ?std.json.Value) ?[]const u8 {
+    const x = v orelse return null;
+    return if (x == .string) x.string else null;
+}
+
+fn int(v: ?std.json.Value) ?u64 {
+    const x = v orelse return null;
+    return if (x == .integer and x.integer >= 0) @intCast(x.integer) else null;
+}
+
+fn num(v: ?std.json.Value) ?f32 {
+    const x = v orelse return null;
+    return switch (x) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
+}
+
+test "the request carries the settings and the conversation" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = Convo.init(gpa);
+    defer c.deinit();
+    try c.add(.{ .role = .user, .content = "hi" });
+    var r: Remote = .{ .gpa = gpa, .port = 1, .seed = 7, .max_tokens = 99 };
+    r.params.top_k = 5;
+    const b = try r.body(a, &c);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, b, .{});
+    try std.testing.expect(v.object.get("stream").?.bool);
+    try std.testing.expectEqual(@as(i64, 99), v.object.get("max_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 7), v.object.get("seed").?.integer);
+    try std.testing.expectEqual(@as(i64, 5), v.object.get("top_k").?.integer);
+    try std.testing.expectEqualStrings("hi", v.object.get("messages").?.array.items[0].object.get("content").?.string);
+    try std.testing.expectEqualStrings("Bad", errorText(a, "{\"error\":{\"message\":\"Bad\"}}").?);
+}

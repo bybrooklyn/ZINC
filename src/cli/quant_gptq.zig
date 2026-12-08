@@ -1,4 +1,5 @@
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
 const gpu_opt = @import("gpu_opt.zig");
@@ -8,18 +9,30 @@ const gl = engine.gptq_layer;
 pub const usage =
     \\usage: zn quant --gptq [--bitplane [--rotate] [--alloc PLAN] | --gate-up F --down F] --model DIR --out FILE --text FILE... [options]
     \\       zn quant --gptq --bitplane [--rotate] --errors JSON --model DIR --text FILE... [options]
-    \\       zn quant --probe LAYER --model DIR --text FILE... [--samples N] [--down-bits 4,6,8] [options]
+    \\       zn quant --probe LAYER [--rotate] [--formats] --model DIR --text FILE... [--samples N] [--down-bits 4,6,8] [options]
     \\  options: [--tokens N] [--threads N] [--gpu auto|off|N] [--damp X] [--prior X] [--min-tokens N]
-    \\           [--refine] [--refine-passes N]
+    \\           [--refine] [--refine-passes N] [--scale-tune] [--gptaq] [--balance M]
     \\           [--errors JSON] [--err-samples N (32)]
+    \\           [--awq] [--autoround matrix|expert|gptq] [--iters N (200)] [--batch N (256)]
     \\  GPTQ with per-expert Hessians from a teacher-forced layer-major walk over the text
     \\  (each layer's inputs come from the original weights). Never calibrate on the KL text.
     \\  --text FILE:W gives that file W shares of --tokens (default 1 each).
-    \\  --probe compares imatrix rounding with GPTQ on one layer (held-out output error).
+    \\  --probe compares imatrix rounding with GPTQ on one layer (held-out output error);
+    \\  --formats adds GPTQ on Lloyd-Max LUT levels and the 3-bit trellis (docs/30; down 4-bit).
     \\  --refine: after GPTQ, move codes by a level and refit scales where that lowers the
     \\  output error on the calibration tokens (2 passes, or --refine-passes N).
+    \\  --scale-tune: then refit each row's scales jointly, codes fixed (kept where lower).
+    \\  --gptaq: down from the quantized gate_up's outputs, original targets (judged on a
+    \\  held-back quarter of each expert's tokens; kept where lower).
+    \\  --balance M: walk M x --tokens, each expert capped at twice its mean share of
+    \\  --tokens (at least hidden_size), so rare experts see more tokens (walk time x M).
     \\  --alloc: each layer's formats, a `zn alloc` plan or "GU,DN" (bp2|bp3|q4|q8) for all.
     \\  --errors: every format's held-out error per layer, for `zn alloc` (alone: no file).
+    \\  --awq: AWQ input scaling of each expert's down_proj, folded into its up rows.
+    \\  --autoround: sign-gradient rounding instead of GPTQ: on each matrix's Hessian
+    \\  (matrix), on the expert's output (expert), or that from GPTQ's codes (gptq).
+    \\  --probe LAYER --methods LIST|all: held-out error of whole experts, comma list of
+    \\  gptq,refine,gptaq,awq,ar-matrix,ar,ar-gptq,awq-ar-gptq.
     \\
 ;
 
@@ -44,10 +57,20 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var o: gl.Options = .{ .release = true };
     var alloc: ?[]const u8 = null;
     var errors: ?[]const u8 = null;
+    var balance: usize = 1;
     var rest: std.ArrayList([]const u8) = .empty;
+    var alt = false;
+    const Method = engine.xtune_probe.Method;
+    var methods: std.ArrayList(Method) = .empty;
     for (args) |a| {
-        if (std.mem.eql(u8, a, "--bitplane")) bitplane = true else if (std.mem.eql(u8, a, "--rotate")) {
+        if (std.mem.eql(u8, a, "--bitplane")) bitplane = true else if (std.mem.eql(u8, a, "--formats")) alt = true else if (std.mem.eql(u8, a, "--rotate")) {
             o.rot_seed = engine.rot.default_seed;
+        } else if (std.mem.eql(u8, a, "--scale-tune")) {
+            o.scale_tune = true;
+        } else if (std.mem.eql(u8, a, "--gptaq")) {
+            o.gptaq = true;
+        } else if (std.mem.eql(u8, a, "--awq")) {
+            o.awq = true;
         } else if (std.mem.eql(u8, a, "--refine")) {
             if (o.refine == 0) o.refine = 2;
         } else if (!std.mem.eql(u8, a, "--gptq")) try rest.append(arena, a);
@@ -93,6 +116,24 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             o.refine = std.fmt.parseInt(u8, v, 10) catch return bad(out);
         } else if (eq(a, "--min-tokens")) {
             o.min_tokens = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (eq(a, "--autoround")) {
+            o.round = if (eq(v, "matrix")) .ar_matrix else if (eq(v, "expert")) .ar else if (eq(v, "gptq")) .ar_gptq else return bad(out);
+        } else if (eq(a, "--iters")) {
+            o.iters = std.fmt.parseInt(u16, v, 10) catch return bad(out);
+            if (o.iters == 0) return bad(out);
+        } else if (eq(a, "--batch")) {
+            o.batch = std.fmt.parseInt(u16, v, 10) catch return bad(out);
+            if (o.batch == 0) return bad(out);
+        } else if (eq(a, "--methods")) {
+            if (eq(v, "all")) {
+                try methods.appendSlice(arena, std.enums.values(Method));
+            } else {
+                var it = std.mem.splitScalar(u8, v, ',');
+                while (it.next()) |name| try methods.append(arena, std.meta.stringToEnum(Method, name) orelse return bad(out));
+                if (methods.items.len > std.enums.values(Method).len) return bad(out);
+            }
+        } else if (eq(a, "--balance")) {
+            balance = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (eq(a, "--alloc")) {
             alloc = v;
         } else if (eq(a, "--errors")) {
@@ -105,10 +146,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (i != argv.len or dir == null or texts.items.len == 0 or (!errs_only and (path == null) == (probe == null))) return bad(out);
     if ((alloc != null or errors != null) and (!bitplane or probe != null)) return bad(out);
     if (path != null and !bitplane and (gu == null or dn == null)) return bad(out);
-    if (o.rot_seed != null and (!bitplane or probe != null)) return bad(out);
+    if (o.rot_seed != null and !bitplane and probe == null) return bad(out);
+    if (alt and (probe == null or (down_bits.items.len > 0 and !std.mem.allEqual(u8, down_bits.items, 4)))) return bad(out);
+    // the method probe is 3/4-bit only; the error tables measure plain GPTQ
+    if (methods.items.len > 0 and (probe == null or alt or down_bits.items.len > 0)) return bad(out);
+    if (gl.whole(o) and (errors != null or (probe != null and methods.items.len == 0))) return bad(out);
     if (down_bits.items.len == 0) try down_bits.append(arena, 4);
 
     var ckpt: engine.Checkpoint = undefined;
+    load.ple_exact = true; // calibration sees the exact PLE rows
     var model = load.model(io, gpa, arena, dir.?, &ckpt, out) catch return fail(out);
     defer ckpt.deinit();
     defer model.deinit();
@@ -116,7 +162,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (probe) |li| if (li >= model.layers.len) return bad(out);
     const tok_json = load.readFirst(io, arena, dir.?, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
-    const ids = try @import("texts.zig").load(io, arena, &tok, texts.items, tokens, "quant", out) orelse return fail(out);
+    if (balance == 0 or balance > 16) return bad(out);
+    // --balance M: M times the tokens, each expert capped at twice its mean share of --tokens
+    const ids = try @import("texts.zig").load(io, arena, &tok, texts.items, tokens * balance, "quant", out) orelse return fail(out);
+    // (at least hidden_size rows: gate_up's H keeps full rank for the busy experts)
+    if (balance > 1) o.cap = @max(2 * tokens * model.cfg.top_k / model.cfg.num_experts, model.cfg.hidden_size);
     const n = ids.len;
 
     var st = try engine.State.init(gpa, &model);
@@ -129,11 +179,18 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return fail(out);
     defer if (gpu) |g| g.deinit();
     st.gpu = gpu;
+    // the walk's trunk on the GPU when all of it is resident (ZINC_NO_DEVWALK=1: the CPU)
+    const dev = if (std.c.getenv("ZINC_NO_DEVWALK") == null) gpu_opt.devstep(gpa, gpu, &model, out) else null;
+    defer if (dev) |d| d.deinit();
+    o.dev = dev;
     const t0 = std.Io.Timestamp.now(io, .awake);
     if (probe) |li| {
         try out.print("zn quant: probe layer {d} over {d} tokens\n", .{ li, n });
         try out.flush();
-        try engine.gptq_probe.run(gpa, pool, &model, &st, ids, li, o, samples, down_bits.items, out);
+        if (methods.items.len > 0)
+            try engine.xtune_probe.run(gpa, pool, &model, &st, ids, li, o, methods.items, samples, out)
+        else
+            try engine.gptq_probe.run(gpa, pool, &model, &st, ids, li, o, alt, samples, down_bits.items, out);
         try out.print("{d:.0}s\n", .{secs(io, t0)});
         try out.flush();
         return 0;
@@ -173,13 +230,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.flush();
         return 0;
     }
-    try out.print("zn quant: GPTQ experts{s}{s}{s} over {d} tokens: {d:.2} GiB -> {s} (~{d:.1} GiB of activations)\n", .{ if (bitplane) " (bitplane)" else "", if (o.rot_seed != null) " (rotated)" else "", if (o.refine > 0) " (refined)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, @as(f64, @floatFromInt(ram)) / (1 << 30) });
+    try out.print("zn quant: GPTQ experts{s}{s}{s} over {d} tokens: {d:.2} GiB -> {s} (~{d:.1} GiB of activations)\n", .{ if (bitplane) " (bitplane)" else "", if (o.rot_seed != null) " (rotated)" else "", if (o.awq) " (AWQ)" else if (o.round != .gptq) " (AutoRound)" else if (o.refine > 0) " (refined)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, @as(f64, @floatFromInt(ram)) / (1 << 30) });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path.?});
     const cwd = std.Io.Dir.cwd();
     const f = try cwd.createFile(io, tmp, .{ .truncate = true });
     var ok = false;
     defer if (!ok) cwd.deleteFile(io, tmp) catch {};
+    try shutdown.install();
+    defer shutdown.uninstall();
+    shutdown.temp(tmp);
+    defer shutdown.temp(null);
     defer f.close(io);
     const Sink = struct {
         f: std.Io.File,
@@ -204,7 +265,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     try f.sync(io);
     try cwd.rename(tmp, cwd, path.?, io);
     ok = true;
-    try out.print("done in {d:.0}s: relative output error gate_up {e:.3}, down {e:.3} (calibration tokens)\n", .{ secs(io, t0), tot.gate_up.rel(), tot.down.rel() });
+    try out.print("done in {d:.0}s (walk {d:.0}s, quantizing {d:.0}s): relative output error gate_up {e:.3}, down {e:.3} (calibration tokens)\n", .{ secs(io, t0), @as(f64, @floatFromInt(tot.walk_ns)) / 1e9, @as(f64, @floatFromInt(tot.quant_ns)) / 1e9, tot.gate_up.rel(), tot.down.rel() });
     try out.flush();
     return 0;
 }

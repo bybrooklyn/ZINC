@@ -6,6 +6,7 @@
 //! hint, ZINC_PF_MIN: % hit rate under which it pauses); ZINC_ROUTE_PREDICT=1 prints, at
 //! exit, how well the prediction and the last token's experts matched (route_stats.zig).
 const std = @import("std");
+const prio = @import("../gov/prio.zig");
 const bpx = @import("bpx.zig");
 const bp3 = @import("../quant/bp3.zig");
 const q4 = @import("../quant/q4.zig");
@@ -250,6 +251,7 @@ pub const Ahead = struct {
     }
 
     fn leader(a: *Ahead) void {
+        _ = prio.set(.helper);
         var seen: u32 = 0;
         var x: [max_h]f32 = undefined;
         while (true) {
@@ -319,6 +321,7 @@ pub const Ahead = struct {
     }
 
     fn toucher(a: *Ahead) void {
+        _ = prio.set(.helper);
         var seen: u32 = 0;
         while (!a.stop.load(.acquire)) {
             const t = a.tseq.load(.seq_cst);
@@ -411,7 +414,7 @@ pub const Slot = struct {
         s.a = Ahead.create(gpa, pool.io, ls, rt, c.top_k, c.hidden_size, o) catch null;
         const a = s.a orelse return skip("out of memory");
         made += 1;
-        if (xc) |x| a.cached = x.slot_of;
+        if (xc) |x| a.cached = x.s.slot_of;
         return a;
     }
 

@@ -40,6 +40,11 @@ extern "c" fn zinc_cuda_buf_free(ptr: DevPtr) void;
 extern "c" fn zinc_cuda_buf_upload(dst: DevPtr, src: *const anyopaque, bytes: usize, s: Stream) bool;
 extern "c" fn zinc_cuda_buf_download(dst: *anyopaque, src: DevPtr, bytes: usize, s: Stream) bool;
 extern "c" fn zinc_cuda_buf_copy(dst: DevPtr, src: DevPtr, bytes: usize, s: Stream) bool;
+extern "c" fn zinc_cuda_vmm_granularity() usize;
+extern "c" fn zinc_cuda_va_reserve(bytes: usize) DevPtr;
+extern "c" fn zinc_cuda_va_free(p: DevPtr, bytes: usize) void;
+extern "c" fn zinc_cuda_vmm_map(p: DevPtr, bytes: usize) u64;
+extern "c" fn zinc_cuda_vmm_unmap(p: DevPtr, bytes: usize, h: u64) void;
 extern "c" fn zinc_cuda_stream_create() Stream;
 extern "c" fn zinc_cuda_graphs_available() bool;
 extern "c" fn zinc_cuda_capture_begin(s: Stream) bool;
@@ -48,6 +53,7 @@ extern "c" fn zinc_cuda_graph_launch(exec: *anyopaque, s: Stream) bool;
 extern "c" fn zinc_cuda_graph_destroy(exec: ?*anyopaque) void;
 extern "c" fn zinc_cuda_stream_destroy(s: Stream) void;
 extern "c" fn zinc_cuda_stream_sync(s: Stream) bool;
+extern "c" fn zinc_cuda_wait_flag(f: *const volatile u32, s: Stream) bool;
 extern "c" fn zinc_cuda_event_create() Event;
 extern "c" fn zinc_cuda_event_create_timed() Event;
 extern "c" fn zinc_cuda_event_elapsed(a: Event, b: Event, ms: *f32) bool;
@@ -64,9 +70,21 @@ extern "c" fn zinc_cuda_unload_module(mod: Module) void;
 extern "c" fn zinc_cuda_get_func(mod: Module, name: [*:0]const u8) Func;
 extern "c" fn zinc_cuda_launch(fn_ptr: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
 
-pub const Backend = struct {
+/// Called when an allocation is refused, with its size; true: VRAM was given back, retry.
+pub var oom_hook: ?*const fn (bytes: usize) bool = null;
+
+/// Apple GPUs run the Metal HAL (metal.zig); everything else the CUDA one below.
+pub const metal = @import("builtin").os.tag.isDarwin();
+pub const Backend = if (metal) @import("metal.zig").Backend else Cuda;
+
+const Cuda = struct {
     pub fn init(ordinal: c_int) bool {
-        return zinc_cuda_init(ordinal);
+        const kit = @import("../testkit.zig"); // tests: the tier may hide the GPU; VRAM budget
+        const t = @import("builtin").is_test;
+        if (t and !kit.gpuAllowed()) return false;
+        const ok = zinc_cuda_init(ordinal) and (!t or kit.vramOk());
+        if (t and !ok) kit.gpuRefused();
+        return ok;
     }
     pub fn deviceCount() c_int {
         return zinc_cuda_device_count();
@@ -86,9 +104,34 @@ pub const Backend = struct {
         var t: u64 = 0;
         return if (zinc_cuda_mem_info(&f, &t)) .{ .free = f, .total = t } else null;
     }
+    /// On a refusal `oom_hook` may give VRAM back (xadapt.zig); then one retry.
     pub fn alloc(bytes: usize) !DevPtr {
         const p = zinc_cuda_buf_alloc(bytes);
+        if (p != 0) return p;
+        if (oom_hook) |h| if (h(bytes)) {
+            const q = zinc_cuda_buf_alloc(bytes);
+            if (q != 0) return q;
+        };
+        return error.GpuOom;
+    }
+    /// Virtual memory (xslab.zig): slab granularity, 0 if unsupported.
+    pub fn vmmGranularity() usize {
+        return zinc_cuda_vmm_granularity();
+    }
+    pub fn vaReserve(bytes: usize) !DevPtr {
+        const p = zinc_cuda_va_reserve(bytes);
         return if (p != 0) p else error.GpuOom;
+    }
+    pub fn vaFree(p: DevPtr, bytes: usize) void {
+        zinc_cuda_va_free(p, bytes);
+    }
+    /// Back [p, p + bytes) with VRAM: its handle.
+    pub fn vmmMap(p: DevPtr, bytes: usize) !u64 {
+        const h = zinc_cuda_vmm_map(p, bytes);
+        return if (h != 0) h else error.GpuOom;
+    }
+    pub fn vmmUnmap(p: DevPtr, bytes: usize, h: u64) void {
+        zinc_cuda_vmm_unmap(p, bytes, h);
     }
     pub fn free(ptr: DevPtr) void {
         zinc_cuda_buf_free(ptr);
@@ -111,6 +154,10 @@ pub const Backend = struct {
     }
     pub fn syncStream(s: Stream) !void {
         if (!zinc_cuda_stream_sync(s)) return error.GpuSyncFailed;
+    }
+    /// Wait for a kernel on s to set f (mapped host memory).
+    pub fn waitFlag(f: *const volatile u32, s: Stream) !void {
+        if (!zinc_cuda_wait_flag(f, s)) return error.GpuSyncFailed;
     }
     pub fn createEvent() Event {
         return zinc_cuda_event_create();
@@ -222,7 +269,7 @@ const ptx_vec_add: [:0]const u8 =
 ;
 
 test "M5 HAL: live CUDA Driver API, zero-copy host ring, and sm_86 PTX kernel execution" {
-    if (!Backend.init(0)) return error.SkipZigTest;
+    if (metal or !Backend.init(0)) return error.SkipZigTest;
     defer Backend.shutdown();
 
     const info = Backend.info() orelse return error.TestUnexpectedResult;
@@ -275,7 +322,7 @@ test "M5 HAL: live CUDA Driver API, zero-copy host ring, and sm_86 PTX kernel ex
 }
 
 test "another thread can use the GPU (serve answers on connection threads)" {
-    if (!Backend.init(0)) return error.SkipZigTest;
+    if (metal or !Backend.init(0)) return error.SkipZigTest;
     const T = struct {
         fn run(ok: *bool) void {
             const p = Backend.alloc(1 << 20) catch return;
@@ -290,7 +337,7 @@ test "another thread can use the GPU (serve answers on connection threads)" {
 }
 
 test "a thread's first GPU call can be a device copy" {
-    if (!Backend.init(0)) return error.SkipZigTest;
+    if (metal or !Backend.init(0)) return error.SkipZigTest;
     const p = try Backend.alloc(4096);
     defer Backend.free(p);
     const T = struct {
@@ -303,4 +350,8 @@ test "a thread's first GPU call can be a device copy" {
     const th = try std.Thread.spawn(.{}, T.run, .{ p, &ok });
     th.join();
     try std.testing.expect(ok);
+}
+
+test {
+    _ = @import("metal.zig");
 }

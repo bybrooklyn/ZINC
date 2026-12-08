@@ -1,0 +1,288 @@
+//! k_pf_attend against the CPU's attention (attn.attend, gated) at the real shape.
+const std = @import("std");
+const testing = std.testing;
+const attn = @import("attn.zig");
+const Gpu = @import("gpu.zig").Gpu;
+const Config = @import("config.zig").Config;
+const PfAttn = @import("pf_attn.zig").PfAttn;
+const sigmoid = @import("math.zig").sigmoid;
+const f32ToBf16 = @import("../pack/safetensors.zig").f32ToBf16;
+
+test "GPU prefill attention matches the CPU's, real shape, groups and open tails" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var c: Config = undefined;
+    c.num_heads = 16;
+    c.num_kv_heads = 2;
+    c.head_dim = 256;
+    c.idx_heads = 4;
+    c.idx_group = 4;
+    c.idx_budget = 2048;
+    c.idx_head_dim = 128;
+    c.rotary_dim = 64;
+    c.rms_norm_eps = 1e-6;
+    c.layer_kinds = &.{ .linear_attention, .indexed_attention };
+    const kb: usize = 512;
+    const qd = 16 * 256;
+    const p0 = 2995; // past the budget: 512 groups; tails of 0-3 tokens
+    const n = 37;
+    var prng = std.Random.DefaultPrng.init(11);
+    const r = prng.random();
+    var tail: [128]f32 = undefined;
+    var as = attn.AttnState.init(&c, &tail);
+    defer as.deinit(gpa);
+    var row: [512]u16 = undefined;
+    for (0..p0 + n) |t| for ([_]*@import("../kv/pages.zig").Rows{ &as.k, &as.v }) |rows| {
+        for (&row) |*v| v.* = f32ToBf16(r.floatNorm(f32));
+        @memcpy(try rows.put(gpa, t), std.mem.sliceAsBytes(&row));
+    };
+    const q = try gpa.alloc(f32, 2 * n * qd);
+    defer gpa.free(q);
+    for (q) |*v| v.* = r.floatNorm(f32) * 0.2;
+    const sel = try gpa.alloc(u32, n * kb);
+    defer gpa.free(sel);
+    for (0..n) |t| for (sel[t * kb ..][0..kb], 0..) |*s, i| {
+        s.* = @intCast((i * 7 + t) % ((p0 + t + 1) / 4)); // distinct, closed groups
+    };
+    const x = (try PfAttn.init(gpa, gpu, &c, p0 + n, n)) orelse return error.SkipZigTest;
+    defer x.deinit();
+    const out = try gpu.allocF32(n * qd);
+    defer gpu.freeDev(out);
+    // two calls: the second chunk's rows go up after the first's
+    try x.run(1, &as, p0 - 9, 9, q, sel, out);
+    const got1 = try gpa.alloc(f32, 9 * qd);
+    defer gpa.free(got1);
+    try gpu.get(got1, out);
+    try x.run(1, &as, p0, n, q, sel, out);
+    const got = try gpa.alloc(f32, n * qd);
+    defer gpa.free(got);
+    try gpu.get(got, out);
+    const w = try gpa.alloc(f32, 16 * (kb * 4 + 4));
+    defer gpa.free(w);
+    var want: [qd]f32 = undefined;
+    const kv = attn.Paged(u16).of(&as.k, &as.v, 2, 256);
+    var worst: f32 = 0;
+    for (0..n) |t| {
+        const n_tok = p0 + t + 1;
+        const ns: usize = @min(n_tok / 4, kb);
+        const ts = n_tok / 4 * 4;
+        const n_vis = ns * 4 + n_tok - ts;
+        attn.attend(attn.Paged(u16), kv, &c, null, sel[t * kb ..][0..ns], n_tok, ts, q[t * qd ..][0..qd], w[0 .. 16 * n_vis], n_vis, &want);
+        for (want, got[t * qd ..][0..qd], q[(n + t) * qd ..][0..qd]) |a, b, g| worst = @max(worst, @abs(a * sigmoid(g) - b));
+    }
+    // F16 Q, P, K and V on the tensor cores; F32 dots otherwise
+    if (x.ftc != null) std.debug.print("TC prefill attention vs the CPU's: worst {e:.2}\n", .{worst});
+    try testing.expect(worst < @as(f32, if (x.ftc != null) 2e-4 else 1e-5));
+    // in two parts (prefill_dev.attnParts): the same floats
+    const parts = try gpa.alloc(f32, n * qd);
+    defer gpa.free(parts);
+    @memset(parts, 0);
+    try gpu.put(out, parts);
+    try x.kvUp(1, &as, p0, n);
+    const h = 20;
+    try x.attend(1, p0, h, q[0 .. h * qd], q[n * qd ..][0 .. h * qd], sel, out, 0);
+    try x.attend(1, p0 + h, n - h, q[h * qd .. n * qd], q[(n + h) * qd ..][0 .. (n - h) * qd], sel[h * kb ..], out, h);
+    try gpu.get(parts, out);
+    try testing.expectEqualSlices(f32, got, parts);
+    try testing.expect(!gpu.failed);
+}
+
+test "GPU selection picks the CPU's groups, across the budget and in short passes" {
+    const gpa = testing.allocator;
+    const indexer = @import("indexer.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var c: Config = undefined;
+    c.num_heads = 16;
+    c.num_kv_heads = 2;
+    c.head_dim = 256;
+    c.idx_heads = 4;
+    c.idx_group = 4;
+    c.idx_budget = 2048;
+    c.idx_head_dim = 128;
+    c.rotary_dim = 64;
+    c.rms_norm_eps = 1e-6;
+    c.layer_kinds = &.{.indexed_attention};
+    const kb = 512;
+    const D = 128;
+    const idn = 5 * D;
+    var prng = std.Random.DefaultPrng.init(12);
+    const r = prng.random();
+    var tail: [D]f32 = undefined;
+    var as = attn.AttnState.init(&c, &tail);
+    defer as.deinit(gpa);
+    const n = 300;
+    const iq = try gpa.alloc(f32, n * idn);
+    defer gpa.free(iq);
+    for (iq) |*v| v.* = r.floatNorm(f32);
+    const want = try gpa.alloc(u32, n * kb);
+    defer gpa.free(want);
+    const got = try gpa.alloc(u32, n * kb);
+    defer gpa.free(got);
+    const x = (try PfAttn.init(gpa, gpu, &c, 4096, n)) orelse return error.SkipZigTest;
+    defer x.deinit();
+    var key: [D]f32 = undefined;
+    // 1900: the chunk crosses the budget (512 groups at token 148); then a later chunk in
+    // passes of 64 tokens, its first groups already up
+    for ([_]usize{ 1900, 3500 }, [_]usize{ n, 64 }) |p0, sub| {
+        while (as.groups.len < (p0 + n) / 4) {
+            for (&key) |*v| v.* = r.floatNorm(f32);
+            @memcpy(try as.groups.put(gpa, as.groups.len), std.mem.sliceAsBytes(&key));
+        }
+        x.tsub = sub;
+        try x.select(0, &as, p0, n, iq);
+        try gpu.get(@as([]f32, @ptrCast(got)), x.sd);
+        try indexer.selectChunk(null, gpa, iq, idn, .of(&as.groups, D), 4, D, p0, n, 4, kb, want);
+        for (0..n) |t| {
+            const ns = @min((p0 + t + 1) / 4, kb);
+            try testing.expectEqualSlices(u32, want[t * kb ..][0..ns], got[t * kb ..][0..ns]);
+        }
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "resident prefill in 1024-, 2048- and 4096-token chunks matches the CPU prefill (tiny model)" {
+    const gpa = testing.allocator;
+    const mz = @import("model.zig");
+    const tiny = @import("testdata.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try mz.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try mz.offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const toks = try gpa.alloc(u32, 4200);
+    defer gpa.free(toks);
+    var prng = std.Random.DefaultPrng.init(3);
+    for (toks) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var cpu = try mz.State.init(gpa, &model);
+    defer cpu.deinit();
+    const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
+    defer gpa.free(want);
+    for ([_]usize{ 1024, 2048, 4096 }) |chunk| {
+        var g = try mz.State.init(gpa, &model);
+        defer g.deinit();
+        g.gpu = gpu;
+        g.trunk = dev;
+        g.prefill_chunk = chunk;
+        const got = (try model.prefill(&g, toks, true, null)).?;
+        for (want, got) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "a prompt fed in slices keeps attention's device K/V; rows changed under it go up again" {
+    const gpa = testing.allocator;
+    const mz = @import("model.zig");
+    const tiny = @import("testdata.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try mz.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try mz.offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const V: u32 = @intCast(model.cfg.vocab_size);
+    const toks = try gpa.alloc(u32, 400);
+    defer gpa.free(toks);
+    var prng = std.Random.DefaultPrng.init(5);
+    for (toks) |*t| t.* = prng.random().uintLessThan(u32, V);
+    var cpu = try mz.State.init(gpa, &model);
+    defer cpu.deinit();
+    const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
+    defer gpa.free(want);
+    var g = try mz.State.init(gpa, &model);
+    defer g.deinit();
+    g.gpu = gpu;
+    g.trunk = dev;
+    g.prefill_chunk = 100;
+    for (0..2) |round| {
+        // slices: the copy stays between them, given back after the last
+        const kept0 = PfAttn.kept;
+        var at: usize = 0;
+        var got: ?[]const f32 = null;
+        while (at < toks.len) : (at += 100) {
+            g.pf_ahead = toks.len - at - 100;
+            got = try model.prefill(&g, toks[at..][0..100], at + 100 == toks.len, null);
+            try testing.expectEqual(g.pf_ahead > 0, dev.pfa != null);
+        }
+        try testing.expectEqual(kept0 + 3, PfAttn.kept);
+        for (want, got.?) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+        if (round == 1) break;
+        // a wrong 200 tokens kept, then the right ones stepped in under the copy
+        g.reset(&model);
+        const bad = try gpa.dupe(u32, toks[0..200]);
+        defer gpa.free(bad);
+        for (bad[100..]) |*t| t.* = (t.* + 1) % V;
+        g.pf_ahead = 200;
+        _ = try model.prefill(&g, bad, false, null);
+        g.reset(&model);
+        for (toks[0..200]) |t| _ = try model.prefill(&g, &.{t}, false, null);
+        g.pf_ahead = 0;
+        const got2 = (try model.prefill(&g, toks[200..], true, null)).?;
+        for (want, got2) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
+        g.reset(&model);
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "qprep: q's norm and rope on the GPU equal attn.prep's to the bit, gates copied" {
+    const gpa = testing.allocator;
+    const math = @import("math.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var c: Config = undefined;
+    c.num_heads = 16;
+    c.num_kv_heads = 2;
+    c.head_dim = 256;
+    c.idx_heads = 4;
+    c.idx_group = 4;
+    c.idx_budget = 2048;
+    c.idx_head_dim = 128;
+    c.rotary_dim = 64;
+    c.rms_norm_eps = 1e-6;
+    c.layer_kinds = &.{.indexed_attention};
+    const n = 5;
+    const qd = 16 * 256;
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    const qg = try gpa.alloc(f32, n * 2 * qd);
+    defer gpa.free(qg);
+    for (qg) |*v| v.* = r.floatNorm(f32);
+    var norm: [256]f32 = undefined;
+    for (&norm) |*v| v.* = 1 + 0.1 * r.floatNorm(f32);
+    var tab: [n * 64]f32 = undefined;
+    for (0..n) |t| for (0..32) |i| {
+        const a = @as(f32, @floatFromInt(t + 3)) * @exp(-0.3 * @as(f32, @floatFromInt(i)));
+        tab[t * 64 + i] = @cos(a);
+        tab[t * 64 + 32 + i] = @sin(a);
+    };
+    const x = (try PfAttn.init(gpa, gpu, &c, 64, n)) orelse return error.SkipZigTest;
+    defer x.deinit();
+    const dq = try gpu.allocF32(n * 2 * qd);
+    defer gpu.freeDev(dq);
+    try gpu.put(dq, qg);
+    try x.qprep(dq, &norm, &tab, n);
+    const got = try gpa.alloc(f32, 2 * n * qd);
+    defer gpa.free(got);
+    try gpu.get(got, x.qd); // queries [n_cap][q_dim], then gates (n_cap = n)
+    for (0..n) |t| for (0..16) |h| {
+        var want: [256]f32 = undefined;
+        const src = qg[(t * 16 + h) * 512 ..];
+        @memcpy(&want, src[0..256]);
+        math.rmsNorm(&want, &norm, 1e-6);
+        math.rotate(want[0..64], tab[t * 64 ..][0..32], tab[t * 64 + 32 ..][0..32]);
+        const o = (t * 16 + h) * 256;
+        try testing.expectEqualSlices(f32, &want, got[o..][0..256]);
+        try testing.expectEqualSlices(f32, src[256..512], got[n * qd + o ..][0..256]);
+    };
+    try testing.expect(!gpu.failed);
+}

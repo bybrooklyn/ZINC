@@ -1,11 +1,16 @@
-//! ZINC_GPU_PROF=1: time every kernel with CUDA events (graphs off) and print totals per
-//! kernel and grid width (the width tells matrices apart) when the GPU closes.
+//! ZINC_GPU_PROF=1: time every kernel with CUDA events (graphs off; each run of launches
+//! queued behind a short spin, so none waits on the host) and print totals per kernel and
+//! grid width (the width tells matrices apart) when the GPU closes. ZINC_GPU_PROF=2: graphs
+//! stay on and each graph segment is timed whole (waited on by a copy, or beside the CPU).
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 
 const a = std.heap.c_allocator;
 pub var on = false;
+pub var segs = false;
+/// A spin is queued ahead of this run of launches (cleared at each segment's end).
+pub var primed = false;
 var names: std.AutoHashMapUnmanaged(hal.Func, [*:0]const u8) = .empty;
 const Tot = struct { ms: f64 = 0, n: u64 = 0 };
 var tot: std.StringHashMapUnmanaged(Tot) = .empty;
@@ -14,7 +19,9 @@ var pend: std.ArrayList(Rec) = .empty;
 var spare: std.ArrayList(hal.Event) = .empty;
 
 pub fn init() void {
-    on = if (std.c.getenv("ZINC_GPU_PROF")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    const v = if (std.c.getenv("ZINC_GPU_PROF")) |x| std.mem.span(x) else "";
+    on = std.mem.eql(u8, v, "1");
+    segs = std.mem.eql(u8, v, "2");
 }
 
 var next_shape: ?[2]usize = null;
@@ -25,7 +32,7 @@ pub fn shape(rows: usize, cols: usize) void {
 }
 
 pub fn name(f: hal.Func, n: [*:0]const u8) void {
-    if (on) names.put(a, f, n) catch {};
+    names.put(a, f, n) catch {};
 }
 
 fn ev() hal.Event {
@@ -42,6 +49,20 @@ pub fn before(f: hal.Func, grid: [3]u32, s: hal.Stream) ?Rec {
     const r: Rec = .{ .key = key, .s = ev(), .e = ev() };
     B.recordEvent(r.s, s) catch return null;
     return r;
+}
+
+/// Around a graph segment's launch (ZINC_GPU_PROF=2).
+pub fn segBefore(s: hal.Stream) ?Rec {
+    const r: Rec = .{ .key = "", .s = ev(), .e = ev() };
+    B.recordEvent(r.s, s) catch return null;
+    return r;
+}
+
+pub fn segAfter(r: ?Rec, waited: bool, s: hal.Stream) void {
+    var rec = r orelse return;
+    const k = if (waited) "graph segment, waited on" else "graph segment, beside the CPU";
+    rec.key = tot.getKey(k) orelse k;
+    after(rec, s);
 }
 
 pub fn after(r: ?Rec, s: hal.Stream) void {
@@ -83,4 +104,26 @@ pub fn report() void {
     for (rows.items[0..@min(30, rows.items.len)]) |r| {
         std.debug.print("  {d:>8.1} ms {d:>4.1}% {d:>8} calls {d:>6.1} us  {s}\n", .{ r.t.ms, 100 * r.t.ms / all, r.t.n, 1000 * r.t.ms / @as(f64, @floatFromInt(r.t.n)), r.k });
     }
+}
+
+pub const Entry = struct { k: []const u8, t: Tot };
+
+/// The totals so far, slowest first (caller frees).
+pub fn entries(al: std.mem.Allocator) ![]Entry {
+    var out = try al.alloc(Entry, tot.count());
+    var it = tot.iterator();
+    var i: usize = 0;
+    while (it.next()) |kv| : (i += 1) out[i] = .{ .k = kv.key_ptr.*, .t = kv.value_ptr.* };
+    std.mem.sort(Entry, out, {}, struct {
+        fn lt(_: void, x: Entry, y: Entry) bool {
+            return x.t.ms > y.t.ms;
+        }
+    }.lt);
+    return out;
+}
+
+/// Forget the totals (keys stay allocated).
+pub fn reset() void {
+    var it = tot.valueIterator();
+    while (it.next()) |v| v.* = .{};
 }

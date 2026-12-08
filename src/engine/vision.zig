@@ -6,6 +6,10 @@ const Checkpoint = @import("checkpoint.zig").Checkpoint;
 const Mat = @import("mat.zig").Mat;
 const mm = @import("matmat.zig");
 const Pool = @import("pool.zig").Pool;
+const Gpu = @import("gpu.zig").Gpu;
+const Hook = @import("state.zig").Hook;
+const vattn = @import("vision_attn.zig");
+const vision_gpu = @import("vision_gpu.zig");
 
 pub const VConfig = struct {
     depth: usize = 27,
@@ -46,10 +50,13 @@ pub const VConfig = struct {
     }
 };
 
-/// Patches one image may have (the attention row buffer): 2048 x 2048 pixels at 16 px.
+/// Most patches one image may have: 2048 x 2048 pixels at 16 px.
 pub const max_patches = 16384;
 
-const Block = struct {
+/// An image for encodeMany: patches as encodeWith takes them, and its output.
+pub const Img = struct { patches: []const f32, gh: usize, gw: usize, out: []f32 };
+
+pub const Block = struct {
     n1w: []f32,
     n1b: []f32,
     n2w: []f32,
@@ -138,13 +145,62 @@ pub const Vision = struct {
         return v;
     }
 
+    pub const Opts = struct {
+        pool: ?*Pool = null,
+        /// Run on this GPU when the activations fit in its free VRAM (else the CPU).
+        gpu: ?*Gpu = null,
+        /// Called after each layer of each image (keep-alives; an error stops the encode).
+        hook: ?Hook = null,
+        /// The GPU tower's weights already in VRAM.
+        resident: ?*const vision_gpu.Resident = null,
+    };
+
+    pub const Path = enum { cpu, gpu };
+
+    pub fn encode(v: *const Vision, a: std.mem.Allocator, pool: ?*Pool, patches: []const f32, gh: usize, gw: usize, out: []f32) !void {
+        _ = try v.encodeWith(a, .{ .pool = pool }, patches, gh, gw, out);
+    }
+
     /// One image: `patches` [gh * gw][3 * P * P] in 2x2-merge-block order (as the preprocessor
     /// lays them out), gh and gw in patches (even). `out` gets [gh * gw / 4][c.out].
-    pub fn encode(v: *const Vision, a: std.mem.Allocator, pool: ?*Pool, patches: []const f32, gh: usize, gw: usize, out: []f32) !void {
+    pub fn encodeWith(v: *const Vision, a: std.mem.Allocator, o: Opts, patches: []const f32, gh: usize, gw: usize, out: []f32) !Path {
+        return v.encodeMany(a, o, &.{.{ .patches = patches, .gh = gh, .gw = gw, .out = out }});
+    }
+
+    /// Several images: one batch on the GPU when it fits, else each on the GPU or the CPU.
+    pub fn encodeMany(v: *const Vision, a: std.mem.Allocator, o: Opts, imgs: []const Img) !Path {
+        const c = v.c;
+        for (imgs) |im| if (im.gh * im.gw > max_patches or im.gh % c.merge != 0 or im.gw % c.merge != 0) return error.ImageTooLarge;
+        // the mapped weights in now, in large reads (a cold first image faults them in slowly)
+        for (v.blocks) |b| for ([_]Mat{ b.qkv, b.proj, b.fc1, b.fc2 }) |m| m.willNeed();
+        v.mfc1.willNeed();
+        v.mfc2.willNeed();
+        const g = o.gpu orelse {
+            for (imgs) |im| try v.encodeCpu(a, o, im);
+            return .cpu;
+        };
+        if (try vision_gpu.encode(v, a, g, o, imgs)) return .gpu;
+        if (imgs.len == 1) {
+            try v.encodeCpu(a, o, imgs[0]);
+            return .cpu;
+        }
+        var path: Path = .gpu;
+        for (imgs) |im| if (!try vision_gpu.encode(v, a, g, o, &.{im})) {
+            try v.encodeCpu(a, o, im);
+            path = .cpu;
+        };
+        return path;
+    }
+
+    fn encodeCpu(v: *const Vision, a: std.mem.Allocator, o: Opts, im: Img) !void {
         const c = v.c;
         const H = c.hidden;
+        const gh = im.gh;
+        const gw = im.gw;
+        const patches = im.patches;
+        const out = im.out;
         const N = gh * gw;
-        if (N > max_patches or gh % c.merge != 0 or gw % c.merge != 0) return error.ImageTooLarge;
+        const pool = o.pool;
         const x = try a.alloc(f32, N * H);
         defer a.free(x);
         const h = try a.alloc(f32, N * H);
@@ -158,56 +214,89 @@ pub const Vision = struct {
         const sin = try a.alloc(f32, N * (H / c.heads));
         defer a.free(sin);
 
-        // patch embedding plus the learned position grid resampled to this image (bilinear,
-        // corners aligned), then the 2D rope angles; both by each patch's (row, col)
-        mm.run(pool, .{ .m = v.patch_w }, N, patches, x);
-        const hd = H / c.heads;
-        const nf = hd / 4; // frequencies per axis
-        for (0..N) |i| {
-            const rc = rowCol(i, gw, c.merge);
-            const row = x[i * H ..][0..H];
-            for (row, v.patch_b) |*o, b| o.* += b;
-            addPos(v, row, rc[0], rc[1], gh, gw);
-            for (0..nf) |f| {
-                const inv = 1.0 / std.math.pow(f32, c.theta, @as(f32, @floatFromInt(2 * f)) / @as(f32, @floatFromInt(hd / 2)));
-                const ah = @as(f32, @floatFromInt(rc[0])) * inv;
-                const aw = @as(f32, @floatFromInt(rc[1])) * inv;
-                // [h freqs | w freqs] twice over the head
-                for ([_]usize{ f, nf + f, 2 * nf + f, 3 * nf + f }, [_]f32{ ah, aw, ah, aw }) |k, ang| {
-                    cos[i * hd + k] = @cos(ang);
-                    sin[i * hd + k] = @sin(ang);
-                }
-            }
-        }
-
+        v.embed(pool, patches, gh, gw, x);
+        ropeTables(c, gw, N, cos, sin);
         for (v.blocks) |*b| {
             layerNorm(x, h, b.n1w, b.n1b, H);
-            mm.run(pool, .{ .m = b.qkv }, N, h, qkv);
+            mmChunked(pool, b.qkv, N, h, qkv);
             addBias(qkv, b.qkv_b);
-            attention(pool, qkv, cos, sin, N, H, c.heads, h);
-            mm.run(pool, .{ .m = b.proj }, N, h, big[0 .. N * H]);
+            const hd = H / c.heads;
+            for (0..N) |i| for (0..2) |s| for (0..c.heads) |hh| {
+                rotateHalf(qkv[i * 3 * H + s * H + hh * hd ..][0..hd], cos[i * hd ..][0..hd], sin[i * hd ..][0..hd]);
+            };
+            try vattn.run(a, pool, qkv, N, H, c.heads, h);
+            mmChunked(pool, b.proj, N, h, big[0 .. N * H]);
             addBias(big[0 .. N * H], b.proj_b);
-            for (x, big[0 .. N * H]) |*o, d| o.* += d;
+            for (x, big[0 .. N * H]) |*e, d| e.* += d;
             layerNorm(x, h, b.n2w, b.n2b, H);
-            mm.run(pool, .{ .m = b.fc1 }, N, h, big);
+            mmChunked(pool, b.fc1, N, h, big);
             addBias(big, b.fc1_b);
             for (big) |*e| e.* = geluTanh(e.*);
-            mm.run(pool, .{ .m = b.fc2 }, N, big, h);
+            mmChunked(pool, b.fc2, N, big, h);
             addBias(h, b.fc2_b);
-            for (x, h) |*o, d| o.* += d;
+            for (x, h) |*e, d| e.* += d;
+            if (o.hook) |hk| try hk.f(hk.ctx);
         }
 
         // merger: norm each patch, then each 2x2 block's 4 patches as one vector
         layerNorm(x, h, v.mnw, v.mnb, H);
         const nm = N / (c.merge * c.merge);
         const M = H * c.merge * c.merge;
-        mm.run(pool, .{ .m = v.mfc1 }, nm, h, big[0 .. nm * M]);
+        mmChunked(pool, v.mfc1, nm, h, big[0 .. nm * M]);
         addBias(big[0 .. nm * M], v.mfc1_b);
         for (big[0 .. nm * M]) |*e| e.* = geluErf(e.*);
-        mm.run(pool, .{ .m = v.mfc2 }, nm, big[0 .. nm * M], out[0 .. nm * c.out]);
+        mmChunked(pool, v.mfc2, nm, big[0 .. nm * M], out[0 .. nm * c.out]);
         addBias(out[0 .. nm * c.out], v.mfc2_b);
     }
+
+    /// Patch embedding plus the learned position grid resampled to this image (bilinear,
+    /// corners aligned), by each patch's (row, col). x: [gh * gw][hidden].
+    pub fn embed(v: *const Vision, pool: ?*Pool, patches: []const f32, gh: usize, gw: usize, x: []f32) void {
+        const H = v.c.hidden;
+        const N = gh * gw;
+        mmChunked(pool, v.patch_w, N, patches, x);
+        for (0..N) |i| {
+            const rc = rowCol(i, gw, v.c.merge);
+            const row = x[i * H ..][0..H];
+            for (row, v.patch_b) |*e, b| e.* += b;
+            addPos(v, row, rc[0], rc[1], gh, gw);
+        }
+    }
 };
+
+/// The 2D rope angles of each patch, [N][hd]: [h freqs | w freqs] twice over the head.
+pub fn ropeTables(c: VConfig, gw: usize, N: usize, cos: []f32, sin: []f32) void {
+    const hd = c.hidden / c.heads;
+    const nf = hd / 4; // frequencies per axis
+    for (0..N) |i| {
+        const rc = rowCol(i, gw, c.merge);
+        for (0..nf) |f| {
+            const inv = ropeInv(c, f);
+            const ah = @as(f32, @floatFromInt(rc[0])) * inv;
+            const aw = @as(f32, @floatFromInt(rc[1])) * inv;
+            for ([_]usize{ f, nf + f, 2 * nf + f, 3 * nf + f }, [_]f32{ ah, aw, ah, aw }) |k, ang| {
+                cos[i * hd + k] = @cos(ang);
+                sin[i * hd + k] = @sin(ang);
+            }
+        }
+    }
+}
+
+/// Rope frequency f of an axis.
+pub fn ropeInv(c: VConfig, f: usize) f32 {
+    const hd = c.hidden / c.heads;
+    return 1.0 / std.math.pow(f32, c.theta, @as(f32, @floatFromInt(2 * f)) / @as(f32, @floatFromInt(hd / 2)));
+}
+
+/// matmat over token chunks: each chunk's activations stay in cache while every row reads them.
+fn mmChunked(pool: ?*Pool, m: Mat, n: usize, x: []const f32, y: []f32) void {
+    const step = 256;
+    var t: usize = 0;
+    while (t < n) : (t += step) {
+        const k = @min(step, n - t);
+        mm.run(pool, .{ .m = m }, k, x[t * m.cols ..][0 .. k * m.cols], y[t * m.rows ..][0 .. k * m.rows]);
+    }
+}
 
 /// Row and column of the i-th patch in merge-block order (blocks raster, then inside a block).
 pub fn rowCol(i: usize, gw: usize, m: usize) [2]usize {
@@ -275,55 +364,6 @@ fn geluErf(x: f32) f32 {
 
 extern "c" fn erf(x: f64) f64; // libc: exact, for nn.GELU() in the merger
 
-/// Full (non-causal) attention of every head over the image's patches, with the 2D rope on
-/// q and k (rotate-half over the whole head). qkv: [N][3][heads][hd]; out: [N][H].
-fn attention(pool: ?*Pool, qkv: []f32, cos: []const f32, sin: []const f32, N: usize, H: usize, heads: usize, out: []f32) void {
-    const hd = H / heads;
-    for (0..N) |i| for (0..2) |s| for (0..heads) |hh| {
-        const v = qkv[i * 3 * H + s * H + hh * hd ..][0..hd];
-        rotateHalf(v, cos[i * hd ..][0..hd], sin[i * hd ..][0..hd]);
-    };
-    const Job = struct {
-        qkv: []const f32,
-        out: []f32,
-        N: usize,
-        H: usize,
-        hd: usize,
-        heads: usize,
-        fn work(p: *anyopaque, task: usize) void {
-            const j: *@This() = @ptrCast(@alignCast(p));
-            const hh = task % j.heads;
-            const i = task / j.heads;
-            const q = j.qkv[i * 3 * j.H + hh * j.hd ..][0..j.hd];
-            const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(j.hd)));
-            var mx: f32 = -std.math.inf(f32);
-            var w: [max_patches]f32 = undefined;
-            const n = @min(j.N, w.len);
-            for (0..n) |t| {
-                const k = j.qkv[t * 3 * j.H + j.H + hh * j.hd ..][0..j.hd];
-                var d: f32 = 0;
-                for (q, k) |a, b| d += a * b;
-                w[t] = d * scale;
-                mx = @max(mx, w[t]);
-            }
-            var sum: f32 = 0;
-            for (w[0..n]) |*e| {
-                e.* = @exp(e.* - mx);
-                sum += e.*;
-            }
-            const o = j.out[i * j.H + hh * j.hd ..][0..j.hd];
-            @memset(o, 0);
-            for (0..n) |t| {
-                const vv = j.qkv[t * 3 * j.H + 2 * j.H + hh * j.hd ..][0..j.hd];
-                const wt = w[t] / sum;
-                for (o, vv) |*oo, e| oo.* += wt * e;
-            }
-        }
-    };
-    var job: Job = .{ .qkv = qkv, .out = out, .N = N, .H = H, .hd = hd, .heads = heads };
-    if (pool) |p| p.run(N * heads, &job, Job.work) else for (0..N * heads) |t| Job.work(&job, t);
-}
-
 fn rotateHalf(v: []f32, cos: []const f32, sin: []const f32) void {
     const half = v.len / 2;
     for (0..half) |k| {
@@ -344,52 +384,11 @@ test "a tiny random encoder runs, is finite, and gives the same with and without
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var prng = std.Random.DefaultPrng.init(9);
-    const rnd = prng.random();
     const c: VConfig = .{ .depth = 2, .hidden = 8, .heads = 2, .inter = 12, .out = 6, .patch = 2, .merge = 2, .pos_side = 3 };
-    const R = struct {
-        fn v(al: std.mem.Allocator, r: std.Random, n: usize) ![]f32 {
-            const x = try al.alloc(f32, n);
-            for (x) |*e| e.* = r.floatNorm(f32) * 0.3;
-            return x;
-        }
-        fn m(al: std.mem.Allocator, r: std.Random, rows: usize, cols: usize) !Mat {
-            return .{ .enc = .f32, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(try v(al, r, rows * cols)) };
-        }
-    };
-    const H = c.hidden;
-    const M = H * 4;
-    const blocks = try a.alloc(Block, c.depth);
-    for (blocks) |*b| b.* = .{
-        .n1w = try R.v(a, rnd, H),
-        .n1b = try R.v(a, rnd, H),
-        .n2w = try R.v(a, rnd, H),
-        .n2b = try R.v(a, rnd, H),
-        .qkv = try R.m(a, rnd, 3 * H, H),
-        .qkv_b = try R.v(a, rnd, 3 * H),
-        .proj = try R.m(a, rnd, H, H),
-        .proj_b = try R.v(a, rnd, H),
-        .fc1 = try R.m(a, rnd, c.inter, H),
-        .fc1_b = try R.v(a, rnd, c.inter),
-        .fc2 = try R.m(a, rnd, H, c.inter),
-        .fc2_b = try R.v(a, rnd, H),
-    };
-    const v: Vision = .{
-        .c = c,
-        .patch_w = try R.m(a, rnd, H, c.patchDim()),
-        .patch_b = try R.v(a, rnd, H),
-        .pos = try R.v(a, rnd, 9 * H),
-        .blocks = blocks,
-        .mnw = try R.v(a, rnd, H),
-        .mnb = try R.v(a, rnd, H),
-        .mfc1 = try R.m(a, rnd, M, M),
-        .mfc1_b = try R.v(a, rnd, M),
-        .mfc2 = try R.m(a, rnd, c.out, M),
-        .mfc2_b = try R.v(a, rnd, c.out),
-    };
+    const v = try @import("vision_rand.zig").make(a, 9, c, .f32, false);
     const gh = 4;
     const gw = 6;
-    const px = try R.v(a, rnd, gh * gw * c.patchDim());
+    const px = try @import("vision_rand.zig").patches(a, 1, c, gh, gw);
     const o1 = try a.alloc(f32, gh * gw / 4 * c.out);
     const o2 = try a.alloc(f32, o1.len);
     try v.encode(a, null, px, gh, gw, o1);

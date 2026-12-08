@@ -1,6 +1,7 @@
 //! Request stop sequences: text is released only once it cannot be the start of a stop
 //! string, and generation ends at the first match (the stop string itself is not sent).
 const std = @import("std");
+const Tokenizer = @import("../tok/bpe.zig").Tokenizer;
 
 pub const max_stops = 8;
 
@@ -54,6 +55,31 @@ pub const StopFilter = struct {
     /// What is still held when generation ends without a match.
     pub fn rest(f: *const StopFilter) []const u8 {
         return if (f.hit != null) "" else f.held.items;
+    }
+};
+
+/// A stream's stop strings watched token by token, as the client's StopFilter sees them
+/// (the scheduler's own copy: it ends the stream at the match, before feeding past it).
+pub const Watch = struct {
+    tok: ?*const Tokenizer = null,
+    filt: StopFilter = .{ .stops = &.{} },
+    text: std.ArrayList(u8) = .empty,
+    safe: std.ArrayList(u8) = .empty,
+
+    /// Whether id's text completes a stop string (each id once, in order).
+    pub fn hit(w: *Watch, a: std.mem.Allocator, id: u32) !bool {
+        const tok = w.tok orelse return false;
+        if (w.filt.stops.len == 0 or w.filt.hit != null) return w.filt.hit != null;
+        w.text.clearRetainingCapacity();
+        try tok.appendDecodedToken(a, &w.text, id);
+        try w.filt.push(a, w.text.items, &w.safe);
+        return w.filt.hit != null;
+    }
+
+    pub fn deinit(w: *Watch, a: std.mem.Allocator) void {
+        w.filt.deinit(a);
+        w.text.deinit(a);
+        w.safe.deinit(a);
     }
 };
 

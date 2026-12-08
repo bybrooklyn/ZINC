@@ -58,8 +58,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, model: 
     const H = c.hidden_size;
     const I = c.moe_inter;
     const G = 128;
-    // the largest projection at 8 bits (gate_up: 2I x H; down: H x I)
-    const data = try gpa.alignedAlloc(u8, .@"64", E * 2 * I * H + 64);
+    const data = try gpa.alignedAlloc(u8, .@"64", dataBytes(E, H, I) + 64);
     defer gpa.free(data);
     const scales = try gpa.alloc(u16, E * 2 * I * H / G);
     defer gpa.free(scales);
@@ -93,6 +92,27 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, model: 
     try out.print("wrote {s}\n", .{path});
     try out.flush();
     return 0;
+}
+
+/// One projection of every expert at the widest format lower() gives (both are 2IH weights).
+pub fn dataBytes(E: usize, H: usize, I: usize) usize {
+    var tb: usize = 0;
+    for (Kind.all) |k| if (lower(k)) |t| {
+        tb = @max(tb, t.tileBytes());
+    };
+    return E * (2 * I / 8) * (H / 128) * tb;
+}
+
+test "dataBytes is the largest lowered projection, not twice it" {
+    const E = 8;
+    const H = 256;
+    const I = 384;
+    var most: usize = 0;
+    for (Kind.all) |k| if (lower(k)) |t| for ([_][2]usize{ .{ 2 * I, H }, .{ H, I } }) |rc| {
+        most = @max(most, E * rc[0] / 8 * (rc[1] / 128) * t.tileBytes());
+    };
+    try std.testing.expectEqual(most, dataBytes(E, H, I));
+    try std.testing.expectEqual(@as(usize, E * 2 * I * H / 2), most); // q4: half a byte a weight
 }
 
 /// The header and 64 spans of 4 KiB spread over the file.

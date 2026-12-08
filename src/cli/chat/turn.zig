@@ -10,6 +10,7 @@ const sampler = @import("../../tok/sampler.zig");
 const sd = @import("../../tok/stream_decoder.zig");
 const Convo = @import("convo.zig").Convo;
 const text = @import("text.zig");
+const shutdown = @import("../../sys/shutdown.zig");
 
 /// Where the reply goes as it arrives.
 pub const Sink = struct {
@@ -18,6 +19,8 @@ pub const Sink = struct {
     text: *const fn (*anyopaque, []const u8) anyerror!void,
     /// true: stop at this token (Ctrl+C)
     stop: *const fn (*anyopaque) bool,
+    /// prompt tokens read so far, of the total
+    progress: ?*const fn (*anyopaque, usize, usize) void = null,
 };
 
 pub const Stats = struct {
@@ -93,6 +96,14 @@ pub const Engine = struct {
         e.marks.clearRetainingCapacity();
     }
 
+    pub fn limit(e: *const Engine) usize {
+        return e.session.max_context;
+    }
+
+    pub fn hasVision(e: *const Engine) bool {
+        return e.vision != null;
+    }
+
     /// Bytes the saved states copy (recurrent state; KV pages are shared).
     pub fn markBytes(e: *const Engine) usize {
         var n: usize = 0;
@@ -104,9 +115,12 @@ pub const Engine = struct {
         var arena_state = std.heap.ArenaAllocator.init(e.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        engine.ttft.begin();
+        const t_tok = engine.ttft.now();
         const body = try convo.toJson(arena);
         const p = try chat.encode(arena, .openai, body, .{ .ascii_only = e.ascii_only });
         var ids = try e.tok.encodeSegments(arena, p.segments);
+        engine.ttft.add(.tokenize, t_tok);
         const images = try e.expandImages(arena, &ids, p.images);
         const s = e.session;
         if (ids.len >= s.max_context) return error.ContextTooLong;
@@ -123,7 +137,16 @@ pub const Engine = struct {
         s.generation_usage = &usage;
         defer s.generation_usage = null;
         const im_end = e.tok.special_to_id.get("<|im_end|>");
-        const n = try s.generateStream(arena, ids, e.max_tokens, im_end, e.params, &g, Gen.onToken);
+        // SIGINT / SIGTERM stop the reply too (a prefill between chunks)
+        const was = shutdown.active();
+        shutdown.install() catch {};
+        defer if (!was) shutdown.uninstall();
+        if (sink.progress) |f| f(sink.ctx, 0, ids.len);
+        g.total = ids.len;
+        s.st.chunk_hook = .{ .ctx = &g, .f = Gen.onChunk };
+        defer s.st.chunk_hook = null;
+        const n = s.generateStream(arena, ids, e.max_tokens, im_end, e.params, &g, Gen.onToken) catch |err|
+            if (err == error.ClientDisconnected and g.stopped) 0 else return err; // Ctrl+C in the prefill
         try g.dec.flush(&g, Gen.onEvent);
         e.takeMark();
         e.last = .{
@@ -150,9 +173,23 @@ pub const Engine = struct {
         think: std.ArrayList(u8) = .empty,
         buf: std.ArrayList(u8) = .empty,
         stopped: bool = false,
+        total: usize = 0,
+
+        /// After each prefill chunk: progress, and with more to read Ctrl+C stops (the
+        /// chunks done are kept).
+        fn onChunk(ctx: *anyopaque) anyerror!void {
+            const g: *Gen = @ptrCast(@alignCast(ctx));
+            const pos = g.e.session.st.pos;
+            if (g.sink.progress) |f| f(g.sink.ctx, pos, g.total);
+            if (pos < g.total and (shutdown.requested() or g.sink.stop(g.sink.ctx))) {
+                g.stopped = true;
+                return error.ClientDisconnected;
+            }
+        }
 
         fn onToken(g: *Gen, id: u32) !void {
-            if (g.sink.stop(g.sink.ctx)) {
+            g.e.session.st.chunk_hook = null; // the prefill is over
+            if (shutdown.requested() or g.sink.stop(g.sink.ctx)) {
                 g.stopped = true;
                 return error.StopSequence; // a normal end: the reply so far stays
             }

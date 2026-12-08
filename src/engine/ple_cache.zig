@@ -1,9 +1,10 @@
 //! Resident cache of PLE n-gram rows, as stored (BF16 or a row codec's bytes), keyed by
 //! global row id. 8-way set associative, a spin lock and a clock hand a set. Memory is
-//! anonymous, committed a 4 KB page at a time as slots fill, up to the budget.
+//! anonymous, committed a 4 KB page at a time as slots fill, up to the budget. Slots are
+//! laid out way by way, so `setWays` can give the top ways' pages back (the governor).
 const std = @import("std");
 
-const ways = 8;
+pub const ways = 8;
 const ref_bit: u64 = 1 << 63;
 
 const Set = struct {
@@ -29,11 +30,12 @@ const Set = struct {
 
 pub const RowCache = struct {
     sets: []Set,
-    data: []align(std.heap.page_size_min) u8, // [sets * ways * row_bytes]
+    data: []align(std.heap.page_size_min) u8, // [ways][sets][row_bytes]
     row_bytes: usize,
     src: usize, // identifies the table the rows came from (ple.cacheSrc)
     hits: std.atomic.Value(u64) = .init(0),
     misses: std.atomic.Value(u64) = .init(0),
+    live: std.atomic.Value(u32) = .init(ways), // ways in use, 0..ways
 
     /// A cache of at most `budget` bytes of `row_bytes` rows; null if it holds no set.
     pub fn create(budget: usize, row_bytes: usize, src: usize) !?*RowCache {
@@ -65,7 +67,7 @@ pub const RowCache = struct {
     fn anon(len: usize) ![]align(std.heap.page_size_min) u8 {
         const m = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
         // 4 KB pages: random sets would commit 2 MB pages at once (THP "always")
-        std.posix.madvise(m.ptr, m.len, std.posix.MADV.NOHUGEPAGE) catch {};
+        @import("../sys/os.zig").adviseLinux(m.ptr, m.len, "NOHUGEPAGE");
         return m;
     }
 
@@ -75,7 +77,21 @@ pub const RowCache = struct {
     }
 
     fn slot(c: *const RowCache, si: usize, w: usize) []u8 {
-        return c.data[(si * ways + w) * c.row_bytes ..][0..c.row_bytes];
+        return c.data[(w * c.sets.len + si) * c.row_bytes ..][0..c.row_bytes];
+    }
+
+    /// Use `n` ways a set (0: cache nothing). Shrinking forgets the rows past `n` and gives
+    /// their pages back; growing commits pages again as rows land.
+    pub fn setWays(c: *RowCache, n: u32) void {
+        const k = @min(n, ways);
+        c.live.store(k, .release); // a put reads it under its set's lock
+        for (c.sets) |*s| {
+            s.acquire();
+            for (k..ways) |w| s.tags[w] = 0;
+            s.release();
+        }
+        const from = std.mem.alignForward(usize, k * c.sets.len * c.row_bytes, std.heap.page_size_min);
+        if (from < c.data.len) std.posix.madvise(@alignCast(c.data.ptr + from), c.data.len - from, std.posix.MADV.DONTNEED) catch {};
     }
 
     /// Row r into out (row_bytes); false if not cached.
@@ -109,10 +125,11 @@ pub const RowCache = struct {
         const s = &c.sets[si];
         s.acquire();
         defer s.release();
-        if (s.find(tag) != null) return;
+        const live = c.live.load(.acquire);
+        if (live == 0 or s.find(tag) != null) return;
         const w = while (true) {
-            const h = s.hand;
-            s.hand = (h + 1) % ways;
+            const h = s.hand % live;
+            s.hand = (h + 1) % live;
             if (s.tags[h] & ref_bit == 0) break h;
             s.tags[h] &= ~ref_bit;
         };
@@ -146,4 +163,43 @@ test "rows come back as put; a tiny cache evicts" {
         try t.expect(c.has(keep));
     };
     try t.expect((try RowCache.create(10, 4, 0)) == null);
+}
+
+test "fewer ways: rows past them go, the rest stay, and it grows back" {
+    const t = std.testing;
+    const rb = 4096; // a page a row, so dropped ways free whole pages
+    const c = (try RowCache.create(4 * (ways * rb + @sizeOf(Set)), rb, 0)).?;
+    defer c.destroy();
+    var row: [rb]u8 = undefined;
+    var buf: [rb]u8 = undefined;
+    for (0..200) |r| {
+        @memset(&row, @truncate(r));
+        c.put(r, &row);
+    }
+    c.setWays(2);
+    var n: usize = 0;
+    for (0..200) |r| if (c.get(r, &buf)) {
+        n += 1;
+        try t.expectEqual(@as(u8, @truncate(r)), buf[0]);
+        try t.expectEqual(@as(u8, @truncate(r)), buf[rb - 1]);
+    };
+    try t.expectEqual(2 * c.sets.len, n);
+    for (200..400) |r| c.put(r, &row); // only the live ways fill
+    n = 0;
+    for (0..400) |r| n += @intFromBool(c.has(r));
+    try t.expectEqual(2 * c.sets.len, n);
+    c.setWays(0);
+    c.put(1, &row);
+    try t.expect(!c.has(1));
+    c.setWays(ways);
+    for (0..400) |r| {
+        @memset(&row, @truncate(r));
+        c.put(r, &row);
+    }
+    n = 0;
+    for (0..400) |r| if (c.get(r, &buf)) {
+        n += 1;
+        try t.expectEqual(@as(u8, @truncate(r)), buf[rb - 1]);
+    };
+    try t.expectEqual(ways * c.sets.len, n);
 }

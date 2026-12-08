@@ -1,4 +1,5 @@
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
 const gpu_opt = @import("gpu_opt.zig");
@@ -6,7 +7,7 @@ const bpe = @import("../tok/bpe.zig");
 
 const usage =
     \\usage: zn kld --model DIR --text FILE --save REF [--experts FILE] [--tokens N] [--batch N] [--threads N] [--gpu auto|off|N]
-    \\       zn kld --model DIR --experts FILE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
+    \\       zn kld --model DIR --experts FILE --ref REF [--json OUT] [--batch N] [--threads N] [--gpu auto|off|N]
     \\       zn kld --model PACKAGE --ref REF [--batch N] [--threads N] [--gpu auto|off|N]
     \\       zn kld --model DIR --experts FILE.q4zb --ref REF --xsens OUT [--xsens-layers A-B] [--batch N] [--threads N]
     \\  Default batch: 32. Batch 1 uses per-token decode. Device-resident decode uses batch 1.
@@ -15,6 +16,12 @@ const usage =
     \\  agreement and perplexity.
     \\  --xsens: KL with each layer's gate_up or down one format lower (kld_xsens.zig), for zn
     \\  alloc. The file must be the GPTQ base the error table was measured beside (same rotation).
+    \\       zn kld --model DIR --texts DIR --save-topk OUT [--tokens 12800] [--window 2048] [--topk 64]
+    \\       zn kld --model DIR --experts FILE --ref-topk OUT [--json OUT] [--baseline JSON]
+    \\  At scale (docs/34): each DIR/*.txt is a domain (`zn eval fetch` writes ~/.zinc/evals/kl);
+    \\  its first --tokens tokens in windows, the reference as top-k logits (~0.5 KB a token),
+    \\  one resumable file a window. Reports KL (a lower bound), top-1 and perplexity per domain
+    \\  with 95% intervals; --baseline: exit 3 when KL rises above the baseline's upper bound.
     \\
 ;
 
@@ -149,6 +156,7 @@ pub fn saveBatched(model: *const engine.Model, st: *engine.State, ids: []const u
     var nll: f64 = 0;
     const started = startTime(progress);
     while (try chunks.next(model, st)) |rows| {
+        try shutdown.check();
         try w.writeAll(std.mem.sliceAsBytes(rows));
         for (0..rows.len / h.vocab) |i| {
             const t = chunks.pos - rows.len / h.vocab + i;
@@ -178,6 +186,7 @@ pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *e
     defer gpa.free(chunks.logits);
     const started = startTime(progress);
     while (try chunks.next(model, st)) |rows| {
+        try shutdown.check();
         for (0..rows.len / V) |i| {
             const t = chunks.pos - rows.len / V + i;
             @memcpy(std.mem.sliceAsBytes(want), ref[base + t * V * 4 ..][0 .. V * 4]);
@@ -188,12 +197,12 @@ pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *e
     return r;
 }
 
-const Chunks = struct {
+pub const Chunks = struct {
     tokens: []align(1) const u32,
     logits: []f32,
     pos: usize = 0,
 
-    fn init(gpa: std.mem.Allocator, ids: []align(1) const u32, batch: usize, vocab: usize) !Chunks {
+    pub fn init(gpa: std.mem.Allocator, ids: []align(1) const u32, batch: usize, vocab: usize) !Chunks {
         if (ids.len < 2 or batch == 0) return error.InvalidBatch;
         const capacity = @min(256, batch, ids.len - 1);
         return .{
@@ -202,7 +211,7 @@ const Chunks = struct {
         };
     }
 
-    fn next(c: *Chunks, model: *const engine.Model, st: *engine.State) !?[]const f32 {
+    pub fn next(c: *Chunks, model: *const engine.Model, st: *engine.State) !?[]const f32 {
         if (c.pos == c.tokens.len) return null;
         const vocab = model.cfg.vocab_size;
         const count = if (st.dev != null or st.route_hist != null or st.min_expert_w > 0)
@@ -239,9 +248,25 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     return runWithResult(io, gpa, arena, args, out, &res);
 }
 
+/// The comparison's headline figures as JSON (for `zn compile`).
+fn writeJson(io: std.Io, path: []const u8, r: *const engine.kld.Report) !void {
+    const n: f64 = @floatFromInt(@max(1, r.kls.items.len));
+    const v = .{ .positions = r.kls.items.len, .kl = r.mean(), .top1 = @as(f64, @floatFromInt(r.top1_same)) / n, .ppl_ref = @exp(r.nll_ref / n), .ppl = @exp(r.nll_got / n) };
+    var f = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+    defer f.deinit(io);
+    var buf: [512]u8 = undefined;
+    var w = f.file.writer(io, &buf);
+    try std.json.Stringify.value(v, .{}, &w.interface);
+    try w.interface.writeByte('\n');
+    try w.interface.flush();
+    try f.replace(io);
+}
+
 /// `run`, leaving a comparison's figures in `res`.
 fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, res: *Result) !u8 {
-    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null } = .{};
+    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null, json: ?[]const u8 = null, texts: ?[]const u8 = null, save_topk: ?[]const u8 = null, ref_topk: ?[]const u8 = null, baseline: ?[]const u8 = null } = .{};
+    var dom: @import("kld_domains.zig").Opts = .{};
+    var tokens_given = false;
     var xlayers: [2]usize = .{ 0, std.math.maxInt(usize) };
     var tokens: usize = 256;
     var batch: usize = 32;
@@ -253,12 +278,27 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
         const v = args[i + 1];
         if (std.mem.eql(u8, a, "--model")) o.model = v else if (std.mem.eql(u8, a, "--text")) o.text = v else if (std.mem.eql(u8, a, "--save")) o.save = v else if (std.mem.eql(u8, a, "--experts")) o.experts = v else if (std.mem.eql(u8, a, "--ref")) o.ref = v else if (std.mem.eql(u8, a, "--tokens")) {
             tokens = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+            tokens_given = true;
         } else if (std.mem.eql(u8, a, "--batch")) {
             batch = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--threads")) {
             threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
         } else if (std.mem.eql(u8, a, "--gpu")) {
             gpu_spec = gpu_opt.Spec.parse(v) orelse return bad(out);
+        } else if (std.mem.eql(u8, a, "--json")) {
+            o.json = v;
+        } else if (std.mem.eql(u8, a, "--texts")) {
+            o.texts = v;
+        } else if (std.mem.eql(u8, a, "--save-topk")) {
+            o.save_topk = v;
+        } else if (std.mem.eql(u8, a, "--ref-topk")) {
+            o.ref_topk = v;
+        } else if (std.mem.eql(u8, a, "--baseline")) {
+            o.baseline = v;
+        } else if (std.mem.eql(u8, a, "--topk")) {
+            dom.k = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (std.mem.eql(u8, a, "--window")) {
+            dom.window = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--xsens")) {
             o.xsens = v;
         } else if (std.mem.eql(u8, a, "--xsens-layers")) {
@@ -267,11 +307,18 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             xlayers[1] = 1 + (std.fmt.parseInt(usize, it.next() orelse return bad(out), 10) catch return bad(out));
         } else return bad(out);
     }
-    const saving = o.text != null and o.save != null and o.ref == null;
-    const comparing = o.ref != null and o.text == null and o.save == null;
+    const topk_save = o.texts != null and o.save_topk != null;
+    const topk_cmp = o.ref_topk != null;
+    const plain = o.text != null or o.save != null or o.ref != null;
+    const saving = (o.text != null and o.save != null and o.ref == null and !topk_save and !topk_cmp) or (topk_save and !plain and !topk_cmp);
+    const comparing = (o.ref != null and o.text == null and o.save == null and !topk_save and !topk_cmp) or (topk_cmp and !plain and !topk_save);
+    if (tokens_given) dom.tokens = tokens;
+    dom.batch = batch;
+    if (dom.k == 0 or dom.window < 2) return bad(out);
     if (i != args.len or o.model == null or saving == comparing or tokens < 2 or batch == 0 or batch > 256) return bad(out);
 
     var ckpt: engine.Checkpoint = undefined;
+    load.ple_exact = saving; // a reference reads the exact PLE rows
     var model = load.model(io, gpa, arena, o.model.?, &ckpt, out) catch return fail(out);
     defer ckpt.deinit();
     defer model.deinit();
@@ -290,7 +337,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     // saving takes experts only when named: never the default experts file
     var xbytes: ?[]const u8 = null;
     if (comparing or o.experts != null) xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
-    if (comparing) {
+    if (comparing and !topk_cmp) {
         ref = ckpt.mapFile(io, o.ref.?) catch {
             try out.print("zn kld: cannot open '{s}'\n", .{o.ref.?});
             return fail(out);
@@ -327,6 +374,19 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
         st.route_hist = h;
     }
 
+    const doms = @import("kld_domains.zig");
+    if (topk_cmp) {
+        try shutdown.install();
+        defer shutdown.uninstall();
+        return doms.compare(io, arena, &model, &st, o.ref_topk.?, fp, batch, o.json, o.baseline, out);
+    }
+    if (topk_save) {
+        const tok_json = load.modelFile(io, arena, o.model.?, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
+        var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
+        try shutdown.install();
+        defer shutdown.uninstall();
+        return doms.save(io, arena, &model, &st, &tok, o.texts.?, o.save_topk.?, fp, dom, out);
+    }
     if (saving) {
         const tok_json = load.modelFile(io, arena, o.model.?, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
         var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
@@ -336,17 +396,34 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             try out.print("zn kld: the text is only {d} tokens\n", .{all.len});
             return fail(out);
         }
-        const f = try std.Io.Dir.cwd().createFile(io, o.save.?, .{ .truncate = true });
-        defer f.close(io);
+        // Ctrl+C stops between chunks; no reference file is left half-written
+        const cwd = std.Io.Dir.cwd();
+        const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{o.save.?});
+        const f = try cwd.createFile(io, tmp, .{ .truncate = true });
+        var closed = false;
+        defer if (!closed) {
+            f.close(io);
+            cwd.deleteFile(io, tmp) catch {};
+        };
+        try shutdown.install();
+        defer shutdown.uninstall();
+        shutdown.temp(tmp);
+        defer shutdown.temp(null);
         var buf: [1 << 16]u8 = undefined;
         var fw: std.Io.File.Writer = .init(f, io, &buf);
         const ppl = try saveBatched(&model, &st, all[0..tokens], fp, &fw.interface, .{ .io = io, .out = out }, batch);
+        f.close(io);
+        closed = true;
+        try cwd.rename(tmp, cwd, o.save.?, io);
         try out.print("\nsaved {s}; perplexity {d:.3}\n", .{ o.save.?, ppl });
         try out.flush();
         return 0;
     }
 
+    try shutdown.install();
+    defer shutdown.uninstall();
     res.* = try compareBatched(gpa, &model, &st, ref, fp, .{ .io = io, .out = out }, batch);
+    if (o.json) |p| try writeJson(io, p, &res.rep);
     try out.writeAll("\n");
     try res.rep.print(out);
     if (st.route_hist) |h| try printHist(out, h, model.cfg.numLayers(), model.cfg.num_experts);
@@ -510,10 +587,16 @@ test "kld batch sizes 1 and 7 agree and can read each other's reference files" {
             out.writer.end = 0;
             var result: Result = .{};
             defer result.deinit(gpa);
+            const json = try std.fs.path.join(a, &.{ dir, "kl.json" });
             try testing.expectEqual(0, try runWithResult(io, gpa, a, &.{
                 "--model", dir,  "--experts", experts, "--ref", path,
                 "--batch", size, "--threads", "1",     "--gpu", "off",
+                "--json",  json,
             }, &out.writer, &result));
+            const jr = try std.Io.Dir.cwd().readFileAlloc(io, json, a, .limited(4096));
+            const jv = try std.json.parseFromSliceLeaky(struct { positions: usize, kl: f64, top1: f64 }, a, jr, .{ .ignore_unknown_fields = true });
+            try testing.expectEqual(@as(usize, 260), jv.positions);
+            try testing.expectApproxEqRel(result.rep.mean(), jv.kl, 1e-9);
             try testing.expect(std.mem.indexOf(u8, out.written(), "260/260 positions, ") != null);
             try testing.expectEqual(260, result.rep.kls.items.len);
             if (ref_index == 0 and batch_index == 0) {
@@ -532,4 +615,29 @@ test "kld batch sizes 1 and 7 agree and can read each other's reference files" {
             try testing.expectApproxEqRel(@exp(baseline.rep.nll_got / 260), @exp(result.rep.nll_got / 260), 1e-4);
         }
     }
+}
+
+test {
+    _ = @import("kld_xsens.zig");
+    _ = @import("kld_topk.zig");
+}
+
+test "Ctrl+C stops kld at the next chunk" {
+    const a = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(a);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(a, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var st = try engine.State.init(a, &model);
+    defer st.deinit();
+    var ids: [40]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i * 7 % model.cfg.vocab_size);
+    var w: std.Io.Writer.Allocating = .init(a);
+    defer w.deinit();
+    shutdown.request();
+    defer shutdown.reset();
+    try std.testing.expectError(error.Interrupted, saveBatched(&model, &st, &ids, 0, &w.writer, null, 4));
+    // the header and tokens only: no chunk of logits went out after the stop
+    try std.testing.expectEqual(@sizeOf(Header) + ids.len * 4, w.written().len);
 }

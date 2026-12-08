@@ -103,12 +103,14 @@ pub const State = struct {
     /// Wall time in the per-token parts of prefill: attention, GDN recurrence, PLE.
     prof: struct { attn: u64 = 0, gdn: u64 = 0, ple: u64 = 0, hyper: u64 = 0, moe: u64 = 0 } = .{},
     /// Wall time per part of single-token steps (GPU calls included in each part).
-    step_prof: struct { ple: u64 = 0, mixer: u64 = 0, hyper: u64 = 0, moe: u64 = 0 } = .{},
+    step_prof: struct { ple: u64 = 0, mixer: u64 = 0, hyper: u64 = 0, moe: u64 = 0, wait: u64 = 0, fill: u64 = 0 } = .{},
     /// The GPU trunk, for prefill's GDN recurrence (always set when there is one; `dev` is
     /// what decode uses and the session switches it).
     trunk: ?*@import("devstep.zig").Dev = null,
     /// Decode on the GPU-resident trunk (devstep.zig) when set.
     dev: ?*@import("devstep.zig").Dev = null,
+    /// A host round in flight: GDN layers run its pass, the state untouched until commit.
+    gdn_round: ?*@import("gdn_round.zig").Round = null,
     /// Called after each prefill chunk (the server sends keep-alives and notices a client
     /// that left); an error stops the prefill.
     chunk_hook: ?Hook = null,
@@ -129,6 +131,9 @@ pub const State = struct {
     kv_codec: KvCodec = .bf16,
     /// Tokens per prefill chunk: more reads each expert fewer times but needs more scratch.
     prefill_chunk: usize = 512,
+    /// Prompt tokens still to come after this prefill call (the scheduler's slices): GPU
+    /// prefill keeps attention's device K/V for them.
+    pf_ahead: usize = 0,
     inv_freq: []const f32,
     trace: ?*const Trace = null,
     layers: []LayerState,

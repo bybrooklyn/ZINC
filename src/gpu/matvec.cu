@@ -2,6 +2,15 @@
 // Rebuild matvec.ptx with `zig build ptx`.
 #include <cuda_fp16.h>
 
+#ifdef __clang__ // the sm_61 build: clang's libdevice lacks __dp4a's body (all uses are signed)
+__device__ __forceinline__ int zdp4a(int a, int b, int c) {
+    int d;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+#define __dp4a zdp4a
+#endif
+
 enum { BF16, F16, F32 };
 
 template <int E> __device__ __forceinline__ float elem(const void *w, size_t i) {
@@ -151,10 +160,13 @@ __device__ __forceinline__ float b2f(unsigned u, unsigned k) {
     return __int_as_float(__byte_perm(u, 0x4B000000u, 0x7540u + k)) - 8388736.f;
 }
 
-__device__ __forceinline__ float dot4i8(int w, float4 a) {
+__device__ __forceinline__ float4 i8f4(int w) {
     unsigned u = (unsigned)w ^ 0x80808080u;
-    return b2f(u, 0) * a.x + b2f(u, 1) * a.y + b2f(u, 2) * a.z + b2f(u, 3) * a.w;
+    return make_float4(b2f(u, 0), b2f(u, 1), b2f(u, 2), b2f(u, 3));
 }
+
+__device__ __forceinline__ float dot4f(float4 f, float4 a) { return f.x * a.x + f.y * a.y + f.z * a.z + f.w * a.w; }
+__device__ __forceinline__ float dot4i8(int w, float4 a) { return dot4f(i8f4(w), a); }
 
 // Partial dot of one int8 row, 16 weights per step, threads t, t+n, ...
 __device__ float rowPartQ8(const unsigned char *w, const float *x, size_t row, unsigned cols, unsigned t, unsigned n) {
@@ -418,6 +430,59 @@ extern "C" __global__ void k_add_scaled_sig(float *y, const float *sh, const flo
 
 // ---- int8 weights x int8 activations (dp4a): activation traffic equals weight traffic ----
 
+// sampler.argmax of each row of x ([rows][V], a block a row): the first of equal maxima;
+// NaN and -inf never win; a row of only those gives 0.
+__device__ __forceinline__ bool amBetter(float a, unsigned ai, float b, unsigned bi) {
+    bool va = !isnan(a) && a != -INFINITY, vb = !isnan(b) && b != -INFINITY;
+    return va && (!vb || a > b || (a == b && ai < bi));
+}
+
+__device__ __forceinline__ void amWarp(float &v, unsigned &i) {
+    for (int o = 16; o > 0; o >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, v, o);
+        unsigned oi = __shfl_down_sync(0xffffffffu, i, o);
+        if (amBetter(ov, oi, v, i)) v = ov, i = oi;
+    }
+}
+
+// Stage one: block (s, r) takes every gridDim.x-th 1024 of row r; its best into part[r][s]
+// (value, index). The rule picks the same winner in any order.
+extern "C" __global__ void __launch_bounds__(1024) k_argmax(const float *x, unsigned V, float *part) {
+    __shared__ float bv[32];
+    __shared__ unsigned bi[32];
+    const float *r = x + (size_t)blockIdx.y * V;
+    float v = -INFINITY;
+    unsigned i = 0;
+    for (unsigned j = blockIdx.x * blockDim.x + threadIdx.x; j < V; j += gridDim.x * blockDim.x)
+        if (amBetter(r[j], j, v, i)) v = r[j], i = j;
+    amWarp(v, i);
+    if ((threadIdx.x & 31) == 0) bv[threadIdx.x / 32] = v, bi[threadIdx.x / 32] = i;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        v = threadIdx.x < blockDim.x / 32 ? bv[threadIdx.x] : -INFINITY;
+        i = threadIdx.x < blockDim.x / 32 ? bi[threadIdx.x] : 0;
+        amWarp(v, i);
+        float *p = part + 2 * ((size_t)blockIdx.y * gridDim.x + blockIdx.x);
+        if (threadIdx.x == 0) p[0] = v, p[1] = __uint_as_float(i);
+    }
+}
+
+// Stage two: row blockIdx.x's s (at most 32) parts into out (a warp a row).
+extern "C" __global__ void k_argmax_fin(const float *part, unsigned s, unsigned *out) {
+    const float *p = part + 2 * (size_t)blockIdx.x * s;
+    float v = threadIdx.x < s ? p[2 * threadIdx.x] : -INFINITY;
+    unsigned i = threadIdx.x < s ? __float_as_uint(p[2 * threadIdx.x + 1]) : 0;
+    amWarp(v, i);
+    if (threadIdx.x == 0) out[blockIdx.x] = (isnan(v) || v == -INFINITY) ? 0 : i;
+}
+
+// Busy for ns nanoseconds (the profiler queues launches behind it).
+extern "C" __global__ void k_spin(unsigned long long ns) {
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    do asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); while (t - t0 < ns);
+}
+
 // x as int8 with one f32 scale per 64 (one warp per group of 64; 2 values a lane).
 extern "C" __global__ void k_quant_x(const float *x, signed char *xq, float *xs, unsigned cols) {
     unsigned g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
@@ -466,6 +531,10 @@ extern "C" __global__ void mv_block_q8q8(const unsigned char *w, const signed ch
         if (threadIdx.x == 0) y[blockIdx.x] = s;
     }
 }
+
+#include "mv_spec.cuh"
+#include "mm_skinny.cuh"
+#include "gdn_tree.cuh"
 
 // ---- GDN over a prefill chunk: one launch per stage instead of per token ----
 
@@ -943,7 +1012,7 @@ extern "C" __global__ void k_xc_sum(const float *yk, const float *w, const unsig
 // moe.route on the GPU, one warp: the k largest logits (lower index on ties), ascending
 // by expert, into table [k, ids..]; weights exp(l - max) over their sum (norm) or over every
 // logit's, summed in the CPU's order.
-extern "C" __global__ void k_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w) {
+__device__ void ad_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w) {
     __shared__ unsigned sel[32];
     unsigned lane = threadIdx.x;
     float mx = -INFINITY;
@@ -978,8 +1047,18 @@ extern "C" __global__ void k_route(const float *l, unsigned E, unsigned k, unsig
         for (unsigned i = 0; i < k; i++) d += v[i];
     else
         for (unsigned e = 0; e < E; e++) d += (float)exp((double)(l[e] - mx));
-    table[0] = k;
-    for (unsigned i = 0; i < k; i++) table[1 + i] = sel[i], w[i] = v[i] / d;
+    for (unsigned i = 0; i < k; i++) ids[i] = sel[i], w[i] = v[i] / d;
+}
+
+extern "C" __global__ void k_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w) {
+    if (threadIdx.x == 0) table[0] = k;
+    ad_route(l, E, k, norm, table + 1, w);
+}
+
+// k_route for n tokens (block t: logits row t into sel, w [n][k]): prefill's routing
+extern "C" __global__ void k_route_n(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *sel, float *w) {
+    size_t t = blockIdx.x;
+    ad_route(l + t * E, E, k, norm, sel + t * k, w + t * k);
 }
 
 extern "C" __global__ void k_add(float *y, const float *x, unsigned n) {
@@ -1389,6 +1468,108 @@ extern "C" __global__ void __launch_bounds__(256) mm_q8q8(const unsigned char *w
         }
 }
 
+// mm_q8q8 on the tensor cores (int8 mma m8n8k16, sm_75+): a block takes 64 rows x 64
+// tokens, 4 warps of 32 x 32. Per 64-column group the tiles go to shared memory (the next
+// group's are loaded into registers meanwhile), ldmatrix hands each warp its fragments and
+// the int32 sums take the scales as mm_q8q8 does (same products, same order: same floats).
+// Not in the sm_61 build (matvec_sm61.ptx).
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+__device__ __forceinline__ void ldsm4(unsigned &a, unsigned &b, unsigned &c, unsigned &d, const void *p) {
+    unsigned s = (unsigned)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "r"(s));
+}
+
+__device__ __forceinline__ void mma8816(int *d, unsigned a, unsigned b) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(d[0]), "+r"(d[1]) : "r"(a), "r"(b));
+}
+
+extern "C" __global__ void __launch_bounds__(128) mm_q8q8_tc(const unsigned char *w, const signed char *xq, const float *xs, float *y,
+                                                             unsigned rows, unsigned cols, unsigned n) {
+    __shared__ __align__(16) signed char sW[2][64 * MM_S];
+    __shared__ __align__(16) signed char sX[2][64 * MM_S];
+    __shared__ float sws[2][64], sxs[2][64];
+    unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    unsigned r0 = blockIdx.x * 64, t0 = blockIdx.y * 64;
+    unsigned wr = (wp & 1) * 32, wt = (wp >> 1) * 32; // this warp's rows and tokens in the tile
+    size_t rb = q8RowBytes(cols);
+    unsigned ng = cols / 64;
+    // loads: rows/tokens tid/4 and 32 + tid/4, 16 bytes at (tid & 3) * 16; scale tid & 63
+    unsigned lr = tid >> 2, lc = (tid & 3) * 16;
+    int4 vw[2], vx[2];
+    float vs;
+    auto fetch = [&](unsigned g) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            unsigned r = r0 + lr + 32 * i, t = t0 + lr + 32 * i;
+            vw[i] = r < rows ? *(const int4 *)(w + (size_t)r * rb + g * 64 + lc) : make_int4(0, 0, 0, 0);
+            vx[i] = t < n ? *(const int4 *)(xq + (size_t)t * cols + g * 64 + lc) : make_int4(0, 0, 0, 0);
+        }
+        unsigned k = tid & 63;
+        if (tid < 64) vs = r0 + k < rows ? __half2float(((const __half *)(w + (size_t)(r0 + k) * rb + cols))[g]) : 0.f;
+        else vs = t0 + k < n ? xs[(size_t)(t0 + k) * ng + g] : 0.f;
+    };
+    auto stash = [&](int b) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            *(int4 *)(sW[b] + (lr + 32 * i) * MM_S + lc) = vw[i];
+            *(int4 *)(sX[b] + (lr + 32 * i) * MM_S + lc) = vx[i];
+        }
+        if (tid < 64) sws[b][tid] = vs;
+        else sxs[b][tid - 64] = vs;
+    };
+    float acc[4][4][2];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) acc[i][j][0] = acc[i][j][1] = 0.f;
+    fetch(0);
+    stash(0);
+    __syncthreads();
+    // ldmatrix: lane l gives row l % 8 of matrix l / 8 (16 bytes at k = 16 * (l / 8))
+    unsigned lo = (lane & 7) * MM_S + (lane >> 3) * 16;
+    for (unsigned g = 0; g < ng; g++) {
+        int b = g & 1;
+        if (g + 1 < ng) fetch(g + 1);
+        unsigned fa[4][4], fb[4][4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            ldsm4(fa[i][0], fa[i][1], fa[i][2], fa[i][3], sW[b] + (wr + 8 * i) * MM_S + lo);
+            ldsm4(fb[i][0], fb[i][1], fb[i][2], fb[i][3], sX[b] + (wt + 8 * i) * MM_S + lo);
+        }
+        int ci[4][4][2];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                ci[i][j][0] = ci[i][j][1] = 0;
+#pragma unroll
+                for (int k = 0; k < 4; k++) mma8816(ci[i][j], fa[i][k], fb[j][k]);
+            }
+        // C fragment: row lane / 4, tokens 2 (lane % 4) and +1
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float s = sws[b][wr + 8 * i + (lane >> 2)];
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+#pragma unroll
+                for (int e = 0; e < 2; e++) acc[i][j][e] += (float)ci[i][j][e] * s * sxs[b][wt + 8 * j + 2 * (lane & 3) + e];
+        }
+        if (g + 1 < ng) stash(b ^ 1);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+#pragma unroll
+            for (int e = 0; e < 2; e++) {
+                unsigned row = r0 + wr + 8 * i + (lane >> 2), t = t0 + wt + 8 * j + 2 * (lane & 3) + e;
+                if (row < rows && t < n) y[(size_t)t * rows + row] = acc[i][j][e];
+            }
+}
+
+#endif
+
 // End of a decode MoE block in one launch (k_add_scaled_sig then k_inject_raw):
 // streams[s][j] += 2 sigmoid(raw[s] / hc) * (y[j] + sigmoid(scale) * shy[j])
 extern "C" __global__ void k_moe_out(float *streams, const float *y, const float *shy, const float *scale, const float *raw, unsigned H, unsigned hc) {
@@ -1658,10 +1839,9 @@ __device__ unsigned ad_scan(bool flag, unsigned *ws, unsigned *total) {
 
 // The top kb groups by score, ties to the lower index, ascending (math.selectTopK); every
 // group when under budget. One block: radix select of the kb-th score, then an ordered pass.
-extern "C" __global__ void __launch_bounds__(1024) k_attn_topk(const float *scores, const unsigned *meta, unsigned *sel,
-    unsigned gsz, unsigned kb) {
+__device__ void ad_topk(const float *scores, unsigned n, unsigned *sel, unsigned kb) {
     __shared__ unsigned hist[256], ws[33], s_need, s_pre;
-    unsigned n = meta[0] / gsz, tid = threadIdx.x;
+    unsigned tid = threadIdx.x;
     if (n <= kb) {
         for (unsigned i = tid; i < n; i += blockDim.x) sel[i] = i;
         return;
@@ -1701,6 +1881,11 @@ extern "C" __global__ void __launch_bounds__(1024) k_attn_topk(const float *scor
         out += tk_tot;
         eq_seen += eq_tot;
     }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) k_attn_topk(const float *scores, const unsigned *meta, unsigned *sel,
+    unsigned gsz, unsigned kb) {
+    ad_topk(scores, meta[0] / gsz, sel, kb);
 }
 
 // Online-softmax attention of query head blockIdx.x over visible tokens [y*chunk, +chunk):
@@ -1967,7 +2152,15 @@ __device__ __forceinline__ unsigned long long spread8(unsigned b) {
     return ((v + 0x7f7f7f7f7f7f7f7full) >> 7) & 0x0101010101010101ull;
 }
 
-template <bool BP3>
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+#define XP_MMA 1
+#else
+#define XP_MMA 0
+#endif
+
+// TC: the tensor cores (mma m8n8k16, sm_75+), warp w on rows 16 (w % 4), slots 16 (w / 4);
+// the same int32 sums and scale order as dp4a: the same floats
+template <bool BP3, bool TC>
 __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
                                        const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols) {
     const unsigned TB = BP3 ? 384 : 512;
@@ -2022,6 +2215,34 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
             *(uint2 *)(sW + r * XP_S + s * 8) = make_uint2(lo, hi);
         }
         __syncthreads();
+#if XP_MMA
+        if (TC) {
+            unsigned lane = tid & 31, wr = (tt & 3) * 16, wt = (tt >> 2) * 16;
+            unsigned lo = (lane & 7) * XP_S + (lane >> 3) * 16;
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                unsigned fa[2][4], fb[2][4];
+#pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    ldsm4(fa[i][0], fa[i][1], fa[i][2], fa[i][3], sW + (wr + 8 * i) * XP_S + h * 64 + lo);
+                    ldsm4(fb[i][0], fb[i][1], fb[i][2], fb[i][3], sX + (wt + 8 * i) * XP_S + h * 64 + lo);
+                }
+#pragma unroll
+                for (int i = 0; i < 2; i++)
+#pragma unroll
+                    for (int j = 0; j < 2; j++) {
+                        int ci[2] = {0, 0};
+#pragma unroll
+                        for (int q = 0; q < 4; q++) mma8816(ci, fa[i][q], fb[j][q]);
+                        float s = sws[wr + 8 * i + (lane >> 2)];
+#pragma unroll
+                        for (int e = 0; e < 2; e++) acc[i][2 * j + e] += (float)ci[e] * s * sxs[(wt + 8 * j + 2 * (lane & 3) + e) * 2 + h];
+                    }
+            }
+            __syncthreads();
+            continue;
+        }
+#endif
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             int ai[2][4];
@@ -2047,6 +2268,19 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
         }
         __syncthreads();
     }
+#if XP_MMA
+    if (TC) { // acc[i][2 j + e]: row 16 (w % 4) + 8 i + lane / 4, slot 16 (w / 4) + 8 j + 2 (lane % 4) + e
+        unsigned lane = tid & 31;
+#pragma unroll
+        for (int i = 0; i < 2; i++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                unsigned t = (tt >> 2) * 16 + 8 * (q >> 1) + 2 * (lane & 3) + (q & 1);
+                if (t < it.z) out[(size_t)(it.y + t) * rows + blockIdx.x * 64 + (tt & 3) * 16 + 8 * i + (lane >> 2)] = acc[i][q];
+            }
+        return;
+    }
+#endif
 #pragma unroll
     for (int r = 0; r < 2; r++)
 #pragma unroll
@@ -2059,14 +2293,26 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
 // gate_up (BP3) of each slot's token: x rows from order[slot] / k
 extern "C" __global__ void __launch_bounds__(256) k_xpf_gu(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
                                                            const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols) {
-    xpTile<true>(w, sc, work, xq, xs, order, k, out, rows, cols);
+    xpTile<true, false>(w, sc, work, xq, xs, order, k, out, rows, cols);
 }
 
 // down (Q4) of each slot's activation (row = slot)
 extern "C" __global__ void __launch_bounds__(256) k_xpf_dn(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
                                                            const float *xs, float *out, unsigned rows, unsigned cols) {
-    xpTile<false>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols);
+    xpTile<false, false>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols);
 }
+
+#if XP_MMA
+extern "C" __global__ void __launch_bounds__(256) k_xpf_gu_tc(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
+                                                              const float *xs, const unsigned *order, unsigned k, float *out, unsigned rows, unsigned cols) {
+    xpTile<true, true>(w, sc, work, xq, xs, order, k, out, rows, cols);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_xpf_dn_tc(const unsigned char *w, const unsigned short *sc, const uint4 *work, const signed char *xq,
+                                                              const float *xs, float *out, unsigned rows, unsigned cols) {
+    xpTile<false, true>(w, sc, work, xq, xs, nullptr, 1, out, rows, cols);
+}
+#endif
 
 // y[t] = (acc ? y[t] : 0) + sum over t's slots on the GPU (inv != ~0) of w * yk[inv]
 extern "C" __global__ void k_xpf_sum(const float *yk, const float *w, const unsigned *inv, float *y, unsigned H, unsigned k, unsigned n, unsigned acc) {
@@ -2079,4 +2325,210 @@ extern "C" __global__ void k_xpf_sum(const float *yk, const float *w, const unsi
         if (p != 0xffffffffu) s += w[t * k + q] * yk[(size_t)p * H + j];
     }
     y[i] = s;
+}
+
+#include "vision.cu"
+
+// ---- prefill attention (pf_attn.zig): a chunk's tokens over their selected groups ----
+
+#define PF_T 32 // keys a tile
+
+// Block (token t, KV head g), warp w = query head g * rep + w; lane holds hd / 32 dims.
+// Token p0 + t sees its sel row's first min((p0+t+1)/gsz, kb) groups, then the open tail.
+// Tiles of 32 visible K and V rows go through shared memory once for the block's heads;
+// a warp's 32 partial dots are reduce-scattered so lane j ends with key j's score.
+// out = softmax-weighted V times sigmoid(gate). K, V: [cap][nkv*hd] BF16; hd <= 256.
+// lane i ends with the sum over lanes of p[i]; a step a template (77 registers, not 90)
+template <unsigned O> __device__ __forceinline__ void rsStep(float (&p)[PF_T], unsigned lane) {
+    bool hi = lane & O;
+#pragma unroll
+    for (unsigned i = 0; i < O; i++) {
+        float send = hi ? p[i] : p[i + O], keep = hi ? p[i + O] : p[i];
+        p[i] = keep + __shfl_xor_sync(0xffffffffu, send, O);
+    }
+}
+
+__device__ __forceinline__ void rscatter(float (&p)[PF_T], unsigned lane) {
+    rsStep<16>(p, lane);
+    rsStep<8>(p, lane);
+    rsStep<4>(p, lane);
+    rsStep<2>(p, lane);
+    rsStep<1>(p, lane);
+}
+
+// Block (token t, head h): q's norm and rope (attn.prep's, to the bit) and its gate, from
+// the projection qg [n][nh][q hd | gate hd]; tab [n][cos rot/2 | sin rot/2].
+extern "C" __global__ void __launch_bounds__(256) k_pf_qprep(const float *qg, const float *tab, const float *norm,
+    float *q, float *gate, unsigned nh, unsigned hd, unsigned rot, float eps) {
+    __shared__ float y[256];
+    unsigned t = blockIdx.x, h = blockIdx.y;
+    const float *x = qg + ((size_t)t * nh + h) * 2 * hd, *cs = tab + (size_t)t * rot;
+    ad_norm_rope(x, norm, y, hd, rot, eps, cs, cs + rot / 2);
+    size_t o = ((size_t)t * nh + h) * hd;
+    for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
+        q[o + i] = y[i];
+        gate[o + i] = x[hd + i];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_pf_attend(const float *q, const float *gate,
+    const unsigned short *K, const unsigned short *V, const unsigned *sel, float *out, unsigned p0,
+    unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, float scale) {
+    __shared__ uint4 sk[PF_T][33], sv[PF_T][33];
+    __shared__ unsigned rows[PF_T];
+    unsigned t = blockIdx.x, g = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    unsigned h = g * (nh / nkv) + w, E = hd / 32, kvd = nkv * hd, u = hd / 8;
+    unsigned n_tok = p0 + t + 1, ng = n_tok / gsz, ns = min(ng, kb), ts = ng * gsz, nsg = ns * gsz;
+    unsigned nvis = nsg + n_tok - ts;
+    const unsigned *st = sel + (size_t)t * kb;
+    size_t qo = (size_t)t * nh * hd + h * hd + lane * E;
+    float qr[8], acc[8], m = -INFINITY, l = 0.f;
+#pragma unroll
+    for (unsigned e = 0; e < 8; e++) {
+        qr[e] = e < E ? q[qo + e] : 0.f;
+        acc[e] = 0.f;
+    }
+    for (unsigned base = 0; base < nvis; base += PF_T) {
+        unsigned cnt = min(PF_T, nvis - base);
+        for (unsigned i = threadIdx.x; i < cnt; i += blockDim.x) {
+            unsigned j = base + i;
+            rows[i] = j < nsg ? st[j / gsz] * gsz + j % gsz : ts + j - nsg;
+        }
+        __syncthreads();
+        for (unsigned i = threadIdx.x; i < cnt * u; i += blockDim.x) {
+            unsigned r = i / u, c = i % u;
+            size_t o = (size_t)rows[r] * kvd + g * hd;
+            sk[r][c] = ((const uint4 *)(K + o))[c];
+            sv[r][c] = ((const uint4 *)(V + o))[c];
+        }
+        __syncthreads();
+        float p[PF_T];
+#pragma unroll
+        for (unsigned k = 0; k < PF_T; k++) {
+            float d = 0.f;
+            if (k < cnt) {
+                if (E == 8) {
+                    uint4 a = sk[k][lane];
+                    unsigned ka[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+                    for (int e = 0; e < 4; e++) {
+                        d += qr[2 * e] * __uint_as_float(ka[e] << 16);
+                        d += qr[2 * e + 1] * __uint_as_float(ka[e] & 0xffff0000u);
+                    }
+                } else {
+                    const unsigned short *kr = (const unsigned short *)sk[k] + lane * E;
+#pragma unroll
+                    for (unsigned e = 0; e < 8; e++)
+                        if (e < E) d += qr[e] * __uint_as_float((unsigned)kr[e] << 16);
+                }
+            }
+            p[k] = d;
+        }
+        rscatter(p, lane);
+        float s = lane < cnt ? p[0] * scale : -INFINITY, mt = s;
+        for (unsigned o = 16; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, o));
+        float mn = fmaxf(m, mt), c = m == -INFINITY ? 0.f : expf(m - mn);
+        float pr = lane < cnt ? expf(s - mn) : 0.f, ls = pr;
+        for (unsigned o = 16; o > 0; o >>= 1) ls += __shfl_xor_sync(0xffffffffu, ls, o);
+        l = l * c + ls;
+#pragma unroll
+        for (unsigned e = 0; e < 8; e++) acc[e] *= c;
+        for (unsigned k = 0; k < cnt; k++) {
+            float pk = __shfl_sync(0xffffffffu, pr, k);
+            if (E == 8) {
+                uint4 b = sv[k][lane];
+                unsigned va[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    acc[2 * e] += pk * __uint_as_float(va[e] << 16);
+                    acc[2 * e + 1] += pk * __uint_as_float(va[e] & 0xffff0000u);
+                }
+            } else {
+                const unsigned short *vr = (const unsigned short *)sv[k] + lane * E;
+#pragma unroll
+                for (unsigned e = 0; e < 8; e++)
+                    if (e < E) acc[e] += pk * __uint_as_float((unsigned)vr[e] << 16);
+            }
+        }
+        m = mn;
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned e = 0; e < 8; e++)
+        if (e < E) out[qo + e] = acc[e] / l * (1.f / (1.f + expf(-gate[qo + e])));
+}
+
+// Indexer scores of a chunk's tokens over their closed groups, indexer.scoreBlock's sums
+// (d in order, no fused multiply-add): s[t][g] = sum_h relu(q_th . key_g) * inv for g under
+// the tile's last token's count. Tiles over budget only. A block 64 tokens x 64 groups, a
+// thread 4 x 4; iq rows of `stride` floats (ih heads of D first), keys [ng][D].
+extern "C" __global__ void __launch_bounds__(256) k_pf_score(const float *iq, unsigned stride, const float *keys, float *s, unsigned ld,
+    unsigned p0, unsigned n, unsigned gsz, unsigned kb, unsigned ih, unsigned D, float inv) {
+    __shared__ float sq[32][65], sk[32][65]; // [d][token], [d][group]
+    unsigned t0 = blockIdx.y * 64, g0 = blockIdx.x * 64, tid = threadIdx.x;
+    unsigned ng = (p0 + min(n, t0 + 64)) / gsz;
+    if (ng <= kb || g0 >= ng) return;
+    unsigned tx = tid & 15, ty = tid >> 4; // groups g0 + tx + 16j, tokens t0 + ty + 16i
+    float sum[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) sum[i][j] = 0.f;
+    for (unsigned h = 0; h < ih; h++) {
+        float acc[4][4];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
+        for (unsigned d0 = 0; d0 < D; d0 += 32) {
+            for (unsigned i = tid; i < 64 * 32; i += 256) {
+                unsigned r = i >> 5, d = i & 31;
+                sq[d][r] = t0 + r < n && d0 + d < D ? iq[(size_t)(t0 + r) * stride + h * D + d0 + d] : 0.f;
+                sk[d][r] = g0 + r < ng && d0 + d < D ? keys[(size_t)(g0 + r) * D + d0 + d] : 0.f;
+            }
+            __syncthreads();
+            unsigned dn = min(32u, D - d0);
+            for (unsigned d = 0; d < dn; d++) {
+                float a[4], b[4];
+#pragma unroll
+                for (int i = 0; i < 4; i++) a[i] = sq[d][ty + 16 * i], b[i] = sk[d][tx + 16 * i];
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+#pragma unroll
+                    for (int j = 0; j < 4; j++) acc[i][j] = __fadd_rn(acc[i][j], __fmul_rn(a[i], b[j]));
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) sum[i][j] = __fadd_rn(sum[i][j], fmaxf(acc[i][j], 0.f));
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            unsigned t = t0 + ty + 16 * i, g = g0 + tx + 16 * j;
+            if (t < n && g < ng) s[(size_t)t * ld + g] = __fmul_rn(sum[i][j], inv);
+        }
+}
+
+// Each chunk token's groups from k_pf_score's row (block t): k_attn_topk's selection over
+// its (p0 + t + 1) / gsz groups, into sel [n][kb].
+extern "C" __global__ void __launch_bounds__(1024) k_pf_topk(const float *s, unsigned ld, unsigned *sel, unsigned p0, unsigned gsz, unsigned kb) {
+    ad_topk(s + (size_t)blockIdx.x * ld, (p0 + blockIdx.x + 1) / gsz, sel + (size_t)blockIdx.x * kb, kb);
+}
+
+// n floats from VRAM to mapped host memory, then *flag = 1 (the host spins on it). One block.
+extern "C" __global__ void k_handoff(const float *src, float *dst, unsigned n, volatile unsigned *flag) {
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *flag = 1;
+}
+
+// n floats from mapped host memory to VRAM (an upload with no copy call).
+extern "C" __global__ void k_fetch(const float *src, float *dst, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
 }

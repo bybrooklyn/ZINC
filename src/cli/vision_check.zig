@@ -1,5 +1,5 @@
-//! `zn vision-check --model DIR --ref DIR [--grid GHxGW]`: the vision tower on the frame from
-//! tools/golden/vision_ref.py, compared with transformers' output.
+//! `zn vision-check --model DIR --ref DIR [--grid GHxGW] [--gpu]`: the vision tower on the frame
+//! from tools/golden/vision_ref.py, compared with transformers' output (--gpu: on GPU 0).
 const std = @import("std");
 const engine = @import("../engine/model.zig");
 const vision = engine.vision;
@@ -9,15 +9,21 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var ref_dir: ?[]const u8 = null;
     var gh: usize = 8;
     var gw: usize = 12;
+    var use_gpu = false;
     var i: usize = 0;
-    while (i + 1 < args.len) : (i += 2) {
-        if (std.mem.eql(u8, args[i], "--model")) model_dir = args[i + 1];
-        if (std.mem.eql(u8, args[i], "--ref")) ref_dir = args[i + 1];
-        if (std.mem.eql(u8, args[i], "--grid")) {
-            var it = std.mem.splitScalar(u8, args[i + 1], 'x');
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--gpu")) {
+            use_gpu = true;
+            continue;
+        }
+        if (i + 1 >= args.len) break;
+        const v = args[i + 1];
+        if (std.mem.eql(u8, args[i], "--model")) model_dir = v else if (std.mem.eql(u8, args[i], "--ref")) ref_dir = v else if (std.mem.eql(u8, args[i], "--grid")) {
+            var it = std.mem.splitScalar(u8, v, 'x');
             gh = try std.fmt.parseInt(usize, it.first(), 10);
             gw = try std.fmt.parseInt(usize, it.next() orelse return 1, 10);
-        }
+        } else continue;
+        i += 1;
     }
     const md = model_dir orelse return usage(out);
     const rd = ref_dir orelse return usage(out);
@@ -42,8 +48,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const got = try arena.alloc(f32, want.len);
     const pool = try engine.Pool.create(gpa, io, @max(1, (std.Thread.getCpuCount() catch 2) / 2));
     defer pool.destroy();
+    const gpu: ?*engine.Gpu = if (use_gpu) try engine.Gpu.init(gpa, 0) else null;
+    defer if (gpu) |g| g.deinit();
     const t0 = engine.Gpu.now();
-    try v.encode(arena, pool, frame, gh, gw, got);
+    if (gpu) |g| {
+        if (!try engine.vision_gpu.encode(&v, arena, g, .{ .pool = pool }, &.{.{ .patches = frame, .gh = gh, .gw = gw, .out = got }})) {
+            try out.writeAll("zn vision-check: the GPU tower did not run (see above)\n");
+            return 1;
+        }
+    } else try v.encode(arena, pool, frame, gh, gw, got);
     const ms = @as(f64, @floatFromInt(engine.Gpu.now() - t0)) / 1e6;
     var worst: f32 = 0;
     var norm: f32 = 0;
@@ -58,7 +71,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         ng += g * g;
     }
     const cosine = dot / @sqrt(nw * ng);
-    try out.print("vision {d}x{d} patches in {d:.0} ms: max |diff| {d:.5} (|ref| max {d:.3}), cosine {d:.6}\n", .{ gh, gw, ms, worst, norm, cosine });
+    try out.print("vision ({s}) {d}x{d} patches in {d:.0} ms: max |diff| {d:.5} (|ref| max {d:.3}), cosine {d:.6}\n", .{ if (gpu != null) "gpu" else "cpu", gh, gw, ms, worst, norm, cosine });
     try out.flush();
     return if (cosine > 0.999) 0 else 1;
 }
@@ -71,7 +84,7 @@ fn readF32(io: std.Io, a: std.mem.Allocator, path: []const u8) ![]f32 {
 }
 
 fn usage(out: *std.Io.Writer) !u8 {
-    try out.writeAll("usage: zn vision-check --model DIR --ref DIR [--grid GHxGW]\n");
+    try out.writeAll("usage: zn vision-check --model DIR --ref DIR [--grid GHxGW] [--gpu]\n");
     try out.flush();
     return 1;
 }

@@ -6,6 +6,7 @@ const hyper = @import("hyper.zig");
 const ple = @import("ple.zig");
 const gdn = @import("gdn.zig");
 const attn = @import("attn.zig");
+
 const moe = @import("moe.zig");
 const state = @import("state.zig");
 const prefill_zig = @import("prefill.zig");
@@ -27,10 +28,16 @@ pub const Checkpoint = checkpoint.Checkpoint;
 pub const State = state.State;
 pub const DecodeProfile = state.DecodeProfile;
 pub const Mtp = @import("mtp.zig").Mtp;
+pub const draft_vocab = @import("draft_vocab.zig");
+pub const mtp_x = @import("mtp_x.zig");
 pub const vision = @import("vision.zig");
+pub const vision_lazy = @import("vision_lazy.zig");
 pub const image = @import("image.zig");
 pub const vision_input = @import("vision_input.zig");
+pub const vision_rand = @import("vision_rand.zig");
+pub const vision_gpu = @import("vision_gpu.zig");
 pub const Trace = state.Trace;
+pub const Hook = state.Hook;
 pub const Pool = @import("pool.zig").Pool;
 pub const spec = @import("spec.zig");
 pub const Session = @import("session.zig").Session;
@@ -38,6 +45,8 @@ pub const Gpu = @import("gpu.zig").Gpu;
 pub const offload = @import("offload.zig");
 pub const gpu_prec = @import("gpu_prec.zig");
 pub const placement = @import("placement.zig");
+pub const placement_mac = @import("placement_mac.zig");
+pub const kv_room = @import("kv_room.zig");
 pub const qmat = @import("qmat.zig");
 pub const quantize = @import("quantize.zig");
 pub const xfile = @import("xfile.zig");
@@ -46,13 +55,21 @@ pub const kld = @import("kld.zig");
 pub const bpx = @import("bpx.zig");
 pub const rot = @import("rot.zig");
 pub const devstep = @import("devstep.zig");
+pub const xadapt = @import("xadapt.zig");
+pub const xcache = @import("xcache.zig");
+pub const ttft = @import("ttft.zig");
+const filemap = @import("filemap.zig");
 pub const calib = @import("calib.zig");
 pub const gptq_layer = @import("gptq_layer.zig");
 pub const xerr = @import("xerr.zig");
 pub const xalloc = @import("xalloc.zig");
 pub const gptq_probe = @import("gptq_probe.zig");
+pub const xtune_probe = @import("xtune_probe.zig");
 pub const testdata = @import("testdata.zig");
 pub const diag = @import("diag.zig");
+pub const startup = @import("startup.zig");
+pub const trunk_cache = @import("trunk_cache.zig");
+pub const warm = @import("warm.zig");
 const Mat = mat.Mat;
 const matvec = mat.matvec;
 const Hyper = hyper.Hyper;
@@ -62,7 +79,7 @@ const Moe = moe.Moe;
 const Ple = ple.Ple;
 const rowq = @import("../quant/rowq.zig");
 
-const Layer = struct {
+pub const Layer = struct {
     kind: LayerKind,
     attn_hc: Hyper,
     mlp_hc: Hyper,
@@ -243,8 +260,24 @@ pub const Model = struct {
                     diag.set("checkpoint has no n-gram embedding shards for layer {d}", .{li});
                     return checkpoint.Error.MissingTensor;
                 }
-                for (shards.items) |sh| sh.randomAccess();
-                for (tables.items) |t| t.randomAccess();
+                for (shards.items) |sh| {
+                    sh.randomAccess();
+                    filemap.droppable(sh.data);
+                }
+                for (tables.items) |t| {
+                    t.randomAccess();
+                    filemap.droppable(t.data);
+                }
+                // a package's BF16 hot rows (zir/hot.zig): the marked rows point into them
+                if (ckpt.get(ld.name("ple.ple_embedding.ngram_embedding.hot_rows"))) |h| {
+                    const ids = ckpt.get(ld.name("ple.ple_embedding.ngram_embedding.hot_ids")) orelse return checkpoint.Error.MissingTensor;
+                    if (tables.items.len == 0 or h.dtype != .bf16 or h.shape.len != 2 or h.shape[1] != row_dim or ids.shape.len != 1 or ids.shape[0] != h.shape[0])
+                        return checkpoint.Error.ShapeMismatch;
+                    for (tables.items) |*t| {
+                        t.hot = h.data;
+                        t.hot_id = @import("ple_hot.zig").hashBytes(ids.data);
+                    }
+                }
                 const total_rows = rows_per_shard * n_shards;
                 if (offs[n_heads - 1] + sizes[n_heads - 1] > total_rows) return checkpoint.Error.ShapeMismatch;
 
@@ -419,8 +452,9 @@ pub const Model = struct {
             } else mat.matvecGather(self.lm_head, x, o.ids, o.logits);
             return o.logits;
         }
-        st.matvec(self.lm_head, st.x[0..H], st.logits);
-        return st.logits;
+        const lg = st.logits[0..self.lm_head.rows]; // an MTP head's draft vocabulary: fewer
+        st.matvec(self.lm_head, st.x[0..H], lg);
+        return lg;
     }
 
     /// Feed `tokens` as `step` would, but a chunk at a time, layer by layer (prefill.zig).
@@ -432,6 +466,7 @@ pub const Model = struct {
     pub fn prefillFed(self: *const Model, st: *State, tokens: []const u32, want_logits: bool, output: ?RestrictedOutput, sink: ?prefill_zig.Sink) !?[]const f32 {
         if (tokens.len == 0) return null;
         if (st.trace != null or tokens.len == 1) {
+            ttft.note(0, 0, 0, "steps");
             var out: ?[]const f32 = null;
             for (tokens, 0..) |*t, i| {
                 out = try self.stepWithOutput(st, t.*, want_logits and i + 1 == tokens.len, output);
@@ -442,6 +477,8 @@ pub const Model = struct {
         for (tokens) |t| if (t >= self.cfg.vocab_size) return Error.TokenOutOfRange;
         try prefill_zig.run(self, st, tokens, @max(1, st.prefill_chunk), null, null, sink);
         if (!want_logits) return null;
+        const t0 = ttft.now();
+        defer ttft.add(.head, t0);
         return self.head(st, output);
     }
 
@@ -467,18 +504,38 @@ pub const Model = struct {
 };
 
 test {
+    _ = @import("xtier.zig");
+    _ = @import("xtier_plan.zig");
+    _ = @import("xtier_model.zig");
     _ = @import("golden_test.zig");
     _ = @import("gpu_test.zig");
     _ = @import("attn_fit.zig");
     _ = @import("attn_dev_test.zig");
     _ = @import("q8g_test.zig");
     _ = @import("verify_test.zig");
+    _ = @import("gdn_round.zig");
+    _ = @import("gdn_tree_test.zig");
+    _ = @import("round_x_test.zig");
+    _ = @import("spec_cost.zig");
     _ = @import("qmat_test.zig");
     _ = @import("xfile_test.zig");
     _ = @import("xcache_test.zig");
+    _ = @import("xslab.zig");
+    _ = @import("xadapt.zig");
     _ = @import("determinism_test.zig");
+    _ = @import("handoff_test.zig");
+    _ = @import("defer.zig");
+    _ = @import("defer_run.zig");
+    _ = @import("defer_test.zig");
+    _ = @import("defer_round_test.zig");
     _ = @import("prefetch_test.zig");
     _ = @import("route_stats.zig");
+    _ = @import("route_trace.zig");
+    _ = @import("xslots.zig");
+    _ = @import("xsim_test.zig");
+    _ = @import("xshares.zig");
+    _ = @import("xsplit.zig");
+    _ = @import("xfreq.zig");
     _ = @import("kld.zig");
     _ = @import("matmat.zig");
     _ = @import("bpx.zig");
@@ -491,9 +548,16 @@ test {
     _ = @import("rot_test.zig");
     _ = @import("xrot_test.zig");
     _ = @import("xpf_test.zig");
+    _ = @import("pf_attn_test.zig");
+    _ = @import("ttft_test.zig");
+    _ = @import("ple_drop_test.zig");
+    _ = @import("filemap.zig");
     _ = @import("linalg.zig");
     _ = @import("gptq.zig");
     _ = @import("refine.zig");
+    _ = @import("xtune.zig");
+    _ = @import("stune.zig");
+    _ = @import("gptaq.zig");
     _ = @import("walk.zig");
     _ = @import("gptq_layer_test.zig");
     _ = @import("spec.zig");
@@ -503,12 +567,29 @@ test {
     _ = @import("pool.zig");
     _ = @import("session.zig");
     _ = @import("sensitivity.zig");
+    _ = @import("batch.zig");
+    _ = @import("batch_dev_test.zig");
+    _ = @import("batch_pp_test.zig");
+    _ = @import("prefix_cache.zig");
+    _ = @import("conv_file.zig");
     _ = Mtp;
+    _ = draft_vocab;
+    _ = mtp_x;
     _ = vision;
+    _ = vision_lazy;
     _ = image;
     _ = vision_input;
+    _ = vision_rand;
+    _ = @import("vision_attn.zig");
+    _ = @import("vision_gpu.zig");
+    _ = @import("vision_gpu_test.zig");
     _ = @import("state.zig");
     _ = placement;
+    _ = placement_mac;
+    _ = kv_room;
+    _ = startup;
+    _ = trunk_cache;
+    _ = warm;
 }
 
 test "decodeBatchStreams gives each position's final streams, as step does" {

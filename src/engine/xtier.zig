@@ -1,0 +1,253 @@
+//! Expert residency tiers for small RAM: the hottest experts (by routed counts) move into
+//! anonymous memory in place (warm.moveChunk), the rest stay file-mapped and fault in from
+//! the SSD when routed (the prefetcher, ZINC_PREFETCH=1, reads them ahead). Every address
+//! stays valid and reads the same bytes, so outputs are unchanged. setBudget(0) gives all
+//! the copied RAM back (idle, pause); a larger budget brings the hottest back. Linux only.
+const std = @import("std");
+const linux = std.os.linux;
+const bpx = @import("bpx.zig");
+const prefetch = @import("prefetch.zig");
+const filemap = @import("filemap.zig");
+const warm = @import("warm.zig");
+const os = @import("../sys/os.zig");
+
+pub const Tiers = struct {
+    layers: []const bpx.Layer,
+    counts: []std.atomic.Value(u32), // [layer * experts + e], routed uses since the last decay
+    hot: []bool, // resident (anonymous)
+    expert_bytes: []u64, // page-interior bytes a move covers, per expert
+    resident: std.atomic.Value(u64) = .init(0),
+    budget: std.atomic.Value(u64),
+    mu: std.atomic.Mutex = .unlocked, // one rebalance at a time
+    moves: u64 = 0,
+    drops: u64 = 0,
+    last_li: std.atomic.Value(usize) = .init(0),
+    span: []const u8, // the experts file's mapping
+    total: u64 = 0, // every expert's movable bytes
+    max_hot: usize, // experts a partial tier may hold apart (mapping count)
+    /// WILLNEED on route: only on an uncompressed file (compressed, it reads synchronously).
+    willneed: bool = false,
+
+    pub fn create(gpa: std.mem.Allocator, layers: []const bpx.Layer, span: []const u8, budget: u64, all_hot: bool) !*Tiers {
+        const ne = layers[0].gu.len;
+        const n = layers.len * ne;
+        const t = try gpa.create(Tiers);
+        t.* = .{ .layers = layers, .span = span, .max_hot = maxHot(), .counts = try gpa.alloc(std.atomic.Value(u32), n), .hot = try gpa.alloc(bool, n), .expert_bytes = try gpa.alloc(u64, n), .budget = .init(budget) };
+        @memset(t.counts, .init(0));
+        @memset(t.hot, all_hot);
+        var total: u64 = 0;
+        for (layers, 0..) |l, li| for (0..ne) |e| {
+            var rs: [4][]const u8 = undefined;
+            _ = prefetch.ranges(l, &.{@intCast(e)}, &rs);
+            var b: u64 = 0;
+            for (rs) |r| b += interior(r)[1] - interior(r)[0];
+            t.expert_bytes[li * ne + e] = b;
+            total += b;
+        };
+        t.total = total;
+        t.resident.store(if (all_hot) total else 0, .release);
+        return t;
+    }
+
+    /// (vm.max_map_count - 16384 for the rest of the process) / 8 pieces an expert.
+    fn maxHot() usize {
+        var buf: [32]u8 = undefined;
+        const fd = std.c.open("/proc/sys/vm/max_map_count", .{});
+        var lim: usize = 65530;
+        if (fd >= 0) {
+            defer _ = std.c.close(fd);
+            const k = std.c.read(fd, &buf, buf.len);
+            if (k > 0) lim = std.fmt.parseInt(usize, std.mem.trim(u8, buf[0..@intCast(k)], " \n"), 10) catch lim;
+        }
+        return (lim -| 16384) / 8;
+    }
+
+    pub fn destroy(t: *Tiers, gpa: std.mem.Allocator) void {
+        gpa.free(t.counts);
+        gpa.free(t.hot);
+        gpa.free(t.expert_bytes);
+        gpa.destroy(t);
+    }
+
+    fn layerOf(t: *Tiers, l: bpx.Layer) ?usize {
+        const g = t.last_li.load(.monotonic);
+        if (g < t.layers.len and t.layers[g].gu.ptr == l.gu.ptr) return g;
+        for (t.layers, 0..) |x, li| if (x.gu.ptr == l.gu.ptr) {
+            t.last_li.store(li, .monotonic);
+            return li;
+        };
+        return null;
+    }
+
+    /// Experts `sel` of layer `l` were routed (the step thread; a few atomics).
+    pub fn note(t: *Tiers, l: bpx.Layer, sel: []const u32) void {
+        const li = t.layerOf(l) orelse return;
+        const ne = t.layers[0].gu.len;
+        for (sel) |e| if (e < ne) {
+            _ = t.counts[li * ne + e].fetchAdd(1, .monotonic);
+            if (t.willneed and !t.hot[li * ne + e]) willNeed(t.layers[li], e);
+        };
+    }
+
+    /// Start reading a cold expert's pages (async readahead): a layer's misses then load
+    /// together (bench-lowram experts: 8 in flight 2.6 GB/s vs 0.3 one fault at a time).
+    fn willNeed(l: bpx.Layer, e: u32) void {
+        var rs: [4][]const u8 = undefined;
+        _ = prefetch.ranges(l, &.{e}, &rs);
+        for (rs) |r| {
+            const lo = std.mem.alignBackward(usize, @intFromPtr(r.ptr), std.heap.pageSize());
+            std.posix.madvise(@ptrFromInt(lo), @intFromPtr(r.ptr) + r.len - lo, std.posix.MADV.WILLNEED) catch {};
+        }
+    }
+
+    /// Keep the hottest experts within `budget` bytes resident (0: none); waits for a
+    /// round in progress. All or none move the whole span at once (one mapping, 2 MB
+    /// pages, warm.swapIn's 4 threads), not expert by expert.
+    pub fn setBudget(t: *Tiers, budget: u64) void {
+        t.budget.store(budget, .release);
+        while (!t.mu.tryLock()) std.Thread.yield() catch {};
+        defer t.mu.unlock();
+        if (t.span.len > 0 and (budget == 0 or budget >= t.total)) return t.whole(budget > 0);
+        t.round(std.math.maxInt(u64));
+    }
+
+    fn whole(t: *Tiers, hot: bool) void {
+        const lo, const hi = interior(t.span);
+        const ok = if (hot) warm.swapIn(t.span) else hi <= lo or unmove(lo, hi - lo);
+        if (!ok) return;
+        @memset(t.hot, hot);
+        t.resident.store(if (hot) t.total else 0, .release);
+        if (hot) t.moves += 1 else t.drops += 1;
+    }
+
+    /// Move at most `max_move` bytes toward the hottest set within the budget (the driver).
+    pub fn rebalance(t: *Tiers, max_move: u64) void {
+        if (!t.mu.tryLock()) return;
+        defer t.mu.unlock();
+        t.round(max_move);
+    }
+
+    /// Drop the cold first, then copy the hot, at most max_hot experts (each splits the
+    /// mapping into up to 8 pieces: vm.max_map_count). Halves the counts after.
+    fn round(t: *Tiers, max_move: u64) void {
+        if (!os.linux) return;
+        const n = t.counts.len;
+        // from a whole copy, cold holes would split the mapping as badly: start from none
+        if (t.span.len > 0 and std.mem.allEqual(bool, t.hot, true)) t.whole(false);
+        const order = std.heap.page_allocator.alloc(u32, n) catch return;
+        defer std.heap.page_allocator.free(order);
+        for (order, 0..) |*o, i| o.* = @intCast(i);
+        std.mem.sort(u32, order, t, struct {
+            fn hotter(s: *Tiers, a: u32, b: u32) bool {
+                const ca = s.counts[a].load(.monotonic);
+                const cb = s.counts[b].load(.monotonic);
+                return ca > cb or (ca == cb and a < b);
+            }
+        }.hotter);
+        const budget = t.budget.load(.acquire);
+        // the wanted set: hottest first while it fits (never-routed experts too, if room)
+        const want = std.heap.page_allocator.alloc(bool, n) catch return;
+        defer std.heap.page_allocator.free(want);
+        @memset(want, false);
+        var sum: u64 = 0;
+        var nw: usize = 0;
+        for (order) |i| if (sum + t.expert_bytes[i] <= budget and nw < t.max_hot) {
+            want[i] = true;
+            sum += t.expert_bytes[i];
+            nw += 1;
+        };
+        var moved: u64 = 0;
+        for (0..n) |i| if (t.hot[i] and !want[i]) {
+            if (t.apply(i, false)) moved += t.expert_bytes[i];
+        };
+        for (order) |i| if (want[i] and !t.hot[i]) {
+            if (moved >= max_move) break;
+            if (t.apply(i, true)) moved += t.expert_bytes[i];
+        };
+        for (t.counts) |*c| c.store(c.load(.monotonic) / 2, .monotonic);
+    }
+
+    fn apply(t: *Tiers, i: usize, hot: bool) bool {
+        if (!os.linux) return false;
+        const ne = t.layers[0].gu.len;
+        var rs: [4][]const u8 = undefined;
+        _ = prefetch.ranges(t.layers[i / ne], &.{@intCast(i % ne)}, &rs);
+        var ok = true;
+        for (rs) |r| {
+            const lo, const hi = interior(r);
+            if (hi > lo) ok = ok and (if (hot) warm.moveChunk(lo, hi - lo) else unmove(lo, hi - lo));
+        }
+        if (!ok) return false;
+        t.hot[i] = hot;
+        if (hot) {
+            _ = t.resident.fetchAdd(t.expert_bytes[i], .acq_rel);
+            t.moves += 1;
+        } else {
+            _ = t.resident.fetchSub(t.expert_bytes[i], .acq_rel);
+            t.drops += 1;
+        }
+        return true;
+    }
+
+    pub fn json(t: *const Tiers, w: *std.Io.Writer) !void {
+        var nh: usize = 0;
+        for (t.hot) |h| nh += @intFromBool(h);
+        try w.print("{{\"resident_mb\":{d},\"budget_mb\":{d},\"hot\":{d},\"experts\":{d},\"max_hot\":{d},\"moves\":{d},\"drops\":{d}}}", .{ t.resident.load(.acquire) >> 20, t.budget.load(.acquire) >> 20, nh, t.hot.len, t.max_hot, t.moves, t.drops });
+    }
+};
+
+/// The whole pages inside r (edge pages hold a neighbour's bytes: they stay as they are).
+fn interior(r: []const u8) [2]usize {
+    const lo = std.mem.alignForward(usize, @intFromPtr(r.ptr), std.heap.pageSize());
+    const hi = std.mem.alignBackward(usize, @intFromPtr(r.ptr) + r.len, std.heap.pageSize());
+    return .{ lo, @max(lo, hi) };
+}
+
+/// Map the file back over [at, at+n) (copied pages freed); false if not file-backed.
+pub fn unmove(at: usize, n: usize) bool {
+    if (!os.linux) return false;
+    const f = filemap.lookup(at) orelse return false;
+    const rc = linux.mmap(@ptrFromInt(at), n, .{ .READ = true }, .{ .TYPE = .PRIVATE, .FIXED = true }, f.fd, @intCast(f.off));
+    return linux.errno(rc) == .SUCCESS;
+}
+
+/// The tiers of the attached experts (load.zig), read by bpx.experts and the governor.
+pub var current: ?*Tiers = null;
+
+var driver: ?std.Thread = null;
+var stopping: std.atomic.Value(bool) = .init(false);
+/// Bytes a background round may move (copying 256 MB takes ~0.1-0.3 s).
+pub var round_bytes: u64 = 256 << 20;
+
+/// Rebalance `current` every `period_ms` on a background thread while experts are routed.
+pub fn startDriver(period_ms: u64) void {
+    stopping.store(false, .release);
+    driver = std.Thread.spawn(.{}, drive, .{period_ms}) catch null;
+}
+
+pub fn stopDriver() void {
+    stopping.store(true, .release);
+    if (driver) |d| d.join();
+    driver = null;
+}
+
+fn drive(period_ms: u64) void {
+    _ = @import("../gov/prio.zig").set(.helper);
+    while (!stopping.load(.acquire)) {
+        var ts: std.c.timespec = .{ .sec = @intCast(period_ms / 1000), .nsec = @intCast((period_ms % 1000) * std.time.ns_per_ms) };
+        _ = std.c.nanosleep(&ts, &ts);
+        const t = current orelse continue;
+        if (warm.busy()) continue;
+        var used: u64 = 0;
+        for (t.counts) |*c| used += c.load(.monotonic);
+        if (used > 0) t.rebalance(round_bytes);
+    }
+}
+
+pub fn note(l: bpx.Layer, sel: []const u32) void {
+    if (current) |t| t.note(l, sel);
+}
+
+test {
+    _ = @import("xtier_test.zig");
+}

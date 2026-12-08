@@ -10,6 +10,14 @@ const wizard = @import("wizard.zig");
 const gpu_opt = @import("gpu_opt.zig");
 const load = @import("load.zig");
 const slots = @import("../server/slots.zig");
+const Scheduler = @import("../server/scheduler.zig").Scheduler;
+const tools = @import("../tools/tools.zig");
+const PrefixCache = @import("../engine/prefix_cache.zig").Cache;
+const gov = @import("../gov/governor.zig");
+const hal = @import("../gpu/hal.zig");
+const ple = @import("../engine/ple.zig");
+const shutdown = @import("../sys/shutdown.zig");
+const conv_setup = @import("conv_setup.zig");
 
 /// Where scripts/get-ui.sh installs the chat UI.
 fn defaultUiDir(io: std.Io, arena: std.mem.Allocator, home: []const u8) ![]const u8 {
@@ -37,30 +45,51 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
     return p;
 }
 
-/// `zn serve --model <hf snapshot dir | ZIR package> [--port N] [--threads N] [--ctx N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar]`
+/// `zn serve --model <hf snapshot dir | ZIR package> [--host IP] [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar] [--no-tools]`
 /// The API key may come from ZINC_API_KEY instead (kept out of the process list).
+/// --host IP: the bind address (config "host", default 127.0.0.1); config "tailscale": also
+/// the Tailscale address. Peers other than loopback and Tailscale need the key (access.zig).
+/// --ctx N: the context cap (default 1M); nothing is reserved for it, KV grows in pages.
+/// --kv-nvfp4-after N: a conversation past N tokens (default 128K) whose BF16 KV would not
+/// fit in free RAM switches to NVFP4 (engine/kv_room.zig); never: refuse instead.
 /// --sessions N: conversations kept at once (default 3), each with its own state, within
-/// half the RAM free after loading (at least one --ctx conversation; server/slots.zig).
+/// half the RAM free after loading (server/slots.zig).
+/// Their requests decode together in one batch (server/scheduler.zig), drafts included.
+/// --conv-budget GB (default 20, 0: off): conversations idle --conv-idle MIN (default 5),
+/// evicted or open at shutdown (SIGINT/SIGTERM) are saved to <data dir>/cache/conv and
+/// restored when a prompt extends one (engine/conv_store.zig).
+/// A flag zn serve does not know, or one without its value or with a bad one: say which.
+fn badFlag(err: *std.Io.Writer, flag: []const u8, code: u8) u8 {
+    err.print("zn serve: unknown flag, or a missing or bad value: {s} (docs/16-cli-and-config.md)\n", .{flag}) catch {};
+    err.flush() catch {};
+    return code;
+}
+
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
     var ui_path: ?[]const u8 = null;
-    var port: u16 = 8080;
-    var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
-    var ctx: usize = 32768;
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    var port: u16 = @import("running.zig").servePort(io, arena, home); // ZINC_PORT, config.json
+    var threads: usize = @import("../sys/os.zig").defaultThreads();
+    var ctx: usize = 1 << 20;
     const saved = wizard.loadDeviceConfig(io, home);
     var ascii_only = saved.ascii_only;
     if (saved.ctx > 0) ctx = saved.ctx; // chosen in the wizard; --ctx overrides
-    var experts: ?[]const u8 = null;
-    var spec_n: usize = 0;
-    var mtp_path: ?[]const u8 = null;
+    var experts: ?[]const u8 = if (saved.experts().len > 0) try arena.dupe(u8, saved.experts()) else null;
+    var spec_n: ?usize = null;
+    var mtp_path: ?[]const u8 = if (saved.mtp == .on) try std.fmt.allocPrint(arena, "{s}/{s}/models/mtp.safetensors", .{ home, config.dataDirName(io, home) }) else null;
+    var host = saved.host;
     var gpu_spec: gpu_opt.Spec = if (saved.cpu_only) .{ .mode = .off } else .{ .ordinal = saved.gpu_ordinal };
     var ascii_output = false;
     var grammar = true;
+    var tools_on = true; // zn's own tools (docs/29); --no-tools: none anywhere
     var read_timeout_s: u32 = 60;
     var queue_timeout_s: u32 = 600;
     var n_sessions: usize = 3;
+    var image_px: ?usize = null; // unset: vision_input.budget
+    var conv_gb: u64 = conv_setup.default_budget_gb;
+    var conv_idle_min: u64 = conv_setup.default_idle_min;
     var api_key: ?[]const u8 = if (std.c.getenv("ZINC_API_KEY")) |k| std.mem.span(k) else null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -73,6 +102,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             grammar = false;
             continue;
         }
+        if (std.mem.eql(u8, a, "--no-tools")) {
+            tools_on = false;
+            continue;
+        }
         if (std.mem.eql(u8, a, "--ascii-only")) {
             ascii_only = true;
             continue;
@@ -81,23 +114,27 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             ascii_only = false;
             continue;
         }
-        if (i + 1 >= args.len) return usage;
+        if (i + 1 >= args.len) return badFlag(err, a, usage);
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else return usage;
+        if (std.mem.eql(u8, a, "--host")) host = @import("../server/access.zig").parse4(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage)) else return badFlag(err, a, usage);
     }
+    if (spec_n == 0 or saved.mtp == .off) mtp_path = null;
+    const lookup_depth = spec_n orelse if (mtp_path == null) engine.spec.default_lookup_depth else 0;
     // the startup plan's knobs (placement.zig); ZINC_PLAN_DRY=1 only prints the plan
     engine.placement.want.ctx = ctx;
     engine.placement.want.sessions = n_sessions;
     engine.placement.want.mtp = mtp_path != null;
     engine.placement.ram_free = slots.knownRam(io);
+    if (saved.ram_mib > 0) engine.placement.ram_free = @min(engine.placement.ram_free orelse std.math.maxInt(u64), saved.ram_mib << 20);
+    vram_cap = saved.vram_mib << 20;
     if (std.c.getenv("ZINC_PLAN_DRY") != null) {
         try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, out);
         return 0;
     }
     if (saved.mode == .multi_gpu and gpu_spec.mode != .off) try out.print("zn: the config asks for several GPUs; serve runs on one (GPU {d})\n", .{gpu_spec.ordinal});
     // default: where `zn pull` puts the checkpoint
-    const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
+    const model_dir = dir orelse try load.defaultModelDir(io, arena, home);
 
     // UI: --ui DIR, else the bundle compiled in, else <data dir>/ui (older installs), else the built-in page
     const bundle: ?*const ui_embed.Bundle = if (ui_embed.embedded.entries.len > 0) &ui_embed.embedded else null;
@@ -111,12 +148,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer if (ui_dir) |d| d.close(io);
     if (ui_dir != null) try out.print("zn serve: chat UI from {s}\n", .{ui_path orelse default_ui}) else if (bundle != null) try out.print("zn serve: chat UI built in ({d} files)\n", .{bundle.?.entries.len});
 
+    const sp = engine.startup;
+    sp.begin();
     var ckpt = load.open(io, gpa, model_dir) catch |e| {
         try err.print("zn serve: cannot open checkpoint in '{s}' ({s}) {s}\n", .{ model_dir, @errorName(e), engine.diag.last });
         try err.flush();
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer ckpt.deinit();
+    defer engine.warm.stop(); // before the mappings go
+    engine.trunk_cache.source = &ckpt;
+    sp.mark("open");
     const cfg_json = load.modelFile(io, arena, model_dir, &ckpt, &.{"config.json"}) orelse return @backingInt(config.ExitCode.pack_invalid);
     var model = engine.Model.init(gpa, &ckpt, cfg_json) catch |e| {
         try err.print("zn serve: cannot load model: {s} ({s})\n", .{ @errorName(e), engine.diag.last });
@@ -124,11 +166,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer model.deinit();
+    sp.mark("model");
+    load.background = true;
     const xbytes = (load.useExperts(io, arena, &ckpt, &model, experts, out) catch return @backingInt(config.ExitCode.pack_invalid)) orelse &.{};
+    sp.mark("experts");
     // after the experts: the row cache's size goes by the RAM they leave
     load.pleSetup(io, arena, &ckpt, &model, out) catch return @backingInt(config.ExitCode.usage);
+    sp.mark("ple");
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
+    engine.warm.start(); // the experts into RAM while the rest loads and requests come
     model.preload(gpu);
 
     const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
@@ -137,36 +184,45 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
+    sp.mark("tokenizer");
 
     const pool = try engine.Pool.create(gpa, io, threads);
     defer pool.destroy();
     var settings: slots.Settings = .{ .pool = pool, .max_context = ctx };
     // --spec N: draft up to N tokens a step by prompt lookup, verified in one batched pass
     // (ZINC_SPEC_TREE=1 with --mtp: lookup as a second branch beside MTP's, when greedy)
-    if (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null) settings.lookup_depth = spec_n;
+    if (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null) settings.lookup_depth = lookup_depth;
     // --mtp FILE: the MTP head drafts instead, --spec N tokens a round (default 2)
     var mtp: @import("gen.zig").Mtp = .{};
     defer mtp.deinit(gpa);
     if (mtp_path) |path| {
-        settings.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n) catch |e| {
+        settings.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n orelse 0, &tok) catch |e| {
             try err.print("zn serve: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
             try err.flush();
             return @backingInt(config.ExitCode.pack_invalid);
         };
     }
-    // long prompts' states go to ~/.zinc/cache, keyed to these weights and experts file
-    var vh = std.hash.Wyhash.init(engine.xfile.fingerprint(&model));
-    vh.update(xbytes[0..@min(xbytes.len, 4096)]);
-    // ZINC_PLE_CODEC, or an extract in a codec (the same rows)
-    for (model.layers) |*l| if (l.ple) |p| {
-        const ext = if (p.tables.len != 0 and !load.isPackage(&ckpt)) p.tables[0].codec else null;
-        if (p.recode orelse ext) |c| vh.update(@tagName(c));
-    };
-    settings.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/{s}/cache", .{ home, config.dataDirName(io, home) }), .variant = vh.final() };
+    sp.mark("mtp");
+    // long prompts' states go to ~/.zinc/cache, conversations to cache/conv, keyed to
+    // these weights and experts file
+    const variant = conv_setup.variant(&ckpt, &model, xbytes);
+    settings.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/{s}/cache", .{ home, config.dataDirName(io, home) }), .variant = variant };
+    settings.conv = try conv_setup.store(io, arena, gpa, home, variant, conv_gb);
     settings.gpu = gpu;
+    // adaptive VRAM (docs/26 §11): a cache with no slots yet still made, to grow later
+    const adapt_on = gpu != null and !(if (std.c.getenv("ZINC_VRAM_ADAPT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false);
+    engine.xcache.keep_empty = adapt_on;
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     settings.dev = dev;
+    const adapt = if (adapt_on) startAdapt(gpa, dev, &model) else null;
+    defer if (adapt) |a| {
+        hal.oom_hook = null;
+        @import("../engine/xpf.zig").planner = null;
+        @import("../engine/attn_dev.zig").grant = null;
+        a.destroy();
+    };
+    sp.mark("devstep");
     if (ascii_output) {
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
         settings.output = try engine.RestrictedOutput.init(arena, allowed);
@@ -174,44 +230,286 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.flush();
     }
 
-    // the vision encoder, if the model has one (its weights stay mapped until an image comes)
+    // the vision encoder, if the model has one: loaded on the first image (ZINC_LAZY=0: now)
     var vis: ?engine.vision.Vision = null;
+    var vis_lazy: ?engine.vision_lazy.Lazy = null;
+    defer if (vis_lazy) |*l| l.deinit();
     if (std.json.parseFromSliceLeaky(std.json.Value, arena, cfg_json, .{}) catch null) |root| {
-        if (engine.vision.VConfig.parse(root)) |vc| vis = engine.vision.Vision.init(arena, &ckpt, vc) catch blk: {
-            try out.print("zn serve: no vision encoder ({s}); images will be refused\n", .{engine.diag.last});
-            break :blk null;
-        };
+        if (engine.vision.VConfig.parse(root)) |vc| {
+            if (engine.vision_lazy.eager()) vis = engine.vision.Vision.init(arena, &ckpt, vc) catch blk: {
+                try out.print("zn serve: no vision encoder ({s}); images will be refused\n", .{engine.diag.last});
+                break :blk null;
+            } else vis_lazy = .{ .ckpt = &ckpt, .c = vc };
+        }
     }
+    // the tower's weights stay in VRAM when a full image and 1 GiB fit besides
+    var vis_res: ?engine.vision_gpu.Resident = if (vis) |*v| (if (gpu) |g| engine.vision_gpu.Resident.init(gpa, g, v, 1 << 30) catch null else null) else null;
+    defer if (vis_res) |*r| r.deinit(gpa);
+    if (vis_res != null) try out.print("zn serve: the vision tower's weights stay in VRAM\n", .{});
+    var image_cache: engine.vision_input.Cache = .{ .a = gpa };
+    defer image_cache.deinit();
+    sp.mark("vision");
     // the plan's share, else after the vision encoder: what is free now
     const planned = if (engine.placement.current) |p| (if (p.ram != null) p.session_bytes else null) else null;
-    const budget = planned orelse slots.defaultBudget(&model, ctx, n_sessions, slots.availableRam(io));
+    const free_ram = if (saved.ram_mib > 0) @min(slots.availableRam(io), saved.ram_mib << 20) else slots.availableRam(io);
+    const budget = planned orelse slots.defaultBudget(&model, ctx, n_sessions, free_ram);
+    // shared prompt prefixes: a quarter of that, at least an agent's system prompt and tools
+    const prefix_budget = @max(budget / 4, slots.perConversation(&model, @min(ctx, 32768)));
+    const serial = std.c.getenv("ZINC_SERIAL") != null;
+    var prefixes = PrefixCache.init(gpa, prefix_budget); // ZINC_SERIAL's (the scheduler has one)
+    defer prefixes.deinit();
+    settings.turn = tok.special_to_id.get("<|im_start|>");
+    if (serial) settings.prefixes = &prefixes;
     var sessions = try slots.Slots.init(gpa, &model, settings, n_sessions, budget);
     defer sessions.deinit();
-    try out.print("zn serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null) ", images on" else "" });
+    // the memory governor (docs/26 §5.1); ZINC_GOV=0: off
+    var g = governor(arena, io, &model, &sessions, gpu != null, adapt);
+    defer g.deinit();
+    const gov_off = if (std.c.getenv("ZINC_GOV")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    if (!gov_off) g.start();
+    if (g.thread != null) sessions.hook = g.hook();
+    // continuous batching (drafts too: each slot its own MTP head, rounds batched);
+    // ZINC_SERIAL=1 serves one request at a time instead
+    const sched: ?*Scheduler = if (!serial)
+        try Scheduler.create(gpa, io, &sessions, .{ .prefix_budget = prefix_budget, .mtp = if (mtp.head) |*h| h else null, .conv_idle_ns = conv_idle_min * 60 * std.time.ns_per_s })
+    else
+        null;
+    defer if (sched) |s| s.destroy();
+    if (sched) |s| try s.start();
+    sp.mark("slots");
+    try out.print("zn serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null or vis_lazy != null) ", images on" else "", if (sched != null) ", batched" else "" });
+    if (vis != null or vis_lazy != null) {
+        if (image_px) |px| try out.print("zn serve: images resized to at most {d} pixels (--image-max-pixels), encoded on the GPU when its VRAM allows\n", .{px}) else try out.print("zn serve: images up to {d} pixels on the GPU ({d} on the CPU, less if the context is short; --image-max-pixels sets it)\n", .{ engine.image.max_pixels, engine.image.cpu_max_pixels });
+    }
     // the vocab trie for constrained output (response_format, tool calls): built once
     var gv: ?Vocab = if (grammar) try Vocab.init(gpa, &tok, model.cfg.vocab_size) else null;
     defer if (gv) |*v| v.deinit();
-    try http.serve(gpa, .{
+    sp.mark("grammar");
+    sp.report(out);
+    // for `zn status` / `zn stop` (a stale file is noticed and removed there)
+    const data = try std.fmt.allocPrint(arena, "{s}/{s}", .{ home, config.dataDirName(io, home) });
+    std.Io.Dir.cwd().createDirPath(io, data) catch {};
+    // written once the port is ours (a second server that fails to bind leaves it alone)
+    const pid_file = try std.fmt.allocPrintSentinel(arena, "{s}/serve.pid", .{data}, 0);
+    // zn's own tools (docs/29): the built-ins, files and workspaces under the data dir
+    var store: tools.files.Store = .{ .root = data, .io = io };
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .env = .{ .io = io, .store = &store } };
+    defer rt.reg.deinit();
+    try tools.builtins.addAll(&rt.reg);
+    // the user's MCP servers (<data>/mcp.json, PUT /zinc/mcp), started now
+    var mcps: ?tools.builtins.mcp.Manager = null;
+    defer if (mcps) |*m| m.deinit();
+    if (tools_on) try startMcp(arena, gpa, io, data, &rt.reg, &mcps, out);
+    // Ctrl+C / SIGTERM from here on stop the server gracefully (sys/shutdown.zig)
+    try shutdown.install();
+    // the tools switch and mode for ZInC's clients come from /zinc/settings (settings.json)
+    @import("../server/settings_api.zig").loadTools(io, home);
+    @import("../tools/settings.zig").source = @import("../server/settings_api.zig").toolSettings;
+    const clean = try http.serve(gpa, .{
+        .tools = if (tools_on) &rt else null,
         .io = io,
         .ui_dir = ui_dir,
         .ui_bundle = bundle,
         .max_tokens = 8192, // agents often send no limit; their replies run long
+        .host = host,
+        .extra_host = if (saved.tailscale) @import("../server/access.zig").tailscaleAddr() else null,
         .port = port,
+        .pid_file = pid_file,
         .read_timeout_ms = read_timeout_s * 1000,
         .queue_timeout_ms = queue_timeout_s * 1000,
-        .api_key = if (api_key) |k| (if (k.len > 0) k else null) else null,
+        .api_key = if (api_key) |k| (if (k.len > 0) k else null) else @import("running.zig").storedKey(io, arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ home, config.dataDirName(io, home) })),
         .model_path = model_dir,
         .tensors_loaded = ckpt.map.count(),
         .model_file_bytes = ckpt.file_bytes,
         .slots = &sessions,
+        .scheduler = sched,
+        .governor = if (g.thread != null) &g else null,
         .tokenizer = &tok,
         .chat = .{ .ascii_only = ascii_only },
         .vision = if (vis) |*v| v else null,
+        .image_max_pixels = image_px,
+        .image_cache = &image_cache,
+        .vision_lazy = if (vis_lazy) |*l| l else null,
+        .vision_resident = if (vis_res) |*r| r else null,
         .grammar = grammar,
         .grammar_vocab = if (gv) |*v| v else null,
+        .experts_mode = load.experts_mode,
+        .conv_store = conv_store: {
+            const st = try arena.create(@import("../server/conv_store.zig").Store);
+            st.* = .{ .io = io, .dir = try @import("../server/conv_store.zig").Store.defaultDir(arena, io, home) };
+            break :conv_store st;
+        },
+        .home = home,
+        .restart = restart,
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
     }, out);
+    // stopped (sys/shutdown.zig): streams ended at their next token, the queue got 503s;
+    // the scheduler and the governor stop, then conversations are saved until a second
+    // before the watchdog's forced exit (5 s after the signal)
+    if (sched) |s| s.stop();
+    g.halt();
+    const open = sessions.unsaved();
+    if (open > 0) {
+        try out.print("zn serve: saving {d} conversation(s)\n", .{open});
+        try out.flush();
+        const left = sessions.saveAll();
+        if (left > 0) try out.print("zn serve: {d} conversation(s) not saved (out of time)\n", .{left});
+    }
+    _ = std.c.unlink(pid_file); // ours: only reached after a successful bind
+    if (restart_pending.load(.acquire)) { // POST /zinc/admin/restart: the same stop, then exec
+        try out.writeAll("zn serve: restarting\n");
+        try out.flush();
+        reexec();
+        try out.writeAll("zn serve: restart failed (exec)\n");
+    }
+    // a reply still holds the model, or the watchdog is near: skip the frees (the OS takes
+    // it all back)
+    if (!clean or shutdown.overdue()) {
+        try out.writeAll(if (clean) "zn serve: out of time; exiting without cleanup\n" else "zn serve: a request did not stop in time; exiting without cleanup\n");
+        try out.flush();
+        shutdown.exit(0);
+    }
     return 0;
+}
+
+/// POST /zinc/admin/restart: the graceful stop a signal starts (turns end at their next
+/// token and are stored, conversations saved), then run() execs this binary again with
+/// the same arguments minus the flags the admin page owns (config.json supplies them).
+fn restart() void {
+    restart_pending.store(true, .release);
+    shutdown.request(); // the accept loop sees it within its 1 s poll
+}
+
+var restart_pending: std.atomic.Value(bool) = .init(false);
+
+fn reexec() void {
+    var buf: [64 << 10]u8 = undefined;
+    const fd = std.c.open("/proc/self/cmdline", .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return;
+    const n = std.c.read(fd, &buf, buf.len - 1);
+    _ = std.c.close(fd);
+    if (n <= 0) return;
+    var mem: [64 << 10]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&mem);
+    const argv = restartArgv(fba.allocator(), buf[0..@intCast(n)]) catch return;
+    _ = std.c.execve("/proc/self/exe", argv.ptr, @ptrCast(std.c.environ));
+}
+
+/// NUL-separated argv without --host, --ctx, --experts and --mtp (and their values).
+pub fn restartArgv(a: std.mem.Allocator, cmdline: []const u8) ![:null]?[*:0]const u8 {
+    var out: std.ArrayList(?[*:0]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cmdline, "\x00"), 0);
+    while (it.next()) |arg| {
+        const flags = [_][]const u8{ "--host", "--ctx", "--experts", "--mtp" };
+        const owned = for (flags) |f| (if (std.mem.eql(u8, arg, f)) break true) else false;
+        if (owned) {
+            _ = it.next();
+            continue;
+        }
+        const joined = for (flags) |f| (if (std.mem.startsWith(u8, arg, f) and arg.len > f.len and arg[f.len] == '=') break true) else false;
+        if (joined) continue; // --host=x
+        try out.append(a, (try a.dupeSentinel(u8, arg, 0)).ptr);
+    }
+    return out.toOwnedSliceSentinel(a, null);
+}
+
+test "restart drops the flags the admin page owns" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const argv = try restartArgv(arena.allocator(), "zn\x00serve\x00--ctx\x0032768\x00--port\x009000\x00--host\x000.0.0.0\x00--mtp\x00x\x00--host=1.2.3.4\x00--ctx=9\x00");
+    try std.testing.expectEqual(@as(usize, 4), argv.len);
+    try std.testing.expectEqualStrings("--port", std.mem.span(argv[2].?));
+    try std.testing.expectEqualStrings("9000", std.mem.span(argv[3].?));
+}
+
+/// Config "vram_mib": the governor sees at most this much VRAM free (0: no cap).
+var vram_cap: u64 = 0;
+
+/// Starts the servers in `<data>/mcp.json` (read once: a PUT applies on restart) and
+/// registers their tools; one that fails to start is reported and has no tools.
+fn startMcp(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, data: []const u8, reg: *tools.tool.Registry, slot: *?tools.builtins.mcp.Manager, out: *std.Io.Writer) !void {
+    const mcp = tools.builtins.mcp;
+    const cfgs = try mcp.config.load(arena, io, try std.fmt.allocPrint(arena, "{s}/mcp.json", .{data}));
+    if (cfgs.len == 0) return;
+    slot.* = try mcp.Manager.init(gpa, io, cfgs);
+    const m = &slot.*.?;
+    try tools.builtins.addMcp(reg, arena, m);
+    for (cfgs) |c| if (c.enabled) if (m.status(c.name)) |e| try out.print("zn serve: MCP server {s} did not start: {s}\n", .{ c.name, @errorName(e) });
+    try out.print("zn serve: {d} MCP server(s), {d} tools\n", .{ cfgs.len, countMcp(reg) });
+}
+
+fn countMcp(reg: *const tools.tool.Registry) usize {
+    var n: usize = 0;
+    for (reg.list.items) |t| n += @intFromBool(std.mem.startsWith(u8, t.name, "mcp__"));
+    return n;
+}
+
+/// The memory governor over the PLE row caches, the slots and the experts if locked or floored.
+/// The adapter over the device step's expert cache (null: no cache, or it failed).
+fn startAdapt(gpa: std.mem.Allocator, dev: ?*engine.devstep.Dev, model: *const engine.Model) ?*engine.xadapt.Adapt {
+    const x = (dev orelse return null).xc orelse return null;
+    var nres: usize = 0;
+    while (nres < x.layers and x.resident(nres)) nres += 1;
+    const a = engine.xadapt.Adapt.create(gpa, x, model, nres, .{ .headroom = engine.placement.headroom }) catch return null;
+    a.setCap(vram_cap);
+    a.dev = dev;
+    engine.xadapt.active = a;
+    hal.oom_hook = engine.xadapt.oomHook;
+    @import("../engine/xpf.zig").planner = engine.xadapt.xpfGrant;
+    if (std.c.getenv("ZINC_MIRROR_BORROW")) |v| if (v[0] == '1') {
+        engine.xadapt.borrow = true;
+        @import("../engine/attn_dev.zig").grant = engine.xadapt.mirrorGrant;
+    };
+    return a;
+}
+
+fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions: *slots.Slots, has_gpu: bool, adapt: ?*engine.xadapt.Adapt) gov.Governor {
+    var caches: std.ArrayList(*ple.RowCache) = .empty;
+    for (model.layers) |*l| if (l.ple) |*p| if (ple.cacheOf(p)) |c| {
+        if (std.mem.indexOfScalar(*ple.RowCache, caches.items, c) == null) caches.append(arena, c) catch {};
+    };
+    const S = struct {
+        fn setBudget(p: *anyopaque, b: usize) void {
+            const sl: *slots.Slots = @ptrCast(@alignCast(p));
+            sl.setBudget(b);
+        }
+        fn vram() ?u64 {
+            const free = (hal.Backend.memInfo() orelse return null).free;
+            return if (vram_cap > 0) @min(free, vram_cap) else free;
+        }
+    };
+    return gov.Governor.init(io, .{
+        .caches = caches.items,
+        .slots_ctx = sessions,
+        .set_budget = S.setBudget,
+        .budget = sessions.budget,
+        .experts = if (std.mem.eql(u8, load.experts_mode, "locked") or load.floor_cg != null) load.experts_bytes else null,
+        .floor_cg = load.floor_cg,
+        .floor = load.floor_bytes,
+        .vram_free = if (has_gpu) S.vram else null,
+        .vram_keep = engine.placement.headroom + (300 << 20),
+        .vram_adapt = if (adapt) |a| a.hook() else null,
+        .idle = blk: {
+            idle_state = .{ .caches = caches.items };
+            break :blk &idle_state;
+        },
+        .idle_release_ms = @import("../gov/idle.zig").releaseMs(),
+    });
+}
+
+var idle_state: @import("../gov/idle.zig").Idle = .{};
+
+test {
+    _ = @import("serve_stop_test.zig");
+    _ = @import("serve_conv_test.zig");
+    _ = @import("serve_prefix_test.zig");
+}
+
+test "a bad flag is named, not a silent exit" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectEqual(@as(u8, 2), badFlag(&w, "--prot", 2));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "--prot") != null);
 }
 
 test "the default UI directory follows the data directory" {

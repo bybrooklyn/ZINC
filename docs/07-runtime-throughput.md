@@ -79,6 +79,49 @@ The range is honest: the active-parameter count in the release material includes
 
 With zero cache, 443 MB of expert weights must cross a 70 GB/s bus: **93 tok/s is the hard ceiling**. The cache breaks that ceiling by serving part of the traffic from VRAM, which is why hit rate — not kernel quality — is the variable worth optimising.
 
+## MTP drafts (2026-12-07)
+
+A draft costs the head's one layer plus its lm_head. Built since: the lm_head covers only a 32K draft vocabulary (`<head>.vocab`, made from token counts plus the added tokens; `ZINC_DRAFT_VOCAB=N`, `0` for the whole vocabulary; verification is unchanged, so output is exact), and the head's routed experts can live in VRAM as 4-bit bitplane rows while drafting (`mtp_x.zig`; the plan reserves 0.39 GiB when it fits after the attention mirror, i.e. at 16 GB, not at 8 GB; taken once rounds draft, given back after 128 rounds with only Depth's probes drafting, or when held is not 5% faster per head entry than the CPU's 4-bit rows; `ZINC_MTP_XHOST=1` keeps them on the CPU). `zn bench mtp` (random weights, 3070 Ti, two runs while other agents kept the GPU ~70% busy, so noisy):
+
+| | a draft | a feed (cut back + entry) |
+|---|---|---|
+| before: 4-bit experts on the CPU, full lm_head | 1.71-3.02 ms | 0.85-1.66 ms |
+| 32K vocabulary, 4-bit experts on the CPU | 0.66-0.76 ms | 0.56-0.69 ms |
+| 32K vocabulary, experts in VRAM | 0.58-0.69 ms (1.20 in one loaded run) | 0.47-0.76 ms |
+
+The vocabulary saves ~1.0 ms a draft (the int8 lm_head's 0.5 GB read). Once it is small, the CPU's 8 experts cost ~0.27 ms and VRAM saves one round trip and ~0.1 ms: worth its 0.39 GiB only when VRAM is spare, hence the measured hold.
+
+Modelled tok/s (spec_cost, constant acceptance p, best depth; plain step 18.9 ms at 8 GB, 14.4 ms at 16 GB from 70% expert uses in VRAM, same trunk):
+
+| p | 8 GB before | 8 GB after | 16 GB before | 16 GB after |
+|---|---|---|---|---|
+| 0.60 | 58 | 63 | 77 | 89 |
+| 0.75 | 67 | 75 | 89 | 107 |
+| 0.90 | 86 | 103 | 114 | 148 |
+
+Plain: 53 and 70. Real chained acceptance falls with depth, so these are upper bounds.
+
+### Measurement run (from the repo root; needs the box to itself, ~1.5 h, times estimated)
+
+```
+S=/home/brook/data/zinc-scratch/mtp; M=~/.zinc/models; mkdir -p $S
+zn calib-gen --model $M/raw --out $S/chat.txt --tokens 30000            # ~20 min: chat and tool turns
+zn mtp-accept --model $M/raw --mtp $M/mtp.safetensors --text tools/gate/code.txt --tokens 2000
+#   (also prose, math, tools) -> "draft 1: NN% ... tokens a round at depth k", "head: X ms a draft"
+zn mtp-tune --model $M/raw --mtp $M/mtp.safetensors --out $M/mtp-tuned.safetensors \
+  --data $S/mtp.data --text $S/chat.txt --text ~/.zinc/calib.txt --text evals/coding/humaneval.jsonl \
+  --text evals/math/gsm8k.jsonl --text src/cli/perf_long.txt --minutes 35
+#   collection: ~16.5 KB a position into $S (a rerun resumes); "draft vocabulary ... covers NN%";
+#   "acceptance before ... draft 1..4"; "step N: ... held-out top-1 NN% (best)"; early stop;
+#   "acceptance after ..." (expect draft 1 up); writes mtp-tuned.safetensors and .vocab
+zn mtp-accept --model $M/raw --mtp $M/mtp-tuned.safetensors --text tools/gate/code.txt --tokens 2000
+zn gen --model $M/raw --mtp $M/mtp-tuned.safetensors --user "Write a Python LRU cache" --max-tokens 400
+zn gen --model $M/raw --spec 0 --user "Write a Python LRU cache" --max-tokens 400   # plain
+#   gen prints "depth: draft 1..4 accepted ..., X ms a draft" and tok/s
+```
+
+The gate texts are held out of the training text (calib-gen skips seeds that quote them); every 20th collected window is held out for early stopping. Training is CPU only: the 32K lm_head takes ~0.7 s of a 512-position step (ZINC_TIME_LM=1), so ~1 s a step, 1500 steps at most ~25 min (early stopping usually sooner). A changed text needs a new --data (a mismatching file is refused).
+
 ## What is worth doing later
 
 | Optimisation | Gain | Cost |

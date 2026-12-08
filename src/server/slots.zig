@@ -1,8 +1,8 @@
 //! Conversation slots: up to N Sessions over one Model, Pool and GPU, so two agents taking
 //! turns each keep their own prefix instead of evicting the other's. A prompt goes to the
 //! slot whose history (or last prompt) is its longest exact token prefix, else to a free
-//! slot, else to the least recently used one, reset. One request at a time (model_lock):
-//! this is about state, not concurrency.
+//! slot, else to the least recently used one, reset. Slots serving a request are busy:
+//! never matched, reset or evicted (server/scheduler.zig runs several at once).
 //!
 //! Device step: Dev keeps one set of GDN buffers, not one per state. A Session pushes its
 //! GDN state up before decode and pulls it back after (resident prefill does the same around
@@ -13,11 +13,12 @@ const std = @import("std");
 const engine = @import("../engine/model.zig");
 const Session = engine.Session;
 const Image = @import("../engine/session.zig").Image;
+const shutdown = @import("../sys/shutdown.zig");
 
 /// What every slot's Session gets (serve's settings).
 pub const Settings = struct {
     pool: ?*engine.Pool = null,
-    max_context: usize = 32768,
+    max_context: usize = 1 << 20,
     speculative: ?engine.spec.Options = null,
     lookup_depth: usize = 0,
     disk: @FieldType(Session, "disk") = null,
@@ -25,6 +26,11 @@ pub const Settings = struct {
     gpu: @FieldType(engine.State, "gpu") = null,
     dev: @FieldType(engine.State, "dev") = null,
     prefill_chunk: usize = 512,
+    /// Saved conversations: idle, evicted and shut-down slots go there (Session.saveConv).
+    conv: @FieldType(Session, "conv") = null,
+    /// The shared prefix cache (serial serving; the scheduler has its own) and <|im_start|>.
+    prefixes: @FieldType(Session, "prefixes") = null,
+    turn: ?u32 = null,
 };
 
 /// A slot's figures as of its last request (read by /health without the model lock).
@@ -36,6 +42,7 @@ pub const Stat = struct {
     reused: usize = 0, // prompt tokens the last request skipped
     requests: u64 = 0,
     used: u64 = 0, // LRU tick
+    used_ns: u64 = 0, // wall clock at the last release (idle saves)
     gen: u64 = 0, // the session's counters, summed into the totals
     reuses: u64 = 0,
     loads: u64 = 0,
@@ -47,6 +54,7 @@ pub const Slots = struct {
     settings: Settings,
     sessions: []?Session,
     stats: []Stat,
+    busy: []bool,
     /// Bytes all slots may hold (KV plus recurrent state); the serving slot always stays.
     budget: usize,
     clock: u64 = 0,
@@ -54,33 +62,55 @@ pub const Slots = struct {
     evictions: u64 = 0,
     retired: Stat = .{}, // counters of evicted sessions
     lock: std.atomic.Mutex = .unlocked, // guards stats, retired, evictions
+    /// Told when a request starts and ends (the memory governor, gov/governor.zig).
+    hook: ?Hook = null,
+
+    pub const Hook = struct {
+        ctx: *anyopaque,
+        enter: *const fn (*anyopaque) void,
+        leave: *const fn (*anyopaque) void,
+    };
 
     pub fn init(gpa: std.mem.Allocator, model: *const engine.Model, settings: Settings, n: usize, budget: usize) !Slots {
         const sessions = try gpa.alloc(?Session, @max(1, n));
         errdefer gpa.free(sessions);
         @memset(sessions, null);
         const stats = try gpa.alloc(Stat, sessions.len);
+        errdefer gpa.free(stats);
         @memset(stats, .{});
-        return .{ .gpa = gpa, .model = model, .settings = settings, .sessions = sessions, .stats = stats, .budget = budget };
+        const busy = try gpa.alloc(bool, sessions.len);
+        @memset(busy, false);
+        return .{ .gpa = gpa, .model = model, .settings = settings, .sessions = sessions, .stats = stats, .busy = busy, .budget = budget };
     }
 
     pub fn deinit(self: *Slots) void {
         for (self.sessions) |*s| if (s.*) |*x| x.deinit();
         self.gpa.free(self.sessions);
         self.gpa.free(self.stats);
+        self.gpa.free(self.busy);
     }
 
     /// The session for `prompt` (with `images`, set on it), made or reset as needed; call
     /// finish after generating.
     /// A prompt the session would refuse evicts nothing.
     pub fn pick(self: *Slots, prompt: []const u32, images: []const Image) !*Session {
+        const i = try self.pickIndex(prompt, images);
+        self.active = i;
+        return &self.sessions[i].?;
+    }
+
+    /// pick's slot index, marked busy until release (error.AllBusy: none free).
+    pub fn pickIndex(self: *Slots, prompt: []const u32, images: []const Image) !usize {
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.settings.max_context) return error.ContextTooLong;
+        if (self.hook) |h| h.enter(h.ctx);
+        errdefer if (self.hook) |h| h.leave(h.ctx);
         var best: ?usize = null;
         var best_len: usize = 0;
         var free: ?usize = null;
-        var lru: usize = 0;
+        var lru: ?usize = null;
         for (self.sessions, 0..) |*s, i| {
+            if (self.busy[i]) continue;
             const x = &(s.* orelse {
                 if (free == null) free = i;
                 continue;
@@ -97,14 +127,14 @@ pub const Slots = struct {
                 best_len = n;
                 best = i;
             }
-            if (self.stats[i].used < self.stats[lru].used or self.sessions[lru] == null) lru = i;
+            if (lru == null or self.stats[i].used < self.stats[lru.?].used) lru = i;
         }
-        const i = best orelse free orelse lru;
+        const i = best orelse free orelse lru orelse return error.AllBusy;
         if (best == null and self.sessions[i] != null) self.evict(i);
         if (self.sessions[i] == null) self.sessions[i] = try self.make();
         self.clock += 1;
         self.take();
-        self.active = i;
+        self.busy[i] = true;
         self.stats[i].used = self.clock;
         self.lock.unlock();
         const s = &self.sessions[i].?;
@@ -113,17 +143,36 @@ pub const Slots = struct {
         const snap_state = if (s.snap == null) stateBytes(s) else 0;
         self.enforce(i, (prompt.len - best_len) * per_token + snap_state);
         s.images = images;
-        return s;
+        return i;
     }
 
     /// After a request on the active slot (errors too): record its figures, keep the budget.
     pub fn finish(self: *Slots) void {
-        const i = self.active orelse return;
-        self.record(i);
-        self.enforce(i, 0);
-        self.take();
+        self.release(self.active orelse return);
         self.active = null;
+    }
+
+    /// After a request on slot i (errors too): record its figures, keep the budget.
+    pub fn release(self: *Slots, i: usize) void {
+        self.record(i);
+        self.take();
+        self.busy[i] = false;
         self.lock.unlock();
+        self.enforce(i, 0);
+        if (self.hook) |h| h.leave(h.ctx);
+    }
+
+    /// A new budget, enforced now: between requests only (the governor holds its gate).
+    /// The most recently used slot always stays.
+    pub fn setBudget(self: *Slots, b: usize) void {
+        self.take();
+        self.budget = b;
+        self.lock.unlock();
+        var mru: ?usize = null;
+        for (self.sessions, 0..) |s, i| {
+            if (s != null and (mru == null or self.stats[i].used > self.stats[mru.?].used)) mru = i;
+        }
+        self.enforce(self.active orelse mru orelse return, 0);
     }
 
     fn make(self: *Slots) !Session {
@@ -134,6 +183,9 @@ pub const Slots = struct {
         s.max_context = c.max_context;
         s.speculative = c.speculative;
         s.disk = c.disk;
+        s.conv = c.conv;
+        s.prefixes = c.prefixes;
+        s.turn = c.turn;
         s.output = c.output;
         s.st.gpu = c.gpu;
         s.st.dev = c.dev;
@@ -149,10 +201,11 @@ pub const Slots = struct {
         self.take();
         defer self.lock.unlock();
         const st = &self.stats[i];
-        st.* = .{ .live = true, .tokens = s.history.items.len, .kv_bytes = kv, .state_bytes = fixed, .reused = s.reused_tokens, .requests = st.requests + 1, .used = st.used, .gen = s.tokens_generated, .reuses = s.prefix_reuses, .loads = s.disk_loads };
+        st.* = .{ .live = true, .tokens = s.history.items.len, .kv_bytes = kv, .state_bytes = fixed, .reused = s.reused_tokens, .requests = st.requests + 1, .used = st.used, .used_ns = nowNs(), .gen = s.tokens_generated, .reuses = s.prefix_reuses, .loads = s.disk_loads };
     }
 
     fn evict(self: *Slots, i: usize) void {
+        self.sessions[i].?.saveConv();
         self.sessions[i].?.deinit();
         self.sessions[i] = null;
         self.take();
@@ -164,6 +217,52 @@ pub const Slots = struct {
         self.retired.loads += st.loads;
         self.evictions += 1;
         self.stats[i] = .{};
+    }
+
+    /// Save the conversations idle for `idle_ns` (none busy is touched; the caller owns
+    /// the sessions, as the scheduler thread does; the governor's gate keeps its evictions
+    /// out). Near a stop's forced exit none is started (sys/shutdown.zig).
+    pub fn saveIdle(self: *Slots, idle_ns: u64) void {
+        if (self.settings.conv == null or self.due(idle_ns) == null) return;
+        // the gate only when one is due: entering marks the server busy for the governor
+        if (self.hook) |h| h.enter(h.ctx);
+        defer if (self.hook) |h| h.leave(h.ctx);
+        while (self.due(idle_ns)) |i| {
+            if (shutdown.overdue()) return;
+            const x = &self.sessions[i].?;
+            x.saveConv();
+            if (x.convPending()) return; // failed or cut short: not again this sweep
+        }
+    }
+
+    /// A slot not being served, idle `idle_ns`, whose conversation is not on disk yet.
+    fn due(self: *Slots, idle_ns: u64) ?usize {
+        const now = nowNs();
+        for (self.sessions, 0..) |*s, i| if (s.*) |*x| {
+            self.take();
+            const ok = !self.busy[i] and self.stats[i].used_ns + idle_ns <= now;
+            self.lock.unlock();
+            if (ok and x.convPending()) return i;
+        };
+        return null;
+    }
+
+    /// Save every conversation not being served (a stop); how many of them are left.
+    pub fn saveAll(self: *Slots) usize {
+        self.saveIdle(0);
+        return self.unsaved();
+    }
+
+    /// Conversations not being served whose state is not on disk yet.
+    pub fn unsaved(self: *Slots) usize {
+        var n: usize = 0;
+        for (self.sessions, 0..) |*s, i| if (s.*) |*x| {
+            self.take();
+            const busy = self.busy[i];
+            self.lock.unlock();
+            n += @intFromBool(!busy and x.convPending());
+        };
+        return n;
     }
 
     /// Bytes the live slots hold now (walks the states: under the model lock only).
@@ -181,7 +280,7 @@ pub const Slots = struct {
         while (self.usedBytes() +| extra > self.budget) {
             var victim: ?usize = null;
             for (self.sessions, 0..) |s, i| {
-                if (s == null or i == keep) continue;
+                if (s == null or i == keep or self.busy[i]) continue;
                 if (victim == null or self.stats[i].used < self.stats[victim.?].used) victim = i;
             }
             self.evict(victim orelse return);
@@ -192,10 +291,10 @@ pub const Slots = struct {
         while (!self.lock.tryLock()) std.atomic.spinLoopHint();
     }
 
-    pub fn processing(self: *Slots) ?usize {
+    pub fn processing(self: *Slots, i: usize) bool {
         self.take();
         defer self.lock.unlock();
-        return self.active;
+        return self.busy[i];
     }
 
     /// The slots and totals as JSON fields (no braces), for /health.
@@ -215,9 +314,14 @@ pub const Slots = struct {
             try out.print(alloc, "{s}{{\"slot\":{d},\"live\":{},\"tokens\":{d},\"kv_bytes\":{d},\"state_bytes\":{d},\"reused_tokens\":{d},\"requests\":{d},\"last_used\":{d}}}", .{ if (i > 0) "," else "", i, st.live, st.tokens, st.kv_bytes, st.state_bytes, st.reused, st.requests, st.used });
         }
         try out.print(alloc, "],\"session_bytes\":{d},\"session_budget\":{d},\"session_evictions\":{d},\"prefix_reuses\":{d},\"disk_cache_loads\":{d},\"tokens_generated\":{d}", .{ held, self.budget, self.evictions, t.reuses, t.loads, t.gen });
+        if (self.settings.conv) |c| try out.print(alloc, ",\"conv_saves\":{d},\"conv_loads\":{d}", .{ c.saves.load(.monotonic), c.loads.load(.monotonic) });
         return out.toOwnedSlice(alloc);
     }
 };
+
+fn nowNs() u64 {
+    return @intCast(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake).nanoseconds);
+}
 
 /// Whether the first `spans` images in s's state are the prompt's images before `upto`, as
 /// Session checks before reusing (pad tokens are the same for every image).
@@ -263,25 +367,27 @@ fn stateBytes(s: *const Session) usize {
     return if (s.snap != null) 2 * n else n;
 }
 
-/// Bytes one conversation of `ctx` tokens holds: BF16 K and V of every attention layer,
-/// plus the recurrent state twice (the snapshot's copy).
+/// Bytes one conversation of `ctx` tokens holds: BF16 K and V and the index keys of every
+/// attention layer, plus the recurrent state twice (the snapshot's copy).
 pub fn perConversation(model: *const engine.Model, ctx: usize) usize {
-    const c = &model.cfg;
-    var kv: usize = 0;
-    var rec: usize = 0;
-    const cd = 2 * c.num_k_heads * c.k_head_dim + c.num_v_heads * c.v_head_dim;
-    for (model.layers) |l| switch (l.kind) {
-        .indexed_attention => kv += 2 * 2 * c.num_kv_heads * c.head_dim,
-        .linear_attention => rec += (c.num_v_heads * c.k_head_dim * c.v_head_dim + (c.conv_kernel - 1) * cd) * @sizeOf(f32),
-    };
-    return ctx * kv + 2 * rec;
+    return ctx * engine.kv_room.tokenBytes(model, .bf16) + ctx * engine.kv_room.groupBytes(model) / @max(1, model.cfg.idx_group) + 2 * recurrentBytes(model);
 }
 
-/// The default budget: half the RAM free after loading, at least one full conversation,
-/// at most `n` of them.
+fn recurrentBytes(model: *const engine.Model) usize {
+    const c = &model.cfg;
+    const cd = 2 * c.num_k_heads * c.k_head_dim + c.num_v_heads * c.v_head_dim;
+    var rec: usize = 0;
+    for (model.layers) |l| if (l.kind == .linear_attention) {
+        rec += (c.num_v_heads * c.k_head_dim * c.v_head_dim + (c.conv_kernel - 1) * cd) * @sizeOf(f32);
+    };
+    return rec;
+}
+
+/// The default budget: half the RAM free after loading, at least one working-size
+/// conversation (placement.working), at most `n` of `ctx` (a cap, not a reservation).
 pub fn defaultBudget(model: *const engine.Model, ctx: usize, n: usize, avail: usize) usize {
-    const one = perConversation(model, ctx);
-    return std.math.clamp(avail / 2, one, one * @max(1, n));
+    const one = perConversation(model, @min(ctx, engine.placement.working));
+    return std.math.clamp(avail / 2, one, @max(one, perConversation(model, ctx) *| @max(1, n)));
 }
 
 /// availableRam, null when unknown.
@@ -299,11 +405,12 @@ pub fn availableRam(io: std.Io) usize {
         if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
         var it = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \t");
         const kb = std.fmt.parseInt(usize, it.next() orelse break, 10) catch break;
-        return kb * 1024;
+        return (kb * 1024) -| @import("../engine/warm.zig").pendingBytes(); // the experts copy to come
     }
     return std.math.maxInt(usize);
 }
 
 test {
     _ = @import("slots_test.zig");
+    _ = @import("conv_slots_test.zig");
 }

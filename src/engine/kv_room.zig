@@ -1,0 +1,134 @@
+//! The context limit is a cap: before a request, its KV (prompt + max_tokens) must fit
+//! in the RAM free now. If BF16 would not but NVFP4 would, and the conversation is past
+//! `nvfp4_after` tokens, its KV is re-encoded to NVFP4 at that request boundary; else
+//! error.ContextTooLargeForMemory (no swapping, no OOM).
+const std = @import("std");
+const State = @import("state.zig").State;
+const KvCodec = @import("state.zig").KvCodec;
+const Model = @import("model.zig").Model;
+const attn = @import("attn.zig");
+const nvfp4 = @import("../kv/nvfp4.zig");
+const bf16ToF32 = @import("../pack/safetensors.zig").bf16ToF32;
+
+/// --kv-nvfp4-after N: below N tokens KV stays BF16 (exact); maxInt: never switch.
+pub var nvfp4_after: usize = 131072;
+/// Reply tokens a request is checked for (a client's max_tokens may be the whole context).
+pub var reply_horizon: usize = 32768;
+/// RAM left free after a request's KV.
+pub var margin: u64 = 1 << 30;
+/// Free RAM now (null: unknown, no check); tests replace it.
+pub var avail: *const fn () ?u64 = procAvail;
+
+/// --kv-nvfp4-after's value: a token count, or never/off.
+pub fn parseAfter(v: []const u8) ?usize {
+    if (std.mem.eql(u8, v, "never") or std.mem.eql(u8, v, "off")) return std.math.maxInt(usize);
+    return std.fmt.parseInt(usize, v, 10) catch null;
+}
+
+/// KV bytes a token over every attention layer.
+pub fn tokenBytes(model: *const Model, codec: KvCodec) usize {
+    const c = &model.cfg;
+    return attnLayers(model) * attn.kvBytesPerToken(codec, c.head_dim, c.num_kv_heads);
+}
+
+/// Index key bytes a group over every attention layer.
+pub fn groupBytes(model: *const Model) usize {
+    return attnLayers(model) * 4 * model.cfg.idx_head_dim;
+}
+
+fn attnLayers(model: *const Model) usize {
+    var n: usize = 0;
+    for (model.layers) |l| n += @intFromBool(l.kind == .indexed_attention);
+    return n;
+}
+
+pub const Need = struct {
+    held: usize, // tokens in the state
+    total: usize, // after the request
+    codec: KvCodec,
+    bf16_tok: usize,
+    nv_tok: usize,
+    key_tok: usize, // index keys a token (codec-free)
+    avail: ?u64,
+    after: usize = 131072,
+    margin: u64 = 1 << 30,
+};
+
+/// keep: the codec as is; nvfp4: re-encode first.
+pub const Choice = enum { keep, nvfp4 };
+
+pub fn decide(n: Need) error{ContextTooLargeForMemory}!Choice {
+    const free = n.avail orelse return .keep;
+    const grow: u64 = n.total -| n.held;
+    const cur = if (n.codec == .bf16) n.bf16_tok else n.nv_tok;
+    if (grow * (cur + n.key_tok) + n.margin <= free) return .keep;
+    if (n.codec == .bf16 and n.total > n.after) {
+        const freed: u64 = @as(u64, n.held) * (n.bf16_tok -| n.nv_tok);
+        if (grow * (n.nv_tok + n.key_tok) + n.margin <= free + freed) return .nvfp4;
+    }
+    return error.ContextTooLargeForMemory;
+}
+
+/// decide for st growing to `total` tokens.
+pub fn check(model: *const Model, st: *const State, total: usize) !Choice {
+    if (st.kv_f32) return .keep;
+    const nv_ok = model.cfg.head_dim % nvfp4.blk == 0;
+    return decide(.{
+        .held = st.pos,
+        .total = total,
+        .codec = st.kv_codec,
+        .bf16_tok = tokenBytes(model, .bf16),
+        .nv_tok = tokenBytes(model, .nvfp4),
+        .key_tok = groupBytes(model) / @max(1, model.cfg.idx_group),
+        // the warm start's experts copy will still take its share
+        .avail = if (avail()) |a| a -| @import("warm.zig").pendingBytes() else null,
+        .after = if (nv_ok) nvfp4_after else std.math.maxInt(usize),
+        .margin = margin,
+    });
+}
+
+/// Re-encode st's BF16 KV rows as NVFP4, a layer at a time (its BF16 pages go back before
+/// the next layer's are encoded), and switch the state's codec.
+pub fn toNvfp4(st: *State, model: *const Model) !void {
+    if (st.kv_codec == .nvfp4 or st.kv_f32) return;
+    const c = &model.cfg;
+    const hd = c.head_dim;
+    if (hd % nvfp4.blk != 0) return error.UnsupportedHeadDim;
+    const rb = nvfp4.rowBytes(hd);
+    const row = try st.allocator.alloc(f32, hd);
+    defer st.allocator.free(row);
+    for (st.layers) |*ls| if (ls.attn) |*as| {
+        for ([_][2]*@TypeOf(as.k){ .{ &as.k, &as.k4 }, .{ &as.v, &as.v4 } }) |p| {
+            const src = p[0];
+            const dst = p[1];
+            dst.truncate(0);
+            for (0..src.len) |t| {
+                const in = std.mem.bytesAsSlice(u16, src.row(t));
+                const out = try dst.put(st.allocator, t);
+                for (0..c.num_kv_heads) |h| {
+                    for (row, in[h * hd ..][0..hd]) |*x, b| x.* = bf16ToF32(b);
+                    nvfp4.encodeRow(row, out[h * rb ..][0..rb]);
+                }
+            }
+            src.truncate(0);
+            src.trim();
+        }
+    };
+    st.kv_codec = .nvfp4;
+}
+
+/// MemAvailable from /proc/meminfo.
+pub fn procAvail() ?u64 {
+    if (@import("../sys/os.zig").macMem()) |m| return m.avail;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var buf: [4096]u8 = undefined;
+    const raw = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buf) catch return null;
+    const at = std.mem.indexOf(u8, raw, "MemAvailable:") orelse return null;
+    var it = std.mem.tokenizeAny(u8, raw[at + "MemAvailable:".len ..], " \t\n");
+    const kb = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
+    return kb * 1024;
+}
+
+test {
+    _ = @import("kv_room_test.zig");
+}

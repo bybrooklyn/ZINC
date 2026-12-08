@@ -9,8 +9,8 @@ const Pool = @import("../engine/pool.zig").Pool;
 const Gpu = @import("../engine/gpu.zig").Gpu;
 const decode = @import("expert_decode.zig");
 
-const H = 2048;
-const I = 512;
+pub const H = 2048;
+pub const I = 512;
 const E = 64;
 const K = 8;
 const N = 512; // prefill chunk
@@ -18,8 +18,17 @@ const N = 512; // prefill chunk
 pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     var prng = std.Random.DefaultPrng.init(2);
     const rnd = prng.random();
-    const scale: u16 = @bitCast(@as(f16, 0.01));
     var bytes_e: usize = 0;
+    const ls = try randomLayers(gpa, rnd, &bytes_e);
+    try decode.run(io, gpa, rnd, ls, H, I, K * bytes_e, out);
+    try rotCost(gpa, rnd, out);
+    try prefill(io, gpa, rnd, ls[0], out);
+    return 0;
+}
+
+/// decode.L layers of E random experts in the real shapes; bytes_e: one expert's bytes.
+pub fn randomLayers(gpa: std.mem.Allocator, rnd: std.Random, bytes_e: *usize) ![decode.L]bpx.Layer {
+    const scale: u16 = @bitCast(@as(f16, 0.01));
     var ls: [decode.L]bpx.Layer = undefined;
     for (&ls) |*l| {
         const gus = try gpa.alloc(bpx.XMat, E);
@@ -35,14 +44,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
             @memset(ds, scale);
             g.* = .init(.bp3, 2 * I, H, gp.ptr, gs.ptr);
             d.* = .init(.q4, H, I, dp.ptr, ds.ptr);
-            bytes_e = gp.len - 4 + gs.len * 2 + dp.len + ds.len * 2;
+            bytes_e.* = gp.len - 4 + gs.len * 2 + dp.len + ds.len * 2;
         }
         l.* = .{ .gu = gus, .dn = dns };
     }
-    try decode.run(io, gpa, rnd, ls, H, I, K * bytes_e, out);
-    try rotCost(gpa, rnd, out);
-    try prefill(io, gpa, rnd, ls[0], out);
-    return 0;
+    return ls;
 }
 
 /// Rotated experts' extra work a token (one thread, all of it serial): per layer, x (2048)
@@ -185,4 +191,8 @@ fn route(rnd: std.Random, order: []u32, start: *[E + 1]u32) void {
 
 fn pick(rnd: std.Random, sel: *[K]u32) void {
     decode.pick(rnd, E, sel);
+}
+
+test {
+    _ = decode;
 }

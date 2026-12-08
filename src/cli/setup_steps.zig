@@ -63,10 +63,11 @@ pub fn expertsOk(io: std.Io, a: std.mem.Allocator, model: []const u8, path: []co
     return v.level() != .block;
 }
 
-/// Minutes for the GPTQ build, scaled from the measured run by physical cores.
+/// Minutes for `zn compile`, scaled by physical cores from its step estimates for 8
+/// (two walks, GPTQ, the BF16 reference and two KL runs: ~22 min, not yet measured).
 pub fn gptqMinutes(cores: u32) u32 {
     const c: u32 = @max(cores, 1);
-    return @max(5, (787 * 8 / c + 59) / 60 + 2); // plus loading
+    return @max(8, (22 * 60 * 8 / c + 59) / 60);
 }
 
 /// Stamp of a passed smoke test: which experts file it ran with.
@@ -80,9 +81,9 @@ pub fn stampFor(io: std.Io, buf: []u8, experts: []const u8) []const u8 {
 }
 
 test "gptq estimate and smoke stamp" {
-    try std.testing.expectEqual(@as(u32, 16), gptqMinutes(8));
+    try std.testing.expectEqual(@as(u32, 22), gptqMinutes(8));
     try std.testing.expect(gptqMinutes(4) > gptqMinutes(16));
-    try std.testing.expectEqual(@as(u32, 5), gptqMinutes(1000));
+    try std.testing.expectEqual(@as(u32, 8), gptqMinutes(1000));
     var b: [64]u8 = undefined;
     try std.testing.expectEqualStrings("smoke ok 12 34\n", stampText(&b, 12, 34));
     try std.testing.expect(calib_text.len > 300_000);

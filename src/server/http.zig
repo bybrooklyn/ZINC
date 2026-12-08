@@ -6,28 +6,51 @@ const responses = @import("responses.zig");
 const placement = @import("placement.zig");
 const moe = @import("../engine/moe.zig");
 const stops = @import("stops.zig");
+const zstats = @import("stats.zig");
+const ctx_limit = @import("ctx_limit.zig");
+const setup_web = @import("setup_web.zig");
 const chat_resp = @import("../tok/chat_resp.zig");
 const grammar_req = @import("../tok/grammar_req.zig");
 const bpe = @import("../tok/bpe.zig");
 const engine = @import("../engine/model.zig");
 const Slots = @import("slots.zig").Slots;
+const Scheduler = @import("scheduler.zig").Scheduler;
+const Governor = @import("../gov/governor.zig").Governor;
 const Image = @import("../engine/session.zig").Image;
+const shutdown = @import("../sys/shutdown.zig");
+const tools_mod = @import("../tools/tools.zig");
+const agent = @import("agent.zig");
+const agent_api = @import("agent_api.zig");
+const tools_http = @import("tools_http.zig");
+const access = @import("access.zig");
+const conv_store = @import("conv_store.zig");
+const conv_api = @import("conv_api.zig");
+const conv_turn = @import("conv_turn.zig");
+const settings_api = @import("settings_api.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 const static_ui = @import("static_ui.zig");
 const ui_embed = @import("ui_embed.zig");
 const ui_html = @embedFile("ui.html");
 
-/// The reply being formatted hit its token limit (set from the session after generation; one
-/// generation at a time under model_lock).
-var reply_truncated: bool = false;
+/// The reply being formatted hit its token limit (set from the session after generation;
+/// per connection thread).
+threadlocal var reply_truncated: bool = false;
+/// The stop string a buffered reply ended at (Anthropic stop_sequence).
+threadlocal var reply_stop: ?[]const u8 = null;
 
 pub const ServerConfig = struct {
     host: [4]u8 = .{ 127, 0, 0, 1 },
+    /// A second address to listen on (the Tailscale one, from `zn setup`).
+    extra_host: ?[4]u8 = null,
+    /// The peer class every request gets (tests); null: from the socket.
+    test_peer: ?access.Peer = null,
     port: u16 = 8080,
     /// Chat UI files: a directory (`--ui`) wins over a bundle compiled in; neither, the built-in page.
     ui_dir: ?std.Io.Dir = null,
     ui_bundle: ?*const ui_embed.Bundle = null,
+    /// Written with our pid once listening (`zn status` / `zn stop`); the caller removes it.
+    pid_file: ?[:0]const u8 = null,
     model_path: ?[]const u8 = null,
     tensors_loaded: usize = 0,
     model_file_bytes: u64 = 0,
@@ -35,12 +58,24 @@ pub const ServerConfig = struct {
     loaded_model: ?*engine.Session = null,
     /// A session per conversation (serve): each request goes to the one it continues.
     slots: ?*Slots = null,
+    /// Serves the slots' requests together (continuous batching) instead of one at a time.
+    scheduler: ?*Scheduler = null,
+    /// The memory governor (serve): its state goes in /health as "memory".
+    governor: ?*Governor = null,
     tokenizer: ?*const bpe.Tokenizer = null,
     max_tokens: usize = 256,
     default_sample: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 },
     chat: chat.Options = .{},
     /// The vision encoder, when the model has one and it loaded (images are refused without).
     vision: ?*const engine.vision.Vision = null,
+    /// Images are resized to at most this many pixels (--image-max-pixels).
+    image_max_pixels: ?usize = null, // null: vision_input.budget decides
+    /// The last few encoded images (chats resend theirs every turn).
+    image_cache: ?*engine.vision_input.Cache = null,
+    /// Or loaded on the first image (serve's default): images are announced from the config.
+    vision_lazy: ?*engine.vision_lazy.Lazy = null,
+    /// The vision tower's weights kept in VRAM (when serve found room).
+    vision_resident: ?*const engine.vision_gpu.Resident = null,
     /// With io, connections get their own threads and generation takes `model_lock`,
     /// so health checks and model lists answer while a long prompt is prefilled.
     io: ?std.Io = null,
@@ -48,7 +83,7 @@ pub const ServerConfig = struct {
     read_timeout_ms: u32 = 60_000,
     /// A chat request waits this long for the model before 503 (Anthropic: 529) + Retry-After.
     queue_timeout_ms: u32 = 600_000,
-    /// When set, /v1 requests need `Authorization: Bearer <key>` or `x-api-key: <key>`.
+    /// Peers other than loopback and Tailscale need it (`Authorization: Bearer` or `x-api-key`).
     api_key: ?[]const u8 = null,
     /// The seed of a request that gives none (tests fix it).
     fresh_seed: *const fn (?std.Io) u64 = freshSeed,
@@ -56,6 +91,16 @@ pub const ServerConfig = struct {
     grammar: bool = true,
     /// The vocab trie for that (serve builds it); null: each constrained request builds one.
     grammar_vocab: ?*const grammar_req.Vocab = null,
+    /// Where the experts live (load.experts_mode), for /zinc/stats; "" unknown.
+    experts_mode: []const u8 = "",
+    /// zn's own tools (docs/29); null: none, every request as before.
+    tools: ?*const tools_mod.Runtime = null,
+    /// Stored conversations (/zinc/conversations); null: those routes are 404.
+    conv_store: ?*conv_store.Store = null,
+    /// $HOME, for config.json, settings.json and mcp.json (/zinc/settings, admin, mcp).
+    home: ?[]const u8 = null,
+    /// POST /zinc/admin/restart (serve re-execs itself); null: 501.
+    restart: settings_api.Restart = null,
 };
 
 /// Set the request's constraint on `lm`, if it asks for one; `unconstrain` after.
@@ -77,13 +122,24 @@ fn unconstrain(alloc: std.mem.Allocator, lm: *engine.Session, a: ?*grammar_req.A
 /// (the same seed, prompt and settings give the same reply) or else from fresh entropy, so
 /// a reply never depends on what other clients asked before. Sampling settings are read
 /// from each request over the server defaults; nothing carries over.
-fn reseed(cfg: ServerConfig, lm: *engine.Session, seed: ?u64) void {
+pub fn reseed(cfg: ServerConfig, lm: *engine.Session, seed: ?u64) void {
     lm.prng = .init(seed orelse cfg.fresh_seed(cfg.io));
 }
 
 var seed_counter: std.atomic.Value(u64) = .init(0);
 
-fn freshSeed(io: ?std.Io) u64 {
+/// For /health (zn status): when serve started, the last streamed reply's tok/s x 10.
+var started_s: std.atomic.Value(i64) = .init(0);
+var last_rate: std.atomic.Value(u32) = .init(0);
+extern "c" fn time(t: ?*i64) i64;
+
+pub fn noteRate(u: engine.Session.GenerationUsage) void {
+    const ns = u.decodeNs();
+    if (u.tokens < 2 or ns == 0) return;
+    last_rate.store(@intFromFloat(@as(f64, @floatFromInt(u.tokens - 1)) * 1e10 / @as(f64, @floatFromInt(ns))), .monotonic);
+}
+
+pub fn freshSeed(io: ?std.Io) u64 {
     var b: [8]u8 = undefined;
     if (io) |i| {
         i.random(&b);
@@ -106,14 +162,23 @@ fn hasModel(cfg: ServerConfig) bool {
 }
 
 /// The session for `prompt` (its images set on it); call doneWith after generating.
-fn sessionFor(cfg: ServerConfig, prompt: []const u32, images: []const Image) !*engine.Session {
+pub fn sessionFor(cfg: ServerConfig, prompt: []const u32, images: []const Image) !*engine.Session {
+    if (cfg.scheduler) |s| { // the scheduler picks the slot
+        front = engine.Session.front(s.gpa, s.model, s.runner(), s.slots.settings.max_context);
+        front.images = images;
+        return &front;
+    }
     if (cfg.slots) |sl| return sl.pick(prompt, images);
     const lm = cfg.loaded_model.?;
     lm.images = images;
     return lm;
 }
 
-fn doneWith(cfg: ServerConfig) void {
+/// The request handle of this connection thread, with a scheduler.
+threadlocal var front: engine.Session = undefined;
+
+pub fn doneWith(cfg: ServerConfig) void {
+    if (cfg.scheduler != null) return;
     if (cfg.slots) |sl| sl.finish();
 }
 
@@ -122,13 +187,24 @@ fn cpuPool(cfg: ServerConfig) ?*engine.Pool {
     return if (cfg.loaded_model) |lm| lm.st.pool else null;
 }
 
+fn maxContext(cfg: ServerConfig) usize {
+    if (cfg.slots) |sl| return sl.settings.max_context;
+    return if (cfg.loaded_model) |lm| lm.max_context else 0;
+}
+
+fn gpuOf(cfg: ServerConfig) ?*engine.Gpu {
+    if (cfg.slots) |sl| return sl.settings.gpu;
+    return if (cfg.loaded_model) |lm| lm.st.gpu else null;
+}
+
 /// Streams send a keep-alive between prefill chunks: agents drop a stream that sends no
 /// event for minutes (comments do not count for all of them), and a write that fails means
 /// the client left, so the work stops.
-const KeepAlive = struct { fd: std.c.fd_t, api: chat.Api };
+pub const KeepAlive = struct { fd: std.c.fd_t, api: chat.Api };
 
 fn keepAlive(ctx: *anyopaque) anyerror!void {
     const k: *const KeepAlive = @ptrCast(@alignCast(ctx));
+    if (shutdown.requested()) return error.ShuttingDown;
     try checkConnection(k.fd);
     try writeAll(k.fd, switch (k.api) {
         .anthropic => "event: ping\ndata: {\"type\":\"ping\"}\n\n",
@@ -137,14 +213,14 @@ fn keepAlive(ctx: *anyopaque) anyerror!void {
     });
 }
 
-fn setHook(lm: *engine.Session, k: *const KeepAlive) void {
+pub fn setHook(lm: *engine.Session, k: *const KeepAlive) void {
     lm.st.chunk_hook = .{ .ctx = @ptrCast(@constCast(k)), .f = keepAlive };
 }
 
 pub const ParsedToolCall = tool_call.Parsed;
 
-/// Tool schemas of the request being answered; the server handles one request at a time.
-var request_tools: ?std.json.Value = null;
+/// Tool schemas of the request being answered (per connection thread).
+threadlocal var request_tools: ?std.json.Value = null;
 
 pub fn parseToolCallAlloc(alloc: std.mem.Allocator, raw: []const u8) !ParsedToolCall {
     return tool_call.parse(alloc, raw, request_tools);
@@ -156,73 +232,10 @@ fn isValidJsonObject(alloc: std.mem.Allocator, raw: []const u8) bool {
     return parsed.value == .object;
 }
 
-/// Exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional `:port` (1-65535).
-fn isLocalHostValue(val: []const u8) bool {
-    var host = val;
-    var port: ?[]const u8 = null;
-    if (std.mem.lastIndexOfScalar(u8, val, ':')) |c| if (!std.mem.endsWith(u8, val, "::1]")) {
-        host = val[0..c];
-        port = val[c + 1 ..];
-    };
-    if (!std.ascii.eqlIgnoreCase(host, "localhost") and !std.mem.eql(u8, host, "127.0.0.1") and
-        !std.mem.eql(u8, host, "[::1]")) return false;
-    const p = port orelse return true;
-    if (p.len == 0 or p.len > 5) return false;
-    for (p) |ch| if (!std.ascii.isDigit(ch)) return false;
-    const n = std.fmt.parseInt(u32, p, 10) catch return false;
-    return n >= 1 and n <= 65535;
-}
-
-/// Guard against DNS rebinding and cross-origin browser requests to localhost:
-/// exactly one local Host, at most one local Origin.
-fn isAllowedLocalOrigin(req: []const u8) bool {
-    const hdr_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
-    var lines = std.mem.splitSequence(u8, req[0..hdr_end], "\r\n");
-    _ = lines.next(); // request line
-    var hosts: usize = 0;
-    var origins: usize = 0;
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "Host")) {
-            hosts += 1;
-            if (!isLocalHostValue(val)) return false;
-        } else if (std.ascii.eqlIgnoreCase(name, "Origin")) {
-            origins += 1;
-            const rest = if (std.mem.startsWith(u8, val, "http://")) val["http://".len..] else if (std.mem.startsWith(u8, val, "https://")) val["https://".len..] else return false;
-            if (!isLocalHostValue(rest)) return false;
-        }
-    }
-    return hosts == 1 and origins <= 1;
-}
-
-/// No key configured, a path outside /v1, or the right key in `Authorization: Bearer` or
-/// `x-api-key` (compared in constant time).
-fn isAuthorized(cfg: ServerConfig, req: []const u8) bool {
-    const key = cfg.api_key orelse return true;
-    const path = requestPath(req);
-    if (!std.mem.startsWith(u8, path, "/v1/") and
-        !std.mem.eql(u8, path, "/props") and !std.mem.eql(u8, path, "/slots") and
-        !std.mem.eql(u8, path, "/tokenize")) return true;
-    const hdr_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
-    var lines = std.mem.splitSequence(u8, req[0..hdr_end], "\r\n");
-    _ = lines.next();
-    var ok = false;
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        var val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "Authorization")) {
-            if (val.len < 7 or !std.ascii.eqlIgnoreCase(val[0..7], "Bearer ")) continue;
-            val = std.mem.trim(u8, val[7..], " \t");
-        } else if (!std.ascii.eqlIgnoreCase(name, "x-api-key")) continue;
-        if (val.len != key.len) continue;
-        var diff: u8 = 0;
-        for (val, key) |a, b| diff |= a ^ b;
-        ok = ok or diff == 0;
-    }
-    return ok;
+/// Access for `req` from the socket's peer (docs/29): see access.zig.
+fn verdict(cfg: ServerConfig, req: []const u8, fd: ?std.c.fd_t) access.Verdict {
+    const peer = cfg.test_peer orelse if (fd) |f| access.ofFd(f) else .loopback;
+    return access.check(cfg.api_key, peer, req);
 }
 
 /// Whether the header block has a header called `name` (any case).
@@ -410,7 +423,7 @@ fn formatAnthropicResponseWithThinking(alloc: std.mem.Allocator, raw_model_outpu
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
 
-    const stop_reason = if (ctx.tools.items.len > 0) "tool_use" else if (reply_truncated) "max_tokens" else "end_turn";
+    const stop_reason = if (ctx.tools.items.len > 0) "tool_use" else if (reply_truncated) "max_tokens" else if (reply_stop != null) "stop_sequence" else "end_turn";
     try out.appendSlice(alloc, "{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[");
 
     var first = true;
@@ -445,7 +458,13 @@ fn formatAnthropicResponseWithThinking(alloc: std.mem.Allocator, raw_model_outpu
 
     try out.appendSlice(alloc, "],\"stop_reason\":\"");
     try out.appendSlice(alloc, stop_reason);
-    try out.appendSlice(alloc, "\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}");
+    try out.appendSlice(alloc, "\",\"stop_sequence\":");
+    if (std.mem.eql(u8, stop_reason, "stop_sequence")) {
+        try out.append(alloc, '"');
+        try appendJsonEscaped(alloc, &out, reply_stop.?);
+        try out.append(alloc, '"');
+    } else try out.appendSlice(alloc, "null");
+    try out.appendSlice(alloc, ",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}");
     return out.toOwnedSlice(alloc);
 }
 
@@ -458,7 +477,7 @@ pub fn ignoreSigpipe(previous: ?*std.c.Sigaction) !void {
     if (std.c.sigaction(.PIPE, &action, previous) != 0) return error.SigpipeSetupFailed;
 }
 
-fn writeAll(fd: std.c.fd_t, data: []const u8) error{SocketWriteFailed}!void {
+pub fn writeAll(fd: std.c.fd_t, data: []const u8) error{SocketWriteFailed}!void {
     var off: usize = 0;
     while (off < data.len) {
         const n = std.c.write(fd, data.ptr + off, data.len - off);
@@ -599,7 +618,7 @@ fn formatAnthropicSseWithThinking(alloc: std.mem.Allocator, raw_model_output: []
     return ctx.out.toOwnedSlice(alloc);
 }
 
-fn sendHttp(fd: std.c.fd_t, status: []const u8, content_type: []const u8, body: []const u8) void {
+pub fn sendHttp(fd: std.c.fd_t, status: []const u8, content_type: []const u8, body: []const u8) void {
     sendHttpWith(fd, status, content_type, "", body);
 }
 
@@ -616,7 +635,7 @@ fn sendHttpWith(fd: std.c.fd_t, status: []const u8, content_type: []const u8, ex
 }
 
 /// The body's top-level "stream" is true (not a "stream" key inside messages or tools).
-fn wantsStream(alloc: std.mem.Allocator, req: []const u8) bool {
+pub fn wantsStream(alloc: std.mem.Allocator, req: []const u8) bool {
     const at = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return false;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, req[at + 4 ..], .{}) catch return false;
     defer parsed.deinit();
@@ -636,7 +655,7 @@ test "wantsStream reads the top-level stream field only" {
 
 const sampler = @import("../tok/sampler.zig");
 
-const ReqGenParams = struct {
+pub const ReqGenParams = struct {
     max_tokens: usize,
     sample: sampler.SampleParams,
     stops: []const []const u8 = &.{}, // request stop strings (point into the request JSON)
@@ -646,7 +665,7 @@ const ReqGenParams = struct {
     raw_reasoning: bool = false,
 };
 
-fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize, default_sample: sampler.SampleParams) ReqGenParams {
+pub fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize, default_sample: sampler.SampleParams) ReqGenParams {
     var out = ReqGenParams{ .max_tokens = default_max, .sample = default_sample };
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return out;
     defer parsed.deinit();
@@ -659,39 +678,41 @@ fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize
     }
     if (obj.get("timings_per_token")) |v| out.timings_per_token = v == .bool and v.bool;
     if (obj.get("reasoning_format")) |v| out.raw_reasoning = v == .string and std.mem.eql(u8, v.string, "none");
-    if (obj.get("max_tokens") orelse obj.get("max_completion_tokens") orelse obj.get("max_output_tokens") orelse obj.get("n_predict")) |mt| {
-        if (mt == .integer and mt.integer == -1) out.max_tokens = std.math.maxInt(usize);
-        if (mt == .integer and mt.integer > 0) {
-            out.max_tokens = @min(@as(usize, @intCast(mt.integer)), 16384);
-        }
+    // the first one given as a number (null skips); the context bounds any size
+    for ([_][]const u8{ "max_tokens", "max_completion_tokens", "max_output_tokens", "n_predict" }) |k| {
+        const mt = obj.get(k) orelse continue;
+        if (mt != .integer) continue;
+        if (mt.integer == -1) out.max_tokens = std.math.maxInt(usize);
+        if (mt.integer > 0) out.max_tokens = @intCast(mt.integer);
+        break;
     }
     if (obj.get("n_predict")) |v| {
         if (v == .integer and v.integer == 0) out.max_tokens = 0;
     }
-    if (obj.get("temperature")) |t| {
+    if (obj.get("temperature")) |t| if (t != .null) {
         const tf: f32 = switch (t) {
             .float => @floatCast(t.float),
             .integer => @floatFromInt(t.integer),
             else => 0.0,
         };
         out.sample.temperature = std.math.clamp(tf, 0.0, 2.0);
-    }
-    if (obj.get("top_p")) |tp| {
+    };
+    if (obj.get("top_p")) |tp| if (tp != .null) {
         const pf: f32 = switch (tp) {
             .float => @floatCast(tp.float),
             .integer => @floatFromInt(tp.integer),
             else => 0.95,
         };
         out.sample.top_p = std.math.clamp(pf, 0.05, 1.0);
-    }
-    if (obj.get("min_p")) |mp| {
+    };
+    if (obj.get("min_p")) |mp| if (mp != .null) {
         const f: f32 = switch (mp) {
             .float => @floatCast(mp.float),
             .integer => @floatFromInt(mp.integer),
             else => 0,
         };
         out.sample.min_p = std.math.clamp(f, 0.0, 1.0);
-    }
+    };
     if (obj.get("seed")) |sd| {
         if (sd == .integer) out.seed = @bitCast(sd.integer);
     }
@@ -701,25 +722,56 @@ fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize
     return out;
 }
 
-const Prompt = struct {
+pub const Prompt = struct {
     ids: []u32,
     thinking: bool,
     images: [][]u8 = &.{}, // base64, one per <|image_pad|> in ids
+    headers_sent: bool = false, // a stream's headers went out before the image encode
 
-    fn deinit(p: Prompt, alloc: std.mem.Allocator) void {
+    pub fn deinit(p: Prompt, alloc: std.mem.Allocator) void {
         alloc.free(p.ids);
         for (p.images) |im| alloc.free(im);
         alloc.free(p.images);
     }
 };
 
+fn imageOpts(cfg: ServerConfig, hook: ?engine.Hook) engine.vision_input.Opts {
+    return .{ .pool = cpuPool(cfg), .gpu = gpuOf(cfg), .hook = hook, .max_pixels = cfg.image_max_pixels, .resident = cfg.vision_resident, .cache = cfg.image_cache, .log = cfg.io != null };
+}
+
+/// Decode and resize the prompt's images: a bad one is refused here, before any encoding.
+fn planImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *const Prompt) !?engine.vision_input.Plan {
+    if (prompt.images.len == 0) return null;
+    // with the scheduler, decode runs meanwhile: the image cache, pool and GPU are shared
+    if (cfg.scheduler) |s| s.pause();
+    defer if (cfg.scheduler) |s| s.unpause();
+    const v = visionOf(cfg) orelse return error.NoVision;
+    const pad = tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision;
+    var o = imageOpts(cfg, null);
+    // an unset budget leaves the reply 1024 tokens of the context
+    const text = prompt.ids.len - prompt.images.len + 1024;
+    o.room = if (maxContext(cfg) > text) maxContext(cfg) - text else 0;
+    return try engine.vision_input.plan(alloc, v, prompt.ids, pad, prompt.images, o);
+}
+
 /// Encode the prompt's images (under the model lock) and expand each pad to its patch count.
 /// Null when there are none; deinit the result after the request (the session's images
 /// point into it).
-fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt) !?engine.vision_input.Out {
-    if (prompt.images.len == 0) return null;
-    const v = cfg.vision orelse return error.NoVision;
-    var vis = try engine.vision_input.prepare(alloc, v, cpuPool(cfg), prompt.ids, tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision, prompt.images);
+pub fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt) !?engine.vision_input.Out {
+    var p = try planImages(alloc, cfg, tok, prompt) orelse return null;
+    defer p.deinit(alloc);
+    return try encodeImages(alloc, cfg, tok, prompt, &p, null);
+}
+
+/// withImages after planImages; `hook` runs after each encoder layer.
+fn encodeImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Tokenizer, prompt: *Prompt, p: *engine.vision_input.Plan, hook: ?engine.Hook) !engine.vision_input.Out {
+    const pad = tok.special_to_id.get("<|image_pad|>").?;
+    if (cfg.scheduler) |s| s.pause();
+    defer if (cfg.scheduler) |s| s.unpause();
+    // a stop ends it between encoder layers, so the scheduler's pause lifts (sys/shutdown.zig)
+    var none: u8 = 0;
+    const h = hook orelse engine.Hook{ .ctx = &none, .f = shutdown.chunkCheck };
+    var vis = try engine.vision_input.run(alloc, visionOf(cfg) orelse return error.NoVision, p, prompt.ids, pad, imageOpts(cfg, h));
     errdefer vis.deinit(alloc);
     const expanded = try alloc.dupe(u32, vis.ids);
     alloc.free(prompt.ids);
@@ -727,8 +779,43 @@ fn withImages(alloc: std.mem.Allocator, cfg: ServerConfig, tok: *const bpe.Token
     return vis;
 }
 
+/// A stream's progress while its images are encoded: llama.cpp's prompt_progress for clients
+/// that ask (return_progress; its UI shows a percentage), else the usual keep-alive.
+const ImageProgress = struct {
+    ka: KeepAlive,
+    progress: bool,
+    done: usize = 0,
+    total: usize = 0,
+    t0: i64,
+
+    fn f(ctx: *anyopaque) anyerror!void {
+        const p: *ImageProgress = @ptrCast(@alignCast(ctx));
+        if (shutdown.requested()) return error.ShuttingDown;
+        if (!p.progress) return keepAlive(@ptrCast(&p.ka));
+        try checkConnection(p.ka.fd);
+        var buf: [160]u8 = undefined;
+        try writeAll(p.ka.fd, try std.fmt.bufPrint(&buf, "data: {{\"choices\":[],\"prompt_progress\":{{\"total\":{d},\"cache\":0,\"processed\":{d},\"time_ms\":{d}}}}}\n\n", .{ p.total, p.done, nowMs() - p.t0 }));
+    }
+
+    fn layer(ctx: *anyopaque) anyerror!void {
+        const p: *ImageProgress = @ptrCast(@alignCast(ctx));
+        p.done += 1;
+        return f(ctx);
+    }
+};
+
+fn wantsProgress(root: ?std.json.ObjectMap) bool {
+    const v = (root orelse return false).get("return_progress") orelse return false;
+    return v == .bool and v.bool;
+}
+
+pub const sse_headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+
 /// Request body -> prompt token ids. `thinking` says the prompt ends inside an open <think>.
-fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options) !Prompt {
+pub fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options) !Prompt {
+    engine.ttft.begin();
+    const t0 = engine.ttft.now();
+    defer engine.ttft.add(.tokenize, t0);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const prompt = try chat.encode(arena.allocator(), api, body, opts);
@@ -751,12 +838,13 @@ fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api,
 }
 
 // A read EOF can be a client half-close. Only cancel on a socket error or hangup.
-fn checkConnection(fd: std.c.fd_t) !void {
+pub fn checkConnection(fd: std.c.fd_t) !void {
     var fds = [_]std.c.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
     if (std.c.poll(&fds, fds.len, 0) > 0) return error.ClientDisconnected;
 }
 
 fn clientGone(ctx: *anyopaque) anyerror!void {
+    if (shutdown.requested()) return error.ShuttingDown;
     try checkConnection(@as(*const std.c.fd_t, @ptrCast(@alignCast(ctx))).*);
 }
 
@@ -771,6 +859,7 @@ fn generateBuffered(fd: ?std.c.fd_t, lm: *engine.Session, alloc: std.mem.Allocat
         ids: std.ArrayList(u32) = .empty,
 
         fn onToken(self: *@This(), id: u32) !void {
+            if (shutdown.requested()) return error.StopSequence; // a clean, short reply
             if (self.fd) |f| try checkConnection(f);
             try self.ids.append(self.alloc, id);
             // with stop strings, watch the text and end at the first one
@@ -801,14 +890,18 @@ fn generateBuffered(fd: ?std.c.fd_t, lm: *engine.Session, alloc: std.mem.Allocat
 /// `text` up to the earliest stop string (the stop string is not part of the reply).
 fn cutAtStop(text: []const u8, stop_list: []const []const u8) []const u8 {
     var end = text.len;
+    reply_stop = null;
     for (stop_list) |st| {
         if (st.len == 0) continue;
-        if (std.mem.indexOf(u8, text, st)) |i| end = @min(end, i);
+        if (std.mem.indexOf(u8, text, st)) |i| if (i < end) {
+            end = i;
+            reply_stop = st;
+        };
     }
     return text[0..end];
 }
 
-const Response = struct { status: []const u8, content_type: []const u8, body: []u8 };
+pub const Response = struct { status: []const u8, content_type: []const u8, body: []u8 };
 
 fn requestTarget(req: []const u8) []const u8 {
     const line = std.mem.sliceTo(req, '\r');
@@ -832,10 +925,50 @@ fn jsonResponse(alloc: std.mem.Allocator, value: anytype) !Response {
     };
 }
 
-fn contextSize(cfg: ServerConfig) usize {
+pub fn contextSize(cfg: ServerConfig) usize {
     if (cfg.slots) |sl| return sl.settings.max_context;
     if (cfg.loaded_model) |lm| return lm.max_context;
     return 0;
+}
+
+/// The engine's side of /zinc/stats (slot figures as of their last request).
+fn engineStats(cfg: ServerConfig) zstats.Engine {
+    var e: zstats.Engine = .{ .model = model_id, .loaded = hasModel(cfg), .context_limit = contextSize(cfg), .experts = cfg.experts_mode };
+    var dev: ?*engine.devstep.Dev = null;
+    if (cfg.slots) |sl| {
+        while (!sl.lock.tryLock()) std.atomic.spinLoopHint();
+        defer sl.lock.unlock();
+        e.generating = sl.active != null;
+        var newest: u64 = 0;
+        for (sl.stats) |st| if (st.live and st.used >= newest) {
+            newest = st.used;
+            e.context_used = st.tokens;
+        };
+        dev = sl.settings.dev;
+    } else if (cfg.loaded_model) |lm| {
+        e.context_used = lm.history.items.len;
+        dev = lm.st.dev;
+    }
+    if (dev) |d| if (d.xc) |xc| {
+        e.expert_cache = .{
+            .hits = @atomicLoad(u64, &xc.s.hits, .monotonic),
+            .lookups = @atomicLoad(u64, &xc.s.lookups, .monotonic),
+            .fills = @atomicLoad(u64, &xc.s.fills, .monotonic),
+            .uses = @atomicLoad(u64, &xc.uses, .monotonic),
+            .served = @atomicLoad(u64, &xc.s.hits, .monotonic) + @atomicLoad(u64, &xc.res_uses, .monotonic),
+        };
+    };
+    if (engine.xadapt.active) |a| e.vram_plan = a.report();
+    return e;
+}
+
+/// The vision tower, loading it now if lazy (null: none, or it failed to load).
+fn visionOf(cfg: ServerConfig) ?*const engine.vision.Vision {
+    return cfg.vision orelse if (cfg.vision_lazy) |l| l.get() else null;
+}
+
+fn hasVision(cfg: ServerConfig) bool {
+    return cfg.vision != null or cfg.vision_lazy != null;
 }
 
 fn props(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
@@ -843,6 +976,8 @@ fn props(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
     return jsonResponse(alloc, .{
         .role = "model",
         .model_path = cfg.model_path orelse "",
+        .commit = @import("build_info").commit, // zn eval keys its history on these two
+        .grammar = cfg.grammar,
         .total_slots = if (cfg.slots) |sl| sl.sessions.len else @as(usize, @intFromBool(cfg.loaded_model != null)),
         .default_generation_settings = .{
             .n_ctx = contextSize(cfg),
@@ -860,19 +995,20 @@ fn props(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
             @as([]const []const u8, &.{ "low", "high", "xhigh" })
         else
             @as([]const []const u8, &.{}) },
-        .modalities = .{ .vision = ready and cfg.vision != null, .audio = false, .video = false },
+        .modalities = .{ .vision = ready and hasVision(cfg), .audio = false, .video = false },
         .cors_proxy_enabled = false,
         .ui_agent = false,
+        .warming = engine.warm.status(),
     });
 }
 
 fn slotsResponse(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
     const Slot = struct { id: usize, n_ctx: usize, is_processing: bool };
     const n = if (cfg.slots) |sl| sl.sessions.len else @as(usize, @intFromBool(cfg.loaded_model != null));
-    const active = if (cfg.slots) |sl| sl.processing() else null;
+    const sl = cfg.slots;
     const result = try alloc.alloc(Slot, n);
     defer alloc.free(result);
-    for (result, 0..) |*slot, id| slot.* = .{ .id = id, .n_ctx = contextSize(cfg), .is_processing = active == id };
+    for (result, 0..) |*slot, id| slot.* = .{ .id = id, .n_ctx = contextSize(cfg), .is_processing = if (sl) |x| x.processing(id) else false };
     return jsonResponse(alloc, result);
 }
 
@@ -929,6 +1065,10 @@ const ChatFailure = struct {
         } };
     }
 
+    fn shuttingDown(api: chat.Api) ChatFailure {
+        return init(api, "503 Service Unavailable", "server_shutting_down", "overloaded_error", "the server is shutting down");
+    }
+
     fn fromError(api: chat.Api, err: anyerror) ChatFailure {
         return switch (err) {
             error.InvalidRequest => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "could not read messages (text content only)"),
@@ -940,18 +1080,23 @@ const ChatFailure = struct {
             error.UnsupportedContent => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported content: images must be base64 data (no remote URLs); no audio or files"),
             error.NoVision => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "this server was started without the vision encoder"),
             error.InvalidImage, error.BadImage => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "the image could not be decoded (PNG or JPEG, base64)"),
-            error.ImageTooLarge => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "the image is too large"),
+            error.ImageTooLarge => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "the image is too large (at most 8192 pixels a side, 16.7 million in all)"),
             error.InvalidToolArguments => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "tool call arguments must be a JSON object"),
             error.UnsupportedRole => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported message role"),
             error.EmptyPrompt => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "prompt contains no tokens"),
             error.ContextTooLong => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "prompt exceeds the context limit (raise it with --ctx)"),
+            error.InvalidContextLimit => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_context must be a whole number from 1 to the server's context (n_ctx in /props)"),
+            error.ContextTooLargeForMemory => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "context too large for available memory (free RAM, or --kv-nvfp4-after to allow 4-bit KV sooner)"),
             error.InvalidResponseFormat => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported response_format, tool_choice or tool schema"),
+            error.UnsupportedServerTool => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "zinc runs only the web_search and web_fetch server tools"),
+            error.BadDomains => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "allowed_domains or blocked_domains (not both): bare domains, * only in a path"),
+            error.ShuttingDown => shuttingDown(api),
             else => init(api, "500 Internal Server Error", "server_error", "api_error", "chat generation failed"),
         };
     }
 };
 
-fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming: bool) void {
+pub fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming: bool) void {
     std.debug.print("{s}: {s}\n", .{ switch (api) {
         .openai => "/v1/chat/completions",
         .anthropic => "/v1/messages",
@@ -965,8 +1110,9 @@ fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming: bo
         return;
     }
     var buf: [512]u8 = undefined;
-    if (api == .responses) {
-        const ev = std.fmt.bufPrint(&buf, "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\",\"error\":{s}}}}}\n\n", .{failure.body}) catch unreachable;
+    if (api == .responses) { // response.error is {code, message}: unwrap {"error":{"type":..}}
+        const inner = failure.body["{\"error\":{\"type\"".len .. failure.body.len - 1];
+        const ev = std.fmt.bufPrint(&buf, "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\",\"error\":{{\"code\"{s}}}}}\n\n", .{inner}) catch unreachable;
         writeAll(fd, ev) catch {};
         return;
     }
@@ -978,6 +1124,22 @@ fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming: bo
     writeAll(fd, event) catch {};
 }
 
+test "a failed Responses stream: response.error is {code, message}" {
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    reportChatFailure(fds[0], .responses, error.InvalidRequest, true);
+    _ = std.c.close(fds[0]);
+    var buf: [1024]u8 = undefined;
+    const n: usize = @intCast(std.c.read(fds[1], &buf, buf.len));
+    const line = buf[std.mem.indexOf(u8, buf[0..n], "data: ").? + 6 .. std.mem.lastIndexOf(u8, buf[0..n], "\n\n").?];
+    const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+    defer v.deinit();
+    const e = v.value.object.get("response").?.object.get("error").?.object;
+    try std.testing.expectEqualStrings("invalid_request_error", e.get("code").?.string);
+    try std.testing.expect(e.get("message") != null and e.get("error") == null);
+}
+
 pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !Response {
     return handleRequestWithSocket(alloc, cfg, req, null) catch |err| {
         const failure = ChatFailure.fromError(chatApi(req) orelse return err, err);
@@ -986,38 +1148,72 @@ pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u
 }
 
 fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: ?std.c.fd_t) !Response {
-    if (!isAllowedLocalOrigin(req)) {
-        return .{
+    switch (verdict(cfg, req, fd)) {
+        .ok => {},
+        .forbidden => return .{
             .status = "403 Forbidden",
             .content_type = "application/json",
-            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"forbidden\",\"message\":\"Non-local Host or Origin rejected\"}}"),
-        };
-    }
-    if (!isAuthorized(cfg, req)) {
-        const f = ChatFailure.init(chatApi(req) orelse .openai, "401 Unauthorized", "authentication_error", "authentication_error", "missing or wrong API key");
-        return .{ .status = f.status, .content_type = "application/json", .body = try alloc.dupe(u8, f.body) };
+            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"forbidden\",\"message\":\"Host or Origin rejected, or a remote peer while no API key is set\"}}"),
+        },
+        .no_key => return .{
+            .status = "403 Forbidden",
+            .content_type = "application/json",
+            .body = try alloc.dupe(u8, "{\"error\":{\"type\":\"no_api_key\",\"message\":\"MCP edits and restarts need an API key, and none is set: add ZINC_API_KEY=... to ~/.zinc/serve.env (zn setup makes one) and restart zn serve\"}}"),
+        },
+        .unauthorized => {
+            const f = ChatFailure.init(chatApi(req) orelse .openai, "401 Unauthorized", "authentication_error", "authentication_error", "missing or wrong API key");
+            return .{ .status = f.status, .content_type = "application/json", .body = try alloc.dupe(u8, f.body) };
+        },
     }
     const line_end = std.mem.indexOf(u8, req, "\r\n") orelse req.len;
     const req_line = req[0..line_end];
 
+    if (try idleRoute(alloc, cfg, req_line)) |r| return r;
+    if (try zincRoutes(alloc, cfg, req)) |r| return r;
     if (getRoute(req_line, "/props")) return props(alloc, cfg);
     if (getRoute(req_line, "/slots")) return slotsResponse(alloc, cfg);
+    if (getRoute(req_line, "/zinc/stats")) return .{ .status = "200 OK", .content_type = "application/json", .body = try zstats.json(alloc, engineStats(cfg)) };
+    if (getRoute(req_line, "/zinc/setup/status")) return .{ .status = "200 OK", .content_type = "application/json", .body = try setup_web.status(alloc, hasModel(cfg)) };
+    if (std.mem.startsWith(u8, req_line, "POST ") and std.mem.startsWith(u8, requestPath(req_line), "/zinc/setup/")) {
+        const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
+        const route = requestPath(req_line)["/zinc/setup/".len..];
+        const r: ?setup_web.Reply = if (std.mem.eql(u8, route, "start")) setup_web.start(body, hasModel(cfg)) else if (std.mem.eql(u8, route, "finish")) setup_web.finish(body, hasModel(cfg)) else null;
+        if (r) |x| return .{ .status = x.status, .content_type = "application/json", .body = try alloc.dupe(u8, x.body) };
+    }
     if (std.mem.startsWith(u8, req_line, "POST ") and std.mem.eql(u8, requestPath(req_line), "/tokenize")) return tokenize(alloc, cfg, req);
+    if (try tools_http.route(alloc, cfg, req)) |r| return r;
 
     if (getRoute(req_line, "/health")) {
-        const head = "{{\"status\":\"ok\",\"engine\":\"zinc\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},";
+        var pre_buf: [512]u8 = undefined;
+        const st = started_s.load(.monotonic);
+        const r = last_rate.load(.monotonic);
+        const mapped = std.mem.eql(u8, cfg.experts_mode, "mapped");
+        var mode_buf: [48]u8 = undefined;
+        // how the experts stay in RAM: locked, cgroup, ram or mapped
+        const mode = if (cfg.experts_mode.len == 0) "" else try std.fmt.bufPrint(&mode_buf, "\"experts\":\"{s}\",", .{cfg.experts_mode});
+        const pre = try std.fmt.bufPrint(&pre_buf, "\"pid\":{d},\"uptime_s\":{d},\"last_tok_s\":{d}.{d},{s}{s}{s}{s}", .{ std.c.getpid(), if (st > 0) time(null) - st else 0, r / 10, r % 10, mode, if (mapped) "\"experts_warning\":\"" else "", if (mapped) engine.placement.not_resident else "", if (mapped) "\"," else "" });
+        // while the experts move into RAM: "warming" (requests are served, slower) and progress
+        const warm = try engine.warm.json(alloc);
+        defer alloc.free(warm);
+        const state: []const u8 = if (warm.len > 0) "warming" else "ok";
+        const head = "{{\"status\":\"{s}\",\"engine\":\"zinc\",\"model\":\"{s}\",\"model_loaded\":{},\"tensors\":{d},{s}{s}";
         // the slots' figures as of their last request: read without the model lock
         if (cfg.slots) |sl| {
             const fields = try sl.report(alloc);
             defer alloc.free(fields);
-            const body = try std.fmt.allocPrint(alloc, head ++ "{s}}}", .{ model_id, cfg.model_path != null, cfg.tensors_loaded, fields });
+            const more = if (cfg.scheduler) |s| try s.report(alloc) else if (sl.settings.prefixes) |pc| try pc.json(alloc) else try alloc.dupe(u8, "");
+            defer alloc.free(more);
+            const mem = if (cfg.governor) |g| try g.json(alloc) else null;
+            defer if (mem) |m| alloc.free(m);
+            const mem_pre = if (mem != null) "\"memory\":" else "";
+            const body = try std.fmt.allocPrint(alloc, head ++ "{s}{s}{s}{s}{s}{s}}}", .{ state, model_id, cfg.model_path != null, cfg.tensors_loaded, pre, warm, mem_pre, mem orelse "", if (mem != null) "," else "", fields, if (more.len > 0) "," else "", more });
             return .{ .status = "200 OK", .content_type = "application/json", .body = body };
         }
         const reuses = if (cfg.loaded_model) |lm| lm.prefix_reuses else 0;
         const toks = if (cfg.loaded_model) |lm| lm.tokens_generated else 0;
         const loads = if (cfg.loaded_model) |lm| lm.disk_loads else 0;
         const body = try std.fmt.allocPrint(alloc, head ++ "\"prefix_reuses\":{d},\"disk_cache_loads\":{d},\"tokens_generated\":{d}}}", .{
-            model_id, cfg.model_path != null, cfg.tensors_loaded, reuses, loads, toks,
+            state, model_id, cfg.model_path != null, cfg.tensors_loaded, pre, warm, reuses, loads, toks,
         });
         return .{ .status = "200 OK", .content_type = "application/json", .body = body };
     }
@@ -1032,7 +1228,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             .owned_by = "zinc",
             .status = .{ .value = "loaded" },
             .path = cfg.model_path orelse "",
-            .architecture = .{ .input_modalities = if (cfg.vision != null)
+            .architecture = .{ .input_modalities = if (hasVision(cfg))
                 @as([]const []const u8, &.{ "text", "image" })
             else
                 @as([]const []const u8, &.{"text"}) },
@@ -1079,9 +1275,12 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         defer request_tools = null;
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
+        reply_stop = null;
+        defer reply_stop = null;
 
         var usage: responses.Usage = .{};
-        var measurements: engine.Session.GenerationUsage = .{};
+        var measurements: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() };
+        var cached: ChatTimings.Cached = .{};
         var thinking = false;
         const raw_out = if (cfg.tokenizer) |tok| blk: {
             var prompt = try promptIds(alloc, tok, api, req_body, cfg.chat);
@@ -1089,10 +1288,13 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             thinking = prompt.thinking;
             var vis = try withImages(alloc, cfg, tok, &prompt);
             defer if (vis) |*o| o.deinit(alloc);
+            if (try ctx_limit.budget(req_root, prompt.ids.len, contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
             const lm = try sessionFor(cfg, prompt.ids, if (vis) |o| o.images else &.{});
             defer doneWith(cfg);
             defer lm.images = &.{};
             reseed(cfg, lm, gp.seed);
+            lm.stops = .{ .tok = tok, .list = gp.stops };
+            defer lm.stops = .{};
             const active = try constrain(alloc, cfg, lm, tok, api, req_root, prompt.thinking);
             defer unconstrain(alloc, lm, active);
             const stop_id = tok.special_to_id.get("<|im_end|>");
@@ -1101,6 +1303,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             const gen_ids = try generateBuffered(fd, lm, alloc, prompt.ids, gp.max_tokens, stop_id, gp.sample, tok, gp.stops);
             defer alloc.free(gen_ids);
             usage = .{ .input = prompt.ids.len, .cached = lm.reused_tokens, .output = gen_ids.len, .truncated = lm.truncated };
+            cached = ChatTimings.cachedOf(lm);
             reply_truncated = lm.truncated;
             const text = try tok.decode(alloc, gen_ids);
             errdefer alloc.free(text);
@@ -1127,7 +1330,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             if (wantsStream(alloc, req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatOpenAiSseWithThinking(alloc, raw_out, thinking) };
             const base = try formatOpenAiContent(alloc, raw_out, thinking, gp.raw_reasoning);
             defer alloc.free(base);
-            const stats = ChatTimings.measure(measurements, usage.input, usage.cached);
+            const stats = ChatTimings.measure(measurements, usage.input, cached);
             const data = try std.json.Stringify.valueAlloc(alloc, .{
                 .timings = stats,
                 .usage = .{
@@ -1144,13 +1347,46 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             };
         }
         if (wantsStream(alloc, req)) return .{ .status = "200 OK", .content_type = "text/event-stream", .body = try formatAnthropicSseWithThinking(alloc, raw_out, thinking) };
-        return .{ .status = "200 OK", .content_type = "application/json", .body = try formatAnthropicResponseWithThinking(alloc, raw_out, thinking) };
+        const ant = try formatAnthropicResponseWithThinking(alloc, raw_out, thinking);
+        defer alloc.free(ant);
+        const zero = "{\"input_tokens\":0,\"output_tokens\":0}}";
+        std.debug.assert(std.mem.endsWith(u8, ant, zero));
+        return .{ .status = "200 OK", .content_type = "application/json", .body = try std.fmt.allocPrint(alloc, "{s}{f}}}", .{ ant[0 .. ant.len - zero.len], AntUsage{ .u = usage } }) };
     }
     return .{
         .status = "404 Not Found",
         .content_type = "application/json",
         .body = try alloc.dupe(u8, "{\"error\":{\"message\":\"not found\"}}"),
     };
+}
+
+/// /zinc/pause, /zinc/resume, /zinc/power (idle_api.zig).
+fn idleRoute(alloc: std.mem.Allocator, cfg: ServerConfig, line: []const u8) !?Response {
+    const method = std.mem.sliceTo(line, ' ');
+    const target = std.mem.sliceTo(line[@min(line.len, method.len + 1)..], ' ');
+    const r = try @import("idle_api.zig").handle(alloc, cfg.governor, method, std.mem.sliceTo(target, '?')) orelse return null;
+    return .{ .status = r.status, .content_type = "application/json", .body = r.body };
+}
+
+/// /zinc/conversations (all but generating), /zinc/settings, /zinc/admin, /zinc/mcp.
+fn zincRoutes(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !?Response {
+    const io = cfg.io orelse return null;
+    const line = req[0 .. std.mem.indexOf(u8, req, "\r\n") orelse req.len];
+    const method = std.mem.sliceTo(line, ' ');
+    const target = std.mem.sliceTo(line[@min(line.len, method.len + 1)..], ' ');
+    if (!std.mem.startsWith(u8, target, "/zinc/")) return null;
+    const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (cfg.conv_store) |st| {
+        if (std.mem.eql(u8, method, "POST")) if (conv_api.split(std.mem.sliceTo(target, '?'))) |sp| if (std.mem.eql(u8, sp.rest, "/stop"))
+            return try jsonResponse(alloc, .{ .stopped = conv_turn.stop(sp.id) });
+        if (try conv_api.handle(a, st, method, target, body)) |r| return .{ .status = r.status, .content_type = r.content_type, .body = try alloc.dupe(u8, r.body) };
+    }
+    if (cfg.home) |h| if (try settings_api.handle(a, io, h, method, std.mem.sliceTo(target, '?'), body, cfg.restart)) |r|
+        return .{ .status = r.status, .content_type = "application/json", .body = try alloc.dupe(u8, r.body) };
+    return null;
 }
 
 /// The request's tools as one JSON array (Responses tools flattened), for typing call arguments.
@@ -1161,7 +1397,7 @@ fn toolsValue(arena: std.mem.Allocator, api: chat.Api, root: ?std.json.ObjectMap
 }
 
 fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams, namespaces: []const []const u8) !void {
-    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    if (!prompt.headers_sent) try writeAll(fd, sse_headers);
     const ka: KeepAlive = .{ .fd = fd, .api = .responses };
     setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
@@ -1179,6 +1415,7 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
         filt: stops.StopFilter = .{ .stops = &.{} },
         safe: std.ArrayList(u8) = .empty,
         fn onToken(self: *@This(), id: u32) !void {
+            if (shutdown.requested()) return error.StopSequence;
             var tmp: std.ArrayList(u8) = .empty;
             defer tmp.deinit(self.em.alloc);
             try self.tok.appendDecodedToken(self.em.alloc, &tmp, id);
@@ -1207,26 +1444,45 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
     alloc.free(final);
 }
 
+/// llama.cpp's timings, plus restored_n/restore_ms (of cache_n, tokens read back from a
+/// saved conversation) and total_ms (request in to reply done: a UI notifies on it).
 const ChatTimings = struct {
     prompt_n: usize,
     cache_n: usize,
     prompt_ms: f64,
     predicted_n: usize,
     predicted_ms: f64,
+    restored_n: usize,
+    restore_ms: f64,
+    total_ms: f64,
+    ttft_ms: ?f64,
 
-    fn measure(usage: engine.Session.GenerationUsage, total: usize, cached: usize) ChatTimings {
-        return .{
-            .prompt_n = total -| cached,
-            .cache_n = cached,
-            .prompt_ms = @as(f64, @floatFromInt(usage.prompt_ns)) / std.time.ns_per_ms,
+    const Cached = struct { reused: usize = 0, restored: usize = 0, restore_ns: u64 = 0 };
+
+    fn cachedOf(lm: *const engine.Session) Cached {
+        return .{ .reused = lm.reused_tokens, .restored = lm.restored_tokens, .restore_ns = lm.restore_ns };
+    }
+
+    fn measure(usage: engine.Session.GenerationUsage, total: usize, c: Cached) ChatTimings {
+        const ms = std.time.ns_per_ms;
+        const t: ChatTimings = .{
+            .prompt_n = total -| c.reused,
+            .cache_n = c.reused,
+            .prompt_ms = @as(f64, @floatFromInt(usage.prompt_ns)) / ms,
             .predicted_n = usage.tokens,
-            .predicted_ms = @as(f64, @floatFromInt(usage.work_ns)) / std.time.ns_per_ms,
+            .predicted_ms = @as(f64, @floatFromInt(usage.work_ns)) / ms,
+            .restored_n = c.restored,
+            .restore_ms = @as(f64, @floatFromInt(c.restore_ns)) / ms,
+            .total_ms = if (usage.begin_ns == 0) 0 else @as(f64, @floatFromInt(engine.Session.monoNs() -| usage.begin_ns)) / ms,
+            .ttft_ms = if (usage.ttftNs()) |ns| @as(f64, @floatFromInt(ns)) / ms else null,
         };
+        zstats.record(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms, t.ttft_ms);
+        return t;
     }
 };
 
 fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
-    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    if (!prompt.headers_sent) try writeAll(fd, sse_headers);
     const ka: KeepAlive = .{ .fd = fd, .api = .openai };
     setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
@@ -1249,7 +1505,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
         reasoning_open: bool = false,
 
         fn emitTiming(self: *@This()) !void {
-            const stats = ChatTimings.measure(self.lm.generation_usage.?.*, self.prompt_len, self.lm.reused_tokens);
+            const stats = ChatTimings.measure(self.lm.generation_usage.?.*, self.prompt_len, ChatTimings.cachedOf(self.lm));
             const record = try std.json.Stringify.valueAlloc(self.alloc, .{ .choices = [0]u32{}, .timings = stats }, .{});
             defer self.alloc.free(record);
             try writeAll(self.fd, "data: ");
@@ -1309,6 +1565,7 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
             }
         }
         fn onToken(self: *@This(), id: u32) !void {
+            if (shutdown.requested()) return error.StopSequence;
             var tmp: std.ArrayList(u8) = .empty;
             defer tmp.deinit(self.alloc);
             try self.tok.appendDecodedToken(self.alloc, &tmp, id);
@@ -1336,9 +1593,10 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
     defer ctx.filt.deinit(alloc);
     defer ctx.safe.deinit(alloc);
     defer ctx.dec.deinit();
-    var usage: engine.Session.GenerationUsage = .{};
+    var usage: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() };
     lm.generation_usage = &usage;
     defer lm.generation_usage = null;
+    defer noteRate(usage);
     if (lm.generateStream(alloc, prompt_ids, gp.max_tokens, stop_id, gp.sample, &ctx, LiveCtx.onToken)) |_| {
         reply_truncated = lm.truncated;
     } else |err| {
@@ -1367,11 +1625,13 @@ fn streamLiveOpenAi(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Sessio
 }
 
 fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
-    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    if (!prompt.headers_sent) try writeAll(fd, sse_headers);
     const ka: KeepAlive = .{ .fd = fd, .api = .anthropic };
     setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
-    try writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
+    // SDK stream helpers read usage from message_start, then message_delta's (which has the
+    // input figures too: what the cache served is known only after the prefill)
+    try writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n");
 
     const prompt_ids = prompt.ids;
     const stop_id = tok.special_to_id.get("<|im_end|>");
@@ -1446,6 +1706,7 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
             }
         }
         fn onToken(self: *@This(), id: u32) !void {
+            if (shutdown.requested()) return error.StopSequence;
             var tmp: std.ArrayList(u8) = .empty;
             defer tmp.deinit(self.alloc);
             try self.tok.appendDecodedToken(self.alloc, &tmp, id);
@@ -1467,40 +1728,101 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
     try ctx.close();
 
     const stop_reason = if (ctx.saw_tool) "tool_use" else if (reply_truncated) "max_tokens" else if (ctx.filt.hit != null) "stop_sequence" else "end_turn";
-    var end_buf: [256]u8 = undefined;
-    const end_msg = std.fmt.bufPrint(&end_buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{ stop_reason, produced }) catch return;
-    try writeAll(fd, end_msg);
+    var end: std.ArrayList(u8) = .empty;
+    defer end.deinit(alloc);
+    const u: AntUsage = .{ .u = .{ .input = prompt_ids.len, .cached = lm.reused_tokens, .output = produced } };
+    try end.print(alloc, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\",\"stop_sequence\":", .{stop_reason});
+    if (ctx.filt.hit != null and std.mem.eql(u8, stop_reason, "stop_sequence")) {
+        try end.append(alloc, '"');
+        try appendJsonEscaped(alloc, &end, ctx.filt.hit.?);
+        try end.append(alloc, '"');
+    } else try end.appendSlice(alloc, "null");
+    try end.print(alloc, "}},\"usage\":{f}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{u});
+    try writeAll(fd, end.items);
 }
 
-pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !void {
+/// Anthropic usage: input_tokens are the ones not read from a cache.
+const AntUsage = struct {
+    u: responses.Usage,
+    pub fn format(a: AntUsage, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":{d}}}", .{ a.u.input -| a.u.cached, a.u.cached, a.u.output });
+    }
+};
+
+/// Until Ctrl+C / SIGTERM; then new connections stop, replies end at their next token, and
+/// it returns whether every connection finished in time (false: the model is still in use).
+pub fn serve(alloc: std.mem.Allocator, cfg: ServerConfig, out: *std.Io.Writer) !bool {
     // Cache the expert fallback setting before any request threads read it.
     _ = moe.bf16Down();
     try ignoreSigpipe(null);
-    const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
-    if (sock < 0) return error.SocketFailed;
-    defer _ = std.c.close(sock);
-
-    var one: c_int = 1;
-    _ = std.c.setsockopt(sock, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &one, @sizeOf(c_int));
-
-    var addr: std.c.sockaddr.in = .{
-        .family = std.c.AF.INET,
-        .port = std.mem.nativeToBig(u16, cfg.port),
-        .addr = @bitCast(cfg.host),
+    const sock = try listenOn(cfg.host, cfg.port);
+    var sock_open = true;
+    defer if (sock_open) {
+        _ = std.c.close(sock);
     };
-    if (std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) < 0) return error.BindFailed;
-    if (std.c.listen(sock, 32) < 0) return error.ListenFailed;
+    // the Tailscale address too, when it is not covered already (a failure only warns)
+    const extra: ?std.c.fd_t = if (cfg.extra_host) |h| (if (std.mem.eql(u8, &h, &cfg.host) or cfg.host[0] == 0) null else listenOn(h, cfg.port) catch blk: {
+        try out.print("zn serve: cannot listen on {d}.{d}.{d}.{d}:{d}; local only\n", .{ h[0], h[1], h[2], h[3], cfg.port });
+        break :blk null;
+    }) else null;
+    defer if (extra) |e| {
+        _ = std.c.close(e);
+    };
 
+    started_s.store(time(null), .monotonic);
+    if (cfg.pid_file) |p| writePid(p);
     try out.print("zn serve: listening on http://{d}.{d}.{d}.{d}:{d} (OpenAI /v1 + Anthropic /v1/messages)\n", .{
         cfg.host[0], cfg.host[1], cfg.host[2], cfg.host[3], cfg.port,
     });
+    if (extra != null) try out.print("zn serve: and on http://{d}.{d}.{d}.{d}:{d} (Tailscale)\n", .{ cfg.extra_host.?[0], cfg.extra_host.?[1], cfg.extra_host.?[2], cfg.extra_host.?[3], cfg.port });
     try out.flush();
 
-    while (true) {
-        const cfd = std.c.accept(sock, null, null);
-        if (cfd < 0) continue;
-        if (cfg.io != null) dispatch(alloc, cfg, cfd) else connection(alloc, cfg, cfd);
+    // Ctrl+C wakes the poll through the self-pipe (sys/shutdown.zig)
+    var fds = [_]std.c.pollfd{ .{ .fd = sock, .events = std.c.POLL.IN, .revents = 0 }, .{ .fd = shutdown.fd(), .events = std.c.POLL.IN, .revents = 0 }, .{ .fd = extra orelse -1, .events = std.c.POLL.IN, .revents = 0 } };
+    while (!shutdown.requested()) {
+        if (std.c.poll(&fds, fds.len, 1000) <= 0) continue;
+        for ([_]usize{ 0, 2 }) |k| {
+            if (fds[k].revents == 0) continue;
+            // CLOEXEC: a restart (exec) must not inherit the sockets
+            const cfd = acceptCloexec(fds[k].fd);
+            if (cfd < 0) continue;
+            if (cfg.io != null) dispatch(alloc, cfg, cfd) else connection(alloc, cfg, cfd);
+        }
     }
+    _ = std.c.close(sock);
+    sock_open = false;
+    return drained(cfg.io, 1500);
+}
+
+fn writePid(path: [:0]const u8) void {
+    const f = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    if (f < 0) return;
+    defer _ = std.c.close(f);
+    var b: [24]u8 = undefined;
+    const s = std.fmt.bufPrint(&b, "{d}\n", .{std.c.getpid()}) catch return;
+    _ = std.c.write(f, s.ptr, s.len);
+}
+
+/// After a stop: whether every connection ended within `ms` (else the model is still in use).
+fn drained(io: ?std.Io, ms: i64) bool {
+    const deadline = nowMs() + ms;
+    while (open_connections.load(.acquire) > 0) {
+        if (nowMs() >= deadline) return false;
+        if (io) |i| std.Io.sleep(i, .fromMilliseconds(10), .awake) catch {};
+    }
+    return true;
+}
+
+fn listenOn(host: [4]u8, port: u16) !std.c.fd_t {
+    const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+    if (sock < 0) return error.SocketFailed;
+    errdefer _ = std.c.close(sock);
+    var one: c_int = 1;
+    _ = std.c.setsockopt(sock, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &one, @sizeOf(c_int));
+    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = @bitCast(host) };
+    if (std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) < 0) return error.BindFailed;
+    if (std.c.listen(sock, 32) < 0) return error.ListenFailed;
+    return sock;
 }
 
 /// Connection threads; chat requests queue on model_lock while holding one.
@@ -1549,9 +1871,10 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
 
     while (req_buf.items.len < max_req_bytes) {
         const left = deadline - nowMs();
-        var pfd = [_]std.c.pollfd{.{ .fd = cfd, .events = std.c.POLL.IN, .revents = 0 }};
-        const ready = if (left > 0) std.c.poll(&pfd, 1, @intCast(@min(left, 30_000))) else 0;
+        var pfd = [_]std.c.pollfd{ .{ .fd = cfd, .events = std.c.POLL.IN, .revents = 0 }, .{ .fd = shutdown.fd(), .events = std.c.POLL.IN, .revents = 0 } };
+        const ready = if (left > 0) std.c.poll(&pfd, pfd.len, @intCast(@min(left, 30_000))) else 0;
         if (ready < 0 and std.c.errno(ready) == .INTR) continue;
+        if (shutdown.requested()) return sendShuttingDown(cfd, chatApi(req_buf.items) orelse .openai);
         if (ready == 0) {
             sendHttp(cfd, "408 Request Timeout", "application/json", "{\"error\":{\"message\":\"request not received in time\"}}");
             return;
@@ -1593,29 +1916,89 @@ pub fn connection(alloc: std.mem.Allocator, cfg: ServerConfig, cfd: std.c.fd_t) 
         sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"the request ended before its headers or Content-Length\"}}");
         return;
     }
+    if (tooDeep(req_buf.items[hdr_end.?..]) and !std.mem.startsWith(u8, requestPath(req_buf.items), "/zinc/files")) {
+        sendHttp(cfd, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"JSON nested deeper than 256 levels\"}}");
+        return;
+    }
     // generation is one at a time; everything else answers at once
     const api = chatApi(req_buf.items);
-    const locked = cfg.io != null and api != null and isAuthorized(cfg, req_buf.items);
-    if (locked) switch (waitForModel(cfg.io.?, cfd, cfg.queue_timeout_ms)) {
+    const locked = cfg.io != null and (api != null or conv_turn.route(req_buf.items) != null) and verdict(cfg, req_buf.items, cfd) == .ok;
+    if (locked) switch (waitForModel(cfg, cfd)) {
         .locked => {},
         .gone => return,
+        .shutdown => return sendShuttingDown(cfd, api.?),
         .timeout => {
-            const f = if (api.? == .anthropic)
+            const route = api orelse { // a conversation turn
+                sendHttpWith(cfd, "503 Service Unavailable", "application/json", "Retry-After: 10\r\n", "{\"error\":{\"type\":\"overloaded\",\"message\":\"the model is busy; retry later\"}}");
+                return;
+            };
+            const f = if (route == .anthropic)
                 ChatFailure.init(.anthropic, "529 Overloaded", "", "overloaded_error", "the model is busy; retry later")
             else
-                ChatFailure.init(api.?, "503 Service Unavailable", "overloaded", "", "the model is busy; retry later");
+                ChatFailure.init(route, "503 Service Unavailable", "overloaded", "", "the model is busy; retry later");
             sendHttpWith(cfd, f.status, "application/json", "Retry-After: 10\r\n", f.body);
             return;
         },
     };
-    defer if (locked) model_lock.unlock(cfg.io.?);
+    defer if (locked) {
+        if (cfg.scheduler) |s| s.unseat() else model_lock.unlock(cfg.io.?);
+    };
+    if (api != null and shutdown.requested()) return sendShuttingDown(cfd, api.?);
     serveRequest(alloc, cfg, req_buf.items, cfd);
 }
 
-/// Take model_lock within `timeout_ms`; a client that leaves while queued gives up its turn.
-fn waitForModel(io: std.Io, fd: std.c.fd_t, timeout_ms: u32) enum { locked, timeout, gone } {
-    const deadline = nowMs() + timeout_ms;
-    while (!model_lock.tryLock()) {
+/// A JSON body nested past 256: parsing is iterative, but writing a Value out (or copying
+/// one) recurses: 4M levels of "[" overflowed a thread's stack in Stringify.
+fn tooDeep(body: []const u8) bool {
+    var depth: usize = 0;
+    var in_str = false;
+    var esc = false;
+    for (body) |c| {
+        if (in_str) {
+            if (esc) esc = false else if (c == '\\') esc = true else if (c == '"') in_str = false;
+            continue;
+        }
+        switch (c) {
+            '"' => in_str = true,
+            '[', '{' => {
+                depth += 1;
+                if (depth > 256) return true;
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn sendShuttingDown(fd: std.c.fd_t, api: chat.Api) void {
+    const f = ChatFailure.shuttingDown(api);
+    sendHttp(fd, f.status, "application/json", f.body);
+}
+
+/// The model for a turn outside the /v1 chat routes (agent.chatTurn); unlockModel after.
+pub fn lockModel(cfg: ServerConfig, fd: std.c.fd_t) !void {
+    if (cfg.io == null) return;
+    switch (waitForModel(cfg, fd)) {
+        .locked => {},
+        .gone => return error.ClientDisconnected,
+        .timeout => return error.Busy,
+        .shutdown => return error.ShuttingDown,
+    }
+}
+
+pub fn unlockModel(cfg: ServerConfig) void {
+    if (cfg.io == null) return;
+    if (cfg.scheduler) |s| s.unseat() else model_lock.unlock(cfg.io.?);
+}
+
+/// Take model_lock (with a scheduler: a seat, one per slot) within the queue timeout; a
+/// client that leaves while queued gives up its turn, a stop 503s it.
+pub fn waitForModel(cfg: ServerConfig, fd: std.c.fd_t) enum { locked, timeout, gone, shutdown } {
+    const io = cfg.io.?;
+    const deadline = nowMs() + cfg.queue_timeout_ms;
+    while (!(if (cfg.scheduler) |s| s.seat() else model_lock.tryLock())) {
+        if (shutdown.requested()) return .shutdown;
         checkConnection(fd) catch return .gone;
         if (nowMs() >= deadline) return .timeout;
         std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
@@ -1626,7 +2009,7 @@ fn waitForModel(io: std.Io, fd: std.c.fd_t, timeout_ms: u32) enum { locked, time
 fn serveStatic(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) bool {
     if (cfg.ui_dir == null and cfg.ui_bundle == null) return false;
     const head = std.mem.startsWith(u8, req, "HEAD ");
-    if ((!head and !std.mem.startsWith(u8, req, "GET ")) or !isAllowedLocalOrigin(req)) return false;
+    if ((!head and !std.mem.startsWith(u8, req, "GET ")) or verdict(cfg, req, fd) != .ok) return false;
     const route = requestPath(req);
     const first = std.mem.sliceTo(std.mem.trimStart(u8, route, "/"), '/');
     if (std.mem.startsWith(u8, route, "/models/") and !std.mem.eql(u8, route, "/models/")) return false;
@@ -1711,7 +2094,7 @@ fn serveEmbedded(alloc: std.mem.Allocator, bundle: *const ui_embed.Bundle, req: 
 }
 
 const static_api_names = std.StaticStringMap(void).initComptime(.{
-    .{"health"}, .{"props"}, .{"slots"}, .{"tokenize"}, .{"v1"}, .{"tools"}, .{"cors-proxy"},
+    .{"health"}, .{"props"}, .{"slots"}, .{"tokenize"}, .{"v1"}, .{"tools"}, .{"cors-proxy"}, .{"zinc"},
 });
 
 fn rootSpaIndex(alloc: std.mem.Allocator, io: std.Io, asset: static_ui.Asset) !?[]u8 {
@@ -1723,8 +2106,10 @@ fn rootSpaIndex(alloc: std.mem.Allocator, io: std.Io, asset: static_ui.Asset) !?
 
 fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd: std.c.fd_t) void {
     const api = chatApi(req);
+    if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent.wants(alloc, cfg, req)) return agent.serve(alloc, cfg, req, fd);
+    if (api != null and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent_api.wants(alloc, cfg, req, api.?)) return agent_api.serve(alloc, cfg, req, fd, api.?);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and
-        isAllowedLocalOrigin(req) and isAuthorized(cfg, req) and wantsStream(alloc, req))
+        verdict(cfg, req, fd) == .ok and wantsStream(alloc, req))
     {
         const tok = cfg.tokenizer.?;
         const api_now = api.?;
@@ -1742,27 +2127,54 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
             return;
         };
         defer prompt.deinit(alloc);
-        var vis = withImages(alloc, cfg, tok, &prompt) catch |err| {
+        var plan = planImages(alloc, cfg, tok, &prompt) catch |err| {
             reportChatFailure(fd, api.?, err, false);
             return;
         };
+        defer if (plan) |*p| p.deinit(alloc);
+        // too long is a 400 before the stream starts (the UI shows no error chunk)
+        if (plan) |p| if (prompt.ids.len - p.ones.len + engine.vision_input.tokens(p, visionOf(cfg).?) >= maxContext(cfg)) {
+            reportChatFailure(fd, api_now, error.ContextTooLong, false);
+            return;
+        };
+        // an encode takes seconds (minutes on the CPU): headers first, then progress
+        var prog: ImageProgress = .{ .ka = .{ .fd = fd, .api = api_now }, .progress = api_now == .openai and wantsProgress(req_root), .t0 = nowMs() };
+        if (plan) |p| if (p.work() > 0) {
+            writeAll(fd, sse_headers) catch return;
+            prompt.headers_sent = true;
+            prog.total = visionOf(cfg).?.c.depth * p.ones.len;
+            ImageProgress.f(&prog) catch return; // at once: the client sees the stream start
+        };
+        const hs = prompt.headers_sent;
+        const hook: ?engine.Hook = if (hs) .{ .ctx = &prog, .f = ImageProgress.layer } else null;
+        var vis: ?engine.vision_input.Out = if (plan) |*p| encodeImages(alloc, cfg, tok, &prompt, p, hook) catch |err| {
+            reportChatFailure(fd, api.?, err, hs);
+            return;
+        } else null;
         defer if (vis) |*o| o.deinit(alloc);
-        const lm = sessionFor(cfg, prompt.ids, if (vis) |o| o.images else &.{}) catch |err| {
+        const room = ctx_limit.budget(req_root, prompt.ids.len, contextSize(cfg)) catch |err| {
             reportChatFailure(fd, api.?, err, false);
+            return;
+        };
+        const lm = sessionFor(cfg, prompt.ids, if (vis) |o| o.images else &.{}) catch |err| {
+            reportChatFailure(fd, api.?, err, hs);
             return;
         };
         defer doneWith(cfg);
         defer lm.images = &.{};
         if (prompt.ids.len == 0 or prompt.ids.len >= lm.max_context) {
-            reportChatFailure(fd, api.?, if (prompt.ids.len == 0) error.EmptyPrompt else error.ContextTooLong, false);
+            reportChatFailure(fd, api.?, if (prompt.ids.len == 0) error.EmptyPrompt else error.ContextTooLong, hs);
             return;
         }
         var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
+        if (room) |b| gp.max_tokens = @min(gp.max_tokens, b);
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
         reseed(cfg, lm, gp.seed);
+        lm.stops = .{ .tok = tok, .list = gp.stops };
+        defer lm.stops = .{};
         const active = constrain(alloc, cfg, lm, tok, api_now, req_root, prompt.thinking) catch |err| {
-            reportChatFailure(fd, api_now, err, false);
+            reportChatFailure(fd, api_now, err, hs);
             return;
         };
         defer unconstrain(alloc, lm, active);
@@ -1774,6 +2186,9 @@ fn serveRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8, fd
         }) catch |err| reportChatFailure(fd, api.?, err, true);
         return;
     }
+    if (conv_turn.route(req)) |r| if (verdict(cfg, req, fd) == .ok) return conv_turn.serve(alloc, cfg, req, fd, r.kind, r.id);
+    if (std.mem.startsWith(u8, req, "GET ")) if (conv_api.split(std.mem.sliceTo(requestPath(req), '?'))) |sp| if (std.mem.eql(u8, sp.rest, "/stream") and verdict(cfg, req, fd) == .ok)
+        return conv_turn.follow(fd, sp.id);
     if (serveStatic(alloc, cfg, req, fd)) return;
     const resp = handleRequestWithSocket(alloc, cfg, req, fd) catch |err| {
         if (api) |route| reportChatFailure(fd, route, err, false);
@@ -1819,6 +2234,72 @@ test "HTTP API: OpenAI & Anthropic formatting with <think> and <tool_call>" {
     try std.testing.expect(std.mem.indexOf(u8, ant, "\"input\":{\"path\": \"src/main.zig\"}") != null);
 }
 
+test "health says warming, with progress, while the experts move into RAM" {
+    const alloc = std.testing.allocator;
+    const warm = engine.warm;
+    defer warm.reset();
+    const fake: [4096]u8 = @splat(0);
+    warm.plan(&fake, .copy);
+    warm.done_bytes.store(1024, .release);
+    const h = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(h.body);
+    const v = try std.json.parseFromSlice(std.json.Value, alloc, h.body, .{});
+    defer v.deinit();
+    try std.testing.expectEqualStrings("warming", v.value.object.get("status").?.string);
+    try std.testing.expectEqual(@as(i64, 4096), v.value.object.get("warming").?.object.get("total_bytes").?.integer);
+    const p = try handleRequest(alloc, .{}, "GET /props HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(p.body);
+    try std.testing.expect(std.mem.indexOf(u8, p.body, "\"warming\":{\"active\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p.body, "\"grammar\":true") != null);
+    warm.phase.store(.done, .release);
+    const d = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(d.body);
+    try std.testing.expect(std.mem.startsWith(u8, d.body, "{\"status\":\"ok\""));
+    try std.testing.expect(std.mem.indexOf(u8, d.body, "\"experts\"") == null); // unknown
+    const c = try handleRequest(alloc, .{ .experts_mode = "cgroup" }, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(c.body);
+    const cv = try std.json.parseFromSlice(std.json.Value, alloc, c.body, .{});
+    defer cv.deinit();
+    try std.testing.expectEqualStrings("cgroup", cv.value.object.get("experts").?.string);
+}
+
+test "health is valid JSON with slots, the governor (before and after a reading) and warming" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var sl = try Slots.init(alloc, &model, .{}, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try @import("../gov/sample.zig").fakeRoot(io, tmp.dir);
+    var rb: [128]u8 = undefined;
+    const S = struct {
+        fn vram() ?u64 {
+            return 5 << 30;
+        }
+    };
+    var g = Governor.init(io, .{ .root = try std.fmt.bufPrint(&rb, ".zig-cache/tmp/{s}", .{tmp.sub_path}), .vram_free = S.vram });
+    defer g.deinit();
+    const warm = engine.warm;
+    defer warm.reset();
+    const fake: [4096]u8 = @splat(0);
+    for (0..4) |i| {
+        if (i == 1) g.tick(false, 10_000);
+        if (i == 2) warm.plan(&fake, .copy);
+        const cfg: ServerConfig = .{ .slots = &sl, .governor = if (i < 3) &g else null };
+        const h = try handleRequest(alloc, cfg, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        defer alloc.free(h.body);
+        const v = try std.json.parseFromSlice(std.json.Value, alloc, h.body, .{});
+        defer v.deinit();
+        try std.testing.expect(v.value.object.get("sessions") != null);
+        try std.testing.expectEqual(i < 3, v.value.object.get("memory") != null);
+    }
+}
+
 test "HTTP router: health, models, 503 without model, and SSE streaming" {
     const alloc = std.testing.allocator;
     const h = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -1862,6 +2343,19 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_start") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "\"type\":\"input_json_delta\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_stop") != null);
+}
+
+test "Anthropic reply cut at a stop string: stop_sequence names it" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqualStrings("ab", cutAtStop("abENDcd", &.{ "zz", "END" }));
+    defer reply_stop = null;
+    const r = try formatAnthropicResponseWithThinking(alloc, "ab", false);
+    defer alloc.free(r);
+    try std.testing.expect(std.mem.indexOf(u8, r, "\"stop_reason\":\"stop_sequence\",\"stop_sequence\":\"END\"") != null);
+    _ = cutAtStop("abcd", &.{"END"});
+    const r2 = try formatAnthropicResponseWithThinking(alloc, "ab", false);
+    defer alloc.free(r2);
+    try std.testing.expect(std.mem.indexOf(u8, r2, "\"stop_reason\":\"end_turn\",\"stop_sequence\":null") != null);
 }
 
 test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, context limit" {
@@ -1932,6 +2426,8 @@ test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, contex
     try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"timings_per_token\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}", "200 OK", "\"predicted_n\":1");
     try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":true}}", "200 OK", "\"completion_tokens\":1,");
     try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":true}}", "200 OK", "\"timings\":{");
+    try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":true}}", "200 OK", "\"restored_n\":0,\"restore_ms\":0,\"total_ms\":");
+    try expectSocketResponse(alloc, cfg, openai_stream ++ ",\"timings_per_token\":true}", "200 OK", "\"ttft_ms\":");
     // a client that asked for neither gets no choices-less timing chunk
     try expectSocketResponseWithout(alloc, cfg, openai_stream ++ ",\"stream_options\":{\"include_usage\":false}}", "200 OK", "\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n", "\"choices\":[]");
     try expectSocketResponseWithout(alloc, cfg, openai_stream ++ "}", "200 OK", "data: [DONE]\n\n", "\"timings\"");
@@ -2021,6 +2517,15 @@ fn expectConnection(cfg: ServerConfig, req: []const u8, status: []const u8) !voi
     try std.testing.expectStringStartsWith(buf["HTTP/1.1 ".len..@intCast(n)], status);
 }
 
+test "a JSON body nested past 256 levels is a 400, not a stack overflow" {
+    const open: [300]u8 = @splat('[');
+    const close: [300]u8 = @splat(']');
+    const deep = open ++ close;
+    try expectConnection(.{}, std.fmt.comptimePrint("POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n", .{deep.len}) ++ deep, "400");
+    try std.testing.expect(!tooDeep("{\"a\":\"" ++ open ++ "\\\"\"}"));
+    try std.testing.expect(!tooDeep(open[0..256] ++ close[0..256]));
+}
+
 test "Content-Length: overflow is 413, garbage or conflicting values are 400" {
     const get = "GET /health HTTP/1.1\r\nHost: localhost\r\n";
     try expectConnection(.{}, get ++ "Content-Length: 0\r\n\r\n", "200 OK");
@@ -2090,6 +2595,7 @@ test "a chat request queued past queue_timeout gets 503/529 with Retry-After" {
     for ([_][2][]const u8{
         .{ "POST /v1/messages HTTP/1.1\r\nHost: localhost" ++ body, "529" },
         .{ "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost" ++ body, "503" },
+        .{ "POST /zinc/conversations/c1/messages HTTP/1.1\r\nHost: localhost" ++ body, "503" },
     }) |c| {
         var fds: [2]std.c.fd_t = undefined;
         try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
@@ -2103,6 +2609,28 @@ test "a chat request queued past queue_timeout gets 503/529 with Retry-After" {
         try std.testing.expectStringStartsWith(buf["HTTP/1.1 ".len..@intCast(n)], c[1]);
         try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "Retry-After: 10\r\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "overloaded") != null);
+    }
+    { // Ctrl+C while queued: 503 at once
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer _ = std.c.close(fds[1]);
+        try writeAll(fds[1], "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost" ++ body);
+        const later = try std.Thread.spawn(.{}, struct {
+            fn f() void {
+                std.Io.sleep(std.testing.io, .fromMilliseconds(100), .awake) catch {};
+                shutdown.request();
+            }
+        }.f, .{});
+        defer later.join();
+        defer shutdown.reset();
+        const t0 = nowMs();
+        connection(std.testing.allocator, .{ .io = std.testing.io, .queue_timeout_ms = 60_000 }, fds[0]);
+        try std.testing.expect(nowMs() - t0 < 5_000);
+        var buf: [512]u8 = undefined;
+        const n = std.c.read(fds[1], &buf, buf.len);
+        try std.testing.expect(n > 0);
+        try std.testing.expectStringStartsWith(buf[0..@intCast(n)], "HTTP/1.1 503");
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "shutting down") != null);
     }
     // a queued client that hangs up is dropped without waiting out the timeout
     var fds: [2]std.c.fd_t = undefined;
@@ -2344,11 +2872,15 @@ test "sampling settings do not carry over between requests" {
     try std.testing.expectEqual(@as(?u64, null), b.seed);
     try std.testing.expectEqual(@as(usize, 256), b.max_tokens);
     try std.testing.expectEqual(@as(usize, 0), b.stops.len);
+    // no silent 16K cap; null means unset, not 0 (greedy) or a hidden fallback
+    const c = parseGenParams(alloc, "{\"max_tokens\":null,\"max_completion_tokens\":32000,\"temperature\":null,\"top_p\":null}", 256, defaults);
+    try std.testing.expectEqual(@as(usize, 32000), c.max_tokens);
+    try std.testing.expectEqual(defaults, c.sample);
 }
 
-test "--api-key: /v1 needs the key as Bearer or x-api-key" {
+test "--api-key: a remote peer needs the key as Bearer or x-api-key, on every route" {
     const alloc = std.testing.allocator;
-    const cfg: ServerConfig = .{ .api_key = "s3cret" };
+    const cfg: ServerConfig = .{ .api_key = "s3cret", .test_peer = .other };
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n", "401 Unauthorized" },
         .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cret\r\n\r\n", "200 OK" },
@@ -2358,17 +2890,20 @@ test "--api-key: /v1 needs the key as Bearer or x-api-key" {
         .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: s3cret\r\n\r\n", "401 Unauthorized" },
         .{ "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cretX\r\n\r\n", "401 Unauthorized" },
         .{ "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n{}", "401 Unauthorized" },
-        .{ "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "200 OK" },
+        .{ "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "401 Unauthorized" },
+        .{ "GET /health HTTP/1.1\r\nHost: 10.0.0.2\r\nx-api-key: s3cret\r\n\r\n", "200 OK" },
     };
     for (cases) |c| {
         const r = try handleRequest(alloc, cfg, c[0]);
         defer alloc.free(r.body);
         try std.testing.expectEqualStrings(c[1], r.status);
     }
-    // without a key nothing changes
-    const r = try handleRequest(alloc, .{}, cases[0][0]);
-    defer alloc.free(r.body);
-    try std.testing.expectEqualStrings("200 OK", r.status);
+    // loopback and Tailscale need no key; a remote peer with no key set is refused
+    for ([_]ServerConfig{ .{ .api_key = "s3cret" }, .{ .api_key = "s3cret", .test_peer = .tailscale }, .{ .test_peer = .other } }, [_][]const u8{ "200 OK", "200 OK", "403 Forbidden" }) |c, want| {
+        const r = try handleRequest(alloc, c, cases[0][0]);
+        defer alloc.free(r.body);
+        try std.testing.expectEqualStrings(want, r.status);
+    }
     // a streaming request is refused before it reaches the model
     try expectSocketResponse(alloc, cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"stream\":true}", "401", "authentication_error");
 }
@@ -2486,6 +3021,92 @@ test "streamed turns of one conversation come back to its slot" {
     try std.testing.expectEqual(@as(u64, 0), sl.evictions);
 }
 
+test "Ctrl+C mid-stream: each API's stream gets its normal end" {
+    var previous: std.c.Sigaction = undefined;
+    try ignoreSigpipe(&previous);
+    defer _ = std.c.sigaction(.PIPE, &previous, null);
+    const alloc = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    const vocab = try alloc.alloc([]const u8, model.cfg.vocab_size);
+    defer alloc.free(vocab);
+    @memset(vocab, "Z");
+    var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
+    defer tok.deinit();
+    const Peer = struct { // asks for the stop at the first token, then reads to the end
+        fn run(fd: std.c.fd_t, got: *std.ArrayList(u8)) void {
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = std.c.read(fd, &buf, buf.len);
+                if (n <= 0) return;
+                got.appendSlice(std.testing.allocator, buf[0..@intCast(n)]) catch return;
+                if (std.mem.indexOfScalar(u8, buf[0..@intCast(n)], 'Z') != null) shutdown.request();
+            }
+        }
+    };
+    var ids = [_]u32{ 11, 22, 33, 44, 55 };
+    const gp: ReqGenParams = .{ .max_tokens = 4000, .sample = .{} };
+    const ends = [_][]const u8{ "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", "\"status\":\"completed\"" };
+    inline for (.{ streamLiveAnthropic, streamLiveResponsesNoNs }, ends) |stream, end| {
+        defer shutdown.reset();
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(alloc);
+        const peer = try std.Thread.spawn(.{}, Peer.run, .{ fds[1], &got });
+        const before = session.tokens_generated;
+        const result = stream(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = false }, gp);
+        _ = std.c.close(fds[0]);
+        peer.join();
+        _ = std.c.close(fds[1]);
+        try result;
+        try std.testing.expect(session.tokens_generated - before < gp.max_tokens);
+        try std.testing.expect(std.mem.indexOf(u8, got.items, end) != null);
+    }
+}
+
+test "Anthropic live stream: usage in message_start, the matched stop_sequence at the end" {
+    const alloc = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    const vocab = try alloc.alloc([]const u8, model.cfg.vocab_size);
+    defer alloc.free(vocab);
+    @memset(vocab, "Z");
+    var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
+    defer tok.deinit();
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    var ids = [_]u32{ 11, 22, 33, 44, 55 };
+    const gp: ReqGenParams = .{ .max_tokens = 8, .sample = .{}, .stops = &.{"ZZ"} };
+    try streamLiveAnthropic(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = false }, gp);
+    _ = std.c.close(fds[0]);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(alloc);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fds[1], &buf, buf.len);
+        if (n <= 0) break;
+        try got.appendSlice(alloc, buf[0..@intCast(n)]);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, got.items, "\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.items, "\"stop_reason\":\"stop_sequence\",\"stop_sequence\":\"ZZ\"") != null);
+}
+
+fn streamLiveResponsesNoNs(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
+    return streamLiveResponses(fd, alloc, lm, tok, prompt, gp, &.{});
+}
+
 test "live streams stop on peer close and the fixture session can generate again" {
     var previous: std.c.Sigaction = undefined;
     try ignoreSigpipe(&previous);
@@ -2558,8 +3179,30 @@ test "live streams stop on peer close and the fixture session can generate again
     }
 }
 
+/// For http_sched_test.zig.
+pub const testConnection = connection;
+
 test {
     _ = @import("slots.zig");
+    _ = @import("scheduler.zig");
+    _ = @import("http_sched_test.zig");
+    _ = @import("prefix_http_test.zig");
+    _ = @import("stats.zig");
+    _ = @import("ctx_limit.zig");
+    _ = @import("setup_web.zig");
+    _ = @import("zinc_api_test.zig");
+    _ = @import("access.zig");
+    _ = @import("conv_store.zig");
+    _ = @import("conv_io.zig");
+    _ = @import("settings_api.zig");
+    _ = @import("idle_api_test.zig");
+    _ = @import("conv_api.zig");
+    _ = @import("conv_turn.zig");
+    _ = @import("conv_live.zig");
+    _ = @import("conv_ids.zig");
+    _ = @import("conv_tools.zig");
+    _ = @import("conv_tools_test.zig");
+    _ = @import("conv_http_test.zig");
 }
 
 test "Prefilled thinking separates reasoning from answers in both JSON and SSE formats" {
@@ -2644,7 +3287,7 @@ test "model placement reports expert projections and requires local authorized a
     const forbidden = try handleRequest(alloc, .{}, "GET /v1/model/placement HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.com\r\n\r\n");
     defer alloc.free(forbidden.body);
     try std.testing.expectEqualStrings("403 Forbidden", forbidden.status);
-    const unauthorized = try handleRequest(alloc, .{ .api_key = "key" }, request);
+    const unauthorized = try handleRequest(alloc, .{ .api_key = "key", .test_peer = .other }, request);
     defer alloc.free(unauthorized.body);
     try std.testing.expectEqualStrings("401 Unauthorized", unauthorized.status);
 
@@ -2782,9 +3425,6 @@ test "external UI serves assets and SPA fallback without exposing paths or bypas
         .{ "GET /app.js%00", "400", "" },
         .{ "GET //outside.js", "400", "" },
         .{ "GET /%+1.js", "400", "" },
-        .{ "GET /props?model=x", "401", "authentication_error" },
-        .{ "GET /slots", "401", "authentication_error" },
-        .{ "GET /v1/streams/lookup", "401", "authentication_error" },
         .{ "GET /%76%31/models", "404", "" },
     };
     for (cases) |case| {
@@ -2792,7 +3432,16 @@ test "external UI serves assets and SPA fallback without exposing paths or bypas
         defer alloc.free(req);
         try expectSocketResponse(alloc, cfg, req, case[1], case[2]);
     }
-    try expectSocketResponse(alloc, cfg, "GET /app.js HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.com\r\n\r\n", "403", "Non-local");
+    try expectSocketResponse(alloc, cfg, "GET /app.js HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.com\r\n\r\n", "403", "forbidden");
+    // a remote peer needs the key for the API and the UI alike
+    var remote = cfg;
+    remote.test_peer = .other;
+    for ([_][]const u8{ "/props?model=x", "/slots", "/v1/streams/lookup", "/app.js", "/" }) |path| {
+        const req = try std.fmt.allocPrint(alloc, "GET {s} HTTP/1.1\r\nHost: 10.1.2.3\r\n\r\n", .{path});
+        defer alloc.free(req);
+        try expectSocketResponse(alloc, remote, req, "401", "authentication_error");
+    }
+    try expectSocketResponse(alloc, remote, "GET /app.js HTTP/1.1\r\nHost: 10.1.2.3\r\nAuthorization: Bearer test-key\r\n\r\n", "200", "console.log(1);");
 
     try std.testing.expectEqual(0, std.c.symlinkat("../outside.js", root.handle, "link.js"));
     try std.testing.expectEqual(0, std.c.symlinkat("..", root.handle, "parent"));
@@ -2866,7 +3515,7 @@ test "embedded UI: gzip when accepted, inflated otherwise, SPA fallback, caching
         .{ "HEAD /licenses/llama-ui.txt", "200", "Content-Length: 24\r\n" },
         .{ "GET /_app/immutable/missing.js", "404", "" },
         .{ "GET /../x", "400", "" },
-        .{ "GET /props", "401", "authentication_error" },
+        .{ "GET /props", "200", "" },
     };
     for (cases) |case| {
         const req = try std.fmt.allocPrint(alloc, "{s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{case[0]});
@@ -2924,5 +3573,19 @@ test "streamed requests with a forced tool are constrained too" {
 }
 
 test {
+    _ = @import("agent.zig");
+    _ = @import("agent_input.zig");
+    _ = @import("agent_api.zig");
+    _ = @import("tools_http.zig");
+    _ = @import("agent_http_test.zig");
     _ = @import("grammar_http_test.zig");
+    _ = @import("vision_http_test.zig");
+}
+
+/// accept with CLOEXEC set (accept4 is Linux-only; elsewhere accept + fcntl).
+fn acceptCloexec(fd: std.c.fd_t) std.c.fd_t {
+    if (@import("builtin").os.tag == .linux) return std.c.accept4(fd, null, null, std.c.SOCK.CLOEXEC);
+    const c = std.c.accept(fd, null, null);
+    if (c >= 0) _ = std.c.fcntl(c, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    return c;
 }

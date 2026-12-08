@@ -1,0 +1,480 @@
+//! Continuous batching: one thread owns the model and serves every slot's request at once.
+//! Each tick either prefills one chunk of a new prompt or takes every decoding request one
+//! round further (decode.zig: drafts verified per request, the rounds batched). Prefill
+//! and decode share time evenly while both have work, so a long prompt does not stall the
+//! streams. Prompts restore shared prefixes from the prefix cache, and leave them there at
+//! the end of their system turns or where they part from another conversation.
+const std = @import("std");
+const engine = @import("../engine/model.zig");
+const batch = @import("../engine/batch.zig");
+const BatchDev = @import("../engine/batch_dev.zig").BatchDev;
+const PrefixCache = @import("../engine/prefix_cache.zig").Cache;
+const sampler = @import("../tok/sampler.zig");
+const ttft = @import("../engine/ttft.zig");
+const Slots = @import("slots.zig").Slots;
+const lane = @import("lane.zig");
+const decode = @import("decode.zig");
+const Drafts = @import("drafts.zig").Drafts;
+const Ticket = lane.Ticket;
+const Session = engine.Session;
+const shutdown = @import("../sys/shutdown.zig");
+
+pub const Options = struct {
+    chunk: usize = 256, // prefill tokens a tick
+    prefix_budget: usize = 256 << 20,
+    /// The MTP head: each slot drafts with a copy of its own (settings.speculative's depth).
+    mtp: ?*engine.Mtp = null,
+    /// Conversations idle this long are saved (slots' conv store), checked when idle.
+    conv_idle_ns: u64 = 5 * 60 * std.time.ns_per_s,
+};
+
+pub const Scheduler = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    model: *const engine.Model,
+    slots: *Slots,
+    opts: Options,
+    bd: ?BatchDev = null,
+    sc: batch.Scratch,
+    cache: PrefixCache,
+    queue: lane.Queue,
+    lock: std.atomic.Mutex = .unlocked,
+    incoming: std.ArrayList(*Ticket) = .empty,
+    active: std.ArrayList(*Ticket) = .empty,
+    marks: std.AutoHashMapUnmanaged(*Ticket, [3]usize) = .empty, // Session.marks
+    drafts: Drafts,
+    logits: []f32, // a batched round's [rows][vocab]
+    rows: []f32, // and final streams
+    seats: std.atomic.Value(usize) = .init(0),
+    quit: std.atomic.Value(bool) = .init(false),
+    hold: std.atomic.Value(bool) = .init(false), // tests: no ticks while set
+    work: std.atomic.Mutex = .unlocked, // held for each tick, or by `pause`
+    swept: u64 = 0, // when idle conversations were last looked at
+    thread: ?std.Thread = null,
+    owed: i64 = 0, // decode time owed to the streams after prefill chunks (ns)
+    // figures for /health
+    steps: u64 = 0,
+    tokens: u64 = 0,
+    max_batch: usize = 0,
+    drafted: u64 = 0,
+    accepted: u64 = 0,
+    trees: u64 = 0, // rounds with a second branch
+    undrafted: u64 = 0, // rounds whose drafts had no room to be verified
+
+    pub fn create(gpa: std.mem.Allocator, io: std.Io, slots: *Slots, opts: Options) !*Scheduler {
+        const m = slots.model;
+        const n = slots.sessions.len;
+        const s = try gpa.create(Scheduler);
+        errdefer gpa.destroy(s);
+        const set = slots.settings;
+        const depth = @max(if (set.speculative) |o| o.max_draft else 0, set.lookup_depth);
+        const per = n * (depth + 1); // rows of a round
+        var sc = try batch.Scratch.init(gpa, m, per);
+        errdefer sc.deinit();
+        const logits = try gpa.alloc(f32, per * m.cfg.vocab_size);
+        errdefer gpa.free(logits);
+        const rows = try gpa.alloc(f32, per * m.cfg.hidden_size * m.cfg.hc_count);
+        errdefer gpa.free(rows);
+        var drafts = try Drafts.init(gpa, n, opts.mtp, set.speculative);
+        errdefer drafts.deinit();
+        s.* = .{ .gpa = gpa, .io = io, .model = m, .slots = slots, .opts = opts, .sc = sc, .cache = .init(gpa, opts.prefix_budget), .drafts = drafts, .logits = logits, .rows = rows, .queue = .{ .ctx = s, .submit = submit, .gpa = gpa, .io = io } };
+        if (slots.settings.dev) |d| s.bd = BatchDev.init(gpa, d, m);
+        return s;
+    }
+
+    pub fn destroy(s: *Scheduler) void {
+        s.stop();
+        if (s.bd) |*b| b.deinit();
+        s.cache.deinit();
+        s.sc.deinit();
+        s.gpa.free(s.logits);
+        s.gpa.free(s.rows);
+        s.drafts.deinit();
+        s.incoming.deinit(s.gpa);
+        s.active.deinit(s.gpa);
+        s.marks.deinit(s.gpa);
+        s.gpa.destroy(s);
+    }
+
+    pub fn start(s: *Scheduler) !void {
+        s.thread = try std.Thread.spawn(.{}, loop, .{s});
+    }
+
+    pub fn stop(s: *Scheduler) void {
+        const t = s.thread orelse return;
+        s.quit.store(true, .release);
+        t.join();
+        s.thread = null;
+    }
+
+    /// For front sessions (Session.front).
+    pub fn runner(s: *Scheduler) Session.Runner {
+        return .{ .ctx = &s.queue, .f = lane.run };
+    }
+
+    /// A seat for one more request (as many as slots), or false.
+    pub fn seat(s: *Scheduler) bool {
+        var n = s.seats.load(.acquire);
+        while (n < s.slots.sessions.len) {
+            n = s.seats.cmpxchgWeak(n, n + 1, .acq_rel, .acquire) orelse return true;
+        }
+        return false;
+    }
+
+    pub fn unseat(s: *Scheduler) void {
+        _ = s.seats.fetchSub(1, .acq_rel);
+    }
+
+    /// Wait out the current tick and hold off the next (unpause after): the pool, the GPU
+    /// and the image cache are another thread's meanwhile (a connection's image encode).
+    pub fn pause(s: *Scheduler) void {
+        while (!s.work.tryLock()) std.Io.sleep(s.io, .fromMicroseconds(200), .awake) catch {};
+    }
+
+    pub fn unpause(s: *Scheduler) void {
+        s.work.unlock();
+    }
+
+    /// Requests handed over and not yet admitted.
+    pub fn waiting(s: *Scheduler) usize {
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        return s.incoming.items.len;
+    }
+
+    fn submit(ctx: *anyopaque, t: *Ticket) void {
+        const s: *Scheduler = @ptrCast(@alignCast(ctx));
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        s.incoming.append(s.gpa, t) catch {
+            t.err = error.OutOfMemory;
+            t.done = true;
+        };
+    }
+
+    fn loop(s: *Scheduler) void {
+        var idle: u6 = 0;
+        while (!s.quit.load(.acquire) or s.active.items.len > 0) {
+            if (!s.hold.load(.acquire) and s.work.tryLock()) {
+                const did = s.tick();
+                s.work.unlock();
+                if (did) {
+                    idle = 0;
+                    continue;
+                }
+            }
+            if (s.active.items.len == 0 and !shutdown.requested() and now(s.io) -% s.swept > std.time.ns_per_s) {
+                s.slots.saveIdle(s.opts.conv_idle_ns);
+                s.swept = now(s.io);
+            }
+            std.Io.sleep(s.io, .fromMicroseconds(@min(5000, @as(u64, 100) << idle)), .awake) catch {};
+            idle = @min(idle + 1, 6);
+        }
+    }
+
+    /// One unit of work; false when there was none.
+    pub fn tick(s: *Scheduler) bool {
+        // a stop (sys/shutdown.zig): every request ends here, its state consistent
+        if (shutdown.requested()) for (s.active.items) |t| t.cancel.store(true, .release);
+        s.admit();
+        var i: usize = 0;
+        while (i < s.active.items.len) {
+            const t = s.active.items[i];
+            if (t.cancel.load(.acquire)) s.finish(t) else i += 1;
+        }
+        var pre: ?*Ticket = null;
+        var decoding: usize = 0;
+        for (s.active.items) |t| {
+            if (t.fed < t.prompt.len) {
+                if (pre == null) pre = t;
+            } else decoding += 1;
+        }
+        const t0 = now(s.io);
+        if (pre != null and (decoding == 0 or s.owed <= 0)) {
+            s.prefillChunk(pre.?, decoding == 0);
+            if (decoding > 0) s.owed += @intCast(now(s.io) - t0);
+            return true;
+        }
+        if (decoding == 0) return false;
+        decode.tick(s);
+        s.owed = @max(0, s.owed - @as(i64, @intCast(now(s.io) - t0)));
+        return true;
+    }
+
+    fn admit(s: *Scheduler) void {
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        var list = s.incoming; // taken out: reuse may read the disk
+        s.incoming = .empty;
+        s.lock.unlock();
+        defer list.deinit(s.gpa);
+        var n: usize = 0; // those that wait stay at the front
+        for (list.items) |t| {
+            if (shutdown.requested()) {
+                s.done(t, error.ShuttingDown);
+                continue;
+            }
+            const slot = s.slots.pickIndex(t.prompt, t.images) catch |e| {
+                if (e == error.AllBusy) { // a seat frees one soon
+                    list.items[n] = t;
+                    n += 1;
+                } else s.done(t, e);
+                continue;
+            };
+            s.begin(t, slot) catch |e| {
+                s.sessionOf(slot).forget();
+                s.slots.release(slot);
+                s.done(t, e);
+            };
+        }
+        if (n == 0) return;
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        s.incoming.insertSlice(s.gpa, 0, list.items[0..n]) catch for (list.items[0..n]) |t| s.done(t, error.OutOfMemory);
+    }
+
+    /// After each prefill chunk: a keep-alive for the client, or stop if it left.
+    fn chunkDone(ctx: *anyopaque) anyerror!void {
+        const t: *Ticket = @ptrCast(@alignCast(ctx));
+        if (t.cancel.load(.acquire)) return error.ClientDisconnected;
+        t.take();
+        t.pings += 1;
+        t.lock.unlock();
+    }
+
+    pub fn sessionOf(s: *Scheduler, slot: usize) *Session {
+        return &s.slots.sessions[slot].?;
+    }
+
+    fn begin(s: *Scheduler, t: *Ticket, slot: usize) !void {
+        const ss = s.sessionOf(slot);
+        ss.st.dev = null; // decode steps go through batch_dev
+        ss.prefixes = &s.cache;
+        ss.images = t.images;
+        defer ss.images = &.{};
+        ttft.ensure();
+        const t_look = ttft.now();
+        const part = s.near(t.prompt); // before reuse replaces this slot's state
+        const r = try ss.reuse(t.prompt);
+        ttft.add(.lookup, t_look);
+        ttft.note(t.prompt.len - r.start, r.start, 0, "");
+        try ss.room(t.prompt.len, t.max_tokens);
+        const opts = s.drafts.options(slot, ss);
+        const stream_fed = if (opts) |o| o.drafter.accept != null else false;
+        t.rd = try decode.Round.init(s.gpa, s.model, opts, stream_fed);
+        errdefer {
+            t.rd.?.deinit(s.gpa);
+            t.rd = null;
+        }
+        if (opts) |o| { // the drafters see the reused prefix
+            const saved = s.drafts.enter(slot);
+            defer s.drafts.leave(slot, saved);
+            if (o.drafter.prompt) |p| p(o.drafter.ctx, t.prompt[0..r.start], r.kept);
+            if (o.alt) |a| if (a.prompt) |p| p(a.ctx, t.prompt[0..r.start], r.kept);
+        }
+        t.slot = slot;
+        t.start = r.start;
+        t.fed = r.start;
+        t.reused = r.start;
+        t.restored = ss.restored_tokens;
+        t.restore_ns = ss.restore_ns;
+        t.budget = @min(t.max_tokens, ss.max_context - t.prompt.len);
+        t.t0 = now(s.io);
+        try s.active.append(s.gpa, t);
+        const mk = ss.marks(t.prompt, t.fed, part);
+        if (mk[2] > 0) s.marks.put(s.gpa, t, mk) catch {};
+    }
+
+    /// Where prompt parts from every slot's conversation (its own included).
+    fn near(s: *Scheduler, prompt: []const u32) usize {
+        var best: usize = 0;
+        for (s.slots.sessions) |*x| if (x.*) |*o| {
+            best = @max(best, o.near(prompt));
+        };
+        return best;
+    }
+
+    /// t's next prefix-cache mark past what it has fed (0: none).
+    fn nextMark(s: *Scheduler, t: *Ticket) usize {
+        const mk = s.marks.get(t) orelse return 0;
+        for (mk) |m| if (m > t.fed) return m;
+        return 0;
+    }
+
+    /// Prefill t's next slice: opts.chunk tokens beside decoding streams, else a few of
+    /// prefill's own chunks (pings and cancel checks after each).
+    fn prefillChunk(s: *Scheduler, t: *Ticket, alone: bool) void {
+        const ss = s.sessionOf(t.slot);
+        const per = if (alone) 8 * @max(1, ss.st.prefill_chunk) else @max(1, s.opts.chunk); // alone: 4096-token chunks fit
+        var end = @min(t.prompt.len, t.fed + per);
+        const mk = s.nextMark(t);
+        if (mk > t.fed and mk < end) end = mk;
+        const last = end == t.prompt.len;
+        if (s.bd) |*b| b.quiesce() catch |e| return s.fail(t, e);
+        const pos0 = ss.st.pos;
+        ss.st.chunk_hook = .{ .ctx = t, .f = chunkDone };
+        defer ss.st.chunk_hook = null;
+        const opts = t.rd.?.opts;
+        var sink: ?@import("../engine/prefill.zig").Sink = null;
+        if (opts) |o| if (o.drafter.accept) |f| {
+            sink = .{ .ctx = o.drafter.ctx, .f = f };
+        };
+        const saved = s.drafts.enter(t.slot);
+        ss.st.pf_ahead = t.prompt.len - end;
+        const fed = s.model.prefillFed(&ss.st, t.prompt[t.fed..end], last, null, sink);
+        ss.st.pf_ahead = 0;
+        s.drafts.leave(t.slot, saved);
+        const out = fed catch |e| {
+            if (e != error.ClientDisconnected) return s.fail(t, e);
+            t.fed += ss.st.pos - pos0; // every finished chunk left a consistent state
+            return s.finish(t);
+        };
+        t.fed = end;
+        if (end == mk) ss.share(t.prompt);
+        t.take();
+        t.pings += 1;
+        t.lock.unlock();
+        if (!last) return;
+        const t_snap = ttft.now();
+        ss.endPrompt(t.prompt, t.start) catch |e| return s.fail(t, e);
+        ttft.add(.snapshot, t_snap);
+        if (opts) |o| if (o.drafter.mark) |mk_| {
+            const sv = s.drafts.enter(t.slot);
+            defer s.drafts.leave(t.slot, sv);
+            mk_(o.drafter.ctx);
+        };
+        t.ended = true;
+        t.take();
+        t.prompt_ns = @max(1, now(s.io) - t.t0);
+        t.lock.unlock();
+        if (t.budget == 0) return s.finish(t);
+        // the first token, from the prompt's logits; it stays pending (decode.zig feeds it)
+        const tok = s.verify(t, @constCast(out.?), null) catch |e| return s.fail(t, e); // st's own logits
+        ttft.report();
+        if (!s.emitWatched(t, tok)) return;
+        t.next = tok;
+        if (s.bd) |*b| b.attach(&ss.st) catch |e| return s.fail(t, e);
+    }
+
+    /// Hand tok over to t's client; false when t ended there (a stop, or its budget).
+    pub fn emit(s: *Scheduler, t: *Ticket, tok: u32) bool {
+        if (tok == s.model.cfg.eos_token_id or tok == t.stop_id) {
+            s.finish(t);
+            return false;
+        }
+        t.take();
+        const ok = t.out.append(s.gpa, tok);
+        t.lock.unlock();
+        ok catch |e| {
+            s.fail(t, e);
+            return false;
+        };
+        t.produced += 1;
+        s.sessionOf(t.slot).tokens_generated += 1;
+        s.tokens += 1;
+        if (t.produced < t.budget) return true;
+        t.truncated = true;
+        s.finish(t);
+        return false;
+    }
+
+    /// emit, then end t if tok's text completes a stop string: tok is never fed, so the
+    /// history is what the client was given and its next turn reuses it.
+    pub fn emitWatched(s: *Scheduler, t: *Ticket, tok: u32) bool {
+        if (!s.emit(t, tok)) return false;
+        const hit = t.watch.hit(s.gpa, tok) catch |e| {
+            s.fail(t, e);
+            return false;
+        };
+        if (hit) s.finish(t);
+        return !hit;
+    }
+
+    /// sampler.verify on t's row of logits (the allowed ids only, with an output set),
+    /// masked and advanced by t's grammar if any (as Session.walk; the row is overwritten).
+    pub fn verify(s: *Scheduler, t: *Ticket, row: []f32, draft: ?u32) !u32 {
+        const c = t.constraint orelse return s.sample(t, row, draft);
+        if (c.apply(row, null) == 0) return t.stop_id orelse s.model.cfg.eos_token_id;
+        const id = try s.sample(t, row, draft);
+        c.advance(id);
+        return id;
+    }
+
+    fn sample(s: *Scheduler, t: *Ticket, row: []const f32, draft: ?u32) !u32 {
+        if (s.slots.settings.output) |o| {
+            for (o.ids, o.logits) |id, *l| l.* = row[id];
+            const at = if (draft) |id| std.sort.binarySearch(u32, o.ids, id, struct {
+                fn order(key: u32, v: u32) std.math.Order {
+                    return std.math.order(key, v);
+                }
+            }.order) else null;
+            const compact: ?u32 = if (at) |j| @intCast(j) else null;
+            return o.ids[try sampler.verify(s.gpa, o.logits, t.params, compact, t.prng.random())];
+        }
+        return sampler.verify(s.gpa, row, t.params, draft, t.prng.random());
+    }
+
+    /// End t's request (normally or cancelled): its state stays consistent for the next turn.
+    pub fn finish(s: *Scheduler, t: *Ticket) void {
+        const ss = s.sessionOf(t.slot);
+        if (s.bd) |*b| b.detach(&ss.st) catch {
+            ss.forget();
+        };
+        // a prompt cut short keeps the chunks done, so a retry resumes; images not reached
+        // go in again with it (as Session)
+        if (!t.ended) {
+            var n: usize = 0;
+            while (n < ss.st.spans.items.len and ss.st.spans.items[n].start < ss.st.pos) n += 1;
+            ss.st.truncateSpans(n);
+            ss.img_hashes.shrinkRetainingCapacity(@min(n, ss.img_hashes.items.len));
+            if (t.fed > t.start) ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
+        }
+        s.retire(t);
+        s.done(t, null);
+    }
+
+    pub fn fail(s: *Scheduler, t: *Ticket, e: anyerror) void {
+        const ss = s.sessionOf(t.slot);
+        if (s.bd) |*b| b.detach(&ss.st) catch {};
+        ss.forget();
+        s.retire(t);
+        s.done(t, e);
+    }
+
+    fn retire(s: *Scheduler, t: *Ticket) void {
+        @import("../engine/prefill_dev.zig").dropKept(&s.sessionOf(t.slot).st); // a prompt cut short
+        for (s.active.items, 0..) |x, i| if (x == t) {
+            _ = s.active.orderedRemove(i);
+            break;
+        };
+        _ = s.marks.remove(t);
+        if (t.rd) |r| r.deinit(s.gpa);
+        t.rd = null;
+        t.watch.deinit(s.gpa);
+        s.slots.release(t.slot);
+    }
+
+    /// The last touch of t: its connection may free it once done is set.
+    fn done(_: *Scheduler, t: *Ticket, e: ?anyerror) void {
+        t.take();
+        t.err = e;
+        t.done = true;
+        t.lock.unlock();
+    }
+
+    /// Figures as JSON fields (no braces), for /health. Read without the scheduler's lock.
+    pub fn report(s: *Scheduler, alloc: std.mem.Allocator) ![]u8 {
+        const pc = try s.cache.json(alloc);
+        defer alloc.free(pc);
+        return std.fmt.allocPrint(alloc, "\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},{s}", .{ s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, pc });
+    }
+};
+
+fn now(io: std.Io) u64 {
+    return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+}
+
+test {
+    _ = @import("scheduler_test.zig");
+    _ = @import("defer_sched_test.zig");
+    _ = @import("stop_sched_test.zig");
+}

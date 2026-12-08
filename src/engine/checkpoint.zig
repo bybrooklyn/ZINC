@@ -33,10 +33,15 @@ fn shardName(s: []const u8) bool {
         s[0] != '.' and std.mem.indexOfAny(u8, s, "/\\\x00") == null;
 }
 
+threadlocal var last_stat: [3]u64 = .{ 0, 0, 0 }; // mapFile's file, for addFile
+
 pub const Checkpoint = struct {
     arena: std.heap.ArenaAllocator,
     map: std.StringHashMapUnmanaged(Tensor) = .empty,
     file_bytes: u64 = 0,
+    /// The weight files' sizes, times and inodes, in any order (the trunk cache's key);
+    /// not experts files or PLE extracts mapped beside them.
+    ident: u64 = 0,
     mappings: std.ArrayList([]align(std.heap.page_size_min) const u8) = .empty,
     /// From a ZIR package (src/zir/mount.zig): its file entries and its Q4ZB experts. A
     /// package has no BF16 routed experts.
@@ -50,7 +55,10 @@ pub const Checkpoint = struct {
     }
 
     pub fn deinit(self: *Checkpoint) void {
-        for (self.mappings.items) |m| std.posix.munmap(m);
+        for (self.mappings.items) |m| {
+            @import("filemap.zig").remove(m);
+            std.posix.munmap(m);
+        }
         self.arena.deinit();
         self.* = undefined;
     }
@@ -87,15 +95,18 @@ pub const Checkpoint = struct {
         const st = try f.stat(io);
         if (st.size < 8) return Error.InvalidCheckpoint;
         const len: usize = @intCast(st.size);
+        last_stat = .{ st.size, @bitCast(@as(i64, @truncate(st.mtime.nanoseconds))), st.inode };
         const m = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
         errdefer std.posix.munmap(m);
         try self.mappings.append(self.arena.allocator(), m);
+        @import("filemap.zig").add(m, f.handle, 0);
         self.file_bytes += len;
         return m;
     }
 
     pub fn addFile(self: *Checkpoint, io: std.Io, path: []const u8) !void {
         try self.addSafetensors(try self.mapFile(io, path));
+        self.ident +%= std.hash.Wyhash.hash(0, std.mem.asBytes(&last_stat));
     }
 
     pub fn openDir(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {

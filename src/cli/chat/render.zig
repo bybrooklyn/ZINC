@@ -38,9 +38,15 @@ pub const Renderer = struct {
     pub fn feed(r: *Renderer, bytes: []const u8) !void {
         if (!r.color) {
             if (bytes.len > 0) r.line_start = bytes[bytes.len - 1] == '\n';
-            return r.out.writeAll(bytes);
+            var from: usize = 0;
+            for (bytes, 0..) |b, i| if (control(b)) {
+                try r.out.writeAll(bytes[from..i]);
+                from = i + 1;
+            };
+            return r.out.writeAll(bytes[from..]);
         }
         for (bytes) |b| {
+            if (control(b)) continue;
             if (r.un == 0 and b < 0x80) {
                 try r.cp(&.{b});
                 continue;
@@ -54,6 +60,12 @@ pub const Renderer = struct {
                 try r.cp(r.u[0..n]);
             }
         }
+    }
+
+    /// ESC, CR and the other controls but newline and tab: model text (steered by a web
+    /// page) must not drive the terminal (OSC 52 clipboard, title, overwrites).
+    fn control(b: u8) bool {
+        return (b < 0x20 and b != '\n' and b != '\t') or b == 0x7f;
     }
 
     /// End of the stream: flush what is held, reset styles, end the line.
@@ -241,6 +253,7 @@ pub const Renderer = struct {
 
     fn wordAdd(r: *Renderer, s: []const u8, w: usize) !void {
         if (r.wn + s.len > r.word.len) try r.flushWord();
+        if (r.ww > 0 and r.ww + w > r.width -| r.wrapw) try r.flushWord(); // wider than a line: break it
         @memcpy(r.word[r.wn..][0..s.len], s);
         r.wn += s.len;
         r.ww += w;
@@ -346,9 +359,34 @@ test "markdown styling, code fences and wrapping" {
     while (lines.next()) |l| if (std.mem.indexOf(u8, l, "const x") == null) try std.testing.expect(text.width(l) <= 24);
 }
 
+test "long words break at the width; list items wrap with a hanging indent" {
+    const a = std.testing.allocator;
+    const src = "see " ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++ " ok\n- a list item that is long enough to wrap\n";
+    for ([_]usize{ 1, 4, src.len }) |chunk| {
+        const out = try renderChunks(a, src, chunk, true);
+        defer a.free(out);
+        const vis = try visible(a, out);
+        defer a.free(vis);
+        try std.testing.expectEqualStrings("see\n" ++ "xxxxxxxxxxxxxxxxxxxxxxxx" ++ "\n" ++ "xxxxxx" ++ " ok\n" ++
+            "• a list item that is\n  long enough to wrap\n", vis);
+    }
+}
+
 test "without color the text passes through untouched" {
     const a = std.testing.allocator;
     const out = try renderChunks(a, sample, 3, false);
     defer a.free(out);
     try std.testing.expectEqualStrings(sample ++ "\n", out);
+}
+
+test "terminal controls in model text are dropped, with color or without" {
+    const a = std.testing.allocator;
+    const src = "a\x1b]52;c;ZXZpbA==\x07b\rc\x7f\td\n";
+    for ([_]bool{ true, false }) |color| {
+        const out = try renderChunks(a, src, 2, color);
+        defer a.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "]52") != null); // the text stays
+        try std.testing.expect(std.mem.indexOfAny(u8, out, "\x07\r\x7f") == null);
+        if (!color) try std.testing.expect(std.mem.indexOfScalar(u8, out, 0x1b) == null);
+    }
 }

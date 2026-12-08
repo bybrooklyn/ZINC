@@ -203,6 +203,7 @@ pub const Lookup = struct {
             .drafter = .{ .ctx = self, .propose = propose, .prompt = prompt, .observe = observe },
             .max_draft = self.depth.max_depth,
             .min_accept = 0.4,
+            .adapt = spec.adaptDefault(),
         };
     }
 

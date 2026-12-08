@@ -1,0 +1,72 @@
+
+import { rehypeEnhanceCodeBlocks } from './plugins/rehype/enhance-code-blocks';
+import { rehypeEnhanceLinks } from './plugins/rehype/enhance-links';
+import { rehypeEnhanceMermaidBlocks } from './plugins/rehype/enhance-mermaid-blocks';
+import { rehypeEnhanceSvgBlocks } from './plugins/rehype/enhance-svg-blocks';
+import { rehypeEnhanceTables } from './plugins/rehype/enhance-tables';
+import { rehypeLazyHighlight } from './plugins/rehype/lazy-highlight';
+import { rehypeLazyKatex } from './plugins/rehype/lazy-katex';
+import { rehypeMermaidPre } from './plugins/rehype/mermaid-pre';
+import { rehypeRtlSupport } from './plugins/rehype/rehype-rtl-support';
+import { rehypeResolveAttachmentImages } from './plugins/rehype/resolve-attachment-images';
+import { rehypeSvgPre } from './plugins/rehype/svg-pre';
+import { rehypeRestoreTableHtml } from './plugins/rehype/table-html-restorer';
+import { remarkLiteralHtml } from './plugins/remark/literal-html';
+import { FileTypeText } from '#lib/enums/files.enums.ts';
+import type { DatabaseMessageExtra } from '#lib/types/database.js';
+import type { Root as HastRoot } from 'hast';
+import type { Root as MdastRoot } from 'mdast';
+import rehypeStringify from 'rehype-stringify';
+import { remark } from 'remark';
+import remarkBreaks from 'remark-breaks';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import remarkRehype from 'remark-rehype';
+
+export interface MarkdownProcessor {
+	parse(markdown: string): MdastRoot;
+	run(tree: MdastRoot): Promise<HastRoot>;
+	stringify(tree: HastRoot): string;
+}
+
+export interface MarkdownProcessorOptions {
+	attachments?: DatabaseMessageExtra[];
+}
+
+let sharedPipeline: MarkdownProcessor | undefined;
+const attachmentPipelines = new WeakMap<object, MarkdownProcessor>();
+
+function buildPipeline({ attachments }: MarkdownProcessorOptions): MarkdownProcessor {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	const proc: any = remark()
+		.use(remarkGfm) // GitHub Flavored Markdown
+		.use(remarkMath) // Parse $inline$ and $$block$$ math
+		.use(remarkBreaks) // Convert line breaks to <br>
+		.use(remarkLiteralHtml) // raw HTML stays literal text
+		.use(remarkRehype)
+		.use(rehypeLazyKatex); // Render math using KaTeX, loaded on the first message with math
+	const pipeline = proc
+		.use(rehypeLazyHighlight, {
+			aliases: { [FileTypeText.XML]: [FileTypeText.SVELTE, FileTypeText.VUE] }
+		}) // Add syntax highlighting, loading highlight.js with the first message that has a code block
+		.use(rehypeRestoreTableHtml) // Restore limited HTML (e.g. <br>, <ul>) inside Markdown tables
+		.use(rehypeEnhanceTables) // Wrap tables in a horizontal scroll container
+		.use(rehypeEnhanceLinks) // Add target="_blank" to links
+		.use(rehypeMermaidPre) // Convert mermaid blocks to <pre class="mermaid">
+		.use(rehypeSvgPre) // Convert svg blocks to <pre class="svg-block">
+		.use(rehypeEnhanceCodeBlocks) // Wrap code blocks with header and actions
+		.use(rehypeEnhanceMermaidBlocks) // Wrap mermaid blocks with header and actions
+		.use(rehypeEnhanceSvgBlocks) // Wrap svg blocks with header and actions
+		.use(rehypeResolveAttachmentImages, { attachments })
+		.use(rehypeRtlSupport) // Add bidirectional text support
+		.use(rehypeStringify, { allowDangerousHtml: true }); // Convert to HTML string
+
+	return pipeline as MarkdownProcessor;
+}
+
+export function getMarkdownProcessor({ attachments }: MarkdownProcessorOptions): MarkdownProcessor {
+	if (!attachments?.length) return (sharedPipeline ??= buildPipeline({}));
+	let cached = attachmentPipelines.get(attachments);
+	if (!cached) attachmentPipelines.set(attachments, (cached = buildPipeline({ attachments })));
+	return cached;
+}

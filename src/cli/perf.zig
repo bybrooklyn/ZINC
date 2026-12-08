@@ -111,7 +111,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     r.load_start = env.load1(io);
     r.top_rss = env.topRss(a, io, 5);
     r.env = env.zincEnv(a);
-    r.threads = if (o.threads > 0) o.threads else @max(1, r.cpus / 2);
+    r.threads = if (o.threads > 0) o.threads else if (@import("../sys/os.zig").darwin) @import("../sys/os.zig").defaultThreads() else @max(1, r.cpus / 2);
     r.long_tokens = o.long;
     r.decode_tokens = o.decode;
     r.repeats = o.repeats;
@@ -124,8 +124,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var model = load.model(io, gpa, a, model_dir, &ckpt, &log.writer) catch return failLoad(out, &log);
     defer ckpt.deinit();
     defer model.deinit();
-    r.experts_path = (load.useExperts(io, a, &ckpt, &model, o.experts, &log.writer) catch return failLoad(out, &log)) orelse "";
-    if (r.experts_path.len == 0 and load.isPackage(&ckpt)) r.experts_path = "package";
+    // useExperts returns the experts' bytes, not their path: never print it.
+    const xb = (load.useExperts(io, a, &ckpt, &model, o.experts, &log.writer) catch return failLoad(out, &log)) orelse "";
+    r.experts_path = if (xb.len == 0) "" else load.expertsPath(io, a, o.experts) orelse "experts";
+    if (xb.len == 0 and load.isPackage(&ckpt)) r.experts_path = "package";
     r.experts = if (r.experts_path.len == 0) "none" else load.experts_mode;
     if (std.mem.eql(u8, r.experts, "mapped") and !o.force) {
         try out.print("{s}zn bench model: refused: the experts stayed file-mapped (not enough free RAM); free some RAM or pass --force\n", .{log.written()});
@@ -158,7 +160,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var mtp: gen.Mtp = .{};
     defer mtp.deinit(gpa);
     var spec: ?engine.spec.Options = null;
-    if (o.mtp) |path| spec = mtp.load(io, gpa, &model, pool, gpu, path, o.spec) catch |e| {
+    if (o.mtp) |path| spec = mtp.load(io, gpa, &model, pool, gpu, path, o.spec, null) catch |e| {
         try log.writer.print("zn bench model: cannot load MTP head '{s}': {s}\n", .{ path, @errorName(e) });
         return failLoad(out, &log);
     };

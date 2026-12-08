@@ -4,7 +4,7 @@ Question this doc answers: **can this be optimised for CUDA and ROCm and compute
 
 Short answer: **CUDA now, ROCm as a port path, no general-purpose abstraction.** The format is already device-neutral and the CPU oracle is already the portable reference implementation, so about 80% of the project is portable today. The 20% that is not — six GPU kernels and the performance model — is exactly the 20% where portability costs speed. Keep it isolated behind a small HAL and a second backend is a fortnight, not a rewrite. Build a Vulkan/OpenCL abstraction now and it costs 2–4× on the hot path for a device you do not own.
 
-**Status 2026-12-07:** `src/gpu/hal.zig` over the CUDA Driver API (`cuda_hal.c`, PTX from `matvec.cu`, compute 7.5+), with CUDA graphs and page-locked host buffers; no spinning host ring. `rocm_hal.c` (alloc/copy) and `intel_hal.c` (device probe) load at runtime with no kernels. One GPU at a time: a config that asks for several runs on one. No profile. The engine reads the safetensors checkpoint plus an experts file, or a ZIR package (docs/23), which is device-neutral and carries no tuning numbers. The VRAM table in §5 is the pre-code estimate.
+**Status 2026-12-07:** `src/gpu/hal.zig` over the CUDA Driver API (`cuda_hal.c`, PTX from `matvec.cu`: compute 7.5+, and an sm_61 module for Pascal and old drivers, docs/31), with CUDA graphs and page-locked host buffers; no spinning host ring. `rocm_hal.c` (alloc/copy) and `intel_hal.c` (device probe) load at runtime with no kernels. One GPU at a time: a config that asks for several runs on one. No profile. The engine reads the safetensors checkpoint plus an experts file, or a ZIR package (docs/23), which is device-neutral and carries no tuning numbers. The VRAM table in §5 is the pre-code estimate.
 
 ## 1. What is portable already, and what is not
 
@@ -134,7 +134,7 @@ Two things fall out of that table:
 
 ## 8. Decision
 
-**D21.** CUDA is the only backend built now, behind a 16-verb HAL. HIP is a documented port path with a per-kernel cost table, not a second codebase. Vulkan, OpenCL and Metal are rejected. A CPU-only target is built because it is the correctness reference, not because it is fast.
+**D21.** CUDA is the only backend built now, behind a 16-verb HAL. HIP is a documented port path with a per-kernel cost table, not a second codebase. Vulkan, OpenCL and Metal are rejected. A CPU-only target is built because it is the correctness reference, not because it is fast. *(Revisited 2026-12-07 in `31`: the goal is now other machines, and Vulkan and Metal are on the roadmap.)*
 
 **D22.** The pack is device-neutral; every per-machine number (autotune table, cache size, chunk size, thread plan) lives in a sidecar profile keyed by device id.
 

@@ -1,0 +1,84 @@
+//! `zn pull [REPO|URL]` of a ZIR package (docs/23 stage 3). `zn pull --run` (the raw
+//! checkpoint) and `zn pull --mtp` stay as they were.
+const std = @import("std");
+const zir = @import("../zir/zir.zig");
+const config = @import("../config.zig");
+const diag = @import("../engine/diag.zig");
+const preflight = @import("../preflight.zig");
+
+/// The official package repository. TODO(owner): set it once the package is published
+/// (and the release key is in zir/sign.zig); until then `zn pull` with no repository and
+/// `zn setup` keep to the raw checkpoint.
+pub const official_repo = "";
+
+const usage =
+    \\usage: zn pull [REPO|URL] [--revision REV] [--from DIR] [--out DIR] [--variant NAME]
+    \\               [--no-vision] [--no-mtp] [--jobs N] [--allow-unsigned]
+    \\  a ZIR package from Hugging Face (owner/name), a URL or a mirror directory; resumable,
+    \\  every shard checked against the signed manifest. Default --out ~/.zinc/models/zir.
+    \\  zn pull --run: the raw BF16 checkpoint instead; zn pull --mtp: the MTP head only.
+    \\
+;
+
+/// Whether these `zn pull` arguments ask for a package rather than the raw checkpoint.
+pub fn wanted(args: []const []const u8) bool {
+    if (args.len == 0) return official_repo.len > 0;
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--run") or std.mem.eql(u8, a, "--repo") or std.mem.eql(u8, a, "--mtp")) return false;
+    }
+    return true;
+}
+
+pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    var repo: []const u8 = official_repo;
+    var rev: []const u8 = "main";
+    var from: ?[]const u8 = null;
+    var o: zir.pull.Options = .{ .dest = try std.fmt.allocPrint(arena, "{s}/{s}/models/zir", .{ home, config.dataDirName(io, home) }), .source = undefined, .log = out };
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--no-vision")) o.no_vision = true else if (std.mem.eql(u8, a, "--no-mtp")) o.no_mtp = true else if (std.mem.eql(u8, a, "--allow-unsigned")) o.allow_unsigned = true else if (!std.mem.startsWith(u8, a, "--")) repo = a else {
+            if (i + 1 >= args.len) return bad(out);
+            i += 1;
+            const v = args[i];
+            if (std.mem.eql(u8, a, "--revision")) rev = v else if (std.mem.eql(u8, a, "--from")) from = v else if (std.mem.eql(u8, a, "--out")) o.dest = v else if (std.mem.eql(u8, a, "--variant")) o.variant = v else if (std.mem.eql(u8, a, "--jobs")) {
+                o.jobs = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return bad(out), 1, 16);
+            } else return bad(out);
+        }
+    }
+    if (from) |d| o.source = .{ .dir = d } else {
+        if (repo.len == 0) {
+            try out.writeAll("zn pull: no package repository is published yet; name one (owner/name or a URL), or `zn pull --run` for the raw checkpoint\n");
+            return @backingInt(config.ExitCode.usage);
+        }
+        o.source = .{ .url = zir.pull.baseUrl(arena, repo, rev) catch return bad(out) };
+        if (std.c.getenv("HF_TOKEN")) |t| o.fetch.token = std.mem.span(t);
+    }
+    o.ram_gib = preflight.probeTotalRamGib(io);
+    try out.print("zn pull: {s} -> {s}\n", .{ if (from) |d| d else o.source.url, o.dest });
+    try out.flush();
+    const r = zir.pull.run(io, gpa, &o) catch |e| {
+        try out.print("\nzn pull: {s}: {s}\n", .{ @errorName(e), diag.last });
+        if (e == error.Unsigned) try out.writeAll("  (a local or test package: --allow-unsigned)\n");
+        try out.flush();
+        return @backingInt(config.ExitCode.pack_invalid);
+    };
+    try out.print("zn pull: done: {d} shards in {s}{s}. Next: zn chat (or zn serve --model {s})\n", .{ r.shards, o.dest, if (r.absent > 0) " (optional parts left out)" else "", o.dest });
+    try out.flush();
+    return 0;
+}
+
+fn bad(out: *std.Io.Writer) !u8 {
+    try out.writeAll(usage);
+    try out.flush();
+    return @backingInt(config.ExitCode.usage);
+}
+
+test "pull arguments: package or raw checkpoint" {
+    try std.testing.expect(wanted(&.{"owner/name"}));
+    try std.testing.expect(wanted(&.{ "--from", "/mnt/mirror" }));
+    try std.testing.expect(!wanted(&.{"--run"}));
+    try std.testing.expect(!wanted(&.{ "--repo", "a/b", "--run" }));
+    try std.testing.expectEqual(official_repo.len > 0, wanted(&.{}));
+}

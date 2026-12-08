@@ -5080,6 +5080,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_NO_DEVSTEP` | Decode with host copies per matvec instead of the GPU-resident trunk. |
 | `ZINC_NO_DEVPREFILL` | Prefill on the host path. |
 | `ZINC_NO_GRAPHS` | No CUDA graphs. |
+| `ZINC_HANDOFF` | `sync`: decode's per-layer handoff by copies and stream waits (A/B); default by kernels and a flag in mapped memory. |
 | `ZINC_XCACHE_MB` | VRAM expert cache size; `0` off. Default: free VRAM minus 700 MB, at most 3 GB. |
 | `ZINC_GPU_PROF` | `1`: time every kernel (graphs off), print totals per kernel and matrix shape. |
 | `ZINC_PIN` | `1`: pin pool workers to physical cores. |

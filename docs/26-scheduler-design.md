@@ -48,7 +48,7 @@ memory-accounting discipline does.
 | RAM today | 30 GiB total, 14 GiB available, 17 GiB of swap in use | measured (`free`, 2026-12-07) |
 | VRAM today | 2.4 GiB in use at the time of writing (owner reports ~3.5 GiB for the desktop at busy times) | measured (nvidia-smi) |
 | PSI | `/proc/pressure/memory` present; unprivileged poll triggers work with a 2 s window; a 1 s window is refused (EINVAL) | measured (kernel 7.3.7) |
-| Locked-memory limit | `ulimit -l` = 8 MiB in the owner's shell: the experts' `mlock2` fails | measured |
+| Locked-memory limit | `ulimit -l` = 8 MiB in the owner's shell: the experts' `mlock2` fails. Raised to 16 GiB on 2026-12-07 (new logins) | measured |
 | cgroup | zn runs in a systemd app scope; `memory.events`, `memory.pressure`, `memory.high` exist on the user service | measured |
 
 The one ceiling that matters: **CPU DRAM bandwidth divided by the unique expert bytes each
@@ -79,11 +79,11 @@ been measured on the 16 GB box.
 | Piece | Where | State |
 |---|---|---|
 | Startup placement plan (VRAM: trunk tier, mirror, MTP, resident layers, expert cache; RAM: experts copy, slots, PLE cache) | `src/engine/placement.zig` | built; decided once, never revised |
-| Expert pool: one job at a time, caller counts as a worker, ~0.5 ms spin then futex, opt-in pinning (`ZINC_PIN=1`, one logical CPU a worker) | `src/engine/pool.zig` | built |
-| Process nice | `preflight.zig` -> `zinc_set_high_priority` | only `zn preflight` calls it; `serve` and `gen` do not change priority |
+| Expert pool: one job at a time, caller counts as a worker, ~0.5 ms spin then futex, pinning on by default (worker i on physical core i, both SMT siblings, from sysfs; the caller free; `ZINC_PIN=0` off, `ZINC_PIN=cpu` the first sibling only) | `src/engine/pool.zig` | built |
+| Process nice | `preflight.zig` -> `zinc_set_high_priority`; per-thread roles in `src/gov/prio.zig` | decode threads unchanged; helper threads nice +10 (§10) |
 | Experts locked as they fault in (`mlock2` MLOCK_ONFAULT); else an anonymous 2 MB-page copy if RAM holds file + 4 GB; else file-mapped | `src/cli/load.zig` `attach`, `toRam`, `lockExperts` | built. File-mapped under pressure measured 4-8 tok/s against 12-23 for the copy (older figures, `load.zig` comment). **On the owner's box today the lock fails (8 MiB limit), and the copy is refused (14 GiB available < 13 + 4 GiB), so the experts run file-mapped: the slowest mode under pressure.** |
-| Session slots: RAM budget = half of free RAM after load, LRU eviction, refuse before evicting | `src/server/slots.zig` `defaultBudget` | built; budget fixed at start |
-| PLE row cache: default 512 MB, at most 1/8 of available RAM, committed a page at a time | `src/engine/ple_cache.zig`, `load.zig` `pleCache` | built; no shrink or grow |
+| Session slots: RAM budget = half of free RAM after load, LRU eviction, refuse before evicting | `src/server/slots.zig` `defaultBudget` | built; `setBudget` lets the governor drop idle slots (§10) |
+| PLE row cache: default 512 MB, at most 1/8 of available RAM, committed a page at a time | `src/engine/ple_cache.zig`, `load.zig` `pleCache` | built; `setWays` shrinks and grows it by ways (§10) |
 | PLE read-ahead helpers (decode) and prefill warmers | `ple_ahead.zig`, `ple_warm.zig` | built |
 | VRAM expert cache, fills after the step (graph-stable) | `xcache.zig` | built; no resize |
 | Prefill experts streamed to the GPU; ring freed after each prefill and asked for again | `xpf.zig`, `xpf_stage.zig` (e73ab66) | built; the one existing case of VRAM given back |
@@ -93,7 +93,7 @@ been measured on the 16 GB box.
 | Continuous batching: one thread owns the model; each tick runs one prefill chunk or one decode step for every stream; time shared evenly (`owed`); prefix cache 256 MB | branch: `src/server/scheduler.zig`, `lane.zig`, `prefix_cache.zig` (656ef06, ed3b41c) | built on the branch, unmerged, no tok/s figure recorded |
 | n streams through one pass: trunk batched in VRAM; routed experts once a layer over the union of rows; attention per stream on the CPU (the mirror is skipped) | branch: `batch.zig`, `batch_dev.zig` (8721676, c03465a) | built on the branch; `--spec`/`--mtp` bypass it (60c66ae) |
 | Multi-GPU | `src/gpu/pool.zig` (discovery and a proportional layer split, used only by the wizard); `cuda_hal.c` holds one global context `G.ctx` bound per thread | not built: GPU-03/HW-01 are open |
-| PSI, cgroup events, VRAM polling while running | none | not built |
+| PSI, cgroup events, VRAM polling while running | `src/gov/` | built (§10) |
 
 ## 3. Ideas in the three documents
 
@@ -348,6 +348,34 @@ conversations. Ping-pong costs:
 
 For one user with one conversation, none of this helps. Agents running side by side do benefit.
 
+*Built 2026-12-07, opt-in (`ZINC_PINGPONG=1`, `batch_pp.zig`).* A round's streams split into
+two halves on one CUDA stream: half A's router logits and x come down by a flag of their own
+(`Handoff.post`) queued before half B's trunk, so the CPU runs A's experts while the GPU runs
+B's trunk, then B's while the GPU runs A's next layer. Same per-row math as a batched round;
+tests match each stream alone. A PLE layer or the CPU attention core waits for the queue (no
+overlap in that layer); deferral rounds run batched. `zn bench step streams` (synthetic,
+loaded box): two streams 1.68-1.77 ms a token ping-ponged against 2.37-2.50 batched (+40%),
+1.78-2.00 for one stream alone. The real model is not measured yet.
+
+### 6.1.1 What overlaps inside one token, exactly
+
+A layer is trunk (GPU) then routed experts (CPU), and the next layer's trunk needs this
+layer's sum, so within one token the two sides can only overlap on work that does not feed
+that sum's consumer:
+
+- the shared expert (GPU) beside the routed experts (CPU): built in `Dev.step`; rounds queued
+  it before the router wait until 2026-12-07 and now send it after x comes down (~1-3% on a
+  two-stream round in `zn bench step streams`);
+- VRAM-cached experts (GPU) beside the CPU's misses: built in `Dev.step`; in batched rounds
+  the hits run after the CPU's batch (each row's sum goes to one shared buffer), left as is;
+- expert-cache fills, the lm_head with fill conversion, PLE row prefetch, expert read-ahead:
+  built;
+- not exact: anything of layer L+1 (its norms, K/V or GDN projections read the streams after
+  layer L's sum). Expert deferral (`defer.zig`) moves a sum one layer later, so it changes
+  outputs; it stays opt-in until its KL is measured on the real model.
+
+Two tokens' chains (ping-pong above) are the exact way to fill the waits.
+
 ### 6.2 Prefill and decode together
 
 The branch alternates one prefill chunk with decode steps and shares time evenly. A 256-token
@@ -471,3 +499,137 @@ Build order:
 5. VRAM governor (6).
 6. Prefill slicing (7) and the speculation controller (8).
 7. Multi-GPU (9) only when a second GPU is in a machine.
+
+## 10. Built (2026-12-07): governor, idle unlock, thread roles
+
+Build order items 1, 2a, the PLE and slot parts of 2b, and 3. Unit tests only: nothing here
+has been measured on the real model yet.
+
+| Piece | Where | What it does |
+|---|---|---|
+| Signals | `src/gov/psi.zig`, `sample.zig` | PSI `some`/`full` avg10/avg60, MemAvailable, `pswpin`/`pswpout`/`pgmajfault` rates, our cgroup's `memory.events` (`high`, `max` + `oom` deltas). Fixture files in `src/gov/testdata/`; a fake `/proc` root for tests |
+| Level and ladder | `src/gov/ladder.zig` (pure) | raw level from one sample: critical (trigger, full10 > 10%, swap-in > 10 MB/s, cgroup max/oom, MemAvailable < 2 GiB); tight (< 4 GiB, some10 > 5%, swap-in > 1 MB/s, cgroup high); ok (≥ 6 GiB, some10 < 1%, no swap-in); else hold. Rises at once; falls one level per 30 s calm. A rung up every 10 s while tight, every 2 s while critical (only while the sample itself says so, not while hysteresis alone holds the level); a rung down after 30 s ok, if MemAvailable minus what the rung takes back still clears 6 GiB. Thresholds are guesses |
+| Governor thread | `src/gov/governor.zig` | `zn serve` starts it (`ZINC_GOV=0`: off). nice +10, not SCHED_IDLE: it must run when the desktop is busy. Polls a PSI trigger (`some 500000 2000000`) with a 2 s timeout, else sleeps 2 s. Free VRAM via `cuMemGetInfo` (the HAL binds the context per thread); a VRAM level against `headroom` + 300 MiB, reported only |
+| Rungs | same | 1: PLE row cache 8 -> 4 ways; 2: 4 -> 1 way; 3: idle slots dropped (`Slots.setBudget(0)` keeps the latest; long prompts are already in `disk_cache`). Undone in reverse order |
+| Gate | `Slots.hook` | a request takes it in `pick` and gives it back in `finish`. The governor acts only after a CAS takes it, and skips the tick if it can't; it never blocks a request for longer than one action |
+| Idle unlock | `src/gov/xlock.zig` | in locked mode only: `munlock` after `ZINC_GOV_IDLE_MIN` (10) idle minutes when the level is not ok; the next request runs `mlock2` ONFAULT before it starts, plus a SCHED_IDLE `MADV_WILLNEED` thread when the level is ok (docs/21: read-ahead hurts under pressure). While unlocked, the experts' bytes are subtracted from MemAvailable so the ladder does not regrow caches into RAM the relock needs. The "ram" copy mode is never touched |
+| Reporting | `/health` `"memory"`, `Governor.json` | level, raw level, rung, shrinks and grows, RAM and swap figures, PSI, rates, cgroup counts, PLE ways, experts locked/unlocked, idle seconds, free VRAM and its level. `Governor.json` is the hook for `/zinc/stats` |
+| Thread roles | `src/gov/prio.zig` | `prio.set(.helper)` (nice +10, never lowers) at the top of the PLE read-ahead, prefill warmer, L3 prefetch and xpf staging threads; `.background` (SCHED_IDLE) for WILLNEED. Step thread and pool workers unchanged. PLE read-ahead runs at +10, against §5.3's "normal": it is one line in `ple_ahead.zig` to flip if the model session shows decode waiting on it |
+| Pinning | `src/gov/topo.zig`, `pool.zig` | Default (`ZINC_PIN=0` off) pins pool worker i to physical core i's siblings (from `thread_siblings_list`); `ZINC_PIN=cpu` pins it to the first sibling only. `zn bench experts` has a pinned 8-thread row |
+
+Pin A/B (`zn bench experts`, 8 threads, 2 parts, best / median of 7 µs a layer). Two runs on the
+loaded desktop, with `zn chat` open and load average ~7, so noisy: unpinned 206 / 234, pinned
+197-208 / 213-218. Pinned has the same best time and a ~7% better median. That is not enough
+to make pinning the default.
+
+Not built:
+
+- the prefix cache rung: the cache is on the batching branch. Give `Options` a hook when the
+  branch merges.
+- the VRAM expert cache rung: `xcache` is one VRAM allocation, so a lower quota frees nothing.
+  Making it elastic also waits on the bit-faithful kernel (§5.2).
+- trunk, mirror and resident layers (§5.2);
+- slot hibernation to disk;
+- admission tie-in (refuse new slots on red);
+- the background disk-cache writer.
+
+Verifying on the real model (owner's go):
+
+- `curl -s localhost:8080/health | jq .memory` while `zn serve` runs.
+- Start a memory hog (for example `stress-ng --vm 1 --vm-bytes 12G`). The level should go
+  tight or critical, `rung` should climb, `ple_ways` should drop to 4 and then 1, and the
+  slots should drop. Stop it: after ~30-90 s the rung should come back to 0.
+- `ZINC_GOV_IDLE_MIN=1` and a hog with zn idle: `experts` should go `unlocked` (VmLck in
+  `/proc/$(pgrep -f 'zn serve')/status` falls by ~13 GiB). The next request should relock it.
+  Time the first token after the relock.
+- For tok/s, p99 TPOT and swap-in under desktop load, compare governor on and off (§8).
+
+## 11. Built (2026-12-07): adaptive VRAM
+
+The expert cache and the resident expert layers follow free VRAM while serve runs
+(`ZINC_VRAM_ADAPT=0`: off). Tiny-model and synthetic tests only: no real-model run yet.
+
+| Piece | Where | What it does |
+|---|---|---|
+| Slabs | `xslab.zig`, `hal` VMM calls | One reserved address range; 64 MB slabs mapped and unmapped at its top (`cuMemCreate`/`cuMemMap`). The base never moves, so kernels and graphs keep their pointers. Without VMM: one fixed allocation |
+| Cache on slabs | `xcache.zig` `setQuota`, `xslots.zig` `resize` | xslots slot ids map to pool slots. A resize keeps each layer's strongest entries (lfu count, lru2 recency), copies kept ones out of a dropped slab, then unmaps it |
+| Decision | `gov/vram.zig` (pure) | Free < `headroom` (700 MB): shrink by the deficit + 256 MB at once. Free > headroom + 256 MB + reserve (MTP head to come) for 30 s since the last shrink: grow into it. Admin `vram` cap (read at startup): growth stops at the cap less the plan's fixed parts |
+| Layers or slots | `placement.split` (swappable: `xadapt.policy`) | The startup plan's rule over the budget: the cache first, whole layers past 96 slots a layer |
+| Apply | `xadapt.zig` | Step thread after each step's fills (`XCache.after_step`): shrinks whole; grows 256 MB of slabs and 4 experts of a new resident layer a step (published when whole). Governor thread between requests (gate): all slabs, 32 experts a chunk. One lock, try-locked on both sides |
+| Poll | `governor.zig` `vramTick` | Every 250 ms (the RAM tick stays at 2 s) |
+| OOM | `hal.oom_hook` -> `xadapt.oomHook` | A refused `Backend.alloc` on the step thread, outside a capture: budget less the size + 64 MB, applied at once, one retry. Other threads: no retry |
+| Prefill ring | `xpf.planner` -> `xadapt.xpfGrant` | Free less 300 MB; if short of the ring's least, the cache gives the rest back first |
+| Reporting | `/health` `memory.vram_adapt`, `/zinc/stats` `engine.vram_plan` | budget, held, free, cache MB, slab MB, slots a layer, resident layers, layer being filled, grows, shrinks, OOM retries, last/max shrink ms, MB freed |
+
+`zn bench vram` (3070 Ti, desktop running): `cuMemGetInfo` 18 us; 1 GB of slabs grows in ~5 ms
+and gives 1 GB back in 18 ms; a 396 MB resident layer allocates in 0.2 ms and frees in 0.3 ms;
+an expert converts in 0.24 ms (+1 ms of CPU a step while a layer fills, 64 steps a layer).
+
+Output: which experts run on the GPU changes the logits slightly (as `ZINC_XCACHE_MB` did).
+The tiny-model test (`xadapt_test.zig`) grows, adds two resident layers, drops them and most
+slots, and grows again mid-generation: all 96 greedy tokens equal the fixed cache's (worst
+logit difference 2e-2), logits are bit-identical up to the first resize, and the same
+schedule gives the same logits run to run. At a fixed size the slab cache gives the old
+logits (golden hash at 2, 3 and 8 slots, one slab and many).
+
+Limits: no shrink during a prefill (no step ends, the gate is held) unless one of its own
+allocations is refused; a grown cache leaves prefill's ring only what is free less 300 MB
+(effect unmeasured); a leading 8-bit expert layer stops resident layers (`max_layers`).
+
+Not built: trunk tier changes (int8 <-> bf16) at idle (seconds of re-upload and every graph
+re-recorded; left out); the attention mirror's layers; growth from a live admin `vram` change
+(it applies at restart, as before).
+
+Verifying on the owner's box (no model run done yet):
+
+- `zn serve`, then `watch -n1 'curl -s localhost:8080/zinc/stats | jq .engine.vram_plan'`.
+- Close Discord or a browser: ~30 s later `budget_mb` rises, `cache_mb` or `resident_layers`
+  grow, `grows` counts.
+- Start a game (or any app that holds 1-2 GB of VRAM for seconds; `zn bench vram` holds its
+  1 GB only ~20 ms, too short for the 250 ms poll): `shrinks` rises within a poll,
+  `last_shrink_ms` should be tens of ms, `last_freed_mb` at least the deficit.
+  `nvidia-smi` shows zn's share fall.
+- `ZINC_VRAM_ADAPT=0` for the old fixed plan, to compare tok/s.
+
+## 12. Measured in replay (2026-12-07): cache policy, miss split, VRAM
+
+`zn bench xcache` on synthetic traces (8,192 tokens, Qwen-like skew: busiest 10% of a layer
+take 58%, 25% take 80%; "wide": layers drawn from flat to peaked), hits per routed entry over
+every layer as Strata counts them, warm (skip 1024; cold skip 0 is ~1.4 points lower):
+
+| expert VRAM (slots a layer) | lfu f3 (today) | per-layer shares | heat pool | single LRU pool | Strata f192 | belady |
+|---|---|---|---|---|---|---|
+| 510 MB (8) | 30.9% (wide 25.7) | 30.8 (wide 26.6) | 31.1 (26.9) | 7.9 | 30.9 | 62.2 |
+| 1,500 MB (24) | 51.9 (44.0) | 51.7 (43.9) | 52.0 (44.2) | 17.0 | 52.2 | 76.1 |
+| 3,100 MB (50) | 69.1 (59.3) | 68.9 (59.2) | 69.1 (59.5) | 30.0 | 69.1 | 85.4 |
+
+(per-layer shares: rebalanced every 64 tokens; heat pool: margin 0.5.)
+
+- The community's 46% -> 87% was a single shared pool fed in arrival order against per-layer
+  slots; ZInC has had per-layer slots since D24. Reallocating slots between layers (live
+  shares, a ranked quota from the counts, or one pool scored by decayed heat) moves at most
+  ~1 point even on the wide trace. Strata's batched swaps reach the same hits with 3-6x the
+  fills. All stay opt-in (`ZINC_XCACHE_REBAL`, `ZINC_XCACHE_STRATA`); a real trace decides.
+- More fills help only with raw-copy fills (`--conv-us 0`): f16 is +2-3 points.
+- The lever is slots. At 4.4 GB free the plan reserves the attention mirror for 40K tokens
+  (~0.85 GB); sized to a 4K conversation the cache goes 512 -> 1,280 MB: 30.9% -> 48.0%,
+  60.6 -> 65.7 tok/s modelled. `zn gen` now sizes the mirror for prompt + reply (same trunk
+  tier: `Want.need`); serve can lend the unbuilt room to the cache (`ZINC_MIRROR_BORROW=1`,
+  opt-in, untested on the real model). KV on the CPU instead loses: CPU attention
+  costs ~7 ms a token at 8K (37 vs 50 tok/s) for ~110 MB more slots.
+- Miss split (xsplit.zig): with the ~250 us host conversion an upload needs, the CPU should take
+  every miss; with raw-copy fills it uploads 1 of 7 misses, ~14% of a layer's expert time
+  (less if unlocked experts must be staged through a pinned ring). `zn bench dma` (load ~26,
+  provisional): the CPU reads 50 GB/s alone and 45 beside 24 GB/s of uploads, so uploads mostly
+  add bandwidth (steal ~0.1); with that the split saves ~10% of a layer's expert time. Not built
+  in the engine: it needs raw-copy fills first.
+- A saved profile (the counts at exit, `~/.zinc/cache/xfreq.bin`, xfreq.zig) fills the slots
+  at start: on a 600-token cold trace of the same model, 41 -> 61% at 3.1 GB and 39 -> 46% at
+  1.5 GB; once warm it changes nothing (as the community found).
+- Pinning (`zn bench experts`, load ~25): 8 workers pinned 378 / 469 us a layer (best /
+  median) against 608 / 710 unpinned and 767 / 850 with 16 threads on the SMT siblings. Now on
+  by default with the step thread unpinned (core 0 left to it); `ZINC_PIN=0` turns it off.
+  Prefill's batched kernels still gain from 16 threads (9.1 vs 12.1 ms a chunk-layer).
+- Real-model checks: `ZINC_ROUTE_TRACE=$HOME/rt.zrt zn gen --model M --prompt-file T
+  --max-tokens 2000`, then `zn bench xcache --trace $HOME/rt.zrt --mb 3100 --mb 1500 --mb 600
+  --vram-free 4.4G`; `zn gen` and `/zinc/stats` (`served_rate`) print the live hit rate.

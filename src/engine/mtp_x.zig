@@ -1,0 +1,236 @@
+//! The MTP head's routed experts as bitplane rows (Q4 gate_up and down, 128-weight groups)
+//! in VRAM: one resident layer of the head's own XCache (~0.4 GB), so a draft never waits
+//! on the CPU. Held while speculation drafts, given
+//! back after a window of rounds with only Depth's probes (Hold).
+const std = @import("std");
+const bpx = @import("bpx.zig");
+const xl = @import("xlayout.zig");
+const xcache = @import("xcache.zig");
+const placement = @import("placement.zig");
+const trunk_cache = @import("trunk_cache.zig");
+const Config = @import("config.zig").Config;
+const Moe = @import("moe.zig").Moe;
+const Pool = @import("pool.zig").Pool;
+const Gpu = @import("gpu.zig").Gpu;
+const Dev = @import("devstep.zig").Dev;
+
+pub fn layout(c: *const Config) xl.Layout {
+    return .{ .layers = 1, .experts = c.num_experts, .hidden = c.hidden_size, .inter = c.moe_inter, .plan = xl.Plan.uniform(.q4, .q4) };
+}
+
+/// The rows of `m` (the head's one layer), through the cache when given.
+pub fn build(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Moe, c: *const Config, cache: ?*trunk_cache.Cache) ![]align(64) u8 {
+    const l = layout(c);
+    if (!l.ok()) return error.UnsupportedShape;
+    const bytes = try gpa.alignedAlloc(u8, .@"64", l.fileBytes());
+    errdefer gpa.free(bytes);
+    @memset(bytes, 0);
+    const key = if (cache) |ch| ch.key(m.gate_up, .bp4, 128) else null;
+    if (if (key) |k| cache.?.get(k, bytes.len) else null) |b| {
+        @memcpy(bytes, b);
+        return bytes;
+    }
+    const I2 = 2 * l.inter;
+    const gd = try gpa.alloc(u8, l.guPlanes(0));
+    defer gpa.free(gd);
+    const gs = try gpa.alloc(u16, l.guScales());
+    defer gpa.free(gs);
+    const dd = try gpa.alloc(u8, l.dnData(0));
+    defer gpa.free(dd);
+    const ds = try gpa.alloc(u16, l.dnScales());
+    defer gpa.free(ds);
+    for (0..l.experts) |e| {
+        _ = bpx.quantExpert(pool, m.gate_up, e * I2, I2, 4, null, gd, gs);
+        _ = bpx.quantExpert(pool, m.down, e * l.hidden, l.hidden, 4, null, dd, ds);
+        @memcpy(bytes[l.guPlanesAt(0, e)..][0..gd.len], gd);
+        @memcpy(bytes[l.guScalesAt(0, e)..][0 .. 2 * gs.len], std.mem.sliceAsBytes(gs));
+        @memcpy(bytes[l.dnDataAt(0, e)..][0..dd.len], dd);
+        @memcpy(bytes[l.dnScalesAt(0, e)..][0 .. 2 * ds.len], std.mem.sliceAsBytes(ds));
+    }
+    if (key) |k| cache.?.put(k, bytes);
+    return bytes;
+}
+
+/// VRAM of the head's experts as one resident layer.
+pub fn gpuBytes(c: *const Config) u64 {
+    return xcache.XCache.slotBytes(c.hidden_size, c.moe_inter) * c.num_experts;
+}
+
+/// The head's experts into VRAM for its device step d (between steps).
+pub fn take(gpa: std.mem.Allocator, d: *Dev, bp: bpx.Layer, c: *const Config) !void {
+    if (d.xc != null) return;
+    if (!d.gpu.act8 or !bpx.cacheable(bp)) return error.Unsupported;
+    var o = xcache.envOpts();
+    o.res_layers = 1;
+    const x = (try xcache.XCache.init(gpa, d.gpu, 1, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, o)) orelse return error.Unsupported;
+    errdefer x.deinit();
+    try x.makeResident(0, bp);
+    d.xc = x;
+}
+
+/// Back to the CPU's rows (between steps).
+pub fn give(d: *Dev) void {
+    const x = d.xc orelse return;
+    d.xc = null;
+    x.deinit();
+}
+
+/// When to hold the experts in VRAM, shared by every slot's copy of the head: per window
+/// of rounds, the share that drafted (Depth's probes alone are 1 in 8) and a head entry's
+/// time in each state; held but not 5% faster: given back, not taken for `cool` windows.
+pub const Hold = struct {
+    rounds: u32 = 0,
+    drafted: u32 = 0,
+    ms: [2]f64 = .{ 0, 0 }, // a head entry's wall ms: on the CPU, held
+    wall: u64 = 0, // this window's head entries (every slot's): ns, count
+    entries: u64 = 0,
+    cool: u32 = 0,
+    pub const window = 128;
+    pub const give_below = 0.2; // share of rounds that drafted
+    pub const take_above = 0.3;
+    pub const cool_windows = 16;
+
+    pub const Do = enum { keep, take, give };
+
+    /// A head entry took ns (any slot's).
+    pub fn add(h: *Hold, ns: u64) void {
+        h.wall += ns;
+        h.entries += 1;
+    }
+
+    /// A round went by.
+    pub fn round(h: *Hold, drafted: bool, held: bool) Do {
+        h.rounds += 1;
+        h.drafted += @intFromBool(drafted);
+        if (h.rounds < window) return .keep;
+        const share = @as(f64, @floatFromInt(h.drafted)) / window;
+        if (h.entries > 0) {
+            const v = @as(f64, @floatFromInt(h.wall)) / 1e6 / @as(f64, @floatFromInt(h.entries));
+            const m = &h.ms[@intFromBool(held)];
+            m.* = if (m.* == 0) v else m.* + 0.5 * (v - m.*);
+        }
+        h.rounds = 0;
+        h.drafted = 0;
+        h.wall = 0;
+        h.entries = 0;
+        if (held and share < give_below) return .give;
+        if (held and h.ms[0] > 0 and h.ms[1] > 0.95 * h.ms[0]) {
+            h.cool = cool_windows;
+            return .give;
+        }
+        if (!held and h.cool > 0) {
+            h.cool -= 1;
+            return .keep;
+        }
+        if (!held and share > take_above) return .take;
+        return .keep;
+    }
+};
+
+/// Free VRAM covers `need` beside what the rest of zn has asked to keep; else ask the
+/// governor for it (placement.mtp_want: the expert cache shrinks) and wait.
+pub fn room(gpu: *Gpu, need: u64) bool {
+    const ok = gpu.freeVram() >= need + placement.headroom / 2 + placement.mtp_pending;
+    placement.mtp_want.store(if (ok) 0 else need, .monotonic);
+    return ok;
+}
+
+test "Hold: gives back when only probes draft or when held is not faster" {
+    var h: Hold = .{};
+    var d: Hold.Do = .keep;
+    const W = struct {
+        // two slots' entries interleaved, as serve's slots share one Hold
+        fn run(hh: *Hold, every: usize, held: bool, ms: u64) Hold.Do {
+            var r: Hold.Do = .keep;
+            for (0..Hold.window) |i| {
+                hh.add(ms * std.time.ns_per_ms);
+                hh.add(ms * std.time.ns_per_ms);
+                r = hh.round(i % every == 0, held);
+            }
+            return r;
+        }
+    };
+    try std.testing.expectEqual(.give, W.run(&h, 8, true, 1)); // probes only
+    try std.testing.expectEqual(.keep, W.run(&h, 8, false, 2));
+    try std.testing.expectEqual(.take, W.run(&h, 2, false, 2));
+    try std.testing.expectEqual(.keep, W.run(&h, 4, true, 1)); // held, faster
+    // held but no faster: given back and left on the CPU for a while
+    d = W.run(&h, 2, true, 2);
+    d = W.run(&h, 2, true, 3);
+    try std.testing.expectEqual(.give, d);
+    try std.testing.expectEqual(.keep, W.run(&h, 2, false, 2));
+}
+
+test "bitplane head experts: drafts close to the BF16 ones" {
+    const engine = @import("model.zig");
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, engine.testdata.config, .{});
+    const tc = parsed.value.object.getPtr("text_config").?;
+    inline for (.{ .{ "hidden_size", 128 }, .{ "moe_intermediate_size", 128 }, .{ "num_experts", 16 } }) |kv| try tc.object.put(a, kv[0], .{ .integer = kv[1] });
+    const cfg = try engine.Config.parse(a, try std.json.Stringify.valueAlloc(a, parsed.value, .{}));
+    var prng = std.Random.DefaultPrng.init(11);
+    const r = prng.random();
+    const lm = try a.alloc(u16, cfg.vocab_size * cfg.hidden_size);
+    for (lm) |*w| w.* = @import("../pack/safetensors.zig").f32ToBf16(r.floatNorm(f32) * 0.05);
+    const m: @import("mat.zig").Mat = .{ .enc = .bf16, .rows = cfg.vocab_size, .cols = cfg.hidden_size, .data = std.mem.sliceAsBytes(lm) };
+    var base: engine.Model = undefined;
+    base.cfg = cfg;
+    base.embed = m;
+    base.lm_head = m;
+    var ck = engine.Checkpoint.init(gpa);
+    defer ck.deinit();
+    try ck.addSafetensors(try @import("mtp.zig").tinyMtpFile(a, cfg));
+    var heads: [2]engine.Mtp = undefined;
+    for (&heads) |*h| h.* = try engine.Mtp.init(gpa, &base, &ck);
+    defer for (&heads) |*h| h.deinit();
+    try heads[1].bitplaneExperts(null);
+    heads[1].decoder.layers[0].moe.bp = heads[1].bp; // the rows on the CPU
+    const W = heads[0].state.streams.len;
+    const hid = try a.alloc(f32, W);
+    var err: f64 = 0;
+    var mag: f64 = 0;
+    for (0..6) |pos| {
+        for (hid) |*v| v.* = r.floatNorm(f32);
+        const t: u32 = @intCast(r.uintLessThan(usize, cfg.vocab_size));
+        const want = try a.dupe(f32, try heads[0].draftLogits(hid, t, pos));
+        const got = try heads[1].draftLogits(hid, t, pos);
+        for (want, got) |x, y| {
+            err += @abs(x - y);
+            mag += @abs(x);
+        }
+    }
+    try std.testing.expect(err < 0.1 * mag);
+
+    // on the GPU: the head's device step with its experts in VRAM, then given back
+    const gpu = Gpu.init(gpa, 0) catch return;
+    defer gpu.deinit();
+    try gpu.uploadQ8(m);
+    var h = try engine.Mtp.init(gpa, &base, &ck);
+    defer h.deinit();
+    try h.bitplaneExperts(null);
+    h.useGpu(gpu);
+    if (h.dev == null) return error.SkipZigTest;
+    try std.testing.expect(!h.expertsHeld()); // taken once rounds draft (Hold)
+    h.takeExperts();
+    try std.testing.expect(h.expertsHeld());
+    const t: u32 = 7;
+    const on = try a.dupe(f32, try h.draftLogits(hid, t, 0));
+    try std.testing.expectEqual(0, h.state.step_prof.moe); // no CPU experts
+    try h.truncate(0);
+    h.giveExperts();
+    try std.testing.expect(!h.expertsHeld() and h.decoder.layers[0].moe.bp == null);
+    h.decoder.layers[0].moe.bp = h.bp; // the same rows on the CPU
+    const off = try h.draftLogits(hid, t, 0);
+    try std.testing.expect(h.state.step_prof.moe > 0); // the CPU's rows ran
+    err = 0;
+    mag = 0;
+    for (on, off) |x, y| {
+        err += @abs(x - y);
+        mag += @abs(y);
+    }
+    std.debug.print("head experts in VRAM vs the CPU's rows: relative L1 {e:.2}\n", .{err / mag});
+    try std.testing.expect(err < 0.02 * mag);
+}

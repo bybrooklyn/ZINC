@@ -4,6 +4,7 @@
 //! 176-189 GMAC/s a core against ~20 for qmat's kernel. Activations go in as int8 with one
 //! scale per 64 values (quantAct), as the GPU's int8 path.
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const bp3 = @import("../quant/bp3.zig");
 const q4 = @import("../quant/q4.zig");
 const Model = @import("model.zig").Model;
@@ -197,6 +198,7 @@ pub fn fillPlan(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_i
         const gd = gu_d[0..l.guPlanes(li)];
         const dd = dn_d[0..l.dnData(li)];
         for (0..l.experts) |e| {
+            try shutdown.check(); // Ctrl+C: the caller drops the partial file
             if (release and e + 1 < l.experts) {
                 layer.moe.gate_up.rowsView((e + 1) * I2, I2).willNeed();
                 layer.moe.down.rowsView((e + 1) * l.hidden, l.hidden).willNeed();
@@ -232,16 +234,12 @@ pub fn fillPlan(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_i
 
 // ---- kernels ----
 
-const cpu = @import("builtin").cpu;
-const avx512 = cpu.arch == .x86_64 and std.Target.x86.featureSetHas(cpu.features, .avx512f) and
-    std.Target.x86.featureSetHas(cpu.features, .avx512bw) and std.Target.x86.featureSetHas(cpu.features, .avx512vnni);
-
 /// x as int8 (aq, padded to whole 128-groups) with one scale and sum per `ag` values
 /// (actGroups(x.len) of each). Callers may transform x first: it only sees the floats.
 pub fn quantAct(x: []const f32, aq: []i8, sum: []i32, scale: []f32) void {
     const n = actGroups(x.len);
     std.debug.assert(aq.len >= n * ag and sum.len >= n and scale.len >= n);
-    bp3.zinc_quantize_act_g64(x.ptr, x.len, aq.ptr, sum.ptr, scale.ptr);
+    @import("../cpu/kern.zig").active().act(x.ptr, x.len, aq.ptr, sum.ptr, scale.ptr);
 }
 
 /// quantAct of v, first rotated in place (R v; the 1/sqrt(n) goes into the scales) when
@@ -296,6 +294,7 @@ pub var gemm_min: usize = 2; // zn bench experts: batched wins from 2 tokens
 pub fn expertTokens(l: Layer, e: usize, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const [*]const f32, inter: usize, y: []const [*]f32) void {
     const nt = aq.len;
     std.debug.assert(nt <= max_tokens and inter <= max_inter);
+    @import("xtier.zig").note(l, &.{@intCast(e)}); // prefill's uses count too
     const silu = @import("math.zig").silu;
     var gu: [max_tokens * 2 * max_inter]f32 align(64) = undefined;
     var aq2: [max_tokens * max_inter]i8 align(64) = undefined;
@@ -446,6 +445,7 @@ pub fn q4Tiles(m: *const q4.Q4Matrix, t0: usize, t1: usize) q4.Q4Matrix {
 /// make 8 * parts tasks per phase: every thread gets work, and one slow thread no longer
 /// holds up the layer. gu is [sel][2I], y is [sel][H].
 pub fn experts(pool: ?*Pool, l: Layer, sel: []const u32, aq: []const i8, sum: []const i32, scale: []const f32, inter: usize, hidden: usize, parts: usize, gu: []f32, y: []f32) void {
+    @import("xtier.zig").note(l, sel); // residency tiers count uses
     const Job = struct {
         l: Layer,
         sel: []const u32,

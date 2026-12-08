@@ -17,6 +17,8 @@ pub const Walk = struct {
     ch: prefill.Chunk,
     /// Index of the chunk's first token, for collectors.
     base: usize = 0,
+    /// The GPU-resident trunk (walk_dev.zig), or null: the CPU path.
+    dev: ?*@import("devstep.zig").Dev = null,
 
     pub fn init(gpa: std.mem.Allocator, m: *const Model, st: *State, ids: []const u32, window: usize, per: usize) !Walk {
         if (window == 0 or per == 0) return error.InvalidWindow; // layer() would never advance
@@ -45,6 +47,12 @@ pub const Walk = struct {
     pub fn layer(w: *Walk, li: usize) !void {
         const H4 = w.m.cfg.hidden_size * w.m.cfg.hc_count;
         const n = w.ids.len;
+        if (w.dev) |d| try d.gpu.segEnd();
+        const graphs = if (w.dev) |d| d.gpu.graphs_on else false;
+        if (w.dev) |d| d.gpu.graphs_on = false; // chunk sizes vary
+        defer if (w.dev) |d| {
+            d.gpu.graphs_on = graphs;
+        };
         var w0: usize = 0;
         while (w0 < n) : (w0 += w.window) {
             w.st.reset(w.m);
@@ -54,7 +62,9 @@ pub const Walk = struct {
                 const k = @min(w.per, end - p);
                 @memcpy(w.ch.streams[0 .. k * H4], w.streams[p * H4 ..][0 .. k * H4]);
                 w.base = p;
-                try prefill.layerOne(w.m, w.st, li, &w.ch, w.ids[p..][0..k], p - w0);
+                if (w.dev) |d| {
+                    try @import("walk_dev.zig").layerOne(w.m, w.st, d, li, &w.ch, w.ids[p..][0..k], p - w0);
+                } else try prefill.layerOne(w.m, w.st, li, &w.ch, w.ids[p..][0..k], p - w0);
                 @memcpy(w.streams[p * H4 ..][0 .. k * H4], w.ch.streams[0 .. k * H4]);
                 p += k;
                 w.st.pos = p - w0;
@@ -93,4 +103,39 @@ test "the layer-major walk gives prefill's final streams" {
     defer w.deinit();
     for (0..model.layers.len) |li| try w.layer(li);
     for (want, w.streams) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5 * (1 + @abs(a)));
+}
+
+test "the walk on the GPU trunk matches the CPU walk" {
+    const gpa = std.testing.allocator;
+    const mz = @import("model.zig");
+    const gpu = mz.Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(mz.testdata.model);
+    var model = try mz.Model.init(gpa, &ckpt, mz.testdata.config);
+    defer model.deinit();
+    var st = try State.init(gpa, &model);
+    defer st.deinit();
+    var prng = std.Random.DefaultPrng.init(9);
+    var ids: [300]u32 = undefined;
+    for (&ids) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var cw = try Walk.init(gpa, &model, &st, &ids, 128, 50);
+    defer cw.deinit();
+    for (0..model.layers.len) |li| try cw.layer(li);
+    // bf16 trunk in VRAM (not int8), so the tolerance means rounding only
+    const s = mz.offload.upload(gpu, &model, .{ .reserve = 0 }) catch return error.SkipZigTest;
+    if (s.skipped_bytes != 0) return error.SkipZigTest;
+    const dev = mz.devstep.Dev.init(gpa, gpu, &model) catch return error.SkipZigTest;
+    defer dev.deinit();
+    var gst = try State.init(gpa, &model);
+    defer gst.deinit();
+    gst.gpu = gpu;
+    var gw = try Walk.init(gpa, &model, &gst, &ids, 128, 50);
+    defer gw.deinit();
+    gw.dev = dev;
+    for (0..model.layers.len) |li| try gw.layer(li);
+    // measured: at most 4.9e-4 relative
+    for (cw.streams, gw.streams) |a, b| try std.testing.expectApproxEqAbs(a, b, 2e-3 * (1 + @abs(a)));
+    try std.testing.expect(!gpu.failed);
 }

@@ -12,18 +12,21 @@ const tiny = @import("testdata.zig");
 const safetensors = @import("../pack/safetensors.zig");
 
 /// The tiny model at hidden 128, expert width 128 (whole bitplane groups), with Q4ZB experts.
-const Wide = struct {
+pub const Wide = struct {
+    /// Experts a token (of 8); defer_test raises it to defer up to 4.
+    pub var top_k: usize = 3;
     arena: std.heap.ArenaAllocator,
     ckpt: qwen4.Checkpoint,
     model: qwen4.Model,
 
-    fn init(w: *Wide) !void {
+    pub fn init(w: *Wide) !void {
         const gpa = testing.allocator;
         w.arena = .init(gpa);
         errdefer w.arena.deinit();
         const a = w.arena.allocator();
         var cfg = try std.mem.replaceOwned(u8, a, tiny.config, "\"hidden_size\": 48", "\"hidden_size\": 128");
         cfg = try std.mem.replaceOwned(u8, a, cfg, "\"moe_intermediate_size\": 20", "\"moe_intermediate_size\": 128");
+        cfg = try std.mem.replaceOwned(u8, a, cfg, "\"num_experts_per_tok\": 3", try std.fmt.allocPrint(a, "\"num_experts_per_tok\": {d}", .{top_k}));
         w.ckpt = qwen4.Checkpoint.init(gpa);
         errdefer w.ckpt.deinit();
         try w.ckpt.addSafetensors(try widen(a));
@@ -43,7 +46,7 @@ const Wide = struct {
         try bpx.attach(&w.model, bytes);
     }
 
-    fn deinit(w: *Wide) void {
+    pub fn deinit(w: *Wide) void {
         w.model.deinit();
         w.ckpt.deinit();
         w.arena.deinit();
@@ -103,9 +106,15 @@ pub fn widen(a: std.mem.Allocator) ![]u8 {
 const n_tok = 96;
 var bf16_experts = false;
 var all_resident = false; // every layer's experts in VRAM instead of slots
+var cache_opts: @import("xslots.zig").Opts = .{};
+pub var resident_mask: u64 = 0; // these layers' experts in VRAM (defer_test.zig)
+/// The last run's deferral counts: layers kicked, sums landed, landed wrong (defer_test.zig).
+pub var last_dfr: [3]u64 = .{ 0, 0, 0 };
 var rotate_seed: ?u64 = null; // Wide's experts Hadamard-rotated (`quant --rotate`)
+/// Expert deferral for run's device step (defer_test.zig).
+pub var dfr: ?struct { k: usize, minw: f32 = 0, threads: usize = 0, same: bool = false } = null;
 
-fn tokens() [n_tok]u32 {
+pub fn tokens() [n_tok]u32 {
     var t: [n_tok]u32 = undefined;
     var prng = std.Random.DefaultPrng.init(0xde7);
     for (&t) |*v| v.* = prng.random().uintLessThan(u32, 320);
@@ -114,7 +123,7 @@ fn tokens() [n_tok]u32 {
 
 /// Every position's logits from a fresh state (and a fresh device step with `slots` cache
 /// slots a layer, 0 for none, when gpu is set).
-fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32 {
+pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32 {
     const gpa = testing.allocator;
     const m = &w.model;
     const V = m.cfg.vocab_size;
@@ -128,14 +137,22 @@ fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32
         st.gpu = g;
         const d = try qwen4.devstep.Dev.init(gpa, g, m);
         dev = d;
+        if (dfr) |o| {
+            d.dfr = try @import("defer.zig").Defer.create(gpa, o.k, o.minw, o.threads);
+            d.dfr.?.same_layer = o.same;
+        }
         if (d.xc) |x| x.deinit();
         d.xc = null;
         const c = &m.cfg;
         const sb = 2 * c.moe_inter * 72 + c.hidden_size * 72; // rows of 128: 64 + 2 bytes, padded
-        if (slots > 0) d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, slots * m.layers.len * sb, c.top_k);
+        if (slots > 0) d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, slots * m.layers.len * sb, c.top_k, cache_opts);
         if (slots > 0) try testing.expectEqual(slots, d.xc.?.quota);
+        if (resident_mask != 0) {
+            d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{});
+            for (m.layers, 0..) |*l, li| if (resident_mask >> @intCast(li) & 1 != 0) try d.xc.?.makeResident(li, l.moe.bp.?);
+        }
         if (all_resident) {
-            d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k);
+            d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{});
             for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try d.xc.?.makeResident(li, l.moe.bp.?);
         }
         if (d.xc) |x| if (m.layers[0].moe.bp.?.rot != null) {
@@ -147,8 +164,11 @@ fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![]f32
     const out = try gpa.alloc(f32, n_tok * V);
     errdefer gpa.free(out);
     for (tokens(), 0..) |t, i| @memcpy(out[i * V ..][0..V], (try m.step(&st, t, true)).?);
+    if (dev) |d| if (d.dfr) |f| {
+        last_dfr = .{ f.kicked, f.landed, f.wrong };
+    };
     if (dev) |d| if (stats) |s| {
-        s.* = .{ d.xc.?.hits, d.xc.?.fills };
+        s.* = .{ d.xc.?.s.hits, d.xc.?.s.fills };
     };
     return out;
 }
@@ -223,7 +243,7 @@ test "decode on the CPU is the same with one thread or several, bit for bit" {
 }
 
 /// Mean KL(p || q) over the positions, and the worst logit difference relative to 1 + |p|.
-fn gap(p: []const f32, q: []const f32) [2]f64 {
+pub fn gap(p: []const f32, q: []const f32) [2]f64 {
     const kld = @import("kld.zig");
     var s: f64 = 0;
     var w: f64 = 0;
@@ -273,7 +293,12 @@ fn residentGaps(seed: ?u64) ![2]f64 {
     _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
     const none = try run(&w, gpu, null, 0, null);
     defer gpa.free(none);
-    const every = try run(&w, gpu, null, 8, null); // 8 slots: every expert, after warm-up
+    // 8 slots: every expert, after warm-up. The old policy: with lfu the cached run is ~1e-8
+    // from the CPU's, which the resident path (and lru2, 2+ fills a token) is not (unexplained)
+    cache_opts = .{ .policy = .lru2, .fills = 2 };
+    const ev = run(&w, gpu, null, 8, null);
+    cache_opts = .{};
+    const every = try ev;
     defer gpa.free(every);
     all_resident = true;
     const res = run(&w, gpu, null, 0, null);

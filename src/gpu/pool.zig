@@ -102,7 +102,7 @@ pub fn discoverAll(alloc: std.mem.Allocator) ![]GpuDevice {
 
     // 1. NVIDIA CUDA devices (0..15)
     var ord: c_int = 0;
-    while (ord < 16) : (ord += 1) {
+    while (ord < 16 and !hal.metal) : (ord += 1) {
         if (!hal.Backend.init(ord)) break;
         if (hal.Backend.info()) |d| {
             var name: [128]u8 = @splat(0);

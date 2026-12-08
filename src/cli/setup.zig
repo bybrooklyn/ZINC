@@ -82,6 +82,7 @@ fn freeDiskGib(path: []const u8) f64 {
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
     const z: [*:0]const u8 = buf[0..path.len :0];
+    if (!@import("../sys/os.zig").linux) return @as(f64, @floatFromInt(@import("../sys/os.zig").freeBytes(z))) / (1 << 30);
     // struct statfs on 64-bit Linux: f_bsize is word 1, f_bavail word 4
     var st: [16]u64 = @splat(0);
     if (std.os.linux.errno(std.os.linux.syscall2(.statfs, @intFromPtr(z), @intFromPtr(&st))) != .SUCCESS) return 0;
@@ -151,11 +152,20 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     const have_model = bad != null and bad.? == 0 and exists(io, try std.fmt.allocPrint(a, "{s}/config.json", .{p.model}));
     const have_experts = steps.expertsOk(io, a, p.model, p.experts);
     try out.print("  {s}checkpoint      {s}\n", .{ mark(have_model), if (have_model) "downloaded" else if (bad) |m| try std.fmt.allocPrint(a, "{d} shards missing or incomplete", .{m}) else "not downloaded (~104 GiB, BF16)" });
-    try out.print("  {s}experts file    {s}\n", .{ mark(have_experts), if (have_experts) "experts.q4x (3/4-bit bitplane)" else if (exists(io, p.experts)) "does not fit the checkpoint: rebuild" else "not built (13 GB; needed for speed)" });
+    try out.print("  {s}experts file    {s}\n", .{ mark(have_experts), if (have_experts) "experts.q4x (GPTQ bitplane)" else if (exists(io, p.experts)) "does not fit the checkpoint: rebuild" else "not built (15 GB; needed for speed)" });
     try out.print("  {s}MTP head        {s}\n", .{ mark(exists(io, p.mtp)), if (exists(io, p.mtp)) "mtp.safetensors" else "not downloaded (1.7 GB, for speculative decoding)" });
     try out.flush();
 
-    if (!have_model) {
+    // the ready-made package (zn pull) replaces the checkpoint, experts and MTP head
+    const pkg_dir = try std.fmt.allocPrint(a, "{s}/zir", .{models});
+    var have_pkg = @import("../zir/mount.zig").isPackage(io, pkg_dir);
+    const official = @import("zir_pull.zig").official_repo;
+    if (!have_pkg and !have_model and official.len > 0 and try ask.yes(out, "Download the ready-made package (signed, ~38 GB: no checkpoint or experts build needed)?", true)) {
+        if (!runSelf(io, a, &.{ "pull", official }, out)) try out.writeAll("zn: the download stopped; run `zn setup` again to resume\n");
+        have_pkg = @import("../zir/mount.zig").isPackage(io, pkg_dir);
+    }
+    if (have_pkg) try out.print("  {s}package         {s} (zn chat and zn serve use it)\n", .{ mark(true), pkg_dir });
+    if (!have_pkg and !have_model) {
         if (free < 125) try out.print("  {s}only {d:.0} GiB free: the checkpoint and experts need ~120 GiB{s}\n", .{ yellow, free, reset });
         // only a typed yes or --yes downloads; Enter and EOF do not
         if (try ask.yes(out, "Download the checkpoint now (resumable; ~104 GiB)?", false)) {
@@ -164,13 +174,12 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     }
     const model_ok = (steps.badShards(io, a, p.model) orelse 1) == 0;
     if (model_ok and !steps.expertsOk(io, a, p.model, p.experts)) {
-        const text = try std.fmt.allocPrint(a, "{s}/calib.txt", .{data_dir});
-        try steps.calibText(io, text);
         const cores = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
-        const q = try std.fmt.allocPrint(a, "Build the experts file with GPTQ (reads ~60 GB, writes 13 GB, about {d} min here)?", .{steps.gptqMinutes(@intCast(cores))});
+        const q = try std.fmt.allocPrint(a, "Compile the experts file (GPTQ, rotation, mixed precision; reads ~60 GB, writes 15 GB, about {d} min here)?", .{steps.gptqMinutes(@intCast(cores))});
         if (try ask.yes(out, q, true)) {
-            const args = [_][]const u8{ "quant", "--gptq", "--bitplane", "--model", p.model, "--out", p.experts, "--text", text, "--tokens", steps.calib_tokens };
-            if (!runSelf(io, a, &args, out)) try out.writeAll("zn: building the experts file failed; `zn setup` retries it\n");
+            const work = try std.fmt.allocPrint(a, "{s}/compile", .{data_dir});
+            const args = [_][]const u8{ "compile", "--model", p.model, "--experts", p.experts, "--work", work };
+            if (!runSelf(io, a, &args, out)) try out.writeAll("zn: compiling the experts file failed; `zn setup` resumes it\n");
         }
     }
     if (model_ok and !exists(io, p.mtp) and try ask.yes(out, "Download the MTP head (1.7 GB, only its tensors)?", true)) {
@@ -180,19 +189,18 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     // memory: the experts stay in RAM; locking them keeps a busy desktop from evicting them
     try out.print("\n{s}Memory{s}\n", .{ cyan, reset });
     const lock = memlockBytes();
-    const lock_ok = lock >= 14 << 30;
-    try out.print("  {s}memlock limit   {s}\n", .{ mark(lock_ok), if (lock_ok) "high enough to lock the experts" else "too low: experts are copied into RAM at start (6 s) instead of locked" });
-    if (!lock_ok) try out.print("  {s}raise it: add `{s} - memlock 16777216` (16 GiB, in KiB) to /etc/security/limits.conf, log in again{s}\n", .{ dim, std.mem.span(std.c.getenv("USER") orelse "you"), reset });
+    const lock_ok = lock >= 16 << 30;
+    try out.print("  {s}memlock limit   {s}\n", .{ mark(lock_ok), if (lock_ok) "high enough to lock the experts" else "under 16 GiB: experts are copied into RAM at start (6 s) instead of locked" });
+    if (!lock_ok) try out.print("  {s}fine without root; optional: add `{s} - memlock 16777216` to /etc/security/limits.conf and log in again (`zn doctor`: residency){s}\n", .{ dim, std.mem.span(std.c.getenv("USER") orelse "you"), reset });
 
-    // context: the model handles 1M tokens natively; the KV cache costs RAM per token
-    try out.print("\n{s}Context length{s} {s}(native up to 1M tokens; the KV cache takes 20 KiB of RAM a token, on top of the model){s}\n", .{ cyan, reset, dim, reset });
+    // context: the model handles 1M tokens natively; the limit is a cap, KV grows as used
+    try out.print("\n{s}Context limit{s} {s}(native 1M; a cap, nothing reserved: KV takes 20 KiB of RAM a token, ~6 KiB as NVFP4 past 128K when RAM runs short){s}\n", .{ cyan, reset, dim, reset });
     const opts = [_]usize{ 32768, 131072, 262144, 1048576 };
     const spare = @max(0, ram_gib - 13 - 6); // experts and the rest of the system
-    var best: usize = 0;
+    const best: usize = opts.len - 1; // the cap: a long conversation fails cleanly, never swaps
     for (opts, 0..) |n, i| {
         const gib = @as(f64, @floatFromInt(n * kv_bytes_per_token)) / (1 << 30);
-        if (gib <= spare / 2) best = i; // half of what is spare: a desktop needs room too
-        try out.print("    [{d}] {d:>7} tokens  {d:>5.1} GiB{s}\n", .{ i + 1, n, gib, if (gib > spare) "  (more than this machine can spare)" else "" });
+        try out.print("    [{d}] {d:>7} tokens  {d:>5.1} GiB at full length{s}\n", .{ i + 1, n, gib, if (gib > spare) "  (more than this machine can spare in BF16)" else "" });
     }
     try out.print("Choose [1-4] (Enter = {d}): ", .{best + 1});
     try out.flush();
@@ -242,10 +250,58 @@ pub fn smokeTest(io: std.Io, a: std.mem.Allocator, data_dir: []const u8, out: *s
     return true;
 }
 
+/// The first question: set up here or in the browser.
+/// True: the browser was picked (the caller hands over to `zn setup --web`).
+pub fn whereAsk(ask: Ask, out: *std.Io.Writer) !bool {
+    if (ask.auto or !ask.tty) return false;
+    try out.writeAll("Set up here in the terminal or in the browser? [T/b]: ");
+    try out.flush();
+    var buf: [16]u8 = undefined;
+    const ans = ask.line(&buf);
+    return ans.len > 0 and (ans[0] == 'b' or ans[0] == 'B');
+}
+
+/// Replace this process with `zn setup --web` (the browser wizard); returns only on failure.
+pub fn execWeb(out: *std.Io.Writer) !void {
+    try out.writeAll("  starting the browser setup...\n");
+    try out.flush();
+    const argv = [_:null]?[*:0]const u8{ "zn", "setup", "--web", null };
+    const envp: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    _ = std.c.execve("/proc/self/exe", &argv, envp);
+    try out.writeAll("  could not start it; continuing here\n\n");
+    try out.flush();
+}
+
+/// After a working model: offer Claude Code on it, once.
+pub fn claudeStep(a: std.mem.Allocator, ask: Ask, out: *std.Io.Writer) !void {
+    if (ask.auto or !try ask.yes(out, "\nUse your local model with Claude Code?", false)) return;
+    if (!onPath(a, "claude")) {
+        try out.print("  {s}Claude Code is not installed:{s} curl -fsSL https://claude.ai/install.sh | bash\n", .{ yellow, reset });
+    }
+    try out.print("  with `zn serve` running, one command:  {s}zn claude{s}\n  a quick check:                          zn claude -p \"say hi\"\n", .{ bold, reset });
+    try out.flush();
+}
+
 pub fn nextSteps(out: *std.Io.Writer) !void {
     try out.print("\n{s}Ready.{s} Run `zn chat` or `zn serve`.\n", .{ bold, reset });
     try out.print("\n{s}Start{s}\n  zn serve            {s}# the server (OpenAI, Anthropic and Responses APIs) on :8080{s}\n  zn claude | codex | opencode | pi    {s}# a coding agent against it{s}\n  zn gen --user \"hi\"  {s}# one reply in the terminal{s}\n", .{ bold, reset, dim, reset, dim, reset, dim, reset });
     try out.flush();
+}
+
+test "browser or terminal, then Claude Code: answers from a pipe" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    _ = std.c.write(fds[1], "b\ny\n", 4);
+    _ = std.c.close(fds[1]);
+    var log: std.Io.Writer.Allocating = .init(arena.allocator());
+    const ask: Ask = .{ .fd = fds[0], .tty = true };
+    try std.testing.expect(try whereAsk(ask, &log.writer));
+    try claudeStep(arena.allocator(), ask, &log.writer);
+    const t = log.written();
+    try std.testing.expect(std.mem.indexOf(u8, t, "zn claude -p \"say hi\"") != null);
 }
 
 test "setup with no terminal and no model: no downloads, not ready" {
@@ -261,7 +317,7 @@ test "setup with no terminal and no model: no downloads, not ready" {
     defer _ = std.c.close(fd);
     var log: std.Io.Writer.Allocating = .init(a);
     const ctx = try run(io, a, .{ .fd = fd }, dir, dir, 32, &log.writer);
-    try std.testing.expectEqual(@as(usize, 262144), ctx); // the default for 32 GiB
+    try std.testing.expectEqual(@as(usize, 1 << 20), ctx); // the default: 1M
     try std.testing.expect(!try smokeTest(io, a, dir, &log.writer));
     const t = log.written();
     try std.testing.expect(std.mem.indexOf(u8, t, "no terminal to ask on") != null);

@@ -3,17 +3,33 @@ const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 const Mat = @import("mat.zig").Mat;
 const diag = @import("diag.zig");
+const tcache = @import("trunk_cache.zig");
+const spec = @import("mv_spec.zig");
 
-const ptx: [:0]const u8 = @embedFile("../gpu/matvec.ptx");
+/// The kernels: PTX, or MSL on Apple GPUs (the same names and parameters).
+const ptx: [:0]const u8 = if (hal.metal) @import("../gpu/metal.zig").source else @embedFile("../gpu/matvec.ptx");
+/// The same kernels for compute 6.x and older drivers (PTX ISA 6.4), without tensor cores.
+const ptx61: [:0]const u8 = @embedFile("../gpu/matvec_sm61.ptx");
+/// Compute 8.0+ kernels (int8 mma m16n8k32), loaded beside ptx on such cards.
+const ptx80: [:0]const u8 = if (hal.metal) "" else @embedFile("../gpu/matvec_sm80.ptx");
 /// Below this many rows, a block per row keeps the card busy; above, a warp per row.
 const warp_rows_min = 1024;
 /// ZINC_NO_GROUP=1: matrices uploaded together still run one launch each (A/B).
 var group_off = false;
 /// ZINC_NO_GEMM=1: the old batched int8 kernel (float activations) for prefill (A/B).
 var gemm_off = false;
+/// ZINC_NO_TC=1: prefill GEMMs of 64+ tokens on dp4a (mm_q8q8), not the tensor cores.
+pub var tc_off = false;
+pub var tc_calls: usize = 0; // tests check the path ran
+pub var tc80_calls: usize = 0;
+/// Up to this many rows of X run the skinny kernels (rounds); ZINC_NO_SKINNY=1: the
+/// batched ones (A/B).
+pub const skinny_max = 16;
+pub var skinny_off = false;
 
 /// Weights copied to VRAM, and one-token matvecs over them.
 const prof = @import("gpu_prof.zig");
+const handoff = @import("handoff.zig");
 
 /// Byte sizes of a PTX entry's parameters (what the driver copies for a launch).
 const Params = struct { n: u8 = 0, size: [Gpu.max_params]u8 = @splat(0) };
@@ -43,9 +59,22 @@ fn ptxParams(src: []const u8, name: []const u8) ?Params {
     return ps;
 }
 
+/// ptxParams, or on Metal what the HAL read from the MSL signature.
+fn kernelParams(f: hal.Func, src: []const u8, name: []const u8) ?Params {
+    if (!hal.metal) return ptxParams(src, name);
+    var sz: [24]u8 = undefined;
+    const n = B.paramSizes(f, &sz) orelse return null;
+    if (n > Gpu.max_params) return null;
+    var ps: Params = .{ .n = @intCast(n) };
+    @memcpy(ps.size[0..n], sz[0..n]);
+    return ps;
+}
+
 pub const Gpu = struct {
     gpa: std.mem.Allocator,
     mod: hal.Module,
+    mod80: hal.Module = null, // ptx80, on cc >= 8.0 beside the sm_75 kernels
+    src: [:0]const u8 = ptx, // the module's PTX (ptxParams)
     warp: [3]hal.Func, // indexed by Mat.Enc
     block: [3]hal.Func,
     batch: [3]hal.Func, // n tokens at once
@@ -76,21 +105,31 @@ pub const Gpu = struct {
     replays: u64 = 0,
     rerecords: u64 = 0,
     k_gemm: ?hal.Func = null, // mm_q8q8
+    k_gemm_tc: ?hal.Func = null, // mm_q8q8_tc
+    k_gemm80: ?[2]hal.Func = null, // mm_q8q8_tc80, mm_q8q8_tc80s
     bq: hal.DevPtr = 0, // int8 copy of a token chunk for mm_q8q8, and its scales
     bs: hal.DevPtr = 0,
     bcap: usize = 0, // segments whose launches changed (run directly, recorded again)
+    bq_of: [3]usize = .{ 0, 0, 0 }, // x, cols, n that bq holds; reused by mmDevEach
+    bq_keep: bool = false,
     // int8 activations for int8 weights (dp4a): set by the device step
     act8: bool = false,
     xslots: [8]XSlot = undefined,
     n_xslots: usize = 0,
     k8: ?[3]hal.Func = null, // k_quant_x, mv_warp_q8q8, mv_block_q8q8 (looked up once)
+    k_skinny: [5][2]?hal.Func = @splat(@splat(null)), // [SkinnyFmt][warp]
     params: std.AutoHashMapUnmanaged(hal.Func, Params) = .empty, // sizes for graph records
+    cache: ?*tcache.Cache = null, // the converted trunk on disk, during gpu_opt.setup
+    waiting: bool = false, // segEnd called by get (profiles tell such segments apart)
+    k_spin: hal.Func = null,
+    hand: handoff.Handoff = .{}, // gets and puts by kernel (handoff.zig)
+    spec: spec.Table = .{}, // matvecs built for the model's widths (mv_spec.zig)
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
-    const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, gl: u8 = 6, fact: bool = false, host_row: usize = 0, dev_row: usize = 0, owned: bool = true };
+    const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, gl: u8 = 6, fact: bool = false, host_row: usize = 0, dev_row: usize = 0, owned: bool = true, group_rows: u32 = 0 };
     /// fact: int8 weights read with float activations (never the dp4a kernels).
-    pub const Hit = struct { dev: hal.DevPtr, q8: bool, gl: u8 = 6, fact: bool = false };
+    pub const Hit = struct { dev: hal.DevPtr, q8: bool, gl: u8 = 6, fact: bool = false, group_rows: u32 = 0 };
     const Seg = struct { exec: ?*anyopaque = null, sig: u64 = 0 };
     pub const XSlot = struct { src: hal.DevPtr, cols: usize, xq: hal.DevPtr, xs: hal.DevPtr };
     const max_params = 20;
@@ -99,21 +138,31 @@ pub const Gpu = struct {
 
     pub fn init(gpa: std.mem.Allocator, ordinal: c_int) !*Gpu {
         prof.init();
+        handoff.Handoff.init();
         group_off = std.c.getenv("ZINC_NO_GROUP") != null;
         gemm_off = std.c.getenv("ZINC_NO_GEMM") != null;
+        skinny_off = std.c.getenv("ZINC_NO_SKINNY") != null;
+        if (hal.metal and std.c.getenv("ZINC_METAL") == null) {
+            diag.set("the Metal backend is experimental: ZINC_METAL=1 turns it on (docs/32)", .{});
+            return error.NoGpu;
+        }
+        tc_off = std.c.getenv("ZINC_NO_TC") != null;
         if (!B.init(ordinal)) {
             diag.set("no CUDA device {d} (no NVIDIA driver, or no such GPU)", .{ordinal});
             return error.NoGpu;
         }
         errdefer B.shutdown();
-        const mod = B.loadPtx(ptx) catch {
-            diag.set("the driver rejected the kernels (needs compute 7.5+ and a CUDA 13.5+ driver)", .{});
+        var src = ptx;
+        const mod = loadMod(&src) orelse {
+            diag.set("the driver rejected the kernels (needs compute 6.1+ and a CUDA 10.1+ driver)", .{});
             return error.NoGpu;
         };
         const self = try gpa.create(Gpu);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .mod = mod, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .q8g = undefined, .stream = B.createStream() orelse return error.NoGpu };
+        self.* = .{ .gpa = gpa, .mod = mod, .src = src, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .q8g = undefined, .stream = B.createStream() orelse return error.NoGpu };
         errdefer self.params.deinit(gpa);
+        self.mod80 = load80(self);
+        errdefer if (self.mod80 != null) B.unloadModule(self.mod80);
         // float encodings only: q8r64 matrices always go up as int8 (uploadQ8)
         inline for ([_]Mat.Enc{ .bf16, .f16, .f32 }, 0..) |enc, i| {
             comptime std.debug.assert(@backingInt(enc) == i);
@@ -123,11 +172,86 @@ pub const Gpu = struct {
         }
         self.q8 = .{ try self.func("mv_warp_q8"), try self.func("mv_block_q8"), try self.func("mm_q8") };
         self.q8g = .{ try self.func("mv_warp_q8g"), try self.func("mv_block_q8g"), try self.func("mm_q8g") };
+        self.spec.off = if (std.c.getenv("ZINC_SPEC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        self.loadTune();
         return self;
+    }
+
+    /// The sm_75 kernels, else (compute < 7.5, ZINC_PTX=61, or a driver older than the
+    /// sm_75 PTX's CUDA 13.5) the sm_61 ones; `src` says which.
+    fn loadMod(src: *[:0]const u8) ?hal.Module {
+        if (hal.metal) return B.loadPtx(ptx) catch null; // MSL: one library, no PTX choice
+        const cc = if (B.info()) |d| d.cc_major * 10 + d.cc_minor else 0;
+        const force = if (std.c.getenv("ZINC_PTX")) |v| std.mem.eql(u8, std.mem.span(v), "61") else false;
+        if (!force and cc >= 75) {
+            if (B.loadPtx(ptx)) |m| return m else |_| {}
+            std.debug.print("zn: the driver rejected the sm_75 kernels; using the sm_61 ones\n", .{});
+        }
+        src.* = ptx61;
+        return B.loadPtx(ptx61) catch null;
+    }
+
+    /// ptx80 on cc >= 8.0 beside the sm_75 kernels (not with ZINC_PTX=75 or 61), else null.
+    fn load80(self: *const Gpu) hal.Module {
+        if (hal.metal) return null;
+        if (!self.hasMma()) return null;
+        const d = B.info() orelse return null;
+        if (d.cc_major < 8) return null;
+        if (std.c.getenv("ZINC_PTX")) |v| if (std.mem.eql(u8, std.mem.span(v), "75")) return null;
+        return B.loadPtx(ptx80) catch null;
+    }
+
+    /// Kernel `name` of ptx80, or null without it.
+    pub fn func80(self: *Gpu, name: [*:0]const u8) !?hal.Func {
+        if (self.mod80 == null) return null;
+        const f = try B.getFunc(self.mod80, name);
+        prof.name(f, name);
+        const g = try self.params.getOrPut(self.gpa, f);
+        if (!g.found_existing) g.value_ptr.* = ptxParams(ptx80, std.mem.span(name)) orelse {
+            self.params.removeByPtr(g.key_ptr);
+            return error.PtxParams;
+        };
+        return f;
+    }
+
+    /// Whether the tensor-core kernels (vision) are loaded.
+    pub fn hasMma(self: *const Gpu) bool {
+        return !hal.metal and self.src.ptr == ptx.ptr;
+    }
+
+    /// zn tune's picks for this GPU, driver and PTX (none in tests).
+    fn loadTune(self: *Gpu) void {
+        if (@import("builtin").is_test) return;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const p = self.tunePath(&buf) catch return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const text = std.Io.Dir.cwd().readFileAlloc(io, p, self.gpa, .limited(1 << 20)) catch return;
+        defer self.gpa.free(text);
+        self.spec.parse(self.gpa, text) catch {};
+    }
+
+    /// Where zn tune keeps this machine's picks.
+    pub fn tunePath(self: *const Gpu, buf: []u8) ![]u8 {
+        const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const d = B.info() orelse return error.NoGpu;
+        return spec.path(buf, home, @import("../config.zig").dataDirName(io, home), d.nameSlice(), self.src);
+    }
+
+    /// A specialized kernel for this shape, null for the generic one (spec.Table.pick).
+    pub fn specFor(self: *Gpu, fmt: spec.Fmt, rows: usize, cols: usize) !?spec.Pick {
+        return self.spec.pick(self.gpa, .{ .fmt = fmt, .rows = @intCast(rows), .cols = @intCast(cols) }, self, func);
+    }
+
+    /// specFor's skinny twin (mms_: n rows of x, the same T and sums).
+    fn specMulti(self: *Gpu, fmt: spec.Fmt, rows: usize, cols: usize) !?spec.Pick {
+        return self.spec.pick(self.gpa, .{ .fmt = fmt, .rows = @intCast(rows), .cols = @intCast(cols), .multi = true }, self, func);
     }
 
     pub fn deinit(self: *Gpu) void {
         prof.report();
+        self.hand.deinit();
+        self.spec.deinit(self.gpa);
         B.free(self.bq); // (0 is a no-op)
         B.free(self.bs);
         if (prof.on) for (self.xslots[0..self.n_xslots]) |x| std.debug.print("xslot cols {d}\n", .{x.cols});
@@ -145,6 +269,7 @@ pub const Gpu = struct {
         self.freeScratch();
         B.destroyStream(self.stream);
         B.unloadModule(self.mod);
+        if (self.mod80 != null) B.unloadModule(self.mod80);
         B.shutdown();
         self.gpa.destroy(self);
     }
@@ -160,11 +285,14 @@ pub const Gpu = struct {
 
     fn uploadRaw(self: *Gpu, m: Mat) !void {
         if (self.find(m) != null) return;
+        var hold: ?[]u8 = null;
+        defer if (hold) |h| self.gpa.free(h);
+        const src = try tcache.rawBytes(self.gpa, self.cache, &.{m}, &hold);
         const dev = try B.alloc(m.data.len);
         errdefer B.free(dev);
         // On the kernels' stream, and waited for: a default-stream copy from pageable memory
         // can return before the data lands, and a non-blocking stream does not wait for it.
-        try B.upload(dev, m.data, self.stream);
+        try B.upload(dev, src, self.stream);
         try B.syncStream(self.stream);
         const r: Region = .{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev };
         var i = self.regions.items.len;
@@ -199,13 +327,6 @@ pub const Gpu = struct {
     /// Device bytes of an int8 row with a scale per 2^gl.
     pub fn q8gRowBytes(cols: usize, gl: u8) usize {
         return std.mem.alignForward(usize, cols + 2 * (cols >> @intCast(gl)), 16);
-    }
-
-    /// Row r of `m` as int8 into `out`: copied if `m` is q8r64 already (then gl is 6).
-    fn q8Row(m: Mat, r: usize, tmp: []f32, out: []u8, gl: u8) void {
-        if (m.enc == .q8r64) return @memcpy(out, m.data[r * out.len ..][0..out.len]);
-        m.row(r, tmp);
-        quantRowQ8G(tmp, out, @as(usize, 1) << @intCast(gl));
     }
 
     /// Whether `m` can be stored as int8 (whole 64-weight groups only).
@@ -243,19 +364,10 @@ pub const Gpu = struct {
         const rb = q8gRowBytes(cols, gl);
         var rows: usize = 0;
         for (ms) |m| rows += m.rows;
-        const owned = if (pre and ms.len == 1) null else try self.gpa.alloc(u8, rows * rb);
-        defer if (owned) |b| self.gpa.free(b);
-        if (owned) |buf| {
-            @memset(buf, 0);
-            const row = try self.gpa.alloc(f32, cols);
-            defer self.gpa.free(row);
-            var at: usize = 0;
-            for (ms) |m| for (0..m.rows) |r| {
-                q8Row(m, r, row, buf[at * rb ..][0..rb], gl);
-                at += 1;
-            };
-        }
-        const buf = owned orelse ms[0].data;
+        var hold: ?[]u8 = null;
+        defer if (hold) |b| self.gpa.free(b);
+        const buf = try tcache.q8Rows(self.gpa, self.cache, ms, gl, rb, &hold);
+        std.debug.assert(buf.len == rows * rb);
         // room first: the inserts below cannot fail, so no record outlives a freed buffer
         try self.regions.ensureUnusedCapacity(self.gpa, ms.len);
         const dev = try B.alloc(buf.len);
@@ -264,7 +376,7 @@ pub const Gpu = struct {
         try B.syncStream(self.stream);
         var off: usize = 0;
         for (ms, 0..) |m, i| {
-            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + off * rb, .q8 = true, .gl = gl, .fact = fact, .host_row = m.rowBytes(), .dev_row = rb, .owned = i == 0 }) catch unreachable;
+            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + off * rb, .q8 = true, .gl = gl, .fact = fact, .host_row = m.rowBytes(), .dev_row = rb, .owned = i == 0, .group_rows = @intCast(rows) }) catch unreachable;
             off += m.rows;
         }
         self.resident_bytes += buf.len;
@@ -273,15 +385,13 @@ pub const Gpu = struct {
     /// Float matrices of one encoding and width back to back in one buffer (as uploadQ8Many).
     pub fn uploadMany(self: *Gpu, ms: []const Mat) !void {
         for (ms) |m| if (m.enc != ms[0].enc or m.enc == .q8r64 or m.cols != ms[0].cols or self.find(m) != null) return error.CannotGroup;
-        var len: usize = 0;
-        for (ms) |m| len += m.data.len;
-        const buf = try self.gpa.alloc(u8, len);
-        defer self.gpa.free(buf);
+        var rows: usize = 0;
+        for (ms) |m| rows += m.rows;
+        var hold: ?[]u8 = null;
+        defer if (hold) |b| self.gpa.free(b);
+        const buf = try tcache.rawBytes(self.gpa, self.cache, ms, &hold);
+        const len = buf.len;
         var at: usize = 0;
-        for (ms) |m| {
-            @memcpy(buf[at..][0..m.data.len], m.data);
-            at += m.data.len;
-        }
         try self.regions.ensureUnusedCapacity(self.gpa, ms.len);
         const dev = try B.alloc(len);
         errdefer B.free(dev);
@@ -289,7 +399,7 @@ pub const Gpu = struct {
         try B.syncStream(self.stream);
         at = 0;
         for (ms, 0..) |m, i| {
-            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + at, .owned = i == 0 }) catch unreachable;
+            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + at, .owned = i == 0, .group_rows = @intCast(rows) }) catch unreachable;
             at += m.data.len;
         }
         self.resident_bytes += len;
@@ -356,10 +466,10 @@ pub const Gpu = struct {
         if (lo == 0) return null;
         const r = self.regions.items[lo - 1];
         if (p + m.data.len > r.host + r.len) return null;
-        if (!r.q8) return .{ .dev = r.dev + (p - r.host), .q8 = false };
+        if (!r.q8) return .{ .dev = r.dev + (p - r.host), .q8 = false, .group_rows = r.group_rows };
         // a row view: whole rows of the matrix, mapped by row index
         if ((p - r.host) % r.host_row != 0 or m.data.len % r.host_row != 0) return null;
-        return .{ .dev = r.dev + (p - r.host) / r.host_row * r.dev_row, .q8 = true, .gl = r.gl, .fact = r.fact };
+        return .{ .dev = r.dev + (p - r.host) / r.host_row * r.dev_row, .q8 = true, .gl = r.gl, .fact = r.fact, .group_rows = r.group_rows };
     }
     /// y = m x on the GPU when `m` is resident. False: the caller computes it.
     pub fn matvec(self: *Gpu, m: Mat, x: []const f32, y: []f32) bool {
@@ -465,7 +575,7 @@ pub const Gpu = struct {
         const f = try B.getFunc(self.mod, name);
         prof.name(f, name);
         const g = try self.params.getOrPut(self.gpa, f);
-        if (!g.found_existing) g.value_ptr.* = ptxParams(ptx, std.mem.span(name)) orelse {
+        if (!g.found_existing) g.value_ptr.* = kernelParams(f, self.src, std.mem.span(name)) orelse {
             self.params.removeByPtr(g.key_ptr);
             return error.PtxParams;
         };
@@ -490,6 +600,7 @@ pub const Gpu = struct {
 
     /// Host -> VRAM, ordered on the stream.
     pub fn put(self: *Gpu, d: hal.DevPtr, data: []const f32) !void {
+        if (try self.hand.put(self, d, data)) return;
         try self.segEnd();
         try B.upload(d, std.mem.sliceAsBytes(data), self.stream);
     }
@@ -523,6 +634,14 @@ pub const Gpu = struct {
     /// End the current segment: launch its graph (recorded now, or replayed if its launches
     /// match), or issue the buffered launches if they changed.
     pub fn segEnd(self: *Gpu) !void {
+        prof.primed = false;
+        if (self.mode == .direct) return self.pend.clearRetainingCapacity();
+        const r = if (prof.segs) prof.segBefore(self.stream) else null;
+        defer prof.segAfter(r, self.waiting, self.stream);
+        return self.segRun();
+    }
+
+    fn segRun(self: *Gpu) !void {
         defer self.pend.clearRetainingCapacity();
         switch (self.mode) {
             .direct => return,
@@ -566,21 +685,32 @@ pub const Gpu = struct {
     }
 
     pub fn getWithPinned(self: *Gpu, data: []f32, d: hal.DevPtr, pinned: bool) !void {
-        try self.segEnd();
+        self.waiting = true;
+        defer self.waiting = false;
         const t0 = now();
         defer self.busy_ns += now() - t0;
+        if (try self.hand.get(self, data, d)) {
+            self.trips += 1;
+            if (prof.on or prof.segs) {
+                try B.syncStream(self.stream); // the events after the flag
+                prof.collect();
+            }
+            return;
+        }
+        try self.segEnd();
         // wait (polled, with its deadline) first: a copy into pageable memory would block
         // in the driver until the queued work is done, with no limit
         if (!pinned) try B.syncStream(self.stream);
         try B.download(std.mem.sliceAsBytes(data), d, self.stream);
         try B.syncStream(self.stream);
         self.trips += 1;
-        if (prof.on) prof.collect();
+        if (prof.on or prof.segs) prof.collect();
     }
 
     pub fn launch(self: *Gpu, f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, params: []?*anyopaque) !void {
         self.launches += 1;
         if (prof.on) {
+            if (!prof.primed) try self.spin();
             const r = prof.before(f, grid, self.stream);
             defer prof.after(r, self.stream);
             return B.launch(f, grid, block, smem, self.stream, params);
@@ -608,6 +738,20 @@ pub const Gpu = struct {
         self.sig = h.final();
         if (self.mode == .capturing) return B.launch(f, grid, block, smem, self.stream, params);
         try self.pend.append(self.gpa, pl);
+    }
+
+    /// Queue a 500 us spin so the launches after it queue up behind it (ZINC_GPU_PROF=1).
+    fn spin(self: *Gpu) !void {
+        return self.spinNs(500_000);
+    }
+
+    /// Queue an ns-long spin (launches after it queue behind it: zn tune times them so).
+    pub fn spinNs(self: *Gpu, ns_: u64) !void {
+        if (self.k_spin == null) self.k_spin = try self.func("k_spin");
+        var ns = ns_;
+        var p = [_]?*anyopaque{&ns};
+        try B.launch(self.k_spin, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, self.stream, &p);
+        prof.primed = true;
     }
 
     /// Copy each parameter at its PTX size (zero-extended) and hash its size and bytes.
@@ -639,6 +783,16 @@ pub const Gpu = struct {
         }
     }
 
+    /// mmDev of each ms[i] into ys[i], all on x: x goes to int8 once.
+    pub fn mmDevEach(self: *Gpu, ms: []const Mat, n: usize, x: hal.DevPtr, ys: []const hal.DevPtr) !void {
+        self.bq_of = .{ 0, 0, 0 }; // (x may have changed since bq was made)
+        defer self.bq_keep = false; // (on an error too: the next mmDev's x may differ)
+        for (ms, ys, 0..) |m, y, i| {
+            self.bq_keep = i > 0;
+            try self.mmDev(m, n, x, y);
+        }
+    }
+
     /// Y[t] = m X[t] for n tokens, X [n][cols] and Y [n][rows] in VRAM; no copy, no wait.
     pub fn mmDev(self: *Gpu, m: Mat, n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
         if (n == 1) return self.mvDev(m, x, y);
@@ -659,32 +813,114 @@ pub const Gpu = struct {
         // enough 64-row x 32-token blocks to fill the GPU (zn bench gpu: 256x8192 at 256
         // tokens 1090 -> 152 us; 4x8192 is slower on the GEMM at any count)
         const blocks = (m.rows + 63) / 64 * ((n + 31) / 32);
-        if (w.q8 and !w.fact and self.act8 and m.cols % 64 == 0 and m.rows >= 256 and blocks >= 16 and !gemm_off) {
+        const keep = self.bq_keep and self.bq_of[0] == x and self.bq_of[1] == m.cols and self.bq_of[2] == n;
+        self.bq_keep = false;
+        if (n <= skinny_max and !skinny_off and !hal.metal) return self.skinny(w, enc, m.rows, m.cols, n, x, y, keep);
+        // (fewer rows from 64 tokens: int8 as decode's matvecs, not float activations)
+        if (w.q8 and !w.fact and self.act8 and m.cols % 64 == 0 and (m.rows >= 256 or n >= 64) and blocks >= 16 and !gemm_off) {
             // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
-            const need = n * m.cols;
-            if (need > self.bcap) {
-                try self.segEnd(); // allocating syncs: not inside a capture
-                // freed and zeroed first: a failed alloc below leaves nothing freed twice
-                B.free(self.bq);
-                B.free(self.bs);
-                self.bq = 0;
-                self.bs = 0;
-                self.bcap = 0;
-                self.bq = try B.alloc(need);
-                self.bs = try B.alloc(need / 64 * 4);
-                self.bcap = need;
-            }
+            try self.quantRows(x, m.cols, n, keep);
             var pq = self.bq;
             var ps = self.bs;
-            var flat: u32 = @intCast(need);
-            var pqx = [_]?*anyopaque{ &px, &pq, &ps, &flat };
-            try self.launch((try self.act8Funcs())[0], .{ @intCast((need / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &pqx);
-            if (self.k_gemm == null) self.k_gemm = try self.func("mm_q8q8");
             var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
+            if (n >= 64 and !tc_off and self.hasMma()) {
+                tc_calls += 1;
+                if (self.k_gemm80 == null and self.mod80 != null) self.k_gemm80 = .{ (try self.func80("mm_q8q8_tc80")).?, (try self.func80("mm_q8q8_tc80s")).? };
+                if (self.k_gemm80) |k| { // m16n8k32: 128 x 128 tiles, 64 x 128 under 1024 rows
+                    tc80_calls += 1;
+                    const bm: u32 = if (rows >= 1024) 128 else 64;
+                    return self.launch(k[@intFromBool(bm == 64)], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
+                }
+                if (self.k_gemm_tc == null) self.k_gemm_tc = try self.func("mm_q8q8_tc");
+                return self.launch(self.k_gemm_tc.?, .{ (rows + 63) / 64, (nn + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, &pg);
+            }
+            if (self.k_gemm == null) self.k_gemm = try self.func("mm_q8q8");
             return self.launch(self.k_gemm.?, .{ (rows + 63) / 64, (nn + 31) / 32, 1 }, .{ 256, 1, 1 }, 0, &pg);
         }
         const np: usize = if (w.q8 and w.gl != 6) 7 else 6;
         try self.launch(self.funcs(w, enc)[2], .{ (rows + 7) / 8, (nn + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, params[0..np]);
+    }
+
+    /// x ([n][cols]) to int8 per 64 in bq and bs; keep: they hold it already (mmDevEach).
+    fn quantRows(self: *Gpu, x: hal.DevPtr, cols: usize, n: usize, keep: bool) !void {
+        const need = n * cols;
+        if (need > self.bcap) {
+            self.bq_of = .{ 0, 0, 0 };
+            try self.segEnd(); // allocating syncs: not inside a capture
+            // freed and zeroed first: a failed alloc below leaves nothing freed twice
+            B.free(self.bq);
+            B.free(self.bs);
+            self.bq = 0;
+            self.bs = 0;
+            self.bcap = 0;
+            self.bq = try B.alloc(need);
+            self.bs = try B.alloc(need / 64 * 4);
+            self.bcap = need;
+        }
+        var px = x;
+        var pq = self.bq;
+        var ps = self.bs;
+        var flat: u32 = @intCast(need);
+        var pqx = [_]?*anyopaque{ &px, &pq, &ps, &flat };
+        if (!keep) try self.launch((try self.act8Funcs())[0], .{ @intCast((need / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &pqx);
+        self.bq_of = .{ x, cols, n };
+    }
+
+    /// Y = W X for a few rows of X (rounds): the weights read once, each row summed as
+    /// mvHit sums one. Kernel and T go by the upload group's rows (plain steps run each
+    /// group whole), so a round's rows match plain steps' bit for bit.
+    fn skinny(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, n: usize, x: hal.DevPtr, y: hal.DevPtr, keep: bool) !void {
+        var pw = w.dev;
+        var px = x;
+        var py = y;
+        var rows: u32 = @intCast(rows_n);
+        var cols: u32 = @intCast(cols_n);
+        var nn: u32 = @intCast(n);
+        var gl: u32 = w.gl;
+        const key = @max(rows_n, w.group_rows); // the step's shape
+        const warp = key >= warp_rows_min;
+        const ggrid: [3]u32 = .{ if (warp) (rows + 7) / 8 else rows, (nn + 7) / 8, 1 };
+        if (w.q8 and !w.fact and self.act8 and cols_n % 64 == 0) {
+            try self.quantRows(x, cols_n, n, keep);
+            var pq = self.bq;
+            var ps = self.bs;
+            if (prof.on) prof.shape(rows_n, cols_n);
+            if (try self.specMulti(.q8q8, key, cols_n)) |k| {
+                var p = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &nn };
+                const sh = spec.shapeMulti(.q8q8, rows_n, cols_n, k.t);
+                return self.launch(k.f, sh.grid, sh.block, 0, &p);
+            }
+            var p = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
+            return self.launch(try self.skinnyFunc(.q8q8, warp), ggrid, .{ 256, 1, 1 }, 0, &p);
+        }
+        const sf: ?spec.Fmt = if (w.q8) (if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
+        if (prof.on) prof.shape(rows_n, cols_n);
+        if (sf) |fmt| if (try self.specMulti(fmt, key, cols_n)) |k| {
+            var p = [_]?*anyopaque{ &pw, &px, &py, &rows, &nn };
+            const sh = spec.shapeMulti(fmt, rows_n, cols_n, k.t);
+            return self.launch(k.f, sh.grid, sh.block, 0, &p);
+        };
+        const g: SkinnyFmt = if (w.q8) .q8 else switch (enc) {
+            .bf16 => .bf16,
+            .f16 => .f16,
+            .f32 => .f32,
+            .q8r64 => unreachable, // always int8 on the device
+        };
+        var p = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &nn, &gl };
+        return self.launch(try self.skinnyFunc(g, warp), ggrid, .{ 256, 1, 1 }, 0, &p);
+    }
+
+    const SkinnyFmt = enum { bf16, f16, f32, q8, q8q8 };
+
+    /// mmw_<fmt> (a warp a row) or mmb_<fmt> (a block a row), looked up once.
+    fn skinnyFunc(self: *Gpu, f: SkinnyFmt, warp: bool) !hal.Func {
+        const slot = &self.k_skinny[@backingInt(f)][@intFromBool(warp)];
+        if (slot.* == null) {
+            var buf: [16]u8 = undefined;
+            const name = try std.fmt.bufPrintSentinel(&buf, "{s}_{s}", .{ if (warp) "mmw" else "mmb", @tagName(f) }, 0);
+            slot.* = try self.func(name.ptr);
+        }
+        return slot.*.?;
     }
 
     /// Quantize the device vector x (cols floats) to int8 per 64 for the int8 matvecs that
@@ -739,6 +975,10 @@ pub const Gpu = struct {
         var rows: u32 = @intCast(rows_n);
         var cols: u32 = @intCast(cols_n);
         var params = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols };
+        if (try self.specFor(.q8q8, rows_n, cols_n)) |k| {
+            const sh = spec.shape(rows_n, k.t);
+            return self.launch(k.f, sh.grid, sh.block, 0, params[0..5]);
+        }
         if (rows_n >= warp_rows_min) return self.launch((try self.act8Funcs())[1], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
         return self.launch((try self.act8Funcs())[2], .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
     }
@@ -771,6 +1011,11 @@ pub const Gpu = struct {
         var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &gl };
         const f = self.funcs(w, enc);
         const np: usize = if (w.q8 and w.gl != 6) 6 else 5;
+        const sf: ?spec.Fmt = if (w.q8) (if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
+        if (sf) |fmt| if (try self.specFor(fmt, rows_n, cols_n)) |k| {
+            const sh = spec.shape(rows_n, k.t);
+            return self.launch(k.f, sh.grid, sh.block, 0, params[0..4]);
+        };
         if (rows_n >= warp_rows_min) {
             try self.launch(f[0], .{ (rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, params[0..np]);
         } else {
@@ -786,10 +1031,7 @@ pub const Gpu = struct {
     }
 
     pub fn now() u64 {
-        if (@import("builtin").os.tag != .linux) return 0;
-        var ts: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+        return @import("../sys/os.zig").monoNs();
     }
 
     fn reserve(self: *Gpu, n: usize) !void {
@@ -839,10 +1081,40 @@ pub fn quantRowQ8G(w: []const f32, out: []u8, gs: usize) void {
 }
 
 test "kernel parameter sizes come from the PTX" {
+    if (hal.metal) return error.SkipZigTest;
     const ps = ptxParams(ptx, "mv_warp_bf16").?;
     try std.testing.expectEqualSlices(u8, &.{ 8, 8, 8, 4, 4 }, ps.size[0..ps.n]);
     try std.testing.expect(ptxParams(ptx, "mv_warp_bf") == null);
     try std.testing.expect(ptxParams(".entry k(\n.param .b8 a[16]\n)", "k") == null);
+}
+
+test "the sm_61 PTX has every kernel but the tensor-core ones, with the same parameters" {
+    if (hal.metal) return error.SkipZigTest;
+    var it = std.mem.tokenizeSequence(u8, ptx, ".entry ");
+    _ = it.next();
+    var n: usize = 0;
+    while (it.next()) |rest| {
+        const name = rest[0 .. std.mem.indexOfScalar(u8, rest, '(') orelse continue];
+        const a = ptxParams(ptx, name) orelse continue;
+        const mma = std.mem.startsWith(u8, name, "vg_mma_") or std.mem.startsWith(u8, name, "vg_flash_") or std.mem.endsWith(u8, name, "_tc");
+        const b = ptxParams(ptx61, name) orelse {
+            try std.testing.expect(mma);
+            continue;
+        };
+        try std.testing.expect(!mma);
+        try std.testing.expectEqualSlices(u8, a.size[0..a.n], b.size[0..b.n]);
+        n += 1;
+    }
+    try std.testing.expect(n > 50);
+}
+
+test "ZINC_PTX=61 loads the sm_61 kernels" {
+    const g = Gpu.init(std.testing.allocator, 0) catch return error.SkipZigTest;
+    defer g.deinit();
+    const forced = if (std.c.getenv("ZINC_PTX")) |v| std.mem.eql(u8, std.mem.span(v), "61") else false;
+    if (!forced) return @import("../testkit.zig").skip("set ZINC_PTX=61 to run it", .{});
+    try std.testing.expect(!g.hasMma());
+    try std.testing.expectError(error.PtxFuncNotFound, B.getFunc(g.mod, "vg_mma_bf16"));
 }
 
 test "graph records read a u32 as 4 bytes and hash pointers in full" {

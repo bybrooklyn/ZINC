@@ -4,8 +4,16 @@ const std = @import("std");
 const cmds = @import("commands.zig");
 const convo_zig = @import("convo.zig");
 const turn = @import("turn.zig");
+const sampler = @import("../../tok/sampler.zig");
+const Remote = @import("remote.zig").Remote;
+const info = @import("remote_info.zig");
+const notify = @import("notify.zig");
 const Display = @import("display.zig").Display;
+const stats_line = @import("stats.zig");
+const Renderer = @import("render.zig").Renderer;
 const Convo = convo_zig.Convo;
+const saved = @import("saved.zig");
+const Store = @import("../../server/conv_store.zig").Store;
 
 pub const Info = struct {
     model: []const u8 = "",
@@ -14,10 +22,45 @@ pub const Info = struct {
     mtp: bool = false,
 };
 
+/// Where replies come from: this process's engine or a running server.
+pub const Backend = union(enum) {
+    local: *turn.Engine,
+    remote: *Remote,
+
+    fn reply(b: Backend, convo: *const Convo, sink: turn.Sink) !turn.Reply {
+        return switch (b) {
+            inline else => |e| e.reply(convo, sink),
+        };
+    }
+    fn limit(b: Backend) usize {
+        return switch (b) {
+            inline else => |e| e.limit(),
+        };
+    }
+    fn vision(b: Backend) bool {
+        return switch (b) {
+            inline else => |e| e.hasVision(),
+        };
+    }
+    fn last(b: Backend) turn.Stats {
+        return switch (b) {
+            inline else => |e| e.last,
+        };
+    }
+    /// The settings both keep under the same names.
+    fn knobs(b: Backend) Knobs {
+        return switch (b) {
+            inline else => |e| .{ .params = &e.params, .seed = &e.seed, .max = &e.max_tokens },
+        };
+    }
+};
+
+const Knobs = struct { params: *sampler.SampleParams, seed: *?u64, max: *usize };
+
 pub const Chat = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    eng: *turn.Engine,
+    eng: Backend,
     convo: Convo,
     disp: Display,
     info: Info = .{},
@@ -27,26 +70,58 @@ pub const Chat = struct {
     log_color: bool,
     /// no "ok" after settings (applying command-line flags)
     quiet: bool = false,
+    /// a desktop notification after replies over notify.min_ns
+    notify: bool = false,
+    /// The conversation store (saved.zig); null: nothing is saved.
+    store: ?*Store = null,
+    conv_id: ?[]u8 = null,
+    conv_title: []const u8 = "",
+    /// What the store holds of convo.msgs (by position) and of the system prompt.
+    saved: std.ArrayList(saved.Saved) = .empty,
+    saved_system: ?saved.Saved = null,
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, eng: *turn.Engine, out: *std.Io.Writer, color: bool) Chat {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, eng: Backend, out: *std.Io.Writer, color: bool) Chat {
         return .{ .gpa = gpa, .io = io, .eng = eng, .convo = .init(gpa), .disp = .{ .out = out, .io = io, .color = color }, .log = out, .log_color = color };
     }
 
     pub fn deinit(c: *Chat) void {
         if (c.image) |img| c.gpa.free(img.b64);
         c.convo.deinit();
+        c.newConversation();
     }
 
-    fn note(c: *Chat, comptime fmt: []const u8, args: anytype) !void {
+    /// The next save starts a new stored conversation.
+    pub fn newConversation(c: *Chat) void {
+        if (c.conv_id) |id| c.gpa.free(id);
+        if (c.conv_title.len > 0) c.gpa.free(c.conv_title);
+        c.conv_id = null;
+        c.conv_title = "";
+        for (c.saved.items) |x| c.gpa.free(x.id);
+        c.saved.clearAndFree(c.gpa);
+        if (c.saved_system) |x| c.gpa.free(x.id);
+        c.saved_system = null;
+    }
+
+    fn save(c: *Chat) !void {
+        saved.persist(c) catch |e| try c.fail("not saved: {s}", .{@errorName(e)});
+    }
+
+    pub fn note(c: *Chat, comptime fmt: []const u8, args: anytype) !void {
         const w = c.log;
-        if (c.log_color) try w.writeAll("\x1b[2m");
-        try w.print(fmt, args);
-        if (c.log_color) try w.writeAll("\x1b[0m");
-        try w.writeAll("\n");
+        if (c.log_color) { // dim, word-wrapped to the terminal
+            const s = try std.fmt.allocPrint(c.gpa, fmt, args);
+            defer c.gpa.free(s);
+            var r: Renderer = .{ .out = w, .width = c.disp.width, .markdown = false, .base = "\x1b[2m" };
+            try r.feed(s);
+            try r.finish();
+        } else {
+            try w.print(fmt, args);
+            try w.writeAll("\n");
+        }
         try w.flush();
     }
 
-    fn fail(c: *Chat, comptime fmt: []const u8, args: anytype) !void {
+    pub fn fail(c: *Chat, comptime fmt: []const u8, args: anytype) !void {
         const w = c.log;
         try w.writeAll(if (c.log_color) "\x1b[31merror:\x1b[0m " else "error: ");
         try w.print(fmt, args);
@@ -57,9 +132,8 @@ pub const Chat = struct {
     pub fn banner(c: *Chat) !void {
         const w = c.log;
         try w.print("{s}ZInC chat{s} · {s}\n", .{ if (c.disp.color) "\x1b[1;36m" else "", if (c.disp.color) "\x1b[0m" else "", c.info.model });
-        try c.note("experts {s} · trunk {s} · context {d} · images {s}{s}", .{
-            c.info.experts,                            c.info.trunk, c.eng.session.max_context,
-            if (c.eng.vision != null) "on" else "off",
+        if (c.eng == .remote) try info.banner(c.eng.remote, c) else try c.note("experts {s} · trunk {s} · context {d} · images {s}{s}", .{
+            c.info.experts, c.info.trunk, c.eng.limit(), if (c.eng.vision()) "on" else "off",
             if (c.info.mtp) " · MTP drafts" else "",
         });
         try c.note("/help for commands, Ctrl+D to quit", .{});
@@ -87,7 +161,9 @@ pub const Chat = struct {
         var r = c.eng.reply(&c.convo, c.disp.sink()) catch |e| {
             c.disp.end() catch {};
             switch (e) {
-                error.ContextTooLong => try c.fail("the conversation no longer fits the context ({d} tokens); /undo or /clear", .{c.eng.session.max_context}),
+                error.ContextTooLong => try c.fail("the conversation no longer fits the context ({d} tokens); /undo or /clear", .{c.eng.limit()}),
+                error.Server => try c.fail("{s}", .{c.eng.remote.err_msg}),
+                error.ContextTooLargeForMemory => try c.fail("context too large for available memory; /undo, /clear or free RAM", .{}),
                 error.NoVision => try c.fail("this model has no vision encoder; images are refused", .{}),
                 error.InvalidImage => try c.fail("the image could not be read (PNG or JPEG only)", .{}),
                 else => try c.fail("{s}", .{@errorName(e)}),
@@ -97,16 +173,19 @@ pub const Chat = struct {
         defer r.deinit(c.gpa);
         try c.disp.end();
         try c.convo.add(.{ .role = .assistant, .content = r.text, .reasoning = r.reasoning });
+        try c.save();
         try c.status(r.stats);
+        const took = r.stats.prefill_ns + r.stats.decode_ns;
+        if (c.notify and took > notify.min_ns) {
+            var b: [96]u8 = undefined;
+            const body = std.fmt.bufPrint(&b, "reply ready: {d} tokens in {d:.0} s (prefill {d:.0} s)", .{ r.stats.tokens, @as(f64, @floatFromInt(took)) / 1e9, @as(f64, @floatFromInt(r.stats.prefill_ns)) / 1e9 }) catch "reply ready";
+            notify.send(c.io, c.gpa, "zn chat", body);
+        }
     }
 
     pub fn status(c: *Chat, s: turn.Stats) !void {
-        try c.note("{d} tok · {d:.1} tok/s · prefill {d:.2}s ({d} new, {d} reused) · ctx {d}/{d}{s}", .{
-            s.tokens,            s.tokPerS(), @as(f64, @floatFromInt(s.prefill_ns)) / 1e9,
-            s.prompt - s.reused, s.reused,    s.context,
-            s.limit,
-            if (s.interrupted) " · stopped" else if (s.truncated) " · hit /max" else "",
-        });
+        var buf: [256]u8 = undefined;
+        try c.note("{s}", .{stats_line.line(&buf, s, c.disp.width -| 1)});
     }
 
     /// A line typed at the prompt. False: quit.
@@ -119,13 +198,14 @@ pub const Chat = struct {
     }
 
     pub fn run(c: *Chat, cmd: cmds.Cmd) !bool {
-        const e = c.eng;
+        const k = c.eng.knobs();
         switch (cmd) {
             .help => try c.log.writeAll(cmds.help),
             .exit => return false,
             .bad => |msg| try c.fail("{s}", .{msg}),
             .clear => {
                 try c.convo.clear();
+                c.newConversation();
                 try c.note("new conversation", .{});
             },
             .system => |s| {
@@ -146,18 +226,18 @@ pub const Chat = struct {
                 .low => c.convo.effort = .low,
                 .xhigh => c.convo.effort = .xhigh,
             },
-            .temp => |v| e.params.temperature = v,
-            .top_p => |v| e.params.top_p = v,
-            .top_k => |v| e.params.top_k = v,
+            .temp => |v| k.params.temperature = v,
+            .top_p => |v| k.params.top_p = v,
+            .top_k => |v| k.params.top_k = v,
             .seed => |v| {
-                e.seed = v;
-                if (v == null) {
+                k.seed.* = v;
+                if (v == null and c.eng == .local) {
                     var b: [8]u8 = undefined;
                     c.io.random(&b);
-                    e.session.prng = .init(@bitCast(b));
+                    c.eng.local.session.prng = .init(@bitCast(b));
                 }
             },
-            .max => |v| e.max_tokens = v,
+            .max => |v| k.max.* = v,
             .image => |path| try c.attach(path),
             .save => |path| {
                 const json = try c.convo.toJson(c.gpa);
@@ -178,6 +258,7 @@ pub const Chat = struct {
                     try c.fail("{s} is not a saved conversation", .{path});
                     return true;
                 };
+                c.newConversation();
                 try c.note("loaded {d} messages", .{c.convo.msgs.items.len});
             },
             .stats => try c.stats(),
@@ -195,9 +276,11 @@ pub const Chat = struct {
                     dropped += 1;
                     if (m.role == .user) break;
                 }
+                if (dropped > 0 and c.conv_id != null) try c.save();
                 try c.note("{s}", .{if (dropped > 0) "dropped the last exchange" else "nothing to undo"});
             },
             .model => try c.model(),
+            .history => |arg| try saved.history(c, arg),
         }
         const setting = cmd == .temp or cmd == .top_p or cmd == .top_k or cmd == .seed or cmd == .max or (cmd == .think and cmd.think != null);
         if (setting and !c.quiet)
@@ -206,7 +289,7 @@ pub const Chat = struct {
     }
 
     pub fn attach(c: *Chat, path: []const u8) !void {
-        if (c.eng.vision == null) return c.fail("this model has no vision encoder; images are refused", .{});
+        if (!c.eng.vision()) return c.fail("this model has no vision encoder; images are refused", .{});
         const raw = std.Io.Dir.cwd().readFileAlloc(c.io, path, c.gpa, .limited(64 << 20)) catch |err|
             return c.fail("cannot read {s} ({s})", .{ path, @errorName(err) });
         defer c.gpa.free(raw);
@@ -220,24 +303,28 @@ pub const Chat = struct {
     }
 
     fn stats(c: *Chat) !void {
-        const s = c.eng.session;
-        try c.status(c.eng.last);
-        try c.note("session: {d} messages, {d} tokens generated, {d} prefix reuses, {d} saved states ({d:.1} MiB)", .{
-            c.convo.msgs.items.len, s.tokens_generated, s.prefix_reuses, c.eng.marks.items.len, @as(f64, @floatFromInt(c.eng.markBytes())) / (1 << 20),
-        });
-        const p = c.eng.params;
+        try c.status(c.eng.last());
+        switch (c.eng) {
+            .local => |e| try c.note("session: {d} messages, {d} tokens generated, {d} prefix reuses, {d} saved states ({d:.1} MiB)", .{
+                c.convo.msgs.items.len, e.session.tokens_generated, e.session.prefix_reuses, e.marks.items.len, @as(f64, @floatFromInt(e.markBytes())) / (1 << 20),
+            }),
+            .remote => |r| try info.stats(r, c),
+        }
+        const k = c.eng.knobs();
+        const p = k.params.*;
         var sb: [24]u8 = undefined;
-        const seed = if (c.eng.seed) |v| std.fmt.bufPrint(&sb, "{d}", .{v}) catch "?" else "random";
+        const seed = if (k.seed.*) |v| std.fmt.bufPrint(&sb, "{d}", .{v}) catch "?" else "random";
         try c.note("sampling: temp {d:.2}, top_p {d:.2}, top_k {d}, seed {s}, max {d}, effort {s}", .{
-            p.temperature, p.top_p, p.top_k, seed, c.eng.max_tokens, Convo.effortName(c.convo.effort),
+            p.temperature, p.top_p, p.top_k, seed, k.max.*, Convo.effortName(c.convo.effort),
         });
     }
 
     fn model(c: *Chat) !void {
-        const m = c.eng.session.model;
+        if (c.eng == .remote) return info.model(c.eng.remote, c);
+        const m = c.eng.local.session.model;
         try c.note("model {s}: {d} layers, {d} experts ({d} a token), vocab {d}", .{ c.info.model, m.cfg.numLayers(), m.cfg.num_experts, m.cfg.top_k, m.cfg.vocab_size });
         try c.note("experts {s} · trunk {s} · context {d} · images {s} · MTP {s}", .{
-            c.info.experts, c.info.trunk, c.eng.session.max_context, if (c.eng.vision != null) "on" else "off", if (c.info.mtp) "on" else "off",
+            c.info.experts, c.info.trunk, c.eng.limit(), if (c.eng.vision()) "on" else "off", if (c.info.mtp) "on" else "off",
         });
     }
 };

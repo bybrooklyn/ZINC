@@ -3,6 +3,7 @@
 //! ends in a tool call gets a tool reply written by the model too, then the next turn.
 //! The text is the full rendered conversation, template tokens included.
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
 const chat = @import("../tok/chat.zig");
@@ -24,6 +25,7 @@ const Turn = struct {
     fn on(t: *Turn, id: u32) !void {
         const b = t.tok.tokenBytes(id);
         if (std.mem.startsWith(u8, b, "<|") and t.tok.special_to_id.get(b) == id) return error.StopSequence;
+        if (shutdown.requested()) return error.StopSequence;
         try t.ids.append(t.a, id);
         try t.tok.appendDecodedToken(t.a, t.text, id);
     }

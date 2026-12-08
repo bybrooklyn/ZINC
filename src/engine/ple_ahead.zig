@@ -2,10 +2,11 @@
 //! while the layers before the PLE layer run. Replaces madvise(WILLNEED), which reads
 //! synchronously on a compressed btrfs file (320-800 ms for 8192 rows).
 const std = @import("std");
+const prio = @import("../gov/prio.zig");
 const ple = @import("ple.zig");
 const Config = @import("config.zig").Config;
 
-const n_threads = 8;
+const n_threads = 16; // reads block: threads are the queue depth (Strata: 16)
 pub const max_rows = 64;
 
 pub const Ahead = struct {
@@ -58,6 +59,7 @@ pub const Ahead = struct {
     }
 
     fn worker(a: *Ahead) void {
+        _ = prio.set(.helper); // docs/26 §5.3 says normal (critical path); one line to flip
         const cache = a.p.cache.?;
         var buf: [ple.max_row_bytes]u8 align(16) = undefined;
         while (!a.stopping.load(.acquire)) {
@@ -70,9 +72,10 @@ pub const Ahead = struct {
             if (a.work.cmpxchgWeak(w, w + 1, .acq_rel, .monotonic) != null) continue;
             const r = a.rows[(w >> 16) & 1][w & 0xffff].load(.monotonic);
             if (cache.has(r)) continue;
-            const src = ple.rowBytes(a.p, r);
-            @memcpy(buf[0..src.len], src); // the slow part: the row's pages read in
-            cache.put(r, buf[0..src.len]);
+            const raw = buf[0..cache.row_bytes];
+            ple.fetchRaw(a.p, r, raw); // the slow part: the row read in
+            cache.put(r, raw);
+            if (a.p.tables.len != 0) if (a.p.tables[0].hotRow(raw)) |h| std.mem.doNotOptimizeAway(h[0] +% h[h.len - 1]); // its side row read in
         }
     }
 };

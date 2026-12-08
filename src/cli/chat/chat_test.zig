@@ -6,9 +6,10 @@ const testdata = @import("../../engine/testdata.zig");
 const bpe = @import("../../tok/bpe.zig");
 const turn = @import("turn.zig");
 const Chat = @import("repl.zig").Chat;
+const Store = @import("../../server/conv_store.zig").Store;
 
 /// One token per printable ASCII byte, plus the chat template's control tokens.
-fn tinyTokenizer(a: std.mem.Allocator) !bpe.Tokenizer {
+pub fn tinyTokenizer(a: std.mem.Allocator) !bpe.Tokenizer {
     var j: std.Io.Writer.Allocating = .init(a);
     defer j.deinit();
     const w = &j.writer;
@@ -54,7 +55,7 @@ test "chat turns on the tiny model reuse the prefix; retry, undo, stop, save and
     defer eng.deinit();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var c = Chat.init(gpa, io, &eng, &out.writer, false);
+    var c = Chat.init(gpa, io, .{ .local = &eng }, &out.writer, false);
     defer c.deinit();
 
     try std.testing.expect(try c.line("/think off"));
@@ -144,7 +145,7 @@ test "Ctrl+C during a speculative reply ends it normally" {
     defer eng.deinit();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var c = Chat.init(gpa, std.testing.io, &eng, &out.writer, false);
+    var c = Chat.init(gpa, std.testing.io, .{ .local = &eng }, &out.writer, false);
     defer c.deinit();
     try std.testing.expect(try c.line("/temp 0"));
     for ([_]usize{ 1, 4 }) |at| {
@@ -155,4 +156,111 @@ test "Ctrl+C during a speculative reply ends it normally" {
         try std.testing.expectEqual(@as(?@import("convo.zig").Role, .assistant), if (c.convo.last()) |m| m.role else null);
     }
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "error") == null);
+}
+
+test "Ctrl+C in a long prefill stops the turn; the next one goes on from the chunks read" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.st.prefill_chunk = 4;
+    var tok = try tinyTokenizer(arena_state.allocator());
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 8 };
+    defer eng.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var c = Chat.init(gpa, std.testing.io, .{ .local = &eng }, &out.writer, false);
+    defer c.deinit();
+    try std.testing.expect(try c.line("/think off"));
+    var stop: Stopper = .{ .at = 1 };
+    c.disp.poll = .{ .ctx = &stop, .f = Stopper.f };
+    try std.testing.expect(try c.line("a prompt that takes several chunks"));
+    c.disp.poll = null;
+    try std.testing.expect(eng.last.interrupted);
+    try std.testing.expectEqual(@as(usize, 0), eng.last.tokens);
+    try std.testing.expect(session.history.items.len >= 4);
+    try std.testing.expect(try c.line("go on"));
+    try std.testing.expect(!eng.last.interrupted);
+    try std.testing.expect(eng.last.reused >= 4);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "error") == null);
+}
+
+test "zn chat saves to the conversation store; /history and resume continue one" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    var tok = try tinyTokenizer(arena);
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 6 };
+    defer eng.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store: Store = .{ .io = io, .dir = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/conv", .{tmp.sub_path}) };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    var c = Chat.init(gpa, io, .{ .local = &eng }, &out.writer, false);
+    c.store = &store;
+    try std.testing.expect(try c.line("/system be brief"));
+    try std.testing.expect(try c.line("/think off"));
+    try std.testing.expect(try c.line("hello giraffe"));
+    try std.testing.expect(try c.line("tell me more"));
+    const id = try arena.dupe(u8, c.conv_id.?);
+    const before = try c.convo.toJson(gpa);
+    defer gpa.free(before);
+    try std.testing.expect(try c.line("/clear"));
+    try std.testing.expect(try c.line("another topic"));
+    c.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), (try store.list(arena, "")).len);
+    try std.testing.expectEqualStrings("hello giraffe", (try store.list(arena, "giraffe"))[0].title);
+
+    // what the server stored on a message (tool steps, stats) survives zn chat going on
+    {
+        var c0 = try store.load(gpa, id);
+        defer c0.deinit();
+        var last = c0.msgs.items[c0.msgs.items.len - 1];
+        try last.object.put(c0.a(), "tools", try std.json.parseFromSliceLeaky(std.json.Value, c0.a(), "[{\"id\":\"t1\",\"name\":\"web_search\"}]", .{}));
+        try store.putMsg(arena, id, last);
+    }
+
+    // a new session resumes it by id (as --resume ID); the conversation comes back whole
+    var d = Chat.init(gpa, io, .{ .local = &eng }, &out.writer, false);
+    defer d.deinit();
+    d.store = &store;
+    try @import("saved.zig").resumeFrom(&d, id);
+    const after = try d.convo.toJson(gpa);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    try std.testing.expect(try d.line("one more"));
+    {
+        var c1 = try store.load(gpa, id);
+        defer c1.deinit();
+        try std.testing.expectEqual(@as(usize, 7), c1.msgs.items.len);
+        try std.testing.expect(c1.msgs.items[4].object.get("tools") != null);
+    }
+    try std.testing.expect(try d.line("/history"));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "2. another topic") != null);
+    try std.testing.expect(try d.line("/history 2"));
+    try std.testing.expectEqualStrings("another topic", d.convo.msgs.items[0].content);
+    try std.testing.expect(try d.line("and more"));
+    try std.testing.expect(try d.line("/undo"));
+    var e = try store.load(gpa, d.conv_id.?);
+    defer e.deinit();
+    try std.testing.expectEqual(@as(usize, 3), e.msgs.items.len); // the system prompt too
+    try std.testing.expectEqual(@as(usize, 2), (try store.list(arena, "")).len);
 }

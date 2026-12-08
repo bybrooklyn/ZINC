@@ -3,11 +3,19 @@ const model_zig = @import("model.zig");
 const spec = @import("spec.zig");
 const sampler = @import("../tok/sampler.zig");
 const Snapshot = @import("snapshot.zig").Snapshot;
+const gdn_round = @import("gdn_round.zig");
+const ttft = @import("ttft.zig");
 const disk_cache = @import("disk_cache.zig");
 const prefill = @import("prefill.zig");
 const verify_dev = @import("verify_dev.zig");
+const Gpu = @import("gpu.zig").Gpu;
 const Constraint = @import("../tok/grammar_constraint.zig").Constraint;
+const Tokenizer = @import("../tok/bpe.zig").Tokenizer;
 const constrained = @import("constrained.zig");
+const prefix_cache = @import("prefix_cache.zig");
+const PrefixCache = prefix_cache.Cache;
+const kv_room = @import("kv_room.zig");
+const ConvStore = @import("conv_store.zig").Store;
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -21,6 +29,13 @@ pub const Session = struct {
         last_ns: u64 = 0,
         prompt_ns: u64 = 0,
         work_ns: u64 = 0,
+        /// When the request came (the caller's clock, Session.monoNs): total time.
+        begin_ns: u64 = 0,
+
+        /// Time to the first token, or null before it (or without a begin).
+        pub fn ttftNs(self: GenerationUsage) ?u64 {
+            return if (self.begin_ns == 0 or self.tokens == 0) null else self.first_ns -| self.begin_ns;
+        }
 
         fn record(self: *GenerationUsage, now: u64) void {
             if (self.tokens == 0) self.first_ns = now;
@@ -47,7 +62,12 @@ pub const Session = struct {
     output: ?model_zig.RestrictedOutput = null,
     /// The request's grammar (JSON, schema, tool calls), set and cleared by the caller.
     constraint: ?*Constraint = null,
-    max_context: usize = 32768,
+    /// The request's stop strings, set and cleared by the caller: the scheduler ends a
+    /// stream at a match before feeding past it (on_token still cuts the text).
+    stops: struct { tok: ?*const Tokenizer = null, list: []const []const u8 = &.{} } = .{},
+    max_context: usize = 1 << 20,
+    /// The KV codec a new conversation starts in (kv_room may switch one to NVFP4).
+    kv_base: @import("state.zig").KvCodec = .bf16,
     tokens_generated: u64 = 0,
     /// The last reply stopped because it reached max_tokens (or the context), not on its own.
     truncated: bool = false,
@@ -58,6 +78,7 @@ pub const Session = struct {
     speculative: ?spec.Options = null,
     lookup: ?spec.Lookup = null,
     spec_stats: spec.Stats = .{},
+    spec_depth: spec.Depth = .{}, // the conversation's (Options.adapt)
     /// CLI-only timing, enabled after the initial sample.
     decode_profile: ?*model_zig.DecodeProfile = null,
     prefix_reuses: u64 = 0,
@@ -65,17 +86,37 @@ pub const Session = struct {
     /// The state at the end of the last prompt, and that prompt: the next request usually
     /// repeats it and adds a reply and a tool result, re-rendered a little differently.
     snap: ?Snapshot = null,
+    /// Host rounds through the GDN layers (gdn_round), made on the first.
+    gdn_rd: ?gdn_round.Round = null,
     /// Long prompts' end states are also kept on disk here (serve sets it), so a restart
     /// or a new agent launch with the same system prompt skips that prefill.
     disk: ?struct { io: std.Io, dir: []const u8, variant: u64 } = null,
     disk_loads: u64 = 0,
+    /// Saved conversations (serve and chat set it): saveConv files the end-of-prompt state,
+    /// reuse restores the longest one a prompt extends when memory has less.
+    conv: ?*ConvStore = null,
+    conv_saved: usize = 0, // snap_tokens.len when last saved (0: not saved)
+    conv_loads: u64 = 0,
+    /// The last restore from `conv`: its tokens and time (0 when there was none).
+    restored_tokens: usize = 0,
+    restore_ns: u64 = 0,
     snap_tokens: std.ArrayList(u32) = .empty,
     /// The next prompt's images (set before generate, cleared by it): where each starts in
     /// the prompt, its merged-patch grid, its encoder output and a hash of its bytes.
     images: []const Image = &.{},
+    /// Prompt prefixes' states shared by every slot (server/scheduler.zig).
+    prefixes: ?*PrefixCache = null,
+    /// <|im_start|>: chat prompts leave entries there at their system turns' ends.
+    turn: ?u32 = null,
+    runner: ?Runner = null,
     /// Hashes of the images in the state, in order (st.spans): pad tokens are the same for
     /// every image, so reuse also needs the images to match.
     img_hashes: std.ArrayList(u64) = .empty,
+
+    /// A monotonic clock usable without a session (GenerationUsage.begin_ns).
+    pub fn monoNs() u64 {
+        return @intCast(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake).nanoseconds);
+    }
 
     fn generationNow(self: *const Session) u64 {
         const io = if (self.st.pool) |pool| pool.io else std.Io.Threaded.global_single_threaded.io();
@@ -86,11 +127,12 @@ pub const Session = struct {
         var st = try model_zig.State.init(gpa, model);
         st.pool = pool;
         st.prefetch = pool != null;
-        return .{ .model = model, .st = st, .gpa = gpa };
+        return .{ .model = model, .st = st, .gpa = gpa, .kv_base = st.kv_codec };
     }
 
     pub fn deinit(self: *Session) void {
         if (self.snap) |*sn| sn.deinit();
+        if (self.gdn_rd) |*r| r.deinit();
         self.snap_tokens.deinit(self.gpa);
         if (self.lookup) |*lookup| lookup.deinit();
         self.history.deinit(self.gpa);
@@ -98,13 +140,68 @@ pub const Session = struct {
         self.st.deinit();
     }
 
-    fn forget(self: *Session) void {
+    pub fn forget(self: *Session) void {
         self.st.reset(self.model);
+        self.st.kv_codec = self.kv_base;
         self.history.clearRetainingCapacity();
         self.snap_tokens.clearRetainingCapacity(); // the caches it pointed into are gone
         if (self.snap) |*sn| sn.release(); // and its KV pages with them
         self.img_hashes.clearRetainingCapacity();
         self.reused_tokens = 0;
+        self.conv_saved = 0;
+    }
+
+    /// File the end-of-prompt state in `conv` unless it is there already (an idle,
+    /// evicted or shut-down conversation; the state must be on the host).
+    pub fn saveConv(self: *Session) void {
+        if (!self.convPending()) return;
+        const n = self.snap_tokens.items.len;
+        // failed: not tried again for this state (cut short by a stop: still pending)
+        self.conv.?.save(&self.snap.?, self.snap_tokens.items) catch |e| if (e == error.Interrupted) return;
+        self.conv_saved = n;
+    }
+
+    /// Whether saveConv has a state to file.
+    pub fn convPending(self: *const Session) bool {
+        const cs = self.conv orelse return false;
+        const sn = if (self.snap) |*x| x else return false;
+        const n = self.snap_tokens.items.len;
+        return n >= cs.min_tokens and n != self.conv_saved and n == sn.pos and sn.spans_len == 0 and !sn.kv_f32;
+    }
+
+    /// Restore from `conv` if it holds more of `prompt` than `have` tokens by a margin.
+    /// wiped: a load failed after the state was forgotten (nothing in memory is left).
+    fn convRestore(self: *Session, prompt: []const u32, have: usize) enum { no, yes, wiped } {
+        const cs = self.conv orelse return .no;
+        const gain = 256; // less is quicker to prefill than to read
+        if (prompt.len < have + gain) return .no;
+        // either codec: kv_room may have switched the saved conversation to NVFP4
+        var codec = self.kv_base;
+        var best: ?@import("conv_store.zig").Entry = null;
+        for ([_]@TypeOf(codec){ self.kv_base, if (self.kv_base == .bf16) .nvfp4 else .bf16 }) |k| {
+            const x = cs.match(prompt, k) orelse continue;
+            if (best == null or x.n > best.?.n) {
+                best = x;
+                codec = k;
+            }
+        }
+        const e = best orelse return .no;
+        if (e.n < have + gain or (self.images.len > 0 and self.images[0].start < e.n)) return .no;
+        const t0 = self.generationNow();
+        self.forget();
+        self.st.kv_codec = codec; // the file's (forget went back to kv_base)
+        const n = cs.load(&self.st, prompt, e) orelse {
+            self.forget(); // a file that failed halfway may have touched the state
+            return .wiped;
+        };
+        self.history.appendSlice(self.gpa, prompt[0..n]) catch {
+            self.forget();
+            return .wiped;
+        };
+        self.restore_ns = self.generationNow() - t0;
+        self.restored_tokens = n;
+        self.conv_loads += 1;
+        return .yes;
     }
 
     /// Whether the state's images match the prompt's images that start before `upto`.
@@ -118,38 +215,48 @@ pub const Session = struct {
         return n == self.st.spans.items.len or (n < self.st.spans.items.len and self.st.spans.items[n].start >= upto);
     }
 
+    pub fn lcp(a: []const u32, b: []const u32) usize {
+        const n = @min(a.len, b.len);
+        for (0..n) |i| if (a[i] != b[i]) return i;
+        return n;
+    }
+
     fn extends(prefix: []const u32, prompt: []const u32) bool {
         return prefix.len > 0 and prefix.len < prompt.len and std.mem.eql(u32, prefix, prompt[0..prefix.len]);
     }
 
-    /// Feed `prompt`, then sample up to `max_tokens`, calling `on_token` for each.
-    /// Stops at `stop_id` or the model's EOS; neither is reported.
-    pub fn generateStream(
-        self: *Session,
-        alloc: std.mem.Allocator,
-        prompt: []const u32,
-        max_tokens: usize,
-        stop_id: ?u32,
-        params: sampler.SampleParams,
-        ctx: anytype,
-        comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
-    ) !usize {
-        if (prompt.len == 0) return error.EmptyPrompt;
-        if (prompt.len >= self.max_context) return error.ContextTooLong;
-        // prefill runs on the CPU state; the device step is for decode only (set below)
-        const saved_dev = self.st.dev;
-        self.st.dev = null;
-        defer self.st.dev = saved_dev;
-        var keep = false; // a client that left mid-prefill keeps the chunks already done
-        errdefer if (!keep) self.forget();
-
+    /// Where `prompt` starts after reusing this state, its snapshot, the shared prefix
+    /// cache or the disk cache (the rest is to prefill); the prompt's new images go into
+    /// the state. kept: the state is the last one, or the snapshot's (not rebuilt).
+    pub fn reuse(self: *Session, prompt: []const u32) !struct { start: usize, kept: bool } {
         const images = self.images;
-        defer self.images = &.{};
         var start: usize = 0;
-        var kept = true; // the state is the last one, or the snapshot's: not rebuilt
-        if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) {
+        var kept = true;
+        var own = if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) self.history.items.len else 0;
+        // not one a switched conversation left (kv_room): this one starts in its own codec
+        const shared = if (self.prefixes) |pc| (if (pc.match(prompt, images)) |e| (if (e.snap.codec == self.kv_base) e else null) else null) else null;
+        var snap_len = if (self.snap != null and extends(self.snap_tokens.items, prompt)) self.snap_tokens.items.len else 0;
+        self.restored_tokens = 0;
+        self.restore_ns = 0;
+        const conv = self.convRestore(prompt, @max(own, snap_len, if (shared) |x| x.len else 0));
+        if (conv == .wiped) { // only the shared prefixes and the disk cache are left
+            own = 0;
+            snap_len = 0;
+        }
+        if (conv == .yes) {
             start = self.history.items.len;
-        } else if (self.snap != null and extends(self.snap_tokens.items, prompt) and blk: {
+            kept = false;
+        } else if (own > 0 and (shared == null or shared.?.len <= own)) {
+            start = own;
+        } else if (shared != null and shared.?.len > snap_len) {
+            try shared.?.snap.restore(&self.st);
+            self.img_hashes.clearRetainingCapacity();
+            self.history.clearRetainingCapacity();
+            try self.history.appendSlice(self.gpa, prompt[0..shared.?.len]);
+            start = shared.?.len;
+            kept = false;
+            self.prefixes.?.hit(shared.?);
+        } else if (snap_len > 0 and blk: {
             try self.snap.?.restore(&self.st);
             self.img_hashes.shrinkRetainingCapacity(self.st.spans.items.len);
             break :blk self.imagesMatch(self.snap_tokens.items.len);
@@ -178,6 +285,120 @@ pub const Session = struct {
             try self.st.addImage(img.start, img.h, img.w, img.emb);
             try self.img_hashes.append(self.gpa, img.hash);
         }
+        return .{ .start = start, .kept = kept };
+    }
+
+    /// Prefill prompt[start..], leaving prefix-cache entries at its marks on the way.
+    fn prefillMarked(self: *Session, prompt: []const u32, start: usize, part: usize, sink: ?prefill.Sink) !?[]const f32 {
+        var at = start;
+        for (self.marks(prompt, start, part)) |mk| if (mk > at) {
+            _ = try self.model.prefillFed(&self.st, prompt[at..mk], false, self.output, sink);
+            self.share(prompt);
+            at = mk;
+        };
+        return self.model.prefillFed(&self.st, prompt[at..], true, self.output, sink);
+    }
+
+    /// How much of `prompt` this state's last prompt or history shares (before reuse).
+    pub fn near(self: *const Session, prompt: []const u32) usize {
+        return @max(lcp(self.history.items, prompt), lcp(self.snap_tokens.items, prompt));
+    }
+
+    /// Where prompt[from..] leaves prefix-cache entries, ascending (0: unused): the system
+    /// turns' ends (turn) and `part`, where it parts from another conversation.
+    pub fn marks(self: *const Session, prompt: []const u32, from: usize, part: usize) [3]usize {
+        const pc = self.prefixes orelse return @splat(0);
+        const tm = if (self.turn) |t| prefix_cache.turnMarks(prompt, t) else [2]usize{ 0, 0 };
+        var m = [3]usize{ part, tm[0], tm[1] };
+        for (&m) |*x| {
+            const img = self.images.len > 0 and self.images[0].start < x.*;
+            if (x.* <= from or x.* < pc.min_len or x.* >= prompt.len or img) x.* = 0;
+        }
+        std.mem.sort(usize, &m, {}, std.sort.asc(usize));
+        return m;
+    }
+
+    /// File the state as the end of prompt[0..pos] (not one kv_room switched to NVFP4).
+    pub fn share(self: *Session, prompt: []const u32) void {
+        if (self.st.kv_codec == self.kv_base) self.prefixes.?.put(&self.st, prompt[0..self.st.pos]) catch {};
+    }
+
+    /// Room in RAM for the prompt's and the reply's KV (after reuse, before prefill): keep
+    /// the codec, switch this conversation to NVFP4, or error.ContextTooLargeForMemory.
+    pub fn room(self: *Session, prompt_len: usize, max_tokens: usize) !void {
+        const total = @min(self.max_context, prompt_len +| @min(max_tokens, kv_room.reply_horizon));
+        if (try kv_room.check(self.model, &self.st, total) == .keep) return;
+        // the snapshot shares the BF16 pages: drop it so they go back
+        if (self.snap) |*sn| sn.release();
+        self.snap_tokens.clearRetainingCapacity();
+        try kv_room.toNvfp4(&self.st, self.model);
+    }
+
+    /// After prefilling prompt[start..]: the history, the end-of-prompt snapshot and, after
+    /// real work, the disk cache.
+    pub fn endPrompt(self: *Session, prompt: []const u32, start: usize) !void {
+        try self.history.appendSlice(self.gpa, prompt[start..]);
+        if (self.snap == null) self.snap = try Snapshot.init(self.gpa, &self.st);
+        try self.snap.?.save(&self.st);
+        self.snap_tokens.clearRetainingCapacity();
+        try self.snap_tokens.appendSlice(self.gpa, prompt);
+        self.conv_saved = 0;
+        // only after real work: a routine turn that added a little should not rewrite 300 MB
+        if (self.disk) |d| {
+            if (prompt.len - start >= 1024) disk_cache.save(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch {};
+        }
+    }
+
+    /// A Session whose generateStream runs elsewhere (server/scheduler.zig): it carries a
+    /// request's settings and results; its state is never made (only st.chunk_hook is set).
+    pub fn front(gpa: std.mem.Allocator, model: *const model_zig.Model, runner: Runner, max_context: usize) Session {
+        var s: Session = .{ .model = model, .st = undefined, .gpa = gpa, .runner = runner, .max_context = max_context };
+        s.st.chunk_hook = null;
+        return s;
+    }
+
+    pub const Runner = struct {
+        ctx: *anyopaque,
+        f: *const fn (ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, params: sampler.SampleParams, cb_ctx: *anyopaque, cb: *const fn (*anyopaque, u32) anyerror!void) anyerror!usize,
+    };
+
+    /// Feed `prompt`, then sample up to `max_tokens`, calling `on_token` for each.
+    /// Stops at `stop_id` or the model's EOS; neither is reported.
+    pub fn generateStream(
+        self: *Session,
+        alloc: std.mem.Allocator,
+        prompt: []const u32,
+        max_tokens: usize,
+        stop_id: ?u32,
+        params: sampler.SampleParams,
+        ctx: anytype,
+        comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
+    ) !usize {
+        if (self.runner) |r| {
+            const Erased = struct {
+                fn cb(p: *anyopaque, id: u32) anyerror!void {
+                    return on_token(@ptrCast(@alignCast(p)), id);
+                }
+            };
+            return r.f(r.ctx, self, alloc, prompt, max_tokens, stop_id, params, @ptrCast(@constCast(ctx)), Erased.cb);
+        }
+        if (prompt.len == 0) return error.EmptyPrompt;
+        if (prompt.len >= self.max_context) return error.ContextTooLong;
+        ttft.ensure();
+        const lookup_start = ttft.now();
+        // prefill runs on the CPU state; the device step is for decode only (set below)
+        const saved_dev = self.st.dev;
+        self.st.dev = null;
+        defer self.st.dev = saved_dev;
+        var keep = false; // a client that left mid-prefill keeps the chunks already done
+        errdefer if (!keep) self.forget();
+
+        defer self.images = &.{};
+        const part = if (self.prefixes != null) self.near(prompt) else 0;
+        const r = try self.reuse(prompt);
+        const start = r.start;
+        const kept = r.kept;
+        try self.room(prompt.len, max_tokens);
 
         const options = self.specOptions();
         const drafter = if (options) |o| o.drafter else null;
@@ -189,8 +410,10 @@ pub const Session = struct {
         }
         if (options) |o| if (o.alt) |a| if (a.prompt) |begin| begin(a.ctx, prompt[0..start], kept);
         const pos0 = self.st.pos;
+        ttft.add(.lookup, lookup_start);
+        ttft.note(prompt.len - start, start, 0, "");
         const prompt_start = self.usageNow();
-        var logits = (self.model.prefillFed(&self.st, prompt[start..], true, self.output, sink) catch |e| {
+        var logits = (self.prefillMarked(prompt, start, part, sink) catch |e| {
             if (e == error.ClientDisconnected or e == error.SocketWriteFailed) {
                 // every finished chunk left a consistent state: keep it, so the client's retry
                 // (agents retry long requests) resumes instead of starting over
@@ -206,24 +429,20 @@ pub const Session = struct {
             return e;
         }).?;
         if (self.generation_usage) |usage| usage.prompt_ns = self.generationNow() - prompt_start;
-        try self.history.appendSlice(self.gpa, prompt[start..]);
-        if (self.snap == null) self.snap = try Snapshot.init(self.gpa, &self.st);
-        try self.snap.?.save(&self.st);
+        const snap_start = ttft.now();
+        try self.endPrompt(prompt, start);
         if (drafter) |d| if (d.mark) |m| m(d.ctx);
-        self.snap_tokens.clearRetainingCapacity();
-        try self.snap_tokens.appendSlice(self.gpa, prompt);
-        // only after real work: a routine turn that added a little should not rewrite 300 MB
-        if (self.disk) |d| {
-            if (prompt.len - start >= 1024) disk_cache.save(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch {};
-        }
 
+        ttft.add(.snapshot, snap_start);
         // decode on the GPU-resident trunk: its GDN state goes over now and comes back after.
         // Speculation verifies there too (verify_dev.zig), unless traced, calibrating or
         // ZINC_HOST_VERIFY=1 (the host batch, for A/B).
         const host_verify = self.st.trace != null or self.st.calib != null or std.c.getenv("ZINC_HOST_VERIFY") != null;
         const dev = if (options == null or !host_verify) saved_dev else null;
         self.st.dev = dev;
+        const push_start = ttft.now();
         if (dev) |d| try d.push(&self.st);
+        ttft.add(.push, push_start);
         defer if (dev) |d| d.pull(&self.st) catch {};
         defer self.st.decode_profile = null;
         const budget = @min(max_tokens, self.max_context - prompt.len);
@@ -252,6 +471,7 @@ pub const Session = struct {
                 if (next == s) break;
             }
             self.recordWork(work_start);
+            ttft.report();
             on_token(ctx, next) catch |e| {
                 if (e == error.StopSequence) break; // the client's stop string: a normal end
                 return e;
@@ -333,9 +553,9 @@ pub const Session = struct {
         var cap = @min(depth, budget - 2);
         if (self.st.dev != null) cap = @min(cap, verify_dev.Verify.maxTokens(&self.st) - 1);
         const V = self.model.cfg.vocab_size;
-        // a second drafter's branch (greedy, on the device trunk): room for two paths
+        // a second drafter's branch (on the device trunk): room for two paths
         // a grammar constraint advances while walking, so one path only
-        const tree = options.alt != null and params.temperature == 0 and self.st.dev != null and self.constraint == null;
+        const tree = options.alt != null and self.st.dev != null and self.constraint == null and spec.treeAt(params.temperature);
         const paths: usize = if (tree) 2 else 1;
         const tokens = try alloc.alloc(u32, cap + 2);
         defer alloc.free(tokens);
@@ -354,6 +574,7 @@ pub const Session = struct {
         var snapshot: ?Snapshot = null;
         defer if (snapshot) |*snap| snap.deinit();
 
+        ttft.report();
         on_token(ctx, last) catch |e| {
             if (e == error.StopSequence) return 0; // the caller's stop: a normal end
             return e;
@@ -370,14 +591,20 @@ pub const Session = struct {
             try self.history.ensureUnusedCapacity(self.gpa, out.len + 1);
             self.history.appendAssumeCapacity(last);
             var propose_ns: u64 = 0;
+            var draft_ns: u64 = 0; // (always timed: Depth reads it)
             const forced = if (self.constraint) |c| c.forced() else &.{};
             const proposed = if (forced.len > 0 and out.len > 0) blk: {
                 const n = @min(forced.len, out.len); // the grammar's forced run: drafts that hold
                 @memcpy(out[0..n], forced[0..n]);
                 break :blk n;
             } else if (out.len > 0 and gate.paused == 0) blk: {
+                const most = @min(out.len, options.max_draft);
+                const want = if (options.adapt) self.spec_depth.pick(most) else most;
+                if (want == 0) break :blk 0;
                 const clock = HeadClock.start(self);
-                const count = options.drafter.propose(options.drafter.ctx, self.history.items, out[0..@min(out.len, options.max_draft)]);
+                const t0 = Gpu.now();
+                const count = options.drafter.propose(options.drafter.ctx, self.history.items, out[0..want]);
+                draft_ns = Gpu.now() - t0;
                 propose_ns = clock.stop(self);
                 break :blk count;
             } else 0;
@@ -406,7 +633,11 @@ pub const Session = struct {
                 alt = &.{};
             }
             tokens[0] = last;
+            const verify_start = Gpu.now();
             const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot, alt, nodes);
+            // a round's rows as verified (drafts dropped for want of room: a plain step)
+            const rows_n = if (!round.verified_draft) 1 else if (round.tree) k + alt.len + 2 else k + 1;
+            const verify_ns = Gpu.now() - verify_start;
             // each drafter scored by how many of its own drafts lead what came out
             const emitted = tokens[1 .. round.consumed + 1];
             const own_accepted = leading(own, emitted);
@@ -414,11 +645,14 @@ pub const Session = struct {
             // All output IDs from one verification round become available together.
             const generated_at = if (self.generation_usage != null) self.generationNow() else 0;
             self.history.appendSliceAssumeCapacity(tokens[0..round.consumed]);
+            const feed_start = Gpu.now();
             if (d.accept) |accept| {
                 const clock = HeadClock.start(self);
                 accept(d.ctx, tokens[0..round.consumed], rows[0 .. round.consumed * self.st.streams.len]);
                 _ = clock.stop(self);
             }
+            // the head's feed is part of a round's time (plain rounds feed it too)
+            if (options.adapt) self.spec_depth.timed(rows_n, verify_ns + (Gpu.now() - feed_start), draft_ns, proposed);
             if (self.st.decode_profile) |profile| {
                 const timing = if (round.verified_draft) &self.spec_stats.draft else &self.spec_stats.no_draft;
                 timing.total_ns += self.decodeElapsed(round_start);
@@ -433,7 +667,8 @@ pub const Session = struct {
             self.spec_stats.accepted += own_accepted;
             if (proposed > 0) {
                 if (d.observe) |observe| observe(d.ctx, own_accepted, proposed);
-                gate.score(options, own_accepted, proposed);
+                // a grammar's forced run holds by construction: not the drafter's to score
+                if (!options.adapt) gate.score(options, own_accepted, proposed) else if (round.verified_draft and forced.len == 0) self.spec_depth.observe(own_accepted, proposed);
             }
             if (self.generation_usage) |usage| usage.work_ns += self.generationNow() - work_start;
             for (tokens[1 .. round.consumed + 1]) |token| {
@@ -475,13 +710,20 @@ pub const Session = struct {
         return self.st.decodeNow() - start;
     }
 
-    const Round = struct { consumed: usize, accepted: usize, sample_ns: u64, verified_draft: bool, tree: bool = false, alt_won: bool = false, alt_accepted: usize = 0 };
+    const Round = struct { consumed: usize, accepted: usize, sample_ns: u64, verified_draft: bool, tree: bool = false, alt_won: bool = false };
 
     /// A path's verification: the drafts after its root accepted while they match the
     /// samples (or up to a stop); position is the row of the next sample.
     const Walk = struct { position: usize, accepted: usize, next: u32, ns: u64 };
 
-    fn walk(self: *Session, alloc: std.mem.Allocator, params: sampler.SampleParams, stop_id: ?u32, path: []const u32, lg: []f32) !Walk {
+    /// Greedy rounds on the device can bring back each row's argmax instead of the rows
+    /// (nothing else reads them then); ZINC_ROUND_ROWS=1 keeps the rows (A/B).
+    fn greedyRounds(self: *const Session, params: sampler.SampleParams) bool {
+        return params.temperature <= 0 and self.constraint == null and self.output == null and std.c.getenv("ZINC_ROUND_ROWS") == null;
+    }
+
+    /// walk, where ids (if set) are the rows' argmaxes (what greedy sampling picks).
+    fn walk(self: *Session, alloc: std.mem.Allocator, params: sampler.SampleParams, stop_id: ?u32, path: []const u32, lg: []f32, ids: ?[]const u32) !Walk {
         const V = self.model.cfg.vocab_size;
         var w: Walk = .{ .position = 0, .accepted = 0, .next = 0, .ns = 0 };
         w.next = while (true) : (w.position += 1) {
@@ -489,7 +731,7 @@ pub const Session = struct {
             const start = self.st.decodeNow();
             const row = lg[w.position * V ..][0..V];
             if (self.constraint) |c| if (c.apply(row, null) == 0) break stop_id orelse self.model.cfg.eos_token_id;
-            const chosen = try self.sampleVerified(alloc, row, params, draft);
+            const chosen = if (ids) |g| g[w.position] else try self.sampleVerified(alloc, row, params, draft);
             if (self.constraint) |c| c.advance(chosen);
             w.ns += self.decodeElapsed(start);
             if (chosen != draft) break chosen;
@@ -497,6 +739,32 @@ pub const Session = struct {
             if (self.isStop(chosen, stop_id)) break chosen;
         };
         return w;
+    }
+
+    /// walk over a two-branch tree (nodes[0..la], then the second branch): one sample a
+    /// position from a live branch's row (both share the prefix), each branch whose draft it
+    /// is followed on. Exact at any temperature: the drafts are point masses. b: the second
+    /// branch is the one kept (the first on a tie).
+    fn walkTree(self: *Session, alloc: std.mem.Allocator, params: sampler.SampleParams, stop_id: ?u32, nodes: []const u32, la: usize, lg: []f32, ids: ?[]const u32) !struct { w: Walk, b: bool } {
+        const V = self.model.cfg.vocab_size;
+        const lb = nodes.len - la;
+        var w: Walk = .{ .position = 0, .accepted = 0, .next = 0, .ns = 0 };
+        var on = [2]bool{ true, true };
+        w.next = while (true) : (w.position += 1) {
+            const p = w.position;
+            const da: ?u32 = if (on[0] and p + 1 < la) nodes[p + 1] else null;
+            const db: ?u32 = if (on[1] and p + 1 < lb) nodes[la + p + 1] else null;
+            const r = if (on[0]) p else la + p;
+            const start = self.st.decodeNow();
+            const chosen = if (ids) |g| g[r] else try self.sampleVerified(alloc, lg[r * V ..][0..V], params, da orelse db);
+            w.ns += self.decodeElapsed(start);
+            const next = [2]bool{ da != null and da.? == chosen, db != null and db.? == chosen };
+            if (!next[0] and !next[1]) break chosen;
+            on = next;
+            w.accepted += 1;
+            if (self.isStop(chosen, stop_id)) break chosen;
+        };
+        return .{ .w = w, .b = !on[0] };
     }
 
     /// Time and GPU round trips spent in the drafter (spec_stats.head_*).
@@ -543,8 +811,8 @@ pub const Session = struct {
         const V = self.model.cfg.vocab_size;
         const W = self.st.streams.len;
         const dev = self.st.dev;
-        // greedy with a second drafter's branch: both verified in one round (a tree)
-        if (dev != null and k_in > 0 and alt.len > 0 and params.temperature == 0) {
+        // a second drafter's branch: both verified in one round (a tree)
+        if (dev != null and k_in > 0 and alt.len > 0 and spec.treeAt(params.temperature)) {
             if (try self.verifyTree(alloc, params, stop_id, tokens, k_in, logits, rows, alt, nodes)) |r| return r;
         }
         // no VRAM for a round's buffers: the drafts go unverified, a plain step instead
@@ -561,6 +829,8 @@ pub const Session = struct {
                 self.spec_stats.plain_ns += self.decodeElapsed(start);
             } else {
                 const start = self.st.decodeNow();
+                d.greedy_rounds = self.greedyRounds(params);
+                defer d.greedy_rounds = false;
                 try verify_dev.run(self.model, &self.st, d, tokens[0 .. k + 1], &.{k + 1}, logits[0 .. (k + 1) * V], streams);
                 const ns = self.decodeElapsed(start);
                 self.spec_stats.device_verify_ns += ns;
@@ -573,20 +843,26 @@ pub const Session = struct {
             // Save one copy of the recurrent buffers per batch. On rejection,
             // restore them and truncate the append-only caches, then run one
             // headless replay.
+            // Without ZINC_GDN_SNAP the GDN state is not copied: the round leaves it as it
+            // was (gdn_round), and keeping every row commits them; a cut back's replay
+            // starts from it.
             if (k > 0) {
-                if (snapshot.* == null) snapshot.* = try Snapshot.init(self.gpa, &self.st);
+                if (snapshot.* == null) snapshot.* = try Snapshot.initGdn(self.gpa, &self.st, gdn_round.old());
                 const start = self.st.decodeNow();
                 try snapshot.*.?.save(&self.st);
                 self.spec_stats.save_ns += self.decodeElapsed(start);
                 if (self.st.decode_profile != null) self.spec_stats.save_bytes += snapshot.*.?.copy_bytes;
+                if (!snapshot.*.?.gdn) try gdn_round.beginChain(&self.gdn_rd, self.gpa, self.model, &self.st, k + 1);
             }
+            defer self.st.gdn_round = null;
             const start = self.st.decodeNow();
             try self.model.decodeBatchStreams(&self.st, tokens[0 .. k + 1], logits[0 .. (k + 1) * V], streams);
             const ns = self.decodeElapsed(start);
             if (k > 0) self.spec_stats.verify_ns += ns else self.spec_stats.plain_ns += ns;
         }
 
-        const w = try self.walk(alloc, params, stop_id, tokens[0 .. k + 1], logits);
+        const gids = if (dev != null and k > 0 and self.greedyRounds(params)) verify_dev.ids(dev.?) else null;
+        const w = try self.walk(alloc, params, stop_id, tokens[0 .. k + 1], logits, gids);
         const accepted = w.accepted;
         const position = w.position;
         const sample_ns = w.ns;
@@ -612,15 +888,19 @@ pub const Session = struct {
             const replay_start = self.st.decodeNow();
             try self.model.decodeBatch(&self.st, tokens[0..consumed], null);
             if (self.st.decode_profile != null) self.spec_stats.replay_ns += self.decodeElapsed(replay_start);
+        } else if (k > 0 and !snapshot.*.?.gdn) {
+            const start = self.st.decodeNow();
+            gdn_round.commitChain(&self.gdn_rd.?, self.model, &self.st, consumed);
+            if (self.st.decode_profile != null) self.spec_stats.replay_ns += self.decodeElapsed(start);
         }
-        if (self.output == null) @memcpy(self.st.logits, logits[position * V ..][0..V]);
+        if (gids != null) try verify_dev.rowTo(dev.?, position, self.st.logits) else if (self.output == null) @memcpy(self.st.logits, logits[position * V ..][0..V]);
         tokens[consumed] = next;
         return .{ .consumed = consumed, .accepted = accepted, .sample_ns = sample_ns, .verified_draft = k > 0 };
     }
 
     /// Two branches from the pending token, tokens[0..k+1] and [tokens[0], alt...], in one
-    /// device round; the one accepting more is kept (the first on a tie), written back into
-    /// tokens and rows. Null: no room for it (the caller verifies the first branch alone).
+    /// device round, walked together (walkTree); the kept one is written back into tokens
+    /// and rows. Null: no room for it (the caller verifies the first branch alone).
     fn verifyTree(self: *Session, alloc: std.mem.Allocator, params: sampler.SampleParams, stop_id: ?u32, tokens: []u32, k: usize, logits: []f32, rows: []f32, alt: []const u32, nodes: []u32) !?Round {
         const V = self.model.cfg.vocab_size;
         const W = self.st.streams.len;
@@ -634,15 +914,18 @@ pub const Session = struct {
         nodes[la] = tokens[0];
         @memcpy(nodes[la + 1 ..][0..alt.len], alt);
         const start = self.st.decodeNow();
+        const greedy = self.greedyRounds(params);
+        d.greedy_rounds = greedy;
+        defer d.greedy_rounds = false;
         verify_dev.run(self.model, &self.st, d, nodes[0..n], &.{ la, lb }, logits[0 .. n * V], if (rows.len > 0) rows[0 .. n * W] else null) catch |e| {
             if (e == error.TreeUnsupported) return null;
             return e;
         };
         self.spec_stats.device_verify_ns += self.decodeElapsed(start);
-        const wa = try self.walk(alloc, params, stop_id, nodes[0..la], logits);
-        const wb = try self.walk(alloc, params, stop_id, nodes[la..n], logits[la * V ..]);
-        const b_wins = wb.accepted > wa.accepted;
-        const w = if (b_wins) wb else wa;
+        const gids = if (greedy) verify_dev.ids(d) else null;
+        const tw = try self.walkTree(alloc, params, stop_id, nodes[0..n], la, logits, if (gids) |g| g[0..n] else null);
+        const b_wins = tw.b;
+        const w = tw.w;
         const consumed = w.position + 1;
         const o: usize = if (b_wins) la else 0;
         const cut = self.st.decodeNow();
@@ -651,11 +934,11 @@ pub const Session = struct {
         // the kept path in the places the caller reads
         @memcpy(tokens[0..consumed], nodes[o..][0..consumed]);
         if (rows.len > 0 and b_wins) std.mem.copyForwards(f32, rows[0 .. consumed * W], rows[o * W ..][0 .. consumed * W]);
-        if (self.output == null) @memcpy(self.st.logits, logits[(o + w.position) * V ..][0..V]);
+        if (greedy) try verify_dev.rowTo(d, o + w.position, self.st.logits) else if (self.output == null) @memcpy(self.st.logits, logits[(o + w.position) * V ..][0..V]);
         tokens[consumed] = w.next;
         self.spec_stats.tree_rounds += 1;
         self.spec_stats.alt_wins += @intFromBool(b_wins);
-        return .{ .consumed = consumed, .accepted = w.accepted, .sample_ns = wa.ns + wb.ns, .verified_draft = true, .tree = true, .alt_won = b_wins, .alt_accepted = wb.accepted };
+        return .{ .consumed = consumed, .accepted = w.accepted, .sample_ns = w.ns, .verified_draft = true, .tree = true, .alt_won = b_wins };
     }
 
     pub fn generate(self: *Session, alloc: std.mem.Allocator, prompt: []const u32, max_tokens: usize, stop_id: ?u32, params: sampler.SampleParams) ![]u32 {
@@ -874,7 +1157,9 @@ test "speculative greedy matches plain output and next logits across drafter qua
     defer gpa.free(continuation);
     try testing.expect(continuation.len >= 9);
 
-    for ([_]?u32{ null, continuation[3] }) |stop| {
+    defer gdn_round.snap = null;
+    for ([_]bool{ false, true }) |old| for ([_]?u32{ null, continuation[3] }) |stop| {
+        gdn_round.snap = old;
         const expected = try plain.generate(gpa, &prompt, 20, stop, .{});
         defer gpa.free(expected);
         try testing.expect(expected.len > 0);
@@ -933,7 +1218,7 @@ test "speculative greedy matches plain output and next logits across drafter qua
             for (want, actual) |x, y| try testing.expectApproxEqAbs(x, y, 2e-4);
             try snapshot.restore(&plain.st);
         }
-    }
+    };
 }
 
 test "point-mass verification samples the filtered distribution of a tiny model step" {
@@ -1111,6 +1396,38 @@ test "MTP drafts leave greedy output, stops and max_tokens unchanged at depths 1
             }
         }
     }
+}
+
+test "MTP over a draft vocabulary without the likely tokens: greedy output unchanged, Depth drops to plain steps" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var mtp: TinyMtp = undefined;
+    try mtp.init(gpa, &model);
+    defer mtp.deinit(gpa);
+    const prompt = [_]u32{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    const expected = try plain.generate(gpa, &prompt, 160, null, .{});
+    defer gpa.free(expected);
+    // every id but those greedy decoding emits: no draft can be accepted
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    for (0..model.cfg.vocab_size) |t| if (std.mem.indexOfScalar(u32, expected, @intCast(t)) == null) try ids.append(gpa, @intCast(t));
+    try mtp.head.setVocab(ids.items);
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 4, .adapt = true };
+    const got = try s.generate(gpa, &prompt, 160, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u32, expected, got);
+    try testing.expectEqual(@as(u64, 0), s.spec_stats.accepted);
+    try testing.expect(s.spec_depth.p[0] < 0.1);
+    // after the first ones, rounds draft only as Depth's probes (1 in 8)
+    try testing.expect(s.spec_stats.drafted < 40);
 }
 
 /// Proposes the known greedy continuation (wrong at the end every other round) while the
@@ -1546,4 +1863,39 @@ test "session ngram proposals match a fresh search across history reuse and repl
 
 test {
     _ = @import("constrained_test.zig");
+}
+
+test "walkTree: one sample a position, from the target at temperature > 0" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    const V = model.cfg.vocab_size;
+    // root row: 101 and 103 likely; after either, its branch's next draft certain
+    const nodes = [_]u32{ 100, 101, 102, 100, 103, 104 };
+    const lg = try gpa.alloc(f32, nodes.len * V);
+    defer gpa.free(lg);
+    @memset(lg, 0);
+    for ([_]usize{ 0, 3 }) |r| { // ~45% each: walking each branch alone gives the second ~25%
+        lg[r * V + 101] = 7.3;
+        lg[r * V + 103] = 7.2;
+    }
+    lg[1 * V + 102] = 60;
+    lg[4 * V + 104] = 60;
+    const p: sampler.SampleParams = .{ .temperature = 1, .top_p = 1 };
+    var seen: [3]f64 = @splat(0);
+    const trials = 4000;
+    for (0..trials) |_| {
+        const t = try s.walkTree(gpa, p, null, &nodes, 3, lg, null);
+        const i: usize = if (t.w.accepted == 0) 2 else @intFromBool(t.b);
+        if (t.w.accepted > 0) try testing.expectEqual(2, t.w.accepted); // the sure draft too
+        seen[i] += 1;
+    }
+    const z = @exp(7.3) + @exp(7.2) + @as(f64, @floatFromInt(V - 2));
+    try testing.expectApproxEqAbs(@exp(7.3) / z, seen[0] / trials, 0.03);
+    try testing.expectApproxEqAbs(@exp(7.2) / z, seen[1] / trials, 0.03);
 }

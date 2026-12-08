@@ -1,9 +1,10 @@
 //! Speculative verify on the GPU-resident trunk: a round's k+1 tokens go through the
 //! batched device step (round_dev.zig), giving every position's logits and final streams.
-//! A rejection cuts back without a replay: the GDN state comes back from a VRAM copy and
-//! reruns the kept tokens from their saved projections; the host KV is truncated, the open
-//! index group taken as it was after the last kept token and the PLE ring put back. The
-//! attention mirror then catches up (AttnDev.sync).
+//! A cut back needs no replay: the round's GDN pass never wrote the state (gdn_tree.zig),
+//! keep runs the kept tokens into it from their saved projections (ZINC_GDN_SNAP=1: the
+//! state comes back from a VRAM copy first); the host KV is truncated, the open index group
+//! taken as it was after the last kept token and the PLE ring put back. The attention
+//! mirror then catches up (AttnDev.sync).
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const Model = @import("model.zig").Model;
@@ -11,14 +12,18 @@ const State = @import("state.zig").State;
 const Dev = @import("devstep.zig").Dev;
 const prefill = @import("prefill.zig");
 const round_dev = @import("round_dev.zig");
+const round_x = @import("round_x.zig");
 const ple = @import("ple.zig");
+const gdn_round = @import("gdn_round.zig");
+const gdn_tree = @import("gdn_tree.zig");
 const Ptr = hal.DevPtr;
 const off = Dev.off;
 
-/// A GDN layer's state and conv history at the round's start, then the round's projections.
-const GdnSave = struct { s: Ptr, hist: Ptr, raw: Ptr, z: Ptr, a: Ptr, b: Ptr };
-const AttnSave = struct { tails: []f32 }; // [cap][D] the open group's sum after each token
-const PleSave = struct { hist: []u32, ring: []f32, next: usize = 0, nodes: []f32 }; // nodes [cap][hc H]: the ring slot each wrote
+/// A GDN layer's round projections, and its state and conv history at the round's start
+/// (ZINC_GDN_SNAP) or the pass's scratch state (gdn_tree.scratchFloats); 0 until needed.
+pub const GdnSave = struct { s: Ptr = 0, hist: Ptr = 0, raw: Ptr, z: Ptr, a: Ptr, b: Ptr };
+pub const AttnSave = struct { tails: []f32 }; // [cap][D] the open group's sum after each token
+pub const PleSave = struct { hist: []u32, ring: []f32, next: usize = 0, nodes: []f32 }; // nodes [cap][hc H]: the ring slot each wrote
 
 pub const Verify = struct {
     arena: std.heap.ArenaAllocator,
@@ -27,11 +32,15 @@ pub const Verify = struct {
     attn: []?AttnSave,
     ple: []?PleSave,
     logits: Ptr = 0, // [cap][V]
+    ids: Ptr = 0, // [cap] each row's argmax (Dev.greedy_rounds)
+    am_part: Ptr = 0, // [cap][argmax_split][2] its first stage
+    host_ids: []u32 = &.{},
     proj: Ptr = 0, // [cap][2 q | k | v | idx] attention projections
     ch: prefill.Chunk = undefined, // host rows: x, experts, PLE, the CPU attention core
     hproj: []f32 = &.{}, // [cap][pw] the projections, for the CPU core
     owned: std.ArrayList(Ptr) = .empty,
     prof: round_dev.Prof = .{},
+    rx: round_x.Scratch = undefined, // the routed experts' device rows
     p0: usize = 0,
     n: usize = 0,
     // the round's paths: a chain, or a tree's branches (round_dev.run)
@@ -39,6 +48,10 @@ pub const Verify = struct {
     seg_off: [2]usize = .{ 0, 0 },
     seg_len: [2]usize = .{ 0, 0 },
     landed: bool = false, // the CPU attention core put the rows in the host state already
+    tree: ?u64 = null, // the round ran without copies (gdn_tree): its tree word
+    slen: usize = 0, // floats of a GDN layer's state and conv history
+    hlen: usize = 0,
+    scratch: bool = false, // the pass needs scratch state (gdn_tree.scratchFloats)
 
     fn init(d: *Dev, m: *const Model, st: *const State, cap: usize) !*Verify {
         const c = &m.cfg;
@@ -46,7 +59,7 @@ pub const Verify = struct {
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
         const nv = c.num_v_heads;
         const v = try d.gpa.create(Verify);
-        v.* = .{ .arena = .init(d.gpa), .cap = cap, .gdn = &.{}, .attn = &.{}, .ple = &.{} };
+        v.* = .{ .arena = .init(d.gpa), .cap = cap, .gdn = &.{}, .attn = &.{}, .ple = &.{}, .slen = nv * c.k_head_dim * c.v_head_dim, .hlen = (c.conv_kernel - 1) * cd, .scratch = gdn_tree.scratchFloats(c) > 0 };
         errdefer v.deinit(d);
         const a = v.arena.allocator();
         const L = st.layers.len;
@@ -58,27 +71,28 @@ pub const Verify = struct {
             g.* = null;
             at.* = null;
             p.* = null;
-            if (ls.gdn) |gs| {
-                const ns = gs.s.len;
-                const nh = gs.hist.len;
-                const base = try v.alloc(d, ns + nh + cap * (cd + vd + 2 * nv));
-                const raw = off(base, ns + nh);
+            if (ls.gdn != null) {
+                const raw = try v.alloc(d, cap * (cd + vd + 2 * nv));
                 const z = off(raw, cap * cd);
                 const ga = off(z, cap * vd);
-                g.* = .{ .s = base, .hist = off(base, ns), .raw = raw, .z = z, .a = ga, .b = off(ga, cap * nv) };
+                g.* = .{ .raw = raw, .z = z, .a = ga, .b = off(ga, cap * nv) };
             }
             if (ls.attn) |as| at.* = .{ .tails = try a.alloc(f32, cap * as.tail.len) };
             if (ls.ple) |ps| p.* = .{ .hist = try a.alloc(u32, ps.hist.len), .ring = try a.alloc(f32, ps.ring.len), .nodes = try a.alloc(f32, cap * st.streams.len) };
         }
         v.logits = try v.alloc(d, cap * c.vocab_size);
+        v.ids = try v.alloc(d, cap);
+        v.am_part = try v.alloc(d, cap * round_dev.argmax_split * 2);
+        v.host_ids = try a.alloc(u32, cap);
         const pw = 2 * c.num_heads * c.head_dim + 2 * c.num_kv_heads * c.head_dim + (c.idx_heads + 1) * c.idx_head_dim;
         v.proj = try v.alloc(d, cap * pw);
         v.hproj = try a.alloc(f32, cap * pw);
         v.ch = try prefill.Chunk.init(a, m, cap);
+        v.rx = try round_x.Scratch.make(v, d, a, c.hidden_size, cap);
         return v;
     }
 
-    fn alloc(v: *Verify, d: *Dev, n: usize) !Ptr {
+    pub fn alloc(v: *Verify, d: *Dev, n: usize) !Ptr {
         try v.owned.ensureUnusedCapacity(d.gpa, 1);
         const p = try d.gpu.allocF32(n);
         v.owned.appendAssumeCapacity(p);
@@ -102,15 +116,32 @@ pub const Verify = struct {
         return @max(n, 1);
     }
 
-    /// Before the round: the GDN state copied in VRAM, the host's PLE state copied.
-    fn save(v: *Verify, d: *Dev, st: *const State) !void {
+    /// Each GDN layer's state-sized buffer (and the history's, for copies), made once.
+    pub fn stateBufs(v: *Verify, d: *Dev, hist: bool) !void {
+        var none = true;
+        for (v.gdn) |g| if (g) |x| {
+            none = none and x.s != 0 and (!hist or x.hist != 0);
+        };
+        if (none) return;
+        try d.gpu.segEnd(); // allocations sync the stream
+        for (v.gdn) |*g| if (g.*) |*x| {
+            if (x.s == 0) x.s = try v.alloc(d, v.slen);
+            if (hist and x.hist == 0) x.hist = try v.alloc(d, v.hlen);
+        };
+    }
+
+    /// Before the round: the host's PLE state copied, the GDN state copied in VRAM unless
+    /// the round runs without copies (tree: its word; the general kernel's scratch made).
+    pub fn save(v: *Verify, d: *Dev, st: *const State, tree: ?u64) !void {
         v.p0 = st.pos;
+        v.tree = tree;
+        if (tree == null) try v.stateBufs(d, true) else if (v.scratch) try v.stateBufs(d, false);
         for (st.layers, v.gdn, v.ple, d.gdn) |*ls, g, *p, gd| {
-            if (g) |x| {
+            if (g) |x| if (tree == null) {
                 try d.gpu.copy(x.s, gd.?.s, ls.gdn.?.s.len);
                 try d.gpu.copy(x.hist, gd.?.hist, ls.gdn.?.hist.len);
                 if (st.decode_profile) |profile| profile.device_save_bytes += (ls.gdn.?.s.len + ls.gdn.?.hist.len) * @sizeOf(f32);
-            }
+            };
             if (p.*) |*x| {
                 @memcpy(x.hist, ls.ple.?.hist);
                 @memcpy(x.ring, ls.ple.?.ring);
@@ -161,6 +192,12 @@ pub const Verify = struct {
         try v.gdnRows(d, c, ls, li, si, v.seg_len[si], o, qkv);
     }
 
+    /// Every row through layer li's GDN from its state, which stays (a round's tree pass).
+    pub fn gdnTree(v: *Verify, d: *Dev, c: anytype, li: usize, o: Ptr, qkv: Ptr) !void {
+        const x = v.gdn[li].?;
+        try gdn_tree.run(d, c, li, v.n, v.tree.?, x.raw, x.z, x.a, x.b, o, qkv, x.s);
+    }
+
     fn gdnRows(v: *Verify, d: *Dev, c: anytype, ls: anytype, li: usize, si: usize, n: usize, o: Ptr, qkv: Ptr) !void {
         const x = v.gdn[li].?;
         const nv = c.num_v_heads;
@@ -179,15 +216,19 @@ pub const Verify = struct {
 /// The made (or grown) buffers for rounds of n tokens.
 fn ensure(d: *Dev, m: *const Model, st: *const State, n: usize) !*Verify {
     var prof: round_dev.Prof = .{};
-    if (d.vf) |v| {
-        if (v.cap >= n) return v;
+    if (d.vf) |v| if (v.cap < n) {
         prof = v.prof;
         v.deinit(d);
         d.vf = null;
+    };
+    if (d.vf == null) {
+        d.vf = try Verify.init(d, m, st, n);
+        d.vf.?.prof = prof;
     }
-    d.vf = try Verify.init(d, m, st, n);
-    d.vf.?.prof = prof;
-    return d.vf.?;
+    const v = d.vf.?;
+    // the state copies (ZINC_GDN_SNAP) or the pass's scratch, before ready says yes
+    if (gdn_round.old() or v.scratch) try v.stateBufs(d, gdn_round.old());
+    return v;
 }
 
 /// Whether rounds of n tokens can run (their buffers made); false on running out of VRAM.
@@ -208,8 +249,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, segs: []co
     for (segs) |l| if (l > Verify.maxTokens(st)) return error.TooManyDrafts;
     for (tokens) |t| if (t >= m.cfg.vocab_size) return error.TokenOutOfRange;
     const v = try ensure(d, m, st, tokens.len);
-    try v.save(d, st);
     v.n = tokens.len;
+    try v.save(d, st, if (gdn_round.old()) null else gdn_tree.word(segs) catch null);
     // Time the whole round at the caller. Its host helpers overlap device work.
     const profile = st.decode_profile;
     st.decode_profile = null;
@@ -218,6 +259,17 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, segs: []co
     if (profile) |p| for (st.layers) |*ls| {
         if (ls.attn) |*a| p.device_save_bytes += tokens.len * std.mem.sliceAsBytes(a.tail).len;
     };
+}
+
+/// After a greedy run (Dev.greedy_rounds): each position's argmax, as sampler.argmax.
+pub fn ids(d: *const Dev) []const u32 {
+    const v = d.vf.?;
+    return v.host_ids[0..v.n];
+}
+
+/// After a greedy run: position i's full row (the rows stay in VRAM).
+pub fn rowTo(d: *Dev, i: usize, out: []f32) !void {
+    try d.gpu.get(out, d.vf.?.logits + i * out.len * 4);
 }
 
 /// After run: keep the first n nodes of path si (n >= 1), as if only they had been fed;
@@ -230,8 +282,11 @@ pub fn keep(m: *const Model, st: *State, d: *Dev, si: usize, tokens: []const u32
     const gsz = c.idx_group;
     const b = &d.pf;
     const o = v.seg_off[si];
-    // the device GDN state is the last path's end: rerun unless that is what is kept
-    const rerun = si + 1 != v.n_segs or n != v.seg_len[si];
+    // the kept rows into the GDN state, untouched by a tree pass; after copies (ZINC_GDN_SNAP)
+    // it is the last path's end: back to the start and rerun unless that is what is kept
+    const rerun = v.tree != null or si + 1 != v.n_segs or n != v.seg_len[si];
+    d.gdn_regs = v.tree != null;
+    defer d.gdn_regs = false;
     const bank = round_dev.cutBank(si, n); // its own graphs, for each cut
     d.gpu.stepBeginAt(bank orelse 0);
     const graphs = d.gpu.graphs_on;
@@ -242,8 +297,10 @@ pub fn keep(m: *const Model, st: *State, d: *Dev, si: usize, tokens: []const u32
     defer d.gdn_on_dev = false;
     for (st.layers, v.gdn, v.attn, v.ple, 0..) |*ls, g, at, p, li| {
         if (g != null and rerun) {
-            try v.restartGdn(d, ls, li);
-            if (st.decode_profile) |profile| profile.device_restore_bytes += (ls.gdn.?.s.len + ls.gdn.?.hist.len) * @sizeOf(f32);
+            if (v.tree == null) {
+                try v.restartGdn(d, ls, li);
+                if (st.decode_profile) |profile| profile.device_restore_bytes += (ls.gdn.?.s.len + ls.gdn.?.hist.len) * @sizeOf(f32);
+            }
             try v.gdnRows(d, c, ls, li, si, n, b.o, b.qkv);
         }
         if (at) |x| if (v.landed) {

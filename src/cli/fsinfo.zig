@@ -1,6 +1,7 @@
 //! Filesystem facts for doctor and setup: type, free space, the btrfs no-compress flag.
 const std = @import("std");
 const linux = std.os.linux;
+const os = @import("../sys/os.zig");
 
 pub const btrfs_magic: u64 = 0x9123683E;
 const fs_ioc_getflags: u32 = 0x80086601;
@@ -35,6 +36,7 @@ fn z(buf: []u8, path: []const u8) ?[*:0]const u8 {
 pub fn stat(path: []const u8) ?Stat {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const p = z(&buf, path) orelse return null;
+    if (!os.linux) return .{ .magic = 0, .free = os.freeBytes(p) };
     var st: [16]u64 = @splat(0);
     if (linux.errno(linux.syscall2(.statfs, @intFromPtr(p), @intFromPtr(&st))) != .SUCCESS) return null;
     return .{ .magic = st[0], .free = st[4] * st[1] };
@@ -53,6 +55,7 @@ pub fn existing(path: []const u8) []const u8 {
 pub const Flags = struct { nocomp: bool, compr: bool };
 
 fn openDir(path: []const u8) ?i32 {
+    if (!os.linux) return null;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const p = z(&buf, path) orelse return null;
     const fd = linux.open(p, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);

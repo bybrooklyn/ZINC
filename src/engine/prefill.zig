@@ -97,10 +97,15 @@ pub const Sink = struct {
 /// `streams`, if set, gets each token's final HC streams ([n][hidden * hc_count]); `sink`
 /// gets them a chunk at a time.
 pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits: ?[]f32, streams: ?[]f32, sink: ?Sink) !void {
+    const rt = @import("route_trace.zig");
+    const was = rt.prefill;
+    rt.prefill = true;
+    defer rt.prefill = was;
     // the trunk resident on the GPU when there is one (calibration, per-token logits and
     // a streams buffer use the host path)
+    if (st.gdn_round != null and per < tokens.len) return error.RoundChunked; // one pass
     if (st.trunk) |d| {
-        if (logits == null and streams == null and st.calib == null and std.c.getenv("ZINC_NO_DEVPREFILL") == null) {
+        if (logits == null and streams == null and st.calib == null and st.gdn_round == null and std.c.getenv("ZINC_NO_DEVPREFILL") == null) {
             const start = st.decodeNow();
             const profile = st.decode_profile;
             st.decode_profile = null;
@@ -186,7 +191,7 @@ pub fn layerOne(m: *const Model, st: *State, li: usize, ch: *Chunk, chunk: []con
 const PreCtx = struct { cfg: *const Config, h: *const hyper.Hyper, ch: *Chunk };
 
 /// hyper.pre for every token: xs gets the mixed input, injs the inject weights.
-fn pre(cfg: *const Config, st: *State, h: *const hyper.Hyper, ch: *Chunk, n: usize, with_inject: bool) void {
+pub fn pre(cfg: *const Config, st: *State, h: *const hyper.Hyper, ch: *Chunk, n: usize, with_inject: bool) void {
     const t0 = now();
     defer st.prof.hyper += now() - t0;
     const start = st.decodeNow();
@@ -237,7 +242,7 @@ fn perToken(st: *State, n: usize, ctx: anytype, comptime f: anytype) void {
     if (st.pool) |pl| pl.run(n, &job, Job.work) else for (0..n) |t| Job.work(&job, t);
 }
 
-fn inject(st: *const State, H: usize, hc: usize, ch: *Chunk, n: usize) void {
+pub fn inject(st: *const State, H: usize, hc: usize, ch: *Chunk, n: usize) void {
     const start = st.decodeNow();
     defer st.timeDecode(.hyper, start);
     for (0..n) |t| hyper.inject(row(ch.streams, t, H * hc), row(ch.ys, t, H), row(ch.injs, t, hc));
@@ -273,6 +278,10 @@ fn gdnPart(cfg: *const Config, st: *State, li: usize, g: *const gdn.Gdn, gs: *gd
     st.matmat(g.b, n, xs, ch.gb[0 .. n * nv]);
     const t0 = now();
     defer st.prof.gdn += now() - t0;
+    if (st.gdn_round) |r| {
+        r.pass(cfg, st.pool, li, g, gs, ch.raw, ch.z, ch.ga, ch.gb, ch.o);
+        return st.matmat(g.out, n, ch.o[0 .. n * vd], ch.ys[0 .. n * H]);
+    }
     const on_gpu = if (st.trunk) |d| blk: {
         d.gdnChunk(cfg, li, gs, n, ch.raw, ch.z, ch.ga, ch.gb, ch.o) catch break :blk false;
         break :blk true;

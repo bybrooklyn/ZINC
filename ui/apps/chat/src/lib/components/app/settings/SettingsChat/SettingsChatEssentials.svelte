@@ -1,0 +1,127 @@
+<script lang="ts">
+	import { Input } from '#lib/llama-ui/components/ui/input/index.ts';
+	import { Label } from '#lib/llama-ui/components/ui/label/index.ts';
+	import { Switch } from '#lib/llama-ui/components/ui/switch/index.ts';
+	import { Textarea } from '#lib/llama-ui/components/ui/textarea/index.ts';
+	import * as ToggleGroup from '#lib/llama-ui/components/ui/toggle-group/index.ts';
+	import { ICON_CLASS_DEFAULT, SETTINGS_KEYS } from '#lib/constants/index.ts';
+	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
+	import type { SettingsConfigType, SettingsFieldConfig } from '#lib/types/index.ts';
+
+	interface Props {
+		fields: SettingsFieldConfig[];
+		localConfig: SettingsConfigType;
+		onConfigChange: (key: string, value: string | boolean) => void;
+		onThemeChange?: (theme: string) => void;
+	}
+
+	let { fields, localConfig, onConfigChange, onThemeChange }: Props = $props();
+
+	// typed text is handed on once the field is left, as in the other fields, so the Revert puts
+	// back the text from before the edit rather than from before its last keystroke
+	function handleTextChange(event: Event & { currentTarget: HTMLTextAreaElement | HTMLInputElement }) {
+		const input = event.currentTarget;
+		const key = input.name;
+		if (input.value === String(localConfig[key] ?? '')) return;
+		onConfigChange(key, input.value);
+		input.value = String(localConfig[key] ?? '');
+	}
+
+	function handleChoice(key: string, value: string) {
+		// a toggle group lets its pressed key be released; a setting keeps its value
+		if (!value) return;
+		if (key === SETTINGS_KEYS.THEME && onThemeChange) onThemeChange(value);
+		else onConfigChange(key, value);
+	}
+</script>
+
+<div class="flex flex-col gap-6">
+	{#each fields as field (field.key)}
+		{#if field.type === SettingsFieldType.SELECT}
+			<div class="flex items-center justify-between gap-6">
+				<Label class="text-label" for={field.key}>{field.label}</Label>
+
+				<div class="flex items-center gap-2">
+					<ToggleGroup.Root
+						class="w-fit"
+						id={field.key}
+						onValueChange={(value) => handleChoice(field.key, value)}
+						type="single"
+						value={String(localConfig[field.key] ?? '')}
+					>
+						{#each field.options ?? [] as option (option.value)}
+							<ToggleGroup.Item aria-label={option.label} title={option.label} value={option.value}>
+								{#if option.icon}
+									<option.icon class={ICON_CLASS_DEFAULT} />
+								{:else}
+									{option.label}
+								{/if}
+							</ToggleGroup.Item>
+						{/each}
+					</ToggleGroup.Root>
+				</div>
+			</div>
+		{:else if field.type === SettingsFieldType.CHECKBOX}
+			<div class="flex items-center justify-between gap-12">
+				<div class="grid gap-1.5">
+					<Label class="text-label" for={field.key}>{field.label}</Label>
+
+					{#if field.help}
+						<p class="text-caption text-muted-foreground">{field.help}</p>
+					{/if}
+				</div>
+
+				<Switch
+					checked={Boolean(localConfig[field.key])}
+					id={field.key}
+					onCheckedChange={(checked) => onConfigChange(field.key, checked)}
+					size="md"
+				/>
+			</div>
+		{:else if field.type === SettingsFieldType.TEXTAREA}
+			<div class="grid gap-2">
+				<div class="flex items-start justify-between gap-4">
+					<div class="grid gap-1.5">
+						<Label class="text-label" for={field.key}>{field.label}</Label>
+
+						{#if field.help}
+							<p class="text-caption text-muted-foreground">{field.help}</p>
+						{/if}
+					</div>
+
+				</div>
+
+				<Textarea
+					class="min-h-24 w-full"
+					id={field.key}
+					name={field.key}
+					onblur={handleTextChange}
+					onchange={handleTextChange}
+					placeholder={field.placeholder ?? ''}
+					value={String(localConfig[field.key] ?? '')}
+				/>
+			</div>
+		{:else if field.type === SettingsFieldType.INPUT}
+			<div class="grid gap-2">
+				<div class="grid gap-1.5">
+					<Label class="text-label" for={field.key}>{field.label}</Label>
+
+					{#if field.help}
+						<p class="text-caption text-muted-foreground">{field.help}</p>
+					{/if}
+				</div>
+
+				<Input
+					autocomplete="off"
+					id={field.key}
+					name={field.key}
+					onblur={handleTextChange}
+					onchange={handleTextChange}
+					placeholder={field.placeholder ?? ''}
+					type={field.key === SETTINGS_KEYS.API_KEY ? 'password' : 'text'}
+					value={String(localConfig[field.key] ?? '')}
+				/>
+			</div>
+		{/if}
+	{/each}
+</div>

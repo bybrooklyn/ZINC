@@ -69,7 +69,7 @@ Also built, not in the plan: `zn serve` (OpenAI chat, Anthropic messages, Respon
 | QAT, GPTQ, rotation | Calibrated 3-bit PTQ already at KL 0.108 | Only if a real task regresses |
 | 4-bit or 2-bit KV by default | BF16 is ~2 GB per 100K tokens; no long-context need measured. *NVFP4 exists opt-in (2026-12-07).* | After real-model needle runs |
 | ~~VRAM expert cache~~ | ~~No spare VRAM; hit rate unmeasured~~ *Built anyway, small, after the router histogram showed concentrated routing (2026-12-06)* | ~~After the router histogram~~ |
-| Lookup-draft speculation by default | Measured a loss (`21`) | After experts verify on the GPU |
+| Lookup-draft speculation by default | Indexed lookup at depth 8 in `gen` and `serve` (`21`) | `--spec 0` disables it |
 | Multi-request batching | One user | Never |
 
 ## 5. The three rules

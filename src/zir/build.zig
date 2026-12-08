@@ -1,6 +1,7 @@
 //! `zn zir build`: a ZIR package from the raw checkpoint and a Q4ZB experts file. Streams:
 //! weights are read through mmap or 4 MiB reads and written through one shard buffer.
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const mf = @import("manifest.zig");
 const diag = @import("../engine/diag.zig");
 const bpx = @import("../engine/bpx.zig");
@@ -9,16 +10,30 @@ const ckpt_zig = @import("../engine/checkpoint.zig");
 const mat = @import("../engine/mat.zig");
 const gpu = @import("../engine/gpu.zig");
 const rowq = @import("../quant/rowq.zig");
+const rot = @import("../engine/rot.zig");
+const hot = @import("hot.zig");
+const ple_hot = @import("../engine/ple_hot.zig");
+const draft_vocab = @import("../engine/draft_vocab.zig");
+const mount = @import("mount.zig");
+const bpe = @import("../tok/bpe.zig");
 
 pub const Options = struct {
     model_dir: []const u8,
     experts: []const u8,
     out_dir: []const u8,
     mtp: ?[]const u8 = null,
+    /// The head's draft vocabulary; default `<mtp>.vocab` when it exists (mount.draftVocab).
+    mtp_vocab: ?[]const u8 = null,
+    /// No side file: make the vocabulary as gen does (the CLI's default).
+    make_vocab: bool = false,
     vision: bool = true,
     ple_q8: bool = false,
     /// PLE n-gram tables in a compact row codec (q8g128 or q4g32); wins over ple_q8.
     ple_rows: ?rowq.Codec = null,
+    /// With ple_rows: keep this many hot rows BF16 (hot.auto: 1%); null: none (ple.hot1).
+    ple_hot: ?usize = null,
+    /// The text whose rows are hot; null: the built-in calibration text (reproducible).
+    hot_text: ?[]const u8 = null,
     /// false: every tensor raw (tests compare such a package bit for bit).
     q8: bool = true,
     /// Shards close once this full; a multiple of 4096 (experts are cut into pieces this size).
@@ -76,6 +91,7 @@ fn pleCodec(t: ckpt_zig.Tensor, o: *const Options) mf.Codec {
     if (o.ple_rows) |c| return if (!ok) .raw else switch (c) {
         .q8g128 => .q8g128,
         .q4g32 => .q4g32,
+        .q8g32 => .q8g32,
     };
     return if (o.ple_q8 and q8able(t)) .q8r64 else .raw;
 }
@@ -127,8 +143,10 @@ const Builder = struct {
     tmp: []const u8,
     row_f32: std.ArrayList(f32) = .empty,
     row_q8: std.ArrayList(u8) = .empty,
+    hot: []const hot.Layer = &.{},
 
     fn put(b: *Builder, bytes: []const u8) !void {
+        try shutdown.check(); // Ctrl+C: the open shard is deleted below
         b.sha.update(bytes);
         try b.fw.interface.writeAll(bytes);
         b.pos += bytes.len;
@@ -218,15 +236,23 @@ const Builder = struct {
                     try b.put(b.row_q8.items);
                 }
             },
-            .q8g128, .q4g32 => {
+            .q8g128, .q4g32, .q8g32 => {
                 const rc = c.codec.row().?;
                 const cols = t.shape[1];
                 const stride = cols * t.dtype.size();
                 try b.row_f32.resize(b.a, cols);
                 try b.row_q8.resize(b.a, rc.rowBytes(cols));
+                const h = hot.find(b.hot, name);
+                const base: usize = if (h) |x| x[1] * x[0].rows_per_shard else 0;
+                var k: usize = if (h) |x| ple_hot.lowerBound(x[0].ids, base) else 0;
                 for (0..t.data.len / stride) |r| {
-                    mat.decode(encOf(t.dtype), t.data[r * stride ..][0..stride], b.row_f32.items);
-                    rowq.encodeRow(rc, b.row_f32.items, b.row_q8.items);
+                    if (h != null and k < h.?[0].ids.len and h.?[0].ids[k] == base + r) {
+                        rowq.markHot(rc, cols, @intCast(k), b.row_q8.items); // exact in hot_rows
+                        k += 1;
+                    } else {
+                        mat.decode(encOf(t.dtype), t.data[r * stride ..][0..stride], b.row_f32.items);
+                        rowq.encodeRow(rc, b.row_f32.items, b.row_q8.items);
+                    }
                     try b.put(b.row_q8.items);
                 }
             },
@@ -241,6 +267,39 @@ const Builder = struct {
             .exact = c.exact,
             .parts = try b.a.dupe(mf.Part, &.{p}),
         });
+    }
+
+    /// A raw tensor from bytes written by `fill` (exactly `n` of them).
+    fn addRaw(b: *Builder, name: []const u8, dtype: mf.Dtype, shape: []const u64, n: u64, ctx: anytype, comptime fill: fn (*Builder, @TypeOf(ctx)) anyerror!void) !void {
+        const p = try b.place(n);
+        const at = b.pos;
+        try fill(b, ctx);
+        if (b.pos - at != n) return error.BadTensor;
+        try b.entries.append(b.a, .{ .name = name, .kind = .tensor, .dtype = dtype, .shape = try b.a.dupe(u64, shape), .codec = .raw, .parts = try b.a.dupe(mf.Part, &.{p}) });
+    }
+
+    /// hot_ids and hot_rows of each layer with hot rows (hot.zig).
+    fn addHot(b: *Builder, ck: *const ckpt_zig.Checkpoint) !void {
+        for (b.hot) |*l| {
+            const n: u64 = l.ids.len;
+            if (n == 0) continue;
+            try b.addRaw(try std.mem.concat(b.a, u8, &.{ l.prefix, hot.ids_name }), .i32, &.{n}, n * 4, l, struct {
+                fn f(bb: *Builder, x: *const hot.Layer) !void {
+                    for (x.ids) |id| try bb.put(std.mem.asBytes(&std.mem.nativeToLittle(u32, id)));
+                }
+            }.f);
+            const Ctx = struct { l: *const hot.Layer, ck: *const ckpt_zig.Checkpoint };
+            try b.addRaw(try std.mem.concat(b.a, u8, &.{ l.prefix, hot.rows_name }), .bf16, &.{ n, l.row_dim }, n * 2 * l.row_dim, Ctx{ .l = l, .ck = ck }, struct {
+                fn f(bb: *Builder, x: Ctx) !void {
+                    var nb: [256]u8 = undefined;
+                    for (x.l.ids) |id| {
+                        const t = x.ck.get(try hot.shardName(&nb, x.l, id)) orelse return error.MissingTensor;
+                        const rb = 2 * x.l.row_dim;
+                        try bb.put(t.data[(id % x.l.rows_per_shard) * rb ..][0..rb]);
+                    }
+                }
+            }.f);
+        }
     }
 };
 
@@ -303,21 +362,30 @@ fn readRevision(io: std.Io, a: std.mem.Allocator, dir: []const u8) ![]const u8 {
 }
 
 /// Check the experts file's header against the config and the checkpoint's weights.
-fn checkExperts(io: std.Io, path: []const u8, c: *const Config, fp: u64) !struct { std.Io.File, mf.Q4zb, u64 } {
+fn checkExperts(io: std.Io, a: std.mem.Allocator, path: []const u8, c: *const Config, fp: u64) !struct { std.Io.File, mf.Q4zb, u64 } {
     const f = try std.Io.Dir.cwd().openFile(io, path, .{});
     errdefer f.close(io);
     var hb: [@sizeOf(bpx.Header)]u8 = undefined;
     if (try f.readPositionalAll(io, &hb, 0) != hb.len) return badExperts("shorter than its header");
     const h = std.mem.bytesToValue(bpx.Header, &hb);
-    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != 1) return badExperts("not a Q4ZB v1 bitplane experts file");
-    if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or !std.mem.allEqual(u8, std.mem.asBytes(&h.kinds), 0)) return badExperts("unknown header fields (per-layer formats are not packaged yet)");
-    const l: bpx.Layout = .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter };
+    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or (h.version != 1 and h.version != 2)) return badExperts("not a Q4ZB v1/v2 bitplane experts file");
+    if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or h.rot > 1) return badExperts("unknown header fields");
+    var l: bpx.Layout = .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter };
+    l.plan = h.plan() orelse return badExperts("unknown expert formats");
     if (l.layers != c.numLayers() or l.experts != c.num_experts or l.hidden != c.hidden_size or l.inter != c.moe_inter or !l.ok())
         return badExperts("made for another model shape");
+    if (h.rot == 1 and !(rot.ok(l.hidden) and rot.ok(l.inter))) return badExperts("rotated, but the sizes are not powers of two");
     if (h.fingerprint != fp) return badExperts("made from other weights (fingerprint differs)");
     const size = (try f.stat(io)).size;
     if (size != l.fileBytes()) return badExperts("wrong size (damaged or truncated)");
-    return .{ f, .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter, .fingerprint = "" }, size };
+    var q: mf.Q4zb = .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter, .fingerprint = "" };
+    if (h.rot == 1) q.rot_seed = try std.fmt.allocPrint(a, "{x:0>16}", .{h.rot_seed});
+    if (h.version == 2) {
+        const p = try a.alloc([]const u8, l.layers);
+        for (p, 0..) |*s, li| s.* = try std.fmt.allocPrint(a, "{s}/{s}", .{ @tagName(l.plan.gu[li]), @tagName(l.plan.dn[li]) });
+        q.plan = p;
+    }
+    return .{ f, q, size };
 }
 
 fn badExperts(why: []const u8) error{BadExperts} {
@@ -346,6 +414,19 @@ fn plan(a: std.mem.Allocator, ck: *const ckpt_zig.Checkpoint, o: *const Options)
         if (mf.tensorBytes(t.dtype, shape[0..t.shape.len], cl.codec) == null) return badTensor(n);
     }
     return .{ names.items, classes };
+}
+
+/// The head's draft vocabulary as `gen.vocabFor` makes it when there is no side file: the
+/// built-in calibration text's counts, the added tokens always, default_n ids.
+fn makeVocab(io: std.Io, a: std.mem.Allocator, tok_path: []const u8, vocab_size: usize) ![]const u32 {
+    const tj = try std.Io.Dir.cwd().readFileAlloc(io, tok_path, a, .limited(64 << 20));
+    var t = try bpe.Tokenizer.loadHuggingFaceJson(a, tj);
+    const ids = try t.encode(a, hot.calib_text);
+    const counts = try draft_vocab.count(a, vocab_size, ids);
+    var always: std.ArrayList(u32) = .empty;
+    var it = t.special_to_id.valueIterator();
+    while (it.next()) |id| try always.append(a, id.*);
+    return draft_vocab.build(a, vocab_size, draft_vocab.default_n, counts, always.items);
 }
 
 fn badTensor(name: []const u8) error{BadTensor} {
@@ -381,12 +462,28 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
     };
     const names, const classes = try plan(a, &ck, o);
     const fp = try fingerprint(&ck, &cfg);
-    const ex_file, var q4zb, const ex_size = try checkExperts(io, o.experts, &cfg, fp);
+    const ex_file, var q4zb, const ex_size = try checkExperts(io, a, o.experts, &cfg, fp);
     defer ex_file.close(io);
     q4zb.fingerprint = try std.fmt.allocPrint(a, "{x:0>16}", .{fp});
     const tok = try firstExisting(io, a, o.model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
         diag.set("no tokenizer.json in '{s}'", .{o.model_dir});
         return error.NoTokenizer;
+    };
+    var vocab: ?[]const u32 = null;
+    if (o.mtp) |p| {
+        const vp = o.mtp_vocab orelse try draft_vocab.sidePath(a, p);
+        vocab = draft_vocab.load(io, a, vp, cfg.vocab_size) catch |e| {
+            diag.set("draft vocabulary '{s}': {s}", .{ vp, @errorName(e) });
+            return e;
+        };
+        if (vocab == null and o.mtp_vocab != null) return error.FileNotFound;
+        if (vocab == null and o.make_vocab) vocab = try makeVocab(io, a, tok, cfg.vocab_size);
+    }
+    var hot_layers: []const hot.Layer = &.{};
+    if (o.ple_rows != null) if (o.ple_hot) |n| {
+        const tj = try cwd.readFileAlloc(io, tok, a, .limited(64 << 20));
+        const text = if (o.hot_text) |p| try cwd.readFileAlloc(io, p, a, .limited(256 << 20)) else hot.calib_text;
+        hot_layers = try hot.pick(gpa, a, &ck, cfg_raw, tj, text, n);
     };
     try cwd.createDirPath(io, try std.fmt.allocPrint(a, "{s}/shards", .{o.out_dir})); // inputs good: write
 
@@ -396,6 +493,7 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
         .o = o,
         .buf = try a.alloc(u8, 1 << 20),
         .tmp = try std.fmt.allocPrint(a, "{s}/shards/.partial", .{o.out_dir}),
+        .hot = hot_layers,
     };
     errdefer if (b.file) |f| {
         f.close(io);
@@ -434,6 +532,13 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
             const cl = c orelse continue;
             if (std.mem.eql(u8, cl.comp, name)) try b.addTensor(n, ck.get(n).?, cl);
         }
+        if (std.mem.eql(u8, name, "ple")) try b.addHot(&ck);
+        if (std.mem.eql(u8, name, "mtp") and b.entries.items.len > 0) if (vocab) |v|
+            try b.addRaw(mount.draft_vocab_name, .i32, &.{v.len}, 4 * v.len, v, struct {
+                fn f(bb: *Builder, ids: []const u32) !void {
+                    for (ids) |id| try bb.put(std.mem.asBytes(&std.mem.nativeToLittle(u32, id)));
+                }
+            }.f);
         try b.close();
         const n = b.entries.items.len;
         try b.endComponent(name, optional);
@@ -450,6 +555,17 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
     for (b.comps.items) |c| for (c.entries) |e| if (e.codec) |k| used.insert(k);
     var it = used.iterator();
     while (it.next()) |k| try caps.append(a, k.cap());
+    if (q4zb.rot_seed != null) try caps.append(a, "experts.rot1");
+    if (q4zb.plan != null) try caps.append(a, "experts.plan1");
+    for (hot_layers) |l| if (l.ids.len > 0) {
+        try caps.append(a, "ple.hot1");
+        break;
+    };
+    var kinds = std.EnumSet(bpx.Kind).empty;
+    const lay = mf.q4zbLayout(q4zb).?;
+    for (0..lay.layers) |li| for ([_]bpx.Kind{ lay.plan.gu[li], lay.plan.dn[li] }) |k| if (mf.kindCap(k) != null) kinds.insert(k);
+    var ki = kinds.iterator();
+    while (ki.next()) |k| try caps.append(a, mf.kindCap(k).?);
 
     const m: mf.Manifest = .{
         .format = mf.format,
@@ -460,10 +576,16 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
             .upstream_revision = revision,
             .license = "Apache-2.0",
             .notice = notice,
-            .modified = if (o.ple_rows) |r| switch (r) {
-                .q8g128 => "trunk and lm_head int8 rows, PLE int8 rows (q8g128), routed experts Q4ZB bitplanes",
-                .q4g32 => "trunk and lm_head int8 rows, PLE 4-bit rows (q4g32), routed experts Q4ZB bitplanes",
-            } else if (o.ple_q8) "trunk and lm_head int8 rows, PLE int8 rows, routed experts Q4ZB bitplanes" else "trunk and lm_head int8 rows, routed experts Q4ZB bitplanes",
+            .modified = try std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{
+                if (o.ple_rows) |r| switch (r) {
+                    .q8g128 => "trunk and lm_head int8 rows, PLE int8 rows (q8g128), routed experts Q4ZB bitplanes",
+                    .q8g32 => "trunk and lm_head int8 rows, PLE int8 rows (q8g32), routed experts Q4ZB bitplanes",
+                    .q4g32 => "trunk and lm_head int8 rows, PLE 4-bit rows (q4g32), routed experts Q4ZB bitplanes",
+                } else if (o.ple_q8) "trunk and lm_head int8 rows, PLE int8 rows, routed experts Q4ZB bitplanes" else "trunk and lm_head int8 rows, routed experts Q4ZB bitplanes",
+                if (q4zb.rot_seed != null) ", Hadamard-rotated experts" else "",
+                if (q4zb.plan != null) ", per-layer expert formats" else "",
+                if (hot_layers.len > 0) ", PLE hot rows kept BF16" else "",
+            }),
             .converter = "zn zir build",
         },
         .requires = caps.items,

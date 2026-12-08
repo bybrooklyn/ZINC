@@ -23,6 +23,7 @@ pub const Tier = enum {
 };
 
 pub fn probeTotalRamGib(io: std.Io) f64 {
+    if (@import("sys/os.zig").macMem()) |m| return @as(f64, @floatFromInt(m.total)) / (1 << 30);
     var buf: [4096]u8 = undefined;
     const raw = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buf) catch return 32.0;
     var lines = std.mem.splitScalar(u8, raw, '\n');
@@ -153,6 +154,13 @@ fn meminfoKb(content: []const u8, key: []const u8) u64 {
 
 fn probeMemory(io: std.Io, pf: *Result) void {
     var buf: [8192]u8 = undefined;
+    if (@import("sys/os.zig").macMem()) |m| {
+        pf.ram_total = m.total >> 10; // kB, as meminfo
+        pf.ram_avail = m.avail >> 10;
+        pf.ram_used = pf.ram_total -| pf.ram_avail;
+        pf.swap_total = m.swap_total >> 10;
+        pf.swap_used = m.swap_used >> 10;
+    }
     if (readAbs(io, "/proc/meminfo", &buf)) |s| {
         pf.ram_total = meminfoKb(s, "MemTotal:");
         pf.ram_avail = meminfoKb(s, "MemAvailable:");

@@ -24,10 +24,124 @@ pub const Options = struct {
     /// of drafts accepted falls under this (0: never).
     min_accept: f32 = 0,
     pause: u32 = 16,
-    /// A second drafter (prompt lookup next to MTP): when greedy on the device trunk, its
+    /// A second drafter (prompt lookup next to MTP): on the device trunk, its
     /// draft is verified as a second branch of the same round (a two-branch tree).
     alt: ?Drafter = null,
+    /// Depth from measured acceptance and round times (Depth), instead of max_draft always.
+    adapt: bool = false,
 };
+
+/// gen and serve adapt the depth unless ZINC_SPEC_FIXED=1 (always max_draft, and the gate).
+pub fn adaptDefault() bool {
+    return std.c.getenv("ZINC_SPEC_FIXED") == null;
+}
+
+/// Two-branch rounds at this temperature (ZINC_TREE_GREEDY=1: only greedy ones, as before).
+pub fn treeAt(temperature: f32) bool {
+    return temperature <= 0 or std.c.getenv("ZINC_TREE_GREEDY") == null;
+}
+
+/// Online draft depth (Options.adapt): each draft position's acceptance (given the ones
+/// before it held) and the ms of a round of n rows, running averages (a size's first time
+/// dropped: graphs record then); picks the depth with the most tokens a second (spec_cost),
+/// 0 when plain steps win. Plain steps come first, until one is timed, and every 64th round
+/// after; every 8th goes one deeper than the best, so the next position's acceptance stays
+/// known. Sizes not timed yet take the cost model's shape through the closest timed one.
+pub const Depth = struct {
+    pub const max = 8;
+    p: [max]f64 = @splat(0.5),
+    ms: [max + 2]f64 = @splat(0), // [rows], 0: not timed yet
+    seen: [max + 2]u8 = @splat(0),
+    draft_ms: f64 = 0,
+    rounds: u64 = 0,
+
+    pub fn observe(d: *Depth, accepted: usize, drafted: usize) void {
+        for (0..@min(drafted, max, accepted + 1)) |i| {
+            const hit: f64 = @floatFromInt(@intFromBool(i < accepted));
+            d.p[i] += 0.15 * (hit - d.p[i]);
+        }
+    }
+
+    /// A round of `rows` took ns, its drafts draft_ns.
+    pub fn timed(d: *Depth, rows: usize, ns: u64, draft_ns: u64, drafted: usize) void {
+        if (rows == 0 or rows >= d.ms.len) return;
+        if (drafted > 0) ema(&d.draft_ms, @as(f64, @floatFromInt(draft_ns)) / 1e6 / @as(f64, @floatFromInt(drafted)));
+        d.seen[rows] +|= 1;
+        if (d.seen[rows] > 1) ema(&d.ms[rows], @as(f64, @floatFromInt(ns)) / 1e6);
+    }
+
+    fn ema(x: *f64, v: f64) void {
+        x.* = if (x.* == 0) v else x.* + 0.2 * (v - x.*);
+    }
+
+    pub fn roundMs(d: *const Depth, n: usize) f64 {
+        if (d.ms[n] > 0) return d.ms[n];
+        // zn bench round's rig at 40 layers, 20% of expert uses from VRAM
+        const shape: cost.Costs = .{ .trunk_ms = 11.7, .row_ms = 1.5, .expert_ms = 0.028, .vram = 0.2 };
+        var near: usize = 0; // the closest timed size
+        for (1..d.ms.len) |i| if (d.ms[i] > 0 and (near == 0 or absDiff(i, n) < absDiff(near, n))) {
+            near = i;
+        };
+        if (near == 0) return shape.roundMs(n);
+        return d.ms[near] * shape.roundMs(n) / shape.roundMs(near);
+    }
+
+    fn absDiff(a: usize, b: usize) usize {
+        return if (a > b) a - b else b - a;
+    }
+
+    pub fn pick(d: *Depth, most: usize) usize {
+        const top = @min(most, max);
+        d.rounds += 1;
+        if (d.ms[1] == 0 or d.rounds % 64 == 0) return 0; // a plain step's time first
+        var k: usize = 0;
+        var best: f64 = 1 / d.roundMs(1);
+        for (1..top + 1) |i| {
+            const v = cost.chainTokens(&d.p, i) / (d.roundMs(i + 1) + @as(f64, @floatFromInt(i)) * d.draft_ms);
+            if (v > best) {
+                best = v;
+                k = i;
+            }
+        }
+        if (d.rounds % 8 == 0) return @min(top, k + 1);
+        return k;
+    }
+
+    /// The most common pick of n (tests).
+    fn usual(d: *Depth, n: usize) usize {
+        var c: [max + 1]usize = @splat(0);
+        for (0..n) |_| c[d.pick(max)] += 1;
+        return std.mem.indexOfMax(usize, &c);
+    }
+};
+
+const cost = @import("spec_cost.zig");
+
+test "Depth: plain steps first; deep while drafts hold, plain once they miss, back after" {
+    var d: Depth = .{};
+    try std.testing.expectEqual(0, d.pick(8)); // nothing timed
+    for (0..2) |_| for (1..10) |n| d.timed(n, (10 + n) * std.time.ns_per_ms, 0, 0); // cheap rows
+    for (0..60) |_| {
+        const k = d.pick(8);
+        d.observe(k, k); // every draft holds
+    }
+    try std.testing.expect(d.usual(16) >= 6);
+    for (0..60) |_| {
+        const k = d.pick(8);
+        d.observe(0, k);
+    }
+    try std.testing.expectEqual(0, d.usual(16));
+    for (0..200) |_| {
+        const k = d.pick(8);
+        d.observe(k, k);
+    }
+    try std.testing.expect(d.usual(16) >= 4);
+    // dear rows: shallower
+    var e: Depth = .{};
+    for (0..2) |_| for (1..10) |n| e.timed(n, 10 * n * std.time.ns_per_ms, 0, 0);
+    @memset(&e.p, 0.7);
+    try std.testing.expect(e.usual(16) <= 1);
+}
 
 pub const RoundTiming = struct {
     rounds: u64 = 0,
@@ -67,6 +181,8 @@ pub const Stats = struct {
     }
 };
 
+pub const default_lookup_depth: usize = 8;
+
 pub const Lookup = @import("spec_ngram.zig").Lookup;
 
 /// Greedy MTP drafts, chained: the head reads the main model's streams for the last
@@ -86,11 +202,16 @@ pub const MtpDrafter = struct {
     fed: bool = false, // the cache already holds the entry for `hidden`
     mark_len: usize = 0, // seen.len at the last mark (0: none), and `hidden` then
     mark_hidden: []f32,
+    drafted: bool = false, // since the last accept (the head's experts follow it: Mtp.roundDone)
+    /// ZINC_SPEC_MIN_P (0: off): the chain ends before the draft where the product of the
+    /// head's top-1 probabilities falls under this (EVICT's confidence, as a threshold).
+    min_p: f32 = 0,
 
     pub fn init(alloc: std.mem.Allocator, mtp: *Mtp) !MtpDrafter {
         const w = mtp.state.streams.len;
         const hidden = try alloc.alloc(f32, 2 * w);
-        return .{ .mtp = mtp, .alloc = alloc, .hidden = hidden[0..w], .mark_hidden = hidden[w..] };
+        const min_p: f32 = if (std.c.getenv("ZINC_SPEC_MIN_P")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
+        return .{ .mtp = mtp, .alloc = alloc, .hidden = hidden[0..w], .mark_hidden = hidden[w..], .min_p = min_p };
     }
 
     pub fn deinit(self: *MtpDrafter, alloc: std.mem.Allocator) void {
@@ -144,14 +265,29 @@ pub const MtpDrafter = struct {
             self.fed = false;
         }
         const pos = m.state.pos;
-        out[0] = m.draftNext(self.hidden, history[history.len - 1], pos) catch return 0;
-        self.fed = true;
-        var n: usize = 1;
+        var path: f32 = 1;
+        var n: usize = 0;
         while (n < out.len) : (n += 1) {
-            out[n] = m.draftNext(m.hidden(), out[n - 1], pos + n) catch break;
+            const logits = m.draftLogits(if (n == 0) self.hidden else m.hidden(), if (n == 0) history[history.len - 1] else out[n - 1], pos + n) catch break;
+            self.fed = true;
+            const i = sampler.argmax(logits);
+            if (self.min_p > 0) {
+                path *= topProbability(logits, i);
+                if (path < self.min_p) break;
+            }
+            out[n] = if (m.vocab) |v| v[i] else i;
         }
+        if (!self.fed) return 0;
         m.truncate(pos + 1) catch unreachable; // keep only the teacher-forced entry
+        self.drafted = true;
         return n;
+    }
+
+    /// softmax(logits)[best], best being the argmax.
+    fn topProbability(logits: []const f32, best: usize) f32 {
+        var sum: f32 = 0;
+        for (logits) |x| sum += @exp(x - logits[best]);
+        return 1 / sum;
     }
 
     fn accept(ctx: *anyopaque, tokens: []const u32, streams: []const f32) void {
@@ -166,6 +302,8 @@ pub const MtpDrafter = struct {
         @memcpy(self.hidden, streams[(tokens.len - 1) * w ..][0..w]);
         self.seen.appendSliceAssumeCapacity(tokens);
         self.fed = false;
+        m.roundDone(self.drafted);
+        self.drafted = false;
     }
 
     fn stop(self: *MtpDrafter) void {
@@ -175,6 +313,7 @@ pub const MtpDrafter = struct {
 
 const std = @import("std");
 const Mtp = @import("mtp.zig").Mtp;
+const sampler = @import("../tok/sampler.zig");
 
 test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-forced head" {
     const gpa = std.testing.allocator;
@@ -261,4 +400,17 @@ test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-
     }
     for (accepted_counts) |n| try std.testing.expect(n > 0);
     try std.testing.expectEqual(history.items.len - 1, heads[0].state.pos);
+
+    // min_p: nothing passes 2, everything passes the smallest float; the cache is the same
+    var cut: [4]u32 = undefined;
+    var full: [4]u32 = undefined;
+    try history.append(gpa, last);
+    drafters[0].min_p = 2;
+    try std.testing.expectEqual(0, da.propose(da.ctx, history.items, &cut));
+    drafters[0].min_p = std.math.floatMin(f32);
+    const got = da.propose(da.ctx, history.items, &cut);
+    try std.testing.expectEqual(db.propose(db.ctx, history.items, &full), 4);
+    try std.testing.expectEqualSlices(u32, full[0..got], cut[0..got]);
+    try std.testing.expect(got > 0);
+    try std.testing.expectEqual(heads[1].state.pos, heads[0].state.pos);
 }

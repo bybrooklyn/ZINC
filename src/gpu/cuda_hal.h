@@ -37,9 +37,17 @@ bool        zinc_cuda_buf_upload(ZincDevPtr dst, const void *src, size_t bytes, 
 bool        zinc_cuda_buf_download(void *dst, ZincDevPtr src, size_t bytes, ZincStream stream);
 bool        zinc_cuda_buf_copy(ZincDevPtr dst, ZincDevPtr src, size_t bytes, ZincStream stream);
 
+/* Virtual memory: a reserved range with slabs mapped and unmapped in it (0 granularity: none). */
+size_t     zinc_cuda_vmm_granularity(void);
+ZincDevPtr zinc_cuda_va_reserve(size_t bytes);
+void       zinc_cuda_va_free(ZincDevPtr p, size_t bytes);
+uint64_t   zinc_cuda_vmm_map(ZincDevPtr p, size_t bytes);
+void       zinc_cuda_vmm_unmap(ZincDevPtr p, size_t bytes, uint64_t h);
+
 ZincStream zinc_cuda_stream_create(void);
 void        zinc_cuda_stream_destroy(ZincStream s);
 bool        zinc_cuda_stream_sync(ZincStream s);
+bool        zinc_cuda_wait_flag(const volatile uint32_t *f, ZincStream s);
 
 ZincEvent  zinc_cuda_event_create(void);
 ZincEvent  zinc_cuda_event_create_timed(void);

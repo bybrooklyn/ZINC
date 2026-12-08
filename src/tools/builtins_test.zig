@@ -1,0 +1,136 @@
+//! The built-ins against the loopback fake server and a temporary store; ZINC_NET_TEST=1
+//! also asks DuckDuckGo itself.
+const std = @import("std");
+const testing = std.testing;
+const tool = @import("tool.zig");
+const builtins = @import("builtins.zig");
+const Server = @import("fake_server.zig").Server;
+const files_test = @import("files_test.zig");
+
+fn call(reg: *const tool.Registry, env: *const tool.Env, a: std.mem.Allocator, name: []const u8, args: []const u8) !tool.Result {
+    const t = reg.find(name).?;
+    var c: tool.Ctx = .{ .arena = a, .env = env, .conversation = "b1", .first_source = 3 };
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, args, .{});
+    return t.call(t, &c, v.object);
+}
+
+test "web_search, fetch_url, read_file, search_files" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s: Server = .{ .sock = -1, .port = 0, .replies = &.{
+        .{ .path = "/html/", .body = @embedFile("testdata/ddg.html") },
+        .{ .path = "/page", .body = "<html><head><title>A &amp; B</title></head><body><p>Body text</p></body></html>" },
+        .{ .path = "/doc.pdf", .ctype = "application/pdf", .body = @embedFile("testdata/sample.pdf") },
+        .{ .path = "/bin", .ctype = "image/png", .body = "\x89PNG" },
+    } };
+    try s.start();
+    defer s.stop();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(a, &tmp);
+    var b: [128]u8 = undefined;
+    const env: tool.Env = .{ .io = testing.io, .store = &store, .web = .{ .allow_private = true, .timeout_ms = 3000, .search_url = try a.dupe(u8, s.url(&b, "/html/?q=")) } };
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addAll(&reg);
+
+    const r = try call(&reg, &env, a, "web_search", "{\"query\":\"zig lang\",\"n\":2}");
+    try testing.expectEqual(@as(usize, 2), r.sources.len);
+    try testing.expectEqual(@as(usize, 3), r.sources[0].n);
+    try testing.expect(std.mem.startsWith(u8, r.text, "[3] Home"));
+
+    const p = try call(&reg, &env, a, "fetch_url", try std.fmt.allocPrint(a, "{{\"url\":\"{s}\"}}", .{s.url(&b, "/page")}));
+    try testing.expect(std.mem.startsWith(u8, p.text, "[3] A & B ("));
+    try testing.expect(std.mem.endsWith(u8, p.text, "Body text"));
+    try testing.expectEqualStrings("Read 127.0.0.1", p.summary);
+    const d = try call(&reg, &env, a, "fetch_url", try std.fmt.allocPrint(a, "{{\"url\":\"{s}\"}}", .{s.url(&b, "/doc.pdf")}));
+    try testing.expect(std.mem.indexOf(u8, d.text, "Hello PDF world") != null);
+    const x = try call(&reg, &env, a, "fetch_url", try std.fmt.allocPrint(a, "{{\"url\":\"{s}\"}}", .{s.url(&b, "/bin")}));
+    try testing.expect(!x.ok);
+
+    store.max_doc_tokens = 1;
+    var doc: std.ArrayList(u8) = .empty;
+    try doc.appendSlice(a, "intro\n");
+    for (0..300) |_| try doc.appendSlice(a, "filler words here\n");
+    try doc.appendSlice(a, "the secret number is 42\n");
+    for (0..300) |_| try doc.appendSlice(a, "more filler\n");
+    const big = try store.save(a, "big.md", doc.items);
+    _ = try store.attachBlock(a, null, "b1", big.id);
+    const f = try call(&reg, &env, a, "search_files", "{\"query\":\"secret number\"}");
+    try testing.expect(std.mem.indexOf(u8, f.text, "the secret number is 42") != null);
+    const rf = try call(&reg, &env, a, "read_file", "{\"name\":\"big.md\",\"offset\":2,\"limit\":2}");
+    try testing.expect(std.mem.startsWith(u8, rf.text, "big.md lines 2-3 of 603:\nfiller words here\nfiller words here\n"));
+    try testing.expectError(error.BadPath, call(&reg, &env, a, "read_file", "{\"name\":\"../../x\"}"));
+}
+
+test "run_code: real code in the sandbox, files back as workspace links" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (builtins.sandbox.check(a, testing.io) != null) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(a, &tmp);
+    const env: tool.Env = .{ .io = testing.io, .store = &store };
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addAll(&reg);
+    const r = try call(&reg, &env, a, "run_code", "{\"language\":\"python\",\"code\":\"open('out.txt','w').write('hi')\\nprint(6*7)\"}");
+    try testing.expect(r.ok);
+    try testing.expect(std.mem.startsWith(u8, r.text, "exit code 0\nstdout:\n42\n"));
+    try testing.expectEqual(@as(usize, 1), r.files.len);
+    try testing.expectEqualStrings("/zinc/files/w/b1/out.txt", r.files[0].url);
+    try testing.expectEqualStrings("hi", try store.readWorkspace(a, "b1", "out.txt", 100));
+    const b = try call(&reg, &env, a, "run_code", "{\"language\":\"bash\",\"code\":\"cat out.txt; exit 3\"}");
+    try testing.expect(!b.ok and std.mem.startsWith(u8, b.text, "exit code 3\nstdout:\nhi"));
+    try testing.expectError(error.BadLanguage, call(&reg, &env, a, "run_code", "{\"language\":\"ruby\",\"code\":\"1\"}"));
+    // no conversation: a fresh, empty workspace (not the parent of all of them), no files
+    const t = reg.find("run_code").?;
+    var c: tool.Ctx = .{ .arena = a, .env = &env, .conversation = "", .first_source = 1 };
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"language\":\"bash\",\"code\":\"ls -A; echo x > y\"}", .{});
+    const e = try t.call(t, &c, v.object);
+    try testing.expect(e.ok and e.files.len == 0);
+    try testing.expect(std.mem.startsWith(u8, e.text, "exit code 0\nstdout:\n\nstderr:\n"));
+}
+
+test "addMcp: a fake server's tools registered, called and restarted through the manager" {
+    std.Io.Dir.cwd().access(testing.io, "/usr/bin/python3", .{}) catch return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fake.py", .data = @embedFile("../testdata/mcp_fake.py") });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const script = try std.fmt.allocPrint(a, "{s}/fake.py", .{buf[0..try tmp.dir.realPath(testing.io, &buf)]});
+    const cfgs = [_]builtins.mcp.Config{.{ .name = "fk", .command = "python3", .args = &.{script} }}; // found on PATH
+    var m = try builtins.mcp.Manager.init(testing.allocator, testing.io, &cfgs);
+    defer m.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addMcp(&reg, a, &m);
+    try testing.expectEqual(@as(usize, 5), reg.list.items.len);
+    const t = reg.find("mcp__fk__echo").?;
+    try testing.expect(t.gated and t.untrusted);
+    const env: tool.Env = .{ .io = testing.io };
+    const r = try call(&reg, &env, a, "mcp__fk__echo", "{\"text\":\"yo\"}");
+    try testing.expectEqualStrings("echo: yo (pinged)", r.text);
+    try testing.expect(!(try call(&reg, &env, a, "mcp__fk__fail", "{}")).ok);
+    try testing.expectError(error.ServerDied, call(&reg, &env, a, "mcp__fk__crash", "{}"));
+    try testing.expect((try call(&reg, &env, a, "mcp__fk__echo", "{\"text\":\"x\"}")).ok);
+}
+
+test "web_search reaches DuckDuckGo (ZINC_NET_TEST=1)" {
+    if (std.c.getenv("ZINC_NET_TEST") == null) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const env: tool.Env = .{ .io = testing.io };
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addAll(&reg);
+    const r = try call(&reg, &env, arena.allocator(), "web_search", "{\"query\":\"zig programming language\"}");
+    try testing.expect(r.ok and r.sources.len > 0);
+    const p = try call(&reg, &env, arena.allocator(), "fetch_url", "{\"url\":\"https://ziglang.org/\"}");
+    try testing.expect(p.ok and std.mem.indexOf(u8, p.text, "Zig") != null);
+}

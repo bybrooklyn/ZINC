@@ -1,5 +1,6 @@
-# Formatting and the test suite on every push (no GPU: the GPU tests skip without libcuda).
-# Tests build for x86_64_v3, since runners may lack AVX-512; the AVX-512 build is compiled too.
+# Formatting, every test and the cross builds on every push (no GPU: the GPU tests skip, and
+# the report step lists them). Tests build for x86_64_v3, since runners may lack AVX-512;
+# the AVX-512 build is compiled too.
 name: ci
 on:
   push:
@@ -20,7 +21,24 @@ jobs:
           echo "$sum  $f" | sha256sum -c -
           tar -xJf "$f"
           echo "$PWD/zig-x86_64-linux-$ZIG_VER" >> "$GITHUB_PATH"
-      - run: zig fmt --check src build.zig gui/src
+      - run: zig fmt --check src build.zig tools/uipack.zig tools/test_runner
       - run: bash -n install.sh
       - run: zig build check -Dcpu=x86_64_v4+avx512vnni+gfni
-      - run: zig build test -Dcpu=x86_64_v3 --release=fast --summary all
+      - run: zig build test-all -Dcpu=x86_64_v3 --release=fast --summary all --test-timeout 10m
+  cross:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [aarch64-macos, aarch64-linux]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zig
+        run: |
+          f="zig-x86_64-linux-$ZIG_VER.tar.xz"
+          curl -fsSL "https://ziglang.org/download/$ZIG_VER/$f" -o "$f"
+          sum="$(curl -fsSL https://ziglang.org/download/index.json | grep -A3 "\"$f\"\|/$f\"" | grep '"shasum"' | head -n1 | cut -d'"' -f4)"
+          test -n "$sum"
+          echo "$sum  $f" | sha256sum -c -
+          tar -xJf "$f"
+          echo "$PWD/zig-x86_64-linux-$ZIG_VER" >> "$GITHUB_PATH"
+      - run: zig build -Dtarget=${{ matrix.target }} --release=fast

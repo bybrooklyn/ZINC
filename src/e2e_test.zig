@@ -1,0 +1,309 @@
+//! The CLI against a real `zn serve` of the tiny model on a free port (HOME in a temp dir):
+//! detection, `zn chat` as a client (two turns, the second reusing the first's tokens),
+//! `zn status` and `zn stop`.
+const std = @import("std");
+const zinc = @import("zinc");
+const zn_exe = @import("zn_exe").zn_exe;
+const t = std.testing;
+
+/// One token per printable ASCII byte, plus the chat template's control tokens.
+fn tokenizerJson(w: *std.Io.Writer) !void {
+    try w.writeAll("{\"model\":{\"vocab\":{\"\\n\":10");
+    for (0x20..0x7f) |b| {
+        try w.writeAll(",\"");
+        if (b == '"' or b == '\\') try w.writeByte('\\');
+        try w.print("{c}\":{d}", .{ @as(u8, @intCast(b)), b });
+    }
+    try w.writeAll("},\"merges\":[]},\"added_tokens\":[");
+    const specials = [_][]const u8{ "<|im_start|>", "<|im_end|>", "<think>", "</think>" };
+    for (specials, 0..) |s, i| try w.print("{s}{{\"id\":{d},\"content\":\"{s}\"}}", .{ if (i > 0) "," else "", 200 + i, s });
+    try w.writeAll("]}");
+}
+
+fn freePort() !u16 {
+    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    defer _ = std.c.close(fd);
+    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    if (std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.BindFailed;
+    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
+    _ = std.c.getsockname(fd, @ptrCast(&addr), &len);
+    return std.mem.bigToNative(u16, addr.port);
+}
+
+const Server = struct {
+    child: std.process.Child,
+    port: u16,
+    home: []const u8,
+    target: zinc.running.Target,
+};
+
+/// The tiny model with the byte tokenizer in ROOT/model.
+fn modelDir(io: std.Io, a: std.mem.Allocator, root: []const u8) ![]const u8 {
+    const dir = try std.fmt.allocPrint(a, "{s}/model", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    const files = .{ .{ "config.json", zinc.engine.testdata.config }, .{ "model.safetensors", zinc.engine.testdata.model } };
+    inline for (files) |f| try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, f[0] }), .data = f[1] });
+    var tj: std.Io.Writer.Allocating = .init(a);
+    try tokenizerJson(&tj.writer);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/tokenizer.json", .{dir}), .data = tj.written() });
+    return dir;
+}
+
+/// `zn serve` on the tiny model, up and answering /health.
+fn start(io: std.Io, a: std.mem.Allocator, root: []const u8) !Server {
+    const dir = try modelDir(io, a, root);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/.zinc", .{home}));
+    const port = try freePort();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try zinc.child.mark(&env); // it dies with the test runner
+    const ps = try std.fmt.allocPrint(a, "{d}", .{port});
+    const log = try std.Io.Dir.cwd().createFile(io, try std.fmt.allocPrint(a, "{s}/serve.log", .{root}), .{});
+    defer log.close(io);
+    const child = try std.process.spawn(io, .{
+        .argv = &.{ zn_exe, "serve", "--model", dir, "--port", ps, "--gpu", "off", "--threads", "1", "--ctx", "2048", "--sessions", "2" },
+        .environ_map = &env,
+        .stdin = .ignore,
+        .stdout = .{ .file = log },
+        .stderr = .{ .file = log },
+    });
+    var s: Server = .{ .child = child, .port = port, .home = home, .target = .{ .port = port, .data = try std.fmt.allocPrint(a, "{s}/.zinc", .{home}), .unit = "/nonexistent/zn.service" } };
+    var i: usize = 0;
+    while (zinc.running.probe(a, port) == null) : (i += 1) {
+        if (i > 600) {
+            s.child.kill(io);
+            return error.ServerDidNotStart;
+        }
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+    return s;
+}
+
+test "zn chat uses a running server; zn status and zn stop" {
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var s = try start(io, a, root);
+    var stopped = false;
+    defer if (!stopped) s.child.kill(io);
+
+    // detection: ZInC answers /health; a closed port is nothing
+    const h = zinc.running.probe(a, s.port).?;
+    try t.expectEqual(s.child.id.?, @as(std.c.pid_t, @intCast(h.get("pid").?.integer)));
+    try t.expect(zinc.running.probe(a, try freePort()) == null);
+
+    // the chat as a client: two turns, the second reuses the first's prompt and reply
+    var r = try zinc.chat_remote.Remote.init(t.allocator, a, s.port, null);
+    try t.expectEqual(@as(usize, 2048), r.n_ctx);
+    r.max_tokens = 6;
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var c = zinc.chat_repl.Chat.init(t.allocator, io, .{ .remote = &r }, &out.writer, false);
+    defer c.deinit();
+    try t.expect(try c.line("/think off"));
+    try t.expect(try c.line("/temp 0"));
+    try t.expect(try c.line("hello there"));
+    const first = r.last;
+    try t.expect(first.tokens > 0 and first.prompt > 0);
+    try t.expectEqual(@as(usize, 2), c.convo.msgs.items.len);
+    try t.expect(try c.line("and again"));
+    try t.expect(r.last.reused >= first.prompt);
+    try t.expectEqual(@as(usize, 4), c.convo.msgs.items.len);
+    try t.expect(try c.line("/retry"));
+    try t.expectEqual(@as(usize, 4), c.convo.msgs.items.len);
+    try t.expect(try c.line("/undo"));
+    try t.expectEqual(@as(usize, 2), c.convo.msgs.items.len);
+    try t.expect(try c.line("/stats"));
+    try t.expect(std.mem.indexOf(u8, out.written(), "prefix reuses") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "error") == null);
+
+    // zn status, then zn stop: SIGTERM to the server the pid file and /health name
+    var so: std.Io.Writer.Allocating = .init(a);
+    try t.expectEqual(@as(u8, 0), try zinc.ctl.status(io, a, s.target, &so.writer));
+    try t.expect(std.mem.indexOf(u8, so.written(), "running on http://127.0.0.1:") != null);
+    try t.expect(std.mem.indexOf(u8, so.written(), "conversations: ") != null);
+    try t.expect(zinc.running.pidState(io, a, s.target) == .live);
+    so.clearRetainingCapacity();
+    try t.expectEqual(@as(u8, 0), try zinc.ctl.stop(io, a, s.target, 30, &so.writer));
+    try t.expect(std.mem.indexOf(u8, so.written(), "stopped") != null);
+    _ = try s.child.wait(io);
+    stopped = true;
+    try t.expect(zinc.running.probe(a, s.port) == null);
+    // the pid file is gone (stale ones are removed); status says not running
+    try t.expect(zinc.running.pidState(io, a, s.target) == .none);
+    so.clearRetainingCapacity();
+    try t.expectEqual(@as(u8, 1), try zinc.ctl.status(io, a, s.target, &so.writer));
+    try t.expect(std.mem.indexOf(u8, so.written(), "not running") != null);
+}
+
+// `zn eval --dry --local` twice: it starts and stops its own server, runs every category
+// (coding through the sandbox), saves a JSON line each time, and the second compares.
+test "zn eval against the tiny model, end to end" {
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    if (!zinc.eval_sandbox.available(io, a)) return error.SkipZigTest; // no bwrap: coding cannot run
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const dir = try modelDir(io, a, root);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, home);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const data = try std.fmt.allocPrint(a, "{s}/evals", .{cwd_buf[0..try std.Io.Dir.cwd().realPath(io, &cwd_buf)]});
+    const argv = [_][]const u8{ zn_exe, "eval", "--dry", "--local", dir, "--serve", "--gpu off --threads 1 --ctx 16384 --sessions 1", "--data", data, "--compare" };
+    var outs: [2][]const u8 = undefined;
+    for (&outs) |*o| {
+        const r = try std.process.run(a, io, .{ .argv = &argv, .environ_map = &env, .timeout = .{ .duration = .{ .raw = .fromSeconds(300), .clock = .awake } } });
+        o.* = r.stdout;
+        if (r.term != .exited or r.term.exited != 0) std.debug.print("zn eval:\n{s}{s}\n", .{ r.stdout, r.stderr });
+        try t.expect(r.term == .exited and r.term.exited == 0);
+        for ([_][]const u8{ "coding", "tools", "recall_1k", "math", "saved to" }) |w| try t.expect(std.mem.indexOf(u8, r.stdout, w) != null);
+        try t.expect(std.mem.indexOf(u8, r.stdout, "ERROR") == null);
+    }
+    try t.expect(std.mem.indexOf(u8, outs[0], "no earlier valid run") != null);
+    // greedy on the same server build: nothing flips
+    try t.expect(std.mem.indexOf(u8, outs[1], "lost 0, gained 0") != null);
+    try t.expect(std.mem.indexOf(u8, outs[1], "REGRESSION") == null);
+    const body = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/.zinc/evals/dry.jsonl", .{home}), a, .limited(1 << 20));
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, body, "\n"));
+    const rec = try std.json.parseFromSliceLeaky(zinc.eval_record.Record, a, body[0..std.mem.indexOfScalar(u8, body, '\n').?], .{ .ignore_unknown_fields = true });
+    try t.expect(rec.valid);
+    try t.expectEqual(@as(usize, 4), rec.cats.len);
+    try t.expectEqual(@as(usize, 3), rec.cats[0].n); // coding: 3 items scored in the sandbox
+    try t.expect(rec.commit.len > 0);
+    // every scored item has its reply in the trace
+    const trace = try std.Io.Dir.cwd().readFileAlloc(io, rec.trace, a, .limited(1 << 20));
+    var n: usize = 0;
+    for (rec.cats) |c| n += c.n;
+    try t.expectEqual(n, std.mem.count(u8, trace, "\n"));
+    try t.expect(std.mem.indexOf(u8, trace, "\"id\":\"gsm/0\"") != null);
+}
+
+// The serve that `zn eval --local` starts dies with it, even when eval is SIGKILLed
+// (sys/child.zig): no 13 GB orphan after a killed eval.
+test "zn eval --local: a killed eval takes its server with it" {
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const dir = try modelDir(io, a, root);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, home);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    var eval = try std.process.spawn(io, .{
+        .argv = &.{ zn_exe, "eval", "--dry", "--local", dir, "--serve", "--gpu off --threads 1 --ctx 4096 --sessions 1" },
+        .environ_map = &env,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    var killed = false;
+    defer if (!killed) eval.kill(io);
+    // its "starting zn serve on port N", then that server's pid from /health
+    var out: std.ArrayList(u8) = .empty;
+    const port = while (true) {
+        var pf = [_]std.c.pollfd{.{ .fd = eval.stdout.?.handle, .events = std.c.POLL.IN, .revents = 0 }};
+        if (std.c.poll(&pf, 1, 60_000) != 1) return error.NoServeLine;
+        var b: [512]u8 = undefined;
+        const n = std.c.read(pf[0].fd, &b, b.len);
+        if (n <= 0) return error.EvalExited;
+        try out.appendSlice(a, b[0..@intCast(n)]);
+        const k = "starting zn serve on port ";
+        const i = std.mem.indexOf(u8, out.items, k) orelse continue;
+        const rest = out.items[i + k.len ..];
+        const end = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
+        break try std.fmt.parseInt(u16, rest[0..end], 10);
+    };
+    var pid: std.c.pid_t = 0;
+    for (0..600) |_| {
+        if (zinc.running.probe(a, port)) |h| {
+            pid = @intCast(h.get("pid").?.integer);
+            break;
+        }
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+    try t.expect(pid > 0);
+    _ = std.c.kill(eval.id.?, .KILL);
+    _ = eval.wait(io) catch {};
+    killed = true;
+    for (0..300) |_| {
+        if (!zinc.running.alive(pid)) break;
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    } else {
+        _ = std.c.kill(pid, .KILL);
+        return error.ServeOrphaned;
+    }
+}
+
+/// One raw request; the reply's status line.
+fn request(port: u16, req: []const u8, buf: []u8) ![]const u8 {
+    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    defer _ = std.c.close(fd);
+    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.ConnectFailed;
+    _ = std.c.write(fd, req.ptr, req.len);
+    const n = std.c.read(fd, buf.ptr, buf.len);
+    if (n <= 0) return error.NoReply;
+    const r = buf[0..@intCast(n)];
+    return r[0 .. std.mem.indexOf(u8, r, "\r\n") orelse r.len];
+}
+
+test "POST /zinc/admin/restart stops gracefully and comes back in the same process" {
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    // the key from serve.env (zn setup's), read by a serve started by hand
+    try tmp.dir.createDirPath(io, "home/.zinc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.zinc/serve.env", .data = "ZINC_API_KEY=k1\n" });
+    var s = try start(io, a, root);
+    defer s.child.kill(io);
+    var rb: [512]u8 = undefined;
+    const rst = "POST /zinc/admin/restart HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n";
+    try t.expectEqualStrings("HTTP/1.1 401 Unauthorized", try request(s.port, rst ++ "\r\n", &rb)); // loopback too
+    try t.expectEqualStrings("HTTP/1.1 202 Accepted", try request(s.port, rst ++ "x-api-key: k1\r\n\r\n", &rb));
+    // the stop path, then exec: the same pid answers again
+    const log_path = try std.fmt.allocPrint(a, "{s}/serve.log", .{root});
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const log = std.Io.Dir.cwd().readFileAlloc(io, log_path, a, .limited(1 << 20)) catch "";
+        // the new process (it may write over the old one's lines): --ctx 2048 is dropped
+        // on the way (the admin page owns it), so config.json's default applies
+        if (std.mem.indexOf(u8, log, "restarting") != null and std.mem.indexOf(u8, log, "context 1048576") != null and std.mem.indexOf(u8, log, "listening on") != null) break;
+        if (i > 600) {
+            std.debug.print("serve.log:\n{s}\n", .{log});
+            return error.NoRestart;
+        }
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+    i = 0;
+    while (zinc.running.probe(a, s.port) == null) : (i += 1) {
+        if (i > 600) return error.NoRestart;
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+    const h = zinc.running.probe(a, s.port).?;
+    try t.expectEqual(s.child.id.?, @as(std.c.pid_t, @intCast(h.get("pid").?.integer)));
+}

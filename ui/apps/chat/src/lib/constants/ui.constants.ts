@@ -1,0 +1,118 @@
+import {
+	SHORTCUT_NEW_CHAT,
+	SHORTCUT_SEARCH,
+	SHORTCUT_SETTINGS
+} from './keyboard-shortcuts.constants';
+import { ROUTES } from './routes.constants';
+import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '#lib/llama-ui/constants/index.ts';
+import Plus from '@lucide/svelte/icons/plus';
+import Search from '@lucide/svelte/icons/search';
+import Settings from '@lucide/svelte/icons/settings';
+import { SidebarAction } from '#lib/enums/index.ts';
+import type { DesktopIconStripItem } from '#lib/types/index.ts';
+
+export { COLLAPSIBLE_TRANSITION_MS } from '#lib/llama-ui/constants/index.ts';
+
+/** Delay before a copied affordance resets from its check to the copy icon. */
+export const COPY_FEEDBACK_RESET_MS = 1500;
+
+export const OPEN_OVERLAY_SELECTOR = [
+	'[role="dialog"][data-state="open"]',
+	'[role="alertdialog"][data-state="open"]',
+	'[role="menu"][data-state="open"]',
+	'[role="listbox"][data-state="open"]',
+	'[data-slot="popover-content"][data-state="open"]'
+].join(', ');
+
+/** How long a sidebar chat row takes to slide out of a section, or into one. */
+export const SIDEBAR_ROW_SLIDE_MS = 200;
+
+/** Chats a sidebar section shows before its "Show more" row. */
+export const SIDEBAR_SECTION_PREVIEW_COUNT = 6;
+
+export const SIDEBAR_SHOW_MORE_ROW_CLASS =
+	'sidebar-show-more sticky bottom-0 z-10 pb-2 max-md:-bottom-6 max-md:pb-6';
+
+/** Ids of the sidebar's conversation sections, for their folded state. */
+export const SIDEBAR_SECTION_IDS = {
+	RECENT: 'recent'
+} as const;
+
+/** Data attributes for app-level DOM contracts. */
+export const UI_DATA_ATTRS = {
+	...LIB_UI_DATA_ATTRS,
+	ACTIVE: 'data-active',
+	/** On <html> while the main chat form is expanded (a full-screen sheet on a phone). */
+	CHAT_FORM_SHEET: 'data-chat-form-sheet',
+	CONVERSATION_ROW: 'data-conversation-row'
+} as const;
+
+export const TOOLTIP_DELAY_DURATION = 500;
+
+export const STATS_UNITS = {
+	TOKENS_PER_SECOND: 'tk/s'
+} as const;
+
+export const DEFAULT_MOBILE_BREAKPOINT = 768;
+
+export const ICON_STRIP_TRANSITION_DURATION = 150;
+export const ICON_STRIP_TRANSITION_DELAY_MULTIPLIER = 50;
+
+/** Collapsed desktop sidebar strip width, matching its `md:w-12`. */
+export const SIDEBAR_COLLAPSED_WIDTH = '3rem';
+/** Bounds the expanded desktop sidebar can be dragged between. */
+export const SIDEBAR_MIN_WIDTH = '18rem';
+export const SIDEBAR_MAX_WIDTH = '32rem';
+/** Dragging the sidebar edge narrower than this snaps it to the pointer; letting go hides it. */
+export const SIDEBAR_COLLAPSE_WIDTH = '9rem';
+/** How far past its min or max width a drag can stretch the sidebar before it resists fully. */
+export const SIDEBAR_OVERSTRETCH_PX = 80;
+/** Spring-back duration when a drag ends outside the width bounds. */
+export const SIDEBAR_SETTLE_MS = 300;
+/** Duration of the sidebar's open and close slide, matching its `duration-200` transition. */
+export const SIDEBAR_TOGGLE_MS = 200;
+/** The sidebar's contents fading out while a phone's full-screen search covers them, and back in. */
+export const SIDEBAR_CONTENT_FADE_MS = 200;
+
+/** Phone sidebar reveal: the page slides aside by this share of the screen, up to the max width. */
+export const SIDEBAR_REVEAL_RATIO = 0.8;
+export const SIDEBAR_REVEAL_MAX_WIDTH = '20rem';
+/** Duration of the phone sidebar reveal, matching the page's `duration-300` slide. */
+export const SIDEBAR_REVEAL_MS = 300;
+/** Wait after a tap in the phone sidebar closes it, before the tap's page or dialog appears. */
+export const SIDEBAR_REVEAL_ACTION_DELAY_MS = 180;
+/** A swipe that starts this close to the left edge can open the phone sidebar. */
+export const SIDEBAR_REVEAL_EDGE_PX = 24;
+/** Movement before a reveal swipe locks to a horizontal drag. */
+export const SIDEBAR_REVEAL_SLOP_PX = 8;
+/** A rightward swipe this long from anywhere on the page opens the phone sidebar too. */
+export const SIDEBAR_REVEAL_SWIPE_PX = 16;
+/** Share of the reveal a drag must cover to open or close the phone sidebar when let go slowly. */
+export const SIDEBAR_REVEAL_COMMIT_RATIO = 0.3;
+/** Release speed past which a drag opens or closes the phone sidebar the way it was heading. */
+export const SIDEBAR_REVEAL_FLING_PX_PER_MS = 0.3;
+
+/** Hold time before a phone conversation row opens its action menu. */
+export const ROW_LONG_PRESS_MS = 450;
+/** Drift that cancels a row hold, so scrolling still works. */
+export const ROW_LONG_PRESS_SLOP_PX = 8;
+
+export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
+	{
+		action: SidebarAction.NEW_CHAT,
+		icon: Plus,
+		keys: SHORTCUT_NEW_CHAT,
+		tooltip: 'New'
+	},
+	{ action: SidebarAction.SEARCH, icon: Search, keys: SHORTCUT_SEARCH, tooltip: 'Search' },
+	{
+		action: SidebarAction.SETTINGS,
+		activeRouteId: ROUTES.SETTINGS,
+		icon: Settings,
+		keys: SHORTCUT_SETTINGS,
+		tooltip: 'Settings'
+	}
+];
+
+/** A light haptic tap's length where the browser vibrates (Android): a click, not a buzz. */
+export const HAPTIC_TAP_MS = 8;

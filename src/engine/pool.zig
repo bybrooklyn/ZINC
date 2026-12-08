@@ -8,14 +8,19 @@ const spin_limit = 40000;
 /// Task index of a job being set up: no index is below it, so nothing can be claimed.
 const closed: u64 = std.math.maxInt(u32);
 
-extern "c" fn zinc_pin_thread_cpu(cpu_id: c_int) void;
+const topo = @import("../gov/topo.zig");
 
-/// ZINC_PIN=1: worker i runs on logical CPU i (0..n-1 are separate physical cores here), so
-/// two expert threads never share a core. Off by default: on a busy desktop a pinned thread
-/// cannot move away from a loaded core.
-fn pinned() bool {
-    const v = std.c.getenv("ZINC_PIN") orelse return false;
-    return std.mem.eql(u8, std.mem.span(v), "1");
+/// Thread i (the caller is 0) on physical core i (sysfs topology): `.core` lets it use both
+/// SMT siblings, `.cpu` only the first. On by default (`zn bench experts` on a loaded box:
+/// 378 vs 608 us a layer; 16 threads on the SMT siblings 767): the caller (the step thread)
+/// stays unpinned, core 0 left to it, so threads it starts later are not held to one core.
+pub const Pin = enum { off, core, cpu };
+
+/// .core unless ZINC_PIN=0 (or off); ZINC_PIN=cpu: .cpu. Tests: off (their pools run side by side).
+pub fn pinFromEnv() Pin {
+    const v = std.mem.span(std.c.getenv("ZINC_PIN") orelse return if (@import("builtin").is_test) .off else .core);
+    if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off")) return .off;
+    return if (std.mem.eql(u8, v, "cpu")) .cpu else .core;
 }
 
 /// Worker threads for row-parallel matvecs. Idle workers sleep on a futex.
@@ -30,19 +35,31 @@ pub const Pool = struct {
     func: *const fn (*anyopaque, usize) void = undefined,
     ctx: *anyopaque = undefined,
     stop: bool = false,
+    bg: ?u32 = null, // epoch of a started job not waited for (start), its tasks
+    bg_n: u32 = 0,
 
     /// `n_threads` counts the calling thread, so it spawns `n_threads - 1` workers. If a spawn
     /// fails, the workers already started are stopped and everything is freed once.
     pub fn create(gpa: std.mem.Allocator, io: std.Io, n_threads: usize) !*Pool {
+        return createPinned(gpa, io, n_threads, pinFromEnv(), false);
+    }
+
+    /// With `caller`, the calling thread is pinned to core 0 too, for good.
+    pub fn createPinned(gpa: std.mem.Allocator, io: std.Io, n_threads: usize, pin: Pin, caller: bool) !*Pool {
         const self = try gpa.create(Pool);
         errdefer gpa.destroy(self);
         const threads = try gpa.alloc(std.Thread, n_threads -| 1);
         errdefer gpa.free(threads);
         self.* = .{ .io = io, .gpa = gpa, .threads = threads[0..0] }; // grows as workers start
-        const pin = pinned() and n_threads <= (std.Thread.getCpuCount() catch 0) / 2;
-        if (pin) zinc_pin_thread_cpu(0);
-        for (threads, 1..) |*t, cpu| {
-            t.* = std.Thread.spawn(.{}, worker, .{ self, if (pin) @as(c_int, @intCast(cpu)) else -1 }) catch |e| {
+        var cores: [topo.max_cpus]topo.Mask = undefined;
+        const n_cores = if (pin == .off) 0 else topo.cores(io, &cores);
+        const on = n_cores >= n_threads; // one core each, or none pinned
+        for (cores[0..n_cores]) |*m| if (pin == .cpu) {
+            m.* = topo.first(m.*);
+        };
+        if (on and caller) _ = topo.pin(cores[0]);
+        for (threads, 1..) |*t, i| {
+            t.* = std.Thread.spawn(.{}, worker, .{ self, if (on) cores[i] else null }) catch |e| {
                 self.stopWorkers();
                 return e;
             };
@@ -59,6 +76,7 @@ pub const Pool = struct {
     }
 
     pub fn destroy(self: *Pool) void {
+        self.finish();
         self.stopWorkers();
         self.gpa.free(self.threads);
         self.gpa.destroy(self);
@@ -67,10 +85,38 @@ pub const Pool = struct {
     /// Run `func(ctx, i)` for i in [0, n_tasks) across all threads; returns when all are done.
     /// It waits for the tasks, not the workers: a worker that wakes late finds the job taken.
     pub fn run(self: *Pool, n_tasks: usize, ctx: *anyopaque, func: *const fn (*anyopaque, usize) void) void {
+        self.finish();
         if (n_tasks <= 1 or self.threads.len == 0) {
             for (0..n_tasks) |i| func(ctx, i);
             return;
         }
+        const e = self.post(n_tasks, ctx, func, n_tasks - 1);
+        self.drain(e);
+        self.wait(@intCast(n_tasks));
+    }
+
+    /// run without waiting: the workers take the tasks, finish (or the next run) waits for
+    /// them; ctx must live until then. With no workers the tasks run here.
+    pub fn start(self: *Pool, n_tasks: usize, ctx: *anyopaque, func: *const fn (*anyopaque, usize) void) void {
+        self.finish();
+        if (n_tasks == 0 or self.threads.len == 0) {
+            for (0..n_tasks) |i| func(ctx, i);
+            return;
+        }
+        self.bg = self.post(n_tasks, ctx, func, n_tasks);
+        self.bg_n = @intCast(n_tasks);
+    }
+
+    /// Wait for start's tasks, taking what is left of them.
+    pub fn finish(self: *Pool) void {
+        const e = self.bg orelse return;
+        self.bg = null;
+        self.drain(e);
+        self.wait(self.bg_n);
+    }
+
+    /// Publish a job and wake `wake` workers; its epoch.
+    fn post(self: *Pool, n_tasks: usize, ctx: *anyopaque, func: *const fn (*anyopaque, usize) void, wake: usize) u32 {
         const e = self.epoch.load(.monotonic) +% 1;
         // Close the last job before changing n_tasks: a late worker holding its counter
         // would otherwise check its index against the new count and claim a task again.
@@ -82,9 +128,11 @@ pub const Pool = struct {
         self.next.store(@as(u64, e) << 32, .release);
         self.epoch.store(e, .release);
         // as many workers as there are tasks beyond the caller's own
-        self.io.futexWake(u32, &self.epoch.raw, @intCast(@min(n_tasks - 1, self.threads.len)));
-        self.drain(e);
-        const n: u32 = @intCast(n_tasks);
+        self.io.futexWake(u32, &self.epoch.raw, @intCast(@min(wake, self.threads.len)));
+        return e;
+    }
+
+    fn wait(self: *Pool, n: u32) void {
         var spins: u32 = 0;
         while (true) {
             const d = self.done.load(.acquire);
@@ -110,8 +158,8 @@ pub const Pool = struct {
         }
     }
 
-    fn worker(self: *Pool, cpu: c_int) void {
-        if (cpu >= 0) zinc_pin_thread_cpu(cpu);
+    fn worker(self: *Pool, core: ?topo.Mask) void {
+        if (core) |m| _ = topo.pin(m);
         var seen: u32 = 0;
         while (true) {
             var spins: u32 = 0;
@@ -243,6 +291,29 @@ test "runThen: each second task sees its group's first tasks done" {
     }
 }
 
+test "started jobs run every task once, waited for by finish or the next run" {
+    const gpa = std.testing.allocator;
+    const pool = try Pool.create(gpa, std.testing.io, 4);
+    defer pool.destroy();
+    const Job = struct {
+        hits: [24]std.atomic.Value(u32) = @splat(.init(0)),
+        fn work(p: *anyopaque, i: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            for (0..100 * (i % 4)) |_| std.atomic.spinLoopHint();
+            _ = j.hits[i].fetchAdd(1, .monotonic);
+        }
+    };
+    for (0..2000) |round| {
+        var a: Job = .{};
+        var b: Job = .{};
+        const n = 1 + round % 24;
+        pool.start(n, &a, Job.work);
+        if (round % 2 == 0) pool.finish() else pool.run(n, &b, Job.work);
+        for (a.hits[0..n]) |h| try std.testing.expectEqual(@as(u32, 1), h.load(.monotonic));
+        for (b.hits[0..n]) |h| try std.testing.expectEqual(@as(u32, @intCast(round % 2)), h.load(.monotonic));
+    }
+}
+
 test "every task of every job runs exactly once, whatever the task count" {
     const gpa = std.testing.allocator;
     const pool = try Pool.create(gpa, std.testing.io, 6);
@@ -262,4 +333,19 @@ test "every task of every job runs exactly once, whatever the task count" {
         for (job.hits[0..n]) |h| try std.testing.expectEqual(@as(u32, 1), h.load(.monotonic));
         for (job.hits[n..]) |h| try std.testing.expectEqual(@as(u32, 0), h.load(.monotonic));
     }
+}
+
+test "a pinned pool runs every task (or runs unpinned where it cannot pin)" {
+    const pool = try Pool.createPinned(std.testing.allocator, std.testing.io, 2, .core, false);
+    defer pool.destroy();
+    const Job = struct {
+        n: std.atomic.Value(u32) = .init(0),
+        fn work(p: *anyopaque, _: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            _ = j.n.fetchAdd(1, .monotonic);
+        }
+    };
+    var job: Job = .{};
+    pool.run(10, &job, Job.work);
+    try std.testing.expectEqual(@as(u32, 10), job.n.load(.monotonic));
 }

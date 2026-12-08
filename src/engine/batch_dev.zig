@@ -1,0 +1,456 @@
+//! Several conversations on the GPU-resident trunk. Each decoding stream has a slot: its
+//! GDN state in VRAM, its own attention mirror (attn_dev.zig; the mirrors share the plan's
+//! budget), and, once it drafts, VRAM copies to cut a speculative round back. Dev's one set
+//! of GDN buffers holds the `resident` stream, which steps alone as before (Dev.step and
+//! its graphs; verify_dev rounds). Together, streams go through batch_round.zig: each adds
+//! its pending token and drafts, and a stream with drafts is cut back by `keep`.
+const std = @import("std");
+const hal = @import("../gpu/hal.zig");
+const Model = @import("model.zig").Model;
+const State = @import("state.zig").State;
+const devstep = @import("devstep.zig");
+const Dev = devstep.Dev;
+const GdnDev = devstep.GdnDev;
+const attn_dev = @import("attn_dev.zig");
+const AttnDev = attn_dev.AttnDev;
+const verify_dev = @import("verify_dev.zig");
+const gdn_round = @import("gdn_round.zig");
+const gdn_tree = @import("gdn_tree.zig");
+const batch = @import("batch.zig");
+const Ptr = hal.DevPtr;
+
+/// Where a stream's GDN state is: host, its slot, or Dev's buffers (resident).
+pub const Where = enum { host, slot, resident };
+
+/// A stream's input to a round: its pending token, then its drafts.
+pub const Item = struct { st: *State, tokens: []const u32 };
+
+pub const Slot = struct {
+    st: ?*State = null,
+    where: Where = .host,
+    gdn: []?GdnDev = &.{}, // s and hist its own, the rest Dev's
+    ad: ?*AttnDev = null, // its attention mirror
+    // a round's cut-back copies (made on its first draft): GDN state, open groups, PLE
+    gsave: []?verify_dev.GdnSave = &.{},
+    asave: []?verify_dev.AttnSave = &.{},
+    psave: []?verify_dev.PleSave = &.{},
+    scap: usize = 0, // tokens they hold
+    arena: ?std.heap.ArenaAllocator = null,
+    // the current round's
+    p0: usize = 0,
+    o: usize = 0, // first row
+    len: usize = 0,
+    ga: ?*AttnDev = null, // its mirror, when the round runs attention there
+    gtree: bool = false, // the round's GDN ran without copies (gdn_tree)
+};
+
+/// A GDN layer's projections for a round's rows (keep reruns from them).
+pub const Proj = struct { raw: Ptr, z: Ptr, a: Ptr, b: Ptr };
+
+pub const BatchDev = struct {
+    gpa: std.mem.Allocator,
+    d: *Dev,
+    slots: std.ArrayList(*Slot) = .empty,
+    resident: ?*State = null,
+    // round buffers for up to cap rows
+    sc: ?batch.Scratch = null,
+    cap: usize = 0,
+    proj: Ptr = 0, // [cap][q | k | v | idx]
+    logits: Ptr = 0, // [cap][vocab]
+    hproj: []f32 = &.{},
+    gproj: []?Proj = &.{},
+    xrow: Ptr = 0, // a row's x on its way to the expert cache
+    owned: std.ArrayList(Ptr) = .empty, // what the round buffers hold
+    steps: u64 = 0, // rounds run
+    rows: u64 = 0, // their rows
+    on_host: u64 = 0, // streams that got no VRAM slot
+    mirror_rows: u64 = 0, // rows whose attention ran on their mirror, or the CPU core
+    cpu_rows: u64 = 0,
+    pingpong: bool = false, // rounds as two halves in turn (batch_pp.zig), ZINC_PINGPONG=1
+    pp_rounds: u64 = 0,
+    pp: @import("batch_pp.zig").Bufs = .{},
+    /// VRAM left free when making a slot (the desktop, scratch).
+    margin: u64 = 256 << 20,
+    /// Most streams with GDN slots (tests: some streams without one).
+    max_slots: usize = std.math.maxInt(usize),
+    slen: usize, // floats of a layer's GDN state and conv history
+    hlen: usize,
+
+    pub fn init(gpa: std.mem.Allocator, d: *Dev, m: *const Model) BatchDev {
+        const c = &m.cfg;
+        const cd = 2 * c.num_k_heads * c.k_head_dim + c.num_v_heads * c.v_head_dim;
+        if (d.ad) |a| a.dropMirror(); // the streams' own mirrors take its place
+        return .{ .gpa = gpa, .d = d, .slen = c.num_v_heads * c.k_head_dim * c.v_head_dim, .hlen = (c.conv_kernel - 1) * cd, .pingpong = std.c.getenv("ZINC_PINGPONG") != null };
+    }
+
+    pub fn deinit(b: *BatchDev) void {
+        for (b.slots.items) |s| {
+            b.freeSlot(s);
+            b.gpa.destroy(s);
+        }
+        b.slots.deinit(b.gpa);
+        b.freeBufs();
+        b.owned.deinit(b.gpa);
+        b.pp.deinit(b.d.gpu);
+        b.* = undefined;
+    }
+
+    fn freeSlot(b: *BatchDev, s: *Slot) void {
+        for (s.gdn) |g| if (g) |x| {
+            b.d.gpu.freeDev(x.s);
+            b.d.gpu.freeDev(x.hist);
+        };
+        b.gpa.free(s.gdn);
+        s.gdn = &.{};
+        b.freeSaves(s);
+        if (s.ad) |a| a.deinit();
+        s.ad = null;
+    }
+
+    fn freeSaves(b: *BatchDev, s: *Slot) void {
+        for (s.gsave) |g| if (g) |x| if (x.s != 0) b.d.gpu.freeDev(x.s);
+        b.gpa.free(s.gsave);
+        s.gsave = &.{};
+        if (s.arena) |*a| a.deinit();
+        s.arena = null;
+        s.asave = &.{};
+        s.psave = &.{};
+        s.scap = 0;
+    }
+
+    fn freeBufs(b: *BatchDev) void {
+        if (b.sc) |*s| s.deinit();
+        b.sc = null;
+        for (b.owned.items) |p| b.d.gpu.freeDev(p);
+        b.owned.clearRetainingCapacity();
+        b.gpa.free(b.hproj);
+        b.gpa.free(b.gproj);
+        b.hproj = &.{};
+        b.gproj = &.{};
+        b.proj = 0;
+        b.logits = 0;
+        b.xrow = 0;
+        b.cap = 0;
+    }
+
+    pub fn find(b: *BatchDev, st: *const State) ?*Slot {
+        for (b.slots.items) |s| if (s.st == st) return s;
+        return null;
+    }
+
+    /// Where st's GDN state is (host if not attached).
+    pub fn where(b: *BatchDev, st: *const State) Where {
+        return if (b.find(st)) |s| s.where else .host;
+    }
+
+    /// Whether st has a VRAM slot (it may sit in Dev's buffers now): it can join rounds.
+    pub fn slotted(b: *BatchDev, st: *const State) bool {
+        const s = b.find(st) orelse return false;
+        return s.gdn.len > 0;
+    }
+
+    /// st starts decoding: its host GDN state goes to a VRAM slot, or stays on the host
+    /// (it then steps alone) when there is no room for one.
+    pub fn attach(b: *BatchDev, st: *State) !void {
+        if (b.find(st) != null) return;
+        const s = for (b.slots.items) |s| {
+            if (s.st == null) break s;
+        } else blk: {
+            const s = try b.gpa.create(Slot);
+            s.* = .{};
+            b.slots.append(b.gpa, s) catch |e| {
+                b.gpa.destroy(s);
+                return e;
+            };
+            break :blk s;
+        };
+        s.st = st;
+        s.where = .host;
+        // the state may have been rewound since its mirror last saw it (as Dev.push)
+        if (s.ad) |a| {
+            a.stale = true;
+            a.off = false;
+        }
+        var made: usize = 0;
+        for (b.slots.items) |o| made += @intFromBool(o.gdn.len > 0);
+        if (s.gdn.len == 0) (if (made < b.max_slots) b.makeGdn(s) else error.OutOfMemory) catch {
+            b.on_host += 1; // no room: it steps alone from the host
+            return;
+        };
+        for (st.layers, s.gdn) |*ls, g| if (g) |x| {
+            try b.d.gpu.put(x.s, ls.gdn.?.s);
+            try b.d.gpu.put(x.hist, ls.gdn.?.hist);
+        };
+        s.where = .slot;
+    }
+
+    fn room(b: *const BatchDev, need: u64) bool {
+        return b.d.gpu.freeVram() >= need +| b.margin;
+    }
+
+    fn makeGdn(b: *BatchDev, s: *Slot) !void {
+        const gpu = b.d.gpu;
+        var need: u64 = 0;
+        for (b.d.gdn) |g| need += if (g != null) (b.slen + b.hlen) * 4 else 0;
+        if (!b.room(need)) return error.OutOfMemory;
+        const gdn = try b.gpa.alloc(?GdnDev, b.d.gdn.len);
+        @memset(gdn, null);
+        s.gdn = gdn;
+        errdefer {
+            for (s.gdn) |g| if (g) |x| {
+                gpu.freeDev(x.s);
+                gpu.freeDev(x.hist);
+            };
+            b.gpa.free(s.gdn);
+            s.gdn = &.{};
+        }
+        for (b.d.gdn, gdn) |g, *x| if (g) |shared| {
+            var mine = shared;
+            mine.s = try gpu.allocF32(b.slen);
+            mine.hist = gpu.allocF32(b.hlen) catch |e| {
+                gpu.freeDev(mine.s);
+                return e;
+            };
+            x.* = mine;
+        };
+    }
+
+    /// st stops decoding: its GDN state back on the host, its slot free (buffers kept,
+    /// the mirror's rows freed: the next request rebuilds it anyway).
+    pub fn detach(b: *BatchDev, st: *State) !void {
+        const s = b.find(st) orelse return;
+        defer s.st = null;
+        if (s.ad) |a| a.dropMirror();
+        switch (s.where) {
+            .host => {},
+            .slot => for (st.layers, s.gdn) |*ls, g| if (g) |x| {
+                try b.d.gpu.get(ls.gdn.?.s, x.s);
+                try b.d.gpu.get(ls.gdn.?.hist, x.hist);
+            },
+            .resident => {
+                try b.d.pull(st);
+                b.resident = null;
+            },
+        }
+        s.where = .host;
+    }
+
+    /// Dev's GDN buffers free for another user (prefill, a batch): the resident stream
+    /// moves to its slot (or the host).
+    pub fn quiesce(b: *BatchDev) !void {
+        const st = b.resident orelse return;
+        const s = b.find(st).?;
+        if (s.gdn.len == 0) {
+            try b.d.pull(st);
+            s.where = .host;
+        } else {
+            for (s.gdn, b.d.gdn) |mine, shared| if (mine) |x| {
+                try b.d.gpu.copy(x.s, shared.?.s, b.slen);
+                try b.d.gpu.copy(x.hist, shared.?.hist, b.hlen);
+            };
+            s.where = .slot;
+        }
+        b.resident = null;
+    }
+
+    fn makeResident(b: *BatchDev, st: *State) !*Slot {
+        const s = b.find(st) orelse return error.NotAttached;
+        if (b.resident == st) return s;
+        try b.quiesce();
+        switch (s.where) {
+            .host => try b.d.push(st),
+            .slot => for (s.gdn, b.d.gdn) |mine, shared| if (mine) |x| {
+                try b.d.gpu.copy(shared.?.s, x.s, b.slen);
+                try b.d.gpu.copy(shared.?.hist, x.hist, b.hlen);
+            },
+            .resident => unreachable,
+        }
+        s.where = .resident;
+        b.resident = st;
+        return s;
+    }
+
+    /// s's mirror (made on first use), its budget the plan's less the other mirrors'.
+    pub fn mirror(b: *BatchDev, m: *const Model, s: *Slot) ?*AttnDev {
+        if (!devstep.gpu_attn or b.d.ad_failed) return null;
+        if (s.ad == null) s.ad = AttnDev.forModel(b.gpa, b.d.gpu, &m.cfg, m.layers) catch |e| blk: {
+            std.debug.print("gpu attention: {s}, on the CPU instead\n", .{@errorName(e)});
+            b.d.ad_failed = true;
+            break :blk null;
+        };
+        const a = s.ad orelse return null;
+        var want: usize = 0;
+        for (a.layers) |l| want += @intFromBool(l != null);
+        const total = std.math.mul(usize, attn_dev.max_cap, want * a.m.tokBytes()) catch std.math.maxInt(usize);
+        var others: usize = if (b.d.ad) |x| x.bytes() else 0;
+        for (b.slots.items) |o| if (o != s) if (o.ad) |x| {
+            others += x.bytes();
+        };
+        a.limit = total -| others;
+        return a;
+    }
+
+    /// One step of st alone: Dev.step (graphs, its mirror) on Dev's buffers.
+    pub fn single(b: *BatchDev, m: *const Model, st: *State, token: u32, want_streams: bool) ![]const f32 {
+        const s = try b.makeResident(st);
+        _ = b.mirror(m, s);
+        const saved = b.d.ad;
+        b.d.ad = s.ad;
+        defer {
+            s.ad = b.d.ad;
+            b.d.ad = saved;
+        }
+        if (b.d.ad) |a| if (a.st == st and a.pos != st.pos) try a.sync(st); // rows from batches
+        b.d.want_streams = want_streams;
+        defer b.d.want_streams = false;
+        return (try b.d.step(m, st, token, true, null)).?;
+    }
+
+    /// Whether st alone can verify n nodes (paths of at most `longest`) in a round.
+    pub fn soloReady(b: *BatchDev, m: *const Model, st: *State, n: usize, longest: usize) bool {
+        return verify_dev.readyTree(m, st, b.d, n, longest);
+    }
+
+    /// st's speculative round alone (verify_dev, as Session's): segs its paths.
+    pub fn soloRound(b: *BatchDev, m: *const Model, st: *State, tokens: []const u32, segs: []const usize, logits: []f32, streams: ?[]f32) !void {
+        const s = try b.makeResident(st);
+        _ = b.mirror(m, s);
+        const saved = b.d.ad;
+        b.d.ad = s.ad;
+        defer {
+            s.ad = b.d.ad;
+            b.d.ad = saved;
+        }
+        try verify_dev.run(m, st, b.d, tokens, segs, logits, streams);
+    }
+
+    /// After soloRound: keep n nodes of path si.
+    pub fn soloKeep(b: *BatchDev, m: *const Model, st: *State, si: usize, tokens: []const u32, n: usize) !void {
+        const s = b.find(st).?;
+        const saved = b.d.ad;
+        b.d.ad = s.ad;
+        defer b.d.ad = saved;
+        try verify_dev.keep(m, st, b.d, si, tokens, n);
+    }
+
+    /// Whether st can join rounds with n tokens (drafts): in a slot, copies made to cut
+    /// back (false when VRAM is short: it then joins with its pending token only).
+    pub fn canDraft(b: *BatchDev, m: *const Model, st: *State, n: usize) bool {
+        const s = b.find(st) orelse return false;
+        if (s.where == .host or n > verify_dev.Verify.maxTokens(st)) return false;
+        if (s.scap >= n) return true;
+        b.makeSaves(m, s, n) catch return false;
+        return true;
+    }
+
+    fn makeSaves(b: *BatchDev, m: *const Model, s: *Slot, n: usize) !void {
+        const st = s.st.?;
+        if (s.gsave.len == 0) {
+            s.gsave = try b.gpa.alloc(?verify_dev.GdnSave, st.layers.len);
+            for (st.layers, s.gsave) |ls, *g| g.* = if (ls.gdn != null) .{ .raw = 0, .z = 0, .a = 0, .b = 0 } else null;
+        }
+        // state copies (ZINC_GDN_SNAP) or the pass's scratch: made now if a round needs them
+        if (gdn_round.old() or gdn_tree.scratchFloats(&m.cfg) > 0) try b.stateSaves(s);
+        s.scap = 0; // nothing held until the new copies are made
+        if (s.arena) |*a| a.deinit();
+        s.arena = .init(b.gpa);
+        const a = s.arena.?.allocator();
+        s.asave = try a.alloc(?verify_dev.AttnSave, st.layers.len);
+        s.psave = try a.alloc(?verify_dev.PleSave, st.layers.len);
+        for (st.layers, s.asave, s.psave) |*ls, *at, *p| {
+            at.* = if (ls.attn) |as| .{ .tails = try a.alloc(f32, n * as.tail.len) } else null;
+            p.* = if (ls.ple) |ps| .{ .hist = try a.alloc(u32, ps.hist.len), .ring = try a.alloc(f32, ps.ring.len), .nodes = try a.alloc(f32, n * st.streams.len) } else null;
+        }
+        s.scap = n;
+    }
+
+    /// s's state-sized buffers (GDN state and history a layer), made once if VRAM allows.
+    pub fn stateSaves(b: *BatchDev, s: *Slot) !void {
+        var need: u64 = 0;
+        for (s.gsave) |g| need += if (g != null and g.?.s == 0) (b.slen + b.hlen) * 4 else 0;
+        if (need == 0) return;
+        if (!b.room(need)) return error.OutOfMemory;
+        try b.d.gpu.segEnd(); // allocations sync the stream
+        for (s.gsave) |*g| if (g.*) |*x| if (x.s == 0) {
+            const p = try b.d.gpu.allocF32(b.slen + b.hlen);
+            x.s = p;
+            x.hist = Dev.off(p, b.slen);
+        };
+    }
+
+    /// Round buffers for n rows.
+    pub fn ensure(b: *BatchDev, m: *const Model, n: usize) !void {
+        const c = &m.cfg;
+        try b.d.pf.ensure(b.d, c, n);
+        if (n <= b.cap) return;
+        b.freeBufs();
+        errdefer b.freeBufs();
+        const pw = projWidth(c);
+        const vd = c.num_v_heads * c.v_head_dim;
+        const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+        const nv = c.num_v_heads;
+        b.sc = try batch.Scratch.init(b.gpa, m, n);
+        b.proj = try b.alloc(n * pw);
+        b.logits = try b.alloc(n * c.vocab_size);
+        b.xrow = try b.alloc(c.hidden_size);
+        b.hproj = try b.gpa.alloc(f32, n * pw);
+        b.gproj = try b.gpa.alloc(?Proj, m.layers.len);
+        for (m.layers, b.gproj) |l, *g| {
+            g.* = null;
+            if (l.gdn == null) continue;
+            const p = try b.alloc(n * (cd + vd + 2 * nv));
+            g.* = .{ .raw = p, .z = Dev.off(p, n * cd), .a = Dev.off(p, n * (cd + vd)), .b = Dev.off(p, n * (cd + vd + nv)) };
+        }
+        b.cap = n;
+    }
+
+    fn alloc(b: *BatchDev, n: usize) !Ptr {
+        try b.owned.ensureUnusedCapacity(b.gpa, 1);
+        const p = try b.d.gpu.allocF32(n);
+        b.owned.appendAssumeCapacity(p);
+        return p;
+    }
+
+    /// The streams' tokens through one pass (batch_round.zig): logits [rows][vocab],
+    /// streams (if set) [rows][hc H]. A stream with drafts then needs keep.
+    pub fn round(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, streams: ?[]f32) !void {
+        try @import("batch_round.zig").run(b, m, items, logits, streams);
+    }
+
+    /// One step for streams of one token each: logits [n][vocab].
+    pub fn step(b: *BatchDev, m: *const Model, sts: []const *State, tokens: []const u32, logits: []f32) !void {
+        var items: [64]Item = undefined;
+        for (sts, tokens, items[0..sts.len]) |st, *t, *it| it.* = .{ .st = st, .tokens = t[0..1] };
+        try b.round(m, items[0..sts.len], logits, null);
+    }
+
+    /// After a round: keep st's first n tokens (n >= 1), as if only they had been fed.
+    pub fn keep(b: *BatchDev, m: *const Model, st: *State, tokens: []const u32, n: usize) !void {
+        const s = b.find(st).?;
+        std.debug.assert(s.len > 1 and n >= 1 and n <= s.len);
+        const d = b.d;
+        var v: verify_dev.Verify = .{ .arena = undefined, .cap = s.scap, .gdn = s.gsave, .attn = s.asave, .ple = s.psave, .p0 = s.p0, .n = s.len, .n_segs = 1, .seg_off = .{ 0, 0 }, .seg_len = .{ s.len, 0 }, .landed = s.ga == null, .tree = if (s.gtree) 0 else null };
+        const vf = d.vf;
+        const ad = d.ad;
+        const gdn = d.gdn;
+        const swap = try b.gpa.dupe(?GdnDev, s.gdn);
+        defer b.gpa.free(swap);
+        d.vf = &v;
+        d.ad = s.ga;
+        d.gdn = swap;
+        const graphs = d.gpu.graphs_on;
+        d.gpu.graphs_on = false; // each stream's own buffers: no graph would replay
+        defer {
+            d.vf = vf;
+            d.ad = ad;
+            d.gdn = gdn;
+            d.gpu.graphs_on = graphs;
+        }
+        try verify_dev.keep(m, st, d, 0, tokens[0..s.len], n);
+        s.len = 1;
+    }
+};
+
+pub fn projWidth(c: anytype) usize {
+    return 2 * c.num_heads * c.head_dim + 2 * c.num_kv_heads * c.head_dim + (c.idx_heads + 1) * c.idx_head_dim;
+}

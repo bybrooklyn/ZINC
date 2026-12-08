@@ -14,6 +14,7 @@ const mount = @import("../zir/mount.zig");
 const engine = @import("../engine/model.zig");
 const ecfg = @import("../engine/config.zig");
 const bpx = @import("../engine/bpx.zig");
+const sandbox = @import("../tools/sandbox.zig");
 
 const GiB = 1 << 30;
 
@@ -27,7 +28,7 @@ const Report = struct {
     blocks: usize = 0,
     warns: usize = 0,
 
-    fn line(r: *Report, lv: chk.Level, what: []const u8, comptime fmt: []const u8, args: anytype) !void {
+    pub fn line(r: *Report, lv: chk.Level, what: []const u8, comptime fmt: []const u8, args: anytype) !void {
         switch (lv) {
             .block => r.blocks += 1,
             .warn => r.warns += 1,
@@ -38,7 +39,7 @@ const Report = struct {
         if (r.color) try r.out.print("{s}{s}\x1b[0m", .{ t[0], t[1] }) else try r.out.writeAll(t[1]);
         try r.out.print(" {s: <12} " ++ fmt ++ "\n", .{what} ++ args);
     }
-    fn fix(r: *Report, comptime fmt: []const u8, args: anytype) !void {
+    pub fn fix(r: *Report, comptime fmt: []const u8, args: anytype) !void {
         try r.out.print("                  " ++ fmt ++ "\n", args);
     }
     fn section(r: *Report, name: []const u8) !void {
@@ -79,9 +80,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
     preflight.probeBasic(io, &pf);
 
     try r.section("Machine");
-    try cpu(io, a, &r, &pf);
-    try memory(&r, &pf);
-    try gpu(&r, &pf);
+    if (@import("../sys/os.zig").darwin) try @import("doctor_mac.zig").machine(&r) else {
+        try cpu(io, a, &r, &pf);
+        try memory(&r, &pf);
+        try @import("doctor_resid.zig").check(&r, readAll(io, a, "/proc/meminfo", 1 << 16) orelse "", userName());
+        try gpu(&r, &pf);
+    }
 
     try r.section("Storage");
     try storage(io, a, &r, data, p.model);
@@ -91,6 +95,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
 
     try r.section("Config");
     try savedConfig(io, a, &r, home, data);
+    try r.section("Tools");
+    if (sandbox.check(a, io)) |why| {
+        try r.line(.warn, "run_code", "{s}: the code tool is off", .{why});
+        try r.fix("install bubblewrap (pacman -S bubblewrap, apt install bubblewrap) and allow user namespaces", .{});
+    } else try r.line(.ok, "run_code", "bubblewrap sandbox works (no network, workspace only)", .{});
 
     try out.print("\n{d} blocking, {d} warnings\n", .{ r.blocks, r.warns });
     if (r.blocks > 0) try out.writeAll("Fix the FAIL lines first; `zn setup` does the downloads and the experts file.\n");
@@ -102,6 +111,10 @@ fn cpu(io: std.Io, a: std.mem.Allocator, r: *Report, pf: *const preflight.Result
     const info = readAll(io, a, "/proc/cpuinfo", 4 << 20) orelse "";
     var buf: [256]u8 = undefined;
     try r.line(.info, "CPU", "{s}, {d} cores / {d} threads", .{ pf.cpuModel(), pf.physical_cores, pf.logical_cpus });
+    if (builtin.cpu.arch != .x86_64) { // ARM Linux: the kernel table picked at run time
+        const k = @import("../cpu/kern.zig").active();
+        return r.line(if (k.isa == .scalar or k.isa == .neon) .warn else .ok, "kernels", "expert kernels: {s}", .{@tagName(k.isa)});
+    }
     const missing = chk.missingFeatures(&buf, builtin.cpu.features, info);
     if (missing.len > 0) {
         try r.line(.block, "build", "this zn assumes CPU features this CPU lacks: {s}", .{missing});
@@ -128,16 +141,6 @@ fn memory(r: *Report, pf: *const preflight.Result) !void {
         try r.line(.block, "RAM", "{d:.1} GiB total: the experts alone take 13 GiB; 24+ GiB needed", .{total});
     } else try r.line(if (avail < 16) .warn else .ok, "RAM", "{d:.1} GiB total, {d:.1} GiB available{s}", .{ total, avail, if (avail < 16) " (close heavy apps: 16+ GiB free runs best)" else "" });
     if (pf.swap_used > 1 << 30) try r.line(.warn, "swap", "{d:.1} GiB in use: model pages may be swapped out", .{gib(pf.swap_used)});
-    var lim: std.c.rlimit = undefined;
-    const lock: u64 = if (std.c.getrlimit(.MEMLOCK, &lim) == 0) lim.cur else 0;
-    if (lock >= chk.memlock_need) {
-        try r.line(.ok, "memlock", "{s}: the experts are locked in RAM", .{if (lock == std.math.maxInt(u64)) "unlimited" else "high enough"});
-    } else {
-        var buf: [128]u8 = undefined;
-        try r.line(.warn, "memlock", "{d} KiB: the experts are copied into RAM at start (6 s) and can be swapped out", .{lock >> 10});
-        try r.fix("add to /etc/security/limits.conf, then log in again:  {s}", .{chk.memlockLine(&buf, std.mem.span(std.c.getenv("USER") orelse "you"))});
-        try r.fix("for `zn service`: DefaultLimitMEMLOCK=16G in /etc/systemd/system.conf.d/zinc.conf, then reboot", .{});
-    }
 }
 
 fn gpu(r: *Report, pf: *const preflight.Result) !void {
@@ -145,14 +148,20 @@ fn gpu(r: *Report, pf: *const preflight.Result) !void {
     const drv = chk.cudaVersion(&vb, pf.cuda.driver_version);
     if (!pf.cuda.gpu_available) {
         try r.line(.warn, "GPU", "no CUDA GPU found (driver {s}): the whole model runs on the CPU, much slower", .{drv});
-        try r.fix("an NVIDIA GPU with compute 7.5+ and its driver (libcuda.so.1) speeds up decode and prefill", .{});
+        try r.fix("an NVIDIA GPU with compute 6.1+ (GTX 10-series or newer) and its driver (libcuda.so.1) speeds up decode and prefill", .{});
         return;
     }
     const cc = pf.cuda.cc_major * 10 + pf.cuda.cc_minor;
-    try r.line(if (cc < 75) .warn else .ok, "GPU", "{s} (sm_{d}), {d:.1} of {d:.1} GiB VRAM free, CUDA driver {s}{s}", .{
-        pf.gpuName(), cc, gib(pf.cuda.vram_free_bytes), gib(pf.cuda.vram_total_bytes), drv, if (cc < 75) " (compute 7.5+ needed)" else "",
+    const k = chk.gpuKernels(cc, pf.cuda.driver_version);
+    try r.line(if (k == .none) .warn else .ok, "GPU", "{s} (sm_{d}), {d:.1} of {d:.1} GiB VRAM free, CUDA driver {s}{s}", .{
+        pf.gpuName(), cc, gib(pf.cuda.vram_free_bytes), gib(pf.cuda.vram_total_bytes), drv,
+        switch (k) {
+            .none => " (compute 6.1+ and CUDA 10.1+ needed)",
+            .sm61 => if (cc >= 75) " (sm_61 kernels: the driver predates CUDA 13.5; vision without tensor cores)" else " (sm_61 kernels; vision without tensor cores)",
+            .sm75 => "",
+        },
     });
-    if (cc >= 75 and pf.cuda.vram_free_bytes < 3 * GiB) try r.line(.warn, "VRAM", "under 3 GiB free: the int8 trunk needs 2.25 GiB; close GPU apps", .{});
+    if (k != .none and pf.cuda.vram_free_bytes < 3 * GiB) try r.line(.warn, "VRAM", "under 3 GiB free: the int8 trunk needs 2.25 GiB; close GPU apps", .{});
 }
 
 fn storage(io: std.Io, a: std.mem.Allocator, r: *Report, data: []const u8, raw: []const u8) !void {
@@ -271,4 +280,11 @@ fn savedConfig(io: std.Io, a: std.mem.Allocator, r: *Report, home: []const u8, d
 test {
     _ = chk;
     _ = fsinfo;
+}
+
+/// The login name: USER, else the password entry of our uid.
+fn userName() []const u8 {
+    if (std.c.getenv("USER")) |u| return std.mem.span(u);
+    const pw = std.c.getpwuid(std.c.getuid()) orelse return "you";
+    return std.mem.span(pw.name orelse return "you");
 }

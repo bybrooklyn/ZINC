@@ -177,6 +177,15 @@ test "tiny model: GPTQ experts load and beat imatrix RTN on KL" {
     _ = try xfile.attach(&model, gq);
     const kl_ref = try meanKl(gpa, &model);
     try testing.expect(kl_ref > 0 and kl_ref < kl_rtn);
+
+    // every quality option at once: loads and stays well under RTN (tiny: a smoke test)
+    @memset(gq, 0);
+    var s4: xwrite.MemSink = .{ .bytes = gq };
+    _ = try gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .refine = 2, .scale_tune = true, .gptaq = true, .cap = 400 }, .{ .xfile = l }, &s4, null);
+    _ = try xfile.attach(&model, gq);
+    const kl_all = try meanKl(gpa, &model);
+    std.debug.print("tiny KL: rtn {d:.4} gptq {d:.4} refine {d:.4} all options {d:.4}\n", .{ kl_rtn, kl_gptq, kl_ref, kl_all });
+    try testing.expect(kl_all > 0 and kl_all < kl_rtn);
 }
 
 test "putBpx places each expert where attach reads it" {
@@ -292,10 +301,62 @@ test "probe runs on the tiny model and reports every matrix" {
     st.bf16_experts = true;
     var buf: std.Io.Writer.Allocating = .init(gpa);
     defer buf.deinit();
-    try @import("gptq_probe.zig").run(gpa, null, &model, &st, ids, 2, .{ .window = 200, .chunk = 64 }, 4, &.{ 4, 8 }, &buf.writer);
+    try @import("gptq_probe.zig").run(gpa, null, &model, &st, ids, 2, .{ .window = 200, .chunk = 64 }, false, 4, &.{ 4, 8 }, &buf.writer);
     const s = buf.written();
     try testing.expect(std.mem.indexOf(u8, s, "all held out") != null and std.mem.indexOf(u8, s, "down 8-bit") != null);
     buf.clearRetainingCapacity();
-    try @import("gptq_probe.zig").run(gpa, null, &model, &st, ids, 2, .{ .window = 200, .chunk = 64, .refine = 2 }, 4, &.{4}, &buf.writer);
+    try @import("gptq_probe.zig").run(gpa, null, &model, &st, ids, 2, .{ .window = 200, .chunk = 64, .refine = 2 }, false, 4, &.{4}, &buf.writer);
     try testing.expect(std.mem.indexOf(u8, buf.written(), "GPTQ + refinement") != null);
+}
+
+test "expert-balanced calibration: twice the tokens with a cap raises the rarest expert's count" {
+    const gpa = testing.allocator;
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(mz.testdata.model);
+    var model = try mz.Model.init(gpa, &ckpt, mz.testdata.config);
+    defer model.deinit();
+    const c = &model.cfg;
+    const E = c.num_experts;
+    const base_tokens = 600;
+    var counts: [2][]usize = undefined;
+    var kept: [2]usize = .{ 0, 0 };
+    for (0..2) |m| {
+        var base: usize = 0;
+        var col = try gl.Collector.init(gpa, &model, &base);
+        defer col.deinit();
+        const h = col.hook();
+        var prng = std.Random.DefaultPrng.init(4);
+        const x = try gpa.alloc(f32, c.hidden_size);
+        defer gpa.free(x);
+        @memset(x, 1);
+        const act = try gpa.alloc(f32, c.moe_inter);
+        defer gpa.free(act);
+        @memset(act, 1);
+        // skewed routing: expert e with weight 1 / (e + 1)^2, one slot a token
+        for (0..base_tokens * (m + 1)) |t| {
+            var u = prng.random().float(f32) * 1.5498;
+            var e: usize = 0;
+            while (e + 1 < E) : (e += 1) {
+                const p = 1 / @as(f32, @floatFromInt((e + 1) * (e + 1)));
+                if (u < p) break;
+                u -= p;
+            }
+            const slot = [1]u32{@intCast(t * c.top_k)};
+            h.expert(h.ctx, e, &slot, x, act);
+        }
+        if (m == 1) col.capTo(2 * base_tokens / E);
+        counts[m] = try gpa.alloc(usize, E);
+        for (counts[m], 0..) |*n, e| {
+            n.* = col.count(e);
+            kept[m] += n.*;
+            try testing.expectEqual(n.* * c.hidden_size, col.xs[e].items.len);
+            try testing.expectEqual(n.* * c.moe_inter, col.act[e].items.len);
+        }
+    }
+    defer for (counts) |n| gpa.free(n);
+    const lo = [2]usize{ std.mem.min(usize, counts[0]), std.mem.min(usize, counts[1]) };
+    try testing.expect(lo[1] > lo[0]);
+    try testing.expect(kept[1] < 2 * kept[0]); // the common experts stay capped
+    for (counts[1]) |n| try testing.expect(n <= 2 * base_tokens / E);
 }

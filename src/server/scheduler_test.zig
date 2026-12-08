@@ -1,0 +1,667 @@
+//! The scheduler on the tiny model: concurrent requests give each one's sequential reply.
+const std = @import("std");
+const testing = std.testing;
+const engine = @import("../engine/model.zig");
+const Session = engine.Session;
+const Slots = @import("slots.zig").Slots;
+const Scheduler = @import("scheduler.zig").Scheduler;
+const sampler = @import("../tok/sampler.zig");
+const Gpu = @import("../engine/gpu.zig").Gpu;
+const offload = @import("../engine/offload.zig");
+const devstep = @import("../engine/devstep.zig");
+const Image = @import("../engine/session.zig").Image;
+
+pub const Rig = struct {
+    ckpt: engine.Checkpoint,
+    model: engine.Model,
+    gpu: ?*Gpu = null,
+    dev: ?*devstep.Dev = null,
+
+    pub fn init(r: *Rig, gpa: std.mem.Allocator, on_gpu: bool) !void {
+        r.* = .{ .ckpt = engine.Checkpoint.init(gpa), .model = undefined };
+        errdefer r.ckpt.deinit();
+        try r.ckpt.addSafetensors(engine.testdata.model);
+        r.model = try engine.Model.init(gpa, &r.ckpt, engine.testdata.config);
+        errdefer r.model.deinit();
+        if (!on_gpu) return;
+        r.gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest; // no GPU: nothing leaks
+        errdefer r.gpu.?.deinit();
+        _ = try offload.upload(r.gpu.?, &r.model, .{ .reserve = 0 });
+        r.dev = try devstep.Dev.init(gpa, r.gpu.?, &r.model);
+    }
+
+    pub fn deinit(r: *Rig) void {
+        if (r.dev) |d| d.deinit();
+        r.model.deinit();
+        r.ckpt.deinit();
+        if (r.gpu) |g| g.deinit();
+    }
+
+    pub fn settings(r: *Rig) @import("slots.zig").Settings {
+        return .{ .max_context = 4096, .gpu = r.gpu, .dev = r.dev, .prefill_chunk = 4 };
+    }
+};
+
+pub const Client = struct {
+    prompt: []const u32,
+    max: usize = 12,
+    params: sampler.SampleParams = .{},
+    seed: u64 = 1,
+    cancel_after: ?usize = null,
+    fail_ping: bool = false, // its keep-alive fails: it left during prefill
+    images: []const Image = &.{},
+    stops: @FieldType(Session, "stops") = .{}, // its stop strings, as serve's filter sees them
+    watch: @import("stops.zig").Watch = .{},
+    // results
+    got: std.ArrayList(u32) = .empty,
+    err: ?anyerror = null,
+    truncated: bool = false,
+    reused: usize = 0,
+
+    fn onToken(c: *Client, id: u32) !void {
+        if (c.cancel_after) |k| if (c.got.items.len == k) return error.ClientDisconnected;
+        if (try c.watch.hit(testing.allocator, id)) {
+            std.Io.sleep(testing.io, .fromMilliseconds(20), .awake) catch {}; // a slow client
+            return error.StopSequence;
+        }
+        try c.got.append(testing.allocator, id);
+    }
+
+    fn run(c: *Client, s: *Scheduler, m: *const engine.Model) void {
+        var f = Session.front(testing.allocator, m, s.runner(), 4096);
+        f.prng = .init(c.seed);
+        f.images = c.images;
+        f.stops = c.stops;
+        c.watch = .{ .tok = c.stops.tok, .filt = .{ .stops = c.stops.list } };
+        defer c.watch.deinit(testing.allocator);
+        const Gone = struct {
+            fn hook(_: *anyopaque) anyerror!void {
+                return error.SocketWriteFailed;
+            }
+        };
+        if (c.fail_ping) f.st.chunk_hook = .{ .ctx = c, .f = Gone.hook };
+        _ = f.generateStream(testing.allocator, c.prompt, c.max, null, c.params, c, onToken) catch |e| {
+            c.err = e;
+        };
+        c.truncated = f.truncated;
+        c.reused = f.reused_tokens;
+    }
+};
+
+/// Each client's reply from a fresh session of its own.
+fn alone(gpa: std.mem.Allocator, rig: *Rig, c: *const Client) ![]u32 {
+    return aloneOn(gpa, &rig.model, rig.gpu, rig.dev, c);
+}
+
+pub fn aloneOn(gpa: std.mem.Allocator, m: *const engine.Model, gpu: ?*Gpu, dev: ?*devstep.Dev, c: *const Client) ![]u32 {
+    var s = try Session.init(gpa, m, null);
+    defer s.deinit();
+    s.st.gpu = gpu;
+    s.st.dev = dev;
+    s.st.trunk = dev;
+    s.st.prefill_chunk = 4;
+    s.prng = .init(c.seed);
+    s.images = c.images;
+    return s.generate(gpa, c.prompt, c.max, null, c.params);
+}
+
+/// The clients at once: none starts before all are queued, admitted in order (the first
+/// prefills alone, so the next joins it: batches that do not hang on thread timing).
+pub fn runAll(s: *Scheduler, m: *const engine.Model, cs: []Client) !void {
+    var ts: [8]std.Thread = undefined;
+    s.hold.store(true, .release);
+    s.pause(); // waits out a tick already running
+    s.unpause();
+    for (cs, 0..) |*c, i| {
+        ts[i] = try std.Thread.spawn(.{}, Client.run, .{ c, s, m });
+        while (s.waiting() < i + 1) std.Thread.yield() catch {};
+    }
+    s.hold.store(false, .release);
+    for (ts[0..cs.len]) |t| t.join();
+}
+
+pub const long = blk: {
+    var p: [40]u32 = undefined;
+    for (&p, 0..) |*t, i| t.* = @intCast((i * 37 + 5) % 250);
+    break :blk p;
+};
+
+fn check(on_gpu: bool) !void {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, on_gpu);
+    defer rig.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = on_gpu;
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 4, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    s.cache.min_len = 8;
+    if (s.bd) |*b| b.margin = 0; // other users of the GPU leave little free
+    try s.start();
+
+    // four at once, prompts of every length (prefill interleaves with decode), one sampled
+    var cs = [_]Client{
+        .{ .prompt = long[0..30] },
+        .{ .prompt = &.{ 11, 22, 33, 44, 55 }, .max = 20 },
+        .{ .prompt = &.{200}, .params = .{ .temperature = 0.8, .top_k = 20 }, .seed = 77 },
+        .{ .prompt = &.{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 }, .max = 3 },
+    };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try runAll(s, &rig.model, &cs);
+    for (&cs) |*c| {
+        try testing.expectEqual(@as(?anyerror, null), c.err);
+        const want = try alone(gpa, &rig, c);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, c.got.items);
+    }
+    try testing.expect(s.max_batch >= 2);
+    if (on_gpu) try testing.expect(s.bd.?.steps > 0);
+
+    // a client that leaves mid-stream; the others go on unchanged
+    var cs2 = [_]Client{
+        .{ .prompt = &.{ 9, 8, 7 }, .max = 30, .cancel_after = 4 },
+        .{ .prompt = &.{ 1, 2, 3, 4 }, .max = 16 },
+        .{ .prompt = long[0..25], .max = 30, .cancel_after = 0 },
+    };
+    defer for (&cs2) |*c| c.got.deinit(gpa);
+    try runAll(s, &rig.model, &cs2);
+    try testing.expectEqual(@as(?anyerror, error.ClientDisconnected), cs2[0].err);
+    try testing.expectEqual(@as(usize, 4), cs2[0].got.items.len);
+    try testing.expectEqual(@as(?anyerror, error.ClientDisconnected), cs2[2].err);
+    try testing.expectEqual(@as(?anyerror, null), cs2[1].err);
+    const want1 = try alone(gpa, &rig, &cs2[1]);
+    defer gpa.free(want1);
+    try testing.expectEqualSlices(u32, want1, cs2[1].got.items);
+    // the slots are free again
+    for (slots.busy) |b| try testing.expect(!b);
+
+    // shared prefixes: the second conversation marks where it parts from the first, the
+    // third restores that state instead of prefilling it
+    var shared: [3][36]u32 = undefined;
+    for (&shared, 0..) |*p, i| {
+        @memcpy(p[0..30], long[0..30]);
+        for (p[30..], 0..) |*t, j| t.* = @intCast(100 + i * 10 + j);
+    }
+    const hits = s.cache.hits;
+    for (&shared) |*p| {
+        var one = [_]Client{.{ .prompt = p, .max = 6 }};
+        defer one[0].got.deinit(gpa);
+        try runAll(s, &rig.model, &one);
+        const want = try alone(gpa, &rig, &one[0]);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, one[0].got.items);
+    }
+    try testing.expect(s.cache.hits > hits);
+    try testing.expect(s.cache.held <= s.cache.budget);
+
+    // a rewound state fed one token, then alone (on the device: the mirror must rebuild)
+    var p1: [21]u32 = long[0..21].*;
+    p1[20] = 77;
+    var two = [_]Client{ .{ .prompt = p1[0..20], .max = 6 }, .{ .prompt = &p1, .max = 6 } };
+    defer for (&two) |*c| c.got.deinit(gpa);
+    for (&two) |*c| try runAll(s, &rig.model, c[0..1]); // back to back: no other state between
+    for (&two) |*c| {
+        const want = try alone(gpa, &rig, c);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, c.got.items);
+    }
+    // a client gone during prefill, then its retry; no tokens asked for
+    var gone = [_]Client{.{ .prompt = &long, .fail_ping = true }};
+    defer gone[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &gone);
+    try testing.expectEqual(@as(?anyerror, error.SocketWriteFailed), gone[0].err);
+    try testing.expectEqual(@as(usize, 0), gone[0].got.items.len);
+    try expectAlone(s, &rig, .{ .prompt = &long });
+    try expectAlone(s, &rig, .{ .prompt = long[0..9], .max = 0 });
+    for (slots.busy) |b| try testing.expect(!b);
+}
+
+/// One client through the scheduler gets its reply alone.
+fn expectAlone(s: *Scheduler, rig: *Rig, c: Client) !void {
+    var one = [_]Client{c};
+    defer one[0].got.deinit(testing.allocator);
+    try runAll(s, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    const want = try alone(testing.allocator, rig, &one[0]);
+    defer testing.allocator.free(want);
+    try testing.expectEqualSlices(u32, want, one[0].got.items);
+    try testing.expectEqual(c.max > 0 and want.len == c.max, one[0].truncated);
+}
+
+test "scheduler: a client gone before its image is reached retries cleanly" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    try s.start();
+    const H = rig.model.cfg.hidden_size;
+    const emb = try gpa.alloc(f32, 4 * H);
+    defer gpa.free(emb);
+    for (emb, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)));
+    const img = [_]Image{.{ .start = 20, .h = 2, .w = 2, .emb = emb, .hash = 9 }};
+    // it leaves after the first chunk: the image (at 20) is not in the state yet
+    var gone = [_]Client{.{ .prompt = &long, .fail_ping = true, .images = &img }};
+    defer gone[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &gone);
+    try testing.expectEqual(@as(?anyerror, error.SocketWriteFailed), gone[0].err);
+    try expectAlone(s, &rig, .{ .prompt = &long, .images = &img });
+}
+
+test "scheduler: streams without a VRAM slot step alone, with the same replies" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    s.bd.?.margin = std.math.maxInt(u64);
+    try s.start();
+    var cs = [_]Client{ .{ .prompt = long[0..12] }, .{ .prompt = &.{ 1, 2, 3 }, .max = 20 }, .{ .prompt = long[5..9], .max = 16 } };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try runAll(s, &rig.model, &cs);
+    for (&cs) |*c| {
+        try testing.expectEqual(@as(?anyerror, null), c.err);
+        const want = try alone(gpa, &rig, c);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, c.got.items);
+    }
+    try testing.expectEqual(@as(u64, 3), s.bd.?.on_host);
+    try testing.expectEqual(@as(u64, 0), s.bd.?.steps);
+}
+
+test "scheduler: streams with and without VRAM slots decode together" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    s.bd.?.margin = 0;
+    s.bd.?.max_slots = 2; // the third steps alone, then sits in Dev's buffers
+    try s.start();
+    var cs = [_]Client{ .{ .prompt = long[0..12], .max = 20 }, .{ .prompt = &.{ 1, 2, 3 }, .max = 20 }, .{ .prompt = long[5..9], .max = 20 } };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try runAll(s, &rig.model, &cs);
+    for (&cs) |*c| {
+        try testing.expectEqual(@as(?anyerror, null), c.err);
+        const want = try alone(gpa, &rig, c);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, c.got.items);
+    }
+    try testing.expectEqual(@as(u64, 1), s.bd.?.on_host);
+    try testing.expect(s.bd.?.steps > 0);
+}
+
+test "scheduler: concurrent streams match sequential runs, cancel alone, share prefixes (host)" {
+    try check(false);
+}
+
+test "scheduler: the same on the GPU trunk (batch_dev)" {
+    try check(true);
+}
+
+test "scheduler: a small prefix budget evicts and stays bounded" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var set = rig.settings();
+    set.turn = 231;
+    var slots = try Slots.init(gpa, &rig.model, set, 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8 });
+    defer s.destroy();
+    s.cache.min_len = 8;
+    if (s.bd) |*b| b.margin = 0; // other users of the GPU leave little free
+    try s.start();
+    // each prompt's "system turn" ends where the next turn (231) starts: a cache entry each
+    var ps: [4][24]u32 = undefined;
+    for (&ps, 0..) |*p, i| {
+        for (p, 0..) |*t, j| t.* = @intCast((i * 31 + j * 7) % 250);
+        p[0] = 231;
+        p[12] = 231;
+    }
+    for (&ps, 0..) |*p, i| {
+        var one = [_]Client{.{ .prompt = p, .max = 2 }};
+        defer one[0].got.deinit(gpa);
+        try runAll(s, &rig.model, &one);
+        try testing.expectEqual(@as(?anyerror, null), one[0].err);
+        if (i == 0) s.cache.budget = s.cache.held * 3 / 2; // room for one
+    }
+    try testing.expect(s.cache.puts >= 3);
+    try testing.expect(s.cache.evictions >= 2);
+    try testing.expect(s.cache.held <= s.cache.budget);
+    try testing.expectEqual(@as(usize, 1), s.cache.entries.items.len);
+}
+
+/// Greedy replies with drafts in the batch (MTP heads per slot, lookup as a second branch,
+/// or lookup alone): each request's reply is plain greedy decoding's.
+fn checkSpec(on_gpu: bool, mtp_on: bool, lookup: usize) !void {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, on_gpu);
+    defer rig.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = on_gpu;
+    var mtp: @import("../engine/session.zig").TinyMtp = undefined;
+    try mtp.init(gpa, &rig.model);
+    defer mtp.deinit(gpa);
+    if (on_gpu and mtp_on) mtp.head.useGpu(rig.gpu.?); // its own device step, shared by the slots
+    var set = rig.settings();
+    if (mtp_on) set.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 3 };
+    set.lookup_depth = lookup;
+    var slots = try Slots.init(gpa, &rig.model, set, 4, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5, .mtp = if (mtp_on) &mtp.head else null });
+    defer s.destroy();
+    if (s.bd) |*b| b.margin = 0; // other users of the GPU leave little free
+    try s.start();
+    // repetitive prompts, so lookup finds drafts; long replies, so rounds batch
+    var rep: [24]u32 = undefined;
+    for (&rep, 0..) |*t, i| t.* = @intCast(10 + i % 6);
+    var cs = [_]Client{
+        .{ .prompt = &rep, .max = 40 },
+        .{ .prompt = long[0..14], .max = 36 },
+        .{ .prompt = &.{ 11, 22, 33, 11, 22, 33, 11, 22 }, .max = 30 },
+        .{ .prompt = &.{200}, .max = 24 },
+    };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try runAll(s, &rig.model, &cs);
+    for (&cs) |*c| {
+        try testing.expectEqual(@as(?anyerror, null), c.err);
+        const want = try alone(gpa, &rig, c);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, c.got.items);
+    }
+    // and one alone (Session's rounds: two branches on the device)
+    var one = [_]Client{.{ .prompt = &rep, .max = 30 }};
+    defer one[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &one);
+    const want = try alone(gpa, &rig, &one[0]);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, one[0].got.items);
+    try testing.expect(s.drafted > 0);
+    try testing.expect(s.max_batch >= 2);
+    if (on_gpu) try testing.expect(s.bd.?.steps > 0);
+}
+
+test "scheduler: drafts inside the batch keep greedy replies (host; MTP, MTP + lookup, lookup)" {
+    try checkSpec(false, true, 0);
+    try checkSpec(false, true, 3);
+    try checkSpec(false, false, 3);
+}
+
+test "scheduler: drafts inside the batch on the GPU trunk keep greedy replies" {
+    try checkSpec(true, true, 0);
+    try checkSpec(true, true, 3);
+    try checkSpec(true, false, 3);
+}
+
+/// Drafts from the known replies (some right, some wrong): keeps no state, so every slot
+/// can share it.
+pub const Oracle = struct {
+    prompts: []const []const u32,
+    replies: []const []const u32,
+    wrong: usize, // a draft at this index is spoiled every few rounds
+
+    pub fn drafter(o: *Oracle) @import("../engine/spec.zig").Drafter {
+        return .{ .ctx = o, .propose = propose };
+    }
+
+    fn propose(ctx: *anyopaque, history: []const u32, out: []u32) usize {
+        const o: *Oracle = @ptrCast(@alignCast(ctx));
+        for (o.prompts, o.replies) |p, r| {
+            if (history.len <= p.len or !std.mem.eql(u32, p, history[0..p.len])) continue;
+            const at = history.len - p.len; // replies so far, the pending one included
+            if (at > r.len or !std.mem.eql(u32, r[0..at], history[p.len..])) continue;
+            const n = @min(out.len, r.len - at);
+            @memcpy(out[0..n], r[at..][0..n]);
+            if (at % 3 == 1 and o.wrong < n) out[o.wrong] = (out[o.wrong] + 1) % 320;
+            return n;
+        }
+        return 0;
+    }
+};
+
+test "scheduler: drafts kept and cut per request in the batch, two branches alone, as plain greedy" {
+    const gpa = testing.allocator;
+    for ([_]bool{ false, true }) |on_gpu| {
+        var rig: Rig = undefined;
+        rig.init(gpa, on_gpu) catch |e| {
+            if (e == error.SkipZigTest) continue;
+            return e;
+        };
+        defer rig.deinit();
+        defer devstep.gpu_attn = false;
+        devstep.gpu_attn = on_gpu;
+        var cs = [_]Client{
+            .{ .prompt = long[0..14], .max = 40 },
+            .{ .prompt = &.{ 11, 22, 33, 44, 55 }, .max = 36 },
+            .{ .prompt = &.{200}, .max = 30 },
+            .{ .prompt = &.{ 3, 141, 59, 26, 5, 35 }, .max = 33 },
+        };
+        defer for (&cs) |*c| c.got.deinit(gpa);
+        var ps: [cs.len][]const u32 = undefined;
+        var rs: [cs.len][]u32 = undefined;
+        for (&cs, &ps, &rs) |*c, *p, *r| {
+            p.* = c.prompt;
+            r.* = try alone(gpa, &rig, c);
+        }
+        defer for (rs) |r| gpa.free(r);
+        var first: Oracle = .{ .prompts = &ps, .replies = &rs, .wrong = 1 };
+        var second: Oracle = .{ .prompts = &ps, .replies = &rs, .wrong = 0 };
+        var set = rig.settings();
+        set.speculative = .{ .drafter = first.drafter(), .max_draft = 3, .alt = second.drafter() };
+        var slots = try Slots.init(gpa, &rig.model, set, 4, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+        defer s.destroy();
+        if (s.bd) |*b| b.margin = 0; // other users of the GPU leave little free
+        try s.start();
+        try runAll(s, &rig.model, &cs);
+        for (&cs, rs) |*c, r| {
+            try testing.expectEqual(@as(?anyerror, null), c.err);
+            try testing.expectEqualSlices(u32, r, c.got.items);
+        }
+        try testing.expect(s.accepted > 0 and s.accepted < s.drafted); // kept and cut
+        try testing.expect(s.max_batch >= 2);
+        // alone: on the device, the two drafters' branches in one round
+        for (&cs, rs) |*c, r| {
+            var one = [_]Client{.{ .prompt = c.prompt, .max = c.max }};
+            defer one[0].got.deinit(gpa);
+            try runAll(s, &rig.model, &one);
+            try testing.expectEqualSlices(u32, r, one[0].got.items);
+        }
+        if (on_gpu) try testing.expect(s.trees > 0 and s.bd.?.steps > 0);
+        if (!on_gpu) continue;
+        // streams without a VRAM slot beside one with: each round alone, kept in turn
+        var slots2 = try Slots.init(gpa, &rig.model, set, 4, std.math.maxInt(usize));
+        defer slots2.deinit();
+        const s2 = try Scheduler.create(gpa, testing.io, &slots2, .{ .chunk = 5 });
+        defer s2.destroy();
+        s2.bd.?.margin = 0;
+        try s2.start();
+        var first_one = [_]Client{.{ .prompt = cs[0].prompt, .max = 4 }};
+        defer first_one[0].got.deinit(gpa);
+        try runAll(s2, &rig.model, &first_one);
+        s2.bd.?.margin = std.math.maxInt(u64);
+        var again: [cs.len]Client = undefined;
+        for (&again, &cs) |*a, c| a.* = .{ .prompt = c.prompt, .max = c.max };
+        defer for (&again) |*c| c.got.deinit(gpa);
+        try runAll(s2, &rig.model, &again);
+        for (&again, rs) |*c, r| try testing.expectEqualSlices(u32, r, c.got.items);
+        try testing.expect(s2.bd.?.on_host > 0 and s2.accepted > 0);
+    }
+}
+
+test "scheduler: tokens a second for 1, 2, 4 streams (ZINC_BENCH_BATCH=1)" {
+    if (std.c.getenv("ZINC_BENCH_BATCH") == null) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const names = [_][]const u8{ "host", "gpu", "gpu+mirrors" };
+    defer devstep.gpu_attn = false;
+    for ([_]u8{ 0, 1, 2 }) |mode| { // host, GPU, GPU with attention mirrors
+        const on_gpu = mode > 0;
+        devstep.gpu_attn = mode == 2;
+        var rig: Rig = undefined;
+        rig.init(gpa, on_gpu) catch continue;
+        defer rig.deinit();
+        // every token but EOS: each stream runs its 400
+        var ids: [319]u32 = undefined;
+        for (&ids, 0..) |*x, i| x.* = @intCast(if (i < 7) i else i + 1);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var set = rig.settings();
+        set.output = try engine.RestrictedOutput.init(arena.allocator(), &ids);
+        var slots = try Slots.init(gpa, &rig.model, set, 4, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+        defer s.destroy();
+        if (s.bd) |*b| b.margin = 0; // other users of the GPU leave little free
+        try s.start();
+        for (0..2) |rep| { // the session alone, without the scheduler (once to warm up)
+            var x = try Session.init(gpa, &rig.model, null);
+            defer x.deinit();
+            x.st.gpu = rig.gpu;
+            x.st.dev = rig.dev;
+            x.st.trunk = rig.dev;
+            x.output = set.output;
+            const t0 = std.Io.Timestamp.now(testing.io, .awake).nanoseconds;
+            const out = try x.generate(gpa, long[0..8], 400, null, .{});
+            defer gpa.free(out);
+            const ns: f64 = @floatFromInt(std.Io.Timestamp.now(testing.io, .awake).nanoseconds - t0);
+            if (rep == 1) std.debug.print("{s} session alone: {d} tokens, {d:.0} tok/s\n", .{ names[mode], out.len, @as(f64, @floatFromInt(out.len)) / ns * 1e9 });
+        }
+        for ([_]usize{ 1, 2, 4 }) |n| {
+            var cs: [4]Client = undefined;
+            for (cs[0..n], 0..) |*c, i| c.* = .{ .prompt = long[i .. i + 8], .max = 400 };
+            defer for (cs[0..n]) |*c| c.got.deinit(gpa);
+            const t0 = std.Io.Timestamp.now(testing.io, .awake).nanoseconds;
+            try runAll(s, &rig.model, cs[0..n]);
+            const ns: f64 = @floatFromInt(std.Io.Timestamp.now(testing.io, .awake).nanoseconds - t0);
+            var toks: usize = 0;
+            for (cs[0..n]) |*c| toks += c.got.items.len;
+            std.debug.print("{s} {d} streams: {d} tokens, {d:.0} tok/s\n", .{ names[mode], n, toks, @as(f64, @floatFromInt(toks)) / ns * 1e9 });
+        }
+    }
+}
+
+var room_fake: ?u64 = null;
+fn roomAvail() ?u64 {
+    return room_fake;
+}
+
+test "scheduler: a BF16 and an NVFP4 conversation in one batch, each as alone" {
+    const gpa = testing.allocator;
+    const kv_room = engine.kv_room;
+    const saved = .{ kv_room.avail, kv_room.margin, kv_room.nvfp4_after };
+    defer {
+        kv_room.avail = saved[0];
+        kv_room.margin = saved[1];
+        kv_room.nvfp4_after = saved[2];
+    }
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    // the long one's BF16 KV does not fit, its NVFP4 does; the short one's BF16 fits
+    const m = &rig.model;
+    const key = kv_room.groupBytes(m) / m.cfg.idx_group;
+    const nv = kv_room.tokenBytes(m, .nvfp4) + key;
+    const bf = kv_room.tokenBytes(m, .bf16) + key;
+    var cs = [_]Client{ .{ .prompt = long[0..30], .max = 12 }, .{ .prompt = &.{ 1, 2, 3 }, .max = 5 } };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    room_fake = 42 * nv;
+    try testing.expect(8 * bf <= room_fake.? and room_fake.? < 42 * bf);
+    kv_room.avail = roomAvail;
+    kv_room.margin = 0;
+    kv_room.nvfp4_after = 20;
+    var slots = try Slots.init(gpa, m, rig.settings(), 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    try s.start();
+    try runAll(s, m, &cs);
+    var codecs: [2]@import("../engine/state.zig").KvCodec = undefined;
+    for (slots.sessions, &codecs) |x, *k| k.* = x.?.st.kv_codec;
+    try testing.expect(codecs[0] != codecs[1]); // one of each
+    for (&cs) |*c| {
+        try testing.expectEqual(@as(?anyerror, null), c.err);
+        const want = try alone(gpa, &rig, c);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, c.got.items);
+    }
+}
+
+test "scheduler: overlapping requests through the governor's gate (serve's wiring)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    const gov = @import("../gov/governor.zig");
+    var g = gov.Governor.init(testing.io, .{ .psi_trigger = false });
+    defer g.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    slots.hook = g.hook();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    try s.start();
+    var cs = [_]Client{ .{ .prompt = long[0..30] }, .{ .prompt = &.{ 11, 22, 33 }, .max = 20 } };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try runAll(s, &rig.model, &cs);
+    for (&cs) |*c| try testing.expectEqual(@as(?anyerror, null), c.err);
+    try testing.expect(s.max_batch >= 2);
+    try testing.expectEqual(@as(u32, 0), g.gate.load(.acquire));
+    g.leave(); // unpaired: stays open
+    try testing.expectEqual(@as(u32, 0), g.gate.load(.acquire));
+}
+
+test "scheduler: a stop ends decoding and prefilling streams at the next tick, refuses new ones" {
+    const shutdown = @import("../sys/shutdown.zig");
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    try s.start();
+    defer shutdown.reset();
+    var big: [3000]u32 = undefined; // thousands of ticks to prefill in 5-token chunks
+    for (&big, 0..) |*t, i| t.* = @intCast((i * 31 + 7) % 250);
+    var cs = [_]Client{
+        .{ .prompt = &.{ 1, 2, 3 }, .max = 4000 },
+        .{ .prompt = &big, .max = 10 },
+        .{ .prompt = big[1..], .max = 10 },
+    };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    var ts: [3]std.Thread = undefined;
+    s.hold.store(true, .release); // the short one admitted first: it decodes, the others prefill
+    for (&cs, 0..) |*c, i| {
+        ts[i] = try std.Thread.spawn(.{}, Client.run, .{ c, s, &rig.model });
+        while (s.waiting() < i + 1) std.Thread.yield() catch {};
+    }
+    s.hold.store(false, .release);
+    while (@atomicLoad(usize, &cs[0].got.items.len, .acquire) < 3) std.Thread.yield() catch {};
+    shutdown.request();
+    for (ts) |t| t.join();
+    try testing.expect(cs[0].got.items.len < 4000);
+    for (&cs) |*c| try testing.expectEqual(@as(?anyerror, null), c.err);
+    try testing.expectEqual(@as(usize, 0), cs[1].got.items.len + cs[2].got.items.len);
+    for (slots.busy) |b| try testing.expect(!b);
+    // one that comes after the stop is refused
+    var late = [_]Client{.{ .prompt = &.{ 4, 5 } }};
+    defer late[0].got.deinit(gpa);
+    late[0].run(s, &rig.model);
+    try testing.expectEqual(@as(?anyerror, error.ShuttingDown), late[0].err);
+}

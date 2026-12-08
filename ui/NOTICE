@@ -1,0 +1,5 @@
+This directory is a fork of the llama.cpp web UI (ui/ in https://github.com/ggml-org/llama.cpp),
+taken at commit 9b2d8001a3c9a1451e5de7cc480833801b8f4b82 (2026-12-07).
+Copyright (c) 2023-2026 The ggml authors. MIT License: see LICENSE in this directory.
+
+Much of it is left out (see ZINC_CHANGES.md); bun.lock replaces package-lock.json.

@@ -7,6 +7,8 @@ const sampler = @import("../tok/sampler.zig");
 const prefill = @import("prefill.zig");
 const qmat = @import("qmat.zig");
 const quantize = @import("quantize.zig");
+const trunk_cache = @import("trunk_cache.zig");
+const mtp_x = @import("mtp_x.zig");
 
 pub const Mtp = struct {
     decoder: engine.Model,
@@ -23,6 +25,16 @@ pub const Mtp = struct {
     /// Where device entries' time goes (summed): wall, the norms and embedding row on the
     /// host, the routed experts (CPU), inside GPU calls; drafts are the entries with logits.
     prof: struct { entries: u64 = 0, drafts: u64 = 0, wall_ns: u64 = 0, host_ns: u64 = 0, expert_ns: u64 = 0, gpu_ns: u64 = 0, trips: u64 = 0 } = .{},
+    /// The draft vocabulary (draft_vocab.zig): decoder.lm_head is then its rows as int8, and
+    /// logits index into it. null: the whole vocabulary (the main model's lm_head).
+    vocab: ?[]const u32 = null,
+    main_head: Mat,
+    /// The routed experts as bitplane rows for VRAM (bitplaneExperts; mtp_x.zig), and when
+    /// to hold them there; slots' copies share both (the base head owns them). moe.bp is
+    /// set only while held: on the CPU the 4-bit qmat rows are faster in the device step.
+    bp_bytes: ?[]align(64) u8 = null,
+    bp: ?@import("bpx.zig").Layer = null,
+    hold: ?*mtp_x.Hold = null,
 
     /// The main model's embedding and head weights and both checkpoints must outlive Mtp.
     pub fn init(alloc: std.mem.Allocator, model: *const engine.Model, checkpoint: *const engine.Checkpoint) !Mtp {
@@ -46,6 +58,7 @@ pub const Mtp = struct {
             .fc_hidden = fc_hidden,
             .embedding_norm = embedding_norm,
             .hidden_norm = hidden_norm,
+            .main_head = model.lm_head,
         };
     }
 
@@ -54,6 +67,8 @@ pub const Mtp = struct {
         if (self.state.gpu) |g| self.dropGpu(g);
         for (self.owned.items) |b| self.state.allocator.free(b);
         self.owned.deinit(self.state.allocator);
+        if (self.bp_bytes) |b| self.state.allocator.free(b);
+        if (self.hold) |h| self.state.allocator.destroy(h);
         self.tails.deinit(self.state.allocator);
         self.state.deinit();
         self.decoder.deinit();
@@ -64,8 +79,8 @@ pub const Mtp = struct {
     }
 
     /// Run on `gpu`: the shared lm_head is resident already; the head's dense matrices go
-    /// up as int8 while VRAM allows (its experts stay on the CPU). With all of them there,
-    /// drafts and small feeds take a device step of their own.
+    /// up as int8 while VRAM allows. With all of them there, drafts and small feeds take a
+    /// device step of their own, and bitplane experts go to VRAM too if the plan has room.
     pub fn useGpu(self: *Mtp, gpu: *engine.Gpu) void {
         defer engine.placement.mtp_pending = 0; // its room is taken now
         // the plan left it no room: the head stays on the CPU
@@ -78,15 +93,83 @@ pub const Mtp = struct {
         }
         if (std.c.getenv("ZINC_MTP_HOST") != null or self.dev != null) return;
         if (gpu.find(self.fc_embedding) == null or gpu.find(self.fc_hidden) == null or !engine.devstep.allResident(gpu, &self.decoder)) return;
+        // (moe.bp is null here: not the main model's expert cache plan)
         const d = engine.devstep.Dev.init(self.state.allocator, gpu, &self.decoder) catch return;
         d.want_streams = true; // chained drafts read them
         d.bank = @import("round_dev.zig").head_bank;
         self.dev = d;
+        if (self.bp == null) return;
+        // only where the plan put them (not the attention mirror's room); taken once rounds
+        // draft, so both states get timed
+        if (!xPlanned()) return;
+        self.hold = self.state.allocator.create(mtp_x.Hold) catch return;
+        self.hold.?.* = .{};
+    }
+
+    /// The plan has room for the head's experts in VRAM (and ZINC_MTP_XHOST is unset).
+    pub fn xPlanned() bool {
+        if (std.c.getenv("ZINC_MTP_XHOST") != null) return false;
+        return if (engine.placement.current) |p| p.vram == null or p.mtp_x else true;
+    }
+
+    /// The routed experts as bitplane rows, for VRAM; made once through the cache. Before useGpu.
+    pub fn bitplaneExperts(self: *Mtp, cache: ?*trunk_cache.Cache) !void {
+        const c = &self.decoder.cfg;
+        if (self.bp != null) return;
+        const bytes = try mtp_x.build(self.state.allocator, self.state.pool, &self.decoder.layers[0].moe, c, cache);
+        errdefer self.state.allocator.free(bytes);
+        self.bp = try @import("bpx.zig").layerAt(self.decoder.arena.allocator(), bytes, mtp_x.layout(c), 0, null);
+        self.bp_bytes = bytes;
+    }
+
+    pub fn expertsHeld(self: *const Mtp) bool {
+        return if (self.dev) |d| d.xc != null else false;
+    }
+
+    /// The experts into VRAM if there is room (else asked for: the cache shrinks); between steps.
+    pub fn takeExperts(self: *Mtp) void {
+        const d = self.dev orelse return;
+        const bp = self.bp orelse return;
+        if (d.xc != null or !mtp_x.room(d.gpu, mtp_x.gpuBytes(&self.decoder.cfg))) return;
+        mtp_x.take(self.state.allocator, d, bp, &self.decoder.cfg) catch return;
+        self.decoder.layers[0].moe.bp = bp; // (the device step's resident path needs it)
+    }
+
+    pub fn giveExperts(self: *Mtp) void {
+        if (self.dev) |d| mtp_x.give(d);
+        self.decoder.layers[0].moe.bp = null;
+        engine.placement.mtp_want.store(0, .monotonic);
+    }
+
+    /// After each speculative round (drafted: it had drafts): hold or give back the experts.
+    pub fn roundDone(self: *Mtp, drafted: bool) void {
+        const h = self.hold orelse return;
+        switch (h.round(drafted, self.expertsHeld())) {
+            .keep => if (engine.placement.mtp_want.load(.monotonic) > 0) self.takeExperts(), // waiting for room
+            .take => self.takeExperts(),
+            .give => self.giveExperts(),
+        }
+    }
+
+    /// Draft over `ids` only (ascending, kept by the caller): their lm_head rows as int8 (as
+    /// the GPU holds the full one), 1/8 of its reads at 32K ids.
+    pub fn setVocab(self: *Mtp, ids: []const u32) !void {
+        const m = try compactRows(self.state.allocator, self.state.pool, self.main_head, ids);
+        errdefer self.state.allocator.free(m.data);
+        try self.owned.append(self.state.allocator, @constCast(m.data));
+        if (self.state.gpu) |g| try g.upload(m); // (after useGpu)
+        self.decoder.lm_head = m;
+        self.vocab = ids;
     }
 
     /// The head's routed experts as 4-bit rows (group 64) in RAM: ~0.4 GB read 8 experts a
     /// draft at a quarter of the BF16 bytes, instead of 1.6 GB of mapped BF16 pages.
     pub fn quantizeExperts(self: *Mtp) !void {
+        return self.quantizeExpertsCached(null);
+    }
+
+    /// quantizeExperts through the cache: the 4-bit rows made once, then read.
+    pub fn quantizeExpertsCached(self: *Mtp, cache: ?*trunk_cache.Cache) !void {
         const m = &self.decoder.layers[0].moe;
         if (m.q_gate_up != null or m.gate_up.rows == 0) return;
         const fmt: qmat.Format = .{ .bits = 4, .levels = 16, .group = 64 };
@@ -110,8 +193,12 @@ pub const Mtp = struct {
                     }
                 }
             };
-            var job: Job = .{ .w = w, .buf = buf, .rb = rb, .fmt = fmt };
-            if (self.state.pool) |pl| pl.run(256, &job, Job.work) else for (0..256) |t| Job.work(&job, t);
+            const key = if (cache) |c| c.key(w, .q4, 64) else null;
+            if (if (key) |k| cache.?.get(k, buf.len) else null) |b| @memcpy(buf, b) else {
+                var job: Job = .{ .w = w, .buf = buf, .rb = rb, .fmt = fmt };
+                if (self.state.pool) |pl| pl.run(256, &job, Job.work) else for (0..256) |t| Job.work(&job, t);
+                if (key) |k| cache.?.put(k, buf);
+            }
             try self.owned.append(gpa, buf);
             q.* = .{ .fmt = fmt, .rows = w.rows, .cols = w.cols, .data = buf };
         }
@@ -124,7 +211,7 @@ pub const Mtp = struct {
         engine.offload.collect(self.state.allocator, &list, &self.decoder, false) catch return;
         list.appendSlice(self.state.allocator, &.{ self.fc_embedding, self.fc_hidden }) catch return;
         for (list.items) |m| {
-            if (m.data.ptr == self.decoder.lm_head.data.ptr or m.data.ptr == self.decoder.embed.data.ptr) continue;
+            if (m.data.ptr == self.main_head.data.ptr or m.data.ptr == self.decoder.embed.data.ptr) continue;
             gpu.drop(m);
         }
     }
@@ -183,7 +270,8 @@ pub const Mtp = struct {
     }
 
     /// At zero-based position t, consume the final HC streams for token t and the
-    /// embedding of token t+1. Return logits for token t+2. Calls append in order.
+    /// embedding of token t+1. Return logits for token t+2 (over the draft vocabulary if set:
+    /// logit i is token vocab[i]'s). Calls append in order.
     pub fn draftLogits(self: *Mtp, state_hidden: []const f32, token: u32, pos: usize) ![]const f32 {
         return (try self.append(state_hidden, token, pos, true)).?;
     }
@@ -262,6 +350,7 @@ pub const Mtp = struct {
             p.entries += 1;
             p.drafts += @intFromBool(want_logits);
             p.wall_ns += now() - w0;
+            if (self.hold) |h| h.add(now() - w0);
             p.expert_ns += st.step_prof.moe - e0;
             p.gpu_ns += d.gpu.busy_ns - g0;
             p.trips += d.gpu.trips - r0;
@@ -275,10 +364,41 @@ pub const Mtp = struct {
         return d.stepFused(&self.decoder, st, token, want_logits, null, .{ .emb = st.x[0..c.hidden_size], .hid = st.hc_normed, .fc_e = self.fc_embedding, .fc_h = self.fc_hidden });
     }
 
+    /// The draft: the argmax over the draft vocabulary (all of it without one).
     pub fn draftNext(self: *Mtp, state_hidden: []const f32, token: u32, pos: usize) !u32 {
-        return sampler.argmax(try self.draftLogits(state_hidden, token, pos));
+        const i = sampler.argmax(try self.draftLogits(state_hidden, token, pos));
+        return if (self.vocab) |v| v[i] else i;
     }
 };
+
+/// Rows `ids` of lm as q8r64 (f32 when cols is not whole 64s); the caller frees .data.
+pub fn compactRows(gpa: std.mem.Allocator, pool: ?*engine.Pool, lm: Mat, ids: []const u32) !Mat {
+    const q8 = lm.cols % 64 == 0;
+    const rb = if (q8) @import("mat.zig").q8RowBytes(lm.cols) else 4 * lm.cols;
+    const buf = try gpa.alloc(u8, ids.len * rb);
+    @memset(buf, 0);
+    const Job = struct {
+        lm: Mat,
+        ids: []const u32,
+        buf: []u8,
+        rb: usize,
+        q8: bool,
+        fn work(p: *anyopaque, t: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            var row: [qmat.max_cols]f32 = undefined;
+            const per = (j.ids.len + 63) / 64;
+            for (@min(j.ids.len, t * per)..@min(j.ids.len, (t + 1) * per)) |i| {
+                const w = row[0..j.lm.cols];
+                j.lm.row(j.ids[i], w);
+                const out = j.buf[i * j.rb ..][0..j.rb];
+                if (j.q8) @import("gpu.zig").quantRowQ8(w, out) else @memcpy(out, std.mem.sliceAsBytes(w));
+            }
+        }
+    };
+    var job: Job = .{ .lm = lm, .ids = ids, .buf = buf, .rb = rb, .q8 = q8 };
+    if (pool) |pl| pl.run(64, &job, Job.work) else for (0..64) |t| Job.work(&job, t);
+    return .{ .enc = if (q8) .q8r64 else .f32, .rows = ids.len, .cols = lm.cols, .data = buf };
+}
 
 const testing = std.testing;
 
@@ -485,4 +605,61 @@ test "4-bit routed experts keep the head's logits close to the BF16 ones" {
         }
     }
     try testing.expect(err < 0.1 * mag);
+}
+
+test "a draft vocabulary drafts the argmax over its ids, and full drafts are unchanged" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var base_ckpt = engine.Checkpoint.init(gpa);
+    defer base_ckpt.deinit();
+    try base_ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &base_ckpt, engine.testdata.config);
+    defer model.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(try tinyMtpFile(arena.allocator(), model.cfg));
+    var heads: [2]Mtp = undefined;
+    for (&heads) |*h| h.* = try Mtp.init(gpa, &model, &ckpt);
+    defer for (&heads) |*h| h.deinit();
+    var ids: [100]u32 = undefined;
+    for (&ids, 0..) |*t, i| t.* = @intCast(3 * i + 1);
+    try heads[1].setVocab(&ids);
+    var st = try engine.State.init(gpa, &model);
+    defer st.deinit();
+    for ([_]u32{ 231, 101, 88, 175, 303, 257, 283, 173 }, 0..) |t, pos| {
+        _ = try model.step(&st, t, false);
+        const full = try heads[0].draftLogits(st.streams, t, pos);
+        var best: u32 = ids[0];
+        for (ids) |i| if (full[i] > full[best]) {
+            best = i;
+        };
+        try testing.expectEqual(best, try heads[1].draftNext(st.streams, t, pos));
+        try testing.expectEqual(ids.len, heads[1].state.logits[0..heads[1].decoder.lm_head.rows].len);
+    }
+}
+
+test "compact q8 rows score as the full matrix's rows" {
+    const gpa = testing.allocator;
+    const V = 300;
+    const H = 128;
+    const w = try gpa.alloc(u16, V * H);
+    defer gpa.free(w);
+    var prng = std.Random.DefaultPrng.init(5);
+    const r = prng.random();
+    const bf = @import("../pack/safetensors.zig");
+    for (w) |*v| v.* = bf.f32ToBf16(r.floatNorm(f32));
+    const lm: Mat = .{ .enc = .bf16, .rows = V, .cols = H, .data = std.mem.sliceAsBytes(w) };
+    var ids: [40]u32 = undefined;
+    for (&ids, 0..) |*t, i| t.* = @intCast(7 * i + 2);
+    const m = try compactRows(gpa, null, lm, &ids);
+    defer gpa.free(m.data);
+    try testing.expectEqual(.q8r64, m.enc);
+    var x: [H]f32 = undefined;
+    for (&x) |*v| v.* = r.floatNorm(f32);
+    var got: [40]f32 = undefined;
+    var want: [40]f32 = undefined;
+    @import("mat.zig").matvec(m, &x, &got);
+    @import("mat.zig").matvecGather(lm, &x, &ids, &want);
+    for (got, want) |g, e| try testing.expectApproxEqAbs(e, g, 0.02 * @sqrt(@as(f32, H)));
 }

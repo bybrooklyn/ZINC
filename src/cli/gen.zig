@@ -9,13 +9,14 @@ const wizard = @import("wizard.zig");
 const pyjson = @import("../tok/pyjson.zig");
 const gpu_opt = @import("gpu_opt.zig");
 const load = @import("load.zig");
+const shutdown = @import("../sys/shutdown.zig");
 
 fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     const ns = since.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
     return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
-/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--ascii-only | --no-ascii-only] [--ascii-output]`
+/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--spec N] [--mtp FILE] [--ascii-only | --no-ascii-only] [--ascii-output]`
 /// Greedy completion from the original safetensors weights or a ZIR package.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -26,14 +27,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var prompt: []const u8 = "The capital of France is";
     var max_tokens: usize = 32;
     var user: ?[]const u8 = null;
-    var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    var threads: usize = @import("../sys/os.zig").defaultThreads();
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     var ascii_only = wizard.loadDeviceConfig(io, home).ascii_only;
     var gpu_spec: gpu_opt.Spec = .{};
     var experts: ?[]const u8 = null;
     var ascii_output = false;
-    var spec_n: usize = 0;
+    var spec_n: ?usize = null;
     var mtp_path: ?[]const u8 = null;
+    var ctx: usize = 1 << 20;
     var i: usize = 0;
     while (i < args.len) {
         if (std.mem.eql(u8, args[i], "--ascii-output")) {
@@ -52,17 +54,23 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             continue;
         }
         if (i + 1 >= args.len) return 1;
-        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else return 1;
+        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--ctx")) ctx = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(args[i + 1]) orelse return 1 else return 1;
         i += 2;
     }
+    if (spec_n == 0) mtp_path = null;
+    const lookup_depth = spec_n orelse if (mtp_path == null) engine.spec.default_lookup_depth else 0;
     // default: where `zn pull` puts the checkpoint
-    const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
+    const model_dir = dir orelse try load.defaultModelDir(io, arena, home);
 
     engine.placement.want.mtp = mtp_path != null;
+    engine.placement.want.ctx = ctx;
+    // one prompt and its reply (a token is at least a byte): the mirror's room goes to experts
+    engine.placement.want.need = prompt.len + (if (user) |u| u.len else 0) + max_tokens + 1024;
     if (std.c.getenv("ZINC_PLAN_DRY") != null) {
         try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, out);
         return 0;
     }
+    engine.startup.begin();
     var ckpt: engine.Checkpoint = undefined;
     var model = load.model(io, gpa, arena, model_dir, &ckpt, out) catch {
         try out.flush();
@@ -70,12 +78,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     };
     defer ckpt.deinit();
     defer model.deinit();
+    engine.startup.mark("model");
     _ = load.useExperts(io, arena, &ckpt, &model, experts, out) catch return 4;
+    engine.startup.mark("experts");
     const pool = try engine.Pool.create(gpa, io, threads);
     defer pool.destroy();
     var session = try engine.Session.init(gpa, &model, pool);
     defer session.deinit();
-    session.max_context = 1 << 20;
+    session.max_context = ctx;
     const st = &session.st;
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return 4;
     defer if (gpu) |g| g.deinit();
@@ -85,22 +95,24 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer if (dev) |d| d.deinit();
     st.dev = dev;
     st.trunk = dev;
+    const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return error.FileNotFound;
+    var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
     var mtp: Mtp = .{};
     defer mtp.deinit(gpa);
     if (mtp_path) |path| {
-        session.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n) catch |e| {
+        session.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n orelse 0, &tok) catch |e| {
             try out.print("zn gen: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
             try out.flush();
             return 4;
         };
     }
     // prompt lookup alone, or (ZINC_SPEC_TREE=1, greedy) as a second branch beside MTP's
-    if (spec_n > 0 and (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null)) {
-        session.lookup = try engine.spec.Lookup.init(gpa, spec_n, .{});
+    if (lookup_depth > 0 and (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null)) {
+        session.lookup = try engine.spec.Lookup.init(gpa, lookup_depth, .{});
     }
 
-    const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return error.FileNotFound;
-    var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
+    engine.startup.mark("mtp+tokenizer");
+    engine.startup.report(out);
     const output = if (ascii_output) blk: {
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
         break :blk try engine.RestrictedOutput.init(arena, allowed);
@@ -141,6 +153,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         gpu_prefill: u64 = 0,
         exp_prefill: u64 = 0,
         fn onToken(self: *@This(), id: u32) !void {
+            if (shutdown.requested()) return error.StopSequence; // Ctrl+C: the text so far stays
             if (self.first == null) {
                 self.first = std.Io.Timestamp.now(self.io, .awake);
                 self.gpu_prefill = if (self.st.gpu) |g| g.busy_ns else 0;
@@ -153,6 +166,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         }
     };
     var pr: Printer = .{ .io = io, .out = out, .tok = &tok, .arena = arena, .st = st, .start = std.Io.Timestamp.now(io, .awake) };
+    // Ctrl+C: a prefill stops between chunks (exit 130), a reply at the next token (exit 0)
+    try shutdown.install();
+    defer shutdown.uninstall();
+    session.st.chunk_hook = .{ .ctx = @ptrCast(&pr), .f = shutdown.chunkCheck };
+    defer session.st.chunk_hook = null;
     const produced = try session.generateStream(arena, ids, max_tokens, im_end, .{}, &pr, Printer.onToken);
     const end = std.Io.Timestamp.now(io, .awake);
     const first = pr.first orelse end;
@@ -170,6 +188,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         const ss = session.spec_stats;
         try out.print("speculative: {d} rounds, {d} drafted, {d} accepted, {d:.2} tokens a round; drafter {d:.2}s, {d} GPU trips\n", .{ ss.rounds, ss.drafted, ss.accepted, ss.tokensPerRound(), @as(f64, @floatFromInt(ss.head_ns)) / 1e9, ss.head_trips });
         if (ss.tree_rounds > 0) try out.print("  two-branch rounds {d}, won by the lookup branch {d}\n", .{ ss.tree_rounds, ss.alt_wins });
+        if (session.specOptions().?.adapt) {
+            const dp = &session.spec_depth;
+            try out.print("  depth: draft 1..4 accepted {d:.2} / {d:.2} / {d:.2} / {d:.2} (running), {d:.2} ms a draft; a round of 1..5 rows {d:.1} / {d:.1} / {d:.1} / {d:.1} / {d:.1} ms\n", .{ dp.p[0], dp.p[1], dp.p[2], dp.p[3], dp.draft_ms, dp.roundMs(1), dp.roundMs(2), dp.roundMs(3), dp.roundMs(4), dp.roundMs(5) });
+        }
         try out.print("  breakdown (ns, cumulative): draft {d} rounds, total {d}, propose {d}, sample {d}; no draft {d} rounds, total {d}, propose {d}, step + output copies {d}, sample {d}\n", .{
             ss.draft.rounds,       ss.draft.total_ns,    ss.draft.propose_ns,    ss.draft.sample_ns,
             ss.no_draft.rounds,    ss.no_draft.total_ns, ss.no_draft.propose_ns, ss.plain_ns,
@@ -184,9 +206,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (st.dev) |d| if (d.vf) |v| {
             const p = v.prof;
             const r: f64 = @floatFromInt(@max(p.rounds, 1));
-            try out.print("  rounds (ms a round, {d} rounds, {d:.2} tokens each): wall {d:.2}, routed experts {d:.2}, in GPU calls {d:.2}, rest {d:.2}; {d:.1} trips; experts read {d:.0} of {d:.0} slots a round\n", .{
-                p.rounds,                                     @as(f64, @floatFromInt(p.tokens)) / r, ms(p.wall_ns) / r,                       ms(p.expert_ns) / r,                  ms(p.gpu_ns) / r,
-                ms(p.wall_ns -| p.expert_ns -| p.gpu_ns) / r, @as(f64, @floatFromInt(p.trips)) / r,  @as(f64, @floatFromInt(p.distinct)) / r, @as(f64, @floatFromInt(p.slots)) / r,
+            try out.print("  rounds (ms a round, {d} rounds, {d:.2} tokens each): wall {d:.2}, routed experts {d:.2}, in GPU calls {d:.2}, rest {d:.2}; {d:.1} trips; CPU experts read {d:.0}, VRAM uses {d:.0}, of {d:.0} slots a round\n", .{
+                p.rounds,                                     @as(f64, @floatFromInt(p.tokens)) / r, ms(p.wall_ns) / r,                       ms(p.expert_ns) / r,                     ms(p.gpu_ns) / r,
+                ms(p.wall_ns -| p.expert_ns -| p.gpu_ns) / r, @as(f64, @floatFromInt(p.trips)) / r,  @as(f64, @floatFromInt(p.distinct)) / r, @as(f64, @floatFromInt(p.gpu_uses)) / r, @as(f64, @floatFromInt(p.slots)) / r,
             });
         };
         if (mtp.head) |*h| if (h.dev != null) {
@@ -205,11 +227,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (st.gpu) |g| try out.print("time in GPU calls: prefill {d:.1}s, generation {d:.1}s ({d} launches in {d} round trips, {d} graph replays, {d} re-recorded)\n", .{
         @as(f64, @floatFromInt(gpu_prefill)) / 1e9, @as(f64, @floatFromInt(g.busy_ns - gpu_prefill)) / 1e9, g.launches, g.trips, g.replays, g.rerecords,
     });
+    if (st.dev) |d| if (d.xc) |x| if (x.uses > 0) {
+        var nres: usize = 0;
+        for (x.res) |p| nres += @intFromBool(p != 0);
+        try out.print("expert cache: {d:.1}% of routed experts served from VRAM ({d} resident layers, {d} slots a layer, {d:.1}% of slot lookups hit, {d:.2} fills a token)\n", .{ 100 * x.hitRate(), nres, x.quota, 100 * @as(f64, @floatFromInt(x.s.hits)) / @as(f64, @floatFromInt(@max(1, x.s.lookups))), @as(f64, @floatFromInt(x.s.fills)) / @as(f64, @floatFromInt(@max(1, produced))) });
+    };
     if (@import("builtin").os.tag == .linux) {
         const ru = std.posix.getrusage(std.posix.rusage.SELF);
         try out.print("page faults: {d} from disk, {d} in memory (expert pages evicted under memory pressure show up as the first)\n", .{ ru.majflt, ru.minflt });
     }
     const sp = st.step_prof;
+    if (sp.wait > 0) try out.print("device step: {d:.1}s waiting for the GPU at the routers, {d:.1}s filling the expert cache\n", .{ @as(f64, @floatFromInt(sp.wait)) / s9, @as(f64, @floatFromInt(sp.fill)) / s9 });
     try out.print("generation breakdown: MoE {d:.1}s (routed experts {d:.1}s), attention/GDN (CPU part) {d:.1}s, hyper-connections {d:.1}s, PLE {d:.1}s\n", .{
         @as(f64, @floatFromInt(sp.moe)) / s9,   @as(f64, @floatFromInt(st.expert_ns - exp_prefill)) / s9,
         @as(f64, @floatFromInt(sp.mixer)) / s9, @as(f64, @floatFromInt(sp.hyper)) / s9,
@@ -241,31 +269,84 @@ pub const Mtp = struct {
     ckpt: ?engine.Checkpoint = null,
     head: ?engine.Mtp = null,
     drafter: ?engine.spec.MtpDrafter = null,
+    vocab: ?[]u32 = null,
 
     /// With a GPU the head's dense matrices and the shared lm_head run there; its routed
-    /// experts go to 4 bits (drafts only: output is still verified).
-    pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, gpu: ?*engine.Gpu, path: []const u8, depth: usize) !engine.spec.Options {
-        self.ckpt = engine.Checkpoint.init(gpa);
-        try self.ckpt.?.addFile(io, path);
+    /// experts go to 4 bits (drafts only: output is still verified). Drafts come from the
+    /// draft vocabulary (vocabFor).
+    pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, gpu: ?*engine.Gpu, path: []const u8, depth: usize, tok: ?*const bpe.Tokenizer) !engine.spec.Options {
+        // a package (its mtp component and draft vocabulary), else a safetensors head
+        const mount = @import("../zir/mount.zig");
+        const pkg = mount.isPackage(io, path);
+        if (pkg) {
+            self.ckpt = try mount.openOnly(io, gpa, path, "mtp");
+            if (!mount.present(&self.ckpt.?, "mtp")) return error.NoMtpComponent;
+        } else {
+            self.ckpt = engine.Checkpoint.init(gpa);
+            try self.ckpt.?.addFile(io, path);
+        }
         self.head = try engine.Mtp.init(gpa, model, &self.ckpt.?);
         self.head.?.setPool(pool);
-        // 4-bit routed experts in RAM (ZINC_MTP_BF16=1: the mapped BF16 ones)
-        if (std.c.getenv("ZINC_MTP_BF16") == null) try self.head.?.quantizeExperts();
+        const V = model.cfg.vocab_size;
+        const side = if (pkg) try std.fmt.allocPrint(gpa, "{s}/mtp", .{path}) else try gpa.dupe(u8, path);
+        defer gpa.free(side);
+        self.vocab = if (pkg and engine.draft_vocab.wanted() != 0) try mount.draftVocab(gpa, &self.ckpt.?, V) else null;
+        if (self.vocab == null) self.vocab = try vocabFor(io, gpa, side, V, tok);
+        if (self.vocab) |v| try self.head.?.setVocab(v);
+        // 4-bit routed experts in RAM, and as bitplane rows for VRAM while drafting
+        // (mtp_x.zig; ZINC_MTP_BF16=1: the mapped BF16 ones)
+        // (made once: later starts read them from ~/.zinc/cache/gpu)
+        if (std.c.getenv("ZINC_MTP_BF16") == null) {
+            const ck = &self.ckpt.?;
+            const cache = engine.trunk_cache.openDefault(gpa, ck, std.hash.Wyhash.hash(ck.ident, "mtp 4-bit experts"));
+            defer if (cache) |c| {
+                c.finish();
+                c.deinit();
+            };
+            try self.head.?.quantizeExpertsCached(cache);
+            if (gpu != null and engine.Mtp.xPlanned()) self.head.?.bitplaneExperts(cache) catch {};
+        }
         if (gpu) |g| self.head.?.useGpu(g);
         self.drafter = try engine.spec.MtpDrafter.init(gpa, &self.head.?);
         // ZINC_SPEC_MIN_ACCEPT=0.5: plain steps while fewer drafts are accepted (default off)
         const min: f32 = if (std.c.getenv("ZINC_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
-        return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else 2, .min_accept = min };
+        // the depth adapts (spec.Depth) up to --spec N, else 4 (ZINC_SPEC_FIXED=1: N, else 2)
+        const adapt = engine.spec.adaptDefault();
+        return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else if (adapt) 4 else 2, .min_accept = min, .adapt = adapt };
     }
 
     pub fn deinit(self: *Mtp, gpa: std.mem.Allocator) void {
         if (self.drafter) |*d| d.deinit(gpa);
         if (self.head) |*h| h.deinit();
         if (self.ckpt) |*c| c.deinit();
+        if (self.vocab) |v| gpa.free(v);
     }
 };
 
-test "gen --spec preserves tiny-model greedy bytes and accepts a draft" {
+/// The head's draft vocabulary (null: all of it, ZINC_DRAFT_VOCAB=0): its side file, else
+/// made from the built-in calibration text's counts and the added tokens, and saved there.
+pub fn vocabFor(io: std.Io, gpa: std.mem.Allocator, head: []const u8, V: usize, tok: ?*const bpe.Tokenizer) !?[]u32 {
+    const dv = engine.draft_vocab;
+    const n = dv.wanted();
+    if (n == 0 or n >= V) return null;
+    const side = try dv.sidePath(gpa, head);
+    defer gpa.free(side);
+    if (dv.load(io, gpa, side, V) catch null) |v| return v;
+    const t = tok orelse return try dv.build(gpa, V, n, null, &.{}); // by id alone
+    const ids = try t.encode(gpa, @import("setup_steps.zig").calib_text);
+    defer gpa.free(ids);
+    const counts = try dv.count(gpa, V, ids);
+    defer gpa.free(counts);
+    var always: std.ArrayList(u32) = .empty;
+    defer always.deinit(gpa);
+    var it = t.special_to_id.valueIterator();
+    while (it.next()) |id| try always.append(gpa, id.*);
+    const v = try dv.build(gpa, V, n, counts, always.items);
+    dv.save(io, side, v) catch {}; // (a read-only place: made again next time)
+    return v;
+}
+
+test "gen defaults to lookup drafts and --spec 0 preserves plain greedy output" {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -293,13 +374,15 @@ test "gen --spec preserves tiny-model greedy bytes and accepts a draft" {
     defer plain.deinit();
     var speculative: std.Io.Writer.Allocating = .init(gpa);
     defer speculative.deinit();
-    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &args, &plain.writer));
-    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &(args ++ .{ "--spec", "4" }), &speculative.writer));
+    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &(args ++ .{ "--spec", "0" }), &plain.writer));
+    try testing.expectEqual(@as(u8, 0), try run(io, gpa, &args, &speculative.writer));
 
     const profile = "\nprefill breakdown: ";
     const plain_end = std.mem.indexOf(u8, plain.written(), profile) orelse return error.MissingTiming;
     const spec_end = std.mem.indexOf(u8, speculative.written(), profile) orelse return error.MissingTiming;
     try testing.expectEqualSlices(u8, plain.written()[0..plain_end], speculative.written()[0..spec_end]);
+
+    try testing.expect(std.mem.indexOf(u8, plain.written(), "\nspeculative: ") == null);
 
     const accepted_key = " drafted, ";
     const stats = std.mem.indexOf(u8, speculative.written()[spec_end..], accepted_key) orelse return error.MissingSpecStats;

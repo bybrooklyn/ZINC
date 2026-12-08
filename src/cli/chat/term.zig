@@ -1,6 +1,7 @@
 //! The terminal: raw mode, size, and reading keys without blocking generation.
 const std = @import("std");
 const posix = std.posix;
+const shutdown = @import("../../sys/shutdown.zig");
 
 extern "c" fn ioctl(fd: c_int, req: c_ulong, ...) c_int;
 
@@ -29,7 +30,7 @@ pub const Raw = struct {
     out: *std.Io.Writer,
 
     pub fn enter(fd: posix.fd_t, out: *std.Io.Writer) !Raw {
-        const saved = try posix.tcgetattr(fd);
+        const saved = try shutdown.tcget(fd);
         var t = saved;
         t.iflag.ICRNL = false;
         t.iflag.IXON = false;
@@ -41,7 +42,8 @@ pub const Raw = struct {
         t.lflag.IEXTEN = false;
         t.cc[@backingInt(posix.V.MIN)] = 1;
         t.cc[@backingInt(posix.V.TIME)] = 0;
-        try posix.tcsetattr(fd, .NOW, t);
+        try shutdown.tcset(fd, t);
+        shutdown.trackTerm(fd, saved); // put back on any exit, a forced one or a panic too
         try out.writeAll("\x1b[?2004h"); // bracketed paste
         try out.flush();
         return .{ .fd = fd, .saved = saved, .out = out };
@@ -50,16 +52,20 @@ pub const Raw = struct {
     pub fn leave(r: *Raw) void {
         r.out.writeAll("\x1b[?2004l") catch {};
         r.out.flush() catch {};
-        posix.tcsetattr(r.fd, .NOW, r.saved) catch {};
+        shutdown.restoreTerm();
     }
 };
 
 /// Wait up to `ms` (-1: forever) for input; read what is there. 0 bytes: timeout or EOF
-/// (`eof` tells which).
+/// (`eof` tells which; SIGTERM / SIGINT count as EOF).
 pub fn readSome(fd: posix.fd_t, buf: []u8, ms: i32, eof: *bool) usize {
-    var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-    const n = posix.poll(&fds, ms) catch return 0;
-    if (n == 0) return 0;
+    var fds = [_]posix.pollfd{ .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }, .{ .fd = shutdown.fd(), .events = posix.POLL.IN, .revents = 0 } };
+    const n = if (shutdown.requested()) 0 else posix.poll(&fds, ms) catch return 0;
+    if (shutdown.requested()) {
+        eof.* = true;
+        return 0;
+    }
+    if (n == 0 or fds[0].revents == 0) return 0;
     const got = posix.read(fd, buf) catch 0;
     if (got == 0) eof.* = true;
     return got;
@@ -70,16 +76,53 @@ pub const Poller = struct {
     fd: posix.fd_t = 0,
     gpa: std.mem.Allocator,
     typeahead: std.ArrayList(u8) = .empty,
+    /// when Ctrl+C last stopped a reply (a second tap right after does not quit)
+    stopped_ms: i64 = 0,
 
     pub fn check(ctx: *anyopaque) bool {
         const p: *Poller = @ptrCast(@alignCast(ctx));
         var buf: [256]u8 = undefined;
         var eof = false;
         const n = readSome(p.fd, &buf, 0, &eof);
+        if (eof and shutdown.requested()) return true;
         for (buf[0..n]) |b| {
-            if (b == 0x03) return true;
+            if (b == 0x03) {
+                p.stopped_ms = nowMs();
+                return true;
+            }
             p.typeahead.append(p.gpa, b) catch {};
         }
         return false;
     }
 };
+
+pub fn nowMs() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
+}
+
+test "raw mode is undone by leave and by the exit path (signal, panic)" {
+    const Pty = @import("../../sys/shutdown_test.zig").Pty;
+    const p = Pty.open() orelse return error.SkipZigTest;
+    defer p.close();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    for (0..2) |i| {
+        var r = try Raw.enter(p.s, &sink.writer);
+        try std.testing.expect(!(try shutdown.tcget(p.s)).lflag.ECHO);
+        if (i == 0) r.leave() else shutdown.restoreTerm();
+        const t = try shutdown.tcget(p.s);
+        try std.testing.expect(t.lflag.ECHO and t.lflag.ICANON and t.lflag.ISIG);
+    }
+}
+
+test "a stop request reads as EOF and stops a reply" {
+    shutdown.request();
+    defer shutdown.reset();
+    var buf: [8]u8 = undefined;
+    var eof = false;
+    try std.testing.expectEqual(@as(usize, 0), readSome(0, &buf, -1, &eof));
+    try std.testing.expect(eof);
+    var p: Poller = .{ .fd = 0, .gpa = std.testing.allocator };
+    try std.testing.expect(Poller.check(&p));
+}

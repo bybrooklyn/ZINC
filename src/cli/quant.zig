@@ -1,4 +1,5 @@
 const std = @import("std");
+const shutdown = @import("../sys/shutdown.zig");
 const engine = @import("../engine/model.zig");
 const load = @import("load.zig");
 const Format = engine.qmat.Format;
@@ -58,6 +59,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (i != argv.len or dir == null or (path == null) == (measure == null) or (alloc != null and !bitplane)) return bad(out);
 
     var ckpt: engine.Checkpoint = undefined;
+    load.ple_exact = true; // calibration sees the exact PLE rows
     var model = load.model(io, gpa, arena, dir.?, &ckpt, out) catch {
         try out.flush();
         return 4;
@@ -100,6 +102,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const f = try cwd.createFile(io, tmp, .{ .truncate = true });
     var ok = false;
     defer if (!ok) cwd.deleteFile(io, tmp) catch {};
+    try shutdown.install();
+    defer shutdown.uninstall();
+    shutdown.temp(tmp);
+    defer shutdown.temp(null);
     defer f.close(io);
     const Sink = struct {
         f: std.Io.File,
@@ -184,6 +190,10 @@ fn writeBitplane(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, p
     const f = try cwd.createFile(io, tmp, .{ .truncate = true });
     var ok = false;
     defer if (!ok) cwd.deleteFile(io, tmp) catch {};
+    try shutdown.install();
+    defer shutdown.uninstall();
+    shutdown.temp(tmp);
+    defer shutdown.temp(null);
     defer f.close(io);
     const Sink = struct {
         f: std.Io.File,

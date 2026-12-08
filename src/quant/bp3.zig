@@ -178,7 +178,7 @@ fn checkBitExact(alloc: std.mem.Allocator, mat: *const Bp3Matrix, aq: []const i8
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(yr), std.mem.sliceAsBytes(yc));
     // the asm needs AVX-512 VNNI + GFNI: only where the build assumes them (CI builds x86_64_v3)
     const f = @import("builtin").cpu.features;
-    if (comptime !(std.Target.x86.featureSetHas(f, .avx512vnni) and std.Target.x86.featureSetHas(f, .gfni))) return;
+    if (comptime @import("builtin").cpu.arch != .x86_64 or !(std.Target.x86.featureSetHas(f, .avx512vnni) and std.Target.x86.featureSetHas(f, .gfni))) return;
     quarry_gemv_bp3_zen5_asm(mat, aq.ptr, sa.ptr, sc.ptr, ya.ptr);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(yr), std.mem.sliceAsBytes(ya));
 }

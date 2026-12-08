@@ -71,9 +71,10 @@ pub const Suite = struct {
         defer s.session.generation_usage = null;
         s.session.spec_stats = .{};
         const Nop = struct {
-            fn on(_: void, _: u32) anyerror!void {}
+            fn on(_: *u8, _: u32) anyerror!void {}
         };
-        const got = try s.session.generateStream(s.arena, ids, n, null, .{}, {}, Nop.on);
+        var nop_ctx: u8 = 0; // a pointer context: the batching runner type-erases it
+        const got = try s.session.generateStream(s.arena, ids, n, null, .{}, &nop_ctx, Nop.on);
         if (s.session.reused_tokens != 0) try s.problems.append(s.arena, "a repeat reused the previous prefill");
         if (got < n) try s.problems.append(s.arena, try std.fmt.allocPrint(s.arena, "a run stopped at {d} of {d} tokens", .{ got, n }));
         const pre = @as(f64, @floatFromInt(u.prompt_ns)) / 1e9;

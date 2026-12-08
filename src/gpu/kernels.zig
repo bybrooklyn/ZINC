@@ -99,7 +99,7 @@ pub const GpuKernels = struct {
 };
 
 test "GPU per-gen PTX: live RTX 3070 Ti tests sm80_ampere + sm75_turing + sm61_pascal" {
-    if (!hal.Backend.init(0)) return;
+    if (hal.metal or !hal.Backend.init(0)) return;
     defer hal.Backend.shutdown();
 
     const stream = hal.Backend.createStream();

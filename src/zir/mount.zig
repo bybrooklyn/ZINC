@@ -26,8 +26,31 @@ pub fn present(ck: *const Checkpoint, comp: []const u8) bool {
     return false;
 }
 
+/// Name of the MTP head's draft vocabulary in a package: i32 [n] ids, ascending (the
+/// `<head>.vocab` side file's ids, draft_vocab.zig).
+pub const draft_vocab_name = "mtp.draft_vocab";
+
+/// The package's draft vocabulary (allocated), or null if it has none.
+pub fn draftVocab(gpa: std.mem.Allocator, ck: *const Checkpoint, vocab: usize) !?[]u32 {
+    const t = ck.get(draft_vocab_name) orelse return null;
+    if (t.dtype != .i32 or t.shape.len != 1 or t.shape[0] == 0) return error.BadDraftVocab;
+    const ids = try gpa.alloc(u32, t.shape[0]);
+    errdefer gpa.free(ids);
+    for (ids, 0..) |*id, i| {
+        id.* = std.mem.readInt(u32, t.data[4 * i ..][0..4], .little);
+        if (id.* >= vocab or (i > 0 and id.* <= ids[i - 1])) return error.BadDraftVocab;
+    }
+    return ids;
+}
+
 /// Open the package in `dir`. Its stamp must match (`zn zir verify` writes it).
 pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
+    return openOnly(io, gpa, dir, null);
+}
+
+/// `open`, with only component `only` (the MTP head beside a model already loaded: its
+/// experts are not mapped or copied twice).
+pub fn openOnly(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, only: ?[]const u8) !Checkpoint {
     var pkg = try zv.open(io, gpa, dir);
     defer pkg.deinit();
     const m = pkg.manifest();
@@ -47,6 +70,7 @@ pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
     var sh: Shards = .{ .io = io, .ck = &ck, .dir = dir, .m = m, .maps = maps, .seen = seen };
     for (m.components, 0..) |c, ci| for (c.entries) |*e| {
         if (!stamp.has(set, ci)) break; // optional and not installed: its features are off
+        if (only) |o| if (!std.mem.eql(u8, o, c.name)) break;
         const name = try a.dupe(u8, e.name);
         switch (e.kind) {
             .file => try ck.files.put(a, name, try sh.bytes(e.parts[0])),
@@ -103,7 +127,9 @@ const Shards = struct {
             const mp = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
             errdefer std.posix.munmap(mp);
             try s.ck.mappings.append(s.ck.arena.allocator(), mp);
+            @import("../engine/filemap.zig").add(mp, f.handle, 0);
             s.maps[p.shard] = mp;
+            s.ck.ident +%= std.hash.Wyhash.hash(0, s.m.shards[p.shard].sha256); // content-named
         }
         return s.maps[p.shard].?[@intCast(p.offset)..][0..@intCast(p.bytes)];
     }

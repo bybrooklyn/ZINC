@@ -3,7 +3,8 @@
 //! while earlier pieces compute; the kernels read the file's bitplane tiles as they are
 //! (matvec.cu k_xpf_gu, k_xpf_dn). A real layer is ~348 MB (256 experts of 1.36 MB), ~15 ms
 //! over PCIe 4.0: a chunk's experts take ~0.6 s whatever its length. Experts from
-//! (1 - ZINC_XPF_CPU) of the way up stay on the CPU, which runs them beside the GPU.
+//! (1 - ZINC_XPF_CPU) of the way up stay on the CPU, which runs them beside the GPU; unset,
+//! each chunk picks its share (autoEg).
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
@@ -26,7 +27,7 @@ const reserve: u64 = 300 << 20;
 pub const Opts = struct {
     min_tokens: usize = 256, // ZINC_XPF_MIN (zn bench experts --prefill-gpu)
     piece: usize = 32, // experts a piece, ZINC_XPF_PIECE
-    cpu: f32 = 0, // share of experts left to the CPU, ZINC_XPF_CPU
+    cpu: ?f32 = null, // share of experts left to the CPU, ZINC_XPF_CPU; null: by chunk (autoEg)
     pin: bool = true, // page-lock the experts' RAM; ZINC_XPF_PIN=0 copies through a pinned ring
     mb: ?u64 = null, // VRAM budget, ZINC_XPF_MB
 
@@ -62,6 +63,7 @@ pub const XPf = struct {
     I: usize,
     k: usize,
     eg: usize, // experts [0, eg) on the GPU
+    auto: bool = false, // eg by chunk (Opts.cpu null)
     pe: usize, // experts a piece
     ppl: usize, // pieces a layer
     R: usize, // ring slots
@@ -78,6 +80,8 @@ pub const XPf = struct {
     cur: u64 = 0, // next piece to compute
     issued: u64 = 0, // next piece to copy
     reg: ?[]const u8 = null,
+    /// Not pinned because the experts were still moving into RAM (warm.zig): made again after.
+    unpinned_warm: bool = false,
     stager: ?*Stager = null,
     skip_copy: bool = false, // bench: compute only (the slots hold whatever they hold)
     min_tokens: usize = 0, // the caller's: chunks below run on the CPU
@@ -99,18 +103,21 @@ pub const XPf = struct {
     wstart: []u32, // a launch's first work item of each piece
     k_: [7]hal.Func = undefined, // quant_x, rot_quant_xn, xpf_gu, xc_act, xc_act_rot, xpf_dn, xpf_sum
 
+    /// Layers launched (tests check the experts streamed).
+    pub var launches: usize = 0;
+
     /// For chunks of up to `cap` tokens over `layers` (null: on the CPU); null if no layer
     /// streams or the budget refuses. `io` runs the pinned ring when pinning fails.
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, io: ?std.Io, layers: []const ?bpx.Layer, E: usize, H: usize, I: usize, k: usize, cap: usize, o: Opts) !?*XPf {
         const P = cap * k;
         if (P == 0 or P > 65535 or H % 128 != 0 or I % 128 != 0) return refuse("chunk or expert shape out of range");
         const per = [4]usize{ 2 * I / 8 * (H / 128) * 384, 2 * I * (H / 128) * 2, H / 8 * (I / 128) * 512, H * (I / 128) * 2 };
-        const eg = E - @as(usize, @intFromFloat(@round(o.cpu * @as(f32, @floatFromInt(E)))));
+        const eg = E - @as(usize, @intFromFloat(@round((o.cpu orelse 0) * @as(f32, @floatFromInt(E)))));
         if (eg == 0) return refuse("every expert on the CPU (ZINC_XPF_CPU=1)");
         const pe = @min(o.piece, eg);
         const ppl = (eg + pe - 1) / pe;
         const slot_bytes = pe * (per[0] + per[1] + per[2] + per[3]);
-        const wmax = P / TN + eg;
+        const wmax = P / TN + E;
         const tab_words = 4 * wmax + 3 * P;
         const act = P / k * (H + H / 16) + P * (8 * I + I + I / 16 + 4 * H) + 4 * tab_words + 4;
         const want_r = @min(2 * ppl, max_ring);
@@ -118,7 +125,7 @@ pub const XPf = struct {
         // CPU in the bench below 512 tokens
         const min_r = @max(2, @min(ppl, max_ring));
         const x = try gpa.create(XPf);
-        x.* = .{ .gpa = gpa, .gpu = gpu, .E = E, .H = H, .I = I, .k = k, .eg = eg, .pe = pe, .ppl = ppl, .R = 0, .per = per, .slot_bytes = slot_bytes, .lix = &.{}, .spans = &.{}, .seeds = &.{}, .cap = cap, .host = &.{}, .wstart = &.{}, .wmax = wmax, .act = act, .min_r = min_r, .want_r = want_r, .mb = o.mb };
+        x.* = .{ .gpa = gpa, .gpu = gpu, .E = E, .H = H, .I = I, .k = k, .eg = eg, .auto = o.cpu == null, .pe = pe, .ppl = ppl, .R = 0, .per = per, .slot_bytes = slot_bytes, .lix = &.{}, .spans = &.{}, .seeds = &.{}, .cap = cap, .host = &.{}, .wstart = &.{}, .wmax = wmax, .act = act, .min_r = min_r, .want_r = want_r, .mb = o.mb };
         errdefer x.deinit();
         x.lix = try gpa.alloc(i32, layers.len);
         var n: usize = 0;
@@ -149,11 +156,17 @@ pub const XPf = struct {
             b.* = B.createEvent() orelse return error.GpuEventFailed;
         }
         inline for (.{ "k_quant_x", "k_rot_quant_xn", "k_xpf_gu", "k_xc_act", "k_xc_act_rot", "k_xpf_dn", "k_xpf_sum" }, 0..) |name, i| x.k_[i] = try gpu.func(name);
+        if (gpu.hasMma() and !@import("gpu.zig").tc_off) { // the tensor cores, same floats
+            x.k_[2] = try gpu.func("k_xpf_gu_tc");
+            x.k_[5] = try gpu.func("k_xpf_dn_tc");
+        }
         if (!try x.acquire()) {
             x.deinit();
             return null;
         }
-        if (o.pin) x.pin();
+        // no page-lock over pages warm.zig is about to replace (mremap)
+        x.unpinned_warm = o.pin and @import("warm.zig").busy();
+        if (o.pin and !x.unpinned_warm) x.pin();
         if (x.reg == null) {
             const i = io orelse {
                 x.deinit();
@@ -243,12 +256,44 @@ pub const XPf = struct {
         return li < x.lix.len and x.lix[li] >= 0;
     }
 
-    /// At a chunk's start: get the first layer's pieces copying under the trunk. False: no
-    /// VRAM for it now (the chunk's experts run on the CPU).
-    pub fn begin(x: *XPf) !bool {
+    /// At a chunk of n tokens' start: get the first layer's pieces copying under the trunk.
+    /// False: no VRAM for it now (the chunk's experts run on the CPU).
+    pub fn begin(x: *XPf, n: usize) !bool {
         if (x.ring == 0 and !try x.acquire()) return false;
+        if (x.auto) try x.share(autoEg(x, n));
         try x.seek(0);
         return true;
+    }
+
+    /// Experts [0, eg) on the GPU from now on; copies in flight are drained first.
+    pub fn share(x: *XPf, eg: usize) !void {
+        if (eg == x.eg) return;
+        if (x.stager) |st| {
+            const n = st.pushed.load(.acquire);
+            if (n > 0) try st.wait(n - 1);
+        }
+        try B.syncStream(x.copy);
+        try B.syncStream(x.gpu.stream);
+        x.eg = eg;
+        x.ppl = (eg + x.pe - 1) / x.pe;
+        x.cur = 0;
+        x.issued = 0;
+    }
+
+    /// The GPU's experts for a chunk of n: the CPU takes what the copy would not hide under
+    /// the trunk, f = (copy - trunk) / (copy + CPU), at most half, whole pieces. Constants
+    /// from zn bench prefill and experts --prefill-gpu (3070 Ti, 8 threads): copy at 26
+    /// GB/s, trunk 6 us a token (a GDN layer), CPU 19 us a token for 8 of 256 2048x512
+    /// experts. The sweep's best: 1/2 at 512 tokens, 1/8-1/4 at 1024, none at 2048.
+    pub fn autoEg(x: *const XPf, n: usize) usize {
+        var bytes: usize = 0;
+        for (x.per) |p| bytes += p * x.E;
+        const nf: f64 = @floatFromInt(n);
+        const copy = @as(f64, @floatFromInt(bytes)) / 26e6; // ms
+        const cpu = 0.019 * nf * @as(f64, @floatFromInt(x.k * x.H * x.I)) / (8 * 2048 * 512);
+        const f = std.math.clamp((copy - 0.006 * nf) / (copy + cpu), 0, 0.5);
+        const pieces: usize = @intFromFloat(@round(f * @as(f64, @floatFromInt(x.E)) / @as(f64, @floatFromInt(x.pe))));
+        return @max(x.pe, x.E -| pieces * x.pe);
     }
 
     /// Make piece (layer ix, 0) the next to compute, and keep the ring's copies going.
@@ -310,6 +355,7 @@ pub const XPf = struct {
         const I = x.I;
         const P = n * x.k;
         std.debug.assert(n <= x.cap);
+        launches += 1;
         try x.seek(ix);
         // tables: work items, order, inv (slot -> position, ~0 on the CPU), wts
         const Pc = x.cap * x.k;
