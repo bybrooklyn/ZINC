@@ -595,7 +595,9 @@ pub const Session = struct {
                 break :blk n;
             } else if (out.len > 0 and gate.paused == 0) blk: {
                 const most = @min(out.len, options.max_draft);
-                const want = if (options.adapt) self.spec_depth.pick(most) else most;
+                // expert deferral steps alone (verify_dev.ready): no drafts to drop
+                const defers = if (self.st.dev) |dv| dv.dfr != null else false;
+                const want = if (defers) 0 else if (options.adapt) self.spec_depth.pick(most) else most;
                 if (want == 0) break :blk 0;
                 const clock = HeadClock.start(self);
                 const t0 = Gpu.now();
@@ -631,7 +633,9 @@ pub const Session = struct {
             tokens[0] = last;
             const verify_start = Gpu.now();
             const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot, alt, nodes);
-            if (options.adapt) self.spec_depth.timed(if (round.tree) k + alt.len + 2 else k + 1, Gpu.now() - verify_start, draft_ns, proposed);
+            // a round's rows as verified (drafts dropped for want of room: a plain step)
+            const rows_n = if (!round.verified_draft) 1 else if (round.tree) k + alt.len + 2 else k + 1;
+            if (options.adapt) self.spec_depth.timed(rows_n, Gpu.now() - verify_start, draft_ns, proposed);
             // each drafter scored by how many of its own drafts lead what came out
             const emitted = tokens[1 .. round.consumed + 1];
             const own_accepted = leading(own, emitted);
@@ -658,7 +662,7 @@ pub const Session = struct {
             self.spec_stats.accepted += own_accepted;
             if (proposed > 0) {
                 if (d.observe) |observe| observe(d.ctx, own_accepted, proposed);
-                if (options.adapt) self.spec_depth.observe(own_accepted, proposed) else gate.score(options, own_accepted, proposed);
+                if (!options.adapt) gate.score(options, own_accepted, proposed) else if (round.verified_draft) self.spec_depth.observe(own_accepted, proposed);
             }
             if (self.generation_usage) |usage| usage.work_ns += self.generationNow() - work_start;
             for (tokens[1 .. round.consumed + 1]) |token| {
