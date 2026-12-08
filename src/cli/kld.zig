@@ -16,6 +16,12 @@ const usage =
     \\  agreement and perplexity.
     \\  --xsens: KL with each layer's gate_up or down one format lower (kld_xsens.zig), for zn
     \\  alloc. The file must be the GPTQ base the error table was measured beside (same rotation).
+    \\       zn kld --model DIR --texts DIR --save-topk OUT [--tokens 12800] [--window 2048] [--topk 64]
+    \\       zn kld --model DIR --experts FILE --ref-topk OUT [--json OUT] [--baseline JSON]
+    \\  At scale (docs/34): each DIR/*.txt is a domain (`zn eval fetch` writes ~/.zinc/evals/kl);
+    \\  its first --tokens tokens in windows, the reference as top-k logits (~0.5 KB a token),
+    \\  one resumable file a window. Reports KL (a lower bound), top-1 and perplexity per domain
+    \\  with 95% intervals; --baseline: exit 3 when KL rises above the baseline's upper bound.
     \\
 ;
 
@@ -191,12 +197,12 @@ pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *e
     return r;
 }
 
-const Chunks = struct {
+pub const Chunks = struct {
     tokens: []align(1) const u32,
     logits: []f32,
     pos: usize = 0,
 
-    fn init(gpa: std.mem.Allocator, ids: []align(1) const u32, batch: usize, vocab: usize) !Chunks {
+    pub fn init(gpa: std.mem.Allocator, ids: []align(1) const u32, batch: usize, vocab: usize) !Chunks {
         if (ids.len < 2 or batch == 0) return error.InvalidBatch;
         const capacity = @min(256, batch, ids.len - 1);
         return .{
@@ -205,7 +211,7 @@ const Chunks = struct {
         };
     }
 
-    fn next(c: *Chunks, model: *const engine.Model, st: *engine.State) !?[]const f32 {
+    pub fn next(c: *Chunks, model: *const engine.Model, st: *engine.State) !?[]const f32 {
         if (c.pos == c.tokens.len) return null;
         const vocab = model.cfg.vocab_size;
         const count = if (st.dev != null or st.route_hist != null or st.min_expert_w > 0)
@@ -258,7 +264,9 @@ fn writeJson(io: std.Io, path: []const u8, r: *const engine.kld.Report) !void {
 
 /// `run`, leaving a comparison's figures in `res`.
 fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, res: *Result) !u8 {
-    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null, json: ?[]const u8 = null } = .{};
+    var o: struct { model: ?[]const u8 = null, text: ?[]const u8 = null, save: ?[]const u8 = null, experts: ?[]const u8 = null, ref: ?[]const u8 = null, xsens: ?[]const u8 = null, json: ?[]const u8 = null, texts: ?[]const u8 = null, save_topk: ?[]const u8 = null, ref_topk: ?[]const u8 = null, baseline: ?[]const u8 = null } = .{};
+    var dom: @import("kld_domains.zig").Opts = .{};
+    var tokens_given = false;
     var xlayers: [2]usize = .{ 0, std.math.maxInt(usize) };
     var tokens: usize = 256;
     var batch: usize = 32;
@@ -270,6 +278,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
         const v = args[i + 1];
         if (std.mem.eql(u8, a, "--model")) o.model = v else if (std.mem.eql(u8, a, "--text")) o.text = v else if (std.mem.eql(u8, a, "--save")) o.save = v else if (std.mem.eql(u8, a, "--experts")) o.experts = v else if (std.mem.eql(u8, a, "--ref")) o.ref = v else if (std.mem.eql(u8, a, "--tokens")) {
             tokens = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+            tokens_given = true;
         } else if (std.mem.eql(u8, a, "--batch")) {
             batch = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--threads")) {
@@ -278,6 +287,18 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             gpu_spec = gpu_opt.Spec.parse(v) orelse return bad(out);
         } else if (std.mem.eql(u8, a, "--json")) {
             o.json = v;
+        } else if (std.mem.eql(u8, a, "--texts")) {
+            o.texts = v;
+        } else if (std.mem.eql(u8, a, "--save-topk")) {
+            o.save_topk = v;
+        } else if (std.mem.eql(u8, a, "--ref-topk")) {
+            o.ref_topk = v;
+        } else if (std.mem.eql(u8, a, "--baseline")) {
+            o.baseline = v;
+        } else if (std.mem.eql(u8, a, "--topk")) {
+            dom.k = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (std.mem.eql(u8, a, "--window")) {
+            dom.window = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--xsens")) {
             o.xsens = v;
         } else if (std.mem.eql(u8, a, "--xsens-layers")) {
@@ -286,8 +307,14 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             xlayers[1] = 1 + (std.fmt.parseInt(usize, it.next() orelse return bad(out), 10) catch return bad(out));
         } else return bad(out);
     }
-    const saving = o.text != null and o.save != null and o.ref == null;
-    const comparing = o.ref != null and o.text == null and o.save == null;
+    const topk_save = o.texts != null and o.save_topk != null;
+    const topk_cmp = o.ref_topk != null;
+    const plain = o.text != null or o.save != null or o.ref != null;
+    const saving = (o.text != null and o.save != null and o.ref == null and !topk_save and !topk_cmp) or (topk_save and !plain and !topk_cmp);
+    const comparing = (o.ref != null and o.text == null and o.save == null and !topk_save and !topk_cmp) or (topk_cmp and !plain and !topk_save);
+    if (tokens_given) dom.tokens = tokens;
+    dom.batch = batch;
+    if (dom.k == 0 or dom.window < 2) return bad(out);
     if (i != args.len or o.model == null or saving == comparing or tokens < 2 or batch == 0 or batch > 256) return bad(out);
 
     var ckpt: engine.Checkpoint = undefined;
@@ -310,7 +337,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     // saving takes experts only when named: never the default experts file
     var xbytes: ?[]const u8 = null;
     if (comparing or o.experts != null) xbytes = load.useExperts(io, arena, &ckpt, &model, o.experts, out) catch return fail(out);
-    if (comparing) {
+    if (comparing and !topk_cmp) {
         ref = ckpt.mapFile(io, o.ref.?) catch {
             try out.print("zn kld: cannot open '{s}'\n", .{o.ref.?});
             return fail(out);
@@ -347,6 +374,19 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
         st.route_hist = h;
     }
 
+    const doms = @import("kld_domains.zig");
+    if (topk_cmp) {
+        try shutdown.install();
+        defer shutdown.uninstall();
+        return doms.compare(io, arena, &model, &st, o.ref_topk.?, fp, batch, o.json, o.baseline, out);
+    }
+    if (topk_save) {
+        const tok_json = load.modelFile(io, arena, o.model.?, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
+        var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
+        try shutdown.install();
+        defer shutdown.uninstall();
+        return doms.save(io, arena, &model, &st, &tok, o.texts.?, o.save_topk.?, fp, dom, out);
+    }
     if (saving) {
         const tok_json = load.modelFile(io, arena, o.model.?, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return fail(out);
         var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
@@ -579,6 +619,7 @@ test "kld batch sizes 1 and 7 agree and can read each other's reference files" {
 
 test {
     _ = @import("kld_xsens.zig");
+    _ = @import("kld_topk.zig");
 }
 
 test "Ctrl+C stops kld at the next chunk" {
