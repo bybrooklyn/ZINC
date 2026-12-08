@@ -1,9 +1,11 @@
 // Dev-only mock of zn's API (docs/29) with canned replies; not shipped.
-// bun mock/server.ts [--port 9932] [--legacy] [--key SECRET] [--setup] [--dist DIR]
+// bun mock/server.ts [--port 9932] [--legacy] [--key SECRET] [--setup] [--dist DIR] [--rich]
 // Serves dist/ too, so `bun run build && bun mock/server.ts` is the whole app.
-// --legacy answers only /v1 (an old zn); --key wants a Bearer key; --setup shows the wizard.
+// --legacy answers only /v1 (an old zn); --key wants a Bearer key; --setup shows the wizard;
+// --rich seeds rich answers (mock/rich.ts), which a turn with settings.rich also gets.
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { HOSTILE, RICH } from './rich.ts';
 
 const argv = process.argv.slice(2);
 const opt = (n: string) => (argv.includes(n) ? (argv[argv.indexOf(n) + 1] ?? '') : undefined);
@@ -59,6 +61,9 @@ function seed() {
 		{ id: 'm4', role: 'assistant', content: 'Zig 0.16 brings the new `std.Io` interface [1].', tools: [{ id: 't1', name: 'web_search', args: { query: 'zig 0.16' }, summary: 'Searched “zig 0.16” · read 4 pages', ok: true, ms: 812, sources: SOURCES }] }
 	], 7200);
 	add('Plot a sine wave', [{ id: 'm5', role: 'user', content: 'plot sin' }, { id: 'm6', role: 'assistant', content: 'Done.' }], 200000);
+	if (!argv.includes('--rich')) return;
+	add('Rich answers', [{ id: 'm7', role: 'user', content: 'Compare the engines' }, { id: 'm8', role: 'assistant', content: RICH }], 100);
+	add('Rich answers: bad blocks', [{ id: 'm9', role: 'user', content: 'Show the hostile blocks' }, { id: 'm10', role: 'assistant', content: HOSTILE }], 60);
 }
 
 const J = (v: unknown, status = 200) => Response.json(v, { status });
@@ -110,7 +115,8 @@ function sse(conv: Conv | null, user: string, wantSettings: typeof settings): Re
 						await tool('mcp__git__git_log', { n: 3 }, 'git log', { summary: 'Read the log', ms: 90 }, 'untrusted_content');
 					if (conv && tools.enabled && /python|plot/i.test(user))
 						await tool('run_code', { language: 'python', code: 'print(2**10)' }, 'Running Python', { summary: 'Ran Python', ms: 412, preview: '1024\n', files: [] });
-					for (const w of ANSWER.split(/(?<= )/)) {
+					const answer = (wantSettings as { rich?: unknown } | undefined)?.rich === true ? RICH : ANSWER;
+					for (const w of answer.split(/(?<= )/)) {
 						if (stopped.has(cid)) throw 0;
 						msg.content += w;
 						delta({ content: w });
