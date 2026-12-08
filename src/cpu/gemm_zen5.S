@@ -7,7 +7,7 @@
 // 16 odd), as0 as1 s0 s1.
 
     .set REC, 144
-    .set CH, 16                     // tokens a chunk
+    .set CH, 16                     // ACT holds CH tokens of 32 groups
     .set ACT, CH * 32 * REC
     .set F, ACT                     // frame after the activations
     .set MAT, F
@@ -22,6 +22,7 @@
     .set TB, F+72
     .set OSP, F+80
     .set RS, F+88                   // ng * REC
+    .set CHN, F+96                  // tokens a chunk: as many as ACT holds, 64 at most
     .set WB, F+128                  // a tile pair's codes: 32 groups x 2 KB
 
     .section .rodata
@@ -300,6 +301,17 @@
     movq    %r9, YS(%rsp)
     imulq   $REC, 16(%rdi), %rax
     movq    %rax, RS(%rsp)
+    movq    16(%rdi), %rcx
+    movl    $64, %eax
+    testq   %rcx, %rcx
+    jz      3f
+    movl    $(CH*32), %eax
+    xorl    %edx, %edx
+    divq    %rcx
+    cmpq    $64, %rax
+    jbe     3f
+    movl    $64, %eax
+3:  movq    %rax, CHN(%rsp)
     .if \f == 1
     vmovdqa64    .Lpb(%rip), %zmm26
     vbroadcastss .Lzp3(%rip), %zmm28
@@ -322,9 +334,9 @@
     movq    NT(%rsp), %rax
     subq    T0(%rsp), %rax
     jbe     .Ldone\f
-    cmpq    $CH, %rax
+    cmpq    CHN(%rsp), %rax
     jbe     1f
-    movl    $CH, %eax
+    movq    CHN(%rsp), %rax
 1:  movq    %rax, NC(%rsp)
 
     // activations of the chunk's tokens into the records
@@ -436,7 +448,8 @@
     addq    $2, RT(%rsp)
     jmp     .Lrt\f
 .Lnext\f:
-    addq    $CH, T0(%rsp)
+    movq    CHN(%rsp), %rax
+    addq    %rax, T0(%rsp)
     jmp     .Lchunk\f
 
 .Ldone\f:

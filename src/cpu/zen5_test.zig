@@ -1,5 +1,5 @@
 //! The Zen 5 .S kernels against their C oracles bit for bit: odd rows, odd tile counts,
-//! 1-18 tokens, > 32 groups, zero points, weights and scales ending at a guard page.
+//! 1-66 tokens, > 32 groups, zero points, weights and scales ending at a guard page.
 const std = @import("std");
 const builtin = @import("builtin");
 const t = std.testing;
@@ -19,7 +19,7 @@ fn guarded(comptime T: type, n: usize) ![]T {
     return @alignCast(std.mem.bytesAsSlice(T, m[body - len .. body]));
 }
 
-const N = 18; // past the 16-token chunk and the 4-token block
+const N = 66; // past the chunks (512 / groups tokens, 64 at most) and the 4-token block
 
 const Fmt = enum { q4, bp3, bp2 };
 
@@ -30,7 +30,7 @@ test "Zen 5 Q4 gemv, Q4 / BP3 / BP2 gemm equal the C bit for bit" {
     const a = arena.allocator();
     var prng = std.Random.DefaultPrng.init(33);
     const rnd = prng.random();
-    const shapes = [_][2]usize{ .{ 1, 128 }, .{ 8, 128 }, .{ 13, 384 }, .{ 37, 512 }, .{ 41, 256 }, .{ 64, 4096 }, .{ 24, 4224 }, .{ 72, 640 }, .{ 17, 128 } };
+    const shapes = [_][2]usize{ .{ 1, 128 }, .{ 8, 128 }, .{ 13, 384 }, .{ 37, 512 }, .{ 41, 256 }, .{ 64, 4096 }, .{ 24, 4224 }, .{ 72, 640 }, .{ 17, 128 }, .{ 19, 2560 } };
     for ([_]Fmt{ .q4, .bp3, .bp2 }) |f| for (shapes, 0..) |sh, si| {
         const rows, const cols = sh;
         const ng = cols / 128;
@@ -52,7 +52,7 @@ test "Zen 5 Q4 gemv, Q4 / BP3 / BP2 gemm equal the C bit for bit" {
         }
         const m4: q4.Q4Matrix = .{ .rows = rows, .cols = cols, .n_groups = ng, .n_row_tiles = nrt, .nibbles = data.ptr, .scales_f16 = scl.ptr, .zeros_f16 = zer };
         const m3: bp3.Bp3Matrix = .{ .rows = rows, .cols = cols, .n_groups = ng, .n_row_tiles = nrt, .planes = data.ptr, .scales_f16 = scl.ptr, .zeros_f16 = zer };
-        const m2: bp2.Bp2Matrix = .{ .rows = rows, .cols = cols, .n_groups = ng, .n_row_tiles = nrt, .ternary = false, .planes = data.ptr, .scales_f16 = scl.ptr, .zeros_f16 = zer };
+        const m2: bp2.Bp2Matrix = .{ .rows = rows, .cols = cols, .n_groups = ng, .n_row_tiles = nrt, .ternary = si % 2 == 1, .planes = data.ptr, .scales_f16 = scl.ptr, .zeros_f16 = zer }; // per-64 BP2 ignores ternary
         var ap: [N][*]const i8 = undefined;
         var sp: [N][*]const i32 = undefined;
         var cp: [N][*]const f32 = undefined;
