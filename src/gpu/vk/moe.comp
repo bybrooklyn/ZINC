@@ -1,0 +1,195 @@
+#version 460
+// Routing and the VRAM expert cache (matvec.cu): k_route(_n), k_xc_*, rotated inputs.
+#include "common.glsl"
+#include "exact.glsl"
+
+// rows padded to 8 bytes: 4-bit codes (byte b of a 16-chunk holds weight b low, b+8 high),
+// then f16 scales, one per 128; w = s * (code - zp)
+uint64_t xcRow(uint cols) { return (uint64_t(cols) / 2 + cols / 128 * 2 + 7) & ~uint64_t(7); }
+
+#ifdef K_k_xc_mv
+PC { ptr pool, slots, count; uint64_t slot_bytes, moff; ptr xq, xs; uint64_t xstride; ptr out_; uint rows, cols; float zp; } p;
+void main() {
+    uint i = BID.y;
+    if (i >= U32(p.count).v[0]) return;
+    uint row = GIDX / 32, ln = TID.x & 31, cols = p.cols;
+    if (row >= p.rows) return;
+    uint64_t m = p.pool + uint64_t(U32(p.slots).v[i]) * p.slot_bytes + p.moff, r = m + uint64_t(row) * xcRow(cols);
+    U32x2 rv = U32x2(r);
+    F16 sc = F16(r + cols / 2);
+    I32x4 a4 = I32x4(p.xq + i * p.xstride);
+    F32 xs = F32(p.xs + i * (p.xstride / 64) * 4);
+    float acc = 0.f;
+    for (uint j = ln; j < cols / 16; j += 32) {
+        uvec2 v = rv.v[j];
+        ivec4 a = a4.v[j];
+        int d = dp4a(int(v.x & 0x0F0F0F0Fu), a.x, 0);
+        d = dp4a(int(v.y & 0x0F0F0F0Fu), a.y, d);
+        d = dp4a(int((v.x >> 4) & 0x0F0F0F0Fu), a.z, d);
+        d = dp4a(int((v.y >> 4) & 0x0F0F0F0Fu), a.w, d);
+        int sx = dp4a(0x01010101, a.x, 0);
+        sx = dp4a(0x01010101, a.y, sx);
+        sx = dp4a(0x01010101, a.z, sx);
+        sx = dp4a(0x01010101, a.w, sx);
+        acc += float(sc.v[j / 8]) * xs.v[j / 4] * (float(d) - p.zp * float(sx));
+    }
+    float s = warpSum(acc);
+    if (ln == 0) F32(p.out_).v[i * p.rows + row] = s;
+}
+#endif
+
+// act = silu(gate) * up per hit, int8 per 64 (a warp per group)
+#ifdef K_k_xc_act
+PC { ptr gu, count, aq, as_; uint I; } p;
+void main() {
+    uint i = BID.y, I = p.I;
+    if (i >= U32(p.count).v[0]) return;
+    uint g = BID.x * (BDIM.x / 32) + TID.x / 32, ln = TID.x & 31;
+    if (g * 64 >= I) return;
+    F32 row = F32(p.gu + uint64_t(i) * 2 * I * 4);
+    float v0 = siluf(row.v[g * 64 + ln]) * row.v[I + g * 64 + ln];
+    float v1 = siluf(row.v[g * 64 + 32 + ln]) * row.v[I + g * 64 + 32 + ln];
+    float m = warpMax(max(abs(v0), abs(v1)));
+    float inv = m > 0.f ? 127.f / m : 0.f;
+    I8(p.aq).v[i * I + g * 64 + ln] = int8_t(int(roundEven(v0 * inv)));
+    I8(p.aq).v[i * I + g * 64 + 32 + ln] = int8_t(int(roundEven(v1 * inv)));
+    if (ln == 0) F32(p.as_).v[i * (I / 64) + g] = m / 127.f;
+}
+#endif
+
+#ifdef K_k_xc_sum
+PC { ptr yk, w, count; ptr y; uint H; } p;
+void main() {
+    uint j = GIDX;
+    if (j >= p.H) return;
+    float s = 0.f;
+    uint n = U32(p.count).v[0];
+    for (uint i = 0; i < n; i++) s += F32(p.w).v[i] * F32(p.yk).v[i * p.H + j];
+    F32(p.y).v[j] = s;
+}
+#endif
+
+// moe.route, one warp: the k largest logits (lower index on ties), ascending by expert; the
+// weights exp(l - max) over their sum (norm) or over every logit's, in the CPU's order
+#if defined(K_k_route) || defined(K_k_route_n)
+shared uint sel[32];
+void route(F32 l, uint E, uint k, uint norm, U32 ids, F32 w) {
+    uint ln = TID.x;
+    float mx = uintBitsToFloat(0xff800000u);
+    for (uint e = ln; e < E; e += 32) mx = max(mx, l.v[e]);
+    mx = subgroupClusteredMax(mx, 32);
+    for (uint i = 0; i < k; i++) {
+        float bv = uintBitsToFloat(0xff800000u);
+        uint bi = 0xffffffffu;
+        for (uint e = ln; e < E; e += 32) {
+            bool taken = false;
+            for (uint j = 0; j < i; j++) taken = taken || sel[j] == e;
+            if (!taken && (bi == 0xffffffffu || l.v[e] > bv)) bv = l.v[e], bi = e;
+        }
+        for (uint o = 16; o > 0; o >>= 1) {
+            float ov = subgroupShuffleXor(bv, o);
+            uint oi = subgroupShuffleXor(bi, o);
+            if (oi != 0xffffffffu && (bi == 0xffffffffu || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+        }
+        if (ln == 0) sel[i] = bi;
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+    if (ln != 0) return;
+    for (uint i = 1; i < k; i++)
+        for (uint j = i; j > 0 && sel[j - 1] > sel[j]; j--) {
+            uint t = sel[j];
+            sel[j] = sel[j - 1];
+            sel[j - 1] = t;
+        }
+    float v[32];
+    precise float d = 0.f;
+    for (uint i = 0; i < k; i++) v[i] = expRn(l.v[sel[i]] - mx);
+    if (norm != 0)
+        for (uint i = 0; i < k; i++) d += v[i];
+    else
+        for (uint e = 0; e < E; e++) d += expRn(l.v[e] - mx);
+    for (uint i = 0; i < k; i++) ids.v[i] = sel[i], w.v[i] = divRn(v[i], d);
+}
+#endif
+
+#ifdef K_k_route
+PC { ptr l; uint E, k, norm; ptr table, w; } p;
+void main() {
+    if (TID.x == 0) U32(p.table).v[0] = p.k;
+    route(F32(p.l), p.E, p.k, p.norm, U32(p.table + 4), F32(p.w));
+}
+#endif
+
+#ifdef K_k_route_n
+PC { ptr l; uint E, k, norm; ptr sel, w; } p;
+void main() {
+    uint64_t t = BID.x;
+    route(F32(p.l + t * p.E * 4), p.E, p.k, p.norm, U32(p.sel + t * p.k * 4), F32(p.w + t * p.k * 4));
+}
+#endif
+
+// ---- rotated expert inputs (rot.zig): signs, Walsh-Hadamard, int8 per 64 ----
+#if defined(K_k_rot_quant_x) || defined(K_k_xc_act_rot) || defined(K_k_rot_quant_xn)
+#define ROT_MAX 2048
+shared float s[ROT_MAX];
+uint rotMix(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+float rotSign(uint seed, uint i) { return (rotMix(seed + i * 0x9E3779B9u) & 1u) != 0 ? -1.f : 1.f; }
+// s <- H s (n a power of two), then int8 per 64 with the scales times k
+void rotQuant(uint n, ptr q, ptr qs, float k) {
+    for (uint h = 1; h < n; h <<= 1) {
+        barrier();
+        for (uint j = TID.x; j < n / 2; j += BDIM.x) {
+            uint i = (j / h) * 2 * h + (j % h);
+            float a = s[i], b = s[i + h];
+            s[i] = a + b;
+            s[i + h] = a - b;
+        }
+    }
+    barrier();
+    uint ln = TID.x & 31;
+    for (uint g = TID.x / 32; g < n / 64; g += BDIM.x / 32) {
+        float a = s[g * 64 + ln], b = s[g * 64 + 32 + ln];
+        float m = warpMax(max(abs(a), abs(b)));
+        float inv = m > 0.f ? 127.f / m : 0.f;
+        I8(q).v[g * 64 + ln] = int8_t(int(roundEven(a * inv)));
+        I8(q).v[g * 64 + 32 + ln] = int8_t(int(roundEven(b * inv)));
+        if (ln == 0) F32(qs).v[g] = m / 127.f * k;
+    }
+}
+#endif
+
+#ifdef K_k_rot_quant_x
+PC { ptr x, xq, xs; uint n, seed; } p;
+void main() {
+    for (uint i = TID.x; i < p.n; i += BDIM.x) s[i] = F32(p.x).v[i] * rotSign(p.seed, i);
+    rotQuant(p.n, p.xq, p.xs, inversesqrt(float(p.n)));
+}
+#endif
+
+#ifdef K_k_xc_act_rot
+PC { ptr gu, count, aq, as_; uint I, seed; } p;
+void main() {
+    uint i = BID.x, I = p.I;
+    if (i >= U32(p.count).v[0]) return;
+    F32 row = F32(p.gu + uint64_t(i) * 2 * I * 4);
+    for (uint j = TID.x; j < I; j += BDIM.x) s[j] = siluf(row.v[j]) * row.v[I + j] * rotSign(p.seed, j);
+    rotQuant(I, p.aq + uint64_t(i) * I, p.as_ + uint64_t(i) * (I / 64) * 4, inversesqrt(float(I)));
+}
+#endif
+
+#ifdef K_k_rot_quant_xn
+PC { ptr x, xq, xs; uint cols, seed; } p;
+void main() {
+    uint64_t b = BID.x;
+    for (uint i = TID.x; i < p.cols; i += BDIM.x) s[i] = F32(p.x + (b * p.cols + i) * 4).v[0] * rotSign(p.seed, i);
+    rotQuant(p.cols, p.xq + b * p.cols, p.xs + b * (p.cols / 64) * 4, inversesqrt(float(p.cols)));
+}
+#endif

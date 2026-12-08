@@ -67,9 +67,9 @@ fn ptxParams(src: []const u8, name: []const u8) ?Params {
     return ps;
 }
 
-/// ptxParams, or on Metal what the HAL read from the MSL signature.
+/// ptxParams, or on Metal and Vulkan what the HAL read from the kernel.
 fn kernelParams(f: hal.Func, src: []const u8, name: []const u8) ?Params {
-    if (!hal.metal) return if (hal.hip) .{} else ptxParams(src, name); // HIP: no graphs, sizes unused
+    if (!hal.metal and !hal.vulkan()) return if (hal.hip) .{} else ptxParams(src, name); // HIP: no graphs, sizes unused
     var sz: [24]u8 = undefined;
     const n = B.paramSizes(f, &sz) orelse return null;
     if (n > Gpu.max_params) return null;
@@ -156,7 +156,7 @@ pub const Gpu = struct {
         }
         tc_off = std.c.getenv("ZINC_NO_TC") != null;
         if (!B.init(ordinal)) {
-            if (hal.hip) diag.set("HIP: {s}", .{B.hipStatus()}) else diag.set("no CUDA device {d} (no NVIDIA driver, or no such GPU)", .{ordinal});
+            if (hal.hip) diag.set("HIP: {s}", .{B.hipStatus()}) else diag.set("no GPU {d} (no NVIDIA driver or Vulkan device, or ZINC_GPU=cpu)", .{ordinal});
             return error.NoGpu;
         }
         errdefer B.shutdown();
@@ -180,7 +180,7 @@ pub const Gpu = struct {
         }
         self.q8 = .{ try self.func("mv_warp_q8"), try self.func("mv_block_q8"), try self.func("mm_q8") };
         self.q8g = .{ try self.func("mv_warp_q8g"), try self.func("mv_block_q8g"), try self.func("mm_q8g") };
-        self.spec.off = if (std.c.getenv("ZINC_SPEC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        self.spec.off = if (std.c.getenv("ZINC_SPEC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else hal.vulkan(); // (none on Vulkan yet)
         self.loadTune();
         return self;
     }
@@ -188,7 +188,7 @@ pub const Gpu = struct {
     /// The sm_75 kernels, else (compute < 7.5, ZINC_PTX=61, or a driver older than the
     /// sm_75 PTX's CUDA 13.5) the sm_61 ones; `src` says which.
     fn loadMod(src: *[:0]const u8) ?hal.Module {
-        if (hal.metal) return B.loadPtx(ptx) catch null; // MSL: one library, no PTX choice
+        if (hal.metal or hal.vulkan()) return B.loadPtx(ptx) catch null; // MSL or SPIR-V: one set
         if (comptime !hal.metal) {
             if (hal.hip) {
                 src.* = hip_src;
@@ -207,7 +207,7 @@ pub const Gpu = struct {
 
     /// ptx80 on cc >= 8.0 beside the sm_75 kernels (not with ZINC_PTX=75 or 61), else null.
     fn load80(self: *const Gpu) hal.Module {
-        if (hal.metal) return null;
+        if (hal.metal or hal.vulkan()) return null;
         if (!self.hasMma()) return null;
         const d = B.info() orelse return null;
         if (d.cc_major < 8) return null;
@@ -1133,6 +1133,25 @@ test "ZINC_PTX=61 loads the sm_61 kernels" {
     if (!forced) return @import("../testkit.zig").skip("set ZINC_PTX=61 to run it", .{});
     try std.testing.expect(!g.hasMma());
     try std.testing.expectError(error.PtxFuncNotFound, B.getFunc(g.mod, "vg_mma_bf16"));
+}
+
+test "every Vulkan kernel has its PTX twin's parameter sizes" {
+    if (hal.metal) return error.SkipZigTest;
+    const V = @import("../gpu/vulkan.zig");
+    if (!V.Backend.init(0)) return error.SkipZigTest;
+    const m = try V.Backend.loadModule();
+    defer V.Backend.unloadModule(m);
+    for (V.table) |e| {
+        const name = std.mem.span(e.name);
+        if (std.mem.endsWith(u8, name, ".dot")) continue;
+        const want = ptxParams(ptx, name) orelse return error.NoPtxTwin;
+        var sz: [24]u8 = undefined;
+        const n = V.Backend.paramSizes(try V.Backend.getFunc(m, e.name), &sz).?;
+        std.testing.expectEqualSlices(u8, want.size[0..want.n], sz[0..n]) catch |err| {
+            std.debug.print("kernel {s}\n", .{name});
+            return err;
+        };
+    }
 }
 
 test "graph records read a u32 as 4 bytes and hash pointers in full" {

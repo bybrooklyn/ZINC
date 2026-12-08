@@ -1,0 +1,271 @@
+#version 460
+// GDN (matvec.cu): decode heads for dk = dv = 128 in one pass (head1, head1n, conv_head1n)
+// and the prefill chunk kernels taken token by token (conv_n, l2norm_n, head_n, head_n128).
+#include "common.glsl"
+
+float softplus(float ax) { return ax > 20.f ? ax : log(1.f + exp(ax)); }
+
+#if defined(K_k_gdn_head1) || defined(K_k_gdn_head1n) || defined(K_k_gdn_conv_head1n)
+// 512 threads a head: thread (row group rg, column j) keeps rows rg*32.. of column j
+shared float sq[128], sk[128], red[4][128], nrm[4], nq[4], nk[4];
+float c[32];
+// the recurrence over the state in registers, q and k in sq, sk: o (summed in rg 0)
+float head(F32 S, float decay, float beta, float vj, uint rg, uint j) {
+    float pp = 0.f;
+    for (int r = 0; r < 32; r++) {
+        c[r] *= decay;
+        pp += c[r] * sk[rg * 32 + r];
+    }
+    red[rg][j] = pp;
+    barrier();
+    float delta = (vj - (red[0][j] + red[1][j] + red[2][j] + red[3][j])) * beta;
+    barrier();
+    float o = 0.f;
+    for (int r = 0; r < 32; r++) {
+        c[r] += sk[rg * 32 + r] * delta;
+        S.v[r * 128] = c[r];
+        o += c[r] * sq[rg * 32 + r];
+    }
+    red[rg][j] = o;
+    barrier();
+    if (rg == 0) {
+        o = red[0][j] + red[1][j] + red[2][j] + red[3][j];
+        float s = warpSum(o * o);
+        if ((TID.x & 31) == 0) nrm[j / 32] = s;
+    }
+    return o;
+}
+#endif
+
+#if defined(K_k_gdn_head1) || defined(K_k_gdn_head1n)
+#ifdef K_k_gdn_head1
+PC { ptr S_all, q, k, v, z, a, b, a_exp, dt_bias, normw, o_all; uint dk, dv, rep; float eps; uint gate_silu; } p;
+#else
+PC { ptr S_all, q, k, v, z, a, b, a_exp, dt_bias, normw, o_all; uint dk, dv, rep; float eps; uint gate_silu; float qscale; } p;
+#endif
+void main() {
+    uint t = TID.x, ln = t & 31, w = t >> 5, cg = w & 3, rg = w >> 2;
+    uint h = BID.x, j = cg * 32 + ln;
+    if (t < 128) {
+        float qv = F32(p.q).v[(h / p.rep) * 128 + t], kv = F32(p.k).v[(h / p.rep) * 128 + t];
+#ifdef K_k_gdn_head1n
+        float a2 = warpSum(qv * qv), b2 = warpSum(kv * kv);
+        if (ln == 0) nq[w] = a2, nk[w] = b2;
+#endif
+        sq[t] = qv, sk[t] = kv;
+    }
+    barrier();
+#ifdef K_k_gdn_head1n
+    if (t < 128) {
+        sq[t] *= p.qscale * inversesqrt(nq[0] + nq[1] + nq[2] + nq[3] + 1e-6f);
+        sk[t] *= inversesqrt(nk[0] + nk[1] + nk[2] + nk[3] + 1e-6f);
+    }
+    barrier();
+#endif
+    float ax = F32(p.a).v[h] + F32(p.dt_bias).v[h];
+    float decay = exp(-F32(p.a_exp).v[h] * softplus(ax)), beta = sigm(F32(p.b).v[h]);
+    F32 S = F32(p.S_all + (uint64_t(h) * 128 * 128 + rg * 32 * 128 + j) * 4);
+    for (int r = 0; r < 32; r++) c[r] = S.v[r * 128];
+    float o = head(S, decay, beta, F32(p.v).v[h * 128 + j], rg, j);
+    barrier();
+    if (rg == 0) {
+        float inv = inversesqrt((nrm[0] + nrm[1] + nrm[2] + nrm[3]) / 128.f + p.eps);
+        float zz = F32(p.z).v[h * 128 + j];
+        float gate = p.gate_silu != 0 ? siluf(zz) : sigm(zz);
+        F32(p.o_all).v[h * 128 + j] = F32(p.normw).v[j] * (o * inv) * gate;
+    }
+}
+#endif
+
+// k_gdn_conv, k_gdn_head1n and k_quant_x of the output in one launch (one token, a workgroup
+// per v head). z, a, b follow the cd conv inputs in raw. The last of a key head's rep
+// workgroups to have read its q/k history (cnt[kh], reset after) shifts it.
+#ifdef K_k_gdn_conv_head1n
+PC { ptr S_all, raw, conv, hist, cnt, a_exp, dt_bias, normw, o_all, xq, xs; uint cd, key_dim, K, rep; float eps; uint gate_silu; float qscale; } p;
+shared float sv[128], mx[4];
+shared uint last;
+float convAt(uint ch, inout float hv[7], out float inp) {
+    F32 conv = F32(p.conv), hist = F32(p.hist);
+    uint K = p.K;
+    inp = F32(p.raw).v[ch];
+    for (uint k = 0; k < 7; k++)
+        if (k + 1 < K) hv[k] = hist.v[k * p.cd + ch];
+    float acc = conv.v[ch * K + K - 1] * inp;
+    for (uint k = 0; k < 7; k++)
+        if (k + 1 < K) acc += conv.v[ch * K + k] * hv[k];
+    return siluf(acc);
+}
+void convPut(uint ch, float hv[7], float inp) {
+    F32 hist = F32(p.hist);
+    for (uint k = 0; k < 6; k++)
+        if (k + 2 < p.K) hist.v[k * p.cd + ch] = hv[k + 1];
+    if (p.K > 1) hist.v[(p.K - 2) * p.cd + ch] = inp;
+}
+void main() {
+    uint t = TID.x, ln = t & 31, w = t >> 5, cg = w & 3, rg = w >> 2;
+    uint h = BID.x, j = cg * 32 + ln, kh = h / p.rep, nv = GDIM.x;
+    F32 z = F32(p.raw + uint64_t(p.cd) * 4), a = F32(p.raw + uint64_t(p.cd + nv * 128) * 4), b = F32(p.raw + uint64_t(p.cd + nv * 129) * 4);
+    uint cq = kh * 128 + t, ck = p.key_dim + cq, cv = 2 * p.key_dim + h * 128 + t;
+    F32 S = F32(p.S_all + (uint64_t(h) * 128 * 128 + rg * 32 * 128 + j) * 4);
+    for (int r = 0; r < 32; r++) c[r] = S.v[r * 128];
+    float hq[7], hk[7], hv[7], iq = 0.f, ik = 0.f, iv;
+    if (t < 128) {
+        float qv = convAt(cq, hq, iq), kv = convAt(ck, hk, ik);
+        sv[t] = convAt(cv, hv, iv);
+        convPut(cv, hv, iv); // the v channels are this workgroup's alone
+        float a2 = warpSum(qv * qv), b2 = warpSum(kv * kv);
+        if (ln == 0) nq[w] = a2, nk[w] = b2;
+        sq[t] = qv, sk[t] = kv;
+    }
+    barrier();
+    uint done = t == 0 ? atomicAdd(U32(p.cnt).v[kh], 1u) : 0;
+    if (t < 128) {
+        sq[t] *= p.qscale * inversesqrt(nq[0] + nq[1] + nq[2] + nq[3] + 1e-6f);
+        sk[t] *= inversesqrt(nk[0] + nk[1] + nk[2] + nk[3] + 1e-6f);
+    }
+    barrier();
+    float ax = a.v[h] + F32(p.dt_bias).v[h];
+    float decay = exp(-F32(p.a_exp).v[h] * softplus(ax)), beta = sigm(b.v[h]);
+    float o = head(S, decay, beta, sv[j], rg, j);
+    if (t == 0) last = done == p.rep - 1 ? 1u : 0u;
+    barrier();
+    if (last != 0 && t < 128) { // every workgroup of this key head has read its q/k history
+        convPut(cq, hq, iq);
+        convPut(ck, hk, ik);
+        if (t == 0) U32(p.cnt).v[kh] = 0;
+    }
+    float y = 0.f;
+    if (rg == 0) {
+        float inv = inversesqrt((nrm[0] + nrm[1] + nrm[2] + nrm[3]) / 128.f + p.eps);
+        float zz = z.v[h * 128 + j];
+        float gate = p.gate_silu != 0 ? siluf(zz) : sigm(zz);
+        y = F32(p.normw).v[j] * (o * inv) * gate;
+        F32(p.o_all).v[h * 128 + j] = y;
+        float m = warpMax(abs(y));
+        if (ln == 0) mx[cg] = m;
+    }
+    if (p.xq == 0) return;
+    barrier();
+    if (rg == 0) { // warps 0, 1 hold the first 64 outputs, warps 2, 3 the second
+        float m = max(mx[cg & 2], mx[cg | 1]), ivs = m > 0.f ? 127.f / m : 0.f;
+        I8(p.xq).v[h * 128 + j] = int8_t(int(roundEven(y * ivs)));
+        if ((j & 63) == 0) F32(p.xs).v[h * 2 + j / 64] = m / 127.f;
+    }
+}
+#endif
+
+// causal conv + SiLU for n tokens (a thread a channel walks them in order); updates hist
+#ifdef K_k_gdn_conv_n
+PC { ptr raw, conv, hist, qkv; uint cd, K, n; } p;
+void main() {
+    uint ch = GIDX, cd = p.cd, K = p.K;
+    if (ch >= cd) return;
+    F32 w = F32(p.conv + uint64_t(ch) * K * 4), raw = F32(p.raw), hist = F32(p.hist), qkv = F32(p.qkv);
+    for (uint t = 0; t < p.n; t++) {
+        float acc = w.v[K - 1] * raw.v[t * cd + ch];
+        for (uint k = 0; k + 1 < K; k++) {
+            int j = int(t) - int(K - 1) + int(k);
+            float xv = j >= 0 ? raw.v[uint(j) * cd + ch] : hist.v[uint(int(K) - 1 + j) * cd + ch];
+            acc += w.v[k] * xv;
+        }
+        qkv.v[t * cd + ch] = siluf(acc);
+    }
+    for (uint k = 0; k + 1 < K; k++) {
+        int j = int(p.n) - int(K - 1) + int(k);
+        hist.v[k * cd + ch] = j >= 0 ? raw.v[uint(j) * cd + ch] : hist.v[uint(int(K) - 1 + j) * cd + ch];
+    }
+}
+#endif
+
+#ifdef K_k_l2norm_n
+PC { ptr x; uint dim; float scale; uint heads, stride; } p;
+void main() {
+    F32 h = F32(p.x + (uint64_t(BID.x / p.heads) * p.stride + uint64_t(BID.x % p.heads) * p.dim) * 4);
+    float ss = 0.f;
+    for (uint i = TID.x; i < p.dim; i += BDIM.x) ss += h.v[i] * h.v[i];
+    float inv = p.scale * inversesqrt(blockSum(ss) + 1e-6f);
+    for (uint i = TID.x; i < p.dim; i += BDIM.x) h.v[i] *= inv;
+}
+#endif
+
+// the gated delta rule over n tokens: a workgroup per value head walks them in order
+#if defined(K_k_gdn_head_n) || defined(K_k_gdn_head_n128)
+PC { ptr S_all, qkv; uint cd, key_dim; ptr z, a, b, a_exp, dt_bias, normw, o_all; uint dk, dv, rep; float eps; uint gate_silu, nv, n; } p;
+#endif
+
+#ifdef K_k_gdn_head_n
+shared float sh[SMEM];
+void main() {
+    uint h = BID.x, j = TID.x, dk = p.dk, dv = p.dv, nv = p.nv;
+    F32 S = F32(p.S_all + uint64_t(h) * dk * dv * 4), z = F32(p.z), o_all = F32(p.o_all);
+    for (uint t = 0; t < p.n; t++) {
+        F32 row = F32(p.qkv + uint64_t(t) * p.cd * 4);
+        uint qo = (h / p.rep) * dk, ko = p.key_dim + qo;
+        barrier(); // the previous token is done with sh
+        for (uint i = j; i < dk; i += BDIM.x) sh[i] = row.v[qo + i], sh[dk + i] = row.v[ko + i];
+        barrier();
+        float ax = F32(p.a).v[t * nv + h] + F32(p.dt_bias).v[h];
+        float decay = exp(-F32(p.a_exp).v[h] * softplus(ax)), beta = sigm(F32(p.b).v[t * nv + h]);
+        float o = 0.f;
+        if (j < dv) {
+            float delta = 0.f;
+            for (uint i = 0; i < dk; i++) {
+                float c = S.v[i * dv + j] * decay;
+                S.v[i * dv + j] = c;
+                delta += c * sh[dk + i];
+            }
+            delta = (row.v[2 * p.key_dim + h * dv + j] - delta) * beta;
+            for (uint i = 0; i < dk; i++) {
+                float c = S.v[i * dv + j] + sh[dk + i] * delta;
+                S.v[i * dv + j] = c;
+                o += c * sh[i];
+            }
+        }
+        float inv = inversesqrt(blockSum(j < dv ? o * o : 0.f) / dv + p.eps);
+        if (j < dv) {
+            float zz = z.v[t * nv * dv + h * dv + j];
+            float gate = p.gate_silu != 0 ? siluf(zz) : sigm(zz);
+            o_all.v[t * nv * dv + h * dv + j] = F32(p.normw).v[j] * (o * inv) * gate;
+        }
+    }
+}
+#endif
+
+// k_gdn_head_n with dk = 128: each thread keeps its state column in registers
+#ifdef K_k_gdn_head_n128
+shared float sq[128], sk[128];
+void main() {
+    uint h = BID.x, j = TID.x, dv = p.dv, nv = p.nv;
+    F32 S = F32(p.S_all + uint64_t(h) * 128 * dv * 4), z = F32(p.z), o_all = F32(p.o_all);
+    float c[128];
+    for (int i = 0; i < 128; i++) c[i] = j < dv ? S.v[i * dv + j] : 0.f;
+    for (uint t = 0; t < p.n; t++) {
+        F32 row = F32(p.qkv + uint64_t(t) * p.cd * 4);
+        barrier();
+        sq[j] = row.v[(h / p.rep) * 128 + j];
+        sk[j] = row.v[p.key_dim + (h / p.rep) * 128 + j];
+        barrier();
+        float ax = F32(p.a).v[t * nv + h] + F32(p.dt_bias).v[h];
+        float decay = exp(-F32(p.a_exp).v[h] * softplus(ax)), beta = sigm(F32(p.b).v[t * nv + h]);
+        float delta = 0.f;
+        for (int i = 0; i < 128; i++) {
+            c[i] *= decay;
+            delta += c[i] * sk[i];
+        }
+        delta = ((j < dv ? row.v[2 * p.key_dim + h * dv + j] : 0.f) - delta) * beta;
+        float o = 0.f;
+        for (int i = 0; i < 128; i++) {
+            c[i] += sk[i] * delta;
+            o += c[i] * sq[i];
+        }
+        float inv = inversesqrt(blockSum(j < dv ? o * o : 0.f) / dv + p.eps);
+        if (j < dv) {
+            float zz = z.v[t * nv * dv + h * dv + j];
+            float gate = p.gate_silu != 0 ? siluf(zz) : sigm(zz);
+            o_all.v[t * nv * dv + h * dv + j] = F32(p.normw).v[j] * (o * inv) * gate;
+        }
+    }
+    if (j < dv)
+        for (int i = 0; i < 128; i++) S.v[i * dv + j] = c[i];
+}
+#endif

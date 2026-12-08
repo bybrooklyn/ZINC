@@ -1,0 +1,325 @@
+#version 460
+// The decode trunk's glue (matvec.cu): RMS norms, hyper-connections, GDN, argmax, the fused
+// int8 variants and the handoff copies.
+#include "common.glsl"
+
+// write a, b (values base+ln, base+32+ln) and their int8 copy with a scale per 64
+void put64q(ptr out_, ptr xq, ptr xs, uint base, uint ln, float a, float b) {
+    F32(out_).v[base + ln] = a;
+    F32(out_).v[base + 32 + ln] = b;
+    float m = warpMax(max(abs(a), abs(b)));
+    float iv = m > 0.f ? 127.f / m : 0.f;
+    I8(xq).v[base + ln] = int8_t(int(roundEven(a * iv)));
+    I8(xq).v[base + 32 + ln] = int8_t(int(roundEven(b * iv)));
+    if (ln == 0) F32(xs).v[base / 64] = m / 127.f;
+}
+
+#ifdef K_k_group_rms
+PC { ptr x, w, out_; uint group; float eps; uint wmod; } p;
+void main() {
+    F32 g = F32(p.x + uint64_t(BID.x) * p.group * 4), ww = F32(p.w + uint64_t(BID.x % p.wmod) * p.group * 4);
+    F32 o = F32(p.out_ + uint64_t(BID.x) * p.group * 4);
+    float ss = 0.f;
+    for (uint i = TID.x; i < p.group; i += BDIM.x) ss += g.v[i] * g.v[i];
+    float inv = inversesqrt(blockSum(ss) / p.group + p.eps);
+    for (uint i = TID.x; i < p.group; i += BDIM.x) o.v[i] = g.v[i] * inv * ww.v[i];
+}
+#endif
+
+#ifdef K_k_rank_act
+PC { ptr r; uint n; float inv_hc; } p;
+void main() {
+    uint i = GIDX;
+    if (i < p.n) F32(p.r).v[i] = siluf(F32(p.r).v[i] * p.inv_hc);
+}
+#endif
+
+#ifdef K_k_mix
+PC { ptr normed, gate, out_; uint H, hc, n; } p;
+void main() {
+    uint i = GIDX, H = p.H;
+    if (i >= H * p.n) return;
+    uint t = i / H, j = i % H;
+    F32 nr = F32(p.normed + uint64_t(t) * p.hc * H * 4), gt = F32(p.gate + uint64_t(t) * p.hc * H * 4);
+    float s = 0.f;
+    for (uint k = 0; k < p.hc; k++) s += sigm(gt.v[k * H + j]) * nr.v[k * H + j];
+    F32(p.out_).v[i] = s / p.hc;
+}
+#endif
+
+#ifdef K_k_inject_act
+PC { ptr w; uint hc, n; } p;
+void main() {
+    uint i = GIDX;
+    if (i < p.hc * p.n) F32(p.w).v[i] = 2.f * sigm(F32(p.w).v[i] / p.hc);
+}
+#endif
+
+#ifdef K_k_inject
+PC { ptr streams, y, inj; uint H, hc, n; } p;
+void main() {
+    uint i = GIDX;
+    if (i >= p.H * p.hc * p.n) return;
+    uint t = i / (p.H * p.hc);
+    F32(p.streams).v[i] += F32(p.inj).v[i / p.H] * F32(p.y).v[t * p.H + i % p.H];
+}
+#endif
+
+#ifdef K_k_inject_raw
+PC { ptr streams, y, raw; uint H, hc; } p;
+void main() {
+    uint i = GIDX;
+    if (i >= p.H * p.hc) return;
+    F32(p.streams).v[i] += 2.f * sigm(F32(p.raw).v[i / p.H] / p.hc) * F32(p.y).v[i % p.H];
+}
+#endif
+
+#ifdef K_k_moe_out
+PC { ptr streams, y, shy, scale, raw; uint H, hc; } p;
+void main() {
+    uint i = GIDX;
+    if (i >= p.H * p.hc) return;
+    uint j = i % p.H;
+    F32(p.streams).v[i] += 2.f * sigm(F32(p.raw).v[i / p.H] / p.hc) * (F32(p.y).v[j] + sigm(F32(p.scale).v[0]) * F32(p.shy).v[j]);
+}
+#endif
+
+#ifdef K_k_gdn_conv
+PC { ptr raw, conv, hist, qkv; uint cd, K; } p;
+void main() {
+    uint ch = GIDX, cd = p.cd, K = p.K;
+    if (ch >= cd) return;
+    F32 conv = F32(p.conv), hist = F32(p.hist), raw = F32(p.raw);
+    float acc = conv.v[ch * K + K - 1] * raw.v[ch];
+    for (uint k = 0; k + 1 < K; k++) acc += conv.v[ch * K + k] * hist.v[k * cd + ch];
+    F32(p.qkv).v[ch] = siluf(acc);
+    for (uint k = 0; k + 2 < K; k++) hist.v[k * cd + ch] = hist.v[(k + 1) * cd + ch];
+    if (K > 1) hist.v[(K - 2) * cd + ch] = raw.v[ch];
+}
+#endif
+
+#ifdef K_k_l2norm
+PC { ptr x; uint dim; float scale; } p;
+void main() {
+    F32 h = F32(p.x + uint64_t(BID.x) * p.dim * 4);
+    float ss = 0.f;
+    for (uint i = TID.x; i < p.dim; i += BDIM.x) ss += h.v[i] * h.v[i];
+    float inv = p.scale * inversesqrt(blockSum(ss) + 1e-6f);
+    for (uint i = TID.x; i < p.dim; i += BDIM.x) h.v[i] *= inv;
+}
+#endif
+
+#if defined(K_k_gdn_head) || defined(K_k_gdn_head_n)
+shared float sh[SMEM]; // q then k of this head's key head
+float softplus(float ax) { return ax > 20.f ? ax : log(1.f + exp(ax)); }
+#endif
+
+// one value head (workgroup) of the gated delta rule; thread j owns column j of the state
+#ifdef K_k_gdn_head
+PC { ptr S_all, q, k, v, z, a, b, a_exp, dt_bias, normw, o_all; uint dk, dv, rep; float eps; uint gate_silu; } p;
+void main() {
+    uint h = BID.x, j = TID.x, dk = p.dk, dv = p.dv;
+    F32 qq = F32(p.q + uint64_t(h / p.rep) * dk * 4), kk = F32(p.k + uint64_t(h / p.rep) * dk * 4);
+    for (uint i = j; i < dk; i += BDIM.x) sh[i] = qq.v[i], sh[dk + i] = kk.v[i];
+    barrier();
+    float ax = F32(p.a).v[h] + F32(p.dt_bias).v[h];
+    float decay = exp(-F32(p.a_exp).v[h] * softplus(ax)), beta = sigm(F32(p.b).v[h]);
+    float o = 0.f;
+    if (j < dv) {
+        F32 S = F32(p.S_all + uint64_t(h) * dk * dv * 4);
+        float delta = 0.f;
+        for (uint i = 0; i < dk; i++) {
+            float c = S.v[i * dv + j] * decay;
+            S.v[i * dv + j] = c;
+            delta += c * sh[dk + i];
+        }
+        delta = (F32(p.v).v[h * dv + j] - delta) * beta;
+        for (uint i = 0; i < dk; i++) {
+            float c = S.v[i * dv + j] + sh[dk + i] * delta;
+            S.v[i * dv + j] = c;
+            o += c * sh[i];
+        }
+    }
+    float inv = inversesqrt(blockSum(j < dv ? o * o : 0.f) / dv + p.eps);
+    if (j < dv) {
+        float zz = F32(p.z).v[h * dv + j];
+        float gate = p.gate_silu != 0 ? siluf(zz) : sigm(zz);
+        F32(p.o_all).v[h * dv + j] = F32(p.normw).v[j] * (o * inv) * gate;
+    }
+}
+#endif
+
+#ifdef K_k_silu_mul
+PC { ptr g, u; uint n; } p;
+void main() {
+    uint i = GIDX;
+    if (i < p.n) F32(p.g).v[i] = siluf(F32(p.g).v[i]) * F32(p.u).v[i];
+}
+#endif
+
+#ifdef K_k_add_scaled_sig
+PC { ptr y, sh, scale; uint H, n; } p;
+void main() {
+    uint i = GIDX;
+    if (i < p.H * p.n) F32(p.y).v[i] += sigm(F32(p.scale).v[i / p.H]) * F32(p.sh).v[i];
+}
+#endif
+
+#ifdef K_k_add
+PC { ptr y, x; uint n; } p;
+void main() {
+    uint i = GIDX;
+    if (i < p.n) F32(p.y).v[i] += F32(p.x).v[i];
+}
+#endif
+
+// argmax: the first of equal maxima; NaN and -inf never win
+bool amBetter(float a, uint ai, float b, uint bi) {
+    bool va = !isnan(a) && !(isinf(a) && a < 0.f), vb = !isnan(b) && !(isinf(b) && b < 0.f);
+    return va && (!vb || a > b || (a == b && ai < bi));
+}
+void amWarp(inout float v, inout uint i) {
+    for (uint o = 16; o > 0; o >>= 1) {
+        float ov = subgroupShuffleXor(v, o);
+        uint oi = subgroupShuffleXor(i, o);
+        if (amBetter(ov, oi, v, i)) v = ov, i = oi;
+    }
+}
+
+#ifdef K_k_argmax
+PC { ptr x; uint V; ptr part; } p;
+shared float bv[32];
+shared uint bi[32];
+void main() {
+    F32 r = F32(p.x + uint64_t(BID.y) * p.V * 4);
+    float v = uintBitsToFloat(0xff800000u);
+    uint i = 0;
+    for (uint j = GIDX; j < p.V; j += GDIM.x * BDIM.x)
+        if (amBetter(r.v[j], j, v, i)) v = r.v[j], i = j;
+    amWarp(v, i);
+    if ((TID.x & 31) == 0) bv[TID.x / 32] = v, bi[TID.x / 32] = i;
+    barrier();
+    if (TID.x < 32) {
+        v = TID.x < BDIM.x / 32 ? bv[TID.x] : uintBitsToFloat(0xff800000u);
+        i = TID.x < BDIM.x / 32 ? bi[TID.x] : 0;
+        amWarp(v, i);
+        F32 o = F32(p.part + 8 * (uint64_t(BID.y) * GDIM.x + BID.x));
+        if (TID.x == 0) o.v[0] = v, o.v[1] = uintBitsToFloat(i);
+    }
+}
+#endif
+
+#ifdef K_k_argmax_fin
+PC { ptr part; uint s; ptr out_; } p;
+void main() {
+    F32 q = F32(p.part + 8 * uint64_t(BID.x) * p.s);
+    float v = TID.x < p.s ? q.v[2 * TID.x] : uintBitsToFloat(0xff800000u);
+    uint i = TID.x < p.s ? floatBitsToUint(q.v[2 * TID.x + 1]) : 0;
+    amWarp(v, i);
+    if (TID.x == 0) U32(p.out_).v[BID.x] = (isnan(v) || (isinf(v) && v < 0.f)) ? 0 : i;
+}
+#endif
+
+// the profiler's spin: no clock here, so a no-op
+#ifdef K_k_spin
+PC { uint64_t ns; } p;
+void main() {
+    if (p.ns == ~uint64_t(0)) barrier(); // (keeps the parameter)
+}
+#endif
+
+// n floats into mapped host memory, then *flag = 1 (the host spins on it). One workgroup.
+#ifdef K_k_handoff
+PC { ptr src, dst; uint n; ptr flag; } p;
+void main() {
+    for (uint i = TID.x; i < p.n; i += BDIM.x) F32(p.dst).v[i] = F32(p.src).v[i];
+    memoryBarrierBuffer();
+    barrier();
+    if (TID.x == 0) atomicExchange(U32(p.flag).v[0], 1u);
+}
+#endif
+
+#ifdef K_k_fetch
+PC { ptr src, dst; uint n; } p;
+void main() {
+    uint i = GIDX;
+    if (i < p.n) F32(p.dst).v[i] = F32(p.src).v[i];
+}
+#endif
+
+// out_ = x * w / rms(x) over one group and its int8 copy: each warp normalizes 64 at a time
+void normQ(F32 g, F32 ww, ptr out_, ptr xq, ptr xs, uint o, uint group, float inv) {
+    uint ln = TID.x & 31, wp = TID.x >> 5, nw = BDIM.x >> 5;
+    for (uint c = wp; c * 64 < group; c += nw) {
+        uint i0 = c * 64 + ln, i1 = i0 + 32;
+        put64q(out_, xq, xs, o + c * 64, ln, g.v[i0] * inv * ww.v[i0], g.v[i1] * inv * ww.v[i1]);
+    }
+}
+
+#ifdef K_k_group_rms_q
+PC { ptr x, w, out_, xq, xs; uint group; float eps; uint wmod; } p;
+void main() {
+    uint o = BID.x * p.group;
+    F32 g = F32(p.x + uint64_t(o) * 4);
+    float ss = 0.f;
+    for (uint i = TID.x; i < p.group; i += BDIM.x) ss += g.v[i] * g.v[i];
+    normQ(g, F32(p.w + uint64_t(BID.x % p.wmod) * p.group * 4), p.out_, p.xq, p.xs, o, p.group, inversesqrt(blockSum(ss) / p.group + p.eps));
+}
+#endif
+
+// k_moe_out (shy not 0) or k_inject_raw, then k_group_rms_q of the new streams
+#ifdef K_k_add_rms_q
+PC { ptr streams, y, shy, scale, raw, w, out_, xq, xs; uint group; float eps; uint hc; } p;
+void main() {
+    uint o = BID.x * p.group;
+    F32 g = F32(p.streams + uint64_t(o) * 4), y = F32(p.y), shy = F32(p.shy);
+    bool sh = p.shy != 0;
+    float f = 2.f * sigm(F32(p.raw).v[BID.x] / p.hc), sg = sh ? sigm(F32(p.scale).v[0]) : 0.f, ss = 0.f;
+    for (uint i = TID.x; i < p.group; i += BDIM.x) {
+        float v = g.v[i] + f * (sh ? y.v[i] + sg * shy.v[i] : y.v[i]);
+        g.v[i] = v;
+        ss += v * v;
+    }
+    memoryBarrierBuffer(); // g's new values, workgroup-wide after blockSum's barrier
+    float inv = inversesqrt(blockSum(ss) / p.group + p.eps);
+    normQ(g, F32(p.w + uint64_t(o) * 4), p.out_, p.xq, p.xs, o, p.group, inv);
+}
+#endif
+
+#ifdef K_k_rank_act_q
+PC { ptr r, xq, xs; uint n; float inv_hc; } p;
+void main() {
+    uint g = BID.x * (BDIM.x / 32) + TID.x / 32, ln = TID.x & 31;
+    if (g * 64 >= p.n) return;
+    uint b0 = g * 64;
+    F32 r = F32(p.r);
+    put64q(p.r, p.xq, p.xs, b0, ln, siluf(r.v[b0 + ln] * p.inv_hc), siluf(r.v[b0 + 32 + ln] * p.inv_hc));
+}
+#endif
+
+#ifdef K_k_mix_q
+PC { ptr normed, gate, out_, xq, xs; uint H, hc; } p;
+void main() {
+    uint g = BID.x * (BDIM.x / 32) + TID.x / 32, ln = TID.x & 31, H = p.H;
+    if (g * 64 >= H) return;
+    uint j0 = g * 64 + ln, j1 = j0 + 32;
+    F32 gt = F32(p.gate), nr = F32(p.normed);
+    float s0 = 0.f, s1 = 0.f;
+    for (uint k = 0; k < p.hc; k++) {
+        s0 += sigm(gt.v[k * H + j0]) * nr.v[k * H + j0];
+        s1 += sigm(gt.v[k * H + j1]) * nr.v[k * H + j1];
+    }
+    put64q(p.out_, p.xq, p.xs, g * 64, ln, s0 / p.hc, s1 / p.hc);
+}
+#endif
+
+#ifdef K_k_silu_mul_q
+PC { ptr gt, u, xq, xs; uint n; } p;
+void main() {
+    uint g = BID.x * (BDIM.x / 32) + TID.x / 32, ln = TID.x & 31;
+    if (g * 64 >= p.n) return;
+    uint b0 = g * 64;
+    F32 gt = F32(p.gt), u = F32(p.u);
+    put64q(p.gt, p.xq, p.xs, b0, ln, siluf(gt.v[b0 + ln]) * u.v[b0 + ln], siluf(gt.v[b0 + 32 + ln]) * u.v[b0 + 32 + ln]);
+}
+#endif

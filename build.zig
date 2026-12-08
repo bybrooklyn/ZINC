@@ -55,6 +55,7 @@ pub fn build(b: *std.Build) void {
     lib.addCSourceFile(.{ .file = b.path("src/gpu/hip_hal.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/intel_hal.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/metal_hal.c"), .flags = native_flags }); // empty off Apple
+    lib.addCSourceFile(.{ .file = b.path("src/gpu/vulkan_hal.c"), .flags = native_flags }); // empty on Apple
     // Wuffs PNG/JPEG decoder (vendored): its own flags, not -Werror
     lib.addCSourceFile(.{ .file = b.path("src/third_party/wuffs_image.c"), .flags = &.{ "-std=c99", "-O2" } });
     if (target.result.cpu.arch == .x86_64) {
@@ -305,6 +306,22 @@ pub fn build(b: *std.Build) void {
     ptx.dependOn(&nvcc80.step);
     ptx.dependOn(&clang.step);
 
+    // The SPIR-V is committed too; this rebuilds it with glslc (shaderc; GLSLC=path).
+    const spirv = b.step("spirv", "Rebuild src/gpu/vk/spv/*.spv from src/gpu/vk/*.comp (glslc)");
+    for (@import("src/gpu/vk/kernels.zig").list) |k| {
+        for ([_]bool{ false, true }) |dot| {
+            if (dot and !k.dot) continue;
+            const c = b.addSystemCommand(&.{ env.get("GLSLC") orelse "glslc", "-fshader-stage=compute", "--target-env=vulkan1.2", "-O", "-Isrc/gpu/vk" });
+            c.addArg(b.fmt("-DK_{s}", .{k.name}));
+            if (dot) c.addArg("-DDOT=1");
+            c.addArgs(k.defs);
+            c.addFileArg(b.path(b.fmt("src/gpu/vk/{s}.comp", .{k.src})));
+            c.addFileInput(b.path("src/gpu/vk/common.glsl"));
+            c.addArgs(&.{ "-o", b.fmt("src/gpu/vk/spv/{s}{s}.spv", .{ k.name, if (dot) ".dot" else "" }) });
+            spirv.dependOn(&c.step);
+        }
+    }
+
     @import("tools/tune/build.zig").add(b);
 
     const check = b.step("check", "Compile the tests and the binary without running anything");
@@ -331,15 +348,16 @@ const Tests = struct {
         b.step(name, desc).dependOn(&rep.step);
     }
 
-    /// `c` for one tier after `after`. ZINC_PTX, ZINC_REQUIRE_GPU, ZINC_METAL, ZINC_ISA and
-    /// ZINC_KERN_LIST pass through (and key the cache); temp files go under the zig cache (on disk: /tmp may be a ramdisk).
+    /// `c` for one tier after `after`. ZINC_PTX, ZINC_REQUIRE_GPU, ZINC_METAL, ZINC_ISA,
+    /// ZINC_KERN_LIST, ZINC_GPU and the ZINC_VK_* switches pass through (and key the cache);
+    /// temp files go under the zig cache (on disk: /tmp may be a ramdisk).
     fn run(t: Tests, c: *std.Build.Step.Compile, x: []const u8, after: *std.Build.Step, rep: *std.Build.Step.Run) *std.Build.Step {
         const b = t.b;
         const r = b.addRunArtifact(c);
         r.setName(b.fmt("test {s} ({s})", .{ c.name, x }));
         r.step.dependOn(after);
         r.setEnvironmentVariable("ZINC_TEST_TIER", x);
-        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN", "ZINC_METAL", "ZINC_ISA", "ZINC_KERN_LIST" }) |k|
+        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN", "ZINC_METAL", "ZINC_ISA", "ZINC_KERN_LIST", "ZINC_GPU", "ZINC_VK_DEVICE", "ZINC_VK_VALIDATE" }) |k|
             if (b.graph.environ_map.get(k)) |v| r.setEnvironmentVariable(k, v);
         const root = b.root.toString(b.allocator) catch @panic("oom");
         const tmp = b.fmt("{s}/.zig-cache/tmp", .{if (root.len == 0) "." else root});
