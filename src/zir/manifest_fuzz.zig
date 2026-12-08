@@ -23,7 +23,7 @@ fn seed(gpa: std.mem.Allocator) ![]u8 {
             bytes = 10;
         } else if (std.mem.eql(u8, k[0], "experts")) {
             e = .{ .name = "experts", .kind = .q4zb, .q4zb = q, .parts = &.{} };
-            bytes = mf.q4zbLayout(q).fileBytes();
+            bytes = mf.q4zbLayout(q).?.fileBytes();
         }
         e.parts = try a.dupe(mf.Part, &.{.{ .shard = i, .offset = 0, .bytes = bytes }});
         var h = hash.*;

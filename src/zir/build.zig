@@ -10,6 +10,7 @@ const ckpt_zig = @import("../engine/checkpoint.zig");
 const mat = @import("../engine/mat.zig");
 const gpu = @import("../engine/gpu.zig");
 const rowq = @import("../quant/rowq.zig");
+const rot = @import("../engine/rot.zig");
 
 pub const Options = struct {
     model_dir: []const u8,
@@ -306,21 +307,30 @@ fn readRevision(io: std.Io, a: std.mem.Allocator, dir: []const u8) ![]const u8 {
 }
 
 /// Check the experts file's header against the config and the checkpoint's weights.
-fn checkExperts(io: std.Io, path: []const u8, c: *const Config, fp: u64) !struct { std.Io.File, mf.Q4zb, u64 } {
+fn checkExperts(io: std.Io, a: std.mem.Allocator, path: []const u8, c: *const Config, fp: u64) !struct { std.Io.File, mf.Q4zb, u64 } {
     const f = try std.Io.Dir.cwd().openFile(io, path, .{});
     errdefer f.close(io);
     var hb: [@sizeOf(bpx.Header)]u8 = undefined;
     if (try f.readPositionalAll(io, &hb, 0) != hb.len) return badExperts("shorter than its header");
     const h = std.mem.bytesToValue(bpx.Header, &hb);
-    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != 1) return badExperts("not a Q4ZB v1 bitplane experts file");
-    if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or !std.mem.allEqual(u8, std.mem.asBytes(&h.kinds), 0)) return badExperts("unknown header fields (per-layer formats are not packaged yet)");
-    const l: bpx.Layout = .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter };
+    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or (h.version != 1 and h.version != 2)) return badExperts("not a Q4ZB v1/v2 bitplane experts file");
+    if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or h.rot > 1) return badExperts("unknown header fields");
+    var l: bpx.Layout = .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter };
+    l.plan = h.plan() orelse return badExperts("unknown expert formats");
     if (l.layers != c.numLayers() or l.experts != c.num_experts or l.hidden != c.hidden_size or l.inter != c.moe_inter or !l.ok())
         return badExperts("made for another model shape");
+    if (h.rot == 1 and !(rot.ok(l.hidden) and rot.ok(l.inter))) return badExperts("rotated, but the sizes are not powers of two");
     if (h.fingerprint != fp) return badExperts("made from other weights (fingerprint differs)");
     const size = (try f.stat(io)).size;
     if (size != l.fileBytes()) return badExperts("wrong size (damaged or truncated)");
-    return .{ f, .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter, .fingerprint = "" }, size };
+    var q: mf.Q4zb = .{ .layers = h.layers, .experts = h.experts, .hidden = h.hidden, .inter = h.inter, .fingerprint = "" };
+    if (h.rot == 1) q.rot_seed = try std.fmt.allocPrint(a, "{x:0>16}", .{h.rot_seed});
+    if (h.version == 2) {
+        const p = try a.alloc([]const u8, l.layers);
+        for (p, 0..) |*s, li| s.* = try std.fmt.allocPrint(a, "{s}/{s}", .{ @tagName(l.plan.gu[li]), @tagName(l.plan.dn[li]) });
+        q.plan = p;
+    }
+    return .{ f, q, size };
 }
 
 fn badExperts(why: []const u8) error{BadExperts} {
@@ -384,7 +394,7 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
     };
     const names, const classes = try plan(a, &ck, o);
     const fp = try fingerprint(&ck, &cfg);
-    const ex_file, var q4zb, const ex_size = try checkExperts(io, o.experts, &cfg, fp);
+    const ex_file, var q4zb, const ex_size = try checkExperts(io, a, o.experts, &cfg, fp);
     defer ex_file.close(io);
     q4zb.fingerprint = try std.fmt.allocPrint(a, "{x:0>16}", .{fp});
     const tok = try firstExisting(io, a, o.model_dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
@@ -453,6 +463,13 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
     for (b.comps.items) |c| for (c.entries) |e| if (e.codec) |k| used.insert(k);
     var it = used.iterator();
     while (it.next()) |k| try caps.append(a, k.cap());
+    if (q4zb.rot_seed != null) try caps.append(a, "experts.rot1");
+    if (q4zb.plan != null) try caps.append(a, "experts.plan1");
+    var kinds = std.EnumSet(bpx.Kind).empty;
+    const lay = mf.q4zbLayout(q4zb).?;
+    for (0..lay.layers) |li| for ([_]bpx.Kind{ lay.plan.gu[li], lay.plan.dn[li] }) |k| if (mf.kindCap(k) != null) kinds.insert(k);
+    var ki = kinds.iterator();
+    while (ki.next()) |k| try caps.append(a, mf.kindCap(k).?);
 
     const m: mf.Manifest = .{
         .format = mf.format,
@@ -463,11 +480,15 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
             .upstream_revision = revision,
             .license = "Apache-2.0",
             .notice = notice,
-            .modified = if (o.ple_rows) |r| switch (r) {
-                .q8g128 => "trunk and lm_head int8 rows, PLE int8 rows (q8g128), routed experts Q4ZB bitplanes",
-                .q8g32 => "trunk and lm_head int8 rows, PLE int8 rows (q8g32), routed experts Q4ZB bitplanes",
-                .q4g32 => "trunk and lm_head int8 rows, PLE 4-bit rows (q4g32), routed experts Q4ZB bitplanes",
-            } else if (o.ple_q8) "trunk and lm_head int8 rows, PLE int8 rows, routed experts Q4ZB bitplanes" else "trunk and lm_head int8 rows, routed experts Q4ZB bitplanes",
+            .modified = try std.fmt.allocPrint(a, "{s}{s}{s}", .{
+                if (o.ple_rows) |r| switch (r) {
+                    .q8g128 => "trunk and lm_head int8 rows, PLE int8 rows (q8g128), routed experts Q4ZB bitplanes",
+                    .q8g32 => "trunk and lm_head int8 rows, PLE int8 rows (q8g32), routed experts Q4ZB bitplanes",
+                    .q4g32 => "trunk and lm_head int8 rows, PLE 4-bit rows (q4g32), routed experts Q4ZB bitplanes",
+                } else if (o.ple_q8) "trunk and lm_head int8 rows, PLE int8 rows, routed experts Q4ZB bitplanes" else "trunk and lm_head int8 rows, routed experts Q4ZB bitplanes",
+                if (q4zb.rot_seed != null) ", Hadamard-rotated experts" else "",
+                if (q4zb.plan != null) ", per-layer expert formats" else "",
+            }),
             .converter = "zn zir build",
         },
         .requires = caps.items,

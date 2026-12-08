@@ -453,3 +453,38 @@ test "zir: legacy options still give the stage-2 manifest byte for byte, and it 
     const p = try mf.parse(testing.allocator, old);
     p.deinit();
 }
+
+fn needsCap(m: *const mf.Manifest, cap: []const u8) bool {
+    for (m.requires) |r| if (std.mem.eql(u8, r, cap)) return true;
+    return false;
+}
+
+test "zir: rotated and per-layer experts files carry their seed and plan, in requires" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const a = f.arena.allocator();
+    var l: bpx.Layout = .{ .layers = L, .experts = E, .hidden = 128, .inter = 128 };
+    l.plan.gu[1] = .bp2;
+    l.plan.dn[3] = .q8;
+    const old = try std.Io.Dir.cwd().readFileAlloc(io, f.opts.experts, a, .unlimited);
+    const fp = std.mem.bytesToValue(bpx.Header, old[0..@sizeOf(bpx.Header)]).fingerprint;
+    const ex = try a.alloc(u8, l.fileBytes());
+    fill(ex, 3);
+    const h = bpx.Header.make(fp, l, 0x1234_5678_9abc_def0);
+    @memcpy(ex[0..@sizeOf(bpx.Header)], std.mem.asBytes(&h));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f.opts.experts, .data = ex });
+    _ = try zb.build(io, testing.allocator, &f.opts, null);
+    _ = try zv.verify(io, testing.allocator, f.opts.out_dir, null);
+    var pkg = try zv.open(io, testing.allocator, f.opts.out_dir);
+    defer pkg.deinit();
+    const m = pkg.manifest();
+    try testing.expect(needsCap(m, "experts.rot1") and needsCap(m, "experts.plan1"));
+    const q = find(m, "experts").?.q4zb.?;
+    try testing.expectEqualStrings("123456789abcdef0", q.rot_seed.?);
+    try testing.expectEqualStrings("bp2/q4", q.plan.?[1]);
+    try testing.expectEqualStrings("bp3/q8", q.plan.?[3]);
+    // a reader that lacks the capability refuses the package before reading the shape
+    const bad = try std.mem.replaceOwned(u8, a, pkg.raw, "\"experts.rot1\"", "\"experts.rot9\"");
+    try testing.expectError(error.UnknownCapability, mf.parse(testing.allocator, bad));
+}
