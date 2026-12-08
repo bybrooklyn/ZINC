@@ -536,6 +536,7 @@ test {
     _ = @import("linalg.zig");
     _ = @import("gptq.zig");
     _ = @import("refine.zig");
+    _ = @import("xtune.zig");
     _ = @import("stune.zig");
     _ = @import("gptaq.zig");
     _ = @import("walk.zig");

@@ -70,7 +70,7 @@ pub fn run(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, id
     st.collect = saved;
     if (col.failed) return error.OutOfMemory;
     if (alt and (H % 128 != 0 or I % 128 != 0)) return error.FormatsNeedWholeGroups;
-    if (o.rot_seed) |seed| try gl.rotateInputs(gpa, pool, &col, seed, li);
+    if (o.rot_seed) |seed| try gl.rotateInputs(gpa, pool, &col, seed, li, true);
     const ro: ?rot.Rot = if (o.rot_seed) |seed| try rot.Rot.init(gpa, seed, li, H, I) else null;
     defer if (ro) |r| r.deinit(gpa);
     var mbuf: [max_modes]Mode = undefined;
