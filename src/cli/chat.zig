@@ -188,10 +188,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     defer if (dev) |d| d.deinit();
     session.st.dev = dev;
     session.st.trunk = dev;
+    const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
+        try log.print("zn chat: no tokenizer.json in '{s}'\n", .{model_dir});
+        try log.flush();
+        return @backingInt(config.ExitCode.pack_invalid);
+    };
+    var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
     var mtp: Mtp = .{};
     defer mtp.deinit(gpa);
     if (o.mtp) |path| {
-        session.speculative = mtp.load(io, gpa, &model, pool, gpu, path, o.spec) catch |e| {
+        session.speculative = mtp.load(io, gpa, &model, pool, gpu, path, o.spec, &tok) catch |e| {
             try log.print("zn chat: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
             try log.flush();
             return @backingInt(config.ExitCode.pack_invalid);
@@ -199,12 +205,6 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     } else if (o.spec > 0) session.lookup = try engine.spec.Lookup.init(gpa, o.spec, .{});
     engine.startup.mark("mtp");
 
-    const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse {
-        try log.print("zn chat: no tokenizer.json in '{s}'\n", .{model_dir});
-        try log.flush();
-        return @backingInt(config.ExitCode.pack_invalid);
-    };
-    var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
     var vis: ?engine.vision.Vision = null;
     const cfg_json = load.modelFile(io, arena, model_dir, &ckpt, &.{"config.json"}) orelse "{}";
     if (std.json.parseFromSliceLeaky(std.json.Value, arena, cfg_json, .{}) catch null) |root| {

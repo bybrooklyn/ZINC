@@ -28,6 +28,7 @@ pub const Checkpoint = checkpoint.Checkpoint;
 pub const State = state.State;
 pub const DecodeProfile = state.DecodeProfile;
 pub const Mtp = @import("mtp.zig").Mtp;
+pub const draft_vocab = @import("draft_vocab.zig");
 pub const vision = @import("vision.zig");
 pub const vision_lazy = @import("vision_lazy.zig");
 pub const image = @import("image.zig");
@@ -439,8 +440,9 @@ pub const Model = struct {
             } else mat.matvecGather(self.lm_head, x, o.ids, o.logits);
             return o.logits;
         }
-        st.matvec(self.lm_head, st.x[0..H], st.logits);
-        return st.logits;
+        const lg = st.logits[0..self.lm_head.rows]; // an MTP head's draft vocabulary: fewer
+        st.matvec(self.lm_head, st.x[0..H], lg);
+        return lg;
     }
 
     /// Feed `tokens` as `step` would, but a chunk at a time, layer by layer (prefill.zig).
@@ -550,6 +552,7 @@ test {
     _ = @import("prefix_cache.zig");
     _ = @import("conv_file.zig");
     _ = Mtp;
+    _ = draft_vocab;
     _ = vision;
     _ = vision_lazy;
     _ = image;

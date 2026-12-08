@@ -24,6 +24,10 @@ pub const Mtp = struct {
     /// Where device entries' time goes (summed): wall, the norms and embedding row on the
     /// host, the routed experts (CPU), inside GPU calls; drafts are the entries with logits.
     prof: struct { entries: u64 = 0, drafts: u64 = 0, wall_ns: u64 = 0, host_ns: u64 = 0, expert_ns: u64 = 0, gpu_ns: u64 = 0, trips: u64 = 0 } = .{},
+    /// The draft vocabulary (draft_vocab.zig): decoder.lm_head is then its rows as int8, and
+    /// logits index into it. null: the whole vocabulary (the main model's lm_head).
+    vocab: ?[]const u32 = null,
+    main_head: Mat,
 
     /// The main model's embedding and head weights and both checkpoints must outlive Mtp.
     pub fn init(alloc: std.mem.Allocator, model: *const engine.Model, checkpoint: *const engine.Checkpoint) !Mtp {
@@ -47,6 +51,7 @@ pub const Mtp = struct {
             .fc_hidden = fc_hidden,
             .embedding_norm = embedding_norm,
             .hidden_norm = hidden_norm,
+            .main_head = model.lm_head,
         };
     }
 
@@ -83,6 +88,42 @@ pub const Mtp = struct {
         d.want_streams = true; // chained drafts read them
         d.bank = @import("round_dev.zig").head_bank;
         self.dev = d;
+    }
+
+    /// Draft over `ids` only (ascending, kept by the caller): their lm_head rows as int8 (as
+    /// the GPU holds the full one), 1/8 of its reads at 32K ids. Before useGpu.
+    pub fn setVocab(self: *Mtp, ids: []const u32) !void {
+        const lm = self.main_head;
+        const gpa = self.state.allocator;
+        const q8 = lm.cols % 64 == 0;
+        const enc: Mat.Enc = if (q8) .q8r64 else .f32;
+        const rb = if (q8) @import("mat.zig").q8RowBytes(lm.cols) else 4 * lm.cols;
+        const buf = try gpa.alloc(u8, ids.len * rb);
+        errdefer gpa.free(buf);
+        @memset(buf, 0);
+        const Job = struct {
+            lm: Mat,
+            ids: []const u32,
+            buf: []u8,
+            rb: usize,
+            q8: bool,
+            fn work(p: *anyopaque, t: usize) void {
+                const j: *@This() = @ptrCast(@alignCast(p));
+                var row: [qmat.max_cols]f32 = undefined;
+                const per = (j.ids.len + 63) / 64;
+                for (@min(j.ids.len, t * per)..@min(j.ids.len, (t + 1) * per)) |i| {
+                    const w = row[0..j.lm.cols];
+                    j.lm.row(j.ids[i], w);
+                    const out = j.buf[i * j.rb ..][0..j.rb];
+                    if (j.q8) @import("gpu.zig").quantRowQ8(w, out) else @memcpy(out, std.mem.sliceAsBytes(w));
+                }
+            }
+        };
+        var job: Job = .{ .lm = lm, .ids = ids, .buf = buf, .rb = rb, .q8 = q8 };
+        if (self.state.pool) |pl| pl.run(64, &job, Job.work) else for (0..64) |t| Job.work(&job, t);
+        try self.owned.append(gpa, buf);
+        self.decoder.lm_head = .{ .enc = enc, .rows = ids.len, .cols = lm.cols, .data = buf };
+        self.vocab = ids;
     }
 
     /// The head's routed experts as 4-bit rows (group 64) in RAM: ~0.4 GB read 8 experts a
@@ -134,7 +175,7 @@ pub const Mtp = struct {
         engine.offload.collect(self.state.allocator, &list, &self.decoder, false) catch return;
         list.appendSlice(self.state.allocator, &.{ self.fc_embedding, self.fc_hidden }) catch return;
         for (list.items) |m| {
-            if (m.data.ptr == self.decoder.lm_head.data.ptr or m.data.ptr == self.decoder.embed.data.ptr) continue;
+            if (m.data.ptr == self.main_head.data.ptr or m.data.ptr == self.decoder.embed.data.ptr) continue;
             gpu.drop(m);
         }
     }
@@ -193,7 +234,8 @@ pub const Mtp = struct {
     }
 
     /// At zero-based position t, consume the final HC streams for token t and the
-    /// embedding of token t+1. Return logits for token t+2. Calls append in order.
+    /// embedding of token t+1. Return logits for token t+2 (over the draft vocabulary if set:
+    /// logit i is token vocab[i]'s). Calls append in order.
     pub fn draftLogits(self: *Mtp, state_hidden: []const f32, token: u32, pos: usize) ![]const f32 {
         return (try self.append(state_hidden, token, pos, true)).?;
     }
@@ -285,8 +327,10 @@ pub const Mtp = struct {
         return d.stepFused(&self.decoder, st, token, want_logits, null, .{ .emb = st.x[0..c.hidden_size], .hid = st.hc_normed, .fc_e = self.fc_embedding, .fc_h = self.fc_hidden });
     }
 
+    /// The draft: the argmax over the draft vocabulary (all of it without one).
     pub fn draftNext(self: *Mtp, state_hidden: []const f32, token: u32, pos: usize) !u32 {
-        return sampler.argmax(try self.draftLogits(state_hidden, token, pos));
+        const i = sampler.argmax(try self.draftLogits(state_hidden, token, pos));
+        return if (self.vocab) |v| v[i] else i;
     }
 };
 
@@ -495,4 +539,36 @@ test "4-bit routed experts keep the head's logits close to the BF16 ones" {
         }
     }
     try testing.expect(err < 0.1 * mag);
+}
+
+test "a draft vocabulary drafts the argmax over its ids, and full drafts are unchanged" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var base_ckpt = engine.Checkpoint.init(gpa);
+    defer base_ckpt.deinit();
+    try base_ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &base_ckpt, engine.testdata.config);
+    defer model.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(try tinyMtpFile(arena.allocator(), model.cfg));
+    var heads: [2]Mtp = undefined;
+    for (&heads) |*h| h.* = try Mtp.init(gpa, &model, &ckpt);
+    defer for (&heads) |*h| h.deinit();
+    var ids: [100]u32 = undefined;
+    for (&ids, 0..) |*t, i| t.* = @intCast(3 * i + 1);
+    try heads[1].setVocab(&ids);
+    var st = try engine.State.init(gpa, &model);
+    defer st.deinit();
+    for ([_]u32{ 231, 101, 88, 175, 303, 257, 283, 173 }, 0..) |t, pos| {
+        _ = try model.step(&st, t, false);
+        const full = try heads[0].draftLogits(st.streams, t, pos);
+        var best: u32 = ids[0];
+        for (ids) |i| if (full[i] > full[best]) {
+            best = i;
+        };
+        try testing.expectEqual(best, try heads[1].draftNext(st.streams, t, pos));
+        try testing.expectEqual(ids.len, heads[1].state.logits[0..heads[1].decoder.lm_head.rows].len);
+    }
 }

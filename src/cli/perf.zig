@@ -158,7 +158,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var mtp: gen.Mtp = .{};
     defer mtp.deinit(gpa);
     var spec: ?engine.spec.Options = null;
-    if (o.mtp) |path| spec = mtp.load(io, gpa, &model, pool, gpu, path, o.spec) catch |e| {
+    if (o.mtp) |path| spec = mtp.load(io, gpa, &model, pool, gpu, path, o.spec, null) catch |e| {
         try log.writer.print("zn bench model: cannot load MTP head '{s}': {s}\n", .{ path, @errorName(e) });
         return failLoad(out, &log);
     };

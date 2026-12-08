@@ -860,7 +860,8 @@ pub const Dev = struct {
             st.step_prof.fill += Gpu.now() - t0;
         };
         if (ga) |a| try a.send();
-        try gpu.get(st.logits, d.logits);
+        const lg = st.logits[0..model.lm_head.rows]; // (an MTP head's draft vocabulary: fewer)
+        try gpu.get(lg, d.logits);
         try d.streamsOut(st);
         if (ga) |a| try a.land(st, pos);
         try d.fill(st);
@@ -868,7 +869,7 @@ pub const Dev = struct {
             for (o.ids, o.logits) |id, *l| l.* = st.logits[id];
             return o.logits;
         }
-        return st.logits;
+        return lg;
     }
 };
 

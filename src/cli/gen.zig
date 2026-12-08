@@ -93,10 +93,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer if (dev) |d| d.deinit();
     st.dev = dev;
     st.trunk = dev;
+    const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return error.FileNotFound;
+    var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
     var mtp: Mtp = .{};
     defer mtp.deinit(gpa);
     if (mtp_path) |path| {
-        session.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n orelse 0) catch |e| {
+        session.speculative = mtp.load(io, gpa, &model, pool, gpu, path, spec_n orelse 0, &tok) catch |e| {
             try out.print("zn gen: cannot load MTP head '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
             try out.flush();
             return 4;
@@ -107,8 +109,6 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         session.lookup = try engine.spec.Lookup.init(gpa, lookup_depth, .{});
     }
 
-    const tok_json = load.modelFile(io, arena, model_dir, &ckpt, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" }) orelse return error.FileNotFound;
-    var tok = try bpe.Tokenizer.loadHuggingFaceJson(arena, tok_json);
     engine.startup.mark("mtp+tokenizer");
     engine.startup.report(out);
     const output = if (ascii_output) blk: {
@@ -258,14 +258,18 @@ pub const Mtp = struct {
     ckpt: ?engine.Checkpoint = null,
     head: ?engine.Mtp = null,
     drafter: ?engine.spec.MtpDrafter = null,
+    vocab: ?[]u32 = null,
 
     /// With a GPU the head's dense matrices and the shared lm_head run there; its routed
-    /// experts go to 4 bits (drafts only: output is still verified).
-    pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, gpu: ?*engine.Gpu, path: []const u8, depth: usize) !engine.spec.Options {
+    /// experts go to 4 bits (drafts only: output is still verified). Drafts come from the
+    /// draft vocabulary (vocabFor).
+    pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, gpu: ?*engine.Gpu, path: []const u8, depth: usize, tok: ?*const bpe.Tokenizer) !engine.spec.Options {
         self.ckpt = engine.Checkpoint.init(gpa);
         try self.ckpt.?.addFile(io, path);
         self.head = try engine.Mtp.init(gpa, model, &self.ckpt.?);
         self.head.?.setPool(pool);
+        self.vocab = try vocabFor(io, gpa, path, model.cfg.vocab_size, tok);
+        if (self.vocab) |v| try self.head.?.setVocab(v);
         // 4-bit routed experts in RAM (ZINC_MTP_BF16=1: the mapped BF16 ones)
         // (made once: later starts read them from ~/.zinc/cache/gpu)
         if (std.c.getenv("ZINC_MTP_BF16") == null) {
@@ -290,8 +294,32 @@ pub const Mtp = struct {
         if (self.drafter) |*d| d.deinit(gpa);
         if (self.head) |*h| h.deinit();
         if (self.ckpt) |*c| c.deinit();
+        if (self.vocab) |v| gpa.free(v);
     }
 };
+
+/// The head's draft vocabulary (null: all of it, ZINC_DRAFT_VOCAB=0): its side file, else
+/// made from the built-in calibration text's counts and the added tokens, and saved there.
+pub fn vocabFor(io: std.Io, gpa: std.mem.Allocator, head: []const u8, V: usize, tok: ?*const bpe.Tokenizer) !?[]u32 {
+    const dv = engine.draft_vocab;
+    const n = dv.wanted();
+    if (n == 0 or n >= V) return null;
+    const side = try dv.sidePath(gpa, head);
+    defer gpa.free(side);
+    if (dv.load(io, gpa, side, V) catch null) |v| return v;
+    const t = tok orelse return try dv.build(gpa, V, n, null, &.{}); // by id alone
+    const ids = try t.encode(gpa, @import("setup_steps.zig").calib_text);
+    defer gpa.free(ids);
+    const counts = try dv.count(gpa, V, ids);
+    defer gpa.free(counts);
+    var always: std.ArrayList(u32) = .empty;
+    defer always.deinit(gpa);
+    var it = t.special_to_id.valueIterator();
+    while (it.next()) |id| try always.append(gpa, id.*);
+    const v = try dv.build(gpa, V, n, counts, always.items);
+    dv.save(io, side, v) catch {}; // (a read-only place: made again next time)
+    return v;
+}
 
 test "gen defaults to lookup drafts and --spec 0 preserves plain greedy output" {
     const testing = std.testing;
