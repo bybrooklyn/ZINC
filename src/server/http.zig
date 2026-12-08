@@ -1587,7 +1587,9 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
     const ka: KeepAlive = .{ .fd = fd, .api = .anthropic };
     setHook(lm, &ka);
     defer lm.st.chunk_hook = null;
-    try writeAll(fd, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null}}\n\n");
+    // SDK stream helpers read usage from message_start and add message_delta's to it
+    var start_buf: [384]u8 = undefined;
+    try writeAll(fd, std.fmt.bufPrint(&start_buf, "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}}}\n\n", .{prompt.ids.len}) catch unreachable);
 
     const prompt_ids = prompt.ids;
     const stop_id = tok.special_to_id.get("<|im_end|>");
@@ -1684,10 +1686,17 @@ fn streamLiveAnthropic(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
     try ctx.close();
 
     const stop_reason = if (ctx.saw_tool) "tool_use" else if (reply_truncated) "max_tokens" else if (ctx.filt.hit != null) "stop_sequence" else "end_turn";
-    var end_buf: [512]u8 = undefined;
+    var end: std.ArrayList(u8) = .empty;
+    defer end.deinit(alloc);
     const u: AntUsage = .{ .u = .{ .input = prompt_ids.len, .cached = lm.reused_tokens, .output = produced } };
-    const end_msg = std.fmt.bufPrint(&end_buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{f}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{ stop_reason, u }) catch return;
-    try writeAll(fd, end_msg);
+    try end.print(alloc, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\",\"stop_sequence\":", .{stop_reason});
+    if (ctx.filt.hit != null and std.mem.eql(u8, stop_reason, "stop_sequence")) {
+        try end.append(alloc, '"');
+        try appendJsonEscaped(alloc, &end, ctx.filt.hit.?);
+        try end.append(alloc, '"');
+    } else try end.appendSlice(alloc, "null");
+    try end.print(alloc, "}},\"usage\":{f}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{u});
+    try writeAll(fd, end.items);
 }
 
 /// Anthropic usage: input_tokens are the ones not read from a cache.
@@ -2963,6 +2972,39 @@ test "Ctrl+C mid-stream: each API's stream gets its normal end" {
         try std.testing.expect(session.tokens_generated - before < gp.max_tokens);
         try std.testing.expect(std.mem.indexOf(u8, got.items, end) != null);
     }
+}
+
+test "Anthropic live stream: usage in message_start, the matched stop_sequence at the end" {
+    const alloc = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    const vocab = try alloc.alloc([]const u8, model.cfg.vocab_size);
+    defer alloc.free(vocab);
+    @memset(vocab, "Z");
+    var tok = try bpe.Tokenizer.init(alloc, vocab, &.{}, &.{});
+    defer tok.deinit();
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    var ids = [_]u32{ 11, 22, 33, 44, 55 };
+    const gp: ReqGenParams = .{ .max_tokens = 8, .sample = .{}, .stops = &.{"ZZ"} };
+    try streamLiveAnthropic(fds[0], alloc, &session, &tok, .{ .ids = &ids, .thinking = false }, gp);
+    _ = std.c.close(fds[0]);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(alloc);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fds[1], &buf, buf.len);
+        if (n <= 0) break;
+        try got.appendSlice(alloc, buf[0..@intCast(n)]);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, got.items, "\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.items, "\"stop_reason\":\"stop_sequence\",\"stop_sequence\":\"ZZ\"") != null);
 }
 
 fn streamLiveResponsesNoNs(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Session, tok: *const bpe.Tokenizer, prompt: Prompt, gp: ReqGenParams) !void {
