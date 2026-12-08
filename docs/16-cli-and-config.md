@@ -43,6 +43,9 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_NO_FUSE` | A/B switch: no fused decode kernels. |
 | `ZINC_BF16_DOWN` | With a qmat experts file, keep `down` BF16. |
 | `ZINC_MTP_HOST` | Keep the MTP head off the GPU-resident path. |
+| `ZINC_DRAFT_VOCAB` | MTP draft vocabulary size (default 32768; `0`: the whole vocabulary). |
+| `ZINC_MTP_XHOST` | Keep the MTP head's routed experts on the CPU (not in VRAM while drafting). |
+| `ZINC_BENCH_MTP_SMALL` | `zn bench mtp` times only the new draft path (less VRAM). |
 | `ZINC_HOST_VERIFY` | Verify speculative drafts on the host path (A/B). |
 | `ZINC_SPEC_MIN_ACCEPT` | Plain steps while the share of accepted drafts is below this (e.g. `0.5`); default off. Only with `ZINC_SPEC_FIXED=1`. |
 | `ZINC_SPEC_FIXED` | `1`: always draft `--spec N` (MTP default 2) with the acceptance gate, instead of the adaptive depth (`spec.Depth`: per-position acceptance and measured round times, 0 when plain steps win; MTP up to `--spec N`, else 4). |

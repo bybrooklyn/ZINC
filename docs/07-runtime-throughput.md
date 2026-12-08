@@ -79,6 +79,47 @@ The range is honest: the active-parameter count in the release material includes
 
 With zero cache, 443 MB of expert weights must cross a 70 GB/s bus: **93 tok/s is the hard ceiling**. The cache breaks that ceiling by serving part of the traffic from VRAM, which is why hit rate — not kernel quality — is the variable worth optimising.
 
+## MTP drafts (2026-12-07)
+
+A draft costs the head's one layer plus its lm_head. Built since: the lm_head covers only a 32K draft vocabulary (`<head>.vocab`, made from token counts plus the added tokens; `ZINC_DRAFT_VOCAB=N`, `0` for the whole vocabulary; verification is unchanged, so output is exact), and the head's routed experts are 4-bit bitplane rows that live in VRAM while drafting (`mtp_x.zig`; the plan reserves 0.39 GiB when it fits, given back after 128 rounds with only Depth's probes drafting; `ZINC_MTP_XHOST=1` keeps them on the CPU). `zn bench mtp` (random weights, 3070 Ti, measured while another zn held the GPU):
+
+| | a draft | a feed (cut back + entry) |
+|---|---|---|
+| before: 4-bit qmat experts on the CPU, full lm_head | ~1.9 ms | ~1.0 ms |
+| 32K vocabulary, bitplane experts on the CPU (8 GB plan) | 0.67 ms | 0.61 ms |
+| 32K vocabulary, experts in VRAM (16 GB plan) | 0.60 ms | 0.47 ms |
+
+Modelled tok/s (spec_cost, constant acceptance p, best depth; plain step 18.9 ms at 8 GB, 14.4 ms at 16 GB from 70% expert uses in VRAM, same trunk):
+
+| p | 8 GB before | 8 GB after | 16 GB before | 16 GB after |
+|---|---|---|---|---|
+| 0.60 | 58 | 63 | 77 | 89 |
+| 0.75 | 67 | 75 | 89 | 107 |
+| 0.90 | 86 | 103 | 114 | 148 |
+
+Plain: 53 and 70. Real chained acceptance falls with depth, so these are upper bounds.
+
+### Measurement run (needs the box to itself, ~1.5 h)
+
+```
+S=/home/brook/data/zinc-scratch/mtp; M=~/.zinc/models; mkdir -p $S
+zn calib-gen --model $M/raw --out $S/chat.txt --tokens 30000            # ~20 min: chat and tool turns
+zn mtp-accept --model $M/raw --mtp $M/mtp.safetensors --text tools/gate/code.txt --tokens 2000
+#   (also prose, math, tools) -> "draft 1: NN% ... tokens a round at depth k", "head: X ms a draft"
+zn mtp-tune --model $M/raw --mtp $M/mtp.safetensors --out $M/mtp-tuned.safetensors \
+  --data $S/mtp.data --text $S/chat.txt --text ~/.zinc/calib.txt --text evals/coding/humaneval.jsonl \
+  --text evals/math/gsm8k.jsonl --text src/cli/perf_long.txt --minutes 35
+#   collection: ~16.5 KB a position into $S (a rerun resumes); "draft vocabulary ... covers NN%";
+#   "acceptance before ... draft 1..4"; "step N: ... held-out top-1 NN% (best)"; early stop;
+#   "acceptance after ..." (expect draft 1 up); writes mtp-tuned.safetensors and .vocab
+zn mtp-accept --model $M/raw --mtp $M/mtp-tuned.safetensors --text tools/gate/code.txt --tokens 2000
+zn gen --model $M/raw --mtp $M/mtp-tuned.safetensors --user "Write a Python LRU cache" --max-tokens 400
+zn gen --model $M/raw --spec 0 --user "Write a Python LRU cache" --max-tokens 400   # plain
+#   gen prints "depth: draft 1..4 accepted ..., X ms a draft" and tok/s
+```
+
+The gate texts are held out of the training text (calib-gen skips seeds that quote them).
+
 ## What is worth doing later
 
 | Optimisation | Gain | Cost |
