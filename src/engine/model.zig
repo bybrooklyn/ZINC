@@ -284,7 +284,7 @@ pub const Model = struct {
                     }
                 }
                 const total_rows = rows_per_shard * n_shards;
-                if (offs[n_heads - 1] + sizes[n_heads - 1] > total_rows) return checkpoint.Error.ShapeMismatch;
+                if (!pleHeadsOk(sizes, offs, total_rows)) return checkpoint.Error.ShapeMismatch;
 
                 layer.ple = .{
                     .shards = shards.items,
@@ -634,4 +634,20 @@ test "decodeBatchStreams gives each position's final streams, as step does" {
     _ = try model.step(&b, tokens[0], false);
     try std.testing.expectEqualSlices(f32, a.streams, rows[0..W]);
     for (b.streams, rows[0..W]) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-4);
+}
+
+/// Every PLE head's rows inside the table: not empty (the hash is taken modulo its size).
+fn pleHeadsOk(sizes: []const u64, offs: []const u64, total_rows: usize) bool {
+    for (sizes, offs) |n, o| {
+        const end = std.math.add(u64, o, n) catch return false;
+        if (n == 0 or end > total_rows) return false;
+    }
+    return true;
+}
+
+test "pleHeadsOk checks every head, empty ones and overflow" {
+    try std.testing.expect(pleHeadsOk(&.{ 4, 4 }, &.{ 0, 4 }, 8));
+    try std.testing.expect(!pleHeadsOk(&.{ 9, 4 }, &.{ 0, 4 }, 8)); // not only the last head
+    try std.testing.expect(!pleHeadsOk(&.{ 0, 4 }, &.{ 0, 4 }, 8));
+    try std.testing.expect(!pleHeadsOk(&.{ 2, 4 }, &.{ std.math.maxInt(u64), 4 }, 8));
 }
