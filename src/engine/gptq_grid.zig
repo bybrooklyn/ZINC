@@ -187,7 +187,7 @@ pub fn quantAlt(gpa: std.mem.Allocator, alt: Alt, cb: *const tcq.Codebook, bits:
         if (gptq.prepare(h, d, damp, sc[0 .. 128 * d], v)) {
             switch (alt) {
                 .lut => _ = grid(.{ .levels = if (bits == 3) &lm8 else &lm16 }, rows, d, w, h, v, e, t),
-                .tcq => _ = trellisSteps(cb, tcq_sf, rows, d, w, h, v, e, t, scales),
+                .tcq => _ = trellisSteps(cb, tcq_sf, rows, d, w, h, v, e, t, scales, null),
             }
             return;
         } else |_| damp *= 10;
@@ -195,11 +195,53 @@ pub fn quantAlt(gpa: std.mem.Allocator, alt: Alt, cb: *const tcq.Codebook, bits:
     return error.NotPositiveDefinite;
 }
 
+/// tcq3 for the experts file: trellisSteps (codebook tcq.cb7, scale factor tcq_sf) on H built
+/// and damped as quantW does, or on diag(H) if H stays indefinite; any token count (H's prior
+/// stands in for missing tokens). Tiles and f16 scales in the kernels' layout (sc: 8 a row tile
+/// and group). e = w - q. Returns in-sample [||W X^T||^2, ||E X^T||^2] as quantW.
+pub fn quantTcq3(gpa: std.mem.Allocator, rows: usize, d: usize, w: []const f32, x: []const f32, n: usize, avg: ?[]const f32, o: gl.Options, e: []f32, tiles: []u8, sc: []u16) ![2]f64 {
+    const cb = tcq.Codebook.of7(&tcq.cb7);
+    const ng = d / G;
+    const h = try gpa.alloc(f32, d * d);
+    defer gpa.free(h);
+    const xt = try gpa.alloc(f32, d * @max(n, 1));
+    defer gpa.free(xt);
+    const s = try gpa.alloc(f32, 128 * d + d + rows * G);
+    defer gpa.free(s);
+    const v = s[128 * d ..][0..d];
+    const t = s[128 * d + d ..];
+    const scales = try gpa.alloc(f16, rows * ng);
+    defer gpa.free(scales);
+    var damp = o.damp;
+    var done = false;
+    for (0..5) |a| {
+        gl.buildH(x, n, d, avg, o.prior, xt, h);
+        if (a == 4) for (0..d) |i| for (0..d) |j| {
+            if (i != j) h[i * d + j] = 0;
+        };
+        if (gptq.prepare(h, d, damp, s[0 .. 128 * d], v)) {
+            _ = trellisSteps(&cb, tcq_sf, rows, d, w, h, v, e, t, scales, tiles);
+            done = true;
+            break;
+        } else |_| {
+            if (a < 3) damp *= 10;
+        }
+    }
+    if (!done) return error.NotPositiveDefinite;
+    for (0..rows) |r| for (0..ng) |g| {
+        sc[((r / 8) * ng + g) * 8 + r % 8] = @bitCast(scales[r * ng + g]);
+    };
+    const ybuf = try gpa.alloc(f32, 64 * @max(n, 1));
+    defer gpa.free(ybuf);
+    return gptq.outErr(rows, d, w, e, xt, n, ybuf);
+}
+
 /// GPTQ for the step-layout trellis (tcq.viterbiStep): per group, each row's scale from its
 /// targets (weighted rms, times `sf`), then 8 columns at a time: Viterbi over 8 rows x 8
 /// columns with in-row feedback, then the block's errors fed to the group's later columns.
-/// rows % 8 == 0. Returns as `grid`.
-pub fn trellisSteps(cb: *const tcq.Codebook, sf: f32, rows: usize, d: usize, w: []const f32, c: []const f32, vjj2: []const f32, e: []f32, t: []f32, scales: []f16) f64 {
+/// rows % 8 == 0. Returns as `grid`. With `tiles`, each step's states go into tile
+/// (rows / 8 x d / 128 tiles of 384 bytes, step s at byte 24 s: the tcq3 kernels' layout).
+pub fn trellisSteps(cb: *const tcq.Codebook, sf: f32, rows: usize, d: usize, w: []const f32, c: []const f32, vjj2: []const f32, e: []f32, t: []f32, scales: []f16, tiles: ?[]u8) f64 {
     var crms: f64 = 0;
     for (cb.v[0..cb.states()]) |v| crms += v * v;
     const cunit: f32 = @floatCast(@sqrt(crms / @as(f64, @floatFromInt(cb.states()))));
@@ -242,6 +284,7 @@ pub fn trellisSteps(cb: *const tcq.Codebook, sf: f32, rows: usize, d: usize, w: 
                 var st: [tcq.step_len]u8 = undefined;
                 _ = tcq.viterbiStep(cb, &x, &wv, &sc, &wt, &cc, null, &st);
                 err += tcq.viterbiStep(cb, &x, &wv, &sc, &wt, &cc, @intCast(st[tcq.step_len - 1] >> 3), &st);
+                if (tiles) |tl| tcq.packStep(cb.lbits, &st, tl[((r0 / 8) * (d / G) + b0 / G) * tcq.tile_bytes + (s0 / 8) * 24 ..][0..24]);
                 for (0..8) |r| for (0..8) |j| {
                     e[(r0 + r) * d + col + j] = wv[r * 8 + j] - sc[r] * cb.v[st[r * 8 + j]];
                 };

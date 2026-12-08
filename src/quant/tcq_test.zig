@@ -114,3 +114,8 @@ test "step layout: Viterbi with feedback chains, tail-bites and survives pack" {
     const ef = tcq.viterbiStep(&cb, &x, &x, &s, &wt, &c, null, &st);
     try testing.expect(std.math.isFinite(ef));
 }
+
+test "cb7 is the codebook train(7, 256, 8) makes" {
+    const cb = tcq.Codebook.train(7, 256, 8);
+    for (cb.v[0..128], tcq.cb7) |a, b| try testing.expectEqual(@as(f32, @floatFromInt(b)), a);
+}

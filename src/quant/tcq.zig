@@ -8,12 +8,32 @@ const std = @import("std");
 pub const G = 128;
 pub const tile_bytes = 384;
 
+/// The L=7 codebook the real-layer probe measured (docs/30 section 6): Codebook.train(7, 256, 8),
+/// kept as numbers so files do not depend on retraining. tcq3 files carry their own copy.
+pub const cb7: [128]i8 = .{
+    58,  40, 90,  20,   -70, 31,  -49, -29, 13,  -14, 28,  -5,  -6,  -27, -28, 49,
+    -82, 10, 45,  -17,  -44, -2,  76,  28,  65,  46,  4,   -15, -27, -50, 18,  -33,
+    7,   24, -89, 48,   -25, 61,  -53, -5,  -45, -28, -14, -44, -56, 6,   -97, -32,
+    43,  -1, 58,  -12,  35,  20,  -4,  13,  -11, 8,   -38, -62, 72,  33,  -69, 25,
+    22,  37, 14,  63,   -45, -20, 64,  -7,  2,   -18, -7,  14,  -6,  49,  8,   -21,
+    -22, 14, -8,  42,   27,  79,  69,  6,   108, 28,  -92, 127, 11,  36,  23,  -1,
+    -12, 89, -66, -115, 1,   -58, -24, -42, -57, -2,  -72, 58,  34,  14,  -36, -40,
+    97,  53, -80, -37,  -21, 20,  9,   -19, 28,  -39, 46,  -34, -29, -15, 37,  -56,
+};
+
 pub const Codebook = struct {
     lbits: u4, // 7 or 8
     v: [256]f32 = @splat(0), // integers in [-127, 127] (the kernel's u8 = v + 128)
 
     pub fn states(c: *const Codebook) usize {
         return @as(usize, 1) << c.lbits;
+    }
+
+    /// tcq3's codebook (cb7, as `train(7, 256, 8)` makes it).
+    pub fn of7(v: *const [128]i8) Codebook {
+        var c: Codebook = .{ .lbits = 7 };
+        for (c.v[0..128], v) |*d, s| d.* = @floatFromInt(s);
+        return c;
     }
 
     /// Trained by Lloyd iterations on Viterbi assignments of Gaussian groups (seeded).

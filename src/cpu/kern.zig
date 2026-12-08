@@ -25,6 +25,7 @@ pub const Table = struct {
     bp3: Gemv(bp3.Bp3Matrix),
     q4: Gemv(q4.Q4Matrix),
     q8: Gemv(Q8Matrix),
+    tcq3: Gemv(xmat.TcqMatrix) = xmat.zinc_gemv_tcq3_oracle, // the oracle on aarch64
     // null: one gemv a token
     mm_bp2: Gemm(bp2.Bp2Matrix) = null,
     mm_bp3: Gemm(bp3.Bp3Matrix) = null,
@@ -55,6 +56,7 @@ const x86 = struct {
         .bp3 = bp3Best,
         .q4 = q4.zinc_gemv_q4_avx512,
         .q8 = zinc_gemv_q8_avx512,
+        .tcq3 = xmat.zinc_gemv_tcq3_avx512, // the oracle without AVX-512 VBMI
         .mm_bp3 = if (gemm_ok) zinc_gemm_bp3 else null,
         .mm_q4 = if (gemm_ok) zinc_gemm_q4 else null,
         .mm_q8 = zinc_gemm_q8,

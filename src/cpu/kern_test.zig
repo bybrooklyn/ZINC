@@ -41,6 +41,7 @@ fn gemv(k: *const kern.Table, m: *const xmat.XMat, aq: [*]const i8, s: [*]const 
         .bp3 => k.bp3(&m.asBp3(), aq, s, c, y),
         .q4 => k.q4(&m.asQ4(), aq, s, c, y),
         .q8 => k.q8(&m.asQ8(), aq, s, c, y),
+        .tcq3 => k.tcq3(&m.asTcq(), aq, s, c, y),
     }
 }
 
@@ -50,6 +51,7 @@ fn gemm(k: *const kern.Table, m: *const xmat.XMat, n: usize, aq: [*]const [*]con
         .bp3 => (k.mm_bp3 orelse return false)(&m.asBp3(), n, aq, s, c, y),
         .q4 => (k.mm_q4 orelse return false)(&m.asQ4(), n, aq, s, c, y),
         .q8 => (k.mm_q8 orelse return false)(&m.asQ8(), n, aq, s, c, y),
+        .tcq3 => return false,
     }
     return true;
 }
@@ -82,14 +84,17 @@ test "gemv and gemm of every table and format equal the oracle bit for bit" {
     const tables = kern.available(&buf);
     for ([_][2]usize{ .{ 37, 256 }, .{ 16, 2048 }, .{ 24, max_cols } }) |shape| {
         const rows, const cols = shape;
-        for (Kind.all) |kd| {
+        for (Kind.all ++ [_]Kind{.tcq3}) |kd| {
             const nrt = (rows + 7) / 8;
             const ng = cols / 128;
             const data = try a.alignedAlloc(u8, .@"64", nrt * ng * kd.tileBytes() + 64); // BP3 reads past
             rnd.bytes(data);
             const scl = try a.alloc(u16, nrt * ng * 8);
             for (scl) |*s| s.* = @bitCast(@as(f16, @floatCast((rnd.float(f32) - 0.3) * 0.03)));
-            const m = xmat.XMat.init(kd, rows, cols, data.ptr, scl.ptr);
+            var m = xmat.XMat.init(kd, rows, cols, data.ptr, scl.ptr);
+            var table: xmat.TcqTable = undefined;
+            rnd.bytes(&table);
+            if (kd == .tcq3) m.table = &table;
             var want: [T][64]f32 = undefined;
             for (0..T) |i| gemv(&kern.scalar, &m, ap[i], sp[i], cp[i], &want[i]);
             for (tables) |k| {

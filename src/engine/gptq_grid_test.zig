@@ -49,7 +49,7 @@ test "grid GPTQ on uniform levels equals gptq.solve; LUT and trellis stay close"
     const lut = gg.grid(.{ .levels = &gg.lm8 }, rows, d, w, c, v, e, t);
     try testing.expect(lut < 1.05 * base);
     const cb = tcq.Codebook.train(7, 64, 3);
-    const tr = gg.trellisSteps(&cb, 1.0, rows, d, w, c, v, e, t, scales);
+    const tr = gg.trellisSteps(&cb, 1.0, rows, d, w, c, v, e, t, scales, null);
     try testing.expect(std.math.isFinite(tr) and tr < 1.5 * base);
 }
 
@@ -80,4 +80,44 @@ test "quantAlt runs both prototypes at 3 and 4 bits, and with no tokens" {
         }
         try testing.expect(er > 0 and er < 0.2 * en);
     };
+}
+
+test "quantTcq3: the tiles and scales decode to w - e exactly, with tokens and without" {
+    const gpa = testing.allocator;
+    const xmat = @import("xmat.zig");
+    const rows = 16;
+    const d = 256;
+    var prng = std.Random.DefaultPrng.init(12);
+    const r = prng.random();
+    const w = try gpa.alloc(f32, rows * d);
+    defer gpa.free(w);
+    for (w) |*v| v.* = r.floatNorm(f32);
+    const x = try gpa.alloc(f32, 64 * d);
+    defer gpa.free(x);
+    for (x) |*v| v.* = r.floatNorm(f32);
+    const avg = try @import("gptq_layer.zig").avgRows(gpa, null, x, d);
+    defer gpa.free(avg);
+    const e = try gpa.alloc(f32, rows * d);
+    defer gpa.free(e);
+    const tiles = try gpa.alloc(u8, rows / 8 * d / 128 * 384);
+    defer gpa.free(tiles);
+    const sc = try gpa.alloc(u16, rows / 8 * d / 128 * 8);
+    defer gpa.free(sc);
+    var table: xmat.TcqTable = undefined;
+    for (&table, tcq.cb7) |*t, c| t.* = @intCast(@as(i16, c) + 128);
+    for ([_]usize{ 64, 0 }) |n| {
+        const s = try gg.quantTcq3(gpa, rows, d, w, x[0 .. n * d], n, avg, .{}, e, tiles, sc);
+        if (n > 0) try testing.expect(s[1] < 0.1 * s[0]);
+        var m = xmat.XMat.init(.tcq3, rows, d, tiles.ptr, sc.ptr);
+        m.table = &table;
+        var codes: [d]u8 = undefined;
+        for (0..rows) |row| {
+            m.rowCodes(row, &codes);
+            for (0..d) |j| {
+                const ws: f32 = @floatCast(@as(f16, @bitCast(m.scaleAt(row, j / 128))));
+                const q = ws * @as(f32, @floatFromInt(@as(i32, codes[j]) - 128));
+                try testing.expectEqual(@as(u32, @bitCast(w[row * d + j] - q)), @as(u32, @bitCast(e[row * d + j])));
+            }
+        }
+    }
 }
