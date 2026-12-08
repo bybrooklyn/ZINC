@@ -190,3 +190,52 @@ test "zn eval against the tiny model, end to end" {
     try t.expectEqual(n, std.mem.count(u8, trace, "\n"));
     try t.expect(std.mem.indexOf(u8, trace, "\"id\":\"gsm/0\"") != null);
 }
+
+/// One raw request; the reply's status line.
+fn request(port: u16, req: []const u8, buf: []u8) ![]const u8 {
+    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    defer _ = std.c.close(fd);
+    var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.ConnectFailed;
+    _ = std.c.write(fd, req.ptr, req.len);
+    const n = std.c.read(fd, buf.ptr, buf.len);
+    if (n <= 0) return error.NoReply;
+    const r = buf[0..@intCast(n)];
+    return r[0 .. std.mem.indexOf(u8, r, "\r\n") orelse r.len];
+}
+
+test "POST /zinc/admin/restart stops gracefully and comes back in the same process" {
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var s = try start(io, a, root);
+    defer s.child.kill(io);
+    var rb: [512]u8 = undefined;
+    try t.expectEqualStrings("HTTP/1.1 202 Accepted", try request(s.port, "POST /zinc/admin/restart HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", &rb));
+    // the stop path, then exec: the same pid answers again
+    const log_path = try std.fmt.allocPrint(a, "{s}/serve.log", .{root});
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const log = std.Io.Dir.cwd().readFileAlloc(io, log_path, a, .limited(1 << 20)) catch "";
+        // the new process (it may write over the old one's lines): --ctx 2048 is dropped
+        // on the way (the admin page owns it), so config.json's default applies
+        if (std.mem.indexOf(u8, log, "restarting") != null and std.mem.indexOf(u8, log, "context 1048576") != null and std.mem.indexOf(u8, log, "listening on") != null) break;
+        if (i > 600) {
+            std.debug.print("serve.log:\n{s}\n", .{log});
+            return error.NoRestart;
+        }
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+    i = 0;
+    while (zinc.running.probe(a, s.port) == null) : (i += 1) {
+        if (i > 600) return error.NoRestart;
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+    const h = zinc.running.probe(a, s.port).?;
+    try t.expectEqual(s.child.id.?, @as(std.c.pid_t, @intCast(h.get("pid").?.integer)));
+}

@@ -324,6 +324,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (left > 0) try out.print("zn serve: {d} conversation(s) not saved (out of time)\n", .{left});
     }
     _ = std.c.unlink(pid_file); // ours: only reached after a successful bind
+    if (restart_pending.load(.acquire)) { // POST /zinc/admin/restart: the same stop, then exec
+        try out.writeAll("zn serve: restarting\n");
+        try out.flush();
+        reexec();
+        try out.writeAll("zn serve: restart failed (exec)\n");
+    }
     // a reply still holds the model, or the watchdog is near: skip the frees (the OS takes
     // it all back)
     if (!clean or shutdown.overdue()) {
@@ -334,16 +340,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     return 0;
 }
 
-/// POST /zinc/admin/restart: after the reply goes out, exec this binary again with the same
-/// arguments minus the flags the admin page owns (config.json supplies them).
+/// POST /zinc/admin/restart: the graceful stop a signal starts (turns end at their next
+/// token and are stored, conversations saved), then run() execs this binary again with
+/// the same arguments minus the flags the admin page owns (config.json supplies them).
 fn restart() void {
-    const t = std.Thread.spawn(.{}, reexec, .{}) catch return;
-    t.detach();
+    restart_pending.store(true, .release);
+    shutdown.request(); // the accept loop sees it within its 1 s poll
 }
 
+var restart_pending: std.atomic.Value(bool) = .init(false);
+
 fn reexec() void {
-    var ts: std.c.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
-    _ = std.c.nanosleep(&ts, null);
     var buf: [64 << 10]u8 = undefined;
     const fd = std.c.open("/proc/self/cmdline", .{ .ACCMODE = .RDONLY });
     if (fd < 0) return;
