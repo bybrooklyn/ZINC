@@ -19,6 +19,7 @@ pub const tcq = @import("quant/tcq.zig");
 pub const barrier = @import("cpu/barrier.zig");
 pub const cpu_pool = @import("cpu/pool.zig");
 pub const kern = @import("cpu/kern.zig");
+pub const kern_bench = @import("cpu/kern_bench.zig");
 pub const sys_os = @import("sys/os.zig");
 pub const gpu = @import("gpu/hal.zig");
 pub const gpu_pool = @import("gpu/pool.zig");

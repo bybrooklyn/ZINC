@@ -194,9 +194,11 @@ fn run(init: std.process.Init) !u8 {
         if (args.len > 2 and std.mem.eql(u8, args[2], "dma")) return zinc.dma_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "mtp")) return zinc.mtp_bench.run(io, init.gpa, stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "vram")) return zinc.vram_bench.run(init.gpa, stdout);
-        try zinc.bp2.runBench(arena, stdout);
-        try zinc.bp3.runBench(arena, stdout);
-        try zinc.q4.runBench(arena, stdout);
+        if (@import("builtin").cpu.arch == .aarch64) try zinc.kern_bench.run(arena, stdout) else { // the x86 kernels' benches
+            try zinc.bp2.runBench(arena, stdout);
+            try zinc.bp3.runBench(arena, stdout);
+            try zinc.q4.runBench(arena, stdout);
+        }
         try zinc.barrier.runBench(stdout, 8);
         return 0;
     }
