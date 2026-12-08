@@ -33,6 +33,18 @@ pub const Options = struct {
     root: []const u8 = "", // fake /proc (tests)
     psi_trigger: bool = true,
     period_ms: u32 = 2000,
+    /// Adaptive VRAM (engine/xadapt.zig), polled every vram_ms between the RAM ticks.
+    vram_adapt: ?VramHook = null,
+    vram_ms: u32 = 250,
+};
+
+/// decide: read free VRAM, set a budget; apply: work toward it while no request runs
+/// (bounded; true if more is left); json: its state for /health.
+pub const VramHook = struct {
+    ctx: *anyopaque,
+    decide: *const fn (*anyopaque, now_ms: u64) void,
+    apply: *const fn (*anyopaque) bool,
+    json: *const fn (*anyopaque, std.mem.Allocator) anyerror![]u8,
 };
 
 const Snap = struct {
@@ -139,11 +151,24 @@ pub const Governor = struct {
 
     fn loop(g: *Governor) void {
         _ = prio.set(.helper); // not SCHED_IDLE: it must run when the desktop is busy
+        var last: u64 = 0;
         while (!g.stop.load(.acquire)) {
             const fired = g.wait();
             if (g.stop.load(.acquire) or shutdown.requested()) break;
-            g.tick(fired, nowMs());
+            const now = nowMs();
+            if (g.o.vram_adapt) |h| g.vramTick(h, now);
+            if (!fired and now -| last < g.o.period_ms) continue;
+            last = now;
+            g.tick(fired, now);
         }
+    }
+
+    /// The VRAM budget's poll; between requests the governor applies it (gate held).
+    pub fn vramTick(g: *Governor, h: VramHook, now: u64) void {
+        h.decide(h.ctx, now);
+        if (!g.tryGate()) return; // a request runs: its steps apply it
+        defer g.gate.store(0, .release);
+        _ = h.apply(h.ctx);
     }
 
     /// Sleep a period, or less if the PSI trigger fires; whether it fired.
@@ -153,7 +178,8 @@ pub const Governor = struct {
             .{ .fd = g.psi_fd orelse -1, .events = std.posix.POLL.PRI, .revents = 0 },
             .{ .fd = shutdown.fd(), .events = std.posix.POLL.IN, .revents = 0 },
         };
-        const n = std.posix.poll(&pfd, @intCast(g.o.period_ms)) catch 0;
+        const ms = if (g.o.vram_adapt != null) @min(g.o.period_ms, g.o.vram_ms) else g.o.period_ms;
+        const n = std.posix.poll(&pfd, @intCast(ms)) catch 0;
         return n > 0 and pfd[0].revents & std.posix.POLL.PRI != 0;
     }
 
@@ -221,11 +247,13 @@ pub const Governor = struct {
         const ple_ways = if (g.o.caches.len > 0) g.o.caches[0].live.load(.monotonic) else 0;
         var vbuf: [96]u8 = undefined;
         const vram = if (s.vram) |v| try std.fmt.bufPrint(&vbuf, "{d},\"vram_level\":\"{s}\"", .{ v, @tagName(g.vramLevel(v)) }) else "null";
-        return std.fmt.allocPrint(alloc, "{{\"level\":\"{s}\",\"raw\":{d},\"rung\":{d},\"rungs\":{d},\"shrinks\":{d},\"grows\":{d},\"mem_available\":{d},\"mem_total\":{d},\"swap_free\":{d},\"psi_some10\":{d:.2},\"psi_full10\":{d:.2},\"psi_trigger\":{},\"psi_events\":{d},\"swapin_per_s\":{d:.0},\"swapout_per_s\":{d:.0},\"majflt_per_s\":{d:.0},\"cgroup_high\":{d},\"cgroup_max\":{d},\"ple_ways\":{d},\"experts\":\"{s}\",\"idle_s\":{d},\"vram_free\":{s}}}", .{
+        const va = if (g.o.vram_adapt) |h| try h.json(h.ctx, alloc) else try alloc.dupe(u8, "null");
+        defer alloc.free(va);
+        return std.fmt.allocPrint(alloc, "{{\"level\":\"{s}\",\"raw\":{d},\"rung\":{d},\"rungs\":{d},\"shrinks\":{d},\"grows\":{d},\"mem_available\":{d},\"mem_total\":{d},\"swap_free\":{d},\"psi_some10\":{d:.2},\"psi_full10\":{d:.2},\"psi_trigger\":{},\"psi_events\":{d},\"swapin_per_s\":{d:.0},\"swapout_per_s\":{d:.0},\"majflt_per_s\":{d:.0},\"cgroup_high\":{d},\"cgroup_max\":{d},\"ple_ways\":{d},\"experts\":\"{s}\",\"idle_s\":{d},\"vram_free\":{s},\"vram_adapt\":{s}}}", .{
             @tagName(g.lad.level), s.raw,         g.lad.rung,                                        g.lad.rungs,  g.shrinks,    g.grows,
             s.r.mem.avail,         s.r.mem.total, s.r.mem.swap_free,                                 s.r.p.some10, s.r.p.full10, g.psi_fd != null,
             s.triggers,            s.x.swapin,    s.x.swapout,                                       s.x.majflt,   s.r.ev.high,  s.r.ev.max,
-            ple_ways,              xs,            (nowMs() -| g.idle_since.load(.monotonic)) / 1000, vram,
+            ple_ways,              xs,            (nowMs() -| g.idle_since.load(.monotonic)) / 1000, vram,         va,
         });
     }
 };

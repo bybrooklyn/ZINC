@@ -171,3 +171,37 @@ test "governor: a cgroup floor is lowered when idle under pressure, set again on
     try t.expectEqual(@as(u64, 5000), cg.floor());
     g.leave();
 }
+
+test "governor: the VRAM hook decides every poll and applies only between requests" {
+    const H = struct {
+        decided: u32 = 0,
+        applied: u32 = 0,
+        fn decide(p: *anyopaque, _: u64) void {
+            const h: *@This() = @ptrCast(@alignCast(p));
+            h.decided += 1;
+        }
+        fn apply(p: *anyopaque) bool {
+            const h: *@This() = @ptrCast(@alignCast(p));
+            h.applied += 1;
+            return false;
+        }
+        fn json(_: *anyopaque, a: std.mem.Allocator) anyerror![]u8 {
+            return a.dupe(u8, "{\"slabs\":3}");
+        }
+    };
+    var h: H = .{};
+    var g = gov.Governor.init(t.io, .{ .psi_trigger = false, .root = "/nonexistent", .vram_adapt = .{ .ctx = &h, .decide = H.decide, .apply = H.apply, .json = H.json } });
+    defer g.deinit();
+    const hook = g.o.vram_adapt.?;
+    g.vramTick(hook, 1);
+    try t.expect(h.decided == 1 and h.applied == 1);
+    g.enter(); // a request runs: decided, not applied (its steps apply it)
+    g.vramTick(hook, 2);
+    try t.expect(h.decided == 2 and h.applied == 1);
+    g.leave();
+    g.vramTick(hook, 3);
+    try t.expectEqual(@as(u32, 2), h.applied);
+    const j = try g.json(t.allocator);
+    defer t.allocator.free(j);
+    try t.expect(std.mem.indexOf(u8, j, "\"vram_adapt\":{\"slabs\":3}") != null);
+}
