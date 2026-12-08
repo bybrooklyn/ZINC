@@ -31,6 +31,7 @@ pub const Idle = struct {
     /// First in a release (gate held): drop what page-locks the experts copy (serve: the
     /// prefill streamer, Dev.dropXpf), or the remap frees nothing and the refill doubles it.
     unpin: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque) void } = null,
+    cancel: std.atomic.Value(bool) = .init(false), // stops the filler between chunks
 
     /// Give memory back (the caller holds the governor's gate: no request runs).
     pub fn release(i: *Idle, to: State) void {
@@ -57,7 +58,7 @@ pub const Idle = struct {
         }
         if (xtier.current) |t| {
             const b = experts(t);
-            if (to == .paused) dropCache(b) else i.filler = std.Thread.spawn(.{}, fill, .{b}) catch null;
+            if (to == .paused) dropCache(b) else i.filler = std.Thread.spawn(.{}, fill, .{ b, &i.cancel }) catch null;
         }
         i.release_ms = @as(f64, @floatFromInt(os.monoNs() - t0)) / 1e6;
         i.state.store(to, .release);
@@ -85,8 +86,10 @@ pub const Idle = struct {
     }
 
     fn join(i: *Idle) void {
+        i.cancel.store(true, .release); // a wake must not wait for 13 GiB of readahead
         if (i.filler) |f| f.join();
         i.filler = null;
+        i.cancel.store(false, .release);
     }
 
     pub fn deinit(i: *Idle) void {
@@ -130,11 +133,21 @@ fn experts(t: *const xtier.Tiers) []const u8 {
 }
 
 /// Read the experts' file pages in at idle priority (clean cache the kernel can take).
-fn fill(b: []const u8) void {
+fn fill(b: []const u8, cancel: *const std.atomic.Value(bool)) void {
     if (!os.linux) return;
     _ = @import("prio.zig").set(.background);
     const f = filemap.lookup(@intFromPtr(b.ptr)) orelse return;
-    _ = readahead(f.fd, @intCast(f.off), b.len);
+    fillRange(f.fd, @intCast(f.off), b.len, cancel);
+}
+
+/// readahead in chunks: one call over the whole span is capped by the kernel (a couple of
+/// MB per call), and only chunks can be cancelled.
+pub fn fillRange(fd: c_int, off: i64, len: usize, cancel: *const std.atomic.Value(bool)) void {
+    const chunk = 8 << 20;
+    var at: usize = 0;
+    while (at < len and !cancel.load(.acquire)) : (at += chunk) {
+        if (readahead(fd, off + @as(i64, @intCast(at)), @min(chunk, len - at)) < 0) return;
+    }
 }
 
 fn dropCache(b: []const u8) void {
@@ -147,4 +160,38 @@ extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_i
 fn readahead(fd: c_int, off: i64, len: usize) isize {
     if (!os.linux) return 0;
     return @bitCast(std.os.linux.syscall3(.readahead, @bitCast(@as(isize, fd)), @bitCast(off), len));
+}
+
+fn sleepMs(ms: u64) void {
+    var ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(ms * std.time.ns_per_ms) };
+    _ = std.c.nanosleep(&ts, &ts);
+}
+
+test "fill: chunked readahead brings a 64 MB file into the page cache, and cancel stops it" {
+    if (!os.linux) return error.SkipZigTest;
+    const t = std.testing;
+    const dio = @import("../sys/dio.zig");
+    const pages = (64 << 20) / dio.page;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = dio.testFile(".zig-cache", "idle-fill.bin", pages, &pb) catch return error.SkipZigTest;
+    defer _ = std.c.unlink(path);
+    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY });
+    try t.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    _ = std.c.fsync(fd);
+    _ = posix_fadvise(fd, 0, 0, 4);
+    var cancel: std.atomic.Value(bool) = .init(true); // cancelled before it starts: nothing read
+    fillRange(fd, 0, pages * dio.page, &cancel);
+    sleepMs(200);
+    try t.expect(dio.cachedPages(fd, 0, pages * dio.page) < pages / 10);
+    cancel.store(false, .release);
+    fillRange(fd, 0, pages * dio.page, &cancel);
+    var got: usize = 0;
+    for (0..100) |_| { // readahead is asynchronous: up to 5 s
+        got = dio.cachedPages(fd, 0, pages * dio.page);
+        if (got * 10 >= pages * 9) break;
+        sleepMs(50);
+    }
+    try t.expect(got * 10 >= pages * 9);
+    _ = posix_fadvise(fd, 0, 0, 4);
 }
