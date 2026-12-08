@@ -198,7 +198,7 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
     const kb = 512;
     const kvd = c.num_kv_heads * c.head_dim;
     const qd = c.num_heads * c.head_dim;
-    try out.writeAll("  a layer's chunk attention: CPU select + attend (GPU attend):\n");
+    try out.writeAll("  a layer's chunk attention: CPU select + attend (GPU attend, K/V resent):\n");
     for ([_]usize{ 4096, 32768 }) |p0| {
         try out.print("    context {d:>5}:", .{p0});
         const nmax = std.mem.max(usize, ns);
@@ -261,7 +261,16 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
                     if (i > 0) t_gpu = @min(t_gpu, B.elapsedMs(e0, e1));
                 }
             }
-            try out.print(" {d} tokens {d:.1} + {d:.1} ({d:.2})", .{ n, t_sel, t_att, t_gpu });
+            // the context's K/V sent again, as each slice did before it was kept (pf_attn take)
+            var t_up: f64 = 0;
+            if (pa) |x| {
+                x.have[0] = 0;
+                const t0 = Gpu.now();
+                try x.run(0, &as, p0, n, q, sel, od);
+                try B.syncStream(gpu.?.stream);
+                t_up = ms(t0) - t_gpu;
+            }
+            try out.print(" {d} tokens {d:.1} + {d:.1} ({d:.2}, K/V resent +{d:.1})", .{ n, t_sel, t_att, t_gpu, t_up });
             try out.flush();
         }
         try out.writeAll("\n");
