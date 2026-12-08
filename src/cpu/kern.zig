@@ -35,12 +35,17 @@ pub const Table = struct {
 
 pub const scalar: Table = .{ .isa = .scalar, .bp2 = xmat.zinc_gemv_bp2g_oracle, .bp3 = bp3.quarry_gemv_bp3_oracle, .q4 = q4.zinc_gemv_q4_oracle, .q8 = xmat.zinc_gemv_q8_oracle };
 
-const x86 = struct {
-    extern "c" fn zinc_gemv_bp2g_avx512(*const bp2.Bp2Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
+pub const x86 = struct {
+    pub extern "c" fn zinc_gemv_bp2g_avx512(*const bp2.Bp2Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
     extern "c" fn zinc_gemv_q8_avx512(*const Q8Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
     extern "c" fn zinc_gemm_q8(*const Q8Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     extern "c" fn zinc_gemm_bp3(*const bp3.Bp3Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     extern "c" fn zinc_gemm_q4(*const q4.Q4Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
+    // Zen 5 .S (gemv_q4_zen5.S, gemm_zen5.S); the C above stays their oracle
+    pub extern "c" fn zinc_gemv_q4_zen5(*const q4.Q4Matrix, [*]const i8, [*]const i32, [*]const f32, [*]f32) void;
+    pub extern "c" fn zinc_gemm_q4_zen5(*const q4.Q4Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
+    pub extern "c" fn zinc_gemm_bp2_zen5(*const bp2.Bp2Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
+    pub extern "c" fn zinc_gemm_bp3_zen5(*const bp3.Bp3Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     fn bp3Best(m: *const bp3.Bp3Matrix, a: [*]const i8, s: [*]const i32, c: [*]const f32, y: [*]f32) callconv(.c) void {
         bp3.gemvBest(m, a, s, c, y);
     }
@@ -49,6 +54,7 @@ const x86 = struct {
     }
     // the batched BP3/Q4 kernels need what the build assumed before (xmat.gemm_ok)
     const gemm_ok = has(.avx512f) and has(.avx512bw) and has(.avx512vnni) and has(.gfni) and has(.f16c);
+    pub const zen5 = gemm_ok and has(.avx512vl) and has(.avx512vbmi) and has(.bmi2);
     const table: Table = .{
         .isa = .x86,
         .bp2 = zinc_gemv_bp2g_avx512, // each falls back to its oracle without AVX-512
@@ -128,4 +134,5 @@ pub fn use(t: *const Table) void {
 
 test {
     _ = @import("kern_test.zig");
+    _ = @import("zen5_test.zig");
 }

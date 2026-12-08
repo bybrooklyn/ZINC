@@ -60,6 +60,8 @@ pub fn build(b: *std.Build) void {
     if (target.result.cpu.arch == .x86_64) {
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp2_zen5.S"));
         lib.addAssemblyFile(b.path("src/cpu/gemv_bp3_zen5.S"));
+        lib.addAssemblyFile(b.path("src/cpu/gemv_q4_zen5.S"));
+        lib.addAssemblyFile(b.path("src/cpu/gemm_zen5.S"));
     }
     const uipack_tests = addUi(b, lib);
 
