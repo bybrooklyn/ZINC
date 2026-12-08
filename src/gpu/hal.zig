@@ -89,6 +89,8 @@ pub const Header = struct { name: [*:0]const u8, text: [*:0]const u8 };
 
 /// Called when an allocation is refused, with its size; true: VRAM was given back, retry.
 pub var oom_hook: ?*const fn (bytes: usize) bool = null;
+/// Tests: allocations of more bytes than this are refused (VRAM short, on any GPU).
+pub var refuse_above: ?usize = null;
 
 /// Apple GPUs run the Metal HAL (metal.zig); elsewhere CUDA or Vulkan, picked at init.
 pub const metal = @import("builtin").os.tag.isDarwin();
@@ -319,6 +321,7 @@ const Cuda = struct {
     }
     /// On a refusal `oom_hook` may give VRAM back (xadapt.zig); then one retry.
     pub fn alloc(bytes: usize) !DevPtr {
+        if (refuse_above) |r| if (bytes > r) return error.GpuOom;
         const p = c("buf_alloc")(bytes);
         if (p != 0) return p;
         if (oom_hook) |h| if (h(bytes)) {
