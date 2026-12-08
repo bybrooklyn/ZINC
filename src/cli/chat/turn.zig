@@ -33,6 +33,9 @@ pub const Stats = struct {
     limit: usize = 0,
     interrupted: bool = false,
     truncated: bool = false,
+    ttft_ns: u64 = 0, // request in to first token (0: unknown)
+    drafted: u64 = 0, // MTP / lookup drafts proposed and accepted this reply
+    accepted: u64 = 0,
 
     pub fn tokPerS(s: Stats) f64 {
         if (s.tokens < 2 or s.decode_ns == 0) return 0;
@@ -134,6 +137,7 @@ pub const Engine = struct {
         errdefer g.out.deinit(e.gpa);
         errdefer g.think.deinit(e.gpa);
         var usage: engine.Session.GenerationUsage = .{};
+        const spec0 = s.spec_stats;
         s.generation_usage = &usage;
         defer s.generation_usage = null;
         const im_end = e.tok.special_to_id.get("<|im_end|>");
@@ -159,6 +163,9 @@ pub const Engine = struct {
             .limit = s.max_context,
             .interrupted = g.stopped,
             .truncated = s.truncated and !g.stopped,
+            .ttft_ns = usage.ttftNs() orelse 0,
+            .drafted = s.spec_stats.drafted -| spec0.drafted,
+            .accepted = s.spec_stats.accepted -| spec0.accepted,
         };
         g.out.shrinkRetainingCapacity(text.completePrefix(g.out.items).len);
         g.think.shrinkRetainingCapacity(text.completePrefix(g.think.items).len);
