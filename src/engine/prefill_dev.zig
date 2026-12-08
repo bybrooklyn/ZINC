@@ -472,11 +472,12 @@ fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *pre
     pp.mark(.xsum);
 }
 
-/// Tokens a chunk: ZINC_PREFILL_CHUNK, else the caller's, raised to 1024, 2048 or 4096 for a
-/// long prompt whose experts stream to the GPU when VRAM holds the bigger buffers beside
-/// the ring and attention's K/V. A layer's expert copy (~13 ms) costs the same whatever
+/// Tokens a chunk: ZINC_PREFILL_CHUNK, else the caller's, raised (768 to 4096) for a long
+/// prompt whose experts stream to the GPU when VRAM holds the bigger buffers beside a
+/// layer's ring and attention's K/V. A layer's expert copy (~13 ms) costs the same whatever
 /// the chunk's length, so bigger chunks pay it fewer times (zn bench prefill: CPU experts
-/// also drop from 24 to 17 us a token at 512 -> 2048).
+/// also drop from 24 to 17 us a token at 512 -> 2048). Beside a bf16 trunk on 8 GB
+/// (~1.3 GB left) that fits ~1024 with a layer of ring; 2 layers and 600 MB fit none.
 fn chunkFor(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize) usize {
     if (std.c.getenv("ZINC_PREFILL_CHUNK")) |v| return @max(1, std.fmt.parseInt(usize, std.mem.span(v), 10) catch per);
     if (per < 256 or n_tok <= per or d.xpf_off or st.calib != null or st.collect != null or st.weight_probe != null or st.bf16_experts) return per;
@@ -489,14 +490,15 @@ fn chunkFor(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize
     // streamer work buffers and the GEMM's int8 inputs, a token
     const tok = buf + H + H / 16 + c.top_k * (9 * I + I / 16 + 4 * H + 16) + 2 * H * c.hc_count;
     const expert = 2 * I / 8 * (H / 128) * 384 + 2 * I * (H / 128) * 2 + H / 8 * (I / 128) * 512 + H * (I / 128) * 2;
-    const ring = 2 * c.num_experts * expert; // two layers
+    const ring = c.num_experts * expert; // a layer: the streamer's least (xpf min_r)
     var n_attn: usize = 0;
     for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
-    const kv = PfAttn.bytes(c, n_attn, st.pos + n_tok + st.pf_ahead, 0);
     const held = if (d.pfa) |x| PfAttn.bytes(c, n_attn, x.cap, x.n_cap) else 0;
     const free = d.gpu.freeVram() + d.pf.cap * buf + held;
-    for ([_]usize{ 4096, 2048, 1024 }) |cand| {
-        if (cand > per and cand * tok + ring + kv + (600 << 20) <= free) return @min(cand, n_tok);
+    for ([_]usize{ 4096, 3072, 2048, 1536, 1024, 768 }) |cand| {
+        const kv = PfAttn.bytes(c, n_attn, st.pos + n_tok + st.pf_ahead, cand);
+        // (the streamer and attention each leave 300 MB free; 50 MB of slack)
+        if (cand > per and cand * tok + ring + kv + (350 << 20) <= free) return @min(cand, n_tok);
     }
     return per;
 }
