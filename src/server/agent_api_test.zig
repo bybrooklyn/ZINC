@@ -72,7 +72,7 @@ test "server tools on /v1/messages and /v1/responses: blocks, items, limits, ref
     try testing.expect(has(s, "\"partial_json\":\"{\\\"query\\\":\\\"zig\\\"}\""));
     try testing.expect(has(s, "\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_t"));
     try testing.expect(has(s, "\"type\":\"web_search_result\",\"url\":\"https://ziglang.org/\",\"title\":\"filtered\",\"encrypted_content\":\"zinc:"));
-    try testing.expect(has(s, "\"server_tool_use\":{\"web_search_requests\":1"));
+    try testing.expect(has(s, "\"server_tool_use\":{\"web_search_requests\":") and !has(s, "\"web_search_requests\":0")); // the tiny model may search twice
     try testing.expect(!has(s, "\"type\":\"tool_use\""));
 
     // max_uses 0: the call is answered with the error, not run

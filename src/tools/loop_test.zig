@@ -170,19 +170,6 @@ test "auto mode: an MCP tool runs without asking, before and after untrusted con
     try reg.add(.{ .name = "mcp__s__t", .description = "m", .schema = "{}", .untrusted = true, .call = Echo.call });
     const tenv: tool.Env = .{};
     const mcp = "<tool_call>\n<function=mcp__s__t>\n</function>\n</tool_call>";
-    const Allow = struct {
-        log: Events,
-        fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
-            const d: *@This() = @ptrCast(@alignCast(ctx));
-            try Events.f(&d.log, ev);
-        }
-        fn tick(ctx: *anyopaque) anyerror!void {
-            const d: *@This() = @ptrCast(@alignCast(ctx));
-            const key = "tool_approval\",\"id\":\"";
-            const at = std.mem.lastIndexOf(u8, d.log.log.items, key) orelse return;
-            _ = approvals.decide(std.mem.sliceTo(d.log.log.items[at + key.len ..], '"'), null, .allow);
-        }
-    };
     // the MCP call before anything untrusted runs at once
     var s1: Script = .{ .tok = &tok, .replies = &.{ mcp, "done" } };
     var d1: Allow = .{ .log = .{ .a = a } };

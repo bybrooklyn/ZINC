@@ -31,7 +31,7 @@ pub const Log = struct {
     }
 };
 
-pub const body = "{\"chat_template_kwargs\":{\"enable_thinking\":false},\"seed\":3,\"max_tokens\":40,\"tool_choice\":\"required\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+pub const body = "{\"chat_template_kwargs\":{\"enable_thinking\":false},\"seed\":3,\"max_tokens\":400,\"tool_choice\":\"required\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
 
 fn turn(cfg: http.ServerConfig, tok: anytype) !void {
     var log: Log = .{};
@@ -67,14 +67,14 @@ test "the tool loop appends only: reuse covers each step's history (session and 
     {
         var session = try engine.Session.init(alloc, &model, null);
         defer session.deinit();
-        try turn(.{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = 40, .tools = &rt }, &tok);
+        try turn(.{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400, .tools = &rt }, &tok);
     }
     var slots = try Slots.init(alloc, &model, .{ .max_context = 4096 }, 2, std.math.maxInt(usize));
     defer slots.deinit();
     const s = try Scheduler.create(alloc, testing.io, &slots, .{});
     defer s.destroy();
     try s.start();
-    try turn(.{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 40, .tools = &rt, .queue_timeout_ms = 30_000 }, &tok);
+    try turn(.{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 400, .tools = &rt, .queue_timeout_ms = 30_000 }, &tok);
 }
 
 var gate_block: std.atomic.Value(bool) = .init(false);
@@ -117,7 +117,7 @@ test "a turn waiting on a tool keeps its slot while another turn runs" {
     const s = try Scheduler.create(alloc, testing.io, &slots, .{});
     defer s.destroy();
     try s.start();
-    const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 40, .tools = &rt, .queue_timeout_ms = 30_000 };
+    const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 400, .tools = &rt, .queue_timeout_ms = 30_000 };
     gate_block.store(true, .release);
     var first: ?tools.loop.Outcome = null;
     var e1: ?anyerror = null;
@@ -126,7 +126,7 @@ test "a turn waiting on a tool keeps its slot while another turn runs" {
     // the second conversation shares the guard and tools prefix
     var second: ?tools.loop.Outcome = null;
     var e2: ?anyerror = null;
-    turnInto(cfg, "{\"chat_template_kwargs\":{\"enable_thinking\":false},\"seed\":4,\"max_tokens\":40,\"tool_choice\":\"required\",\"messages\":[{\"role\":\"user\",\"content\":\"other\"}]}", &second, &e2);
+    turnInto(cfg, "{\"chat_template_kwargs\":{\"enable_thinking\":false},\"seed\":4,\"max_tokens\":400,\"tool_choice\":\"required\",\"messages\":[{\"role\":\"user\",\"content\":\"other\"}]}", &second, &e2);
     gate_go.store(true, .release);
     t.join();
     if (e1) |e| return e;
