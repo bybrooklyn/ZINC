@@ -24,6 +24,7 @@ pub const Opts = struct {
     margin: f32 = 0, // lfu: a candidate must beat its layer's weakest slot by more
     min_count: f32 = 0, // lfu: ... and count at least this
     rebal: u32 = 0, // tokens between per-layer quota rebalances (shares); 0: fixed quotas
+    gu3: bool = false, // xcache: gate_up as compact BP3 rows (xcache.gu3For)
 
     /// Strata's adaptation (docs/research/strata-comparison.md section 1).
     pub fn strata(fills: usize) Opts {

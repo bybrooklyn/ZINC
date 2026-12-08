@@ -995,6 +995,63 @@ extern "C" __global__ void k_xc_mv(const unsigned char *pool, const unsigned *sl
     if (lane == 0) out[(size_t)i * rows + row] = s;
 }
 
+// Compact BP3 rows (xpack.rows3): per 32 weights 3 u32 bit planes (bit j: weight j), then
+// the row's f16 scales per 128; w = s * (code - zp).
+__device__ __forceinline__ size_t xcRow3(unsigned cols) { return ((size_t)cols / 32 * 12 + cols / 128 * 2 + 7) & ~(size_t)7; }
+
+// bits 0..3 of n as bytes 0..3 (0 or 1)
+__device__ __forceinline__ unsigned xcSpread4(unsigned n) {
+    unsigned v = (n & 15u) * 0x01010101u & 0x08040201u;
+    return ((v + 0x7f7f7f7fu) >> 7) & 0x01010101u;
+}
+
+// codes of weights s..s+3 of a 32-weight step, one a byte
+__device__ __forceinline__ int xcCodes4(unsigned p0, unsigned p1, unsigned p2, unsigned s) {
+    return (int)(xcSpread4(p0 >> s) | xcSpread4(p1 >> s) << 1 | xcSpread4(p2 >> s) << 2);
+}
+
+__device__ float xcPart3(const unsigned char *m, const signed char *xq, const float *xs, unsigned row, unsigned cols, float zp, unsigned t, unsigned n) {
+    const unsigned char *r = m + (size_t)row * xcRow3(cols);
+    const __half *sc = (const __half *)(r + cols / 32 * 12);
+    float acc = 0.f;
+    for (unsigned j = t; j < cols / 32; j += n) {
+        const unsigned *p = (const unsigned *)(r + 12 * j);
+        unsigned p0 = p[0], p1 = p[1], p2 = p[2];
+        int4 a = ((const int4 *)xq)[2 * j], b = ((const int4 *)xq)[2 * j + 1];
+        int d = __dp4a(xcCodes4(p0, p1, p2, 0), a.x, 0);
+        d = __dp4a(xcCodes4(p0, p1, p2, 4), a.y, d);
+        d = __dp4a(xcCodes4(p0, p1, p2, 8), a.z, d);
+        d = __dp4a(xcCodes4(p0, p1, p2, 12), a.w, d);
+        d = __dp4a(xcCodes4(p0, p1, p2, 16), b.x, d);
+        d = __dp4a(xcCodes4(p0, p1, p2, 20), b.y, d);
+        d = __dp4a(xcCodes4(p0, p1, p2, 24), b.z, d);
+        d = __dp4a(xcCodes4(p0, p1, p2, 28), b.w, d);
+        int sx = __dp4a(0x01010101, a.x, 0);
+        sx = __dp4a(0x01010101, a.y, sx);
+        sx = __dp4a(0x01010101, a.z, sx);
+        sx = __dp4a(0x01010101, a.w, sx);
+        sx = __dp4a(0x01010101, b.x, sx);
+        sx = __dp4a(0x01010101, b.y, sx);
+        sx = __dp4a(0x01010101, b.z, sx);
+        sx = __dp4a(0x01010101, b.w, sx);
+        acc += __half2float(sc[j / 4]) * xs[j / 2] * ((float)d - zp * (float)sx);
+    }
+    return acc;
+}
+
+// k_xc_mv over compact BP3 rows (gate_up with xcache.gu3).
+extern "C" __global__ void k_xc_mv3(const unsigned char *pool, const unsigned *slots, const unsigned *count,
+                                    unsigned long long slot_bytes, unsigned long long moff, const signed char *xq,
+                                    const float *xs, unsigned long long xstride, float *out, unsigned rows, unsigned cols, float zp) {
+    unsigned i = blockIdx.y;
+    if (i >= count[0]) return;
+    unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const unsigned char *m = pool + (size_t)slots[i] * slot_bytes + moff;
+    float s = warpSum(xcPart3(m, xq + i * xstride, xs + i * (xstride / 64), row, cols, zp, lane, 32));
+    if (lane == 0) out[(size_t)i * rows + row] = s;
+}
+
 // act = silu(gate) * up per hit, quantized to int8 per 64 (one warp per group of 64).
 extern "C" __global__ void k_xc_act(const float *gu, const unsigned *count, signed char *aq, float *as, unsigned I) {
     unsigned i = blockIdx.y;
