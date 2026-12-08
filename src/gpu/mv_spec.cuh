@@ -37,7 +37,7 @@ template <unsigned T, unsigned R> __device__ __forceinline__ void rowSums(float 
 // sums it. mvs: RW = 1, n = 1; mms (skinny rounds): RW and R by the registers they take.
 // L: 16-byte x loads a weight load.
 __host__ __device__ constexpr unsigned clampU(unsigned v, unsigned hi) { return v < 1 ? 1 : v > hi ? hi : v; }
-template <unsigned N> __host__ __device__ constexpr unsigned skinnyRW() { return clampU(8 / N, 4); }
+template <unsigned N, unsigned T> __host__ __device__ constexpr unsigned skinnyRW() { return T > 32 ? clampU(4 / N, 4) : clampU(16 / N, 8); }
 
 template <unsigned T, unsigned N, unsigned L, unsigned RW, class F> __device__ __forceinline__ void rowsOut(float *y, unsigned rows, unsigned row0, unsigned n, F part) {
     constexpr unsigned R = clampU(32 / (N * L), RW > 2 ? 8 / RW : 4);
@@ -188,7 +188,7 @@ template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void m
     }                                                                                                                     \
     extern "C" __global__ void __launch_bounds__(256) mms_q8g_##C##_##T(const unsigned char *w, const float *x, float *y, \
                                                                         unsigned rows, unsigned n) {                      \
-        mvsQ8G<C, T, skinnyRW<C / 16 / T>()>(w, x, y, rows, n);                                                           \
+        mvsQ8G<C, T, skinnyRW<C / 16 / T, T>()>(w, x, y, rows, n);                                                           \
     }
 #define MVS_B(C, T)                                                                                                       \
     extern "C" __global__ void __launch_bounds__(256) mvs_bf16_##C##_##T(const void *w, const float *x, float *y,        \

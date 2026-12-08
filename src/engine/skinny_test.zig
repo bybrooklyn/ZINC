@@ -33,7 +33,7 @@ fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, up: Up, rows: usize, 
             try gpu.upload(m);
         },
     }
-    const n_max = 17;
+    const n_max = gpu_zig.skinny_max;
     const xh = try a.alloc(f32, n_max * cols);
     for (xh) |*v| v.* = rnd.floatNorm(f32);
     const X = try gpu.allocF32(n_max * cols);
@@ -56,6 +56,43 @@ fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, up: Up, rows: usize, 
         try gpu.mmDev(m, n, X, Y);
         try gpu.get(got[0 .. n * rows], Y);
         try testing.expectEqualSlices(f32, want[0 .. n * rows], got[0 .. n * rows]);
+    }
+}
+
+/// The shared expert's gate and up (512 rows each, 1024 together: a warp a row, not a block).
+fn group(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random) !void {
+    const rows = 512;
+    const cols = 2048;
+    var ms: [2]Mat = undefined;
+    for (&ms) |*m| {
+        const raw = try a.alloc(u16, rows * cols);
+        for (raw) |*v| v.* = sf.f32ToBf16(rnd.floatNorm(f32));
+        m.* = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+    }
+    try gpu.uploadQ8Many(&ms);
+    const n = 3;
+    const xh = try a.alloc(f32, n * cols);
+    for (xh) |*v| v.* = rnd.floatNorm(f32);
+    const X = try gpu.allocF32(n * cols);
+    defer gpu.freeDev(X);
+    const x1 = try gpu.allocF32(cols);
+    defer gpu.freeDev(x1);
+    const Y = try gpu.allocF32(n * 2 * rows);
+    defer gpu.freeDev(Y);
+    defer gpu.dropSlots();
+    try gpu.put(X, xh);
+    const want = try a.alloc(f32, n * 2 * rows);
+    for (0..n) |t| {
+        try gpu.copy(x1, X + t * cols * 4, cols);
+        try gpu.quantX(x1, cols);
+        try gpu.mvDevMany(&ms, x1, Y + t * 2 * rows * 4);
+    }
+    try gpu.get(want, Y);
+    const got = try a.alloc(f32, n * rows);
+    for (ms, 0..) |m, k| {
+        try gpu.mmDev(m, n, X, Y);
+        try gpu.get(got, Y);
+        for (0..n) |t| try testing.expectEqualSlices(f32, want[(t * 2 + k) * rows ..][0..rows], got[t * rows ..][0..rows]);
     }
 }
 
@@ -83,6 +120,9 @@ test "skinny multiplies: each row's floats are the one-row matvec's, every forma
     for ([_]usize{ 1, 17, 36 }) |cols| for ([_]Up{ .bf16, .f16, .f32 }) |up| {
         try check(gpu, arena.allocator(), prng.random(), up, 5, cols);
     };
+    // a group (the step runs it whole): each member alone in a round sums as the group
+    gpu.spec.model = &descr.qwen4_35b_a3b;
+    try group(gpu, arena.allocator(), prng.random());
     gpu.act8 = false; // int8 weights with float x
     try check(gpu, arena.allocator(), prng.random(), .q8, 300, 2048);
     try testing.expect(!gpu.failed);

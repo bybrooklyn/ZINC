@@ -172,7 +172,7 @@ fn kernels(gpa: std.mem.Allocator, gpu: *Gpu, calls: []const Call, ins: []const 
     }
 }
 
-/// Each distinct call alone: us a call (20 queued, median of 9) at 1, 2, 4, 8, 16 rows.
+/// Each distinct call alone: us a call (20 queued, best of 9: the GPU may be shared) at 1, 2, 4, 8, 16 rows.
 fn shapes(gpu: *Gpu, calls: []const Call, ins: []const hal.DevPtr, y: hal.DevPtr, out: *std.Io.Writer) !void {
     gpu.graphs_on = false;
     var one: [1]f32 = undefined;
@@ -199,9 +199,9 @@ fn shapes(gpu: *Gpu, calls: []const Call, ins: []const hal.DevPtr, y: hal.DevPtr
         var base: f64 = 0;
         for (&t, 0..) |*x, ni| {
             std.mem.sort(f64, x, {}, std.sort.asc(f64));
-            if (ni == 0) base = x[4];
-            try out.print(" {d:>6.1}", .{x[4]});
-            if (ni > 0) try out.print(" ({d:.2})", .{x[4] / base});
+            if (ni == 0) base = x[0];
+            try out.print(" {d:>6.1}", .{x[0]});
+            if (ni > 0) try out.print(" ({d:.2})", .{x[0] / base});
         }
         try out.writeAll("\n");
     }

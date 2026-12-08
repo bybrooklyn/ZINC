@@ -24,7 +24,7 @@ pub var tc_calls: usize = 0; // tests check the path ran
 pub var tc80_calls: usize = 0;
 /// Up to this many rows of X run the skinny kernels (rounds); ZINC_NO_SKINNY=1: the
 /// batched ones (A/B).
-pub const skinny_max = 32;
+pub const skinny_max = 16;
 pub var skinny_off = false;
 
 /// Weights copied to VRAM, and one-token matvecs over them.
@@ -127,9 +127,9 @@ pub const Gpu = struct {
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
-    const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, gl: u8 = 6, fact: bool = false, host_row: usize = 0, dev_row: usize = 0, owned: bool = true };
+    const Region = struct { host: usize, len: usize, dev: hal.DevPtr, q8: bool = false, gl: u8 = 6, fact: bool = false, host_row: usize = 0, dev_row: usize = 0, owned: bool = true, group_rows: u32 = 0 };
     /// fact: int8 weights read with float activations (never the dp4a kernels).
-    pub const Hit = struct { dev: hal.DevPtr, q8: bool, gl: u8 = 6, fact: bool = false };
+    pub const Hit = struct { dev: hal.DevPtr, q8: bool, gl: u8 = 6, fact: bool = false, group_rows: u32 = 0 };
     const Seg = struct { exec: ?*anyopaque = null, sig: u64 = 0 };
     pub const XSlot = struct { src: hal.DevPtr, cols: usize, xq: hal.DevPtr, xs: hal.DevPtr };
     const max_params = 20;
@@ -376,7 +376,7 @@ pub const Gpu = struct {
         try B.syncStream(self.stream);
         var off: usize = 0;
         for (ms, 0..) |m, i| {
-            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + off * rb, .q8 = true, .gl = gl, .fact = fact, .host_row = m.rowBytes(), .dev_row = rb, .owned = i == 0 }) catch unreachable;
+            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + off * rb, .q8 = true, .gl = gl, .fact = fact, .host_row = m.rowBytes(), .dev_row = rb, .owned = i == 0, .group_rows = @intCast(rows) }) catch unreachable;
             off += m.rows;
         }
         self.resident_bytes += buf.len;
@@ -385,6 +385,8 @@ pub const Gpu = struct {
     /// Float matrices of one encoding and width back to back in one buffer (as uploadQ8Many).
     pub fn uploadMany(self: *Gpu, ms: []const Mat) !void {
         for (ms) |m| if (m.enc != ms[0].enc or m.enc == .q8r64 or m.cols != ms[0].cols or self.find(m) != null) return error.CannotGroup;
+        var rows: usize = 0;
+        for (ms) |m| rows += m.rows;
         var hold: ?[]u8 = null;
         defer if (hold) |b| self.gpa.free(b);
         const buf = try tcache.rawBytes(self.gpa, self.cache, ms, &hold);
@@ -397,7 +399,7 @@ pub const Gpu = struct {
         try B.syncStream(self.stream);
         at = 0;
         for (ms, 0..) |m, i| {
-            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + at, .owned = i == 0 }) catch unreachable;
+            self.insertRegion(.{ .host = @intFromPtr(m.data.ptr), .len = m.data.len, .dev = dev + at, .owned = i == 0, .group_rows = @intCast(rows) }) catch unreachable;
             at += m.data.len;
         }
         self.resident_bytes += len;
@@ -454,10 +456,10 @@ pub const Gpu = struct {
         if (lo == 0) return null;
         const r = self.regions.items[lo - 1];
         if (p + m.data.len > r.host + r.len) return null;
-        if (!r.q8) return .{ .dev = r.dev + (p - r.host), .q8 = false };
+        if (!r.q8) return .{ .dev = r.dev + (p - r.host), .q8 = false, .group_rows = r.group_rows };
         // a row view: whole rows of the matrix, mapped by row index
         if ((p - r.host) % r.host_row != 0 or m.data.len % r.host_row != 0) return null;
-        return .{ .dev = r.dev + (p - r.host) / r.host_row * r.dev_row, .q8 = true, .gl = r.gl, .fact = r.fact };
+        return .{ .dev = r.dev + (p - r.host) / r.host_row * r.dev_row, .q8 = true, .gl = r.gl, .fact = r.fact, .group_rows = r.group_rows };
     }
     /// y = m x on the GPU when `m` is resident. False: the caller computes it.
     pub fn matvec(self: *Gpu, m: Mat, x: []const f32, y: []f32) bool {
@@ -851,7 +853,8 @@ pub const Gpu = struct {
     }
 
     /// Y = W X for a few rows of X (rounds): the weights read once, each row summed as
-    /// mvHit sums one (same kernel family and T), so a round's rows match plain steps'.
+    /// mvHit sums one. Kernel and T go by the upload group's rows (plain steps run each
+    /// group whole), so a round's rows match plain steps' bit for bit.
     fn skinny(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, n: usize, x: hal.DevPtr, y: hal.DevPtr, keep: bool) !void {
         var pw = w.dev;
         var px = x;
@@ -860,14 +863,15 @@ pub const Gpu = struct {
         var cols: u32 = @intCast(cols_n);
         var nn: u32 = @intCast(n);
         var gl: u32 = w.gl;
-        const warp = rows_n >= warp_rows_min;
+        const key = @max(rows_n, w.group_rows); // the step's shape
+        const warp = key >= warp_rows_min;
         const ggrid: [3]u32 = .{ if (warp) (rows + 7) / 8 else rows, (nn + 7) / 8, 1 };
         if (w.q8 and !w.fact and self.act8 and cols_n % 64 == 0) {
             try self.quantRows(x, cols_n, n, keep);
             var pq = self.bq;
             var ps = self.bs;
             if (prof.on) prof.shape(rows_n, cols_n);
-            if (try self.specMulti(.q8q8, rows_n, cols_n)) |k| {
+            if (try self.specMulti(.q8q8, key, cols_n)) |k| {
                 var p = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &nn };
                 const sh = spec.shapeMulti(.q8q8, rows_n, cols_n, k.t);
                 return self.launch(k.f, sh.grid, sh.block, 0, &p);
@@ -877,7 +881,7 @@ pub const Gpu = struct {
         }
         const sf: ?spec.Fmt = if (w.q8) (if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
         if (prof.on) prof.shape(rows_n, cols_n);
-        if (sf) |fmt| if (try self.specMulti(fmt, rows_n, cols_n)) |k| {
+        if (sf) |fmt| if (try self.specMulti(fmt, key, cols_n)) |k| {
             var p = [_]?*anyopaque{ &pw, &px, &py, &rows, &nn };
             const sh = spec.shapeMulti(fmt, rows_n, cols_n, k.t);
             return self.launch(k.f, sh.grid, sh.block, 0, &p);
