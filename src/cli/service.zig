@@ -42,7 +42,8 @@ pub fn unitText(w: *std.Io.Writer, o: Opts) !void {
     try w.writeAll("\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus=1 4\nTimeoutStopSec=30\n");
     // a floor for the experts' pages: it holds where the slices above grant one (zn doctor)
     const floor = resid.need(@import("../engine/placement.zig").qwen4.experts_file);
-    try w.print("MemoryMin={d}\nMemoryLow={d}\n\n[Install]\nWantedBy=default.target\n", .{ floor, floor });
+    // the unit's own cgroup takes the floor: never re-run into a scope outside it
+    try w.print("MemoryMin={d}\nMemoryLow={d}\nEnvironment=ZINC_NO_SCOPE=1\n\n[Install]\nWantedBy=default.target\n", .{ floor, floor });
 }
 
 fn systemctl(io: std.Io, a: std.mem.Allocator, args: []const []const u8) bool {
@@ -140,7 +141,7 @@ test "unit text: restart policy, journal, escaping" {
     try std.testing.expect(std.mem.indexOf(u8, t, "\nRestart=on-failure\n") != null);
     // no LimitMEMLOCK: past the user manager's hard limit systemd refuses to start the unit
     try std.testing.expect(std.mem.indexOf(u8, t, "LimitMEMLOCK") == null);
-    try std.testing.expect(std.mem.indexOf(u8, t, "\nMemoryMin=18221105152\nMemoryLow=18221105152\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "\nMemoryMin=18221105152\nMemoryLow=18221105152\nEnvironment=ZINC_NO_SCOPE=1\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "\nRestartPreventExitStatus=1 4\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "\nEnvironmentFile=-/h/.zinc/serve.env\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, t, "[Install]\nWantedBy=default.target\n"));
