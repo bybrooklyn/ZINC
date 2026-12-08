@@ -16,6 +16,9 @@ pub const Drafter = struct {
     /// A block drafter (DFlash2): accept reads the target's taps of the tokens (State.taps,
     /// taps.zig, its own), not the final streams, and a proposal costs the same at any depth.
     taps: bool = false,
+    /// The last proposal's confidences (each draft's probability under the drafter), one
+    /// a draft; the count written (spec_pick cuts low ones).
+    confidence: ?*const fn (ctx: *anyopaque, out: []f32) usize = null,
 };
 
 /// Each batch with drafts copies the recurrent state once. Rejection
@@ -57,6 +60,7 @@ pub fn treeAt(temperature: f32) bool {
 pub const Depth = struct {
     pub const max = 8;
     pub const sizes = 2 * max + 3; // rows of a two-branch round, + 1
+    pub const bins = 10;
     p: [max]f64 = @splat(0.5),
     pb: [max]f64 = @splat(0.5),
     ms: [sizes]f64 = @splat(0), // [rows], 0: not timed yet
@@ -68,6 +72,8 @@ pub const Depth = struct {
     /// proposal's, not a draft's.
     fixed_draft: bool = false,
     probe: bool = false, // the last pick went one deeper
+    cal: [bins]f64 = @splat(0.5), // acceptance by draft confidence (tenths), and its weight
+    cal_n: [bins]f64 = @splat(0),
     fit_rd: f64 = 0, // decayed sums: ms deviation x distinct deviation, distinct deviation^2
     fit_dd: f64 = 0,
     guessed: f64 = 0, // decayed sums of spec_pick's guesses and the distinct that came
@@ -78,6 +84,25 @@ pub const Depth = struct {
 
     pub fn observe(d: *Depth, accepted: usize, drafted: usize) void {
         update(&d.p, accepted, drafted);
+    }
+
+    /// The drafts' confidences of a round that accepted `accepted` of them.
+    pub fn observeConf(d: *Depth, conf: []const f32, accepted: usize) void {
+        for (conf[0..@min(conf.len, accepted + 1)], 0..) |c, i| {
+            const b = bin(c);
+            d.cal_n[b] = @min(d.cal_n[b] + 1, 50);
+            d.cal[b] += (@as(f64, @floatFromInt(@intFromBool(i < accepted))) - d.cal[b]) / d.cal_n[b];
+        }
+    }
+
+    /// Acceptance of draft position i at confidence c: its bin's, toward position i's.
+    pub fn confAccept(d: *const Depth, i: usize, c: f32) f64 {
+        const b = bin(c);
+        return (d.cal_n[b] * d.cal[b] + 4 * d.p[@min(i, max - 1)]) / (d.cal_n[b] + 4);
+    }
+
+    fn bin(c: f32) usize {
+        return @min(bins - 1, @as(usize, @intFromFloat(@max(0, c) * bins)));
     }
 
     /// A two-branch round's second branch, `drafted` of its drafts verified.
@@ -284,12 +309,16 @@ pub const MtpDrafter = struct {
     /// ZINC_SPEC_MIN_P (0: off): the chain ends before the draft where the product of the
     /// head's top-1 probabilities falls under this (EVICT's confidence, as a threshold).
     min_p: f32 = 0,
+    conf: [32]f32 = undefined, // the last proposal's top probabilities (ZINC_SPEC_CONF=0: none)
+    n_conf: usize = 0,
+    conf_on: bool = true,
 
     pub fn init(alloc: std.mem.Allocator, mtp: *Mtp) !MtpDrafter {
         const w = mtp.state.streams.len;
         const hidden = try alloc.alloc(f32, 2 * w);
         const min_p: f32 = if (std.c.getenv("ZINC_SPEC_MIN_P")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
-        return .{ .mtp = mtp, .alloc = alloc, .hidden = hidden[0..w], .mark_hidden = hidden[w..], .min_p = min_p };
+        const off = if (std.c.getenv("ZINC_SPEC_CONF")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        return .{ .mtp = mtp, .alloc = alloc, .hidden = hidden[0..w], .mark_hidden = hidden[w..], .min_p = min_p, .conf_on = !off };
     }
 
     pub fn deinit(self: *MtpDrafter, alloc: std.mem.Allocator) void {
@@ -298,7 +327,25 @@ pub const MtpDrafter = struct {
     }
 
     pub fn drafter(self: *MtpDrafter) Drafter {
-        return .{ .ctx = self, .propose = propose, .prompt = prompt, .accept = accept, .mark = mark };
+        return .{ .ctx = self, .propose = propose, .prompt = prompt, .accept = accept, .mark = mark, .confidence = confidence };
+    }
+
+    fn confidence(ctx: *anyopaque, out: []f32) usize {
+        const self: *MtpDrafter = @ptrCast(@alignCast(ctx));
+        const n = @min(out.len, self.n_conf);
+        @memcpy(out[0..n], self.conf[0..n]);
+        return n;
+    }
+
+    /// Mtp.draftNext, the draft's top probability kept as conf[i].
+    fn next(self: *MtpDrafter, hidden: []const f32, token: u32, pos: usize, i: usize) !u32 {
+        const m = self.mtp;
+        if (!self.conf_on or i >= self.conf.len) return m.draftNext(hidden, token, pos);
+        const lg = try m.draftLogits(hidden, token, pos);
+        const j = sampler.argmax(lg);
+        self.conf[i] = topProb(lg, j);
+        self.n_conf = i + 1;
+        return if (m.vocab) |v| v[j] else @intCast(j);
     }
 
     /// Bring the cache to `prefix`: keep it, cut it back to the last mark, or start empty
@@ -344,28 +391,21 @@ pub const MtpDrafter = struct {
         }
         const pos = m.state.pos;
         var path: f32 = 1;
+        self.n_conf = 0;
         var n: usize = 0;
         while (n < out.len) : (n += 1) {
-            const logits = m.draftLogits(if (n == 0) self.hidden else m.hidden(), if (n == 0) history[history.len - 1] else out[n - 1], pos + n) catch break;
+            const tok = self.next(if (n == 0) self.hidden else m.hidden(), if (n == 0) history[history.len - 1] else out[n - 1], pos + n, n) catch break;
             self.fed = true;
-            const i = sampler.argmax(logits);
-            if (self.min_p > 0) {
-                path *= topProbability(logits, i);
+            if (self.min_p > 0 and n < self.n_conf) {
+                path *= self.conf[n];
                 if (path < self.min_p) break;
             }
-            out[n] = if (m.vocab) |v| v[i] else i;
+            out[n] = tok;
         }
         if (!self.fed) return 0;
         m.truncate(pos + 1) catch unreachable; // keep only the teacher-forced entry
         self.drafted = true;
         return n;
-    }
-
-    /// softmax(logits)[best], best being the argmax.
-    fn topProbability(logits: []const f32, best: usize) f32 {
-        var sum: f32 = 0;
-        for (logits) |x| sum += @exp(x - logits[best]);
-        return 1 / sum;
     }
 
     fn accept(ctx: *anyopaque, tokens: []const u32, streams: []const f32) void {
@@ -392,6 +432,26 @@ pub const MtpDrafter = struct {
 const std = @import("std");
 const Mtp = @import("mtp.zig").Mtp;
 const sampler = @import("../tok/sampler.zig");
+
+/// softmax(lg)[j] for j the argmax: 1 / sum of exp(l - lg[j]).
+fn topProb(lg: []const f32, j: usize) f32 {
+    const V = @Vector(16, f32);
+    const top = lg[j];
+    var acc: V = @splat(0);
+    var i: usize = 0;
+    while (i + 16 <= lg.len) : (i += 16) acc += @exp(@as(V, lg[i..][0..16].*) - @as(V, @splat(top)));
+    var s = @reduce(.Add, acc);
+    while (i < lg.len) : (i += 1) s += @exp(lg[i] - top);
+    return if (s > 0 and std.math.isFinite(s)) 1 / s else 0;
+}
+
+test "topProb and the confidence calibration" {
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), topProb(&.{ 0, 0, -std.math.inf(f32) }, 0), 1e-6);
+    var d: Depth = .{};
+    for (0..40) |_| d.observeConf(&.{ 0.95, 0.15 }, 1); // sure drafts hold, unsure miss
+    try std.testing.expect(d.confAccept(0, 0.97) > 0.85 and d.confAccept(1, 0.1) < 0.15);
+    try std.testing.expectApproxEqAbs(0.5, d.confAccept(0, 0.5), 1e-9); // no data: position's
+}
 
 test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-forced head" {
     const gpa = std.testing.allocator;

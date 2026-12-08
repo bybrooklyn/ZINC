@@ -120,6 +120,14 @@ test "choose: drops drafts that bring new experts, keeps ones that reuse the set
     // a probe keeps the first branch whole
     p = choose(&m, 0, 100, &.{ 101, 102 }, &.{}, 2);
     try tt.expectEqual(2, p.ka);
+    // per-draft acceptance (confidence): an unsure draft is cut where a sure one is kept
+    m.expert_ms = 0.3;
+    m.pa = &.{ 0.9, 0.9 };
+    try tt.expectEqual(2, choose(&m, 0, 100, &.{ 101, 102 }, &.{}, 0).ka);
+    m.pa = &.{ 0.9, 0.05 };
+    try tt.expectEqual(1, choose(&m, 0, 100, &.{ 101, 102 }, &.{}, 0).ka);
+    m.expert_ms = 2;
+    m.pa = &.{0.5};
     // unknown tokens: the n^beta prior
     p = choose(&m, 0, 999, &.{998}, &.{}, 0);
     try tt.expectApproxEqAbs(2 * (2 + 2 * (std.math.pow(f64, 2, 0.6) - 1)), p.guess, 1e-9);

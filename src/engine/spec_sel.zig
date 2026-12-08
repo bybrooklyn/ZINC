@@ -63,21 +63,26 @@ pub const Sel = struct {
     }
 
     /// The best prefixes of a and b (root after prev) by d's model; ka >= min_a.
-    pub fn choose(s: *Sel, d: *const Depth, st: *const State, prev: u32, root: u32, a: []const u32, b: []const u32, min_a: usize) pick.Pick {
+    pub fn choose(s: *Sel, d: *const Depth, st: *const State, prev: u32, root: u32, a: []const u32, b: []const u32, min_a: usize, pa: ?[]const f64) pick.Pick {
         if (pick.rows(a.len, b.len) >= Depth.sizes) return .{ .ka = a.len, .kb = b.len, .guess = -1 };
         s.log.xc = if (st.dev) |dv| dv.xc else null;
         var base: [Depth.sizes]f64 = undefined;
         for (&base, 0..) |*x, n| x.* = if (n == 0) 0 else d.baseMs(n);
-        const m: pick.Model = .{ .L = s.log.L, .k = s.log.k, .log = &s.log, .table = &s.table, .pair = s.pair, .pa = &d.p, .pb = &d.pb, .base = &base, .expert_ms = d.expertMs(), .ratio = d.ratio(), .miss = s.miss(), .recall = s.recall.estimate() };
+        const m: pick.Model = .{ .L = s.log.L, .k = s.log.k, .log = &s.log, .table = &s.table, .pair = s.pair, .pa = pa orelse &d.p, .pb = &d.pb, .base = &base, .expert_ms = d.expertMs(), .ratio = d.ratio(), .miss = s.miss(), .recall = s.recall.estimate() };
         return pick.choose(&m, prev, root, a, b, min_a);
     }
 
     /// choose on a round's drafts in place: out[0..k] the chain (the second branch moves
     /// there when it goes alone), alt the second branch; own: the first drafter's drafts.
-    pub fn apply(s: *Sel, d: *const Depth, st: *const State, prev: u32, root: u32, out: []u32, k: usize, alt: []const u32, own: []const u32) Applied {
+    /// conf: the first drafter's confidences for own (Drafter.confidence), if any.
+    pub fn apply(s: *Sel, d: *const Depth, st: *const State, prev: u32, root: u32, out: []u32, k: usize, alt: []const u32, own: []const u32, conf: []const f32) Applied {
         var r: Applied = .{ .k = k, .kb = alt.len, .own = own.len, .guess = -1 };
         if (k + alt.len == 0) return r;
-        var p = s.choose(d, st, prev, root, out[0..k], alt, if (d.probe) k else 0);
+        // each position's acceptance from its draft's confidence where known
+        var pa: [max_rows]f64 = undefined;
+        const np = @min(k, max_rows);
+        for (pa[0..np], 0..) |*x, i| x.* = if (i < conf.len and i < own.len) d.confAccept(i, conf[i]) else d.p[@min(i, Depth.max - 1)];
+        var p = s.choose(d, st, prev, root, out[0..k], alt, if (d.probe) k else 0, if (np > 0 and conf.len > 0) pa[0..np] else null);
         if (chaos) |c| p = .{ .ka = c.uintAtMost(usize, k), .kb = c.uintAtMost(usize, alt.len), .guess = -1 };
         s.rounds += 1;
         s.trimmed += @intFromBool(p.ka < k or p.kb < alt.len);

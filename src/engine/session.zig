@@ -628,6 +628,8 @@ pub const Session = struct {
                 propose_ns = clock.stop(self);
                 break :blk count;
             } else 0;
+            var conf_buf: [32]f32 = undefined; // the drafts' confidences, if the drafter has them
+            const conf: []const f32 = if (proposed > 0 and forced.len == 0 and d.confidence != null) conf_buf[0..d.confidence.?(d.ctx, conf_buf[0..@min(conf_buf.len, proposed)])] else &.{};
             gate.paused -|= 1;
             var alt_n: usize = 0;
             if (tree and out.len > 0) {
@@ -657,7 +659,7 @@ pub const Session = struct {
             const sel = if (options.adapt and forced.len == 0 and self.constraint == null) self.specSel() else null;
             const prev = if (history_len > 0) self.history.items[history_len - 1] else last;
             if (sel) |s| {
-                const a = s.apply(&self.spec_depth, &self.st, prev, last, out, k, alt, own);
+                const a = s.apply(&self.spec_depth, &self.st, prev, last, out, k, alt, own, conf);
                 k = a.k;
                 alt = alt[0..a.kb];
                 if (a.own < own.len) {
@@ -713,7 +715,10 @@ pub const Session = struct {
             if (drafted > 0) {
                 if (d.observe) |observe| observe(d.ctx, own_accepted, drafted);
                 // a grammar's forced run holds by construction: not the drafter's to score
-                if (!options.adapt) gate.score(options, own_accepted, drafted) else if (round.verified_draft and forced.len == 0) self.spec_depth.observe(own_accepted, drafted);
+                if (!options.adapt) gate.score(options, own_accepted, drafted) else if (round.verified_draft and forced.len == 0) {
+                    self.spec_depth.observe(own_accepted, drafted);
+                    self.spec_depth.observeConf(conf[0..@min(conf.len, drafted)], own_accepted);
+                }
             }
             if (self.generation_usage) |usage| usage.work_ns += self.generationNow() - work_start;
             for (tokens[1 .. round.consumed + 1]) |token| {

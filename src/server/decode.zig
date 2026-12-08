@@ -40,6 +40,8 @@ pub const Round = struct {
     drafted: usize = 0, // the first drafter's drafts verified (its score's count)
     alt_v: usize = 0, // the second's
     distinct: ?usize = null, // CPU experts the round read
+    conf: [32]f32 = undefined, // the first drafter's confidences (Drafter.confidence)
+    n_conf: usize = 0,
     // this tick
     len: usize = 1,
     k: usize = 0,
@@ -124,6 +126,7 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     r.adapted = false;
     r.sel = null;
     r.distinct = null;
+    r.n_conf = 0;
     r.toks[0] = t.next;
     const o = r.opts orelse return;
     const room = t.budget - t.produced; // the pending token is handed over already
@@ -156,6 +159,9 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
         if (want > 0) r.proposed = o.drafter.propose(o.drafter.ctx, ss.history.items, out[0..want]);
         r.draft_ns = Gpu.now() - t0;
         if (r.proposed > want) return error.InvalidDraftCount;
+        if (r.proposed > 0) if (o.drafter.confidence) |f| {
+            r.n_conf = f(o.drafter.ctx, r.conf[0..@min(r.conf.len, r.proposed)]);
+        };
     }
     var k: usize = 0;
     while (k < r.proposed and out[k] < V) k += 1; // up to an invalid ID
@@ -181,7 +187,7 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
         const h = ss.history.items;
         r.prev = if (h.len >= 2) h[h.len - 2] else t.next;
         const own = r.own[0..@min(r.proposed, k)];
-        const a = sl.apply(&ss.spec_depth, &ss.st, r.prev, t.next, out, k, r.alt[0..r.alt_n], own);
+        const a = sl.apply(&ss.spec_depth, &ss.st, r.prev, t.next, out, k, r.alt[0..r.alt_n], own, r.conf[0..r.n_conf]);
         const alt_all = r.alt_n;
         k = a.k;
         r.alt_n = a.kb;
@@ -465,7 +471,10 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         if (r.drafted > 0) {
             const own = leading(r.own[0..@min(r.drafted, r.k)], path[1..consumed]);
             if (o.drafter.observe) |ob| ob(o.drafter.ctx, own, r.drafted);
-            if (r.adapted) ss.spec_depth.observe(own, r.drafted) else r.score(own, r.drafted);
+            if (r.adapted) {
+                ss.spec_depth.observe(own, r.drafted);
+                ss.spec_depth.observeConf(r.conf[0..@min(r.n_conf, r.drafted)], own);
+            } else r.score(own, r.drafted);
             s.drafted += r.proposed;
             s.accepted += own;
         }
