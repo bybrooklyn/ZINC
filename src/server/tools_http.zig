@@ -126,6 +126,33 @@ fn mime(name: []const u8) []const u8 {
     return "application/octet-stream";
 }
 
+test "GET /zinc/mcp/tools lists a running fake server's tools" {
+    const t = std.testing;
+    std.Io.Dir.cwd().access(t.io, "/usr/bin/python3", .{}) catch return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "fake.py", .data = @embedFile("../testdata/mcp_fake.py") });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const script = try std.fmt.allocPrint(a, "{s}/fake.py", .{buf[0..try tmp.dir.realPath(t.io, &buf)]});
+    const mcp = tools.builtins.mcp;
+    var m = try mcp.Manager.init(t.allocator, t.io, &.{.{ .name = "fk", .command = "/usr/bin/python3", .args = &.{script} }});
+    defer m.deinit();
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = t.allocator } };
+    defer rt.reg.deinit();
+    try tools.builtins.addMcp(&rt.reg, a, &m);
+    const r = (try route(t.allocator, .{ .io = t.io, .tools = &rt }, "GET /zinc/mcp/tools HTTP/1.1\r\n\r\n")).?;
+    defer t.allocator.free(r.body);
+    const T = struct { server: []const u8, name: []const u8, schema: std.json.Value };
+    const list = try std.json.parseFromSliceLeaky([]T, a, r.body, .{ .ignore_unknown_fields = true });
+    try t.expectEqual(@as(usize, 5), list.len);
+    try t.expectEqualStrings("fk", list[0].server);
+    try t.expectEqualStrings("echo", list[0].name);
+    try t.expect(list[0].schema.object.get("properties") != null);
+}
+
 test "multipart: the file part" {
     const body = "--XY\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--XY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"r.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--XY--\r\n";
     const p = multipart("multipart/form-data; boundary=XY", body).?;
