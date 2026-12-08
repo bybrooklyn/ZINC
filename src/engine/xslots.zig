@@ -1,6 +1,7 @@
 //! The expert cache's bookkeeping, without the GPU (xcache.zig runs it, `zn bench xcache`
 //! replays traces through it). Each layer owns slots [base[l], base[l+1]).
-//! lfu (default): every use bumps the expert's count, halved every `half` tokens; a token's
+//! lfu (default): every use bumps the expert's count by its router weight (1 if not
+//! `weighted`), halved every `half` tokens; a token's
 //! misses are candidates, and after the token the `fills` that gain most over their layer's
 //! weakest slot are admitted. lru2 (ZINC_XCACHE_POLICY=lru2, the old one): least recently
 //! used, admitted on the second miss, first come in layer order.
@@ -15,7 +16,8 @@ const busy: i32 = -2; // owner: being filled; slot_of: chosen, not landed
 pub const Opts = struct {
     policy: Policy = .lfu,
     fills: usize = 3, // admissions a token (3 convert behind the lm_head)
-    half: f32 = 64, // lfu: tokens for a count to halve
+    half: f32 = 128, // lfu: tokens for a count to halve
+    weighted: bool = true, // lfu: a use counts its router weight (lookupW), not 1
     res_layers: usize = 0, // xcache: the first layers are resident (no slots)
 };
 
@@ -104,7 +106,7 @@ pub const Slots = struct {
         s.lookups += 1;
         const i = li * s.experts + e;
         if (s.o.policy == .lfu) {
-            s.cnt[i] = s.score(i) + w;
+            s.cnt[i] = s.score(i) + (if (s.o.weighted) w else 1);
             s.at[i] = s.token;
         }
         const sl = s.slot_of[i];

@@ -305,7 +305,7 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
     var nm: usize = 0;
     for (0..n) |r| for (0..k) |j| {
         const e = ch.mb.sel[r * k + j];
-        if (x.lookup(li, e)) |slot| {
+        if (x.lookupW(li, e, ch.mb.wts[r * k + j])) |slot| {
             hs[r * mh + nh[r]] = slot;
             hw[r * mh + nh[r]] = ch.mb.wts[r * k + j];
             nh[r] += 1;

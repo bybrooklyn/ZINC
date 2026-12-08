@@ -793,7 +793,7 @@ pub const Dev = struct {
                 var nh: usize = 0;
                 var nc: usize = 0;
                 for (sel, wts) |e, w| {
-                    if (xc.lookup(li, e)) |slot| {
+                    if (xc.lookupW(li, e, w)) |slot| {
                         hs[nh] = slot;
                         hw[nh] = w;
                         nh += 1;

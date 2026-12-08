@@ -14,7 +14,8 @@ const xslots = @import("xslots.zig");
 const Ptr = hal.DevPtr;
 pub const max_hits = 8;
 
-/// ZINC_XCACHE_POLICY (lfu, lru2), ZINC_XCACHE_FILLS (a token), ZINC_XCACHE_HALF (tokens).
+/// ZINC_XCACHE_POLICY (lfu, lru2), ZINC_XCACHE_FILLS (a token), ZINC_XCACHE_HALF (tokens),
+/// ZINC_XCACHE_WEIGHTED=0 (lfu counts uses, not router weight).
 /// lru2 is the old cache exactly: 2 fills a token unless ZINC_XCACHE_FILLS says otherwise.
 pub fn envOpts() xslots.Opts {
     var o: xslots.Opts = .{};
@@ -22,6 +23,7 @@ pub fn envOpts() xslots.Opts {
     if (o.policy == .lru2) o.fills = 2;
     if (std.c.getenv("ZINC_XCACHE_FILLS")) |v| o.fills = std.fmt.parseInt(usize, std.mem.span(v), 10) catch o.fills;
     if (std.c.getenv("ZINC_XCACHE_HALF")) |v| o.half = std.fmt.parseFloat(f32, std.mem.span(v)) catch o.half;
+    if (std.c.getenv("ZINC_XCACHE_WEIGHTED")) |v| o.weighted = v[0] != '0';
     return o;
 }
 
@@ -141,6 +143,11 @@ pub const XCache = struct {
     /// The slot of (layer, expert) if cached (and count the use).
     pub fn lookup(x: *XCache, li: usize, e: usize) ?u32 {
         return x.s.lookup(li, e);
+    }
+
+    /// lookup, the use counted as the router's weight w.
+    pub fn lookupW(x: *XCache, li: usize, e: usize, w: f32) ?u32 {
+        return x.s.lookupW(li, e, w);
     }
 
     /// At the start of a token: refill the budget of fills.
