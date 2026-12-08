@@ -180,7 +180,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     try out.print("\n{s}Memory{s}\n", .{ cyan, reset });
     const lock = memlockBytes();
     const lock_ok = lock >= 16 << 30;
-    try out.print("  {s}memlock limit   {s}\n", .{ mark(lock_ok), if (lock_ok) "high enough to lock the experts" else "too low: experts are copied into RAM at start (6 s) instead of locked" });
+    try out.print("  {s}memlock limit   {s}\n", .{ mark(lock_ok), if (lock_ok) "high enough to lock the experts" else "under 16 GiB: experts are copied into RAM at start (6 s) instead of locked" });
     if (!lock_ok) try out.print("  {s}fine without root; optional: add `{s} - memlock 16777216` to /etc/security/limits.conf and log in again (`zn doctor`: residency){s}\n", .{ dim, std.mem.span(std.c.getenv("USER") orelse "you"), reset });
 
     // context: the model handles 1M tokens natively; the limit is a cap, KV grows as used
