@@ -277,6 +277,17 @@ pub const Session = struct {
         return .{ .start = start, .kept = kept };
     }
 
+    /// Prefill prompt[start..], leaving prefix-cache entries at its marks on the way.
+    fn prefillMarked(self: *Session, prompt: []const u32, start: usize, part: usize, sink: ?prefill.Sink) !?[]const f32 {
+        var at = start;
+        for (self.marks(prompt, start, part)) |mk| if (mk > at) {
+            _ = try self.model.prefillFed(&self.st, prompt[at..mk], false, self.output, sink);
+            self.share(prompt);
+            at = mk;
+        };
+        return self.model.prefillFed(&self.st, prompt[at..], true, self.output, sink);
+    }
+
     /// How much of `prompt` this state's last prompt or history shares (before reuse).
     pub fn near(self: *const Session, prompt: []const u32) usize {
         return @max(lcp(self.history.items, prompt), lcp(self.snap_tokens.items, prompt));
@@ -372,6 +383,7 @@ pub const Session = struct {
         errdefer if (!keep) self.forget();
 
         defer self.images = &.{};
+        const part = if (self.prefixes != null) self.near(prompt) else 0;
         const r = try self.reuse(prompt);
         const start = r.start;
         const kept = r.kept;
@@ -390,7 +402,7 @@ pub const Session = struct {
         ttft.add(.lookup, lookup_start);
         ttft.note(prompt.len - start, start, 0, "");
         const prompt_start = self.usageNow();
-        var logits = (self.model.prefillFed(&self.st, prompt[start..], true, self.output, sink) catch |e| {
+        var logits = (self.prefillMarked(prompt, start, part, sink) catch |e| {
             if (e == error.ClientDisconnected or e == error.SocketWriteFailed) {
                 // every finished chunk left a consistent state: keep it, so the client's retry
                 // (agents retry long requests) resumes instead of starting over

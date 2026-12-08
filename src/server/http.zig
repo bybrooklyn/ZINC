@@ -1155,7 +1155,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         if (cfg.slots) |sl| {
             const fields = try sl.report(alloc);
             defer alloc.free(fields);
-            const more = if (cfg.scheduler) |s| try s.report(alloc) else try alloc.dupe(u8, "");
+            const more = if (cfg.scheduler) |s| try s.report(alloc) else if (sl.settings.prefixes) |pc| try pc.json(alloc) else try alloc.dupe(u8, "");
             defer alloc.free(more);
             const mem = if (cfg.governor) |g| try g.json(alloc) else null;
             defer if (mem) |m| alloc.free(m);
