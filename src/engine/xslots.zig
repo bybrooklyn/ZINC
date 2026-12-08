@@ -119,12 +119,7 @@ pub const Slots = struct {
 
     pub fn beginToken(s: *Slots) void {
         s.fills_left = s.o.fills;
-        // left by a failed step: its slots stay empty
-        for (s.pending[0..s.n_pending]) |p| {
-            s.owner[p.slot] = -1;
-            if (s.slot_of[p.li * s.experts + p.e] == busy) s.slot_of[p.li * s.experts + p.e] = -1;
-        }
-        s.n_pending = 0;
+        s.drop(); // left by a failed step
         s.n_cand = 0;
         s.token +%= 1;
     }
@@ -223,4 +218,89 @@ pub const Slots = struct {
         }
         s.n_pending = 0;
     }
+
+    /// New quotas (xadapt.zig, between steps): each layer keeps its strongest entries (lfu:
+    /// count, lru2: recency), the rest are evicted; pending fills are dropped. Returns, for
+    /// each new slot, the old slot it took over or -1 (empty); the caller frees it.
+    pub fn resize(s: *Slots, gpa: std.mem.Allocator, quota: []const usize) ![]i32 {
+        std.debug.assert(quota.len == s.layers);
+        s.drop();
+        var n: usize = 0;
+        for (quota) |q| n += @min(q, s.experts);
+        const from = try gpa.alloc(i32, n);
+        errdefer gpa.free(from);
+        const owner = try gpa.alloc(i32, n);
+        errdefer gpa.free(owner);
+        const used = try gpa.alloc(u64, n);
+        errdefer gpa.free(used);
+        const keys = try gpa.alloc(struct { k: f64, sl: u32 }, @max(1, s.total()));
+        defer gpa.free(keys);
+        @memset(from, -1);
+        @memset(owner, -1);
+        @memset(used, 0);
+        var at: u32 = 0;
+        for (0..s.layers) |l| {
+            var m: usize = 0;
+            for (s.base[l]..s.base[l + 1]) |sl| if (s.owner[sl] >= 0) {
+                const i = l * s.experts + @as(usize, @intCast(s.owner[sl]));
+                keys[m] = .{ .k = if (s.o.policy == .lfu) s.score(i) else @floatFromInt(s.used[sl]), .sl = @intCast(sl) };
+                m += 1;
+            };
+            const Key = @TypeOf(keys[0]);
+            std.mem.sort(Key, keys[0..m], {}, struct {
+                fn f(_: void, a: Key, b: Key) bool {
+                    return a.k > b.k;
+                }
+            }.f);
+            const q: u32 = @intCast(@min(quota[l], s.experts));
+            for (keys[0..m], 0..) |kv, j| {
+                const e: usize = @intCast(s.owner[kv.sl]);
+                if (j < q) {
+                    from[at + j] = @intCast(kv.sl);
+                    owner[at + j] = @intCast(e);
+                    used[at + j] = s.used[kv.sl];
+                    s.slot_of[l * s.experts + e] = @intCast(at + j);
+                } else s.slot_of[l * s.experts + e] = -1;
+            }
+            s.base[l] = at;
+            at += q;
+        }
+        s.base[s.layers] = at;
+        gpa.free(s.owner);
+        gpa.free(s.used);
+        s.owner = owner;
+        s.used = used;
+        return from;
+    }
+
+    /// Forget the pending fills: their slots stay empty.
+    fn drop(s: *Slots) void {
+        for (s.pending[0..s.n_pending]) |p| {
+            s.owner[p.slot] = -1;
+            if (s.slot_of[p.li * s.experts + p.e] == busy) s.slot_of[p.li * s.experts + p.e] = -1;
+        }
+        s.n_pending = 0;
+    }
 };
+
+test "resize keeps each layer's strongest entries and drops the rest" {
+    const gpa = std.testing.allocator;
+    var s = try Slots.init(gpa, 8, &.{ 3, 3 }, .{ .fills = 8 });
+    defer s.deinit(gpa);
+    // layer 0: expert 1 used 3 times, 2 twice, 5 once; layer 1: expert 7 once
+    for ([_][2]usize{ .{ 0, 1 }, .{ 0, 1 }, .{ 0, 1 }, .{ 0, 2 }, .{ 0, 2 }, .{ 0, 5 }, .{ 1, 7 } }) |u| {
+        _ = s.lookup(u[0], u[1]);
+        _ = s.missed(u[0], u[1]);
+    }
+    s.endToken();
+    s.land();
+    try std.testing.expect(s.slot_of[5] >= 0 and s.slot_of[8 + 7] >= 0);
+    const from = try s.resize(gpa, &.{ 2, 4 });
+    defer gpa.free(from);
+    try std.testing.expectEqual(@as(usize, 6), s.total());
+    try std.testing.expect(s.slot_of[1] >= 0 and s.slot_of[2] >= 0 and s.slot_of[5] == -1);
+    const e7: usize = @intCast(s.slot_of[8 + 7]);
+    try std.testing.expect(e7 >= 2 and from[e7] >= 3); // moved to layer 1's new range
+    try std.testing.expectEqual(@as(?u32, @intCast(e7)), s.lookup(1, 7));
+    try std.testing.expectEqual(@as(i32, -1), from[5]); // an empty new slot
+}
