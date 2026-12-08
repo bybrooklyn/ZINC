@@ -208,6 +208,7 @@ fn run(init: std.process.Init) !u8 {
         }
         if (args.len > 2 and std.mem.eql(u8, args[2], "defer")) return zinc.defer_bench.run(io, arena, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "prefetch")) return zinc.prefetch_bench.main(io, arena, args[3..], stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "pick")) return zinc.pick_bench.main(arena, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "xcache")) return zinc.xcache_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "dma")) return zinc.dma_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "xhot")) return zinc.xhot_bench.run(io, init.gpa, args[3..], stdout);

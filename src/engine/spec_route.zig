@@ -155,6 +155,11 @@ pub const Recall = struct {
         }
     }
 
+    /// The recall, pulled toward 1/2 by 50 experts' weight.
+    pub fn estimate(s: Recall) f64 {
+        return (@as(f64, @floatFromInt(s.hit)) + 25) / (@as(f64, @floatFromInt(s.all)) + 50);
+    }
+
     pub fn pct(s: Recall) f64 {
         return if (s.all == 0) 0 else 100 * @as(f64, @floatFromInt(s.hit)) / @as(f64, @floatFromInt(s.all));
     }

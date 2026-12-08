@@ -68,7 +68,7 @@ pub const Sel = struct {
         s.log.xc = if (st.dev) |dv| dv.xc else null;
         var base: [Depth.sizes]f64 = undefined;
         for (&base, 0..) |*x, n| x.* = if (n == 0) 0 else d.baseMs(n);
-        const m: pick.Model = .{ .L = s.log.L, .k = s.log.k, .log = &s.log, .table = &s.table, .pair = s.pair, .pa = &d.p, .pb = &d.pb, .base = &base, .expert_ms = d.expertMs(), .ratio = d.ratio(), .miss = s.miss() };
+        const m: pick.Model = .{ .L = s.log.L, .k = s.log.k, .log = &s.log, .table = &s.table, .pair = s.pair, .pa = &d.p, .pb = &d.pb, .base = &base, .expert_ms = d.expertMs(), .ratio = d.ratio(), .miss = s.miss(), .recall = s.recall.estimate() };
         return pick.choose(&m, prev, root, a, b, min_a);
     }
 
@@ -138,7 +138,7 @@ pub const Sel = struct {
             const first = r == 0 or (tree and r == s.la);
             const key = sr.keyOf(if (first) s.prev else s.toks[r - 1], s.toks[r], s.pair);
             const row = s.log.row(r);
-            if (s.stats) s.recall.score(s.table.get(key), row, s.log.k);
+            s.recall.score(s.table.get(key), row, s.log.k);
             s.table.learn(key, row);
         }
         const got = s.log.cpuDistinct(idx[0..rows]);

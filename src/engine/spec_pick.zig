@@ -24,6 +24,7 @@ pub const Model = struct {
     ratio: f64 = 1, // actual / guessed distinct
     miss: f64 = 1, // share of routed experts not in VRAM (an unknown token's)
     beta: f64 = 0.6, // unknown tokens' overlap (spec_cost.Costs.beta)
+    recall: f64 = 1, // share of a row's experts its guess holds: the rest priced as unknown
 };
 
 pub const Pick = struct { ka: usize, kb: usize, guess: f64 };
@@ -48,12 +49,13 @@ fn add(m: *const Model, set: *Set, prev: u32, token: u32, j: usize) f64 {
             n += unknown;
             continue;
         }
+        n += (1 - m.recall) * unknown;
         for (p.?) |e| {
             if (m.log.free(li, e)) continue;
             const bit = @as(u64, 1) << @intCast(e % 64);
             if (set[li][e / 64] & bit != 0) continue;
             set[li][e / 64] |= bit;
-            n += 1;
+            n += m.recall;
         }
     }
     return n;

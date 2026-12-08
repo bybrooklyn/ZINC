@@ -98,6 +98,7 @@ pub const round_bench = @import("cli/round_bench.zig");
 pub const expert_bench = @import("cli/expert_bench.zig");
 pub const defer_bench = @import("cli/defer_bench.zig");
 pub const prefetch_bench = @import("cli/prefetch_bench.zig");
+pub const pick_bench = @import("cli/pick_bench.zig");
 pub const xcache_bench = @import("cli/xcache_bench.zig");
 pub const dma_bench = @import("cli/dma_bench.zig");
 pub const xhot_bench = @import("cli/xhot_bench.zig");
