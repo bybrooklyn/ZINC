@@ -422,6 +422,16 @@ pub const Gpu = struct {
         return .{ .n = n, .rows = rows, .hit = first };
     }
 
+    /// Batch two small projections only when both keep the same per-row reduction.
+    pub fn mvDevSmallPair(self: *Gpu, ms: [2]Mat, x: hal.DevPtr, y: hal.DevPtr) !bool {
+        if (ms[0].rows + ms[1].rows >= warp_rows_min) return false;
+        const r = self.run0(&ms) orelse return error.NotResident;
+        if (r.n != ms.len) return false;
+        if (prof.on) prof.shape(r.rows, ms[0].cols);
+        try self.mvHit(r.hit, ms[0].enc, r.rows, ms[0].cols, x, y);
+        return true;
+    }
+
     /// y = [ms[0]; ms[1]; ...] x: one launch per run of matrices uploaded together, a
     /// matvec each otherwise. y holds the outputs back to back.
     pub fn mvDevMany(self: *Gpu, ms: []const Mat, x: hal.DevPtr, y: hal.DevPtr) !void {
@@ -671,6 +681,10 @@ pub const Gpu = struct {
 
     /// VRAM -> host; waits for everything queued before it.
     pub fn get(self: *Gpu, data: []f32, d: hal.DevPtr) !void {
+        return self.getWithPinned(data, d, false);
+    }
+
+    pub fn getWithPinned(self: *Gpu, data: []f32, d: hal.DevPtr, pinned: bool) !void {
         self.waiting = true;
         defer self.waiting = false;
         const t0 = now();
@@ -686,7 +700,7 @@ pub const Gpu = struct {
         try self.segEnd();
         // wait (polled, with its deadline) first: a copy into pageable memory would block
         // in the driver until the queued work is done, with no limit
-        try B.syncStream(self.stream);
+        if (!pinned) try B.syncStream(self.stream);
         try B.download(std.mem.sliceAsBytes(data), d, self.stream);
         try B.syncStream(self.stream);
         self.trips += 1;
