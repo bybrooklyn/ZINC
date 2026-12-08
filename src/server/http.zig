@@ -1110,8 +1110,9 @@ pub fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming
         return;
     }
     var buf: [512]u8 = undefined;
-    if (api == .responses) {
-        const ev = std.fmt.bufPrint(&buf, "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\",\"error\":{s}}}}}\n\n", .{failure.body}) catch unreachable;
+    if (api == .responses) { // response.error is {code, message}: unwrap {"error":{"type":..}}
+        const inner = failure.body["{\"error\":{\"type\"".len .. failure.body.len - 1];
+        const ev = std.fmt.bufPrint(&buf, "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\",\"error\":{{\"code\"{s}}}}}\n\n", .{inner}) catch unreachable;
         writeAll(fd, ev) catch {};
         return;
     }
@@ -1121,6 +1122,22 @@ pub fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming
         if (api == .openai) "data: [DONE]\n\n" else "",
     }) catch unreachable;
     writeAll(fd, event) catch {};
+}
+
+test "a failed Responses stream: response.error is {code, message}" {
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    reportChatFailure(fds[0], .responses, error.InvalidRequest, true);
+    _ = std.c.close(fds[0]);
+    var buf: [1024]u8 = undefined;
+    const n: usize = @intCast(std.c.read(fds[1], &buf, buf.len));
+    const line = buf[std.mem.indexOf(u8, buf[0..n], "data: ").? + 6 .. std.mem.lastIndexOf(u8, buf[0..n], "\n\n").?];
+    const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+    defer v.deinit();
+    const e = v.value.object.get("response").?.object.get("error").?.object;
+    try std.testing.expectEqualStrings("invalid_request_error", e.get("code").?.string);
+    try std.testing.expect(e.get("message") != null and e.get("error") == null);
 }
 
 pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !Response {
