@@ -30,6 +30,10 @@ const rot_max = 2048; // matvec.cu ROT_MAX
 /// free VRAM less `reserve`.
 pub var planner: ?*const fn (min: u64, want: u64) u64 = null;
 const reserve: u64 = 300 << 20;
+/// VRAM another owner lends for one prefill (prefill_dev: the lm_head's); acquire carves
+/// the ring, and the work buffers if they fit, from it. Released before the lender's back.
+pub var lent: ?struct { dev: Ptr, bytes: usize } = null;
+const carve_align = 256;
 
 pub const Opts = struct {
     min_tokens: usize = 256, // ZINC_XPF_MIN (zn bench experts --prefill-gpu)
@@ -131,6 +135,8 @@ pub const XPf = struct {
     /// Not pinned because the experts were still moving into RAM (warm.zig): made again after.
     unpinned_warm: bool = false,
     stager: ?*Stager = null,
+    carve: bool = false, // the ring in `lent`
+    own: u8 = 0, // buffers from the driver (bits of bufs()), freed by release
     skip_copy: bool = false, // bench: compute only (the slots hold whatever they hold)
     min_tokens: usize = 0, // the caller's: chunks below run on the CPU
     act: usize, // bytes of work buffers
@@ -261,16 +267,33 @@ pub const XPf = struct {
         return x;
     }
 
-    /// The ring and work buffers, as many slots as the budget gives (false: refused).
+    /// The ring and work buffers, as many slots as the budget gives (false: refused). With
+    /// VRAM lent (`lent`): the ring there, beside the work buffers if a layer's ring still
+    /// fits, else alone; the driver gives what is left over.
     fn acquire(x: *XPf) !bool {
-        const min = x.act + x.min_r * x.slot_bytes;
-        const want = x.act + x.want_r * x.slot_bytes;
-        const got: u64 = if (planner) |p| p(min, want) else if (x.mb) |mb| mb << 20 else x.gpu.freeVram() -| reserve;
-        if (got < min) {
-            diag.set("{d} MB of VRAM for the ring and buffers, {d} MB granted", .{ min >> 20, got >> 20 });
-            return false;
+        const lb = if (lent) |l| l.bytes else 0;
+        const beside = @min(x.want_r, (lb -| (x.act + 8 * carve_align)) / x.slot_bytes);
+        const alone = @min(x.want_r, lb / x.slot_bytes);
+        x.carve = beside >= x.min_r or alone >= x.min_r;
+        if (x.carve) {
+            x.R = if (beside >= x.min_r) beside else alone;
+            const drv = x.driverBytes();
+            const got: u64 = if (drv == 0) 0 else if (planner) |p| p(drv, drv) else if (x.mb) |mb| mb << 20 else x.gpu.freeVram() -| reserve;
+            if (got < drv) {
+                diag.set("{d} MB of VRAM for the work buffers, {d} MB granted", .{ drv >> 20, got >> 20 });
+                x.carve = false;
+                return false;
+            }
+        } else {
+            const min = x.act + x.min_r * x.slot_bytes;
+            const want = x.act + x.want_r * x.slot_bytes;
+            const got: u64 = if (planner) |p| p(min, want) else if (x.mb) |mb| mb << 20 else x.gpu.freeVram() -| reserve;
+            if (got < min) {
+                diag.set("{d} MB of VRAM for the ring and buffers, {d} MB granted", .{ min >> 20, got >> 20 });
+                return false;
+            }
+            x.R = @intCast(@min(x.want_r, (got - x.act) / x.slot_bytes));
         }
-        x.R = @intCast(@min(x.want_r, (got - x.act) / x.slot_bytes));
         x.allocAll() catch |e| {
             x.release();
             if (e != error.GpuOom) return e;
@@ -281,20 +304,52 @@ pub const XPf = struct {
         return true;
     }
 
-    fn allocAll(x: *XPf) !void {
+    fn bufs(x: *XPf) [8]*Ptr {
+        return .{ &x.ring, &x.xq, &x.xs, &x.gu, &x.aq, &x.as, &x.yk, &x.tab };
+    }
+
+    fn sizes(x: *const XPf) [8]usize {
         const P = x.cap * x.k;
-        x.ring = try B.alloc(x.R * x.slot_bytes);
-        x.xq = try B.alloc(x.cap * x.H);
-        x.xs = try B.alloc(x.cap * x.H / 16);
-        x.gu = try B.alloc(P * 8 * x.I);
-        x.aq = try B.alloc(P * x.I);
-        x.as = try B.alloc(P * x.I / 16);
-        x.yk = try B.alloc(P * 4 * x.H);
-        x.tab = try B.alloc(4 * x.host.len);
+        return .{ x.R * x.slot_bytes, x.cap * x.H, x.cap * x.H / 16, P * 8 * x.I, P * x.I, P * x.I / 16, P * 4 * x.H, 4 * x.host.len };
+    }
+
+    /// Where each buffer sits in the lent VRAM, as offset + 1 (0: the driver's), ring first.
+    fn carved(x: *const XPf) [8]usize {
+        var r: [8]usize = @splat(0);
+        if (!x.carve) return r;
+        const lb = lent.?.bytes;
+        var at: usize = 0;
+        for (x.sizes(), &r) |sz, *o| {
+            const a = std.mem.alignForward(usize, at, carve_align);
+            if (a + sz > lb) continue;
+            o.* = a + 1;
+            at = a + sz;
+        }
+        return r;
+    }
+
+    fn driverBytes(x: *const XPf) usize {
+        var n: usize = 0;
+        for (x.sizes(), x.carved()) |sz, cv| n += if (cv == 0) sz else 0;
+        return n;
+    }
+
+    fn allocAll(x: *XPf) !void {
+        const cv = x.carved();
+        x.own = 0;
+        for (x.bufs(), x.sizes(), cv, 0..) |p, sz, o, i| {
+            if (o > 0) {
+                p.* = lent.?.dev + (o - 1);
+            } else {
+                p.* = try B.alloc(sz);
+                x.own |= @as(u8, 1) << @intCast(i);
+            }
+        }
     }
 
     /// Give the VRAM back between prefills (decode's cache and attention want it); the next
-    /// begin asks again.
+    /// begin asks again. Lent VRAM is the lender's again once this returns (every stream
+    /// that wrote it synced).
     pub fn release(x: *XPf) void {
         B.syncStream(x.gpu.stream) catch {};
         if (x.stager) |st| {
@@ -302,10 +357,12 @@ pub const XPf = struct {
             if (n > 0) st.wait(n - 1) catch {};
         }
         if (x.copy != null) B.syncStream(x.copy) catch {};
-        for ([_]*Ptr{ &x.ring, &x.xq, &x.xs, &x.gu, &x.aq, &x.as, &x.yk, &x.tab }) |p| {
-            B.free(p.*);
+        for (x.bufs(), 0..) |p, i| {
+            if (x.own & (@as(u8, 1) << @intCast(i)) != 0) B.free(p.*);
             p.* = 0;
         }
+        x.own = 0;
+        x.carve = false;
         x.rewind();
         x.forget(); // the next prefill is another prompt
     }

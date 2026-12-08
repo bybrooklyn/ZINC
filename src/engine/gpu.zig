@@ -344,6 +344,48 @@ pub const Gpu = struct {
         }
     }
 
+    /// A matrix's VRAM lent out (lend): its device bytes wait on the host meanwhile.
+    pub const Lent = struct { dev: hal.DevPtr, host: []u8 };
+
+    /// Lend m's VRAM (prefill's expert ring takes the lm_head's): its bytes come down, the
+    /// region stays (the same address after: recorded graphs stay valid), and nothing may
+    /// read m until `restore`. The VRAM never goes back to the driver, so restore cannot be
+    /// refused. Null if m is not resident alone in a buffer of its own.
+    pub fn lend(self: *Gpu, m: Mat) !?Lent {
+        const n = self.lendable(m);
+        if (n == 0) return null;
+        const r = self.regions.items[self.regionOf(m).?];
+        const host = try self.gpa.alloc(u8, n);
+        errdefer self.gpa.free(host);
+        try self.segEnd();
+        try B.syncStream(self.stream);
+        try B.download(host, r.dev, self.stream);
+        try B.syncStream(self.stream);
+        return .{ .dev = r.dev, .host = host };
+    }
+
+    /// Bytes lend(m) would lend: m's device buffer if m is resident alone in it, else 0.
+    pub fn lendable(self: *const Gpu, m: Mat) usize {
+        const r = self.regions.items[self.regionOf(m) orelse return 0];
+        if (!r.owned or r.len != m.data.len or (r.group_rows != 0 and r.group_rows != m.rows)) return 0;
+        return if (r.q8) m.rows * r.dev_row else r.len;
+    }
+
+    fn regionOf(self: *const Gpu, m: Mat) ?usize {
+        const p = @intFromPtr(m.data.ptr);
+        for (self.regions.items, 0..) |x, i| if (x.host == p) return i;
+        return null;
+    }
+
+    /// m's bytes back where lend found them (its borrowers done: their streams synced).
+    pub fn restore(self: *Gpu, l: Lent) !void {
+        defer self.gpa.free(l.host);
+        try self.segEnd();
+        try B.syncStream(self.stream);
+        try B.upload(l.dev, l.host, self.stream);
+        try B.syncStream(self.stream);
+    }
+
     fn insertRegion(self: *Gpu, r: Region) !void {
         var i = self.regions.items.len;
         while (i > 0 and self.regions.items[i - 1].host > r.host) i -= 1;

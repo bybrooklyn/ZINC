@@ -502,3 +502,50 @@ test "the CPU's batched experts over a scattered set match one by one" {
         try testing.expect(relErr(want, got) < 1e-6);
     }
 }
+
+test "experts streamed through a matrix's lent VRAM give the same floats; restore gives it back" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(6);
+    const rnd = prng.random();
+    const r = try rig(a, rnd);
+    const c = try chunk(a, rnd, N);
+    const plain = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3 })).?;
+    const want = try run(gpu, plain, a, r, c, N, 0);
+    const slot = plain.slot_bytes;
+    const act = plain.act;
+    const ppl = plain.ppl;
+    plain.deinit();
+    defer xpf.lent = null;
+    // a lender with room for the ring and work buffers, then for a layer's ring alone
+    for ([_]usize{ act + 2 * ppl * slot + 4096, ppl * slot + 1024 }, [_]bool{ true, false }) |bytes, all| {
+        const cols = 512;
+        const rows = (bytes + 2 * cols - 1) / (2 * cols);
+        const raw = try a.alloc(u16, rows * cols);
+        for (raw) |*v| v.* = @as(u16, 0x3c00) + rnd.uintLessThan(u16, 512); // ~1.0-1.5
+        const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+        try gpu.upload(m);
+        defer gpu.drop(m);
+        const xv = try a.alloc(f32, cols);
+        for (xv) |*v| v.* = rnd.float(f32) - 0.5;
+        const y0 = try a.alloc(f32, rows);
+        try testing.expect(gpu.matvec(m, xv, y0));
+        const l = (try gpu.lend(m)).?;
+        xpf.lent = .{ .dev = l.dev, .bytes = l.host.len };
+        const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3 })).?;
+        try testing.expect(x.carve and x.ring == l.dev);
+        try testing.expectEqual(all, x.own == 0);
+        const got = try run(gpu, x, a, r, c, N, 0);
+        for (want, got) |w, g| try testing.expectEqual(w, g);
+        x.deinit(); // (releases: the lent VRAM is not freed)
+        xpf.lent = null;
+        try gpu.restore(l);
+        const y1 = try a.alloc(f32, rows);
+        try testing.expect(gpu.matvec(m, xv, y1));
+        try testing.expectEqualSlices(f32, y0, y1);
+    }
+}
