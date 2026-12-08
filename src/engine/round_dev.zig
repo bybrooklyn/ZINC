@@ -14,6 +14,7 @@ const Verify = @import("verify_dev.zig").Verify;
 const attn = @import("attn.zig");
 const moe = @import("moe.zig");
 const defer_rows = @import("defer_rows.zig");
+const batch_round = @import("batch_round.zig");
 const row = prefill.row;
 const grid = Dev.grid;
 
@@ -177,18 +178,10 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
         try prefill_dev.pre(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
         const mo = &layer.moe;
         try gpu.mmDev(mo.router, n, b.x, b.logits);
-        // the shared expert runs while the CPU runs the routed ones
-        try gpu.mmDev(mo.sh_gate, n, b.x, b.sg);
-        try gpu.mmDev(mo.sh_up, n, b.x, b.su);
-        try gpu.mmDev(mo.sh_scale, n, b.x, b.scale);
-        var sg = b.sg;
-        var su = b.su;
-        var S: u32 = @intCast(c.shared_inter * n);
-        var ps = [_]?*anyopaque{ &sg, &su, &S };
-        try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
-        try gpu.mmDev(mo.sh_down, n, b.sg, b.shy);
+        if (devstep.serial_shared) try batch_round.shared(d, b, c, mo, n);
         try gpu.get(ch.mb.logits[0 .. n * E], b.logits); // the wait, then x (idle stream)
         try hal.Backend.download(std.mem.sliceAsBytes(ch.xs[0 .. n * H]), b.x, gpu.stream);
+        try batch_round.sharedBeside(d, b, c, mo, n); // runs while the CPU runs the routed ones
         const t0 = now();
         const res = defer_rows.resident(d, m, st, li);
         try defer_rows.routed(d.dfr, c, st, m, li, res, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);

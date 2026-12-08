@@ -168,15 +168,7 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
         try prefill_dev.pre(d, bf, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
         const mo = &layer.moe;
         try gpu.mmDev(mo.router, n, bf.x, bf.logits);
-        try gpu.mmDev(mo.sh_gate, n, bf.x, bf.sg);
-        try gpu.mmDev(mo.sh_up, n, bf.x, bf.su);
-        try gpu.mmDev(mo.sh_scale, n, bf.x, bf.scale);
-        var sg = bf.sg;
-        var su = bf.su;
-        var S: u32 = @intCast(c.shared_inter * n);
-        var ps = [_]?*anyopaque{ &sg, &su, &S };
-        try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
-        try gpu.mmDev(mo.sh_down, n, bf.sg, bf.shy);
+        if (devstep.serial_shared) try shared(d, bf, c, mo, n);
         try experts(b, m, items, li, n);
         if (d.dfr) |f| try defer_rows.land(f, d, li, mo.bp, ch.xs[0 .. n * H], bf.inj, n);
         var y = bf.y;
@@ -268,6 +260,7 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
     const res = if (xc) |x| x.resident(li) else false;
     if (d.dfr) |f| f.on = false; // until split says otherwise
     if (res and !devstep.cpu_route and !thin and k <= 32) { // nothing comes back
+        if (!devstep.serial_shared) try shared(d, bf, c, mo, n);
         for (0..n) |r| {
             const q = try rowX(b, xc.?, mo, H, r);
             try xc.?.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
@@ -276,6 +269,8 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
         return;
     }
     try gpu.get(ch.mb.logits[0 .. n * E], bf.logits); // the wait, then x (idle stream)
+    if (!res) try hal.Backend.download(std.mem.sliceAsBytes(ch.xs[0 .. n * H]), bf.x, gpu.stream);
+    try sharedBeside(d, bf, c, mo, n);
     if (res) {
         moe.routeBatch(c, li, &ch.mb, n);
         @memset(ch.ys[0 .. n * H], 0);
@@ -289,7 +284,6 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
         }
         return;
     }
-    try hal.Backend.download(std.mem.sliceAsBytes(ch.xs[0 .. n * H]), bf.x, gpu.stream);
     const cached = if (xc) |x| x.quota > 0 else false;
     if (!cached) {
         try defer_rows.routed(d.dfr, c, st0, m, li, res, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
@@ -330,6 +324,28 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
         try x.addInto(off(bf.y, r * H));
     };
     for (miss[0..nm]) |e| try x.missed(li, e, mo.bp.?);
+}
+
+/// The gated shared expert's parts for n rows (add_sig adds them).
+pub fn shared(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: usize) !void {
+    const gpu = d.gpu;
+    try gpu.mmDev(mo.sh_gate, n, bf.x, bf.sg);
+    try gpu.mmDev(mo.sh_up, n, bf.x, bf.su);
+    try gpu.mmDev(mo.sh_scale, n, bf.x, bf.scale);
+    var sg = bf.sg;
+    var su = bf.su;
+    var S: u32 = @intCast(c.shared_inter * n);
+    var ps = [_]?*anyopaque{ &sg, &su, &S };
+    try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
+    try gpu.mmDev(mo.sh_down, n, bf.sg, bf.shy);
+}
+
+/// Once the CPU has the router logits and x: the shared expert sent now, so it runs
+/// while the CPU runs the routed experts, as in Dev.step (ZINC_SERIAL_SHARED: before).
+pub fn sharedBeside(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: usize) !void {
+    if (devstep.serial_shared) return;
+    try shared(d, bf, c, mo, n);
+    try d.gpu.segEnd();
 }
 
 /// Row r's x as the expert kernels take it: int8 per 64 (rotated for rotated experts).
