@@ -47,7 +47,9 @@ describe('parseRichBlock', () => {
 			'{"type":"buttons","items":[{"label":"a","prompt":"b","url":"https://x"}]}',
 			'{"type":"buttons","items":[{"label":"a","prompt":"   "}]}',
 			'{"type":"card","items":[{"label":"a","value":"b"}],"__proto__":{"x":1}}',
-			'{"type":"card","title":{"toString":"x"},"items":[{"label":"a","value":"b"}]}'
+			'{"type":"card","title":{"toString":"x"},"items":[{"label":"a","value":"b"}]}',
+			'['.repeat(9000) + ']'.repeat(9000),
+			'['.repeat(9000)
 		];
 		for (const s of bad) expect(parseRichBlock(s)).toBeNull();
 	});
@@ -97,6 +99,10 @@ describe('splitRich', () => {
 	test('tilde fences, indent, CRLF and an info string with more words', () => {
 		const md = `~~~~ zinc-ui extra\r\n${JSON.stringify(table)}\r\n~~~~\r\n   \`\`\`zinc-ui\n${JSON.stringify(table)}\n   \`\`\``;
 		expect(splitRich(md).map((x) => x.kind)).toEqual(['rich', 'rich']);
+	});
+
+	test('a fence closed with text glued on stays markdown here (RichContent splits it first)', () => {
+		expect(splitRich(`\`\`\`zinc-ui\n${JSON.stringify(table)}\n\`\`\`text`).map((x) => x.kind)).toEqual(['markdown']);
 	});
 
 	test('no markdown, no segments; markdown only, one', () => {

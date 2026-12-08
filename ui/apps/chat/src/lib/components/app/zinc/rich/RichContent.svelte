@@ -4,15 +4,17 @@
 	import MarkdownContent from '#lib/components/app/content/MarkdownContent/MarkdownContent.svelte';
 	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
-	import type { DatabaseMessageExtra } from '#lib/types/database.js';
+	import { splitGluedClosingCodeFences } from '#lib/utils/index.ts';
+	import type { ComponentProps } from 'svelte';
 	import { splitRich } from './rich-blocks.ts';
 	import RichBlock from './RichBlock.svelte';
 
-	let { attachments, content }: { attachments?: DatabaseMessageExtra[]; content: string } = $props();
+	let { content, ...rest }: ComponentProps<typeof MarkdownContent> = $props();
 
 	const on = $derived(settingsStore.config[SETTINGS_KEYS.RICH] === true);
 	const segments = $derived.by(() => {
-		const s = on && content.includes('zinc-ui') ? splitRich(content) : [];
+		// fences as MarkdownContent sees them (text glued to a closing fence goes to its own line)
+		const s = on && content.includes('zinc-ui') ? splitRich(splitGluedClosingCodeFences(content)) : [];
 		return s.some((x) => x.kind === 'rich') ? s : null;
 	});
 </script>
@@ -23,10 +25,10 @@
 			{#if s.kind === 'rich'}
 				<RichBlock block={s.block} />
 			{:else}
-				<MarkdownContent {attachments} content={s.text} />
+				<MarkdownContent {...rest} content={s.text} />
 			{/if}
 		{/each}
 	</div>
 {:else}
-	<MarkdownContent {attachments} {content} />
+	<MarkdownContent {...rest} {content} />
 {/if}

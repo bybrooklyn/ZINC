@@ -114,9 +114,9 @@ export function parseRichBlock(source: string): RichBlock | null {
 	if (source.length > LIMITS.source) return null;
 	try {
 		return block(JSON.parse(source));
-	} catch (e) {
-		if (e instanceof Invalid || e instanceof SyntaxError) return null;
-		throw e;
+	} catch {
+		// invalid, or anything else (too deep a nest): it renders, so it never throws
+		return null;
 	}
 }
 
