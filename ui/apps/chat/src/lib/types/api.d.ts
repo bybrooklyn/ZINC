@@ -1,26 +1,6 @@
-import type { ChatMessagePromptProgress, ChatRole } from './chat';
-import type { ModelSidecar } from '#lib/constants/index.ts';
-import type {
-	ContentPartType,
-	FileTypeAudio,
-	ServerModelSource,
-	ServerModelsSseEventType,
-	ServerModelStatus,
-	ServerRole
-} from '#lib/enums/index.ts';
-
-export interface ApiChatCompletionToolCallFunctionDelta {
-	name?: string;
-	arguments?: string;
-}
-
-export interface ApiChatCompletionToolCallDelta {
+export interface ApiChatCompletionToolCall {
 	index?: number;
 	id?: string;
 	type?: string;
-	function?: ApiChatCompletionToolCallFunctionDelta;
-}
-
-export interface ApiChatCompletionToolCall extends ApiChatCompletionToolCallDelta {
-	function?: ApiChatCompletionToolCallFunctionDelta & { arguments?: string };
+	function?: { name?: string; arguments?: string };
 }

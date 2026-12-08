@@ -1,55 +1,11 @@
-import { AttachmentType, ReasoningEffort, ToolSource } from '#lib/enums/index.ts';
+import { AttachmentType } from '#lib/enums/index.ts';
 import type { ChatMessageTimings, ChatMessageType, ChatRole } from '#lib/types/chat.js';
-import type { Group } from '#lib/types/groups.js';
-
-export interface McpServerOverride {
-	serverId: string;
-	enabled: boolean;
-}
 
 export interface DatabaseConversation {
 	currNode: string | null;
 	id: string;
 	lastModified: number;
 	name: string;
-	/** @deprecated See {@link McpServerOverride}. Kept on rows for downgrade compatibility. */
-	mcpServerOverrides?: McpServerOverride[];
-	thinkingEnabled?: boolean;
-	reasoningEffort?: ReasoningEffort;
-	cwd?: string;
-	/** Tool keys disabled for this conversation, incl. server-scoped MCP group keys (`mcp:<serverId>`) */
-	disabledTools?: string[];
-	/** Tool categories disabled for this conversation */
-	disabledToolCategories?: ToolSource[];
-	forkedFromConversationId?: string;
-	/** Out of every sidebar section, found through the search dialog, its pin and group kept. */
-	archived?: boolean;
-	/** Sidebar group the conversation is sorted into. */
-	groupId?: string;
-	pinned?: boolean;
-}
-
-export interface DatabaseMessageExtraAudioFile {
-	type: AttachmentType.AUDIO;
-	name: string;
-	size?: number;
-	base64Data: string;
-	mimeType: string;
-	/** Recorded in the app as a voice message, as opposed to an uploaded audio file. */
-	voice?: true;
-	/** What was said, for reading; a model without audio input gets it in place of the audio. */
-	transcript?: string;
-	/** Normalised 0..1 waveform of the clip; computed from the audio when left out. */
-	peaks?: number[];
-	durationMs?: number;
-}
-
-export interface DatabaseMessageExtraVideoFile {
-	type: AttachmentType.VIDEO;
-	name: string;
-	size?: number;
-	base64Data: string;
-	mimeType: string;
 }
 
 export interface DatabaseMessageExtraImageFile {
@@ -66,16 +22,6 @@ export interface DatabaseMessageExtraLegacyContext {
 	content: string;
 }
 
-export interface DatabaseMessageExtraPdfFile {
-	type: AttachmentType.PDF;
-	base64Data: string;
-	name: string;
-	size?: number;
-	content: string;
-	images?: string[];
-	processedAsImages: boolean;
-}
-
 export interface DatabaseMessageExtraTextFile {
 	type: AttachmentType.TEXT;
 	name: string;
@@ -83,34 +29,9 @@ export interface DatabaseMessageExtraTextFile {
 	content: string;
 }
 
-export interface DatabaseMessageExtraMcpPrompt {
-	type: AttachmentType.MCP_PROMPT;
-	name: string;
-	size?: number;
-	serverName: string;
-	promptName: string;
-	content: string;
-	arguments?: Record<string, string>;
-}
-
-export interface DatabaseMessageExtraMcpResource {
-	type: AttachmentType.MCP_RESOURCE;
-	name: string;
-	size?: number;
-	uri: string;
-	serverName: string;
-	content: string;
-	mimeType?: string;
-}
-
 export type DatabaseMessageExtra =
 	| DatabaseMessageExtraImageFile
 	| DatabaseMessageExtraTextFile
-	| DatabaseMessageExtraAudioFile
-	| DatabaseMessageExtraVideoFile
-	| DatabaseMessageExtraPdfFile
-	| DatabaseMessageExtraMcpPrompt
-	| DatabaseMessageExtraMcpResource
 	| DatabaseMessageExtraLegacyContext;
 
 export interface DatabaseMessage {
@@ -122,20 +43,7 @@ export interface DatabaseMessage {
 	content: string;
 	parent: string | null;
 	thinking?: string;
-	/** Reasoning content produced by the model (separate from visible content) */
 	reasoningContent?: string;
-	/** Serialized JSON array of tool calls made by assistant messages */
-	toolCalls?: string;
-	/** Chat completion id streamed by the server, used to target realtime control (e.g. end reasoning) */
-	completionId?: string;
-	/** Tool call ID for tool result messages (role: 'tool') */
-	toolCallId?: string;
-	/** Working directory the tool call ran with (sent via the x-tool-cwd header), stored per call so the UI can show it accurately even after the conversation cwd changes */
-	toolCwd?: string;
-	/** Internal flag marking a UI-generated message (e.g. a cwd change). The row is sent to the model as a "user" turn so chat templates accept it; the flag is only read by the renderer. */
-	isSynthetic?: boolean;
-	/** Steps a compaction node keeps as written before it, read by the model after its summary */
-	kept?: number;
 	children: string[];
 	extra?: DatabaseMessageExtra[];
 	timings?: ChatMessageTimings;
@@ -164,4 +72,6 @@ export interface ToolStep {
 	files?: { name: string; url: string }[];
 	/** waiting for Allow / Deny / Always (manual mode) */
 	waiting?: boolean;
+	/** zn asks because untrusted content entered the turn */
+	reason?: string;
 }

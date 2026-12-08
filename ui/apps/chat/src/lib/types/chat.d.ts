@@ -1,15 +1,7 @@
-import type { ApiChatCompletionToolCall } from './api';
 import type { DatabaseMessage, DatabaseMessageExtra } from './database';
-import type {
-	AttachmentAction,
-	AttachmentItemEnabledWhen,
-	AttachmentMenuItemId,
-	ChatFormCommandAction,
-	ErrorDialogType,
-	FileMentionEntryType,
-	MessageRole
-} from '#lib/enums/index.ts';
-import type { Component } from 'svelte';
+
+export type ChatRole = 'user' | 'assistant' | 'system' | 'tool';
+export type ChatMessageType = 'root' | 'text' | 'system' | string;
 
 export interface ChatUploadedFile {
 	id: string;
@@ -19,21 +11,8 @@ export interface ChatUploadedFile {
 	file: File;
 	preview?: string;
 	textContent?: string;
-	mcpPrompt?: {
-		serverName: string;
-		promptName: string;
-		arguments?: Record<string, string>;
-	};
 	isLoading?: boolean;
 	loadError?: string;
-	/** A voice message recorded in the chat form. */
-	voice?: ChatUploadedVoice;
-}
-
-/** What a voice message recorded in the chat form carries besides its WAV file. */
-export interface ChatUploadedVoice {
-	durationMs: number;
-	peaks: number[];
 }
 
 export interface ChatAttachmentDisplayItem {
@@ -50,79 +29,17 @@ export interface ChatAttachmentDisplayItem {
 	textContent?: string;
 }
 
-export interface ChatMessagePromptProgress {
-	cache: number;
-	processed: number;
-	time_ms: number;
-	total: number;
-}
-
 export interface ChatMessageTimings {
 	cache_n?: number;
 	predicted_ms?: number;
 	predicted_n?: number;
 	prompt_ms?: number;
 	prompt_n?: number;
-	agentic?: ChatMessageAgenticTimings;
-	compaction?: ChatMessageCompactionTimings;
-}
-
-export interface ChatMessageCompactionTimings {
-	cache_n?: number;
-	predicted_ms?: number;
-	predicted_n?: number;
-	prompt_ms?: number;
-	prompt_n?: number;
-}
-
-export interface ChatMessageAgenticTimings {
-	turns: number;
-	toolCallsCount: number;
-	toolsMs: number;
-	toolCalls?: ChatMessageToolCallTiming[];
-	perTurn?: ChatMessageAgenticTurnStats[];
-	/** Wall time of the whole task, from the prompt to the last token, waits included. */
-	totalMs?: number;
-	llm: {
-		predicted_n: number;
-		predicted_ms: number;
-		prompt_n: number;
-		prompt_ms: number;
-	};
-}
-
-export interface ChatMessageAgenticTurnStats {
-	turn: number;
-	llm: {
-		predicted_n: number;
-		predicted_ms: number;
-		prompt_n: number;
-		prompt_ms: number;
-	};
-	toolCalls: ChatMessageToolCallTiming[];
-	toolsMs: number;
-}
-
-export interface ChatMessageToolCallTiming {
-	/** The call's id; older messages lack it and the wall-clock times. */
-	id?: string;
-	name: string;
-	duration_ms: number;
-	success: boolean;
-	/** Wall-clock start and end (ms since epoch), waits for approval included. */
-	startedAt?: number;
-	endedAt?: number;
 }
 
 export interface AttachmentDisplayItemsOptions {
 	uploadedFiles?: ChatUploadedFile[];
 	attachments?: DatabaseMessageExtra[];
-}
-
-export interface FileMentionEntry {
-	path: string;
-	name: string;
-	type: FileMentionEntryType;
 }
 
 export interface ChatMessageActions {

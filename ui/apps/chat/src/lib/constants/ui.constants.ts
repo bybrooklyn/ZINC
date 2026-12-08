@@ -8,7 +8,7 @@ import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants
 import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
-import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
+import { SidebarAction } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
 export { COLLAPSIBLE_TRANSITION_MS } from '@ggml-org/llama-ui/constants';

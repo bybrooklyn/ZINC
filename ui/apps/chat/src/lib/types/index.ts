@@ -1,6 +1,5 @@
-export type { ApiChatCompletionToolCallFunctionDelta, ApiChatCompletionToolCallDelta, ApiChatCompletionToolCall } from './api';
-export type { ChatUploadedFile, ChatUploadedVoice, ChatAttachmentDisplayItem, ChatMessageActions, ChatMessageActionsContext, ChatFormActionsContext, ChatMessagePromptProgress, ChatMessageTimings, ChatMessageAgenticTimings, ChatMessageCompactionTimings, ChatMessageAgenticTurnStats, ChatMessageToolCallTiming, AttachmentDisplayItemsOptions, FileMentionEntry } from './chat.d';
-export type { McpServerOverride, DatabaseConversation, DatabaseMessageExtraAudioFile, DatabaseMessageExtraVideoFile, DatabaseMessageExtraImageFile, DatabaseMessageExtraLegacyContext, DatabaseMessageExtraMcpPrompt, DatabaseMessageExtraMcpResource, DatabaseMessageExtraPdfFile, DatabaseMessageExtraTextFile, DatabaseMessageExtra, DatabaseMessage, Source, ToolStep } from './database';
+export type { ApiChatCompletionToolCall } from './api';
+export type { ChatRole, ChatMessageType, ChatUploadedFile, ChatAttachmentDisplayItem, ChatMessageActions, ChatMessageActionsContext, ChatFormActionsContext, ChatMessageTimings, AttachmentDisplayItemsOptions } from './chat.d';
+export type { DatabaseConversation, DatabaseMessageExtraImageFile, DatabaseMessageExtraLegacyContext, DatabaseMessageExtraTextFile, DatabaseMessageExtra, DatabaseMessage, Source, ToolStep } from './database';
 export type { SettingsConfigValue, SettingsFieldConfig, SettingsConfigType, SettingsSectionTitle, SettingsSection, SettingsTarget } from './settings';
-export type { ClipboardTextAttachment, ClipboardMcpPromptAttachment, ClipboardAttachment, ParsedClipboardContent } from './common';
 export type { DesktopIconStripItem, MenuAction } from './navigation';

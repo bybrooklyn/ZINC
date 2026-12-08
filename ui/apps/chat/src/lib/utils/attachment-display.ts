@@ -1,24 +1,6 @@
-import { AttachmentType, FileTypeCategory, SpecialFileType } from '#lib/enums/index.ts';
-import type {
-	AttachmentDisplayItemsOptions,
-	ChatAttachmentDisplayItem,
-	ChatUploadedFile
-} from '#lib/types/index.ts';
-import {
-	getFileTypeCategory,
-	getFileTypeCategoryByExtension,
-	isImageFile
-} from '#lib/utils/index.ts';
-
-function getUploadedFileCategory(file: ChatUploadedFile): FileTypeCategory | null {
-	const categoryByMime = getFileTypeCategory(file.type);
-
-	if (categoryByMime) {
-		return categoryByMime;
-	}
-
-	return getFileTypeCategoryByExtension(file.name);
-}
+import { FileTypeCategory } from '#lib/enums/index.ts';
+import type { AttachmentDisplayItemsOptions, ChatAttachmentDisplayItem } from '#lib/types/index.ts';
+import { getUploadedFileCategory, isImageFile } from './attachment-type';
 
 export function getAttachmentDisplayItems(
 	options: AttachmentDisplayItemsOptions
@@ -44,13 +26,7 @@ export function getAttachmentDisplayItems(
 	// Add stored attachments (ChatMessage)
 	for (const [index, attachment] of attachments.entries()) {
 		const isImage = isImageFile(attachment);
-		let preview: string | undefined;
-		if (isImage && 'base64Url' in attachment) {
-			preview = attachment.base64Url;
-		} else if (attachment.type === AttachmentType.PDF && attachment.processedAsImages) {
-			// first rendered page is the thumbnail of a PDF sent as images
-			preview = attachment.images?.[0];
-		}
+		const preview = isImage && 'base64Url' in attachment ? attachment.base64Url : undefined;
 		items.push({
 			attachment,
 			attachmentIndex: index,

@@ -1,92 +1,17 @@
 import { AttachmentType, FileTypeCategory } from '#lib/enums/index.ts';
-import type { DatabaseMessageExtraImageFile } from '#lib/types/index.ts';
 import { getFileTypeCategory, getFileTypeCategoryByExtension } from '#lib/utils/index.ts';
 
-function getUploadedFileCategory(uploadedFile: ChatUploadedFile): FileTypeCategory | null {
-	// First try MIME type
-	const categoryByMime = getFileTypeCategory(uploadedFile.type);
-
-	if (categoryByMime) {
-		return categoryByMime;
-	}
-
-	// Fallback to extension (browsers don't always provide correct MIME types)
-	return getFileTypeCategoryByExtension(uploadedFile.name);
+export function getUploadedFileCategory(file: ChatUploadedFile): FileTypeCategory | null {
+	// browsers don't always provide the MIME type
+	return getFileTypeCategory(file.type) ?? getFileTypeCategoryByExtension(file.name);
 }
 
-export function isTextFile(
-	attachment?: DatabaseMessageExtra,
-	uploadedFile?: ChatUploadedFile
-): boolean {
-	if (uploadedFile) {
-		return getUploadedFileCategory(uploadedFile) === FileTypeCategory.TEXT;
-	}
+const is = (category: FileTypeCategory, stored: (a: DatabaseMessageExtra) => boolean) =>
+	(attachment?: DatabaseMessageExtra, uploadedFile?: ChatUploadedFile): boolean =>
+		uploadedFile ? getUploadedFileCategory(uploadedFile) === category : !!attachment && stored(attachment);
 
-	if (attachment) {
-		return (
-			attachment.type === AttachmentType.TEXT || attachment.type === AttachmentType.LEGACY_CONTEXT
-		);
-	}
-
-	return false;
-}
-
-export function isImageFile(
-	attachment?: DatabaseMessageExtra,
-	uploadedFile?: ChatUploadedFile
-): boolean {
-	if (uploadedFile) {
-		return getUploadedFileCategory(uploadedFile) === FileTypeCategory.IMAGE;
-	}
-
-	if (attachment) {
-		return attachment.type === AttachmentType.IMAGE;
-	}
-
-	return false;
-}
-
-export function isPdfFile(
-	attachment?: DatabaseMessageExtra,
-	uploadedFile?: ChatUploadedFile
-): boolean {
-	if (uploadedFile) {
-		return getUploadedFileCategory(uploadedFile) === FileTypeCategory.PDF;
-	}
-
-	if (attachment) {
-		return attachment.type === AttachmentType.PDF;
-	}
-
-	return false;
-}
-
-export function isAudioFile(
-	attachment?: DatabaseMessageExtra,
-	uploadedFile?: ChatUploadedFile
-): boolean {
-	if (uploadedFile) {
-		return getUploadedFileCategory(uploadedFile) === FileTypeCategory.AUDIO;
-	}
-
-	if (attachment) {
-		return attachment.type === AttachmentType.AUDIO;
-	}
-
-	return false;
-}
-
-export function isVideoFile(
-	attachment?: DatabaseMessageExtra,
-	uploadedFile?: ChatUploadedFile
-): boolean {
-	if (uploadedFile) {
-		return getUploadedFileCategory(uploadedFile) === FileTypeCategory.VIDEO;
-	}
-
-	if (attachment) {
-		return attachment.type === AttachmentType.VIDEO;
-	}
-
-	return false;
-}
+export const isTextFile = is(FileTypeCategory.TEXT, (a) => a.type === AttachmentType.TEXT || a.type === AttachmentType.LEGACY_CONTEXT);
+export const isImageFile = is(FileTypeCategory.IMAGE, (a) => a.type === AttachmentType.IMAGE);
+export const isPdfFile = is(FileTypeCategory.PDF, () => false);
+export const isAudioFile = is(FileTypeCategory.AUDIO, () => false);
+export const isVideoFile = is(FileTypeCategory.VIDEO, () => false);

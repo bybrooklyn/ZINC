@@ -2,7 +2,6 @@
 	import { Music, Video, X } from '@lucide/svelte';
 	import { ActionIcon } from '#lib/components/app/index.ts';
 	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
-	import { AttachmentType } from '#lib/enums/index.ts';
 	import {
 		formatFileSize,
 		getFileTypeLabel,
@@ -53,22 +52,11 @@
 			return getFileTypeLabel(uploadedFile.type);
 		}
 		if (attachment) {
-			if ('mimeType' in attachment && attachment.mimeType) {
-				return getFileTypeLabel(attachment.mimeType);
-			}
 			if (attachment.type) {
 				return getFileTypeLabel(attachment.type);
 			}
 		}
 		return getFileTypeLabel(name);
-	});
-
-	let pdfProcessingMode = $derived.by(() => {
-		if (attachment?.type === AttachmentType.PDF) {
-			const pdfAttachment = attachment as { processedAsImages?: boolean };
-			return pdfAttachment.processedAsImages ? 'Sent as Image' : 'Sent as Text';
-		}
-		return null;
 	});
 </script>
 
@@ -139,7 +127,7 @@
 					<div class="flex min-w-0 flex-1 flex-col items-start text-left">
 						<span class="w-full truncate text-label text-foreground">{name}</span>
 
-						{@render info(pdfProcessingMode || (size ? formatFileSize(size) : undefined))}
+						{@render info(size ? formatFileSize(size) : undefined)}
 
 						{#if textContent}
 							{@render textPreview(textContent)}
@@ -172,7 +160,7 @@
 				{name}
 			</span>
 
-			{@render info(pdfProcessingMode || (size ? formatFileSize(size) : undefined))}
+			{@render info(size ? formatFileSize(size) : undefined)}
 		</div>
 
 		{#if !readonly}

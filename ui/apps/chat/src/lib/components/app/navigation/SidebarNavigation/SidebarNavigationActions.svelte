@@ -34,7 +34,7 @@
 			(item) =>
 				uiStore.isSidebarActionShown(item.action) &&
 				(!deviceStore.isMobile ||
-					(item.action !== SidebarAction.MANAGE_MODELS && item.action !== SidebarAction.SEARCH))
+					item.action !== SidebarAction.SEARCH)
 		)
 	);
 	let initialized = $state(false);

@@ -17,6 +17,4 @@ export { maskInlineLaTeX, preprocessLaTeX } from './latex-protection';
 export { hapticTap } from './haptics';
 export { loadHighlightTheme } from './highlight-theme';
 export { getImageErrorFallbackHtml } from './image-error-fallback';
-export { abbreviateWorkingDir, abbreviateHome, lastPathSegment, CWD_CHANGED_PREFIX, CWD_CLEARED_TEXT } from './path-display';
-export { fileMentionLinkRe, MENTION_BADGE_CLASSNAME, MENTION_BADGE_ICON_CLASSNAME, MENTION_BADGE_SVG_ATTRIBUTES, MENTION_BADGE_FILE_ICON_PATHS, MENTION_BADGE_FOLDER_ICON_PATHS, stripMentionLinks } from './mention-badge';
 export { remToPx } from './css';

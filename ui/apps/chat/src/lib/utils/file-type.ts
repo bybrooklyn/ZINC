@@ -1,178 +1,22 @@
-import {
-	AUDIO_FILE_TYPES,
-	IMAGE_FILE_TYPES,
-	PDF_FILE_TYPES,
-	TEXT_FILE_TYPES,
-	VIDEO_FILE_TYPES
-} from '#lib/constants/index.ts';
-import {
-	FileExtensionAudio,
-	FileExtensionImage,
-	FileExtensionPdf,
-	FileExtensionText,
-	FileTypeCategory,
-	MimeTypeApplication,
-	MimeTypeAudio,
-	MimeTypeImage,
-	MimeTypeText,
-	MimeTypeVideo
-} from '#lib/enums/index.ts';
+// ZInC: zn sorts uploads itself (docs/29); this only picks the thumbnail
+import { FileTypeCategory } from '#lib/enums/index.ts';
 
-function normalizeMimeType(mimeType: string): string {
-	return mimeType.trim().toLowerCase();
-}
+const BY_EXTENSION: [RegExp, FileTypeCategory][] = [
+	[/\.(jpe?g|png|gif|webp|svg|heic|heif)$/, FileTypeCategory.IMAGE],
+	[/\.(mp3|wav|ogg|m4a|opus)$/, FileTypeCategory.AUDIO],
+	[/\.(mp4|webm|ogv|mov)$/, FileTypeCategory.VIDEO],
+	[/\.pdf$/, FileTypeCategory.PDF]
+];
 
 export function getFileTypeCategory(mimeType: string): FileTypeCategory | null {
-	switch (normalizeMimeType(mimeType)) {
-		// Images
-		case MimeTypeImage.JPEG:
-		case MimeTypeImage.PNG:
-		case MimeTypeImage.GIF:
-		case MimeTypeImage.WEBP:
-		case MimeTypeImage.SVG:
-		case MimeTypeImage.HEIC:
-		case MimeTypeImage.HEIF:
-			return FileTypeCategory.IMAGE;
-		// Audio
-		case MimeTypeAudio.MP3_MPEG:
-		case MimeTypeAudio.MP3:
-		case MimeTypeAudio.MP4:
-		case MimeTypeAudio.OGG:
-		case MimeTypeAudio.WAV:
-		case MimeTypeAudio.WAVE:
-		case MimeTypeAudio.X_WAV:
-		case MimeTypeAudio.X_WAVE:
-		case MimeTypeAudio.VND_WAVE:
-		case MimeTypeAudio.X_PN_WAV:
-		case MimeTypeAudio.WEBM:
-		case MimeTypeAudio.WEBM_OPUS:
-			return FileTypeCategory.AUDIO;
-		// Video
-		case MimeTypeVideo.MP4:
-		case MimeTypeVideo.OGG:
-		case MimeTypeVideo.WEBM:
-			return FileTypeCategory.VIDEO;
-		// PDF
-		case MimeTypeApplication.PDF:
-			return FileTypeCategory.PDF;
-		// Text
-		case MimeTypeText.PLAIN:
-		case MimeTypeText.MARKDOWN:
-		case MimeTypeText.ASCIIDOC:
-		case MimeTypeText.JAVASCRIPT:
-		case MimeTypeText.JAVASCRIPT_APP:
-		case MimeTypeText.TYPESCRIPT:
-		case MimeTypeText.JSX:
-		case MimeTypeText.TSX:
-		case MimeTypeText.CSS:
-		case MimeTypeText.HTML:
-		case MimeTypeText.JSON:
-		case MimeTypeText.XML_TEXT:
-		case MimeTypeText.XML_APP:
-		case MimeTypeText.YAML_TEXT:
-		case MimeTypeText.YAML_APP:
-		case MimeTypeText.CSV:
-		case MimeTypeText.PYTHON:
-		case MimeTypeText.JAVA:
-		case MimeTypeText.CPP_SRC:
-		case MimeTypeText.C_SRC:
-		case MimeTypeText.C_HDR:
-		case MimeTypeText.PHP:
-		case MimeTypeText.RUBY:
-		case MimeTypeText.GO:
-		case MimeTypeText.RUST:
-		case MimeTypeText.SHELL:
-		case MimeTypeText.BAT:
-		case MimeTypeText.SQL:
-		case MimeTypeText.R:
-		case MimeTypeText.SCALA:
-		case MimeTypeText.KOTLIN:
-		case MimeTypeText.SWIFT:
-		case MimeTypeText.DART:
-		case MimeTypeText.VUE:
-		case MimeTypeText.SVELTE:
-		case MimeTypeText.LATEX:
-		case MimeTypeText.BIBTEX:
-		case MimeTypeText.CUDA:
-		case MimeTypeText.CPP_HDR:
-		case MimeTypeText.CSHARP:
-		case MimeTypeText.HASKELL:
-		case MimeTypeText.PROPERTIES:
-		case MimeTypeText.TEX:
-		case MimeTypeText.TEX_APP:
-			return FileTypeCategory.TEXT;
-		default:
-			return null;
-	}
+	const m = mimeType.trim().toLowerCase();
+	if (m === 'application/pdf') return FileTypeCategory.PDF;
+	const top = m.split('/')[0];
+	if (top === 'image' || top === 'audio' || top === 'video' || top === 'text') return top as FileTypeCategory;
+	return /json|xml|javascript|typescript|x-sh|yaml|toml/.test(m) ? FileTypeCategory.TEXT : null;
 }
 
 export function getFileTypeCategoryByExtension(filename: string): FileTypeCategory | null {
-	const extension = filename.toLowerCase().substring(filename.lastIndexOf('.'));
-
-	switch (extension) {
-		// Images
-		case FileExtensionImage.JPG:
-		case FileExtensionImage.JPEG:
-		case FileExtensionImage.PNG:
-		case FileExtensionImage.GIF:
-		case FileExtensionImage.WEBP:
-		case FileExtensionImage.SVG:
-		case FileExtensionImage.HEIC:
-		case FileExtensionImage.HEIF:
-			return FileTypeCategory.IMAGE;
-		// Audio
-		case FileExtensionAudio.MP3:
-		case FileExtensionAudio.WAV:
-			return FileTypeCategory.AUDIO;
-		// PDF
-		case FileExtensionPdf.PDF:
-			return FileTypeCategory.PDF;
-		// Text
-		case FileExtensionText.TXT:
-		case FileExtensionText.MD:
-		case FileExtensionText.ADOC:
-		case FileExtensionText.JS:
-		case FileExtensionText.TS:
-		case FileExtensionText.JSX:
-		case FileExtensionText.TSX:
-		case FileExtensionText.CSS:
-		case FileExtensionText.HTML:
-		case FileExtensionText.HTM:
-		case FileExtensionText.JSON:
-		case FileExtensionText.XML:
-		case FileExtensionText.YAML:
-		case FileExtensionText.YML:
-		case FileExtensionText.CSV:
-		case FileExtensionText.LOG:
-		case FileExtensionText.PY:
-		case FileExtensionText.JAVA:
-		case FileExtensionText.CPP:
-		case FileExtensionText.C:
-		case FileExtensionText.H:
-		case FileExtensionText.PHP:
-		case FileExtensionText.RB:
-		case FileExtensionText.GO:
-		case FileExtensionText.RS:
-		case FileExtensionText.SH:
-		case FileExtensionText.BAT:
-		case FileExtensionText.SQL:
-		case FileExtensionText.R:
-		case FileExtensionText.SCALA:
-		case FileExtensionText.KT:
-		case FileExtensionText.SWIFT:
-		case FileExtensionText.DART:
-		case FileExtensionText.VUE:
-		case FileExtensionText.SVELTE:
-		case FileExtensionText.TEX:
-		case FileExtensionText.BIB:
-		case FileExtensionText.COMP:
-		case FileExtensionText.CU:
-		case FileExtensionText.CUH:
-		case FileExtensionText.HPP:
-		case FileExtensionText.HS:
-		case FileExtensionText.PROPERTIES:
-			return FileTypeCategory.TEXT;
-		default:
-			return null;
-	}
+	const name = filename.toLowerCase();
+	return BY_EXTENSION.find(([re]) => re.test(name))?.[1] ?? (name.includes('.') ? FileTypeCategory.TEXT : null);
 }
