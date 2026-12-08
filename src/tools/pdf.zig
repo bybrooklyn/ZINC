@@ -7,6 +7,7 @@ const zipr = @import("zipr.zig");
 const max_stream = 64 << 20;
 const max_total = 256 << 20; // all streams of one file, inflated
 const max_cmap = 1 << 18; // entries one ToUnicode map writes
+const max_content = 64 << 20; // content stream bytes parsed per file
 const Obj = struct { dict: []const u8, stream: ?[]const u8 = null };
 const CMap = struct { width: usize = 1, map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty };
 
@@ -15,18 +16,24 @@ pub fn text(a: std.mem.Allocator, data: []const u8) ![]const u8 {
     try readObjects(a, data, &objs);
     // fonts by resource name -> their ToUnicode map
     var cmaps: std.StringHashMapUnmanaged(*CMap) = .empty;
+    var fonts: std.AutoHashMapUnmanaged(u32, void) = .empty; // font dicts read (by number)
     var it = objs.iterator();
-    while (it.next()) |kv| try fontNames(a, &objs, kv.value_ptr.dict, &cmaps);
+    while (it.next()) |kv| try fontNames(a, &objs, kv.value_ptr.dict, &cmaps, &fonts);
     var out: std.ArrayList(u8) = .empty;
     var pages: std.ArrayList(u32) = .empty;
     var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
     if (rootPages(&objs)) |root| try kids(a, &objs, root, &pages, &seen, 0);
+    var spent: usize = 0; // one stream listed many times was parsed each time
     for (pages.items) |p| {
         const d = (objs.get(p) orelse continue).dict;
         const at = std.mem.indexOf(u8, d, "/Contents") orelse continue;
         var refs: std.ArrayList(u32) = .empty;
         try parseRefs(a, d[at + 9 ..], &refs, true);
-        for (refs.items) |r| if (objs.get(r)) |o| if (o.stream) |s| try content(a, s, &cmaps, &out);
+        for (refs.items) |r| if (objs.get(r)) |o| if (o.stream) |s| {
+            spent += s.len;
+            if (spent > max_content) return out.items;
+            try content(a, s, &cmaps, &out);
+        };
         try newline(a, &out);
         try out.appendSlice(a, "\n");
     }
@@ -155,7 +162,7 @@ fn kids(a: std.mem.Allocator, objs: *std.AutoHashMapUnmanaged(u32, Obj), n: u32,
 }
 
 /// "/Font << /F1 5 0 R ... >>" (or "/Font 9 0 R"): each name's ToUnicode map.
-fn fontNames(a: std.mem.Allocator, objs: *std.AutoHashMapUnmanaged(u32, Obj), d: []const u8, cmaps: *std.StringHashMapUnmanaged(*CMap)) !void {
+fn fontNames(a: std.mem.Allocator, objs: *std.AutoHashMapUnmanaged(u32, Obj), d: []const u8, cmaps: *std.StringHashMapUnmanaged(*CMap), fonts: *std.AutoHashMapUnmanaged(u32, void)) !void {
     var i: usize = 0;
     while (std.mem.indexOfPos(u8, d, i, "/Font")) |at| {
         i = at + 5;
@@ -164,6 +171,7 @@ fn fontNames(a: std.mem.Allocator, objs: *std.AutoHashMapUnmanaged(u32, Obj), d:
             var one: std.ArrayList(u32) = .empty;
             try parseRefs(a, rest, &one, false);
             if (one.items.len == 0) continue;
+            if ((try fonts.getOrPut(a, one.items[0])).found_existing) continue; // read once
             rest = std.mem.trimStart(u8, (objs.get(one.items[0]) orelse continue).dict, " \r\n\t");
             if (!std.mem.startsWith(u8, rest, "<<")) continue;
         }
@@ -469,4 +477,16 @@ test "hostile PDFs finish in linear time (a fetched page holds the model)" {
     try std.testing.expect(m.map.count() <= 65536);
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     try std.testing.expect(ts.sec - t0 < 4);
+    // one big content stream listed by many pages, and many objects naming one big font dict
+    var doc: std.ArrayList(u8) = .empty;
+    try doc.appendSlice(a, "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj 2 0 obj << /Kids [3 0 R] >> endobj 3 0 obj << /Contents [");
+    try doc.appendSlice(a, try rep(a, "5 0 R ", 200));
+    try doc.appendSlice(a, "] >> endobj 5 0 obj << /Length 0 >> stream\n");
+    try doc.appendSlice(a, try rep(a, "(ab) Tj\n", 128 << 10)); // 1 MiB
+    try doc.appendSlice(a, "endstream endobj 6 0 obj << ");
+    try doc.appendSlice(a, try rep(a, "/F 9 0 R ", 50_000));
+    try doc.appendSlice(a, ">> endobj ");
+    for (10..20_010) |k| try doc.print(a, "{d} 0 obj << /Font 6 0 R >> endobj ", .{k});
+    const out = try text(a, doc.items);
+    try std.testing.expect(out.len <= max_content / 3); // parsing stopped at the budget
 }
