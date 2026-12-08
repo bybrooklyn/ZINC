@@ -211,7 +211,9 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     errdefer d.pull(st) catch {};
     // attention first: it takes more off the CPU than the streamed experts
     const ahead = st.pf_ahead;
-    const pfa = if (st.kv_f32 or st.kv_codec != .bf16 or tokens.len + ahead < PfAttn.min_tokens) null else PfAttn.take(&d.pfa, st.allocator, gpu, c, st, st.layers, st.pos, st.pos + tokens.len + ahead, @min(tokens.len, per)) catch null;
+    // (leaving the expert ring its least: fewer K/V slots, not CPU experts)
+    const leave = if (xpf.Opts.fromEnv()) |o| (if (@min(tokens.len, per) >= o.min_tokens and !d.xpf_off) streamBytes(c, @min(tokens.len, per)) else 0) else 0;
+    const pfa = if (st.kv_f32 or st.kv_codec != .bf16 or tokens.len + ahead < PfAttn.min_tokens) null else PfAttn.take(&d.pfa, st.allocator, gpu, c, st, st.layers, st.pos, st.pos + tokens.len + ahead, @min(tokens.len, per), leave) catch null;
     // kept for the prompt's next slice, else its VRAM back to decode
     defer if (ahead == 0 or pfa == null) dropKept(st);
     errdefer dropKept(st);
@@ -496,29 +498,36 @@ fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *pre
 /// the chunk's length, so bigger chunks pay it fewer times (zn bench prefill: CPU experts
 /// also drop from 24 to 17 us a token at 512 -> 2048). Beside a bf16 trunk on 8 GB
 /// (~1.3 GB left) that fits ~1024 with a layer of ring; 2 layers and 600 MB fit none.
+/// Attention is counted at one K/V slot: a longer chunk saves more than re-sent K/V costs.
 fn chunkFor(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize) usize {
     if (std.c.getenv("ZINC_PREFILL_CHUNK")) |v| return @max(1, std.fmt.parseInt(usize, std.mem.span(v), 10) catch per);
     if (per < 256 or n_tok <= per or d.xpf_off or st.calib != null or st.collect != null or st.weight_probe != null or st.bf16_experts) return per;
     if (xpf.Opts.fromEnv() == null) return per;
     const c = &m.cfg;
     const H = c.hidden_size;
-    const I = c.moe_inter;
     var buf: usize = 0;
     for (Bufs.allocSizes(c)) |sz| buf += 4 * sz;
-    // streamer work buffers, the GEMMs' F16 inputs and the GDN core's scratch, a token
-    const tok = buf + H + H / 16 + c.top_k * (9 * I + I / 16 + 4 * H + 16) + 2 * H * c.hc_count + 4 * c.num_v_heads * (2 * 128 + 1);
-    const expert = 2 * I / 8 * (H / 128) * 384 + 2 * I * (H / 128) * 2 + H / 8 * (I / 128) * 512 + H * (I / 128) * 2;
-    const ring = c.num_experts * expert; // a layer: the streamer's least (xpf min_r)
+    // the GEMMs' F16 inputs and the GDN core's scratch, a token
+    const tok = buf + 2 * H * c.hc_count + 4 * c.num_v_heads * (2 * 128 + 1);
     var n_attn: usize = 0;
     for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
-    const held = if (d.pfa) |x| PfAttn.bytes(c, n_attn, x.cap, x.n_cap) else 0;
+    const held = if (d.pfa) |x| PfAttn.slotBytes(c, x.slots, n_attn, x.cap, x.n_cap) else 0;
     const free = d.gpu.freeVram() + d.pf.cap * buf + held;
     for ([_]usize{ 4096, 3072, 2048, 1536, 1024, 768 }) |cand| {
-        const kv = PfAttn.bytes(c, n_attn, st.pos + n_tok + st.pf_ahead, cand);
+        // attention at its least (a slot of K/V: layers take turns sending theirs up)
+        const kv = PfAttn.slotBytes(c, 1, n_attn, st.pos + n_tok + st.pf_ahead, cand);
         // (the streamer and attention each leave 300 MB free; 50 MB of slack)
-        if (cand > per and cand * tok + ring + kv + (350 << 20) <= free) return @min(cand, n_tok);
+        if (cand > per and cand * tok + streamBytes(c, cand) + kv + (350 << 20) <= free) return @min(cand, n_tok);
     }
     return per;
+}
+
+/// The expert streamer's least for chunks of n: a layer of ring and its work buffers.
+fn streamBytes(c: anytype, n: usize) u64 {
+    const H = c.hidden_size;
+    const I = c.moe_inter;
+    const expert = 2 * I / 8 * (H / 128) * 384 + 2 * I * (H / 128) * 2 + H / 8 * (I / 128) * 512 + H * (I / 128) * 2;
+    return c.num_experts * expert + n * (H + H / 16 + c.top_k * (9 * I + I / 16 + 4 * H + 16));
 }
 
 /// The expert streamer for chunks of up to `cap` tokens (made on first use), or null: the

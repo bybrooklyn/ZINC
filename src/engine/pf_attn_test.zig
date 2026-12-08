@@ -164,7 +164,10 @@ test "resident prefill in 1024-, 2048- and 4096-token chunks matches the CPU pre
     defer cpu.deinit();
     const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
     defer gpa.free(want);
-    for ([_]usize{ 1024, 2048, 4096 }) |chunk| {
+    defer PfAttn.max_slots = null;
+    const refills0 = PfAttn.refills;
+    for ([_]usize{ 1024, 2048, 4096, 1024 }, 0..) |chunk, i| {
+        PfAttn.max_slots = if (i == 3) 1 else null; // last: one K/V slot, the layers take turns
         var g = try mz.State.init(gpa, &model);
         defer g.deinit();
         g.gpu = gpu;
@@ -173,6 +176,7 @@ test "resident prefill in 1024-, 2048- and 4096-token chunks matches the CPU pre
         const got = (try model.prefill(&g, toks, true, null)).?;
         for (want, got) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
     }
+    try testing.expect(PfAttn.refills > refills0);
     try testing.expect(!gpu.failed);
 }
 
