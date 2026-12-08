@@ -22,7 +22,8 @@ const usage =
     \\  record of this machine and config. --dry: the tiny model (src/testdata/qwen4_tiny),
     \\  byte tokens, short counts, ~/.zinc/perf/dry.jsonl.
     \\  Invalid when anonymous pages fault back from swap (--max-majflt) or pages are swapped
-    \\  out (--max-swap) while measuring; file faults (the PLE rows) are by design.
+    \\  out (--max-swap) while measuring, the run's cgroup's where the kernel counts them;
+    \\  file faults (the PLE rows) are by design.
     \\  Exit: 0 ok, 2 invalid (machine too loaded), 3 regression, 4 load failure.
     \\
 ;

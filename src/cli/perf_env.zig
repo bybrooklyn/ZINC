@@ -8,7 +8,7 @@ pub const Proc = struct { name: []const u8 = "", pid: u32 = 0, rss_mib: u64 = 0 
 pub const Counters = struct {
     majflt: u64 = 0, // ours, file-backed too (the PLE rows are read from disk by design)
     swap_pages: u64 = 0, // pswpin + pswpout
-    swap_out: u64 = 0, // pswpout
+    swap_out: u64 = 0, // pswpout: our cgroup's, else the system's
     anon_refault: u64 = 0, // anonymous pages faulted back in: our cgroup's, else the system's
 
     pub fn now(io: std.Io) Counters {
@@ -25,6 +25,8 @@ pub const Counters = struct {
             var mb: [8192]u8 = undefined;
             const ms = read(io, p, &mb);
             if (std.mem.indexOf(u8, ms, "workingset_refault_anon ") != null) c.anon_refault = field(ms, "workingset_refault_anon ");
+            // (other jobs' swapping is load, not this run's pages)
+            if (std.mem.indexOf(u8, ms, "\npswpout ") != null) c.swap_out = field(ms, "pswpout ");
         }
         return c;
     }
