@@ -12,10 +12,11 @@ const Fx = struct {
     buf: [128]u8 = undefined,
 
     fn call(f: *Fx, a: std.mem.Allocator, name: []const u8, args: []const u8) !tool.Result {
-        var c: tool.Ctx = .{ .arena = a, .env = &f.env, .conversation = "w", .cites = &f.t };
+        // as the loop does: the call numbers alone, then its result joins the turn's table
+        var c: tool.Ctx = .{ .arena = a, .env = &f.env, .conversation = "w", .first_source = f.t.next(), .turn = &f.t };
         const v = try std.json.parseFromSliceLeaky(std.json.Value, a, args, .{});
         const fun = if (std.mem.eql(u8, name, "web_search")) &webtools.webSearch else &webtools.fetchUrl;
-        return fun(undefined, &c, v.object);
+        return tool.intoTurn(&f.t, a, try fun(undefined, &c, v.object));
     }
 
     fn fetch(f: *Fx, a: std.mem.Allocator, path: []const u8, extra: []const u8) !tool.Result {

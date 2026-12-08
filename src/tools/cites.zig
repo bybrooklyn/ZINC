@@ -34,12 +34,29 @@ pub const Cites = struct {
         return n;
     }
 
-    /// A source a tool numbered itself (from first_source): kept unless its page is known.
-    pub fn note(c: *Cites, a: std.mem.Allocator, s: Source) !void {
-        const k = try key(a, s.url);
-        for (c.keys.items) |x| if (std.mem.eql(u8, x, k)) return;
-        try c.list.append(a, s);
-        try c.keys.append(a, k);
+    pub const Merged = struct { text: []const u8, preview: []const u8, sources: []Source };
+
+    /// A call's own numbers (it numbers alone, so calls can run at once) made the turn's, on
+    /// the loop's thread in call order: a known page keeps its number, a new one takes the
+    /// next. The "[n] " opening a source's line in `text`, and "[n]" in `preview`, follow.
+    /// Sources keep the URL the call showed (the fetch allow list matches it).
+    pub fn merge(c: *Cites, a: std.mem.Allocator, text: []const u8, preview: []const u8, sources: []const Source, search: []const u8) !Merged {
+        const out = try a.alloc(Source, sources.len);
+        const from = try a.alloc(usize, sources.len);
+        for (sources, out, from) |s, *o, *f| {
+            const g = try c.add(a, s);
+            f.* = s.n;
+            o.* = s;
+            o.n = g.n;
+            if (o.domain.len == 0) o.domain = g.domain;
+            if (o.date.len == 0) o.date = g.date;
+        }
+        if (search.len > 0) {
+            const ns = try a.alloc(usize, out.len);
+            for (out, ns) |s, *n| n.* = s.n;
+            try c.searched(a, search, ns);
+        }
+        return .{ .text = try renumber(a, text, from, out, true), .preview = try renumber(a, preview, from, out, false), .sources = out };
     }
 
     pub fn next(c: *const Cites) usize {
@@ -66,6 +83,39 @@ pub const Cites = struct {
         return if (c.searches.items.len > 0) c.searches.items[c.searches.items.len - 1].query else "";
     }
 };
+
+/// `s` with "[from[i]]" as "[to[i].n]": in `lines` mode only a "[k] " that opens a line,
+/// once per source (the tool's own markers, not page text), else every one.
+fn renumber(a: std.mem.Allocator, s: []const u8, from: []const usize, to: []const Source, lines: bool) ![]const u8 {
+    for (from, to) |f, t| {
+        if (f != t.n) break;
+    } else return s;
+    const done = try a.alloc(bool, from.len);
+    @memset(done, false);
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '[' and (!lines or i == 0 or s[i - 1] == '\n')) if (std.mem.indexOfScalarPos(u8, s[0..@min(s.len, i + 8)], i, ']')) |e| {
+            const k = std.fmt.parseInt(usize, s[i + 1 .. e], 10) catch 0;
+            const spaced = e + 1 < s.len and s[e + 1] == ' ';
+            const hit: ?usize = for (from, done, 0..) |f, d, j| {
+                if (k > 0 and f == k and !d and (spaced or !lines)) break j;
+            } else null;
+            if (hit) |j| {
+                try out.print(a, "[{d}]", .{to[j].n});
+                done[j] = lines;
+                i = e + 1;
+            } else {
+                try out.append(a, s[i]);
+                i += 1;
+            }
+            continue;
+        };
+        try out.append(a, s[i]);
+        i += 1;
+    }
+    return out.items;
+}
 
 /// Lower case, single spaces.
 fn norm(buf: []u8, s: []const u8) []const u8 {
@@ -169,4 +219,23 @@ test "one number per page across calls; tracking and arXiv versions folded" {
     try std.testing.expect(c.repeated("other") == null);
     try std.testing.expectEqualStrings("newest llm research", c.lastQuery());
     try std.testing.expectEqualStrings("host.org", domain("https://user@host.org:8080/x"));
+}
+
+test "merge: a call's own numbers become the turn's; only its markers follow" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c: Cites = .{};
+    _ = try c.merge(a, "[1] A\n", "[1] A", &.{.{ .n = 1, .title = "A", .url = "https://a.org/" }}, "Q one");
+    // the next call numbered from 2 alone: B is new, A is known
+    const m = try c.merge(a, "Results\n\n[2] B\nhttps://b.org/\n[3] A again\nhttps://www.a.org\n[3] stays, see [2]\n", "[2] B (b.org) \u{b7} [3] A (a.org)", &.{
+        .{ .n = 2, .title = "B", .url = "https://b.org/" },
+        .{ .n = 3, .title = "A", .url = "https://www.a.org" },
+    }, "");
+    try std.testing.expectEqualStrings("Results\n\n[2] B\nhttps://b.org/\n[1] A again\nhttps://www.a.org\n[3] stays, see [2]\n", m.text);
+    try std.testing.expectEqualStrings("[2] B (b.org) \u{b7} [1] A (a.org)", m.preview);
+    try std.testing.expectEqual(@as(usize, 1), m.sources[1].n);
+    try std.testing.expectEqualStrings("https://www.a.org", m.sources[1].url); // as shown
+    try std.testing.expectEqual(@as(usize, 3), c.next());
+    try std.testing.expectEqualStrings("q one", c.lastQuery());
 }

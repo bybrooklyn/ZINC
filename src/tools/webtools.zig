@@ -39,13 +39,13 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
     const n: usize = @intCast(std.math.clamp(tool.int(args, "n") orelse 6, 1, 10));
     const recency = std.meta.stringToEnum(engines.Recency, tool.str(args, "recency") orelse "");
     const t = c.table();
-    if (t.repeated(q)) |ns| {
+    if (c.turn) |turn| if (turn.repeated(q)) |ns| {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(a, "Already searched this turn; its results were");
         for (ns) |x| try out.print(a, " [{d}]", .{x});
         try out.appendSlice(a, ". Open one with fetch_url, or search with different words.");
         return .{ .text = out.items, .summary = "Same search again" };
-    }
+    };
     const query = if (c.domains) |d| try d.query(a, q) else q;
     const found = engines.search(a, io, c.env.search, c.env.web, query, recency) catch |e| switch (e) {
         error.SearchRefused => return .{ .ok = false, .text = "The search engine refused the request (too many searches). Answer from what you have, or try once more later.", .summary = "Search refused (rate limit)" },
@@ -69,10 +69,8 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
     if (found.note.len > 0) try out.print(a, "({s})\n", .{found.note});
     var preview: std.ArrayList(u8) = .empty;
     const src = try a.alloc(tool.Source, r.hits.len);
-    const ns = try a.alloc(usize, r.hits.len);
-    for (r.hits, src, ns) |h, *s, *num| {
+    for (r.hits, src) |h, *s| {
         s.* = try t.add(a, .{ .title = h.title, .url = h.url, .date = h.date });
-        num.* = s.n;
         try out.print(a, "\n[{d}] {s}\n{s} \u{b7} {s}", .{ s.n, h.title, s.url, s.domain });
         if (h.date.len > 0) try out.print(a, " \u{b7} {s}", .{h.date});
         const snip = try reader.collapse(a, h.snippet);
@@ -82,8 +80,7 @@ pub fn webSearch(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Res
         try preview.print(a, "{s}[{d}] {s} ({s})", .{ if (preview.items.len > 0) " \u{b7} " else "", s.n, h.title, s.domain });
     }
     if (r.junk + r.dupes > 0) try out.print(a, "\n(Left out: {d} listing, search or login pages; {d} duplicates or more from the same site.)\n", .{ r.junk, r.dupes });
-    try t.searched(a, q, ns);
-    return .{ .text = out.items, .summary = try std.fmt.allocPrint(a, "Found {d} results", .{r.hits.len}), .sources = src, .preview = preview.items };
+    return .{ .text = out.items, .summary = try std.fmt.allocPrint(a, "Found {d} results", .{r.hits.len}), .sources = src, .preview = preview.items, .search = q };
 }
 
 fn pastName(r: engines.Recency) []const u8 {
@@ -130,7 +127,7 @@ pub fn fetchUrl(_: *const tool.Tool, c: *tool.Ctx, args: Obj) anyerror!tool.Resu
         return .{ .ok = false, .text = try std.fmt.allocPrint(a, "unsupported content type {s}", .{ct}), .summary = "Unsupported type" };
     const t = c.table();
     const src = try t.add(a, .{ .title = if (title.len > 0) title else url, .url = url, .date = date });
-    const focus = if (tool.str(args, "query")) |x| std.mem.trim(u8, x, " ") else t.lastQuery();
+    const focus = if (tool.str(args, "query")) |x| std.mem.trim(u8, x, " ") else if (c.turn) |turn| turn.lastQuery() else "";
     const from: ?usize = if (tool.int(args, "section")) |s| @intCast(@max(s, 1)) else null;
     const secs = try passages.sections(a, blocks, section_max);
     const p = try passages.pick(a, secs, focus, from, @min(page_budget, c.env.max_result -| 1024));

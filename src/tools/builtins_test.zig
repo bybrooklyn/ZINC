@@ -16,9 +16,9 @@ fn call(reg: *const tool.Registry, env: *const tool.Env, a: std.mem.Allocator, n
 
 fn callIn(reg: *const tool.Registry, env: *const tool.Env, a: std.mem.Allocator, t: *tool.Cites, name: []const u8, args: []const u8) !tool.Result {
     const x = reg.find(name).?;
-    var c: tool.Ctx = .{ .arena = a, .env = env, .conversation = "b1", .cites = t };
+    var c: tool.Ctx = .{ .arena = a, .env = env, .conversation = "b1", .first_source = t.next(), .turn = t };
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, args, .{});
-    return x.call(x, &c, v.object);
+    return tool.intoTurn(t, a, try x.call(x, &c, v.object));
 }
 
 test "web_search, fetch_url, read_file, search_files" {

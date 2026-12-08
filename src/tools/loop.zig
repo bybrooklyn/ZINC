@@ -283,8 +283,9 @@ pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     const start = if (subject.len > 0) try std.fmt.allocPrint(a, "{s} \u{201c}{s}\u{201d}", .{ t.verb, subject }) else t.verb;
     try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_start", .id = id, .name = t.name, .args = args, .summary = start }, .{}) });
     const t0 = nowMs();
-    var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source, .cites = &o.cites };
-    const res: tool.Result = t.call(t, &ctx, obj) catch |e| .{ .ok = false, .text = try std.fmt.allocPrint(a, "error: {s}", .{@errorName(e)}), .summary = @errorName(e) };
+    var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source, .turn = &o.cites };
+    const raw: tool.Result = t.call(t, &ctx, obj) catch |e| .{ .ok = false, .text = try std.fmt.allocPrint(a, "error: {s}", .{@errorName(e)}), .summary = @errorName(e) };
+    const res = try tool.intoTurn(&o.cites, a, raw); // one number per page across the turn
     const text = try tool.clip(a, res.text, env.tenv.max_result);
     step.ok = res.ok;
     step.summary = res.summary;
@@ -293,7 +294,6 @@ pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     step.text = text;
     step.sources = res.sources;
     step.files = res.files;
-    for (res.sources) |src| try o.cites.note(a, src);
     o.next_source = o.cites.next();
     if (std.mem.eql(u8, t.name, "web_search")) for (res.sources) |src| try o.allowUrl(src.url);
     if (t.untrusted) o.tainted = true;

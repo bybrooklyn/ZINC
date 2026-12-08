@@ -18,6 +18,8 @@ pub const Result = struct {
     files: []const FileOut = &.{},
     /// tool_end's preview, if not the text's head.
     preview: []const u8 = "",
+    /// web_search's query, recorded in the turn's table when the result is merged.
+    search: []const u8 = "",
 };
 
 /// What every call can reach.
@@ -39,12 +41,13 @@ pub const Ctx = struct {
     first_source: usize = 1,
     /// The pages web_search may show and fetch_url may read (a server-tool entry's lists).
     domains: ?*const Domains = null,
-    /// The turn's sources (one number per page); null: numbered from first_source.
-    cites: ?*Cites = null,
+    /// The turn's sources and searches so far, read only: calls may run at once, and the
+    /// loop merges each result into it after (Cites.merge, in call order).
+    turn: ?*const Cites = null,
     local: Cites = .{},
 
+    /// This call's own numbering, from first_source (one number per page within the call).
     pub fn table(c: *Ctx) *Cites {
-        if (c.cites) |t| return t;
         if (c.local.list.items.len == 0) c.local.base = c.first_source;
         return &c.local;
     }
@@ -98,6 +101,16 @@ pub const Registry = struct {
         return out;
     }
 };
+
+/// `r` with its own source numbers made the turn's (Cites.merge): after each call, in call order.
+pub fn intoTurn(turn: *Cites, a: std.mem.Allocator, r: Result) !Result {
+    var o = r;
+    const m = try turn.merge(a, r.text, r.preview, r.sources, r.search);
+    o.text = m.text;
+    o.preview = m.preview;
+    o.sources = m.sources;
+    return o;
+}
 
 /// `s` cut to `max` bytes on a UTF-8 boundary, with a note when cut.
 pub fn clip(arena: std.mem.Allocator, s: []const u8, max: usize) ![]const u8 {
