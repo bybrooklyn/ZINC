@@ -19,17 +19,19 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_NO_DEVPREFILL` | Prefill on the host path. |
 | `ZINC_NO_GRAPHS` | No CUDA graphs. |
 | `ZINC_XCACHE_MB` | VRAM expert cache size; `0` off. Default: the plan's (what is left after the trunk, the attention mirror and the MTP head, 700 MB kept; none under 8 experts a layer). |
-| `ZINC_XCACHE_POLICY` | `lfu` (default: use counts halved every 64 tokens, the token's best 3 misses filled after it) or `lru2` (the old cache: LRU, second-miss admission, 2 fills a token). `ZINC_XCACHE_FILLS`, `ZINC_XCACHE_HALF`, `ZINC_XCACHE_WEIGHTED=1` (count router weight) tune `lfu`. |
+| `ZINC_XCACHE_POLICY` | `lfu` (default: use counts halved every 64 tokens, the token's best 3 misses filled after it) or `lru2` (the old cache: LRU, second-miss admission, 2 fills a token). `ZINC_XCACHE_FILLS`, `ZINC_XCACHE_HALF`, `ZINC_XCACHE_WEIGHTED=1` (count router weight) tune `lfu`. `ZINC_XCACHE_STRATA=N`: Strata's batched swaps (every 2 tokens, gain 1.5, count 2, x0.92, N fills a round). `ZINC_XCACHE_REBAL=N`: per-layer quotas follow the counts every N tokens (`ZINC_XCACHE_FLOOR`, default 2 a layer). All opt-in: the replay finds them within ~1 point of the default (docs/26 §12). |
 | `ZINC_XRES_LAYERS` | Layers whose 256 experts all sit in VRAM (4-bit rows, ~396 MiB a layer), run there with no CPU experts. Default: the plan's (only past 96 cache slots a layer; a layer if there is no room for 8). |
 | `ZINC_VRAM_ADAPT` | `0`: serve sizes the expert cache and resident layers once at startup. Default on: they follow free VRAM (docs/26 §11); `ZINC_XCACHE_MB` / `ZINC_XRES_LAYERS` pin their part. |
 | `ZINC_NO_VMM` | The cache's slots in one plain allocation (no CUDA virtual memory): it cannot resize. |
-| `ZINC_ROUTE_TRACE` | File: every routing choice, for `zn bench xcache --trace FILE`. |
+| `ZINC_ROUTE_TRACE` | File: every routing choice, for `zn bench xcache --trace FILE` (`--slots N`, `--conv-us 0` raw-copy fills, `--seed-from TRACE` a saved profile). |
+| `ZINC_XCACHE_SEED` | `0`: no saved counts. Default: the cache's counts are written to `~/.zinc/cache/xfreq.bin` at exit and fill the slots at start. |
+| `ZINC_MIRROR_BORROW` | `1`: serve's expert cache holds the attention mirror's unbuilt room; the mirror takes it back as the context grows. |
 | `ZINC_DEFER`, `ZINC_DEFER_MINW` | Expert deferral (`engine/defer.zig`, docs/24), off by default, lossy: each layer's `k` lowest-weight routed experts (or those under weight `x`; with both, at most `k` under `x`; 2 always stay) run while the GPU runs the next layer, and land at the end of that layer's MoE block with their own layer's inject weights. Device-step decode only (not prefill, verify rounds, resident layers or the last layer). `zn bench defer`: synthetic critical path. |
 | `ZINC_DEFER_THREADS` | Threads of deferral's own (default 2, so the pool never waits for them); `0`: the pool's idle workers (steadier on a busy box, but a pool job in the GPU phase, PLE or CPU attention, waits for them first). |
 | `ZINC_CPU_ROUTE` | `1`: resident layers route on the CPU (router logits come back) instead of the GPU's k_route; same logits either way. |
 | `ZINC_PLAN_DRY` | `serve`/`gen` print the plan for the real model's sizes and exit, loading nothing (also `zn plan [--vram-free 12G --ram-free 50G --ctx N --mtp]`). |
 | `ZINC_GPU_PROF` | `1`: time every kernel (graphs off), print totals per kernel and matrix shape. |
-| `ZINC_PIN` | `1`: pin pool workers to physical cores. |
+| `ZINC_PIN` | Default on: pool worker i on physical core i (both SMT siblings), core 0 left to the step thread. `0`: off; `cpu`: the first sibling only. |
 | `ZINC_SERIAL_SHARED`, `ZINC_OLD_GDN_HEAD` | A/B switches: shared expert after the routed ones; two-pass GDN head kernel. |
 | `ZINC_MIN_EXPERT_W`, `ZINC_ROUTE_HIST` | `kld` only: dynamic top-k threshold (a dead end, `21`); routing histogram. |
 | `ZINC_KV` | `nvfp4`: NVFP4 KV cache (opt-in, `05`); default BF16. Tests ignore it. |
