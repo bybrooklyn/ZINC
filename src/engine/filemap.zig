@@ -25,7 +25,7 @@ fn release() void {
 /// m maps fd from byte `off` of the file; fd is duplicated (the caller may close its own).
 pub fn add(m: []const u8, fd: c_int, off: usize) void {
     if (@import("builtin").os.tag != .linux) return;
-    const d = std.c.dup(fd);
+    const d = std.c.fcntl(fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0)); // not into a restart's exec
     if (d < 0) return;
     acquire();
     defer release();
@@ -103,3 +103,13 @@ pub fn drop(b: []const u8) void {
 }
 
 extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
+
+test "the kept descriptor closes on exec (a restart re-execs serve)" {
+    const fd = std.c.open("/proc/self/exe", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    defer _ = std.c.close(fd);
+    const page: [*]const u8 = @ptrFromInt(std.heap.pageSize());
+    const m = page[0..1];
+    add(m, fd, 0);
+    defer remove(m);
+    try std.testing.expect(std.c.fcntl(maps[n - 1].fd, std.c.F.GETFD) & std.posix.FD_CLOEXEC != 0);
+}
