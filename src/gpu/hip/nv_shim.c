@@ -104,7 +104,7 @@ R hiprtcCreateProgram(H *p, const char *src, const char *name, int nh, const cha
 R hiprtcCompileProgram(H p, int n, const char **o) {
     char arch[32], inc[512];
     int d, ma, mi;
-    B p_cuDeviceGet(&d, 0); p_cuDeviceGetAttribute(&ma, 75, d); p_cuDeviceGetAttribute(&mi, 76, d);
+    load(); p_cuInit(0); B p_cuDeviceGet(&d, 0); p_cuDeviceGetAttribute(&ma, 75, d); p_cuDeviceGetAttribute(&mi, 76, d);
     snprintf(arch, sizeof arch, "--gpu-architecture=compute_%d%d", ma, mi);
     const char *cp = getenv("CUDA_PATH");
     snprintf(inc, sizeof inc, "-I%s/include", cp ? cp : "/opt/cuda");

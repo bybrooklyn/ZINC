@@ -307,6 +307,7 @@ const ptx_vec_add: [:0]const u8 =
 test "M5 HAL: live CUDA Driver API, zero-copy host ring, and sm_86 PTX kernel execution" {
     if (metal or !Backend.init(0)) return error.SkipZigTest;
     defer Backend.shutdown();
+    if (hip) return @import("../testkit.zig").skip("PTX only (HIP: hip_test.zig)", .{});
 
     const info = Backend.info() orelse return error.TestUnexpectedResult;
     try std.testing.expect(info.vram_total > 0);

@@ -1,13 +1,17 @@
 // matvec.cu under hipRTC (RDNA, wave32) with no ROCm headers; under nvrtc (the NVIDIA-platform
 // test run) the same portable fallbacks. Included as "zinc_hip_compat.h" when ZINC_HIP is set.
 #pragma once
+#ifndef INFINITY
+#ifdef __CUDACC_RTC__
+#define INFINITY __int_as_float(0x7f800000)
+#else
+#define INFINITY __builtin_inff()
+#endif
+#endif
 #ifdef __CUDACC_RTC__
 #include <cuda_fp16.h>
 #define zdp4a_port(a, b, c) zdp4a_generic(a, b, c)
 #else // AMD: hipRTC brings __half and the HIP runtime without any ROCm headers on disk
-#ifndef INFINITY
-#define INFINITY __builtin_inff()
-#endif
 #define __shfl_down_sync(m, ...) __shfl_down(__VA_ARGS__)
 #define __shfl_up_sync(m, ...) __shfl_up(__VA_ARGS__)
 #define __shfl_xor_sync(m, ...) __shfl_xor(__VA_ARGS__)
