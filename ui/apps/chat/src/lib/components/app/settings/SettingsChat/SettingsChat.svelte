@@ -105,18 +105,15 @@
 
 	function showSection(title: SettingsSectionTitle) {
 		const found = sections.find((section) => section.title === title);
-
 		if (found && found.slug !== active.slug) {
 			activeSlug = found.slug;
 			void tick().then(() => contentEl?.scrollIntoView({ block: 'start' }));
 		}
-
 		onSectionChange?.(title);
 	}
 
 	function handleConfigChange(key: string, value: string | boolean) {
 		if (String(settingsStore.config[key] ?? '') === String(value)) return;
-
 		settingsStore.updateConfig(key, value);
 	}
 </script>

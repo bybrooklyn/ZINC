@@ -1,7 +1,3 @@
-/**
- * Shared utilities for enhanced code blocks and mermaid diagram blocks.
- * Contains common HAST element creation functions to avoid code duplication.
- */
 
 import {
 	CODE_BLOCK,
@@ -14,9 +10,6 @@ import {
 } from '#lib/constants/index.ts';
 import type { Element, ElementContent } from 'hast';
 
-/**
- * Creates an icon element with the given SVG content.
- */
 export function createIconElement(svg: string): Element {
 	return {
 		children: [{ type: 'raw', value: svg } as unknown as ElementContent],
@@ -26,10 +19,6 @@ export function createIconElement(svg: string): Element {
 	};
 }
 
-/**
- * Creates a button element with icon. Extra properties merge onto the button,
- * which lets a stateful button carry attributes like aria-pressed.
- */
 export function createButton(
 	className: string,
 	title: string,
@@ -52,16 +41,10 @@ export function createButton(
 	};
 }
 
-/**
- * Creates a copy button element.
- */
 export function createCopyButton(id: string, idAttribute: string, title: string = 'Copy'): Element {
 	return createButton(CODE_BLOCK_CLASS.COPY_BTN, title, COPY_ICON_SVG, id, idAttribute);
 }
 
-/**
- * Creates a preview button element.
- */
 export function createPreviewButton(
 	id: string,
 	idAttribute: string,
@@ -70,10 +53,6 @@ export function createPreviewButton(
 	return createButton(CODE_BLOCK_CLASS.PREVIEW_BTN, title, PREVIEW_ICON_SVG, id, idAttribute);
 }
 
-/**
- * Creates a button that toggles a diagram block between its rendered view and
- * its source view. aria-pressed starts false, the rendered view is the default.
- */
 export function createToggleSourceButton(
 	id: string,
 	idAttribute: string,
@@ -84,12 +63,6 @@ export function createToggleSourceButton(
 	});
 }
 
-/**
- * Creates a source view for a diagram block. It reuses the code block scroll
- * container so it matches the app code blocks, and wraps the highlighted code
- * element captured at transform time. A missing code element falls back to a
- * plain code node built from the raw source.
- */
 export function createSourceView(
 	codeElement: Element | undefined,
 	source: string,
@@ -119,9 +92,6 @@ export function createSourceView(
 	};
 }
 
-/**
- * Creates a block header with language label and action buttons.
- */
 export function createBlockHeader(
 	language: string,
 	id: string,
@@ -150,9 +120,6 @@ export function createBlockHeader(
 	};
 }
 
-/**
- * Creates a scroll container element.
- */
 export function createScrollContainer(preElement: Element, scrollContainerClass: string): Element {
 	return {
 		children: [preElement],
@@ -162,11 +129,6 @@ export function createScrollContainer(preElement: Element, scrollContainerClass:
 	};
 }
 
-/**
- * Creates a wrapper element with header and scroll container. Extra children
- * append after the scroll container, which lets a block carry a source view
- * alongside its rendered output.
- */
 export function createWrapper(
 	header: Element,
 	preElement: Element,
@@ -186,16 +148,11 @@ export function createWrapper(
 	};
 }
 
-/**
- * Generates a unique block ID using a global counter.
- */
 export function generateBlockId(prefix: string, windowKey: keyof Window): string {
 	if (typeof window !== 'undefined') {
 		const idx = window[windowKey] as number | undefined;
 		const next = (idx ?? 0) + 1;
-
 		(window as unknown as Record<string, number>)[windowKey] = next;
-
 		return `${prefix}-${next}`;
 	}
 

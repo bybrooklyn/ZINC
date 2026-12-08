@@ -1,11 +1,3 @@
-// Registry of server and browser tools whose renderer
-// shows a recognizable icon and friendly label inline in the chat UI.
-//
-// To add a new tool, add an entry to TOOL_UI. To give a
-// tool a custom title or body renderer, add a dedicated component under
-// ChatMessageToolCall/ and route it in ChatMessageToolCallBlock.svelte
-// (see ChatMessageToolCallBlockGetDatetime and
-// ChatMessageToolCallBlockSearchResults for prior art).
 
 import Braces from '@lucide/svelte/icons/braces';
 import CircleDashed from '@lucide/svelte/icons/circle-dashed';

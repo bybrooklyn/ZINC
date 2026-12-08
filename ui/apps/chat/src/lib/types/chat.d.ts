@@ -64,12 +64,6 @@ export interface ChatMessageTimings {
 	prompt_ms?: number;
 	prompt_n?: number;
 	agentic?: ChatMessageAgenticTimings;
-	/**
-	 * Compaction nodes only: the summarization request that wrote the summary,
-	 * kept apart from the prompt timings the post-compaction pre-encode stamps
-	 * for the context gauge (those describe the reduced context, not the work
-	 * the summary cost).
-	 */
 	compaction?: ChatMessageCompactionTimings;
 }
 
@@ -120,46 +114,26 @@ export interface ChatMessageToolCallTiming {
 	endedAt?: number;
 }
 
-/**
- * Options for getting attachment display items
- */
 export interface AttachmentDisplayItemsOptions {
 	uploadedFiles?: ChatUploadedFile[];
 	attachments?: DatabaseMessageExtra[];
 }
 
-/**
- * A file or folder picked in the @-mention picker. `path` is the absolute
- * server-side path; `name` is the basename.
- */
 export interface FileMentionEntry {
 	path: string;
 	name: string;
 	type: FileMentionEntryType;
 }
 
-/**
- * Conversation-level message operations owned by ChatMessages (store calls + list
- * refresh + user-action notification), passed to each ChatMessage as a prop.
- */
 export interface ChatMessageActions {
 	copy: (message: DatabaseMessage) => void;
 	regenerate: (message: DatabaseMessage) => void;
 }
 
-/**
- * Per-message actions and state. Set once per message in ChatMessage.svelte and
- * consumed by its descendants (action icons, branching controls).
- */
 export interface ChatMessageActionsContext {
 	copy: () => void;
 }
 
-/**
- * Actions and capability flags for the ChatForm add-menu. Set once in
- * ChatFormActions.svelte and consumed by its deep descendants (the add sheet
- * and dropdown) to avoid relaying them through props.
- */
 export interface ChatFormActionsContext {
 	readonly disabled: boolean;
 	onFileUpload?: () => void;

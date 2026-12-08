@@ -1,6 +1,3 @@
-// Diagram blocks (mermaid, svg) in rendered markdown: drawing them after the HTML is in
-// the page, and the actions of their header buttons. Shared by MarkdownContent and the
-// live preview of MarkdownEditor, so a diagram looks and behaves the same in both.
 
 import {
 	DIAGRAM_VIEW_MODE_ATTR,
@@ -43,18 +40,10 @@ function diagramWidth(node: HTMLElement): number | undefined {
 	return width > 0 ? width : undefined;
 }
 
-// Pele wraps a node with a `click ... href` directive in a link. Diagrams come from model
-// output, so they stay inert, as they were under Mermaid's strict security level: each link
-// gives way to its children. The preview dialog and the downloaded file copy this svg.
 function unwrapLinks(root: HTMLElement) {
 	for (const link of root.querySelectorAll('a')) link.replaceWith(...link.childNodes);
 }
 
-/**
- * Renders the mermaid diagrams in `container` that haven't been rendered yet, with Pele.
- * Marks nodes immediately to prevent duplicate renders during streaming. Colors come
- * from the `--pele-*` variables in app.css, so a diagram follows the theme without a redraw.
- */
 export async function renderMermaidDiagrams(container: HTMLElement) {
 	const nodes = container.querySelectorAll<HTMLElement>(
 		`pre.${MERMAID_BLOCK_CLASS}:not([${MERMAID_RENDERED_ATTR}])`
@@ -74,7 +63,6 @@ export async function renderMermaidDiagrams(container: HTMLElement) {
 	for (const node of nodes) {
 		const source = node.getAttribute(MERMAID_SYNTAX_ATTR) ?? node.textContent ?? '';
 		const id = node.getAttribute(MERMAID_ID_ATTR);
-
 		try {
 			const { svg } = render(source, {
 				fontFamily: getComputedStyle(node).fontFamily,
@@ -82,13 +70,11 @@ export async function renderMermaidDiagrams(container: HTMLElement) {
 				// narrow blocks (phones) may turn a left-to-right diagram top-to-bottom
 				maxWidth: diagramWidth(node)
 			});
-
 			node.innerHTML = svg;
 			unwrapLinks(node);
 		} catch (error) {
 			// the message quotes the diagram source, so it goes in as text
 			const message = document.createElement('div');
-
 			message.className = MERMAID_ERROR_CLASS;
 			message.textContent = error instanceof Error ? error.message : String(error);
 			node.replaceChildren(message);
@@ -96,11 +82,6 @@ export async function renderMermaidDiagrams(container: HTMLElement) {
 	}
 }
 
-/**
- * A Pele diagram takes its colors from the page's `--pele-*` variables. Writes their current
- * values into the svg, so a downloaded file keeps the colors it had on screen. Any other svg
- * comes back unchanged.
- */
 export function withThemeColors(svgHtml: string): string {
 	const svg = new DOMParser().parseFromString(svgHtml, 'image/svg+xml').documentElement;
 
@@ -110,18 +91,12 @@ export function withThemeColors(svgHtml: string): string {
 
 	for (const name of PELE_THEME_VARIABLES) {
 		const value = theme.getPropertyValue(name).trim();
-
 		if (value) svg.style.setProperty(name, value);
 	}
 
 	return new XMLSerializer().serializeToString(svg);
 }
 
-/**
- * Renders the svg diagrams in `container` that haven't been rendered yet.
- * Sanitizes the source before injecting and marks each node so it renders once.
- * An empty sanitize result keeps the raw source as escaped text.
- */
 export function renderSvgDiagrams(container: HTMLElement) {
 	const nodes = container.querySelectorAll<HTMLElement>(
 		`pre.${SVG.BLOCK_CLASS}:not([${SVG.RENDERED_ATTR}])`
@@ -129,25 +104,17 @@ export function renderSvgDiagrams(container: HTMLElement) {
 
 	nodes.forEach((node) => {
 		node.setAttribute(SVG.RENDERED_ATTR, BooleanString.TRUE);
-
 		const source = node.getAttribute(SVG.SOURCE_ATTR) ?? node.textContent ?? '';
 		const clean = sanitizeSvg(source);
-
 		if (clean) {
 			node.textContent = '';
 			const host = document.createElement('div');
-
 			node.appendChild(host);
 			mountSvgShadow(host, clean, SVG.INLINE_SHADOW_STYLE);
 		}
 	});
 }
 
-/**
- * Toggles a diagram block between its rendered view and its source view when `target`
- * is its toggle button; css drives the visibility from the wrapper mode.
- * Returns whether the target was a toggle button.
- */
 export function toggleDiagramSource(target: HTMLElement): boolean {
 	const toggleBtn = target.closest(`.${TOGGLE_SOURCE_BTN_CLASS}`);
 
@@ -168,10 +135,6 @@ export function toggleDiagramSource(target: HTMLElement): boolean {
 	return true;
 }
 
-/**
- * What a click on a diagram block's copy or preview button asks for: the text to copy
- * (mermaid syntax, svg source) or the svg to preview. Null when `target` is neither.
- */
 export function getDiagramButtonAction(target: HTMLElement): DiagramAction | null {
 	const isCopy = Boolean(target.closest('.copy-code-btn'));
 
@@ -183,9 +146,7 @@ export function getDiagramButtonAction(target: HTMLElement): DiagramAction | nul
 
 	if (mermaidPre) {
 		if (isCopy) return { copy: mermaidPre.getAttribute(MERMAID_SYNTAX_ATTR) ?? '' };
-
 		const svg = mermaidPre.querySelector('svg');
-
 		return svg ? { previewSvg: svg.outerHTML } : null;
 	}
 

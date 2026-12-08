@@ -14,7 +14,6 @@ export function useDraftMessages(options: UseDraftMessagesOptions) {
 	onMount(() => {
 		const chatId = options.getChatId();
 		const draft = draftMessagesStore.getDraftMessage(chatId);
-
 		if (draft.message || draft.files.length > 0) {
 			options.setMessage(draft.message);
 			options.setFiles(draft.files);
@@ -23,7 +22,6 @@ export function useDraftMessages(options: UseDraftMessagesOptions) {
 
 	beforeNavigate(() => {
 		const chatId = options.getChatId();
-
 		draftMessagesStore.saveDraftMessage(chatId, options.getMessage(), options.getFiles());
 	});
 
@@ -31,7 +29,6 @@ export function useDraftMessages(options: UseDraftMessagesOptions) {
 		if (navigation?.from != null) {
 			const chatId = options.getChatId();
 			const draft = draftMessagesStore.getDraftMessage(chatId);
-
 			options.setMessage(draft.message);
 			options.setFiles(draft.files);
 		}
@@ -39,7 +36,6 @@ export function useDraftMessages(options: UseDraftMessagesOptions) {
 
 	function clearDraft() {
 		const chatId = options.getChatId();
-
 		draftMessagesStore.clearDraftMessage(chatId);
 	}
 

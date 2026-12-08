@@ -34,10 +34,8 @@
 	function handleKeydown(event: KeyboardEvent) {
 		if (event.key === KeyboardKey.ENTER) {
 			event.preventDefault();
-
 			onConfirm();
 		}
-
 		onKeydown?.(event);
 	}
 

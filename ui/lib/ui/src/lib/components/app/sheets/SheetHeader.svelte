@@ -1,8 +1,3 @@
-<!--
-	A sheet's header: a round key in the top-left corner (close on the first page, back on the pages
-	pushed over it) and the title centered on that key. It goes inside a Drawer's content, which
-	takes SHEET_CONTENT_CLASS.
--->
 <script lang="ts">
 	import { ChevronLeft, X } from '@lucide/svelte';
 	import * as Drawer from '../../ui/drawer';

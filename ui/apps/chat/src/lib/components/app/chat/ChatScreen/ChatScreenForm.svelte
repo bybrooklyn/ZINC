@@ -37,44 +37,26 @@
 
 	$effect(() => {
 		if (!formWrapperEl) return;
-
 		const formEl = formWrapperEl.querySelector('form') as HTMLElement | null;
-
 		if (!formEl) return;
-
-		// Every write restyles the whole conversation, so it happens only when the rounded height
-		// changes, on the chat screen around the last assistant message that reads it, and in the
-		// next frame: written from this observer, the stick-to-bottom's observer reading the page
-		// height right after would force that restyle and a layout on the spot
 		const heightTarget = formEl.closest<HTMLElement>('.chat-screen') ?? document.documentElement;
-
 		let heightFrame: number | null = null;
 		let lastFormHeight = -1;
-
 		const updateHeight = () => {
 			heightFrame = null;
-
 			const height = Math.round(formEl.getBoundingClientRect().height);
-
 			if (height === lastFormHeight) return;
-
 			lastFormHeight = height;
 			heightTarget.style.setProperty('--chat-form-height', `${height}px`);
 		};
-
 		updateHeight();
-
 		const resizeObserver = new ResizeObserver(() => {
 			heightFrame ??= requestAnimationFrame(updateHeight);
 		});
-
 		resizeObserver.observe(formEl);
-
 		return () => {
 			resizeObserver.disconnect();
-
 			if (heightFrame !== null) cancelAnimationFrame(heightFrame);
-
 			heightTarget.style.removeProperty('--chat-form-height');
 		};
 	});
@@ -97,21 +79,16 @@
 	async function handleSubmit() {
 		if ((!message.trim() && uploadedFiles.length === 0) || disabled || hasLoadingAttachments)
 			return;
-
 		// the message goes: a phone confirms it by feel. Before any await, so it still runs inside
 		// the tap or keypress that sent it, which iOS needs to play the tick
 		hapticTap();
-
 		const messageToSend = message.trim();
 		const filesToSend = [...uploadedFiles];
-
 		message = '';
 		uploadedFiles = [];
 		clearDraft();
-
 		// called in the same task: the page still sees the form as it was sent (expanded or not)
 		const success = await onSend?.(messageToSend, filesToSend);
-
 		if (!success) {
 			message = messageToSend;
 			uploadedFiles = filesToSend;
@@ -128,9 +105,7 @@
 	// message editor opened just before a navigation)
 	function focusFormUnlessCaptured() {
 		const active = document.activeElement;
-
 		if (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) return;
-
 		chatFormRef?.focus();
 	}
 
@@ -138,7 +113,6 @@
 	// character the key types lands in the form
 	function handleWindowKeydown(event: KeyboardEvent) {
 		if (disabled || deviceStore.isMobile || !shouldTypeToFocus(event)) return;
-
 		chatFormRef?.focus();
 	}
 
@@ -158,7 +132,6 @@
 		if (previousIsLoading && !isLoading) {
 			setTimeout(focusFormUnlessCaptured, 10);
 		}
-
 		previousIsLoading = isLoading;
 	});
 </script>

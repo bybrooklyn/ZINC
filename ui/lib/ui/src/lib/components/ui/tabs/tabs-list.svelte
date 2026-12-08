@@ -61,11 +61,8 @@
 
 	let indicator = $derived.by(() => {
 		if (!box) return null;
-
 		if (variant !== 'line') return box;
-
 		const vertical = ref?.dataset.orientation === 'vertical';
-
 		return vertical
 			? { height: box.height, width: LINE_WIDTH, x: box.x + box.width + LINE_OFFSET, y: box.y }
 			: { height: LINE_WIDTH, width: box.width, x: box.x, y: box.y + box.height + LINE_OFFSET };
@@ -75,12 +72,9 @@
 		const active = ref?.querySelector<HTMLElement>(
 			'[data-slot="tabs-trigger"][data-state="active"]'
 		);
-
 		// a transition switched on in the same update as a move still runs for that move
 		if (isPlaced && active) isAnimated = true;
-
 		isPlaced = !!active;
-
 		box = active
 			? {
 					height: active.offsetHeight,
@@ -89,24 +83,19 @@
 					y: active.offsetTop
 				}
 			: null;
-
 		if (box && lastBox && isAnimated) stretch(box.x - lastBox.x, box.y - lastBox.y);
-
 		lastBox = box && { x: box.x, y: box.y };
 	}
 
 	/** A barely visible stretch along the move that settles as the slide lands. */
 	function stretch(dx: number, dy: number) {
 		const distance = Math.hypot(dx, dy);
-
 		if (!indicatorEl || distance < 1 || prefersReducedMotion.current) return;
-
 		const amount = stretchFor(distance);
 		const along = 1 + amount;
 		// the underline is too thin to squash; only the chip narrows across the move
 		const across = variant === 'line' ? 1 : 1 - amount / 2;
 		const peak = Math.abs(dx) >= Math.abs(dy) ? `${along} ${across}` : `${across} ${along}`;
-
 		indicatorEl.animate([{ scale: '1 1' }, { offset: 0.35, scale: peak }, { scale: '1 1' }], {
 			duration: SLIDE_MS,
 			easing: 'ease-out'
@@ -115,24 +104,17 @@
 
 	$effect(() => {
 		const list = ref;
-
 		if (!list) return;
-
 		// measure reads state of its own; only a new list element should re-run this
 		untrack(measure);
-
 		// a new active tab flips data-state; labels and layout changes resize the triggers
 		const mutations = new MutationObserver(measure);
-
 		mutations.observe(list, { attributeFilter: ['data-state'], childList: true, subtree: true });
-
 		const resizes = new ResizeObserver(measure);
-
 		resizes.observe(list);
 		for (const trigger of list.querySelectorAll('[data-slot="tabs-trigger"]')) {
 			resizes.observe(trigger);
 		}
-
 		return () => {
 			mutations.disconnect();
 			resizes.disconnect();

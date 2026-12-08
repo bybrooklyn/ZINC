@@ -20,9 +20,6 @@
 	} = $props();
 </script>
 
-<!-- A submenu leaves the menu it opens from: inside it, the menu's scroll box (and the filter and
-     transform of its open animation) would clip the submenu wherever it sits outside that box.
-     bits-ui sets its shared --bits-menu-* variables on a submenu, not the menu's own names -->
 <ContextMenuPrimitive.Portal {...portalProps}>
 	<ContextMenuPrimitive.SubContent
 		bind:ref

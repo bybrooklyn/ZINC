@@ -1,14 +1,3 @@
-/**
- * Rehype plugin to enhance code blocks with wrapper, header, and action buttons.
- *
- * Wraps <pre><code> elements with a container that includes:
- * - Language label
- * - Copy button
- * - Preview button (for HTML code blocks)
- *
- * This operates directly on the HAST tree for better performance,
- * avoiding the need to stringify and re-parse HTML.
- */
 
 import {
 	createBlockHeader,
@@ -42,40 +31,26 @@ function extractLanguage(codeElement: Element): string {
 	return 'text';
 }
 
-/**
- * Rehype plugin to enhance code blocks with wrapper, header, and action buttons.
- * This plugin wraps <pre><code> elements with a container that includes:
- * - Language label
- * - Copy button
- * - Preview button (for HTML code blocks)
- */
 export const rehypeEnhanceCodeBlocks: Plugin<[], Root> = () => {
 	return (tree: Root) => {
 		visit(tree, 'element', (node: Element, index, parent) => {
 			if (node.tagName !== 'pre' || !parent || index === undefined) return;
-
 			const codeElement = node.children.find(
 				(child): child is Element => child.type === 'element' && child.tagName === 'code'
 			);
-
 			if (!codeElement) return;
-
 			const language = extractLanguage(codeElement);
 			const codeId = generateBlockId('code', 'idxCodeBlock');
-
 			codeElement.properties = {
 				...codeElement.properties,
 				[MARKDOWN_DATA_ATTRS.CODE_ID]: codeId
 			};
-
 			const actions: Element[] = [
 				createCopyButton(codeId, MARKDOWN_DATA_ATTRS.CODE_ID, 'Copy code')
 			];
-
 			if (language.toLowerCase() === 'html') {
 				actions.push(createPreviewButton(codeId, MARKDOWN_DATA_ATTRS.CODE_ID, 'Preview code'));
 			}
-
 			const header = createBlockHeader(language, codeId, MARKDOWN_DATA_ATTRS.CODE_ID, actions);
 			const wrapper = createWrapper(
 				header,
@@ -83,7 +58,6 @@ export const rehypeEnhanceCodeBlocks: Plugin<[], Root> = () => {
 				CODE_BLOCK_CLASS.WRAPPER,
 				CODE_BLOCK_CLASS.SCROLL_CONTAINER
 			);
-
 			// Replace pre with wrapper in parent
 			(parent.children as ElementContent[])[index] = wrapper;
 		});

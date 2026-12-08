@@ -1,7 +1,3 @@
-/**
- * uiStore - app-wide UI state: the sidebar (open, width, folded sections), the composer, and
- * the conversation rename and delete dialogs the sidebar hosts.
- */
 import {
 	SIDEBAR_COLLAPSED_SECTIONS_LOCALSTORAGE_KEY,
 	SIDEBAR_EXPANDED_LOCALSTORAGE_KEY,
@@ -20,7 +16,6 @@ function loadCollapsedSidebarSections(): SvelteSet<string> {
 
 	try {
 		const parsed = JSON.parse(localStorage.getItem(SIDEBAR_COLLAPSED_SECTIONS_LOCALSTORAGE_KEY) ?? '[]');
-
 		return new SvelteSet(Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : []);
 	} catch {
 		return new SvelteSet<string>();
@@ -45,9 +40,7 @@ class UiStore {
 
 	set isSidebarExpanded(expanded: boolean) {
 		this.#isSidebarExpanded = expanded;
-
 		if (!browser || deviceStore.isMobile) return;
-
 		localStorage.setItem(SIDEBAR_EXPANDED_LOCALSTORAGE_KEY, String(expanded));
 	}
 
@@ -77,9 +70,7 @@ class UiStore {
 
 	setSidebarWidth(width: number | null): void {
 		this.sidebarWidth = width;
-
 		if (!browser) return;
-
 		if (width === null) localStorage.removeItem(SIDEBAR_WIDTH_LOCALSTORAGE_KEY);
 		else localStorage.setItem(SIDEBAR_WIDTH_LOCALSTORAGE_KEY, String(width));
 	}
@@ -87,7 +78,6 @@ class UiStore {
 	toggleSidebarSection(id: string): void {
 		if (this.collapsedSidebarSections.has(id)) this.collapsedSidebarSections.delete(id);
 		else this.collapsedSidebarSections.add(id);
-
 		try {
 			localStorage.setItem(
 				SIDEBAR_COLLAPSED_SECTIONS_LOCALSTORAGE_KEY,
@@ -105,17 +95,13 @@ class UiStore {
 
 	private loadSidebarExpanded(): boolean {
 		if (!browser || deviceStore.isMobile) return false;
-
 		return localStorage.getItem(SIDEBAR_EXPANDED_LOCALSTORAGE_KEY) === 'true';
 	}
 
 	private loadSidebarWidth(): number | null {
 		if (!browser) return null;
-
 		const width = Number(localStorage.getItem(SIDEBAR_WIDTH_LOCALSTORAGE_KEY));
-
 		if (!Number.isFinite(width) || width <= 0) return null;
-
 		return Math.round(Math.min(remToPx(SIDEBAR_MAX_WIDTH), Math.max(remToPx(SIDEBAR_MIN_WIDTH), width)));
 	}
 }

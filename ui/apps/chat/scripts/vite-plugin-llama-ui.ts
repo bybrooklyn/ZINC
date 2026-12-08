@@ -9,17 +9,6 @@ const TSCONFIG = { compilerOptions: { verbatimModuleSyntax: true } };
 const APP_TSCONFIG = fileURLToPath(new URL('../tsconfig.json', import.meta.url));
 const LIBRARY_FILE = new RegExp(`^${LLAMA_UI_ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`);
 
-/**
- * Compiles Llama UI (@ggml-org/llama-ui, in ui/lib/ui) from its source as part of this app, with
- * no install or build of the library itself (see ./llama-ui.js for the why):
- *
- * - its entry points resolve to their sources,
- * - what those sources import resolves from this app's node_modules,
- * - the dev server may serve them,
- * - their TypeScript is stripped here, and the app's tsconfig.json applies to them. Vite would
- *   read the tsconfig.json nearest to each file, and the library's extends one that only exists
- *   once the library is installed.
- */
 export function llamaUiPlugin(): Plugin {
 	return {
 		config() {
@@ -38,15 +27,12 @@ export function llamaUiPlugin(): Plugin {
 		name: 'llama-ui',
 		async transform(code, id) {
 			const file = id.split('?')[0];
-
 			if (!LIBRARY_FILE.test(file) || !TYPESCRIPT_FILE.test(file)) return;
-
 			const result = await transformWithOxc(code, file, {
 				lang: 'ts',
 				sourcemap: true,
 				tsconfig: TSCONFIG
 			});
-
 			return { code: result.code, map: result.map };
 		}
 	};

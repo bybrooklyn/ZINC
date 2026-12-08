@@ -1,7 +1,4 @@
 <script lang="ts">
-	// ZInC: zn's tool calls, one line each in upstream's trace row ("Searched “x” · read 4 pages",
-	// "Ran Python · 0.4 s"); a line opens on its arguments, output and files. A call waiting in
-	// manual mode shows the approval card.
 	import { Check, LoaderCircle, ShieldQuestion, X } from '@lucide/svelte';
 	import { ChatMessageActionCardPermissionRequest, CollapsibleContentBlock } from '#lib/components/app/index.ts';
 	import { chatStore } from '#lib/stores/index.ts';

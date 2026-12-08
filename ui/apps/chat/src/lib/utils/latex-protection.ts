@@ -28,19 +28,6 @@ import {
 	NEWLINE
 } from '#lib/constants/index.ts';
 
-/**
- * Replaces inline LaTeX expressions enclosed in `$...$` with placeholders, avoiding dollar signs
- * that appear to be part of monetary values or identifiers.
- *
- * This function processes the input line by line and skips `$` sequences that are likely
- * part of money amounts (e.g., `$5`, `$100.99`) or code-like tokens (e.g., `var$`, `$var`).
- * Valid LaTeX inline math is replaced with a placeholder like `<<LATEX_0>>`, and the
- * actual LaTeX content is stored in the provided `latexExpressions` array.
- *
- * @param content - The input text potentially containing LaTeX expressions.
- * @param latexExpressions - An array used to collect extracted LaTeX expressions.
- * @returns The processed string with LaTeX replaced by placeholders.
- */
 export function maskInlineLaTeX(content: string, latexExpressions: string[]): string {
 	if (!content.includes(LATEX_INLINE_DELIMITER)) {
 		return content;
@@ -52,46 +39,34 @@ export function maskInlineLaTeX(content: string, latexExpressions: string[]): st
 			if (line.indexOf(LATEX_INLINE_DELIMITER) == -1) {
 				return line;
 			}
-
 			let processedLine = '';
 			let currentPosition = 0;
-
 			while (currentPosition < line.length) {
 				const openDollarIndex = line.indexOf(LATEX_INLINE_DELIMITER, currentPosition);
-
 				if (openDollarIndex == -1) {
 					processedLine += line.slice(currentPosition);
-
 					break;
 				}
-
 				// Is there a next $-sign?
 				const closeDollarIndex = line.indexOf(LATEX_INLINE_DELIMITER, openDollarIndex + 1);
-
 				if (closeDollarIndex == -1) {
 					processedLine += line.slice(currentPosition);
-
 					break;
 				}
-
 				const charBeforeOpen = openDollarIndex > 0 ? line[openDollarIndex - 1] : '';
 				const charAfterOpen = line[openDollarIndex + 1];
 				const charBeforeClose =
 					openDollarIndex + 1 < closeDollarIndex ? line[closeDollarIndex - 1] : '';
 				const charAfterClose = closeDollarIndex + 1 < line.length ? line[closeDollarIndex + 1] : '';
-
 				let shouldSkipAsNonLatex = false;
-
 				if (closeDollarIndex == currentPosition + 1) {
 					// No content
 					shouldSkipAsNonLatex = true;
 				}
-
 				if (LATEX_NEIGHBOR_CHAR_REGEXP.test(charBeforeOpen)) {
 					// Character, digit, $, _ or - before first '$', no TeX.
 					shouldSkipAsNonLatex = true;
 				}
-
 				if (
 					LATEX_DIGIT_REGEXP.test(charAfterOpen) &&
 					(LATEX_NEIGHBOR_CHAR_REGEXP.test(charAfterClose) || ' ' == charBeforeClose)
@@ -99,23 +74,18 @@ export function maskInlineLaTeX(content: string, latexExpressions: string[]): st
 					// First $ seems to belong to an amount.
 					shouldSkipAsNonLatex = true;
 				}
-
 				if (shouldSkipAsNonLatex) {
 					processedLine += line.slice(currentPosition, openDollarIndex + 1);
 					currentPosition = openDollarIndex + 1;
-
 					continue;
 				}
-
 				// Treat as LaTeX
 				processedLine += line.slice(currentPosition, openDollarIndex);
 				const latexContent = line.slice(openDollarIndex, closeDollarIndex + 1);
-
 				latexExpressions.push(latexContent);
 				processedLine += `<<LATEX_${latexExpressions.length - 1}>>`;
 				currentPosition = closeDollarIndex + 1;
 			}
-
 			return processedLine;
 		})
 		.join(NEWLINE);
@@ -137,7 +107,6 @@ function escapeBrackets(text: string): string {
 			} else if (roundBracket != null) {
 				return `${LATEX_INLINE_DELIMITER}${roundBracket}${LATEX_INLINE_DELIMITER}`;
 			}
-
 			return match;
 		}
 	);
@@ -151,25 +120,6 @@ function escapeMhchem(text: string): string {
 }
 
 const doEscapeMhchem = false;
-/**
- * Preprocesses markdown content to safely handle LaTeX math expressions while protecting
- * against false positives (e.g., dollar amounts like $5.99) and ensuring proper rendering.
- *
- * This function:
- * - Protects code blocks (```) and inline code (`...`)
- * - Safeguards block and inline LaTeX: \(...\), \[...\], $$...$$, and selective $...$
- * - Escapes standalone dollar signs before numbers (e.g., $5 → \$5) to prevent misinterpretation
- * - Restores protected LaTeX and code blocks after processing
- * - Converts \(...\) → $...$ and \[...\] → $$...$$ for compatibility with math renderers
- * - Applies additional escaping for brackets and mhchem syntax if needed
- *
- * @param content - The raw text (e.g., markdown) that may contain LaTeX or code blocks.
- * @returns The preprocessed string with properly escaped and normalized LaTeX.
- *
- * @example
- * preprocessLaTeX("Price: $10. The equation is \\(x^2\\).")
- * // → "Price: $10. The equation is $x^2$."
- */
 /** Bounded cache for preprocessLaTeX results. */
 const LATEX_CACHE_MAX_SIZE = 64;
 const latexCache = new Map<string, string>();
@@ -178,9 +128,6 @@ export function preprocessLaTeX(content: string): string {
 	// See also:
 	// https://github.com/danny-avila/LibreChat/blob/main/client/src/utils/latex.ts
 
-	// Memoize on the input string. During streaming the prefix before an
-	// incomplete code block stays the same across multiple tokens, so the
-	// full protect/restore pipeline would re-run unnecessarily.
 	const cached = latexCache.get(content);
 
 	if (cached !== undefined) return cached;
@@ -188,18 +135,11 @@ export function preprocessLaTeX(content: string): string {
 	// Save original before the function mutates `content` through steps 0-8
 	const originalContent = content;
 
-	// Every step below keys off a `$` or a backslash escape (\[ \] \( \) \ce{ \pu{).
-	// With neither present the protect/restore passes round-trip the input
-	// unchanged, so skip them: the step 2 scan is O(n^2) in line length and costs
-	// ~90ms on a 26KB single-line message that contains no math at all. This
-	// matters during streaming, where the whole message is reprocessed per frame.
 	if (!LATEX_TRIGGER_REGEXP.test(content)) {
 		if (latexCache.size >= LATEX_CACHE_MAX_SIZE) {
 			latexCache.delete(latexCache.keys().next().value!);
 		}
-
 		latexCache.set(originalContent, content);
-
 		return content;
 	}
 
@@ -209,13 +149,10 @@ export function preprocessLaTeX(content: string): string {
 	const lines = content.split(NEWLINE);
 	const processedLines = lines.map((line, index) => {
 		const match = line.match(LATEX_BLOCKQUOTE_PREFIX_REGEXP);
-
 		if (match) {
 			blockquoteMarkers.set(index, match[1]);
-
 			return line.slice(match[1].length);
 		}
-
 		return line;
 	});
 
@@ -226,27 +163,20 @@ export function preprocessLaTeX(content: string): string {
 
 	content = content.replace(CODE_BLOCK_REGEXP, (match) => {
 		codeBlocks.push(match);
-
 		return `<<CODE_BLOCK_${codeBlocks.length - 1}>>`;
 	});
 
 	// Step 2: Protect existing LaTeX expressions
 	const latexExpressions: string[] = [];
 
-	// Match \S...\[...\] and protect them and insert a line-break.
-	// Guarded: with no `\[` present this pattern still probes every start offset,
-	// expanding `.*?` to the end of each line before failing - O(n^2) for nothing.
 	if (content.includes(LATEX_DISPLAY_OPEN)) {
 		content = content.replace(LATEX_DISPLAY_BLOCK_REGEXP, (match, group1, group2, group3) => {
 			// Check if there are characters following the formula (display-formula in a table-cell?)
 			if (group1.endsWith(LATEX_BACKSLASH)) {
 				return match; // Backslash before \[, do nothing.
 			}
-
 			const hasSuffix = LATEX_NON_WHITESPACE_REGEXP.test(group3);
-
 			let optBreak;
-
 			if (hasSuffix) {
 				latexExpressions.push(`${LATEX_INLINE_OPEN}${group2.trim()}${LATEX_INLINE_CLOSE}`); // Convert into inline.
 				optBreak = '';
@@ -254,7 +184,6 @@ export function preprocessLaTeX(content: string): string {
 				latexExpressions.push(`${LATEX_DISPLAY_OPEN}${group2}${LATEX_DISPLAY_CLOSE}`);
 				optBreak = NEWLINE;
 			}
-
 			return `${group1}${optBreak}<<LATEX_${latexExpressions.length - 1}>>${optBreak}${group3}`;
 		});
 	}
@@ -262,7 +191,6 @@ export function preprocessLaTeX(content: string): string {
 	// Match \(...\), \[...\], $$...$$ and protect them
 	content = content.replace(LATEX_PROTECT_REGEXP, (match) => {
 		latexExpressions.push(match);
-
 		return `<<LATEX_${latexExpressions.length - 1}>>`;
 	});
 
@@ -276,19 +204,15 @@ export function preprocessLaTeX(content: string): string {
 	// Step 4: Restore protected LaTeX expressions (they are valid)
 	content = content.replace(LATEX_PLACEHOLDER_REGEXP, (_, index) => {
 		let expr = latexExpressions[parseInt(index)];
-
 		const match = expr.match(LATEX_LINEBREAK_REGEXP);
-
 		if (match) {
 			// Katex: The $$-delimiters should be in their own line
 			// if there are \\-line-breaks.
 			const formula = match[1];
 			const prefix = formula.startsWith(NEWLINE) ? '' : NEWLINE;
 			const suffix = formula.endsWith(NEWLINE) ? '' : NEWLINE;
-
 			expr = LATEX_DISPLAY_DELIMITER + prefix + formula + suffix + LATEX_DISPLAY_DELIMITER;
 		}
-
 		return expr;
 	});
 
@@ -303,9 +227,6 @@ export function preprocessLaTeX(content: string): string {
 	// Step 6: Convert remaining \(...\) → $...$, \[...\] → $$...$$
 	// This must happen BEFORE restoring code blocks to avoid affecting code content
 	content = content
-		// Using the look‑behind pattern `(?<!\\)` we skip matches
-		// that are preceded by a backslash, e.g.
-		// `Definitions\\(also called macros)` (title of chapter 20 in The TeXbook).
 		.replace(LATEX_INLINE_CONVERT_REGEXP, (_, formula: string) => {
 			return `${LATEX_INLINE_DELIMITER}${formula}${LATEX_INLINE_DELIMITER}`;
 		}) // inline
@@ -329,10 +250,8 @@ export function preprocessLaTeX(content: string): string {
 		const finalLines = content.split(NEWLINE);
 		const restoredLines = finalLines.map((line, index) => {
 			const marker = blockquoteMarkers.get(index);
-
 			return marker ? marker + line : line;
 		});
-
 		content = restoredLines.join(NEWLINE);
 	}
 

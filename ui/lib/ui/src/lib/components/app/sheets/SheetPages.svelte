@@ -1,8 +1,3 @@
-<!--
-	The body of a sheet with pages: it shows the page on top of a `useSheetPages` stack and fades from
-	one page to the next as they are pushed and popped. Each page scrolls on its own, so the page
-	coming in can be scrolled into place while the one leaving still shows, without a jump.
--->
 <script generics="P" lang="ts">
 	import type { Snippet } from 'svelte';
 	import { cn } from '../../ui/utils';

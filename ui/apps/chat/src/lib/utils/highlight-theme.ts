@@ -3,12 +3,6 @@ import { BooleanString } from '#lib/enums/index.ts';
 import githubLightCss from 'highlight.js/styles/github.css?inline';
 import githubDarkCss from 'highlight.js/styles/github-dark.css?inline';
 
-/**
- * Loads the highlight.js theme for the given color mode into one shared style
- * element, so every highlighted code block on the page uses the same copy. Every
- * message and editor asks for it as it mounts: when the theme is already there,
- * nothing changes, as swapping the stylesheet restyles the whole page.
- */
 export function loadHighlightTheme(isDark: boolean): void {
 	if (typeof document === 'undefined') return;
 

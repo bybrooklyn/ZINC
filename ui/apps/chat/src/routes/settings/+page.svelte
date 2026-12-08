@@ -7,10 +7,6 @@
 	<title>Settings - {APP_NAME}</title>
 </svelte:head>
 
-<!-- a phone's settings: the page the sidebar opens there, where a desktop or tablet opens the
-     settings dialog. The section tabs pin right under the menu key, over the status bar fade;
-     pinned, they fill the screen above them in the page's colour, so nothing scrolls through
-     between the two. They stay under the menu key (z-25, where it is z-30 and the fade z-20) -->
 <div
 	class="[--settings-tabs-top:calc(var(--corner-control-top)+3rem)] flex w-full flex-col pt-(--page-top) max-md:pb-safe-4 md:pt-6"
 >

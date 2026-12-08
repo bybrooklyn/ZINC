@@ -1,6 +1,3 @@
-/**
- * Attachment type enum for database message extras
- */
 export enum AttachmentType {
 	AUDIO = 'AUDIO',
 	IMAGE = 'IMAGE',
@@ -12,10 +9,6 @@ export enum AttachmentType {
 	VIDEO = 'VIDEO'
 }
 
-/**
- * Unique identifiers for attachment menu items in the chat form action dropdowns.
- * Used to select which file upload or attachment action is triggered.
- */
 export enum AttachmentMenuItemId {
 	AUDIO = 'audio',
 	IMAGES = 'images',
@@ -25,9 +18,6 @@ export enum AttachmentMenuItemId {
 	VIDEO = 'video'
 }
 
-/**
- * Defines when an attachment menu item should be enabled.
- */
 export enum AttachmentItemEnabledWhen {
 	ALWAYS = 'always',
 	HAS_AUDIO_MODALITY = 'hasAudioModality',
@@ -35,9 +25,6 @@ export enum AttachmentItemEnabledWhen {
 	HAS_VISION_MODALITY = 'hasVisionModality'
 }
 
-/**
- * Defines the callback action triggered when an attachment menu item is clicked.
- */
 export enum AttachmentAction {
 	FILE_UPLOAD = 'onFileUpload',
 	SYSTEM_PROMPT_CLICK = 'onSystemPromptClick'

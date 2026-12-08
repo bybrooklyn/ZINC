@@ -2,11 +2,6 @@ import { AttachmentType, ReasoningEffort, ToolSource } from '#lib/enums/index.ts
 import type { ChatMessageTimings, ChatMessageType, ChatRole } from '#lib/types/chat.js';
 import type { Group } from '#lib/types/groups.js';
 
-/**
- * @deprecated Legacy per-conversation MCP server flags. MCP server enabled
- * state is global now; per-conversation tool policy lives in
- * `disabledTools` / `disabledToolCategories`. Read by the migration only.
- */
 export interface McpServerOverride {
 	serverId: string;
 	enabled: boolean;
@@ -64,10 +59,6 @@ export interface DatabaseMessageExtraImageFile {
 	base64Url: string;
 }
 
-/**
- * Legacy format from the old UI — pasted content was stored as "context" type
- * @deprecated Use DatabaseMessageExtraTextFile instead
- */
 export interface DatabaseMessageExtraLegacyContext {
 	type: AttachmentType.LEGACY_CONTEXT;
 	name: string;
@@ -130,9 +121,6 @@ export interface DatabaseMessage {
 	role: ChatRole;
 	content: string;
 	parent: string | null;
-	/**
-	 * @deprecated - left for backward compatibility
-	 */
 	thinking?: string;
 	/** Reasoning content produced by the model (separate from visible content) */
 	reasoningContent?: string;

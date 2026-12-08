@@ -33,7 +33,6 @@ export function getFileTypeCategory(mimeType: string): FileTypeCategory | null {
 		case MimeTypeImage.HEIC:
 		case MimeTypeImage.HEIF:
 			return FileTypeCategory.IMAGE;
-
 		// Audio
 		case MimeTypeAudio.MP3_MPEG:
 		case MimeTypeAudio.MP3:
@@ -48,17 +47,14 @@ export function getFileTypeCategory(mimeType: string): FileTypeCategory | null {
 		case MimeTypeAudio.WEBM:
 		case MimeTypeAudio.WEBM_OPUS:
 			return FileTypeCategory.AUDIO;
-
 		// Video
 		case MimeTypeVideo.MP4:
 		case MimeTypeVideo.OGG:
 		case MimeTypeVideo.WEBM:
 			return FileTypeCategory.VIDEO;
-
 		// PDF
 		case MimeTypeApplication.PDF:
 			return FileTypeCategory.PDF;
-
 		// Text
 		case MimeTypeText.PLAIN:
 		case MimeTypeText.MARKDOWN:
@@ -105,7 +101,6 @@ export function getFileTypeCategory(mimeType: string): FileTypeCategory | null {
 		case MimeTypeText.TEX:
 		case MimeTypeText.TEX_APP:
 			return FileTypeCategory.TEXT;
-
 		default:
 			return null;
 	}
@@ -125,16 +120,13 @@ export function getFileTypeCategoryByExtension(filename: string): FileTypeCatego
 		case FileExtensionImage.HEIC:
 		case FileExtensionImage.HEIF:
 			return FileTypeCategory.IMAGE;
-
 		// Audio
 		case FileExtensionAudio.MP3:
 		case FileExtensionAudio.WAV:
 			return FileTypeCategory.AUDIO;
-
 		// PDF
 		case FileExtensionPdf.PDF:
 			return FileTypeCategory.PDF;
-
 		// Text
 		case FileExtensionText.TXT:
 		case FileExtensionText.MD:
@@ -180,7 +172,6 @@ export function getFileTypeCategoryByExtension(filename: string): FileTypeCatego
 		case FileExtensionText.HS:
 		case FileExtensionText.PROPERTIES:
 			return FileTypeCategory.TEXT;
-
 		default:
 			return null;
 	}

@@ -24,11 +24,6 @@ export interface UseChatFormExpansionOptions extends CollapsedHeightHoldOptions 
 	focusInput: () => void;
 }
 
-/**
- * The chat form's expanded editor: entered by hand, or for a message put back after a
- * failed send, left once it is cleared or sent. On a phone it is a full-screen sheet
- * that slides from and back to the card (see sheetFrameAt).
- */
 export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 	let isExpanded = $state(false);
 	let hadText = false;
@@ -44,19 +39,14 @@ export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 
 	$effect(() => {
 		if (!options.isEnabled()) return;
-
 		const text = options.getValue() ?? '';
-
 		untrack(() => {
 			if (!text.trim()) {
 				// cleared or sent
 				if (hadText) reset();
-
 				hadText = false;
-
 				return;
 			}
-
 			hadText = true;
 		});
 	});
@@ -65,9 +55,7 @@ export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 
 	$effect(() => {
 		const key = options.getResetKey();
-
 		if (key === resetKey) return;
-
 		resetKey = key;
 		untrack(reset);
 	});
@@ -75,18 +63,11 @@ export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 	/** Straight back to the small form, without the sheet's slide. */
 	function reset() {
 		if (isSheetMoving) clearSheetAnimations();
-
 		isExpanded = false;
 	}
 
-	/**
-	 * Expands for the message as it stands, e.g. one put back after a send failed:
-	 * what the user writes never expands the form on its own. A phone keeps the small
-	 * form: the sheet switching in under the keyboard moves the text.
-	 */
 	function expandForMessage() {
 		if (!options.isEnabled() || isExpanded || isSheetMoving || deviceStore.isMobile) return;
-
 		isExpanded = true;
 	}
 
@@ -101,9 +82,7 @@ export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 	// repainting the whole page under it mid-move costs frames
 	$effect(() => {
 		if (!options.isEnabled() || !isExpanded || isSheetMoving) return;
-
 		document.documentElement.setAttribute(UI_DATA_ATTRS.CHAT_FORM_SHEET, '');
-
 		return () => document.documentElement.removeAttribute(UI_DATA_ATTRS.CHAT_FORM_SHEET);
 	});
 
@@ -118,11 +97,8 @@ export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 	function measure(): SheetRects | null {
 		const card = options.getCard();
 		const actions = options.getActions();
-
 		if (!card || !actions) return null;
-
 		const { height, left, right, top } = card.getBoundingClientRect();
-
 		return {
 			actionsTop: actions.getBoundingClientRect().top,
 			card: { height, left, right, top },
@@ -130,11 +106,6 @@ export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 		};
 	}
 
-	/**
-	 * Plays the frames on the card and its actions, none held (WebKit keeps drawing a held
-	 * clip after the layout changed). `onEnd` switches the layout as a collapse ends, before
-	 * that frame is painted.
-	 */
 	function animateSheet(
 		frames: SheetFrame[],
 		duration = CHAT_FORM_SHEET_MS,
@@ -142,10 +113,8 @@ export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 	): Promise<unknown> {
 		const card = options.getCard();
 		const actions = options.getActions();
-
 		// the form went away mid-move
 		if (!card || !actions) return Promise.resolve();
-
 		const keyframeOptions = { duration, easing: CHAT_FORM_EASE_OUT };
 		const animations = [
 			card.animate(
@@ -157,9 +126,7 @@ export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 				keyframeOptions
 			)
 		];
-
 		if (onEnd) animations[0].addEventListener('finish', onEnd, { once: true });
-
 		return Promise.all(animations.map((animation) => animation.finished));
 	}
 
@@ -176,33 +143,25 @@ export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 		// measure once the page has laid the form out flush with the screen, before a paint
 		await tick();
 		sheetBottomAtOpen = sheetBottom();
-
 		try {
 			const sheet = measure();
-
 			if (sheet) await animateSheet([sheetFrameAt(sheet, from), SHEET_AT_REST]);
 		} catch {
 			// cancelled: the form went away or collapsed
 		}
-
 		clearSheetAnimations();
 		isSheetMoving = false;
 	}
 
 	async function collapseSheet() {
 		const sheet = measure();
-
 		if (!collapsedRects || !sheet) {
 			isExpanded = false;
-
 			return;
 		}
-
 		const target = shiftSheetRects(collapsedRects, sheetBottom() - sheetBottomAtOpen);
-
 		isSheetMoving = true;
 		isBlurHeld = true;
-
 		try {
 			await animateSheet([SHEET_AT_REST, sheetFrameAt(sheet, target)], CHAT_FORM_SHEET_MS, () => {
 				flushSync(() => (isExpanded = false));
@@ -210,16 +169,12 @@ export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 		} catch {
 			// cancelled: settle at once
 		}
-
 		isExpanded = false;
 		await tick();
-
 		// the text may have changed while expanded, and with it the collapsed height
 		const settled = measure();
-
 		if (settled && Math.abs(settled.card.top - target.card.top) > 1) {
 			const dy = target.card.top - settled.card.top;
-
 			await animateSheet(
 				[
 					{ actions: {}, card: { top: `${dy}px` } },
@@ -229,9 +184,7 @@ export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 			).catch(() => {});
 			clearSheetAnimations();
 		}
-
 		isSheetMoving = false;
-
 		await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 		isBlurHeld = false;
 	}
@@ -241,18 +194,13 @@ export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 	// before the DOM switches: where the collapsed card is, and how tall
 	$effect.pre(() => {
 		const expanded = isExpanded;
-
 		untrack(() => {
 			if (expanded === wasExpanded) return;
-
 			if (!expanded) {
 				collapsedHeight.settle();
-
 				return;
 			}
-
 			if (!isSheetMoving && animatesSheet()) collapsedRects = measure();
-
 			collapsedHeight.start();
 		});
 	});
@@ -260,33 +208,26 @@ export function useChatFormExpansion(options: UseChatFormExpansionOptions) {
 	// after it switched: ease the sheet in from there
 	$effect(() => {
 		const expanded = isExpanded;
-
 		untrack(() => {
 			if (expanded && !wasExpanded && collapsedRects && !isSheetMoving) {
 				void expandSheet(collapsedRects);
 			}
-
 			if (!expanded) collapsedRects = null;
-
 			wasExpanded = expanded;
 		});
 	});
 
 	onDestroy(() => {
 		collapsedHeight.destroy();
-
 		if (options.isEnabled()) uiStore.isComposerExpanded = false;
 	});
 
 	function toggle() {
 		if (isSheetMoving) return;
-
 		if (isExpanded && animatesSheet()) {
 			void collapseSheet();
-
 			return;
 		}
-
 		isExpanded = !isExpanded;
 		// after the switch, so the editor redrawing as it takes focus does not reach into
 		// the heights measured for it

@@ -36,7 +36,6 @@ function ownsHorizontalDrag(target: EventTarget | null, root: Element): boolean 
 
 	for (let el: Element | null = target; el && el !== root; el = el.parentElement) {
 		const { overflowX } = getComputedStyle(el);
-
 		if ((overflowX === 'auto' || overflowX === 'scroll') && el.scrollWidth > el.clientWidth) {
 			return true;
 		}
@@ -64,17 +63,11 @@ function toRgb(color: string): string {
 	return `rgb(${r}, ${g}, ${b})`;
 }
 
-/**
- * iOS Safari and the installed app tint their bars from theme-color, not from the page. While the
- * sidebar is open a theme-color of its own, ahead of the app's ones, follows the page background;
- * once it is closed again it goes, and the app's own theme-color applies as before.
- */
 function syncThemeColor(progress: number) {
 	let meta = document.head.querySelector<HTMLMetaElement>(THEME_COLOR_SELECTOR);
 
 	if (progress === 0) {
 		meta?.remove();
-
 		return;
 	}
 
@@ -88,13 +81,6 @@ function syncThemeColor(progress: number) {
 	meta.content = toRgb(getComputedStyle(document.body).backgroundColor);
 }
 
-/**
- * How much of the page the screen shows, in CSS px. The installed iOS app draws over the whole
- * screen even while it reports a viewport short of the status bar, which it does for a page
- * shorter than the screen (see app.css), as a locked page is: its bars are pinned against the
- * screen, not that viewport. iOS keeps screen sizes in portrait, so the shorter side is the
- * height in landscape.
- */
 function visibleHeight(): number {
 	if (!deviceStore.isIOSDevice || !deviceStore.isStandalone) return window.innerHeight;
 
@@ -106,12 +92,6 @@ function visibleHeight(): number {
 	return Math.max(window.innerHeight, screenHeight);
 }
 
-/**
- * Phone sidebar reveal: a horizontal drag on the page slides it aside to uncover the sidebar.
- * A drag from the left edge opens it, as does a longer rightward swipe from anywhere else, which
- * stays clear of the browser's own edge swipe for back and forward. A drag or tap on the page
- * closes it.
- */
 export function useSidebarReveal() {
 	/** Live page offset in px while a finger drags it, null when the store drives it. */
 	let dragOffset = $state<number | null>(null);
@@ -129,7 +109,6 @@ export function useSidebarReveal() {
 	$effect(() => {
 		const dragProgress = dragOffset === null ? null : dragOffset / revealPx();
 		const target = deviceStore.isMobile && uiStore.isSidebarExpanded ? 1 : 0;
-
 		untrack(() => {
 			if (dragProgress !== null) void progress.set(dragProgress, { duration: 0 });
 			else void progress.set(target);
@@ -138,7 +117,6 @@ export function useSidebarReveal() {
 
 	$effect(() => {
 		const value = progress.current;
-
 		document.documentElement.style.setProperty('--sidebar-reveal-progress', String(value));
 		syncThemeColor(value);
 	});
@@ -154,7 +132,6 @@ export function useSidebarReveal() {
 	/** On the page: its slide back has ended, before the tween settles. */
 	function handleTransitionEnd(event: TransitionEvent) {
 		if (event.target !== event.currentTarget || event.propertyName !== 'transform') return;
-
 		if (!uiStore.isSidebarExpanded && dragOffset === null) isSlideBackDone = true;
 	}
 
@@ -166,39 +143,25 @@ export function useSidebarReveal() {
 				(progress.current > 0 && !isSlideBackDone))
 	);
 
-	// The slid page's transform makes it the box its fixed bars are placed in, rather than the
-	// screen, which leaves them at the far ends of a scrolled page. The scroll is locked while it
-	// is slid, so they are shifted back by how far the page reaches past the screen at its two
-	// ends. Measured again when the viewport changes, as the installed iOS app shortens it once a
-	// short page is locked, and when the page itself changes under the lock: a tap in the sidebar
-	// opens its page while this one is still aside (see SidebarNavigation's navigateBehind)
 	$effect(() => {
 		const root = document.documentElement;
-
 		if (!isRevealed) {
 			root.style.removeProperty('--sidebar-reveal-pin-top');
 			root.style.removeProperty('--sidebar-reveal-pin-bottom');
 			root.style.overflow = '';
-
 			return;
 		}
-
 		const pin = () => {
 			const scrollBottom = root.scrollHeight - window.scrollY - visibleHeight();
-
 			root.style.setProperty('--sidebar-reveal-pin-top', `${window.scrollY}px`);
 			root.style.setProperty('--sidebar-reveal-pin-bottom', `${Math.max(0, scrollBottom)}px`);
 		};
-
 		pin();
 		root.style.overflow = 'hidden';
 		window.addEventListener('resize', pin);
 		window.addEventListener('scroll', pin, { passive: true });
-
 		const observer = new ResizeObserver(pin);
-
 		observer.observe(document.body);
-
 		return () => {
 			window.removeEventListener('resize', pin);
 			window.removeEventListener('scroll', pin);
@@ -206,49 +169,31 @@ export function useSidebarReveal() {
 		};
 	});
 
-	// A pointer cannot stop a scroll, and a browser that has started one ignores any later
-	// attempt, deciding on a touch's first move. So a move that leans sideways while a swipe to
-	// open is pending, and every move of a swipe already under way, keeps the page from scrolling
-	// under it; one that leans vertical is left alone, and the swipe gives way to the scroll.
 	$effect(() => {
 		if (!deviceStore.isMobile) return;
-
 		function handleTouchMove(event: TouchEvent) {
 			const touch = event.touches[0];
-
 			if (!gesture || !touch || !event.cancelable) return;
-
 			if (!gesture.locked) {
 				if (gesture.wasExpanded) return;
-
 				const dx = touch.clientX - gesture.startX;
 				const dy = touch.clientY - gesture.startY;
-
 				if (dx <= 0 || Math.abs(dx) <= Math.abs(dy)) return;
 			}
-
 			event.preventDefault();
 		}
-
 		window.addEventListener('touchmove', handleTouchMove, { passive: false });
-
 		return () => window.removeEventListener('touchmove', handleTouchMove);
 	});
 
 	function handlePointerDown(event: PointerEvent) {
 		suppressClick = false;
-
 		if (!deviceStore.isMobile || !event.isPrimary) return;
-
 		const wasExpanded = uiStore.isSidebarExpanded;
-
 		// the expanded chat form covers the screen: a drag over it is not for the sidebar
 		if (uiStore.isComposerExpanded && !wasExpanded) return;
-
 		const isAnywhere = !wasExpanded && event.clientX > SIDEBAR_REVEAL_EDGE_PX;
-
 		if (isAnywhere && ownsHorizontalDrag(event.target, event.currentTarget as Element)) return;
-
 		gesture = {
 			isAnywhere,
 			lastTime: event.timeStamp,
@@ -264,69 +209,48 @@ export function useSidebarReveal() {
 
 	function handlePointerMove(event: PointerEvent) {
 		if (!gesture || event.pointerId !== gesture.pointerId) return;
-
 		let dx = event.clientX - gesture.startX;
-
 		const dy = event.clientY - gesture.startY;
-
 		if (!gesture.locked) {
 			const slop = gesture.isAnywhere ? SIDEBAR_REVEAL_SWIPE_PX : SIDEBAR_REVEAL_SLOP_PX;
-
 			if (Math.abs(dx) < slop && Math.abs(dy) < slop) return;
-
 			// a vertical move is a scroll, and a closed sidebar only opens to a rightward swipe; one
 			// from anywhere must also lean sideways, as a slanted scroll is not a swipe
 			const verticalShare = gesture.isAnywhere ? 1.5 : 1;
-
 			if (Math.abs(dy) * verticalShare > Math.abs(dx) || (!gesture.wasExpanded && dx < 0)) {
 				gesture = null;
-
 				return;
 			}
-
 			gesture.locked = true;
-
 			// the page follows the finger from here, rather than jumping by the swipe so far
 			if (gesture.isAnywhere) {
 				gesture.startX = event.clientX;
 				dx = 0;
 			}
-
 			(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
 		}
-
 		const elapsed = event.timeStamp - gesture.lastTime;
-
 		if (elapsed > 0) gesture.velocity = (event.clientX - gesture.lastX) / elapsed;
-
 		gesture.lastX = event.clientX;
 		gesture.lastTime = event.timeStamp;
-
 		const max = revealPx();
 		const start = gesture.wasExpanded ? max : 0;
-
 		dragOffset = Math.min(max, Math.max(0, start + dx));
 	}
 
 	function handlePointerEnd(event: PointerEvent) {
 		if (!gesture || event.pointerId !== gesture.pointerId) return;
-
 		const { locked, velocity, wasExpanded } = gesture;
-
 		gesture = null;
-
 		if (!locked) {
 			// a tap on the page while the sidebar is open closes it and is not a click on the page
 			if (wasExpanded && event.type === 'pointerup') {
 				suppressClick = true;
 				uiStore.isSidebarExpanded = false;
 			}
-
 			return;
 		}
-
 		suppressClick = true;
-
 		if (dragOffset !== null && event.type === 'pointerup') {
 			// a flick settles the way it was heading; otherwise a short pull is enough to move it
 			// out of the state it started in
@@ -334,22 +258,18 @@ export function useSidebarReveal() {
 				uiStore.isSidebarExpanded = velocity > 0;
 			} else {
 				const pulled = wasExpanded ? revealPx() - dragOffset : dragOffset;
-
 				uiStore.isSidebarExpanded =
 					wasExpanded !== pulled > revealPx() * SIDEBAR_REVEAL_COMMIT_RATIO;
 			}
-
 			// a swipe that opens the sidebar lands with a tap, as the menu key's does
 			if (!wasExpanded && uiStore.isSidebarExpanded) hapticTap();
 		}
-
 		dragOffset = null;
 	}
 
 	/** Swallows the click that follows a drag or a tap that closed the sidebar. */
 	function handleClickCapture(event: MouseEvent) {
 		if (!suppressClick) return;
-
 		suppressClick = false;
 		event.stopPropagation();
 		event.preventDefault();

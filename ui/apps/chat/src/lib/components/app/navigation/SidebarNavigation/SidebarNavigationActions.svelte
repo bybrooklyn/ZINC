@@ -29,9 +29,6 @@
 
 	let { class: className, items = SIDEBAR_ACTIONS_ITEMS, onAction, onNavigate }: Props = $props();
 
-	// the models manager stays desktop-only: a phone picks its models in the selector; a phone
-	// reaches search from the round key at the top of the sidebar instead. Models and Settings wait
-	// behind their settings
 	const actions = $derived(
 		items.filter(
 			(item) =>
@@ -45,7 +42,6 @@
 
 	onMount(() => {
 		showIcons = true;
-
 		setTimeout(() => {
 			initialized = true;
 		}, ICON_STRIP_TRANSITION_DELAY_MULTIPLIER * actions.length);
@@ -54,15 +50,12 @@
 	/** Click handler of one icon strip item: a sidebar action or a route. */
 	function itemClickHandler(item: DesktopIconStripItem): (() => void) | undefined {
 		const { action, route } = item;
-
 		if (action) {
 			return () => onAction?.(action);
 		}
-
 		if (route) {
 			return () => (onNavigate ? onNavigate(() => goto(route)) : void goto(route));
 		}
-
 		return undefined;
 	}
 
@@ -70,15 +63,12 @@
 		if (item.activeRouteId) {
 			return page.route.id === item.activeRouteId;
 		}
-
 		if (item.activeRoutePrefix) {
 			return !!page.route.id?.startsWith(item.activeRoutePrefix);
 		}
-
 		if (item.activeUrlIncludes) {
 			return page.url?.hash?.includes(item.activeUrlIncludes) ?? false;
 		}
-
 		return false;
 	}
 </script>

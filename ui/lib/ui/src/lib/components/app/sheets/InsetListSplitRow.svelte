@@ -1,7 +1,3 @@
-<!--
-	A row of an InsetList with two targets: the row itself opens a page, and a control at its end
-	(a switch) acts on the row without opening it.
--->
 <script lang="ts">
 	import { ChevronRight } from '@lucide/svelte';
 	import type { Component, Snippet } from 'svelte';

@@ -1,7 +1,3 @@
-<!--
-	An inset list: a rounded group of rows, as a phone's settings list them, with an optional title
-	above and caption below. Its rows are InsetListRow and InsetListSplitRow.
--->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import type { HTMLAttributes } from 'svelte/elements';

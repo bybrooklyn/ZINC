@@ -70,7 +70,6 @@
 	let currentConfig = $derived(settingsStore.config);
 	let pasteLongTextToFileLength = $derived.by(() => {
 		const n = Number(currentConfig.pasteLongTextToFileLen);
-
 		return Number.isNaN(n) ? Number(SETTING_CONFIG_DEFAULT.pasteLongTextToFileLen) : n;
 	});
 	let hasLoadingAttachments = $derived(uploadedFiles.some((f) => f.isLoading));
@@ -108,21 +107,14 @@
 
 	$effect(() => {
 		void textHeight;
-
 		const length = value.length;
-
 		if (!length && lastLength) wrappedAtLength = Infinity;
-
 		lastLength = length;
-
 		if (!canBeSingleRow) {
 			isSingleRow = false;
-
 			return;
 		}
-
 		const fitsOneLine = textLines() < CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES;
-
 		if (isSingleRow && !fitsOneLine) {
 			isSingleRow = false;
 			wrappedAtLength = length;
@@ -144,7 +136,6 @@
 	function textLines(): number {
 		const content = inputRef?.getContentDOM();
 		const lineHeight = content ? parseFloat(getComputedStyle(content).lineHeight) : 0;
-
 		return content && lineHeight ? content.offsetHeight / lineHeight : 0;
 	}
 
@@ -162,7 +153,6 @@
 	function handleFileRemove(fileId: string) {
 		if (fileId.startsWith('attachment-')) {
 			const index = parseInt(fileId.replace('attachment-', ''), 10);
-
 			if (!isNaN(index) && index >= 0 && index < attachments.length) onAttachmentRemove?.(index);
 		} else {
 			onUploadedFileRemove?.(fileId);
@@ -175,9 +165,7 @@
 			// Enter sends and Ctrl/Cmd+Enter adds a line, the other way round when sending on Enter
 			// is off or the keyboard is on screen; Shift+Enter always adds one
 			const sendOnEnter = currentConfig.sendOnEnter !== false && !deviceStore.isTouch;
-
 			if (isModifier === sendOnEnter) return;
-
 			event.preventDefault();
 			submit();
 		}
@@ -185,21 +173,16 @@
 
 	function handlePaste(event: ClipboardEvent) {
 		if (!event.clipboardData) return;
-
 		const files = Array.from(event.clipboardData.items)
 			.filter((item) => item.kind === 'file')
 			.map((item) => item.getAsFile())
 			.filter((file): file is File => file !== null);
-
 		if (files.length > 0) {
 			event.preventDefault();
 			onFilesAdd?.(files);
-
 			return;
 		}
-
 		const text = event.clipboardData.getData(MimeTypeText.PLAIN);
-
 		if (text.length > 0 && pasteLongTextToFileLength > 0 && text.length > pasteLongTextToFileLength) {
 			event.preventDefault();
 			onFilesAdd?.([new File([text], 'Pasted', { type: MimeTypeText.PLAIN })]);
@@ -208,26 +191,20 @@
 
 	$effect(() => {
 		if (!uiStore.composerFocusRequested) return;
-
 		uiStore.composerFocusRequested = false;
-
 		setTimeout(() => inputRef?.focus(), 0);
 	});
 
 	function submit() {
 		if (!canSubmit || disabled || hasLoadingAttachments) return;
-
 		onSubmit?.();
 	}
 
 	// Escape stops the reply, wherever the focus is
 	function handleBodyKeydown(event: KeyboardEvent) {
 		if (event.key !== KeyboardKey.ESCAPE || event.defaultPrevented) return;
-
 		if (document.querySelector(OPEN_OVERLAY_SELECTOR)) return;
-
 		if (!isLoading || isIMEComposing(event)) return;
-
 		event.preventDefault();
 		onStop?.();
 	}
@@ -387,9 +364,6 @@
 		></div>
 	{/if}
 
-	<!-- the row under the card keeps its room whether its agent controls show or not, so the
-	     messages above never move: in plain chat the card slides down into that room instead
-	     (see cardDrop); on a new chat the row hangs below and takes no room -->
 	<div
 		class={[
 			// down to the screen's bottom on the page's own background, so messages scrolling under

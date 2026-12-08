@@ -59,20 +59,16 @@
 		showApiKeyInput = true;
 		// Pre-fill with current API key if it exists
 		const currentConfig = settingsStore.config;
-
 		apiKeyInput = currentConfig.apiKey?.toString() || '';
 	}
 
 	async function handleSaveApiKey() {
 		if (!apiKeyInput.trim()) return;
-
 		apiKeyState = 'validating';
 		apiKeyError = '';
-
 		try {
 			// Update the API key in settings first
 			settingsStore.updateConfig(SETTINGS_KEYS.API_KEY, apiKeyInput.trim());
-
 			// Test the API key by making a real request to the server
 			const response = await fetch(serverUrl('/props'), {
 				headers: {
@@ -80,11 +76,9 @@
 					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKeyInput.trim()}`
 				}
 			});
-
 			if (response.ok) {
 				// API key is valid - User Story B
 				apiKeyState = 'success';
-
 				// Show success state briefly, then navigate to home
 				setTimeout(() => {
 					goto(resolve(ROUTES.START));
@@ -92,7 +86,6 @@
 			} else {
 				// API key is invalid - User Story A
 				apiKeyState = 'error';
-
 				if (
 					response.status === HTTP_STATUS.UNAUTHORIZED ||
 					response.status === HTTP_STATUS.FORBIDDEN
@@ -101,7 +94,6 @@
 				} else {
 					apiKeyError = `Authentication failed (${response.status})`;
 				}
-
 				// Reset to idle state after showing error (don't reload UI)
 				setTimeout(() => {
 					apiKeyState = 'idle';
@@ -110,7 +102,6 @@
 		} catch (error) {
 			// Network or other errors - User Story A
 			apiKeyState = 'error';
-
 			if (error instanceof Error) {
 				if (error.message.includes('fetch')) {
 					apiKeyError = 'Cannot connect to server - check if server is running';
@@ -120,7 +111,6 @@
 			} else {
 				apiKeyError = 'Connection error - please try again';
 			}
-
 			// Reset to idle state after showing error (don't reload UI)
 			setTimeout(() => {
 				apiKeyState = 'idle';

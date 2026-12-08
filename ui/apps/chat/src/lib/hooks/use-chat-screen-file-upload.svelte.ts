@@ -1,8 +1,3 @@
-/**
- * The files in the ChatScreen form. ZInC: zn takes any file (images, documents, code,
- * archives, a folder's files) and reads it itself; images get a local preview, and small
- * text files their text for the /v1 fallback.
- */
 import type { ChatUploadedFile } from '#lib/types/index.ts';
 
 const TEXT_MAX = 1 << 20;
@@ -27,7 +22,6 @@ export function useChatScreenFileUpload() {
 
 	async function handleFileUpload(files: File[]) {
 		const added = await Promise.all(files.map(toUploaded));
-
 		uploadedFiles = [...uploadedFiles, ...added];
 	}
 

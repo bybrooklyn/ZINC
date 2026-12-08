@@ -14,10 +14,6 @@ interface Press {
 	timer: ReturnType<typeof setTimeout>;
 }
 
-/**
- * Touch press-and-hold: a finger that rests on an element fires onLongPress, and the click
- * that follows the release is swallowed. A drift past the slop is a scroll and cancels it.
- */
 export function useLongPress({ enabled, onLongPress }: LongPressOptions) {
 	/** True while a finger holds the element and the hold has not fired yet. */
 	let isPressing = $state(false);
@@ -26,7 +22,6 @@ export function useLongPress({ enabled, onLongPress }: LongPressOptions) {
 
 	function cancel() {
 		if (!press) return;
-
 		clearTimeout(press.timer);
 		press = null;
 		isPressing = false;
@@ -45,9 +40,7 @@ export function useLongPress({ enabled, onLongPress }: LongPressOptions) {
 	function handlePointerDown(event: PointerEvent) {
 		suppressClick = false;
 		cancel();
-
 		if (event.pointerType === 'mouse' || !event.isPrimary || !enabled()) return;
-
 		press = {
 			pointerId: event.pointerId,
 			startX: event.clientX,
@@ -59,16 +52,13 @@ export function useLongPress({ enabled, onLongPress }: LongPressOptions) {
 
 	function handlePointerMove(event: PointerEvent) {
 		if (!press || event.pointerId !== press.pointerId) return;
-
 		const drift = Math.hypot(event.clientX - press.startX, event.clientY - press.startY);
-
 		if (drift > ROW_LONG_PRESS_SLOP_PX) cancel();
 	}
 
 	/** Swallows the click that follows a hold. */
 	function handleClickCapture(event: MouseEvent) {
 		if (!suppressClick) return;
-
 		suppressClick = false;
 		event.stopPropagation();
 		event.preventDefault();
@@ -77,9 +67,7 @@ export function useLongPress({ enabled, onLongPress }: LongPressOptions) {
 	// Android raises its own context menu for a long touch, which stands in for the hold here
 	function handleContextMenu(event: MouseEvent) {
 		if (!press && !suppressClick) return;
-
 		event.preventDefault();
-
 		if (press) {
 			clearTimeout(press.timer);
 			fire();

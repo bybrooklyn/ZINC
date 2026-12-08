@@ -25,7 +25,6 @@
 	let displayMessages = $derived.by(() => {
 		const shown = messages.filter((m) => m.role !== MessageRole.SYSTEM);
 		const lastAssistant = shown.findLastIndex((m) => m.role === MessageRole.ASSISTANT);
-
 		return shown.map((message, i) => ({
 			isLastAssistantMessage: i === lastAssistant,
 			isLastUserMessage: i === lastAssistant - 1 && message.role === MessageRole.USER,

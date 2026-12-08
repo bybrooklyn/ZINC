@@ -16,31 +16,13 @@
 		titleSnippet?: Snippet;
 		subtitle?: string;
 		shimmerTitle?: boolean;
-		/**
-		 * `divider` centers the toggle between two rules, for blocks that mark a
-		 * section boundary in the conversation instead of decorating a message.
-		 */
 		variant?: 'default' | 'divider';
-		/**
-		 * Render the header only, without a chevron or a body, for a block that
-		 * has nothing to show yet and turns into a collapsible once it has.
-		 */
 		collapsible?: boolean;
-		/**
-		 * Drop the reasoning-style rule and indent, for a body that spans the
-		 * message width on its own.
-		 */
 		flushBody?: boolean;
 		/** Shown at the end of the header row, before the chevron. */
 		trailing?: Snippet;
 		/** Shown right after the title, e.g. a live timer. */
 		titleSuffix?: Snippet;
-		/**
-		 * Keep the chevron visible at the end of the row, pointing right until
-		 * open, for rows that read as a line of text ( the tool call trace ).
-		 * The title takes the rest of the width, so a title that changes while
-		 * it streams never moves the chevron or the trailing content.
-		 */
 		pinnedChevron?: boolean;
 		onToggle?: () => void;
 		children: Snippet;

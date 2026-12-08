@@ -18,11 +18,9 @@
 
 	function downloadSvg() {
 		if (!svgHtml) return;
-
 		const blob = new Blob([withThemeColors(svgHtml)], { type: 'image/svg+xml' });
 		const url = URL.createObjectURL(blob);
 		const a = document.createElement('a');
-
 		a.href = url;
 		a.download = 'diagram.svg';
 		a.click();

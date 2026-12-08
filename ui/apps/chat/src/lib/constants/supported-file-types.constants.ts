@@ -1,7 +1,3 @@
-/**
- * Comprehensive dictionary of all supported file types in llama-ui
- * Organized by category with TypeScript enums for better type safety
- */
 
 import { FileExtensionVideo, FileTypeVideo } from '#lib/enums/files.enums.ts';
 import {

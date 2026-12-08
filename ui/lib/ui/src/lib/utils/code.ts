@@ -105,11 +105,6 @@ function loadLanguage(name: string): Promise<void> {
   return loading;
 }
 
-/**
- * Loads languages (names or aliases; unknown ones are skipped) with every language they embed, or every language
- * when called without any. highlightCode loads what it needs itself; await this where highlighted output is needed
- * right away, as in tests or a server render.
- */
 export async function loadHighlightLanguages(
   languages?: readonly string[],
 ): Promise<void> {
@@ -139,10 +134,6 @@ export async function loadHighlightLanguages(
   for (const update of [...loadListeners]) update();
 }
 
-/**
- * Strips empty lines (whitespace-only) from the start and end of code, so hljs emits no phantom row before or after
- * the body; internal blank lines stay.
- */
 export function trimCodePadding(code: string): string {
   return code
     .replace(CODE_BLOCK.TRIM_LEADING_PADDING_REGEX, "")
@@ -159,13 +150,6 @@ function escapeCode(code: string): string {
 const HIGHLIGHT_CACHE_MAX_SIZE = 64;
 const highlightCache = new Map<string, string>();
 
-/**
- * Highlights code with highlight.js in the given language (a name or an alias). For a language highlight.js lacks it
- * auto-detects one among lowlight's common languages, unless autoDetect is false.
- *
- * Each language loads on first use: until it has, this returns the code escaped as plain text, and a Svelte $derived
- * or $effect that called it runs again once it has loaded. Await loadHighlightLanguages() first to skip that.
- */
 export function highlightCode(
   code: string,
   language: string,

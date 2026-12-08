@@ -23,10 +23,6 @@ export interface SheetPagesState<P> {
 	pop(): void;
 	/** Back to the first page, for each time the sheet opens. */
 	reset(): void;
-	/**
-	 * The change of page: the one left fades out, then the next fades in, sliding a little from the
-	 * right (the previous one from the left), so the two are never seen at once.
-	 */
 	transition(node: Element, params: { incoming: boolean }): TransitionConfig;
 }
 
@@ -45,9 +41,6 @@ export function sheetPageFadeIn(x = 0): TransitionConfig {
 	};
 }
 
-/**
- * A stack of pages inside a sheet, the native way: tapping a row pushes its page, back pops it.
- */
 export function useSheetPages<P>(root: P): SheetPagesState<P> {
 	let stack = $state<P[]>([root]);
 	let direction = SlideDirection.FORWARD;
@@ -61,7 +54,6 @@ export function useSheetPages<P>(root: P): SheetPagesState<P> {
 		},
 		pop() {
 			if (stack.length <= 1) return;
-
 			direction = SlideDirection.BACK;
 			stack = stack.slice(0, -1);
 		},
@@ -74,7 +66,6 @@ export function useSheetPages<P>(root: P): SheetPagesState<P> {
 		},
 		transition(_node: Element, { incoming }: { incoming: boolean }) {
 			if (!incoming) return sheetPageFadeOut();
-
 			return sheetPageFadeIn(prefersReducedMotion.current ? 0 : direction * SHEET_PAGE_SLIDE_PX);
 		}
 	};

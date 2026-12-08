@@ -24,12 +24,9 @@
 	$effect(() => {
 		if (isOpen) {
 			contentMounted = true;
-
 			return;
 		}
-
 		const timer = setTimeout(() => (contentMounted = false), COLLAPSIBLE_TRANSITION_MS);
-
 		return () => clearTimeout(timer);
 	});
 </script>

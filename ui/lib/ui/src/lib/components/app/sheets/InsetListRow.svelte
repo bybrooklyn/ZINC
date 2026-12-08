@@ -1,7 +1,3 @@
-<!--
-	A row of an InsetList, a finger tall and tappable as a whole: a button, a label around a switch,
-	or a plain row holding a control. Its content is the row's body, after an optional icon.
--->
 <script lang="ts">
 	import { ChevronRight } from '@lucide/svelte';
 	import type { ClassValue } from 'clsx';

@@ -6,20 +6,12 @@ import type {
 } from '#lib/enums/index.ts';
 import type { Component } from 'svelte';
 
-/**
- * UI metadata for a server or browser tool, keyed by its `BuiltInTool` id.
- */
 export interface ToolUiEntry {
 	icon: Component;
 	label: string;
 	source: ToolSource.SERVER | ToolSource.BROWSER;
 }
 
-/**
- * A command llama-server keeps running for one conversation after the tool call
- * that started it returned, as its routes answer it (`tools/server/README-dev.md`).
- * The server owns the list; Llama Chat only reads it.
- */
 export interface BackgroundTask {
 	/** the server's id of the command: the call that started it and the task it became share it */
 	id: number;

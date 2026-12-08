@@ -11,18 +11,12 @@ export enum ChatMessageStatisticsMode {
 	SWITCHABLE = 'switchable'
 }
 
-/**
- * Connection state of a streamed completion, drives the resume status indicator.
- */
 export enum StreamConnectionState {
 	LOST = 'lost',
 	RESUMING = 'resuming',
 	STREAMING = 'streaming'
 }
 
-/**
- * Message roles for chat messages.
- */
 export enum MessageRole {
 	ASSISTANT = 'assistant',
 	SYSTEM = 'system',
@@ -30,9 +24,6 @@ export enum MessageRole {
 	USER = 'user'
 }
 
-/**
- * Content part types for API chat message content.
- */
 export enum ContentPartType {
 	IMAGE_URL = 'image_url',
 	INPUT_AUDIO = 'input_audio',
@@ -40,9 +31,6 @@ export enum ContentPartType {
 	TEXT = 'text'
 }
 
-/**
- * Error dialog types for displaying server/timeout errors.
- */
 export enum ErrorDialogType {
 	SERVER = 'server',
 	TIMEOUT = 'timeout'

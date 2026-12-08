@@ -25,11 +25,6 @@ export function fileMentionLinkRe(flags = ''): RegExp {
 	return new RegExp(FILE_MENTION_LINK_SOURCE, flags);
 }
 
-/**
- * Collapse every `[name](file://path)` mention to its `name`, dropping the
- * path. Used where a mention must read as plain text (a conversation title)
- * rather than render as a badge.
- */
 export function stripMentionLinks(value: string): string {
 	return value.replace(fileMentionLinkRe(MENTION_LINK_SCAN_FLAGS), (_match, name: string) => name);
 }

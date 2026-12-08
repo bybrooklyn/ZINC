@@ -1,7 +1,3 @@
-/**
- * The phone sheets (settings, add to chat, the model picker): their sizes and their text. They are
- * built from @ggml-org/llama-ui/app/sheets.
- */
 
 import { NEW_CHAT_LABEL } from './chat-tabs.constants';
 import { SYSTEM_MESSAGE_PLACEHOLDER } from './ui.constants';

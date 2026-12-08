@@ -42,9 +42,7 @@
 
 	function handleSubmit(event: Event) {
 		event.preventDefault();
-
 		if (!canSubmit) return;
-
 		value = value.trim();
 		onConfirm();
 	}

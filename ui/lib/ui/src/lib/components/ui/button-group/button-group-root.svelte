@@ -10,11 +10,6 @@
 	let { children, class: className, ...restProps }: Props = $props();
 </script>
 
-<!--
-	joined buttons share one shadow, drawn by the group. Bordered buttons share one border
-	at each seam, or the separator instead; filled buttons draw a seam in their own text
-	colour at 25%, so a separator between them is hidden.
--->
 <div
 	class={cn(
 		'flex w-fit items-center rounded-md shadow-(--button-shadow) *:shadow-none *:[--button-shadow:none] *:focus-visible:z-10',

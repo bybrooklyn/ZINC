@@ -13,20 +13,14 @@
 
 	let hasEntered = $state(false);
 
-	// Starts the entry only once the greeting has been painted hidden, so it
-	// plays on a refresh or a first visit too, when the first frames are busy
-	// loading the app, not just after the form moves.
 	$effect(() => {
 		if (!isEmpty) {
 			hasEntered = false;
-
 			return;
 		}
-
 		let frame = requestAnimationFrame(() => {
 			frame = requestAnimationFrame(() => (hasEntered = true));
 		});
-
 		return () => cancelAnimationFrame(frame);
 	});
 

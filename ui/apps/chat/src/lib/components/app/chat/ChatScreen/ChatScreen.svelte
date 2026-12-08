@@ -64,11 +64,8 @@
 	let isCurrentConversationLoading = $derived(chatStore.isLoading || chatStore.isStreaming());
 	let chatFormBottomPosition = $derived.by(() => {
 		if (!deviceStore.isMobile) return CHAT_FORM_BOTTOM_OFFSET.desktop;
-
 		if (deviceStore.isStandalone) return CHAT_FORM_BOTTOM_OFFSET.installedApp;
-
 		if (deviceStore.isIOSSafari) return CHAT_FORM_BOTTOM_OFFSET.iosSafari;
-
 		return CHAT_FORM_BOTTOM_OFFSET.phoneBrowser;
 	});
 	// how far the form floats in from the screen's sides on a phone (its wrapper's
@@ -93,18 +90,15 @@
 
 	async function handleDeleteConfirm() {
 		const conversation = conversationsStore.activeConversation;
-
 		if (conversation) {
 			await conversationsStore.deleteConversation(conversation.id);
 		}
-
 		showDeleteDialog = false;
 	}
 
 	async function handleSendMessage(message: string, files?: ChatUploadedFile[]): Promise<boolean> {
 		// before the cleared form collapses: it fades into the conversation from the bottom
 		isFormHeldAtBottom = isEmpty && uiStore.isComposerExpanded;
-
 		try {
 			return await sendMessage(message, files);
 		} finally {
@@ -116,14 +110,12 @@
 	async function sendMessage(message: string, files?: ChatUploadedFile[]): Promise<boolean> {
 		// Sending glides to the bottom; a new conversation's first message lands at the top instead
 		const sendLanding = conversationsStore.activeConversation ? null : { id: null };
-
 		if (sendLanding) {
 			landing = sendLanding;
 			stick.holdForLanding();
 		} else {
 			stick.glideToBottom();
 		}
-
 		try {
 			await chatStore.sendMessage(message, files ? $state.snapshot(files) : []);
 		} finally {
@@ -133,7 +125,6 @@
 				stick.releaseLanding();
 			}
 		}
-
 		return true;
 	}
 
@@ -141,30 +132,17 @@
 	/** The new conversation a send is landing in; its id is set once it shows up. */
 	let landing: { id: string | null } | null = null;
 
-	// Every navigation lands anew: this screen outlives its routes, so coming
-	// back to the conversation it last landed on (via the new-chat screen)
-	// must not count as already landed. The landing also owns the scroll
-	// position, so SvelteKit's own reset (or restore, on back/forward) would
-	// only move the previous conversation, still on screen, to its top.
 	onNavigate((navigation) => {
 		lastScrolledConversationId = null;
-
 		if (landing?.id && navigation.to?.params?.id !== landing.id) landing = null;
-
 		if (navigation.to?.params?.id) disableScrollHandling();
 	});
 
-	// Lands at the bottom of a conversation the first time its messages render.
-	// The resize observer keeps it there while the list settles (lazy rows,
-	// syntax highlighting, images) without polling for a stable height.
 	async function handleMessagesReady(messageCount: number) {
 		const id = conversationsStore.activeConversation?.id ?? null;
-
 		// the conversation a send creates is the first one to show up after it
 		if (landing && !landing.id) landing.id = id;
-
 		const isLanding = !!id && landing?.id === id;
-
 		// the reply's row comes after the first message: that message is on the page
 		if (
 			isLanding &&
@@ -173,38 +151,22 @@
 			landing = null;
 			stick.releaseLanding();
 		}
-
 		if (messageCount === 0 || !id || id === lastScrolledConversationId) return;
-
 		lastScrolledConversationId = id;
 		await tick();
-
 		// the first message stays at the top, where the page put it
 		if (isLanding) return;
-
 		stick.scrollToBottom();
 	}
 
-	/**
-	 * Moves the form between its centered and bottom positions: it fades out
-	 * where it is, drifting toward where it goes, and fades
-	 * back in from the other side once it is there. Reduced motion keeps only
-	 * the fade. Re-reads `isEmpty` after each move, so a flip back mid-move
-	 * ends where the screen is. A phone keeps the form at the bottom either way, so there it
-	 * only switches, at once.
-	 */
 	async function moveForm() {
 		if (isFormMoving) return;
-
 		if (deviceStore.isMobile) {
 			isFormCentered = isEmpty;
 			isFormHeldAtBottom = false;
-
 			return;
 		}
-
 		isFormMoving = true;
-
 		while (formWrapper && isFormCentered !== isEmpty) {
 			const toCenter = isEmpty;
 			const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -227,14 +189,11 @@
 					fill: 'forwards'
 				}
 			);
-
 			await leave.finished.catch(() => {});
-
 			isFormCentered = toCenter;
 			await tick();
 			// lay the new position out while the bottom transition is off, so it does not slide
 			formWrapper?.getBoundingClientRect();
-
 			// cancelled in the same frame the entry starts, so it never flashes
 			leave.cancel();
 			formWrapper?.animate([{ opacity: 0, transform: `translateY(${-shift}px)` }, shown], {
@@ -242,7 +201,6 @@
 				easing: CHAT_FORM_MOVE_IN_EASING
 			});
 		}
-
 		isFormCentered = isEmpty;
 		isFormMoving = false;
 		isFormHeldAtBottom = false;
@@ -264,7 +222,6 @@
 
 	$effect(() => {
 		stick.attach(document.documentElement, document.body, stickPin);
-
 		return () => stick.detach();
 	});
 
@@ -302,9 +259,6 @@
 		ondrop={dragAndDrop.dragHandlers.drop}
 		role="main"
 	>
-		<!-- a phone's chat shows its title and working directory between the corner keys; a new
-		     chat has neither yet, and offers the directory in the + menu instead. Like the keys,
-		     it steps aside while the expanded chat form covers the screen -->
 		{#if deviceStore.isMobile && page.params.id && !uiStore.isComposerExpanded}
 			<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
 				<ChatScreenMobileHeader />

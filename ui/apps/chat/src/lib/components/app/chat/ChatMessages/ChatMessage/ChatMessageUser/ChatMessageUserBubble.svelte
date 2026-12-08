@@ -28,24 +28,18 @@
 
 	$effect(() => {
 		if (!messageElement || !content.trim()) return;
-
 		if (content.includes('\n')) {
 			isMultiline = true;
-
 			return;
 		}
-
 		const resizeObserver = new ResizeObserver((entries) => {
 			for (const entry of entries) {
 				const element = entry.target as HTMLElement;
 				const estimatedSingleLineHeight = 24; // Typical line height for text-md
-
 				isMultiline = element.offsetHeight > estimatedSingleLineHeight * 1.5;
 			}
 		});
-
 		resizeObserver.observe(messageElement);
-
 		return () => {
 			resizeObserver.disconnect();
 		};

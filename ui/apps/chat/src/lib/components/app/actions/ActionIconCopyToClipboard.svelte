@@ -30,7 +30,6 @@
 
 	async function copy() {
 		if (!canCopy || !(await copyToClipboard(text))) return;
-
 		clearTimeout(resetTimer);
 		isCopied = true;
 		hasSwapped = true;

@@ -12,10 +12,6 @@ const SVG_ABSOLUTE_UNIT_PX: Record<string, number> = {
 	px: 1
 };
 
-/**
- * Reads an absolute svg width/height attribute (unitless, px, in, cm, mm, pt or pc)
- * as user units. Relative lengths such as % or em return null.
- */
 export function readSvgDimension(value: string | null): number | null {
 	const match = value?.match(SVG_DIMENSION_PATTERN);
 
@@ -26,10 +22,6 @@ export function readSvgDimension(value: string | null): number | null {
 	return size > 0 ? size : null;
 }
 
-/**
- * Gives an svg with a fixed width and height but no viewBox a matching viewBox,
- * so css max-width scales the drawing instead of clipping it.
- */
 function ensureSvgViewBox(svg: SVGSVGElement): void {
 	if (svg.hasAttribute(SVG_VIEWBOX_ATTR)) return;
 
@@ -39,12 +31,6 @@ function ensureSvgViewBox(svg: SVGSVGElement): void {
 	if (width && height) svg.setAttribute(SVG_VIEWBOX_ATTR, `0 0 ${width} ${height}`);
 }
 
-/**
- * Mounts svg markup inside an open shadow root on the host element.
- * The shadow boundary scopes the svg <style> and its animations to the host,
- * so model authored css can not reach the surrounding page. The caller passes
- * markup that is already sanitized, this only isolates and sizes it.
- */
 export function mountSvgShadow(host: HTMLElement, markup: string, style: string): void {
 	const root = host.shadowRoot ?? host.attachShadow({ mode: 'open' });
 

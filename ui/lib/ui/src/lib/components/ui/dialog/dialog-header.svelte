@@ -16,11 +16,6 @@
 	} = $props();
 </script>
 
-<!--
-	Header is `sticky`, so it stays at the top while the dialog body scrolls. The close
-	button lives here (not in the body) so it sticks together with the title. `sticky`
-	makes it the containing block, so the close can be absolutely placed at its corner.
--->
 <div
 	bind:this={ref}
 	class={cn(

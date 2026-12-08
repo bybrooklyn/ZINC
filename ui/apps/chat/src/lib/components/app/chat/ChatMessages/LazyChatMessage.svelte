@@ -21,18 +21,9 @@
 		message
 	}: Props = $props();
 
-	// A mounted message row is a whole component tree (contexts, effects,
-	// collapsibles, markdown blocks), and the cycle collector, GC and layout
-	// invalidation keep walking every live object and DOM node, even for
-	// rows the user never scrolls to. Mount the real tree only when the row
-	// approaches the viewport; until then the row is an empty placeholder
-	// that reserves its size through content-visibility.
 	let mounted = $state(false);
 	let wrapperEl: HTMLDivElement | undefined = $state();
 
-	// eager rows render in the same pass as the list, so a conversation
-	// landing at its bottom never paints empty placeholders there; latch it,
-	// since a row stops being eager once newer messages push it up
 	let shouldMount = $derived(mounted || eager);
 
 	$effect(() => {
@@ -41,7 +32,6 @@
 
 	$effect(() => {
 		if (shouldMount || !wrapperEl) return;
-
 		const observer = new IntersectionObserver(
 			(entries) => {
 				if (entries.some((entry) => entry.isIntersecting)) {
@@ -53,9 +43,7 @@
 			// position so a fast scroll never meets an empty row
 			{ rootMargin: '200% 0px' }
 		);
-
 		observer.observe(wrapperEl);
-
 		return () => observer.disconnect();
 	});
 

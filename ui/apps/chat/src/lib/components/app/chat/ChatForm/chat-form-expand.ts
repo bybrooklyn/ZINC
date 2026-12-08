@@ -12,11 +12,6 @@ export const SHEET_AT_REST: SheetFrame = {
 	card: { borderRadius: '0px', clipPath: 'inset(0 0 0 0 round 0px)', top: '0px' }
 };
 
-/**
- * The laid-out `sheet` drawn as the collapsed card at `card`: moved there, clipped to its
- * edges, its actions held at their place. Offsets, not transforms: WebKit composites
- * transforms apart from the clip, and the two drift.
- */
 export function sheetFrameAt(sheet: SheetRects, card: SheetRects): SheetFrame {
 	const rise = Math.max(0, sheet.padTop - card.padTop);
 	const dy = card.card.top - sheet.card.top - rise;

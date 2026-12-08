@@ -1,9 +1,3 @@
-/**
- * Storage-related constants (localStorage, IndexedDB).
- *
- * Centralized to ensure consistency across the app and simplify future
- * name changes.
- */
 
 /** Name prefix for all localStorage keys */
 export const STORAGE_APP_NAME = 'LlamaUi';

@@ -1,11 +1,3 @@
-// Shared remark/rehype pipeline factory for MarkdownContent.
-//
-// The frozen plugin chain is expensive to build ( ~15 plugin instances ),
-// and MarkdownContent used to rebuild it on every processMarkdown call:
-// once per block at mount, and again on every coalesced chunk while
-// streaming. Pipelines without attachments are shared process-wide per
-// math flag; attachment-bearing pipelines are cached by the attachments
-// array identity, which changes whenever extras are updated.
 
 import { rehypeEnhanceCodeBlocks } from './plugins/rehype/enhance-code-blocks';
 import { rehypeEnhanceLinks } from './plugins/rehype/enhance-links';
@@ -94,21 +86,16 @@ function buildPipeline({
 export function getMarkdownProcessor(options: MarkdownProcessorOptions): MarkdownProcessor {
 	if (options.attachments && options.attachments.length > 0) {
 		let byOptions = attachmentPipelines.get(options.attachments);
-
 		if (!byOptions) {
 			byOptions = new Map<string, MarkdownProcessor>();
 			attachmentPipelines.set(options.attachments, byOptions);
 		}
-
 		const key = `${Boolean(options.disableMath)}:${Boolean(options.allowHtml)}`;
-
 		let cached = byOptions.get(key);
-
 		if (!cached) {
 			cached = buildPipeline(options);
 			byOptions.set(key, cached);
 		}
-
 		return cached;
 	}
 

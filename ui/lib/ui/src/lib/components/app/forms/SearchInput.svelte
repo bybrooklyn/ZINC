@@ -39,7 +39,6 @@
 
 	function handleInput(event: Event) {
 		const target = event.target as HTMLInputElement;
-
 		value = target.value;
 		onInput?.(target.value);
 	}

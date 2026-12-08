@@ -16,10 +16,6 @@ export { COLLAPSIBLE_TRANSITION_MS } from '@ggml-org/llama-ui/constants';
 /** Delay before a copied affordance resets from its check to the copy icon. */
 export const COPY_FEEDBACK_RESET_MS = 1500;
 
-/**
- * Open overlays that take Escape themselves, so what is under them leaves the key alone.
- * Not tooltips and hover cards, which only close on it.
- */
 export const OPEN_OVERLAY_SELECTOR = [
 	'[role="dialog"][data-state="open"]',
 	'[role="alertdialog"][data-state="open"]',
@@ -34,13 +30,6 @@ export const SIDEBAR_ROW_SLIDE_MS = 200;
 /** Chats a sidebar section shows before its "Show more" row. */
 export const SIDEBAR_SECTION_PREVIEW_COUNT = 6;
 
-/**
- * The "Show less" row of an opened section stays at the bottom of the sidebar
- * while the section scrolls under it, with room below it and a fade above
- * (see app.css). "Show more" is a plain row. A phone's list keeps 1.5rem clear at
- * its end for the fade above the pinned keys, which a sticky row stops short of, so
- * there the row sticks into it and its surface fills it to the edge.
- */
 export const SIDEBAR_SHOW_MORE_ROW_CLASS =
 	'sidebar-show-more sticky bottom-0 z-10 pb-2 max-md:-bottom-6 max-md:pb-6';
 
@@ -69,9 +58,6 @@ export const UI_DATA_ATTRS = {
 
 export const TOOLTIP_DELAY_DURATION = 500;
 
-/**
- * Statistics units labels
- */
 export const STATS_UNITS = {
 	TOKENS_PER_SECOND: 'tk/s'
 } as const;
@@ -120,11 +106,6 @@ export const ROW_LONG_PRESS_MS = 450;
 /** Drift that cancels a row hold, so scrolling still works. */
 export const ROW_LONG_PRESS_SLOP_PX = 8;
 
-/**
- * The sidebar's actions, all at its top: a new chat and a search, then the app around the chats -
- * the models, the MCP servers while Enable MCP is on, and the settings, each waiting behind its
- * own setting.
- */
 export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 	{
 		action: SidebarAction.NEW_CHAT,

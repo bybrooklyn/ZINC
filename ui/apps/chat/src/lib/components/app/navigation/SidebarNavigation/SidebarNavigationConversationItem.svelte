@@ -50,7 +50,6 @@
 
 	function handleGlobalEditEvent(event: Event) {
 		const customEvent = event as CustomEvent<{ conversationId: string }>;
-
 		if (customEvent.detail.conversationId === conversation.id && isActive) {
 			uiStore.openConversationRename(conversation.id);
 		}
@@ -68,7 +67,6 @@
 
 	function handleSelect() {
 		if (deviceStore.isMobile) hapticTap();
-
 		onSelect?.(conversation.id);
 	}
 
@@ -80,7 +78,6 @@
 
 	onMount(() => {
 		document.addEventListener('edit-active-conversation', handleGlobalEditEvent as EventListener);
-
 		return () => {
 			document.removeEventListener(
 				'edit-active-conversation',

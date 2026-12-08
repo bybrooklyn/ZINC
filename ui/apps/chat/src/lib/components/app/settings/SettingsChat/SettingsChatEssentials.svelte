@@ -1,7 +1,3 @@
-<!--
-	The few settings most people change, as rows: a choice as a toggle group and a switch at the
-	row's end, a text under its label. Changes apply as they are made, as every other field's.
--->
 <script lang="ts">
 	import { Input } from '@ggml-org/llama-ui/ui/input';
 	import { Label } from '@ggml-org/llama-ui/ui/label';
@@ -26,9 +22,7 @@
 	function handleTextChange(event: Event & { currentTarget: HTMLTextAreaElement | HTMLInputElement }) {
 		const input = event.currentTarget;
 		const key = input.name;
-
 		if (input.value === String(localConfig[key] ?? '')) return;
-
 		onConfigChange(key, input.value);
 		input.value = String(localConfig[key] ?? '');
 	}
@@ -36,7 +30,6 @@
 	function handleChoice(key: string, value: string) {
 		// a toggle group lets its pressed key be released; a setting keeps its value
 		if (!value) return;
-
 		if (key === SETTINGS_KEYS.THEME && onThemeChange) onThemeChange(value);
 		else onConfigChange(key, value);
 	}

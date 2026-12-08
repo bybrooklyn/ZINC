@@ -9,9 +9,6 @@ import type {
 	ServerRole
 } from '#lib/enums/index.ts';
 
-/**
- * Load stage reported by the /models/sse feed, in load order.
- */
 export type ApiModelLoadStage = 'text_model' | 'spec_model' | 'mmproj_model';
 
 export interface ApiChatCompletionToolCallFunctionDelta {

@@ -1,8 +1,4 @@
 // Rows at the end of the list that mount eagerly, so the first painted
 // frame of a conversation already shows real content at the bottom.
 export const LANDING_EAGER_ROWS = 8;
-// Nested scroll areas that follow their own content while it streams. The page
-// itself is driven by `createStickToBottom()`, which needs no tuning knobs.
-// Reasoning block: stickier because reasoning fires many small
-// incremental DOM writes that easily drift a few pixels off bottom.
 export const REASONING_SCROLL_AT_BOTTOM_THRESHOLD_PX = 64;

@@ -1,12 +1,3 @@
-/**
- * Drag-and-drop state machine for the ChatScreen.
- *
- * Tracks pointer enter/leave nesting so the overlay stays visible while the
- * cursor traverses child elements. Dropped Llama Chat exports go to the
- * importer; the other files go either to the active message-edit handler (if
- * a message is being edited) or to the caller's onDrop callback. Every drag
- * event stops here, so the app-wide import overlay stays out of the chat.
- */
 
 
 interface UseChatScreenDragAndDropOptions {
@@ -22,7 +13,6 @@ export function useChatScreenDragAndDrop(options: UseChatScreenDragAndDropOption
 		event.preventDefault();
 		event.stopPropagation();
 		dragCounter++;
-
 		if (event.dataTransfer?.types.includes('Files')) {
 			isDragOver = true;
 		}
@@ -32,7 +22,6 @@ export function useChatScreenDragAndDrop(options: UseChatScreenDragAndDropOption
 		event.preventDefault();
 		event.stopPropagation();
 		dragCounter--;
-
 		if (dragCounter === 0) {
 			isDragOver = false;
 		}
@@ -48,13 +37,9 @@ export function useChatScreenDragAndDrop(options: UseChatScreenDragAndDropOption
 		event.stopPropagation();
 		isDragOver = false;
 		dragCounter = 0;
-
 		if (!event.dataTransfer?.files) return;
-
 		const files = Array.from(event.dataTransfer.files);
-
 		if (files.length === 0) return;
-
 		options.onDrop(files);
 	}
 

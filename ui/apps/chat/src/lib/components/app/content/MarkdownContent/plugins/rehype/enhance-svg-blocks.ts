@@ -1,13 +1,3 @@
-/**
- * Rehype plugin to enhance svg blocks with wrapper, header, and action buttons.
- *
- * Wraps <pre class="svg-block"> elements with a container that includes:
- * - Language label ("svg")
- * - Copy button (copies svg source to clipboard)
- * - Preview button (opens fullscreen preview dialog)
- *
- * Operates directly on the HAST tree and reuses the shared code-block builders.
- */
 
 import {
 	createBlockHeader,
@@ -34,32 +24,24 @@ export const rehypeEnhanceSvgBlocks: Plugin<[], Root> = () => {
 	return (tree: Root) => {
 		visit(tree, 'element', (node: Element, index, parent) => {
 			if (node.tagName !== 'pre' || !parent || index === undefined) return;
-
 			const className = node.properties?.className;
-
 			if (!Array.isArray(className)) return;
-
 			const isSvg = className.some((cls) => typeof cls === 'string' && cls === SVG.BLOCK_CLASS);
-
 			if (!isSvg) return;
-
 			const svgId = generateBlockId(SVG.LANGUAGE, 'idxSvgBlock');
 			// Extract the svg source (text content of the pre element)
 			const svgSource = node.children
 				.map((child) => {
 					if (child.type === 'text') return child.value;
-
 					return '';
 				})
 				.join('');
-
 			// Store the svg source in data attribute for copy and render
 			node.properties = {
 				...node.properties,
 				[SVG.ID_ATTR]: svgId,
 				[SVG.SOURCE_ATTR]: svgSource
 			};
-
 			const actions = [
 				createCopyButton(svgId, SVG.ID_ATTR, 'Copy svg source'),
 				createToggleSourceButton(svgId, SVG.ID_ATTR, 'Toggle svg source'),
@@ -79,7 +61,6 @@ export const rehypeEnhanceSvgBlocks: Plugin<[], Root> = () => {
 				},
 				[sourceView]
 			);
-
 			// Replace pre with wrapper in parent
 			(parent.children as ElementContent[])[index] = wrapper;
 		});

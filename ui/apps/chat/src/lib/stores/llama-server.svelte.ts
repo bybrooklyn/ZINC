@@ -1,8 +1,3 @@
-/**
- * serverStore - whether zn answers: GET /props once at start (and on retry), which the error
- * splash reads, an API key it asks for included. While zn loads its model it answers 503:
- * the store retries every second.
- */
 import { HTTP_STATUS } from '#lib/constants/index.ts';
 import { ApiError, json } from '#lib/services/zn.service.ts';
 

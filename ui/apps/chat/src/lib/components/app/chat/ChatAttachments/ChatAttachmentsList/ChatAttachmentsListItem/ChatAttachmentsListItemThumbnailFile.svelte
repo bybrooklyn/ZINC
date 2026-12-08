@@ -52,27 +52,22 @@
 		if (uploadedFile?.type) {
 			return getFileTypeLabel(uploadedFile.type);
 		}
-
 		if (attachment) {
 			if ('mimeType' in attachment && attachment.mimeType) {
 				return getFileTypeLabel(attachment.mimeType);
 			}
-
 			if (attachment.type) {
 				return getFileTypeLabel(attachment.type);
 			}
 		}
-
 		return getFileTypeLabel(name);
 	});
 
 	let pdfProcessingMode = $derived.by(() => {
 		if (attachment?.type === AttachmentType.PDF) {
 			const pdfAttachment = attachment as { processedAsImages?: boolean };
-
 			return pdfAttachment.processedAsImages ? 'Sent as Image' : 'Sent as Text';
 		}
-
 		return null;
 	});
 </script>

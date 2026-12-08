@@ -37,24 +37,18 @@
 	function loadHighlightTheme(isDark: boolean) {
 		// a library has no $app/environment; this only runs in an effect, in the browser
 		if (typeof document === 'undefined') return;
-
 		const existingThemes = document.querySelectorAll(
 			`style[${UI_DATA_ATTRS.HIGHLIGHT_THEME_PREVIEW}]`
 		);
-
 		existingThemes.forEach((style) => style.remove());
-
 		const style = document.createElement('style');
-
 		style.setAttribute(UI_DATA_ATTRS.HIGHLIGHT_THEME_PREVIEW, BooleanString.TRUE);
 		style.textContent = isDark ? githubDarkCss : githubLightCss;
-
 		document.head.appendChild(style);
 	}
 
 	function isAtBottom(): boolean {
 		if (!scrollEl) return false;
-
 		return (
 			scrollEl.scrollHeight - scrollEl.clientHeight - scrollEl.scrollTop <=
 			SCROLL_BOTTOM_THRESHOLD_PX
@@ -63,10 +57,8 @@
 
 	function scrollToBottomOnFrame() {
 		if (pendingFrame !== null || !scrollEl || userScrolledUp) return;
-
 		pendingFrame = requestAnimationFrame(() => {
 			pendingFrame = null;
-
 			// User may scroll between scheduling and paint.
 			if (scrollEl && !userScrolledUp) {
 				scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -76,22 +68,18 @@
 
 	function handleScrollEvent() {
 		if (!scrollEl) return;
-
 		const isScrollingUp = scrollEl.scrollTop < lastScrollTop;
-
 		if (isScrollingUp && !isAtBottom()) {
 			userScrolledUp = true;
 		} else if (isAtBottom()) {
 			userScrolledUp = false;
 		}
-
 		lastScrollTop = scrollEl.scrollTop;
 	}
 
 	$effect(() => {
 		const currentMode = mode.current;
 		const isDark = currentMode === ColorMode.DARK;
-
 		loadHighlightTheme(isDark);
 	});
 
@@ -105,24 +93,19 @@
 
 	$effect(() => {
 		void code;
-
 		if (!streaming || userScrolledUp) return;
-
 		scrollToBottomOnFrame();
 	});
 
 	// Layout shifts that don't change `code` (highlight.js re-tokenize, line-wrap reflow).
 	$effect(() => {
 		if (!streaming || !scrollEl) return;
-
 		const observer = new MutationObserver(() => scrollToBottomOnFrame());
-
 		observer.observe(scrollEl, {
 			characterData: true,
 			childList: true,
 			subtree: true
 		});
-
 		return () => observer.disconnect();
 	});
 </script>

@@ -19,7 +19,6 @@ export function useKeyboardShortcuts(callbacks: KeyboardShortcutsCallbacks) {
 			event.preventDefault();
 			f?.();
 		};
-
 		if (isCmdOrCtrl && event.key === KeyboardKey.K_LOWER) run(callbacks.openSearch);
 		else if (isCmdOrCtrl && event.key === KeyboardKey.COMMA) run(callbacks.openSettings);
 		else if (isCmdOrCtrl && event.key === KeyboardKey.B_LOWER) run(callbacks.toggleSidebar);

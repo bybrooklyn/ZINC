@@ -15,10 +15,6 @@
 	const ctx = getToggleGroupCtx();
 </script>
 
-<!--
-	a key: pressed, it turns white and sinks in, its label a pixel lower; while any key is
-	pressed, the others turn grey and mute their labels
--->
 <ToggleGroupPrimitive.Item
 	bind:ref
 	class={cn(

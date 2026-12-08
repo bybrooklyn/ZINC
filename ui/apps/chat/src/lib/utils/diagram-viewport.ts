@@ -1,6 +1,3 @@
-// Pan and zoom for the diagram preview. The diagram sits at the top left of its viewport
-// with `transform-origin: 0 0`, so a point (x, y) of the diagram shows on screen at
-// (x * scale + x0, y * scale + y0), and every zoom keeps one screen point fixed.
 
 export interface DiagramView {
 	scale: number;
@@ -24,10 +21,6 @@ function clampScale(scale: number): number {
 	return Math.min(Math.max(scale, DIAGRAM_MIN_SCALE), DIAGRAM_MAX_SCALE);
 }
 
-/**
- * Scales the view by `factor` around the viewport point (`px`, `py`): what is under that
- * point stays there. The scale is clamped, and the point stays fixed at the clamped scale.
- */
 export function zoomAt(view: DiagramView, factor: number, px: number, py: number): DiagramView {
 	const scale = clampScale(view.scale * factor);
 	const ratio = scale / view.scale;
@@ -40,10 +33,6 @@ export function zoomAtCenter(view: DiagramView, factor: number, viewport: Size):
 	return zoomAt(view, factor, viewport.width / 2, viewport.height / 2);
 }
 
-/**
- * The view that shows the whole diagram centered in the viewport, less `padding` on every
- * side. A small diagram grows up to DIAGRAM_MAX_FIT_SCALE.
- */
 export function fitView(content: Size, viewport: Size, padding = 0): DiagramView {
 	if (content.width <= 0 || content.height <= 0) return { scale: 1, x: 0, y: 0 };
 
@@ -62,11 +51,6 @@ export function fitView(content: Size, viewport: Size, padding = 0): DiagramView
 	};
 }
 
-/**
- * How much a wheel event zooms by. A trackpad pinch arrives as a wheel event with ctrlKey
- * and small deltas, so it is scaled up to feel like the fingers; line and page deltas
- * (mouse wheels on some systems) are turned into pixels first.
- */
 export function wheelZoomFactor(event: Pick<WheelEvent, 'ctrlKey' | 'deltaMode' | 'deltaY'>) {
 	const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
 	const speed = event.ctrlKey ? 0.01 : 0.002;

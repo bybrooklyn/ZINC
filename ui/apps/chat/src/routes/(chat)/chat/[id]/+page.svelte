@@ -10,23 +10,16 @@
 
 	$effect(() => {
 		if (!chatId || chatId === currentChatId) return;
-
 		currentChatId = chatId;
-
 		// a chat this page just created is already open
 		if (conversationsStore.activeConversation?.id === chatId) return;
-
 		const id = chatId;
-
 		(async () => {
 			await conversationsStore.initialize();
-
 			if (!(await conversationsStore.loadConversation(id))) {
 				await goto(resolve(ROUTES.START));
-
 				return;
 			}
-
 			// ZInC: a reply still running in zn (after a reload or from another chat) streams on
 			void chatStore.reattach(id);
 		})();

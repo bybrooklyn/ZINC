@@ -32,23 +32,15 @@
 
 	function navigateToConversation(direction: -1 | 1) {
 		const allConvs = conversationsStore.conversations;
-
 		if (allConvs.length === 0) return;
-
 		const currentId = page.params.id;
-
 		if (!currentId) {
 			goto(RouterService.chat(allConvs[direction === 1 ? 0 : allConvs.length - 1].id));
-
 			return;
 		}
-
 		const idx = allConvs.findIndex((c) => c.id === currentId);
-
 		if (idx === -1) return;
-
 		const targetIdx = idx + direction;
-
 		if (targetIdx >= 0 && targetIdx < allConvs.length) {
 			goto(RouterService.chat(allConvs[targetIdx].id));
 		} else {
@@ -59,7 +51,6 @@
 	// the phone's menu key: opening the sidebar lands with a haptic tap, as a native drawer does
 	function toggleSidebar() {
 		if (!uiStore.isSidebarExpanded) hapticTap();
-
 		uiStore.isSidebarExpanded = !uiStore.isSidebarExpanded;
 	}
 
@@ -70,10 +61,8 @@
 	// phone only: the page slides aside by the sidebar's width, or follows the finger mid-drag
 	const revealTransform = $derived.by(() => {
 		if (!deviceStore.isMobile) return undefined;
-
 		if (sidebarReveal.dragOffset !== null)
 			return `translate3d(${sidebarReveal.dragOffset}px, 0, 0)`;
-
 		return uiStore.isSidebarExpanded ? 'translateX(var(--sidebar-reveal))' : undefined;
 	});
 
@@ -86,7 +75,6 @@
 	// an installed app replaces history on link clicks too, see #lib/utils/navigation.ts
 	$effect(() => {
 		void deviceStore.isStandalone;
-
 		syncLinkHistoryMode();
 	});
 
@@ -112,9 +100,6 @@
 	<div class="flex flex-col overflow-x-clip md:flex-row">
 		<SidebarNavigation />
 
-		<!-- min-w-0 lets the chat column shrink below its content width, so wide
-		     code blocks and tables scroll inside their own containers instead of
-		     stretching the page into a horizontal scrollbar -->
 		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<div
 			style:transform={revealTransform}
@@ -186,10 +171,6 @@
 
 		<!-- frames the slid page as a rounded card; its corners are masked in the sidebar tint -->
 		{#if deviceStore.isMobile}
-			<!-- a soft shadow cast on the sidebar beside the slid page, so the two read apart. It lies
-			     above the frame below: the frame paints a band of the sidebar's tint around the page
-			     to round its corners, which would cut the shadow's inner part off at a hard edge. An
-			     outer shadow paints only outside its own rounded shape, so the page stays clear -->
 			<div
 				style:transform={revealTransform}
 				aria-hidden="true"

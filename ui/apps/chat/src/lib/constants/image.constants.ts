@@ -1,8 +1,5 @@
 /** Image handling constants */
 
-/**
- * JPEG and EXIF binary format constants for orientation parsing.
- */
 export const EXIF = {
 	/** APP1 segment marker byte, carries the EXIF payload */
 	APP1_MARKER: 0xe1,

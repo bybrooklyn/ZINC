@@ -1,9 +1,3 @@
-/**
- * Rehype plugin that renders math with rehype-katex, loading KaTeX only when a message has math.
- *
- * remark-math marks math as elements with a `language-math`, `math-inline` or `math-display`
- * class; a tree without one is left alone, so a chat without math never downloads KaTeX.
- */
 
 import type { Element, Root } from 'hast';
 import type { Plugin, Transformer } from 'unified';
@@ -19,10 +13,8 @@ function hasMath(tree: Root): boolean {
 
 	visit(tree, 'element', (node: Element) => {
 		const className = node.properties?.className;
-
 		if (Array.isArray(className) && className.some((c) => MATH_CLASSES.includes(String(c)))) {
 			found = true;
-
 			return false;
 		}
 	});
@@ -35,20 +27,15 @@ function hasMath(tree: Root): boolean {
 export const rehypeLazyKatex: Plugin<[], Root> = () => {
 	return (tree, file) => {
 		if (!hasMath(tree)) return;
-
 		// rehype-katex changes the tree in place
 		if (katexTransformer) {
 			katexTransformer(tree, file, () => {});
-
 			return;
 		}
-
 		katexLoading ??= import('rehype-katex').then(({ default: rehypeKatex }) => {
 			katexTransformer = rehypeKatex() as Transformer<Root>;
-
 			return katexTransformer;
 		});
-
 		return katexLoading.then((transform) => {
 			transform(tree, file, () => {});
 		});

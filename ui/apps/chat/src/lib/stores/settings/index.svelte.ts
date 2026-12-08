@@ -1,7 +1,3 @@
-/**
- * settingsStore - the app's settings, in localStorage; ZInC: instructions, thinking, tools
- * and theme are also zn's (GET/PUT /zinc/settings, docs/29), so every client shares them.
- */
 
 import { SETTING_CONFIG_DEFAULT, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { ColorMode } from '#lib/enums/index.ts';

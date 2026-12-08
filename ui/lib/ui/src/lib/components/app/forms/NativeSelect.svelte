@@ -1,7 +1,3 @@
-<!--
-	A select whose trigger looks like ours but opens the OS's own picker: a native <select> lies
-	invisible over the trigger and takes the tap, so a phone shows its wheel or sheet.
--->
 <script lang="ts">
 	import { ChevronDown, ChevronsUpDown } from '@lucide/svelte';
 	import { NATIVE_SELECT_PLACEHOLDER } from '../../../constants';

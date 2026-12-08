@@ -26,9 +26,7 @@
 	// own content, not the window, so there they never report it
 	function updateStuck() {
 		if (!root) return;
-
 		const top = getComputedStyle(root).top;
-
 		stuck =
 			window.scrollY > 0 &&
 			top !== 'auto' &&
@@ -37,12 +35,10 @@
 
 	onMount(async () => {
 		await tick();
-
 		if (carousel.scrollContainer) {
 			const activeTab = carousel.scrollContainer.querySelector(
 				`[${UI_DATA_ATTRS.ACTIVE}="${BooleanString.TRUE}"]`
 			);
-
 			if (activeTab instanceof HTMLElement) {
 				carousel.scrollToCenter(activeTab);
 			}

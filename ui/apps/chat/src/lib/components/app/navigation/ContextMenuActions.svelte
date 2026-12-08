@@ -17,9 +17,6 @@
 	let { actions, children, disabled = false, open = $bindable(false) }: Props = $props();
 </script>
 
-<!-- the trigger takes no box of its own, so the item lays out as if unwrapped; a
-     phone keeps the browser's long-press and reaches the actions from the item's
-     "more actions" drawer instead -->
 <ContextMenu.Root bind:open>
 	<ContextMenu.Trigger class="contents" disabled={disabled || deviceStore.isMobile}>
 		{@render children()}

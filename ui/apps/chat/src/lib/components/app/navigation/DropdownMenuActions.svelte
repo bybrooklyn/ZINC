@@ -37,7 +37,6 @@
 
 	function runAction(action: MenuAction, event: Event) {
 		open = false;
-
 		// let the drawer close before an action that moves the focus, such as a confirm dialog
 		setTimeout(() => action.onclick(event), 0);
 	}

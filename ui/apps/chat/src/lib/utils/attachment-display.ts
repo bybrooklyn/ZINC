@@ -10,9 +10,6 @@ import {
 	isImageFile
 } from '#lib/utils/index.ts';
 
-/**
- * Gets the file type category from an uploaded file, checking both MIME type and extension
- */
 function getUploadedFileCategory(file: ChatUploadedFile): FileTypeCategory | null {
 	const categoryByMime = getFileTypeCategory(file.type);
 
@@ -23,10 +20,6 @@ function getUploadedFileCategory(file: ChatUploadedFile): FileTypeCategory | nul
 	return getFileTypeCategoryByExtension(file.name);
 }
 
-/**
- * Creates a unified list of display items from uploaded files and stored attachments.
- * Items keep the order they were added in.
- */
 export function getAttachmentDisplayItems(
 	options: AttachmentDisplayItemsOptions
 ): ChatAttachmentDisplayItem[] {
@@ -51,16 +44,13 @@ export function getAttachmentDisplayItems(
 	// Add stored attachments (ChatMessage)
 	for (const [index, attachment] of attachments.entries()) {
 		const isImage = isImageFile(attachment);
-
 		let preview: string | undefined;
-
 		if (isImage && 'base64Url' in attachment) {
 			preview = attachment.base64Url;
 		} else if (attachment.type === AttachmentType.PDF && attachment.processedAsImages) {
 			// first rendered page is the thumbnail of a PDF sent as images
 			preview = attachment.images?.[0];
 		}
-
 		items.push({
 			attachment,
 			attachmentIndex: index,

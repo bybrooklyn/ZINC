@@ -50,12 +50,9 @@
 
 	function fit() {
 		if (!viewport || !diagram) return;
-
 		const { height, width } = viewportSize();
 		const content = { height: diagram.offsetHeight, width: diagram.offsetWidth };
-
 		if (!width || !height || !content.width || !content.height) return;
-
 		view = fitView(
 			content,
 			{ height: Math.max(height - CONTROLS_SPACE_PX, 0), width },
@@ -66,14 +63,11 @@
 
 	$effect(() => {
 		if (!viewport || !diagram) return;
-
 		const observer = new ResizeObserver(() => {
 			if (!touched) fit();
 		});
-
 		observer.observe(viewport);
 		observer.observe(diagram);
-
 		return () => observer.disconnect();
 	});
 
@@ -94,7 +88,6 @@
 	// a point of the page in the viewport's own coordinates
 	function localPoint(clientX: number, clientY: number) {
 		const rect = viewport!.getBoundingClientRect();
-
 		return { x: clientX - rect.left, y: clientY - rect.top };
 	}
 
@@ -106,29 +99,20 @@
 	// not stop the page (or a pinch, the browser) from zooming
 	$effect(() => {
 		const el = viewport;
-
 		if (!el) return;
-
 		function onWheel(event: WheelEvent) {
 			if (isOnControls(event.target)) return;
-
 			event.preventDefault();
-
 			const point = localPoint(event.clientX, event.clientY);
-
 			setView(zoomAt(view, wheelZoomFactor(event), point.x, point.y));
 		}
-
 		el.addEventListener('wheel', onWheel, { passive: false });
-
 		return () => el.removeEventListener('wheel', onWheel);
 	});
 
 	function handlePointerDown(event: PointerEvent) {
 		if (event.pointerType === 'mouse' && event.button !== 0) return;
-
 		if (isOnControls(event.target)) return;
-
 		pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
 		isDragging = true;
 		viewport?.setPointerCapture(event.pointerId);
@@ -136,9 +120,7 @@
 
 	function handlePointerMove(event: PointerEvent) {
 		const last = pointers.get(event.pointerId);
-
 		if (!last) return;
-
 		if (pointers.size === 1) {
 			pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
 			setView({
@@ -146,26 +128,19 @@
 				x: view.x + event.clientX - last.x,
 				y: view.y + event.clientY - last.y
 			});
-
 			return;
 		}
-
 		// Two fingers: zoom around their midpoint by how much they spread, and move with it
 		const [a, b] = [...pointers.values()];
 		const before = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
 		const spreadBefore = Math.hypot(a.x - b.x, a.y - b.y);
-
 		pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-
 		const [c, d] = [...pointers.values()];
 		const after = { x: (c.x + d.x) / 2, y: (c.y + d.y) / 2 };
 		const spreadAfter = Math.hypot(c.x - d.x, c.y - d.y);
-
 		if (!spreadBefore) return;
-
 		const point = localPoint(before.x, before.y);
 		const zoomed = zoomAt(view, spreadAfter / spreadBefore, point.x, point.y);
-
 		setView({ ...zoomed, x: zoomed.x + after.x - before.x, y: zoomed.y + after.y - before.y });
 	}
 
@@ -176,52 +151,40 @@
 
 	function handleDoubleClick(event: MouseEvent) {
 		if (isOnControls(event.target)) return;
-
 		const point = localPoint(event.clientX, event.clientY);
-
 		setView(zoomAt(view, 2, point.x, point.y));
 	}
 
 	function handleKeydown(event: KeyboardEvent) {
 		if (event.ctrlKey || event.metaKey || event.altKey) return;
-
 		const step = event.shiftKey ? PAN_STEP_LARGE_PX : PAN_STEP_PX;
-
 		switch (event.key) {
 			case '+':
 			case '=':
 				zoomBy(DIAGRAM_ZOOM_FACTOR);
-
 				break;
 			case '-':
 			case '_':
 				zoomBy(1 / DIAGRAM_ZOOM_FACTOR);
-
 				break;
 			case '0':
 				resetView();
-
 				break;
 			case 'ArrowLeft':
 				setView({ ...view, x: view.x + step });
-
 				break;
 			case 'ArrowRight':
 				setView({ ...view, x: view.x - step });
-
 				break;
 			case 'ArrowUp':
 				setView({ ...view, y: view.y + step });
-
 				break;
 			case 'ArrowDown':
 				setView({ ...view, y: view.y - step });
-
 				break;
 			default:
 				return;
 		}
-
 		event.preventDefault();
 	}
 </script>

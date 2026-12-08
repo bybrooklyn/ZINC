@@ -13,10 +13,6 @@ export const SHEET_TEXT = {
 	CLOSE: 'Close'
 } as const;
 
-/**
- * Classes of a drawer's content when it holds a SheetHeader: the drag handle sits 0.5rem from the
- * top, clear of the corner key and of the title centered on that key.
- */
 export const SHEET_CONTENT_CLASS = '[&>div:first-child]:mt-2';
 
 /** Placeholder of a NativeSelect with no option picked. */

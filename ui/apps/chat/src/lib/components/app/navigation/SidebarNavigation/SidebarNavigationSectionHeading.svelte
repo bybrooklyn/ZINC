@@ -26,10 +26,6 @@
 	}: Props = $props();
 </script>
 
-<!-- the whole row folds the section, all but its trailing menu; the chevron
-     follows the title, not the far end, as it folds what the title names. It
-     shows on hover, and stays while the section is folded so a folded
-     section still reads as one -->
 <div
 	class="group/heading flex h-8 min-w-0 shrink-0 items-center gap-0.5 pr-1 text-body-sm font-semibold text-foreground max-md:h-9 max-md:text-body max-md:font-medium max-md:text-muted-foreground {highlighted
 		? 'text-foreground'

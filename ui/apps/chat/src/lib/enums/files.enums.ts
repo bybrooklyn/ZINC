@@ -1,7 +1,3 @@
-/**
- * Comprehensive dictionary of all supported file types in llama-ui
- * Organized by category with TypeScript enums for better type safety
- */
 
 // File type category enum
 export enum FileTypeCategory {
@@ -12,9 +8,6 @@ export enum FileTypeCategory {
 	VIDEO = 'video'
 }
 
-/**
- * Special file types for internal use (not MIME types)
- */
 export enum SpecialFileType {
 	MCP_PROMPT = 'mcp-prompt'
 }

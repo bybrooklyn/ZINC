@@ -22,9 +22,6 @@
 
 	let thumbRef = $state<HTMLElement | null>(null);
 
-	// The thumb is a pill inset in its track, wider than tall, so it reads as something to slide.
-	// The thumb can be dragged, by mouse or by finger: it follows the pointer along the track and
-	// the switch takes the side it is let go on. A press that does not move stays a click.
 	let drag = $state.raw<{ pointerId: number; startX: number; travel: number } | null>(null);
 	/** Where the dragged thumb is along the track, in px; null while nothing drags it. */
 	let dragOffset = $state<number | null>(null);
@@ -43,9 +40,7 @@
 		if (disabled || !ref || !thumbRef || (event.pointerType === 'mouse' && event.button !== 0)) {
 			return;
 		}
-
 		const { paddingLeft, paddingRight } = getComputedStyle(ref);
-
 		drag = {
 			pointerId: event.pointerId,
 			startX: event.clientX,
@@ -57,12 +52,9 @@
 
 	function handlePointerMove(event: PointerEvent): void {
 		if (!drag || event.pointerId !== drag.pointerId) return;
-
 		const moved = event.clientX - drag.startX;
-
 		if (dragOffset === null) {
 			if (Math.abs(moved) < DRAG_THRESHOLD_PX) return;
-
 			// from here on the moves are the switch's, wherever the pointer goes; a pointer that
 			// is already gone cannot be captured, and the drag goes on without it
 			try {
@@ -71,29 +63,21 @@
 				// nothing to capture
 			}
 		}
-
 		const start = checked ? drag.travel : 0;
-
 		dragOffset = Math.min(Math.max(start + moved, 0), drag.travel);
 	}
 
 	function handlePointerEnd(event: PointerEvent): void {
 		if (!drag || event.pointerId !== drag.pointerId) return;
-
 		const { travel } = drag;
 		const offset = dragOffset;
-
 		drag = null;
 		dragOffset = null;
-
 		if (offset === null) return;
-
 		// a drag that was cancelled (a scroll took over) leaves the switch as it was
 		const shouldBeChecked = event.type === 'pointercancel' ? checked : offset > travel / 2;
-
 		swallowClick = true;
 		setTimeout(() => (swallowClick = false), CLICK_AFTER_DRAG_MS);
-
 		if (shouldBeChecked !== checked) {
 			// a click, so the change goes the way every other one does: bound value and callbacks
 			isOwnClick = true;
@@ -104,7 +88,6 @@
 
 	function handleClickCapture(event: MouseEvent): void {
 		if (!swallowClick || isOwnClick) return;
-
 		swallowClick = false;
 		event.preventDefault();
 		event.stopPropagation();

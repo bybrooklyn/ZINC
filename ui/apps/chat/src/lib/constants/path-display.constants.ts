@@ -1,11 +1,3 @@
-/**
- * Constants for synthetic working-directory messages.
- *
- * The synthetic cwd-change message is text the UI renders as a folder row
- * and the model sees as a turn reminder. The prefix and cleared marker keep
- * the human-readable wording; the file-link regexes parse the
- * `[file:///abs/path](display)` payload back out on the UI side.
- */
 
 import { UrlProtocol } from '#lib/enums/index.ts';
 

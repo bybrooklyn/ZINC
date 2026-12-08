@@ -71,7 +71,6 @@
 	function snapDocked(docked: boolean, then?: () => void) {
 		isSnapping = true;
 		isDocked = docked;
-
 		requestAnimationFrame(() =>
 			requestAnimationFrame(() => {
 				isSnapping = false;
@@ -82,13 +81,10 @@
 
 	function toggleExpandedMode() {
 		clearTimeout(dockTimeout);
-
 		if (isOnMobile) {
 			uiStore.isSidebarExpanded = !uiStore.isSidebarExpanded;
-
 			return;
 		}
-
 		if (uiStore.isSidebarExpanded) {
 			// slide closed at strip width, kept hidden under the pointer, then float once out of sight
 			isPeeking = false;
@@ -96,18 +92,14 @@
 			isDocked = true;
 			uiStore.isSidebarExpanded = false;
 			dockTimeout = setTimeout(() => snapDocked(false), SIDEBAR_TOGGLE_MS);
-
 			return;
 		}
-
 		if (isPeeking) {
 			// already shown at full width, so only the page slides aside
 			isDocked = false;
 			uiStore.isSidebarExpanded = true;
-
 			return;
 		}
-
 		// dock to strip width out of sight, then slide open from there
 		snapDocked(true, () => {
 			isDocked = false;
@@ -156,7 +148,6 @@
 	// a fresh draft every time the rename dialog opens, not when the conversation changes under it
 	$effect.pre(() => {
 		if (!renameTargetId) return;
-
 		untrack(() => {
 			renameOriginalTitle = renameTarget?.name ?? '';
 			renameDraft = renameOriginalTitle;
@@ -165,15 +156,10 @@
 
 	async function handleRenameConfirm() {
 		const id = renameTarget?.id;
-
 		if (!id) return;
-
 		const nextName = renameDraft.trim();
-
 		if (!nextName || nextName === renameOriginalTitle.trim()) return;
-
 		await conversationsStore.updateConversationName(id, nextName);
-
 		uiStore.conversationRenameId = null;
 	}
 
@@ -185,11 +171,8 @@
 
 	async function handleDeleteConfirm() {
 		const id = uiStore.conversationDeleteId;
-
 		uiStore.conversationDeleteId = null;
-
 		if (!id) return;
-
 		await conversationsStore.deleteConversation(id);
 	}
 
@@ -201,35 +184,21 @@
 		chatStore.stopGenerationForChat(id);
 	}
 
-	/**
-	 * A phone opens the page a tap in its sidebar goes to while the current one is still aside,
-	 * and slides the sidebar shut once that page has rendered, so it is ready, settled, as it
-	 * slides back. Anything else navigates at once.
-	 */
 	function navigateBehind(go: () => Promise<unknown>): void {
 		if (!deviceStore.isMobile || !uiStore.isSidebarExpanded) {
 			void go();
-
 			return;
 		}
-
 		void go()
 			.then(tick)
 			.finally(() => requestAnimationFrame(() => (uiStore.isSidebarExpanded = false)));
 	}
 
-	/**
-	 * A phone slides its open sidebar shut first, and only then opens what a tap in it asks for,
-	 * so a dialog or the search screen appears once the sidebar is out of the way. Anything else
-	 * acts at once.
-	 */
 	function afterMobileClose(run: () => void): void {
 		if (!deviceStore.isMobile || !uiStore.isSidebarExpanded) {
 			run();
-
 			return;
 		}
-
 		uiStore.isSidebarExpanded = false;
 		setTimeout(run, SIDEBAR_REVEAL_ACTION_DELAY_MS);
 	}
@@ -241,7 +210,6 @@
 	// the tab bar sits outside the sidebar, so the width lives on the root
 	$effect(() => {
 		const width = uiStore.sidebarWidth;
-
 		if (width === null) {
 			document.documentElement.style.removeProperty('--sidebar-width');
 		} else {
@@ -253,51 +221,38 @@
 	// both the toggle's width transition and a drag below the minimum width
 	$effect(() => {
 		const el = asideEl;
-
 		if (!el) return;
-
 		const collapsedPx = remToPx(SIDEBAR_COLLAPSED_WIDTH);
 		const minPx = remToPx(SIDEBAR_MIN_WIDTH);
 		const observer = new ResizeObserver(([entry]) => {
 			const fade = (entry.contentRect.width - collapsedPx) / (minPx - collapsedPx);
-
 			el.style.setProperty('--sidebar-fade', String(Math.min(1, Math.max(0, fade))));
 		});
-
 		observer.observe(el);
-
 		return () => observer.disconnect();
 	});
 
 	function handleResizePointerDown(event: PointerEvent) {
 		if (!asideEl || isOnMobile) return;
-
 		event.preventDefault();
-
 		const handle = event.currentTarget as HTMLElement;
 		const left = asideEl.getBoundingClientRect().left;
 		const minPx = remToPx(SIDEBAR_MIN_WIDTH);
 		const maxPx = remToPx(SIDEBAR_MAX_WIDTH);
 		const collapsePx = remToPx(SIDEBAR_COLLAPSE_WIDTH);
 		const startWidth = uiStore.sidebarWidth;
-
 		let willCollapse = false;
-
 		handle.setPointerCapture(event.pointerId);
 		uiStore.isSidebarResizing = true;
-
 		/** Rubber-band offset: grows with the distance, ever slower, never past the overstretch. */
 		function stretch(distance: number): number {
 			return SIDEBAR_OVERSTRETCH_PX * (1 - 1 / (distance / SIDEBAR_OVERSTRETCH_PX + 1));
 		}
-
 		function onPointerMove(moveEvent: PointerEvent) {
 			const pointerWidth = moveEvent.clientX - left;
-
 			// past either bound the edge resists harder the further it is pulled,
 			// until a pull below the collapse width snaps it to the pointer
 			willCollapse = pointerWidth < collapsePx;
-
 			const width = willCollapse
 				? Math.max(0, pointerWidth)
 				: pointerWidth < minPx
@@ -305,44 +260,33 @@
 					: pointerWidth > maxPx
 						? maxPx + stretch(pointerWidth - maxPx)
 						: pointerWidth;
-
 			// persisted once on release, not on every move
 			uiStore.sidebarWidth = Math.round(width);
 		}
-
 		function onPointerUp() {
 			handle.removeEventListener('pointermove', onPointerMove);
 			handle.removeEventListener('pointerup', onPointerUp);
 			handle.removeEventListener('pointercancel', onPointerCancel);
-
 			uiStore.isSidebarResizing = false;
-
 			// it reopens at its width from before the drag, without springing on the way out
 			if (willCollapse) {
 				uiStore.sidebarWidth = startWidth;
 				toggleExpandedMode();
-
 				return;
 			}
-
 			if (uiStore.sidebarWidth === startWidth) return;
-
 			const width = uiStore.sidebarWidth ?? minPx;
 			const clamped = Math.min(maxPx, Math.max(minPx, width));
-
 			if (clamped !== width) {
 				isSettling = true;
 				setTimeout(() => (isSettling = false), SIDEBAR_SETTLE_MS);
 			}
-
 			uiStore.setSidebarWidth(Math.round(clamped));
 		}
-
 		function onPointerCancel() {
 			willCollapse = false;
 			onPointerUp();
 		}
-
 		handle.addEventListener('pointermove', onPointerMove);
 		handle.addEventListener('pointerup', onPointerUp);
 		handle.addEventListener('pointercancel', onPointerCancel);
@@ -358,16 +302,13 @@
 		switch (action) {
 			case SidebarAction.NEW_CHAT:
 				navigateBehind(() => conversationsStore.openNewChat());
-
 				break;
 			case SidebarAction.SEARCH:
 				openSearch();
-
 				break;
 			// a dialog on a desktop or tablet; on a phone, a sheet
 			case SidebarAction.SETTINGS:
 				openSettingsAt(null);
-
 				break;
 		}
 	}
@@ -377,7 +318,6 @@
 		// the MCP servers have a dialog of their own, reached from the sidebar while Enable MCP is
 		// on; while it is off, the settings open on their first page, where its switch is
 		settingsTarget = target;
-
 		// the sheet rises over the sidebar, which stays open behind it
 		if (isOnMobile) navigateBehind(() => goto(resolve(ROUTES.SETTINGS)));
 		else openDialog(() => (settingsDialogOpen = true));
@@ -482,9 +422,6 @@
 				{/if}
 			</div>
 
-			<!-- the hidden strip's content goes inert, not only invisible: descendants can opt
-			     back into visibility (an open CollapsibleRegion) and pointer events (the inline
-			     style of a context-menu trigger), and would catch clicks meant for the page -->
 			<div
 				in:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
 				out:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
@@ -515,9 +452,6 @@
 					/>
 				</div>
 
-				<!-- a phone keeps its own keys pinned under the conversations: Settings to the left
-				     corner, New chat to the right; on a wider screen those actions sit at the top of the
-				     sidebar with the rest -->
 				{#if isOnMobile}
 					<div class="flex shrink-0 items-center justify-between px-2 pb-safe-3">
 						<ActionIcon

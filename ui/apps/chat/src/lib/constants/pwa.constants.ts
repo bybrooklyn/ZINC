@@ -1,7 +1,3 @@
-/**
- * Centralized PWA constants to avoid magic strings, regexes, and duplicated
- * definitions across the codebase.
- */
 
 import { APP_NAME } from './app.constants.ts';
 
@@ -12,10 +8,6 @@ export const MEDIA_QUERIES = {
 	PREFERS_LIGHT: '(prefers-color-scheme: light)'
 } as const;
 
-/**
- * SvelteKit's link option that replaces the current history entry instead of adding one. It is
- * read from the clicked link and its ancestors, so setting it on <body> covers every link.
- */
 export const REPLACE_HISTORY_LINK_ATTRIBUTE = 'data-sveltekit-replacestate';
 
 export const THEME_COLORS = {
@@ -35,10 +27,6 @@ export const THEME_COLORS = {
 	}
 } as const;
 
-/**
- * The web app manifest. In the browser APP_NAME follows the env; the manifest plugin runs in
- * Node, where import.meta.env is not set, so it names the manifest with pwaManifest().
- */
 export const PWA_MANIFEST = {
 	background_color: THEME_COLORS.BACKGROUND_LIGHT,
 	description: 'Local AI chat interface powered by llama.cpp',

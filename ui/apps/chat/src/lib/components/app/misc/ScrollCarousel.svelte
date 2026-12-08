@@ -43,30 +43,22 @@
 	function scrollLeft(event?: MouseEvent) {
 		event?.stopPropagation();
 		event?.preventDefault();
-
 		const container = carousel.scrollContainer;
-
 		if (!container) return;
-
 		container.scrollBy({ behavior: 'smooth', left: -(container.clientWidth * 0.67) });
 	}
 
 	function scrollRight(event?: MouseEvent) {
 		event?.stopPropagation();
 		event?.preventDefault();
-
 		const container = carousel.scrollContainer;
-
 		if (!container) return;
-
 		container.scrollBy({ behavior: 'smooth', left: container.clientWidth * 0.67 });
 	}
 
 	export function resetScroll() {
 		const container = carousel.scrollContainer;
-
 		if (!container) return;
-
 		container.scrollLeft = 0;
 		setTimeout(() => carousel.updateScrollButtons(), 0);
 	}

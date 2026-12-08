@@ -27,11 +27,8 @@
 	function handleFilesSelect(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
 		const files = input.files ? Array.from(input.files) : [];
-
 		input.value = '';
-
 		if (files.length === 0) return;
-
 		drawerOpen = false;
 		chatFormActions.onFilesSelect?.(files);
 	}

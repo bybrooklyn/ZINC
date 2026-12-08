@@ -1,11 +1,3 @@
-/**
- * Rehype plugin that highlights code blocks like rehype-highlight, loading highlight.js and each language only when a
- * message has a block in it.
- *
- * Only `<pre><code>` blocks with a language class (`language-ts`, `lang-ts`) are highlighted; `no-highlight` opts a
- * block out, and a language highlight.js lacks is left plain. rehype-highlight itself is not used: it bundles
- * lowlight's common languages, which would load all at once.
- */
 
 import { CODE_BLOCK, CODE_BLOCK_CLASS } from '#lib/constants/index.ts';
 import {
@@ -45,9 +37,7 @@ function classLanguage(node: Element): string | false | undefined {
 
 	for (const item of list) {
 		const value = String(item);
-
 		if ((CODE_BLOCK.NO_HIGHLIGHT_CLASSES as readonly string[]).includes(value)) return false;
-
 		for (const prefix of [CODE_BLOCK.LANG_CLASS_PREFIX, CODE_BLOCK.LANGUAGE_CLASS_PREFIX]) {
 			if (!name && value.startsWith(prefix)) name = value.slice(prefix.length);
 		}
@@ -69,7 +59,6 @@ function loadLowlight(): Promise<Lowlight> {
 		({ createLowlight }) => (lowlight = createLowlight()),
 		(error) => {
 			lowlightLoading = undefined;
-
 			throw error;
 		}
 	);
@@ -81,7 +70,6 @@ function loadLowlight(): Promise<Lowlight> {
 function registerLoadedLanguages(target: Lowlight): void {
 	for (const [name, definition] of Object.entries(getLoadedHighlightLanguages())) {
 		if (registered.has(name)) continue;
-
 		target.register(name, definition);
 		registered.add(name);
 	}
@@ -92,13 +80,9 @@ function highlightBlocks(target: Lowlight, blocks: CodeBlock[]): void {
 		const className = Array.isArray(node.properties.className)
 			? node.properties.className
 			: (node.properties.className = []);
-
 		if (!className.includes(CODE_BLOCK_CLASS.HLJS)) className.unshift(CODE_BLOCK_CLASS.HLJS);
-
 		if (!name || !registered.has(name)) continue;
-
 		const result = target.highlight(name, textContent(node));
-
 		if (result.children.length > 0) node.children = result.children as ElementContent[];
 	}
 }
@@ -114,33 +98,23 @@ export const rehypeLazyHighlight: Plugin<[LazyHighlightOptions?], Root> = (optio
 
 	return (tree) => {
 		const blocks: CodeBlock[] = [];
-
 		visit(tree, 'element', (node: Element, _, parent) => {
 			if (node.tagName !== 'code' || parent?.type !== 'element' || parent.tagName !== 'pre') {
 				return;
 			}
-
 			const language = classLanguage(node);
-
 			if (!language) return;
-
 			const key = language.toLowerCase();
-
 			blocks.push({ name: resolveHighlightLanguage(extraAliases.get(key) ?? key), node });
 		});
-
 		if (!blocks.length) return;
-
 		const names = [
 			...new Set(blocks.map((block) => block.name).filter((name) => name !== undefined))
 		];
-
 		if (lowlight && names.every((name) => registered.has(name))) {
 			highlightBlocks(lowlight, blocks);
-
 			return;
 		}
-
 		return Promise.all([loadLowlight(), loadHighlightLanguages(names)]).then(([target]) => {
 			registerLoadedLanguages(target);
 			highlightBlocks(target, blocks);

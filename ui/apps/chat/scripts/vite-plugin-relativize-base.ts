@@ -23,14 +23,6 @@ function rewrite(path: string, pairs: [string, string][]): void {
 	}
 }
 
-/**
- * Relativize SvelteKit absolute base refs so the build is relocatable under any subpath.
- *
- * SvelteKit bakes root absolute /_app/ paths into the SPA fallback because paths.relative
- * does not apply to a depth agnostic fallback page. Rewriting to ./_app/ lets a plain
- * recursive copy of the output into /any/subdir/ resolve assets against the document URL.
- * Runs after adapter-static writes index.html.
- */
 export function relativizeBasePlugin(): Plugin {
 	return {
 		apply: 'build',
@@ -39,7 +31,6 @@ export function relativizeBasePlugin(): Plugin {
 			async handler() {
 				try {
 					const outDir = resolve(OUTPUT_DIR);
-
 					// index.html: modulepreload, stylesheet and bootstrap import reference "/_app/
 					rewrite(resolve(outDir, 'index.html'), [['"/_app/', '"./_app/']]);
 					console.log('Relativized base refs in index.html');

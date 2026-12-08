@@ -15,7 +15,6 @@
 
 	$effect(() => {
 		if (!iframeRef) return;
-
 		if (open) {
 			iframeRef.srcdoc = code;
 		} else {
@@ -25,7 +24,6 @@
 
 	function handleOpenChange(nextOpen: boolean) {
 		open = nextOpen;
-
 		onOpenChange?.(nextOpen);
 	}
 </script>

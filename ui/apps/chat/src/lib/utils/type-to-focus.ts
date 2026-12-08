@@ -6,10 +6,6 @@ const EDITABLE_SELECTOR =
 const KEY_CAPTURING_SELECTOR =
 	'[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]';
 
-/**
- * Whether a keypress should move focus to the chat form so the character lands there:
- * a printable key typed while nothing that takes text has focus.
- */
 export function shouldTypeToFocus(event: KeyboardEvent): boolean {
 	if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return false;
 

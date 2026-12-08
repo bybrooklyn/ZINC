@@ -24,9 +24,7 @@
 			if (!ref) {
 				return;
 			}
-
 			const target = event.target as Node | null;
-
 			if (!target || !ref.contains(target)) {
 				event.preventDefault();
 				event.stopPropagation();
@@ -36,18 +34,14 @@
 			if (!ref) {
 				return;
 			}
-
 			const target = event.target as Node | null;
-
 			if (!target || !ref.contains(target)) {
 				event.preventDefault();
 				event.stopPropagation();
 			}
 		};
-
 		document.addEventListener('wheel', blockOutsideWheel, listenerOptions);
 		document.addEventListener('touchmove', blockOutsideTouchMove, listenerOptions);
-
 		return () => {
 			document.removeEventListener('wheel', blockOutsideWheel, listenerOptions);
 			document.removeEventListener('touchmove', blockOutsideTouchMove, listenerOptions);
@@ -56,23 +50,18 @@
 
 	$effect(() => {
 		const element = ref;
-
 		cleanupInternalListeners?.();
-
 		if (!element) {
 			return;
 		}
-
 		const stopWheelPropagation = (event: WheelEvent) => {
 			event.stopPropagation();
 		};
 		const stopTouchPropagation = (event: TouchEvent) => {
 			event.stopPropagation();
 		};
-
 		element.addEventListener('wheel', stopWheelPropagation);
 		element.addEventListener('touchmove', stopTouchPropagation);
-
 		cleanupInternalListeners = () => {
 			element.removeEventListener('wheel', stopWheelPropagation);
 			element.removeEventListener('touchmove', stopTouchPropagation);
