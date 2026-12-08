@@ -151,8 +151,8 @@ pub const Gpu = struct {
         group_off = std.c.getenv("ZINC_NO_GROUP") != null;
         gemm_off = std.c.getenv("ZINC_NO_GEMM") != null;
         skinny_off = std.c.getenv("ZINC_NO_SKINNY") != null;
-        if (hal.metal and std.c.getenv("ZINC_METAL") == null) {
-            diag.set("the Metal backend is experimental: ZINC_METAL=1 turns it on (docs/32)", .{});
+        if (hal.metal and !hal.metalWanted()) {
+            diag.set("the Metal backend is experimental: ZINC_GPU=metal (or ZINC_METAL=1) turns it on (docs/32)", .{});
             return error.NoGpu;
         }
         tc_off = std.c.getenv("ZINC_NO_TC") != null;

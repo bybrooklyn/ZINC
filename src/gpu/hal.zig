@@ -96,6 +96,7 @@ pub const Backend = if (metal) @import("metal.zig").Backend else Dispatch;
 const Vk = @import("vulkan.zig").Backend;
 
 /// ZINC_GPU=cuda|vulkan|cpu; unset: CUDA when an NVIDIA driver answers, else Vulkan.
+/// (On a Mac, ZINC_GPU=metal or ZINC_METAL=1 turns on Metal, still experimental.)
 pub const Api = enum { none, cuda, vulkan };
 pub var api: Api = .none;
 var chosen = false;
@@ -103,6 +104,13 @@ var chosen = false;
 /// Whether the Vulkan HAL is the one in use.
 pub fn vulkan() bool {
     return !metal and api == .vulkan;
+}
+
+/// On a Mac: whether Metal is asked for (ZINC_GPU=metal or ZINC_METAL=1; ZINC_GPU=cpu wins).
+pub fn metalWanted() bool {
+    const want = if (std.c.getenv("ZINC_GPU")) |v| std.mem.span(v) else "";
+    if (std.mem.eql(u8, want, "cpu")) return false;
+    return std.mem.eql(u8, want, "metal") or std.c.getenv("ZINC_METAL") != null;
 }
 
 fn choose(ordinal: c_int) void {
