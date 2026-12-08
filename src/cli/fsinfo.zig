@@ -36,7 +36,7 @@ fn z(buf: []u8, path: []const u8) ?[*:0]const u8 {
 pub fn stat(path: []const u8) ?Stat {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const p = z(&buf, path) orelse return null;
-    if (!os.linux) return .{ .magic = 0, .free = os.freeBytes(p) };
+    if (!os.linux) return if (std.c.access(p, 0) != 0) null else .{ .magic = 0, .free = os.freeBytes(p) };
     var st: [16]u64 = @splat(0);
     if (linux.errno(linux.syscall2(.statfs, @intFromPtr(p), @intFromPtr(&st))) != .SUCCESS) return null;
     return .{ .magic = st[0], .free = st[4] * st[1] };
@@ -97,6 +97,7 @@ test "chattr +m on btrfs" {
 
 test "statfs and flags on the temp dir" {
     const st = stat("/tmp") orelse return error.SkipZigTest;
-    try std.testing.expect(st.magic != 0);
+    try std.testing.expect(st.free > 0);
+    if (os.linux) try std.testing.expect(st.magic != 0);
     try std.testing.expectEqualStrings("/tmp", existing("/tmp/zinc-no-such-dir/x"));
 }
