@@ -29,7 +29,7 @@ pub fn ofFd(fd: std.c.fd_t) Peer {
     const fam = @as(*const std.c.sockaddr, @ptrCast(&ss)).family;
     if (fam == std.c.AF.UNIX) return .loopback;
     const p: Peer = if (fam == std.c.AF.INET) classify4(@bitCast(@as(*const std.c.sockaddr.in, @ptrCast(&ss)).addr)) else if (fam == std.c.AF.INET6) classify6(@as(*const std.c.sockaddr.in6, @ptrCast(&ss)).addr) else .other;
-    return viaTailscale(p, localIsTailscale(fd));
+    return if (p == .tailscale) viaTailscale(p, localIsTailscale(fd)) else p;
 }
 
 /// A 100.64/10 source is a Tailscale peer only when it reached this machine's Tailscale
