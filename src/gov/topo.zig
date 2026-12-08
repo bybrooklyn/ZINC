@@ -21,23 +21,48 @@ pub fn parseList(text: []const u8) ?Mask {
     return if (m.count() == 0) null else m;
 }
 
-/// Each physical core's siblings, in order of their first CPU; at most `out.len`.
+/// Each physical core's siblings that this process may run on (taskset, cpuset), in order of
+/// their first CPU; at most `out.len`.
 pub fn cores(io: std.Io, out: []Mask) usize {
+    const Sys = struct {
+        io: std.Io,
+        fn of(s: @This(), c: usize) ?Mask {
+            var pbuf: [96]u8 = undefined;
+            const path = std.fmt.bufPrint(&pbuf, "/sys/devices/system/cpu/cpu{d}/topology/thread_siblings_list", .{c}) catch return null;
+            var buf: [128]u8 = undefined;
+            return parseList(std.Io.Dir.cwd().readFile(s.io, path, &buf) catch return null);
+        }
+    };
+    return coresIn(allowed(), out, Sys{ .io = io });
+}
+
+/// cores with the allowed CPUs `ok` and each CPU's siblings from `sib.of(c)`.
+fn coresIn(ok: Mask, out: []Mask, sib: anytype) usize {
     var n: usize = 0;
     var seen = Mask.empty;
-    const cpus = std.Thread.getCpuCount() catch return 0;
-    for (0..@min(cpus, max_cpus)) |c| {
+    var it = ok.iterator(.{});
+    while (it.next()) |c| {
         if (seen.isSet(c) or n == out.len) continue;
-        var pbuf: [96]u8 = undefined;
-        const path = std.fmt.bufPrint(&pbuf, "/sys/devices/system/cpu/cpu{d}/topology/thread_siblings_list", .{c}) catch continue;
-        var buf: [128]u8 = undefined;
-        const text = std.Io.Dir.cwd().readFile(io, path, &buf) catch continue;
-        const m = parseList(text) orelse continue;
+        const m = sib.of(c) orelse continue;
         seen.setUnion(m);
-        out[n] = m;
+        out[n] = m.intersectWith(ok); // a pinned thread stays inside the inherited mask
         n += 1;
     }
     return n;
+}
+
+/// The CPUs this process may run on; the first getCpuCount() if the kernel will not say.
+fn allowed() Mask {
+    var m = Mask.empty;
+    if (builtin.os.tag == .linux) {
+        var set = std.mem.zeroes(linux.cpu_set_t); // the kernel fills only its mask's bytes
+        if (linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &set)) == .SUCCESS) {
+            for (0..max_cpus) |c| if (set[c / @bitSizeOf(usize)] >> @intCast(c % @bitSizeOf(usize)) & 1 != 0) m.set(c);
+            if (m.count() > 0) return m;
+        }
+    }
+    for (0..@min(std.Thread.getCpuCount() catch 0, max_cpus)) |c| m.set(c);
+    return m;
 }
 
 /// Pin the calling thread to `m`; false if refused.
@@ -74,4 +99,26 @@ test "sibling lists from fixture files" {
         try t.expect(all.intersectWith(m).count() == 0); // cores are disjoint
         all.setUnion(m);
     }
+}
+
+test "cores stay inside the allowed CPUs (taskset -c 8-15 on 8 cores x 2 threads)" {
+    const t = std.testing;
+    const Fake = struct {
+        fn of(_: @This(), c: usize) ?Mask {
+            if (c >= 16) return null; // no such CPU
+            var m = Mask.empty;
+            m.set(c % 8);
+            m.set(c % 8 + 8);
+            return m;
+        }
+    };
+    var ok = Mask.empty;
+    for (8..16) |c| ok.set(c);
+    var cs: [max_cpus]Mask = undefined;
+    const n = coresIn(ok, &cs, Fake{});
+    try t.expectEqual(@as(usize, 8), n);
+    for (cs[0..n], 8..) |m, c| try t.expect(m.count() == 1 and m.isSet(c));
+    // every CPU allowed: both siblings, cores in order
+    try t.expectEqual(@as(usize, 8), coresIn(Mask.full, &cs, Fake{}));
+    try t.expect(cs[3].count() == 2 and cs[3].isSet(3) and cs[3].isSet(11));
 }
