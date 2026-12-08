@@ -19,6 +19,8 @@ export interface ZnMessage {
 	tools?: ToolStep[];
 	attachments?: { id: string; name: string; kind: string }[];
 	stats?: ChatMessageTimings;
+	/** a reply still running: the reattach stream replays it */
+	streaming?: boolean;
 }
 interface ZnSummary {
 	id: string;
@@ -32,7 +34,8 @@ const ms = (t: number | string) =>
 	typeof t === 'number' ? (t < 1e12 ? t * 1000 : t) : Date.parse(t) || Date.now();
 
 /** zn's linear messages in the shape the components read */
-export function toDbMessages(convId: string, list: ZnMessage[]): DatabaseMessage[] {
+export function toDbMessages(convId: string, all: ZnMessage[]): DatabaseMessage[] {
+	const list = all.filter((m) => !m.streaming);
 	return list.map((m, i) => ({
 		children: list[i + 1] ? [list[i + 1].id] : [],
 		content: m.content,
