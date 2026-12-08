@@ -58,20 +58,32 @@ pub fn hostOk(peer: Peer, val: []const u8) bool {
     return std.mem.indexOfScalar(u8, host, '.') == null or std.ascii.endsWithIgnoreCase(host, ".ts.net");
 }
 
+/// localhost, 127.0.0.1 or [::1], any port.
+fn loopName(v: []const u8) bool {
+    const h = if (std.mem.lastIndexOfScalar(u8, v, ':')) |c| (if (std.mem.endsWith(u8, v, "]")) v else v[0..c]) else v;
+    return std.ascii.eqlIgnoreCase(h, "localhost") or std.mem.eql(u8, h, "127.0.0.1") or std.mem.eql(u8, h, "[::1]");
+}
+
 fn hostsOk(peer: Peer, req: []const u8) bool {
     var hosts: usize = 0;
     var origins: usize = 0;
+    var host: []const u8 = "";
+    var origin: ?[]const u8 = null;
     var it = headers(req);
     while (it.next()) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "Host")) {
             hosts += 1;
+            host = h.val;
             if (!hostOk(peer, h.val)) return false;
         } else if (std.ascii.eqlIgnoreCase(h.name, "Origin")) {
             origins += 1;
             const rest = if (std.mem.startsWith(u8, h.val, "http://")) h.val[7..] else if (std.mem.startsWith(u8, h.val, "https://")) h.val[8..] else return false;
-            if (!hostOk(peer, rest)) return false;
+            origin = rest;
         }
     }
+    // a page of this origin (or loopback to loopback): any *.ts.net (anyone's Funnel
+    // site) could otherwise POST here (simple requests need no preflight)
+    if (origin) |o| if (!std.ascii.eqlIgnoreCase(o, host) and !(loopName(o) and loopName(host))) return false;
     return hosts == 1 and origins <= 1;
 }
 
@@ -179,10 +191,15 @@ test "access: keyless for loopback and Tailscale, key for the rest" {
         .{ .key = null, .peer = .loopback, .req = get ++ "Host: localhost:8080\r\n\r\n", .want = .ok },
         .{ .key = "k", .peer = .loopback, .req = get ++ "Host: localhost\r\n\r\n", .want = .ok },
         .{ .key = "k", .peer = .tailscale, .req = get ++ "Host: 100.101.1.2:8080\r\n\r\n", .want = .ok },
-        .{ .key = null, .peer = .tailscale, .req = get ++ "Host: box.tail1234.ts.net\r\nOrigin: http://box:8080\r\n\r\n", .want = .ok },
+        .{ .key = null, .peer = .tailscale, .req = get ++ "Host: box.tail1234.ts.net\r\nOrigin: http://box.tail1234.ts.net\r\n\r\n", .want = .ok },
         .{ .key = null, .peer = .tailscale, .req = get ++ "Host: evil.com\r\n\r\n", .want = .forbidden },
         .{ .key = null, .peer = .loopback, .req = get ++ "Host: box\r\n\r\n", .want = .forbidden },
         .{ .key = null, .peer = .loopback, .req = get ++ "Host: localhost\r\nOrigin: https://evil.com\r\n\r\n", .want = .forbidden },
+        // a page on another origin: anyone's Funnel site (*.ts.net), another tailnet host
+        .{ .key = null, .peer = .tailscale, .req = get ++ "Host: 100.101.1.2:8080\r\nOrigin: https://evil.tail99.ts.net\r\n\r\n", .want = .forbidden },
+        .{ .key = null, .peer = .tailscale, .req = get ++ "Host: box:8080\r\nOrigin: http://other:8080\r\n\r\n", .want = .forbidden },
+        .{ .key = null, .peer = .loopback, .req = get ++ "Host: localhost:8080\r\nOrigin: http://100.64.0.7:8080\r\n\r\n", .want = .forbidden },
+        .{ .key = null, .peer = .tailscale, .req = get ++ "Host: Box:8080\r\nOrigin: http://box:8080\r\n\r\n", .want = .ok },
         .{ .key = null, .peer = .other, .req = get ++ "Host: 192.168.1.5\r\n\r\n", .want = .forbidden },
         .{ .key = "k", .peer = .other, .req = get ++ "Host: 192.168.1.5\r\n\r\n", .want = .unauthorized },
         .{ .key = "k", .peer = .other, .req = get ++ "Host: x\r\nAuthorization: Bearer k\r\n\r\n", .want = .ok },
