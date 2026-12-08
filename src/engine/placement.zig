@@ -162,27 +162,43 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
             left -= m;
         }
     }
-    // the cache first (the busiest experts of every layer), whole layers past cache_first
+    const e = split(z, left, w);
+    p.xres_layers = e.layers;
+    p.xres_bytes = e.layers * z.slot * z.experts;
+    p.xcache_mb = e.cache_mb;
+    p.xcache_slots = e.slots;
+    p.xcache_pinned = w.xcache_mb != null;
+}
+
+/// What `split` gets out of `v` bytes of VRAM after the plan's fixed parts (the admin cap).
+pub fn adaptRoom(p: Plan, v: u64) u64 {
+    return v -| (p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes);
+}
+
+pub const Split = struct { layers: usize = 0, cache_mb: u64 = 0, slots: usize = 0 };
+
+/// `left` bytes between resident layers and the cache's slots (the startup plan, and
+/// xadapt.zig as VRAM comes and goes): the cache first (the busiest experts of every
+/// layer), whole layers past cache_first.
+pub fn split(z: Sizes, left_: u64, w: Want) Split {
+    var left = left_;
+    var r: Split = .{};
     const per = z.slot * z.experts;
-    const auto_res = if (per == 0 or w.xcache_mb != null) 0 else @min(left / per, residentFor(left / z.slot, z.layers, z.experts, cache_first));
-    p.xres_layers = @min(z.layers, w.xres_layers orelse auto_res);
-    p.xres_bytes = p.xres_layers * per;
-    left -|= p.xres_bytes;
+    const auto_res = if (per == 0 or w.xcache_mb != null) 0 else @min(left / per, residentFor(left / @max(1, z.slot), z.layers, z.experts, cache_first));
+    r.layers = @min(z.layers, w.xres_layers orelse auto_res);
+    left -|= r.layers * per;
     if (w.xcache_mb) |mb| {
-        p.xcache_pinned = true;
-        p.xcache_mb = mb;
+        r.cache_mb = mb;
     } else {
-        const rest = z.layers - p.xres_layers;
+        const rest = z.layers - r.layers;
         const mb = @min(left, z.slot * rest * z.experts) / MiB / 256 * 256;
         const slots = if (z.slot == 0 or rest == 0) 0 else mb * MiB / z.slot / rest;
-        p.xcache_mb = if (slots >= min_slots) mb else 0;
+        r.cache_mb = if (slots >= min_slots) mb else 0;
         // too little for a cache: whole layers, if one fits
-        if (p.xcache_mb == 0 and p.xres_layers == 0 and w.xres_layers == null and per > 0) {
-            p.xres_layers = @min(z.layers, left / per);
-            p.xres_bytes = p.xres_layers * per;
-        }
+        if (r.cache_mb == 0 and r.layers == 0 and w.xres_layers == null and per > 0) r.layers = @min(z.layers, left / per);
     }
-    if (z.slot > 0 and z.layers > p.xres_layers) p.xcache_slots = @intCast(@min(z.experts, p.xcache_mb * MiB / z.slot / (z.layers - p.xres_layers)));
+    if (z.slot > 0 and z.layers > r.layers) r.slots = @intCast(@min(z.experts, r.cache_mb * MiB / z.slot / (z.layers - r.layers)));
+    return r;
 }
 
 fn ram(p: *Plan, z: Sizes, r: u64, w: Want) void {
