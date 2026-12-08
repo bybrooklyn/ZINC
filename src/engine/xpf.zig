@@ -6,6 +6,8 @@
 //! (ZINC_XPF_CPU; unset, picked by chunk: autoEg) stays on the CPU, which runs them beside
 //! the GPU: the coldest by a route profile (ZINC_XPF_HOT, xhot.zig), else the highest ids.
 //! Positions: ids[p] is the expert in place p; [0, eg) stream, in ascending id.
+//! ZINC_XPF_SKIP=1: a layer's first je pieces copy ahead as before, the rest wait for its
+//! routing and copy only the experts a token routes to (xpf_cost.earlyPieces).
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
@@ -37,6 +39,8 @@ pub const Opts = struct {
     hot: ?[:0]const u8 = null, // route profile (xhot.zig), ZINC_XPF_HOT
     adapt: bool = true, // the CPU also takes what the prompt's last chunk used least; ZINC_XPF_ADAPT=0
     order: xcost.Order = .auto, // coldest to the CPU (hot), highest ids (id), by layer (auto); ZINC_XPF_ORDER
+    skip: bool = false, // late pieces copy only routed experts; ZINC_XPF_SKIP=1
+    early: ?u16 = null, // skip: pieces a layer copied before routing; ZINC_XPF_EARLY (null: by the gap)
 
     /// Tests set this in place of the environment.
     pub var override: ?Opts = null;
@@ -54,6 +58,8 @@ pub const Opts = struct {
         if (std.c.getenv("ZINC_XPF_HOT")) |v| o.hot = std.mem.span(v);
         if (env("ZINC_XPF_ADAPT")) |v| o.adapt = !std.mem.eql(u8, v, "0");
         if (env("ZINC_XPF_ORDER")) |v| o.order = std.meta.stringToEnum(xcost.Order, v) orelse .auto;
+        if (env("ZINC_XPF_SKIP")) |v| o.skip = std.mem.eql(u8, v, "1");
+        if (env("ZINC_XPF_EARLY")) |v| o.early = std.fmt.parseInt(u16, v, 10) catch null;
         return o;
     }
     fn env(name: [*:0]const u8) ?[]const u8 {
@@ -86,6 +92,17 @@ pub const XPf = struct {
     fresh: bool = true, // orders not yet chosen for this prompt or share
     n_last: usize = 0, // the last launch's tokens
     hsc: []f32 = &.{}, // [layer][E] expected route shares by id (profile, chunk before)
+    skip: bool = false, // Opts.skip
+    early: ?u16 = null, // Opts.early
+    je: []u16 = &.{}, // [layer] pieces copied before its routing (ppl without skip)
+    tr: []f32 = &.{}, // [layer] measured gap to its routing, ms a token (0: unknown)
+    known: [2]u64 = .{ 0, 0 }, // pieces whose layer's routing (used) is known
+    used: []bool = &.{}, // [E] the launched layer's experts some token routes to
+    copied: u64 = 0, // bytes queued for copy (tests, bench)
+    ev_beg: []hal.Event = &.{}, // [layer] timed: routing known (launch)
+    ev_end: []hal.Event = &.{}, // [layer] timed: its experts done (finish)
+    last_ix: ?usize = null, // the layer finish ran last, this chunk
+    from_ix: ?usize = null, // the launched layer's gap starts at this one's end
     pst: []u32 = &.{}, // [E + 1] a launch's places' first slots in its order
     segs: []Seg = &.{}, // a piece's copies (4 a run of adjacent experts)
     cost: xcost.Cost = .{},
@@ -179,6 +196,21 @@ pub const XPf = struct {
         x.segs = try gpa.alloc(Seg, 4 * pe);
         x.pshare = try gpa.alloc(f32, n * E);
         x.last = try gpa.alloc(u32, n * E);
+        x.je = try gpa.alloc(u16, n);
+        x.tr = try gpa.alloc(f32, n);
+        x.used = try gpa.alloc(bool, E);
+        @memset(x.je, @intCast(ppl));
+        @memset(x.tr, 0);
+        x.ev_beg = try gpa.alloc(hal.Event, n);
+        @memset(x.ev_beg, null);
+        x.ev_end = try gpa.alloc(hal.Event, n);
+        @memset(x.ev_end, null);
+        x.skip = o.skip;
+        x.early = o.early;
+        if (o.skip) for (x.ev_beg, x.ev_end) |*a, *b| {
+            a.* = B.createTimedEvent() orelse return error.GpuEventFailed;
+            b.* = B.createTimedEvent() orelse return error.GpuEventFailed;
+        };
         x.cost = xcost.Cost.fromEnv();
         x.adapt = o.adapt;
         x.order = o.order;
@@ -252,9 +284,17 @@ pub const XPf = struct {
             B.free(p.*);
             p.* = 0;
         }
+        x.rewind();
+        x.forget(); // the next prefill is another prompt
+    }
+
+    /// Nothing in flight (the streams drained): the ring from its start.
+    pub fn rewind(x: *XPf) void {
         x.cur = 0;
         x.issued = 0;
-        x.forget(); // the next prefill is another prompt
+        x.known = .{ 0, 0 };
+        x.last_ix = null;
+        x.from_ix = null;
     }
 
     /// Page-lock the RAM every span lies in (one range: the experts file).
@@ -282,6 +322,13 @@ pub const XPf = struct {
             if (a != null) B.destroyEvent(a);
             if (b != null) B.destroyEvent(b);
         }
+        for ([_][]hal.Event{ x.ev_beg, x.ev_end }) |s| {
+            for (s) |e| if (e != null) B.destroyEvent(e);
+            x.gpa.free(s);
+        }
+        x.gpa.free(x.je);
+        x.gpa.free(x.tr);
+        x.gpa.free(x.used);
         B.free(x.all);
         x.gpa.free(x.lix);
         x.gpa.free(x.spans);
@@ -332,8 +379,7 @@ pub const XPf = struct {
         }
         if (x.copy != null) try B.syncStream(x.copy);
         try B.syncStream(x.gpu.stream);
-        x.cur = 0;
-        x.issued = 0;
+        x.rewind();
     }
 
     /// Rank each streamed layer's experts by a route profile (model layers; a layer it
@@ -394,17 +440,23 @@ pub const XPf = struct {
         for (0..x.spans.len) |ix| x.place(ix);
     }
 
-    /// Layer ix's places at eg in its order.
+    /// Layer ix's places at eg in its order (with skip, the hottest early ones first).
     fn place(x: *XPf, ix: usize) void {
         const ids = x.ids[ix * x.E ..][0..x.E];
-        if (x.ranked[ix]) return xhot.split(x.rank[ix * x.E ..][0..x.E], x.eg, ids);
+        const early = if (x.skip) @min(x.eg, @as(usize, x.je[ix]) * x.pe) else x.eg;
+        if (x.ranked[ix]) return xhot.split(x.rank[ix * x.E ..][0..x.E], early, x.eg, ids);
         for (ids, 0..) |*v, e| v.* = @intCast(e);
     }
 
-    /// Layer ix's order for chunks of n: hottest first where the model says it pays.
+    /// Layer ix's order for chunks of n: hottest first where the model says it pays; with
+    /// skip, its pieces copied before its routing.
     fn decide(x: *XPf, ix: usize, n: usize) void {
         const o = ix * x.E;
-        x.ranked[ix] = xcost.layerBest(x.cost, x.shape(), x.hsc[o..][0..x.E], x.rank[o..][0..x.E], n, x.eg, x.pe, x.order).hot;
+        const s = x.shape();
+        x.ranked[ix] = xcost.layerBest(x.cost, s, x.hsc[o..][0..x.E], x.rank[o..][0..x.E], n, x.eg, x.pe, x.order).hot;
+        const t: ?f64 = if (x.tr[ix] > 0) x.tr[ix] * @as(f64, @floatFromInt(n)) else null;
+        const j = if (!x.skip) x.ppl else if (x.early) |e| std.math.clamp(@as(usize, e), 1, x.ppl) else xcost.earlyPieces(x.cost, s, n, x.eg, x.pe, t);
+        x.je[ix] = @intCast(j);
         x.place(ix);
     }
 
@@ -455,9 +507,15 @@ pub const XPf = struct {
     }
 
     fn fill(x: *XPf) !void {
-        while (x.issued < x.cur + x.R) : (x.issued += 1) {
+        while (x.issued < x.cur + x.R and !x.waits(x.issued)) : (x.issued += 1) {
             if (!x.skip_copy) try x.issue(x.issued);
         }
+    }
+
+    /// Piece g is late (skip) and its layer's routing is not known yet.
+    fn waits(x: *const XPf, g: u64) bool {
+        if (!x.skip or g < x.known[1]) return false;
+        return g % x.ppl >= x.je[(g / x.ppl) % x.spans.len];
     }
 
     fn slot(x: *const XPf, s: usize) Ptr {
@@ -477,13 +535,21 @@ pub const XPf = struct {
         const np = @min(x.pe, x.eg - e0);
         const s = g % x.R;
         const ids = x.ids[ix * x.E ..][0..x.E];
+        // routing known (skip): only the experts some token routes to; the others' places
+        // keep stale bytes no work item reads
+        const sel = x.skip and g >= x.known[0] and g < x.known[1];
         var ns: usize = 0;
         var p = e0;
         while (p < e0 + np) { // a run of adjacent experts: one copy a span
+            if (sel and !x.used[ids[p]]) {
+                p += 1;
+                continue;
+            }
             var q = p + 1;
-            while (q < e0 + np and ids[q] == ids[q - 1] + 1) q += 1;
+            while (q < e0 + np and ids[q] == ids[q - 1] + 1 and (!sel or x.used[ids[q]])) q += 1;
             for (0..4) |i| {
                 x.segs[ns] = .{ .src = x.spans[ix][i][ids[p] * x.per[i] ..][0 .. (q - p) * x.per[i]], .dst = x.slot(s) + x.off(i) + (p - e0) * x.per[i] };
+                x.copied += x.segs[ns].src.len;
                 ns += 1;
             }
             p = q;
@@ -508,6 +574,14 @@ pub const XPf = struct {
         std.debug.assert(n <= x.cap);
         launches += 1;
         try x.seek(ix);
+        if (x.skip) { // the late pieces now, routed experts only
+            for (x.used, 0..) |*u, e| u.* = b.start[e + 1] > b.start[e];
+            x.known = .{ x.cur, x.cur + x.ppl };
+            try gpu.segEnd();
+            try B.recordEvent(x.ev_beg[ix], gpu.stream);
+            x.from_ix = x.last_ix;
+            try x.fill();
+        }
         // tables: work items, order (the GPU's slots by place), inv (slot -> its index
         // there, ~0 on the CPU), wts
         const Pc = x.cap * x.k;
@@ -618,14 +692,19 @@ pub const XPf = struct {
     fn adaptLast(x: *XPf) void {
         const ix = x.pend orelse return;
         x.pend = null;
-        if (!x.adapt or x.R + x.ppl > x.spans.len * x.ppl) return;
-        x.rerank(ix);
+        if (x.skip) if (x.from_ix) |f| { // the gap before this layer's routing, measured
+            const t = B.elapsedMs(x.ev_end[f], x.ev_beg[ix]);
+            if (t > 0) x.tr[ix] = t / @as(f32, @floatFromInt(x.n_last));
+        };
+        if (!(x.adapt or x.skip) or x.R + x.ppl > x.spans.len * x.ppl) return;
+        if (x.adapt) x.rerank(ix);
         x.decide(ix, x.n_last);
     }
 
     /// y (device, [n][H]) = the weighted sums of the experts launch queued, plus y if acc
     /// (the CPU's share, uploaded in between).
     pub fn finish(x: *XPf, n: usize, y: Ptr, acc: bool) !void {
+        const ix = x.pend;
         x.adaptLast();
         const Pc = x.cap * x.k;
         var yk = x.yk;
@@ -638,6 +717,11 @@ pub const XPf = struct {
         var a: u32 = @intFromBool(acc);
         var p = [_]?*anyopaque{ &yk, &w, &inv, &py, &H, &k, &nn, &a };
         try x.gpu.launch(x.k_[6], .{ @intCast((n * x.H + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+        if (ix) |i| if (x.skip) { // the next layer's gap starts here
+            try x.gpu.segEnd();
+            try B.recordEvent(x.ev_end[i], x.gpu.stream);
+            x.last_ix = i;
+        };
     }
 };
 

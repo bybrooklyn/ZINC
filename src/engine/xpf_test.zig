@@ -247,11 +247,12 @@ test "widened tiny model: a GPU-resident prefill with streamed experts matches t
     const want = try a.dupe(f32, (try model.prefill(&cpu, &toks, true, null)).?);
     defer xpf.Opts.override = null;
     // streamed experts, all of them and half (the rest on the CPU beside), then none, for
-    // scale; last half again, the CPU's half picked by the chunk before (adapt)
-    var kls: [4]f64 = undefined;
-    var outs: [4][]f32 = undefined;
-    for ([_]f32{ 0, 0.5, -1, 0.5 }, &kls, &outs, 0..) |share, *kl, *out, i| {
-        xpf.Opts.override = if (share < 0) .{ .min_tokens = 1000 } else .{ .min_tokens = 4, .piece = 5, .mb = 64, .cpu = share, .adapt = i == 3, .order = if (i == 3) .hot else .auto };
+    // scale; last half again, the CPU's half picked by the chunk before (adapt); then all
+    // again with skip (late pieces copy only routed experts)
+    var kls: [5]f64 = undefined;
+    var outs: [5][]f32 = undefined;
+    for ([_]f32{ 0, 0.5, -1, 0.5, 0 }, &kls, &outs, 0..) |share, *kl, *out, i| {
+        xpf.Opts.override = if (share < 0) .{ .min_tokens = 1000 } else .{ .min_tokens = 4, .piece = 5, .mb = 64, .cpu = share, .adapt = i == 3, .order = if (i == 3) .hot else .auto, .skip = i == 4, .early = 1 };
         if (dev.xpf) |x| x.deinit();
         dev.xpf = null;
         var g = try mz.State.init(gpa, &model);
@@ -273,6 +274,7 @@ test "widened tiny model: a GPU-resident prefill with streamed experts matches t
     const own = [3]f64{ kld.kl(outs[2], outs[0]), kld.kl(outs[2], outs[1]), kld.kl(outs[2], outs[3]) };
     std.debug.print("vs the resident prefill with CPU experts: KL {e:.2} streamed, {e:.2} half, {e:.2} half adapted\n", .{ own[0], own[1], own[2] });
     try testing.expect(own[0] < 1e-9 and own[1] < 1e-9);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(outs[0]), std.mem.sliceAsBytes(outs[4]));
     // adapted, token 0's experts of one layer land on the GPU, whose rotated int8 inputs
     // round one value the other way (sums in another order): ~7e-3 on its slots
     try testing.expect(own[2] < 1e-4);
@@ -332,6 +334,65 @@ test "a route profile: the CPU takes the cold experts, all on the GPU is bit-ide
             try testing.expect(e < 0.03);
         }
     }
+}
+
+test "skip: late pieces wait for routing and copy only routed experts, bit-identical" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(8);
+    const rnd = prng.random();
+    const r = try rig(a, rnd);
+    var h = try xhot.Hot.init(a, L, E);
+    for (h.counts, 0..) |*c, i| c.* = if (i % E == 5) 0 else 1 + rnd.uintLessThan(u32, 100); // 5: late
+    var cs: [2][L]Chunk = undefined;
+    for (&cs) |*ch| for (ch) |*c| {
+        c.* = try chunk(a, rnd, N); // expert 5 unrouted
+    };
+    for ([_]bool{ true, false }) |pin| for ([_]xpf.Opts{ .{ .order = .id }, .{ .order = .hot } }) |ord| {
+        var base: [2][L][]f32 = undefined;
+        for ([_]bool{ false, true }) |skip| {
+            var o = ord;
+            o.piece = 3;
+            o.pin = pin;
+            o.cpu = 0;
+            o.mb = 64;
+            o.adapt = false;
+            o.skip = skip;
+            o.early = 1;
+            const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, o)).?;
+            defer x.deinit();
+            if (ord.order == .hot) try x.setHot(&h);
+            for (0..2) |round| {
+                try testing.expect(try x.begin(N));
+                // skip: layer 0's first piece alone before its routing
+                if (skip and round == 0) try testing.expectEqual(@as(u64, 1), x.issued);
+                const c0 = x.copied;
+                for (0..L) |li| {
+                    const got = try run(gpu, x, a, r, cs[round][li], N, li);
+                    if (!skip) {
+                        base[round][li] = got;
+                        continue;
+                    }
+                    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(base[round][li]), std.mem.sliceAsBytes(got));
+                }
+                if (!skip) continue;
+                // a layer's early piece, then its routed late experts (layer 0's early piece
+                // went up before c0, the next chunk's during layer 2)
+                var want: usize = 0;
+                for (0..L) |li| {
+                    for (x.ids[li * E ..][0..E], 0..) |e, p| {
+                        if (p < 3 or cs[round][li].b.start[e + 1] > cs[round][li].b.start[e]) want += 1;
+                    }
+                }
+                try testing.expect(want < L * E);
+                try testing.expectEqual(want * (x.slot_bytes / x.pe), x.copied - c0);
+            }
+        }
+    };
 }
 
 test "the CPU takes what the prompt's last chunk used least; a new prompt starts in id order" {

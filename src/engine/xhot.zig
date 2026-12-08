@@ -84,11 +84,13 @@ pub fn rankOf(cnt: []const u32, out: []u16) void {
     }.f);
 }
 
-/// ids = the first eg of `rank` (the GPU's) in ascending id, then the rest ascending: runs
-/// of adjacent ids copy as one span.
-pub fn split(rank: []const u16, eg: usize, ids: []u16) void {
+/// ids = the first `early` of `rank` in ascending id (copied before routing), the rest of
+/// the first eg (the GPU's) ascending, then the others ascending: runs of adjacent ids copy
+/// as one span.
+pub fn split(rank: []const u16, early: usize, eg: usize, ids: []u16) void {
     @memcpy(ids, rank);
-    std.mem.sort(u16, ids[0..eg], {}, std.sort.asc(u16));
+    std.mem.sort(u16, ids[0..early], {}, std.sort.asc(u16));
+    std.mem.sort(u16, ids[early..eg], {}, std.sort.asc(u16));
     std.mem.sort(u16, ids[eg..], {}, std.sort.asc(u16));
 }
 
@@ -110,8 +112,10 @@ test "rank, split and tail" {
     rankOf(&cnt, &r);
     try std.testing.expectEqualSlices(u16, &.{ 1, 3, 4, 5, 0, 2 }, &r);
     var ids: [6]u16 = undefined;
-    split(&r, 3, &ids);
+    split(&r, 3, 3, &ids);
     try std.testing.expectEqualSlices(u16, &.{ 1, 3, 4, 0, 2, 5 }, &ids);
+    split(&r, 2, 4, &ids);
+    try std.testing.expectEqualSlices(u16, &.{ 1, 3, 4, 5, 0, 2 }, &ids);
     try std.testing.expectApproxEqAbs(@as(f64, 3.0 / 22.0), tail(&cnt, &r, 3), 1e-12);
 }
 
