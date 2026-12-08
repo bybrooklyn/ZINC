@@ -532,6 +532,9 @@ test {
     _ = @import("round_x_test.zig");
     _ = @import("chain_test.zig");
     _ = @import("spec_cost.zig");
+    _ = @import("spec_route.zig");
+    _ = @import("spec_pick.zig");
+    _ = @import("spec_sel_test.zig");
     _ = @import("qmat_test.zig");
     _ = @import("xfile_test.zig");
     _ = @import("xcache_test.zig");

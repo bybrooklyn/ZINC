@@ -551,6 +551,45 @@ test "two-branch rounds (MTP and a second drafter) give plain device decoding's 
     try testing.expect(!rig.gpu.failed);
 }
 
+test "two-branch rounds cut or swapped by spec_sel (its pick or random) give plain decoding's tokens" {
+    const gpa = testing.allocator;
+    const spec_sel = @import("spec_sel.zig");
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = true;
+    var mtp: session_zig.TinyMtp = undefined;
+    try mtp.init(gpa, &rig.model);
+    defer mtp.deinit(gpa);
+    const prompt = [_]u32{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 };
+    var plain = try rig.session(gpa, dev);
+    defer plain.deinit();
+    const want = try plain.generate(gpa, &prompt, 32, null, .{});
+    defer gpa.free(want);
+    var prng = std.Random.DefaultPrng.init(31);
+    defer spec_sel.chaos = null;
+    for ([_]bool{ false, true }) |random_pick| {
+        spec_sel.chaos = if (random_pick) prng.random() else null;
+        var o: Oracle = .{ .continuation = want, .prompt_len = prompt.len };
+        var s = try rig.session(gpa, dev);
+        defer s.deinit();
+        s.speculative = .{ .drafter = mtp.drafter.drafter(), .max_draft = 4, .alt = o.drafter(), .adapt = true };
+        for (&s.spec_depth.ms, 0..) |*m, n| m.* = 10 + 0.01 * @as(f64, @floatFromInt(n)); // drafts pay
+        @memset(&s.spec_depth.seen, 2);
+        const got = try s.generate(gpa, &prompt, 32, null, .{});
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u32, want, got);
+        try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+        try testing.expectEqual(s.history.items.len - 1, mtp.head.state.pos);
+        try testing.expect(s.spec_sel.?.rounds > 0);
+        if (random_pick) try testing.expect(s.spec_sel.?.trimmed > 0);
+    }
+    try testing.expect(!rig.gpu.failed);
+}
+
 test "k_argmax picks what sampler.argmax picks: ties, NaN, infinities, empty rows" {
     const sampler = @import("../tok/sampler.zig");
     const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;

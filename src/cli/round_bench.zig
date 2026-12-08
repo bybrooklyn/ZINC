@@ -147,7 +147,7 @@ fn simulate(tm: []const f64, rounds: usize, out: *std.Io.Writer) !void {
                 var acc: usize = 0;
                 while (acc < k and rnd.float(f64) < a) acc += 1;
                 const t = tm[k + 1] * (0.95 + 0.1 * rnd.float(f64));
-                dp.timed(k + 1, @intFromFloat(t * 1e6), 0, k);
+                dp.timed(k + 1, @intFromFloat(t * 1e6), 0, k, null);
                 dp.observe(acc, k);
                 toks += @floatFromInt(acc + 1);
                 time += t;

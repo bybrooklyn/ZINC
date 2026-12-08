@@ -124,6 +124,8 @@ pub const State = struct {
     experts_skipped: u64 = 0,
     /// Count of each (layer, expert) routing choice in decode, [L][E] (zn kld --route-hist).
     route_hist: ?[]u32 = null,
+    /// Each row's routed experts while a speculative loop logs them (spec_sel.zig).
+    routes: ?*@import("spec_route.zig").Log = null,
     /// Keep the KV cache in f32 instead of BF16 (to compare with the f32 reference).
     kv_f32: bool = false,
     /// How the KV cache is stored when not kv_f32; set before the first token.

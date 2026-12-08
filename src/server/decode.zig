@@ -15,6 +15,7 @@ const lane = @import("lane.zig");
 const Ticket = lane.Ticket;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Gpu = engine.Gpu;
+const spec_sel = @import("../engine/spec_sel.zig");
 
 /// A request's decode buffers and drafting state.
 pub const Round = struct {
@@ -33,6 +34,12 @@ pub const Round = struct {
     t0: u64 = 0, // a round alone: its start, its drafts' time
     draft_ns: u64 = 0,
     adapted: bool = false, // this round's depth from the slot's Depth (alone, opts.adapt)
+    sel: ?*spec_sel.Sel = null, // drafts chosen by expert cost (adapted rounds)
+    prev: u32 = 0, // the token before toks[0]
+    guess: f64 = -1,
+    drafted: usize = 0, // the first drafter's drafts verified (its score's count)
+    alt_v: usize = 0, // the second's
+    distinct: ?usize = null, // CPU experts the round read
     // this tick
     len: usize = 1,
     k: usize = 0,
@@ -115,6 +122,8 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     r.proposed = 0;
     r.alt_n = 0;
     r.adapted = false;
+    r.sel = null;
+    r.distinct = null;
     r.toks[0] = t.next;
     const o = r.opts orelse return;
     const room = t.budget - t.produced; // the pending token is handed over already
@@ -164,8 +173,36 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
             r.alt_n = 0;
         }
     };
+    r.drafted = r.proposed;
+    r.alt_v = r.alt_n;
+    // alone and adapting: drafts priced by the experts they add (spec_pick)
+    if (r.adapted and t.constraint == null) if (ss.specSel()) |sl| {
+        r.sel = sl;
+        const h = ss.history.items;
+        r.prev = if (h.len >= 2) h[h.len - 2] else t.next;
+        const own = r.own[0..@min(r.proposed, k)];
+        const a = sl.apply(&ss.spec_depth, &ss.st, r.prev, t.next, out, k, r.alt[0..r.alt_n], own);
+        const alt_all = r.alt_n;
+        k = a.k;
+        r.alt_n = a.kb;
+        r.guess = a.guess;
+        if (a.own < own.len) r.drafted = a.own;
+        r.alt_v = spec_sel.altVerified(r.alt[0..alt_all], a.kb, out[0..k]);
+    };
     r.k = k;
     r.len = k + 1;
+}
+
+/// Before an adapted round alone: its rows' routing logged (spec_sel).
+fn selBegin(r: *Round, st: *engine.State) void {
+    const sl = r.sel orelse return;
+    sl.begin(st, r.prev, r.toks[0], r.toks[1..r.len], r.alt[0..r.alt_n], r.guess);
+}
+
+fn selEnd(s: *Scheduler, t: *Ticket) void {
+    const r = t.rd.?;
+    const sl = r.sel orelse return;
+    r.distinct = sl.end(&s.sessionOf(t.slot).spec_depth);
 }
 
 /// The device trunk: streams with a VRAM slot together, then each other one alone, each
@@ -291,6 +328,8 @@ fn solo(s: *Scheduler, b: *batch_dev.BatchDev, t: *Ticket) !void {
     const r = t.rd.?;
     const st = &s.sessionOf(t.slot).st;
     const fed = streamFed(&.{t});
+    selBegin(r, st);
+    defer selEnd(s, t);
     if (r.len > 1 and r.alt_n > 0) { // two branches
         const la = r.len;
         const lb = r.alt_n + 1;
@@ -326,6 +365,8 @@ fn hostRound(s: *Scheduler, t: *Ticket) !void {
     const W = m.cfg.hidden_size * m.cfg.hc_count;
     const r = t.rd.?;
     const st = &s.sessionOf(t.slot).st;
+    selBegin(r, st);
+    defer selEnd(s, t);
     if (r.len > 1) try saveHost(s, r, st);
     defer st.gdn_round = null;
     const fed = streamFed(&.{t});
@@ -403,7 +444,9 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         s.trees += 1;
         if (rows.len > 0 and rows.ptr != st.streams.ptr) rows = rows[bo * W ..];
         path = r.toks[0..consumed];
-        if (r.opts.?.alt.?.observe) |ob| ob(r.opts.?.alt.?.ctx, leading(r.alt[0..r.alt_n], r.toks[1..consumed]), r.alt_n);
+        const alt_ok = leading(r.alt[0..r.alt_n], r.toks[1..consumed]);
+        if (r.opts.?.alt.?.observe) |ob| ob(r.opts.?.alt.?.ctx, alt_ok, r.alt_n);
+        if (r.adapted) ss.spec_depth.observeAlt(alt_ok, r.alt_n);
     } else if (r.len > 1) {
         if (s.bd) |*b| {
             if (r.batched) try b.keep(m, st, path, consumed) else try b.soloKeep(m, st, 0, path, consumed);
@@ -418,11 +461,11 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         defer s.drafts.leave(t.slot, saved);
         if (o.drafter.accept) |accept| accept(o.drafter.ctx, path[0..consumed], rows[0 .. consumed * W]);
         // (the head's feed counts in the round's time)
-        if (r.adapted and !r.batched) ss.spec_depth.timed(r.len + if (r.alt_n > 0) r.alt_n + 1 else 0, Gpu.now() - r.t0, r.draft_ns, r.proposed);
-        if (r.proposed > 0) {
-            const own = leading(r.own[0..@min(r.proposed, r.k)], path[1..consumed]);
-            if (o.drafter.observe) |ob| ob(o.drafter.ctx, own, r.proposed);
-            if (r.adapted) ss.spec_depth.observe(own, r.proposed) else r.score(own, r.proposed);
+        if (r.adapted and !r.batched) ss.spec_depth.timed(r.len + if (r.alt_n > 0) r.alt_n + 1 else 0, Gpu.now() - r.t0, r.draft_ns, r.proposed, r.distinct);
+        if (r.drafted > 0) {
+            const own = leading(r.own[0..@min(r.drafted, r.k)], path[1..consumed]);
+            if (o.drafter.observe) |ob| ob(o.drafter.ctx, own, r.drafted);
+            if (r.adapted) ss.spec_depth.observe(own, r.drafted) else r.score(own, r.drafted);
             s.drafted += r.proposed;
             s.accepted += own;
         }

@@ -100,6 +100,7 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
         return cnt;
     }
     moe.routeBatch(c, li, &ch.mb, n);
+    if (st.routes) |g| g.put(li, n, ch.mb.sel, k);
     if (d.dfr) |f| try defer_rows.split(f, m, st, li, p == .resident, &ch.mb, n); // weight 0
     // each row's hits ([count | slots]) and their weights; a hit leaves the CPU's share
     const T = rx.host[0 .. n * (1 + mh)];

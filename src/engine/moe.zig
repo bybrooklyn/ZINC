@@ -91,6 +91,7 @@ pub fn routeSel(c: *const Config, st: *State, li: usize, logits: []const f32) us
     var sel = st.moe_sel[0..top_k];
     var wts = st.moe_w[0..top_k];
     route(c, logits, sel, wts);
+    if (st.routes) |g| g.put(li, 1, sel, top_k);
 
     if (st.trace) |tr| {
         if (tr.router) |r| {
@@ -293,6 +294,7 @@ pub fn sortSlots(b: *const Batch, ns: usize, E: usize) void {
 pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
     const router_start = st.decodeNow();
     routeBatch(c, li, b, n);
+    if (st.routes) |g| g.put(li, n, b.sel, c.top_k);
     st.timeDecode(.shared_router, router_start);
     batchChosen(c, st, m, li, b, n, x, out);
 }

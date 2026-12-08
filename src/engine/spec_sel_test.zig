@@ -1,0 +1,117 @@
+//! Drafts chosen by expert cost (spec_sel) change only which drafts a round verifies:
+//! greedy output stays plain decoding's bit for bit, sampled output keeps its distribution.
+const std = @import("std");
+const testing = std.testing;
+const model_zig = @import("model.zig");
+const testdata = @import("testdata.zig");
+const Session = @import("session.zig").Session;
+const spec_sel = @import("spec_sel.zig");
+const sampler = @import("../tok/sampler.zig");
+
+/// Drafts a known continuation: right, off by one after two, or random.
+const Drafter = struct {
+    cont: []const u32,
+    plen: usize,
+    vocab: u32,
+    mode: enum { right, partial, random },
+    rng: std.Random.DefaultPrng = .init(5),
+
+    fn propose(ctx: *anyopaque, history: []const u32, out: []u32) usize {
+        const d: *Drafter = @ptrCast(@alignCast(ctx));
+        const at = @min(history.len - d.plen, d.cont.len);
+        const n = @min(out.len, d.cont.len - at);
+        for (out[0..n], d.cont[at..][0..n], 0..) |*o, want, i| o.* = switch (d.mode) {
+            .right => want,
+            .partial => if (i < 2) want else (want + 1) % d.vocab,
+            .random => d.rng.random().uintLessThan(u32, d.vocab),
+        };
+        return n;
+    }
+};
+
+/// Rows cheap and drafts likely, so rounds draft deep from the start.
+fn eager(s: *Session) void {
+    for (&s.spec_depth.ms, 0..) |*m, n| m.* = 10 + 0.01 * @as(f64, @floatFromInt(n));
+    @memset(&s.spec_depth.p, 0.9);
+    @memset(&s.spec_depth.seen, 2);
+}
+
+test "drafts chosen by expert cost, or at random, leave greedy output unchanged" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    const want = try plain.generate(gpa, &prompt, 40, null, .{});
+    defer gpa.free(want);
+    var prng = std.Random.DefaultPrng.init(77);
+    defer spec_sel.chaos = null;
+    for ([_]bool{ false, true }) |random_pick| {
+        spec_sel.chaos = if (random_pick) prng.random() else null;
+        for ([_]@FieldType(Drafter, "mode"){ .right, .partial, .random }) |mode| {
+            var s = try Session.init(gpa, &model, null);
+            defer s.deinit();
+            var d: Drafter = .{ .cont = want, .plen = prompt.len, .vocab = @intCast(model.cfg.vocab_size), .mode = mode };
+            s.speculative = .{ .drafter = .{ .ctx = &d, .propose = Drafter.propose }, .max_draft = 4, .adapt = true };
+            eager(&s);
+            const got = try s.generate(gpa, &prompt, 40, null, .{});
+            defer gpa.free(got);
+            try testing.expectEqualSlices(u32, want, got);
+            try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+            try testing.expectEqual(plain.st.pos, s.st.pos);
+            const sel = s.spec_sel.?;
+            try testing.expect(sel.rounds > 0 and s.spec_stats.drafted > 0);
+            if (random_pick) try testing.expect(sel.trimmed > 0);
+            // the rows' routing was learned: the prompt's last token has a guess
+            try testing.expect(sel.table.get(prompt[prompt.len - 1]) != null or sel.table.get(want[0]) != null);
+            if (mode == .right) try testing.expect(s.spec_stats.accepted > 0);
+        }
+    }
+}
+
+test "drafts chosen at random keep the sampled distribution" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    const params: sampler.SampleParams = .{ .temperature = 1.0, .top_k = 3 };
+    var greedy = try Session.init(gpa, &model, null);
+    defer greedy.deinit();
+    const cont = try greedy.generate(gpa, &prompt, 4, null, .{});
+    defer gpa.free(cont);
+    var prng = std.Random.DefaultPrng.init(78);
+    defer spec_sel.chaos = null;
+    const V = model.cfg.vocab_size;
+    const trials = 1500;
+    // counts of (second, third) token pairs, plain against speculative
+    var counts = try gpa.alloc(u32, 2 * V * V);
+    defer gpa.free(counts);
+    @memset(counts, 0);
+    for (0..2) |side| for (0..trials) |i| {
+        var s = try Session.init(gpa, &model, null);
+        defer s.deinit();
+        s.prng = .init(1000 + i + side * trials);
+        var d: Drafter = .{ .cont = cont, .plen = prompt.len, .vocab = @intCast(V), .mode = .right };
+        if (side == 1) {
+            spec_sel.chaos = prng.random();
+            s.speculative = .{ .drafter = .{ .ctx = &d, .propose = Drafter.propose }, .max_draft = 3, .adapt = true };
+            eager(&s);
+        }
+        const got = try s.generate(gpa, &prompt, 3, null, params);
+        defer gpa.free(got);
+        if (got.len == 3) counts[side * V * V + got[1] * V + got[2]] += 1;
+    };
+    var seen: u32 = 0;
+    for (counts[0 .. V * V], counts[V * V ..]) |a, b| {
+        seen += a;
+        try testing.expect(@max(a, b) - @min(a, b) <= trials / 20);
+    }
+    try testing.expect(seen > trials * 9 / 10);
+}

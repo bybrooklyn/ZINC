@@ -380,6 +380,7 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
     }
     // hits leave the CPU's share (weight 0 there) for the cache; misses may fill it
     moe.routeBatch(c, li, &mb, n);
+    if (st0.routes) |g| g.put(li, n, mb.sel, k); // (a stream alone logs: spec_sel)
     if (d.dfr) |f| try defer_rows.split(f, m, st0, li, res, &mb, n); // deferred: weight 0
     const x = xc.?;
     const mh = xcache.max_hits;

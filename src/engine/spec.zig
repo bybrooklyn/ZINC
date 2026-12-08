@@ -51,31 +51,98 @@ pub fn treeAt(temperature: f32) bool {
 /// dropped: graphs record then); picks the depth with the most tokens a second (spec_cost),
 /// 0 when plain steps win. Plain steps come first, until one is timed, and every 64th round
 /// after; every 8th goes one deeper than the best, so the next position's acceptance stays
-/// known. Sizes not timed yet take the cost model's shape through the closest timed one.
+/// known (probe). Sizes not timed yet take the cost model's shape through the closest timed
+/// one. For spec_pick: the second branch's acceptance, each size's distinct CPU experts,
+/// the ms of one (fit to rounds' deviations from their size's mean), guess calibration.
 pub const Depth = struct {
     pub const max = 8;
+    pub const sizes = 2 * max + 3; // rows of a two-branch round, + 1
     p: [max]f64 = @splat(0.5),
-    ms: [max + 2]f64 = @splat(0), // [rows], 0: not timed yet
-    seen: [max + 2]u8 = @splat(0),
+    pb: [max]f64 = @splat(0.5),
+    ms: [sizes]f64 = @splat(0), // [rows], 0: not timed yet
+    dist: [sizes]f64 = @splat(-1), // [rows] distinct CPU experts, -1: not known
+    seen: [sizes]u8 = @splat(0),
     draft_ms: f64 = 0,
     rounds: u64 = 0,
     /// A proposal's time does not grow with its depth (a block drafter): draft_ms is a
     /// proposal's, not a draft's.
     fixed_draft: bool = false,
+    probe: bool = false, // the last pick went one deeper
+    fit_rd: f64 = 0, // decayed sums: ms deviation x distinct deviation, distinct deviation^2
+    fit_dd: f64 = 0,
+    guessed: f64 = 0, // decayed sums of spec_pick's guesses and the distinct that came
+    got: f64 = 0,
+
+    // zn bench round's rig at 40 layers, 20% of expert uses from VRAM
+    const shape: cost.Costs = .{ .trunk_ms = 11.7, .row_ms = 1.5, .expert_ms = 0.028, .vram = 0.2 };
 
     pub fn observe(d: *Depth, accepted: usize, drafted: usize) void {
+        update(&d.p, accepted, drafted);
+    }
+
+    /// A two-branch round's second branch, `drafted` of its drafts verified.
+    pub fn observeAlt(d: *Depth, accepted: usize, drafted: usize) void {
+        update(&d.pb, accepted, drafted);
+    }
+
+    fn update(p: *[max]f64, accepted: usize, drafted: usize) void {
         for (0..@min(drafted, max, accepted + 1)) |i| {
             const hit: f64 = @floatFromInt(@intFromBool(i < accepted));
-            d.p[i] += 0.15 * (hit - d.p[i]);
+            p[i] += 0.15 * (hit - p[i]);
         }
     }
 
-    /// A round of `rows` took ns, its drafts draft_ns.
-    pub fn timed(d: *Depth, rows: usize, ns: u64, draft_ns: u64, drafted: usize) void {
+    /// A round of `rows` took ns, its drafts draft_ns; distinct: CPU experts read, if known.
+    pub fn timed(d: *Depth, rows: usize, ns: u64, draft_ns: u64, drafted: usize, distinct: ?usize) void {
         if (rows == 0 or rows >= d.ms.len) return;
         if (drafted > 0) ema(&d.draft_ms, @as(f64, @floatFromInt(draft_ns)) / 1e6 / @as(f64, @floatFromInt(if (d.fixed_draft) 1 else drafted)));
         d.seen[rows] +|= 1;
-        if (d.seen[rows] > 1) ema(&d.ms[rows], @as(f64, @floatFromInt(ns)) / 1e6);
+        if (d.seen[rows] <= 1) return;
+        const ms = @as(f64, @floatFromInt(ns)) / 1e6;
+        if (distinct) |n| {
+            const x: f64 = @floatFromInt(n);
+            if (d.seen[rows] > 2 and d.dist[rows] >= 0) {
+                const dx = x - d.dist[rows];
+                d.fit_rd = 0.98 * d.fit_rd + (ms - d.ms[rows]) * dx;
+                d.fit_dd = 0.98 * d.fit_dd + dx * dx;
+            }
+            d.dist[rows] = if (d.dist[rows] < 0) x else d.dist[rows] + 0.2 * (x - d.dist[rows]);
+        }
+        ema(&d.ms[rows], ms);
+    }
+
+    /// spec_pick guessed `guess` distinct experts for a round that read `got`.
+    pub fn calibrate(d: *Depth, guess: f64, got: usize) void {
+        d.guessed = 0.9 * d.guessed + guess;
+        d.got = 0.9 * d.got + @as(f64, @floatFromInt(got));
+    }
+
+    pub fn ratio(d: *const Depth) f64 {
+        if (d.guessed < 1) return 1;
+        return std.math.clamp(d.got / d.guessed, 0.25, 4);
+    }
+
+    /// ms of one CPU expert: the fit, pulled toward the shape's (2000 expert^2 of weight).
+    pub fn expertMs(d: *const Depth) f64 {
+        const w0 = 2000;
+        const e0 = shape.expert_ms;
+        return std.math.clamp((d.fit_rd + w0 * e0) / (d.fit_dd + w0), e0 / 4, e0 * 4);
+    }
+
+    fn distAt(d: *const Depth, n: usize) f64 {
+        var near: usize = 0;
+        for (1..d.dist.len) |i| if (d.dist[i] >= 0 and (near == 0 or absDiff(i, n) < absDiff(near, n))) {
+            near = i;
+        };
+        const f: f64 = @floatFromInt(n);
+        if (near == 0) return shape.layers * (1 - shape.vram) * shape.distinct(f);
+        return d.dist[near] * shape.distinct(f) / shape.distinct(@floatFromInt(near));
+    }
+
+    /// ms of a round of n rows less its routed experts (at least a quarter of it).
+    pub fn baseMs(d: *const Depth, n: usize) f64 {
+        const all = d.roundMs(n);
+        return @max(all / 4, all - d.expertMs() * d.distAt(n));
     }
 
     fn ema(x: *f64, v: f64) void {
@@ -84,8 +151,6 @@ pub const Depth = struct {
 
     pub fn roundMs(d: *const Depth, n: usize) f64 {
         if (d.ms[n] > 0) return d.ms[n];
-        // zn bench round's rig at 40 layers, 20% of expert uses from VRAM
-        const shape: cost.Costs = .{ .trunk_ms = 11.7, .row_ms = 1.5, .expert_ms = 0.028, .vram = 0.2 };
         var near: usize = 0; // the closest timed size
         for (1..d.ms.len) |i| if (d.ms[i] > 0 and (near == 0 or absDiff(i, n) < absDiff(near, n))) {
             near = i;
@@ -101,6 +166,7 @@ pub const Depth = struct {
     pub fn pick(d: *Depth, most: usize) usize {
         const top = @min(most, max);
         d.rounds += 1;
+        d.probe = false;
         if (d.ms[1] == 0 or d.rounds % 64 == 0) return 0; // a plain step's time first
         var k: usize = 0;
         var best: f64 = 1 / d.roundMs(1);
@@ -112,7 +178,10 @@ pub const Depth = struct {
                 k = i;
             }
         }
-        if (d.rounds % 8 == 0) return @min(top, k + 1);
+        if (d.rounds % 8 == 0 and k < top) {
+            d.probe = true;
+            return k + 1;
+        }
         return k;
     }
 
@@ -129,7 +198,7 @@ const cost = @import("spec_cost.zig");
 test "Depth: plain steps first; deep while drafts hold, plain once they miss, back after" {
     var d: Depth = .{};
     try std.testing.expectEqual(0, d.pick(8)); // nothing timed
-    for (0..2) |_| for (1..10) |n| d.timed(n, (10 + n) * std.time.ns_per_ms, 0, 0); // cheap rows
+    for (0..2) |_| for (1..10) |n| d.timed(n, (10 + n) * std.time.ns_per_ms, 0, 0, null); // cheap rows
     for (0..60) |_| {
         const k = d.pick(8);
         d.observe(k, k); // every draft holds
@@ -147,7 +216,7 @@ test "Depth: plain steps first; deep while drafts hold, plain once they miss, ba
     try std.testing.expect(d.usual(16) >= 4);
     // dear rows: shallower
     var e: Depth = .{};
-    for (0..2) |_| for (1..10) |n| e.timed(n, 10 * n * std.time.ns_per_ms, 0, 0);
+    for (0..2) |_| for (1..10) |n| e.timed(n, 10 * n * std.time.ns_per_ms, 0, 0, null);
     @memset(&e.p, 0.7);
     try std.testing.expect(e.usual(16) <= 1);
 }

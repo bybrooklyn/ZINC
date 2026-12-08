@@ -16,6 +16,7 @@ const prefix_cache = @import("prefix_cache.zig");
 const PrefixCache = prefix_cache.Cache;
 const kv_room = @import("kv_room.zig");
 const ConvStore = @import("conv_store.zig").Store;
+const spec_sel = @import("spec_sel.zig");
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -79,6 +80,8 @@ pub const Session = struct {
     lookup: ?spec.Lookup = null,
     spec_stats: spec.Stats = .{},
     spec_depth: spec.Depth = .{}, // the conversation's (Options.adapt)
+    spec_sel: ?*spec_sel.Sel = null, // drafts chosen by expert cost (with adapt)
+    spec_sel_tried: bool = false,
     /// CLI-only timing, enabled after the initial sample.
     decode_profile: ?*model_zig.DecodeProfile = null,
     prefix_reuses: u64 = 0,
@@ -135,8 +138,10 @@ pub const Session = struct {
         if (self.gdn_rd) |*r| r.deinit();
         self.snap_tokens.deinit(self.gpa);
         if (self.lookup) |*lookup| lookup.deinit();
+        if (self.spec_sel) |s| s.destroy();
         self.history.deinit(self.gpa);
         self.img_hashes.deinit(self.gpa);
+        self.st.routes = null;
         self.st.deinit();
     }
 
@@ -637,7 +642,7 @@ pub const Session = struct {
             // prefix and sample the next token from the corresponding row.
             var k: usize = 0;
             while (k < proposed and out[k] < V) : (k += 1) {}
-            const own = own_buf[0..k]; // the first drafter's drafts, for its own score
+            var own = own_buf[0..k]; // the first drafter's drafts, for its own score
             @memcpy(own, out[0..k]);
             // a branch that is a prefix of the other adds nothing; one alone is a chain
             var alt: []const u32 = alt_out[0..alt_n];
@@ -647,18 +652,41 @@ pub const Session = struct {
                 k = alt.len;
                 alt = &.{};
             }
+            // drafts priced by the experts they add (spec_pick): fewer, or the second alone
+            var drafted = proposed; // the first drafter's drafts verified (its score's count)
+            const sel = if (options.adapt and forced.len == 0 and self.constraint == null) self.specSel() else null;
+            const prev = if (history_len > 0) self.history.items[history_len - 1] else last;
+            if (sel) |s| {
+                const a = s.apply(&self.spec_depth, &self.st, prev, last, out, k, alt, own);
+                k = a.k;
+                alt = alt[0..a.kb];
+                if (a.own < own.len) {
+                    own = own[0..a.own];
+                    drafted = a.own;
+                }
+                s.begin(&self.st, prev, last, out[0..k], alt, a.guess);
+            }
+            const alt_v = spec_sel.altVerified(alt_out[0..alt_n], alt.len, out[0..k]);
             tokens[0] = last;
             const verify_start = Gpu.now();
-            const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot, alt, nodes);
+            const round = self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot, alt, nodes) catch |e| {
+                if (sel) |s| s.log.on = false;
+                return e;
+            };
+            const verify_ns = Gpu.now() - verify_start;
             // two branches that went as one (no mirror, no room): the mix stops planning trees
             if (options.mix) |mx| if (k > 0 and alt.len > 0 and !round.tree) mx.treeFailed();
+            const distinct = if (sel) |s| s.end(&self.spec_depth) else null;
             // a round's rows as verified (drafts dropped for want of room: a plain step)
             const rows_n = if (!round.verified_draft) 1 else if (round.tree) k + alt.len + 2 else k + 1;
-            const verify_ns = Gpu.now() - verify_start;
             // each drafter scored by how many of its own drafts lead what came out
             const emitted = tokens[1 .. round.consumed + 1];
             const own_accepted = leading(own, emitted);
-            if (alt_n > 0) if (options.alt.?.observe) |observe| observe(options.alt.?.ctx, leading(alt_out[0..alt_n], emitted), alt_n);
+            if (alt_v > 0) {
+                const alt_accepted = leading(alt_out[0..alt_v], emitted);
+                if (options.alt.?.observe) |observe| observe(options.alt.?.ctx, alt_accepted, alt_v);
+                if (options.adapt and round.verified_draft) self.spec_depth.observeAlt(alt_accepted, alt_v);
+            }
             // All output IDs from one verification round become available together.
             const generated_at = if (self.generation_usage != null) self.generationNow() else 0;
             self.history.appendSliceAssumeCapacity(tokens[0..round.consumed]);
@@ -669,7 +697,7 @@ pub const Session = struct {
                 _ = clock.stop(self);
             }
             // the head's feed is part of a round's time (plain rounds feed it too)
-            if (options.adapt) self.spec_depth.timed(rows_n, verify_ns + (Gpu.now() - feed_start), draft_ns, proposed);
+            if (options.adapt) self.spec_depth.timed(rows_n, verify_ns + (Gpu.now() - feed_start), draft_ns, proposed, distinct);
             if (self.st.decode_profile) |profile| {
                 const timing = if (round.verified_draft) &self.spec_stats.draft else &self.spec_stats.no_draft;
                 timing.total_ns += self.decodeElapsed(round_start);
@@ -682,10 +710,10 @@ pub const Session = struct {
             self.spec_stats.rounds += 1;
             self.spec_stats.drafted += proposed;
             self.spec_stats.accepted += own_accepted;
-            if (proposed > 0) {
-                if (d.observe) |observe| observe(d.ctx, own_accepted, proposed);
+            if (drafted > 0) {
+                if (d.observe) |observe| observe(d.ctx, own_accepted, drafted);
                 // a grammar's forced run holds by construction: not the drafter's to score
-                if (!options.adapt) gate.score(options, own_accepted, proposed) else if (round.verified_draft and forced.len == 0) self.spec_depth.observe(own_accepted, proposed);
+                if (!options.adapt) gate.score(options, own_accepted, drafted) else if (round.verified_draft and forced.len == 0) self.spec_depth.observe(own_accepted, drafted);
             }
             if (self.generation_usage) |usage| usage.work_ns += self.generationNow() - work_start;
             for (tokens[1 .. round.consumed + 1]) |token| {
@@ -702,6 +730,12 @@ pub const Session = struct {
             }
         }
         return produced;
+    }
+
+    pub fn specSel(self: *Session) ?*spec_sel.Sel {
+        if (!self.spec_sel_tried) self.spec_sel = spec_sel.Sel.create(self.gpa, self.model);
+        self.spec_sel_tried = true;
+        return self.spec_sel;
     }
 
     /// How many of drafts lead `emitted` (the round's tokens after its root).
