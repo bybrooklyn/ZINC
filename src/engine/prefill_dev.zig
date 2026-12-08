@@ -168,10 +168,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const ahead = st.pf_ahead;
     const pfa = if (st.kv_f32 or st.kv_codec != .bf16 or tokens.len + ahead < PfAttn.min_tokens) null else PfAttn.take(&d.pfa, st.allocator, gpu, c, st, st.layers, st.pos, st.pos + tokens.len + ahead, @min(tokens.len, per)) catch null;
     // kept for the prompt's next slice, else its VRAM back to decode
-    defer if (ahead == 0 or pfa == null) if (d.pfa) |x| {
-        x.deinit();
-        d.pfa = null;
-    };
+    defer if (ahead == 0 or pfa == null) dropKept(st);
+    errdefer dropKept(st);
     const pq = try arena.allocator().alloc(f32, 2 * @min(tokens.len, per) * q_dim);
     const psel = try arena.allocator().alloc(u32, @min(tokens.len, per) * (c.idx_budget / @max(1, c.idx_group)));
     const xp = streamer(m, st, d, @min(tokens.len, per));
@@ -281,6 +279,15 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const t_fin = ttft.now();
     defer ttft.add(.finish, t_fin);
     try d.pull(st);
+}
+
+/// Free attention's device K/V kept for st's next slice (a prompt cut short).
+pub fn dropKept(st: *const State) void {
+    const d = st.trunk orelse return;
+    const x = d.pfa orelse return;
+    if (x.owner != @as(*const anyopaque, st)) return;
+    x.deinit();
+    d.pfa = null;
 }
 
 /// Prefill's inner timers at a point, for ZINC_TTFT_PROF's breakdown.

@@ -441,6 +441,7 @@ pub const Scheduler = struct {
     }
 
     fn retire(s: *Scheduler, t: *Ticket) void {
+        @import("../engine/prefill_dev.zig").dropKept(&s.sessionOf(t.slot).st); // a prompt cut short
         for (s.active.items, 0..) |x, i| if (x == t) {
             _ = s.active.orderedRemove(i);
             break;
