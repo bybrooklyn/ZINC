@@ -116,7 +116,7 @@ fn hotCold(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
     }
     var top: f32 = 0;
     for (perm[0 .. E / 4]) |e| top += p[e] / sum;
-    try out.print("  skewed routing (busiest quarter {d:.0}% of choices), auto share; tokens, experts routed, then eg, tok/s and MB copied a layer: id order, hottest first by the chunk before, the faster a layer (auto), auto with skip:\n", .{100 * top});
+    try out.print("  skewed routing (busiest quarter {d:.0}% of choices), auto share; tokens, experts routed, then eg, tok/s, MB copied a layer and the CPU measured over modelled: id order, hottest first by the chunk before, the faster a layer (auto), auto with skip:\n", .{100 * top});
     for ([_]usize{ N / 4, N / 2, N }) |n| {
         const b = try skewed(r.gpa, rnd, n, &p);
         const trunk = t512 * @as(f64, @floatFromInt(n)) / 512;
@@ -139,7 +139,7 @@ fn hotCold(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
             const c0 = x.copied;
             for (0..3) |_| best = @min(best, try chunkMs(r, x, &b, n, trunk));
             const mb = @as(f64, @floatFromInt(x.copied - c0)) / 3e6 / L;
-            try out.print("  {d:>3} {d:>7.0} {d:>4.0}", .{ x.eg, tps(n, best), mb });
+            try out.print("  {d:>3} {d:>7.0} {d:>4.0} k{d:.2}", .{ x.eg, tps(n, best), mb, x.cpu_k });
         }
         try out.writeAll("\n");
         try out.flush();
@@ -229,7 +229,11 @@ fn chunkMs(r: *Rig, x: *xpf.XPf, b: *const moe.Batch, n: usize, trunk: f64) !f64
     for (0..L) |li| {
         try sleep(r.io, trunk);
         try x.launch(li, b, n, r.xd);
-        if (x.eg < E) r.cpu.runIds(r.pool, r.layers[li].?, b, x.cpuIds(li));
+        if (x.eg < E) {
+            const t1 = Gpu.now();
+            r.cpu.runIds(r.pool, r.layers[li].?, b, x.cpuIds(li));
+            x.noteCpu(li, b, ms(t1));
+        }
         try x.finish(n, r.yd, x.eg < E);
         try B.syncStream(r.gpu.stream);
     }

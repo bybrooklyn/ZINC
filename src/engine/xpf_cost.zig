@@ -119,6 +119,18 @@ pub fn runsSkip(ids: []const u16, m: []const f32, early: usize, eg: usize, pe: u
     return r;
 }
 
+/// The model's us for the CPU's kernels over experts `ids` with slots start[e + 1] - start[e]
+/// (the trips up and down not included: noteCpu times the kernels alone).
+pub fn cpuUs(c: Cost, s: Shape, start: []const u32, ids: []const u16) f64 {
+    const read = c.read_us * @as(f64, @floatFromInt(s.expert_bytes)) / 1359872;
+    var us: f64 = 0;
+    for (ids) |e| {
+        const sl: f64 = @floatFromInt(start[e + 1] - start[e]);
+        if (sl > 0) us += @max(sl * c.slot_us * s.work, read);
+    }
+    return us;
+}
+
 /// Copy runs when the first eg of `rank` stream in ascending id, pieces of pe.
 pub fn runsOf(rank: []const u16, eg: usize, pe: usize) usize {
     var on: [1024]bool = undefined;

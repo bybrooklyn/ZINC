@@ -106,6 +106,7 @@ pub const XPf = struct {
     pst: []u32 = &.{}, // [E + 1] a launch's places' first slots in its order
     segs: []Seg = &.{}, // a piece's copies (4 a run of adjacent experts)
     cost: xcost.Cost = .{},
+    cpu_k: f64 = 1, // the CPU share's measured time over the model's (noteCpu), on its rates
     pe: usize, // experts a piece
     ppl: usize, // pieces a layer
     R: usize, // ring slots
@@ -453,11 +454,27 @@ pub const XPf = struct {
     fn decide(x: *XPf, ix: usize, n: usize) void {
         const o = ix * x.E;
         const s = x.shape();
-        x.ranked[ix] = xcost.layerBest(x.cost, s, x.hsc[o..][0..x.E], x.rank[o..][0..x.E], n, x.eg, x.pe, x.order).hot;
+        x.ranked[ix] = xcost.layerBest(x.rates(), s, x.hsc[o..][0..x.E], x.rank[o..][0..x.E], n, x.eg, x.pe, x.order).hot;
         const t: ?f64 = if (x.tr[ix] > 0) x.tr[ix] * @as(f64, @floatFromInt(n)) else null;
         const j = if (!x.skip) x.ppl else if (x.early) |e| std.math.clamp(@as(usize, e), 1, x.ppl) else xcost.earlyPieces(x.cost, s, n, x.eg, x.pe, t);
         x.je[ix] = @intCast(j);
         x.place(ix);
+    }
+
+    /// The cost model's rates, the CPU's scaled by its measured time.
+    fn rates(x: *const XPf) xcost.Cost {
+        var c = x.cost;
+        c.slot_us *= x.cpu_k;
+        c.read_us *= x.cpu_k;
+        return c;
+    }
+
+    /// The caller's CPU share of model layer li (cpuIds) took ms: it moves cpu_k a tenth of
+    /// the way to measured over modelled, so the split follows this machine and its load.
+    pub fn noteCpu(x: *XPf, li: usize, b: *const moe.Batch, ms: f64) void {
+        const us = xcost.cpuUs(x.cost, x.shape(), b.start, x.cpuIds(li));
+        if (us < 200) return; // too little to judge
+        x.cpu_k = 0.9 * x.cpu_k + 0.1 * std.math.clamp(ms * 1e3 / us, 0.25, 4);
     }
 
     fn shape(x: *const XPf) xcost.Shape {
@@ -487,10 +504,11 @@ pub const XPf = struct {
         const one = x.hsc.len == 0;
         const sc = if (one) u[0..x.E] else x.hsc;
         const rk = if (one) id[0..x.E] else x.rank;
-        const eg = xcost.pick(x.cost, s, sc, rk, n, x.pe, x.order);
+        const c = x.rates();
+        const eg = xcost.pick(c, s, sc, rk, n, x.pe, x.order);
         if (eg == x.eg or x.eg == 0 or x.eg > x.E) return eg;
-        const t = xcost.total(x.cost, s, sc, rk, n, eg, x.pe, x.order);
-        return if (t < 0.98 * xcost.total(x.cost, s, sc, rk, n, x.eg, x.pe, x.order)) eg else x.eg;
+        const t = xcost.total(c, s, sc, rk, n, eg, x.pe, x.order);
+        return if (t < 0.98 * xcost.total(c, s, sc, rk, n, x.eg, x.pe, x.order)) eg else x.eg;
     }
 
     /// Make piece (layer ix, 0) the next to compute, and keep the ring's copies going.
