@@ -18,21 +18,13 @@ const walk = (d: string): string[] =>
 const ALIASES: [RegExp, string][] = [
 	[/^@ggml-org\/llama-ui\/ui\/(.+)$/, `${lib}/components/ui/$1/index.ts`],
 	[/^@ggml-org\/llama-ui\/app\/(.+)$/, `${lib}/components/app/$1/index.ts`],
-	[/^@ggml-org\/llama-ui\/models$/, `${lib}/components/models/index.ts`],
 	[/^@ggml-org\/llama-ui\/constants$/, `${lib}/constants/index.ts`],
 	[/^@ggml-org\/llama-ui\/enums$/, `${lib}/enums/index.ts`],
 	[/^@ggml-org\/llama-ui\/code$/, `${lib}/utils/index.ts`],
 	[/^@ggml-org\/llama-ui\/utils$/, `${lib}/components/ui/utils.ts`],
-	[/^@ggml-org\/llama-ui\/voice$/, `${lib}/components/voice/index.ts`],
 	[/^@ggml-org\/llama-ui\/(theme|tokens|fonts|surfaces)\.css$/, `${lib}/styles/$1.css`],
 	[/^@ggml-org\/llama-ui\/styles\/(.+)$/, `${lib}/styles/$1`],
 	[/^@ggml-org\/llama-ui$/, `${lib}/index.ts`],
-	[/^@ggml-org\/llama-voice\/svelte$/, `${ui}/lib/voice/src/svelte/index.ts`],
-	[/^@ggml-org\/llama-voice$/, `${ui}/lib/voice/src/index.ts`],
-	[/^@ggml-org\/llama-huggingface\/svelte$/, `${ui}/lib/huggingface/src/svelte/index.ts`],
-	[/^@ggml-org\/llama-huggingface$/, `${ui}/lib/huggingface/src/index.ts`],
-	[/^@ggml-org\/llama-harness\/trace$/, `${ui}/lib/harness/src/trace/index.ts`],
-	[/^@ggml-org\/llama-harness$/, `${ui}/lib/harness/src/index.ts`]
 ];
 
 function resolveSpec(spec: string, from: string): string | null {
