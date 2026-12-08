@@ -149,3 +149,25 @@ test "governor: idle experts unlock under pressure and lock again on a request" 
     try t.expect(g.xl.?.locked.load(.monotonic));
     g.leave();
 }
+
+test "governor: a cgroup floor is lowered when idle under pressure, set again on a request" {
+    var f: Fake = .{ .tmp = undefined };
+    try f.init();
+    defer f.tmp.cleanup();
+    for ([_][]const u8{ "memory.min", "memory.low" }) |n| {
+        var b: [64]u8 = undefined;
+        try f.tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.bufPrint(&b, "sys/fs/cgroup/app.scope/{s}", .{n}), .data = "5000\n" });
+    }
+    const cg = @import("../sys/cgroup.zig").Cg.self(f.root).?;
+    var buf: [4096]u8 = undefined;
+    var g = gov.Governor.init(t.io, .{ .experts = &buf, .floor_cg = cg, .floor = 5000, .root = f.root });
+    defer g.deinit();
+    g.cfg.idle_unlock_ms = 0;
+    try f.set(3, 6);
+    g.tick(false, 3000);
+    try t.expect(!g.xl.?.locked.load(.monotonic));
+    try t.expectEqual(@as(u64, 0), cg.floor());
+    g.enter();
+    try t.expectEqual(@as(u64, 5000), cg.floor());
+    g.leave();
+}

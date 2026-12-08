@@ -1,13 +1,19 @@
 //! The experts' lock while serve idles (docs/26 §5.1 item 5): munlock gives the pages back
 //! to the kernel to reclaim if it must; relock is mlock2 ONFAULT (it faults nothing) plus a
 //! background WILLNEED so evicted pages start coming back before the experts are read.
+//! Under a cgroup floor instead of a lock, unlock lowers memory.min/low to 0 and relock
+//! sets them back.
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const prio = @import("prio.zig");
+const Cg = @import("../sys/cgroup.zig").Cg;
 
 pub const XLock = struct {
     bytes: []const u8,
+    /// The floored cgroup and its floor (null: an mlock).
+    cg: ?Cg = null,
+    floor: u64 = 0,
     locked: std.atomic.Value(bool) = .init(true),
     unlocks: u64 = 0,
     relocks: u64 = 0,
@@ -15,7 +21,7 @@ pub const XLock = struct {
 
     pub fn unlock(x: *XLock) bool {
         if (!x.locked.load(.acquire)) return true;
-        if (!munlock(x.bytes)) return false;
+        if (!(if (x.cg) |*g| g.setFloor(0) else munlock(x.bytes))) return false;
         x.locked.store(false, .release);
         x.unlocks += 1;
         return true;
@@ -25,7 +31,7 @@ pub const XLock = struct {
     /// pressure: read-ahead then evicts other pages, docs/21).
     pub fn relock(x: *XLock, prefetch: bool) bool {
         if (x.locked.load(.acquire)) return true;
-        if (!lockOnFault(x.bytes)) return false;
+        if (!(if (x.cg) |*g| g.setFloor(x.floor) else lockOnFault(x.bytes))) return false;
         x.locked.store(true, .release);
         x.relocks += 1;
         if (prefetch) x.startWarm();

@@ -425,6 +425,7 @@ fn countMcp(reg: *const tools.tool.Registry) usize {
     return n;
 }
 
+/// The memory governor over the PLE row caches, the slots and the experts if locked or floored.
 fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions: *slots.Slots, has_gpu: bool) gov.Governor {
     var caches: std.ArrayList(*ple.RowCache) = .empty;
     for (model.layers) |*l| if (l.ple) |*p| if (ple.cacheOf(p)) |c| {
@@ -445,7 +446,9 @@ fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions
         .slots_ctx = sessions,
         .set_budget = S.setBudget,
         .budget = sessions.budget,
-        .experts = if (std.mem.eql(u8, load.experts_mode, "locked")) load.experts_bytes else null,
+        .experts = if (std.mem.eql(u8, load.experts_mode, "locked") or load.floor_cg != null) load.experts_bytes else null,
+        .floor_cg = load.floor_cg,
+        .floor = load.floor_bytes,
         .vram_free = if (has_gpu) S.vram else null,
         .vram_keep = engine.placement.headroom + (300 << 20),
     });

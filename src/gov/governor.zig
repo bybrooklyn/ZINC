@@ -23,8 +23,11 @@ pub const Options = struct {
     slots_ctx: ?*anyopaque = null,
     set_budget: ?*const fn (*anyopaque, usize) void = null,
     budget: usize = 0,
-    /// The experts when mlocked (load.zig "locked" mode): unlocked when idle under pressure.
+    /// The experts when mlocked or floored (load.zig "locked", "cgroup"): unlocked (the
+    /// floor lowered) when idle under pressure.
     experts: ?[]const u8 = null,
+    floor_cg: ?@import("../sys/cgroup.zig").Cg = null,
+    floor: u64 = 0,
     vram_free: ?*const fn () ?u64 = null,
     vram_keep: u64 = 1 << 30, // placement.headroom + a margin
     root: []const u8 = "", // fake /proc (tests)
@@ -73,7 +76,7 @@ pub const Governor = struct {
             n += 1;
         }
         g.lad.rungs = n;
-        if (o.experts) |e| g.xl = .{ .bytes = e };
+        if (o.experts) |e| g.xl = .{ .bytes = e, .cg = o.floor_cg, .floor = o.floor };
         if (std.c.getenv("ZINC_GOV_IDLE_MIN")) |v| if (std.fmt.parseInt(u64, std.mem.span(v), 10)) |m| {
             g.cfg.idle_unlock_ms = m * 60_000;
         } else |_| {};
