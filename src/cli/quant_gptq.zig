@@ -17,7 +17,7 @@ pub const usage =
     \\  (each layer's inputs come from the original weights). Never calibrate on the KL text.
     \\  --text FILE:W gives that file W shares of --tokens (default 1 each).
     \\  --probe compares imatrix rounding with GPTQ on one layer (held-out output error);
-    \\  --formats adds GPTQ on Lloyd-Max LUT levels and the 3-bit trellis (docs/30).
+    \\  --formats adds GPTQ on Lloyd-Max LUT levels and the 3-bit trellis (docs/30; down 4-bit).
     \\  --refine: after GPTQ, move codes by a level and refit scales where that lowers the
     \\  output error on the calibration tokens (2 passes, or --refine-passes N).
     \\  --scale-tune: then refit each row's scales jointly, codes fixed (kept where lower).
@@ -121,7 +121,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if ((alloc != null or errors != null) and (!bitplane or probe != null)) return bad(out);
     if (path != null and !bitplane and (gu == null or dn == null)) return bad(out);
     if (o.rot_seed != null and !bitplane and probe == null) return bad(out);
-    if (alt and probe == null) return bad(out);
+    if (alt and (probe == null or (down_bits.items.len > 0 and !std.mem.allEqual(u8, down_bits.items, 4)))) return bad(out);
     if (down_bits.items.len == 0) try down_bits.append(arena, 4);
 
     var ckpt: engine.Checkpoint = undefined;

@@ -108,10 +108,12 @@ const bpw = [2][nv]f64{
 const Res = struct {
     held: [2][nv][2]f64 = @splat(@splat(.{ 0, 0 })), // [proj][variant][energy, err]
     rank8: [2]f64 = .{ 0, 0 }, // share of in-sample output error in its top 8 directions
+    secs: [2][nv]f64 = @splat(@splat(0)), // quantizing time, one thread
 };
 
 const Ctx = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     shape: *const LayerShape,
     cb7: *const tcq.Codebook,
     cb8: *const tcq.Codebook,
@@ -217,6 +219,7 @@ const Ctx = struct {
                 xho[j * n_ho + tk] = x[(n_fit + tk) * d + j];
             };
             try gptq.prepare(hm, d, 0.01, sc, vjj2);
+            const t0 = std.Io.Timestamp.now(c.io, .awake);
             const f3: Format = .{ .bits = bits, .levels = @as(u8, 1) << @intCast(bits), .group = 128 };
             switch (v) {
                 .rtn, .rtn_norot => {
@@ -237,6 +240,7 @@ const Ctx = struct {
                 .tcqs8 => _ = gg.trellisSteps(c.cb8, sfac, rows, d, w, hm, vjj2, e, t, scales),
                 .tcq8 => _ = gg.trellis(c.cb8, 2, rows, d, w, hm, vjj2, e, t, codes, scales),
             }
+            res.secs[k][vi] = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(c.io, .awake)).nanoseconds)) / 1e9;
             const q = gptq.outErr(rows, d, w, e, xho, n_ho, ybuf);
             res.held[k][vi] = q;
             if (v == .gptq) res.rank8[k] = try rank8(gpa, rows, d, e, x[0 .. n_fit * d]);
@@ -321,12 +325,12 @@ pub fn main(init: std.process.Init) !void {
     const res = try gpa.alloc(Res, ne);
     defer gpa.free(res);
     @memset(res, .{});
-    var ctx: Ctx = .{ .gpa = gpa, .shape = shape, .cb7 = &cb7, .cb8 = &cb8, .avg_x = avg_x, .seed = seed, .res = res };
+    var ctx: Ctx = .{ .gpa = gpa, .io = io, .shape = shape, .cb7 = &cb7, .cb8 = &cb8, .avg_x = avg_x, .seed = seed, .res = res };
     pool.run(ne, &ctx, Ctx.work);
     if (ctx.failed) |e| return e;
     const secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
     std.debug.print("{d} synthetic experts, {d} fit / {d} held-out tokens, seed {d}, mix {d}, massive {d}, {d:.0} s\n", .{ ne, n_fit, n_ho, seed, mix_std, massive, secs });
-    std.debug.print("held-out relative output error (vs GPTQ today)          gate_up (3-bit class)      down (4-bit class)\n", .{});
+    std.debug.print("held-out relative output error (vs GPTQ today), seconds a matrix on one thread (with H prep)\n                            gate_up (3-bit class)               down (4-bit class)\n", .{});
     for (0..nv) |vi| {
         std.debug.print("{s:<28}", .{labels[vi]});
         for (0..2) |k| {
@@ -343,7 +347,9 @@ pub fn main(init: std.process.Init) !void {
                 continue;
             }
             const rel = (er / eb - 1) * 100;
-            std.debug.print("   {d:.3} bpw {e:.3} ({s}{d:.1}%)", .{ bpw[k][vi], er / en, if (rel >= 0) "+" else "-", @abs(rel) });
+            var ts: f64 = 0;
+            for (res) |r| ts += r.secs[k][vi] / @as(f64, @floatFromInt(ne));
+            std.debug.print("   {d:.3} bpw {e:.3} ({s}{d:.1}%) {d:>5.2}s", .{ bpw[k][vi], er / en, if (rel >= 0) "+" else "-", @abs(rel), ts });
         }
         std.debug.print("\n", .{});
     }

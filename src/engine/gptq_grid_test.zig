@@ -52,3 +52,32 @@ test "grid GPTQ on uniform levels equals gptq.solve; LUT and trellis stay close"
     const tr = gg.trellisSteps(&cb, 1.0, rows, d, w, c, v, e, t, scales);
     try testing.expect(std.math.isFinite(tr) and tr < 1.5 * base);
 }
+
+test "quantAlt runs both prototypes at 3 and 4 bits, and with no tokens" {
+    const gpa = testing.allocator;
+    const rows = 16;
+    const d = 256;
+    var prng = std.Random.DefaultPrng.init(8);
+    const r = prng.random();
+    const w = try gpa.alloc(f32, rows * d);
+    defer gpa.free(w);
+    for (w) |*v| v.* = r.floatNorm(f32);
+    const x = try gpa.alloc(f32, 64 * d);
+    defer gpa.free(x);
+    for (x) |*v| v.* = r.floatNorm(f32);
+    const avg = try @import("gptq_layer.zig").avgRows(gpa, null, x, d);
+    defer gpa.free(avg);
+    const e = try gpa.alloc(f32, rows * d);
+    defer gpa.free(e);
+    const cb = tcq.Codebook.train(7, 64, 2);
+    for ([_]usize{ 64, 0 }) |n| for ([_]u8{ 3, 4 }) |bits| for ([_]gg.Alt{ .lut, .tcq }) |alt| {
+        try gg.quantAlt(gpa, alt, &cb, bits, rows, d, w, x[0 .. n * d], n, avg, .{}, e);
+        var en: f64 = 0;
+        var er: f64 = 0;
+        for (w, e) |a, b| {
+            en += a * a;
+            er += b * b;
+        }
+        try testing.expect(er > 0 and er < 0.2 * en);
+    };
+}
