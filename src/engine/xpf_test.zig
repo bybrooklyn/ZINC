@@ -142,7 +142,8 @@ test "streamed experts match the CPU's, plain and rotated, pinned and staged, wi
         for (0..3) |round| {
             const n: usize = if (round == 1) 17 else N;
             if (round == 2) x.release();
-            try testing.expect(try x.begin());
+            if (round == 1) try x.share(E - 3); // a new share between chunks (drains the copies)
+            try testing.expect(try x.begin(n));
             for (0..L) |li| {
                 if (round == 1 and li == 1) continue;
                 const c = try chunk(a, rnd, n);
@@ -270,4 +271,17 @@ test "widened tiny model: a GPU-resident prefill with streamed experts matches t
     const own = [2]f64{ kld.kl(outs[2], outs[0]), kld.kl(outs[2], outs[1]) };
     std.debug.print("vs the resident prefill with CPU experts: KL {e:.2} streamed, {e:.2} half\n", .{ own[0], own[1] });
     try testing.expect(own[0] < 1e-9 and own[1] < 1e-9);
+}
+
+test "the CPU's share by chunk at the real shape: half at 512, a quarter at 1024, none from 2048" {
+    var x: xpf.XPf = undefined;
+    x.E = 256;
+    x.H = 2048;
+    x.I = 512;
+    x.k = 8;
+    x.pe = 32;
+    x.per = .{ 2 * 512 / 8 * 16 * 384, 2 * 512 * 16 * 2, 2048 / 8 * 4 * 512, 2048 * 4 * 2 };
+    for ([_]usize{ 256, 512, 1024, 1536, 2048, 4096 }, [_]usize{ 128, 128, 192, 224, 256, 256 }) |n, eg| {
+        try testing.expectEqual(eg, x.autoEg(n));
+    }
 }
