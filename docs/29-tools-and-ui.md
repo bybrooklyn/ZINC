@@ -88,8 +88,8 @@ guard prompt, no URL fetching. Opt-ins:
 On `/zinc/conversations/:id/messages` (and on `/v1/chat/completions` when built-in tools are on),
 the usual deltas plus `event: zinc` SSE events whose data is one of:
 - `{"type":"tool_start","id":"t1","name":"web_search","args":{...},"summary":"Searching “x”"}`
-- `{"type":"tool_approval","id":"t1","name":"run_code","args":{...},"conversation":"…","reason"?:"untrusted_content"}`:
-  manual mode (or an MCP call after untrusted content, see below); the turn waits
+- `{"type":"tool_approval","id":"t1","name":"run_code","args":{...},"conversation":"…","reason"?:"untrusted_content"|"untrusted_content_new_url"}`:
+  manual mode, or the injection gate (see below); the turn waits
 - `{"type":"tool_end","id":"t1","ok":true,"summary":"Read 4 pages","ms":812,"preview":"…",
    "sources":[{"n":1,"title":"…","url":"…"}],"files":[{"name":"plot.png","url":"/zinc/files/…"}]}`
 - `{"type":"title","title":"…"}`: the conversation got an automatic title
