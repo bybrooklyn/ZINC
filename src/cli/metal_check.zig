@@ -157,8 +157,16 @@ fn q8s(c: *Ctx) !void {
     var qx: [C]f32 = undefined;
     for (&qx, 0..) |*v, i| v.* = @as(f32, @floatFromInt(xq[i])) * xs[i / 64];
     try c.report("k_quant_x", x, &qx, 1.0 / 127.0 * 4);
+    // against the same int8 activations: x's rounding is k_quant_x's line, not this one's
+    for (0..R) |r| {
+        var s: f32 = 0;
+        for (0..C) |k| s += wf[r * C + k] * qx[k];
+        want[r] = s;
+    }
     try c.run("mv_warp_q8q8", .{ (R * 32 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dq, ds, dy, @as(u32, R), @as(u32, C) });
-    try c.report("mv_warp_q8q8", want, try c.down(f32, dy, R), 0.05);
+    try c.report("mv_warp_q8q8", want, try c.down(f32, dy, R), 1e-4);
+    try c.run("mv_block_q8q8", .{ R, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dw, dq, ds, dy, @as(u32, R), @as(u32, C) });
+    try c.report("mv_block_q8q8", want, try c.down(f32, dy, R), 1e-4);
 }
 
 fn glue(c: *Ctx) !void {
