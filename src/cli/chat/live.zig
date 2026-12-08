@@ -39,9 +39,17 @@ pub const State = struct {
     }
 };
 
-/// Writes the area's lines (each starting with \r and a line clear, none reaching the last
-/// column); returns how many.
-pub fn frame(w: *std.Io.Writer, st: *const State, tick: usize, secs: f64, width: usize) !usize {
+/// The rows `widths` (columns of lines drawn) take at `width` now, once the terminal
+/// re-flowed them: what to move up over to redraw.
+pub fn rows(widths: []const usize, width: usize) usize {
+    var n: usize = 0;
+    for (widths) |c| n += @max(1, (c + @max(width, 1) - 1) / @max(width, 1));
+    return n;
+}
+
+/// Writes the area's lines (each overwritten from \r and cleared after, none reaching the
+/// last column), their widths in `widths`; returns how many.
+pub fn frame(w: *std.Io.Writer, st: *const State, tick: usize, secs: f64, width: usize, widths: *[1 + preview_lines]usize) !usize {
     var head: [128]u8 = undefined;
     var a: [16]u8 = undefined;
     var b: [16]u8 = undefined;
@@ -56,7 +64,9 @@ pub fn frame(w: *std.Io.Writer, st: *const State, tick: usize, secs: f64, width:
     } catch "";
     var cut: [160]u8 = undefined;
     const room = @max(width, 12) - 3;
-    try w.print("\r\x1b[2K\x1b[36m{s}\x1b[0m \x1b[2m{s}\x1b[0m", .{ spin[tick % spin.len], wrap.truncate(&cut, label, room) });
+    const lab = wrap.truncate(&cut, label, room);
+    try w.print("\r\x1b[36m{s}\x1b[0m \x1b[2m{s}\x1b[0m\x1b[K", .{ spin[tick % spin.len], lab });
+    widths[0] = 2 + text.width(lab);
     if (st.phase != .thinking) return 1;
     var lines: [preview_lines][]const u8 = undefined;
     var body = text.completePrefix(st.tail[0..st.tn]);
@@ -65,7 +75,8 @@ pub fn frame(w: *std.Io.Writer, st: *const State, tick: usize, secs: f64, width:
     const n: usize = @min(all, lines.len);
     for (lines[0..n], 0..) |l, i| {
         const more = i == 0 and (st.dropped or all > n);
-        try w.print("\n\r\x1b[2K  \x1b[2;3m{s}{s}\x1b[0m", .{ if (more) "…" else "", l });
+        try w.print("\n\r  \x1b[2;3m{s}{s}\x1b[0m\x1b[K", .{ if (more) "…" else "", l });
+        widths[1 + i] = 2 + @as(usize, @intFromBool(more)) + text.width(l);
     }
     return 1 + n;
 }
@@ -76,7 +87,12 @@ test "the thinking frame fits the width and shows the latest reasoning" {
     var st: State = .{ .phase = .thinking };
     for (0..200) |i| st.addThinking(if (i % 2 == 0) "word\n" else "more ");
     st.addThinking("THE END");
-    const n = try frame(&out.writer, &st, 3, 1.24, 30);
+    var ws: [1 + preview_lines]usize = undefined;
+    const n = try frame(&out.writer, &st, 3, 1.24, 30, &ws);
+    for (ws[0..n]) |c| try std.testing.expect(c < 30);
+    // narrowed to 12 columns, lines of up to 29 take 2 or 3 rows each
+    try std.testing.expect(rows(ws[0..n], 12) > n);
+    try std.testing.expectEqual(n, rows(ws[0..n], 30));
     try std.testing.expectEqual(@as(usize, 4), n);
     const got = out.written();
     try std.testing.expect(std.mem.indexOf(u8, got, "thinking · 1.2s") != null);
@@ -93,7 +109,8 @@ test "the prompt frame shows progress when known" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     const st: State = .{ .done = 512, .total = 2048 };
-    try std.testing.expectEqual(@as(usize, 1), try frame(&out.writer, &st, 0, 0.5, 80));
+    var ws: [1 + preview_lines]usize = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try frame(&out.writer, &st, 0, 0.5, 80, &ws));
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "reading prompt · 512/2K tokens · 25% · 0.5s") != null);
 }
 

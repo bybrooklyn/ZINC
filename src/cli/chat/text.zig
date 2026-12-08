@@ -21,7 +21,25 @@ pub fn cpWidth(cp: u21) usize {
         (cp >= 0xac00 and cp <= 0xd7a3) or (cp >= 0xf900 and cp <= 0xfaff) or
         (cp >= 0xfe30 and cp <= 0xfe4f) or (cp >= 0xff00 and cp <= 0xff60) or
         (cp >= 0xffe0 and cp <= 0xffe6) or (cp >= 0x1f300 and cp <= 0x1faff) or cp >= 0x20000;
-    return if (wide) 2 else 1;
+    return if (wide or emoji(cp)) 2 else 1;
+}
+
+/// The emoji-presentation symbols below U+1F300 (East Asian Width W): ⌚ ✅ ⚡ ❌ ⭐ …
+fn emoji(cp: u21) bool {
+    if (cp < 0x231a or cp > 0x2b55) return false;
+    const ranges = [_][2]u21{
+        .{ 0x231a, 0x231b }, .{ 0x23e9, 0x23ec }, .{ 0x23f0, 0x23f0 }, .{ 0x23f3, 0x23f3 },
+        .{ 0x25fd, 0x25fe }, .{ 0x2614, 0x2615 }, .{ 0x2648, 0x2653 }, .{ 0x267f, 0x267f },
+        .{ 0x2693, 0x2693 }, .{ 0x26a1, 0x26a1 }, .{ 0x26aa, 0x26ab }, .{ 0x26bd, 0x26be },
+        .{ 0x26c4, 0x26c5 }, .{ 0x26ce, 0x26ce }, .{ 0x26d4, 0x26d4 }, .{ 0x26ea, 0x26ea },
+        .{ 0x26f2, 0x26f3 }, .{ 0x26f5, 0x26f5 }, .{ 0x26fa, 0x26fa }, .{ 0x26fd, 0x26fd },
+        .{ 0x2705, 0x2705 }, .{ 0x270a, 0x270b }, .{ 0x2728, 0x2728 }, .{ 0x274c, 0x274c },
+        .{ 0x274e, 0x274e }, .{ 0x2753, 0x2755 }, .{ 0x2757, 0x2757 }, .{ 0x2795, 0x2797 },
+        .{ 0x27b0, 0x27b0 }, .{ 0x27bf, 0x27bf }, .{ 0x2b1b, 0x2b1c }, .{ 0x2b50, 0x2b50 },
+        .{ 0x2b55, 0x2b55 },
+    };
+    for (ranges) |r| if (cp >= r[0] and cp <= r[1]) return true;
+    return false;
 }
 
 /// Width of one UTF-8 sequence (invalid bytes count as 1).
@@ -75,6 +93,9 @@ pub fn next(s: []const u8, i: usize) usize {
 test "widths and incomplete tails" {
     try std.testing.expectEqual(@as(usize, 5), width("héllo"));
     try std.testing.expectEqual(@as(usize, 4), width("日本"));
+    try std.testing.expectEqual(@as(usize, 6), width("✅⚡❌"));
+    try std.testing.expectEqual(@as(usize, 2), width("☺♥")); // text-presentation: narrow
+    try std.testing.expectEqual(@as(usize, 1), width("e\u{301}"));
     try std.testing.expectEqualStrings("a", completePrefix("a\xe6\x97"));
     try std.testing.expectEqualStrings("a日", completePrefix("a日"));
     try std.testing.expectEqual(@as(usize, 1), prev("a日", 4));
