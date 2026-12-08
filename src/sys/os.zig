@@ -120,6 +120,14 @@ pub fn macRss() ?u64 {
     return if (darwin) zinc_mac_rss() else null;
 }
 
+extern "c" fn zinc_mac_procs(pid: [*]c_int, rss: [*]u64, name: [*][32]u8, cap: c_int) c_int;
+
+/// macOS: the processes we may inspect (pid, resident bytes, NUL-padded name); 0 elsewhere.
+pub fn macProcs(pid: []c_int, rss: []u64, name: [][32]u8) usize {
+    if (!darwin) return 0;
+    return @intCast(@max(0, zinc_mac_procs(pid.ptr, rss.ptr, name.ptr, @intCast(@min(pid.len, rss.len, name.len)))));
+}
+
 /// A sysctl string ("machdep.cpu.brand_string"), or null.
 pub fn sysctlStr(name: [*:0]const u8, buf: []u8) ?[]const u8 {
     if (!zinc_sysctl_str(name, buf.ptr, buf.len)) return null;

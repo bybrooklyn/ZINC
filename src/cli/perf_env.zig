@@ -104,6 +104,7 @@ pub fn mem(io: std.Io) [4]u64 {
 pub fn topRss(a: std.mem.Allocator, io: std.Io, n: usize) []Proc {
     var all: std.ArrayList(Proc) = .empty;
     const self: u32 = @intCast(std.c.getpid());
+    if (os.darwin) return biggest(macAll(a, self), n);
     var d = std.Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return &.{};
     defer d.close(io);
     var it = d.iterate();
@@ -118,12 +119,32 @@ pub fn topRss(a: std.mem.Allocator, io: std.Io, n: usize) []Proc {
         if (rss == 0) continue;
         all.append(a, .{ .name = text(a, st, "Name"), .pid = pid, .rss_mib = rss }) catch break;
     }
-    std.mem.sort(Proc, all.items, {}, struct {
+    return biggest(all.items, n);
+}
+
+fn biggest(all: []Proc, n: usize) []Proc {
+    std.mem.sort(Proc, all, {}, struct {
         fn gt(_: void, x: Proc, y: Proc) bool {
             return x.rss_mib > y.rss_mib;
         }
     }.gt);
-    return all.items[0..@min(n, all.items.len)];
+    return all[0..@min(n, all.len)];
+}
+
+/// macOS (libproc): the processes we may inspect, as topRss reads them from /proc.
+fn macAll(a: std.mem.Allocator, self: u32) []Proc {
+    const cap = 4096;
+    const pid = a.alloc(c_int, cap) catch return &.{};
+    const rss = a.alloc(u64, cap) catch return &.{};
+    const name = a.alloc([32]u8, cap) catch return &.{};
+    const got = os.macProcs(pid, rss, name);
+    var all: std.ArrayList(Proc) = .empty;
+    for (0..got) |i| {
+        if (pid[i] <= 0 or @as(u32, @intCast(pid[i])) == self or rss[i] < 1 << 20) continue;
+        const nm = a.dupe(u8, std.mem.sliceTo(&name[i], 0)) catch break;
+        all.append(a, .{ .name = nm, .pid = @intCast(pid[i]), .rss_mib = rss[i] >> 20 }) catch break;
+    }
+    return all.items;
 }
 
 /// `NAME=value` of every ZINC_* variable set: they change what is measured.
@@ -150,6 +171,7 @@ test "fields from proc text" {
     var a = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer a.deinit();
     try std.testing.expectEqualStrings("Ryzen 9", text(a.allocator(), t, "model name"));
-    _ = topRss(a.allocator(), std.testing.io, 3);
+    const top = topRss(a.allocator(), std.testing.io, 3);
+    if (os.darwin) try std.testing.expect(top.len > 0 and top[0].rss_mib > 0 and top[0].name.len > 0);
     populate(try a.allocator().alloc(u8, 3 << 16));
 }

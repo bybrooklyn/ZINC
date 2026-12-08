@@ -1,4 +1,4 @@
-/* macOS facts with no /proc: memory, CPU ticks, RSS, a process's argv (sysctl, mach). Elsewhere: stubs. */
+/* macOS facts with no /proc: memory, CPU ticks, RSS, processes, argv (sysctl, mach, libproc). Elsewhere: stubs. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -12,6 +12,7 @@ typedef struct {
 } ZincMacMem;
 
 #if defined(__APPLE__)
+#include <libproc.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 
@@ -87,6 +88,27 @@ long zinc_mac_proc_args(int pid, char *out, size_t cap) {
     return len;
 }
 
+/* up to cap processes we may inspect: pid, resident bytes, name (32 bytes each); returns the count */
+int zinc_mac_procs(int *pid, uint64_t *rss, char (*name)[32], int cap) {
+    int n = proc_listallpids(0, 0);
+    if (n <= 0) return 0;
+    n += 64;
+    int *all = malloc(sizeof(int) * (size_t)n);
+    if (!all) return 0;
+    n = proc_listallpids(all, (int)sizeof(int) * n);
+    int k = 0;
+    for (int i = 0; i < n && k < cap; i++) {
+        struct proc_taskinfo ti;
+        if (proc_pidinfo(all[i], PROC_PIDTASKINFO, 0, &ti, sizeof ti) != (int)sizeof ti) continue;
+        pid[k] = all[i];
+        rss[k] = ti.pti_resident_size;
+        if (proc_name(all[i], name[k], 32) <= 0) strcpy(name[k], "?");
+        k++;
+    }
+    free(all);
+    return k;
+}
+
 /* this process's resident bytes */
 uint64_t zinc_mac_rss(void) {
     struct mach_task_basic_info ti;
@@ -116,6 +138,7 @@ long long zinc_sysctl_int(const char *name) {
 bool zinc_mac_mem(ZincMacMem *o) { memset(o, 0, sizeof *o); return false; }
 int zinc_mac_cpu_ticks(uint64_t *busy, uint64_t *total, int cap) { (void)busy, (void)total, (void)cap; return 0; }
 uint64_t zinc_mac_rss(void) { return 0; }
+int zinc_mac_procs(int *pid, uint64_t *rss, char (*name)[32], int cap) { (void)pid, (void)rss, (void)name, (void)cap; return 0; }
 long zinc_mac_proc_args(int pid, char *out, size_t cap) { (void)pid, (void)out, (void)cap; return -1; }
 bool zinc_sysctl_str(const char *name, char *out, size_t cap) { (void)name, (void)out, (void)cap; return false; }
 long long zinc_sysctl_int(const char *name) { (void)name; return -1; }
