@@ -403,12 +403,13 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
             try m.decodeBatch(st, path[0..consumed], null);
         }
     }
-    if (r.adapted and !r.batched) ss.spec_depth.timed(r.len + if (r.alt_n > 0) r.alt_n + 1 else 0, Gpu.now() - r.t0, r.draft_ns, r.proposed);
     try ss.history.appendSlice(s.gpa, path[0..consumed]);
     if (r.opts) |o| {
         const saved = s.drafts.enter(t.slot);
         defer s.drafts.leave(t.slot, saved);
         if (o.drafter.accept) |accept| accept(o.drafter.ctx, path[0..consumed], rows[0 .. consumed * W]);
+        // (the head's feed counts in the round's time)
+        if (r.adapted and !r.batched) ss.spec_depth.timed(r.len + if (r.alt_n > 0) r.alt_n + 1 else 0, Gpu.now() - r.t0, r.draft_ns, r.proposed);
         if (r.proposed > 0) {
             const own = leading(r.own[0..@min(r.proposed, r.k)], path[1..consumed]);
             if (o.drafter.observe) |ob| ob(o.drafter.ctx, own, r.proposed);

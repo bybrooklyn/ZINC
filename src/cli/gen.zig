@@ -186,6 +186,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         const ss = session.spec_stats;
         try out.print("speculative: {d} rounds, {d} drafted, {d} accepted, {d:.2} tokens a round; drafter {d:.2}s, {d} GPU trips\n", .{ ss.rounds, ss.drafted, ss.accepted, ss.tokensPerRound(), @as(f64, @floatFromInt(ss.head_ns)) / 1e9, ss.head_trips });
         if (ss.tree_rounds > 0) try out.print("  two-branch rounds {d}, won by the lookup branch {d}\n", .{ ss.tree_rounds, ss.alt_wins });
+        if (session.specOptions().?.adapt) {
+            const dp = &session.spec_depth;
+            try out.print("  depth: draft 1..4 accepted {d:.2} / {d:.2} / {d:.2} / {d:.2} (running), {d:.2} ms a draft; a round of 1..5 rows {d:.1} / {d:.1} / {d:.1} / {d:.1} / {d:.1} ms\n", .{ dp.p[0], dp.p[1], dp.p[2], dp.p[3], dp.draft_ms, dp.roundMs(1), dp.roundMs(2), dp.roundMs(3), dp.roundMs(4), dp.roundMs(5) });
+        }
         try out.print("  breakdown (ns, cumulative): draft {d} rounds, total {d}, propose {d}, sample {d}; no draft {d} rounds, total {d}, propose {d}, step + output copies {d}, sample {d}\n", .{
             ss.draft.rounds,       ss.draft.total_ns,    ss.draft.propose_ns,    ss.draft.sample_ns,
             ss.no_draft.rounds,    ss.no_draft.total_ns, ss.no_draft.propose_ns, ss.plain_ns,
