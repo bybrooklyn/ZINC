@@ -2,6 +2,7 @@
 // GDN (matvec.cu): decode heads for dk = dv = 128 in one pass (head1, head1n, conv_head1n)
 // and the prefill chunk kernels taken token by token (conv_n, l2norm_n, head_n, head_n128).
 #include "common.glsl"
+#include "exact.glsl"
 
 float softplus(float ax) { return ax > 20.f ? ax : log(1.f + exp(ax)); }
 
@@ -147,9 +148,9 @@ void main() {
     if (p.xq == 0) return;
     barrier();
     if (rg == 0) { // warps 0, 1 hold the first 64 outputs, warps 2, 3 the second
-        float m = max(mx[cg & 2], mx[cg | 1]), ivs = m > 0.f ? 127.f / m : 0.f;
+        float m = max(mx[cg & 2], mx[cg | 1]), ivs = m > 0.f ? divRn(127.f, m) : 0.f;
         I8(p.xq).v[h * 128 + j] = int8_t(int(roundEven(y * ivs)));
-        if ((j & 63) == 0) F32(p.xs).v[h * 2 + j / 64] = m / 127.f;
+        if ((j & 63) == 0) F32(p.xs).v[h * 2 + j / 64] = divRn(m, 127.f);
     }
 }
 #endif

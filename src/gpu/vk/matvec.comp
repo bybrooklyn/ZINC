@@ -2,6 +2,7 @@
 // y = W x for one token, or Y[t] = W X[t] for a batch (matvec.cu's first part). E: 0 bf16,
 // 1 f16, 2 f32 (mv_*/mm_*); Q8: int8 rows with an f16 scale per 64, Q8G per 2^gl.
 #include "common.glsl"
+#include "exact.glsl"
 
 #ifdef E
 // two 16-bit weights of a word, dotted with a and b
@@ -196,7 +197,7 @@ void main() {
     F32 x = F32(p.x);
     float a = x.v[g * 64 + ln], b = x.v[g * 64 + 32 + ln];
     float m = warpMax(max(abs(a), abs(b)));
-    float s = m / 127.f, inv = m > 0.f ? 127.f / m : 0.f;
+    float s = divRn(m, 127.f), inv = m > 0.f ? divRn(127.f, m) : 0.f; // (as CUDA divides: exactly)
     I8(p.xq).v[g * 64 + ln] = int8_t(int(roundEven(a * inv)));
     I8(p.xq).v[g * 64 + 32 + ln] = int8_t(int(roundEven(b * inv)));
     if (ln == 0) F32(p.xs).v[g] = s;

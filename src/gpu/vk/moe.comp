@@ -50,10 +50,10 @@ void main() {
     float v0 = siluf(row.v[g * 64 + ln]) * row.v[I + g * 64 + ln];
     float v1 = siluf(row.v[g * 64 + 32 + ln]) * row.v[I + g * 64 + 32 + ln];
     float m = warpMax(max(abs(v0), abs(v1)));
-    float inv = m > 0.f ? 127.f / m : 0.f;
+    float inv = m > 0.f ? divRn(127.f, m) : 0.f;
     I8(p.aq).v[i * I + g * 64 + ln] = int8_t(int(roundEven(v0 * inv)));
     I8(p.aq).v[i * I + g * 64 + 32 + ln] = int8_t(int(roundEven(v1 * inv)));
-    if (ln == 0) F32(p.as_).v[i * (I / 64) + g] = m / 127.f;
+    if (ln == 0) F32(p.as_).v[i * (I / 64) + g] = divRn(m, 127.f);
 }
 #endif
 
@@ -158,10 +158,10 @@ void rotQuant(uint n, ptr q, ptr qs, float k) {
     for (uint g = TID.x / 32; g < n / 64; g += BDIM.x / 32) {
         float a = s[g * 64 + ln], b = s[g * 64 + 32 + ln];
         float m = warpMax(max(abs(a), abs(b)));
-        float inv = m > 0.f ? 127.f / m : 0.f;
+        float inv = m > 0.f ? divRn(127.f, m) : 0.f;
         I8(q).v[g * 64 + ln] = int8_t(int(roundEven(a * inv)));
         I8(q).v[g * 64 + 32 + ln] = int8_t(int(roundEven(b * inv)));
-        if (ln == 0) F32(qs).v[g] = m / 127.f * k;
+        if (ln == 0) F32(qs).v[g] = divRn(m, 127.f) * k;
     }
 }
 #endif
