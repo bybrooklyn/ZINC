@@ -150,7 +150,7 @@ pub fn fillRange(fd: c_int, off: i64, len: usize, cancel: *const std.atomic.Valu
     defer std.heap.page_allocator.free(scratch);
     var at: usize = 0;
     while (at < len and !cancel.load(.acquire)) : (at += chunk) {
-        const n = @min(chunk, len - at);
+        const n: usize = @min(chunk, len - at);
         const o = off + @as(i64, @intCast(at));
         if (readahead(fd, o, n) < 0) return;
         if (dio.cachedPages(fd, @intCast(o), n) * dio.page * 10 >= n * 9) continue;

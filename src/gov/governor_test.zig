@@ -242,6 +242,10 @@ test "idle: wake restores the ladder's PLE ways and the current VRAM cap, not th
     a.released = .init(false);
     xadapt.active = &a;
     defer xadapt.active = null;
+    const placement = @import("../engine/placement.zig");
+    const saved_plan = placement.current; // setCap maps the cap through the plan
+    placement.current = null;
+    defer placement.current = saved_plan;
     const caches = [_]*RowCache{c};
     var idle: Idle = .{ .caches = &caches };
     a.setCap(1 << 30); // admin cap before
