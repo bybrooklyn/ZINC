@@ -71,7 +71,12 @@ pub const File = struct {
     }
 };
 
-extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
+const sys = struct {
+    extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
+};
+fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int {
+    return if (os.linux) sys.posix_fadvise(fd, offset, len, advice) else 0; // macOS has none
+}
 extern "c" fn mincore(addr: *anyopaque, len: usize, vec: [*]u8) c_int;
 
 /// Pages of [off, off+len) of `fd` in the page cache (mincore over a shared mapping).
