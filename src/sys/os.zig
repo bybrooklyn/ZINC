@@ -59,6 +59,20 @@ pub fn tcpSocket() std.c.fd_t {
     return s;
 }
 
+extern "c" fn zinc_mac_cpu_ticks(busy: [*]u64, total: [*]u64, cap: c_int) c_int;
+extern "c" fn zinc_mac_rss() u64;
+
+/// macOS per-CPU busy and total ticks, [0] the sum (/proc/stat's layout); 0 elsewhere.
+pub fn macCpuTicks(busy: []u64, total: []u64) usize {
+    if (!darwin) return 0;
+    return @intCast(@max(0, zinc_mac_cpu_ticks(busy.ptr, total.ptr, @intCast(@min(busy.len, total.len)))));
+}
+
+/// This process's resident bytes on macOS; null elsewhere.
+pub fn macRss() ?u64 {
+    return if (darwin) zinc_mac_rss() else null;
+}
+
 /// A sysctl string ("machdep.cpu.brand_string"), or null.
 pub fn sysctlStr(name: [*:0]const u8, buf: []u8) ?[]const u8 {
     if (!zinc_sysctl_str(name, buf.ptr, buf.len)) return null;

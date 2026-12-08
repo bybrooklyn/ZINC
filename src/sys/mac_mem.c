@@ -38,6 +38,31 @@ bool zinc_mac_mem(ZincMacMem *o) {
     return true;
 }
 
+/* per-CPU busy and total ticks ([0] the sum, as /proc/stat's cpu line); returns 1 + CPUs */
+int zinc_mac_cpu_ticks(uint64_t *busy, uint64_t *total, int cap) {
+    natural_t n = 0;
+    processor_info_array_t info;
+    mach_msg_type_number_t cnt = 0;
+    if (cap < 1 || host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &n, &info, &cnt) != KERN_SUCCESS) return 0;
+    int m = (int)n + 1 < cap ? (int)n + 1 : cap;
+    busy[0] = total[0] = 0;
+    for (int i = 1; i < m; i++) {
+        const integer_t *t = info + (i - 1) * CPU_STATE_MAX;
+        uint64_t b = (uint64_t)(uint32_t)t[CPU_STATE_USER] + (uint32_t)t[CPU_STATE_SYSTEM] + (uint32_t)t[CPU_STATE_NICE];
+        busy[i] = b, total[i] = b + (uint32_t)t[CPU_STATE_IDLE];
+        busy[0] += busy[i], total[0] += total[i];
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)info, cnt * sizeof(integer_t));
+    return m;
+}
+
+/* this process's resident bytes */
+uint64_t zinc_mac_rss(void) {
+    struct mach_task_basic_info ti;
+    mach_msg_type_number_t c = MACH_TASK_BASIC_INFO_COUNT;
+    return task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&ti, &c) == KERN_SUCCESS ? ti.resident_size : 0;
+}
+
 /* a sysctl string (machdep.cpu.brand_string, ...) or an int as text */
 bool zinc_sysctl_str(const char *name, char *out, size_t cap) {
     size_t n = cap;
@@ -58,6 +83,8 @@ long long zinc_sysctl_int(const char *name) {
 }
 #else
 bool zinc_mac_mem(ZincMacMem *o) { memset(o, 0, sizeof *o); return false; }
+int zinc_mac_cpu_ticks(uint64_t *busy, uint64_t *total, int cap) { (void)busy, (void)total, (void)cap; return 0; }
+uint64_t zinc_mac_rss(void) { return 0; }
 bool zinc_sysctl_str(const char *name, char *out, size_t cap) { (void)name, (void)out, (void)cap; return false; }
 long long zinc_sysctl_int(const char *name) { (void)name; return -1; }
 #endif
