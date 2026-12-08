@@ -20,7 +20,7 @@ const approvals = new Map<string, (d: string) => void>();
 const stopped = new Set<string>();
 const always = new Set<string>();
 let settings = { instructions: '', thinking: 'high', tools: { enabled: true, mode: 'auto' }, theme: 'system' };
-let admin = { context: 262144, ram: 'auto', vram: 'auto', experts: 'locked', mtp: true, host: '127.0.0.1' };
+let admin = { context: 262144, ram: 0, vram: 0, experts: '', mtp: 'auto', host: '127.0.0.1', tailscale: false };
 let mcp = { servers: [{ name: 'git', command: 'uvx', args: ['mcp-server-git'], env: {}, enabled: true }] };
 let seq = 0;
 const id = () => `c${Date.now().toString(36)}${seq++}`;
@@ -93,6 +93,7 @@ function sse(conv: Conv | null, user: string, wantSettings: typeof settings): Re
 					steps.push(s);
 					send({ type: 'tool_end', ...s }, 'zinc');
 				};
+				if (conv) send({ type: 'start', conversation: cid, user: conv.messages.at(-1)?.id, assistant: msg.id }, 'zinc');
 				try {
 					for (const w of 'Let me think about this.\nThe user asked something.\nI will answer with a table, code and math.\nCheck the sources.\n'.split(/(?<= )/)) {
 						if (stopped.has(cid)) throw 0;
@@ -113,6 +114,7 @@ function sse(conv: Conv | null, user: string, wantSettings: typeof settings): Re
 						await sleep(15);
 					}
 					msg.stats = { predicted_ms: 5634, predicted_n: 160, predicted_per_second: 28.4, prompt_ms: 82, prompt_n: 42, prompt_per_second: 512.3 };
+					if (conv) send({ type: 'stored', id: msg.id, stats: msg.stats }, 'zinc');
 					send({ object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], timings: msg.stats });
 					if (conv && !conv.title) {
 						conv.title = user.slice(0, 40) || 'New chat';
@@ -158,7 +160,7 @@ async function api(req: Request, url: URL): Promise<Response | null> {
 	}
 	if (p === '/zinc/admin') {
 		if (m === 'PUT') admin = await req.json();
-		return J({ ...admin, status: 'experts: compiled 2026-12-07 (13.1 GB)' });
+		return J({ ...admin, tailscale_address: '100.101.102.103', status: 'experts: compiled 2026-12-07 (13.1 GB)' });
 	}
 	if (p === '/zinc/admin/restart') return J({ ok: true });
 	if (p === '/zinc/mcp') {

@@ -10,7 +10,11 @@ import { goto } from '#lib/utils/navigation.ts';
 import { RouterService } from '#lib/services/router.service.ts';
 
 type Delta = { choices?: { delta?: { content?: string; reasoning_content?: string } }[]; timings?: ChatMessageTimings; error?: { message?: string } };
-type ZincEvent = ({ type: 'tool_start' | 'tool_approval' | 'tool_end' } & ToolStep) | { type: 'title'; title: string };
+type ZincEvent =
+	| ({ type: 'tool_start' | 'tool_approval' | 'tool_end' } & ToolStep)
+	| { type: 'title'; title: string }
+	| { type: 'start' }
+	| { type: 'stored'; id?: string; stats?: ChatMessageTimings };
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
@@ -184,6 +188,11 @@ class ChatStore {
 
 	private onZinc(convId: string, m: DatabaseMessage, ev: ZincEvent) {
 		if (ev.type === 'title') return conversationsStore.applyTitle(convId, ev.title);
+		if (ev.type === 'stored') {
+			if (ev.stats) m.timings = ev.stats;
+			return;
+		}
+		if (ev.type === 'start' || !String(ev.type).startsWith('tool_')) return; // start and newer kinds
 		const { type, ...fields } = ev;
 		const tools = (m.tools ??= []);
 		let step = tools.find((t) => t.id === fields.id);

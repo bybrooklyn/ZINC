@@ -12,22 +12,27 @@
 	type Value = string | number | boolean;
 	const LABELS: Record<string, [string, string]> = {
 		context: ['Context window', 'Tokens'],
-		experts: ['Experts', 'locked, ram or mapped'],
-		host: ['Listen address', 'e.g. 127.0.0.1, or the tailscale0 address'],
-		mtp: ['MTP (speculative decoding)', 'The MTP head drafts tokens the model checks'],
-		ram: ['RAM budget', 'GiB, or auto'],
-		vram: ['VRAM budget', 'GiB, or auto']
+		experts: ['Experts file', 'A path, none, or empty for the default'],
+		host: ['Listen address', 'IPv4, e.g. 127.0.0.1'],
+		mtp: ['MTP (speculative decoding)', 'auto, on or off'],
+		ram: ['RAM cap', 'MiB; 0 uses what is free'],
+		tailscale: ['Also over Tailscale', 'A second listener on the tailscale0 address'],
+		vram: ['VRAM cap', 'MiB; 0 uses what is free']
 	};
+	// read-only fields zn reports beside the settings
+	const READ_ONLY = ['status', 'tailscale_address'];
 
 	let cfg = $state<Record<string, Value> | null>(null);
 	let status = $state<unknown>(null);
+	let tsAddress = $state<string | null>(null);
 	let error = $state('');
 
 	onMount(async () => {
 		try {
 			const all = await json<Record<string, unknown>>('/zinc/admin');
 			status = all.status ?? null;
-			delete all.status;
+			tsAddress = (all.tailscale_address as string) ?? null;
+			for (const k of READ_ONLY) delete all[k];
 			cfg = all as Record<string, Value>;
 		} catch (e) {
 			error = (e as Error).message;
@@ -48,7 +53,8 @@
 <SettingsGroup sub title="Server">
 	{#if cfg}
 		{#each Object.keys(cfg) as k (k)}
-			{@const [name, hint] = LABELS[k] ?? [k, '']}
+			{@const [name, h] = LABELS[k] ?? [k, '']}
+			{@const hint = k === 'tailscale' && tsAddress ? `${h} (${tsAddress})` : h}
 			{#if typeof cfg[k] === 'boolean'}
 				<div class="flex items-center justify-between gap-12">
 					<div class="grid gap-1.5">
