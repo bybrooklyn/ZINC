@@ -14,8 +14,8 @@ pub const Prec = enum { q8, fine, bf16 };
 
 /// Defaults of ZINC_GPU_EXACT and ZINC_GPU_FINE ("none" for neither). The model amplifies
 /// errors in the GDN gates and the hyper-connections (real-model KL, 2026-12-07).
-pub const default_exact = "gdn_ab,hyper_inj";
-pub const default_fine = "hyper_down,hyper_up";
+pub const default_exact = "none";
+pub const default_fine = "none";
 /// When VRAM allows (gpu_opt.setup decides): all hyper and GDN matrices bf16, which brings
 /// the int8 trunk's KL vs bf16 from ~0.027 to ~0.0015 on the real model for +1.25 GiB.
 pub const roomy_exact = "hyper,gdn";
@@ -88,5 +88,5 @@ pub fn sizes(m: Mat) Sizes {
 test "class lists: names, groups and none" {
     try std.testing.expect(inList("gdn", .gdn_ab) and inList("gdn_rest", .gdn_z) and !inList("gdn_rest", .gdn_ab));
     try std.testing.expect(inList("attn,hyper", .hyper_inj) and !inList("none", .hyper_up) and !inList("", .attn));
-    try std.testing.expect(inList(default_exact, .gdn_ab) and inList(default_fine, .hyper_down) and !inList(default_fine, .gdn_qkv));
+    try std.testing.expect(!inList(default_exact, .gdn_ab) and !inList(default_fine, .hyper_down));
 }
