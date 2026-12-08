@@ -6,6 +6,7 @@ const zipr = @import("zipr.zig");
 
 const max_stream = 64 << 20;
 const max_total = 256 << 20; // all streams of one file, inflated
+const max_cmap = 1 << 18; // entries one ToUnicode map writes
 const Obj = struct { dict: []const u8, stream: ?[]const u8 = null };
 const CMap = struct { width: usize = 1, map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty };
 
@@ -40,6 +41,7 @@ fn readObjects(a: std.mem.Allocator, data: []const u8, objs: *std.AutoHashMapUnm
         const num = numBefore(data, at) orelse continue;
         const end = std.mem.indexOfPos(u8, data, i, "endobj") orelse data.len;
         const body = data[i..end];
+        i = end; // each byte scanned once: unclosed objects were quadratic
         var o: Obj = .{ .dict = body };
         if (std.mem.indexOf(u8, body, "stream")) |s| if (std.mem.lastIndexOf(u8, body, "endstream")) |e| if (e > s) {
             var b = s + 6;
@@ -224,7 +226,8 @@ fn parseCMap(a: std.mem.Allocator, s: []const u8) !CMap {
     var hexes: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     var mode: enum { none, char, range } = .none;
-    while (i < s.len) : (i += 1) {
+    var work: usize = 0; // entries written: ranges of 65536 repeated were a hang
+    while (i < s.len and work < max_cmap) : (i += 1) {
         if (std.mem.startsWith(u8, s[i..], "beginbfchar")) mode = .char else if (std.mem.startsWith(u8, s[i..], "beginbfrange")) mode = .range else if (std.mem.startsWith(u8, s[i..], "endbf")) {
             mode = .none;
             hexes.clearRetainingCapacity();
@@ -236,9 +239,12 @@ fn parseCMap(a: std.mem.Allocator, s: []const u8) !CMap {
                 const lo = code(try hexVal(a, hexes.items[0]));
                 var k: u32 = 0;
                 var j = i;
-                while (std.mem.indexOfScalarPos(u8, s[0..close], j, '<')) |o| : (k += 1) {
+                while (std.mem.indexOfScalarPos(u8, s[0..close], j, '<')) |o| : ({
+                    k +%= 1;
+                    work += 1;
+                }) {
                     const c = std.mem.indexOfScalarPos(u8, s, o, '>') orelse break;
-                    try m.map.put(a, lo + k, try utf16(a, try hexVal(a, s[o + 1 .. c])));
+                    try m.map.put(a, lo +% k, try utf16(a, try hexVal(a, s[o + 1 .. c])));
                     j = c;
                 }
             }
@@ -250,6 +256,7 @@ fn parseCMap(a: std.mem.Allocator, s: []const u8) !CMap {
         try hexes.append(a, s[i + 1 .. c]);
         i = c;
         if (mode == .char and hexes.items.len == 2) {
+            work += 1;
             try m.map.put(a, code(try hexVal(a, hexes.items[0])), try utf16(a, try hexVal(a, hexes.items[1])));
             hexes.clearRetainingCapacity();
         } else if (mode == .range and hexes.items.len == 3) {
@@ -257,7 +264,10 @@ fn parseCMap(a: std.mem.Allocator, s: []const u8) !CMap {
             const hi = code(try hexVal(a, hexes.items[1]));
             var dst = try hexVal(a, hexes.items[2]);
             var k: u32 = 0;
-            while (lo + k <= hi and k < 65536) : (k += 1) {
+            while (@as(u64, lo) + k <= hi and k < 65536 and work < max_cmap) : ({
+                k += 1;
+                work += 1;
+            }) {
                 try m.map.put(a, lo + k, try utf16(a, dst));
                 if (dst.len > 0) dst = try a.dupe(u8, dst);
                 if (dst.len > 0) dst[dst.len - 1] +%= 1;
@@ -436,4 +446,27 @@ test "hostile PDFs: cut and mutated copies never crash" {
     }
     // a page tree that lists itself
     _ = try text(a, "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj 2 0 obj << /Kids [2 0 R 2 0 R] >> endobj");
+}
+
+fn rep(a: std.mem.Allocator, s: []const u8, n: usize) ![]const u8 {
+    const out = try a.alloc(u8, s.len * n);
+    for (0..n) |k| @memcpy(out[k * s.len ..][0..s.len], s);
+    return out;
+}
+
+test "hostile PDFs finish in linear time (a fetched page holds the model)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    const t0 = ts.sec;
+    // many objects, none closed: each scanned to the end was quadratic
+    _ = try text(a, try rep(a, "1 0 obj stream ", 60_000));
+    // a CMap of many full-width ranges: 65536 entries each
+    const cm = try rep(a, "<0000> <ffff> <0041>\n", 4000);
+    const m = try parseCMap(a, try std.mem.concat(a, u8, &.{ "beginbfrange\n", cm, "endbfrange" }));
+    try std.testing.expect(m.map.count() <= 65536);
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    try std.testing.expect(ts.sec - t0 < 4);
 }
