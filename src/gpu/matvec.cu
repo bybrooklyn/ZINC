@@ -2269,10 +2269,9 @@ extern "C" __global__ void __launch_bounds__(1024) k_rot_quant_xn(const float *x
 #define XP_TN 32
 #define XP_S 144
 
-// byte i = bit i of b
-__device__ __forceinline__ unsigned long long spread8(unsigned b) {
-    unsigned long long v = (unsigned long long)(b & 0xff) * 0x0101010101010101ull & 0x8040201008040201ull;
-    return ((v + 0x7f7f7f7f7f7f7f7full) >> 7) & 0x0101010101010101ull;
+// bits 4h..4h+3 of b to bit S of bytes 0..3 (the four products land in disjoint bits)
+template <int S> __device__ __forceinline__ unsigned nib4(unsigned b, int h) {
+    return (((b >> (4 * h)) & 0xFu) * (0x00204081u << S)) & (0x01010101u << S);
 }
 
 #if !defined(ZINC_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
@@ -2304,36 +2303,41 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
     for (int r = 0; r < 2; r++)
 #pragma unroll
         for (int q = 0; q < 4; q++) acc[r][q] = 0.f;
-    for (unsigned g = 0; g < ng; g++) {
-        for (unsigned i = tid; i < 8 * TB / 16; i += 256) {
-            unsigned t = i / (TB / 16), o = i % (TB / 16);
-            ((int4 *)raw)[i] = ((const int4 *)(m + ((size_t)(rt0 + t) * ng + g) * TB))[o];
-        }
-        {
-            unsigned t = tid >> 3, c = tid & 7;
-            int4 v = make_int4(0, 0, 0, 0);
-            if (srow[t] != 0xffffffffu) v = *(const int4 *)(xq + (size_t)srow[t] * cols + g * 128 + c * 16);
-            *(int4 *)(sX + t * XP_S + c * 16) = v;
-        }
+    // a thread's share of group g's tiles, x and scales: the next group's loads fly under this one
+    int4 pr = make_int4(0, 0, 0, 0), px;
+    float pf = 0.f;
+    auto fetch = [&](unsigned g) {
+        if (tid < 8 * TB / 16) pr = ((const int4 *)(m + ((size_t)(rt0 + tid / (TB / 16)) * ng + g) * TB))[tid % (TB / 16)];
+        unsigned t = tid >> 3;
+        px = srow[t] != 0xffffffffu ? *(const int4 *)(xq + (size_t)srow[t] * cols + g * 128 + (tid & 7) * 16) : make_int4(0, 0, 0, 0);
         if (tid < 64) {
-            sws[tid] = 0.5f * __half2float(__ushort_as_half(ms[((size_t)(rt0 + (tid >> 3)) * ng + g) * 8 + (tid & 7)]));
+            pf = 0.5f * __half2float(__ushort_as_half(ms[((size_t)(rt0 + (tid >> 3)) * ng + g) * 8 + (tid & 7)]));
         } else if (tid < 64 + 2 * XP_TN) {
-            unsigned j = tid - 64, t = j >> 1;
-            sxs[j] = srow[t] != 0xffffffffu ? xs[(size_t)srow[t] * (cols / 64) + g * 2 + (j & 1)] : 0.f;
+            unsigned j = tid - 64;
+            pf = srow[j >> 1] != 0xffffffffu ? xs[(size_t)srow[j >> 1] * (cols / 64) + g * 2 + (j & 1)] : 0.f;
         }
+    };
+    fetch(0);
+    for (unsigned g = 0; g < ng; g++) {
+        if (tid < 8 * TB / 16) ((int4 *)raw)[tid] = pr;
+        *(int4 *)(sX + (tid >> 3) * XP_S + (tid & 7) * 16) = px;
+        if (tid < 64) sws[tid] = pf;
+        else if (tid < 64 + 2 * XP_TN) sxs[tid - 64] = pf;
         __syncthreads();
+        if (g + 1 < ng) fetch(g + 1);
         for (unsigned i = tid; i < 64 * 16; i += 256) {
             unsigned r = i >> 4, s = i & 15, rt = r >> 3, rr = r & 7, lo, hi;
             if (BP3) {
+                // 2c from the three planes, then 2c - 7 a byte: + 0x79 never carries, ^ 0x80 signs it
                 const unsigned char *p = raw + rt * 384 + s * 24 + (rr >> 2) * 12 + (rr & 3);
-                unsigned long long c = spread8(p[0]) | spread8(p[4]) << 1 | spread8(p[8]) << 2;
-                lo = zvsub4((unsigned)c << 1, 0x07070707u);
-                hi = zvsub4((unsigned)(c >> 32) << 1, 0x07070707u);
-            } else {
+                unsigned b0 = p[0], b1 = p[4], b2 = p[8];
+                lo = ((nib4<1>(b0, 0) | nib4<2>(b1, 0) | nib4<3>(b2, 0)) + 0x79797979u) ^ 0x80808080u;
+                hi = ((nib4<1>(b0, 1) | nib4<2>(b1, 1) | nib4<3>(b2, 1)) + 0x79797979u) ^ 0x80808080u;
+            } else { // 2c - 15 the same way
                 unsigned v = *(const unsigned *)(raw + rt * 512 + s * 32 + rr * 4);
                 unsigned a = v & 0x0F0F0F0Fu, b = (v >> 4) & 0x0F0F0F0Fu;
-                lo = zvsub4(__byte_perm(a, b, 0x5140) << 1, 0x0F0F0F0Fu);
-                hi = zvsub4(__byte_perm(a, b, 0x7362) << 1, 0x0F0F0F0Fu);
+                lo = ((__byte_perm(a, b, 0x5140) << 1) + 0x71717171u) ^ 0x80808080u;
+                hi = ((__byte_perm(a, b, 0x7362) << 1) + 0x71717171u) ^ 0x80808080u;
             }
             *(uint2 *)(sW + r * XP_S + s * 8) = make_uint2(lo, hi);
         }
