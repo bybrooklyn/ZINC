@@ -21,6 +21,7 @@ pub const Input = struct {
     held: u64, // bytes the adaptive part holds now
     reserve: u64 = 0, // VRAM ours still to come (mirror growth, MTP head)
     ceiling: u64 = std.math.maxInt(u64), // most it may hold (the admin `vram` cap)
+    busy: bool = false, // still working toward the last budget
 };
 
 pub const Ctl = struct {
@@ -46,7 +47,7 @@ pub const Ctl = struct {
             c.want = b;
             return b;
         }
-        if (in.held < c.want) return null; // the last grow is still being filled
+        if (in.busy) return null; // the last grow is still being filled
         if (in.now_ms -| c.calm_since < k.calm_ms) return null;
         const room = @min(in.free -| (k.headroom + k.margin + in.reserve), in.ceiling -| in.held);
         if (room < k.grow_min) return null;
@@ -125,7 +126,7 @@ test "the cap bounds growth and takes back what is above it; reserve is left fre
 test "no second grow until the first is filled; a refusal restarts the calm" {
     var c = Ctl.init(.{ .calm_ms = 100 }, 0);
     const g = c.step(.{ .now_ms = 200, .free = 4000 * MiB, .held = 0 }).?;
-    try t.expectEqual(@as(?u64, null), c.step(.{ .now_ms = 300, .free = 4000 * MiB, .held = g / 2 }));
+    try t.expectEqual(@as(?u64, null), c.step(.{ .now_ms = 300, .free = 4000 * MiB, .held = g / 2, .busy = true }));
     c.refused(400, g / 2);
     try t.expectEqual(@as(?u64, null), c.step(.{ .now_ms = 450, .free = 4000 * MiB, .held = g / 2 }));
     try t.expect(c.step(.{ .now_ms = 600, .free = 4000 * MiB, .held = g / 2 }) != null);

@@ -895,7 +895,7 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
         const keep: u64 = 700 << 20;
         break :blk if (free > keep) @min((free - keep) >> 20, 3072) / 256 * 256 else 0;
     };
-    if (mb == 0 and nres == 0) return null;
+    if (mb == 0 and nres == 0 and !xcache.keep_empty) return null;
     const x = (xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k, opts: {
         var o = xcache.envOpts();
         o.res_layers = nres;

@@ -18,6 +18,8 @@ pub const max_hits = 8;
 /// slab a rank of slots on the tiny model).
 pub var slab_bytes: usize = 64 << 20;
 pub var slot_stride: ?usize = null;
+/// Make a cache with no slots rather than none (serve, when xadapt may grow it).
+pub var keep_empty = false;
 
 /// ZINC_XCACHE_POLICY (lfu, lru2), ZINC_XCACHE_FILLS (a token), ZINC_XCACHE_HALF (tokens),
 /// ZINC_XCACHE_WEIGHTED=1 (lfu counts router weight, not uses).
@@ -66,6 +68,8 @@ pub const XCache = struct {
     rot_seed: u32 = 0,
     /// The layer's zero points (gate_up, down): its formats' (set per layer, bpx.zeroPoints).
     zp: [2]f32 = .{ 3.5, 7.5 },
+    /// Run after every step's fills (xadapt.zig resizes here, between steps).
+    after_step: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque) void } = null,
 
     const rowBytes = xpack.rowBytes;
 
@@ -190,6 +194,7 @@ pub const XCache = struct {
         errdefer x.gpa.free(phys);
         var taken = try std.DynamicBitSetUnmanaged.initEmpty(x.gpa, @max(cap, 1));
         defer taken.deinit(x.gpa);
+        x.n_staged = 0;
         const from = try x.s.resize(x.gpa, q);
         defer x.gpa.free(from);
         const none = std.math.maxInt(u32);
@@ -264,6 +269,7 @@ pub const XCache = struct {
     /// After the step (outside any graph segment): upload the queued experts and only then
     /// let lookups find them.
     pub fn flushFills(x: *XCache) !void {
+        defer if (x.after_step) |h| h.f(h.ctx); // last: after the fills' uploads are queued
         defer x.n_staged = 0;
         try x.prepFills();
         if (x.s.n_pending == 0) return;
