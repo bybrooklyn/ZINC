@@ -8,6 +8,7 @@
 		class?: string;
 		chatActions: ChatMessageActions;
 		message: DatabaseMessage;
+		nextAssistantMessage?: DatabaseMessage | null;
 		isLastAssistantMessage?: boolean;
 		isLastUserMessage?: boolean;
 	}
@@ -17,7 +18,8 @@
 		class: className = '',
 		isLastAssistantMessage = false,
 		isLastUserMessage = false,
-		message
+		message,
+		nextAssistantMessage = null
 	}: Props = $props();
 
 	setChatMessageActionsContext({
@@ -27,7 +29,7 @@
 
 <div>
 	{#if message.role === MessageRole.USER}
-		<ChatMessageUser class={className} {isLastUserMessage} {message} />
+		<ChatMessageUser class={className} {isLastUserMessage} {message} {nextAssistantMessage} />
 	{:else}
 		<ChatMessageAssistant
 			class={className}

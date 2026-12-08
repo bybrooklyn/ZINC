@@ -7,6 +7,8 @@ class ServerStore {
 	asksForApiKey = $state<boolean | null>(null);
 	error = $state<string | null>(null);
 	loading = $state(false);
+	/** the context window, from /props */
+	nCtx = $state<number | null>(null);
 	status = $state<number | null>(null);
 	private retryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -14,7 +16,8 @@ class ServerStore {
 		if (this.retryTimer) clearTimeout(this.retryTimer);
 		this.retryTimer = null;
 		try {
-			await json('/props');
+			const p = await json<{ n_ctx?: number; default_generation_settings?: { n_ctx?: number } }>('/props');
+			this.nCtx = p.n_ctx ?? p.default_generation_settings?.n_ctx ?? null;
 			this.error = null;
 			this.status = null;
 			this.asksForApiKey = false;

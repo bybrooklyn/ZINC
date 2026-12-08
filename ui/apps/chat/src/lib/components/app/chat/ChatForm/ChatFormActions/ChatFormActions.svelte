@@ -4,12 +4,13 @@
 	import {
 		ChatFormActionsAdd,
 		ChatFormActionSubmit,
+		ZincContextGauge,
 		ZincThinkingLevel,
 		ZincToolsMode
 	} from '#lib/components/app/index.ts';
 	import { CHAT_FORM_CONTROLS_FADE_MS, CHAT_FORM_CONTROLS_GROW_MS } from '#lib/constants/index.ts';
 	import { setChatFormActionsContext } from '#lib/contexts/index.ts';
-	import { conversationsStore } from '#lib/stores/index.ts';
+	import { conversationsStore, deviceStore } from '#lib/stores/index.ts';
 	import { cubicInOut } from 'svelte/easing';
 	import { fade } from 'svelte/transition';
 
@@ -72,7 +73,7 @@
 		</div>
 	{/if}
 
-	<!-- ZInC: the thinking level and the tools, where the model and its gauge were -->
+	<!-- ZInC: the tools and the thinking level where the model was; the context dial as upstream's -->
 	<div
 		in:fade={{
 			delay: CHAT_FORM_CONTROLS_FADE_MS + CHAT_FORM_CONTROLS_GROW_MS,
@@ -86,6 +87,9 @@
 			<ZincToolsMode {disabled} />
 		{/if}
 		<ZincThinkingLevel {disabled} />
+		{#if !deviceStore.isMobile}
+			<ZincContextGauge />
+		{/if}
 	</div>
 
 	{#if showStop}

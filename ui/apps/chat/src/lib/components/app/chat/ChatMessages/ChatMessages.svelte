@@ -28,7 +28,8 @@
 		return shown.map((message, i) => ({
 			isLastAssistantMessage: i === lastAssistant,
 			isLastUserMessage: i === lastAssistant - 1 && message.role === MessageRole.USER,
-			message
+			message,
+			next: shown[i + 1]
 		}));
 	});
 
@@ -41,7 +42,7 @@
      mount eagerly at its bottom. -->
 {#key conversationsStore.activeConversation?.id ?? 'new'}
 	<div class="chat-messages">
-		{#each displayMessages as { isLastAssistantMessage, isLastUserMessage, message }, index (message.id)}
+		{#each displayMessages as { isLastAssistantMessage, isLastUserMessage, message, next }, index (message.id)}
 			<LazyChatMessage
 				{chatActions}
 				class="mx-auto mt-8 w-full max-w-3xl"
@@ -49,6 +50,7 @@
 				{isLastAssistantMessage}
 				{isLastUserMessage}
 				{message}
+				nextAssistantMessage={next?.role === MessageRole.ASSISTANT ? next : null}
 			/>
 		{/each}
 	</div>

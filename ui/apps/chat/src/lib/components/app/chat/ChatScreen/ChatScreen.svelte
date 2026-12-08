@@ -8,7 +8,8 @@
 		ChatScreenDragOverlay,
 		ChatScreenForm,
 		ChatScreenServerError,
-		ServerLoadingSplash
+		ServerLoadingSplash,
+		ZincContextGauge
 	} from '#lib/components/app/index.ts';
 	import {
 		CHAT_FORM_BOTTOM_OFFSET,
@@ -259,6 +260,16 @@
 		ondrop={dragAndDrop.dragHandlers.drop}
 		role="main"
 	>
+		<!-- a phone pins the context dial to the top right, across from the menu toggle -->
+		{#if deviceStore.isMobile && page.params.id && !uiStore.isComposerExpanded}
+			<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
+				<ZincContextGauge
+					class="sidebar-reveal-pin-top fixed top-(--corner-control-top) right-4 z-20"
+					corner
+				/>
+			</div>
+		{/if}
+
 		{#if deviceStore.isMobile && page.params.id && !uiStore.isComposerExpanded}
 			<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
 				<ChatScreenMobileHeader />

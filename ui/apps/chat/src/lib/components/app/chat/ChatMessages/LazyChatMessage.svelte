@@ -10,6 +10,7 @@
 		isLastAssistantMessage?: boolean;
 		isLastUserMessage?: boolean;
 		message: DatabaseMessage;
+		nextAssistantMessage?: DatabaseMessage | null;
 	}
 
 	let {
@@ -18,7 +19,8 @@
 		eager = false,
 		isLastAssistantMessage = false,
 		isLastUserMessage = false,
-		message
+		message,
+		nextAssistantMessage = null
 	}: Props = $props();
 
 	let mounted = $state(false);
@@ -60,6 +62,7 @@
 			{isLastAssistantMessage}
 			{isLastUserMessage}
 			{message}
+			{nextAssistantMessage}
 		/>
 	{/if}
 </div>

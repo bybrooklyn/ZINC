@@ -7,3 +7,4 @@ export { default as ZincImportOld } from './ZincImportOld.svelte';
 export { default as ZincNotifySetting } from './ZincNotifySetting.svelte';
 export { default as ZincAdminSettings } from './ZincAdminSettings.svelte';
 export { default as ZincMcpSettings } from './ZincMcpSettings.svelte';
+export { default as ZincContextGauge } from './ZincContextGauge.svelte';
