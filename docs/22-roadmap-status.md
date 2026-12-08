@@ -36,6 +36,8 @@ listed separately; nothing below is claimed faster until measured.
 
 ## M1 — prefill
 
+A chunk's time by part, the steps of 2026-12-07 and what is next: docs/32.
+
 | Item | Status |
 |---|---|
 | PF-02 (batched CPU expert GEMM) | done: each 8x128 tile decoded once for up to 64 tokens (AVX-512 VNNI/GFNI, src/cpu/gemm_bpx_avx512.c), bit-identical to the per-token kernels; `zn bench experts` prefill phase 1.75-1.8x faster at 8 threads (12.9 GMAC chunk-layer: 12.9 -> 7.2 ms quiet) |
