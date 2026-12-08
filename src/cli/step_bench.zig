@@ -126,8 +126,8 @@ fn experts(a: std.mem.Allocator, n: usize, ncopy: usize) !bpx.Layer {
     return .{ .gu = gu, .dn = dn };
 }
 
-/// The model: real trunk shapes; bitplane experts (one shared copy).
-fn build(gpa: std.mem.Allocator, n_layers: usize, vocab: usize) !engine.Model {
+/// The model: real trunk shapes; bitplane experts (one shared copy, or one an expert).
+pub fn build(gpa: std.mem.Allocator, n_layers: usize, vocab: usize, ncopy: ?usize) !engine.Model {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -139,7 +139,7 @@ fn build(gpa: std.mem.Allocator, n_layers: usize, vocab: usize) !engine.Model {
     const nv = D.v_heads;
     const hd = D.head_dim;
     const none: Mat = .{ .enc = .bf16, .rows = 0, .cols = H, .data = &.{} };
-    const bp = try experts(a, c.num_experts, @max(1, env("ZINC_BENCH_XCOPIES", 1)));
+    const bp = try experts(a, c.num_experts, ncopy orelse @max(1, env("ZINC_BENCH_XCOPIES", 1)));
     const layers = try a.alloc(engine.Layer, n_layers);
     for (layers, kinds) |*l, k| {
         l.* = .{ .kind = k, .attn_hc = try hyper(a, &c, true), .mlp_hc = try hyper(a, &c, true), .moe = .{
@@ -180,7 +180,7 @@ fn build(gpa: std.mem.Allocator, n_layers: usize, vocab: usize) !engine.Model {
     return .{ .arena = arena, .cfg = c, .embed = head, .lm_head = head, .mixer = try hyper(a, &c, false), .layers = layers, .inv_freq = inv };
 }
 
-fn env(name: [*:0]const u8, def: usize) usize {
+pub fn env(name: [*:0]const u8, def: usize) usize {
     const v = std.c.getenv(name) orelse return def;
     return std.fmt.parseInt(usize, std.mem.span(v), 10) catch def;
 }
@@ -214,7 +214,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer gpu.deinit();
     const n_layers = env("ZINC_BENCH_LAYERS", 4);
     const vocab = env("ZINC_BENCH_VOCAB", full_vocab / 4);
-    var model = try build(gpa, n_layers, vocab);
+    var model = try build(gpa, n_layers, vocab, null);
     defer model.deinit();
     const bf = std.c.getenv("ZINC_BENCH_BF16") != null; // trunk in bf16, not int8
     const s = try engine.offload.upload(gpu, &model, .{ .reserve = 0, .q8 = !bf, .classes = false });
