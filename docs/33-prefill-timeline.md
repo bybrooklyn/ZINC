@@ -153,21 +153,21 @@ every chunk (a prompt whose chunks route alike), auto share. tok/s, id order -> 
 Forcing hottest first at 512 gave +17% on this stationary routing. Auto keeps id order there
 because it trusts the chunk before only half. On topic-switching traces, trusting it more
 loses: trust 0.8 costs 7.7% at 2048. Modelled on those traces (`zn bench xcache --gen --seed 1
---text 11/22`, 32K tokens each, profile from one, scored on the other; ms change of a chunk,
+--walk 11/22`, 32K tokens each, profile from one, scored on the other; ms change of a chunk,
 negative is faster):
 
 | chunk | trunk 6 us: profile only (hot) | as xpf runs | no profile | trunk 3.8 us: profile only | as xpf runs | no profile |
 |---|---|---|---|---|---|---|
-| 256 | +6.4% | +0.3% | +0.4% | +6.5% | 0% | 0% |
-| 512 | +3.2% | 0% | 0% | -10.2% | -15.5% | -15.1% |
-| 1024 | -8.6% | -10.8% | -10.2% | +2.0% | -8.6% | -8.1% |
-| 2048 | +1.5% | -0.3% | +0.2% | -8.7% | -10.1% | -9.1% |
-| 4096 | +0.1% | -0.7% | -0.4% | +0.1% | -0.9% | -0.6% |
+| 256 | +6.4% | +0.3% | +0.4% | +6.4% | 0% | 0% |
+| 512 | +5.2% | -0.2% | 0% | -8.4% | -15.2% | -14.9% |
+| 1024 | -6.9% | -10.4% | -9.9% | +5.2% | -8.7% | -8.5% |
+| 2048 | +3.0% | -0.1% | -0.1% | -6.2% | -9.2% | -8.5% |
+| 4096 | +1.6% | -0.2% | -0.2% | +2.2% | -0.3% | -0.3% |
 
 The chunk before carries most of it. A profile alone loses where its eg overshoots, because
 a chunk routes more burstily than the profile's means. On the generator, A's top quarter
-holds 53% of B's top quarter. With A's coldest quarter of the experts on the CPU, the CPU gets
-16.8% of B's choices: 25% if uniform, 9.4% with B's own profile. These figures check the
+holds 48% of B's top quarter. With A's coldest quarter of the experts on the CPU, the CPU gets
+18.1% of B's choices: 25% if uniform, 8.4% with B's own profile. These figures check the
 tools; the generator's 0.7 topic mix sets them by construction. Whether hotness holds across
 real texts is the owner's check below.
 
