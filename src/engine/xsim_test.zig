@@ -101,7 +101,11 @@ test "replay: bounds hold, resident layers always hit, lfu beats lru2 on skewed 
     try t.expectEqual(@as(u64, 500), lfu.tokens);
     try t.expectEqual(@as(u64, 500 * 4 * 8), lfu.uses);
     try t.expect(bel.hits >= lfu.hits and bel.hits >= sta.hits and lfu.hits > lru2.hits);
-    try t.expect(lfu.fills <= 2 * 500);
+    try t.expect(lfu.fills <= 3 * 500);
+    for ([_]xsim.Mode{ .lru1, .twoq }) |m| {
+        const p = try run(&tr, .{ .quota = &q, .mode = m, .skip = 100 });
+        try t.expect(p.uses == lfu.uses and p.hits <= bel.hits and p.hits > lru2.hits and p.fills <= 3 * 500);
+    }
     const res = try run(&tr, .{ .quota = &.{ 64, 0, 0, 0 } });
     try t.expectEqual(res.uses / 4, res.hits);
     try t.expectEqual(@as(u64, 3 * 600), res.trips);

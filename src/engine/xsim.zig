@@ -1,19 +1,19 @@
 //! `zn bench xcache`'s replay: a route trace's decode steps through the engine's own slot
 //! bookkeeping (xslots), or through bounds: belady (the best any policy could do with
-//! unlimited fills) and static (each layer's most used experts, never changed).
+//! unlimited fills) and static (each layer's most used experts, never changed); lru1 and
+//! twoq are replay-only policies (xsim_pol.zig).
 const std = @import("std");
 const xslots = @import("xslots.zig");
 const Trace = @import("route_trace.zig").Trace;
 const none = @import("route_trace.zig").none;
 
-pub const Mode = enum { slots, belady, static, warm };
+pub const Mode = enum { slots, belady, static, warm, lru1, twoq };
 
 pub const Cfg = struct {
     quota: []const usize, // [L] slots; experts (all) is a resident layer
     o: xslots.Opts = .{},
     mode: Mode = .slots,
     warm: usize = 256, // warm: decode tokens counted before the slots are frozen
-    weighted: bool = false, // counts bump by router weight, not 1
     skip: usize = 0, // steps run but not counted (the cache warming)
 };
 
@@ -37,9 +37,9 @@ pub const Result = struct {
 };
 
 /// The decode steps' accesses, in order: (li, e, w) and the step each starts.
-const Acc = struct { li: u16, e: u16, w: f16, step: u32 };
+pub const Acc = struct { li: u16, e: u16, w: f16, step: u32 };
 
-fn accesses(gpa: std.mem.Allocator, t: *const Trace) ![]Acc {
+pub fn accesses(gpa: std.mem.Allocator, t: *const Trace) ![]Acc {
     var out: std.ArrayList(Acc) = .empty;
     errdefer out.deinit(gpa);
     var step: u32 = 0;
@@ -65,16 +65,17 @@ pub fn run(gpa: std.mem.Allocator, t: *const Trace, c: Cfg) !Result {
         .slots => slots(gpa, t, acc, c),
         .belady => belady(gpa, t, acc, c),
         .static, .warm => static(gpa, t, acc, c),
+        .lru1, .twoq => @import("xsim_pol.zig").run(gpa, t, acc, c),
     };
 }
 
-fn resident(t: *const Trace, c: Cfg, li: usize) bool {
+pub fn resident(t: *const Trace, c: Cfg, li: usize) bool {
     return c.quota[li] >= t.experts;
 }
 
 /// Trips and idle layers: called at each step's end with the step's CPU experts a layer;
 /// r0 takes the counts once c.skip steps are done.
-fn endStep(r: *Result, r0: *Result, t: *const Trace, c: Cfg, cpu: []u32, seen: []bool) void {
+pub fn endStep(r: *Result, r0: *Result, t: *const Trace, c: Cfg, cpu: []u32, seen: []bool) void {
     for (0..t.layers) |l| if (seen[l] and !resident(t, c, l)) {
         r.trips += 1;
         r.idle += @intFromBool(cpu[l] == 0);
@@ -85,7 +86,7 @@ fn endStep(r: *Result, r0: *Result, t: *const Trace, c: Cfg, cpu: []u32, seen: [
     if (r.tokens == c.skip) r0.* = r.*;
 }
 
-fn counted(r: Result, r0: Result, c: Cfg) Result {
+pub fn counted(r: Result, r0: Result, c: Cfg) Result {
     return if (r.tokens > c.skip) r.minus(r0) else r;
 }
 
@@ -120,7 +121,7 @@ fn slots(gpa: std.mem.Allocator, t: *const Trace, acc: []const Acc, c: Cfg) !Res
             r.hits += 1;
             continue;
         }
-        if (s.lookupW(a.li, a.e, if (c.weighted) @floatCast(a.w) else 1) != null) r.hits += 1 else {
+        if (s.lookupW(a.li, a.e, @floatCast(a.w)) != null) r.hits += 1 else {
             cpu[a.li] += 1;
             _ = s.missed(a.li, a.e);
         }

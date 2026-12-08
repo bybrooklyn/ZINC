@@ -2,8 +2,9 @@
 //! and VRAM splits; `--gen FILE` writes a synthetic trace instead. No model, no GPU.
 //!   zn bench xcache --gen FILE [--tokens N --seed N --head X --lam-lo X --lam-hi X --s-lo X --s-hi X --mix X --stick X --topic-len X]
 //!   zn bench xcache --trace FILE [--mb N | --vram-free 4.5G] [--skip N] [--cache-first N]
-//!     [--rt-us X --bw X --total-ms X] [--quick]
-//! ms a token = base + trips x rt + CPU expert bytes / bw + fill conversion past the lm_head.
+//!     [--rt-us X --bw X --total-ms X --gpu-us X] [--quick]
+//! ms a token = base + trips x rt + CPU expert bytes / bw + fill conversion past the lm_head
+//! + the cached layers' GPU kernels past the CPU's share (averaged over the token).
 const std = @import("std");
 const engine = @import("../engine/model.zig");
 const placement = engine.placement;
@@ -19,6 +20,7 @@ const Model = struct {
     total_ms: f64 = 18.8, // a token with every expert on the CPU (53 tok/s measured)
     conv_us: f64 = 250, // a fill's conversion
     hide_us: f64 = 850, // ... hidden behind the lm_head
+    gpu_us: f64 = 21, // a cached layer's GPU kernels (`zn bench step`), beside the CPU's
 
     fn baseMs(m: Model, layers: f64, k: f64) f64 {
         return m.total_ms - layers * m.rt_us / 1e3 - layers * k * m.xbytes / m.bw / 1e6;
@@ -51,6 +53,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             try mbs.append(gpa, (p.xres_bytes >> 20) + p.xcache_mb + leftover(p));
         } else if (std.mem.eql(u8, a, "--skip")) skip = n else if (std.mem.eql(u8, a, "--cache-first")) cache_first = n else if (std.mem.eql(u8, a, "--rt-us")) {
             model.rt_us = f;
+        } else if (std.mem.eql(u8, a, "--gpu-us")) {
+            model.gpu_us = f;
         } else if (std.mem.eql(u8, a, "--bw")) {
             model.bw = f;
         } else if (std.mem.eql(u8, a, "--total-ms")) {
@@ -90,7 +94,7 @@ var cache_first: usize = placement.cache_first;
 var model: Model = .{};
 
 fn usage(out: *std.Io.Writer) !u8 {
-    try out.writeAll("usage: zn bench xcache --gen FILE [--tokens N --seed N --head X --lam-lo X --lam-hi X --s-lo X --s-hi X --mix X --stick X --topic-len X] | --trace FILE [--mb N | --vram-free 4.5G] [--skip N] [--cache-first N] [--rt-us X --bw X --total-ms X] [--quick]\n");
+    try out.writeAll("usage: zn bench xcache --gen FILE [--tokens N --seed N --head X --lam-lo X --lam-hi X --s-lo X --s-hi X --mix X --stick X --topic-len X] | --trace FILE [--mb N | --vram-free 4.5G] [--skip N] [--cache-first N] [--rt-us X --bw X --total-ms X --gpu-us X] [--quick]\n");
     return 2;
 }
 
@@ -121,14 +125,17 @@ fn budget(gpa: std.mem.Allocator, t: *const rt.Trace, mb: u64, skip: usize, quic
     var rows: std.ArrayList(Row) = .empty;
     const lru2: xslots.Opts = .{ .policy = .lru2, .fills = 2 };
     try rows.append(a, .{ .name = "old plan, lru2 f2", .quota = plan_q, .cfg = .{ .quota = plan_q, .o = lru2 } });
-    try rows.append(a, .{ .name = "new plan, lfu f3 h64", .quota = new_q, .cfg = .{ .quota = new_q } });
+    try rows.append(a, .{ .name = "new plan, lfu-w f3 h128", .quota = new_q, .cfg = .{ .quota = new_q } });
     const fills = if (quick) &[_]usize{ 2, 3 } else &[_]usize{ 2, 3, 4, 8, 16 };
     for (fills) |f| try rows.append(a, .{ .name = try std.fmt.allocPrint(a, "uniform lru2 f{d}", .{f}), .quota = uni, .cfg = .{ .quota = uni, .o = .{ .policy = .lru2, .fills = f } } });
     try rows.append(a, .{ .name = "uniform lru2 f64 (12-06)", .quota = uni, .cfg = .{ .quota = uni, .o = .{ .policy = .lru2, .fills = 64 } } });
     const halves = if (quick) &[_]f32{ 64, 128 } else &[_]f32{ 16, 64, 128, 256, 1024 };
-    for (fills) |f| for (halves) |h| try rows.append(a, .{ .name = try std.fmt.allocPrint(a, "uniform lfu f{d} h{d}", .{ f, h }), .quota = uni, .cfg = .{ .quota = uni, .o = .{ .fills = f, .half = h } } });
-    try rows.append(a, .{ .name = "uniform lfu-w f3 h128", .quota = uni, .cfg = .{ .quota = uni, .o = .{ .fills = 3, .half = 128 }, .weighted = true } });
-    try rows.append(a, .{ .name = "global lfu f3 h128", .quota = glob, .cfg = .{ .quota = glob, .o = .{ .fills = 3, .half = 128 } } });
+    for (fills) |f| for (halves) |h| try rows.append(a, .{ .name = try std.fmt.allocPrint(a, "uniform lfu f{d} h{d}", .{ f, h }), .quota = uni, .cfg = .{ .quota = uni, .o = .{ .fills = f, .half = h, .weighted = false } } });
+    try rows.append(a, .{ .name = "uniform lfu f3 h1e6 (pin)", .quota = uni, .cfg = .{ .quota = uni, .o = .{ .fills = 3, .half = 1e6, .weighted = false } } });
+    try rows.append(a, .{ .name = "uniform lru1 f3", .quota = uni, .cfg = .{ .quota = uni, .mode = .lru1, .o = .{ .fills = 3 } } });
+    try rows.append(a, .{ .name = "uniform 2q f3", .quota = uni, .cfg = .{ .quota = uni, .mode = .twoq, .o = .{ .fills = 3 } } });
+    try rows.append(a, .{ .name = "uniform lfu-w f3 h128", .quota = uni, .cfg = .{ .quota = uni } });
+    try rows.append(a, .{ .name = "global lfu-w f3 h128", .quota = glob, .cfg = .{ .quota = glob } });
     try rows.append(a, .{ .name = "uniform warm-static 256", .quota = uni, .cfg = .{ .quota = uni, .mode = .warm, .warm = 256 } });
     try rows.append(a, .{ .name = "uniform static (oracle)", .quota = uni, .cfg = .{ .quota = uni, .mode = .static } });
     try rows.append(a, .{ .name = "global static (oracle)", .quota = glob, .cfg = .{ .quota = glob, .mode = .static } });
@@ -146,7 +153,10 @@ fn budget(gpa: std.mem.Allocator, t: *const rt.Trace, mb: u64, skip: usize, quic
         }.f;
         const miss = per(res.uses - res.hits, tok);
         const fl = per(res.fills, tok);
-        const ms = base + per(res.trips, tok) * m.rt_us / 1e3 + (miss + fl) * m.xbytes / m.bw / 1e6 + @max(0, fl * m.conv_us - m.hide_us) / 1e3;
+        var lc: f64 = 0; // cached layers
+        for (r.quota) |q| lc += @floatFromInt(@intFromBool(q > 0 and q < E));
+        const gpu = @max(0, lc * m.gpu_us / 1e3 - miss * m.xbytes / m.bw / 1e6);
+        const ms = base + per(res.trips, tok) * m.rt_us / 1e3 + (miss + fl) * m.xbytes / m.bw / 1e6 + @max(0, fl * m.conv_us - m.hide_us) / 1e3 + gpu;
         const idle = 100 * per(res.idle, @floatFromInt(@max(1, res.trips)));
         try out.print("  {s:<25} {d:>5.1}  {d:>12.0}  {d:>9.2}  {d:>11.1}  {d:>9.1}  {d:>5.1}  {d:>7.2}  {d:>5.1}\n", .{ r.name, 100 * res.rate(), per(res.hits, tok) * m.xbytes / 1e6, fl, fl * m.xbytes / 1e6, per(res.trips, tok), idle, ms, 1e3 / ms });
     }
