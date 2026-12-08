@@ -82,3 +82,20 @@ test "cgroup: no cgroup v2 line, no files" {
     try t.expect(!g.sole(1));
     try t.expectEqual(@as(u64, 0), g.ancestorFloor(g.path()));
 }
+
+test "cgroup: headroom is memory.max - memory.current, none under max" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try fake(&tmp, .{ 0, 0, 0, 0, 0 });
+    var rb: [128]u8 = undefined;
+    const root = try rootOf(&rb, &tmp);
+    const g = cgroup.Cg.self(root).?;
+    try t.expectEqual(@as(?u64, null), g.headroom()); // no memory.max file
+    const d = "sys/fs/cgroup" ++ leaf;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = d ++ "/memory.max", .data = "max\n" });
+    try t.expectEqual(@as(?u64, null), g.headroom());
+    try tmp.dir.writeFile(t.io, .{ .sub_path = d ++ "/memory.max", .data = "3000\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = d ++ "/memory.current", .data = "1000\n" });
+    try t.expectEqual(@as(?u64, 2000), g.headroom());
+    try t.expectEqual(@as(u64, 2000), @import("../engine/kv_room.zig").capped(30 << 30, root));
+}

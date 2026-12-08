@@ -3,6 +3,7 @@
 //! `nvfp4_after` tokens, its KV is re-encoded to NVFP4 at that request boundary; else
 //! error.ContextTooLargeForMemory (no swapping, no OOM).
 const std = @import("std");
+const cgroup = @import("../sys/cgroup.zig");
 const State = @import("state.zig").State;
 const KvCodec = @import("state.zig").KvCodec;
 const Model = @import("model.zig").Model;
@@ -126,7 +127,13 @@ pub fn procAvail() ?u64 {
     const at = std.mem.indexOf(u8, raw, "MemAvailable:") orelse return null;
     var it = std.mem.tokenizeAny(u8, raw[at + "MemAvailable:".len ..], " \t\n");
     const kb = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
-    return kb * 1024;
+    return capped(kb * 1024, "");
+}
+
+/// free, at most our cgroup's headroom: a container's limit kills before MemAvailable runs out.
+pub fn capped(free: u64, root: []const u8) u64 {
+    const g = cgroup.Cg.self(root) orelse return free;
+    return @min(free, g.headroom() orelse free);
 }
 
 test {

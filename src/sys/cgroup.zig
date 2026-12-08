@@ -52,6 +52,13 @@ pub const Cg = struct {
         return g.floorOf(g.path());
     }
 
+    /// Bytes we may still charge: memory.max - memory.current (null: no limit known).
+    pub fn headroom(g: *const Cg) ?u64 {
+        const max = g.num(g.path(), "memory.max") orelse return null;
+        if (max == std.math.maxInt(u64)) return null;
+        return max -| (g.num(g.path(), "memory.current") orelse 0);
+    }
+
     /// A number file ("max": the most there is).
     pub fn num(g: *const Cg, p: []const u8, name: []const u8) ?u64 {
         var b: [64]u8 = undefined;
