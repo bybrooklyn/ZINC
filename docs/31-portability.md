@@ -186,9 +186,9 @@ answers and Vulkan otherwise (a Mac: Metal with `ZINC_GPU=metal` or `ZINC_METAL=
 - **Testing** (3070 Ti, NVIDIA 620.85; Radeon iGPU, RADV Mesa 26.3): `ZINC_GPU=vulkan zig build
   test-all` runs the whole suite on Vulkan, every GPU test against the CPU oracles at the CUDA
   tests' tolerances (bit for bit where they are), the tiny model's device decode included.
-  On the 3070 Ti: 931 of 956 pass, none fail; 25 skip (14 opt-in or env-gated, HIP's too; 11
-  CUDA-only: vision, `mv_spec`, graphs, VMM slabs and adaptive VRAM, the CUDA HAL and sm_61
-  tests). Before main's last kernels landed, `ZINC_VK_NO_DOT=1 ZINC_VK_NO_COOP=1` (byte
+  On the 3070 Ti: 933 of 959 pass, none fail; 26 skip (14 opt-in or env-gated, HIP's too; one
+  macOS-only; 11 CUDA-only: vision, `mv_spec`, graphs, VMM slabs and adaptive VRAM, the CUDA
+  HAL and sm_61 tests). Before main's last kernels landed, `ZINC_VK_NO_DOT=1 ZINC_VK_NO_COOP=1` (byte
   unpacking, no cooperative matrices) passed the GPU tests too, and `ZINC_VK_DEVICE=radv` ran
   them on the iGPU (no cooperative matrices there: RADV does not offer the extension on
   RDNA2). `ZINC_VK_TRACE=file` lists each kernel's first launch: the suite launches 98 of the
