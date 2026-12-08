@@ -250,7 +250,8 @@ pub const Dev = struct {
     pub fn deinit(d: *Dev) void {
         if (d.dfr) |f| f.deinit(d); // its threads stop before anything is freed
         if (d.xc) |x| {
-            if (x.s.lookups > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of expert uses served from VRAM, {d} fills\n", .{ x.quota, 100 * @as(f64, @floatFromInt(x.s.hits)) / @as(f64, @floatFromInt(x.s.lookups)), x.s.fills });
+            if (x.uses > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of routed experts served from VRAM ({d:.1}% of cached layers' lookups), {d} fills\n", .{ x.quota, 100 * x.hitRate(), 100 * @as(f64, @floatFromInt(x.s.hits)) / @as(f64, @floatFromInt(@max(1, x.s.lookups))), x.s.fills });
+            @import("xfreq.zig").save(x);
             x.deinit();
         }
         if (d.xpf) |x| x.deinit();
@@ -764,6 +765,7 @@ pub const Dev = struct {
                 try gpu.segEnd();
             }
             const nsel = if (groute) 0 else moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
+            if (d.xc) |x| x.note(li, if (groute) c.top_k else nsel);
             // deferred experts (defer.zig) move past the immediate ones
             const nim = if (d.dfr) |f| f.split(model, st, li, res, st.moe_sel[0..nsel], st.moe_w[0..nsel]) else nsel;
             const sel = st.moe_sel[0..nim];
@@ -922,6 +924,11 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
         };
     }
     if (!@import("builtin").is_test) std.debug.print("expert cache: {d} MB, {d} slots a layer; {d} layers' experts resident\n", .{ mb, x.quota, nres });
+    if (gpa.alloc(?bpx.Layer, model.layers.len)) |bps| {
+        defer gpa.free(bps);
+        for (bps, model.layers) |*b, *l| b.* = l.moe.bp;
+        @import("xfreq.zig").load(x, bps);
+    } else |_| {}
     return x;
 }
 

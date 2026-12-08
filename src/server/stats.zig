@@ -16,7 +16,9 @@ pub const Engine = struct {
     vram_plan: ?@import("../engine/xadapt.zig").Report = null, // adaptive VRAM
 };
 
-pub const Cache = struct { hits: u64, lookups: u64, fills: u64 };
+/// hits/lookups: the cached layers' slots; uses/served: every routed decode entry and those
+/// from VRAM (resident layers too), Strata's per-entry hit rate.
+pub const Cache = struct { hits: u64, lookups: u64, fills: u64, uses: u64 = 0, served: u64 = 0 };
 
 const Last = struct {
     prompt_tokens: usize,
@@ -180,6 +182,9 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
                 .lookups = c.lookups,
                 .fills = c.fills,
                 .hit_rate = if (c.lookups > 0) @as(f64, @floatFromInt(c.hits)) / @as(f64, @floatFromInt(c.lookups)) else null,
+                .uses = c.uses,
+                .served = c.served,
+                .served_rate = if (c.uses > 0) @as(f64, @floatFromInt(c.served)) / @as(f64, @floatFromInt(c.uses)) else null,
             }) else null,
             .vram_plan = eng.vram_plan,
             .last = timing,
@@ -198,7 +203,7 @@ const Gpu = struct {
     power_limit_w: ?f32,
 };
 
-const CacheOut = struct { hits: u64, lookups: u64, fills: u64, hit_rate: ?f64 };
+const CacheOut = struct { hits: u64, lookups: u64, fills: u64, hit_rate: ?f64, uses: u64, served: u64, served_rate: ?f64 };
 
 test "parse /proc/stat and meminfo fields" {
     var cpus: [4]Cpu = undefined;
