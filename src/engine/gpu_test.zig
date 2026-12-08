@@ -760,6 +760,7 @@ test "the tensor-core GEMM gives mm_q8q8's floats, ragged rows and token counts"
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const calls0 = gpu_zig.tc_calls;
     var prng = std.Random.DefaultPrng.init(0x7c1);
     const rnd = prng.random();
     for ([_][2]usize{ .{ 256, 64 }, .{ 1030, 512 }, .{ 300, 2048 } }) |rc| {
@@ -784,9 +785,10 @@ test "the tensor-core GEMM gives mm_q8q8's floats, ragged rows and token counts"
                 g.* = try a.alloc(f32, n * rows);
                 try gpu.get(g.*, dy);
             }
-            for (got[0], got[1]) |w, g| try testing.expectApproxEqAbs(w, g, 1e-5 * (1 + @abs(w)));
+            try testing.expectEqualSlices(f32, got[1], got[0]); // bit for bit
         }
     }
+    try testing.expect(gpu_zig.tc_calls > calls0 or !gpu.hasMma());
     try testing.expect(!gpu.failed);
 }
 

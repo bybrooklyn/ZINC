@@ -17,6 +17,7 @@ var group_off = false;
 var gemm_off = false;
 /// ZINC_NO_TC=1: prefill GEMMs of 64+ tokens on dp4a (mm_q8q8), not the tensor cores.
 pub var tc_off = false;
+pub var tc_calls: usize = 0; // tests check the path ran
 
 /// Weights copied to VRAM, and one-token matvecs over them.
 const prof = @import("gpu_prof.zig");
@@ -730,6 +731,7 @@ pub const Gpu = struct {
             try self.launch((try self.act8Funcs())[0], .{ @intCast((need / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &pqx);
             var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
             if (n >= 64 and !tc_off and self.hasMma()) {
+                tc_calls += 1;
                 if (self.k_gemm_tc == null) self.k_gemm_tc = try self.func("mm_q8q8_tc");
                 return self.launch(self.k_gemm_tc.?, .{ (rows + 63) / 64, (nn + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, &pg);
             }
