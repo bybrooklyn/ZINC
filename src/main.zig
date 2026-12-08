@@ -40,6 +40,8 @@ fn run(init: std.process.Init) !u8 {
     }
 
     const cmd = args[1];
+    // serve/chat: re-run in a memory-floored user scope when that keeps the experts best
+    zinc.scope.maybe(io, arena, init.environ_map, args, zinc.engine.placement.qwen4.experts_file);
     if (std.mem.eql(u8, cmd, "serve")) return zinc.serve_cmd.run(io, init.gpa, arena, args[2..], stdout, stderr);
     if (std.mem.eql(u8, cmd, "chat")) return zinc.chat_cmd.run(io, init.gpa, args[2..], stdout, stderr);
 
