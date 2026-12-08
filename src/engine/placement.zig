@@ -307,7 +307,9 @@ test "experts copy: 12 GiB free on a 30 GiB box with swap still copies" {
 test "collaborator: bf16 trunk, full mirror, MTP, ~11 layers resident and a cache" {
     const p = plan(qwen4, collab_vram, 55 * GiB, .{ .ctx = 32768, .sessions = 3, .mtp = true, .ple = 19 * GiB });
     try t.expectEqual(Tier.bf16, p.tier);
-    try t.expect(p.attn_full and p.mtp_bytes > 0);
+    try t.expect(p.attn_full and p.mtp_bytes > 0 and p.mtp_x); // the head's experts too
+    // 8 GB (owner): the full mirror first leaves no room for them
+    try t.expect(!plan(qwen4, owner_vram, null, .{ .ctx = 32768, .mtp = true }).mtp_x);
     // past cache_first slots a layer, whole layers (396 MiB as 4-bit rows) go resident
     try t.expect(p.xres_layers >= 9 and p.xres_layers <= 13 and p.xcache_slots + 8 >= cache_first); // (256 MB steps)
     const used = p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.xres_bytes + p.xcache_mb * MiB;
