@@ -1,5 +1,7 @@
 pub const config = @import("config.zig");
 pub const shutdown = @import("sys/shutdown.zig");
+pub const cgroup = @import("sys/cgroup.zig");
+pub const resid = @import("sys/resid.zig");
 pub const preflight = @import("preflight.zig");
 pub const qpk = @import("pack/qpk.zig");
 pub const safetensors = @import("pack/safetensors.zig");
