@@ -514,6 +514,7 @@ test "zir load: vision and mtp may be left out at install, required parts may no
     try f.tmp.dir.writeFile(io, .{ .sub_path = "extras.safetensors", .data = try extras(a) });
     var o = opts(&f, "pkg", false);
     o.mtp = f.path("extras.safetensors");
+    try engine.draft_vocab.save(io, f.path("extras.safetensors.vocab"), &.{ 0, 3, 5 }); // the head's side file
     _ = try zb.build(io, gpa, &o, null);
     var pkg = try zv.open(io, gpa, o.out_dir);
     defer pkg.deinit();
@@ -532,6 +533,10 @@ test "zir load: vision and mtp may be left out at install, required parts may no
         var ck = try mount.open(io, gpa, o.out_dir);
         defer ck.deinit();
         try testing.expect(mount.present(&ck, "vision") and mount.present(&ck, "mtp"));
+        const v = (try mount.draftVocab(gpa, &ck, 8)).?;
+        defer gpa.free(v);
+        try testing.expectEqualSlices(u32, &.{ 0, 3, 5 }, v);
+        try testing.expectError(error.BadDraftVocab, mount.draftVocab(gpa, &ck, 5));
     }
 
     // vision removed after a full verify: refused until verified again, and only with the option

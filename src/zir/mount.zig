@@ -26,6 +26,23 @@ pub fn present(ck: *const Checkpoint, comp: []const u8) bool {
     return false;
 }
 
+/// Name of the MTP head's draft vocabulary in a package: i32 [n] ids, ascending (the
+/// `<head>.vocab` side file's ids, draft_vocab.zig).
+pub const draft_vocab_name = "mtp.draft_vocab";
+
+/// The package's draft vocabulary (allocated), or null if it has none.
+pub fn draftVocab(gpa: std.mem.Allocator, ck: *const Checkpoint, vocab: usize) !?[]u32 {
+    const t = ck.get(draft_vocab_name) orelse return null;
+    if (t.dtype != .i32 or t.shape.len != 1 or t.shape[0] == 0) return error.BadDraftVocab;
+    const ids = try gpa.alloc(u32, t.shape[0]);
+    errdefer gpa.free(ids);
+    for (ids, 0..) |*id, i| {
+        id.* = std.mem.readInt(u32, t.data[4 * i ..][0..4], .little);
+        if (id.* >= vocab or (i > 0 and id.* <= ids[i - 1])) return error.BadDraftVocab;
+    }
+    return ids;
+}
+
 /// Open the package in `dir`. Its stamp must match (`zn zir verify` writes it).
 pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
     var pkg = try zv.open(io, gpa, dir);

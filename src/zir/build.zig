@@ -13,12 +13,16 @@ const rowq = @import("../quant/rowq.zig");
 const rot = @import("../engine/rot.zig");
 const hot = @import("hot.zig");
 const ple_hot = @import("../engine/ple_hot.zig");
+const draft_vocab = @import("../engine/draft_vocab.zig");
+const mount = @import("mount.zig");
 
 pub const Options = struct {
     model_dir: []const u8,
     experts: []const u8,
     out_dir: []const u8,
     mtp: ?[]const u8 = null,
+    /// The head's draft vocabulary; default `<mtp>.vocab` when it exists (mount.draftVocab).
+    mtp_vocab: ?[]const u8 = null,
     vision: bool = true,
     ple_q8: bool = false,
     /// PLE n-gram tables in a compact row codec (q8g128 or q4g32); wins over ple_q8.
@@ -449,6 +453,15 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
         diag.set("no tokenizer.json in '{s}'", .{o.model_dir});
         return error.NoTokenizer;
     };
+    var vocab: ?[]const u32 = null;
+    if (o.mtp) |p| {
+        const vp = o.mtp_vocab orelse try draft_vocab.sidePath(a, p);
+        vocab = draft_vocab.load(io, a, vp, cfg.vocab_size) catch |e| {
+            diag.set("draft vocabulary '{s}': {s}", .{ vp, @errorName(e) });
+            return e;
+        };
+        if (vocab == null and o.mtp_vocab != null) return error.FileNotFound;
+    }
     var hot_layers: []const hot.Layer = &.{};
     if (o.ple_rows != null) if (o.ple_hot) |n| {
         const tj = try cwd.readFileAlloc(io, tok, a, .limited(64 << 20));
@@ -503,6 +516,12 @@ pub fn build(io: std.Io, gpa: std.mem.Allocator, o: *const Options, log: ?*std.I
             if (std.mem.eql(u8, cl.comp, name)) try b.addTensor(n, ck.get(n).?, cl);
         }
         if (std.mem.eql(u8, name, "ple")) try b.addHot(&ck);
+        if (std.mem.eql(u8, name, "mtp") and b.entries.items.len > 0) if (vocab) |v|
+            try b.addRaw(mount.draft_vocab_name, .i32, &.{v.len}, 4 * v.len, v, struct {
+                fn f(bb: *Builder, ids: []const u32) !void {
+                    for (ids) |id| try bb.put(std.mem.asBytes(&std.mem.nativeToLittle(u32, id)));
+                }
+            }.f);
         try b.close();
         const n = b.entries.items.len;
         try b.endComponent(name, optional);
