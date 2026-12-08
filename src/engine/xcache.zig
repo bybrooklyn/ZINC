@@ -10,9 +10,14 @@ const bpx = @import("bpx.zig");
 const xrot = @import("xrot.zig");
 const xpack = @import("xpack.zig");
 const xslots = @import("xslots.zig");
+const xslab = @import("xslab.zig");
 
 const Ptr = hal.DevPtr;
 pub const max_hits = 8;
+/// Slab size of the slot pool (xslab.zig) and a slot stride other than slot_bytes (tests: a
+/// slab a rank of slots on the tiny model).
+pub var slab_bytes: usize = 64 << 20;
+pub var slot_stride: ?usize = null;
 
 /// ZINC_XCACHE_POLICY (lfu, lru2), ZINC_XCACHE_FILLS (a token), ZINC_XCACHE_HALF (tokens),
 /// ZINC_XCACHE_WEIGHTED=1 (lfu counts router weight, not uses).
@@ -36,7 +41,10 @@ pub const XCache = struct {
     inter: usize,
     quota: usize, // slots per layer
     slot_bytes: usize,
-    pool: Ptr,
+    pool: Ptr, // region.base: slot p at pool + p * stride
+    stride: usize,
+    region: xslab.Region,
+    phys: []u32 = &.{}, // [slots] xslots slot -> pool slot (resizing moves slots between slabs)
     res: []Ptr = &.{}, // [L] every expert of a resident layer, by expert; 0: not resident
     s: xslots.Slots, // what the slots hold; fills land after the step (flushFills)
     lbp: []bpx.Layer, // [L] each layer's experts, for its fills
@@ -81,13 +89,16 @@ pub const XCache = struct {
         const x = try gpa.create(XCache);
         const n = quota * (layers - nres);
         // empty first, so deinit can unwind a partial init (it also destroys x)
-        x.* = .{ .gpa = gpa, .gpu = gpu, .layers = layers, .experts = experts, .hidden = hidden, .inter = inter, .quota = quota, .slot_bytes = slot_bytes, .pool = 0, .s = undefined, .lbp = &.{}, .table = 0, .wts = 0, .gu = 0, .aq = 0, .as = 0, .yk = 0, .yg = 0, .rowbuf = &.{}, .k = undefined };
+        x.* = .{ .gpa = gpa, .gpu = gpu, .layers = layers, .experts = experts, .hidden = hidden, .inter = inter, .quota = quota, .slot_bytes = slot_bytes, .pool = 0, .stride = slot_stride orelse slot_bytes, .region = .{ .gpa = gpa, .slab = 0, .fixed = true }, .s = undefined, .lbp = &.{}, .table = 0, .wts = 0, .gu = 0, .aq = 0, .as = 0, .yk = 0, .yg = 0, .rowbuf = &.{}, .k = undefined };
         x.s = xslots.Slots.init(gpa, experts, q, o) catch |e| {
             gpa.destroy(x);
             return e;
         };
         errdefer x.deinit();
-        if (n > 0) x.pool = try hal.Backend.alloc(n * slot_bytes);
+        x.region = try xslab.Region.init(gpa, layers * experts * x.stride, slab_bytes, n * x.stride);
+        x.pool = x.region.base;
+        x.phys = try gpa.alloc(u32, n);
+        for (x.phys, 0..) |*v, i| v.* = @intCast(i);
         x.lbp = try gpa.alloc(bpx.Layer, layers);
         x.table = try gpu.allocF32(1 + max_hits);
         x.wts = try gpu.allocF32(max_hits);
@@ -107,7 +118,9 @@ pub const XCache = struct {
 
     pub fn deinit(x: *XCache) void {
         if (x.rot) |r| r.deinit(x.gpa);
-        if (x.pool != 0) hal.Backend.free(x.pool);
+        hal.Backend.syncStream(x.gpu.stream) catch {};
+        x.region.deinit();
+        x.gpa.free(x.phys);
         for (x.res) |p| if (p != 0) hal.Backend.free(p);
         x.gpa.free(x.res);
         for ([_]Ptr{ x.table, x.wts, x.gu, x.aq, x.as, x.yk, x.yg }) |p| x.gpu.freeDev(p);
@@ -142,12 +155,75 @@ pub const XCache = struct {
 
     /// The slot of (layer, expert) if cached (and count the use).
     pub fn lookup(x: *XCache, li: usize, e: usize) ?u32 {
-        return x.s.lookup(li, e);
+        return if (x.s.lookup(li, e)) |sl| x.phys[sl] else null;
     }
 
     /// lookup, the use counted as the router's weight w.
     pub fn lookupW(x: *XCache, li: usize, e: usize, w: f32) ?u32 {
-        return x.s.lookupW(li, e, w);
+        return if (x.s.lookupW(li, e, w)) |sl| x.phys[sl] else null;
+    }
+
+    /// VRAM the slots and resident layers hold.
+    pub fn heldBytes(x: *const XCache) u64 {
+        var n: u64 = x.region.bytes();
+        for (x.res) |p| n += @intFromBool(p != 0) * x.experts * x.slot_bytes;
+        return n;
+    }
+
+    /// Between steps (no fill pending): the first `nres` layers hold no slots, the others
+    /// `quota` each. Slabs are mapped before and unmapped after; an entry kept from a slab
+    /// that goes moves down first (a copy in VRAM). A refused map changes nothing.
+    pub fn setQuota(x: *XCache, nres: usize, quota: usize) !void {
+        const q = try x.gpa.alloc(usize, x.layers);
+        defer x.gpa.free(q);
+        var total: usize = 0;
+        for (q, 0..) |*v, l| {
+            v.* = if (l < nres) 0 else @min(quota, x.experts);
+            total += v.*;
+        }
+        const r = &x.region;
+        const slabs = if (r.fixed) r.mapped else std.math.divCeil(usize, total * x.stride, r.slab) catch unreachable;
+        if (r.fixed and total * x.stride > r.bytes()) return error.Fixed;
+        if (slabs > r.mapped) try r.resize(slabs);
+        const cap = if (r.fixed) r.bytes() / x.stride else slabs * r.slab / x.stride;
+        const phys = try x.gpa.alloc(u32, total);
+        errdefer x.gpa.free(phys);
+        var taken = try std.DynamicBitSetUnmanaged.initEmpty(x.gpa, @max(cap, 1));
+        defer taken.deinit(x.gpa);
+        const from = try x.s.resize(x.gpa, q);
+        defer x.gpa.free(from);
+        const none = std.math.maxInt(u32);
+        for (from, phys) |f, *p| {
+            p.* = none;
+            if (f >= 0 and x.phys[@intCast(f)] < cap) {
+                p.* = x.phys[@intCast(f)];
+                taken.set(p.*);
+            }
+        }
+        var next: u32 = 0;
+        for (from, phys) |f, *p| if (p.* == none) {
+            while (taken.isSet(next)) next += 1;
+            taken.set(next);
+            if (f >= 0) try hal.Backend.copy(x.pool + next * x.stride, x.pool + x.phys[@intCast(f)] * x.stride, x.slot_bytes, x.gpu.stream);
+            p.* = next;
+        };
+        x.gpa.free(x.phys);
+        x.phys = phys;
+        x.quota = quota;
+        if (slabs < r.mapped) {
+            try hal.Backend.syncStream(x.gpu.stream); // copies and kernels done reading
+            try r.resize(slabs);
+        }
+    }
+
+    /// Publish a filled layer (every expert at p + e * slot_bytes), or take one back (p = 0;
+    /// the caller frees it once the GPU is done with it).
+    pub fn setResident(x: *XCache, li: usize, p: Ptr) !void {
+        if (x.res.len == 0) {
+            x.res = try x.gpa.alloc(Ptr, x.layers);
+            @memset(x.res, 0);
+        }
+        x.res[li] = p;
     }
 
     /// At the start of a token: refill the budget of fills.
@@ -193,7 +269,7 @@ pub const XCache = struct {
         if (x.s.n_pending == 0) return;
         if (x.sent == null) x.sent = hal.Backend.createEvent();
         defer hal.Backend.recordEvent(x.sent, x.gpu.stream) catch {};
-        for (x.s.pending[0..x.s.n_pending], 0..) |p, i| try hal.Backend.upload(x.pool + p.slot * x.slot_bytes, x.buf(i), x.gpu.stream);
+        for (x.s.pending[0..x.s.n_pending], 0..) |p, i| try hal.Backend.upload(x.pool + x.phys[p.slot] * x.stride, x.buf(i), x.gpu.stream);
         x.s.land();
     }
 
@@ -203,7 +279,7 @@ pub const XCache = struct {
         try hal.Backend.upload(dst, b, x.gpu.stream);
     }
 
-    fn convert(x: *XCache, gu: *const bpx.XMat, dn: *const bpx.XMat, b: []u8) void {
+    pub fn convert(x: *const XCache, gu: *const bpx.XMat, dn: *const bpx.XMat, b: []u8) void {
         var at: usize = 0;
         at += rows(gu, 2 * x.inter, x.hidden, b[at..]);
         at += rows(dn, x.hidden, x.inter, b[at..]);
@@ -214,18 +290,18 @@ pub const XCache = struct {
     /// the weighted sum lands in yg. The launches are the same whatever the hits.
     pub fn run(x: *XCache, slots: []const u32, weights: []const f32, xq: Ptr, xs: Ptr) !void {
         try x.putHits(slots, weights);
-        return x.runOn(x.pool, xq, xs, x.yg);
+        return x.runOn(x.pool, x.stride, xq, xs, x.yg);
     }
 
     /// run on resident layer li: `experts` are expert numbers.
     pub fn runLayer(x: *XCache, li: usize, experts: []const u32, weights: []const f32, xq: Ptr, xs: Ptr) !void {
         try x.putHits(experts, weights);
-        return x.runOn(x.res[li], xq, xs, x.yg);
+        return x.runOn(x.res[li], x.slot_bytes, xq, xs, x.yg);
     }
 
     /// Run resident layer li on what route chose, the sum written to y: nothing comes back.
     pub fn runRouted(x: *XCache, li: usize, xq: Ptr, xs: Ptr, y: Ptr) !void {
-        return x.runOn(x.res[li], xq, xs, y);
+        return x.runOn(x.res[li], x.slot_bytes, xq, xs, y);
     }
 
     /// moe.route on the GPU: the choice into table, the weights into wts.
@@ -251,13 +327,13 @@ pub const XCache = struct {
     }
 
     /// The hits in table/wts on pool, the weighted sum into y.
-    fn runOn(x: *XCache, pool_: Ptr, xq: Ptr, xs: Ptr, y: Ptr) !void {
+    fn runOn(x: *XCache, pool_: Ptr, stride: usize, xq: Ptr, xs: Ptr, y: Ptr) !void {
         const I = x.inter;
         const H = x.hidden;
         var pool = pool_;
         var sl = x.table + 4;
         var cnt = x.table;
-        var sb: u64 = x.slot_bytes;
+        var sb: u64 = stride;
         var moff: u64 = 0;
         var pxq = xq;
         var pxs = xs;
