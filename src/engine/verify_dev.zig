@@ -118,6 +118,11 @@ pub const Verify = struct {
 
     /// Each GDN layer's state-sized buffer (and the history's, for copies), made once.
     pub fn stateBufs(v: *Verify, d: *Dev, hist: bool) !void {
+        var none = true;
+        for (v.gdn) |g| if (g) |x| {
+            none = none and x.s != 0 and (!hist or x.hist != 0);
+        };
+        if (none) return;
         try d.gpu.segEnd(); // allocations sync the stream
         for (v.gdn) |*g| if (g.*) |*x| {
             if (x.s == 0) x.s = try v.alloc(d, v.slen);
@@ -211,15 +216,19 @@ pub const Verify = struct {
 /// The made (or grown) buffers for rounds of n tokens.
 fn ensure(d: *Dev, m: *const Model, st: *const State, n: usize) !*Verify {
     var prof: round_dev.Prof = .{};
-    if (d.vf) |v| {
-        if (v.cap >= n) return v;
+    if (d.vf) |v| if (v.cap < n) {
         prof = v.prof;
         v.deinit(d);
         d.vf = null;
+    };
+    if (d.vf == null) {
+        d.vf = try Verify.init(d, m, st, n);
+        d.vf.?.prof = prof;
     }
-    d.vf = try Verify.init(d, m, st, n);
-    d.vf.?.prof = prof;
-    return d.vf.?;
+    const v = d.vf.?;
+    // the state copies (ZINC_GDN_SNAP) or the pass's scratch, before ready says yes
+    if (gdn_round.old() or v.scratch) try v.stateBufs(d, gdn_round.old());
+    return v;
 }
 
 /// Whether rounds of n tokens can run (their buffers made); false on running out of VRAM.

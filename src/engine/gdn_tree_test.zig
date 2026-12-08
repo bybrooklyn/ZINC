@@ -11,7 +11,7 @@ const devstep = @import("devstep.zig");
 const gdn_tree = @import("gdn_tree.zig");
 const Ptr = hal.DevPtr;
 
-const Shape = struct { nk: usize, dk: usize, nv: usize, dv: usize, K: usize = 4 };
+pub const Shape = struct { nk: usize, dk: usize, nv: usize, dv: usize, K: usize = 4 };
 
 fn cfgOf(comptime s: Shape) type {
     return struct {
@@ -26,13 +26,13 @@ fn fill(a: std.mem.Allocator, r: std.Random, n: usize, s: f32) ![]f32 {
 }
 
 /// One layer on the GPU: weights, state, a round's projections, outputs; a Dev stub on it.
-fn Rig(comptime s: Shape) type {
+pub fn Rig(comptime s: Shape) type {
     return struct {
-        const c = cfgOf(s).c;
-        const vd = s.nv * s.dv;
-        const cd = 2 * s.nk * s.dk + vd;
-        const ns = s.nv * s.dk * s.dv;
-        const nh = (s.K - 1) * cd;
+        pub const c = cfgOf(s).c;
+        pub const vd = s.nv * s.dv;
+        pub const cd = 2 * s.nk * s.dk + vd;
+        pub const ns = s.nv * s.dk * s.dv;
+        pub const nh = (s.K - 1) * cd;
         gpu: *Gpu,
         d: devstep.Dev,
         gds: [1]?devstep.GdnDev,
@@ -41,7 +41,7 @@ fn Rig(comptime s: Shape) type {
         bufs: [12]Ptr = @splat(0),
         n: usize,
 
-        fn init(x: *@This(), gpu: *Gpu, a: std.mem.Allocator, r: std.Random, n: usize) !void {
+        pub fn init(x: *@This(), gpu: *Gpu, a: std.mem.Allocator, r: std.Random, n: usize) !void {
             x.* = .{ .gpu = gpu, .d = undefined, .gds = undefined, .host_s = try fill(a, r, ns, 0.05), .host_h = try fill(a, r, nh, 1), .n = n };
             const aexp = try fill(a, r, s.nv, 0.5);
             for (aexp) |*v| v.* = @abs(v.*);
@@ -66,23 +66,25 @@ fn Rig(comptime s: Shape) type {
             x.d.gdn_regs = false;
         }
 
-        fn deinit(x: *@This()) void {
+        pub fn deinit(x: *@This()) void {
             for (x.bufs) |p| if (p != 0) x.gpu.freeDev(p);
             if (x.d.scr != 0) x.gpu.freeDev(x.d.scr);
         }
 
-        fn reset(x: *@This()) !void {
+        pub fn reset(x: *@This()) !void {
             try x.gpu.put(x.bufs[0], x.host_s);
             try x.gpu.put(x.bufs[1], x.host_h);
         }
 
-        fn pass(x: *@This(), segs: []const usize) !void {
+        pub fn pass(x: *@This(), segs: []const usize) !void {
             const b = x.bufs;
-            try gdn_tree.run(&x.d, c, 0, x.n, try gdn_tree.word(segs), b[6], b[7], b[8], b[9], b[10], b[11], b[11] + x.n * cd * 4);
+            var n: usize = 0;
+            for (segs) |l| n += l;
+            try gdn_tree.run(&x.d, c, 0, n, try gdn_tree.word(segs), b[6], b[7], b[8], b[9], b[10], b[11], b[11] + x.n * cd * 4);
         }
 
         /// rows [r0, r0 + n) run into the state in place (a commit, or the old rounds' run).
-        fn rows(x: *@This(), r0: usize, n: usize, regs: bool) !void {
+        pub fn rows(x: *@This(), r0: usize, n: usize, regs: bool) !void {
             const b = x.bufs;
             const off = devstep.Dev.off;
             x.d.gdn_regs = regs;
@@ -149,4 +151,5 @@ test "a GDN round on the GPU: branches as run alone, the state untouched, any pr
 
 test {
     _ = @import("gdn_tree.zig");
+    _ = @import("gdn_tree_bench.zig");
 }
