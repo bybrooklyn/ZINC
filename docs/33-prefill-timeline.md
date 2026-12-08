@@ -275,7 +275,8 @@ least modelled time (xpf.Cost).
 
 `zn gen --max-tokens 8`, ZINC_TTFT_PROF=1, one run each (2026-12-08 afternoon, other
 agents' jobs on the CPU; the plan's trunk tier flips between bf16 and tiered with ~0.1 GiB
-of desktop VRAM, so each row names its own):
+of desktop VRAM, so each row names its own). "After" is the branch at f91a7a1b, before the
+Cost recalibration, the embedding warm and the buffers freed after a raised chunk:
 
 | prompt (tokens) | before (main, 09:40) | after | after, what ran |
 |---|---|---|---|
