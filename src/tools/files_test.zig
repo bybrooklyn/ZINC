@@ -37,3 +37,22 @@ test "save, read back, attach whole or as a note, unpack a zip" {
     try testing.expectEqualStrings("hello\n", try s.readWorkspace(a, "c1", "pack/a.txt", 100));
     try testing.expectError(error.BadPath, s.readWorkspace(a, "c1", "../x", 100));
 }
+
+test "a symlink run_code left in the workspace does not lead out" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try tmpStore(a, &tmp);
+    var w = try std.Io.Dir.cwd().openDir(testing.io, try s.workspace(a, "c1"), .{});
+    defer w.close(testing.io);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "secret", .data = "key" });
+    try w.symLink(testing.io, "../../secret", "out", .{});
+    try w.symLink(testing.io, "../..", "up", .{});
+    try testing.expectError(error.AccessDenied, s.readWorkspace(a, "c1", "out", 100));
+    try testing.expectError(error.AccessDenied, s.writeWorkspace(a, "c1", "out", "x"));
+    try testing.expectError(error.AccessDenied, s.writeWorkspace(a, "c1", "up/made/f", "x"));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "made", .{}));
+    try testing.expectEqualStrings("key", try tmp.dir.readFileAlloc(testing.io, "secret", a, .limited(10)));
+}

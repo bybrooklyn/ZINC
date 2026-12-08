@@ -3,6 +3,7 @@
 const std = @import("std");
 const extract = @import("extract.zig");
 const zipr = @import("zipr.zig");
+const beneath = @import("beneath.zig");
 pub const Kind = extract.Kind;
 
 pub const Info = struct { id: []const u8, name: []const u8, kind: Kind, bytes: usize, tokens: usize };
@@ -78,7 +79,7 @@ pub const Store = struct {
         const clean = try cleanPath(a, rel);
         var dir = try cwd().openDir(s.io, try s.workspace(a, conv), .{});
         defer dir.close(s.io);
-        const f = try dir.openFile(s.io, clean, .{ .resolve_beneath = true });
+        const f = try beneath.openRead(s.io, dir, clean);
         defer f.close(s.io);
         var buf: [4096]u8 = undefined;
         var r = f.reader(s.io, &buf);
@@ -92,9 +93,8 @@ pub const Store = struct {
         const clean = try cleanPath(a, rel);
         var dir = try cwd().openDir(s.io, try s.workspace(a, conv), .{});
         defer dir.close(s.io);
-        if (std.fs.path.dirname(clean)) |d| try dir.createDirPath(s.io, d);
         // no way out through a symlink run_code left behind
-        const f = try dir.createFile(s.io, clean, .{ .resolve_beneath = true });
+        const f = try beneath.create(s.io, dir, clean);
         defer f.close(s.io);
         try f.writeStreamingAll(s.io, data);
     }
@@ -235,4 +235,5 @@ test "paths stay inside the workspace" {
 
 test {
     _ = @import("files_test.zig");
+    _ = @import("beneath.zig");
 }
