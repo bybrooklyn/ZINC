@@ -1,7 +1,7 @@
 //! `zn bench xcache`: replay a route trace (ZINC_ROUTE_TRACE) against expert-cache policies
 //! and VRAM splits; `--gen FILE` writes a synthetic trace instead. No model, no GPU.
 //!   zn bench xcache --gen FILE [--tokens N --seed N --head X --lam-lo X --lam-hi X --s-lo X --s-hi X --mix X --stick X --topic-len X]
-//!   zn bench xcache --trace FILE [--mb N | --vram-free 4.5G] [--skip N]
+//!   zn bench xcache --trace FILE [--mb N | --vram-free 4.5G] [--skip N] [--cache-first N]
 //!     [--rt-us X --bw X --total-ms X] [--quick]
 //! ms a token = base + trips x rt + CPU expert bytes / bw + fill conversion past the lm_head.
 const std = @import("std");
@@ -49,7 +49,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (std.mem.eql(u8, a, "--gen")) gen_path = v else if (std.mem.eql(u8, a, "--trace")) trace_path = v else if (std.mem.eql(u8, a, "--mb")) try mbs.append(gpa, n) else if (std.mem.eql(u8, a, "--vram-free")) {
             const p = placement.plan(placement.qwen4, placement.parseSize(v) orelse return usage(out), null, .{});
             try mbs.append(gpa, (p.xres_bytes >> 20) + p.xcache_mb + leftover(p));
-        } else if (std.mem.eql(u8, a, "--skip")) skip = n else if (std.mem.eql(u8, a, "--rt-us")) {
+        } else if (std.mem.eql(u8, a, "--skip")) skip = n else if (std.mem.eql(u8, a, "--cache-first")) cache_first = n else if (std.mem.eql(u8, a, "--rt-us")) {
             model.rt_us = f;
         } else if (std.mem.eql(u8, a, "--bw")) {
             model.bw = f;
@@ -86,10 +86,11 @@ fn leftover(p: placement.Plan) u64 {
     return (v -| used) >> 20;
 }
 
+var cache_first: usize = placement.cache_first;
 var model: Model = .{};
 
 fn usage(out: *std.Io.Writer) !u8 {
-    try out.writeAll("usage: zn bench xcache --gen FILE [--tokens N --seed N --head X --lam-lo X --lam-hi X --s-lo X --s-hi X --mix X --stick X --topic-len X] | --trace FILE [--mb N | --vram-free 4.5G] [--skip N] [--rt-us X --bw X --total-ms X] [--quick]\n");
+    try out.writeAll("usage: zn bench xcache --gen FILE [--tokens N --seed N --head X --lam-lo X --lam-hi X --s-lo X --s-hi X --mix X --stick X --topic-len X] | --trace FILE [--mb N | --vram-free 4.5G] [--skip N] [--cache-first N] [--rt-us X --bw X --total-ms X] [--quick]\n");
     return 2;
 }
 
@@ -109,13 +110,18 @@ fn budget(gpa: std.mem.Allocator, t: *const rt.Trace, mb: u64, skip: usize, quic
     const left = n_slots - nres * E;
     const plan_q = try a.alloc(usize, L);
     for (plan_q, 0..) |*q, l| q.* = if (l < nres) E else if (left / L >= 16) @min(E, left / L) else 0;
+    // the plan: the cache first, whole layers past cache_first slots a layer
+    const nr = placement.residentFor(n_slots, L, E, cache_first);
+    const new_q = try a.alloc(usize, L);
+    for (new_q, 0..) |*q, l| q.* = if (l < nr) E else if (nr < L) @min(E, (n_slots - nr * E) / (L - nr)) else 0;
     const uni = try a.alloc(usize, L);
     @memset(uni, @min(E, n_slots / L));
     const glob = try globalQuota(a, t, n_slots, @max(skip, 512));
-    try out.print("\n{d} MB of expert VRAM = {d} slots ({d:.1}% of experts): the old plan {d} resident layers + {d} a layer; uniform {d} a layer\n", .{ mb, n_slots, 100 * @as(f64, @floatFromInt(n_slots)) / @as(f64, @floatFromInt(L * E)), nres, plan_q[L - 1], uni[0] });
+    try out.print("\n{d} MB of expert VRAM = {d} slots ({d:.1}% of experts): the old plan {d} resident layers + {d} a layer, the new {d} + {d}; uniform {d} a layer\n", .{ mb, n_slots, 100 * @as(f64, @floatFromInt(n_slots)) / @as(f64, @floatFromInt(L * E)), nres, plan_q[L - 1], nr, new_q[L - 1], uni[0] });
     var rows: std.ArrayList(Row) = .empty;
     const lru2: xslots.Opts = .{ .policy = .lru2, .fills = 2 };
     try rows.append(a, .{ .name = "old plan, lru2 f2", .quota = plan_q, .cfg = .{ .quota = plan_q, .o = lru2 } });
+    try rows.append(a, .{ .name = "new plan, lfu f3 h64", .quota = new_q, .cfg = .{ .quota = new_q } });
     const fills = if (quick) &[_]usize{ 2, 3 } else &[_]usize{ 2, 3, 4, 8, 16 };
     for (fills) |f| try rows.append(a, .{ .name = try std.fmt.allocPrint(a, "uniform lru2 f{d}", .{f}), .quota = uni, .cfg = .{ .quota = uni, .o = .{ .policy = .lru2, .fills = f } } });
     try rows.append(a, .{ .name = "uniform lru2 f64 (12-06)", .quota = uni, .cfg = .{ .quota = uni, .o = .{ .policy = .lru2, .fills = 64 } } });

@@ -885,13 +885,17 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
     const c = &model.cfg;
     const nres = residentLayers(gpu, model);
     const per = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter) * c.num_experts;
-    const mb: u64 = if (std.c.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else if (placement.current) |p| planned(p, gpu, model, nres * per) else blk: {
+    const mb: u64 = if (std.c.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else if (placement.current) |p| planned(p, gpu, model, nres, per) else blk: {
         const free = gpu.freeVram();
         const keep: u64 = 700 << 20;
         break :blk if (free > keep) @min((free - keep) >> 20, 3072) / 256 * 256 else 0;
     };
     if (mb == 0 and nres == 0) return null;
-    const x = (xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k, xcache.envOpts()) catch |e| {
+    const x = (xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k, opts: {
+        var o = xcache.envOpts();
+        o.res_layers = nres;
+        break :opts o;
+    }) catch |e| {
         std.debug.print("expert cache: {d} MB failed ({s}); none\n", .{ mb, @errorName(e) });
         return null;
     }) orelse return null;
@@ -915,11 +919,12 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
 
 /// The plan's cache, shrunk if VRAM is short now of the mirror's and MTP head's room
 /// still to come (the desktop may have grown since).
-fn planned(p: placement.Plan, gpu: *Gpu, model: *const Model, resident: u64) u64 {
-    const keep = placement.headroom + p.attn_bytes + placement.mtp_pending + resident;
+fn planned(p: placement.Plan, gpu: *Gpu, model: *const Model, nres: usize, per: u64) u64 {
+    const keep = placement.headroom + p.attn_bytes + placement.mtp_pending + nres * per;
     const mb = @min(p.xcache_mb, (gpu.freeVram() -| keep) >> 20) / 256 * 256;
     const slot = xcache.XCache.slotBytes(model.cfg.hidden_size, model.cfg.moe_inter);
-    return if ((mb << 20) / slot / model.layers.len >= placement.min_slots) mb else 0;
+    if (nres >= model.layers.len) return 0;
+    return if ((mb << 20) / slot / (model.layers.len - nres) >= placement.min_slots) mb else 0;
 }
 
 /// Layers whose experts all go to VRAM (ZINC_XRES_LAYERS, else the plan's), as many as

@@ -1,8 +1,8 @@
 //! Where the weights and caches go, decided once from free VRAM, free RAM and the model's
 //! sizes. VRAM, in order: the int8 trunk, the GPU attention mirror for 16K tokens, the
 //! trunk's upgrade (bf16 > tiered > int8; real-model KL vs bf16 ~0.001 / 0.0167 / 0.027),
-//! the mirror for the rest of the working context, the MTP head, whole layers of experts,
-//! then the expert cache. RAM: the experts' copy, the session slots, the PLE cache.
+//! the mirror for the rest of the working context, the MTP head, then the experts: the
+//! cache up to cache_first slots a layer, past that whole layers resident. RAM: the experts' copy, the session slots, the PLE cache.
 //! --ctx is a cap, not a reservation: everything is sized for min(ctx, working).
 const std = @import("std");
 
@@ -18,8 +18,20 @@ pub const ram_margin: u64 = 4 * GiB;
 /// take the same RAM as page cache, and the copy drops the file's cached pages as it goes.
 pub const copy_margin: u64 = 2 * GiB;
 /// Fewer expert-cache slots a layer than this serve too little to pay (3-4 measured no
-/// speedup, docs/21): no cache then.
-pub const min_slots = 16;
+/// speedup with the old LRU, docs/21; `zn bench xcache` puts 8 at ~20% of expert uses).
+pub const min_slots = 8;
+/// Slots a layer the cache fills before whole layers go resident: a layer's last experts
+/// serve little (docs/09: the busiest 25% take 81% of a document's choices), while a
+/// resident layer also skips its CPU handoff.
+pub const cache_first = 96;
+
+/// Whole resident layers for `slots` expert slots of VRAM (the rest is the cache).
+pub fn residentFor(slots: u64, layers: usize, experts: usize, first: usize) usize {
+    if (slots >= layers * experts) return layers;
+    const cf = @min(first, experts - 1);
+    if (slots <= cf * layers) return 0;
+    return @intCast(@min(layers, (slots - cf * layers) / (experts - cf)));
+}
 /// Context the attention mirror gets before the trunk goes above int8.
 pub const mirror_first = 16384;
 /// Context the plan sizes for when --ctx is larger: longer conversations put mirror layers
@@ -150,9 +162,9 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
             left -= m;
         }
     }
-    // whole layers of experts first: they take the layer's expert work off the CPU
+    // the cache first (the busiest experts of every layer), whole layers past cache_first
     const per = z.slot * z.experts;
-    const auto_res = if (per == 0 or w.xcache_mb != null) 0 else @min(z.layers, left / per);
+    const auto_res = if (per == 0 or w.xcache_mb != null) 0 else @min(left / per, residentFor(left / z.slot, z.layers, z.experts, cache_first));
     p.xres_layers = @min(z.layers, w.xres_layers orelse auto_res);
     p.xres_bytes = p.xres_layers * per;
     left -|= p.xres_bytes;
@@ -160,12 +172,12 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
         p.xcache_pinned = true;
         p.xcache_mb = mb;
     } else {
-        const all = z.slot * z.layers * z.experts;
-        const mb = @min(left, all) / MiB / 256 * 256;
-        const slots = if (z.slot == 0) 0 else mb * MiB / z.slot / z.layers;
+        const rest = z.layers - p.xres_layers;
+        const mb = @min(left, z.slot * rest * z.experts) / MiB / 256 * 256;
+        const slots = if (z.slot == 0 or rest == 0) 0 else mb * MiB / z.slot / rest;
         p.xcache_mb = if (slots >= min_slots) mb else 0;
     }
-    if (z.slot > 0 and z.layers > 0) p.xcache_slots = @intCast(@min(z.experts, p.xcache_mb * MiB / z.slot / z.layers));
+    if (z.slot > 0 and z.layers > p.xres_layers) p.xcache_slots = @intCast(@min(z.experts, p.xcache_mb * MiB / z.slot / (z.layers - p.xres_layers)));
 }
 
 fn ram(p: *Plan, z: Sizes, r: u64, w: Want) void {
@@ -236,7 +248,7 @@ const t = std.testing;
 const owner_vram = 4400 * MiB;
 const collab_vram = 14848 * MiB;
 
-test "owner: int8 trunk, the whole mirror, no expert cache; experts copied" {
+test "owner: int8 trunk, the whole mirror, a small expert cache; experts copied" {
     const p = plan(qwen4, owner_vram, 20 * GiB, .{ .sessions = 3 });
     // tiered (3.46 GiB) leaves no room for 16K tokens of mirror: int8 keeps attention on the GPU
     try t.expectEqual(Tier.int8, p.tier);
@@ -244,7 +256,7 @@ test "owner: int8 trunk, the whole mirror, no expert cache; experts copied" {
     // with a context of 4K, tiered fits beside its mirror
     const s = plan(qwen4, owner_vram, null, .{ .ctx = 4096 });
     try t.expect(s.tier == .tiered and s.attn_full);
-    try t.expectEqual(@as(u64, 0), p.xcache_mb);
+    try t.expect(p.xcache_mb == 512 and p.xcache_slots == 8 and p.xres_layers == 0);
     try t.expect(p.experts_ram);
     const one = 32768 * qwen4.conv_tok + qwen4.conv_fixed;
     try t.expect(p.session_bytes > one and p.session_bytes < 3 * one); // half the spare RAM
@@ -261,11 +273,12 @@ test "experts copy: 12 GiB free on a 30 GiB box with swap still copies" {
     try t.expect(plan(qwen4, owner_vram, 15 * GiB, .{}).experts_ram); // 12.97 + 2 GiB
 }
 
-test "collaborator: bf16 trunk, full mirror, MTP and ~22 layers of experts in VRAM" {
+test "collaborator: bf16 trunk, full mirror, MTP, ~11 layers resident and a cache" {
     const p = plan(qwen4, collab_vram, 55 * GiB, .{ .ctx = 32768, .sessions = 3, .mtp = true, .ple = 19 * GiB });
     try t.expectEqual(Tier.bf16, p.tier);
     try t.expect(p.attn_full and p.mtp_bytes > 0);
-    try t.expect(p.xres_layers >= 20 and p.xres_layers <= 24); // 396 MiB a layer as 4-bit rows
+    // past cache_first slots a layer, whole layers (396 MiB as 4-bit rows) go resident
+    try t.expect(p.xres_layers >= 9 and p.xres_layers <= 13 and p.xcache_slots >= cache_first);
     const used = p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.xres_bytes + p.xcache_mb * MiB;
     try t.expect(used <= collab_vram);
     // with resident layers off, the cache takes it: several GB (the old 3072 MB cap gave 49)
@@ -285,9 +298,11 @@ test "overrides: forced trunk, pinned cache, CPU attention, no GPU" {
     try t.expect(c.vram == null and c.experts_ram);
     // resident layers and the cache never take the trunk's or the mirror's room
     const big = plan(qwen4, 24 * GiB, null, .{ .ctx = 1 << 18 });
-    try t.expect(big.tier == .bf16 and big.attn_full and big.xres_layers > 20);
+    try t.expect(big.tier == .bf16 and big.attn_full and big.xres_layers == 40);
+    const mid = plan(qwen4, 20 * GiB, null, .{});
+    try t.expect(mid.xres_layers > 20 and mid.xres_layers < 40 and mid.xcache_slots >= cache_first);
     try t.expectEqual(@as(usize, 40), plan(qwen4, 48 * GiB, null, .{}).xres_layers);
-    try t.expect(plan(qwen4, owner_vram, null, .{}).xres_layers <= 1); // what the mirror leaves
+    try t.expectEqual(@as(usize, 0), plan(qwen4, owner_vram, null, .{}).xres_layers); // the cache first
     try t.expectEqual(@as(usize, 0), f.xres_layers); // a pinned cache: none unless asked
 }
 
@@ -304,6 +319,13 @@ test "a 1M cap plans what a 32K one does, within free RAM" {
     var w: std.Io.Writer = .fixed(&buf);
     try format(plan(qwen4, owner_vram, null, .{}), &w);
     try t.expect(std.mem.indexOf(u8, w.buffered(), "then the CPU, up to 1024K") != null);
+}
+
+test "resident layers only past cache_first slots a layer" {
+    try t.expectEqual(@as(usize, 0), residentFor(40 * 96, 40, 256, 96));
+    try t.expectEqual(@as(usize, 1), residentFor(40 * 96 + 160, 40, 256, 96));
+    try t.expectEqual(@as(usize, 40), residentFor(40 * 256, 40, 256, 96));
+    try t.expectEqual(@as(usize, 39), residentFor(40 * 256 - 1, 40, 256, 96));
 }
 
 test "mirror capacity follows attn_dev's growth; sizes parse" {
