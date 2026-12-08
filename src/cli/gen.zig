@@ -118,6 +118,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             try out.flush();
             return 4;
         };
+        try mtp.head.?.where(out);
     }
     var dflash: DFlash = .{};
     defer dflash.deinit();
@@ -250,14 +251,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (dflash.df) |df| try out.print("  DFlash2 drafter: {d} blocks, {d:.2} ms a block; commits {d:.2}s ({s})\n", .{
             df.drafts, ms(df.draft_ns) / @as(f64, @floatFromInt(@max(df.drafts, 1))), @as(f64, @floatFromInt(df.commit_ns)) / 1e9, if (df.dev != null) "GPU" else "CPU",
         });
-        if (mtp.head) |*h| if (h.dev != null) {
-            const p = h.prof;
-            const e: f64 = @floatFromInt(@max(p.entries, 1));
-            try out.print("  MTP head (ms an entry, {d} entries, {d} drafts): wall {d:.2}, host norms {d:.2}, routed experts {d:.2}, in GPU calls {d:.2}, rest {d:.2}; {d:.1} trips\n", .{
-                p.entries,        p.drafts,                                                  ms(p.wall_ns) / e,                    ms(p.host_ns) / e, ms(p.expert_ns) / e,
-                ms(p.gpu_ns) / e, ms(p.wall_ns -| p.host_ns -| p.expert_ns -| p.gpu_ns) / e, @as(f64, @floatFromInt(p.trips)) / e,
-            });
-        };
+        try mtp.report(out, ss.rounds);
     }
     try out.print("\n\nprefill {d} tok in {d:.1}s ({d:.2} tok/s), generated {d} tok in {d:.1}s ({d:.2} tok/s)\n", .{
         ids.len,  prefill_s, @as(f64, @floatFromInt(ids.len)) / prefill_s,
@@ -352,6 +346,22 @@ pub const Mtp = struct {
         // the depth adapts (spec.Depth) up to --spec N, else 4 (ZINC_SPEC_FIXED=1: N, else 2)
         const adapt = engine.spec.adaptDefault();
         return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else if (adapt) 4 else 2, .min_accept = min, .adapt = adapt };
+    }
+
+    /// Where the head ran and, on its device step, where an entry's time went (and a
+    /// round's, for `rounds` > 0: drafts and the accepted tokens' feeds).
+    pub fn report(self: *const Mtp, out: *std.Io.Writer, rounds: u64) !void {
+        const h = &(self.head orelse return);
+        try h.where(out);
+        if (h.dev == null) return;
+        const p = h.prof;
+        const e: f64 = @floatFromInt(@max(p.entries, 1));
+        try out.print("  MTP head (ms an entry, {d} entries, {d} drafts): wall {d:.2}, host norms {d:.2}, routed experts {d:.2}, in GPU calls {d:.2}, rest {d:.2}; {d:.1} trips", .{
+            p.entries,        p.drafts,                                                  ms(p.wall_ns) / e,                    ms(p.host_ns) / e, ms(p.expert_ns) / e,
+            ms(p.gpu_ns) / e, ms(p.wall_ns -| p.host_ns -| p.expert_ns -| p.gpu_ns) / e, @as(f64, @floatFromInt(p.trips)) / e,
+        });
+        if (rounds > 0) try out.print("; {d:.2} ms a round", .{ms(p.wall_ns) / @as(f64, @floatFromInt(rounds))});
+        try out.writeAll("\n");
     }
 
     pub fn deinit(self: *Mtp, gpa: std.mem.Allocator) void {

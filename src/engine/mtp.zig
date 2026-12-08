@@ -35,6 +35,8 @@ pub const Mtp = struct {
     bp_bytes: ?[]align(64) u8 = null,
     bp: ?@import("bpx.zig").Layer = null,
     hold: ?*mtp_x.Hold = null,
+    /// Why drafts run on the host (null: its own device step); said by `where`.
+    host_why: ?[]const u8 = "no GPU",
 
     /// The main model's embedding and head weights and both checkpoints must outlive Mtp.
     pub fn init(alloc: std.mem.Allocator, model: *const engine.Model, checkpoint: *const engine.Checkpoint) !Mtp {
@@ -84,17 +86,27 @@ pub const Mtp = struct {
     pub fn useGpu(self: *Mtp, gpu: *engine.Gpu) void {
         defer engine.placement.mtp_pending = 0; // its room is taken now
         // the plan left it no room: the head stays on the CPU
+        self.host_why = "the plan left it no VRAM";
         if (engine.placement.current) |p| if (p.vram != null and p.mtp_bytes == 0) return;
         self.state.gpu = gpu;
+        self.host_why = "its upload failed";
         _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true }) catch return;
         for ([_]Mat{ self.fc_embedding, self.fc_hidden }) |m| {
             if (gpu.find(m) != null or gpu.freeVram() < m.data.len + (64 << 20)) continue;
             (if (engine.Gpu.q8Ok(m)) gpu.uploadQ8(m) else gpu.upload(m)) catch return;
         }
-        if (std.c.getenv("ZINC_MTP_HOST") != null or self.dev != null) return;
+        if (self.dev != null) {
+            self.host_why = null;
+            return;
+        }
+        self.host_why = "ZINC_MTP_HOST";
+        if (std.c.getenv("ZINC_MTP_HOST") != null) return;
+        self.host_why = "not all its matrices fit in VRAM";
         if (gpu.find(self.fc_embedding) == null or gpu.find(self.fc_hidden) == null or !engine.devstep.allResident(gpu, &self.decoder)) return;
         // (moe.bp is null here: not the main model's expert cache plan)
+        self.host_why = "its device step did not start";
         const d = engine.devstep.Dev.init(self.state.allocator, gpu, &self.decoder) catch return;
+        self.host_why = null;
         d.want_streams = true; // chained drafts read them
         d.bank = @import("round_dev.zig").head_bank;
         self.dev = d;
@@ -110,6 +122,17 @@ pub const Mtp = struct {
     pub fn xPlanned() bool {
         if (std.c.getenv("ZINC_MTP_XHOST") != null) return false;
         return if (engine.placement.current) |p| p.vram == null or p.mtp_x else true;
+    }
+
+    /// One line: where drafts run, and once it has run, its attention and experts.
+    pub fn where(self: *const Mtp, out: *std.Io.Writer) !void {
+        if (self.host_why) |why| return out.print("zn: MTP head: drafts on the host ({s})\n", .{why});
+        const d = self.dev.?;
+        try out.writeAll("zn: MTP head: its own device step");
+        const q4 = self.decoder.layers[0].moe.q_gate_up != null;
+        const on = if (d.ad) |a| !a.off and a.cap > 0 else false;
+        if (self.prof.entries > 0) try out.print(", attention on the {s}, routed experts {s}", .{ if (on) "GPU" else "CPU", if (self.expertsHeld()) "in VRAM" else if (q4) "on the CPU (4-bit)" else "on the CPU" });
+        try out.writeAll("\n");
     }
 
     /// The routed experts as bitplane rows, for VRAM; made once through the cache. Before useGpu.
@@ -605,6 +628,10 @@ test "4-bit routed experts keep the head's logits close to the BF16 ones" {
         }
     }
     try testing.expect(err < 0.1 * mag);
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try heads[1].where(&w);
+    try testing.expectEqualStrings("zn: MTP head: drafts on the host (no GPU)\n", w.buffered());
 }
 
 test "a draft vocabulary drafts the argmax over its ids, and full drafts are unchanged" {
