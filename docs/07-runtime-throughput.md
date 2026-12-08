@@ -147,6 +147,8 @@ Where a verify round's time goes (ms a round, from the fixed runs' second repeat
 
 A CPU expert costs ~0.027 ms and consecutive tokens share few (8 n^0.66 a layer, not spec_cost's n^0.6), so every row adds ~5-6 ms of experts; the round path also costs ~3.5 ms more GPU time and ~2 ms more host time than the device step at its second row. With no VRAM left for an expert cache at 8 GB, that is the bound on speculation here.
 
+gen's verify cost table (one run, adaptive MTP, context under 4K) against spec_cost's bench-rig shape: 1 / 2 / 3 / 4 rows 21.9 / 32.0 / 40.3 / 52.1 ms measured, 18.9 / 24.1 / 28.6 / 32.7 modelled; 0.023 ms a CPU expert (fit). The shape assumes 20% of expert uses from VRAM and more overlap than this card sees. With the head's 32K lm_head rows now counted (MTP 0.21 GiB) and the bf16 trunk pinned, 5.3 GiB free left the main mirror 5K tokens: on this card the head comes at the cost of the mirror past a few thousand tokens of context.
+
 Depth 2 is best, and the adaptive depth leaves ~5-10% of it: it starts every position at p = 0.5, and with a second row costing ~11-15 ms a deeper position only pays above ~0.55-0.6, so it stays shallow and learns deeper positions from one probe in 8 rounds. `ZINC_SPEC_PRIOR=1` starts it at the chat reply's rates (`spec.mtp_prior`).
 
 Greedy outputs of every speculative mode, prompt lookup included, part from plain decoding's within the first ~50 tokens at near ties (batched verify rounds logits differently, docs/16); plain runs match each other. Free VRAM drifts by ~0.5 GiB with other GPU users and the plan then picks the tiered trunk; later runs pin `ZINC_GPU_WEIGHTS=bf16`.
