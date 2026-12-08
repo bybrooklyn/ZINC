@@ -64,6 +64,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 
     engine.placement.want.mtp = mtp_path != null;
     engine.placement.want.ctx = ctx;
+    // one prompt and its reply (a token is at least a byte): the mirror's room goes to experts
+    engine.placement.want.need = prompt.len + (if (user) |u| u.len else 0) + max_tokens + 1024;
     if (std.c.getenv("ZINC_PLAN_DRY") != null) {
         try @import("plan.zig").dry(io, gpa, engine.placement.want, null, null, gpu_spec.mode != .off, out);
         return 0;
@@ -225,6 +227,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (st.gpu) |g| try out.print("time in GPU calls: prefill {d:.1}s, generation {d:.1}s ({d} launches in {d} round trips, {d} graph replays, {d} re-recorded)\n", .{
         @as(f64, @floatFromInt(gpu_prefill)) / 1e9, @as(f64, @floatFromInt(g.busy_ns - gpu_prefill)) / 1e9, g.launches, g.trips, g.replays, g.rerecords,
     });
+    if (st.dev) |d| if (d.xc) |x| if (x.uses > 0) {
+        var nres: usize = 0;
+        for (x.res) |p| nres += @intFromBool(p != 0);
+        try out.print("expert cache: {d:.1}% of routed experts served from VRAM ({d} resident layers, {d} slots a layer, {d:.1}% of slot lookups hit, {d:.2} fills a token)\n", .{ 100 * x.hitRate(), nres, x.quota, 100 * @as(f64, @floatFromInt(x.s.hits)) / @as(f64, @floatFromInt(@max(1, x.s.lookups))), @as(f64, @floatFromInt(x.s.fills)) / @as(f64, @floatFromInt(@max(1, produced))) });
+    };
     if (@import("builtin").os.tag == .linux) {
         const ru = std.posix.getrusage(std.posix.rusage.SELF);
         try out.print("page faults: {d} from disk, {d} in memory (expert pages evicted under memory pressure show up as the first)\n", .{ ru.majflt, ru.minflt });

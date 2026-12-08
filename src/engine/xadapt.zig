@@ -29,6 +29,11 @@ const MiB = 1 << 20;
 
 /// The adapter the OOM hook shrinks (serve has one).
 pub var active: ?*Adapt = null;
+/// ZINC_MIRROR_BORROW=1: the cache holds the attention mirror's unbuilt room (the mirror takes
+/// it back as the context grows, mirrorGrant) rather than leaving it free from the start.
+pub var borrow = false;
+/// What the cache leaves free of the unbuilt mirror while borrowing (its next growth).
+pub const borrow_keep: u64 = 64 << 20;
 
 pub const Report = struct { budget_mb: ?u64, held_mb: u64, free_mb: u64, cache_mb: u64, slab_mb: u64, slots_a_layer: usize, resident_layers: usize, filling_layer: ?usize, grows: u64, shrinks: u64, oom_retries: u64, layers_published: u64, layers_dropped: u64, last_shrink_ms: f64, max_shrink_ms: f64, last_freed_mb: u64, decided: struct { grows: u64, shrinks: u64 } };
 
@@ -114,7 +119,8 @@ pub const Adapt = struct {
     pub fn reserve(a: *const Adapt) u64 {
         const planned = if (placement.current) |p| p.attn_bytes else 0;
         const made = if (a.dev) |d| (if (d.ad) |ad| ad.bytes() else 0) else 0;
-        return placement.mtp_pending + placement.mtp_want.load(.monotonic) + (planned -| made);
+        const room = if (borrow) @min(planned -| made, borrow_keep) else planned -| made;
+        return placement.mtp_pending + placement.mtp_want.load(.monotonic) + room;
     }
 
     const Target = struct { layers: usize, slots: usize };
@@ -307,6 +313,12 @@ pub fn oomHook(bytes: usize) bool {
     B.syncStream(a.x.gpu.stream) catch return false;
     _ = a.work(false);
     return a.x.heldBytes() + a.stageBytes() < h;
+}
+
+/// attn_dev.grant: the mirror wants `bytes` free past `keep`; the cache gives back the rest.
+pub fn mirrorGrant(bytes: u64, keep: u64) void {
+    const avail = (if (B.memInfo()) |m| m.free else 0) -| keep;
+    if (avail < bytes) _ = oomHook(bytes - avail);
 }
 
 /// xpf.planner: prefill's expert ring gets free VRAM less 300 MB; if that is short of its
