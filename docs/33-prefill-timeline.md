@@ -258,6 +258,43 @@ Real-model commands (owner's):
     ZINC_XPF_SKIP=1 ZINC_TTFT_PROF=1 zn gen --model M --prompt-file P --max-tokens 1   # routed, GB copied
     ZINC_XPF_SKIP=1 ZINC_PREFILL_CHUNK=512 just perf --long 8192
     ZINC_XPF_SKIP=1 ZINC_PREFILL_CHUNK=1024 just perf --long 8192
+## Round 5: the real model's VRAM (2026-12-08)
+
+Beside a bf16 trunk (4.31 GiB), decode's attention mirror and the desktop, ~1.3 GB is
+left for a prefill on 8 GB. chunkFor kept a layer of ring (348 MB + work buffers) and
+300 MB free for the streamer, so long prompts ran in 512-1024-token chunks, copying all
+40 layers' experts (13.9 GB) once a chunk; short of that, CPU experts at 512.
+
+Fixes: bf16 GEMMs on the tensor cores (f16 mma); decode's mirror freed for the prompt;
+buffers with disjoint lives sharing VRAM; attention's K/V in as many slots as fit;
+VRAM short at setup halves the chunk, then the host path; and **the lm_head lent to the
+expert ring** (1.0 GB at bf16, idle until the last logits: its bytes wait on the host,
+the same address after, ~0.26 s both ways). chunkPlan prices each way to run the prompt
+(streamed or CPU experts, lent or not) at its largest chunk that fits and takes the
+least modelled time (xpf.Cost).
+
+`zn gen --max-tokens 8`, ZINC_TTFT_PROF=1, one run each (2026-12-08 afternoon, other
+agents' jobs on the CPU; the plan's trunk tier flips between bf16 and tiered with ~0.1 GiB
+of desktop VRAM, so each row names its own):
+
+| prompt (tokens) | before (main, 09:40) | after | after, what ran |
+|---|---|---|---|
+| p8192 (11,089) | 23.6 s, tiered, 11 x 1024 streamed | 6.97 s (1,591 tok/s), bf16 | 4 x 3072 streamed, ring in the lm_head (970 MB, 190 ms down, 73 up) |
+| same, ZINC_PF_LEND=0 | | 16.6 s, bf16 | 4 x 3072, CPU experts (planned) |
+| same, ZINC_XPF=0 | | 16.2 s, tiered | 3 x 4096, CPU experts |
+| same, ZINC_PREFILL_CHUNK=2048 | | 9.09 s, tiered | 6 x 2048, lm_head 500 MB |
+| p32768 (41,622) | 115.6 s, tiered, 82 x 512, CPU experts (ring refused); night run 155.7 s | 35.6 s, tiered | 28 x 1536, CPU 1/8 (autoEg); attention on the GPU |
+| same, ZINC_XPF_CPU=0 | | 30.1 s (1,381 tok/s), tiered | as above, no CPU share |
+
+The last pair recalibrated xpf.Cost from the bench's numbers to these runs' (trunk 12 us
+a token and layer, CPU experts 25 us): the CPU's share is now none from 1024 tokens.
+
+Skipping experts no token routes to was not built: at 3072-token chunks 88% of the
+streamed experts are routed (82% at 1536), and the copy (2.1 s at 11K, 12-14 s at 41K)
+is hidden under the GPU stream (6.5 s, 30-35 s). The int8 (tiered) trunk frees 0.85 GB
+but costs decode KL ~0.017 against ~0.001 (over the +0.005 budget); lending the lm_head
+frees more (1.0 GB) at no cost to quality, so the tier stays the plan's
+(ZINC_GPU_WEIGHTS=q8 for A/B).
 
 ## Real-model checks (owner's runs)
 
@@ -272,3 +309,5 @@ Real-model commands (owner's):
     ZINC_PF_GSEL=0 ...     # attention's groups picked on the CPU
     ZINC_PF_TC=0 ...       # F32 attend (exact path)
     ZINC_PF_ROUTE=0 ...    # streamed experts routed on the CPU
+    ZINC_PF_LEND=0 ...     # the lm_head stays put (1: lent whenever streaming)
+    ZINC_PF_PROF=1 ...     # GPU stream time by part, copy stream busy time
