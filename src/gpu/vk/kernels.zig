@@ -49,7 +49,10 @@ pub const list = [_]Kernel{
     .{ .name = "k_xpf_gu", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_dn", .src = "prefill", .dot = true },
     .{ .name = "k_xc_mv", .src = "moe", .dot = true },
-    .{ .name = "mm_q8q8_tc", .src = "coop" }, // cooperative matrices: loaded where the device has them
+    // cooperative matrices: loaded where the device has them
+    .{ .name = "mm_q8q8_tc", .src = "coop" },
+    .{ .name = "k_xpf_gu_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DCOOP" } },
+    .{ .name = "k_xpf_dn_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_dn", "-DCOOP" } },
 };
 
 /// Kernels of one source with no extra defines.

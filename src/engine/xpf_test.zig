@@ -162,6 +162,32 @@ fn grantMin(min: u64, _: u64) u64 {
     return min;
 }
 
+test "the tensor-core expert tiles give the dp4a tiles' floats, plain and rotated" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    if (!gpu.hasTc()) return error.SkipZigTest;
+    const g = @import("gpu.zig");
+    defer g.tc_off = false;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(5);
+    const rnd = prng.random();
+    const r = try rig(a, rnd);
+    for (0..2) |li| {
+        const c = try chunk(a, rnd, N);
+        var got: [2][]f32 = undefined;
+        for (&got, [_]bool{ false, true }) |*out, off| {
+            g.tc_off = off; // read at init: the tiles' kernels
+            const x = (try xpf.XPf.init(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3 })).?;
+            defer x.deinit();
+            out.* = try run(gpu, x, a, r, c, N, li);
+        }
+        try testing.expectEqualSlices(f32, got[1], got[0]); // bit for bit
+    }
+}
+
 test "the GEMMs decode the tiles exactly; the smallest ring the planner can grant streams" {
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;

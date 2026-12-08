@@ -1,7 +1,13 @@
 #version 460
 // Prefill GEMMs (matvec.cu): mm_q8q8 (int8 weights x int8 tokens, scale per 64) and the
-// streamed experts' tiles (k_xpf_*). Shared tiles are uint words; int8 dot by dp4a.
+// streamed experts' tiles (k_xpf_*). Shared tiles are uint words; int8 dot by dp4a, or with
+// COOP (k_xpf_*_tc) on cooperative matrices, int32 sums through shared memory: same floats.
 #include "common.glsl"
+#ifdef COOP
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(constant_id = 4) const uint CK = 32; // the device's int8 K (the HAL sets it)
+#endif
 
 int dp4a4(ivec4 a, ivec4 b, int acc) {
     acc = dp4a(a.x, b.x, acc);
@@ -83,6 +89,9 @@ PC { ptr w, sc, work, xq, xs, out_; uint rows, cols; } p;
 #endif
 #define XS 36 // words a row (144 bytes)
 shared uint raw[8 * 512 / 4], sW[64 * XS], sX[32 * XS];
+#ifdef COOP
+shared int sC[32 * 64]; // a half's int32 sums, [token][row]
+#endif
 shared float sws[64], sxs[64];
 shared uint srow[32];
 
@@ -147,6 +156,23 @@ void main() {
         }
         barrier();
         for (uint h = 0; h < 2; h++) {
+#ifdef COOP
+            // subgroup sg: rows 16 (sg & 3), tokens 16 (sg >> 2)
+            uint sg = tid >> 5, ro = 16 * (sg & 3), to = 16 * (sg >> 2);
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+            for (uint k = 0; k < 64; k += CK) {
+                coopmat<int8_t, gl_ScopeSubgroup, 16, CK, gl_MatrixUseA> a;
+                coopmat<int8_t, gl_ScopeSubgroup, CK, 16, gl_MatrixUseB> x;
+                coopMatLoad(a, sW, ro * XS + h * 16 + k / 4, XS, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(x, sX, to * XS + h * 16 + k / 4, XS, gl_CooperativeMatrixLayoutColumnMajor);
+                c = coopMatMulAdd(a, x, c);
+            }
+            coopMatStore(c, sC, to * 64 + ro, 64, gl_CooperativeMatrixLayoutColumnMajor);
+            barrier();
+            for (uint r = 0; r < 2; r++)
+                for (uint q = 0; q < 4; q++) acc[r][q] += float(sC[(tt + 8 * q) * 64 + tr + 32 * r]) * sws[tr + 32 * r] * sxs[(tt + 8 * q) * 2 + h];
+            barrier();
+#else
             int ai[2][4];
             for (int r = 0; r < 2; r++)
                 for (int q = 0; q < 4; q++) ai[r][q] = 0;
@@ -160,6 +186,7 @@ void main() {
             }
             for (uint r = 0; r < 2; r++)
                 for (uint q = 0; q < 4; q++) acc[r][q] += float(ai[r][q]) * sws[tr + 32 * r] * sxs[(tt + 8 * q) * 2 + h];
+#endif
         }
         barrier();
     }
