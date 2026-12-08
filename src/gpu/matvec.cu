@@ -1,8 +1,13 @@
 // y = W x for one token, or Y[t] = W X[t] for a batch. W row-major [rows, cols] in bf16, f16 or f32; x, y f32.
 // Rebuild matvec.ptx with `zig build ptx`.
+#ifdef ZINC_HIP // hipRTC (hip.zig): AMD, or the portable fallbacks under nvrtc
+#include "zinc_hip_compat.h"
+#else
 #include <cuda_fp16.h>
+#define zvsub4 __vsub4
+#endif
 
-#ifdef __clang__ // the sm_61 build: clang's libdevice lacks __dp4a's body (all uses are signed)
+#if defined(__clang__) && !defined(ZINC_HIP) // the sm_61 build: clang's libdevice lacks __dp4a's body (all uses are signed)
 __device__ __forceinline__ int zdp4a(int a, int b, int c) {
     int d;
     asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
@@ -477,11 +482,18 @@ extern "C" __global__ void k_argmax_fin(const float *part, unsigned s, unsigned 
 }
 
 // Busy for ns nanoseconds (the profiler queues launches behind it).
+#if defined(ZINC_HIP) && !defined(__CUDACC_RTC__)
+extern "C" __global__ void k_spin(unsigned long long ns) { // wall_clock64 ticks 100 MHz
+    unsigned long long t0 = wall_clock64();
+    while ((wall_clock64() - t0) * 10 < ns) {}
+}
+#else
 extern "C" __global__ void k_spin(unsigned long long ns) {
     unsigned long long t0, t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
     do asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); while (t - t0 < ns);
 }
+#endif
 
 // x as int8 with one f32 scale per 64 (one warp per group of 64; 2 values a lane).
 extern "C" __global__ void k_quant_x(const float *x, signed char *xq, float *xs, unsigned cols) {
@@ -1473,7 +1485,7 @@ extern "C" __global__ void __launch_bounds__(256) mm_q8q8(const unsigned char *w
 // group's are loaded into registers meanwhile), ldmatrix hands each warp its fragments and
 // the int32 sums take the scales as mm_q8q8 does (same products, same order: same floats).
 // Not in the sm_61 build (matvec_sm61.ptx).
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+#if !defined(ZINC_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
 __device__ __forceinline__ void ldsm4(unsigned &a, unsigned &b, unsigned &c, unsigned &d, const void *p) {
     unsigned s = (unsigned)__cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "r"(s));
@@ -2152,7 +2164,7 @@ __device__ __forceinline__ unsigned long long spread8(unsigned b) {
     return ((v + 0x7f7f7f7f7f7f7f7full) >> 7) & 0x0101010101010101ull;
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+#if !defined(ZINC_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
 #define XP_MMA 1
 #else
 #define XP_MMA 0
@@ -2204,13 +2216,13 @@ __device__ __forceinline__ void xpTile(const unsigned char *w, const unsigned sh
             if (BP3) {
                 const unsigned char *p = raw + rt * 384 + s * 24 + (rr >> 2) * 12 + (rr & 3);
                 unsigned long long c = spread8(p[0]) | spread8(p[4]) << 1 | spread8(p[8]) << 2;
-                lo = __vsub4((unsigned)c << 1, 0x07070707u);
-                hi = __vsub4((unsigned)(c >> 32) << 1, 0x07070707u);
+                lo = zvsub4((unsigned)c << 1, 0x07070707u);
+                hi = zvsub4((unsigned)(c >> 32) << 1, 0x07070707u);
             } else {
                 unsigned v = *(const unsigned *)(raw + rt * 512 + s * 32 + rr * 4);
                 unsigned a = v & 0x0F0F0F0Fu, b = (v >> 4) & 0x0F0F0F0Fu;
-                lo = __vsub4(__byte_perm(a, b, 0x5140) << 1, 0x0F0F0F0Fu);
-                hi = __vsub4(__byte_perm(a, b, 0x7362) << 1, 0x0F0F0F0Fu);
+                lo = zvsub4(__byte_perm(a, b, 0x5140) << 1, 0x0F0F0F0Fu);
+                hi = zvsub4(__byte_perm(a, b, 0x7362) << 1, 0x0F0F0F0Fu);
             }
             *(uint2 *)(sW + r * XP_S + s * 8) = make_uint2(lo, hi);
         }
@@ -2327,7 +2339,9 @@ extern "C" __global__ void k_xpf_sum(const float *yk, const float *w, const unsi
     y[i] = s;
 }
 
+#ifndef ZINC_HIP // tensor-core vision tower: NVIDIA only
 #include "vision.cu"
+#endif
 
 // ---- prefill attention (pf_attn.zig): a chunk's tokens over their selected groups ----
 

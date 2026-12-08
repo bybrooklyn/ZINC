@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
     lib.addCSourceFile(.{ .file = b.path("src/sys/hw_probe.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/sys/mac_mem.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/cuda_hal.c"), .flags = native_flags });
-    lib.addCSourceFile(.{ .file = b.path("src/gpu/rocm_hal.c"), .flags = native_flags });
+    lib.addCSourceFile(.{ .file = b.path("src/gpu/hip_hal.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/intel_hal.c"), .flags = native_flags });
     lib.addCSourceFile(.{ .file = b.path("src/gpu/metal_hal.c"), .flags = native_flags }); // empty off Apple
     // Wuffs PNG/JPEG decoder (vendored): its own flags, not -Werror

@@ -12,6 +12,14 @@ const ptx: [:0]const u8 = if (hal.metal) @import("../gpu/metal.zig").source else
 const ptx61: [:0]const u8 = @embedFile("../gpu/matvec_sm61.ptx");
 /// Compute 8.0+ kernels (int8 mma m16n8k32), loaded beside ptx on such cards.
 const ptx80: [:0]const u8 = if (hal.metal) "" else @embedFile("../gpu/matvec_sm80.ptx");
+/// ZINC_HIP=1: the same kernels as CUDA-dialect source for hipRTC (docs/37), no PTX.
+const hip_src: [:0]const u8 = @embedFile("../gpu/matvec.cu");
+const hip_headers = [_]hal.Header{
+    .{ .name = "zinc_hip_compat.h", .text = @embedFile("../gpu/hip/compat.h") },
+    .{ .name = "mv_spec.cuh", .text = @embedFile("../gpu/mv_spec.cuh") },
+    .{ .name = "mm_skinny.cuh", .text = @embedFile("../gpu/mm_skinny.cuh") },
+    .{ .name = "gdn_tree.cuh", .text = @embedFile("../gpu/gdn_tree.cuh") },
+};
 /// Below this many rows, a block per row keeps the card busy; above, a warp per row.
 const warp_rows_min = 1024;
 /// ZINC_NO_GROUP=1: matrices uploaded together still run one launch each (A/B).
@@ -61,7 +69,7 @@ fn ptxParams(src: []const u8, name: []const u8) ?Params {
 
 /// ptxParams, or on Metal what the HAL read from the MSL signature.
 fn kernelParams(f: hal.Func, src: []const u8, name: []const u8) ?Params {
-    if (!hal.metal) return ptxParams(src, name);
+    if (!hal.metal) return if (hal.hip) .{} else ptxParams(src, name); // HIP: no graphs, sizes unused
     var sz: [24]u8 = undefined;
     const n = B.paramSizes(f, &sz) orelse return null;
     if (n > Gpu.max_params) return null;
@@ -148,7 +156,7 @@ pub const Gpu = struct {
         }
         tc_off = std.c.getenv("ZINC_NO_TC") != null;
         if (!B.init(ordinal)) {
-            diag.set("no CUDA device {d} (no NVIDIA driver, or no such GPU)", .{ordinal});
+            if (hal.hip) diag.set("HIP: {s}", .{B.hipStatus()}) else diag.set("no CUDA device {d} (no NVIDIA driver, or no such GPU)", .{ordinal});
             return error.NoGpu;
         }
         errdefer B.shutdown();
@@ -181,6 +189,12 @@ pub const Gpu = struct {
     /// sm_75 PTX's CUDA 13.5) the sm_61 ones; `src` says which.
     fn loadMod(src: *[:0]const u8) ?hal.Module {
         if (hal.metal) return B.loadPtx(ptx) catch null; // MSL: one library, no PTX choice
+        if (comptime !hal.metal) {
+            if (hal.hip) {
+                src.* = hip_src;
+                return B.loadSource(hip_src, &hip_headers) catch null;
+            }
+        }
         const cc = if (B.info()) |d| d.cc_major * 10 + d.cc_minor else 0;
         const force = if (std.c.getenv("ZINC_PTX")) |v| std.mem.eql(u8, std.mem.span(v), "61") else false;
         if (!force and cc >= 75) {
