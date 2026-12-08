@@ -791,7 +791,7 @@ pub const Dev = struct {
                     xc.rot_seed = r.dn_seed;
                     rin = .{ .xq = xc.rot.?.xq, .xs = xc.rot.?.xs };
                 }
-                xc.zp = bpx.zeroPoints(m.bp.?);
+                xc.setLayer(m.bp.?);
                 if (groute) try xc.runRouted(li, rin.xq, rin.xs, d.y) else {
                     var es: [xcache.max_hits]u32 = undefined;
                     for (sel, 0..) |e, i| es[i] = @intCast(e);
@@ -828,7 +828,7 @@ pub const Dev = struct {
                     xc.rot_seed = r.dn_seed;
                     xin = .{ .xq = xc.rot.?.xq, .xs = xc.rot.?.xs };
                 }
-                xc.zp = bpx.zeroPoints(m.bp.?);
+                xc.setLayer(m.bp.?);
                 try xc.run(hs[0..nh], hw[0..nh], xin.xq, xin.xs);
                 try gpu.segEnd();
                 const t0 = Gpu.now();

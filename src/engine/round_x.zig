@@ -88,7 +88,7 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
     }
     const x = d.xc.?;
     const bp = mo.bp.?;
-    x.zp = bpx.zeroPoints(bp);
+    x.setLayer(bp);
     cnt.gpu = n * k;
     if (p == .routed) { // nothing comes back
         try quant(d, rx, bp, H, n);

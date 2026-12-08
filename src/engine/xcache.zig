@@ -71,8 +71,9 @@ pub const XCache = struct {
     /// Rotated experts (xrot.zig): h goes in rotated by the layer's rot_seed (set per layer).
     rot: ?*xrot.XRot = null,
     rot_seed: u32 = 0,
-    /// The layer's zero points (gate_up, down): its formats' (set per layer, bpx.zeroPoints).
-    zp: [2]f32 = .{ 3.5, 7.5 },
+    /// The layer's zero points (gate_up, down), set by setLayer only: per-layer format state
+    /// goes through it, so no path that runs a layer can leave a field of it stale.
+    layer_zp: [2]f32 = .{ 3.5, 7.5 },
     /// Routed decode entries of every layer (note), and those on resident layers: with
     /// s.hits, the hit rate per routed entry as Strata counts it.
     uses: u64 = 0,
@@ -369,6 +370,11 @@ pub const XCache = struct {
     }
 
     /// The hits in table/wts on pool, the weighted sum into y.
+    /// Layer bp's formats for the kernels that follow (before running any of its experts).
+    pub fn setLayer(x: *XCache, bp: bpx.Layer) void {
+        x.layer_zp = bpx.zeroPoints(bp);
+    }
+
     fn runOn(x: *XCache, pool_: Ptr, stride: usize, xq: Ptr, xs: Ptr, y: Ptr) !void {
         return x.runRowStride(pool_, stride, x.table, x.wts, xq, xs, y);
     }
@@ -393,7 +399,7 @@ pub const XCache = struct {
         var gu = x.gu;
         var nrow: u32 = @intCast(2 * I);
         var cols: u32 = @intCast(H);
-        var zp: f32 = x.zp[0];
+        var zp: f32 = x.layer_zp[0];
         var p1 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff, &pxq, &pxs, &xstride, &gu, &nrow, &cols, &zp };
         try x.gpu.launch(x.k[0], .{ @intCast((2 * I + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p1);
         var aq = x.aq;
@@ -406,7 +412,7 @@ pub const XCache = struct {
         var yk = x.yk;
         var rows2: u32 = @intCast(H);
         var cols2: u32 = @intCast(I);
-        var zp2: f32 = x.zp[1];
+        var zp2: f32 = x.layer_zp[1];
         var p3 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff2, &aq, &as, &xstride2, &yk, &rows2, &cols2, &zp2 };
         try x.gpu.launch(x.k[0], .{ @intCast((H + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p3);
         var wp = wts;

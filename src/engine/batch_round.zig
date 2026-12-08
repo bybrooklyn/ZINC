@@ -333,7 +333,7 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
     const st0 = p.items[0].st;
     const l = layerOf(b, m, p.items, li);
     const xc = l.xc;
-    if (xc) |x| x.zp = bpx.zeroPoints(mo.bp.?); // this layer's format (as Dev.step)
+    if (xc) |x| x.setLayer(mo.bp.?); // this layer's formats (as Dev.step)
     if (d.xc) |x| x.note(li, n * k); // (uncached layers too: misses)
     const res = l.res;
     if (d.dfr) |f| f.on = false; // until split says otherwise

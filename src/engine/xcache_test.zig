@@ -272,7 +272,7 @@ test "cached experts in other formats (BP2 gate_up, BP3 down) match the CPU kern
     try x.missed(0, 0, bp);
     try x.missed(0, 0, bp);
     try x.flushFills();
-    x.zp = .{ bpx.Kind.bp2.zp(), bpx.Kind.bp3.zp() };
+    x.layer_zp = .{ bpx.Kind.bp2.zp(), bpx.Kind.bp3.zp() };
     var xv: [H]f32 = undefined;
     for (&xv) |*v| v.* = rnd.floatNorm(f32);
     const dx = try gpu.allocF32(H);
@@ -302,7 +302,7 @@ test "cached experts in other formats (BP2 gate_up, BP3 down) match the CPU kern
     for (&ref, cpu) |*r, v| r.* = v;
     const e = relErr(&y, &ref);
     // with the default zero points (3.5, 7.5) the slot would be far off
-    x.zp = .{ 3.5, 7.5 };
+    x.layer_zp = .{ 3.5, 7.5 };
     try x.run(&.{x.lookup(0, 0).?}, &.{1}, xs.xq, xs.xs);
     try gpu.get(&y, x.yg);
     const e0 = relErr(&y, &ref);
