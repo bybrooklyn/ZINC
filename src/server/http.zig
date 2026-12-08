@@ -678,39 +678,41 @@ pub fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: u
     }
     if (obj.get("timings_per_token")) |v| out.timings_per_token = v == .bool and v.bool;
     if (obj.get("reasoning_format")) |v| out.raw_reasoning = v == .string and std.mem.eql(u8, v.string, "none");
-    if (obj.get("max_tokens") orelse obj.get("max_completion_tokens") orelse obj.get("max_output_tokens") orelse obj.get("n_predict")) |mt| {
-        if (mt == .integer and mt.integer == -1) out.max_tokens = std.math.maxInt(usize);
-        if (mt == .integer and mt.integer > 0) {
-            out.max_tokens = @min(@as(usize, @intCast(mt.integer)), 16384);
-        }
+    // the first one given as a number (null skips); the context bounds any size
+    for ([_][]const u8{ "max_tokens", "max_completion_tokens", "max_output_tokens", "n_predict" }) |k| {
+        const mt = obj.get(k) orelse continue;
+        if (mt != .integer) continue;
+        if (mt.integer == -1) out.max_tokens = std.math.maxInt(usize);
+        if (mt.integer > 0) out.max_tokens = @intCast(mt.integer);
+        break;
     }
     if (obj.get("n_predict")) |v| {
         if (v == .integer and v.integer == 0) out.max_tokens = 0;
     }
-    if (obj.get("temperature")) |t| {
+    if (obj.get("temperature")) |t| if (t != .null) {
         const tf: f32 = switch (t) {
             .float => @floatCast(t.float),
             .integer => @floatFromInt(t.integer),
             else => 0.0,
         };
         out.sample.temperature = std.math.clamp(tf, 0.0, 2.0);
-    }
-    if (obj.get("top_p")) |tp| {
+    };
+    if (obj.get("top_p")) |tp| if (tp != .null) {
         const pf: f32 = switch (tp) {
             .float => @floatCast(tp.float),
             .integer => @floatFromInt(tp.integer),
             else => 0.95,
         };
         out.sample.top_p = std.math.clamp(pf, 0.05, 1.0);
-    }
-    if (obj.get("min_p")) |mp| {
+    };
+    if (obj.get("min_p")) |mp| if (mp != .null) {
         const f: f32 = switch (mp) {
             .float => @floatCast(mp.float),
             .integer => @floatFromInt(mp.integer),
             else => 0,
         };
         out.sample.min_p = std.math.clamp(f, 0.0, 1.0);
-    }
+    };
     if (obj.get("seed")) |sd| {
         if (sd == .integer) out.seed = @bitCast(sd.integer);
     }
@@ -2807,6 +2809,10 @@ test "sampling settings do not carry over between requests" {
     try std.testing.expectEqual(@as(?u64, null), b.seed);
     try std.testing.expectEqual(@as(usize, 256), b.max_tokens);
     try std.testing.expectEqual(@as(usize, 0), b.stops.len);
+    // no silent 16K cap; null means unset, not 0 (greedy) or a hidden fallback
+    const c = parseGenParams(alloc, "{\"max_tokens\":null,\"max_completion_tokens\":32000,\"temperature\":null,\"top_p\":null}", 256, defaults);
+    try std.testing.expectEqual(@as(usize, 32000), c.max_tokens);
+    try std.testing.expectEqual(defaults, c.sample);
 }
 
 test "--api-key: a remote peer needs the key as Bearer or x-api-key, on every route" {
