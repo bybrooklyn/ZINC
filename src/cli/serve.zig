@@ -58,6 +58,13 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
 /// --conv-budget GB (default 20, 0: off): conversations idle --conv-idle MIN (default 5),
 /// evicted or open at shutdown (SIGINT/SIGTERM) are saved to <data dir>/cache/conv and
 /// restored when a prompt extends one (engine/conv_store.zig).
+/// A flag zn serve does not know, or one without its value or with a bad one: say which.
+fn badFlag(err: *std.Io.Writer, flag: []const u8, code: u8) u8 {
+    err.print("zn serve: unknown flag, or a missing or bad value: {s} (docs/16-cli-and-config.md)\n", .{flag}) catch {};
+    err.flush() catch {};
+    return code;
+}
+
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const usage = @backingInt(config.ExitCode.usage);
     var dir: ?[]const u8 = null;
@@ -107,10 +114,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             ascii_only = false;
             continue;
         }
-        if (i + 1 >= args.len) return usage;
+        if (i + 1 >= args.len) return badFlag(err, a, usage);
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--host")) host = @import("../server/access.zig").parse4(v) orelse return usage else if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return usage else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return usage) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return usage else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return usage else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return usage else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return usage, 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return usage, engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return usage else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return usage) else return usage;
+        if (std.mem.eql(u8, a, "--host")) host = @import("../server/access.zig").parse4(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), 1, 64) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage)) else return badFlag(err, a, usage);
     }
     if (spec_n == 0 or saved.mtp == .off) mtp_path = null;
     const lookup_depth = spec_n orelse if (mtp_path == null) engine.spec.default_lookup_depth else 0;
@@ -127,7 +134,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     }
     if (saved.mode == .multi_gpu and gpu_spec.mode != .off) try out.print("zn: the config asks for several GPUs; serve runs on one (GPU {d})\n", .{gpu_spec.ordinal});
     // default: where `zn pull` puts the checkpoint
-    const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
+    const model_dir = dir orelse try load.defaultModelDir(io, arena, home);
 
     // UI: --ui DIR, else the bundle compiled in, else <data dir>/ui (older installs), else the built-in page
     const bundle: ?*const ui_embed.Bundle = if (ui_embed.embedded.entries.len > 0) &ui_embed.embedded else null;
@@ -482,13 +489,27 @@ fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions
         .vram_free = if (has_gpu) S.vram else null,
         .vram_keep = engine.placement.headroom + (300 << 20),
         .vram_adapt = if (adapt) |a| a.hook() else null,
+        .idle = blk: {
+            idle_state = .{ .caches = caches.items };
+            break :blk &idle_state;
+        },
+        .idle_release_ms = @import("../gov/idle.zig").releaseMs(),
     });
 }
+
+var idle_state: @import("../gov/idle.zig").Idle = .{};
 
 test {
     _ = @import("serve_stop_test.zig");
     _ = @import("serve_conv_test.zig");
     _ = @import("serve_prefix_test.zig");
+}
+
+test "a bad flag is named, not a silent exit" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectEqual(@as(u8, 2), badFlag(&w, "--prot", 2));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "--prot") != null);
 }
 
 test "the default UI directory follows the data directory" {

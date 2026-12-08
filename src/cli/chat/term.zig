@@ -30,7 +30,7 @@ pub const Raw = struct {
     out: *std.Io.Writer,
 
     pub fn enter(fd: posix.fd_t, out: *std.Io.Writer) !Raw {
-        const saved = try posix.tcgetattr(fd);
+        const saved = try shutdown.tcget(fd);
         var t = saved;
         t.iflag.ICRNL = false;
         t.iflag.IXON = false;
@@ -42,7 +42,7 @@ pub const Raw = struct {
         t.lflag.IEXTEN = false;
         t.cc[@backingInt(posix.V.MIN)] = 1;
         t.cc[@backingInt(posix.V.TIME)] = 0;
-        try posix.tcsetattr(fd, .NOW, t);
+        try shutdown.tcset(fd, t);
         shutdown.trackTerm(fd, saved); // put back on any exit, a forced one or a panic too
         try out.writeAll("\x1b[?2004h"); // bracketed paste
         try out.flush();
@@ -109,9 +109,9 @@ test "raw mode is undone by leave and by the exit path (signal, panic)" {
     var sink: std.Io.Writer.Discarding = .init(&.{});
     for (0..2) |i| {
         var r = try Raw.enter(p.s, &sink.writer);
-        try std.testing.expect(!(try posix.tcgetattr(p.s)).lflag.ECHO);
+        try std.testing.expect(!(try shutdown.tcget(p.s)).lflag.ECHO);
         if (i == 0) r.leave() else shutdown.restoreTerm();
-        const t = try posix.tcgetattr(p.s);
+        const t = try shutdown.tcget(p.s);
         try std.testing.expect(t.lflag.ECHO and t.lflag.ICANON and t.lflag.ISIG);
     }
 }

@@ -210,11 +210,15 @@ pub const MtpDrafter = struct {
     mark_len: usize = 0, // seen.len at the last mark (0: none), and `hidden` then
     mark_hidden: []f32,
     drafted: bool = false, // since the last accept (the head's experts follow it: Mtp.roundDone)
+    /// ZINC_SPEC_MIN_P (0: off): the chain ends before the draft where the product of the
+    /// head's top-1 probabilities falls under this (EVICT's confidence, as a threshold).
+    min_p: f32 = 0,
 
     pub fn init(alloc: std.mem.Allocator, mtp: *Mtp) !MtpDrafter {
         const w = mtp.state.streams.len;
         const hidden = try alloc.alloc(f32, 2 * w);
-        return .{ .mtp = mtp, .alloc = alloc, .hidden = hidden[0..w], .mark_hidden = hidden[w..] };
+        const min_p: f32 = if (std.c.getenv("ZINC_SPEC_MIN_P")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
+        return .{ .mtp = mtp, .alloc = alloc, .hidden = hidden[0..w], .mark_hidden = hidden[w..], .min_p = min_p };
     }
 
     pub fn deinit(self: *MtpDrafter, alloc: std.mem.Allocator) void {
@@ -268,15 +272,29 @@ pub const MtpDrafter = struct {
             self.fed = false;
         }
         const pos = m.state.pos;
-        out[0] = m.draftNext(self.hidden, history[history.len - 1], pos) catch return 0;
-        self.fed = true;
-        var n: usize = 1;
+        var path: f32 = 1;
+        var n: usize = 0;
         while (n < out.len) : (n += 1) {
-            out[n] = m.draftNext(m.hidden(), out[n - 1], pos + n) catch break;
+            const logits = m.draftLogits(if (n == 0) self.hidden else m.hidden(), if (n == 0) history[history.len - 1] else out[n - 1], pos + n) catch break;
+            self.fed = true;
+            const i = sampler.argmax(logits);
+            if (self.min_p > 0) {
+                path *= topProbability(logits, i);
+                if (path < self.min_p) break;
+            }
+            out[n] = if (m.vocab) |v| v[i] else i;
         }
+        if (!self.fed) return 0;
         m.truncate(pos + 1) catch unreachable; // keep only the teacher-forced entry
         self.drafted = true;
         return n;
+    }
+
+    /// softmax(logits)[best], best being the argmax.
+    fn topProbability(logits: []const f32, best: usize) f32 {
+        var sum: f32 = 0;
+        for (logits) |x| sum += @exp(x - logits[best]);
+        return 1 / sum;
     }
 
     fn accept(ctx: *anyopaque, tokens: []const u32, streams: []const f32) void {
@@ -302,6 +320,7 @@ pub const MtpDrafter = struct {
 
 const std = @import("std");
 const Mtp = @import("mtp.zig").Mtp;
+const sampler = @import("../tok/sampler.zig");
 
 test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-forced head" {
     const gpa = std.testing.allocator;
@@ -388,4 +407,17 @@ test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-
     }
     for (accepted_counts) |n| try std.testing.expect(n > 0);
     try std.testing.expectEqual(history.items.len - 1, heads[0].state.pos);
+
+    // min_p: nothing passes 2, everything passes the smallest float; the cache is the same
+    var cut: [4]u32 = undefined;
+    var full: [4]u32 = undefined;
+    try history.append(gpa, last);
+    drafters[0].min_p = 2;
+    try std.testing.expectEqual(0, da.propose(da.ctx, history.items, &cut));
+    drafters[0].min_p = std.math.floatMin(f32);
+    const got = da.propose(da.ctx, history.items, &cut);
+    try std.testing.expectEqual(db.propose(db.ctx, history.items, &full), 4);
+    try std.testing.expectEqualSlices(u32, full[0..got], cut[0..got]);
+    try std.testing.expect(got > 0);
+    try std.testing.expectEqual(heads[1].state.pos, heads[0].state.pos);
 }

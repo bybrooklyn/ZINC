@@ -8,7 +8,7 @@ const ple = @import("ple.zig");
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
 
-const n_threads = 8;
+const n_threads = 16; // blocking direct reads: threads are the queue depth
 const min_tokens = 64; // fewer (decode batches, spec rounds): not worth the threads
 
 pub const Warm = struct {
@@ -75,14 +75,14 @@ pub const Warm = struct {
                 const cache = ple.cacheOf(p);
                 var it = ple.RowIds.init(c, p, hist, w.tokens[i]);
                 while (it.next()) |r| {
-                    if (cache) |cc| if (cc.has(r)) continue;
-                    const b = ple.rowBytes(p, r);
-                    std.mem.doNotOptimizeAway(b[0] ^ b[b.len - 1]); // the row's pages
                     if (cache) |cc| {
+                        if (cc.has(r)) continue;
                         var buf: [ple.max_row_bytes]u8 = undefined;
-                        @memcpy(buf[0..b.len], b); // not under the set's lock
-                        cc.put(r, buf[0..b.len]);
-                        ple.dropRow(p, r);
+                        ple.fetchRaw(p, r, buf[0..cc.row_bytes]); // not under the set's lock
+                        cc.put(r, buf[0..cc.row_bytes]);
+                    } else {
+                        const b = ple.rowBytes(p, r);
+                        std.mem.doNotOptimizeAway(b[0] ^ b[b.len - 1]); // the row's pages
                     }
                 }
             };

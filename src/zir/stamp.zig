@@ -106,7 +106,7 @@ pub fn check(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, manifest_raw: 
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&pb, "{s}/" ++ file_name, .{dir});
     const have = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(32 << 20)) catch {
-        diag.set("package '{s}' is not verified; run `zn zir verify {s}`", .{ dir, dir });
+        diag.set("package '{s}' is not verified; run `zn zir verify {s}` (--allow-unsigned for a local build)", .{ dir, dir });
         return error.NotVerified;
     };
     defer gpa.free(have);
@@ -121,6 +121,6 @@ pub fn check(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, manifest_raw: 
 }
 
 fn stale(dir: []const u8) error{StaleStamp} {
-    diag.set("package '{s}' changed since it was verified; run `zn zir verify {s}`", .{ dir, dir });
+    diag.set("package '{s}' changed since it was verified; run `zn zir verify {s}` (--allow-unsigned for a local build)", .{ dir, dir });
     return error.StaleStamp;
 }

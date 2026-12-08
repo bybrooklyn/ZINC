@@ -51,7 +51,7 @@ A chunk's time by part, the steps of 2026-12-07 and what is next: docs/32.
 
 ## Real-model measurements (2026-12-07, RTX 3070 Ti, 9700X, desktop busy: load ~9, 10 GB in swap)
 
-New figures come from `zn bench model` (`just perf`, `just perf-compare`): fixed prompts, 3 repeats with median and spread, machine facts, and an INVALID mark when the machine was too loaded to say anything about the code (README, "Measuring performance"). History: `~/.zinc/perf/history.jsonl`.
+New figures come from `zn bench model` (`just perf`, `just perf-compare`): fixed prompts, 3 repeats with median and spread, machine facts, and an INVALID mark when the machine was too loaded to say anything about the code (docs/27-status.md, "Measuring performance"). History: `~/.zinc/perf/history.jsonl`.
 
 | What | Result |
 |---|---|
@@ -103,9 +103,13 @@ New figures come from `zn bench model` (`just perf`, `just perf-compare`): fixed
 | Image input (vision tower, preprocessing, M-RoPE, server) | built; matches transformers (cosine 1.000000, max diff 1e-5); works end to end through `serve` on the real model (2026-12-07) |
 | MTP | head fetched by `zn pull --mtp` (wizard offers it); drafting built, opt-in (`--mtp FILE`, depth `--spec N`, default 2): greedy output identical to plain decoding (3 prompts x depths 1-4 x stops/limits); the head is fed the prompt during prefill (chunk streams, batched; no copies when MTP is off) and its cache follows prompt reuse (kept, cut back at snapshot restore, empty past a disk-cache prefix); speed and acceptance wait for a model session |
 | PLE tables (Q-06) | q8g128 / q4g32 row codecs (src/quant/rowq.zig), read by ple.zig, written by `zn zir build --ple-codec`; real rows: 0.65% / 8.1% relative RMS error; text-only package 35.5 / 26.9 GiB; q4 needs a real-model quality check before it is offered |
-| ZIR package (M3) | stage 1 done (docs/23): manifest + content-addressed shards, strict validation, `zn zir build` (streaming) and `zn zir verify`; tested on synthetic inputs, not yet built from the real model. Estimated size 54.3 GiB with BF16 PLE tables, 37.6 GiB with q8 PLE (`--ple-q8`, needs a quality check); a 4-bit PLE codec would give ~27 GiB. Stage 2 done: `--model` of gen/serve/kld takes a verified package (install stamp, shards mapped as a Checkpoint, q8r64 rows uploaded as they are, experts mapped back to back with the manifest's fingerprint); raw packages give the raw checkpoint's logits bit for bit. PLE row-codec packages load (q8g128/q4g32 tables); vision and mtp may be left out at install (`zir verify --allow-missing-optional`). To be published on the owner's Hugging Face account. |
+| ZIR package (M3) | stage 1 done (docs/23): manifest + content-addressed shards, strict validation, `zn zir build` (streaming) and `zn zir verify`; tested on synthetic inputs, not yet built from the real model. Estimated size 54.3 GiB with BF16 PLE tables, 37.6 GiB with q8 PLE (`--ple-q8`, needs a quality check); a 4-bit PLE codec would give ~27 GiB. Stage 2 done: `--model` of gen/serve/kld takes a verified package (install stamp, shards mapped as a Checkpoint, q8r64 rows uploaded as they are, experts mapped back to back with the manifest's fingerprint); raw packages give the raw checkpoint's logits bit for bit. PLE row-codec packages load (q8g128/q4g32 tables); vision and mtp may be left out at install (`zir verify --allow-missing-optional`). Stage 3 built (synthetic tests only): packages carry today's formats (rotated/per-layer experts, PLE q8g32 with BF16 hot rows as the build default, the MTP draft vocabulary), `zn pull REPO|URL|--from DIR` (parallel, resumable, hashed as it streams, components, variants by RAM), Ed25519 manifest signatures (`zn zir keygen|sign`; trusted key list empty until the owner adds the release key), `zn zir publish` (hf upload steps, dry run unless --yes). Not yet built from the real model with these formats or published. |
 
 ## Licensing
 
 zinc is MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). Wuffs v0.4, the PNG/JPEG decoder
 (`src/third_party/wuffs-v0.4.c`), is vendored under Apache-2.0 (its header: Apache-2.0 OR MIT).
+
+`src/engine/awq.zig` ports the scale search of mit-han-lab/llm-awq (MIT, notice in the file).
+`src/engine/autoround.zig` ports intel/auto-round's SignRound (Apache-2.0 only for that file's
+derived part, notice and changes in the file).

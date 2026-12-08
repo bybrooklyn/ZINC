@@ -121,6 +121,8 @@ pub const Plan = struct {
     experts_ram: bool = false,
     session_bytes: u64 = 0,
     ple_bytes: u64 = 0,
+    experts_tier: u64 = 0, // not all in RAM: bytes of the hottest experts kept (xtier.zig)
+    experts_bytes: u64 = 0, // the experts file
 };
 
 /// The mirror's capacity once it holds `n` tokens (attn_dev's growth rule).
@@ -149,7 +151,7 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
     p.tier = switch (w.trunk) {
         .bf16 => .bf16,
         .q8 => if (fits(z.trunk[1], first, v)) .tiered else .int8,
-        .auto => if (fits(z.trunk[2], first, v)) .bf16 else if (fits(z.trunk[1], first, v)) .tiered else .int8,
+        .auto => .int8,
     };
     p.trunk_bytes = z.trunk[@backingInt(p.tier)];
     p.trunk_fits = p.trunk_bytes + headroom <= v;
@@ -218,9 +220,11 @@ pub fn split(z: Sizes, left_: u64, w: Want) Split {
 
 fn ram(p: *Plan, z: Sizes, r: u64, w: Want) void {
     p.experts_ram = w.experts_ram orelse (z.experts_file > 0 and z.experts_file + copy_margin <= r + ram_slack);
-    const left = r -| ram_margin -| (if (p.experts_ram) z.experts_file else 0);
-    // half the spare RAM, at least one working conversation, at most n of --ctx
     const one = @min(w.ctx, working) * z.conv_tok + z.conv_fixed;
+    p.experts_bytes = z.experts_file;
+    if (!p.experts_ram and w.experts_ram == null) p.experts_tier = @import("xtier_plan.zig").tierBytes(z.experts_file, r, one);
+    const left = r -| ram_margin -| (if (p.experts_ram) z.experts_file else p.experts_tier);
+    // half the spare RAM, at least one working conversation, at most n of --ctx
     const most = (w.ctx * z.conv_tok + z.conv_fixed) * @max(1, w.sessions);
     p.session_bytes = std.math.clamp(left / 2, one, @max(one, most));
     p.ple_bytes = @min(w.ple, left -| p.session_bytes);
@@ -240,7 +244,9 @@ pub fn format(p: Plan, out: *std.Io.Writer) !void {
         try out.writeAll(";");
     }
     if (p.ram) |r| {
-        try out.print(" RAM {d:.1} GiB free: experts {s}, sessions {d:.2} GiB", .{ gib(r), if (p.experts_ram) "in RAM" else "file-mapped", gib(p.session_bytes) });
+        try out.print(" RAM {d:.1} GiB free: experts {s}", .{ gib(r), if (p.experts_ram) "in RAM" else "file-mapped" });
+        if (p.experts_tier > 0) try @import("xtier_plan.zig").formatTier(p.experts_tier, p.experts_bytes, out);
+        try out.print(", sessions {d:.2} GiB", .{gib(p.session_bytes)});
         if (p.ple_bytes > 0) try out.print(", PLE cache {d:.2} GiB", .{gib(p.ple_bytes)});
     }
     try out.writeAll("\n");
@@ -292,8 +298,8 @@ test "owner: int8 trunk, the whole mirror, a small expert cache; experts copied"
     // tiered (3.46 GiB) leaves no room for 16K tokens of mirror: int8 keeps attention on the GPU
     try t.expectEqual(Tier.int8, p.tier);
     try t.expect(p.attn_full);
-    // with a context of 4K, tiered fits beside its mirror
-    const s = plan(qwen4, owner_vram, null, .{ .ctx = 4096 });
+    // asked for q8, with a context of 4K: tiered fits beside its mirror
+    const s = plan(qwen4, owner_vram, null, .{ .ctx = 4096, .trunk = .q8 });
     try t.expect(s.tier == .tiered and s.attn_full);
     try t.expect(p.xcache_mb == 512 and p.xcache_slots == 8 and p.xres_layers == 0);
     try t.expect(p.experts_ram);
@@ -312,14 +318,14 @@ test "experts copy: 12 GiB free on a 30 GiB box with swap still copies" {
     try t.expect(plan(qwen4, owner_vram, 15 * GiB, .{}).experts_ram); // 12.97 + 2 GiB
 }
 
-test "collaborator: bf16 trunk, full mirror, MTP, ~11 layers resident and a cache" {
+test "collaborator: int8 trunk, full mirror, MTP, ~16 layers resident and a cache" {
     const p = plan(qwen4, collab_vram, 55 * GiB, .{ .ctx = 32768, .sessions = 3, .mtp = true, .ple = 19 * GiB });
-    try t.expectEqual(Tier.bf16, p.tier);
+    try t.expectEqual(Tier.int8, p.tier);
     try t.expect(p.attn_full and p.mtp_bytes > 0 and p.mtp_x); // the head's experts too
     // 8 GB (owner): the full mirror first leaves no room for them
     try t.expect(!plan(qwen4, owner_vram, null, .{ .ctx = 32768, .mtp = true }).mtp_x);
     // past cache_first slots a layer, whole layers (396 MiB as 4-bit rows) go resident
-    try t.expect(p.xres_layers >= 9 and p.xres_layers <= 13 and p.xcache_slots + 8 >= cache_first); // (256 MB steps)
+    try t.expect(p.xres_layers >= 14 and p.xres_layers <= 18 and p.xcache_slots + 8 >= cache_first); // (256 MB steps)
     const used = p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.xres_bytes + p.xcache_mb * MiB;
     try t.expect(used <= collab_vram);
     // with resident layers off, the cache takes it: several GB (the old 3072 MB cap gave 49)
@@ -339,8 +345,8 @@ test "overrides: forced trunk, pinned cache, CPU attention, no GPU" {
     try t.expect(c.vram == null and c.experts_ram);
     // resident layers and the cache never take the trunk's or the mirror's room
     const big = plan(qwen4, 24 * GiB, null, .{ .ctx = 1 << 18 });
-    try t.expect(big.tier == .bf16 and big.attn_full and big.xres_layers == 40);
-    const mid = plan(qwen4, 20 * GiB, null, .{});
+    try t.expect(big.tier == .int8 and big.attn_full and big.xres_layers == 40);
+    const mid = plan(qwen4, 18 * GiB, null, .{});
     try t.expect(mid.xres_layers > 20 and mid.xres_layers < 40 and mid.xcache_slots >= cache_first);
     try t.expectEqual(@as(usize, 40), plan(qwen4, 48 * GiB, null, .{}).xres_layers);
     try t.expectEqual(@as(usize, 0), plan(qwen4, owner_vram, null, .{}).xres_layers); // the cache first
@@ -395,7 +401,7 @@ test "the line names every decision" {
     var w: std.Io.Writer = .fixed(&buf);
     try format(plan(qwen4, collab_vram, 55 * GiB, .{ .mtp = true }), &w);
     const s = w.buffered();
-    for ([_][]const u8{ "trunk bf16", "attention mirror 40K", "MTP", "layers resident", "expert cache", "experts in RAM", "sessions" }) |k| try t.expect(std.mem.indexOf(u8, s, k) != null);
+    for ([_][]const u8{ "trunk int8", "attention mirror 40K", "MTP", "layers resident", "expert cache", "experts in RAM", "sessions" }) |k| try t.expect(std.mem.indexOf(u8, s, k) != null);
 }
 
 /// Said at startup, in /health and /zinc/stats when the experts are only file-mapped.

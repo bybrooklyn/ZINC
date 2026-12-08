@@ -12,6 +12,7 @@ const groupRms = math.groupRms;
 const rowq = @import("../quant/rowq.zig");
 pub const RowCache = @import("ple_cache.zig").RowCache;
 pub const Ahead = @import("ple_ahead.zig").Ahead;
+pub const Direct = @import("ple_direct.zig").Direct;
 
 pub const Ple = struct {
     shards: []const Mat, // each [rows_per_shard, row_dim]; global row r lives in shard r / rows_per_shard
@@ -33,6 +34,8 @@ pub const Ple = struct {
     recode: ?rowq.Codec = null, // BF16 rows go through this codec as read (setRecode)
     cache: ?*RowCache = null, // rows as stored, when attachCache made one for these tables
     ahead: ?*Ahead = null, // decode's read-ahead threads (prefetch)
+    file: ?[*:0]const u8 = null, // the extract the tables map (load.zig)
+    direct: ?*Direct = null, // direct reads of `file` into the cache (attachCache)
 };
 
 const max_recode_bytes = 4096;
@@ -55,14 +58,26 @@ pub fn attachCache(io: std.Io, c: *const Config, p: *Ple, budget: usize) !void {
     release(p);
     if (storedBytes(p) > max_row_bytes) return;
     p.cache = try RowCache.create(budget, storedBytes(p), cacheSrc(p));
+    if (p.cache != null and p.file != null and @import("ple_direct.zig").wanted())
+        p.direct = Direct.open(p.file.?) catch null;
     p.ahead = try Ahead.create(io, c, p);
 }
 
 pub fn release(p: *Ple) void {
     if (p.ahead) |a| a.destroy();
     if (p.cache) |cc| cc.destroy();
+    if (p.direct) |d| d.close();
     p.ahead = null;
     p.cache = null;
+    p.direct = null;
+}
+
+/// Row r's stored bytes into out (a cache row): read directly when p reads its own
+/// tables that way, else copied from the mapping (whose pages then drop).
+pub fn fetchRaw(p: *const Ple, r: usize, out: []u8) void {
+    if (p.direct) |d| if (cacheOf(p) != null and d.fetch(r, out)) return;
+    @memcpy(out, rowBytes(p, r));
+    dropRow(p, r);
 }
 
 /// p's cache if it holds p's tables' rows (a copy of a Ple given other tables keeps it).
@@ -176,9 +191,8 @@ fn readRow(st: *const State, p: *const Ple, r: usize, out: []f32) void {
         var buf: [max_row_bytes]u8 align(16) = undefined;
         const raw = buf[0..cc.row_bytes];
         if (!cc.get(r, raw)) {
-            @memcpy(raw, rowBytes(p, r));
+            fetchRaw(p, r, raw);
             cc.put(r, raw);
-            dropRow(p, r);
         }
         if (p.tables.len != 0) return p.tables[0].decode(raw, out);
         const one: Mat = .{ .enc = p.shards[s].enc, .rows = 1, .cols = p.row_dim, .data = raw };
@@ -337,4 +351,6 @@ test {
     _ = @import("ple_cache.zig");
     _ = @import("ple_cache_test.zig");
     _ = @import("ple_extract_test.zig");
+    _ = @import("ple_direct_test.zig");
+    _ = @import("../sys/dio.zig");
 }

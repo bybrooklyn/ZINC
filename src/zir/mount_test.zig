@@ -343,6 +343,108 @@ test "zir load: PLE tables in q8g128/q4g32 load as rowq tables, close to BF16" {
     try testing.expectError(error.ShapeMismatch, engine.Model.init(gpa, &ck, f.cfg));
 }
 
+test "zir load: q8g32 PLE with hot rows: marked rows read back exact BF16" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const a = f.arena.allocator();
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "hot.txt", .data = "hi go\nhigo hi go hi\n" });
+    var o = opts(&f, "phot", false);
+    o.ple_rows = .q8g32;
+    o.ple_hot = 6;
+    o.hot_text = f.path("hot.txt");
+    _ = try zb.build(io, gpa, &o, null);
+    _ = try zv.verify(io, gpa, o.out_dir, null);
+    {
+        var pkg = try zv.open(io, gpa, o.out_dir);
+        defer pkg.deinit();
+        var needs = false;
+        for (pkg.manifest().requires) |r| needs = needs or std.mem.eql(u8, r, "ple.hot1");
+        try testing.expect(needs);
+        // hot rows without the capability: refused
+        const bad = try std.mem.replaceOwned(u8, a, pkg.raw, "\"ple.hot1\"", "\"codec.raw\"");
+        try testing.expectError(error.BadEntry, @import("manifest.zig").parse(gpa, bad));
+    }
+    var ck = try mount.open(io, gpa, o.out_dir);
+    defer ck.deinit();
+    var model = try pkgModel(&ck);
+    defer model.deinit();
+    var raw = Checkpoint.init(gpa);
+    defer raw.deinit();
+    try raw.addSafetensors(f.st);
+    var rm = try engine.Model.init(gpa, &raw, f.cfg);
+    defer rm.deinit();
+    const p = plePtr(&model);
+    const rp = plePtr(&rm);
+    const ids_t = ck.get("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.hot_ids").?;
+    const n = ids_t.shape[0];
+    try testing.expect(n > 0 and n <= 6);
+    try testing.expectEqual(@import("../engine/ple_hot.zig").hashBytes(ids_t.data), p.tables[0].hot_id);
+    try testing.expectEqual(n * 2 * p.row_dim, p.tables[0].hot.len);
+    const want = try a.alloc(f32, p.row_dim);
+    const got = try a.alloc(f32, p.row_dim);
+    var hot_seen: usize = 0;
+    for (0..rp.shards.len * rp.rows_per_shard) |r| {
+        rp.shards[r / rp.rows_per_shard].row(r % rp.rows_per_shard, want);
+        p.tables[r / p.rows_per_shard].row(r % p.rows_per_shard, got);
+        const is_hot = for (0..n) |i| {
+            if (std.mem.readInt(u32, ids_t.data[4 * i ..][0..4], .little) == r) break true;
+        } else false;
+        if (is_hot) {
+            hot_seen += 1;
+            try testing.expectEqualSlices(f32, want, got);
+        } else {
+            var enc: [64]u8 = undefined;
+            const raw_row = enc[0..rowq.Codec.q8g32.rowBytes(p.row_dim)];
+            rowq.encodeRow(.q8g32, want, raw_row);
+            rowq.decodeRow(.q8g32, raw_row, want);
+            try testing.expectEqualSlices(f32, want, got);
+        }
+    }
+    try testing.expectEqual(n, hot_seen);
+}
+
+test "zir load: --mtp PKG drafts with the package's head and draft vocabulary" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const a = f.arena.allocator();
+    var raw = Checkpoint.init(gpa);
+    defer raw.deinit();
+    try raw.addSafetensors(f.st);
+    var rm = try engine.Model.init(gpa, &raw, f.cfg);
+    defer rm.deinit();
+    const head = f.path("head.safetensors");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = head, .data = try @import("../engine/mtp.zig").tinyMtpFile(a, rm.cfg) });
+    const ids = [_]u32{ 0, 7, 101, 303 };
+    try engine.draft_vocab.save(io, f.path("head.safetensors.vocab"), &ids);
+    var o = opts(&f, "pm", false);
+    o.mtp = head;
+    _ = try zb.build(io, gpa, &o, null);
+    _ = try zv.verify(io, gpa, o.out_dir, null);
+    var ck = try mount.open(io, gpa, o.out_dir);
+    defer ck.deinit();
+    var model = try pkgModel(&ck);
+    defer model.deinit();
+    const pool = try engine.Pool.create(gpa, io, 1);
+    defer pool.destroy();
+    var from_pkg: gen.Mtp = .{};
+    defer from_pkg.deinit(gpa);
+    const so = try from_pkg.load(io, gpa, &model, pool, null, o.out_dir, 2, null);
+    try testing.expectEqual(@as(usize, 2), so.max_draft);
+    try testing.expectEqualSlices(u32, &ids, from_pkg.vocab.?);
+    // only the mtp component is mapped (no second copy of the experts)
+    try testing.expect(from_pkg.ckpt.?.experts == null and from_pkg.ckpt.?.get("lm_head.weight") == null);
+    // the same head as from the file
+    var from_file: gen.Mtp = .{};
+    defer from_file.deinit(gpa);
+    _ = try from_file.load(io, gpa, &model, pool, null, head, 2, null);
+    var it = from_file.ckpt.?.map.iterator();
+    while (it.next()) |kv| try testing.expectEqualSlices(u8, kv.value_ptr.data, from_pkg.ckpt.?.get(kv.key_ptr.*).?.data);
+}
+
 fn plePtr(model: *engine.Model) *ple.Ple {
     for (model.layers) |*l| if (l.ple) |*p| return p;
     unreachable;
@@ -455,6 +557,7 @@ test "zir load: vision and mtp may be left out at install, required parts may no
     try f.tmp.dir.writeFile(io, .{ .sub_path = "extras.safetensors", .data = try extras(a) });
     var o = opts(&f, "pkg", false);
     o.mtp = f.path("extras.safetensors");
+    try engine.draft_vocab.save(io, f.path("extras.safetensors.vocab"), &.{ 0, 3, 5 }); // the head's side file
     _ = try zb.build(io, gpa, &o, null);
     var pkg = try zv.open(io, gpa, o.out_dir);
     defer pkg.deinit();
@@ -473,6 +576,10 @@ test "zir load: vision and mtp may be left out at install, required parts may no
         var ck = try mount.open(io, gpa, o.out_dir);
         defer ck.deinit();
         try testing.expect(mount.present(&ck, "vision") and mount.present(&ck, "mtp"));
+        const v = (try mount.draftVocab(gpa, &ck, 8)).?;
+        defer gpa.free(v);
+        try testing.expectEqualSlices(u32, &.{ 0, 3, 5 }, v);
+        try testing.expectError(error.BadDraftVocab, mount.draftVocab(gpa, &ck, 5));
     }
 
     // vision removed after a full verify: refused until verified again, and only with the option
@@ -499,8 +606,9 @@ test "zir load: vision and mtp may be left out at install, required parts may no
     try testing.expectError(error.StaleStamp, mount.open(io, gpa, o.out_dir));
     const zcli = @import("../cli/zir.zig");
     var sink: std.Io.Writer.Allocating = .init(a);
-    try testing.expect(try zcli.run(io, gpa, &.{ "verify", o.out_dir }, &sink.writer) != 0);
-    try testing.expectEqual(0, try zcli.run(io, gpa, &.{ "verify", "--allow-missing-optional", o.out_dir }, &sink.writer));
+    try testing.expect(try zcli.run(io, gpa, &.{ "verify", "--allow-unsigned", o.out_dir }, &sink.writer) != 0);
+    try testing.expect(try zcli.run(io, gpa, &.{ "verify", "--allow-missing-optional", o.out_dir }, &sink.writer) != 0); // unsigned
+    try testing.expectEqual(0, try zcli.run(io, gpa, &.{ "verify", "--allow-missing-optional", "--allow-unsigned", o.out_dir }, &sink.writer));
     try testing.expect(std.mem.indexOf(u8, sink.written(), "mtp: not installed") != null);
     {
         var ck: Checkpoint = undefined;

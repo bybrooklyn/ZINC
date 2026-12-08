@@ -51,12 +51,23 @@ pub fn persistPiConfig(io: std.Io, home: []const u8, port: u16, out: *std.Io.Wri
     const file_path = try std.fmt.bufPrint(&file_buf, "{s}/models.json", .{dir_path});
 
     var json_buf: [1024]u8 = undefined;
-    const content = try std.fmt.bufPrint(
-        &json_buf,
-        "{{\n  \"providers\": {{\n    \"zinc\": {{\n      \"baseUrl\": \"http://127.0.0.1:{d}/v1\",\n      \"apiKey\": \"zinc\",\n      \"api\": \"openai-completions\",\n      \"models\": [{{\"id\": \"qwen4-35b-a3b\", \"name\": \"Qwen4-35B-A3B (zinc local)\"}}]\n    }}\n  }}\n}}\n",
-        .{port},
-    );
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = content });
+    const zinc = try std.fmt.bufPrint(&json_buf, "{{\"baseUrl\": \"http://127.0.0.1:{d}/v1\", \"apiKey\": \"zinc\", \"api\": \"openai-completions\", \"models\": [{{\"id\": \"qwen4-35b-a3b\", \"name\": \"Qwen4-35B-A3B (zinc local)\"}}]}}", .{port});
+    // the user's other providers stay: only providers.zinc is set
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var root: std.json.Value = .{ .object = .empty };
+    if (std.Io.Dir.cwd().readFileAlloc(io, file_path, a, .limited(4 << 20))) |old| {
+        root = std.json.parseFromSliceLeaky(std.json.Value, a, old, .{}) catch return error.PiConfigNotJson;
+        if (root != .object) return error.PiConfigNotJson;
+    } else |e| if (e != error.FileNotFound) return e;
+    const gp = try root.object.getOrPut(a, "providers");
+    if (!gp.found_existing or gp.value_ptr.* != .object) gp.value_ptr.* = .{ .object = .empty };
+    try gp.value_ptr.object.put(a, "zinc", try std.json.parseFromSliceLeaky(std.json.Value, a, zinc, .{}));
+    const content = try std.json.Stringify.valueAlloc(a, root, .{ .whitespace = .indent_2 });
+    const tmp = try std.fmt.allocPrint(a, "{s}.zinc-tmp", .{file_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = content });
+    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), file_path, io);
     try out.print("zn: wrote permanent pi provider config -> {s}\n", .{file_path});
     try out.flush();
 }
@@ -210,6 +221,26 @@ pub fn runAgent(
     try out.print("zn: could not launch '{s}' (not found in PATH). Run manually:\n  {s} {s}\n", .{ sp.binary, sp.env_hint, sp.binary });
     try out.flush();
     return 127;
+}
+
+test "zn pi --persist keeps the user's other providers" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try tmp.dir.createDirPath(io, ".pi/agent");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pi/agent/models.json", .data = "{\"providers\":{\"mine\":{\"baseUrl\":\"x\"}},\"other\":1}" });
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try persistPiConfig(io, home, 9000, &w);
+    const got = try tmp.dir.readFileAlloc(io, ".pi/agent/models.json", a, .limited(1 << 16));
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, got, .{});
+    const prov = v.object.get("providers").?.object;
+    try std.testing.expect(prov.get("mine") != null and v.object.get("other") != null);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9000/v1", prov.get("zinc").?.object.get("baseUrl").?.string);
 }
 
 test "LaunchSpec returns exact OpenAI/Anthropic endpoints per agent" {

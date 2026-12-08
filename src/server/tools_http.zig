@@ -110,7 +110,7 @@ fn multipart(ct: []const u8, body: []const u8) ?Part {
         const hdr = body[hs..he];
         const fnp = std.mem.indexOf(u8, hdr, "filename=\"") orelse continue;
         const name = std.mem.sliceTo(hdr[fnp + 10 ..], '"');
-        const end = if (next >= 2 and body[next - 2] == '\r') next - 2 else next;
+        const end = if (next >= he + 6 and body[next - 2] == '\r') next - 2 else next;
         return .{ .name = name, .data = body[he + 4 .. end] };
     }
     return null;
@@ -158,4 +158,7 @@ test "multipart: the file part" {
     const p = multipart("multipart/form-data; boundary=XY", body).?;
     try std.testing.expectEqualStrings("r.txt", p.name);
     try std.testing.expectEqualStrings("hello", p.data);
+    // the next delimiter right after the part's headers: empty, not a reversed slice
+    const e = multipart("multipart/form-data; boundary=XY", "--XY\r\nContent-Disposition: form-data; filename=\"e\"\r\n\r\n--XY--").?;
+    try std.testing.expectEqualStrings("", e.data);
 }

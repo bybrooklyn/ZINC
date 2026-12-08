@@ -3,12 +3,11 @@ const safetensors = @import("../pack/safetensors.zig");
 
 pub const default_repo = "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED";
 
+/// Letters, digits, '.', '_', '-': the name goes inside a single-quoted shell word (curl).
 pub fn isSafeShardName(name: []const u8) bool {
     if (name.len == 0 or name.len > 255) return false;
     if (std.mem.indexOf(u8, name, "..") != null) return false;
-    for (name) |c| {
-        if (c == '/' or c == '\\' or c == 0) return false;
-    }
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "._-", c) == null) return false;
     return true;
 }
 
@@ -149,6 +148,8 @@ test "parseShardIndex extracts sorted unique safetensors shards" {
     // Security: path traversal & absolute shard names must be rejected
     try std.testing.expectError(error.UnsafeShardPath, parseShardIndex(alloc, "{\"weight_map\":{\"a\":\"../../etc/passwd\"}}"));
     try std.testing.expectError(error.UnsafeShardPath, parseShardIndex(alloc, "{\"weight_map\":{\"a\":\"/tmp/evil.safetensors\"}}"));
+    // a quote would end the shell word curl's URL is in
+    try std.testing.expectError(error.UnsafeShardPath, parseShardIndex(alloc, "{\"weight_map\":{\"a\":\"a'$(id)'.safetensors\"}}"));
 }
 
 test "repo ids that could break out of the shell quoting are rejected" {

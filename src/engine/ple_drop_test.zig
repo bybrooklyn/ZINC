@@ -23,6 +23,14 @@ fn resident(b: []const u8) !usize {
 
 test "PLE rows copied into the cache leave the page cache (mincore); others stay" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    // a loaded machine may reclaim a page between the read and the check: that attempt is
+    // retried; the drops themselves are checked right after (microseconds), hard
+    for (0..5) |_| if (try attempt()) return;
+    return @import("../testkit.zig").skip("page cache reclaimed under memory pressure in 5 attempts", .{});
+}
+
+/// False when a page was evicted before a drop (memory pressure).
+fn attempt() !bool {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -32,12 +40,12 @@ test "PLE rows copied into the cache leave the page cache (mincore); others stay
     defer a.free(data);
     @memset(data, 0x3f);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "t.bin", .data = data });
-    std.c.sync(); // clean pages, as a model file's
     const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/t.bin", .{tmp.sub_path}, 0);
     defer a.free(path);
     // start cold, read at random (as the table is): one small page cache folio a row
     const fd = std.c.open(path, .{ .ACCMODE = .RDONLY });
     defer _ = std.c.close(fd);
+    _ = std.c.fsync(fd); // clean pages, as a model file's (not sync(): every disk on a busy box)
     _ = posix_fadvise(fd, 0, 0, 4);
     var ck = Checkpoint.init(a);
     defer ck.deinit();
@@ -49,13 +57,14 @@ test "PLE rows copied into the cache leave the page cache (mincore); others stay
     p.shards[0].randomAccess();
     const before = ple.rowBytes(&p, 9);
     std.mem.doNotOptimizeAway(before[0]);
+    if (try resident(before) != 1) return false; // evicted already: noise, try again
     ple.dropRow(&p, 9); // not marked droppable yet: kept
     try testing.expectEqual(@as(usize, 1), try resident(before));
     @import("filemap.zig").droppable(map);
     const a_row = ple.rowBytes(&p, 5);
     const b_row = ple.rowBytes(&p, 40);
     std.mem.doNotOptimizeAway(a_row[0] ^ a_row[a_row.len - 1] ^ b_row[0] ^ b_row[b_row.len - 1]);
-    try testing.expectEqual(@as(usize, 1), try resident(a_row));
+    if (try resident(a_row) != 1 or try resident(b_row) != 1) return false;
     ple.dropRow(&p, 5);
     try testing.expectEqual(@as(usize, 0), try resident(a_row));
     try testing.expectEqual(@as(usize, 1), try resident(b_row)); // not dropped
@@ -66,4 +75,5 @@ test "PLE rows copied into the cache leave the page cache (mincore); others stay
     @memset(anon, 7);
     @import("filemap.zig").drop(anon[4096..][0..4096]);
     try testing.expectEqual(@as(u8, 7), anon[5000]);
+    return true;
 }

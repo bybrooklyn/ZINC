@@ -3,6 +3,7 @@
 const std = @import("std");
 const diag = @import("../engine/diag.zig");
 const bpx = @import("../engine/bpx.zig");
+const xl = @import("../engine/xlayout.zig");
 const Gpu = @import("../engine/gpu.zig").Gpu;
 const rowq = @import("../quant/rowq.zig");
 pub const Dtype = @import("../pack/safetensors.zig").Dtype;
@@ -20,7 +21,12 @@ pub const max_name = 512;
 pub const max_dims = 8;
 
 /// Capabilities a reader must have; any it does not know rejects the package.
-pub const known_caps = [_][]const u8{ "arch.qwen4_moe", "codec.raw", "codec.q8r64", "codec.q8g128", "codec.q4g32", "codec.q8g32", "experts.q4zb1" };
+/// experts.rot1: Hadamard-rotated inputs (rot_seed); experts.plan1: per-layer formats (plan);
+/// ple.hot1: PLE row tables with BF16 hot rows beside them (rowq.markHot).
+pub const known_caps = [_][]const u8{
+    "arch.qwen4_moe", "codec.raw",    "codec.q8r64",   "codec.q8g128", "codec.q4g32", "codec.q8g32",
+    "experts.q4zb1",  "experts.rot1", "experts.plan1", "ple.hot1",
+};
 
 pub const Kind = enum { file, tensor, q4zb };
 pub const Codec = enum {
@@ -49,7 +55,17 @@ pub const Codec = enum {
 
 pub const Part = struct { shard: u32, offset: u64, bytes: u64 };
 pub const Shard = struct { sha256: []const u8, bytes: u64 };
-pub const Q4zb = struct { layers: u32, experts: u32, hidden: u32, inter: u32, fingerprint: []const u8 };
+pub const Q4zb = struct {
+    layers: u32,
+    experts: u32,
+    hidden: u32,
+    inter: u32,
+    fingerprint: []const u8,
+    /// 16 hex digits: inputs Hadamard-rotated with this seed (header rot = 1).
+    rot_seed: ?[]const u8 = null,
+    /// Each layer's "gate_up/down" formats, e.g. "bp3/q4" (a version 2 header).
+    plan: ?[]const []const u8 = null,
+};
 
 pub const Entry = struct {
     name: []const u8,
@@ -177,8 +193,25 @@ pub fn tensorBytes(dtype: Dtype, shape: []const u64, codec: Codec) ?u64 {
     }
 }
 
-pub fn q4zbLayout(q: Q4zb) bpx.Layout {
-    return .{ .layers = q.layers, .experts = q.experts, .hidden = q.hidden, .inter = q.inter };
+/// The layout with the plan's formats; null if the plan cannot be read.
+pub fn q4zbLayout(q: Q4zb) ?bpx.Layout {
+    var l: bpx.Layout = .{ .layers = q.layers, .experts = q.experts, .hidden = q.hidden, .inter = q.inter };
+    const p = q.plan orelse return l;
+    if (p.len != q.layers or p.len > xl.max_layers) return null;
+    for (p, 0..) |s, li| {
+        const slash = std.mem.indexOfScalar(u8, s, '/') orelse return null;
+        l.plan.gu[li] = std.meta.stringToEnum(bpx.Kind, s[0..slash]) orelse return null;
+        l.plan.dn[li] = std.meta.stringToEnum(bpx.Kind, s[slash + 1 ..]) orelse return null;
+    }
+    return l;
+}
+
+/// The capability a format needs beyond experts.plan1, if any. A new expert format (the
+/// trellis tcqs7) gets its name here, so a reader without its kernels refuses the package.
+pub fn kindCap(k: bpx.Kind) ?[]const u8 {
+    return switch (k) {
+        .bp2, .bp3, .q4, .q8 => null,
+    };
 }
 
 const Span = struct {
@@ -279,12 +312,19 @@ fn checkEntry(m: *const Manifest, e: *const Entry) Error!void {
             const want = tensorBytes(dt, shape, codec) orelse return fail(Error.BadEntry, "'{s}': shape cannot use codec {s}", .{ e.name, @tagName(codec) });
             if (want != total) return fail(Error.BadEntry, "'{s}': {d} bytes, shape says {d}", .{ e.name, total, want });
             if (!needs(m, codec.cap())) return fail(Error.BadEntry, "'{s}': codec not in requires", .{e.name});
+            const hot = std.mem.endsWith(u8, e.name, ".ngram_embedding.hot_rows") or std.mem.endsWith(u8, e.name, ".ngram_embedding.hot_ids");
+            if (hot and !needs(m, "ple.hot1")) return fail(Error.BadEntry, "'{s}': ple.hot1 not in requires", .{e.name});
         },
         .q4zb => {
             if (e.dtype != null or e.shape != null or e.codec != null) return fail(Error.BadEntry, "'{s}': experts with tensor fields", .{e.name});
             const q = e.q4zb orelse return fail(Error.BadEntry, "'{s}': no experts shape", .{e.name});
             if (!isHex(q.fingerprint, 16)) return fail(Error.BadHash, "'{s}': fingerprint is not 16 lowercase hex digits", .{e.name});
-            const l = q4zbLayout(q);
+            const l = q4zbLayout(q) orelse return fail(Error.BadEntry, "'{s}': unknown expert formats in plan", .{e.name});
+            if (q.rot_seed) |r| if (!isHex(r, 16)) return fail(Error.BadHash, "'{s}': rot_seed is not 16 hex digits", .{e.name});
+            if (q.rot_seed != null and !needs(m, "experts.rot1")) return fail(Error.BadEntry, "'{s}': experts.rot1 not in requires", .{e.name});
+            if (q.plan != null and !needs(m, "experts.plan1")) return fail(Error.BadEntry, "'{s}': experts.plan1 not in requires", .{e.name});
+            for (0..l.layers) |li| for ([_]bpx.Kind{ l.plan.gu[li], l.plan.dn[li] }) |k| if (kindCap(k)) |c| if (!needs(m, c))
+                return fail(Error.BadEntry, "'{s}': {s} not in requires", .{ e.name, c });
             if (l.layers == 0 or l.experts == 0 or l.hidden == 0 or l.inter == 0 or !l.ok() or l.hidden > 1 << 20 or l.inter > 1 << 20 or l.experts > 1 << 16 or l.layers > 1 << 12)
                 return fail(Error.BadEntry, "'{s}': experts shape cannot be Q4ZB", .{e.name});
             if (l.fileBytes() != total) return fail(Error.BadEntry, "'{s}': {d} bytes, Q4ZB shape says {d}", .{ e.name, total, l.fileBytes() });

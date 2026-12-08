@@ -58,6 +58,7 @@ pub fn modelDir(io: std.Io, dir: std.Io.Dir, gpa: std.mem.Allocator) !void {
 }
 
 pub fn child(home: [:0]const u8, model: []const u8, port: u16, log: [:0]const u8) noreturn {
+    @import("../sys/child.zig").arm(c.getppid()); // a killed test run takes its servers along
     const f = c.open(log, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(c.mode_t, 0o644));
     if (f >= 0) _ = c.dup2(f, 1);
     if (f >= 0) _ = c.dup2(f, 2);

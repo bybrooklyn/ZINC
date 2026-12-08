@@ -45,17 +45,17 @@ fn safetensors(a: std.mem.Allocator, ts: []const T) ![]u8 {
     return out;
 }
 
-const Fixture = struct {
+pub const Fixture = struct {
     arena: std.heap.ArenaAllocator,
     tmp: testing.TmpDir,
     root: []const u8,
     opts: zb.Options,
 
-    fn path(f: *Fixture, sub: []const u8) []const u8 {
+    pub fn path(f: *Fixture, sub: []const u8) []const u8 {
         return std.fmt.allocPrint(f.arena.allocator(), "{s}/{s}", .{ f.root, sub }) catch unreachable;
     }
 
-    fn deinit(f: *Fixture) void {
+    pub fn deinit(f: *Fixture) void {
         f.tmp.cleanup();
         f.arena.deinit();
     }
@@ -64,7 +64,7 @@ const Fixture = struct {
 const L = 5; // the tiny config's layer count
 const E = 4;
 
-fn fixture() !Fixture {
+pub fn fixture() !Fixture {
     const io = testing.io;
     var f: Fixture = .{ .arena = .init(testing.allocator), .tmp = testing.tmpDir(.{}), .root = undefined, .opts = undefined };
     errdefer f.deinit();
@@ -440,4 +440,51 @@ test "zir: --ple-codec q4g32 stores rowq rows a Table reads back" {
         var row: [128]f32 = undefined;
         tab.row(rows - 1, &row);
     }
+}
+
+// testdata/v1_manifest.json: this fixture's manifest from the builder before stage 3
+test "zir: legacy options still give the stage-2 manifest byte for byte, and it parses" {
+    var f = try fixture();
+    defer f.deinit();
+    _ = try zb.build(testing.io, testing.allocator, &f.opts, null);
+    const m = try std.Io.Dir.cwd().readFileAlloc(testing.io, f.path("pkg/manifest.json"), f.arena.allocator(), .unlimited);
+    const old = @embedFile("testdata/v1_manifest.json");
+    try testing.expectEqualStrings(old, m);
+    const p = try mf.parse(testing.allocator, old);
+    p.deinit();
+}
+
+fn needsCap(m: *const mf.Manifest, cap: []const u8) bool {
+    for (m.requires) |r| if (std.mem.eql(u8, r, cap)) return true;
+    return false;
+}
+
+test "zir: rotated and per-layer experts files carry their seed and plan, in requires" {
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    const a = f.arena.allocator();
+    var l: bpx.Layout = .{ .layers = L, .experts = E, .hidden = 128, .inter = 128 };
+    l.plan.gu[1] = .bp2;
+    l.plan.dn[3] = .q8;
+    const old = try std.Io.Dir.cwd().readFileAlloc(io, f.opts.experts, a, .unlimited);
+    const fp = std.mem.bytesToValue(bpx.Header, old[0..@sizeOf(bpx.Header)]).fingerprint;
+    const ex = try a.alloc(u8, l.fileBytes());
+    fill(ex, 3);
+    const h = bpx.Header.make(fp, l, 0x1234_5678_9abc_def0);
+    @memcpy(ex[0..@sizeOf(bpx.Header)], std.mem.asBytes(&h));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f.opts.experts, .data = ex });
+    _ = try zb.build(io, testing.allocator, &f.opts, null);
+    _ = try zv.verify(io, testing.allocator, f.opts.out_dir, null);
+    var pkg = try zv.open(io, testing.allocator, f.opts.out_dir);
+    defer pkg.deinit();
+    const m = pkg.manifest();
+    try testing.expect(needsCap(m, "experts.rot1") and needsCap(m, "experts.plan1"));
+    const q = find(m, "experts").?.q4zb.?;
+    try testing.expectEqualStrings("123456789abcdef0", q.rot_seed.?);
+    try testing.expectEqualStrings("bp2/q4", q.plan.?[1]);
+    try testing.expectEqualStrings("bp3/q8", q.plan.?[3]);
+    // a reader that lacks the capability refuses the package before reading the shape
+    const bad = try std.mem.replaceOwned(u8, a, pkg.raw, "\"experts.rot1\"", "\"experts.rot9\"");
+    try testing.expectError(error.UnknownCapability, mf.parse(testing.allocator, bad));
 }

@@ -66,6 +66,7 @@ pub const gptq_layer = @import("gptq_layer.zig");
 pub const xerr = @import("xerr.zig");
 pub const xalloc = @import("xalloc.zig");
 pub const gptq_probe = @import("gptq_probe.zig");
+pub const xtune_probe = @import("xtune_probe.zig");
 pub const testdata = @import("testdata.zig");
 pub const diag = @import("diag.zig");
 pub const startup = @import("startup.zig");
@@ -268,6 +269,16 @@ pub const Model = struct {
                 for (tables.items) |t| {
                     t.randomAccess();
                     filemap.droppable(t.data);
+                }
+                // a package's BF16 hot rows (zir/hot.zig): the marked rows point into them
+                if (ckpt.get(ld.name("ple.ple_embedding.ngram_embedding.hot_rows"))) |h| {
+                    const ids = ckpt.get(ld.name("ple.ple_embedding.ngram_embedding.hot_ids")) orelse return checkpoint.Error.MissingTensor;
+                    if (tables.items.len == 0 or h.dtype != .bf16 or h.shape.len != 2 or h.shape[1] != row_dim or ids.shape.len != 1 or ids.shape[0] != h.shape[0])
+                        return checkpoint.Error.ShapeMismatch;
+                    for (tables.items) |*t| {
+                        t.hot = h.data;
+                        t.hot_id = @import("ple_hot.zig").hashBytes(ids.data);
+                    }
                 }
                 const total_rows = rows_per_shard * n_shards;
                 if (offs[n_heads - 1] + sizes[n_heads - 1] > total_rows) return checkpoint.Error.ShapeMismatch;
@@ -499,6 +510,9 @@ pub const Model = struct {
 };
 
 test {
+    _ = @import("xtier.zig");
+    _ = @import("xtier_plan.zig");
+    _ = @import("xtier_model.zig");
     _ = @import("golden_test.zig");
     _ = @import("gpu_test.zig");
     _ = @import("attn_fit.zig");
@@ -550,6 +564,7 @@ test {
     _ = @import("linalg.zig");
     _ = @import("gptq.zig");
     _ = @import("refine.zig");
+    _ = @import("xtune.zig");
     _ = @import("stune.zig");
     _ = @import("gptaq.zig");
     _ = @import("walk.zig");

@@ -65,7 +65,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (mtp_path != null and dflash_dir != null) return 1;
     const lookup_depth = spec_n orelse if (mtp_path == null and dflash_dir == null) engine.spec.default_lookup_depth else 0;
     // default: where `zn pull` puts the checkpoint
-    const model_dir = dir orelse try std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, config.dataDirName(io, home) });
+    const model_dir = dir orelse try load.defaultModelDir(io, arena, home);
 
     engine.placement.want.mtp = mtp_path != null;
     if (dflash_dir) |d| engine.placement.want.dflash = DFlash.vramFor(io, arena, d) catch |e| {
@@ -298,11 +298,23 @@ pub const Mtp = struct {
     /// experts go to 4 bits (drafts only: output is still verified). Drafts come from the
     /// draft vocabulary (vocabFor).
     pub fn load(self: *Mtp, io: std.Io, gpa: std.mem.Allocator, model: *const engine.Model, pool: *engine.Pool, gpu: ?*engine.Gpu, path: []const u8, depth: usize, tok: ?*const bpe.Tokenizer) !engine.spec.Options {
-        self.ckpt = engine.Checkpoint.init(gpa);
-        try self.ckpt.?.addFile(io, path);
+        // a package (its mtp component and draft vocabulary), else a safetensors head
+        const mount = @import("../zir/mount.zig");
+        const pkg = mount.isPackage(io, path);
+        if (pkg) {
+            self.ckpt = try mount.openOnly(io, gpa, path, "mtp");
+            if (!mount.present(&self.ckpt.?, "mtp")) return error.NoMtpComponent;
+        } else {
+            self.ckpt = engine.Checkpoint.init(gpa);
+            try self.ckpt.?.addFile(io, path);
+        }
         self.head = try engine.Mtp.init(gpa, model, &self.ckpt.?);
         self.head.?.setPool(pool);
-        self.vocab = try vocabFor(io, gpa, path, model.cfg.vocab_size, tok);
+        const V = model.cfg.vocab_size;
+        const side = if (pkg) try std.fmt.allocPrint(gpa, "{s}/mtp", .{path}) else try gpa.dupe(u8, path);
+        defer gpa.free(side);
+        self.vocab = if (pkg and engine.draft_vocab.wanted() != 0) try mount.draftVocab(gpa, &self.ckpt.?, V) else null;
+        if (self.vocab == null) self.vocab = try vocabFor(io, gpa, side, V, tok);
         if (self.vocab) |v| try self.head.?.setVocab(v);
         // 4-bit routed experts in RAM, and as bitplane rows for VRAM while drafting
         // (mtp_x.zig; ZINC_MTP_BF16=1: the mapped BF16 ones)

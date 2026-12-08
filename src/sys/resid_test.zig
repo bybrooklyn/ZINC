@@ -6,12 +6,16 @@ const linux = std.os.linux;
 const t = std.testing;
 const psi = @import("../gov/psi.zig");
 const cgroup = @import("cgroup.zig");
+const testkit = @import("../testkit.zig");
 
 const MiB = 1 << 20;
 const file_len = 256 * MiB;
 
 test "cgroup floor: a file's cached pages survive a hog that evicts them without it" {
     if (@import("builtin").os.tag != .linux or std.c.getenv("ZINC_TEST_NO_CGROUP") != null or std.c.getenv("ZINC_OOM_TESTS") == null) return error.SkipZigTest; // a real OOM kill: final gate only
+    // the floor only guards against the box's own limit: global reclaim ignores it (no floors
+    // above), so on a machine already short of memory the result means nothing
+    if (globalPressure()) |why| return testkit.skip("{s} before the test", .{why});
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     // a delegated scope: zn-test-<pid>, held by a sleep
@@ -45,6 +49,7 @@ test "cgroup floor: a file's cached pages survive a hog that evicts them without
     const with = try round(d, "box/a", f.handle, map, 320 * MiB) orelse return error.SkipZigTest;
     const nested = try round(d, "box/mid/a", f.handle, map, 320 * MiB) orelse return error.SkipZigTest;
     try t.expect(without < 0.6);
+    if (with <= 0.95) if (globalPressure()) |why| return testkit.skip("{s}: global reclaim took the floored pages", .{why});
     try t.expect(with > 0.95);
     try t.expect(nested < 0.6);
 }
@@ -63,6 +68,23 @@ fn round(d: []const u8, sub: []const u8, fd: std.posix.fd_t, map: []const u8, fl
     if (resident(map) < 0.95) return null; // the reader could not cache it all
     _ = inChild(b, fd, hog); // with the floor the hog is OOM-killed: fine
     return resident(map);
+}
+
+/// Why global reclaim may be running (MemAvailable under 2 GiB, or memory PSI), or null.
+fn globalPressure() ?[]const u8 {
+    var b: [4096]u8 = undefined;
+    const m = psi.meminfo(slurp("/proc/meminfo", &b)) orelse return null;
+    if (m.avail < 2 << 30) return "MemAvailable under 2 GiB";
+    const p = psi.psi(slurp("/proc/pressure/memory", &b)) orelse return null;
+    if (p.some10 > 1) return "memory pressure (PSI some avg10 > 1%)";
+    return null;
+}
+
+fn slurp(path: [*:0]const u8, b: []u8) []const u8 {
+    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return "";
+    defer _ = std.c.close(fd);
+    return b[0..@intCast(@max(std.c.read(fd, b.ptr, b.len), 0))];
 }
 
 fn reader(fd: std.posix.fd_t) void {

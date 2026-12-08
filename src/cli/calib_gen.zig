@@ -15,7 +15,7 @@ const usage =
     \\  Samples conversations (temperature 0.6-1.0, top_p 0.95, top_k 20) from the seed requests
     \\  (JSONL of chat request bodies; default calib/seeds.jsonl) and appends each, rendered with
     \\  the chat template, to FILE until it holds N tokens (default 200000). Seeds that quote
-    \\  an --exclude file (default tools/gate/*.txt, the KL texts) are skipped.
+    \\  an --exclude file (default tools/gate/*.txt and ~/.zinc/evals/kl/*.txt, the KL texts) are skipped.
     \\
 ;
 
@@ -83,6 +83,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         };
         try excl.append(arena, t);
     }
+    // and the benchmark KL texts (`zn eval fetch`), when there
+    if (excl_paths.items.len == 0) try excl.appendSlice(arena, try @import("../eval/kltext.zig").heldOut(io, arena));
     const seed_text = cwd.readFileAlloc(io, seeds_path, arena, .limited(64 << 20)) catch {
         try out.print("zn calib-gen: cannot read '{s}'\n", .{seeds_path});
         return fail(out);

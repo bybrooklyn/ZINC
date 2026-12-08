@@ -162,13 +162,42 @@ pub fn trackTerm(tfd: c.fd_t, saved: std.posix.termios) void {
     term_fd.store(tfd, .release);
 }
 
-/// Put the terminal back (idempotent): bracketed paste off, the saved settings.
+/// Put the terminal back (idempotent): bracketed paste off, the cursor shown (a reply
+/// hides it), the saved settings.
 pub fn restoreTerm() void {
     const tfd = term_fd.swap(-1, .acq_rel);
     if (tfd < 0) return;
-    const off = "\x1b[?2004l";
+    const off = "\x1b[?2004l\x1b[?25h";
     _ = c.write(tfd, off, off.len);
-    std.posix.tcsetattr(tfd, .NOW, term_saved) catch {};
+    tcset(tfd, term_saved) catch {};
+}
+
+const linux = @import("builtin").os.tag == .linux;
+
+/// tcgetattr. On Linux the ioctl itself: glibc's writes its own 60-byte termios into Zig's
+/// 44-byte (kernel) one and overran the caller's stack (a SEGV in ReleaseFast).
+pub fn tcget(h: c.fd_t) !std.posix.termios {
+    if (!linux) return std.posix.tcgetattr(h);
+    var t: std.posix.termios = undefined;
+    if (std.os.linux.errno(std.os.linux.tcgetattr(h, &t)) != .SUCCESS) return error.NotATerminal;
+    return t;
+}
+
+pub fn tcset(h: c.fd_t, t: std.posix.termios) !void {
+    if (!linux) return std.posix.tcsetattr(h, .NOW, t);
+    if (std.os.linux.errno(std.os.linux.tcsetattr(h, .NOW, &t)) != .SUCCESS) return error.NotATerminal;
+}
+
+test "restoreTerm shows the cursor again" {
+    var p: [2]c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&p));
+    defer _ = c.close(p[0]);
+    defer _ = c.close(p[1]);
+    trackTerm(p[1], std.mem.zeroes(std.posix.termios));
+    restoreTerm();
+    var buf: [32]u8 = undefined;
+    const n = c.read(p[0], &buf, buf.len);
+    try std.testing.expect(n > 0 and std.mem.indexOf(u8, buf[0..@intCast(n)], "\x1b[?25h") != null);
 }
 
 test "request, check and reset" {

@@ -18,6 +18,15 @@ pub fn readFirst(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, names: [
     return null;
 }
 
+/// The model `--model` defaults to: the package `zn pull` installs (models/zir), if there is
+/// one, else the raw checkpoint (models/raw).
+pub fn defaultModelDir(io: std.Io, arena: std.mem.Allocator, home: []const u8) ![]const u8 {
+    const data = config.dataDirName(io, home);
+    const pkg = try std.fmt.allocPrint(arena, "{s}/{s}/models/zir", .{ home, data });
+    if (mount.isPackage(io, pkg)) return pkg;
+    return std.fmt.allocPrint(arena, "{s}/{s}/models/raw", .{ home, data });
+}
+
 /// The weights in `dir`: a ZIR package (it has a manifest.json) or a safetensors directory.
 pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !engine.Checkpoint {
     return if (mount.isPackage(io, dir)) mount.open(io, gpa, dir) else engine.Checkpoint.openDir(io, gpa, dir);
@@ -142,6 +151,7 @@ fn pleExtract(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint, m:
             continue;
         };
         try out.print("zn: PLE rows from {s}{s}\n", .{ path, if (p.tables.len != 0 and p.tables[0].hot.len != 0) " (hot rows BF16)" else "" });
+        p.file = try arena.dupeSentinel(u8, path, 0);
         break;
     };
 }
@@ -161,6 +171,12 @@ fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
     }
     if (mb == 0) return;
     for (m.layers) |*l| if (l.ple) |*p| try ple.attachCache(io, &m.cfg, p, mb << 20);
+    for (m.layers) |*l| if (l.ple) |*p| if (p.direct) |d| {
+        const pr = @import("../sys/dio.zig").probe(d.f, d.f.size, 256, 16) catch break;
+        try out.print("zn: PLE rows read directly{s} (4 KiB random reads {d:.0} MB/s, p99 {d:.0} us; ZINC_PLE_IO=mmap maps them)\n", .{ if (d.f.direct) "" else " (buffered: no O_DIRECT here)", pr.mb_s, pr.p99_us });
+        if (pr.slow()) try out.writeAll("zn: WARNING: slow drive for PLE rows: with RAM to spare, ZINC_PLE_IO=mmap ZINC_PLE_DROP=0 keeps them in the page cache\n");
+        break;
+    };
 }
 
 /// The experts file to use: `flag` if given ("none" means the original BF16 experts),
@@ -233,6 +249,7 @@ fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []cons
             try out.print("zn: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
             return e;
         };
+        if (bg) try @import("load_tier.zig").setup(io, m, bytes, out);
         const mixed = std.mem.readInt(u32, bytes[4..8], .little) == 2;
         try out.print("zn: experts from {s}: bitplane ({s}, AVX-512 kernels), {d:.2} GiB\n", .{ path, if (mixed) "per-layer formats" else "gate_up 3-bit, down 4-bit", @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
         return bytes;

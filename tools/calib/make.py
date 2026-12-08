@@ -9,7 +9,8 @@ import pathlib
 import sys
 
 root = pathlib.Path(__file__).resolve().parents[2]
-held = {"docs/04-quality-pipeline.md", "src/engine/kld.zig", "src/cli/calib.txt"}
+held = {"docs/04-quality-pipeline.md", "src/engine/kld.zig", "src/cli/calib.txt", "docs/34-evals.md"}
+held |= {p.relative_to(root).as_posix() for p in root.glob("src/eval/*.zig")}  # prompts, RULER recipes
 limit = 400_000
 held_lines = {
     ln.strip()

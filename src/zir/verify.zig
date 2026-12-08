@@ -133,9 +133,15 @@ fn checkExperts(io: std.Io, dir: []const u8, m: *const mf.Manifest, e: *const mf
     const h = std.mem.bytesToValue(bpx.Header, &hb);
     var fp: [16]u8 = undefined;
     _ = std.fmt.bufPrint(&fp, "{x:0>16}", .{h.fingerprint}) catch unreachable;
-    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != 1 or std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or !std.mem.allEqual(u8, std.mem.asBytes(&h.kinds), 0) or
+    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or h.version != @as(u32, if (q.plan != null) 2 else 1) or std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or
         h.layers != q.layers or h.experts != q.experts or h.hidden != q.hidden or h.inter != q.inter or
         !std.mem.eql(u8, &fp, q.fingerprint)) return badExperts();
+    // rotation and formats as the manifest says (validated: the layout parses)
+    if (h.rot != @intFromBool(q.rot_seed != null)) return badExperts();
+    if (q.rot_seed) |s| if (std.fmt.parseInt(u64, s, 16) catch unreachable != h.rot_seed) return badExperts();
+    const want = mf.q4zbLayout(q).?.plan;
+    const got = h.plan() orelse return badExperts();
+    for (0..q.layers) |li| if (want.gu[li] != got.gu[li] or want.dn[li] != got.dn[li]) return badExperts();
 }
 
 fn badExperts() error{BadExperts} {
