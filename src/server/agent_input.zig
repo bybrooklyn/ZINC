@@ -21,10 +21,15 @@ pub fn input(a: std.mem.Allocator, env: loop.Env, o: *loop.Outcome, root: *std.j
     var steps: std.ArrayList(loop.Step) = .empty;
     try steps.appendSlice(a, o.steps);
     if (env.reg.find("fetch_url") != null) {
+        // every URL the user wrote may be fetched later without the injection gate
+        var all: [64][]const u8 = undefined;
+        const text = userText(last.object);
+        for (pastedUrls(text, &all)) |u| try o.allowUrl(u);
         var urls: [max_urls][]const u8 = undefined;
-        for (pastedUrls(userText(last.object), &urls)) |u| {
+        for (pastedUrls(text, &urls)) |u| {
             const args = try std.json.Stringify.valueAlloc(a, .{ .url = u }, .{});
-            const r = try loop.callOne(o, env, conv, "fetch_url", args, false, sink);
+            // fetched at once in auto mode (the user asked); manual mode asks like any call
+            const r = try loop.callOne(o, env, conv, "fetch_url", args, env.mode == .manual, sink);
             try steps.append(a, r.step);
             try extra.print(a, "\n\n[Fetched {s}]\n{s}", .{ u, r.text });
         }

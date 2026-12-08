@@ -106,6 +106,18 @@ pub const Outcome = struct {
     tainted: bool = false,
     /// The next source number ([n]), counted over the turn.
     next_source: usize = 1,
+    /// URLs fetch_url may get after untrusted content without asking: the user's message's
+    /// and this turn's web_search results' (exact match; never links from pages or MCP).
+    allowed_urls: std.ArrayList([]const u8) = .empty,
+
+    pub fn allowUrl(o: *Outcome, url: []const u8) !void {
+        if (!o.urlAllowed(url)) try o.allowed_urls.append(o.arena.allocator(), try o.arena.allocator().dupe(u8, url));
+    }
+
+    pub fn urlAllowed(o: *const Outcome, url: []const u8) bool {
+        for (o.allowed_urls.items) |u| if (std.mem.eql(u8, u, url)) return true;
+        return false;
+    }
 
     pub fn deinit(o: *Outcome) void {
         o.arena.deinit();
@@ -230,8 +242,10 @@ fn nowMs() u64 {
 }
 
 /// Approve when asked to, run, report one built-in call; its text for the model. Manual
-/// mode asks for every call (unless "always"); auto mode asks for gated tools (MCP) once
-/// untrusted content is in the context. `ask` false: the user's own request (pasted URLs).
+/// mode asks for every call (unless "always" in this conversation). Once untrusted content
+/// is in the context the injection gate asks in either mode, "always" or not: MCP calls,
+/// and fetch_url to a URL not in the user's message or this turn's search results.
+/// `ask` false: the user's own request in auto mode (pasted URLs).
 pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink) !struct { step: Step, text: []const u8 } {
     const a = o.arena.allocator();
     const t = env.reg.find(name) orelse return error.NoSuchTool;
@@ -241,16 +255,17 @@ pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     const obj = if (args == .object) args.object else std.json.ObjectMap.empty;
     var step: Step = .{ .id = id, .name = t.name, .args = args, .ok = false, .summary = "", .ms = 0, .preview = "" };
 
-    const untrusted = env.mode == .auto and o.tainted and t.gated;
-    if (ask and (env.mode == .manual or untrusted) and !approvals.alwaysAllowed(t.name)) {
+    const gate: ?[]const u8 = if (!o.tainted) null else if (t.gated) "untrusted_content" else if (std.mem.eql(u8, t.name, "fetch_url") and !o.urlAllowed(tool.str(obj, "url") orelse "")) "untrusted_content_new_url" else null;
+    const manual = env.mode == .manual and !approvals.alwaysAllowed(t.name);
+    if (ask and (gate != null or manual)) {
         if (!sink.can_ask) {
             step.summary = "Needs approval (stream the request to approve)";
             try sendEnd(a, sink, step);
             step.text = "This call needs the user's approval, which this client cannot give.";
             return .{ .step = step, .text = step.text };
         }
-        const ev = if (untrusted)
-            try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation, .reason = "untrusted_content" }, .{})
+        const ev = if (gate) |reason|
+            try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation, .reason = reason }, .{})
         else
             try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .conversation = conversation }, .{});
         try sink.send(.{ .zinc = ev });
@@ -277,6 +292,7 @@ pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     step.sources = res.sources;
     step.files = res.files;
     o.next_source += res.sources.len;
+    if (std.mem.eql(u8, t.name, "web_search")) for (res.sources) |src| try o.allowUrl(src.url);
     if (t.untrusted) o.tainted = true;
     try sendEnd(a, sink, step);
     return .{ .step = step, .text = text };
