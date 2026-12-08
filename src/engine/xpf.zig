@@ -19,6 +19,7 @@ const Seg = @import("xpf_stage.zig").Seg;
 const xhot = @import("xhot.zig");
 const xcost = @import("xpf_cost.zig");
 const diag = @import("diag.zig");
+const pp = @import("pf_prof.zig");
 
 const Ptr = hal.DevPtr;
 const TN = 32; // slots a work item (matvec.cu XP_TN)
@@ -611,7 +612,9 @@ pub const XPf = struct {
             return;
         }
         try B.waitEvent(x.copy, x.ev_free[s]);
+        pp.copyMark(x.copy);
         for (x.segs[0..ns]) |sg| try B.upload(sg.dst, sg.src, x.copy);
+        pp.copyMark(x.copy);
         try B.recordEvent(x.ev_copied[s], x.copy);
     }
 
@@ -696,7 +699,9 @@ pub const XPf = struct {
             if (!x.skip_copy) {
                 if (x.stager) |st| try st.wait(x.job[s]);
                 try gpu.segEnd();
+                pp.mark(.xker);
                 try B.waitEvent(gpu.stream, x.ev_copied[s]);
+                pp.mark(.xwait);
             }
             const w0 = x.wstart[j];
             const nwj = x.wstart[j + 1] - w0;
@@ -745,6 +750,7 @@ pub const XPf = struct {
         for (x.last[ix * x.E ..][0..x.E], 0..) |*c, e| c.* = b.start[e + 1] - b.start[e];
         x.pend = ix;
         x.n_last = n;
+        pp.mark(.xker);
     }
 
     /// Layer p's late copies: how long they copied, and how long they queued behind earlier

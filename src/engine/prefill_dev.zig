@@ -17,6 +17,7 @@ const moe = @import("moe.zig");
 const xpf = @import("xpf.zig");
 const PfAttn = @import("pf_attn.zig").PfAttn;
 const ttft = @import("ttft.zig");
+const pp = @import("pf_prof.zig");
 const Ptr = hal.DevPtr;
 const off = Dev.off;
 const grid = Dev.grid;
@@ -165,6 +166,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     // the GDN state goes up once and comes back once (was 4 MB a layer a chunk); on an error
     // too, so a disconnect between chunks keeps a consistent state to resume from
     try d.push(st);
+    pp.begin(gpu.stream);
+    defer pp.report(tokens.len);
     d.gdn_on_dev = true;
     defer d.gdn_on_dev = false;
     errdefer d.pull(st) catch {};
@@ -186,6 +189,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     var done: usize = 0;
     ttft.add(.setup, t_setup);
     ttft.note(0, 0, (tokens.len + per - 1) / per, if (xp != null and tokens.len >= xp.?.min_tokens) "GPU trunk, streamed experts" else "GPU trunk, CPU experts");
+    if (ttft.on()) std.debug.print("prefill: {d} tokens in chunks of {d} (asked {d}), VRAM free {d} MB, attention {s}, streamer {d} slots\n", .{ tokens.len, per, per_in, gpu.freeVram() >> 20, if (pfa != null) "GPU" else "CPU", if (xp) |x| x.R else 0 });
     while (done < tokens.len) {
         if (warming) warm.advance(done);
         const t_chunk = ttft.now();
@@ -199,27 +203,35 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         }
         try gpu.put(b.streams, ch.streams[0 .. n * H4]);
         if (st.taps) |tp| try tp.ensureDev(gpu, n, c.hc_count);
+        pp.mark(.embed);
         const on_gpu = if (xp) |x| n >= x.min_tokens and try x.begin(n) else false;
+        if (ttft.on()) std.debug.print("  chunk at {d}: {d} tokens, experts on the GPU {d} of {d}\n", .{ done, n, if (on_gpu) xp.?.eg else 0, E });
         for (m.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
                 try gpu.get(ch.streams[0 .. n * H4], b.streams);
                 prefill.plePart(c, st, p, &ls.ple.?, &ch, chunk);
                 try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+                pp.mark(.ple);
             }
             try pre(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true);
             if (st.taps) |tp| try tp.capture(gpu, d.k.mix, li, n, c.hc_count, b.normed, b.gate, b.streams);
+            pp.mark(.hyper);
             switch (layer.kind) {
                 .linear_attention => {
                     const g = &layer.gdn.?;
                     try gpu.mmDevEach(&.{ g.qkv, g.z, g.a, g.b }, n, b.x, &.{ b.raw, b.z, b.ga, b.gb });
+                    pp.mark(.gdn_mm);
                     const t0 = @import("gpu.zig").Gpu.now();
                     try d.gdnRun(c, li, &ls.gdn.?, n, b.raw, b.z, b.ga, b.gb, b.o, b.qkv);
                     st.prof.gdn += @import("gpu.zig").Gpu.now() - t0;
+                    pp.mark(.gdn);
                     try gpu.mmDev(g.out, n, b.o, b.y);
+                    pp.mark(.gdn_mm);
                 },
                 .indexed_attention => {
                     const a = &layer.attn.?;
                     try gpu.mmDevEach(&.{ a.q, a.k, a.v, a.idx }, n, b.x, &.{ b.pq, b.pk, b.pv, b.pi });
+                    pp.mark(.attn_mm);
                     const on_dev = pfa != null and pfa.?.has(li) and attn.batched(n);
                     if (!on_dev) try gpu.get(ch.qg[0 .. n * 2 * q_dim], b.pq); // (else they stay: qprep)
                     try gpu.get(ch.kk[0 .. n * kv_dim], b.pk);
@@ -229,6 +241,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     if (on_dev) {
                         try attn.chunkPrep(c, st, a, &ls.attn.?, p0, n, ch.qg, ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0..0], tab);
                         ttft.addInner(.attn_prep, @import("gpu.zig").Gpu.now() - t0);
+                        pp.mark(.attn_cpu);
                         try pfa.?.qprep(b.pq, a.q_norm1p, tab, n);
                         try attnParts(c, st, pfa.?, &ls.attn.?, li, p0, n, ch.iq[0 .. n * idn], psel, b.o, stage != null);
                     } else {
@@ -236,11 +249,14 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                         try gpu.put(b.o, ch.o[0 .. n * q_dim]);
                     }
                     st.prof.attn += @import("gpu.zig").Gpu.now() - t0;
+                    pp.mark(.attn);
                     try gpu.mmDev(a.o, n, b.o, b.y);
+                    pp.mark(.attn_mm);
                 },
             }
             try inject(d, b, c, n);
             try pre(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
+            pp.mark(.hyper);
             const mo = &layer.moe;
             try gpu.mmDevEach(&.{ mo.router, mo.sh_gate, mo.sh_up, mo.sh_scale }, n, b.x, &.{ b.logits, b.sg, b.su, b.scale });
             var sg = b.sg;
@@ -249,6 +265,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             var ps = [_]?*anyopaque{ &sg, &su, &S };
             try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
             try gpu.mmDev(mo.sh_down, n, b.sg, b.shy);
+            pp.mark(.moe_mm);
             if (on_gpu and xp.?.has(li)) {
                 try routedOnGpu(c, st, mo, xp.?, &ch, b, li, n);
             } else {
@@ -258,6 +275,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                 moe.batchRouted(c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
                 st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
                 try gpu.put(b.y, ch.ys[0 .. n * H]);
+                pp.mark(.xcpu);
             }
             var y = b.y;
             var shy = b.shy;
@@ -267,9 +285,12 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
             try gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
             try inject(d, b, c, n);
+            pp.mark(.hyper);
         }
         if (st.taps) |tp| try tp.fetch(gpu, n);
         try gpu.get(ch.streams[0 .. n * H4], b.streams);
+        pp.mark(.out);
+        pp.fold();
         if (sink) |s| s.put(chunk, ch.streams[0 .. n * H4]);
         st.streams = row(ch.streams, n - 1, H4);
         hyper.pre(c, st, &m.mixer, st.x[0..H], null);
@@ -380,6 +401,7 @@ fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *pre
     }
     const rtr = @import("route_trace.zig");
     if (rtr.on()) rtr.add(c.layer_kinds.len, E, k, li, n, k, k, ch.mb.sel, ch.mb.wts);
+    pp.mark(.route);
     const tm = @import("gpu.zig").Gpu.now();
     defer st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
     var used: usize = 0;
@@ -396,8 +418,10 @@ fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *pre
         moe.bpBatchIds(c, st, mo.bp.?, &ch.mb, n, ch.xs[0 .. n * H], ys, x.cpuIds(li));
         x.noteCpu(li, &ch.mb, @as(f64, @floatFromInt(@import("gpu.zig").Gpu.now() - t1)) / 1e6);
         try gpu.put(b.y, ys);
+        pp.mark(.xcpu);
     }
     try x.finish(n, b.y, share);
+    pp.mark(.xsum);
 }
 
 /// Tokens a chunk: ZINC_PREFILL_CHUNK, else the caller's, raised to 1024, 2048 or 4096 for a
