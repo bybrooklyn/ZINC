@@ -79,7 +79,7 @@ pub fn end(truncated: bool) void {
     var w: std.Io.Writer = .fixed(&buf);
     const style = ui.Style.detect(2);
     format(&w, style, wallClock(), cur, if (cur.tools > 0) "tool_calls" else if (truncated) "length" else "stop") catch return;
-    std.debug.print("{s}", .{w.buffered()});
+    ui.writeErr(w.buffered());
     cur = .{};
 }
 

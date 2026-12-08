@@ -108,7 +108,7 @@ fn say(what: []const u8, secs: f64, ok: bool) void {
     w.writeAll("  ") catch return;
     st.mark(&w, if (ok) .ok else .warn) catch return;
     w.print(" {s: <9} {s: >11}  {s: <20}{d: >6.1} s{s}\n", .{ "experts", "", what, secs, if (ok) "" else "  some stay file-mapped" }) catch return;
-    std.debug.print("{s}", .{w.buffered()});
+    ui.writeErr(w.buffered());
 }
 
 fn run() void {

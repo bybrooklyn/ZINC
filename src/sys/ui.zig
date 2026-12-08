@@ -114,6 +114,12 @@ test "plain style has ASCII glyphs and no escapes" {
     try std.testing.expectEqualStrings("ok! x ", w.buffered());
 }
 
+/// One write to stderr. std.debug.print panics in a `zn` child whose ZINC_PARENT_PID was
+/// unset (sys/child.zig leaves holes in the environment block it reads).
+pub fn writeErr(text: []const u8) void {
+    _ = std.c.write(2, text.ptr, text.len);
+}
+
 /// Tests only: with ZINC_UI_DEMO=FILE, append "@@TAG@@ text @@END@@" to FILE (for captures).
 pub fn demo(tag: []const u8, text: []const u8) void {
     const path = std.c.getenv("ZINC_UI_DEMO") orelse return;
