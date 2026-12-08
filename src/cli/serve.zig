@@ -212,6 +212,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // adaptive VRAM (docs/26 §11): a cache with no slots yet still made, to grow later
     const adapt_on = gpu != null and !(if (std.c.getenv("ZINC_VRAM_ADAPT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false);
     engine.xcache.keep_empty = adapt_on;
+    @import("../engine/xfreq.zig").variant = variant; // the last session's counts seed the cache
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     settings.dev = dev;

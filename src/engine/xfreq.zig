@@ -1,7 +1,9 @@
-//! Saved expert frequencies (~/.zinc/cache/xfreq.bin): the cache's lfu counts at exit, read at
-//! start to fill the slots with what the last session used most, so cold requests hit like warm
-//! ones (replay of a 600-token cold trace: 41 -> 61% at 3.1 GB, 39 -> 46% at 1.5 GB; the gain is
-//! gone once the cache warms). ZINC_XCACHE_SEED=0: neither read nor written.
+//! Saved expert frequencies (~/.zinc/cache/xfreq-VARIANT.bin): the cache's lfu counts at exit,
+//! read at start to fill the slots with what the last session used most, so cold requests hit
+//! like warm ones (replay of a 600-token cold trace: 41 -> 61% at 3.1 GB, 39 -> 46% at 1.5 GB;
+//! the gain is gone once the cache warms). Serve only (it sets `variant`): cached experts' sums
+//! differ from the CPU's in the last bits, so gen, kld and the benches start cold and their
+//! numbers do not depend on the last session. ZINC_XCACHE_SEED=0: off; =1: on everywhere.
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const XCache = @import("xcache.zig").XCache;
@@ -9,12 +11,26 @@ const bpx = @import("bpx.zig");
 
 const magic = "ZXF1";
 
+/// The weights and experts file's id (serve: conv_setup.variant), so counts stay with them.
+pub var variant: ?u64 = null;
+
 fn path(buf: []u8) ?[]const u8 {
     if (@import("builtin").is_test) return null;
-    if (std.c.getenv("ZINC_XCACHE_SEED")) |v| if (v[0] == '0') return null;
+    if (std.c.getenv("ZINC_XCACHE_SEED")) |v| {
+        if (v[0] == '0') return null;
+    } else if (variant == null) return null;
     const io = std.Io.Threaded.global_single_threaded.io();
     const home = std.mem.span(std.c.getenv("HOME") orelse return null);
-    return std.fmt.bufPrint(buf, "{s}/{s}/cache/xfreq.bin", .{ home, @import("../config.zig").dataDirName(io, home) }) catch null;
+    return std.fmt.bufPrint(buf, "{s}/{s}/cache/xfreq-{x}.bin", .{ home, @import("../config.zig").dataDirName(io, home), variant orelse 0 }) catch null;
+}
+
+/// The model's cache (load ran for it, in makeCache). Only it saves: an MTP head's cache is
+/// one resident layer, and its [1][E] would overwrite the model's counts with a shape they
+/// never load. (Not quota > 0: idle release shrinks the model's cache to no slots.)
+var model_cache: ?*const XCache = null;
+
+fn keeps(x: *const XCache) bool {
+    return x.uses > 0 and x == model_cache;
 }
 
 /// Header (magic, u16 layers, u16 experts), then [L][E] f32 counts.
@@ -39,7 +55,7 @@ pub fn decode(b: []const u8, x: *const XCache, out: []f32) bool {
 
 /// At exit (after the last step).
 pub fn save(x: *const XCache) void {
-    if (x.uses == 0) return;
+    if (!keeps(x)) return;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const p = path(&buf) orelse return;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -50,6 +66,7 @@ pub fn save(x: *const XCache) void {
 
 /// At start, before any step: counts from the file, each layer's slots filled with its top.
 pub fn load(x: *XCache, layers: []const ?bpx.Layer) void {
+    model_cache = x;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const p = path(&buf) orelse return;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -103,4 +120,17 @@ test "counts round-trip; another shape is refused" {
     try t.expect(decode(b, &x, &got) and got[6] == 3 and got[0] == 0);
     x.experts = 8;
     try t.expect(!decode(b, &x, &got));
+}
+
+test "only the model's cache saves (an MTP head's would overwrite its counts)" {
+    defer model_cache = null;
+    var head: XCache = undefined;
+    var x: XCache = undefined;
+    head.uses = 10;
+    x.uses = 10;
+    x.quota = 0; // shrunk to no slots by an idle release: still the model's
+    load(&x, &.{});
+    try std.testing.expect(keeps(&x) and !keeps(&head));
+    x.uses = 0;
+    try std.testing.expect(!keeps(&x));
 }
