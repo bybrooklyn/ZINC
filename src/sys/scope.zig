@@ -1,7 +1,8 @@
 //! Re-run `zn serve`/`zn chat` in a systemd user scope with a memory floor, when mlock is
 //! out of reach and the ancestors would honor the floor. `systemd-run --scope` execs the
 //! command in place: same pid, tty, stdin/stdout and signals. ZINC_SCOPED stops a loop;
-//! ZINC_NO_SCOPE=1 turns it off.
+//! ZINC_NO_SCOPE=1 turns it off; ZINC_SCOPE_FORCE=1 re-runs even where the floor would not
+//! hold (to check the re-run).
 const std = @import("std");
 const cgroup = @import("cgroup.zig");
 const resid = @import("resid.zig");
@@ -46,6 +47,7 @@ pub fn maybe(io: std.Io, a: std.mem.Allocator, env: *std.process.Environ.Map, ar
     const g = cgroup.Cg.self("") orelse return;
     resid.here(&g, &f);
     f.scope_floor = resid.scopeFloor(&g, std.c.getuid());
+    if (std.c.getenv("ZINC_SCOPE_FORCE") != null) f.scope_floor = std.math.maxInt(u64);
     f.scope_ok = f.scope_floor >= need and probe(io, a, need);
     if (resid.route(f) != .rescope) return;
     var eb: [std.fs.max_path_bytes]u8 = undefined;
