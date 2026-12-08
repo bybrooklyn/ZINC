@@ -93,6 +93,7 @@ pub const train_test = @import("train/test.zig");
 pub const mtp_tune_cmd = @import("cli/mtp_tune.zig");
 pub const gpu_bench = @import("cli/gpu_bench.zig");
 pub const rows_bench = @import("cli/rows_bench.zig");
+pub const mix_bench = @import("cli/mix_bench.zig");
 pub const step_bench = @import("cli/step_bench.zig");
 pub const round_bench = @import("cli/round_bench.zig");
 pub const expert_bench = @import("cli/expert_bench.zig");

@@ -412,9 +412,11 @@ pub const DFlash = struct {
         self.ready = true;
     }
 
-    fn accept(ctx: *anyopaque, tokens: []const u32, rows: []const f32) void {
+    /// The tokens' taps (the pass that fed them wrote self.taps; the streams go unread).
+    fn accept(ctx: *anyopaque, tokens: []const u32, _: []const f32) void {
         const self: *DFlash = @ptrCast(@alignCast(ctx));
         if (!self.ready or tokens.len == 0) return;
+        const rows = self.taps.rows;
         std.debug.assert(rows.len >= tokens.len * self.taps.width());
         const t0 = Gpu.now();
         defer self.commit_ns += Gpu.now() - t0;

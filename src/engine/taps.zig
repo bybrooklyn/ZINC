@@ -117,6 +117,12 @@ pub const Taps = struct {
         try gpu.launch(mix, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
     }
 
+    /// Rows o..o+n to the front: a tree round's kept branch (it starts at row o).
+    pub fn keep(t: *Taps, o: usize, n: usize) void {
+        const W = t.width();
+        std.mem.copyForwards(f32, t.rows[0 .. n * W], t.rows[o * W ..][0 .. n * W]);
+    }
+
     /// The device taps of n tokens into rows (waits for the GPU).
     pub fn fetch(t: *Taps, gpu: anytype, n: usize) !void {
         const H = t.hidden;

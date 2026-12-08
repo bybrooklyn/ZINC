@@ -17,6 +17,8 @@ fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
 }
 
 /// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--spec N] [--mtp FILE | --dflash DIR] [--ascii-only | --no-ascii-only] [--ascii-output]`
+/// ZINC_DFLASH_MIX=1 with --dflash: lookup, the DFlash2 drafter and (with --mtp) the MTP
+/// head as sources mixed each round (spec_mix.zig).
 /// Greedy completion from the original safetensors weights or a ZIR package.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -62,8 +64,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         mtp_path = null;
         dflash_dir = null;
     }
-    if (mtp_path != null and dflash_dir != null) return 1;
-    const lookup_depth = spec_n orelse if (mtp_path == null and dflash_dir == null) engine.spec.default_lookup_depth else 0;
+    const mix_on = dflash_dir != null and std.c.getenv("ZINC_DFLASH_MIX") != null;
+    if (mtp_path != null and dflash_dir != null and !mix_on) return 1;
+    const lookup_depth = spec_n orelse if (mix_on or (mtp_path == null and dflash_dir == null)) engine.spec.default_lookup_depth else 0;
     // default: where `zn pull` puts the checkpoint
     const model_dir = dir orelse try load.defaultModelDir(io, arena, home);
 
@@ -125,6 +128,18 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             return 4;
         };
         st.taps = &dflash.df.?.taps;
+    }
+    // the mix: lookup, MTP (if loaded) and DFlash2, a source or a two-branch tree a round
+    var mix: engine.spec_mix.Mix = .{};
+    var mix_look: ?engine.spec.Lookup = null;
+    defer if (mix_look) |*l| l.deinit();
+    if (mix_on) {
+        const dfo = session.speculative.?;
+        mix_look = try engine.spec.Lookup.init(gpa, @max(1, lookup_depth), .{});
+        mix.add(.lookup, mix_look.?.specOptions().drafter);
+        if (mtp.drafter) |*m| mix.add(.mtp, m.drafter());
+        mix.add(.dflash, dfo.drafter);
+        session.speculative = .{ .drafter = mix.primary(), .alt = mix.second(), .mix = &mix, .max_draft = if (spec_n) |n| @min(n, engine.spec.Depth.max) else engine.spec.Depth.max, .adapt = true };
     }
     // prompt lookup alone, or (ZINC_SPEC_TREE=1, greedy) as a second branch beside MTP's
     if (lookup_depth > 0 and dflash_dir == null and (mtp_path == null or std.c.getenv("ZINC_SPEC_TREE") != null)) {
@@ -231,6 +246,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
                 ms(p.wall_ns -| p.expert_ns -| p.gpu_ns) / r, @as(f64, @floatFromInt(p.trips)) / r,  @as(f64, @floatFromInt(p.distinct)) / r, @as(f64, @floatFromInt(p.gpu_uses)) / r, @as(f64, @floatFromInt(p.slots)) / r,
             });
         };
+        for (mix.srcs[0..mix.n]) |s| try out.print("  {t}: picked {d}, drafted {d}, accepted {d}; draft 1..4 held {d:.2} / {d:.2} / {d:.2} / {d:.2}; {d:.2} ms a proposal + {d:.2} a draft\n", .{ s.kind, s.picked, s.drafted, s.accepted, s.p[0], s.p[1], s.p[2], s.p[3], s.fixed_ms, s.per_ms });
         if (dflash.df) |df| try out.print("  DFlash2 drafter: {d} blocks, {d:.2} ms a block; commits {d:.2}s ({s})\n", .{
             df.drafts, ms(df.draft_ns) / @as(f64, @floatFromInt(@max(df.drafts, 1))), @as(f64, @floatFromInt(df.commit_ns)) / 1e9, if (df.dev != null) "GPU" else "CPU",
         });
