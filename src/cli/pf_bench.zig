@@ -108,6 +108,36 @@ fn gpuParts(gpa: std.mem.Allocator, gpu: *Gpu, rnd: std.Random, ns: []const usiz
             try gpu.get(host[0..1], yd);
             trip = @min(trip, ms(t0));
         }
+        // streamed experts' routing: logits down and moe.route on the CPU, or k_route_n and
+        // n x 8 picks and weights down (prefill_dev.routedOnGpu)
+        var rt = [2]f64{ 1e9, 1e9 };
+        {
+            const moe = @import("../engine/moe.zig");
+            var c: Config = undefined;
+            c.norm_topk_prob = true;
+            const sel = try gpa.alloc(u32, 2 * n * 8);
+            defer gpa.free(sel);
+            for (host[0 .. n * E], 0..) |*v, i| v.* = @floatFromInt((i * 7919) % 1013);
+            try gpu.put(yd, host[0 .. n * E]);
+            for (0..3) |_| {
+                var t0 = Gpu.now();
+                try gpu.get(host[0 .. n * E], yd);
+                for (0..n) |t| moe.route(&c, host[t * E ..][0..E], sel[t * 8 ..][0..8], @ptrCast(sel[n * 8 + t * 8 ..][0..8]));
+                rt[0] = @min(rt[0], ms(t0));
+                t0 = Gpu.now();
+                var pl = yd;
+                var Eu: u32 = E;
+                var ku: u32 = 8;
+                var nu: u32 = 1;
+                var ps = xd;
+                var pw = xd + 4 * n * 8;
+                var p = [_]?*anyopaque{ &pl, &Eu, &ku, &nu, &ps, &pw };
+                try gpu.launch(try gpu.func("k_route_n"), .{ @intCast(n), 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+                try gpu.get(@ptrCast(sel), xd);
+                rt[1] = @min(rt[1], ms(t0));
+            }
+        }
+        try out.print("    {d:>5} tokens: routing, logits down + CPU {d:.2}, on the GPU {d:.2}\n", .{ n, rt[0], rt[1] });
         // attention: k, v [n][512], index q [n][640] down; q+gate [n][8192] down and up
         var down: f64 = 1e9;
         var upq: f64 = 1e9;

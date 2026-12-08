@@ -1007,7 +1007,7 @@ extern "C" __global__ void k_xc_sum(const float *yk, const float *w, const unsig
 // moe.route on the GPU, one warp: the k largest logits (lower index on ties), ascending
 // by expert, into table [k, ids..]; weights exp(l - max) over their sum (norm) or over every
 // logit's, summed in the CPU's order.
-extern "C" __global__ void k_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w) {
+__device__ void ad_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *ids, float *w) {
     __shared__ unsigned sel[32];
     unsigned lane = threadIdx.x;
     float mx = -INFINITY;
@@ -1042,8 +1042,18 @@ extern "C" __global__ void k_route(const float *l, unsigned E, unsigned k, unsig
         for (unsigned i = 0; i < k; i++) d += v[i];
     else
         for (unsigned e = 0; e < E; e++) d += (float)exp((double)(l[e] - mx));
-    table[0] = k;
-    for (unsigned i = 0; i < k; i++) table[1 + i] = sel[i], w[i] = v[i] / d;
+    for (unsigned i = 0; i < k; i++) ids[i] = sel[i], w[i] = v[i] / d;
+}
+
+extern "C" __global__ void k_route(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w) {
+    if (threadIdx.x == 0) table[0] = k;
+    ad_route(l, E, k, norm, table + 1, w);
+}
+
+// k_route for n tokens (block t: logits row t into sel, w [n][k]): prefill's routing
+extern "C" __global__ void k_route_n(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *sel, float *w) {
+    size_t t = blockIdx.x;
+    ad_route(l + t * E, E, k, norm, sel + t * k, w + t * k);
 }
 
 extern "C" __global__ void k_add(float *y, const float *x, unsigned n) {

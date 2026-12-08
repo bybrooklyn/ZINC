@@ -46,9 +46,11 @@ pub const Bufs = struct {
     scale: Ptr = 0,
     shy: Ptr = 0,
     qkv: Ptr = 0,
+    rsel: Ptr = 0, // [n][top_k] experts and weights (k_route_n)
+    rw: Ptr = 0,
 
-    fn all(b: *Bufs) [22]*Ptr {
-        return .{ &b.streams, &b.normed, &b.rank, &b.gate, &b.x, &b.y, &b.inj, &b.raw, &b.z, &b.ga, &b.gb, &b.o, &b.pq, &b.pk, &b.pv, &b.pi, &b.logits, &b.sg, &b.su, &b.scale, &b.shy, &b.qkv };
+    fn all(b: *Bufs) [24]*Ptr {
+        return .{ &b.streams, &b.normed, &b.rank, &b.gate, &b.x, &b.y, &b.inj, &b.raw, &b.z, &b.ga, &b.gb, &b.o, &b.pq, &b.pk, &b.pv, &b.pi, &b.logits, &b.sg, &b.su, &b.scale, &b.shy, &b.qkv, &b.rsel, &b.rw };
     }
 
     pub fn free(b: *Bufs, d: *Dev) void {
@@ -68,14 +70,14 @@ pub const Bufs = struct {
     }
 
     /// Floats a token in each buffer.
-    pub fn sizes(c: anytype) [22]usize {
+    pub fn sizes(c: anytype) [24]usize {
         const H = c.hidden_size;
         const H4 = H * c.hc_count;
         const vd = c.num_v_heads * c.v_head_dim;
         const q_dim = c.num_heads * c.head_dim;
         const kv_dim = c.num_kv_heads * c.head_dim;
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
-        return .{ H4, H4, c.hc_lowrank, H4, H, H, c.hc_count, cd, vd, c.num_v_heads, c.num_v_heads, @max(vd, q_dim), 2 * q_dim, kv_dim, kv_dim, (c.idx_heads + 1) * c.idx_head_dim, c.num_experts, c.shared_inter, c.shared_inter, 1, H, cd };
+        return .{ H4, H4, c.hc_lowrank, H4, H, H, c.hc_count, cd, vd, c.num_v_heads, c.num_v_heads, @max(vd, q_dim), 2 * q_dim, kv_dim, kv_dim, (c.idx_heads + 1) * c.idx_head_dim, c.num_experts, c.shared_inter, c.shared_inter, 1, H, cd, c.top_k, c.top_k };
     }
 };
 
@@ -135,6 +137,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const t_setup = ttft.now();
     split_off = if (std.c.getenv("ZINC_PF_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     gsel_off = !PfAttn.gpuSelect();
+    route_off = if (std.c.getenv("ZINC_PF_ROUTE")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     const prof0 = Prof.take(st, gpu);
     defer Prof.take(st, gpu).since(prof0);
     try gpu.segEnd();
@@ -308,6 +311,8 @@ fn attnParts(c: anytype, st: *State, x: *PfAttn, as: *attn.AttnState, li: usize,
 var split_off = false;
 /// ZINC_PF_GSEL=0: attention's groups picked on the CPU (A/B).
 var gsel_off = false;
+/// ZINC_PF_ROUTE=0: streamed experts' routing on the CPU from the logits (A/B).
+var route_off = false;
 
 /// Free attention's device K/V kept for st's next slice (a prompt cut short).
 pub fn dropKept(st: *const State) void {
@@ -347,11 +352,26 @@ fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *pre
     const E = c.num_experts;
     const gpu = x.gpu;
     const share = x.eg < E;
-    try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
+    const k = c.top_k;
     if (share) try gpu.get(ch.xs[0 .. n * H], b.x);
+    if (route_off) {
+        try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
+        moe.group(c, st, li, &ch.mb, n, ch.xs[0 .. n * H]); // (x only for hooks, off here)
+    } else { // routed on the GPU (moe.route's picks and weights): n x k of each down, not the logits
+        var pl = b.logits;
+        var Eu: u32 = @intCast(E);
+        var ku: u32 = @intCast(k);
+        var norm: u32 = @intFromBool(c.norm_topk_prob);
+        var ps = b.rsel;
+        var pw = b.rw;
+        var p = [_]?*anyopaque{ &pl, &Eu, &ku, &norm, &ps, &pw };
+        try gpu.launch(try gpu.func("k_route_n"), .{ @intCast(n), 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+        try gpu.get(@ptrCast(ch.mb.sel[0 .. n * k]), b.rsel);
+        try gpu.get(ch.mb.wts[0 .. n * k], b.rw);
+        moe.sortSlots(&ch.mb, n * k, E);
+    }
     const tm = @import("gpu.zig").Gpu.now();
     defer st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
-    moe.group(c, st, li, &ch.mb, n, ch.xs[0 .. n * H]); // (x only for hooks, off here)
     if (ttft.on()) {
         var used: usize = 0;
         for (0..x.eg) |e| used += @intFromBool(ch.mb.start[e + 1] > ch.mb.start[e]);
@@ -439,7 +459,7 @@ test "chunk buffers that run out of memory partway are all freed" {
     defer gpu.deinit();
     var d: Dev = undefined;
     d.gpu = gpu;
-    const c = .{ .hidden_size = 64, .hc_count = 2, .num_v_heads = 2, .v_head_dim = 8, .num_heads = 2, .head_dim = 8, .num_kv_heads = 1, .num_k_heads = 1, .k_head_dim = 8, .hc_lowrank = 4, .idx_heads = 1, .idx_head_dim = 8, .num_experts = 4, .shared_inter = 16 };
+    const c = .{ .hidden_size = 64, .hc_count = 2, .num_v_heads = 2, .v_head_dim = 8, .num_heads = 2, .head_dim = 8, .num_kv_heads = 1, .num_k_heads = 1, .k_head_dim = 8, .hc_lowrank = 4, .idx_heads = 1, .idx_head_dim = 8, .num_experts = 4, .shared_inter = 16, .top_k = 2 };
     var b: Bufs = .{};
     // allocF32 takes a host buffer from gpu.gpa: the sixth buffer fails
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 5 });

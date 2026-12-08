@@ -1656,3 +1656,46 @@ test "a dropped matrix is forgotten: a new one at its address goes up afresh" {
     try testing.expect(gpu.matvec(m, &x, &y));
     try testing.expectEqual(@as(f32, 128), y[0]);
 }
+
+test "k_route_n: moe.route's experts and weights for every token, bit for bit" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    const moe = @import("moe.zig");
+    const n = 300;
+    const E = 256;
+    const k = 8;
+    var prng = std.Random.DefaultPrng.init(0x40);
+    const r = prng.random();
+    const a = testing.allocator;
+    const l = try a.alloc(f32, n * E);
+    defer a.free(l);
+    for (l, 0..) |*v, i| v.* = if (i % 97 == 3) 0.5 else r.floatNorm(f32) * 2; // some ties
+    const got = try a.alloc(f32, 2 * n * k);
+    defer a.free(got);
+    const dl = try gpu.allocF32(n * E);
+    defer gpu.freeDev(dl);
+    const dsw = try gpu.allocF32(2 * n * k);
+    defer gpu.freeDev(dsw);
+    try gpu.put(dl, l);
+    for ([_]bool{ true, false }) |norm| {
+        var c: @import("config.zig").Config = undefined;
+        c.norm_topk_prob = norm;
+        var pl = dl;
+        var Eu: u32 = E;
+        var ku: u32 = k;
+        var nu: u32 = @intFromBool(norm);
+        var ps = dsw;
+        var pw = dsw + 4 * n * k;
+        var p = [_]?*anyopaque{ &pl, &Eu, &ku, &nu, &ps, &pw };
+        try gpu.launch(try gpu.func("k_route_n"), .{ n, 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+        try gpu.get(got, dsw);
+        for (0..n) |t| {
+            var sel: [k]u32 = undefined;
+            var w: [k]f32 = undefined;
+            moe.route(&c, l[t * E ..][0..E], &sel, &w);
+            try testing.expectEqualSlices(u32, &sel, @ptrCast(got[t * k ..][0..k]));
+            try testing.expectEqualSlices(f32, &w, got[n * k + t * k ..][0..k]);
+        }
+    }
+    try testing.expect(!gpu.failed);
+}
