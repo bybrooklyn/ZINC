@@ -30,6 +30,7 @@ pub const Round = struct {
     paused: u32 = 0,
     t0: u64 = 0, // a round alone: its start, its drafts' time
     draft_ns: u64 = 0,
+    adapted: bool = false, // this round's depth from the slot's Depth (alone, opts.adapt)
     // this tick
     len: usize = 1,
     k: usize = 0,
@@ -110,6 +111,7 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     r.k = 0;
     r.proposed = 0;
     r.alt_n = 0;
+    r.adapted = false;
     r.toks[0] = t.next;
     const o = r.opts orelse return;
     const room = t.budget - t.produced; // the pending token is handed over already
@@ -135,7 +137,9 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     const saved = s.drafts.enter(t.slot);
     defer s.drafts.leave(t.slot, saved);
     if (!paused) {
-        const want = if (o.adapt) ss.spec_depth.pick(out.len) else out.len; // the slot's
+        // alone: the slot session's Depth; in a batch, max_draft and the gate as before
+        r.adapted = o.adapt and alone;
+        const want = if (r.adapted) ss.spec_depth.pick(out.len) else out.len;
         const t0 = Gpu.now();
         if (want > 0) r.proposed = o.drafter.propose(o.drafter.ctx, ss.history.items, out[0..want]);
         r.draft_ns = Gpu.now() - t0;
@@ -399,7 +403,7 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
             try m.decodeBatch(st, path[0..consumed], null);
         }
     }
-    if (r.opts) |o| if (o.adapt and !r.batched) ss.spec_depth.timed(r.len + if (r.alt_n > 0) r.alt_n + 1 else 0, Gpu.now() - r.t0, r.draft_ns, r.proposed);
+    if (r.adapted and !r.batched) ss.spec_depth.timed(r.len + if (r.alt_n > 0) r.alt_n + 1 else 0, Gpu.now() - r.t0, r.draft_ns, r.proposed);
     try ss.history.appendSlice(s.gpa, path[0..consumed]);
     if (r.opts) |o| {
         const saved = s.drafts.enter(t.slot);
@@ -408,7 +412,7 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         if (r.proposed > 0) {
             const own = leading(r.own[0..@min(r.proposed, r.k)], path[1..consumed]);
             if (o.drafter.observe) |ob| ob(o.drafter.ctx, own, r.proposed);
-            if (o.adapt) ss.spec_depth.observe(own, r.proposed) else r.score(own, r.proposed);
+            if (r.adapted) ss.spec_depth.observe(own, r.proposed) else r.score(own, r.proposed);
             s.drafted += r.proposed;
             s.accepted += own;
         }
