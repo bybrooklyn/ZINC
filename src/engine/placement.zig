@@ -176,6 +176,11 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
         const mb = @min(left, z.slot * rest * z.experts) / MiB / 256 * 256;
         const slots = if (z.slot == 0 or rest == 0) 0 else mb * MiB / z.slot / rest;
         p.xcache_mb = if (slots >= min_slots) mb else 0;
+        // too little for a cache: whole layers, if one fits
+        if (p.xcache_mb == 0 and p.xres_layers == 0 and w.xres_layers == null and per > 0) {
+            p.xres_layers = @min(z.layers, left / per);
+            p.xres_bytes = p.xres_layers * per;
+        }
     }
     if (z.slot > 0 and z.layers > p.xres_layers) p.xcache_slots = @intCast(@min(z.experts, p.xcache_mb * MiB / z.slot / (z.layers - p.xres_layers)));
 }
@@ -319,6 +324,11 @@ test "a 1M cap plans what a 32K one does, within free RAM" {
     var w: std.Io.Writer = .fixed(&buf);
     try format(plan(qwen4, owner_vram, null, .{}), &w);
     try t.expect(std.mem.indexOf(u8, w.buffered(), "then the CPU, up to 1024K") != null);
+}
+
+test "too little VRAM for 8 slots a layer: a resident layer instead, as before" {
+    const p = plan(qwen4, 4250 * MiB, null, .{});
+    try t.expect(p.xcache_mb == 0 and p.xres_layers == 1);
 }
 
 test "resident layers only past cache_first slots a layer" {
