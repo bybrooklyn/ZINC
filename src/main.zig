@@ -64,16 +64,16 @@ fn run(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "status")) return zinc.ctl.status(io, arena, zinc.running.target(io, arena, home), stdout);
     if (std.mem.eql(u8, cmd, "stop")) return zinc.ctl.stop(io, arena, zinc.running.target(io, arena, home), 60, stdout);
 
-    if (std.mem.eql(u8, cmd, "claude")) return zinc.launch.runAgent(io, arena, .claude, 8080, false, args[2..], stdout);
-    if (std.mem.eql(u8, cmd, "codex")) return zinc.launch.runAgent(io, arena, .codex, 8080, false, args[2..], stdout);
-    if (std.mem.eql(u8, cmd, "hermes")) return zinc.launch.runAgent(io, arena, .hermes, 8080, false, args[2..], stdout);
-    if (std.mem.eql(u8, cmd, "opencode")) return zinc.launch.runAgent(io, arena, .opencode, 8080, false, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "claude")) return zinc.launch.runAgent(io, arena, .claude, zinc.running.target(io, arena, home).port, false, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "codex")) return zinc.launch.runAgent(io, arena, .codex, zinc.running.target(io, arena, home).port, false, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "hermes")) return zinc.launch.runAgent(io, arena, .hermes, zinc.running.target(io, arena, home).port, false, args[2..], stdout);
+    if (std.mem.eql(u8, cmd, "opencode")) return zinc.launch.runAgent(io, arena, .opencode, zinc.running.target(io, arena, home).port, false, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "pi")) {
         var persist = false;
         for (args[2..]) |a| {
             if (std.mem.eql(u8, a, "--persist")) persist = true;
         }
-        return zinc.launch.runAgent(io, arena, .pi, 8080, persist, args[2..], stdout);
+        return zinc.launch.runAgent(io, arena, .pi, zinc.running.target(io, arena, home).port, persist, args[2..], stdout);
     }
 
     if (std.mem.eql(u8, cmd, "preflight")) {
