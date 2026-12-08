@@ -62,8 +62,56 @@ test "web_search, fetch_url, read_file, search_files" {
     const rf = try call(&reg, &env, a, "read_file", "{\"name\":\"big.md\",\"offset\":2,\"limit\":2}");
     try testing.expect(std.mem.startsWith(u8, rf.text, "big.md lines 2-3 of 603:\nfiller words here\nfiller words here\n"));
     try testing.expectError(error.BadPath, call(&reg, &env, a, "read_file", "{\"name\":\"../../x\"}"));
-    // the sandbox stub until sandbox.zig lands
-    try testing.expectError(error.SandboxUnavailable, call(&reg, &env, a, "run_code", "{\"language\":\"python\",\"code\":\"print(1)\"}"));
+}
+
+test "run_code: real code in the sandbox, files back as workspace links" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (builtins.sandbox.check(a, testing.io) != null) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(a, &tmp);
+    const env: tool.Env = .{ .io = testing.io, .store = &store };
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addAll(&reg);
+    const r = try call(&reg, &env, a, "run_code", "{\"language\":\"python\",\"code\":\"open('out.txt','w').write('hi')\\nprint(6*7)\"}");
+    try testing.expect(r.ok);
+    try testing.expect(std.mem.startsWith(u8, r.text, "exit code 0\nstdout:\n42\n"));
+    try testing.expectEqual(@as(usize, 1), r.files.len);
+    try testing.expectEqualStrings("/zinc/files/w/b1/out.txt", r.files[0].url);
+    try testing.expectEqualStrings("hi", try store.readWorkspace(a, "b1", "out.txt", 100));
+    const b = try call(&reg, &env, a, "run_code", "{\"language\":\"bash\",\"code\":\"cat out.txt; exit 3\"}");
+    try testing.expect(!b.ok and std.mem.startsWith(u8, b.text, "exit code 3\nstdout:\nhi"));
+    try testing.expectError(error.BadLanguage, call(&reg, &env, a, "run_code", "{\"language\":\"ruby\",\"code\":\"1\"}"));
+}
+
+test "addMcp: a fake server's tools registered, called and restarted through the manager" {
+    std.Io.Dir.cwd().access(testing.io, "/usr/bin/python3", .{}) catch return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fake.py", .data = @embedFile("../testdata/mcp_fake.py") });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const script = try std.fmt.allocPrint(a, "{s}/fake.py", .{buf[0..try tmp.dir.realPath(testing.io, &buf)]});
+    const cfgs = [_]builtins.mcp.Config{.{ .name = "fk", .command = "/usr/bin/python3", .args = &.{script} }};
+    var m = try builtins.mcp.Manager.init(testing.allocator, testing.io, &cfgs);
+    defer m.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addMcp(&reg, a, &m);
+    try testing.expectEqual(@as(usize, 5), reg.list.items.len);
+    const t = reg.find("mcp__fk__echo").?;
+    try testing.expect(t.gated and t.untrusted);
+    const env: tool.Env = .{ .io = testing.io };
+    const r = try call(&reg, &env, a, "mcp__fk__echo", "{\"text\":\"yo\"}");
+    try testing.expectEqualStrings("echo: yo (pinged)", r.text);
+    try testing.expect(!(try call(&reg, &env, a, "mcp__fk__fail", "{}")).ok);
+    try testing.expectError(error.ServerDied, call(&reg, &env, a, "mcp__fk__crash", "{}"));
+    try testing.expect((try call(&reg, &env, a, "mcp__fk__echo", "{\"text\":\"x\"}")).ok);
 }
 
 test "web_search reaches DuckDuckGo (ZINC_NET_TEST=1)" {

@@ -112,8 +112,8 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   `mcp__<server>__<tool>` entries (filled once mcp.zig registers its servers).
 - Choices to review: "always" also skips the untrusted-content gate for that tool; pasted URLs
   are fetched without approval even in manual mode.
-- run_code and MCP use `src/tools/sandbox_stub.zig` / `mcp_stub.zig` until `sandbox.zig` and
-  `mcp.zig` land; `builtins.addMcp(reg, arena, server, client)` registers `mcp__<server>__<tool>`.
+- run_code is `src/tools/sandbox.zig` (bwrap); `builtins.addMcp(reg, arena, manager)` registers
+  an `mcp.Manager`'s tools as `mcp__<server>__<tool>` (a dead server restarts on its next call).
 
 ## Conversations (stored in zn)
 `~/.zinc/conversations/<id>.jsonl`, one record a line, appended with fsync:

@@ -8,9 +8,8 @@ const pdf = @import("pdf.zig");
 const extract = @import("extract.zig");
 const bm25 = @import("bm25.zig");
 const files = @import("files.zig");
-// switch to sandbox.zig / mcp.zig when they land
-pub const sandbox = @import("sandbox_stub.zig");
-pub const mcp = @import("mcp_stub.zig");
+pub const sandbox = @import("sandbox.zig");
+pub const mcp = @import("mcp.zig");
 const Tool = tool.Tool;
 const Ctx = tool.Ctx;
 const Obj = std.json.ObjectMap;
@@ -131,29 +130,38 @@ fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     const a = c.arena;
     const store = c.env.store orelse return error.NoFileStore;
     const io = c.env.io orelse return error.NoIo;
-    const r = try sandbox.run(a, io, .{ .workspace = try store.workspace(a, c.conversation), .language = try need(args, "language"), .code = try need(args, "code") });
+    const lang = std.meta.stringToEnum(sandbox.Language, try need(args, "language")) orelse return error.BadLanguage;
+    const r = sandbox.run(a, io, .{ .workspace = try store.workspace(a, c.conversation), .language = lang, .code = try need(args, "code") }) catch |e| switch (e) {
+        error.BwrapMissing => return .{ .ok = false, .text = sandbox.missing_hint, .summary = "No sandbox" },
+        else => return e,
+    };
     const out = try a.alloc(tool.FileOut, r.files.len);
-    for (r.files, out) |f, *o| o.* = .{ .name = f, .url = try std.fmt.allocPrint(a, "/zinc/files/w/{s}/{s}", .{ c.conversation, f }) };
-    const text = try std.fmt.allocPrint(a, "exit code {d}\nstdout:\n{s}\nstderr:\n{s}{s}", .{ r.exit_code, r.stdout, r.stderr, if (r.files.len > 0) "\nnew files in the workspace (shown to the user)" else "" });
+    for (r.files, out) |f, *o| o.* = .{ .name = f.name, .url = try std.fmt.allocPrint(a, "/zinc/files/w/{s}/{s}", .{ c.conversation, f.name }) };
+    var w: std.Io.Writer.Allocating = .init(a);
+    try w.writer.print("exit code {d}", .{r.exit_code});
+    if (r.timed_out) try w.writer.writeAll(" (time limit)");
+    if (r.killed_oom) try w.writer.writeAll(" (likely out of memory)");
+    try w.writer.print("\nstdout:\n{s}\nstderr:\n{s}", .{ r.stdout, r.stderr });
+    if (r.truncated) try w.writer.writeAll("\n[output cut]");
+    if (r.files.len > 0) try w.writer.writeAll("\nnew or changed workspace files (shown to the user):");
+    for (r.files) |f| try w.writer.print(" {s}", .{f.name});
+    const text = try tool.clip(a, w.written(), c.env.max_result);
     return .{ .ok = r.exit_code == 0, .text = text, .summary = try std.fmt.allocPrint(a, "Exit {d} in {d} ms", .{ r.exit_code, r.ms }), .files = out };
 }
 
-const McpTool = struct { client: *mcp.Client, name: []const u8 };
-
-/// Register a server's tools as mcp__<server>__<tool> (gated: they ask after untrusted
-/// content in auto mode). Names and schemas live in `arena`.
-pub fn addMcp(reg: *tool.Registry, arena: std.mem.Allocator, server: []const u8, client: *mcp.Client) !void {
-    for (try client.listTools()) |d| {
-        const m = try arena.create(McpTool);
-        m.* = .{ .client = client, .name = try arena.dupe(u8, d.name) };
-        try reg.add(.{ .name = try std.fmt.allocPrint(arena, "mcp__{s}__{s}", .{ server, d.name }), .description = try arena.dupe(u8, d.description), .schema = try arena.dupe(u8, if (d.schema_json.len > 0) d.schema_json else "{\"type\":\"object\"}"), .verb = "Calling", .untrusted = true, .gated = true, .ctx = m, .call = mcpCall });
-    }
+/// Register the manager's tools, already named mcp__<server>__<tool> (gated: they ask
+/// after untrusted content in auto mode). Names and schemas live in `arena`.
+pub fn addMcp(reg: *tool.Registry, arena: std.mem.Allocator, m: *mcp.Manager) !void {
+    const defs = try m.listTools();
+    defer mcp.freeTools(m.a, defs);
+    for (defs) |d| try reg.add(.{ .name = try arena.dupe(u8, d.name), .description = try arena.dupe(u8, d.description), .schema = try arena.dupe(u8, if (d.schema_json.len > 2) d.schema_json else "{\"type\":\"object\"}"), .verb = "Calling", .untrusted = true, .gated = true, .ctx = m, .call = mcpCall });
 }
 
 fn mcpCall(t: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
-    const m: *McpTool = @ptrCast(@alignCast(t.ctx.?));
-    const r = try m.client.call(m.name, try std.json.Stringify.valueAlloc(c.arena, std.json.Value{ .object = args }, .{}));
-    return .{ .ok = !r.is_error, .text = r.text, .summary = if (r.is_error) "Error" else "Done" };
+    const m: *mcp.Manager = @ptrCast(@alignCast(t.ctx.?));
+    const r = try m.call(t.name, try std.json.Stringify.valueAlloc(c.arena, std.json.Value{ .object = args }, .{}));
+    defer r.deinit(m.a);
+    return .{ .ok = !r.is_error, .text = try c.arena.dupe(u8, try tool.clip(c.arena, r.text, c.env.max_result)), .summary = if (r.is_error) "Error" else "Done" };
 }
 
 test {
