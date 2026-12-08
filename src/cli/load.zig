@@ -178,6 +178,9 @@ fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
             try out.print("zn: ZINC_PLE_CACHE_MB={s}: not a number\n", .{v});
             return error.InvalidArgument;
         };
+    } else if (engine.ram_budget.request != null) {
+        try ramBudget(engine.placement.qwen4.experts_file, out, false); // the file is not attached yet
+        mb = engine.ram_budget.current.?.ple >> 20;
     } else {
         const avail = availableRam(io);
         if (avail != 0) mb = @min(mb, avail / 8 >> 20);
@@ -242,9 +245,11 @@ pub var background = false;
 /// Lock or copy `mapped` into RAM, then point every layer at it.
 fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []const u8, path: []const u8, out: *std.Io.Writer) ![]const u8 {
     engine.placement.experts_file = mapped.len;
+    try ramBudget(mapped.len, out, true);
+    const partial = if (engine.ram_budget.current) |b| b.experts < mapped.len else false; // no lock or floor over the budget
     const bg = background and builtinLinux() and !envIs("ZINC_WARM", "0");
-    const locked = try lockExperts(mapped, out);
-    const floored = !locked and bg and try floorHere(mapped.len, out);
+    const locked = !partial and try lockExperts(mapped, out);
+    const floored = !locked and !partial and bg and try floorHere(mapped.len, out);
     const ram = !locked and !floored and wantRam(io, mapped.len, out);
     const later = ram and bg;
     const bytes = if (ram and !later) toRam(ckpt, mapped, out) catch mapped else mapped;
@@ -262,7 +267,7 @@ fn attach(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, mapped: []cons
             try out.print("zn: cannot use '{s}': {s}\n", .{ path, engine.diag.last });
             return e;
         };
-        if (bg) try @import("load_tier.zig").setup(io, m, bytes, out);
+        if (bg or engine.ram_budget.current != null) try @import("load_tier.zig").setup(io, m, bytes, out);
         const mixed = std.mem.readInt(u32, bytes[4..8], .little) == 2;
         try out.print("zn: experts from {s}: bitplane ({s}, AVX-512 kernels), {d:.2} GiB\n", .{ path, if (mixed) "per-layer formats" else "gate_up 3-bit, down 4-bit", @as(f64, @floatFromInt(bytes.len)) / (1 << 30) });
         return bytes;
@@ -349,8 +354,22 @@ fn toRam(ckpt: *engine.Checkpoint, file: []const u8, out: *std.Io.Writer) ![]con
     return dst[0..file.len];
 }
 
+/// `--ram` / `--lite`: split the budget for an experts file of `len` bytes and say how.
+fn ramBudget(len: usize, out: *std.Io.Writer, say: bool) !void {
+    const n = engine.ram_budget.request orelse return;
+    var z = engine.placement.qwen4;
+    z.experts_file = len;
+    const b = engine.ram_budget.split(z, n, engine.placement.want.ctx, .{}) catch {
+        try engine.ram_budget.refusal(z, n, .{}, out);
+        return error.RamBudgetTooSmall;
+    };
+    engine.ram_budget.current = b;
+    if (say) try engine.ram_budget.format(b, out);
+}
+
 /// Whether the plan copies an experts file of `len` bytes into RAM (else it says why).
 fn wantRam(io: std.Io, len: usize, out: *std.Io.Writer) bool {
+    if (engine.ram_budget.current) |b| return b.experts >= len;
     var z = std.mem.zeroes(engine.placement.Sizes);
     z.experts_file = len;
     const avail = availableRam(io);

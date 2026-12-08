@@ -268,7 +268,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer image_cache.deinit();
     sp.mark("vision");
     // the plan's share, else after the vision encoder: what is free now
-    const planned = if (engine.placement.current) |p| (if (p.ram != null) p.session_bytes else null) else null;
+    const planned = if (engine.ram_budget.current) |b| b.kv + b.sessions else if (engine.placement.current) |p| (if (p.ram != null) p.session_bytes else null) else null;
     const free_ram = if (saved.ram_mib > 0) @min(slots.availableRam(io), saved.ram_mib << 20) else slots.availableRam(io);
     const budget = planned orelse slots.defaultBudget(&model, ctx, n_sessions, free_ram);
     // shared prompt prefixes: a quarter of that, at least an agent's system prompt and tools

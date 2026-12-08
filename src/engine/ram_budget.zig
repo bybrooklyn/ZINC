@@ -1,0 +1,132 @@
+//! `--ram N` / `--lite`: one resident-RAM budget split among the experts' RAM tier, the PLE row
+//! cache, the KV of live conversations and the fixed overheads. Context is never capped:
+//! past the KV share conversations are evicted (the spill store is not wired to the pages).
+const std = @import("std");
+const placement = @import("placement.zig");
+
+const MiB = 1 << 20;
+const GiB = 1 << 30;
+/// `--lite`'s budget.
+pub const lite: u64 = 8 * GiB;
+
+pub const Params = struct {
+    fixed: u64 = 5 * GiB / 2, // int8 trunk 2.2 GiB, runtime, buffers (modelled, not measured)
+    ple_min: u64 = 64 * MiB,
+    ple_max: u64 = 512 * MiB,
+    min_experts: u64 = 512 * MiB, // xtier_plan.min_tier
+    min_ctx: usize = 8192, // KV the smallest runnable budget holds
+};
+
+pub const Budget = struct {
+    total: u64,
+    fixed: u64,
+    experts: u64, // resident (the hottest by routing counts)
+    experts_file: u64,
+    hot_per_layer: usize,
+    ple: u64,
+    kv: u64, // the first conversation's KV in RAM
+    sessions: u64, // the other conversations and the prefix cache
+};
+
+fn conv(z: placement.Sizes, ctx: usize) u64 {
+    return @as(u64, @min(ctx, placement.working)) * z.conv_tok + z.conv_fixed;
+}
+
+/// Smallest total that can run.
+pub fn minimum(z: placement.Sizes, p: Params) u64 {
+    return p.fixed + p.ple_min + z.conv_fixed + p.min_ctx * z.conv_tok + @min(p.min_experts, z.experts_file);
+}
+
+/// Every share grows with `n`; they sum to at most `n`. Spare past the whole file goes to sessions.
+pub fn split(z: placement.Sizes, n: u64, ctx: usize, p: Params) error{TooSmall}!Budget {
+    if (n < minimum(z, p)) return error.TooSmall;
+    const kv_min = z.conv_fixed + p.min_ctx * z.conv_tok;
+    const ple = std.math.clamp(n / 16, p.ple_min, p.ple_max);
+    const kv = std.math.clamp(n / 16, kv_min, @max(kv_min, conv(z, ctx)));
+    const sess0 = n / 32;
+    const room = n - p.fixed - ple - kv;
+    const experts = @min(z.experts_file, room -| sess0);
+    const sessions = room - experts;
+    return .{ .total = n, .fixed = p.fixed, .experts = experts, .experts_file = z.experts_file, .hot_per_layer = if (z.experts_file == 0) 0 else @intCast(@as(u128, experts) * z.experts / z.experts_file), .ple = ple, .kv = kv, .sessions = sessions };
+}
+
+/// "8", "12.5", "16G", "16GB" (GiB) to bytes.
+pub fn parse(s: []const u8) ?u64 {
+    var x = s;
+    if (std.ascii.endsWithIgnoreCase(x, "gb")) x = x[0 .. x.len - 2] else if (std.ascii.endsWithIgnoreCase(x, "g")) x = x[0 .. x.len - 1];
+    const f = std.fmt.parseFloat(f64, x) catch return null;
+    if (!(f > 0) or f > 1 << 20) return null;
+    return @intFromFloat(f * GiB);
+}
+
+fn gib(b: u64) f64 {
+    return @as(f64, @floatFromInt(b)) / GiB;
+}
+
+pub fn format(b: Budget, out: *std.Io.Writer) !void {
+    try out.print("zn: RAM budget {d:.1} GB: experts {d:.2} GB resident ({d}/256 per layer hot, the rest read from the file), PLE cache {d:.2} GB, KV {d:.2} GB before eviction, other conversations {d:.2} GB, fixed {d:.2} GB (context stays up to 1M)\n", .{ gib(b.total), gib(b.experts), b.hot_per_layer, gib(b.ple), gib(b.kv), gib(b.sessions), gib(b.fixed) });
+}
+
+pub fn refusal(z: placement.Sizes, n: u64, p: Params, out: *std.Io.Writer) !void {
+    try out.print("zn: --ram {d:.1} GB is below the {d:.1} GB the engine needs to run (fixed {d:.1}, PLE {d:.2}, KV for {d} tokens, 0.5 GB of experts); use --ram {d:.0} or more\n", .{ gib(n), gib(minimum(z, p)), gib(p.fixed), gib(p.ple_min), p.min_ctx, @ceil(gib(minimum(z, p))) });
+}
+
+/// The requested budget (flags), and its plan once the experts file is known (load.zig).
+pub var request: ?u64 = null;
+pub var current: ?Budget = null;
+
+/// Take `--ram N` and `--lite` out of `args`, set `request`. Null: a bad value (said on `err`).
+pub fn strip(a: std.mem.Allocator, args: anytype, err: *std.Io.Writer) !?[]const []const u8 {
+    var v: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--lite")) {
+            if (request == null) request = lite;
+        } else if (std.mem.eql(u8, args[i], "--ram")) {
+            i += 1;
+            request = if (i < args.len) parse(args[i]) else null;
+            if (request == null) {
+                try err.writeAll("zn: --ram needs a size in GB (for example --ram 8)\n");
+                return null;
+            }
+        } else try v.append(a, args[i]);
+    }
+    return v.items;
+}
+
+const t = std.testing;
+
+test "budget: monotonic, sums within N, minimums, refusal" {
+    const z = placement.qwen4;
+    const p: Params = .{};
+    try t.expectError(error.TooSmall, split(z, minimum(z, p) - 1, 1 << 20, p));
+    var prev: Budget = try split(z, minimum(z, p), 1 << 20, p);
+    var n = minimum(z, p);
+    while (n < 40 * GiB) : (n += 256 * MiB) {
+        const b = try split(z, n, 1 << 20, p);
+        try t.expect(b.fixed + b.experts + b.ple + b.kv + b.sessions <= n);
+        try t.expect(b.experts >= prev.experts and b.ple >= prev.ple and b.kv >= prev.kv and b.sessions >= prev.sessions);
+        try t.expect(b.experts <= z.experts_file and b.ple >= p.ple_min and b.experts > 0);
+        try t.expect(b.hot_per_layer <= z.experts);
+        prev = b;
+    }
+    try t.expectEqual(z.experts_file, prev.experts); // 40 GB: all of them, spare to sessions
+    try t.expect(prev.sessions > 20 * GiB);
+}
+
+test "budget: lite is a real plan; strip and parse" {
+    const b = try split(placement.qwen4, lite, 1 << 20, .{});
+    try t.expect(b.experts > 3 * GiB and b.experts < placement.qwen4.experts_file);
+    try t.expectEqual(@as(?u64, 12 * GiB + GiB / 2), parse("12.5GB"));
+    try t.expectEqual(@as(?u64, null), parse("x"));
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const saved = request;
+    defer request = saved;
+    request = null;
+    const out = (try strip(t.allocator, &.{ "--ram", "12", "--port", "1" }, &w)).?;
+    defer t.allocator.free(out);
+    try t.expectEqual(@as(usize, 2), out.len);
+    try t.expectEqual(@as(?u64, 12 * GiB), request);
+    try t.expect((try strip(t.allocator, &.{"--ram"}, &w)) == null);
+}

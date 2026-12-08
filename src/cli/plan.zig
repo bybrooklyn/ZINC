@@ -63,6 +63,7 @@ pub fn dry(io: std.Io, gpa: std.mem.Allocator, w: placement.Want, vram: ?u64, ra
     const r = ram orelse nonZero(load.availableRam(io));
     try placement.format(placement.plan(placement.qwen4, v, r, w.fromEnv()), out);
     try @import("../engine/xtier_plan.zig").table(out);
+    if (engine.ram_budget.request) |n| if (engine.ram_budget.split(placement.qwen4, n, w.ctx, .{})) |b| try engine.ram_budget.format(b, out) else |_| try engine.ram_budget.refusal(placement.qwen4, n, .{}, out);
     try out.flush();
 }
 

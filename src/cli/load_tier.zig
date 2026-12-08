@@ -21,7 +21,7 @@ pub fn setup(io: std.Io, m: *const engine.Model, bytes: []const u8, out: *std.Io
         z.experts_file = bytes.len;
         z.conv_tok = engine.placement.qwen4.conv_tok;
         z.conv_fixed = engine.placement.qwen4.conv_fixed;
-        budget = engine.placement.plan(z, null, load.availableRam(io), engine.placement.want.fromEnv()).experts_tier;
+        budget = if (engine.ram_budget.current) |b| b.experts else engine.placement.plan(z, null, load.availableRam(io), engine.placement.want.fromEnv()).experts_tier;
         if (budget == 0) return;
     }
     const t = try xtier.Tiers.create(std.heap.page_allocator, layers, bytes, budget, copied);
