@@ -258,7 +258,9 @@ layer's rows that the built-in calibration text (`src/cli/calib.txt`, so builds 
 reproducible) reads most, at most 1% (`--ple-hot N`; `0`: none), stay BF16, as `zn ple-extract`
 keeps them (KL 0.06425 against 0.06512 for BF16 rows). `--ple-codec bf16` keeps raw tables.
 The experts file's header decides `experts.rot1`/`experts.plan1`. `--mtp FILE` takes
-`FILE.vocab` (`draft_vocab.zig`) when it exists. `--mtp PKG` makes gen, serve and chat draft
+`FILE.vocab` (`draft_vocab.zig`) when it exists, else makes the ids as `gen` would (calibration
+text counts, the added tokens, 32K). Encoding q8g32 is ~4 µs a row on one thread (synthetic),
+~11 min for the real table's 160M rows, on top of reading the BF16 table. `--mtp PKG` makes gen, serve and chat draft
 with the package's head and vocabulary (`mount.draftVocab`).
 
 **Download.** `zn pull REPO` reads `https://huggingface.co/REPO/resolve/REV/` (`--revision`,
@@ -300,7 +302,10 @@ manifest (pin `--revision`), and the zn binary itself (the installer's SHA256SUM
 prints the `hf` steps: `hf auth whoami`, `hf repos create ID --type model --exist-ok`
 (`--private` adds it), `hf upload` of `shards/` (no `.part` files), then the signature, then
 the manifest last, so a half-finished upload never names a missing shard; with `--variant` it
-prints the `variants.json` entry. `--yes` runs them. Nothing is uploaded without it.
+prints the `variants.json` entry. `--yes` runs them. Nothing is uploaded without it. Order:
+build; `zir verify --allow-unsigned` (once signed by a key zn does not trust yet, verify
+refuses); `kld`; `zir keygen` outside the repository; `zir sign`; `publish` (dry run); add the
+public key to `sign.trusted` and rebuild zn; `publish --yes`.
 
 Tests (`pull_test.zig`, an in-process HTTP server with Range and faults; no network): install
 and a second run that fetches nothing; a shard cut mid-body resumes with Range on the next run
