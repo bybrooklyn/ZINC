@@ -57,6 +57,7 @@ fn open(c: *Client, arena: std.mem.Allocator, url: []const u8, range_from: u64, 
             .extra_headers = extra[0..n],
         });
         errdefer out.req.deinit();
+        setTimeout(&out.req);
         try out.req.sendBodiless();
         out.resp = try out.req.receiveHead(&.{});
         out.status = @backingInt(out.resp.head.status);
@@ -104,9 +105,21 @@ pub fn small(c: *Client, arena: std.mem.Allocator, url: []const u8, max: usize) 
     return body.items;
 }
 
-fn httpFail(url: []const u8, status: u16) error{HttpStatus} {
+/// 4xx (but 408 and 429) is the request's fault: HttpStatus, not worth a retry. 5xx, 408 and
+/// 429 are the server's: HttpBusy.
+fn httpFail(url: []const u8, status: u16) error{ HttpStatus, HttpBusy } {
     diag.set("{s}: HTTP {d}", .{ url, status });
-    return error.HttpStatus;
+    return if (status >= 500 or status == 408 or status == 429) error.HttpBusy else error.HttpStatus;
+}
+
+/// A stalled connection fails after this instead of hanging (the caller retries, resuming).
+pub const stall_s = 60;
+
+fn setTimeout(req: *std.http.Client.Request) void {
+    const conn = req.connection orelse return;
+    const fd = conn.stream_reader.stream.socket.handle;
+    var tv: std.c.timeval = .{ .sec = stall_s, .usec = 0 };
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &tv, @sizeOf(std.c.timeval));
 }
 
 /// Bytes of a part file that are already there; they are hashed into `sha`.
@@ -161,6 +174,13 @@ fn contentRangeStart(h: std.http.Client.Response.Head) ?u64 {
         return std.fmt.parseInt(u64, v[6..dash], 10) catch null;
     }
     return null;
+}
+
+test "the token goes to huggingface.co only" {
+    try std.testing.expect(hfHost(try std.Uri.parse("https://huggingface.co/o/n/resolve/main/x")));
+    try std.testing.expect(hfHost(try std.Uri.parse("https://HuggingFace.co/x")));
+    for ([_][]const u8{ "https://cdn-lfs.huggingface.co/x", "https://cas-bridge.xethub.hf.co/x", "https://huggingface.co.evil.com/x", "http://127.0.0.1:1/x" }) |u|
+        try std.testing.expect(!hfHost(try std.Uri.parse(u)));
 }
 
 test "redirect locations resolve against the URL" {

@@ -144,13 +144,13 @@ fn shard(j: *Job, a: std.mem.Allocator, c: ?*fetch.Client, s: mf.Shard, buf: []u
             .dir => |d| copyFrom(io, try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ d, j.shard_prefix, s.sha256 }), f, have, s.bytes, &sha, &j.done, buf),
         };
         got catch |e| {
-            const net = e == error.ShortBody or e == error.ReadFailed or e == error.ConnectionResetByPeer or e == error.ConnectionRefused or e == error.Timeout or e == error.HttpConnectionClosing;
-            if (!net or tries >= j.o.retries) {
-                if (e == error.ShortBody) diag.set("shard {s}: the connection ended early; run it again to resume", .{s.sha256});
+            if (fatal(e) or tries >= j.o.retries) {
+                if (!fatal(e)) diag.set("shard {s}: {s} after {d} retries; run it again to resume", .{ s.sha256, @errorName(e), tries });
                 return e;
             }
             tries += 1;
             _ = j.done.fetchSub((try f.stat(io)).size, .monotonic);
+            std.Io.sleep(io, .fromMilliseconds(@as(i64, 500) << @intCast(@min(tries, 6))), .awake) catch {};
             continue;
         };
         var d: [32]u8 = undefined;
@@ -172,6 +172,15 @@ fn shard(j: *Job, a: std.mem.Allocator, c: ?*fetch.Client, s: mf.Shard, buf: []u
         }
         restarted = true;
     }
+}
+
+/// Errors a retry cannot fix: the request, the data or this disk. Network trouble of any
+/// kind (resets, TLS, DNS, stalls, 5xx/429) is retried, resuming.
+fn fatal(e: anyerror) bool {
+    return switch (e) {
+        error.HttpStatus, error.BadRange, error.BadUrl, error.UnsupportedScheme, error.TooManyRedirects, error.MissingShard, error.OutOfMemory, error.NoSpaceLeft, error.DiskQuota, error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem, error.FileTooBig, error.InputOutput => true,
+        else => false,
+    };
 }
 
 fn copyFrom(io: std.Io, path: []const u8, f: std.Io.File, have: u64, total: u64, sha: *Sha256, done: *std.atomic.Value(u64), buf: []u8) !void {

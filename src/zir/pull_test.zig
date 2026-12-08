@@ -105,6 +105,22 @@ test "pull: a shard cut mid-body resumes with Range on the next run" {
     try loads(&e, "dl2");
 }
 
+test "pull: through a redirect, Range reaches the final hop" {
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e);
+    defer e.srv.stop();
+    var o = try e.opts("dl");
+    o.source = .{ .url = try std.fmt.allocPrint(e.f.arena.allocator(), "{s}r/", .{try e.srv.url(e.f.arena.allocator())}) };
+    o.retries = 0;
+    o.jobs = 1;
+    e.srv.cuts.store(1, .release);
+    if (pull.run(testing.io, testing.allocator, &o)) |_| return error.TestUnexpectedResult else |_| {}
+    _ = try pull.run(testing.io, testing.allocator, &o);
+    try testing.expectEqual(@as(u32, 1), e.srv.ranged.load(.acquire));
+    try loads(&e, "dl");
+}
+
 test "pull: a damaged shard is refused and not kept; a damaged part starts over" {
     var e = try env();
     defer e.f.deinit();

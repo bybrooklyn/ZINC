@@ -77,6 +77,10 @@ pub const Server = struct {
             }
         }
         if (std.mem.indexOf(u8, target, "..") != null) return write(fd, "HTTP/1.1 400 Bad\r\nContent-Length: 0\r\n\r\n");
+        if (std.mem.startsWith(u8, target, "/r/")) { // a redirect hop, as huggingface.co to its CDN
+            var rb: [600]u8 = undefined;
+            return write(fd, std.fmt.bufPrint(&rb, "HTTP/1.1 302 Found\r\nLocation: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{target[2..]}) catch return);
+        }
         var pb: [512]u8 = undefined;
         const path = std.fmt.bufPrint(&pb, "{s}{s}", .{ s.root, target }) catch return;
         const data = std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, s.gpa, .unlimited) catch
