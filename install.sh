@@ -13,6 +13,10 @@ ZINC_BIN_DIR="${ZINC_BIN_DIR:-$HOME/.local/bin}"
 ZINC_RELEASE_URL="${ZINC_RELEASE_URL:-https://github.com/bybrooklyn/ZInC/releases/latest/download}"
 ZIG_VER="0.17.1"
 ZIG_MIN="0.17.0" # build.zig.zon minimum_zig_version
+# bun for the chat UI: a pinned release, checked against these (its SHASUMS256.txt)
+BUN_VER="1.4.2"
+BUN_SHA_x64="36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913"
+BUN_SHA_aarch64="54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7"
 MODEL_REPO="OBLITERATUS/Qwen4-35B-A3B-OBLITERATED"
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -83,11 +87,19 @@ build_ui() {
   if ! command -v bun >/dev/null 2>&1; then
     BUN_DIR="$DATA_DIR/toolchain/bun"
     if [ ! -x "$BUN_DIR/bun" ]; then
-      case "$(uname -m)" in x86_64) BUN_ARCH=x64 ;; aarch64|arm64) BUN_ARCH=aarch64 ;; *) echo "no bun for $(uname -m): skipping the chat UI"; return 0 ;; esac
-      echo "Downloading bun to $DATA_DIR/toolchain (for the chat UI) ..."
+      case "$(uname -m)" in
+        x86_64) BUN_ARCH=x64; BUN_SHA="$BUN_SHA_x64" ;;
+        aarch64|arm64) BUN_ARCH=aarch64; BUN_SHA="$BUN_SHA_aarch64" ;;
+        *) echo "no bun for $(uname -m): skipping the chat UI"; return 0 ;;
+      esac
+      command -v sha256sum >/dev/null 2>&1 || { echo "no sha256sum to check bun with: skipping the chat UI"; return 0; }
+      echo "Downloading bun $BUN_VER to $DATA_DIR/toolchain (for the chat UI) ..."
       mkdir -p "$BUN_DIR"
-      if ! curl -fsSL "https://github.com/oven-sh/bun/releases/latest/download/bun-linux-${BUN_ARCH}.zip" -o "$BUN_DIR/bun.zip"; then
+      if ! curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VER}/bun-linux-${BUN_ARCH}.zip" -o "$BUN_DIR/bun.zip"; then
         echo "could not download bun: skipping the chat UI"; return 0
+      fi
+      if ! echo "$BUN_SHA  $BUN_DIR/bun.zip" | sha256sum -c --quiet -; then
+        rm -f "$BUN_DIR/bun.zip"; echo "bun's checksum does not match: skipping the chat UI"; return 0
       fi
       if command -v unzip >/dev/null 2>&1; then unzip -qjo "$BUN_DIR/bun.zip" -d "$BUN_DIR"
       else python3 -c 'import sys,zipfile,os;z=zipfile.ZipFile(sys.argv[1]);[open(os.path.join(sys.argv[2],os.path.basename(n)),"wb").write(z.read(n)) for n in z.namelist() if not n.endswith("/")]' "$BUN_DIR/bun.zip" "$BUN_DIR"; fi
