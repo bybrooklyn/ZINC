@@ -55,9 +55,9 @@ test "conversion on the pool: never upload; raw copies: one of seven" {
     // staged through a pinned ring (experts not locked): still one, smaller gain
     const st: Cost = .{ .conv_us = 0, .stage_us = 60 };
     try t.expect(st.pick(7) == 1 and st.gain(7) < raw.gain(7));
-    // as measured (steal 0.1): one upload, ~5%
+    // as measured (steal 0.1): two uploads (5 x 25.6 = 128 vs 144), ~10%
     const m: Cost = .{ .conv_us = 0, .steal = 0.1 };
-    try t.expect(m.pick(7) == 1 and m.gain(7) > 0.03 and m.gain(7) < 0.08);
+    try t.expect(m.pick(7) == 2 and m.gain(7) > 0.08 and m.gain(7) < 0.12);
     // uploads that take half the CPU's reads: no gain
     try t.expectEqual(@as(usize, 0), (Cost{ .conv_us = 0, .steal = 0.5 }).pick(7));
     // the laptop (PCIe 4 x8, ~2x slower CPU reads): its optimum CPU share ~0.75

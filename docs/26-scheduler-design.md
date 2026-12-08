@@ -621,7 +621,7 @@ every layer as Strata counts them, warm (skip 1024; cold skip 0 is ~1.4 points l
   every miss; with raw-copy fills it uploads 1 of 7 misses, ~14% of a layer's expert time
   (less if unlocked experts must be staged through a pinned ring). `zn bench dma` (load ~26,
   provisional): the CPU reads 50 GB/s alone and 45 beside 24 GB/s of uploads, so uploads mostly
-  add bandwidth (steal ~0.1); with that the split saves ~5% of a layer's expert time. Not built
+  add bandwidth (steal ~0.1); with that the split saves ~10% of a layer's expert time. Not built
   in the engine: it needs raw-copy fills first.
 - A saved profile (the counts at exit, `~/.zinc/cache/xfreq.bin`, xfreq.zig) fills the slots
   at start: on a 600-token cold trace of the same model, 41 -> 61% at 3.1 GB and 39 -> 46% at
