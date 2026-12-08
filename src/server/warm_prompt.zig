@@ -1,4 +1,4 @@
-//! The prefix every new ZInC chat starts with (the template's first turn with the tool
+//! The prefix every new Zinc chat starts with (the template's first turn with the tool
 //! schemas, then the stable system turn: sys_prompt.zig) is prefilled once at serve start
 //! and after a settings change, kept as the shared prefix cache's pinned entry (never
 //! evicted), so a new chat prefills only the runtime block and its message. Serve's stop

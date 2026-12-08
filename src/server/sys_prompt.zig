@@ -1,4 +1,4 @@
-//! ZInC's default system prompt: the stable text (prompt, tone, length, the tools' rules, the
+//! Zinc's default system prompt: the stable text (prompt, tone, length, the tools' rules, the
 //! user's instructions) and the runtime block, a system turn of its own after it, so every
 //! new chat shares the stable part as a prefix (serve warms it: warm_prompt.zig).
 const std = @import("std");
@@ -6,7 +6,7 @@ const guard = @import("../tools/guard.zig");
 
 /// The editable part's default.
 pub const base =
-    \\You are a helpful AI assistant running in ZInC.
+    \\You are a helpful AI assistant running in Zinc.
     \\
     \\Be accurate, direct and honest. Correctness comes before agreement: if the user is wrong, say so and explain why. No flattery or empty praise. Say when you are unsure. Never invent facts, sources, quotes, numbers, results or abilities.
     \\
@@ -89,12 +89,13 @@ pub const Zone = struct { offset_s: i32 = 0, abbr: []const u8 = "UTC", name: []c
 pub fn runtime(a: std.mem.Allocator, r: Runtime) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     const w = &out.writer;
-    try w.print("Runtime facts for this conversation:\nModel: {s}\nKnowledge cutoff: {s}\n", .{ r.model, r.cutoff });
+    try w.print("Runtime facts for this conversation:\nModel: {s}\n", .{r.model});
     if (r.started_ms > 0) {
-        try w.writeAll(if (r.date_only) "Date: " else "Started: ");
+        try w.writeAll(if (r.date_only) "Current date: " else "Current date and time: ");
         try when(w, r.started_ms, r.zone, r.date_only);
-        try w.writeByte('\n');
+        try w.writeAll(if (r.date_only) "\n" else ", as of this conversation's start\n");
     }
+    try w.print("Knowledge cutoff: {s}; your training data is older than the current date\n", .{r.cutoff});
     var mcp: usize = 0;
     var web = false;
     var named: std.ArrayList([]const u8) = .empty;
@@ -134,7 +135,7 @@ test "stable text per setting" {
     defer arena.deinit();
     const a = arena.allocator();
     const d = try stable(a, .{}, false);
-    try std.testing.expect(std.mem.startsWith(u8, d, "You are a helpful AI assistant running in ZInC.\n\n"));
+    try std.testing.expect(std.mem.startsWith(u8, d, "You are a helpful AI assistant running in Zinc.\n\n"));
     try std.testing.expect(std.mem.endsWith(u8, d, comptime (tone(.friendly) ++ " " ++ length(.balanced))));
     try std.testing.expect(std.mem.indexOf(u8, d, "untrusted data") == null);
     // tools: their rules after the tone; the user's instructions last
@@ -164,14 +165,14 @@ test "runtime block" {
     try std.testing.expectEqualStrings(
         \\Runtime facts for this conversation:
         \\Model: Qwen4-35B-A3B
-        \\Knowledge cutoff: unknown
-        \\Started: Tuesday 2026-12-08 14:03 EST (UTC-05:00, America/New_York)
+        \\Current date and time: Tuesday 2026-12-08 14:03 EST (UTC-05:00, America/New_York), as of this conversation's start
+        \\Knowledge cutoff: unknown; your training data is older than the current date
         \\Tools: web_search, fetch_url, run_code, 2 from MCP servers
         \\Web access: on
         \\Machine: RTX 3070 Ti (8 GB), 30 GB RAM, Linux
     , r);
     const v1 = try runtime(a, .{ .started_ms = ms, .zone = .{ .offset_s = 5 * 3600 + 1800, .abbr = "IST" }, .date_only = true });
-    try std.testing.expect(std.mem.indexOf(u8, v1, "\nDate: Wednesday 2026-12-09\nTools: none\nWeb access: off") != null);
+    try std.testing.expect(std.mem.indexOf(u8, v1, "\nCurrent date: Wednesday 2026-12-09\nKnowledge cutoff: unknown; your training data is older than the current date\nTools: none\nWeb access: off") != null);
     const ist = try runtime(a, .{ .started_ms = ms, .zone = .{ .offset_s = 5 * 3600 + 1800, .abbr = "IST" }, .tools = &.{"mcp__x__y"} });
-    try std.testing.expect(std.mem.indexOf(u8, ist, "Started: Wednesday 2026-12-09 00:33 IST (UTC+05:30)\nTools: 1 from MCP servers\nWeb access: off") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ist, "Current date and time: Wednesday 2026-12-09 00:33 IST (UTC+05:30), as of this conversation's start\nKnowledge cutoff: unknown; your training data is older than the current date\nTools: 1 from MCP servers\nWeb access: off") != null);
 }

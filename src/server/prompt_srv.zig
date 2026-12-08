@@ -1,4 +1,4 @@
-//! ZInC's system prompt in serve: a chat's system turns (sys_prompt.zig), GET
+//! Zinc's system prompt in serve: a chat's system turns (sys_prompt.zig), GET
 //! /zinc/system-prompt, and the /v1/chat/completions opt-in (settings prompt.api).
 const std = @import("std");
 const http = @import("http.zig");
@@ -54,7 +54,7 @@ pub fn handle(a: std.mem.Allocator, cfg: http.ServerConfig, method: []const u8, 
     return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, .{ .default = sys_prompt.base, .system = p.system, .runtime = p.runtime }, .{}) };
 }
 
-/// POST /v1/chat/completions with prompt.api on: ZInC's system turns before the client's
+/// POST /v1/chat/completions with prompt.api on: Zinc's system turns before the client's
 /// messages, the runtime block dated by day (it changes once a day, not each minute). The
 /// guard still comes from agent.zig when zn's tools run. Null: the request as it came.
 pub fn forApi(a: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) !?[]u8 {
@@ -125,9 +125,9 @@ test "/v1: the prompt goes before the client's system message, only when asked" 
     const v = try std.json.parseFromSliceLeaky(Value, a, got[off + 4 ..], .{});
     const m = v.object.get("messages").?.array.items;
     try std.testing.expectEqual(@as(usize, 4), m.len);
-    try std.testing.expect(std.mem.startsWith(u8, m[0].object.get("content").?.string, "You are a helpful AI assistant running in ZInC."));
+    try std.testing.expect(std.mem.startsWith(u8, m[0].object.get("content").?.string, "You are a helpful AI assistant running in Zinc."));
     const rt = m[1].object.get("content").?.string;
-    try std.testing.expect(std.mem.indexOf(u8, rt, "\nDate: ") != null and std.mem.indexOf(u8, rt, "Tools: get_time\nWeb access: off\nMachine: Test box") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rt, "\nCurrent date: ") != null and std.mem.indexOf(u8, rt, "Tools: get_time\nWeb access: off\nMachine: Test box") != null);
     try std.testing.expectEqualStrings("Mine.", m[2].object.get("content").?.string);
     try std.testing.expect(try forApi(a, cfg, "GET /v1/models HTTP/1.1\r\n\r\n") == null);
 }
@@ -140,4 +140,30 @@ test "a conversation's start: its first user message's time" {
     try u.object.put(a, "time", .{ .integer = 1234 });
     try std.testing.expectEqual(@as(i64, 1234), startedMs(&.{u}, 99));
     try std.testing.expectEqual(@as(i64, 99), startedMs(&.{}, 99));
+}
+
+test "the switch: off sends no prompt and no runtime block; the tools' rules stay with tools on" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ms = 1796756580_000;
+    const off = try forChat(a, .{}, .{ .enabled = false }, false, ms);
+    try std.testing.expectEqualStrings("", off.system);
+    try std.testing.expectEqualStrings("", off.runtime);
+    const tools_on = try forChat(a, .{}, .{ .enabled = false, .instructions = "Hi" }, true, ms);
+    try std.testing.expectEqualStrings(@import("../tools/guard.zig").text ++ "\n\nHi", tools_on.system);
+    try std.testing.expectEqualStrings("", tools_on.runtime);
+    const on = try forChat(a, .{ .machine = "Box" }, .{}, false, ms);
+    try std.testing.expect(std.mem.indexOf(u8, on.runtime, "\nCurrent date and time: ") != null and std.mem.endsWith(u8, on.runtime, "\nMachine: Box"));
+    // GET /zinc/system-prompt follows the saved switch
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const cfg: http.ServerConfig = .{ .io = io, .home = home };
+    try std.testing.expect(std.mem.indexOf(u8, (try handle(a, cfg, "GET", "/zinc/system-prompt")).?.body, "\"runtime\":\"Runtime facts") != null);
+    _ = try settings_api.handle(a, io, home, "PUT", "/zinc/settings", "{\"prompt\":{\"enabled\":false}}", null);
+    const got = (try handle(a, cfg, "GET", "/zinc/system-prompt")).?.body;
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"system\":\"\",\"runtime\":\"\"") != null);
+    try std.testing.expect(try handle(a, cfg, "PUT", "/zinc/system-prompt") == null);
 }
