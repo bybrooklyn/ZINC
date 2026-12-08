@@ -19,10 +19,13 @@ pub const Rig = struct {
 
     pub fn init(r: *Rig, gpa: std.mem.Allocator, on_gpu: bool) !void {
         r.* = .{ .ckpt = engine.Checkpoint.init(gpa), .model = undefined };
+        errdefer r.ckpt.deinit();
         try r.ckpt.addSafetensors(engine.testdata.model);
         r.model = try engine.Model.init(gpa, &r.ckpt, engine.testdata.config);
+        errdefer r.model.deinit();
         if (!on_gpu) return;
-        r.gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+        r.gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest; // no GPU: nothing leaks
+        errdefer r.gpu.?.deinit();
         _ = try offload.upload(r.gpu.?, &r.model, .{ .reserve = 0 });
         r.dev = try devstep.Dev.init(gpa, r.gpu.?, &r.model);
     }
