@@ -32,7 +32,8 @@ pub fn default(fmt: Fmt, rows: usize, cols: usize) u16 {
     return if (last < want and last == cols / @as(usize, if (fmt == .bf16) 8 else 16)) last else 0;
 }
 
-pub const Key = struct { fmt: Fmt, rows: u32, cols: u32 };
+/// multi: the skinny kernel (mms_, n rows of x) at the T the one-row kernel uses.
+pub const Key = struct { fmt: Fmt, rows: u32, cols: u32, multi: bool = false };
 pub const Pick = struct { f: hal.Func, t: u16 };
 
 pub const Table = struct {
@@ -67,12 +68,12 @@ pub const Table = struct {
     pub fn pick(s: *Table, gpa: std.mem.Allocator, k: Key, ctx: anytype, comptime func: anytype) !?Pick {
         if (s.off or s.model == null or choices(k.fmt, k.cols).len == 0) return null;
         if (s.funcs.get(k)) |p| return if (p.t == 0) null else p;
-        const t = s.tuned.get(k) orelse default(k.fmt, k.rows, k.cols);
+        const t = s.tuned.get(.{ .fmt = k.fmt, .rows = k.rows, .cols = k.cols }) orelse default(k.fmt, k.rows, k.cols);
         if (t == 0) {
             try s.funcs.put(gpa, k, .{ .f = null, .t = 0 });
             return null;
         }
-        const name = try std.fmt.allocPrintSentinel(gpa, "mvs_{s}_{d}_{d}", .{ @tagName(k.fmt), k.cols, t }, 0);
+        const name = try std.fmt.allocPrintSentinel(gpa, "{s}_{s}_{d}_{d}", .{ if (k.multi) "mms" else "mvs", @tagName(k.fmt), k.cols, t }, 0);
         s.names.append(gpa, name) catch |e| {
             gpa.free(name);
             return e;
@@ -87,6 +88,14 @@ pub const Table = struct {
 pub fn shape(rows: usize, t: u16) struct { grid: [3]u32, block: [3]u32 } {
     if (t > 32) return .{ .grid = .{ @intCast(rows), 1, 1 }, .block = .{ t, 1, 1 } };
     return .{ .grid = .{ @intCast((rows * t + 255) / 256), 1, 1 }, .block = .{ 256, 1, 1 } };
+}
+
+/// shape for a skinny kernel (mms_): a group of T threads takes skinnyRW rows (q8g).
+pub fn shapeMulti(fmt: Fmt, rows: usize, cols: usize, t: u16) struct { grid: [3]u32, block: [3]u32 } {
+    const n = cols / @as(usize, if (fmt == .bf16) 8 else 16) / t; // 16-byte loads a thread
+    const rw = if (fmt == .q8g) std.math.clamp(8 / n, 1, 4) else 1; // mv_spec.cuh skinnyRW
+    const s = shape((rows + rw - 1) / rw, t);
+    return .{ .grid = s.grid, .block = s.block };
 }
 
 /// ~/.zinc/tune/<gpu>-<hash>.txt: hash of the GPU, its driver and the PTX.

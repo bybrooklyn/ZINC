@@ -160,10 +160,13 @@ __device__ __forceinline__ float b2f(unsigned u, unsigned k) {
     return __int_as_float(__byte_perm(u, 0x4B000000u, 0x7540u + k)) - 8388736.f;
 }
 
-__device__ __forceinline__ float dot4i8(int w, float4 a) {
+__device__ __forceinline__ float4 i8f4(int w) {
     unsigned u = (unsigned)w ^ 0x80808080u;
-    return b2f(u, 0) * a.x + b2f(u, 1) * a.y + b2f(u, 2) * a.z + b2f(u, 3) * a.w;
+    return make_float4(b2f(u, 0), b2f(u, 1), b2f(u, 2), b2f(u, 3));
 }
+
+__device__ __forceinline__ float dot4f(float4 f, float4 a) { return f.x * a.x + f.y * a.y + f.z * a.z + f.w * a.w; }
+__device__ __forceinline__ float dot4i8(int w, float4 a) { return dot4f(i8f4(w), a); }
 
 // Partial dot of one int8 row, 16 weights per step, threads t, t+n, ...
 __device__ float rowPartQ8(const unsigned char *w, const float *x, size_t row, unsigned cols, unsigned t, unsigned n) {
@@ -530,6 +533,7 @@ extern "C" __global__ void mv_block_q8q8(const unsigned char *w, const signed ch
 }
 
 #include "mv_spec.cuh"
+#include "mm_skinny.cuh"
 
 // ---- GDN over a prefill chunk: one launch per stage instead of per token ----
 

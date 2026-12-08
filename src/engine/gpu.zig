@@ -22,6 +22,10 @@ var gemm_off = false;
 pub var tc_off = false;
 pub var tc_calls: usize = 0; // tests check the path ran
 pub var tc80_calls: usize = 0;
+/// Up to this many rows of X run the skinny kernels (rounds); ZINC_NO_SKINNY=1: the
+/// batched ones (A/B).
+pub const skinny_max = 32;
+pub var skinny_off = false;
 
 /// Weights copied to VRAM, and one-token matvecs over them.
 const prof = @import("gpu_prof.zig");
@@ -113,6 +117,7 @@ pub const Gpu = struct {
     xslots: [8]XSlot = undefined,
     n_xslots: usize = 0,
     k8: ?[3]hal.Func = null, // k_quant_x, mv_warp_q8q8, mv_block_q8q8 (looked up once)
+    k_skinny: [5][2]?hal.Func = @splat(@splat(null)), // [SkinnyFmt][warp]
     params: std.AutoHashMapUnmanaged(hal.Func, Params) = .empty, // sizes for graph records
     cache: ?*tcache.Cache = null, // the converted trunk on disk, during gpu_opt.setup
     waiting: bool = false, // segEnd called by get (profiles tell such segments apart)
@@ -136,6 +141,7 @@ pub const Gpu = struct {
         handoff.Handoff.init();
         group_off = std.c.getenv("ZINC_NO_GROUP") != null;
         gemm_off = std.c.getenv("ZINC_NO_GEMM") != null;
+        skinny_off = std.c.getenv("ZINC_NO_SKINNY") != null;
         if (hal.metal and std.c.getenv("ZINC_METAL") == null) {
             diag.set("the Metal backend is experimental: ZINC_METAL=1 turns it on (docs/32)", .{});
             return error.NoGpu;
@@ -235,6 +241,11 @@ pub const Gpu = struct {
     /// A specialized kernel for this shape, null for the generic one (spec.Table.pick).
     pub fn specFor(self: *Gpu, fmt: spec.Fmt, rows: usize, cols: usize) !?spec.Pick {
         return self.spec.pick(self.gpa, .{ .fmt = fmt, .rows = @intCast(rows), .cols = @intCast(cols) }, self, func);
+    }
+
+    /// specFor's skinny twin (mms_: n rows of x, the same T and sums).
+    fn specMulti(self: *Gpu, fmt: spec.Fmt, rows: usize, cols: usize) !?spec.Pick {
+        return self.spec.pick(self.gpa, .{ .fmt = fmt, .rows = @intCast(rows), .cols = @intCast(cols), .multi = true }, self, func);
     }
 
     pub fn deinit(self: *Gpu) void {
@@ -788,29 +799,13 @@ pub const Gpu = struct {
         const blocks = (m.rows + 63) / 64 * ((n + 31) / 32);
         const keep = self.bq_keep and self.bq_of[0] == x and self.bq_of[1] == m.cols and self.bq_of[2] == n;
         self.bq_keep = false;
+        if (n <= skinny_max and !skinny_off and !hal.metal) return self.skinny(w, enc, m.rows, m.cols, n, x, y, keep);
         // (fewer rows from 64 tokens: int8 as decode's matvecs, not float activations)
         if (w.q8 and !w.fact and self.act8 and m.cols % 64 == 0 and (m.rows >= 256 or n >= 64) and blocks >= 16 and !gemm_off) {
             // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
-            const need = n * m.cols;
-            if (need > self.bcap) {
-                self.bq_of = .{ 0, 0, 0 };
-                try self.segEnd(); // allocating syncs: not inside a capture
-                // freed and zeroed first: a failed alloc below leaves nothing freed twice
-                B.free(self.bq);
-                B.free(self.bs);
-                self.bq = 0;
-                self.bs = 0;
-                self.bcap = 0;
-                self.bq = try B.alloc(need);
-                self.bs = try B.alloc(need / 64 * 4);
-                self.bcap = need;
-            }
+            try self.quantRows(x, m.cols, n, keep);
             var pq = self.bq;
             var ps = self.bs;
-            var flat: u32 = @intCast(need);
-            var pqx = [_]?*anyopaque{ &px, &pq, &ps, &flat };
-            if (!keep) try self.launch((try self.act8Funcs())[0], .{ @intCast((need / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &pqx);
-            self.bq_of = .{ x, m.cols, n };
             var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
             if (n >= 64 and !tc_off and self.hasMma()) {
                 tc_calls += 1;
@@ -828,6 +823,86 @@ pub const Gpu = struct {
         }
         const np: usize = if (w.q8 and w.gl != 6) 7 else 6;
         try self.launch(self.funcs(w, enc)[2], .{ (rows + 7) / 8, (nn + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, params[0..np]);
+    }
+
+    /// x ([n][cols]) to int8 per 64 in bq and bs; keep: they hold it already (mmDevEach).
+    fn quantRows(self: *Gpu, x: hal.DevPtr, cols: usize, n: usize, keep: bool) !void {
+        const need = n * cols;
+        if (need > self.bcap) {
+            self.bq_of = .{ 0, 0, 0 };
+            try self.segEnd(); // allocating syncs: not inside a capture
+            // freed and zeroed first: a failed alloc below leaves nothing freed twice
+            B.free(self.bq);
+            B.free(self.bs);
+            self.bq = 0;
+            self.bs = 0;
+            self.bcap = 0;
+            self.bq = try B.alloc(need);
+            self.bs = try B.alloc(need / 64 * 4);
+            self.bcap = need;
+        }
+        var px = x;
+        var pq = self.bq;
+        var ps = self.bs;
+        var flat: u32 = @intCast(need);
+        var pqx = [_]?*anyopaque{ &px, &pq, &ps, &flat };
+        if (!keep) try self.launch((try self.act8Funcs())[0], .{ @intCast((need / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &pqx);
+        self.bq_of = .{ x, cols, n };
+    }
+
+    /// Y = W X for a few rows of X (rounds): the weights read once, each row summed as
+    /// mvHit sums one (same kernel family and T), so a round's rows match plain steps'.
+    fn skinny(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, n: usize, x: hal.DevPtr, y: hal.DevPtr, keep: bool) !void {
+        var pw = w.dev;
+        var px = x;
+        var py = y;
+        var rows: u32 = @intCast(rows_n);
+        var cols: u32 = @intCast(cols_n);
+        var nn: u32 = @intCast(n);
+        var gl: u32 = w.gl;
+        const warp = rows_n >= warp_rows_min;
+        const ggrid: [3]u32 = .{ if (warp) (rows + 7) / 8 else rows, (nn + 7) / 8, 1 };
+        if (w.q8 and !w.fact and self.act8 and cols_n % 64 == 0) {
+            try self.quantRows(x, cols_n, n, keep);
+            var pq = self.bq;
+            var ps = self.bs;
+            if (prof.on) prof.shape(rows_n, cols_n);
+            if (try self.specMulti(.q8q8, rows_n, cols_n)) |k| {
+                var p = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &nn };
+                const sh = spec.shapeMulti(.q8q8, rows_n, cols_n, k.t);
+                return self.launch(k.f, sh.grid, sh.block, 0, &p);
+            }
+            var p = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
+            return self.launch(try self.skinnyFunc(.q8q8, warp), ggrid, .{ 256, 1, 1 }, 0, &p);
+        }
+        const sf: ?spec.Fmt = if (w.q8) (if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
+        if (prof.on) prof.shape(rows_n, cols_n);
+        if (sf) |fmt| if (try self.specMulti(fmt, rows_n, cols_n)) |k| {
+            var p = [_]?*anyopaque{ &pw, &px, &py, &rows, &nn };
+            const sh = spec.shapeMulti(fmt, rows_n, cols_n, k.t);
+            return self.launch(k.f, sh.grid, sh.block, 0, &p);
+        };
+        const g: SkinnyFmt = if (w.q8) .q8 else switch (enc) {
+            .bf16 => .bf16,
+            .f16 => .f16,
+            .f32 => .f32,
+            .q8r64 => unreachable, // always int8 on the device
+        };
+        var p = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &nn, &gl };
+        return self.launch(try self.skinnyFunc(g, warp), ggrid, .{ 256, 1, 1 }, 0, &p);
+    }
+
+    const SkinnyFmt = enum { bf16, f16, f32, q8, q8q8 };
+
+    /// mmw_<fmt> (a warp a row) or mmb_<fmt> (a block a row), looked up once.
+    fn skinnyFunc(self: *Gpu, f: SkinnyFmt, warp: bool) !hal.Func {
+        const slot = &self.k_skinny[@backingInt(f)][@intFromBool(warp)];
+        if (slot.* == null) {
+            var buf: [16]u8 = undefined;
+            const name = try std.fmt.bufPrintSentinel(&buf, "{s}_{s}", .{ if (warp) "mmw" else "mmb", @tagName(f) }, 0);
+            slot.* = try self.func(name.ptr);
+        }
+        return slot.*.?;
     }
 
     /// Quantize the device vector x (cols floats) to int8 per 64 for the int8 matvecs that

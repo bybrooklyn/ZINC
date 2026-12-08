@@ -4,105 +4,200 @@
 // T = 32 (and T <= 32 when C/16 <= 32) matches mv_warp and T = 256 matches mv_block bit
 // for bit. Named mvs_<fmt>_<C>_<T>; mv_spec.zig picks T (zn tune).
 
-// The row's partial sums of a T-thread group into its first thread (T > 32: one row a block).
-template <unsigned T> __device__ __forceinline__ float rowSum(float v) {
-    if (T <= 32) {
-#pragma unroll
-        for (int o = T == 32 ? 16 : T / 2; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
-        return v;
-    }
-    __shared__ float part[T > 32 ? T / 32 : 1];
-    v = warpSum(v);
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x / 32] = v;
-    __syncthreads();
-    if (threadIdx.x < 32) v = warpSum(threadIdx.x < T / 32 ? part[threadIdx.x] : 0.f);
-    return v;
-}
 
 template <unsigned T> __device__ __forceinline__ unsigned specRow() { return T > 32 ? blockIdx.x : (blockIdx.x * blockDim.x + threadIdx.x) / T; }
 
-// int8 weights (scale per 64) x int8 activations (dp4a)
-template <unsigned C, unsigned T> __device__ __forceinline__ void mvsQ8Q8(const unsigned char *w, const signed char *xq, const float *xs, float *y, unsigned rows) {
-    constexpr unsigned N = C / 16 / T;
-    constexpr size_t RB = (C + C / 32 + 15) & ~15u;
-    unsigned t = threadIdx.x % T, row = specRow<T>();
-    if (T <= 32 && row >= rows) return;
-    const unsigned char *r = w + row * RB;
-    const __half *sc = (const __half *)(r + C);
-    int4 v[N];
+// The first m of R rows' partial sums of a T-thread group into its first thread (T > 32:
+// one row a block); b alternates the shared buffer, so one barrier a call.
+template <unsigned T, unsigned R> __device__ __forceinline__ void rowSums(float (&v)[R], unsigned m, unsigned b) {
+    __shared__ float part[2][R][T > 32 ? T / 32 : 1];
 #pragma unroll
-    for (unsigned k = 0; k < N; k++) v[k] = ((const int4 *)r)[t + k * T];
-    float acc = 0.f;
+    for (unsigned r = 0; r < R; r++)
+        if (r < m) {
+            if (T <= 32) {
 #pragma unroll
-    for (unsigned k = 0; k < N; k++) {
-        unsigned j = t + k * T;
-        int4 a = ((const int4 *)xq)[j];
-        int d = __dp4a(v[k].x, a.x, 0);
-        d = __dp4a(v[k].y, a.y, d);
-        d = __dp4a(v[k].z, a.z, d);
-        d = __dp4a(v[k].w, a.w, d);
-        acc += __half2float(sc[j / 4]) * xs[j / 4] * (float)d;
+                for (int o = T == 32 ? 16 : T / 2; o > 0; o >>= 1) v[r] += __shfl_down_sync(0xffffffffu, v[r], o);
+            } else {
+                v[r] = warpSum(v[r]);
+                if ((threadIdx.x & 31) == 0) part[b][r][threadIdx.x / 32] = v[r];
+            }
+        }
+    if (T > 32) {
+        __syncthreads();
+        if (threadIdx.x < 32)
+#pragma unroll
+            for (unsigned r = 0; r < R; r++)
+                if (r < m) v[r] = warpSum(threadIdx.x < T / 32 ? part[b][r][threadIdx.x] : 0.f);
     }
-    acc = rowSum<T>(acc);
-    if (t == 0) y[row] = acc;
 }
 
-// int8 weights, a scale per 32 (gl 5), float activations (the fine class)
-template <unsigned C, unsigned T> __device__ __forceinline__ void mvsQ8G(const unsigned char *w, const float *x, float *y, unsigned rows) {
-    constexpr unsigned N = C / 16 / T;
-    constexpr size_t RB = (C + C / 16 + 15) & ~15u;
-    unsigned t = threadIdx.x % T, row = specRow<T>();
-    if (T <= 32 && row >= rows) return;
-    const unsigned char *r = w + row * RB;
-    const __half *sc = (const __half *)(r + C);
-    int4 v[N];
+// Each kernel takes n rows of x ([n][C]) into y ([n][rows]). A T-thread group loads RW
+// weight rows once, then takes R rows of x at a time (their loads in flight together, each
+// shared by the RW rows): part(i, a) sums x row i into a[RW], each as the one-row kernel
+// sums it. mvs: RW = 1, n = 1; mms (skinny rounds): RW and R by the registers they take.
+// L: 16-byte x loads a weight load.
+__host__ __device__ constexpr unsigned clampU(unsigned v, unsigned hi) { return v < 1 ? 1 : v > hi ? hi : v; }
+template <unsigned N> __host__ __device__ constexpr unsigned skinnyRW() { return clampU(8 / N, 4); }
+
+template <unsigned T, unsigned N, unsigned L, unsigned RW, class F> __device__ __forceinline__ void rowsOut(float *y, unsigned rows, unsigned row0, unsigned n, F part) {
+    constexpr unsigned R = clampU(32 / (N * L), RW > 2 ? 8 / RW : 4);
+    for (unsigned i0 = 0; i0 < n; i0 += R) {
+        float acc[R * RW];
 #pragma unroll
-    for (unsigned k = 0; k < N; k++) v[k] = ((const int4 *)r)[t + k * T];
-    float acc = 0.f;
+        for (unsigned r = 0; r < R; r++) {
+            float a[RW];
 #pragma unroll
-    for (unsigned k = 0; k < N; k++) {
-        unsigned j = t + k * T;
-        const float4 *xx = (const float4 *)x + 4 * j;
-        float part = dot4i8(v[k].x, xx[0]) + dot4i8(v[k].y, xx[1]) + dot4i8(v[k].z, xx[2]) + dot4i8(v[k].w, xx[3]);
-        acc += __half2float(sc[(j << 4) >> 5]) * part;
+            for (unsigned q = 0; q < RW; q++) a[q] = 0.f;
+            if (i0 + r < n) part(i0 + r, a);
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++) acc[r * RW + q] = a[q];
+        }
+        rowSums<T, R * RW>(acc, (n - i0) * RW, (i0 / R) & 1);
+        if (threadIdx.x % T == 0)
+#pragma unroll
+            for (unsigned r = 0; r < R; r++)
+#pragma unroll
+                for (unsigned q = 0; q < RW; q++)
+                    if (i0 + r < n && row0 + q < rows) y[(size_t)(i0 + r) * rows + row0 + q] = acc[r * RW + q];
     }
-    acc = rowSum<T>(acc);
-    if (t == 0) y[row] = acc;
+}
+
+// The group's first row (T > 32: a block's), and row q's index clamped to a real one.
+template <unsigned T, unsigned RW> __device__ __forceinline__ unsigned specRow0() { return specRow<T>() * RW; }
+__device__ __forceinline__ unsigned clampRow(unsigned r, unsigned rows) { return r < rows ? r : rows - 1; }
+
+// int8 weights (scale per 64) x int8 activations (dp4a)
+template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void mvsQ8Q8(const unsigned char *w, const signed char *xq, const float *xs, float *y, unsigned rows, unsigned n) {
+    constexpr unsigned N = C / 16 / T;
+    constexpr size_t RB = (C + C / 32 + 15) & ~15u;
+    unsigned t = threadIdx.x % T, row0 = specRow0<T, RW>();
+    if (T > 32 && row0 >= rows) return; // (T <= 32: rows clamped, no lane leaves a shuffle)
+    int4 v[RW][N];
+    float s[RW][N];
+#pragma unroll
+    for (unsigned q = 0; q < RW; q++) {
+        const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+        const __half *sc = (const __half *)(r + C);
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) v[q][k] = ((const int4 *)r)[t + k * T];
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) s[q][k] = __half2float(sc[(t + k * T) / 4]);
+    }
+    rowsOut<T, N, 1, RW>(y, rows, row0, n, [&](unsigned i, float(&acc)[RW]) {
+        const int4 *xi = (const int4 *)(xq + (size_t)i * C);
+        const float *si = xs + (size_t)i * (C / 64);
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) {
+            unsigned j = t + k * T;
+            int4 a = xi[j];
+            float sx = si[j / 4];
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++) {
+                int d = __dp4a(v[q][k].x, a.x, 0);
+                d = __dp4a(v[q][k].y, a.y, d);
+                d = __dp4a(v[q][k].z, a.z, d);
+                d = __dp4a(v[q][k].w, a.w, d);
+                acc[q] += s[q][k] * sx * (float)d;
+            }
+        }
+    });
+}
+
+// int8 weights, a scale per 32 (gl 5), float activations (the fine class); the weights as
+// floats once when they fit in registers
+template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void mvsQ8G(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned n) {
+    constexpr unsigned N = C / 16 / T;
+    constexpr bool F = RW * N <= 4;
+    constexpr size_t RB = (C + C / 16 + 15) & ~15u;
+    unsigned t = threadIdx.x % T, row0 = specRow0<T, RW>();
+    if (T > 32 && row0 >= rows) return;
+    int4 v[RW][N];
+    float s[RW][N];
+    float4 f[RW][F ? 4 * N : 1];
+#pragma unroll
+    for (unsigned q = 0; q < RW; q++) {
+        const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+        const __half *sc = (const __half *)(r + C);
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) v[q][k] = ((const int4 *)r)[t + k * T];
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) {
+            s[q][k] = __half2float(sc[((t + k * T) << 4) >> 5]);
+            if (F) {
+                f[q][4 * k] = i8f4(v[q][k].x), f[q][4 * k + 1] = i8f4(v[q][k].y);
+                f[q][4 * k + 2] = i8f4(v[q][k].z), f[q][4 * k + 3] = i8f4(v[q][k].w);
+            }
+        }
+    }
+    rowsOut<T, N, 4, RW>(y, rows, row0, n, [&](unsigned i, float(&acc)[RW]) {
+        const float4 *xi = (const float4 *)(x + (size_t)i * C);
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) {
+            const float4 *xx = xi + 4 * (t + k * T);
+            float4 x0 = xx[0], x1 = xx[1], x2 = xx[2], x3 = xx[3];
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++) {
+                float part = F ? dot4f(f[q][4 * k], x0) + dot4f(f[q][4 * k + 1], x1) + dot4f(f[q][4 * k + 2], x2) + dot4f(f[q][4 * k + 3], x3)
+                               : dot4i8(v[q][k].x, x0) + dot4i8(v[q][k].y, x1) + dot4i8(v[q][k].z, x2) + dot4i8(v[q][k].w, x3);
+                acc[q] += s[q][k] * part;
+            }
+        }
+    });
 }
 
 // bf16 weights, float activations
-template <unsigned C, unsigned T> __device__ __forceinline__ void mvsBf16(const void *w, const float *x, float *y, unsigned rows) {
+template <unsigned C, unsigned T, unsigned RW> __device__ __forceinline__ void mvsBf16(const void *w, const float *x, float *y, unsigned rows, unsigned n) {
     constexpr unsigned N = C / 8 / T;
-    unsigned t = threadIdx.x % T, row = specRow<T>();
-    if (T <= 32 && row >= rows) return;
-    const uint4 *r = (const uint4 *)((const unsigned short *)w + (size_t)row * C);
-    uint4 v[N];
+    unsigned t = threadIdx.x % T, row0 = specRow0<T, RW>();
+    if (T > 32 && row0 >= rows) return;
+    uint4 v[RW][N];
 #pragma unroll
-    for (unsigned k = 0; k < N; k++) v[k] = r[t + k * T];
-    float acc = 0.f;
+    for (unsigned q = 0; q < RW; q++) {
+        const uint4 *r = (const uint4 *)((const unsigned short *)w + (size_t)clampRow(row0 + q, rows) * C);
 #pragma unroll
-    for (unsigned k = 0; k < N; k++) {
-        unsigned j = t + k * T;
-        float4 a = ((const float4 *)x)[2 * j], b = ((const float4 *)x)[2 * j + 1];
-        acc += half2dot<BF16>(v[k].x, a.x, a.y) + half2dot<BF16>(v[k].y, a.z, a.w) +
-               half2dot<BF16>(v[k].z, b.x, b.y) + half2dot<BF16>(v[k].w, b.z, b.w);
+        for (unsigned k = 0; k < N; k++) v[q][k] = r[t + k * T];
     }
-    acc = rowSum<T>(acc);
-    if (t == 0) y[row] = acc;
+    rowsOut<T, N, 2, RW>(y, rows, row0, n, [&](unsigned i, float(&acc)[RW]) {
+        const float4 *xi = (const float4 *)(x + (size_t)i * C);
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) {
+            unsigned j = t + k * T;
+            float4 a = xi[2 * j], b = xi[2 * j + 1];
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++)
+                acc[q] += half2dot<BF16>(v[q][k].x, a.x, a.y) + half2dot<BF16>(v[q][k].y, a.z, a.w) +
+                          half2dot<BF16>(v[q][k].z, b.x, b.y) + half2dot<BF16>(v[q][k].w, b.z, b.w);
+        }
+    });
 }
 
-#define MVS_Q(C, T)                                                                                                         \
-    extern "C" __global__ void __launch_bounds__(256) mvs_q8q8_##C##_##T(const unsigned char *w, const signed char *xq,    \
-                                                                         const float *xs, float *y, unsigned rows) {       \
-        mvsQ8Q8<C, T>(w, xq, xs, y, rows);                                                                                  \
-    }                                                                                                                       \
+// mvs_<fmt>_<C>_<T>: one row of x; mms_<fmt>_<C>_<T>: n rows, RW weight rows a group.
+#define MVS_Q(C, T)                                                                                                       \
+    extern "C" __global__ void __launch_bounds__(256) mvs_q8q8_##C##_##T(const unsigned char *w, const signed char *xq,  \
+                                                                         const float *xs, float *y, unsigned rows) {     \
+        mvsQ8Q8<C, T, 1>(w, xq, xs, y, rows, 1);                                                                          \
+    }                                                                                                                     \
     extern "C" __global__ void __launch_bounds__(256) mvs_q8g_##C##_##T(const unsigned char *w, const float *x, float *y, \
-                                                                        unsigned rows) {                                    \
-        mvsQ8G<C, T>(w, x, y, rows);                                                                                        \
+                                                                        unsigned rows) {                                  \
+        mvsQ8G<C, T, 1>(w, x, y, rows, 1);                                                                                \
+    }                                                                                                                     \
+    extern "C" __global__ void __launch_bounds__(256) mms_q8q8_##C##_##T(const unsigned char *w, const signed char *xq,  \
+                                                                         const float *xs, float *y, unsigned rows,       \
+                                                                         unsigned n) {                                    \
+        mvsQ8Q8<C, T, 1>(w, xq, xs, y, rows, n);                                                                          \
+    }                                                                                                                     \
+    extern "C" __global__ void __launch_bounds__(256) mms_q8g_##C##_##T(const unsigned char *w, const float *x, float *y, \
+                                                                        unsigned rows, unsigned n) {                      \
+        mvsQ8G<C, T, skinnyRW<C / 16 / T>()>(w, x, y, rows, n);                                                           \
     }
-#define MVS_B(C, T)                                                                                                         \
-    extern "C" __global__ void __launch_bounds__(256) mvs_bf16_##C##_##T(const void *w, const float *x, float *y, unsigned rows) { \
-        mvsBf16<C, T>(w, x, y, rows);                                                                                       \
+#define MVS_B(C, T)                                                                                                       \
+    extern "C" __global__ void __launch_bounds__(256) mvs_bf16_##C##_##T(const void *w, const float *x, float *y,        \
+                                                                         unsigned rows) {                                 \
+        mvsBf16<C, T, 1>(w, x, y, rows, 1);                                                                               \
+    }                                                                                                                     \
+    extern "C" __global__ void __launch_bounds__(256) mms_bf16_##C##_##T(const void *w, const float *x, float *y,        \
+                                                                         unsigned rows, unsigned n) {                     \
+        mvsBf16<C, T, 1>(w, x, y, rows, n);                                                                               \
     }
 
 // Instances: descr.zig's widths x mv_spec.choices (a test checks the PTX has each).
