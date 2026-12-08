@@ -274,8 +274,8 @@ pub const Mtp = struct {
         self.head.?.setPool(pool);
         self.vocab = try vocabFor(io, gpa, path, model.cfg.vocab_size, tok);
         if (self.vocab) |v| try self.head.?.setVocab(v);
-        // 4-bit bitplane routed experts in RAM, in VRAM while drafting (mtp_x.zig), else
-        // 4-bit rows (ZINC_MTP_BF16=1: the mapped BF16 ones)
+        // 4-bit routed experts in RAM, and as bitplane rows for VRAM while drafting
+        // (mtp_x.zig; ZINC_MTP_BF16=1: the mapped BF16 ones)
         // (made once: later starts read them from ~/.zinc/cache/gpu)
         if (std.c.getenv("ZINC_MTP_BF16") == null) {
             const ck = &self.ckpt.?;
@@ -284,7 +284,8 @@ pub const Mtp = struct {
                 c.finish();
                 c.deinit();
             };
-            self.head.?.bitplaneExperts(cache) catch try self.head.?.quantizeExpertsCached(cache);
+            try self.head.?.quantizeExpertsCached(cache);
+            if (gpu != null) self.head.?.bitplaneExperts(cache) catch {};
         }
         if (gpu) |g| self.head.?.useGpu(g);
         self.drafter = try engine.spec.MtpDrafter.init(gpa, &self.head.?);

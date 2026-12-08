@@ -1,6 +1,6 @@
-//! The MTP head's routed experts as bitplane rows (Q4 gate_up and down, 128-weight groups):
-//! the AVX-512 kernels on the CPU, and in VRAM (one resident layer of the head's own
-//! XCache, ~0.4 GB) so a draft never waits on the CPU. Held while speculation drafts, given
+//! The MTP head's routed experts as bitplane rows (Q4 gate_up and down, 128-weight groups)
+//! in VRAM: one resident layer of the head's own XCache (~0.4 GB), so a draft never waits
+//! on the CPU. Held while speculation drafts, given
 //! back after a window of rounds with only Depth's probes (Hold).
 const std = @import("std");
 const bpx = @import("bpx.zig");
@@ -75,24 +75,45 @@ pub fn give(d: *Dev) void {
     x.deinit();
 }
 
-/// When to hold the experts in VRAM, shared by every slot's copy of the head: rounds that
-/// drafted, per window. Depth's probes alone are 1 round in 8.
+/// When to hold the experts in VRAM, shared by every slot's copy of the head: per window
+/// of rounds, the share that drafted (Depth's probes alone are 1 in 8) and a head entry's
+/// time in each state; held but not 5% faster: given back, not taken for `cool` windows.
 pub const Hold = struct {
     rounds: u32 = 0,
     drafted: u32 = 0,
+    ms: [2]f64 = .{ 0, 0 }, // a head entry's wall ms: on the CPU, held
+    at: [2]u64 = .{ 0, 0 }, // (wall ns, entries) at the window's start
+    cool: u32 = 0,
     pub const window = 128;
     pub const give_below = 0.2; // share of rounds that drafted
     pub const take_above = 0.3;
+    pub const cool_windows = 16;
 
     pub const Do = enum { keep, take, give };
 
-    pub fn round(h: *Hold, drafted: bool, held: bool) Do {
+    /// A round went by; wall_ns and entries: the head's running totals (Mtp.prof).
+    pub fn round(h: *Hold, drafted: bool, held: bool, wall_ns: u64, entries: u64) Do {
         h.rounds += 1;
         h.drafted += @intFromBool(drafted);
         if (h.rounds < window) return .keep;
         const share = @as(f64, @floatFromInt(h.drafted)) / window;
-        h.* = .{};
+        if (entries > h.at[1]) {
+            const v = @as(f64, @floatFromInt(wall_ns - h.at[0])) / 1e6 / @as(f64, @floatFromInt(entries - h.at[1]));
+            const m = &h.ms[@intFromBool(held)];
+            m.* = if (m.* == 0) v else m.* + 0.5 * (v - m.*);
+        }
+        h.rounds = 0;
+        h.drafted = 0;
+        h.at = .{ wall_ns, entries };
         if (held and share < give_below) return .give;
+        if (held and h.ms[0] > 0 and h.ms[1] > 0.95 * h.ms[0]) {
+            h.cool = cool_windows;
+            return .give;
+        }
+        if (!held and h.cool > 0) {
+            h.cool -= 1;
+            return .keep;
+        }
         if (!held and share > take_above) return .take;
         return .keep;
     }
@@ -106,17 +127,31 @@ pub fn room(gpu: *Gpu, need: u64) bool {
     return ok;
 }
 
-test "Hold: gives back when only probes draft, takes again once rounds draft" {
+test "Hold: gives back when only probes draft or when held is not faster" {
     var h: Hold = .{};
     var d: Hold.Do = .keep;
-    for (0..Hold.window) |i| d = h.round(i % 8 == 0, true);
+    var ns: u64 = 0;
+    var n: u64 = 0;
+    const W = struct {
+        fn run(hh: *Hold, every: usize, held: bool, ms: u64, t: *u64, e: *u64) Hold.Do {
+            var r: Hold.Do = .keep;
+            for (0..Hold.window) |i| {
+                t.* += ms * std.time.ns_per_ms;
+                e.* += 1;
+                r = hh.round(i % every == 0, held, t.*, e.*);
+            }
+            return r;
+        }
+    };
+    try std.testing.expectEqual(.give, W.run(&h, 8, true, 1, &ns, &n)); // probes only
+    try std.testing.expectEqual(.keep, W.run(&h, 8, false, 2, &ns, &n));
+    try std.testing.expectEqual(.take, W.run(&h, 2, false, 2, &ns, &n));
+    try std.testing.expectEqual(.keep, W.run(&h, 4, true, 1, &ns, &n)); // held, faster
+    // held but no faster: given back and left on the CPU for a while
+    d = W.run(&h, 2, true, 2, &ns, &n);
+    d = W.run(&h, 2, true, 3, &ns, &n);
     try std.testing.expectEqual(.give, d);
-    for (0..Hold.window) |i| d = h.round(i % 8 == 0, false);
-    try std.testing.expectEqual(.keep, d);
-    for (0..Hold.window) |i| d = h.round(i % 2 == 0, false);
-    try std.testing.expectEqual(.take, d);
-    for (0..Hold.window) |i| d = h.round(i % 4 == 0, true);
-    try std.testing.expectEqual(.keep, d);
+    try std.testing.expectEqual(.keep, W.run(&h, 2, false, 2, &ns, &n));
 }
 
 test "bitplane head experts: drafts close to the BF16 ones" {
@@ -145,7 +180,7 @@ test "bitplane head experts: drafts close to the BF16 ones" {
     for (&heads) |*h| h.* = try engine.Mtp.init(gpa, &base, &ck);
     defer for (&heads) |*h| h.deinit();
     try heads[1].bitplaneExperts(null);
-    try std.testing.expect(heads[1].decoder.layers[0].moe.bp != null);
+    heads[1].decoder.layers[0].moe.bp = heads[1].bp; // the rows on the CPU
     const W = heads[0].state.streams.len;
     const hid = try a.alloc(f32, W);
     var err: f64 = 0;
@@ -177,7 +212,8 @@ test "bitplane head experts: drafts close to the BF16 ones" {
     try std.testing.expectEqual(0, h.state.step_prof.moe); // no CPU experts
     try h.truncate(0);
     h.giveExperts();
-    try std.testing.expect(!h.expertsHeld());
+    try std.testing.expect(!h.expertsHeld() and h.decoder.layers[0].moe.bp == null);
+    h.decoder.layers[0].moe.bp = h.bp; // the same rows on the CPU
     const off = try h.draftLogits(hid, t, 0);
     try std.testing.expect(h.state.step_prof.moe > 0); // the CPU's rows ran
     err = 0;

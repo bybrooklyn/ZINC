@@ -29,9 +29,11 @@ pub const Mtp = struct {
     /// logits index into it. null: the whole vocabulary (the main model's lm_head).
     vocab: ?[]const u32 = null,
     main_head: Mat,
-    /// The routed experts as bitplane rows (bitplaneExperts; mtp_x.zig), and when to hold
-    /// them in VRAM; slots' copies share both (the base head owns them).
+    /// The routed experts as bitplane rows for VRAM (bitplaneExperts; mtp_x.zig), and when
+    /// to hold them there; slots' copies share both (the base head owns them). moe.bp is
+    /// set only while held: on the CPU the 4-bit qmat rows are faster in the device step.
     bp_bytes: ?[]align(64) u8 = null,
+    bp: ?@import("bpx.zig").Layer = null,
     hold: ?*mtp_x.Hold = null,
 
     /// The main model's embedding and head weights and both checkpoints must outlive Mtp.
@@ -91,34 +93,25 @@ pub const Mtp = struct {
         }
         if (std.c.getenv("ZINC_MTP_HOST") != null or self.dev != null) return;
         if (gpu.find(self.fc_embedding) == null or gpu.find(self.fc_hidden) == null or !engine.devstep.allResident(gpu, &self.decoder)) return;
-        // (not the main model's expert cache plan: the head's experts are its own)
-        const m = &self.decoder.layers[0].moe;
-        const bp = m.bp;
-        m.bp = null;
-        const d = engine.devstep.Dev.init(self.state.allocator, gpu, &self.decoder) catch {
-            m.bp = bp;
-            return;
-        };
-        m.bp = bp;
+        // (moe.bp is null here: not the main model's expert cache plan)
+        const d = engine.devstep.Dev.init(self.state.allocator, gpu, &self.decoder) catch return;
         d.want_streams = true; // chained drafts read them
         d.bank = @import("round_dev.zig").head_bank;
         self.dev = d;
-        if (bp == null) return;
+        if (self.bp == null) return;
         self.hold = self.state.allocator.create(mtp_x.Hold) catch return;
         self.hold.?.* = .{};
         const planned = if (engine.placement.current) |p| p.vram == null or p.mtp_x else true;
         if (planned and std.c.getenv("ZINC_MTP_XHOST") == null) self.takeExperts();
     }
 
-    /// The routed experts as bitplane rows in RAM (the AVX-512 kernels; in VRAM with the
-    /// device step), instead of the BF16 ones; made once through the cache. Before useGpu.
+    /// The routed experts as bitplane rows, for VRAM; made once through the cache. Before useGpu.
     pub fn bitplaneExperts(self: *Mtp, cache: ?*trunk_cache.Cache) !void {
         const c = &self.decoder.cfg;
-        const m = &self.decoder.layers[0].moe;
-        if (m.bp != null) return;
-        const bytes = try mtp_x.build(self.state.allocator, self.state.pool, m, c, cache);
+        if (self.bp != null) return;
+        const bytes = try mtp_x.build(self.state.allocator, self.state.pool, &self.decoder.layers[0].moe, c, cache);
         errdefer self.state.allocator.free(bytes);
-        m.bp = try @import("bpx.zig").layerAt(self.decoder.arena.allocator(), bytes, mtp_x.layout(c), 0, null);
+        self.bp = try @import("bpx.zig").layerAt(self.decoder.arena.allocator(), bytes, mtp_x.layout(c), 0, null);
         self.bp_bytes = bytes;
     }
 
@@ -129,20 +122,22 @@ pub const Mtp = struct {
     /// The experts into VRAM if there is room (else asked for: the cache shrinks); between steps.
     pub fn takeExperts(self: *Mtp) void {
         const d = self.dev orelse return;
-        const bp = self.decoder.layers[0].moe.bp orelse return;
+        const bp = self.bp orelse return;
         if (d.xc != null or !mtp_x.room(d.gpu, mtp_x.gpuBytes(&self.decoder.cfg))) return;
-        mtp_x.take(self.state.allocator, d, bp, &self.decoder.cfg) catch {};
+        mtp_x.take(self.state.allocator, d, bp, &self.decoder.cfg) catch return;
+        self.decoder.layers[0].moe.bp = bp; // (the device step's resident path needs it)
     }
 
     pub fn giveExperts(self: *Mtp) void {
         if (self.dev) |d| mtp_x.give(d);
+        self.decoder.layers[0].moe.bp = null;
         engine.placement.mtp_want.store(0, .monotonic);
     }
 
     /// After each speculative round (drafted: it had drafts): hold or give back the experts.
     pub fn roundDone(self: *Mtp, drafted: bool) void {
         const h = self.hold orelse return;
-        switch (h.round(drafted, self.expertsHeld())) {
+        switch (h.round(drafted, self.expertsHeld(), self.prof.wall_ns, self.prof.entries)) {
             .keep => if (engine.placement.mtp_want.load(.monotonic) > 0) self.takeExperts(), // waiting for room
             .take => self.takeExperts(),
             .give => self.giveExperts(),

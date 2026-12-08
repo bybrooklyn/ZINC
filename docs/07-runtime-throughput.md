@@ -81,13 +81,15 @@ With zero cache, 443 MB of expert weights must cross a 70 GB/s bus: **93 tok/s i
 
 ## MTP drafts (2026-12-07)
 
-A draft costs the head's one layer plus its lm_head. Built since: the lm_head covers only a 32K draft vocabulary (`<head>.vocab`, made from token counts plus the added tokens; `ZINC_DRAFT_VOCAB=N`, `0` for the whole vocabulary; verification is unchanged, so output is exact), and the head's routed experts are 4-bit bitplane rows that live in VRAM while drafting (`mtp_x.zig`; the plan reserves 0.39 GiB when it fits, given back after 128 rounds with only Depth's probes drafting; `ZINC_MTP_XHOST=1` keeps them on the CPU). `zn bench mtp` (random weights, 3070 Ti, measured while another zn held the GPU):
+A draft costs the head's one layer plus its lm_head. Built since: the lm_head covers only a 32K draft vocabulary (`<head>.vocab`, made from token counts plus the added tokens; `ZINC_DRAFT_VOCAB=N`, `0` for the whole vocabulary; verification is unchanged, so output is exact), and the head's routed experts can live in VRAM as 4-bit bitplane rows while drafting (`mtp_x.zig`; the plan reserves 0.39 GiB when it fits after the attention mirror, i.e. at 16 GB, not at 8 GB; given back after 128 rounds with only Depth's probes drafting, or when held is not 5% faster per head entry than the CPU's 4-bit rows; `ZINC_MTP_XHOST=1` keeps them on the CPU). `zn bench mtp` (random weights, 3070 Ti, two runs while other agents kept the GPU ~70% busy, so noisy):
 
 | | a draft | a feed (cut back + entry) |
 |---|---|---|
-| before: 4-bit qmat experts on the CPU, full lm_head | ~1.9 ms | ~1.0 ms |
-| 32K vocabulary, bitplane experts on the CPU (8 GB plan) | 0.67 ms | 0.61 ms |
-| 32K vocabulary, experts in VRAM (16 GB plan) | 0.60 ms | 0.47 ms |
+| before: 4-bit experts on the CPU, full lm_head | 1.71-3.02 ms | 0.85-1.66 ms |
+| 32K vocabulary, 4-bit experts on the CPU | 0.66-0.76 ms | 0.56-0.69 ms |
+| 32K vocabulary, experts in VRAM | 0.58-0.69 ms (1.20 in one loaded run) | 0.47-0.76 ms |
+
+The vocabulary saves ~1.0 ms a draft (the int8 lm_head's 0.5 GB read). Once it is small, the CPU's 8 experts cost ~0.27 ms and VRAM saves one round trip and ~0.1 ms: worth its 0.39 GiB only when VRAM is spare, hence the measured hold.
 
 Modelled tok/s (spec_cost, constant acceptance p, best depth; plain step 18.9 ms at 8 GB, 14.4 ms at 16 GB from 70% expert uses in VRAM, same trunk):
 

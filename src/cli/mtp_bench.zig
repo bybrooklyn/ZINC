@@ -82,7 +82,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     for (toks) |*t| t.* = rnd.uintLessThan(u32, @intCast(V));
     if (small) {
         dev_head.giveExperts();
-        try measure(out, &dev_head, "device step, bitplane experts (CPU), 32K draft vocabulary", hid, toks);
+        try measure(out, &dev_head, "device step, BF16 experts (CPU), 32K draft vocabulary", hid, toks);
         dev_head.takeExperts();
         if (dev_head.expertsHeld()) {
             try measure(out, &dev_head, "device step, experts in VRAM, 32K draft vocabulary", hid, toks);
@@ -107,7 +107,6 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     try out.print("32K draft vocabulary: its logits within {d:.4} of the full head's\n", .{err});
     try measure(out, &dev_head, "device step, 4-bit experts, 32K draft vocabulary", hid, toks);
     try dev_head.bitplaneExperts(null);
-    try measure(out, &dev_head, "device step, bitplane experts (CPU), 32K draft vocabulary", hid, toks);
     dev_head.takeExperts();
     if (dev_head.expertsHeld()) {
         try measure(out, &dev_head, "device step, experts in VRAM, 32K draft vocabulary", hid, toks);
