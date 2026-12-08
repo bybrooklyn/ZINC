@@ -1,10 +1,3 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/zinc-wordmark-dark.svg">
-    <img src="assets/logo/zinc-wordmark-light.svg" alt="ZInC, zig inference core" width="360">
-  </picture>
-</p>
-
 # ZInC (Zig INference Core)
 
 A from-scratch inference engine for [`Qwen4-35B-A3B`](https://huggingface.co/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED) (35B MoE, 3B active) on a consumer PC. One `zn` binary, written in Zig, C and CUDA, with a chat UI built in.
