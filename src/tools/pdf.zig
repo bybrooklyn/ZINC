@@ -7,16 +7,19 @@ const zipr = @import("zipr.zig");
 const max_stream = 64 << 20;
 const max_total = 256 << 20; // all streams of one file, inflated
 const max_cmap = 1 << 18; // entries one ToUnicode map writes
+const max_cmap_file = 1 << 20; // and all of a file's maps
 const max_content = 64 << 20; // content stream bytes parsed per file
 const Obj = struct { dict: []const u8, stream: ?[]const u8 = null };
 const CMap = struct { width: usize = 1, map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty };
+/// Font dicts read and ToUnicode maps parsed (by object number), entries written so far.
+const Fonts = struct { read: std.AutoHashMapUnmanaged(u32, void) = .empty, maps: std.AutoHashMapUnmanaged(u32, *CMap) = .empty, work: usize = 0 };
 
 pub fn text(a: std.mem.Allocator, data: []const u8) ![]const u8 {
     var objs: std.AutoHashMapUnmanaged(u32, Obj) = .empty;
     try readObjects(a, data, &objs);
     // fonts by resource name -> their ToUnicode map
     var cmaps: std.StringHashMapUnmanaged(*CMap) = .empty;
-    var fonts: std.AutoHashMapUnmanaged(u32, void) = .empty; // font dicts read (by number)
+    var fonts: Fonts = .{};
     var it = objs.iterator();
     while (it.next()) |kv| try fontNames(a, &objs, kv.value_ptr.dict, &cmaps, &fonts);
     var out: std.ArrayList(u8) = .empty;
@@ -97,8 +100,9 @@ fn objStream(dict: []const u8, s: []const u8, objs: *std.AutoHashMapUnmanaged(u3
     var tok = std.mem.tokenizeAny(u8, s[0..first], " \r\n\t");
     var nums: std.ArrayList([2]usize) = .empty;
     for (0..n) |_| {
-        const num = std.fmt.parseInt(usize, tok.next() orelse break, 10) catch break;
+        const num = std.fmt.parseInt(u32, tok.next() orelse break, 10) catch break;
         const off = std.fmt.parseInt(usize, tok.next() orelse break, 10) catch break;
+        if (off > s.len - first) break; // first + off below cannot overflow
         try nums.append(a, .{ num, off });
     }
     for (nums.items, 0..) |x, k| {
@@ -162,7 +166,7 @@ fn kids(a: std.mem.Allocator, objs: *std.AutoHashMapUnmanaged(u32, Obj), n: u32,
 }
 
 /// "/Font << /F1 5 0 R ... >>" (or "/Font 9 0 R"): each name's ToUnicode map.
-fn fontNames(a: std.mem.Allocator, objs: *std.AutoHashMapUnmanaged(u32, Obj), d: []const u8, cmaps: *std.StringHashMapUnmanaged(*CMap), fonts: *std.AutoHashMapUnmanaged(u32, void)) !void {
+fn fontNames(a: std.mem.Allocator, objs: *std.AutoHashMapUnmanaged(u32, Obj), d: []const u8, cmaps: *std.StringHashMapUnmanaged(*CMap), fonts: *Fonts) !void {
     var i: usize = 0;
     while (std.mem.indexOfPos(u8, d, i, "/Font")) |at| {
         i = at + 5;
@@ -171,7 +175,7 @@ fn fontNames(a: std.mem.Allocator, objs: *std.AutoHashMapUnmanaged(u32, Obj), d:
             var one: std.ArrayList(u32) = .empty;
             try parseRefs(a, rest, &one, false);
             if (one.items.len == 0) continue;
-            if ((try fonts.getOrPut(a, one.items[0])).found_existing) continue; // read once
+            if ((try fonts.read.getOrPut(a, one.items[0])).found_existing) continue; // read once
             rest = std.mem.trimStart(u8, (objs.get(one.items[0]) orelse continue).dict, " \r\n\t");
             if (!std.mem.startsWith(u8, rest, "<<")) continue;
         }
@@ -188,10 +192,20 @@ fn fontNames(a: std.mem.Allocator, objs: *std.AutoHashMapUnmanaged(u32, Obj), d:
             var r: std.ArrayList(u32) = .empty;
             try parseRefs(a, f[tu + 10 ..], &r, false);
             if (r.items.len == 0) continue;
-            const s = (objs.get(r.items[0]) orelse continue).stream orelse continue;
-            const m = try a.create(CMap);
-            m.* = try parseCMap(a, s);
-            try cmaps.put(a, name[1..], m);
+            // one map named by many fonts was parsed for each name
+            const got = try fonts.maps.getOrPut(a, r.items[0]);
+            if (!got.found_existing) {
+                const s = (objs.get(r.items[0]) orelse {
+                    _ = fonts.maps.remove(r.items[0]);
+                    continue;
+                }).stream orelse {
+                    _ = fonts.maps.remove(r.items[0]);
+                    continue;
+                };
+                got.value_ptr.* = try a.create(CMap);
+                got.value_ptr.*.* = try parseCMap(a, s, &fonts.work);
+            }
+            try cmaps.put(a, name[1..], got.value_ptr.*);
         }
     }
 }
@@ -224,7 +238,7 @@ fn utf16(a: std.mem.Allocator, b: []const u8) ![]const u8 {
     return std.unicode.utf16LeToUtf8Alloc(a, u.items) catch "";
 }
 
-fn parseCMap(a: std.mem.Allocator, s: []const u8) !CMap {
+fn parseCMap(a: std.mem.Allocator, s: []const u8, file_work: *usize) !CMap {
     var m: CMap = .{};
     if (std.mem.indexOf(u8, s, "begincodespacerange")) |at| {
         const lt = std.mem.indexOfScalarPos(u8, s, at, '<') orelse 0;
@@ -235,7 +249,9 @@ fn parseCMap(a: std.mem.Allocator, s: []const u8) !CMap {
     var i: usize = 0;
     var mode: enum { none, char, range } = .none;
     var work: usize = 0; // entries written: ranges of 65536 repeated were a hang
-    while (i < s.len and work < max_cmap) : (i += 1) {
+    defer file_work.* += work;
+    const cap = @min(max_cmap, max_cmap_file -| file_work.*);
+    while (i < s.len and work < cap) : (i += 1) {
         if (std.mem.startsWith(u8, s[i..], "beginbfchar")) mode = .char else if (std.mem.startsWith(u8, s[i..], "beginbfrange")) mode = .range else if (std.mem.startsWith(u8, s[i..], "endbf")) {
             mode = .none;
             hexes.clearRetainingCapacity();
@@ -272,7 +288,7 @@ fn parseCMap(a: std.mem.Allocator, s: []const u8) !CMap {
             const hi = code(try hexVal(a, hexes.items[1]));
             var dst = try hexVal(a, hexes.items[2]);
             var k: u32 = 0;
-            while (@as(u64, lo) + k <= hi and k < 65536 and work < max_cmap) : ({
+            while (@as(u64, lo) + k <= hi and k < 65536 and work < cap) : ({
                 k += 1;
                 work += 1;
             }) {
@@ -452,8 +468,24 @@ test "hostile PDFs: cut and mutated copies never crash" {
         for (0..r.uintLessThan(usize, 8)) |_| buf[r.uintLessThan(usize, buf.len)] = r.int(u8);
         _ = text(a, buf) catch {};
     }
+    // object-stream numbers past u32 and offsets past usize
+    _ = try text(a, "1 0 obj << /Type /ObjStm /N 2 /First 50 >> stream\n99999999999 0 18446744073709551615 5 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nendstream endobj");
     // a page tree that lists itself
     _ = try text(a, "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj 2 0 obj << /Kids [2 0 R 2 0 R] >> endobj");
+}
+
+test "hostile PDFs: one big CMap named by many fonts is parsed once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var doc: std.ArrayList(u8) = .empty;
+    try doc.appendSlice(a, "9 0 obj << /ToUnicode 8 0 R >> endobj 8 0 obj << >> stream\nbeginbfrange\n");
+    try doc.appendSlice(a, try rep(a, "<0000> <ffff> <0041>\n", 4));
+    try doc.appendSlice(a, "endbfrange\nendstream endobj 7 0 obj << /Font << ");
+    for (0..60) |k| try doc.print(a, "/F{d} 9 0 R ", .{k});
+    try doc.appendSlice(a, ">> >> endobj");
+    _ = try text(a, doc.items);
+    try std.testing.expect(arena.queryCapacity() < 256 << 20); // was 2.5 GiB
 }
 
 fn rep(a: std.mem.Allocator, s: []const u8, n: usize) ![]const u8 {
@@ -473,7 +505,8 @@ test "hostile PDFs finish in linear time (a fetched page holds the model)" {
     _ = try text(a, try rep(a, "1 0 obj stream ", 60_000));
     // a CMap of many full-width ranges: 65536 entries each
     const cm = try rep(a, "<0000> <ffff> <0041>\n", 4000);
-    const m = try parseCMap(a, try std.mem.concat(a, u8, &.{ "beginbfrange\n", cm, "endbfrange" }));
+    var w: usize = 0;
+    const m = try parseCMap(a, try std.mem.concat(a, u8, &.{ "beginbfrange\n", cm, "endbfrange" }), &w);
     try std.testing.expect(m.map.count() <= 65536);
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     try std.testing.expect(ts.sec - t0 < 4);
