@@ -213,6 +213,14 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const ahead = st.pf_ahead;
     // (leaving the expert ring its least: fewer K/V slots, not CPU experts)
     const leave = if (xpf.Opts.fromEnv()) |o| (if (@min(tokens.len, per) >= o.min_tokens and !d.xpf_off) streamBytes(c, @min(tokens.len, per)) else 0) else 0;
+    // decode's expert cache (serve) gives back what attention's K/V and the ring want
+    if (hal.oom_hook) |h| if (tokens.len >= 1024) {
+        var n_attn: usize = 0;
+        for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
+        const want = PfAttn.slotBytes(c, n_attn, n_attn, st.pos + tokens.len + ahead, @min(tokens.len, per)) + (300 << 20) + leave;
+        const free = gpu.freeVram();
+        if (want > free) _ = h(want - free);
+    };
     const pfa = if (st.kv_f32 or st.kv_codec != .bf16 or tokens.len + ahead < PfAttn.min_tokens) null else PfAttn.take(&d.pfa, st.allocator, gpu, c, st, st.layers, st.pos, st.pos + tokens.len + ahead, @min(tokens.len, per), leave) catch null;
     // kept for the prompt's next slice, else its VRAM back to decode
     defer if (ahead == 0 or pfa == null) dropKept(st);
@@ -338,7 +346,11 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         st.streams = own;
         st.pos = p0 + n;
         done += n;
-        if (st.chunk_hook) |h| try h.f(h.ctx);
+        if (st.chunk_hook) |h| { // (other streams may step meanwhile: mm_bf16's sums for them)
+            gpu.bf_tc = false;
+            defer gpu.bf_tc = true;
+            try h.f(h.ctx);
+        }
     }
     const t_fin = ttft.now();
     defer ttft.add(.finish, t_fin);
@@ -512,7 +524,9 @@ fn chunkFor(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize
     var n_attn: usize = 0;
     for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
     const held = if (d.pfa) |x| PfAttn.slotBytes(c, x.slots, n_attn, x.cap, x.n_cap) else 0;
-    const free = d.gpu.freeVram() + d.pf.cap * buf + held;
+    // (with decode's expert cache: what it gives back on a refusal, hal.oom_hook)
+    const cache = if (hal.oom_hook != null) if (@import("xadapt.zig").active) |a| a.x.heldBytes() else 0 else 0;
+    const free = d.gpu.freeVram() + d.pf.cap * buf + held + cache;
     for ([_]usize{ 4096, 3072, 2048, 1536, 1024, 768 }) |cand| {
         // attention at its least (a slot of K/V: layers take turns sending theirs up)
         const kv = PfAttn.slotBytes(c, 1, n_attn, st.pos + n_tok + st.pf_ahead, cand);
