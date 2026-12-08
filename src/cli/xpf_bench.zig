@@ -1,8 +1,8 @@
 //! `zn bench experts --prefill-gpu`: prefill's streamed experts (engine/xpf.zig) without a
 //! model. 4 random layers in the real shapes and the file layout (~1.4 GB of RAM) stand in
-//! for 40; tokens route to 8 of 256 experts. First the experts alone at 512 tokens (copies,
+//! for 40; tokens route to 8 of 256 experts. First the experts alone at ZINC_XPF_BENCH_N (copies,
 //! kernels, both pipelined; pinned in place and through the pinned ring), then whole chunks
-//! with a host sleep standing in for the trunk, against the CPU's batched kernels.
+//! with a host sleep standing in for the trunk at N/4, N/2 and N, against the CPU's kernels.
 const std = @import("std");
 const bpx = @import("../engine/bpx.zig");
 const moe = @import("../engine/moe.zig");
@@ -87,18 +87,18 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
         try out.print("    a layer: copy {d:.2} ms ({d:.1} GB/s), kernels {d:.2} ms, pipelined {d:.2} ms (overlap {d:.0}%, {s}-bound): ~{d:.0} tok/s for the experts alone\n", .{ copy, layer_mb / copy, compute, both, 100 * std.math.clamp(overlap, 0, 1), if (copy > compute) "copy" else "compute", @as(f64, @floatFromInt(N)) / (both * L / 1e3) });
         try out.flush();
     }
-    if (N == 512) try sweep(&r, rnd, out); // (its sizes are 512's)
+    try sweep(&r, rnd, out);
     return 0;
 }
 
 /// Whole chunks, tok/s: a host sleep for the trunk (ZINC_XPF_BENCH_TRUNK ms a layer at 512
-/// tokens, default 35, in proportion below), then the experts.
+/// tokens, default 3: a GDN layer's ~12 at 2048, in proportion below), then the experts.
 fn sweep(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
-    const t512: f64 = if (std.c.getenv("ZINC_XPF_BENCH_TRUNK")) |v| std.fmt.parseFloat(f64, std.mem.span(v)) catch 35 else 35;
+    const t512: f64 = if (std.c.getenv("ZINC_XPF_BENCH_TRUNK")) |v| std.fmt.parseFloat(f64, std.mem.span(v)) catch 3 else 3;
     try out.print("  chunks, tok/s, with a {d:.0} ms trunk a layer at 512 tokens (a host sleep, in proportion):\n", .{t512});
-    try out.writeAll("    tokens  CPU only       GPU  GPU+CPU 0.25  GPU+CPU 0.5  GPU, a layer's ring\n");
-    const cfgs = [_]struct { cpu: f32, mb: ?u64 }{ .{ .cpu = 0, .mb = null }, .{ .cpu = 0.25, .mb = null }, .{ .cpu = 0.5, .mb = null }, .{ .cpu = 0, .mb = 420 } };
-    for ([_]usize{ 128, 256, 512 }) |n| {
+    try out.writeAll("    tokens  CPU only       GPU  GPU+CPU 1/8  GPU+CPU 1/4  GPU+CPU 1/2\n");
+    const shares = [_]f32{ 0, 0.125, 0.25, 0.5 };
+    for ([_]usize{ N / 4, N / 2, N }) |n| {
         const b = try chunk(r.gpa, rnd, n);
         const trunk = t512 * @as(f64, @floatFromInt(n)) / 512;
         var t0 = Gpu.now();
@@ -107,10 +107,9 @@ fn sweep(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
             r.cpu.run(r.pool, r.layers[li].?, &b, 0, E);
         }
         try out.print("    {d:>6} {d:>9.0}", .{ n, tps(n, ms(t0)) });
-        for (cfgs) |cf| {
+        for (shares) |share| {
             var o = xpf.Opts.fromEnv() orelse xpf.Opts{};
-            o.cpu = cf.cpu;
-            if (cf.mb) |mb| o.mb = mb;
+            o.cpu = share;
             const x = try xpf.XPf.init(r.gpa, r.gpu, r.io, &r.layers, E, H, I, K, N, o) orelse {
                 _ = try refused(out);
                 return;
@@ -120,7 +119,6 @@ fn sweep(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
             t0 = Gpu.now();
             const t = try chunkMs(r, x, &b, n, trunk);
             try out.print(" {d:>9.0}    ", .{tps(n, t)});
-            if (cf.mb != null) try out.print(" (R={d})", .{x.R});
         }
         try out.writeAll("\n");
         try out.flush();

@@ -613,7 +613,7 @@ test "gdnRun gives the same outputs and state chunkwise as with ZINC_GDN_SEQ" {
     for (s[0], s[1]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4 * (1 + @abs(x)));
 }
 
-test "ZINC_GDN_BENCH=1: time the prefill GDN kernels at 512 tokens, 32 heads" {
+test "ZINC_GDN_BENCH=1: time the prefill GDN kernels at 512, 2048 and 4096 tokens, 32 heads" {
     if (std.c.getenv("ZINC_GDN_BENCH") == null) return error.SkipZigTest;
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
@@ -621,17 +621,19 @@ test "ZINC_GDN_BENCH=1: time the prefill GDN kernels at 512 tokens, 32 heads" {
     defer arena.deinit();
     const a = arena.allocator();
     var prng = std.Random.DefaultPrng.init(0xbe4c);
-    const g = try GdnIn.init(a, prng.random(), 512, 32, .plain);
-    const o = try a.alloc(f32, 512 * 32 * GdnIn.dk);
-    const s = try a.alloc(f32, g.s0.len);
-    // the best of several tries, taken in turn (a desktop GPU changes its clocks)
-    var seq: f64 = 1e9;
-    var chunked: f64 = 1e9;
-    for (0..5) |_| {
-        seq = @min(seq, try g.run(gpu, false, 50, o, s));
-        chunked = @min(chunked, try g.run(gpu, true, 50, o, s));
+    for ([_]usize{ 512, 2048, 4096 }) |n| {
+        const g = try GdnIn.init(a, prng.random(), n, 32, .plain);
+        const o = try a.alloc(f32, n * 32 * GdnIn.dk);
+        const s = try a.alloc(f32, g.s0.len);
+        // the best of several tries, taken in turn (a desktop GPU changes its clocks)
+        var seq: f64 = 1e9;
+        var chunked: f64 = 1e9;
+        for (0..5) |_| {
+            seq = @min(seq, try g.run(gpu, false, 50, o, s));
+            chunked = @min(chunked, try g.run(gpu, true, 50, o, s));
+        }
+        std.debug.print("GDN prefill {d} tokens x 32 heads: token by token {d:.3} ms, chunkwise {d:.3} ms\n", .{ n, seq, chunked });
     }
-    std.debug.print("GDN prefill 512 tokens x 32 heads: token by token {d:.3} ms, chunkwise {d:.3} ms\n", .{ seq, chunked });
 }
 
 test "decode GDN head kernels for dk 128 (one pass, norms folded in) match the general one" {
