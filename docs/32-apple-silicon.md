@@ -199,8 +199,9 @@ For scale: 46-49 tok/s measured on the Linux box (8 GB 3070 Ti + DDR5) with the 
 
 ### Test checklist (on the device)
 
-- [ ] `zig build test --summary all`: includes `kern_test` on the real CPU (expect the
-  `i8mm` table on an M4) and the HAL signature test. GPU tests skip unless `ZINC_METAL=1`.
+- [ ] `zig build test-all --summary all`: includes `kern_test` on the real CPU (expect the
+  `i8mm` table on an M4) and the HAL signature test. The Metal tier is
+  `ZINC_METAL=1 zig build test-gpu` (a test that needs an unported kernel skips).
 - [ ] `ZINC_KERN_LIST=1 zig build test -Dtest-filter="active table"` prints `kern: i8mm`,
   `dot`, `neon`, `scalar`.
 - [ ] `zn doctor`: the Machine section shows the M4, `i8mm`, the memory pressure, the Metal
@@ -223,8 +224,9 @@ is installed but not its Metal toolchain, which nothing needs. All numbers **mea
 It is fanless and had 5-13 of background load (mediaanalysisd, suggestd): the same bench run
 again, or in another order, moves 20-30%, so the tables give the best of several runs.
 
-- **Tests:** `zig build test` 711 pass, 143 skip; `ZINC_METAL=1` 725 pass, 129 skip (a test
-  that needs an unported kernel skips). Tables found: i8mm, dot, neon, scalar.
+- **Tests** (before the test tiers, every test in one run): 711 pass, 143 skip; `ZINC_METAL=1`
+  725 pass, 129 skip (a test that needs an unported kernel skips); `ZINC_ISA=neon` and `dot`
+  pass too. Tables found: i8mm, dot, neon, scalar.
 - **Metal:** working set 11.8 GiB (not 10.7), largest buffer 8.9 GiB. `zn metal-check`: 36 of
   36 PASS, every MSL kernel but the empty `k_spin` (`k_mx` bit-exact in all formats; the
   hyper-connection and GDN kernels against `hyper.zig` and `gdn.core`). With `ZINC_METAL=1` the tiny
