@@ -9,6 +9,7 @@ const spec = engine.spec;
 const batch = @import("../engine/batch.zig");
 const batch_dev = @import("../engine/batch_dev.zig");
 const Snapshot = @import("../engine/snapshot.zig").Snapshot;
+const gdn_round = @import("../engine/gdn_round.zig");
 const sampler = @import("../tok/sampler.zig");
 const lane = @import("lane.zig");
 const Ticket = lane.Ticket;
@@ -26,6 +27,7 @@ pub const Round = struct {
     logits: []f32, // a round alone: [2 (cap + 1)][vocab]
     rows: []f32, // its final streams, for a stream-fed drafter
     snap: ?Snapshot = null, // the host's cut back
+    gdn_rd: ?gdn_round.Round = null, // the host round through GDN (no copies)
     rate: f32 = 1, // the gate (Session.Gate)
     paused: u32 = 0,
     t0: u64 = 0, // a round alone: its start, its drafts' time
@@ -56,6 +58,7 @@ pub const Round = struct {
 
     pub fn deinit(r: *Round, gpa: std.mem.Allocator) void {
         if (r.snap) |*sn| sn.deinit();
+        if (r.gdn_rd) |*g| g.deinit();
         gpa.free(r.toks.ptr[0..words(r.cap)]);
         gpa.free(r.logits.ptr[0 .. r.logits.len + r.rows.len]);
         gpa.destroy(r);
@@ -252,10 +255,14 @@ fn onHost(s: *Scheduler, ts: []*Ticket) void {
         o += r.len;
     }
     const fed = streamFed(ts);
+    defer for (items[0..ts.len]) |it| {
+        it.st.gdn_round = null;
+    };
     batch.round(m, &s.sc, items[0..ts.len], s.logits[0 .. o * V], if (fed) s.rows[0 .. o * W] else null) catch |e| {
         for (ts) |t| s.fail(t, e);
         return;
     };
+    for (items[0..ts.len]) |it| it.st.gdn_round = null; // a replay in finish runs plainly
     for (ts) |t| {
         const r = t.rd.?;
         r.lg = s.logits[r.o * V ..][0 .. r.len * V];
@@ -266,8 +273,9 @@ fn onHost(s: *Scheduler, ts: []*Ticket) void {
 }
 
 fn saveHost(s: *Scheduler, r: *Round, st: *engine.State) !void {
-    if (r.snap == null) r.snap = try Snapshot.init(s.gpa, st);
+    if (r.snap == null) r.snap = try Snapshot.initGdn(s.gpa, st, gdn_round.old());
     try r.snap.?.save(st);
+    if (!r.snap.?.gdn) try gdn_round.beginChain(&r.gdn_rd, s.gpa, s.model, st, r.len);
 }
 
 fn streamFed(ts: []const *Ticket) bool {
@@ -319,6 +327,7 @@ fn hostRound(s: *Scheduler, t: *Ticket) !void {
     const r = t.rd.?;
     const st = &s.sessionOf(t.slot).st;
     if (r.len > 1) try saveHost(s, r, st);
+    defer st.gdn_round = null;
     const fed = streamFed(&.{t});
     try m.decodeBatchStreams(st, r.toks[0..r.len], r.logits[0 .. r.len * V], if (fed) r.rows[0 .. r.len * W] else null);
     r.lg = r.logits[0 .. r.len * V];
@@ -401,7 +410,7 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         } else if (consumed < r.len) {
             try r.snap.?.restore(st);
             try m.decodeBatch(st, path[0..consumed], null);
-        }
+        } else if (!r.snap.?.gdn) gdn_round.commitChain(&r.gdn_rd.?, m, st, consumed);
     }
     try ss.history.appendSlice(s.gpa, path[0..consumed]);
     if (r.opts) |o| {

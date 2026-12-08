@@ -44,10 +44,8 @@ pub fn step(c: *const Config, st: *State, g: *const Gdn, gs: *GdnState, x: []con
 /// One token's conv and recurrence from its projections (raw = qkv x, z, a, b); writes the
 /// gated, normed head outputs to o. qkv and delta are scratch.
 pub fn core(c: *const Config, pool: ?*Pool, g: *const Gdn, gs: *GdnState, raw: []const f32, z: []const f32, a: []const f32, b: []const f32, qkv: []f32, delta: []f32, o_all: []f32) void {
-    const nk = c.num_k_heads;
-    const dk = c.k_head_dim;
     const nv = c.num_v_heads;
-    const key_dim = nk * dk;
+    const key_dim = c.num_k_heads * c.k_head_dim;
     const conv_dim = raw.len;
     const K = c.conv_kernel;
 
@@ -61,15 +59,10 @@ pub fn core(c: *const Config, pool: ?*Pool, g: *const Gdn, gs: *GdnState, raw: [
         @memcpy(gs.hist[(K - 2) * conv_dim ..], raw);
     }
 
+    normQK(c, qkv);
     const q = qkv[0..key_dim];
     const k = qkv[key_dim .. 2 * key_dim];
     const v = qkv[2 * key_dim ..];
-
-    const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
-    for (0..nk) |kh| {
-        l2Normalize(q[kh * dk ..][0..dk], q_scale);
-        l2Normalize(k[kh * dk ..][0..dk], 1.0);
-    }
 
     const Ctx = struct {
         c: *const Config,
@@ -85,7 +78,7 @@ pub fn core(c: *const Config, pool: ?*Pool, g: *const Gdn, gs: *GdnState, raw: [
         fn work(p: *anyopaque, h: usize) void {
             const x: *@This() = @ptrCast(@alignCast(p));
             var buf: [max_dv]f32 = undefined;
-            head(x.c, x.g, x.gs, h, x.q, x.k, x.v, x.z, x.a, x.b, x.o_all, buf[0..x.c.v_head_dim]);
+            head(x.c, x.g, x.gs.s, h, x.q, x.k, x.v, x.z, x.a, x.b, x.o_all, buf[0..x.c.v_head_dim]);
         }
     };
     var ctx: Ctx = .{ .c = c, .g = g, .gs = gs, .q = q, .k = k, .v = v, .z = z, .a = a, .b = b, .o_all = o_all };
@@ -94,10 +87,21 @@ pub fn core(c: *const Config, pool: ?*Pool, g: *const Gdn, gs: *GdnState, raw: [
     if (pool) |pl| pl.run(nv, &ctx, Ctx.work) else for (0..nv) |h| Ctx.work(&ctx, h);
 }
 
-const max_dv = 512;
+pub const max_dv = 512;
 
-/// One value head's recurrence and gated norm.
-fn head(c: *const Config, g: *const Gdn, gs: *GdnState, h: usize, q: []const f32, k: []const f32, v: []const f32, z: []const f32, a: []const f32, b: []const f32, o_all: []f32, delta: []f32) void {
+/// The q and k heads of one token's conv output (qkv) l2-normalized, q also scaled.
+pub fn normQK(c: *const Config, qkv: []f32) void {
+    const dk = c.k_head_dim;
+    const key_dim = c.num_k_heads * dk;
+    const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+    for (0..c.num_k_heads) |kh| {
+        l2Normalize(qkv[kh * dk ..][0..dk], q_scale);
+        l2Normalize(qkv[key_dim + kh * dk ..][0..dk], 1.0);
+    }
+}
+
+/// One value head's recurrence on state S (all heads') and gated norm.
+pub fn head(c: *const Config, g: *const Gdn, s: []f32, h: usize, q: []const f32, k: []const f32, v: []const f32, z: []const f32, a: []const f32, b: []const f32, o_all: []f32, delta: []f32) void {
     const dk = c.k_head_dim;
     const dv = c.v_head_dim;
     const rep = c.num_v_heads / c.num_k_heads;
@@ -106,7 +110,7 @@ fn head(c: *const Config, g: *const Gdn, gs: *GdnState, h: usize, q: []const f32
         const qq = q[(h / rep) * dk ..][0..dk];
         const vh = v[h * dv ..][0..dv];
         const o = o_all[h * dv ..][0..dv];
-        const S = gs.s[h * dk * dv ..][0 .. dk * dv];
+        const S = s[h * dk * dv ..][0 .. dk * dv];
         const decay = @exp(-g.a_exp[h] * softplus(a[h] + g.dt_bias[h]));
         const beta = sigmoid(b[h]);
 

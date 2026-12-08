@@ -77,6 +77,7 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
     const gpu = d.gpu;
     const bf = &d.pf;
     var cnt: Count = .{ .slots = n * k };
+    if (d.xc) |x| x.note(li, n * k);
     const p = plan(d, c, st, mo, li);
     if (d.dfr) |f| f.on = false; // until split says otherwise
     if (p == .cpu) {

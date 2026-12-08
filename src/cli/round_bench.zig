@@ -97,6 +97,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     if (std.c.getenv("ZINC_BENCH_PROF") != null) for ([_]usize{ 1, max_n }) |n| try kernels(gpa, &model, &st, d, logits, n, out);
     try out.print("graphs: {d} replays, {d} re-records\n", .{ gpu.replays, gpu.rerecords });
     try trees(&model, &st, d, logits, reps, out);
+    try gdnModes(&model, &st, d, logits, reps, out);
     const e = try expertPass(gpa, &model, &st, out);
 
     // the model on this rig: each size's trunk (round - its CPU experts) as measured, scaled
@@ -210,6 +211,41 @@ fn trees(m: *const engine.Model, st: *engine.State, d: *engine.devstep.Dev, logi
             std.mem.sort(f64, ts, {}, std.sort.asc(f64));
             try out.print(" {d}+{d} {d:.2} ms", .{ sh[0], sh[1], ts[reps / 2] });
         }
+    }
+    try out.writeAll("\n");
+}
+
+/// Rounds with the GDN state copied (ZINC_GDN_SNAP) against none (gdn_tree), interleaved:
+/// chains of n kept whole or cut to one row, and a 5+5 tree kept to its first branch.
+fn gdnModes(m: *const engine.Model, st: *engine.State, d: *engine.devstep.Dev, logits: []f32, reps: usize, out: *std.Io.Writer) !void {
+    const gdn_round = @import("../engine/gdn_round.zig");
+    defer gdn_round.snap = null;
+    const Case = struct { segs: []const usize, kept: usize };
+    const cases = [_]Case{ .{ .segs = &.{2}, .kept = 2 }, .{ .segs = &.{2}, .kept = 1 }, .{ .segs = &.{5}, .kept = 5 }, .{ .segs = &.{5}, .kept = 1 }, .{ .segs = &.{9}, .kept = 9 }, .{ .segs = &.{9}, .kept = 1 }, .{ .segs = &.{ 5, 5 }, .kept = 5 } };
+    try out.writeAll("GDN copies / none, ms a round (rows kept):");
+    for (cases) |cs| {
+        var ts: [2][]f64 = undefined;
+        for (&ts) |*x| x.* = try std.heap.page_allocator.alloc(f64, reps);
+        defer for (ts) |x| std.heap.page_allocator.free(x);
+        var n: usize = 0;
+        for (cs.segs) |l| n += l;
+        var nodes: [2 * max_n]u32 = undefined;
+        for (0..reps + 2) |r| for (0..2) |mode| {
+            gdn_round.snap = mode == 0;
+            for (nodes[0..n], 0..) |*x, i| x.* = @intCast((r * 29 + i * 13 + mode) % m.cfg.vocab_size);
+            if (cs.segs.len > 1) nodes[cs.segs[0]] = nodes[0];
+            const w0 = Gpu.now();
+            verify_dev.run(m, st, d, nodes[0..n], cs.segs, logits, null) catch |e| {
+                try out.print(" {s}", .{@errorName(e)});
+                return;
+            };
+            try verify_dev.keep(m, st, d, 0, nodes[0..cs.segs[0]], cs.kept);
+            if (r >= 2) ts[mode][r - 2] = ms(Gpu.now() - w0);
+        };
+        for (ts) |x| std.mem.sort(f64, x, {}, std.sort.asc(f64));
+        try out.print("  {d}", .{cs.segs[0]});
+        if (cs.segs.len > 1) try out.print("+{d}", .{cs.segs[1]});
+        try out.print("({d}) {d:.2}/{d:.2}", .{ cs.kept, ts[0][reps / 2], ts[1][reps / 2] });
     }
     try out.writeAll("\n");
 }

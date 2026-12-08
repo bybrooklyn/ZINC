@@ -499,6 +499,8 @@ test {
     _ = @import("attn_dev_test.zig");
     _ = @import("q8g_test.zig");
     _ = @import("verify_test.zig");
+    _ = @import("gdn_round.zig");
+    _ = @import("gdn_tree_test.zig");
     _ = @import("round_x_test.zig");
     _ = @import("spec_cost.zig");
     _ = @import("qmat_test.zig");
@@ -517,6 +519,9 @@ test {
     _ = @import("route_trace.zig");
     _ = @import("xslots.zig");
     _ = @import("xsim_test.zig");
+    _ = @import("xshares.zig");
+    _ = @import("xsplit.zig");
+    _ = @import("xfreq.zig");
     _ = @import("kld.zig");
     _ = @import("matmat.zig");
     _ = @import("bpx.zig");

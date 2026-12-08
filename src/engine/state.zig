@@ -109,6 +109,8 @@ pub const State = struct {
     trunk: ?*@import("devstep.zig").Dev = null,
     /// Decode on the GPU-resident trunk (devstep.zig) when set.
     dev: ?*@import("devstep.zig").Dev = null,
+    /// A host round in flight: GDN layers run its pass, the state untouched until commit.
+    gdn_round: ?*@import("gdn_round.zig").Round = null,
     /// Called after each prefill chunk (the server sends keep-alives and notices a client
     /// that left); an error stops the prefill.
     chunk_hook: ?Hook = null,

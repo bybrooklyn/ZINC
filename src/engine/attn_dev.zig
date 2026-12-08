@@ -84,6 +84,9 @@ pub var vram_keep: usize = 256 << 20;
 pub var idx_fp8 = false;
 /// The mirror's VRAM budget in place of free - vram_keep (tests).
 pub var budget: ?usize = null;
+/// Before sizing: make `bytes` free past vram_keep if the expert cache borrowed them
+/// (xadapt.mirrorGrant, ZINC_MIRROR_BORROW).
+pub var grant: ?*const fn (bytes: u64, keep: u64) void = null;
 
 pub const AttnDev = struct {
     gpa: std.mem.Allocator,
@@ -265,8 +268,9 @@ pub const AttnDev = struct {
             const sh = m.shape(nv4, a.f8);
             var want: usize = 0;
             for (a.layers) |l| want += @intFromBool(l != null);
-            const avail = if (B.memInfo()) |mi| mi.free -| vram_keep else std.math.maxInt(usize);
             const planned = std.math.mul(usize, max_cap, want * m.tokBytes()) catch std.math.maxInt(usize);
+            if (grant) |g| g(@min(planned, (n + more + @max(min_room, n / 4)) * want * m.tokBytes()), vram_keep);
+            const avail = if (B.memInfo()) |mi| mi.free -| vram_keep else std.math.maxInt(usize);
             const bud = budget orelse @min(avail, planned, a.limit);
             const p = fit.plan(sh, want, n, more, @max(min_room, n / 4), min_room, bud);
             if (p.layers == 0) return error.MirrorDoesNotFit;

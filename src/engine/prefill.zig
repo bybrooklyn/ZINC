@@ -103,8 +103,9 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
     defer rt.prefill = was;
     // the trunk resident on the GPU when there is one (calibration, per-token logits and
     // a streams buffer use the host path)
+    if (st.gdn_round != null and per < tokens.len) return error.RoundChunked; // one pass
     if (st.trunk) |d| {
-        if (logits == null and streams == null and st.calib == null and std.c.getenv("ZINC_NO_DEVPREFILL") == null) {
+        if (logits == null and streams == null and st.calib == null and st.gdn_round == null and std.c.getenv("ZINC_NO_DEVPREFILL") == null) {
             const start = st.decodeNow();
             const profile = st.decode_profile;
             st.decode_profile = null;
@@ -277,6 +278,10 @@ fn gdnPart(cfg: *const Config, st: *State, li: usize, g: *const gdn.Gdn, gs: *gd
     st.matmat(g.b, n, xs, ch.gb[0 .. n * nv]);
     const t0 = now();
     defer st.prof.gdn += now() - t0;
+    if (st.gdn_round) |r| {
+        r.pass(cfg, st.pool, li, g, gs, ch.raw, ch.z, ch.ga, ch.gb, ch.o);
+        return st.matmat(g.out, n, ch.o[0 .. n * vd], ch.ys[0 .. n * H]);
+    }
     const on_gpu = if (st.trunk) |d| blk: {
         d.gdnChunk(cfg, li, gs, n, ch.raw, ch.z, ch.ga, ch.gb, ch.o) catch break :blk false;
         break :blk true;

@@ -534,6 +534,7 @@ extern "C" __global__ void mv_block_q8q8(const unsigned char *w, const signed ch
 
 #include "mv_spec.cuh"
 #include "mm_skinny.cuh"
+#include "gdn_tree.cuh"
 
 // ---- GDN over a prefill chunk: one launch per stage instead of per token ----
 

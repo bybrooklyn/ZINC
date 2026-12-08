@@ -596,6 +596,7 @@ test "gdnRun gives the same outputs and state chunkwise as with ZINC_GDN_SEQ" {
     d.kc = null;
     d.scr = 0;
     d.scr_cap = 0;
+    d.gdn_regs = false;
     defer if (d.scr != 0) gpu.freeDev(d.scr);
     defer devstep.gdn_seq = false;
     var o: [2][]f32 = undefined;

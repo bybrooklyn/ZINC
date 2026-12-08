@@ -106,6 +106,8 @@ pub const Dev = struct {
     dfr: ?*Defer = null, // expert deferral (defer.zig), ZINC_DEFER
     greedy_rounds: bool = false, // rounds bring back each row's argmax, not the rows (session)
     k_argmax: ?[2]hal.Func = null,
+    kt: ?[3]hal.Func = null, // round GDN (gdn_tree.zig): conv, head, head for dk 128
+    gdn_regs: bool = false, // gdnRun on the register kernel (a round's commit, as its pass)
 
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
@@ -132,6 +134,8 @@ pub const Dev = struct {
         d.kn = null;
         d.k128 = null;
         d.kc = null;
+        d.kt = null;
+        d.gdn_regs = false;
         d.scr = 0;
         d.scr_cap = 0;
         d.ad = null;
@@ -250,7 +254,8 @@ pub const Dev = struct {
     pub fn deinit(d: *Dev) void {
         if (d.dfr) |f| f.deinit(d); // its threads stop before anything is freed
         if (d.xc) |x| {
-            if (x.s.lookups > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of expert uses served from VRAM, {d} fills\n", .{ x.quota, 100 * @as(f64, @floatFromInt(x.s.hits)) / @as(f64, @floatFromInt(x.s.lookups)), x.s.fills });
+            if (x.uses > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of routed experts served from VRAM ({d:.1}% of cached layers' lookups), {d} fills\n", .{ x.quota, 100 * x.hitRate(), 100 * @as(f64, @floatFromInt(x.s.hits)) / @as(f64, @floatFromInt(@max(1, x.s.lookups))), x.s.fills });
+            @import("xfreq.zig").save(x);
             x.deinit();
         }
         if (d.xpf) |x| x.deinit();
@@ -396,7 +401,7 @@ pub const Dev = struct {
         var nvu: u32 = @intCast(nv);
         var ph = [_]?*anyopaque{ &s, &qkvp, &cdu, &kd, &zz, &aa, &bb, &aexp, &dtb, &nw, &oo, &dku, &dvu, &rep, &eps, &gsl, &nvu, &nn };
         const hb: u32 = @intCast(std.mem.alignForward(usize, dv, 32));
-        if (dk == 128 and dv == 128 and n > gdn_seq_max and !gdn_seq) { // chunkwise: prep, state, out
+        if (dk == 128 and dv == 128 and n > gdn_seq_max and !gdn_seq and !d.gdn_regs) { // chunkwise: prep, state, out
             const nch: u32 = @intCast((n + 63) / 64);
             const need = nv * nch * 64 * (2 * 128 + 1);
             if (need > d.scr_cap) {
@@ -764,6 +769,7 @@ pub const Dev = struct {
                 try gpu.segEnd();
             }
             const nsel = if (groute) 0 else moe.routeSel(c, st, li, d.host_xl[H..][0..E]);
+            if (d.xc) |x| x.note(li, if (groute) c.top_k else nsel);
             // deferred experts (defer.zig) move past the immediate ones
             const nim = if (d.dfr) |f| f.split(model, st, li, res, st.moe_sel[0..nsel], st.moe_w[0..nsel]) else nsel;
             const sel = st.moe_sel[0..nim];
@@ -922,6 +928,11 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
         };
     }
     if (!@import("builtin").is_test) std.debug.print("expert cache: {d} MB, {d} slots a layer; {d} layers' experts resident\n", .{ mb, x.quota, nres });
+    if (gpa.alloc(?bpx.Layer, model.layers.len)) |bps| {
+        defer gpa.free(bps);
+        for (bps, model.layers) |*b, *l| b.* = l.moe.bp;
+        @import("xfreq.zig").load(x, bps);
+    } else |_| {}
     return x;
 }
 
