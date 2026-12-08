@@ -1,5 +1,6 @@
-//! Machine facts for `zn bench model`: /proc and /sys, read soft (missing: 0 or "").
+//! Machine facts for `zn bench model`: /proc and /sys (sysctl on macOS), read soft (missing: 0 or "").
 const std = @import("std");
+const os = @import("../sys/os.zig");
 
 pub const Proc = struct { name: []const u8 = "", pid: u32 = 0, rss_mib: u64 = 0 };
 
@@ -9,6 +10,7 @@ pub const Counters = struct {
     swap_pages: u64 = 0, // pswpin + pswpout
 
     pub fn now(io: std.Io) Counters {
+        if (os.macMem()) |m| return .{ .majflt = majflt(), .swap_pages = m.swapins + m.swapouts };
         var buf: [16384]u8 = undefined;
         const vm = read(io, "/proc/vmstat", &buf);
         return .{ .majflt = majflt(), .swap_pages = field(vm, "pswpin ") + field(vm, "pswpout ") };
@@ -16,7 +18,7 @@ pub const Counters = struct {
 };
 
 fn majflt() u64 {
-    if (@import("builtin").os.tag != .linux) return 0;
+    if (!os.linux and !os.darwin) return 0;
     return @intCast(std.posix.getrusage(std.posix.rusage.SELF).majflt);
 }
 
@@ -66,19 +68,33 @@ pub fn line(a: std.mem.Allocator, io: std.Io, path: []const u8) []const u8 {
 
 /// 1-minute load average.
 pub fn load1(io: std.Io) f64 {
+    if (os.darwin) {
+        var l: [1]f64 = .{0};
+        return if (getloadavg(&l, 1) == 1) l[0] else 0;
+    }
     var buf: [128]u8 = undefined;
     var it = std.mem.tokenizeScalar(u8, read(io, "/proc/loadavg", &buf), ' ');
     return std.fmt.parseFloat(f64, it.next() orelse return 0) catch 0;
 }
 
+extern "c" fn getloadavg(out: [*]f64, n: c_int) c_int;
+
+pub fn hostName(a: std.mem.Allocator, io: std.Io) []const u8 {
+    if (!os.darwin) return line(a, io, "/proc/sys/kernel/hostname");
+    var buf: [256]u8 = @splat(0);
+    if (std.c.gethostname(&buf, buf.len - 1) != 0) return "";
+    return a.dupe(u8, std.mem.sliceTo(&buf, 0)) catch "";
+}
+
 pub fn cpuName(a: std.mem.Allocator, io: std.Io) []const u8 {
     var buf: [8192]u8 = undefined;
+    if (os.darwin) return a.dupe(u8, os.sysctlStr("machdep.cpu.brand_string", &buf) orelse "") catch "";
     return text(a, read(io, "/proc/cpuinfo", &buf), "model name");
 }
 
 /// MemTotal, MemAvailable, SwapTotal, SwapFree in bytes.
 pub fn mem(io: std.Io) [4]u64 {
-    if (@import("../sys/os.zig").macMem()) |m| return .{ m.total, m.avail, m.swap_total, m.swap_total -| m.swap_used };
+    if (os.macMem()) |m| return .{ m.total, m.avail, m.swap_total, m.swap_total -| m.swap_used };
     var buf: [8192]u8 = undefined;
     const t = read(io, "/proc/meminfo", &buf);
     return .{ field(t, "MemTotal:") << 10, field(t, "MemAvailable:") << 10, field(t, "SwapTotal:") << 10, field(t, "SwapFree:") << 10 };

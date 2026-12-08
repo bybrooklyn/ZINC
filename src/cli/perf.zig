@@ -100,7 +100,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var r: hist.Record = .{ .suite = if (o.dry) "dry" else "real", .commit = @import("build_info").commit };
     r.time = std.Io.Timestamp.now(io, .real).toSeconds();
     r.build = try std.fmt.allocPrint(a, "{s} {s}", .{ @tagName(builtin.mode), builtin.cpu.model.name });
-    r.host = env.line(a, io, "/proc/sys/kernel/hostname");
+    r.host = env.hostName(a, io);
     r.cpu = env.cpuName(a, io);
     r.cpus = std.Thread.getCpuCount() catch 0;
     r.governor = env.line(a, io, "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
