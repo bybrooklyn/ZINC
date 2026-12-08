@@ -1,0 +1,126 @@
+#version 460
+// Speculative rounds through GDN (gdn_tree.cuh): every node from the round's base state, read
+// only. Byte i of `tree` is branch i+1's first row (0: none); each node's arithmetic is
+// k_gdn_conv_n's and k_gdn_head_n's (or _n128's) along its own branch.
+#include "common.glsl"
+
+float softplus(float ax) { return ax > 20.f ? ax : log(1.f + exp(ax)); }
+
+// the first row of t's branch
+uint treeStart(uint t, uint64_t tree) {
+    uint s = 0;
+    for (int i = 0; i < 8; i++) {
+        uint b = uint(tree >> (8 * i)) & 255u;
+        if (b != 0 && b <= t && b > s) s = b;
+    }
+    return s;
+}
+
+// k_gdn_conv_n over a round: taps along the node's branch, then the base history
+#ifdef K_k_gdn_conv_t
+PC { ptr raw, conv, hist, qkv; uint cd, K, n; uint64_t tree; } p;
+void main() {
+    uint ch = GIDX, cd = p.cd, K = p.K;
+    if (ch >= cd) return;
+    F32 w = F32(p.conv + uint64_t(ch) * K * 4), raw = F32(p.raw), hist = F32(p.hist), qkv = F32(p.qkv);
+    for (uint t = 0; t < p.n; t++) {
+        int s0 = int(treeStart(t, p.tree));
+        float acc = w.v[K - 1] * raw.v[t * cd + ch];
+        for (uint k = 0; k + 1 < K; k++) {
+            int j = int(t) - int(K - 1) + int(k);
+            float xv = j >= s0 ? raw.v[uint(j) * cd + ch] : hist.v[uint(int(K) - 1 + j - s0) * cd + ch];
+            acc += w.v[k] * xv;
+        }
+        qkv.v[t * cd + ch] = siluf(acc);
+    }
+}
+#endif
+
+#ifdef K_k_gdn_head_t
+PC { ptr S_all, W_all, qkv; uint cd, key_dim; ptr z, a, b, a_exp, dt_bias, normw, o_all; uint dk, dv, rep; float eps; uint gate_silu, nv, n; uint64_t tree; } p;
+#endif
+#ifdef K_k_gdn_head_t128
+PC { ptr S_all, qkv; uint cd, key_dim; ptr z, a, b, a_exp, dt_bias, normw, o_all; uint dv, rep; float eps; uint gate_silu, nv, n; uint64_t tree; } p;
+#endif
+
+#if defined(K_k_gdn_head_t) || defined(K_k_gdn_head_t128)
+// the gated output of one head's column j (o from the state times q), as k_gdn_head_n's tail
+void treeOut(float o, uint j, uint t, uint h, float eps) {
+    uint dv = p.dv, nv = p.nv;
+    float inv = inversesqrt(blockSum(j < dv ? o * o : 0.f) / dv + eps);
+    if (j < dv) {
+        float zz = F32(p.z).v[t * nv * dv + h * dv + j];
+        float gate = p.gate_silu != 0 ? siluf(zz) : sigm(zz);
+        F32(p.o_all).v[t * nv * dv + h * dv + j] = F32(p.normw).v[j] * (o * inv) * gate;
+    }
+}
+#endif
+
+// k_gdn_head_n over a round, any dk and dv: a branch starts from the base S on the scratch W
+#ifdef K_k_gdn_head_t
+shared float sh[SMEM];
+void main() {
+    uint h = BID.x, j = TID.x, dk = p.dk, dv = p.dv, nv = p.nv;
+    F32 S0 = F32(p.S_all + uint64_t(h) * dk * dv * 4), S = F32(p.W_all + uint64_t(h) * dk * dv * 4);
+    for (uint t = 0; t < p.n; t++) {
+        F32 row = F32(p.qkv + uint64_t(t) * p.cd * 4);
+        uint qo = (h / p.rep) * dk, ko = p.key_dim + qo;
+        if (j < dv && treeStart(t, p.tree) == t)
+            for (uint i = 0; i < dk; i++) S.v[i * dv + j] = S0.v[i * dv + j];
+        barrier(); // (also: the previous token is done with sh)
+        for (uint i = j; i < dk; i += BDIM.x) sh[i] = row.v[qo + i], sh[dk + i] = row.v[ko + i];
+        barrier();
+        float ax = F32(p.a).v[t * nv + h] + F32(p.dt_bias).v[h];
+        float decay = exp(-F32(p.a_exp).v[h] * softplus(ax)), beta = sigm(F32(p.b).v[t * nv + h]);
+        float o = 0.f;
+        if (j < dv) {
+            float delta = 0.f;
+            for (uint i = 0; i < dk; i++) {
+                float c = S.v[i * dv + j] * decay;
+                S.v[i * dv + j] = c;
+                delta += c * sh[dk + i];
+            }
+            delta = (row.v[2 * p.key_dim + h * dv + j] - delta) * beta;
+            for (uint i = 0; i < dk; i++) {
+                float c = S.v[i * dv + j] + sh[dk + i] * delta;
+                S.v[i * dv + j] = c;
+                o += c * sh[i];
+            }
+        }
+        treeOut(o, j, t, h, p.eps);
+    }
+}
+#endif
+
+// k_gdn_head_n128 over a round: the column in registers, reloaded at each branch's start
+#ifdef K_k_gdn_head_t128
+shared float sq[128], sk[128];
+void main() {
+    uint h = BID.x, j = TID.x, dv = p.dv, nv = p.nv;
+    F32 S = F32(p.S_all + uint64_t(h) * 128 * dv * 4);
+    float c[128];
+    for (uint t = 0; t < p.n; t++) {
+        F32 row = F32(p.qkv + uint64_t(t) * p.cd * 4);
+        if (treeStart(t, p.tree) == t)
+            for (int i = 0; i < 128; i++) c[i] = j < dv ? S.v[i * dv + j] : 0.f;
+        barrier();
+        sq[j] = row.v[(h / p.rep) * 128 + j];
+        sk[j] = row.v[p.key_dim + (h / p.rep) * 128 + j];
+        barrier();
+        float ax = F32(p.a).v[t * nv + h] + F32(p.dt_bias).v[h];
+        float decay = exp(-F32(p.a_exp).v[h] * softplus(ax)), beta = sigm(F32(p.b).v[t * nv + h]);
+        float delta = 0.f;
+        for (int i = 0; i < 128; i++) {
+            c[i] *= decay;
+            delta += c[i] * sk[i];
+        }
+        delta = ((j < dv ? row.v[2 * p.key_dim + h * dv + j] : 0.f) - delta) * beta;
+        float o = 0.f;
+        for (int i = 0; i < 128; i++) {
+            c[i] += sk[i] * delta;
+            o += c[i] * sq[i];
+        }
+        treeOut(o, j, t, h, p.eps);
+    }
+}
+#endif

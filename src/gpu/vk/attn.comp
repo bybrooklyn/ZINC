@@ -515,27 +515,51 @@ void main() {
 }
 #endif
 
-// merge each head's splits and gate: out = (weighted V / weights) * sigmoid(gate)
+// merge each head's splits and gate: out = (weighted V / weights) * sigmoid(gate); _q also
+// writes the int8 copy (a thread an output, then a warp per 64)
+#if defined(K_k_attn_combine) || defined(K_k_attn_combine_q)
+float combineMax(F32 q, uint splits, uint hd) {
+    float M = uintBitsToFloat(0xff800000u);
+    for (uint s = 0; s < splits; s++)
+        if (q.v[s * (hd + 2) + 1] > 0.f) M = max(M, q.v[s * (hd + 2)]);
+    return M;
+}
+float combineValue(F32 q, float g, uint splits, uint hd, uint i, float M) {
+    float L = 0.f, a = 0.f;
+    for (uint s = 0; s < splits; s++) {
+        uint o = s * (hd + 2);
+        if (q.v[o + 1] > 0.f) {
+            float c = exp(q.v[o] - M);
+            L += q.v[o + 1] * c;
+            a += q.v[o + 2 + i] * c;
+        }
+    }
+    return a / L * (1.f / (1.f + exp(-g)));
+}
+#endif
+
 #ifdef K_k_attn_combine
 PC { ptr part, proj, out_; uint splits, hd; } p;
 void main() {
     uint h = BID.x, hd = p.hd;
     F32 q = F32(p.part + uint64_t(h) * p.splits * (hd + 2) * 4);
-    float M = uintBitsToFloat(0xff800000u);
-    for (uint s = 0; s < p.splits; s++)
-        if (q.v[s * (hd + 2) + 1] > 0.f) M = max(M, q.v[s * (hd + 2)]);
-    for (uint i = TID.x; i < hd; i += BDIM.x) {
-        float L = 0.f, a = 0.f;
-        for (uint s = 0; s < p.splits; s++) {
-            uint o = s * (hd + 2);
-            if (q.v[o + 1] > 0.f) {
-                float c = exp(q.v[o] - M);
-                L += q.v[o + 1] * c;
-                a += q.v[o + 2 + i] * c;
-            }
-        }
-        float g = F32(p.proj).v[h * 2 * hd + hd + i];
-        F32(p.out_).v[h * hd + i] = a / L * (1.f / (1.f + exp(-g)));
+    float M = combineMax(q, p.splits, hd);
+    for (uint i = TID.x; i < hd; i += BDIM.x) F32(p.out_).v[h * hd + i] = combineValue(q, F32(p.proj).v[h * 2 * hd + hd + i], p.splits, hd, i, M);
+}
+#endif
+
+#ifdef K_k_attn_combine_q
+#include "quant.glsl"
+PC { ptr part, proj, out_; uint splits, hd; ptr xq, xs; } p;
+shared float merged[256];
+void main() {
+    uint h = BID.x, i = TID.x, hd = p.hd;
+    F32 q = F32(p.part + uint64_t(h) * p.splits * (hd + 2) * 4);
+    merged[i] = combineValue(q, F32(p.proj).v[h * 2 * hd + hd + i], p.splits, hd, i, combineMax(q, p.splits, hd));
+    barrier();
+    if (i < hd / 2) {
+        uint ln = i & 31, base = i / 32 * 64;
+        put64q(p.out_, p.xq, p.xs, h * hd + base, ln, merged[base + ln], merged[base + 32 + ln]);
     }
 }
 #endif
