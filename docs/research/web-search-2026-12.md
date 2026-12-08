@@ -118,7 +118,7 @@ service: `onlyMainContent` (on by default), include and exclude tags, markdown o
 1. **Specific queries with a time filter.**
    - The web_search description asks for short, specific queries: name the thing, add a source
      type ("paper", "release notes", "news") when it helps, and use `site:` for a known source.
-   - For "newest", "latest" or "recent", set `time` (day, week, month or year) instead of
+   - For "newest", "latest" or "recent", set `recency` (day, week, month or year) instead of
      guessing a year. It maps to DDG `df=`, SearXNG `time_range` and Brave `freshness`.
    - The result header gives today's date, so a second query can name the year.
 2. **Filter, dedupe and rerank hits before the model sees them.**
@@ -150,7 +150,9 @@ service: `onlyMainContent` (on by default), include and exclude tags, markdown o
      canonical URL (lower-case host, no `www.`, no fragment, no `utm_*`).
    - The table (n, title, url, domain, date) is in the outcome for the server and UI. tool_end
      sources carry the same n.
-   - The guard asks for `[n]` right after the claim, only for sources used. Bracketed footnote
+   - The web_search and fetch_url descriptions ask for `[n]` right after the claim, only for
+     sources used. The guard prompt is unchanged: the seeded tiny-model tool tests are pinned to
+     its exact text, and rewording it changes their sampled tool calls. Bracketed footnote
      numbers in page text (`[9]`) are stripped so they cannot pass for citations.
 8. **Backends behind config only.** In `<data>/search.json`: SearXNG URL (it may be on the LAN
    or Tailscale, so that one endpoint skips the private-address check and follows no redirects),
@@ -164,4 +166,10 @@ across turns.
 
 ## Verified
 
-- DDG `df=`: see the commit that adds `time` (live check, 2026-12-08).
+- DDG `df=`: **unverified.** On 2026-12-08 an unfiltered query returned 200 with 10 hits.
+  The same query with `df=m` two seconds later, and with `df=w` about 25 minutes later, both
+  got the 202 bot page. zn sends `df=` as the third-party docs describe, and reports a refusal
+  as one.
+- DDG blocks quickly. Two queries two seconds apart were enough, so each repeated or vague
+  search costs real results. On the owner's machine SearXNG is the steadier backend.
+- SearXNG `time_range` (day, week, month, year) and its field names: read in its source (links above).

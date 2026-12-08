@@ -25,9 +25,35 @@ parallel against this file; change it only together.
 
 ## Built-in tools
 Names the model sees (JSON schema args), executed by zn:
-- `web_search {query, n?}`: DuckDuckGo (no key); returns titles, URLs, snippets.
-- `fetch_url {url}`: fetches the page, extracts readable text (HTML → text, PDF → text), truncated
-  to a token budget; pasted URLs in a user message are fetched automatically in auto mode.
+- `web_search {query, n?, recency?: "day"|"week"|"month"|"year"}`: DuckDuckGo (no key; `recency`
+  is its `df=`) or the backend in `<data>/search.json` (below). All hits on the page are parsed;
+  listing, tag, search, login and feed pages are dropped, the same page (canonical URL) once, at
+  most two a site; the rest reranked (engine order + BM25 of title and snippet, a date, a real
+  snippet) and cut to n. The text: `Results for "q" (past month; today is YYYY-MM-DD):`, then per
+  hit `[n] title` / `url · domain · date` / snippet (footnote marks like `[9]` removed), and what
+  was left out. The same query again in a turn answers with its earlier numbers, no request.
+  DuckDuckGo's 202/anomaly page reads "refused (too many searches)".
+- `fetch_url {url, query?, section?}`: the page's main text (src/tools/reader.zig: title, date and
+  canonical URL from meta/JSON-LD/<time>; the one big <article>, else <main>, else <body>; nav,
+  footer, aside, forms, hidden nodes, Readability-style chrome class names and link-heavy blocks
+  dropped), cut into sections at headings (split past 1.5 KB). Sends the sections most relevant
+  to `query` (default: the turn's last search query; BM25), the lead first, in page order, within
+  6 KiB (~1.5K tokens): header `[n] title` / `url · domain · date` / `Sections 1, 4 of 9, picked
+  for "q":`, the text between `-----` lines, then `Not shown: §2 Intro, … Call fetch_url with
+  section=N to read one.` `section=N` sends from that section on. A listing page (mostly links,
+  or a listing URL) says so. PDF and text: paragraphs at blank lines. Pasted URLs in a user
+  message are fetched automatically in auto mode.
+- Source numbers: one table per turn (`loop.Outcome.cites`: n, title, url, domain, date), keyed
+  by canonical URL (no scheme, lower-case host without www., no fragment or `utm_*`/`ref`
+  parameters, arXiv /pdf/ and versions folded into /abs/). A page found again, by another search
+  or a fetch, keeps its n. `tool_end` sources carry that n, so the same n can appear in several
+  steps: show each n once.
+- `<data>/search.json` (read at start, no API; nothing on by default):
+  `{"backend":"searxng","url":"http://host:8888"}` (needs `format: json` enabled in SearXNG's
+  settings.yml; this one URL may be on the LAN or Tailscale, no redirects followed),
+  `{"backend":"brave","key":"…"}` or `{"backend":"tavily","key":"…"}` (`url` overrides the
+  endpoint; the key goes only there, no redirects). A failing backend falls back to DuckDuckGo
+  and the result says so.
 - `run_code {language: "python"|"bash", code}`: bubblewrap, no network, workspace
   `~/.zinc/workspaces/<conversation>/` read-write, rest of the system read-only or absent,
   CPU/RAM/time limits; returns stdout/stderr/exit code and new files. Per process: prlimit
@@ -91,7 +117,8 @@ the usual deltas plus `event: zinc` SSE events whose data is one of:
 - `{"type":"tool_approval","id":"t1","name":"run_code","args":{...},"conversation":"…","reason"?:"untrusted_content"|"untrusted_content_new_url"}`:
   manual mode, or the injection gate (see below); the turn waits
 - `{"type":"tool_end","id":"t1","ok":true,"summary":"Read 4 pages","ms":812,"preview":"…",
-   "sources":[{"n":1,"title":"…","url":"…"}],"files":[{"name":"plot.png","url":"/zinc/files/…"}]}`
+   "sources":[{"n":1,"title":"…","url":"…","domain":"…","date":"YYYY-MM-DD"|""}],"files":[{"name":"plot.png","url":"/zinc/files/…"}]}`
+  (`preview`: the tool's own one-line view when it has one, e.g. web_search's `[1] title (domain) · …`)
 - `{"type":"title","title":"…"}`: the conversation got an automatic title
 Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allow"|"deny"|"always"}`.
 
