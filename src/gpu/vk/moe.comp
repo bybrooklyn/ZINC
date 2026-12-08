@@ -142,7 +142,8 @@ uint rotMix(uint x) {
     return x;
 }
 float rotSign(uint seed, uint i) { return (rotMix(seed + i * 0x9E3779B9u) & 1u) != 0 ? -1.f : 1.f; }
-// s <- H s (n a power of two), then int8 per 64 with the scales times k
+// s <- H s (n a power of two), then int8 per 64 with the scales times k (1 / sqrt(n), as
+// bpx.quantRot rounds it)
 void rotQuant(uint n, ptr q, ptr qs, float k) {
     for (uint h = 1; h < n; h <<= 1) {
         barrier();
@@ -170,7 +171,7 @@ void rotQuant(uint n, ptr q, ptr qs, float k) {
 PC { ptr x, xq, xs; uint n, seed; } p;
 void main() {
     for (uint i = TID.x; i < p.n; i += BDIM.x) s[i] = F32(p.x).v[i] * rotSign(p.seed, i);
-    rotQuant(p.n, p.xq, p.xs, inversesqrt(float(p.n)));
+    rotQuant(p.n, p.xq, p.xs, divRn(1.f, sqrtRn(float(p.n))));
 }
 #endif
 
@@ -181,7 +182,7 @@ void main() {
     if (i >= U32(p.count).v[0]) return;
     F32 row = F32(p.gu + uint64_t(i) * 2 * I * 4);
     for (uint j = TID.x; j < I; j += BDIM.x) s[j] = siluf(row.v[j]) * row.v[I + j] * rotSign(p.seed, j);
-    rotQuant(I, p.aq + uint64_t(i) * I, p.as_ + uint64_t(i) * (I / 64) * 4, inversesqrt(float(I)));
+    rotQuant(I, p.aq + uint64_t(i) * I, p.as_ + uint64_t(i) * (I / 64) * 4, divRn(1.f, sqrtRn(float(I))));
 }
 #endif
 
@@ -190,6 +191,6 @@ PC { ptr x, xq, xs; uint cols, seed; } p;
 void main() {
     uint64_t b = BID.x;
     for (uint i = TID.x; i < p.cols; i += BDIM.x) s[i] = F32(p.x + (b * p.cols + i) * 4).v[0] * rotSign(p.seed, i);
-    rotQuant(p.cols, p.xq + b * p.cols, p.xs + b * (p.cols / 64) * 4, inversesqrt(float(p.cols)));
+    rotQuant(p.cols, p.xq + b * p.cols, p.xs + b * (p.cols / 64) * 4, divRn(1.f, sqrtRn(float(p.cols))));
 }
 #endif

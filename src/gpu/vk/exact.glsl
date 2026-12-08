@@ -1,5 +1,5 @@
 // Correctly rounded float ops where Vulkan allows slack: exp (as f64 exp rounded once, for
-// x <= 0) and division, through float-float arithmetic (precise: no contraction).
+// x <= 0), division and sqrt, through float-float arithmetic (precise: no contraction).
 vec2 quickSum(float a, float b) {
     precise float s = a + b;
     precise float e = b - (s - a);
@@ -42,6 +42,16 @@ float divRn(float a, float b) {
     precise float r = (a - pe.x) - pe.y;
     precise float q1 = q + r / b;
     return q1;
+}
+
+// sqrt(x), correctly rounded
+float sqrtRn(float x) {
+    if (x <= 0.f || isinf(x) || isnan(x)) return sqrt(x);
+    float s = sqrt(x);
+    vec2 pe = twoProd(s, s);
+    precise float r = (x - pe.x) - pe.y;
+    precise float s1 = s + r / (2.f * s);
+    return s1;
 }
 
 // exp(x) for x <= 0, as f32(exp(f64(x)))
