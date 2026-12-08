@@ -454,6 +454,7 @@ fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions
 test {
     _ = @import("serve_stop_test.zig");
     _ = @import("serve_conv_test.zig");
+    _ = @import("serve_prefix_test.zig");
 }
 
 test "the default UI directory follows the data directory" {

@@ -3024,6 +3024,7 @@ test {
     _ = @import("slots.zig");
     _ = @import("scheduler.zig");
     _ = @import("http_sched_test.zig");
+    _ = @import("prefix_http_test.zig");
     _ = @import("stats.zig");
     _ = @import("ctx_limit.zig");
     _ = @import("setup_web.zig");
