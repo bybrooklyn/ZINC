@@ -1,8 +1,8 @@
 # 30 — Expert quantization research, December 2026
 
 Goal: expert KL 0.0675 -> 0.040 without slower decode. This extends `24` section 2. Written
-2026-12-07. Everything measured here is synthetic or a microbench. **No real-model run has
-been made.** The real-model probe commands are at the end.
+2026-12-07. Sections 1-5 are synthetic or a microbench. Section 6 is the real-model probe
+(2026-12-08): tcqs7 is -21 to -22% on gate_up in all three layers, so it is being built.
 
 The probe's new path (`--formats`, `--rotate`) has unit tests: `quantAlt` at 3 and 4 bits,
 with and without tokens, and the tiny model for the rest. It has **never run end to end on a
