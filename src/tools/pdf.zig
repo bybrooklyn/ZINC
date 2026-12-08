@@ -468,8 +468,12 @@ test "hostile PDFs: cut and mutated copies never crash" {
         for (0..r.uintLessThan(usize, 8)) |_| buf[r.uintLessThan(usize, buf.len)] = r.int(u8);
         _ = text(a, buf) catch {};
     }
-    // object-stream numbers past u32 and offsets past usize
-    _ = try text(a, "1 0 obj << /Type /ObjStm /N 2 /First 50 >> stream\n99999999999 0 18446744073709551615 5 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nendstream endobj");
+    // object streams: an offset that would overflow first + off, a number past u32
+    var objs: std.AutoHashMapUnmanaged(u32, Obj) = .empty;
+    const body = "7 0 8 18446744073709551615 99999999999 0 xxxxxxxx";
+    try objStream("/N 3 /First 41", body, &objs, a);
+    try std.testing.expectEqual(@as(u32, 1), objs.count());
+    try std.testing.expectEqualStrings("xxxxxxxx", objs.get(7).?.dict);
     // a page tree that lists itself
     _ = try text(a, "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj 2 0 obj << /Kids [2 0 R 2 0 R] >> endobj");
 }
