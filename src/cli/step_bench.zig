@@ -15,7 +15,8 @@ const bpx = @import("../engine/bpx.zig");
 const bp3 = @import("../quant/bp3.zig");
 const q4 = @import("../quant/q4.zig");
 
-const H = 2048;
+const D = @import("../engine/descr.zig").qwen4_35b_a3b; // the shapes benched
+const H = D.hidden;
 const peak_gbs = 608.0;
 const full_vocab = 248320;
 
@@ -69,27 +70,27 @@ fn config(kinds: []const engine.LayerKind, vocab: usize) Config {
         .layer_kinds = kinds,
         .rms_norm_eps = 1e-6,
         .eos_token_id = 0,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .conv_kernel = 4,
-        .num_k_heads = 16,
-        .k_head_dim = 128,
-        .num_v_heads = 32,
-        .v_head_dim = 128,
+        .hc_count = D.hc,
+        .hc_lowrank = D.hc_lowrank,
+        .conv_kernel = D.conv_kernel,
+        .num_k_heads = D.k_heads,
+        .k_head_dim = D.k_dim,
+        .num_v_heads = D.v_heads,
+        .v_head_dim = D.v_dim,
         .gate_act = .sigmoid,
-        .num_heads = 16,
-        .num_kv_heads = 2,
-        .head_dim = 256,
+        .num_heads = D.q_heads,
+        .num_kv_heads = D.kv_heads,
+        .head_dim = D.head_dim,
         .rope_theta = 1e7,
         .rotary_dim = 64,
-        .idx_heads = 4,
-        .idx_head_dim = 128,
+        .idx_heads = D.idx_heads,
+        .idx_head_dim = D.idx_head_dim,
         .idx_budget = 2048,
-        .idx_group = 4,
-        .num_experts = 256,
-        .top_k = 8,
-        .moe_inter = 512,
-        .shared_inter = 512,
+        .idx_group = D.idx_group,
+        .num_experts = D.experts,
+        .top_k = D.top_k,
+        .moe_inter = D.moe_inter,
+        .shared_inter = D.shared_inter,
         .norm_topk_prob = true,
         .ple_layer_ids = &.{},
         .ple_embed_dim = H,
@@ -101,7 +102,7 @@ fn config(kinds: []const engine.LayerKind, vocab: usize) Config {
 
 /// One random bitplane expert (bp3 gate_up, q4 down) that every slot of every layer shares.
 fn experts(a: std.mem.Allocator, n: usize) !bpx.Layer {
-    const I = 512;
+    const I = D.moe_inter;
     const gp = try a.alignedAlloc(u8, .@"64", 2 * I / 8 * (H / 128) * bp3.tile_bytes + 4); // kernels read 4 past
     const gs = try a.alignedAlloc(u16, .@"64", 2 * I * (H / 128));
     const dp = try a.alignedAlloc(u8, .@"64", H / 8 * (I / 128) * q4.tile_bytes);
@@ -127,7 +128,10 @@ fn build(gpa: std.mem.Allocator, n_layers: usize, vocab: usize) !engine.Model {
     const kinds = try a.alloc(engine.LayerKind, n_layers);
     for (kinds, 0..) |*k, i| k.* = if (i % 4 == 3) .indexed_attention else .linear_attention;
     const c = config(kinds, vocab);
-    const cd = 2 * 16 * 128 + 32 * 128;
+    const vd = D.v_heads * D.v_dim;
+    const cd = 2 * D.k_heads * D.k_dim + vd;
+    const nv = D.v_heads;
+    const hd = D.head_dim;
     const none: Mat = .{ .enc = .bf16, .rows = 0, .cols = H, .data = &.{} };
     const bp = try experts(a, c.num_experts);
     const layers = try a.alloc(engine.Layer, n_layers);
@@ -144,24 +148,24 @@ fn build(gpa: std.mem.Allocator, n_layers: usize, vocab: usize) !engine.Model {
         } };
         if (k == .linear_attention) l.gdn = .{
             .qkv = try bf16(a, cd, H),
-            .z = try bf16(a, 4096, H),
-            .a = try bf16(a, 32, H),
-            .b = try bf16(a, 32, H),
-            .out = try bf16(a, H, 4096),
-            .conv = try vec(a, cd * 4, 0.25),
-            .a_exp = try vec(a, 32, 0.5),
-            .dt_bias = try vec(a, 32, 0),
-            .norm = try vec(a, 128, 1),
+            .z = try bf16(a, vd, H),
+            .a = try bf16(a, nv, H),
+            .b = try bf16(a, nv, H),
+            .out = try bf16(a, H, vd),
+            .conv = try vec(a, cd * D.conv_kernel, 0.25),
+            .a_exp = try vec(a, nv, 0.5),
+            .dt_bias = try vec(a, nv, 0),
+            .norm = try vec(a, D.v_dim, 1),
         } else l.attn = .{
-            .q = try bf16(a, 16 * 512, H),
-            .k = try bf16(a, 512, H),
-            .v = try bf16(a, 512, H),
-            .o = try bf16(a, H, 4096),
-            .q_norm1p = try vec(a, 256, 1),
-            .k_norm1p = try vec(a, 256, 1),
-            .idx = try bf16(a, 5 * 128, H),
-            .idx_q1p = try vec(a, 128, 1),
-            .idx_k1p = try vec(a, 128, 1),
+            .q = try bf16(a, 2 * D.q_heads * hd, H),
+            .k = try bf16(a, D.kv_heads * hd, H),
+            .v = try bf16(a, D.kv_heads * hd, H),
+            .o = try bf16(a, H, D.q_heads * hd),
+            .q_norm1p = try vec(a, hd, 1),
+            .k_norm1p = try vec(a, hd, 1),
+            .idx = try bf16(a, (D.idx_heads + 1) * D.idx_head_dim, H),
+            .idx_q1p = try vec(a, D.idx_head_dim, 1),
+            .idx_k1p = try vec(a, D.idx_head_dim, 1),
         };
     }
     const head = try q8(a, vocab, H);
@@ -392,6 +396,14 @@ fn copies(gpa: std.mem.Allocator, gpu: *Gpu, out: *std.Io.Writer) !void {
     try out.writeAll("\n");
 }
 
+test "the bench model matches its descriptor, a wrong layer pattern does not" {
+    const descr = @import("../engine/descr.zig");
+    const kinds = [_]engine.LayerKind{ .linear_attention, .linear_attention, .linear_attention, .indexed_attention };
+    try std.testing.expect(descr.match(&config(&kinds, 1000)) == &descr.all[0]);
+    const bad = [_]engine.LayerKind{ .indexed_attention, .linear_attention };
+    try std.testing.expect(descr.match(&config(&bad, 1000)) == null);
+}
+
 /// Weight (and GDN state) bytes a launch reads, from its profile key; 0 if unknown.
 fn bytesOf(k: []const u8) f64 {
     var it = std.mem.tokenizeAny(u8, k, " x");
@@ -399,7 +411,7 @@ fn bytesOf(k: []const u8) f64 {
     const r = std.fmt.parseInt(usize, it.next() orelse "", 10) catch 0;
     const c = std.fmt.parseInt(usize, it.next() orelse "", 10) catch 0;
     if (std.mem.indexOf(u8, name, "q8") != null and c > 0) return @floatFromInt(r * Gpu.q8RowBytes(c));
-    if (std.mem.endsWith(u8, name, "bf16") and c > 0) return @floatFromInt(r * c * 2);
+    if (std.mem.indexOf(u8, name, "bf16") != null and c > 0) return @floatFromInt(r * c * 2);
     if (std.mem.eql(u8, name, "k_gdn_conv_head1n")) return 2 * 32 * 128 * 128 * 4; // state in and out
     return 0;
 }
