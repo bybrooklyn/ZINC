@@ -33,6 +33,9 @@ pub fn run(a: std.mem.Allocator, out: *std.Io.Writer) !void {
         yp[i] = y[i * rows ..].ptr;
     }
     var buf: [4]*const kern.Table = undefined;
+    // a cold start on the M4 ran the first row at half speed for longer than 100 calls
+    const w0 = os.monoNs();
+    while (os.monoNs() - w0 < 300 * std.time.ns_per_ms) kern.active().act(x.ptr, cols, aq.ptr, sum.ptr, sc.ptr);
     try out.print("expert kernels, one thread, {d}x{d}, G-MAC/s (gemv / gemm of {d} tokens)\n", .{ rows, cols, T });
     for (xmat.Kind.all) |kd| {
         const data = try a.alignedAlloc(u8, .@"64", rows / 8 * (cols / 128) * kd.tileBytes() + 64);
