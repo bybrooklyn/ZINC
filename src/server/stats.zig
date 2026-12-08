@@ -11,7 +11,7 @@ pub const Engine = struct {
     generating: bool = false,
     context_used: usize = 0, // the last request's conversation, tokens
     context_limit: usize = 0,
-    experts: []const u8 = "", // ram (copied), locked, mapped, none; "" unknown
+    experts: []const u8 = "", // locked, cgroup (a floor), ram (copied), mapped, none; "" unknown
     expert_cache: ?Cache = null,
 };
 

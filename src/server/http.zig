@@ -1145,7 +1145,10 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         const st = started_s.load(.monotonic);
         const r = last_rate.load(.monotonic);
         const mapped = std.mem.eql(u8, cfg.experts_mode, "mapped");
-        const pre = try std.fmt.bufPrint(&pre_buf, "\"pid\":{d},\"uptime_s\":{d},\"last_tok_s\":{d}.{d},{s}{s}{s}", .{ std.c.getpid(), if (st > 0) time(null) - st else 0, r / 10, r % 10, if (mapped) "\"experts_warning\":\"" else "", if (mapped) engine.placement.not_resident else "", if (mapped) "\"," else "" });
+        var mode_buf: [48]u8 = undefined;
+        // how the experts stay in RAM: locked, cgroup, ram or mapped
+        const mode = if (cfg.experts_mode.len == 0) "" else try std.fmt.bufPrint(&mode_buf, "\"experts\":\"{s}\",", .{cfg.experts_mode});
+        const pre = try std.fmt.bufPrint(&pre_buf, "\"pid\":{d},\"uptime_s\":{d},\"last_tok_s\":{d}.{d},{s}{s}{s}{s}", .{ std.c.getpid(), if (st > 0) time(null) - st else 0, r / 10, r % 10, mode, if (mapped) "\"experts_warning\":\"" else "", if (mapped) engine.placement.not_resident else "", if (mapped) "\"," else "" });
         // while the experts move into RAM: "warming" (requests are served, slower) and progress
         const warm = try engine.warm.json(alloc);
         defer alloc.free(warm);
@@ -2159,6 +2162,12 @@ test "health says warming, with progress, while the experts move into RAM" {
     const d = try handleRequest(alloc, .{}, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
     defer alloc.free(d.body);
     try std.testing.expect(std.mem.startsWith(u8, d.body, "{\"status\":\"ok\""));
+    try std.testing.expect(std.mem.indexOf(u8, d.body, "\"experts\"") == null); // unknown
+    const c = try handleRequest(alloc, .{ .experts_mode = "cgroup" }, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer alloc.free(c.body);
+    const cv = try std.json.parseFromSlice(std.json.Value, alloc, c.body, .{});
+    defer cv.deinit();
+    try std.testing.expectEqualStrings("cgroup", cv.value.object.get("experts").?.string);
 }
 
 test "health is valid JSON with slots, the governor (before and after a reading) and warming" {
