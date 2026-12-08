@@ -91,38 +91,13 @@ pub const Mtp = struct {
     }
 
     /// Draft over `ids` only (ascending, kept by the caller): their lm_head rows as int8 (as
-    /// the GPU holds the full one), 1/8 of its reads at 32K ids. Before useGpu.
+    /// the GPU holds the full one), 1/8 of its reads at 32K ids.
     pub fn setVocab(self: *Mtp, ids: []const u32) !void {
-        const lm = self.main_head;
-        const gpa = self.state.allocator;
-        const q8 = lm.cols % 64 == 0;
-        const enc: Mat.Enc = if (q8) .q8r64 else .f32;
-        const rb = if (q8) @import("mat.zig").q8RowBytes(lm.cols) else 4 * lm.cols;
-        const buf = try gpa.alloc(u8, ids.len * rb);
-        errdefer gpa.free(buf);
-        @memset(buf, 0);
-        const Job = struct {
-            lm: Mat,
-            ids: []const u32,
-            buf: []u8,
-            rb: usize,
-            q8: bool,
-            fn work(p: *anyopaque, t: usize) void {
-                const j: *@This() = @ptrCast(@alignCast(p));
-                var row: [qmat.max_cols]f32 = undefined;
-                const per = (j.ids.len + 63) / 64;
-                for (@min(j.ids.len, t * per)..@min(j.ids.len, (t + 1) * per)) |i| {
-                    const w = row[0..j.lm.cols];
-                    j.lm.row(j.ids[i], w);
-                    const out = j.buf[i * j.rb ..][0..j.rb];
-                    if (j.q8) @import("gpu.zig").quantRowQ8(w, out) else @memcpy(out, std.mem.sliceAsBytes(w));
-                }
-            }
-        };
-        var job: Job = .{ .lm = lm, .ids = ids, .buf = buf, .rb = rb, .q8 = q8 };
-        if (self.state.pool) |pl| pl.run(64, &job, Job.work) else for (0..64) |t| Job.work(&job, t);
-        try self.owned.append(gpa, buf);
-        self.decoder.lm_head = .{ .enc = enc, .rows = ids.len, .cols = lm.cols, .data = buf };
+        const m = try compactRows(self.state.allocator, self.state.pool, self.main_head, ids);
+        errdefer self.state.allocator.free(m.data);
+        try self.owned.append(self.state.allocator, @constCast(m.data));
+        if (self.state.gpu) |g| try g.upload(m); // (after useGpu)
+        self.decoder.lm_head = m;
         self.vocab = ids;
     }
 
@@ -333,6 +308,35 @@ pub const Mtp = struct {
         return if (self.vocab) |v| v[i] else i;
     }
 };
+
+/// Rows `ids` of lm as q8r64 (f32 when cols is not whole 64s); the caller frees .data.
+pub fn compactRows(gpa: std.mem.Allocator, pool: ?*engine.Pool, lm: Mat, ids: []const u32) !Mat {
+    const q8 = lm.cols % 64 == 0;
+    const rb = if (q8) @import("mat.zig").q8RowBytes(lm.cols) else 4 * lm.cols;
+    const buf = try gpa.alloc(u8, ids.len * rb);
+    @memset(buf, 0);
+    const Job = struct {
+        lm: Mat,
+        ids: []const u32,
+        buf: []u8,
+        rb: usize,
+        q8: bool,
+        fn work(p: *anyopaque, t: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            var row: [qmat.max_cols]f32 = undefined;
+            const per = (j.ids.len + 63) / 64;
+            for (@min(j.ids.len, t * per)..@min(j.ids.len, (t + 1) * per)) |i| {
+                const w = row[0..j.lm.cols];
+                j.lm.row(j.ids[i], w);
+                const out = j.buf[i * j.rb ..][0..j.rb];
+                if (j.q8) @import("gpu.zig").quantRowQ8(w, out) else @memcpy(out, std.mem.sliceAsBytes(w));
+            }
+        }
+    };
+    var job: Job = .{ .lm = lm, .ids = ids, .buf = buf, .rb = rb, .q8 = q8 };
+    if (pool) |pl| pl.run(64, &job, Job.work) else for (0..64) |t| Job.work(&job, t);
+    return .{ .enc = if (q8) .q8r64 else .f32, .rows = ids.len, .cols = lm.cols, .data = buf };
+}
 
 const testing = std.testing;
 
@@ -571,4 +575,29 @@ test "a draft vocabulary drafts the argmax over its ids, and full drafts are unc
         try testing.expectEqual(best, try heads[1].draftNext(st.streams, t, pos));
         try testing.expectEqual(ids.len, heads[1].state.logits[0..heads[1].decoder.lm_head.rows].len);
     }
+}
+
+test "compact q8 rows score as the full matrix's rows" {
+    const gpa = testing.allocator;
+    const V = 300;
+    const H = 128;
+    const w = try gpa.alloc(u16, V * H);
+    defer gpa.free(w);
+    var prng = std.Random.DefaultPrng.init(5);
+    const r = prng.random();
+    const bf = @import("../pack/safetensors.zig");
+    for (w) |*v| v.* = bf.f32ToBf16(r.floatNorm(f32));
+    const lm: Mat = .{ .enc = .bf16, .rows = V, .cols = H, .data = std.mem.sliceAsBytes(w) };
+    var ids: [40]u32 = undefined;
+    for (&ids, 0..) |*t, i| t.* = @intCast(7 * i + 2);
+    const m = try compactRows(gpa, null, lm, &ids);
+    defer gpa.free(m.data);
+    try testing.expectEqual(.q8r64, m.enc);
+    var x: [H]f32 = undefined;
+    for (&x) |*v| v.* = r.floatNorm(f32);
+    var got: [40]f32 = undefined;
+    var want: [40]f32 = undefined;
+    @import("mat.zig").matvec(m, &x, &got);
+    @import("mat.zig").matvecGather(lm, &x, &ids, &want);
+    for (got, want) |g, e| try testing.expectApproxEqAbs(e, g, 0.02 * @sqrt(@as(f32, H)));
 }

@@ -60,7 +60,7 @@ pub const qwen4: Sizes = .{
     .trunk = .{ 2263 * MiB, 3543 * MiB, 4413 * MiB },
     .mirror_tok = 10 * (2048 + 128),
     .mirror_align = 32,
-    .mtp_dense = 70 * MiB,
+    .mtp_dense = 70 * MiB + 66 * MiB, // + the 32K draft vocabulary's lm_head rows
     .mtp_tok = 2048 + 128,
     .slot = 1_622_016,
     .layers = 40,
@@ -299,7 +299,7 @@ test "collaborator: bf16 trunk, full mirror, MTP, ~11 layers resident and a cach
     try t.expectEqual(Tier.bf16, p.tier);
     try t.expect(p.attn_full and p.mtp_bytes > 0);
     // past cache_first slots a layer, whole layers (396 MiB as 4-bit rows) go resident
-    try t.expect(p.xres_layers >= 9 and p.xres_layers <= 13 and p.xcache_slots >= cache_first);
+    try t.expect(p.xres_layers >= 9 and p.xres_layers <= 13 and p.xcache_slots + 8 >= cache_first); // (256 MB steps)
     const used = p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.xres_bytes + p.xcache_mb * MiB;
     try t.expect(used <= collab_vram);
     // with resident layers off, the cache takes it: several GB (the old 3072 MB cap gave 49)

@@ -75,6 +75,18 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     try out.print("(4-bit experts made in {d:.1} s)\n", .{ms(engine.Gpu.now() - tq) / 1000});
     try measure(out, &dev_head, "device step, 4-bit experts", hid, toks);
     try measure(out, &host_head, "host, BF16 experts", hid, toks);
+    // the draft vocabulary: the first 32K ids' rows (which ones does not change the cost)
+    const ids = try a.alloc(u32, engine.draft_vocab.default_n);
+    for (ids, 0..) |*t, i| t.* = @intCast(i);
+    const full = try a.dupe(f32, try dev_head.draftLogits(hid[0..W], toks[0], dev_head.state.pos));
+    try dev_head.truncate(dev_head.state.pos - 1);
+    try dev_head.setVocab(ids);
+    const sub = try dev_head.draftLogits(hid[0..W], toks[0], dev_head.state.pos);
+    var err: f32 = 0;
+    for (sub, full[0..ids.len]) |x, y| err = @max(err, @abs(x - y));
+    try dev_head.truncate(dev_head.state.pos - 1);
+    try out.print("32K draft vocabulary: its logits within {d:.4} of the full head's\n", .{err});
+    try measure(out, &dev_head, "device step, 4-bit experts, 32K draft vocabulary", hid, toks);
 
     // the parts alone: the BF16 routed experts on the CPU, the lm_head on the GPU
     const st = &dev_head.state;
