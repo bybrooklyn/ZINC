@@ -8,7 +8,8 @@ const Pending = struct { conversation: []const u8, name: []const u8, decision: D
 
 var lock: std.atomic.Mutex = .unlocked;
 var pending: std.StringHashMapUnmanaged(*Pending) = .empty;
-var always: std.StringHashMapUnmanaged(void) = .empty; // tool names, owned
+var always: std.StringHashMapUnmanaged(void) = .empty; // "conversation\x00tool", owned
+const max_always = 4096; // past it the set starts over (a /v1 turn adds one per id)
 const gpa = std.heap.c_allocator;
 
 fn take() void {
@@ -28,18 +29,34 @@ pub fn nextId(buf: *[id_len]u8) []const u8 {
     return buf;
 }
 
-/// The user chose "always" for this tool name (kept until restart).
-pub fn alwaysAllowed(name: []const u8) bool {
-    take();
-    defer lock.unlock();
-    return always.contains(name);
+fn alwaysKey(buf: []u8, conversation: []const u8, name: []const u8) ?[]const u8 {
+    return std.fmt.bufPrint(buf, "{s}\x00{s}", .{ conversation, name }) catch null;
 }
 
-pub fn allowAlways(name: []const u8) !void {
+/// The user chose "always" for this tool in this conversation (or /v1 turn), until restart.
+/// It never skips the untrusted-content gate (loop.callOne).
+pub fn alwaysAllowed(conversation: []const u8, name: []const u8) bool {
+    if (conversation.len == 0) return false;
+    var buf: [512]u8 = undefined;
+    const k = alwaysKey(&buf, conversation, name) orelse return false;
     take();
     defer lock.unlock();
-    if (always.contains(name)) return;
-    try always.put(gpa, try gpa.dupe(u8, name), {});
+    return always.contains(k);
+}
+
+pub fn allowAlways(conversation: []const u8, name: []const u8) !void {
+    if (conversation.len == 0) return;
+    var buf: [512]u8 = undefined;
+    const k = alwaysKey(&buf, conversation, name) orelse return;
+    take();
+    defer lock.unlock();
+    if (always.contains(k)) return;
+    if (always.count() >= max_always) {
+        var it = always.keyIterator();
+        while (it.next()) |x| gpa.free(x.*);
+        always.clearRetainingCapacity();
+    }
+    try always.put(gpa, try gpa.dupe(u8, k), {});
 }
 
 /// Wait for `id`'s decision. `tick` runs about every 250 ms (an error ends the wait: the
@@ -62,7 +79,7 @@ pub fn wait(id: []const u8, conversation: []const u8, name: []const u8, timeout_
         const d = p.decision;
         lock.unlock();
         if (d != .pending) {
-            if (d == .always) try allowAlways(name);
+            if (d == .always) try allowAlways(conversation, name);
             return d;
         }
         if (waited >= timeout_ms) return .deny;
@@ -103,7 +120,8 @@ test "a waiting call gets its decision; always is remembered" {
     while (!decide(id, "c1", .always)) sleepMs(5);
     t.join();
     try std.testing.expectEqual(Decision.always, got);
-    try std.testing.expect(alwaysAllowed("web_search"));
+    try std.testing.expect(alwaysAllowed("c1", "web_search"));
+    try std.testing.expect(!alwaysAllowed("c2", "web_search") and !alwaysAllowed("", "web_search")); // not global
     try std.testing.expect(!decide(id, null, .allow)); // gone once decided
     try std.testing.expectEqual(Decision.deny, try wait("tx", "c", "n", 0, undefined, null));
 }

@@ -256,7 +256,7 @@ pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     var step: Step = .{ .id = id, .name = t.name, .args = args, .ok = false, .summary = "", .ms = 0, .preview = "" };
 
     const gate: ?[]const u8 = if (!o.tainted) null else if (t.gated) "untrusted_content" else if (std.mem.eql(u8, t.name, "fetch_url") and !o.urlAllowed(tool.str(obj, "url") orelse "")) "untrusted_content_new_url" else null;
-    const manual = env.mode == .manual and !approvals.alwaysAllowed(t.name);
+    const manual = env.mode == .manual and !approvals.alwaysAllowed(conversation, t.name);
     if (ask and (gate != null or manual)) {
         if (!sink.can_ask) {
             step.summary = "Needs approval (stream the request to approve)";

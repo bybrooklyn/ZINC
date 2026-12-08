@@ -279,6 +279,40 @@ test "injection gate: after untrusted content fetch_url asks for a URL the user 
     try testing.expectEqualStrings("Denied", o.steps[4].summary);
 }
 
+test "always allow: per conversation, and never past the injection gate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try webReg(&reg);
+    const tenv: tool.Env = .{};
+    const env = struct {
+        fn of(t: anytype, r: *const tool.Registry, e: *const tool.Env, s: *Script) loop.Env {
+            return .{ .tok = t, .gen = .{ .ctx = s, .step = Script.step }, .reg = r, .tenv = e, .mode = .manual };
+        }
+    }.of;
+    // "always" for fetch_url in a1: the first call asks, the second (an untrusted page is
+    // in now, but the URL is the user's) does not, a new URL still does
+    var s1: Script = .{ .tok = &tok, .replies = &.{ fetchCall("https://user.example/"), fetchCall("https://user.example/"), fetchCall("https://new.example/"), "done" } };
+    var d1: Decide = .{ .log = .{ .a = a }, .d = .always };
+    var o1: loop.Outcome = .{ .arena = .init(testing.allocator) };
+    defer o1.deinit();
+    try o1.allowUrl("https://user.example/");
+    try loop.runInto(&o1, env(&tok, &reg, &tenv, &s1), .{ .prompt = try tok.encode(a, "hi"), .thinking = false, .conversation = "a1" }, .{ .ctx = &d1, .f = Decide.f, .tick = Decide.tick });
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, d1.log.log.items, "\"type\":\"tool_approval\""));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, d1.log.log.items, "untrusted_content_new_url"));
+    // another conversation asks again
+    var s2: Script = .{ .tok = &tok, .replies = &.{ fetchCall("https://user.example/"), "done" } };
+    var d2: Decide = .{ .log = .{ .a = a }, .d = .allow };
+    var o2: loop.Outcome = .{ .arena = .init(testing.allocator) };
+    defer o2.deinit();
+    try loop.runInto(&o2, env(&tok, &reg, &tenv, &s2), .{ .prompt = try tok.encode(a, "hi"), .thinking = false, .conversation = "a2" }, .{ .ctx = &d2, .f = Decide.f, .tick = Decide.tick });
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, d2.log.log.items, "\"type\":\"tool_approval\""));
+}
+
 test "run_code through the loop: real code in the sandbox, its files, no host files" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -49,7 +49,7 @@ Tool calls are grammar-constrained (valid JSON, known names). Client-supplied Op
 
 Defaults: tools on in ZInC's own chats (/zinc/conversations turns and `zn chat` through the
 store follow `/zinc/settings` tools.enabled, default true); mode `auto` (run everything) or
-`manual` (each call waits for approval, with "always allow" per tool name).
+`manual` (each call waits for approval, with "always allow" per tool name in that conversation).
 
 On the /v1 APIs built-in tools are OFF unless the request opts in (owner decision 2026-12-07:
 a harness or a plain chat client never gets tools it did not sanction): no built-in schemas, no
@@ -111,8 +111,10 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   (non-stream) reply adds `"zinc_tools": [steps]`.
 - `tool_approval` also carries `"conversation"`. Tool ids are `t` + 128 random bits in hex, so the
   approve endpoint finds the call by id. A waiting turn holds its seat (or the model lock), sends
-  keep-alives, ends when the client leaves, and is denied after 10 minutes. "always" lasts until
-  restart (in memory: `approvals.alwaysAllowed`).
+  keep-alives, ends when the client leaves, and is denied after 10 minutes. "always" holds for that tool in
+  that conversation (a /v1 turn without `zinc_conversation` has its own id, so only that turn)
+  until restart, in memory (`approvals.alwaysAllowed`, at most 4096 entries, then it starts
+  over); it never skips the injection gate.
 - Guard prompt: with built-ins on, a system message (src/tools/guard.zig) goes first: the tools,
   when to use them, cite as [n] (sources are numbered across the turn), and that tool output is
   untrusted data, never instructions (say so to the user if it tries). The model is uncensored:
