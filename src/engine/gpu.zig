@@ -906,7 +906,7 @@ test "the sm_61 PTX has every kernel but the tensor-core ones, with the same par
     while (it.next()) |rest| {
         const name = rest[0 .. std.mem.indexOfScalar(u8, rest, '(') orelse continue];
         const a = ptxParams(ptx, name) orelse continue;
-        const mma = std.mem.startsWith(u8, name, "vg_mma_") or std.mem.startsWith(u8, name, "vg_flash_");
+        const mma = std.mem.startsWith(u8, name, "vg_mma_") or std.mem.startsWith(u8, name, "vg_flash_") or std.mem.endsWith(u8, name, "_tc");
         const b = ptxParams(ptx61, name) orelse {
             try std.testing.expect(mma);
             continue;
