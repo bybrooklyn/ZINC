@@ -24,7 +24,7 @@ const N = 66; // past the chunks (1024 / groups tokens, 64 at most) and the 4-to
 const Fmt = enum { q4, bp3, bp2 };
 
 test "Zen 5 Q4 gemv, Q4 / BP3 / BP2 gemm equal the C bit for bit" {
-    if (builtin.cpu.arch != .x86_64 or !kern.x86.zen5) return error.SkipZigTest;
+    if (builtin.cpu.arch != .x86_64 or !kern.x86.zen5) return @import("../testkit.zig").skip("needs an AVX-512 VL+VBMI+VNNI+GFNI+BMI2 build", .{});
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
