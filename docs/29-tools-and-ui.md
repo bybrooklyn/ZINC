@@ -32,7 +32,10 @@ Names the model sees (JSON schema args), executed by zn:
   snippet) and cut to n. The text: `Results for "q" (past month; today is YYYY-MM-DD):`, then per
   hit `[n] title` / `url · domain · date` / snippet (footnote marks like `[9]` removed), and what
   was left out. The same query again in a turn answers with its earlier numbers, no request.
-  DuckDuckGo's 202/anomaly page reads "refused (too many searches)".
+  A query with "newest", "latest", "recent", "today", "this week"… gets the current year added
+  (when it names none) and, without a `recency`, the past month (any date if that finds
+  nothing); the result says so. DuckDuckGo's 202/anomaly page: asked once more after 1.5 s,
+  then its lite page; still refused reads "refused (too many searches)".
 - `fetch_url {url, query?, section?}`: the page's main text (src/tools/reader.zig: title, date and
   canonical URL from meta/JSON-LD/<time>; the one big <article>, else <main>, else <body>; nav,
   footer, aside, forms, hidden nodes, Readability-style chrome class names and link-heavy blocks
@@ -47,7 +50,9 @@ Names the model sees (JSON schema args), executed by zn:
   by canonical URL (no scheme, lower-case host without www., no fragment or `utm_*`/`ref`
   parameters, arXiv /pdf/ and versions folded into /abs/). A page found again, by another search
   or a fetch, keeps its n. `tool_end` sources carry that n, so the same n can appear in several
-  steps: show each n once.
+  steps: show each n once. A call numbers its own sources from `Ctx.first_source` and reads the
+  table only through `Ctx.turn` (so calls can run at once); the loop then merges each result in
+  call order (`tool.intoTurn`), which renumbers the `[n] ` opening each source's line.
 - `<data>/search.json` (read at start, no API; nothing on by default):
   `{"backend":"searxng","url":"http://host:8888"}` (needs `format: json` enabled in SearXNG's
   settings.yml; this one URL may be on the LAN or Tailscale, no redirects followed),
