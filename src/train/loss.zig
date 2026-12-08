@@ -1,5 +1,7 @@
 //! KL(target || head) over the full vocabulary from a target's top-k log-probabilities plus
 //! its tail mass (spread over the tail as the head spreads it), and dL/dxf through lm_head.
+//! With a draft vocabulary (lm_head its rows, `map` each id's row or null) targets outside it
+//! join the tail, and agreement needs the target's argmax inside it.
 const std = @import("std");
 const Mat = @import("../engine/mat.zig").Mat;
 const gemm = @import("gemm.zig");
@@ -14,6 +16,10 @@ pub const Stats = struct {
 /// Rows of 64 positions: logits, then dz in place, then dxf += dz lm_head (scaled by `scale`,
 /// so a step's mean loss has the gradient). dxf null: loss only.
 pub fn run(c: Ctx, lm_head: Mat, n: usize, k: usize, xf: []const f32, ids: []const u32, lq: []const f32, scale: f32, dxf: ?[]f32) !Stats {
+    return runMap(c, lm_head, null, n, k, xf, ids, lq, scale, dxf);
+}
+
+pub fn runMap(c: Ctx, lm_head: Mat, map: ?[]const ?u32, n: usize, k: usize, xf: []const f32, ids: []const u32, lq: []const f32, scale: f32, dxf: ?[]f32) !Stats {
     const H = lm_head.cols;
     const V = lm_head.rows;
     const nb = @min(n, 64);
@@ -24,7 +30,7 @@ pub fn run(c: Ctx, lm_head: Mat, n: usize, k: usize, xf: []const f32, ids: []con
     while (i < n) : (i += nb) {
         const m = @min(nb, n - i);
         try gemm.fwd(c.gpa, c.pool, lm_head, m, xf[i * H ..][0 .. m * H], z[0 .. m * V]);
-        var job: Job = .{ .z = z, .V = V, .k = k, .ids = ids[i * k ..][0 .. m * k], .lq = lq[i * k ..][0 .. m * k], .scale = scale, .grad = dxf != null };
+        var job: Job = .{ .z = z, .V = V, .k = k, .ids = ids[i * k ..][0 .. m * k], .lq = lq[i * k ..][0 .. m * k], .scale = scale, .grad = dxf != null, .map = map };
         if (c.pool) |p| p.run(m, &job, Job.work) else for (0..m) |r| Job.work(&job, r);
         for (job.loss[0..m], job.agree[0..m]) |l, a| {
             st.loss += l;
@@ -44,21 +50,32 @@ const Job = struct {
     lq: []const f32,
     scale: f32,
     grad: bool,
+    map: ?[]const ?u32,
     loss: [64]f64 = undefined,
     agree: [64]bool = undefined,
 
     fn work(p: *anyopaque, r: usize) void {
         const j: *Job = @ptrCast(@alignCast(p));
         const z = j.z[r * j.V ..][0..j.V];
-        const ids = j.ids[r * j.k ..][0..j.k];
-        const lq = j.lq[r * j.k ..][0..j.k];
+        var idb: [256]u32 = undefined;
+        var lqb: [256]f32 = undefined;
+        var nk: usize = 0; // the targets with a row
+        for (j.ids[r * j.k ..][0..j.k], j.lq[r * j.k ..][0..j.k]) |t, q| {
+            const row = if (j.map) |m| m[t] orelse continue else t;
+            idb[nk] = row;
+            lqb[nk] = q;
+            nk += 1;
+        }
+        const ids = idb[0..nk];
+        const lq = lqb[0..nk];
+        const top1 = if (j.map) |m| m[j.ids[r * j.k]] else j.ids[r * j.k];
         var mx: f32 = -std.math.inf(f32);
         var arg: usize = 0;
         for (z, 0..) |v, t| if (v > mx) {
             mx = v;
             arg = t;
         };
-        j.agree[r] = arg == ids[0];
+        j.agree[r] = top1 != null and arg == top1.?;
         var all: f64 = 0;
         for (z) |v| all += @exp(v - mx);
         var top: f64 = 0; // the head's mass on the target's ids
@@ -85,3 +102,43 @@ const Job = struct {
         for (z) |*v| v.* *= j.scale;
     }
 };
+
+test "loss over a draft vocabulary: dxf matches finite differences, outside targets join the tail" {
+    const gpa = std.testing.allocator;
+    const V = 12;
+    const H = 8;
+    const n = 3;
+    const k = 4;
+    var prng = std.Random.DefaultPrng.init(3);
+    const r = prng.random();
+    var w: [V * H]f32 = undefined;
+    for (&w) |*v| v.* = r.floatNorm(f32);
+    const sub = [_]u32{ 0, 2, 3, 5, 7, 8, 11 }; // the draft vocabulary's rows of w
+    var ws: [sub.len * H]f32 = undefined;
+    for (sub, 0..) |t, i| @memcpy(ws[i * H ..][0..H], w[t * H ..][0..H]);
+    var map: [V]?u32 = @splat(null);
+    for (sub, 0..) |t, i| map[t] = @intCast(i);
+    const lm = gemm.fm(sub.len, H, &ws);
+    var xf: [n * H]f32 = undefined;
+    for (&xf) |*v| v.* = r.floatNorm(f32);
+    const ids = [_]u32{ 3, 4, 0, 9, 1, 2, 5, 6, 7, 8, 10, 11 }; // 4 and 9, 1, 6, 10 outside
+    const lq = [_]f32{ -0.5, -1.5, -2.5, -3.0, -0.3, -1.9, -2.2, -4.0, -1.0, -1.2, -2.0, -3.3 };
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const c: Ctx = .{ .gpa = gpa, .a = ar.allocator(), .pool = null };
+    var dxf: [n * H]f32 = @splat(0);
+    const s = try runMap(c, lm, &map, n, k, &xf, &ids, &lq, 1, &dxf);
+    try std.testing.expect(s.loss > 0);
+    const eps: f32 = 1e-3;
+    for (0..n * H) |i| {
+        const x0 = xf[i];
+        xf[i] = x0 + eps;
+        const up = (try runMap(c, lm, &map, n, k, &xf, &ids, &lq, 1, null)).loss;
+        xf[i] = x0 - eps;
+        const dn = (try runMap(c, lm, &map, n, k, &xf, &ids, &lq, 1, null)).loss;
+        xf[i] = x0;
+        try std.testing.expectApproxEqAbs((up - dn) / (2 * eps), dxf[i], 2e-3 + 0.02 * @abs(dxf[i]));
+    }
+    // row 2's argmax target (9) is outside: never agrees
+    try std.testing.expect(s.agree <= 2);
+}

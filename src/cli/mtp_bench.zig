@@ -21,6 +21,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     const a = arena_state.allocator();
     const gpu = engine.Gpu.init(gpa, 0) catch {
         try out.writeAll("bench mtp: no GPU\n");
+        try out.flush();
         return 1;
     };
     defer gpu.deinit();
@@ -57,6 +58,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     dev_head.useGpu(gpu);
     if (dev_head.dev == null) {
         try out.writeAll("bench mtp: the head's matrices did not all fit in VRAM\n");
+        try out.print("(VRAM free {d} MiB)\n", .{gpu.freeVram() >> 20});
+        try out.flush();
         return 1;
     }
     var host_head = try engine.Mtp.init(gpa, &base, &ckpt); // same weights, no device step

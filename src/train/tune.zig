@@ -1,5 +1,7 @@
 //! Self-distillation of the head on stored windows: AdamW over the trained values, a window
-//! a step, the last ~5% of windows held out for the loss and agreement it reports.
+//! a step, the last ~5% of windows held out for the loss and agreement it reports. Keeps the
+//! values with the best held-out agreement (the draft's acceptance at depth 1); stops after
+//! `patience` evaluations without a better one.
 const std = @import("std");
 const shutdown = @import("../sys/shutdown.zig");
 const Pool = @import("../engine/pool.zig").Pool;
@@ -16,7 +18,10 @@ pub const Opts = struct {
     wd: f32 = 0,
     eval_every: usize = 100,
     eval_windows: usize = 16,
+    patience: usize = 4, // 0: never stop early
     seed: u64 = 1,
+    /// Each id's row in a draft vocabulary's lm_head (net.lm_head its rows), or null.
+    map: ?[]const ?u32 = null,
 };
 
 pub const Eval = struct {
@@ -33,6 +38,7 @@ const Run = struct {
     rd: *data.Reader,
     win: data.Window,
     arena: std.heap.ArenaAllocator,
+    map: ?[]const ?u32,
 
     /// One window: its loss stats, and gradients added when `grad`.
     fn window(r: *Run, i: usize, grad: bool) !loss.Stats {
@@ -44,7 +50,7 @@ const Run = struct {
         const xf = try c.alloc(n * H);
         var f = try r.net.forward(c, n, r.win.hid, r.win.tok1, xf);
         const dxf = if (grad) try c.zeros(n * H) else null;
-        const s = try loss.run(c, r.net.lm_head, n, r.rd.h.k, xf, r.win.ids, r.win.lq, 1.0 / @as(f32, @floatFromInt(n)), dxf);
+        const s = try loss.runMap(c, r.net.lm_head, r.map, n, r.rd.h.k, xf, r.win.ids, r.win.lq, 1.0 / @as(f32, @floatFromInt(n)), dxf);
         if (grad) try r.net.backward(c, n, &f, dxf.?);
         return s;
     }
@@ -73,7 +79,7 @@ pub fn train(gpa: std.mem.Allocator, pool: ?*Pool, net: *head.Net, rd: *data.Rea
     const ev_lo = if (held == 0) 0 else n_train + held - @min(held, o.eval_windows);
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
-    var r: Run = .{ .gpa = gpa, .pool = pool, .net = net, .rd = rd, .win = try data.Window.alloc(ar.allocator(), rd.h), .arena = std.heap.ArenaAllocator.init(gpa) };
+    var r: Run = .{ .gpa = gpa, .pool = pool, .net = net, .rd = rd, .win = try data.Window.alloc(ar.allocator(), rd.h), .arena = std.heap.ArenaAllocator.init(gpa), .map = o.map };
     defer r.arena.deinit();
     const m = try ar.allocator().alloc(f32, net.theta.len);
     const v = try ar.allocator().alloc(f32, net.theta.len);
@@ -85,6 +91,9 @@ pub fn train(gpa: std.mem.Allocator, pool: ?*Pool, net: *head.Net, rd: *data.Rea
     const rnd = prng.random();
 
     const before = try r.eval(ev_lo, nw);
+    const best_theta = try ar.allocator().dupe(f32, net.theta);
+    var best = before;
+    var stale: usize = 0;
     if (out) |w| {
         try w.print("mtp-tune: {d} windows of {d} ({d} held out), {d} values trained; held-out KL {d:.4}, top-1 agreement {d:.2}%\n", .{ nw, rd.h.n, held, net.theta.len, before.loss, 100 * before.agree });
         try w.flush();
@@ -117,17 +126,30 @@ pub fn train(gpa: std.mem.Allocator, pool: ?*Pool, net: *head.Net, rd: *data.Rea
             p.* -= lr * ((mm.* / c1) / (@sqrt(vv.* / c2) + 1e-8) + o.wd * p.*);
         }
         const last = s + 1 == o.steps;
-        if (out) |w| if ((s + 1) % o.eval_every == 0 or last) {
+        if ((s + 1) % o.eval_every == 0 or last) {
             const e = try r.eval(ev_lo, nw);
-            const nf: f64 = @floatFromInt(@max(tn, 1));
-            try w.print("step {d}/{d}: train KL {d:.4} top-1 {d:.2}% | held-out KL {d:.4} top-1 {d:.2}% | lr {e:.2} |g| {d:.3}\n", .{ s + 1, o.steps, tl / nf, 100 * @as(f64, @floatFromInt(ta)) / nf, e.loss, 100 * e.agree, lr, gn });
-            try w.flush();
+            const better = e.agree > best.agree or (e.agree == best.agree and e.loss < best.loss);
+            if (better) {
+                best = e;
+                @memcpy(best_theta, net.theta);
+                stale = 0;
+            } else stale += 1;
+            if (out) |w| {
+                const nf: f64 = @floatFromInt(@max(tn, 1));
+                try w.print("step {d}/{d}: train KL {d:.4} top-1 {d:.2}% | held-out KL {d:.4} top-1 {d:.2}%{s} | lr {e:.2} |g| {d:.3}\n", .{ s + 1, o.steps, tl / nf, 100 * @as(f64, @floatFromInt(ta)) / nf, e.loss, 100 * e.agree, if (better) " (best)" else "", lr, gn });
+                try w.flush();
+            }
             tl = 0;
             ta = 0;
             tn = 0;
-        };
+            if (o.patience > 0 and stale >= o.patience) {
+                if (out) |w| try w.print("mtp-tune: no better held-out agreement in {d} evaluations: stopping\n", .{stale});
+                break;
+            }
+        }
     }
-    return .{ .before = before, .after = try r.eval(ev_lo, nw) };
+    @memcpy(net.theta, best_theta);
+    return .{ .before = before, .after = best };
 }
 
 /// Linear warmup, then cosine down to a tenth.

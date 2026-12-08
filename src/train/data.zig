@@ -13,8 +13,8 @@ pub const Header = extern struct {
     width: u32, // hidden * hc_count
     vocab: u32,
     k: u32,
-    windows: u32,
-    pad: u32 = 0,
+    windows: u32, // at the start; readers count whole records instead (appends resume)
+    src: u32 = 0, // the token stream's hash: a resume must see the same text
 };
 
 pub fn recordBytes(h: Header) usize {
@@ -48,9 +48,9 @@ pub const Reader = struct {
         if (try f.readPositionalAll(io, &hb, 0) != hb.len) return error.BadData;
         const h = std.mem.bytesToValue(Header, &hb);
         if (!std.mem.eql(u8, &h.magic, "ZMTD") or h.version != 1 or h.n == 0 or h.k == 0 or h.k > 256) return error.BadData;
-        const st = try f.stat(io);
-        if (st.size != @sizeOf(Header) + recordBytes(h) * h.windows) return error.BadData;
-        return .{ .file = f, .io = io, .h = h, .buf = try a.alloc(u8, recordBytes(h)) };
+        var hh = h;
+        hh.windows = try records(io, f, h);
+        return .{ .file = f, .io = io, .h = hh, .buf = try a.alloc(u8, recordBytes(h)) };
     }
 
     pub fn close(r: *Reader) void {
@@ -63,6 +63,18 @@ pub const Reader = struct {
         decode(r.h, r.buf, w);
     }
 };
+
+/// Whole records in f (a cut-off last one is not counted).
+pub fn records(io: std.Io, f: std.Io.File, h: Header) !u32 {
+    const size = (try f.stat(io)).size;
+    if (size < @sizeOf(Header)) return error.BadData;
+    return @intCast((size - @sizeOf(Header)) / recordBytes(h));
+}
+
+/// The hash Header.src holds for a token stream.
+pub fn srcHash(tokens: []const u32) u32 {
+    return @truncate(std.hash.Wyhash.hash(0x6d7470, std.mem.sliceAsBytes(tokens)));
+}
 
 fn decode(h: Header, b: []const u8, w: *Window) void {
     const n: usize = h.n;
@@ -95,11 +107,24 @@ pub fn topk(z: []const f32, ids: []u32, lq: []f32) void {
 /// Writes windows of n positions from `tokens` (n + 1 each) as the main model sees them,
 /// each from a fresh state. Needs st.dev == null. Returns the windows written.
 pub fn collect(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, tokens: []const u32, n: usize, k: usize, w: *std.Io.Writer, progress: ?*std.Io.Writer) !u32 {
+    return collectFrom(gpa, model, st, tokens, n, k, w, progress, .{});
+}
+
+pub const From = struct {
+    start: u32 = 0, // windows already in the file (0: write the header first)
+    until_ns: ?u64 = null, // stop after the window that passes this (Gpu.now clock)
+};
+
+/// collect from window o.start on (appending to a file that holds those), until o.until_ns.
+/// Returns the windows in the file.
+pub fn collectFrom(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, tokens: []const u32, n: usize, k: usize, w: *std.Io.Writer, progress: ?*std.Io.Writer, o: From) !u32 {
     const V = model.cfg.vocab_size;
     const W = st.streams.len;
     const windows: u32 = @intCast(tokens.len / (n + 1));
-    const h: Header = .{ .n = @intCast(n), .width = @intCast(W), .vocab = @intCast(V), .k = @intCast(k), .windows = windows };
-    try w.writeAll(std.mem.asBytes(&h));
+    const h: Header = .{ .n = @intCast(n), .width = @intCast(W), .vocab = @intCast(V), .k = @intCast(k), .windows = windows, .src = srcHash(tokens) };
+    if (o.start == 0) try w.writeAll(std.mem.asBytes(&h));
+    const now = @import("../engine/gpu.zig").Gpu.now;
+    const t0 = now();
     const chunk = 64; // positions a pass: 64 logits rows (64 MB at the real vocabulary)
     const logits = try gpa.alloc(f32, chunk * V);
     defer gpa.free(logits);
@@ -111,7 +136,8 @@ pub fn collect(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.S
     defer gpa.free(lq);
     const hid = try gpa.alloc(u16, n * W);
     defer gpa.free(hid);
-    for (0..windows) |wi| {
+    var done: u32 = o.start;
+    for (o.start..windows) |wi| {
         try shutdown.check();
         const toks = tokens[wi * (n + 1) ..][0 .. n + 1];
         st.reset(model);
@@ -131,11 +157,17 @@ pub fn collect(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.S
         try w.writeAll(std.mem.sliceAsBytes(ids));
         try w.writeAll(std.mem.sliceAsBytes(lq));
         try w.writeAll(std.mem.sliceAsBytes(hid));
-        if (progress) |o| {
-            try o.print("\rcollect: window {d}/{d}   ", .{ wi + 1, windows });
-            try o.flush();
+        try w.flush(); // whole records on disk: an interrupted run resumes after them
+        done += 1;
+        if (progress) |pw| {
+            const s = @as(f64, @floatFromInt(now() - t0)) / 1e9;
+            const rate = @as(f64, @floatFromInt((done - o.start) * (n + 1))) / @max(s, 1e-9);
+            const left = @as(f64, @floatFromInt((windows - done) * (n + 1))) / @max(rate, 1e-9);
+            try pw.print("\rcollect: window {d}/{d}, {d:.0} tok/s, {d:.0} min left   ", .{ done, windows, rate, left / 60 });
+            try pw.flush();
         }
+        if (o.until_ns) |u| if (now() > u) break;
     }
     try w.flush();
-    return windows;
+    return done;
 }
