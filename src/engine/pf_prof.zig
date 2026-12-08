@@ -57,7 +57,9 @@ pub fn fold() void {
     if (!on() or n == 0) return;
     B.syncEvent(ev[n - 1]) catch {};
     for (1..n) |i| tot[@backingInt(cat[i])] += B.elapsedMs(ev[i - 1], ev[i]);
-    ev[0], ev[n - 1] = .{ ev[n - 1], ev[0] };
+    const last = ev[n - 1]; // the next interval's start (a temp: a destructure aliases)
+    ev[n - 1] = ev[0];
+    ev[0] = last;
     cat[0] = cat[n - 1];
     n = 1;
     var i: usize = 0;
