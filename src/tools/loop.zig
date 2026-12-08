@@ -209,13 +209,15 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
 
 const Seg = struct { text: []const u8, special: bool };
 
-/// `name` is among the turn's tools (OpenAI shape); no list: every built-in.
+/// `name` is among the turn's tools (OpenAI {function:{name}}, or Anthropic/Responses
+/// with a top-level name); no list: every built-in.
 fn offered(tools: ?Value, name: []const u8) bool {
     const t = tools orelse return true;
     if (t != .array) return true;
     for (t.array.items) |x| {
-        const f = if (x == .object) x.object.get("function") orelse continue else continue;
-        const n = if (f == .object) f.object.get("name") orelse continue else continue;
+        if (x != .object) continue;
+        const holder = if (x.object.get("function")) |f| f else x;
+        const n = if (holder == .object) holder.object.get("name") orelse continue else continue;
         if (n == .string and std.mem.eql(u8, n.string, name)) return true;
     }
     return false;
