@@ -20,7 +20,13 @@ export const SETTING_CONFIG_DEFAULT: Record<string, SettingsConfigValue> = {
 	[SETTINGS_KEYS.SYSTEM_MESSAGE]: '',
 	[SETTINGS_KEYS.THEME]: ColorMode.SYSTEM,
 	// ZInC: kept in zn too
+	zincPersonality: 'friendly',
+	zincPersonalityText: '',
+	zincPrompt: '',
+	zincPromptApi: false,
+	zincPromptOn: true,
 	zincThinking: 'high',
 	zincToolMode: 'auto',
-	zincTools: true
+	zincTools: true,
+	zincVerbosity: 'balanced'
 };

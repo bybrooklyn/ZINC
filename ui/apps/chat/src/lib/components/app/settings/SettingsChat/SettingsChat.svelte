@@ -82,6 +82,54 @@
 			type: SettingsFieldType.TEXTAREA
 		}
 	];
+	// ZInC: zn's system prompt (a zn that has one); its parts hide while it is off
+	const choice = (key: string, label: string, options: [string, string][]): SettingsFieldConfig => ({
+		key,
+		label,
+		options: options.map(([value, text]) => ({ label: text, value })),
+		type: SettingsFieldType.SELECT
+	});
+	const promptFields = $derived<SettingsFieldConfig[]>([
+		{
+			help: 'Sent first in every chat. Off: only your instructions, and the tools’ rules while tools are on.',
+			key: 'zincPromptOn',
+			label: 'Use the system prompt',
+			type: SettingsFieldType.CHECKBOX
+		},
+		...(settingsStore.config.zincPromptOn === false
+			? []
+			: [
+					choice('zincPersonality', 'Personality', [
+						['neutral', 'Neutral'],
+						['friendly', 'Friendly'],
+						['technical', 'Technical'],
+						['professional', 'Professional'],
+						['custom', 'Custom']
+					]),
+					...(settingsStore.config.zincPersonality === 'custom'
+						? [{ key: 'zincPersonalityText', label: 'Your personality', placeholder: 'Dry and to the point; a little humour is fine.', type: SettingsFieldType.TEXTAREA }]
+						: []),
+					choice('zincVerbosity', 'Verbosity', [
+						['concise', 'Concise'],
+						['balanced', 'Balanced'],
+						['detailed', 'Detailed']
+					]),
+					choice('zincThinking', 'Reasoning', [
+						['off', 'Off'],
+						['low', 'Low'],
+						['high', 'High'],
+						['xhigh', 'Extra High']
+					]),
+					{ help: 'Clear it to go back to the built-in text.', key: 'zincPrompt', label: 'Prompt', type: SettingsFieldType.TEXTAREA }
+				]),
+		{ ...INSTRUCTIONS[0], help: 'Added after the system prompt in every chat.' },
+		{
+			help: 'Also before the system messages of /v1/chat/completions requests.',
+			key: 'zincPromptApi',
+			label: 'For API clients too',
+			type: SettingsFieldType.CHECKBOX
+		}
+	]);
 	// ZInC: sent with each turn; empty leaves zn's default
 	const SAMPLING: SettingsFieldConfig[] = [
 		['temperature', 'Temperature', 'Randomness; 0 always picks the likeliest token.'],
@@ -183,9 +231,9 @@
 							<ZincNotifySetting />
 						</SettingsGroup>
 
-						<SettingsGroup sub title="System message">
+						<SettingsGroup sub title={settingsStore.promptDefault ? 'System prompt' : 'System message'}>
 							<SettingsChatEssentials
-								fields={INSTRUCTIONS}
+								fields={settingsStore.promptDefault ? promptFields : INSTRUCTIONS}
 								localConfig={settingsStore.config}
 								onConfigChange={handleConfigChange}
 							/>
@@ -217,7 +265,7 @@
 
 				<div class="mt-8 border-t border-border/30 pt-6 pb-6">
 					<p class="text-caption text-muted-foreground">
-						Instructions, thinking, tools and theme are kept in zn; the rest in this browser.
+						The system prompt, instructions, thinking, tools and theme are kept in zn; the rest in this browser.
 					</p>
 				</div>
 			</div>

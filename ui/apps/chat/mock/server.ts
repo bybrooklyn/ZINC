@@ -22,7 +22,15 @@ const files = new Map<string, { name: string; type: string; data: Uint8Array }>(
 const approvals = new Map<string, (d: string) => void>();
 const stopped = new Set<string>();
 const always = new Set<string>();
-let settings = { instructions: '', thinking: 'high', tools: { enabled: true, mode: 'auto' }, theme: 'system' };
+let settings = {
+	instructions: '',
+	thinking: 'high',
+	tools: { enabled: true, mode: 'auto' },
+	theme: 'system',
+	prompt: { enabled: true, text: '', personality: 'friendly', custom: '', verbosity: 'balanced', api: false }
+};
+// zn's built-in text (src/server/sys_prompt.zig)
+const PROMPT = "You are a helpful AI assistant running in ZInC.\n\nBe accurate, direct and honest. Correctness comes before agreement: if the user is wrong, say so and explain why. No flattery or empty praise. Say when you are unsure. Never invent facts, sources, quotes, numbers, results or abilities.\n\nSkip filler, repeated disclaimers and needless caveats. Ask a clarifying question only when you cannot reasonably go on without one. Reply in the user's language.\n\nWork through problems that need reasoning step by step, and check the result before you answer. When you write code, follow the existing architecture, style and dependencies, and add no abstraction it does not need. Never claim to have run, tested or measured anything you have not.\n\nUse Markdown when it helps. You know only what is in this conversation and what tools return: you have no memory of other conversations and no internet access unless a tool gives it.";
 let admin = { context: 262144, ram: 0, vram: 0, experts: '', mtp: 'auto', host: '127.0.0.1', tailscale: false };
 let mcp = { servers: [{ name: 'git', command: 'uvx', args: ['mcp-server-git'], env: {}, enabled: true }] };
 let seq = 0;
@@ -167,6 +175,7 @@ async function api(req: Request, url: URL): Promise<Response | null> {
 		if (m === 'PUT') settings = await req.json();
 		return J(settings);
 	}
+	if (p === '/zinc/system-prompt') return J({ default: PROMPT, system: settings.prompt.text || PROMPT, runtime: 'Runtime facts for this conversation:\nModel: Qwen4-35B-A3B' });
 	if (p === '/zinc/admin') {
 		if (m === 'PUT') admin = await req.json();
 		return J({ ...admin, tailscale_address: '100.101.102.103', status: 'experts: compiled 2026-12-07 (13.1 GB)' });

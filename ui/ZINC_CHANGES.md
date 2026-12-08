@@ -15,8 +15,8 @@ State lives in zn (docs/29); the stores are thin clients:
   `POST /zinc/conversations/import`).
 - `stores/chat`: a turn is one POST; the SSE carries deltas and `event: zinc` tool steps,
   approvals and the title; a reply still running is replayed from `…/stream`.
-- `stores/settings`: instructions, thinking, tools and theme from `/zinc/settings`; the rest stays
-  in the browser.
+- `stores/settings`: instructions, thinking, tools, theme and the system prompt (`prompt`, its
+  built-in text from `/zinc/system-prompt`) from `/zinc/settings`; the rest stays in the browser.
 
 Added, in upstream's components and style (`components/app/zinc/` unless named):
 
@@ -25,7 +25,9 @@ Added, in upstream's components and style (`components/app/zinc/` unless named):
 - `ChatMessageToolSteps`, `ChatMessageSources`: compact tool-step lines (upstream's trace row),
   numbered sources under the answer; the permission card asks Allow / Always / Deny and badges
   an approval asked after untrusted content.
-- Settings sections Admin (`/zinc/admin`, restart) and MCP servers (`/zinc/mcp`).
+- Settings sections Admin (`/zinc/admin`, restart) and MCP servers (`/zinc/mcp`); in General,
+  "System prompt" (on/off, personality, verbosity, reasoning, the editable text, instructions,
+  for API clients) in upstream's field styles.
 - `ZincStatsPanel` (`/zinc/stats`), `ZincSetupWizard` (`zn setup --web`), `ZincNotifySetting`
   (opt-in "Notify when a reply is ready", key `zincNotify`).
 - `zinc/rich/`: opt-in "Rich answers (experimental)" (key `zincRich`, off by default): a turn
