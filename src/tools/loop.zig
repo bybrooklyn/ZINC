@@ -106,6 +106,8 @@ pub const Outcome = struct {
     tainted: bool = false,
     /// The next source number ([n]), counted over the turn.
     next_source: usize = 1,
+    /// The turn's sources: one number per page (n, title, url, domain, date).
+    cites: tool.Cites = .{},
     /// URLs fetch_url may get after untrusted content without asking: the user's message's
     /// and this turn's web_search results' (exact match; never links from pages or MCP).
     allowed_urls: std.ArrayList([]const u8) = .empty,
@@ -281,17 +283,18 @@ pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     const start = if (subject.len > 0) try std.fmt.allocPrint(a, "{s} \u{201c}{s}\u{201d}", .{ t.verb, subject }) else t.verb;
     try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_start", .id = id, .name = t.name, .args = args, .summary = start }, .{}) });
     const t0 = nowMs();
-    var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source };
+    var ctx: tool.Ctx = .{ .arena = a, .env = env.tenv, .conversation = conversation, .first_source = o.next_source, .cites = &o.cites };
     const res: tool.Result = t.call(t, &ctx, obj) catch |e| .{ .ok = false, .text = try std.fmt.allocPrint(a, "error: {s}", .{@errorName(e)}), .summary = @errorName(e) };
     const text = try tool.clip(a, res.text, env.tenv.max_result);
     step.ok = res.ok;
     step.summary = res.summary;
     step.ms = nowMs() - t0;
-    step.preview = try tool.clip(a, text, 300);
+    step.preview = try tool.clip(a, if (res.preview.len > 0) res.preview else text, 300);
     step.text = text;
     step.sources = res.sources;
     step.files = res.files;
-    o.next_source += res.sources.len;
+    for (res.sources) |src| try o.cites.note(a, src);
+    o.next_source = o.cites.next();
     if (std.mem.eql(u8, t.name, "web_search")) for (res.sources) |src| try o.allowUrl(src.url);
     if (t.untrusted) o.tainted = true;
     try sendEnd(a, sink, step);

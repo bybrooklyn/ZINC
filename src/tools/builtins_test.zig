@@ -14,6 +14,13 @@ fn call(reg: *const tool.Registry, env: *const tool.Env, a: std.mem.Allocator, n
     return t.call(t, &c, v.object);
 }
 
+fn callIn(reg: *const tool.Registry, env: *const tool.Env, a: std.mem.Allocator, t: *tool.Cites, name: []const u8, args: []const u8) !tool.Result {
+    const x = reg.find(name).?;
+    var c: tool.Ctx = .{ .arena = a, .env = env, .conversation = "b1", .cites = t };
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, args, .{});
+    return x.call(x, &c, v.object);
+}
+
 test "web_search, fetch_url, read_file, search_files" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -39,6 +46,16 @@ test "web_search, fetch_url, read_file, search_files" {
     try testing.expectEqual(@as(usize, 2), r.sources.len);
     try testing.expectEqual(@as(usize, 3), r.sources[0].n);
     try testing.expect(std.mem.startsWith(u8, r.text, "[3] Home"));
+
+    // one table for the turn: pages found twice keep their numbers
+    var t: tool.Cites = .{};
+    const r1 = try callIn(&reg, &env, a, &t, "web_search", "{\"query\":\"zig lang\",\"n\":3}");
+    const r2 = try callIn(&reg, &env, a, &t, "web_search", "{\"query\":\"zig\",\"n\":3}");
+    try testing.expectEqual(@as(usize, 3), t.list.items.len);
+    for (r1.sources) |x| for (r2.sources) |y| if (std.mem.eql(u8, x.url, y.url)) try testing.expectEqual(x.n, y.n);
+    var wiki = false;
+    for (t.list.items) |x| wiki = wiki or std.mem.eql(u8, x.domain, "en.wikipedia.org");
+    try testing.expect(wiki);
 
     const p = try call(&reg, &env, a, "fetch_url", try std.fmt.allocPrint(a, "{{\"url\":\"{s}\"}}", .{s.url(&b, "/page")}));
     try testing.expect(std.mem.startsWith(u8, p.text, "[3] A & B ("));

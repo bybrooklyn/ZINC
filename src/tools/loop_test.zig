@@ -88,7 +88,7 @@ test "built-in calls run and the prompt grows by appending only" {
     try testing.expectEqual(loop.Choice.auto, script.choices.items[1]);
     try testing.expect(std.mem.indexOf(u8, ev.log.items, "\"type\":\"tool_start\",\"id\":\"t") != null);
     try testing.expect(std.mem.indexOf(u8, ev.log.items, "\"summary\":\"Reading \u{201c}a\u{201d}\"") != null);
-    try testing.expect(std.mem.indexOf(u8, ev.log.items, "\"sources\":[{\"n\":1,\"title\":\"T\",\"url\":\"http://x\"}]") != null);
+    try testing.expect(std.mem.indexOf(u8, ev.log.items, "\"sources\":[{\"n\":1,\"title\":\"T\",\"url\":\"http://x\",") != null);
 }
 
 test "a client tool ends the turn; the step limit ends it without tools" {

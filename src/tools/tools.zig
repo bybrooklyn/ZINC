@@ -14,6 +14,7 @@ pub const builtins = @import("builtins.zig");
 pub const ddg = @import("ddg.zig");
 pub const bm25 = @import("bm25.zig");
 pub const domains = @import("domains.zig");
+pub const cites = @import("cites.zig");
 
 /// What serve hands the HTTP layer: the built-ins (and MCP tools) and what they reach.
 pub const Runtime = struct {

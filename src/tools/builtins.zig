@@ -59,8 +59,8 @@ fn webSearch(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     if (hits.len == 0) return .{ .ok = false, .text = "No results (the search engine may have refused the request).", .summary = "No results" };
     var out: std.ArrayList(u8) = .empty;
     const src = try a.alloc(tool.Source, hits.len);
-    for (hits, src, 0..) |h, *s, k| {
-        s.* = .{ .n = c.first_source + k, .title = h.title, .url = h.url };
+    for (hits, src) |h, *s| {
+        s.* = try c.table().add(a, .{ .title = h.title, .url = h.url });
         try out.print(a, "[{d}] {s}\n{s}\n{s}\n\n", .{ s.n, h.title, h.url, h.snippet });
     }
     return .{ .text = out.items, .summary = try std.fmt.allocPrint(a, "Found {d} results", .{hits.len}), .sources = src };
@@ -90,11 +90,10 @@ fn fetchUrl(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
         try extract.utf8(a, page.body)
     else
         return .{ .ok = false, .text = try std.fmt.allocPrint(a, "unsupported content type {s}", .{ct}), .summary = "Unsupported type" };
-    const n = c.first_source;
     const text = try tool.clip(a, body, c.env.max_result -| 512);
     const host = if (std.Uri.parse(page.url)) |u| (if (u.host) |h| try h.toRawMaybeAlloc(a) else page.url) else |_| page.url;
-    const src = try a.dupe(tool.Source, &.{.{ .n = n, .title = title, .url = page.url }});
-    return .{ .text = try std.fmt.allocPrint(a, "[{d}] {s} ({s})\n\n{s}", .{ n, title, page.url, text }), .summary = try std.fmt.allocPrint(a, "Read {s}", .{host}), .sources = src };
+    const src = try a.dupe(tool.Source, &.{try c.table().add(a, .{ .title = title, .url = page.url })});
+    return .{ .text = try std.fmt.allocPrint(a, "[{d}] {s} ({s})\n\n{s}", .{ src[0].n, title, page.url, text }), .summary = try std.fmt.allocPrint(a, "Read {s}", .{host}), .sources = src };
 }
 
 /// An attached document's extracted text by name, else the workspace file.

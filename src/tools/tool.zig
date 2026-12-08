@@ -4,7 +4,9 @@ const files = @import("files.zig");
 const web = @import("web.zig");
 const Domains = @import("domains.zig").Domains;
 
-pub const Source = struct { n: usize = 0, title: []const u8, url: []const u8 };
+const cites = @import("cites.zig");
+pub const Source = cites.Source;
+pub const Cites = cites.Cites;
 pub const FileOut = struct { name: []const u8, url: []const u8 };
 
 /// What a call returns, allocated from the call's arena.
@@ -14,6 +16,8 @@ pub const Result = struct {
     summary: []const u8 = "", // one line for the UI
     sources: []const Source = &.{},
     files: []const FileOut = &.{},
+    /// tool_end's preview, if not the text's head.
+    preview: []const u8 = "",
 };
 
 /// What every call can reach.
@@ -33,6 +37,15 @@ pub const Ctx = struct {
     first_source: usize = 1,
     /// The pages web_search may show and fetch_url may read (a server-tool entry's lists).
     domains: ?*const Domains = null,
+    /// The turn's sources (one number per page); null: numbered from first_source.
+    cites: ?*Cites = null,
+    local: Cites = .{},
+
+    pub fn table(c: *Ctx) *Cites {
+        if (c.cites) |t| return t;
+        if (c.local.list.items.len == 0) c.local.base = c.first_source;
+        return &c.local;
+    }
 };
 
 pub const Tool = struct {
