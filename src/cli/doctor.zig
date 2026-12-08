@@ -105,7 +105,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
     } else try r.line(.ok, "run_code", "bubblewrap sandbox works (no network, workspace only)", .{});
 
     try out.print("\n{d} blocking, {d} warnings\n", .{ r.blocks, r.warns });
-    if (r.blocks > 0) try out.writeAll("Fix the FAIL lines first; `zn setup` does the downloads and the experts file.\n");
+    if (r.blocks > 0) try out.writeAll(if (mac) "Fix the FAIL lines first; on a Mac the model comes from a Linux box (docs/32 §6).\n" else "Fix the FAIL lines first; `zn setup` does the downloads and the experts file.\n");
     try out.flush();
     return if (r.blocks > 0) @backingInt(config.ExitCode.refused_resource) else 0;
 }
