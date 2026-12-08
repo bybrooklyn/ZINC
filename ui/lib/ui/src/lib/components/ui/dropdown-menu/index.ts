@@ -15,7 +15,6 @@ import { DropdownMenu as DropdownMenuPrimitive } from 'bits-ui';
 // annotated so svelte-package can name the types in the generated declarations
 const Sub: typeof DropdownMenuPrimitive.Sub = DropdownMenuPrimitive.Sub;
 const Root: typeof DropdownMenuPrimitive.Root = DropdownMenuPrimitive.Root;
-
 export {
 	CheckboxItem,
 	Content,

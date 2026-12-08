@@ -9,7 +9,6 @@ import Overlay from './drawer-overlay.svelte';
 import Portal from './drawer-portal.svelte';
 import Title from './drawer-title.svelte';
 import Trigger from './drawer-trigger.svelte';
-
 export {
 	Root,
 	NestedRoot,
@@ -22,7 +21,6 @@ export {
 	Trigger,
 	Portal,
 	Close,
-
 	//
 	Root as Drawer,
 	NestedRoot as DrawerNestedRoot,

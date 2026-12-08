@@ -47,29 +47,3 @@ export const LLAMA_UI_ALIASES = LLAMA_UI_EXPORTS.map(([specifier, path]) => ({
 	find: new RegExp(`^${specifier.replace(/[.]/g, '\\.').replace('*', '(.+)')}$`),
 	replacement: path.replace('*', '$1')
 }));
-
-/**
- * The entry points and the dependencies as TypeScript paths.
- * @param {string} nodeModules this app's node_modules, as the tsconfig that takes the paths sees it
- */
-export function llamaUiPaths(nodeModules) {
-	/** @type {Record<string, string[]>} */
-	const paths = {};
-
-	for (const [specifier, path] of LLAMA_UI_EXPORTS) paths[specifier] = [path];
-
-	for (const name of LLAMA_UI_DEPENDENCIES) {
-		paths[name] = [`${nodeModules}/${name}`];
-		paths[`${name}/*`] = [`${nodeModules}/${name}/*`];
-	}
-
-	// Svelte declares the subpaths with no file of their own (svelte/reactivity, svelte/attachments) in
-	// types/index.d.ts, which only its package exports point at; without this fallback, a library source
-	// that imports one would get its types from a second copy of Svelte in ui/lib/ui/node_modules
-	paths['svelte/*'] = [`${nodeModules}/svelte/*`, `${nodeModules}/svelte/types/index.d.ts`];
-
-	// the icons sit behind lucide's package exports, which a path mapping does not read
-	paths['@lucide/svelte/icons/*'] = [`${nodeModules}/@lucide/svelte/dist/icons/*`];
-
-	return paths;
-}

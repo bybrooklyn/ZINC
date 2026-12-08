@@ -177,12 +177,3 @@ export interface ToolStep {
 	/** waiting for Allow / Deny / Always (manual mode) */
 	waiting?: boolean;
 }
-
-export type ExportedConversation = {
-	conv: DatabaseConversation;
-	/** The conversation's group, so an import elsewhere can sort it into one of that name. */
-	group?: Pick<Group, 'id' | 'name'>;
-	messages: DatabaseMessage[];
-};
-
-export type ExportedConversations = ExportedConversation | ExportedConversation[];

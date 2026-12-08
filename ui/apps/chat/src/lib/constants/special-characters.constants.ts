@@ -3,9 +3,6 @@
 /** Line feed. */
 export const NEWLINE = '\n';
 
-/** Horizontal tab. */
-export const TAB = '\t';
-
 /** Non-breaking space. */
 export const NBSP = '\u00a0';
 

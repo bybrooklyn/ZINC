@@ -35,18 +35,6 @@ export const THEME_COLORS = {
 	}
 } as const;
 
-export const FAVICON_PATHS = {
-	ICO_DARK: 'favicon-dark.ico',
-	ICO_LIGHT: 'favicon.ico',
-	SVG_DARK: 'favicon-dark.svg',
-	SVG_LIGHT: 'favicon.svg'
-} as const;
-
-export const FAVICON_SELECTORS = {
-	ICO_48X48: 'link[rel="icon"][sizes="48x48"]',
-	SVG_ANY: 'link[rel="icon"][type="image/svg+xml"]'
-} as const;
-
 /**
  * The web app manifest. In the browser APP_NAME follows the env; the manifest plugin runs in
  * Node, where import.meta.env is not set, so it names the manifest with pwaManifest().
@@ -81,40 +69,6 @@ export function pwaManifest(env: Record<string, string | undefined>) {
 	return { ...PWA_MANIFEST, name, short_name: name };
 }
 
-/** Apple device dimensions (logical points) and DPR, from Apple HIG. */
-export const APPLE_DEVICES = {
-	'640x1136': { dpr: 2, height: 568, width: 320 }, // iPhone 6/7/8 Plus
-	'744x1133': { dpr: 2, height: 573, width: 376 }, // iPad mini 8.3"
-	'750x1334': { dpr: 2, height: 667, width: 375 }, // iPhone 6/7/8, 14
-	'1032x1376': { dpr: 2, height: 1376, width: 1032 }, // iPad Air 13"
-	// iPhones (DPR 3)
-	'1170x2532': { dpr: 3, height: 844, width: 390 }, // iPhone 13, 15
-	'1179x2556': { dpr: 3, height: 852, width: 393 }, // iPhone 14, 15 Pro, 16
-	'1206x2622': { dpr: 3, height: 874, width: 402 }, // iPhone 16 Plus, 16e
-	'1284x2778': { dpr: 3, height: 926, width: 428 }, // iPhone 15 Plus
-	'1290x2796': { dpr: 3, height: 932, width: 430 }, // iPhone 15 Pro Max, 16 Pro
-	'1320x2868': { dpr: 3, height: 956, width: 440 }, // iPhone 16 Pro Max
-	'1640x2360': { dpr: 2, height: 1180, width: 820 }, // iPad Air 10.9"
-	// iPads (DPR 2)
-	'1668x2388': { dpr: 2, height: 1194, width: 834 }, // iPad Air 11", iPad 11"
-	'2048x2732': { dpr: 2, height: 1366, width: 1024 } // iPad Pro 12.9"
-} as const;
-
-export const PWA_FILE_PATHS = {
-	LEGACY_SERVICE_WORKER: '/sw.js',
-	MANIFEST: '/manifest.webmanifest',
-	SERVICE_WORKER: '/service-worker.js'
-} as const;
-
-/** The Vite plugin that serves manifest.webmanifest in dev and emits it with the build */
-export const PWA_MANIFEST_PLUGIN = {
-	/** Media type of a web app manifest (W3C Web App Manifest) */
-	CONTENT_TYPE: 'application/manifest+json',
-	/** Vite environment that builds the browser bundle, the one the manifest goes with */
-	ENVIRONMENT: 'client',
-	NAME: 'llamacpp:pwa-manifest'
-} as const;
-
 export const BUILD_CONFIG = {
 	GUIDE_COMMENT: `
 <!--
@@ -125,81 +79,4 @@ export const BUILD_CONFIG = {
 -->
 `.trim(),
 	OUTPUT_DIR: './dist'
-} as const;
-
-export const REGEX_PATTERNS = {
-	HEAD_CLOSE: /\t*<\/head>/,
-	SPLASH_FILE: /^apple-splash-(portrait|landscape)-(dark-)?(\d+)x(\d+)\.png$/
-} as const;
-
-// Device names used by @vite-pwa/assets-generator for splash screen generation.
-// Keep in sync with pwa-assets.config.ts.
-export const PWA_GENERATOR_DEVICES = [
-	'iPhone 13',
-	'iPhone 13 Pro',
-	'iPhone 13 Pro Max',
-	'iPhone 14',
-	'iPhone 14 Plus',
-	'iPhone 14 Pro',
-	'iPhone 14 Pro Max',
-	'iPhone 15',
-	'iPhone 15 Plus',
-	'iPhone 15 Pro',
-	'iPhone 15 Pro Max',
-	'iPhone 16',
-	'iPhone 16 Plus',
-	'iPhone 16 Pro',
-	'iPhone 16 Pro Max',
-	'iPhone 16e',
-	'iPhone SE 4"',
-	'iPhone SE 4.7"',
-	'iPad 11"',
-	'iPad Air 10.9"',
-	'iPad Air 11"',
-	'iPad Air 13"',
-	'iPad Pro 11"',
-	'iPad Pro 12.9"',
-	'iPad mini 8.3"'
-] as const;
-
-// PWA assets generator configuration — used by pwa-assets.config.ts
-// FAVICON_PADDING: fraction (0..1) of the icon reserved as equal margin on
-// each side of the icon PNG/ICO outputs. 0, because llama-brand's favicons
-// already carry their margin and optical centring.
-export const PWA_ASSET_GENERATOR = {
-	ADD_MEDIA_SCREEN: true,
-	BASE_PATH: './',
-	DARK_PREFIX: 'dark-',
-	FAVICON_PADDING: 0,
-	FIT_MODE: 'contain',
-	LINK_PRESET: '2023',
-	PNG_COMPRESSION_LEVEL: 9,
-	PNG_QUALITY: 60,
-	SPLASH_PADDING: 0.75,
-	XHTML: false
-} as const;
-
-export const SW_CONFIG = {
-	/** How long the update waits for the new worker to install and activate before reloading */
-	ACTIVATE_TIMEOUT_MS: 10000,
-	CHECK_INTERVAL_MS: 60000,
-	UPDATE_FETCH_OPTIONS: {
-		CACHE: 'no-store',
-		HEADERS: {
-			CACHE: 'no-store',
-			CACHE_CONTROL: 'no-cache'
-		}
-	}
-} as const;
-
-export const APPLE_META_TAGS = {
-	MOBILE_WEB_APP_CAPABLE: { content: 'yes', name: 'apple-mobile-web-app-capable' },
-	MOBILE_WEB_APP_TITLE: { name: 'apple-mobile-web-app-title' },
-	STATUS_BAR_STYLE: { content: 'black-translucent', name: 'apple-mobile-web-app-status-bar-style' }
-} as const;
-
-// Splash screen HTML link tag prefix used by generateSplashScreenLinks
-export const SPLASH_LINK = {
-	DARK_MEDIA_SUFFIX: ' and (prefers-color-scheme: dark)',
-	HTML: '<link rel="apple-touch-startup-image"'
 } as const;

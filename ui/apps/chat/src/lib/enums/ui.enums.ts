@@ -19,21 +19,6 @@ export enum SidebarAction {
 	SETTINGS = 'settings'
 }
 
-/** Kind of a sidebar conversation section, which can be dragged into another order. */
-export enum SidebarSectionKind {
-	GROUP = 'group',
-	PINNED = 'pinned',
-	RECENT = 'recent'
-}
-
-/**
- * MCP prompt display variant
- */
-export enum McpPromptVariant {
-	ATTACHMENT = 'attachment',
-	MESSAGE = 'message'
-}
-
 /**
  * URL prefixes for protocol detection
  */
@@ -44,20 +29,6 @@ export enum UrlProtocol {
 	HTTPS = 'https:',
 	WEBSOCKET = 'ws:',
 	WEBSOCKET_SECURE = 'wss:'
-}
-
-export enum HtmlInputType {
-	FILE = 'file'
-}
-
-/**
- * Alert level that drives the context gauge dial color.
- */
-export enum ColorLevel {
-	CRITICAL = 'critical',
-	NEUTRAL = 'neutral',
-	OK = 'ok',
-	WARNING = 'warning'
 }
 
 /**

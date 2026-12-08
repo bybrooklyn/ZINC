@@ -10,7 +10,6 @@ import Trigger from './context-menu-trigger.svelte';
 import { ContextMenu as ContextMenuPrimitive } from 'bits-ui';
 const Sub = ContextMenuPrimitive.Sub;
 const Root = ContextMenuPrimitive.Root;
-
 export {
 	Content,
 	Root as ContextMenu,

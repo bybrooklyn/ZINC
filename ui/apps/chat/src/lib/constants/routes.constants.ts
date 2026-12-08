@@ -1,15 +1,5 @@
 import type { RouteId } from '$app/types';
 
-/** Query params the chat routes read from the URL. */
-export const URL_PARAMS = {
-	/** Load the selected model instead of waiting for the first message. */
-	LOAD: 'load',
-	/** Model to select. */
-	MODEL: 'model',
-	/** Prompt to send on arrival. */
-	QUERY: 'q'
-} as const;
-
 /**
  * Route ids of the app's pages, as `page.route.id` reports them. Navigate with
  * `resolve(ROUTES.MODELS)` from `$app/paths`, which checks the route exists and returns its URL

@@ -5,44 +5,6 @@ export enum ToolSource {
 	SERVER = 'server'
 }
 
-export enum ToolPermissionDecision {
-	ALWAYS = 'always',
-	ALWAYS_SERVER = 'always_server',
-	DENY = 'deny',
-	ONCE = 'once'
-}
-
-/** Bypassing permissions takes two confirmations: are you sure, then typing a phrase. */
-export enum BypassConfirmStep {
-	SURE = 'sure',
-	TYPE = 'type'
-}
-
-/** When a tool call waits for the user's approval. */
-export enum ToolPermissionMode {
-	/** Ask before every call, always allowed or not. */
-	ASK = 'ask',
-	/** Ask, unless the tool was always allowed. */
-	AUTO = 'auto',
-	/** Run every call without asking. */
-	BYPASS = 'bypass'
-}
-
-export enum ToolResponseField {
-	ERROR = 'error',
-	PLAIN_TEXT = 'plain_text_response'
-}
-
-/**
- * Entry types accepted by the `file_glob_search` tool's `type` parameter.
- * Mirrors the server-side validation in server-tools.cpp.
- */
-export enum GlobSearchType {
-	ALL = 'all',
-	DIR = 'dir',
-	FILE = 'file'
-}
-
 /**
  * Wire-format identifiers for server and browser tools. The string
  * value matches what the model emits in tool call names, so comparing
@@ -70,19 +32,6 @@ export enum BuiltInTool {
 	SERVER_GREP_SEARCH = 'grep_search',
 	SERVER_READ_FILE = 'read_file',
 	SERVER_WRITE_FILE = 'write_file'
-}
-
-/** Wire values of the `search_chats` `message_selection` parameter */
-export enum SearchChatsMessageSelection {
-	EARLIEST = 'earliest',
-	LATEST = 'latest',
-	MATCHING = 'matching'
-}
-
-/** Wire values of the `search_chats` `order_timestamp` parameter */
-export enum SearchChatsOrder {
-	ASC = 'asc',
-	DESC = 'desc'
 }
 
 /** What a background task is doing, as llama-server names it */

@@ -6,8 +6,3 @@ export const LANDING_EAGER_ROWS = 8;
 // Reasoning block: stickier because reasoning fires many small
 // incremental DOM writes that easily drift a few pixels off bottom.
 export const REASONING_SCROLL_AT_BOTTOM_THRESHOLD_PX = 64;
-// Streaming tool output (e.g. exec_shell_command): shell commands produce
-// lots of small line writes and the exit-code line appended at the tail
-// past the last user-visible frame is what triggers DOM drift, so use a
-// threshold generous enough to capture that tail flush.
-export const TOOL_RUNTIME_SCROLL_AT_BOTTOM_THRESHOLD_PX = 64;

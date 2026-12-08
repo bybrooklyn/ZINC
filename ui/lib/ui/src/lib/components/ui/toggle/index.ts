@@ -5,7 +5,6 @@ export {
 	type ToggleVariant,
 	type ToggleVariants
 } from './toggle.svelte';
-
 export {
 	Root,
 	//

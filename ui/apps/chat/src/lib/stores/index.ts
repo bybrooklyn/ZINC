@@ -4,5 +4,4 @@ export { conversationsStore } from './conversations/index.svelte';
 export { serverStore } from './llama-server.svelte';
 export { uiStore } from './ui.svelte';
 export { settingsStore } from './settings/index.svelte';
-export { versionStore } from './version.svelte';
 export { deviceStore } from './device.svelte';

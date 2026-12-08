@@ -35,12 +35,3 @@ export enum SettingsFieldType {
 	SELECT = 'select',
 	TEXTAREA = 'textarea'
 }
-
-/**
- * How a phone's settings list lays a field out: as a row of a group it shares with its
- * neighbours, or as a group of its own (a prompt, a choice of one).
- */
-export enum SettingsFieldBlock {
-	OWN = 'own',
-	ROWS = 'rows'
-}

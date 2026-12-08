@@ -181,12 +181,5 @@ function buildSuffixSet(suffixes: Record<string, readonly string[]>): Set<string
 	return set;
 }
 
-export const TWO_PART_PUBLIC_SUFFIXES = buildSuffixSet(ccTLD_PREFIXES);
-export const WILDCARD_PUBLIC_SUFFIXES = buildSuffixSet(WILDCARD_BASES);
-
 // Matches one or more trailing "/" characters at the end of a URL/path.
 export const TRAILING_SLASHES_REGEX = /\/+$/;
-
-// Protocols that apiFetch treats as absolute and passes through untouched.
-// Add a protocol here when a caller needs to fetch an absolute URL with it.
-export const API_ABSOLUTE_URL_PROTOCOLS = [UrlProtocol.HTTP, UrlProtocol.HTTPS] as const;

@@ -14,10 +14,6 @@ import {
 } from '#lib/constants/index.ts';
 import type { Element, ElementContent } from 'hast';
 
-export interface BlockIdGenerator {
-	(id: number): string;
-}
-
 /**
  * Creates an icon element with the given SVG content.
  */

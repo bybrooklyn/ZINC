@@ -11,29 +11,6 @@ import {
 } from '#lib/utils/index.ts';
 
 /**
- * Check if a display item represents an MCP prompt
- * (either from attachment type or uploaded file with mcpPrompt metadata)
- */
-export function isMcpPrompt(item: ChatAttachmentDisplayItem): boolean {
-	if (item.attachment?.type === AttachmentType.MCP_PROMPT) {
-		return true;
-	}
-
-	if (item.uploadedFile?.type === SpecialFileType.MCP_PROMPT && item.uploadedFile.mcpPrompt) {
-		return true;
-	}
-
-	return false;
-}
-
-/**
- * Check if a display item represents an MCP resource
- */
-export function isMcpResource(item: ChatAttachmentDisplayItem): boolean {
-	return item.attachment?.type === AttachmentType.MCP_RESOURCE;
-}
-
-/**
  * Gets the file type category from an uploaded file, checking both MIME type and extension
  */
 function getUploadedFileCategory(file: ChatUploadedFile): FileTypeCategory | null {

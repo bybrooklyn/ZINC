@@ -42,14 +42,3 @@ export enum AttachmentAction {
 	FILE_UPLOAD = 'onFileUpload',
 	SYSTEM_PROMPT_CLICK = 'onSystemPromptClick'
 }
-
-/**
- * Human-readable labels used when embedding attachments in outgoing messages.
- */
-export enum AttachmentLabel {
-	FILE = 'File',
-	MCP_PROMPT = 'MCP Prompt',
-	MCP_RESOURCE = 'MCP Resource',
-	PDF_FILE = 'PDF File',
-	VOICE_TRANSCRIPT = 'Voice message transcript'
-}

@@ -34,11 +34,6 @@ export function setServerBase(value: unknown): void {
 	serverBase = normalizeServerBase(value);
 }
 
-/** The server named by `config.json`, or an empty string when it is on the app's own origin. */
-export function getServerBase(): string {
-	return serverBase;
-}
-
 /**
  * Reads `config.json` once, before the app starts. A missing or broken file leaves the server
  * on the app's own origin, as does a host that is offline.

@@ -17,13 +17,6 @@ export { COLLAPSIBLE_TRANSITION_MS } from '@ggml-org/llama-ui/constants';
 export const COPY_FEEDBACK_RESET_MS = 1500;
 
 /**
- * Parts of a message where right-click keeps the browser's own menu (open or
- * copy a link, save an image, copy code or a field), not the message actions.
- */
-export const NATIVE_CONTEXT_MENU_SELECTOR =
-	'a, img, video, audio, pre, code, input, textarea, [contenteditable="true"]';
-
-/**
  * Open overlays that take Escape themselves, so what is under them leaves the key alone.
  * Not tooltips and hover cards, which only close on it.
  */
@@ -34,12 +27,6 @@ export const OPEN_OVERLAY_SELECTOR = [
 	'[role="listbox"][data-state="open"]',
 	'[data-slot="popover-content"][data-state="open"]'
 ].join(', ');
-
-/**
- * A sidebar section under a dragged chat, or one being moved: the faint tint
- * of the sidebar's resize handle, edged like the handle while it is dragged.
- */
-export const SIDEBAR_DRAG_HIGHLIGHT_CLASS = 'bg-foreground/6 ring-1 ring-foreground/15 ring-inset';
 
 /** How long a sidebar chat row takes to slide out of a section, or into one. */
 export const SIDEBAR_ROW_SLIDE_MS = 200;
@@ -65,7 +52,6 @@ export const SIDEBAR_SECTION_IDS = {
 	RECENT: 'recent'
 } as const;
 
-export const FORK_TREE_DEPTH_PADDING = 8;
 export const SYSTEM_MESSAGE_PLACEHOLDER = 'System message';
 
 /** Data attributes for app-level DOM contracts. */
@@ -81,19 +67,6 @@ export const UI_DATA_ATTRS = {
 	THUMBNAIL_INDEX: 'data-thumbnail-index'
 } as const;
 
-export const TOOL_GROUP_LABELS = {
-	[ToolSource.BROWSER]: 'Browser',
-	[ToolSource.CUSTOM]: 'JSON Schema',
-	[ToolSource.SERVER]: 'Server'
-} as const;
-
-export const TOOL_SERVER_LABELS = {
-	[ToolSource.BROWSER]: 'Browser Tools',
-	[ToolSource.CUSTOM]: 'Custom Tools',
-	[ToolSource.MCP]: 'MCP Tools',
-	[ToolSource.SERVER]: 'Server Tools'
-} as const;
-
 export const TOOLTIP_DELAY_DURATION = 500;
 
 /**
@@ -104,15 +77,6 @@ export const STATS_UNITS = {
 } as const;
 
 export const DEFAULT_MOBILE_BREAKPOINT = 768;
-
-/** Model rows mounted before the list scrolls; a local catalog can hold hundreds. */
-export const MODEL_ROW_WINDOW = 50;
-
-/** Models of one family shown before the rest fold behind a "show more" row. */
-export const FAMILY_ROW_WINDOW = 6;
-
-/** Recently used models kept per browser, most recent first. */
-export const RECENT_MODEL_LIMIT = 20;
 
 export const ICON_STRIP_TRANSITION_DURATION = 150;
 export const ICON_STRIP_TRANSITION_DELAY_MULTIPLIER = 50;
@@ -155,9 +119,6 @@ export const SIDEBAR_REVEAL_FLING_PX_PER_MS = 0.3;
 export const ROW_LONG_PRESS_MS = 450;
 /** Drift that cancels a row hold, so scrolling still works. */
 export const ROW_LONG_PRESS_SLOP_PX = 8;
-
-/** Max height for tool-result code blocks (json / source / diff / streaming code). */
-export const MAX_HEIGHT_CODE_BLOCK = '22rem';
 
 /**
  * The sidebar's actions, all at its top: a new chat and a search, then the app around the chats -

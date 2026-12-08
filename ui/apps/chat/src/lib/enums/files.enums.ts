@@ -162,13 +162,6 @@ export enum FileExtensionText {
 	ZIP = '.zip'
 }
 
-// MIME type prefixes for content detection
-export enum MimeTypePrefix {
-	AUDIO = 'audio/',
-	IMAGE = 'image/',
-	TEXT = 'text'
-}
-
 // MIME type enums
 export enum MimeTypeApplication {
 	JSON = 'application/json',

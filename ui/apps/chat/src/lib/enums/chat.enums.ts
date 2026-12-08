@@ -21,14 +21,6 @@ export enum StreamConnectionState {
 }
 
 /**
- * Reasoning format options for API requests.
- */
-export enum ReasoningFormat {
-	AUTO = 'auto',
-	NONE = 'none'
-}
-
-/**
  * Message roles for chat messages.
  */
 export enum MessageRole {
@@ -36,17 +28,6 @@ export enum MessageRole {
 	SYSTEM = 'system',
 	TOOL = 'tool',
 	USER = 'user'
-}
-
-/**
- * Message types for different content kinds.
- */
-export enum MessageType {
-	COMPACTION = 'compaction',
-	ROOT = 'root',
-	SYSTEM = 'system',
-	TEXT = 'text',
-	THINK = 'think'
 }
 
 /**
@@ -65,25 +46,6 @@ export enum ContentPartType {
 export enum ErrorDialogType {
 	SERVER = 'server',
 	TIMEOUT = 'timeout'
-}
-
-export enum ConversationSelectionMode {
-	EXPORT = 'export',
-	IMPORT = 'import'
-}
-
-/**
- * PDF view mode options for previewing PDF attachments.
- */
-export enum PdfViewMode {
-	PAGES = 'pages',
-	TEXT = 'text'
-}
-
-/** How much of a conversation a share uploads. */
-export enum ConversationShareScope {
-	ALL = 'all',
-	UP_TO_MESSAGE = 'up-to-message'
 }
 
 export enum ChatFormCommandAction {

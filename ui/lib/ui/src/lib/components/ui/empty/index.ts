@@ -4,7 +4,6 @@ import Description from './empty-description.svelte';
 import Header from './empty-header.svelte';
 import Media from './empty-media.svelte';
 import Title from './empty-title.svelte';
-
 export {
 	Root,
 	Header,

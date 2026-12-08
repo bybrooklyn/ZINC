@@ -8,10 +8,8 @@ import Overlay from './alert-dialog-overlay.svelte';
 import Title from './alert-dialog-title.svelte';
 import Trigger from './alert-dialog-trigger.svelte';
 import { AlertDialog as AlertDialogPrimitive } from 'bits-ui';
-
 const Root = AlertDialogPrimitive.Root;
 const Portal = AlertDialogPrimitive.Portal;
-
 export {
 	Root,
 	Title,

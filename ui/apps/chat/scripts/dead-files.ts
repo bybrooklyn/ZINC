@@ -61,7 +61,7 @@ function parse(file: string) {
 	const imps: Imp[] = [];
 	const names = (s: string) =>
 		s.split(',').map((x) => x.trim().replace(/^type\s+/, '').split(/\s+as\s+/)[0]).filter(Boolean);
-	for (const m of src.matchAll(/import\s+(type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/g)) {
+	for (const m of src.matchAll(/import\s+(type\s+)?([^'";]*?)\s+from\s+['"]([^'"]+)['"]/g)) {
 		const what = m[2];
 		const brace = what.match(/\{([\s\S]*)\}/);
 		const parts: string[] = brace ? names(brace[1]) : [];
@@ -87,7 +87,7 @@ function parse(file: string) {
 					const [orig, alias] = part.trim().replace(/^type\s+/, '').split(/\s+as\s+/);
 					if (orig) barrel.set(alias ?? orig, { spec: m[6], names: [orig], orig });
 				}
-		} else imps.push({ spec: m[6], names: '*' });
+		} else imps.push({ spec: m[6], names: m[2] === '*' ? '*' : m[3].split(',').map((x) => x.trim().replace(/^type\s+/, '').split(/\s+as\s+/)[0]).filter(Boolean) });
 	}
 	if (isBarrel && !barrel) barrel = new Map();
 	const r = { imps, barrel, stars };
@@ -96,14 +96,20 @@ function parse(file: string) {
 }
 
 const live = new Set<string>();
+const usedNames = new Map<string, Set<string>>();
 const seen = new Set<string>();
 function use(file: string, names: string[] | '*') {
 	const { imps, barrel, stars } = parse(file);
 	if (!barrel) {
+		const u = (usedNames.get(file) ?? new Set<string>()) as Set<string>;
+		if (names === '*') u.add('*');
+		else for (const n of names) u.add(n);
+		usedNames.set(file, u);
 		if (live.has(file)) return;
 		live.add(file);
 		for (const i of imps) {
 			const t = resolveSpec(i.spec, file);
+			if (t && process.env.DBG && t.includes(process.env.DBG) && i.names === "*") console.log("STAR", file, i.spec);
 			if (t) use(t, i.names);
 		}
 		return;
@@ -138,3 +144,17 @@ const dead = all.filter((f) => !live.has(f));
 const lines = (f: string) => readFileSync(f, 'utf8').split('\n').length;
 for (const f of dead) console.log(relative(ui, f));
 console.error(`${dead.length} unreached files, ${dead.reduce((a, f) => a + lines(f), 0)} lines; ${live.size} reached`);
+
+if (process.argv.includes("--debug")) for (const [f, u] of usedNames) if (f.includes(process.argv.at(-1)!)) console.log(f, [...u].slice(0, 20));
+// with --exports: exported names of reached modules that nothing imports
+if (process.argv.includes('--exports')) {
+	for (const f of live) {
+		if (!/\.(ts|js)$/.test(f)) continue;
+		const used = usedNames.get(f) ?? new Set();
+		if (used.has('*')) continue;
+		const src = readFileSync(f, 'utf8');
+		const re = /^export\s+(?:async\s+)?(?:const|let|function|class|enum|type|interface)\s+(\w+)/gm;
+		const unused = [...src.matchAll(re)].map((m) => m[1]).filter((n) => !used.has(n));
+		if (unused.length) console.log(`${relative(ui, f)}: ${unused.join(' ')}`);
+	}
+}

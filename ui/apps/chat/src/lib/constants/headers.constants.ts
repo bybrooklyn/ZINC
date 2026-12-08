@@ -33,6 +33,3 @@ export const HEADERS = {
 	/** Header carrying the working directory a tool call runs in; the model cannot override it */
 	X_TOOL_CWD_HEADER: 'x-tool-cwd'
 };
-
-/** `X_RESP_TYPE_HEADER` value that makes read_file return raw bytes as base64 instead of text. */
-export const RESP_TYPE_BASE64 = 'base64';

@@ -7,10 +7,8 @@ import Overlay from './dialog-overlay.svelte';
 import Title from './dialog-title.svelte';
 import Trigger from './dialog-trigger.svelte';
 import { Dialog as DialogPrimitive } from 'bits-ui';
-
 const Root = DialogPrimitive.Root;
 const Portal = DialogPrimitive.Portal;
-
 export {
 	Root,
 	Title,
