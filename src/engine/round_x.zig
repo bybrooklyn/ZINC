@@ -39,9 +39,14 @@ pub const Count = struct { slots: u64 = 0, distinct: u64 = 0, gpu: u64 = 0 };
 
 const Plan = enum { cpu, routed, resident, cached };
 
+/// ZINC_ROUND_CPU=1: every routed expert of a round on the CPU, as before (A/B).
+var all_cpu: ?bool = null;
+
 /// Which path layer li takes (as Dev.step decides).
 fn plan(d: *Dev, c: *const Config, st: *const State, mo: anytype, li: usize) Plan {
     const H = c.hidden_size;
+    if (all_cpu == null) all_cpu = std.c.getenv("ZINC_ROUND_CPU") != null;
+    if (all_cpu.?) return .cpu;
     const x = d.xc orelse return .cpu;
     if (st.bf16_experts or mo.bp == null or !bpx.cacheable(mo.bp.?) or !d.gpu.act8 or H % 64 != 0) return .cpu;
     if (x.resident(li)) {
