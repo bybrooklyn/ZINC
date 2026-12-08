@@ -10,16 +10,19 @@ const pyjson = @import("../tok/pyjson.zig");
 const gpu_opt = @import("gpu_opt.zig");
 const load = @import("load.zig");
 const shutdown = @import("../sys/shutdown.zig");
+const think_level = @import("../tok/think_level.zig");
+const think_budget = @import("../engine/think_budget.zig");
 
 fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     const ns = since.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
     return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
-/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--spec N] [--mtp FILE | --dflash DIR] [--ascii-only | --no-ascii-only] [--ascii-output]`
+/// `zn gen --model <dir> (--prompt <raw text> | --user <chat message>) [--max-tokens N] [--think auto|off|low|medium|high|xhigh|N] [--spec N] [--mtp FILE | --dflash DIR] [--ascii-only | --no-ascii-only] [--ascii-output]`
 /// ZINC_DFLASH_MIX=1 with --dflash: lookup, the DFlash2 drafter and (with --mtp) the MTP
 /// head as sources mixed each round (spec_mix.zig).
 /// Greedy completion from the original safetensors weights or a ZIR package.
+/// With --user, --think caps the thinking (think_level.zig; default auto) within --max-tokens.
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -39,6 +42,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var mtp_path: ?[]const u8 = null;
     var dflash_dir: ?[]const u8 = null;
     var ctx: usize = 1 << 20;
+    var think: think_level.Level = .auto;
     var i: usize = 0;
     while (i < args.len) {
         if (std.mem.eql(u8, args[i], "--ascii-output")) {
@@ -57,7 +61,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             continue;
         }
         if (i + 1 >= args.len) return 1;
-        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--dflash")) dflash_dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--ctx")) ctx = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(args[i + 1]) orelse return 1 else return 1;
+        if (std.mem.eql(u8, args[i], "--model")) dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--user")) user = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt")) prompt = args[i + 1] else if (std.mem.eql(u8, args[i], "--prompt-file")) prompt = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], arena, .limited(16 * 1024 * 1024)) else if (std.mem.eql(u8, args[i], "--max-tokens")) max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--threads")) threads = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10)) else if (std.mem.eql(u8, args[i], "--gpu")) gpu_spec = gpu_opt.Spec.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--experts")) experts = args[i + 1] else if (std.mem.eql(u8, args[i], "--spec")) spec_n = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--mtp")) mtp_path = args[i + 1] else if (std.mem.eql(u8, args[i], "--dflash")) dflash_dir = args[i + 1] else if (std.mem.eql(u8, args[i], "--think")) think = think_level.parse(args[i + 1]) orelse return 1 else if (std.mem.eql(u8, args[i], "--ctx")) ctx = try std.fmt.parseInt(usize, args[i + 1], 10) else if (std.mem.eql(u8, args[i], "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(args[i + 1]) orelse return 1 else return 1;
         i += 2;
     }
     if (spec_n == 0) {
@@ -160,14 +164,19 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
         break :blk try engine.RestrictedOutput.init(arena, allowed);
     } else null;
+    var budget: ?think_budget.Budget = null;
     const ids = if (user) |text| blk: {
         var body: std.ArrayList(u8) = .empty;
-        try body.appendSlice(arena, "{\"messages\":[{\"role\":\"user\",\"content\":");
+        try body.appendSlice(arena, if (think == .off) "{\"reasoning_effort\":\"none\"," else "{");
+        try body.appendSlice(arena, "\"messages\":[{\"role\":\"user\",\"content\":");
         // Filter before JSON parsing so malformed UTF-8 in CLI input is safe.
         try pyjson.string(arena, &body, if (ascii_only) try ascii.filter(arena, text) else text);
         try body.appendSlice(arena, "}]}");
-        const p = try chat.encode(arena, .openai, body.items, .{});
+        const p = try chat.encode(arena, .openai, body.items, .{ .stable_effort = true });
         prompt = try p.text(arena);
+        if (p.effort != .off) if (think_level.budget(think, text)) |cap| {
+            budget = try think_budget.init(arena, &tok, cap, std.math.maxInt(usize));
+        };
         break :blk try tok.encodeSegments(arena, p.segments);
     } else if (ascii_only) try tok.encodeAscii(arena, prompt) else try tok.encode(arena, prompt);
     if (ids.len == 0) return 1;
@@ -214,7 +223,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer shutdown.uninstall();
     session.st.chunk_hook = .{ .ctx = @ptrCast(&pr), .f = shutdown.chunkCheck };
     defer session.st.chunk_hook = null;
+    if (budget) |*b| session.think = b;
     const produced = try session.generateStream(arena, ids, max_tokens, im_end, .{}, &pr, Printer.onToken);
+    session.think = null;
+    if (budget) |b| if (b.cut) try out.print("\n[thinking capped at {d} tokens]", .{b.limit});
     const end = std.Io.Timestamp.now(io, .awake);
     const first = pr.first orelse end;
     const prefill_s = @as(f64, @floatFromInt(pr.start.durationTo(first).nanoseconds)) / 1e9;
