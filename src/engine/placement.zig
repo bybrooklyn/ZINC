@@ -201,7 +201,13 @@ pub fn split(z: Sizes, left_: u64, w: Want) Split {
     var left = left_;
     var r: Split = .{};
     const per = z.slot * z.experts;
-    const auto_res = if (per == 0 or w.xcache_mb != null) 0 else @min(left / per, residentFor(left / @max(1, z.slot), z.layers, z.experts, cache_first));
+    var auto_res = if (per == 0 or w.xcache_mb != null) 0 else @min(left / per, residentFor(left / @max(1, z.slot), z.layers, z.experts, cache_first));
+    // the cache goes in 256 MB steps: a layer back to it while that leaves it under cache_first a layer
+    while (auto_res > 0 and auto_res < z.layers) : (auto_res -= 1) {
+        const rest = z.layers - auto_res;
+        const mb = @min(left - auto_res * per, z.slot * rest * z.experts) / MiB / 256 * 256;
+        if (mb * MiB / z.slot / rest >= @min(cache_first, z.experts - 1)) break;
+    }
     r.layers = @min(z.layers, w.xres_layers orelse auto_res);
     left -|= r.layers * per;
     if (w.xcache_mb) |mb| {
