@@ -45,17 +45,17 @@ fn safetensors(a: std.mem.Allocator, ts: []const T) ![]u8 {
     return out;
 }
 
-const Fixture = struct {
+pub const Fixture = struct {
     arena: std.heap.ArenaAllocator,
     tmp: testing.TmpDir,
     root: []const u8,
     opts: zb.Options,
 
-    fn path(f: *Fixture, sub: []const u8) []const u8 {
+    pub fn path(f: *Fixture, sub: []const u8) []const u8 {
         return std.fmt.allocPrint(f.arena.allocator(), "{s}/{s}", .{ f.root, sub }) catch unreachable;
     }
 
-    fn deinit(f: *Fixture) void {
+    pub fn deinit(f: *Fixture) void {
         f.tmp.cleanup();
         f.arena.deinit();
     }
@@ -64,7 +64,7 @@ const Fixture = struct {
 const L = 5; // the tiny config's layer count
 const E = 4;
 
-fn fixture() !Fixture {
+pub fn fixture() !Fixture {
     const io = testing.io;
     var f: Fixture = .{ .arena = .init(testing.allocator), .tmp = testing.tmpDir(.{}), .root = undefined, .opts = undefined };
     errdefer f.deinit();
