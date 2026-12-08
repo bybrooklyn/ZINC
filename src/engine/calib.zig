@@ -14,6 +14,9 @@ pub const Calib = struct {
     n: []u32, // [L][E] tokens routed
     all: []f32, // [L][H] sum of x^2 over every token
     tokens: []u32, // [L]
+    /// [L][E][I] sum of (routing weight * act)^2, gathered only when the caller allocates it
+    /// (from gpa; not saved). zn expert-ladder weighs each expert's error by it.
+    dnw: []f32 = &.{},
 
     pub fn init(gpa: std.mem.Allocator, layers: usize, experts: usize, hidden: usize, inter: usize) !Calib {
         const z = struct {
@@ -43,6 +46,7 @@ pub const Calib = struct {
         self.gpa.free(self.n);
         self.gpa.free(self.all);
         self.gpa.free(self.tokens);
+        if (self.dnw.len > 0) self.gpa.free(self.dnw);
     }
 
     fn addSq(dst: []f32, x: []const f32) void {
@@ -62,6 +66,12 @@ pub const Calib = struct {
 
     pub fn addDown(self: *Calib, li: usize, e: usize, act: []const f32) void {
         addSq(self.dn[(li * self.experts + e) * self.inter ..][0..self.inter], act);
+    }
+
+    /// addDown's sum, each activation scaled by the token's routing weight w (when dnw is set).
+    pub fn addDownWeighted(self: *Calib, li: usize, e: usize, w: f32, act: []const f32) void {
+        if (self.dnw.len == 0) return;
+        for (self.dnw[(li * self.experts + e) * self.inter ..][0..self.inter], act) |*d, v| d.* += w * w * v * v;
     }
 
     /// Pseudo-tokens of the layer average mixed into each expert's own statistics.

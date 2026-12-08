@@ -109,3 +109,7 @@ New figures come from `zn bench model` (`just perf`, `just perf-compare`): fixed
 
 zinc is MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). Wuffs v0.4, the PNG/JPEG decoder
 (`src/third_party/wuffs-v0.4.c`), is vendored under Apache-2.0 (its header: Apache-2.0 OR MIT).
+
+`src/engine/awq.zig` ports the scale search of mit-han-lab/llm-awq (MIT, notice in the file).
+`src/engine/autoround.zig` ports intel/auto-round's SignRound (Apache-2.0 only for that file's
+derived part, notice and changes in the file).

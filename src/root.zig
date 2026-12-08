@@ -74,6 +74,7 @@ pub const zir_cmd = @import("cli/zir.zig");
 pub const kld_cmd = @import("cli/kld.zig");
 pub const alloc_cmd = @import("cli/alloc.zig");
 pub const sensitivity_cmd = @import("engine/sensitivity_cmd.zig");
+pub const xladder_cmd = @import("cli/xladder.zig");
 pub const gate_cmd = @import("cli/gate.zig");
 pub const calib_cmd = @import("cli/calib.zig");
 pub const texts = @import("cli/texts.zig");
