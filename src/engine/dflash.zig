@@ -334,6 +334,7 @@ pub const DFlash = struct {
         self.drafts = 0;
         self.draft_ns = 0;
         self.commit_ns = 0;
+        self.dump = null;
     }
 
     pub fn deinit(self: *DFlash) void {
