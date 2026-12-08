@@ -43,6 +43,7 @@ pub const Gpu = @import("gpu.zig").Gpu;
 pub const offload = @import("offload.zig");
 pub const gpu_prec = @import("gpu_prec.zig");
 pub const placement = @import("placement.zig");
+pub const placement_mac = @import("placement_mac.zig");
 pub const kv_room = @import("kv_room.zig");
 pub const qmat = @import("qmat.zig");
 pub const quantize = @import("quantize.zig");
@@ -547,6 +548,7 @@ test {
     _ = @import("vision_gpu_test.zig");
     _ = @import("state.zig");
     _ = placement;
+    _ = placement_mac;
     _ = kv_room;
     _ = startup;
     _ = trunk_cache;

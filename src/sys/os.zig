@@ -62,6 +62,13 @@ pub fn sysctlInt(name: [*:0]const u8) ?i64 {
     return if (v < 0) null else v;
 }
 
+/// Worker threads by default: one a core (CPUs / 2 with SMT); on Apple chips the
+/// performance cores only, as a barrier waits for the slowest thread.
+pub fn defaultThreads() usize {
+    if (darwin) if (sysctlInt("hw.perflevel0.physicalcpu")) |p| return @intCast(@max(1, p));
+    return @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+}
+
 extern "c" fn zinc_free_bytes(path: [*:0]const u8) u64;
 
 /// Free bytes for unprivileged users on the file system holding `path` (0 if unknown).

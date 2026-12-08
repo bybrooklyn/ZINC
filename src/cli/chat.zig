@@ -63,7 +63,7 @@ const Opts = struct {
 
 fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
     const saved = wizard.loadDeviceConfig(io, home);
-    var o: Opts = .{ .threads = @max(1, (std.Thread.getCpuCount() catch 2) / 2), .ascii_only = saved.ascii_only };
+    var o: Opts = .{ .threads = @import("../sys/os.zig").defaultThreads(), .ascii_only = saved.ascii_only };
     if (saved.ctx > 0) o.ctx = saved.ctx;
     if (saved.cpu_only) o.gpu = .{ .mode = .off } else o.gpu.ordinal = saved.gpu_ordinal;
     var i: usize = 0;

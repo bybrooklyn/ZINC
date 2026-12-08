@@ -64,7 +64,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var ui_path: ?[]const u8 = null;
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     var port: u16 = @import("running.zig").servePort(io, arena, home); // ZINC_PORT, config.json
-    var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    var threads: usize = @import("../sys/os.zig").defaultThreads();
     var ctx: usize = 1 << 20;
     const saved = wizard.loadDeviceConfig(io, home);
     var ascii_only = saved.ascii_only;

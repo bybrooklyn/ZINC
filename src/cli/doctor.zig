@@ -80,10 +80,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
     preflight.probeBasic(io, &pf);
 
     try r.section("Machine");
-    try cpu(io, a, &r, &pf);
-    try memory(&r, &pf);
-    try @import("doctor_resid.zig").check(&r, readAll(io, a, "/proc/meminfo", 1 << 16) orelse "", userName());
-    try gpu(&r, &pf);
+    if (@import("../sys/os.zig").darwin) try @import("doctor_mac.zig").machine(&r) else {
+        try cpu(io, a, &r, &pf);
+        try memory(&r, &pf);
+        try @import("doctor_resid.zig").check(&r, readAll(io, a, "/proc/meminfo", 1 << 16) orelse "", userName());
+        try gpu(&r, &pf);
+    }
 
     try r.section("Storage");
     try storage(io, a, &r, data, p.model);

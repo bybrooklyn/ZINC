@@ -27,7 +27,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var prompt: []const u8 = "The capital of France is";
     var max_tokens: usize = 32;
     var user: ?[]const u8 = null;
-    var threads: usize = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    var threads: usize = @import("../sys/os.zig").defaultThreads();
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     var ascii_only = wizard.loadDeviceConfig(io, home).ascii_only;
     var gpu_spec: gpu_opt.Spec = .{};
