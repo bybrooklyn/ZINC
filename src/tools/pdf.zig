@@ -267,6 +267,7 @@ fn parseCMap(a: std.mem.Allocator, s: []const u8, file_work: *usize) !CMap {
                     k +%= 1;
                     work += 1;
                 }) {
+                    if (work >= cap) break; // one array of millions of <..> was not counted
                     const c = std.mem.indexOfScalarPos(u8, s, o, '>') orelse break;
                     try m.map.put(a, lo +% k, try utf16(a, try hexVal(a, s[o + 1 .. c])));
                     j = c;
@@ -490,6 +491,15 @@ test "hostile PDFs: one big CMap named by many fonts is parsed once" {
     try doc.appendSlice(a, ">> >> endobj");
     _ = try text(a, doc.items);
     try std.testing.expect(arena.queryCapacity() < 256 << 20); // was 2.5 GiB
+}
+
+test "hostile PDFs: one range's destination array stops at the map's budget" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w: usize = 0;
+    const arr = try std.mem.concat(a, u8, &.{ "beginbfrange\n<0000> <ffff> [", try rep(a, "<0041>", max_cmap + 5000), "]\nendbfrange" });
+    try std.testing.expect((try parseCMap(a, arr, &w)).map.count() <= max_cmap and w <= max_cmap);
 }
 
 fn rep(a: std.mem.Allocator, s: []const u8, n: usize) ![]const u8 {
