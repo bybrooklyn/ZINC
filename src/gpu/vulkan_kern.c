@@ -12,7 +12,7 @@ typedef struct {
     uint8_t size[MAXP];
     Pipe pipes[MAXPIPE];
     int npipes;
-    bool coop; /* uses cooperative matrices */
+    bool coop, traced; /* uses cooperative matrices; first launch logged */
     char name[64];
 } Func;
 
@@ -128,6 +128,14 @@ static VkPipeline pipeline(Func *f, uint32_t bx, uint32_t by, uint32_t bz, uint3
     return p;
 }
 
+/* ZINC_VK_TRACE=file: each kernel's name at its first launch, appended (test coverage) */
+static void trace(Func *f) {
+    const char *t = getenv("ZINC_VK_TRACE");
+    FILE *o = t && *t ? fopen(t, "a") : NULL;
+    if (o) fprintf(o, "%s\n", f->name), fclose(o);
+    f->traced = true;
+}
+
 bool zinc_vk_launch(void *fp, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned smem, void *sp, void **params) {
     Func *f = fp;
     if (!dev || !f) return false;
@@ -145,6 +153,7 @@ bool zinc_vk_launch(void *fp, unsigned gx, unsigned gy, unsigned gz, unsigned bx
     VkPipeline p = pipeline(f, bx, by, bz, smem);
     VkCommandBuffer cb = p ? cmd(s) : NULL;
     if (cb) {
+        if (!f->traced) trace(f);
         vkCmdBindPipeline(cb, BIND_COMPUTE, p);
         if (f->push) vkCmdPushConstants(cb, f->layout, SHADER_STAGE_COMPUTE, 0, (f->push + 3) & ~3u, push);
         vkCmdDispatch(cb, gx, gy, gz);
