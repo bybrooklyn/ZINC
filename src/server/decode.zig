@@ -13,6 +13,7 @@ const sampler = @import("../tok/sampler.zig");
 const lane = @import("lane.zig");
 const Ticket = lane.Ticket;
 const Scheduler = @import("scheduler.zig").Scheduler;
+const Gpu = engine.Gpu;
 
 /// A request's decode buffers and drafting state.
 pub const Round = struct {
@@ -27,6 +28,9 @@ pub const Round = struct {
     snap: ?Snapshot = null, // the host's cut back
     rate: f32 = 1, // the gate (Session.Gate)
     paused: u32 = 0,
+    depth: spec.Depth = .{}, // with opts.adapt, instead of the gate
+    t0: u64 = 0, // a round alone: its start, its drafts' time
+    draft_ns: u64 = 0,
     // this tick
     len: usize = 1,
     k: usize = 0,
@@ -132,8 +136,11 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     const saved = s.drafts.enter(t.slot);
     defer s.drafts.leave(t.slot, saved);
     if (!paused) {
-        r.proposed = o.drafter.propose(o.drafter.ctx, ss.history.items, out);
-        if (r.proposed > out.len) return error.InvalidDraftCount;
+        const want = if (o.adapt) r.depth.pick(out.len) else out.len;
+        const t0 = Gpu.now();
+        if (want > 0) r.proposed = o.drafter.propose(o.drafter.ctx, ss.history.items, out[0..want]);
+        r.draft_ns = Gpu.now() - t0;
+        if (r.proposed > want) return error.InvalidDraftCount;
     }
     var k: usize = 0;
     while (k < r.proposed and out[k] < V) k += 1; // up to an invalid ID
@@ -209,6 +216,7 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
     }
     for (rest[0..nr]) |t| {
         t.rd.?.batched = false;
+        t.rd.?.t0 = Gpu.now();
         solo(s, b, t) catch |e| {
             s.fail(t, e);
             continue;
@@ -225,6 +233,7 @@ fn onHost(s: *Scheduler, ts: []*Ticket) void {
     const W = m.cfg.hidden_size * m.cfg.hc_count;
     for (ts) |t| t.rd.?.batched = false;
     if (ts.len == 1) {
+        ts[0].rd.?.t0 = Gpu.now();
         hostRound(s, ts[0]) catch |e| return s.fail(ts[0], e);
         return finish(s, ts[0]) catch |e| s.fail(ts[0], e);
     }
@@ -372,6 +381,7 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
             try m.decodeBatch(st, path[0..consumed], null);
         }
     }
+    if (r.opts) |o| if (o.adapt and !r.batched) r.depth.timed(r.len + if (r.alt_n > 0) r.alt_n + 1 else 0, Gpu.now() - r.t0, r.draft_ns, r.proposed);
     try ss.history.appendSlice(s.gpa, path[0..consumed]);
     if (r.opts) |o| {
         const saved = s.drafts.enter(t.slot);
@@ -380,7 +390,7 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
         if (r.proposed > 0) {
             const own = leading(r.own[0..@min(r.proposed, r.k)], path[1..consumed]);
             if (o.drafter.observe) |ob| ob(o.drafter.ctx, own, r.proposed);
-            r.score(own, r.proposed);
+            if (o.adapt) r.depth.observe(own, r.proposed) else r.score(own, r.proposed);
             s.drafted += r.proposed;
             s.accepted += own;
         }

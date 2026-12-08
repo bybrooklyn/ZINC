@@ -292,6 +292,17 @@ test "speculative turns replay the device step's graphs rather than record them 
         if (rig.gpu.graphs_on) try testing.expect(rig.gpu.replays > rp);
         gr.* = rig.gpu.rerecords - rr;
     }
+    // an adaptive depth (spec.Depth): the same tokens whatever depths it picks
+    for ([_]bool{ true, false }) |oracle| {
+        o.round = 0;
+        var a = try rig.session(gpa, dev);
+        defer a.deinit();
+        a.speculative = .{ .drafter = if (oracle) o.drafter() else mtp.drafter.drafter(), .max_draft = 4, .adapt = true };
+        const got = try a.generate(gpa, &prompt, 24, null, .{});
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u32, cont, got);
+        try testing.expect(a.spec_stats.drafted > 0 and a.spec_depth.rounds > 0);
+    }
     std.debug.print("gated turns, graph re-records: {any}\n", .{gated});
     if (rig.gpu.graphs_on) try testing.expect(gated[2] <= 2);
     std.debug.print("speculative turns, graph re-records: {any}\n", .{growth});

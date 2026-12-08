@@ -27,7 +27,105 @@ pub const Options = struct {
     /// A second drafter (prompt lookup next to MTP): when greedy on the device trunk, its
     /// draft is verified as a second branch of the same round (a two-branch tree).
     alt: ?Drafter = null,
+    /// Depth from measured acceptance and round times (Depth), instead of max_draft always.
+    adapt: bool = false,
 };
+
+/// gen and serve adapt the depth unless ZINC_SPEC_FIXED=1 (always max_draft, and the gate).
+pub fn adaptDefault() bool {
+    return std.c.getenv("ZINC_SPEC_FIXED") == null;
+}
+
+/// Online draft depth (Options.adapt): each draft position's acceptance (given the ones
+/// before it held) and the ms of a round of n rows, running averages; picks the depth with
+/// the most tokens a second (spec_cost), 0 when plain steps win. Every 8th round goes one
+/// deeper than the best, so the next position's acceptance stays known (and plain steps
+/// try a draft). Sizes not timed yet take the cost model's shape through the timed ones.
+pub const Depth = struct {
+    pub const max = 8;
+    p: [max]f64 = @splat(0.5),
+    ms: [max + 2]f64 = @splat(0), // [rows], 0: not timed yet
+    draft_ms: f64 = 0,
+    rounds: u64 = 0,
+
+    pub fn observe(d: *Depth, accepted: usize, drafted: usize) void {
+        for (0..@min(drafted, max, accepted + 1)) |i| {
+            const hit: f64 = @floatFromInt(@intFromBool(i < accepted));
+            d.p[i] += 0.15 * (hit - d.p[i]);
+        }
+    }
+
+    /// A round of `rows` took ns, its drafts draft_ns.
+    pub fn timed(d: *Depth, rows: usize, ns: u64, draft_ns: u64, drafted: usize) void {
+        if (rows == 0 or rows >= d.ms.len) return;
+        ema(&d.ms[rows], @as(f64, @floatFromInt(ns)) / 1e6);
+        if (drafted > 0) ema(&d.draft_ms, @as(f64, @floatFromInt(draft_ns)) / 1e6 / @as(f64, @floatFromInt(drafted)));
+    }
+
+    fn ema(x: *f64, v: f64) void {
+        x.* = if (x.* == 0) v else x.* + 0.2 * (v - x.*);
+    }
+
+    pub fn roundMs(d: *const Depth, n: usize) f64 {
+        if (d.ms[n] > 0) return d.ms[n];
+        const shape: cost.Costs = .{ .trunk_ms = 10.9, .row_ms = 0.6, .expert_ms = 0.031, .vram = 0.2 };
+        var near: usize = 0; // the closest timed size
+        for (1..d.ms.len) |i| if (d.ms[i] > 0 and (near == 0 or absDiff(i, n) < absDiff(near, n))) {
+            near = i;
+        };
+        if (near == 0) return shape.roundMs(n);
+        return d.ms[near] * shape.roundMs(n) / shape.roundMs(near);
+    }
+
+    fn absDiff(a: usize, b: usize) usize {
+        return if (a > b) a - b else b - a;
+    }
+
+    pub fn pick(d: *Depth, most: usize) usize {
+        const top = @min(most, max);
+        d.rounds += 1;
+        var k: usize = 0;
+        var best: f64 = 1 / d.roundMs(1);
+        for (1..top + 1) |i| {
+            const v = cost.chainTokens(&d.p, i) / (d.roundMs(i + 1) + @as(f64, @floatFromInt(i)) * d.draft_ms);
+            if (v > best) {
+                best = v;
+                k = i;
+            }
+        }
+        if (d.rounds % 8 == 0) return @min(top, k + 1);
+        return k;
+    }
+};
+
+const cost = @import("spec_cost.zig");
+
+test "Depth: deep while drafts hold, plain steps once they miss, back when they hold again" {
+    var d: Depth = .{};
+    for (1..10) |n| d.timed(n, (10 + n) * std.time.ns_per_ms, 0, 0); // cheap rows
+    for (0..60) |_| {
+        const k = d.pick(8);
+        d.observe(k, k); // every draft holds
+    }
+    try std.testing.expect(d.pick(8) >= 6);
+    for (0..60) |_| {
+        const k = d.pick(8);
+        d.observe(0, k);
+    }
+    var plain: usize = 0;
+    for (0..16) |_| plain += @intFromBool(d.pick(8) == 0);
+    try std.testing.expect(plain >= 14);
+    for (0..200) |_| {
+        const k = d.pick(8);
+        d.observe(k, k);
+    }
+    try std.testing.expect(d.pick(8) >= 4);
+    // dear rows: shallower
+    var e: Depth = .{};
+    for (1..10) |n| e.timed(n, 10 * n * std.time.ns_per_ms, 0, 0);
+    @memset(&e.p, 0.7);
+    try std.testing.expect(e.pick(8) <= 1);
+}
 
 pub const RoundTiming = struct {
     rounds: u64 = 0,

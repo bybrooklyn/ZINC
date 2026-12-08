@@ -7,6 +7,7 @@ const ttft = @import("ttft.zig");
 const disk_cache = @import("disk_cache.zig");
 const prefill = @import("prefill.zig");
 const verify_dev = @import("verify_dev.zig");
+const Gpu = @import("gpu.zig").Gpu;
 const Constraint = @import("../tok/grammar_constraint.zig").Constraint;
 const Tokenizer = @import("../tok/bpe.zig").Tokenizer;
 const constrained = @import("constrained.zig");
@@ -76,6 +77,7 @@ pub const Session = struct {
     speculative: ?spec.Options = null,
     lookup: ?spec.Lookup = null,
     spec_stats: spec.Stats = .{},
+    spec_depth: spec.Depth = .{}, // the conversation's (Options.adapt)
     /// CLI-only timing, enabled after the initial sample.
     decode_profile: ?*model_zig.DecodeProfile = null,
     prefix_reuses: u64 = 0,
@@ -585,14 +587,20 @@ pub const Session = struct {
             try self.history.ensureUnusedCapacity(self.gpa, out.len + 1);
             self.history.appendAssumeCapacity(last);
             var propose_ns: u64 = 0;
+            var draft_ns: u64 = 0; // (always timed: Depth reads it)
             const forced = if (self.constraint) |c| c.forced() else &.{};
             const proposed = if (forced.len > 0 and out.len > 0) blk: {
                 const n = @min(forced.len, out.len); // the grammar's forced run: drafts that hold
                 @memcpy(out[0..n], forced[0..n]);
                 break :blk n;
             } else if (out.len > 0 and gate.paused == 0) blk: {
+                const most = @min(out.len, options.max_draft);
+                const want = if (options.adapt) self.spec_depth.pick(most) else most;
+                if (want == 0) break :blk 0;
                 const clock = HeadClock.start(self);
-                const count = options.drafter.propose(options.drafter.ctx, self.history.items, out[0..@min(out.len, options.max_draft)]);
+                const t0 = Gpu.now();
+                const count = options.drafter.propose(options.drafter.ctx, self.history.items, out[0..want]);
+                draft_ns = Gpu.now() - t0;
                 propose_ns = clock.stop(self);
                 break :blk count;
             } else 0;
@@ -621,7 +629,9 @@ pub const Session = struct {
                 alt = &.{};
             }
             tokens[0] = last;
+            const verify_start = Gpu.now();
             const round = try self.verifyRound(alloc, params, stop_id, tokens, k, logits, rows, &snapshot, alt, nodes);
+            if (options.adapt) self.spec_depth.timed(if (round.tree) k + alt.len + 2 else k + 1, Gpu.now() - verify_start, draft_ns, proposed);
             // each drafter scored by how many of its own drafts lead what came out
             const emitted = tokens[1 .. round.consumed + 1];
             const own_accepted = leading(own, emitted);
@@ -648,7 +658,7 @@ pub const Session = struct {
             self.spec_stats.accepted += own_accepted;
             if (proposed > 0) {
                 if (d.observe) |observe| observe(d.ctx, own_accepted, proposed);
-                gate.score(options, own_accepted, proposed);
+                if (options.adapt) self.spec_depth.observe(own_accepted, proposed) else gate.score(options, own_accepted, proposed);
             }
             if (self.generation_usage) |usage| usage.work_ns += self.generationNow() - work_start;
             for (tokens[1 .. round.consumed + 1]) |token| {

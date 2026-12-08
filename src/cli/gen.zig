@@ -281,7 +281,9 @@ pub const Mtp = struct {
         self.drafter = try engine.spec.MtpDrafter.init(gpa, &self.head.?);
         // ZINC_SPEC_MIN_ACCEPT=0.5: plain steps while fewer drafts are accepted (default off)
         const min: f32 = if (std.c.getenv("ZINC_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
-        return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else 2, .min_accept = min };
+        // the depth adapts (spec.Depth) up to --spec N, else 4 (ZINC_SPEC_FIXED=1: N, else 2)
+        const adapt = engine.spec.adaptDefault();
+        return .{ .drafter = self.drafter.?.drafter(), .max_draft = if (depth > 0) depth else if (adapt) 4 else 2, .min_accept = min, .adapt = adapt };
     }
 
     pub fn deinit(self: *Mtp, gpa: std.mem.Allocator) void {
