@@ -94,6 +94,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
         const rows: f64 = @floatFromInt(@max(n, 1));
         try out.print("{s:>4} {d:>6.2} {d:>8.2} {d:>10.2} {d:>6.0}   {d:>6.1} / {d:<6.1}  {d:>12.2}\n", .{ if (n == 0) "step" else rowName(n), m.wall, m.expert, m.gpu, m.trips, m.distinct, m.gpu_uses, m.wall / rows });
     }
+    if (std.c.getenv("ZINC_BENCH_PROF") != null) for ([_]usize{ 1, max_n }) |n| try kernels(gpa, &model, &st, d, logits, n, out);
     try trees(&model, &st, d, logits, reps, out);
     const e = try expertPass(gpa, &model, &st, out);
 
@@ -143,6 +144,32 @@ fn simulate(c: cost.Costs, out: *std.Io.Writer) !void {
         }
     }
     try out.writeAll("\n");
+}
+
+/// ZINC_BENCH_PROF=1: each kernel's time in a round of n rows (events, graphs off).
+fn kernels(gpa: std.mem.Allocator, m: *const engine.Model, st: *engine.State, d: *engine.devstep.Dev, logits: []f32, n: usize, out: *std.Io.Writer) !void {
+    const prof = @import("../engine/gpu_prof.zig");
+    var toks: [max_n]u32 = undefined;
+    for (&toks, 0..) |*x, i| x.* = @intCast(i * 5 + 3);
+    prof.on = true;
+    prof.reset();
+    const reps = 4;
+    for (0..reps) |_| {
+        try verify_dev.run(m, st, d, toks[0..n], &.{n}, logits, null);
+        try verify_dev.keep(m, st, d, 0, toks[0..n], n);
+    }
+    prof.on = false;
+    prof.collect();
+    const rows = try prof.entries(gpa);
+    defer gpa.free(rows);
+    var sum: f64 = 0;
+    for (rows) |r| sum += r.t.ms / reps;
+    try out.print("kernels, a round of {d} rows ({d:.2} ms):\n", .{ n, sum });
+    for (rows) |r| {
+        const t = r.t.ms / reps;
+        if (r.t.n == 0 or t < 0.02) continue;
+        try out.print("  {s:<40} {d:>4} {d:>7.3} ms\n", .{ r.k, r.t.n / reps, t });
+    }
 }
 
 fn rowName(n: usize) []const u8 {
