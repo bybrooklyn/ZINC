@@ -66,7 +66,6 @@ test "ZINC_GDN_HOST_BENCH=1: host GDN rounds, snapshot copies against the pass" 
     const gb = try fill(a, rnd, 9 * nv, 1);
     const o = try a.alloc(f32, 9 * vd);
     const qkv = try a.alloc(f32, cd);
-    const delta = try a.alloc(f32, c.v_head_dim);
     std.debug.print("host GDN round, 30 layers, 8 threads, ms old/new:", .{});
     for ([_]usize{ 2, 5, 9 }) |n| for ([_]bool{ true, false }) |all| {
         var best: [2]f64 = .{ 1e9, 1e9 };
@@ -76,7 +75,7 @@ test "ZINC_GDN_HOST_BENCH=1: host GDN rounds, snapshot copies against the pass" 
                 for (&sts, &snap) |*s, sn| {
                     @memcpy(sn[0], s.gdn.?.s);
                     @memcpy(sn[1], s.gdn.?.hist);
-                    for (0..n) |t| gdn.core(&c, pool, &g, &s.gdn.?, raw[t * cd ..][0..cd], z[t * vd ..][0..vd], ga[t * nv ..][0..nv], gb[t * nv ..][0..nv], qkv, delta, o[0..vd]);
+                    for (0..n) |t| gdn.core(&c, pool, &g, &s.gdn.?, raw[t * cd ..][0..cd], z[t * vd ..][0..vd], ga[t * nv ..][0..nv], gb[t * nv ..][0..nv], qkv, o[0..vd]);
                     if (!all) {
                         @memcpy(s.gdn.?.s, sn[0]);
                         @memcpy(s.gdn.?.hist, sn[1]);
@@ -85,7 +84,7 @@ test "ZINC_GDN_HOST_BENCH=1: host GDN rounds, snapshot copies against the pass" 
             } else {
                 try r.begin(&.{n});
                 for (&sts, 0..) |*s, li| r.pass(&c, pool, li, &g, &s.gdn.?, raw, z, ga, gb, o);
-                if (all) r.commit(&c, pool, &layers, &sts, 0, n, qkv, delta, o[0..vd]);
+                if (all) r.commit(&c, pool, &layers, &sts, 0, n, qkv, o[0..vd]);
             }
             best[m] = @min(best[m], @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e6);
         };

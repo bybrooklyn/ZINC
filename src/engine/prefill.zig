@@ -288,7 +288,7 @@ fn gdnPart(cfg: *const Config, st: *State, li: usize, g: *const gdn.Gdn, gs: *gd
         d.gdnChunk(cfg, li, gs, n, ch.raw, ch.z, ch.ga, ch.gb, ch.o) catch break :blk false;
         break :blk true;
     } else false;
-    if (!on_gpu) for (0..n) |t| gdn.core(cfg, st.pool, g, gs, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], st.gdn_delta[0..cfg.v_head_dim], row(ch.o, t, vd));
+    if (!on_gpu) for (0..n) |t| gdn.core(cfg, st.pool, g, gs, row(ch.raw, t, cd), row(ch.z, t, vd), row(ch.ga, t, nv), row(ch.gb, t, nv), st.gdn_qkv[0..cd], row(ch.o, t, vd));
     st.matmat(g.out, n, ch.o[0 .. n * vd], ch.ys[0 .. n * H]);
 }
 
