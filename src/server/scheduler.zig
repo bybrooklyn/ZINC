@@ -304,7 +304,7 @@ pub const Scheduler = struct {
     /// prefill's own chunks (pings and cancel checks after each).
     fn prefillChunk(s: *Scheduler, t: *Ticket, alone: bool) void {
         const ss = s.sessionOf(t.slot);
-        const per = if (alone) 4 * @max(1, ss.st.prefill_chunk) else @max(1, s.opts.chunk);
+        const per = if (alone) 8 * @max(1, ss.st.prefill_chunk) else @max(1, s.opts.chunk); // alone: 4096-token chunks fit
         var end = @min(t.prompt.len, t.fed + per);
         const mk = s.nextMark(t);
         if (mk > t.fed and mk < end) end = mk;

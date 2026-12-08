@@ -334,7 +334,7 @@ fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *pre
     try x.finish(n, b.y, share);
 }
 
-/// Tokens a chunk: ZINC_PREFILL_CHUNK, else the caller's, raised to 1024 or 2048 for a
+/// Tokens a chunk: ZINC_PREFILL_CHUNK, else the caller's, raised to 1024, 2048 or 4096 for a
 /// long prompt whose experts stream to the GPU when VRAM holds the bigger buffers beside
 /// the ring and attention's K/V. A layer's expert copy (~13 ms) costs the same whatever
 /// the chunk's length, so bigger chunks pay it fewer times (zn bench prefill: CPU experts
@@ -357,7 +357,7 @@ fn chunkFor(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize
     const kv = PfAttn.bytes(c, n_attn, st.pos + n_tok + st.pf_ahead, 0);
     const held = if (d.pfa) |x| PfAttn.bytes(c, n_attn, x.cap, x.n_cap) else 0;
     const free = d.gpu.freeVram() + d.pf.cap * buf + held;
-    for ([_]usize{ 2048, 1024 }) |cand| {
+    for ([_]usize{ 4096, 2048, 1024 }) |cand| {
         if (cand > per and cand * tok + ring + kv + (600 << 20) <= free) return @min(cand, n_tok);
     }
     return per;

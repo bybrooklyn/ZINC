@@ -72,7 +72,7 @@ test "GPU prefill attention matches the CPU's, real shape, groups and open tails
     try testing.expect(!gpu.failed);
 }
 
-test "resident prefill in 1024- and 2048-token chunks matches the CPU prefill (tiny model)" {
+test "resident prefill in 1024-, 2048- and 4096-token chunks matches the CPU prefill (tiny model)" {
     const gpa = testing.allocator;
     const mz = @import("model.zig");
     const tiny = @import("testdata.zig");
@@ -86,7 +86,7 @@ test "resident prefill in 1024- and 2048-token chunks matches the CPU prefill (t
     _ = try mz.offload.upload(gpu, &model, .{ .reserve = 0 });
     const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
     defer dev.deinit();
-    const toks = try gpa.alloc(u32, 2100);
+    const toks = try gpa.alloc(u32, 4200);
     defer gpa.free(toks);
     var prng = std.Random.DefaultPrng.init(3);
     for (toks) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
@@ -94,7 +94,7 @@ test "resident prefill in 1024- and 2048-token chunks matches the CPU prefill (t
     defer cpu.deinit();
     const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
     defer gpa.free(want);
-    for ([_]usize{ 1024, 2048 }) |chunk| {
+    for ([_]usize{ 1024, 2048, 4096 }) |chunk| {
         var g = try mz.State.init(gpa, &model);
         defer g.deinit();
         g.gpu = gpu;
