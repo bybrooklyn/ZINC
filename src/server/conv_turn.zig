@@ -19,6 +19,7 @@ const tools_mod = @import("../tools/tools.zig");
 const agent = @import("agent.zig");
 const sys_prompt = @import("sys_prompt.zig");
 const prompt_srv = @import("prompt_srv.zig");
+const think_req = @import("think_req.zig");
 
 pub const Kind = enum { message, regenerate };
 
@@ -160,6 +161,10 @@ pub fn generate(t: *Turn) !void {
     var usage: engine.Session.GenerationUsage = .{};
     lm.generation_usage = &usage;
     defer lm.generation_usage = null;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, t.a, t.body, .{}) catch null;
+    var think = try think_req.budget(t.a, tok, if (root) |r| (if (r == .object) r.object else null) else null, prompt.thinking);
+    lm.think = if (think) |*b| b else null;
+    defer lm.think = null;
     var g: Gen = .{ .t = t, .lm = lm, .dec = .initWithThinking(t.a, prompt.thinking) };
     lm.st.chunk_hook = .{ .ctx = &g, .f = Gen.onChunk };
     defer lm.st.chunk_hook = null;

@@ -39,6 +39,7 @@ pub const chat = @import("tok/chat.zig");
 pub const chat_resp = @import("tok/chat_resp.zig");
 pub const chat_msgs = @import("tok/chat_msgs.zig");
 pub const chat_srv = @import("tok/chat_srv.zig");
+pub const think_level = @import("tok/think_level.zig");
 pub const pyjson = @import("tok/pyjson.zig");
 pub const ascii = @import("tok/ascii.zig");
 pub const pretok = @import("tok/pretok.zig");
@@ -126,6 +127,7 @@ test {
     _ = @import("engine/mv_spec_test.zig");
     _ = @import("engine/skinny_test.zig");
     _ = @import("engine/attn.zig"); // its tests were not reached from root
+    _ = @import("server/think_req.zig");
     _ = @import("eval/tests.zig");
     _ = @import("sys/ui.zig");
     _ = @import("cli/startup_ui.zig");

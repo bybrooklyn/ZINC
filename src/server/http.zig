@@ -3,6 +3,7 @@ const stream_decoder = @import("../tok/stream_decoder.zig");
 const chat = @import("../tok/chat.zig");
 const tool_call = @import("tool_call.zig");
 const responses = @import("responses.zig");
+const think_req = @import("think_req.zig");
 const placement = @import("placement.zig");
 const moe = @import("../engine/moe.zig");
 const stops = @import("stops.zig");
@@ -1361,6 +1362,9 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             defer lm.stops = .{};
             const active = try constrain(alloc, cfg, lm, tok, api, req_root, prompt.thinking);
             defer unconstrain(alloc, lm, active);
+            var think = try think_req.budget(tools_arena.allocator(), tok, req_root, prompt.thinking);
+            lm.think = if (think) |*b| b else null;
+            defer lm.think = null;
             const stop_id = tok.special_to_id.get("<|im_end|>");
             lm.generation_usage = &measurements;
             defer lm.generation_usage = null;
@@ -2292,6 +2296,12 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
             return;
         };
         defer unconstrain(alloc, lm, active);
+        var think = think_req.budget(tools_arena.allocator(), tok, req_root, prompt.thinking) catch |err| {
+            reportChatFailure(fd, api_now, err, hs);
+            return;
+        };
+        lm.think = if (think) |*b| b else null;
+        defer lm.think = null;
         // Both stream handlers write headers before any fallible generation work.
         (switch (api.?) {
             .openai => streamLiveOpenAi(fd, alloc, lm, tok, prompt, gp),

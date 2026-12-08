@@ -17,6 +17,7 @@ const shutdown = @import("../sys/shutdown.zig");
 const conv_ids = @import("conv_ids.zig");
 const chat = @import("../tok/chat.zig");
 const agent_api = @import("agent_api.zig");
+const think_req = @import("think_req.zig");
 const loop = tools.loop;
 const Value = std.json.Value;
 
@@ -210,6 +211,9 @@ const Gen = struct {
         var usage: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() }; // (ttft: from the step's start)
         lm.generation_usage = &usage;
         defer lm.generation_usage = null;
+        var think = try think_req.budget(a, g.tok, root, g.thinking);
+        lm.think = if (think) |*b| b else null;
+        defer lm.think = null;
         var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd, .filt = .{ .stops = g.gp.stops } };
         _ = lm.generateStream(a, prompt, g.gp.max_tokens, im_end, g.gp.sample, &live, Live.onToken) catch |e| if (e != error.StopSequence) return e;
         try live.dec.feed(live.filt.rest(), &live, Live.onEvent);
