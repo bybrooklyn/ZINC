@@ -142,7 +142,10 @@ fn hotCold(r: *Rig, rnd: std.Random, out: *std.Io.Writer) !void {
             for (0..3) |_| best = @min(best, try chunkMs(r, x, &b, n, trunk));
             const mb = @as(f64, @floatFromInt(x.copied - c0)) / 3e6 / L;
             try out.print("  {d:>3} {d:>7.0} {d:>4.0} k{d:.2} l{d:.1} w{d:.1}", .{ x.eg, tps(n, best), mb, x.cpu_k, launch_ms / 3 / L, wait_ms / 3 / L });
-            if (x.skip) try out.print(" je{d}/{d} gap{d:.1}", .{ x.je[1], x.ppl, x.tr[1] * @as(f32, @floatFromInt(n)) });
+            if (x.skip) {
+                const nl = @max(1, x.late_t[2]);
+                try out.print(" je{d}/{d} gap{d:.1} late{d:.1}+{d:.1} {s}", .{ x.je[1], x.ppl, x.tr[1] * @as(f32, @floatFromInt(n)), x.late_t[0] / nl, x.late_t[1] / nl, if (x.reg != null) "pinned" else "staged" });
+            }
         }
         try out.writeAll("\n");
         try out.flush();

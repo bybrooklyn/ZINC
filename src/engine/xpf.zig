@@ -102,6 +102,9 @@ pub const XPf = struct {
     ev_beg: []hal.Event = &.{}, // [layer] timed: routing known (launch)
     ev_end: []hal.Event = &.{}, // [layer] timed: its experts done (finish)
     last_ix: ?usize = null, // the layer finish ran last, this chunk
+    ev_l: [2]hal.Event = .{ null, null }, // timed, copy stream: a layer's late copies start, end
+    late_ix: ?usize = null, // the layer whose late copies ev_l time
+    late_t: [3]f64 = .{ 0, 0, 0 }, // late copies: ms copying, ms queued behind earlier copies, layers
     from_ix: ?usize = null, // the launched layer's gap starts at this one's end
     pst: []u32 = &.{}, // [E + 1] a launch's places' first slots in its order
     segs: []Seg = &.{}, // a piece's copies (4 a run of adjacent experts)
@@ -213,6 +216,9 @@ pub const XPf = struct {
             a.* = B.createTimedEvent() orelse return error.GpuEventFailed;
             b.* = B.createTimedEvent() orelse return error.GpuEventFailed;
         };
+        if (o.skip) for (&x.ev_l) |*e| {
+            e.* = B.createTimedEvent() orelse return error.GpuEventFailed;
+        };
         x.cost = xcost.Cost.fromEnv();
         x.adapt = o.adapt;
         x.order = o.order;
@@ -297,6 +303,7 @@ pub const XPf = struct {
         x.known = .{ 0, 0 };
         x.last_ix = null;
         x.from_ix = null;
+        x.late_ix = null;
     }
 
     /// Page-lock the RAM every span lies in (one range: the experts file).
@@ -324,6 +331,7 @@ pub const XPf = struct {
             if (a != null) B.destroyEvent(a);
             if (b != null) B.destroyEvent(b);
         }
+        for (x.ev_l) |e| if (e != null) B.destroyEvent(e);
         for ([_][]hal.Event{ x.ev_beg, x.ev_end }) |s| {
             for (s) |e| if (e != null) B.destroyEvent(e);
             x.gpa.free(s);
@@ -622,9 +630,14 @@ pub const XPf = struct {
             for (x.used, 0..) |*u, e| u.* = b.start[e + 1] > b.start[e];
             x.known = .{ x.cur, x.cur + x.ppl };
             try gpu.segEnd();
+            if (x.late_ix) |p| x.timeLate(p); // (done by now)
             try B.recordEvent(x.ev_beg[ix], gpu.stream);
             x.from_ix = x.last_ix;
+            const timed = x.stager == null; // (the stager's thread queues them)
+            if (timed) try B.recordEvent(x.ev_l[0], x.copy);
             try x.fillTo(x.known[1]); // (the next layer's early pieces go between its kernels)
+            if (timed) try B.recordEvent(x.ev_l[1], x.copy);
+            x.late_ix = if (timed) ix else null;
         }
         // tables: work items, order (the GPU's slots by place), inv (slot -> its index
         // there, ~0 on the CPU), wts
@@ -729,6 +742,17 @@ pub const XPf = struct {
         for (x.last[ix * x.E ..][0..x.E], 0..) |*c, e| c.* = b.start[e + 1] - b.start[e];
         x.pend = ix;
         x.n_last = n;
+    }
+
+    /// Layer p's late copies: how long they copied, and how long they queued behind earlier
+    /// copies after its routing (tests, bench).
+    fn timeLate(x: *XPf, p: usize) void {
+        x.late_ix = null;
+        const a = B.elapsedMs(x.ev_l[0], x.ev_l[1]);
+        if (a <= 0) return;
+        x.late_t[0] += a;
+        x.late_t[1] += @max(0, B.elapsedMs(x.ev_beg[p], x.ev_l[0]));
+        x.late_t[2] += 1;
     }
 
     /// After the caller's CPU share (cpuIds): the next chunk's places for the layer just
