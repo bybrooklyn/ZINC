@@ -497,7 +497,7 @@ pub const Session = struct {
     fn dumpLogits(path: [*:0]const u8, lg: []const f32) void {
         const f = std.c.fopen(path, "wb") orelse return;
         defer _ = std.c.fclose(f);
-        _ = std.c.fwrite(lg.ptr, 4, lg.len, f);
+        _ = std.c.fwrite(std.mem.sliceAsBytes(lg).ptr, 1, 4 * lg.len, f);
     }
 
     pub fn specOptions(self: *Session) ?spec.Options {
