@@ -14,6 +14,7 @@ const Renderer = @import("render.zig").Renderer;
 const Convo = convo_zig.Convo;
 const saved = @import("saved.zig");
 const Store = @import("../../server/conv_store.zig").Store;
+const think_level = @import("../../tok/think_level.zig");
 
 pub const Info = struct {
     model: []const u8 = "",
@@ -79,6 +80,8 @@ pub const Chat = struct {
     /// What the store holds of convo.msgs (by position) and of the system prompt.
     saved: std.ArrayList(saved.Saved) = .empty,
     saved_system: ?saved.Saved = null,
+    /// the last reply was cut at its budget: 'continue' carries on
+    cut: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, eng: Backend, out: *std.Io.Writer, color: bool) Chat {
         return .{ .gpa = gpa, .io = io, .eng = eng, .convo = .init(gpa), .disp = .{ .out = out, .io = io, .color = color }, .log = out, .log_color = color };
@@ -100,6 +103,7 @@ pub const Chat = struct {
         c.saved.clearAndFree(c.gpa);
         if (c.saved_system) |x| c.gpa.free(x.id);
         c.saved_system = null;
+        c.cut = false;
     }
 
     fn save(c: *Chat) !void {
@@ -155,10 +159,16 @@ pub const Chat = struct {
         };
     }
 
-    /// Reply to the conversation as it stands (it ends with a user message).
+    /// Reply to the conversation as it stands (it ends with a user message), or with
+    /// `more` carry on with the last reply, cut at its budget.
     fn generate(c: *Chat) !void {
+        return c.reply(false);
+    }
+
+    fn reply(c: *Chat, more: bool) !void {
+        c.cut = false;
         c.disp.begin();
-        var r = c.eng.reply(&c.convo, c.disp.sink()) catch |e| {
+        var r = (if (more) c.eng.local.cont(c.disp.sink()) else c.eng.reply(&c.convo, c.disp.sink())) catch |e| {
             c.disp.end() catch {};
             switch (e) {
                 error.ContextTooLong => try c.fail("the conversation no longer fits the context ({d} tokens); /undo or /clear", .{c.eng.limit()}),
@@ -172,9 +182,20 @@ pub const Chat = struct {
         };
         defer r.deinit(c.gpa);
         try c.disp.end();
-        try c.convo.add(.{ .role = .assistant, .content = r.text, .reasoning = r.reasoning });
+        if (more) { // onto the reply it continues
+            const was = c.convo.pop().?;
+            const t = try std.mem.concat(c.gpa, u8, &.{ was.content, r.text });
+            defer c.gpa.free(t);
+            const rs = try std.mem.concat(c.gpa, u8, &.{ was.reasoning, r.reasoning });
+            defer c.gpa.free(rs);
+            try c.convo.add(.{ .role = .assistant, .content = t, .reasoning = rs });
+        } else try c.convo.add(.{ .role = .assistant, .content = r.text, .reasoning = r.reasoning });
         try c.save();
         try c.status(r.stats);
+        if (r.stats.truncated) {
+            c.cut = true;
+            try c.note("reply cut at {d} tokens — /max to raise, or type 'continue'", .{r.stats.max});
+        }
         const took = r.stats.prefill_ns + r.stats.decode_ns;
         if (c.notify and took > notify.min_ns) {
             var b: [96]u8 = undefined;
@@ -193,6 +214,7 @@ pub const Chat = struct {
         if (cmds.parse(text)) |cmd| return c.run(cmd);
         const t = std.mem.trim(u8, text, " \t\r\n");
         if (t.len == 0) return true;
+        if (c.cut and std.ascii.eqlIgnoreCase(t, "continue")) return c.run(.cont);
         c.send(if (std.mem.startsWith(u8, t, "//")) t[1..] else t) catch |e| if (e != error.ReplyFailed) return e;
         return true;
     }
@@ -217,14 +239,21 @@ pub const Chat = struct {
                 }
             },
             .think => |t| switch (t orelse {
-                try c.note("reasoning effort {s}, thinking {s}", .{ Convo.effortName(c.convo.effort), if (c.disp.show_thinking) "shown" else "collapsed" });
+                var b: [24]u8 = undefined;
+                try c.note("thinking {s}{s}, {s}", .{ think_level.name(&b, c.convo.think), if (c.convo.think == .tokens) " tokens at most" else if (c.convo.think == .auto) " (a budget by the message)" else "", if (c.disp.show_thinking) "shown" else "collapsed" });
                 return true;
             }) {
                 .show, .hide => c.disp.show_thinking = t.? == .show,
-                .on, .high => c.convo.effort = .high,
-                .off => c.convo.effort = .off,
-                .low => c.convo.effort = .low,
-                .xhigh => c.convo.effort = .xhigh,
+                .level => |l| c.convo.think = l,
+            },
+            .cont => {
+                if (!c.cut) {
+                    try c.fail("nothing to continue (only a reply cut at /max)", .{});
+                    return true;
+                }
+                // a server has the reply as text only: ask it to go on
+                const r = if (c.eng == .remote) c.send("go on from exactly where you stopped") else c.reply(true);
+                r catch |err| if (err != error.ReplyFailed) return err;
             },
             .temp => |v| k.params.temperature = v,
             .top_p => |v| k.params.top_p = v,
@@ -276,6 +305,7 @@ pub const Chat = struct {
                     dropped += 1;
                     if (m.role == .user) break;
                 }
+                c.cut = false;
                 if (dropped > 0 and c.conv_id != null) try c.save();
                 try c.note("{s}", .{if (dropped > 0) "dropped the last exchange" else "nothing to undo"});
             },
@@ -314,8 +344,11 @@ pub const Chat = struct {
         const p = k.params.*;
         var sb: [24]u8 = undefined;
         const seed = if (k.seed.*) |v| std.fmt.bufPrint(&sb, "{d}", .{v}) catch "?" else "random";
-        try c.note("sampling: temp {d:.2}, top_p {d:.2}, top_k {d}, seed {s}, max {d}, effort {s}", .{
-            p.temperature, p.top_p, p.top_k, seed, k.max.*, Convo.effortName(c.convo.effort),
+        var mb: [24]u8 = undefined;
+        var tb: [24]u8 = undefined;
+        const max = if (k.max.* == 0) "auto" else std.fmt.bufPrint(&mb, "{d}", .{k.max.*}) catch "?";
+        try c.note("sampling: temp {d:.2}, top_p {d:.2}, top_k {d}, seed {s}, max {s}, thinking {s}", .{
+            p.temperature, p.top_p, p.top_k, seed, max, think_level.name(&tb, c.convo.think),
         });
     }
 

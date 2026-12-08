@@ -128,6 +128,58 @@ test "chat turns on the tiny model reuse the prefix; retry, undo, stop, save and
     try std.testing.expect(!try c.line("/exit"));
 }
 
+test "the thinking budget ends the thinking; a cut reply continues from its own tokens" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    var tok = try tinyTokenizer(arena_state.allocator());
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 5 };
+    defer eng.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var c = Chat.init(gpa, std.testing.io, .{ .local = &eng }, &out.writer, false);
+    defer c.deinit();
+    errdefer std.debug.print("output: {s}\n", .{out.written()});
+    try std.testing.expect(try c.line("/think 4"));
+    try std.testing.expect(try c.line("tell me a story"));
+    const r = eng.last;
+    try std.testing.expect(r.think_cut); // the tiny model never closes its thinking itself
+    try std.testing.expectEqual(@as(usize, 4), r.thought);
+    const m = c.convo.last().?;
+    // the bridge as this tokenizer gives it back, at the end of the thinking
+    const tb = @import("../../engine/think_budget.zig");
+    const bridge = try tok.decode(arena_state.allocator(), try tok.encode(arena_state.allocator(), tb.bridge_text));
+    const want = std.mem.trim(u8, bridge, " \n");
+    if (!std.mem.endsWith(u8, std.mem.trimEnd(u8, m.reasoning, " \n"), want)) {
+        std.debug.print("reasoning: {s}\nwant end: {s}\n", .{ m.reasoning, want });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(r.truncated and c.cut);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "reply cut at 5 tokens") != null);
+
+    // 'continue' carries on from the reply's tokens: nothing is prefilled again
+    const before = m.content.len;
+    try std.testing.expect(try c.line("continue"));
+    try std.testing.expect(eng.last.reused + 1 >= r.prompt + r.tokens);
+    try std.testing.expectEqual(@as(usize, 2), c.convo.msgs.items.len);
+    // (the tiny model may end the reply at once: its text depends on other tests' globals)
+    try std.testing.expect(c.convo.last().?.content.len >= before);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "error:") == null);
+
+    // levels change only the budget: the prompt keeps its prefix
+    try std.testing.expect(try c.line("/think high"));
+    try std.testing.expect(try c.line("/max 2"));
+    try std.testing.expect(try c.line("and then"));
+    try std.testing.expect(eng.last.reused >= r.prompt);
+}
+
 test "Ctrl+C during a speculative reply ends it normally" {
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);

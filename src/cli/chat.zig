@@ -24,7 +24,7 @@ const Store = @import("../server/conv_store.zig").Store;
 pub const usage_text =
     \\usage: zn chat [--local] [--model DIR] [--experts FILE|none] [--gpu auto|off|N] [--threads N]
     \\               [--ctx N] [--kv-nvfp4-after N|never]
-    \\               [--mtp FILE [--spec N]] [--system TEXT] [--think on|off|low|high|xhigh]
+    \\               [--mtp FILE [--spec N]] [--system TEXT] [--think auto|off|low|medium|high|xhigh|N]
     \\               [--temp T] [--top-p P] [--top-k K] [--seed N] [--max-tokens N]
     \\               [--prompt TEXT [--image FILE]] [--show-thinking] [--no-color] [--ascii-only] [--verbose]
     \\               [--resume [ID]]

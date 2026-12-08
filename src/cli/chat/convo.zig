@@ -2,6 +2,7 @@
 //! request (what chat.encode reads, and what /save writes and /load reads back).
 const std = @import("std");
 const chat = @import("../../tok/chat.zig");
+const think_level = @import("../../tok/think_level.zig");
 
 pub const Role = enum { user, assistant };
 
@@ -17,7 +18,8 @@ pub const Convo = struct {
     arena: std.heap.ArenaAllocator,
     msgs: std.ArrayList(Msg) = .empty,
     system: []const u8 = "",
-    effort: chat.Effort = .high,
+    /// the thinking level (a budget; think_level.zig)
+    think: think_level.Level = .auto,
 
     pub fn init(gpa: std.mem.Allocator) Convo {
         return .{ .arena = .init(gpa) };
@@ -69,6 +71,17 @@ pub const Convo = struct {
         return n;
     }
 
+    /// The template's mode: off, xhigh for the largest budgets, else high (the level is a
+    /// budget: think_level.zig).
+    pub fn effort(c: *const Convo) chat.Effort {
+        return switch (c.think) {
+            .off => .off,
+            .auto => .high,
+            .tokens => |n| if (n >= think_level.xhigh) .xhigh else .high,
+        };
+    }
+
+    /// The level as reasoning_effort (with thinking_budget for a count) says it.
     pub fn effortName(e: chat.Effort) []const u8 {
         return switch (e) {
             .off => "none",
@@ -83,7 +96,11 @@ pub const Convo = struct {
         var j: std.json.Stringify = .{ .writer = w, .options = .{ .whitespace = .indent_1 } };
         try j.beginObject();
         try j.objectField("reasoning_effort");
-        try j.write(effortName(c.effort));
+        try j.write(effortName(c.effort()));
+        if (c.think == .tokens) {
+            try j.objectField("thinking_budget");
+            try j.write(c.think.tokens);
+        }
         try j.objectField("messages");
         try j.beginArray();
         if (c.system.len > 0) {
@@ -144,12 +161,7 @@ pub const Convo = struct {
         const na = next.a();
         const root = std.json.parseFromSliceLeaky(std.json.Value, na, json, .{}) catch return error.InvalidConversation;
         if (root != .object) return error.InvalidConversation;
-        if (root.object.get("reasoning_effort")) |v| if (v == .string) {
-            const map = std.StaticStringMap(chat.Effort).initComptime(.{
-                .{ "none", .off }, .{ "off", .off }, .{ "low", .low }, .{ "medium", .high }, .{ "high", .high }, .{ "xhigh", .xhigh },
-            });
-            next.effort = map.get(v.string) orelse .high;
-        };
+        next.think = levelOf(root.object);
         const msgs = root.object.get("messages") orelse return error.InvalidConversation;
         if (msgs != .array) return error.InvalidConversation;
         for (msgs.array.items) |mv| {
@@ -183,6 +195,14 @@ pub const Convo = struct {
         c.* = next;
     }
 
+    /// What `write` wrote: thinking_budget, else the effort ("high": auto, the default).
+    fn levelOf(o: std.json.ObjectMap) think_level.Level {
+        if (o.get("thinking_budget")) |v| if (v == .integer) return if (v.integer <= 0) .off else .{ .tokens = @intCast(v.integer) };
+        const e = str(o, "reasoning_effort") orelse return .auto;
+        if (std.mem.eql(u8, e, "high")) return .auto;
+        return think_level.parse(e) orelse .auto;
+    }
+
     fn str(o: std.json.ObjectMap, k: []const u8) ?[]const u8 {
         const v = o.get(k) orelse return null;
         return if (v == .string) v.string else null;
@@ -201,7 +221,7 @@ test "save and load round trip, and the body chat.encode reads" {
     var c = Convo.init(gpa);
     defer c.deinit();
     try c.setSystem("Be \"brief\".");
-    c.effort = .low;
+    c.think = .{ .tokens = 700 };
     try c.add(.{ .role = .user, .content = "what is this? 日本", .image = "QUJD" });
     try c.add(.{ .role = .assistant, .content = "A **cat**.", .reasoning = "looks\nfeline" });
     try c.add(.{ .role = .user, .content = "thanks" });
@@ -214,7 +234,7 @@ test "save and load round trip, and the body chat.encode reads" {
     const again = try d.toJson(gpa);
     defer gpa.free(again);
     try std.testing.expectEqualStrings(json, again);
-    try std.testing.expectEqual(chat.Effort.low, d.effort);
+    try std.testing.expectEqual(@as(usize, 700), d.think.tokens);
     try std.testing.expectEqualStrings("QUJD", d.msgs.items[0].image.?);
     try std.testing.expectEqualStrings("image/png", d.msgs.items[0].mime);
 

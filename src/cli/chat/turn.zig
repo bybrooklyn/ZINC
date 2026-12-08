@@ -11,6 +11,8 @@ const sd = @import("../../tok/stream_decoder.zig");
 const Convo = @import("convo.zig").Convo;
 const text = @import("text.zig");
 const shutdown = @import("../../sys/shutdown.zig");
+const think_level = @import("../../tok/think_level.zig");
+const think_budget = @import("../../engine/think_budget.zig");
 
 /// Where the reply goes as it arrives.
 pub const Sink = struct {
@@ -36,6 +38,11 @@ pub const Stats = struct {
     ttft_ns: u64 = 0, // request in to first token (0: unknown)
     drafted: u64 = 0, // MTP / lookup drafts proposed and accepted this reply
     accepted: u64 = 0,
+    /// thinking tokens, and whether the budget ended the thinking
+    thought: usize = 0,
+    think_cut: bool = false,
+    /// the answer budget in force (0: unknown)
+    max: usize = 0,
 
     pub fn tokPerS(s: Stats) f64 {
         if (s.tokens < 2 or s.decode_ns == 0) return 0;
@@ -77,7 +84,8 @@ pub const Engine = struct {
     vision: ?*const engine.vision.Vision = null,
     pool: ?*engine.Pool = null,
     params: sampler.SampleParams = .{},
-    max_tokens: usize = 8192,
+    /// the answer budget (/max); 0: answerCap's default
+    max_tokens: usize = 0,
     seed: ?u64 = null,
     ascii_only: bool = false,
     /// saved states kept (ZINC_CHAT_MARKS, default 3)
@@ -85,8 +93,14 @@ pub const Engine = struct {
     marks: std.ArrayList(Mark) = .empty,
     encoded: std.AutoHashMapUnmanaged(u64, Enc) = .empty,
     last: Stats = .{},
+    /// the last reply, if cut: its prompt and tokens, for `cont`
+    last_ids: std.ArrayList(u32) = .empty,
+    last_images: []const Image = &.{},
+    last_thinking: bool = false,
 
     pub fn deinit(e: *Engine) void {
+        e.last_ids.deinit(e.gpa);
+        e.gpa.free(e.last_images);
         e.dropMarks();
         e.marks.deinit(e.gpa);
         var it = e.encoded.valueIterator();
@@ -121,19 +135,44 @@ pub const Engine = struct {
         engine.ttft.begin();
         const t_tok = engine.ttft.now();
         const body = try convo.toJson(arena);
-        const p = try chat.encode(arena, .openai, body, .{ .ascii_only = e.ascii_only });
+        const p = try chat.encode(arena, .openai, body, .{ .ascii_only = e.ascii_only, .stable_effort = true });
         var ids = try e.tok.encodeSegments(arena, p.segments);
         engine.ttft.add(.tokenize, t_tok);
         const images = try e.expandImages(arena, &ids, p.images);
+        const last = convo.last();
+        const cap = if (p.effort == .off) null else think_level.budget(convo.think, if (last) |m| m.content else "");
+        return e.run(arena, ids, images, cap, p.effort != .off, sink);
+    }
+
+    /// Carry on with the last reply from where it was cut (its tokens are in the state).
+    pub fn cont(e: *Engine, sink: Sink) !Reply {
+        if (e.last_ids.items.len == 0) return error.NothingToContinue;
+        var arena_state = std.heap.ArenaAllocator.init(e.gpa);
+        defer arena_state.deinit();
+        const ids = try arena_state.allocator().dupe(u32, e.last_ids.items);
+        const imgs = try arena_state.allocator().dupe(Image, e.last_images);
+        return e.run(arena_state.allocator(), ids, imgs, null, e.last_thinking, sink);
+    }
+
+    /// The answer budget: /max, else generous (32K, or a quarter of what is left) within
+    /// the context.
+    pub fn answerCap(e: *const Engine, used: usize) usize {
+        const left = e.session.max_context -| used;
+        if (e.max_tokens > 0) return @min(e.max_tokens, left);
+        return @min(left, @max(32768, left / 4));
+    }
+
+    fn run(e: *Engine, arena: std.mem.Allocator, ids: []u32, images: []const Image, cap: ?usize, thinking: bool, sink: Sink) !Reply {
         const s = e.session;
         if (ids.len >= s.max_context) return error.ContextTooLong;
         try e.rewind(ids);
         s.images = images;
         if (e.seed) |seed| s.prng = .init(seed);
 
-        var g: Gen = .{ .e = e, .sink = sink, .dec = sd.StreamDecoder.initWithThinking(e.gpa, p.effort != .off) };
+        var g: Gen = .{ .e = e, .sink = sink, .dec = sd.StreamDecoder.initWithThinking(e.gpa, thinking), .thinking = thinking };
         defer g.dec.deinit();
         defer g.buf.deinit(e.gpa);
+        defer g.ids.deinit(e.gpa);
         errdefer g.out.deinit(e.gpa);
         errdefer g.think.deinit(e.gpa);
         var usage: engine.Session.GenerationUsage = .{};
@@ -141,6 +180,12 @@ pub const Engine = struct {
         s.generation_usage = &usage;
         defer s.generation_usage = null;
         const im_end = e.tok.special_to_id.get("<|im_end|>");
+        // the thinking budget: past it a bridge and </think>; the answer has its own
+        const answer = e.answerCap(ids.len + (cap orelse 0));
+        var budget = if (cap) |c| try think_budget.init(arena, e.tok, c, answer) else null;
+        if (budget) |*b| s.think = b;
+        defer s.think = null;
+        const max = if (budget) |b| b.limit + b.bridge.len + 1 + answer else answer;
         // SIGINT / SIGTERM stop the reply too (a prefill between chunks)
         const was = shutdown.active();
         shutdown.install() catch {};
@@ -149,10 +194,12 @@ pub const Engine = struct {
         g.total = ids.len;
         s.st.chunk_hook = .{ .ctx = &g, .f = Gen.onChunk };
         defer s.st.chunk_hook = null;
-        const n = s.generateStream(arena, ids, e.max_tokens, im_end, e.params, &g, Gen.onToken) catch |err|
+        const n = s.generateStream(arena, ids, max, im_end, e.params, &g, Gen.onToken) catch |err|
             if (err == error.ClientDisconnected and g.stopped) 0 else return err; // Ctrl+C in the prefill
         try g.dec.flush(&g, Gen.onEvent);
         e.takeMark();
+        const cut = s.truncated and !g.stopped;
+        e.keepLast(if (cut) ids else &.{}, g.ids.items, images, g.thinking);
         e.last = .{
             .prompt = ids.len,
             .reused = s.reused_tokens,
@@ -162,14 +209,29 @@ pub const Engine = struct {
             .context = ids.len + n,
             .limit = s.max_context,
             .interrupted = g.stopped,
-            .truncated = s.truncated and !g.stopped,
             .ttft_ns = usage.ttftNs() orelse 0,
             .drafted = s.spec_stats.drafted -| spec0.drafted,
             .accepted = s.spec_stats.accepted -| spec0.accepted,
+            .truncated = cut,
+            .thought = if (budget) |b| b.thought else 0,
+            .think_cut = if (budget) |b| b.cut else false,
+            .max = answer,
         };
         g.out.shrinkRetainingCapacity(text.completePrefix(g.out.items).len);
         g.think.shrinkRetainingCapacity(text.completePrefix(g.think.items).len);
         return .{ .text = try g.out.toOwnedSlice(e.gpa), .reasoning = try g.think.toOwnedSlice(e.gpa), .stats = e.last };
+    }
+
+    /// A cut reply's prompt and tokens, for `cont` (empty `ids`: nothing to continue).
+    fn keepLast(e: *Engine, ids: []const u32, out: []const u32, images: []const Image, thinking: bool) void {
+        e.last_ids.clearRetainingCapacity();
+        e.gpa.free(e.last_images);
+        e.last_images = &.{};
+        if (ids.len == 0) return;
+        e.last_ids.appendSlice(e.gpa, ids) catch return;
+        e.last_ids.appendSlice(e.gpa, out) catch return e.last_ids.clearRetainingCapacity();
+        e.last_images = e.gpa.dupe(Image, images) catch &.{};
+        e.last_thinking = thinking;
     }
 
     const Gen = struct {
@@ -181,6 +243,9 @@ pub const Engine = struct {
         buf: std.ArrayList(u8) = .empty,
         stopped: bool = false,
         total: usize = 0,
+        ids: std.ArrayList(u32) = .empty,
+        /// still inside <think>
+        thinking: bool,
 
         /// After each prefill chunk: progress, and with more to read Ctrl+C stops (the
         /// chunks done are kept).
@@ -200,6 +265,8 @@ pub const Engine = struct {
                 g.stopped = true;
                 return error.StopSequence; // a normal end: the reply so far stays
             }
+            try g.ids.append(g.e.gpa, id);
+            if (g.e.tok.special_to_id.get("</think>") == id) g.thinking = false;
             g.buf.clearRetainingCapacity();
             try g.e.tok.appendDecodedToken(g.e.gpa, &g.buf, id);
             try g.dec.feed(g.buf.items, g, onEvent);
