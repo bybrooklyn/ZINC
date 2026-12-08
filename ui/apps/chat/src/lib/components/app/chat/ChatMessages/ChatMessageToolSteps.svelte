@@ -54,6 +54,7 @@
 				args={t.args === undefined ? undefined : show(t.args)}
 				onDecision={(d) => chatStore.approve(t, d)}
 				toolName={t.name}
+				untrusted={t.reason === 'untrusted_content'}
 			/>
 		{/if}
 	{/each}

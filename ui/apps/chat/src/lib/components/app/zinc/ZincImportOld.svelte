@@ -8,8 +8,9 @@
 <DialogConfirmation
 	cancelText="No, thanks"
 	confirmText="Import"
-	description="This browser still holds {conversationsStore.oldChats
-		.length} chats from the previous chat UI. Copy them into zn, so they show up here, on your other devices and in zn chat? They stay in the browser either way."
+	description="This browser still holds {conversationsStore.oldChats.length === 1
+		? 'a chat'
+		: `${conversationsStore.oldChats.length} chats`} from the previous chat UI. Copy them into zn, so they show up here, on your other devices and in zn chat? They stay in the browser either way."
 	icon={History}
 	onCancel={() => conversationsStore.importOldChats(false)}
 	onConfirm={() => conversationsStore.importOldChats(true)}

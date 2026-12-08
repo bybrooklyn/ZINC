@@ -75,10 +75,10 @@ function sse(conv: Conv | null, user: string, wantSettings: typeof settings): Re
 				const msg: Msg = { id: id(), role: 'assistant', content: '', reasoning: '', tools: [] };
 				const cid = conv?.id ?? '';
 				const steps = msg.tools as Record<string, unknown>[];
-				const tool = async (name: string, args: unknown, start: string, end: Record<string, unknown>) => {
+				const tool = async (name: string, args: unknown, start: string, end: Record<string, unknown>, reason?: string) => {
 					const tid = `t${seq++}`;
-					if (tools.enabled && tools.mode === 'manual' && !always.has(name)) {
-						send({ type: 'tool_approval', id: tid, name, args }, 'zinc');
+					if (tools.enabled && (tools.mode === 'manual' || reason) && !always.has(name)) {
+						send({ type: 'tool_approval', id: tid, name, args, conversation: cid, reason }, 'zinc');
 						const d = await new Promise<string>((r) => approvals.set(`${cid}/${tid}`, r));
 						if (d === 'deny') {
 							const s = { id: tid, name, args, ok: false, summary: `Denied ${name}`, ms: 0 };
@@ -102,6 +102,8 @@ function sse(conv: Conv | null, user: string, wantSettings: typeof settings): Re
 					}
 					if (conv && tools.enabled && /search|zig/i.test(user))
 						await tool('web_search', { query: user }, `Searching “${user.slice(0, 30)}”`, { summary: `Searched “${user.slice(0, 30)}” · read 4 pages`, ms: 812, preview: 'Zig 0.16 release notes…', sources: SOURCES });
+					if (conv && tools.enabled && /mcp/i.test(user))
+						await tool('mcp__git__git_log', { n: 3 }, 'git log', { summary: 'Read the log', ms: 90 }, 'untrusted_content');
 					if (conv && tools.enabled && /python|plot/i.test(user))
 						await tool('run_code', { language: 'python', code: 'print(2**10)' }, 'Running Python', { summary: 'Ran Python', ms: 412, preview: '1024\n', files: [] });
 					for (const w of ANSWER.split(/(?<= )/)) {
@@ -197,7 +199,11 @@ async function api(req: Request, url: URL): Promise<Response | null> {
 	if (p === '/zinc/conversations/import' && m === 'POST') {
 		const b = await req.json().catch(() => null);
 		if (!b) return E(400, 'not JSON');
-		const src = b.conv ? { title: b.conv.name, messages: b.messages } : b; // upstream export or ours
+		// upstream export (the branch to currNode, as zn takes it) or ours
+		const byId = new Map<string, Msg>((b.messages ?? []).map((m: Msg) => [m.id as string, m]));
+		const path: Msg[] = [];
+		for (let m = byId.get(b.conv?.currNode); m; m = byId.get(m.parent as string)) if (m.role !== 'system' || m.content) path.unshift(m);
+		const src = b.conv ? { title: b.conv.name, messages: path.length ? path : b.messages } : b;
 		const c = { id: id(), title: src.title ?? 'Imported', updated: now(), messages: (src.messages ?? []).map((x: Msg) => ({ ...x, id: x.id ?? id() })) };
 		convs.set(c.id, c);
 		return J({ id: c.id });

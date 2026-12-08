@@ -8,15 +8,23 @@
 		toolName: string;
 		/** The call's arguments, shown in full: what would actually run */
 		args?: string;
+		/** zn asks because untrusted content (a page, a file) entered the turn */
+		untrusted?: boolean;
 		onDecision: (decision: 'allow' | 'deny' | 'always') => void;
 	}
 
-	let { args, onDecision, toolName }: Props = $props();
+	let { args, onDecision, toolName, untrusted = false }: Props = $props();
 </script>
 
 <ChatMessageActionCard icon={ShieldQuestion}>
 	{#snippet message()}
 		Allow use of <span class="font-semibold">{toolName}</span>?
+		{#if untrusted}
+			<span
+				class="ml-1 rounded-sm bg-surface-warning px-1.5 py-0.5 text-caption text-fg-warning"
+				title="A page or file in this turn could be steering the model">after untrusted content</span
+			>
+		{/if}
 	{/snippet}
 
 	{#snippet detail()}
