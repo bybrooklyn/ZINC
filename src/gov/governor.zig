@@ -260,7 +260,7 @@ pub const Governor = struct {
 
 /// A PSI trigger: 500 ms stalled in a 2 s window (a 1 s window needs privilege). Null if refused.
 fn armTrigger() ?std.posix.fd_t {
-    const fd = std.c.open("/proc/pressure/memory", .{ .ACCMODE = .RDWR, .NONBLOCK = true });
+    const fd = std.c.open("/proc/pressure/memory", .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true }); // CLOEXEC: not into tool sandboxes
     if (fd < 0) return null;
     const t = "some 500000 2000000";
     if (std.c.write(fd, t, t.len + 1) < 0) {
