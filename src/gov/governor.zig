@@ -230,7 +230,9 @@ pub const Governor = struct {
         const s: ladder.Sample = .{ .now_ms = now, .avail = r.mem.avail -| held, .some10 = r.p.some10, .full10 = r.p.full10, .trigger = trigger, .swapin = x.swapin, .cg_high = x.cg_high, .cg_max = x.cg_max, .regrow = g.regrow() };
         const a = g.lad.step(g.cfg, s);
         g.level.store(@backingInt(g.lad.level), .monotonic);
-        if (a != .none and g.tryGate()) {
+        // released (idle, paused): the caches are at 0 and wake restores them as they were
+        const released = if (g.o.idle) |i| i.state.load(.acquire) != .active else false;
+        if (a != .none and !released and g.tryGate()) {
             g.apply(a);
             g.lad.applied(a, now);
             g.gate.store(0, .release);

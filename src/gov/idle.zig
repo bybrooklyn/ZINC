@@ -15,12 +15,13 @@ const filemap = @import("../engine/filemap.zig");
 const os = @import("../sys/os.zig");
 
 pub const State = enum(u8) { active, idle, paused };
+const max_caches = 32;
 
 pub const Idle = struct {
     caches: []const *RowCache = &.{},
     state: std.atomic.Value(State) = .init(.active),
     budget: u64 = 0, // the tiers' budget before the release
-    ceiling: u64 = 0, // the VRAM adapter's
+    saved_ways: [max_caches]u32 = @splat(ways), // each PLE cache's live ways at release
     releases: u64 = 0,
     resumes: u64 = 0,
     release_ms: f64 = 0,
@@ -47,11 +48,11 @@ pub const Idle = struct {
                 i.budget = t.budget.load(.acquire);
                 t.setBudget(0);
             }
-            for (i.caches) |c| c.setWays(0);
-            if (xadapt.active) |a| {
-                i.ceiling = a.ceiling.load(.monotonic);
-                a.ceiling.store(0, .monotonic); // the governor's next VRAM polls shrink it all
+            for (i.caches, 0..) |c, k| {
+                if (k < max_caches) i.saved_ways[k] = c.live.load(.monotonic); // the ladder's rung stays
+                c.setWays(0);
             }
+            if (xadapt.active) |a| a.release(); // the governor's next VRAM polls shrink it all
             i.releases += 1;
         }
         if (xtier.current) |t| {
@@ -70,8 +71,8 @@ pub const Idle = struct {
         defer i.mu.unlock();
         if (i.state.load(.acquire) == .active) return;
         i.join();
-        for (i.caches) |c| c.setWays(ways);
-        if (xadapt.active) |a| a.ceiling.store(i.ceiling, .monotonic);
+        for (i.caches, 0..) |c, k| c.setWays(if (k < max_caches) i.saved_ways[k] else ways);
+        if (xadapt.active) |a| a.restore();
         if (xtier.current != null) {
             _ = warm.moving.fetchAdd(1, .acq_rel); // the request may start a prefill first
             i.filler = std.Thread.spawn(.{}, refill, .{ i, i.budget }) catch blk: {

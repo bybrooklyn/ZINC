@@ -230,3 +230,29 @@ test "governor: a rung shrinks the experts' tier to half and gives it back" {
     while (now < 400_000) : (now += 2000) g.tick(false, now);
     try t.expectEqual(@as(u64, 1000), tier.b);
 }
+
+test "idle: wake restores the ladder's PLE ways and the current VRAM cap, not the old ones" {
+    const Idle = @import("idle.zig").Idle;
+    const xadapt = @import("../engine/xadapt.zig");
+    const c = (try RowCache.create(1 << 20, 256, 0)).?;
+    defer c.destroy();
+    var a: xadapt.Adapt = undefined; // only the cap fields are used
+    a.ceiling = .init(xadapt.none);
+    a.cap = .init(xadapt.none);
+    a.released = .init(false);
+    xadapt.active = &a;
+    defer xadapt.active = null;
+    const caches = [_]*RowCache{c};
+    var idle: Idle = .{ .caches = &caches };
+    a.setCap(1 << 30); // admin cap before
+    c.setWays(2); // the ladder's PLE rung
+    idle.release(.idle);
+    try t.expectEqual(@as(u32, 0), c.live.load(.monotonic));
+    try t.expectEqual(@as(u64, 0), a.ceiling.load(.monotonic));
+    a.setCap(2 << 30); // the admin changes it while released: the ceiling stays 0
+    try t.expectEqual(@as(u64, 0), a.ceiling.load(.monotonic));
+    idle.wake();
+    try t.expectEqual(@as(u32, 2), c.live.load(.monotonic)); // not 8
+    try t.expectEqual(@as(u64, 2 << 30), a.ceiling.load(.monotonic)); // the new cap
+    idle.deinit();
+}
