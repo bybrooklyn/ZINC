@@ -9,6 +9,8 @@ const client = @import("../eval/client.zig");
 const data = @import("../eval/data.zig");
 const rec = @import("../eval/record.zig");
 const run_ = @import("../eval/run.zig");
+const manifest = @import("../eval/manifest.zig");
+const fetch = @import("../eval/fetch.zig");
 
 const usage =
     \\usage: zn eval [--quick | --full] [--long] [--port 8080] [--key KEY]
@@ -16,6 +18,7 @@ const usage =
     \\         [--coding N] [--tools N] [--math N] [--recall 8192,32768] [--math-tokens N]
     \\         [--no-think] [--temp T] [--seed N] [--data DIR] [--history FILE] [--json FILE]
     \\         [--compare] [--no-save] [--dry]
+    \\       zn eval fetch [--data DIR]   download the benchmark datasets (evals/manifest.json)
     \\  Greedy, scored: coding (Python in bwrap, hidden tests), tool calls (stubbed tools),
     \\  recall (generated haystacks), math (thinking on, exact answers). --quick: a subset
     \\  (~5-10 min on the real model); default full; --long adds a 128K haystack.
@@ -91,6 +94,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+    if (args.len > 0 and std.mem.eql(u8, args[0], "fetch")) return fetchCmd(io, a, args[1..], out);
     const o = parse(a, args) orelse {
         try out.writeAll(usage);
         try out.flush();
@@ -168,6 +172,27 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     try out.print("replies in {s}\n", .{r.trace});
     try out.flush();
     return if (!r.valid) 2 else if (regressed) 3 else 0;
+}
+
+fn evalsDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
+    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    return std.fmt.allocPrint(a, "{s}/{s}/evals", .{ home, config.dataDirName(io, home) });
+}
+
+/// `zn eval fetch`: the datasets into ~/.zinc/evals/data, checked; the KL texts after.
+fn fetchCmd(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    const src = findData(io, a, if (args.len == 2 and std.mem.eql(u8, args[0], "--data")) args[1] else "evals");
+    const m = manifest.load(io, a, try std.fs.path.join(a, &.{ src, "manifest.json" })) catch |e| {
+        try out.print("zn eval fetch: no manifest in {s}: {s}\n", .{ src, @errorName(e) });
+        try out.flush();
+        return 2;
+    };
+    const dir = try evalsDir(io, a);
+    try out.print("zn eval fetch: {s}/manifest.json -> {s}/data\n", .{ src, dir });
+    const ok = try fetch.all(io, a, m, dir, out);
+    try out.writeAll(if (ok) "zn eval fetch: done\n" else "zn eval fetch: FAILED (see above)\n");
+    try out.flush();
+    return if (ok) 0 else 2;
 }
 
 fn str(v: ?std.json.Value) []const u8 {

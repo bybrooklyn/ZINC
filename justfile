@@ -115,6 +115,10 @@ perf-dry *flags: build
 eval *flags: build
     {{bin}} eval --compare {{flags}}
 
+# download the benchmark and KL datasets (~200 MB, sha256-checked) into ~/.zinc/evals/data
+eval-fetch: build
+    {{bin}} eval fetch
+
 # (real model) one chat reply; pass extra flags after the message
 gen msg="What is 17 * 3?" *flags: build
     {{bin}} gen --model {{model}} --user "{{msg}}" {{flags}}

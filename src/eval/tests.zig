@@ -10,5 +10,9 @@ test {
     _ = @import("recall.zig");
     _ = @import("record.zig");
     _ = @import("run.zig");
+    _ = @import("manifest.zig");
+    _ = @import("fetch.zig");
+    _ = @import("ngram.zig");
+    _ = @import("kltext.zig");
     _ = @import("../cli/eval.zig");
 }
