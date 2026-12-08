@@ -11,6 +11,7 @@ const State = @import("state.zig").State;
 const Dev = @import("devstep.zig").Dev;
 const prefill = @import("prefill.zig");
 const round_dev = @import("round_dev.zig");
+const round_x = @import("round_x.zig");
 const ple = @import("ple.zig");
 const Ptr = hal.DevPtr;
 const off = Dev.off;
@@ -35,6 +36,7 @@ pub const Verify = struct {
     hproj: []f32 = &.{}, // [cap][pw] the projections, for the CPU core
     owned: std.ArrayList(Ptr) = .empty,
     prof: round_dev.Prof = .{},
+    rx: round_x.Scratch = undefined, // the routed experts' device rows
     p0: usize = 0,
     n: usize = 0,
     // the round's paths: a chain, or a tree's branches (round_dev.run)
@@ -81,10 +83,11 @@ pub const Verify = struct {
         v.proj = try v.alloc(d, cap * pw);
         v.hproj = try a.alloc(f32, cap * pw);
         v.ch = try prefill.Chunk.init(a, m, cap);
+        v.rx = try round_x.Scratch.make(v, d, a, c.hidden_size, cap);
         return v;
     }
 
-    fn alloc(v: *Verify, d: *Dev, n: usize) !Ptr {
+    pub fn alloc(v: *Verify, d: *Dev, n: usize) !Ptr {
         try v.owned.ensureUnusedCapacity(d.gpa, 1);
         const p = try d.gpu.allocF32(n);
         v.owned.appendAssumeCapacity(p);

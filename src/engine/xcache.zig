@@ -334,11 +334,21 @@ pub const XCache = struct {
 
     /// The hits in table/wts on pool, the weighted sum into y.
     fn runOn(x: *XCache, pool_: Ptr, stride: usize, xq: Ptr, xs: Ptr, y: Ptr) !void {
+        return x.runRowStride(pool_, stride, x.table, x.wts, xq, xs, y);
+    }
+
+    /// runOn with a row's own table ([count | slots], u32) and weights (round_x.zig):
+    /// pool is `pool` (its slab stride) or a resident layer's res[li] (slot_bytes).
+    pub fn runRow(x: *XCache, pool_: Ptr, table: Ptr, wts: Ptr, xq: Ptr, xs: Ptr, y: Ptr) !void {
+        return x.runRowStride(pool_, if (pool_ == x.pool) x.stride else x.slot_bytes, table, wts, xq, xs, y);
+    }
+
+    fn runRowStride(x: *XCache, pool_: Ptr, stride: usize, table: Ptr, wts: Ptr, xq: Ptr, xs: Ptr, y: Ptr) !void {
         const I = x.inter;
         const H = x.hidden;
         var pool = pool_;
-        var sl = x.table + 4;
-        var cnt = x.table;
+        var sl = table + 4;
+        var cnt = table;
         var sb: u64 = stride;
         var moff: u64 = 0;
         var pxq = xq;
@@ -363,7 +373,7 @@ pub const XCache = struct {
         var zp2: f32 = x.zp[1];
         var p3 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff2, &aq, &as, &xstride2, &yk, &rows2, &cols2, &zp2 };
         try x.gpu.launch(x.k[0], .{ @intCast((H + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p3);
-        var wp = x.wts;
+        var wp = wts;
         var yg = y;
         var Hu: u32 = @intCast(H);
         var p4 = [_]?*anyopaque{ &yk, &wp, &cnt, &yg, &Hu };

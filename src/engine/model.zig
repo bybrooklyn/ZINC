@@ -496,6 +496,7 @@ test {
     _ = @import("attn_dev_test.zig");
     _ = @import("q8g_test.zig");
     _ = @import("verify_test.zig");
+    _ = @import("round_x_test.zig");
     _ = @import("qmat_test.zig");
     _ = @import("xfile_test.zig");
     _ = @import("xcache_test.zig");
