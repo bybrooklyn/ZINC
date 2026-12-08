@@ -17,6 +17,24 @@ pub const Settings = struct {
 
 const thinking_values = [_][]const u8{ "off", "low", "high", "xhigh" };
 
+const tool_settings = @import("../tools/settings.zig");
+var tools_now: tool_settings.Settings = .{};
+
+/// For `tools.settings.source`: the saved tools switch and mode (serve calls loadTools).
+pub fn toolSettings() tool_settings.Settings {
+    return tools_now;
+}
+
+pub fn loadTools(io: std.Io, home: []const u8) void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    setTools(load(arena.allocator(), io, home));
+}
+
+fn setTools(s: Settings) void {
+    tools_now = .{ .enabled = s.tools.enabled, .mode = if (std.mem.eql(u8, s.tools.mode, "manual")) .manual else .auto };
+}
+
 fn dataPath(a: std.mem.Allocator, io: std.Io, home: []const u8, name: []const u8) ![]u8 {
     return std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ home, config.dataDirName(io, home), name });
 }
@@ -71,6 +89,7 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
             };
             if (!valid(s)) return try bad(a, "thinking: off|low|high|xhigh; tools.mode: auto|manual");
             try writeAtomic(a, io, try dataPath(a, io, home, "settings.json"), try std.json.Stringify.valueAlloc(a, s, .{ .whitespace = .indent_2 }));
+            setTools(s);
         } else if (!get) return null;
         return try ok(a, s);
     }
@@ -109,7 +128,6 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
         const v = std.json.parseFromSliceLeaky(Value, a, raw, .{}) catch return .{ .status = "200 OK", .body = try a.dupe(u8, "{\"servers\":[]}") };
         return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, v, .{}) };
     }
-    if (std.mem.eql(u8, path, "/zinc/mcp/tools") and get) return .{ .status = "200 OK", .body = try a.dupe(u8, "[]") };
     return null;
 }
 
@@ -195,6 +213,8 @@ test "settings, admin and MCP: read defaults, validate, persist" {
     const s = load(a, io, home);
     try std.testing.expectEqualStrings("Be brief.", s.instructions);
     try std.testing.expectEqualStrings("manual", s.tools.mode);
+    try std.testing.expectEqual(tool_settings.Mode.manual, toolSettings().mode);
+    defer tools_now = .{};
 
     const adm = try T.call(a, home, "PUT", "/zinc/admin", "{\"context\":65536,\"host\":\"0.0.0.0\",\"mtp\":\"off\",\"experts\":\"none\",\"ram\":20000}");
     try std.testing.expect(std.mem.indexOf(u8, adm.body, "\"context\":65536") != null and std.mem.indexOf(u8, adm.body, "\"host\":\"0.0.0.0\"") != null);
@@ -211,6 +231,5 @@ test "settings, admin and MCP: read defaults, validate, persist" {
     try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/mcp", "{\"servers\":[{\"name\":\"x\"}]}")).status);
     _ = try T.call(a, home, "PUT", "/zinc/mcp", "{\"servers\":[{\"name\":\"fs\",\"command\":\"mcp-fs\",\"args\":[\"/tmp\"],\"enabled\":true}]}");
     try std.testing.expect(std.mem.indexOf(u8, (try T.call(a, home, "GET", "/zinc/mcp", "")).body, "\"command\":\"mcp-fs\"") != null);
-    try std.testing.expectEqualStrings("[]", (try T.call(a, home, "GET", "/zinc/mcp/tools", "")).body);
     try std.testing.expect((try handle(a, io, home, "GET", "/zinc/other", "", null)) == null);
 }

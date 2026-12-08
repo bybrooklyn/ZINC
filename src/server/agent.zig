@@ -29,16 +29,37 @@ pub const Request = struct {
     tainted: bool = false,
 };
 
-/// Whether this /v1/chat/completions request runs zn's tools: serve has them, the settings
-/// have them on, and the body does not say "zinc_tools": false.
+/// Whether this /v1/chat/completions request runs zn's tools: only when it opts in, with
+/// "zinc_tools": true (every built-in) or a standard server-tool entry in `tools`
+/// ({"type":"web_search"}: web_search and fetch_url only). Off by default: a harness or a
+/// plain chat client never gets tools it did not ask for. ZInC's own clients go through
+/// /zinc/conversations, which follow /zinc/settings.
 pub fn wants(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) bool {
-    if (cfg.tools == null or !tools.settings.get().enabled) return false;
+    if (cfg.tools == null) return false;
     const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else return false;
     var p = std.json.parseFromSlice(Value, alloc, body, .{}) catch return false;
     defer p.deinit();
     if (p.value != .object) return false;
-    const v = p.value.object.get("zinc_tools") orelse return true;
-    return v != .bool or v.bool;
+    if (webSearchOnly(p.value.object)) return true;
+    const v = p.value.object.get("zinc_tools") orelse return false;
+    return v == .bool and v.bool;
+}
+
+/// A server-tool entry: OpenAI's {"type":"web_search"} / "web_search_preview", Anthropic's
+/// {"type":"web_search_YYYYMMDD"}.
+fn isWebSearchEntry(t: Value) bool {
+    if (t != .object) return false;
+    const ty = t.object.get("type") orelse return false;
+    return ty == .string and std.mem.startsWith(u8, ty.string, "web_search");
+}
+
+/// The request opts in to web search only (a server-tool entry, no "zinc_tools": true).
+fn webSearchOnly(root: std.json.ObjectMap) bool {
+    if (root.get("zinc_tools")) |v| if (v == .bool and v.bool) return false;
+    const list = root.get("tools") orelse return false;
+    if (list != .array) return false;
+    for (list.array.items) |t| if (isWebSearchEntry(t)) return true;
+    return false;
 }
 
 /// One turn with zn's tools: pasted URLs and attachments into the last user message, the
@@ -59,11 +80,14 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     try prefetch.input(a, env, &o, &root, conv, req.attachments, sink);
     try tools.guard.inject(a, &root);
 
-    // the built-ins after the request's own tools (a client tool of the same name wins)
+    // the built-ins after the request's own tools (a client tool of the same name wins);
+    // a server-tool entry ({"type":"web_search"}) brings web_search and fetch_url only
+    const web_only = webSearchOnly(root);
     var list: std.ArrayList(Value) = .empty;
-    if (root.get("tools")) |t| if (t == .array) try list.appendSlice(a, t.array.items);
+    if (root.get("tools")) |t| if (t == .array) for (t.array.items) |x| if (!isWebSearchEntry(x)) try list.append(a, x);
     for (try rt.reg.values(a)) |b| {
         const name = b.object.get("function").?.object.get("name").?.string;
+        if (web_only and !std.mem.eql(u8, name, "web_search") and !std.mem.eql(u8, name, "fetch_url")) continue;
         if (!hasTool(list.items, name)) try list.append(a, b);
     }
     const merged: Value = .{ .array = std.json.Array.fromOwnedSlice(a, list.items) };

@@ -75,7 +75,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var gpu_spec: gpu_opt.Spec = if (saved.cpu_only) .{ .mode = .off } else .{ .ordinal = saved.gpu_ordinal };
     var ascii_output = false;
     var grammar = true;
-    var tools_on = true; // zn's own tools (docs/29); --no-tools: requests as clients send them
+    var tools_on = true; // zn's own tools (docs/29); --no-tools: none anywhere
     var read_timeout_s: u32 = 60;
     var queue_timeout_s: u32 = 600;
     var n_sessions: usize = 3;
@@ -273,6 +273,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     try tools.builtins.addAll(&rt.reg);
     // Ctrl+C / SIGTERM from here on stop the server gracefully (sys/shutdown.zig)
     try shutdown.install();
+    // the tools switch and mode for ZInC's clients come from /zinc/settings (settings.json)
+    @import("../server/settings_api.zig").loadTools(io, home);
+    @import("../tools/settings.zig").source = @import("../server/settings_api.zig").toolSettings;
     const clean = try http.serve(gpa, .{
         .tools = if (tools_on) &rt else null,
         .io = io,

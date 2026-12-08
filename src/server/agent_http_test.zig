@@ -79,7 +79,9 @@ test "tools over HTTP: zinc events, approval, the JSON reply, files" {
     try agent_test.registry(&rt.reg);
     const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 40, .tools = &rt };
 
-    const stream_body = "{\"stream\":true,\"stream_options\":{\"include_usage\":true}," ++ agent_test.body[1..];
+    // /v1 runs the tools only for a request that opts in
+    const on = "{\"zinc_tools\":true," ++ agent_test.body[1..];
+    const stream_body = "{\"stream\":true,\"stream_options\":{\"include_usage\":true}," ++ on[1..];
     const req = try request(alloc, "/v1/chat/completions", "", stream_body);
     defer alloc.free(req);
     const sse = try exchange(cfg, req, {}, ignore);
@@ -100,7 +102,7 @@ test "tools over HTTP: zinc events, approval, the JSON reply, files" {
     try testing.expect(std.mem.indexOf(u8, sse2, "\"type\":\"tool_end\",\"id\":\"t") != null);
     try testing.expect(std.mem.indexOf(u8, sse2, "\"ok\":true") != null);
     // not streamed, the client cannot approve: the call is refused at once
-    const req_plain = try request(alloc, "/v1/chat/completions", "", agent_test.body);
+    const req_plain = try request(alloc, "/v1/chat/completions", "", on);
     defer alloc.free(req_plain);
     const refused = try exchange(cfg, req_plain, {}, ignore);
     defer alloc.free(refused);
@@ -109,7 +111,7 @@ test "tools over HTTP: zinc events, approval, the JSON reply, files" {
     tools.settings.source = tools.settings.defaults;
 
     // not streamed: one JSON reply with the steps; "zinc_tools": false turns them off
-    const req3 = try request(alloc, "/v1/chat/completions", "", agent_test.body);
+    const req3 = try request(alloc, "/v1/chat/completions", "", on);
     defer alloc.free(req3);
     const plain = try exchange(cfg, req3, {}, ignore);
     defer alloc.free(plain);
@@ -119,6 +121,12 @@ test "tools over HTTP: zinc events, approval, the JSON reply, files" {
     const own = try exchange(cfg, off, {}, ignore);
     defer alloc.free(own);
     try testing.expect(std.mem.indexOf(u8, own, "zinc_tools") == null and std.mem.startsWith(u8, own, "HTTP/1.1 200"));
+    // no opt-in at all: the same (a harness gets only the tools it sent)
+    const plain_req = try request(alloc, "/v1/chat/completions", "", agent_test.body);
+    defer alloc.free(plain_req);
+    const none = try exchange(cfg, plain_req, {}, ignore);
+    defer alloc.free(none);
+    try testing.expect(std.mem.indexOf(u8, none, "zinc_tools") == null and std.mem.startsWith(u8, none, "HTTP/1.1 200"));
 
     // upload, then download
     const up = try request(alloc, "/zinc/files", "X-Filename: notes%20one.md\r\n", "# hi");
@@ -143,4 +151,27 @@ test "tools over HTTP: zinc events, approval, the JSON reply, files" {
     const r2 = try http.handleRequest(alloc, cfg, up2);
     defer alloc.free(r2.body);
     try testing.expect(std.mem.indexOf(u8, r2.body, "\"name\":\"src/main.zig\"") != null);
+}
+
+test "tools on /v1 only by opt-in: zinc_tools true, or a web_search server-tool entry" {
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = testing.allocator } };
+    defer rt.reg.deinit();
+    const cfg: http.ServerConfig = .{ .tools = &rt };
+    const head = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const T = struct { body: []const u8, want: bool };
+    for ([_]T{
+        .{ .body = "{\"messages\":[]}", .want = false },
+        .{ .body = "{\"zinc_tools\":false,\"messages\":[]}", .want = false },
+        .{ .body = "{\"zinc_tools\":true,\"messages\":[]}", .want = true },
+        .{ .body = "{\"tools\":[{\"type\":\"web_search\"}],\"messages\":[]}", .want = true },
+        .{ .body = "{\"tools\":[{\"type\":\"web_search_preview\"}],\"messages\":[]}", .want = true },
+        .{ .body = "{\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\",\"max_uses\":3}],\"messages\":[]}", .want = true },
+        .{ .body = "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"web_search\"}}],\"messages\":[]}", .want = false },
+    }) |c| {
+        const req = try std.mem.concat(testing.allocator, u8, &.{ head, c.body });
+        defer testing.allocator.free(req);
+        try testing.expectEqual(c.want, @import("agent.zig").wants(testing.allocator, cfg, req));
+    }
+    // --no-tools (no runtime): never
+    try testing.expect(!@import("agent.zig").wants(testing.allocator, .{}, head ++ "{\"zinc_tools\":true}"));
 }

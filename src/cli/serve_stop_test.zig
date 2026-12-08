@@ -66,7 +66,7 @@ pub fn child(home: [:0]const u8, model: []const u8, port: u16, log: [:0]const u8
     var threaded: std.Io.Threaded = .init(gpa, .{});
     var arena: std.heap.ArenaAllocator = .init(gpa);
     var pbuf: [8]u8 = undefined;
-    const args = [_][]const u8{ "--model", model, "--port", std.fmt.bufPrint(&pbuf, "{d}", .{port}) catch c._exit(97), "--gpu", "off", "--experts", "none", "--threads", "1", "--sessions", "1", "--ctx", "65536", "--no-grammar", "--spec", "0", "--no-tools" };
+    const args = [_][]const u8{ "--model", model, "--port", std.fmt.bufPrint(&pbuf, "{d}", .{port}) catch c._exit(97), "--gpu", "off", "--experts", "none", "--threads", "1", "--sessions", "1", "--ctx", "65536", "--no-grammar", "--spec", "0" };
     var buf: [1024]u8 = undefined;
     var w: std.Io.File.Writer = .init(.stdout(), threaded.io(), &buf);
     const code = serve.run(threaded.io(), gpa, arena.allocator(), &args, &w.interface, &w.interface) catch 98;
