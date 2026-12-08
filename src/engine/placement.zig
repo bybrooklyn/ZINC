@@ -76,6 +76,7 @@ pub const Want = struct {
     ctx: usize = 1 << 20,
     sessions: usize = 1,
     mtp: bool = false,
+    dflash: u64 = 0, // the DFlash2 drafter's VRAM (gen --dflash; 0: none)
     gpu_attn: bool = true,
     trunk: enum { auto, bf16, q8 } = .auto, // ZINC_GPU_WEIGHTS
     xcache_mb: ?u64 = null, // ZINC_XCACHE_MB pins it
@@ -111,6 +112,7 @@ pub const Plan = struct {
     ctx: usize = 0, // the cap (--ctx)
     mtp_bytes: u64 = 0, // the head's matrices and mirror, and its experts if mtp_x
     mtp_x: bool = false, // the head's experts in VRAM (drafts never wait on the CPU)
+    dflash_bytes: u64 = 0, // the DFlash2 drafter's (0: none, or no room)
     xres_layers: usize = 0, // layers with every expert in VRAM (no CPU experts)
     xres_bytes: u64 = 0,
     xcache_mb: u64 = 0,
@@ -149,7 +151,7 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
     p.tier = switch (w.trunk) {
         .bf16 => .bf16,
         .q8 => if (fits(z.trunk[1], first, v)) .tiered else .int8,
-        .auto => if (fits(z.trunk[2], first, v)) .bf16 else if (fits(z.trunk[1], first, v)) .tiered else .int8,
+        .auto => .int8,
     };
     p.trunk_bytes = z.trunk[@backingInt(p.tier)];
     p.trunk_fits = p.trunk_bytes + headroom <= v;
@@ -173,6 +175,10 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
             left -= z.mtp_experts;
         }
     }
+    if (w.dflash > 0 and w.dflash <= left) {
+        p.dflash_bytes = w.dflash;
+        left -= w.dflash;
+    }
     const e = split(z, left, w);
     p.xres_layers = e.layers;
     p.xres_bytes = e.layers * z.slot * z.experts;
@@ -183,7 +189,7 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
 
 /// What `split` gets out of `v` bytes of VRAM after the plan's fixed parts (the admin cap).
 pub fn adaptRoom(p: Plan, v: u64) u64 {
-    return v -| (p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes);
+    return v -| (p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.dflash_bytes);
 }
 
 pub const Split = struct { layers: usize = 0, cache_mb: u64 = 0, slots: usize = 0 };
@@ -195,7 +201,13 @@ pub fn split(z: Sizes, left_: u64, w: Want) Split {
     var left = left_;
     var r: Split = .{};
     const per = z.slot * z.experts;
-    const auto_res = if (per == 0 or w.xcache_mb != null) 0 else @min(left / per, residentFor(left / @max(1, z.slot), z.layers, z.experts, cache_first));
+    var auto_res = if (per == 0 or w.xcache_mb != null) 0 else @min(left / per, residentFor(left / @max(1, z.slot), z.layers, z.experts, cache_first));
+    // the cache goes in 256 MB steps: a layer back to it while that leaves it under cache_first a layer
+    while (auto_res > 0 and auto_res < z.layers) : (auto_res -= 1) {
+        const rest = z.layers - auto_res;
+        const mb = @min(left - auto_res * per, z.slot * rest * z.experts) / MiB / 256 * 256;
+        if (mb * MiB / z.slot / rest >= @min(cache_first, z.experts - 1)) break;
+    }
     r.layers = @min(z.layers, w.xres_layers orelse auto_res);
     left -|= r.layers * per;
     if (w.xcache_mb) |mb| {
@@ -232,6 +244,7 @@ pub fn format(p: Plan, out: *std.Io.Writer) !void {
         if (p.attn_cap == 0) try out.writeAll(", attention on the CPU") else try out.print(", attention mirror {d}K tokens {d:.2} GiB{s}", .{ p.attn_cap / 1024, gib(p.attn_bytes), if (p.attn_full) "" else " (short of the working context)" });
         if (p.attn_cap > 0 and p.ctx > p.attn_cap) try out.print(" (longer: fewer layers on the GPU, then the CPU, up to {d}K)", .{p.ctx / 1024});
         if (p.mtp_bytes > 0) try out.print(", MTP {d:.2} GiB{s}", .{ gib(p.mtp_bytes), if (p.mtp_x) " (its experts too)" else "" });
+        if (p.dflash_bytes > 0) try out.print(", DFlash2 drafter {d:.2} GiB", .{gib(p.dflash_bytes)});
         if (p.xres_layers > 0) try out.print(", experts of {d} layer{s} resident {d:.2} GiB", .{ p.xres_layers, if (p.xres_layers == 1) "" else "s", gib(p.xres_bytes) });
         if (p.xcache_mb == 0) try out.writeAll(", no expert cache") else try out.print(", expert cache {d} MB ({d} a layer){s}", .{ p.xcache_mb, p.xcache_slots, if (p.xcache_pinned) " pinned" else "" });
         try out.writeAll(";");
@@ -260,7 +273,7 @@ pub var ram_free: ?u64 = null;
 pub var ram_slack: u64 = 0;
 /// Bytes of the attached experts file (load.zig).
 pub var experts_file: u64 = 0;
-/// The MTP head's VRAM until it is uploaded (the cache must leave it room).
+/// The MTP head's (or DFlash2 drafter's) VRAM until it is uploaded (the cache must leave it room).
 pub var mtp_pending: u64 = 0;
 /// VRAM the MTP head waits for to take its experts back (xadapt's reserve: the cache shrinks).
 pub var mtp_want: std.atomic.Value(u64) = .init(0);
@@ -291,8 +304,8 @@ test "owner: int8 trunk, the whole mirror, a small expert cache; experts copied"
     // tiered (3.46 GiB) leaves no room for 16K tokens of mirror: int8 keeps attention on the GPU
     try t.expectEqual(Tier.int8, p.tier);
     try t.expect(p.attn_full);
-    // with a context of 4K, tiered fits beside its mirror
-    const s = plan(qwen4, owner_vram, null, .{ .ctx = 4096 });
+    // asked for q8, with a context of 4K: tiered fits beside its mirror
+    const s = plan(qwen4, owner_vram, null, .{ .ctx = 4096, .trunk = .q8 });
     try t.expect(s.tier == .tiered and s.attn_full);
     try t.expect(p.xcache_mb == 512 and p.xcache_slots == 8 and p.xres_layers == 0);
     try t.expect(p.experts_ram);
@@ -311,14 +324,14 @@ test "experts copy: 12 GiB free on a 30 GiB box with swap still copies" {
     try t.expect(plan(qwen4, owner_vram, 15 * GiB, .{}).experts_ram); // 12.97 + 2 GiB
 }
 
-test "collaborator: bf16 trunk, full mirror, MTP, ~11 layers resident and a cache" {
+test "collaborator: int8 trunk, full mirror, MTP, ~16 layers resident and a cache" {
     const p = plan(qwen4, collab_vram, 55 * GiB, .{ .ctx = 32768, .sessions = 3, .mtp = true, .ple = 19 * GiB });
-    try t.expectEqual(Tier.bf16, p.tier);
+    try t.expectEqual(Tier.int8, p.tier);
     try t.expect(p.attn_full and p.mtp_bytes > 0 and p.mtp_x); // the head's experts too
     // 8 GB (owner): the full mirror first leaves no room for them
     try t.expect(!plan(qwen4, owner_vram, null, .{ .ctx = 32768, .mtp = true }).mtp_x);
     // past cache_first slots a layer, whole layers (396 MiB as 4-bit rows) go resident
-    try t.expect(p.xres_layers >= 9 and p.xres_layers <= 13 and p.xcache_slots + 8 >= cache_first); // (256 MB steps)
+    try t.expect(p.xres_layers >= 14 and p.xres_layers <= 18 and p.xcache_slots + 8 >= cache_first); // (256 MB steps)
     const used = p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.xres_bytes + p.xcache_mb * MiB;
     try t.expect(used <= collab_vram);
     // with resident layers off, the cache takes it: several GB (the old 3072 MB cap gave 49)
@@ -338,8 +351,8 @@ test "overrides: forced trunk, pinned cache, CPU attention, no GPU" {
     try t.expect(c.vram == null and c.experts_ram);
     // resident layers and the cache never take the trunk's or the mirror's room
     const big = plan(qwen4, 24 * GiB, null, .{ .ctx = 1 << 18 });
-    try t.expect(big.tier == .bf16 and big.attn_full and big.xres_layers == 40);
-    const mid = plan(qwen4, 20 * GiB, null, .{});
+    try t.expect(big.tier == .int8 and big.attn_full and big.xres_layers == 40);
+    const mid = plan(qwen4, 18 * GiB, null, .{});
     try t.expect(mid.xres_layers > 20 and mid.xres_layers < 40 and mid.xcache_slots >= cache_first);
     try t.expectEqual(@as(usize, 40), plan(qwen4, 48 * GiB, null, .{}).xres_layers);
     try t.expectEqual(@as(usize, 0), plan(qwen4, owner_vram, null, .{}).xres_layers); // the cache first
@@ -394,7 +407,7 @@ test "the line names every decision" {
     var w: std.Io.Writer = .fixed(&buf);
     try format(plan(qwen4, collab_vram, 55 * GiB, .{ .mtp = true }), &w);
     const s = w.buffered();
-    for ([_][]const u8{ "trunk bf16", "attention mirror 40K", "MTP", "layers resident", "expert cache", "experts in RAM", "sessions" }) |k| try t.expect(std.mem.indexOf(u8, s, k) != null);
+    for ([_][]const u8{ "trunk int8", "attention mirror 40K", "MTP", "layers resident", "expert cache", "experts in RAM", "sessions" }) |k| try t.expect(std.mem.indexOf(u8, s, k) != null);
 }
 
 /// Said at startup, in /health and /zinc/stats when the experts are only file-mapped.

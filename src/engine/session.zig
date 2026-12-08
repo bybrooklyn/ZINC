@@ -483,9 +483,17 @@ pub const Session = struct {
             self.st.decode_profile = self.decode_profile;
             logits = (try self.model.stepWithOutput(&self.st, next, true, self.output)).?;
             try self.history.append(self.gpa, next);
-            if (drafter) |d| if (d.accept) |accept| accept(d.ctx, &.{next}, self.st.streams);
+            if (drafter) |d| if (d.accept) |accept| accept(d.ctx, &.{next}, self.drafterRows(d, 1, self.st.streams));
         }
         return produced;
+    }
+
+    /// What a stream-fed drafter takes for n tokens just fed: the target's taps (a block
+    /// drafter), else their final streams (`streams`).
+    fn drafterRows(self: *const Session, d: spec.Drafter, n: usize, streams: []const f32) []const f32 {
+        if (!d.taps) return streams;
+        const tp = self.st.taps.?;
+        return tp.rows[0 .. n * tp.width()];
     }
 
     pub fn specOptions(self: *Session) ?spec.Options {
@@ -555,7 +563,9 @@ pub const Session = struct {
         const V = self.model.cfg.vocab_size;
         // a second drafter's branch (on the device trunk): room for two paths
         // a grammar constraint advances while walking, so one path only
-        const tree = options.alt != null and self.st.dev != null and self.constraint == null and spec.treeAt(params.temperature);
+        // (a block drafter's taps come from one path: no trees with it)
+        const tree = options.alt != null and self.st.dev != null and self.constraint == null and spec.treeAt(params.temperature) and !options.drafter.taps;
+        self.spec_depth.fixed_draft = options.drafter.taps;
         const paths: usize = if (tree) 2 else 1;
         const tokens = try alloc.alloc(u32, cap + 2);
         defer alloc.free(tokens);
@@ -569,7 +579,7 @@ pub const Session = struct {
         defer alloc.free(logits);
         // the main model's final streams of each verified position, for an MTP drafter
         const d = options.drafter;
-        const rows = try alloc.alloc(f32, if (d.accept != null) paths * (cap + 1) * self.st.streams.len else 0);
+        const rows = try alloc.alloc(f32, if (d.accept != null and !d.taps) paths * (cap + 1) * self.st.streams.len else 0);
         defer alloc.free(rows);
         var snapshot: ?Snapshot = null;
         defer if (snapshot) |*snap| snap.deinit();
@@ -648,7 +658,7 @@ pub const Session = struct {
             const feed_start = Gpu.now();
             if (d.accept) |accept| {
                 const clock = HeadClock.start(self);
-                accept(d.ctx, tokens[0..round.consumed], rows[0 .. round.consumed * self.st.streams.len]);
+                accept(d.ctx, tokens[0..round.consumed], if (d.taps) self.drafterRows(d, round.consumed, &.{}) else rows[0 .. round.consumed * self.st.streams.len]);
                 _ = clock.stop(self);
             }
             // the head's feed is part of a round's time (plain rounds feed it too)

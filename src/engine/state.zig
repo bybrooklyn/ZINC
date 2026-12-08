@@ -134,6 +134,8 @@ pub const State = struct {
     /// Prompt tokens still to come after this prefill call (the scheduler's slices): GPU
     /// prefill keeps attention's device K/V for them.
     pf_ahead: usize = 0,
+    /// A block drafter's taps (taps.zig): every forward path writes them for its tokens.
+    taps: ?*@import("taps.zig").Taps = null,
     inv_freq: []const f32,
     trace: ?*const Trace = null,
     layers: []LayerState,

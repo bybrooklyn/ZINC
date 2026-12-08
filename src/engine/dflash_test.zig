@@ -1,0 +1,226 @@
+//! The DFlash2 drafter (dflash.zig) on the tiny model: greedy output unchanged, its context
+//! the one teacher-forced taps give, and the GPU forward against the CPU one.
+const std = @import("std");
+const testing = std.testing;
+const Gpu = @import("gpu.zig").Gpu;
+const offload = @import("offload.zig");
+const model_zig = @import("model.zig");
+const devstep = @import("devstep.zig");
+const Session = @import("session.zig").Session;
+const dflash = @import("dflash.zig");
+const Taps = @import("taps.zig").Taps;
+const tiny = @import("testdata.zig");
+
+const targets = [_]usize{ 1, 3 };
+
+/// A tiny random drafter over the tiny model (its taps: the inputs of layers 2 and 4).
+fn tinyDrafter(arena: std.mem.Allocator, model: *const model_zig.Model) !*dflash.DFlash {
+    const json = try dflash.tinyConfig(arena, model.cfg.hidden_size, model.cfg.vocab_size, &targets);
+    const cfg = try dflash.parseConfig(arena, json);
+    var ck = model_zig.Checkpoint.init(testing.allocator);
+    errdefer ck.deinit();
+    try ck.addSafetensors(try dflash.tinyFile(arena, cfg));
+    return dflash.DFlash.fromCheckpoint(testing.allocator, json, ck, model.embed, model.lm_head, model.layers.len);
+}
+
+/// The block's heads after `anchor` at position p, copied.
+const Heads = struct {
+    cand: []u32,
+    unary: []f32,
+    gate: []f32,
+
+    fn of(a: std.mem.Allocator, df: *dflash.DFlash, anchor: u32, p: usize) !Heads {
+        try df.block(anchor, p);
+        return .{ .cand = try a.dupe(u32, df.heads.cand), .unary = try a.dupe(f32, df.heads.unary), .gate = try a.dupe(f32, df.heads.gate) };
+    }
+
+    fn expectNear(want: Heads, got: Heads, tol: f32) !void {
+        for (want.unary, got.unary) |x, y| try testing.expectApproxEqAbs(x, y, tol * (1 + @abs(x)));
+        for (want.gate, got.gate) |x, y| try testing.expectApproxEqAbs(x, y, tol * (1 + @abs(x)));
+        // the same candidates, unless two of them tie within the tolerance
+        for (want.cand, got.cand, want.unary) |x, y, u| if (x != y) {
+            var near = false;
+            for (want.cand, want.unary) |c, v| near = near or (c == y and @abs(v - u) <= 2 * tol * (1 + @abs(u)));
+            try testing.expect(near);
+        };
+    }
+};
+
+/// A fresh drafter's heads from `anchor` after teacher-forced taps of history (CPU steps).
+fn teacherForced(a: std.mem.Allocator, model: *const model_zig.Model, df: *dflash.DFlash, history: []const u32, anchor: u32) !Heads {
+    const n = history.len;
+    var st = try model_zig.State.init(testing.allocator, model);
+    defer st.deinit();
+    var taps = Taps.init(testing.allocator, &targets, model.cfg.hidden_size);
+    defer taps.deinit(null);
+    st.taps = &taps;
+    const rows = try a.alloc(f32, n * taps.width());
+    for (history[0..n], 0..) |t, i| {
+        _ = try model.step(&st, t, false);
+        @memcpy(rows[i * taps.width() ..][0..taps.width()], taps.rows[0..taps.width()]);
+    }
+    const d = df.drafter();
+    d.prompt.?(d.ctx, &.{}, false);
+    d.accept.?(d.ctx, history[0..n], rows);
+    return Heads.of(a, df, anchor, n);
+}
+
+test "DFlash2 drafts leave greedy output unchanged; the drafter's context is the teacher-forced one" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const df = try tinyDrafter(a, &model);
+    defer df.deinit();
+    const ref = try tinyDrafter(a, &model);
+    defer ref.deinit();
+
+    const prompts = [_][]const u32{ &.{ 11, 22, 33, 44, 55 }, &.{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 }, &.{200} };
+    var drafted: u64 = 0;
+    for (prompts) |prompt| {
+        var plain = try Session.init(gpa, &model, null);
+        defer plain.deinit();
+        const free_run = try plain.generate(gpa, prompt, 20, null, .{});
+        defer gpa.free(free_run);
+        for ([_]?u32{ null, free_run[@min(2, free_run.len - 1)] }) |stop| {
+            for ([_]usize{ 2, 3, 20 }) |max_tokens| {
+                const want = try plain.generate(gpa, prompt, max_tokens, stop, .{});
+                defer gpa.free(want);
+                for (1..5) |depth| {
+                    var s = try Session.init(gpa, &model, null);
+                    defer s.deinit();
+                    s.st.taps = &df.taps;
+                    s.st.prefill_chunk = 5; // the 12-token prompt reaches the drafter in 3 chunks
+                    s.speculative = .{ .drafter = df.drafter(), .max_draft = depth, .adapt = depth == 4 };
+                    const got = try s.generate(gpa, prompt, max_tokens, stop, .{});
+                    defer gpa.free(got);
+                    try testing.expectEqualSlices(u32, want, got);
+                    try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+                    try testing.expectEqual(plain.st.pos, s.st.pos);
+                    // every consumed position committed
+                    try testing.expectEqualSlices(u32, s.history.items, df.seen.items);
+                    drafted += s.spec_stats.drafted;
+                    if (max_tokens == 20 and stop == null and depth == 3) {
+                        const got_heads = try Heads.of(a, df, 42, df.seen.items.len);
+                        try Heads.expectNear(try teacherForced(a, &model, ref, s.history.items, 42), got_heads, 1e-3);
+                    }
+                }
+            }
+        }
+    }
+    try testing.expect(drafted > 0);
+}
+
+test "the DFlash2 drafter on the GPU (BF16 weights) matches the CPU one, across the ring's wrap" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    try gpu.upload(model.lm_head);
+    const cpu = try tinyDrafter(a, &model);
+    defer cpu.deinit();
+    const dev = try tinyDrafter(a, &model);
+    defer dev.deinit();
+    dev.bf16 = true; // the drafter's matrices as stored: only the float order differs
+    try dev.useGpu(gpu);
+
+    var prng = std.Random.DefaultPrng.init(7);
+    const rng = prng.random();
+    const W = cpu.taps.width();
+    const toks = [_]u32{ 5, 9, 33, 100, 4, 18, 250, 61, 77, 12, 300, 2, 45, 8 };
+    const rows = try a.alloc(f32, toks.len * W);
+    for (rows) |*v| v.* = (rng.float(f32) - 0.5) * 4;
+    for ([_]*dflash.DFlash{ cpu, dev }) |df| {
+        const d = df.drafter();
+        d.prompt.?(d.ctx, toks[0..2], false); // positions 0, 1 without taps (lo = 2)
+    }
+    // commits of 4, then 1, then 6 positions: the window of 6 wraps the ring
+    var at: usize = 2;
+    for ([_]usize{ 4, 1, 6 }) |n| {
+        for ([_]*dflash.DFlash{ cpu, dev }) |df| {
+            const d = df.drafter();
+            d.accept.?(d.ctx, toks[at..][0..n], rows[at * W ..][0 .. n * W]);
+        }
+        at += n;
+        const anchor = toks[at];
+        try Heads.expectNear(try Heads.of(a, cpu, anchor, at), try Heads.of(a, dev, anchor, at), 2e-3);
+        var w1: [8]u32 = undefined;
+        var w2: [8]u32 = undefined;
+        const hist = toks[0 .. at + 1];
+        const d1 = cpu.drafter();
+        const d2 = dev.drafter();
+        const n1 = d1.propose(d1.ctx, hist, &w1);
+        try testing.expectEqual(@as(usize, 4), n1);
+        try testing.expectEqual(n1, d2.propose(d2.ctx, hist, &w2));
+        try testing.expectEqualSlices(u32, w1[0..n1], w2[0..n1]);
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "DFlash2 on the device trunk: greedy output unchanged, taps from device steps and rounds" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = offload.upload(gpu, &model, .{ .reserve = 0 }) catch return error.SkipZigTest;
+    const dev = try devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const df = try tinyDrafter(a, &model);
+    defer df.deinit();
+    df.bf16 = true;
+    try df.useGpu(gpu);
+    const ref = try tinyDrafter(a, &model);
+    defer ref.deinit();
+
+    const prompts = [_][]const u32{ &.{ 11, 22, 33, 44, 55 }, &.{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264 } };
+    var drafted: u64 = 0;
+    for (prompts) |prompt| {
+        var plain = try Session.init(gpa, &model, null);
+        defer plain.deinit();
+        plain.st.gpu = gpu;
+        plain.st.dev = dev;
+        plain.st.trunk = dev;
+        const want = try plain.generate(gpa, prompt, 20, null, .{});
+        defer gpa.free(want);
+        for ([_]usize{ 1, 4 }) |depth| {
+            var s = try Session.init(gpa, &model, null);
+            defer s.deinit();
+            s.st.gpu = gpu;
+            s.st.dev = dev;
+            s.st.trunk = dev;
+            s.st.taps = &df.taps;
+            s.st.prefill_chunk = 5;
+            s.speculative = .{ .drafter = df.drafter(), .max_draft = depth };
+            const got = try s.generate(gpa, prompt, 20, null, .{});
+            defer gpa.free(got);
+            try testing.expectEqualSlices(u32, want, got);
+            try testing.expectEqualSlices(u32, s.history.items, df.seen.items);
+            drafted += s.spec_stats.drafted;
+            // the device's taps against CPU steps' (the trunk's own rounding apart)
+            const got_heads = try Heads.of(a, df, 42, df.seen.items.len);
+            try Heads.expectNear(try teacherForced(a, &model, ref, s.history.items, 42), got_heads, 2e-2);
+        }
+    }
+    try testing.expect(drafted > 0);
+    try testing.expect(dev.vf != null); // rounds ran on the device
+    try testing.expect(!gpu.failed);
+}

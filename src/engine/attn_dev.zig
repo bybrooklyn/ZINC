@@ -107,6 +107,7 @@ pub const AttnDev = struct {
     chunk: usize,
     // prep, score, topk, attend, combine; prepq, score8, attend4, key8
     f: [9]hal.Func,
+    combine_q: hal.Func,
     nv4: bool = false, // the mirror's K/V are NVFP4 (the host's codec at build)
     f8: bool = false, // its index keys are FP8
     kst: Ptr = 0, // a page of f32 keys on the way to FP8
@@ -131,11 +132,12 @@ pub const AttnDev = struct {
         const vis = m.kb * m.gsz + m.gsz; // most tokens a query sees
         const splits = @min(32, (vis + 63) / 64);
         const f8 = (idx_fp8 or std.c.getenv("ZINC_IDX_FP8") != null) and m.D % 4 == 0;
-        a.* = .{ .gpa = gpa, .gpu = gpu, .m = m, .layers = &.{}, .splits = splits, .chunk = (vis + splits - 1) / splits, .f = undefined, .f8 = f8 };
+        a.* = .{ .gpa = gpa, .gpu = gpu, .m = m, .layers = &.{}, .splits = splits, .chunk = (vis + splits - 1) / splits, .f = undefined, .combine_q = undefined, .f8 = f8 };
         errdefer a.free();
         a.layers = try gpa.alloc(?Layer, n_layers);
         @memset(a.layers, null);
         for (&a.f, [_][*:0]const u8{ "k_attn_prep", "k_attn_score", "k_attn_topk", "k_attn_attend", "k_attn_combine", "k_attn_prepq", "k_attn_score8", "k_attn_attend4", "k_attn_key8" }) |*f, n| f.* = try gpu.func(n);
+        a.combine_q = try gpu.func("k_attn_combine_q");
         a.meta = try gpu.allocF32(4 + 2 * m.rot);
         a.sel = try gpu.allocF32(m.kb);
         a.q = try gpu.allocF32(m.nh * m.hd);
@@ -372,11 +374,15 @@ pub const AttnDev = struct {
 
     /// Layer li's core: proj [qg | k | v | iq] from the projections, out the gated heads.
     pub fn layer(a: *AttnDev, li: usize, proj: Ptr, out: Ptr) !void {
+        try a.layerWithQuant(li, proj, out, false);
+    }
+
+    pub fn layerWithQuant(a: *AttnDev, li: usize, proj: Ptr, out: Ptr, quant: bool) !void {
         const x = a.layers[li].?;
         try a.prep(x, li, proj);
         const iq = proj + 4 * (2 * a.m.nh * a.m.hd + 2 * a.m.kvd());
         try a.select(x.g, iq);
-        try a.attend(x.k, x.v, proj, out);
+        try a.attendWithQuant(x.k, x.v, proj, out, quant);
     }
 
     fn prep(a: *AttnDev, x: Layer, li: usize, proj: Ptr) !void {
@@ -421,6 +427,10 @@ pub const AttnDev = struct {
 
     /// Attention of q over sel's groups and the open tail of K, V; gated by proj into out.
     pub fn attend(a: *AttnDev, k: Ptr, v: Ptr, proj: Ptr, out: Ptr) !void {
+        try a.attendWithQuant(k, v, proj, out, false);
+    }
+
+    pub fn attendWithQuant(a: *AttnDev, k: Ptr, v: Ptr, proj: Ptr, out: Ptr, quant: bool) !void {
         const m = a.m;
         var q = a.q;
         var kk = k;
@@ -437,8 +447,17 @@ pub const AttnDev = struct {
         var pr = proj;
         var o = out;
         var sp: u32 = @intCast(a.splits);
+        if (quant and m.hd % 64 == 0 and m.hd <= 256) { // k_attn_combine_q's merged[256]
+            if (try a.gpu.slotFor(out, m.nh * m.hd)) |sl| {
+                var xq = sl.xq;
+                var xs = sl.xs;
+                var p2 = [_]?*anyopaque{ &pa, &pr, &o, &sp, &u[2], &xq, &xs };
+                return a.gpu.launch(a.combine_q, .{ @intCast(m.nh), 1, 1 }, .{ @intCast(m.hd), 1, 1 }, 0, &p2);
+            }
+        }
         var p2 = [_]?*anyopaque{ &pa, &pr, &o, &sp, &u[2] };
         try a.gpu.launch(a.f[4], .{ @intCast(m.nh), 1, 1 }, .{ @intCast(m.hd), 1, 1 }, 0, &p2);
+        if (quant) try a.gpu.quantX(out, m.nh * m.hd);
     }
 
     /// Queue the step's new rows down (lands with the step's next download).

@@ -886,6 +886,38 @@ test "matrices uploaded as a group run as one and match the CPU; ungrouped ones 
     try testing.expect(!gpu.failed);
 }
 
+test "router and shared scale use one launch and keep the separate projections' bits" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    const cols = 64;
+    const rows = 256;
+    var prng = std.Random.DefaultPrng.init(0x17d);
+    const rnd = prng.random();
+    var w: [(rows + 1) * cols]u16 = undefined;
+    for (&w) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+    const ms: [2]Mat = .{
+        .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(w[0 .. rows * cols]) },
+        .{ .enc = .bf16, .rows = 1, .cols = cols, .data = std.mem.sliceAsBytes(w[rows * cols ..]) },
+    };
+    try gpu.uploadMany(&ms);
+    const dx = try gpu.allocF32(cols + rows + 1);
+    defer gpu.freeDev(dx);
+    const dy = dx + cols * 4;
+    var x: [cols]f32 = undefined;
+    for (&x) |*v| v.* = rnd.floatNorm(f32);
+    try gpu.put(dx, &x);
+    try gpu.mvDev(ms[0], dx, dy);
+    try gpu.mvDev(ms[1], dx, dy + rows * 4);
+    var want: [rows + 1]f32 = undefined;
+    try gpu.get(&want, dy);
+    const launches = gpu.launches;
+    try testing.expect(try gpu.mvDevSmallPair(ms, dx, dy));
+    try testing.expectEqual(@as(u64, 1), gpu.launches - launches);
+    var got: [rows + 1]f32 = undefined;
+    try gpu.get(&got, dy);
+    try testing.expectEqualSlices(u32, @ptrCast(&want), @ptrCast(&got));
+}
+
 test "the device step's init frees exactly what it made when an allocation fails" {
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();
@@ -1449,6 +1481,7 @@ test "the GPU attention core at the real shapes: prep to the bit, output within 
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
+    gpu.act8 = true;
     const attn = @import("attn.zig");
     const indexer = @import("indexer.zig");
     const math = @import("math.zig");
@@ -1584,6 +1617,23 @@ test "the GPU attention core at the real shapes: prep to the bit, output within 
         const out = try ar.alloc(f32, qd);
         try gpu.get(out, dout);
         for (want, out) |p, o| try testing.expectApproxEqAbs(p, o, 1e-4 * (1 + @abs(p)));
+
+        defer gpu.dropSlots();
+        try gpu.quantX(dout, qd);
+        const sl = gpu.xslot(dout, qd).?;
+        const codes = try ar.alloc(f32, qd / 4);
+        const scales = try ar.alloc(f32, qd / 64);
+        try gpu.get(codes, sl.xq);
+        try gpu.get(scales, sl.xs);
+        const launches = gpu.launches;
+        try a.attendWithQuant(x.k, x.v, dp, dout, true);
+        try testing.expectEqual(@as(u64, 2), gpu.launches - launches);
+        try gpu.get(got[0..qd], dout);
+        try testing.expectEqualSlices(u32, @ptrCast(out), @ptrCast(got[0..qd]));
+        try gpu.get(got[0..codes.len], sl.xq);
+        try testing.expectEqualSlices(u32, @ptrCast(codes), @ptrCast(got[0..codes.len]));
+        try gpu.get(got[0..scales.len], sl.xs);
+        try testing.expectEqualSlices(u32, @ptrCast(scales), @ptrCast(got[0..scales.len]));
     }
     try testing.expect(!gpu.failed);
 }
