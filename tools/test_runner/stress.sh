@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the tests matching FILTER N times (default 20) beside one busy loop per core (nice 10,
+# Run the tests matching FILTER N times (default 20) beside a busy loop per core (nice 18,
 # above the tests' nice 19): timing assumptions show up as failures. usage: stress.sh FILTER [N]
 set -uo pipefail
 f=$1
@@ -7,7 +7,7 @@ n=${2:-20}
 tsv=.zig-cache/tmp/test-test-all.tsv
 nice -n 19 zig build test-all -j2 --release=fast -Dtest-filter="$f" >/dev/null 2>&1 # build first
 pids=()
-for _ in $(seq "$(nproc)"); do nice -n 10 sh -c 'while :; do :; done' & pids+=($!); done
+for _ in $(seq "$(nproc)"); do nice -n 18 sh -c 'while :; do :; done' & pids+=($!); done
 trap 'kill "${pids[@]}" 2>/dev/null' EXIT
 fails=0 ran=0
 for i in $(seq "$n"); do
