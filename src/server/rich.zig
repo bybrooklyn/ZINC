@@ -8,7 +8,7 @@ pub const text =
     \\```
     \\Types (title is optional on each):
     \\- table: columns (strings), rows (arrays of strings or numbers); at most 12 columns and 100 rows
-    \\- chart: kind "bar" or "line", labels (strings), series [{name, values}] with one number per label; at most 6 series and 60 labels
+    \\- chart: kind "bar" or "line", labels (strings), series [{name, values}] with one number per label, unit (optional, like "tok/s"); at most 6 series and 60 labels
     \\- card: items [{label, value}], at most 30
     \\- steps: items [{text, done}], at most 30 (done is optional, true or false)
     \\- buttons: items [{label, prompt}], at most 6; a click puts prompt in the user's message box
