@@ -15,9 +15,11 @@ const Ptr = hal.DevPtr;
 pub const max_hits = 8;
 
 /// ZINC_XCACHE_POLICY (lfu, lru2), ZINC_XCACHE_FILLS (a token), ZINC_XCACHE_HALF (tokens).
+/// lru2 is the old cache exactly: 2 fills a token unless ZINC_XCACHE_FILLS says otherwise.
 pub fn envOpts() xslots.Opts {
     var o: xslots.Opts = .{};
     if (std.c.getenv("ZINC_XCACHE_POLICY")) |v| o.policy = std.meta.stringToEnum(xslots.Policy, std.mem.span(v)) orelse o.policy;
+    if (o.policy == .lru2) o.fills = 2;
     if (std.c.getenv("ZINC_XCACHE_FILLS")) |v| o.fills = std.fmt.parseInt(usize, std.mem.span(v), 10) catch o.fills;
     if (std.c.getenv("ZINC_XCACHE_HALF")) |v| o.half = std.fmt.parseFloat(f32, std.mem.span(v)) catch o.half;
     return o;
