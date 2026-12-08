@@ -920,6 +920,10 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
             return null;
         };
     }
+    for (model.layers) |*l| if (bpx.tcqTable(l.moe.bp.?)) |t| {
+        try x.setTcq(t); // one codebook a file
+        break;
+    };
     for (model.layers[0..nres], 0..) |*l, li| {
         if (!bpx.cacheable(l.moe.bp.?)) continue; // 8-bit experts do not fit the 4-bit rows
         x.makeResident(li, l.moe.bp.?) catch |e| {

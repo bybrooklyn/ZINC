@@ -34,6 +34,29 @@ inline fn q4Codes(p: [*]const u8) u64 {
     return (z & m) | ((z >> 4) & m) << 8;
 }
 
+/// nrows rows of a tcq3 matrix (tiles, kernel-order scales) as the cache's tcq3 rows: per
+/// 8-weight step a u32 of the step's byte before the row's 3 bytes, then those 3 (k_xc_mv
+/// reads weight j's state at bits 3j + 3); then the f16 scales, zero padded. Same size as
+/// the 4-bit rows. Returns the bytes written.
+pub fn tcqRows(tiles: [*]const u8, scales: [*]const u16, nrows: usize, cols: usize, out: []u8) usize {
+    const rb = rowBytes(cols);
+    const ng = cols / G;
+    for (0..nrows) |r| {
+        const row = out[r * rb ..][0..rb];
+        @memset(row, 0);
+        const rr = r % 8;
+        for (0..ng) |g| {
+            const t = tiles + ((r / 8) * ng + g) * 384;
+            for (0..16) |s| {
+                const st = t + s * 24;
+                row[g * 64 + s * 4 ..][0..4].* = .{ st[(3 * rr + 23) % 24], st[3 * rr], st[3 * rr + 1], st[3 * rr + 2] };
+            }
+            std.mem.writeInt(u16, row[cols / 2 + 2 * g ..][0..2], scales[((r / 8) * ng + g) * 8 + rr], .little);
+        }
+    }
+    return nrows * rb;
+}
+
 /// Row bytes: codes, then the f16 scales, padded to 8 (the kernel reads codes as uint2).
 pub fn rowBytes(cols: usize) usize {
     return std.mem.alignForward(usize, cols / 2 + cols / G * 2, 8);

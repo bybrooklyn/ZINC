@@ -51,7 +51,7 @@ fn gemm(k: *const kern.Table, m: *const xmat.XMat, n: usize, aq: [*]const [*]con
         .bp3 => (k.mm_bp3 orelse return false)(&m.asBp3(), n, aq, s, c, y),
         .q4 => (k.mm_q4 orelse return false)(&m.asQ4(), n, aq, s, c, y),
         .q8 => (k.mm_q8 orelse return false)(&m.asQ8(), n, aq, s, c, y),
-        .tcq3 => return false,
+        .tcq3 => (k.mm_tcq3 orelse return false)(&m.asTcq(), n, aq, s, c, y),
     }
     return true;
 }

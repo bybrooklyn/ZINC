@@ -71,8 +71,11 @@ pub const XCache = struct {
     /// Rotated experts (xrot.zig): h goes in rotated by the layer's rot_seed (set per layer).
     rot: ?*xrot.XRot = null,
     rot_seed: u32 = 0,
-    /// The layer's zero points (gate_up, down): its formats' (set per layer, bpx.zeroPoints).
+    /// The layer's zero points (gate_up, down): its formats' (set per layer, bpx.zeroPoints;
+    /// below 0: tcq3 rows, decoded through `tcq`).
     zp: [2]f32 = .{ 3.5, 7.5 },
+    /// The tcq3 codebook, signed, 128 bytes (setTcq); 0 if the experts have no tcq3 layer.
+    tcq: Ptr = 0,
     /// Routed decode entries of every layer (note), and those on resident layers: with
     /// s.hits, the hit rate per routed entry as Strata counts it.
     uses: u64 = 0,
@@ -137,6 +140,7 @@ pub const XCache = struct {
         for (x.res) |p| if (p != 0) hal.Backend.free(p);
         x.gpa.free(x.res);
         for ([_]Ptr{ x.table, x.wts, x.gu, x.aq, x.as, x.yk, x.yg }) |p| x.gpu.freeDev(p);
+        if (x.tcq != 0) x.gpu.freeDev(x.tcq);
         x.s.deinit(x.gpa);
         x.gpa.free(x.lbp);
         if (x.sent != null) hal.Backend.destroyEvent(x.sent);
@@ -145,6 +149,14 @@ pub const XCache = struct {
             hal.Backend.freeHostRing(&x.pin);
         } else x.gpa.free(x.rowbuf);
         x.gpa.destroy(x);
+    }
+
+    /// The experts' tcq3 codebook (the kernels' u8 table) for the tcq3 layers' rows.
+    pub fn setTcq(x: *XCache, table: *const bpx.xmat.TcqTable) !void {
+        if (x.tcq == 0) x.tcq = try x.gpu.allocF32(128 / 4);
+        var s: [32]f32 = undefined;
+        for (std.mem.asBytes(&s), table) |*d, t| d.* = t -% 128; // as i8: t - 128
+        try x.gpu.put(x.tcq, &s);
     }
 
     /// Every expert of layer li in VRAM, indexed by expert: no lookups, fills or CPU work.
@@ -394,7 +406,8 @@ pub const XCache = struct {
         var nrow: u32 = @intCast(2 * I);
         var cols: u32 = @intCast(H);
         var zp: f32 = x.zp[0];
-        var p1 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff, &pxq, &pxs, &xstride, &gu, &nrow, &cols, &zp };
+        var tq = x.tcq;
+        var p1 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff, &pxq, &pxs, &xstride, &gu, &nrow, &cols, &zp, &tq };
         try x.gpu.launch(x.k[0], .{ @intCast((2 * I + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p1);
         var aq = x.aq;
         var as = x.as;
@@ -407,7 +420,7 @@ pub const XCache = struct {
         var rows2: u32 = @intCast(H);
         var cols2: u32 = @intCast(I);
         var zp2: f32 = x.zp[1];
-        var p3 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff2, &aq, &as, &xstride2, &yk, &rows2, &cols2, &zp2 };
+        var p3 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff2, &aq, &as, &xstride2, &yk, &rows2, &cols2, &zp2, &tq };
         try x.gpu.launch(x.k[0], .{ @intCast((H + 7) / 8), max_hits, 1 }, .{ 256, 1, 1 }, 0, &p3);
         var wp = wts;
         var yg = y;
@@ -426,11 +439,13 @@ pub const XCache = struct {
     }
 };
 
-/// 4-bit rows of m: BP3 and Q4 through xpack, other formats (BP2) code by code.
+/// 4-bit rows of m: BP3 and Q4 through xpack, tcq3 as its step words, other formats (BP2)
+/// code by code.
 fn rows(m: *const bpx.XMat, nrows: usize, cols: usize, out: []u8) usize {
     switch (m.kind) {
         .bp3 => return xpack.rows(&m.asBp3(), nrows, cols, out),
         .q4 => return xpack.rows(&m.asQ4(), nrows, cols, out),
+        .tcq3 => return xpack.tcqRows(m.data, m.scales, nrows, cols, out),
         else => {},
     }
     const rb = xpack.rowBytes(cols);

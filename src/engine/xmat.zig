@@ -176,7 +176,7 @@ pub fn gemm(m: *const XMat, aq: []const [*]const i8, sum: []const [*]const i32, 
         .bp3 => if (k.mm_bp3) |f| return f(&m.asBp3(), n, aq.ptr, sum.ptr, scale.ptr, y.ptr),
         .q4 => if (k.mm_q4) |f| return f(&m.asQ4(), n, aq.ptr, sum.ptr, scale.ptr, y.ptr),
         .q8 => if (k.mm_q8) |f| return f(&m.asQ8(), n, aq.ptr, sum.ptr, scale.ptr, y.ptr),
-        .tcq3 => {}, // no batched kernel: one gemv a token
+        .tcq3 => if (k.mm_tcq3) |f| return f(&m.asTcq(), n, aq.ptr, sum.ptr, scale.ptr, y.ptr),
     }
     for (aq, sum, scale, y) |a, s, sc, o| gemv(m, a, s, sc, o);
 }

@@ -31,6 +31,7 @@ pub const Table = struct {
     mm_bp3: Gemm(bp3.Bp3Matrix) = null,
     mm_q4: Gemm(q4.Q4Matrix) = null,
     mm_q8: Gemm(Q8Matrix) = null,
+    mm_tcq3: Gemm(xmat.TcqMatrix) = null,
     act: Act = q4.zinc_quantize_act_g64,
 };
 
@@ -42,6 +43,7 @@ const x86 = struct {
     extern "c" fn zinc_gemm_q8(*const Q8Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     extern "c" fn zinc_gemm_bp3(*const bp3.Bp3Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     extern "c" fn zinc_gemm_q4(*const q4.Q4Matrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
+    extern "c" fn zinc_gemm_tcq3(*const xmat.TcqMatrix, usize, [*]const [*]const i8, [*]const [*]const i32, [*]const [*]const f32, [*]const [*]f32) void;
     fn bp3Best(m: *const bp3.Bp3Matrix, a: [*]const i8, s: [*]const i32, c: [*]const f32, y: [*]f32) callconv(.c) void {
         bp3.gemvBest(m, a, s, c, y);
     }
@@ -59,6 +61,7 @@ const x86 = struct {
         .tcq3 = xmat.zinc_gemv_tcq3_avx512, // the oracle without AVX-512 VBMI
         .mm_bp3 = if (gemm_ok) zinc_gemm_bp3 else null,
         .mm_q4 = if (gemm_ok) zinc_gemm_q4 else null,
+        .mm_tcq3 = if (gemm_ok) zinc_gemm_tcq3 else null,
         .mm_q8 = zinc_gemm_q8,
     };
 };

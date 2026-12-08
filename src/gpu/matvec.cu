@@ -942,16 +942,40 @@ extern "C" __global__ void __launch_bounds__(256) k_gdn_out(const float *qkv, un
 // A cached expert is gate_up (2I x H) then down (H x I): each row is cols/2 bytes of codes,
 // where byte b of a 16-weight chunk holds weight b (low nibble) and b+8 (high), then the
 // row's f16 scales, one per 128. w = s * (code - zp): zp 3.5 for gate_up, 7.5 for down.
+// tcq3 layers (zp < 0, xcache.zig) keep the same row size: per 8-weight step one u32, the
+// step's byte before the row's 3 (tail-biting) then those 3; weight j's 7-bit state is bits
+// 3j+3.. of it and w = s * tcq[state] (the file's codebook, signed).
 // The hit list (slot, weight) lives in VRAM, so the launches are the same every token.
 
 // rows padded to 8 bytes: the codes are read as uint2
 __device__ __forceinline__ size_t xcRow(unsigned cols) { return ((size_t)cols / 2 + cols / 128 * 2 + 7) & ~(size_t)7; }
 
+// 8 weights of a tcq3 step word against 8 int8 x (a0: weights 0-3, a1: 4-7), added to d
+__device__ __forceinline__ int xcTcq8(unsigned w, int a0, int a1, const signed char *tb, int d) {
+    int lo = 0, hi = 0;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        lo |= (int)(unsigned char)tb[(w >> (3 * k + 3)) & 127] << (8 * k);
+        hi |= (int)(unsigned char)tb[(w >> (3 * k + 15)) & 127] << (8 * k);
+    }
+    return __dp4a(hi, a1, __dp4a(lo, a0, d));
+}
+
 // Row `row` of one cached matrix against int8 x (scale per 64), lanes t, t+n, ...
-__device__ float xcPart(const unsigned char *m, const signed char *xq, const float *xs, unsigned row, unsigned cols, float zp, unsigned t, unsigned n) {
+// tb: a tcq3 matrix's codebook (zp unused), else null.
+__device__ float xcPart(const unsigned char *m, const signed char *xq, const float *xs, unsigned row, unsigned cols, float zp, unsigned t, unsigned n, const signed char *tb) {
     const unsigned char *r = m + (size_t)row * xcRow(cols);
     const __half *sc = (const __half *)(r + cols / 2);
     float acc = 0.f;
+    if (tb) {
+        for (unsigned j = t; j < cols / 16; j += n) {
+            uint2 v = ((const uint2 *)r)[j];
+            int4 a = ((const int4 *)xq)[j];
+            int d = xcTcq8(v.y, a.z, a.w, tb, xcTcq8(v.x, a.x, a.y, tb, 0));
+            acc += __half2float(sc[j / 8]) * xs[j / 4] * (float)d;
+        }
+        return acc;
+    }
     for (unsigned j = t; j < cols / 16; j += n) {
         uint2 v = ((const uint2 *)r)[j];
         int4 a = ((const int4 *)xq)[j];
@@ -973,13 +997,21 @@ __device__ float xcPart(const unsigned char *m, const signed char *xq, const flo
 // out[i][row] for the hit experts i < count[0] (grid.y = max hits); one warp per row.
 extern "C" __global__ void k_xc_mv(const unsigned char *pool, const unsigned *slots, const unsigned *count,
                                    unsigned long long slot_bytes, unsigned long long moff, const signed char *xq,
-                                   const float *xs, unsigned long long xstride, float *out, unsigned rows, unsigned cols, float zp) {
+                                   const float *xs, unsigned long long xstride, float *out, unsigned rows, unsigned cols, float zp,
+                                   const signed char *tcq) {
+    __shared__ signed char tsh[128];
+    const signed char *tb = nullptr;
+    if (zp < 0.f) { // tcq3 rows: the codebook into shared memory (blockDim >= 128)
+        if (threadIdx.x < 128) tsh[threadIdx.x] = tcq[threadIdx.x];
+        __syncthreads();
+        tb = tsh;
+    }
     unsigned i = blockIdx.y;
     if (i >= count[0]) return;
     unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
     if (row >= rows) return;
     const unsigned char *m = pool + (size_t)slots[i] * slot_bytes + moff;
-    float s = warpSum(xcPart(m, xq + i * xstride, xs + i * (xstride / 64), row, cols, zp, lane, 32));
+    float s = warpSum(xcPart(m, xq + i * xstride, xs + i * (xstride / 64), row, cols, zp, lane, 32, tb));
     if (lane == 0) out[(size_t)i * rows + row] = s;
 }
 

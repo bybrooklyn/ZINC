@@ -309,3 +309,77 @@ test "cached experts in other formats (BP2 gate_up, BP3 down) match the CPU kern
     std.debug.print("cached bp2/bp3 expert vs CPU: {e:.3} (wrong zero points {e:.3})\n", .{ e, e0 });
     try testing.expect(e < 0.06 and e0 > 0.3);
 }
+
+test "cached tcq3 experts (gate_up and down) match the CPU kernels" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x7c6);
+    const rnd = prng.random();
+    const X = bpx.XMat;
+    // any bytes are a valid trellis stream; scales near what quantTcq3 gives 0.02-wide weights
+    const gd = try a.alignedAlloc(u8, .@"64", 2 * I / 8 * (H / 128) * 384);
+    rnd.bytes(gd);
+    const gs = try a.alloc(u16, 2 * I * (H / 128));
+    for (gs) |*s| s.* = @bitCast(@as(f16, @floatCast((0.5 + rnd.float(f32)) * 4e-4)));
+    const dd = try a.alignedAlloc(u8, .@"64", H / 8 * (I / 128) * 384);
+    rnd.bytes(dd);
+    const ds = try a.alloc(u16, H * (I / 128));
+    for (ds) |*s| s.* = @bitCast(@as(f16, @floatCast((0.5 + rnd.float(f32)) * 4e-4)));
+    var table: bpx.xmat.TcqTable = undefined;
+    for (&table, @import("../quant/tcq.zig").cb7) |*t, c| t.* = @intCast(@as(i16, c) + 128);
+    var gu = [_]X{.init(.tcq3, 2 * I, H, gd.ptr, gs.ptr)};
+    var dn = [_]X{.init(.tcq3, H, I, dd.ptr, ds.ptr)};
+    gu[0].table = &table;
+    dn[0].table = &table;
+    const bp: bpx.Layer = .{ .gu = &gu, .dn = &dn };
+    try testing.expect(bpx.cacheable(bp));
+    const x = (try xcache.XCache.init(gpa, gpu, 1, 1, H, I, 8 << 20, 2, .{})).?;
+    defer x.deinit();
+    try x.setTcq(bpx.tcqTable(bp).?);
+    try x.missed(0, 0, bp);
+    try x.missed(0, 0, bp);
+    try x.flushFills();
+    x.zp = bpx.zeroPoints(bp);
+    try testing.expect(x.zp[0] < 0 and x.zp[1] < 0);
+    for ([_]bool{ false, true }) |outliers| {
+        var xv: [H]f32 = undefined;
+        for (&xv) |*v| v.* = rnd.floatNorm(f32);
+        if (outliers) for (0..8) |i| {
+            xv[i * 251] = 40;
+        };
+        const dx = try gpu.allocF32(H);
+        defer gpu.freeDev(dx);
+        try gpu.put(dx, &xv);
+        try gpu.quantX(dx, H);
+        const xs = gpu.xslot(dx, H).?;
+        try x.run(&.{x.lookup(0, 0).?}, &.{1}, xs.xq, xs.xs);
+        var y: [H]f32 = undefined;
+        try gpu.get(&y, x.yg);
+        // the CPU: the same matrices through xmat (the AVX-512 or oracle tcq3 kernel)
+        var aq: [H]i8 align(64) = undefined;
+        var sum: [H / bpx.ag]i32 = undefined;
+        var sc: [H / bpx.ag]f32 = undefined;
+        bpx.quantAct(&xv, &aq, &sum, &sc);
+        var g: [2 * I]f32 = undefined;
+        bpx.xmat.gemv(&gu[0], &aq, &sum, &sc, &g);
+        var act: [I]f32 = undefined;
+        for (&act, g[0..I], g[I..]) |*o, gv, u| o.* = silu(gv) * u;
+        var aq2: [I]i8 align(64) = undefined;
+        var sum2: [I / bpx.ag]i32 = undefined;
+        var s2: [I / bpx.ag]f32 = undefined;
+        bpx.quantAct(&act, &aq2, &sum2, &s2);
+        var cpu: [H]f32 = undefined;
+        bpx.xmat.gemv(&dn[0], &aq2, &sum2, &s2, &cpu);
+        var ref: [H]f64 = undefined;
+        for (&ref, cpu) |*r, v| r.* = v;
+        const e = relErr(&y, &ref);
+        std.debug.print("cached tcq3 expert vs CPU (outliers {}): {e:.3}\n", .{ outliers, e });
+        // the same int8 math, float rounding apart (as the BP3/Q4 test's 1e-5)
+        try testing.expect(e < 1e-5);
+    }
+}

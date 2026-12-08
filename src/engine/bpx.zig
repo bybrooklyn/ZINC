@@ -78,12 +78,22 @@ pub fn layerMats(a: std.mem.Allocator, l: Layout, li: usize, bytes: []const u8) 
 
 /// Whether the VRAM cache can hold the layer (its 4-bit slots take codes up to 15).
 pub fn cacheable(l: Layer) bool {
-    return l.gu.len > 0 and l.gu[0].kind != .q8 and l.dn[0].kind != .q8 and l.gu[0].kind != .tcq3 and l.dn[0].kind != .tcq3;
+    return l.gu.len > 0 and l.gu[0].kind != .q8 and l.dn[0].kind != .q8;
 }
 
-/// The layer's zero points (gate_up, down), for the VRAM cache's kernels.
+/// The layer's zero points (gate_up, down), for the VRAM cache's kernels: -1 marks tcq3
+/// (its rows decode through the codebook, xcache.setTcq).
 pub fn zeroPoints(l: Layer) [2]f32 {
-    return .{ l.gu[0].kind.zp(), l.dn[0].kind.zp() };
+    return .{ cacheZp(l.gu[0].kind), cacheZp(l.dn[0].kind) };
+}
+fn cacheZp(k: Kind) f32 {
+    return if (k == .tcq3) -1 else k.zp();
+}
+
+/// The tcq3 table of the first tcq3 matrix of the layer, if any.
+pub fn tcqTable(l: Layer) ?*const xmat.TcqTable {
+    for ([_][]const XMat{ l.gu, l.dn }) |ms| if (ms.len > 0 and ms[0].kind == .tcq3) return ms[0].table;
+    return null;
 }
 
 fn bad(msg: []const u8) error{BadExpertsFile} {

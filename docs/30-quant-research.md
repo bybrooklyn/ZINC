@@ -230,3 +230,14 @@ relative output error, GPTQ today -> GPTQ + LUT -> tcqs7 (gate_up 3.125 bpw; dow
 On the fit tokens, gate_up GPTQ -> tcqs7: L5 2.643e-3 -> 2.029e-3, L20 5.003e-3 -> 3.859e-3,
 L35 3.211e-3 -> 2.455e-3. The synthetic ratios (section 2) held on real weights: tcqs7 clears
 the -15% bar of section 4 on all three layers, and LUT on down clears it too.
+
+### Built from it (branch quant-tcq)
+
+- `tcq3`, a format kind (`xmat.Kind.tcq3`, header code 0x83, file version 3 with the codebook
+  in the header). `zn quant --gptq --bitplane --rotate --alloc tcq3,q4` writes it. `zn alloc`
+  and `xerr` do not pick it: it is not in `Kind.all`.
+- Quantizing: `gptq_grid.quantTcq3` (trellisSteps on H). The L=7 step Viterbi runs on 16-wide
+  vectors and matches the scalar one bit for bit.
+- Kernels: the tcq3 C oracle, AVX-512 gemv and batched gemm, and the VRAM cache's `k_xc_mv`
+  (codebook in shared memory). Every kernel is checked against the oracle in tests. Prefill's
+  streamed experts (`xpf`) stay BP3/Q4 only, so tcq3 layers run there on the CPU.
