@@ -7,7 +7,7 @@
 // 16 odd), as0 as1 s0 s1.
 
     .set REC, 144
-    .set CH, 16                     // ACT holds CH tokens of 32 groups
+    .set CH, 32                     // ACT holds CH tokens of 32 groups
     .set ACT, CH * 32 * REC
     .set F, ACT                     // frame after the activations
     .set MAT, F

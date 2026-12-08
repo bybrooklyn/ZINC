@@ -19,7 +19,7 @@ fn guarded(comptime T: type, n: usize) ![]T {
     return @alignCast(std.mem.bytesAsSlice(T, m[body - len .. body]));
 }
 
-const N = 66; // past the chunks (512 / groups tokens, 64 at most) and the 4-token block
+const N = 66; // past the chunks (1024 / groups tokens, 64 at most) and the 4-token block
 
 const Fmt = enum { q4, bp3, bp2 };
 
