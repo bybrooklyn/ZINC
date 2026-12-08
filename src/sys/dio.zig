@@ -12,6 +12,7 @@ pub const File = struct {
     fd: c_int,
     size: u64,
     direct: bool, // false: the filesystem refused O_DIRECT; reads are buffered
+    leaky: bool = false, // O_DIRECT is honoured on paper but the pages land in the cache (compressed btrfs)
 
     /// Open `path` for direct reads (buffered if the filesystem refuses).
     pub fn open(path: [*:0]const u8) !File {
@@ -29,7 +30,9 @@ pub const File = struct {
             _ = std.c.close(fd);
             return error.Open;
         }
-        return .{ .fd = fd, .size = @intCast(size), .direct = direct };
+        var f: File = .{ .fd = fd, .size = @intCast(size), .direct = direct };
+        f.leaky = os.linux and direct and leaks(f);
+        return f;
     }
 
     pub fn close(f: File) void {
@@ -50,6 +53,7 @@ pub const File = struct {
             if (n == 0) break;
             done += @intCast(n);
         }
+        if (f.leaky) _ = posix_fadvise(f.fd, @intCast(off), @intCast(done), 4); // DONTNEED
         return done;
     }
 
@@ -66,6 +70,40 @@ pub const File = struct {
         return true;
     }
 };
+
+extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
+extern "c" fn mincore(addr: *anyopaque, len: usize, vec: [*]u8) c_int;
+
+/// Pages of [off, off+len) of `fd` in the page cache (mincore over a shared mapping).
+pub fn cachedPages(fd: c_int, off: u64, len: u64) usize {
+    if (!os.linux or len == 0) return 0;
+    const m = std.posix.mmap(null, @intCast(len), .{ .READ = true }, .{ .TYPE = .SHARED }, fd, off) catch return 0;
+    defer std.posix.munmap(m);
+    const vec = std.heap.page_allocator.alloc(u8, (m.len + page - 1) / page) catch return 0;
+    defer std.heap.page_allocator.free(vec);
+    if (mincore(m.ptr, m.len, vec.ptr) != 0) return 0;
+    var n: usize = 0;
+    for (vec) |v| n += v & 1;
+    return n;
+}
+
+/// Whether direct reads of `f` end up in the page cache anyway: btrfs reads compressed
+/// extents through the cache. 16 spread pages, dropped, read, then looked for.
+fn leaks(f: File) bool {
+    const np = f.size / page;
+    const n = @min(np, 16);
+    if (n == 0) return false;
+    var buf: [page]u8 align(page) = undefined;
+    var hit: usize = 0;
+    for (0..n) |i| {
+        const off = (i * np / n) * page;
+        _ = posix_fadvise(f.fd, @intCast(off), page, 4);
+        if ((f.readPages(off, &buf) catch return false) != page) return false;
+        hit += cachedPages(f.fd, off, page);
+        _ = posix_fadvise(f.fd, @intCast(off), page, 4);
+    }
+    return hit * 2 >= n;
+}
 
 pub const Probe = struct {
     mb_s: f64, // 4 KiB random reads at queue depth `depth`
@@ -213,4 +251,28 @@ test "direct reads match the bytes; rows across a page boundary; probe and keep-
     sleepMs(40);
     k.stop();
     try t.expectEqual(n, k.pings.load(.monotonic)); // then lets the drive sleep
+}
+
+test "direct reads leave nothing in the page cache, also where O_DIRECT is buffered underneath (compressed btrfs)" {
+    if (!os.linux) return error.SkipZigTest;
+    const t = std.testing;
+    const pages = 1024; // 4 MiB of compressible pages: past btrfs's inline files
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = testFile(".zig-cache", "dio-leak.bin", pages, &pb) catch return error.SkipZigTest;
+    defer _ = std.c.unlink(path);
+    const wfd = std.c.open(path, .{ .ACCMODE = .RDONLY });
+    try t.expect(wfd >= 0);
+    _ = std.c.fsync(wfd); // written back, so the cache can drop it
+    _ = posix_fadvise(wfd, 0, 0, 4);
+    const before = cachedPages(wfd, 0, pages * page);
+    const f = try File.open(path);
+    defer f.close();
+    var rng = std.Random.DefaultPrng.init(7);
+    var buf: [page]u8 align(page) = undefined;
+    for (0..512) |_| _ = try f.readPages(rng.random().uintLessThan(u64, pages) * page, &buf);
+    const after = cachedPages(wfd, 0, pages * page);
+    _ = std.c.close(wfd);
+    // (f.leaky says whether this filesystem needed the drop: true on compressed btrfs)
+    try t.expect(before < pages / 20);
+    try t.expect(after < pages / 20);
 }
