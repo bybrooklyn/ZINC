@@ -173,8 +173,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     errdefer dropKept(st);
     const kb = c.idx_budget / @max(1, c.idx_group);
     const stage = if (pfa) |x| x.staged() else null; // pinned: attention in two parts (attnParts)
-    const pq = if (stage) |s| s.q else try arena.allocator().alloc(f32, 2 * @min(tokens.len, per) * q_dim);
-    const psel = if (stage) |s| s.sel else try arena.allocator().alloc(u32, @min(tokens.len, per) * kb);
+    const psel = stage orelse try arena.allocator().alloc(u32, @min(tokens.len, per) * kb);
+    const tab = try arena.allocator().alloc(f32, @min(tokens.len, per) * c.rotary_dim); // qprep's rope
     const xp = streamer(m, st, d, @min(tokens.len, per));
     defer if (xp) |x| x.release(); // its VRAM back to decode
     var warm: @import("ple_warm.zig").Warm = undefined;
@@ -221,15 +221,17 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     try gpu.mmDev(a.k, n, b.x, b.pk);
                     try gpu.mmDev(a.v, n, b.x, b.pv);
                     try gpu.mmDev(a.idx, n, b.x, b.pi);
-                    try gpu.get(ch.qg[0 .. n * 2 * q_dim], b.pq);
+                    const on_dev = pfa != null and pfa.?.has(li) and attn.batched(n);
+                    if (!on_dev) try gpu.get(ch.qg[0 .. n * 2 * q_dim], b.pq); // (else they stay: qprep)
                     try gpu.get(ch.kk[0 .. n * kv_dim], b.pk);
                     try gpu.get(ch.vv[0 .. n * kv_dim], b.pv);
                     try gpu.get(ch.iq[0 .. n * idn], b.pi);
                     const t0 = @import("gpu.zig").Gpu.now();
-                    if (pfa != null and pfa.?.has(li) and attn.batched(n)) {
-                        try attn.chunkPrep(c, st, a, &ls.attn.?, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], pq);
+                    if (on_dev) {
+                        try attn.chunkPrep(c, st, a, &ls.attn.?, p0, n, ch.qg, ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0..0], tab);
                         ttft.addInner(.attn_prep, @import("gpu.zig").Gpu.now() - t0);
-                        try attnParts(c, st, pfa.?, &ls.attn.?, li, p0, n, ch.iq[0 .. n * idn], pq, psel, b.o, stage != null);
+                        try pfa.?.qprep(b.pq, a.q_norm1p, tab, n);
+                        try attnParts(c, st, pfa.?, &ls.attn.?, li, p0, n, ch.iq[0 .. n * idn], psel, b.o, stage != null);
                     } else {
                         try attn.chunk(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim]);
                         try gpu.put(b.o, ch.o[0 .. n * q_dim]);
@@ -285,10 +287,9 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     try d.pull(st);
 }
 
-/// Groups and attention of a prepared chunk; staged (pinned uploads), in two parts: the
-/// second half's groups are picked on the CPU while the GPU attends the first.
-fn attnParts(c: anytype, st: *State, x: *PfAttn, as: *attn.AttnState, li: usize, p0: usize, n: usize, iq: []const f32, q: []const f32, sel: []u32, out: Ptr, staged: bool) !void {
-    const qd = c.num_heads * c.head_dim;
+/// Groups and attention of a chunk prepared (queries on the GPU, qprep); staged (pinned
+/// groups), in two parts: the second half's groups are picked while the GPU attends the first.
+fn attnParts(c: anytype, st: *State, x: *PfAttn, as: *attn.AttnState, li: usize, p0: usize, n: usize, iq: []const f32, sel: []u32, out: Ptr, staged: bool) !void {
     const kb = c.idx_budget / c.idx_group;
     const h = if (staged and n >= 128 and !split_off) n / 2 else n;
     try x.kvUp(li, as, p0, n); // all of it first: K/V from pageable RAM may wait on the stream
@@ -296,7 +297,7 @@ fn attnParts(c: anytype, st: *State, x: *PfAttn, as: *attn.AttnState, li: usize,
     while (at < n) {
         const cnt = if (at == 0) h else n - h;
         try attn.chunkSelPart(c, st, as, li, p0, n, iq, sel, at, cnt);
-        try x.attend(li, p0 + at, cnt, q[at * qd ..][0 .. cnt * qd], q[(n + at) * qd ..][0 .. cnt * qd], sel[at * kb ..], out, at);
+        try x.attend(li, p0 + at, cnt, &.{}, &.{}, sel[at * kb ..], out, at);
         at += cnt;
     }
 }

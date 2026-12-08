@@ -19,6 +19,8 @@ test "GPU prefill attention matches the CPU's, real shape, groups and open tails
     c.idx_group = 4;
     c.idx_budget = 2048;
     c.idx_head_dim = 128;
+    c.rotary_dim = 64;
+    c.rms_norm_eps = 1e-6;
     c.layer_kinds = &.{ .linear_attention, .indexed_attention };
     const kb: usize = 512;
     const qd = 16 * 256;
@@ -172,5 +174,56 @@ test "a prompt fed in slices keeps attention's device K/V; rows changed under it
         for (want, got2) |x, y| try testing.expectApproxEqAbs(x, y, 2e-3 * (1 + @abs(x)));
         g.reset(&model);
     }
+    try testing.expect(!gpu.failed);
+}
+
+test "qprep: q's norm and rope on the GPU equal attn.prep's to the bit, gates copied" {
+    const gpa = testing.allocator;
+    const math = @import("math.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var c: Config = undefined;
+    c.num_heads = 16;
+    c.num_kv_heads = 2;
+    c.head_dim = 256;
+    c.idx_group = 4;
+    c.idx_budget = 2048;
+    c.rotary_dim = 64;
+    c.rms_norm_eps = 1e-6;
+    c.layer_kinds = &.{.indexed_attention};
+    const n = 5;
+    const qd = 16 * 256;
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    const qg = try gpa.alloc(f32, n * 2 * qd);
+    defer gpa.free(qg);
+    for (qg) |*v| v.* = r.floatNorm(f32);
+    var norm: [256]f32 = undefined;
+    for (&norm) |*v| v.* = 1 + 0.1 * r.floatNorm(f32);
+    var tab: [n * 64]f32 = undefined;
+    for (0..n) |t| for (0..32) |i| {
+        const a = @as(f32, @floatFromInt(t + 3)) * @exp(-0.3 * @as(f32, @floatFromInt(i)));
+        tab[t * 64 + i] = @cos(a);
+        tab[t * 64 + 32 + i] = @sin(a);
+    };
+    const x = (try PfAttn.init(gpa, gpu, &c, 64, n)) orelse return error.SkipZigTest;
+    defer x.deinit();
+    const dq = try gpu.allocF32(n * 2 * qd);
+    defer gpu.freeDev(dq);
+    try gpu.put(dq, qg);
+    try x.qprep(dq, &norm, &tab, n);
+    const got = try gpa.alloc(f32, 2 * n * qd);
+    defer gpa.free(got);
+    try gpu.get(got, x.qd); // queries [n_cap][q_dim], then gates (n_cap = n)
+    for (0..n) |t| for (0..16) |h| {
+        var want: [256]f32 = undefined;
+        const src = qg[(t * 16 + h) * 512 ..];
+        @memcpy(&want, src[0..256]);
+        math.rmsNorm(&want, &norm, 1e-6);
+        math.rotate(want[0..64], tab[t * 64 ..][0..32], tab[t * 64 + 32 ..][0..32]);
+        const o = (t * 16 + h) * 256;
+        try testing.expectEqualSlices(f32, &want, got[o..][0..256]);
+        try testing.expectEqualSlices(f32, src[256..512], got[n * qd + o ..][0..256]);
+    };
     try testing.expect(!gpu.failed);
 }

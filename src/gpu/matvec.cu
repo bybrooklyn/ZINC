@@ -2312,6 +2312,21 @@ __device__ __forceinline__ void rscatter(float (&p)[PF_T], unsigned lane) {
     rsStep<1>(p, lane);
 }
 
+// Block (token t, head h): q's norm and rope (attn.prep's, to the bit) and its gate, from
+// the projection qg [n][nh][q hd | gate hd]; tab [n][cos rot/2 | sin rot/2].
+extern "C" __global__ void __launch_bounds__(256) k_pf_qprep(const float *qg, const float *tab, const float *norm,
+    float *q, float *gate, unsigned nh, unsigned hd, unsigned rot, float eps) {
+    __shared__ float y[256];
+    unsigned t = blockIdx.x, h = blockIdx.y;
+    const float *x = qg + ((size_t)t * nh + h) * 2 * hd, *cs = tab + (size_t)t * rot;
+    ad_norm_rope(x, norm, y, hd, rot, eps, cs, cs + rot / 2);
+    size_t o = ((size_t)t * nh + h) * hd;
+    for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
+        q[o + i] = y[i];
+        gate[o + i] = x[hd + i];
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(256) k_pf_attend(const float *q, const float *gate,
     const unsigned short *K, const unsigned short *V, const unsigned *sel, float *out, unsigned p0,
     unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, float scale) {

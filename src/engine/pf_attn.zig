@@ -1,5 +1,6 @@
-//! Prefill attention on the GPU (matvec.cu k_pf_attend). The CPU keeps the norms, rope,
-//! cache rows and the indexer's selection (attn.chunkSelect), so the groups are the CPU's;
+//! Prefill attention on the GPU (matvec.cu k_pf_attend). Queries are normed and roped here
+//! (qprep); the CPU keeps K's norms and rope, the cache rows and the indexer's selection
+//! (attn.chunkPrep, chunkSelPart), so the groups are the CPU's;
 //! each chunk's new K/V rows go up into a device copy held for the prefill, and the output
 //! stays in VRAM for the o projection. ZINC_PF_ATTN=0 keeps attention on the CPU. While
 //! more of a prompt follows (State.pf_ahead) the copy is kept for the next call (take).
@@ -26,13 +27,18 @@ pub const PfAttn = struct {
     qd: Ptr = 0, // [n][q_dim] queries, then [n][q_dim] gates
     sd: Ptr = 0, // [n][kb] groups
     f: hal.Func = null,
+    fq: hal.Func = null, // k_pf_qprep
+    tab: Ptr = 0, // [n][rot] cos | sin, for qprep
+    nrm: Ptr = 0, // q's norm weights
+    rot: u32,
+    eps: f32,
     nh: u32,
     nkv: u32,
     hd: u32,
     gsz: u32,
     kb: u32,
     owner: ?*const anyopaque = null, // the State whose rows these are (take)
-    stage: hal.HostRing = .{}, // pinned queries, gates and groups: a part's upload never waits
+    stage: hal.HostRing = .{}, // pinned groups: a part's upload never waits
     last: []u8 = &.{}, // each layer's last K and V row up, to check they still stand
 
     /// Chunk-layers attended here (tests check the path ran).
@@ -43,7 +49,7 @@ pub const PfAttn = struct {
     /// Bytes for `cap` tokens of context in chunks of `n` (what init asks for).
     pub fn bytes(c: *const Config, n_attn: usize, cap: usize, n: usize) u64 {
         const kvd = c.num_kv_heads * c.head_dim;
-        return n_attn * cap * kvd * 4 + n * (8 * c.num_heads * c.head_dim + 4 * (c.idx_budget / c.idx_group));
+        return n_attn * cap * kvd * 4 + n * (8 * c.num_heads * c.head_dim + 4 * (c.idx_budget / c.idx_group) + 4 * c.rotary_dim) + 4 * c.head_dim;
     }
 
     /// For contexts up to `cap` tokens in chunks of up to `n`; null when off, the shape is
@@ -61,7 +67,7 @@ pub const PfAttn = struct {
             return null;
         }
         const x = try gpa.create(PfAttn);
-        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .kv = &.{}, .have = &.{}, .cap = cap, .n_cap = n, .nh = @intCast(c.num_heads), .nkv = @intCast(c.num_kv_heads), .hd = @intCast(c.head_dim), .gsz = @intCast(c.idx_group), .kb = @intCast(c.idx_budget / c.idx_group) };
+        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .kv = &.{}, .have = &.{}, .cap = cap, .n_cap = n, .nh = @intCast(c.num_heads), .nkv = @intCast(c.num_kv_heads), .hd = @intCast(c.head_dim), .gsz = @intCast(c.idx_group), .rot = @intCast(c.rotary_dim), .eps = c.rms_norm_eps, .kb = @intCast(c.idx_budget / c.idx_group) };
         errdefer x.deinit();
         x.lix = try gpa.alloc(i32, c.layer_kinds.len);
         var i: i32 = 0;
@@ -79,7 +85,10 @@ pub const PfAttn = struct {
         x.qd = try B.alloc(n * 8 * c.num_heads * c.head_dim);
         x.sd = try B.alloc(n * 4 * x.kb);
         x.f = try gpu.func("k_pf_attend");
-        x.stage = B.allocHostRing(n * (8 * x.nh * x.hd + 4 * x.kb)) catch .{};
+        x.fq = try gpu.func("k_pf_qprep");
+        x.tab = try B.alloc(n * 4 * c.rotary_dim);
+        x.nrm = try B.alloc(4 * c.head_dim);
+        x.stage = B.allocHostRing(n * 4 * x.kb) catch .{};
         return x;
     }
 
@@ -88,6 +97,8 @@ pub const PfAttn = struct {
         for (x.kv) |p| B.free(p);
         B.free(x.qd);
         B.free(x.sd);
+        B.free(x.tab);
+        B.free(x.nrm);
         if (x.stage.host_ptr != null) B.freeHostRing(&x.stage);
         x.gpa.free(x.lix);
         x.gpa.free(x.kv);
@@ -131,11 +142,10 @@ pub const PfAttn = struct {
         };
     }
 
-    /// Pinned room for a chunk's queries then gates ([2][n_cap][q_dim]) and groups, or null.
-    pub fn staged(x: *const PfAttn) ?struct { q: []f32, sel: []u32 } {
-        const p: [*]u8 = @ptrCast(x.stage.host_ptr orelse return null);
-        const nq = 2 * x.n_cap * x.nh * x.hd;
-        return .{ .q = @as([*]f32, @ptrCast(@alignCast(p)))[0..nq], .sel = @as([*]u32, @ptrCast(@alignCast(p + 4 * nq)))[0 .. x.n_cap * x.kb] };
+    /// Pinned room for a chunk's groups ([n_cap][kb]), or null.
+    pub fn staged(x: *const PfAttn) ?[]u32 {
+        const p: [*]u32 = @ptrCast(@alignCast(x.stage.host_ptr orelse return null));
+        return p[0 .. x.n_cap * x.kb];
     }
 
     /// Whether model layer li attends here.
@@ -165,6 +175,27 @@ pub const PfAttn = struct {
         @memcpy(x.last[(2 * ix + 1) * rb ..][0..rb], as.v.row(p0 + n - 1));
     }
 
+    /// The chunk's n queries and gates made on the GPU from the projection qg (device,
+    /// [n][2 q_dim]): q's norm weights, tab [n][rot] cos | sin (attn.chunkPrep's). attend
+    /// then takes empty q and gate.
+    pub fn qprep(x: *PfAttn, qg: Ptr, norm: []const f32, tab: []const f32, n: usize) !void {
+        const gpu = x.gpu;
+        try gpu.segEnd();
+        try B.upload(x.tab, std.mem.sliceAsBytes(tab[0 .. n * x.rot]), gpu.stream);
+        try B.upload(x.nrm, std.mem.sliceAsBytes(norm[0..x.hd]), gpu.stream);
+        var src = qg;
+        var tb = x.tab;
+        var nw = x.nrm;
+        var q = x.qd;
+        var g = x.qd + 4 * x.n_cap * x.nh * x.hd;
+        var nh = x.nh;
+        var hd = x.hd;
+        var rot = x.rot;
+        var eps = x.eps;
+        var p = [_]?*anyopaque{ &src, &tb, &nw, &q, &g, &nh, &hd, &rot, &eps };
+        try gpu.launch(x.fq, .{ @intCast(n), x.nh, 1 }, .{ @min(256, x.hd), 1, 1 }, 0, &p);
+    }
+
     /// Attention for the n tokens from p0, `at` tokens into the chunk (K/V up, kvUp): its own
     /// regions of the device buffers and out, so a part goes up while the one before attends.
     pub fn attend(x: *PfAttn, li: usize, p0: usize, n: usize, q: []const f32, gate: []const f32, sel: []const u32, out: Ptr, at: usize) !void {
@@ -176,8 +207,10 @@ pub const PfAttn = struct {
         var pq = x.qd + 4 * at * qd;
         var pg = x.qd + 4 * (x.n_cap + at) * qd;
         var ps = x.sd + 4 * at * x.kb;
-        try B.upload(pq, std.mem.sliceAsBytes(q[0 .. n * qd]), gpu.stream);
-        try B.upload(pg, std.mem.sliceAsBytes(gate[0 .. n * qd]), gpu.stream);
+        if (q.len > 0) { // (empty: qprep made them)
+            try B.upload(pq, std.mem.sliceAsBytes(q[0 .. n * qd]), gpu.stream);
+            try B.upload(pg, std.mem.sliceAsBytes(gate[0 .. n * qd]), gpu.stream);
+        }
         try B.upload(ps, std.mem.sliceAsBytes(sel[0 .. n * x.kb]), gpu.stream);
         var pk = x.kv[2 * ix];
         var pv = x.kv[2 * ix + 1];

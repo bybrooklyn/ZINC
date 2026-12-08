@@ -128,13 +128,13 @@ fn prep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, qg: []cons
     const eps = c.rms_norm_eps;
     const alloc = st.allocator;
 
-    for (0..nh) |h| {
+    if (q.len > 0) for (0..nh) |h| { // (empty: the GPU's, chunkPrep)
         const qh = q[h * hd ..][0..hd];
         @memcpy(qh, qg[h * 2 * hd ..][0..hd]);
         @memcpy(gate[h * hd ..][0..hd], qg[h * 2 * hd + hd ..][0..hd]);
         rmsNorm(qh, a.q_norm1p, eps);
         rotate(qh[0..rot], st.cos, st.sin);
-    }
+    };
 
     for (0..nkv) |h| {
         const kh = kk[h * hd ..][0..hd];
@@ -279,20 +279,28 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
 /// selection for all of it: q gets [n][q_dim] queries then [n][q_dim] gates, sel [n][kb]
 /// groups (token t's first nSel). What attends next is the caller's (n >= 4).
 pub fn chunkSelect(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, p0: usize, n: usize, qg: []f32, kk: []f32, vv: []const f32, iq: []f32, q: []f32, sel: []u32) !void {
-    try chunkPrep(c, st, a, as, p0, n, qg, kk, vv, iq, q);
+    try chunkPrep(c, st, a, as, p0, n, qg, kk, vv, iq, q, null);
     try chunkSelPart(c, st, as, li, p0, n, iq, sel, 0, n);
 }
 
-/// chunkSelect's first part: the n tokens' norms, rope, cache rows and group keys.
-pub fn chunkPrep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, p0: usize, n: usize, qg: []f32, kk: []f32, vv: []const f32, iq: []f32, q: []f32) !void {
+/// chunkSelect's first part: the n tokens' norms, rope, cache rows and group keys. With
+/// tab the queries are the GPU's (pf_attn qprep): tab gets each token's cos then sin
+/// ([n][rotary_dim]), qg and q go untouched.
+pub fn chunkPrep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, p0: usize, n: usize, qg: []f32, kk: []f32, vv: []const f32, iq: []f32, q: []f32, tab: ?[]f32) !void {
     const q_dim = c.num_heads * c.head_dim;
     const kv_dim = c.num_kv_heads * c.head_dim;
     const id = (c.idx_heads + 1) * c.idx_head_dim;
-    const gate = q[n * q_dim ..];
+    const r2 = c.rotary_dim / 2;
     for (0..n) |t| {
         st.pos = p0 + t;
         st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
-        try prep(c, st, a, as, qg[t * 2 * q_dim ..][0 .. 2 * q_dim], kk[t * kv_dim ..][0..kv_dim], vv[t * kv_dim ..][0..kv_dim], iq[t * id ..][0..id], q[t * q_dim ..][0..q_dim], gate[t * q_dim ..][0..q_dim]);
+        if (tab) |tb| {
+            @memcpy(tb[t * 2 * r2 ..][0..r2], st.cos[0..r2]);
+            @memcpy(tb[t * 2 * r2 + r2 ..][0..r2], st.sin[0..r2]);
+        }
+        const qt = if (tab == null) q[t * q_dim ..][0..q_dim] else q[0..0];
+        const gt = if (tab == null) q[(n + t) * q_dim ..][0..q_dim] else q[0..0];
+        try prep(c, st, a, as, qg[t * 2 * q_dim ..][0 .. 2 * q_dim], kk[t * kv_dim ..][0..kv_dim], vv[t * kv_dim ..][0..kv_dim], iq[t * id ..][0..id], qt, gt);
     }
 }
 

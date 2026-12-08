@@ -94,7 +94,7 @@ fn gpuParts(gpa: std.mem.Allocator, gpu: *Gpu, rnd: std.Random, ns: []const usiz
     defer B.freeHostRing(&pin);
     const ph = @as([*]f32, @ptrCast(@alignCast(pin.host_ptr.?)))[0 .. nmax * H4];
     try out.writeAll("  GPU, a layer: trunk GEMMs (GDN layer, attention layer; GDN core and elementwise not included), routed round trip (x, logits down, y up)\n");
-    try out.writeAll("    attention's copies (q+gate, k, v, index q down; q+gate up from pinned), PLE's (streams down and up)\n");
+    try out.writeAll("    attention's copies (k, v, index q down), PLE's (streams down and up)\n");
     for (ns) |n| {
         const base = hc.len * 2 + moe_mm.len;
         const g = try chain(gpu, mats[0..base], mats[base..][0..gdn.len], n, xd, yd);
@@ -108,15 +108,16 @@ fn gpuParts(gpa: std.mem.Allocator, gpu: *Gpu, rnd: std.Random, ns: []const usiz
             try gpu.get(host[0..1], yd);
             trip = @min(trip, ms(t0));
         }
-        // attention: q+gate [n][8192], k, v [n][512], index q [n][640] down; q+gate up
+        // attention: k, v [n][512], index q [n][640] down; q+gate [n][8192] down and up
         var down: f64 = 1e9;
         var upq: f64 = 1e9;
         var ple: f64 = 1e9;
         for (0..3) |_| {
             var t0 = Gpu.now();
-            for ([_]usize{ 8192, 512, 512, 640 }) |w| try gpu.get(host[0 .. n * w], xd);
+            for ([_]usize{ 512, 512, 640 }) |w| try gpu.get(host[0 .. n * w], xd);
             down = @min(down, ms(t0));
             t0 = Gpu.now();
+            try gpu.get(host[0 .. n * 8192], xd);
             try gpu.put(xd, ph[0 .. n * 8192]);
             try gpu.get(host[0..1], xd);
             upq = @min(upq, ms(t0));
@@ -126,7 +127,7 @@ fn gpuParts(gpa: std.mem.Allocator, gpu: *Gpu, rnd: std.Random, ns: []const usiz
             try gpu.get(host[0..1], xd);
             ple = @min(ple, ms(t0));
         }
-        try out.print("    {d:>5} tokens: GDN layer {d:.2}, attention layer {d:.2}, round trip {d:.2}; attention down {d:.2}, up {d:.2}; PLE {d:.2}\n", .{ n, g, a, trip, down, upq, ple });
+        try out.print("    {d:>5} tokens: GDN layer {d:.2}, attention layer {d:.2}, round trip {d:.2}; attention down {d:.2} (q+gate's round trip, no more: {d:.2}); PLE {d:.2}\n", .{ n, g, a, trip, down, upq, ple });
         try out.flush();
     }
 }
@@ -214,13 +215,15 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
     c.idx_group = 4;
     c.idx_budget = 2048;
     c.idx_head_dim = 128;
+    c.rotary_dim = 64;
+    c.rms_norm_eps = 1e-6;
     c.layer_kinds = &.{.indexed_attention};
     const ih = 4;
     const D = 128;
     const kb = 512;
     const kvd = c.num_kv_heads * c.head_dim;
     const qd = c.num_heads * c.head_dim;
-    try out.writeAll("  a layer's chunk attention, CPU: select + attend; GPU: attend (pinned q, one part), the context's K/V sent whole, select + attend in halves:\n");
+    try out.writeAll("  a layer's chunk attention, CPU: select + attend; GPU: attend (one part), the context's K/V sent whole, select + attend in halves, qprep:\n");
     for ([_]usize{ 4096, 32768 }) |p0| {
         try out.print("    context {d:>5}:", .{p0});
         const nmax = std.mem.max(usize, ns);
@@ -268,12 +271,13 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
                 t_att = @min(t_att, ms(t1));
                 t_sel = @min(t_sel, @as(f64, @floatFromInt(t1 - t0)) / 1e6);
             }
-            // GPU attend in one part, q and groups from the pinned stage as prefill's
+            // GPU attend in one part, q on the GPU (qprep's), groups from the pinned stage
             var t_gpu: f64 = 0;
             if (pa) |x| {
                 const s = x.staged().?;
-                @memcpy(s.q[0 .. 2 * n * qd], q);
-                @memcpy(s.sel[0 .. n * kb], sel);
+                @memcpy(s[0 .. n * kb], sel);
+                try x.kvUp(0, &as, p0, n);
+                try x.attend(0, p0, n, q[0 .. n * qd], q[n * qd ..][0 .. n * qd], s, od, 0); // q up
                 const e0 = B.createTimedEvent();
                 const e1 = B.createTimedEvent();
                 defer B.destroyEvent(e0);
@@ -282,7 +286,7 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
                 for (0..12) |i| {
                     try B.recordEvent(e0, gpu.?.stream);
                     try x.kvUp(0, &as, p0, n);
-                    try x.attend(0, p0, n, s.q[0 .. n * qd], s.q[n * qd ..][0 .. n * qd], s.sel, od, 0);
+                    try x.attend(0, p0, n, &.{}, &.{}, s, od, 0);
                     try B.recordEvent(e1, gpu.?.stream);
                     try B.syncEvent(e1);
                     if (i > 0) t_gpu = @min(t_gpu, B.elapsedMs(e0, e1));
@@ -291,15 +295,14 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
             // groups then GPU attend in two halves, the second's groups beside the first's attend
             var t_split: f64 = 0;
             if (pa) |x| if (x.staged()) |s| {
-                @memcpy(s.q[0 .. 2 * n * qd], q);
                 t_split = 1e9;
                 for (0..3) |_| {
                     const t0 = Gpu.now();
                     const h = n / 2;
                     try x.kvUp(0, &as, p0, n);
                     for ([_]usize{ 0, h }, [_]usize{ h, n - h }) |at, cnt| {
-                        try indexer.selectChunk(pool, gpa, iq[at * (ih + 1) * D ..], (ih + 1) * D, .of(&gr, D), ih, D, p0 + at, cnt, 4, kb, s.sel[at * kb ..]);
-                        try x.attend(0, p0 + at, cnt, s.q[at * qd ..][0 .. cnt * qd], s.q[(n + at) * qd ..][0 .. cnt * qd], s.sel[at * kb ..], od, at);
+                        try indexer.selectChunk(pool, gpa, iq[at * (ih + 1) * D ..], (ih + 1) * D, .of(&gr, D), ih, D, p0 + at, cnt, 4, kb, s[at * kb ..]);
+                        try x.attend(0, p0 + at, cnt, &.{}, &.{}, s[at * kb ..], od, at);
                     }
                     try B.syncStream(gpu.?.stream);
                     t_split = @min(t_split, ms(t0));
@@ -315,7 +318,25 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
                 try B.syncStream(gpu.?.stream);
                 t_up = ms(t0);
             }
-            try out.print(" {d} tokens {d:.1} + {d:.1} (GPU {d:.2}, K/V {d:.1}, halves {d:.1})", .{ n, t_sel, t_att, t_gpu, t_up, t_split });
+            // the queries' norms and rope on the GPU (qprep), its rope table going up
+            var t_q: f64 = 0;
+            if (pa) |x| {
+                const dq = try gpu.?.allocF32(2 * n * qd);
+                defer gpu.?.freeDev(dq);
+                const tab = try gpa.alloc(f32, n * c.rotary_dim);
+                defer gpa.free(tab);
+                @memset(tab, 0.5);
+                const nw: [256]f32 = @splat(1);
+                t_q = 1e9;
+                for (0..3) |_| {
+                    try B.syncStream(gpu.?.stream);
+                    const t0 = Gpu.now();
+                    try x.qprep(dq, &nw, tab, n);
+                    try B.syncStream(gpu.?.stream);
+                    t_q = @min(t_q, ms(t0));
+                }
+            }
+            try out.print(" {d} tokens {d:.1} + {d:.1} (GPU {d:.2}, K/V {d:.1}, halves {d:.1}, qprep {d:.2})", .{ n, t_sel, t_att, t_gpu, t_up, t_split, t_q });
             try out.flush();
         }
         try out.writeAll("\n");
