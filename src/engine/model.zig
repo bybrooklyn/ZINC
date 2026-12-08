@@ -504,6 +504,7 @@ test {
     _ = @import("defer_test.zig");
     _ = @import("prefetch_test.zig");
     _ = @import("route_stats.zig");
+    _ = @import("route_trace.zig");
     _ = @import("kld.zig");
     _ = @import("matmat.zig");
     _ = @import("bpx.zig");

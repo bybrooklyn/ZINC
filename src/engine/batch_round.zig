@@ -16,6 +16,7 @@ const prefill_dev = @import("prefill_dev.zig");
 const attn = @import("attn.zig");
 const ple = @import("ple.zig");
 const moe = @import("moe.zig");
+const route_trace = @import("route_trace.zig");
 const xcache = @import("xcache.zig");
 const bpx = @import("bpx.zig");
 const bd_zig = @import("batch_dev.zig");
@@ -256,7 +257,7 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
     var thin = false; // tracing, counting or thinning: the CPU routes
     for (items) |it| {
         plain = plain or it.st.bf16_experts;
-        thin = thin or it.st.trace != null or it.st.route_hist != null or it.st.min_expert_w != 0;
+        thin = thin or route_trace.on() or it.st.trace != null or it.st.route_hist != null or it.st.min_expert_w != 0;
     }
     const xc = if (plain) null else d.xc;
     if (xc) |x| x.zp = bpx.zeroPoints(mo.bp.?); // this layer's format (as Dev.step)
@@ -271,7 +272,7 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
     }
     try gpu.get(ch.mb.logits[0 .. n * E], bf.logits); // the wait, then x (idle stream)
     if (res) {
-        moe.routeBatch(c, &ch.mb, n);
+        moe.routeBatch(c, li, &ch.mb, n);
         @memset(ch.ys[0 .. n * H], 0);
         try gpu.put(bf.y, ch.ys[0 .. n * H]);
         for (0..n) |r| {
@@ -290,7 +291,7 @@ fn experts(b: *BatchDev, m: *const Model, items: []const Item, li: usize, n: usi
         return gpu.put(bf.y, ch.ys[0 .. n * H]);
     }
     // hits leave the CPU's share (weight 0 there) for the cache; misses may fill it
-    moe.routeBatch(c, &ch.mb, n);
+    moe.routeBatch(c, li, &ch.mb, n);
     const x = xc.?;
     const mh = xcache.max_hits;
     const hs = try b.gpa.alloc(u32, n * mh + n * k);

@@ -14,6 +14,7 @@ const Hyper = @import("hyper.zig").Hyper;
 const Mat = @import("mat.zig").Mat;
 const moe = @import("moe.zig");
 const xcache = @import("xcache.zig");
+const route_trace = @import("route_trace.zig");
 const placement = @import("placement.zig");
 const prefetch = @import("prefetch.zig");
 const bpx = @import("bpx.zig");
@@ -742,7 +743,7 @@ pub const Dev = struct {
             const res = if (d.xc) |x| x.resident(li) and m.bp != null and bpx.cacheable(m.bp.?) and !st.bf16_experts and xs != null else false;
             // a resident layer routes on the GPU too, and nothing comes back (the CPU routes
             // when tracing, counting or thinning the experts, or with ZINC_CPU_ROUTE=1)
-            const groute = res and !cpu_route and st.trace == null and st.route_hist == null and st.min_expert_w == 0 and c.top_k <= 32;
+            const groute = res and !cpu_route and st.trace == null and !route_trace.on() and st.route_hist == null and st.min_expert_w == 0 and c.top_k <= 32;
             // routed as soon as the logits are made
             const tw = Gpu.now();
             if (groute) try d.xc.?.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob) else {

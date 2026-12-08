@@ -97,6 +97,10 @@ pub const Sink = struct {
 /// `streams`, if set, gets each token's final HC streams ([n][hidden * hc_count]); `sink`
 /// gets them a chunk at a time.
 pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits: ?[]f32, streams: ?[]f32, sink: ?Sink) !void {
+    const rt = @import("route_trace.zig");
+    const was = rt.prefill;
+    rt.prefill = true;
+    defer rt.prefill = was;
     // the trunk resident on the GPU when there is one (calibration, per-token logits and
     // a streams buffer use the host path)
     if (st.trunk) |d| {

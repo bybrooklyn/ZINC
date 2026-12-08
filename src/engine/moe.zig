@@ -8,6 +8,7 @@ const Gpu = @import("gpu.zig").Gpu;
 const bpx = @import("bpx.zig");
 const matvec = mat.matvec;
 const State = @import("state.zig").State;
+const route_trace = @import("route_trace.zig");
 const math = @import("math.zig");
 const sigmoid = math.sigmoid;
 const silu = math.silu;
@@ -115,6 +116,7 @@ pub fn routeSel(c: *const Config, st: *State, li: usize, logits: []const f32) us
         wts = wts[0..kept];
         for (wts) |*w| w.* /= sum;
     }
+    if (route_trace.on()) route_trace.add(c.layer_kinds.len, c.num_experts, top_k, li, 1, top_k, sel.len, sel, wts);
     return sel.len;
 }
 
@@ -270,16 +272,17 @@ pub fn sortSlots(b: *const Batch, ns: usize, E: usize) void {
 /// out = the routed experts' weighted sums for n tokens, the router's logits already in b.logits.
 pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
     const router_start = st.decodeNow();
-    routeBatch(c, b, n);
+    routeBatch(c, li, b, n);
     st.timeDecode(.shared_router, router_start);
     batchChosen(c, st, m, li, b, n, x, out);
 }
 
 /// The n tokens' experts and weights (b.sel, b.wts) from their router logits in b.logits.
-pub fn routeBatch(c: *const Config, b: *const Batch, n: usize) void {
+pub fn routeBatch(c: *const Config, li: usize, b: *const Batch, n: usize) void {
     const E = c.num_experts;
     const k = c.top_k;
     for (0..n) |t| route(c, b.logits[t * E ..][0..E], b.sel[t * k ..][0..k], b.wts[t * k ..][0..k]);
+    if (route_trace.on()) route_trace.add(c.layer_kinds.len, E, k, li, n, k, k, b.sel, b.wts);
 }
 
 /// batchRouted with the choice made (b.sel, b.wts); slots of weight 0 are skipped (their
