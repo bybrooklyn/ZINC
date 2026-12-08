@@ -633,11 +633,6 @@ pub const XPf = struct {
             if (x.late_ix) |p| x.timeLate(p); // (done by now)
             try B.recordEvent(x.ev_beg[ix], gpu.stream);
             x.from_ix = x.last_ix;
-            const timed = x.stager == null; // (the stager's thread queues them)
-            if (timed) try B.recordEvent(x.ev_l[0], x.copy);
-            try x.fillTo(x.known[1]); // (the next layer's early pieces go between its kernels)
-            if (timed) try B.recordEvent(x.ev_l[1], x.copy);
-            x.late_ix = if (timed) ix else null;
         }
         // tables: work items, order (the GPU's slots by place), inv (slot -> its index
         // there, ~0 on the CPU), wts
@@ -687,6 +682,14 @@ pub const XPf = struct {
             var flat: u32 = @intCast(n * H);
             var p = [_]?*anyopaque{ &px, &pq, &ps, &flat };
             try gpu.launch(x.k_[0], .{ @intCast((n * H / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+        }
+        if (x.skip) { // the late copies after the tables: their upload would queue behind them
+            try gpu.segEnd();
+            const timed = x.stager == null; // (the stager's thread queues them)
+            if (timed) try B.recordEvent(x.ev_l[0], x.copy);
+            try x.fillTo(x.known[1]); // (the next layer's early pieces go between its kernels)
+            if (timed) try B.recordEvent(x.ev_l[1], x.copy);
+            x.late_ix = if (timed) ix else null;
         }
         for (0..x.ppl) |j| {
             const s = x.cur % x.R;
