@@ -36,6 +36,8 @@ const ui_html = @embedFile("ui.html");
 /// The reply being formatted hit its token limit (set from the session after generation;
 /// per connection thread).
 threadlocal var reply_truncated: bool = false;
+/// The stop string a buffered reply ended at (Anthropic stop_sequence).
+threadlocal var reply_stop: ?[]const u8 = null;
 
 pub const ServerConfig = struct {
     host: [4]u8 = .{ 127, 0, 0, 1 },
@@ -421,7 +423,7 @@ fn formatAnthropicResponseWithThinking(alloc: std.mem.Allocator, raw_model_outpu
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
 
-    const stop_reason = if (ctx.tools.items.len > 0) "tool_use" else if (reply_truncated) "max_tokens" else "end_turn";
+    const stop_reason = if (ctx.tools.items.len > 0) "tool_use" else if (reply_truncated) "max_tokens" else if (reply_stop != null) "stop_sequence" else "end_turn";
     try out.appendSlice(alloc, "{\"id\":\"msg_zinc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" ++ model_id ++ "\",\"content\":[");
 
     var first = true;
@@ -456,7 +458,13 @@ fn formatAnthropicResponseWithThinking(alloc: std.mem.Allocator, raw_model_outpu
 
     try out.appendSlice(alloc, "],\"stop_reason\":\"");
     try out.appendSlice(alloc, stop_reason);
-    try out.appendSlice(alloc, "\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}");
+    try out.appendSlice(alloc, "\",\"stop_sequence\":");
+    if (std.mem.eql(u8, stop_reason, "stop_sequence")) {
+        try out.append(alloc, '"');
+        try appendJsonEscaped(alloc, &out, reply_stop.?);
+        try out.append(alloc, '"');
+    } else try out.appendSlice(alloc, "null");
+    try out.appendSlice(alloc, ",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}");
     return out.toOwnedSlice(alloc);
 }
 
@@ -880,9 +888,13 @@ fn generateBuffered(fd: ?std.c.fd_t, lm: *engine.Session, alloc: std.mem.Allocat
 /// `text` up to the earliest stop string (the stop string is not part of the reply).
 fn cutAtStop(text: []const u8, stop_list: []const []const u8) []const u8 {
     var end = text.len;
+    reply_stop = null;
     for (stop_list) |st| {
         if (st.len == 0) continue;
-        if (std.mem.indexOf(u8, text, st)) |i| end = @min(end, i);
+        if (std.mem.indexOf(u8, text, st)) |i| if (i < end) {
+            end = i;
+            reply_stop = st;
+        };
     }
     return text[0..end];
 }
@@ -1243,6 +1255,8 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         defer request_tools = null;
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);
+        reply_stop = null;
+        defer reply_stop = null;
 
         var usage: responses.Usage = .{};
         var measurements: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() };
@@ -2273,6 +2287,19 @@ test "HTTP router: health, models, 503 without model, and SSE streaming" {
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_start") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "\"type\":\"input_json_delta\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ant_sse, "event: message_stop") != null);
+}
+
+test "Anthropic reply cut at a stop string: stop_sequence names it" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqualStrings("ab", cutAtStop("abENDcd", &.{ "zz", "END" }));
+    defer reply_stop = null;
+    const r = try formatAnthropicResponseWithThinking(alloc, "ab", false);
+    defer alloc.free(r);
+    try std.testing.expect(std.mem.indexOf(u8, r, "\"stop_reason\":\"stop_sequence\",\"stop_sequence\":\"END\"") != null);
+    _ = cutAtStop("abcd", &.{"END"});
+    const r2 = try formatAnthropicResponseWithThinking(alloc, "ab", false);
+    defer alloc.free(r2);
+    try std.testing.expect(std.mem.indexOf(u8, r2, "\"stop_reason\":\"end_turn\",\"stop_sequence\":null") != null);
 }
 
 test "serve pipeline on the reference fixture: OpenAI, Anthropic, health, context limit" {
