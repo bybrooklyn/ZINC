@@ -69,6 +69,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     defer st.deinit();
     st.pool = pool;
     st.prefetch = true;
+    engine.placement.want.mtp = true; // the plan leaves the head room (else it drafts on the host)
     const gpu = try gpu_opt.setup(gpa, &model, gpu_spec, err);
     defer if (gpu) |g| g.deinit();
     st.gpu = gpu; // batched host steps: every position's streams come back

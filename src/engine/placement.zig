@@ -1,8 +1,9 @@
 //! Where the weights and caches go, decided once from free VRAM, free RAM and the model's
 //! sizes. VRAM, in order: the int8 trunk, the GPU attention mirror for 16K tokens, the
 //! trunk's upgrade (bf16 > tiered > int8; real-model KL vs bf16 ~0.001 / 0.0167 / 0.027),
-//! the mirror for the rest of the working context, the MTP head, then the experts: the
-//! cache up to cache_first slots a layer, past that whole layers resident. RAM: the experts' copy, the session slots, the PLE cache.
+//! the MTP head's matrices and mirror (asked for: they take mirror tokens), the mirror for
+//! the rest of the working context, the head's experts, then the experts: the cache up
+//! to cache_first slots a layer, past that whole layers resident. RAM: the experts' copy, the session slots, the PLE cache.
 //! --ctx is a cap, not a reservation: everything is sized for min(ctx, working).
 const std = @import("std");
 
@@ -156,6 +157,13 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
     p.trunk_bytes = z.trunk[@backingInt(p.tier)];
     p.trunk_fits = p.trunk_bytes + headroom <= v;
     var left = v -| (p.trunk_bytes + headroom);
+    // the MTP head's matrices and mirror before the main mirror, even short of 16K tokens:
+    // drafting on the host measured 9.12 ms a draft on 8 GB (half a plain step)
+    const mtp_m: u64 = z.mtp_dense + mirrorCap(ctx, z.mirror_align) * z.mtp_tok;
+    if (w.mtp and mtp_m <= left) {
+        p.mtp_bytes = mtp_m;
+        left -= mtp_m;
+    }
     if (mirror) {
         const full = mirrorCap(@min(ctx, w.need orelse ctx), z.mirror_align);
         p.attn_cap = @min(full, std.mem.alignBackward(usize, @intCast(left / z.mirror_tok), z.mirror_align));
@@ -163,17 +171,10 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
         p.attn_bytes = p.attn_cap * z.mirror_tok;
         left -= p.attn_bytes;
     }
-    if (w.mtp) {
-        const m = z.mtp_dense + mirrorCap(ctx, z.mirror_align) * z.mtp_tok;
-        if (m <= left) {
-            p.mtp_bytes = m;
-            left -= m;
-        }
-        if (p.mtp_bytes > 0 and z.mtp_experts > 0 and z.mtp_experts <= left) {
-            p.mtp_bytes += z.mtp_experts;
-            p.mtp_x = true;
-            left -= z.mtp_experts;
-        }
+    if (p.mtp_bytes > 0 and z.mtp_experts > 0 and z.mtp_experts <= left) {
+        p.mtp_bytes += z.mtp_experts;
+        p.mtp_x = true;
+        left -= z.mtp_experts;
     }
     if (w.dflash > 0 and w.dflash <= left) {
         p.dflash_bytes = w.dflash;
@@ -329,7 +330,19 @@ test "collaborator: int8 trunk, full mirror, MTP, ~16 layers resident and a cach
     try t.expectEqual(Tier.int8, p.tier);
     try t.expect(p.attn_full and p.mtp_bytes > 0 and p.mtp_x); // the head's experts too
     // 8 GB (owner): the full mirror first leaves no room for them
-    try t.expect(!plan(qwen4, owner_vram, null, .{ .ctx = 32768, .mtp = true }).mtp_x);
+    const o = plan(qwen4, owner_vram, null, .{ .ctx = 32768, .mtp = true });
+    try t.expect(!o.mtp_x);
+    // ... but its matrices and mirror are on the GPU (not drafting on the host), the
+    // main mirror still whole
+    try t.expect(o.mtp_bytes > 0 and o.attn_full);
+    // the runner's 8 GB card (5.7 GiB free, the bf16 trunk): the head first, the mirror
+    // after it (here still past 16K tokens), the trunk stays bf16
+    const r = plan(qwen4, 5700 * MiB, null, .{ .ctx = 32768, .mtp = true });
+    try t.expect(r.tier == .bf16 and r.mtp_bytes > 0 and r.attn_cap >= mirror_first);
+    // less: the head before the mirror's 16K, the trunk not lowered for it
+    const s = plan(qwen4, 5600 * MiB, null, .{ .ctx = 32768, .mtp = true });
+    try t.expect(s.tier == .bf16 and s.mtp_bytes > 0 and s.attn_cap > 8192 and s.attn_cap < mirror_first);
+    try t.expectEqual(s.tier, plan(qwen4, 5600 * MiB, null, .{ .ctx = 32768 }).tier);
     // past cache_first slots a layer, whole layers (396 MiB as 4-bit rows) go resident
     try t.expect(p.xres_layers >= 14 and p.xres_layers <= 18 and p.xcache_slots + 8 >= cache_first); // (256 MB steps)
     const used = p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.xres_bytes + p.xcache_mb * MiB;

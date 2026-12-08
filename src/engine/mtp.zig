@@ -88,7 +88,7 @@ pub const Mtp = struct {
         self.state.gpu = gpu;
         _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true }) catch return;
         for ([_]Mat{ self.fc_embedding, self.fc_hidden }) |m| {
-            if (gpu.find(m) != null or gpu.freeVram() < (512 << 20)) continue;
+            if (gpu.find(m) != null or gpu.freeVram() < m.data.len + (64 << 20)) continue;
             (if (engine.Gpu.q8Ok(m)) gpu.uploadQ8(m) else gpu.upload(m)) catch return;
         }
         if (std.c.getenv("ZINC_MTP_HOST") != null or self.dev != null) return;
