@@ -82,7 +82,8 @@ pub const Hold = struct {
     rounds: u32 = 0,
     drafted: u32 = 0,
     ms: [2]f64 = .{ 0, 0 }, // a head entry's wall ms: on the CPU, held
-    at: [2]u64 = .{ 0, 0 }, // (wall ns, entries) at the window's start
+    wall: u64 = 0, // this window's head entries (every slot's): ns, count
+    entries: u64 = 0,
     cool: u32 = 0,
     pub const window = 128;
     pub const give_below = 0.2; // share of rounds that drafted
@@ -91,20 +92,27 @@ pub const Hold = struct {
 
     pub const Do = enum { keep, take, give };
 
-    /// A round went by; wall_ns and entries: the head's running totals (Mtp.prof).
-    pub fn round(h: *Hold, drafted: bool, held: bool, wall_ns: u64, entries: u64) Do {
+    /// A head entry took ns (any slot's).
+    pub fn add(h: *Hold, ns: u64) void {
+        h.wall += ns;
+        h.entries += 1;
+    }
+
+    /// A round went by.
+    pub fn round(h: *Hold, drafted: bool, held: bool) Do {
         h.rounds += 1;
         h.drafted += @intFromBool(drafted);
         if (h.rounds < window) return .keep;
         const share = @as(f64, @floatFromInt(h.drafted)) / window;
-        if (entries > h.at[1]) {
-            const v = @as(f64, @floatFromInt(wall_ns - h.at[0])) / 1e6 / @as(f64, @floatFromInt(entries - h.at[1]));
+        if (h.entries > 0) {
+            const v = @as(f64, @floatFromInt(h.wall)) / 1e6 / @as(f64, @floatFromInt(h.entries));
             const m = &h.ms[@intFromBool(held)];
             m.* = if (m.* == 0) v else m.* + 0.5 * (v - m.*);
         }
         h.rounds = 0;
         h.drafted = 0;
-        h.at = .{ wall_ns, entries };
+        h.wall = 0;
+        h.entries = 0;
         if (held and share < give_below) return .give;
         if (held and h.ms[0] > 0 and h.ms[1] > 0.95 * h.ms[0]) {
             h.cool = cool_windows;
@@ -130,28 +138,27 @@ pub fn room(gpu: *Gpu, need: u64) bool {
 test "Hold: gives back when only probes draft or when held is not faster" {
     var h: Hold = .{};
     var d: Hold.Do = .keep;
-    var ns: u64 = 0;
-    var n: u64 = 0;
     const W = struct {
-        fn run(hh: *Hold, every: usize, held: bool, ms: u64, t: *u64, e: *u64) Hold.Do {
+        // two slots' entries interleaved, as serve's slots share one Hold
+        fn run(hh: *Hold, every: usize, held: bool, ms: u64) Hold.Do {
             var r: Hold.Do = .keep;
             for (0..Hold.window) |i| {
-                t.* += ms * std.time.ns_per_ms;
-                e.* += 1;
-                r = hh.round(i % every == 0, held, t.*, e.*);
+                hh.add(ms * std.time.ns_per_ms);
+                hh.add(ms * std.time.ns_per_ms);
+                r = hh.round(i % every == 0, held);
             }
             return r;
         }
     };
-    try std.testing.expectEqual(.give, W.run(&h, 8, true, 1, &ns, &n)); // probes only
-    try std.testing.expectEqual(.keep, W.run(&h, 8, false, 2, &ns, &n));
-    try std.testing.expectEqual(.take, W.run(&h, 2, false, 2, &ns, &n));
-    try std.testing.expectEqual(.keep, W.run(&h, 4, true, 1, &ns, &n)); // held, faster
+    try std.testing.expectEqual(.give, W.run(&h, 8, true, 1)); // probes only
+    try std.testing.expectEqual(.keep, W.run(&h, 8, false, 2));
+    try std.testing.expectEqual(.take, W.run(&h, 2, false, 2));
+    try std.testing.expectEqual(.keep, W.run(&h, 4, true, 1)); // held, faster
     // held but no faster: given back and left on the CPU for a while
-    d = W.run(&h, 2, true, 2, &ns, &n);
-    d = W.run(&h, 2, true, 3, &ns, &n);
+    d = W.run(&h, 2, true, 2);
+    d = W.run(&h, 2, true, 3);
     try std.testing.expectEqual(.give, d);
-    try std.testing.expectEqual(.keep, W.run(&h, 2, false, 2, &ns, &n));
+    try std.testing.expectEqual(.keep, W.run(&h, 2, false, 2));
 }
 
 test "bitplane head experts: drafts close to the BF16 ones" {
@@ -206,6 +213,8 @@ test "bitplane head experts: drafts close to the BF16 ones" {
     try h.bitplaneExperts(null);
     h.useGpu(gpu);
     if (h.dev == null) return error.SkipZigTest;
+    try std.testing.expect(!h.expertsHeld()); // taken once rounds draft (Hold)
+    h.takeExperts();
     try std.testing.expect(h.expertsHeld());
     const t: u32 = 7;
     const on = try a.dupe(f32, try h.draftLogits(hid, t, 0));

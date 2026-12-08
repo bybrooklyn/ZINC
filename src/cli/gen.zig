@@ -285,7 +285,7 @@ pub const Mtp = struct {
                 c.deinit();
             };
             try self.head.?.quantizeExpertsCached(cache);
-            if (gpu != null) self.head.?.bitplaneExperts(cache) catch {};
+            if (gpu != null and engine.Mtp.xPlanned()) self.head.?.bitplaneExperts(cache) catch {};
         }
         if (gpu) |g| self.head.?.useGpu(g);
         self.drafter = try engine.spec.MtpDrafter.init(gpa, &self.head.?);

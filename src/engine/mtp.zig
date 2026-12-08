@@ -99,10 +99,17 @@ pub const Mtp = struct {
         d.bank = @import("round_dev.zig").head_bank;
         self.dev = d;
         if (self.bp == null) return;
+        // only where the plan put them (not the attention mirror's room); taken once rounds
+        // draft, so both states get timed
+        if (!xPlanned()) return;
         self.hold = self.state.allocator.create(mtp_x.Hold) catch return;
         self.hold.?.* = .{};
-        const planned = if (engine.placement.current) |p| p.vram == null or p.mtp_x else true;
-        if (planned and std.c.getenv("ZINC_MTP_XHOST") == null) self.takeExperts();
+    }
+
+    /// The plan has room for the head's experts in VRAM (and ZINC_MTP_XHOST is unset).
+    pub fn xPlanned() bool {
+        if (std.c.getenv("ZINC_MTP_XHOST") != null) return false;
+        return if (engine.placement.current) |p| p.vram == null or p.mtp_x else true;
     }
 
     /// The routed experts as bitplane rows, for VRAM; made once through the cache. Before useGpu.
@@ -137,7 +144,7 @@ pub const Mtp = struct {
     /// After each speculative round (drafted: it had drafts): hold or give back the experts.
     pub fn roundDone(self: *Mtp, drafted: bool) void {
         const h = self.hold orelse return;
-        switch (h.round(drafted, self.expertsHeld(), self.prof.wall_ns, self.prof.entries)) {
+        switch (h.round(drafted, self.expertsHeld())) {
             .keep => if (engine.placement.mtp_want.load(.monotonic) > 0) self.takeExperts(), // waiting for room
             .take => self.takeExperts(),
             .give => self.giveExperts(),
@@ -343,6 +350,7 @@ pub const Mtp = struct {
             p.entries += 1;
             p.drafts += @intFromBool(want_logits);
             p.wall_ns += now() - w0;
+            if (self.hold) |h| h.add(now() - w0);
             p.expert_ns += st.step_prof.moe - e0;
             p.gpu_ns += d.gpu.busy_ns - g0;
             p.trips += d.gpu.trips - r0;
