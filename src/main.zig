@@ -193,6 +193,7 @@ fn run(init: std.process.Init) !u8 {
         if (args.len > 2 and std.mem.eql(u8, args[2], "prefetch")) return zinc.prefetch_bench.main(io, arena, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "xcache")) return zinc.xcache_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "dma")) return zinc.dma_bench.run(io, init.gpa, args[3..], stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "xhot")) return zinc.xhot_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "mtp")) return zinc.mtp_bench.run(io, init.gpa, stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "vram")) return zinc.vram_bench.run(init.gpa, stdout);
         if (@import("builtin").cpu.arch == .aarch64) try zinc.kern_bench.run(arena, stdout) else { // the x86 kernels' benches
