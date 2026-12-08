@@ -66,15 +66,15 @@ static uint64_t alloc_locked(size_t bytes, bool host, void **map) {
 }
 
 uint64_t zinc_vk_buf_alloc(size_t bytes) {
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     uint64_t p = alloc_locked(bytes, false, NULL);
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     return p;
 }
 
 void zinc_vk_buf_free(uint64_t p) {
     if (!p) return;
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     Buf *b = find(p);
     if (b && b->addr == p) {
         drop_buf(b);
@@ -83,7 +83,7 @@ void zinc_vk_buf_free(uint64_t p) {
         memmove(b, b + 1, (nbufs - i - 1) * sizeof *b);
         nbufs--;
     }
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
 }
 
 /* ---- streams ---- */
@@ -117,8 +117,7 @@ static bool wait_sem(VkSemaphore s, uint64_t v) {
         if (spins % 16) continue;
         double t = mono_s() - t0;
         if (t < 2e-3) continue;
-        struct timespec nap = { 0, 20000 };
-        nanosleep(&nap, NULL);
+        nap();
         if (t > wait_limit_s()) {
             fprintf(stderr, "zn: Vulkan wait timed out\n");
             return false;
@@ -178,9 +177,9 @@ static void after(Stream *s) {
 static bool sync_locked(Stream *s) {
     if (!flush(s)) return false;
     uint64_t v = s->submitted;
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     bool ok = wait_sem(s->tl, v);
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     if (ok && s->submitted == v && s->rec < 0) s->stage_used = 0;
     return ok;
 }
@@ -203,9 +202,9 @@ void *zinc_vk_stream_create(void) {
 
 bool zinc_vk_stream_sync(void *sp) {
     if (!dev) return false;
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     bool ok = sync_locked(st(sp));
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     return ok;
 }
 
@@ -238,7 +237,7 @@ void zinc_vk_event_destroy(void *ep) {
 bool zinc_vk_event_record(void *ep, void *sp) {
     Event *e = ep;
     if (!dev || !e) return false;
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     Stream *s = st(sp);
     bool ok = true;
     if (e->timed) {
@@ -250,7 +249,7 @@ bool zinc_vk_event_record(void *ep, void *sp) {
     }
     if (s->rec >= 0) ok = ok && flush(s);
     e->sem = s->tl, e->value = s->submitted;
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     return ok;
 }
 
@@ -264,7 +263,7 @@ bool zinc_vk_stream_wait_event(void *sp, void *ep) {
     Event *e = ep;
     if (!dev || !e) return false;
     if (!e->sem) return true;
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     Stream *s = st(sp);
     bool ok = true;
     if (e->sem != s->tl) {
@@ -275,7 +274,7 @@ bool zinc_vk_stream_wait_event(void *sp, void *ep) {
         if (i == s->nw) s->wsem[s->nw++] = e->sem, s->wval[i] = 0;
         if (s->wval[i] < e->value) s->wval[i] = e->value;
     }
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     return ok;
 }
 

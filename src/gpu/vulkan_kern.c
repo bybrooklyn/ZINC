@@ -86,9 +86,9 @@ void *zinc_vk_get_func(void *mp, const char *name) {
     VkShaderModuleCreateInfo si = { ST_SHADER_MODULE_CREATE_INFO, NULL, 0, e->len, w };
     VkPushConstantRange pr = { SHADER_STAGE_COMPUTE, 0, (f->push + 3) & ~3u };
     VkPipelineLayoutCreateInfo li = { ST_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 0, NULL, pr.size ? 1u : 0u, &pr };
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     ok = ok && vkCreateShaderModule(dev, &si, NULL, &f->sm) == 0 && vkCreatePipelineLayout(dev, &li, NULL, &f->layout) == 0;
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     free(w);
     if (!ok) return free(f), NULL;
     return f;
@@ -136,7 +136,7 @@ bool zinc_vk_launch(void *fp, unsigned gx, unsigned gy, unsigned gz, unsigned bx
     }
     uint8_t push[256];
     for (int i = 0; i < f->n; i++) memcpy(push + f->off[i], params[i], f->size[i]);
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     Stream *s = st(sp);
     VkPipeline p = pipeline(f, bx, by, bz, smem);
     VkCommandBuffer cb = p ? cmd(s) : NULL;
@@ -146,6 +146,6 @@ bool zinc_vk_launch(void *fp, unsigned gx, unsigned gy, unsigned gz, unsigned bx
         vkCmdDispatch(cb, gx, gy, gz);
         after(s);
     }
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     return cb != NULL;
 }

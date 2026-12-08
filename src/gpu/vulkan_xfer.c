@@ -44,17 +44,17 @@ bool zinc_vk_host_register(void *ptr, size_t bytes) {
     const size_t piece = (size_t)1 << 30;
     uintptr_t lo = (uintptr_t)ptr & ~(host_align - 1), hi = ((uintptr_t)ptr + bytes + host_align - 1) & ~(host_align - 1);
     bool ok = true;
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     for (uintptr_t at = lo; at < hi && ok; at += piece) ok = import_piece(at, hi - at < piece ? hi - at : piece, (uintptr_t)ptr);
     if (!ok) drop_hosts((uintptr_t)ptr);
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     return ok;
 }
 
 void zinc_vk_host_unregister(void *ptr) {
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     drop_hosts((uintptr_t)ptr);
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
 }
 
 static const Host *host_at(uintptr_t p) {
@@ -121,7 +121,7 @@ static bool copy_cmd(Stream *s, uint64_t dst, uint64_t src, uint64_t n) {
 
 bool zinc_vk_buf_upload(uint64_t dst, const void *src, size_t n, void *sp) {
     if (!dev) return false;
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     Stream *s = st(sp);
     bool ok = true;
     if (nhosts && upload_direct(s, dst, src, n)) n = 0;
@@ -134,13 +134,13 @@ bool zinc_vk_buf_upload(uint64_t dst, const void *src, size_t n, void *sp) {
         s->stage_used += (k + 255) & ~(uint64_t)255;
         at += k;
     }
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     return ok;
 }
 
 bool zinc_vk_buf_download(void *dst, uint64_t src, size_t n, void *sp) {
     if (!dev) return false;
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     Stream *s = st(sp);
     bool ok = true;
     for (size_t at = 0; at < n && ok;) {
@@ -152,25 +152,25 @@ bool zinc_vk_buf_download(void *dst, uint64_t src, size_t n, void *sp) {
         if (ok) memcpy((char *)dst + at, (const char *)s->stage.map + off, k);
         at += k;
     }
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     return ok;
 }
 
 bool zinc_vk_buf_copy(uint64_t dst, uint64_t src, size_t n, void *sp) {
     if (!dev) return false;
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     bool ok = n == 0 || copy_cmd(st(sp), dst, src, n);
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     return ok;
 }
 
 /* ---- mapped host memory: kernels read and write it through its device address ---- */
 typedef struct { void *host_ptr; uint64_t dev_ptr; size_t bytes; } Ring;
 bool zinc_vk_host_ring_alloc(size_t bytes, Ring *r) {
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     void *map = NULL;
     uint64_t p = alloc_locked(bytes, true, &map);
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     if (!p) return false;
     memset(map, 0, bytes);
     r->host_ptr = map, r->dev_ptr = p, r->bytes = bytes;
@@ -184,11 +184,11 @@ void zinc_vk_host_ring_free(Ring *r) {
 /* spin on a flag a kernel sets in mapped memory; the stream's progress catches errors */
 bool zinc_vk_wait_flag(const volatile uint32_t *f, void *sp) {
     if (!dev) return false;
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     Stream *s = st(sp);
     bool ok = flush(s);
     uint64_t v = s->submitted;
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     double t0 = mono_s();
     for (unsigned spins = 0; ok; spins++) {
         if (*f) return true;
@@ -201,8 +201,7 @@ bool zinc_vk_wait_flag(const volatile uint32_t *f, void *sp) {
         }
         double t = mono_s() - t0;
         if (t > 2e-3) {
-            struct timespec nap = { 0, 20000 };
-            nanosleep(&nap, NULL);
+            nap();
         }
         if (t > wait_limit_s()) return false;
     }

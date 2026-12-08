@@ -6,15 +6,11 @@
  * unit: vulkan_buf.c (buffers, streams, events), vulkan_xfer.c (host <-> device) and
  * vulkan_kern.c (kernels) are included below. */
 #if !defined(__APPLE__)
-#define _GNU_SOURCE
+#include "vulkan_os.h"
 #include "vk_defs.h"
-#include <dlfcn.h>
-#include <pthread.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 typedef VkCommandBuffer CB;
 typedef VkPhysicalDevice PD;
@@ -66,7 +62,7 @@ DFNS(DECL)
 static PFN_vkVoid (*getInstanceProcAddr)(VkInstance, const char *);
 static VkResult (*createInstance)(const VkInstanceCreateInfo *, const void *, VkInstance *);
 
-static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static Mutex mu = MUTEX_INIT;
 static VkInstance inst;
 static VkPhysicalDevice pds[16], pd;
 static int npd, cur = -1;
@@ -81,11 +77,6 @@ static uint64_t host_align;
 static char driver[256];
 static int eager = 4; /* ZINC_VK_EAGER: commands before an early submit (0: none) */
 
-static double mono_s(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
-}
 static double wait_limit_s(void) {
     const char *v = getenv("ZINC_GPU_TIMEOUT_S");
     double l = v ? atof(v) : 120.0;
@@ -113,10 +104,9 @@ static void dev_props(VkPhysicalDevice p, VkPhysicalDeviceProperties2 *o) {
 static bool open_instance(void) {
     if (inst) return true;
     if (getenv("ZINC_GPU") && !strcmp(getenv("ZINC_GPU"), "cpu")) return false;
-    void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    void *lib = lib_open();
     if (!lib) return false;
-    getInstanceProcAddr = (PFN_vkVoid(*)(VkInstance, const char *))dlsym(lib, "vkGetInstanceProcAddr");
+    getInstanceProcAddr = (PFN_vkVoid(*)(VkInstance, const char *))lib_sym(lib, "vkGetInstanceProcAddr");
     if (!getInstanceProcAddr) return false;
     createInstance = (VkResult(*)(const VkInstanceCreateInfo *, const void *, VkInstance *))getInstanceProcAddr(NULL, "vkCreateInstance");
     VkApplicationInfo app = { ST_APPLICATION_INFO, NULL, "zn", 1, "ZInC", 1, VK_API(1, 2) };
@@ -146,7 +136,7 @@ static bool open_instance(void) {
         for (int i = 0; i < npd && hit < 0; i++) {
             VkPhysicalDeviceProperties2 p;
             dev_props(pds[i], &p);
-            if (strcasestr(p.properties.deviceName, want)) hit = i;
+            if (has_name(p.properties.deviceName, want)) hit = i;
         }
         if (hit > 0) {
             VkPhysicalDevice h = pds[hit];
@@ -158,9 +148,9 @@ static bool open_instance(void) {
 }
 
 int zinc_vk_device_count(void) {
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     int n = open_instance() ? npd : 0;
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     return n;
 }
 
@@ -241,7 +231,7 @@ static bool make_device(void) {
 
 /* ---- device ---- */
 bool zinc_vk_init(int ordinal) {
-    pthread_mutex_lock(&mu);
+    lock(&mu);
     bool ok = dev && ordinal == cur;
     if (!dev && open_instance() && ordinal >= 0 && ordinal < npd) {
         pd = pds[ordinal];
@@ -269,7 +259,7 @@ bool zinc_vk_init(int ordinal) {
             }
         }
     }
-    pthread_mutex_unlock(&mu);
+    unlock(&mu);
     return ok;
 }
 
