@@ -111,6 +111,10 @@ fn cpu(io: std.Io, a: std.mem.Allocator, r: *Report, pf: *const preflight.Result
     const info = readAll(io, a, "/proc/cpuinfo", 4 << 20) orelse "";
     var buf: [256]u8 = undefined;
     try r.line(.info, "CPU", "{s}, {d} cores / {d} threads", .{ pf.cpuModel(), pf.physical_cores, pf.logical_cpus });
+    if (builtin.cpu.arch != .x86_64) { // ARM Linux: the kernel table picked at run time
+        const k = @import("../cpu/kern.zig").active();
+        return r.line(if (k.isa == .scalar or k.isa == .neon) .warn else .ok, "kernels", "expert kernels: {s}", .{@tagName(k.isa)});
+    }
     const missing = chk.missingFeatures(&buf, builtin.cpu.features, info);
     if (missing.len > 0) {
         try r.line(.block, "build", "this zn assumes CPU features this CPU lacks: {s}", .{missing});
