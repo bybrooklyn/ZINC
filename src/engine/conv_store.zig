@@ -165,6 +165,7 @@ fn touch(io: std.Io, path: []const u8) void {
 
 /// chattr +m (btrfs: no compression for files made here); a no-op elsewhere.
 fn noCompress(io: std.Io, dir: []const u8) void {
+    if (@import("builtin").os.tag != .linux) return; // raw Linux syscalls below
     const linux = std.os.linux;
     var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return; // not O_PATH: ioctl needs a real fd
     defer d.close(io);
