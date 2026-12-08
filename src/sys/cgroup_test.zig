@@ -98,4 +98,9 @@ test "cgroup: headroom is memory.max - memory.current, none under max" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = d ++ "/memory.current", .data = "1000\n" });
     try t.expectEqual(@as(?u64, 2000), g.headroom());
     try t.expectEqual(@as(u64, 2000), @import("../engine/kv_room.zig").capped(30 << 30, root));
+    // mapped experts fill memory.current up to the limit with page cache: that is room
+    // (mlocked pages, on the unevictable list, and tmpfs ones are not)
+    try tmp.dir.writeFile(t.io, .{ .sub_path = d ++ "/memory.current", .data = "2900\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = d ++ "/memory.stat", .data = "anon 600\nfile 2300\nactive_file 1500\ninactive_file 500\nfile_mapped 2000\nshmem 100\nunevictable 200\n" });
+    try t.expectEqual(@as(?u64, 2100), g.headroom()); // 3000 - (2900 - (1500 + 500))
 }
