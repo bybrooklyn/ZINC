@@ -51,7 +51,7 @@ A chunk's time by part, the steps of 2026-12-07 and what is next: docs/32.
 
 ## Real-model measurements (2026-12-07, RTX 3070 Ti, 9700X, desktop busy: load ~9, 10 GB in swap)
 
-New figures come from `zn bench model` (`just perf`, `just perf-compare`): fixed prompts, 3 repeats with median and spread, machine facts, and an INVALID mark when the machine was too loaded to say anything about the code (README, "Measuring performance"). History: `~/.zinc/perf/history.jsonl`.
+New figures come from `zn bench model` (`just perf`, `just perf-compare`): fixed prompts, 3 repeats with median and spread, machine facts, and an INVALID mark when the machine was too loaded to say anything about the code (docs/27-status.md, "Measuring performance"). History: `~/.zinc/perf/history.jsonl`.
 
 | What | Result |
 |---|---|

@@ -47,7 +47,7 @@ The command is `zn` (it was `zinc`). For one release `install.sh` leaves a link 
 just build && just serve      # then open http://127.0.0.1:8080
 ```
 
-`just build` builds the chat UI first when Node.js 24 and npm are present and compiles it into `zn`; without them `zn` serves a small built-in page. `just serve` serves the checkpoint in `~/.zinc/models/raw` (`ZINC_MODEL`, `ZINC_PORT`; extra flags pass through). `just setup` checks the tools; `just` lists every task.
+`just build` builds the chat UI first when bun is present and compiles it into `zn`; without them `zn` serves a small built-in page. `just serve` serves the checkpoint in `~/.zinc/models/raw` (`ZINC_MODEL`, `ZINC_PORT`; extra flags pass through). `just setup` checks the tools; `just` lists every task.
 
 ## Try it
 
