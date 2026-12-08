@@ -1,8 +1,10 @@
 //! `zn bench xcache`: replay a route trace (ZINC_ROUTE_TRACE) against expert-cache policies
 //! and VRAM splits; `--gen FILE` writes a synthetic trace instead. No model, no GPU.
-//!   zn bench xcache --gen FILE [--tokens N --seed N --head X --lam-lo X --lam-hi X --s-lo X --s-hi X --mix X --stick X --topic-len X]
-//!   zn bench xcache --trace FILE [--mb N | --vram-free 4.5G] [--skip N] [--cache-first N]
-//!     [--rt-us X --bw X --total-ms X --gpu-us X] [--quick]
+//!   zn bench xcache --gen FILE [--tokens N --seed N --walk N --head X --lam-lo X --lam-hi X --s-lo X --s-hi X --mix X --stick X --topic-len X]
+//!   zn bench xcache --trace FILE [--mb N | --slots N | --vram-free 4.5G] [--skip N] [--cache-first N]
+//!     [--rt-us X --bw X --total-ms X --gpu-us X --conv-us X] [--quick]
+//! --slots: a budget in slots (the tiny model's traces); --conv-us 0: raw-copy fills;
+//! --seed-from TRACE: another session's frequencies seed the "seeded" rows (a saved profile).
 //! ms a token = base + trips x rt + CPU expert bytes / bw + fill conversion past the lm_head
 //! + the cached layers' GPU kernels past the CPU's share (averaged over the token).
 const std = @import("std");
@@ -51,6 +53,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         if (std.mem.eql(u8, a, "--gen")) gen_path = v else if (std.mem.eql(u8, a, "--trace")) trace_path = v else if (std.mem.eql(u8, a, "--mb")) try mbs.append(gpa, n) else if (std.mem.eql(u8, a, "--vram-free")) {
             const p = placement.plan(placement.qwen4, placement.parseSize(v) orelse return usage(out), null, .{});
             try mbs.append(gpa, (p.xres_bytes >> 20) + p.xcache_mb + leftover(p));
+        } else if (std.mem.eql(u8, a, "--seed-from")) {
+            seed_path = v;
+        } else if (std.mem.eql(u8, a, "--slots")) {
+            try mbs.append(gpa, n | slots_bit);
+        } else if (std.mem.eql(u8, a, "--conv-us")) {
+            model.conv_us = f;
         } else if (std.mem.eql(u8, a, "--skip")) skip = n else if (std.mem.eql(u8, a, "--cache-first")) cache_first = n else if (std.mem.eql(u8, a, "--rt-us")) {
             model.rt_us = f;
         } else if (std.mem.eql(u8, a, "--gpu-us")) {
@@ -59,7 +67,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
             model.bw = f;
         } else if (std.mem.eql(u8, a, "--total-ms")) {
             model.total_ms = f;
-        } else if (std.mem.eql(u8, a, "--tokens")) g.tokens = n else if (std.mem.eql(u8, a, "--seed")) g.seed = n else if (std.mem.eql(u8, a, "--head")) g.head = f else if (std.mem.eql(u8, a, "--lam-lo")) g.lam_lo = f else if (std.mem.eql(u8, a, "--lam-hi")) g.lam_hi = f else if (std.mem.eql(u8, a, "--s-lo")) g.s_lo = f else if (std.mem.eql(u8, a, "--s-hi")) g.s_hi = f else if (std.mem.eql(u8, a, "--mix")) g.mix = f else if (std.mem.eql(u8, a, "--stick")) g.stick = f else if (std.mem.eql(u8, a, "--topic-len")) g.topic_len = f else return usage(out);
+        } else if (std.mem.eql(u8, a, "--tokens")) g.tokens = n else if (std.mem.eql(u8, a, "--seed")) g.seed = n else if (std.mem.eql(u8, a, "--walk")) g.walk = n else if (std.mem.eql(u8, a, "--head")) g.head = f else if (std.mem.eql(u8, a, "--lam-lo")) g.lam_lo = f else if (std.mem.eql(u8, a, "--lam-hi")) g.lam_hi = f else if (std.mem.eql(u8, a, "--s-lo")) g.s_lo = f else if (std.mem.eql(u8, a, "--s-hi")) g.s_hi = f else if (std.mem.eql(u8, a, "--mix")) g.mix = f else if (std.mem.eql(u8, a, "--stick")) g.stick = f else if (std.mem.eql(u8, a, "--topic-len")) g.topic_len = f else return usage(out);
     }
     if (gen_path) |p| {
         const file = try std.Io.Dir.cwd().createFile(io, p, .{ .truncate = true });
@@ -76,6 +84,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     defer gpa.free(bytes);
     var t = try rt.Trace.parse(gpa, bytes);
     defer t.deinit(gpa);
+    if (seed_path) |sp| seed = try seedOf(io, gpa, sp, &t);
+    defer if (seed) |sd| gpa.free(sd);
     const st = try gen.stats(gpa, &t, 511);
     try out.print("{s}: {d} layers x {d} experts, top {d}; first 511 tokens: busiest 10% {d:.0}%, 25% {d:.0}%, {d:.0} unused a layer, {d:.0}% chosen by the last token too (docs/09: 53%, 81%, 72)\n", .{ tp, t.layers, t.experts, t.k, 100 * st.top10, 100 * st.top25, st.unused, 100 * st.reuse });
     if (mbs.items.len == 0) try mbs.appendSlice(gpa, &.{ 768, 5939 });
@@ -91,10 +101,31 @@ fn leftover(p: placement.Plan) u64 {
 }
 
 var cache_first: usize = placement.cache_first;
+const slots_bit: u64 = 1 << 63; // a --slots entry in the budget list
+var seed_path: ?[]const u8 = null;
+var seed: ?[]f32 = null;
+
+/// Decayed counts at lfu's default half-life from another trace's decode frequencies.
+fn seedOf(io: std.Io, gpa: std.mem.Allocator, path: []const u8, t: *const rt.Trace) ![]f32 {
+    const b = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+    defer gpa.free(b);
+    var o = try rt.Trace.parse(gpa, b);
+    defer o.deinit(gpa);
+    if (o.layers != t.layers or o.experts != t.experts) return error.SeedShape;
+    const acc = try xsim.accesses(gpa, &o);
+    defer gpa.free(acc);
+    const sd = try gpa.alloc(f32, t.layers * t.experts);
+    @memset(sd, 0);
+    for (acc) |x| sd[@as(usize, x.li) * t.experts + x.e] += 1;
+    const steps: f32 = @floatFromInt(if (acc.len > 0) acc[acc.len - 1].step - acc[0].step + 1 else 1);
+    const h = (xslots.Opts{}).half / @log(2.0);
+    for (sd) |*v| v.* = v.* / steps * h;
+    return sd;
+}
 var model: Model = .{};
 
 fn usage(out: *std.Io.Writer) !u8 {
-    try out.writeAll("usage: zn bench xcache --gen FILE [--tokens N --seed N --head X --lam-lo X --lam-hi X --s-lo X --s-hi X --mix X --stick X --topic-len X] | --trace FILE [--mb N | --vram-free 4.5G] [--skip N] [--cache-first N] [--rt-us X --bw X --total-ms X --gpu-us X] [--quick]\n");
+    try out.writeAll("usage: zn bench xcache --gen FILE [--tokens N --seed N --walk N --head X --lam-lo X --lam-hi X --s-lo X --s-hi X --mix X --stick X --topic-len X] | --trace FILE [--mb N | --slots N | --vram-free 4.5G] [--skip N] [--cache-first N] [--rt-us X --bw X --total-ms X --gpu-us X --conv-us X] [--quick]\n");
     return 2;
 }
 
@@ -108,7 +139,7 @@ fn budget(gpa: std.mem.Allocator, t: *const rt.Trace, mb: u64, skip: usize, quic
     const L = t.layers;
     const E = t.experts;
     const slot = placement.qwen4.slot;
-    const n_slots: usize = @intCast((mb << 20) / slot);
+    const n_slots: usize = @intCast(if (mb & slots_bit != 0) mb & ~slots_bit else (mb << 20) / slot);
     // the old plan: whole layers first, the rest a cache only past 16 slots a layer
     const nres = @min(L, n_slots / E);
     const left = n_slots - nres * E;
@@ -121,7 +152,7 @@ fn budget(gpa: std.mem.Allocator, t: *const rt.Trace, mb: u64, skip: usize, quic
     const uni = try a.alloc(usize, L);
     @memset(uni, @min(E, n_slots / L));
     const glob = try globalQuota(a, t, n_slots, @max(skip, 512));
-    try out.print("\n{d} MB of expert VRAM = {d} slots ({d:.1}% of experts): the old plan {d} resident layers + {d} a layer, the new {d} + {d}; uniform {d} a layer\n", .{ mb, n_slots, 100 * @as(f64, @floatFromInt(n_slots)) / @as(f64, @floatFromInt(L * E)), nres, plan_q[L - 1], nr, new_q[L - 1], uni[0] });
+    try out.print("\n{d} MB of expert VRAM = {d} slots ({d:.1}% of experts): the old plan {d} resident layers + {d} a layer, the new {d} + {d}; uniform {d} a layer\n", .{ n_slots * slot >> 20, n_slots, 100 * @as(f64, @floatFromInt(n_slots)) / @as(f64, @floatFromInt(L * E)), nres, plan_q[L - 1], nr, new_q[L - 1], uni[0] });
     var rows: std.ArrayList(Row) = .empty;
     const lru2: xslots.Opts = .{ .policy = .lru2, .fills = 2 };
     try rows.append(a, .{ .name = "old plan, lru2 f2", .quota = plan_q, .cfg = .{ .quota = plan_q, .o = lru2 } });
@@ -136,7 +167,21 @@ fn budget(gpa: std.mem.Allocator, t: *const rt.Trace, mb: u64, skip: usize, quic
     try rows.append(a, .{ .name = "uniform 2q f3", .quota = uni, .cfg = .{ .quota = uni, .mode = .twoq, .o = .{ .fills = 3 } } });
     const lw: xslots.Opts = .{ .half = 128, .weighted = true };
     try rows.append(a, .{ .name = "uniform lfu-w f3 h128", .quota = uni, .cfg = .{ .quota = uni, .o = lw } });
-    try rows.append(a, .{ .name = "global lfu f3 h64", .quota = glob, .cfg = .{ .quota = glob } });
+    try rows.append(a, .{ .name = "ranked quota lfu f3 h64", .quota = glob, .cfg = .{ .quota = glob } });
+    // per-layer shares from the live counts (xshares), and Strata's batched swaps
+    for ([_]u32{ 16, 64, 256 }) |rb| try rows.append(a, .{ .name = try std.fmt.allocPrint(a, "uniform lfu f3 h64 rebal{d}", .{rb}), .quota = uni, .cfg = .{ .quota = uni, .o = .{ .rebal = rb } } });
+    try rows.append(a, .{ .name = "single pool lru f3", .quota = uni, .cfg = .{ .quota = uni, .mode = .pool, .o = .{ .fills = 3 } } });
+    try rows.append(a, .{ .name = "single pool lru f64", .quota = uni, .cfg = .{ .quota = uni, .mode = .pool, .o = .{ .fills = 64 } } });
+    for ([_]usize{ 3, 16, 192 }) |f| try rows.append(a, .{ .name = try std.fmt.allocPrint(a, "uniform strata f{d}", .{f}), .quota = uni, .cfg = .{ .quota = uni, .o = xslots.Opts.strata(f) } });
+    for ([_]f32{ 0, 0.5, 2 }) |mg| try rows.append(a, .{ .name = try std.fmt.allocPrint(a, "single pool heat f3 h64 m{d}", .{mg}), .quota = uni, .cfg = .{ .quota = uni, .mode = .heat, .o = .{ .margin = mg } } });
+    if (seed) |sd| {
+        try rows.append(a, .{ .name = "seeded uniform lfu f3 h64", .quota = uni, .cfg = .{ .quota = uni, .seed = sd } });
+        try rows.append(a, .{ .name = "seeded lfu rebal64", .quota = uni, .cfg = .{ .quota = uni, .seed = sd, .o = .{ .rebal = 64 } } });
+        try rows.append(a, .{ .name = "seeded pool heat m0.5", .quota = uni, .cfg = .{ .quota = uni, .seed = sd, .mode = .heat, .o = .{ .margin = 0.5 } } });
+    }
+    var sr = xslots.Opts.strata(16);
+    sr.rebal = 64;
+    try rows.append(a, .{ .name = "uniform strata f16 rebal64", .quota = uni, .cfg = .{ .quota = uni, .o = sr } });
     try rows.append(a, .{ .name = "uniform warm-static 256", .quota = uni, .cfg = .{ .quota = uni, .mode = .warm, .warm = 256 } });
     try rows.append(a, .{ .name = "uniform static (oracle)", .quota = uni, .cfg = .{ .quota = uni, .mode = .static } });
     try rows.append(a, .{ .name = "global static (oracle)", .quota = glob, .cfg = .{ .quota = glob, .mode = .static } });

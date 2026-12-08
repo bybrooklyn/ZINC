@@ -4,13 +4,14 @@
 //! halved every `half` tokens; a token's
 //! misses are candidates, and after the token the `fills` that gain most over their layer's
 //! weakest slot are admitted. lru2 (ZINC_XCACHE_POLICY=lru2, the old one): least recently
-//! used, admitted on the second miss, first come in layer order.
+//! used, admitted on the second miss, first come in layer order. Strata's batched swaps are
+//! lfu with every 2, margin 1.5, min_count 2, half 16.6 (x0.92 a round) and many fills.
 const std = @import("std");
 
 pub const Policy = enum { lru2, lfu };
 pub const Fill = struct { li: u32, e: u32, slot: u32 };
-pub const max_fills = 64;
-const max_cand = 1024;
+pub const max_fills = 256;
+const max_cand = 4096;
 const busy: i32 = -2; // owner: being filled; slot_of: chosen, not landed
 
 pub const Opts = struct {
@@ -19,6 +20,15 @@ pub const Opts = struct {
     half: f32 = 64, // lfu: tokens for a count to halve
     weighted: bool = false, // lfu: a use counts its router weight (lookupW), not 1
     res_layers: usize = 0, // xcache: the first layers are resident (no slots)
+    every: u32 = 1, // lfu: admit every this many tokens, the round's misses together
+    margin: f32 = 0, // lfu: a candidate must beat its layer's weakest slot by more
+    min_count: f32 = 0, // lfu: ... and count at least this
+    rebal: u32 = 0, // tokens between per-layer quota rebalances (shares); 0: fixed quotas
+
+    /// Strata's adaptation (docs/research/strata-comparison.md section 1).
+    pub fn strata(fills: usize) Opts {
+        return .{ .fills = fills, .every = 2, .margin = 1.5, .min_count = 2, .half = 16.6 };
+    }
 };
 
 pub const Slots = struct {
@@ -91,7 +101,7 @@ pub const Slots = struct {
     }
 
     /// The expert's count now.
-    fn score(s: *const Slots, i: usize) f32 {
+    pub fn score(s: *const Slots, i: usize) f32 {
         const dt: f32 = @floatFromInt(s.token -% s.at[i]);
         return s.cnt[i] * std.math.exp2(-dt / s.o.half);
     }
@@ -120,7 +130,7 @@ pub const Slots = struct {
     pub fn beginToken(s: *Slots) void {
         s.fills_left = s.o.fills;
         s.drop(); // left by a failed step
-        s.n_cand = 0;
+        if (s.token % @max(1, s.o.every) == 0) s.n_cand = 0;
         s.token +%= 1;
     }
 
@@ -182,13 +192,14 @@ pub const Slots = struct {
 
     /// lfu: admit the token's best candidates (each must beat its layer's weakest slot).
     pub fn endToken(s: *Slots) void {
-        if (s.o.policy != .lfu or s.n_cand == 0) return;
+        if (s.o.policy != .lfu or s.n_cand == 0 or s.token % @max(1, s.o.every) != 0) return;
         @memset(s.vok, false);
         while (s.fills_left > 0) {
             var best: ?usize = null;
-            var gain: f32 = 0;
+            var gain: f32 = s.o.margin;
             for (s.cand[0..s.n_cand], 0..) |i, ci| {
                 if (s.slot_of[i] != -1) continue; // cached, or picked already
+                if (s.o.min_count > 0 and s.score(i) < s.o.min_count) continue;
                 const li = i / s.experts;
                 if (!s.vok[li]) {
                     s.vic[li], s.vsc[li] = s.weakest(li);

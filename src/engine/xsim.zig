@@ -1,13 +1,14 @@
 //! `zn bench xcache`'s replay: a route trace's decode steps through the engine's own slot
 //! bookkeeping (xslots), or through bounds: belady (the best any policy could do with
 //! unlimited fills) and static (each layer's most used experts, never changed); lru1 and
-//! twoq are replay-only policies (xsim_pol.zig).
+//! twoq are replay-only policies (xsim_pol.zig), pool one shared LRU (xsim_pool.zig).
 const std = @import("std");
 const xslots = @import("xslots.zig");
+const xshares = @import("xshares.zig");
 const Trace = @import("route_trace.zig").Trace;
 const none = @import("route_trace.zig").none;
 
-pub const Mode = enum { slots, belady, static, warm, lru1, twoq };
+pub const Mode = enum { slots, belady, static, warm, lru1, twoq, pool, heat };
 
 pub const Cfg = struct {
     quota: []const usize, // [L] slots; experts (all) is a resident layer
@@ -15,6 +16,7 @@ pub const Cfg = struct {
     mode: Mode = .slots,
     warm: usize = 256, // warm: decode tokens counted before the slots are frozen
     skip: usize = 0, // steps run but not counted (the cache warming)
+    seed: ?[]const f32 = null, // saved frequencies [L][E] (decayed counts): slots, pool, heat start from them
 };
 
 pub const Result = struct {
@@ -66,6 +68,7 @@ pub fn run(gpa: std.mem.Allocator, t: *const Trace, c: Cfg) !Result {
         .belady => belady(gpa, t, acc, c),
         .static, .warm => static(gpa, t, acc, c),
         .lru1, .twoq => @import("xsim_pol.zig").run(gpa, t, acc, c),
+        .pool, .heat => @import("xsim_pool.zig").run(gpa, t, acc, c),
     };
 }
 
@@ -96,6 +99,7 @@ fn slots(gpa: std.mem.Allocator, t: *const Trace, acc: []const Acc, c: Cfg) !Res
     for (q, c.quota) |*d, s| d.* = if (s >= t.experts) 0 else s;
     var s = try xslots.Slots.init(gpa, t.experts, q, c.o);
     defer s.deinit(gpa);
+    if (c.seed) |sd| seedSlots(&s, sd);
     const cpu = try gpa.alloc(u32, t.layers);
     defer gpa.free(cpu);
     const seen = try gpa.alloc(bool, t.layers);
@@ -112,6 +116,7 @@ fn slots(gpa: std.mem.Allocator, t: *const Trace, acc: []const Acc, c: Cfg) !Res
             if (step != 0) endStep(&r, &r0, t, c, cpu, seen);
             s.endToken();
             s.land();
+            if (c.o.rebal > 0 and s.token % c.o.rebal == 0) if (try xshares.rebalance(gpa, &s)) |f| gpa.free(f);
             s.beginToken();
             step = a.step;
         }
@@ -131,6 +136,23 @@ fn slots(gpa: std.mem.Allocator, t: *const Trace, acc: []const Acc, c: Cfg) !Res
     r.fills = s.fills;
     endStep(&r, &r0, t, c, cpu, seen);
     return counted(r, r0, c);
+}
+
+/// Each layer's slots hold its strongest saved entries; the counts start at them.
+fn seedSlots(s: *xslots.Slots, sd: []const f32) void {
+    const E = s.experts;
+    @memcpy(s.cnt, sd);
+    for (0..s.layers) |l| for (s.base[l]..s.base[l + 1]) |sl| {
+        var best: ?usize = null;
+        for (0..E) |e| {
+            const i = l * E + e;
+            if (s.slot_of[i] >= 0 or sd[i] <= 0) continue;
+            if (best == null or sd[i] > sd[best.?]) best = i;
+        }
+        const b = best orelse break;
+        s.owner[sl] = @intCast(b - l * E);
+        s.slot_of[b] = @intCast(sl);
+    };
 }
 
 /// MIN per layer: on a miss keep the q experts used again soonest (or bypass).
