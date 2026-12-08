@@ -54,9 +54,19 @@ pub const Bufs = struct {
         return .{ &b.streams, &b.normed, &b.rank, &b.gate, &b.x, &b.y, &b.inj, &b.raw, &b.z, &b.ga, &b.gb, &b.o, &b.pq, &b.pk, &b.pv, &b.pi, &b.logits, &b.sg, &b.su, &b.scale, &b.shy, &b.qkv, &b.rsel, &b.rw };
     }
 
+    /// [buffer, host]: buffers kept in another's VRAM, their uses never overlapping (normed
+    /// and gate live inside pre; raw from the GDN projections to the core, qkv inside it,
+    /// pq in attention layers only). ~96 KB a token less: longer chunks fit.
+    const aliases = [_][2]usize{ .{ 1, 7 }, .{ 3, 21 }, .{ 12, 7 } };
+
+    fn aliased(i: usize) bool {
+        for (aliases) |a| if (a[0] == i) return true;
+        return false;
+    }
+
     pub fn free(b: *Bufs, d: *Dev) void {
-        for (b.all()) |p| {
-            if (p.* != 0) d.gpu.freeDev(p.*);
+        for (b.all(), 0..) |p, i| {
+            if (p.* != 0 and !aliased(i)) d.gpu.freeDev(p.*);
             p.* = 0;
         }
         b.cap = 0;
@@ -66,8 +76,22 @@ pub const Bufs = struct {
         if (n <= b.cap) return;
         b.free(d);
         errdefer b.free(d); // a partial set: drop what was made
-        for (b.all(), sizes(c)) |p, sz| p.* = try d.gpu.allocF32(n * sz);
+        for (b.all(), allocSizes(c), 0..) |p, sz, i| {
+            if (!aliased(i)) p.* = try d.gpu.allocF32(n * sz);
+        }
+        const ps = b.all();
+        for (aliases) |a| ps[a[0]].* = ps[a[1]].*;
         b.cap = n;
+    }
+
+    /// Floats a token each buffer takes (0: aliased; hosts sized for their guests).
+    pub fn allocSizes(c: anytype) [24]usize {
+        var s = sizes(c);
+        for (aliases) |a| {
+            s[a[1]] = @max(s[a[1]], s[a[0]]);
+            s[a[0]] = 0;
+        }
+        return s;
     }
 
     /// Floats a token in each buffer.
@@ -439,7 +463,7 @@ fn chunkFor(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize
     const H = c.hidden_size;
     const I = c.moe_inter;
     var buf: usize = 0;
-    for (Bufs.sizes(c)) |sz| buf += 4 * sz;
+    for (Bufs.allocSizes(c)) |sz| buf += 4 * sz;
     // streamer work buffers and the GEMM's int8 inputs, a token
     const tok = buf + H + H / 16 + c.top_k * (9 * I + I / 16 + 4 * H + 16) + 2 * H * c.hc_count;
     const expert = 2 * I / 8 * (H / 128) * 384 + 2 * I * (H / 128) * 2 + H / 8 * (I / 128) * 512 + H * (I / 128) * 2;
