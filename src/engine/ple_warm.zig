@@ -1,7 +1,8 @@
 //! Prefill reads its PLE rows ahead on threads outside the pool. The table is far larger
 //! than RAM, so nearly every row misses the page cache, and madvise(WILLNEED) reads
 //! synchronously on a btrfs-compressed file. These threads touch the rows of the chunk
-//! being computed and the next one while the pool runs the layers before PLE.
+//! being computed and the next one while the pool runs the layers before PLE, and the
+//! embedding rows the next chunk starts with.
 const std = @import("std");
 const prio = @import("../gov/prio.zig");
 const ple = @import("ple.zig");
@@ -69,6 +70,13 @@ pub const Warm = struct {
                 w.io.futexWaitUncancelable(u32, &w.limit.raw, lim);
             }
             if (w.stopping.load(.acquire)) return;
+            // the token's embedding row too (the chunk's first step, on the step thread)
+            const e = w.m.embed;
+            if (w.tokens[i] < e.rows) {
+                const rb = e.rowBytes();
+                const row = e.data[w.tokens[i] * rb ..][0..rb];
+                std.mem.doNotOptimizeAway(row[0] ^ row[rb - 1]);
+            }
             var h: [ple.max_hist]u32 = undefined;
             const hist = ple.histAt(w.before[0..w.n_before], w.tokens, i, &h);
             for (w.m.layers) |*l| if (l.ple) |*p| {
