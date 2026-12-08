@@ -102,12 +102,17 @@ pub fn aloneOn(gpa: std.mem.Allocator, m: *const engine.Model, gpu: ?*Gpu, dev: 
     return s.generate(gpa, c.prompt, c.max, null, c.params);
 }
 
-/// The clients at once: none starts before all are queued.
+/// The clients at once: none starts before all are queued, admitted in order (the first
+/// prefills alone, so the next joins it: batches that do not hang on thread timing).
 pub fn runAll(s: *Scheduler, m: *const engine.Model, cs: []Client) !void {
     var ts: [8]std.Thread = undefined;
     s.hold.store(true, .release);
-    for (cs, 0..) |*c, i| ts[i] = try std.Thread.spawn(.{}, Client.run, .{ c, s, m });
-    while (s.waiting() < cs.len) std.Thread.yield() catch {};
+    s.pause(); // waits out a tick already running
+    s.unpause();
+    for (cs, 0..) |*c, i| {
+        ts[i] = try std.Thread.spawn(.{}, Client.run, .{ c, s, m });
+        while (s.waiting() < i + 1) std.Thread.yield() catch {};
+    }
     s.hold.store(false, .release);
     for (ts[0..cs.len]) |t| t.join();
 }
