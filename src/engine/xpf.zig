@@ -454,9 +454,19 @@ pub const XPf = struct {
     fn decide(x: *XPf, ix: usize, n: usize) void {
         const o = ix * x.E;
         const s = x.shape();
-        x.ranked[ix] = xcost.layerBest(x.rates(), s, x.hsc[o..][0..x.E], x.rank[o..][0..x.E], n, x.eg, x.pe, x.order).hot;
+        const c = x.rates();
+        const sc = x.hsc[o..][0..x.E];
+        const rk = x.rank[o..][0..x.E];
+        x.je[ix] = @intCast(x.ppl);
+        if (!x.skip) {
+            x.ranked[ix] = xcost.layerBest(c, s, sc, rk, n, x.eg, x.pe, x.order).hot;
+            return x.place(ix);
+        }
         const t: ?f64 = if (x.tr[ix] > 0) x.tr[ix] * @as(f64, @floatFromInt(n)) else null;
-        const j = if (!x.skip) x.ppl else if (x.early) |e| std.math.clamp(@as(usize, e), 1, x.ppl) else xcost.earlyPieces(x.cost, s, n, x.eg, x.pe, t);
+        const j = if (x.early) |e| std.math.clamp(@as(usize, e), 1, x.ppl) else xcost.earlyPieces(c, s, n, x.eg, x.pe, t);
+        var od: [1024]f32 = undefined; // the odds a token routes to each, by the chunk before
+        xcost.odds(x.last[o..][0..x.E], sc, n, x.k, od[0..x.E]);
+        x.ranked[ix] = xcost.skipBest(c, s, sc, od[0..x.E], rk, n, x.eg, x.pe, j, x.order, t).hot;
         x.je[ix] = @intCast(j);
         x.place(ix);
     }

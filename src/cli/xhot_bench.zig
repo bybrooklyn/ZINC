@@ -197,6 +197,8 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
     const sc = try a.alloc(u32, E);
     const pl = try a.alloc(u16, E); // skip: places
     const mp = try a.alloc(f32, E);
+    const pp = try a.alloc(f32, E); // this chunk's routing by place
+    const od = try a.alloc(f32, E); // odds from the chunk before
     for ([_]f64{ base.trunk_us, 3.8 }, 0..) |tu, pass| {
         if (pass == 1 and tu == base.trunk_us) break;
         var c = base;
@@ -208,6 +210,7 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
             var t = [4]f64{ 0, 0, 0, 0 };
             var routed: f64 = 0;
             var hot: usize = 0;
+            var hot_s: usize = 0;
             var nw: usize = 0;
             const step = n * tb.k;
             var w: usize = 0;
@@ -237,11 +240,19 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
                         t[2] += xc.layerMs(c, s, mr, n, ea, xc.runsOf(ar, ea, 32));
                         hot += 1;
                     } else t[2] += xc.layerMs(c, s, m, n, ea, (ea + 31) / 32);
-                    const early = @min(ea, 32 * xc.earlyPieces(c, s, n, ea, 32, null));
-                    if (lh) xhot.split(ar, early, ea, pl) else for (pl, 0..) |*v, e| v.* = @intCast(e);
-                    for (mp, pl) |*v, e| v.* = m[e];
-                    const rs = xc.runsSkip(pl, mp, early, ea, 32);
-                    t[3] += xc.layerSkipMs(c, s, mp, n, ea, early, 32, rs[0], rs[1]);
+                    // skip: the order from the chunk before's odds, scored on this chunk's routing
+                    const je = xc.earlyPieces(c, s, n, ea, 32, null);
+                    const early = @min(ea, 32 * je);
+                    xc.odds(prev[l * E ..][0..E], asc[l * E ..][0..E], n, tb.k, od);
+                    const sh = xc.skipBest(c, s, asc[l * E ..][0..E], od, ar, n, ea, 32, je, .auto, null).hot;
+                    if (sh) xhot.split(ar, early, ea, pl) else for (pl, 0..) |*v, e| v.* = @intCast(e);
+                    for (mp, pp, pl) |*v, *q, e| {
+                        v.* = m[e];
+                        q.* = if (m[e] > 0) 1 else 0;
+                    }
+                    const rs = xc.runsSkip(pl, pp, early, ea, 32);
+                    t[3] += xc.layerSkipMs(c, s, mp, pp, n, ea, early, 32, rs[0], rs[1], null);
+                    hot_s += @intFromBool(sh);
                     for (cw) |v| routed += @floatFromInt(@intFromBool(v > 0));
                     @memcpy(prev[l * E ..][0..E], cw);
                 }
@@ -253,7 +264,7 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
             }
             const f: f64 = @floatFromInt(nw);
             const fl = f * @as(f64, @floatFromInt(L));
-            try out.print("  {d:>5}  {d:>3} {d:>7.1}   {d:>3} {d:>7.1} ({d:>5.1}%)   {d:>7.1} ({d:>5.1}%, {d:.0}% of layers hottest first)   {d:>7.1} ({d:>5.1}%)   {d:.0}%\n", .{ n, eu, t[0] / f, ep, t[1] / f, 100 * (t[0] - t[1]) / t[0], t[2] / f, 100 * (t[0] - t[2]) / t[0], 100 * @as(f64, @floatFromInt(hot)) / fl, t[3] / f, 100 * (t[0] - t[3]) / t[0], 100 * routed / fl / @as(f64, @floatFromInt(E)) });
+            try out.print("  {d:>5}  {d:>3} {d:>7.1}   {d:>3} {d:>7.1} ({d:>5.1}%)   {d:>7.1} ({d:>5.1}%, {d:.0}% of layers hottest first)   {d:>7.1} ({d:>5.1}%, {d:.0}% hottest first)   {d:.0}%\n", .{ n, eu, t[0] / f, ep, t[1] / f, 100 * (t[0] - t[1]) / t[0], t[2] / f, 100 * (t[0] - t[2]) / t[0], 100 * @as(f64, @floatFromInt(hot)) / fl, t[3] / f, 100 * (t[0] - t[3]) / t[0], 100 * @as(f64, @floatFromInt(hot_s)) / fl, 100 * routed / fl / @as(f64, @floatFromInt(E)) });
         }
     }
     try out.writeAll("(every layer as a GDN layer; attention layers hide more of the copy)\n");

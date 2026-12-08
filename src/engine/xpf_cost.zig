@@ -3,6 +3,7 @@
 //! expert kernels beside the CPU's share. Layer = max(copy, trunk + max(gpu, cpu)).
 //! Rates at 8 of 256 2048x512 experts (3070 Ti, 9700X at 8 threads; docs/33), scaled.
 const std = @import("std");
+const xhot = @import("xhot.zig");
 
 pub const Cost = struct {
     copy_gbs: f64 = 26, // pinned RAM -> VRAM
@@ -82,10 +83,11 @@ fn gap(c: Cost, s: Shape, n: usize, ppl: usize, trunk_ms: ?f64) f64 {
     return (trunk_ms orelse (c.trunk_us * nf + c.late_us) / 1e3) + tail;
 }
 
-/// ms for a layer of n tokens with skip: shares m by place (0: not routed this chunk), the
-/// first `early` places copied whatever the routing (runs_e copy runs), the routed late ones in
-/// runs_l. The copy stream, or the gap (earlyPieces) then the late copies or the kernels.
-pub fn layerSkipMs(c: Cost, s: Shape, m: []const f32, n: usize, eg: usize, early: usize, pe: usize, runs_e: usize, runs_l: usize) f64 {
+/// ms for a layer of n tokens with skip: shares m and routing odds pr by place (1 or 0 when
+/// known), the first `early` places copied whatever the routing (runs_e copy runs), the
+/// routed late ones in runs_l. The copy stream, or the gap (earlyPieces) then the late copies
+/// or the kernels.
+pub fn layerSkipMs(c: Cost, s: Shape, m: []const f32, pr: []const f32, n: usize, eg: usize, early: usize, pe: usize, runs_e: f64, runs_l: f64, trunk_ms: ?f64) f64 {
     const nf: f64 = @floatFromInt(n);
     const slots = nf * @as(f64, @floatFromInt(s.k));
     const xb: f64 = @floatFromInt(s.expert_bytes);
@@ -97,26 +99,64 @@ pub fn layerSkipMs(c: Cost, s: Shape, m: []const f32, n: usize, eg: usize, early
         const sl = slots * p;
         if (i < eg) {
             hot += p;
-            if (i >= early and p > 0) late += 1;
+            if (i >= early) late += pr[i];
         } else cpu += @max(sl * c.slot_us * s.work, read * (1 - @exp(-sl))); // as layerMs
     }
     if (eg < s.E) cpu += c.trip_us * nf * s.work;
     const gpu = c.gpu_us * nf * s.work * hot;
-    const cl = (late * xb / c.copy_gbs + c.run_us * @as(f64, @floatFromInt(runs_l)) * 1e3) / 1e6;
-    const copy = (@as(f64, @floatFromInt(early)) * xb / c.copy_gbs + c.run_us * @as(f64, @floatFromInt(runs_e)) * 1e3) / 1e6 + cl;
-    return @max(copy, gap(c, s, n, (eg + pe - 1) / pe, null) + @max(cl, @max(gpu, cpu) / 1e3));
+    const cl = (late * xb / c.copy_gbs + c.run_us * runs_l * 1e3) / 1e6;
+    const copy = (@as(f64, @floatFromInt(early)) * xb / c.copy_gbs + c.run_us * runs_e * 1e3) / 1e6 + cl;
+    return @max(copy, gap(c, s, n, (eg + pe - 1) / pe, trunk_ms) + @max(cl, @max(gpu, cpu) / 1e3));
 }
 
-/// Copy runs with skip, early and late, places ids with shares m (0: unrouted, not copied
-/// if late).
-pub fn runsSkip(ids: []const u16, m: []const f32, early: usize, eg: usize, pe: usize) [2]usize {
-    var r = [2]usize{ 0, 0 };
+/// Copy runs with skip, early and late (expected), places ids with routing odds pr.
+pub fn runsSkip(ids: []const u16, pr: []const f32, early: usize, eg: usize, pe: usize) [2]f64 {
+    var r = [2]f64{ 0, 0 };
     for (0..eg) |p| {
-        if (p >= early and m[p] == 0) continue;
-        const on = p % pe != 0 and ids[p] == ids[p - 1] + 1 and (p - 1 < early or m[p - 1] > 0);
-        if (!on) r[@intFromBool(p >= early)] += 1;
+        const adj = p % pe != 0 and ids[p] == ids[p - 1] + 1;
+        const on: f64 = if (!adj) 0 else if (p - 1 < early) 1 else pr[p - 1];
+        if (p < early) r[0] += 1 - on else r[1] += pr[p] * (1 - on);
     }
     return r;
+}
+
+/// The odds some token of n routes to each expert: from the chunk before's counts cnt (a
+/// half added to each), else from shares sc.
+pub fn odds(cnt: []const u32, sc: []const f32, n: usize, k: usize, out: []f32) void {
+    var tot: f64 = 0;
+    for (cnt) |v| tot += @floatFromInt(v);
+    const nk: f64 = @floatFromInt(n * k);
+    const h = 0.5 * @as(f64, @floatFromInt(cnt.len));
+    for (out, cnt, sc) |*o, v, q| {
+        const l = if (tot > 0) nk * (@as(f64, @floatFromInt(v)) + 0.5) / (tot + h) else nk * q;
+        o.* = @floatCast(1 - @exp(-l));
+    }
+}
+
+/// With skip, a layer's order at je early pieces: shares sc and odds pr by id; hottest first
+/// (rank) puts the likeliest routed early and the unlikeliest late. ms modelled; ties id.
+pub fn skipBest(c: Cost, s: Shape, sc: []const f32, pr: []const f32, rank: []const u16, n: usize, eg: usize, pe: usize, je: usize, o: Order, trunk_ms: ?f64) Choice {
+    const early = @min(eg, je * pe);
+    var best: Choice = .{ .ms = std.math.inf(f64), .hot = false };
+    for ([_]bool{ false, true }) |hot| {
+        if ((hot and o == .id) or (!hot and o == .hot)) continue;
+        var ids: [1024]u16 = undefined;
+        var m: [1024]f32 = undefined;
+        var p: [1024]f32 = undefined;
+        if (hot) {
+            xhot.split(rank, early, eg, ids[0..s.E]);
+        } else for (ids[0..s.E], 0..) |*v, e| {
+            v.* = @intCast(e);
+        }
+        for (ids[0..s.E], m[0..s.E], p[0..s.E]) |e, *a, *b| {
+            a.* = sc[e];
+            b.* = pr[e];
+        }
+        const rs = runsSkip(ids[0..s.E], p[0..s.E], early, eg, pe);
+        const t = layerSkipMs(c, s, m[0..s.E], p[0..s.E], n, eg, early, pe, rs[0], rs[1], trunk_ms);
+        if (t < best.ms * (1 - 1e-9)) best = .{ .ms = t, .hot = hot };
+    }
+    return best;
 }
 
 /// The model's us for the CPU's kernels over experts `ids` with slots start[e + 1] - start[e]
@@ -227,12 +267,27 @@ test "skip: early pieces cover the trunk; the late copies pay where experts go u
     const all = layerMs(.{}, s, &m, 512, 256, 8);
     var id: [256]u16 = undefined;
     for (&id, 0..) |*v, e| v.* = @intCast(e);
-    const rs = runsSkip(&id, &m, 64, 256, 32);
-    try std.testing.expectEqual(@as(usize, 2), rs[0]);
-    try std.testing.expectEqual(@as(usize, 66), rs[1]); // after each gap, and at pieces
-    const sk = layerSkipMs(.{}, s, &m, 512, 256, 64, 32, rs[0], rs[1]);
+    var pr: [256]f32 = undefined;
+    for (&pr, m) |*o, p| o.* = if (p > 0) 1 else 0;
+    const rs = runsSkip(&id, &pr, 64, 256, 32);
+    try std.testing.expectEqual(@as(f64, 2), rs[0]);
+    try std.testing.expectEqual(@as(f64, 66), rs[1]); // after each gap, and at pieces
+    const sk = layerSkipMs(.{}, s, &m, &pr, 512, 256, 64, 32, rs[0], rs[1], null);
     try std.testing.expect(sk < 0.8 * all);
-    try std.testing.expectApproxEqAbs(all, layerSkipMs(.{}, s, &m, 512, 256, 256, 32, 8, 0), 1e-9);
+    try std.testing.expectApproxEqAbs(all, layerSkipMs(.{}, s, &m, &pr, 512, 256, 256, 32, 8, 0, null), 1e-9);
+    // half unrouted at random ids, known from the chunk before: hottest first puts them
+    // late, id order copies half its early pieces for nothing
+    var r = std.Random.DefaultPrng.init(2);
+    var rank = id;
+    r.random().shuffle(u16, &rank);
+    var cnt: [256]u32 = undefined;
+    for (rank, 0..) |e, i| cnt[e] = if (i >= 128) 0 else 32; // half unrouted
+    var od: [256]f32 = undefined;
+    odds(&cnt, &m, 512, 8, &od);
+    try std.testing.expect(od[rank[0]] > 0.999 and od[rank[255]] < 0.5);
+    for (&m, cnt) |*p, v| p.* = @as(f32, @floatFromInt(v)) / 4096;
+    try std.testing.expect(skipBest(.{}, s, &m, &od, &rank, 512, 256, 32, 2, .auto, null).hot);
+    try std.testing.expect(!skipBest(.{}, s, &m, &od, &id, 512, 256, 32, 2, .auto, null).hot); // (no ranking: a tie)
 }
 
 /// Shares in `rank` order from counts, `trust` of them and the rest uniform (all uniform
