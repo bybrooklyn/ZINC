@@ -202,9 +202,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     settings.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/{s}/cache", .{ home, config.dataDirName(io, home) }), .variant = variant };
     settings.conv = try conv_setup.store(io, arena, gpa, home, variant, conv_gb);
     settings.gpu = gpu;
+    // adaptive VRAM (docs/26 §11): a cache with no slots yet still made, to grow later
+    const adapt_on = gpu != null and !(if (std.c.getenv("ZINC_VRAM_ADAPT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false);
+    engine.xcache.keep_empty = adapt_on;
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     settings.dev = dev;
+    const adapt = if (adapt_on) startAdapt(gpa, dev, &model) else null;
+    defer if (adapt) |a| {
+        hal.oom_hook = null;
+        a.destroy();
+    };
     sp.mark("devstep");
     if (ascii_output) {
         const allowed = try tok.asciiOutputIds(arena, model.cfg.vocab_size, model.cfg.eos_token_id);
@@ -246,7 +254,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var sessions = try slots.Slots.init(gpa, &model, settings, n_sessions, budget);
     defer sessions.deinit();
     // the memory governor (docs/26 §5.1); ZINC_GOV=0: off
-    var g = governor(arena, io, &model, &sessions, gpu != null);
+    var g = governor(arena, io, &model, &sessions, gpu != null, adapt);
     defer g.deinit();
     const gov_off = if (std.c.getenv("ZINC_GOV")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     if (!gov_off) g.start();
@@ -425,7 +433,19 @@ fn countMcp(reg: *const tools.tool.Registry) usize {
 }
 
 /// The memory governor over the PLE row caches, the slots and the experts if locked or floored.
-fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions: *slots.Slots, has_gpu: bool) gov.Governor {
+/// The adapter over the device step's expert cache (null: no cache, or it failed).
+fn startAdapt(gpa: std.mem.Allocator, dev: ?*engine.devstep.Dev, model: *const engine.Model) ?*engine.xadapt.Adapt {
+    const x = (dev orelse return null).xc orelse return null;
+    var nres: usize = 0;
+    while (nres < x.layers and x.resident(nres)) nres += 1;
+    const a = engine.xadapt.Adapt.create(gpa, x, model, nres, .{ .headroom = engine.placement.headroom }) catch return null;
+    a.setCap(vram_cap);
+    engine.xadapt.active = a;
+    hal.oom_hook = engine.xadapt.oomHook;
+    return a;
+}
+
+fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions: *slots.Slots, has_gpu: bool, adapt: ?*engine.xadapt.Adapt) gov.Governor {
     var caches: std.ArrayList(*ple.RowCache) = .empty;
     for (model.layers) |*l| if (l.ple) |*p| if (ple.cacheOf(p)) |c| {
         if (std.mem.indexOfScalar(*ple.RowCache, caches.items, c) == null) caches.append(arena, c) catch {};
@@ -450,6 +470,7 @@ fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions
         .floor = load.floor_bytes,
         .vram_free = if (has_gpu) S.vram else null,
         .vram_keep = engine.placement.headroom + (300 << 20),
+        .vram_adapt = if (adapt) |a| a.hook() else null,
     });
 }
 

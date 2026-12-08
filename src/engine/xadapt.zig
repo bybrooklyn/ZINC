@@ -30,6 +30,8 @@ const MiB = 1 << 20;
 /// The adapter the OOM hook shrinks (serve has one).
 pub var active: ?*Adapt = null;
 
+pub const Report = struct { budget_mb: ?u64, held_mb: u64, free_mb: u64, cache_mb: u64, slab_mb: u64, slots_a_layer: usize, resident_layers: usize, filling_layer: ?usize, grows: u64, shrinks: u64, oom_retries: u64, layers_published: u64, layers_dropped: u64, last_shrink_ms: f64, max_shrink_ms: f64, last_freed_mb: u64, decided: struct { grows: u64, shrinks: u64 } };
+
 pub const Stats = struct { grows: u64 = 0, shrinks: u64 = 0, oom: u64 = 0, last_shrink_us: u64 = 0, max_shrink_us: u64 = 0, last_freed: u64 = 0, published: u64 = 0, dropped: u64 = 0 };
 
 pub const Adapt = struct {
@@ -239,16 +241,34 @@ pub const Adapt = struct {
         return a.work(true);
     }
 
-    /// For /health and /zinc/stats.
-    pub fn json(a: *Adapt, alloc: std.mem.Allocator) ![]u8 {
+    /// The current VRAM plan and counts, for /health and /zinc/stats (racy reads: a report).
+    pub fn report(a: *const Adapt) Report {
         const b = a.budget.load(.monotonic);
         const x = a.x;
-        const s = a.st; // (racy reads of counters: fine for a report)
-        return std.fmt.allocPrint(alloc, "{{\"budget_mb\":{d},\"held_mb\":{d},\"free_mb\":{d},\"cache_mb\":{d},\"slab_mb\":{d},\"slots_a_layer\":{d},\"resident_layers\":{d},\"filling_layer\":{d},\"grows\":{d},\"shrinks\":{d},\"oom_retries\":{d},\"layers_published\":{d},\"layers_dropped\":{d},\"last_shrink_ms\":{d:.1},\"max_shrink_ms\":{d:.1},\"last_freed_mb\":{d},\"decided_grows\":{d},\"decided_shrinks\":{d}}}", .{
-            if (b == none) -1 else @as(i64, @intCast(b / MiB)), a.held.load(.monotonic) / MiB,                       a.free.load(.monotonic) / MiB,                   x.region.bytes() / MiB, x.region.slab / MiB, x.quota,
-            a.nres,                                             if (a.stage) |st| @as(i64, @intCast(st.li)) else -1, s.grows,                                         s.shrinks,              s.oom,               s.published,
-            s.dropped,                                          @as(f64, @floatFromInt(s.last_shrink_us)) / 1000,    @as(f64, @floatFromInt(s.max_shrink_us)) / 1000, s.last_freed / MiB,     a.ctl.grows,         a.ctl.shrinks,
-        });
+        const s = a.st;
+        return .{
+            .budget_mb = if (b == none) null else b / MiB,
+            .held_mb = a.held.load(.monotonic) / MiB,
+            .free_mb = a.free.load(.monotonic) / MiB,
+            .cache_mb = x.region.bytes() / MiB,
+            .slab_mb = x.region.slab / MiB,
+            .slots_a_layer = x.quota,
+            .resident_layers = a.nres,
+            .filling_layer = if (a.stage) |st| st.li else null,
+            .grows = s.grows,
+            .shrinks = s.shrinks,
+            .oom_retries = s.oom,
+            .layers_published = s.published,
+            .layers_dropped = s.dropped,
+            .last_shrink_ms = @as(f64, @floatFromInt(s.last_shrink_us)) / 1000,
+            .max_shrink_ms = @as(f64, @floatFromInt(s.max_shrink_us)) / 1000,
+            .last_freed_mb = s.last_freed / MiB,
+            .decided = .{ .grows = a.ctl.grows, .shrinks = a.ctl.shrinks },
+        };
+    }
+
+    pub fn json(a: *const Adapt, alloc: std.mem.Allocator) ![]u8 {
+        return std.json.Stringify.valueAlloc(alloc, a.report(), .{});
     }
 
     fn jsonHook(ctx: *anyopaque, alloc: std.mem.Allocator) anyerror![]u8 {

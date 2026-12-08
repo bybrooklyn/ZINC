@@ -13,6 +13,7 @@ pub const Engine = struct {
     context_limit: usize = 0,
     experts: []const u8 = "", // locked, cgroup (a floor), ram (copied), mapped, none; "" unknown
     expert_cache: ?Cache = null,
+    vram_plan: ?@import("../engine/xadapt.zig").Report = null, // adaptive VRAM
 };
 
 pub const Cache = struct { hits: u64, lookups: u64, fills: u64 };
@@ -180,6 +181,7 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
                 .fills = c.fills,
                 .hit_rate = if (c.lookups > 0) @as(f64, @floatFromInt(c.hits)) / @as(f64, @floatFromInt(c.lookups)) else null,
             }) else null,
+            .vram_plan = eng.vram_plan,
             .last = timing,
         },
     }, .{ .emit_null_optional_fields = false });

@@ -942,6 +942,7 @@ fn engineStats(cfg: ServerConfig) zstats.Engine {
             .fills = @atomicLoad(u64, &xc.s.fills, .monotonic),
         };
     };
+    if (engine.xadapt.active) |a| e.vram_plan = a.report();
     return e;
 }
 
