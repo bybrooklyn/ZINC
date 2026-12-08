@@ -1,6 +1,7 @@
 //! batch_dev.zig on the tiny model: batched streams match each stream decoded alone.
 const std = @import("std");
 const testing = std.testing;
+const gdn_round = @import("gdn_round.zig");
 const Gpu = @import("gpu.zig").Gpu;
 const offload = @import("offload.zig");
 const model_zig = @import("model.zig");
@@ -116,7 +117,9 @@ test "batched speculative rounds: drafts kept or cut per stream give each stream
     const V = m.cfg.vocab_size;
     const T = 40;
     const P = prompts.len;
-    for ([_]bool{ false, true }) |ga| {
+    defer gdn_round.snap = null;
+    for ([_]bool{ false, true }) |old| for ([_]bool{ false, true }) |ga| {
+        gdn_round.snap = old;
         devstep.gpu_attn = ga;
         var want: [P][T + 8]u32 = undefined;
         for (prompts, &want) |p, *w| try alone(gpa, &m, gpu, dev, p, w);
@@ -186,7 +189,7 @@ test "batched speculative rounds: drafts kept or cut per stream give each stream
         for (&got) |g| try testing.expect(g.items.len >= T);
         for (&sts) |*st| try bd.detach(st);
         try testing.expect(bd.steps > 0);
-    }
+    };
     try testing.expect(!gpu.failed);
 }
 

@@ -14,6 +14,8 @@ const GdnDev = devstep.GdnDev;
 const attn_dev = @import("attn_dev.zig");
 const AttnDev = attn_dev.AttnDev;
 const verify_dev = @import("verify_dev.zig");
+const gdn_round = @import("gdn_round.zig");
+const gdn_tree = @import("gdn_tree.zig");
 const batch = @import("batch.zig");
 const Ptr = hal.DevPtr;
 
@@ -39,6 +41,7 @@ pub const Slot = struct {
     o: usize = 0, // first row
     len: usize = 0,
     ga: ?*AttnDev = null, // its mirror, when the round runs attention there
+    gtree: bool = false, // the round's GDN ran without copies (gdn_tree)
 };
 
 /// A GDN layer's projections for a round's rows (keep reruns from them).
@@ -105,7 +108,7 @@ pub const BatchDev = struct {
     }
 
     fn freeSaves(b: *BatchDev, s: *Slot) void {
-        for (s.gsave) |g| if (g) |x| b.d.gpu.freeDev(x.s);
+        for (s.gsave) |g| if (g) |x| if (x.s != 0) b.d.gpu.freeDev(x.s);
         b.gpa.free(s.gsave);
         s.gsave = &.{};
         if (s.arena) |*a| a.deinit();
@@ -343,17 +346,11 @@ pub const BatchDev = struct {
     fn makeSaves(b: *BatchDev, m: *const Model, s: *Slot, n: usize) !void {
         const st = s.st.?;
         if (s.gsave.len == 0) {
-            var need: u64 = 0;
-            for (b.d.gdn) |g| need += if (g != null) (b.slen + b.hlen) * 4 else 0;
-            if (!b.room(need)) return error.OutOfMemory;
             s.gsave = try b.gpa.alloc(?verify_dev.GdnSave, st.layers.len);
-            @memset(s.gsave, null);
-            errdefer b.freeSaves(s);
-            for (st.layers, s.gsave) |ls, *g| if (ls.gdn != null) {
-                const p = try b.d.gpu.allocF32(b.slen + b.hlen);
-                g.* = .{ .s = p, .hist = Dev.off(p, b.slen), .raw = 0, .z = 0, .a = 0, .b = 0 };
-            };
+            for (st.layers, s.gsave) |ls, *g| g.* = if (ls.gdn != null) .{ .raw = 0, .z = 0, .a = 0, .b = 0 } else null;
         }
+        // state copies (ZINC_GDN_SNAP) or the pass's scratch: made now if a round needs them
+        if (gdn_round.old() or gdn_tree.scratchFloats(&m.cfg) > 0) try b.stateSaves(s);
         s.scap = 0; // nothing held until the new copies are made
         if (s.arena) |*a| a.deinit();
         s.arena = .init(b.gpa);
@@ -364,8 +361,21 @@ pub const BatchDev = struct {
             at.* = if (ls.attn) |as| .{ .tails = try a.alloc(f32, n * as.tail.len) } else null;
             p.* = if (ls.ple) |ps| .{ .hist = try a.alloc(u32, ps.hist.len), .ring = try a.alloc(f32, ps.ring.len), .nodes = try a.alloc(f32, n * st.streams.len) } else null;
         }
-        _ = m;
         s.scap = n;
+    }
+
+    /// s's state-sized buffers (GDN state and history a layer), made once if VRAM allows.
+    pub fn stateSaves(b: *BatchDev, s: *Slot) !void {
+        var need: u64 = 0;
+        for (s.gsave) |g| need += if (g != null and g.?.s == 0) (b.slen + b.hlen) * 4 else 0;
+        if (need == 0) return;
+        if (!b.room(need)) return error.OutOfMemory;
+        try b.d.gpu.segEnd(); // allocations sync the stream
+        for (s.gsave) |*g| if (g.*) |*x| if (x.s == 0) {
+            const p = try b.d.gpu.allocF32(b.slen + b.hlen);
+            x.s = p;
+            x.hist = Dev.off(p, b.slen);
+        };
     }
 
     /// Round buffers for n rows.
@@ -419,7 +429,7 @@ pub const BatchDev = struct {
         const s = b.find(st).?;
         std.debug.assert(s.len > 1 and n >= 1 and n <= s.len);
         const d = b.d;
-        var v: verify_dev.Verify = .{ .arena = undefined, .cap = s.scap, .gdn = s.gsave, .attn = s.asave, .ple = s.psave, .p0 = s.p0, .n = s.len, .n_segs = 1, .seg_off = .{ 0, 0 }, .seg_len = .{ s.len, 0 }, .landed = s.ga == null };
+        var v: verify_dev.Verify = .{ .arena = undefined, .cap = s.scap, .gdn = s.gsave, .attn = s.asave, .ple = s.psave, .p0 = s.p0, .n = s.len, .n_segs = 1, .seg_off = .{ 0, 0 }, .seg_len = .{ s.len, 0 }, .landed = s.ga == null, .tree = if (s.gtree) 0 else null };
         const vf = d.vf;
         const ad = d.ad;
         const gdn = d.gdn;
