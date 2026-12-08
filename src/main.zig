@@ -15,6 +15,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn run(init: std.process.Init) !u8 {
+    zinc.child.dieWithParent(); // started by another zn (sys/child.zig)
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const io = init.io;

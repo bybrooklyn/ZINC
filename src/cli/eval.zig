@@ -221,7 +221,8 @@ const Local = struct {
         defer log.close(io);
         try out.print("zn eval: starting zn serve on port {d} (log {s}/serve.log)\n", .{ port, dir });
         try out.flush();
-        var s: Local = .{ .child = try std.process.spawn(io, .{ .argv = argv.items, .stdin = .ignore, .stdout = .{ .file = log }, .stderr = .{ .file = log } }), .port = port };
+        var cenv = try @import("../sys/child.zig").environ(a); // it dies with us, even on a SIGKILL
+        var s: Local = .{ .child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &cenv, .stdin = .ignore, .stdout = .{ .file = log }, .stderr = .{ .file = log } }), .port = port };
         // the real model takes minutes to load
         var i: usize = 0;
         while (running.probe(a, port) == null) : (i += 1) {

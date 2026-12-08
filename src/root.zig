@@ -1,5 +1,6 @@
 pub const config = @import("config.zig");
 pub const shutdown = @import("sys/shutdown.zig");
+pub const child = @import("sys/child.zig");
 pub const cgroup = @import("sys/cgroup.zig");
 pub const resid = @import("sys/resid.zig");
 pub const scope = @import("sys/scope.zig");
