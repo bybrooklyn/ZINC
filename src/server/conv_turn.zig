@@ -321,10 +321,20 @@ fn plain(fd: std.c.fd_t, status: []const u8, msg: []const u8) void {
 
 /// Answer a messages or regenerate request on `fd` (the caller holds the model).
 pub fn serve(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, kind: Kind, id: []const u8) void {
-    serveOr(gpa, cfg, req, fd, kind, id) catch |e| plain(fd, "500 Internal Server Error", @errorName(e));
+    var sent = false;
+    serveOr(gpa, cfg, req, fd, kind, id, &sent) catch |e| fail(fd, sent, e);
 }
 
-fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, kind: Kind, id: []const u8) !void {
+/// An error out of serveOr: a plain 500 before the SSE headers went out, an SSE error
+/// and the end of the stream after (a second status line would corrupt it).
+pub fn fail(fd: std.c.fd_t, headers_sent: bool, e: anyerror) void {
+    if (!headers_sent) return plain(fd, "500 Internal Server Error", @errorName(e));
+    var buf: [256]u8 = undefined;
+    const ev = std.fmt.bufPrint(&buf, "data: {{\"error\":{{\"message\":\"{s}\"}}}}\n\ndata: [DONE]\n\n", .{@errorName(e)}) catch return;
+    http.writeAll(fd, ev) catch {};
+}
+
+fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: std.c.fd_t, kind: Kind, id: []const u8, sent: *bool) !void {
     const store = cfg.conv_store orelse return plain(fd, "503 Service Unavailable", "no conversation store");
     if (cfg.tokenizer == null or (cfg.slots == null and cfg.loaded_model == null)) return plain(fd, "503 Service Unavailable", "no model loaded");
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -359,6 +369,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
 
     var sink: Sink = .{ .fd = fd };
     sink.send(http.sse_headers);
+    sent.* = true;
     sink.live = b;
     const reply_id = try cs.newId(a, cfg.io.?, 'm');
     sink.zinc(a, .{ .type = "start", .conversation = id, .user = user_id, .assistant = reply_id });

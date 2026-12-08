@@ -132,6 +132,7 @@ const Stream = struct {
         }
         if (s.status != 200) return s.r.fail("{s}", .{errorText(s.a, pending.items) orelse "the server refused the request"});
         if (!s.head) return s.r.fail("the server closed the connection", .{});
+        return s.r.fail("the stream ended before [DONE]: the server dropped the reply", .{});
     }
 
     /// One SSE event; true at [DONE].
@@ -223,4 +224,28 @@ test "the request carries the settings and the conversation" {
     try std.testing.expectEqual(@as(i64, 5), v.object.get("top_k").?.integer);
     try std.testing.expectEqualStrings("hi", v.object.get("messages").?.array.items[0].object.get("content").?.string);
     try std.testing.expectEqualStrings("Bad", errorText(a, "{\"error\":{\"message\":\"Bad\"}}").?);
+}
+
+test "a stream that drops before [DONE] is an error" {
+    const gpa = std.testing.allocator;
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[0]);
+    const sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+    try std.testing.expectEqual(@as(isize, sse.len), std.c.write(fds[1], sse, sse.len));
+    _ = std.c.close(fds[1]);
+    const T = struct {
+        fn no(_: *anyopaque) bool {
+            return false;
+        }
+        fn put(_: *anyopaque, _: []const u8) anyerror!void {}
+    };
+    var dummy: u8 = 0;
+    var r: Remote = .{ .gpa = gpa, .port = 1 };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var s: Stream = .{ .r = &r, .sink = .{ .ctx = &dummy, .thinking = T.put, .text = T.put, .stop = T.no }, .a = arena.allocator() };
+    defer s.out.deinit(gpa);
+    try std.testing.expectError(error.Server, s.run(fds[0]));
+    try std.testing.expect(std.mem.indexOf(u8, r.err_msg, "before [DONE]") != null);
 }

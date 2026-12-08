@@ -213,7 +213,7 @@ const Gen = struct {
         try live.dec.feed(live.filt.rest(), &live, Live.onEvent);
         try live.dec.flush(&live, Live.onEvent);
         if (live.filt.hit != null or live.stopped) live.calls.clearRetainingCapacity(); // a stop string ends the turn
-        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated, .reused = lm.reused_tokens, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
+        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated or live.dec.cut_tool, .stop = live.filt.hit, .reused = lm.reused_tokens, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
     }
 };
 
@@ -271,7 +271,9 @@ pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
         conv = c.string;
     };
     const gp = http.parseGenParams(alloc, body, cfg.max_tokens, cfg.default_sample);
-    var out: Out = .{ .alloc = alloc, .fd = fd, .stream = stream, .usage = gp.include_usage, .timings = gp.include_usage or gp.timings_per_token, .raw = gp.raw_reasoning };
+    http.startChunks();
+    const zinc_events = parsed.value == .object and if (parsed.value.object.get("zinc_tools")) |z| z == .bool and z.bool else false;
+    var out: Out = .{ .zinc_events = zinc_events, .alloc = alloc, .fd = fd, .stream = stream, .usage = gp.include_usage, .timings = gp.include_usage or gp.timings_per_token, .raw = gp.raw_reasoning };
     // headers go out with the first event: a request refused before that gets its 4xx
     var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, out.headers);
     defer o.deinit();
@@ -299,7 +301,7 @@ fn timingsOf(r: *const loop.Outcome) Timings {
     return t;
 }
 
-const chunk_head = "data: {\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ http.model_id ++ "\",\"choices\":[{\"index\":0,\"delta\":";
+const choice_open = "\"choices\":[{\"index\":0,\"delta\":";
 
 /// The HTTP side of the sink.
 const Out = struct {
@@ -312,17 +314,22 @@ const Out = struct {
     raw: bool = false, // reasoning_format "none": reasoning inline as <think>...</think>
     think_open: bool = false,
     headers: bool = false,
+    zinc_events: bool = false,
 
     fn head(o: *Out) !void {
         if (o.headers or !o.stream) return;
         o.headers = true;
         try http.writeAll(o.fd, http.sse_headers);
+        const role = try http.roleChunk(o.alloc, "}\n\n");
+        defer o.alloc.free(role);
+        try http.writeAll(o.fd, role);
     }
 
     fn text(o: *Out, field: []const u8, s: []const u8) !void {
         var b: std.ArrayList(u8) = .empty;
         defer b.deinit(o.alloc);
-        try b.appendSlice(o.alloc, chunk_head);
+        try b.appendSlice(o.alloc, http.chunkHead());
+        try b.appendSlice(o.alloc, choice_open);
         try b.print(o.alloc, "{{\"{s}\":\"", .{field});
         try http.appendJsonEscaped(o.alloc, &b, s);
         try b.appendSlice(o.alloc, "\"},\"finish_reason\":null}]}\n\n");
@@ -356,11 +363,13 @@ const Out = struct {
                 try o.closeThink();
                 return o.text("content", s);
             },
-            .zinc => |z| try b.print(o.alloc, "event: zinc\ndata: {s}\n\n", .{z}),
+            // zinc's extension: only for a client that sent "zinc_tools": true
+            .zinc => |z| if (o.zinc_events) try b.print(o.alloc, "event: zinc\ndata: {s}\n\n", .{z}) else return,
             .step => return,
             .client_call => |c| {
                 try o.closeThink();
-                try b.appendSlice(o.alloc, chunk_head);
+                try b.appendSlice(o.alloc, http.chunkHead());
+                try b.appendSlice(o.alloc, choice_open);
                 try b.print(o.alloc, "{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_zinc_{x}_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"", .{ o.calls, http.freshSeed(null), o.calls });
                 try http.appendJsonEscaped(o.alloc, &b, c.name);
                 try b.appendSlice(o.alloc, "\",\"arguments\":\"");
@@ -382,22 +391,23 @@ const Out = struct {
     }
 
     fn end(o: *Out, r: *const loop.Outcome) !void {
-        var b: [256]u8 = undefined;
+        var b: [512]u8 = undefined;
         try o.head();
         try o.closeThink();
         const t = timingsOf(r);
         if (o.timings) {
-            const rec = try std.json.Stringify.valueAlloc(o.alloc, .{ .choices = [0]u32{}, .timings = t }, .{});
+            const rec = try std.json.Stringify.valueAlloc(o.alloc, .{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .created = http.created_at, .model = http.model_id, .choices = [0]u32{}, .timings = t }, .{});
             defer o.alloc.free(rec);
             try http.writeAll(o.fd, "data: ");
             try http.writeAll(o.fd, rec);
             try http.writeAll(o.fd, "\n\n");
         }
-        try http.writeAll(o.fd, chunk_head);
+        try http.writeAll(o.fd, http.chunkHead());
+        try http.writeAll(o.fd, choice_open);
         try http.writeAll(o.fd, try std.fmt.bufPrint(&b, "{{}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{r.finish()}));
         if (o.usage) {
             const prompt = if (r.gens.len > 0) r.gens[0].prompt else 0;
-            try http.writeAll(o.fd, try std.fmt.bufPrint(&b, "data: {{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\n", .{ prompt, t.predicted_n, prompt + t.predicted_n }));
+            try http.writeAll(o.fd, try std.fmt.bufPrint(&b, "{s}\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\n", .{ http.chunkHead(), prompt, t.predicted_n, prompt + t.predicted_n }));
         }
         try http.writeAll(o.fd, "data: [DONE]\n\n");
     }
@@ -426,6 +436,7 @@ const Out = struct {
         const doc = try std.json.Stringify.valueAlloc(a, .{
             .id = "chatcmpl-zinc",
             .object = "chat.completion",
+            .created = http.created_at,
             .model = http.model_id,
             .choices = .{.{ .index = 0, .message = msg, .finish_reason = r.finish() }},
             .usage = .{ .prompt_tokens = prompt, .completion_tokens = r.ids.len -| prompt, .total_tokens = r.ids.len },
