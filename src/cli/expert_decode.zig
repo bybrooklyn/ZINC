@@ -1,6 +1,7 @@
 //! Decode half of `zn bench experts`: 8 random experts a layer from 4 layers' worth (~350 MB,
-//! 10x the L3), rounds interleaved (the box is shared: min and median of 7). "read" streams the
-//! same bytes in the same tasks with no compute: the memory ceiling for the kernels.
+//! 10x the L3), rounds interleaved (the box is shared: min and median of 7). An expert comes
+//! back only after the other 255 (Walk): no L3 hits. "read" streams the same bytes in the same
+//! tasks with no compute: the memory ceiling for the kernels.
 const std = @import("std");
 const bpx = @import("../engine/bpx.zig");
 const Pool = @import("../engine/pool.zig").Pool;
@@ -36,10 +37,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, ls: [L]bpx.Layer
         const pool = pools[if (c.pin) 2 else @intFromBool(c.threads == 16)];
         var sel: [K]u32 = undefined;
         var t0: u64 = 0;
+        var w: Walk = .init(rnd, ls[0].gu.len);
         for (0..steps + 10) |li| {
             if (li == 10) t0 = Gpu.now();
-            pick(rnd, ls[0].gu.len, &sel);
-            const l = ls[rnd.uintLessThan(usize, L)];
+            const l = ls[w.next(rnd, &sel)];
             if (c.read) _ = read(pool, l, &sel, c.parts) else bpx.experts(pool, l, &sel, aq, sum, sc, I, H, c.parts, gu, y);
         }
         us[ci][r] = @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / steps;
@@ -85,6 +86,50 @@ fn read(pool: *Pool, l: bpx.Layer, sel: []const u32, parts: usize) u64 {
     var job: Job = .{ .l = l, .sel = sel, .parts = parts };
     pool.runThen(sel.len * parts, parts, &job, Job.gateUp, Job.down);
     return job.sink.load(.monotonic);
+}
+
+/// Layers in turn, each layer's experts in a shuffled order (reshuffled when used up): an
+/// expert is read again only after every other one, the pool far past L3 in between.
+pub const Walk = struct {
+    perm: [L][256]u32,
+    at: [L]usize = @splat(0),
+    li: usize = 0,
+    e: usize,
+
+    pub fn init(rnd: std.Random, e: usize) Walk {
+        std.debug.assert(e <= 256);
+        var w: Walk = .{ .perm = undefined, .e = e };
+        for (&w.perm) |*p| {
+            for (p[0..e], 0..) |*v, i| v.* = @intCast(i);
+            rnd.shuffle(u32, p[0..e]);
+        }
+        return w;
+    }
+
+    /// The next layer's index; sel gets its next experts (e a multiple of sel.len).
+    pub fn next(w: *Walk, rnd: std.Random, sel: []u32) usize {
+        const l = w.li;
+        w.li = (l + 1) % L;
+        if (w.at[l] + sel.len > w.e) {
+            rnd.shuffle(u32, w.perm[l][0..w.e]);
+            w.at[l] = 0;
+        }
+        @memcpy(sel, w.perm[l][w.at[l]..][0..sel.len]);
+        w.at[l] += sel.len;
+        return l;
+    }
+};
+
+test "Walk gives distinct experts and every expert once a lap" {
+    var prng = std.Random.DefaultPrng.init(1);
+    var w: Walk = .init(prng.random(), 64);
+    var seen: [L][64]u8 = @splat(@splat(0));
+    var sel: [8]u32 = undefined;
+    for (0..L * 8) |_| {
+        const l = w.next(prng.random(), &sel);
+        for (sel) |e| seen[l][e] += 1;
+    }
+    for (seen) |row| for (row) |n| try std.testing.expectEqual(@as(u8, 1), n);
 }
 
 /// sel.len distinct experts of e.
