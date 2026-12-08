@@ -114,7 +114,12 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
                 st.timeDecode(.device, start);
             }
             if (profile) |timing| timing.device_calls += 1;
-            return @import("prefill_dev.zig").run(m, st, d, tokens, per, sink);
+            const pos0 = st.pos;
+            if (@import("prefill_dev.zig").run(m, st, d, tokens, per, sink)) |_| return else |e| {
+                // no VRAM even for small chunks, before any ran: the host path (per-matvec GPU)
+                if (e != error.NoVramForPrefill or st.pos != pos0) return e;
+                std.debug.print("zn: prefill: no VRAM for the GPU-resident trunk's buffers; the host path instead\n", .{});
+            }
         }
     }
     const c = &m.cfg;

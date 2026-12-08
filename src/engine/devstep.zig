@@ -292,6 +292,19 @@ pub const Dev = struct {
         d.gpa.destroy(d);
     }
 
+    /// The chunkwise GDN core's scratch for n tokens of nv heads (prefill makes it before its
+    /// first chunk, so it never fails halfway through one).
+    pub fn gdnScratch(d: *Dev, nv: usize, n: usize) !void {
+        const need = nv * ((n + 63) / 64) * 64 * (2 * 128 + 1);
+        if (need <= d.scr_cap) return;
+        try d.gpu.segEnd(); // allocF32 syncs the stream: not inside a graph capture
+        if (d.scr != 0) d.gpu.freeDev(d.scr);
+        d.scr = 0;
+        d.scr_cap = 0;
+        d.scr = try d.gpu.allocF32(need);
+        d.scr_cap = need;
+    }
+
     /// GDN state host -> GPU (after a prefill on the CPU). The attention mirror is rebuilt
     /// from the host at the next step; the host KV is kept current, so pull leaves it be.
     /// Between requests: the prefill streamer goes (its VRAM ring and its page-lock of the
@@ -422,15 +435,7 @@ pub const Dev = struct {
         const hb: u32 = @intCast(std.mem.alignForward(usize, dv, 32));
         if (dk == 128 and dv == 128 and n > gdn_seq_max and !gdn_seq and !d.gdn_regs) { // chunkwise: prep, state, out
             const nch: u32 = @intCast((n + 63) / 64);
-            const need = nv * nch * 64 * (2 * 128 + 1);
-            if (need > d.scr_cap) {
-                try d.gpu.segEnd(); // allocF32 syncs the stream: not inside a graph capture
-                if (d.scr != 0) d.gpu.freeDev(d.scr);
-                d.scr = 0;
-                d.scr_cap = 0;
-                d.scr = try d.gpu.allocF32(need);
-                d.scr_cap = need;
-            }
+            try d.gdnScratch(nv, n);
             if (d.kc == null) d.kc = .{ try d.gpu.func("k_gdn_prep"), try d.gpu.func("k_gdn_state"), try d.gpu.func("k_gdn_out") };
             const kc = d.kc.?;
             var scr = d.scr;

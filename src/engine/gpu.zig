@@ -907,8 +907,9 @@ pub const Gpu = struct {
         self.bq_of = .{ x, cols, n, 0 };
     }
 
-    /// bq of `bytes` or more, bs of a sixteenth (int8's scale per 64; F16's per token).
-    fn ensureBq(self: *Gpu, bytes: usize) !void {
+    /// bq of `bytes` or more, bs of a sixteenth (int8's scale per 64; F16's per token);
+    /// prefill makes it before its first chunk.
+    pub fn ensureBq(self: *Gpu, bytes: usize) !void {
         if (bytes <= self.bcap) return;
         self.bq_of = @splat(0);
         try self.segEnd(); // allocating syncs: not inside a capture

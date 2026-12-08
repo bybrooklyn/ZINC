@@ -174,12 +174,21 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     // decode's attention mirror is rebuilt from the host after every prefill (push marks it
     // stale): a long prompt takes its VRAM meanwhile (~300 MB at 11K tokens)
     if (tokens.len >= 1024) if (d.ad) |a| a.dropMirror();
-    const per = chunkFor(m, st, d, tokens.len, @max(1, per_in));
+    const b = &d.pf;
+    var per = chunkFor(m, st, d, tokens.len, @max(1, per_in));
+    // the chunk's VRAM before any chunk runs (so none fails halfway, its state half-advanced),
+    // halved while short (another process, the desktop); none at all: the caller's host path
+    while (true) {
+        if (fit(d, b, c, @min(tokens.len, per))) |_| break else |e| {
+            if (e != error.GpuOom) return e;
+            if (per <= 64) return error.NoVramForPrefill; // (nothing ran: the host path may)
+            std.debug.print("zn: prefill: no VRAM for {d}-token chunks ({d} MB free); trying {d}\n", .{ per, gpu.freeVram() >> 20, per / 2 });
+            per /= 2;
+        }
+    }
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
     var ch = try prefill.Chunk.init(arena.allocator(), m, @min(tokens.len, per));
-    const b = &d.pf;
-    try b.ensure(d, c, @min(tokens.len, per));
     // raised chunks' buffers go back to decode afterwards (int8 slots may point into them)
     defer if (per > per_in and b.cap > per_in) {
         gpu.dropSlots();
@@ -353,6 +362,15 @@ fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, c
     for (0..n) |t| @import("ple.zig").core(c, p, ps, row(ch.streams, t, H4), row(ch.pkey, t, H4), row(ch.pval, t, H), st.ple_b);
 }
 
+/// The buffers for chunks of n, the GEMMs' input copy (F16 of the widest input) and the GDN
+/// core's scratch; on a refusal the buffers go back.
+fn fit(d: *Dev, b: *Bufs, c: anytype, n: usize) !void {
+    errdefer b.free(d);
+    try b.ensure(d, c, n);
+    try d.gpu.ensureBq(2 * n * c.hidden_size * c.hc_count);
+    try d.gdnScratch(c.num_v_heads, n);
+}
+
 /// Groups and attention of a chunk prepared (queries on the GPU, qprep): groups picked on
 /// the GPU; or on the CPU, staged (pinned), in two parts: the second half's groups are
 /// picked while the GPU attends the first.
@@ -487,8 +505,8 @@ fn chunkFor(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize
     const I = c.moe_inter;
     var buf: usize = 0;
     for (Bufs.allocSizes(c)) |sz| buf += 4 * sz;
-    // streamer work buffers and the GEMM's int8 inputs, a token
-    const tok = buf + H + H / 16 + c.top_k * (9 * I + I / 16 + 4 * H + 16) + 2 * H * c.hc_count;
+    // streamer work buffers, the GEMMs' F16 inputs and the GDN core's scratch, a token
+    const tok = buf + H + H / 16 + c.top_k * (9 * I + I / 16 + 4 * H + 16) + 2 * H * c.hc_count + 4 * c.num_v_heads * (2 * 128 + 1);
     const expert = 2 * I / 8 * (H / 128) * 384 + 2 * I * (H / 128) * 2 + H / 8 * (I / 128) * 512 + H * (I / 128) * 2;
     const ring = c.num_experts * expert; // a layer: the streamer's least (xpf min_r)
     var n_attn: usize = 0;
