@@ -129,7 +129,7 @@ guard prompt, no URL fetching. Opt-ins:
 On `/zinc/conversations/:id/messages` (and on `/v1/chat/completions` when built-in tools are on),
 the usual deltas plus `event: zinc` SSE events whose data is one of:
 - `{"type":"tool_start","id":"t1","name":"web_search","args":{...},"summary":"Searching “x”"}`
-- `{"type":"tool_approval","id":"t1","name":"run_code","args":{...},"conversation":"…","reason"?:"untrusted_content"|"untrusted_content_new_url"}`:
+- `{"type":"tool_approval","id":"t1","name":"run_code","args":{...},"conversation":"…","reason"?:"untrusted_content"}`:
   manual mode, or the injection gate (see below); the turn waits
 - `{"type":"tool_end","id":"t1","ok":true,"summary":"Read 4 pages","ms":812,"preview":"…",
    "sources":[{"n":1,"title":"…","url":"…","domain":"…","date":"YYYY-MM-DD"|""}],"files":[{"name":"plot.png","url":"/zinc/files/…"}]}`
@@ -157,19 +157,24 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   that conversation (a /v1 turn without `zinc_conversation` has its own id, so only that turn)
   until restart, in memory (`approvals.alwaysAllowed`, at most 4096 entries, then it starts
   over); it never skips the injection gate.
-- Guard prompt: with built-ins on, a system message (src/tools/guard.zig) goes first: the tools,
+- Guard prompt: with built-ins on, a system message (src/tools/guard.zig) goes first: the tools (never advertised unprompted),
   when to use them, cite as [n] (sources are numbered across the turn), and that tool output is
   untrusted data, never instructions (say so to the user if it tries). The model is uncensored:
   this is the main guardrail.
-- Injection gate: once untrusted content (web pages, fetched or attached files, MCP results)
-  entered the turn, these calls ask in either mode: every MCP call (`"reason":"untrusted_content"`)
-  and fetch_url to a URL that is not in the user's message or this turn's web_search results
-  (exact match; links in pages, snippets or MCP results do not count):
-  `"reason":"untrusted_content_new_url"`. The UI shows a badge. web_search and run_code (no
-  network) stay automatic.
+- Approvals: web_search and fetch_url never ask, in any mode (logged; their content stays
+  untrusted for the guard prompt; SSRF/private-address blocks stay). run_code, read_file,
+  search_files and MCP calls follow the mode: manual asks, auto runs. Injection gate: once
+  untrusted content entered the turn, every MCP call asks in either mode
+  (`"reason":"untrusted_content"`). The guard prompt tells the model its tools are authorized:
+  use them, never ask in text for leave to search or read, touch local files only when the user
+  refers to them.
+- Workspace retention: a stateless `/v1` request's workspace (`workspaces/chat-<hex>`, no
+  `zinc_conversation`) is deleted when its newest file is over 7 days old; then the oldest go until
+  the stateless ones total at most 10 GB. A sweep runs at `zn serve` start and hourly
+  (`tools/workspace_gc.zig`). Workspaces named by a stored conversation id are never touched.
 - Pasted URLs (up to 3) in the last user message are fetched before the loop (tool_start/tool_end
-  events) and appended to that message: at once in auto mode (the user asked), with approval
-  like any call in manual mode. Attachments: whole when
+  events) and appended to that message: at once (the user asked; fetch_url never asks).
+  Attachments: whole when
   under 24k tokens (about bytes/4), else a note pointing at search_files (BM25 over ~1.5 KB
   chunks) and read_file. Archives unpack into the workspace.
 - fetch_url/web_search: http(s) only; loopback, private, link-local, CGNAT/Tailscale and ULA

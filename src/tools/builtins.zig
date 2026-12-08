@@ -13,8 +13,8 @@ const Obj = std.json.ObjectMap;
 
 /// web_search, fetch_url, read_file, search_files, run_code.
 pub fn addAll(reg: *tool.Registry) !void {
-    try reg.add(.{ .name = "web_search", .description = webtools.search_description, .schema = webtools.search_schema, .verb = "Searching", .subject = "query", .untrusted = true, .call = webtools.webSearch });
-    try reg.add(.{ .name = "fetch_url", .description = webtools.fetch_description, .schema = webtools.fetch_schema, .verb = "Reading", .subject = "url", .untrusted = true, .call = webtools.fetchUrl });
+    try reg.add(.{ .name = "web_search", .description = webtools.search_description, .schema = webtools.search_schema, .verb = "Searching", .subject = "query", .untrusted = true, .free = true, .call = webtools.webSearch });
+    try reg.add(.{ .name = "fetch_url", .description = webtools.fetch_description, .schema = webtools.fetch_schema, .verb = "Reading", .subject = "url", .untrusted = true, .free = true, .call = webtools.fetchUrl });
     try reg.add(.{ .name = "read_file", .description = "Read an attached or workspace file by name, by lines.", .schema =
         \\{"type":"object","properties":{"name":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["name"]}
     , .verb = "Reading", .subject = "name", .untrusted = true, .call = readFile });

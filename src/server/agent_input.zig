@@ -28,7 +28,7 @@ pub fn input(a: std.mem.Allocator, env: loop.Env, o: *loop.Outcome, root: *std.j
         var urls: [max_urls][]const u8 = undefined;
         for (pastedUrls(text, &urls)) |u| {
             const args = try std.json.Stringify.valueAlloc(a, .{ .url = u }, .{});
-            // fetched at once in auto mode (the user asked); manual mode asks like any call
+            // the user asked for it, and fetch_url never asks
             const r = try loop.callOne(o, env, conv, "fetch_url", args, env.mode == .manual, sink);
             try steps.append(a, r.step);
             try extra.print(a, "\n\n[Fetched {s}]\n{s}", .{ u, r.text });

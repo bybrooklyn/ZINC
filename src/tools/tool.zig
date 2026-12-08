@@ -64,6 +64,8 @@ pub const Tool = struct {
     untrusted: bool = false,
     /// In auto mode it still asks once untrusted content is in the context (MCP tools).
     gated: bool = false,
+    /// Never asks for approval, in any mode (web_search, fetch_url). Still logged and untrusted.
+    free: bool = false,
     ctx: ?*anyopaque = null,
     call: *const fn (t: *const Tool, c: *Ctx, args: std.json.ObjectMap) anyerror!Result,
 };
