@@ -50,6 +50,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_DRAFT_VOCAB` | MTP draft vocabulary size (default 32768; `0`: the whole vocabulary). |
 | `ZINC_MTP_XHOST` | Keep the MTP head's routed experts on the CPU (not in VRAM while drafting). |
 | `ZINC_DFLASH_MIX` | With `gen --dflash DIR`: lookup, the DFlash2 drafter and (with `--mtp`) the MTP head as sources; each round takes the one, or the two-branch tree of two, with the most expected tokens a ms (`spec_mix.zig`). |
+| `ZINC_MTP_LOWRANK` | `r[,k[,shards]]` (r a multiple of 16; default k 8, shards 16): drafts on the host score the head's rows through a rank-r factor (subspace iteration on its weights, no training) and score exactly only the top k of each shard (`lowrank_head.zig`). Off by default. `ZINC_MTP_LOWRANK_CHECK=1` also runs the exact head and counts top-1 agreement (`gen` and `mtp-accept` print it). |
 | `ZINC_BENCH_MTP_SMALL` | `zn bench mtp` times only the new draft path (less VRAM). |
 | `ZINC_HOST_VERIFY` | Verify speculative drafts on the host path (A/B). |
 | `ZINC_SPEC_MIN_ACCEPT` | Plain steps while the share of accepted drafts is below this (e.g. `0.5`); default off. Only with `ZINC_SPEC_FIXED=1`. |

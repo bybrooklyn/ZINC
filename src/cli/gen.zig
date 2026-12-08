@@ -340,6 +340,7 @@ pub const Mtp = struct {
             if (gpu != null and engine.Mtp.xPlanned()) self.head.?.bitplaneExperts(cache) catch {};
         }
         if (gpu) |g| self.head.?.useGpu(g);
+        if (self.head.?.dev == null) try lowRank(&self.head.?);
         self.drafter = try engine.spec.MtpDrafter.init(gpa, &self.head.?);
         // ZINC_SPEC_MIN_ACCEPT=0.5: plain steps while fewer drafts are accepted (default off)
         const min: f32 = if (std.c.getenv("ZINC_SPEC_MIN_ACCEPT")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else 0;
@@ -353,6 +354,12 @@ pub const Mtp = struct {
     pub fn report(self: *const Mtp, out: *std.Io.Writer, rounds: u64) !void {
         const h = &(self.head orelse return);
         try h.where(out);
+        if (h.host_drafts > 0) {
+            try out.print("  host head: {d:.3} ms a draft ({d} drafts), ", .{ ms(h.head_ns) / @as(f64, @floatFromInt(h.host_drafts)), h.host_drafts });
+            if (h.lr) |l| try out.print("low-rank rank {d}, {d} x {d} candidates", .{ l.r, h.lr_k, h.lr_shards }) else try out.print("exact over {d} rows", .{h.decoder.lm_head.rows});
+            if (h.lr_seen > 0) try out.print("; top-1 = the exact head's {d}/{d} ({d:.2}%)", .{ h.lr_agree, h.lr_seen, 100 * @as(f64, @floatFromInt(h.lr_agree)) / @as(f64, @floatFromInt(h.lr_seen)) });
+            try out.writeAll("\n");
+        }
         if (h.dev == null) return;
         const p = h.prof;
         const e: f64 = @floatFromInt(@max(p.entries, 1));
@@ -404,6 +411,22 @@ pub const DFlash = struct {
         if (self.df) |df| df.deinit();
     }
 };
+/// ZINC_MTP_LOWRANK=r[,k[,shards]] (default k 8, shards 16): host drafts take the low-rank
+/// candidate head (lowrank_head.zig); ZINC_MTP_LOWRANK_CHECK=1 counts its agreement with the
+/// exact head. Off by default.
+fn lowRank(h: *engine.Mtp) !void {
+    const v = std.mem.span(std.c.getenv("ZINC_MTP_LOWRANK") orelse return);
+    var it = std.mem.splitScalar(u8, v, ',');
+    var n: [3]usize = .{ 0, h.lr_k, h.lr_shards };
+    for (&n) |*x| x.* = std.fmt.parseInt(usize, it.next() orelse break, 10) catch return error.InvalidLowRank;
+    if (n[0] == 0) return;
+    h.lr_k = @min(n[1], engine.lowrank_head.max_k);
+    h.lr_shards = @max(1, @min(n[2], engine.lowrank_head.max_shards));
+    h.lr_check = std.c.getenv("ZINC_MTP_LOWRANK_CHECK") != null;
+    const t0 = engine.Gpu.now();
+    try h.useLowRank(n[0], 2);
+    std.debug.print("zn: MTP low-rank head: rank {d}, {d} x {d} candidates, built in {d:.1}s\n", .{ n[0], h.lr_k, h.lr_shards, @as(f64, @floatFromInt(engine.Gpu.now() - t0)) / 1e9 });
+}
 
 /// The head's draft vocabulary (null: all of it, ZINC_DRAFT_VOCAB=0): its side file, else
 /// made from the built-in calibration text's counts and the added tokens, and saved there.
