@@ -1098,7 +1098,7 @@ test "ZINC_PTX=61 loads the sm_61 kernels" {
     const g = Gpu.init(std.testing.allocator, 0) catch return error.SkipZigTest;
     defer g.deinit();
     const forced = if (std.c.getenv("ZINC_PTX")) |v| std.mem.eql(u8, std.mem.span(v), "61") else false;
-    if (!forced) return error.SkipZigTest;
+    if (!forced) return @import("../testkit.zig").skip("set ZINC_PTX=61 to run it", .{});
     try std.testing.expect(!g.hasMma());
     try std.testing.expectError(error.PtxFuncNotFound, B.getFunc(g.mod, "vg_mma_bf16"));
 }
