@@ -97,6 +97,15 @@ pub fn cmdline(buf: []u8) ?[]const u8 {
     return buf[0..at];
 }
 
+extern "c" fn zinc_mac_proc_args(pid: c_int, out: [*]u8, cap: usize) c_long;
+
+/// macOS: pid's argv NUL-separated, as /proc/PID/cmdline (null: gone, a zombie, not ours).
+pub fn procArgs(pid: std.c.pid_t, buf: []u8) ?[]const u8 {
+    if (!darwin) return null;
+    const n = zinc_mac_proc_args(pid, buf.ptr, buf.len);
+    return if (n <= 0) null else buf[0..@intCast(n)];
+}
+
 extern "c" fn zinc_mac_cpu_ticks(busy: [*]u64, total: [*]u64, cap: c_int) c_int;
 extern "c" fn zinc_mac_rss() u64;
 
@@ -152,4 +161,13 @@ test "our executable and argv, as a restart re-execs them" {
     var c: [64 << 10]u8 = undefined;
     const cmd = cmdline(&c).?;
     try std.testing.expect(cmd.len > 0 and cmd[cmd.len - 1] == 0);
+}
+
+test "procArgs reads our own argv on macOS" {
+    if (!darwin) return error.SkipZigTest;
+    var b: [4096]u8 = undefined;
+    const got = procArgs(std.c.getpid(), &b).?;
+    var c: [64 << 10]u8 = undefined;
+    const want = cmdline(&c).?;
+    try std.testing.expectEqualStrings(want[0..@min(want.len, got.len)], got);
 }
