@@ -304,6 +304,31 @@ test "widened tiny model: a GPU-resident prefill with streamed experts matches t
     // adapted, token 0's experts of one layer land on the GPU, whose rotated int8 inputs
     // round one value the other way (sums in another order): ~7e-3 on its slots
     try testing.expect(own[2] < 1e-4);
+    // the lm_head (80 KB) lent to the ring (two one-expert slots beside the work buffers):
+    // the same floats as the ring from the driver, and the logits after its bytes go back
+    const pd = @import("prefill_dev.zig");
+    defer pd.pin = null;
+    defer pd.lend_min = 1024;
+    defer xpf.XPf.min_ring = null;
+    pd.pin = 6;
+    xpf.XPf.min_ring = 1;
+    xpf.Opts.override = .{ .min_tokens = 4, .piece = 1, .mb = 64, .cpu = 0 };
+    var lend_outs: [2][]f32 = undefined;
+    for ([_]usize{ std.math.maxInt(usize), 0 }, &lend_outs) |lm, *out| {
+        pd.lend_min = lm;
+        if (dev.xpf) |x| x.deinit();
+        dev.xpf = null;
+        var g = try mz.State.init(gpa, &model);
+        defer g.deinit();
+        g.gpu = gpu;
+        g.trunk = dev;
+        g.prefill_chunk = 6;
+        const c0 = xpf.XPf.carves;
+        out.* = try a.dupe(f32, (try model.prefill(&g, &toks, true, null)).?);
+        try testing.expectEqual(lm == 0, xpf.XPf.carves > c0);
+    }
+    try testing.expectEqualSlices(f32, lend_outs[0], lend_outs[1]);
+    try testing.expect(!gpu.failed);
 }
 
 test "the CPU's share by chunk at the real shape: half at 256, 3/8 at 512, a quarter at 1024, none from 2048" {

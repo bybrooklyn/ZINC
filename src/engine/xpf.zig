@@ -161,6 +161,10 @@ pub const XPf = struct {
     pub var launches: usize = 0;
     /// The last init's null was VRAM refused (a later prompt may get it), not the formats.
     pub var short: bool = false;
+    /// Tests: the fewest ring slots (else a layer's pieces), so a small lender holds a ring.
+    pub var min_ring: ?usize = null;
+    /// Rings carved from lent VRAM (tests check the lent path ran).
+    pub var carves: usize = 0;
 
     /// For chunks of up to `cap` tokens over `layers` (null: on the CPU); null if no layer
     /// streams or the budget refuses. `io` runs the pinned ring when pinning fails.
@@ -180,7 +184,7 @@ pub const XPf = struct {
         const want_r = @min(2 * ppl, max_ring);
         // a ring of less than a layer leaves most copies outside the trunk: slower than the
         // CPU in the bench below 512 tokens
-        const min_r = @max(2, @min(ppl, max_ring));
+        const min_r = if (min_ring) |r| @max(1, r) else @max(2, @min(ppl, max_ring));
         const x = try gpa.create(XPf);
         x.* = .{ .gpa = gpa, .gpu = gpu, .E = E, .H = H, .I = I, .k = k, .eg = eg, .auto = o.cpu == null, .pe = pe, .ppl = ppl, .R = 0, .per = per, .slot_bytes = slot_bytes, .lix = &.{}, .spans = &.{}, .seeds = &.{}, .cap = cap, .host = &.{}, .wstart = &.{}, .wmax = wmax, .act = act, .min_r = min_r, .want_r = want_r, .mb = o.mb };
         errdefer x.deinit();
@@ -301,6 +305,7 @@ pub const XPf = struct {
             diag.set("{d} MB of VRAM for the ring and buffers refused", .{(x.act + x.R * x.slot_bytes) >> 20});
             return false;
         };
+        if (x.carve) carves += 1;
         return true;
     }
 

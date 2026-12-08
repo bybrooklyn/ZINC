@@ -448,6 +448,8 @@ fn attnParts(c: anytype, st: *State, x: *PfAttn, as: *attn.AttnState, li: usize,
 
 /// Tests: tokens a chunk, as ZINC_PREFILL_CHUNK.
 pub var pin: ?usize = null;
+/// Prompts shorter than this keep the lm_head where it is (tests lower it).
+pub var lend_min: usize = 1024;
 /// ZINC_PF_SPLIT=0: attention's groups and GPU work in one part (A/B).
 var split_off = false;
 /// ZINC_PF_GSEL=0: attention's groups picked on the CPU (A/B).
@@ -593,7 +595,7 @@ const lend_ms_per_gb: f64 = 200;
 /// those choices. `head`: bytes the lm_head would lend (0: none).
 fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usize, head: usize) Plan {
     const lend_env: ?bool = if (std.c.getenv("ZINC_PF_LEND")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else null;
-    const can_lend = head > 0 and (lend_env orelse true) and n_tok >= 1024;
+    const can_lend = head > 0 and (lend_env orelse true) and n_tok >= lend_min;
     const pinned: ?usize = if (std.c.getenv("ZINC_PREFILL_CHUNK")) |v| @max(1, std.fmt.parseInt(usize, std.mem.span(v), 10) catch per) else pin;
     const hooks = st.calib != null or st.collect != null or st.weight_probe != null or st.bf16_experts;
     const opts = xpf.Opts.fromEnv();
