@@ -266,6 +266,10 @@ pub fn build(b: *std.Build) void {
     nvcc.addFileArg(b.path("src/gpu/matvec.cu"));
     nvcc.addFileInput(b.path("src/gpu/mv_spec.cuh"));
     nvcc.addArgs(&.{ "-o", "src/gpu/matvec.ptx" });
+    // compute_80 (Ampere+): int8 mma m16n8k32, cp.async; loaded beside matvec.ptx on cc >= 8.0
+    const nvcc80 = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_80", "-O3" });
+    nvcc80.addFileArg(b.path("src/gpu/matvec_sm80.cu"));
+    nvcc80.addArgs(&.{ "-o", "src/gpu/matvec_sm80.ptx" });
     // compute_61 (Pascal) and PTX ISA 6.4 for old drivers: CUDA 13 nvcc dropped sm_61, clang has it
     const env = b.graph.environ_map;
     const clang = b.addSystemCommand(&.{ env.get("CLANG") orelse "clang++", "-x", "cuda", "--cuda-device-only", "--cuda-gpu-arch=sm_61", "--cuda-feature=+ptx64", "-O3", "-S", "-Wno-unknown-cuda-version" });
@@ -273,8 +277,9 @@ pub fn build(b: *std.Build) void {
     clang.addFileArg(b.path("src/gpu/matvec.cu"));
     clang.addFileInput(b.path("src/gpu/mv_spec.cuh"));
     clang.addArgs(&.{ "-o", "src/gpu/matvec_sm61.ptx" });
-    const ptx = b.step("ptx", "Rebuild src/gpu/matvec.ptx (nvcc; NVCC=path) and matvec_sm61.ptx (clang++; CLANG, CUDA_PATH)");
+    const ptx = b.step("ptx", "Rebuild src/gpu/matvec.ptx, matvec_sm80.ptx (nvcc; NVCC=path) and matvec_sm61.ptx (clang++; CLANG, CUDA_PATH)");
     ptx.dependOn(&nvcc.step);
+    ptx.dependOn(&nvcc80.step);
     ptx.dependOn(&clang.step);
 
     @import("tools/tune/build.zig").add(b);

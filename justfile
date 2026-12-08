@@ -59,7 +59,7 @@ fmt:
 fmt-check:
     zig fmt --check src build.zig tools/uipack.zig
 
-# rebuild src/gpu/matvec.ptx (nvcc, sm_75) and matvec_sm61.ptx (clang++, Pascal) from matvec.cu
+# rebuild src/gpu/matvec.ptx (nvcc, sm_75), matvec_sm80.ptx (nvcc, Ampere+) and matvec_sm61.ptx (clang++, Pascal) from matvec.cu
 ptx:
     NVCC="${NVCC:-/opt/cuda/bin/nvcc}" zig build ptx
 

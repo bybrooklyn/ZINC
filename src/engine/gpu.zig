@@ -10,6 +10,8 @@ const spec = @import("mv_spec.zig");
 const ptx: [:0]const u8 = if (hal.metal) @import("../gpu/metal.zig").source else @embedFile("../gpu/matvec.ptx");
 /// The same kernels for compute 6.x and older drivers (PTX ISA 6.4), without tensor cores.
 const ptx61: [:0]const u8 = @embedFile("../gpu/matvec_sm61.ptx");
+/// Compute 8.0+ kernels (int8 mma m16n8k32), loaded beside ptx on such cards.
+const ptx80: [:0]const u8 = if (hal.metal) "" else @embedFile("../gpu/matvec_sm80.ptx");
 /// Below this many rows, a block per row keeps the card busy; above, a warp per row.
 const warp_rows_min = 1024;
 /// ZINC_NO_GROUP=1: matrices uploaded together still run one launch each (A/B).
@@ -19,6 +21,7 @@ var gemm_off = false;
 /// ZINC_NO_TC=1: prefill GEMMs of 64+ tokens on dp4a (mm_q8q8), not the tensor cores.
 pub var tc_off = false;
 pub var tc_calls: usize = 0; // tests check the path ran
+pub var tc80_calls: usize = 0;
 
 /// Weights copied to VRAM, and one-token matvecs over them.
 const prof = @import("gpu_prof.zig");
@@ -66,6 +69,7 @@ fn kernelParams(f: hal.Func, src: []const u8, name: []const u8) ?Params {
 pub const Gpu = struct {
     gpa: std.mem.Allocator,
     mod: hal.Module,
+    mod80: hal.Module = null, // ptx80, on cc >= 8.0 beside the sm_75 kernels
     src: [:0]const u8 = ptx, // the module's PTX (ptxParams)
     warp: [3]hal.Func, // indexed by Mat.Enc
     block: [3]hal.Func,
@@ -98,6 +102,7 @@ pub const Gpu = struct {
     rerecords: u64 = 0,
     k_gemm: ?hal.Func = null, // mm_q8q8
     k_gemm_tc: ?hal.Func = null, // mm_q8q8_tc
+    k_gemm80: ?[2]hal.Func = null, // mm_q8q8_tc80, mm_q8q8_tc80s
     bq: hal.DevPtr = 0, // int8 copy of a token chunk for mm_q8q8, and its scales
     bs: hal.DevPtr = 0,
     bcap: usize = 0, // segments whose launches changed (run directly, recorded again)
@@ -148,6 +153,8 @@ pub const Gpu = struct {
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .mod = mod, .src = src, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .q8g = undefined, .stream = B.createStream() orelse return error.NoGpu };
         errdefer self.params.deinit(gpa);
+        self.mod80 = load80(self);
+        errdefer if (self.mod80 != null) B.unloadModule(self.mod80);
         // float encodings only: q8r64 matrices always go up as int8 (uploadQ8)
         inline for ([_]Mat.Enc{ .bf16, .f16, .f32 }, 0..) |enc, i| {
             comptime std.debug.assert(@backingInt(enc) == i);
@@ -174,6 +181,29 @@ pub const Gpu = struct {
         }
         src.* = ptx61;
         return B.loadPtx(ptx61) catch null;
+    }
+
+    /// ptx80 on cc >= 8.0 beside the sm_75 kernels (not with ZINC_PTX=75 or 61), else null.
+    fn load80(self: *const Gpu) hal.Module {
+        if (hal.metal) return null;
+        if (!self.hasMma()) return null;
+        const d = B.info() orelse return null;
+        if (d.cc_major < 8) return null;
+        if (std.c.getenv("ZINC_PTX")) |v| if (std.mem.eql(u8, std.mem.span(v), "75")) return null;
+        return B.loadPtx(ptx80) catch null;
+    }
+
+    /// Kernel `name` of ptx80, or null without it.
+    pub fn func80(self: *Gpu, name: [*:0]const u8) !?hal.Func {
+        if (self.mod80 == null) return null;
+        const f = try B.getFunc(self.mod80, name);
+        prof.name(f, name);
+        const g = try self.params.getOrPut(self.gpa, f);
+        if (!g.found_existing) g.value_ptr.* = ptxParams(ptx80, std.mem.span(name)) orelse {
+            self.params.removeByPtr(g.key_ptr);
+            return error.PtxParams;
+        };
+        return f;
     }
 
     /// Whether the tensor-core kernels (vision) are loaded.
@@ -226,6 +256,7 @@ pub const Gpu = struct {
         self.freeScratch();
         B.destroyStream(self.stream);
         B.unloadModule(self.mod);
+        if (self.mod80 != null) B.unloadModule(self.mod80);
         B.shutdown();
         self.gpa.destroy(self);
     }
@@ -766,6 +797,12 @@ pub const Gpu = struct {
             var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
             if (n >= 64 and !tc_off and self.hasMma()) {
                 tc_calls += 1;
+                if (self.k_gemm80 == null and self.mod80 != null) self.k_gemm80 = .{ (try self.func80("mm_q8q8_tc80")).?, (try self.func80("mm_q8q8_tc80s")).? };
+                if (self.k_gemm80) |k| { // m16n8k32: 128 x 128 tiles, 64 x 128 under 1024 rows
+                    tc80_calls += 1;
+                    const bm: u32 = if (rows >= 1024) 128 else 64;
+                    return self.launch(k[@intFromBool(bm == 64)], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
+                }
                 if (self.k_gemm_tc == null) self.k_gemm_tc = try self.func("mm_q8q8_tc");
                 return self.launch(self.k_gemm_tc.?, .{ (rows + 63) / 64, (nn + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, &pg);
             }
