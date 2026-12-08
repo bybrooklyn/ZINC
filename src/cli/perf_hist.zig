@@ -47,6 +47,8 @@ pub const Record = struct {
     majflt_load: u64 = 0,
     majflt_run: u64 = 0,
     swap_pages_run: u64 = 0,
+    swap_out_run: u64 = 0,
+    anon_refaults_run: u64 = 0,
     top_rss: []const Proc = &.{},
     env: []const []const u8 = &.{},
     threads: usize = 0,
@@ -64,8 +66,8 @@ pub const Record = struct {
 /// When a run says nothing about the code: thresholds (flags; defaults uncalibrated).
 pub const Limits = struct {
     max_load: f64 = 12,
-    max_majflt: u64 = 1000,
-    max_swap_pages: u64 = 256,
+    max_majflt: u64 = 1000, // anonymous refaults (not file faults: the PLE rows come from disk)
+    max_swap_pages: u64 = 256, // swapped out
 };
 
 /// The reasons `r` is invalid under `l` (appended to `extra`, e.g. short reps).
@@ -74,8 +76,8 @@ pub fn judge(a: std.mem.Allocator, r: *Record, l: Limits, extra: []const []const
     try why.appendSlice(a, extra);
     if (std.mem.eql(u8, r.experts, "mapped")) try why.append(a, "experts file-mapped, not in RAM");
     if (r.load_start > l.max_load) try why.append(a, try std.fmt.allocPrint(a, "load average {d:.1} > {d:.1}", .{ r.load_start, l.max_load }));
-    if (r.majflt_run > l.max_majflt) try why.append(a, try std.fmt.allocPrint(a, "{d} major page faults while measuring > {d}", .{ r.majflt_run, l.max_majflt }));
-    if (r.swap_pages_run > l.max_swap_pages) try why.append(a, try std.fmt.allocPrint(a, "{d} pages swapped while measuring > {d}", .{ r.swap_pages_run, l.max_swap_pages }));
+    if (r.anon_refaults_run > l.max_majflt) try why.append(a, try std.fmt.allocPrint(a, "{d} anonymous pages faulted back from swap while measuring > {d}", .{ r.anon_refaults_run, l.max_majflt }));
+    if (r.swap_out_run > l.max_swap_pages) try why.append(a, try std.fmt.allocPrint(a, "{d} pages swapped out while measuring > {d}", .{ r.swap_out_run, l.max_swap_pages }));
     r.invalid = why.items;
     r.valid = why.items.len == 0;
 }
@@ -211,7 +213,11 @@ test "validity rules" {
     var r: Record = .{ .experts = "ram", .load_start = 1 };
     try judge(a.allocator(), &r, .{}, &.{});
     try std.testing.expect(r.valid);
-    r = .{ .experts = "mapped", .load_start = 20, .majflt_run = 350_000, .swap_pages_run = 9000 };
+    // file-backed faults and swap-ins alone (the PLE rows read from disk): still valid
+    r = .{ .experts = "ram", .load_start = 1, .majflt_run = 100_000, .swap_pages_run = 9000 };
+    try judge(a.allocator(), &r, .{}, &.{});
+    try std.testing.expect(r.valid);
+    r = .{ .experts = "mapped", .load_start = 20, .anon_refaults_run = 350_000, .swap_out_run = 9000 };
     try judge(a.allocator(), &r, .{}, &.{"short rep"});
     try std.testing.expect(!r.valid);
     try std.testing.expectEqual(@as(usize, 5), r.invalid.len);

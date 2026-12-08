@@ -124,6 +124,8 @@ pub const Suite = struct {
         const c2 = env.Counters.now(io);
         r.majflt_run = c2.majflt -| c1.majflt;
         r.swap_pages_run = c2.swap_pages -| c1.swap_pages;
+        r.swap_out_run = c2.swap_out -| c1.swap_out;
+        r.anon_refaults_run = c2.anon_refault -| c1.anon_refault;
         r.load_end = env.load1(io);
         r.decode_short = try .of(a, short);
         r.decode_long = try .of(a, long);
@@ -193,7 +195,7 @@ pub fn summary(r: hist.Record, path: []const u8, out: *std.Io.Writer) !void {
         try out.print("  {d:.2} tokens a round, {d:.1}% of drafts accepted\n", .{ s.tokens_per_round, 100 * s.accepted });
     }
     if (r.kl) |k| try out.print("  KL {d:.4} (p99 {d:.3}), top-1 {d:.1}%, ppl {d:.3} (reference {d:.3}), {d} positions\n", .{ k.mean, k.p99, 100 * k.top1, k.ppl, k.ppl_ref, k.positions });
-    try out.print("while measuring: {d} major page faults ({d} while loading), {d} pages swapped, load {d:.1} -> {d:.1}\n", .{ r.majflt_run, r.majflt_load, r.swap_pages_run, r.load_start, r.load_end });
+    try out.print("while measuring: {d} major page faults ({d} while loading; file faults such as the PLE rows are by design), {d} anonymous refaults, {d} pages swapped out ({d} in and out), load {d:.1} -> {d:.1}\n", .{ r.majflt_run, r.majflt_load, r.anon_refaults_run, r.swap_out_run, r.swap_pages_run, r.load_start, r.load_end });
     try out.writeAll("biggest other processes:");
     for (r.top_rss, 0..) |p, i| try out.print("{s} {s} {d:.1} GiB", .{ if (i > 0) "," else "", p.name, @as(f64, @floatFromInt(p.rss_mib)) / 1024 });
     try out.writeAll("\n");

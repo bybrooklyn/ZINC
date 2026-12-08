@@ -21,6 +21,8 @@ const usage =
     \\  Appends to ~/.zinc/perf/history.jsonl; --compare prints the change vs the last valid
     \\  record of this machine and config. --dry: the tiny model (src/testdata/qwen4_tiny),
     \\  byte tokens, short counts, ~/.zinc/perf/dry.jsonl.
+    \\  Invalid when anonymous pages fault back from swap (--max-majflt) or pages are swapped
+    \\  out (--max-swap) while measuring; file faults (the PLE rows) are by design.
     \\  Exit: 0 ok, 2 invalid (machine too loaded), 3 regression, 4 load failure.
     \\
 ;
