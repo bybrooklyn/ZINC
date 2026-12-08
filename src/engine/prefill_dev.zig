@@ -382,12 +382,13 @@ fn routedOnGpu(c: anytype, st: *State, mo: *const moe.Moe, x: *xpf.XPf, ch: *pre
     if (rtr.on()) rtr.add(c.layer_kinds.len, E, k, li, n, k, k, ch.mb.sel, ch.mb.wts);
     const tm = @import("gpu.zig").Gpu.now();
     defer st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
-    if (ttft.on()) {
-        var used: usize = 0;
-        for (x.gpuIds(li)) |e| used += @intFromBool(ch.mb.start[e + 1] > ch.mb.start[e]);
-        ttft.experts(used, x.eg);
-    }
+    var used: usize = 0;
+    if (ttft.on()) for (x.gpuIds(li)) |e| {
+        used += @intFromBool(ch.mb.start[e + 1] > ch.mb.start[e]);
+    };
+    const c0 = x.copied; // (the copies launch queues: this layer's late pieces and the next ones)
     try x.launch(li, &ch.mb, n, b.x);
+    ttft.experts(used, x.eg, x.copied - c0);
     if (share) {
         const ys = ch.ys[0 .. n * H];
         @memset(ys, 0);
