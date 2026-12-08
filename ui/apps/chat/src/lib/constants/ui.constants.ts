@@ -35,25 +35,16 @@ export const SIDEBAR_SHOW_MORE_ROW_CLASS =
 
 /** Ids of the sidebar's conversation sections, for their folded state. */
 export const SIDEBAR_SECTION_IDS = {
-	/** Followed by the group id: one section per group. */
-	GROUP_PREFIX: 'group:',
-	PINNED: 'pinned',
 	RECENT: 'recent'
 } as const;
-
-export const SYSTEM_MESSAGE_PLACEHOLDER = 'System message';
 
 /** Data attributes for app-level DOM contracts. */
 export const UI_DATA_ATTRS = {
 	...LIB_UI_DATA_ATTRS,
 	ACTIVE: 'data-active',
-	ACTIVE_TAB: 'data-active-tab',
 	/** On <html> while the main chat form is expanded (a full-screen sheet on a phone). */
 	CHAT_FORM_SHEET: 'data-chat-form-sheet',
-	CONVERSATION_ROW: 'data-conversation-row',
-	PICKER_INDEX: 'data-picker-index',
-	RESULT_INDEX: 'data-result-index',
-	THUMBNAIL_INDEX: 'data-thumbnail-index'
+	CONVERSATION_ROW: 'data-conversation-row'
 } as const;
 
 export const TOOLTIP_DELAY_DURATION = 500;

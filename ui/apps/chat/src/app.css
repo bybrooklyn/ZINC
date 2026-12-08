@@ -1,19 +1,11 @@
 @import 'tailwindcss';
 @source '.';
-/* stories may use classes the app does not, so tailwind scans them too: the app's and Llama UI's,
-   which this Storybook shows as well */
-@source '../tests/stories';
-@source '../../../lib/ui/tests/stories';
-/* Llama Hugging Face's components (ui/lib/huggingface), compiled as part of this app */
-@source '../../../lib/huggingface/src';
 @plugin '@tailwindcss/forms';
 @plugin '@tailwindcss/typography';
 @import 'tw-animate-css';
 /* the brand's colours, which Llama UI's primitives build on */
 @import '@ggml-org/llama-brand/css/colors.css';
-/* Llama UI's theme (ui/lib/ui): fonts, tokens, surfaces, the shadcn names and the base styles
-   its components read. By path rather than as @ggml-org/llama-ui/theme.css: prettier's Tailwind
-   plugin reads this file too, and it knows no aliases */
+/* Llama UI's theme (ui/lib/ui): fonts, tokens, surfaces, the shadcn names and base styles */
 @import '../../../lib/ui/src/lib/styles/theme.css';
 @import './lib/styles/safe-area.css';
 
@@ -200,17 +192,6 @@
 		scrollbar-width: none;
 	}
 
-	/* Fade at the top edge of the chat, under the tab bar or a sticky header */
-	.chat-top-fade {
-		background: linear-gradient(
-			to bottom,
-			color-mix(in srgb, var(--surface-page) 100%, transparent) 25%,
-			color-mix(in srgb, var(--surface-page) 80%, transparent) 50%,
-			color-mix(in srgb, var(--surface-page) 40%, transparent) 75%,
-			transparent 100%
-		);
-	}
-
 	/* The same fade at the top of a phone's screen: solid behind the status bar and the row of
 	   corner controls under it (the menu key, the chat's header), fading out below them, so the
 	   page scrolls away under them instead of into them. It rides on the page as it slides aside
@@ -281,33 +262,6 @@
 				transparent 100%
 			);
 		}
-	}
-
-	/* An opaque copy of the sidebar panel's translucent tint, under what moves
-	   over the other sections while dragged */
-	.sidebar-drag-surface,
-	.sidebar-drag-overlay {
-		background: color-mix(in oklab, var(--surface-muted) 60%, var(--surface-page));
-	}
-
-	/* the copy of a chat row that follows the pointer, raised above the page */
-	.sidebar-drag-overlay {
-		box-shadow:
-			0 10px 30px -10px rgb(0 0 0 / 0.35),
-			0 0 0 1px color-mix(in srgb, var(--fg-default) 12%, transparent);
-	}
-
-	/* While something is dragged, what it passes over takes no hover: only the
-	   sections themselves stay targets, for the drop */
-	body[data-sidebar-dragging] [data-sidebar-section] * {
-		pointer-events: none;
-	}
-
-	.sidebar-drag-overlay {
-		position: fixed;
-		z-index: 1000;
-		border-radius: 0.5rem;
-		pointer-events: none;
 	}
 
 	/* the phone sidebar's contents zoom out and fade as the page slides back over them */

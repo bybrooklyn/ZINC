@@ -1,5 +1,4 @@
 export * from './app.constants';
-export * from './chat-tabs.constants';
 export * from './storage.constants';
 export * from './icons.constants';
 export * from './attachment-menu.constants';
