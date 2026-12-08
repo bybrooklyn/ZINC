@@ -339,7 +339,7 @@ fn ramSlack(io: std.Io, avail: u64) u64 {
 }
 
 fn slackOf(m: psi.Mem, avail: u64) u64 {
-    if (avail + engine.warm.pendingBytes() < m.avail) return 0;
+    if (avail + engine.warm.pendingBytes() + (256 << 20) < m.avail) return 0; // (two reads apart)
     return @min(m.swap_free, m.total / 8);
 }
 
