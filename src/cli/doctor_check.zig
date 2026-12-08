@@ -101,14 +101,6 @@ pub fn compression(m: Mount) ?Compress {
     return null;
 }
 
-/// Enough to lock the 13 GiB experts file.
-pub const memlock_need: u64 = 14 << 30;
-
-/// The /etc/security/limits.conf line that allows it (16 GiB, in KiB).
-pub fn memlockLine(buf: []u8, user: []const u8) []const u8 {
-    return std.fmt.bufPrint(buf, "{s} - memlock 16777216", .{user}) catch "";
-}
-
 /// CUDA's driver version number (12080) as "12.8".
 pub fn cudaVersion(buf: []u8, v: c_int) []const u8 {
     if (v <= 0) return "none";
@@ -204,9 +196,8 @@ test "mountinfo: longest mount point and btrfs compression" {
     try std.testing.expect(compression(off) == null);
 }
 
-test "limits line, cuda version, fs names" {
+test "cuda version, fs names" {
     var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("ann - memlock 16777216", memlockLine(&buf, "ann"));
     try std.testing.expectEqualStrings("12.8", cudaVersion(&buf, 12080));
     try std.testing.expectEqualStrings("none", cudaVersion(&buf, 0));
     try std.testing.expectEqualStrings("btrfs", fsName(0x9123683E));

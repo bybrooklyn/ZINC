@@ -28,7 +28,7 @@ const Report = struct {
     blocks: usize = 0,
     warns: usize = 0,
 
-    fn line(r: *Report, lv: chk.Level, what: []const u8, comptime fmt: []const u8, args: anytype) !void {
+    pub fn line(r: *Report, lv: chk.Level, what: []const u8, comptime fmt: []const u8, args: anytype) !void {
         switch (lv) {
             .block => r.blocks += 1,
             .warn => r.warns += 1,
@@ -39,7 +39,7 @@ const Report = struct {
         if (r.color) try r.out.print("{s}{s}\x1b[0m", .{ t[0], t[1] }) else try r.out.writeAll(t[1]);
         try r.out.print(" {s: <12} " ++ fmt ++ "\n", .{what} ++ args);
     }
-    fn fix(r: *Report, comptime fmt: []const u8, args: anytype) !void {
+    pub fn fix(r: *Report, comptime fmt: []const u8, args: anytype) !void {
         try r.out.print("                  " ++ fmt ++ "\n", args);
     }
     fn section(r: *Report, name: []const u8) !void {
@@ -82,6 +82,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, a: std.mem.Allocator, args: []con
     try r.section("Machine");
     try cpu(io, a, &r, &pf);
     try memory(&r, &pf);
+    try @import("doctor_resid.zig").check(&r, readAll(io, a, "/proc/meminfo", 1 << 16) orelse "", userName());
     try gpu(&r, &pf);
 
     try r.section("Storage");
@@ -134,16 +135,6 @@ fn memory(r: *Report, pf: *const preflight.Result) !void {
         try r.line(.block, "RAM", "{d:.1} GiB total: the experts alone take 13 GiB; 24+ GiB needed", .{total});
     } else try r.line(if (avail < 16) .warn else .ok, "RAM", "{d:.1} GiB total, {d:.1} GiB available{s}", .{ total, avail, if (avail < 16) " (close heavy apps: 16+ GiB free runs best)" else "" });
     if (pf.swap_used > 1 << 30) try r.line(.warn, "swap", "{d:.1} GiB in use: model pages may be swapped out", .{gib(pf.swap_used)});
-    var lim: std.c.rlimit = undefined;
-    const lock: u64 = if (std.c.getrlimit(.MEMLOCK, &lim) == 0) lim.cur else 0;
-    if (lock >= chk.memlock_need) {
-        try r.line(.ok, "memlock", "{s}: the experts are locked in RAM", .{if (lock == std.math.maxInt(u64)) "unlimited" else "high enough"});
-    } else {
-        var buf: [128]u8 = undefined;
-        try r.line(.warn, "memlock", "{d} KiB, the experts need {d} GiB: they are copied into RAM (6 s, can be swapped out), or with too little free RAM left file-mapped, and then the first token after idle takes seconds", .{ lock >> 10, chk.memlock_need >> 30 });
-        try r.fix("add to /etc/security/limits.conf, then log in again:  {s}", .{chk.memlockLine(&buf, userName())});
-        try r.fix("for `zn service` (your user manager, which may not take limits.conf): DefaultLimitMEMLOCK=16G in /etc/systemd/system.conf.d/zinc.conf, then reboot", .{});
-    }
 }
 
 fn gpu(r: *Report, pf: *const preflight.Result) !void {

@@ -53,6 +53,25 @@ pub fn scopeFloor(g: *const cgroup.Cg, uid: u32) u64 {
     return g.ancestorFloor(p);
 }
 
+/// The levels above a user scope whose floor is short of `need`, space-separated names.
+pub fn shortLevels(g: *const cgroup.Cg, uid: u32, need_b: u64, buf: []u8) []const u8 {
+    var mb: [256]u8 = undefined;
+    var pb: [320]u8 = undefined;
+    const p = std.fmt.bufPrint(&pb, "{s}/app.slice", .{userManager(&mb, g.path(), uid)}) catch return "";
+    var w: std.Io.Writer = .fixed(buf);
+    var i: usize = 1;
+    while (i <= p.len) {
+        const end = std.mem.indexOfScalarPos(u8, p, i, '/') orelse p.len;
+        if (levelShort(g, p[0..end], need_b)) w.print("{s}{s}", .{ if (w.end > 0) " " else "", p[i..end] }) catch break;
+        i = end + 1;
+    }
+    return w.buffered();
+}
+
+fn levelShort(g: *const cgroup.Cg, p: []const u8, need_b: u64) bool {
+    return @max(g.num(p, "memory.min") orelse 0, g.num(p, "memory.low") orelse 0) < need_b;
+}
+
 /// Our own cgroup's facts: writable and ours alone, and the ancestors' floor.
 pub fn here(g: *const cgroup.Cg, f: *Facts) void {
     f.here_ok = g.writable() and g.sole(std.c.getpid());

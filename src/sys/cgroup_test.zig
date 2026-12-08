@@ -41,6 +41,8 @@ test "cgroup: ancestors' floor, ours, writes" {
     try t.expectEqualStrings(leaf, g.path());
     try t.expectEqual(@as(u64, 0), g.ancestorFloor(g.path()));
     try t.expectEqual(@as(u64, 0), resid.scopeFloor(&g, 1000));
+    var sb: [128]u8 = undefined;
+    try t.expectEqualStrings("user@1000.service", resid.shortLevels(&g, 1000, g16, &sb));
     try t.expect(g.writable());
     try t.expect(g.setFloor(g16 + 1));
     try t.expectEqual(g16 + 1, g.floor());
