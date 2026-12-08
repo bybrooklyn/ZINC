@@ -14,6 +14,7 @@ pub fn commands(io: std.Io, a: std.mem.Allocator, home: []const u8, out: *std.Io
         \\  zn setup         download the model, quantize the experts, pick devices
         \\  zn status        is the server running? its model, speed, memory, conversations
         \\  zn stop          stop the server (`zn serve` or `zn service`)
+        \\  zn pause|resume  free the server's RAM and VRAM caches now / bring them back
         \\  zn doctor        check this machine
         \\  zn claude|codex  run Claude Code or Codex on the local model
         \\  zn compile       build the model package
@@ -38,6 +39,22 @@ fn serverPid(io: std.Io, a: std.mem.Allocator, t: running.Target, h: ?std.json.O
 fn int(o: std.json.ObjectMap, k: []const u8) i64 {
     const v = o.get(k) orelse return 0;
     return if (v == .integer) v.integer else 0;
+}
+
+/// `zn pause` / `zn resume`: POST /zinc/pause or /zinc/resume to the running server.
+pub fn power(a: std.mem.Allocator, t: running.Target, pause: bool, out: *std.Io.Writer) !u8 {
+    const path = if (pause) "/zinc/pause" else "/zinc/resume";
+    defer out.flush() catch {};
+    const r = hc.fetch(a, "POST", t.port, path, t.key, "", 120) catch {
+        try out.print("zn: no server on port {d}\n", .{t.port});
+        return 1;
+    };
+    if (r.status != 200) {
+        try out.print("zn: {s}: HTTP {d}: {s}\n", .{ path, r.status, r.body });
+        return 1;
+    }
+    try out.print("zn: {s}: {s}\n", .{ if (pause) "paused (RAM and VRAM caches freed; a request or `zn resume` brings them back)" else "resumed (experts come back in the background)", r.body });
+    return 0;
 }
 
 /// VmRSS of the process in MiB.

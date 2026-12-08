@@ -489,8 +489,15 @@ fn governor(arena: std.mem.Allocator, io: std.Io, model: *engine.Model, sessions
         .vram_free = if (has_gpu) S.vram else null,
         .vram_keep = engine.placement.headroom + (300 << 20),
         .vram_adapt = if (adapt) |a| a.hook() else null,
+        .idle = blk: {
+            idle_state = .{ .caches = caches.items };
+            break :blk &idle_state;
+        },
+        .idle_release_ms = @import("../gov/idle.zig").releaseMs(),
     });
 }
+
+var idle_state: @import("../gov/idle.zig").Idle = .{};
 
 test {
     _ = @import("serve_stop_test.zig");

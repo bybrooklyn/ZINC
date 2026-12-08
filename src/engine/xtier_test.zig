@@ -66,5 +66,26 @@ test "expert tiers: hottest resident, none, all; tokens equal the file-mapped ru
     try greedy(&model, &got);
     try testing.expectEqualSlices(u32, &want, &got);
     try testing.expectEqualSlices(u8, bytes, mapped); // every byte as in the file
+
+    // pause mid-conversation (a token while paused), resume, go on: the same tokens
+    var idle: @import("../gov/idle.zig").Idle = .{};
+    var st = try mz.State.init(testing.allocator, &model);
+    defer st.deinit();
+    var tok: u32 = 7;
+    for (&got, 0..) |*o, i| {
+        if (i == 4) {
+            idle.release(.paused);
+            try testing.expectEqual(@as(u64, 0), t.resident.load(.acquire));
+        }
+        if (i == 6) {
+            idle.wake();
+            idle.deinit(); // the experts are back
+            try testing.expectEqual(total, t.resident.load(.acquire));
+        }
+        tok = @intCast(std.mem.indexOfMax(f32, (try model.step(&st, tok, true)).?));
+        o.* = tok;
+    }
+    try testing.expectEqualSlices(u32, &want, &got);
+    try testing.expectEqual(@as(u64, 1), idle.resumes);
     t.setBudget(0); // the file mapping back before the checkpoint unmaps it
 }

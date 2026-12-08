@@ -1168,6 +1168,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
     const line_end = std.mem.indexOf(u8, req, "\r\n") orelse req.len;
     const req_line = req[0..line_end];
 
+    if (try idleRoute(alloc, cfg, req_line)) |r| return r;
     if (try zincRoutes(alloc, cfg, req)) |r| return r;
     if (getRoute(req_line, "/props")) return props(alloc, cfg);
     if (getRoute(req_line, "/slots")) return slotsResponse(alloc, cfg);
@@ -1357,6 +1358,14 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         .content_type = "application/json",
         .body = try alloc.dupe(u8, "{\"error\":{\"message\":\"not found\"}}"),
     };
+}
+
+/// /zinc/pause, /zinc/resume, /zinc/power (idle_api.zig).
+fn idleRoute(alloc: std.mem.Allocator, cfg: ServerConfig, line: []const u8) !?Response {
+    const method = std.mem.sliceTo(line, ' ');
+    const target = std.mem.sliceTo(line[@min(line.len, method.len + 1)..], ' ');
+    const r = try @import("idle_api.zig").handle(alloc, cfg.governor, method, std.mem.sliceTo(target, '?')) orelse return null;
+    return .{ .status = r.status, .content_type = "application/json", .body = r.body };
 }
 
 /// /zinc/conversations (all but generating), /zinc/settings, /zinc/admin, /zinc/mcp.
@@ -3186,6 +3195,7 @@ test {
     _ = @import("conv_store.zig");
     _ = @import("conv_io.zig");
     _ = @import("settings_api.zig");
+    _ = @import("idle_api_test.zig");
     _ = @import("conv_api.zig");
     _ = @import("conv_turn.zig");
     _ = @import("conv_live.zig");

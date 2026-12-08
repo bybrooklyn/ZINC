@@ -63,6 +63,7 @@ fn run(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "doctor")) return zinc.doctor.run(io, init.gpa, arena, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "status")) return zinc.ctl.status(io, arena, zinc.running.target(io, arena, home), stdout);
     if (std.mem.eql(u8, cmd, "stop")) return zinc.ctl.stop(io, arena, zinc.running.target(io, arena, home), 60, stdout);
+    if (std.mem.eql(u8, cmd, "pause") or std.mem.eql(u8, cmd, "resume")) return zinc.ctl.power(arena, zinc.running.target(io, arena, home), cmd[0] == 'p', stdout);
 
     if (std.mem.eql(u8, cmd, "claude")) return zinc.launch.runAgent(io, arena, .claude, zinc.running.target(io, arena, home).port, false, args[2..], stdout);
     if (std.mem.eql(u8, cmd, "codex")) return zinc.launch.runAgent(io, arena, .codex, zinc.running.target(io, arena, home).port, false, args[2..], stdout);
