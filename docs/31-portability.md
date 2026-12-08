@@ -36,7 +36,7 @@ The rest is design: what each port needs, what it costs, and the order to do the
   `Gpu.hasMma()` says which module is loaded. Doctor reports which kernels a card gets
   (`doctor_check.gpuKernels`). The placement math is unchanged, because the same bytes are
   resident either way.
-- **Tests:** `ZINC_PTX=61 zig build test` runs the whole suite on the sm_61 module (build.zig
+- **Tests:** `ZINC_PTX=61 zig build test-gpu` runs the GPU tier on the sm_61 module (`zig build test`, the unit tier, hides the GPU; build.zig
   passes the variable to the test runs, so it does not return cached results). On the 3070 Ti
   it passes against the same CPU references. One test checks that the module really is sm_61. Another checks that both PTX
   files have the same kernels (except the tensor-core ones) with the same parameter sizes.
