@@ -517,6 +517,9 @@ test {
     _ = @import("route_trace.zig");
     _ = @import("xslots.zig");
     _ = @import("xsim_test.zig");
+    _ = @import("xshares.zig");
+    _ = @import("xsplit.zig");
+    _ = @import("xfreq.zig");
     _ = @import("kld.zig");
     _ = @import("matmat.zig");
     _ = @import("bpx.zig");
