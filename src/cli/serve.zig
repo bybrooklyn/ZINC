@@ -156,6 +156,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer ckpt.deinit();
+    defer idle_state.deinit(); // the idle refill, then the tiers' driver and moves end (after
+    defer @import("../engine/xtier.zig").stop(); // warm.stop cuts them short), all before the unmap
     defer engine.warm.stop(); // before the mappings go
     engine.trunk_cache.source = &ckpt;
     sp.mark("open");

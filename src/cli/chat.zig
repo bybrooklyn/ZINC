@@ -159,6 +159,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     };
     defer ckpt.deinit();
     defer model.deinit();
+    defer @import("../engine/xtier.zig").stop(); // its driver ends before the unmap (after warm.stop)
     defer engine.warm.stop(); // before the mappings go
     engine.startup.mark("model");
     load.background = true;

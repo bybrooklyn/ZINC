@@ -237,6 +237,15 @@ pub fn stopDriver() void {
     warm.no_pin = false;
 }
 
+/// Before the experts are unmapped (after warm.stop, which cuts moves short): the driver
+/// joined and a round or budget change under way finished (idle's refill: Idle.deinit).
+pub fn stop() void {
+    stopDriver();
+    const t = current orelse return;
+    while (!t.mu.tryLock()) std.Thread.yield() catch {};
+    t.mu.unlock();
+}
+
 fn drive(period_ms: u64) void {
     _ = @import("../gov/prio.zig").set(.helper);
     while (!stopping.load(.acquire)) {
