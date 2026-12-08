@@ -28,9 +28,29 @@ pub fn ofFd(fd: std.c.fd_t) Peer {
     if (std.c.getpeername(fd, @ptrCast(&ss), &len) != 0) return .other;
     const fam = @as(*const std.c.sockaddr, @ptrCast(&ss)).family;
     if (fam == std.c.AF.UNIX) return .loopback;
-    if (fam == std.c.AF.INET) return classify4(@bitCast(@as(*const std.c.sockaddr.in, @ptrCast(&ss)).addr));
-    if (fam == std.c.AF.INET6) return classify6(@as(*const std.c.sockaddr.in6, @ptrCast(&ss)).addr);
-    return .other;
+    const p: Peer = if (fam == std.c.AF.INET) classify4(@bitCast(@as(*const std.c.sockaddr.in, @ptrCast(&ss)).addr)) else if (fam == std.c.AF.INET6) classify6(@as(*const std.c.sockaddr.in6, @ptrCast(&ss)).addr) else .other;
+    return viaTailscale(p, localIsTailscale(fd));
+}
+
+/// A 100.64/10 source is a Tailscale peer only when it reached this machine's Tailscale
+/// address: the range is also carrier-grade NAT and some cloud networks.
+pub fn viaTailscale(p: Peer, local_ts: bool) Peer {
+    return if (p == .tailscale and !local_ts) .other else p;
+}
+
+fn localIsTailscale(fd: std.c.fd_t) bool {
+    var ss: std.c.sockaddr.storage = undefined;
+    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
+    if (std.c.getsockname(fd, @ptrCast(&ss), &len) != 0) return false;
+    const fam = @as(*const std.c.sockaddr, @ptrCast(&ss)).family;
+    if (fam == std.c.AF.INET6) {
+        const a = @as(*const std.c.sockaddr.in6, @ptrCast(&ss)).addr;
+        if (!std.mem.eql(u8, a[0..12], &[12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff })) return classify6(a) == .tailscale;
+        return std.meta.eql(tailscaleAddr(), a[12..16].*);
+    }
+    if (fam != std.c.AF.INET) return false;
+    const a: [4]u8 = @bitCast(@as(*const std.c.sockaddr.in, @ptrCast(&ss)).addr);
+    return std.meta.eql(tailscaleAddr(), a);
 }
 
 /// The access decision for one request from `peer`.
@@ -197,6 +217,12 @@ test "MCP edits and restarts need the key from every peer" {
     // reads stay keyless there
     try std.testing.expectEqual(Verdict.ok, check("k", .loopback, "GET /zinc/mcp HTTP/1.1\r\nHost: localhost\r\n\r\n"));
     try std.testing.expectEqual(Verdict.ok, check(null, .loopback, "PUT /zinc/settings HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+}
+
+test "a 100.64/10 source that did not reach the Tailscale address is not trusted" {
+    try std.testing.expectEqual(Peer.other, viaTailscale(.tailscale, false));
+    try std.testing.expectEqual(Peer.tailscale, viaTailscale(.tailscale, true));
+    try std.testing.expectEqual(Peer.loopback, viaTailscale(.loopback, false));
 }
 
 test "peers: loopback, Tailscale v4 and v6, others" {
