@@ -363,6 +363,24 @@
 	}
 }
 
+/* ZInC: a prompt's reading stats only on hover, or after a tap where there is no hover */
+@media (hover: hover) {
+	.reading-stats {
+		opacity: 0;
+		transition: opacity 150ms ease-out;
+	}
+
+	.chat-message-user:hover .reading-stats {
+		opacity: 1;
+	}
+}
+
+@media (hover: none) {
+	.reading-stats:not([data-revealed]) {
+		display: none;
+	}
+}
+
 @media (hover: hover) and (prefers-reduced-motion: reduce) {
 	.message-meta {
 		transition: none;
