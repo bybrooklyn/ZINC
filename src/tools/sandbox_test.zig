@@ -200,6 +200,7 @@ test "sandbox: seccomp refuses namespaces, io_uring, keyrings, bpf, perf, ptrace
 }
 
 test "sandbox: the user scope caps memory across many processes" {
+    if (std.c.getenv("ZINC_OOM_TESTS") == null) return error.SkipZigTest; // a real OOM kill: final gate only
     var w: Ws = undefined;
     try w.init();
     defer w.tmp.cleanup();

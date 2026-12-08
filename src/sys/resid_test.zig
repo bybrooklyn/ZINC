@@ -11,7 +11,7 @@ const MiB = 1 << 20;
 const file_len = 256 * MiB;
 
 test "cgroup floor: a file's cached pages survive a hog that evicts them without it" {
-    if (@import("builtin").os.tag != .linux or std.c.getenv("ZINC_TEST_NO_CGROUP") != null) return error.SkipZigTest;
+    if (@import("builtin").os.tag != .linux or std.c.getenv("ZINC_TEST_NO_CGROUP") != null or std.c.getenv("ZINC_OOM_TESTS") == null) return error.SkipZigTest; // a real OOM kill: final gate only
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     // a delegated scope: zn-test-<pid>, held by a sleep
