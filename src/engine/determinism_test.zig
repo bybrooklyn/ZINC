@@ -105,6 +105,7 @@ pub fn widen(a: std.mem.Allocator) ![]u8 {
 
 const n_tok = 96;
 var bf16_experts = false;
+var round_n: usize = 0; // decode in rounds of this many rows (0: steps)
 var all_resident = false; // every layer's experts in VRAM instead of slots
 pub var cache_opts: @import("xslots.zig").Opts = .{};
 pub var resident_mask: u64 = 0; // these layers' experts in VRAM (defer_test.zig)
@@ -166,7 +167,17 @@ pub fn run(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64) ![
     }
     const out = try gpa.alloc(f32, n_tok * V);
     errdefer gpa.free(out);
-    for (tokens(), 0..) |t, i| @memcpy(out[i * V ..][0..V], (try m.step(&st, t, true)).?);
+    if (round_n > 0) { // speculative rounds that keep every row (verify_dev)
+        const vd = @import("verify_dev.zig");
+        const ts = tokens();
+        var i: usize = 0;
+        while (i < ts.len) : (i += round_n) {
+            const r = ts[i..@min(ts.len, i + round_n)];
+            try testing.expect(vd.ready(m, &st, dev.?, r.len));
+            try vd.run(m, &st, dev.?, r, &.{r.len}, out[i * V ..][0 .. r.len * V], null);
+            try vd.keep(m, &st, dev.?, 0, r, r.len);
+        }
+    } else for (tokens(), 0..) |t, i| @memcpy(out[i * V ..][0..V], (try m.step(&st, t, true)).?);
     if (dev) |d| if (d.dfr) |f| {
         last_dfr = .{ f.kicked, f.landed, f.wrong };
     };
@@ -229,6 +240,32 @@ test "decode is the same with the expert prefetch on and off, bit for bit" {
         try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(a)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b)));
     }
     try testing.expectEqual(made + 3, prefetch.made);
+}
+
+test "rounds are the same with the expert prefetch on and off, bit for bit" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try offload.upload(gpu, &w.model, .{ .reserve = 0 });
+    const pool = try Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    const prefetch = @import("prefetch.zig");
+    defer prefetch.force = null;
+    defer round_n = 0;
+    round_n = 6;
+    const a = try run(&w, gpu, pool, 2, null);
+    defer gpa.free(a);
+    const made = prefetch.made;
+    for ([_]prefetch.Opts{ .{ .min_pct = 0, .stats = true }, .{ .threads = 0, .stats = true } }) |o| {
+        prefetch.force = o;
+        const b = try run(&w, gpu, pool, 2, null);
+        defer gpa.free(b);
+        try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(a)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b)));
+    }
+    try testing.expectEqual(made + 2, prefetch.made);
 }
 
 test "decode on the CPU is the same with one thread or several, bit for bit" {

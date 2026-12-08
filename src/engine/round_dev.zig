@@ -15,6 +15,7 @@ const attn = @import("attn.zig");
 const defer_rows = @import("defer_rows.zig");
 const batch_round = @import("batch_round.zig");
 const round_x = @import("round_x.zig");
+const prefetch = @import("prefetch.zig");
 const row = prefill.row;
 const grid = Dev.grid;
 
@@ -121,6 +122,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     d.gdn_on_dev = true;
     defer d.gdn_on_dev = false;
     if (d.xc) |x| x.beginToken();
+    const ahead = d.ahead.get(d.gpa, m, st, d.xc);
 
     v.landed = ga == null;
     v.n_segs = segs.len;
@@ -194,6 +196,11 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
         v.prof.slots += xn.slots;
         v.prof.distinct += xn.distinct;
         v.prof.gpu_uses += xn.gpu;
+        // the next layer's experts read ahead from these rows (prefetch.zig; not resident ones)
+        if (ahead) |a| if (n <= prefetch.max_rows and !(if (d.xc) |x| x.resident(li) else false)) {
+            a.handoffRows(li, ch.xs[0 .. n * H], n, null, ch.mb.sel[0 .. n * c.top_k]);
+            a.release();
+        };
         if (d.dfr) |f| try defer_rows.land(f, d, li, mo.bp, ch.xs[0 .. n * H], b.inj, n);
         var y = b.y;
         var shy = b.shy;
