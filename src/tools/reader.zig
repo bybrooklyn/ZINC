@@ -72,7 +72,9 @@ pub fn read(a: std.mem.Allocator, page: []const u8) !Page {
     };
     p.blocks = keep.items;
     // mostly link text, or many link blocks among few: an index of other pages
-    p.listing = long < 3 and (link_bytes > text_bytes or (dense_n >= 10 and dense_n * 5 >= blocks_n * 2));
+    // (and the text between the links is short items, not paragraphs)
+    const short = text_bytes < 100 * (blocks_n -| dense_n);
+    p.listing = long < 3 and (link_bytes > text_bytes or (dense_n >= 10 and dense_n * 5 >= blocks_n * 2 and short));
     return p;
 }
 
@@ -405,6 +407,7 @@ test "blog post: no <article>, sidebar and tag cloud dropped, <pre> kept, epoch 
     defer arena.deinit();
     const p = try read(arena.allocator(), @embedFile("testdata/web/blog.html"));
     try std.testing.expectEqualStrings("2026-12-07", p.date);
+    try std.testing.expect(!p.listing);
     const t = try join(arena.allocator(), p.blocks);
     try std.testing.expect(std.mem.indexOf(u8, t, "The first is reasoning support") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "uvx llm openai endpoint http://localhost:8080/v1 \\\n  --model") != null);

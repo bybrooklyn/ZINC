@@ -124,7 +124,7 @@ pub fn pick(a: std.mem.Allocator, secs: []const Section, query: []const u8, from
                     const h = std.mem.trimEnd(u8, s.heading[0..cut(s.heading, 48)], " ,;:(");
                     try rest.print(a, " {s}{s}", .{ h, if (h.len < s.heading.len) "\u{2026}" else "" });
                 }
-            } else if (listed == 12) try rest.appendSlice(a, ", \u{2026}");
+            }
             listed += 1;
             continue;
         }
@@ -139,6 +139,7 @@ pub fn pick(a: std.mem.Allocator, secs: []const Section, query: []const u8, from
         try out.appendSlice(a, s.body[0..n_body]);
         if (n_body < s.body.len) try out.appendSlice(a, " \u{2026}");
     }
+    if (listed > 12) try rest.print(a, " and {d} more", .{listed - 12});
     return .{ .text = out.items, .shown = shown.items, .rest = rest.items, .total = secs.len, .matched = matched };
 }
 
