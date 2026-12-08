@@ -124,13 +124,27 @@ pub const Ahead = struct {
         std.debug.assert(k <= max_k and hidden <= max_h and layers.len >= 2);
         const L = layers.len;
         const a = try gpa.create(Ahead);
-        errdefer gpa.destroy(a);
-        a.* = .{ .gpa = gpa, .io = io, .o = o, .k = k, .layers = try gpa.dupe(bpx.Layer, layers), .routers = try gpa.alloc(Mat, routers.len), .x = try gpa.alloc(f32, hidden), .pred = try gpa.alloc(u32, L * max_k), .tag = try gpa.alloc(U32, L), .logits = try gpa.alloc(f32, max_e), .asked = try gpa.alloc(u32, L), .st = try gpa.alloc(rs.Layer, L), .prev = try gpa.alloc(u32, L * max_k), .prev_n = try gpa.alloc(usize, L), .main_logits = try gpa.alloc(f32, max_e) };
-        for (a.routers, routers, 0..) |*d, r, i| {
+        a.* = .{ .gpa = gpa, .io = io, .o = o, .k = k, .layers = &.{}, .routers = &.{}, .x = &.{}, .pred = &.{}, .tag = &.{}, .logits = &.{}, .asked = &.{}, .st = &.{}, .prev = &.{}, .prev_n = &.{}, .main_logits = &.{} };
+        errdefer a.free(); // what is allocated so far: the rest is empty
+        a.layers = try gpa.dupe(bpx.Layer, layers);
+        a.routers = try gpa.alloc(Mat, routers.len);
+        for (a.routers, routers) |*d, r| {
             std.debug.assert(r.rows <= max_e);
             d.* = r;
-            d.data = if (i == 0) &.{} else try gpa.dupe(u8, r.data);
+            d.data = &.{};
         }
+        if (routers.len > 1) for (a.routers[1..], routers[1..]) |*d, r| {
+            d.data = try gpa.dupe(u8, r.data);
+        };
+        a.x = try gpa.alloc(f32, hidden);
+        a.pred = try gpa.alloc(u32, L * max_k);
+        a.tag = try gpa.alloc(U32, L);
+        a.logits = try gpa.alloc(f32, max_e);
+        a.asked = try gpa.alloc(u32, L);
+        a.st = try gpa.alloc(rs.Layer, L);
+        a.prev = try gpa.alloc(u32, L * max_k);
+        a.prev_n = try gpa.alloc(usize, L);
+        a.main_logits = try gpa.alloc(f32, max_e);
         @memset(a.tag, .init(0));
         @memset(a.asked, 0);
         @memset(a.st, .{});
@@ -155,7 +169,11 @@ pub const Ahead = struct {
         for (a.threads[0..a.n_threads]) |t| t.join();
         if (a.o.stats) rs.print(a.st, a.k);
         if (a.o.threads > 0 and a.tokens > 0) std.debug.print("expert prefetch: {d} of {d} tokens paused (under {d}% hits)\n", .{ a.paused, a.tokens, a.o.min_pct });
-        if (a.routers.len > 1) for (a.routers[1..]) |r| a.gpa.free(r.data);
+        a.free();
+    }
+
+    fn free(a: *Ahead) void {
+        for (a.routers) |r| a.gpa.free(r.data); // router 0 is not copied: empty
         inline for (.{ "layers", "routers", "x", "pred", "tag", "logits", "asked", "st", "prev", "prev_n", "main_logits" }) |f| a.gpa.free(@field(a, f));
         a.gpa.destroy(a);
     }
