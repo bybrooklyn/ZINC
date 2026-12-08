@@ -41,6 +41,7 @@ pub const Hook = state.Hook;
 pub const Pool = @import("pool.zig").Pool;
 pub const spec = @import("spec.zig");
 pub const dflash = @import("dflash.zig");
+pub const spec_mix = @import("spec_mix.zig");
 pub const taps = @import("taps.zig");
 pub const Session = @import("session.zig").Session;
 pub const Gpu = @import("gpu.zig").Gpu;
@@ -520,6 +521,7 @@ test {
     _ = @import("q8g_test.zig");
     _ = @import("verify_test.zig");
     _ = @import("dflash.zig");
+    _ = @import("spec_mix.zig");
     _ = @import("dflash_test.zig");
     _ = @import("taps.zig");
     _ = @import("gdn_round.zig");

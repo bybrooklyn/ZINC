@@ -32,6 +32,8 @@ pub const Options = struct {
     alt: ?Drafter = null,
     /// Depth from measured acceptance and round times (Depth), instead of max_draft always.
     adapt: bool = false,
+    /// Several sources (spec_mix.zig): it plans each round; drafter and alt are its two.
+    mix: ?*@import("spec_mix.zig").Mix = null,
 };
 
 /// gen and serve adapt the depth unless ZINC_SPEC_FIXED=1 (always max_draft, and the gate).

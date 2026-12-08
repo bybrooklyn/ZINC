@@ -555,8 +555,8 @@ pub const Session = struct {
         const V = self.model.cfg.vocab_size;
         // a second drafter's branch (on the device trunk): room for two paths
         // a grammar constraint advances while walking, so one path only
-        // (a block drafter's taps come from one path: no trees with it)
-        const tree = options.alt != null and self.st.dev != null and self.constraint == null and spec.treeAt(params.temperature) and !options.drafter.taps;
+        // (a block drafter's taps: the kept branch's rows move first, verifyTree)
+        const tree = options.alt != null and self.st.dev != null and self.constraint == null and spec.treeAt(params.temperature);
         self.spec_depth.fixed_draft = options.drafter.taps;
         const paths: usize = if (tree) 2 else 1;
         const tokens = try alloc.alloc(u32, cap + 2);
@@ -594,6 +594,7 @@ pub const Session = struct {
             self.history.appendAssumeCapacity(last);
             var propose_ns: u64 = 0;
             var draft_ns: u64 = 0; // (always timed: Depth reads it)
+            if (options.mix) |mx| mx.skip(); // (plan sets it when the mix drafts)
             const forced = if (self.constraint) |c| c.forced() else &.{};
             const proposed = if (forced.len > 0 and out.len > 0) blk: {
                 const n = @min(forced.len, out.len); // the grammar's forced run: drafts that hold
@@ -601,7 +602,7 @@ pub const Session = struct {
                 break :blk n;
             } else if (out.len > 0 and gate.paused == 0) blk: {
                 const most = @min(out.len, options.max_draft);
-                const want = if (options.adapt) self.spec_depth.pick(most) else most;
+                const want = if (options.mix) |mx| (if (mx.plan(&self.spec_depth, most, tree, self.history.items).a) |a| a.k else 0) else if (options.adapt) self.spec_depth.pick(most) else most;
                 if (want == 0) break :blk 0;
                 const clock = HeadClock.start(self);
                 const t0 = Gpu.now();
@@ -936,6 +937,7 @@ pub const Session = struct {
         // the kept path in the places the caller reads
         @memcpy(tokens[0..consumed], nodes[o..][0..consumed]);
         if (rows.len > 0 and b_wins) std.mem.copyForwards(f32, rows[0 .. consumed * W], rows[o * W ..][0 .. consumed * W]);
+        if (b_wins) if (self.st.taps) |tp| tp.keep(o, consumed);
         if (greedy) try verify_dev.rowTo(d, o + w.position, self.st.logits) else if (self.output == null) @memcpy(self.st.logits, logits[(o + w.position) * V ..][0..V]);
         tokens[consumed] = w.next;
         self.spec_stats.tree_rounds += 1;

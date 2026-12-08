@@ -9,6 +9,8 @@ const devstep = @import("devstep.zig");
 const Session = @import("session.zig").Session;
 const dflash = @import("dflash.zig");
 const Taps = @import("taps.zig").Taps;
+const spec = @import("spec.zig");
+const Mix = @import("spec_mix.zig").Mix;
 const tiny = @import("testdata.zig");
 
 const targets = [_]usize{ 1, 3 };
@@ -227,5 +229,151 @@ test "DFlash2 on the device trunk: greedy output unchanged, taps from device ste
     }
     try testing.expect(drafted > 0);
     try testing.expect(dev.vf != null); // rounds ran on the device
+    try testing.expect(!gpu.failed);
+}
+
+/// Proposes the known greedy continuation (its last draft wrong every other round) while
+/// the drafter it wraps runs on the same hooks, so rounds accept 0..k drafts.
+const Oracle = struct {
+    inner: spec.Drafter,
+    continuation: []const u32,
+    prompt_len: usize,
+    round: usize = 0,
+
+    fn drafter(self: *Oracle) spec.Drafter {
+        var d = self.inner;
+        d.ctx = self;
+        d.propose = propose;
+        d.prompt = prompt;
+        d.accept = accept;
+        return d;
+    }
+    fn propose(ctx: *anyopaque, history: []const u32, out: []u32) usize {
+        const self: *Oracle = @ptrCast(@alignCast(ctx));
+        _ = self.inner.propose(self.inner.ctx, history, out);
+        const at = history.len - self.prompt_len;
+        const n = @min(out.len, self.continuation.len -| at);
+        for (out[0..n], self.continuation[at..][0..n], 0..) |*id, want, i| {
+            id.* = if (self.round % 2 == 1 and i + 1 == n) (want + 1) % 320 else want;
+        }
+        self.round += 1;
+        return n;
+    }
+    fn prompt(ctx: *anyopaque, prefix: []const u32, kept: bool) void {
+        const self: *Oracle = @ptrCast(@alignCast(ctx));
+        self.inner.prompt.?(self.inner.ctx, prefix, kept);
+    }
+    fn accept(ctx: *anyopaque, tokens: []const u32, streams: []const f32) void {
+        const self: *Oracle = @ptrCast(@alignCast(ctx));
+        self.inner.accept.?(self.inner.ctx, tokens, streams);
+    }
+};
+
+/// Drafts token 1, which the tiny model does not emit after these prompts (a branch that
+/// never holds, so it never merges with the other); an MTP-kind source (streams kept).
+const Junk = struct {
+    fn propose(_: *anyopaque, _: []const u32, out: []u32) usize {
+        @memset(out, 1);
+        return out.len;
+    }
+};
+
+test "DFlash2 in a mix with lookup: greedy output unchanged, its context the teacher-forced one" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const df = try tinyDrafter(a, &model);
+    defer df.deinit();
+    const ref = try tinyDrafter(a, &model);
+    defer ref.deinit();
+    const prompt = [_]u32{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264, 3, 141, 59, 26 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    const want = try plain.generate(gpa, &prompt, 40, null, .{});
+    defer gpa.free(want);
+    var o: Oracle = .{ .inner = df.drafter(), .continuation = want, .prompt_len = prompt.len };
+    var look = try spec.Lookup.init(gpa, 4, .{ .min_match = 1 });
+    defer look.deinit();
+    var mix: Mix = .{};
+    mix.add(.lookup, look.specOptions().drafter);
+    mix.add(.dflash, o.drafter());
+    try testing.expect(mix.primary().taps); // (no source reads the streams)
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    s.st.taps = &df.taps;
+    s.st.prefill_chunk = 5;
+    s.speculative = .{ .drafter = mix.primary(), .alt = mix.second(), .mix = &mix, .max_draft = 7, .adapt = true };
+    const got = try s.generate(gpa, &prompt, 40, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u32, want, got);
+    try testing.expect(mix.srcs[1].picked > 0 and mix.srcs[1].accepted > 0);
+    try testing.expectEqualSlices(u32, s.history.items, df.seen.items);
+    const got_heads = try Heads.of(a, df, 42, df.seen.items.len);
+    try Heads.expectNear(try teacherForced(a, &model, ref, s.history.items, 42), got_heads, 1e-3);
+}
+
+test "DFlash2 in a two-branch mix on the device trunk: the kept branch's taps feed it" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = offload.upload(gpu, &model, .{ .reserve = 0 }) catch return error.SkipZigTest;
+    const dev = try devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    devstep.gpu_attn = true; // (a tree round needs the attention mirror)
+    defer devstep.gpu_attn = false;
+    const ref = try tinyDrafter(a, &model);
+    defer ref.deinit();
+    const prompt = [_]u32{ 3, 141, 59, 26, 5, 35, 89, 79, 32, 38, 46, 264, 3, 141, 59, 26 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    plain.st.gpu = gpu;
+    plain.st.dev = dev;
+    plain.st.trunk = dev;
+    const want = try plain.generate(gpa, &prompt, 40, null, .{});
+    defer gpa.free(want);
+    // the drafter's branch first, then second (it wins the tree: its rows start at `o`)
+    for ([_]bool{ true, false }) |dflash_first| {
+        const df = try tinyDrafter(a, &model);
+        defer df.deinit();
+        df.bf16 = true;
+        try df.useGpu(gpu);
+        var o: Oracle = .{ .inner = df.drafter(), .continuation = want, .prompt_len = prompt.len };
+        var mix: Mix = .{};
+        mix.add(.mtp, .{ .ctx = undefined, .propose = Junk.propose });
+        mix.add(.dflash, o.drafter());
+        mix.fixed = if (dflash_first) .{ .a = .{ .src = 1, .k = 4 }, .b = .{ .src = 0, .k = 4 } } else .{ .a = .{ .src = 0, .k = 4 }, .b = .{ .src = 1, .k = 4 } };
+        var s = try Session.init(gpa, &model, null);
+        defer s.deinit();
+        s.st.gpu = gpu;
+        s.st.dev = dev;
+        s.st.trunk = dev;
+        s.st.taps = &df.taps;
+        s.st.prefill_chunk = 5;
+        s.speculative = .{ .drafter = mix.primary(), .alt = mix.second(), .mix = &mix, .max_draft = 7, .adapt = true };
+        const got = try s.generate(gpa, &prompt, 40, null, .{});
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u32, want, got);
+        if (dev.ad == null or dev.ad_failed) return error.SkipZigTest; // no mirror: chains only
+        try testing.expect(s.spec_stats.tree_rounds > 0);
+        if (!dflash_first) try testing.expect(s.spec_stats.alt_wins > 0);
+        try testing.expect(mix.srcs[1].accepted > 0);
+        try testing.expectEqualSlices(u32, s.history.items, df.seen.items);
+        const got_heads = try Heads.of(a, df, 42, df.seen.items.len);
+        try Heads.expectNear(try teacherForced(a, &model, ref, s.history.items, 42), got_heads, 2e-2);
+    }
     try testing.expect(!gpu.failed);
 }
