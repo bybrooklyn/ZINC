@@ -41,7 +41,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     rnd.bytes(std.mem.sliceAsBytes(lm));
     for (lm) |*w| w.* = (w.* & 0x807f) | 0x3c00; // finite, magnitudes in [2^-7, 2^-6)
     const lm_head: @import("../engine/mat.zig").Mat = .{ .enc = .bf16, .rows = V, .cols = H, .data = std.mem.sliceAsBytes(lm) };
-    try gpu.uploadQ8(lm_head);
+    // ZINC_BENCH_MTP_SMALL=1: only the new draft path (no full lm_head in VRAM: ~0.6 GB less)
+    const small = std.c.getenv("ZINC_BENCH_MTP_SMALL") != null;
+    if (!small) try gpu.uploadQ8(lm_head);
     var base: engine.Model = undefined;
     base.cfg = cfg;
     base.embed = lm_head; // any [V][H] table
@@ -55,6 +57,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     var dev_head = try engine.Mtp.init(gpa, &base, &ckpt);
     defer dev_head.deinit();
     dev_head.setPool(pool);
+    const ids = try a.alloc(u32, engine.draft_vocab.default_n); // (which ids does not change the cost)
+    for (ids, 0..) |*t, i| t.* = @intCast(i);
+    if (small) {
+        try dev_head.setVocab(ids);
+        try dev_head.bitplaneExperts(null);
+    }
     dev_head.useGpu(gpu);
     if (dev_head.dev == null) {
         try out.writeAll("bench mtp: the head's matrices did not all fit in VRAM\n");
@@ -72,15 +80,23 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
     for (hid) |*v| v.* = rnd.floatNorm(f32);
     const toks = try a.alloc(u32, 64);
     for (toks) |*t| t.* = rnd.uintLessThan(u32, @intCast(V));
+    if (small) {
+        dev_head.giveExperts();
+        try measure(out, &dev_head, "device step, bitplane experts (CPU), 32K draft vocabulary", hid, toks);
+        dev_head.takeExperts();
+        if (dev_head.expertsHeld()) {
+            try measure(out, &dev_head, "device step, experts in VRAM, 32K draft vocabulary", hid, toks);
+        } else try out.print("(no VRAM for the head's experts: {d} MiB free)\n", .{gpu.freeVram() >> 20});
+        try out.flush();
+        return 0;
+    }
     try measure(out, &dev_head, "device step, BF16 experts", hid, toks);
     const tq = engine.Gpu.now();
     try dev_head.quantizeExperts();
     try out.print("(4-bit experts made in {d:.1} s)\n", .{ms(engine.Gpu.now() - tq) / 1000});
     try measure(out, &dev_head, "device step, 4-bit experts", hid, toks);
     try measure(out, &host_head, "host, BF16 experts", hid, toks);
-    // the draft vocabulary: the first 32K ids' rows (which ones does not change the cost)
-    const ids = try a.alloc(u32, engine.draft_vocab.default_n);
-    for (ids, 0..) |*t, i| t.* = @intCast(i);
+    // the draft vocabulary: the first 32K ids' rows
     const full = try a.dupe(f32, try dev_head.draftLogits(hid[0..W], toks[0], dev_head.state.pos));
     try dev_head.truncate(dev_head.state.pos - 1);
     try dev_head.setVocab(ids);
