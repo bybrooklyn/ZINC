@@ -202,7 +202,7 @@ fn unusable(a: std.mem.Allocator, io: std.Io, home: []const u8, c: wizard.SavedC
     if (e.len > 0 and !std.mem.eql(u8, e, "none")) std.Io.Dir.cwd().access(io, e, .{}) catch return "experts: no such file";
     if (c.mtp == .on) std.Io.Dir.cwd().access(io, try dataPath(a, io, home, "models/mtp.safetensors"), .{}) catch return "mtp: on needs the MTP head (zn pull --mtp)";
     // the address must be this machine's: bind it on any free port
-    const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+    const sock = @import("../sys/os.zig").tcpSocket();
     if (sock < 0) return null;
     defer _ = std.c.close(sock);
     var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = 0, .addr = @bitCast(c.host) };

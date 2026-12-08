@@ -50,6 +50,15 @@ pub fn macMem() ?MacMem {
     return if (zinc_mac_mem(&m)) m else null;
 }
 
+/// A TCP socket with CLOEXEC: std.c.SOCK.CLOEXEC is Linux's (on macOS it is a std.posix
+/// shim that raw socket() rejects), so elsewhere fcntl sets it.
+pub fn tcpSocket() std.c.fd_t {
+    if (linux) return std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+    const s = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    if (s >= 0) _ = std.c.fcntl(s, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    return s;
+}
+
 /// A sysctl string ("machdep.cpu.brand_string"), or null.
 pub fn sysctlStr(name: [*:0]const u8, buf: []u8) ?[]const u8 {
     if (!zinc_sysctl_str(name, buf.ptr, buf.len)) return null;

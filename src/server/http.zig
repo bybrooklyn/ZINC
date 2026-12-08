@@ -1814,7 +1814,7 @@ fn drained(io: ?std.Io, ms: i64) bool {
 }
 
 fn listenOn(host: [4]u8, port: u16) !std.c.fd_t {
-    const sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+    const sock = @import("../sys/os.zig").tcpSocket();
     if (sock < 0) return error.SocketFailed;
     errdefer _ = std.c.close(sock);
     var one: c_int = 1;
