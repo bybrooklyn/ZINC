@@ -802,6 +802,70 @@ test "the tensor-core GEMM gives mm_q8q8's floats, ragged rows and token counts"
     try testing.expect(!gpu.failed);
 }
 
+test "bf16 GEMM on the tensor cores: within 2e-3 of |w x| (2-norm) of exact, ragged shapes" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    defer gpu_zig.tc_off = false;
+    gpu.bf_tc = true; // (prefill_dev's)
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const calls0 = gpu_zig.bf80_calls;
+    var prng = std.Random.DefaultPrng.init(0xbf16);
+    const rnd = prng.random();
+    for ([_][2]usize{ .{ 32, 64 }, .{ 300, 2048 }, .{ 1030, 512 } }) |rc| {
+        const rows = rc[0];
+        const cols = rc[1];
+        const raw = try a.alloc(u16, rows * cols);
+        for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32) * 0.02);
+        const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+        try gpu.upload(m);
+        for ([_]usize{ 17, 100, 513 }) |n| {
+            const x = try a.alloc(f32, n * cols);
+            // rows of very different sizes, with outliers (the F16 copy is scaled a row)
+            for (x, 0..) |*v, i| v.* = rnd.floatNorm(f32) * std.math.pow(f32, 10, @floatFromInt(@as(i32, @intCast(i / cols % 9)) - 4)) * @as(f32, if (i % 61 == 0) 40 else 1);
+            const dx = try gpu.allocF32(n * cols);
+            defer gpu.freeDev(dx);
+            const dy = try gpu.allocF32(n * rows);
+            defer gpu.freeDev(dy);
+            try gpu.put(dx, x);
+            var got: [2][]f32 = undefined;
+            for (&got, [_]bool{ false, true }) |*g, off| { // the tensor cores, then mm_bf16
+                gpu_zig.tc_off = off;
+                try gpu.mmDev(m, n, dx, dy);
+                g.* = try a.alloc(f32, n * rows);
+                try gpu.get(g.*, dy);
+            }
+            // each output within 2e-3 of the 2-norm of its products (F16 x: ~3e-4 typical),
+            // and their RMS within 5e-4; mm_bf16's F32 sums within K 2^-24 of the 1-norm
+            var e2: f64 = 0;
+            var n2: f64 = 0;
+            for (0..n) |t| {
+                var r = t % 7; // a seventh of the rows, all tokens
+                while (r < rows) : (r += 7) {
+                    var s: f64 = 0;
+                    var mag: f64 = 0;
+                    var sq: f64 = 0;
+                    for (0..cols) |j| {
+                        const p = @as(f64, safetensors.bf16ToF32(raw[r * cols + j])) * x[t * cols + j];
+                        s += p;
+                        mag += @abs(p);
+                        sq += p * p;
+                    }
+                    const e = @abs(got[0][t * rows + r] - s);
+                    try testing.expect(e <= 2e-3 * @sqrt(sq) + 1e-30);
+                    try testing.expect(@abs(got[1][t * rows + r] - s) <= @as(f64, @floatFromInt(cols)) * 0x1p-24 * mag + 1e-30);
+                    e2 += e * e;
+                    n2 += sq;
+                }
+            }
+            try testing.expect(@sqrt(e2) <= 5e-4 * @sqrt(n2));
+        }
+    }
+    try testing.expect(gpu_zig.bf80_calls > calls0 or gpu.mod80 == null);
+    try testing.expect(!gpu.failed);
+}
+
 test "mmDevEach failing part way leaves no int8 copy for the next mmDev to reuse" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();

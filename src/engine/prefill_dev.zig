@@ -145,6 +145,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const graphs = gpu.graphs_on;
     gpu.graphs_on = false; // chunk sizes vary
     defer gpu.graphs_on = graphs;
+    gpu.bf_tc = true; // a bf16 trunk's GEMMs on the tensor cores
+    defer gpu.bf_tc = false;
     const per = chunkFor(m, st, d, tokens.len, @max(1, per_in));
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();

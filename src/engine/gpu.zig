@@ -30,6 +30,9 @@ var gemm_off = false;
 pub var tc_off = false;
 pub var tc_calls: usize = 0; // tests check the path ran
 pub var tc80_calls: usize = 0;
+pub var bf80_calls: usize = 0; // bf16 weights on the tensor cores (mm_bf16_tc80)
+/// ZINC_BF16_TC=0: bf16 GEMMs on mm_bf16 (F32 activations, CUDA cores), not the tensor cores.
+pub var bf_tc_off = false;
 /// Up to this many rows of X run the skinny kernels (rounds); ZINC_NO_SKINNY=1: the
 /// batched ones (A/B).
 pub const skinny_max = 16;
@@ -116,13 +119,17 @@ pub const Gpu = struct {
     k_gemm_tc: ?hal.Func = null, // mm_q8q8_tc
     coop: bool = false, // Vulkan: int8 cooperative matrices (mm_q8q8_tc)
     k_gemm80: ?[2]hal.Func = null, // mm_q8q8_tc80, mm_q8q8_tc80s
-    bq: hal.DevPtr = 0, // int8 copy of a token chunk for mm_q8q8, and its scales
+    k_bf80: ?[3]hal.Func = null, // k_f16_rows, mm_bf16_tc80, mm_bf16_tc80s
+    bq: hal.DevPtr = 0, // int8 (or F16) copy of a token chunk for the GEMMs, and its scales
     bs: hal.DevPtr = 0,
-    bcap: usize = 0, // segments whose launches changed (run directly, recorded again)
-    bq_of: [3]usize = .{ 0, 0, 0 }, // x, cols, n that bq holds; reused by mmDevEach
+    bcap: usize = 0, // bytes of bq (bs: a sixteenth)
+    bq_of: [4]usize = @splat(0), // x, cols, n and kind (0 int8, 1 F16) bq holds; mmDevEach reuses it
     bq_keep: bool = false,
     // int8 activations for int8 weights (dp4a): set by the device step
     act8: bool = false,
+    /// bf16 GEMMs of 17+ tokens on the tensor cores (F16 activations): prefill_dev sets it;
+    /// rounds and batches keep mm_bf16's floats (plain steps' sums).
+    bf_tc: bool = false,
     xslots: [8]XSlot = undefined,
     n_xslots: usize = 0,
     k8: ?[3]hal.Func = null, // k_quant_x, mv_warp_q8q8, mv_block_q8q8 (looked up once)
@@ -156,6 +163,7 @@ pub const Gpu = struct {
             return error.NoGpu;
         }
         tc_off = std.c.getenv("ZINC_NO_TC") != null;
+        bf_tc_off = if (std.c.getenv("ZINC_BF16_TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
         if (!B.init(ordinal)) {
             if (hal.hip) diag.set("HIP: {s}", .{B.hipStatus()}) else diag.set("no GPU {d} (no NVIDIA driver or Vulkan device, or ZINC_GPU=cpu)", .{ordinal});
             return error.NoGpu;
@@ -810,7 +818,7 @@ pub const Gpu = struct {
 
     /// mmDev of each ms[i] into ys[i], all on x: x goes to int8 once.
     pub fn mmDevEach(self: *Gpu, ms: []const Mat, n: usize, x: hal.DevPtr, ys: []const hal.DevPtr) !void {
-        self.bq_of = .{ 0, 0, 0 }; // (x may have changed since bq was made)
+        self.bq_of = @splat(0); // (x may have changed since bq was made)
         defer self.bq_keep = false; // (on an error too: the next mmDev's x may differ)
         for (ms, ys, 0..) |m, y, i| {
             self.bq_keep = i > 0;
@@ -841,6 +849,25 @@ pub const Gpu = struct {
         const keep = self.bq_keep and self.bq_of[0] == x and self.bq_of[1] == m.cols and self.bq_of[2] == n;
         self.bq_keep = false;
         if (n <= skinny_max and !skinny_off and !hal.metal) return self.skinny(w, enc, m.rows, m.cols, n, x, y, keep);
+        // bf16 weights on the tensor cores: the tokens to F16 (scaled a row), F32 sums
+        if (self.bf_tc and !w.q8 and enc == .bf16 and m.rows >= 32 and m.cols % 32 == 0 and !tc_off and !bf_tc_off and self.mod80 != null) {
+            if (self.k_bf80 == null) self.k_bf80 = .{ (try self.func80("k_f16_rows")).?, (try self.func80("mm_bf16_tc80")).?, (try self.func80("mm_bf16_tc80s")).? };
+            const k = self.k_bf80.?;
+            const same = keep and self.bq_of[3] == 1;
+            try self.ensureBq(2 * n * m.cols);
+            var pq = self.bq;
+            var ps = self.bs;
+            if (!same) {
+                var pc = cols;
+                var pr = [_]?*anyopaque{ &px, &pq, &ps, &pc };
+                try self.launch(k[0], .{ nn, 1, 1 }, .{ 256, 1, 1 }, 0, &pr);
+            }
+            self.bq_of = .{ x, m.cols, n, 1 };
+            bf80_calls += 1;
+            const bm: u32 = if (rows >= 1024) 128 else 64;
+            var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
+            return self.launch(k[@as(usize, 1) + @intFromBool(bm == 64)], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
+        }
         // (fewer rows from 64 tokens: int8 as decode's matvecs, not float activations)
         if (w.q8 and !w.fact and w.gl == 6 and self.act8 and m.cols % 64 == 0 and (m.rows >= 256 or n >= 64) and blocks >= 16 and !gemm_off) {
             // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
@@ -869,26 +896,31 @@ pub const Gpu = struct {
     /// x ([n][cols]) to int8 per 64 in bq and bs; keep: they hold it already (mmDevEach).
     fn quantRows(self: *Gpu, x: hal.DevPtr, cols: usize, n: usize, keep: bool) !void {
         const need = n * cols;
-        if (need > self.bcap) {
-            self.bq_of = .{ 0, 0, 0 };
-            try self.segEnd(); // allocating syncs: not inside a capture
-            // freed and zeroed first: a failed alloc below leaves nothing freed twice
-            B.free(self.bq);
-            B.free(self.bs);
-            self.bq = 0;
-            self.bs = 0;
-            self.bcap = 0;
-            self.bq = try B.alloc(need);
-            self.bs = try B.alloc(need / 64 * 4);
-            self.bcap = need;
-        }
+        const same = keep and self.bq_of[3] == 0; // (not an F16 copy)
+        try self.ensureBq(need);
         var px = x;
         var pq = self.bq;
         var ps = self.bs;
         var flat: u32 = @intCast(need);
         var pqx = [_]?*anyopaque{ &px, &pq, &ps, &flat };
-        if (!keep) try self.launch((try self.act8Funcs())[0], .{ @intCast((need / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &pqx);
-        self.bq_of = .{ x, cols, n };
+        if (!same) try self.launch((try self.act8Funcs())[0], .{ @intCast((need / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &pqx);
+        self.bq_of = .{ x, cols, n, 0 };
+    }
+
+    /// bq of `bytes` or more, bs of a sixteenth (int8's scale per 64; F16's per token).
+    fn ensureBq(self: *Gpu, bytes: usize) !void {
+        if (bytes <= self.bcap) return;
+        self.bq_of = @splat(0);
+        try self.segEnd(); // allocating syncs: not inside a capture
+        // freed and zeroed first: a failed alloc below leaves nothing freed twice
+        B.free(self.bq);
+        B.free(self.bs);
+        self.bq = 0;
+        self.bs = 0;
+        self.bcap = 0;
+        self.bq = try B.alloc(bytes);
+        self.bs = try B.alloc(bytes / 16);
+        self.bcap = bytes;
     }
 
     /// Y = W X for a few rows of X (rounds): the weights read once, each row summed as
