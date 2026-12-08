@@ -11,15 +11,16 @@ const closed: u64 = std.math.maxInt(u32);
 const topo = @import("../gov/topo.zig");
 
 /// Thread i (the caller is 0) on physical core i (sysfs topology): `.core` lets it use both
-/// SMT siblings, `.cpu` only the first. Off by default: on a busy desktop a pinned thread
-/// cannot move away from a loaded core.
+/// SMT siblings, `.cpu` only the first. On by default (`zn bench experts` on a loaded box:
+/// 378 vs 608 us a layer; 16 threads on the SMT siblings 767): the caller (the step thread)
+/// stays unpinned, core 0 left to it, so threads it starts later are not held to one core.
 pub const Pin = enum { off, core, cpu };
 
-/// ZINC_PIN=1 (or core): .core; ZINC_PIN=cpu: .cpu.
+/// .core unless ZINC_PIN=0 (or off); ZINC_PIN=cpu: .cpu. Tests: off (their pools run side by side).
 pub fn pinFromEnv() Pin {
-    const v = std.mem.span(std.c.getenv("ZINC_PIN") orelse return .off);
-    if (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "core")) return .core;
-    return if (std.mem.eql(u8, v, "cpu")) .cpu else .off;
+    const v = std.mem.span(std.c.getenv("ZINC_PIN") orelse return if (@import("builtin").is_test) .off else .core);
+    if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off")) return .off;
+    return if (std.mem.eql(u8, v, "cpu")) .cpu else .core;
 }
 
 /// Worker threads for row-parallel matvecs. Idle workers sleep on a futex.
@@ -40,7 +41,7 @@ pub const Pool = struct {
     /// `n_threads` counts the calling thread, so it spawns `n_threads - 1` workers. If a spawn
     /// fails, the workers already started are stopped and everything is freed once.
     pub fn create(gpa: std.mem.Allocator, io: std.Io, n_threads: usize) !*Pool {
-        return createPinned(gpa, io, n_threads, pinFromEnv(), true);
+        return createPinned(gpa, io, n_threads, pinFromEnv(), false);
     }
 
     /// With `caller`, the calling thread is pinned to core 0 too, for good.
