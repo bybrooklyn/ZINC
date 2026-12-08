@@ -242,3 +242,7 @@ void main() {
 #endif
 }
 #endif
+
+#ifdef SKINNY
+#include "skinny.glsl"
+#endif
