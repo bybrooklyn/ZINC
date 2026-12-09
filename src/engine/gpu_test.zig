@@ -358,6 +358,30 @@ test "plain greedy decode: GPU argmax gives the full-logits chain's 32 tokens" {
     try testing.expect(runs[0].len >= 4);
     try testing.expectEqualSlices(u32, runs[0], runs[1]);
     try testing.expectEqualSlices(u32, want[0..runs[0].len], runs[0]);
+
+    // Fallback: the trunk vanishes after the first token (stepArgmax null):
+    // full rows from there, same tokens (no stale next_id).
+    _ = unsetenv("ZINC_HOST_ARGMAX");
+    {
+        const Drop = struct {
+            sess: *Session,
+            list: std.ArrayList(u32) = .empty,
+            fn on(c: *@This(), id: u32) anyerror!void {
+                try c.list.append(testing.allocator, id);
+                if (c.list.items.len == 1) c.sess.st.dev = null; // no trunk at the first step
+            }
+        };
+        var sess = try Session.init(gpa, &model, null);
+        defer sess.deinit();
+        sess.st.gpu = gpu;
+        sess.st.dev = dev;
+        sess.st.trunk = dev;
+        var drop: Drop = .{ .sess = &sess };
+        defer drop.list.deinit(gpa);
+        _ = try sess.generateStream(gpa, &prompt, 32, null, .{}, &drop, Drop.on);
+        try testing.expect(drop.list.items.len >= 4);
+        try testing.expectEqualSlices(u32, want[0..drop.list.items.len], drop.list.items);
+    }
     try testing.expect(!gpu.failed);
 }
 

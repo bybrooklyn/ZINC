@@ -595,6 +595,7 @@ pub const Session = struct {
                     next_id = id;
                 } else {
                     argmax_step = false; // no trunk after all: full rows from here
+                    next_id = null; // the fresh row decides the next token, not the stale id
                     logits = (try self.model.stepWithOutput(&self.st, next, true, self.output)).?;
                 }
             } else {
