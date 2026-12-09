@@ -10,6 +10,7 @@ const quantize = @import("quantize.zig");
 const trunk_cache = @import("trunk_cache.zig");
 const mtp_x = @import("mtp_x.zig");
 const lowrank = @import("lowrank_head.zig");
+const predict_trace = @import("predict_trace.zig");
 
 pub const Mtp = struct {
     decoder: engine.Model,
@@ -372,7 +373,10 @@ pub const Mtp = struct {
         errdefer self.rewind(pos);
         const logits = if (self.dev) |d| try self.devAppend(d, state_hidden, token, want_logits) else blk: {
             self.fuse(state_hidden, token, st.streams);
+            predict_trace.draft_open = st.ptrace;
+            predict_trace.draft_x_fresh = false;
             _ = try self.decoder.stepFromStreams(st, token, false, null);
+            predict_trace.draft_open = false;
             break :blk if (want_logits) try self.hostHead() else null;
         };
         self.tails.appendSliceAssumeCapacity(st.layers[0].attn.?.tail);
@@ -441,7 +445,12 @@ pub const Mtp = struct {
     /// The draft: the argmax over the draft vocabulary (all of it without one).
     pub fn draftNext(self: *Mtp, state_hidden: []const f32, token: u32, pos: usize) !u32 {
         const i = sampler.argmax(try self.draftLogits(state_hidden, token, pos));
-        return if (self.vocab) |v| v[i] else i;
+        const out: u32 = if (self.vocab) |v| v[i] else @intCast(i);
+        if (self.state.ptrace) {
+            predict_trace.mtpDraft(out, self.state.pos - 1, self.hidden(), if (predict_trace.draft_x_fresh) predict_trace.draft_x[0..self.decoder.cfg.hidden_size] else null);
+            predict_trace.draft_x_fresh = false;
+        }
+        return out;
     }
 };
 

@@ -30,6 +30,7 @@ jobs:
       - run: bash -n install.sh
       - run: zig build check -Dcpu=x86_64_v4+avx512vnni+gfni
       - run: zig build test-all -Dcpu=x86_64_v3 --release=fast --summary all --test-timeout 10m
+      - run: python3 -c "import numpy" && python3 tools/predict/test_predict.py
   cross:
     runs-on: ubuntu-latest
     strategy:

@@ -10,6 +10,7 @@ const matvec = mat.matvec;
 const State = @import("state.zig").State;
 const Pool = @import("pool.zig").Pool;
 const route_trace = @import("route_trace.zig");
+const predict_trace = @import("predict_trace.zig");
 const math = @import("math.zig");
 const sigmoid = math.sigmoid;
 const silu = math.silu;
@@ -69,6 +70,7 @@ pub fn step(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f
     // the router and the shared expert's input projections read the same x: one GPU trip
     st.matvecs(&.{ m.router, m.sh_gate, m.sh_up, m.sh_scale }, x, &.{ logits, st.moe_sg[0..S], st.moe_su[0..S], &scale });
     st.timeDecode(.shared_router, start);
+    if (st.ptrace) predict_trace.noteDraftX(x);
     routed(c, st, m, li, x, logits, out);
     const shared_start = st.decodeNow();
     sharedOut(c, st, m, scale[0], st.moe_y[0..H], out);
@@ -110,6 +112,7 @@ pub fn routeSel(c: *const Config, st: *State, li: usize, logits: []const f32) us
         wts = wts[0..kept];
     }
     if (route_trace.on()) route_trace.add(c.layer_kinds.len, c.num_experts, top_k, li, 1, top_k, sel.len, sel, wts);
+    if (st.ptrace) predict_trace.layer(li, st.x[0..c.hidden_size], sel, wts);
     return sel.len;
 }
 
@@ -314,6 +317,7 @@ pub fn sortSlots(b: *const Batch, ns: usize, E: usize) void {
 pub fn batchRouted(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batch, n: usize, x: []const f32, out: []f32) void {
     const router_start = st.decodeNow();
     routeBatch(c, li, b, n);
+    if (st.ptrace) predict_trace.batchLayer(st.allocator, li, x, b.sel, b.wts, n);
     if (st.routes) |g| g.put(li, n, b.sel, c.top_k);
     st.timeDecode(.shared_router, router_start);
     batchChosen(c, st, m, li, b, n, x, out);

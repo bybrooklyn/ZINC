@@ -18,6 +18,7 @@ const kv_room = @import("kv_room.zig");
 const ConvStore = @import("conv_store.zig").Store;
 const spec_sel = @import("spec_sel.zig");
 const think_budget = @import("think_budget.zig");
+const predict_trace = @import("predict_trace.zig");
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -488,6 +489,15 @@ pub const Session = struct {
         }
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.max_context) return error.ContextTooLong;
+        const ptrace = predict_trace.enabled() and self.st.ptrace;
+        if (ptrace) {
+            var routers: [256]@import("mat.zig").Mat = undefined;
+            const L = @min(self.model.layers.len, routers.len);
+            for (self.model.layers[0..L], 0..) |*layer, i| routers[i] = layer.moe.router;
+            const c = &self.model.cfg;
+            try predict_trace.beginGen(self.gpa, routers[0..L], c.top_k, c.hc_count, c.vocab_size, c.moe_inter, c.shared_inter, self.speculative != null);
+            defer predict_trace.endGen(self.gpa);
+        }
         ttft.ensure();
         const lookup_start = ttft.now();
         // prefill runs on the CPU state; the device step is for decode only (set below)
@@ -542,7 +552,7 @@ pub const Session = struct {
         // decode on the GPU-resident trunk: its GDN state goes over now and comes back after.
         // Speculation verifies there too (verify_dev.zig), unless traced, calibrating or
         // ZINC_HOST_VERIFY=1 (the host batch, for A/B).
-        const host_verify = self.st.trace != null or self.st.calib != null or std.c.getenv("ZINC_HOST_VERIFY") != null;
+        const host_verify = self.st.trace != null or self.st.calib != null or ptrace or std.c.getenv("ZINC_HOST_VERIFY") != null;
         const dev = if (options == null or !host_verify) saved_dev else null;
         self.st.dev = dev;
         const push_start = ttft.now();
@@ -587,6 +597,7 @@ pub const Session = struct {
             work_start = self.usageNow();
             self.st.decode_profile = self.decode_profile;
             logits = (try self.model.stepWithOutput(&self.st, next, true, self.output)).?;
+            if (ptrace) predict_trace.headRows(self.gpa, self.st.streams, 1);
             try self.history.append(self.gpa, next);
             if (drafter) |d| if (d.accept) |accept| accept(d.ctx, &.{next}, self.st.streams);
         }
@@ -793,6 +804,7 @@ pub const Session = struct {
             // All output IDs from one verification round become available together.
             const generated_at = if (self.generation_usage != null) self.generationNow() else 0;
             self.history.appendSliceAssumeCapacity(tokens[0..round.consumed]);
+            if (self.st.ptrace and rows.len > 0) predict_trace.headRows(self.gpa, rows[0 .. round.consumed * self.st.streams.len], round.consumed);
             const feed_start = Gpu.now();
             if (d.accept) |accept| {
                 const clock = HeadClock.start(self);
@@ -1018,6 +1030,7 @@ pub const Session = struct {
             // starts from it.
             if (k > 0) {
                 if (snapshot.* == null) snapshot.* = try Snapshot.initGdn(self.gpa, &self.st, gdn_round.old());
+                if (self.st.ptrace) predict_trace.checkpoint();
                 const start = self.st.decodeNow();
                 try snapshot.*.?.save(&self.st);
                 self.spec_stats.save_ns += self.decodeElapsed(start);
@@ -1056,6 +1069,7 @@ pub const Session = struct {
                 self.spec_stats.restore_bytes += snapshot.*.?.copy_bytes;
             }
             const replay_start = self.st.decodeNow();
+            if (self.st.ptrace) predict_trace.rollback();
             try self.model.decodeBatch(&self.st, tokens[0..consumed], null);
             if (self.st.decode_profile != null) self.spec_stats.replay_ns += self.decodeElapsed(replay_start);
         } else if (k > 0 and !snapshot.*.?.gdn) {
