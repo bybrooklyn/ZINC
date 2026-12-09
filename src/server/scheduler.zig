@@ -404,7 +404,7 @@ pub const Scheduler = struct {
         ttft.add(.lookup, t_look);
         ttft.note(t.prompt.len - r.start, r.start, 0, "");
         if (t.spec) { // no switch to NVFP4, no refusal that forgets: a draft that does not fit is skipped
-            // a crossing draft may start NVFP4 on an empty state (nothing to re-encode)
+            // a draft BF16 cannot hold may start NVFP4 on an empty state (nothing to re-encode)
             const total = @min(ss.max_context, t.prompt.len);
             const dec = engine.kv_room.check(s.model, &ss.st, total) catch return error.NoRoom;
             if (dec != .keep and !ss.startNvfp4()) return error.NoRoom;

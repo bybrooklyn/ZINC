@@ -124,9 +124,7 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
     s.reused_tokens = t.reused;
     s.restored_tokens = t.restored;
     s.reuse_src = t.src;
-    if (t.fit) |f| {
-        @import("../engine/kv_room.zig").last_fit = f;
-    }
+    s.last_fit = t.fit;
     @import("reqlog.zig").source(t.src);
     s.restore_ns = t.restore_ns;
     s.tokens_generated += produced;

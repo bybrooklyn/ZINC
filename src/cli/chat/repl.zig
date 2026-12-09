@@ -44,6 +44,12 @@ pub const Backend = union(enum) {
             inline else => |e| e.hasVision(),
         };
     }
+    fn fit(b: Backend) ?usize {
+        return switch (b) {
+            .local => |e| e.session.last_fit,
+            .remote => null, // the server's message already carries its count
+        };
+    }
     fn last(b: Backend) turn.Stats {
         return switch (b) {
             inline else => |e| e.last,
@@ -178,7 +184,7 @@ pub const Chat = struct {
                 error.Server => try c.fail("{s}", .{c.eng.remote.err_msg}),
                 error.ContextTooLargeForMemory => {
                     var buf: [512]u8 = undefined;
-                    try c.fail("{s}; /undo, /clear or free RAM", .{@import("../../engine/kv_room.zig").refusalText(@import("../../engine/kv_room.zig").last_fit, &buf)});
+                    try c.fail("{s}; /undo, /clear or free RAM", .{@import("../../engine/kv_room.zig").refusalText(c.eng.fit(), &buf)});
                 },
                 error.NoVision => try c.fail("this model has no vision encoder; images are refused", .{}),
                 error.InvalidImage => try c.fail("the image could not be read (PNG or JPEG only)", .{}),

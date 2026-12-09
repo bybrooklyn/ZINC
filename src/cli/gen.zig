@@ -231,7 +231,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     if (budget) |*b| session.think = b;
     const produced = session.generateStream(arena, ids, max_tokens, im_end, .{}, &pr, Printer.onToken) catch |e| {
         if (e == error.ContextTooLargeForMemory) {
-            try out.print("zn gen: {s}\n", .{engine.kv_room.refusalText(engine.kv_room.last_fit, &engine.kv_room.refusal_buf)});
+            try out.print("zn gen: {s}\n", .{engine.kv_room.refusalText(session.last_fit, &engine.kv_room.refusal_buf)});
             return 1;
         }
         return e;

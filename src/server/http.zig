@@ -224,6 +224,16 @@ pub fn sessionFor(cfg: ServerConfig, prompt: []const u32, images: []const Image)
 /// The request handle of this connection thread, with a scheduler.
 threadlocal var front: engine.Session = undefined;
 
+/// This thread's last refusal's fit count (the tool loop's session may be a slot,
+/// whose count Gen.step copies here before the error reaches reportChatFailure).
+pub fn frontFit() ?usize {
+    return front.last_fit;
+}
+
+pub fn noteFrontFit(fit: ?usize) void {
+    front.last_fit = fit;
+}
+
 pub fn doneWith(cfg: ServerConfig) void {
     if (cfg.scheduler != null) return;
     if (cfg.slots) |sl| sl.finish();
@@ -1180,7 +1190,7 @@ const ChatFailure = struct {
         return init(api, "503 Service Unavailable", "server_shutting_down", "overloaded_error", "the server is shutting down");
     }
 
-    fn fromError(api: chat.Api, err: anyerror) ChatFailure {
+    fn fromError(api: chat.Api, err: anyerror, fit: ?usize) ChatFailure {
         return switch (err) {
             error.InvalidRequest => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "could not read messages (text content only)"),
             error.InvalidChatTemplateKwargs => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "expected an object or null for chat_template_kwargs"),
@@ -1198,8 +1208,10 @@ const ChatFailure = struct {
             error.ContextTooLong => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "prompt exceeds the context limit (raise it with --ctx)"),
             error.InvalidContextLimit => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_context must be a whole number from 1 to the server's context (n_ctx in /props)"),
             error.ContextTooLargeForMemory => blk: {
-                // static buffers: ChatFailure.body and its message outlive this frame
-                const msg = engine.kv_room.refusalText(engine.kv_room.last_fit, &engine.kv_room.refusal_buf);
+                // static buffers: ChatFailure.body and its message outlive this frame;
+                // `fit` is this request's own (Session.last_fit), never a global another
+                // thread's decide() may have reset since — generic text when null.
+                const msg = engine.kv_room.refusalText(fit, &engine.kv_room.refusal_buf);
                 break :blk initRt(api, "400 Bad Request", msg, &refusal_body_buf);
             },
             error.InvalidResponseFormat => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported response_format, tool_choice or tool schema"),
@@ -1214,7 +1226,7 @@ const ChatFailure = struct {
     }
 };
 
-pub fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming: bool) void {
+pub fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming: bool, fit: ?usize) void {
     std.debug.print("{s}: {s}\n", .{ switch (api) {
         .openai => "/v1/chat/completions",
         .anthropic => "/v1/messages",
@@ -1222,7 +1234,7 @@ pub fn reportChatFailure(fd: std.c.fd_t, api: chat.Api, err: anyerror, streaming
     }, @errorName(err) });
     if (err == error.ClientDisconnected or err == error.SocketWriteFailed) return;
 
-    const failure = ChatFailure.fromError(api, err);
+    const failure = ChatFailure.fromError(api, err, fit);
     if (!streaming) {
         sendHttp(fd, failure.status, "application/json", failure.body);
         return;
@@ -1246,7 +1258,7 @@ test "a failed Responses stream: response.error is {code, message}" {
     var fds: [2]std.c.fd_t = undefined;
     try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
     defer _ = std.c.close(fds[1]);
-    reportChatFailure(fds[0], .responses, error.InvalidRequest, true);
+    reportChatFailure(fds[0], .responses, error.InvalidRequest, true, null);
     _ = std.c.close(fds[0]);
     var buf: [1024]u8 = undefined;
     const n: usize = @intCast(std.c.read(fds[1], &buf, buf.len));
@@ -1260,7 +1272,7 @@ test "a failed Responses stream: response.error is {code, message}" {
 
 pub fn handleRequest(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !Response {
     return handleRequestWithSocket(alloc, cfg, req, null) catch |err| {
-        const failure = ChatFailure.fromError(chatApi(req) orelse return err, err);
+        const failure = ChatFailure.fromError(chatApi(req) orelse return err, err, frontFit());
         return .{ .status = failure.status, .content_type = "application/json", .body = try alloc.dupe(u8, failure.body) };
     };
 }
@@ -2290,7 +2302,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
     // The plain /v1 path renders the client's body as sent: no Zinc prompt, no runtime block.
     const api = chatApi(req_in);
     const req = req_in;
-    if (api == .openai) if (badParams(alloc, req)) |e| return reportChatFailure(fd, .openai, e, false);
+    if (api == .openai) if (badParams(alloc, req)) |e| return reportChatFailure(fd, .openai, e, false, null);
     if (api == .openai and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent.wants(alloc, cfg, req)) return agent.serve(alloc, cfg, req, fd);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and verdict(cfg, req, fd) == .ok and agent_api.wants(alloc, cfg, req, api.?)) return agent_api.serve(alloc, cfg, req, fd, api.?);
     if (api != null and hasModel(cfg) and cfg.tokenizer != null and
@@ -2308,18 +2320,18 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
         request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
         var prompt = promptIds(alloc, tok, api.?, req_body, cfg.chat) catch |err| {
-            reportChatFailure(fd, api.?, err, false);
+            reportChatFailure(fd, api.?, err, false, null);
             return;
         };
         defer prompt.deinit(alloc);
         var plan = planImages(alloc, cfg, tok, &prompt) catch |err| {
-            reportChatFailure(fd, api.?, err, false);
+            reportChatFailure(fd, api.?, err, false, null);
             return;
         };
         defer if (plan) |*p| p.deinit(alloc);
         // too long is a 400 before the stream starts (the UI shows no error chunk)
         if (plan) |p| if (prompt.ids.len - p.ones.len + engine.vision_input.tokens(p, visionOf(cfg).?) >= maxContext(cfg)) {
-            reportChatFailure(fd, api_now, error.ContextTooLong, false);
+            reportChatFailure(fd, api_now, error.ContextTooLong, false, null);
             return;
         };
         // an encode takes seconds (minutes on the CPU): headers first, then progress
@@ -2333,22 +2345,22 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
         const hs = prompt.headers_sent;
         const hook: ?engine.Hook = if (hs) .{ .ctx = &prog, .f = ImageProgress.layer } else null;
         var vis: ?engine.vision_input.Out = if (plan) |*p| encodeImages(alloc, cfg, tok, &prompt, p, hook) catch |err| {
-            reportChatFailure(fd, api.?, err, hs);
+            reportChatFailure(fd, api.?, err, hs, null);
             return;
         } else null;
         defer if (vis) |*o| o.deinit(alloc);
         const room = ctx_limit.budget(req_root, prompt.ids.len, contextSize(cfg)) catch |err| {
-            reportChatFailure(fd, api.?, err, false);
+            reportChatFailure(fd, api.?, err, false, null);
             return;
         };
         const lm = sessionFor(cfg, prompt.ids, if (vis) |o| o.images else &.{}) catch |err| {
-            reportChatFailure(fd, api.?, err, hs);
+            reportChatFailure(fd, api.?, err, hs, null);
             return;
         };
         defer doneWith(cfg);
         defer lm.images = &.{};
         if (prompt.ids.len == 0 or prompt.ids.len >= lm.max_context) {
-            reportChatFailure(fd, api.?, if (prompt.ids.len == 0) error.EmptyPrompt else error.ContextTooLong, hs);
+            reportChatFailure(fd, api.?, if (prompt.ids.len == 0) error.EmptyPrompt else error.ContextTooLong, hs, null);
             return;
         }
         var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
@@ -2359,12 +2371,12 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
         lm.stops = .{ .tok = tok, .list = gp.stops };
         defer lm.stops = .{};
         const active = constrain(alloc, cfg, lm, tok, api_now, req_root, prompt.thinking) catch |err| {
-            reportChatFailure(fd, api_now, err, hs);
+            reportChatFailure(fd, api_now, err, hs, lm.last_fit);
             return;
         };
         defer unconstrain(alloc, lm, active);
         var think = think_req.budget(tools_arena.allocator(), tok, req_root, prompt.thinking) catch |err| {
-            reportChatFailure(fd, api_now, err, hs);
+            reportChatFailure(fd, api_now, err, hs, lm.last_fit);
             return;
         };
         lm.think = if (think) |*b| b else null;
@@ -2374,7 +2386,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
             .openai => streamLiveOpenAi(fd, alloc, lm, tok, prompt, gp),
             .anthropic => streamLiveAnthropic(fd, alloc, lm, tok, prompt, gp),
             .responses => streamLiveResponses(fd, alloc, lm, tok, prompt, gp, chat_resp.namespaces(tools_arena.allocator(), req_root orelse .empty) catch &.{}),
-        }) catch |err| reportChatFailure(fd, api.?, err, true);
+        }) catch |err| reportChatFailure(fd, api.?, err, true, lm.last_fit);
         return;
     }
     if (conv_turn.route(req)) |r| if (verdict(cfg, req, fd) == .ok) return conv_turn.serve(alloc, cfg, req, fd, r.kind, r.id);
@@ -2383,7 +2395,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
         return conv_turn.follow(fd, sp.id);
     if (serveStatic(alloc, cfg, req, fd)) return;
     const resp = handleRequestWithSocket(alloc, cfg, req, fd) catch |err| {
-        if (api) |route| reportChatFailure(fd, route, err, false);
+        if (api) |route| reportChatFailure(fd, route, err, false, frontFit());
         return;
     };
     defer alloc.free(resp.body);

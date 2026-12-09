@@ -202,6 +202,7 @@ const Gen = struct {
     thinking: bool,
     seed: u64,
     n: u64 = 0,
+    fit: ?usize = null, // the fit count of a refused step (Session.last_fit)
 
     fn step(ctx: *anyopaque, a: std.mem.Allocator, prompt: []const u32, choice: loop.Choice, sink: loop.Sink) anyerror!loop.StepOut {
         const g: *Gen = @ptrCast(@alignCast(ctx));
@@ -236,7 +237,11 @@ const Gen = struct {
         lm.think = if (think) |*b| b else null;
         defer lm.think = null;
         var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd, .filt = .{ .stops = g.gp.stops } };
-        _ = lm.generateStream(a, prompt, g.gp.max_tokens, im_end, g.gp.sample, &live, Live.onToken) catch |e| if (e != error.StopSequence) return e;
+        _ = lm.generateStream(a, prompt, g.gp.max_tokens, im_end, g.gp.sample, &live, Live.onToken) catch |e| {
+            g.fit = lm.last_fit;
+            http.noteFrontFit(lm.last_fit);
+            if (e != error.StopSequence) return e;
+        };
         try live.dec.feed(live.filt.rest(), &live, Live.onEvent);
         try live.dec.flush(&live, Live.onEvent);
         if (live.filt.hit != null or live.stopped) live.calls.clearRetainingCapacity(); // a stop string ends the turn
@@ -294,7 +299,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
     const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else "";
     const stream = http.wantsStream(alloc, req);
     var conv: []const u8 = "";
-    var parsed = std.json.parseFromSlice(Value, alloc, body, .{}) catch return http.reportChatFailure(fd, .openai, error.InvalidRequest, false);
+    var parsed = std.json.parseFromSlice(Value, alloc, body, .{}) catch return http.reportChatFailure(fd, .openai, error.InvalidRequest, false, null);
     defer parsed.deinit();
     if (parsed.value == .object) if (parsed.value.object.get("zinc_conversation")) |c| if (c == .string) {
         conv = c.string;
@@ -307,7 +312,7 @@ pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
     const opt = optIn(alloc, req);
     var out: Out = .{ .zinc_events = opt == .all, .alloc = alloc, .fd = fd, .stream = stream, .usage = gp.include_usage, .timings = gp.include_usage or gp.timings_per_token, .raw = gp.raw_reasoning };
     // headers go out with the first event: a request refused before that gets its 4xx
-    var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd, .tools_opt = opt }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, out.headers);
+    var o = chatTurn(alloc, cfg, .{ .body = body, .conversation = conv, .fd = fd, .tools_opt = opt }, out.sink()) catch |e| return http.reportChatFailure(fd, .openai, e, out.headers, http.frontFit());
     defer o.deinit();
     (if (stream) out.end(&o) else out.reply(&o)) catch {};
 }

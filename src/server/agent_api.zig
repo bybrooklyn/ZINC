@@ -82,20 +82,20 @@ pub fn serve(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
     if (api == .anthropic) {
         var out = srv_anthropic.Out.init(alloc, fd, stream);
         defer out.deinit();
-        var o = agent.chatTurn(alloc, cfg, r, out.sink()) catch |e| return http.reportChatFailure(fd, api, e, out.headers and stream);
+        var o = agent.chatTurn(alloc, cfg, r, out.sink()) catch |e| return http.reportChatFailure(fd, api, e, out.headers and stream, http.frontFit());
         defer o.deinit();
         out.end(&o) catch {};
         return;
     }
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const root = std.json.parseFromSliceLeaky(Value, arena.allocator(), body, .{}) catch return http.reportChatFailure(fd, api, error.InvalidRequest, false);
+    const root = std.json.parseFromSliceLeaky(Value, arena.allocator(), body, .{}) catch return http.reportChatFailure(fd, api, error.InvalidRequest, false, null);
     const obj = if (root == .object) root.object else Obj.empty;
     const flat = chat.requestTools(arena.allocator(), .responses, obj) catch &.{};
     var out: srv_responses.Out = undefined;
     out.init(alloc, fd, stream, .{ .array = std.json.Array.fromOwnedSlice(arena.allocator(), @constCast(flat)) }, chat_resp.namespaces(arena.allocator(), obj) catch &.{});
     defer out.deinit();
-    var o = agent.chatTurn(alloc, cfg, r, out.sink()) catch |e| return http.reportChatFailure(fd, api, e, out.headers and stream);
+    var o = agent.chatTurn(alloc, cfg, r, out.sink()) catch |e| return http.reportChatFailure(fd, api, e, out.headers and stream, http.frontFit());
     defer o.deinit();
     out.end(&o) catch {};
 }

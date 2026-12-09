@@ -88,6 +88,10 @@ pub const Session = struct {
     decode_profile: ?*model_zig.DecodeProfile = null,
     prefix_reuses: u64 = 0,
     reused_tokens: usize = 0,
+    /// Tokens that fit when the last generateStream refused for memory (kv_room.last_fit
+    /// on this thread; the scheduler's lane sets it from its ticket). HTTP reads this,
+    /// never the global: another thread's decide() may have reset it meanwhile.
+    last_fit: ?usize = null,
     /// The state at the end of the last prompt, and that prompt: the next request usually
     /// repeats it and adds a reply and a tool result, re-rendered a little differently.
     snap: ?Snapshot = null,
@@ -375,9 +379,9 @@ pub const Session = struct {
 
     pub const Warmed = enum { held, disk, prefilled };
 
-    /// Prefill `prefix[start..]` for warm(), switching to NVFP4 first if this request
-    /// crosses nvfp4_after or BF16 would not fit (kv_room's check): warm prefills long
-    /// system prefixes that must not grow BF16 either.
+    /// Prefill `prefix[start..]` for warm(), switching to NVFP4 first if BF16 would
+    /// not fit and the prefix is past nvfp4_after (kv_room's check): warm prefills
+    /// long system prefixes that must not grow BF16 either.
     fn roomForWarm(self: *Session, prefix_len: usize, start: usize) !void {
         _ = start;
         const total = @min(self.max_context, prefix_len);
@@ -424,8 +428,8 @@ pub const Session = struct {
         if (@import("../sys/shutdown.zig").requested()) return error.ShuttingDown;
     }
 
-    /// Start in NVFP4 before the first token (kv_room chose it: this request crosses
-    /// nvfp4_after, or no BF16 token fits). kv_base (a new conversation) is untouched.
+    /// Start in NVFP4 before the first token (kv_room chose it: BF16 would not fit
+    /// and the request is past nvfp4_after). kv_base (a new conversation) is untouched.
     pub fn startNvfp4(self: *Session) bool {
         if (self.st.pos != 0 or self.st.kv_codec != .bf16 or self.st.kv_f32) return false;
         if (self.model.cfg.head_dim % @import("../kv/nvfp4.zig").blk != 0) return false;
@@ -435,7 +439,7 @@ pub const Session = struct {
 
     /// Room in RAM for the prompt's and the reply's KV (after reuse, before prefill): keep
     /// the codec, re-encode or start NVFP4 (decided from this request's length), or
-    /// error.ContextTooLargeForMemory with kv_room.last_fit set.
+    /// error.ContextTooLargeForMemory with this session's last_fit set.
     pub fn room(self: *Session, prompt_len: usize, max_tokens: usize) !void {
         const total = @min(self.max_context, prompt_len +| @min(max_tokens, kv_room.reply_horizon));
         if (try kv_room.check(self.model, &self.st, total) == .keep) return;
@@ -515,6 +519,7 @@ pub const Session = struct {
             };
             return r.f(r.ctx, self, alloc, prompt, max_tokens, stop_id, params, @ptrCast(@constCast(ctx)), Erased.cb);
         }
+        self.last_fit = null;
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.max_context) return error.ContextTooLong;
         const ptrace = predict_trace.enabled() and self.st.ptrace;
@@ -545,7 +550,10 @@ pub const Session = struct {
         const r = try self.reuse(prompt);
         const start = r.start;
         const kept = r.kept;
-        try self.room(prompt.len, max_tokens);
+        self.room(prompt.len, max_tokens) catch |e| {
+            self.last_fit = kv_room.last_fit;
+            return e;
+        };
 
         const options = self.specOptions();
         const drafter = if (options) |o| o.drafter else null;

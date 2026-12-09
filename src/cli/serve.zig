@@ -54,10 +54,11 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
 /// --ctx N: the context cap (default 1M); nothing is reserved for it, KV grows in pages.
 /// --long-reserve: VRAM for a long context's index keys and gathered K/V at startup (else
 /// taken from the expert cache when a conversation passes 32K, given back after).
-/// --kv-nvfp4-after N: a request whose prompt + reply horizon crosses N tokens (default
-/// 128K) encodes KV as NVFP4 from its first token (engine/kv_room.zig); never: refuse
-/// instead. A request that fits in neither codec is refused up front with the token count
-/// that fits (free RAM, capped by --ram/--lite's KV share when set).
+/// --kv-nvfp4-after N: a request past N tokens (default 128K) whose BF16 KV would not
+/// fit in free RAM encodes KV as NVFP4 from its first token (engine/kv_room.zig); BF16
+/// that fits stays BF16 at any length; never: refuse instead.
+/// A request that fits in neither codec is refused up front with the token count
+/// that fits (free RAM net of the 1 GiB margin, capped by --ram/--lite's KV share).
 /// --sessions N: conversations kept at once (default 3), each with its own state, within
 /// half the RAM free after loading (server/slots.zig).
 /// Their requests decode together in one batch (server/scheduler.zig), drafts included.
