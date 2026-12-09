@@ -499,7 +499,7 @@ pub const XCache = struct {
     /// misses' slots), then the fills copied from the layer's store into the pool (k_xc_fill).
     pub fn routeCached(x: *XCache, li: usize, logits: Ptr, experts: usize, k: usize, norm: bool) !void {
         const b: Ptr = @intCast(x.s.base[li] * 4);
-        const row: Ptr = @intCast(li * experts * 4);
+        const row: Ptr = @intCast(li * x.experts * 4);
         const S: u32 = @intCast(x.s.base[li + 1] - x.s.base[li]);
         var lp = logits;
         var e: u32 = @intCast(experts);
