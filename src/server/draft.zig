@@ -66,6 +66,15 @@ fn cancel(id: []const u8) void {
     if (find(id)) |e| if (e.t) |t| t.cancel.store(true, .release);
 }
 
+/// A draft of `id` is queued or running (its entry holds a ticket): compaction must
+/// give way — a swap under its tokens strands its cache entry (compact_run.draftRace).
+pub fn running(id: []const u8) bool {
+    lock();
+    defer unlock();
+    const e = find(id) orelse return false;
+    return e.t != null;
+}
+
 /// The time a first message of `id` should carry: its draft's (null: none, or too old).
 pub fn takeStart(id: []const u8, now: i64) ?i64 {
     lock();

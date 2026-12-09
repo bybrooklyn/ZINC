@@ -16,6 +16,7 @@ const usage =
     \\usage: zn eval [--quick | --full] [--long] [--port 8080] [--key KEY]
     \\         [--local MODEL_DIR [--serve "ARGS"]] [--only coding,tools,recall,math]
     \\         [--coding N] [--tools N] [--math N] [--recall 8192,32768] [--math-tokens N]
+    \\         [--compaction N]   (N scripted sessions: is the conversation summary good? docs/28)
     \\         [--no-think] [--temp T] [--seed N] [--data DIR] [--history FILE] [--json FILE]
     \\         [--compare] [--no-save] [--dry]
     \\       zn eval fetch [--data DIR]   download the benchmark datasets (evals/manifest.json)
@@ -86,7 +87,7 @@ fn parse(a: std.mem.Allocator, args: []const []const u8) ?Opts {
                 o.run.recall = sizes(a, v) orelse return null;
             } else if (n == std.math.maxInt(usize)) {
                 return null;
-            } else if (std.mem.eql(u8, x, "--port")) o.port = std.math.cast(u16, n) orelse return null else if (std.mem.eql(u8, x, "--seed")) o.seed = n else if (std.mem.eql(u8, x, "--coding")) o.run.coding = n else if (std.mem.eql(u8, x, "--tools")) o.run.tools = n else if (std.mem.eql(u8, x, "--math")) o.run.math = n else if (std.mem.eql(u8, x, "--math-tokens")) o.run.math_tokens = n else return null;
+            } else if (std.mem.eql(u8, x, "--port")) o.port = std.math.cast(u16, n) orelse return null else if (std.mem.eql(u8, x, "--seed")) o.seed = n else if (std.mem.eql(u8, x, "--coding")) o.run.coding = n else if (std.mem.eql(u8, x, "--tools")) o.run.tools = n else if (std.mem.eql(u8, x, "--math")) o.run.math = n else if (std.mem.eql(u8, x, "--compaction")) o.run.compaction = n else if (std.mem.eql(u8, x, "--math-tokens")) o.run.math_tokens = n else return null;
         }
     }
     return o;

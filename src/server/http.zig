@@ -148,10 +148,12 @@ pub const ServerConfig = struct {
     restart: settings_api.Restart = null,
     /// This computer for the system prompt's runtime block (runtime_info.machine); "" none.
     machine: []const u8 = "",
+    /// Conversation compaction (compact.zig); `at` 0 turns it off.
+    compact: @import("compact.zig").Opts = .{},
 };
 
 /// Set the request's constraint on `lm`, if it asks for one; `unconstrain` after.
-fn constrain(alloc: std.mem.Allocator, cfg: ServerConfig, lm: *engine.Session, tok: *const bpe.Tokenizer, api: chat.Api, root: ?std.json.ObjectMap, thinking: bool) !?*grammar_req.Active {
+pub fn constrain(alloc: std.mem.Allocator, cfg: ServerConfig, lm: *engine.Session, tok: *const bpe.Tokenizer, api: chat.Api, root: ?std.json.ObjectMap, thinking: bool) !?*grammar_req.Active {
     if (!cfg.grammar) return null;
     const eos = lm.model.cfg.eos_token_id;
     const tools = if (request_tools) |t| t.array.items else &.{};
@@ -160,7 +162,7 @@ fn constrain(alloc: std.mem.Allocator, cfg: ServerConfig, lm: *engine.Session, t
     return a;
 }
 
-fn unconstrain(alloc: std.mem.Allocator, lm: *engine.Session, a: ?*grammar_req.Active) void {
+pub fn unconstrain(alloc: std.mem.Allocator, lm: *engine.Session, a: ?*grammar_req.Active) void {
     lm.constraint = null;
     if (a) |x| x.deinit(alloc);
 }
@@ -203,6 +205,12 @@ fn nowMs() i64 {
 }
 
 var model_lock: std.Io.Mutex = .init;
+
+/// Requests queued for the model right now: background work (compaction) gives way to them.
+pub var model_waiters: std.atomic.Value(u32) = .init(0);
+/// Generation requests that ever arrived: background work stops when this moves (with a scheduler a
+/// request gets a seat at once and never shows in `model_waiters`).
+pub var model_arrivals: std.atomic.Value(u64) = .init(0);
 
 fn hasModel(cfg: ServerConfig) bool {
     return cfg.slots != null or cfg.loaded_model != null;
@@ -1322,6 +1330,10 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         // how the experts stay in RAM: locked, cgroup, ram or mapped
         const mode = if (cfg.experts_mode.len == 0) "" else try std.fmt.bufPrint(&mode_buf, "\"experts\":\"{s}\",", .{cfg.experts_mode});
         const pre = try std.fmt.bufPrint(&pre_buf, "\"pid\":{d},\"uptime_s\":{d},\"last_tok_s\":{d}.{d},{s}{s}{s}{s}", .{ std.c.getpid(), if (st > 0) time(null) - st else 0, r / 10, r % 10, mode, if (mapped) "\"experts_warning\":\"" else "", if (mapped) engine.placement.not_resident else "", if (mapped) "\"," else "" });
+        const ctx_json = try @import("compact.zig").json(alloc, cfg.compact, contextSize(cfg));
+        defer alloc.free(ctx_json);
+        const pre2 = try std.fmt.allocPrint(alloc, "{s}{s},", .{ pre, ctx_json });
+        defer alloc.free(pre2);
         // while the experts move into RAM: "warming" (requests are served, slower) and progress
         const warm = try engine.warm.json(alloc);
         defer alloc.free(warm);
@@ -1336,14 +1348,14 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             const mem = if (cfg.governor) |g| try g.json(alloc) else null;
             defer if (mem) |m| alloc.free(m);
             const mem_pre = if (mem != null) "\"memory\":" else "";
-            const body = try std.fmt.allocPrint(alloc, head ++ "{s}{s}{s}{s}{s}{s}}}", .{ state, model_id, cfg.model_path != null, cfg.tensors_loaded, pre, warm, mem_pre, mem orelse "", if (mem != null) "," else "", fields, if (more.len > 0) "," else "", more });
+            const body = try std.fmt.allocPrint(alloc, head ++ "{s}{s}{s}{s}{s}{s}}}", .{ state, model_id, cfg.model_path != null, cfg.tensors_loaded, pre2, warm, mem_pre, mem orelse "", if (mem != null) "," else "", fields, if (more.len > 0) "," else "", more });
             return .{ .status = "200 OK", .content_type = "application/json", .body = body };
         }
         const reuses = if (cfg.loaded_model) |lm| lm.prefix_reuses else 0;
         const toks = if (cfg.loaded_model) |lm| lm.tokens_generated else 0;
         const loads = if (cfg.loaded_model) |lm| lm.disk_loads else 0;
         const body = try std.fmt.allocPrint(alloc, head ++ "\"prefix_reuses\":{d},\"disk_cache_loads\":{d},\"tokens_generated\":{d}}}", .{
-            state, model_id, cfg.model_path != null, cfg.tensors_loaded, pre, warm, reuses, loads, toks,
+            state, model_id, cfg.model_path != null, cfg.tensors_loaded, pre2, warm, reuses, loads, toks,
         });
         return .{ .status = "200 OK", .content_type = "application/json", .body = body };
     }
@@ -1367,6 +1379,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             .owned_by = "zinc",
             .status = .{ .value = "loaded" },
             .path = cfg.model_path orelse "",
+            .context_length = contextSize(cfg),
             .architecture = .{ .input_modalities = if (hasVision(cfg))
                 @as([]const []const u8, &.{ "text", "image" })
             else
@@ -2175,8 +2188,17 @@ pub fn unlockModel(cfg: ServerConfig) void {
 /// client that leaves while queued gives up its turn, a stop 503s it.
 pub fn waitForModel(cfg: ServerConfig, fd: std.c.fd_t) enum { locked, timeout, gone, shutdown } {
     const io = cfg.io.?;
+    _ = model_arrivals.fetchAdd(1, .monotonic);
     const deadline = nowMs() + cfg.queue_timeout_ms;
+    var waiting = false;
+    defer if (waiting) {
+        _ = model_waiters.fetchSub(1, .monotonic);
+    };
     while (!(if (cfg.scheduler) |s| s.seat() else model_lock.tryLock())) {
+        if (!waiting) {
+            waiting = true;
+            _ = model_waiters.fetchAdd(1, .monotonic);
+        }
         if (shutdown.requested()) return .shutdown;
         checkConnection(fd) catch return .gone;
         if (nowMs() >= deadline) return .timeout;
@@ -3432,6 +3454,13 @@ test {
     _ = @import("conv_api.zig");
     _ = @import("conv_turn.zig");
     _ = @import("draft.zig");
+    _ = @import("compact.zig");
+    _ = @import("compact_ledger.zig");
+    _ = @import("compact_run.zig");
+    _ = @import("compact_test.zig");
+    _ = @import("compact_eval_test.zig");
+    _ = @import("compact_sched_test.zig");
+    _ = @import("../eval/compaction.zig");
     _ = @import("conv_live.zig");
     _ = @import("conv_ids.zig");
     _ = @import("conv_tools.zig");

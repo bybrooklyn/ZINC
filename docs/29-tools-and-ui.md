@@ -250,7 +250,12 @@ files when stale. Code: `src/server/conv_*.zig`.
   guard and tools when they are on). `tainted`: untrusted content came in (later turns keep the injection policy).
 - `GET  /zinc/conversations?q=TEXT` → `[{id,title,updated,messages,preview}]` newest first, searches titles and text
 - `POST /zinc/conversations` `{title?}` → `{id}`
-- `GET  /zinc/conversations/:id` → `{id,title,created,updated,messages}`
+- `GET  /zinc/conversations/:id` → `{id,title,created,updated,messages,compactions}`; a compaction is
+  `{id,through,tokens_before,tokens_after,time,dropped,lines,summary}` (docs/28 "Compaction"). The
+  messages are never changed by one. `POST …/compact` `{tail?,keep?}` compacts now → `{compacted,
+  tokens_before,tokens_after,reason}`; `POST …/rewind` `{all?}` takes the newest (all) back →
+  `{rewound}`. A turn that compacts first sends `event: zinc` `compacting`, then `compacted`
+  `{id,through,tokens_before,tokens_after}` or `compaction_failed` `{reason}`.
 - `PATCH /zinc/conversations/:id` `{title}`; `DELETE /zinc/conversations/:id`
 - `POST /zinc/conversations/:id/messages` `{content, attachments?, settings?}` and
   `POST /zinc/conversations/:id/regenerate` `{settings?}` → SSE: OpenAI chunks (delta.content,
