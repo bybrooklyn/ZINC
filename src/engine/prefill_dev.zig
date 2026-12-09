@@ -268,7 +268,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         if (st.taps) |tp| try tp.ensureDev(gpu, n, c.hc_count);
         pp.mark(.embed);
         // (a short tail whose copy would cost more than the CPU's experts: on the CPU)
-        const on_gpu = if (xp) |x| n >= x.min_tokens and streamPays(d, c, n) and try x.begin(n) else false;
+        const on_gpu = if (xp) |x| n >= x.min_tokens and streamPays(x, c, n) and try x.begin(n) else false;
         if (ttft.on()) std.debug.print("  chunk at {d}: {d} tokens, experts on the GPU {d} of {d}\n", .{ done, n, if (on_gpu) xp.?.eg else 0, E });
         for (m.layers, st.layers, 0..) |*layer, *ls, li| {
             if (layer.ple) |*p| {
@@ -537,10 +537,10 @@ pub const Plan = struct { per: usize, stream: bool = true, lend: bool = false };
 /// Modelled ms of a layer of a chunk of n (xpf_cost.zig at the streamer's rates, its CPU's
 /// calibrated by the shares it ran): the experts streamed at the GPU share it would pick, or
 /// all on the CPU; routing uniform (the plan comes before any chunk's).
-fn layerMs(d: *const Dev, c: anytype, n: usize, stream: bool) f64 {
+fn layerMs(xs: ?*const xpf.XPf, c: anytype, n: usize, stream: bool) f64 {
     const E = c.num_experts;
     if (E > 1024 or n == 0) return 0;
-    const k = if (d.xpf) |x| x.rates() else xc.Cost.fromEnv();
+    const k = if (xs) |x| x.rates() else xc.Cost.fromEnv();
     const s = xc.Shape.of(E, c.top_k, c.hidden_size, c.moe_inter, expertBytes(c));
     var u: [1024]f32 = undefined;
     var id: [1024]u16 = undefined;
@@ -553,15 +553,15 @@ fn layerMs(d: *const Dev, c: anytype, n: usize, stream: bool) f64 {
 }
 
 /// Modelled ms of a prompt of n_tok in chunks of per, every layer.
-fn promptMs(d: *const Dev, c: anytype, n_tok: usize, per: usize, layers: usize, stream: bool) f64 {
-    var ms = @as(f64, @floatFromInt(n_tok / per)) * layerMs(d, c, per, stream);
-    if (n_tok % per > 0) ms += layerMs(d, c, n_tok % per, stream);
+fn promptMs(xs: ?*const xpf.XPf, c: anytype, n_tok: usize, per: usize, layers: usize, stream: bool) f64 {
+    var ms = @as(f64, @floatFromInt(n_tok / per)) * layerMs(xs, c, per, stream);
+    if (n_tok % per > 0) ms += layerMs(xs, c, n_tok % per, stream);
     return ms * @as(f64, @floatFromInt(layers));
 }
 
 /// Whether a chunk of n streams its experts at less modelled time than the CPU takes them.
-fn streamPays(d: *const Dev, c: anytype, n: usize) bool {
-    return layerMs(d, c, n, true) < layerMs(d, c, n, false);
+fn streamPays(xs: ?*const xpf.XPf, c: anytype, n: usize) bool {
+    return layerMs(xs, c, n, true) < layerMs(xs, c, n, false);
 }
 
 /// Bytes of a routed expert in the streamed formats (BP3 gate_up, Q4 down, their scales).
@@ -620,7 +620,7 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
                 // (attention leaves 300 MB free; 50 MB of slack)
                 if (cand * tok + xp + kv + (350 << 20) > free) continue;
                 const n = @min(cand, n_tok);
-                var ms = promptMs(d, c, n_tok, n, layers, stream);
+                var ms = promptMs(d.xpf, c, n_tok, n, layers, stream);
                 if (lend) ms += lend_ms_per_gb * @as(f64, @floatFromInt(head)) / 1e9;
                 if (ms < best_ms) {
                     best_ms = ms;
@@ -703,4 +703,18 @@ test "chunk buffers that run out of memory partway are all freed" {
     try b.ensure(&d, c, 3);
     try testing.expectEqual(@as(usize, 3), b.cap);
     b.free(&d);
+}
+
+test "the plan's yardstick at the real shape: streaming pays at any chunk; a lent lm_head holds the ring" {
+    const testing = std.testing;
+    const c = .{ .hidden_size = 2048, .moe_inter = 512, .top_k = 8, .num_experts = 256 };
+    // (xpf_cost: the CPU reads each expert's weights, ~40 us, however few tokens it has)
+    for ([_]usize{ 64, 512, 4096 }) |n| try testing.expect(streamPays(null, c, n));
+    // 11K tokens: 4 chunks of 3072 streamed beat 11 of 1024, and the CPU's experts at 4096
+    try testing.expect(promptMs(null, c, 11089, 3072, 40, true) < promptMs(null, c, 11089, 1024, 40, true));
+    try testing.expect(promptMs(null, c, 11089, 1024, 40, true) < promptMs(null, c, 11089, 4096, 40, false));
+    // the bf16 lm_head (1017 MB) holds a layer's ring and its buffers at 2048; int8's the ring
+    try testing.expectEqual(@as(u64, 0), streamDriverBytes(c, 2048, 1017 << 20));
+    const ring = 256 * expertBytes(c);
+    try testing.expectEqual(streamDriverBytes(c, 2048, 0) - ring, streamDriverBytes(c, 2048, 500 << 20));
 }
