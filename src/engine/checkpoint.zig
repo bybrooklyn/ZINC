@@ -55,6 +55,11 @@ pub const Checkpoint = struct {
         ptr: [*]const u8,
         len: usize,
         budget: usize,
+        /// File-backed [lo,hi) byte ranges relative to `ptr`, whole pages only
+        /// (mount.zig interiors): capResident may hand back only these; copied
+        /// edge pages are never released. Null: unknown parts (whole-page release
+        /// as before).
+        file_ranges: ?[]const [2]usize = null,
     };
 
     pub const Experts = struct { bytes: []const u8, fingerprint: u64 };

@@ -50,12 +50,32 @@ pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Checkpoint {
 
 pub const ExpertsWindow = Checkpoint.ExpertsWindow;
 
-/// Hand back experts pages past `budget` resident bytes (from the end: the layers
-/// read first stay). madvise only — reads nothing, faults nothing.
+/// Hand back file-backed experts pages past `budget` resident bytes (from the end: the
+/// layers read first stay). Copied edge pages are never released: DONTNEED/FREE_REUSABLE
+/// on them would discard the only copy of those weights. madvise only — reads nothing.
 pub fn capResident(w: ExpertsWindow) void {
     if (w.budget == 0 or w.budget >= w.len) return;
-    const keep = std.mem.alignBackward(usize, w.budget, std.heap.pageSize());
-    if (keep < w.len) @import("../engine/filemap.zig").releasePages(w.ptr + keep, w.len - keep);
+    const page = std.heap.pageSize();
+    const keep = std.mem.alignBackward(usize, w.budget, page);
+    const fm = @import("../engine/filemap.zig");
+    if (w.file_ranges) |rs| {
+        for (rs) |r| {
+            const lo = @max(r[0], keep);
+            if (r[1] > lo) fm.releasePages(w.ptr + lo, r[1] - lo);
+        }
+    } else if (keep < w.len) fm.releasePages(w.ptr + keep, w.len - keep);
+}
+
+/// [lead, tail) copied edge bytes of one part of `n` bytes at address `addr`, page
+/// `pg`: the interior [lead,tail) is mapped from the file when congruent (addr and
+/// the part's file offset agree mod pg), else the whole part is copied ([0,n)).
+/// Clamped to the part: a part shorter than a page starting mid-page has lead<=n
+/// and tail=lead (no next page, no underflow).
+pub fn partEdges(addr: usize, n: usize, pg: usize, congruent: bool) [2]usize {
+    if (!congruent) return .{ n, n };
+    const lead = @min(n, (pg - addr % pg) % pg);
+    const tail = @min(n, std.mem.alignBackward(usize, addr + n, pg) -| addr);
+    return .{ lead, @max(lead, tail) };
 }
 
 /// `open`, with only component `only` (the MTP head beside a model already loaded: its
@@ -165,6 +185,8 @@ const Shards = struct {
         // reservation and are filled below. Demand faults: mmap itself reads nothing.
         _ = std.posix.madvise(@ptrCast(@alignCast(@constCast(res.ptr))), res.len, std.posix.MADV.RANDOM) catch {};
         var at: usize = 0;
+        var file_ranges: std.ArrayList([2]usize) = .empty;
+        errdefer file_ranges.deinit(s.ck.arena.allocator());
         for (e.parts) |p| {
             const f = try s.openShard(p.shard);
             defer f.close(s.io);
@@ -177,11 +199,17 @@ const Shards = struct {
             // their shard and are page-multiples long, so this holds at 1 GiB and
             // in the tests; a part where it does not is copied (its own bytes only).
             const congruent = addr % pg == p.offset % pg;
-            const e0: usize = if (congruent) (pg - addr % pg) % pg else n;
-            const e1: usize = if (congruent) std.mem.alignBackward(usize, addr + n, pg) - addr else e0;
+            // Clamp to this part: a short congruent part starting mid-page has
+            // e0 > n (no next page) and alignBackward(addr+n) < addr (e1
+            // underflows). Whole part copied then; edge copies stay in bounds.
+            const e0, const e1 = partEdges(addr, n, pg, congruent);
             if (e1 > e0) {
                 _ = try std.posix.mmap(@alignCast(dst.ptr + e0), e1 - e0, .{ .READ = true }, .{ .TYPE = .PRIVATE, .FIXED = true }, f.handle, @intCast(p.offset + e0));
-                @import("../engine/filemap.zig").add(dst, @intCast(f.handle), @intCast(p.offset));
+                // Register the file-backed interior only: edge pages are copied,
+                // so lookup must not hand them a file offset (xtier/idle would
+                // remap them from the file and lose the copied bytes).
+                @import("../engine/filemap.zig").add(dst[e0..e1], @intCast(f.handle), @intCast(p.offset + e0));
+                try file_ranges.append(s.ck.arena.allocator(), .{ at + e0, at + e1 });
             }
             // Edge bytes (at most two partial pages a part, or the whole part when
             // !congruent): read exactly those.
@@ -189,7 +217,7 @@ const Shards = struct {
             if (n > e1) if (try f.readPositionalAll(s.io, dst[e1..], p.offset + e1) != n - e1) return error.ShardSize;
             at += n;
         }
-        s.ck.experts_window = .{ .ptr = res.ptr, .len = total, .budget = expertsBudget(total) };
+        s.ck.experts_window = .{ .ptr = res.ptr, .len = total, .budget = expertsBudget(total), .file_ranges = file_ranges.items };
         return res[0..total];
     }
 

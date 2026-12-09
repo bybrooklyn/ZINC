@@ -37,7 +37,9 @@ pub fn add(m: []const u8, fd: c_int, off: usize) void {
     n += 1;
 }
 
-/// m is about to be unmapped: its fd closes, droppable ranges inside it are forgotten.
+/// m is about to be unmapped: fds of every registered entry inside it close (mount
+/// registers one entry per mapped part, so parts 1..N-1 must not leak), and droppable
+/// ranges inside it are forgotten.
 pub fn remove(m: []const u8) void {
     const lo = @intFromPtr(m.ptr);
     const hi = lo + m.len;
@@ -50,12 +52,14 @@ pub fn remove(m: []const u8) void {
             nr -= 1;
         } else i += 1;
     }
-    for (maps[0..n], 0..) |x, j| if (x.lo == lo) {
-        _ = std.c.close(x.fd);
-        maps[j] = maps[n - 1];
-        n -= 1;
-        return;
-    };
+    var j: usize = 0;
+    while (j < n) {
+        if (maps[j].lo >= lo and maps[j].hi <= hi) {
+            _ = std.c.close(maps[j].fd);
+            maps[j] = maps[n - 1];
+            n -= 1;
+        } else j += 1;
+    }
 }
 
 /// b's pages may be given back once read (a PLE table in a mapped file; bytes in no
@@ -155,4 +159,23 @@ test "the kept descriptor closes on exec (a restart re-execs serve)" {
     add(m, fd, 0);
     defer remove(m);
     try std.testing.expect(std.c.fcntl(maps[n - 1].fd, std.c.F.GETFD) & std.posix.FD_CLOEXEC != 0);
+}
+
+test "filemap: remove clears every entry inside the mapping (mount adds one per part)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // add keeps nothing elsewhere
+    const fd = std.c.open("/proc/self/exe", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    defer _ = std.c.close(fd);
+    const pg = std.heap.pageSize();
+    const base: [*]u8 = @ptrFromInt(pg);
+    const whole = base[0 .. 4 * pg];
+    const n0 = n;
+    var fds: [3]c_int = undefined;
+    for (&fds, 0..) |*d, i| {
+        add(base[i * pg ..][0..pg], fd, i * pg);
+        d.* = maps[n - 1].fd;
+    }
+    try std.testing.expectEqual(n0 + 3, n);
+    remove(whole);
+    try std.testing.expectEqual(n0, n); // parts 1..N-1 must not leak a slot
+    for (fds) |d| try std.testing.expectEqual(@as(c_int, -1), std.c.fcntl(d, std.c.F.GETFD)); // each dup closed
 }
