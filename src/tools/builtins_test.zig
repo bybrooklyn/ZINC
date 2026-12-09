@@ -37,7 +37,7 @@ test "web_search, fetch_url, read_file, search_files" {
     defer tmp.cleanup();
     var store = try files_test.tmpStore(a, &tmp);
     var b: [128]u8 = undefined;
-    const env: tool.Env = .{ .io = testing.io, .store = &store, .web = .{ .allow_private = true, .timeout_ms = 3000, .search_url = try a.dupe(u8, s.url(&b, "/html/?q=")) } };
+    const env: tool.Env = .{ .io = testing.io, .store = &store, .web = .{ .allow_private = true, .timeout_ms = 3000, .pace_ms = 0, .search_url = try a.dupe(u8, s.url(&b, "/html/?q=")) } };
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
     try builtins.addAll(&reg);
