@@ -48,6 +48,12 @@ pub const Hook = struct {
     f: *const fn (*anyopaque) anyerror!void,
 };
 
+/// Called with the HC streams after each layer of a host step (train/qch_test's adapters).
+pub const LayerHook = struct {
+    ctx: *anyopaque,
+    f: *const fn (*anyopaque, usize, []f32) void,
+};
+
 /// CPU-only projection and lookup interception for the sensitivity search.
 pub const WeightProbe = struct {
     ctx: *anyopaque,
@@ -140,6 +146,7 @@ pub const State = struct {
     taps: ?*@import("taps.zig").Taps = null,
     inv_freq: []const f32,
     trace: ?*const Trace = null,
+    layer_hook: ?LayerHook = null,
     layers: []LayerState,
     streams: []f32,
     logits: []f32,

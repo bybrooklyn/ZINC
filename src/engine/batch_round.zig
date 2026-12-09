@@ -112,6 +112,7 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
         try finish(b, m, all, li);
     }
     try prefill_dev.pre(d, bf, c, &m.mixer, d.mixer_norm, n, false);
+    if (d.qd) |q| try q.apply(gpu, bf.x, n);
     try gpu.mmDev(m.lm_head, n, bf.x, b.logits);
     for (ss) |s| if (s.ga) |a| try a.sendRound(s.len);
     try gpu.get(ch.streams[0 .. n * H4], bf.streams);

@@ -39,6 +39,7 @@ pub const vision_rand = @import("vision_rand.zig");
 pub const vision_gpu = @import("vision_gpu.zig");
 pub const Trace = state.Trace;
 pub const Hook = state.Hook;
+pub const LayerHook = state.LayerHook;
 pub const Pool = @import("pool.zig").Pool;
 pub const spec = @import("spec.zig");
 pub const dflash = @import("dflash.zig");
@@ -71,6 +72,7 @@ pub const xalloc = @import("xalloc.zig");
 pub const gptq_probe = @import("gptq_probe.zig");
 pub const xtune_probe = @import("xtune_probe.zig");
 pub const testdata = @import("testdata.zig");
+pub const qch_mod = @import("qch.zig");
 pub const diag = @import("diag.zig");
 pub const startup = @import("startup.zig");
 pub const trunk_cache = @import("trunk_cache.zig");
@@ -106,6 +108,8 @@ pub const Model = struct {
     /// From a ZIR package: its verified experts fingerprint. The BF16 routed experts are
     /// then absent (empty `gate_up`/`down`) and the Q4ZB experts must be attached.
     experts_fp: ?u64 = null,
+    /// The correction head beside the experts file (qch.zig), applied before lm_head.
+    qch: ?qch_mod.Qch = null,
 
     pub fn init(gpa: std.mem.Allocator, ckpt: *const Checkpoint, config_json: []const u8) !Model {
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -435,6 +439,7 @@ pub const Model = struct {
             sp.moe += now() - t;
             st.timeDecode(.hyper, post_moe);
 
+            if (st.layer_hook) |h| h.f(h.ctx, li, st.streams);
             if (st.trace) |tr| {
                 if (tr.hidden) |h| @memcpy(h[li * st.streams.len ..][0..st.streams.len], st.streams);
             }
@@ -451,6 +456,7 @@ pub const Model = struct {
         const start = st.decodeNow();
         defer st.timeDecode(.head, start);
         const H = self.cfg.hidden_size;
+        if (self.qch) |*q| q.applyOne(st.x[0..H]);
         if (output) |o| {
             const x = st.x[0..H];
             if (st.gpu != null) {
@@ -519,6 +525,8 @@ test {
     _ = @import("xtier_model.zig");
     _ = @import("golden_test.zig");
     _ = @import("gpu_test.zig");
+    _ = @import("qch_dev.zig");
+    _ = @import("qch_dev_test.zig");
     _ = @import("fused_q_test.zig");
     _ = @import("attn_fit.zig");
     _ = @import("attn_dev_test.zig");

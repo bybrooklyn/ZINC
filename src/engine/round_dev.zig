@@ -207,6 +207,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     }
     // every position's logits, the new KV rows and the streams: one wait
     try prefill_dev.pre(d, b, c, &m.mixer, d.mixer_norm, n, false);
+    if (d.qd) |q| try q.apply(gpu, b.x, n);
     try gpu.mmDev(m.lm_head, n, b.x, v.logits);
     if (d.greedy_rounds) try argmax(d, v.logits, V, n, v.am_part, v.ids); // the rows stay (verify_dev.rowTo)
     if (ga) |a| try a.sendRound(n);

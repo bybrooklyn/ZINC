@@ -113,6 +113,7 @@ pub const Dev = struct {
     k_argmax: ?[2]hal.Func = null,
     kt: ?[3]hal.Func = null, // round GDN (gdn_tree.zig): conv, head, head for dk 128
     gdn_regs: bool = false, // gdnRun on the register kernel (a round's commit, as its pass)
+    qd: ?*@import("qch_dev.zig").Dev = null, // the correction head (model.qch)
     xr: ?*xroute.XRoute = null, // routing and cache lookups on the GPU (xroute.zig)
     xr_off: bool = false, // refused once: not asked again
 
@@ -130,6 +131,7 @@ pub const Dev = struct {
         d.gpu = gpu;
         d.owned = .empty;
         d.cap = 0; // (d.* = undefined above drops the field defaults)
+        d.qd = null;
         for ([_]*Ptr{ &d.c_raw, &d.c_z, &d.c_a, &d.c_b, &d.c_o, &d.c_qkv }) |p| p.* = 0;
         d.pf = .{};
         d.xc = null;
@@ -245,6 +247,12 @@ pub const Dev = struct {
         d.dfr = try Defer.fromEnv(gpa);
         d.k = try kernels(gpu);
         d.cnt = try A.up(d, &@as([64]f32, @splat(0))); // zero bits: zero counts (64 key heads at most)
+        if (model.qch) |*q| {
+            const qd = try gpa.create(@import("qch_dev.zig").Dev);
+            errdefer gpa.destroy(qd);
+            qd.* = try .init(gpu, q, 256);
+            d.qd = qd;
+        }
         return d;
     }
 
@@ -265,6 +273,10 @@ pub const Dev = struct {
     }
 
     pub fn deinit(d: *Dev) void {
+        if (d.qd) |q| {
+            q.deinit(d.gpu);
+            d.gpa.destroy(q);
+        }
         if (d.dfr) |f| f.deinit(d); // its threads stop before anything is freed
         if (d.xc) |x| {
             if (x.uses > 0) std.debug.print("expert cache: {d} slots a layer, {d:.1}% of routed experts served from VRAM ({d:.1}% of cached layers' lookups), {d} fills\n", .{ x.quota, 100 * x.hitRate(), 100 * @as(f64, @floatFromInt(x.s.hits)) / @as(f64, @floatFromInt(@max(1, x.s.lookups))), x.s.fills });
@@ -928,6 +940,7 @@ pub const Dev = struct {
             try d.fill(st);
             return null;
         }
+        if (d.qd) |q| try q.apply(gpu, d.xl, 1);
         try gpu.mvDev(model.lm_head, d.xl, d.logits);
         if (d.xc) |x| if (x.decide() > 0) { // staged while the lm_head runs
             gpu.waiting = true; // (the logits' copy waits on this segment)

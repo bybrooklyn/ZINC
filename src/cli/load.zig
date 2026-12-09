@@ -228,7 +228,30 @@ pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []c
         try out.print("zn: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
     };
-    return attach(io, ckpt, m, mapped, path, out);
+    const bytes = try attach(io, ckpt, m, mapped, path, out);
+    try useQch(io, ckpt, m, path, mapped, out);
+    return bytes;
+}
+
+/// qch-train sets it: the experts' own outputs, without a correction head.
+pub var qch_off = false;
+
+/// The correction head `<experts>.qch` (engine/qch.zig), when present and ZINC_QCH is not 0.
+fn useQch(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const u8, xbytes: []const u8, out: *std.Io.Writer) !void {
+    m.qch = null;
+    if (qch_off or !engine.qch_mod.enabled()) return;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const qp = std.fmt.bufPrint(&buf, "{s}.qch", .{path}) catch return;
+    std.Io.Dir.cwd().access(io, qp, .{}) catch return;
+    const b = ckpt.mapFile(io, qp) catch |e| {
+        try out.print("zn: cannot open '{s}' ({s})\n", .{ qp, @errorName(e) });
+        return e;
+    };
+    m.qch = engine.qch_mod.parse(@alignCast(b), m.cfg.hidden_size, engine.qch_mod.filePrint(xbytes)) catch |e| {
+        try out.print("zn: '{s}' is not a correction head for these experts ({s}); remove it or set ZINC_QCH=0\n", .{ qp, @errorName(e) });
+        return e;
+    };
+    try out.print("zn: correction head from {s}: rank {d}{s}\n", .{ qp, m.qch.?.r, if (m.qch.?.act) ", SiLU" else "" });
 }
 
 /// Where the last attached experts live: none, locked, cgroup (a floor), ram (copied) or

@@ -154,6 +154,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
             pre(c, st, &m.mixer, &ch, n, false);
             const V = c.vocab_size;
             const head_start = st.decodeNow();
+            if (m.qch) |*q| q.applyRows(n, ch.xs[0 .. n * H]);
             st.matmat(m.lm_head, n, ch.xs[0 .. n * H], all[done * V ..][0 .. n * V]);
             st.timeDecode(.head, head_start);
             @memcpy(st.x[0..H], row(ch.xs, n - 1, H));
