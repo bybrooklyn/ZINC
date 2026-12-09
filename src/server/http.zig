@@ -1513,6 +1513,7 @@ fn streamLiveResponses(fd: std.c.fd_t, alloc: std.mem.Allocator, lm: *engine.Ses
 /// The request line's figures from a reply's usage (reqlog.zig).
 fn logUsage(u: engine.Session.GenerationUsage, total: usize, lm: *const engine.Session) void {
     const c = ChatTimings.cachedOf(lm);
+    if (lm.runner == null) reqlog.source(lm.reuse_src); // serial serving; the scheduler's lane sets it
     const ms = std.time.ns_per_ms;
     reqlog.timings(total -| c.reused, c.reused, @as(f64, @floatFromInt(u.prompt_ns)) / ms, u.tokens, @as(f64, @floatFromInt(u.work_ns)) / ms);
 }

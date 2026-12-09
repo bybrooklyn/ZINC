@@ -22,6 +22,8 @@ const shutdown = @import("../sys/shutdown.zig");
 pub const Options = struct {
     chunk: usize = 256, // prefill tokens a tick
     prefix_budget: usize = 256 << 20,
+    /// Prefill leaves a prefix-cache entry every this many tokens (null: the cache's 1024; 0: off).
+    prefix_every: ?usize = null,
     /// The MTP head: each slot drafts with a copy of its own (settings.speculative's depth).
     mtp: ?*engine.Mtp = null,
     /// Conversations idle this long are saved (slots' conv store), checked when idle.
@@ -50,6 +52,7 @@ pub const Scheduler = struct {
     hold: std.atomic.Value(bool) = .init(false), // tests: no ticks while set
     work: std.atomic.Mutex = .unlocked, // held for each tick, or by `pause`
     swept: u64 = 0, // when idle conversations were last looked at
+    busy_at: u64 = 0, // when a tick last did work
     thread: ?std.Thread = null,
     owed: i64 = 0, // decode time owed to the streams after prefill chunks (ns)
     // figures for /health
@@ -79,6 +82,9 @@ pub const Scheduler = struct {
         errdefer drafts.deinit();
         s.* = .{ .gpa = gpa, .io = io, .model = m, .slots = slots, .opts = opts, .sc = sc, .cache = .init(gpa, opts.prefix_budget), .drafts = drafts, .logits = logits, .rows = rows, .queue = .{ .ctx = s, .submit = submit, .gpa = gpa, .io = io } };
         if (slots.settings.dev) |d| s.bd = BatchDev.init(gpa, d, m);
+        s.cache.spill = slots.settings.conv; // evicted prefixes worth reading back go to disk
+        if (opts.prefix_every) |ev| s.cache.every = ev;
+        s.busy_at = now(io);
         return s;
     }
 
@@ -160,12 +166,19 @@ pub const Scheduler = struct {
                 s.work.unlock();
                 if (did) {
                     idle = 0;
+                    s.busy_at = now(s.io);
                     continue;
                 }
             }
             if (s.active.items.len == 0 and !shutdown.requested() and now(s.io) -% s.swept > std.time.ns_per_s) {
                 s.slots.saveIdle(s.opts.conv_idle_ns);
                 s.swept = now(s.io);
+                // idle release: the shared prefixes go to disk too, when there is room there
+                if (s.cache.spill != null and s.cache.entries.items.len > 0 and s.swept -% s.busy_at > s.opts.conv_idle_ns) {
+                    const b = s.cache.budget;
+                    s.cache.shrinkTo(0);
+                    s.cache.budget = b;
+                }
             }
             std.Io.sleep(s.io, .fromMicroseconds(@min(5000, @as(u64, 100) << idle)), .awake) catch {};
             idle = @min(idle + 1, 6);
@@ -276,6 +289,7 @@ pub const Scheduler = struct {
         t.fed = r.start;
         t.reused = r.start;
         t.restored = ss.restored_tokens;
+        t.src = ss.reuse_src;
         t.restore_ns = ss.restore_ns;
         t.budget = @min(t.max_tokens, ss.max_context - t.prompt.len);
         t.t0 = now(s.io);
@@ -295,9 +309,8 @@ pub const Scheduler = struct {
 
     /// t's next prefix-cache mark past what it has fed (0: none).
     fn nextMark(s: *Scheduler, t: *Ticket) usize {
-        const mk = s.marks.get(t) orelse return 0;
-        for (mk) |m| if (m > t.fed) return m;
-        return 0;
+        const fixed = s.marks.get(t) orelse [3]usize{ 0, 0, 0 };
+        return s.sessionOf(t.slot).nextMark(t.prompt, t.fed, fixed, if (t.images.len > 0) t.images[0].start else null);
     }
 
     /// Prefill t's next slice: opts.chunk tokens beside decoding streams, else a few of
@@ -320,7 +333,9 @@ pub const Scheduler = struct {
         };
         const saved = s.drafts.enter(t.slot);
         ss.st.pf_ahead = t.prompt.len - end;
+        const t_pf = now(s.io);
         const fed = s.model.prefillFed(&ss.st, t.prompt[t.fed..end], last, null, sink);
+        if (alone) s.cache.cost.noteTps(end - t.fed, now(s.io) -% t_pf);
         ss.st.pf_ahead = 0;
         s.drafts.leave(t.slot, saved);
         const out = fed catch |e| {
@@ -329,7 +344,7 @@ pub const Scheduler = struct {
             return s.finish(t);
         };
         t.fed = end;
-        if (end == mk) ss.share(t.prompt);
+        if (end == mk) ss.share(t.prompt, std.mem.indexOfScalar(usize, &(s.marks.get(t) orelse [3]usize{ 0, 0, 0 }), mk) == null);
         t.take();
         t.pings += 1;
         t.lock.unlock();

@@ -103,6 +103,8 @@ pub const Session = struct {
     /// The last restore from `conv`: its tokens and time (0 when there was none).
     restored_tokens: usize = 0,
     restore_ns: u64 = 0,
+    /// Where the last reuse came from (null: nothing reused).
+    reuse_src: ?prefix_cache.Source = null,
     snap_tokens: std.ArrayList(u32) = .empty,
     /// The next prompt's images (set before generate, cleared by it): where each starts in
     /// the prompt, its merged-patch grid, its encoder output and a hash of its bytes.
@@ -174,24 +176,29 @@ pub const Session = struct {
         return n >= cs.min_tokens and n != self.conv_saved and n == sn.pos and sn.spans_len == 0 and !sn.kv_f32;
     }
 
-    /// Restore from `conv` if it holds more of `prompt` than `have` tokens by a margin.
+    /// Restore from `conv` (or the prefix cache's spill store) if it holds more of `prompt`
+    /// than `have` tokens and reading it beats prefilling the difference.
     /// wiped: a load failed after the state was forgotten (nothing in memory is left).
     fn convRestore(self: *Session, prompt: []const u32, have: usize) enum { no, yes, wiped } {
-        const cs = self.conv orelse return .no;
-        const gain = 256; // less is quicker to prefill than to read
-        if (prompt.len < have + gain) return .no;
-        // either codec: kv_room may have switched the saved conversation to NVFP4
+        const cost: prefix_cache.Cost = if (self.prefixes) |pc| pc.cost else .{};
+        const spill = if (self.prefixes) |pc| pc.spill else null;
+        var cs: *ConvStore = undefined;
         var codec = self.kv_base;
         var best: ?@import("conv_store.zig").Entry = null;
-        for ([_]@TypeOf(codec){ self.kv_base, if (self.kv_base == .bf16) .nvfp4 else .bf16 }) |k| {
-            const x = cs.match(prompt, k) orelse continue;
-            if (best == null or x.n > best.?.n) {
-                best = x;
-                codec = k;
+        // either codec: kv_room may have switched the saved conversation to NVFP4
+        for ([_]?*ConvStore{ self.conv, if (spill != null and spill != self.conv) spill else null }) |c| {
+            const store = c orelse continue;
+            for ([_]@TypeOf(codec){ self.kv_base, if (self.kv_base == .bf16) .nvfp4 else .bf16 }) |k| {
+                const x = store.match(prompt, k) orelse continue;
+                if (best == null or x.n > best.?.n) {
+                    best = x;
+                    codec = k;
+                    cs = store;
+                }
             }
         }
         const e = best orelse return .no;
-        if (e.n < have + gain or (self.images.len > 0 and self.images[0].start < e.n)) return .no;
+        if (e.n <= have or !cost.reloadWins(e.n - have, e.size) or (self.images.len > 0 and self.images[0].start < e.n)) return .no;
         const t0 = self.generationNow();
         self.forget();
         self.st.kv_codec = codec; // the file's (forget went back to kv_base)
@@ -237,12 +244,14 @@ pub const Session = struct {
         const images = self.images;
         var start: usize = 0;
         var kept = true;
+        var src: prefix_cache.Source = .slot;
         var own = if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) self.history.items.len else 0;
         // not one a switched conversation left (kv_room): this one starts in its own codec
         const shared = if (self.prefixes) |pc| (if (pc.match(prompt, images)) |e| (if (e.snap.codec == self.kv_base) e else null) else null) else null;
         var snap_len = if (self.snap != null and extends(self.snap_tokens.items, prompt)) self.snap_tokens.items.len else 0;
         self.restored_tokens = 0;
         self.restore_ns = 0;
+        self.reuse_src = null;
         const conv = self.convRestore(prompt, @max(own, snap_len, if (shared) |x| x.len else 0));
         if (conv == .wiped) { // only the shared prefixes and the disk cache are left
             own = 0;
@@ -251,6 +260,7 @@ pub const Session = struct {
         if (conv == .yes) {
             start = self.history.items.len;
             kept = false;
+            src = .disk;
         } else if (own > 0 and (shared == null or shared.?.len <= own)) {
             start = own;
         } else if (shared != null and shared.?.len > snap_len) {
@@ -260,6 +270,7 @@ pub const Session = struct {
             try self.history.appendSlice(self.gpa, prompt[0..shared.?.len]);
             start = shared.?.len;
             kept = false;
+            src = .shared;
             self.prefixes.?.hit(shared.?);
         } else if (snap_len > 0 and blk: {
             try self.snap.?.restore(&self.st);
@@ -279,11 +290,14 @@ pub const Session = struct {
                     start = hit.?;
                     try self.history.appendSlice(self.gpa, prompt[0..start]);
                     self.disk_loads += 1;
+                    src = .disk;
                 } else self.forget(); // a file that failed halfway may have touched the state
             }
         }
         if (start > 0) self.prefix_reuses += 1;
         self.reused_tokens = start;
+        self.reuse_src = if (start == 0) null else src;
+        if (self.prefixes) |pc| pc.noteReuse(src, start);
         // the new images go into the state at their places in the prompt
         for (images) |img| {
             if (img.start < start) continue;
@@ -293,15 +307,40 @@ pub const Session = struct {
         return .{ .start = start, .kept = kept };
     }
 
-    /// Prefill prompt[start..], leaving prefix-cache entries at its marks on the way.
+    /// Prefill prompt[start..], leaving prefix-cache entries at its marks and every
+    /// `every` tokens on the way.
     fn prefillMarked(self: *Session, prompt: []const u32, start: usize, part: usize, sink: ?prefill.Sink) !?[]const f32 {
         var at = start;
-        for (self.marks(prompt, start, part)) |mk| if (mk > at) {
+        const fixed = self.marks(prompt, start, part);
+        const img: ?usize = if (self.images.len > 0) self.images[0].start else null;
+        while (true) {
+            const mk = self.nextMark(prompt, at, fixed, img);
+            if (mk == 0) break;
+            const t0 = self.generationNow();
             _ = try self.model.prefillFed(&self.st, prompt[at..mk], false, self.output, sink);
-            self.share(prompt);
+            if (self.prefixes) |pc| pc.cost.noteTps(mk - at, self.generationNow() - t0);
+            self.share(prompt, !isFixed(fixed, mk));
             at = mk;
-        };
+        }
         return self.model.prefillFed(&self.st, prompt[at..], true, self.output, sink);
+    }
+
+    fn isFixed(fixed: [3]usize, at: usize) bool {
+        return std.mem.indexOfScalar(usize, &fixed, at) != null;
+    }
+
+    /// The next place past `from` where prefill leaves a prefix-cache entry (0: none): the
+    /// first of `fixed` (marks) and the cache's periodic ones; `img`: the first image's start.
+    pub fn nextMark(self: *const Session, prompt: []const u32, from: usize, fixed: [3]usize, img: ?usize) usize {
+        var best: usize = 0;
+        for (fixed) |m| if (m > from and (best == 0 or m < best)) {
+            best = m;
+        };
+        if (self.prefixes) |pc| {
+            const p = pc.nextPeriodic(from, prompt.len, img);
+            if (p > 0 and (best == 0 or p < best)) best = p;
+        }
+        return best;
     }
 
     /// How much of `prompt` this state's last prompt or history shares (before reuse).
@@ -324,8 +363,8 @@ pub const Session = struct {
     }
 
     /// File the state as the end of prompt[0..pos] (not one kv_room switched to NVFP4).
-    pub fn share(self: *Session, prompt: []const u32) void {
-        if (self.st.kv_codec == self.kv_base) self.prefixes.?.put(&self.st, prompt[0..self.st.pos]) catch {};
+    pub fn share(self: *Session, prompt: []const u32, periodic: bool) void {
+        if (self.st.kv_codec == self.kv_base) self.prefixes.?.putKind(&self.st, prompt[0..self.st.pos], periodic) catch {};
     }
 
     /// Room in RAM for the prompt's and the reply's KV (after reuse, before prefill): keep

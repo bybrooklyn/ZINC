@@ -189,7 +189,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     defer session.deinit();
     session.max_context = o.ctx;
     // a /load-ed or repeated long conversation comes back from disk; this one goes there at exit
-    session.conv = try conv_setup.store(io, arena, gpa, home, conv_setup.variant(&ckpt, &model, xbytes orelse &.{}), conv_setup.default_budget_gb);
+    session.conv = try conv_setup.store(io, arena, gpa, home, conv_setup.variant(&ckpt, &model, xbytes orelse &.{}), null);
     defer session.saveConv();
     var seed_bytes: [8]u8 = undefined;
     io.random(&seed_bytes);

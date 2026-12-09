@@ -57,7 +57,7 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
 /// --sessions N: conversations kept at once (default 3), each with its own state, within
 /// half the RAM free after loading (server/slots.zig).
 /// Their requests decode together in one batch (server/scheduler.zig), drafts included.
-/// --conv-budget GB (default 20, 0: off): conversations idle --conv-idle MIN (default 5),
+/// --conv-budget GB (default 10% of the disk's free space, 2-20 GB; 0: off): conversations idle --conv-idle MIN (default 5),
 /// evicted or open at shutdown (SIGINT/SIGTERM) are saved to <data dir>/cache/conv and
 /// restored when a prompt extends one (engine/conv_store.zig).
 /// A flag zn serve does not know, or one without its value or with a bad one: say which.
@@ -90,7 +90,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var queue_timeout_s: u32 = 600;
     var n_sessions: usize = 3;
     var image_px: ?usize = null; // unset: vision_input.budget
-    var conv_gb: u64 = conv_setup.default_budget_gb;
+    var conv_gb: ?u64 = null; // unset: a tenth of the disk's free space (conv_store.autoBudget)
     var conv_idle_min: u64 = conv_setup.default_idle_min;
     var api_key: ?[]const u8 = if (std.c.getenv("ZINC_API_KEY")) |k| std.mem.span(k) else null;
     var i: usize = 0;
@@ -225,6 +225,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const variant = conv_setup.variant(&ckpt, &model, xbytes);
     settings.disk = .{ .io = io, .dir = try std.fmt.allocPrint(arena, "{s}/{s}/cache", .{ home, config.dataDirName(io, home) }), .variant = variant };
     settings.conv = try conv_setup.store(io, arena, gpa, home, variant, conv_gb);
+    if (settings.conv) |cv| try out.print("zn serve: saved conversations and spilled prefixes: {d} GB budget ({s}, {s})\n", .{ cv.budget >> 30, cv.dir, if (cv.auto) "10% of the disk's free space, 2-20 GB" else "--conv-budget" });
     settings.gpu = gpu;
     // adaptive VRAM (docs/26 §11): a cache with no slots yet still made, to grow later
     const adapt_on = gpu != null and !(if (std.c.getenv("ZINC_VRAM_ADAPT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false);
@@ -277,6 +278,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var prefixes = PrefixCache.init(gpa, prefix_budget); // ZINC_SERIAL's (the scheduler has one)
     defer prefixes.deinit();
     settings.turn = tok.special_to_id.get("<|im_start|>");
+    prefixes.spill = settings.conv;
+    const prefix_every: ?usize = if (std.c.getenv("ZINC_PREFIX_EVERY")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch null else null;
+    if (prefix_every) |n| prefixes.every = n;
     if (serial) settings.prefixes = &prefixes;
     var sessions = try slots.Slots.init(gpa, &model, settings, n_sessions, budget);
     defer sessions.deinit();
@@ -294,7 +298,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // continuous batching (drafts too: each slot its own MTP head, rounds batched);
     // ZINC_SERIAL=1 serves one request at a time instead
     const sched: ?*Scheduler = if (!serial)
-        try Scheduler.create(gpa, io, &sessions, .{ .prefix_budget = prefix_budget, .mtp = if (mtp.head) |*h| h else null, .conv_idle_ns = conv_idle_min * 60 * std.time.ns_per_s })
+        try Scheduler.create(gpa, io, &sessions, .{ .prefix_budget = prefix_budget, .prefix_every = prefix_every, .mtp = if (mtp.head) |*h| h else null, .conv_idle_ns = conv_idle_min * 60 * std.time.ns_per_s })
     else
         null;
     defer if (sched) |s| s.destroy();

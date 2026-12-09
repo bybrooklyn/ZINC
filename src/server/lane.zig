@@ -31,6 +31,7 @@ pub const Ticket = struct {
     truncated: bool = false,
     reused: usize = 0,
     restored: usize = 0, // of them, from a saved conversation
+    src: ?@import("../engine/prefix_cache.zig").Source = null, // where the reused prefix came from
     restore_ns: u64 = 0,
     prompt_ns: u64 = 0,
     cancel: std.atomic.Value(bool) = .init(false),
@@ -115,6 +116,8 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
     }
     s.reused_tokens = t.reused;
     s.restored_tokens = t.restored;
+    s.reuse_src = t.src;
+    @import("reqlog.zig").source(t.src);
     s.restore_ns = t.restore_ns;
     s.tokens_generated += produced;
     if (failure) |e| {

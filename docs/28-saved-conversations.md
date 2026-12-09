@@ -21,7 +21,7 @@ A file is named `<hash of its tokens>-<count>.conv`. Any later prompt that exten
 one (web UI, `zn chat` after `/load`, agents, after a restart) restores the longest match
 instead of prefilling. That happens when the match holds at least 256 more tokens than
 what is in memory. Saving a longer state of the same conversation deletes the shorter
-file. `--conv-budget GB` (default 20, 0 turns it off) keeps the newest files. A restore
+file. `--conv-budget GB` (default: 10% of the free space on the disk holding the cache, within 2 and 20 GB, re-read at each save; 0 turns it off) keeps the newest files. A restore
 refreshes its file's mtime, so this works on `noatime` mounts. Conversations under 2048
 tokens are not saved, because each file carries about 66 MB of fixed state.
 
@@ -89,3 +89,38 @@ permission (`ui/apps/chat/src/lib/components/app/zinc/zinc-notify.ts`).
 
 `restored_n > 0` can be shown as "resumed from disk in `restore_ms` ms". `/health` also
 reports `conv_saves` and `conv_loads`.
+
+## Prefix checkpoints, content lookup and spill
+
+The shared prefix cache (`src/engine/prefix_cache.zig`) is the one mechanism for reusing
+any prefix; read-ahead while typing uses it through `Session.share` too.
+
+- **Checkpoints.** Any prefill leaves an entry (GDN state copy plus KV page-table forks)
+  every `every` tokens, 1024 by default (`ZINC_PREFIX_EVERY=N`, 0 off), at absolute positions,
+  so the same prefix leaves the same entries in every conversation and a cold run chunks
+  exactly like a resumed one. An edit, regeneration or branch restores the longest entry
+  that is a prefix of the new prompt: the nearest checkpoint at or before the first changed
+  token. Entries also stay at the system-turn ends (the older marks).
+- **Lookup by content.** `Cache.match` hashes the prompt's prefixes once (FNV, extendable)
+  against the entries' keys, so it does not matter which slot, session or API made an entry:
+  chat, messages, responses and conversations all tokenize to the same ids. Coding agents
+  that resend the same system prompt and tool list hit it from the second request on. The
+  minimum entry is 64 tokens (a fork costs a copy of the recurrent state, about 10 ms,
+  against about 64 tokens of prefill).
+- **Eviction.** Past the byte budget (KV pages counted once, tracked incrementally):
+  unrestored periodic entries go first, then unrestored marked ones, then restored ones,
+  each by least recent use. A periodic entry is not made when four of it would not fit
+  (lite mode, `--ram`).
+- **Spill.** An evicted entry goes to the conversation store (same file format, same
+  budget, LRU by mtime) when reading it back is estimated to beat prefill:
+  `tokens / prefill_tps > 1.25 * bytes / disk_bps`, both figures running averages of what
+  was measured. Spilled files keep the shorter files of the same tokens (an edit resumes
+  from them); a later saved conversation that extends them supersedes them. A restore
+  (`Session.convRestore`) applies the same test to the tokens it would gain. Idle for
+  `--conv-idle` minutes, the scheduler spills the whole cache and frees its RAM.
+- **Budget.** The default `--conv-budget` is 10% of the free space where `~/.zinc/cache`
+  lives, within 2 to 20 GB, recomputed at each save; the startup line logs it. The spill
+  shares this one budget with saved conversations.
+- **Stats.** `/health` `prefix_cache`: entries, bytes, budget, hits, puts, evictions,
+  spilled, misses, and `reuse` by source (`slot`, `shared`, `disk`) with hits and tokens.
+  The request log line ends with `from slot|shared|disk` when a prefix was reused.
