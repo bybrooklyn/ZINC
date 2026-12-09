@@ -5,11 +5,12 @@ const testing = std.testing;
 const Gpu = @import("gpu.zig").Gpu;
 const gz = @import("gpu.zig");
 const hal = @import("../gpu/hal.zig");
+const spec = @import("mv_spec.zig");
 
 const rows: usize = 301; // not a multiple of the rows a block takes
 const nx = 3;
 
-fn checkCase(gpu: *Gpu, comptime C: usize, comptime T: u32, rnd: std.Random) !void {
+fn checkCase(gpu: *Gpu, comptime C: usize, comptime T: u16, rnd: std.Random) !void {
     const rb6 = gz.q6gRowBytes(C, 64);
     const rb8 = (C + C / 32 + 15) & ~@as(usize, 15);
     const w6 = try testing.allocator.alignedAlloc(u8, .@"16", rows * rb6);
@@ -50,8 +51,8 @@ fn checkCase(gpu: *Gpu, comptime C: usize, comptime T: u32, rnd: std.Random) !vo
     try gpu.put(dxq, @as([*]const f32, @ptrCast(xq.ptr))[0 .. xq.len / 4]);
     try gpu.put(dxs, xs);
 
-    const rows32: u32 = rows;
-    const grid: u32 = if (T > 32) rows32 else (rows32 * T + 255) / 256;
+    const sv = spec.shape(rows, T);
+    const sm = spec.shapeMulti(.q8q8, rows, C, T);
     const mvs8 = std.fmt.comptimePrint("mvs_q8q8_{d}_{d}", .{ C, T });
     const mvs6 = std.fmt.comptimePrint("mvs_q6q8_{d}_{d}", .{ C, T });
     const mms8 = std.fmt.comptimePrint("mms_q8q8_{d}_{d}", .{ C, T });
@@ -67,13 +68,13 @@ fn checkCase(gpu: *Gpu, comptime C: usize, comptime T: u32, rnd: std.Random) !vo
     var a_rows: u32 = rows;
     var a_n: u32 = nx;
     var p0 = [_]?*anyopaque{ &a_w8, &a_xq, &a_xs, &a_y0, &a_rows };
-    try gpu.launch(try gpu.func(mvs8), .{ grid, 1, 1 }, .{ 256, 1, 1 }, 0, &p0);
+    try gpu.launch(try gpu.func(mvs8), sv.grid, sv.block, 0, &p0);
     var p1 = [_]?*anyopaque{ &a_w6, &a_xq, &a_xs, &a_y1, &a_rows };
-    try gpu.launch(try gpu.func(mvs6), .{ grid, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+    try gpu.launch(try gpu.func(mvs6), sv.grid, sv.block, 0, &p1);
     var p2 = [_]?*anyopaque{ &a_w8, &a_xq, &a_xs, &a_y2, &a_rows, &a_n };
-    try gpu.launch(try gpu.func(mms8), .{ grid, 1, 1 }, .{ 256, 1, 1 }, 0, &p2);
+    try gpu.launch(try gpu.func(mms8), sm.grid, sm.block, 0, &p2);
     var p3 = [_]?*anyopaque{ &a_w6, &a_xq, &a_xs, &a_y3, &a_rows, &a_n };
-    try gpu.launch(try gpu.func(mms6), .{ grid, 1, 1 }, .{ 256, 1, 1 }, 0, &p3);
+    try gpu.launch(try gpu.func(mms6), sm.grid, sm.block, 0, &p3);
 
     const lens = [4]usize{ rows, rows, nx * rows, nx * rows };
     var got: [4][]f32 = undefined;
@@ -93,11 +94,15 @@ test "q6g kernels equal the q8q8 kernels on the same codes and scales, bit for b
     if (hal.vulkan() or hal.metal) return @import("../testkit.zig").skip("CUDA only (mv_spec.cuh)", .{});
     var prng = std.Random.DefaultPrng.init(0x6b6d);
     const rnd = prng.random();
-    // T <= 32 only: for T > 32, mms's rowSums (mv_spec.cuh) writes warps past its T/32 shared
-    // slots, racing neighbouring rows' sums; mms_q8q8 vs mms_q6q8 then disagree (2048/64, 2048/128).
+    // Every (C, T) MVS_Q / MVS_Q6 instantiates, launched through mv_spec's shape / shapeMulti.
     inline for (.{
-        .{ 512, 4 },  .{ 512, 8 },   .{ 512, 16 },  .{ 512, 32 },
-        .{ 2048, 8 }, .{ 2048, 16 }, .{ 2048, 32 },
+        .{ 256, 4 },    .{ 256, 8 },    .{ 256, 16 },
+        .{ 512, 4 },    .{ 512, 8 },    .{ 512, 16 },
+        .{ 512, 32 },   .{ 2048, 8 },   .{ 2048, 16 },
+        .{ 2048, 32 },  .{ 2048, 64 },  .{ 2048, 128 },
+        .{ 4096, 16 },  .{ 4096, 32 },  .{ 4096, 64 },
+        .{ 4096, 128 }, .{ 4096, 256 }, .{ 8192, 32 },
+        .{ 8192, 64 },  .{ 8192, 128 }, .{ 8192, 256 },
     }) |case| try checkCase(gpu, case[0], case[1], rnd);
     try testing.expect(!gpu.failed);
 }
