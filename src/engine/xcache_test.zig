@@ -405,6 +405,9 @@ const RcState = struct {
     }
 
     fn step(st: *RcState, ids: []const u32, wv: []const f32, tok: u32) void {
+        for (ids) |e| {
+            if (st.slot_of[e] >= 0) st.used[@intCast(st.slot_of[e])] = tok;
+        }
         var done: u32 = 0;
         var nf: u32 = 0;
         for (ids, wv, 0..) |e, wt, i| {
@@ -539,6 +542,8 @@ test "route_c: routing, slot lookup and LFU eviction on the GPU match the CPU; f
     var l: [rc_E]f32 = undefined;
     var ids: [rc_K]u32 = undefined;
     var cw: [rc_K]f32 = undefined;
+    var n_hits: usize = 0;
+    var n_fills: usize = 0;
     for (1..41) |tok_usize| {
         const tok: u32 = @intCast(tok_usize);
         const norm = tok % 2 == 0;
@@ -549,6 +554,15 @@ test "route_c: routing, slot lookup and LFU eviction on the GPU match the CPU; f
         for (ids) |id| for (0..rc_E) |e| {
             if (std.mem.indexOfScalar(u32, &ids, @intCast(e)) == null) try testing.expect(l[id] > l[e]);
         };
+        var hit_phys: [rc_K]u32 = undefined;
+        var nhit: usize = 0;
+        for (ids) |id| {
+            if (st.slot_of[id] >= 0) {
+                hit_phys[nhit] = st.phys[@intCast(st.slot_of[id])];
+                nhit += 1;
+            }
+        }
+        n_hits += nhit;
         st.step(&ids, &cw, tok);
 
         try gpu.put(d_lg, &l);
@@ -598,7 +612,15 @@ test "route_c: routing, slot lookup and LFU eviction on the GPU match the CPU; f
         const s_owner: [rc_S]i32 = st.owner;
         const g_owner_i: [rc_S]i32 = @bitCast(g_owner);
         try testing.expectEqualSlices(i32, &s_owner, &g_owner_i);
+        // a fill never targets a slot this token reads as a hit
+        for (0..@as(usize, g_fills[0])) |i| for (hit_phys[0..nhit]) |hp| {
+            try testing.expect(g_fills[1 + 2 * i] != hp);
+        };
+        n_fills += g_fills[0];
     }
+    std.debug.print("route_c: {d} hits, {d} fills over 40 tokens\n", .{ n_hits, n_fills });
+    try testing.expect(n_hits > 0);
+    try testing.expect(n_fills > 0);
 
     // every slot the final owner[] names holds that expert's bytes
     const pool_words = try gpa.alloc(f32, rc_pool * rc_slot_bytes / 4);

@@ -1140,6 +1140,10 @@ extern "C" __global__ void k_xc_route_c(const float *l, unsigned E, unsigned k, 
     __shared__ float wv[8];
     ad_route(l, E, k, norm, ids, wv);
     if (threadIdx.x != 0) return;
+    for (unsigned i = 0; i < k; i++) {
+        int hs = slot_of[ids[i]];
+        if (hs >= 0) used[hs] = tok;
+    }
     unsigned done = 0, nf = 0;
     for (unsigned i = 0; i < k; i++) {
         unsigned e = ids[i];
