@@ -75,6 +75,8 @@ run() {
     (cd "$wt" && OPENROUTER_API_KEY=$key "$pi" --print --agent-dir "$cfg" --session-dir "$traces" \
         --model "$model" "$(cat "$traces/brief.md")") || echo "pi exited with $?"
     echo "job time: $(( $(date +%s) - start )) s"
+    # free-tier quota (1,000 requests a day): say so plainly, so the job can move to another lane
+    grep -qiE "\b429\b|rate.?limit|quota|too many requests" "$traces/run.log" 2>/dev/null && echo "EMBER_QUOTA_HIT"
     [ -n "$unit" ] && systemctl --user stop "$unit" 2>/dev/null || true
     if [ -s "$logs/$job.commit" ] && [ -n "$(git -C "$wt" status --porcelain)" ]; then
         cp "$logs/$job.commit" "$traces/commit.txt"
