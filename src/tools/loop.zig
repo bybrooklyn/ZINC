@@ -319,6 +319,19 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         } else |_| {}
         for (r.calls) |raw| {
             const p = try tool_call.parse(a, raw, offered_tools);
+            // truncated: a looping generation repeats one call; run each distinct (name+args) once
+            if (r.truncated) {
+                var dup = false;
+                for (builtin.items) |q| if (std.mem.eql(u8, q.name, p.name) and std.mem.eql(u8, q.arguments, p.arguments)) {
+                    dup = true;
+                    break;
+                };
+                for (client.items) |q| if (std.mem.eql(u8, q.name, p.name) and std.mem.eql(u8, q.arguments, p.arguments)) {
+                    dup = true;
+                    break;
+                };
+                if (dup) continue;
+            }
             // only built-ins this turn offered: without the grammar a page could name any
             if (env.reg.find(p.name) != null and offered(offered_tools, p.name)) try builtin.append(a, p) else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
         }

@@ -20,6 +20,7 @@ const Script = struct {
     last: []const u32 = &.{},
     /// set during the first step (the "answer now" race in tests)
     flag: ?*std.atomic.Value(bool) = null,
+    truncated: bool = false,
 
     fn step(ctx: *anyopaque, a: std.mem.Allocator, prompt: []const u32, choice: loop.Choice, sink: loop.Sink) anyerror!loop.StepOut {
         const s: *Script = @ptrCast(@alignCast(ctx));
@@ -39,7 +40,7 @@ const Script = struct {
         const reused = if (s.last.len > 0 and std.mem.startsWith(u32, prompt, s.last)) s.last.len else 0;
         const ids = try s.tok.encode(a, text);
         s.last = try std.mem.concat(a, u32, &.{ prompt, ids });
-        return .{ .ids = ids, .calls = calls.items, .reused = reused };
+        return .{ .ids = ids, .calls = calls.items, .reused = reused, .truncated = s.truncated };
     }
 };
 
@@ -73,6 +74,40 @@ fn fakeSearch(a: std.mem.Allocator, _: std.Io, _: engines.Config, _: @import("we
 }
 
 const call_rf = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>";
+
+test "truncated step runs each distinct completed call once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    const prompt = try tok.encode(a, "hi");
+    // same call repeated 5 times by a looping truncated generation: runs once
+    {
+        var script: Script = .{ .tok = &tok, .replies = &.{call_rf ++ call_rf ++ call_rf ++ call_rf ++ call_rf}, .truncated = true };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expect(o.truncated);
+        try testing.expectEqual(@as(usize, 1), o.steps.len);
+        try testing.expectEqual(@as(usize, 1), o.gens.len);
+    }
+    // two different calls both run (once each, order kept)
+    {
+        const call_b = "<tool_call>\n<function=read_file>\n<parameter=path>\nb\n</parameter>\n</function>\n</tool_call>";
+        var script: Script = .{ .tok = &tok, .replies = &.{call_rf ++ call_b ++ call_rf ++ call_b}, .truncated = true };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 2), o.steps.len);
+        try testing.expectEqualStrings("a", o.steps[0].args.object.get("path").?.string);
+        try testing.expectEqualStrings("b", o.steps[1].args.object.get("path").?.string);
+    }
+}
 
 test "built-in calls run and the prompt grows by appending only" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
