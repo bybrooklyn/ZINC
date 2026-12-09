@@ -125,6 +125,7 @@ pub const Gpu = struct {
     bcap: usize = 0, // bytes of bq (bs: a sixteenth)
     bq_of: [4]usize = @splat(0), // x, cols, n and kind (0 int8, 1 F16) bq holds; mmDevEach reuses it
     bq_keep: bool = false,
+    bq_pre: bool = false, // rowsQ: a kernel wrote bq for the next multiply (one only)
     // int8 activations for int8 weights (dp4a): set by the device step
     act8: bool = false,
     /// bf16 GEMMs of 17+ tokens on the tensor cores (F16 activations): prefill_dev sets it;
@@ -865,7 +866,7 @@ pub const Gpu = struct {
     /// mmDev of each ms[i] into ys[i], all on x: x goes to int8 once.
     /// Members that went up together run as one skinny multiply (the plain step's launch).
     pub fn mmDevEach(self: *Gpu, ms: []const Mat, n: usize, x: hal.DevPtr, ys: []const hal.DevPtr) !void {
-        self.bq_of = @splat(0); // (x may have changed since bq was made)
+        if (!self.bq_pre) self.bq_of = @splat(0); // (x may have changed since bq was made)
         defer self.bq_keep = false; // (on an error too: the next mmDev's x may differ)
         var i: usize = 0;
         while (i < ms.len) {
@@ -896,11 +897,12 @@ pub const Gpu = struct {
         return if (try self.skinnySpec(r.hit, ms[0].enc, r.rows, ms[0].cols, n, x, out, keep)) r.n else null;
     }
 
-    /// Whether bq holds x's ([n][cols]) int8 copy for this multiply (mmDevEach); either way
-    /// the next multiply asks again.
+    /// Whether bq holds x's ([n][cols]) int8 copy for this multiply (mmDevEach, rowsQ);
+    /// either way the next multiply asks again.
     fn takeKeep(self: *Gpu, x: hal.DevPtr, cols: usize, n: usize) bool {
-        const keep = self.bq_keep and self.bq_of[0] == x and self.bq_of[1] == cols and self.bq_of[2] == n;
+        const keep = (self.bq_keep or self.bq_pre) and self.bq_of[0] == x and self.bq_of[1] == cols and self.bq_of[2] == n;
         self.bq_keep = false;
+        self.bq_pre = false;
         return keep;
     }
 
@@ -985,6 +987,17 @@ pub const Gpu = struct {
         var pqx = [_]?*anyopaque{ &px, &pq, &ps, &flat };
         if (!same) try self.launch((try self.act8Funcs())[0], .{ @intCast((need / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &pqx);
         self.bq_of = .{ x, cols, n, 0 };
+    }
+
+    /// Where a kernel that leaves x's ([n][cols]) int8 copy as quantRows does (k_group_rms_q,
+    /// k_rank_act_q, k_mix_qn, k_silu_mul_q) writes it, so the next multiply, which must be on
+    /// x and come before x changes, skips quantRows. Null: no int8 x here (or one row: mvDev).
+    pub fn rowsQ(self: *Gpu, x: hal.DevPtr, cols: usize, n: usize) !?struct { xq: hal.DevPtr, xs: hal.DevPtr } {
+        if (!self.act8 or n < 2 or cols % 64 != 0 or hal.metal) return null;
+        try self.ensureBq(n * cols);
+        self.bq_of = .{ x, cols, n, 0 };
+        self.bq_pre = true;
+        return .{ .xq = self.bq, .xs = self.bs };
     }
 
     /// bq of `bytes` or more, bs of a sixteenth (int8's scale per 64; F16's per token);
@@ -1102,6 +1115,7 @@ pub const Gpu = struct {
     /// Free bq and bs (a raised prefill's: the next GEMM makes them at its own size).
     pub fn dropBq(self: *Gpu) void {
         self.bq_of = @splat(0);
+        self.bq_pre = false;
         B.free(self.bq);
         B.free(self.bs);
         self.bq = 0;
@@ -1608,8 +1622,8 @@ test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest"
     if (hal.metal) return error.SkipZigTest;
     const V = @import("../gpu/vulkan.zig");
     // shape-specialized matvecs (off on Vulkan), the vision tower (CPU on Vulkan), GPU routing (off by default),
-    // the fused mv_spec kernels (their unfused twins run on Vulkan)
-    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_hc_up_mix", "k_mv_silu_q8_512", "k_ple_core" };
+    // the fused mv_spec kernels and k_mix_qn (their unfused twins run on Vulkan)
+    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland", "k_hc_up_mix", "k_mv_silu_q8_512", "k_ple_core", "k_mix_qn" };
     var it = std.mem.splitSequence(u8, ptx, ".entry ");
     _ = it.next();
     next: while (it.next()) |rest| {

@@ -111,6 +111,7 @@ pub const Dev = struct {
     dfr: ?*Defer = null, // expert deferral (defer.zig), ZINC_DEFER
     greedy_rounds: bool = false, // rounds bring back each row's argmax, not the rows (session)
     k_argmax: ?[2]hal.Func = null,
+    k_mix_qn: ?hal.Func = null, // prefill_dev.pre's k_mix_qn (CUDA only), looked up on use
     kt: ?[3]hal.Func = null, // round GDN (gdn_tree.zig): conv, head, head for dk 128
     gdn_regs: bool = false, // gdnRun on the register kernel (a round's commit, as its pass)
     qd: ?*@import("qch_dev.zig").Dev = null, // the correction head (model.qch)
@@ -155,6 +156,7 @@ pub const Dev = struct {
         d.dfr = null;
         d.greedy_rounds = false;
         d.k_argmax = null;
+        d.k_mix_qn = null;
         d.xr = null;
         d.xr_off = false;
         // everything deinit reads, empty until made (deinit also destroys d)

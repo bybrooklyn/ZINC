@@ -405,8 +405,15 @@ pub fn shared(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: 
     var sg = bf.sg;
     var su = bf.su;
     var S: u32 = @intCast(c.shared_inter * n);
-    var ps = [_]?*anyopaque{ &sg, &su, &S };
-    try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
+    if (try gpu.rowsQ(bf.sg, c.shared_inter, n)) |q| { // (and down's int8 x)
+        var xq = q.xq;
+        var xs = q.xs;
+        var ps = [_]?*anyopaque{ &sg, &su, &xq, &xs, &S };
+        try gpu.launch(d.k.silu_q, .{ (S / 64 + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &ps);
+    } else {
+        var ps = [_]?*anyopaque{ &sg, &su, &S };
+        try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
+    }
     try gpu.mmDev(mo.sh_down, n, bf.sg, bf.shy);
 }
 

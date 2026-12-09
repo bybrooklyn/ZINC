@@ -1216,6 +1216,20 @@ extern "C" __global__ void k_mix_q(const float *normed, const float *gate, float
     put64q(out, xq, xs, g * 64, lane, s0 / hc, s1 / hc);
 }
 
+// k_mix then k_quant_x for n tokens (k_mix_q's sums), H a multiple of 64
+extern "C" __global__ void k_mix_qn(const float *normed, const float *gate, float *out, signed char *xq, float *xs, unsigned H, unsigned hc, unsigned n) {
+    unsigned g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (g * 64 >= H * n) return;
+    unsigned t = g * 64 / H, j0 = g * 64 % H + lane, j1 = j0 + 32;
+    const float *nr = normed + (size_t)t * hc * H, *gt = gate + (size_t)t * hc * H;
+    float s0 = 0.f, s1 = 0.f;
+    for (unsigned k = 0; k < hc; k++) {
+        s0 += sigm(gt[k * H + j0]) * nr[k * H + j0];
+        s1 += sigm(gt[k * H + j1]) * nr[k * H + j1];
+    }
+    put64q(out, xq, xs, g * 64, lane, s0 / hc, s1 / hc);
+}
+
 // k_rank_act_q, mvs_q8q8_256_16 (the up projection, rank 256 -> 4 streams of H) and k_mix_q in one
 // launch (hc = 4). Block g owns outputs 64g..64g+63 of every stream: rows k * H + 64g + 0..63,
 // 16 threads a row, so the sums are mvs_q8q8_256_16's and the outputs k_mix_q's, bit for bit.
