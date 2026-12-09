@@ -3,7 +3,7 @@
 //! Pool.run waits for them first). A job is (row, expert) pairs over rows of x (rounds).
 const std = @import("std");
 const bpx = @import("bpx.zig");
-const silu = @import("math.zig").silu;
+const silu = @import("math.zig").siluX;
 const Pool = @import("pool.zig").Pool;
 
 pub const max_n = 16; // experts a row

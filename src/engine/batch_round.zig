@@ -18,6 +18,7 @@ const ple = @import("ple.zig");
 const moe = @import("moe.zig");
 const route_trace = @import("route_trace.zig");
 const xcache = @import("xcache.zig");
+const round_x = @import("round_x.zig");
 const bpx = @import("bpx.zig");
 const defer_rows = @import("defer_rows.zig");
 const batch_pp = @import("batch_pp.zig");
@@ -362,14 +363,11 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
     }
     if (res) {
         moe.routeBatch(c, li, &mb, n);
-        @memset(ys, 0);
-        try gpu.put(bf.y, ys);
         for (0..n) |r| {
             var es: [xcache.max_hits]u32 = undefined;
             for (mb.sel[r * k ..][0..k], 0..) |e, i| es[i] = @intCast(e);
             const q = try rowX(b, xc.?, mo, H, p.r0 + r);
-            try xc.?.runLayer(li, es[0..k], mb.wts[r * k ..][0..k], q[0], q[1]);
-            try xc.?.addInto(off(bf.y, r * H));
+            try xc.?.runLayer(li, es[0..k], mb.wts[r * k ..][0..k], q[0], q[1], off(bf.y, r * H));
         }
         return;
     }
@@ -382,38 +380,18 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
     moe.routeBatch(c, li, &mb, n);
     if (st0.routes) |g| g.put(li, n, mb.sel, k); // (a stream alone logs: spec_sel)
     if (d.dfr) |f| try defer_rows.split(f, m, st0, li, res, &mb, n); // deferred: weight 0
-    const x = xc.?;
-    const mh = xcache.max_hits;
-    const hs = try b.gpa.alloc(u32, n * mh + n * k);
-    defer b.gpa.free(hs);
-    const miss = hs[n * mh ..];
-    const hw = try b.gpa.alloc(f32, n * mh);
-    defer b.gpa.free(hw);
-    const nh = try b.gpa.alloc(usize, n);
-    defer b.gpa.free(nh);
-    @memset(nh, 0);
-    var nm: usize = 0;
-    for (0..n) |r| for (0..k) |j| {
-        const e = mb.sel[r * k + j];
-        if (mb.wts[r * k + j] == 0) continue; // deferred
-        if (x.lookupW(li, e, mb.wts[r * k + j])) |slot| {
-            hs[r * mh + nh[r]] = slot;
-            hw[r * mh + nh[r]] = mb.wts[r * k + j];
-            nh[r] += 1;
-            mb.wts[r * k + j] = 0;
-        } else {
-            miss[nm] = e;
-            nm += 1;
+    // each row summed as the CPU sums it (round_x.mixed): the cache changes no bit
+    const R = struct {
+        b: *BatchDev,
+        x: *xcache.XCache,
+        mo: @TypeOf(mo),
+        H: usize,
+        r0: usize,
+        pub fn row(r: @This(), i: usize) ![2]Ptr {
+            return rowX(r.b, r.x, r.mo, r.H, r.r0 + i);
         }
     };
-    moe.batchChosen(c, st0, mo, li, &mb, n, xs, ys);
-    try gpu.put(bf.y, ys);
-    for (0..n) |r| if (nh[r] > 0) {
-        const q = try rowX(b, x, mo, H, p.r0 + r);
-        try x.run(hs[r * mh ..][0..nh[r]], hw[r * mh ..][0..nh[r]], q[0], q[1]);
-        try x.addInto(off(bf.y, r * H));
-    };
-    for (miss[0..nm]) |e| try x.missed(li, e, mo.bp.?);
+    _ = try round_x.mixed(d, xc.?, try b.scratch(H), c, st0, mo, li, &mb, n, xs, false, R{ .b = b, .x = xc.?, .mo = mo, .H = H, .r0 = p.r0 }, bf.y);
 }
 
 /// The gated shared expert's parts for n rows (add_sig adds them).
@@ -447,7 +425,5 @@ fn rowX(b: *BatchDev, x: *xcache.XCache, mo: anytype, H: usize, r: usize) ![2]Pt
         x.rot_seed = rt.dn_seed;
         return .{ x.rot.?.xq, x.rot.?.xs };
     }
-    try gpu.quantX(b.xrow, H);
-    const q = gpu.xslot(b.xrow, H) orelse return error.NoInt8Slot;
-    return .{ q.xq, q.xs };
+    return x.quantIn(b.xrow);
 }

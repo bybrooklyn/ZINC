@@ -1,90 +1,9 @@
 #version 460
-// Routing and the VRAM expert cache (matvec.cu): k_route(_n), k_xc_*, rotated inputs.
+// Routing and the VRAM expert cache (matvec.cu, xexact.cuh): k_route(_n), k_xe_*, rotated inputs.
 #include "common.glsl"
 #include "exact.glsl"
 
-// rows padded to 8 bytes: 4-bit codes (byte b of a 16-chunk holds weight b low, b+8 high),
-// then f16 scales, one per 128; w = s * (code - zp)
-uint64_t xcRow(uint cols) { return (uint64_t(cols) / 2 + cols / 128 * 2 + 7) & ~uint64_t(7); }
 
-#ifdef K_k_xc_mv
-PC { ptr pool, slots, count; uint64_t slot_bytes, moff; ptr xq, xs; uint64_t xstride; ptr out_; uint rows, cols; float zp; } p;
-void main() {
-    uint i = BID.y;
-    if (i >= U32(p.count).v[0]) return;
-    uint row = GIDX / 32, ln = TID.x & 31, cols = p.cols;
-    if (row >= p.rows) return;
-    uint64_t m = p.pool + uint64_t(U32(p.slots).v[i]) * p.slot_bytes + p.moff, r = m + uint64_t(row) * xcRow(cols);
-    U32x2 rv = U32x2(r);
-    F16 sc = F16(r + cols / 2);
-    I32x4 a4 = I32x4(p.xq + i * p.xstride);
-    F32 xs = F32(p.xs + i * (p.xstride / 64) * 4);
-    float acc = 0.f;
-    for (uint j = ln; j < cols / 16; j += 32) {
-        uvec2 v = rv.v[j];
-        ivec4 a = a4.v[j];
-        int d = dp4a(int(v.x & 0x0F0F0F0Fu), a.x, 0);
-        d = dp4a(int(v.y & 0x0F0F0F0Fu), a.y, d);
-        d = dp4a(int((v.x >> 4) & 0x0F0F0F0Fu), a.z, d);
-        d = dp4a(int((v.y >> 4) & 0x0F0F0F0Fu), a.w, d);
-        int sx = dp4a(0x01010101, a.x, 0);
-        sx = dp4a(0x01010101, a.y, sx);
-        sx = dp4a(0x01010101, a.z, sx);
-        sx = dp4a(0x01010101, a.w, sx);
-        acc += float(sc.v[j / 8]) * xs.v[j / 4] * (float(d) - p.zp * float(sx));
-    }
-    float s = warpSum(acc);
-    if (ln == 0) F32(p.out_).v[i * p.rows + row] = s;
-}
-#endif
-
-// k_xc_mv over compact BP3 rows (xpack.rows3, gate_up with xcache.gu3): per 32 weights 3 u32
-// bit planes (bit j: weight j), then the row's f16 scales per 128
-#ifdef K_k_xc_mv3
-uint64_t xcRow3(uint cols) { return (uint64_t(cols) / 32 * 12 + cols / 128 * 2 + 7) & ~uint64_t(7); }
-// bits 0..3 of n as bytes 0..3 (0 or 1)
-uint spread4(uint n) {
-    uint v = (n & 15u) * 0x01010101u & 0x08040201u;
-    return ((v + 0x7f7f7f7fu) >> 7) & 0x01010101u;
-}
-int codes4(uint p0, uint p1, uint p2, uint s) { return int(spread4(p0 >> s) | spread4(p1 >> s) << 1 | spread4(p2 >> s) << 2); }
-PC { ptr pool, slots, count; uint64_t slot_bytes, moff; ptr xq, xs; uint64_t xstride; ptr out_; uint rows, cols; float zp; } p;
-void main() {
-    uint i = BID.y;
-    if (i >= U32(p.count).v[0]) return;
-    uint row = GIDX / 32, ln = TID.x & 31, cols = p.cols;
-    if (row >= p.rows) return;
-    uint64_t m = p.pool + uint64_t(U32(p.slots).v[i]) * p.slot_bytes + p.moff, r = m + uint64_t(row) * xcRow3(cols);
-    U32 pl = U32(r);
-    F16 sc = F16(r + cols / 32 * 12);
-    I32x4 a4 = I32x4(p.xq + i * p.xstride);
-    F32 xs = F32(p.xs + i * (p.xstride / 64) * 4);
-    float acc = 0.f;
-    for (uint j = ln; j < cols / 32; j += 32) {
-        uint p0 = pl.v[3 * j], p1 = pl.v[3 * j + 1], p2 = pl.v[3 * j + 2];
-        ivec4 a = a4.v[2 * j], b = a4.v[2 * j + 1];
-        int d = dp4a(codes4(p0, p1, p2, 0), a.x, 0);
-        d = dp4a(codes4(p0, p1, p2, 4), a.y, d);
-        d = dp4a(codes4(p0, p1, p2, 8), a.z, d);
-        d = dp4a(codes4(p0, p1, p2, 12), a.w, d);
-        d = dp4a(codes4(p0, p1, p2, 16), b.x, d);
-        d = dp4a(codes4(p0, p1, p2, 20), b.y, d);
-        d = dp4a(codes4(p0, p1, p2, 24), b.z, d);
-        d = dp4a(codes4(p0, p1, p2, 28), b.w, d);
-        int sx = dp4a(0x01010101, a.x, 0);
-        sx = dp4a(0x01010101, a.y, sx);
-        sx = dp4a(0x01010101, a.z, sx);
-        sx = dp4a(0x01010101, a.w, sx);
-        sx = dp4a(0x01010101, b.x, sx);
-        sx = dp4a(0x01010101, b.y, sx);
-        sx = dp4a(0x01010101, b.z, sx);
-        sx = dp4a(0x01010101, b.w, sx);
-        acc += float(sc.v[j / 4]) * xs.v[j / 2] * (float(d) - p.zp * float(sx));
-    }
-    float s = warpSum(acc);
-    if (ln == 0) F32(p.out_).v[i * p.rows + row] = s;
-}
-#endif
 
 // act = silu(gate) * up per hit, int8 per 64 (a warp per group)
 #ifdef K_k_xc_act
@@ -105,15 +24,313 @@ void main() {
 }
 #endif
 
-#ifdef K_k_xc_sum
-PC { ptr yk, w, count; ptr y; uint H; } p;
+// ---- the exact expert cache (xexact.cuh): bit for bit the CPU's experts. Float ops are
+// precise (no contraction; Vulkan rounds add, sub and mul correctly), division goes through
+// divRn and silu's reciprocal through integers, so no denormal is stored or multiplied.
+#if defined(K_k_xe_quant) || defined(K_k_xe_act) || defined(K_k_xe_rot_x) || defined(K_k_xe_act_rot)
+// math.zig expX: Cody-Waite, Cephes polynomial, 2^k by bits; x clamped to [-87, 88]
+float xeExp(float x0) {
+    if (isnan(x0)) return x0;
+    float x = x0 > 88.f ? 88.f : x0;
+    x = x < -87.f ? -87.f : x;
+    precise float kf = (x * uintBitsToFloat(0x3fb8aa3bu) + 12582912.f) - 12582912.f;
+    precise float r = (x - kf * uintBitsToFloat(0x3f318000u)) - kf * uintBitsToFloat(0xb95e8083u);
+    precise float p = uintBitsToFloat(0x39506967u);
+    p = p * r + uintBitsToFloat(0x3ab743ceu);
+    p = p * r + uintBitsToFloat(0x3c088908u);
+    p = p * r + uintBitsToFloat(0x3d2aa9c1u);
+    p = p * r + uintBitsToFloat(0x3e2aaaaau);
+    p = p * r + 0.5f;
+    precise float y = (p * (r * r) + r) + 1.f;
+    precise float e = y * intBitsToFloat((int(kf) + 127) << 23);
+    return e;
+}
+
+// RN(P 2^e2) as a float of sign bit sg, P > 0: what IEEE gives, denormals included (the
+// driver may flush fp32 denormals, so values near them go through here)
+float xePack(uint64_t P, int e2, uint sg) {
+    int msb = findMSB(uint(P >> 32));
+    msb = msb >= 0 ? msb + 32 : findMSB(uint(P));
+    int g = max(msb + e2 - 23, -149); // the grid
+    int sh = g - e2;
+    if (sh > 63) return uintBitsToFloat(sg);
+    uint64_t m = P;
+    if (sh > 0) {
+        m = P >> uint(sh);
+        uint64_t lost = P - (m << uint(sh)), mid = uint64_t(1) << uint(sh - 1);
+        if (lost > mid || (lost == mid && (m & 1ul) == 1ul)) m++;
+    } else m = P << uint(-sh);
+    if (m == 0x1000000ul) m >>= 1, g++;
+    if (m >= 0x800000ul) return uintBitsToFloat(sg | uint(g + 150) << 23 | (uint(m) & 0x7FFFFFu));
+    return uintBitsToFloat(sg | uint(m)); // a denormal
+}
+
+// mantissa (hidden bit set if normal) and exponent of f: f = mant 2^(ex - 23)
+uint64_t xeMant(float f) { uint b = floatBitsToUint(f) & 0x7FFFFFFFu; return uint64_t(b >> 23 != 0u ? (b & 0x7FFFFFu) | 0x800000u : b); }
+int xeExpo(float f) { uint b = floatBitsToUint(f) & 0x7FFFFFFFu; return b >> 23 != 0u ? int(b >> 23) - 127 : -126; }
+
+// x RN(1 / b) for b >= 1, finite: the reciprocal by integers as IEEE rounds it (on the
+// denormal grid below 2^-126); a denormal one times x by integers too, rounded once
+float xeMulRecip(float x, float b) {
+    if (isnan(b)) return b;
+    uint bb = floatBitsToUint(b);
+    int E = int(bb >> 23) - 127; // b = mb 2^(E - 23)
+    uint64_t mb = uint64_t((bb & 0x7FFFFFu) | 0x800000u);
+    int er = (bb & 0x7FFFFFu) == 0u ? -E : -E - 1; // floor(log2(1 / b))
+    int g = max(er - 23, -149); // the grid the reciprocal rounds to
+    uint64_t n = uint64_t(1) << uint(23 - E - g); // (1 / b) / 2^g = n / mb, n <= 2^47
+    uint64_t q = n / mb, rem = n - q * mb;
+    if (2ul * rem > mb || (2ul * rem == mb && (q & 1ul) == 1ul)) q++;
+    if (g > -149 || q >= 0x800000ul) { // a normal reciprocal: x times it in floats
+        if (q == 0x1000000ul) q = 0x800000ul, g++;
+        float r = uintBitsToFloat(uint(g + 150) << 23 | (uint(q) & 0x7FFFFFu));
+        precise float y = x * r;
+        return y;
+    }
+    // r = q 2^-149: x r = mx q 2^(ex - 172), by integers
+    uint sg = floatBitsToUint(x) & 0x80000000u;
+    uint64_t mx = xeMant(x);
+    if (mx == 0ul || q == 0ul) return uintBitsToFloat(sg);
+    return xePack(mx * q, xeExpo(x) - 172, sg);
+}
+
+// RN(m / 127), m >= 0: by integers below 127 2^-100 (the quotient near the denormals, where
+// divRn's correction would underflow)
+float xeDiv127(float m) {
+    if (m >= uintBitsToFloat(0x10FE0000u)) return divRn(m, 127.f);
+    uint64_t mm = xeMant(m);
+    if (mm == 0ul) return 0.f;
+    uint64_t n = mm << 39u, q = n / 127ul;
+    return xePack((q << 1) | (n != q * 127ul ? 1ul : 0ul), xeExpo(m) - 63, 0u);
+}
+
+// RN(s k), s >= 0, k > 0 normal: by integers below 2^-100 (a denormal s or product)
+float xeMulK(float s, float k) {
+    if (s >= uintBitsToFloat(0x0D800000u)) {
+        precise float y = s * k;
+        return y;
+    }
+    uint64_t ms = xeMant(s);
+    if (ms == 0ul) return 0.f;
+    return xePack(ms * xeMant(k), xeExpo(s) + xeExpo(k) - 46, 0u);
+}
+
+float xeSilu(float x) {
+    precise float b = 1.f + xeExp(-x);
+    return xeMulRecip(x, b);
+}
+
+// roundf(v * inv) clamped to +-127, as quant_bp3.c
+int xeQ(float v, float inv) {
+    precise float x = v * inv;
+    float t = trunc(x);
+    precise float d = x - t;
+    if (abs(d) >= 0.5f) {
+        precise float t1 = t + (x < 0.f ? -1.f : 1.f);
+        t = t1;
+    }
+    return int(clamp(t, -127.f, 127.f));
+}
+
+// a warp's 64 values (a, b: lane, 32 + lane) into q and their scale (times k if k != 1)
+void xeQuant64(float a, float b, ptr q, ptr qs, float k) {
+    uint ln = TID.x & 31;
+    float m = warpMax(max(abs(a), abs(b)));
+    float inv = m == 0.f ? 0.f : divRn(127.f, m);
+    I8(q).v[ln] = int8_t(xeQ(a, inv));
+    I8(q).v[32 + ln] = int8_t(xeQ(b, inv));
+    float s = xeDiv127(m);
+    if (ln == 0) F32(qs).v[0] = k == 1.f ? s : xeMulK(s, k);
+}
+#endif
+
+// x [cols] as zinc_quantize_act_g64 does it (one warp per 64)
+#ifdef K_k_xe_quant
+PC { ptr x, xq, xs; uint cols; } p;
+void main() {
+    uint g = BID.x * (BDIM.x / 32) + TID.x / 32, ln = TID.x & 31;
+    if (g * 64 >= p.cols) return;
+    F32 x = F32(p.x + uint64_t(g) * 256);
+    xeQuant64(x.v[ln], x.v[32 + ln], p.xq + uint64_t(g) * 64, p.xs + uint64_t(g) * 4, 1.f);
+}
+#endif
+
+// One cached matrix's rows for the hits i < count[0] (grid.y), in the file's layout: 8x128
+// tiles (F = 2 BP2, 3 BP3, 4 Q4) at moff, f16 scales at soff. A warp takes half a row tile
+// (4 rows); lane s takes term t0 + s (one int32 dot per 64 columns, L = 32 / P at a time)
+// for rows p, p + P, ...; the terms go to shared memory and lane r folds row r's in order
+// into acc[t & 1], as the CPU's acc[h]. Warps past the rows still meet the barriers.
+#ifdef K_k_xe_mv
+PC { ptr pool, slots, count; uint64_t slot_bytes, moff, soff; ptr xq, xs; uint64_t xstride; ptr out_; uint rows, cols; float zp; uint L, fmt; } p;
+shared float xe_t[8 * 4 * 33];
+uint xeSpread(uint v) { return (v * 0x00204081u) & 0x01010101u; }
+// bytes 0, 2 of a then of b; bytes 1, 3 (Q4's even and odd columns: __byte_perm 0x6420, 0x7531)
+uint xeEven(uint a, uint b) { return (a & 0xFFu) | ((a >> 8) & 0xFF00u) | ((b & 0xFFu) << 16) | ((b >> 16) << 24); }
+uint xeOdd(uint a, uint b) { return ((a >> 8) & 0xFFu) | ((a >> 16) & 0xFF00u) | ((b << 8) & 0xFF0000u) | (b & 0xFF000000u); }
+
+void xeRows(uint F, uint P, ptr tiles, ptr scales, ptr a8, ptr as_, ptr outp, uint rows, uint cols, float zp, uint row0, bool live, uint wb) {
+    uint L = 32 / P, R = P >= 4 ? 1 : 4 / P, TB = F * 128;
+    uint ln = TID.x & 31, s = ln % L, pp = ln / L;
+    bool act = live && pp < 4;
+    uint pr = pp < 4 ? pp : 0;
+    uint ng = cols / 128, nt = cols / 64, rt = live ? row0 / 8 : 0, hr = (row0 / 4) & 1;
+    precise float acc0 = 0.f, acc1 = 0.f;
+    for (uint t0 = 0; t0 < nt; t0 += L) {
+        uint t = t0 + s, g = t / 2, h = t % 2;
+        bool tv = act && t < nt;
+        if (!tv) t = 0, g = 0, h = 0;
+        uint A[16];
+        int sx = 0;
+        for (uint q = 0; q < 4; q++) {
+            ivec4 v = I32x4(a8 + uint64_t(t) * 64).v[q];
+            A[4 * q] = uint(v.x), A[4 * q + 1] = uint(v.y), A[4 * q + 2] = uint(v.z), A[4 * q + 3] = uint(v.w);
+        }
+        for (uint j = 0; j < 16; j++) sx = dp4a(0x01010101, int(A[j]), sx);
+        if (F == 4)
+            for (uint j = 0; j < 8; j++) {
+                uint e = xeEven(A[2 * j], A[2 * j + 1]), o = xeOdd(A[2 * j], A[2 * j + 1]);
+                A[2 * j] = e, A[2 * j + 1] = o;
+            }
+        float xsc = F32(as_).v[t];
+        precise float off = zp * float(sx);
+        ptr tp = tiles + (uint64_t(rt) * ng + g) * TB + h * (TB / 2);
+        ptr sp = scales + ((uint64_t(rt) * ng + g) * 8 + hr * 4) * 2;
+        uint W[8][4]; // step j: Q4 a word a row; BP2/BP3 the half's plane words
+        for (uint j = 0; j < 8; j++) {
+            if (F == 4) {
+                ptr w = tp + 32 * j + 16 * hr;
+                if (P == 1) {
+                    uvec4 v = U32x4(w).v[0];
+                    W[j][0] = v.x, W[j][1] = v.y, W[j][2] = v.z, W[j][3] = v.w;
+                } else
+                    for (uint k = 0; k < R; k++) W[j][k] = U32(w).v[pr + k * P];
+            } else if (F == 2) {
+                uvec2 v = U32x2(tp + 16 * j + 8 * hr).v[0];
+                W[j][0] = v.x, W[j][1] = v.y;
+            } else { // BP3: 12 bytes at 24 j + 12 hr (8-byte aligned either side)
+                ptr b = tp + 24 * j + 12 * hr;
+                if (hr == 0) {
+                    uvec2 v = U32x2(b).v[0];
+                    W[j][0] = v.x, W[j][1] = v.y, W[j][2] = U32(b + 8).v[0];
+                } else {
+                    uvec2 v = U32x2(b + 4).v[0];
+                    W[j][0] = U32(b).v[0], W[j][1] = v.x, W[j][2] = v.y;
+                }
+            }
+        }
+        for (uint k = 0; k < R; k++) {
+            uint r = pr + k * P; // the row in the half
+            float term = 0.f;
+            if (tv && row0 + r < rows) {
+                int d = 0;
+                uint sh = 8 * r;
+                for (uint j = 0; j < 8; j++) { // step j: columns 8j..8j+7 of the half
+                    uint lo, hi;
+                    if (F == 4) {
+                        uint v = W[j][k];
+                        lo = v & 0x0F0F0F0Fu, hi = (v >> 4) & 0x0F0F0F0Fu; // even, odd columns
+                    } else {
+                        uint b0 = W[j][0] >> sh, b1 = W[j][1] >> sh;
+                        lo = xeSpread(b0 & 15u) | xeSpread(b1 & 15u) << 1;
+                        hi = xeSpread((b0 >> 4) & 15u) | xeSpread((b1 >> 4) & 15u) << 1;
+                        if (F == 3) {
+                            uint b2 = W[j][2] >> sh;
+                            lo |= xeSpread(b2 & 15u) << 2;
+                            hi |= xeSpread((b2 >> 4) & 15u) << 2;
+                        }
+                    }
+                    d = dp4a(int(lo), int(A[2 * j]), d);
+                    d = dp4a(int(hi), int(A[2 * j + 1]), d);
+                }
+                precise float gs = xsc * hf(uint(U16(sp).v[r]));
+                precise float tm = gs * (float(d) - off);
+                term = tm;
+            }
+            if (act) xe_t[wb + r * 33 + s] = term;
+        }
+        memoryBarrierShared();
+        barrier();
+        if (live && ln < 4)
+            for (uint j = 0; j < min(L, nt - t0); j += 2) {
+                acc0 = acc0 + xe_t[wb + ln * 33 + j];
+                acc1 = acc1 + xe_t[wb + ln * 33 + j + 1];
+            }
+        memoryBarrierShared();
+        barrier();
+    }
+    precise float sum = acc0 + acc1;
+    if (live && ln < 4 && row0 + ln < rows) F32(outp).v[row0 + ln] = sum;
+}
+
+#define XE(F, P_) xeRows(F, P_, m + p.moff, m + p.soff, a8, as_, o, p.rows, p.cols, p.zp, row0, live, w * 132u)
+#define XE_P(F) if (P == 1u) XE(F, 1u); else if (P == 2u) XE(F, 2u); else if (P == 4u) XE(F, 4u); else if (P == 8u) XE(F, 8u); else XE(F, 16u)
+void main() {
+    uint i = BID.y;
+    if (i >= U32(p.count).v[0]) return; // the whole workgroup
+    uint w = TID.x / 32, row0 = (BID.x * 8 + w) * 4, P = 32u / p.L;
+    bool live = row0 < p.rows;
+    ptr m = p.pool + uint64_t(U32(p.slots).v[i]) * p.slot_bytes;
+    ptr a8 = p.xq + uint64_t(i) * p.xstride, as_ = p.xs + uint64_t(i) * (p.xstride / 64) * 4, o = p.out_ + uint64_t(i) * p.rows * 4;
+    if (p.fmt == 2u) {
+        XE_P(2u);
+    } else if (p.fmt == 3u) {
+        XE_P(3u);
+    } else {
+        XE_P(4u);
+    }
+}
+#endif
+
+// act = silu(gate) * up per hit, int8 per 64 (one warp per group of 64)
+#ifdef K_k_xe_act
+PC { ptr gu, count, aq, as_; uint I; } p;
+void main() {
+    uint i = BID.y, I = p.I;
+    if (i >= U32(p.count).v[0]) return;
+    uint g = BID.x * (BDIM.x / 32) + TID.x / 32, ln = TID.x & 31;
+    if (g * 64 >= I) return;
+    F32 row = F32(p.gu + (uint64_t(i) * 2 * I + g * 64) * 4);
+    precise float v0 = xeSilu(row.v[ln]) * row.v[I + ln];
+    precise float v1 = xeSilu(row.v[32 + ln]) * row.v[I + 32 + ln];
+    xeQuant64(v0, v1, p.aq + uint64_t(i) * I + g * 64, p.as_ + (uint64_t(i) * (I / 64) + g) * 4, 1.f);
+}
+#endif
+
+// y[j] = sum in routing order of w[o] * (expert o's row j): ord 0, the hits in order
+// (count[0] of them); else ord [n | codes], a code hit i or 0x80000000 | CPU row i (yc)
+#ifdef K_k_xe_sum
+PC { ptr yk, yc, ord, w, count, y; uint H; } p;
 void main() {
     uint j = GIDX;
     if (j >= p.H) return;
-    float s = 0.f;
-    uint n = U32(p.count).v[0];
-    for (uint i = 0; i < n; i++) s += F32(p.w).v[i] * F32(p.yk).v[i * p.H + j];
+    uint n = p.ord != 0 ? U32(p.ord).v[0] : U32(p.count).v[0];
+    precise float s = 0.f;
+    for (uint o = 0; o < n; o++) {
+        uint e = p.ord != 0 ? U32(p.ord).v[1 + o] : o;
+        ptr at = (e >> 31) != 0 ? p.yc + (uint64_t(e & 0x7fffffffu) * p.H + j) * 4 : p.yk + (uint64_t(e) * p.H + j) * 4;
+        s = s + F32(p.w).v[o] * F32(at).v[0];
+    }
     F32(p.y).v[j] = s;
+}
+#endif
+
+// k_xe_sum for n rows (grid.y): row r's [n | codes] at ord + r (1 + mh), weights at
+// w + r mh, hits' outputs at yk + r mh H; a CPU code indexes yc over every row
+#ifdef K_k_xe_sum_rows
+PC { ptr yk, yc, ord, w, y; uint H, mh; } p;
+void main() {
+    uint j = GIDX, r = BID.y;
+    if (j >= p.H) return;
+    U32 o = U32(p.ord + uint64_t(r) * (1 + p.mh) * 4);
+    F32 wr = F32(p.w + uint64_t(r) * p.mh * 4);
+    ptr yr = p.yk + uint64_t(r) * p.mh * p.H * 4;
+    precise float s = 0.f;
+    for (uint i = 0; i < o.v[0]; i++) {
+        uint e = o.v[1 + i];
+        ptr at = (e >> 31) != 0 ? p.yc + (uint64_t(e & 0x7fffffffu) * p.H + j) * 4 : yr + (uint64_t(e) * p.H + j) * 4;
+        s = s + wr.v[i] * F32(at).v[0];
+    }
+    F32(p.y + (uint64_t(r) * p.H + j) * 4).v[0] = s;
 }
 #endif
 
@@ -178,7 +395,7 @@ void main() {
 #endif
 
 // ---- rotated expert inputs (rot.zig): signs, Walsh-Hadamard, int8 per 64 ----
-#if defined(K_k_rot_quant_x) || defined(K_k_xc_act_rot) || defined(K_k_rot_quant_xn)
+#if defined(K_k_xc_act_rot) || defined(K_k_rot_quant_xn) || defined(K_k_xe_rot_x) || defined(K_k_xe_act_rot)
 #define ROT_MAX 2048
 shared float s[ROT_MAX];
 uint rotMix(uint x) {
@@ -215,14 +432,6 @@ void rotQuant(uint n, ptr q, ptr qs, float k) {
 }
 #endif
 
-#ifdef K_k_rot_quant_x
-PC { ptr x, xq, xs; uint n, seed; } p;
-void main() {
-    for (uint i = TID.x; i < p.n; i += BDIM.x) s[i] = F32(p.x).v[i] * rotSign(p.seed, i);
-    rotQuant(p.n, p.xq, p.xs, divRn(1.f, sqrtRn(float(p.n))));
-}
-#endif
-
 #ifdef K_k_xc_act_rot
 PC { ptr gu, count, aq, as_; uint I, seed; } p;
 void main() {
@@ -240,5 +449,51 @@ void main() {
     uint64_t b = BID.x;
     for (uint i = TID.x; i < p.cols; i += BDIM.x) s[i] = F32(p.x + (b * p.cols + i) * 4).v[0] * rotSign(p.seed, i);
     rotQuant(p.cols, p.xq + b * p.cols, p.xs + b * (p.cols / 64) * 4, divRn(1.f, sqrtRn(float(p.cols))));
+}
+#endif
+
+// R x (or h) as int8 per 64 with the scales times 1/sqrt(n): xexact.cuh's xeRotQuant
+#if defined(K_k_xe_rot_x) || defined(K_k_xe_act_rot)
+void xeRotQuant(uint n, ptr q, ptr qs) {
+    for (uint h = 1; h < n; h <<= 1) {
+        barrier();
+        for (uint j = TID.x; j < n / 2; j += BDIM.x) {
+            uint i = (j / h) * 2 * h + (j % h);
+            float a = s[i], b = s[i + h];
+            precise float u = a + b, v = a - b;
+            s[i] = u;
+            s[i + h] = v;
+        }
+    }
+    barrier();
+    float k = divRn(1.f, sqrtRn(float(n)));
+    uint ln = TID.x & 31;
+    for (uint g = TID.x / 32; g < n / 64; g += BDIM.x / 32)
+        xeQuant64(s[g * 64 + ln], s[g * 64 + 32 + ln], q + uint64_t(g) * 64, qs + uint64_t(g) * 4, k);
+}
+#endif
+
+#ifdef K_k_xe_rot_x
+PC { ptr x, xq, xs; uint n, seed; } p;
+void main() {
+    for (uint i = TID.x; i < p.n; i += BDIM.x) {
+        precise float v = F32(p.x).v[i] * rotSign(p.seed, i);
+        s[i] = v;
+    }
+    xeRotQuant(p.n, p.xq, p.xs);
+}
+#endif
+
+#ifdef K_k_xe_act_rot
+PC { ptr gu, count, aq, as_; uint I, seed; } p;
+void main() {
+    uint i = BID.x, I = p.I;
+    if (i >= U32(p.count).v[0]) return;
+    F32 row = F32(p.gu + uint64_t(i) * 2 * I * 4);
+    for (uint j = TID.x; j < I; j += BDIM.x) {
+        precise float v = (xeSilu(row.v[j]) * row.v[I + j]) * rotSign(p.seed, j);
+        s[j] = v;
+    }
+    xeRotQuant(I, p.aq + uint64_t(i) * I, p.as_ + uint64_t(i) * (I / 64) * 4);
 }
 #endif

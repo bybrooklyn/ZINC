@@ -81,7 +81,7 @@ With zero cache, 443 MB of expert weights must cross a 70 GB/s bus: **93 tok/s i
 
 ## MTP drafts (2026-12-07)
 
-A draft costs the head's one layer plus its lm_head. Built since: the lm_head covers only a 32K draft vocabulary (`<head>.vocab`, made from token counts plus the added tokens; `ZINC_DRAFT_VOCAB=N`, `0` for the whole vocabulary; verification is unchanged, so output is exact), and the head's routed experts can live in VRAM as 4-bit bitplane rows while drafting (`mtp_x.zig`; the plan reserves 0.39 GiB when it fits after the attention mirror, i.e. at 16 GB, not at 8 GB; taken once rounds draft, given back after 128 rounds with only Depth's probes drafting, or when held is not 5% faster per head entry than the CPU's 4-bit rows; `ZINC_MTP_XHOST=1` keeps them on the CPU). `zn bench mtp` (random weights, 3070 Ti, two runs while other agents kept the GPU ~70% busy, so noisy):
+A draft costs the head's one layer plus its lm_head. Built since: the lm_head covers only a 32K draft vocabulary (`<head>.vocab`, made from token counts plus the added tokens; `ZINC_DRAFT_VOCAB=N`, `0` for the whole vocabulary; verification is unchanged, so output is exact), and the head's routed experts can live in VRAM (the experts file's tiles) while drafting (`mtp_x.zig`; the plan reserves 0.39 GiB when it fits after the attention mirror, i.e. at 16 GB, not at 8 GB; taken once rounds draft, given back after 128 rounds with only Depth's probes drafting, or when held is not 5% faster per head entry than the CPU's 4-bit rows; `ZINC_MTP_XHOST=1` keeps them on the CPU). `zn bench mtp` (random weights, 3070 Ti, two runs while other agents kept the GPU ~70% busy, so noisy):
 
 | | a draft | a feed (cut back + entry) |
 |---|---|---|

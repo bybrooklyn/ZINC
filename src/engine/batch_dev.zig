@@ -17,6 +17,7 @@ const verify_dev = @import("verify_dev.zig");
 const gdn_round = @import("gdn_round.zig");
 const gdn_tree = @import("gdn_tree.zig");
 const batch = @import("batch.zig");
+const round_x = @import("round_x.zig");
 const Ptr = hal.DevPtr;
 
 /// Where a stream's GDN state is: host, its slot, or Dev's buffers (resident).
@@ -60,6 +61,7 @@ pub const BatchDev = struct {
     hproj: []f32 = &.{},
     gproj: []?Proj = &.{},
     xrow: Ptr = 0, // a row's x on its way to the expert cache
+    rx: ?round_x.Scratch = null, // cached experts' rows (made on first use: scratch)
     owned: std.ArrayList(Ptr) = .empty, // what the round buffers hold
     steps: u64 = 0, // rounds run
     rows: u64 = 0, // their rows
@@ -130,7 +132,23 @@ pub const BatchDev = struct {
         b.proj = 0;
         b.logits = 0;
         b.xrow = 0;
+        if (b.rx) |r| b.gpa.free(r.host);
+        b.rx = null;
         b.cap = 0;
+    }
+
+    /// The cached experts' rows for cap rows (round_x.mixed), made once a round needs them.
+    pub fn scratch(b: *BatchDev, H: usize) !*round_x.Scratch {
+        if (b.rx == null) {
+            const A = struct {
+                b: *BatchDev,
+                pub fn alloc(s: @This(), _: *Dev, n: usize) !Ptr {
+                    return s.b.alloc(n);
+                }
+            };
+            b.rx = try round_x.Scratch.make(A{ .b = b }, b.d, b.gpa, H, b.cap);
+        }
+        return &b.rx.?;
     }
 
     pub fn find(b: *BatchDev, st: *const State) ?*Slot {

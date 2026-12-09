@@ -94,7 +94,7 @@ fn seed(x: *XCache, layers: []const ?bpx.Layer) !void {
             const i = best orelse break;
             const e = i - l * E;
             const rb = x.rowbuf[0..x.slot_bytes];
-            x.convert(&bp.gu[e], &bp.dn[e], rb);
+            x.stage(&bp.gu[e], &bp.dn[e], rb);
             try hal.Backend.upload(x.pool + x.phys[sl] * x.stride, rb, x.gpu.stream);
             try hal.Backend.syncStream(x.gpu.stream); // before rowbuf is written again
             s.owner[sl] = @intCast(e);

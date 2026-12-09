@@ -3,9 +3,9 @@
 //!   zn bench xcache --gen FILE [--tokens N --seed N --walk N --head X --lam-lo X --lam-hi X --s-lo X --s-hi X --mix X --stick X --topic-len X]
 //!   zn bench xcache --trace FILE [--mb N | --slots N | --vram-free 4.5G] [--skip N] [--cache-first N]
 //!     [--rt-us X --bw X --total-ms X --gpu-us X --conv-us X] [--quick]
-//! --slots: a budget in slots (the tiny model's traces); --conv-us 0: raw-copy fills;
+//! --slots: a budget in slots (the tiny model's traces); --conv-us 250: the old converted fills;
 //! --seed-from TRACE: another session's frequencies seed the "seeded" rows (a saved profile).
-//! ms a token = base + trips x rt + CPU expert bytes / bw + fill conversion past the lm_head
+//! ms a token = base + trips x rt + CPU expert bytes / bw + fill copies past the lm_head
 //! + the cached layers' GPU kernels past the CPU's share (averaged over the token).
 const std = @import("std");
 const engine = @import("../engine/model.zig");
@@ -20,7 +20,7 @@ const Model = struct {
     bw: f64 = 57, // GB/s the CPU reads experts at
     rt_us: f64 = 60, // a layer's handoff to the CPU and back
     total_ms: f64 = 18.8, // a token with every expert on the CPU (53 tok/s measured)
-    conv_us: f64 = 250, // a fill's conversion
+    conv_us: f64 = 27, // a fill's copy into the pinned ring (measured; converted: ~250)
     hide_us: f64 = 850, // ... hidden behind the lm_head
     gpu_us: f64 = 21, // a cached layer's GPU kernels (`zn bench step`), beside the CPU's
 

@@ -46,7 +46,7 @@ pub const Adapt = struct {
     z: placement.Sizes,
     w: placement.Want,
     nres: usize, // layers [0, nres) resident
-    max_layers: usize, // the leading layers that can be (4-bit rows)
+    max_layers: usize, // the leading layers that can be (up to 4-bit formats)
     ctl: vram.Ctl,
     budget: std.atomic.Value(u64) = .init(none),
     held: std.atomic.Value(u64) = .init(0),
@@ -233,7 +233,7 @@ pub const Adapt = struct {
             for (0..k) |i| {
                 const e = s.next + i;
                 const buf = a.sbuf[i * x.slot_bytes ..][0..x.slot_bytes];
-                x.convert(&bp.gu[e], &bp.dn[e], buf);
+                x.stage(&bp.gu[e], &bp.dn[e], buf);
                 B.upload(s.p + e * x.slot_bytes, buf, x.gpu.stream) catch {
                     a.refuse();
                     return;

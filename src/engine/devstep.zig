@@ -594,7 +594,7 @@ pub const Dev = struct {
         // slots to look up, for this model's layers (an MTP head's cache is one resident layer)
         if (x.quota == 0 or x.layers != model.layers.len or x.experts != model.cfg.num_experts) return null;
         try d.gpu.segEnd(); // its allocations sync the stream: no capture may be open
-        if (d.xr == null) d.xr = xroute.XRoute.init(d.gpa, d.gpu, model.layers.len, model.cfg.num_experts) catch |e| {
+        if (d.xr == null) d.xr = xroute.XRoute.init(d.gpa, d.gpu, model.layers.len, model.cfg.num_experts, model.cfg.hidden_size) catch |e| {
             std.debug.print("gpu routing: {s}, on the CPU instead\n", .{@errorName(e)});
             d.xr_off = true;
             return null;
@@ -828,7 +828,7 @@ pub const Dev = struct {
             const groute = res and !cpu_route and st.trace == null and !route_trace.on() and st.route_hist == null and st.min_expert_w == 0 and c.top_k <= 32;
             const cached = !res and d.xc != null and d.xc.?.quota > 0 and m.bp != null and bpx.cacheable(m.bp.?) and !st.bf16_experts and xs != null;
             if (cached and xr != null) {
-                try xroute.layer(d, c, st, xr.?, li, m, xs.?);
+                try xroute.layer(d, c, st, xr.?, li, m);
                 const last = li + 1 == model.layers.len;
                 const next: ?Ptr = if (last) d.mixer_norm else if (model.layers[li + 1].ple == null) d.attn_norm[li + 1] else null;
                 normed = try d.addInto(c, true, next);
@@ -858,58 +858,44 @@ pub const Dev = struct {
             if (!res) if (ahead) |a| a.handoff(li, d.host_xl[0..H], null, st.moe_sel[0..nsel]);
             if (res) {
                 const xc = d.xc.?;
-                var rin = xs.?;
-                if (m.bp.?.rot) |r| { // rotated experts take R x, as the cache path does
-                    try xc.rot.?.x(d.xl, r.gu_seed);
-                    xc.rot_seed = r.dn_seed;
-                    rin = .{ .xq = xc.rot.?.xq, .xs = xc.rot.?.xs };
-                }
+                const rin = try expertIn(xc, m, d.xl);
                 xc.setLayer(m.bp.?);
-                if (groute) try xc.runRouted(li, rin.xq, rin.xs, d.y) else {
+                if (groute) try xc.runRouted(li, rin[0], rin[1], d.y) else {
                     var es: [xcache.max_hits]u32 = undefined;
                     for (sel, 0..) |e, i| es[i] = @intCast(e);
-                    try xc.runLayer(li, es[0..nsel], wts, rin.xq, rin.xs);
-                    @memset(d.host_y, 0);
-                    try gpu.put(d.y, d.host_y);
-                    try xc.addInto(d.y);
+                    try xc.runLayer(li, es[0..nsel], wts, rin[0], rin[1], d.y);
                 }
                 // defers nothing itself, but the last layer's deferred sum lands here
                 if (d.dfr) |f| try f.land(d, li, m, d.host_xl[0..H], &.{}, &.{});
             } else if (d.xc != null and d.xc.?.quota > 0 and m.bp != null and bpx.cacheable(m.bp.?) and !st.bf16_experts and xs != null) {
                 // cached experts run on the GPU while the CPU runs the rest
                 const xc = d.xc.?;
+                // (the GPU sums every expert in routing order: placement changes no bit)
                 var hs: [xcache.max_hits]u32 = undefined;
-                var hw: [xcache.max_hits]f32 = undefined;
                 var cs: [xcache.max_hits]u32 = undefined;
-                var cw: [xcache.max_hits]f32 = undefined;
-                var nh: usize = 0;
-                var nc: usize = 0;
-                for (sel, wts) |e, w| {
+                var codes: [xcache.max_hits]u32 = undefined;
+                var nh: u32 = 0;
+                var nc: u32 = 0;
+                for (sel, wts, 0..) |e, w, j| {
                     if (xc.lookupW(li, e, w)) |slot| {
                         hs[nh] = slot;
-                        hw[nh] = w;
+                        codes[j] = nh;
                         nh += 1;
                     } else {
                         cs[nc] = e;
-                        cw[nc] = w;
+                        codes[j] = xcache.XCache.miss_bit | nc;
                         nc += 1;
                     }
                 }
-                var xin = xs.?;
-                if (m.bp.?.rot) |r| { // rotated experts take R x, quantized apart
-                    try xc.rot.?.x(d.xl, r.gu_seed);
-                    xc.rot_seed = r.dn_seed;
-                    xin = .{ .xq = xc.rot.?.xq, .xs = xc.rot.?.xs };
-                }
+                const xin = try expertIn(xc, m, d.xl);
                 xc.setLayer(m.bp.?);
-                try xc.run(hs[0..nh], hw[0..nh], xin.xq, xin.xs);
+                try xc.runEach(hs[0..nh], xin[0], xin[1]);
                 try gpu.segEnd();
                 const t0 = Gpu.now();
-                moe.runExperts(c, st, m, d.host_xl[0..H], cs[0..nc], cw[0..nc], d.host_y);
+                const rows = moe.expertRows(c, st, m, d.host_xl[0..H], cs[0..nc]);
                 st.step_prof.moe += Gpu.now() - t0;
                 if (d.dfr) |f| try f.land(d, li, m, d.host_xl[0..H], st.moe_sel[nim..nsel], st.moe_w[nim..nsel]);
-                try gpu.put(d.y, d.host_y);
-                try xc.addInto(d.y);
+                try xc.sumMixed(codes[0..sel.len], wts, rows, d.y);
                 for (cs[0..nc]) |e| try xc.missed(li, e, m.bp.?);
             } else {
                 const t0 = Gpu.now();
@@ -939,7 +925,7 @@ pub const Dev = struct {
             return null;
         }
         try gpu.mvDev(model.lm_head, d.xl, d.logits);
-        if (d.xc) |x| if (x.decide() > 0) { // converted while the lm_head runs
+        if (d.xc) |x| if (x.decide() > 0) { // staged while the lm_head runs
             gpu.waiting = true; // (the logits' copy waits on this segment)
             defer gpu.waiting = false;
             try gpu.segEnd();
@@ -961,6 +947,16 @@ pub const Dev = struct {
     }
 };
 
+/// x's int8 copy for the cached experts: R x for rotated ones, else rounded as the CPU does.
+fn expertIn(xc: *xcache.XCache, m: anytype, x: Ptr) ![2]Ptr {
+    if (m.bp.?.rot) |r| {
+        try xc.rot.?.x(x, r.gu_seed);
+        xc.rot_seed = r.dn_seed;
+        return .{ xc.rot.?.xq, xc.rot.?.xs };
+    }
+    return xc.quantIn(x);
+}
+
 /// n floats of page-locked host memory (ordinary memory if that fails).
 pub fn hostBuf(gpa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
     if (hal.Backend.allocHostRing(n * 4)) |r| {
@@ -972,13 +968,13 @@ pub fn hostBuf(gpa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
 
 /// The VRAM expert cache for bitplane experts: the startup plan's size (placement.zig), else
 /// what VRAM is left keeping 700 MB, at most 3 GB (ZINC_XCACHE_MB sets it; 0 turns it off).
-/// Its size decides which experts run on the GPU, and so the logits: the default is whole
-/// 256 MB steps, and it is printed (pin it with ZINC_XCACHE_MB to compare runs).
+/// Its size decides which experts run on the GPU, not the logits (xexact.cuh replays the
+/// CPU's kernels); the default is whole 256 MB steps, and it is printed.
 fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.XCache {
     if (model.layers.len == 0 or model.layers[0].moe.bp == null or !gpu.act8) return null;
     const c = &model.cfg;
     const nres = residentLayers(gpu, model);
-    const per = xcache.XCache.slotBytesFor(c.hidden_size, c.moe_inter, xcache.gu3For(model)) * c.num_experts;
+    const per = xcache.XCache.slotBytesBits(c.hidden_size, c.moe_inter, bpx.widest(model)) * c.num_experts;
     const mb: u64 = if (std.c.getenv("ZINC_XCACHE_MB")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0 else if (placement.current) |p| planned(p, gpu, model, nres, per) else blk: {
         const free = gpu.freeVram();
         const keep: u64 = 700 << 20;
@@ -988,7 +984,7 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
     const x = (xcache.XCache.init(gpa, gpu, model.layers.len, c.num_experts, c.hidden_size, c.moe_inter, mb << 20, c.top_k, opts: {
         var o = xcache.envOpts();
         o.res_layers = nres;
-        o.gu3 = xcache.gu3For(model);
+        o.bits = bpx.widest(model);
         break :opts o;
     }) catch |e| {
         std.debug.print("expert cache: {d} MB failed ({s}); none\n", .{ mb, @errorName(e) });
@@ -1002,7 +998,7 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
         };
     }
     for (model.layers[0..nres], 0..) |*l, li| {
-        if (!bpx.cacheable(l.moe.bp.?)) continue; // 8-bit experts do not fit the 4-bit rows
+        if (!bpx.cacheable(l.moe.bp.?)) continue; // the cache takes up to 4-bit formats
         x.makeResident(li, l.moe.bp.?) catch |e| {
             std.debug.print("expert cache: layer {d} not resident ({s})\n", .{ li, @errorName(e) });
             break;
@@ -1022,7 +1018,7 @@ fn makeCache(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !?*xcache.X
 fn planned(p: placement.Plan, gpu: *Gpu, model: *const Model, nres: usize, per: u64) u64 {
     const keep = placement.headroom + p.attn_bytes + placement.mtp_pending + nres * per;
     const mb = @min(p.xcache_mb, (gpu.freeVram() -| keep) >> 20) / 256 * 256;
-    const slot = xcache.XCache.slotBytesFor(model.cfg.hidden_size, model.cfg.moe_inter, xcache.gu3For(model));
+    const slot = xcache.XCache.slotBytesBits(model.cfg.hidden_size, model.cfg.moe_inter, bpx.widest(model));
     if (nres >= model.layers.len) return 0;
     return if ((mb << 20) / slot / (model.layers.len - nres) >= placement.min_slots) mb else 0;
 }
@@ -1033,7 +1029,7 @@ fn residentLayers(gpu: *Gpu, model: *const Model) usize {
     const want: usize = if (std.c.getenv("ZINC_XRES_LAYERS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else if (placement.current) |p| p.xres_layers else 0;
     if (want == 0) return 0;
     const c = &model.cfg;
-    const per = xcache.XCache.slotBytesFor(c.hidden_size, c.moe_inter, xcache.gu3For(model)) * c.num_experts;
+    const per = xcache.XCache.slotBytesBits(c.hidden_size, c.moe_inter, bpx.widest(model)) * c.num_experts;
     const keep = placement.headroom + placement.mtp_pending + (if (placement.current) |p| p.attn_bytes else 0);
     return @min(want, model.layers.len, (gpu.freeVram() -| keep) / per);
 }
