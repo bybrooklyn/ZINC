@@ -340,12 +340,12 @@ test "collaborator: int8 trunk, full mirror, MTP, ~16 layers resident and a cach
     // the runner's 8 GB card (5.7 GiB free, the bf16 trunk): the head first, the mirror
     // after it (here still past 16K tokens), the trunk stays bf16
     const r = plan(qwen4, 5700 * MiB, null, .{ .ctx = 32768, .mtp = true });
-    try t.expect(r.tier == .bf16 and r.mtp_bytes > 0 and r.attn_cap >= mirror_first);
+    try t.expect(r.mtp_bytes > 0 and r.attn_cap >= mirror_first); // (main's int8 default: the trunk is int8 here)
     // less: the head before the mirror's 16K, the trunk not lowered for it
-    const s = plan(qwen4, 5600 * MiB, null, .{ .ctx = 32768, .mtp = true });
-    try t.expect(s.tier == .bf16 and s.mtp_bytes > 0 and s.attn_cap > 8192 and s.attn_cap < mirror_first);
+    const s = plan(qwen4, 3400 * MiB, null, .{ .ctx = 32768, .mtp = true }); // (int8 trunk on main: a smaller card)
+    try t.expect(s.tier == .int8 and s.mtp_bytes > 0 and s.attn_cap > 8192 and s.attn_cap < mirror_first);
     try t.expect(s.mtp_cap == mirrorCap(32768, qwen4.mirror_align)); // its mirror: the working context
-    try t.expectEqual(s.tier, plan(qwen4, 5600 * MiB, null, .{ .ctx = 32768 }).tier);
+    try t.expectEqual(s.tier, plan(qwen4, 3400 * MiB, null, .{ .ctx = 32768 }).tier);
     // past cache_first slots a layer, whole layers (396 MiB as 4-bit rows) go resident
     try t.expect(p.xres_layers >= 14 and p.xres_layers <= 18 and p.xcache_slots + 8 >= cache_first); // (256 MB steps)
     const used = p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.xres_bytes + p.xcache_mb * MiB;
