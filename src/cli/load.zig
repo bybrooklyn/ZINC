@@ -179,8 +179,7 @@ fn pleCache(io: std.Io, m: *engine.Model, out: *std.Io.Writer) !void {
             return error.InvalidArgument;
         };
     } else if (engine.ram_budget.request != null) {
-        try ramBudget(engine.placement.qwen4.experts_file, out, false); // the file is not attached yet
-        mb = engine.ram_budget.current.?.ple >> 20;
+        mb = try plePlanned(out);
     } else {
         const avail = availableRam(io);
         if (avail != 0) mb = @min(mb, avail / 8 >> 20);
@@ -365,6 +364,33 @@ fn ramBudget(len: usize, out: *std.Io.Writer, say: bool) !void {
     };
     engine.ram_budget.current = b;
     if (say) try engine.ram_budget.format(b, out);
+}
+
+/// `--ram`'s PLE share in MB. serve attaches the experts first: their file's plan stays;
+/// gen and chat come here first and plan for the usual file (attach plans again).
+fn plePlanned(out: *std.Io.Writer) !usize {
+    if (engine.ram_budget.current == null) try ramBudget(engine.placement.qwen4.experts_file, out, false);
+    return engine.ram_budget.current.?.ple >> 20;
+}
+
+test "--ram: the PLE share keeps the plan made for the attached experts file" {
+    const rb = engine.ram_budget;
+    const saved = .{ rb.request, rb.current };
+    defer rb.request, rb.current = saved;
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    rb.request = 24 << 30;
+    rb.current = null;
+    const file: u64 = 17 << 30; // not the usual file's size
+    try ramBudget(file, &w, false); // serve: the experts attached first
+    const mb = try plePlanned(&w);
+    try std.testing.expectEqual(file, rb.current.?.experts_file);
+    try std.testing.expectEqual(rb.current.?.ple >> 20, mb);
+    const b = rb.current.?;
+    try std.testing.expect(b.fixed + b.experts + b.ple + b.kv + b.sessions <= b.total);
+    rb.current = null; // gen, chat: the usual size until attach
+    _ = try plePlanned(&w);
+    try std.testing.expectEqual(engine.placement.qwen4.experts_file, rb.current.?.experts_file);
 }
 
 /// Whether the plan copies an experts file of `len` bytes into RAM (else it says why).
