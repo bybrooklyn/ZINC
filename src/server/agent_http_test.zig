@@ -34,23 +34,28 @@ fn exchange(cfg: http.ServerConfig, req: []const u8, ctx: anytype, comptime on_d
 
 fn ignore(_: void, _: []const u8) void {}
 
-/// Approve the first waiting call as soon as its event shows.
+/// Approve each waiting call as its event shows (manual mode asks for every call: the
+/// model may make one per step, max_steps 2).
 const Approver = struct {
     cfg: http.ServerConfig,
-    done: bool = false,
+    from: usize = 0, // data scanned so far
+    approved: usize = 0,
+    refused: bool = false,
     fn f(self: *Approver, data: []const u8) void {
-        if (self.done) return;
         const key = "\"type\":\"tool_approval\",\"id\":\"";
-        const at = std.mem.indexOf(u8, data, key) orelse return;
-        const id = std.mem.sliceTo(data[at + key.len ..], '"');
-        if (at + key.len + id.len >= data.len) return;
-        const body = std.fmt.allocPrint(testing.allocator, "{{\"conversation\":\"\",\"id\":\"{s}\",\"decision\":\"allow\"}}", .{id}) catch return;
-        defer testing.allocator.free(body);
-        const req = request(testing.allocator, "/zinc/tools/approve", "", body) catch return;
-        defer testing.allocator.free(req);
-        const r = http.handleRequest(testing.allocator, self.cfg, req) catch return;
-        defer testing.allocator.free(r.body);
-        self.done = std.mem.eql(u8, r.status, "200 OK");
+        while (std.mem.indexOf(u8, data[self.from..], key)) |rel| {
+            const id_at = self.from + rel + key.len;
+            const id = std.mem.sliceTo(data[id_at..], '"');
+            if (id_at + id.len >= data.len) return;
+            self.from = id_at + id.len;
+            const body = std.fmt.allocPrint(testing.allocator, "{{\"conversation\":\"\",\"id\":\"{s}\",\"decision\":\"allow\"}}", .{id}) catch return;
+            defer testing.allocator.free(body);
+            const req = request(testing.allocator, "/zinc/tools/approve", "", body) catch return;
+            defer testing.allocator.free(req);
+            const r = http.handleRequest(testing.allocator, self.cfg, req) catch return;
+            defer testing.allocator.free(r.body);
+            if (std.mem.eql(u8, r.status, "200 OK")) self.approved += 1 else self.refused = true;
+        }
     }
 };
 
@@ -98,7 +103,7 @@ test "tools over HTTP: zinc events, approval, the JSON reply, files" {
     var ap: Approver = .{ .cfg = cfg };
     const sse2 = try exchange(cfg, req, &ap, Approver.f);
     defer alloc.free(sse2);
-    try testing.expect(ap.done);
+    try testing.expect(ap.approved >= 1 and !ap.refused);
     try testing.expect(std.mem.indexOf(u8, sse2, "\"type\":\"tool_end\",\"id\":\"t") != null);
     try testing.expect(std.mem.indexOf(u8, sse2, "\"ok\":true") != null);
     // not streamed, the client cannot approve: the call is refused at once
