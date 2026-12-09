@@ -1124,6 +1124,66 @@ extern "C" __global__ void k_route(const float *l, unsigned E, unsigned k, unsig
     ad_route(l, E, k, norm, table + 1, w);
 }
 
+// k_route for one cached layer, then its slots (lane 0, serial, experts in ascending order):
+// a hit uses its slot; a miss evicts the slot with the lowest decayed LFU count among those no
+// expert of this token has used yet (empty slots first, ties to the lowest slot) and records a
+// fill (phys slot, expert). Needs S >= k: a victim always exists then.
+__device__ __forceinline__ float xcDecayed(float c, unsigned at, unsigned tok, float half) {
+    return c * exp2f(-(float)(tok - at) / half);
+}
+
+extern "C" __global__ void k_xc_route_c(const float *l, unsigned E, unsigned k, unsigned norm,
+                                        int *slot_of, int *owner, const unsigned *phys, float *cnt, unsigned *at,
+                                        unsigned *used, unsigned S, unsigned tok, float half,
+                                        unsigned *table, float *w, unsigned *fills) {
+    __shared__ unsigned ids[8];
+    __shared__ float wv[8];
+    ad_route(l, E, k, norm, ids, wv);
+    if (threadIdx.x != 0) return;
+    unsigned done = 0, nf = 0;
+    for (unsigned i = 0; i < k; i++) {
+        unsigned e = ids[i];
+        cnt[e] = xcDecayed(cnt[e], at[e], tok, half) + 1.0f;
+        at[e] = tok;
+        int s = slot_of[e];
+        if (s < 0) {
+            int best = -1;
+            float bs = 0.f;
+            for (unsigned j = 0; j < S; j++) {
+                if (used[j] == tok) continue;
+                float sc = owner[j] < 0 ? -INFINITY : xcDecayed(cnt[owner[j]], at[owner[j]], tok, half);
+                if (best < 0 || sc < bs) best = (int)j, bs = sc;
+            }
+            if (best < 0) break;
+            if (owner[best] >= 0) slot_of[owner[best]] = -1;
+            owner[best] = (int)e;
+            slot_of[e] = best;
+            s = best;
+            fills[1 + 2 * nf] = phys[best];
+            fills[2 + 2 * nf] = e;
+            nf++;
+        }
+        used[s] = tok;
+        table[1 + i] = phys[s];
+        w[i] = wv[i];
+        done++;
+    }
+    table[0] = done;
+    fills[0] = nf;
+}
+
+// Copy each fill's expert (src: E host-mapped experts of slot_bytes) into its pool slot, 16 bytes a
+// thread. Block y = fill index; slot_bytes must be a multiple of 16.
+extern "C" __global__ void k_xc_fill(const unsigned char *src, unsigned char *pool, unsigned long long stride,
+                                     unsigned long long slot_bytes, const unsigned *fills) {
+    unsigned i = blockIdx.y;
+    if (i >= fills[0]) return;
+    const uint4 *s = (const uint4 *)(src + (unsigned long long)fills[2 + 2 * i] * slot_bytes);
+    uint4 *d = (uint4 *)(pool + (unsigned long long)fills[1 + 2 * i] * stride);
+    unsigned long long n = slot_bytes / 16;
+    for (unsigned long long j = blockIdx.x * blockDim.x + threadIdx.x; j < n; j += (unsigned long long)gridDim.x * blockDim.x) d[j] = s[j];
+}
+
 // k_route for n tokens (block t: logits row t into sel, w [n][k]): prefill's routing
 extern "C" __global__ void k_route_n(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *sel, float *w) {
     size_t t = blockIdx.x;

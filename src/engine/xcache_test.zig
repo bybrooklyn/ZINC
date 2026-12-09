@@ -3,6 +3,7 @@
 const std = @import("std");
 const testing = std.testing;
 const Gpu = @import("gpu.zig").Gpu;
+const hal = @import("../gpu/hal.zig");
 const xcache = @import("xcache.zig");
 const bpx = @import("bpx.zig");
 const bp3 = @import("../quant/bp3.zig");
@@ -378,4 +379,238 @@ test "compact BP3 gate_up rows (gu3) match the 4-bit rows and the CPU kernels" {
     const d = relErr(&y[0], &ref4);
     std.debug.print("compact bp3 gate_up vs CPU {e:.3}, 4-bit rows vs CPU {e:.3}, compact vs 4-bit {e:.3}\n", .{ e, e4, d });
     try testing.expect(e < 0.06 and d < 1e-4);
+}
+
+const rc_E = 256;
+const rc_S = 16;
+const rc_K = 8;
+const rc_slot_bytes = 4096;
+const rc_pool = 116 + 16;
+const rc_half: f32 = 64;
+
+/// The CPU twin of k_xc_route_c's slot step (lane 0's serial loop).
+const RcState = struct {
+    slot_of: [rc_E]i32 = @splat(-1),
+    owner: [rc_S]i32 = @splat(-1),
+    phys: [rc_S]u32 = undefined,
+    cnt: [rc_E]f32 = @splat(0),
+    at: [rc_E]u32 = @splat(0),
+    used: [rc_S]u32 = @splat(0xffffffff),
+    table: [1 + rc_K]u32 = undefined,
+    w: [rc_K]f32 = undefined,
+    fills: [1 + 2 * rc_K]u32 = undefined,
+
+    fn decayed(c: f32, at: u32, tok: u32) f32 {
+        return c * @exp2(-@as(f32, @floatFromInt(tok - at)) / rc_half);
+    }
+
+    fn step(st: *RcState, ids: []const u32, wv: []const f32, tok: u32) void {
+        var done: u32 = 0;
+        var nf: u32 = 0;
+        for (ids, wv, 0..) |e, wt, i| {
+            st.cnt[e] = decayed(st.cnt[e], st.at[e], tok) + 1.0;
+            st.at[e] = tok;
+            var s = st.slot_of[e];
+            if (s < 0) {
+                var best: ?usize = null;
+                var bs: f32 = 0;
+                for (0..rc_S) |j| {
+                    if (st.used[j] == tok) continue;
+                    const sc: f32 = if (st.owner[j] < 0) -std.math.inf(f32) else blk: {
+                        const o: usize = @intCast(st.owner[j]);
+                        break :blk decayed(st.cnt[o], st.at[o], tok);
+                    };
+                    if (best == null or sc < bs) {
+                        best = j;
+                        bs = sc;
+                    }
+                }
+                const b = best orelse break;
+                if (st.owner[b] >= 0) st.slot_of[@intCast(st.owner[b])] = -1;
+                st.owner[b] = @intCast(e);
+                st.slot_of[e] = @intCast(b);
+                s = @intCast(b);
+                st.fills[1 + 2 * nf] = st.phys[b];
+                st.fills[2 + 2 * nf] = e;
+                nf += 1;
+            }
+            const si: usize = @intCast(s);
+            st.used[si] = tok;
+            st.table[1 + i] = st.phys[si];
+            st.w[i] = wt;
+            done += 1;
+        }
+        st.table[0] = done;
+        st.fills[0] = nf;
+    }
+};
+
+/// moe.route's choice: the k largest logits (lower index on ties), ascending; weights as ad_route.
+fn rcCpuRoute(l: []const f32, norm: bool, ids: []u32, w: []f32) void {
+    const k = ids.len;
+    var taken: [rc_E]bool = @splat(false);
+    var mx: f32 = -std.math.inf(f32);
+    for (l) |v| mx = @max(mx, v);
+    for (0..k) |i| {
+        var best: usize = 0;
+        var found = false;
+        for (l, 0..) |v, e| {
+            if (taken[e]) continue;
+            if (!found or v > l[best]) {
+                best = e;
+                found = true;
+            }
+        }
+        taken[best] = true;
+        ids[i] = @intCast(best);
+    }
+    for (1..k) |i| {
+        var j = i;
+        while (j > 0 and ids[j - 1] > ids[j]) : (j -= 1) std.mem.swap(u32, &ids[j - 1], &ids[j]);
+    }
+    var v: [rc_K]f32 = undefined;
+    for (ids, 0..) |id, i| v[i] = @floatCast(@exp(@as(f64, l[id] - mx)));
+    var d: f32 = 0;
+    if (norm) {
+        for (0..k) |i| d += v[i];
+    } else {
+        for (l) |x| d += @floatCast(@exp(@as(f64, x - mx)));
+    }
+    for (0..k) |i| w[i] = v[i] / d;
+}
+
+fn putWords(gpu: *Gpu, d: hal.DevPtr, words: []const u32) !void {
+    try gpu.put(d, @ptrCast(words));
+}
+
+fn getWords(gpu: *Gpu, out: []u32, d: hal.DevPtr) !void {
+    try gpu.get(@ptrCast(out), d);
+}
+
+test "route_c: routing, slot lookup and LFU eviction on the GPU match the CPU; fills copy the experts" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    const route = try gpu.func("k_xc_route_c");
+    const fill = try gpu.func("k_xc_fill");
+
+    const d_lg = try gpu.allocF32(rc_E);
+    defer gpu.freeDev(d_lg);
+    const d_slot = try gpu.allocF32(rc_E);
+    defer gpu.freeDev(d_slot);
+    const d_owner = try gpu.allocF32(rc_S);
+    defer gpu.freeDev(d_owner);
+    const d_phys = try gpu.allocF32(rc_S);
+    defer gpu.freeDev(d_phys);
+    const d_cnt = try gpu.allocF32(rc_E);
+    defer gpu.freeDev(d_cnt);
+    const d_at = try gpu.allocF32(rc_E);
+    defer gpu.freeDev(d_at);
+    const d_used = try gpu.allocF32(rc_S);
+    defer gpu.freeDev(d_used);
+    const d_table = try gpu.allocF32(1 + rc_K);
+    defer gpu.freeDev(d_table);
+    const d_w = try gpu.allocF32(rc_K);
+    defer gpu.freeDev(d_w);
+    const d_fills = try gpu.allocF32(1 + 2 * rc_K);
+    defer gpu.freeDev(d_fills);
+    const pool = try gpu.allocF32(rc_pool * rc_slot_bytes / 4);
+    defer gpu.freeDev(pool);
+
+    var src_ring = try hal.Backend.allocHostRing(rc_E * rc_slot_bytes);
+    defer hal.Backend.freeHostRing(&src_ring);
+    const src = @as([*]u8, @ptrCast(src_ring.host_ptr.?))[0 .. rc_E * rc_slot_bytes];
+    for (0..rc_E) |e| for (0..rc_slot_bytes) |o| {
+        src[e * rc_slot_bytes + o] = @truncate(e * 7 + o);
+    };
+
+    var st: RcState = .{};
+    for (&st.phys, 0..) |*p, j| p.* = @intCast(100 + j);
+    var u_slot: [rc_E]u32 = @bitCast(st.slot_of);
+    var u_owner: [rc_S]u32 = @bitCast(st.owner);
+    var u_used: [rc_S]u32 = st.used;
+    try putWords(gpu, d_slot, &u_slot);
+    try putWords(gpu, d_owner, &u_owner);
+    try putWords(gpu, d_phys, &st.phys);
+    try putWords(gpu, d_used, &u_used);
+
+    var prng = std.Random.DefaultPrng.init(0x7e1);
+    const rnd = prng.random();
+    var l: [rc_E]f32 = undefined;
+    var ids: [rc_K]u32 = undefined;
+    var cw: [rc_K]f32 = undefined;
+    for (1..41) |tok_usize| {
+        const tok: u32 = @intCast(tok_usize);
+        const norm = tok % 2 == 0;
+        // experts 0..11 are favourites, so slots hit; the rest is noise
+        for (&l, 0..) |*v, e| v.* = rnd.floatNorm(f32) * 2 + if (e < 12) @as(f32, 1.5) else 0;
+        rcCpuRoute(&l, norm, &ids, &cw);
+        // the CPU choice is the top k: every chosen logit beats every other
+        for (ids) |id| for (0..rc_E) |e| {
+            if (std.mem.indexOfScalar(u32, &ids, @intCast(e)) == null) try testing.expect(l[id] > l[e]);
+        };
+        st.step(&ids, &cw, tok);
+
+        try gpu.put(d_lg, &l);
+        var p_l = d_lg;
+        var p_e: u32 = rc_E;
+        var p_k: u32 = rc_K;
+        var p_norm: u32 = @intFromBool(norm);
+        var p_slot = d_slot;
+        var p_owner = d_owner;
+        var p_phys = d_phys;
+        var p_cnt = d_cnt;
+        var p_at = d_at;
+        var p_used = d_used;
+        var p_s: u32 = rc_S;
+        var p_tok = tok;
+        var p_half: f32 = rc_half;
+        var p_table = d_table;
+        var p_w = d_w;
+        var p_fills = d_fills;
+        var pr = [_]?*anyopaque{ &p_l, &p_e, &p_k, &p_norm, &p_slot, &p_owner, &p_phys, &p_cnt, &p_at, &p_used, &p_s, &p_tok, &p_half, &p_table, &p_w, &p_fills };
+        try gpu.launch(route, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &pr);
+        var p_src = src_ring.dev_ptr;
+        var p_pool = pool;
+        var p_stride: u64 = rc_slot_bytes;
+        var p_sb: u64 = rc_slot_bytes;
+        var pf = [_]?*anyopaque{ &p_src, &p_pool, &p_stride, &p_sb, &p_fills };
+        try gpu.launch(fill, .{ 4, rc_K, 1 }, .{ 256, 1, 1 }, 0, &pf);
+
+        var g_table: [1 + rc_K]u32 = undefined;
+        var g_w: [rc_K]f32 = undefined;
+        var g_fills: [1 + 2 * rc_K]u32 = undefined;
+        var g_slot: [rc_E]u32 = undefined;
+        var g_owner: [rc_S]u32 = undefined;
+        try getWords(gpu, &g_table, d_table);
+        try gpu.get(&g_w, d_w);
+        try getWords(gpu, &g_fills, d_fills);
+        try getWords(gpu, &g_slot, d_slot);
+        try getWords(gpu, &g_owner, d_owner);
+        try testing.expectEqualSlices(u32, &st.table, &g_table);
+        for (st.w, g_w) |a, b| try testing.expectApproxEqAbs(a, b, 1e-4);
+        const nf: usize = st.fills[0];
+        try testing.expectEqual(st.fills[0], g_fills[0]);
+        try testing.expectEqualSlices(u32, st.fills[1 .. 1 + 2 * nf], g_fills[1 .. 1 + 2 * nf]);
+        const s_slot: [rc_E]i32 = st.slot_of;
+        const g_slot_i: [rc_E]i32 = @bitCast(g_slot);
+        try testing.expectEqualSlices(i32, &s_slot, &g_slot_i);
+        const s_owner: [rc_S]i32 = st.owner;
+        const g_owner_i: [rc_S]i32 = @bitCast(g_owner);
+        try testing.expectEqualSlices(i32, &s_owner, &g_owner_i);
+    }
+
+    // every slot the final owner[] names holds that expert's bytes
+    const pool_words = try gpa.alloc(f32, rc_pool * rc_slot_bytes / 4);
+    defer gpa.free(pool_words);
+    try gpu.get(pool_words, pool);
+    const pb = std.mem.sliceAsBytes(pool_words);
+    var want: [rc_slot_bytes]u8 = undefined;
+    for (0..rc_S) |j| {
+        if (st.owner[j] < 0) continue;
+        const e: usize = @intCast(st.owner[j]);
+        for (&want, 0..) |*b, o| b.* = @truncate(e * 7 + o);
+        const base = @as(usize, st.phys[j]) * rc_slot_bytes;
+        try testing.expectEqualSlices(u8, &want, pb[base .. base + rc_slot_bytes]);
+    }
 }
