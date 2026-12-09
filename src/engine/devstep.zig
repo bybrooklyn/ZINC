@@ -588,7 +588,7 @@ pub const Dev = struct {
     /// routes when something on the host needs its choices, or for lru2.
     fn xrFor(d: *Dev, model: *const Model, st: *const State) !?*xroute.XRoute {
         const x = d.xc orelse return null;
-        if (!xroute.on or d.xr_off or cpu_route or serial_shared or d.dfr != null or @import("handoff.zig").sync or hal.metal) return null;
+        if (!xroute.on or d.xr_off or cpu_route or serial_shared or d.dfr != null or @import("handoff.zig").sync or hal.metal or hal.vulkan()) return null; // (k_xroute, k_xland: CUDA's)
         if (st.trace != null or route_trace.on() or st.route_hist != null or st.min_expert_w != 0) return null;
         if (x.s.o.policy != .lfu or d.pinned[0].host_ptr == null or d.pinned[1].host_ptr == null) return null;
         // slots to look up, for this model's layers (an MTP head's cache is one resident layer)

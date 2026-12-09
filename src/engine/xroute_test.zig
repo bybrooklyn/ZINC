@@ -9,9 +9,17 @@ const xroute = @import("xroute.zig");
 const offload = @import("offload.zig");
 const det = @import("determinism_test.zig");
 
+/// The GPU, where it has the routing kernels (CUDA's and HIP's, not Vulkan's).
+fn routingGpu() !*Gpu {
+    const gpu = Gpu.init(t.allocator, 0) catch return error.SkipZigTest;
+    if (!hal.vulkan()) return gpu;
+    gpu.deinit();
+    return @import("../testkit.zig").skip("GPU routing has no Vulkan kernels (the CPU routes there)", .{});
+}
+
 test "GPU routing and lookup: the CPU's experts and weights, ties too; hits in route order with their slots" {
     const gpa = t.allocator;
-    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    const gpu = try routingGpu();
     defer gpu.deinit();
     const H = 128;
     const E = 256;
@@ -124,7 +132,7 @@ fn same(w: *det.Wide, gpu: *Gpu, pool: anytype, slots: usize) ![2]u64 {
 
 test "decode with the GPU routing is the CPU routing's, bit for bit, the cache filling and evicting" {
     const gpa = t.allocator;
-    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    const gpu = try routingGpu();
     defer gpu.deinit();
     var w: det.Wide = undefined;
     try w.init();
@@ -153,8 +161,7 @@ test "decode with the GPU routing is the CPU routing's, bit for bit, the cache f
 }
 
 test "rotated experts routed on the GPU decode as when routed on the CPU" {
-    const gpa = t.allocator;
-    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    const gpu = try routingGpu();
     defer gpu.deinit();
     det.rotate_seed = 0x5eed;
     defer det.rotate_seed = null;
@@ -167,8 +174,7 @@ test "rotated experts routed on the GPU decode as when routed on the CPU" {
 }
 
 test "with the attention core on the GPU too, GPU routing still decodes as the CPU's" {
-    const gpa = t.allocator;
-    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    const gpu = try routingGpu();
     defer gpu.deinit();
     const devstep = @import("devstep.zig");
     devstep.gpu_attn = true;
