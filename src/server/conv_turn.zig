@@ -8,6 +8,7 @@ const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
 const http = @import("http.zig");
 const cs = @import("conv_store.zig");
+const sampler = @import("../tok/sampler.zig");
 const settings_api = @import("settings_api.zig");
 const sd = @import("../tok/stream_decoder.zig");
 const engine = @import("../engine/model.zig");
@@ -174,7 +175,8 @@ pub fn generate(t: *Turn) !void {
     var vis = try http.withImages(t.a, t.cfg, tok, &prompt);
     defer if (vis) |*v| v.deinit(t.a);
     t.after_end_think = !prompt.thinking;
-    const gp = http.parseGenParams(t.a, t.body, t.cfg.max_tokens, t.cfg.default_sample);
+    var gp = http.parseGenParams(t.a, t.body, t.cfg.max_tokens, t.cfg.default_sample);
+    gp.sample = sampler.effective(gp.sample, prompt.thinking, false);
     const lm = try http.sessionFor(t.cfg, prompt.ids, if (vis) |o| o.images else &.{});
     defer lm.images = &.{};
     defer http.doneWith(t.cfg);
@@ -285,6 +287,10 @@ pub const TurnSettings = struct {
     temperature: ?f64 = null,
     top_p: ?f64 = null,
     top_k: ?i64 = null,
+    min_p: ?f64 = null,
+    presence_penalty: ?f64 = null,
+    frequency_penalty: ?f64 = null,
+    repetition_penalty: ?f64 = null,
     seed: ?i64 = null,
     max_tokens: ?i64 = null,
     tools: bool = true,
@@ -320,7 +326,7 @@ pub fn requestBodyFiles(a: std.mem.Allocator, msgs: []const Value, s: TurnSettin
         try j.objectField("reasoning_effort");
         try j.write(effortName(if (extra != null) "off" else s.thinking));
     }
-    inline for (.{ "temperature", "top_p", "top_k", "max_tokens", "seed", "tool_choice" }) |k| if (@field(s, k)) |v| if (extra == null) {
+    inline for (.{ "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "max_tokens", "seed", "tool_choice" }) |k| if (@field(s, k)) |v| if (extra == null) {
         try j.objectField(k);
         try j.write(v);
     };
@@ -468,7 +474,7 @@ pub fn settingsFor(a: std.mem.Allocator, cfg: http.ServerConfig, req_settings: ?
     if (cs.str(o.object, "thinking")) |v| for ([_][]const u8{ "auto", "off", "low", "medium", "high", "xhigh" }) |t| if (std.mem.eql(u8, t, v)) {
         s.thinking = t;
     };
-    inline for (.{ "temperature", "top_p" }) |k| if (o.object.get(k)) |v| switch (v) {
+    inline for (.{ "temperature", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty" }) |k| if (o.object.get(k)) |v| switch (v) {
         .float => |f| @field(s, k) = f,
         .integer => |i| @field(s, k) = @floatFromInt(i),
         else => {},

@@ -18,6 +18,8 @@ pub const Ticket = struct {
     stop_id: ?u32,
     params: sampler.SampleParams,
     prng: std.Random.DefaultPrng,
+    /// Token counts of this reply (sampler penalties), the scheduler's until done.
+    counts: sampler.Counts = .{},
     /// The request's grammar (Session.constraint): only the scheduler touches it until done.
     constraint: ?*Constraint = null,
     /// Its stop strings (Session.stops): the scheduler's until done, freed at retire.

@@ -21,6 +21,7 @@ const agent_api = @import("agent_api.zig");
 const turn_mode = @import("turn_mode.zig");
 const think_req = @import("think_req.zig");
 const think_level = @import("../tok/think_level.zig");
+const sampler = @import("../tok/sampler.zig");
 const loop = tools.loop;
 const Value = std.json.Value;
 
@@ -149,6 +150,8 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     var vis = try http.withImages(alloc, cfg, tok, &prompt);
     defer if (vis) |*v| v.deinit(alloc);
     var gp = http.parseGenParams(alloc, body, cfg.max_tokens, cfg.default_sample);
+    // agent turns: model defaults with presence_penalty 0 (tools present)
+    gp.sample = sampler.effective(gp.sample, prompt.thinking, true);
     var stop_buf: [stops.max_stops][]const u8 = undefined;
     gp.stops = stops.parse(root, &stop_buf);
     if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);

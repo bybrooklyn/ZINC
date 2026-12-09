@@ -585,9 +585,14 @@ pub const Scheduler = struct {
     /// sampler.verify on t's row of logits (the allowed ids only, with an output set),
     /// masked and advanced by t's grammar if any (as Session.walk; the row is overwritten).
     pub fn verify(s: *Scheduler, t: *Ticket, row: []f32, draft: ?u32) !u32 {
-        const c = t.constraint orelse return s.sample(t, row, draft);
+        const c = t.constraint orelse {
+            const id = try s.sample(t, row, draft);
+            try t.counts.add(s.gpa, id);
+            return id;
+        };
         if (c.apply(row, null) == 0) return t.stop_id orelse s.model.cfg.eos_token_id;
         const id = try s.sample(t, row, draft);
+        try t.counts.add(s.gpa, id);
         c.advance(id);
         return id;
     }
@@ -601,9 +606,9 @@ pub const Scheduler = struct {
                 }
             }.order) else null;
             const compact: ?u32 = if (at) |j| @intCast(j) else null;
-            return o.ids[try sampler.verify(s.gpa, o.logits, t.params, compact, t.prng.random())];
+            return o.ids[try sampler.verifyIds(s.gpa, o.logits, o.ids, t.params, &t.counts, compact, t.prng.random())];
         }
-        return sampler.verify(s.gpa, row, t.params, draft, t.prng.random());
+        return sampler.verifyC(s.gpa, row, t.params, &t.counts, draft, t.prng.random());
     }
 
     // item 6: park a grow ticket while its tool runs. The scheduler thread
@@ -787,6 +792,7 @@ pub const Scheduler = struct {
         pd.dropKept(&s.sessionOf(t.slot).st); // a prompt cut short
         pd.dropSel(&s.sessionOf(t.slot).st);
         pd.releaseLong(&s.sessionOf(t.slot).st);
+        t.counts.deinit(s.gpa);
         for (s.active.items, 0..) |x, i| if (x == t) {
             _ = s.active.orderedRemove(i);
             break;

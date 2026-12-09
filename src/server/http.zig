@@ -32,6 +32,7 @@ const settings_api = @import("settings_api.zig");
 const prompt_srv = @import("prompt_srv.zig");
 const warm_prompt = @import("warm_prompt.zig");
 const turn_mode = @import("turn_mode.zig");
+const repeat_guard = @import("../tok/repeat_guard.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 
@@ -111,7 +112,7 @@ pub const ServerConfig = struct {
     governor: ?*Governor = null,
     tokenizer: ?*const bpe.Tokenizer = null,
     max_tokens: usize = 256,
-    default_sample: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 },
+    default_sample: sampler.SampleParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20, .presence_penalty = 1.5 },
     chat: chat.Options = .{},
     /// The vision encoder, when the model has one and it loaded (images are refused without).
     vision: ?*const engine.vision.Vision = null,
@@ -763,6 +764,9 @@ fn paramError(root: ?std.json.ObjectMap) ?anyerror {
 }
 
 pub fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: usize, default_sample: sampler.SampleParams) ReqGenParams {
+    // fields a client sends win verbatim; the rest start from the server defaults.
+    // Given-tracking (SamplerParams.given) lets callers fill the gaps with the model
+    // defaults for the request's thinking/tools (sampler.effective) afterwards.
     var out = ReqGenParams{ .max_tokens = default_max, .sample = default_sample };
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return out;
     defer parsed.deinit();
@@ -793,6 +797,7 @@ pub fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: u
             else => 0.0,
         };
         out.sample.temperature = std.math.clamp(tf, 0.0, 2.0);
+        out.sample.given |= sampler.SampleParams.given_temperature;
     };
     if (obj.get("top_p")) |tp| if (tp != .null) {
         const pf: f32 = switch (tp) {
@@ -801,6 +806,7 @@ pub fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: u
             else => 0.95,
         };
         out.sample.top_p = std.math.clamp(pf, 0.05, 1.0);
+        out.sample.given |= sampler.SampleParams.given_top_p;
     };
     if (obj.get("min_p")) |mp| if (mp != .null) {
         const f: f32 = switch (mp) {
@@ -809,12 +815,46 @@ pub fn parseGenParams(alloc: std.mem.Allocator, body: []const u8, default_max: u
             else => 0,
         };
         out.sample.min_p = std.math.clamp(f, 0.0, 1.0);
+        out.sample.given |= sampler.SampleParams.given_min_p;
+    };
+    // repetition guards (OpenAI's presence/frequency, HF's multiplicative repetition):
+    // accepted on every API (OpenAI, Anthropic, Responses) as extension fields; signals
+    // other than temperature/top_p/top_k (Anthropic's own sampling) stay off here.
+    if (obj.get("presence_penalty")) |v| if (v != .null) {
+        const f: f32 = switch (v) {
+            .float => @floatCast(v.float),
+            .integer => @floatFromInt(v.integer),
+            else => 0,
+        };
+        out.sample.presence_penalty = std.math.clamp(f, -2.0, 2.0);
+        out.sample.given |= sampler.SampleParams.given_presence;
+    };
+    if (obj.get("frequency_penalty")) |v| if (v != .null) {
+        const f: f32 = switch (v) {
+            .float => @floatCast(v.float),
+            .integer => @floatFromInt(v.integer),
+            else => 0,
+        };
+        out.sample.frequency_penalty = std.math.clamp(f, -2.0, 2.0);
+        out.sample.given |= sampler.SampleParams.given_frequency;
+    };
+    if (obj.get("repetition_penalty")) |v| if (v != .null) {
+        const f: f32 = switch (v) {
+            .float => @floatCast(v.float),
+            .integer => @floatFromInt(v.integer),
+            else => 1,
+        };
+        out.sample.repetition_penalty = std.math.clamp(f, 0.0, 2.0);
+        out.sample.given |= sampler.SampleParams.given_repetition;
     };
     if (obj.get("seed")) |sd| {
         if (sd == .integer) out.seed = @bitCast(sd.integer);
     }
     if (obj.get("top_k")) |tk| {
-        if (tk == .integer and tk.integer >= 0) out.sample.top_k = @intCast(@min(tk.integer, 1 << 20));
+        if (tk == .integer and tk.integer >= 0) {
+            out.sample.top_k = @intCast(@min(tk.integer, 1 << 20));
+            out.sample.given |= sampler.SampleParams.given_top_k;
+        }
     }
     return out;
 }
@@ -1099,6 +1139,9 @@ fn props(alloc: std.mem.Allocator, cfg: ServerConfig) !Response {
                 .top_k = cfg.default_sample.top_k,
                 .top_p = cfg.default_sample.top_p,
                 .min_p = cfg.default_sample.min_p,
+                .presence_penalty = cfg.default_sample.presence_penalty,
+                .frequency_penalty = cfg.default_sample.frequency_penalty,
+                .repetition_penalty = cfg.default_sample.repetition_penalty,
             },
         },
         // The encoder is native Zig. Expose its reasoning delimiters for the UI's template check.
@@ -1450,6 +1493,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             var prompt = try promptIds(alloc, tok, api, req_body, cfg.chat);
             defer prompt.deinit(alloc);
             thinking = prompt.thinking;
+            gp.sample = sampler.effective(gp.sample, prompt.thinking, request_tools != null);
             var vis = try withImages(alloc, cfg, tok, &prompt);
             defer if (vis) |*o| o.deinit(alloc);
             if (try ctx_limit.budget(req_root, prompt.ids.len, contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
@@ -1477,6 +1521,11 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             const text = try tok.decode(alloc, gen_ids);
             errdefer alloc.free(text);
             const cut = cutAtStop(text, gp.stops);
+            if (lm.looping) {
+                const noted = try std.fmt.allocPrint(alloc, "{s}{s}", .{ cut, repeat_guard.loop_note });
+                alloc.free(text);
+                break :blk noted;
+            }
             if (cut.len == text.len) break :blk text;
             const result = try alloc.dupe(u8, cut);
             alloc.free(text);
@@ -2396,6 +2445,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
             return;
         }
         var gp = parseGenParams(alloc, req_body, cfg.max_tokens, cfg.default_sample);
+        gp.sample = sampler.effective(gp.sample, prompt.thinking, request_tools != null);
         if (room) |b| gp.max_tokens = @min(gp.max_tokens, b);
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf);

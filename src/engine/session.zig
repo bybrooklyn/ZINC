@@ -20,6 +20,7 @@ const ConvStore = @import("conv_store.zig").Store;
 const spec_sel = @import("spec_sel.zig");
 const think_budget = @import("think_budget.zig");
 const predict_trace = @import("predict_trace.zig");
+const repeat_guard = @import("../tok/repeat_guard.zig");
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -123,6 +124,13 @@ pub const Session = struct {
     runner: ?Runner = null,
     /// A cap on thinking tokens (think_budget.zig), set and cleared by the caller.
     think: ?*think_budget.Budget = null,
+    /// Token counts of the reply being generated (sampler penalties), set by streamPlain.
+    counts: ?*sampler.Counts = null,
+    /// Repetition guard (tok/repeat_guard.zig): a looping reply ends cleanly with
+    /// `looping` set. Owned by the session while generating.
+    guard: ?*repeat_guard.Guard = null,
+    guard_owned: ?repeat_guard.Guard = null,
+    looping: bool = false,
     /// The prompt continues a reply (think_budget): the end-of-prompt snapshot stays put.
     mid_reply: bool = false,
     /// Hashes of the images in the state, in order (st.spans): pad tokens are the same for
@@ -593,6 +601,7 @@ pub const Session = struct {
         self.last_fit = null;
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.max_context) return error.ContextTooLong;
+<<<<<<< HEAD
         const ptrace = predict_trace.enabled() and self.st.ptrace;
         // Function scope, NOT inside this block: a defer inside the if runs at
         // the block's end, closing the file before any decode lands in it.
@@ -607,6 +616,36 @@ pub const Session = struct {
             // traces nothing rather than interleaving records into its file.
             try predict_trace.beginGen(self.gpa, routers[0..L], c.top_k, c.hc_count, c.vocab_size, c.moe_inter, c.shared_inter, self.speculative != null);
         }
+=======
+        if (self.guard == null) {
+            self.guard_owned = repeat_guard.Guard.init(self.gpa, 0) catch null;
+            if (self.guard_owned) |*gg| {
+                self.guard = gg;
+                self.looping = false;
+                const n = self.streamPlain(alloc, prompt, max_tokens, stop_id, params, ctx, on_token) catch |e| {
+                    self.guard = null;
+                    gg.deinit(self.gpa);
+                    self.guard_owned = null;
+                    return e;
+                };
+                self.guard = null;
+                gg.deinit(self.gpa);
+                self.guard_owned = null;
+                return n;
+            }
+        }
+        // penalties count every token of this reply, thinking included; think_budget
+        // bridges two streamPlain calls, so a session-held counter carries across them
+        var counts: sampler.Counts = .{};
+        defer counts.deinit(self.gpa);
+        var keep_counts: ?*sampler.Counts = &counts;
+        if (self.counts) |c| {
+            counts = c.*;
+            keep_counts = c;
+        }
+        self.counts = keep_counts;
+        defer self.counts = if (keep_counts) |c| c else null;
+>>>>>>> 27910039 (sampling: Qwen defaults, repetition penalties and loop guards)
         ttft.ensure();
         const lookup_start = ttft.now();
         // prefill runs on the CPU state; the device step is for decode only (set below)
@@ -682,7 +721,7 @@ pub const Session = struct {
         if (options) |o| {
             if (self.st.trace == null and self.st.calib == null and budget > 1) {
                 const n = try self.generateSpeculative(alloc, logits, budget, stop_id, params, o, ctx, on_token);
-                self.truncated = n >= budget;
+                self.truncated = n >= budget and !self.looping;
                 return n;
             }
         }
@@ -696,13 +735,24 @@ pub const Session = struct {
         var next_id: ?u32 = null; // already chosen by the previous stepArgmax
         while (produced < budget) {
             const sample_start = self.st.decodeNow();
+<<<<<<< HEAD
             const index = if (next_id) |id| id else try sampler.sample(alloc, logits, params, self.prng.random());
+=======
+            const index = try sampler.sampleC(alloc, logits, params, self.counts, self.prng.random());
+>>>>>>> 27910039 (sampling: Qwen defaults, repetition penalties and loop guards)
             self.st.timeDecode(.sample, sample_start);
             if (self.st.decode_profile) |profile| profile.samples += 1;
             const next = if (self.output) |o| o.ids[index] else index;
             if (next == self.model.cfg.eos_token_id) break;
             if (stop_id) |s| {
                 if (next == s) break;
+            }
+            if (self.counts) |c| try c.add(self.gpa, next);
+            if (self.guard) |g| {
+                if (try g.feed(self.gpa, next)) {
+                    self.looping = true;
+                    break; // the looping token is not handed over
+                }
             }
             self.recordWork(work_start);
             ttft.report();
@@ -758,15 +808,18 @@ pub const Session = struct {
     /// The first sample after the prompt, masked by the constraint if any.
     fn sampleFirst(self: *Session, alloc: std.mem.Allocator, logits: []const f32, params: sampler.SampleParams, stop_id: ?u32) !u32 {
         const c = self.constraint orelse {
-            const index = try sampler.sample(alloc, logits, params, self.prng.random());
-            return if (self.output) |o| o.ids[index] else index;
+            const index = try sampler.sampleC(alloc, logits, params, self.counts, self.prng.random());
+            const id = if (self.output) |o| o.ids[index] else index;
+            if (self.counts) |ct| try ct.add(self.gpa, id);
+            return id;
         };
         const row = try alloc.dupe(f32, logits);
         defer alloc.free(row);
         const ids = if (self.output) |o| o.ids else null;
         if (c.apply(row, ids) == 0) return stop_id orelse self.model.cfg.eos_token_id;
-        const index = try sampler.sample(alloc, row, params, self.prng.random());
+        const index = try sampler.sampleC(alloc, row, params, self.counts, self.prng.random());
         const id = if (ids) |l| l[index] else index;
+        if (self.counts) |ct| try ct.add(self.gpa, id);
         c.advance(id);
         return id;
     }
@@ -780,9 +833,9 @@ pub const Session = struct {
                 }
             }.order) else null;
             const compact_draft: ?u32 = if (index) |j| @intCast(j) else null;
-            return o.ids[try sampler.verify(alloc, o.logits, params, compact_draft, self.prng.random())];
+            return o.ids[try sampler.verifyIds(alloc, o.logits, o.ids, params, self.counts, compact_draft, self.prng.random())];
         }
-        return sampler.verify(alloc, full, params, draft, self.prng.random());
+        return sampler.verifyC(alloc, full, params, self.counts, draft, self.prng.random());
     }
 
     fn generateSpeculative(
@@ -967,6 +1020,12 @@ pub const Session = struct {
             if (self.generation_usage) |usage| usage.work_ns += self.generationNow() - work_start;
             for (tokens[1 .. round.consumed + 1]) |token| {
                 if (self.isStop(token, stop_id)) return produced;
+                if (self.guard) |g| {
+                    if (try g.feed(self.gpa, token)) {
+                        self.looping = true;
+                        return produced;
+                    }
+                }
                 if (self.generation_usage) |usage| usage.record(generated_at);
                 on_token(ctx, token) catch |e| {
                     if (e == error.StopSequence) return produced;
@@ -1056,6 +1115,7 @@ pub const Session = struct {
             const row = lg[w.position * V ..][0..V];
             if (self.constraint) |c| if (c.apply(row, null) == 0) break stop_id orelse self.model.cfg.eos_token_id;
             const chosen = if (ids) |g| g[w.position] else try self.sampleVerified(alloc, row, params, draft);
+            if (ids == null) if (self.counts) |ct| try ct.add(self.gpa, chosen);
             if (self.constraint) |c| c.advance(chosen);
             w.ns += self.decodeElapsed(start);
             if (chosen != draft) break chosen;
@@ -1081,6 +1141,7 @@ pub const Session = struct {
             const r = if (on[0]) p else la + p;
             const start = self.st.decodeNow();
             const chosen = if (ids) |g| g[r] else try self.sampleVerified(alloc, lg[r * V ..][0..V], params, da orelse db);
+            if (ids == null) if (self.counts) |ct| try ct.add(self.gpa, chosen);
             w.ns += self.decodeElapsed(start);
             const next = [2]bool{ da != null and da.? == chosen, db != null and db.? == chosen };
             if (!next[0] and !next[1]) break chosen;

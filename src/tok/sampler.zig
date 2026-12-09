@@ -2,11 +2,108 @@ const std = @import("std");
 const scan = @import("scan.zig");
 
 pub const SampleParams = struct {
-    temperature: f32 = 0.0, // 0.0 -> structural greedy argmax fast path (zero FP ops on logits)
+    temperature: f32 = 0.0, // 0.0 -> structural greedy argmax fast path (zero FP ops on logits); callers that want chat use modelDefaults/effective
     top_p: f32 = 0.95,
     min_p: f32 = 0.0,
     top_k: u32 = 0, // 0 = off
+    // OpenAI semantics, over the tokens generated so far in this reply (thinking included):
+    // presence subtracts once per seen token, frequency subtracts per occurrence.
+    presence_penalty: f32 = 0.0,
+    frequency_penalty: f32 = 0.0,
+    // HF semantics (multiplicative): 1.0 = off; positive seen logits divide, negative multiply.
+    repetition_penalty: f32 = 1.0,
+    /// Which fields a request set explicitly (given_* bits); the rest take model defaults.
+    given: u32 = 0,
+
+    pub const given_temperature: u32 = 1 << 0;
+    pub const given_top_p: u32 = 1 << 1;
+    pub const given_top_k: u32 = 1 << 2;
+    pub const given_min_p: u32 = 1 << 3;
+    pub const given_presence: u32 = 1 << 4;
+    pub const given_frequency: u32 = 1 << 5;
+    pub const given_repetition: u32 = 1 << 6;
+
+    pub fn hasPenalties(p: SampleParams) bool {
+        return p.presence_penalty != 0 or p.frequency_penalty != 0 or p.repetition_penalty != 1.0;
+    }
 };
+
+/// Qwen's recommended defaults for this family: thinking on wants temperature 1.0 / top_p
+/// 0.95 / top_k 20, thinking off 0.7 / 0.8 / 20; presence_penalty 1.5 against repetition,
+/// except 0.0 when tools are present (coding/agent turns restate code legitimately).
+/// Never temperature 0: greedy sampling degrades and loops (Qwen's guidance).
+pub fn modelDefaults(thinking: bool, tools_present: bool) SampleParams {
+    const presence: f32 = if (tools_present) 0.0 else 1.5;
+    return if (thinking)
+        .{ .temperature = 1.0, .top_p = 0.95, .min_p = 0.0, .top_k = 20, .presence_penalty = presence }
+    else
+        .{ .temperature = 0.7, .top_p = 0.8, .min_p = 0.0, .top_k = 20, .presence_penalty = 1.5 };
+}
+
+/// Fill every field the request did not set from the model defaults above.
+pub fn effective(p: SampleParams, thinking: bool, tools_present: bool) SampleParams {
+    var out = p;
+    const d = modelDefaults(thinking, tools_present);
+    if (p.given & SampleParams.given_temperature == 0) out.temperature = d.temperature;
+    if (p.given & SampleParams.given_top_p == 0) out.top_p = d.top_p;
+    if (p.given & SampleParams.given_top_k == 0) out.top_k = d.top_k;
+    if (p.given & SampleParams.given_min_p == 0) out.min_p = d.min_p;
+    if (p.given & SampleParams.given_presence == 0) out.presence_penalty = d.presence_penalty;
+    if (p.given & SampleParams.given_frequency == 0) out.frequency_penalty = d.frequency_penalty;
+    if (p.given & SampleParams.given_repetition == 0) out.repetition_penalty = d.repetition_penalty;
+    return out;
+}
+
+/// Per-request sparse counts of the tokens generated so far (one entry per distinct token).
+pub const Counts = struct {
+    map: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+
+    pub fn add(c: *Counts, alloc: std.mem.Allocator, id: u32) !void {
+        const g = try c.map.getOrPut(alloc, id);
+        if (!g.found_existing) g.value_ptr.* = 0;
+        g.value_ptr.* += 1;
+    }
+
+    pub fn deinit(c: *Counts, alloc: std.mem.Allocator) void {
+        c.map.deinit(alloc);
+    }
+};
+
+fn penalise(logit: f32, count: u32, p: SampleParams) f32 {
+    if (!std.math.isFinite(logit)) return logit;
+    var v = logit;
+    if (p.presence_penalty != 0) v -= p.presence_penalty;
+    if (p.frequency_penalty != 0) v -= p.frequency_penalty * @as(f32, @floatFromInt(count));
+    const rp = p.repetition_penalty;
+    if (rp != 1.0 and rp > 0) v = if (v >= 0) v / rp else v * rp;
+    return v;
+}
+
+/// Apply the penalties in place, only to the seen tokens (no full-vocabulary pass).
+pub fn applyPenalty(logits: []f32, p: SampleParams, counts: *const Counts) void {
+    if (!p.hasPenalties()) return;
+    var it = counts.map.iterator();
+    while (it.next()) |e| {
+        const id = e.key_ptr.*;
+        if (id < logits.len) logits[id] = penalise(logits[id], e.value_ptr.*, p);
+    }
+}
+
+/// applyPenalty for a compact (restricted-output) logit row: ids[i] is row i's token id.
+pub fn applyPenaltyIds(logits: []f32, ids: []const u32, p: SampleParams, counts: *const Counts) void {
+    if (!p.hasPenalties()) return;
+    var it = counts.map.iterator();
+    while (it.next()) |e| {
+        const j = std.sort.binarySearch(u32, ids, e.key_ptr.*, struct {
+            fn order(key: u32, value: u32) std.math.Order {
+                return std.math.order(key, value);
+            }
+        }.order);
+        if (j) |jj| {
+            if (ids[jj] == e.key_ptr.*) logits[jj] = penalise(logits[jj], e.value_ptr.*, p);
+        }
+    }
+}
 
 /// Structural greedy argmax (zero expf/softmax/sort overhead). NaN never wins; the first
 /// of equal maxima does; all -inf/NaN gives 0.
@@ -17,6 +114,19 @@ pub fn argmax(logits: []const f32) u32 {
 }
 
 pub fn sample(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, rnd: std.Random) !u32 {
+    return sampleC(alloc, logits, params, null, rnd);
+}
+
+/// sample with the reply's token counts: penalties applied to a copy, only when set.
+pub fn sampleC(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, counts: ?*const Counts, rnd: std.Random) !u32 {
+    if (counts == null or !params.hasPenalties()) return sampleInner(alloc, logits, params, rnd);
+    const buf = try alloc.dupe(f32, logits);
+    defer alloc.free(buf);
+    applyPenalty(buf, params, counts.?);
+    return sampleInner(alloc, buf, params, rnd);
+}
+
+fn sampleInner(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, rnd: std.Random) !u32 {
     if (logits.len == 0) return error.EmptyLogits;
     if (params.temperature <= 0.0) return argmax(logits);
 
@@ -169,6 +279,25 @@ fn insert(cands: *std.ArrayList(Candidate), k: u32, min_logit: f32, v: f32, i: u
 /// Verify a point-mass proposal. Partition the target distribution into the
 /// proposed token and its complement, using a single uniform draw.
 pub fn verify(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, proposal: ?u32, rnd: std.Random) !u32 {
+    return verifyC(alloc, logits, params, null, proposal, rnd);
+}
+
+/// verify with the reply's token counts: penalties applied to a copy, only when set.
+pub fn verifyC(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, counts: ?*const Counts, proposal: ?u32, rnd: std.Random) !u32 {
+    if (counts == null or !params.hasPenalties()) return verifyInner(alloc, logits, params, proposal, rnd);
+    const buf = try alloc.dupe(f32, logits);
+    defer alloc.free(buf);
+    applyPenalty(buf, params, counts.?);
+    return verifyInner(alloc, buf, params, proposal, rnd);
+}
+
+/// verify with counts and a compact (restricted-output) row: ids[i] maps row i to a token id.
+pub fn verifyIds(alloc: std.mem.Allocator, logits: []f32, ids: []const u32, params: SampleParams, counts: ?*const Counts, proposal: ?u32, rnd: std.Random) !u32 {
+    if (counts != null and params.hasPenalties()) applyPenaltyIds(logits, ids, params, counts.?);
+    return verifyInner(alloc, logits, params, proposal, rnd);
+}
+
+fn verifyInner(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, proposal: ?u32, rnd: std.Random) !u32 {
     if (logits.len == 0) return error.EmptyLogits;
     if (proposal == null or params.temperature <= 0.0) return sample(alloc, logits, params, rnd);
 
@@ -195,6 +324,53 @@ pub fn verify(alloc: std.mem.Allocator, logits: []const f32, params: SampleParam
         if (r < 0) return c.id;
     }
     return fallback;
+}
+
+test "penalties: presence once, frequency per count, repetition multiplicative" {
+    const a = std.testing.allocator;
+    var c: Counts = .{};
+    defer c.deinit(a);
+    try c.add(a, 0);
+    try c.add(a, 0);
+    try c.add(a, 1);
+    var lg = [_]f32{ 4, -2, 10 };
+    applyPenalty(&lg, .{ .presence_penalty = 1.5, .frequency_penalty = 0.25 }, &c);
+    try std.testing.expectEqual(@as(f32, 4 - 1.5 - 0.5), lg[0]);
+    try std.testing.expectEqual(@as(f32, -2 - 1.5 - 0.25), lg[1]);
+    try std.testing.expectEqual(@as(f32, 10), lg[2]);
+    var lg2 = [_]f32{ 4, -2, 10 };
+    applyPenalty(&lg2, .{ .repetition_penalty = 2.0, .presence_penalty = 0 }, &c);
+    try std.testing.expectEqual(@as(f32, 2), lg2[0]);
+    try std.testing.expectEqual(@as(f32, -4), lg2[1]);
+    // greedy: a strong presence penalty dethrones the seen token
+    var prng = std.Random.DefaultPrng.init(7);
+    var counts: Counts = .{};
+    defer counts.deinit(a);
+    try counts.add(a, 0);
+    try std.testing.expectEqual(@as(u32, 1), try sampleC(a, &.{ 5, 1 }, .{ .presence_penalty = 10 }, &counts, prng.random()));
+    // compact rows: ids map to full token ids
+    var compact = [_]f32{ 5, 1 };
+    applyPenaltyIds(&compact, &.{ 7, 9 }, .{ .presence_penalty = 2 }, &counts);
+    try std.testing.expectEqual(@as(f32, 5), compact[0]);
+    try counts.add(a, 7);
+    applyPenaltyIds(&compact, &.{ 7, 9 }, .{ .presence_penalty = 2 }, &counts);
+    try std.testing.expectEqual(@as(f32, 3), compact[0]);
+}
+
+test "model defaults follow Qwen guidance; explicit fields win" {
+    const on = modelDefaults(true, false);
+    try std.testing.expectEqual(@as(f32, 1.0), on.temperature);
+    try std.testing.expectEqual(@as(f32, 0.95), on.top_p);
+    try std.testing.expectEqual(@as(u32, 20), on.top_k);
+    try std.testing.expectEqual(@as(f32, 1.5), on.presence_penalty);
+    try std.testing.expectEqual(@as(f32, 0), modelDefaults(true, true).presence_penalty);
+    const off = modelDefaults(false, false);
+    try std.testing.expectEqual(@as(f32, 0.7), off.temperature);
+    try std.testing.expectEqual(@as(f32, 0.8), off.top_p);
+    try std.testing.expectEqual(@as(f32, 1.5), off.presence_penalty);
+    const req: SampleParams = .{ .temperature = 0, .given = SampleParams.given_temperature };
+    try std.testing.expectEqual(@as(f32, 0), effective(req, true, false).temperature);
+    try std.testing.expectEqual(@as(f32, 0.95), effective(req, true, false).top_p);
 }
 
 test "Sampler: greedy argmax and top-p/min-p sampling" {
@@ -251,7 +427,7 @@ test "compact sampling matches full masked sampling with the same seed" {
     var masked: [13]f32 = @splat(-std.math.inf(f32));
     for (ids, compact) |id, logit| masked[id] = logit;
     for ([_]SampleParams{
-        .{},
+        .{ .temperature = 0 },
         .{ .temperature = 0.7, .top_p = 1 },
         .{ .temperature = 0.7, .top_p = 0.8 },
         .{ .temperature = 0.7, .top_p = 1, .min_p = 0.35 },
@@ -278,7 +454,7 @@ test "top-k selection without a full sort keeps the same candidates and weights"
     for ([_]u32{ 1, 20, 300 }) |k| {
         var fast: std.ArrayList(Candidate) = .empty;
         defer fast.deinit(a);
-        const pa = SampleParams{ .temperature = 0.8, .top_p = 0.9, .top_k = k };
+        const pa = SampleParams{ .temperature = 0.8, .top_p = 0.9, .top_k = k, .presence_penalty = 0 };
         const sa = try weights(a, logits, pa, &fast);
         var slow_k: std.ArrayList(Candidate) = .empty;
         defer slow_k.deinit(a);
@@ -316,7 +492,7 @@ test "top_p without top_k keeps the same tokens and mass as sorting the whole vo
     defer alloc.free(logits);
     for (0..20) |round| {
         for (logits) |*v| v.* = prng.random().floatNorm(f32) * @as(f32, @floatFromInt(1 + round % 5));
-        const p: SampleParams = .{ .temperature = 0.8, .top_p = if (round % 2 == 0) 0.9 else 0.995 };
+        const p: SampleParams = .{ .temperature = 0.8, .top_p = if (round % 2 == 0) 0.9 else 0.995, .top_k = 0, .presence_penalty = 0 };
         var fast: std.ArrayList(Candidate) = .empty;
         defer fast.deinit(alloc);
         var full: std.ArrayList(Candidate) = .empty;
@@ -371,7 +547,7 @@ test "the nucleus from the band is the one from the best 1024, weights and all" 
     for (0..200) |round| {
         for (xs) |*v| v.* = if (r.uintLessThan(u8, 9) == 0) @floatFromInt(r.uintLessThan(u8, 3)) else r.floatNorm(f32) * 2;
         for (0..1 + round % 20) |_| xs[r.uintLessThan(usize, xs.len)] = 6 + r.float(f32) * 10 * @as(f32, @floatFromInt(round % 3));
-        const p: SampleParams = .{ .temperature = 0.3 + r.float(f32) * 1.2, .top_p = 0.5 + r.float(f32) * 0.49, .min_p = if (round % 4 == 0) 0.01 else 0 };
+        const p: SampleParams = .{ .temperature = 0.3 + r.float(f32) * 1.2, .top_p = 0.5 + r.float(f32) * 0.49, .min_p = if (round % 4 == 0) 0.01 else 0, .top_k = 0, .presence_penalty = 0 };
         var got: std.ArrayList(Candidate) = .empty;
         defer got.deinit(a);
         const mg = try weights(a, xs, p, &got);

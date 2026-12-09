@@ -272,6 +272,9 @@ pub const Chat = struct {
             .temp => |v| k.params.temperature = v,
             .top_p => |v| k.params.top_p = v,
             .top_k => |v| k.params.top_k = v,
+            .presence => |v| k.params.presence_penalty = v,
+            .frequency => |v| k.params.frequency_penalty = v,
+            .repetition => |v| k.params.repetition_penalty = v,
             .seed => |v| {
                 k.seed.* = v;
                 if (v == null and c.eng == .local) {
@@ -332,7 +335,7 @@ pub const Chat = struct {
             .model => try c.model(),
             .history => |arg| try saved.history(c, arg),
         }
-        const setting = cmd == .temp or cmd == .top_p or cmd == .top_k or cmd == .seed or (cmd == .max and cmd.max != null) or (cmd == .think and cmd.think != null);
+        const setting = cmd == .temp or cmd == .top_p or cmd == .top_k or cmd == .presence or cmd == .frequency or cmd == .repetition or cmd == .seed or (cmd == .max and cmd.max != null) or (cmd == .think and cmd.think != null);
         if (setting and !c.quiet)
             try c.note("ok", .{});
         return true;
@@ -367,8 +370,8 @@ pub const Chat = struct {
         var mb: [24]u8 = undefined;
         var tb: [24]u8 = undefined;
         const max = if (k.max.* == 0) "auto" else std.fmt.bufPrint(&mb, "{d}", .{k.max.*}) catch "?";
-        try c.note("sampling: temp {d:.2}, top_p {d:.2}, top_k {d}, seed {s}, max {s}, thinking {s}", .{
-            p.temperature, p.top_p, p.top_k, seed, max, think_level.name(&tb, c.convo.think),
+        try c.note("sampling: temp {d:.2}, top_p {d:.2}, top_k {d}, presence {d:.2}, frequency {d:.2}, repetition {d:.2}, seed {s}, max {s}, thinking {s}", .{
+            p.temperature, p.top_p, p.top_k, p.presence_penalty, p.frequency_penalty, p.repetition_penalty, seed, max, think_level.name(&tb, c.convo.think),
         });
     }
 

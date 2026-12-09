@@ -77,6 +77,8 @@ pub const Remote = struct {
         const last = convo.last();
         const think = think_level.budget(convo.think, if (last) |m| m.content else "") orelse 0;
         try w.print("{{\"stream\":true,{s}\"stream_options\":{{\"include_usage\":true}},\"temperature\":{d},\"top_p\":{d},\"min_p\":{d},\"top_k\":{d},\"max_tokens\":{d},", .{ if (r.tools) "\"zinc_tools\":true," else "", r.params.temperature, r.params.top_p, r.params.min_p, r.params.top_k, r.answer() + think });
+        try w.print("{{\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"temperature\":{d},\"top_p\":{d},\"min_p\":{d},\"top_k\":{d},\"presence_penalty\":{d},\"frequency_penalty\":{d},\"repetition_penalty\":{d},\"max_tokens\":{d},", .{ r.params.temperature, r.params.top_p, r.params.min_p, r.params.top_k, r.params.presence_penalty, r.params.frequency_penalty, r.params.repetition_penalty, r.answer() + think });
+
         if (r.seed) |s| try w.print("\"seed\":{d},", .{@as(i64, @bitCast(s))});
         try w.writeAll(std.mem.trimStart(u8, c[1..], " \n"));
         return out.toOwnedSlice();
@@ -240,6 +242,7 @@ test "the request carries the settings and the conversation" {
     try c.add(.{ .role = .user, .content = "hi" });
     var r: Remote = .{ .gpa = gpa, .port = 1, .seed = 7, .max_tokens = 99 };
     r.params.top_k = 5;
+    r.params.presence_penalty = 1.5;
     const b = try r.body(a, &c);
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, b, .{});
     try std.testing.expect(v.object.get("stream").?.bool);
@@ -253,6 +256,7 @@ test "the request carries the settings and the conversation" {
     try std.testing.expectEqual(@as(i64, 300), v2.object.get("thinking_budget").?.integer);
     try std.testing.expectEqual(@as(i64, 7), v.object.get("seed").?.integer);
     try std.testing.expectEqual(@as(i64, 5), v.object.get("top_k").?.integer);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), v.object.get("presence_penalty").?.float, 1e-9);
     try std.testing.expectEqualStrings("hi", v.object.get("messages").?.array.items[0].object.get("content").?.string);
     try std.testing.expectEqualStrings("Bad", errorText(a, "{\"error\":{\"message\":\"Bad\"}}").?);
     // the opt-in is on by default and off once the context proved too small for it

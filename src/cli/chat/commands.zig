@@ -12,6 +12,9 @@ pub const Cmd = union(enum) {
     temp: f32,
     top_p: f32,
     top_k: u32,
+    presence: f32,
+    frequency: f32,
+    repetition: f32,
     seed: ?u64, // null: fresh randomness every reply
     max: ?usize,
     image: []const u8,
@@ -32,9 +35,10 @@ pub const Cmd = union(enum) {
 };
 
 pub const names = [_][]const u8{
-    "/help",  "/clear",    "/system", "/think", "/temp",  "/top_p", "/top_k", "/seed",    "/max",
-    "/image", "/save",     "/load",   "/stats", "/retry", "/undo",  "/model", "/history", "/exit",
-    "/quit",  "/continue", "/now",
+    "/help",     "/clear",     "/system",     "/think",   "/temp", "/top_p", "/top_k",
+    "/presence", "/frequency", "/repetition", "/image",   "/save", "/load",  "/stats",
+    "/retry",    "/undo",      "/model",      "/history", "/exit", "/seed",  "/max",
+    "/quit",     "/continue",  "/now",
 };
 
 pub const help =
@@ -45,6 +49,8 @@ pub const help =
     \\                        medium 2K, high 8K, xhigh 32K; auto: by the message)
     \\  /think show|hide      the thinking as it streams, or one summary line
     \\  /temp <t>  /top_p <p>  /top_k <k>   sampling (temp 0: greedy)
+    \\  /presence <p>  /frequency <p>  /repetition <r>   anti-repetition penalties
+    \\                        (presence/frequency -2..2, repetition 0..2, 1: off)
     \\  /seed <n>|random      seed each reply (random: fresh entropy)
     \\  /max <tokens>|auto    answer length limit (auto: 32K or more, as the context allows)
     \\  /continue             carry on with a reply cut at /max (or type: continue)
@@ -88,6 +94,9 @@ pub fn parse(line: []const u8) ?Cmd {
     if (eq(name, "temp")) return .{ .temp = num(f32, arg, 0, 5) orelse return .{ .bad = "/temp <0..5>" } };
     if (eq(name, "top_p")) return .{ .top_p = num(f32, arg, 0, 1) orelse return .{ .bad = "/top_p <0..1>" } };
     if (eq(name, "top_k")) return .{ .top_k = num(u32, arg, 0, 1 << 20) orelse return .{ .bad = "/top_k <n> (0: off)" } };
+    if (eq(name, "presence")) return .{ .presence = num(f32, arg, -2, 2) orelse return .{ .bad = "/presence <-2..2>" } };
+    if (eq(name, "frequency")) return .{ .frequency = num(f32, arg, -2, 2) orelse return .{ .bad = "/frequency <-2..2>" } };
+    if (eq(name, "repetition")) return .{ .repetition = num(f32, arg, 0, 2) orelse return .{ .bad = "/repetition <0..2> (1: off)" } };
     if (eq(name, "seed")) {
         if (eq(arg, "random") or eq(arg, "off")) return .{ .seed = null };
         return .{ .seed = num(u64, arg, 0, std.math.maxInt(u64)) orelse return .{ .bad = "/seed <n>|random" } };

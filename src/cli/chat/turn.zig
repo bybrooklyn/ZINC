@@ -13,6 +13,7 @@ const text = @import("text.zig");
 const shutdown = @import("../../sys/shutdown.zig");
 const think_level = @import("../../tok/think_level.zig");
 const think_budget = @import("../../engine/think_budget.zig");
+const repeat_guard = @import("../../tok/repeat_guard.zig");
 
 /// Where the reply goes as it arrives.
 pub const Sink = struct {
@@ -149,6 +150,15 @@ pub const Engine = struct {
         const images = try e.expandImages(arena, &ids, p.images);
         const last = convo.last();
         const cap = if (p.effort == .off) null else think_level.budget(convo.think, if (last) |m| m.content else "");
+        // thinking off: Qwen's non-thinking defaults (temp 0.7, top_p 0.8)
+        if (p.effort == .off) {
+            const d = sampler.modelDefaults(false, false);
+            const g = e.params.given;
+            if (g & sampler.SampleParams.given_temperature == 0) e.params.temperature = d.temperature;
+            if (g & sampler.SampleParams.given_top_p == 0) e.params.top_p = d.top_p;
+            if (g & sampler.SampleParams.given_top_k == 0) e.params.top_k = d.top_k;
+        }
+        if (e.params.given & sampler.SampleParams.given_presence == 0 and p.effort != .off) e.params.presence_penalty = 1.5;
         return e.run(arena, ids, images, cap, p.effort != .off, sink);
     }
 
@@ -240,6 +250,7 @@ pub const Engine = struct {
         };
         g.out.shrinkRetainingCapacity(text.completePrefix(g.out.items).len);
         g.think.shrinkRetainingCapacity(text.completePrefix(g.think.items).len);
+        if (s.looping) try g.out.appendSlice(e.gpa, repeat_guard.loop_note);
         return .{ .text = try g.out.toOwnedSlice(e.gpa), .reasoning = try g.think.toOwnedSlice(e.gpa), .stats = e.last };
     }
 

@@ -11,6 +11,7 @@ const tool = @import("tool.zig");
 const approvals = @import("approvals.zig");
 const settings = @import("settings.zig");
 const prefetch = @import("prefetch.zig");
+const repeat_guard = @import("../tok/repeat_guard.zig");
 const Value = std.json.Value;
 
 pub const Event = union(enum) {
@@ -365,6 +366,11 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     const sink = tee.sink();
     var steps: std.ArrayList(Step) = .empty;
     try steps.appendSlice(a, o.steps);
+    // doom-loop guard: the same failing call (name + arguments) three steps in a row
+    var doom_name: []const u8 = "";
+    var doom_args: []const u8 = "";
+    var doom_streak: usize = 0;
+    var doom_warned: bool = false;
     var gens: std.ArrayList(Gen) = .empty;
     var ids: []const u32 = turn.prompt;
     var n: usize = 0;
@@ -468,6 +474,24 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             try steps.append(a, step);
             try sink.send(.{ .step = step });
             try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+            const doom = !s.step.ok and std.mem.eql(u8, p.name, doom_name) and std.mem.eql(u8, p.arguments, doom_args);
+            if (doom) doom_streak += 1 else {
+                doom_name = p.name;
+                doom_args = p.arguments;
+                doom_streak = @intFromBool(!s.step.ok);
+            }
+            if (doom_streak >= 3 and !doom_warned) {
+                doom_warned = true;
+                try sink.send(.{ .zinc = try std.fmt.allocPrint(a, "{{\"type\":\"doom_loop\",\"name\":\"{s}\"}}", .{p.name}) });
+                try tee.content.appendSlice(a, repeat_guard.doom_note);
+                try out.send(.{ .content = repeat_guard.doom_note });
+                o.ids = history;
+                o.content = tee.content.items;
+                o.reasoning = tee.reasoning.items;
+                o.steps = steps.items;
+                o.gens = gens.items;
+                return;
+            }
             try segs.append(a, .{ .text = s.text, .special = false });
             try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
         }

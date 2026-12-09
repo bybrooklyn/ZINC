@@ -26,7 +26,7 @@ pub const usage_text =
     \\usage: zn chat [--local] [--model DIR] [--experts FILE|none] [--gpu auto|off|N] [--threads N]
     \\               [--ctx N] [--kv-nvfp4-after N|never]
     \\               [--mtp FILE [--spec N]] [--system TEXT] [--think auto|off|low|medium|high|xhigh|N]
-    \\               [--temp T] [--top-p P] [--top-k K] [--seed N] [--max-tokens N]
+    \\               [--temp T] [--top-p P] [--top-k K] [--presence P] [--frequency P] [--repetition R] [--seed N] [--max-tokens N]
     \\               [--prompt TEXT [--image FILE]] [--show-thinking] [--no-color] [--ascii-only] [--verbose]
     \\               [--resume [ID]]
     \\  With --prompt, or with stdin piped, it prints one reply and exits (piped stdin is
@@ -53,6 +53,9 @@ const Opts = struct {
     temp: ?[]const u8 = null,
     top_p: ?[]const u8 = null,
     top_k: ?[]const u8 = null,
+    presence: ?[]const u8 = null,
+    frequency: ?[]const u8 = null,
+    repetition: ?[]const u8 = null,
     seed: ?[]const u8 = null,
     max: ?[]const u8 = null,
     show_thinking: bool = false,
@@ -97,9 +100,10 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
         i += 1;
         const v = args[i];
         const strs = .{
-            .{ "--model", "dir" },   .{ "--experts", "experts" }, .{ "--mtp", "mtp" },     .{ "--prompt", "prompt" },
-            .{ "--image", "image" }, .{ "--system", "system" },   .{ "--think", "think" }, .{ "--temp", "temp" },
-            .{ "--top-p", "top_p" }, .{ "--top-k", "top_k" },     .{ "--seed", "seed" },   .{ "--max-tokens", "max" },
+            .{ "--model", "dir" },             .{ "--experts", "experts" }, .{ "--mtp", "mtp" },           .{ "--prompt", "prompt" },
+            .{ "--image", "image" },           .{ "--system", "system" },   .{ "--think", "think" },       .{ "--temp", "temp" },
+            .{ "--top-p", "top_p" },           .{ "--top-k", "top_k" },     .{ "--presence", "presence" }, .{ "--frequency", "frequency" },
+            .{ "--repetition", "repetition" }, .{ "--seed", "seed" },       .{ "--max-tokens", "max" },
         };
         inline for (strs) |f| if (std.mem.eql(u8, a, f[0])) {
             @field(o, f[1]) = v;
@@ -291,7 +295,7 @@ const Ctx = struct {
     /// Flags' settings, then one reply or the interactive session.
     fn drive(x: Ctx, c: *repl.Chat) !u8 {
         // settings from flags go through the same parser as the slash commands
-        const pairs = .{ .{ "system", x.o.system }, .{ "think", x.o.think }, .{ "temp", x.o.temp }, .{ "top_p", x.o.top_p }, .{ "top_k", x.o.top_k }, .{ "seed", x.o.seed }, .{ "max", x.o.max } };
+        const pairs = .{ .{ "system", x.o.system }, .{ "think", x.o.think }, .{ "temp", x.o.temp }, .{ "top_p", x.o.top_p }, .{ "top_k", x.o.top_k }, .{ "presence", x.o.presence }, .{ "frequency", x.o.frequency }, .{ "repetition", x.o.repetition }, .{ "seed", x.o.seed }, .{ "max", x.o.max } };
         c.quiet = true;
         inline for (pairs) |p| if (p[1]) |v| {
             const cmd = cmds.parse(try std.fmt.allocPrint(x.arena, "/{s} {s}", .{ p[0], v })).?;

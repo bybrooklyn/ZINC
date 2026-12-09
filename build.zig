@@ -91,6 +91,19 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     b.step("run", "Run zn").dependOn(&run_cmd.step);
 
+    const coherence = b.addExecutable(.{
+        .name = "coherence",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/coherence.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const coherence_cmd = b.addRunArtifact(coherence);
+    coherence_cmd.step.dependOn(b.getInstallStep());
+    coherence_cmd.addPassthruArgs();
+    b.step("run-coherence", "Offline coherence check against a running zn serve").dependOn(&coherence_cmd.step);
+
     const preflight_cmd = b.addRunArtifact(exe);
     preflight_cmd.step.dependOn(b.getInstallStep());
     preflight_cmd.addArg("preflight");
