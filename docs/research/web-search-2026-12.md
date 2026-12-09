@@ -164,6 +164,67 @@ service: `onlyMainContent` (on by default), include and exclude tags, markdown o
 Not adopted: embedding rerankers (no second model in RAM), JavaScript rendering, a page cache
 across turns.
 
+## Rate limits: how Unsloth Studio and ddgs get through (read 2026-12-08)
+
+Source read, ideas only. Unsloth Studio is AGPL-3.0 and ddgs is MIT; no code was copied.
+
+**Unsloth Studio**
+- Its web search is `_web_search` in
+  [studio/backend/core/inference/tools.py](https://github.com/unslothai/unsloth/blob/main/studio/backend/core/inference/tools.py),
+  with `ddgs==9.14.4` pinned in `pyproject.toml`.
+- It does not batch or pace queries itself. It asks ddgs for engine tiers: first
+  `wikipedia, brave, duckduckgo, mojeek, startpage`, then `grokipedia, google, yahoo` only if
+  the first tier found nothing beyond Wikipedia. Engines in neither tier are never contacted.
+- Each engine's connect time is capped at 10 s, because one blocked engine used to spend the
+  whole tool budget before tier 2 ran (their #15143). Results from slower engines that arrive
+  after the first answer are kept.
+- After text searches fail, image lookups pause for 120 s so they do not add to the rate
+  limiting. ddgs's "No results found" exception is reported as an empty search, not an error.
+- Rate limits get their own message: "the search engines are rate limiting this machine.
+  Wait a minute before searching again, or read a known page directly."
+- It patches ddgs's Yahoo parser for a page layout ddgs read as empty.
+
+**ddgs** ([deedy5/ddgs](https://github.com/deedy5/ddgs), `ddgs/ddgs.py`, `base.py`,
+`http_client.py`, `engines/*.py`)
+- It is a metasearch library. One query runs on several engines at once, in batches of
+  min(providers, max_results/10 + 1). It stops as soon as it has enough results, and only one
+  engine per upstream provider is used (its DuckDuckGo engine counts as "bing").
+- Engine order is shuffled on every call, with Wikipedia (priority 2) first.
+- What gets it past bot checks is mostly its HTTP client: `primp` with
+  `impersonate="random"` and `impersonate_os="random"`. That copies a browser's TLS and
+  HTTP/2 fingerprint and headers. There is no sleep, no backoff and no per-host pacing in ddgs.
+- Its DuckDuckGo engine POSTs the html form (`q`, `b`, `l`, `df`) to html.duckduckgo.com.
+- Its Wikipedia engine calls `opensearch` (one title), then the extract API for that article.
+  Brave, Mojeek and Startpage are scraped from their HTML pages.
+
+**What this machine got on 2026-12-08 (one request each, generic User-Agent)**
+- DuckDuckGo html: the 202 bot page all afternoon. About five hours after the first block it
+  answered again (200, 10 results).
+- Wikipedia's opensearch API: answered.
+- Mojeek: a "Captcha" page.
+- Brave's HTML search: answered, but the markup is Svelte with hashed class names, and links go
+  through /go/ redirects. Brave's own API has a free tier, and zn already supports it.
+- Public SearXNG: none of 13 well-rated instances from searx.space answered a JSON request.
+  Seven returned 429 Too Many Requests, and six a bot check (Anubis, "browser verification
+  required") or 403. searx.space lists uptime and search success but not whether JSON is enabled.
+
+**What zn takes**
+- **A chain, not a retry.** Engines in order: the owner's backend (search.json), DuckDuckGo
+  html, DuckDuckGo lite, public SearXNG instances, Wikipedia. A refusal moves to the next engine
+  at once, and the refusing host rests 30 s, doubling to 10 min.
+- **Pacing per host, for the whole process.** Two requests to one host are at least 2 s apart
+  (DuckDuckGo), 10 s (a public instance) or 1 s (Wikipedia). A reply's parallel searches queue
+  for their turns rather than arriving together. A turn more than 10 s off skips the host.
+- **Public instances are a fallback.** The list comes from searx.space at most daily, cached,
+  and kept to clear-web https instances with search success >= 90 % and weekly uptime >= 95 %.
+  At most two are tried per search, in random order, under an honest User-Agent. One that
+  refuses or answers with a page instead of JSON is skipped for a day, recorded in the cache.
+  Given the measurement above, expect this tier to help rarely. The owner's own instance is
+  the real fix.
+- **Not taken:** browser impersonation (zn's HTTP client sends its own TLS and a plain,
+  honest User-Agent), scraping Brave, Mojeek or Startpage HTML (fragile, and they block or
+  sell an API), and Google or Yahoo.
+
 ## Verified
 
 - DDG `df=`: **unverified.** On 2026-12-08 an unfiltered query returned 200 with 10 hits.

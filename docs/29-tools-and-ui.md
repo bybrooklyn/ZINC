@@ -34,8 +34,13 @@ Names the model sees (JSON schema args), executed by zn:
   was left out. The same query again in a turn answers with its earlier numbers, no request.
   A query with "newest", "latest", "recent", "today", "this week"… gets the current year added
   (when it names none) and, without a `recency`, the past month (any date if that finds
-  nothing); the result says so. DuckDuckGo's 202/anomaly page: asked once more after 1.5 s,
-  then its lite page; still refused reads "refused (too many searches)".
+  nothing); the result says so. Engines in turn (src/tools/chain.zig): the search.json backend,
+  DuckDuckGo html, DuckDuckGo lite, public SearXNG instances, Wikipedia (opensearch); a refusal
+  (202/403/429/503, a bot or captcha page) moves on at once and the host rests 30 s, doubling
+  to 10 min. Every host is paced process-wide (pacer.zig: DuckDuckGo 2 s, a public instance
+  10 s, Wikipedia 1 s apart), so a reply's parallel searches take turns; a turn more than 10 s
+  off skips the host. The result names the engine and what was skipped. None answering: "No
+  search engine answered (reasons)".
 - `fetch_url {url, query?, section?}`: the page's main text (src/tools/reader.zig: title, date and
   canonical URL from meta/JSON-LD/<time>; the one big <article>, else <main>, else <body>; nav,
   footer, aside, forms, hidden nodes, Readability-style chrome class names and link-heavy blocks
@@ -57,8 +62,13 @@ Names the model sees (JSON schema args), executed by zn:
   `{"backend":"searxng","url":"http://host:8888"}` (needs `format: json` enabled in SearXNG's
   settings.yml; this one URL may be on the LAN or Tailscale, no redirects followed),
   `{"backend":"brave","key":"…"}` or `{"backend":"tavily","key":"…"}` (`url` overrides the
-  endpoint; the key goes only there, no redirects). A failing backend falls back to DuckDuckGo
-  and the result says so.
+  endpoint; the key goes only there, no redirects). A failing backend falls back to the keyless
+  engines and the result says so. `"public": false` turns the public SearXNG tier off. That
+  tier's list comes from searx.space at most daily into `<data>/cache/searx-public.json`
+  (clear-web https, search success >= 90 %, weekly uptime >= 95 %); at most two instances a
+  search, User-Agent `Zinc/1.0 (local assistant; …)`, and one that refuses or answers with a
+  page instead of JSON is skipped for a day. Most public instances refuse JSON to non-browsers
+  (none of 13 on 2026-12-08), so the owner's own instance is the reliable path.
 - `run_code {language: "python"|"bash", code}`: bubblewrap, no network, workspace
   `~/.zinc/workspaces/<conversation>/` read-write, rest of the system read-only or absent,
   CPU/RAM/time limits; returns stdout/stderr/exit code and new files. Per process: prlimit
