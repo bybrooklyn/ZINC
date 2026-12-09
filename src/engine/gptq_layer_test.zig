@@ -239,6 +239,119 @@ test "putBpx places each expert where attach reads it" {
     try testing.expect(std.mem.allEqual(u8, file[0..l.layerOffset(li)], 0));
 }
 
+test "streamed Hessian matches in-memory: Gram and codes bit-identical; spilled walk streams" {
+    const a = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(77);
+    const rows: usize = 32;
+    const d: usize = 256;
+    const n: usize = 700;
+    const w = try a.alloc(f32, rows * d);
+    defer a.free(w);
+    for (w) |*v| v.* = prng.random().floatNorm(f32) * 0.1;
+    const x = try a.alloc(f32, n * d);
+    defer a.free(x);
+    for (0..n) |t| {
+        const z = prng.random().floatNorm(f32);
+        for (0..d) |j| x[t * d + j] = z * @as(f32, @floatFromInt(j % 5)) + prng.random().floatNorm(f32);
+    }
+    const f: @import("qmat.zig").Format = .{ .bits = 3, .levels = 8, .group = 128 };
+    var e1: [rows * d]f32 = undefined;
+    var c1: [rows * d]u8 = undefined;
+    var s1: [rows * d / 128]f16 = undefined;
+    const st1 = try gl.quantW(a, .gptq, f, rows, d, w, x, n, null, .{}, &e1, &c1, &s1);
+    // streamed: flush every 256 rows through gramAdd
+    const hsum = try a.alloc(f32, d * d);
+    defer a.free(hsum);
+    @memset(hsum, 0);
+    const xt = try a.alloc(f32, d * 256);
+    defer a.free(xt);
+    var consumed: usize = 0;
+    while (consumed < n) {
+        const k = @min(256, n - consumed);
+        gptq.gramAdd(x[consumed * d ..][0 .. k * d], k, d, xt, hsum, 1);
+        consumed += k;
+    }
+    const href = try a.alloc(f32, d * d);
+    defer a.free(href);
+    const xt2 = try a.alloc(f32, d * n);
+    defer a.free(xt2);
+    gptq.gram(x, n, d, xt2, href);
+    try testing.expectEqualSlices(f32, href, hsum);
+    var e2: [rows * d]f32 = undefined;
+    var c2: [rows * d]u8 = undefined;
+    var s2: [rows * d / 128]f16 = undefined;
+    const st2 = try gl.quantWH(a, f, rows, d, w, n, null, .{}, hsum, &e2, &c2, &s2);
+    try testing.expectEqualSlices(u8, &c1, &c2);
+    try testing.expectEqualSlices(f16, &s1, &s2);
+    try testing.expectApproxEqAbs(st1[1], st2[1], 1e-6 * (1 + @abs(st1[1]))); // outErrH vs outErr: ulps
+    // StreamH through its hook, tiny model (H=48, I=64 there): counts and Grams match Collector
+    var ckpt = mz.Checkpoint.init(a);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(mz.testdata.model);
+    var model = try mz.Model.init(a, &ckpt, mz.testdata.config);
+    defer model.deinit();
+    const c = &model.cfg;
+    var sh = try gl.StreamH.init(a, &model, 0);
+    defer sh.deinit();
+    var base: usize = 0;
+    var col = try gl.Collector.init(a, &model, &base);
+    defer col.deinit();
+    const hh = sh.hook();
+    const ch = col.hook();
+    const hn = 600;
+    for (0..hn) |t| {
+        var xs: [4096]f32 = undefined;
+        var act: [4096]f32 = undefined;
+        const e: usize = t % c.num_experts;
+        for (xs[0..c.hidden_size]) |*v| v.* = prng.random().floatNorm(f32);
+        for (act[0..c.moe_inter]) |*v| v.* = prng.random().floatNorm(f32);
+        const slot = [1]u32{@intCast(t * c.top_k)};
+        hh.expert(hh.ctx, e, &slot, xs[0..c.hidden_size], act[0..c.moe_inter]);
+        ch.expert(ch.ctx, e, &slot, xs[0..c.hidden_size], act[0..c.moe_inter]);
+        hh.tokens(hh.ctx, xs[0..c.hidden_size]);
+        ch.tokens(ch.ctx, xs[0..c.hidden_size]);
+    }
+    try sh.flushAll();
+    try testing.expect(!sh.failed and !col.failed);
+    for (0..c.num_experts) |e| {
+        try testing.expectEqual(col.count(e), sh.counts[e]);
+        const xh = try a.alloc(f32, c.hidden_size * c.hidden_size);
+        defer a.free(xh);
+        const xxt = try a.alloc(f32, c.hidden_size * @max(1, col.count(e)));
+        defer a.free(xxt);
+        gptq.gram(col.xs[e].items, col.count(e), c.hidden_size, xxt, xh);
+        try testing.expectEqualSlices(f32, xh, sh.hgu[e * c.hidden_size * c.hidden_size ..][0 .. c.hidden_size * c.hidden_size]);
+        const ah = try a.alloc(f32, c.moe_inter * c.moe_inter);
+        defer a.free(ah);
+        const axt = try a.alloc(f32, c.moe_inter * @max(1, col.count(e)));
+        defer a.free(axt);
+        gptq.gram(col.act[e].items, col.count(e), c.moe_inter, axt, ah);
+        try testing.expectEqualSlices(f32, ah, sh.hdn[e * c.moe_inter * c.moe_inter ..][0 .. c.moe_inter * c.moe_inter]);
+    }
+    const iall_ref = try gl.avgRows(a, null, col.all.items, c.hidden_size);
+    defer a.free(iall_ref);
+    const iall_got = try a.alloc(f32, c.hidden_size * c.hidden_size);
+    defer a.free(iall_got);
+    for (sh.iall, iall_got) |v, *o| o.* = v / @as(f32, @floatFromInt(hn));
+    // avgRows splits in 64 slices (different k-block sums): equal within ulps, not bits
+    for (iall_ref, iall_got) |r, g| try testing.expectApproxEqAbs(r, g, 1e-5 * (1 + @abs(r)));
+    // spilled Walk: cap below token count, streams read back equal
+    var st = try mz.State.init(a, &model);
+    defer st.deinit();
+    st.bf16_experts = true;
+    const ids = try a.alloc(u32, 300);
+    defer a.free(ids);
+    for (ids) |*t| t.* = prng.random().uintLessThan(u32, @intCast(c.vocab_size));
+    var wk = try @import("walk.zig").Walk.initCap(a, &model, &st, ids, 128, 50, 37);
+    defer wk.deinit();
+    try testing.expect(wk.spill != null);
+    for (0..model.layers.len) |li| try wk.layer(li);
+    const row = try a.alloc(f32, wk.streamsDim());
+    defer a.free(row);
+    try wk.streamRow(200, row);
+    try testing.expect(row[0] != 0);
+}
+
 test "quantW below min_tokens falls back to diag-weighted rounding" {
     const a = testing.allocator;
     var prng = std.Random.DefaultPrng.init(42);

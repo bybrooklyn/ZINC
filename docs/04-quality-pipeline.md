@@ -1,6 +1,6 @@
 # 04 — Quality pipeline
 
-**Status 2026-12-07:** none of S0–S3 is built. What exists: `zn calib` (input importance), `zn quant` (fitted, importance-weighted scales), `zn kld` (KL, top-1 and perplexity against saved BF16 logits) and the fast gate, `zn gate` (below). Measured on this doc (511 positions, experts only quantized): bitplane BP3/Q4 **KL 0.108**, top-1 86.5%, ppl 6.357 vs 6.340. **The current experts fail the original gate:** KL 0.108 is over twice the 0.050 hard fail, and top-1 is under 92%. The gate reports that failure as it is, with exit code 3 (gate_failed); the thresholds were not loosened to let them pass. The only end-to-end check is still a Codex session that fixed a planted bug. The per-set figures wait for a run on the real model. Also waiting for the gate on the real model: the int8 activations of the tiled prefill GEMM, opt-in NVFP4 KV (tiny model: mean KL ~1e-3 vs BF16) and the q8g128 / q4g32 PLE row codecs of ZIR packages (docs/23). The estimates below are the plan.
+**Status 2026-12-07:** none of S0–S3 is built. What exists: `zn calib` (input importance), `zn quant` (fitted, importance-weighted scales), `zn kld` (KL, top-1 and perplexity against saved BF16 logits) and the fast gate, `zn gate` (below). Measured on this doc (511 positions, experts only quantized): bitplane BP3/Q4 **KL 0.108**, top-1 86.5%, ppl 6.357 vs 6.340. **The current experts fail the original gate:** KL 0.108 is over twice the 0.050 hard fail, and top-1 is under 92%. The gate reports that failure as it is, with exit code 3 (gate_failed); the thresholds were not loosened to let them pass. The only end-to-end check is still a Codex session that fixed a planted bug. The per-set figures wait for a run on the real model. Also waiting for the gate on the real model: the int8 activations of the tiled prefill GEMM, opt-in NVFP4 KV (tiny model: mean KL ~1e-3 vs BF16) and the q8g128 / q4g32 PLE row codecs of ZIR packages (docs/23). The estimates below are the plan. Calibration volume (128K-token balanced mix) is measured in the section below; the estimates for S2/S3 remain unbuilt.
 
 ### Running the gate
 
@@ -48,6 +48,62 @@ Expected KLD by tier, on the same corpus (estimates; measured translation-only i
 | + QAT + refit | 22 min | 0.036–0.043 | the "behaves like 4.5-bit" claim lives here |
 
 So the honest promise is: **the default run is translation, and it may well be enough.** The gate decides, not an assumption in either direction.
+
+## Calibration volume (measured 2026-12-09, real model, gate n=1, KL vs BF16)
+
+Calibrating the GPTQ+rotation experts on more balanced text keeps helping. Default is now the
+balanced mix (`calib/mix`, built by `tools/calib/mix_fetch.py` + `mix_build.py --tokens`,
+default 131072) at 128K tokens:
+
+| calibration | prose KL | code KL | math KL |
+|---|---|---|---|
+| current default (built-in text) | 0.161 | 0.041 | 0.030 |
+| full 40K-token mix corpus | 0.145 | 0.034 | 0.031 |
+| 128K tokens of the 257K-token mix | **0.127** | 0.037 | **0.019** |
+
+(source: night/RESULTS.md H2, gate tools ref caveat there applies; modelled/measured numbers
+stay separate — the table is measured, the times below are modelled from H2's 2000 s at 128K.)
+
+### Memory-bounded quantization
+
+`zn quant --gptq` (and `scripts/recal.sh`) now stream by default (`--stream DIR`,
+`--no-stream` for the old path; GPTAQ/AWQ/AutoRound/`--errors`/`--probe` still use the
+in-memory walk). Each expert's Hessian `X^T X` is accumulated in 256-row flushes during the
+layer-major walk, the walk's HC streams spill to an unlinked file past 65536 tokens, and
+each finished layer is checkpointed under DIR (a rerun resumes). 256 is `gemm`'s k-block,
+so streamed Grams and codes are bit-identical to the in-memory ones at the same token count
+(tiny-model test: streamed vs in-memory Hessians/codes equal; `--balance` with a cap keeps
+the first rows past the cap instead of evenly spaced ones, so its counts differ).
+
+Peak RAM (excluding the mmap'd model itself) is
+
+```
+65536 tok head (H*hc*4 B) + E experts * (H^2 + I^2) * 4 B Grams + H^2*4 B average
++ 8 workers * O(rows*cols) weights/codes + chunk/state scratch
+```
+
+i.e. for the real model (H=2048, I=512, E=256) about **7 GiB, independent of the token
+count** — the old in-memory form was `n*(H*hc + k*(H+I) + H)*4 B` (~29 GiB at 257K tokens,
+over the 24 GB cap). Corpus disk use grows linearly (~33 MB per 100K tokens of streams,
+per-layer checkpoints sum to the experts-file size).
+
+### Night runs: 256K and 512K tokens (exact commands)
+
+Fetch/build the bigger mix first (same sources, permissive licenses only; hashes and
+licenses land in the manifest):
+
+```
+python3 tools/calib/mix_fetch.py calib/mix-fetch --tokens 262144   # or 524288 for 512K
+python3 tools/calib/mix_build.py calib/mix-fetch ~/.zinc/models/raw/tokenizer.json calib/mix-fetch --tokens 262144
+TOKENS=262144 OUT=$HOME/.zinc/models/experts-mix256k.q4x scripts/recal.sh
+TOKENS=524288 OUT=$HOME/.zinc/models/experts-mix512k.q4x scripts/recal.sh
+```
+
+`recal.sh` quantizes (streamed, resumable under `$WORK/stream`) and gates old vs new against
+`$REFS` (gate-refs-new). Modelled from H2 (128K = 2000 s quant): **256K ≈ 67 min quant +
+~3 min gate, 512K ≈ 133 min quant + ~3 min gate**, both at the same ~7 GiB peak (plus the
+model's streamed pages inside the 26G scope). A killed 512K run resumes from the last
+checkpointed layer.
 
 ## The ladder (S0–S4)
 

@@ -19,8 +19,17 @@ pub const Walk = struct {
     base: usize = 0,
     /// The GPU-resident trunk (walk_dev.zig), or null: the CPU path.
     dev: ?*@import("devstep.zig").Dev = null,
+    /// Streams on disk (unlinked spill) past `mem_cap` tokens, else null.
+    spill: ?std.Io.File = null,
+    /// Where in the spill each token's stream sits (token * H4 * 4).
+    spill_base: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, m: *const Model, st: *State, ids: []const u32, window: usize, per: usize) !Walk {
+        return initCap(gpa, m, st, ids, window, per, 0);
+    }
+
+    /// `mem_cap` tokens stay in RAM; past it the streams live in an unlinked spill file.
+    pub fn initCap(gpa: std.mem.Allocator, m: *const Model, st: *State, ids: []const u32, window: usize, per: usize, mem_cap: usize) !Walk {
         if (window == 0 or per == 0) return error.InvalidWindow; // layer() would never advance
         const c = &m.cfg;
         const H = c.hidden_size;
@@ -28,24 +37,92 @@ pub const Walk = struct {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
-        const streams = try a.alloc(f32, ids.len * H4);
+        const keep = if (mem_cap == 0) ids.len else @min(ids.len, mem_cap);
+        const streams = try a.alloc(f32, keep * H4);
         const x = try a.alloc(f32, H);
+        var spill: ?std.Io.File = null;
+        errdefer if (spill) |f| f.close(st.io());
+        if (keep < ids.len) {
+            var pb: [std.fs.max_path_bytes]u8 = undefined;
+            const path = try std.fmt.bufPrintSentinel(&pb, "{s}/zn-walk-{d}", .{ std.c.getenv("TMPDIR") orelse "/tmp", std.c.getpid() }, 0);
+            spill = try std.Io.Dir.cwd().createFile(st.io(), path, .{ .truncate = true, .read = true });
+            try std.Io.Dir.cwd().deleteFile(st.io(), path);
+        }
         st.reset(m);
         for (ids, 0..) |tok, t| {
             st.embed(m.embed, tok, t % window, x);
-            for (0..c.hc_count) |s| @memcpy(streams[t * H4 + s * H ..][0..H], x);
+            for (0..c.hc_count) |s| if (t < keep) @memcpy(streams[t * H4 + s * H ..][0..H], x);
+            if (t >= keep) {
+                const io = st.io();
+                var tmp = try a.alloc(f32, H4);
+                for (0..c.hc_count) |s| @memcpy(tmp[s * H ..][0..H], x);
+                try spill.?.writePositionalAll(io, std.mem.sliceAsBytes(tmp), @intCast(t * H4 * @sizeOf(f32)));
+            }
         }
         const ch = try prefill.Chunk.init(a, m, @min(per, window, ids.len));
-        return .{ .arena = arena, .m = m, .st = st, .ids = ids, .window = window, .per = @min(per, window), .streams = streams, .ch = ch };
+        return .{ .arena = arena, .m = m, .st = st, .ids = ids, .window = window, .per = @min(per, window), .streams = streams, .ch = ch, .spill = spill, .spill_base = keep };
     }
 
     pub fn deinit(w: *Walk) void {
         w.arena.deinit();
+        if (w.spill) |f| f.close(w.walkIo());
+    }
+
+    pub fn walkIo(w: *const Walk) std.Io {
+        return w.st.io();
+    }
+
+    pub fn streamsDim(w: *const Walk) usize {
+        return w.m.cfg.hidden_size * w.m.cfg.hc_count;
+    }
+
+    /// One chunk's input streams out of memory (or the spill).
+    pub fn loadStreams(w: *Walk, k: usize, start: usize) !void {
+        const hd4 = w.streamsDim();
+        if (w.spill) |f| {
+            const io = w.walkIo();
+            const mem_tok = @min(k, w.spill_base -| start);
+            if (mem_tok > 0) @memcpy(w.ch.streams[0 .. mem_tok * hd4], w.streams[start * hd4 ..][0 .. mem_tok * hd4]);
+            const rest = k - mem_tok;
+            if (rest > 0) {
+                const at: u64 = @intCast((start + mem_tok) * hd4 * @sizeOf(f32));
+                const got = try f.readPositionalAll(io, std.mem.sliceAsBytes(w.ch.streams[mem_tok * hd4 ..][0 .. rest * hd4]), at);
+                if (got != rest * hd4 * @sizeOf(f32)) return error.UnexpectedEndOfFile;
+            }
+        } else {
+            @memcpy(w.ch.streams[0 .. k * hd4], w.streams[start * hd4 ..][0 .. k * hd4]);
+        }
+    }
+
+    /// One chunk's output streams into memory (or the spill).
+    pub fn storeStreams(w: *Walk, k: usize, start: usize) !void {
+        const hd4 = w.streamsDim();
+        if (w.spill) |f| {
+            const io = w.walkIo();
+            const mem_tok = @min(k, w.spill_base -| start);
+            if (mem_tok > 0) @memcpy(w.streams[start * hd4 ..][0 .. mem_tok * hd4], w.ch.streams[0 .. mem_tok * hd4]);
+            const rest = k - mem_tok;
+            if (rest > 0) try f.writePositionalAll(io, std.mem.sliceAsBytes(w.ch.streams[mem_tok * hd4 ..][0 .. rest * hd4]), @intCast((start + mem_tok) * hd4 * @sizeOf(f32)));
+        } else {
+            @memcpy(w.streams[start * hd4 ..][0 .. k * hd4], w.ch.streams[0 .. k * hd4]);
+        }
+    }
+
+    /// Streams the collector needs go through here (a single-token row), for tests.
+    pub fn streamRow(w: *Walk, t: usize, out: []f32) !void {
+        const hd4 = w.streamsDim();
+        if (w.spill != null and t >= w.spill_base) {
+            const f = w.spill.?;
+            const io = w.walkIo();
+            const got = try f.readPositionalAll(io, std.mem.sliceAsBytes(out), @intCast(t * hd4 * @sizeOf(f32)));
+            if (got != out.len * @sizeOf(f32)) return error.UnexpectedEndOfFile;
+        } else {
+            @memcpy(out, w.streams[t * hd4 ..][0..hd4]);
+        }
     }
 
     /// Every token through layer li.
     pub fn layer(w: *Walk, li: usize) !void {
-        const H4 = w.m.cfg.hidden_size * w.m.cfg.hc_count;
         const n = w.ids.len;
         if (w.dev) |d| try d.gpu.segEnd();
         const graphs = if (w.dev) |d| d.gpu.graphs_on else false;
@@ -60,12 +137,12 @@ pub const Walk = struct {
             var p = w0;
             while (p < end) {
                 const k = @min(w.per, end - p);
-                @memcpy(w.ch.streams[0 .. k * H4], w.streams[p * H4 ..][0 .. k * H4]);
+                try w.loadStreams(k, p);
                 w.base = p;
                 if (w.dev) |d| {
                     try @import("walk_dev.zig").layerOne(w.m, w.st, d, li, &w.ch, w.ids[p..][0..k], p - w0);
                 } else try prefill.layerOne(w.m, w.st, li, &w.ch, w.ids[p..][0..k], p - w0);
-                @memcpy(w.streams[p * H4 ..][0 .. k * H4], w.ch.streams[0 .. k * H4]);
+                try w.storeStreams(k, p);
                 p += k;
                 w.st.pos = p - w0;
             }

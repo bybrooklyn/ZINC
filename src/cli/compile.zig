@@ -12,15 +12,17 @@ pub const report = @import("compile_report.zig");
 
 const usage =
     \\usage: zn compile [--model DIR] [--experts FILE] [--work DIR] [--budget-gib X (15)]
-    \\                  [--tokens N (16384)] [--text FILE[:W]]... [--gen-tokens N] [--seeds FILE]
+    \\                  [--tokens N (131072)] [--text FILE[:W]]... [--gen-tokens N] [--seeds FILE]
     \\                  [--kl-text FILE] [--sens] [--refine] [--scale-tune] [--gptaq] [--balance M]
     \\                  [--no-switch] [--status FILE] [--dry-run]
     \\  Builds a mixed-precision GPTQ experts file under the budget, resumably (finished
     \\  steps are skipped; changed inputs redo what depends on them). Without --text it
-    \\  calibrates on the built-in text plus --gen-tokens of self-generated chat (default
-    \\  4096 when the seeds file exists). Then KL against BF16 on --kl-text (default
-    \\  tools/gate/prose.txt) for the new and the current file; experts.q4x is pointed at the
-    \\  new one only if its KL is lower (--no-switch: never), the old file kept.
+    \\  calibrates on calib/mix (tools/calib, fetched on demand; --tokens default 131072)
+    \\  plus --gen-tokens of self-generated chat (default 4096 when the seeds file
+    \\  exists), falling back to the built-in text when the mix is absent. Then KL
+    \\  against BF16 on --kl-text (default tools/gate/prose.txt) for the new and the
+    \\  current file; experts.q4x is pointed at the new one only if its KL is lower
+    \\  (--no-switch: never), the old file kept.
     \\  --sens adds a base file and per-layer KL sensitivities for the plan (~25 min more).
     \\  Progress as JSON lines in --status (default WORK/status.jsonl); report FILE.json.
     \\
@@ -33,7 +35,7 @@ pub const Options = struct {
     budget: []const u8 = "15",
     tokens: []const u8 = setup_steps.calib_tokens,
     texts: []const []const u8 = &.{},
-    gen_tokens: usize = 4096,
+    gen_tokens: usize = 0,
     seeds: []const u8 = "calib/seeds.jsonl",
     kl_text: []const u8 = "tools/gate/prose.txt",
     sens: bool = false,
@@ -83,6 +85,20 @@ pub const Paths = struct {
     }
 };
 
+/// calib/mix file names when the mix is fetched (present in the repo at 40K tokens,
+/// replaceable by a larger fetch); null when absent, so compile falls back to calib.txt.
+pub fn mixTexts(io: std.Io, a: std.mem.Allocator) !?[]const []const u8 {
+    const cwd = std.Io.Dir.cwd();
+    const names = [_][]const u8{ "prose.txt", "chat.txt", "code.txt", "math.txt", "tools.txt", "multi.txt" };
+    var out: std.ArrayList([]const u8) = .empty;
+    for (names, setup_steps.mix_weights) |n, w| {
+        const p = try std.fmt.allocPrint(a, "calib/mix/{s}:{s}", .{ n, w[w.len - 1 ..] });
+        if (cwd.statFile(io, p[0 .. p.len - 2], .{}) catch null == null) return null;
+        try out.append(a, p);
+    }
+    return out.items;
+}
+
 fn cat(a: std.mem.Allocator, parts: []const []const []const u8) ![]const []const u8 {
     var l: std.ArrayList([]const u8) = .empty;
     for (parts) |p| try l.appendSlice(a, p);
@@ -100,6 +116,11 @@ pub fn plan(a: std.mem.Allocator, o: Options, p: Paths, gen: bool, kl: bool, cur
             try texts.appendSlice(a, &.{ "--text", t });
             try text_files.append(a, (@import("texts.zig").parse(t)).path);
         }
+    } else if (try mixTexts(std.Io.Threaded.global_single_threaded.io(), a)) |mt| {
+        for (mt) |t| {
+            try texts.appendSlice(a, &.{ "--text", t });
+            try text_files.append(a, (@import("texts.zig").parse(t)).path);
+        }
     } else {
         try texts.appendSlice(a, &.{ "--text", p.calib });
         try text_files.append(a, p.calib);
@@ -111,7 +132,7 @@ pub fn plan(a: std.mem.Allocator, o: Options, p: Paths, gen: bool, kl: bool, cur
         }
     }
     var q: std.ArrayList([]const u8) = .empty;
-    try q.appendSlice(a, &.{ "quant", "--gptq", "--bitplane", "--rotate", "--model", o.model, "--tokens", o.tokens });
+    try q.appendSlice(a, &.{ "quant", "--gptq", "--bitplane", "--rotate", "--stream", try std.fmt.allocPrint(a, "{s}/stream", .{o.work}), "--model", o.model, "--tokens", o.tokens });
     try q.appendSlice(a, texts.items);
     if (o.refine) try q.append(a, "--refine");
     if (o.scale_tune) try q.append(a, "--scale-tune");
@@ -194,10 +215,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, o.work);
     const p0 = try Paths.init(arena, o);
-    if (o.texts.len == 0) try setup_steps.calibText(io, p0.calib);
+    const mix = if (o.texts.len == 0) try mixTexts(io, arena) else null;
+    if (o.texts.len == 0 and mix == null) try setup_steps.calibText(io, p0.calib);
     // calibration never sees the benchmark KL texts (docs/34)
     const held = try @import("../eval/kltext.zig").heldOut(io, arena);
-    for (if (o.texts.len > 0) o.texts else &.{p0.calib}) |tf| {
+    for (if (o.texts.len > 0) o.texts else if (mix) |mt| mt else &.{p0.calib}) |tf| {
         const body = cwd.readFileAlloc(io, std.mem.sliceTo(tf, ':'), arena, .limited(256 << 20)) catch continue;
         const n = try @import("../eval/kltext.zig").shared(arena, body, held);
         if (n > 0) {
@@ -212,8 +234,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     if (cur) |c| if (report.sameFile(io, c, p.final)) {
         p.final = try std.fmt.allocPrint(arena, "{s}-b.q4x", .{p.final[0 .. p.final.len - 4]});
     };
-    // generating with BF16 experts (no experts file yet) would take hours
-    const gen = o.texts.len == 0 and o.gen_tokens > 0 and exists(io, o.seeds) and cur != null;
+    // generating with BF16 experts (no experts file yet) would take hours;
+    // by default only with the built-in text (the mix already carries chat)
+    const gen = o.texts.len == 0 and mix == null and o.gen_tokens > 0 and exists(io, o.seeds) and cur != null;
     if (o.texts.len == 0 and o.gen_tokens > 0 and !gen and gen_set) try out.print("zn compile: no seeds file or no experts file to generate with: calibrating on the built-in text only\n", .{});
 
     const kl = exists(io, o.kl_text);

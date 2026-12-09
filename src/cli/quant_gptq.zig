@@ -34,6 +34,9 @@ pub const usage =
     \\  (matrix), on the expert's output (expert), or that from GPTQ's codes (gptq).
     \\  --probe LAYER --methods LIST|all: held-out error of whole experts, comma list of
     \\  gptq,refine,gptaq,awq,ar-matrix,ar,ar-gptq,awq-ar-gptq.
+    \\  --stream DIR (default): streamed Hessians, peak RAM independent of --tokens,
+    \\  resumable per-layer checkpoint under DIR; --no-stream: the in-memory walk.
+    \\  --gptaq/--awq/--autoround/--errors/--probe always use the in-memory walk.
     \\
 ;
 
@@ -61,6 +64,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var balance: usize = 1;
     var rest: std.ArrayList([]const u8) = .empty;
     var alt = false;
+    var stream_on = true;
+    var stream_dir_arg: ?[]const u8 = null;
     const Method = engine.xtune_probe.Method;
     var methods: std.ArrayList(Method) = .empty;
     for (args) |a| {
@@ -74,6 +79,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             o.awq = true;
         } else if (std.mem.eql(u8, a, "--refine")) {
             if (o.refine == 0) o.refine = 2;
+        } else if (std.mem.eql(u8, a, "--no-stream")) {
+            stream_on = false;
         } else if (!std.mem.eql(u8, a, "--gptq")) try rest.append(arena, a);
     }
     const argv = rest.items;
@@ -139,6 +146,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             alloc = v;
         } else if (eq(a, "--errors")) {
             errors = v;
+        } else if (eq(a, "--stream")) {
+            stream_dir_arg = v;
         } else if (eq(a, "--err-samples")) {
             o.err_samples = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
         } else return bad(out);
@@ -216,6 +225,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     };
     // RAM: streams, the layer's routed inputs and activations, its output, 8 expert workers
     const ram = n * c.hidden_size * c.hc_count * 4 + n * (c.top_k * (c.hidden_size + c.moe_inter) + c.hidden_size) * 4;
+    const use_stream = stream_on and probe == null and errors == null and !o.gptaq and !gl.whole(o);
+    if (use_stream) {
+        const sdir = stream_dir_arg orelse blk: {
+            const d = try std.fmt.allocPrint(arena, "{s}.gptq-stream", .{path.?});
+            break :blk d;
+        };
+        o.stream_dir = sdir;
+    }
+    const ram_stream = streamRam(c, threads);
     var table: engine.xerr.Table = .{ .layers = lay.layers, .experts = lay.experts, .hidden = lay.hidden, .inter = lay.inter, .rotated = o.rot_seed != null, .samples = o.err_samples, .rows = try arena.alloc(engine.xerr.Row, lay.layers) };
     if (errors != null) o.errors = &table;
     if (errs_only) {
@@ -231,7 +249,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         try out.flush();
         return 0;
     }
-    try out.print("zn quant: GPTQ experts{s}{s}{s} over {d} tokens: {d:.2} GiB -> {s} (~{d:.1} GiB of activations)\n", .{ if (bitplane) " (bitplane)" else "", if (o.rot_seed != null) " (rotated)" else "", if (o.awq) " (AWQ)" else if (o.round != .gptq) " (AutoRound)" else if (o.refine > 0) " (refined)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, @as(f64, @floatFromInt(ram)) / (1 << 30) });
+    try out.print("zn quant: GPTQ experts{s}{s}{s} over {d} tokens: {d:.2} GiB -> {s} ({s})\n", .{ if (bitplane) " (bitplane)" else "", if (o.rot_seed != null) " (rotated)" else "", if (o.awq) " (AWQ)" else if (o.round != .gptq) " (AutoRound)" else if (o.refine > 0) " (refined)" else "", n, @as(f64, @floatFromInt(bytes)) / (1 << 30), path.?, if (use_stream) try std.fmt.allocPrint(arena, "~{d:.1} GiB streamed, checkpoint {s}", .{ @as(f64, @floatFromInt(ram_stream)) / (1 << 30), o.stream_dir.? }) else try std.fmt.allocPrint(arena, "~{d:.1} GiB of activations", .{@as(f64, @floatFromInt(ram)) / (1 << 30)}) });
     try out.flush();
     const tmp = try std.fmt.allocPrint(arena, "{s}.new", .{path.?});
     const cwd = std.Io.Dir.cwd();
@@ -269,6 +287,15 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     try out.print("done in {d:.0}s (walk {d:.0}s, quantizing {d:.0}s): relative output error gate_up {e:.3}, down {e:.3} (calibration tokens)\n", .{ secs(io, t0), @as(f64, @floatFromInt(tot.walk_ns)) / 1e9, @as(f64, @floatFromInt(tot.quant_ns)) / 1e9, tot.gate_up.rel(), tot.down.rel() });
     try out.flush();
     return 0;
+}
+
+fn streamRam(c: *const engine.Config, threads: usize) u64 {
+    // 65536 spilled-walk head + per-expert Grams [E][H^2 + I^2] + layer average +
+    // 8 workers' weight/codes/quant buffers; independent of the token count.
+    const head: u64 = 65536 * c.hidden_size * c.hc_count * 4;
+    const grams: u64 = @intCast(c.num_experts * (c.hidden_size * c.hidden_size + c.moe_inter * c.moe_inter) * 4);
+    const worker: u64 = @intCast(@min(threads, 8) * (8 * c.moe_inter * c.hidden_size * 4 + 4 * c.hidden_size * c.moe_inter));
+    return head + grams + c.hidden_size * c.hidden_size * 4 + worker + c.hidden_size * c.hc_count * 1024;
 }
 
 fn secs(io: std.Io, t0: std.Io.Timestamp) f64 {

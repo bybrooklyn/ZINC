@@ -99,7 +99,7 @@ test "compile plan: steps, the sensitivity branch, and the comparison" {
             return s.items;
         }
     }.f;
-    try testing.expectEqualStrings("calib-gen errors reference plan final kl-new kl-current ", try names(a, try compile.plan(a, o, p, true, true, "/x/old.q4x")));
+    try testing.expectEqualStrings("errors reference plan final kl-new kl-current ", try names(a, try compile.plan(a, o, p, true, true, "/x/old.q4x"))); // gen only with the built-in text now (mix default carries chat)
     try testing.expectEqualStrings("errors plan final ", try names(a, try compile.plan(a, o, p, false, false, "/x/old.q4x")));
     o.sens = true;
     o.refine = true;

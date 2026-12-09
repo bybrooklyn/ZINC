@@ -55,6 +55,9 @@ pub const Options = struct {
     write: bool = true,
     /// The GPU-resident trunk for the walk (walk_dev.zig), or null: the CPU.
     dev: ?*@import("devstep.zig").Dev = null,
+    /// Streamed Hessians (no per-expert activations held) and a resumable layer
+    /// checkpoint under this directory (null: none). See fill.
+    stream_dir: ?[]const u8 = null,
 };
 
 /// Every routed expert's inputs of one layer, with token indices.
@@ -216,6 +219,62 @@ pub const Mode = enum { gptq, rtn };
 /// Quantize w [rows x d] for inputs x [n x d]; e gets w - q. Returns in-sample
 /// [||W X^T||^2, ||E X^T||^2]. Falls back to diag-weighted RTN below min_tokens or when
 /// H stays indefinite after raising the damping.
+/// quantW from a ready Hessian (lower, blended): GPTQ, refine/stune, or diag RTN.
+/// Returns in-sample [||W X^T||^2, ||E X^T||^2] via `hsum` (X^T X before blending).
+pub fn quantWH(gpa: std.mem.Allocator, fmt: Format, rows: usize, d: usize, w: []const f32, n: usize, avg: ?[]const f32, o: Options, hsum: []const f32, e: []f32, codes: []u8, scales: []f16) ![2]f64 {
+    const h = try gpa.dupe(f32, hsum[0 .. d * d]);
+    defer gpa.free(h);
+    const p: f32 = if (avg != null) o.prior else 0;
+    const inv = 1 / @max(@as(f32, @floatFromInt(n)) + p, 1);
+    if (avg) |a| {
+        for (h, a) |*v, av| v.* = (v.* + p * av) * inv;
+    } else for (h) |*v| v.* *= inv;
+    var done = false;
+    if (n >= o.min_tokens) {
+        const sc = try gpa.alloc(f32, 128 * d + d + rows * fmt.group);
+        defer gpa.free(sc);
+        const v = sc[128 * d ..][0..d];
+        const t = sc[128 * d + d ..];
+        const keep_h = o.refine > 0 or o.scale_tune;
+        const hc = try gpa.alloc(f32, if (keep_h) d * d else 0);
+        defer gpa.free(hc);
+        var damp = o.damp;
+        for (0..4) |_| {
+            const hb = try gpa.dupe(f32, h);
+            defer gpa.free(hb);
+            if (keep_h) @memcpy(hc, hb);
+            gptq.prepare(hb, d, damp, sc[0 .. 128 * d], v) catch {
+                damp *= 10;
+                continue;
+            };
+            {
+                _ = gptq.solve(fmt, rows, d, w, hb, v, e, t, codes, scales);
+                if (keep_h) refine.regularize(hc, d, damp);
+                if (o.refine > 0) _ = try refine.refine(gpa, fmt, rows, d, w, hc, o.refine, e, codes, scales);
+                if (o.scale_tune) _ = try @import("stune.zig").tune(gpa, fmt, rows, d, hc, codes, scales, e);
+                done = true;
+                break;
+            }
+        }
+    }
+    if (!done) {
+        const imp = try gpa.alloc(f32, d);
+        defer gpa.free(imp);
+        var mean: f64 = 0;
+        for (0..d) |i| mean += h[i * d + i];
+        mean /= @floatFromInt(d);
+        const iv: f32 = if (mean > 0) @floatCast(1 / mean) else 1;
+        for (imp, 0..) |*mm, i| mm.* = @max(h[i * d + i] * iv, 1e-3);
+        gptq.rtn(fmt, rows, d, w, imp, e, codes, scales);
+    }
+    const hsym = try gpa.alloc(f32, d * d);
+    defer gpa.free(hsym);
+    const ybuf = try gpa.alloc(f32, 64 * d);
+    defer gpa.free(ybuf);
+    return gptq.outErrH(rows, d, w, e, hsum, hsym, ybuf);
+}
+
+/// quantW from ready Hessians, taking over gptaq use below.
 pub fn quantW(gpa: std.mem.Allocator, mode: Mode, fmt: Format, rows: usize, d: usize, w: []const f32, x: []const f32, n: usize, avg: ?[]const f32, o: Options, e: []f32, codes: []u8, scales: []f16) ![2]f64 {
     const h = try gpa.alloc(f32, d * d);
     defer gpa.free(h);
@@ -262,6 +321,8 @@ pub fn quantW(gpa: std.mem.Allocator, mode: Mode, fmt: Format, rows: usize, d: u
     defer gpa.free(ybuf);
     return gptq.outErr(rows, d, w, e, xt, n, ybuf);
 }
+
+// (streamed Hessians are below, appended before quantLayer)
 
 /// Codes [rows][cols] and scales [rows][cols/128] into kernel tiles of format k.
 pub fn packBpx(k: bpx.Kind, rows: usize, cols: usize, codes: []const u8, scales: []const f16, data: []u8, sc: []u16) void {
@@ -351,7 +412,246 @@ pub fn whole(o: Options) bool {
     return o.awq or o.round != .gptq;
 }
 
-/// Quantize layer li's experts into buf (the layer's bytes in the target's layout).
+/// Per-expert Hessians streamed during the walk: each expert's rows are buffered and
+/// flushed into its summed Gram every 256 rows (gemm's k-block, so the sums are
+/// bit-identical to one Gram over all rows). Past `cap` an expert, later rows drop out.
+pub const StreamH = struct {
+    gpa: std.mem.Allocator,
+    H: usize,
+    I: usize,
+    E: usize,
+    counts: []usize,
+    hgu: []f32,
+    hdn: []f32,
+    iall: []f32,
+    iall_buf: std.ArrayList(f32) = .empty,
+    iall_n: usize = 0,
+    bp: []std.ArrayList(f32),
+    ba: []std.ArrayList(f32),
+    cap: usize = 0,
+    failed: bool = false,
+
+    pub const flush_at = 256;
+
+    pub fn init(gpa: std.mem.Allocator, m: *const Model, cap: usize) !StreamH {
+        const c = &m.cfg;
+        const E = c.num_experts;
+        const s: StreamH = .{ .gpa = gpa, .H = c.hidden_size, .I = c.moe_inter, .E = E, .counts = try gpa.alloc(usize, E), .hgu = try gpa.alloc(f32, E * c.hidden_size * c.hidden_size), .hdn = try gpa.alloc(f32, E * c.moe_inter * c.moe_inter), .iall = try gpa.alloc(f32, c.hidden_size * c.hidden_size), .bp = try gpa.alloc(std.ArrayList(f32), E), .ba = try gpa.alloc(std.ArrayList(f32), E), .cap = cap };
+        for (s.bp, s.ba) |*a, *b| {
+            a.* = .empty;
+            b.* = .empty;
+        }
+        @memset(s.counts, 0);
+        @memset(s.hgu, 0);
+        @memset(s.hdn, 0);
+        @memset(s.iall, 0);
+        return s;
+    }
+
+    pub fn deinit(s: *StreamH) void {
+        s.gpa.free(s.counts);
+        s.gpa.free(s.hgu);
+        s.gpa.free(s.hdn);
+        s.gpa.free(s.iall);
+        s.iall_buf.deinit(s.gpa);
+        for (s.bp, s.ba) |*a, *b| {
+            a.deinit(s.gpa);
+            b.deinit(s.gpa);
+        }
+        s.gpa.free(s.bp);
+        s.gpa.free(s.ba);
+    }
+
+    pub fn clear(s: *StreamH) void {
+        @memset(s.counts, 0);
+        @memset(s.hgu, 0);
+        @memset(s.hdn, 0);
+        @memset(s.iall, 0);
+        s.iall_buf.clearRetainingCapacity();
+        s.iall_n = 0;
+        for (s.bp, s.ba) |*a, *b| {
+            a.clearRetainingCapacity();
+            b.clearRetainingCapacity();
+        }
+    }
+
+    pub fn hook(s: *StreamH) @import("state.zig").Collect {
+        return .{ .ctx = s, .tokens = shTokens, .expert = shExpert };
+    }
+
+    fn shTokens(ctx: *anyopaque, x: []const f32) void {
+        const s: *StreamH = @ptrCast(@alignCast(ctx));
+        s.iall_buf.appendSlice(s.gpa, x) catch {
+            s.failed = true;
+            return;
+        };
+        s.iall_n += x.len / s.H;
+        if (s.iall_buf.items.len / s.H >= flush_at) s.flushIall() catch {
+            s.failed = true;
+        };
+    }
+
+    fn flushIall(s: *StreamH) !void {
+        if (s.iall_buf.items.len == 0) return;
+        const xt = try s.gpa.alloc(f32, s.H * (@max(s.iall_buf.items.len / s.H, 1)));
+        defer s.gpa.free(xt);
+        gptq.gramAdd(s.iall_buf.items, s.iall_buf.items.len / s.H, s.H, xt, s.iall, 1);
+        s.iall_buf.clearRetainingCapacity();
+    }
+
+    fn shExpert(ctx: *anyopaque, e: usize, slots: []const u32, xs: []const f32, act: []const f32) void {
+        const s: *StreamH = @ptrCast(@alignCast(ctx));
+        _ = slots;
+        s.add(e, xs, act) catch {
+            s.failed = true;
+        };
+    }
+
+    pub fn add(s: *StreamH, e: usize, xs: []const f32, act: []const f32) !void {
+        if (s.cap > 0 and s.counts[e] >= s.cap) return;
+        const room = if (s.cap == 0) std.math.maxInt(usize) else s.cap - s.counts[e];
+        const take = @min(@min(xs.len / s.H, act.len / s.I), room);
+        if (take == 0) return;
+        try s.bp[e].appendSlice(s.gpa, xs[0 .. take * s.H]);
+        try s.ba[e].appendSlice(s.gpa, act[0 .. take * s.I]);
+        s.counts[e] += take;
+        if (s.bp[e].items.len / s.H >= flush_at) try s.flush(e);
+    }
+
+    pub fn flush(s: *StreamH, e: usize) !void {
+        if (s.bp[e].items.len == 0) return;
+        const xt = try s.gpa.alloc(f32, s.H * @max(s.bp[e].items.len / s.H, 1));
+        defer s.gpa.free(xt);
+        const xt2 = try s.gpa.alloc(f32, s.I * @max(s.ba[e].items.len / s.I, 1));
+        defer s.gpa.free(xt2);
+        gptq.gramAdd(s.bp[e].items, s.bp[e].items.len / s.H, s.H, xt, s.hgu[e * s.H * s.H ..][0 .. s.H * s.H], 1);
+        gptq.gramAdd(s.ba[e].items, s.ba[e].items.len / s.I, s.I, xt2, s.hdn[e * s.I * s.I ..][0 .. s.I * s.I], 1);
+        s.bp[e].clearRetainingCapacity();
+        s.ba[e].clearRetainingCapacity();
+    }
+
+    pub fn flushAll(s: *StreamH) !void {
+        for (0..s.E) |e| try s.flush(e);
+        try s.flushIall();
+    }
+};
+
+/// R H R^T (lower triangle), R the orthonormal Hadamard rotation of `signs`.
+fn rotH(gpa: std.mem.Allocator, h: []const f32, d: usize, signs: ?[]const f32) ![]f32 {
+    if (signs == null) return gpa.dupe(f32, h);
+    const s = signs.?;
+    const full = try gpa.alloc(f32, d * d);
+    defer gpa.free(full);
+    @memcpy(full, h);
+    for (0..d) |i| for (0..i) |j| {
+        full[j * d + i] = full[i * d + j];
+    };
+    // Columns: R H, then rows: (R H) R^T; R is symmetric and orthonormal.
+    for (0..d) |j| rot.rotate(s, full[j * d ..][0..d]);
+    // rows via a transpose
+    const t = try gpa.alloc(f32, d * d);
+    defer gpa.free(t);
+    for (0..d) |i| for (0..d) |j| {
+        t[j * d + i] = full[i * d + j];
+    };
+    for (0..d) |j| rot.rotate(s, t[j * d ..][0..d]);
+    const out2 = try gpa.alloc(f32, d * d);
+    for (0..d) |i| for (0..d) |j| {
+        out2[i * d + j] = t[j * d + i];
+    };
+    return out2;
+}
+
+/// One layer's experts from streamed Hessians, into buf. False: a mode that needs
+/// raw rows (whole-expert xtune, GPTAQ, tcq3) — the caller used the collector.
+pub fn quantLayerH(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usize, sh: *StreamH, total: usize, o: Options, target: Target, buf: []u8) !Totals {
+    const c = &m.cfg;
+    const E = c.num_experts;
+    const H = c.hidden_size;
+    const I = c.moe_inter;
+    const avg_gu = try gpa.alloc(f32, H * H);
+    defer gpa.free(avg_gu);
+    const inv: f32 = 1 / @as(f32, @floatFromInt(@max(1, total)));
+    for (sh.iall, avg_gu) |v, *x| x.* = v * inv;
+    const avg_dn = try gpa.alloc(f32, I * I);
+    defer gpa.free(avg_dn);
+    var slots: usize = 0;
+    for (sh.counts) |n| slots += n;
+    const invd: f32 = 1 / @as(f32, @floatFromInt(@max(1, slots)));
+    @memset(avg_dn, 0);
+    for (0..E) |e| {
+        const row = sh.hdn[e * I * I ..][0 .. I * I];
+        for (row, avg_dn) |v, *x| x.* += v * invd;
+    }
+    const Job = struct {
+        gpa: std.mem.Allocator,
+        m: *const Model,
+        li: usize,
+        sh: *StreamH,
+        o: Options,
+        target: Target,
+        buf: []u8,
+        avg: [2][]const f32,
+        rot: ?rot.Rot,
+        res: []Totals,
+        failed: ?anyerror = null,
+        fn work(p: *anyopaque, e: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            j.one(e) catch |err| {
+                j.failed = err;
+            };
+        }
+        fn one(j: *@This(), e: usize) !void {
+            try shutdown.check();
+            const hs = [2][]const f32{ j.sh.hgu[e * j.sh.H * j.sh.H ..][0 .. j.sh.H * j.sh.H], j.sh.hdn[e * j.sh.I * j.sh.I ..][0 .. j.sh.I * j.sh.I] };
+            for (0..2) |k| {
+                const rows = if (k == 0) 2 * j.sh.I else j.sh.H;
+                const d = if (k == 0) j.sh.H else j.sh.I;
+                const mat: Mat = if (k == 0) j.m.layers[j.li].moe.gate_up.rowsView(e * rows, rows) else j.m.layers[j.li].moe.down.rowsView(e * rows, rows);
+                const fmt = j.target.formats(j.li)[k];
+                const pc = fmt.paddedCols(d);
+                const w = try j.gpa.alloc(f32, 2 * rows * d);
+                defer j.gpa.free(w);
+                const codes = try j.gpa.alloc(u8, rows * pc);
+                defer j.gpa.free(codes);
+                const scales = try j.gpa.alloc(f16, rows * pc / fmt.group);
+                defer j.gpa.free(scales);
+                for (0..rows) |r| mat.row(r, w[r * d ..][0..d]);
+                if (j.rot) |r| rot.rotateRows(if (k == 0) r.gu else r.dn, w[0 .. rows * d]);
+                const hsum = try rotH(j.gpa, hs[k], d, if (j.rot) |r| (if (k == 0) r.gu else r.dn) else null);
+                defer j.gpa.free(hsum);
+                const st = try quantWH(j.gpa, fmt, rows, d, w[0 .. rows * d], j.sh.counts[e], j.avg[k], j.o, hsum, w[rows * d ..], codes, scales);
+                if (k == 0) j.res[e].gate_up = .{ .energy = st[0], .err = st[1] } else j.res[e].down = .{ .energy = st[0], .err = st[1] };
+                if (j.sh.counts[e] < j.o.min_tokens) j.res[e].rtn = 1;
+                switch (j.target) {
+                    .bpx => |l| putBpx(l, j.li, e, k == 1, codes, scales, j.buf),
+                    .xfile => |l| {
+                        const rb = fmt.rowBytes(d);
+                        const off = if (k == 0) e * rows * rb else l.gateUpBytes() + e * rows * rb;
+                        packRows(fmt, rows, d, codes, scales, j.buf[off..][0 .. rows * rb]);
+                    },
+                }
+            }
+        }
+    };
+    const res = try gpa.alloc(Totals, E);
+    defer gpa.free(res);
+    @memset(res, .{});
+    const ro: ?rot.Rot = if (o.rot_seed) |s| try rot.Rot.init(gpa, s, li, H, I) else null;
+    defer if (ro) |r| r.deinit(gpa);
+    var job: Job = .{ .gpa = gpa, .m = m, .li = li, .sh = sh, .o = o, .target = target, .buf = buf, .avg = .{ avg_gu, avg_dn }, .rot = ro, .res = res };
+    if (pool) |p| p.run(E, &job, Job.work) else for (0..E) |e| Job.work(&job, e);
+    if (job.failed) |err| return err;
+    var tot: Totals = .{};
+    for (res) |r| {
+        tot.gate_up.add(r.gate_up);
+        tot.down.add(r.down);
+        tot.rtn += r.rtn;
+    }
+    return tot;
+}
+
+/// /// Quantize layer li's experts into buf (the layer's bytes in the target's layout).
 pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usize, col: *const Collector, o: Options, target: Target, buf: []u8) !Totals {
     // tcq3 is quantized by its own trellis GPTQ (quantTcq3), not AWQ or AutoRound
     if (whole(o) and target == .bpx and (target.bpx.plan.gu[li] == .tcq3 or target.bpx.plan.dn[li] == .tcq3)) return error.TcqNeedsGptq;
@@ -514,7 +814,14 @@ pub fn rotateInputs(gpa: std.mem.Allocator, pool: ?*Pool, col: *Collector, seed:
 
 /// Walk ids through the model (teacher-forced) and write every layer's GPTQ experts to
 /// sink (`put(offset, bytes)`), then the header. st must run bf16 experts.
+/// With `stream_dir` (GPTQ, no gptaq/whole/tcq3/errors): Hessians stream in 256-row
+/// flushes and the walk streams spill to disk past 65536 tokens, so peak RAM does not
+/// grow with the token count; each finished layer is checkpointed under stream_dir
+/// and a rerun resumes after the last one.
 pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, ids: []const u32, o: Options, target: Target, sink: anytype, log: ?*std.Io.Writer) !Totals {
+    const streamed = o.stream_dir != null and o.write and o.errors == null and !whole(o) and !o.gptaq;
+    if (o.stream_dir != null and streamed and target == .bpx and (target.bpx.plan.gu[0] == .tcq3 or target.bpx.plan.dn[0] == .tcq3)) return error.TcqNeedsCollector;
+    if (streamed) return fillStreamed(gpa, pool, m, st, ids, o, target, sink, log);
     var walk = try Walk.init(gpa, m, st, ids, o.window, o.chunk);
     defer walk.deinit();
     walk.dev = o.dev;
@@ -567,6 +874,120 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
         },
     };
     return tot;
+}
+
+fn fillStreamed(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, ids: []const u32, o: Options, target: Target, sink: anytype, log: ?*std.Io.Writer) !Totals {
+    const io = st.io();
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, o.stream_dir.?);
+    var walk = try Walk.initCap(gpa, m, st, ids, o.window, o.chunk, 65536);
+    defer walk.deinit();
+    walk.dev = o.dev;
+    var sh = try StreamH.init(gpa, m, o.cap);
+    defer sh.deinit();
+    const buf = try gpa.alloc(u8, target.maxLayerBytes());
+    defer gpa.free(buf);
+    var tot: Totals = .{};
+    const saved = st.collect;
+    defer st.collect = saved;
+    const seed = ckptSeed(&walk, ids, o);
+    var li: usize = 0;
+    // resume: replay the walk past checkpointed layers, applying their bytes to sink
+    while (li < m.layers.len) : (li += 1) {
+        const lb = try layerCkpt(gpa, io, o.stream_dir.?, li, seed, target.layerBytes(li));
+        if (lb == null) break;
+        defer gpa.free(lb.?);
+        try sink.put(target.layerOffset(li), lb.?);
+        if (log) |w| {
+            try w.print("layer {d}/{d}: resumed from checkpoint\n", .{ li + 1, m.layers.len });
+            try w.flush();
+        }
+    }
+    for (li..m.layers.len) |l| {
+        try shutdown.check();
+        sh.clear();
+        st.collect = sh.hook();
+        const t0 = now();
+        try walk.layer(l);
+        const t1 = now();
+        tot.walk_ns += t1 - t0;
+        defer tot.quant_ns += now() - t1;
+        st.collect = null;
+        if (sh.failed) return error.OutOfMemory;
+        try sh.flushAll();
+        const lb = buf[0..target.layerBytes(l)];
+        @memset(lb, 0);
+        const lt = try quantLayerH(gpa, pool, m, l, &sh, ids.len, o, target, lb);
+        try sink.put(target.layerOffset(l), lb);
+        try putCkpt(io, o.stream_dir.?, l, seed, lb);
+        tot.gate_up.add(lt.gate_up);
+        tot.down.add(lt.down);
+        tot.rtn += lt.rtn;
+        if (o.release) {
+            m.layers[l].moe.gate_up.dontNeed();
+            m.layers[l].moe.down.dontNeed();
+        }
+        if (log) |w| {
+            try w.print("layer {d}/{d}: relative output error on the calibration tokens: gate_up {e:.3}, down {e:.3}\n", .{ l + 1, m.layers.len, lt.gate_up.rel(), lt.down.rel() });
+            if (lt.rtn > 0) try w.print("  {d} experts under {d} tokens: imatrix rounding\n", .{ lt.rtn, o.min_tokens });
+            try w.flush();
+        }
+    }
+    switch (target) {
+        .bpx => |l| {
+            const h = bpx.Header.make(xfile.fingerprint(m), l, o.rot_seed);
+            try sink.put(0, std.mem.asBytes(&h));
+        },
+        .xfile => |l| {
+            const h = l.header(xfile.fingerprint(m));
+            try sink.put(0, std.mem.asBytes(&h));
+        },
+    }
+    return tot;
+}
+
+/// Identity of a streamed run for its per-layer checkpoints (never reused across inputs).
+fn ckptSeed(walk: *const Walk, ids: []const u32, o: Options) u64 {
+    var h = std.hash.Wyhash.init(0x9e37);
+    h.update(std.mem.asBytes(&@as(u64, @intCast(ids.len))));
+    h.update(std.mem.asBytes(&@as(u64, @intCast(o.window))));
+    h.update(std.mem.asBytes(&@as(u64, @intCast(o.cap))));
+    h.update(std.mem.asBytes(&@as(f32, o.damp)));
+    h.update(std.mem.asBytes(&@as(f32, o.prior)));
+    h.update(std.mem.asBytes(&@as(u64, o.min_tokens)));
+    h.update(std.mem.asBytes(&@as(u64, o.rot_seed orelse 0)));
+    for (ids[0..@min(ids.len, 4096)]) |t| h.update(std.mem.asBytes(&t));
+    if (ids.len > 4096) for (ids[ids.len - 4096 ..]) |t| h.update(std.mem.asBytes(&t));
+    _ = walk;
+    return h.final();
+}
+
+fn ckptPath(gpa: std.mem.Allocator, dir: []const u8, li: usize, seed: u64) ![]u8 {
+    return std.fmt.allocPrint(gpa, "{s}/layer{d}-{x:0>12}.bin", .{ dir, li, seed });
+}
+
+fn layerCkpt(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, li: usize, seed: u64, want: usize) !?[]u8 {
+    const p = try ckptPath(gpa, dir, li, seed);
+    defer gpa.free(p);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(@intCast(want + 1))) catch return null;
+    if (bytes.len != want) {
+        gpa.free(bytes);
+        return null;
+    }
+    return bytes;
+}
+
+fn putCkpt(io: std.Io, dir: []const u8, li: usize, seed: u64, bytes: []const u8) !void {
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try std.fmt.bufPrintSentinel(&pb, "{s}/layer{d}-{x:0>12}.tmp", .{ dir, li, seed }, 0);
+    const cwd = std.Io.Dir.cwd();
+    const f = try cwd.createFile(io, p, .{ .truncate = true });
+    defer f.close(io);
+    try f.writePositionalAll(io, bytes, 0);
+    try f.sync(io);
+    var fb: [std.fs.max_path_bytes]u8 = undefined;
+    const fin = try std.fmt.bufPrintSentinel(&fb, "{s}/layer{d}-{x:0>12}.bin", .{ dir, li, seed }, 0);
+    try cwd.rename(p, cwd, fin, io);
 }
 
 fn logErrs(w: *std.Io.Writer, li: usize, r: *const @import("xerr.zig").Row) !void {

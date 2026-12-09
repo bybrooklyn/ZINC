@@ -190,10 +190,13 @@ pub const State = struct {
     ple_a: []f32,
     ple_b: []f32,
 
+    pub inline fn io(self: *const State) std.Io {
+        return if (self.pool) |p| p.io else std.Io.Threaded.global_single_threaded.io();
+    }
+
     pub inline fn decodeNow(self: *const State) u64 {
         if (self.decode_profile == null) return 0;
-        const io = if (self.pool) |pool| pool.io else std.Io.Threaded.global_single_threaded.io();
-        return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+        return @intCast(std.Io.Timestamp.now(self.io(), .awake).nanoseconds);
     }
 
     pub inline fn timeDecode(self: *const State, comptime phase: std.meta.FieldEnum(DecodeProfile), start: u64) void {
