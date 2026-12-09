@@ -10,7 +10,7 @@ pub const Reply = struct { status: []const u8, body: []u8 };
 
 pub const Settings = struct {
     instructions: []const u8 = "",
-    thinking: []const u8 = "high",
+    thinking: []const u8 = "auto",
     tools: struct { enabled: bool = true, mode: []const u8 = "auto" } = .{},
     theme: []const u8 = "system",
     /// ZInC's system prompt (sys_prompt.zig): text "" is the built-in one; api: also for
@@ -25,7 +25,7 @@ pub const Settings = struct {
     } = .{},
 };
 
-const thinking_values = [_][]const u8{ "off", "low", "high", "xhigh" };
+const thinking_values = [_][]const u8{ "auto", "off", "low", "medium", "high", "xhigh" };
 const sys_prompt = @import("sys_prompt.zig");
 
 /// The prompt settings as sys_prompt takes them (valid: checked on load and PUT).
@@ -111,7 +111,7 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
             const o = v.object;
             if (o.get("instructions")) |x| s.instructions = if (x == .string) x.string else return try bad(a, "instructions: a string");
             if (o.get("theme")) |x| s.theme = if (x == .string) x.string else return try bad(a, "theme: a string");
-            if (o.get("thinking")) |x| s.thinking = if (x == .string) x.string else return try bad(a, "thinking: off, low, high or xhigh");
+            if (o.get("thinking")) |x| s.thinking = if (x == .string) x.string else return try bad(a, "thinking: auto, off, low, medium, high or xhigh");
             if (o.get("tools")) |t| if (t == .object) {
                 if (t.object.get("enabled")) |x| s.tools.enabled = if (x == .bool) x.bool else return try bad(a, "tools.enabled: a boolean");
                 if (t.object.get("mode")) |x| s.tools.mode = if (x == .string) x.string else return try bad(a, "tools.mode: auto or manual");
@@ -124,7 +124,7 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
                     @field(s.prompt, k) = if (x == .string) x.string else return try bad(a, "prompt." ++ k ++ ": a string");
                 };
             };
-            if (!valid(s)) return try bad(a, "thinking: off|low|high|xhigh; tools.mode: auto|manual; prompt.personality: neutral|friendly|technical|professional|custom; prompt.verbosity: concise|balanced|detailed");
+            if (!valid(s)) return try bad(a, "thinking: auto|off|low|medium|high|xhigh; tools.mode: auto|manual; prompt.personality: neutral|friendly|technical|professional|custom; prompt.verbosity: concise|balanced|detailed");
             try writeAtomic(a, io, try dataPath(a, io, home, "settings.json"), try std.json.Stringify.valueAlloc(a, s, .{ .whitespace = .indent_2 }));
             setTools(s);
         } else if (!get) return null;
@@ -313,7 +313,7 @@ test "settings, admin and MCP: read defaults, validate, persist" {
             return (try handle(al, std.testing.io, h, m, p, b, null)).?;
         }
     };
-    try std.testing.expect(std.mem.indexOf(u8, (try T.call(a, home, "GET", "/zinc/settings", "")).body, "\"thinking\":\"high\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try T.call(a, home, "GET", "/zinc/settings", "")).body, "\"thinking\":\"auto\"") != null);
     try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/settings", "{\"thinking\":\"max\"}")).status);
     _ = try T.call(a, home, "PUT", "/zinc/settings", "{\"instructions\":\"Be brief.\",\"tools\":{\"mode\":\"manual\"}}");
     const s = load(a, io, home);

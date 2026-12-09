@@ -271,8 +271,11 @@ pub fn requestBody(a: std.mem.Allocator, msgs: []const Value, s: TurnSettings, e
     var out: std.Io.Writer.Allocating = .init(a);
     var j: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .emit_null_optional_fields = false } };
     try j.beginObject();
-    try j.objectField("reasoning_effort");
-    try j.write(effortName(if (extra != null) "off" else s.thinking));
+    // auto: no field, so the budget follows the message (think_level.zig)
+    if (extra != null or !std.mem.eql(u8, s.thinking, "auto")) {
+        try j.objectField("reasoning_effort");
+        try j.write(effortName(if (extra != null) "off" else s.thinking));
+    }
     inline for (.{ "temperature", "top_p", "top_k", "max_tokens", "seed", "tool_choice" }) |k| if (@field(s, k)) |v| if (extra == null) {
         try j.objectField(k);
         try j.write(v);
@@ -308,7 +311,7 @@ fn settingsFor(a: std.mem.Allocator, cfg: http.ServerConfig, req_settings: ?Valu
         s.rich = v.bool;
     };
     if (cs.str(o.object, "tool_choice")) |v| s.tool_choice = v;
-    if (cs.str(o.object, "thinking")) |v| for ([_][]const u8{ "off", "low", "high", "xhigh" }) |t| if (std.mem.eql(u8, t, v)) {
+    if (cs.str(o.object, "thinking")) |v| for ([_][]const u8{ "auto", "off", "low", "medium", "high", "xhigh" }) |t| if (std.mem.eql(u8, t, v)) {
         s.thinking = t;
     };
     inline for (.{ "temperature", "top_p" }) |k| if (o.object.get(k)) |v| switch (v) {
@@ -572,6 +575,9 @@ test "rich answers: a system section only when the turn asks" {
     const msgs = [_]Value{try cs.message(a, "m", "user", "hi")};
     const off = try requestBody(a, &msgs, .{ .system = "Be brief.", .runtime = "Now.", .thinking = "high" }, null);
     try std.testing.expectEqualStrings("{\"reasoning_effort\":\"high\",\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"system\",\"content\":\"Now.\"},{\"role\":\"user\",\"content\":\"hi\"}]}", off);
+    // auto sends no effort: the budget follows the message
+    const auto = try requestBody(a, &msgs, .{ .thinking = "auto" }, null);
+    try std.testing.expectEqualStrings("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", auto);
     // after the stable text (the prefix new chats share), before the runtime block
     const on = try requestBody(a, &msgs, .{ .system = "Be brief.", .runtime = "Now.", .thinking = "high", .rich = true }, null);
     const v = try std.json.parseFromSliceLeaky(Value, a, on, .{});
