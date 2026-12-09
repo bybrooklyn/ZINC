@@ -22,7 +22,7 @@ def one(i, a, out, go):
             continue
         d = json.loads(line[6:])
         ch = d.get("choices") or []
-        if ch and (ch[0].get("delta") or {}).get("content"):
+        if ch and any(isinstance(v, str) and v for v in (ch[0].get("delta") or {}).values()):
             n += 1
             if first is None:
                 first = time.time()
@@ -46,6 +46,8 @@ def main():
     for t in ts:
         t.join()
     rs = [out[i] for i in range(a.n) if i in out and out[i][1]]
+    if not rs:
+        raise SystemExit("no tokens streamed")
     toks = sum(r[3] for r in rs)
     # steady window: from the last stream's first token to the first stream's finish
     lo, hi = max(r[1] for r in rs), min(r[2] for r in rs)
