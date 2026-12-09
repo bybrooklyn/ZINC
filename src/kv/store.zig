@@ -53,6 +53,7 @@ pub const PrefixStore = struct {
             return h;
         }
         const copy = try self.allocator.dupe(u8, payload);
+        errdefer self.allocator.free(copy);
         try self.pages.put(h, .{ .hash = h, .payload = copy, .refs = 1 });
         return h;
     }
@@ -76,11 +77,13 @@ pub const PrefixStore = struct {
         const prefix_hash = hashTokens(tokens[0..sealed_tokens]);
         const gdn_hash = try self.putSealedPage(gdn_state_bytes);
 
+        const ph_copy = try self.allocator.dupe(PageHash, page_hashes);
+        errdefer self.allocator.free(ph_copy);
+        try self.manifests.ensureUnusedCapacity(1);
         if (self.manifests.fetchRemove(prefix_hash)) |old| {
             self.allocator.free(old.value.page_hashes);
         }
-        const ph_copy = try self.allocator.dupe(PageHash, page_hashes);
-        try self.manifests.put(prefix_hash, .{
+        self.manifests.putAssumeCapacity(prefix_hash, .{
             .prefix_hash = prefix_hash,
             .sealed_tokens = sealed_tokens,
             .page_hashes = ph_copy,
