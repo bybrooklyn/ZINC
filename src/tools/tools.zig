@@ -22,6 +22,8 @@ pub const dates = @import("dates.zig");
 pub const rank = @import("rank.zig");
 pub const engines = @import("engines.zig");
 pub const webtools = @import("webtools.zig");
+pub const pacer = @import("pacer.zig");
+pub const searx_public = @import("searx_public.zig");
 
 /// What serve hands the HTTP layer: the built-ins (and MCP tools) and what they reach.
 pub const Runtime = struct {
