@@ -462,6 +462,29 @@ pub const State = struct {
     }
 };
 
+test "rope at 1.1M positions: f32 angles as transformers computes them; drift from f64 measured" {
+    var st: State = undefined;
+    st.spans = .empty;
+    var inv: [32]f32 = undefined;
+    for (&inv, 0..) |*f, i| f.* = 1.0 / std.math.pow(f32, 1e7, @as(f32, @floatFromInt(2 * i)) / 64.0);
+    st.inv_freq = &inv;
+    var c: [32]f32 = undefined;
+    var s: [32]f32 = undefined;
+    var worst: f64 = 0;
+    for ([_]usize{ 1 << 20, 1_100_000 }) |p| {
+        st.ropeAt(st.pos3(p), &c, &s);
+        for (inv, c, s, 0..) |f, cc, ss, i| {
+            // modeling_qwen3_*: (inv_freq.float() @ position_ids.float()), then cos/sin in f32
+            const a32 = @as(f32, @floatFromInt(p)) * f;
+            try std.testing.expectEqual(@cos(a32), cc);
+            try std.testing.expectEqual(@sin(a32), ss);
+            const a64 = @as(f64, @floatFromInt(p)) / std.math.pow(f64, 1e7, @as(f64, @floatFromInt(2 * i)) / 64.0);
+            worst = @max(worst, @abs(@as(f64, cc) - @cos(a64)));
+        }
+    }
+    std.debug.print("rope at 1.1M: f32 angles (the upstream's) differ from f64 by up to {d:.3} in cos\n", .{worst});
+}
+
 test "rope positions around an image follow get_rope_index; text is plain rope" {
     var st: State = undefined;
     st.spans = .empty;

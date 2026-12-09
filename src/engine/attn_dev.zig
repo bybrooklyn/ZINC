@@ -5,7 +5,8 @@
 //! is rebuilt from the host when it may be stale (push, another state, a rewind, growth).
 //! NVFP4 host KV is mirrored as its codes (prep encodes, attend decodes in registers);
 //! ZINC_IDX_FP8=1 keeps the mirror's index keys in FP8 (the host's stay f32). What does
-//! not fit in VRAM runs on the CPU: fewer layers mirrored, or none (attn_fit.zig).
+//! not fit in VRAM: index keys alone for every layer first (the GPU picks the groups, the
+//! CPU attends; FP8 keys if f32 do not fit), whole layers in what is left (attn_fit.zig).
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
@@ -71,17 +72,30 @@ pub const Dims = struct {
 
 /// A layer's mirror (K, V rows; group keys; the open group's sum) and its norms; on when
 /// mirrored (else its core runs on the CPU).
-pub const Layer = struct { k: Ptr = 0, v: Ptr = 0, g: Ptr = 0, tail: Ptr = 0, norms: Ptr = 0, tail0: Ptr = 0, on: bool = false };
+/// keys: only its index keys mirrored (kg of them current), its core on the CPU (pick).
+pub const Layer = struct { k: Ptr = 0, v: Ptr = 0, g: Ptr = 0, tail: Ptr = 0, norms: Ptr = 0, tail0: Ptr = 0, on: bool = false, keys: bool = false, kg: usize = 0 };
 
 /// Tokens of room past the context when the mirror is (re)built (tests shrink it).
 pub var min_room: usize = 1024;
 /// The most tokens the mirror may hold (placement's plan, counted in BF16 rows): its
 /// bytes are the mirror's budget; past it, layers on the CPU core.
 pub var max_cap: usize = std.math.maxInt(usize);
+/// The plan's VRAM for the mirror (placement.attn_bytes; with --long-reserve the index keys
+/// at --ctx too); the larger of this and max_cap's rows is the budget.
+pub var plan_grant: usize = 0;
+/// Past this many tokens the mirror takes long_keys of VRAM on demand (the adaptive
+/// planner frees cache for it: xpf.planner) and gives it back when context is short again.
+pub var long_from: usize = @import("placement.zig").working;
+/// What a long context's mirror wants: every layer's f32 index keys at --ctx (keysGrant).
+pub var long_keys: usize = 0;
 /// VRAM the mirror leaves free (scratch allocated later).
 pub var vram_keep: usize = 256 << 20;
 /// FP8 index keys in the mirror (ZINC_IDX_FP8=1 at init).
 pub var idx_fp8 = false;
+/// Keys-only layers when whole ones do not fit (ZINC_IDX_KEYS=0: off, those on the CPU).
+pub var keys_mode = true;
+/// Selections made by pick (tests check the path ran).
+pub var picks: usize = 0;
 /// The mirror's VRAM budget in place of free - vram_keep (tests).
 pub var budget: ?usize = null;
 /// Before sizing: make `bytes` free past vram_keep if the expert cache borrowed them
@@ -110,6 +124,13 @@ pub const AttnDev = struct {
     combine_q: hal.Func,
     nv4: bool = false, // the mirror's K/V are NVFP4 (the host's codec at build)
     f8: bool = false, // its index keys are FP8
+    f8_cfg: bool = false, // asked for (else FP8 only when f32 keys do not fit)
+    iqd: Ptr = 0, // a keys-only layer's index queries (pick)
+    keys_ok: bool = true, // keys-only layers allowed (batch_dev's mirrors: no)
+    long_held: usize = 0, // VRAM taken past long_from (0: none)
+    // looked up lazily (null: the kernels above): score2, score2_8, topl, topf
+    g2: [4]hal.Func = @splat(null),
+    cs: Ptr = 0, // the two-level top-k's candidates: scores, then indices
     kst: Ptr = 0, // a page of f32 keys on the way to FP8
     stale: bool = true,
     off: bool = false, // building failed (out of VRAM): the CPU core until the next push
@@ -134,15 +155,17 @@ pub const AttnDev = struct {
         const vis = m.kb * m.gsz + m.gsz; // most tokens a query sees
         const splits = @min(32, (vis + 63) / 64);
         const f8 = (idx_fp8 or std.c.getenv("ZINC_IDX_FP8") != null) and m.D % 4 == 0;
-        a.* = .{ .gpa = gpa, .gpu = gpu, .m = m, .layers = &.{}, .splits = splits, .chunk = (vis + splits - 1) / splits, .f = undefined, .combine_q = undefined, .f8 = f8 };
+        a.* = .{ .gpa = gpa, .gpu = gpu, .m = m, .layers = &.{}, .splits = splits, .chunk = (vis + splits - 1) / splits, .f = undefined, .combine_q = undefined, .f8 = f8, .f8_cfg = f8 };
         errdefer a.free();
         a.layers = try gpa.alloc(?Layer, n_layers);
         @memset(a.layers, null);
         for (&a.f, [_][*:0]const u8{ "k_attn_prep", "k_attn_score", "k_attn_topk", "k_attn_attend", "k_attn_combine", "k_attn_prepq", "k_attn_score8", "k_attn_attend4", "k_attn_key8" }) |*f, n| f.* = try gpu.func(n);
         a.combine_q = try gpu.func("k_attn_combine_q");
+        for (&a.g2, [_][*:0]const u8{ "k_attn_score2", "k_attn_score2_8", "k_attn_topl", "k_attn_topf" }) |*f, n| f.* = gpu.func(n) catch null;
         a.meta = try gpu.allocF32(4 + 2 * m.rot);
         a.sel = try gpu.allocF32(m.kb);
         a.q = try gpu.allocF32(m.nh * m.hd);
+        a.iqd = try gpu.allocF32(m.ih * m.D);
         a.part = try gpu.allocF32(m.nh * splits * (m.hd + 2));
         a.stage = try gpu.allocF32(n_layers * m.stageWords());
         a.host_meta = try gpa.alloc(f32, 4 + 2 * m.rot);
@@ -169,6 +192,7 @@ pub const AttnDev = struct {
     }
 
     pub fn deinit(a: *AttnDev) void {
+        a.setLong(0);
         a.free();
         a.gpa.destroy(a);
     }
@@ -180,7 +204,7 @@ pub const AttnDev = struct {
             if (x.tail0 != 0) B.free(x.tail0);
         };
         a.gpa.free(a.layers);
-        for ([_]Ptr{ a.meta, a.sel, a.q, a.part, a.stage, a.kst }) |p| if (p != 0) B.free(p);
+        for ([_]Ptr{ a.meta, a.sel, a.q, a.iqd, a.part, a.stage, a.kst, a.cs }) |p| if (p != 0) B.free(p);
         a.gpa.free(a.host_meta);
         a.freeRound();
         if (a.ring.host_ptr != null) B.freeHostRing(&a.ring) else a.gpa.free(a.host_stage);
@@ -193,9 +217,13 @@ pub const AttnDev = struct {
                 p.* = 0;
             }
             x.on = false;
+            x.keys = false;
+            x.kg = 0;
         };
         if (a.scores != 0) B.free(a.scores);
+        if (a.cs != 0) B.free(a.cs);
         a.scores = 0;
+        a.cs = 0;
         a.cap = 0;
         a.stale = true;
     }
@@ -203,9 +231,27 @@ pub const AttnDev = struct {
     /// Room for cap tokens' scores (the mirror's own buffers are build's).
     pub fn reserve(a: *AttnDev, cap: usize) !void {
         if (a.scores != 0) B.free(a.scores);
+        if (a.cs != 0) B.free(a.cs);
         a.scores = 0;
+        a.cs = 0;
         a.scores = try a.gpu.allocF32(cap / a.m.gsz);
         a.cap = cap;
+        if (a.twoLevel()) a.cs = try B.alloc(topBlocks(cap / a.m.gsz) * a.m.kb * 8);
+    }
+
+    /// Scores a block of the first top-k level (matvec.cu TK_CH).
+    pub const tk_ch = 8192;
+    /// Groups past which the top-k runs in two levels (one block is ~0.44 ms at 1M).
+    pub var two_from: usize = 2 * tk_ch;
+    /// Groups from which score2 runs (shorter: the old kernel, 0.009 against 0.018 ms at 8K).
+    pub var score2_from: usize = tk_ch;
+
+    fn topBlocks(ng: usize) usize {
+        return (ng + tk_ch - 1) / tk_ch;
+    }
+
+    fn twoLevel(a: *const AttnDev) bool {
+        return a.g2[2] != null and a.g2[3] != null and a.cap / a.m.gsz >= two_from;
     }
 
     /// Whether this step can run on the mirror; rebuilds it first when it may be stale.
@@ -219,7 +265,7 @@ pub const AttnDev = struct {
         if (st.kv_f32 or a.off or (a.own_cap orelse max_cap) == 0) return false;
         const nv4 = st.kv_codec == .nvfp4;
         if (nv4 and a.m.hd % nvfp4.blk != 0) return false;
-        if (!a.stale and a.st == st and a.pos == st.pos and st.pos + n <= a.cap and a.nv4 == nv4) return true;
+        if (!a.stale and a.st == st and a.pos == st.pos and st.pos + n <= a.cap and a.nv4 == nv4 and !a.needLong(st.pos + n)) return true;
         a.build(st, n) catch |e| {
             a.dropMirror();
             if (e == error.KvMismatch) return false;
@@ -233,10 +279,50 @@ pub const AttnDev = struct {
     /// VRAM the mirror's rows take now.
     pub fn bytes(a: *const AttnDev) usize {
         var on: usize = 0;
+        var ko: usize = 0;
         for (a.layers) |l| if (l) |x| {
             on += @intFromBool(x.on);
+            ko += @intFromBool(x.keys);
         };
-        return if (on == 0) 0 else a.m.shape(a.nv4, a.f8).bytes(on, a.cap);
+        const sh = a.m.shape(a.nv4, a.f8);
+        if (on + ko == 0) return 0;
+        return fit.keysBytes(sh, on + ko, a.cap) + on * 2 * a.cap * sh.kvRow();
+    }
+
+    /// Whether n tokens want the long grant the mirror has not taken (and the plan lacks).
+    pub fn needLong(a: *const AttnDev, n: usize) bool {
+        return n > long_from and a.keys_ok and long_keys > a.long_held and long_keys > plan_grant and a.limit >= long_keys;
+    }
+
+    /// A long context's grant: the adaptive planner frees cache VRAM for long_keys first.
+    fn takeLong(a: *AttnDev) void {
+        if (@import("xpf.zig").planner) |p| _ = p(long_keys, long_keys);
+        a.setLong(long_keys);
+        long_takes += 1;
+    }
+
+    /// Long grants held over every mirror (xadapt.reserve).
+    pub var long_total: std.atomic.Value(usize) = .init(0);
+
+    /// Long grants taken (tests).
+    pub var long_takes: usize = 0;
+
+    /// A long conversation ended (retired): its mirror's VRAM back to the planner.
+    pub fn releaseLong(a: *AttnDev) void {
+        if (a.long_held == 0) return;
+        a.dropMirror();
+        a.setLong(0);
+    }
+
+    fn setLong(a: *AttnDev, v: usize) void {
+        _ = long_total.fetchAdd(v, .monotonic);
+        _ = long_total.fetchSub(a.long_held, .monotonic);
+        a.long_held = v;
+    }
+
+    /// Whether layer li has only its index keys mirrored (pick, then the CPU attends).
+    pub fn keysOn(a: *const AttnDev, li: usize) bool {
+        return if (a.layers[li]) |x| x.keys else false;
     }
 
     /// Whether layer li's core runs on the mirror.
@@ -266,33 +352,47 @@ pub const AttnDev = struct {
             if (kv[0].len != n or kv[1].len != n or as.groups.len != n / m.gsz or as.tail_n != n % m.gsz) return error.KvMismatch;
         };
         try a.gpu.segEnd(); // allocating and copying sync the stream: no capture open
-        if (n + more > a.cap or nv4 != a.nv4) {
+        const grow = a.needLong(n + more);
+        const shrink = n + more <= long_from and a.long_held > 0; // a long grant back
+        if (shrink) a.setLong(0);
+        if (n + more > a.cap or nv4 != a.nv4 or shrink or grow) {
             a.dropMirror();
+            if (grow) a.takeLong();
             a.nv4 = nv4;
-            const sh = m.shape(nv4, a.f8);
             var want: usize = 0;
             for (a.layers) |l| want += @intFromBool(l != null);
-            const planned = std.math.mul(usize, a.own_cap orelse max_cap, want * m.tokBytes()) catch std.math.maxInt(usize);
+            const planned = @max(plan_grant, a.long_held, std.math.mul(usize, a.own_cap orelse max_cap, want * m.tokBytes()) catch std.math.maxInt(usize));
             if (grant) |g| g(@min(planned, (n + more + @max(min_room, n / 4)) * want * m.tokBytes()), vram_keep);
             const avail = if (B.memInfo()) |mi| mi.free -| vram_keep else std.math.maxInt(usize);
             const bud = budget orelse @min(avail, planned, a.limit);
-            const p = fit.plan(sh, want, n, more, @max(min_room, n / 4), min_room, bud);
-            if (p.layers == 0) return error.MirrorDoesNotFit;
-            if (p.layers < want) std.debug.print("gpu attention: {d} of {d} layers fit in VRAM at {d} tokens, the rest on the CPU\n", .{ p.layers, want, n });
+            const sh0 = m.shape(nv4, a.f8_cfg);
+            const rm = @max(min_room, n / 4);
+            const p = if (keys_mode and a.keys_ok and !keysOff()) fit.planKeys(sh0, want, n, more, rm, min_room, bud) else fit.plan(sh0, want, n, more, rm, min_room, bud);
+            if (p.layers + p.keys == 0) return error.MirrorDoesNotFit;
+            a.f8 = a.f8_cfg or p.f8;
+            const sh = m.shape(nv4, a.f8);
+            if (p.layers < want) std.debug.print("gpu attention: {d} of {d} layers fit in VRAM at {d} tokens, {d} more with index keys alone{s}\n", .{ p.layers, want, n, p.keys, if (p.f8) " (FP8)" else "" });
             try a.reserve(p.cap);
-            var k = p.layers;
+            var k = p.layers + p.keys;
             for (a.layers) |*l| if (l.*) |*x| {
                 if (k == 0) break;
                 k -= 1;
+                x.g = try B.alloc(p.cap / m.gsz * sh.keyRow());
+                if (k < p.keys) {
+                    x.keys = true;
+                    continue;
+                }
                 x.k = try B.alloc(p.cap * sh.kvRow());
                 x.v = try B.alloc(p.cap * sh.kvRow());
-                x.g = try B.alloc(p.cap / m.gsz * sh.keyRow());
                 x.tail = try B.alloc(m.D * 4);
                 x.on = true;
             };
         }
         try a.gpu.segEnd();
-        for (st.layers, a.layers) |*ls, l| if (l) |x| if (x.on) try a.upLayer(&ls.attn.?, x, 0);
+        for (st.layers, a.layers) |*ls, *l| if (l.*) |*x| {
+            if (x.on) try a.upLayer(&ls.attn.?, x.*, 0);
+            if (x.keys) try a.upKeys(x, &ls.attn.?.groups, 0);
+        };
         try B.syncStream(a.gpu.stream); // the host pages may change once this returns
         a.st = st;
         a.pos = n;
@@ -338,6 +438,26 @@ pub const AttnDev = struct {
         }
     }
 
+    /// Keys-only layer x's device keys from group lo to the host's (f32 or FP8).
+    fn upKeys(a: *AttnDev, x: *Layer, r: *const Rows, lo: usize) !void {
+        if (lo < r.len) {
+            if (a.f8) try a.upKeys8(x.g, r, lo) else try upRows(x.g, r, lo, a.gpu.stream);
+        }
+        x.kg = r.len;
+    }
+
+    /// Keys-only layer li's top groups into sel (attn.core's selection at n_tok = meta's):
+    /// the host's new keys and the token's index queries iq (normed, roped) go up, sel down.
+    pub fn pick(a: *AttnDev, li: usize, groups: *const Rows, iq: []const f32, sel: []u32) !void {
+        const x = &a.layers[li].?;
+        picks += 1;
+        try a.gpu.segEnd();
+        try a.upKeys(x, groups, x.kg);
+        try a.gpu.put(a.iqd, iq[0 .. a.m.ih * a.m.D]);
+        try a.select(x.g, a.iqd);
+        try a.gpu.get(@ptrCast(sel), a.sel);
+    }
+
     /// Catch up with host rows written or cut since the mirror last matched (a speculative
     /// round): only rows from min(pos, st.pos) and the open group go up. A mirror that
     /// cannot (stale, another state, no room) is left to ready's rebuild.
@@ -350,10 +470,12 @@ pub const AttnDev = struct {
         const m = a.m;
         const from = @min(a.pos, st.pos);
         try a.gpu.segEnd();
-        for (st.layers, a.layers) |*ls, l| if (l) |x| if (x.on) {
+        for (st.layers, a.layers) |*ls, *l| if (l.*) |*x| if (x.on) {
             const as = &ls.attn.?;
             if (a.kvRows(as)[0].len != st.pos or as.groups.len != st.pos / m.gsz) return error.KvMismatch;
-            try a.upLayer(as, x, from);
+            try a.upLayer(as, x.*, from);
+        } else if (x.keys) {
+            x.kg = @min(x.kg, from / m.gsz); // pick sends the rest
         };
         if (from < st.pos) try B.syncStream(a.gpu.stream); // the host pages may change once this returns
         a.pos = st.pos;
@@ -368,6 +490,11 @@ pub const AttnDev = struct {
         @memcpy(a.host_meta[4 + r2 ..][0..r2], st.sin[0..r2]);
         st.ropeAt(st.pos3(pos - pos % a.m.gsz), a.host_meta[4 + 2 * r2 ..][0..r2], a.host_meta[4 + 3 * r2 ..][0..r2]);
         try a.gpu.put(a.meta, a.host_meta);
+    }
+
+    fn keysOff() bool {
+        const v = std.c.getenv("ZINC_IDX_KEYS") orelse return false;
+        return std.mem.eql(u8, std.mem.span(v), "0");
     }
 
     pub fn setMeta(a: *AttnDev, n_tok: usize) void {
@@ -422,7 +549,18 @@ pub const AttnDev = struct {
         var inv: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(m.D)));
         var p1 = [_]?*anyopaque{ &g, &q, &me, &sc, &ih, &D, &gs, &kb, &inv };
         const ng = a.cap / m.gsz;
-        try a.gpu.launch(a.f[if (a.f8) 6 else 1], .{ @intCast(@max(1, (ng + 63) / 64)), 1, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(m.scoreSmem()), &p1);
+        const s2 = if (m.ih <= 4 and m.D <= 512 and m.D % 4 == 0 and ng >= score2_from) a.g2[@intFromBool(a.f8)] else null;
+        if (s2) |f| {
+            try a.gpu.launch(f, .{ @intCast(@max(1, (ng + 255) / 256)), 1, 1 }, .{ 128, 1, 1 }, 0, &p1);
+        } else try a.gpu.launch(a.f[if (a.f8) 6 else 1], .{ @intCast(@max(1, (ng + 63) / 64)), 1, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(m.scoreSmem()), &p1);
+        if (a.twoLevel()) {
+            var cs = a.cs;
+            var ci = a.cs + topBlocks(ng) * m.kb * 4;
+            var pl = [_]?*anyopaque{ &sc, &me, &cs, &ci, &gs, &kb };
+            try a.gpu.launch(a.g2[2], .{ @intCast(topBlocks(ng)), 1, 1 }, .{ 1024, 1, 1 }, 0, &pl);
+            var pf = [_]?*anyopaque{ &cs, &ci, &me, &se, &gs, &kb };
+            return a.gpu.launch(a.g2[3], .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, &pf);
+        }
         var p2 = [_]?*anyopaque{ &sc, &me, &se, &gs, &kb };
         try a.gpu.launch(a.f[2], .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, &p2);
     }

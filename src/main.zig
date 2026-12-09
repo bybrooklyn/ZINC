@@ -214,6 +214,7 @@ fn run(init: std.process.Init) !u8 {
         if (args.len > 2 and std.mem.eql(u8, args[2], "rows")) return zinc.rows_bench.run(init.gpa, stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "mix")) return zinc.mix_bench.run(stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "prefill")) return zinc.pf_bench.run(io, arena, stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "long")) return zinc.long_bench.run(io, arena, stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "experts")) {
             if (args.len > 3 and std.mem.eql(u8, args[3], "--prefill-gpu")) return zinc.xpf_bench.run(io, arena, stdout);
             return zinc.expert_bench.run(io, arena, stdout);

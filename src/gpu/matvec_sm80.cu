@@ -325,10 +325,11 @@ __device__ __forceinline__ unsigned paOff(unsigned r, unsigned c) { return r * 5
 // (token t, KV head g), 4 warps; the heads are rows 0-7 of an m16 tile. Warp w takes dims
 // 64w..64w+63: its part of S = Q K^T over a 16-key tile, summed across warps in shared
 // memory, the online softmax (each warp the same), its dims of O += P V. Q and P in F16, K
-// and V F16 rows (k_bf16_f16), F32 sums. Tiles through cp.async, two stages.
+// and V F16 rows (k_bf16_f16), F32 sums. Tiles through cp.async, two stages. toff: as
+// k_pf_attend's (gathered K/V).
 extern "C" __global__ void __launch_bounds__(128) k_pf_attend_tc(const float *q, const float *gate,
     const unsigned short *K, const unsigned short *V, const unsigned *sel, float *out, unsigned p0,
-    unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, float scale) {
+    unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, float scale, unsigned toff) {
     __shared__ __align__(16) unsigned char sk[2][PA_K * 512], sv[2][PA_K * 512];
     __shared__ float ss[4][32][9];
     unsigned t = blockIdx.x, g = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
@@ -350,7 +351,7 @@ extern "C" __global__ void __launch_bounds__(128) k_pf_attend_tc(const float *q,
         for (int i = 0; i < PA_K * 32 / 128; i++) {
             unsigned e = tid + 128 * i, kr = e >> 5, ch = e & 31, j = tile * PA_K + kr;
             bool ok = j < nvis;
-            unsigned row = ok ? (j < nsg ? st[j / gsz] * gsz + j % gsz : ts + j - nsg) : 0;
+            unsigned row = ok ? (j < nsg ? st[j / gsz] * gsz + j % gsz : ts + j - nsg + toff) : 0;
             size_t o = (size_t)row * kvd + g * 256 + ch * 8;
             cpa16(sk[s] + paOff(kr, ch), K + o, ok);
             cpa16(sv[s] + paOff(kr, ch), V + o, ok);

@@ -93,6 +93,12 @@ pub fn step(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
 /// One token's attention at st.pos from its projections (qg = q x, kk, vv, iq = idx x;
 /// kk and iq are normed and rotated in place). Writes the gated head outputs to attn_out.
 pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, qg: []const f32, kk: []f32, vv: []const f32, iq: []f32, attn_out: []f32) !void {
+    return coreBy(c, st, a, as, li, qg, kk, vv, iq, attn_out, null);
+}
+
+/// core with the groups picked by `by` past the budget: by.pick(li, groups, iq, sel) (the
+/// GPU's copy of the keys, attn_dev.pick); null: scored here.
+pub fn coreBy(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, qg: []const f32, kk: []f32, vv: []const f32, iq: []f32, attn_out: []f32, by: anytype) !void {
     const q_dim = c.num_heads * c.head_dim;
     const q = st.attn_q[0..q_dim];
     const gate = st.attn_gate[0..q_dim];
@@ -108,6 +114,8 @@ pub fn core(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: us
     const sel = st.idx_sel[0..@min(n_groups, budget_groups)];
     if (n_groups <= budget_groups) {
         for (sel, 0..) |*s, i| s.* = @intCast(i);
+    } else if (@TypeOf(by) != @TypeOf(null)) {
+        try by.pick(li, &as.groups, iq[0 .. ih * D], sel);
     } else {
         try st.idx_scores.resize(alloc, n_groups);
         const scores = st.idx_scores.items;
@@ -220,6 +228,13 @@ pub fn batched(n: usize) bool {
 /// and out (core's slices). Norms, rope, the cache and the index groups go token by token;
 /// then the indexer selects for the whole chunk and blocks of tokens attend in parallel.
 pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, p0: usize, n: usize, qg: []f32, kk: []f32, vv: []const f32, iq: []f32, out: []f32) !void {
+    _ = try chunkBy(c, st, a, as, li, p0, n, qg, kk, vv, iq, out, null);
+}
+
+/// chunk with the groups picked by `by` (n >= 4): by.chunkSel(li, groups, p0, n, iq, sel)
+/// (the GPU's, pf_sel.zig); null: indexer.selectChunk. If by has attend(li, as, p0, n, q,
+/// sel) and it returns true, that attended (out untouched): true back.
+pub fn chunkBy(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: usize, p0: usize, n: usize, qg: []f32, kk: []f32, vv: []const f32, iq: []f32, out: []f32, by: anytype) !bool {
     const q_dim = c.num_heads * c.head_dim;
     const kv_dim = c.num_kv_heads * c.head_dim;
     const D = c.idx_head_dim;
@@ -232,7 +247,7 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
             st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
             try core(c, st, a, as, li, qg[t * 2 * q_dim ..][0 .. 2 * q_dim], kk[t * kv_dim ..][0..kv_dim], vv[t * kv_dim ..][0..kv_dim], iq[t * id ..][0..id], out[t * q_dim ..][0..q_dim]);
         }
-        return;
+        return false;
     }
     const alloc = st.allocator;
     const q = try alloc.alloc(f32, 2 * n * q_dim); // [n][q_dim] q, then [n][q_dim] gates
@@ -240,7 +255,13 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
     const gate = q[n * q_dim ..];
     const sel = try alloc.alloc(u32, n * kb);
     defer alloc.free(sel);
-    try chunkSelect(c, st, a, as, li, p0, n, qg, kk, vv, iq, q, sel);
+    if (@TypeOf(by) != @TypeOf(null)) {
+        try chunkPrep(c, st, a, as, p0, n, qg, kk, vv, iq, q, null);
+        try by.chunkSel(li, &as.groups, p0, n, iq, sel);
+        if (@hasDecl(@typeInfo(@TypeOf(by)).pointer.child, "attend")) {
+            if (try by.attend(li, as, p0, n, q, sel)) return true;
+        }
+    } else try chunkSelect(c, st, a, as, li, p0, n, qg, kk, vv, iq, q, sel);
 
     // blocks of tokens over the pool, each with its own softmax weights
     const blocks = @min(n, if (st.pool) |pl| 4 * (pl.threads.len + 1) else 1);
@@ -273,6 +294,7 @@ pub fn chunk(c: *const Config, st: *State, a: *const Attn, as: *AttnState, li: u
     };
     var job: Job = .{ .c = c, .st = st, .as = as, .p0 = p0, .n = n, .blocks = blocks, .kb = kb, .sel = sel, .q = q, .gate = gate, .w = w, .out = out };
     if (st.pool) |pl| pl.run(blocks, &job, Job.work) else Job.work(&job, 0);
+    return false;
 }
 
 /// The chunk's norms, rope, cache rows and index groups token by token, then the indexer's

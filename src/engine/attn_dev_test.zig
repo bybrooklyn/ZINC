@@ -194,7 +194,7 @@ test "decode with NVFP4 KV on the GPU matches the CPU NVFP4 step on the tiny mod
     try testing.expect(!t.gpu.failed);
 }
 
-test "GPU attention without room: some layers on the CPU, or all, the same logits" {
+test "GPU attention without room: index keys alone, some layers on the CPU, or all, the same logits" {
     const gpa = testing.allocator;
     var t: Tiny = undefined;
     try t.init();
@@ -212,12 +212,23 @@ test "GPU attention without room: some layers on the CPU, or all, the same logit
     // room for one layer of the first mirror (1056 tokens: the 1024 of room, aligned)
     const m = attn_dev.Dims.of(&t.model.cfg);
     attn_dev.budget = m.shape(false, false).bytes(1, 1056) + 64;
+    // keys-only layers first: both layers' keys, so no room is left for a whole one
+    @import("attn_fit.zig").prefer_keys = true;
+    defer @import("attn_fit.zig").prefer_keys = false;
+    const p0 = attn_dev.picks;
+    var ko = try t.run(.bf16, true, got);
+    defer ko.deinit();
+    var cnt = layerCount(t.dev.ad.?);
+    try testing.expect(cnt[0] + cnt[1] == 2 and cnt[1] >= 1 and attn_dev.picks > p0);
+    try testing.expect(worstRel(want, got) < 1e-4);
+    // without them (ZINC_IDX_KEYS=0): one whole layer, the other on the CPU
+    attn_dev.keys_mode = false;
+    defer attn_dev.keys_mode = true;
+    t.dev.ad.?.dropMirror();
     var one = try t.run(.bf16, true, got);
     defer one.deinit();
-    const a = t.dev.ad.?;
-    var on: usize = 0;
-    for (0..a.layers.len) |li| on += @intFromBool(a.has(li));
-    try testing.expectEqual(@as(usize, 1), on);
+    cnt = layerCount(t.dev.ad.?);
+    try testing.expect(cnt[0] == 1 and cnt[1] == 0);
     try testing.expect(worstRel(want, got) < 1e-4);
     // none fits: the CPU core for every layer
     attn_dev.budget = 0;
@@ -257,6 +268,74 @@ test "a mirror's own cap (an MTP head's) holds where max_cap allows none, the sa
     var none = try t.run(.bf16, true, got);
     defer none.deinit();
     try testing.expect(a.cap == 0 and worstRel(want, got) < 1e-4);
+}
+
+var planner_calls: usize = 0;
+fn testPlanner(min: u64, want: u64) u64 {
+    _ = min;
+    planner_calls += 1;
+    return want;
+}
+
+test "long context's mirror grant: taken through the planner past long_from, back when short, released" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    defer model_zig.devstep.gpu_attn = false;
+    const xpf = @import("xpf.zig");
+    const saved = .{ attn_dev.long_from, attn_dev.long_keys, attn_dev.max_cap, attn_dev.min_room, xpf.planner };
+    defer {
+        attn_dev.long_from = saved[0];
+        attn_dev.long_keys = saved[1];
+        attn_dev.max_cap = saved[2];
+        attn_dev.min_room = saved[3];
+        xpf.planner = saved[4];
+    }
+    attn_dev.long_from = 16;
+    attn_dev.min_room = 8;
+    attn_dev.max_cap = 24; // the short plan: room for 24 tokens
+    const m = attn_dev.Dims.of(&t.model.cfg);
+    attn_dev.long_keys = m.shape(false, false).bytes(2, 256); // the long grant: whole layers to 256
+    xpf.planner = testPlanner;
+    const V = t.model.cfg.vocab_size;
+    const n = 40;
+    const want = try gpa.alloc(f32, n * V);
+    defer gpa.free(want);
+    const got = try gpa.alloc(f32, n * V);
+    defer gpa.free(got);
+    var cpu = try t.run(.bf16, false, want);
+    defer cpu.deinit();
+    const takes = attn_dev.AttnDev.long_takes;
+    const calls = planner_calls;
+    var long = try t.run(.bf16, true, got);
+    defer long.deinit();
+    const a = t.dev.ad.?;
+    try testing.expect(attn_dev.AttnDev.long_takes == takes + 1 and planner_calls > calls);
+    try testing.expect(a.long_held == attn_dev.long_keys and a.full());
+    try testing.expect(worstRel(want, got) < 1e-4); // the same logits across the transition
+    // a short conversation: the grant goes back, a short mirror again
+    var short = try t.run(.bf16, true, got[0 .. 8 * V]);
+    defer short.deinit();
+    try testing.expect(a.long_held == 0 and a.cap <= 64);
+    try testing.expect(worstRel(want[0 .. 8 * V], got[0 .. 8 * V]) < 1e-4);
+    // a long one retired: released at once
+    var again = try t.run(.bf16, true, got);
+    defer again.deinit();
+    try testing.expect(a.long_held > 0);
+    a.releaseLong();
+    try testing.expect(a.long_held == 0 and a.bytes() == 0);
+    try testing.expect(!t.gpu.failed);
+}
+
+/// Whole layers and keys-only layers of a mirror.
+fn layerCount(a: *const attn_dev.AttnDev) [2]usize {
+    var n: [2]usize = .{ 0, 0 };
+    for (0..a.layers.len) |li| {
+        n[0] += @intFromBool(a.has(li));
+        n[1] += @intFromBool(a.keysOn(li));
+    }
+    return n;
 }
 
 /// Gaussian queries and keys; with ties, a quarter of the keys repeat an earlier one.
@@ -490,4 +569,26 @@ test "ZINC_ATTN_BENCH=1: GPU attention a layer at 100K tokens, BF16 vs NVFP4 KV,
         }
     }
     std.debug.print("attention a layer, {d}K tokens: select {d:.3} ms (f32 keys, {d:.1} MB) / {d:.3} ms (fp8 keys, {d:.1} MB); attend {d:.3} ms (BF16 KV, {d} MB) / {d:.3} ms (NVFP4 KV, {d} MB)\n", .{ n / 1000, sel[0], @as(f64, @floatFromInt(keys.len * 4)) / 1e6, sel[1], @as(f64, @floatFromInt(codes.len)) / 1e6, att[0], 2 * bb.len / 1000000, att[1], 2 * nb.len / 1000000 });
+}
+
+test "the long grant is asked per mirror: not by one without keys-only layers, nor past its limit" {
+    const saved = .{ attn_dev.long_from, attn_dev.long_keys, attn_dev.plan_grant };
+    defer {
+        attn_dev.long_from = saved[0];
+        attn_dev.long_keys = saved[1];
+        attn_dev.plan_grant = saved[2];
+    }
+    attn_dev.long_from = 100;
+    attn_dev.long_keys = 1000;
+    attn_dev.plan_grant = 0;
+    var a: attn_dev.AttnDev = undefined;
+    a.long_held = 0;
+    a.keys_ok = true;
+    a.limit = 5000;
+    try testing.expect(a.needLong(200) and !a.needLong(50));
+    a.keys_ok = false; // batch_dev's mirrors
+    try testing.expect(!a.needLong(200));
+    a.keys_ok = true;
+    a.limit = 999; // a limit under the grant
+    try testing.expect(!a.needLong(200));
 }

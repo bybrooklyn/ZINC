@@ -1952,8 +1952,8 @@ __device__ unsigned ad_scan(bool flag, unsigned *ws, unsigned *total) {
     return r;
 }
 
-// The top kb groups by score, ties to the lower index, ascending (math.selectTopK); every
-// group when under budget. One block: radix select of the kb-th score, then an ordered pass.
+// The top kb of n scores, ties to the lower position, ascending (math.selectTopK); every
+// position when n <= kb. The whole block: radix select of the kb-th score, an ordered pass.
 __device__ void ad_topk(const float *scores, unsigned n, unsigned *sel, unsigned kb) {
     __shared__ unsigned hist[256], ws[33], s_need, s_pre;
     unsigned tid = threadIdx.x;
@@ -2001,6 +2001,117 @@ __device__ void ad_topk(const float *scores, unsigned n, unsigned *sel, unsigned
 extern "C" __global__ void __launch_bounds__(1024) k_attn_topk(const float *scores, const unsigned *meta, unsigned *sel,
     unsigned gsz, unsigned kb) {
     ad_topk(scores, meta[0] / gsz, sel, kb);
+}
+
+// Two levels for long contexts: block b keeps the top kb of scores [b TK_CH, +TK_CH) as
+// (score, index) in index order (the last block padded with -inf), then one block picks
+// the top kb of those. The order (score down, index up) is total, so the same set.
+#define TK_CH 8192u
+__device__ void ad_topl(const float *scores, unsigned n, float *cs, unsigned *ci, unsigned kb) {
+    unsigned b = blockIdx.x, lo = b * TK_CH;
+    if (n <= kb || lo >= n) return;
+    unsigned m = min(TK_CH, n - lo);
+    float *os = cs + (size_t)b * kb;
+    unsigned *oi = ci + (size_t)b * kb;
+    if (m > kb) ad_topk(scores + lo, m, oi, kb);
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < kb; i += blockDim.x) {
+        unsigned p = m > kb ? oi[i] : i;
+        bool ok = p < m;
+        os[i] = ok ? scores[lo + p] : -INFINITY;
+        oi[i] = ok ? lo + p : 0xffffffffu;
+    }
+}
+
+__device__ void ad_topf(const float *cs, const unsigned *ci, unsigned n, unsigned *sel, unsigned kb) {
+    if (n <= kb) {
+        for (unsigned i = threadIdx.x; i < n; i += blockDim.x) sel[i] = i;
+        return;
+    }
+    ad_topk(cs, (n + TK_CH - 1) / TK_CH * kb, sel, kb);
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < kb; i += blockDim.x) sel[i] = ci[sel[i]];
+}
+
+extern "C" __global__ void __launch_bounds__(1024) k_attn_topl(const float *scores, const unsigned *meta, float *cs,
+    unsigned *ci, unsigned gsz, unsigned kb) {
+    ad_topl(scores, meta[0] / gsz, cs, ci, kb);
+}
+
+extern "C" __global__ void __launch_bounds__(1024) k_attn_topf(const float *cs, const unsigned *ci, const unsigned *meta,
+    unsigned *sel, unsigned gsz, unsigned kb) {
+    ad_topf(cs, ci, meta[0] / gsz, sel, kb);
+}
+
+// ad_score's sums, 256 groups a block of 128 threads: a thread takes 2 groups x up to 4
+// heads (8 independent chains), the keys through shared memory 16 dims at a time (small
+// enough for 4 blocks an SM). D % 4 == 0, D <= 512.
+#define S2_C 16
+template <bool F8>
+__device__ void ad_score2(const void *groups, const float *iq, unsigned ng, float *scores, unsigned ih, unsigned D, float inv) {
+    __shared__ float sk[256][S2_C + 1], sq[4 * 512];
+    unsigned g0 = blockIdx.x * 256, tid = threadIdx.x;
+    if (g0 >= ng) return;
+    for (unsigned j = tid; j < ih * D; j += blockDim.x) sq[j] = iq[j];
+    float acc[2][4];
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int h = 0; h < 4; h++) acc[i][h] = 0.f;
+    for (unsigned d0 = 0; d0 < D; d0 += S2_C) {
+        __syncthreads();
+        for (unsigned j = tid; j < 256 * (S2_C / 4); j += blockDim.x) { // 4 dims a load
+            unsigned r = j / (S2_C / 4), c = j % (S2_C / 4) * 4, g = g0 + r, d = d0 + c;
+            float v[4] = {0.f, 0.f, 0.f, 0.f};
+            if (g < ng && d < D) {
+                if (F8) {
+                    const unsigned char *row = (const unsigned char *)groups + (size_t)g * (D + 4);
+                    unsigned w = *(const unsigned *)(row + d);
+                    float sc = *(const float *)(row + D);
+#pragma unroll
+                    for (int e = 0; e < 4; e++) v[e] = __fmul_rn(ad_e4m3f((w >> 8 * e) & 255), sc);
+                } else {
+                    float4 x = *(const float4 *)((const float *)groups + (size_t)g * D + d);
+                    v[0] = x.x, v[1] = x.y, v[2] = x.z, v[3] = x.w;
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < 4; e++) sk[r][c + e] = v[e];
+        }
+        __syncthreads();
+        unsigned dn = min((unsigned)S2_C, D - d0);
+        for (unsigned c = 0; c < dn; c++) {
+            float k0 = sk[tid][c], k1 = sk[tid + 128][c];
+#pragma unroll
+            for (unsigned h = 0; h < 4; h++)
+                if (h < ih) {
+                    float q = sq[h * D + d0 + c];
+                    acc[0][h] = __fadd_rn(acc[0][h], __fmul_rn(q, k0));
+                    acc[1][h] = __fadd_rn(acc[1][h], __fmul_rn(q, k1));
+                }
+        }
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned g = g0 + tid + 128 * i;
+        float sum = 0.f;
+#pragma unroll
+        for (unsigned h = 0; h < 4; h++)
+            if (h < ih) sum = __fadd_rn(sum, fmaxf(acc[i][h], 0.f));
+        if (g < ng) scores[g] = __fmul_rn(sum, inv);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_attn_score2(const float *groups, const float *iq, const unsigned *meta,
+    float *scores, unsigned ih, unsigned D, unsigned gsz, unsigned kb, float inv) {
+    unsigned ng = meta[0] / gsz;
+    if (ng > kb) ad_score2<false>(groups, iq, ng, scores, ih, D, inv);
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_attn_score2_8(const unsigned char *groups, const float *iq,
+    const unsigned *meta, float *scores, unsigned ih, unsigned D, unsigned gsz, unsigned kb, float inv) {
+    unsigned ng = meta[0] / gsz;
+    if (ng > kb) ad_score2<true>(groups, iq, ng, scores, ih, D, inv);
 }
 
 // Online-softmax attention of query head blockIdx.x over visible tokens [y*chunk, +chunk):
@@ -2487,9 +2598,11 @@ extern "C" __global__ void __launch_bounds__(256) k_pf_qprep(const float *qg, co
     }
 }
 
+// toff: the open tail's rows sit toff past their positions (pf_attn's gathered K/V: the
+// chunk's recent rows after the union of its groups; 0 otherwise, wrapping).
 extern "C" __global__ void __launch_bounds__(256) k_pf_attend(const float *q, const float *gate,
     const unsigned short *K, const unsigned short *V, const unsigned *sel, float *out, unsigned p0,
-    unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, float scale) {
+    unsigned nh, unsigned nkv, unsigned hd, unsigned gsz, unsigned kb, float scale, unsigned toff) {
     __shared__ uint4 sk[PF_T][33], sv[PF_T][33];
     __shared__ unsigned rows[PF_T];
     unsigned t = blockIdx.x, g = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -2508,7 +2621,7 @@ extern "C" __global__ void __launch_bounds__(256) k_pf_attend(const float *q, co
         unsigned cnt = min(PF_T, nvis - base);
         for (unsigned i = threadIdx.x; i < cnt; i += blockDim.x) {
             unsigned j = base + i;
-            rows[i] = j < nsg ? st[j / gsz] * gsz + j % gsz : ts + j - nsg;
+            rows[i] = j < nsg ? st[j / gsz] * gsz + j % gsz : ts + j - nsg + toff;
         }
         __syncthreads();
         for (unsigned i = threadIdx.x; i < cnt * u; i += blockDim.x) {

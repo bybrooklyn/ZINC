@@ -32,6 +32,8 @@ pub fn sizesOf(model: *const engine.Model, experts_file: u64) placement.Sizes {
         .experts_file = experts_file,
         .conv_tok = slots.perConversation(model, 1) - conv,
         .conv_fixed = conv,
+        .keys_tok = n_attn * c.idx_head_dim * 4 / @max(1, c.idx_group) + 1,
+        .gather = @import("../engine/pf_attn.zig").PfAttn.gatherBytes(c),
     };
 }
 
@@ -57,6 +59,10 @@ pub fn startup(model: *const engine.Model, free_vram: ?u64, out: *std.Io.Writer)
     placement.current = p;
     placement.mtp_pending = p.mtp_bytes + p.dflash_bytes;
     attn_dev.max_cap = if (p.vram != null) p.attn_cap else std.math.maxInt(usize);
+    attn_dev.plan_grant = @intCast(p.attn_bytes);
+    attn_dev.long_keys = @intCast(placement.keysGrant(sizesOf(model, placement.experts_file), p.ctx));
+    // reserved up front (--long-reserve), else what is free at a long prefill (it asks the planner)
+    @import("../engine/pf_attn.zig").PfAttn.gather_vram = if (p.vram != null and p.gather_bytes > 0) p.gather_bytes else null;
     try placement.format(p, out);
     try out.flush();
     return p;
@@ -67,7 +73,9 @@ pub fn dry(io: std.Io, gpa: std.mem.Allocator, w: placement.Want, vram: ?u64, ra
     if (os.darwin) return macDry(w.ctx, gpu, out);
     const v = vram orelse if (gpu) probeVram(gpa) else null;
     const r = ram orelse nonZero(load.availableRam(io));
-    try placement.format(placement.plan(placement.qwen4, v, r, w.fromEnv()), out);
+    const p = placement.plan(placement.qwen4, v, r, w.fromEnv());
+    try placement.format(p, out);
+    try longLine(p, out);
     try @import("../engine/xtier_plan.zig").table(out);
     if (engine.ram_budget.request) |n| if (engine.ram_budget.split(placement.qwen4, n, w.ctx, .{})) |b| try engine.ram_budget.format(b, out) else |_| try engine.ram_budget.refusal(placement.qwen4, n, .{}, out);
     try out.flush();
@@ -82,6 +90,19 @@ fn macDry(ctx: usize, gpu: bool, out: *std.Io.Writer) !void {
     const m: pm.Mac = .{ .ram = ram, .working_set = ws };
     try pm.format(pm.plan(placement.qwen4, pm.qwen4_weights, m, ctx), m, ctx, out);
     try out.flush();
+}
+
+/// What the --ctx cap needs past the mirror (docs/35): every layer's index keys on the GPU,
+/// and the KV in RAM, NVFP4 past --kv-nvfp4-after.
+fn longLine(p: placement.Plan, out: *std.Io.Writer) !void {
+    if (p.ctx <= placement.working) return;
+    const m = @import("../engine/long_cost.zig").mem(.{}, p.ctx);
+    const f = struct {
+        fn g(x: u64) f64 {
+            return @as(f64, @floatFromInt(x)) / (1 << 30);
+        }
+    }.g;
+    try out.print("at {d}K tokens: index keys {d:.2} GiB of VRAM when a conversation gets there (FP8 {d:.2}; mirror now {d:.2}), KV {d:.2} GiB of RAM in NVFP4 ({d:.2} BF16) + keys {d:.2}\n", .{ p.ctx >> 10, f(m.keys_f32), f(m.keys_f8), f(p.attn_bytes), f(m.kv_nv4), f(m.kv_bf16), f(m.keys_f32) });
 }
 
 fn probeVram(gpa: std.mem.Allocator) ?u64 {

@@ -309,6 +309,7 @@ pub const BatchDev = struct {
             others += x.bytes();
         };
         a.limit = total -| others;
+        a.keys_ok = false; // batch rounds attend keys-only layers on the CPU: no picks
         return a;
     }
 

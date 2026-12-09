@@ -329,7 +329,7 @@ void main() {
 // Tiles of 32 visible K and V rows go through shared memory once for the workgroup's heads;
 // a warp's 32 partial dots are reduce-scattered so lane j ends with key j's score.
 #ifdef K_k_pf_attend
-PC { ptr q, gate, K, V, sel, out_; uint p0, nh, nkv, hd, gsz, kb; float scale; } p;
+PC { ptr q, gate, K, V, sel, out_; uint p0, nh, nkv, hd, gsz, kb; float scale; uint toff; } p;
 shared uvec4 sk[32 * 33], sv[32 * 33];
 shared uint rows[32];
 float p_[32];
@@ -362,7 +362,7 @@ void main() {
         uint cnt = min(32u, nvis - base);
         for (uint i = TID.x; i < cnt; i += BDIM.x) {
             uint j = base + i;
-            rows[i] = j < nsg ? st.v[j / gsz] * gsz + j % gsz : ts + j - nsg;
+            rows[i] = j < nsg ? st.v[j / gsz] * gsz + j % gsz : ts + j - nsg + p.toff; // (toff: the CUDA twin's gathered K/V; 0 here)
         }
         barrier();
         for (uint i = TID.x; i < cnt * u; i += BDIM.x) {

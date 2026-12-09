@@ -44,6 +44,7 @@ pub const Config = struct {
     ple_conv_kernel: usize,
     ngram_size: usize,
     heads_per_ngram: usize,
+    max_pos: usize = 0, // max_position_embeddings (0: not given): positions past it are untrained
 
     pub fn numLayers(self: *const Config) usize {
         return self.layer_kinds.len;
@@ -207,6 +208,9 @@ pub const Config = struct {
             cfg.ngram_size = try int(o, "ngram_size");
             cfg.heads_per_ngram = try int(o, "heads_per_ngram");
         }
+        if (o.get("max_position_embeddings")) |v| if (v == .integer and v.integer > 0) {
+            cfg.max_pos = @intCast(v.integer);
+        };
         try cfg.validate(o);
         return cfg;
     }
@@ -313,6 +317,24 @@ test "a config refused after its layer list frees what it allocated" {
         try std.testing.expectError(Error.InvalidConfig, Config.parse(fa.allocator(), bad));
         try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
     }
+}
+
+test "rope as the real config.json gives it: plain (no YaRN), theta 1e7, a quarter rotated, 1M positions" {
+    const a = std.testing.allocator;
+    // the tiny config carries the real model's rope_parameters and max_position_embeddings
+    const tiny = @embedFile("../testdata/qwen4_tiny/config.json");
+    const real_rope = "\"mrope_interleaved\": true,\n      \"mrope_section\": [\n        11,\n        11,\n        10\n      ],\n      \"partial_rotary_factor\": 0.25,\n      \"rope_theta\": 10000000,\n      \"rope_type\": \"default\"";
+    try std.testing.expect(std.mem.indexOf(u8, tiny, real_rope) != null);
+    const c = try Config.parse(a, tiny);
+    defer a.free(c.layer_kinds);
+    defer a.free(c.ple_layer_ids);
+    try std.testing.expectEqual(@as(f64, 1e7), c.rope_theta);
+    try std.testing.expectEqual(c.head_dim / 4, c.rotary_dim);
+    try std.testing.expectEqual(@as(usize, 1 << 20), c.max_pos);
+    // a scaled rope would be computed wrong: refused
+    const yarn = try std.mem.replaceOwned(u8, a, tiny, "\"rope_type\": \"default\"", "\"rope_type\": \"yarn\"");
+    defer a.free(yarn);
+    try std.testing.expectError(Error.UnsupportedConfig, Config.parse(a, yarn));
 }
 
 test "config: an indexer wider than the CPU kernel's block is refused" {

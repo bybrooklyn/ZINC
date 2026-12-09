@@ -549,6 +549,7 @@ test {
     _ = @import("q6_kernel_test.zig");
     _ = @import("q6_dispatch_test.zig");
     _ = @import("attn_fit.zig");
+    _ = @import("long_cost.zig");
     _ = @import("attn_dev_test.zig");
     _ = @import("q8g_test.zig");
     _ = @import("verify_test.zig");
@@ -600,6 +601,8 @@ test {
     _ = @import("xhot.zig");
     _ = @import("xpf_cost.zig");
     _ = @import("pf_attn_test.zig");
+    _ = @import("pf_sel_test.zig");
+    _ = @import("needle_test.zig");
     _ = @import("ttft_test.zig");
     _ = @import("ple_drop_test.zig");
     _ = @import("ple_gpu_test.zig");

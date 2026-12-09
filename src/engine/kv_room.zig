@@ -81,42 +81,68 @@ pub fn check(model: *const Model, st: *const State, total: usize) !Choice {
         .bf16_tok = tokenBytes(model, .bf16),
         .nv_tok = tokenBytes(model, .nvfp4),
         .key_tok = groupBytes(model) / @max(1, model.cfg.idx_group),
-        // the warm start's experts copy will still take its share
-        .avail = if (avail()) |a| a -| @import("warm.zig").pendingBytes() else null,
+        // the warm start's experts copy will still take its share, and past the working
+        // context prefill's gathered K/V its pageable staging
+        .avail = if (avail()) |a| a -| @import("warm.zig").pendingBytes() -| gatherRam(model, total) else null,
         .after = if (nv_ok) nvfp4_after else std.math.maxInt(usize),
         .margin = margin,
     });
 }
 
+/// RAM prefill's gathered K/V may stage for a context of `total` tokens (pf_attn.zig).
+pub fn gatherRam(model: *const Model, total: usize) u64 {
+    if (total <= @import("placement.zig").working) return 0;
+    const pf = @import("pf_attn.zig").PfAttn;
+    const c = &model.cfg;
+    return @min(total, pf.max_gather) * 4 * c.num_kv_heads * c.head_dim;
+}
+
 /// Re-encode st's BF16 KV rows as NVFP4, a layer at a time (its BF16 pages go back before
-/// the next layer's are encoded), and switch the state's codec.
+/// the next layer's are encoded), pages spread over the pool, and switch the state's codec.
+/// (One thread took ~15 s at 131072 tokens.)
 pub fn toNvfp4(st: *State, model: *const Model) !void {
     if (st.kv_codec == .nvfp4 or st.kv_f32) return;
     const c = &model.cfg;
     const hd = c.head_dim;
-    if (hd % nvfp4.blk != 0) return error.UnsupportedHeadDim;
-    const rb = nvfp4.rowBytes(hd);
-    const row = try st.allocator.alloc(f32, hd);
-    defer st.allocator.free(row);
+    if (hd % nvfp4.blk != 0 or hd > max_hd) return error.UnsupportedHeadDim;
     for (st.layers) |*ls| if (ls.attn) |*as| {
         for ([_][2]*@TypeOf(as.k){ .{ &as.k, &as.k4 }, .{ &as.v, &as.v4 } }) |p| {
             const src = p[0];
             const dst = p[1];
-            dst.truncate(0);
-            for (0..src.len) |t| {
-                const in = std.mem.bytesAsSlice(u16, src.row(t));
-                const out = try dst.put(st.allocator, t);
-                for (0..c.num_kv_heads) |h| {
-                    for (row, in[h * hd ..][0..hd]) |*x, b| x.* = bf16ToF32(b);
-                    nvfp4.encodeRow(row, out[h * rb ..][0..rb]);
-                }
-            }
+            try dst.resetTo(st.allocator, src.len);
+            var job: Job = .{ .src = src, .dst = dst, .nkv = c.num_kv_heads, .hd = hd };
+            if (st.pool) |pl| pl.run(dst.pages.items.len, &job, Job.work) else for (0..dst.pages.items.len) |i| Job.work(&job, i);
             src.truncate(0);
             src.trim();
         }
     };
     st.kv_codec = .nvfp4;
 }
+
+const max_hd = 1024;
+
+/// toNvfp4's work on one page of the NVFP4 table.
+pub const Job = struct {
+    src: *const @import("../kv/pages.zig").Rows,
+    dst: *@import("../kv/pages.zig").Rows,
+    nkv: usize,
+    hd: usize,
+    pub fn work(p: *anyopaque, i: usize) void {
+        const j: *Job = @ptrCast(@alignCast(p));
+        const rb = nvfp4.rowBytes(j.hd);
+        const out = j.dst.fresh(i);
+        const t0 = i * j.dst.pageRows();
+        var row: [max_hd]f32 = undefined;
+        for (0..out.len / j.dst.row_bytes) |k| {
+            const in = std.mem.bytesAsSlice(u16, j.src.row(t0 + k));
+            const o = out[k * j.dst.row_bytes ..];
+            for (0..j.nkv) |h| {
+                for (row[0..j.hd], in[h * j.hd ..][0..j.hd]) |*x, b| x.* = bf16ToF32(b);
+                nvfp4.encodeRow(row[0..j.hd], o[h * rb ..][0..rb]);
+            }
+        }
+    }
+};
 
 /// MemAvailable from /proc/meminfo.
 pub fn procAvail() ?u64 {

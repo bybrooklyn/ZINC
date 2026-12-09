@@ -132,7 +132,8 @@ pub const Adapt = struct {
     /// VRAM of ours still to come: the MTP head, and the attention mirror's planned room
     /// (it sizes itself from free VRAM, so growth must not take it).
     pub fn reserve(a: *const Adapt) u64 {
-        const planned = if (placement.current) |p| p.attn_bytes else 0;
+        const long = @import("attn_dev.zig").AttnDev.long_total.load(.monotonic); // taken on demand, every mirror
+        const planned = @max(long, if (placement.current) |p| p.attn_bytes else 0) + (if (placement.current) |p| p.gather_bytes else 0);
         const made = if (a.dev) |d| (if (d.ad) |ad| ad.bytes() else 0) else 0;
         const room = if (borrow) @min(planned -| made, borrow_keep) else planned -| made;
         return placement.mtp_pending + placement.mtp_want.load(.monotonic) + room;

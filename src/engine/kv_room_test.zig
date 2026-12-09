@@ -227,6 +227,18 @@ test "kv room: a 1M cap allocates nothing for it" {
     try testing.expect(rss() -| r0 < 64 << 20); // loose: RSS also counts the test allocator
 }
 
+test "kv room: past the working context prefill's gather staging is not free RAM" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const c = &t.model.cfg;
+    try testing.expectEqual(@as(u64, 0), kv_room.gatherRam(&t.model, 32768));
+    try testing.expectEqual(@as(u64, 100_000 * 4 * c.num_kv_heads * c.head_dim), kv_room.gatherRam(&t.model, 100_000));
+    // capped at the largest gathered K/V
+    const pf = @import("pf_attn.zig").PfAttn;
+    try testing.expectEqual(pf.gatherBytes(c), kv_room.gatherRam(&t.model, 1 << 22));
+}
+
 test "kv room: a switch that runs out of memory starts the conversation over" {
     const gpa = testing.allocator;
     var t: Tiny = undefined;

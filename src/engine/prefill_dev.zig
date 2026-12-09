@@ -17,6 +17,7 @@ const moe = @import("moe.zig");
 const xpf = @import("xpf.zig");
 const xc = @import("xpf_cost.zig");
 const PfAttn = @import("pf_attn.zig").PfAttn;
+const PfSel = @import("pf_sel.zig").PfSel;
 const ttft = @import("ttft.zig");
 const pp = @import("pf_prof.zig");
 const Ptr = hal.DevPtr;
@@ -162,7 +163,6 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const gpu = d.gpu;
     const t_setup = ttft.now();
     split_off = if (std.c.getenv("ZINC_PF_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
-    gsel_off = !PfAttn.gpuSelect();
     route_off = if (std.c.getenv("ZINC_PF_ROUTE")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     const prof0 = Prof.take(st, gpu);
     defer Prof.take(st, gpu).since(prof0);
@@ -228,20 +228,30 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     errdefer d.pull(st) catch {};
     // attention first: it takes more off the CPU than the streamed experts
     const ahead = st.pf_ahead;
+    const total = st.pos + tokens.len + ahead;
+    // at long context decode's mirror (rebuilt after the prompt anyway) gives up its VRAM
+    if (total > long_from) if (d.ad) |x| x.dropMirror();
     // (leaving the expert ring its least: fewer K/V slots, not CPU experts)
     const leave = if (xpf.Opts.fromEnv()) |o| (if (plan.stream and @min(tokens.len, per) >= o.min_tokens and !d.xpf_off) streamDriverBytes(c, @min(tokens.len, per), if (lent) |l| l.host.len else 0) else 0) else 0;
-    // decode's expert cache (serve) gives back what attention's K/V and the ring want
+    // decode's expert cache (serve) gives back what attention's K/V, the selection's keys and the ring want
     if (hal.oom_hook) |h| if (tokens.len >= 1024) {
         var n_attn: usize = 0;
         for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
-        const want = PfAttn.slotBytes(c, n_attn, n_attn, st.pos + tokens.len + ahead, @min(tokens.len, per)) + (300 << 20) + leave;
+        const want = PfAttn.slotBytes(c, n_attn, n_attn, total, @min(tokens.len, per)) + PfSel.bytes(c, n_attn, total, @min(tokens.len, per)) + (300 << 20) + leave;
         const free = gpu.freeVram();
         if (want > free) _ = h(want - free);
     };
-    const pfa = if (st.kv_f32 or st.kv_codec != .bf16 or tokens.len + ahead < PfAttn.min_tokens) null else PfAttn.take(&d.pfa, st.allocator, gpu, c, st, st.layers, st.pos, st.pos + tokens.len + ahead, @min(tokens.len, per), leave) catch null;
+    // the selection first: index keys are 1/16 of K/V's bytes and take the most CPU time
+    const pfs = if (st.kv_f32 or st.trace != null or tokens.len + ahead < PfAttn.min_tokens) null else PfSel.take(&d.pfs, st.allocator, gpu, c, st, total, @min(tokens.len, per)) catch null;
+    defer if (ahead == 0 or pfs == null) dropSel(st);
+    errdefer dropSel(st);
+    const pfa = if (PfAttn.force_gather or st.kv_f32 or st.kv_codec != .bf16 or tokens.len + ahead < PfAttn.min_tokens) null else PfAttn.take(&d.pfa, st.allocator, gpu, c, st, st.layers, st.pos, total, @min(tokens.len, per), leave) catch null;
     // kept for the prompt's next slice, else its VRAM back to decode
     defer if (ahead == 0 or pfa == null) dropKept(st);
     errdefer dropKept(st);
+    // the context's K/V does not fit (or is NVFP4): each layer gathers what its groups need
+    const pfg = if (pfa == null and pfs != null) PfAttn.initGather(st.allocator, gpu, c, total, @min(tokens.len, per)) catch null else null;
+    defer if (pfg) |x| x.deinit();
     const kb = c.idx_budget / @max(1, c.idx_group);
     const stage = if (pfa) |x| x.staged() else null; // pinned: attention in two parts (attnParts)
     const psel = stage orelse try arena.allocator().alloc(u32, @min(tokens.len, per) * kb);
@@ -301,12 +311,21 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                     try gpu.get(ch.vv[0 .. n * kv_dim], b.pv);
                     try gpu.get(ch.iq[0 .. n * idn], b.pi);
                     const t0 = @import("gpu.zig").Gpu.now();
+                    const gsel = pfs != null and attn.batched(n);
                     if (on_dev) {
                         try attn.chunkPrep(c, st, a, &ls.attn.?, p0, n, ch.qg, ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0..0], tab);
                         ttft.addInner(.attn_prep, @import("gpu.zig").Gpu.now() - t0);
                         pp.mark(.attn_cpu);
                         try pfa.?.qprep(b.pq, a.q_norm1p, tab, n);
-                        try attnParts(c, st, pfa.?, &ls.attn.?, li, p0, n, ch.iq[0 .. n * idn], psel, b.o, stage != null);
+                        if (gsel) { // groups and attention all on the GPU
+                            try pfa.?.kvUp(li, &ls.attn.?, p0, n);
+                            try pfs.?.select(li, &ls.attn.?.groups, p0, n, ch.iq[0 .. n * idn], 0, n);
+                            try pfa.?.attendDev(li, p0, n, pfs.?.rows(0), b.o, 0);
+                        } else try attnParts(c, st, pfa.?, &ls.attn.?, li, p0, n, ch.iq[0 .. n * idn], psel, b.o, stage != null);
+                    } else if (gsel) { // the GPU's groups; gathered K/V on the GPU, else the CPU
+                        var gb: GatherBy = .{ .s = pfs.?, .x = pfg, .out = b.o, .nv4 = st.kv_codec == .nvfp4 };
+                        if (!try attn.chunkBy(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim], &gb))
+                            try gpu.put(b.o, ch.o[0 .. n * q_dim]);
                     } else {
                         try attn.chunk(c, st, a, &ls.attn.?, li, p0, n, ch.qg[0 .. n * 2 * q_dim], ch.kk[0 .. n * kv_dim], ch.vv[0 .. n * kv_dim], ch.iq[0 .. n * idn], ch.o[0 .. n * q_dim]);
                         try gpu.put(b.o, ch.o[0 .. n * q_dim]);
@@ -445,21 +464,11 @@ fn fit(d: *Dev, b: *Bufs, c: anytype, n: usize) !void {
     try d.gdnScratch(c.num_v_heads, n);
 }
 
-/// Groups and attention of a chunk prepared (queries on the GPU, qprep): groups picked on
-/// the GPU; or on the CPU, staged (pinned), in two parts: the second half's groups are
-/// picked while the GPU attends the first.
+/// Groups (on the CPU: ZINC_PF_GSEL=0, or tracing) and GPU attention of a chunk prepared
+/// (queries on the GPU, qprep); staged (pinned), in two parts: the second half's groups
+/// are picked while the GPU attends the first.
 fn attnParts(c: anytype, st: *State, x: *PfAttn, as: *attn.AttnState, li: usize, p0: usize, n: usize, iq: []const f32, sel: []u32, out: Ptr, staged: bool) !void {
     const kb = c.idx_budget / c.idx_group;
-    if (!gsel_off) { // the groups on the GPU too: nothing waits on the CPU
-        try x.kvUp(li, as, p0, n);
-        try x.select(li, as, p0, n, iq);
-        try x.attend(li, p0, n, &.{}, &.{}, &.{}, out, 0);
-        if (st.trace != null) { // the last token's groups for the trace
-            try x.gpu.get(@ptrCast(sel[0..kb]), x.sd + 4 * (n - 1) * kb);
-            attn.traceGroups(c, st, li, sel[0..@min((p0 + n) / c.idx_group, kb)]);
-        }
-        return;
-    }
     const h = if (staged and n >= 128 and !split_off) n / 2 else n;
     try x.kvUp(li, as, p0, n); // all of it first: K/V from pageable RAM may wait on the stream
     var at: usize = 0;
@@ -477,10 +486,44 @@ pub var pin: ?usize = null;
 pub var lend_min: usize = 1024;
 /// ZINC_PF_SPLIT=0: attention's groups and GPU work in one part (A/B).
 var split_off = false;
-/// ZINC_PF_GSEL=0: attention's groups picked on the CPU (A/B).
-var gsel_off = false;
 /// ZINC_PF_ROUTE=0: streamed experts' routing on the CPU from the logits (A/B).
 var route_off = false;
+
+/// attn.chunkBy's picker at long context: the GPU's groups (pf_sel), then attention over
+/// gathered K/V (pf_attn's gather mode) when their union fits.
+const GatherBy = struct {
+    s: *PfSel,
+    x: ?*PfAttn,
+    out: Ptr,
+    nv4: bool,
+    pub fn chunkSel(g: *GatherBy, li: usize, groups: anytype, p0: usize, n: usize, iq: []const f32, sel: []u32) !void {
+        return g.s.chunkSel(li, groups, p0, n, iq, sel);
+    }
+    pub fn attend(g: *GatherBy, li: usize, as: *const attn.AttnState, p0: usize, n: usize, q: []const f32, sel: []const u32) !bool {
+        _ = li;
+        const x = g.x orelse return false;
+        return x.gatherAttend(as, g.nv4, p0, n, q, sel, g.out);
+    }
+};
+
+/// Context past which a prefill frees decode's mirror first.
+pub var long_from: usize = 16384;
+
+/// A retired conversation's long-context mirror grant back to the planner.
+pub fn releaseLong(st: *const State) void {
+    const d = st.trunk orelse return;
+    const a = d.ad orelse return;
+    if (a.st == st) a.releaseLong();
+}
+
+/// Free the selection's device keys kept for st's next slice.
+pub fn dropSel(st: *const State) void {
+    const d = st.trunk orelse return;
+    const x = d.pfs orelse return;
+    if (x.owner != @as(*const anyopaque, st)) return;
+    x.deinit();
+    d.pfs = null;
+}
 
 /// Free attention's device K/V kept for st's next slice (a prompt cut short).
 pub fn dropKept(st: *const State) void {
@@ -636,9 +679,10 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
     var n_attn: usize = 0;
     for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
     const held = if (d.pfa) |x| PfAttn.slotBytes(c, x.slots, n_attn, x.cap, x.n_cap) else 0;
+    const held_sel = if (d.pfs) |x| PfSel.bytes(c, n_attn, x.cap, x.n_cap) else 0;
     // (with decode's expert cache: what it gives back on a refusal, hal.oom_hook)
     const cache = if (hal.oom_hook != null) if (@import("xadapt.zig").active) |a| a.x.heldBytes() else 0 else 0;
-    const free = d.gpu.freeVram() + d.pf.cap * buf + held + cache;
+    const free = d.gpu.freeVram() + d.pf.cap * buf + held + held_sel + cache;
     const layers = m.layers.len;
     // (none fits: the caller's chunk, the streamer and attention asking for themselves)
     var best: Plan = .{ .per = per, .stream = can_stream };
@@ -654,9 +698,10 @@ fn chunkPlan(m: *const Model, st: *const State, d: *Dev, n_tok: usize, per: usiz
                 if (i < cands.len and cand <= per) continue;
                 // attention at its least (a slot of K/V: layers take turns sending theirs up)
                 const kv = PfAttn.slotBytes(c, 1, n_attn, st.pos + n_tok + st.pf_ahead, cand);
+                const sel = PfSel.bytes(c, n_attn, st.pos + n_tok + st.pf_ahead, cand);
                 const xp = if (stream and cand >= opts.?.min_tokens) streamDriverBytes(c, cand, lent) else 0;
                 // (attention leaves 300 MB free; 50 MB of slack)
-                if (cand * tok + xp + kv + (350 << 20) > free) continue;
+                if (cand * tok + xp + kv + sel + (350 << 20) > free) continue;
                 const n = @min(cand, n_tok);
                 var ms = promptMs(d.xpf, c, n_tok, n, layers, stream);
                 if (lend) ms += lend_ms_per_gb * @as(f64, @floatFromInt(head)) / 1e9;

@@ -1,8 +1,7 @@
 //! Prefill attention on the GPU (matvec.cu k_pf_attend; k_pf_attend_tc on cc 8.0+, F16 on
 //! the tensor cores, its K/V kept F16 on the device). Queries are normed and roped here
 //! (qprep); the CPU keeps K's norms and rope, the cache rows and the group keys
-//! (attn.chunkPrep); the indexer's selection runs here too (select: the CPU's groups,
-//! k_pf_score's sums are its own; ZINC_PF_GSEL=0 picks them on the CPU);
+//! (attn.chunkPrep); the indexer's selection is pf_sel.zig's (its groups read in place);
 //! each chunk's new K/V rows go up into a device copy held for the prefill, and the output
 //! stays in VRAM for the o projection. ZINC_PF_ATTN=0 keeps attention on the CPU. While
 //! more of a prompt follows (State.pf_ahead) the copy is kept for the next call (take).
@@ -48,16 +47,13 @@ pub const PfAttn = struct {
     kb: u32,
     owner: ?*const anyopaque = null, // the State whose rows these are (take)
     stage: hal.HostRing = .{}, // pinned groups: a part's upload never waits
-    grp: []Ptr = &.{}, // each attention layer's group keys, [cap / gsz][D] f32
-    have_g: []usize = &.{}, // keys up, each layer
-    iqd: Ptr = 0, // [n][idn] the chunk's index queries
-    scd: Ptr = 0, // [tsub][cap / gsz] scores
-    tsub: usize = 0, // tokens a score pass
-    fs: hal.Func = null, // k_pf_score, k_pf_topk
-    ft: hal.Func = null,
-    ih: u32,
-    D: u32,
     last: []u8 = &.{}, // each layer's last K and V row up, to check they still stand
+    // gather mode (initGather): one K/V of cap rows for every layer, each call sending the
+    // union of its groups and its recent rows (BF16; NVFP4 hosts decoded)
+    gather: bool = false,
+    gk: []u16 = &.{}, // staged K rows, then V rows
+    gmap: []u32 = &.{}, // group -> its gathered index
+    gsel: []u32 = &.{}, // the groups renumbered
 
     /// Chunk-layers attended here (tests check the path ran).
     pub var calls: usize = 0;
@@ -73,21 +69,11 @@ pub const PfAttn = struct {
         return slotBytes(c, n_attn, n_attn, cap, n);
     }
 
-    /// bytes with `slots` layers' K/V resident (each layer's group keys always).
+    /// bytes with `slots` layers' K/V resident (the group keys are pf_sel.zig's).
     pub fn slotBytes(c: *const Config, slots: usize, n_attn: usize, cap: usize, n: usize) u64 {
+        _ = n_attn;
         const kvd = c.num_kv_heads * c.head_dim;
-        const idn = (c.idx_heads + 1) * c.idx_head_dim;
-        const keys = n_attn * (cap / c.idx_group) * c.idx_head_dim * 4;
-        return slots * cap * kvd * 4 + n * (8 * c.num_heads * c.head_dim + 4 * (c.idx_budget / c.idx_group) + 4 * c.rotary_dim + 4 * idn) + 4 * c.head_dim + keys + scoreBytes(cap / c.idx_group, n);
-    }
-
-    /// The score buffer: up to 32 MB, a row of ng groups a token.
-    fn scoreBytes(ng: usize, n: usize) usize {
-        return @max(1, ng) * 4 * subTokens(ng, n);
-    }
-
-    fn subTokens(ng: usize, n: usize) usize {
-        return std.math.clamp((32 << 20) / (@max(1, ng) * 4), 1, @max(1, n));
+        return slots * cap * kvd * 4 + n * (8 * c.num_heads * c.head_dim + 4 * (c.idx_budget / c.idx_group) + 4 * c.rotary_dim) + 4 * c.head_dim;
     }
 
     /// For contexts up to `cap` tokens in chunks of up to `n`; null when off, the shape is
@@ -113,7 +99,7 @@ pub const PfAttn = struct {
             return null;
         }
         const x = try gpa.create(PfAttn);
-        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .kv = &.{}, .have = &.{}, .held = &.{}, .slots = slots, .cap = cap, .n_cap = n, .nh = @intCast(c.num_heads), .nkv = @intCast(c.num_kv_heads), .hd = @intCast(c.head_dim), .gsz = @intCast(c.idx_group), .rot = @intCast(c.rotary_dim), .eps = c.rms_norm_eps, .kb = @intCast(c.idx_budget / c.idx_group), .ih = @intCast(c.idx_heads), .D = @intCast(c.idx_head_dim) };
+        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .kv = &.{}, .have = &.{}, .held = &.{}, .slots = slots, .cap = cap, .n_cap = n, .nh = @intCast(c.num_heads), .nkv = @intCast(c.num_kv_heads), .hd = @intCast(c.head_dim), .gsz = @intCast(c.idx_group), .rot = @intCast(c.rotary_dim), .eps = c.rms_norm_eps, .kb = @intCast(c.idx_budget / c.idx_group) };
         errdefer x.deinit();
         x.lix = try gpa.alloc(i32, c.layer_kinds.len);
         var i: i32 = 0;
@@ -141,32 +127,147 @@ pub const PfAttn = struct {
         x.tab = try B.alloc(n * 4 * c.rotary_dim);
         x.nrm = try B.alloc(4 * c.head_dim);
         x.stage = B.allocHostRing(n * 4 * x.kb) catch .{};
-        x.grp = try gpa.alloc(Ptr, n_attn);
-        @memset(x.grp, 0);
-        x.have_g = try gpa.alloc(usize, n_attn);
-        @memset(x.have_g, 0);
-        for (x.grp) |*p| p.* = try B.alloc(@max(1, cap / c.idx_group) * c.idx_head_dim * 4);
-        x.iqd = try B.alloc(n * (c.idx_heads + 1) * c.idx_head_dim * 4);
-        x.tsub = subTokens(cap / c.idx_group, n);
-        x.scd = try B.alloc(scoreBytes(cap / c.idx_group, n));
-        x.fs = try gpu.func("k_pf_score");
-        x.ft = try gpu.func("k_pf_topk");
         return x;
+    }
+
+    /// Tests: no whole-context K/V, so the gather mode runs.
+    pub var force_gather = false;
+    /// Chunk-layers attended from gathered K/V, and those whose groups did not fit.
+    pub var gathered: usize = 0;
+    pub var gather_miss: usize = 0;
+
+    /// Gather mode for contexts whose K/V does not fit (or NVFP4 hosts): up to `rows`
+    /// gathered rows a call (VRAM permitting), chunks of up to n.
+    pub fn initGather(gpa: std.mem.Allocator, gpu: *Gpu, c: *const Config, rows: usize, n: usize) !?*PfAttn {
+        if (std.c.getenv("ZINC_PF_GATHER")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return null;
+        const kvd = c.num_kv_heads * c.head_dim;
+        const fixed = bytes(c, 0, 0, n);
+        const kvd0 = c.num_kv_heads * c.head_dim;
+        // not reserved: the adaptive planner frees cache VRAM for it first
+        if (gather_vram == null) if (@import("xpf.zig").planner) |p| {
+            const want = @min(rows, max_gather) * 4 * kvd0 + fixed + reserve;
+            if (gpu.freeVram() < want) _ = p(want, want);
+        };
+        const free = gpu.freeVram() -| reserve -| fixed;
+        const kb = c.idx_budget / c.idx_group;
+        const room = if (gather_vram) |g| @min(free, g) else free;
+        const w = @min(rows, room / (4 * kvd), max_gather);
+        if (w < @min(rows, kb * c.idx_group + n + c.idx_group)) return null; // (a call needs at most rows)
+        // one "layer" holds the gathered K/V; every attention layer maps to it
+        var one = c.*;
+        var kinds: [1]@import("config.zig").LayerKind = .{.indexed_attention};
+        one.layer_kinds = &kinds;
+        const x = try init(gpa, gpu, &one, w, n) orelse return null;
+        errdefer x.deinit();
+        x.gpa.free(x.lix);
+        x.lix = &.{};
+        x.lix = try gpa.alloc(i32, c.layer_kinds.len);
+        for (c.layer_kinds, x.lix) |k, *l| l.* = if (k == .indexed_attention) 0 else -1;
+        x.gather = true;
+        return x;
+    }
+
+    /// The most rows a gathered K/V holds.
+    pub var max_gather: usize = 1 << 18;
+    /// The plan's VRAM for it (placement.gather_bytes; null: no plan, what is free).
+    pub var gather_vram: ?u64 = null;
+
+    /// VRAM (and pageable RAM staging) of the largest gathered K/V.
+    pub fn gatherBytes(c: *const Config) u64 {
+        return max_gather * 4 * c.num_kv_heads * c.head_dim;
+    }
+
+    /// Layer li's attention for n tokens from p0 from the union of their groups (sel, host)
+    /// and the chunk's recent rows, gathered from as; q holds the queries then the gates.
+    /// false: the union does not fit (the caller attends).
+    pub fn gatherAttend(x: *PfAttn, as: *const AttnState, nv4: bool, p0: usize, n: usize, q: []const f32, sel: []const u32, out: Ptr) !bool {
+        const gsz: usize = x.gsz;
+        const kb: usize = x.kb;
+        const g0 = p0 / gsz; // groups before the chunk's recent rows
+        const tail0 = g0 * gsz;
+        const none = std.math.maxInt(u32);
+        if (x.gmap.len < g0) x.gmap = try x.gpa.realloc(x.gmap, g0);
+        const map = x.gmap[0..g0];
+        @memset(map, none);
+        for (0..n) |t| for (sel[t * kb ..][0..@min((p0 + t + 1) / gsz, kb)]) |g| {
+            if (g < g0) map[g] = 0;
+        };
+        var u: usize = 0;
+        for (map) |*m| if (m.* != none) {
+            m.* = @intCast(u);
+            u += 1;
+        };
+        const rows = u * gsz + p0 + n - tail0;
+        if (rows > x.cap) {
+            gather_miss += 1;
+            return false;
+        }
+        gathered += 1;
+        const kvd: usize = x.nkv * x.hd;
+        if (x.gk.len < 2 * rows * kvd) x.gk = try x.gpa.realloc(x.gk, 2 * rows * kvd);
+        const sk = x.gk[0 .. rows * kvd];
+        const sv = x.gk[rows * kvd ..][0 .. rows * kvd];
+        var r: usize = 0;
+        for (map, 0..) |m, g| if (m != none) {
+            for (0..gsz) |i| x.stageRow(as, nv4, g * gsz + i, sk[(r + i) * kvd ..][0..kvd], sv[(r + i) * kvd ..][0..kvd]);
+            r += gsz;
+        };
+        for (tail0..p0 + n) |t| {
+            x.stageRow(as, nv4, t, sk[r * kvd ..][0..kvd], sv[r * kvd ..][0..kvd]);
+            r += 1;
+        }
+        const gpu = x.gpu;
+        try gpu.segEnd();
+        try B.upload(x.kv[0], std.mem.sliceAsBytes(sk), gpu.stream);
+        try B.upload(x.kv[1], std.mem.sliceAsBytes(sv), gpu.stream);
+        if (x.cvt != null) for (x.kv[0..2]) |d| { // F16 for the TC attend, as kvUp
+            var pd = d;
+            var cnt: u64 = rows * kvd;
+            var pa = [_]?*anyopaque{ &pd, &cnt };
+            try gpu.launch(x.cvt, .{ @intCast((cnt + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &pa);
+        };
+        if (x.gsel.len < n * kb) x.gsel = try x.gpa.realloc(x.gsel, n * kb);
+        for (0..n) |t| for (sel[t * kb ..][0..@min((p0 + t + 1) / gsz, kb)], x.gsel[t * kb ..][0..@min((p0 + t + 1) / gsz, kb)]) |g, *d| {
+            d.* = if (g < g0) map[g] else @intCast(u + g - g0);
+        };
+        const qd = x.nh * x.hd;
+        const toff: u32 = @truncate(u * gsz -% tail0);
+        try B.upload(x.qd, std.mem.sliceAsBytes(q[0 .. 2 * n * qd]), gpu.stream); // queries, then gates
+        try B.upload(x.sd, std.mem.sliceAsBytes(x.gsel[0 .. n * kb]), gpu.stream);
+        calls += 1;
+        try x.launch(0, p0, n, x.qd, x.qd + 4 * n * qd, x.sd, out, 0, toff);
+        return true; // (pageable uploads return once staged: gk may change now)
+    }
+
+    /// Token t's K and V rows in BF16 (decoded from NVFP4 when nv4).
+    fn stageRow(x: *const PfAttn, as: *const AttnState, nv4: bool, t: usize, k: []u16, v: []u16) void {
+        if (!nv4) {
+            @memcpy(std.mem.sliceAsBytes(k), as.k.row(t));
+            @memcpy(std.mem.sliceAsBytes(v), as.v.row(t));
+            return;
+        }
+        const hd: usize = x.hd;
+        const rb = @import("../kv/nvfp4.zig").rowBytes(hd);
+        var f: [256]f32 = undefined;
+        for ([_][]const u8{ as.k4.row(t), as.v4.row(t) }, [_][]u16{ k, v }) |src, dst| {
+            for (0..x.nkv) |h| {
+                @import("../kv/nvfp4.zig").decodeRow(src[h * rb ..][0..rb], f[0..hd]);
+                for (dst[h * hd ..][0..hd], f[0..hd]) |*d, y| d.* = @import("../pack/safetensors.zig").f32ToBf16(y);
+            }
+        }
     }
 
     pub fn deinit(x: *PfAttn) void {
         B.syncStream(x.gpu.stream) catch {};
+        x.gpa.free(x.gk);
+        x.gpa.free(x.gmap);
+        x.gpa.free(x.gsel);
         for (x.kv) |p| B.free(p);
         B.free(x.qd);
         B.free(x.sd);
         B.free(x.tab);
         B.free(x.nrm);
         if (x.stage.host_ptr != null) B.freeHostRing(&x.stage);
-        for (x.grp) |p| B.free(p);
-        B.free(x.iqd);
-        B.free(x.scd);
-        x.gpa.free(x.grp);
-        x.gpa.free(x.have_g);
         x.gpa.free(x.lix);
         x.gpa.free(x.kv);
         x.gpa.free(x.have);
@@ -208,10 +309,7 @@ pub const PfAttn = struct {
             const keep = h <= p0 and h <= as.k.len and
                 std.mem.eql(u8, as.k.row(h - 1), x.last[2 * ix * rb ..][0..rb]) and
                 std.mem.eql(u8, as.v.row(h - 1), x.last[(2 * ix + 1) * rb ..][0..rb]);
-            if (!keep) {
-                x.have[s] = 0;
-                x.have_g[ix] = 0;
-            }
+            if (!keep) x.have[s] = 0;
         };
     }
 
@@ -281,50 +379,6 @@ pub const PfAttn = struct {
         try gpu.launch(x.fq, .{ @intCast(n), x.nh, 1 }, .{ @min(256, x.hd), 1, 1 }, 0, &p);
     }
 
-    /// Whether select picks the groups (ZINC_PF_GSEL=0: the CPU does).
-    pub fn gpuSelect() bool {
-        return if (std.c.getenv("ZINC_PF_GSEL")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-    }
-
-    /// The groups of the chunk's n tokens from p0 into the device's sel (attend then takes
-    /// an empty one): as's new group keys and the chunk's index queries iq ([n][idn],
-    /// chunkPrep's) go up, then scores and top-kb in passes of tsub tokens.
-    pub fn select(x: *PfAttn, li: usize, as: *const AttnState, p0: usize, n: usize, iq: []const f32) !void {
-        const ix: usize = @intCast(x.lix[li]);
-        const gpu = x.gpu;
-        try gpu.segEnd();
-        const to = (p0 + n) / x.gsz;
-        std.debug.assert(to <= as.groups.len and n <= x.n_cap);
-        try up(gpu, x.grp[ix], &as.groups, @min(x.have_g[ix], p0 / x.gsz), to);
-        x.have_g[ix] = to;
-        const idn = (x.ih + 1) * x.D;
-        try B.upload(x.iqd, std.mem.sliceAsBytes(iq[0 .. n * idn]), gpu.stream);
-        var at: usize = 0;
-        while (at < n) : (at += x.tsub) {
-            const cnt = @min(x.tsub, n - at);
-            const ng: u32 = @intCast((p0 + at + cnt) / x.gsz);
-            var piq = x.iqd + 4 * at * idn;
-            var stride = idn;
-            var keys = x.grp[ix];
-            var sc = x.scd;
-            var ld: u32 = @intCast(x.cap / x.gsz);
-            var first: u32 = @intCast(p0 + at);
-            var nn: u32 = @intCast(cnt);
-            var gsz = x.gsz;
-            var kb = x.kb;
-            var ih = x.ih;
-            var D = x.D;
-            var inv: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(x.D)));
-            if (ng > kb) {
-                var p = [_]?*anyopaque{ &piq, &stride, &keys, &sc, &ld, &first, &nn, &gsz, &kb, &ih, &D, &inv };
-                try gpu.launch(x.fs, .{ (ng + 63) / 64, (nn + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, &p);
-            }
-            var ps = x.sd + 4 * at * kb;
-            var pt = [_]?*anyopaque{ &sc, &ld, &ps, &first, &gsz, &kb };
-            try gpu.launch(x.ft, .{ nn, 1, 1 }, .{ 1024, 1, 1 }, 0, &pt);
-        }
-    }
-
     /// Attention for the n tokens from p0, `at` tokens into the chunk (K/V up, kvUp): its own
     /// regions of the device buffers and out, so a part goes up while the one before attends.
     pub fn attend(x: *PfAttn, li: usize, p0: usize, n: usize, q: []const f32, gate: []const f32, sel: []const u32, out: Ptr, at: usize) !void {
@@ -334,14 +388,32 @@ pub const PfAttn = struct {
         std.debug.assert(at + n <= x.n_cap and p0 + n <= x.have[s] and x.held[s] == x.lix[li]);
         const gpu = x.gpu;
         const qd = x.nh * x.hd;
-        var pq = x.qd + 4 * at * qd;
-        var pg = x.qd + 4 * (x.n_cap + at) * qd;
-        var ps = x.sd + 4 * at * x.kb;
+        const pq = x.qd + 4 * at * qd;
+        const pg = x.qd + 4 * (x.n_cap + at) * qd;
+        const ps = x.sd + 4 * at * x.kb;
         if (q.len > 0) { // (empty: qprep made them)
             try B.upload(pq, std.mem.sliceAsBytes(q[0 .. n * qd]), gpu.stream);
             try B.upload(pg, std.mem.sliceAsBytes(gate[0 .. n * qd]), gpu.stream);
         }
         if (sel.len > 0) try B.upload(ps, std.mem.sliceAsBytes(sel[0 .. n * x.kb]), gpu.stream); // (else select's)
+        return x.launch(s, p0, n, pq, pg, ps, out, at, 0);
+    }
+
+    /// attend with qprep's queries and the groups already on the device at sd (pf_sel.zig).
+    pub fn attendDev(x: *PfAttn, li: usize, p0: usize, n: usize, sd: Ptr, out: Ptr, at: usize) !void {
+        const s = @as(usize, @intCast(x.lix[li])) % x.slots;
+        calls += 1;
+        std.debug.assert(at + n <= x.n_cap and p0 + n <= x.have[s] and x.held[s] == x.lix[li]);
+        const qd = x.nh * x.hd;
+        try x.gpu.segEnd();
+        return x.launch(s, p0, n, x.qd + 4 * at * qd, x.qd + 4 * (x.n_cap + at) * qd, sd, out, at, 0);
+    }
+
+    fn launch(x: *PfAttn, s: usize, p0: usize, n: usize, q_: Ptr, g_: Ptr, s_: Ptr, out: Ptr, at: usize, toff_: u32) !void {
+        const qd = x.nh * x.hd;
+        var pq = q_;
+        var pg = g_;
+        var ps = s_;
         var pk = x.kv[2 * s];
         var pv = x.kv[2 * s + 1];
         var po = out + 4 * at * qd;
@@ -352,9 +424,10 @@ pub const PfAttn = struct {
         var gsz = x.gsz;
         var kb = x.kb;
         var scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(x.hd)));
-        var p = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &ps, &po, &first, &nh, &nkv, &hd, &gsz, &kb, &scale };
-        if (x.ftc) |f| return gpu.launch(f, .{ @intCast(n), x.nkv, 1 }, .{ 128, 1, 1 }, 0, &p);
-        try gpu.launch(x.f, .{ @intCast(n), x.nkv, 1 }, .{ 32 * (x.nh / x.nkv), 1, 1 }, 0, &p);
+        var toff = toff_;
+        var p = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &ps, &po, &first, &nh, &nkv, &hd, &gsz, &kb, &scale, &toff };
+        if (x.ftc) |f| return x.gpu.launch(f, .{ @intCast(n), x.nkv, 1 }, .{ 128, 1, 1 }, 0, &p);
+        try x.gpu.launch(x.f, .{ @intCast(n), x.nkv, 1 }, .{ 32 * (x.nh / x.nkv), 1, 1 }, 0, &p);
     }
 
     /// Whether attend may take the tensor cores (ZINC_PF_TC=0 or ZINC_NO_TC=1: F32 dots).

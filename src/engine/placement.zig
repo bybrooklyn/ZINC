@@ -52,7 +52,16 @@ pub const Sizes = struct {
     experts_file: u64,
     conv_tok: u64, // a conversation's RAM a token (KV)
     conv_fixed: u64, // and its recurrent state (twice)
+    keys_tok: u64 = 0, // every attention layer's f32 index keys (and scores) a token
+    gather: u64 = 0, // prefill's gathered K/V, VRAM (and as much pageable RAM staging)
 };
+
+/// Past the working context the mirror wants every layer's index keys at --ctx (docs/35:
+/// keys-only layers): taken from the experts' share when a conversation gets there
+/// (attn_dev's lazy grant), or at startup with --long-reserve.
+pub fn keysGrant(z: Sizes, ctx: usize) u64 {
+    return (ctx + 2048) * z.keys_tok;
+}
 
 /// Qwen4-35B-A3B from real-model runs: trunk 4.31 GiB bf16 / 3.46 tiered / 2.21 int8;
 /// 10 attention layers of 2 KV heads x 256 (BF16) plus index keys (128 dims a 4-token
@@ -71,6 +80,8 @@ pub const qwen4: Sizes = .{
     .experts_file = 13281 * MiB,
     .conv_tok = 10 * 2048,
     .conv_fixed = 120 * MiB,
+    .keys_tok = 10 * 128 + 1,
+    .gather = 512 * MiB,
 };
 
 pub const Want = struct {
@@ -85,6 +96,7 @@ pub const Want = struct {
     experts_ram: ?bool = null, // ZINC_EXPERTS_RAM
     ple: u64 = 0, // what the PLE cache would hold (0: none)
     need: ?usize = null, // the context this run can reach (gen): the mirror past it goes to experts
+    long_reserve: bool = false, // --long-reserve / ZINC_LONG_RESERVE=1: keys and gather at startup
 
     pub fn fromEnv(w: Want) Want {
         var o = w;
@@ -93,6 +105,7 @@ pub const Want = struct {
         if (env("ZINC_XRES_LAYERS")) |v| o.xres_layers = std.fmt.parseInt(usize, v, 10) catch 0;
         if (env("ZINC_EXPERTS_RAM")) |v| o.experts_ram = !std.mem.eql(u8, v, "0");
         if (env("ZINC_GPU_ATTN")) |v| o.gpu_attn = !std.mem.eql(u8, v, "0");
+        if (env("ZINC_LONG_RESERVE")) |v| o.long_reserve = !std.mem.eql(u8, v, "0");
         return o;
     }
 };
@@ -110,6 +123,7 @@ pub const Plan = struct {
     attn_cap: usize = 0, // tokens the mirror may hold
     attn_bytes: u64 = 0,
     attn_full: bool = false, // covers the working context
+    gather_bytes: u64 = 0, // prefill's gathered K/V past the working context
     ctx: usize = 0, // the cap (--ctx)
     mtp_bytes: u64 = 0, // the head's matrices and mirror, and its experts if mtp_x
     mtp_x: bool = false, // the head's experts in VRAM (drafts never wait on the CPU)
@@ -182,6 +196,14 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
         p.dflash_bytes = w.dflash;
         left -= w.dflash;
     }
+    // with --long-reserve, a longer cap's index keys and gathered K/V before the experts
+    // (else taken when a conversation passes the working context: attn_dev, pf_attn)
+    if (mirror and w.ctx > working and w.long_reserve) {
+        const k = @min(left + p.attn_bytes, keysGrant(z, w.ctx)) -| p.attn_bytes;
+        p.attn_bytes += k;
+        p.gather_bytes = @min(left - k, z.gather);
+        left -= k + p.gather_bytes;
+    }
     const e = split(z, left, w);
     p.xres_layers = e.layers;
     p.xres_bytes = e.layers * z.slot * z.experts;
@@ -192,7 +214,7 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
 
 /// What `split` gets out of `v` bytes of VRAM after the plan's fixed parts (the admin cap).
 pub fn adaptRoom(p: Plan, v: u64) u64 {
-    return v -| (p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.dflash_bytes);
+    return v -| (p.trunk_bytes + headroom + p.attn_bytes + p.gather_bytes + p.mtp_bytes + p.dflash_bytes);
 }
 
 pub const Split = struct { layers: usize = 0, cache_mb: u64 = 0, slots: usize = 0 };
@@ -245,7 +267,7 @@ pub fn format(p: Plan, out: *std.Io.Writer) !void {
     if (p.vram) |v| {
         try out.print(" VRAM {d:.1} GiB free: trunk {t} {d:.2} GiB{s}", .{ gib(v), p.tier, gib(p.trunk_bytes), if (p.trunk_fits) "" else " (does not all fit)" });
         if (p.attn_cap == 0) try out.writeAll(", attention on the CPU") else try out.print(", attention mirror {d}K tokens {d:.2} GiB{s}", .{ p.attn_cap / 1024, gib(p.attn_bytes), if (p.attn_full) "" else " (short of the working context)" });
-        if (p.attn_cap > 0 and p.ctx > p.attn_cap) try out.print(" (longer: fewer layers on the GPU, then the CPU, up to {d}K)", .{p.ctx / 1024});
+        if (p.attn_cap > 0 and p.ctx > p.attn_cap) try out.print(" (longer: index keys alone for more layers, up to {d}K; {d:.2} GiB reserved)", .{ p.ctx / 1024, gib(p.attn_bytes + p.gather_bytes) });
         if (p.mtp_bytes > 0) try out.print(", MTP {d:.2} GiB{s}", .{ gib(p.mtp_bytes), if (p.mtp_x) " (its experts too)" else "" });
         if (p.dflash_bytes > 0) try out.print(", DFlash2 drafter {d:.2} GiB", .{gib(p.dflash_bytes)});
         if (p.xres_layers > 0) try out.print(", experts of {d} layer{s} resident {d:.2} GiB", .{ p.xres_layers, if (p.xres_layers == 1) "" else "s", gib(p.xres_bytes) });
@@ -305,7 +327,7 @@ const owner_vram = 4400 * MiB;
 const collab_vram = 14848 * MiB;
 
 test "owner: int8 trunk, the whole mirror, a small expert cache; experts copied" {
-    const p = plan(qwen4, owner_vram, 20 * GiB, .{ .sessions = 3 });
+    const p = plan(qwen4, owner_vram, 20 * GiB, .{ .sessions = 3, .ctx = 32768 });
     // tiered (3.46 GiB) leaves no room for 16K tokens of mirror: int8 keeps attention on the GPU
     try t.expectEqual(Tier.int8, p.tier);
     try t.expect(p.attn_full);
@@ -318,6 +340,10 @@ test "owner: int8 trunk, the whole mirror, a small expert cache; experts copied"
     try t.expect(p.session_bytes > one and p.session_bytes < 3 * one); // half the spare RAM
     // a busy day: 12 GiB free and no swap, the experts stay file-mapped
     try t.expect(!plan(qwen4, owner_vram, 12 * GiB, .{}).experts_ram);
+    // the 1M cap with --long-reserve: every layer's index keys (1.25 GiB) take the cache's room
+    const l = plan(qwen4, owner_vram, 20 * GiB, .{ .sessions = 3, .long_reserve = true });
+    try t.expect(l.tier == .int8 and l.attn_cap == p.attn_cap and l.attn_bytes >= keysGrant(qwen4, 1 << 20));
+    try t.expect(l.xcache_mb == 0 and l.xres_layers == 0);
 }
 
 test "experts copy: 12 GiB free on a 30 GiB box with swap still copies" {
@@ -353,11 +379,15 @@ test "collaborator: int8 trunk, full mirror, MTP, ~25 layers resident and a cach
     const used = p.trunk_bytes + headroom + p.attn_bytes + p.mtp_bytes + p.xres_bytes + p.xcache_mb * MiB;
     try t.expect(used <= collab_vram);
     // with resident layers off, the cache takes it: several GB (the old 3072 MB cap gave 49)
-    const q = plan(qwen4, collab_vram, null, .{ .mtp = true, .xres_layers = 0 });
+    const q = plan(qwen4, collab_vram, null, .{ .ctx = 32768, .mtp = true, .xres_layers = 0 });
     try t.expect(q.xcache_mb >= 8 * 1024 and q.xcache_mb % 256 == 0);
     try t.expect(q.xcache_slots > 128 and q.xcache_slots < 256);
     try t.expect(p.experts_ram and p.session_bytes == 3 * (32768 * qwen4.conv_tok + qwen4.conv_fixed));
     try t.expectEqual(@as(u64, 19 * GiB), p.ple_bytes);
+    // at 1M: the keys and the gathered K/V first, fewer resident layers
+    const l = plan(qwen4, collab_vram, 55 * GiB, .{ .sessions = 3, .mtp = true, .long_reserve = true });
+    try t.expect(l.attn_bytes == keysGrant(qwen4, 1 << 20) and l.gather_bytes == qwen4.gather);
+    try t.expect(l.xres_layers < p.xres_layers and l.attn_bytes + l.gather_bytes + l.trunk_bytes + headroom + l.mtp_bytes + l.xres_bytes + l.xcache_mb * MiB <= collab_vram);
 }
 
 test "overrides: forced trunk, pinned cache, CPU attention, no GPU" {
@@ -377,19 +407,24 @@ test "overrides: forced trunk, pinned cache, CPU attention, no GPU" {
     try t.expectEqual(@as(usize, 0), f.xres_layers); // a pinned cache: none unless asked
 }
 
-test "a 1M cap plans what a 32K one does, within free RAM" {
+test "a 1M cap plans what a 32K one does; --long-reserve takes keys and gathered K/V from the experts" {
     for ([_]?u64{ owner_vram, collab_vram, null }) |v| for ([_]u64{ 20 * GiB, 55 * GiB }) |r| {
         const a = plan(qwen4, v, r, .{ .ctx = 32768, .sessions = 3, .mtp = true });
-        const b = plan(qwen4, v, r, .{ .sessions = 3, .mtp = true });
+        var b = plan(qwen4, v, r, .{ .sessions = 3, .mtp = true });
         try t.expectEqual(@as(usize, 1 << 20), b.ctx);
-        try t.expect(a.tier == b.tier and a.attn_cap == b.attn_cap and a.attn_full == b.attn_full);
-        try t.expect(a.mtp_bytes == b.mtp_bytes and a.xres_layers == b.xres_layers and a.xcache_mb == b.xcache_mb);
         try t.expect(b.session_bytes >= a.session_bytes and b.session_bytes <= r);
+        b.ctx = a.ctx;
+        b.session_bytes = a.session_bytes;
+        try t.expectEqual(a, b); // the VRAM plan to the byte
+        const c = plan(qwen4, v, r, .{ .sessions = 3, .mtp = true, .long_reserve = true });
+        try t.expect(c.tier == a.tier and c.attn_cap == a.attn_cap and c.mtp_bytes == a.mtp_bytes);
+        try t.expect(c.xres_bytes + c.xcache_mb * MiB <= a.xres_bytes + a.xcache_mb * MiB);
+        if (v != null) try t.expect(c.attn_bytes > a.attn_bytes);
     };
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try format(plan(qwen4, owner_vram, null, .{}), &w);
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "then the CPU, up to 1024K") != null);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "up to 1024K") != null);
 }
 
 test "a run that needs 4K tokens: the same int8 trunk, the mirror's room to the cache" {
@@ -400,7 +435,7 @@ test "a run that needs 4K tokens: the same int8 trunk, the mirror's room to the 
 }
 
 test "too little VRAM for 8 slots a layer: a resident layer instead, as before" {
-    const p = plan(qwen4, 4250 * MiB, null, .{});
+    const p = plan(qwen4, 4250 * MiB, null, .{ .ctx = 32768 });
     try t.expect(p.xcache_mb == 0 and p.xres_layers == 1);
 }
 

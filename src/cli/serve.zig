@@ -47,11 +47,13 @@ pub fn sampleDefaults(alloc: std.mem.Allocator, json: ?[]const u8) sampler.Sampl
     return p;
 }
 
-/// `zn serve --model <hf snapshot dir | ZIR package> [--host IP] [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--verbose] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar] [--no-tools]`
+/// `zn serve --model <hf snapshot dir | ZIR package> [--host IP] [--port N] [--threads N] [--ctx N] [--kv-nvfp4-after N|never] [--spec N] [--mtp FILE] [--image-max-pixels N] [--ascii-only | --no-ascii-only] [--ascii-output] [--verbose] [--read-timeout SECS] [--queue-timeout SECS] [--api-key KEY] [--sessions N] [--ui DIR] [--no-grammar] [--no-tools] [--long-reserve]`
 /// The API key may come from ZINC_API_KEY instead (kept out of the process list).
 /// --host IP: the bind address (config "host", default 127.0.0.1); config "tailscale": also
 /// the Tailscale address. Peers other than loopback and Tailscale need the key (access.zig).
 /// --ctx N: the context cap (default 1M); nothing is reserved for it, KV grows in pages.
+/// --long-reserve: VRAM for a long context's index keys and gathered K/V at startup (else
+/// taken from the expert cache when a conversation passes 32K, given back after).
 /// --kv-nvfp4-after N: a conversation past N tokens (default 128K) whose BF16 KV would not
 /// fit in free RAM switches to NVFP4 (engine/kv_room.zig); never: refuse instead.
 /// --sessions N: conversations kept at once (default 3), each with its own state, within
@@ -114,6 +116,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         }
         if (std.mem.eql(u8, a, "--no-tools")) {
             tools_on = false;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--long-reserve")) { // long context's VRAM at startup (docs/35)
+            engine.placement.want.long_reserve = true;
             continue;
         }
         if (std.mem.eql(u8, a, "--ascii-only")) {
@@ -306,6 +312,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         null;
     defer if (sched) |s| s.destroy();
     sp.mark("slots");
+    if (model.cfg.max_pos > 0 and ctx > model.cfg.max_pos) try out.print("zn serve: --ctx {d} is past the model's {d} positions (max_position_embeddings): beyond them it is untrained\n", .{ ctx, model.cfg.max_pos });
     try out.print("zn serve: {d} layers from {s}, {d} threads, context {d}, {d} sessions in {d} MiB{s}{s}{s}\n", .{ model.cfg.numLayers(), model_dir, threads, ctx, n_sessions, budget >> 20, if (ascii_only) ", ASCII-only input" else "", if (vis != null or vis_lazy != null) ", images on" else "", if (sched != null) ", batched" else "" });
     if (vis != null or vis_lazy != null) {
         if (image_px) |px| try out.print("zn serve: images resized to at most {d} pixels (--image-max-pixels), encoded on the GPU when its VRAM allows\n", .{px}) else try out.print("zn serve: images up to {d} pixels on the GPU ({d} on the CPU, less if the context is short; --image-max-pixels sets it)\n", .{ engine.image.max_pixels, engine.image.cpu_max_pixels });

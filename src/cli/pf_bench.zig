@@ -363,18 +363,23 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
                     t_split = @min(t_split, ms(t0));
                 }
             };
-            // groups and attend on the GPU (pf_attn select): the CPU picks none
+            // groups and attend on the GPU (pf_sel): the CPU picks none
             var t_gsel: f64 = 0;
             if (pa) |x| {
-                t_gsel = 1e9;
-                for (0..3) |_| {
-                    try B.syncStream(gpu.?.stream);
-                    const t0 = Gpu.now();
-                    try x.kvUp(0, &as, p0, n);
-                    try x.select(0, &as, p0, n, iq);
-                    try x.attend(0, p0, n, &.{}, &.{}, &.{}, od, 0);
-                    try B.syncStream(gpu.?.stream);
-                    t_gsel = @min(t_gsel, ms(t0));
+                const PfSel = @import("../engine/pf_sel.zig").PfSel;
+                var slot: ?*PfSel = null;
+                defer if (slot) |y| y.deinit();
+                if (try PfSel.take(&slot, gpa, gpu.?, &c, &as, p0 + n, n)) |y| {
+                    t_gsel = 1e9;
+                    for (0..3) |_| {
+                        try B.syncStream(gpu.?.stream);
+                        const t0 = Gpu.now();
+                        try x.kvUp(0, &as, p0, n);
+                        try y.select(0, gr, p0, n, iq, 0, n);
+                        try x.attendDev(0, p0, n, y.rows(0), od, 0);
+                        try B.syncStream(gpu.?.stream);
+                        t_gsel = @min(t_gsel, ms(t0));
+                    }
                 }
             }
             // the context's K/V sent again, as each slice did before it was kept (pf_attn take)

@@ -14,6 +14,8 @@ const usage =
     \\  The first runs the original weights (or --experts) over the text and saves their logits (1 MB a token);
     \\  the others run with the experts file (or the ZIR package) and report KL, top-token
     \\  agreement and perplexity.
+    \\  --skip N (save and compare alike): the first N tokens are prefilled, not measured, so a
+    \\  long context costs a prefill and 1 MB a measured token (KL at 128K: --tokens 131328 --skip 131072).
     \\  --xsens: KL with each layer's gate_up or down one format lower (kld_xsens.zig), for zn
     \\  alloc. The file must be the GPTQ base the error table was measured beside (same rotation).
     \\       zn kld --model DIR --texts DIR --save-topk OUT [--tokens 12800] [--window 2048] [--topk 64]
@@ -26,6 +28,9 @@ const usage =
     \\  scored step by step from the last of them: the KL the prefill path leaves.
     \\
 ;
+
+/// Tokens prefilled before the measured positions (--skip).
+pub var skip: usize = 0;
 
 pub const Header = extern struct {
     magic: [4]u8 = "Q4ZL".*,
@@ -45,7 +50,7 @@ pub fn refIds(ref: []const u8, vocab: usize, fp: u64) ?[]align(1) const u32 {
     const id_bytes = n * @sizeOf(u32);
     const pos_bytes = std.math.mul(usize, vocab, @sizeOf(f32)) catch return null;
     const base = @sizeOf(Header) + id_bytes;
-    if (base > ref.len or (std.math.mul(usize, n - 1, pos_bytes) catch return null) != ref.len - base) return null;
+    if (n < skip + 2 or base > ref.len or (std.math.mul(usize, n - 1 - skip, pos_bytes) catch return null) != ref.len - base) return null;
     return std.mem.bytesAsSlice(u32, ref[@sizeOf(Header)..base]);
 }
 
@@ -167,7 +172,7 @@ pub fn saveBatched(model: *const engine.Model, st: *engine.State, ids: []const u
         try tick(progress, started, chunks.pos, ids.len - 1);
     }
     try w.flush();
-    return @exp(nll / @as(f64, @floatFromInt(ids.len - 1)));
+    return @exp(nll / @as(f64, @floatFromInt(ids.len - 1 - chunks.first)));
 }
 
 /// Run the model over a reference's tokens and compare with its logits.
@@ -208,7 +213,7 @@ pub fn compareBatched(gpa: std.mem.Allocator, model: *const engine.Model, st: *e
         try shutdown.check();
         for (0..rows.len / V) |i| {
             const t = chunks.pos - rows.len / V + i;
-            @memcpy(std.mem.sliceAsBytes(want), ref[base + t * V * 4 ..][0 .. V * 4]);
+            @memcpy(std.mem.sliceAsBytes(want), ref[base + (t - chunks.first) * V * 4 ..][0 .. V * 4]);
             try r.add(gpa, want, rows[i * V ..][0..V], ids[t + 1]);
         }
         try tick(progress, started, chunks.pos, ids.len - 1);
@@ -220,17 +225,26 @@ pub const Chunks = struct {
     tokens: []align(1) const u32,
     logits: []f32,
     pos: usize = 0,
+    first: usize = 0, // the first measured position (skip)
 
     pub fn init(gpa: std.mem.Allocator, ids: []align(1) const u32, batch: usize, vocab: usize) !Chunks {
-        if (ids.len < 2 or batch == 0) return error.InvalidBatch;
+        if (ids.len < 2 + skip or batch == 0) return error.InvalidBatch;
         const capacity = @min(256, batch, ids.len - 1);
         return .{
             .tokens = ids[0 .. ids.len - 1],
             .logits = try gpa.alloc(f32, try std.math.mul(usize, capacity, vocab)),
+            .first = skip,
         };
     }
 
     pub fn next(c: *Chunks, model: *const engine.Model, st: *engine.State) !?[]const f32 {
+        if (c.pos < c.first) { // the skipped context: one prefill
+            const pre = try st.allocator.alloc(u32, c.first);
+            defer st.allocator.free(pre);
+            @memcpy(pre, c.tokens[0..c.first]);
+            _ = try model.prefill(st, pre, false, null);
+            c.pos = c.first;
+        }
         if (c.pos == c.tokens.len) return null;
         const vocab = model.cfg.vocab_size;
         const count = if (st.dev != null or st.route_hist != null or st.min_expert_w > 0)
@@ -300,6 +314,8 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
             tokens_given = true;
         } else if (std.mem.eql(u8, a, "--batch")) {
             batch = std.fmt.parseInt(usize, v, 10) catch return bad(out);
+        } else if (std.mem.eql(u8, a, "--skip")) {
+            skip = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else if (std.mem.eql(u8, a, "--threads")) {
             threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return bad(out));
         } else if (std.mem.eql(u8, a, "--gpu")) {
@@ -336,7 +352,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     if (tokens_given) dom.tokens = tokens;
     dom.batch = batch;
     if (dom.k == 0 or dom.window < 2) return bad(out);
-    if (i != args.len or o.model == null or saving == comparing or tokens < 2 or batch == 0 or batch > 256) return bad(out);
+    if (i != args.len or o.model == null or saving == comparing or tokens < 2 + skip or batch == 0 or batch > 256) return bad(out);
 
     var ckpt: engine.Checkpoint = undefined;
     load.ple_exact = saving; // a reference reads the exact PLE rows
@@ -410,7 +426,7 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     st.dev = dev;
-    if (prefill_n > 0) st.trunk = dev; // the prompt through prefill_dev, as a session's
+    if (skip > 0 or prefill_n > 0) st.trunk = dev; // the skipped context and the prompt prefill on the GPU, as a session's
     if (std.c.getenv("ZINC_MIN_EXPERT_W")) |v| st.min_expert_w = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
     if (std.c.getenv("ZINC_ROUTE_HIST") != null) {
         const h = try arena.alloc(u32, model.cfg.numLayers() * model.cfg.num_experts);
@@ -578,6 +594,40 @@ test "tiny model batched KL and perplexity match token decode" {
     const x = std.mem.bytesAsSlice(f32, one.written()[offset..]);
     const y = std.mem.bytesAsSlice(f32, seven.written()[offset..]);
     for (x, y) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-3);
+}
+
+test "--skip: the context is prefilled, only the rest measured; its rows are the full run's" {
+    const a = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(a);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(a, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var st = try engine.State.init(a, &model);
+    defer st.deinit();
+    var ids: [300]u32 = undefined;
+    var rng = std.Random.DefaultPrng.init(4);
+    for (&ids) |*id| id.* = rng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var full: std.Io.Writer.Allocating = .init(a);
+    defer full.deinit();
+    _ = try saveBatched(&model, &st, &ids, 0, &full.writer, null, 1);
+    defer skip = 0;
+    skip = 280;
+    st.reset(&model);
+    var part: std.Io.Writer.Allocating = .init(a);
+    defer part.deinit();
+    _ = try saveBatched(&model, &st, &ids, 0, &part.writer, null, 1);
+    const V = model.cfg.vocab_size;
+    const base = @sizeOf(Header) + ids.len * 4;
+    try std.testing.expectEqual(base + 19 * V * 4, part.written().len);
+    const x = std.mem.bytesAsSlice(f32, full.written()[base + 280 * V * 4 ..]);
+    const y = std.mem.bytesAsSlice(f32, part.written()[base..]);
+    for (x, y) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-3 * (1 + @abs(want)));
+    st.reset(&model);
+    var got = try compareBatched(a, &model, &st, part.written(), 0, null, 1);
+    defer got.deinit(a);
+    try std.testing.expectEqual(@as(usize, 19), got.summary().positions);
+    try std.testing.expectApproxEqAbs(@as(f64, 0), got.summary().kl_max, 1e-7);
 }
 
 test "kld batch sizes 1 and 7 agree and can read each other's reference files" {

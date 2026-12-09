@@ -1597,7 +1597,10 @@ test "GPU indexer scores and top groups are the CPU's, bit for bit, ties include
         .{ .ih = 4, .D = 128, .kb = 512, .ng = 513 },
         .{ .ih = 4, .D = 128, .kb = 512, .ng = 1531 },
         .{ .ih = 4, .D = 128, .kb = 512, .ng = 6000 },
+        .{ .ih = 4, .D = 128, .kb = 512, .ng = 16384 }, // two top-k levels from here
+        .{ .ih = 4, .D = 128, .kb = 512, .ng = 70001 }, // a ragged last block
         .{ .ih = 3, .D = 16, .kb = 2, .ng = 41 }, // the tiny model's shape
+        .{ .ih = 3, .D = 16, .kb = 2, .ng = 20000 },
     }) |cs| {
         const m: attn_dev.Dims = .{ .nh = 2, .nkv = 1, .hd = 32, .rot = 8, .ih = cs.ih, .D = cs.D, .gsz = 4, .kb = cs.kb, .eps = 1e-6 };
         const a = try attn_dev.AttnDev.init(gpa, gpu, m, 1);
