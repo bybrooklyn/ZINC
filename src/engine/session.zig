@@ -660,7 +660,7 @@ pub const Session = struct {
             }
             // drafts priced by the experts they add (spec_pick): fewer, or the second alone
             var drafted = proposed; // the first drafter's drafts verified (its score's count)
-            const sel = if (options.adapt and forced.len == 0 and self.constraint == null) self.specSel() else null;
+            const sel = if (options.adapt and options.mix == null and forced.len == 0 and self.constraint == null) self.specSel() else null; // a mix plans its own rounds
             const prev = if (history_len > 0) self.history.items[history_len - 1] else last;
             if (sel) |s| {
                 const a = s.apply(&self.spec_depth, &self.st, prev, last, out, k, alt, own, conf);
