@@ -73,6 +73,10 @@ zn status     # or zn stop
 - **Quantizer** built in: GPTQ + Hadamard rotation, per-layer mixed precision (`zn quant`, `zn alloc`), quality checks (`zn kld`, `zn gate`).
 - **Speculative decoding** with the MTP head (`--mtp`), and `zn mtp-tune` to adapt the head to your model.
 
+## Support Zinc
+
+Zinc is made by two people on their own gaming PCs. Sponsoring pays for test hardware (an AMD card, a 16 GB Mac, a 50-series card to compare against), power, and GPU time for the tests: [sponsor on GitHub](https://github.com/sponsors/bybrooklyn).
+
 ## More
 
 - [docs/27](docs/27-status.md): status of every part, commands and flags.
