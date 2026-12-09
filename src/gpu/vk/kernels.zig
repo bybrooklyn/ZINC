@@ -50,6 +50,7 @@ pub const list = [_]Kernel{
     .{ .name = "k_xpf_gu", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_dn", .src = "prefill", .dot = true },
     .{ .name = "k_xc_mv", .src = "moe", .dot = true },
+    .{ .name = "k_xc_mv3", .src = "moe", .dot = true },
     // cooperative matrices: loaded where the device has them
     .{ .name = "mm_q8q8_tc", .src = "coop" },
     .{ .name = "k_xpf_gu_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DCOOP" } },

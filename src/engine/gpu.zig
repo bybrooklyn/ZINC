@@ -1246,6 +1246,22 @@ test "every Vulkan kernel has its PTX twin's parameter sizes" {
     }
 }
 
+test "every CUDA kernel but the listed CUDA-only ones is in the Vulkan manifest" {
+    if (hal.metal) return error.SkipZigTest;
+    const V = @import("../gpu/vulkan.zig");
+    // shape-specialized matvecs (off on Vulkan), the vision tower (CPU on Vulkan), GPU routing (off by default)
+    const cuda_only = [_][]const u8{ "mvs_", "mms_", "vg_", "k_xroute", "k_xland" };
+    var it = std.mem.splitSequence(u8, ptx, ".entry ");
+    _ = it.next();
+    next: while (it.next()) |rest| {
+        const name = rest[0 .. std.mem.indexOfScalar(u8, rest, '(') orelse continue];
+        for (cuda_only) |p| if (std.mem.startsWith(u8, name, p)) continue :next;
+        for (V.table) |e| if (std.mem.eql(u8, std.mem.span(e.name), name)) continue :next;
+        std.debug.print("{s}: no Vulkan kernel (src/gpu/vk/kernels.zig)\n", .{name});
+        return error.NoVulkanTwin;
+    }
+}
+
 test "graph records read a u32 as 4 bytes and hash pointers in full" {
     var ps: Params = .{ .n = 2 };
     ps.size[0] = 8;
