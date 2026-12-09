@@ -1022,6 +1022,15 @@ extern "C" __global__ void k_route_n(const float *l, unsigned E, unsigned k, uns
     ad_route(l + t * E, E, k, norm, sel + t * k, w + t * k);
 }
 
+// k_route for a verify round's n rows in one launch (block r: logits row r into table
+// [r (1 + k)], its weights at w + r k): the bytes n k_route launches write, each at its row.
+extern "C" __global__ void k_route_rows(const float *l, unsigned E, unsigned k, unsigned norm, unsigned *table, float *w) {
+    size_t r = blockIdx.x;
+    unsigned *t = table + r * (1 + k);
+    if (threadIdx.x == 0) t[0] = k;
+    ad_route(l + r * E, E, k, norm, t + 1, w + r * k);
+}
+
 // Decode routing for a cached layer (k <= 8), one block: ad_route on warp 0, then the
 // choice against the layer's cache map (expert -> slot, ~0u: none). The hits go to table/w
 // in route order (runOn's input, zero-padded to 8); st[0] = misses. To mapped host memory:
