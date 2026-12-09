@@ -267,7 +267,7 @@ pub fn plePart(cfg: *const Config, st: *State, p: *const ple.Ple, ps: *ple.PleSt
     st.prof.ple += now() - t0;
     st.matmats(&.{ p.key, p.value }, n, ch.emb[0 .. n * E], &.{ ch.pkey[0 .. n * H4], ch.pval[0 .. n * H] });
     const t1 = now();
-    for (0..n) |t| ple.core(cfg, p, ps, row(ch.streams, t, H4), row(ch.pkey, t, H4), row(ch.pval, t, H), st.ple_b);
+    ple.coreChunk(cfg, p, ps, st.pool, ch.streams[0 .. n * H4], ch.pkey[0 .. n * H4], ch.pval[0 .. n * H], n, ch.gate[0 .. n * H4]);
     st.prof.ple += now() - t1;
 }
 

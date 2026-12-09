@@ -260,10 +260,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         const chunk = tokens[done..@min(tokens.len, done + per)];
         const n = chunk.len;
         const p0 = st.pos;
-        for (chunk, 0..) |tok, t| {
-            st.embed(m.embed, tok, p0 + t, st.x[0..H]);
-            for (0..c.hc_count) |s| @memcpy(row(ch.streams, t, H4)[s * H ..][0..H], st.x[0..H]);
-        }
+        embedChunk(st, m.embed, chunk, p0, ch.streams, H, c.hc_count);
         try gpu.put(b.streams, ch.streams[0 .. n * H4]);
         if (st.taps) |tp| try tp.ensureDev(gpu, n, c.hc_count);
         pp.mark(.embed);
@@ -407,8 +404,34 @@ fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, c
     try d.gpu.mmDevEach(&.{ p.key, p.value }, n, b.x, &.{ b.normed, b.y });
     try d.gpu.get(ch.pkey[0 .. n * H4], b.normed);
     try d.gpu.get(ch.pval[0 .. n * H], b.y);
-    const row = prefill.row;
-    for (0..n) |t| @import("ple.zig").core(c, p, ps, row(ch.streams, t, H4), row(ch.pkey, t, H4), row(ch.pval, t, H), st.ple_b);
+    @import("ple.zig").coreChunk(c, p, ps, st.pool, ch.streams[0 .. n * H4], ch.pkey[0 .. n * H4], ch.pval[0 .. n * H], n, ch.gate[0 .. n * H4]);
+}
+
+/// The chunk's embedding rows into each token's hc streams. The table's rows fault in from
+/// the disk (4 KB each, scattered), so the pool reads them a few tokens a task.
+fn embedChunk(st: *const State, table: @import("mat.zig").Mat, chunk: []const u32, p0: usize, streams: []f32, H: usize, hc: usize) void {
+    const per_task = 16;
+    const Ctx = struct {
+        st: *const State,
+        table: @import("mat.zig").Mat,
+        chunk: []const u32,
+        p0: usize,
+        streams: []f32,
+        H: usize,
+        hc: usize,
+        fn work(x: *anyopaque, k: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(x));
+            for (k * per_task..@min(j.chunk.len, (k + 1) * per_task)) |t| {
+                const r = j.streams[t * j.H * j.hc ..][0 .. j.H * j.hc];
+                j.st.embed(j.table, j.chunk[t], j.p0 + t, r[0..j.H]);
+                for (1..j.hc) |s| @memcpy(r[s * j.H ..][0..j.H], r[0..j.H]);
+            }
+        }
+    };
+    var ctx: Ctx = .{ .st = st, .table = table, .chunk = chunk, .p0 = p0, .streams = streams, .H = H, .hc = hc };
+    const tasks = (chunk.len + per_task - 1) / per_task;
+    if (st.pool) |pl| if (st.weight_probe == null) return pl.run(tasks, &ctx, Ctx.work);
+    for (0..tasks) |k| Ctx.work(&ctx, k);
 }
 
 /// The buffers for chunks of n, the GEMMs' input copy (F16 of the widest input) and the GDN
