@@ -512,7 +512,9 @@ pub const XCache = struct {
     pub fn routeRows(x: *XCache, logits: Ptr, experts: usize, k: usize, norm: bool, n: usize) !void {
         if (n == 0) return;
         std.debug.assert(k <= max_hits);
-        if (n == 1 or x.k[6] == null or n > x.route_rows) {
+        // table/wts hold the round's rows: reserveRows(n) at its start (a capture can't allocate)
+        if (n > x.route_rows) return error.RouteRowsUnreserved;
+        if (n == 1 or x.k[6] == null) {
             for (0..n) |r| try x.routeAt(logits + r * experts * 4, experts, k, norm, x.table + r * (1 + k) * 4, x.wts + r * k * 4);
             return;
         }

@@ -363,6 +363,24 @@ test "the hits and the CPU's rows sum on the GPU in routing order, as the CPU su
     }
 }
 
+test "routeRows needs the round's rows reserved: it never writes past table" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    const x = (try xcache.XCache.init(gpa, gpu, 1, E, H, I, 0, 2, .{})).?;
+    defer x.deinit();
+    const lg = try gpu.allocF32(2 * E);
+    defer gpu.freeDev(lg);
+    try gpu.put(lg, &[_]f32{ 0.5, 1, 2, 3, 0.5, 1, 2, 3 });
+    try testing.expectError(error.RouteRowsUnreserved, x.routeRows(lg, E, 2, true, 2));
+    try x.reserveRows(2);
+    try x.routeRows(lg, E, 2, true, 2);
+    // row r's block: count, then the top 2 experts ascending: 2 (2.0), 3 (3.0)
+    var tab: [2 * (1 + 2)]u32 = undefined;
+    try gpu.get(std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(&tab)), x.table);
+    try testing.expectEqualSlices(u32, &.{ 2, 2, 3, 2, 2, 3 }, &tab);
+}
+
 test "the cache's silu is the CPU's bit for bit, out to the clamps" {
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();
