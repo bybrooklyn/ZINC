@@ -89,7 +89,7 @@ run() {
     key=
     [ "$lane" = ember ] && key=$(jq -r '.openrouter.key' "$HOME/.pi/agent/auth.json")
     start=$(date +%s)
-    (cd "$wt" && OPENROUTER_API_KEY=$key "$pi" --print --agent-dir "$cfg" --session-dir "$traces" \
+    (cd "$wt" && OPENROUTER_API_KEY=$key timeout --kill-after=60 "${AGENT_TIMEOUT:-4h}" "$pi" --print --agent-dir "$cfg" --session-dir "$traces" \
         --model "$model" "$(cat "$traces/brief.md")") || { rc=$?; echo "pi exited with $rc"; }
     echo "job time: $(( $(date +%s) - start )) s"
     # free-tier quota (1,000 requests a day): say so plainly, so the job can move to another lane
