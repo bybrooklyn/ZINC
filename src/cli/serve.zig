@@ -169,11 +169,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer ckpt.deinit();
-    defer idle_state.deinit(); // the idle refill, then the tiers' driver and moves end (after
-    defer @import("../engine/xtier.zig").stop(); // warm.stop cuts them short), all before the unmap
     filt.facts.model = load.modelName(model_dir);
     filt.facts.model_bytes = ckpt.file_bytes;
-    defer engine.warm.stop(); // before the mappings go
     engine.trunk_cache.source = &ckpt;
     sp.mark("open");
     const cfg_json = load.modelFile(io, arena, model_dir, &ckpt, &.{"config.json"}) orelse return @backingInt(config.ExitCode.pack_invalid);
@@ -183,6 +180,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return @backingInt(config.ExitCode.pack_invalid);
     };
     defer model.deinit();
+    // before the model (the tiers read its layers) and the mappings go: the idle refill, then
+    // the tiers' driver and moves end (warm.stop cuts them short), as in chat
+    defer idle_state.deinit();
+    defer @import("../engine/xtier.zig").stop();
+    defer engine.warm.stop();
     sp.mark("model");
     load.background = true;
     const xbytes = (load.useExperts(io, arena, &ckpt, &model, experts, out) catch return @backingInt(config.ExitCode.pack_invalid)) orelse &.{};
