@@ -1082,6 +1082,42 @@ extern "C" __global__ void k_xland(const unsigned *st, const volatile unsigned *
     y[i] = s;
 }
 
+// Decode routing for a cached layer run wholly on the GPU (ZINC_GPU_LOOP), one warp:
+// ad_route, then each of the k experts' matrices in route order: a hit's in its slot (pool +
+// slot * stride + the slot's offsets o0..o3), a miss's in the experts file, mapped (htab
+// [E][4]: gate_up tiles, scales, down tiles, scales). ent [8][4], cnt[0] = k, w [8] the
+// weights; to mapped host memory the log [ids 8 | wts 8 | hit mask | k] for the host's
+// counts, then *flag = 1 (all hit) or 2. Nothing waits for the host.
+extern "C" __global__ void k_xloop_route(const float *l, unsigned E, unsigned k, unsigned norm, const unsigned *map,
+                                         const unsigned long long *htab, unsigned long long pool, unsigned long long stride,
+                                         unsigned long long o0, unsigned long long o1, unsigned long long o2,
+                                         unsigned long long o3, unsigned long long *ent, unsigned *cnt, float *w,
+                                         unsigned *log, volatile unsigned *flag) {
+    __shared__ unsigned sel[8];
+    __shared__ float wv[8];
+    unsigned t = threadIdx.x;
+    ad_route(l, E, k, norm, sel, wv);
+    __syncwarp();
+    unsigned e = t < k ? sel[t] : 0, s = t < k ? map[e] : ~0u;
+    unsigned mask = __ballot_sync(0xffffffffu, s != ~0u);
+    if (t < k) {
+        unsigned long long *q = ent + 4 * t;
+        if (s != ~0u) {
+            unsigned long long b = pool + (unsigned long long)s * stride;
+            q[0] = b + o0, q[1] = b + o1, q[2] = b + o2, q[3] = b + o3;
+        } else {
+            const unsigned long long *h = htab + 4 * (size_t)e;
+            q[0] = h[0], q[1] = h[1], q[2] = h[2], q[3] = h[3];
+        }
+        w[t] = wv[t];
+        log[t] = e, log[8 + t] = __float_as_uint(wv[t]);
+    }
+    if (t == 0) cnt[0] = k, log[16] = mask, log[17] = k;
+    __threadfence_system();
+    __syncwarp();
+    if (t == 0) *flag = mask == (1u << k) - 1 ? 1 : 2;
+}
+
 extern "C" __global__ void k_add(float *y, const float *x, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += x[i];

@@ -193,6 +193,28 @@ extern "C" __global__ void __launch_bounds__(256) k_xe_mv(const unsigned char *p
     else xeRowsL<4>(m + moff, sc, a8, as, o, rows, cols, zp, L, row0, T);
 }
 
+// k_xe_mv over k_xloop_route's entries (ent [count][4] addresses: gate_up tiles, scales,
+// down tiles, scales; which 0 or 2): a hit's slot in VRAM or a miss's bytes in the experts
+// file, read over the bus where they lie. The same rows as k_xe_mv, so the same bits.
+extern "C" __global__ void __launch_bounds__(256) k_xloop_mv(const unsigned long long *ent, unsigned which, const unsigned *count,
+                                                             const signed char *xq, const float *xs, unsigned long long xstride,
+                                                             float *out, unsigned rows, unsigned cols, float zp, unsigned L,
+                                                             unsigned fmt) {
+    __shared__ float tm[8][XE_RW * 33];
+    unsigned i = blockIdx.y;
+    if (i >= count[0]) return;
+    unsigned row0 = (blockIdx.x * 8 + threadIdx.x / 32) * XE_RW;
+    if (row0 >= rows) return; // the whole warp
+    const unsigned char *m = (const unsigned char *)ent[4 * i + which];
+    const unsigned short *sc = (const unsigned short *)ent[4 * i + which + 1];
+    const signed char *a8 = xq + i * xstride;
+    const float *as = xs + i * (xstride / 64);
+    float *o = out + (size_t)i * rows, *T = tm[threadIdx.x / 32];
+    if (fmt == 2) xeRowsL<2>(m, sc, a8, as, o, rows, cols, zp, L, row0, T);
+    else if (fmt == 3) xeRowsL<3>(m, sc, a8, as, o, rows, cols, zp, L, row0, T);
+    else xeRowsL<4>(m, sc, a8, as, o, rows, cols, zp, L, row0, T);
+}
+
 // act = silu(gate) * up per hit, int8 per 64 (one warp per group of 64)
 extern "C" __global__ void k_xe_act(const float *gu, const unsigned *count, signed char *aq, float *as, unsigned I) {
     unsigned i = blockIdx.y;
