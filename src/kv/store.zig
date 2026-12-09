@@ -221,3 +221,28 @@ test "M8 PrefixStore: longest-prefix unified KV+GDN resume for coding agents" {
     try std.testing.expectEqual(@as(usize, 512), m.sealed_tokens);
     try std.testing.expectEqualSlices(u8, "gdn-30-layer-state-at-512", try store.getVerifiedGdnState(m));
 }
+
+test "kv store: putSealedPage frees its copy when the page map cannot grow" {
+    // alloc 0 = payload dupe (succeeds), alloc 1 = page hash-map table growth (fails)
+    var fa: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 1 });
+    var store = PrefixStore.init(fa.allocator());
+    try std.testing.expectError(error.OutOfMemory, store.putSealedPage("page-0"));
+    store.deinit();
+}
+
+test "kv store: saveSnapshot frees its page-hash copy when the manifest map cannot grow" {
+    const page_a: PageHash = @splat(0xA1);
+    const page_b: PageHash = @splat(0xB2);
+    var tokens: [512]u32 = undefined;
+    for (0..512) |i| tokens[i] = @intCast(i + 1);
+
+    // Sweep every allocation index so the failure lands on each allocation in turn,
+    // including the page-hash dupe and the manifest map growth. std.testing.allocator
+    // reports any leaked copy at test end.
+    for (0..13) |fail_index| {
+        var fa: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        var store = PrefixStore.init(fa.allocator());
+        _ = store.saveSnapshot(&tokens, &.{ page_a, page_b }, "gdn-state") catch {};
+        store.deinit();
+    }
+}
