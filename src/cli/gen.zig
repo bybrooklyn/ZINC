@@ -556,11 +556,18 @@ test "ZINC_TRACE_DUMP records a tiny trace gen can score (predict lab)" {
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const dump = try std.fmt.allocPrint(gpa, "{s}/traces\x00", .{path});
     defer gpa.free(dump);
-    const setenv = struct {
+    const trace_env = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-    }.setenv;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
     const dumpz: [*:0]const u8 = @ptrCast(dump.ptr);
-    _ = setenv("ZINC_TRACE_DUMP", dumpz, 1);
+    _ = trace_env.setenv("ZINC_TRACE_DUMP", dumpz, 1);
+    // unset before the next test: left set, every later test in this process recorded traces into a
+    // deleted dir and took the tracing path (it failed six device-trunk speculative tests in test-all)
+    defer {
+        _ = trace_env.unsetenv("ZINC_TRACE_DUMP");
+        @import("../engine/predict_trace.zig").resetEnabledForTest();
+    }
     @import("../engine/predict_trace.zig").resetEnabledForTest();
     const prompt = "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg";
     var w: std.Io.Writer.Allocating = .init(gpa);
@@ -576,5 +583,4 @@ test "ZINC_TRACE_DUMP records a tiny trace gen can score (predict lab)" {
     try testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, bytes[4..][0..2], .little));
     try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, bytes[8..][0..2], .little));
     try testing.expect(std.mem.indexOf(u8, bytes, "T") != null);
-    @import("../engine/predict_trace.zig").resetEnabledForTest();
 }
