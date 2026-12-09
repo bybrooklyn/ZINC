@@ -40,6 +40,7 @@ pub const chat_resp = @import("tok/chat_resp.zig");
 pub const chat_msgs = @import("tok/chat_msgs.zig");
 pub const chat_srv = @import("tok/chat_srv.zig");
 pub const think_level = @import("tok/think_level.zig");
+pub const headline = @import("tok/headline.zig");
 pub const pyjson = @import("tok/pyjson.zig");
 pub const ascii = @import("tok/ascii.zig");
 pub const pretok = @import("tok/pretok.zig");

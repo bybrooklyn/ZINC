@@ -8,6 +8,7 @@ const live = @import("live.zig");
 const term = @import("term.zig");
 const text = @import("text.zig");
 const wrap = @import("wrap.zig");
+const headline = @import("../../tok/headline.zig");
 
 pub const Display = struct {
     out: *std.Io.Writer,
@@ -221,7 +222,8 @@ pub const Display = struct {
         if (!gist_too) return std.fmt.bufPrint(buf, "\x1b[2m{s}\x1b[0m\n", .{p}) catch "";
         const hint = if (d.hinted) "" else " (/think show)";
         const used = text.width(p) + hint.len + 4;
-        var gist = text.completePrefix(d.head[0..d.hn]);
+        var gb: [240]u8 = undefined;
+        var gist = headline.clean(&gb, text.completePrefix(d.head[0..d.hn])); // no art, fences or marks
         if (std.mem.indexOf(u8, gist, ". ")) |dot| gist = gist[0 .. dot + 1];
         var cut: [256]u8 = undefined;
         const g = if (d.width > used + 8) wrap.truncate(&cut, gist, d.width - used) else "";
