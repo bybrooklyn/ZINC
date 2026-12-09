@@ -176,7 +176,10 @@ pub const Chat = struct {
             switch (e) {
                 error.ContextTooLong => try c.fail("the conversation no longer fits the context ({d} tokens); /undo or /clear", .{c.eng.limit()}),
                 error.Server => try c.fail("{s}", .{c.eng.remote.err_msg}),
-                error.ContextTooLargeForMemory => try c.fail("context too large for available memory; /undo, /clear or free RAM", .{}),
+                error.ContextTooLargeForMemory => {
+                    var buf: [512]u8 = undefined;
+                    try c.fail("{s}; /undo, /clear or free RAM", .{@import("../../engine/kv_room.zig").refusalText(@import("../../engine/kv_room.zig").last_fit, &buf)});
+                },
                 error.NoVision => try c.fail("this model has no vision encoder; images are refused", .{}),
                 error.InvalidImage => try c.fail("the image could not be read (PNG or JPEG only)", .{}),
                 else => try c.fail("{s}", .{@errorName(e)}),

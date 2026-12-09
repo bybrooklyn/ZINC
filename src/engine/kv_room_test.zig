@@ -51,22 +51,30 @@ const Tiny = struct {
 
 test "kv room: keep, switch past the threshold, or refuse" {
     const b: kv_room.Need = .{ .held = 0, .total = 1000, .codec = .bf16, .bf16_tok = 20, .nv_tok = 6, .key_tok = 1, .avail = null, .after = 500, .margin = 100 };
-    try testing.expectEqual(kv_room.Choice.keep, try kv_room.decide(b)); // unknown RAM
+    try testing.expectEqual(kv_room.Choice.nvfp4, try kv_room.decide(b)); // crossing: NVFP4 even with RAM unknown
     var n = b;
-    n.avail = 1000 * 21 + 100;
+    n.after = 2000; // below the threshold, RAM unknown: no check at all
     try testing.expectEqual(kv_room.Choice.keep, try kv_room.decide(n));
+    n.after = 500;
+    n.avail = 1000 * 21 + 100;
+    // crosses `after` (1000 > 500): NVFP4 from the first token, BF16 would fit or not
+    try testing.expectEqual(kv_room.Choice.nvfp4, try kv_room.decide(n));
     n.avail = 1000 * 21;
     try testing.expectEqual(kv_room.Choice.nvfp4, try kv_room.decide(n));
-    n.after = 1000; // not past it: BF16 or nothing
-    try testing.expectError(error.ContextTooLargeForMemory, kv_room.decide(n));
+    n.after = 1000; // not past it: BF16 fits exactly (21*1000 + margin 100 > free? no: free=21000 < 21100)
+    try testing.expectEqual(kv_room.Choice.nvfp4, try kv_room.decide(n)); // rescue below threshold
+    n.avail = 1000 * 21 + 100;
+    try testing.expectEqual(kv_room.Choice.keep, try kv_room.decide(n)); // BF16 fits exactly
     n.after = 500;
     n.avail = 7000; // not even NVFP4
     try testing.expectError(error.ContextTooLargeForMemory, kv_room.decide(n));
+    try testing.expectEqual(@as(?usize, 985), kv_room.last_fit); // (7000-100)/7
     n.held = 500; // re-encoding the 500 held frees 7000
     n.avail = 3000;
     try testing.expectEqual(kv_room.Choice.nvfp4, try kv_room.decide(n));
     n.codec = .nvfp4;
     try testing.expectError(error.ContextTooLargeForMemory, kv_room.decide(n));
+    try testing.expectEqual(@as(?usize, 914), kv_room.last_fit); // held 500 + (3000-100)/7 growth
     try testing.expectEqual(@as(?usize, std.math.maxInt(usize)), kv_room.parseAfter("never"));
     try testing.expectEqual(@as(?usize, 131072), kv_room.parseAfter("131072"));
     try testing.expectEqual(@as(?usize, null), kv_room.parseAfter("x"));
@@ -131,13 +139,13 @@ test "kv room: a session switches at the edge, refuses past it, and starts over 
     defer s.deinit();
     var p: [60]u32 = undefined;
     for (&p, 0..) |*x, i| x.* = @intCast((i * 37 + 5) % 250);
-    gpa.free(try s.generate(gpa, p[0..30], 2, null, .{}));
+    gpa.free(try s.generate(gpa, p[0..10], 2, null, .{})); // total 12 <= after: BF16
     try testing.expectEqual(KvCodec.bf16, s.st.kv_codec);
-    // the next turn's BF16 KV does not fit, its NVFP4 KV does
+    // the next turn crosses the threshold (total 52 > 20): NVFP4, re-encoded at the boundary
     const bf = kv_room.tokenBytes(m, .bf16);
     const nv = kv_room.tokenBytes(m, .nvfp4);
     const key = kv_room.groupBytes(m) / m.cfg.idx_group;
-    const grow = 60 + 2 - s.st.pos;
+    const grow = 52 - s.st.pos;
     fake = grow * (nv + key);
     try testing.expect(fake.? < grow * (bf + key));
     const prompt = try std.mem.concat(gpa, u32, &.{ s.history.items, p[s.history.items.len..] });
@@ -151,9 +159,14 @@ test "kv room: a session switches at the edge, refuses past it, and starts over 
     try testing.expectEqual(KvCodec.bf16, s.st.kv_codec);
     fake = 1000;
     try testing.expectError(error.ContextTooLargeForMemory, s.generate(gpa, p[0..50], 2, null, .{}));
-    // below the threshold: BF16 or nothing
+    try testing.expectEqual(@as(?usize, 1000 / (nv + key)), kv_room.last_fit); // refused up front, with the fit count
+    // never: still refused when nothing fits; NVFP4 rescues a short request BF16 cannot hold
     kv_room.nvfp4_after = std.math.maxInt(usize);
     fake = 62 * (nv + key);
+    gpa.free(try s.generate(gpa, &p, 2, null, .{}));
+    try testing.expectEqual(KvCodec.nvfp4, s.st.kv_codec);
+    s.forget();
+    fake = 1000;
     try testing.expectError(error.ContextTooLargeForMemory, s.generate(gpa, &p, 2, null, .{}));
 }
 
@@ -196,6 +209,32 @@ test "kv room: RAM the warm start's experts copy will take is not free" {
     defer warm.reset();
     warm.plan(@as([*]const u8, @ptrFromInt(1 << 30))[0 .. 1 << 30], .copy);
     try testing.expectError(error.ContextTooLargeForMemory, kv_room.check(&t.model, &st, 100));
+}
+
+test "kv room: --ram's cap leaves room for a held conversation's NVFP4 rescue" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const m = &t.model;
+    const rb = @import("ram_budget.zig");
+    const saved = rb.current;
+    defer rb.current = saved;
+    const f = Fake.set(std.math.maxInt(usize));
+    defer f.restore();
+    var st = try @import("state.zig").State.init(gpa, m);
+    defer st.deinit();
+    var p: [12]u32 = undefined;
+    for (&p, 0..) |*x, i| x.* = @intCast(i * 7 % 250);
+    _ = try m.prefill(&st, &p, false, null);
+    const bf = kv_room.tokenBytes(m, .bf16) + kv_room.groupBytes(m) / m.cfg.idx_group;
+    const nv = kv_room.tokenBytes(m, .nvfp4) + kv_room.groupBytes(m) / m.cfg.idx_group;
+    // the share holds the NVFP4 total but not the BF16 total: the held BF16 prefix
+    // must not eat the whole share and refuse a rescue the share can hold
+    rb.current = .{ .total = 0, .fixed = 0, .experts = 0, .experts_file = 0, .hot_per_layer = 0, .ple = 0, .kv = 24 * nv, .sessions = 0 };
+    fake = std.math.maxInt(u64) - 1;
+    try testing.expectEqual(kv_room.Choice.nvfp4, try kv_room.check(m, &st, 24));
+    try testing.expectError(error.ContextTooLargeForMemory, kv_room.check(m, &st, 24 * bf));
 }
 
 fn rss() usize {
@@ -259,7 +298,8 @@ test "kv room: a switch that runs out of memory starts the conversation over" {
     defer s.deinit();
     var p: [30]u32 = undefined;
     for (&p, 0..) |*x, i| x.* = @intCast((i * 37 + 5) % 250);
-    gpa.free(try s.generate(gpa, &p, 2, null, .{}));
+    gpa.free(try s.generate(gpa, p[0..10], 2, null, .{})); // below the threshold: BF16 held
+    try testing.expectEqual(KvCodec.bf16, s.st.kv_codec);
     const nv = kv_room.tokenBytes(m, .nvfp4);
     const key = kv_room.groupBytes(m) / m.cfg.idx_group;
     fake = (60 - s.st.pos) * (nv + key); // the next tokens fit as NVFP4 only
@@ -270,4 +310,62 @@ test "kv room: a switch that runs out of memory starts the conversation over" {
     try testing.expectError(error.OutOfMemory, r);
     // half-converted KV under a BF16 codec would be read as empty: none is left
     try testing.expect(s.st.kv_codec == .nvfp4 or (s.st.pos == 0 and s.history.items.len == 0));
+}
+
+test "kv room: a crossing first request encodes NVFP4 from token zero; a short one is bit-identical BF16" {
+    const gpa = testing.allocator;
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const m = &t.model;
+    const f = Fake.set(20);
+    defer f.restore();
+    var p: [60]u32 = undefined;
+    for (&p, 0..) |*x, i| x.* = @intCast((i * 37 + 5) % 250);
+    fake = std.math.maxInt(u64) - 1; // plenty of RAM: the crossing alone chooses NVFP4
+    var s = try model_zig.Session.init(gpa, m, null);
+    defer s.deinit();
+    gpa.free(try s.generate(gpa, p[0..50], 2, null, .{})); // total 52 > 20
+    try testing.expectEqual(KvCodec.nvfp4, s.st.kv_codec);
+    for (s.st.layers) |ls| {
+        if (ls.attn) |as| try testing.expect(as.k.len == 0 and as.k4.len == s.st.pos);
+    }
+    var plain = try model_zig.Session.init(gpa, m, null);
+    defer plain.deinit();
+    const want = try plain.generate(gpa, p[0..8], 4, null, .{ .temperature = 0 });
+    defer gpa.free(want);
+    var short = try model_zig.Session.init(gpa, m, null);
+    defer short.deinit();
+    const got = try short.generate(gpa, p[0..8], 4, null, .{ .temperature = 0 });
+    defer gpa.free(got);
+    try testing.expectEqual(KvCodec.bf16, short.st.kv_codec); // total 12 <= 20: unchanged
+    try testing.expectEqualSlices(u32, want, got); // bit-identical to a plain BF16 run
+}
+
+test "kv room: --ram's KV share caps a request, with the fit count" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const m = &t.model;
+    const rb = @import("ram_budget.zig");
+    const saved = rb.current;
+    defer rb.current = saved;
+    const f = Fake.set(std.math.maxInt(usize));
+    defer f.restore();
+    var st = try @import("state.zig").State.init(testing.allocator, m);
+    defer st.deinit();
+    const nv = kv_room.tokenBytes(m, .nvfp4) + kv_room.groupBytes(m) / m.cfg.idx_group;
+    rb.current = .{ .total = 0, .fixed = 0, .experts = 0, .experts_file = 0, .hot_per_layer = 0, .ple = 0, .kv = 10 * nv, .sessions = 0 };
+    fake = std.math.maxInt(u64) - 1; // free RAM is ample; the budget is not
+    try testing.expectEqual(kv_room.Choice.keep, try kv_room.check(m, &st, 3)); // BF16 fits the cap
+    try testing.expectEqual(kv_room.Choice.nvfp4, try kv_room.check(m, &st, 10)); // cap holds NVFP4 exactly
+    try testing.expectError(error.ContextTooLargeForMemory, kv_room.check(m, &st, 100));
+    try testing.expectEqual(@as(?usize, 10), kv_room.last_fit);
+}
+
+test "kv room: refusal text carries the fit count" {
+    var buf: [512]u8 = undefined;
+    const s = kv_room.refusalText(650000, &buf);
+    try testing.expect(std.mem.indexOf(u8, s, "650000") != null);
+    try testing.expect(std.mem.indexOf(u8, s, "at most") != null);
 }

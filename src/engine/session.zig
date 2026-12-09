@@ -375,6 +375,22 @@ pub const Session = struct {
 
     pub const Warmed = enum { held, disk, prefilled };
 
+    /// Prefill `prefix[start..]` for warm(), switching to NVFP4 first if this request
+    /// crosses nvfp4_after or BF16 would not fit (kv_room's check): warm prefills long
+    /// system prefixes that must not grow BF16 either.
+    fn roomForWarm(self: *Session, prefix_len: usize, start: usize) !void {
+        _ = start;
+        const total = @min(self.max_context, prefix_len);
+        if (try kv_room.check(self.model, &self.st, total) == .keep) return;
+        if (self.startNvfp4()) return;
+        if (self.snap) |*sn| sn.release();
+        self.snap_tokens.clearRetainingCapacity();
+        kv_room.toNvfp4(&self.st, self.model) catch |e| {
+            self.forget();
+            return e;
+        };
+    }
+
     /// The state at the end of `prefix` as the shared prefix cache's pinned entry, for the
     /// chats that start with it (serve's system prompt and tools): held there already, read
     /// back from the spill store (a restart), or prefilled once; this session is left at its
@@ -391,6 +407,7 @@ pub const Session = struct {
         const start = (try self.reuse(probe)).start; // the spill store, or the template's turn shared
         const how: Warmed = if (start == prefix.len and self.reuse_src == .disk) .disk else .prefilled;
         if (start < prefix.len) {
+            try self.roomForWarm(prefix.len, start);
             const hook = self.st.chunk_hook;
             defer self.st.chunk_hook = hook;
             self.st.chunk_hook = .{ .ctx = self, .f = stopped };
@@ -407,11 +424,22 @@ pub const Session = struct {
         if (@import("../sys/shutdown.zig").requested()) return error.ShuttingDown;
     }
 
+    /// Start in NVFP4 before the first token (kv_room chose it: this request crosses
+    /// nvfp4_after, or no BF16 token fits). kv_base (a new conversation) is untouched.
+    pub fn startNvfp4(self: *Session) bool {
+        if (self.st.pos != 0 or self.st.kv_codec != .bf16 or self.st.kv_f32) return false;
+        if (self.model.cfg.head_dim % @import("../kv/nvfp4.zig").blk != 0) return false;
+        self.st.kv_codec = .nvfp4;
+        return true;
+    }
+
     /// Room in RAM for the prompt's and the reply's KV (after reuse, before prefill): keep
-    /// the codec, switch this conversation to NVFP4, or error.ContextTooLargeForMemory.
+    /// the codec, re-encode or start NVFP4 (decided from this request's length), or
+    /// error.ContextTooLargeForMemory with kv_room.last_fit set.
     pub fn room(self: *Session, prompt_len: usize, max_tokens: usize) !void {
         const total = @min(self.max_context, prompt_len +| @min(max_tokens, kv_room.reply_horizon));
         if (try kv_room.check(self.model, &self.st, total) == .keep) return;
+        if (self.startNvfp4()) return; // empty state: nothing to re-encode
         // the snapshot shares the BF16 pages: drop it so they go back
         if (self.snap) |*sn| sn.release();
         self.snap_tokens.clearRetainingCapacity();

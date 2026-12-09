@@ -1,7 +1,10 @@
 //! The context limit is a cap: before a request, its KV (prompt + max_tokens) must fit
-//! in the RAM free now. If BF16 would not but NVFP4 would, and the conversation is past
-//! `nvfp4_after` tokens, its KV is re-encoded to NVFP4 at that request boundary; else
-//! error.ContextTooLargeForMemory (no swapping, no OOM).
+//! in the RAM free now. The precision is chosen at the request's start from its known
+//! length: if prompt + reply horizon crosses `nvfp4_after`, the request encodes NVFP4
+//! from the first token (never BF16 first, so one long paste cannot be killed mid-prefill
+//! after spending BF16-sized pages); if it would not cross, BF16 stays unless BF16 would
+//! not fit but NVFP4 would. If neither fits, error.ContextTooLargeForMemory up front,
+//! with `last_fit` the token count that does fit (no swapping, no OOM).
 const std = @import("std");
 const cgroup = @import("../sys/cgroup.zig");
 const State = @import("state.zig").State;
@@ -58,22 +61,73 @@ pub const Need = struct {
 /// keep: the codec as is; nvfp4: re-encode first.
 pub const Choice = enum { keep, nvfp4 };
 
-pub fn decide(n: Need) error{ContextTooLargeForMemory}!Choice {
-    const free = n.avail orelse return .keep;
+/// Tokens that fit when the last check refused (prompt + reply); null: not refused.
+/// Advisory text for the refusal message; written by the checking thread.
+pub var last_fit: ?usize = null;
+
+/// Buffer for refusalText's formatted count (ChatFailure outlives the error frame).
+/// Threadlocal: concurrent refusals on two connections must not tear each other's text.
+pub threadlocal var refusal_buf: [512]u8 = undefined;
+
+/// The refusal a client sees: how many tokens fit now, and what to do about it.
+pub fn refusalText(fit: ?usize, out: []u8) []const u8 {
+    const f = fit orelse last_fit orelse return "context too large for available memory (free RAM, or --kv-nvfp4-after to allow 4-bit KV sooner)";
+    return std.fmt.bufPrint(out, "context too large for available memory: at most {d} tokens (prompt + reply) fit now; free RAM, /clear or /undo, or lower --kv-nvfp4-after", .{f}) catch "context too large for available memory";
+}
+
+fn fitsTok(n: Need, tok: usize, freed: u64) bool {
+    const free = n.avail orelse return true; // unknown RAM: nothing to refuse on
     const grow: u64 = n.total -| n.held;
-    const cur = if (n.codec == .bf16) n.bf16_tok else n.nv_tok;
-    if (grow * (cur + n.key_tok) + n.margin <= free) return .keep;
-    if (n.codec == .bf16 and n.total > n.after) {
-        const freed: u64 = @as(u64, n.held) * (n.bf16_tok -| n.nv_tok);
-        if (grow * (n.nv_tok + n.key_tok) + n.margin <= free + freed) return .nvfp4;
-    }
+    return grow * (tok + n.key_tok) + n.margin <= free +| freed;
+}
+
+/// Refuse, recording in last_fit the largest total (held + growth) whose KV at `tok`
+/// bytes a token fits the same budget fitsTok used.
+fn refuse(n: Need, tok: usize, freed: u64) error{ContextTooLargeForMemory} {
+    const free = n.avail orelse return error.ContextTooLargeForMemory;
+    const budget = (free +| freed) -| n.margin;
+    const per: u64 = tok + n.key_tok;
+    const grow_fit: u64 = if (per == 0) std.math.maxInt(u64) else budget / per;
+    last_fit = n.held +| @min(grow_fit, @as(u64, std.math.maxInt(usize)) -| n.held);
     return error.ContextTooLargeForMemory;
 }
 
-/// decide for st growing to `total` tokens.
+pub fn decide(n: Need) error{ContextTooLargeForMemory}!Choice {
+    last_fit = null;
+    const cur = if (n.codec == .bf16) n.bf16_tok else n.nv_tok;
+    // Crossing nvfp4_after: NVFP4 from the first (new) token, decided now, not at a
+    // later boundary. A held BF16 prefix is re-encoded; an empty one just starts NVFP4.
+    const freed: u64 = if (n.codec == .bf16) @as(u64, n.held) * (n.bf16_tok -| n.nv_tok) else 0;
+    if (n.codec == .bf16 and n.total > n.after and n.nv_tok < n.bf16_tok) {
+        if (fitsTok(n, n.nv_tok, freed)) return .nvfp4;
+        return refuse(n, n.nv_tok, freed);
+    }
+    if (fitsTok(n, cur, 0)) return .keep;
+    if (n.codec == .bf16 and n.nv_tok < n.bf16_tok) { // below the threshold: NVFP4 rescue
+        if (fitsTok(n, n.nv_tok, freed)) return .nvfp4;
+        return refuse(n, n.nv_tok, freed);
+    }
+    return refuse(n, cur, 0);
+}
+
+/// decide for st growing to `total` tokens. The budget is free RAM now (less the warm
+/// start's pending experts copy), capped so the held KV plus this request stays within
+/// `--ram`/`--lite`'s KV + sessions shares when a budget is in force: a long prefill
+/// is refused before it starts, not OOM-killed. Counting the held share (rather than
+/// the gross budget as if all of it were free) keeps an existing conversation's
+/// NVFP4 rescue reachable: its held tokens already occupy part of the share.
 pub fn check(model: *const Model, st: *const State, total: usize) !Choice {
     if (st.kv_f32) return .keep;
     const nv_ok = model.cfg.head_dim % nvfp4.blk == 0;
+    // the warm start's experts copy will still take its share, and past the working context
+    // prefill's gathered K/V its pageable staging
+    var free = if (avail()) |a| a -| @import("warm.zig").pendingBytes() -| gatherRam(model, st, total) else null;
+    if (@import("ram_budget.zig").current) |b| {
+        const cap = b.kv +| b.sessions;
+        const cur = if (st.kv_codec == .bf16) @as(u64, st.pos) * tokenBytes(model, .bf16) else @as(u64, st.pos) * tokenBytes(model, .nvfp4);
+        const room = cap -| cur -| (@as(u64, st.pos) * (groupBytes(model) / @max(1, model.cfg.idx_group)));
+        free = if (free) |f| @min(f, room) else room;
+    }
     return decide(.{
         .held = st.pos,
         .total = total,
@@ -81,9 +135,7 @@ pub fn check(model: *const Model, st: *const State, total: usize) !Choice {
         .bf16_tok = tokenBytes(model, .bf16),
         .nv_tok = tokenBytes(model, .nvfp4),
         .key_tok = groupBytes(model) / @max(1, model.cfg.idx_group),
-        // the warm start's experts copy will still take its share, and past the working
-        // context prefill's gathered K/V its pageable staging
-        .avail = if (avail()) |a| a -| @import("warm.zig").pendingBytes() -| gatherRam(model, st, total) else null,
+        .avail = free,
         .after = if (nv_ok) nvfp4_after else std.math.maxInt(usize),
         .margin = margin,
     });

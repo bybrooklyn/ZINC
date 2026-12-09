@@ -1140,6 +1140,8 @@ test "routes accept a query string" {
     try std.testing.expectEqual(@as(?chat.Api, null), chatApi("POST /v1/messagesx HTTP/1.1"));
 }
 
+threadlocal var refusal_body_buf: [1024]u8 = undefined;
+
 const ChatFailure = struct {
     status: []const u8,
     body: []const u8,
@@ -1157,6 +1159,21 @@ const ChatFailure = struct {
                 .anthropic => "{\"type\":\"error\",\"error\":{\"type\":\"" ++ anthropic_type ++ "\",\"message\":\"" ++ message ++ "\"}}",
             },
         };
+    }
+
+    /// init with a runtime message (the fit count in a refusal); the caller owns the bytes.
+    fn initRt(api: chat.Api, comptime status: []const u8, msg: []const u8, buf: []u8) ChatFailure {
+        const fb = struct {
+            fn f(b: []u8, comptime fmt: []const u8, m: []const u8) ?[]const u8 {
+                return std.fmt.bufPrint(b, fmt, .{m}) catch null;
+            }
+        }.f;
+        const body = switch (api) {
+            .openai => fb(buf, "{{\"error\":{{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"param\":\"messages\",\"message\":\"{s}\"}}}}", msg),
+            .responses => fb(buf, "{{\"error\":{{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"param\":\"messages\",\"message\":\"{s}\"}}}}", msg),
+            .anthropic => fb(buf, "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"{s}\"}}}}", msg),
+        } orelse return init(api, status, "invalid_request_error", "context_length_exceeded", "context too large for available memory");
+        return .{ .status = status, .body = body };
     }
 
     fn shuttingDown(api: chat.Api) ChatFailure {
@@ -1180,7 +1197,11 @@ const ChatFailure = struct {
             error.EmptyPrompt => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "prompt contains no tokens"),
             error.ContextTooLong => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "prompt exceeds the context limit (raise it with --ctx)"),
             error.InvalidContextLimit => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_context must be a whole number from 1 to the server's context (n_ctx in /props)"),
-            error.ContextTooLargeForMemory => init(api, "400 Bad Request", "context_length_exceeded", "invalid_request_error", "context too large for available memory (free RAM, or --kv-nvfp4-after to allow 4-bit KV sooner)"),
+            error.ContextTooLargeForMemory => blk: {
+                // static buffers: ChatFailure.body and its message outlive this frame
+                const msg = engine.kv_room.refusalText(engine.kv_room.last_fit, &engine.kv_room.refusal_buf);
+                break :blk initRt(api, "400 Bad Request", msg, &refusal_body_buf);
+            },
             error.InvalidResponseFormat => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "unsupported response_format, tool_choice or tool schema"),
             error.UnsupportedServerTool => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "zinc runs only the web_search and web_fetch server tools"),
             error.ZincToolsUnsupportedHere => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "zinc_tools (all built-ins) is not available on /v1/messages or /v1/responses: use /v1/chat/completions, or a web_search/web_fetch server-tool entry"),

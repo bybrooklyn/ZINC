@@ -229,7 +229,13 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     session.st.chunk_hook = .{ .ctx = @ptrCast(&pr), .f = shutdown.chunkCheck };
     defer session.st.chunk_hook = null;
     if (budget) |*b| session.think = b;
-    const produced = try session.generateStream(arena, ids, max_tokens, im_end, .{}, &pr, Printer.onToken);
+    const produced = session.generateStream(arena, ids, max_tokens, im_end, .{}, &pr, Printer.onToken) catch |e| {
+        if (e == error.ContextTooLargeForMemory) {
+            try out.print("zn gen: {s}\n", .{engine.kv_room.refusalText(engine.kv_room.last_fit, &engine.kv_room.refusal_buf)});
+            return 1;
+        }
+        return e;
+    };
     session.think = null;
     if (budget) |b| if (b.cut) try out.print("\n[thinking capped at {d} tokens]", .{b.limit});
     const end = std.Io.Timestamp.now(io, .awake);

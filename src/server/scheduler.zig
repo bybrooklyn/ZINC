@@ -404,9 +404,10 @@ pub const Scheduler = struct {
         ttft.add(.lookup, t_look);
         ttft.note(t.prompt.len - r.start, r.start, 0, "");
         if (t.spec) { // no switch to NVFP4, no refusal that forgets: a draft that does not fit is skipped
+            // a crossing draft may start NVFP4 on an empty state (nothing to re-encode)
             const total = @min(ss.max_context, t.prompt.len);
             const dec = engine.kv_room.check(s.model, &ss.st, total) catch return error.NoRoom;
-            if (dec != .keep) return error.NoRoom;
+            if (dec != .keep and !ss.startNvfp4()) return error.NoRoom;
             t.preempt = &s.preempt;
             if (r.kept and r.start > 0 and r.start == ss.st.pos) ss.share(t.prompt, .marked); // the end of the history: the way back
         } else try ss.room(t.prompt.len, t.max_tokens);
@@ -616,10 +617,14 @@ pub const Scheduler = struct {
         s.slots.release(t.slot);
     }
 
-    /// The last touch of t: its connection may free it once done is set.
+    /// The last touch of t: its connection may free it once done is set. A refusal keeps
+    /// kv_room's fit count for the client's message.
     fn done(_: *Scheduler, t: *Ticket, e: ?anyerror) void {
         t.take();
         t.err = e;
+        if (e) |x| if (x == error.ContextTooLargeForMemory) {
+            t.fit = engine.kv_room.last_fit;
+        };
         t.done = true;
         t.lock.unlock();
     }
