@@ -109,6 +109,8 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     var root = root_v.object;
     const conv = if (req.conversation.len > 0) req.conversation else try freshId(a, cfg.io);
     var env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps, .parallel = req.mode == .harness };
+    // a warm run_code shell ready before generation starts (warm.zig), best effort
+    if (rt.env.warm) |pool| if (rt.env.store) |store| if (store.workspace(a, conv)) |work| pool.prepare(conv, work, .{}) else |_| {};
     var list: []Value = undefined;
     if (req.api == .openai) {
         // harness only: an API turn renders exactly what the client sent (no prefetch)
@@ -355,6 +357,8 @@ fn timingsOf(r: *const loop.Outcome) Timings {
     }
     zstats.record(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms, t.ttft_ms);
     reqlog.timings(t.prompt_n, t.cache_n, t.prompt_ms, t.predicted_n, t.predicted_ms);
+    reqlog.round(r.round.decode_ms, r.round.execute_ms, r.round.prefill_ms, r.round.next_token_ms);
+    zstats.recordRound(.{ .decode_ms = r.round.decode_ms, .execute_ms = r.round.execute_ms, .prefill_ms = r.round.prefill_ms, .next_token_ms = r.round.next_token_ms });
     return t;
 }
 

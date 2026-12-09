@@ -16,6 +16,17 @@ pub const Engine = struct {
     experts: []const u8 = "", // locked, cgroup (a floor), ram (copied), mapped, none; "" unknown
     expert_cache: ?Cache = null,
     vram_plan: ?@import("../engine/xadapt.zig").Report = null, // adaptive VRAM
+    /// The last tool round's phases (ms) and the warm shells (tools/warm.zig).
+    round: ?Round = null,
+    warm_shells: ?@import("../tools/warm.zig").Stats = null,
+};
+
+/// The last tool round: decode a call, execute it, prefill its result, next token.
+pub const Round = struct {
+    decode_ms: f64,
+    execute_ms: f64,
+    prefill_ms: f64,
+    next_token_ms: f64,
 };
 
 /// hits/lookups: the cached layers' slots; uses/served: every routed decode entry and those
@@ -36,6 +47,7 @@ const Cpu = struct { busy: u64 = 0, total: u64 = 0 };
 
 var lock: std.atomic.Mutex = .unlocked;
 var last: ?Last = null;
+var last_round: ?Round = null;
 var prev: [max_cores + 1]Cpu = @splat(.{}); // [0]: all cores
 var prev_n: usize = 0;
 
@@ -55,6 +67,13 @@ pub fn record(prompt_n: usize, cache_n: usize, prompt_ms: f64, predicted_n: usiz
         .decode_tok_s = rate(predicted_n, predicted_ms),
         .ttft_ms = ttft_ms,
     };
+}
+
+/// The last tool round's phases (loop.zig's Outcome.round).
+pub fn recordRound(r: Round) void {
+    take();
+    defer lock.unlock();
+    last_round = r;
 }
 
 fn rate(n: usize, ms: f64) ?f64 {
@@ -134,6 +153,7 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
 
     take();
     const timing = last;
+    const round = last_round;
     if (n == prev_n and n > 1) {
         overall = share(cpus[0], prev[0]);
         for (1..n) |i| per_core[i - 1] = share(cpus[i], prev[i]) orelse 0;
@@ -200,6 +220,8 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
             }) else null,
             .vram_plan = eng.vram_plan,
             .last = timing,
+            .round = round,
+            .warm_shells = eng.warm_shells,
         },
     }, .{ .emit_null_optional_fields = false });
 }

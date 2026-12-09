@@ -7,6 +7,7 @@ const bm25 = @import("bm25.zig");
 const files = @import("files.zig");
 const webtools = @import("webtools.zig");
 pub const sandbox = @import("sandbox.zig");
+pub const warm = @import("warm.zig");
 pub const mcp = @import("mcp.zig");
 const Tool = tool.Tool;
 const Ctx = tool.Ctx;
@@ -83,7 +84,7 @@ fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     const temp = c.conversation.len == 0;
     const work = if (temp) try tempDir(a, io) else try store.workspace(a, c.conversation);
     defer if (temp) std.Io.Dir.cwd().deleteTree(io, work) catch {};
-    var r = sandbox.run(a, io, .{ .workspace = work, .language = lang, .code = try need(args, "code") }) catch |e| switch (e) {
+    var r = (if (c.env.warm) |pool| pool.run(a, c.conversation, work, lang, try need(args, "code"), .{}) else sandbox.run(a, io, .{ .workspace = work, .language = lang, .code = try need(args, "code") })) catch |e| switch (e) {
         error.BwrapMissing => return .{ .ok = false, .text = sandbox.missing_hint, .summary = "No sandbox" },
         else => return e,
     };

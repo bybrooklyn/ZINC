@@ -50,6 +50,8 @@ pub fn run(t: *ct.Turn, attachments: []const []const u8, tainted: bool) !void {
     }
     s.rates();
     t.stats = s;
+    @import("reqlog.zig").round(o.round.decode_ms, o.round.execute_ms, o.round.prefill_ms, o.round.next_token_ms);
+    @import("stats.zig").recordRound(.{ .decode_ms = o.round.decode_ms, .execute_ms = o.round.execute_ms, .prefill_ms = o.round.prefill_ms, .next_token_ms = o.round.next_token_ms });
 }
 
 /// The loop's events into the turn's stream; /stop or a server stop ends the generation

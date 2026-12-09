@@ -71,10 +71,20 @@ Names the model sees (JSON schema args), executed by zn:
   (none of 13 on 2026-12-08), so the owner's own instance is the reliable path.
 - `run_code {language: "python"|"bash", code}`: bubblewrap, no network, workspace
   `~/.zinc/workspaces/<conversation>/` read-write, rest of the system read-only or absent,
-  CPU/RAM/time limits; returns stdout/stderr/exit code and new files. Per process: prlimit
-  (CPU 30 s, 2 GiB address space, 64 MiB a file, 64 procs). The whole run: a transient
-  `systemd-run --user --scope` (MemoryMax 4 GiB, no swap, TasksMax 128, CPUQuota 400%) when a
-  user manager answers (probed once), else prlimit only. A seccomp filter (`--seccomp`,
+  CPU/RAM/time limits; returns stdout/stderr/exit code and new files. Per conversation one
+  persistent warm shell (bash; python lazily) in a single bwrap (src/tools/warm.zig):
+  cwd, env and variables persist between calls, each command ends at a random sentinel
+  with its exit code, and a timed-out or dead shell is killed and replaced. Calls cost a
+  pipe round-trip (~2 ms), not a fresh scope+bwrap+interpreter. One spare warm bash is
+  kept ready (prepared at a tool-capable turn's start, refilled after use); shells idle
+  10 min or past the cap (4 live + 1 spare) are closed. One pool `systemd-run --user
+  --scope` (MemoryMax 4 GiB x slots, no swap, TasksMax 128 x slots, CPUQuota 400% x
+  slots) hosts all shells when a user manager answers, else prlimit only; a per-command
+  CPU charge from /proc stands in for the one-shot `--cpu`. Each tool round is timed
+  (decode / execute / prefill / next-token, ms) in the request log line and `/zinc/stats`
+  (`round`, plus `warm_shells`). Per process: prlimit
+  (CPU 30 s, 2 GiB address space, 64 MiB a file, 64 procs). A one-shot run (the pool's
+  fallback) still gets its own scope as before. A seccomp filter (`--seccomp`,
   src/tools/seccomp.zig) returns EPERM for unshare/setns, clone with CLONE_NEW*, mount and the
   new mount API, io_uring_*, keyctl/add_key/request_key, bpf, perf_event_open, ptrace,
   process_vm_*, kexec, modules, userfaultfd and the like; clone3 gets ENOSYS (glibc falls back

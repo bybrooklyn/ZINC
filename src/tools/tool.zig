@@ -28,6 +28,8 @@ pub const Result = struct {
 pub const Env = struct {
     io: ?std.Io = null,
     store: ?*files.Store = null,
+    /// Warm run_code shells (warm.zig), owned by serve; null: one-shot runs.
+    warm: ?*@import("warm.zig").Pool = null,
     web: web.Options = .{},
     /// web_search's backend (<data>/search.json; DuckDuckGo when unset).
     search: @import("engines.zig").Config = .{},

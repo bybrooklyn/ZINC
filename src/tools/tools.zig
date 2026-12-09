@@ -26,6 +26,7 @@ pub const webtools = @import("webtools.zig");
 pub const pacer = @import("pacer.zig");
 pub const prefetch = @import("prefetch.zig");
 pub const searx_public = @import("searx_public.zig");
+pub const warm = @import("warm.zig");
 pub const chain = @import("chain.zig");
 pub const favicons = @import("favicons.zig");
 pub const diagnose = @import("diagnose.zig");

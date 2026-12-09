@@ -220,7 +220,7 @@ fn probeScope(a: std.mem.Allocator, io: std.Io) bool {
 }
 
 /// `systemd-run --user --scope ... -- env -i PATH=...`: the run's totals.
-fn scopeArgv(ar: std.mem.Allocator, io: std.Io, L: Limits) ![]const []const u8 {
+pub fn scopeArgv(ar: std.mem.Allocator, io: std.Io, L: Limits) ![]const []const u8 {
     const run_ = which(ar, io, "systemd-run") orelse return error.NoSystemdRun;
     const env = which(ar, io, "env") orelse return error.NoSystemdRun;
     return ar.dupe([]const u8, &.{
@@ -232,8 +232,23 @@ fn scopeArgv(ar: std.mem.Allocator, io: std.Io, L: Limits) ![]const []const u8 {
 }
 
 fn buildArgv(ar: std.mem.Allocator, bwrap: []const u8, prlimit: []const u8, work: []const u8, code_path: []const u8, filter: i32, o: Options) ![]const []const u8 {
-    var v: std.ArrayList([]const u8) = .empty;
+    const script = if (o.language == .python) "/code/main.py" else "/code/main.sh";
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.appendSlice(ar, try bwrapArgv(ar, bwrap, work, if (filter >= 0) filter else -1, o.limits, .{ .host = code_path, .guest = script }));
     const L = o.limits;
+    try list.appendSlice(ar, &.{
+        prlimit, try std.fmt.allocPrint(ar, "--cpu={d}:{d}", .{ L.cpu_s, L.cpu_s + 1 }), try std.fmt.allocPrint(ar, "--as={d}", .{L.mem_bytes}), try std.fmt.allocPrint(ar, "--fsize={d}", .{L.file_bytes}), try std.fmt.allocPrint(ar, "--nproc={d}", .{L.procs}), "--core=0", "--nofile=1024", "--", if (o.language == .python) "python3" else "bash", script,
+    });
+    return list.items;
+}
+
+/// A read-only guest script bound into the sandbox (one-shot runs; warm.zig reads stdin).
+pub const ScriptBind = struct { host: []const u8, guest: []const u8 };
+
+/// The bwrap half shared by one-shot runs and warm shells (warm.zig): namespaces, binds,
+/// env. `script` null: no script bind (a persistent interpreter reads its stdin).
+pub fn bwrapArgv(ar: std.mem.Allocator, bwrap: []const u8, work: []const u8, filter: i32, L: Limits, script: ?ScriptBind) ![]const []const u8 {
+    var v: std.ArrayList([]const u8) = .empty;
     try v.appendSlice(ar, &.{ bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--hostname", "zinc", "--ro-bind", "/usr", "/usr" });
     if (filter >= 0) try v.appendSlice(ar, &.{ "--seccomp", try std.fmt.allocPrint(ar, "{d}", .{filter}) });
     // /bin, /lib... are symlinks into /usr on merged systems, real dirs elsewhere.
@@ -247,13 +262,10 @@ fn buildArgv(ar: std.mem.Allocator, bwrap: []const u8, prlimit: []const u8, work
     for ([_][]const u8{ "/etc/ld.so.cache", "/etc/localtime", "/etc/alternatives" }) |p|
         try v.appendSlice(ar, &.{ "--ro-bind-try", p, p });
     const tmp = try std.fmt.allocPrint(ar, "{d}", .{L.tmp_bytes});
-    const script = if (o.language == .python) "/code/main.py" else "/code/main.sh";
+    try v.appendSlice(ar, &.{ "--proc", "/proc", "--dev", "/dev", "--size", tmp, "--tmpfs", "/dev/shm", "--size", tmp, "--tmpfs", "/tmp", "--bind", work, "/work" });
+    if (script) |s| try v.appendSlice(ar, &.{ "--ro-bind", s.host, s.guest });
     try v.appendSlice(ar, &.{
-        "--proc",     "/proc",                                          "--dev",      "/dev",                         "--size",   tmp,     "--tmpfs",                                                              "/dev/shm",                                             "--size",                                                   tmp,                                                   "--tmpfs",  "/tmp",
-        "--bind",     work,                                             "/work",      "--ro-bind",                    code_path,  script,  "--remount-ro",                                                         "/dev",                                                 "--remount-ro",                                             "/",                                                   "--chdir",  "/work",
-        "--clearenv", "--setenv",                                       "PATH",       "/usr/local/bin:/usr/bin:/bin", "--setenv", "HOME",  "/tmp",                                                                 "--setenv",                                             "LANG",                                                     "C.UTF-8",                                             "--setenv", "PYTHONDONTWRITEBYTECODE",
-        "1",          "--setenv",                                       "MPLBACKEND", "Agg",                          "--",       prlimit, try std.fmt.allocPrint(ar, "--cpu={d}:{d}", .{ L.cpu_s, L.cpu_s + 1 }), try std.fmt.allocPrint(ar, "--as={d}", .{L.mem_bytes}), try std.fmt.allocPrint(ar, "--fsize={d}", .{L.file_bytes}), try std.fmt.allocPrint(ar, "--nproc={d}", .{L.procs}), "--core=0", "--nofile=1024",
-        "--",         if (o.language == .python) "python3" else "bash", script,
+        "--remount-ro", "/dev", "--remount-ro", "/", "--chdir", "/work", "--clearenv", "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin", "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8", "--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--setenv", "MPLBACKEND", "Agg", "--",
     });
     return v.items;
 }

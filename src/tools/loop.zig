@@ -146,6 +146,21 @@ pub const Step = struct {
     round: usize = 0,
 };
 
+/// One round's timings (docs/29): decode (the reply's calls parsed), execute (the
+/// built-ins ran), prefill (the results encoded for the next step), next-token (the
+/// next generation's first token). Each phase summed over the round (the first step's
+/// prefill and last step's next-token are 0). Accumulates into Outcome.round.
+pub const Round = struct {
+    decode_ms: f64 = 0,
+    execute_ms: f64 = 0,
+    prefill_ms: f64 = 0,
+    next_token_ms: f64 = 0,
+    decode_ns: u64 = 0,
+    execute_ns: u64 = 0,
+    prefill_ns: u64 = 0,
+    next_token_ns: u64 = 0,
+};
+
 /// A generation's figures: the reuse test checks `reused` covers all of the last history.
 pub const Gen = struct { prompt: usize, reused: usize, produced: usize, prompt_ns: u64 = 0, work_ns: u64 = 0, ttft_ns: ?u64 = null };
 
@@ -174,6 +189,8 @@ pub const Outcome = struct {
     answered_now: bool = false,
     /// Untrusted content (web pages, files, MCP results) entered the context this turn.
     tainted: bool = false,
+    /// The tool round's phase timings (see Round).
+    round: Round = .{},
     /// The next source number ([n]), counted over the turn.
     next_source: usize = 1,
     /// The turn's sources: one number per page (n, title, url, domain, date).
@@ -329,6 +346,13 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             return e;
         };
         try sink.send(.{ .round_end = n });
+        if (n > 0) {
+            // next-token is the next step's ttft (its prefill + first token), inside
+            // the session — not loop wall time since the last tool result.
+            const nt = r.ttft_ns orelse 0;
+            o.round.next_token_ns += nt;
+            o.round.next_token_ms += @as(f64, @floatFromInt(nt)) / std.time.ns_per_ms;
+        }
         try gens.append(a, .{ .prompt = ids.len, .reused = r.reused, .produced = r.ids.len, .prompt_ns = r.prompt_ns, .work_ns = r.work_ns, .ttft_ns = r.ttft_ns });
         const history = try std.mem.concat(a, u32, &.{ ids, r.ids });
         o.ids = history;
@@ -342,7 +366,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         // below), never run; the answer follows with no tools.
         const now_flag = out.answer_now != null and out.answer_now.?.load(.acquire);
         if (now_flag) finishing = true;
-
+        const t_decode = nowNs();
         var builtin: std.ArrayList(tool_call.Parsed) = .empty;
         var client: std.ArrayList(Call) = .empty;
         // Argument typing sees the registry's current tail too (a deferred tool
@@ -374,11 +398,17 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             // only built-ins this turn offered: without the grammar a page could name any
             if (env.reg.find(p.name) != null and offered(offered_tools, p.name)) try builtin.append(a, p) else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
         }
+        {
+            const d = nowNs() - t_decode;
+            o.round.decode_ns += d;
+            o.round.decode_ms += @as(f64, @floatFromInt(d)) / std.time.ns_per_ms;
+        }
         if (client.items.len > 0) { // the client's tools: back to it (built-ins beside them wait)
             for (client.items) |c| try out.send(.{ .client_call = .{ .name = c.name, .arguments = c.arguments } });
             o.client_calls = client.items;
             break;
         }
+        const t_execute = nowNs();
         var segs: std.ArrayList(Seg) = .empty;
         try segs.append(a, .{ .text = "<|im_end|>\n", .special = true });
         const called = try runRound(o, env, turn.conversation, builtin.items, sink, finishing);
@@ -391,10 +421,21 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             try segs.append(a, .{ .text = s.text, .special = false });
             try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
         }
+        {
+            const d = nowNs() - t_execute;
+            o.round.execute_ns += d;
+            o.round.execute_ms += @as(f64, @floatFromInt(d)) / std.time.ns_per_ms;
+        }
+        const t_prefill = nowNs();
         try segs.append(a, .{ .text = if (turn.thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>", .special = true });
         if (r.truncated) break; // the calls ran; no room for another generation
         const tail = try env.tok.encodeSegments(a, segs.items);
         ids = try std.mem.concat(a, u32, &.{ history, tail });
+        {
+            const d = nowNs() - t_prefill;
+            o.round.prefill_ns += d;
+            o.round.prefill_ms += @as(f64, @floatFromInt(d)) / std.time.ns_per_ms;
+        }
     }
     o.content = tee.content.items;
     o.reasoning = tee.reasoning.items;
@@ -425,6 +466,12 @@ fn nowMs() u64 {
     var ts: libc.timespec = undefined;
     _ = libc.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
+
+fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
 /// Approve when asked to, run, report one built-in call; its text for the model. Manual

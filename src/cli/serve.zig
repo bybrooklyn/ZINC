@@ -371,10 +371,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var search = tools.engines.load(arena, io, try std.fmt.allocPrint(arena, "{s}/search.json", .{data}));
     search.cache = try std.fmt.allocPrint(arena, "{s}/cache/searx-public.json", .{data});
     if (tools_on and search.backend != .ddg) try out.print("zn serve: web search through {s} (search.json)\n", .{tools.engines.name(search.backend)});
-    var favicons_cache: tools.favicons.Cache = .{ .dir = try std.fmt.allocPrint(arena, "{s}/favicons", .{data}), .io = io };
-    var prefetch_wire: ?tools.prefetch.Prefetch = if (search_prefetch_on) .{} else null;
-    defer if (prefetch_wire) |*p| p.join();
-    var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .env = .{ .io = io, .store = &store, .search = search, .favicons = &favicons_cache, .search_off = !search_prefetch_on, .prefetch = if (prefetch_wire) |*p| p else null } };
+    var warm_pool: tools.warm.Pool = .init(gpa, io);
+    defer warm_pool.deinit();
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .env = .{ .io = io, .store = &store, .search = search, .favicons = &favicons_cache, .search_off = !search_prefetch_on, .prefetch = if (prefetch_wire) |*p| p else null, .warm = if (tools_on) &warm_pool else null } };
     defer rt.reg.deinit();
     try tools.builtins.addAll(&rt.reg);
     // the user's MCP servers (<data>/mcp.json, PUT /zinc/mcp): init starts none;
