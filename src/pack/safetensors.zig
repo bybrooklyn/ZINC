@@ -249,6 +249,22 @@ test "M4 safetensors: BF16 header parsing and exact streaming decode" {
     for (vals, 0..) |v, i| try std.testing.expectEqual(v, decoded[i]);
 }
 
+test "f32ToBf16: a NaN with high mantissa bits stays a NaN and does not overflow" {
+    const nan_bits = [_]u32{ 0xFFFF8000, 0x7FFF8000, 0xFFFFFFFF, 0x7FFFFFFF, 0x7FC00000, 0xFFC00000 };
+    for (nan_bits) |bits| {
+        const f: f32 = @bitCast(bits);
+        const b = f32ToBf16(f);
+        try std.testing.expect(std.math.isNan(bf16ToF32(b)));
+        try std.testing.expectEqual(bits >> 31, @as(u32, b) >> 15);
+    }
+
+    // Ordinary values still round to nearest, ties to even.
+    try std.testing.expectEqual(@as(u16, 0x3F80), f32ToBf16(1.0));
+    try std.testing.expectEqual(@as(u16, 0x3F80), f32ToBf16(@bitCast(@as(u32, 0x3F808000))));
+    try std.testing.expectEqual(@as(u16, 0x3F82), f32ToBf16(@bitCast(@as(u32, 0x3F818000))));
+    try std.testing.expectEqual(@as(u16, 0x7F80), f32ToBf16(std.math.inf(f32)));
+}
+
 fn expectBadHeader(json: []const u8, payload: u64) !void {
     if (parseHeader(std.testing.allocator, json, 8 + json.len + payload)) |idx| {
         var i = idx;
