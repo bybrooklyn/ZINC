@@ -120,16 +120,16 @@ test "checkpoints: eviction takes unrestored periodic entries, then marked, then
     var st = try model_zig.State.init(testing.allocator, &t.model);
     defer st.deinit();
     _ = try t.model.prefill(&st, base[0..16], false, null);
-    try c.putKind(&st, base[0..16], true);
+    try c.putKind(&st, base[0..16], .periodic);
     _ = try t.model.prefill(&st, base[16..32], false, null);
-    try c.putKind(&st, base[0..32], false);
+    try c.putKind(&st, base[0..32], .marked);
     _ = try t.model.prefill(&st, base[32..48], false, null);
-    try c.putKind(&st, base[0..48], true);
+    try c.putKind(&st, base[0..48], .periodic);
     c.hit(c.match(base[0..40], &.{}).?); // the 32 was restored
     _ = try t.model.prefill(&st, base[48..64], false, null);
     // room for the entries but one: the newest stays, the periodic 16 and 48 go first
     c.budget = c.held;
-    try c.putKind(&st, base[0..64], false);
+    try c.putKind(&st, base[0..64], .marked);
     try testing.expect(c.held <= c.budget);
     try testing.expect(c.evictions >= 1);
     var has: [4]bool = @splat(false);

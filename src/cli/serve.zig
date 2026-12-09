@@ -396,6 +396,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .default_sample = sampleDefaults(arena, load.modelFile(io, arena, model_dir, &ckpt, &.{"generation_config.json"})),
         .machine = @import("../server/runtime_info.zig").machine(arena, io, if (gpu != null) gpuFacts(arena) else null) catch "",
     };
+    // the prefix new chats start with (system prompt, tools): prefilled or read from disk
+    // while serve takes requests (the scheduler runs it when idle); ZINC_WARM=0: off
+    if (sched != null) @import("../server/warm_prompt.zig").kick(scfg) else @import("../server/warm_prompt.zig").now(scfg);
     const clean = try http.serve(gpa, scfg, out);
     // stopped (sys/shutdown.zig): streams ended at their next token, the queue got 503s;
     // the scheduler and the governor stop, then conversations are saved until a second
@@ -409,6 +412,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         const left = sessions.saveAll();
         if (left > 0) try out.print("zn serve: {d} conversation(s) not saved (out of time)\n", .{left});
     }
+    // the warmed system prompt to disk, after the conversations (saving one that extends it
+    // would supersede the file): a restart reads it back instead of prefilling
+    if (sched) |s| s.cache.spillPinned() else prefixes.spillPinned();
     _ = std.c.unlink(pid_file); // ours: only reached after a successful bind
     if (restart_pending.load(.acquire)) { // POST /zinc/admin/restart: the same stop, then exec
         try out.writeAll("zn serve: restarting\n");

@@ -4,6 +4,7 @@
 //! (refcounted, kv/pages.zig), counted once however many entries share them. Past the
 //! byte budget, entries never restored go first, then the least recently used; a worthwhile
 //! one is written to disk first (conv_store) and read back on a hit when that beats prefill.
+//! A pinned entry (serve's warmed system prompt, server/warm_prompt.zig) is never dropped.
 const std = @import("std");
 const State = @import("state.zig").State;
 const Snapshot = @import("snapshot.zig").Snapshot;
@@ -18,13 +19,18 @@ pub const Entry = struct {
     used: u64,
     len: usize,
     uses: u64 = 0, // restores
-    periodic: bool = false, // left by prefill's own cadence, not at a system turn
+    kind: Kind = .marked,
 
-    /// Eviction order, lowest first: unrestored periodic, unrestored marked, restored.
-    fn rank(e: *const Entry) u8 {
-        return if (e.uses > 0) 2 else if (e.periodic) 0 else 1;
+    /// Eviction order, lowest first: unrestored periodic, unrestored marked, restored;
+    /// pinned never (null).
+    fn rank(e: *const Entry) ?u8 {
+        return if (e.kind == .pinned) null else if (e.uses > 0) 2 else if (e.kind == .periodic) 0 else 1;
     }
 };
+
+/// periodic: left by prefill's own cadence; marked: at a system turn's end or where
+/// conversations part; pinned: serve's warmed prefix, kept until another is pinned.
+pub const Kind = enum { periodic, marked, pinned };
 
 /// Where a chat prompt's shareable prefixes end (0: none): after its first turn (the
 /// tools) and after its leading system turns, each at the next turn's <|im_start|> (`turn`).
@@ -185,14 +191,16 @@ pub const Cache = struct {
 
     /// Keep st's state as the end of `tokens` (st.pos == tokens.len), unless held already.
     pub fn put(c: *Cache, st: *State, tokens: []const u32) !void {
-        return c.putKind(st, tokens, false);
+        return c.putKind(st, tokens, .marked);
     }
 
-    /// put; periodic: one of prefill's own entries, which go first when room is short and
-    /// are not made at all when four would not fit.
-    pub fn putKind(c: *Cache, st: *State, tokens: []const u32, periodic: bool) !void {
+    /// put as `kind`: periodic entries go first when room is short and are not made at all
+    /// when four would not fit; a pinned one replaces the last pinned (pin).
+    pub fn putKind(c: *Cache, st: *State, tokens: []const u32, kind: Kind) !void {
         std.debug.assert(st.pos == tokens.len);
         if (tokens.len < c.min_len) return;
+        if (kind == .pinned and c.pin(tokens)) return;
+        const periodic = kind == .periodic;
         const h = hashOf(tokens);
         c.clock += 1;
         if (c.by_key.get(.{ .hash = h, .len = tokens.len })) |e| if (std.mem.eql(u32, e.tokens, tokens)) {
@@ -206,7 +214,7 @@ pub const Cache = struct {
         e.snap = try Snapshot.init(c.gpa, st);
         errdefer e.snap.deinit();
         try e.snap.save(st);
-        e.* = .{ .tokens = e.tokens, .hash = h, .snap = e.snap, .bytes = bytesOf(&e.snap), .used = c.clock, .len = tokens.len, .periodic = periodic };
+        e.* = .{ .tokens = e.tokens, .hash = h, .snap = e.snap, .bytes = bytesOf(&e.snap), .used = c.clock, .len = tokens.len, .kind = kind };
         if (e.bytes > c.budget or (periodic and e.bytes * 4 > c.budget)) {
             c.rejected += 1;
             return error.TooLarge;
@@ -218,7 +226,34 @@ pub const Cache = struct {
         c.addLen(tokens.len) catch {};
         c.puts += 1;
         c.account(e, 1);
-        while (c.held > c.budget and c.entries.items.len > 1) c.evict(e);
+        if (kind == .pinned) _ = c.pin(tokens);
+        while (c.held > c.budget and c.evict(e)) {}
+    }
+
+    /// The entry ending exactly at the end of `tokens`, if held (marked used).
+    fn find(c: *Cache, tokens: []const u32) ?*Entry {
+        const e = c.by_key.get(.{ .hash = hashOf(tokens), .len = tokens.len }) orelse return null;
+        if (!std.mem.eql(u32, e.tokens, tokens)) return null;
+        c.clock += 1;
+        e.used = c.clock;
+        return e;
+    }
+
+    /// Make the entry for `tokens` the pinned one (the last pinned goes back to marked);
+    /// false: none held.
+    pub fn pin(c: *Cache, tokens: []const u32) bool {
+        const e = c.find(tokens) orelse return false;
+        for (c.entries.items) |x| if (x.kind == .pinned) {
+            x.kind = .marked;
+        };
+        e.kind = .pinned;
+        return true;
+    }
+
+    /// The pinned entry to the spill store, kept in memory (serve's stop: a restart reads it
+    /// back). Saving a conversation that extends it later supersedes the file.
+    pub fn spillPinned(c: *Cache) void {
+        for (c.entries.items) |e| if (e.kind == .pinned) c.spillOut(e);
     }
 
     fn addLen(c: *Cache, n: usize) !void {
@@ -237,14 +272,17 @@ pub const Cache = struct {
     }
 
     /// Drop one entry other than `keep`: never restored first (periodic ones before the
-    /// marked), then least recently used. A worthwhile one goes to disk on its way out.
-    fn evict(c: *Cache, keep: ?*Entry) void {
+    /// marked), then least recently used; never the pinned one. A worthwhile one goes to
+    /// disk on its way out. false: nothing left to drop.
+    fn evict(c: *Cache, keep: ?*Entry) bool {
         var at: ?usize = null;
         for (c.entries.items, 0..) |e, i| if (e != keep) {
+            const r = e.rank() orelse continue;
             const b = if (at) |j| c.entries.items[j] else e;
-            if (at == null or e.rank() < b.rank() or (e.rank() == b.rank() and e.used < b.used)) at = i;
+            const br = b.rank().?;
+            if (at == null or r < br or (r == br and e.used < b.used)) at = i;
         };
-        const e = c.entries.swapRemove(at orelse return);
+        const e = c.entries.swapRemove(at orelse return false);
         c.spillOut(e);
         _ = c.by_key.remove(.{ .hash = e.hash, .len = e.len });
         c.account(e, -1);
@@ -252,6 +290,7 @@ pub const Cache = struct {
         const n = e.len;
         c.drop(e);
         c.lenGone(n);
+        return true;
     }
 
     fn spillOut(c: *Cache, e: *Entry) void {
@@ -265,10 +304,10 @@ pub const Cache = struct {
     }
 
     /// Free memory down to `budget` bytes (the governor, lite mode, idle release), spilling
-    /// what is worth reading back.
+    /// what is worth reading back; the pinned entry stays.
     pub fn shrinkTo(c: *Cache, budget: usize) void {
         c.budget = budget;
-        while (c.held > c.budget and c.entries.items.len > 0) c.evict(null);
+        while (c.held > c.budget and c.evict(null)) {}
     }
 
     /// held: the copies plus every KV page, each once.
@@ -363,6 +402,15 @@ test "prefix cache: a longest proper prefix restores; past the budget unrestored
     try testing.expectEqual(@as(u64, 1), c.evictions);
     try testing.expectEqual(@as(usize, 36), c.match(&toks, &.{}).?.len);
     try testing.expectEqual(@as(usize, 16), c.match(toks[0..30], &.{}).?.len);
+    // pinned (serve's warmed prefix): passed over by eviction, kept by shrinkTo
+    try testing.expect(c.pin(toks[0..36]) and !c.pin(toks[0..35]));
+    _ = try m.prefill(&st, toks[36..40], false, null);
+    try c.put(&st, &toks); // over budget: the restored 16 goes, not the pinned 36
+    try testing.expectEqual(@as(u64, 2), c.evictions);
+    try testing.expectEqual(@as(usize, 36), c.match(toks[0..38], &.{}).?.len);
+    c.shrinkTo(0);
+    try testing.expectEqual(@as(usize, 1), c.entries.items.len);
+    try testing.expectEqual(Kind.pinned, c.entries.items[0].kind);
 }
 
 test "prefix cache: turn marks end the first and the leading system turns" {

@@ -28,6 +28,7 @@ const conv_api = @import("conv_api.zig");
 const conv_turn = @import("conv_turn.zig");
 const settings_api = @import("settings_api.zig");
 const prompt_srv = @import("prompt_srv.zig");
+const warm_prompt = @import("warm_prompt.zig");
 
 pub const model_id = "qwen4-35b-a3b";
 const static_ui = @import("static_ui.zig");
@@ -1451,6 +1452,8 @@ fn zincRoutes(alloc: std.mem.Allocator, cfg: ServerConfig, req: []const u8) !?Re
     }
     const path = std.mem.sliceTo(target, '?');
     if (cfg.home) |h| if (try settings_api.handle(a, io, h, method, path, body, cfg.restart)) |r| {
+        // a new prompt, tools switch or thinking level: warm the prefix new chats start with
+        if (std.mem.eql(u8, method, "PUT") and std.mem.eql(u8, path, "/zinc/settings") and r.status[0] == '2') warm_prompt.kick(cfg);
         return .{ .status = r.status, .content_type = "application/json", .body = try alloc.dupe(u8, r.body) };
     };
     if (try prompt_srv.handle(a, cfg, method, path)) |r| return .{ .status = r.status, .content_type = "application/json", .body = try alloc.dupe(u8, r.body) };
@@ -3301,6 +3304,7 @@ test {
     _ = @import("sys_prompt.zig");
     _ = @import("prompt_srv.zig");
     _ = @import("runtime_info.zig");
+    _ = @import("warm_prompt.zig");
     _ = @import("stats.zig");
     _ = @import("ctx_limit.zig");
     _ = @import("setup_web.zig");
@@ -3318,6 +3322,7 @@ test {
     _ = @import("conv_tools_test.zig");
     _ = @import("conv_http_test.zig");
     _ = @import("spec_test.zig");
+    _ = @import("warm_prompt_test.zig");
 }
 
 test "Prefilled thinking separates reasoning from answers in both JSON and SSE formats" {

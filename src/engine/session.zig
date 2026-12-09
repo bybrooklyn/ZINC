@@ -319,7 +319,7 @@ pub const Session = struct {
             const t0 = self.generationNow();
             _ = try self.model.prefillFed(&self.st, prompt[at..mk], false, self.output, sink);
             if (self.prefixes) |pc| pc.cost.noteTps(mk - at, self.generationNow() - t0);
-            self.share(prompt, !isFixed(fixed, mk));
+            self.share(prompt, if (isFixed(fixed, mk)) .marked else .periodic);
             at = mk;
         }
         return self.model.prefillFed(&self.st, prompt[at..], true, self.output, sink);
@@ -363,8 +363,42 @@ pub const Session = struct {
     }
 
     /// File the state as the end of prompt[0..pos] (not one kv_room switched to NVFP4).
-    pub fn share(self: *Session, prompt: []const u32, periodic: bool) void {
-        if (self.st.kv_codec == self.kv_base) self.prefixes.?.putKind(&self.st, prompt[0..self.st.pos], periodic) catch {};
+    pub fn share(self: *Session, prompt: []const u32, kind: prefix_cache.Kind) void {
+        if (self.st.kv_codec == self.kv_base) self.prefixes.?.putKind(&self.st, prompt[0..self.st.pos], kind) catch {};
+    }
+
+    pub const Warmed = enum { held, disk, prefilled };
+
+    /// The state at the end of `prefix` as the shared prefix cache's pinned entry, for the
+    /// chats that start with it (serve's system prompt and tools): held there already, read
+    /// back from the spill store (a restart), or prefilled once; this session is left at its
+    /// end. A stop (SIGINT/SIGTERM) ends the prefill at its next chunk.
+    pub fn warm(self: *Session, prefix: []const u32) !Warmed {
+        const pc = self.prefixes orelse return error.NoPrefixCache;
+        if (prefix.len < pc.min_len) return error.PrefixTooShort; // the cache would not keep it
+        if (pc.pin(prefix)) return .held;
+        self.images = &.{};
+        self.forget();
+        // a saved state that ends at `prefix` matches a prompt one token longer: the next turn
+        const probe = if (self.turn) |t| try std.mem.concat(self.gpa, u32, &.{ prefix, &.{t} }) else try self.gpa.dupe(u32, prefix);
+        defer self.gpa.free(probe);
+        const start = (try self.reuse(probe)).start; // the spill store, or the template's turn shared
+        const how: Warmed = if (start == prefix.len and self.reuse_src == .disk) .disk else .prefilled;
+        if (start < prefix.len) {
+            const hook = self.st.chunk_hook;
+            defer self.st.chunk_hook = hook;
+            self.st.chunk_hook = .{ .ctx = self, .f = stopped };
+            _ = try self.model.prefillFed(&self.st, prefix[start..], false, self.output, null);
+        }
+        self.history.shrinkRetainingCapacity(start);
+        try self.history.appendSlice(self.gpa, prefix[start..]);
+        self.share(prefix, .pinned);
+        if (!pc.pin(prefix)) return error.NotKept; // larger than the whole budget
+        return how;
+    }
+
+    fn stopped(_: *anyopaque) anyerror!void {
+        if (@import("../sys/shutdown.zig").requested()) return error.ShuttingDown;
     }
 
     /// Room in RAM for the prompt's and the reply's KV (after reuse, before prefill): keep

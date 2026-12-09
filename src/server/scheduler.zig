@@ -63,6 +63,9 @@ pub const Scheduler = struct {
     accepted: u64 = 0,
     trees: u64 = 0, // rounds with a second branch
     undrafted: u64 = 0, // rounds whose drafts had no room to be verified
+    // serve's system prompt prefix (warm): pending (under `lock`), then the last result
+    warm_ids: ?[]u32 = null,
+    warmed: Warmed = .{},
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, slots: *Slots, opts: Options) !*Scheduler {
         const m = slots.model;
@@ -90,6 +93,7 @@ pub const Scheduler = struct {
 
     pub fn destroy(s: *Scheduler) void {
         s.stop();
+        if (s.warm_ids) |w| s.gpa.free(w);
         if (s.bd) |*b| b.deinit();
         s.cache.deinit();
         s.sc.deinit();
@@ -141,6 +145,84 @@ pub const Scheduler = struct {
         s.work.unlock();
     }
 
+    pub const Warmed = struct { tokens: usize = 0, how: ?Session.Warmed = null, ms: u64 = 0, err: ?anyerror = null };
+
+    /// Have the state at the end of `prefix` in the prefix cache, pinned (Session.warm): done
+    /// in the scheduler's thread when it has nothing else to run. A newer prefix replaces
+    /// one still waiting.
+    pub fn warm(s: *Scheduler, prefix: []const u32) !void {
+        const copy = try s.gpa.dupe(u32, prefix);
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        if (s.warm_ids) |w| s.gpa.free(w);
+        s.warm_ids = copy;
+    }
+
+    /// The last warm's result (tests, /health).
+    pub fn lastWarm(s: *Scheduler) Warmed {
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        return s.warmed;
+    }
+
+    /// The pending warm, on a free slot (false: none pending, or every slot busy).
+    fn runWarm(s: *Scheduler) bool {
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        const ids = s.warm_ids orelse {
+            s.lock.unlock();
+            return false;
+        };
+        s.warm_ids = null; // ours now; a newer one may come meanwhile
+        s.lock.unlock();
+        defer s.gpa.free(ids);
+        var r: Warmed = .{ .tokens = ids.len };
+        if (s.cache.pin(ids)) { // held already: no slot needed
+            r.how = .held;
+            s.setWarmed(r);
+            return true;
+        }
+        const slot = s.slots.pickIndex(ids, &.{}) catch |e| {
+            if (e == error.AllBusy) return s.putBack(ids);
+            r.err = e;
+            s.setWarmed(r);
+            return true;
+        };
+        const ss = s.sessionOf(slot);
+        ss.st.dev = null; // as begin()
+        ss.prefixes = &s.cache;
+        const t0 = now(s.io);
+        if (s.bd) |*b| b.quiesce() catch |e| {
+            r.err = e;
+        };
+        if (r.err == null) {
+            if (ss.warm(ids)) |how| {
+                r.how = how;
+            } else |e| {
+                r.err = e;
+                ss.forget();
+            }
+        }
+        r.ms = (now(s.io) - t0) / std.time.ns_per_ms;
+        s.slots.release(slot);
+        s.setWarmed(r);
+        return true;
+    }
+
+    /// Back in the queue unless a newer one is there (a copy: the caller frees `ids`).
+    fn putBack(s: *Scheduler, ids: []const u32) bool {
+        const copy = s.gpa.dupe(u32, ids) catch return false;
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        if (s.warm_ids == null) s.warm_ids = copy else s.gpa.free(copy);
+        return false;
+    }
+
+    fn setWarmed(s: *Scheduler, r: Warmed) void {
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        defer s.lock.unlock();
+        s.warmed = r;
+    }
+
     /// Requests handed over and not yet admitted.
     pub fn waiting(s: *Scheduler) usize {
         while (!s.lock.tryLock()) std.atomic.spinLoopHint();
@@ -162,7 +244,8 @@ pub const Scheduler = struct {
         var idle: u6 = 0;
         while (!s.quit.load(.acquire) or s.active.items.len > 0) {
             if (!s.hold.load(.acquire) and s.work.tryLock()) {
-                const did = s.tick();
+                // nothing to run: serve's system prompt prefix, if one waits
+                const did = s.tick() or (s.active.items.len == 0 and s.waiting() == 0 and !shutdown.requested() and s.runWarm());
                 s.work.unlock();
                 if (did) {
                     idle = 0;
@@ -344,7 +427,7 @@ pub const Scheduler = struct {
             return s.finish(t);
         };
         t.fed = end;
-        if (end == mk) ss.share(t.prompt, std.mem.indexOfScalar(usize, &(s.marks.get(t) orelse [3]usize{ 0, 0, 0 }), mk) == null);
+        if (end == mk) ss.share(t.prompt, if (std.mem.indexOfScalar(usize, &(s.marks.get(t) orelse [3]usize{ 0, 0, 0 }), mk) == null) .periodic else .marked);
         t.take();
         t.pings += 1;
         t.lock.unlock();
@@ -480,7 +563,9 @@ pub const Scheduler = struct {
     pub fn report(s: *Scheduler, alloc: std.mem.Allocator) ![]u8 {
         const pc = try s.cache.json(alloc);
         defer alloc.free(pc);
-        return std.fmt.allocPrint(alloc, "\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},{s}", .{ s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, pc });
+        const w = s.lastWarm();
+        const how = if (w.err) |e| @errorName(e) else if (w.how) |h| @tagName(h) else "none";
+        return std.fmt.allocPrint(alloc, "\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},{s}", .{ s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, w.tokens, how, w.ms, pc });
     }
 };
 
