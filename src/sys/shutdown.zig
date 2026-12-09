@@ -1,6 +1,7 @@
 //! Ctrl+C / SIGTERM: the first asks for a graceful stop, the second (or the watchdog) exits.
-//! The handler only counts and writes a byte to a self-pipe that is never drained, so every
-//! poll() that includes `fd()` wakes. A watchdog thread prints the notice and forces the exit.
+//! The handler only counts and writes a byte to a self-pipe, so every poll() that includes
+//! `fd()` wakes. A watchdog thread drains the pipe, prints the notice and forces the exit;
+//! a quiet `request()` (a restart) never arms it.
 const std = @import("std");
 const c = std.c;
 
@@ -31,31 +32,41 @@ pub fn fd() c.fd_t {
     return pipe_fds[0];
 }
 
-/// Tests: ask for a stop without a signal (no poll wakes, no watchdog).
+/// A quiet stop (restart) asked for no forced exit, however long the saves take.
+/// A real signal clears it (and counts as the second ask, forcing the exit).
+var no_watchdog: std.atomic.Value(bool) = .init(false);
+
+/// Ask for a stop without a signal (restart, tests): wakes pollers through the self-pipe,
+/// but does not arm the watchdog (only while a handler is installed; after uninstall() a
+/// leaked watchdog thread may still poll this pipe, and a stray byte must not trip it).
 pub fn request() void {
+    no_watchdog.store(true, .seq_cst);
     if (count.fetchAdd(1, .acq_rel) == 0) since.store(monoMs(), .release);
-    // wake pollers too (a test stop should behave like a signal for joins), but only
-    // while a handler is installed: after uninstall() a leaked watchdog thread may
-    // still poll this pipe, and a stray byte would trip its 5 s forced exit in the
-    // (test) process long after the stop was forgotten
     if (handled and pipe_fds[1] >= 0) _ = c.write(pipe_fds[1], "x", 1);
 }
 
 /// Wake every poll() on fd() without asking for a stop (thread joins at shutdown).
-/// Same guard: only a live handler's process should wake its watchdog (which exits
-/// when the poll returns and count is still 0, i.e. a wake() without a stop).
+/// Same handler guard as request(). The watchdog drains the byte and loops back:
+/// only a real stop (count > 0, watchdog armed) starts its countdown.
 pub fn wake() void {
     if (handled and pipe_fds[1] >= 0) _ = c.write(pipe_fds[1], "x", 1);
 }
 
 /// Tests: forget a request (the watchdog only runs after `install`).
 pub fn reset() void {
+    no_watchdog.store(false, .seq_cst);
     count.store(0, .release);
 }
 
 fn onSignal(_: c.SIG) callconv(.c) void {
+    no_watchdog.store(false, .seq_cst); // a real signal re-arms the watchdog
     if (count.fetchAdd(1, .acq_rel) == 0) since.store(monoMs(), .release);
     if (pipe_fds[1] >= 0) _ = c.write(pipe_fds[1], "x", 1);
+}
+
+/// Tests: ask for a signal stop (arms the watchdog, unlike the quiet `request()`).
+pub fn onSignalForTest() void {
+    onSignal(.INT);
 }
 
 // when the first stop came (monotonic ms; clock_gettime is async-signal-safe)
@@ -73,7 +84,7 @@ fn monoMs() i64 {
 /// since is stored just after the count goes up: 0 there is a stop that just came.
 pub fn overdue() bool {
     const s = since.load(.acquire);
-    return requested() and s != 0 and monoMs() - s >= @as(i64, watchdog_ms) - margin_ms;
+    return !no_watchdog.load(.acquire) and requested() and s != 0 and monoMs() - s >= @as(i64, watchdog_ms) - margin_ms;
 }
 
 test "a stop whose time is not stored yet is not overdue" {
@@ -84,18 +95,35 @@ test "a stop whose time is not stored yet is not overdue" {
     try std.testing.expect(!overdue());
 }
 
-/// Catch SIGINT and SIGTERM from here on (idempotent).
+/// Catch SIGINT and SIGTERM from here on (idempotent). Under is_test the watchdog
+/// thread is not spawned (one process runs every test: it would leak and force-exit
+/// the runner); a forked child running a real command spawns it via spawnWatchdog().
 pub fn install() !void {
-    // once per process (a forked child has no watchdog thread of its own yet)
-    if (owner != c.getpid()) {
+    if (!@import("builtin").is_test) {
+        try spawnWatchdog();
+    } else if (owner != c.getpid()) {
         try openPipe();
-        (try std.Thread.spawn(.{}, watch, .{})).detach();
         owner = c.getpid();
+        watching = false; // a forked child's threads did not survive the fork
     }
     setHandler(onSignal);
 }
 
 var owner: c.pid_t = 0;
+var watching = false;
+
+/// Open the self-pipe (once per process) and spawn the watchdog thread.
+pub fn spawnWatchdog() !void {
+    if (owner != c.getpid()) {
+        try openPipe();
+        owner = c.getpid();
+        watching = false;
+    }
+    if (!watching) {
+        (try std.Thread.spawn(.{}, watch, .{})).detach();
+        watching = true;
+    }
+}
 
 fn openPipe() !void {
     if (@import("builtin").os.tag == .linux) {
@@ -132,22 +160,29 @@ fn setHandler(h: ?c.Sigaction.handler_fn) void {
     handled = h != null;
 }
 
+fn drainPipe() void {
+    var buf: [256]u8 = undefined;
+    while (c.read(pipe_fds[0], &buf, buf.len) > 0) {}
+}
+
 fn watch() void {
     var p = [_]c.pollfd{.{ .fd = pipe_fds[0], .events = c.POLL.IN, .revents = 0 }};
-    // A wake() (joins at shutdown) also lands here, with no stop asked for: only a
-    // real stop (count > 0) starts the countdown; a bare wake just loops back.
     while (true) {
         while (c.poll(&p, 1, -1) <= 0) {}
-        if (count.load(.acquire) > 0) break;
+        drainPipe(); // a bare wake()'s byte must not leave poll() returning at once, spinning here
+        // Only a real stop (count > 0, watchdog armed) starts the countdown: a bare
+        // wake (count 0) at a normal exit, or a quiet restart request, just loops back.
+        if (count.load(.acquire) == 0 or no_watchdog.load(.seq_cst)) continue;
+        say("\nzn: shutting down (Ctrl+C again to force)\n");
+        var waited: u32 = 0;
+        while (count.load(.acquire) < 2 and waited < watchdog_ms and !no_watchdog.load(.seq_cst)) : (waited += 10) {
+            var ts: c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+            _ = c.nanosleep(&ts, null);
+        }
+        if (no_watchdog.load(.seq_cst)) continue; // a restart superseded the signal stop
+        say(if (count.load(.acquire) >= 2) "zn: forced exit\n" else "zn: shutdown took too long; forced exit\n");
+        force();
     }
-    say("\nzn: shutting down (Ctrl+C again to force)\n");
-    var waited: u32 = 0;
-    while (count.load(.acquire) < 2 and waited < watchdog_ms) : (waited += 10) {
-        var ts: c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
-        _ = c.nanosleep(&ts, null);
-    }
-    say(if (count.load(.acquire) >= 2) "zn: forced exit\n" else "zn: shutdown took too long; forced exit\n");
-    force();
 }
 
 fn say(msg: []const u8) void {
@@ -237,16 +272,72 @@ test "request, check and reset" {
     try std.testing.expect(!requested());
 }
 
-test "overdue only after a stop, near the watchdog" {
+test "overdue only after a signal stop, near the watchdog (never after a quiet request)" {
     reset();
     defer reset();
-    try std.testing.expect(!overdue());
-    request();
+    defer since.store(0, .release);
     try std.testing.expect(!overdue());
     const keep = watchdog_ms;
     defer watchdog_ms = keep;
     watchdog_ms = margin_ms;
+    request(); // a restart: the watchdog is off, however long the saves take
+    try std.testing.expect(requested());
+    try std.testing.expect(!overdue());
+    reset();
+    count.store(1, .release); // a signal stop (onSignal's stores)
+    since.store(monoMs(), .release);
     try std.testing.expect(overdue());
+}
+
+test "a bare wake and a quiet request do not force the watchdog exit" {
+    // Forked child with a real watchdog (install() spawns none under is_test).
+    const pid = c.fork();
+    if (pid == 0) {
+        const nul = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
+        if (nul >= 0) _ = c.dup2(nul, 2);
+        watchdog_ms = 200;
+        reset();
+        spawnWatchdog() catch c._exit(2);
+        setHandler(onSignal); // a handler, so wake()/request() write the pipe
+        wake(); // bare: count 0 (governor halt at a normal exit)
+        request(); // quiet stop (restart): count 1, no watchdog
+        var ts: c.timespec = .{ .sec = 1, .nsec = 0 };
+        _ = c.nanosleep(&ts, null); // well past the 200 ms a real stop would allow
+        if (!requested()) c._exit(3);
+        c._exit(0); // alive: neither wake nor request forced the exit
+    }
+    try std.testing.expect(pid > 0);
+    const got = @import("shutdown_test.zig").waitExit(pid, 4000);
+    try std.testing.expectEqual(@as(?u8, 0), got);
+}
+
+fn childCpuUs() i64 { // utime+stime of waited-for children (linux; 0 elsewhere)
+    if (@import("builtin").os.tag != .linux) return 0;
+    const ru = std.posix.getrusage(-1); // RUSAGE_CHILDREN
+    const us = [_]i64{ ru.utime.sec, ru.utime.usec, ru.stime.sec, ru.stime.usec };
+    return (us[0] + us[2]) * std.time.us_per_s + us[1] + us[3];
+}
+
+test "a bare wake does not leave the watchdog spinning" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const pid = c.fork();
+    if (pid == 0) {
+        const nul = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
+        if (nul >= 0) _ = c.dup2(nul, 2);
+        reset();
+        spawnWatchdog() catch c._exit(2);
+        setHandler(onSignal); // a handler, so wake() writes the pipe
+        wake();
+        var ts: c.timespec = .{ .sec = 1, .nsec = 0 };
+        _ = c.nanosleep(&ts, null);
+        c._exit(0);
+    }
+    try std.testing.expect(pid > 0);
+    const before = childCpuUs();
+    const got = @import("shutdown_test.zig").waitExit(pid, 4000);
+    try std.testing.expectEqual(@as(?u8, 0), got);
+    // A spinning watchdog burns ~1 s of CPU in that second; a drained pipe, ~none.
+    try std.testing.expect(childCpuUs() - before < 300_000);
 }
 
 test {

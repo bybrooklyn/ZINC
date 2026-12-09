@@ -41,6 +41,7 @@ test "a signal wakes poll on the self-pipe; the second one forces exit 130" {
     if (pid == 0) {
         quiet();
         sd.watchdog_ms = 60_000;
+        sd.spawnWatchdog() catch c._exit(2);
         sd.install() catch c._exit(2);
         _ = c.kill(c.getpid(), .INT);
         var p = [_]c.pollfd{.{ .fd = sd.fd(), .events = c.POLL.IN, .revents = 0 }};
@@ -70,6 +71,7 @@ test "the watchdog forces the exit and removes the registered partial file" {
         quiet();
         sd.watchdog_ms = 200;
         sd.temp(path);
+        sd.spawnWatchdog() catch c._exit(2);
         sd.install() catch c._exit(2);
         _ = c.kill(c.getpid(), .INT);
         sleepMs(5000); // a stop that never comes
@@ -83,6 +85,7 @@ test "the watchdog forces the exit and removes the registered partial file" {
 test "uninstall brings back the default action" {
     const pid = c.fork();
     if (pid == 0) {
+        sd.spawnWatchdog() catch c._exit(2);
         sd.install() catch c._exit(2);
         sd.uninstall();
         _ = c.kill(c.getpid(), .TERM);

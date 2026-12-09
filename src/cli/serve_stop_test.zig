@@ -74,6 +74,7 @@ pub fn child(home: [:0]const u8, model: []const u8, port: u16, log: [:0]const u8
     if (f >= 0) _ = c.dup2(f, 1);
     if (f >= 0) _ = c.dup2(f, 2);
     _ = setenv("HOME", home, 1);
+    @import("../sys/shutdown.zig").spawnWatchdog() catch c._exit(96); // a real command's watchdog (none under is_test)
     const gpa = std.heap.c_allocator;
     var threaded: std.Io.Threaded = .init(gpa, .{});
     var arena: std.heap.ArenaAllocator = .init(gpa);

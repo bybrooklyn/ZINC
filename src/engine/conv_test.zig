@@ -266,7 +266,7 @@ test "conv: a save stops when a stop's time is nearly up and leaves no file" {
     const keep = shutdown.watchdog_ms;
     defer shutdown.watchdog_ms = keep;
     shutdown.watchdog_ms = shutdown.margin_ms;
-    shutdown.request();
+    shutdown.onSignalForTest(); // a signal stop arms the watchdog (a quiet request does not)
     defer shutdown.reset();
     try testing.expectError(error.Interrupted, saveAndRef(&t, &s, .bf16, &all, 40));
     var d = try std.Io.Dir.cwd().openDir(testing.io, t.dir, .{ .iterate = true });
