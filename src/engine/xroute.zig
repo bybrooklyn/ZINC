@@ -8,6 +8,11 @@
 //! The host runs a layer behind: layer l + 1's segment is queued before the host takes layer
 //! l's flag, and its first kernel (k_xland) waits for the host's go only if l missed.
 //! Anything else that waits on the GPU drains the pending layer first.
+//! ZINC_GPU_LOOP=1 (loop): nothing of a cached layer comes back. k_xloop_route gives each
+//! routed expert its matrices' addresses, a hit's slot or a miss's bytes in the experts file
+//! (page-locked and mapped), and k_xloop_mv runs all k from where they lie, misses over the
+//! bus. The host counts the logs after the step's last layer is queued (finish), while the
+//! GPU runs on, so the fills are decided from the same counts in the same order.
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
@@ -19,14 +24,17 @@ const Moe = @import("moe.zig").Moe;
 /// designed, the host a layer behind; =1 on with each flag taken at once; =0 the CPU routes.
 pub var on = false;
 pub var pipe = true;
-const stride = 32; // u32 words of a layer's log: ids 8 | wts 8 | hit mask | k
+/// ZINC_GPU_LOOP=1: the cached layers' misses on the GPU too, from mapped host memory; no
+/// host round trip in a cached layer. Off by default.
+pub var loop = false;
+const stride_w = 32; // u32 words of a layer's log: ids 8 | wts 8 | hit mask | k
 const none = std.math.maxInt(u32);
 
 pub const XRoute = struct {
     gpa: std.mem.Allocator,
     layers: usize,
     experts: usize,
-    ring: hal.HostRing = .{}, // flags [L] | go [L] | logs [L][stride]
+    ring: hal.HostRing = .{}, // flags [L] | go [L] | logs [L][stride_w]
     rows: hal.HostRing = .{}, // the CPU's rows of a layer's misses, [8][hidden]
     mirror: hal.HostRing = .{}, // the map as last uploaded, [L][E]
     fresh: bool = false, // the device map matches the mirror
@@ -36,6 +44,15 @@ pub const XRoute = struct {
     pend: ?Pend = null, // the layer whose flag the host has not taken yet
     routed: u64 = 0, // layers routed here
     all_hit: u64 = 0, // of them, with nothing for the CPU
+    // loop: the whole layer on the GPU
+    kl: hal.Func = null, // k_xloop_route
+    htab: hal.DevPtr = 0, // [L][E][4] u64: an expert's gate_up tiles, scales, down tiles, scales (mapped)
+    mapped: []bool = &.{}, // [L] htab holds the layer
+    regs: std.ArrayList([2]usize) = .empty, // page ranges page-locked here, by address
+    ent: hal.DevPtr = 0, // [8][4] u64 the entries' addresses | cnt u32 (16 bytes) | w [8] f32
+    q: []Pend = &.{}, // the layers queued this step, in order (finish counts their logs)
+    qn: usize = 0,
+    misses: u64 = 0, // misses run from host memory
 
     pub const View = struct { ids: []const u32, wts: []const f32, mask: u32 };
     const Pend = struct { li: usize, m: *const Moe };
@@ -46,18 +63,25 @@ pub const XRoute = struct {
         x.* = .{ .gpa = gpa, .layers = layers, .experts = experts };
         errdefer x.deinit(gpu);
         x.k = .{ try gpu.func("k_xroute"), try gpu.func("k_xland") };
-        x.ring = try B.allocHostRing(layers * (2 + stride) * 4);
+        x.ring = try B.allocHostRing(layers * (2 + stride_w) * 4);
         x.mirror = try B.allocHostRing(layers * experts * 4);
         x.rows = try B.allocHostRing(8 * hidden * 4);
         x.map = try gpu.allocF32(layers * experts);
         x.st = try gpu.allocF32(1);
+        x.mapped = try gpa.alloc(bool, layers);
+        @memset(x.mapped, false);
+        x.q = try gpa.alloc(Pend, layers);
         return x;
     }
 
     pub fn deinit(x: *XRoute, gpu: *Gpu) void {
         x.release(gpu);
         for ([_]*hal.HostRing{ &x.ring, &x.mirror, &x.rows }) |r| if (r.host_ptr != null) B.freeHostRing(r);
-        for ([_]hal.DevPtr{ x.map, x.st }) |p| if (p != 0) gpu.freeDev(p);
+        for ([_]hal.DevPtr{ x.map, x.st, x.htab, x.ent }) |p| if (p != 0) gpu.freeDev(p);
+        for (x.regs.items) |r| B.hostUnregister(@as([*]const u8, @ptrFromInt(r[0]))[0 .. r[1] - r[0]]);
+        x.regs.deinit(x.gpa);
+        x.gpa.free(x.mapped);
+        x.gpa.free(x.q);
         x.gpa.destroy(x);
     }
 
@@ -83,6 +107,7 @@ pub const XRoute = struct {
     pub fn begin(x: *XRoute, gpu: *Gpu, xc: *const XCache) !void {
         x.clear();
         x.pend = null;
+        x.qn = 0;
         const m: [*]u32 = @ptrCast(@alignCast(x.mirror.host_ptr.?));
         var changed = !x.fresh;
         for (0..x.layers * x.experts) |i| {
@@ -98,6 +123,113 @@ pub const XRoute = struct {
         x.fresh = true;
     }
 
+    /// loop: every cached layer's experts readable by the GPU where they lie (page-locked
+    /// and mapped once a layer), their addresses in htab. false: not this step, the pages
+    /// still moving into RAM (warm.zig, xtier). Outside any graph segment.
+    pub fn mapLayers(x: *XRoute, gpu: *Gpu, xc: *const XCache, model: anytype) !bool {
+        var todo = false;
+        for (model.layers, 0..) |*l, li| todo = todo or (!x.mapped[li] and cached(xc, li, l.moe.bp));
+        if (!todo) return true;
+        if (@import("warm.zig").pinUnsafe()) return false;
+        if (x.kl == null) x.kl = try gpu.func("k_xloop_route");
+        if (x.htab == 0) x.htab = try gpu.allocF32(x.layers * x.experts * 8);
+        if (x.ent == 0) x.ent = try gpu.allocF32(64 + 4 + 8);
+        const tab = try x.gpa.alloc(u64, x.experts * 4);
+        defer x.gpa.free(tab);
+        for (model.layers, 0..) |*l, li| {
+            if (x.mapped[li] or !cached(xc, li, l.moe.bp)) continue;
+            const bp = l.moe.bp.?;
+            if (bp.gu.len != x.experts or bp.dn.len != x.experts) return error.XLoopExperts;
+            var lo: usize = std.math.maxInt(usize);
+            var hi: usize = 0;
+            for (bp.gu, bp.dn, 0..) |*g, *dn, e| for ([_]*const @import("bpx.zig").XMat{ g, dn }, 0..) |mt, j| {
+                const t = @intFromPtr(mt.data);
+                const sc = @intFromPtr(mt.scales);
+                // k_xe_mv's loads: 16 bytes of tiles, 2 of scales
+                if (t % 16 != 0 or sc % 2 != 0) return error.XLoopAlign;
+                lo = @min(lo, @min(t, sc));
+                hi = @max(hi, @max(t + mt.n_row_tiles * mt.n_groups * mt.kind.tileBytes(), sc + mt.rows * mt.n_groups * 2));
+                tab[e * 4 + 2 * j] = t;
+                tab[e * 4 + 2 * j + 1] = sc;
+            };
+            try x.lock(lo, hi);
+            try B.upload(x.htab + li * x.experts * 32, std.mem.sliceAsBytes(tab), gpu.stream);
+            x.mapped[li] = true;
+        }
+        try B.syncStream(gpu.stream); // (tab is freed)
+        return true;
+    }
+
+    /// A layer whose experts the loop reads (a cache layer, not a resident one).
+    fn cached(xc: *const XCache, li: usize, bp: anytype) bool {
+        const b = bp orelse return false;
+        return !xc.resident(li) and @import("bpx.zig").cacheable(b);
+    }
+
+    /// Page-lock and map [lo, hi) where no range of ours has: the kernels read it at the
+    /// host's own addresses (unified addressing), so a matrix may span two ranges.
+    fn lock(x: *XRoute, lo_: usize, hi_: usize) !void {
+        const page = std.heap.pageSize();
+        const lo = std.mem.alignBackward(usize, lo_, page);
+        const hi = std.mem.alignForward(usize, hi_, page);
+        var cur = lo;
+        var i: usize = 0;
+        while (cur < hi) {
+            // the next range of ours at or past cur (regs sorted, disjoint)
+            while (i < x.regs.items.len and x.regs.items[i][1] <= cur) i += 1;
+            const end = if (i < x.regs.items.len) @min(hi, x.regs.items[i][0]) else hi;
+            if (end > cur) {
+                const r = @as([*]const u8, @ptrFromInt(cur))[0 .. end - cur];
+                const m = B.hostMap(r) orelse return error.XLoopHostMap;
+                if (m.owned) {
+                    try x.regs.insert(x.gpa, i, .{ cur, end });
+                    i += 1;
+                }
+                if (m.dev != cur) return error.XLoopNotUnified; // (a range of ours stays listed)
+            }
+            if (i < x.regs.items.len) cur = @max(end, x.regs.items[i][1]) else cur = hi;
+        }
+    }
+
+    /// loop: route layer li and give each routed expert its matrices' addresses (ent), the
+    /// log to the host.
+    pub fn route(x: *XRoute, gpu: *Gpu, xc: *const XCache, li: usize, logits: hal.DevPtr, k: usize, norm: bool) !void {
+        var lg = logits;
+        var E: u32 = @intCast(x.experts);
+        var kk: u32 = @intCast(k);
+        var nm: u32 = @intFromBool(norm);
+        var mp = x.map + li * x.experts * 4;
+        var ht = x.htab + li * x.experts * 32;
+        var pool: u64 = xc.pool;
+        var stride: u64 = xc.stride;
+        var o: [4]u64 = .{ xc.off[0], xc.off[1], xc.off[2], xc.off[3] };
+        var ent = x.ent;
+        var cnt = x.ent + 256;
+        var w = x.ent + 272;
+        var log = x.ring.dev_ptr + (2 * x.layers + li * stride_w) * 4;
+        var fl = x.ring.dev_ptr + li * 4;
+        var p = [_]?*anyopaque{ &lg, &E, &kk, &nm, &mp, &ht, &pool, &stride, &o[0], &o[1], &o[2], &o[3], &ent, &cnt, &w, &log, &fl };
+        try gpu.launch(x.kl, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+    }
+
+    /// loop, after the step's last layer is queued: each queued layer's log counted as the
+    /// CPU's routing counts it (every use, then its misses offered to the cache), in layer
+    /// order, before the fills are decided. The host waits for flags only: no kernel waits.
+    pub fn finish(x: *XRoute, gpu: *Gpu, xc: *XCache) !void {
+        defer x.qn = 0;
+        for (x.q[0..x.qn]) |p| {
+            const v = try x.wait(gpu, p.li);
+            for (v.ids, v.wts, 0..) |e, w, i| {
+                const hit = xc.lookupW(p.li, e, w) != null;
+                if (hit != (v.mask >> @intCast(i) & 1 != 0)) return error.XRouteMismatch;
+            }
+            for (v.ids, 0..) |e, i| if (v.mask >> @intCast(i) & 1 == 0) {
+                x.misses += 1;
+                try xc.missed(p.li, e, p.m.bp.?);
+            };
+        }
+    }
+
     /// Route layer li from its logits (k of them, norm as moe.route) and look the choice
     /// up: the hits into xc's table, the flag set. xin is the layer's MoE input; hx where
     /// its copy goes in mapped memory (n floats).
@@ -110,7 +242,7 @@ pub const XRoute = struct {
         var w = xc.wts;
         var mp = x.map + li * x.experts * 4;
         var st = x.st;
-        var log = x.ring.dev_ptr + (2 * x.layers + li * stride) * 4;
+        var log = x.ring.dev_ptr + (2 * x.layers + li * stride_w) * 4;
         var xp = xin;
         var hp = hx;
         var nn: u32 = @intCast(n);
@@ -123,7 +255,7 @@ pub const XRoute = struct {
     pub fn wait(x: *XRoute, gpu: *Gpu, li: usize) !View {
         const w = x.words();
         try B.waitFlag(&w[li], gpu.stream);
-        const log: [*]const u32 = @volatileCast(w + 2 * x.layers + li * stride);
+        const log: [*]const u32 = @volatileCast(w + 2 * x.layers + li * stride_w);
         const k = log[17];
         if (k > 8) return error.XRouteBadLog;
         x.routed += 1;
@@ -141,7 +273,7 @@ pub const XRoute = struct {
     pub fn land(x: *XRoute, gpu: *Gpu, li: usize, yk: hal.DevPtr, y: hal.DevPtr, n: usize) !void {
         var st = x.st;
         var g0 = x.ring.dev_ptr + (x.layers + li) * 4;
-        var log = x.ring.dev_ptr + (2 * x.layers + li * stride) * 4;
+        var log = x.ring.dev_ptr + (2 * x.layers + li * stride_w) * 4;
         var rw = x.rows.dev_ptr;
         var g = yk;
         var yy = y;
@@ -159,6 +291,7 @@ pub fn layer(d: anytype, c: anytype, st: anytype, r: *XRoute, li: usize, m: *con
     const gpu = d.gpu;
     const xc = d.xc.?;
     const H = c.hidden_size;
+    if (loop) return loopLayer(d, c, r, li, m);
     try r.lookup(gpu, xc, li, d.xl + H * 4, c.top_k, c.norm_topk_prob, d.xl, d.pinned[0].dev_ptr, H);
     try d.shared(c, m, false);
     // x as the CPU's experts quantize it (rotated: R x)
@@ -176,6 +309,27 @@ pub fn layer(d: anytype, c: anytype, st: anytype, r: *XRoute, li: usize, m: *con
     r.pend = .{ .li = li, .m = m };
     if (!pipe) try drain(d, c, st, r);
     try r.land(gpu, li, xc.yk, d.y, H);
+}
+
+/// loop's layer: route, the shared expert, all k experts from where they lie, summed in d.y;
+/// the layer queued for finish. Nothing comes back, nothing waits.
+fn loopLayer(d: anytype, c: anytype, r: *XRoute, li: usize, m: *const Moe) !void {
+    const xc = d.xc.?;
+    const H = c.hidden_size;
+    try r.route(d.gpu, xc, li, d.xl + H * 4, c.top_k, c.norm_topk_prob);
+    try d.shared(c, m, false);
+    // x as the CPU's experts quantize it (rotated: R x)
+    var xin = try xc.quantIn(d.xl);
+    if (m.bp.?.rot) |ro| {
+        try xc.rot.?.x(d.xl, ro.gu_seed);
+        xc.rot_seed = ro.dn_seed;
+        xin = .{ xc.rot.?.xq, xc.rot.?.xs };
+    }
+    xc.setLayer(m.bp.?);
+    xc.note(li, c.top_k);
+    try xc.runEntries(r.ent, r.ent + 256, r.ent + 272, xin[0], xin[1], d.y);
+    r.q[r.qn] = .{ .li = li, .m = m };
+    r.qn += 1;
 }
 
 /// The pending layer's host part: its flag, every use counted as the CPU's routing counts
