@@ -166,6 +166,7 @@ const Dispatch = struct {
         return .{ .free = m.free, .total = m.total };
     }
     pub fn alloc(bytes: usize) !DevPtr {
+        if (refuse_above) |r| if (bytes > r) return error.GpuOom; // (tests: CUDA's and Vulkan's)
         if (!vulkan()) return Cuda.alloc(bytes);
         const p = Vk.alloc(bytes);
         if (p != 0) return p;
@@ -321,7 +322,6 @@ const Cuda = struct {
     }
     /// On a refusal `oom_hook` may give VRAM back (xadapt.zig); then one retry.
     pub fn alloc(bytes: usize) !DevPtr {
-        if (refuse_above) |r| if (bytes > r) return error.GpuOom;
         const p = c("buf_alloc")(bytes);
         if (p != 0) return p;
         if (oom_hook) |h| if (h(bytes)) {
