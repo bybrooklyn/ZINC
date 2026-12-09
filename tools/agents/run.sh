@@ -38,12 +38,29 @@ zinc)
 EOF
     ;;
 ember)
-    model=openrouter/meta/muse-ember-1.1:free
-    cat >"$cfg/models.json" <<'EOF'
+    # Meta's own API first: muse-ember-1.1 is free there until 23:59 PT 15 Dec 2026
+    # (dev.meta.ai/docs/pricing-rate-limits). Stop an hour early; only that model id; no web_search tool.
+    key_file=$HOME/.config/zinc-lanes/muse.key code=
+    if [ -r "$key_file" ] && [ "$(date -u +%s)" -lt "$(date -u -d 2026-12-16T07:00:00Z +%s)" ]; then
+        code=$(curl -s -m 30 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(cat "$key_file")" \
+            -H 'Content-Type: application/json' https://api.meta.ai/v1/chat/completions \
+            -d '{"model":"muse-ember-1.1","messages":[{"role":"user","content":"ok"}],"max_tokens":1}')
+    fi
+    if [ "$code" = 200 ]; then
+        cfg=$cfg-meta; mkdir -p "$cfg"; model=meta/muse-ember-1.1
+        (umask 077; printf '{"providers":{"meta":{"baseUrl":"https://api.meta.ai/v1","api":"openai-completions","apiKey":"%s",
+ "models":[{"id":"muse-ember-1.1","name":"Muse Ember 1.1 (Meta)","contextWindow":1048576,"maxTokens":65536,"reasoning":true,
+ "input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}]}}}\n' "$(cat "$key_file")" >"$cfg/models.json")
+        echo "lane: Meta direct (free until 15 Dec)"
+    else
+        echo "lane: OpenRouter free tier${code:+ (Meta direct answered $code)}"
+        model=openrouter/meta/muse-ember-1.1:free
+        cat >"$cfg/models.json" <<'EOF'
 {"providers":{"openrouter":{"models":[{"id":"meta/muse-ember-1.1:free","name":"Muse Ember 1.1 (free)","contextWindow":1048576,
  "maxTokens":65536,"reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},
  "compat":{"thinkingFormat":"openrouter"}}]}}}
 EOF
+    fi
     ;;
 *) echo "unknown lane $lane (zinc or ember)" >&2; exit 1 ;;
 esac
