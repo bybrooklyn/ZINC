@@ -17,7 +17,8 @@ pub const Frame = struct {
     /// str: 1 after '\', 10+k with k hex digits left; raw: terminator bytes matched
     e: u8 = 0,
     node: u16 = 0,
-    pos: u16 = 0,
+    /// lits: bytes matched so far (a literal may be longer than 65535 bytes)
+    pos: u32 = 0,
     /// counters: chars, items, whitespace, digits
     n: u32 = 0,
     /// lits: candidates; call: parameters seen
