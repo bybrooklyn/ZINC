@@ -37,6 +37,40 @@ test "L=7: states are the low 7 bits of the same window" {
     for (0..tcq.G) |i| try testing.expectEqual(st[i], tcq.state(7, &tile, 5, i));
 }
 
+test "L=7 step Viterbi: the vector version gives the scalar's states and error bit for bit" {
+    var prng = std.Random.DefaultPrng.init(21);
+    const r = prng.random();
+    for (0..300) |it| {
+        // every 3rd case on small integers, so ties happen and must break the same way
+        const ints = it % 3 == 0;
+        var cb: tcq.Codebook = .{ .lbits = 7 };
+        for (cb.v[0..128]) |*v| v.* = if (ints) @floatFromInt(r.intRangeAtMost(i32, -3, 3)) else @floatFromInt(r.intRangeAtMost(i32, -127, 127));
+        var x: [tcq.step_len]f32 = undefined;
+        var w: [tcq.step_len]f32 = undefined;
+        for (&x, &w) |*a, *b| {
+            a.* = if (ints) @floatFromInt(r.intRangeAtMost(i32, -4, 4)) else r.floatNorm(f32);
+            b.* = if (ints) a.* else a.* + 0.1 * r.floatNorm(f32);
+        }
+        var s: [8]f32 = undefined;
+        var wt: [8]f32 = undefined;
+        var c: [8][8]f32 = @splat(@splat(0));
+        for (&s, &wt) |*a, *b| {
+            a.* = if (ints) 1 else (0.5 + r.float(f32)) / 40;
+            b.* = if (ints) 1 else 0.2 + r.float(f32);
+        }
+        for (0..8) |j| for (j + 1..8) |k| {
+            c[j][k] = if (ints) @floatFromInt(r.intRangeAtMost(i32, -1, 1)) else 0.4 * r.floatNorm(f32);
+        };
+        const init: ?u8 = if (it % 2 == 0) null else r.intRangeLessThan(u8, 0, 16);
+        var sa: [tcq.step_len]u8 = undefined;
+        var sb: [tcq.step_len]u8 = undefined;
+        const ea = tcq.viterbiStepScalar(&cb, &x, &w, &s, &wt, &c, init, &sa);
+        const eb = tcq.viterbiStep(&cb, &x, &w, &s, &wt, &c, init, &sb);
+        try testing.expectEqual(@as(u32, @bitCast(ea)), @as(u32, @bitCast(eb)));
+        try testing.expectEqualSlices(u8, &sa, &sb);
+    }
+}
+
 test "trellis beats uniform 3-bit rounding on Gaussian groups by a fifth" {
     const cb = tcq.Codebook.train(8, 128, 4);
     var et: f64 = 0;
@@ -79,4 +113,9 @@ test "step layout: Viterbi with feedback chains, tail-bites and survives pack" {
     };
     const ef = tcq.viterbiStep(&cb, &x, &x, &s, &wt, &c, null, &st);
     try testing.expect(std.math.isFinite(ef));
+}
+
+test "cb7 is the codebook train(7, 256, 8) makes" {
+    const cb = tcq.Codebook.train(7, 256, 8);
+    for (cb.v[0..128], tcq.cb7) |a, b| try testing.expectEqual(@as(f32, @floatFromInt(b)), a);
 }

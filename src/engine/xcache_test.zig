@@ -402,3 +402,11 @@ test "the cache's silu is the CPU's bit for bit, out to the clamps" {
         for (g, got) |v, s| try testing.expectEqual(@as(u32, @bitCast(@abs(silu(v)) / 127)), @as(u32, @bitCast(s)));
     }
 }
+
+test "tcq3 layers stay off the VRAM cache (the CPU runs them)" {
+    var d: [384]u8 = @splat(0);
+    var s: [8]u16 = @splat(0);
+    const gu = [_]bpx.XMat{bpx.XMat.init(.tcq3, 8, 128, &d, &s)};
+    const dn = [_]bpx.XMat{bpx.XMat.init(.q4, 8, 128, &d, &s)};
+    try testing.expect(!bpx.cacheable(.{ .gu = &gu, .dn = &dn }));
+}

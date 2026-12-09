@@ -14,7 +14,7 @@ const Kind = bpx.Kind;
 pub fn lower(k: Kind) ?Kind {
     return switch (k) {
         .bp2 => null,
-        .bp3 => .bp2,
+        .bp3, .tcq3 => .bp2,
         .q4 => .bp3,
         .q8 => .q4,
     };

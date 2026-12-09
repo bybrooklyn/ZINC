@@ -280,12 +280,15 @@ pub fn packBpx(k: bpx.Kind, rows: usize, cols: usize, codes: []const u8, scales:
 
 /// Expert e's gate_up (or down) codes and scales into layer li's bytes (buf starts at the layer).
 pub fn putBpx(l: bpx.Layout, li: usize, e: usize, down: bool, codes: []const u8, scales: []const f16, buf: []u8) void {
+    const at = bpxAt(l, li, e, down, buf);
+    packBpx(if (down) l.plan.dn[li] else l.plan.gu[li], if (down) l.hidden else 2 * l.inter, if (down) l.inter else l.hidden, codes, scales, at.data, at.scales);
+}
+
+/// Expert e's gate_up (or down) tiles and scales in layer li's bytes (buf starts at the layer).
+pub fn bpxAt(l: bpx.Layout, li: usize, e: usize, down: bool, buf: []u8) struct { data: []u8, scales: []u16 } {
     const at = l.layerOffset(li);
-    if (!down) {
-        packBpx(l.plan.gu[li], 2 * l.inter, l.hidden, codes, scales, buf[l.guPlanesAt(li, e) - at ..][0..l.guPlanes(li)], @alignCast(std.mem.bytesAsSlice(u16, buf[l.guScalesAt(li, e) - at ..][0 .. 2 * l.guScales()])));
-    } else {
-        packBpx(l.plan.dn[li], l.hidden, l.inter, codes, scales, buf[l.dnDataAt(li, e) - at ..][0..l.dnData(li)], @alignCast(std.mem.bytesAsSlice(u16, buf[l.dnScalesAt(li, e) - at ..][0 .. 2 * l.dnScales()])));
-    }
+    if (!down) return .{ .data = buf[l.guPlanesAt(li, e) - at ..][0..l.guPlanes(li)], .scales = @alignCast(std.mem.bytesAsSlice(u16, buf[l.guScalesAt(li, e) - at ..][0 .. 2 * l.guScales()])) };
+    return .{ .data = buf[l.dnDataAt(li, e) - at ..][0..l.dnData(li)], .scales = @alignCast(std.mem.bytesAsSlice(u16, buf[l.dnScalesAt(li, e) - at ..][0 .. 2 * l.dnScales()])) };
 }
 
 /// Codes [rows][padded cols] and scales into qmat rows (xfile).
@@ -350,6 +353,8 @@ pub fn whole(o: Options) bool {
 
 /// Quantize layer li's experts into buf (the layer's bytes in the target's layout).
 pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usize, col: *const Collector, o: Options, target: Target, buf: []u8) !Totals {
+    // tcq3 is quantized by its own trellis GPTQ (quantTcq3), not AWQ or AutoRound
+    if (whole(o) and target == .bpx and (target.bpx.plan.gu[li] == .tcq3 or target.bpx.plan.dn[li] == .tcq3)) return error.TcqNeedsGptq;
     const c = &m.cfg;
     const E = c.num_experts;
     const avg_gu = try avgRows(gpa, pool, col.all.items, c.hidden_size);
@@ -404,7 +409,14 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
                 for (0..rows) |r| mat.row(r, w[r * d ..][0..d]);
                 if (j.rot) |ro| rot.rotateRows(if (k == 0) ro.gu else ro.dn, w[0 .. rows * d]);
                 const x = if (k == 0) j.col.xs[e].items else j.col.act[e].items;
-                const s = if (k == 1 and xq != null)
+                const kind: ?bpx.Kind = switch (j.target) {
+                    .bpx => |l| if (k == 0) l.plan.gu[j.li] else l.plan.dn[j.li],
+                    .xfile => null,
+                };
+                const s = if (kind == .tcq3) blk: {
+                    const at = bpxAt(j.target.bpx, j.li, e, k == 1, j.buf);
+                    break :blk try @import("gptq_grid.zig").quantTcq3(j.gpa, rows, d, w[0 .. rows * d], x, n, j.avg[k], j.o, w[rows * d ..], at.data, at.scales);
+                } else if (k == 1 and xq != null)
                     try @import("gptaq.zig").quantDown(j.gpa, fmt, rows, d, w[0 .. rows * d], x, xq.?, n, j.avg[k], j.o, w[rows * d ..], codes, scales)
                 else
                     try quantW(j.gpa, .gptq, fmt, rows, d, w[0 .. rows * d], x, n, j.avg[k], j.o, w[rows * d ..], codes, scales);
@@ -414,7 +426,8 @@ pub fn quantLayer(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, li: usi
                 }
                 const st: Stats = .{ .energy = s[0], .err = s[1] };
                 if (k == 0) j.res[e].gate_up = st else j.res[e].down = st;
-                if (k == 0 and n < j.o.min_tokens) j.res[e].rtn = 1;
+                if (k == 0 and n < j.o.min_tokens and kind != .tcq3) j.res[e].rtn = 1;
+                if (kind == .tcq3) continue; // quantTcq3 wrote the tiles
                 j.put(e, k, rows, d, codes, scales);
             }
         }

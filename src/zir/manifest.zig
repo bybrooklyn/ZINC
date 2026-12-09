@@ -212,6 +212,8 @@ pub fn q4zbLayout(q: Q4zb) ?bpx.Layout {
 pub fn kindCap(k: bpx.Kind) ?[]const u8 {
     return switch (k) {
         .bp2, .bp3, .q4, .q8 => null,
+        // not in known_caps yet: zir build takes v1/v2 Q4ZB files only, so no package has it
+        .tcq3 => "experts.tcq3",
     };
 }
 

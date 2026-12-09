@@ -1,8 +1,8 @@
 # 30 — Expert quantization research, December 2026
 
 Goal: expert KL 0.0675 -> 0.040 without slower decode. This extends `24` section 2. Written
-2026-12-07. Everything measured here is synthetic or a microbench. **No real-model run has
-been made.** The real-model probe commands are at the end.
+2026-12-07. Sections 1-5 are synthetic or a microbench. Section 6 is the real-model probe
+(2026-12-08): tcqs7 is -21 to -22% on gate_up in all three layers, so it is being built.
 
 The probe's new path (`--formats`, `--rotate`) has unit tests: `quantAlt` at 3 and 4 bits,
 with and without tokens, and the tiny model for the rest. It has **never run end to end on a
@@ -213,3 +213,31 @@ clang -std=c23 -O3 -march=native -pthread tools/xq_bench.c src/cpu/gemv_bp3_zen5
 How to read the probe: the "all held out" line gives gate, up and down as arrows in this order:
 RTN -> GPTQ -> GPTQ + LUT -> TCQ. For down, the TCQ column is 3-bit against a 4-bit baseline;
 it is shown only for scale. Build 2 and 3 by the rules in section 4.
+
+## 6. Real-model probe (2026-12-08)
+
+`zn quant --probe L --rotate --formats --model /mnt/Secondary_Drive/qwen4_35b_a3b --text
+qwen4_35b_a3b_work/gptq/calib.txt --tokens 16384 --samples 16 --threads 8` (the same text and
+tokens as the GPTQ experts file; 12288 fit tokens, 4096 held out; 16 experts a layer). Held-out
+relative output error, GPTQ today -> GPTQ + LUT -> tcqs7 (gate_up 3.125 bpw; down 4-bit):
+
+| layer | gate | up | down 4-bit (GPTQ -> + LUT) |
+|---|---|---|---|
+| 5 | 6.769e-3 -> 6.097e-3 (-9.9%) -> **5.282e-3 (-22.0%)** | 9.384e-3 -> 8.471e-3 (-9.7%) -> **7.296e-3 (-22.3%)** | 6.246e-3 -> 4.935e-3 (-21.0%) |
+| 20 | 1.137e-2 -> 1.028e-2 (-9.6%) -> **8.939e-3 (-21.4%)** | 1.449e-2 -> 1.311e-2 (-9.5%) -> **1.133e-2 (-21.8%)** | 7.287e-3 -> 5.719e-3 (-21.5%) |
+| 35 | 9.208e-3 -> 8.310e-3 (-9.8%) -> **7.173e-3 (-22.1%)** | 1.399e-2 -> 1.258e-2 (-10.1%) -> **1.092e-2 (-21.9%)** | 6.951e-3 -> 5.470e-3 (-21.3%) |
+
+On the fit tokens, gate_up GPTQ -> tcqs7: L5 2.643e-3 -> 2.029e-3, L20 5.003e-3 -> 3.859e-3,
+L35 3.211e-3 -> 2.455e-3. The synthetic ratios (section 2) held on real weights: tcqs7 clears
+the -15% bar of section 4 on all three layers, and LUT on down clears it too.
+
+### Built from it (branch quant-tcq)
+
+- `tcq3`, a format kind (`xmat.Kind.tcq3`, header code 0x83, file version 3 with the codebook
+  in the header). `zn quant --gptq --bitplane --rotate --alloc tcq3,q4` writes it. `zn alloc`
+  and `xerr` do not pick it: it is not in `Kind.all`.
+- Quantizing: `gptq_grid.quantTcq3` (trellisSteps on H). The L=7 step Viterbi runs on 16-wide
+  vectors and matches the scalar one bit for bit.
+- Kernels: the tcq3 C oracle, AVX-512 gemv and batched gemm, and the VRAM cache's `k_xc_mv`
+  (codebook in shared memory). Every kernel is checked against the oracle in tests. Prefill's
+  streamed experts (`xpf`) stay BP3/Q4 only, so tcq3 layers run there on the CPU.

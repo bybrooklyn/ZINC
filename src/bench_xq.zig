@@ -236,8 +236,8 @@ const Ctx = struct {
                 .ldlq_rtn => _ = gg.grid(.{ .levels = un, .intra = false }, rows, d, w, hm, vjj2, e, t),
                 .lut => _ = gg.grid(.{ .levels = lv }, rows, d, w, hm, vjj2, e, t),
                 .asym => _ = gg.grid(.{ .levels = un, .asym = true }, rows, d, w, hm, vjj2, e, t),
-                .tcqs7 => _ = gg.trellisSteps(c.cb7, sfac, rows, d, w, hm, vjj2, e, t, scales),
-                .tcqs8 => _ = gg.trellisSteps(c.cb8, sfac, rows, d, w, hm, vjj2, e, t, scales),
+                .tcqs7 => _ = gg.trellisSteps(c.cb7, sfac, rows, d, w, hm, vjj2, e, t, scales, null),
+                .tcqs8 => _ = gg.trellisSteps(c.cb8, sfac, rows, d, w, hm, vjj2, e, t, scales, null),
                 .tcq8 => _ = gg.trellis(c.cb8, 2, rows, d, w, hm, vjj2, e, t, codes, scales),
             }
             res.secs[k][vi] = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(c.io, .awake)).nanoseconds)) / 1e9;

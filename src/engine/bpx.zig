@@ -46,7 +46,7 @@ pub fn attach(model: *Model, bytes: []const u8) !void {
     if (bytes.len < @sizeOf(Header)) return bad("too short");
     if (@intFromPtr(bytes.ptr) % @alignOf(u16) != 0) return bad("not aligned in memory");
     const h = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
-    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or (h.version != 1 and h.version != 2)) return bad("not a bitplane experts file");
+    if (!std.mem.eql(u8, &h.magic, "Q4ZB") or (h.version < 1 or h.version > 3)) return bad("not a bitplane experts file");
     if (std.mem.indexOfNone(u8, &h._pad, &.{0}) != null or h._r != 0 or h.rot > 1) return bad("unknown header fields");
     l.plan = h.plan() orelse return bad("unknown expert formats");
     if (h.rot == 1 and !(rot.ok(l.hidden) and rot.ok(l.inter))) return bad("rotated, but the sizes are not powers of two");
@@ -63,20 +63,22 @@ pub fn layerAt(a: std.mem.Allocator, bytes: []const u8, l: Layout, li: usize, se
     return .{ .gu = m[0], .dn = m[1], .rot = if (seed) |sd| try rot.Rot.init(a, sd, li, l.hidden, l.inter) else null };
 }
 
-/// Layer li's matrices in `bytes` (a whole file of layout l).
+/// Layer li's matrices in `bytes` (a whole file of layout l; tcq3 reads its table from the header).
 pub fn layerMats(a: std.mem.Allocator, l: Layout, li: usize, bytes: []const u8) ![2][]XMat {
     const gu = try a.alloc(XMat, l.experts);
     const dn = try a.alloc(XMat, l.experts);
     for (0..l.experts) |e| {
         gu[e] = .init(l.plan.gu[li], 2 * l.inter, l.hidden, @constCast(bytes.ptr + l.guPlanesAt(li, e)), @ptrCast(@alignCast(@constCast(bytes.ptr + l.guScalesAt(li, e)))));
         dn[e] = .init(l.plan.dn[li], l.hidden, l.inter, @constCast(bytes.ptr + l.dnDataAt(li, e)), @ptrCast(@alignCast(@constCast(bytes.ptr + l.dnScalesAt(li, e)))));
+        if (gu[e].kind == .tcq3) gu[e].table = bytes[@offsetOf(Header, "tcq_table")..][0..128];
+        if (dn[e].kind == .tcq3) dn[e].table = bytes[@offsetOf(Header, "tcq_table")..][0..128];
     }
     return .{ gu, dn };
 }
 
 /// Whether the VRAM cache can hold the layer (its 4-bit slots take codes up to 15).
 pub fn cacheable(l: Layer) bool {
-    return l.gu.len > 0 and l.gu[0].kind != .q8 and l.dn[0].kind != .q8;
+    return l.gu.len > 0 and l.gu[0].kind != .q8 and l.dn[0].kind != .q8 and l.gu[0].kind != .tcq3 and l.dn[0].kind != .tcq3;
 }
 
 /// The widest gate_up and down formats (bits) of the model's cacheable layers: the VRAM
@@ -181,6 +183,7 @@ pub fn fillRot(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal: ?
 pub fn fillPlan(gpa: std.mem.Allocator, pool: ?*Pool, model: *const Model, cal_in: ?*const Calib, seed: ?u64, plan: *const Plan, release: bool, sink: anytype, log: ?*std.Io.Writer) !Totals {
     var l = Layout.forModel(model);
     l.plan = plan.*;
+    if (l.plan.trellis(l.layers)) return bad("tcq3 is quantized by GPTQ only (zn quant --gptq --bitplane)");
     const cal = if (seed != null) null else cal_in;
     const I2 = 2 * l.inter;
     const gu_d = try gpa.alloc(u8, l.guTiles() * (l.hidden / G) * Kind.q8.tileBytes());
