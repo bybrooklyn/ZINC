@@ -531,6 +531,7 @@ test {
     _ = @import("qmat_test.zig");
     _ = @import("xfile_test.zig");
     _ = @import("xcache_test.zig");
+    _ = @import("ple_gpu_test.zig");
     _ = @import("xslab.zig");
     _ = @import("xadapt.zig");
     _ = @import("determinism_test.zig");

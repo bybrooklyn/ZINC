@@ -2736,3 +2736,52 @@ extern "C" __global__ void __launch_bounds__(256) k_df_topk(const float *x, unsi
         __syncthreads();
     }
 }
+
+// PLE core for one token (ple.zig core()), one block per stream s (grid = hc), blockDim 1024.
+// streams [hc*H]: residual streams, updated in place. key [hc*H]: the token's key, overwritten.
+// value [H]: the token's value. key1p, query1p, conv1p [hc*H]: effective norm weights (1+w).
+// convw [hc*H*K]: depthwise taps, channel ch's tap k at ch*K+k (tap K-1 is the current frame).
+// scratch [hc*H]: working buffer. ring [frames*hc*H]: conv history, frame pos is written.
+// pos: the ring frame this token writes (the caller's position before the token). frames: ring
+// length in frames. H: hidden size. hc: streams. K: conv taps. dil: conv dilation. eps: rms eps.
+// The ring position is not advanced here; the caller does that.
+extern "C" __global__ void __launch_bounds__(1024) k_ple_core(float *streams, float *key, const float *value, const float *key1p, const float *query1p, const float *conv1p, const float *convw, float *scratch, float *ring, unsigned pos, unsigned frames, unsigned H, unsigned hc, unsigned K, unsigned dil, float eps) {
+    const unsigned s = blockIdx.x;
+    const unsigned base = s * H;
+    const unsigned H4 = H * hc;
+    float ss = 0.f;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) ss += key[base + i] * key[base + i];
+    float inv = 1.0f / sqrtf(blockSum(ss) / (float)H + eps);
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) key[base + i] = key[base + i] * inv * key1p[base + i];
+
+    ss = 0.f;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) ss += streams[base + i] * streams[base + i];
+    inv = 1.0f / sqrtf(blockSum(ss) / (float)H + eps);
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) scratch[base + i] = streams[base + i] * inv * query1p[base + i];
+
+    float d = 0.f;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) d += key[base + i] * scratch[base + i];
+    float gate = blockSum(d) * (1.0f / sqrtf((float)H));
+    float mag = sqrtf(fmaxf(fabsf(gate), 1e-6f));
+    gate = gate > 0.f ? mag : (gate < 0.f ? -mag : 0.f);
+    float sg = 1.0f / (1.0f + expf(-gate));
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) key[base + i] = sg * value[i];
+
+    ss = 0.f;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) ss += key[base + i] * key[base + i];
+    inv = 1.0f / sqrtf(blockSum(ss) / (float)H + eps);
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) scratch[base + i] = key[base + i] * inv * conv1p[base + i];
+
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
+        const unsigned ch = base + i;
+        float acc = convw[ch * K + K - 1] * scratch[ch];
+        for (unsigned k = 0; k + 1 < K; k++) {
+            const unsigned age = (K - 1 - k) * dil;
+            const unsigned slot = (pos + frames - age) % frames;
+            acc += convw[ch * K + k] * ring[(size_t)slot * H4 + ch];
+        }
+        const float sil = acc * (1.0f / (1.0f + expf(-acc)));
+        streams[ch] += key[ch] + sil;
+        ring[(size_t)pos * H4 + ch] = scratch[ch];
+    }
+}
