@@ -78,6 +78,7 @@ pub const Depth = struct {
     pb: [max]f64 = @splat(0.5),
     pn: [max]f64 = @splat(prior_weight), // observations behind p (the prior counts prior_weight)
     pbn: [max]f64 = @splat(prior_weight),
+    from_table: bool = false, // costs from table_ms before any is timed (seed: the MTP head); else the shape's
     cur: usize = 2, // the last pick, kept unless another beats it by switch_gain
     ms: [sizes]f64 = @splat(0), // [rows], 0: not timed yet
     dist: [sizes]f64 = @splat(-1), // [rows] distinct CPU experts, -1: not known
@@ -108,6 +109,10 @@ pub const Depth = struct {
     /// Measured verify rounds of 1, 2, 3, 5 rows on the real model (bf16 trunk, 2026-12-08;
     /// 4 interpolated), ms: the cost before any round of the run is timed.
     pub const table_ms = [_]f64{ 20.2, 31.5, 37.1, 44.1, 51.1 };
+
+    fn priorMs(d: *const Depth, n: usize) f64 {
+        return if (d.from_table) tableMs(n) else shape.roundMs(n);
+    }
 
     fn tableMs(n: usize) f64 {
         if (n <= table_ms.len) return table_ms[n - 1];
@@ -217,8 +222,8 @@ pub const Depth = struct {
         for (1..d.ms.len) |i| if (d.ms[i] > 0 and (near == 0 or absDiff(i, n) < absDiff(near, n))) {
             near = i;
         };
-        if (near == 0) return tableMs(n);
-        return d.ms[near] * tableMs(n) / tableMs(near);
+        if (near == 0) return d.priorMs(n);
+        return d.ms[near] * d.priorMs(n) / d.priorMs(near);
     }
 
     fn absDiff(a: usize, b: usize) usize {
@@ -229,7 +234,7 @@ pub const Depth = struct {
         const top = @min(most, max);
         d.rounds += 1;
         d.probe = false;
-        if (d.rounds % 64 == 0) return 0; // a plain step's time stays fresh
+        if ((d.ms[1] == 0 and !d.from_table) or d.rounds % 64 == 0) return 0; // a plain step's time first, then fresh
         var k: usize = 0;
         var best: f64 = 1 / d.roundMs(1);
         var at_cur: f64 = 0;
@@ -261,6 +266,7 @@ pub const Depth = struct {
     /// Acceptance by position before the first round (the last repeats).
     pub fn seed(d: *Depth, prior: []const f64) void {
         if (d.rounds > 0 or prior.len == 0) return;
+        d.from_table = true;
         if (d.draft_ms == 0) d.draft_ms = 0.6; // bench mtp's, until timed
         for (&d.p, 0..) |*x, i| x.* = prior[@min(i, prior.len - 1)];
     }
