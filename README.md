@@ -1,5 +1,12 @@
 # Zinc (Zig INference Core)
 
+[![CI](https://github.com/bybrooklyn/ZInC/actions/workflows/ci.yml/badge.svg)](https://github.com/bybrooklyn/ZInC/actions/workflows/ci.yml)
+[![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-blue)](#license)
+[![Zig](https://img.shields.io/badge/Zig-F7A41D?logo=zig&logoColor=white)](https://ziglang.org)
+[![CUDA](https://img.shields.io/badge/CUDA-76B900?logo=nvidia&logoColor=white)](docs/)
+[![Contributions welcome, DCO](https://img.shields.io/badge/contributions-welcome%2C%20DCO-brightgreen)](CONTRIBUTING.md)
+[![AI contributions welcome](https://img.shields.io/badge/AI%20contributions-welcome-brightgreen)](CONTRIBUTING.md)
+
 Qwen4-35B-A3B, a 35-billion-parameter model, running on a gaming PC with an 8 GB graphics card. One binary, `zn`, written in Zig, C and CUDA.
 
 ## This should not work
@@ -72,4 +79,4 @@ zn status     # or zn stop
 - [docs/](docs/): design notes.
 - `zn bench model` (`just perf`) measures speed and quality on your machine.
 
-Dual-licensed [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). Contributions need a DCO sign-off ([DCO.md](DCO.md)). Bundled: Wuffs (Apache-2.0 OR MIT), the llama.cpp chat UI (MIT). The model weights are Qwen's (Apache-2.0).
+Dual-licensed [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). Contributions are welcome, AI-assisted ones too, under the DCO: see [CONTRIBUTING.md](CONTRIBUTING.md). Bundled: Wuffs (Apache-2.0 OR MIT), the llama.cpp chat UI (MIT). The model weights are Qwen's (Apache-2.0).
