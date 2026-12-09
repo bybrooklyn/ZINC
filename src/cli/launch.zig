@@ -10,6 +10,7 @@ extern "c" fn setsid() c_int;
 extern "c" fn kill(pid: c_int, sig: c_int) c_int;
 extern "c" fn strerror(errnum: c_int) [*:0]const u8;
 extern "c" fn dprintf(fd: c_int, format: [*:0]const u8, ...) c_int;
+extern "c" fn flock(fd: c_int, op: c_int) c_int;
 
 pub const zinc_model = http.model_id;
 pub const pi_model = "zinc/" ++ http.model_id;
@@ -223,6 +224,31 @@ fn scopeBusFailure(tail: []const u8) bool {
         std.mem.indexOf(u8, tail, "not defined (consider") != null;
 }
 
+/// Take the start lock (`<home>/.zinc/serve-start.lock`, held while its holder
+/// starts the server and waits for /health). -1 when unavailable: start anyway.
+fn startLock(io: std.Io, a: std.mem.Allocator, home: []const u8) c_int {
+    if (@import("builtin").os.tag == .windows) return -1;
+    const raw = std.fmt.allocPrint(a, "{s}/.zinc/serve-start.lock", .{home}) catch return -1;
+    const path = a.dupeSentinel(u8, raw, 0) catch return -1;
+    defer a.free(path);
+    defer a.free(raw);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return -1;
+    // flock(fd, LOCK_EX): blocks until the other launcher is done starting
+    if (flock(fd, 2) != 0) {
+        _ = std.c.close(fd);
+        return -1;
+    }
+    _ = io;
+    return fd;
+}
+
+fn startUnlock(fd: c_int) void {
+    if (fd < 0) return;
+    _ = flock(fd, 8); // LOCK_UN
+    _ = std.c.close(fd);
+}
+
 /// Start `zn serve` detached and wait for /health. False (with the reason and
 /// the log tail on `out`) when it never comes up: the caller must not exec
 /// the agent. A systemd scope that dies on the user bus is retried plain
@@ -231,6 +257,12 @@ pub fn ensureServer(io: std.Io, a: std.mem.Allocator, home: []const u8, port: u1
     if (serverAlive(a, port)) return true;
     const dir0 = try std.fmt.allocPrint(a, "{s}/.zinc", .{home});
     std.Io.Dir.cwd().createDirPath(io, dir0) catch {};
+    // two launchers racing a dead server would both spawn `zn serve`, and both
+    // load the model before one of them fails to bind: serialize the start and
+    // re-probe once the lock is ours (the other one may have brought it up).
+    const lock = startLock(io, a, home);
+    defer startUnlock(lock);
+    if (serverAlive(a, port)) return true;
     var attempt: u8 = 0;
     while (attempt < 2) : (attempt += 1) {
         // attempt 0: as decided (scoped when usable); attempt 1: plain retry
@@ -498,6 +530,34 @@ fn runAgentAlive(io: std.Io, alloc: std.mem.Allocator, agent: Agent, port: u16, 
     try out.print("zn: could not launch '{s}' (not found in PATH). Run manually:\n  {s} {s}\n", .{ sp.binary, hint, sp.binary });
     try out.flush();
     return 127;
+}
+
+test "start lock excludes a second holder until released" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    try std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/.zinc", .{root}));
+    const fd1 = startLock(io, a, root);
+    try std.testing.expect(fd1 >= 0);
+    defer startUnlock(fd1);
+    // a non-blocking flock on a second fd must fail while fd1 holds it
+    const raw = try std.fmt.allocPrint(a, "{s}/.zinc/serve-start.lock", .{root});
+    defer a.free(raw);
+    const path = try a.dupeSentinel(u8, raw, 0);
+    defer a.free(path);
+    const fd2 = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o644));
+    try std.testing.expect(fd2 >= 0);
+    defer _ = std.c.close(fd2);
+    try std.testing.expect(flock(fd2, 2 | 4) != 0); // LOCK_EX|LOCK_NB
+    startUnlock(fd1);
+    try std.testing.expect(flock(fd2, 2 | 4) == 0);
+    _ = flock(fd2, 8);
 }
 
 test "zn pi --persist keeps the user's other providers" {
