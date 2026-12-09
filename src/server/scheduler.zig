@@ -176,6 +176,11 @@ pub const Scheduler = struct {
         s.lock.unlock();
         defer s.gpa.free(ids);
         var r: Warmed = .{ .tokens = ids.len };
+        if (ids.len < s.cache.min_len) { // too short to keep (Session.warm): leave the slots be
+            r.err = error.PrefixTooShort;
+            s.setWarmed(r);
+            return true;
+        }
         if (s.cache.pin(ids)) { // held already: no slot needed
             r.how = .held;
             s.setWarmed(r);
