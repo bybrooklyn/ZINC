@@ -31,7 +31,7 @@ pub const usage =
     \\  --layers A-B: only layers A..B (0-based, both included) of --out. The file is kept
     \\  between runs (a failed chunk does not delete it) and --out.progress records the
     \\  layers done, so rerunning a chunk or starting the next one resumes. Run them in
-    \\  order; a rerun redoes at most the chunk.
+    \\  order with the same options; a rerun redoes at most the chunk.
     \\  --errors: every format's held-out error per layer, for `zn alloc` (alone: no file).
     \\  --awq: AWQ input scaling of each expert's down_proj, folded into its up rows.
     \\  --autoround: sign-gradient rounding instead of GPTQ: on each matrix's Hessian
@@ -260,13 +260,25 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             },
             else => return err,
         };
-        if (!made and (try f.stat(io)).size != bytes) {
-            f.close(io);
-            try out.writeAll("zn quant: --layers resumes a file of the same layout (its size differs)\n");
-            return fail(out);
+        if (!made) {
+            if ((try f.stat(io)).size != bytes) {
+                f.close(io);
+                try out.writeAll("zn quant: --layers resumes a file of the same layout (its size differs)\n");
+                return fail(out);
+            }
+            // a file a chunk finished has the header: the plan and the rotation are this run's
+            var hbuf: [gl.header_max]u8 = undefined;
+            const want = gl.header(o, target, engine.xfile.fingerprint(&model), &hbuf);
+            var have: [gl.header_max]u8 = @splat(0);
+            _ = try f.readPositionalAll(io, have[0..want.len], 0);
+            if (std.mem.indexOfNone(u8, have[0..want.len], &.{0}) != null and !std.mem.eql(u8, have[0..want.len], want)) {
+                f.close(io);
+                try out.writeAll("zn quant: --out was built with another --alloc plan or rotation (its header differs); remove it and its .progress file\n");
+                return fail(out);
+            }
         }
         const ppath = try std.fmt.allocPrint(arena, "{s}.progress", .{path.?});
-        progress = .{ .path = ppath, .done = try progressDone(io, arena, ppath, model.layers.len) };
+        progress = .{ .path = ppath, .gpa = gpa, .done = try progressDone(io, arena, ppath, model.layers.len) };
         const done = progress.?.done;
         if (made) if (progress) |*p| try p.save(io);
         // the first layer of this chunk not done yet (a rerun never skips an undone layer)
@@ -346,13 +358,19 @@ pub fn parseLayers(v: []const u8) ?[2]usize {
 /// Which layers of --out are done: one layer index a line, rewritten after each layer.
 const Progress = struct {
     path: []const u8,
+    gpa: std.mem.Allocator,
     done: []bool,
 
+    /// A new file replaces the old one (a torn write would turn "12" into a done layer 1).
     fn save(p: *const Progress, io: std.Io) !void {
         var buf: [4096]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         for (p.done, 0..) |d, li| if (d) try w.print("{d}\n", .{li});
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p.path, .data = w.buffered() });
+        const tmp = try std.fmt.allocPrint(p.gpa, "{s}.tmp", .{p.path});
+        defer p.gpa.free(tmp);
+        const cwd = std.Io.Dir.cwd();
+        try cwd.writeFile(io, .{ .sub_path = tmp, .data = w.buffered() });
+        try cwd.rename(tmp, cwd, p.path, io);
     }
 };
 
@@ -376,6 +394,41 @@ test "--layers parses A-B as a half-open range" {
     try std.testing.expectEqual(@as(?[2]usize, null), parseLayers("1-2-3"));
     try std.testing.expectEqual(@as(?[2]usize, null), parseLayers("x-2"));
     try std.testing.expectEqual(@as(?[2]usize, null), parseLayers("0-18446744073709551615"));
+}
+
+test "progress file: saved after each layer, read back, and missing means nothing done" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var b: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&b, ".zig-cache/tmp/{s}/experts.q4x.progress", .{tmp.sub_path});
+    var p: Progress = .{ .path = path, .gpa = std.testing.allocator, .done = try arena.alloc(bool, 40) };
+    @memset(p.done, false);
+    try std.testing.expectError(error.FileNotFound, readProgressText(io, arena, path));
+    try std.testing.expect(std.mem.allEqual(bool, try progressDone(io, arena, path, 40), false));
+
+    p.done[0] = true;
+    try p.save(io);
+    try std.testing.expectEqualSlices(u8, "0\n", try readProgressText(io, arena, path));
+    p.done[1] = true;
+    try p.save(io); // overwrites, no temporary left behind
+    try std.testing.expectEqualSlices(u8, "0\n1\n", try readProgressText(io, arena, path));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, try std.fmt.allocPrint(arena, "{s}.tmp", .{path}), .{}));
+    p.done[39] = true;
+    try p.save(io);
+    const done = try progressDone(io, arena, path, 40);
+    for (done, 0..) |d, li| try std.testing.expectEqual(d, li == 0 or li == 1 or li == 39);
+    // indices out of range and junk are ignored
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "0\nx\n999\n" });
+    const part = try progressDone(io, arena, path, 40);
+    try std.testing.expect(part[0] and !part[1]);
+}
+
+fn readProgressText(io: std.Io, arena: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
 }
 
 fn bad(out: *std.Io.Writer) !u8 {

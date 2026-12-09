@@ -531,7 +531,8 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
     const lo = if (o.layers) |r| r[0] else 0;
     const hi = if (o.layers) |r| r[1] else m.layers.len;
     if (lo > hi or hi > m.layers.len) return error.BadLayerRange;
-    for (0..hi) |li| {
+    // nothing of this chunk is left: only the header is written again, no walk
+    for (0..if (lo == hi) 0 else hi) |li| {
         try shutdown.check();
         const mine = li >= lo;
         if (mine) st.collect = col.hook();
@@ -564,17 +565,29 @@ pub fn fill(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Model, st: *State, i
             try w.flush();
         }
     }
-    if (o.write) switch (target) {
+    if (o.write) {
+        var hbuf: [header_max]u8 = undefined;
+        try sink.put(0, header(o, target, xfile.fingerprint(m), &hbuf));
+    }
+    return tot;
+}
+
+pub const header_max = @max(@sizeOf(bpx.Header), @sizeOf(xfile.Header));
+
+/// The file's header, the last thing `fill` writes (a file without it is an unfinished build).
+pub fn header(o: Options, target: Target, fp: u64, buf: *[header_max]u8) []const u8 {
+    switch (target) {
         .bpx => |l| {
-            const h = bpx.Header.make(xfile.fingerprint(m), l, o.rot_seed);
-            try sink.put(0, std.mem.asBytes(&h));
+            const h = bpx.Header.make(fp, l, o.rot_seed);
+            @memcpy(buf[0..@sizeOf(bpx.Header)], std.mem.asBytes(&h));
+            return buf[0..@sizeOf(bpx.Header)];
         },
         .xfile => |l| {
-            const h = l.header(xfile.fingerprint(m));
-            try sink.put(0, std.mem.asBytes(&h));
+            const h = l.header(fp);
+            @memcpy(buf[0..@sizeOf(xfile.Header)], std.mem.asBytes(&h));
+            return buf[0..@sizeOf(xfile.Header)];
         },
-    };
-    return tot;
+    }
 }
 
 fn logErrs(w: *std.Io.Writer, li: usize, r: *const @import("xerr.zig").Row) !void {

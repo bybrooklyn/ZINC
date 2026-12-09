@@ -239,7 +239,10 @@ the -15% bar of section 4 on all three layers, and LUT on down clears it too.
 - A full file is ~35 min at 16K calibration tokens, so `--layers A-B` (0-based, both ends
   included) builds it in chunks: the file is kept between runs and `FILE.progress` records the
   layers done, so a rerun resumes where it stopped (the walk still runs the layers before the
-  chunk).
+  chunk). Every chunk must use the same options: a file another chunk finished has its header,
+  and a resume refuses one made with another plan or rotation. A chunk that is already done
+  only writes the header again. The walk must run on the same device in every chunk (the GPU
+  trunk's walk differs slightly from the CPU's).
 - Quantizing: `gptq_grid.quantTcq3` (trellisSteps on H). The L=7 step Viterbi runs on 16-wide
   vectors and matches the scalar one bit for bit.
 - Kernels: the tcq3 C oracle, AVX-512 gemv and batched gemm, and the VRAM cache's `k_xc_mv`

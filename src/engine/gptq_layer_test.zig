@@ -180,6 +180,21 @@ test "tiny model: GPTQ experts load and beat imatrix RTN on KL" {
     _ = try gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ 2, c.numLayers() } }, .{ .xfile = l }, &s6, null);
     try testing.expectEqualSlices(u8, gq, gc);
     try testing.expectError(error.BadLayerRange, gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ 0, c.numLayers() + 1 } }, .{ .xfile = l }, &s5, null));
+    try testing.expectError(error.BadLayerRange, gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ 3, 2 } }, .{ .xfile = l }, &s5, null));
+
+    // a chunk with nothing left to do writes the header of the full run and touches no layer
+    @memset(gc, 0);
+    var s7: xwrite.MemSink = .{ .bytes = gc };
+    _ = try gl.fill(gpa, null, &model, &st, ids, .{ .window = window, .chunk = 100, .layers = .{ c.numLayers(), c.numLayers() } }, .{ .xfile = l }, &s7, null);
+    const hs = @sizeOf(xfile.Header);
+    try testing.expectEqualSlices(u8, gq[0..hs], gc[0..hs]);
+    try testing.expect(std.mem.indexOfNone(u8, gc[hs..], &.{0}) == null);
+    // the header tells the plan: another format's is not the same bytes (what a resume checks)
+    var hb: [gl.header_max]u8 = undefined;
+    const fp = xfile.fingerprint(&model);
+    try testing.expectEqualSlices(u8, gq[0..hs], gl.header(.{}, .{ .xfile = l }, fp, &hb));
+    const l2 = xfile.Layout.forModel(&model, fmt, .{ .bits = 4, .levels = 16 });
+    try testing.expect(!std.mem.eql(u8, gq[0..hs], gl.header(.{}, .{ .xfile = l2 }, fp, &hb)));
 
     @memset(gq, 0);
     var s3: xwrite.MemSink = .{ .bytes = gq };
