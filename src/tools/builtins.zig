@@ -86,19 +86,27 @@ fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     defer if (temp) std.Io.Dir.cwd().deleteTree(io, work) catch {};
     // temp runs (no conversation) and API turns (harness_warm false) skip the warm
     // pool: a shell bound to a temp dir deleted after the call would be useless,
-    // and /v1 turns stay faithful to the client (one-shot runs, no shared state)
-    var r = (if (!temp and c.harness_warm) if (c.env.warm) |pool| pool.run(a, c.conversation, work, lang, try need(args, "code"), .{}) else sandbox.run(a, io, .{ .workspace = work, .language = lang, .code = try need(args, "code") }) else sandbox.run(a, io, .{ .workspace = work, .language = lang, .code = try need(args, "code") })) catch |e| switch (e) {
+    // and /v1 turns stay faithful to the client (one-shot runs, no shared state).
+    // A warm-served call emits nothing (c.warm: the loop must not begin a stream);
+    // a streamed one-shot call emits the final text's prefix in order (below).
+    const use_warm = !temp and c.harness_warm and c.env.warm != null;
+    if (!use_warm) c.send("stdout:\n");
+    var r = (if (use_warm) blk: {
+        c.warm = true;
+        break :blk c.env.warm.?.run(a, c.conversation, work, lang, try need(args, "code"), .{});
+    } else sandbox.run(a, io, .{ .workspace = work, .language = lang, .code = try need(args, "code"), .emit = c.emit })) catch |e| switch (e) {
         error.BwrapMissing => return .{ .ok = false, .text = sandbox.missing_hint, .summary = "No sandbox" },
         else => return e,
     };
     if (temp) r.files = r.files[0..0];
     const out = try a.alloc(tool.FileOut, r.files.len);
     for (r.files, out) |f, *o| o.* = .{ .name = f.name, .url = try std.fmt.allocPrint(a, "/zinc/files/w/{s}/{s}", .{ c.conversation, f.name }) };
+    // stdout first (it streamed in as the command ran), then stderr, then the exit line
     var w: std.Io.Writer.Allocating = .init(a);
-    try w.writer.print("exit code {d}", .{r.exit_code});
+    try w.writer.print("stdout:\n{s}\nstderr:\n{s}", .{ r.stdout, r.stderr });
+    try w.writer.print("\nexit code {d}", .{r.exit_code});
     if (r.timed_out) try w.writer.writeAll(" (time limit)");
     if (r.killed_oom) try w.writer.writeAll(" (likely out of memory)");
-    try w.writer.print("\nstdout:\n{s}\nstderr:\n{s}", .{ r.stdout, r.stderr });
     if (r.truncated) try w.writer.writeAll("\n[output cut]");
     if (r.quota_full) try w.writer.writeAll("\n[the workspace is at its 1 GiB quota: runs cannot write until files are deleted]");
     if (r.files.len > 0) try w.writer.writeAll("\nnew or changed workspace files (shown to the user):");

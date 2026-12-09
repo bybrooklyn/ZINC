@@ -112,12 +112,13 @@ test "run_code: real code in the sandbox, files back as workspace links" {
     try builtins.addAll(&reg);
     const r = try call(&reg, &env, a, "run_code", "{\"language\":\"python\",\"code\":\"open('out.txt','w').write('hi')\\nprint(6*7)\",\"description\":\"Ran a small python script\"}");
     try testing.expect(r.ok);
-    try testing.expect(std.mem.startsWith(u8, r.text, "exit code 0\nstdout:\n42\n"));
+    try testing.expect(std.mem.startsWith(u8, r.text, "stdout:\n42\n"));
+    try testing.expect(std.mem.indexOf(u8, r.text, "\nexit code 0\n") != null); // file list follows
     try testing.expectEqual(@as(usize, 1), r.files.len);
     try testing.expectEqualStrings("/zinc/files/w/b1/out.txt", r.files[0].url);
     try testing.expectEqualStrings("hi", try store.readWorkspace(a, "b1", "out.txt", 100));
     const b = try call(&reg, &env, a, "run_code", "{\"language\":\"bash\",\"code\":\"cat out.txt; exit 3\"}");
-    try testing.expect(!b.ok and std.mem.startsWith(u8, b.text, "exit code 3\nstdout:\nhi"));
+    try testing.expect(!b.ok and std.mem.startsWith(u8, b.text, "stdout:\nhi") and std.mem.endsWith(u8, b.text, "exit code 3"));
     try testing.expectError(error.BadLanguage, call(&reg, &env, a, "run_code", "{\"language\":\"ruby\",\"code\":\"1\"}"));
     // no conversation: a fresh, empty workspace (not the parent of all of them), no files
     const t = reg.find("run_code").?;
@@ -125,7 +126,7 @@ test "run_code: real code in the sandbox, files back as workspace links" {
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"language\":\"bash\",\"code\":\"ls -A; echo x > y\"}", .{});
     const e = try t.call(t, &c, v.object);
     try testing.expect(e.ok and e.files.len == 0);
-    try testing.expect(std.mem.startsWith(u8, e.text, "exit code 0\nstdout:\n\nstderr:\n"));
+    try testing.expect(std.mem.startsWith(u8, e.text, "stdout:\n\nstderr:\n"));
     // with a warm pool present, a no-conversation run must still skip it (audit #4):
     // the pool would bind a shell to the temp dir that is deleted right after
     if (builtin.os.tag == .linux) {

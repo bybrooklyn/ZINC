@@ -128,6 +128,8 @@ pub const Session = struct {
     /// Hashes of the images in the state, in order (st.spans): pad tokens are the same for
     /// every image, so reuse also needs the images to match.
     img_hashes: std.ArrayList(u64) = .empty,
+    /// Streaming-prefill bookkeeping (beginStream/feedStream/endStream/rollbackStream).
+    stream: StreamState = .{},
 
     /// A monotonic clock usable without a session (GenerationUsage.begin_ns).
     pub fn monoNs() u64 {
@@ -469,6 +471,74 @@ pub const Session = struct {
         if (self.disk) |d| {
             if (prompt.len - start >= 1024) disk_cache.save(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch {};
         }
+    }
+
+    /// Streaming prefill (tools/loop.zig): begin fixes `prompt`'s prefix (reuse +
+    /// room, a rollback stash at the reused end, host state), feedStream prefills
+    /// stable chunks of the growing prompt, endStream files the prompt as done.
+    /// rollbackStream puts the state back at the stash; the next generateStream
+    /// then reuses exactly what a one-shot prefill would have left.
+    pub const StreamState = struct {
+        active: bool = false,
+        start: usize = 0, // reuse end (the stash's position)
+        part: usize = 0,
+        stash: ?Snapshot = null,
+        img_hashes: []u64 = &.{}, // the hashes at begin (rollback restores them)
+        saved_dev: @FieldType(model_zig.State, "dev") = null,
+    };
+
+    /// Fix `prompt` (history + header): reuse it, room for it, stash its end state.
+    /// Returns `part` (where it parts from another conversation, for marks).
+    pub fn beginStream(self: *Session, prompt: []const u32) !usize {
+        if (prompt.len == 0) return error.EmptyPrompt;
+        if (prompt.len >= self.max_context) return error.ContextTooLong;
+        if (self.stream.active) self.rollbackStream(); // a refused begin left one open unfed
+        const saved_dev = self.st.dev;
+        self.st.dev = null; // streamed prefill runs on the host state, as in streamPlain
+        errdefer self.st.dev = saved_dev;
+        const part = if (self.prefixes != null) self.near(prompt) else 0;
+        const r = try self.reuse(prompt);
+        try self.room(prompt.len, 0);
+        var stash = try Snapshot.init(self.gpa, &self.st);
+        errdefer stash.deinit();
+        try stash.save(&self.st);
+        const hashes = try self.gpa.dupe(u64, self.img_hashes.items);
+        errdefer self.gpa.free(hashes);
+        self.stream = .{ .active = true, .start = r.start, .part = part, .stash = stash, .img_hashes = hashes, .saved_dev = saved_dev };
+        return part;
+    }
+
+    /// Prefill the next stable chunk (`ids` extends the prompt fed so far).
+    pub fn feedStream(self: *Session, ids: []const u32) !void {
+        if (!self.stream.active) return error.NotStreaming;
+        _ = try self.model.prefillFed(&self.st, ids, false, self.output, null);
+    }
+
+    /// The streamed prompt is complete: file it like a finished prefill.
+    pub fn endStream(self: *Session, prompt: []const u32) !void {
+        if (!self.stream.active) return error.NotStreaming;
+        try self.endPrompt(prompt, self.stream.start);
+        self.clearStream();
+    }
+
+    /// Undo a stream: the state goes back to the stash, history and image hashes to
+    /// what beginStream found, as if nothing was fed.
+    pub fn rollbackStream(self: *Session) void {
+        if (!self.stream.active) return;
+        if (self.stream.stash) |*sn| {
+            sn.restore(&self.st) catch self.forget();
+        } else self.forget();
+        self.history.shrinkRetainingCapacity(@min(self.stream.start, self.history.items.len));
+        self.img_hashes.clearRetainingCapacity();
+        self.img_hashes.appendSlice(self.gpa, self.stream.img_hashes) catch self.forget();
+        self.clearStream();
+    }
+
+    fn clearStream(self: *Session) void {
+        if (self.stream.stash) |*sn| sn.deinit();
+        self.gpa.free(self.stream.img_hashes);
+        self.st.dev = self.stream.saved_dev;
+        self.stream = .{};
     }
 
     /// A Session whose generateStream runs elsewhere (server/scheduler.zig): it carries a
@@ -1234,6 +1304,98 @@ pub const Session = struct {
 
 const testing = std.testing;
 const testdata = @import("testdata.zig");
+
+fn tinySession(gpa: std.mem.Allocator, model: *const model_zig.Model) !Session {
+    return Session.init(gpa, model, null);
+}
+
+test "streamed prefill matches one-shot: tokens, next logits, rollback" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+
+    var plain = try tinySession(gpa, &model);
+    defer plain.deinit();
+    var streamed = try tinySession(gpa, &model);
+    defer streamed.deinit();
+
+    const base = [_]u32{ 11, 22, 33, 44, 55 };
+    const words = try plain.generate(gpa, &base, 8, null, .{});
+    defer gpa.free(words);
+    // plain's history is now base + words; give streamed the same history
+    const got0 = try streamed.generate(gpa, &base, 8, null, .{});
+    defer gpa.free(got0);
+    try testing.expectEqualSlices(u32, words, got0);
+
+    // stream a long extension in stable chunks, end it, and generate on
+    var ext: std.ArrayList(u32) = .empty;
+    defer ext.deinit(gpa);
+    for (0..600) |i| try ext.append(gpa, @intCast(3 + (i * 37) % 300));
+    const full = try std.mem.concat(gpa, u32, &.{ plain.history.items, ext.items });
+    defer gpa.free(full);
+    _ = try streamed.beginStream(full[0..plain.history.items.len]);
+    var at = streamed.stream.start;
+    while (at < full.len) {
+        const n = @min(full.len, at + 97);
+        try streamed.feedStream(full[at..n]);
+        at = n;
+    }
+    try streamed.endStream(full);
+    const a = try plain.generate(gpa, full, 12, null, .{});
+    defer gpa.free(a);
+    const b = try streamed.generate(gpa, full, 12, null, .{});
+    defer gpa.free(b);
+    try testing.expectEqualSlices(u32, a, b);
+    try testing.expectEqualSlices(u32, plain.history.items, streamed.history.items);
+
+    // next-token logits after the streamed prompt equal the one-shot ones, bit for bit
+    var s1 = try tinySession(gpa, &model);
+    defer s1.deinit();
+    var s2 = try tinySession(gpa, &model);
+    defer s2.deinit();
+    _ = try s1.model.prefillFed(&s1.st, full, true, null, null);
+    _ = try s2.beginStream(&.{1});
+    s2.rollbackStream();
+    _ = try s2.beginStream(full[0..10]);
+    var j: usize = s2.stream.start;
+    while (j < full.len) {
+        const n = @min(full.len, j + 131);
+        try s2.feedStream(full[j..n]);
+        j = n;
+    }
+    try s2.endStream(full);
+    const l1 = (try s1.model.step(&s1.st, 42, true)).?;
+    const l2 = (try s2.model.step(&s2.st, 42, true)).?;
+    try testing.expectEqualSlices(u32, @ptrCast(l1), @ptrCast(l2));
+
+    // rollback mid-stream leaves the state the one-shot path left at begin
+    var s3 = try tinySession(gpa, &model);
+    defer s3.deinit();
+    const warm3 = try s3.generate(gpa, &base, 5, null, .{});
+    defer gpa.free(warm3);
+    const hist = try gpa.dupe(u32, s3.history.items);
+    defer gpa.free(hist);
+    const grown = try std.mem.concat(gpa, u32, &.{ hist, ext.items[0..10] });
+    defer gpa.free(grown);
+    _ = try s3.beginStream(grown); // extends history strictly, so reuse keeps all of it
+    try s3.feedStream(ext.items[0..200]);
+    try testing.expect(s3.st.pos > hist.len);
+    s3.rollbackStream();
+    try testing.expectEqualSlices(u32, hist, s3.history.items);
+    try testing.expectEqual(hist.len, s3.st.pos);
+    const c = try s3.generate(gpa, hist, 6, null, .{});
+    defer gpa.free(c);
+    var s4 = try tinySession(gpa, &model);
+    defer s4.deinit();
+    const warm4 = try s4.generate(gpa, &base, 5, null, .{}); // same history as s3's hist
+    defer gpa.free(warm4);
+    const e = try s4.generate(gpa, hist, 6, null, .{});
+    defer gpa.free(e);
+    try testing.expectEqualSlices(u32, e, c);
+}
 
 test "Session: greedy output is the argmax chain, and an extended prompt reuses state" {
     const gpa = testing.allocator;

@@ -153,8 +153,12 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     gp.stops = stops.parse(root, &stop_buf);
     if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
     var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .head_tools = list.len, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io), .reg = env.reg, .turn = .{ .mode = req.mode, .api = req.api, .think_auto = req.think_auto } };
+    defer gen.releaseHeld();
     var e = env;
     e.gen = .{ .ctx = &gen, .step = Gen.step };
+    // streamed prefill is harness-only (item 7): /v1 opt-in turns stay faithful
+    const harness_turn = turn_mode.features(.{ .mode = req.mode }).zinc_prompt or req.mode == .harness;
+    if (harness_turn) e.prefill = .{ .ctx = &gen, .begin = Gen.pfBegin, .try_begin = Gen.pfTryBegin, .feed = Gen.pfFeed, .finish = Gen.pfFinish, .release_for_tool = Gen.pfReleaseForTool, .rollback = Gen.pfRollback };
     try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv, .user = try think_level.typedUser(a, root) }, sink);
     return o;
 }
@@ -227,6 +231,248 @@ const Gen = struct {
     seed: u64,
     n: u64 = 0,
     fit: ?usize = null, // the fit count of a refused step (Session.last_fit)
+    // streaming prefill (loop.Prefiller, harness turns only): serial mode
+    // holds its session across the tool run; scheduler mode holds a grow
+    // ticket whose slot is released while the tool runs (item 6).
+    held_ss: ?*engine.Session = null,
+    held_slot: ?usize = null, // slots index when held_ss came from pickFreeIndex
+    stream_full: std.ArrayList(u32) = .empty,
+    stream_at: usize = 0,
+    stream_fixed: [3]usize = .{ 0, 0, 0 },
+    stream_fed: usize = 0,
+    grow_t: ?*@import("lane.zig").Ticket = null,
+    grow_released: bool = false,
+
+    fn releaseHeld(g: *Gen) void {
+        if (g.grow_t != null) {
+            if (g.grow_released) g.reacquire() catch {}; // slot back, then cancel
+            g.cancelGrow();
+        }
+        g.doneHeld();
+        if (g.stream_full.capacity > 0) {
+            g.stream_full.deinit(g.gpa);
+            g.stream_full = .empty;
+        }
+    }
+
+    fn doneHeld(g: *Gen) void {
+        const ss = g.held_ss orelse return;
+        if (ss.stream.active) ss.rollbackStream();
+        if (g.held_slot) |i| {
+            if (g.cfg.slots) |sl| sl.release(i);
+        } else http.doneWith(g.cfg);
+        g.held_ss = null;
+        g.held_slot = null;
+    }
+
+    fn cancelGrow(g: *Gen) void {
+        const t = g.grow_t orelse return;
+        g.grow_t = null;
+        if (g.grow_released) {
+            // parked: ask back first so the scheduler retires it (releases
+            // its stash/buffers) instead of leaking a live ticket
+            t.take();
+            t.want_back = true;
+            t.lock.unlock();
+            g.waitGrow(t);
+            const ga = g.schedGpa();
+            ga.destroy(t);
+            g.grow_released = false;
+            return;
+        }
+        t.take();
+        t.rollback = true;
+        t.lock.unlock();
+        t.cancel.store(true, .release);
+        g.waitGrow(t);
+        const ga = if (g.cfg.scheduler) |s| s.gpa else g.gpa;
+        ga.destroy(t);
+        g.grow_released = false;
+    }
+
+    fn waitGrow(g: *Gen, t: *@import("lane.zig").Ticket) void {
+        const io = if (g.cfg.scheduler) |s| s.io else if (g.cfg.io) |i| i else return;
+        while (true) {
+            t.take();
+            const done = t.done;
+            t.lock.unlock();
+            if (done) return;
+            std.Io.sleep(io, .fromMicroseconds(200), .awake) catch return;
+        }
+    }
+
+    fn schedGpa(g: *Gen) std.mem.Allocator {
+        return if (g.cfg.scheduler) |s| s.gpa else g.gpa;
+    }
+
+    /// loop.Prefiller.try_begin: begin without blocking the tool thread.
+    fn pfTryBegin(ctx: *anyopaque, a: std.mem.Allocator, history: []const u32, header: []const loop.Seg) anyerror!void {
+        const g: *Gen = @ptrCast(@alignCast(ctx));
+        const h = try g.tok.encodeSegments(a, header);
+        defer a.free(h);
+        const prompt = try std.mem.concat(a, u32, &.{ history, h });
+        defer a.free(prompt);
+        if (g.cfg.scheduler) |s| {
+            const ga = s.gpa;
+            const t = try ga.create(@import("lane.zig").Ticket);
+            errdefer ga.destroy(t);
+            const owned0 = try ga.dupe(u32, prompt);
+            errdefer ga.free(owned0);
+            t.* = .{ .prompt = owned0, .images = g.images, .max_tokens = 0, .stop_id = null, .params = .{}, .prng = .init(0), .grow_mode = true };
+            g.grow_t = t;
+            s.queue.submit(s.queue.ctx, t);
+            var spins: u32 = 0;
+            while (!t.admitted.load(.acquire)) {
+                t.take();
+                const done = t.done;
+                const err = t.err;
+                t.lock.unlock();
+                if (done or err != null) break;
+                if (spins >= 200) {
+                    g.cancelGrow();
+                    ga.free(owned0);
+                    return error.StreamRefused;
+                }
+                spins += 1;
+                std.Io.sleep(s.io, .fromMicroseconds(100), .awake) catch {};
+            }
+            t.take();
+            const err = t.err;
+            const started = t.start;
+            const admitted = t.admitted.load(.acquire);
+            t.lock.unlock();
+            ga.free(owned0);
+            if (err) |e| {
+                g.grow_t = null;
+                ga.destroy(t);
+                return e;
+            }
+            if (!admitted) {
+                g.grow_t = null;
+                ga.destroy(t);
+                return error.StreamRefused;
+            }
+            g.stream_fed += prompt.len -| started;
+            return;
+        }
+        if (g.held_ss == null and g.cfg.slots == null and g.cfg.loaded_model == null) return error.StreamRefused;
+        const picked = g.held_ss == null;
+        const ss = if (picked) try g.pickFree(prompt) else g.held_ss.?;
+        if (picked) g.held_ss = ss;
+        ss.images = g.images;
+        errdefer {
+            if (ss.stream.active) ss.rollbackStream();
+            if (picked) g.doneHeld(); // release on EVERY failure path (item 2)
+        }
+        g.stream_full.clearRetainingCapacity();
+        g.stream_at = 0;
+        const part = try ss.beginStream(prompt);
+        g.stream_fed += prompt.len - ss.stream.start;
+        g.stream_fixed = ss.marks(prompt, ss.stream.start, part);
+        try g.stream_full.appendSlice(g.gpa, prompt);
+        g.stream_at = ss.stream.start;
+    }
+
+    fn pickFree(g: *Gen, prompt: []const u32) !*engine.Session {
+        if (g.cfg.loaded_model) |lm| {
+            lm.images = g.images;
+            return lm;
+        }
+        const sl = g.cfg.slots orelse return error.StreamRefused;
+        const idx = sl.pickFreeIndex(prompt, g.images) catch return error.StreamRefused;
+        g.held_slot = idx;
+        sl.active = idx;
+        return &sl.sessions[idx].?;
+    }
+
+    fn pfBegin(ctx: *anyopaque, a: std.mem.Allocator, history: []const u32, header: []const loop.Seg) anyerror!void {
+        return pfTryBegin(ctx, a, history, header);
+    }
+
+    fn pfFeed(ctx: *anyopaque, a: std.mem.Allocator, ids: []const u32) anyerror!void {
+        const g: *Gen = @ptrCast(@alignCast(ctx));
+        g.stream_fed += ids.len;
+        if (g.grow_t) |t| {
+            const ga = g.schedGpa();
+            if (g.grow_released) try g.reacquire();
+            t.take();
+            defer t.lock.unlock();
+            try t.grow.appendSlice(ga, ids);
+            return;
+        }
+        const ss = g.held_ss orelse return error.NotStreaming;
+        try g.stream_full.appendSlice(g.gpa, ids);
+        _ = a;
+        var at = g.stream_at;
+        while (at < g.stream_full.items.len) {
+            const img: ?usize = if (ss.images.len > 0) ss.images[0].start else null;
+            const mk = ss.nextMark(g.stream_full.items, at, g.stream_fixed, img);
+            if (mk == 0 or mk > g.stream_full.items.len) {
+                try ss.feedStream(g.stream_full.items[at..]);
+                at = g.stream_full.items.len;
+                break;
+            }
+            try ss.feedStream(g.stream_full.items[at..mk]);
+            ss.share(g.stream_full.items, if (std.mem.indexOfScalar(usize, &g.stream_fixed, mk) == null) .periodic else .marked);
+            at = mk;
+        }
+        g.stream_at = at;
+    }
+
+    fn pfReleaseForTool(ctx: *anyopaque) void {
+        const g: *Gen = @ptrCast(@alignCast(ctx));
+        const t = g.grow_t orelse return;
+        const s = g.cfg.scheduler orelse return;
+        if (g.grow_released) return;
+        s.releaseGrow(t);
+        g.grow_released = true;
+    }
+
+    fn reacquire(g: *Gen) !void {
+        const t = g.grow_t orelse return;
+        const s = g.cfg.scheduler orelse return;
+        try s.reacquireGrow(t);
+        g.grow_released = false;
+    }
+
+    fn pfFinish(ctx: *anyopaque, a: std.mem.Allocator, trailer: []const loop.Seg) anyerror!void {
+        const g: *Gen = @ptrCast(@alignCast(ctx));
+        const ids = try g.tok.encodeSegments(a, trailer);
+        defer a.free(ids);
+        if (g.grow_t) |t| {
+            g.stream_fed += ids.len;
+            if (g.grow_released) try g.reacquire();
+            const ga = g.schedGpa();
+            t.take();
+            try t.grow.appendSlice(ga, ids);
+            t.grow_done = true;
+            t.lock.unlock();
+            g.waitGrow(t);
+            t.take();
+            const err = t.err;
+            t.lock.unlock();
+            g.grow_t = null;
+            ga.destroy(t);
+            g.grow_released = false;
+            if (err) |e| return e;
+            return;
+        }
+        const ss = g.held_ss orelse return error.NotStreaming;
+        try pfFeed(@ptrCast(g), a, ids);
+        try ss.endStream(g.stream_full.items);
+    }
+
+    fn pfRollback(ctx: *anyopaque) void {
+        const g: *Gen = @ptrCast(@alignCast(ctx));
+        g.stream_fed = 0;
+        if (g.grow_t != null) {
+            g.cancelGrow();
+            return;
+        }
+        g.doneHeld();
+        g.stream_full.clearRetainingCapacity();
+        g.stream_at = 0;
+    }
 
     fn step(ctx: *anyopaque, a: std.mem.Allocator, prompt: []const u32, choice: loop.Choice, sink: loop.Sink) anyerror!loop.StepOut {
         const g: *Gen = @ptrCast(@alignCast(ctx));
@@ -234,8 +480,16 @@ const Gen = struct {
         // tool appends its full schema after the head (the head itself is
         // unchanged), so the grammar and the parser see the real schema.
         if (g.reg) |reg| g.tools = refreshTools(a, g.tools, g.head_tools, reg);
-        const lm = try http.sessionFor(g.cfg, prompt, g.images);
-        defer http.doneWith(g.cfg);
+        const fresh = g.held_ss == null and g.grow_t == null;
+        const lm = if (fresh) try http.sessionFor(g.cfg, prompt, g.images) else b: {
+            if (g.grow_t) |t| {
+                g.reacquire() catch {};
+                _ = t;
+            }
+            g.held_ss.?.images = g.images;
+            break :b g.held_ss.?;
+        };
+        defer if (fresh) http.doneWith(g.cfg);
         defer lm.images = &.{};
         lm.prng = .init(g.seed +% g.n);
         g.n += 1;
@@ -275,7 +529,9 @@ const Gen = struct {
         if (live.filt.hit != null or live.stopped) live.calls.clearRetainingCapacity(); // a stop string ends the turn
         const asked = if (think) |b| b.asked else false;
         if (asked) live.calls.clearRetainingCapacity(); // the bridge closed the thinking: this reply is the answer
-        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated or live.dec.cut_tool, .answered_now = asked, .stop = live.filt.hit, .reused = lm.reused_tokens, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
+        const reused_out = lm.reused_tokens -| g.stream_fed;
+        g.stream_fed = 0;
+        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated or live.dec.cut_tool, .answered_now = asked, .stop = live.filt.hit, .reused = reused_out, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
     }
 };
 

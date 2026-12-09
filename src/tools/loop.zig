@@ -100,6 +100,32 @@ pub const Generator = struct {
     step: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, prompt: []const u32, choice: Choice, sink: Sink) anyerror!StepOut,
 };
 
+/// The model side of streaming tool-result prefill (harness turns only): the
+/// loop hands the driver the reply's tokens and the tool result's header, the
+/// driver prefills every stable token the tool emits (see `Streamer`), and the
+/// next generation reuses all of it. `begin` runs lazily, on the streamer's
+/// worker thread, at the first emitted byte; `try_begin` refuses (no free
+/// slot) instead of blocking the tool. `a` is scratch: copy what you keep.
+pub const Prefiller = struct {
+    ctx: *anyopaque,
+    /// Fix the reply: history + header are prefilled (and rolled back on error).
+    begin: *const fn (ctx: *anyopaque, a: std.mem.Allocator, history: []const u32, header: []const Seg) anyerror!void,
+    try_begin: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, history: []const u32, header: []const Seg) anyerror!void = null,
+    /// Prefill `ids` (a stable prefix of the emitted text, in order).
+    feed: *const fn (ctx: *anyopaque, a: std.mem.Allocator, ids: []const u32) anyerror!void,
+    /// The tool ended: prefill `trailer` (special segments) and keep the state.
+    finish: *const fn (ctx: *anyopaque, a: std.mem.Allocator, trailer: []const Seg) anyerror!void,
+    /// Let the scheduler slot go while the tool runs (scheduler mode only).
+    release_for_tool: ?*const fn (ctx: *anyopaque) void = null,
+    /// Undo the stream, back to where `begin` found it.
+    rollback: *const fn (ctx: *anyopaque) void,
+
+    pub fn beginNb(p: Prefiller, a: std.mem.Allocator, history: []const u32, header: []const Seg) anyerror!void {
+        if (p.try_begin) |t| return t(p.ctx, a, history, header);
+        return p.begin(p.ctx, a, history, header);
+    }
+};
+
 pub const Env = struct {
     tok: *const bpe.Tokenizer,
     gen: Generator,
@@ -111,8 +137,11 @@ pub const Env = struct {
     /// Zn's own chat/web-UI path: run a step's independent calls together (bounded).
     /// Off: /v1 turns keep their serial behaviour and event order untouched.
     parallel: bool = false,
-    /// How many calls run at once in a parallel round.
+    /// How many calls run at once in a parallel round; streamed prefill
+    /// (serial path only) is in `prefill` below.
     parallel_max: usize = 4,
+    /// Prefill tool results as they stream (null: one-shot, as before).
+    prefill: ?Prefiller = null,
 };
 
 pub const Turn = struct {
@@ -418,7 +447,21 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         const t_execute = nowNs();
         var segs: std.ArrayList(Seg) = .empty;
         try segs.append(a, .{ .text = "<|im_end|>\n", .special = true });
-        const called = try runRound(o, env, turn.conversation, builtin.items, sink, finishing);
+        // Streaming assumes calls run one after another: a parallel round
+        // (tools-instant) streams only in the serial path, never the parallel
+        // workers. `pending` chains this step's streamers; after a rollback
+        // the next call re-bases on `history` (pending is null again).
+        const use_stream = env.prefill != null and !env.parallel;
+        var pending: ?*Streamer = null;
+        defer freeStreamers(&pending);
+        const called = blk: {
+            if (!env.parallel) {
+                const out = try a.alloc(Called, builtin.items.len);
+                for (builtin.items, out) |p, *c| c.* = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, finishing, if (use_stream and !finishing) .{ .history = history, .pending = &pending } else null);
+                break :blk out;
+            }
+            break :blk try runRound(o, env, turn.conversation, builtin.items, sink, finishing);
+        };
         for (called) |s| {
             var step = s.step;
             step.round = n;
@@ -453,7 +496,238 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     if (env.tenv.prefetch) |p| p.join();
 }
 
-const Seg = struct { text: []const u8, special: bool };
+/// One call's streaming prefill: buffers emitted bytes, tokenizes the stable
+/// prefix, hands it to the driver. Begun lazily on a worker thread at the
+/// first byte; the tool thread only buffers. All buffers are c_allocator
+/// (the worker uses them once the tool thread returns) and freed in `deinit`.
+/// `ids` is everything committed (worker only); `bytes`/`at` track emitted /
+/// committed bytes. On any doubt `bad` is set and the caller rolls back.
+const Streamer = struct {
+    ca: std.mem.Allocator = std.heap.c_allocator,
+    env: Env,
+    pf: Prefiller,
+    ids: std.ArrayList(u32) = .empty,
+    history: []const u32,
+    header: []const Seg,
+    prev: ?*Streamer,
+    lock: std.atomic.Mutex = .unlocked,
+    bytes: std.ArrayList(u8) = .empty,
+    at: usize = 0,
+    err: ?anyerror = null,
+    bad: bool = false,
+    done: bool = false,
+    started: bool = false,
+    refused: bool = false,
+    th: ?std.Thread = null,
+    trailer: []const Seg = &.{.{ .text = "\n<|im_end|>\n", .special = true }},
+
+    fn init(env: Env, history: []const u32, header: []const Seg, prev: ?*Streamer, scratch: std.mem.Allocator) !*Streamer {
+        const s = try scratch.create(Streamer);
+        s.* = .{ .env = env, .pf = env.prefill.?, .history = history, .header = header, .prev = prev };
+        return s;
+    }
+
+    /// Free every c_allocator buffer (never the struct: it lives in the arena).
+    fn deinit(s: *Streamer) void {
+        s.ids.deinit(s.ca);
+        s.bytes.deinit(s.ca);
+    }
+
+    fn take(s: *Streamer) void {
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn put(ctx: *anyopaque, bytes: []const u8) void {
+        const s: *Streamer = @ptrCast(@alignCast(ctx));
+        s.take();
+        defer s.lock.unlock();
+        if (s.bad or s.done or s.refused or s.err != null) return;
+        s.bytes.appendSlice(s.ca, bytes) catch {
+            s.bad = true;
+            return;
+        };
+        if (s.th == null) {
+            s.th = std.Thread.spawn(.{}, work, .{s}) catch null;
+            if (s.th == null) s.bad = true;
+        }
+    }
+
+    fn work(s: *Streamer) void {
+        while (true) {
+            s.take();
+            const bad = s.bad;
+            const done = s.done;
+            const failed = s.err != null;
+            const started = s.started;
+            const has = s.bytes.items.len > 0;
+            s.lock.unlock();
+            if (bad or failed) return;
+            if (!started) {
+                if (has or done) {
+                    s.begin() catch |e| {
+                        s.take();
+                        s.refused = true;
+                        s.err = e;
+                        s.lock.unlock();
+                        return;
+                    };
+                } else {
+                    approvals.sleepMs(1);
+                    continue;
+                }
+            }
+            s.drain() catch |e| {
+                s.take();
+                if (s.err == null) s.err = e;
+                s.lock.unlock();
+                return;
+            };
+            if (done) return;
+            s.take();
+            const more = s.bytes.items.len > s.at;
+            const done2 = s.done;
+            s.lock.unlock();
+            if (!more and !done2) approvals.sleepMs(1);
+        }
+    }
+
+    fn begin(s: *Streamer) !void {
+        const a = s.ca;
+        // chaining: a finished prev already committed its tokens; begin from
+        // those. A rolled-back prev is null (item 4): base is the history.
+        const base: []const u32 = if (s.prev) |p| p.ids.items else s.history;
+        try s.pf.beginNb(a, base, s.header);
+        s.ids.clearRetainingCapacity();
+        try s.ids.appendSlice(a, base);
+        const h = try s.env.tok.encodeSegments(a, s.header);
+        defer a.free(h);
+        try s.ids.appendSlice(a, h);
+        s.take();
+        s.started = true;
+        s.lock.unlock();
+    }
+
+    /// Stable prefix of what has arrived, capped at max_result bytes of the
+    /// text committed so far (never the uncommitted tail: item 3).
+    fn drain(s: *Streamer) !void {
+        while (true) {
+            s.take();
+            if (s.bad or s.err != null) {
+                s.lock.unlock();
+                return;
+            }
+            const snap = try s.ca.dupe(u8, s.bytes.items[s.at..]);
+            const at0 = s.at;
+            s.lock.unlock();
+            defer s.ca.free(snap);
+            const room = s.env.tenv.max_result -| at0;
+            const cap = @min(tool.capBytes(snap, room), snap.len);
+            if (cap == 0) return;
+            const r = try s.env.tok.encodeStable(s.ca, 0, snap[0..cap]);
+            defer s.ca.free(r.ids);
+            if (r.ids.len == 0) return;
+            try s.pf.feed(s.pf.ctx, s.ca, r.ids);
+            try s.ids.appendSlice(s.ca, r.ids);
+            s.take();
+            s.at += r.end;
+            s.lock.unlock();
+        }
+    }
+
+    /// Join the worker (every path). True when a refused begin fed nothing.
+    fn join(s: *Streamer) bool {
+        s.take();
+        s.done = true;
+        s.lock.unlock();
+        if (s.th) |t| t.join();
+        s.th = null;
+        s.take();
+        defer s.lock.unlock();
+        return s.refused and !s.started;
+    }
+
+    fn finish(s: *Streamer, text: []const u8, max_result: usize) void {
+        if (s.join()) return;
+        s.take();
+        const began = s.started;
+        const failed = s.bad or s.err != null;
+        const emitted = s.bytes.items;
+        s.lock.unlock();
+        if (!began) return;
+        if (failed) {
+            s.fail();
+            return;
+        }
+        const cap = tool.capBytes(text, max_result);
+        const shown = text[0..cap];
+        if (!std.mem.startsWith(u8, shown, emitted) or emitted.len > shown.len) {
+            s.fail();
+            return;
+        }
+        s.drain() catch {
+            s.fail();
+            return;
+        };
+        if (s.at < shown.len) {
+            s.feedTail(shown[s.at..]) catch {
+                s.fail();
+                return;
+            };
+        }
+        if (shown.len < text.len) {
+            s.feedTail(text[shown.len..]) catch {
+                s.fail();
+                return;
+            };
+        }
+        s.pf.finish(s.pf.ctx, s.ca, s.trailer) catch {
+            s.fail();
+            return;
+        };
+        const tr = s.env.tok.encodeSegments(s.ca, s.trailer) catch {
+            s.fail();
+            return;
+        };
+        defer s.ca.free(tr);
+        s.ids.appendSlice(s.ca, tr) catch {};
+    }
+
+    fn isBad(s: *Streamer) bool {
+        s.take();
+        defer s.lock.unlock();
+        return s.bad or (s.err != null and s.started);
+    }
+
+    fn fail(s: *Streamer) void {
+        s.take();
+        s.bad = true;
+        s.lock.unlock();
+    }
+
+    fn feedTail(s: *Streamer, chunk: []const u8) !void {
+        const tail = try s.env.tok.encodeOrdinary(s.ca, chunk);
+        defer s.ca.free(tail);
+        try s.pf.feed(s.pf.ctx, s.ca, tail);
+        try s.ids.appendSlice(s.ca, tail);
+        s.take();
+        s.at += chunk.len;
+        s.lock.unlock();
+    }
+};
+
+fn freeStreamers(pending: *?*Streamer) void {
+    var cur = pending.*;
+    while (cur) |s| {
+        const prev = s.prev;
+        s.deinit();
+        cur = prev;
+    }
+    pending.* = null;
+}
+
+const StreamCtx = struct { history: []const u32, pending: *?*Streamer };
+
+pub const Seg = struct { text: []const u8, special: bool };
 
 /// `name` is among the turn's tools (OpenAI {function:{name}}, or Anthropic/Responses
 /// with a top-level name); no list: every built-in.
@@ -697,10 +971,10 @@ fn cancelledStep(o: *Outcome, sink: Sink, name: []const u8, arguments: []const u
 }
 
 pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink) !Called {
-    return callOneFlag(o, env, conversation, name, arguments, ask, sink, false);
+    return callOneFlag(o, env, conversation, name, arguments, ask, sink, false, null);
 }
 
-fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink, cancelled_flag: bool) !Called {
+fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink, cancelled_flag: bool, stream: ?StreamCtx) !Called {
     if (cancelled_flag) return cancelledStep(o, sink, name, arguments);
     const a = o.arena.allocator();
     const t = env.reg.find(name) orelse return error.NoSuchTool;
@@ -741,9 +1015,37 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
         ctx.progress = Prog.progress;
         ctx.progress_ctx = &prog;
     }
+    // Streaming (serial path only, caller-gated): created here, begun lazily
+    // on the worker at the first emitted byte. A warm-shell run_code emits
+    // nothing, so it never starts a stream; ctx.warm also forbids one.
+    var streamer: ?*Streamer = null;
+    if (env.prefill != null and stream != null and !ctx.warm) {
+        const sc = stream.?;
+        const pp: *?*Streamer = sc.pending;
+        const first = pp.* == null;
+        const header2 = [_]Seg{ .{ .text = "<|im_end|>\n", .special = true }, .{ .text = "<|im_start|>tool\n", .special = true } };
+        const header1 = [_]Seg{.{ .text = "<|im_start|>tool\n", .special = true }};
+        const header: []const Seg = if (first) &header2 else &header1;
+        // after a rollback pp.* is null again: base is the step history (item 4)
+        const base = if (pp.*) |p| p.ids.items else sc.history;
+        if (Streamer.init(env, base, header, pp.*, a) catch null) |s| {
+            streamer = s;
+            ctx.emit = .{ .ctx = s, .f = Streamer.put };
+            pp.* = s;
+        }
+    }
+    // the grow ticket's slot is free while the tool runs (item 6)
+    if (env.prefill) |pf| if (pf.release_for_tool) |rel| rel(pf.ctx);
     const raw: tool.Result = t.call(t, &ctx, obj) catch |e| .{ .ok = false, .text = try std.fmt.allocPrint(a, "error: {s}", .{@errorName(e)}), .summary = @errorName(e) };
     const res = try tool.intoTurn(&o.cites, a, raw); // one number per page across the turn
     const text = try tool.clip(a, res.text, env.tenv.max_result);
+    if (streamer) |s| {
+        s.finish(text, env.tenv.max_result);
+        if (s.isBad()) {
+            env.prefill.?.rollback(env.prefill.?.ctx);
+            if (stream) |sc| sc.pending.* = null; // next call re-bases on history
+        }
+    }
     step.ok = res.ok;
     step.summary = res.summary;
     step.ms = nowMs() - t0;

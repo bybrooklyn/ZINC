@@ -108,6 +108,52 @@ pub const Slots = struct {
         return self.pickWith(prompt, images, false);
     }
 
+    /// A free slot's index for streaming prefill: longest-prefix free slot, or a
+    /// never-used one; error.AllBusy when every slot is busy. Never evicts,
+    /// never waits: the caller refuses the stream instead (item 2's release
+    /// pairs with this take in agent.zig's doneHeld).
+    pub fn pickFreeIndex(self: *Slots, prompt: []const u32, images: []const Image) !usize {
+        if (prompt.len == 0) return error.EmptyPrompt;
+        if (prompt.len >= self.settings.max_context) return error.ContextTooLong;
+        if (self.hook) |h| h.enter(h.ctx);
+        errdefer if (self.hook) |h| h.leave(h.ctx);
+        var best: ?usize = null;
+        var best_len: usize = 0;
+        var free: ?usize = null;
+        for (self.sessions, 0..) |*s, i| {
+            if (self.busy[i]) continue;
+            const x = &(s.* orelse {
+                if (free == null) free = i;
+                continue;
+            });
+            const h = prefixLen(x.history.items, prompt);
+            const p = prefixLen(x.snap_tokens.items, prompt);
+            const spans = x.st.spans.items.len;
+            const snap_spans = if (x.snap) |sn| @min(sn.spans_len, spans) else 0;
+            const n = @max(
+                if (h > 0 and imagesMatch(x, images, h, spans)) h else 0,
+                if (p > 0 and imagesMatch(x, images, p, snap_spans)) p else 0,
+            );
+            if (n > best_len) {
+                best_len = n;
+                best = i;
+            }
+        }
+        const i = best orelse free orelse return error.AllBusy;
+        if (self.sessions[i] == null) self.sessions[i] = try self.make();
+        self.clock += 1;
+        self.take();
+        self.busy[i] = true;
+        self.stats[i].used = self.clock;
+        self.lock.unlock();
+        const s = &self.sessions[i].?;
+        const per_token = perConversation(self.model, 1) - perConversation(self.model, 0);
+        const snap_state = if (s.snap == null) stateBytes(s) else 0;
+        self.enforce(i, (prompt.len - best_len) * per_token + snap_state);
+        s.images = images;
+        return i;
+    }
+
     /// pickIndex for a draft (speculative prefill): never evicts, never goes over the
     /// budget or the RAM free, never wakes a paused server (error.NoRoom: skip it).
     pub fn pickSpec(self: *Slots, prompt: []const u32) !usize {

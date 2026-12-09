@@ -36,6 +36,8 @@ pub const Options = struct {
     language: Language,
     code: []const u8,
     limits: Limits = .{},
+    /// Stdout as it arrives (streaming prefill): the tool result's bulk.
+    emit: ?@import("tool.zig").Ctx.Emit = null,
 };
 
 pub const Result = struct {
@@ -158,7 +160,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Options) !Result {
     errdefer err.deinit(a);
     var truncated = false;
     var quota_hit = false;
-    const timed_out = pump(a, io, &child, &out, &err, &truncated, t0 + o.limits.wall_ms, o.limits.output_bytes, work, o.limits.quota_bytes, used, &quota_hit) catch |e| {
+    const timed_out = pump(a, io, &child, &out, &err, &truncated, t0 + o.limits.wall_ms, o.limits.output_bytes, work, o.limits.quota_bytes, used, &quota_hit, o.emit) catch |e| {
         child.kill(io);
         return e;
     };
@@ -281,7 +283,7 @@ pub fn bwrapArgv(ar: std.mem.Allocator, bwrap: []const u8, work: []const u8, fil
 /// Re-measures the workspace every 50 ms; past quota AND grown since the run started, kills the child
 /// (quota_hit). A run that starts over quota already has RLIMIT_FSIZE 0 (no writes), so it may still
 /// delete: killing it at the first check made deleting racy (2026-12-09 flake).
-fn pump(a: std.mem.Allocator, io: std.Io, child: *std.process.Child, out: *std.ArrayList(u8), err: *std.ArrayList(u8), truncated: *bool, deadline: i64, cap: usize, work: []const u8, quota: u64, start_used: u64, quota_hit: *bool) !bool {
+fn pump(a: std.mem.Allocator, io: std.Io, child: *std.process.Child, out: *std.ArrayList(u8), err: *std.ArrayList(u8), truncated: *bool, deadline: i64, cap: usize, work: []const u8, quota: u64, start_used: u64, quota_hit: *bool, emit: ?@import("tool.zig").Ctx.Emit) !bool {
     if (win) return true; // no pidfd, no poll on pipes; the sandbox never runs here
     const pid = @as(libc.pid_t, @intCast(child.id.?));
     const rc = linux.pidfd_open(pid, 0);
@@ -317,13 +319,14 @@ fn pump(a: std.mem.Allocator, io: std.Io, child: *std.process.Child, out: *std.A
                 }
             }
         }
-        for (fds[0..2], [2]*std.ArrayList(u8){ out, err }) |*p, list| {
+        for (fds[0..2], [2]*std.ArrayList(u8){ out, err }, 0..) |*p, list, idx| {
             if (p.fd < 0 or p.revents == 0) continue;
             const n = libc.read(p.fd, &buf, buf.len);
             if (n <= 0) {
                 p.fd = -1;
                 continue;
             }
+            if (idx == 0) if (emit) |e| e.put(buf[0..@intCast(n)]); // stdout as it lands
             const room = cap - @min(cap, list.items.len);
             const k = @min(room, @as(usize, @intCast(n)));
             try list.appendSlice(a, buf[0..k]);

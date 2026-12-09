@@ -69,6 +69,24 @@ pub const Ctx = struct {
     progress_ctx: ?*anyopaque = null,
     /// Harness turn: warm shells may serve run_code. False (API): one-shot only.
     harness_warm: bool = false,
+    /// Partial output, in model-text order, as it arrives (streamed prefill):
+    /// the loop prefills its stable token prefix while the tool runs. Null: no sink.
+    emit: ?Emit = null,
+    /// The run_code half of this call came from a warm shell (its output did
+    /// not stream): the loop must not begin a stream for it.
+    warm: bool = false,
+
+    pub const Emit = struct {
+        ctx: *anyopaque,
+        f: *const fn (ctx: *anyopaque, bytes: []const u8) void,
+        pub fn put(e: Emit, bytes: []const u8) void {
+            e.f(e.ctx, bytes);
+        }
+    };
+
+    pub fn send(c: *Ctx, bytes: []const u8) void {
+        if (c.emit) |e| e.put(bytes);
+    }
 
     /// This call's own numbering, from first_source (one number per page within the call).
     pub fn table(c: *Ctx) *Cites {
@@ -187,6 +205,14 @@ pub fn clip(arena: std.mem.Allocator, s: []const u8, max: usize) ![]const u8 {
     var n = max;
     while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
     return std.fmt.allocPrint(arena, "{s}\n[... cut: {d} of {d} bytes shown]", .{ s[0..n], n, s.len });
+}
+
+/// How many bytes of `s` stay under the clip cap, before the cut note exists
+/// (streamed prefill: bytes past the cap never reach the model).
+pub fn capBytes(s: []const u8, max: usize) usize {
+    var n = @min(s.len, max);
+    while (n > 0 and n < s.len and (s[n] & 0xC0) == 0x80) n -= 1;
+    return n;
 }
 
 pub fn str(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {

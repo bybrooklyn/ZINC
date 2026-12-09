@@ -13,6 +13,7 @@ const sampler = @import("../tok/sampler.zig");
 const ttft = @import("../engine/ttft.zig");
 const Slots = @import("slots.zig").Slots;
 const lane = @import("lane.zig");
+const Snapshot = @import("../engine/snapshot.zig").Snapshot;
 const decode = @import("decode.zig");
 const Drafts = @import("drafts.zig").Drafts;
 const Ticket = lane.Ticket;
@@ -285,6 +286,8 @@ pub const Scheduler = struct {
         // a stop (sys/shutdown.zig): every request ends here, its state consistent
         if (shutdown.requested()) for (s.active.items) |t| t.cancel.store(true, .release);
         if (s.preempt.swap(false, .acq_rel)) s.cancelSpecs();
+        s.parkGrows();
+        s.unparkGrows();
         s.admit();
         if (s.realActive()) s.cancelSpecs(); // a real request got in during the draft's chunk
         var i: usize = 0;
@@ -295,9 +298,10 @@ pub const Scheduler = struct {
         var pre: ?*Ticket = null;
         var decoding: usize = 0;
         for (s.active.items) |t| {
-            if (t.fed < t.prompt.len) {
+            if (t.parkedGrow()) continue; // slot released for the tool run (item 6)
+            if (t.fed < t.prompt.len or (t.grow_mode and t.growPending())) {
                 if (pre == null) pre = t;
-            } else decoding += 1;
+            } else if (!t.grow_mode or t.ended) decoding += 1;
         }
         const t0 = now(s.io);
         if (pre != null and (decoding == 0 or s.owed <= 0)) {
@@ -433,9 +437,26 @@ pub const Scheduler = struct {
         t.restore_ns = ss.restore_ns;
         t.budget = @min(t.max_tokens, ss.max_context - t.prompt.len);
         t.t0 = now(s.io);
+        if (t.grow_mode) { // streaming prefill: own the prompt, stash the reused end state
+            try t.owned.appendSlice(s.gpa, t.prompt);
+            errdefer t.owned.deinit(s.gpa);
+            t.prompt = t.owned.items;
+            const sn = try s.gpa.create(Snapshot);
+            var inited = false;
+            errdefer {
+                if (inited) sn.deinit();
+                s.gpa.destroy(sn);
+            }
+            sn.* = try Snapshot.init(s.gpa, &ss.st);
+            inited = true;
+            try sn.save(&ss.st);
+            t.stash = sn;
+            t.stash_img_n = ss.img_hashes.items.len;
+        }
         try s.active.append(s.gpa, t);
         const mk = ss.marks(t.prompt, t.fed, part);
         if (mk[2] > 0) s.marks.put(s.gpa, t, mk) catch {};
+        t.admitted.store(true, .release);
     }
 
     /// Where prompt parts from every slot's conversation (its own included).
@@ -457,12 +478,27 @@ pub const Scheduler = struct {
     /// prefill's own chunks (pings and cancel checks after each).
     fn prefillChunk(s: *Scheduler, t: *Ticket, alone: bool) void {
         const ss = s.sessionOf(t.slot);
+        // streaming prefill: take whatever grew, under the ticket's lock
+        var grow_done = false;
+        if (t.grow_mode) {
+            t.take();
+            if (t.grow.items.len > 0) {
+                t.owned.appendSlice(s.gpa, t.grow.items) catch |e| {
+                    t.lock.unlock();
+                    return s.fail(t, e);
+                };
+                t.grow.clearRetainingCapacity();
+                t.prompt = t.owned.items;
+            }
+            grow_done = t.grow_done;
+            t.lock.unlock();
+        }
         // alone: 4096-token chunks fit; a draft's are small, so a real request cuts in soon
         const per = if (alone and !t.spec) 8 * @max(1, ss.st.prefill_chunk) else @max(1, s.opts.chunk);
         var end = @min(t.prompt.len, t.fed + per);
         const mk = s.nextMark(t);
         if (mk > t.fed and mk < end) end = mk;
-        const last = end == t.prompt.len;
+        const last = end == t.prompt.len and (!t.grow_mode or grow_done);
         if (s.bd) |*b| b.quiesce() catch |e| return s.fail(t, e);
         const pos0 = ss.st.pos;
         ss.st.chunk_hook = .{ .ctx = t, .f = chunkDone };
@@ -570,6 +606,145 @@ pub const Scheduler = struct {
         return sampler.verify(s.gpa, row, t.params, draft, t.prng.random());
     }
 
+    // item 6: park a grow ticket while its tool runs. The scheduler thread
+    // keeps fed prompt state consistent (history to t.fed) before releasing
+    // the slot; the streamer keeps appending to t.grow meanwhile.
+    pub fn releaseGrow(s: *Scheduler, t: *Ticket) void {
+        t.take();
+        if (t.parked) {
+            t.lock.unlock();
+            return;
+        }
+        t.parked = true;
+        t.lock.unlock();
+        // park on the scheduler thread's next pass: wait until tick parked it
+        // (it is quick), so the slot is free before the tool even starts.
+        const io = s.io;
+        var spins: u32 = 0;
+        while (!s.isParked(t)) {
+            if (t.done) return;
+            spins += 1;
+            if (spins > 5000) return; // ~2.5 s: fall back to holding the slot
+            std.Io.sleep(io, .fromMicroseconds(500), .awake) catch return;
+        }
+    }
+
+    fn isParked(s: *Scheduler, t: *Ticket) bool {
+        _ = s;
+        t.take();
+        defer t.lock.unlock();
+        return t.parked and t.slot_released;
+    }
+
+    /// Re-admit a parked grow ticket (its fed prefix is preserved); blocks
+    /// until a slot is free, as admission normally would.
+    pub fn reacquireGrow(s: *Scheduler, t: *Ticket) !void {
+        t.take();
+        t.want_back = true;
+        t.lock.unlock();
+        const io = s.io;
+        while (true) {
+            t.take();
+            const is_done = t.done;
+            const back = t.parked and !t.slot_released;
+            const err = t.err;
+            t.lock.unlock();
+            if (is_done) return err orelse error.StreamRefused;
+            if (back) return;
+            std.Io.sleep(io, .fromMicroseconds(500), .awake) catch return error.StreamRefused;
+        }
+    }
+
+    /// Scheduler thread: park every grow ticket the tool is about to run
+    /// (want_back false, parked true) and release its slot (item 6).
+    fn parkGrows(s: *Scheduler) void {
+        for (s.active.items) |t| {
+            if (!t.grow_mode) continue;
+            t.take();
+            const want = t.parked and !t.want_back and !t.slot_released;
+            t.lock.unlock();
+            if (!want) continue;
+            const ss = s.sessionOf(t.slot);
+            if (!t.ended and t.fed > t.start) {
+                // keep the fed prefix: history to t.fed, spans trimmed (as finish)
+                var n: usize = 0;
+                while (n < ss.st.spans.items.len and ss.st.spans.items[n].start < ss.st.pos) n += 1;
+                ss.st.truncateSpans(n);
+                ss.img_hashes.shrinkRetainingCapacity(@min(n, ss.img_hashes.items.len));
+                ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
+            }
+            if (t.rd) |r| r.deinit(s.gpa);
+            t.rd = null;
+            if (s.marks.fetchRemove(t) != null) {}
+            const slot = t.slot;
+            t.take();
+            t.slot_released = true;
+            t.lock.unlock();
+            s.slots.release(slot);
+        }
+    }
+
+    /// Scheduler thread: re-admit parked grow tickets that want back, on a
+    /// slot holding their fed prefix if one is free (else any free slot:
+    /// the fed prefix travels in `owned`, so begin redoes reuse + redrives
+    /// `fed` from t.start over the new slot's state via the stash).
+    fn unparkGrows(s: *Scheduler) void {
+        var i: usize = 0;
+        while (i < s.active.items.len) {
+            const t = s.active.items[i];
+            t.take();
+            const want = t.parked and t.want_back and t.slot_released;
+            t.lock.unlock();
+            if (!want) {
+                i += 1;
+                continue;
+            }
+            const slot = s.slots.pickIndex(t.prompt, t.images) catch {
+                if (t.cancel.load(.acquire)) {
+                    s.finish(t);
+                    continue; // active shrank
+                }
+                i += 1;
+                continue;
+            };
+            _ = s.active.orderedRemove(i);
+            s.beginParked(t, slot) catch |e| {
+                s.slots.release(slot);
+                s.done(t, e);
+            };
+        }
+    }
+
+    fn beginParked(s: *Scheduler, t: *Ticket, slot: usize) !void {
+        const ss = s.sessionOf(slot);
+        ss.st.dev = null;
+        ss.prefixes = &s.cache;
+        ss.images = t.images;
+        defer ss.images = &.{};
+        const part = s.near(t.prompt);
+        const r = try ss.reuse(t.prompt);
+        if (t.fed > r.start) {
+            // the parked prefix was fed on the old slot: on this slot, refed
+            // from the reused end is handled by prefillChunk (t.fed reset)
+            t.fed = r.start;
+        }
+        try ss.room(t.prompt.len, t.max_tokens);
+        const opts = s.drafts.options(slot, ss);
+        const stream_fed = if (opts) |o| o.drafter.accept != null else false;
+        t.rd = try decode.Round.init(s.gpa, s.model, opts, stream_fed);
+        t.slot = slot;
+        t.start = r.start;
+        t.reused = r.start;
+        t.take();
+        t.parked = false;
+        t.want_back = false;
+        t.slot_released = false;
+        t.lock.unlock();
+        try s.active.append(s.gpa, t);
+        const mk = ss.marks(t.prompt, t.fed, part);
+        if (mk[2] > 0) s.marks.put(s.gpa, t, mk) catch {};
+    }
+
     /// End t's request (normally or cancelled): its state stays consistent for the next turn.
     pub fn finish(s: *Scheduler, t: *Ticket) void {
         const ss = s.sessionOf(t.slot);
@@ -579,11 +754,17 @@ pub const Scheduler = struct {
         // a prompt cut short keeps the chunks done, so a retry resumes; images not reached
         // go in again with it (as Session)
         if (!t.ended) {
-            var n: usize = 0;
-            while (n < ss.st.spans.items.len and ss.st.spans.items[n].start < ss.st.pos) n += 1;
-            ss.st.truncateSpans(n);
-            ss.img_hashes.shrinkRetainingCapacity(@min(n, ss.img_hashes.items.len));
-            if (t.fed > t.start) ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
+            if (t.rollback) { // a streamed prefill the text did not extend: undo it whole
+                if (t.stash) |sn| sn.restore(&ss.st) catch ss.forget();
+                ss.history.shrinkRetainingCapacity(@min(t.start, ss.history.items.len));
+                ss.img_hashes.shrinkRetainingCapacity(@min(t.stash_img_n, ss.img_hashes.items.len));
+            } else {
+                var n: usize = 0;
+                while (n < ss.st.spans.items.len and ss.st.spans.items[n].start < ss.st.pos) n += 1;
+                ss.st.truncateSpans(n);
+                ss.img_hashes.shrinkRetainingCapacity(@min(n, ss.img_hashes.items.len));
+                if (t.fed > t.start) ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
+            }
         }
         if (t.spec) {
             if (t.ended) s.spec_runs += 1 else s.spec_cut += 1;
@@ -614,7 +795,17 @@ pub const Scheduler = struct {
         if (t.rd) |r| r.deinit(s.gpa);
         t.rd = null;
         t.watch.deinit(s.gpa);
-        s.slots.release(t.slot);
+        if (t.grow_mode) {
+            if (t.stash) |sn| {
+                sn.deinit();
+                s.gpa.destroy(sn);
+                t.stash = null;
+            }
+            t.grow.deinit(s.gpa);
+            t.owned.deinit(s.gpa);
+        }
+        if (!t.slot_released) s.slots.release(t.slot); // parked: already free (item 6)
+        t.slot_released = false;
     }
 
     /// The last touch of t: its connection may free it once done is set. A refusal keeps

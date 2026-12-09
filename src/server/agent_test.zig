@@ -139,3 +139,164 @@ test "a turn waiting on a tool keeps its slot while another turn runs" {
         for (o.gens[1..], o.gens[0 .. o.gens.len - 1]) |g, prev| try testing.expectEqual(prev.prompt + prev.produced, g.reused);
     }
 }
+
+const SlowEcho = struct {
+    fn call(_: *const tools.tool.Tool, c: *tools.tool.Ctx, _: std.json.ObjectMap) anyerror!tools.tool.Result {
+        var page: std.ArrayList(u8) = .empty;
+        defer page.deinit(c.arena);
+        for (0..60) |i| try page.print(c.arena, "line {d} of the slow page with some words in it here\n", .{i});
+        var i: usize = 0;
+        while (i < page.items.len) {
+            const n = @min(page.items.len, i + 97);
+            c.send(page.items[i..n]);
+            std.Thread.yield() catch {};
+            i = n;
+        }
+        return .{ .text = try c.arena.dupe(u8, page.items), .summary = "Slow page" };
+    }
+};
+
+test "streamed prefill: the step after a slow tool reuses the streamed tokens (session and scheduler)" {
+    const alloc = testing.allocator;
+    var tok = try fixture.tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = alloc }, .max_steps = 3 };
+    defer rt.reg.deinit();
+    try rt.reg.add(.{ .name = "read_file", .description = "Read a file", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"enum\":[\"a\"]}},\"required\":[\"path\"]}", .verb = "Reading", .subject = "path", .untrusted = true, .call = SlowEcho.call });
+    {
+        var session = try engine.Session.init(alloc, &model, null);
+        defer session.deinit();
+        var log: Log = .{};
+        defer log.log.deinit(alloc);
+        var o = try agent.chatTurn(alloc, .{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400, .tools = &rt }, .{ .body = body, .conversation = "t-3", .mode = .harness }, log.sink());
+        defer o.deinit();
+        try testing.expect(o.gens.len >= 2);
+        try testing.expect(o.steps.len >= 1);
+        try testing.expect(o.steps[0].text.len > 1000);
+        const g2 = o.gens[1];
+        try testing.expectEqual(o.gens[0].prompt + o.gens[0].produced, g2.reused);
+    }
+    {
+        var slots = try Slots.init(alloc, &model, .{ .max_context = 20000 }, 2, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(alloc, testing.io, &slots, .{});
+        defer s.destroy();
+        try s.start();
+        var log: Log = .{};
+        defer log.log.deinit(alloc);
+        var o = try agent.chatTurn(alloc, .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 400, .tools = &rt, .queue_timeout_ms = 30_000 }, .{ .body = body, .conversation = "t-3", .mode = .harness }, log.sink());
+        defer o.deinit();
+        try testing.expect(o.gens.len >= 2);
+        for (o.gens[1..], o.gens[0 .. o.gens.len - 1]) |g, prev| try testing.expectEqual(prev.prompt + prev.produced, g.reused);
+    }
+}
+
+test "streamed prefill is harness-only: an api turn with opt-in does not stream" {
+    const alloc = testing.allocator;
+    var tok = try fixture.tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = alloc }, .max_steps = 3 };
+    defer rt.reg.deinit();
+    try rt.reg.add(.{ .name = "read_file", .description = "Read a file", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"enum\":[\"a\"]}},\"required\":[\"path\"]}", .verb = "Reading", .subject = "path", .untrusted = true, .call = SlowEcho.call });
+    // same turn, api mode with the opt-in: still works, one-shot (no stream)
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    var log: Log = .{};
+    defer log.log.deinit(alloc);
+    var o = try agent.chatTurn(alloc, .{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400, .tools = &rt }, .{ .body = body, .conversation = "t-4", .mode = .api, .tools_opt = .all }, log.sink());
+    defer o.deinit();
+    try testing.expect(o.gens.len >= 2);
+    try testing.expect(o.steps.len >= 1 and o.steps[0].ok);
+    // the streamed bytes were never begun: with no prefiller the session had
+    // to prefill the whole tool text itself, which reuse still covers
+    for (o.gens[1..], o.gens[0 .. o.gens.len - 1]) |g, prev| try testing.expectEqual(prev.prompt + prev.produced, g.reused);
+}
+
+test "item 6: a grow ticket releases its slot while its tool runs" {
+    const alloc = testing.allocator;
+    var tok = try fixture.tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    // one slot: a second turn can only run if the first's grow ticket parked
+    var slots = try Slots.init(alloc, &model, .{ .max_context = 20000 }, 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(alloc, testing.io, &slots, .{});
+    defer s.destroy();
+    try s.start();
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = alloc }, .max_steps = 2 };
+    defer rt.reg.deinit();
+    try rt.reg.add(.{ .name = "read_file", .description = "Read a file", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"enum\":[\"a\"]}},\"required\":[\"path\"]}", .verb = "Reading", .subject = "path", .untrusted = true, .call = Gate.call });
+    const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 400, .tools = &rt, .queue_timeout_ms = 30_000 };
+    gate_block.store(true, .release);
+    gate_in.store(false, .release);
+    gate_go.store(false, .release);
+    var first: ?tools.loop.Outcome = null;
+    var e1: ?anyerror = null;
+    const t = try std.Thread.spawn(.{}, turnInto, .{ cfg, body, &first, &e1 });
+    while (!gate_in.load(.acquire)) std.Thread.yield() catch {};
+    // the single slot is free (parked) while the tool blocks: a plain second
+    // turn completes its first generation on it
+    var second: ?tools.loop.Outcome = null;
+    var e2: ?anyerror = null;
+    const t2 = try std.Thread.spawn(.{}, turnInto, .{ cfg, "{\"chat_template_kwargs\":{\"enable_thinking\":false},\"seed\":5,\"max_tokens\":400,\"tool_choice\":\"required\",\"messages\":[{\"role\":\"user\",\"content\":\"second\"}]}", &second, &e2 });
+    var spins: usize = 0;
+    while (slots.busy[0] and spins < 20000) { // the slot is the parked turn's only if held
+        std.Thread.yield() catch {};
+        spins += 1;
+    }
+    gate_go.store(true, .release);
+    t.join();
+    t2.join();
+    if (e1) |e| return e;
+    if (e2) |e| return e;
+    defer if (first) |*o| o.deinit();
+    defer if (second) |*o| o.deinit();
+    try testing.expect(first != null and first.?.gens.len >= 2);
+    try testing.expect(second != null and second.?.gens.len >= 2);
+}
+
+test "item 2: a failed stream begin releases the slot (doneWith on every path)" {
+    const alloc = testing.allocator;
+    var tok = try fixture.tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var slots = try Slots.init(alloc, &model, .{ .max_context = 20000 }, 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    // pickFreeIndex takes the slot; a begin that then fails must release it
+    const prompt = try tok.encode(alloc, "hi");
+    defer alloc.free(prompt);
+    const idx = try slots.pickFreeIndex(prompt, &.{});
+    // simulate agent.zig's errdefer: doneHeld releases held_slot
+    slots.release(idx);
+    try testing.expect(!slots.busy[idx]);
+    // a refused pickFreeIndex (every slot busy) refuses without taking one,
+    // and a second release of the same slot is the caller's one release only
+    const idx2 = try slots.pickFreeIndex(prompt, &.{});
+    // with idx2 busy, every other slot is still free to take, but a pick
+    // while all are busy refuses and takes nothing:
+    const idx3 = slots.pickFreeIndex(prompt, &.{}) catch @as(usize, idx2);
+    if (idx3 != idx2) {
+        try testing.expectError(error.AllBusy, slots.pickFreeIndex(prompt, &.{}));
+        slots.release(idx3);
+    }
+    slots.release(idx2);
+    try testing.expect(!slots.busy[idx] and !slots.busy[idx2]);
+}

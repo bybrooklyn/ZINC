@@ -239,6 +239,39 @@ pub const Tokenizer = struct {
         return out.toOwnedSlice(alloc);
     }
 
+    /// Ordinary text only (no special tokens), as one segment: the tokenization a
+    /// streamed tool result's tail gets, and must match `encodeSegments` with a
+    /// single non-special segment.
+    pub fn encodeOrdinary(self: *const Tokenizer, alloc: std.mem.Allocator, text: []const u8) ![]u32 {
+        var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(alloc);
+        try self.encodeChunk(alloc, text, &out);
+        return out.toOwnedSlice(alloc);
+    }
+
+    /// The longest prefix of `text[from..]` no continuation can change, as tokens and
+    /// the byte end they cover. Ordinary text tokenizes piece by piece (BPE never
+    /// crosses a piece), so a piece's tokens are final once its end is forced by the
+    /// byte after it; a piece reaching the end of `text` may still grow and stays
+    /// uncommitted, as does everything after it. The caller appends more text and
+    /// calls again with `from` at the returned end. Special tokens are never
+    /// recognised here (the segment is ordinary, as in `encodeSegments`).
+    pub fn encodeStable(self: *const Tokenizer, alloc: std.mem.Allocator, from: usize, text: []const u8) !struct { ids: []u32, end: usize } {
+        var end = from;
+        var i = from;
+        while (i + 1 < text.len) {
+            const e = pretok.pieceEnd(text, i);
+            if (e <= i or e >= text.len) break; // the last piece may grow with more text
+            end = e;
+            i = e;
+        }
+        if (end == from) return .{ .ids = &.{}, .end = from };
+        var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(alloc);
+        try self.encodeChunk(alloc, text[from..end], &out);
+        return .{ .ids = try out.toOwnedSlice(alloc), .end = end };
+    }
+
     /// Ordinary text: split into pieces, then BPE inside each piece.
     fn encodeChunk(self: *const Tokenizer, alloc: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
         var i: usize = 0;
@@ -541,6 +574,40 @@ test "heap BPE agrees with the quadratic reference" {
             std.debug.print("mismatch on {s}\n", .{text.items});
             return e;
         };
+    }
+}
+
+test "encodeStable: every committed token is a prefix of the one-shot tokenization" {
+    const testing = std.testing;
+    const alloc = std.testing.allocator;
+    var tok = try Tokenizer.init(alloc, &.{ "a", "b", "c", " ", "\n", "ab", "abc", "bc", "Ġa", "Ċ" }, &.{ .{ 0, 1, 6 }, .{ 6, 2, 7 }, .{ 3, 0, 8 } }, &.{});
+    defer tok.deinit();
+    const texts = [_][]const u8{
+        "abcabcab abc\nabc a",
+        "aaaa bbbb\n\ncccc aaaa",
+        "don't stop believin' hold on",
+        "123 4567\n89 0 abcabc",
+        "a b c a b c connecting words here",
+    };
+    for (texts) |text| {
+        const full = try tok.encodeOrdinary(alloc, text);
+        defer alloc.free(full);
+        var from: usize = 0;
+        var committed: std.ArrayList(u32) = .empty;
+        defer committed.deinit(alloc);
+        var cut: usize = 0;
+        while (cut < text.len) : (cut += 7) {
+            const n = @min(text.len, cut + 7);
+            const r = try tok.encodeStable(alloc, from, text[0..n]);
+            defer alloc.free(r.ids);
+            try committed.appendSlice(alloc, r.ids);
+            from = r.end;
+            try testing.expect(std.mem.startsWith(u32, full, committed.items));
+        }
+        const tail = try tok.encodeOrdinary(alloc, text[from..]);
+        defer alloc.free(tail);
+        try committed.appendSlice(alloc, tail);
+        try testing.expectEqualSlices(u32, full, committed.items); // the tail at the end joins up
     }
 }
 

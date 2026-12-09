@@ -52,6 +52,37 @@ pub const Ticket = struct {
     next: u32 = 0, // the pending token (handed over, not yet fed)
     rd: ?*@import("decode.zig").Round = null, // its decode buffers
     t0: u64 = 0,
+    // streaming prefill (tools/loop.zig): the prompt grows while it prefills; the
+    // connection thread appends token chunks to `grow` (under lock) and sets
+    // `grow_done` with the last; `owned` is the scheduler's copy of the prompt.
+    grow_mode: bool = false,
+    grow_done: bool = false,
+    grow: std.ArrayList(u32) = .empty,
+    owned: std.ArrayList(u32) = .empty,
+    admitted: std.atomic.Value(bool) = .init(false), // begin() ran (the grower may feed)
+    rollback: bool = false, // finish(): restore the stash, keep no fed tokens
+    stash: ?*@import("../engine/snapshot.zig").Snapshot = null,
+    stash_img_n: usize = 0, // img_hashes length at begin (rollback restores it)
+    // item 6: while the tool runs the grow ticket parks: its slot is released
+    // and it leaves `active`, so other turns use the slot. The streamer feeds
+    // into `grow`; reacquireGrow re-admits it (possibly another slot, since
+    // the parked fed prefix is preserved in `owned`/`prompt` and `fed`).
+    parked: bool = false, // under lock
+    want_back: bool = false, // under lock: reacquire was asked for
+    slot_released: bool = false, // under lock: the slot is free (parked)
+
+    pub fn parkedGrow(t: *Ticket) bool {
+        t.take();
+        defer t.lock.unlock();
+        return t.parked;
+    }
+
+    /// Tokens waiting in `grow` (streaming prefill).
+    pub fn growPending(t: *Ticket) bool {
+        t.take();
+        defer t.lock.unlock();
+        return t.grow.items.len > 0;
+    }
 
     pub fn take(t: *Ticket) void {
         while (!t.lock.tryLock()) std.atomic.spinLoopHint();
