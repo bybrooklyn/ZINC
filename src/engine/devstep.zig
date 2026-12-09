@@ -56,6 +56,7 @@ pub const Dev = struct {
     normed: Ptr,
     rank: Ptr,
     gate: Ptr,
+    fuse_hc: bool = true, // k_hc_up_mix in pre (off while taps read d.gate)
     inj: Ptr,
     raw: Ptr,
     qkv: Ptr,
@@ -503,6 +504,7 @@ pub const Dev = struct {
         var rank = d.rank;
         var nr: u32 = @intCast(c.hc_lowrank);
         var inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(hc));
+        if (d.fuse_hc and !no_fuse and H % 64 == 0 and try d.gpu.hcUpMix(h.up, d.rank, d.normed, d.xl, hc, inv_hc)) return;
         if (try d.gpu.slotFor(d.rank, nr)) |sl| {
             var xq = sl.xq;
             var xs = sl.xs;
@@ -733,6 +735,7 @@ pub const Dev = struct {
     /// graphs in banks d.bank and d.bank + 1.
     pub fn stepFused(d: *Dev, model: *const Model, st: *State, token: u32, want_logits: bool, output: anytype, fuse: ?Fuse) !?[]const f32 {
         const c = &model.cfg;
+        d.fuse_hc = st.taps == null;
         const H = c.hidden_size;
         const E = c.num_experts;
         const gpu = d.gpu;

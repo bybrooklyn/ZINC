@@ -132,6 +132,8 @@ pub const Gpu = struct {
     bf_tc: bool = false,
     xslots: [8]XSlot = undefined,
     n_xslots: usize = 0,
+    hcum: ?hal.Func = null, // k_hc_up_mix (CUDA's mv_spec only); hcum_off: not in this module
+    hcum_off: bool = false,
     k8: ?[3]hal.Func = null, // k_quant_x, mv_warp_q8q8, mv_block_q8q8 (looked up once)
     k_skinny: [5][2]?hal.Func = @splat(@splat(null)), // [SkinnyFmt][warp]
     params: std.AutoHashMapUnmanaged(hal.Func, Params) = .empty, // sizes for graph records
@@ -1101,6 +1103,35 @@ pub const Gpu = struct {
         const w = self.findHit(m) orelse return error.NotResident;
         if (prof.on) prof.shape(m.rows, m.cols);
         return self.mvHit(w, m.enc, m.rows, m.cols, x, y);
+    }
+
+    /// k_rank_act_q, the hyper-connection's up matvec and k_mix_q in one launch (rank: the
+    /// down projection's floats, out: the mixed input with its int8 slot), bit for bit what
+    /// they give apart. False: this shape or backend has no such kernel; run them apart.
+    pub fn hcUpMix(self: *Gpu, up: Mat, rank: hal.DevPtr, normed: hal.DevPtr, out: hal.DevPtr, hc: usize, inv_hc: f32) !bool {
+        if (hal.metal or hal.vulkan() or self.hcum_off or !self.act8 or hc != 4 or up.cols != 256 or up.rows % (4 * 64) != 0) return false;
+        const w = self.findHit(up) orelse return false;
+        if (!w.q8 or w.fact or w.gl != 6) return false;
+        const H = up.rows / 4;
+        const pk = (try self.specFor(.q8q8, up.rows, 256)) orelse return false;
+        if (pk.t != 16) return false; // (its sums are T = 16's)
+        const sl = (try self.slotFor(out, H)) orelse return false;
+        if (self.hcum == null) self.hcum = self.func("k_hc_up_mix") catch {
+            self.hcum_off = true;
+            return false;
+        };
+        if (prof.on) prof.shape(up.rows, up.cols);
+        var pw = w.dev;
+        var pr = rank;
+        var pn = normed;
+        var po = out;
+        var pq = sl.xq;
+        var ps = sl.xs;
+        var hh: u32 = @intCast(H);
+        var iv = inv_hc;
+        var params = [_]?*anyopaque{ &pw, &pr, &pn, &po, &pq, &ps, &hh, &iv };
+        try self.launch(self.hcum.?, .{ @intCast(H / 64), 1, 1 }, .{ 1024, 1, 1 }, 0, &params);
+        return true;
     }
 
     fn mvHit(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {

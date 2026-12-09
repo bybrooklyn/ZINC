@@ -1216,6 +1216,67 @@ extern "C" __global__ void k_mix_q(const float *normed, const float *gate, float
     put64q(out, xq, xs, g * 64, lane, s0 / hc, s1 / hc);
 }
 
+// k_rank_act_q, mvs_q8q8_256_16 (the up projection, rank 256 -> 4 streams of H) and k_mix_q in one
+// launch (hc = 4). Block g owns outputs 64g..64g+63 of every stream: rows k * H + 64g + 0..63,
+// 16 threads a row, so the sums are mvs_q8q8_256_16's and the outputs k_mix_q's, bit for bit.
+extern "C" __global__ void __launch_bounds__(1024) k_hc_up_mix(const unsigned char *w, const float *r, const float *normed, float *out,
+                                                               signed char *xq, float *xs, unsigned H, float inv_hc) {
+    __shared__ __align__(16) signed char sq[256];
+    __shared__ float ss[4], sg[4][64], sn[4][64];
+    constexpr size_t RB = (256 + 256 / 32 + 15) & ~15u;
+    const unsigned t = threadIdx.x & 15, rr = threadIdx.x >> 4, base = blockIdx.x * 64;
+    int4 v[4];
+    float s[4];
+#pragma unroll
+    for (unsigned k = 0; k < 4; k++) {
+        const unsigned char *row = w + (size_t)(k * H + base + rr) * RB;
+        v[k] = ((const int4 *)row)[t];
+        s[k] = __half2float(((const __half *)(row + 256))[t / 4]);
+    }
+    float nv[4]; // the mixed values, loaded while the weights come
+    if (t == 0) {
+#pragma unroll
+        for (unsigned k = 0; k < 4; k++) nv[k] = normed[k * H + base + rr];
+    }
+    if (threadIdx.x < 128) { // the rank's int8 copy: a warp per 64, as put64q
+        unsigned lane = threadIdx.x & 31, b0 = (threadIdx.x >> 5) * 64;
+        float a = siluf(r[b0 + lane] * inv_hc), b = siluf(r[b0 + 32 + lane] * inv_hc);
+        float m = fmaxf(fabsf(a), fabsf(b));
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float iv = m > 0.f ? 127.f / m : 0.f;
+        sq[b0 + lane] = (signed char)__float2int_rn(a * iv);
+        sq[b0 + 32 + lane] = (signed char)__float2int_rn(b * iv);
+        if (lane == 0) ss[b0 / 64] = m / 127.f;
+    }
+    __syncthreads();
+    const int4 a = ((const int4 *)sq)[t];
+    const float sx = ss[t / 4];
+#pragma unroll
+    for (unsigned k = 0; k < 4; k++) {
+        int d = __dp4a(v[k].x, a.x, 0);
+        d = __dp4a(v[k].y, a.y, d);
+        d = __dp4a(v[k].z, a.z, d);
+        d = __dp4a(v[k].w, a.w, d);
+        float acc = 0.f;
+        acc += s[k] * sx * (float)d;
+        for (int o = 8; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+        if (t == 0) {
+            sg[k][rr] = sigm(acc);
+            sn[k][rr] = nv[k];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        unsigned lane = threadIdx.x;
+        float s0 = 0.f, s1 = 0.f;
+        for (unsigned k = 0; k < 4; k++) {
+            s0 += sg[k][lane] * sn[k][lane];
+            s1 += sg[k][lane + 32] * sn[k][lane + 32];
+        }
+        put64q(out, xq, xs, base, lane, s0 / 4, s1 / 4);
+    }
+}
+
 extern "C" __global__ void k_silu_mul_q(float *gt, const float *u, signed char *xq, float *xs, unsigned n) {
     unsigned g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (g * 64 >= n) return;
