@@ -584,3 +584,34 @@ test "k_argmax picks what sampler.argmax picks: ties, NaN, infinities, empty row
     try gpu.get(&got, di);
     for (0..rows) |r| try testing.expectEqual(sampler.argmax(x[r * V ..][0..V]), @as(u32, @bitCast(got[r])));
 }
+
+test "long greedy runs: speculative rounds give plain decoding's tokens, on the CPU and the device" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    var mtp: session_zig.TinyMtp = undefined;
+    try mtp.init(gpa, &rig.model);
+    defer mtp.deinit(gpa);
+    const prompt = [_]u32{ 3, 141, 59, 26, 5, 35, 89, 79 };
+    for ([_]bool{ false, true }) |on_dev| for ([_]bool{ false, true }) |ga| {
+        devstep.gpu_attn = ga;
+        var plain = if (on_dev) try rig.session(gpa, dev) else try Session.init(gpa, &rig.model, null);
+        defer plain.deinit();
+        const want = try plain.generate(gpa, &prompt, 300, null, .{});
+        defer gpa.free(want);
+        for (1..5) |depth| for ([_]bool{ false, true }) |oracle| {
+            var o: session_zig.OracleMtp = .{ .inner = mtp.drafter.drafter(), .continuation = want, .prompt_len = prompt.len, .vocab = @intCast(rig.model.cfg.vocab_size) };
+            var s = if (on_dev) try rig.session(gpa, dev) else try Session.init(gpa, &rig.model, null);
+            defer s.deinit();
+            s.speculative = .{ .drafter = if (oracle) o.drafter() else mtp.drafter.drafter(), .max_draft = depth };
+            const got = try s.generate(gpa, &prompt, 300, null, .{});
+            defer gpa.free(got);
+            try testing.expectEqualSlices(u32, want, got);
+            if (oracle and depth > 1) try testing.expect(s.spec_stats.accepted > 100 and s.spec_stats.accepted < s.spec_stats.drafted);
+        };
+    };
+}

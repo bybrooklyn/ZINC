@@ -530,6 +530,7 @@ test {
     _ = @import("gdn_round.zig");
     _ = @import("gdn_tree_test.zig");
     _ = @import("round_x_test.zig");
+    _ = @import("chain_test.zig");
     _ = @import("spec_cost.zig");
     _ = @import("qmat_test.zig");
     _ = @import("xfile_test.zig");
