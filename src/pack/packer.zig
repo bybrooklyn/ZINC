@@ -281,6 +281,7 @@ pub fn packSingleShard(
         }
 
         const rows: usize = if (e.shape.len >= 2) e.shape[0] else 1;
+        if (rows == 0) return error.InvalidSafetensors;
         const cols: usize = if (e.shape.len >= 2) n / rows else n;
         _ = std.math.mul(usize, rows, cols) catch return error.InvalidSafetensors;
 
@@ -416,6 +417,25 @@ test "zn pack: a header length near 2^64 is refused, not wrapped" {
     defer tmp.cleanup();
     var bytes: [16]u8 = @splat(0);
     std.mem.writeInt(u64, bytes[0..8], std.math.maxInt(u64) - 3, .little); // 8 + it wraps to 4
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.safetensors", .data = &bytes });
+    var b1: [128]u8 = undefined;
+    var b2: [128]u8 = undefined;
+    const sp = try std.fmt.bufPrint(&b1, ".zig-cache/tmp/{s}/s.safetensors", .{tmp.sub_path});
+    const out = try std.fmt.bufPrint(&b2, ".zig-cache/tmp/{s}/out.qpk", .{tmp.sub_path});
+    var sw = try qpk.StreamWriter.init(std.testing.allocator, out);
+    defer sw.deinit();
+    var stats: PackStats = .{};
+    try std.testing.expectError(error.InvalidSafetensors, packSingleShard(io, std.testing.allocator, &sw, sp, planBudget(32.0), &stats, false));
+}
+
+test "packer: a tensor with a zero dimension is refused, not divided by" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hdr = "{\"model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[0,4],\"data_offsets\":[0,0]}}";
+    var bytes: [8 + hdr.len]u8 = undefined;
+    std.mem.writeInt(u64, bytes[0..8], hdr.len, .little);
+    @memcpy(bytes[8..], hdr);
     try tmp.dir.writeFile(io, .{ .sub_path = "s.safetensors", .data = &bytes });
     var b1: [128]u8 = undefined;
     var b2: [128]u8 = undefined;
