@@ -6,15 +6,27 @@ const spec = @import("mv_spec.zig");
 const descr = @import("descr.zig");
 const sf = @import("../pack/safetensors.zig");
 
-test "every descriptor width has its kernels in both PTX builds" {
+test "the matvec instance list is what the descriptors generate" {
+    const mv_gen = @import("mv_gen.zig");
+    const text = mv_gen.render(&descr.all);
+    try testing.expectEqualStrings(text.slice(), @embedFile("../gpu/mv_spec_instances.inc"));
+}
+
+test "every descriptor shape has its kernels in both PTX builds" {
     inline for (.{ @embedFile("../gpu/matvec.ptx"), @embedFile("../gpu/matvec_sm61.ptx") }) |ptx| {
-        inline for (descr.all) |d| inline for (comptime d.widths()) |w| {
-            for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8 }) |f| for (spec.choices(f, w)) |t| {
-                var buf: [64]u8 = undefined;
-                const name = try std.fmt.bufPrint(&buf, ".entry mvs_{s}_{d}_{d}(", .{ @tagName(f), w, t });
-                try testing.expect(std.mem.indexOf(u8, ptx, name) != null);
-            };
-        };
+        inline for (descr.all) |d| {
+            inline for (comptime d.shapes()) |s| {
+                for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8 }) |f| {
+                    for (spec.choices(f, s.cols)) |t| {
+                        inline for ([_][]const u8{ "mvs", "mms" }) |kind| {
+                            var buf: [64]u8 = undefined;
+                            const name = try std.fmt.bufPrint(&buf, ".entry {s}_{s}_{d}_{d}(", .{ kind, @tagName(f), s.cols, t });
+                            try testing.expect(std.mem.indexOf(u8, ptx, name) != null);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -43,6 +55,8 @@ fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: 
     try gpu.mvDev(m, x, y);
     try gpu.get(want, y);
     gpu.spec.off = false;
+    const tol = 2e-5 * @sqrt(@as(f32, @floatFromInt(cols)));
+    const dflt = spec.default(fmt, rows, cols);
     const k: spec.Key = .{ .fmt = fmt, .rows = @intCast(rows), .cols = @intCast(cols) };
     for (spec.choices(fmt, cols)) |t| {
         try gpu.spec.tuned.put(gpu.gpa, k, t);
@@ -50,10 +64,34 @@ fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: 
         try gpu.mvDev(m, x, y);
         try gpu.get(got, y);
         // another order of the same sums: rounding of a sum of cols unit terms
-        const tol = 2e-5 * @sqrt(@as(f32, @floatFromInt(cols)));
         for (want, got) |w, g| {
-            if (t == spec.default(fmt, rows, cols)) try testing.expectEqual(w, g) else try testing.expectApproxEqAbs(w, g, tol + 1e-5 * @abs(w));
+            if (t == dflt) try testing.expectEqual(w, g) else try testing.expectApproxEqAbs(w, g, tol + 1e-5 * @abs(w));
         }
+    }
+    // the multi-row dispatch (mms_): n rows of x through the skinny kernel
+    const n = 3;
+    const xmh = try a.alloc(f32, n * cols);
+    for (xmh, 0..) |*v, i| v.* = if (i < cols) xh[i] else rnd.floatNorm(f32);
+    const xm = try gpu.allocF32(n * cols);
+    defer gpu.freeDev(xm);
+    const ym = try gpu.allocF32(n * rows);
+    defer gpu.freeDev(ym);
+    try gpu.put(xm, xmh);
+    const wantm = try a.alloc(f32, n * rows);
+    const gotm = try a.alloc(f32, n * rows);
+    gpu.spec.off = true;
+    try gpu.mmDev(m, n, xm, ym);
+    try gpu.get(wantm, ym);
+    gpu.spec.off = false;
+    const km: spec.Key = .{ .fmt = fmt, .rows = @intCast(rows), .cols = @intCast(cols), .multi = true };
+    for (spec.choices(fmt, cols)) |t| {
+        try gpu.spec.tuned.put(gpu.gpa, k, t); // (pick looks the one-row key up for multi too)
+        _ = gpu.spec.funcs.remove(km);
+        try gpu.mmDev(m, n, xm, ym);
+        try gpu.get(gotm, ym);
+        for (0..n) |r| for (wantm[r * rows ..][0..rows], gotm[r * rows ..][0..rows]) |w, g| {
+            if (t == dflt) try testing.expectEqual(w, g) else try testing.expectApproxEqAbs(w, g, tol + 1e-5 * @abs(w));
+        };
     }
 }
 
@@ -67,10 +105,10 @@ test "specialized matvecs match the generic ones at the model's widths" {
     gpu.act8 = true;
     gpu.spec.model = &descr.qwen4_35b_a3b;
     defer gpu.dropSlots();
-    inline for (comptime descr.qwen4_35b_a3b.widths()) |w| {
-        for ([_]usize{ 260, 1030 }) |rows| for ([_]spec.Fmt{ .q8q8, .q8g, .bf16 }) |f| {
-            try check(gpu, arena.allocator(), prng.random(), f, rows, w);
-        };
+    inline for (comptime descr.qwen4_35b_a3b.shapes()) |s| {
+        for ([_]spec.Fmt{ .q8q8, .q8g, .bf16 }) |f| {
+            try check(gpu, arena.allocator(), prng.random(), f, s.rows, s.cols);
+        }
     }
 }
 

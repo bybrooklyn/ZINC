@@ -6,6 +6,8 @@ const Gpu = @import("gpu.zig").Gpu;
 const gz = @import("gpu.zig");
 const hal = @import("../gpu/hal.zig");
 const spec = @import("mv_spec.zig");
+const mv_gen = @import("mv_gen.zig");
+const descr = @import("descr.zig");
 
 const rows: usize = 301; // not a multiple of the rows a block takes
 const nx = 3;
@@ -95,14 +97,6 @@ test "q6g kernels equal the q8q8 kernels on the same codes and scales, bit for b
     var prng = std.Random.DefaultPrng.init(0x6b6d);
     const rnd = prng.random();
     // Every (C, T) MVS_Q / MVS_Q6 instantiates, launched through mv_spec's shape / shapeMulti.
-    inline for (.{
-        .{ 256, 4 },    .{ 256, 8 },    .{ 256, 16 },
-        .{ 512, 4 },    .{ 512, 8 },    .{ 512, 16 },
-        .{ 512, 32 },   .{ 2048, 8 },   .{ 2048, 16 },
-        .{ 2048, 32 },  .{ 2048, 64 },  .{ 2048, 128 },
-        .{ 4096, 16 },  .{ 4096, 32 },  .{ 4096, 64 },
-        .{ 4096, 128 }, .{ 4096, 256 }, .{ 8192, 32 },
-        .{ 8192, 64 },  .{ 8192, 128 }, .{ 8192, 256 },
-    }) |case| try checkCase(gpu, case[0], case[1], rnd);
+    inline for (comptime mv_gen.pairs(&.{descr.qwen4_35b_a3b})) |p| try checkCase(gpu, p.cols, p.t, rnd);
     try testing.expect(!gpu.failed);
 }
