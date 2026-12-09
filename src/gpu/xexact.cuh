@@ -194,8 +194,8 @@ extern "C" __global__ void __launch_bounds__(256) k_xe_mv(const unsigned char *p
 }
 
 // k_xe_mv over k_xloop_route's entries (ent [count][4] addresses: gate_up tiles, scales,
-// down tiles, scales; which 0 or 2): a hit's slot in VRAM or a miss's bytes in the experts
-// file, read over the bus where they lie. The same rows as k_xe_mv, so the same bits.
+// down tiles, scales; which 0 or 2): a hit's slot or a miss's scratch slot. The same rows
+// as k_xe_mv, so the same bits.
 extern "C" __global__ void __launch_bounds__(256) k_xloop_mv(const unsigned long long *ent, unsigned which, const unsigned *count,
                                                              const signed char *xq, const float *xs, unsigned long long xstride,
                                                              float *out, unsigned rows, unsigned cols, float zp, unsigned L,

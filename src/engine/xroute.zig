@@ -9,10 +9,11 @@
 //! l's flag, and its first kernel (k_xland) waits for the host's go only if l missed.
 //! Anything else that waits on the GPU drains the pending layer first.
 //! ZINC_GPU_LOOP=1 (loop): nothing of a cached layer comes back. k_xloop_route gives each
-//! routed expert its matrices' addresses, a hit's slot or a miss's bytes in the experts file
-//! (page-locked and mapped), and k_xloop_mv runs all k from where they lie, misses over the
-//! bus. The host counts the logs after the step's last layer is queued (finish), while the
-//! GPU runs on, so the fills are decided from the same counts in the same order.
+//! routed expert its matrices' addresses, a hit's slot or a scratch slot that k_xloop_copy
+//! fills with a miss's bytes straight from the experts file (page-locked and mapped; whole
+//! lines over the bus, faster than the kernels reading it in place), and k_xloop_mv runs
+//! all k. The host counts the logs after the step's last layer is queued (finish), while
+//! the GPU runs on, so the fills are decided from the same counts in the same order.
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
@@ -27,6 +28,7 @@ pub var pipe = true;
 /// ZINC_GPU_LOOP=1: the cached layers' misses on the GPU too, from mapped host memory; no
 /// host round trip in a cached layer. Off by default.
 pub var loop = false;
+const copy_blocks: u32 = 64;
 const stride_w = 32; // u32 words of a layer's log: ids 8 | wts 8 | hit mask | k
 const none = std.math.maxInt(u32);
 
@@ -49,7 +51,10 @@ pub const XRoute = struct {
     htab: hal.DevPtr = 0, // [L][E][4] u64: an expert's gate_up tiles, scales, down tiles, scales (mapped)
     mapped: []usize = &.{}, // [L] the layer's first tiles' address when htab took it, 0: not yet
     regs: std.ArrayList([2]usize) = .empty, // page ranges page-locked here, by address
-    ent: hal.DevPtr = 0, // [8][4] u64 the entries' addresses | cnt u32 (16 bytes) | w [8] f32
+    ent: hal.DevPtr = 0, // [8][4] u64 the entries' addresses | cnt u32 (16 bytes) | w [8] f32 | src [8][4] u64
+    kc: hal.Func = null, // k_xloop_copy
+    scratch: hal.DevPtr = 0, // [8] slots the misses are copied into
+    sizes: [][4]u32 = &.{}, // [L] bytes of a layer's gate_up tiles, scales, down tiles, scales
     q: []Pend = &.{}, // the layers queued this step, in order (finish counts their logs)
     qn: usize = 0,
     misses: u64 = 0, // misses run from host memory
@@ -77,7 +82,8 @@ pub const XRoute = struct {
     pub fn deinit(x: *XRoute, gpu: *Gpu) void {
         x.release(gpu);
         for ([_]*hal.HostRing{ &x.ring, &x.mirror, &x.rows }) |r| if (r.host_ptr != null) B.freeHostRing(r);
-        for ([_]hal.DevPtr{ x.map, x.st, x.htab, x.ent }) |p| if (p != 0) gpu.freeDev(p);
+        for ([_]hal.DevPtr{ x.map, x.st, x.htab, x.ent, x.scratch }) |p| if (p != 0) gpu.freeDev(p);
+        if (x.sizes.len != 0) x.gpa.free(x.sizes);
         x.unlock();
         x.regs.deinit(x.gpa);
         x.gpa.free(x.mapped);
@@ -143,7 +149,12 @@ pub const XRoute = struct {
         }
         if (x.kl == null) x.kl = try gpu.func("k_xloop_route");
         if (x.htab == 0) x.htab = try gpu.allocF32(x.layers * x.experts * 8);
-        if (x.ent == 0) x.ent = try gpu.allocF32(64 + 4 + 8);
+        if (x.ent == 0) x.ent = try gpu.allocF32(64 + 4 + 8 + 64);
+        if (x.sizes.len == 0) x.sizes = try x.gpa.alloc([4]u32, x.layers);
+        if (x.scratch == 0) {
+            x.kc = try gpu.func("k_xloop_copy");
+            x.scratch = try gpu.allocF32(8 * xc.slot_bytes / 4);
+        }
         const tab = try x.gpa.alloc(u64, x.experts * 4);
         defer x.gpa.free(tab);
         for (model.layers, 0..) |*l, li| {
@@ -162,6 +173,8 @@ pub const XRoute = struct {
                 hi = @max(hi, @max(t + mt.n_row_tiles * mt.n_groups * mt.kind.tileBytes(), sc + mt.rows * mt.n_groups * 2));
                 tab[e * 4 + 2 * j] = t;
                 tab[e * 4 + 2 * j + 1] = sc;
+                x.sizes[li][2 * j] = @intCast(mt.n_row_tiles * mt.n_groups * mt.kind.tileBytes());
+                x.sizes[li][2 * j + 1] = @intCast(mt.rows * mt.n_groups * 2);
             };
             try x.lock(lo, hi);
             try B.upload(x.htab + li * x.experts * 32, std.mem.sliceAsBytes(tab), gpu.stream);
@@ -225,8 +238,15 @@ pub const XRoute = struct {
         var w = x.ent + 272;
         var log = x.ring.dev_ptr + (2 * x.layers + li * stride_w) * 4;
         var fl = x.ring.dev_ptr + li * 4;
-        var p = [_]?*anyopaque{ &lg, &E, &kk, &nm, &mp, &ht, &pool, &stride, &o[0], &o[1], &o[2], &o[3], &ent, &cnt, &w, &log, &fl };
+        var sc: u64 = x.scratch;
+        var sb: u64 = xc.slot_bytes;
+        var src = x.ent + 320;
+        var p = [_]?*anyopaque{ &lg, &E, &kk, &nm, &mp, &ht, &pool, &stride, &o[0], &o[1], &o[2], &o[3], &ent, &cnt, &w, &log, &fl, &sc, &sb, &src };
         try gpu.launch(x.kl, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+        var dst = x.scratch;
+        var n = x.sizes[li];
+        var p2 = [_]?*anyopaque{ &src, &dst, &sb, &o[0], &o[1], &o[2], &o[3], &n[0], &n[1], &n[2], &n[3] };
+        try gpu.launch(x.kc, .{ copy_blocks, 8, 1 }, .{ 256, 1, 1 }, 0, &p2);
     }
 
     /// loop, after the step's last layer is queued: each queued layer's log counted as the
