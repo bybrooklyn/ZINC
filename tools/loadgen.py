@@ -22,7 +22,7 @@ def one(i, a, out, go):
             continue
         d = json.loads(line[6:])
         ch = d.get("choices") or []
-        if ch and any(isinstance(v, str) and v for v in (ch[0].get("delta") or {}).values()):
+        if ch and any((ch[0].get("delta") or {}).get(k) for k in ("content", "reasoning_content", "reasoning")):
             n += 1
             if first is None:
                 first = time.time()
