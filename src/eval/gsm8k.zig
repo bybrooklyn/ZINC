@@ -9,7 +9,8 @@ pub fn load(a: std.mem.Allocator, body: []const u8, ids: []const []const u8) ![]
     while (it.next()) |l| try rows.append(a, l);
     const out = try a.alloc(math.Item, ids.len);
     for (ids, out) |id, *o| {
-        const i = std.fmt.parseInt(usize, id[std.mem.lastIndexOfScalar(u8, id, '/').? + 1 ..], 10) catch return error.BadId;
+        const slash = std.mem.lastIndexOfScalar(u8, id, '/') orelse return error.BadId;
+        const i = std.fmt.parseInt(usize, id[slash + 1 ..], 10) catch return error.BadId;
         if (i >= rows.items.len) return error.BadId;
         const r = try std.json.parseFromSliceLeaky(struct { question: []const u8, answer: []const u8 }, a, rows.items[i], .{ .ignore_unknown_fields = true });
         const hash = std.mem.lastIndexOf(u8, r.answer, "####") orelse return error.BadDataset;
@@ -28,4 +29,12 @@ test "gsm8k: items by line id, answers after ####" {
     try std.testing.expectEqualStrings("1250", got[0].a);
     try std.testing.expectEqualStrings("2", got[1].a);
     try std.testing.expectError(error.BadId, load(arena.allocator(), body, &.{"gsm8k/9"}));
+}
+
+test "gsm8k: an id without a slash is BadId, not a null unwrap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const body = "{\"question\":\"A?\",\"answer\":\"x\\n#### 2\"}\n";
+    try std.testing.expectError(error.BadId, load(arena.allocator(), body, &.{"0"}));
+    try std.testing.expectError(error.BadId, load(arena.allocator(), body, &.{""}));
 }

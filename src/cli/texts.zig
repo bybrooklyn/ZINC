@@ -20,7 +20,10 @@ pub fn mix(arena: std.mem.Allocator, parts: []const []const u32, weights: []cons
     const take = try arena.alloc(usize, parts.len);
     var left = tokens;
     for (parts, weights, take) |p, w, *t| {
-        t.* = @min(p.len, @as(usize, @intFromFloat(@floor(@as(f64, @floatFromInt(tokens)) * w / sum))), left);
+        var share = @as(f64, @floatFromInt(tokens)) * w / sum;
+        // (a weight near the f64 limit: the product or the sum is inf; the ratio is not)
+        if (!std.math.isFinite(share)) share = @as(f64, @floatFromInt(tokens)) * (w / sum);
+        t.* = @min(p.len, @as(usize, @intFromFloat(@floor(share))), left);
         left -= t.*;
     }
     for (parts, take) |p, *t| {
@@ -66,4 +69,19 @@ test "--text weights split the budget; a short file leaves its share to the othe
     const s = try mix(a.allocator(), &.{ &small, &big }, &.{ 1, 1 }, 60);
     try std.testing.expectEqual(@as(usize, 10), std.mem.count(u32, s, &.{2}));
     try std.testing.expectEqual(@as(usize, 60), s.len);
+}
+
+test "--text weights near the f64 limit still split the budget (no inf or NaN to cast)" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const big: [100]u32 = @splat(1);
+    const big3: [100]u32 = @splat(3);
+    const w = parse("a.txt:1e308").weight; // finite, so parse() takes it
+    try std.testing.expectEqual(@as(f64, 1e308), w);
+    // one file: tokens * w overflows to inf
+    const one = try mix(a.allocator(), &.{&big}, &.{w}, 40);
+    try std.testing.expectEqual(@as(usize, 40), one.len);
+    // two files: the sum is inf, and inf / inf is NaN
+    const two = try mix(a.allocator(), &.{ &big, &big3 }, &.{ w, w }, 40);
+    try std.testing.expectEqual(@as(usize, 40), two.len);
 }

@@ -104,6 +104,7 @@ pub fn parseConfig(a: std.mem.Allocator, json: []const u8) !Config {
     if (d.final_logit_softcapping) |s| if (s != 0) return error.UnsupportedDFlash;
     if (d.attention_value_scale != null or (d.shift_label orelse false) or (d.attention_sink_bias orelse false)) return error.UnsupportedDFlash;
     const heads = r.num_attention_heads;
+    if (heads == 0) return error.UnsupportedDFlash; // (head_dim below divides by it)
     const c: Config = .{
         .hidden = r.hidden_size,
         .inter = r.intermediate_size,
@@ -124,10 +125,16 @@ pub fn parseConfig(a: std.mem.Allocator, json: []const u8) !Config {
         .causal = r.is_causal orelse false,
         .targets = d.target_layer_ids,
     };
+    // sizes the divisions and modulos below, and the kernels, take as non-zero
+    if (c.hidden == 0 or c.inter == 0 or c.layers == 0 or c.kv_heads == 0 or c.head_dim == 0 or c.vocab == 0) return error.UnsupportedDFlash;
     // DFlash2 only: the conv and the selector (DFlash1 samples the head's logits instead)
     if (c.conv_k == 0 or c.conv_group == 0 or c.hidden % c.conv_group != 0 or c.rank == 0) return error.UnsupportedDFlash;
     if (c.top_k == 0 or c.top_k > max_top_k or c.block < 2 or c.block > max_block or c.targets.len == 0) return error.UnsupportedDFlash;
     if (c.heads % c.kv_heads != 0 or c.head_dim % 32 != 0 or c.head_dim > 128) return error.UnsupportedDFlash;
+    // the head's top-k are k distinct ids; a tap slot is found by its layer id (taps.zig), so a
+    // repeated id would leave its second slot never written
+    if (c.top_k > c.vocab) return error.UnsupportedDFlash;
+    for (c.targets, 0..) |l, i| if (std.mem.indexOfScalar(usize, c.targets[0..i], l) != null) return error.UnsupportedDFlash;
     // the context keys sit in a ring of the window's rows; the GPU attention's scores in shared memory
     if (c.window == 0 or c.window > max_window) return error.UnsupportedDFlash;
     return c;
@@ -1119,6 +1126,29 @@ test "DFlash2 config: the checkpoint's fields" {
     try testing.expectEqual(@as(usize, 2 * 2 * 3), c.dynDim());
     try testing.expectEqualSlices(usize, &.{ 1, 3 }, c.targets);
     try testing.expectEqual(@as(f64, 1e7), c.theta);
+}
+
+/// config.json fields of the tiny drafter, with the ones the tests below break.
+fn badConfig(a: std.mem.Allocator, heads: usize, kv_heads: usize, hidden: usize, vocab: usize, top_k: usize, targets: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a,
+        \\{{"hidden_size":{d},"intermediate_size":40,"num_hidden_layers":2,"num_attention_heads":{d},
+        \\"num_key_value_heads":{d},"vocab_size":{d},"sliding_window":6,"use_sliding_window":true,
+        \\"dflash_config":{{"block_size":5,"target_layer_ids":{s},"mask_token_id":1,
+        \\"conv_kernel_size":2,"conv_group_size":16,"selector_rank":8,"selector_top_k":{d}}}}}
+    , .{ hidden, heads, kv_heads, vocab, targets, top_k });
+}
+
+test "DFlash2 config: sizes that would divide by zero, repeated taps and a top-k wider than the vocab are refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // the base: head_dim 128 / 4 heads = 32
+    _ = try parseConfig(a, try badConfig(a, 4, 2, 128, 320, 4, "[1,3]"));
+    try testing.expectError(error.UnsupportedDFlash, parseConfig(a, try badConfig(a, 4, 0, 128, 320, 4, "[1,3]"))); // kv heads 0: heads % 0
+    try testing.expectError(error.UnsupportedDFlash, parseConfig(a, try badConfig(a, 0, 0, 128, 320, 4, "[1,3]"))); // heads 0: hidden / 0
+    try testing.expectError(error.UnsupportedDFlash, parseConfig(a, try badConfig(a, 256, 256, 128, 320, 4, "[1,3]"))); // head_dim 128 / 256 = 0
+    try testing.expectError(error.UnsupportedDFlash, parseConfig(a, try badConfig(a, 4, 2, 128, 320, 4, "[1,3,1]"))); // tap of layer 2 twice
+    try testing.expectError(error.UnsupportedDFlash, parseConfig(a, try badConfig(a, 4, 2, 128, 3, 4, "[1,3]"))); // 4 best of 3 ids
 }
 
 test "topK: best first, ties to the lower id" {
