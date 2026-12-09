@@ -25,6 +25,7 @@ pub const Opts = struct {
     min_count: f32 = 0, // lfu: ... and count at least this
     rebal: u32 = 0, // tokens between per-layer quota rebalances (shares); 0: fixed quotas
     gu3: bool = false, // xcache: gate_up as compact BP3 rows (xcache.gu3For)
+    gpu_route: bool = false, // xcache: non-resident layers route, look up and fill on the GPU (ZINC_XC_GPU=1)
 
     /// Strata's adaptation (docs/research/strata-comparison.md section 1).
     pub fn strata(fills: usize) Opts {

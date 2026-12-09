@@ -685,3 +685,127 @@ test "buildStore: each non-resident layer gets a pinned copy of its experts, the
     }
     try testing.expect(std.mem.indexOfNone(u8, want, &.{0}) != null);
 }
+
+/// One expert on the CPU through xmat (the formats as stored), as the "other formats" test.
+fn xmatExpert(gu: *const bpx.XMat, dn: *const bpx.XMat, xv: []const f32, y: []f32) void {
+    var aq: [H]i8 align(64) = undefined;
+    var sum: [H / bpx.ag]i32 = undefined;
+    var sc: [H / bpx.ag]f32 = undefined;
+    bpx.quantAct(xv, &aq, &sum, &sc);
+    var g: [2 * I]f32 = undefined;
+    bpx.xmat.gemv(gu, &aq, &sum, &sc, &g);
+    var act: [I]f32 = undefined;
+    for (&act, g[0..I], g[I..]) |*o, gv, u| o.* = silu(gv) * u;
+    var aq2: [I]i8 align(64) = undefined;
+    var sum2: [I / bpx.ag]i32 = undefined;
+    var s2: [I / bpx.ag]f32 = undefined;
+    bpx.quantAct(&act, &aq2, &sum2, &s2);
+    bpx.xmat.gemv(dn, &aq2, &sum2, &s2, y.ptr);
+}
+
+test "gpu_route: a cached layer routed, looked up and filled on the GPU matches the CPU reference" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x9a1);
+    const rnd = prng.random();
+    const Mat = @import("mat.zig").Mat;
+    const L = 2;
+    const NE = 32;
+    const K = 8;
+    var xg: [L][NE]bpx.XMat = undefined;
+    var xd: [L][NE]bpx.XMat = undefined;
+    for (0..L) |li| for (0..NE) |e| {
+        const wg = try gpa.alloc(f32, 2 * I * H);
+        defer gpa.free(wg);
+        for (wg) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+        const wd = try gpa.alloc(f32, H * I);
+        defer gpa.free(wd);
+        for (wd) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+        const gd = try a.alloc(u8, 2 * I / 8 * (H / 128) * bp3.tile_bytes);
+        const gs = try a.alloc(u16, 2 * I * (H / 128));
+        _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 3, null, gd, gs);
+        const dd = try a.alloc(u8, H / 8 * (I / 128) * q4.tile_bytes);
+        const ds = try a.alloc(u16, H * (I / 128));
+        _ = bpx.quantExpert(null, Mat{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, dd, ds);
+        xg[li][e] = .ofBp3(.{ .rows = 2 * I, .cols = H, .n_groups = H / 128, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null });
+        xd[li][e] = .ofQ4(.{ .rows = H, .cols = I, .n_groups = I / 128, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null });
+    };
+    const bp0: bpx.Layer = .{ .gu = &xg[0], .dn = &xd[0] };
+    const bp1: bpx.Layer = .{ .gu = &xg[1], .dn = &xd[1] };
+    const bps = [L]?bpx.Layer{ bp0, bp1 };
+    const slot_bytes = xcache.XCache.slotBytesFor(H, I, true);
+    const x = (try xcache.XCache.init(gpa, gpu, L, NE, H, I, 10 * slot_bytes, K, .{ .res_layers = 1, .gu3 = true })).?;
+    defer x.deinit();
+    try testing.expectEqual(@as(usize, 10), x.quota);
+    try x.makeResident(0, bp0);
+    try x.buildStore(gpa, &bps);
+    try x.gpuInit();
+    try testing.expect(x.gpuLayer(1) and !x.gpuLayer(0));
+    x.setLayer(bp1);
+
+    const d_lg = try gpu.allocF32(NE);
+    defer gpu.freeDev(d_lg);
+    const dx = try gpu.allocF32(H);
+    defer gpu.freeDev(dx);
+    const dy = try gpu.allocF32(H);
+    defer gpu.freeDev(dy);
+    var l: [NE]f32 = undefined;
+    var ids: [K]u32 = undefined;
+    var cw: [K]f32 = undefined;
+    var xv: [H]f32 = undefined;
+    var y: [H]f32 = undefined;
+    var ye: [H]f32 = undefined;
+    var ref: [H]f64 = undefined;
+    var held_w: [NE]u32 = undefined;
+    var fl: [1 + 2 * K]u32 = undefined;
+    var n_hits: usize = 0;
+    var n_fills: usize = 0;
+    var worst: f64 = 0;
+    for (0..30) |_| {
+        x.beginToken();
+        // experts 0..5 are favourites, so slots hit
+        for (&l, 0..) |*v, e| v.* = rnd.floatNorm(f32) * 2 + if (e < 6) @as(f32, 1.5) else 0;
+        rcCpuRoute(&l, true, &ids, &cw);
+        try getWords(gpu, &held_w, x.g_slot_of + NE * 4);
+        const held: [NE]i32 = @bitCast(held_w);
+        for (ids) |id| n_hits += @intFromBool(held[id] >= 0);
+        try gpu.put(d_lg, &l);
+        for (&xv) |*v| v.* = rnd.floatNorm(f32);
+        try gpu.put(dx, &xv);
+        try gpu.quantX(dx, H);
+        const xs = gpu.xslot(dx, H).?;
+        try x.routeCached(1, d_lg, NE, K, true);
+        try x.runCachedRouted(xs.xq, xs.xs, dy);
+        try gpu.get(&y, dy);
+        try getWords(gpu, &fl, x.g_fills);
+        n_fills += fl[0];
+        ref = @splat(0);
+        for (ids, cw) |id, w| {
+            xmatExpert(&xg[1][id], &xd[1][id], &xv, &ye);
+            const wd: f64 = w;
+            for (&ref, ye) |*r, v| r.* += wd * @as(f64, v);
+        }
+        const err = relErr(&y, &ref);
+        worst = @max(worst, err);
+        try testing.expect(err < 1e-3);
+    }
+    std.debug.print("gpu_route: {d} hits, {d} fills over 30 tokens, worst error vs CPU {e:.3}\n", .{ n_hits, n_fills, worst });
+    try testing.expect(n_hits > 0 and n_fills > 0);
+
+    try x.gpuSyncToCpu();
+    try getWords(gpu, &held_w, x.g_slot_of + NE * 4);
+    const held: [NE]i32 = @bitCast(held_w);
+    for (0..NE) |e| {
+        if (held[e] >= 0) {
+            const g = @as(usize, x.s.base[1]) + @as(usize, @intCast(held[e]));
+            try testing.expectEqual(@as(?u32, x.phys[g]), x.lookup(1, e));
+        } else {
+            try testing.expectEqual(@as(?u32, null), x.lookup(1, e));
+        }
+    }
+}

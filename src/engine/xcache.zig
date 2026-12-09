@@ -47,6 +47,7 @@ pub fn envOpts() xslots.Opts {
     if (std.c.getenv("ZINC_XCACHE_STRATA")) |v| o = xslots.Opts.strata(@min(64, std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16)); // (rowbuf: fills x 1.6 MB pinned)
     if (std.c.getenv("ZINC_XCACHE_REBAL")) |v| o.rebal = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
     if (std.c.getenv("ZINC_XCACHE_FLOOR")) |v| xshares.floor = std.fmt.parseInt(usize, std.mem.span(v), 10) catch xshares.floor;
+    if (std.c.getenv("ZINC_XC_GPU")) |v| o.gpu_route = v[0] == '1';
     return o;
 }
 
@@ -98,6 +99,18 @@ pub const XCache = struct {
     res_uses: u64 = 0,
     /// Run after every step's fills (xadapt.zig resizes here, between steps).
     after_step: ?struct { ctx: *anyopaque, f: *const fn (*anyopaque) void } = null,
+    /// GPU-managed mode (gpuInit): routing, lookups and fills of the non-resident layers run on
+    /// the GPU. g_slot_of holds layer-local slots; the others are indexed by global slot.
+    g_on: bool = false,
+    g_tok: u32 = 0,
+    g_slot_of: Ptr = 0, // [layers][experts] i32: local slot or -1
+    g_owner: Ptr = 0, // [slots] i32: expert or -1
+    g_phys: Ptr = 0, // [slots] u32: pool slot
+    g_cnt: Ptr = 0, // [layers][experts] f32
+    g_at: Ptr = 0, // [layers][experts] u32
+    g_used: Ptr = 0, // [slots] u32
+    g_fills: Ptr = 0, // [1 + 2 * max_hits] u32: count, then (pool slot, expert) pairs
+    gk: [2]hal.Func = .{ null, null }, // k_xc_route_c, k_xc_fill
 
     const rowBytes = xpack.rowBytes;
 
@@ -164,6 +177,7 @@ pub const XCache = struct {
     pub fn deinit(x: *XCache) void {
         if (x.rot) |r| r.deinit(x.gpa);
         hal.Backend.syncStream(x.gpu.stream) catch {};
+        x.gpuFree();
         x.region.deinit();
         x.gpa.free(x.phys);
         for (x.res) |p| if (p != 0) hal.Backend.free(p);
@@ -217,6 +231,53 @@ pub const XCache = struct {
         if (li >= x.store_layer.len or x.store_layer[li] < 0) return null;
         const s: usize = @intCast(x.store_layer[li]);
         return x.store.dev_ptr + s * x.experts * x.slot_bytes;
+    }
+
+    /// GPU-managed mode (needs buildStore: the stores are the fill sources). Call before any
+    /// fill lands: the GPU starts with every slot empty.
+    pub fn gpuInit(x: *XCache) !void {
+        if (x.store_layer.len == 0) return error.NoStore;
+        errdefer x.gpuFree();
+        const L = x.layers;
+        const E = x.experts;
+        const S: usize = x.s.total();
+        x.g_slot_of = try x.devFilled(L * E, 0xffffffff);
+        x.g_owner = try x.devFilled(S, 0xffffffff);
+        x.g_phys = try x.devWords(x.phys);
+        x.g_cnt = try x.devFilled(L * E, 0);
+        x.g_at = try x.devFilled(L * E, 0);
+        x.g_used = try x.devFilled(S, 0xffffffff);
+        x.g_fills = try x.devFilled(1 + 2 * max_hits, 0);
+        x.gk = .{ try x.gpu.func("k_xc_route_c"), try x.gpu.func("k_xc_fill") };
+        x.g_on = true;
+    }
+
+    /// Device copy of words (i32 -1 is 0xffffffff).
+    fn devWords(x: *XCache, words: []const u32) !Ptr {
+        const d = try x.gpu.allocF32(@max(1, words.len));
+        errdefer x.gpu.freeDev(d);
+        try x.gpu.put(d, @ptrCast(words));
+        return d;
+    }
+
+    fn devFilled(x: *XCache, n: usize, v: u32) !Ptr {
+        const h = try x.gpa.alloc(u32, n);
+        defer x.gpa.free(h);
+        @memset(h, v);
+        return x.devWords(h);
+    }
+
+    fn gpuFree(x: *XCache) void {
+        for ([_]*Ptr{ &x.g_slot_of, &x.g_owner, &x.g_phys, &x.g_cnt, &x.g_at, &x.g_used, &x.g_fills }) |p| {
+            if (p.* != 0) x.gpu.freeDev(p.*);
+            p.* = 0;
+        }
+        x.g_on = false;
+    }
+
+    /// Layer li is routed, looked up and filled on the GPU.
+    pub fn gpuLayer(x: *const XCache, li: usize) bool {
+        return x.g_on and x.storeDev(li) != null and x.s.base[li + 1] - x.s.base[li] >= max_hits;
     }
 
     /// Every expert of layer li in VRAM, indexed by expert: no lookups, fills or CPU work.
@@ -278,6 +339,7 @@ pub const XCache = struct {
 
     /// setQuota with each layer's own quota (xshares); `quota` is the nominal one a layer.
     pub fn setQuotas(x: *XCache, q: []const usize, quota: usize) !void {
+        if (x.g_on) return;
         var total: usize = 0;
         for (q) |v| total += @min(v, x.experts);
         const r = &x.region;
@@ -328,12 +390,14 @@ pub const XCache = struct {
 
     /// At the start of a token: refill the budget of fills.
     pub fn beginToken(x: *XCache) void {
+        if (x.g_on) x.g_tok +%= 1;
         x.s.beginToken();
         x.n_staged = 0;
     }
 
     /// After a miss: the expert may be admitted (xslots), filled after the step.
     pub fn missed(x: *XCache, li: usize, e: usize, bp: bpx.Layer) !void {
+        if (x.gpuLayer(li)) return;
         x.lbp[li] = bp;
         _ = x.s.missed(li, e);
     }
@@ -377,6 +441,7 @@ pub const XCache = struct {
 
     /// Every o.rebal tokens: the layers' quotas follow their counts (xshares), same total.
     fn rebalance(x: *XCache) void {
+        if (x.g_on) return;
         const rb = x.s.o.rebal;
         if (rb == 0 or x.s.token % rb != 0 or x.s.n_pending != 0) return;
         const q = x.gpa.alloc(usize, x.layers) catch return;
@@ -428,6 +493,64 @@ pub const XCache = struct {
         var wp = x.wts;
         var p = [_]?*anyopaque{ &lp, &e, &kk, &nm, &tb, &wp };
         try x.gpu.launch(x.k[4], .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+    }
+
+    /// route for cached layer li on the GPU (k_xc_route_c: choice, weights, slot lookups and the
+    /// misses' slots), then the fills copied from the layer's store into the pool (k_xc_fill).
+    pub fn routeCached(x: *XCache, li: usize, logits: Ptr, experts: usize, k: usize, norm: bool) !void {
+        const b: Ptr = @intCast(x.s.base[li] * 4);
+        const row: Ptr = @intCast(li * experts * 4);
+        const S: u32 = @intCast(x.s.base[li + 1] - x.s.base[li]);
+        var lp = logits;
+        var e: u32 = @intCast(experts);
+        var kk: u32 = @intCast(k);
+        var nm: u32 = @intFromBool(norm);
+        var so = x.g_slot_of + row;
+        var ow = x.g_owner + b;
+        var ph = x.g_phys + b;
+        var cn = x.g_cnt + row;
+        var at = x.g_at + row;
+        var us = x.g_used + b;
+        var sn: u32 = S;
+        var tok: u32 = x.g_tok;
+        var half: f32 = x.s.o.half;
+        var tb = x.table;
+        var wp = x.wts;
+        var fl = x.g_fills;
+        var p = [_]?*anyopaque{ &lp, &e, &kk, &nm, &so, &ow, &ph, &cn, &at, &us, &sn, &tok, &half, &tb, &wp, &fl };
+        try x.gpu.launch(x.gk[0], .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p);
+        var src: Ptr = x.storeDev(li) orelse return error.NoStore;
+        var pool = x.pool;
+        var stride: u64 = x.stride;
+        var sb: u64 = x.slot_bytes;
+        var pf = [_]?*anyopaque{ &src, &pool, &stride, &sb, &fl };
+        try x.gpu.launch(x.gk[1], .{ 64, max_hits, 1 }, .{ 256, 1, 1 }, 0, &pf);
+    }
+
+    /// runRouted for a cached layer: the choice of routeCached, in the slot pool; the sum into y.
+    pub fn runCachedRouted(x: *XCache, xq: Ptr, xs: Ptr, y: Ptr) !void {
+        return x.runRowStride(x.pool, x.stride, x.table, x.wts, xq, xs, y);
+    }
+
+    /// The GPU's slots into the CPU's state for the GPU-managed layers (lookups find them).
+    /// The CPU's counts are not touched.
+    pub fn gpuSyncToCpu(x: *XCache) !void {
+        const E = x.experts;
+        const so = try x.gpa.alloc(i32, x.layers * E);
+        defer x.gpa.free(so);
+        const ow = try x.gpa.alloc(i32, x.s.total());
+        defer x.gpa.free(ow);
+        try x.gpu.get(@ptrCast(so), x.g_slot_of);
+        try x.gpu.get(@ptrCast(ow), x.g_owner);
+        for (0..x.layers) |li| {
+            if (!x.gpuLayer(li)) continue;
+            const b: usize = x.s.base[li];
+            for (0..x.s.base[li + 1] - x.s.base[li]) |j| x.s.owner[b + j] = ow[b + j];
+            for (0..E) |e| {
+                const loc = so[li * E + e];
+                x.s.slot_of[li * E + e] = if (loc >= 0) @intCast(b + @as(usize, @intCast(loc))) else -1;
+            }
+        }
     }
 
     fn putHits(x: *XCache, slots: []const u32, weights: []const f32) !void {
