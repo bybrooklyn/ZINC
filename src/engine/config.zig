@@ -1,5 +1,6 @@
 const std = @import("std");
 const diag = @import("diag.zig");
+const xl = @import("xlayout.zig");
 
 pub const Error = error{
     InvalidConfig,
@@ -212,6 +213,8 @@ pub const Config = struct {
 
     fn validate(c: *const Config, o: std.json.ObjectMap) Error!void {
         const bad = Error.InvalidConfig;
+        if (c.numLayers() == 0 or c.numLayers() > xl.max_layers) return bad;
+        if (c.num_experts > xl.max_experts) return bad;
         if (c.hidden_size == 0 or c.vocab_size == 0 or c.hc_count == 0 or c.hc_lowrank == 0) return bad;
         if (c.conv_kernel == 0 or c.num_k_heads == 0 or c.num_v_heads % c.num_k_heads != 0) return bad;
         if (c.k_head_dim == 0 or c.v_head_dim == 0) return bad;
@@ -238,6 +241,53 @@ pub const Config = struct {
         return null;
     }
 };
+
+test "limits past the stack buffers are refused; the limits themselves parse" {
+    const a = std.testing.allocator;
+    const tiny = @embedFile("../testdata/qwen4_tiny/config.json");
+    const five = "\"linear_attention\",\n      \"linear_attention\",\n      \"indexed_attention\",\n      \"linear_attention\",\n      \"indexed_attention\"";
+    // 257 list entries, the rest of the tiny config reused (PLE id 2 stays valid)
+    const lt257 = blk: {
+        var s = std.ArrayList(u8).empty;
+        for (0..257) |i| {
+            if (i > 0) try s.appendSlice(a, ",");
+            try s.appendSlice(a, if (i == 1) "\"linear_attention\"" else "\"indexed_attention\"");
+        }
+        break :blk try s.toOwnedSlice(a);
+    };
+    defer a.free(lt257);
+    var bad257 = try std.mem.replaceOwned(u8, a, tiny, "\"num_hidden_layers\": 5", "\"num_hidden_layers\": 257");
+    defer a.free(bad257);
+    bad257 = blk: {
+        const joined = try std.mem.replaceOwned(u8, a, bad257, five, lt257);
+        a.free(bad257);
+        break :blk joined;
+    };
+    try std.testing.expectError(Error.InvalidConfig, Config.parse(a, bad257));
+    // 256 parses
+    const lt256 = try a.alloc(u8, lt257.len - "\"indexed_attention\"".len - 1);
+    defer a.free(lt256);
+    @memcpy(lt256, lt257[0..lt256.len]);
+    var ok256 = try std.mem.replaceOwned(u8, a, tiny, "\"num_hidden_layers\": 5", "\"num_hidden_layers\": 256");
+    defer a.free(ok256);
+    ok256 = blk: {
+        const joined = try std.mem.replaceOwned(u8, a, ok256, five, lt256);
+        a.free(ok256);
+        break :blk joined;
+    };
+    const c256 = try Config.parse(a, ok256);
+    a.free(c256.layer_kinds);
+    a.free(c256.ple_layer_ids);
+    // 1025 experts refused; 1024 parses
+    const bad_e = try std.mem.replaceOwned(u8, a, tiny, "\"num_experts\": 8", "\"num_experts\": 1025");
+    defer a.free(bad_e);
+    try std.testing.expectError(Error.InvalidConfig, Config.parse(a, bad_e));
+    const ok_e = try std.mem.replaceOwned(u8, a, tiny, "\"num_experts\": 8", "\"num_experts\": 1024");
+    defer a.free(ok_e);
+    const ce = try Config.parse(a, ok_e);
+    a.free(ce.layer_kinds);
+    a.free(ce.ple_layer_ids);
+}
 
 test "a config refused after its layer list frees what it allocated" {
     const a = std.testing.allocator;

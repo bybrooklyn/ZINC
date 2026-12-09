@@ -19,6 +19,7 @@ const Seg = @import("xpf_stage.zig").Seg;
 const xhot = @import("xhot.zig");
 const xcost = @import("xpf_cost.zig");
 const diag = @import("diag.zig");
+const xl = @import("xlayout.zig");
 const pp = @import("pf_prof.zig");
 
 const Ptr = hal.DevPtr;
@@ -170,6 +171,7 @@ pub const XPf = struct {
     /// streams or the budget refuses. `io` runs the pinned ring when pinning fails.
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, io: ?std.Io, layers: []const ?bpx.Layer, E: usize, H: usize, I: usize, k: usize, cap: usize, o: Opts) !?*XPf {
         short = false;
+        if (E > xl.max_experts) return refuse("experts past the stack buffers");
         const P = cap * k;
         if (P == 0 or P > 65535 or H % 128 != 0 or I % 128 != 0) return refuse("chunk or expert shape out of range");
         const per = [4]usize{ 2 * I / 8 * (H / 128) * 384, 2 * I * (H / 128) * 2, H / 8 * (I / 128) * 512, H * (I / 128) * 2 };
@@ -476,7 +478,7 @@ pub const XPf = struct {
         try x.drain();
         for (x.lix, 0..) |ix, li| if (ix >= 0 and li < h.layers) {
             const o = @as(usize, @intCast(ix)) * x.E;
-            var id: [1024]u16 = undefined;
+            var id: [xl.max_experts]u16 = undefined;
             for (id[0..x.E], 0..) |*v, e| v.* = @intCast(e);
             xcost.shares(h.row(li), id[0..x.E], x.cost.trust, x.pshare[o..][0..x.E]);
         };
@@ -504,12 +506,12 @@ pub const XPf = struct {
         var tot: f64 = 0;
         for (last) |v| tot += @floatFromInt(v);
         const w: f64 = if (!x.adapt or tot == 0) 0 else if (x.profiled) 0.5 else x.cost.trust;
-        var sc: [1024]u32 = undefined;
+        var sc: [xl.max_experts]u32 = undefined;
         for (sc[0..x.E], x.pshare[o..][0..x.E], last) |*s, p, v| {
             s.* = @intFromFloat(@round(1e8 * ((1 - w) * p + w * @as(f64, @floatFromInt(v)) / @max(tot, 1))));
         }
         xhot.rankOf(sc[0..x.E], x.rank[o..][0..x.E]);
-        var id: [1024]u16 = undefined;
+        var id: [xl.max_experts]u16 = undefined;
         for (id[0..x.E], 0..) |*v, e| v.* = @intCast(e);
         xcost.shares(sc[0..x.E], id[0..x.E], 1, x.hsc[o..][0..x.E]);
     }
@@ -550,7 +552,7 @@ pub const XPf = struct {
         if (!x.skip) return;
         const t: ?f64 = if (x.tr[ix] > 0) x.tr[ix] * @as(f64, @floatFromInt(n)) else null;
         const j = if (x.early) |e| std.math.clamp(@as(usize, e), 1, x.ppl) else xcost.earlyPieces(c, s, n, x.eg, x.pe, t);
-        var od: [1024]f32 = undefined; // the odds a token routes to each, by the chunk before
+        var od: [xl.max_experts]f32 = undefined; // the odds a token routes to each, by the chunk before
         xcost.odds(x.last[o..][0..x.E], sc, n, x.k, od[0..x.E]);
         const sk = xcost.skipBest(c, s, sc, od[0..x.E], rk, n, x.eg, x.pe, j, x.order, null);
         // where the model has it faster than copying ahead (both on its trunk; always at a
@@ -602,8 +604,8 @@ pub const XPf = struct {
     /// copies in flight.
     pub fn autoEg(x: *const XPf, n: usize) usize {
         const s = x.shape();
-        var u: [1024]f32 = undefined;
-        var id: [1024]u16 = undefined;
+        var u: [xl.max_experts]f32 = undefined;
+        var id: [xl.max_experts]u16 = undefined;
         @memset(u[0..x.E], 1 / @as(f32, @floatFromInt(x.E)));
         for (id[0..x.E], 0..) |*v, e| v.* = @intCast(e);
         const one = x.hsc.len == 0;

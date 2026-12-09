@@ -2144,7 +2144,7 @@ fn serveDisk(alloc: std.mem.Allocator, io: std.Io, root: std.Io.Dir, relative: [
         rewritten = rootSpaIndex(alloc, io, asset) catch return;
     }
 
-    var header_buf: [512]u8 = undefined;
+    var header_buf: [1024]u8 = undefined;
     const size = if (rewritten) |html| html.len else asset.size;
     const header = std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}{s}Connection: close\r\n\r\n", .{
         asset.mime, size, static_ui.headers, static_ui.cacheControl(if (asset.index) "index.html" else relative),
@@ -2172,7 +2172,7 @@ fn serveEmbedded(alloc: std.mem.Allocator, bundle: *const ui_embed.Bundle, req: 
         return;
     };
     const gz = e.gzipped and ui_embed.acceptsGzip(req);
-    var header_buf: [512]u8 = undefined;
+    var header_buf: [1024]u8 = undefined;
     const header = std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}{s}{s}{s}Connection: close\r\n\r\n", .{
         e.mime,                                       if (gz) e.bytes.len else e.size,
         if (gz) "Content-Encoding: gzip\r\n" else "", if (e.gzipped) "Vary: Accept-Encoding\r\n" else "",
@@ -3546,6 +3546,8 @@ test "external UI serves assets and SPA fallback without exposing paths or bypas
         .{ "GET /%61pp.js", "200", "console.log(1);" },
         .{ "HEAD /app.js", "200", "Content-Length: 15\r\n" },
         .{ "GET /", "200", "Cross-Origin-Embedder-Policy: require-corp" },
+        .{ "GET /", "200", "Content-Security-Policy: default-src 'self'" },
+        .{ "GET /", "200", "img-src 'self' data: blob:" },
         .{ "GET /missing.js", "404", "" },
         .{ "GET /../outside.js", "400", "" },
         .{ "GET /%2e%2e/outside.js", "400", "" },
@@ -3640,6 +3642,8 @@ test "embedded UI: gzip when accepted, inflated otherwise, SPA fallback, caching
 
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "GET /", "200", "<base href=\"/\">" },
+        .{ "GET /", "200", "Content-Security-Policy: default-src 'self'" },
+        .{ "GET /", "200", "img-src 'self' data: blob:" },
         .{ "GET /chat/abc?x=1", "200", "Cache-Control: no-cache" },
         .{ "GET /licenses/llama-ui.txt", "200", "MIT License" },
         .{ "HEAD /licenses/llama-ui.txt", "200", "Content-Length: 24\r\n" },

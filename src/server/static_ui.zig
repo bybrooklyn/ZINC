@@ -2,7 +2,10 @@ const std = @import("std");
 
 pub const headers = "Cross-Origin-Embedder-Policy: require-corp\r\n" ++
     "Cross-Origin-Opener-Policy: same-origin\r\n" ++
-    "X-Content-Type-Options: nosniff\r\n";
+    "X-Content-Type-Options: nosniff\r\n" ++
+    // No connect-src: it falls back to default-src 'self'. A UI configured (config.json,
+    // server-config.ts) to talk to another origin needs that origin added here.
+    "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'\r\n";
 
 /// Hashed build assets never change; everything else revalidates.
 pub fn cacheControl(relative: []const u8) []const u8 {

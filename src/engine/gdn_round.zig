@@ -11,6 +11,7 @@ const gdn = @import("gdn.zig");
 const Config = @import("config.zig").Config;
 const Pool = @import("pool.zig").Pool;
 const silu = @import("math.zig").silu;
+const xl = @import("xlayout.zig");
 
 /// The old path (snapshot before, restore after) instead; tests set it.
 pub var snap: ?bool = null;
@@ -56,7 +57,8 @@ pub const Round = struct {
 
     /// Made for st's layers.
     pub fn forState(gpa: std.mem.Allocator, c: *const Config, st: anytype, cap: usize) !Round {
-        var is: [256]bool = undefined;
+        if (st.layers.len > xl.max_layers) return error.TooManyLayers;
+        var is: [xl.max_layers]bool = undefined;
         for (st.layers, 0..) |ls, i| is[i] = ls.gdn != null;
         return init(gpa, c, is[0..st.layers.len], cap);
     }

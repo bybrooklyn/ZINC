@@ -14,6 +14,18 @@ fn fill(a: std.mem.Allocator, r: std.Random, n: usize, s: f32) ![]f32 {
     return v;
 }
 
+test "forState refuses past max_layers" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const St = struct { layers: [257]struct { gdn: ?gdn.GdnState } };
+    var st: St = .{ .layers = @splat(.{ .gdn = null }) };
+    try testing.expectError(error.TooManyLayers, Round.forState(gpa, &model.cfg, &st, 16));
+}
+
 test "a round's pass and commit through GDN give sequential decoding's numbers, bit for bit" {
     const gpa = testing.allocator;
     var ckpt = model_zig.Checkpoint.init(gpa);

@@ -6,6 +6,7 @@ const Kind = @import("xmat.zig").Kind;
 
 const G = 128;
 pub const max_layers = 256;
+pub const max_experts = 1024;
 /// The kernels' and quantizer's stack buffers: down's rows (512 tiles), expertTokens' inter.
 pub const max_hidden = 4096;
 pub const max_inter = 1024;
