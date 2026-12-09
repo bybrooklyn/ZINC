@@ -337,6 +337,7 @@ test {
     _ = @import("chat/wrap.zig");
     _ = @import("chat/stats.zig");
     _ = @import("chat/live.zig");
+    _ = @import("chat/diag.zig");
     _ = @import("chat/display.zig");
     _ = @import("chat/commands.zig");
     _ = @import("chat/convo.zig");

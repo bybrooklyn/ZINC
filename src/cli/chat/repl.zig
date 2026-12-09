@@ -13,6 +13,7 @@ const stats_line = @import("stats.zig");
 const Renderer = @import("render.zig").Renderer;
 const Convo = convo_zig.Convo;
 const saved = @import("saved.zig");
+const diag = @import("diag.zig");
 const Store = @import("../../server/conv_store.zig").Store;
 const think_level = @import("../../tok/think_level.zig");
 
@@ -82,6 +83,8 @@ pub const Chat = struct {
     saved_system: ?saved.Saved = null,
     /// the last reply was cut at its budget: 'continue' carries on
     cut: bool = false,
+    /// engine diagnostics from stderr (diag.zig), shown above the prompt; off until started
+    diag: diag.Capture = .{},
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, eng: Backend, out: *std.Io.Writer, color: bool) Chat {
         return .{ .gpa = gpa, .io = io, .eng = eng, .convo = .init(gpa), .disp = .{ .out = out, .io = io, .color = color }, .log = out, .log_color = color };
@@ -182,6 +185,7 @@ pub const Chat = struct {
         };
         defer r.deinit(c.gpa);
         try c.disp.end();
+        defer c.diag.flush(c.gpa, c.log, c.log_color);
         if (more) { // onto the reply it continues
             const was = c.convo.pop().?;
             const t = try std.mem.concat(c.gpa, u8, &.{ was.content, r.text });
@@ -266,7 +270,13 @@ pub const Chat = struct {
                     c.eng.local.session.prng = .init(@bitCast(b));
                 }
             },
-            .max => |v| k.max.* = v,
+            .max => |v| if (v) |n| {
+                k.max.* = n;
+            } else {
+                var mb: [24]u8 = undefined;
+                try c.note("max {s} tokens for the answer (the thinking has its own budget: /think)", .{if (k.max.* == 0) "auto (131072, within the context left)" else std.fmt.bufPrint(&mb, "{d}", .{k.max.*}) catch "?"});
+                return true;
+            },
             .image => |path| try c.attach(path),
             .save => |path| {
                 const json = try c.convo.toJson(c.gpa);
@@ -312,7 +322,7 @@ pub const Chat = struct {
             .model => try c.model(),
             .history => |arg| try saved.history(c, arg),
         }
-        const setting = cmd == .temp or cmd == .top_p or cmd == .top_k or cmd == .seed or cmd == .max or (cmd == .think and cmd.think != null);
+        const setting = cmd == .temp or cmd == .top_p or cmd == .top_k or cmd == .seed or (cmd == .max and cmd.max != null) or (cmd == .think and cmd.think != null);
         if (setting and !c.quiet)
             try c.note("ok", .{});
         return true;

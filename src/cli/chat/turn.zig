@@ -97,6 +97,9 @@ pub const Engine = struct {
     last_ids: std.ArrayList(u32) = .empty,
     last_images: []const Image = &.{},
     last_thinking: bool = false,
+    /// the thinking cap of that reply and what it had used (0: none)
+    last_cap: usize = 0,
+    last_thought: usize = 0,
 
     pub fn deinit(e: *Engine) void {
         e.last_ids.deinit(e.gpa);
@@ -151,15 +154,22 @@ pub const Engine = struct {
         defer arena_state.deinit();
         const ids = try arena_state.allocator().dupe(u32, e.last_ids.items);
         const imgs = try arena_state.allocator().dupe(Image, e.last_images);
-        return e.run(arena_state.allocator(), ids, imgs, null, e.last_thinking, sink);
+        return e.run(arena_state.allocator(), ids, imgs, contCap(e.last_thinking, e.last_cap, e.last_thought), e.last_thinking, sink);
     }
 
-    /// The answer budget: /max, else generous (32K, or a quarter of what is left) within
+    /// A reply cut while still thinking goes on with what is left of its thinking cap (a
+    /// little at least), so 'continue' cannot think for minutes more. Null: not thinking.
+    pub fn contCap(thinking: bool, cap: usize, thought: usize) ?usize {
+        if (!thinking or cap == 0) return null;
+        return @max(cap -| thought, 256);
+    }
+
+    /// The answer budget: /max, else 128K (Qwen advises 32K; the thinking has its own cap) within
     /// the context.
     pub fn answerCap(e: *const Engine, used: usize) usize {
         const left = e.session.max_context -| used;
         if (e.max_tokens > 0) return @min(e.max_tokens, left);
-        return @min(left, @max(32768, left / 4));
+        return @min(left, 131072);
     }
 
     fn run(e: *Engine, arena: std.mem.Allocator, ids: []u32, images: []const Image, cap: ?usize, thinking: bool, sink: Sink) !Reply {
@@ -200,6 +210,8 @@ pub const Engine = struct {
         e.takeMark();
         const cut = s.truncated and !g.stopped;
         e.keepLast(if (cut) ids else &.{}, g.ids.items, images, g.thinking);
+        e.last_cap = cap orelse 0;
+        e.last_thought = if (budget) |b| b.thought else 0;
         e.last = .{
             .prompt = ids.len,
             .reused = s.reused_tokens,

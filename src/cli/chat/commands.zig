@@ -13,7 +13,7 @@ pub const Cmd = union(enum) {
     top_p: f32,
     top_k: u32,
     seed: ?u64, // null: fresh randomness every reply
-    max: usize,
+    max: ?usize,
     image: []const u8,
     save: []const u8,
     load: []const u8,
@@ -88,7 +88,7 @@ pub fn parse(line: []const u8) ?Cmd {
         if (eq(arg, "random") or eq(arg, "off")) return .{ .seed = null };
         return .{ .seed = num(u64, arg, 0, std.math.maxInt(u64)) orelse return .{ .bad = "/seed <n>|random" } };
     }
-    if (eq(name, "max")) return .{ .max = if (eq(arg, "auto")) 0 else num(usize, arg, 1, 1 << 24) orelse return .{ .bad = "/max <tokens>|auto" } };
+    if (eq(name, "max")) return .{ .max = if (arg.len == 0) null else if (eq(arg, "auto")) 0 else num(usize, arg, 1, 1 << 24) orelse return .{ .bad = "/max <tokens>|auto" } };
     if (eq(name, "continue")) return .cont;
     if (eq(name, "image")) return if (arg.len > 0) .{ .image = arg } else .{ .bad = "/image <path to a PNG or JPEG>" };
     if (eq(name, "save")) return if (arg.len > 0) .{ .save = arg } else .{ .bad = "/save <file>" };
@@ -146,7 +146,8 @@ test "parsing commands and messages" {
     try std.testing.expectEqual(@as(usize, 3000), parse("/think 3000").?.think.?.level.tokens);
     try std.testing.expect(parse("/think show").?.think.? == .show);
     try std.testing.expect(parse("/think lots").? == .bad);
-    try std.testing.expectEqual(@as(usize, 0), parse("/max auto").?.max);
+    try std.testing.expectEqual(@as(?usize, 0), parse("/max auto").?.max);
+    try std.testing.expectEqual(@as(?usize, null), parse("/max").?.max);
     try std.testing.expect(parse("/continue").? == .cont);
     try std.testing.expectEqualStrings("be brief", parse("/system   be brief").?.system);
     try std.testing.expectEqual(@as(?u64, 42), parse("/seed 42").?.seed);

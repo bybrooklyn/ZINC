@@ -366,7 +366,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .io = io,
         .ui_dir = ui_dir,
         .ui_bundle = bundle,
-        .max_tokens = 32768, // agents often send no limit; replies run long (thinking included)
+        .max_tokens = 131072, // agents often send no limit; replies run long (thinking included)
         .host = host,
         .extra_host = if (saved.tailscale) @import("../server/access.zig").tailscaleAddr() else null,
         .port = port,

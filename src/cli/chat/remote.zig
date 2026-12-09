@@ -52,9 +52,9 @@ pub const Remote = struct {
         return r;
     }
 
-    /// The answer budget: /max, else 32K.
+    /// The answer budget: /max, else 128K (the server bounds it by its context).
     fn answer(r: *const Remote) usize {
-        return if (r.max_tokens > 0) r.max_tokens else 32768;
+        return if (r.max_tokens > 0) r.max_tokens else 131072;
     }
 
     pub fn limit(r: *const Remote) usize {
@@ -230,7 +230,7 @@ test "the request carries the settings and the conversation" {
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, b, .{});
     try std.testing.expect(v.object.get("stream").?.bool);
     // the answer's 99 and an auto thinking budget for a short message
-    try std.testing.expectEqual(@as(i64, 99 + 1024), v.object.get("max_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 99 + 512), v.object.get("max_tokens").?.integer);
     try std.testing.expect(v.object.get("thinking_budget") == null);
     c.think = .{ .tokens = 300 };
     const b2 = try r.body(a, &c);

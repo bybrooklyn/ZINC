@@ -316,3 +316,11 @@ test "zn chat saves to the conversation store; /history and resume continue one"
     try std.testing.expectEqual(@as(usize, 3), e.msgs.items.len); // the system prompt too
     try std.testing.expectEqual(@as(usize, 2), (try store.list(arena, "")).len);
 }
+
+test "continue after a cut inside the thinking has the cap's remainder, not a fresh one" {
+    const T = turn.Engine;
+    try std.testing.expectEqual(@as(?usize, null), T.contCap(false, 4096, 100));
+    try std.testing.expectEqual(@as(?usize, null), T.contCap(true, 0, 0));
+    try std.testing.expectEqual(@as(?usize, 3996), T.contCap(true, 4096, 100));
+    try std.testing.expectEqual(@as(?usize, 256), T.contCap(true, 4096, 4090)); // never none
+}

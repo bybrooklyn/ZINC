@@ -26,6 +26,10 @@ pub fn interactive(c: *Chat, hist_path: []const u8) !void {
     if (!term.editable(0) or !term.editable(1)) return cooked(c, &hist);
     var raw = term.Raw.enter(0, c.disp.out) catch return cooked(c, &hist);
     defer raw.leave();
+    // engine diagnostics must not land in the live line: stderr to a file, shown above the prompt
+    var fp: [600]u8 = undefined;
+    if (std.fmt.bufPrintSentinel(&fp, "{s}/chat_diag.log", .{std.fs.path.dirname(hist_path) orelse "."}, 0)) |p| c.diag.start(p) else |_| {}
+    defer c.diag.stop(c.gpa);
     // Ctrl+C is a key here; SIGTERM ends the session like Ctrl+D
     shutdown.install() catch {};
     term.watchResize();
@@ -42,6 +46,7 @@ pub fn interactive(c: *Chat, hist_path: []const u8) !void {
     const out = c.disp.out;
     while (true) {
         ed.reset();
+        c.diag.flush(c.gpa, out, c.disp.color);
         const action = try readLine(c, &ed, &view, &poller, &list);
         switch (action) {
             .eof => {
