@@ -27,21 +27,33 @@ pub const VConfig = struct {
     pub fn parse(root: std.json.Value) ?VConfig {
         const v = (root.object.get("vision_config") orelse return null).object;
         var c: VConfig = .{};
+        // a negative or huge number is an unusable config, not a cast to wrap
+        var bad = false;
         const I = struct {
-            fn get(o: std.json.ObjectMap, k: []const u8, d: usize) usize {
+            fn get(o: std.json.ObjectMap, k: []const u8, d: usize, bad_: *bool) usize {
                 const x = o.get(k) orelse return d;
-                return if (x == .integer) @intCast(x.integer) else d;
+                if (x != .integer) return d;
+                if (x.integer < 0 or x.integer > 1 << 20) {
+                    bad_.* = true;
+                    return d;
+                }
+                return @intCast(x.integer);
             }
         };
-        c.depth = I.get(v, "depth", c.depth);
-        c.hidden = I.get(v, "hidden_size", c.hidden);
-        c.heads = I.get(v, "num_heads", c.heads);
-        c.inter = I.get(v, "intermediate_size", c.inter);
-        c.out = I.get(v, "out_hidden_size", c.out);
-        c.patch = I.get(v, "patch_size", c.patch);
-        c.merge = I.get(v, "spatial_merge_size", c.merge);
-        c.temporal = I.get(v, "temporal_patch_size", c.temporal);
-        c.pos_side = std.math.sqrt(I.get(v, "num_position_embeddings", c.pos_side * c.pos_side));
+        c.depth = I.get(v, "depth", c.depth, &bad);
+        c.hidden = I.get(v, "hidden_size", c.hidden, &bad);
+        c.heads = I.get(v, "num_heads", c.heads, &bad);
+        c.inter = I.get(v, "intermediate_size", c.inter, &bad);
+        c.out = I.get(v, "out_hidden_size", c.out, &bad);
+        c.patch = I.get(v, "patch_size", c.patch, &bad);
+        c.merge = I.get(v, "spatial_merge_size", c.merge, &bad);
+        c.temporal = I.get(v, "temporal_patch_size", c.temporal, &bad);
+        c.pos_side = std.math.sqrt(I.get(v, "num_position_embeddings", c.pos_side * c.pos_side, &bad));
+        if (bad) return null;
+        // every one of these is a divisor or a loop bound below; the head width must fit vision_attn
+        const nz = [_]usize{ c.depth, c.hidden, c.heads, c.inter, c.out, c.patch, c.merge, c.temporal, c.pos_side };
+        for (nz) |x| if (x == 0) return null;
+        if (c.hidden % c.heads != 0 or c.hidden / c.heads > vattn.max_hd) return null;
         return c;
     }
 
@@ -399,4 +411,54 @@ test "a tiny random encoder runs, is finite, and gives the same with and without
         try std.testing.expect(std.math.isFinite(x));
         try std.testing.expectApproxEqAbs(x, y, 1e-5);
     }
+}
+
+fn parseVConfigText(json_bytes: []const u8) !?VConfig {
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json_bytes, .{});
+    defer parsed.deinit();
+    return VConfig.parse(parsed.value);
+}
+
+test "vision config: a negative integer is rejected, not cast to usize" {
+    try std.testing.expectEqual(@as(?VConfig, null), try parseVConfigText("{\"vision_config\":{\"depth\":-1}}"));
+}
+
+test "vision config: spatial_merge_size 0 is rejected" {
+    try std.testing.expectEqual(@as(?VConfig, null), try parseVConfigText("{\"vision_config\":{\"spatial_merge_size\":0}}"));
+}
+
+test "vision config: num_heads 0 is rejected" {
+    try std.testing.expectEqual(@as(?VConfig, null), try parseVConfigText("{\"vision_config\":{\"num_heads\":0}}"));
+}
+
+test "vision config: num_position_embeddings 0 is rejected" {
+    try std.testing.expectEqual(@as(?VConfig, null), try parseVConfigText("{\"vision_config\":{\"num_position_embeddings\":0}}"));
+}
+
+test "vision config: head dim above vision_attn.max_hd is rejected" {
+    try std.testing.expectEqual(@as(?VConfig, null), try parseVConfigText("{\"vision_config\":{\"hidden_size\":1024,\"num_heads\":2}}"));
+}
+
+test "vision config: empty and full valid configs parse with the defaults" {
+    const empty = (try parseVConfigText("{\"vision_config\":{}}")).?;
+    const d: VConfig = .{};
+    try std.testing.expectEqual(d.depth, empty.depth);
+    try std.testing.expectEqual(d.hidden, empty.hidden);
+    try std.testing.expectEqual(d.heads, empty.heads);
+    try std.testing.expectEqual(d.pos_side, empty.pos_side);
+
+    const full = (try parseVConfigText(
+        "{\"vision_config\":{\"depth\":27,\"hidden_size\":1152,\"num_heads\":16,\"intermediate_size\":4304," ++
+            "\"out_hidden_size\":2048,\"patch_size\":16,\"spatial_merge_size\":2,\"temporal_patch_size\":2," ++
+            "\"num_position_embeddings\":2304}}",
+    )).?;
+    try std.testing.expectEqual(@as(usize, 27), full.depth);
+    try std.testing.expectEqual(@as(usize, 1152), full.hidden);
+    try std.testing.expectEqual(@as(usize, 16), full.heads);
+    try std.testing.expectEqual(@as(usize, 4304), full.inter);
+    try std.testing.expectEqual(@as(usize, 2048), full.out);
+    try std.testing.expectEqual(@as(usize, 16), full.patch);
+    try std.testing.expectEqual(@as(usize, 2), full.merge);
+    try std.testing.expectEqual(@as(usize, 2), full.temporal);
+    try std.testing.expectEqual(@as(usize, 48), full.pos_side);
 }
