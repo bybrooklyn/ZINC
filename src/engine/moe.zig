@@ -8,6 +8,7 @@ const Gpu = @import("gpu.zig").Gpu;
 const bpx = @import("bpx.zig");
 const matvec = mat.matvec;
 const State = @import("state.zig").State;
+const Pool = @import("pool.zig").Pool;
 const route_trace = @import("route_trace.zig");
 const math = @import("math.zig");
 const sigmoid = math.sigmoid;
@@ -226,10 +227,21 @@ pub const Batch = struct {
     sumx: []i32, // [n][gH] (bpBatch), per 64 values
     scx: []f32, // [n][gH]
     slot_y: []f32, // [n*k][H] one output per (token, expert) slot
+    // bpSplit, up to split_max tokens: each slot's gate_up output, its down input as int8,
+    // sums and scales per 64 ([s][2I], [s][I], [s][I/64]; s = slots)
+    sgu: []f32,
+    saq: []align(64) i8,
+    ssum: []i32,
+    ssc: []f32,
 
     pub fn init(a: std.mem.Allocator, c: *const Config, n: usize) !Batch {
         const k = c.top_k;
+        const s = @min(n, split_max) * k;
         return .{
+            .sgu = try a.alloc(f32, s * 2 * c.moe_inter),
+            .saq = try a.alignedAlloc(i8, .fromByteUnits(64), s * c.moe_inter),
+            .ssum = try a.alloc(i32, s * bpx.actGroups(c.moe_inter)),
+            .ssc = try a.alloc(f32, s * bpx.actGroups(c.moe_inter)),
             .aqx = try a.alignedAlloc(i8, .fromByteUnits(64), n * c.hidden_size), // kernels read 8-byte words
             .sumx = try a.alloc(i32, n * bpx.actGroups(c.hidden_size)),
             .scx = try a.alloc(f32, n * bpx.actGroups(c.hidden_size)),
@@ -506,7 +518,8 @@ fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: us
         }
     };
     var job: Job = .{ .c = c, .bp = bp, .b = b, .e_lo = e_lo, .ids = ids };
-    if (st.pool) |pl| pl.run(e_hi - e_lo, &job, Job.work) else for (0..e_hi - e_lo) |i| Job.work(&job, i);
+    const split = ids == null and (if (st.pool) |pl| bpSplit(c, pl, bp, b, n, e_lo, e_hi) else false);
+    if (!split) if (st.pool) |pl| pl.run(e_hi - e_lo, &job, Job.work) else for (0..e_hi - e_lo) |i| Job.work(&job, i);
     const out = out_ orelse return; // the caller sums slot_y
     var mine: [1024]bool = undefined;
     if (ids) |d| {
@@ -518,4 +531,82 @@ fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: us
         if (if (ids != null) !mine[e] else e < e_lo or e >= e_hi) continue;
         axpy(b.wts[slot], b.slot_y[slot * H ..][0..H], out[(slot / k) * H ..][0..H]);
     }
+}
+
+/// Batch rows bpSplit takes (its scratch is sized for them; decode's rounds are smaller).
+pub const split_max = 64;
+
+/// bpBatch with fewer experts than half the threads (decode's CPU misses): each expert's row
+/// tiles split across the pool, gate_up then down, so every thread reads. Each row's
+/// arithmetic is expertTokens'. False: not taken.
+fn bpSplit(c: *const Config, pl: *Pool, bp: bpx.Layer, b: *const Batch, n: usize, e_lo: usize, e_hi: usize) bool {
+    const I = c.moe_inter;
+    if (n > split_max or b.sgu.len < n * c.top_k * 2 * I) return false;
+    var list: [16]u16 = undefined;
+    var na: usize = 0;
+    for (e_lo..e_hi) |e| {
+        const ne = b.start[e + 1] - b.start[e];
+        if (ne == 0) continue;
+        if (ne > bpx.max_tokens or na == list.len) return false;
+        list[na] = @intCast(e);
+        na += 1;
+    }
+    const per = (pl.threads.len + 1) / @max(na, 1);
+    if (na == 0 or per < 2) return false;
+    const Job = struct {
+        c: *const Config,
+        bp: bpx.Layer,
+        b: *const Batch,
+        list: []const u16,
+        per: usize,
+        down: bool,
+        fn work(p: *anyopaque, i: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            const HH = j.c.hidden_size;
+            const II = j.c.moe_inter;
+            const kk = j.c.top_k;
+            const e = j.list[i / j.per];
+            const part = i % j.per;
+            const m = if (j.down) j.bp.dn[e] else j.bp.gu[e];
+            const t0 = m.n_row_tiles * part / j.per;
+            const t1 = m.n_row_tiles * (part + 1) / j.per;
+            if (t0 == t1) return;
+            if (!j.down and part == 0) @import("xtier.zig").note(j.bp, &.{@as(u32, e)});
+            const sub = m.tiles(t0, t1);
+            const g = bpx.actGroups(HH);
+            const g2 = bpx.actGroups(II);
+            const N = bpx.max_tokens;
+            var ap: [N][*]const i8 = undefined;
+            var sp: [N][*]const i32 = undefined;
+            var sc: [N][*]const f32 = undefined;
+            var yp: [N][*]f32 = undefined;
+            const slots = j.b.order[j.b.start[e]..j.b.start[e + 1]];
+            for (slots, 0..) |slot, s| {
+                yp[s] = if (j.down) j.b.slot_y[slot * HH + t0 * 8 ..].ptr else j.b.sgu[slot * 2 * II + t0 * 8 ..].ptr;
+                if (j.down) {
+                    ap[s] = j.b.saq[slot * II ..].ptr;
+                    sp[s] = j.b.ssum[slot * g2 ..].ptr;
+                    sc[s] = j.b.ssc[slot * g2 ..].ptr;
+                } else {
+                    const t = slot / kk;
+                    ap[s] = j.b.aqx[t * HH ..].ptr;
+                    sp[s] = j.b.sumx[t * g ..].ptr;
+                    sc[s] = j.b.scx[t * g ..].ptr;
+                }
+            }
+            const nt = slots.len;
+            if (nt >= bpx.gemm_min) bpx.xmat.gemm(&sub, ap[0..nt], sp[0..nt], sc[0..nt], yp[0..nt]) else for (0..nt) |s| bpx.xmat.gemv(&sub, ap[s], sp[s], sc[s], yp[s]);
+        }
+    };
+    var job: Job = .{ .c = c, .bp = bp, .b = b, .list = list[0..na], .per = per, .down = false };
+    pl.run(na * per, &job, Job.work);
+    const g2 = bpx.actGroups(I);
+    for (list[0..na]) |e| for (b.order[b.start[e]..b.start[e + 1]]) |slot| {
+        const gu = b.sgu[slot * 2 * I ..][0 .. 2 * I];
+        for (gu[0..I], gu[I..]) |*a, u| a.* = silu(a.*) * u;
+        bpx.quantRot(bpx.dnSigns(bp), gu[0..I], b.saq[slot * I ..][0..I], b.ssum[slot * g2 ..][0..g2], b.ssc[slot * g2 ..][0..g2]);
+    };
+    job.down = true;
+    pl.run(na * per, &job, Job.work);
+    return true;
 }
