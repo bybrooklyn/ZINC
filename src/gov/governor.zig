@@ -121,6 +121,7 @@ pub const Governor = struct {
     /// Stop the thread and wait for it (a stop wakes its sleep).
     pub fn halt(g: *Governor) void {
         g.stop.store(true, .release);
+        _ = shutdown.wake(); // the poll in wait() must not sleep out its period
         if (g.thread) |t| t.join();
         g.thread = null;
     }
@@ -220,14 +221,23 @@ pub const Governor = struct {
 
     /// Sleep a period, or less if the PSI trigger fires; whether it fired.
     fn wait(g: *Governor) bool {
-        // -1 fds are skipped; a Ctrl+C wakes it through the self-pipe
+        // -1 fds are skipped; a Ctrl+C wakes it through the self-pipe. Slice the
+        // sleep (20 ms) so halt()/stop is seen promptly even before install() wrote
+        // the pipe... (the pipe byte also wakes us, but only if fd() >= 0).
         var pfd = [_]std.posix.pollfd{
             .{ .fd = g.psi_fd orelse -1, .events = std.posix.POLL.PRI, .revents = 0 },
             .{ .fd = shutdown.fd(), .events = std.posix.POLL.IN, .revents = 0 },
         };
         const ms = if (g.o.vram_adapt != null) @min(g.o.period_ms, g.o.vram_ms) else g.o.period_ms;
-        const n = std.posix.poll(&pfd, @intCast(ms)) catch 0;
-        return n > 0 and pfd[0].revents & std.posix.POLL.PRI != 0;
+        var left: i32 = @intCast(ms);
+        while (left > 0) {
+            const slice = @min(left, 20);
+            const n = std.posix.poll(&pfd, slice) catch 0;
+            if (n > 0) return pfd[0].revents & std.posix.POLL.PRI != 0;
+            if (g.stop.load(.acquire) or shutdown.requested()) return false;
+            left -= slice;
+        }
+        return false;
     }
 
     /// One poll: read, classify, act. `now` in ms.

@@ -249,8 +249,14 @@ pub fn stop() void {
 fn drive(period_ms: u64) void {
     _ = @import("../gov/prio.zig").set(.helper);
     while (!stopping.load(.acquire)) {
-        var ts: std.c.timespec = .{ .sec = @intCast(period_ms / 1000), .nsec = @intCast((period_ms % 1000) * std.time.ns_per_ms) };
-        _ = std.c.nanosleep(&ts, &ts);
+        // slice the sleep: stop() joins this thread and must not wait out the period
+        var slept: u64 = 0;
+        while (slept < period_ms and !stopping.load(.acquire)) {
+            const step = @min(period_ms - slept, 20);
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(step * @as(u64, 1_000_000)) };
+            _ = std.c.nanosleep(&ts, &ts);
+            slept += step;
+        }
         const t = current orelse continue;
         if (warm.busy()) continue;
         var used: u64 = 0;

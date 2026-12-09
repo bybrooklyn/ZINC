@@ -34,6 +34,18 @@ pub fn fd() c.fd_t {
 /// Tests: ask for a stop without a signal (no poll wakes, no watchdog).
 pub fn request() void {
     if (count.fetchAdd(1, .acq_rel) == 0) since.store(monoMs(), .release);
+    // wake pollers too (a test stop should behave like a signal for joins), but only
+    // while a handler is installed: after uninstall() a leaked watchdog thread may
+    // still poll this pipe, and a stray byte would trip its 5 s forced exit in the
+    // (test) process long after the stop was forgotten
+    if (handled and pipe_fds[1] >= 0) _ = c.write(pipe_fds[1], "x", 1);
+}
+
+/// Wake every poll() on fd() without asking for a stop (thread joins at shutdown).
+/// Same guard: only a live handler's process should wake its watchdog (which exits
+/// when the poll returns and count is still 0, i.e. a wake() without a stop).
+pub fn wake() void {
+    if (handled and pipe_fds[1] >= 0) _ = c.write(pipe_fds[1], "x", 1);
 }
 
 /// Tests: forget a request (the watchdog only runs after `install`).
@@ -122,7 +134,12 @@ fn setHandler(h: ?c.Sigaction.handler_fn) void {
 
 fn watch() void {
     var p = [_]c.pollfd{.{ .fd = pipe_fds[0], .events = c.POLL.IN, .revents = 0 }};
-    while (c.poll(&p, 1, -1) <= 0) {}
+    // A wake() (joins at shutdown) also lands here, with no stop asked for: only a
+    // real stop (count > 0) starts the countdown; a bare wake just loops back.
+    while (true) {
+        while (c.poll(&p, 1, -1) <= 0) {}
+        if (count.load(.acquire) > 0) break;
+    }
     say("\nzn: shutting down (Ctrl+C again to force)\n");
     var waited: u32 = 0;
     while (count.load(.acquire) < 2 and waited < watchdog_ms) : (waited += 10) {

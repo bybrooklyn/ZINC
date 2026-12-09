@@ -3,6 +3,7 @@
 //! fit `cap_bytes`. A workspace named by a stored conversation is never touched.
 const std = @import("std");
 const sf = @import("sandbox_files.zig");
+const shutdown = @import("../sys/shutdown.zig");
 
 pub const max_age_s: i64 = 7 * 24 * 3600;
 pub const cap_bytes: u64 = 10 << 30;
@@ -88,10 +89,18 @@ pub const Job = struct {
         j.once();
         var waited: u64 = 0;
         while (!j.done.load(.acquire)) {
-            var ts: std.c.timespec = .{ .sec = 1, .nsec = 0 };
-            _ = std.c.nanosleep(&ts, null);
-            waited += 1;
-            if (waited >= j.every_s) {
+            // poll the shutdown self-pipe in 20 ms slices: a stop (or done) must not
+            // wait out a whole second, and a second Ctrl+C writes to the same pipe
+            var pfd = [_]std.posix.pollfd{.{ .fd = shutdown.fd(), .events = std.posix.POLL.IN, .revents = 0 }};
+            if (pfd[0].fd >= 0) {
+                _ = std.posix.poll(&pfd, 20) catch {};
+            } else {
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+            }
+            if (j.done.load(.acquire) or shutdown.requested()) break;
+            waited += 20;
+            if (waited >= j.every_s * 1000) {
                 waited = 0;
                 j.once();
             }

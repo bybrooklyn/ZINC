@@ -8,6 +8,17 @@ const waitExit = @import("../sys/shutdown_test.zig").waitExit;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
+/// Busy loops for the brief load window around SIGINT (see below; own threads, always joined).
+fn spin(stop: *std.atomic.Value(bool)) void {
+    var x: u64 = 0x9e3779b97f4a7c15;
+    while (!stop.load(.acquire)) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        if (x == 0xdeadbeefcafe) std.debug.print("{d}", .{x});
+    }
+}
+
 pub fn freePort() !u16 {
     const s = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
     defer _ = c.close(s);
@@ -127,6 +138,18 @@ test "serve: SIGINT mid-stream ends the stream cleanly and exits 0 quickly" {
         try got.appendSlice(gpa, chunk[0..@intCast(n)]);
     }
     try std.testing.expect(std.mem.indexOf(u8, got.items, "[DONE]") == null); // really mid-stream
+    // Bounded load, just for the SIGINT-to-exit window: at most nproc/2 spinners, started
+    // just before the signal and stopped (joined) the moment the child exits — saturating
+    // every core for the rest of the test starves other tests sharing this tier/binary.
+    var stop_spin = std.atomic.Value(bool).init(false);
+    const nspin = @min(32, @max(1, (std.Thread.getCpuCount() catch 8) / 2));
+    var spinners: [32]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer { // any early error return still stops the load at once
+        stop_spin.store(true, .release);
+        for (spinners[0..spawned]) |*t| t.join();
+    }
+    while (spawned < nspin) : (spawned += 1) spinners[spawned] = try std.Thread.spawn(.{}, spin, .{&stop_spin});
     const t0 = std.Io.Timestamp.now(io, .awake);
     try std.testing.expectEqual(@as(c_int, 0), c.kill(pid, .INT));
     while (true) {
@@ -134,10 +157,16 @@ test "serve: SIGINT mid-stream ends the stream cleanly and exits 0 quickly" {
         if (n <= 0) break;
         try got.appendSlice(gpa, chunk[0..@intCast(n)]);
     }
+    const exit_code = waitExit(pid, 4000); // null past the bound; serve's own watchdog is 5 s
+    const t_exit = std.Io.Timestamp.now(io, .awake);
+    stop_spin.store(true, .release); // load ends here, not at test end
+    for (spinners[0..spawned]) |*t| t.join();
+    spawned = 0;
     try std.testing.expect(std.mem.endsWith(u8, got.items, "\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
     try std.testing.expect(std.mem.count(u8, got.items, "\"finish_reason\":null") < 60000);
-    try std.testing.expectEqual(@as(?u8, 0), waitExit(pid, 4000));
-    const ms = @divTrunc(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds, std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(?u8, 0), exit_code);
+    const ms = @divTrunc(t0.durationTo(t_exit).nanoseconds, std.time.ns_per_ms);
+    std.debug.print("serve_stop: SIGINT-to-exit {d} ms\n", .{ms});
     try std.testing.expect(ms < 2500);
     // the graceful path: the notice, and every connection ended before the frees
     const said = try tmp.dir.readFileAlloc(io, "child.log", gpa, .limited(1 << 20));

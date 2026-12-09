@@ -362,9 +362,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         }
     };
     var gc: tools.workspace_gc.Job = .{ .gpa = gpa, .io = io, .data = data, .ctx = cstore, .referenced = Refs.ids };
-    const gc_thread: ?std.Thread = if (tools_on) std.Thread.spawn(.{}, tools.workspace_gc.Job.run, .{&gc}) catch null else null;
+    var gc_thread: ?std.Thread = if (tools_on) std.Thread.spawn(.{}, tools.workspace_gc.Job.run, .{&gc}) catch null else null;
     defer if (gc_thread) |t| {
         gc.done.store(true, .release);
+        shutdown.wake();
         t.join();
     };
     const scfg: http.ServerConfig = .{
@@ -411,6 +412,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     // before the watchdog's forced exit (5 s after the signal)
     if (sched) |s| s.stop();
     g.halt();
+    if (gc_thread) |t| { // the GC thread joined now, not in a defer after the saves
+        gc_thread = null;
+        gc.done.store(true, .release);
+        shutdown.wake();
+        t.join();
+    }
     const open = sessions.unsaved();
     if (open > 0) {
         try out.print("zn serve: saving {d} conversation(s)\n", .{open});
