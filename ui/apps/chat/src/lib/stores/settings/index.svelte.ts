@@ -18,7 +18,7 @@ interface ZnPrompt {
 }
 interface ZnSettings {
 	instructions: string;
-	thinking: 'off' | 'low' | 'high' | 'xhigh';
+	thinking: 'auto' | 'off' | 'low' | 'medium' | 'high' | 'xhigh';
 	tools: { enabled: boolean; mode: 'auto' | 'manual' };
 	theme: string;
 	prompt?: ZnPrompt;
@@ -65,7 +65,7 @@ class SettingsStore {
 			Object.assign(this.config, {
 				[SETTINGS_KEYS.SYSTEM_MESSAGE]: s.instructions ?? '',
 				[SETTINGS_KEYS.THEME]: s.theme || this.config[SETTINGS_KEYS.THEME],
-				zincThinking: s.thinking ?? 'high',
+				zincThinking: s.thinking ?? 'auto',
 				zincToolMode: s.tools?.mode ?? 'auto',
 				zincTools: s.tools?.enabled ?? true
 			});
@@ -82,7 +82,7 @@ class SettingsStore {
 		const body: ZnSettings = {
 			instructions: (c[SETTINGS_KEYS.SYSTEM_MESSAGE] as string) ?? '',
 			theme: c[SETTINGS_KEYS.THEME] as string,
-			thinking: (c.zincThinking as ZnSettings['thinking']) ?? 'high',
+			thinking: (c.zincThinking as ZnSettings['thinking']) ?? 'auto',
 			tools: { enabled: c.zincTools !== false, mode: (c.zincToolMode as 'auto' | 'manual') ?? 'auto' }
 		};
 		if (this.promptDefault) {

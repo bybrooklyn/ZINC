@@ -11,15 +11,17 @@
 	let { disabled = false }: { disabled?: boolean } = $props();
 
 	const LEVELS = [
+		{ hint: 'Default: by the question', label: 'Auto', value: 'auto' },
 		{ hint: 'Answers at once', label: 'Off', value: 'off' },
 		{ hint: null, label: 'Low', value: 'low' },
-		{ hint: 'Default', label: 'High', value: 'high' },
+		{ hint: null, label: 'Medium', value: 'medium' },
+		{ hint: null, label: 'High', value: 'high' },
 		{ hint: null, label: 'Extra High', value: 'xhigh' }
 	];
 	type Level = (typeof LEVELS)[number];
 
 	let isOpen = $state(false);
-	let current = $derived((settingsStore.config.zincThinking as string) ?? 'high');
+	let current = $derived((settingsStore.config.zincThinking as string) ?? 'auto');
 	let isOff = $derived(current === 'off');
 	// a phone picks the level in a drawer, where a thumb reaches it
 	let isMobile = $derived(deviceStore.isMobile);

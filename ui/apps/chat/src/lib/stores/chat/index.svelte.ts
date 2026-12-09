@@ -49,7 +49,7 @@ class ChatStore {
 			['temperature', 'top_p', 'top_k', 'max_tokens'].flatMap((k) => (String(c[k] ?? '').trim() !== '' && Number.isFinite(Number(c[k])) ? [[k, Number(c[k])]] : []))
 		);
 		// ZInC: rich answers only when on, so a turn without them is sent as before
-		return { thinking: c.zincThinking ?? 'high', tools: c.zincTools !== false, ...sampling, ...(c.zincRich === true ? { rich: true } : {}) };
+		return { thinking: c.zincThinking ?? 'auto', tools: c.zincTools !== false, ...sampling, ...(c.zincRich === true ? { rich: true } : {}) };
 	}
 
 	async sendMessage(content: string, files: ChatUploadedFile[] = []): Promise<void> {

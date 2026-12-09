@@ -1,6 +1,7 @@
 // Dev-only mock of zn's API (docs/29) with canned replies; not shipped.
 // bun mock/server.ts [--port 9932] [--legacy] [--key SECRET] [--setup] [--dist DIR] [--rich]
 // Serves dist/ too, so `bun run build && bun mock/server.ts` is the whole app.
+// --think-ms N slows the thinking (40); --think-art puts code fences and block art in it.
 // --legacy answers only /v1 (an old zn); --key wants a Bearer key; --setup shows the wizard;
 // --rich seeds rich answers (mock/rich.ts), which a turn with settings.rich also gets.
 import { existsSync, readdirSync } from 'node:fs';
@@ -13,6 +14,10 @@ const PORT = Number(opt('--port') ?? 9932);
 const LEGACY = argv.includes('--legacy');
 const SETUP = argv.includes('--setup');
 const KEY = opt('--key');
+const THINK_MS = Number(opt('--think-ms') ?? 40);
+const THINK = argv.includes('--think-art')
+	? '**Analyze the Request:**\nOkay, so the user wants a story. Let me sketch the characters first.\n```rust\nfn main() { println!("♥"); }\n```\n████████████████████████████████████████████████████████████████████████████████\n▓▓▓▒▒▒░░░ ████ ▓▓▓▒▒▒░░░ ████ ▓▓▓▒▒▒░░░ ████ ▓▓▓▒▒▒░░░ ████ ▓▓▓▒▒▒░░░ ████ ▓▓▓▒▒▒░░░\nNow let me check the ending of the second paragraph carefully.\n思考は日本語で続きます、とても長い文です。\nWait, I should double-check the rules before writing.\n'
+	: 'Let me think about this.\nThe user asked something.\nI will answer with a table, code and math.\nCheck the sources.\n';
 const DIST = opt('--dist') ?? join(import.meta.dir, '..', 'dist');
 
 type Msg = Record<string, unknown> & { role: string; content: string };
@@ -24,7 +29,7 @@ const stopped = new Set<string>();
 const always = new Set<string>();
 let settings = {
 	instructions: '',
-	thinking: 'high',
+	thinking: 'auto',
 	tools: { enabled: true, mode: 'auto' },
 	theme: 'system',
 	prompt: { enabled: true, text: '', personality: 'friendly', custom: '', verbosity: 'balanced', api: false }
@@ -111,11 +116,11 @@ function sse(conv: Conv | null, user: string, wantSettings: typeof settings): Re
 				};
 				if (conv) send({ type: 'start', conversation: cid, user: conv.messages.at(-1)?.id, assistant: msg.id }, 'zinc');
 				try {
-					for (const w of 'Let me think about this.\nThe user asked something.\nI will answer with a table, code and math.\nCheck the sources.\n'.split(/(?<= )/)) {
+					for (const w of THINK.split(/(?<= )/)) {
 						if (stopped.has(cid)) throw 0;
 						msg.reasoning += w;
 						delta({ reasoning_content: w });
-						await sleep(40);
+						await sleep(THINK_MS);
 					}
 					if (conv && tools.enabled && /search|zig/i.test(user))
 						await tool('web_search', { query: user }, `Searching “${user.slice(0, 30)}”`, { summary: `Searched “${user.slice(0, 30)}” · read 4 pages`, ms: 812, preview: 'Zig 0.16 release notes…', sources: SOURCES });

@@ -25,7 +25,7 @@ export const SETTING_CONFIG_DEFAULT: Record<string, SettingsConfigValue> = {
 	zincPrompt: '',
 	zincPromptApi: false,
 	zincPromptOn: true,
-	zincThinking: 'high',
+	zincThinking: 'auto',
 	zincToolMode: 'auto',
 	zincTools: true,
 	zincVerbosity: 'balanced'

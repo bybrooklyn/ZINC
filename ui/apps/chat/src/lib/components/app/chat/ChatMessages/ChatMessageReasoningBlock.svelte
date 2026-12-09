@@ -3,6 +3,7 @@
 	import { REASONING_SCROLL_AT_BOTTOM_THRESHOLD_PX, SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessageExtra } from '#lib/types/index.ts';
+	import { Headliner } from '#lib/utils/headline.ts';
 
 	interface Props {
 		/** ZInC: the reasoning text; pending while it streams */
@@ -47,15 +48,48 @@
 	});
 	const shimmerTitle = $derived(isPending && isStreaming);
 
-	// ZInC: the last lines of the reasoning under the closed header, live while it streams.
-	// Only the tail is looked at, so a long trace costs the same per token as a short one.
-	const PREVIEW_LINES = 3;
-	const PREVIEW_TAIL_CHARS = 600;
-	const preview = $derived.by(() => {
-		if (open || !section.content) return '';
-		const tail = section.content.slice(-PREVIEW_TAIL_CHARS);
-		const lines = tail.split('\n').filter((l) => l.trim() !== '');
-		return lines.slice(-PREVIEW_LINES).join('\n');
+	// ZInC: while it streams, one line under the closed header: what the model is working on
+	// (headline.ts reads it off the thinking; no extra model pass) and a timer. Click opens it all.
+	let hl = new Headliner();
+	let fed = 0;
+	let latest = '';
+	let shown = $state('');
+	let shownAt = 0;
+	let startedAt = 0;
+	let elapsed = $state(0);
+	const live = $derived(isPending && isStreaming && !open && section.content !== '');
+
+	$effect(() => {
+		const c = section.content;
+		if (c.length < fed) {
+			hl = new Headliner();
+			fed = 0;
+		}
+		if (c.length > fed) {
+			hl.feed(c.slice(fed));
+			fed = c.length;
+			latest = hl.head;
+		}
+	});
+
+	$effect(() => {
+		if (!(isPending && isStreaming)) {
+			startedAt = 0;
+			return;
+		}
+		startedAt = Date.now();
+		shown = '';
+		shownAt = 0;
+		const timer = setInterval(() => {
+			const now = Date.now();
+			elapsed = (now - startedAt) / 1000;
+			// a headline stays up for a moment before the next one replaces it
+			if (latest !== shown && now - shownAt >= 800) {
+				shown = latest;
+				shownAt = now;
+			}
+		}, 250);
+		return () => clearInterval(timer);
 	});
 
 	let scrollEl: HTMLDivElement | undefined = $state();
@@ -150,28 +184,19 @@
 	</div>
 </CollapsibleContentBlock>
 
-{#if preview}
+{#if live}
 	<!-- ZInC: click opens the full trace, as the header does -->
 	<button
-		class="reasoning-preview -mt-1 mb-2 block w-full cursor-pointer border-l border-muted-foreground/25 pl-3 text-left text-caption leading-snug wrap-break-word whitespace-pre-wrap text-muted-foreground"
+		class="reasoning-preview -mt-1 mb-2 block w-full cursor-pointer truncate border-l border-muted-foreground/25 pl-3 text-left text-caption leading-snug text-muted-foreground"
 		data-slot="zinc-reasoning-preview"
 		onclick={onToggle}
 		type="button"
 	>
-		{preview}
+		{shown || 'Thinking'} · {elapsed.toFixed(1)}s
 	</button>
 {/if}
 
 <style>
-	.reasoning-preview {
-		/* the newest lines at the bottom; older ones are cut off above, no fade */
-		display: flex;
-		flex-direction: column;
-		justify-content: flex-end;
-		max-height: 3lh;
-		overflow: hidden;
-	}
-
 	.reasoning-content.is-clamped {
 		/* page zoom shrinks the viewport, keep the box inside it */
 		max-height: min(28rem, 50dvh);
