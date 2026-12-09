@@ -134,6 +134,8 @@ pub const Gpu = struct {
     n_xslots: usize = 0,
     hcum: ?hal.Func = null, // k_hc_up_mix (CUDA's mv_spec only); hcum_off: not in this module
     hcum_off: bool = false,
+    siluq: ?hal.Func = null, // k_mv_silu_q8_512, likewise
+    siluq_off: bool = false,
     k8: ?[3]hal.Func = null, // k_quant_x, mv_warp_q8q8, mv_block_q8q8 (looked up once)
     k_skinny: [5][2]?hal.Func = @splat(@splat(null)), // [SkinnyFmt][warp]
     params: std.AutoHashMapUnmanaged(hal.Func, Params) = .empty, // sizes for graph records
@@ -1131,6 +1133,29 @@ pub const Gpu = struct {
         var iv = inv_hc;
         var params = [_]?*anyopaque{ &pw, &pr, &pn, &po, &pq, &ps, &hh, &iv };
         try self.launch(self.hcum.?, .{ @intCast(H / 64), 1, 1 }, .{ 1024, 1, 1 }, 0, &params);
+        return true;
+    }
+
+    /// y = down (silu(g) * u): k_silu_mul_q and the down matvec (512 columns, T = 32) in one
+    /// launch, bit for bit. False: no such kernel here; run them apart.
+    pub fn mvSiluDown(self: *Gpu, down: Mat, g: hal.DevPtr, u: hal.DevPtr, y: hal.DevPtr) !bool {
+        if (hal.metal or hal.vulkan() or self.siluq_off or !self.act8 or down.cols != 512) return false;
+        const w = self.findHit(down) orelse return false;
+        if (!w.q8 or w.fact or w.gl != 6) return false;
+        const pk = (try self.specFor(.q8q8, down.rows, 512)) orelse return false;
+        if (pk.t != 32) return false; // (its sums are T = 32's)
+        if (self.siluq == null) self.siluq = self.func("k_mv_silu_q8_512") catch {
+            self.siluq_off = true;
+            return false;
+        };
+        if (prof.on) prof.shape(down.rows, down.cols);
+        var pw = w.dev;
+        var pg = g;
+        var pu = u;
+        var py = y;
+        var rows: u32 = @intCast(down.rows);
+        var params = [_]?*anyopaque{ &pw, &pg, &pu, &py, &rows };
+        try self.launch(self.siluq.?, .{ @intCast((down.rows + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &params);
         return true;
     }
 

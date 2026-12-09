@@ -213,6 +213,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         return 1;
     };
     defer gpu.deinit();
+    {
+        var tb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try out.print("tune file {s}: {d} picks\n", .{ gpu.tunePath(&tb) catch "(none)", gpu.spec.tuned.count() });
+    }
     const n_layers = env("ZINC_BENCH_LAYERS", 4);
     const vocab = env("ZINC_BENCH_VOCAB", full_vocab / 4);
     var model = try build(gpa, n_layers, vocab, null);

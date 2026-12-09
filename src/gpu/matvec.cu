@@ -1277,6 +1277,39 @@ extern "C" __global__ void __launch_bounds__(1024) k_hc_up_mix(const unsigned ch
     }
 }
 
+// k_silu_mul_q then mvs_q8q8_512_32 (the shared expert's down projection) in one launch: each
+// block quantizes silu(g) * u itself (8 warps, a group of 64 each), then its 8 rows' sums are
+// mvs_q8q8_512_32's, bit for bit.
+extern "C" __global__ void __launch_bounds__(256) k_mv_silu_q8_512(const unsigned char *w, const float *g, const float *u, float *y,
+                                                                   unsigned rows) {
+    __shared__ __align__(16) signed char sq[512];
+    __shared__ float ss[8];
+    constexpr size_t RB = (512 + 512 / 32 + 15) & ~15u;
+    const unsigned t = threadIdx.x & 31, rr = threadIdx.x >> 5, row = blockIdx.x * 8 + rr;
+    const unsigned char *r = w + (size_t)(row < rows ? row : rows - 1) * RB;
+    const int4 v = ((const int4 *)r)[t];
+    const float s = __half2float(((const __half *)(r + 512))[t / 4]);
+    const unsigned b0 = rr * 64;
+    const float a0 = siluf(g[b0 + t]) * u[b0 + t], a1 = siluf(g[b0 + 32 + t]) * u[b0 + 32 + t];
+    float m = fmaxf(fabsf(a0), fabsf(a1));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const float iv = m > 0.f ? 127.f / m : 0.f;
+    sq[b0 + t] = (signed char)__float2int_rn(a0 * iv);
+    sq[b0 + 32 + t] = (signed char)__float2int_rn(a1 * iv);
+    if (t == 0) ss[rr] = m / 127.f;
+    __syncthreads();
+    const int4 a = ((const int4 *)sq)[t];
+    const float sx = ss[t / 4];
+    int d = __dp4a(v.x, a.x, 0);
+    d = __dp4a(v.y, a.y, d);
+    d = __dp4a(v.z, a.z, d);
+    d = __dp4a(v.w, a.w, d);
+    float acc = 0.f;
+    acc += s * sx * (float)d;
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if (t == 0 && row < rows) y[row] = acc;
+}
+
 extern "C" __global__ void k_silu_mul_q(float *gt, const float *u, signed char *xq, float *xs, unsigned n) {
     unsigned g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (g * 64 >= n) return;

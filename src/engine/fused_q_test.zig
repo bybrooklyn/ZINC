@@ -61,6 +61,7 @@ test "k_rank_act_q and k_silu_mul_q equal the float op then k_quant_x, bit for b
 test "k_hc_up_mix equals k_rank_act_q, mvs_q8q8_256_16 and k_mix_q, bit for bit" {
     const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
+    if (hal.vulkan() or hal.metal) return @import("../testkit.zig").skip("CUDA only (mv_spec.cuh)", .{});
     const H = 2048;
     const rb = 272; // 256 int8, 4 f16 scales, padding
     var prng = std.Random.DefaultPrng.init(0x4c5e);
@@ -129,5 +130,66 @@ test "k_hc_up_mix equals k_rank_act_q, mvs_q8q8_256_16 and k_mix_q, bit for bit"
     };
     defer for (got) |g| for (g) |o| testing.allocator.free(o);
     for (0..3) |i| try testing.expectEqualSlices(u32, @ptrCast(got[0][i]), @ptrCast(got[1][i]));
+    try testing.expect(!gpu.failed);
+}
+
+test "k_mv_silu_q8_512 equals k_silu_mul_q then mvs_q8q8_512_32, bit for bit" {
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    if (hal.vulkan() or hal.metal) return @import("../testkit.zig").skip("CUDA only (mv_spec.cuh)", .{});
+    const rows = 2048;
+    const rb = 528; // 512 int8, 8 f16 scales
+    var prng = std.Random.DefaultPrng.init(0x511);
+    const rnd = prng.random();
+    const wb = try testing.allocator.alignedAlloc(u8, .@"16", rows * rb);
+    defer testing.allocator.free(wb);
+    for (0..rows) |r| {
+        const row = wb[r * rb ..][0..rb];
+        for (row[0..512]) |*b| b.* = rnd.int(u8);
+        for (0..8) |g| std.mem.writeInt(u16, row[512 + 2 * g ..][0..2], @bitCast(@as(f16, @floatCast(0.0004 + 0.0001 * rnd.float(f32)))), .little);
+    }
+    var g: [512]f32 = undefined;
+    var u: [512]f32 = undefined;
+    for (&g, &u) |*a, *b| {
+        a.* = rnd.floatNorm(f32) * 3;
+        b.* = rnd.floatNorm(f32);
+    }
+    const dw = try gpu.allocF32(wb.len / 4);
+    const dg = try gpu.allocF32(512);
+    const du = try gpu.allocF32(512);
+    const dq = try gpu.allocF32(512 / 4);
+    const ds = try gpu.allocF32(512 / 64);
+    const y = [2]hal.DevPtr{ try gpu.allocF32(rows), try gpu.allocF32(rows) };
+    defer for ([_]hal.DevPtr{ dw, dg, du, dq, ds, y[0], y[1] }) |p| gpu.freeDev(p);
+    try gpu.put(dw, @as([*]const f32, @ptrCast(wb.ptr))[0 .. wb.len / 4]);
+    try gpu.put(du, &u);
+    var pw = dw;
+    var pg = dg;
+    var pu = du;
+    var pq = dq;
+    var ps = ds;
+    var nn: u32 = 512;
+    var nr: u32 = rows;
+    { // apart (k_silu_mul_q rewrites g)
+        try gpu.put(dg, &g);
+        var p1 = [_]?*anyopaque{ &pg, &pu, &pq, &ps, &nn };
+        try gpu.launch(try gpu.func("k_silu_mul_q"), .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        var py = y[0];
+        var p2 = [_]?*anyopaque{ &pw, &pq, &ps, &py, &nr };
+        try gpu.launch(try gpu.func("mvs_q8q8_512_32"), .{ rows * 32 / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &p2);
+    }
+    { // fused
+        try gpu.put(dg, &g);
+        var py = y[1];
+        var p = [_]?*anyopaque{ &pw, &pg, &pu, &py, &nr };
+        try gpu.launch(try gpu.func("k_mv_silu_q8_512"), .{ rows / 8, 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+    }
+    var got: [2][]f32 = undefined;
+    for (&got, y) |*o, p| {
+        o.* = try testing.allocator.alloc(f32, rows);
+        try gpu.get(o.*, p);
+    }
+    defer for (got) |o| testing.allocator.free(o);
+    try testing.expectEqualSlices(u32, @ptrCast(got[0]), @ptrCast(got[1]));
     try testing.expect(!gpu.failed);
 }

@@ -619,6 +619,7 @@ pub const Dev = struct {
         const gpu = d.gpu;
         try gpu.mvDevMany(&.{ m.sh_gate, m.sh_up }, d.xl, d.sg);
         if (!scale_done) try gpu.mvDev(m.sh_scale, d.xl, d.scale);
+        if (!no_fuse and c.shared_inter == 512 and try gpu.mvSiluDown(m.sh_down, d.sg, d.su, d.shy)) return;
         var sg = d.sg;
         var su = d.su;
         var S: u32 = @intCast(c.shared_inter);
