@@ -633,11 +633,17 @@ pub const Gpu = struct {
             return false;
         };
         self.run(w, m, n, x, y) catch |e| {
-            self.failed = true;
+            if (!softHostError(e)) self.failed = true;
             std.debug.print("zn: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
             return false;
         };
         return true;
+    }
+
+    /// Errors a host-path multiply falls back from for that matrix alone: the CPU computes it
+    /// and later calls still use the GPU (q6 without int8 activations, or no kernel for it).
+    fn softHostError(e: anyerror) bool {
+        return e == error.Q6NeedsAct8 or e == error.Q6NoKernel;
     }
 
     fn run(self: *Gpu, w: Hit, m: Mat, n: usize, x: []const f32, y: []f32) !void {
@@ -654,7 +660,6 @@ pub const Gpu = struct {
             std.debug.assert(x.len == n * m.cols and y.len == n * m.rows);
             total += y.len;
         }
-        for (ws) |w| if (w.q6) return error.Q6NeedsDeviceStep; // (q6 rows have no float-activation kernels)
         try self.reserve(@max(x.len, total));
         const hx: [*]f32 = @ptrCast(@alignCast(self.hx.host_ptr.?));
         const hy: [*]f32 = @ptrCast(@alignCast(self.hy.host_ptr.?));
@@ -663,6 +668,21 @@ pub const Gpu = struct {
 
         var off: usize = 0;
         for (ws, ms, ys) |w, m, y| {
+            if (w.q6) {
+                // q6 rows have no float-activation kernels: run the device step's dispatch (the
+                // int8 kernels on a quantized x, or the skinny ones) on the uploaded x. Direct
+                // launches: the download below reads the outputs this same turn.
+                const graphs = self.graphs_on;
+                self.graphs_on = false;
+                defer self.graphs_on = graphs;
+                if (n > 1) {
+                    try self.mmHit(w, m.enc, m.rows, m.cols, n, self.dx, self.dy + off * 4);
+                } else {
+                    try self.mvHit(w, m.enc, m.rows, m.cols, self.dx, self.dy + off * 4);
+                }
+                off += y.len;
+                continue;
+            }
             var pw = w.dev;
             var px = self.dx;
             var py = self.dy + off * 4;
@@ -710,7 +730,7 @@ pub const Gpu = struct {
         var ws: [max_group]Hit = undefined;
         for (ms, 0..) |m, i| ws[i] = self.findHit(m) orelse return false;
         self.runMany(ws[0..ms.len], ms, n, x, ys) catch |e| {
-            self.failed = true;
+            if (!softHostError(e)) self.failed = true;
             std.debug.print("zn: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
             return false;
         };

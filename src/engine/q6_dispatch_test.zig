@@ -11,6 +11,7 @@ const descr = @import("descr.zig");
 const prec = @import("gpu_prec.zig");
 const offload = @import("offload.zig");
 const model_zig = @import("model.zig");
+const devstep = @import("devstep.zig");
 const tiny = @import("testdata.zig");
 
 const Pair = struct { m8: Mat, m6: Mat };
@@ -243,29 +244,110 @@ test "q6 weights: k_q6_unpack makes uploadQ8's bytes, padding included" {
     }
 }
 
-test "q6 weights: no int8 consumer reads them (the host matvec refuses, fused kernels decline)" {
+test "q6 weights: host-path matvec, matmat and matvecs equal the device step's, bit for bit" {
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    try setup(gpu);
+    defer gpu.dropSlots();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x7171);
+    const a = arena.allocator();
+    const rnd = prng.random();
+    const cols = 2048;
+    // two matrices: matvecs runs them in one host-path round trip
+    const p = try makePair(a, rnd, 301, cols);
+    const q = try makePair(a, rnd, 130, cols);
+    try gpu.uploadQ8(p.m8);
+    try gpu.uploadQ8(q.m8);
+    try gpu.uploadQ6(p.m6);
+    try gpu.uploadQ6(q.m6);
+    for ([_]usize{ 1, 3, 40 }) |n| {
+        const x = try a.alloc(f32, n * cols);
+        for (x) |*v| v.* = rnd.floatNorm(f32);
+        const host = try a.alloc(f32, n * p.m6.rows);
+        const ok = if (n == 1) gpu.matvec(p.m6, x, host) else gpu.matmat(p.m6, n, x, host);
+        try testing.expect(ok);
+        try testing.expect(!gpu.failed);
+        // the same multiply through the device step's dispatch
+        const dx = try gpu.allocF32(n * cols);
+        const dy = try gpu.allocF32(n * p.m6.rows);
+        defer gpu.freeDev(dx);
+        defer gpu.freeDev(dy);
+        try gpu.put(dx, x);
+        if (n == 1) try gpu.quantX(dx, cols); // (the int8 copy the mvs kernels read)
+        try gpu.mmDev(p.m6, n, dx, dy);
+        const dev = try a.alloc(f32, n * p.m6.rows);
+        try gpu.get(dev, dy);
+        try testing.expectEqualSlices(u32, @ptrCast(dev), @ptrCast(host));
+        // and the int8 copy holding the same codes and scales
+        const d8 = try gpu.allocF32(n * p.m8.rows);
+        defer gpu.freeDev(d8);
+        try gpu.mmDev(p.m8, n, dx, d8);
+        const ref = try a.alloc(f32, n * p.m8.rows);
+        try gpu.get(ref, d8);
+        try testing.expectEqualSlices(u32, @ptrCast(ref), @ptrCast(host));
+    }
+    // matvecs: one x, both q6 matrices, one host-path round trip each
+    {
+        const x = try a.alloc(f32, cols);
+        for (x) |*v| v.* = rnd.floatNorm(f32);
+        const yp = try a.alloc(f32, p.m6.rows);
+        const yq = try a.alloc(f32, q.m6.rows);
+        try testing.expect(gpu.matvecs(&.{ p.m6, q.m6 }, x, &.{ yp, yq }));
+        try testing.expect(!gpu.failed);
+        const dx = try gpu.allocF32(cols);
+        const dp = try gpu.allocF32(p.m6.rows);
+        const dq = try gpu.allocF32(q.m6.rows);
+        defer for ([_]hal.DevPtr{ dx, dp, dq }) |d| gpu.freeDev(d);
+        try gpu.put(dx, x);
+        try gpu.mvDev(p.m6, dx, dp);
+        try gpu.mvDev(q.m6, dx, dq);
+        const rp = try a.alloc(f32, p.m6.rows);
+        const rq = try a.alloc(f32, q.m6.rows);
+        try gpu.get(rp, dp);
+        try gpu.get(rq, dq);
+        try testing.expectEqualSlices(u32, @ptrCast(rp), @ptrCast(yp));
+        try testing.expectEqualSlices(u32, @ptrCast(rq), @ptrCast(yq));
+    }
+    try testing.expect(!gpu.failed);
+}
+
+test "q6 weights: no int8 activations or kernel falls back for that matrix, not for the run" {
     const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
     try setup(gpu);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var prng = std.Random.DefaultPrng.init(0x7171);
+    var prng = std.Random.DefaultPrng.init(0x7272);
     const p = try makePair(arena.allocator(), prng.random(), 256, 512);
     try gpu.uploadQ6(p.m6);
     const x = try arena.allocator().alloc(f32, 512);
     const y = try arena.allocator().alloc(f32, 256);
     @memset(x, 1);
-    try testing.expect(!gpu.matvec(p.m6, x, y)); // (runMany: error.Q6NeedsDeviceStep, then the CPU)
-    try testing.expect(gpu.failed);
-    gpu.failed = false;
-    // without int8 activations there is no q6 kernel: an error, not the int8 float path
+    // with int8 activations the host path runs on the GPU
+    try testing.expect(gpu.matvec(p.m6, x, y));
+    try testing.expect(!gpu.failed);
+    // without them it returns false for that multiply (the CPU computes it), and keeps the GPU
     gpu.act8 = false;
+    try testing.expect(!gpu.matvec(p.m6, x, y));
+    try testing.expect(!gpu.matmats(&.{p.m6}, 1, x, &.{y}));
+    try testing.expect(!gpu.failed);
+    // the device step still says why (its caller has no CPU fallback): an error, not the int8 path
     const dx = try gpu.allocF32(512);
     defer gpu.freeDev(dx);
     const dy = try gpu.allocF32(256);
     defer gpu.freeDev(dy);
     try testing.expectError(error.Q6NeedsAct8, gpu.mvDev(p.m6, dx, dy));
     try testing.expectError(error.Q6NeedsAct8, gpu.mmDev(p.m6, 3, dx, dy));
+    // and a missing specialized kernel is the same kind of fallback, not a dead GPU
+    gpu.act8 = true;
+    gpu.spec.model = null;
+    try testing.expect(!gpu.matvec(p.m6, x, y));
+    try testing.expect(!gpu.failed);
+    gpu.spec.model = &descr.qwen4_35b_a3b;
+    try testing.expect(gpu.matvec(p.m6, x, y)); // later calls still use the GPU
+    try testing.expect(!gpu.failed);
 }
 
 test "q6 upload: the switch's matrices go up as q6 at q6's size, excluded roles stay int8" {
@@ -323,4 +405,23 @@ test "q6 upload: the switch's matrices go up as q6 at q6's size, excluded roles 
     try testing.expect(n6 > 0);
     try testing.expectEqual(q6_bytes, s.q6_bytes);
     try testing.expect(!gpu.residentQ6(l.attn_hc.up) and !gpu.residentQ6(l.moe.sh_down));
+}
+
+test "q6: a decoder with no descriptor (MTP's) keeps the trunk's kernel table" {
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(testing.allocator);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(testing.allocator, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try offload.upload(gpu, &model, .{ .reserve = 0 });
+    // the trunk's descriptor, as gpu_opt.setup sets it for ZINC_TRUNK_Q6
+    gpu.spec.model = &descr.qwen4_35b_a3b;
+    prec.trunk_q6 = true;
+    defer prec.trunk_q6 = false;
+    const dev = try devstep.Dev.init(testing.allocator, gpu, &model);
+    defer dev.deinit();
+    // the tiny model matches no descriptor: q6's trunk table stays (q6 picks need it)
+    try testing.expectEqual(&descr.qwen4_35b_a3b, gpu.spec.model);
 }
