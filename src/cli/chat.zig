@@ -21,6 +21,9 @@ const Remote = @import("chat/remote.zig").Remote;
 const running = @import("running.zig");
 const conv_setup = @import("conv_setup.zig");
 const Store = @import("../server/conv_store.zig").Store;
+const instructions_zig = @import("chat/instructions.zig");
+const headless_zig = @import("chat/headless.zig");
+const tools_mod = @import("../tools/tools.zig");
 
 pub const usage_text =
     \\usage: zn chat [--local] [--model DIR] [--experts FILE|none] [--gpu auto|off|N] [--threads N]
@@ -29,12 +32,18 @@ pub const usage_text =
     \\               [--temp T] [--top-p P] [--top-k K] [--presence P] [--frequency P] [--repetition R] [--seed N] [--max-tokens N]
     \\               [--prompt TEXT [--image FILE]] [--show-thinking] [--no-color] [--ascii-only] [--verbose]
     \\               [--resume [ID]]
+    \\  Headless (harness-only, never on /v1 turns): -p/--prompt TEXT runs one task and exits
+    \\  (exit 0 on a final answer, non-zero on error/timeout); -p - reads the prompt from stdin.
+    \\  --output-format text|json|stream-json, --max-turns N, --allowed-tools a,b, --cwd DIR,
+    \\  --timeout SEC (0: no timeout). Headless runs zn's built-in tools and MCP servers
+    \\  (docs/29); --allowed-tools restricts them. JSON is one object; stream-json one event per line.
     \\  With --prompt, or with stdin piped, it prints one reply and exits (piped stdin is
     \\  appended to --prompt). Otherwise an interactive session: /help lists the commands.
     \\  A running `zn serve` answers if there is one (its port: ZINC_PORT or the config);
     \\  --local, or any engine flag (--model ... --spec), loads the model here instead.
     \\  Conversations are saved with the server's (~/.zinc/conversations); --resume continues
-    \\  the latest or ID, /history lists them.
+    \\  the latest or ID, /history lists them. /instructions lists the AGENTS.md/CLAUDE.md
+    \\  files loaded at start, which join the system prompt after Zinc's own (docs/16).
     \\
 ;
 
@@ -65,6 +74,18 @@ const Opts = struct {
     local: bool = false,
     /// --resume [ID]: continue a saved conversation ("": the latest)
     resume_id: ?[]const u8 = null,
+    /// Headless (harness-only): --output-format text|json|stream-json.
+    out_format: headless_zig.Format = .text,
+    /// --max-turns N (0: the loop default, 8 steps)
+    max_turns: usize = 0,
+    /// --allowed-tools a,b (null: every registered tool; "" the empty list: none)
+    allowed_tools: ?[]const u8 = null,
+    /// --cwd DIR: the directory instructions load from (absolute path); null: the cwd
+    cwd: ?[]const u8 = null,
+    /// --timeout SEC (fraction allowed; 0: no timeout)
+    timeout_s: f64 = 0,
+    /// --no-tools: offer no built-ins (headless only)
+    no_tools: bool = false,
 };
 
 fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
@@ -75,7 +96,7 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        const flags = .{ .{ "--show-thinking", "show_thinking" }, .{ "--no-color", "no_color" }, .{ "--ascii-only", "ascii_only" }, .{ "--local", "local" } };
+        const flags = .{ .{ "--show-thinking", "show_thinking" }, .{ "--no-color", "no_color" }, .{ "--ascii-only", "ascii_only" }, .{ "--local", "local" }, .{ "--no-tools", "no_tools" } };
         var hit = false;
         inline for (flags) |f| if (std.mem.eql(u8, a, f[0])) {
             @field(o, f[1]) = true;
@@ -96,9 +117,35 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
             i += @intFromBool(has_id);
             continue;
         }
+        if (std.mem.eql(u8, a, "-p")) { // -p TEXT: one task and exit; -p - reads stdin
+            if (i + 1 >= args.len) return null;
+            i += 1;
+            o.prompt = args[i];
+            continue;
+        }
         if (i + 1 >= args.len) return null;
         i += 1;
         const v = args[i];
+        if (std.mem.eql(u8, a, "--output-format")) {
+            o.out_format = headless_zig.parseFormat(v) orelse return null;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--max-turns")) {
+            o.max_turns = std.fmt.parseInt(usize, v, 10) catch return null;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--allowed-tools")) {
+            o.allowed_tools = v;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--cwd")) {
+            o.cwd = v;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--timeout")) {
+            o.timeout_s = std.fmt.parseFloat(f64, v) catch return null;
+            continue;
+        }
         const strs = .{
             .{ "--model", "dir" },             .{ "--experts", "experts" }, .{ "--mtp", "mtp" },           .{ "--prompt", "prompt" },
             .{ "--image", "image" },           .{ "--system", "system" },   .{ "--think", "think" },       .{ "--temp", "temp" },
@@ -258,6 +305,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         .trunk = if (gpu == null) "CPU" else if (dev != null) "GPU (resident decode)" else "GPU (per-matvec)",
         .mtp = o.mtp != null,
     };
+    if (one_shot and o.prompt != null) {
+        // headless: run the task with zn's tools (agent_turn.zig); needs the runtime
+        return ctx.driveHeadless(&c, &eng, &tok, &model);
+    }
     return ctx.drive(&c);
 }
 
@@ -292,8 +343,36 @@ const Ctx = struct {
         return c;
     }
 
-    /// Flags' settings, then one reply or the interactive session.
-    fn drive(x: Ctx, c: *repl.Chat) !u8 {
+    /// Load the project instructions (AGENTS.md/CLAUDE.md, instructions.zig) for this
+    /// session: --cwd or the process cwd, from the git root to it, plus the user's own.
+    fn loadInstructions(x: Ctx, c: *repl.Chat) !void {
+        const cwd = x.o.cwd orelse blk: {
+            var buf: [4096]u8 = undefined;
+            _ = std.c.getcwd(&buf, buf.len) orelse return;
+            break :blk try x.arena.dupe(u8, std.mem.sliceTo(&buf, 0));
+        };
+        const got = try instructions_zig.load(x.arena, x.io, x.home, cwd);
+        c.instructions = .{ .labels = got.labels, .text = got.text };
+        try c.setSystemText(c.system_user);
+    }
+
+    /// Headless (harness-only): one task on the local engine with zn's tools, in the
+    /// --output-format shape. Exit 0 on a final answer, non-zero on error/timeout.
+    fn driveHeadless(x: Ctx, c: *repl.Chat, eng: *turn.Engine, tok: *bpe.Tokenizer, model: *engine.Model) !u8 {
+        _ = model;
+        _ = tok;
+        // flags' settings (and a --resume), then the instructions on top
+        if (try x.applyFlagSettings(c)) |code| return code;
+        try x.loadInstructions(c);
+        if (x.o.image) |path| {
+            try c.attach(path);
+            if (c.image == null) return @backingInt(config.ExitCode.usage);
+        }
+        return headless_zig.run(x, c, eng);
+    }
+
+    /// The --system/--think/... settings, as drive does (shared by both paths).
+    fn applyFlagSettings(x: Ctx, c: *repl.Chat) !?u8 {
         // settings from flags go through the same parser as the slash commands
         const pairs = .{ .{ "system", x.o.system }, .{ "think", x.o.think }, .{ "temp", x.o.temp }, .{ "top_p", x.o.top_p }, .{ "top_k", x.o.top_k }, .{ "presence", x.o.presence }, .{ "frequency", x.o.frequency }, .{ "repetition", x.o.repetition }, .{ "seed", x.o.seed }, .{ "max", x.o.max } };
         c.quiet = true;
@@ -308,7 +387,13 @@ const Ctx = struct {
         };
         c.quiet = false;
         if (x.o.resume_id) |id| try @import("chat/saved.zig").resumeFrom(c, id);
+        return null;
+    }
 
+    /// Flags' settings, then one reply or the interactive session.
+    fn drive(x: Ctx, c: *repl.Chat) !u8 {
+        if (try x.applyFlagSettings(c)) |code| return code;
+        try x.loadInstructions(c);
         if (x.one_shot) {
             if (x.o.image) |path| {
                 try c.attach(path);
@@ -357,4 +442,7 @@ test {
     _ = @import("running.zig");
     _ = @import("hclient.zig");
     _ = @import("chat/notify.zig");
+    _ = @import("chat/instructions.zig");
+    _ = @import("chat/headless.zig");
+    _ = @import("chat/agent_turn.zig");
 }

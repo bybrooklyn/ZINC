@@ -25,6 +25,7 @@ pub const Cmd = union(enum) {
     undo,
     model,
     history: []const u8, // empty: list; N or an id: continue it
+    instructions,
     exit,
     /// carry on with a reply cut at its budget
     cont,
@@ -38,7 +39,7 @@ pub const names = [_][]const u8{
     "/help",     "/clear",     "/system",     "/think",   "/temp", "/top_p", "/top_k",
     "/presence", "/frequency", "/repetition", "/image",   "/save", "/load",  "/stats",
     "/retry",    "/undo",      "/model",      "/history", "/exit", "/seed",  "/max",
-    "/quit",     "/continue",  "/now",
+    "/quit",     "/continue",  "/now",        "/instructions",
 };
 
 pub const help =
@@ -63,6 +64,7 @@ pub const help =
     \\  /undo                 drop the last exchange
     \\  /model info           model, experts, placement, context
     \\  /history [N|id]       saved conversations; N or an id continues one
+    \\  /instructions         the AGENTS.md/CLAUDE.md files loaded at start (docs/16)
     \\  /exit                 quit (also Ctrl+D)
     \\  keys: Shift+Enter, Alt+Enter or a trailing \ for a new line; Ctrl+C stops a reply
     \\        or clears the line (twice at an empty prompt quits); Ctrl+A answers now; Up/Down history; Tab
@@ -112,6 +114,7 @@ pub fn parse(line: []const u8) ?Cmd {
     if (eq(name, "undo")) return .undo;
     if (eq(name, "model")) return .model;
     if (eq(name, "history")) return .{ .history = arg };
+    if (eq(name, "instructions")) return .instructions;
     if (eq(name, "exit") or eq(name, "quit") or eq(name, "q")) return .exit;
     return .{ .bad = "unknown command; /help lists them" };
 }

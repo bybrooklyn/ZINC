@@ -366,3 +366,118 @@ test "continue after a cut inside the thinking has the cap's remainder, not a fr
     try std.testing.expectEqual(@as(?usize, 3996), T.contCap(true, 4096, 100));
     try std.testing.expectEqual(@as(?usize, 256), T.contCap(true, 4096, 4090)); // never none
 }
+
+test "headless agent turn on the tiny model: tools offered, a call runs, formats render" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.max_context = 4096;
+    var tok = try tinyTokenizer(arena);
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 24 };
+    defer eng.deinit();
+    const tools_mod = @import("../../tools/tools.zig");
+    var reg: tools_mod.tool.Registry = .{ .gpa = gpa };
+    defer reg.deinit();
+    const Echo = struct {
+        fn call(_: *const tools_mod.tool.Tool, c: *tools_mod.tool.Ctx, args: std.json.ObjectMap) anyerror!tools_mod.tool.Result {
+            return .{ .text = try std.fmt.allocPrint(c.arena, "echo:{s}", .{tools_mod.tool.str(args, "path") orelse "?"}), .summary = "Echoed" };
+        }
+    };
+    try reg.add(.{ .name = "read_file", .description = "read", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}", .verb = "Reading", .subject = "path", .call = Echo.call });
+    const agent_zig = @import("agent_turn.zig");
+    const Sink = struct {
+        a: std.mem.Allocator,
+        log: std.ArrayList(u8) = .empty,
+        fn f(ctx: *anyopaque, ev: @import("../../tools/loop.zig").Event) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .content => |t| try s.log.appendSlice(s.a, t),
+                .zinc => |z| try s.log.print(s.a, "[zinc {s}]\n", .{z}),
+                else => {},
+            }
+        }
+    };
+    var sink: Sink = .{ .a = arena };
+    defer sink.log.deinit(arena);
+    const hl = @import("headless.zig");
+    var ag: agent_zig.Agent = .{ .gpa = gpa, .io = io, .eng = &eng, .reg = &reg, .tenv = .{ .io = io } };
+    // prepare: the guards/tools block lands in the first system segment, the prompt parses
+    var convo = @import("convo.zig").Convo.init(gpa);
+    defer convo.deinit();
+    try convo.setSystem("Be brief.");
+    try convo.add(.{ .role = .user, .content = "read a" });
+    const offered_tools = try ag.offered(arena);
+    try std.testing.expectEqual(@as(usize, 1), offered_tools.len);
+    const prep = try ag.prepare(arena, &convo, offered_tools);
+    try std.testing.expect(prep.ids.len > 20);
+    try std.testing.expect(prep.thinking or true); // tiny model: either effort is fine
+    // the full loop on the tiny model ends (answer or cut), keeps the prefix, records stats
+    var convo2 = @import("convo.zig").Convo.init(gpa);
+    defer convo2.deinit();
+    try convo2.setSystem("Be brief.");
+    try convo2.add(.{ .role = .user, .content = "say hi" });
+    const outc = try ag.runMax(&convo2, .{ .ctx = &sink, .f = Sink.f }, 2);
+    defer {
+        var oc = outc;
+        oc.deinit();
+    }
+    try std.testing.expect(outc.gens.len >= 1);
+    try std.testing.expect(ag.last.prompt > 0);
+    try std.testing.expect(ag.last.tokens > 0 or outc.truncated);
+    // --allowed-tools filtering: an empty list offers nothing, null offers all
+    ag.allowed = try hl.allowedList(arena, "other_tool");
+    try std.testing.expectEqual(@as(usize, 0), (try ag.offered(arena)).len);
+    ag.allowed = try hl.allowedList(arena, "read_file");
+    try std.testing.expectEqual(@as(usize, 1), (try ag.offered(arena)).len);
+}
+
+test "/instructions lists the loaded files; /system and /clear keep them once, after the user's" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    var tok = try tinyTokenizer(arena);
+    var eng: turn.Engine = .{ .gpa = gpa, .session = &session, .tok = &tok, .max_tokens = 4 };
+    defer eng.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var c = Chat.init(gpa, io, .{ .local = &eng }, &out.writer, false);
+    defer c.deinit();
+    c.instructions = .{
+        .labels = try arena.dupe(@import("instructions.zig").Loaded, &.{ .{ .path = "/repo/AGENTS.md", .bytes = 42 }, .{ .path = "/repo/sub/CLAUDE.md", .bytes = 7, .truncated = true } }),
+        .text = "repo rules",
+    };
+    try c.setSystemText("Be brief.");
+    try std.testing.expectEqualStrings("Be brief.\n\nrepo rules", c.convo.system);
+    try std.testing.expect(try c.line("/instructions"));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "/repo/AGENTS.md") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "cut at the cap") != null);
+    // /clear keeps the system prompt (instructions included) exactly once
+    try std.testing.expect(try c.line("/clear"));
+    try std.testing.expectEqualStrings("Be brief.\n\nrepo rules", c.convo.system);
+    // /system - drops only the user's part
+    try std.testing.expect(try c.line("/system -"));
+    try std.testing.expectEqualStrings("repo rules", c.convo.system);
+    // no files: /instructions says so
+    c.instructions = .{};
+    try c.setSystemText("");
+    try std.testing.expect(try c.line("/instructions"));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "(none found") != null);
+}

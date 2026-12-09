@@ -252,7 +252,7 @@ pub const Engine = struct {
     }
 
     /// A cut reply's prompt and tokens, for `cont` (empty `ids`: nothing to continue).
-    fn keepLast(e: *Engine, ids: []const u32, out: []const u32, images: []const Image, thinking: bool) void {
+    pub fn keepLast(e: *Engine, ids: []const u32, out: []const u32, images: []const Image, thinking: bool) void {
         e.last_ids.clearRetainingCapacity();
         e.gpa.free(e.last_images);
         e.last_images = &.{};
@@ -320,7 +320,7 @@ pub const Engine = struct {
     };
 
     /// Each <|image_pad|> becomes the image's patch grid; images encode once per conversation.
-    fn expandImages(e: *Engine, arena: std.mem.Allocator, ids: *[]u32, b64s: []const []const u8) ![]Image {
+    pub fn expandImages(e: *Engine, arena: std.mem.Allocator, ids: *[]u32, b64s: []const []const u8) ![]Image {
         if (b64s.len == 0) return &.{};
         const v = e.vision orelse return error.NoVision;
         const pad = e.tok.special_to_id.get("<|image_pad|>") orelse return error.NoVision;
@@ -358,7 +358,7 @@ pub const Engine = struct {
 
     /// Unless the session's state already leads into `ids`, put back the longest saved
     /// state that does; the session then prefills only the rest.
-    fn rewind(e: *Engine, ids: []const u32) !void {
+    pub fn rewind(e: *Engine, ids: []const u32) !void {
         const s = e.session;
         if (extends(s.history.items, ids)) return;
         var best: ?*Mark = null;
@@ -374,7 +374,7 @@ pub const Engine = struct {
     }
 
     /// Keep the session's end-of-prompt snapshot as a mark (the session makes a new one).
-    fn takeMark(e: *Engine) void {
+    pub fn takeMark(e: *Engine) void {
         const s = e.session;
         if (e.keep == 0) return;
         const sn = s.snap orelse return;

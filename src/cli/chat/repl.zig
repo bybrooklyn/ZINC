@@ -24,6 +24,13 @@ pub const Info = struct {
     mtp: bool = false,
 };
 
+/// What the project instructions loaded (instructions.zig): one line per file when
+/// /instructions lists them; empty when none was found.
+pub const InstructionsInfo = struct {
+    labels: []@import("instructions.zig").Loaded = &.{},
+    text: []const u8 = "",
+};
+
 /// Where replies come from: this process's engine or a running server.
 pub const Backend = union(enum) {
     local: *turn.Engine,
@@ -72,6 +79,12 @@ pub const Chat = struct {
     convo: Convo,
     disp: Display,
     info: Info = .{},
+    /// The project instructions loaded at session start (instructions.zig); their text
+    /// sits in the system prompt after Zinc's own, and /instructions lists the files.
+    instructions: InstructionsInfo = .{},
+    /// The user-set part of the system prompt (--system / /system); the instructions
+    /// are appended to it by setSystemText, so /clear keeps both without doubling.
+    system_user: []const u8 = "",
     image: ?struct { b64: []u8, mime: []const u8 } = null,
     /// notes, errors and the status line (stderr for one-shot replies)
     log: *std.Io.Writer,
@@ -92,11 +105,24 @@ pub const Chat = struct {
     /// engine diagnostics from stderr (diag.zig), shown above the prompt; off until started
     diag: diag.Capture = .{},
 
+    /// The system prompt as sent: the user's part, then the project instructions.
+    pub fn setSystemText(c: *Chat, user: []const u8) !void {
+        const duped = try c.gpa.dupe(u8, user);
+        c.gpa.free(c.system_user);
+        c.system_user = duped;
+        const u = std.mem.trim(u8, c.system_user, " \t\r\n");
+        const p = std.mem.trim(u8, c.instructions.text, " \t\r\n");
+        const joined = if (u.len == 0) p else if (p.len == 0) u else try std.mem.concat(c.gpa, u8, &.{ u, "\n\n", p });
+        defer if (joined.ptr != u.ptr and joined.ptr != p.ptr) c.gpa.free(joined);
+        try c.convo.setSystem(joined);
+    }
+
     pub fn init(gpa: std.mem.Allocator, io: std.Io, eng: Backend, out: *std.Io.Writer, color: bool) Chat {
         return .{ .gpa = gpa, .io = io, .eng = eng, .convo = .init(gpa), .disp = .{ .out = out, .io = io, .color = color }, .log = out, .log_color = color };
     }
 
     pub fn deinit(c: *Chat) void {
+        c.gpa.free(c.system_user);
         if (c.image) |img| c.gpa.free(img.b64);
         c.convo.deinit();
         c.newConversation();
@@ -117,6 +143,11 @@ pub const Chat = struct {
 
     fn save(c: *Chat) !void {
         saved.persist(c) catch |e| try c.fail("not saved: {s}", .{@errorName(e)});
+    }
+
+    /// Persist the conversation as it stands (headless runs use this after the reply).
+    pub fn persist(c: *Chat) !void {
+        try c.save();
     }
 
     pub fn note(c: *Chat, comptime fmt: []const u8, args: anytype) !void {
@@ -247,7 +278,7 @@ pub const Chat = struct {
                 if (s.len == 0) {
                     try c.note("system: {s}", .{if (c.convo.system.len > 0) c.convo.system else "(none)"});
                 } else {
-                    try c.convo.setSystem(if (std.mem.eql(u8, s, "-")) "" else s);
+                    try c.setSystemText(if (std.mem.eql(u8, s, "-")) "" else s);
                     if (!c.quiet) try c.note("system prompt {s}", .{if (c.convo.system.len > 0) "set" else "dropped"});
                 }
             },
@@ -352,6 +383,11 @@ pub const Chat = struct {
             },
             .model => try c.model(),
             .history => |arg| try saved.history(c, arg),
+            .instructions => {
+                try c.note("project instructions ({d} file(s)):", .{c.instructions.labels.len});
+                for (c.instructions.labels) |l| try c.note("  {s}  ({d} bytes{s})", .{ l.path, l.bytes, if (l.truncated) ", cut at the cap" else "" });
+                if (c.instructions.labels.len == 0) try c.note("  (none found: AGENTS.md or CLAUDE.md from the git root to the cwd, plus ~/.config/zinc/AGENTS.md and ~/.claude/CLAUDE.md)", .{});
+            },
         }
         const setting = cmd == .temp or cmd == .top_p or cmd == .top_k or cmd == .presence or cmd == .frequency or cmd == .repetition or cmd == .seed or (cmd == .max and cmd.max != null) or (cmd == .think and cmd.think != null);
         if (setting and !c.quiet)

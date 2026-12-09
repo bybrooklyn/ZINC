@@ -1,0 +1,247 @@
+//! Project instructions for `zn chat` (harness-only, never on /v1 turns): AGENTS.md and
+//! CLAUDE.md from the cwd up to the git root, plus the user's own files, farthest first so
+//! the nearest wins on conflict, each with its path header. @file imports expand one level
+//! deep; everything is size-capped. Loaded once at session start (chat.zig) and listed by
+//! /instructions (commands.zig); the text becomes part of the system prompt after Zinc's own.
+const std = @import("std");
+
+/// Per file, with its imports, and for the whole block.
+pub const max_file: usize = 32 << 10;
+pub const max_total: usize = 128 << 10;
+const max_imports: usize = 8;
+const read_cap: usize = 256 << 10;
+
+pub const Loaded = struct {
+    path: []const u8,
+    bytes: usize,
+    truncated: bool = false,
+};
+
+pub const Instructions = struct {
+    labels: []Loaded = &.{},
+    /// The block that goes in the system prompt ("" when nothing was found).
+    text: []const u8 = "",
+};
+
+const State = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    labels: std.ArrayList(Loaded) = .empty,
+    blocks: std.ArrayList([]const u8) = .empty,
+    seen: std.ArrayList([]const u8) = .empty,
+    total: usize = 0,
+    imports: usize = 0,
+
+    /// Read (once per path) and sanitize a file; null when it cannot be read.
+    fn readFile(st: *State, path: []const u8) !?[]u8 {
+        for (st.seen.items) |s| if (std.mem.eql(u8, s, path)) return null;
+        try st.seen.append(st.a, path);
+        const raw = std.Io.Dir.cwd().readFileAlloc(st.io, path, st.a, .limited(read_cap)) catch return null;
+        return try sanitize(st.a, raw);
+    }
+};
+
+/// The instruction files for a session in `cwd` (absolute), oldest (farthest) first:
+/// ~/.config/zinc/AGENTS.md, ~/.claude/CLAUDE.md, then AGENTS.md and CLAUDE.md in each
+/// directory from the git root down to `cwd`. Missing files are skipped.
+pub fn load(a: std.mem.Allocator, io: std.Io, home: []const u8, cwd: []const u8) !Instructions {
+    var st: State = .{ .a = a, .io = io };
+    const dirs = try chain(a, io, cwd);
+    try file(&st, try std.fmt.allocPrint(a, "{s}/.config/zinc/AGENTS.md", .{home}), 1);
+    try file(&st, try std.fmt.allocPrint(a, "{s}/.claude/CLAUDE.md", .{home}), 1);
+    for (dirs) |d| {
+        try file(&st, try join(a, d, "AGENTS.md"), 1);
+        try file(&st, try join(a, d, "CLAUDE.md"), 1);
+    }
+    if (st.blocks.items.len == 0) return .{};
+    return .{ .labels = st.labels.items, .text = try std.mem.join(a, "\n\n", st.blocks.items) };
+}
+
+fn join(a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]const u8 {
+    if (std.mem.endsWith(u8, dir, "/")) return std.fmt.allocPrint(a, "{s}{s}", .{ dir, name });
+    return std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name });
+}
+
+fn exists(io: std.Io, path: []const u8) bool {
+    const s = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return s.kind == .file;
+}
+
+/// `cwd` and each parent up to (and including) the first directory holding a `.git`
+/// entry, farthest first; without one, just `cwd`.
+fn chain(a: std.mem.Allocator, io: std.Io, cwd: []const u8) ![][]const u8 {
+    var up: std.ArrayList([]const u8) = .empty;
+    var dir: []const u8 = cwd;
+    while (true) {
+        try up.append(a, dir);
+        if (std.Io.Dir.cwd().statFile(io, try join(a, dir, ".git"), .{})) |_| break else |_| {}
+        dir = parent(dir) orelse break;
+    }
+    std.mem.reverse([]const u8, up.items);
+    return up.items;
+}
+
+fn parent(p: []const u8) ?[]const u8 {
+    const t = std.mem.trimEnd(u8, p, "/");
+    if (t.len == 0) return null;
+    const s = std.mem.lastIndexOfScalar(u8, t, '/') orelse return null;
+    if (s == 0) return "/";
+    return t[0..s];
+}
+
+/// One file (and, at depth 1, its @imports) as a headed block; missing files add nothing.
+fn file(st: *State, path: []const u8, depth: usize) !void {
+    const a = st.a;
+    const raw = try st.readFile(path) orelse return;
+    const clean = raw;
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(a, clean);
+    var truncated = clean.len > max_file;
+    if (truncated) body.items.len = max_file;
+    const head = try std.fmt.allocPrint(a, "[Instructions from {s}]\n", .{path});
+    const text = try std.mem.concat(a, u8, &.{ head, std.mem.trim(u8, body.items, " \t\r\n") });
+    const room = max_total -| st.total;
+    var included: []const u8 = text;
+    if (text.len > room) {
+        truncated = true;
+        included = try std.mem.concat(a, u8, &.{ text[0..room], "\n[... instructions cut at the size cap]" });
+    }
+    if (included.len == 0) return;
+    try st.blocks.append(a, included);
+    try st.labels.append(a, .{ .path = path, .bytes = included.len, .truncated = truncated });
+    st.total += included.len;
+    if (depth > 0) {
+        var lines = std.mem.splitScalar(u8, clean, '\n');
+        while (lines.next()) |line| {
+            const t = std.mem.trim(u8, line, " \t\r");
+            if (t.len < 2 or t[0] != '@') continue;
+            const rest = std.mem.trim(u8, t[1..], " \t");
+            if (rest.len == 0 or std.mem.indexOfAny(u8, rest, " \t") != null or rest[0] == '-') continue;
+            if (st.imports >= max_imports) break;
+            st.imports += 1;
+            const target = if (std.fs.path.isAbsolute(rest)) rest else try join(a, parent(path) orelse "/", rest);
+            try imported(st, target);
+        }
+    }
+}
+
+/// An @import: the file's (capped) text as its own headed block, no further expansion.
+fn imported(st: *State, path: []const u8) !void {
+    const a = st.a;
+    const raw = try st.readFile(path) orelse return;
+    var clean: []u8 = raw;
+    var truncated = clean.len > max_file;
+    if (truncated) clean.len = max_file;
+    const head = try std.fmt.allocPrint(a, "[Instructions from {s} (imported)]\n", .{path});
+    const text = try std.mem.concat(a, u8, &.{ head, std.mem.trim(u8, clean, " \t\r\n") });
+    const room = max_total -| st.total;
+    var included: []const u8 = text;
+    if (text.len > room) {
+        truncated = true;
+        included = try std.mem.concat(a, u8, &.{ text[0..room], "\n[... instructions cut at the size cap]" });
+    }
+    if (included.len == 0) return;
+    try st.blocks.append(a, included);
+    try st.labels.append(a, .{ .path = path, .bytes = included.len, .truncated = truncated });
+    st.total += included.len;
+}
+
+/// Valid UTF-8, with U+FFFD for bad bytes (the block goes into a JSON request).
+fn sanitize(a: std.mem.Allocator, s: []const u8) ![]u8 {
+    if (std.unicode.utf8ValidateSlice(s)) return a.dupe(u8, s);
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
+        if (n > 0 and i + n <= s.len and std.unicode.utf8ValidateSlice(s[i..][0..n])) {
+            try out.appendSlice(a, s[i..][0..n]);
+            i += n;
+        } else {
+            try out.appendSlice(a, "\u{fffd}");
+            i += 1;
+        }
+    }
+    return out.items;
+}
+
+test "loading: home first, git root down to the cwd, nearest last; @imports one level deep" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    const root = try aa.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+
+    const w = struct {
+        fn f(dir: std.Io.Dir, p: []const u8, data: []const u8) !void {
+            try dir.writeFile(std.testing.io, .{ .sub_path = p, .data = data });
+        }
+    }.f;
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.createDirPath(io, "sub/deep");
+    try w(tmp.dir, "AGENTS.md", "root rules\n@shared.md\n@nested/x.md");
+    try w(tmp.dir, "CLAUDE.md", "root claude");
+    try w(tmp.dir, "shared.md", "shared import");
+    try w(tmp.dir, "nested_x", "never");
+    try tmp.dir.createDir(io, "nested", .default_dir);
+    try w(tmp.dir, "nested/x.md", "nested import\n@root2.md");
+    try w(tmp.dir, "root2.md", "second level, not expanded");
+    try w(tmp.dir, "sub/AGENTS.md", "sub rules");
+    try tmp.dir.createDirPath(io, "home/.config/zinc");
+    try tmp.dir.createDirPath(io, "home/.claude");
+    try w(tmp.dir, "home/.config/zinc/AGENTS.md", "home zinc");
+    try w(tmp.dir, "home/.claude/CLAUDE.md", "home claude");
+
+    const cwd = try std.fmt.allocPrint(aa, "{s}/sub/deep", .{root});
+    const home = try std.fmt.allocPrint(aa, "{s}/home", .{root});
+    const got = try load(aa, io, home, cwd);
+    // home, git root (AGENTS then CLAUDE), sub; near the cwd wins by coming last
+    try std.testing.expectEqual(@as(usize, 7), got.labels.len);
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "home zinc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "home claude") != null);
+    const order = [_][]const u8{ "home zinc", "home claude", "root rules", "shared import", "nested import", "root claude", "sub rules" };
+    var at: usize = 0;
+    for (order) |o| {
+        const i = std.mem.indexOf(u8, got.text[at..], o) orelse return error.TestUnexpectedResult;
+        at += i + o.len;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "second level") == null); // one level only
+    try std.testing.expect(std.mem.endsWith(u8, got.labels[got.labels.len - 1].path, "sub/AGENTS.md"));
+}
+
+test "caps: a long file is cut, the block is cut at the total cap" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    const root = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    const big = try a.alloc(u8, 40 << 10);
+    @memset(big, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = big });
+    const got = try load(a, io, try std.fmt.allocPrint(a, "{s}/nohome", .{root}), root);
+    try std.testing.expectEqual(@as(usize, 1), got.labels.len);
+    try std.testing.expect(got.labels[0].truncated);
+    try std.testing.expect(got.text.len <= max_file + 160);
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "[Instructions from ") != null);
+}
+
+test "nothing found: no instructions" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    const root = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+    const got = try load(a, io, try std.fmt.allocPrint(a, "{s}/nohome", .{root}), root);
+    try std.testing.expectEqual(@as(usize, 0), got.labels.len);
+    try std.testing.expectEqualStrings("", got.text);
+}
