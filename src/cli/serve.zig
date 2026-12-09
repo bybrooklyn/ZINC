@@ -159,7 +159,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         return usage;
     };
     defer if (ui_dir) |d| d.close(io);
-    if (ui_dir != null) try out.print("zn serve: chat UI from {s}\n", .{ui_path orelse default_ui}) else if (bundle != null) try out.print("zn serve: chat UI built in ({d} files)\n", .{bundle.?.entries.len});
+    try ui_embed.announce(out, if (bundle) |b| b.entries.len else 0, if (ui_dir != null) (ui_path orelse default_ui) else null, @import("build_info").commit);
 
     const sp = engine.startup;
     sp.begin();

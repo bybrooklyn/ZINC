@@ -406,6 +406,8 @@ fn addUi(b: *std.Build, lib: *std.Build.Module) *std.Build.Step {
             break :blk packUi(b, pack, b.path("build/ui"), &get.step);
         },
     };
+    if (bundle == null and mode != .off and b.graph.release_mode != .off)
+        std.debug.print("warning: no web UI embedded: zn serve will show its fallback page; build with -Dui=on (needs bun)\n", .{});
     const stub = b.addWriteFiles().add("bundle.zig", "pub const files = .{};\n");
     lib.addImport("ui_bundle", b.createModule(.{ .root_source_file = bundle orelse stub }));
 
