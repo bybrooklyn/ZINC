@@ -510,9 +510,9 @@ test "gen defaults to lookup drafts and --spec 0 preserves plain greedy output" 
 
     try testing.expect(std.mem.indexOf(u8, plain.written(), "\nspeculative: ") == null);
 
-    const accepted_key = " drafted, ";
-    const stats = std.mem.indexOf(u8, speculative.written()[spec_end..], accepted_key) orelse return error.MissingSpecStats;
-    const accepted = speculative.written()[spec_end + stats + accepted_key.len ..];
-    const end = std.mem.indexOfScalar(u8, accepted, ' ') orelse return error.MissingSpecStats;
-    try testing.expect(try std.fmt.parseInt(u64, accepted[0..end], 10) > 0);
+    const drafted_key = " rounds, ";
+    const stats = std.mem.indexOf(u8, speculative.written()[spec_end..], drafted_key) orelse return error.MissingSpecStats;
+    const drafted = speculative.written()[spec_end + stats + drafted_key.len ..];
+    const end = std.mem.indexOfScalar(u8, drafted, ' ') orelse return error.MissingSpecStats;
+    try testing.expect(try std.fmt.parseInt(u64, drafted[0..end], 10) > 0);
 }
