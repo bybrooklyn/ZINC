@@ -2762,6 +2762,91 @@ extern "C" __global__ void k_fetch(const float *src, float *dst, unsigned n) {
     if (i < n) dst[i] = src[i];
 }
 
+// ---- split-link decode (docs/36): BP3 gate_up of k experts read in place from page-locked
+// host RAM over PCIe, y bit for bit as quarry_gemv_bp3_oracle (no zero points). Persistent
+// blocks: each takes the go flag, the activations and the ids once (small host reads queue
+// behind bulk ones), then walks items of 2 row tiles, the next item's loads in flight. Terms
+// per (row, half, group) in parallel, then summed over groups in the oracle's order.
+#define TL_NG 16 // groups a row, at most (cols <= 2048)
+__device__ unsigned tl_count;
+__device__ __forceinline__ unsigned tlSpread(unsigned n) { return (n * 0x204081u) & 0x01010101u; }
+
+extern "C" __global__ void __launch_bounds__(256) k_tl_gu(const unsigned char *planes, const unsigned short *scales,
+                                                          unsigned long long pstride, unsigned long long sstride,
+                                                          const unsigned *ids, unsigned nexp, unsigned rows, unsigned ng,
+                                                          const signed char *aq, const int *asum, const float *asc,
+                                                          volatile unsigned *go, unsigned want, float *out, volatile unsigned *done) {
+    __shared__ signed char saq[TL_NG * 128];
+    __shared__ int ssum[2 * TL_NG];
+    __shared__ float ssc[2 * TL_NG];
+    __shared__ unsigned sid[32];
+    __shared__ uint4 tile[2 * TL_NG * 24];
+    __shared__ unsigned short sws[2 * TL_NG * 8];
+    __shared__ float term[2][8][2][TL_NG + 1];
+    unsigned tid = threadIdx.x, nrt = rows / 8, per = (nrt + 1) / 2, items = nexp * per;
+    unsigned tbytes = ng * 384 / 16; // uint4 a row tile
+    if (go && tid == 0)
+        while (*go != want) {}
+    __syncthreads();
+    if (tid < ng * 8) ((uint4 *)saq)[tid] = __ldcv((const uint4 *)aq + tid);
+    if (tid < 2 * ng) ssum[tid] = __ldcv(asum + tid), ssc[tid] = __ldcv(asc + tid);
+    if (tid < nexp) sid[tid] = ids[tid];
+    __syncthreads();
+    uint4 v[3], wv = make_uint4(0, 0, 0, 0);
+    unsigned it = blockIdx.x;
+#define TL_FETCH(i)                                                                                         \
+    do {                                                                                                    \
+        unsigned e_ = sid[(i) / per], rt_ = ((i) % per) * 2, nt_ = min(2u, nrt - rt_);                     \
+        const uint4 *tp_ = (const uint4 *)(planes + e_ * pstride + (size_t)rt_ * ng * 384);                 \
+        for (int j = 0; j < 3; j++) v[j] = tid + 256 * j < nt_ * tbytes ? tp_[tid + 256 * j] : make_uint4(0, 0, 0, 0); \
+        if (tid < nt_ * ng) wv = ((const uint4 *)(scales + e_ * sstride + (size_t)rt_ * ng * 8))[tid];       \
+    } while (0)
+    if (it < items) TL_FETCH(it);
+    for (; it < items; it += gridDim.x) {
+        for (int j = 0; j < 3; j++) tile[tid + 256 * j] = v[j];
+        if (tid < 2 * ng) ((uint4 *)sws)[tid] = wv;
+        __syncthreads();
+        if (it + gridDim.x < items) TL_FETCH(it + gridDim.x);
+        unsigned rt0 = (it % per) * 2, nt = min(2u, nrt - rt0);
+        for (unsigned q = tid; q < nt * ng * 16; q += 256) { // (t, g, rr, h)
+            unsigned h = q & 1, rr = (q >> 1) & 7, g = (q >> 4) % ng, t = (q >> 4) / ng, half = rr >> 2, lr = rr & 3;
+            const unsigned char *tb = (const unsigned char *)tile + (t * ng + g) * 384;
+            int d0 = 0, d1 = 0, d2 = 0;
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                unsigned st = h * 8 + k;
+                const unsigned char *sub = tb + st * 24 + half * 12;
+                const int *a = (const int *)(saq + g * 128 + st * 8);
+                unsigned p0 = sub[lr], p1 = sub[4 + lr], p2 = sub[8 + lr];
+                d0 = __dp4a((int)tlSpread(p0 & 15), a[0], __dp4a((int)tlSpread(p0 >> 4), a[1], d0));
+                d1 = __dp4a((int)tlSpread(p1 & 15), a[0], __dp4a((int)tlSpread(p1 >> 4), a[1], d1));
+                d2 = __dp4a((int)tlSpread(p2 & 15), a[0], __dp4a((int)tlSpread(p2 >> 4), a[1], d2));
+            }
+            float ws = __half2float(__ushort_as_half(sws[(t * ng + g) * 8 + rr]));
+            float tt = __fsub_rn(__int2float_rn(d0 + 2 * d1 + 4 * d2), __fmul_rn(3.5f, __int2float_rn(ssum[2 * g + h])));
+            term[t][rr][h][g] = __fmul_rn(__fmul_rn(ssc[2 * g + h], ws), tt);
+        }
+        __syncthreads();
+        if (tid < 32) {
+            unsigned h = tid & 1, rr = (tid >> 1) & 7, t = tid >> 4;
+            float acc = 0.f;
+            if (t < nt)
+                for (unsigned g = 0; g < ng; g++) acc = __fadd_rn(acc, term[t][rr][h][g]);
+            float o = __shfl_down_sync(0xffffffffu, acc, 1);
+            if (h == 0 && t < nt) out[(size_t)(it / per) * rows + (rt0 + t) * 8 + rr] = __fadd_rn(acc, o);
+        }
+        __syncthreads();
+    }
+#undef TL_FETCH
+    if (tid < 32) __threadfence_system();
+    __syncthreads();
+    if (tid == 0 && atomicAdd(&tl_count, 1u) == gridDim.x - 1) { // the last block
+        tl_count = 0;
+        __threadfence_system();
+        if (done) *done = want;
+    }
+}
+
 // ---- DFlash2 block drafter (src/engine/dflash.zig) ----
 // The forward follows llama.cpp's src/models/dflash.cpp and dflash2.cpp
 // (MIT License, Copyright (c) 2023-2026 The ggml authors).

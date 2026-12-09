@@ -573,6 +573,7 @@ test {
     _ = @import("xadapt.zig");
     _ = @import("determinism_test.zig");
     _ = @import("handoff_test.zig");
+    _ = @import("split_test.zig");
     _ = @import("defer.zig");
     _ = @import("defer_run.zig");
     _ = @import("defer_test.zig");
